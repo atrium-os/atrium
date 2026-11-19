@@ -435,6 +435,7 @@ fn main() {
         std::process::exit(bench_main(&args[2..]));
     }
 
+    officina_convert::pictures::install();
     let root = state_root();
     // The custom lists fills follow, kept beside the autosaves.
     if let Some(dir) = root.parent() {

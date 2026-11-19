@@ -1306,6 +1306,13 @@ name = "officina-core"
 version = "0.1.0"
 
 [[package]]
+name = "officina-draw"
+version = "0.1.0"
+dependencies = [
+ "officina-grid",
+]
+
+[[package]]
 name = "officina-grid"
 version = "0.1.0"
 dependencies = [
@@ -1320,6 +1327,7 @@ dependencies = [
  "folium-content",
  "folium-font",
  "folium-syntax",
+ "officina-draw",
  "officina-slides",
  "officina-text",
 ]
