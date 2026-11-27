@@ -504,7 +504,10 @@ Forum (§2.4). Built in `praeco/`, `forum-shelf/` and frescod's `GRANT`.
   `0x12`, `RaiseMe { id }`). praecod accepts this only from the posting app's uid, once per
   press, within 110 s (`RAISE_MS`), and then asks frescod to raise it. Asked before a press,
   or a second time, it answers `NOT_ALLOWED`. frescod sends the WM a `WindowActivate`, and
-  forum-wm focuses the window.
+  forum-wm focuses the window. Mail keeps the notification ID with the reply compose window
+  and requests the raise after its first successful paint. If creating or painting that window
+  fails, Mail drops the request. The raise selects the posting uid’s highest eligible window
+  when frescod handles it.
 - **Where apps find praecod**: `praeco::client::socket()` returns `PRAECO_SOCKET` if set.
   Otherwise, in a jail with `notify = true`, it returns `/atrium/sockets/notify/notify.sock`,
   else `/var/run/atrium/praecod.sock`. praecod's `PRAECO_FRESCOD_ACTIVATION` is frescod's
