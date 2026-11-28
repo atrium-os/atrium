@@ -540,6 +540,17 @@ it processes. Validation failures and resource-creation failures
 propagate as async events into the next fence wait, where they surface
 to the client as standard Vulkan error returns.
 
+The native RDNA4 compute worker advertises `CAPS_CHECKED_COMPUTE`
+(bit 5). An ICD using this capability sets `RESPONSE_EXPECTED` on buffer
+creation, buffer writes, pipeline creation, fence creation, and frame submission. The
+worker replies on the request opcode with a postcard `Result<(), String>`.
+A successful submit reply means the GPU fence completed and the session
+recorded its timeline. A rejected submit leaves the fence unchanged.
+The reply replaces the asynchronous fence event for that submit.
+Memory creation returns the corresponding `Result<MemoryCreateResponse, String>`.
+The worker accepts up to 1,024 live session resources. Destroying an object
+releases its table slot. A pipeline uses validated SPIR-V uploaded on the same connection.
+
 `OP_GPU_BUNDLE_LOAD` and `OP_GPU_BUNDLE_UNLOAD` are the lifecycle
 hooks for third-party scene-graph bundles (§7.3). LOAD takes a CAS
 hash of the manifest (which transitively references shader hashes,
@@ -1842,9 +1853,11 @@ local IPC protocol on commodity OSes handle the question.
 > (`graphics = "vulkan"`); the broker hands each connection to a one-shot
 > per-app executor jail (`_aqueduct-gpu-app`, no device node, no network),
 > which runs the app's shaders on the CPU through Tier-2 with the compiler in
-> Capsicum capability mode (`tier2-robust-access.md` §3–4). A native GPU
-> backend would run in a GPU broker holding the client node, never in the
-> app. The flow below is the pre-2.1 design, kept for its reasoning about
+> Capsicum capability mode (`tier2-robust-access.md` §3–4). For native
+> compute the signed RDNA4 executor requests `gpu.access`. Portcullis mounts
+> Fresco's F6 socket directory read-only into its jail. Fresco owns the
+> device and creates one GPU VM per connection. The flow below and the
+> scanout proposal in §12.4 describe the pre-2.1 design, retained for its reasoning about
 > per-fd resource tables.
 
 For an app inside a Portcullis jail wanting GPU access:

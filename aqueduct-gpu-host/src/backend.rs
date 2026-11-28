@@ -142,6 +142,12 @@ pub trait Backend: Send + Sync {
     /// time without going through guest memory-region import.
     fn buffer_created(&self, _buffer_id: ResourceId, _size: u64) {}
 
+    /// Allocate storage before the checked worker acknowledges the buffer.
+    fn buffer_create_checked(&self, id: ResourceId, size: u64) -> Result<(), String> {
+        self.buffer_created(id, size);
+        Ok(())
+    }
+
     /// Notify the backend a buffer was destroyed. Default no-op.
     fn buffer_destroyed(&self, _buffer_id: ResourceId) {}
 
@@ -185,6 +191,21 @@ pub trait Backend: Send + Sync {
         _vs_spirv: &[u8],
         _fs_spirv: &[u8],
     ) {}
+
+    /// Register validated compute SPIR-V in a checked native executor.
+    fn register_compute_pipeline(&self, _id: ResourceId, _spirv: &[u8],
+        _state: &aqueduct_gpu::Tier2ComputeStateBlob) -> Result<(), String> {
+        Err("backend does not support native compute pipelines".into())
+    }
+
+    /// Release the resources belonging to a pipeline.
+    fn pipeline_destroyed(&self, _id: ResourceId) {}
+
+    /// Return an error before signaling the fence if the executor rejects the frame.
+    fn submit_frame_checked(&self, fence: ResourceId, timeline: u64,
+        commands: &[u8]) -> Result<bool, String> {
+        Ok(self.submit_frame(fence, timeline, commands))
+    }
 
     /// Inline write into a previously-created buffer. Called by
     /// the session when it processes `OP_GPU_BUFFER_WRITE`.

@@ -20,6 +20,10 @@ use crate::resources::{
 use crate::shader_cache::{CacheKey, LookupResult, ShaderCache};
 use crate::tier2_registry::Tier2Registry;
 
+// Bounds logical IDs retained by one checked worker, including allocations
+// and fences, which do not themselves occupy F6 buffer/code slots.
+const MAX_CHECKED_RESOURCES: usize = 1024;
+
 /// One connection's worth of state. Constructed by the listener when
 /// a guest connects.
 pub struct Session {
@@ -160,6 +164,25 @@ impl Session {
     }
 
     fn dispatch(&mut self, m: Message) -> Result<()> {
+        if self.backend.caps() & HandshakeResponse::CAPS_CHECKED_COMPUTE != 0 {
+            match m.op {
+                OP_GPU_BUFFER_CREATE | OP_GPU_BUFFER_WRITE | OP_GPU_PIPELINE_CREATE | OP_GPU_FENCE_CREATE | OP_GPU_SUBMIT_FRAME => {
+                    let outcome = self.checked_compute_mutation(&m).map_err(|e| e.to_string());
+                    if m.flags & flag::RESPONSE_EXPECTED != 0 {
+                        return self.send_response(m.op, &outcome);
+                    }
+                    return match outcome {
+                        Ok(()) => Ok(()),
+                        Err(why) => self.send_validation_err(m.op, None, &why),
+                    };
+                }
+                OP_GPU_HANDSHAKE | OP_GPU_MEMORY_CREATE | OP_GPU_MEMORY_DESTROY |
+                OP_GPU_BUFFER_DESTROY | OP_GPU_BUFFER_READ | OP_GPU_SHADER_RESOLVE |
+                OP_GPU_SHADER_UPLOAD | OP_GPU_PIPELINE_DESTROY |
+                OP_GPU_FENCE_DESTROY | OP_GPU_WAIT_FENCE => {}
+                _ => return self.send_validation_err(m.op, None, "unsupported by native compute executor"),
+            }
+        }
         match m.op {
             OP_GPU_HANDSHAKE          => self.handle_handshake(m),
             OP_GPU_MEMORY_CREATE      => self.handle_memory_create(m),
@@ -195,6 +218,73 @@ impl Session {
 
     // ─── Op handlers ──────────────────────────────────────────────
 
+    /// A checked worker owns its session and acknowledges an operation only
+    /// after its backend has accepted it. Reject missing and duplicate IDs
+    /// before touching device resources or advertising a completed fence.
+    fn checked_compute_mutation(&mut self, m: &Message) -> Result<()> {
+        use anyhow::ensure;
+        if matches!(m.op, OP_GPU_BUFFER_CREATE | OP_GPU_PIPELINE_CREATE | OP_GPU_FENCE_CREATE) {
+            ensure!(self.table.live_count() < MAX_CHECKED_RESOURCES, "native session resource quota");
+        }
+        match m.op {
+            OP_GPU_BUFFER_CREATE => {
+                let req: BufferCreatePayload = postcard::from_bytes(&m.payload)?;
+                ResourceTable::validate_namespace(req.buffer_id).map_err(anyhow::Error::msg)?;
+                ensure!(self.table.get_buffer(req.buffer_id).is_none(), "buffer already exists");
+                let memory = self.table.get_memory(req.backing_region).context("backing memory not in session")?;
+                let end = req.region_offset.checked_add(req.size).filter(|&n| n <= memory.size)
+                    .context("buffer exceeds backing memory")?;
+                ensure!(!self.table.buffer_overlaps(req.backing_region, req.region_offset, end),
+                    "native worker cannot alias Vulkan memory");
+                self.backend.buffer_create_checked(req.buffer_id, req.size).map_err(anyhow::Error::msg)?;
+                self.table.insert_buffer(req.buffer_id, BufferRecord {
+                    backing_region: req.backing_region, region_offset: req.region_offset, size: req.size,
+                });
+            }
+            OP_GPU_BUFFER_WRITE => {
+                let req: BufferWritePayload = postcard::from_bytes(&m.payload)?;
+                let buf = self.table.get_buffer(req.buffer_id).context("buffer not in session")?;
+                ensure!(req.offset.checked_add(req.bytes.len() as u64).is_some_and(|n| n <= buf.size),
+                    "buffer write out of range");
+                self.backend.buffer_write_bytes(req.buffer_id, req.offset, &req.bytes).map_err(anyhow::Error::msg)?;
+            }
+            OP_GPU_PIPELINE_CREATE => {
+                let req: PipelineCreatePayload = postcard::from_bytes(&m.payload)?;
+                ResourceTable::validate_namespace(req.pipeline_id).map_err(anyhow::Error::msg)?;
+                ensure!(matches!(req.kind, PipelineKind::Compute) && req.shaders.len() == 1, "one compute stage required");
+                ensure!(self.table.get_pipeline(req.pipeline_id).is_none(), "pipeline already exists");
+                let shader = self.table.get_shader(req.shaders[0]).context("shader not in session")?;
+                ensure!(!shader.spirv.is_empty(), "compute pipeline requires uploaded SPIR-V");
+                let state = postcard::from_bytes(&req.state_blob).context("invalid compute pipeline state")?;
+                self.backend.register_compute_pipeline(req.pipeline_id, &shader.spirv, &state).map_err(anyhow::Error::msg)?;
+                self.table.insert_pipeline(req.pipeline_id, PipelineRecord { shaders: req.shaders });
+            }
+            OP_GPU_FENCE_CREATE => {
+                let req: FenceCreatePayload = postcard::from_bytes(&m.payload)?;
+                ResourceTable::validate_namespace(req.fence_id).map_err(anyhow::Error::msg)?;
+                ensure!(self.table.fence_signalled(req.fence_id).is_none(), "fence already exists");
+                self.table.insert_fence(req.fence_id);
+            }
+            OP_GPU_SUBMIT_FRAME => {
+                let req: SubmitFramePayload = postcard::from_bytes(&m.payload)?;
+                ensure!(self.table.fence_signalled(req.fence_id).is_some(), "fence not in session");
+                ensure!(req.timeline > self.last_timeline, "non-monotonic submit");
+                ensure!(req.command_buf.len() <= self.backend.max_frame_bytes() as usize, "frame exceeds executor limit");
+                ensure!(self.backend.submit_frame_checked(req.fence_id, req.timeline, &req.command_buf)
+                    .map_err(anyhow::Error::msg)?, "device fence did not complete");
+                self.last_timeline = req.timeline;
+                self.table.signal_fence(req.fence_id, req.timeline);
+                if m.flags & flag::RESPONSE_EXPECTED == 0 {
+                    self.send_event(OP_GPU_FENCE_SIGNALED, &FenceSignaledEvent {
+                        fence_id: req.fence_id, timeline: req.timeline,
+                    })?;
+                }
+            }
+            _ => anyhow::bail!("unknown compute mutation"),
+        }
+        Ok(())
+    }
+
     fn handle_handshake(&mut self, m: Message) -> Result<()> {
         let req: HandshakePayload = postcard::from_bytes(&m.payload)?;
         let resp = HandshakeResponse {
@@ -213,9 +303,18 @@ impl Session {
 
     fn handle_memory_create(&mut self, m: Message) -> Result<()> {
         let req: MemoryCreatePayload = postcard::from_bytes(&m.payload)?;
-        if let Err(why) = ResourceTable::validate_namespace(req.region_id) {
-            self.send_validation_err(OP_GPU_MEMORY_CREATE, Some(req.region_id), why)?;
-            return Ok(());
+        let checked = self.backend.caps() & HandshakeResponse::CAPS_CHECKED_COMPUTE != 0;
+        let valid = ResourceTable::validate_namespace(req.region_id).and_then(|_| {
+            if checked && (req.size == 0 || self.table.live_count() >= MAX_CHECKED_RESOURCES
+                || self.table.get_memory(req.region_id).is_some()) {
+                Err("invalid or duplicate memory region, or native session resource quota")
+            } else { Ok(()) }
+        });
+        if let Err(why) = valid {
+            if checked {
+                return self.send_response(m.op, &Result::<MemoryCreateResponse, &str>::Err(why));
+            }
+            return self.send_validation_err(m.op, Some(req.region_id), why);
         }
         let token = self.backend.allocate_memory(req.size, req.usage as u8);
         self.table.insert_memory(req.region_id, MemoryRecord {
@@ -227,7 +326,11 @@ impl Session {
             host_va_hint: 0,
             atrium_gpu_token: token,
         };
-        self.send_response(OP_GPU_MEMORY_CREATE, &resp)
+        if checked {
+            self.send_response(m.op, &Result::<_, &str>::Ok(resp))
+        } else {
+            self.send_response(m.op, &resp)
+        }
     }
 
     fn handle_memory_destroy(&mut self, m: Message) -> Result<()> {
@@ -327,7 +430,7 @@ impl Session {
             return Ok(());
         }
         self.table.insert_buffer(req.buffer_id, BufferRecord {
-            backing_region: req.backing_region, size: req.size,
+            backing_region: req.backing_region, region_offset: req.region_offset, size: req.size,
         });
         self.backend.buffer_created(req.buffer_id, req.size);
         Ok(())
@@ -411,6 +514,13 @@ impl Session {
     fn handle_shader_resolve(&mut self, m: Message) -> Result<()> {
         let req: ShaderResolvePayload = postcard::from_bytes(&m.payload)?;
 
+        // Native compilation requires the validated source in this session.
+        if self.backend.caps() & HandshakeResponse::CAPS_CHECKED_COMPUTE != 0 {
+            return self.send_response(OP_GPU_SHADER_RESOLVE, &ShaderResolveResponse {
+                bytecode_hash: req.bytecode_hash, status: ShaderResolveStatus::Miss, shader_id: None,
+            });
+        }
+
         let (status, shader_id) = match &self.shader_cache {
             None => (ShaderResolveStatus::Miss, None),
             Some(cache) => {
@@ -468,6 +578,18 @@ impl Session {
 
     fn handle_shader_upload(&mut self, m: Message) -> Result<()> {
         let mut req: ShaderUploadPayload = postcard::from_bytes(&m.payload)?;
+
+        if self.backend.caps() & HandshakeResponse::CAPS_CHECKED_COMPUTE != 0 {
+            use sha2::{Digest, Sha256};
+            if !matches!(req.kind, ShaderKind::SpirV) || req.backend != self.backend.identity()
+                || req.bytecode.len() > 64 * 1024 || self.table.live_count() >= MAX_CHECKED_RESOURCES
+                || <[u8; 32]>::from(Sha256::digest(&req.bytecode)) != req.bytecode_hash {
+                return self.send_response(OP_GPU_SHADER_UPLOAD, &ShaderUploadResponse {
+                    bytecode_hash: req.bytecode_hash, shader_id: None,
+                    diagnostic: "invalid native compute shader upload or session quota reached".into(),
+                });
+            }
+        }
 
         // Phase 2.0 gate: structural + policy validation. Applies to
         // SPIR-V only; NIR bypasses (atrium-mesa emits trusted NIR).
@@ -592,6 +714,12 @@ impl Session {
             aqueduct_gpu::ids::IdNamespace::IcdRuntime,
             (req.bytecode_hash[0] as u32) << 16 | (req.bytecode_hash[1] as u32) << 8 | 1,
         );
+        if self.backend.caps() & HandshakeResponse::CAPS_CHECKED_COMPUTE != 0
+            && self.table.get_shader(shader_id).is_some_and(|old| old.bytecode_hash != req.bytecode_hash) {
+            return self.send_response(OP_GPU_SHADER_UPLOAD, &ShaderUploadResponse {
+                bytecode_hash: req.bytecode_hash, shader_id: None, diagnostic: "shader ID collision".into(),
+            });
+        }
         // Retain the (validated/annotated) SPIR-V so a hardware backend
         // can build a VkPipeline from it at pipeline-create. SPIR-V only.
         let retained_spirv = if matches!(req.kind, ShaderKind::SpirV) {
@@ -767,7 +895,9 @@ impl Session {
 
     fn handle_pipeline_destroy(&mut self, m: Message) -> Result<()> {
         let req: PipelineDestroyPayload = postcard::from_bytes(&m.payload)?;
-        self.table.remove_pipeline(req.pipeline_id);
+        if self.table.remove_pipeline(req.pipeline_id) {
+            self.backend.pipeline_destroyed(req.pipeline_id);
+        }
         Ok(())
     }
 

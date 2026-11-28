@@ -74,6 +74,10 @@ atrium-spv-runtime = { path = "../atrium-spv-runtime" }
 # like an add"). Charter-clean — our stack, used on every tier.
 atrium-spv-frontend = { path = "../atrium-spv-frontend" }
 atrium-spv-ir = { path = "../atrium-spv-ir" }
+atrium-gir = { path = "../atrium-gir" }
+atrium-rdna4-compiler = { path = "../atrium-rdna4-compiler" }
+atrium-gpu-app = { path = "../atrium-gpu-app" }
+rspirv = "0.13"
 
 # Carillon transport (T0+): the host endpoint maps the shared-memory
 # region (mmap), drives the pipe-backed doorbell (pipe/read/write), and
@@ -91,11 +95,14 @@ carillon-transport = { path = "../carillon-transport" }
 portcullis-ipc = { path = "../portcullis/portcullis-ipc" }
 
 
+[target.'cfg(target_os = "freebsd")'.dependencies]
+fresco-split = { path = "../fresco-split" }
+
 [dev-dependencies]
+fresco-split = { path = "../fresco-split" }
 aqueduct-gpu-client = { path = "../aqueduct-gpu-client" }
 # Tier-2 registry integration test: build a SPIR-V shader,
 # register it via Tier2Registry, dlopen + call.
-rspirv          = "0.13"
 tempfile        = "3"
 atrium-spv-ir   = { path = "../atrium-spv-ir" }
 # Cross-tier shaded certification: the Tier-2 differential harness

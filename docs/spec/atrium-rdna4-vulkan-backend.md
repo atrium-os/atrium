@@ -44,6 +44,21 @@ builder, with a private GPU VM for each connection. The signed executor
 requests `gpu.access` for the F6 socket. An ordinary Vulkan app only
 needs `graphics = "vulkan"` to send Vulkan work to Aqueduct.
 
+The first worker accepts one 1×1×1 workgroup, one storage buffer at set 0
+binding 0 and straight-line 32-bit constant stores. It checks the shader's
+write footprint against the bound range. A checked submit acknowledges
+completion after F6 returns the matching device fence. The Hostkey gate
+seeds the buffer with `0xdeadbeef`, dispatches through the Khronos loader,
+invalidates mapped memory and expects 42. The reference and native runs
+use identical copies of the client, loader and ICD. Until memory coherence
+across submissions is implemented, this gate covers a single dispatch.
+
+The next graphics comparison is `loader_graphics_clear`. Its offscreen
+8×8 RGBA8 target contains a red triangle and a blue clear color; the
+application copies it to a buffer and checks the center and corner.
+That path needs a checked three-component vertex fetch, stage and target
+handles, a graphics queue and a fenced copy into the readback buffer.
+
 ## 1. Goals and non-goals
 
 **Goals**

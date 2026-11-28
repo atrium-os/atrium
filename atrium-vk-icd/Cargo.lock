@@ -111,17 +111,22 @@ dependencies = [
  "aqueduct",
  "aqueduct-gpu",
  "ash",
+ "atrium-gir",
+ "atrium-gpu-app",
+ "atrium-rdna4-compiler",
  "atrium-spv-frontend",
  "atrium-spv-ir",
  "atrium-spv-loader",
  "atrium-spv-runtime",
  "carillon-transport",
  "env_logger",
+ "fresco-split",
  "libc",
  "log",
  "portcullis-ipc",
  "postcard",
  "rayon",
+ "rspirv",
  "serde",
  "serde_json",
  "sha2",
@@ -167,12 +172,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "atrium-gir"
+version = "0.1.0"
+dependencies = [
+ "atrium-spv-ir",
+]
+
+[[package]]
+name = "atrium-gpu-app"
+version = "0.1.0"
+dependencies = [
+ "atrium-rdna4-cmd",
+]
+
+[[package]]
 name = "atrium-links"
 version = "0.1.0"
 dependencies = [
  "idna",
  "url",
 ]
+
+[[package]]
+name = "atrium-rdna4-cmd"
+version = "0.1.0"
+
+[[package]]
+name = "atrium-rdna4-compiler"
+version = "0.1.0"
+dependencies = [
+ "atrium-gir",
+ "atrium-rdna4-isa",
+]
+
+[[package]]
+name = "atrium-rdna4-isa"
+version = "0.1.0"
 
 [[package]]
 name = "atrium-spv-blob"
@@ -469,6 +504,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
+]
+
+[[package]]
+name = "fresco-compute"
+version = "0.1.0"
+dependencies = [
+ "atrium-spv-ir",
+ "atrium-spv-loader",
+ "atrium-spv-runtime",
+]
+
+[[package]]
+name = "fresco-split"
+version = "0.1.0"
+dependencies = [
+ "fresco-compute",
+ "libc",
 ]
 
 [[package]]

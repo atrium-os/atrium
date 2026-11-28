@@ -966,3 +966,67 @@ fn shared_listener_refuses_other_uids() {
     c.handshake(ClientKind::FrescodRenderer).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Exercise the negotiated completion/rejection messages independently of a GPU.
+#[test]
+fn checked_compute_preserves_device_failure_and_fence_order() {
+    use aqueduct_gpu::backends::BackendId;
+    use aqueduct_gpu::ids::ResourceId;
+    use aqueduct_gpu::payloads::{BufferCreatePayload, HandshakeResponse, PipelineKind};
+    use aqueduct_gpu_host::{Backend, Session};
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Completion(AtomicBool);
+    impl Backend for Completion {
+        fn identity(&self) -> BackendId { BackendId::new(GpuVendor::Software, 0) }
+        fn caps(&self) -> u64 { HandshakeResponse::CAPS_CHECKED_COMPUTE }
+        fn max_frame_bytes(&self) -> u32 { 4096 }
+        fn max_fences_inflight(&self) -> u32 { 8 }
+        fn allocate_memory(&self, _: u64, _: u8) -> [u8; 32] { [0; 32] }
+        fn submit_frame(&self, _: ResourceId, _: u64, _: &[u8]) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+    let completion = Arc::new(Completion(AtomicBool::new(false)));
+    let (app, worker) = UnixStream::pair().unwrap();
+    app.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let session = Session::new(Connection::wrap(worker).unwrap(), completion.clone());
+    let worker = thread::spawn(move || session.run());
+    let mut client = GpuClient::new(Connection::wrap(app).unwrap());
+    client.handshake(ClientKind::VulkanIcd).unwrap();
+    assert!(client.checked_compute());
+
+    let memory = client.allocate_memory(8, MemoryUsage::BufferBacking).unwrap();
+    let req = BufferCreatePayload {
+        buffer_id: ResourceId(0), backing_region: memory.region_id, region_offset: 0,
+        size: 4, usage: 32,
+    };
+    assert!(client.create_buffer(BufferCreatePayload { region_offset: 5, ..req.clone() }).is_err());
+    let buffer = client.create_buffer(req.clone()).unwrap();
+    assert!(client.create_buffer(BufferCreatePayload { region_offset: 3, ..req.clone() }).is_err());
+    let adjacent = client.create_buffer(BufferCreatePayload { region_offset: 4, ..req }).unwrap();
+    client.destroy_buffer(adjacent).unwrap();
+    assert!(client.write_buffer(buffer, 4, vec![1]).is_err());
+    assert!(client.create_pipeline(PipelineKind::Graphics, vec![], vec![]).is_err());
+
+    let fence = client.create_fence().unwrap();
+    assert!(client.submit_frame(fence, client.frame_builder(), 1).is_err());
+    assert!(!client.wait_fence(fence, 0).unwrap());
+    completion.0.store(true, Ordering::SeqCst);
+    client.submit_frame(fence, client.frame_builder(), 2).unwrap();
+    assert!(client.wait_fence(fence, 0).unwrap());
+    assert!(client.submit_frame(fence, client.frame_builder(), 2).is_err());
+
+    // Memory, buffer and fence already occupy three slots. Fill the rest
+    // through the wire, verify both allocation verbs refuse, then free a slot.
+    for _ in 3..1024 { client.create_fence().unwrap(); }
+    assert!(client.create_fence().is_err());
+    assert!(client.allocate_memory(4, MemoryUsage::BufferBacking).is_err());
+    client.destroy_fence(fence).unwrap();
+    let extra = client.allocate_memory(4, MemoryUsage::BufferBacking).unwrap();
+    client.destroy_memory(extra.region_id).unwrap();
+    client.create_fence().unwrap();
+    drop(client);
+    worker.join().unwrap().unwrap();
+}

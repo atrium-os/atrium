@@ -158,6 +158,8 @@ struct AtriumInstance {
     /// sees a `*const AtriumInstance` via back-pointer chain.
     /// `None` if connect/handshake failed at create time.
     client: Option<std::sync::Mutex<aqueduct_gpu_client::GpuClient>>,
+    /// Backend acknowledges compute execution and its device fence synchronously.
+    checked_compute: bool,
     /// Physical devices discovered via the handshake. Each is a
     /// boxed pointer the loader sees as a `VkPhysicalDevice` handle.
     /// Owned: vkDestroyInstance walks this list and frees each.
@@ -1157,6 +1159,12 @@ struct AtriumQueue {
     /// satisfies. Used by `vkGetDeviceQueue` for lookup.
     family: u32,
     index:  u32,
+}
+
+/// Read the capability negotiated by this device's owning instance.
+unsafe fn checked_compute(instance: *mut AtriumInstance) -> bool {
+    // SAFETY: a Vulkan device/physical device borrows its instance until destruction.
+    unsafe { instance.as_ref() }.is_some_and(|i| i.checked_compute)
 }
 
 /// Attempt the aqueduct-gpu socket connect + handshake. Returns the
@@ -2595,7 +2603,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceProperties(
 /// `VkQueueFamilyProperties` slots.
 #[no_mangle]
 pub unsafe extern "C" fn vkGetPhysicalDeviceQueueFamilyProperties(
-    _physical_device:              VkPhysicalDevice,
+    physical_device:              VkPhysicalDevice,
     p_queue_family_property_count: *mut u32,
     p_properties:                  *mut ash::vk::QueueFamilyProperties,
 ) {
@@ -2614,6 +2622,9 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceQueueFamilyProperties(
     qfp.queue_flags = ash::vk::QueueFlags::GRAPHICS
         | ash::vk::QueueFlags::COMPUTE
         | ash::vk::QueueFlags::TRANSFER;
+    if let Some(pd) = (physical_device as *const AtriumPhysicalDevice).as_ref() {
+        if checked_compute(pd.instance) { qfp.queue_flags = ash::vk::QueueFlags::COMPUTE; }
+    }
     qfp.queue_count          = 1;
     qfp.timestamp_valid_bits = 0;
     qfp.min_image_transfer_granularity = ash::vk::Extent3D {
@@ -3027,7 +3038,8 @@ pub unsafe extern "C" fn vkCreateDevice(
             m.lock().ok().and_then(|mut c| c.create_fence().ok())
         }) {
             Some(f) => f,
-            None    => aqueduct_gpu::ids::ResourceId(0),
+            None if inst.checked_compute => return VK_ERROR_INITIALIZATION_FAILED,
+            None => aqueduct_gpu::ids::ResourceId(0),
         }
     } else {
         aqueduct_gpu::ids::ResourceId(0)
@@ -3105,6 +3117,11 @@ pub unsafe extern "C" fn vkDestroyDevice(
         return;
     }
     let dev = Box::from_raw(device as *mut AtriumDevice);
+    if let Some(inst) = dev.instance.as_ref().filter(|i| i.checked_compute) {
+        if let Some(mut client) = inst.client.as_ref().and_then(|c| c.lock().ok()) {
+            let _ = client.destroy_fence(dev.fence);
+        }
+    }
     for q in &dev.queues {
         let _ = Box::from_raw(*q);
     }
@@ -3172,6 +3189,10 @@ pub unsafe extern "C" fn vkCreateGraphicsPipelines(
     }
     let dev = &*(device as *const AtriumDevice);
 
+    if checked_compute(dev.instance) {
+        std::ptr::write_bytes(p_pipelines, 0, create_info_count as usize);
+        return ash::vk::Result::ERROR_FEATURE_NOT_PRESENT.as_raw();
+    }
     for i in 0..create_info_count {
         // Allocate the local handle / daemon-side ResourceId.
         let id = {
@@ -3546,8 +3567,13 @@ pub unsafe extern "C" fn vkDestroyPipeline(
 ) {
     if device.is_null() || pipeline == 0 { return; }
     let dev = &*(device as *const AtriumDevice);
-    if let Ok(mut p) = dev.pipelines.lock() {
-        p.remove(&pipeline);
+    let id = dev.pipelines.lock().ok().and_then(|mut p| p.remove(&pipeline));
+    if let (Some(id), Some(inst)) = (id, dev.instance.as_ref()) {
+        if inst.checked_compute {
+            if let Some(mut client) = inst.client.as_ref().and_then(|c| c.lock().ok()) {
+                let _ = client.destroy_pipeline(id);
+            }
+        }
     }
 }
 
@@ -3607,6 +3633,9 @@ pub unsafe extern "C" fn vkAllocateMemory(
         None
     };
 
+    if checked_compute(dev.instance) && region_id.is_none() {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     if let Ok(mut m) = dev.memories.lock() {
         m.insert(handle, AtriumDeviceMemory { storage, region_id });
     } else {
@@ -3625,8 +3654,11 @@ pub unsafe extern "C" fn vkFreeMemory(
 ) {
     if device.is_null() || memory == 0 { return; }
     let dev = &*(device as *const AtriumDevice);
-    if let Ok(mut m) = dev.memories.lock() {
-        m.remove(&memory);
+    let region = dev.memories.lock().ok().and_then(|mut m| m.remove(&memory)).and_then(|m| m.region_id);
+    if let (Some(id), Some(inst)) = (region, dev.instance.as_ref().filter(|i| i.checked_compute)) {
+        if let Some(mut client) = inst.client.as_ref().and_then(|c| c.lock().ok()) {
+            let _ = client.destroy_memory(id);
+        }
     }
 }
 
@@ -3647,7 +3679,7 @@ pub unsafe extern "C" fn vkMapMemory(
     device:    VkDevice,
     memory:    u64,
     offset:    u64,
-    _size:     u64,
+    size:      u64,
     _flags:    u32,
     pp_data:   *mut *mut c_void,
 ) -> VkResult {
@@ -3671,7 +3703,7 @@ pub unsafe extern "C" fn vkMapMemory(
         // remains valid until vkFreeMemory removes the entry.
         mem.storage.as_ptr().add(offset as usize) as *mut c_void
     }; // drop the memories lock before the daemon round-trip below
-    *pp_data = ptr;
+    *pp_data = std::ptr::null_mut();
 
     // HOST_COHERENT coherence: pull the daemon's current bytes for
     // the mapped range so a plain map+read (no explicit
@@ -3684,9 +3716,11 @@ pub unsafe extern "C" fn vkMapMemory(
     let mut range = [0u8; 40];
     range[16..24].copy_from_slice(&memory.to_le_bytes());
     range[24..32].copy_from_slice(&offset.to_le_bytes());
-    range[32..40].copy_from_slice(&u64::MAX.to_le_bytes()); // VK_WHOLE_SIZE
-    let _ = vkInvalidateMappedMemoryRanges(
+    range[32..40].copy_from_slice(&size.to_le_bytes());
+    let result = vkInvalidateMappedMemoryRanges(
         device, 1, range.as_ptr() as *const c_void);
+    if checked_compute(dev.instance) && result != VK_SUCCESS { return result; }
+    *pp_data = ptr;
     VK_SUCCESS
 }
 
@@ -3764,7 +3798,7 @@ pub unsafe extern "C" fn vkUnmapMemory(
 ///
 /// Bring-up shape: D5+ shared backing regions make guest writes
 /// visible without this explicit per-submit upload.
-unsafe fn flush_host_buffers_to_daemon(dev: &AtriumDevice) {
+unsafe fn flush_host_buffers_to_daemon(dev: &AtriumDevice) -> bool {
     use aqueduct_gpu::ids::ResourceId;
     let bufs: Vec<(ResourceId, u64, u64, u64)> = match dev.buffers.lock() {
         Ok(b) => b.values().filter_map(|buf| {
@@ -3773,9 +3807,9 @@ unsafe fn flush_host_buffers_to_daemon(dev: &AtriumDevice) {
                 _ => None,
             }
         }).collect(),
-        Err(_) => return,
+        Err(_) => return false,
     };
-    if bufs.is_empty() { return; }
+    if bufs.is_empty() { return true; }
     let copies: Vec<(ResourceId, Vec<u8>)> = match dev.memories.lock() {
         Ok(m) => bufs.iter().filter_map(|(id, mem, off, size)| {
             let am = m.get(mem)?;
@@ -3784,15 +3818,16 @@ unsafe fn flush_host_buffers_to_daemon(dev: &AtriumDevice) {
             if end > am.storage.len() { return None; }
             Some((*id, am.storage[start..end].to_vec()))
         }).collect(),
-        Err(_) => return,
+        Err(_) => return false,
     };
-    if dev.instance.is_null() { return; }
+    if dev.instance.is_null() { return false; }
     let inst = &*(dev.instance as *const AtriumInstance);
-    let Some(client) = inst.client.as_ref() else { return };
-    let Ok(mut c) = client.lock() else { return };
+    let Some(client) = inst.client.as_ref() else { return false };
+    let Ok(mut c) = client.lock() else { return false };
     for (id, bytes) in copies {
-        let _ = c.write_buffer(id, 0, bytes);
+        if c.write_buffer(id, 0, bytes).is_err() { return false; }
     }
+    true
 }
 
 /// `vkCreateBuffer` — record an AtriumBuffer for the requested
@@ -3847,8 +3882,13 @@ pub unsafe extern "C" fn vkDestroyBuffer(
 ) {
     if device.is_null() || buffer == 0 { return; }
     let dev = &*(device as *const AtriumDevice);
-    if let Ok(mut b) = dev.buffers.lock() {
-        b.remove(&buffer);
+    let id = dev.buffers.lock().ok().and_then(|mut b| b.remove(&buffer)).and_then(|b| b.buffer_id);
+    if let (Some(id), Some(inst)) = (id, dev.instance.as_ref()) {
+        if inst.checked_compute {
+            if let Some(mut client) = inst.client.as_ref().and_then(|c| c.lock().ok()) {
+                let _ = client.destroy_buffer(id);
+            }
+        }
     }
 }
 
@@ -3944,6 +3984,10 @@ pub unsafe extern "C" fn vkBindBufferMemory(
     } else {
         None
     };
+
+    if checked_compute(dev.instance) && buffer_id.is_none() {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
 
     let mut buffers = match dev.buffers.lock() {
         Ok(b) => b,
@@ -4492,6 +4536,7 @@ pub unsafe extern "C" fn vkCreateImage(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     let dev = &*(device as *const AtriumDevice);
+    if checked_compute(dev.instance) { return VK_ERROR_FORMAT_NOT_SUPPORTED; }
     let b = p_create_info as *const u8;
     let image_type   = std::ptr::read_unaligned(b.add(20) as *const u32);
     let format       = std::ptr::read_unaligned(b.add(24) as *const u32);
@@ -4719,6 +4764,9 @@ pub unsafe extern "C" fn vkCreateShaderModule(
         })
     } else { None };
 
+    if checked_compute(dev.instance) && shader_id.is_none() {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     let handle = dev.next_shader_id.get();
     dev.next_shader_id.set(handle + 1);
     if let Ok(mut s) = dev.shaders.lock() {
@@ -5942,6 +5990,11 @@ pub unsafe extern "C" fn vkCreateComputePipelines(
     }
     let dev = &*(device as *const AtriumDevice);
 
+    let strict = checked_compute(dev.instance);
+    if strict {
+        std::ptr::write_bytes(p_pipelines, 0, create_info_count as usize);
+        if p_create_infos.is_null() { return VK_ERROR_INITIALIZATION_FAILED; }
+    }
     for i in 0..create_info_count {
         let id = {
             let mut alloc = match dev.id_alloc.lock() {
@@ -5953,96 +6006,87 @@ pub unsafe extern "C" fn vkCreateComputePipelines(
                 None     => return VK_ERROR_INITIALIZATION_FAILED,
             }
         };
-        let handle = id.raw() as u64;
+        if !p_create_infos.is_null() {
+            // SAFETY: Vulkan supplies create_info_count initialized infos.
+            let info = &*(p_create_infos as *const ash::vk::ComputePipelineCreateInfo).add(i as usize);
+            if let Err(error) = register_compute_stage(dev, id, info, strict) { return error; }
+        }
+        let handle = u64::from(id.raw());
         if let Ok(mut pipelines) = dev.pipelines.lock() {
             pipelines.insert(handle, id);
         } else {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        *p_pipelines.offset(i as isize) = handle;
+        *p_pipelines.add(i as usize) = handle;
+    }
+    VK_SUCCESS
+}
 
-        if p_create_infos.is_null() { continue; }
-
-        // VkComputePipelineCreateInfo's `stage` field is an
-        // embedded VkPipelineShaderStageCreateInfo carrying
-        // the CS module handle. Resolve the module to its
-        // Tier-2 shader_id + local_size, build a
-        // Tier2ComputeStateBlob, send the wire envelope.
-        let info = &*(p_create_infos as *const ash::vk::ComputePipelineCreateInfo)
-            .offset(i as isize);
-        let mod_handle: u64 = std::mem::transmute(info.stage.module);
-        let (cs_rid, local_size, ssbo_binding_count, workgroup_size,
-             uses_barrier)
-            = match dev.shaders.lock() {
-            Ok(m) => match m.get(&mod_handle) {
-                Some(am) => (am.shader_id, am.local_size,
-                             am.ssbo_binding_count, am.workgroup_size,
-                             am.uses_barrier),
-                None => (None, None, 0, 0, false),
-            },
-            Err(_) => continue,
+// Legacy offline ICD instances keep local pipeline handles. A checked compute
+// worker must acknowledge the chosen entry point before its handle is published.
+unsafe fn register_compute_stage(dev: &AtriumDevice, id: aqueduct_gpu::ids::ResourceId,
+    info: &ash::vk::ComputePipelineCreateInfo, strict: bool) -> Result<(), VkResult> {
+    let Some(client) = dev.instance.as_ref().and_then(|i| i.client.as_ref()) else { return Ok(()); };
+    if strict && (info.stage.p_name.is_null()
+        || std::ffi::CStr::from_ptr(info.stage.p_name).to_bytes() != b"main"
+        || info.stage.stage != ash::vk::ShaderStageFlags::COMPUTE) {
+        return Err(ash::vk::Result::ERROR_FEATURE_NOT_PRESENT.as_raw());
+    }
+    use ash::vk::Handle;
+    let (cs_rid, local_size, ssbo_binding_count, workgroup_size, uses_barrier) = {
+        let shaders = dev.shaders.lock().map_err(|_| VK_ERROR_INITIALIZATION_FAILED)?;
+        let shader = shaders.get(&info.stage.module.as_raw());
+        let Some((rid, shader)) = shader.and_then(|s| s.shader_id.map(|rid| (rid, s))) else {
+            return if strict { Err(VK_ERROR_INITIALIZATION_FAILED) } else { Ok(()) };
         };
-        let Some(cs_rid) = cs_rid else { continue };
-
-        // Parse VkSpecializationInfo if the host supplied one.
-        // Vulkan's SpecializationMapEntry { constantID, offset,
-        // size } slices the host's pData buffer.  Tier-2's
-        // compile pipeline accepts 32-bit overrides; sizes
-        // other than 1/2/4 fall back to a zero-padded read
-        // into a u32 LE bit pattern.  Bool spec constants
-        // accept any non-zero byte as `true`.
-        let mut spec_overrides: Vec<(u32, u32)> = Vec::new();
-        if !info.stage.p_specialization_info.is_null() {
-            let sp = &*info.stage.p_specialization_info;
-            if !sp.p_map_entries.is_null() && sp.map_entry_count > 0 {
-                let data_slice = if !sp.p_data.is_null() && sp.data_size > 0 {
-                    std::slice::from_raw_parts(
-                        sp.p_data as *const u8, sp.data_size)
-                } else {
-                    &[]
-                };
-                let entries = std::slice::from_raw_parts(
-                    sp.p_map_entries, sp.map_entry_count as usize);
-                for entry in entries {
-                    let off = entry.offset as usize;
-                    let sz = entry.size;
-                    if off > data_slice.len() {
-                        continue;
-                    }
-                    let avail = data_slice.len() - off;
-                    let take = sz.min(avail).min(4);
-                    let mut bytes = [0u8; 4];
-                    bytes[..take].copy_from_slice(&data_slice[off..off + take]);
-                    spec_overrides.push((entry.constant_id, u32::from_le_bytes(bytes)));
+        (rid, shader.local_size, shader.ssbo_binding_count, shader.workgroup_size, shader.uses_barrier)
+    };
+    // Parse VkSpecializationInfo if the host supplied one.
+    // Vulkan's SpecializationMapEntry { constantID, offset,
+    // size } slices the host's pData buffer.  Tier-2's
+    // compile pipeline accepts 32-bit overrides; sizes
+    // other than 1/2/4 fall back to a zero-padded read
+    // into a u32 LE bit pattern.  Bool spec constants
+    // accept any non-zero byte as `true`.
+    let mut spec_overrides: Vec<(u32, u32)> = Vec::new();
+    if !info.stage.p_specialization_info.is_null() {
+        let sp = &*info.stage.p_specialization_info;
+        if !sp.p_map_entries.is_null() && sp.map_entry_count > 0 {
+            let data_slice = if !sp.p_data.is_null() && sp.data_size > 0 {
+                std::slice::from_raw_parts(
+                    sp.p_data as *const u8, sp.data_size)
+            } else {
+                &[]
+            };
+            let entries = std::slice::from_raw_parts(
+                sp.p_map_entries, sp.map_entry_count as usize);
+            for entry in entries {
+                let off = entry.offset as usize;
+                let sz = entry.size;
+                if off > data_slice.len() {
+                    continue;
                 }
-            }
-        }
-        let blob = aqueduct_gpu::Tier2ComputeStateBlob {
-            local_size_x: local_size.map(|(x, _, _)| x).unwrap_or(1),
-            local_size_y: local_size.map(|(_, y, _)| y).unwrap_or(1),
-            local_size_z: local_size.map(|(_, _, z)| z).unwrap_or(1),
-            ssbo_binding_count,
-            workgroup_size,
-            spec_overrides,
-            uses_barrier,
-        };
-        let Ok(bytes) = postcard::to_allocvec(&blob) else { continue };
-
-        if !dev.instance.is_null() {
-            let inst = &*(dev.instance as *const AtriumInstance);
-            if let Some(client) = inst.client.as_ref() {
-                if let Ok(mut c) = client.lock() {
-                    let _ = c.create_pipeline_with_id(
-                        id,
-                        aqueduct_gpu::payloads::PipelineKind::Compute,
-                        vec![cs_rid],
-                        bytes,
-                    );
-                }
+                let avail = data_slice.len() - off;
+                let take = sz.min(avail).min(4);
+                let mut bytes = [0u8; 4];
+                bytes[..take].copy_from_slice(&data_slice[off..off + take]);
+                spec_overrides.push((entry.constant_id, u32::from_le_bytes(bytes)));
             }
         }
     }
-    VK_SUCCESS
+    let blob = aqueduct_gpu::Tier2ComputeStateBlob {
+        local_size_x: local_size.map(|(x, _, _)| x).unwrap_or(1),
+        local_size_y: local_size.map(|(_, y, _)| y).unwrap_or(1),
+        local_size_z: local_size.map(|(_, _, z)| z).unwrap_or(1),
+        ssbo_binding_count,
+        workgroup_size,
+        spec_overrides,
+        uses_barrier,
+    };
+    let bytes = postcard::to_allocvec(&blob).map_err(|_| VK_ERROR_INITIALIZATION_FAILED)?;
+    let mut client = client.lock().map_err(|_| VK_ERROR_DEVICE_LOST)?;
+    let result = client.create_pipeline_with_id(id, aqueduct_gpu::payloads::PipelineKind::Compute, vec![cs_rid], bytes);
+    if strict { result.map_err(|_| VK_ERROR_INITIALIZATION_FAILED) } else { Ok(()) }
 }
 
 /// `vkCmdDispatch` — push a `Dispatch` FrameOp.
@@ -7801,7 +7845,8 @@ pub unsafe extern "C" fn vkInvalidateMappedMemoryRanges(
     for t in &tasks {
         match client.read_buffer(t.buffer_id, t.buf_offset, t.size) {
             Ok(bytes) => pulled.push((t.memory, t.mem_offset, bytes)),
-            Err(_)    => { /* leave stale */ }
+            Err(_) if client.checked_compute() => return VK_ERROR_DEVICE_LOST,
+            Err(_) => {}
         }
     }
     drop(client);
@@ -7871,7 +7916,7 @@ pub unsafe extern "C" fn vkQueueSubmit(
     // Make the app's pre-frame host writes (persistently-mapped
     // HOST_COHERENT buffers) visible to the daemon before it runs
     // this frame's compute / draws.
-    flush_host_buffers_to_daemon(dev);
+    if !flush_host_buffers_to_daemon(dev) && inst.checked_compute { return VK_ERROR_DEVICE_LOST; }
 
     // Walk each VkSubmitInfo. Stride is 72 bytes.
     let submits_base = p_submits as *const u8;
@@ -7890,16 +7935,18 @@ pub unsafe extern "C" fn vkQueueSubmit(
             // (per Vk spec, post-submit a cmdbuf re-enters
             // Executable; vkBegin will reset it for the next
             // recording).
-            let snapshot = std::mem::replace(
-                &mut cb.frame,
-                aqueduct_gpu::frame::FrameBuilder::new(ATRIUM_CMDBUF_INITIAL_CAPACITY),
-            );
+            let snapshot = if inst.checked_compute { cb.frame.clone() } else {
+                std::mem::replace(&mut cb.frame,
+                    aqueduct_gpu::frame::FrameBuilder::new(ATRIUM_CMDBUF_INITIAL_CAPACITY))
+            };
             if snapshot.is_empty() { continue; }
 
-            let Ok(mut c) = client_mu.lock() else { continue; };
+            let Ok(mut c) = client_mu.lock() else { return VK_ERROR_DEVICE_LOST; };
             dev.timeline.set(dev.timeline.get() + 1);
             let timeline = dev.timeline.get();
-            let _ = c.submit_frame(dev.fence, snapshot, timeline);
+            if c.submit_frame(dev.fence, snapshot, timeline).is_err() && inst.checked_compute {
+                return VK_ERROR_DEVICE_LOST;
+            }
         }
     }
     // Spec: signal the supplied VkFence once the submitted work
@@ -7963,7 +8010,7 @@ pub unsafe extern "C" fn vkQueueSubmit2(
 
     // Make the app's pre-frame host writes visible to the daemon
     // (see vkQueueSubmit).
-    flush_host_buffers_to_daemon(dev);
+    if !flush_host_buffers_to_daemon(dev) && inst.checked_compute { return VK_ERROR_DEVICE_LOST; }
 
     const SUBMIT_INFO_2_STRIDE: usize = 64;
     const CMDBUF_INFO_STRIDE: usize = 32;
@@ -7978,15 +8025,17 @@ pub unsafe extern "C" fn vkQueueSubmit2(
             let cb_handle = std::ptr::read_unaligned(cbi.add(16) as *const VkCommandBuffer);
             if cb_handle.is_null() { continue; }
             let cb = &mut *(cb_handle as *mut AtriumCommandBuffer);
-            let snapshot = std::mem::replace(
-                &mut cb.frame,
-                aqueduct_gpu::frame::FrameBuilder::new(ATRIUM_CMDBUF_INITIAL_CAPACITY),
-            );
+            let snapshot = if inst.checked_compute { cb.frame.clone() } else {
+                std::mem::replace(&mut cb.frame,
+                    aqueduct_gpu::frame::FrameBuilder::new(ATRIUM_CMDBUF_INITIAL_CAPACITY))
+            };
             if snapshot.is_empty() { continue; }
-            let Ok(mut c) = client_mu.lock() else { continue; };
+            let Ok(mut c) = client_mu.lock() else { return VK_ERROR_DEVICE_LOST; };
             dev.timeline.set(dev.timeline.get() + 1);
             let timeline = dev.timeline.get();
-            let _ = c.submit_frame(dev.fence, snapshot, timeline);
+            if c.submit_frame(dev.fence, snapshot, timeline).is_err() && inst.checked_compute {
+                return VK_ERROR_DEVICE_LOST;
+            }
         }
     }
     // Same fence-signal contract as vkQueueSubmit (see comment
@@ -8064,6 +8113,7 @@ pub unsafe extern "C" fn vkCreateInstance(
     let mut inst = Box::new(AtriumInstance {
         loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
         client:  None,
+        checked_compute: false,
         devices: Vec::new(),
     });
     let inst_ptr: *mut AtriumInstance = &mut *inst;
@@ -8078,6 +8128,7 @@ pub unsafe extern "C" fn vkCreateInstance(
             backend_generation: backend.generation,
             instance:           inst_ptr,
         });
+        inst.checked_compute = client.checked_compute();
         inst.client = Some(std::sync::Mutex::new(client));
         inst.devices.push(Box::into_raw(pd));
     }

@@ -132,7 +132,11 @@ impl GpuClient {
         let region_id = self.alloc_id()?;
         let req = MemoryCreatePayload { region_id, size, usage };
         self.send(OP_GPU_MEMORY_CREATE, flag::RESPONSE_EXPECTED, &req)?;
-        self.recv_response(OP_GPU_MEMORY_CREATE)
+        if self.checked_compute() {
+            self.recv_checked_response(OP_GPU_MEMORY_CREATE)
+        } else {
+            self.recv_response(OP_GPU_MEMORY_CREATE)
+        }
     }
 
     /// Destroy a memory region. Fire-and-forget; failures surface
@@ -200,7 +204,7 @@ impl GpuClient {
     /// Create a buffer. ID is pre-assigned. Returns it.
     pub fn create_buffer(&mut self, mut params: BufferCreatePayload) -> GpuClientResult<ResourceId> {
         params.buffer_id = self.alloc_id()?;
-        self.send(OP_GPU_BUFFER_CREATE, 0, &params)?;
+        self.send_mutation(OP_GPU_BUFFER_CREATE, &params)?;
         Ok(params.buffer_id)
     }
 
@@ -223,7 +227,7 @@ impl GpuClient {
         let req = aqueduct_gpu::payloads::BufferWritePayload {
             buffer_id, offset, bytes,
         };
-        self.send(aqueduct_gpu::opcodes::OP_GPU_BUFFER_WRITE, 0, &req)
+        self.send_mutation(aqueduct_gpu::opcodes::OP_GPU_BUFFER_WRITE, &req)
     }
 
     /// Inline buffer-content read.  Symmetric to [`write_buffer`].
@@ -279,7 +283,7 @@ impl GpuClient {
     pub fn create_fence(&mut self) -> GpuClientResult<ResourceId> {
         let fence_id = self.alloc_id()?;
         let req = FenceCreatePayload { fence_id };
-        self.send(OP_GPU_FENCE_CREATE, 0, &req)?;
+        self.send_mutation(OP_GPU_FENCE_CREATE, &req)?;
         Ok(fence_id)
     }
 
@@ -348,7 +352,7 @@ impl GpuClient {
     ) -> GpuClientResult<ResourceId> {
         let pipeline_id = self.alloc_id()?;
         let req = PipelineCreatePayload { pipeline_id, kind, shaders, state_blob };
-        self.send(OP_GPU_PIPELINE_CREATE, 0, &req)?;
+        self.send_mutation(OP_GPU_PIPELINE_CREATE, &req)?;
         Ok(pipeline_id)
     }
 
@@ -366,7 +370,7 @@ impl GpuClient {
         state_blob: Vec<u8>,
     ) -> GpuClientResult<()> {
         let req = PipelineCreatePayload { pipeline_id, kind, shaders, state_blob };
-        self.send(OP_GPU_PIPELINE_CREATE, 0, &req)
+        self.send_mutation(OP_GPU_PIPELINE_CREATE, &req)
     }
 
     /// Destroy a pipeline.
@@ -394,7 +398,7 @@ impl GpuClient {
             timeline,
             command_buf: builder.into_buf(),
         };
-        self.send(OP_GPU_SUBMIT_FRAME, 0, &req)
+        self.send_mutation(OP_GPU_SUBMIT_FRAME, &req)
     }
 
     /// Wait for a fence to signal. Returns `Ok(true)` if signalled,
@@ -515,6 +519,29 @@ impl GpuClient {
 
     fn alloc_id(&mut self) -> GpuClientResult<ResourceId> {
         self.ids.next().ok_or(GpuClientError::IdNamespaceExhausted)
+    }
+
+    /// A checked compute worker acknowledges completion or rejection on the same
+    /// opcode. Other backends retain the original one-way messages.
+    fn send_mutation<T: serde::Serialize>(&mut self, op: u16, payload: &T) -> GpuClientResult<()> {
+        if !self.checked_compute() {
+            return self.send(op, 0, payload);
+        }
+        self.send(op, flag::RESPONSE_EXPECTED, payload)?;
+        self.recv_checked_response(op)
+    }
+
+    fn recv_checked_response<T: serde::de::DeserializeOwned>(&mut self, op: u16) -> GpuClientResult<T> {
+        let result: Result<T, String> = self.recv_response(op)?;
+        result.map_err(|diagnostic| GpuClientError::Validation {
+            opcode: op, resource_id: None, diagnostic,
+        })
+    }
+
+    /// This connection executes checked compute work synchronously.
+    pub fn checked_compute(&self) -> bool {
+        self.handshake.as_ref().is_some_and(|h|
+            h.caps & HandshakeResponse::CAPS_CHECKED_COMPUTE != 0)
     }
 
     fn send<T: serde::Serialize>(&mut self, op: u16, flags: u16, payload: &T) -> GpuClientResult<()> {

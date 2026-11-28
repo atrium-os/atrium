@@ -67,6 +67,8 @@ pub struct ImageRecord {
 pub struct BufferRecord {
     /// Backing memory region ID.
     pub backing_region: ResourceId,
+    /// Offset of the buffer within its backing memory region.
+    pub region_offset: u64,
     /// Buffer size in bytes.
     pub size: u64,
 }
@@ -152,6 +154,13 @@ impl ResourceTable {
     pub fn insert_buffer(&mut self, id: ResourceId, rec: BufferRecord) {
         self.buffers.insert(id, rec);
     }
+    /// Native buffers have distinct GPU allocations, so overlapping Vulkan
+    /// bindings cannot yet provide shared storage.
+    pub fn buffer_overlaps(&self, region: ResourceId, start: u64, end: u64) -> bool {
+        self.buffers.values().any(|b| b.backing_region == region && b.region_offset < end
+            && start < b.region_offset.saturating_add(b.size))
+    }
+
     /// Remove a buffer record.
     pub fn remove_buffer(&mut self, id: ResourceId) -> bool {
         self.buffers.remove(&id).is_some()
@@ -257,7 +266,7 @@ mod tests {
         let mut t = ResourceTable::new();
         let i = id(0x10);
         assert!(t.get_buffer(i).is_none());
-        t.insert_buffer(i, BufferRecord { backing_region: id(0x1), size: 64 });
+        t.insert_buffer(i, BufferRecord { backing_region: id(0x1), region_offset: 0, size: 64 });
         assert!(t.get_buffer(i).is_some());
         assert!(t.remove_buffer(i));
         assert!(!t.remove_buffer(i), "double-remove returns false");
@@ -278,7 +287,7 @@ mod tests {
     fn live_count_sums_all_kinds() {
         let mut t = ResourceTable::new();
         t.insert_memory(id(1), MemoryRecord { size: 4096, usage: 1, atrium_gpu_token: [0; 32] });
-        t.insert_buffer(id(2), BufferRecord { backing_region: id(1), size: 64 });
+        t.insert_buffer(id(2), BufferRecord { backing_region: id(1), region_offset: 0, size: 64 });
         t.insert_fence(id(3));
         assert_eq!(t.live_count(), 3);
     }

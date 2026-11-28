@@ -9,7 +9,7 @@
 //!
 //! Usage:
 //!     aqueduct-gpu-host [--socket /tmp/aqueduct-gpu.sock]
-//!                       [--backend stub|software|moltenvk|tier2]
+//!                       [--backend stub|software|moltenvk|tier2|rdna4]
 //!                       [--tier2]
 //!                       [--cache-root PATH]
 //!                       [--compile-binary PATH]
@@ -102,6 +102,8 @@ enum BackendKind {
     /// assigns, gated on tier-equivalence certification. Requires
     /// `--tier2`. See docs/spec/energy-policy.md §"Acting on the verdict".
     Routing,
+    /// Per-connection native R9700 compute worker using the GPU service.
+    Rdna4,
 }
 
 impl BackendKind {
@@ -112,9 +114,10 @@ impl BackendKind {
             "moltenvk" => BackendKind::MoltenVk,
             "tier2"    => BackendKind::Tier2,
             "routing"  => BackendKind::Routing,
+            "rdna4"    => BackendKind::Rdna4,
             other => return Err(anyhow!(
                 "unknown --backend {other:?}; \
-                 valid: stub | software | moltenvk | tier2 | routing"
+                 valid: stub | software | moltenvk | tier2 | routing | rdna4"
             )),
         })
     }
@@ -185,7 +188,10 @@ fn parse_args() -> Result<Args> {
     // which portcullisd starts with no arguments): a Tier-2 worker on
     // fd 0, its shader cache in the jail's own tmpfs, the compiler
     // beside it.
-    if is_worker_argv0() {
+    if worker_named("aqueduct-gpu-rdna4-worker") {
+        transport = Transport::Stdin;
+        backend = BackendKind::Rdna4;
+    } else if worker_named("aqueduct-gpu-worker") {
         let compiler = std::env::current_exe().ok()
             .map(|e| e.with_file_name("atrium-spv-compile"))
             .unwrap_or_else(|| PathBuf::from("/bin/atrium-spv-compile"));
@@ -307,6 +313,10 @@ fn parse_args() -> Result<Args> {
              device model against measured GPU time)"
         ));
     }
+    if backend == BackendKind::Rdna4 &&
+        (transport != Transport::Stdin || tier2 || device_profile.is_some()) {
+        anyhow::bail!("rdna4 requires one stdin worker, without a Tier-2 registry or cost model");
+    }
     if backend == BackendKind::Tier2 && !tier2 {
         return Err(anyhow!(
             "--backend tier2 requires --tier2 (the matching \
@@ -350,9 +360,9 @@ fn parse_args() -> Result<Args> {
     })
 }
 
-fn is_worker_argv0() -> bool {
+fn worker_named(name: &str) -> bool {
     std::env::args().next().map(|a| {
-        std::path::Path::new(&a).file_name().map(|f| f == "aqueduct-gpu-worker").unwrap_or(false)
+        std::path::Path::new(&a).file_name().map(|f| f == name).unwrap_or(false)
     }).unwrap_or(false)
 }
 
@@ -448,6 +458,12 @@ fn make_backend(
         }
     }
     match kind {
+        #[cfg(target_os = "freebsd")]
+        BackendKind::Rdna4 => Ok(Arc::new(
+            aqueduct_gpu_host::tier3_rdna4::Rdna4Backend::open().map_err(anyhow::Error::msg)?
+        )),
+        #[cfg(not(target_os = "freebsd"))]
+        BackendKind::Rdna4 => anyhow::bail!("native RDNA4 execution requires the FreeBSD GPU service"),
         BackendKind::Stub     => Ok(finish(StubBackend::new(), &device_profile, route, calibrate)),
         BackendKind::Software => Ok(finish(SoftwareBackend::new(), &device_profile, route, calibrate)),
         BackendKind::MoltenVk => match MoltenVkBackend::new() {

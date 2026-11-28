@@ -84,6 +84,10 @@ impl HandshakeResponse {
     /// (Bring-up: yes; thin-client/headless host: no.)
     pub const CAPS_COMPOSITION:     u64 = 1 << 4;
 
+    /// Compute-only executor acknowledges resource creation, writes and submits.
+    /// A successful submit response means its device fence has completed.
+    pub const CAPS_CHECKED_COMPUTE: u64 = 1 << 5;
+
     // ─── Tier-1 software backend capabilities ─────────────────────
     //
     // Bits set by SoftwareBackend (`aqueduct-gpu-host`) to advertise

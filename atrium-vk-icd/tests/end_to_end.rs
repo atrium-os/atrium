@@ -2948,3 +2948,57 @@ fn proc_addr_resolves_three_entry_points() {
     assert!(lookup(b"vkDestroyInstance\0").is_some());
     assert!(lookup(b"vkEnumeratePhysicalDevices\0").is_some());
 }
+
+#[test]
+fn checked_map_returns_the_read_error_without_publishing_a_pointer() {
+    use aqueduct_gpu::{backends::{BackendId, GpuVendor}, ids::ResourceId, payloads::HandshakeResponse};
+    use atrium_vk_icd::{vkAllocateMemory, vkBindBufferMemory, vkCreateBuffer, vkCreateDevice,
+        vkDestroyBuffer, vkDestroyDevice, vkFreeMemory, vkMapMemory};
+    use std::os::unix::net::UnixListener;
+
+    // The default Backend::buffer_read_bytes reports an unsupported read.
+    struct RefuseRead;
+    impl Backend for RefuseRead {
+        fn identity(&self) -> BackendId { BackendId::new(GpuVendor::Software, 0) }
+        fn caps(&self) -> u64 { HandshakeResponse::CAPS_CHECKED_COMPUTE }
+        fn max_frame_bytes(&self) -> u32 { 4096 }
+        fn max_fences_inflight(&self) -> u32 { 1 }
+        fn allocate_memory(&self, _: u64, _: u8) -> [u8; 32] { [0; 32] }
+        fn submit_frame(&self, _: ResourceId, _: u64, _: &[u8]) -> bool { false }
+    }
+    let sock = tmp_socket("checked-map");
+    let _env = EnvLock::set(&sock);
+    let listener = UnixListener::bind(&sock).unwrap();
+    let worker = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let conn = aqueduct::Connection::wrap(stream).unwrap();
+        aqueduct_gpu_host::Session::new(conn, Arc::new(RefuseRead)).run().unwrap();
+    });
+    // SAFETY: All FFI pointers refer to correctly sized, aligned Vulkan structs
+    // and live handles for this instance. No returned mapping is dereferenced.
+    unsafe {
+        let mut instance = std::ptr::null_mut();
+        assert_eq!(vkCreateInstance(std::ptr::null(), std::ptr::null(), &mut instance), 0);
+        let mut count = 1;
+        let mut pd = std::ptr::null_mut();
+        assert_eq!(vkEnumeratePhysicalDevices(instance, &mut count, &mut pd), 0);
+        let mut device = std::ptr::null_mut();
+        assert_eq!(vkCreateDevice(pd, std::ptr::null(), std::ptr::null(), &mut device), 0);
+        let buffer_info = ash::vk::BufferCreateInfo::default().size(4).usage(ash::vk::BufferUsageFlags::STORAGE_BUFFER);
+        let alloc_info = ash::vk::MemoryAllocateInfo::default().allocation_size(4);
+        let mut buffer = 0;
+        let mut memory = 0;
+        assert_eq!(vkCreateBuffer(device, (&raw const buffer_info).cast(), std::ptr::null(), &mut buffer), 0);
+        assert_eq!(vkAllocateMemory(device, (&raw const alloc_info).cast(), std::ptr::null(), &mut memory), 0);
+        assert_eq!(vkBindBufferMemory(device, buffer, memory, 0), 0);
+        let mut mapped = std::ptr::dangling_mut();
+        assert_eq!(vkMapMemory(device, memory, 0, 4, 0, &mut mapped), ash::vk::Result::ERROR_DEVICE_LOST.as_raw());
+        assert!(mapped.is_null());
+        vkDestroyBuffer(device, buffer, std::ptr::null());
+        vkFreeMemory(device, memory, std::ptr::null());
+        vkDestroyDevice(device, std::ptr::null());
+        vkDestroyInstance(instance, std::ptr::null());
+    }
+    worker.join().unwrap();
+    std::fs::remove_file(sock).unwrap();
+}
