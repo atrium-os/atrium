@@ -338,6 +338,7 @@ dependencies = [
  "pergola",
  "pergola-richtext",
  "portcullis-ipc",
+ "portcullis-peer",
  "praeco",
  "psl",
  "rsa",
@@ -2480,6 +2481,7 @@ name = "officina-text"
 version = "0.1.0"
 dependencies = [
  "atrium-fonts",
+ "hyphenation",
  "navigator-fontset",
  "officina-core",
  "officina-pict",
