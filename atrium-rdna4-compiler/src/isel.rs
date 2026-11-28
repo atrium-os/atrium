@@ -1666,6 +1666,11 @@ impl<'a> Isel<'a> {
     /// at the pixel centre, or the provoking vertex's value for flat ones.
     fn ps_inputs(&mut self) -> Result<(), Error> {
         let f = self.f;
+        // Loads and quad shuffles need helper lanes even when the source pixel
+        // is uncovered. Restore exact coverage before running the shader body.
+        let coverage = O::R(self.vreg(Class::S, 1), 0);
+        self.salu("S_MOV_B32", coverage, vec![O::Exec]);
+        self.salu("S_WQM_B32", O::Exec, vec![coverage]);
         let mask = O::PS(self.abi.user_base() + self.abi.user_sgprs());
         self.salu("S_MOV_B32", O::PS(M0), vec![mask]);
         let mut raw = vec![];
@@ -1702,6 +1707,7 @@ impl<'a> Isel<'a> {
                 }
             }
         }
+        self.salu("S_MOV_B32", O::Exec, vec![coverage]);
         Ok(())
     }
 

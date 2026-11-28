@@ -311,6 +311,21 @@ to 4 under the original tolerance. The centre matched exactly. At (19,20)
 the remaining discrepancy was alpha: `0x801d06dc` versus `0xff1d06dc`.
 All 3,368 exterior pixels still matched.
 
+The remaining four interior pixels belonged to 2×2 quads whose top-left
+lane lay outside the triangle. The fragment shader obtained its flat input
+from that lane. The compiler now saves the exact execution mask, enables
+whole-quad execution for fragment input interpolation, and restores exact
+coverage before running the shader body. The regenerated varying shader
+added three instructions. The client, oracle and tolerance otherwise used
+the same 1×1 draw state.
+
+On the same physical R9700, both draws and both pixel comparisons passed
+(4/4). Each had zero wrong interior samples out of 600 and zero wrong
+exterior samples out of 3,368. The solid centre was `0xff00ffff` and the
+interpolated centre was `0xff365b6e`. The clone retains
+`/root/runs/20261128T135408Z.log` and its matching `.kern`. Guest unload,
+host driver restoration and release of group 1 completed at 19:25 IST.
+
 ## 5. Log
 
 - **2026-11-12, stage 1 done.** First bare-metal boot: bundle `03715a5` booted via
