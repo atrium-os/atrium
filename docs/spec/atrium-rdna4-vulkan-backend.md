@@ -144,9 +144,17 @@ served only to check the host toolchain.
 The first ICD built on Hostkey with the guest's 16.0 SDK, from Atrium
 `0b3a7c8cb`, had SHA-256
 `e6dfc6792583d5ed45d17cd2b125d51744ca49d9506352ebf9e91727de160c6b`.
-It passed the ELF packaging check and all 9 Vulkan CPU checks on a disposable
-copy of the commissioned guest. Its 256-byte framebuffer matched the
-reference above. The physical 12/12 gate used the Mac-built 16.0 ICD.
+It passed the ELF packaging check. In a paired run on the same disposable
+guest disk, both the Tier-2 and physical R9700 runs verified the installed
+ICD against that digest. Tier-2 passed 9/9 and the R9700 passed 12/12.
+All 256 hardware readback bytes matched both the fresh guest CPU frame and
+the Mac reference above. The kernel retired one graphics submission by
+interrupt on queue `uq0` at sequence 1, fence 1, with zero faults or hangs.
+The host restored `amdgpu` and `snd_hda_intel`, cleared both overrides, and
+released group 1 and the host lock at 22:12:02 IST on 2026-11-28.
+The Mac captures are `hostbuilt-paired-cpu-i068vjo3` and
+`hostbuilt-paired-r9700-os0nbqu7` under `~/src/vaahana/target/atrium-hostkey-amd64`.
+
 On the Ubuntu host, run
 `/home/vaahana/atrium-host-build.caNVzjuI/build-icd-fbsd16.sh` to reproduce
 the local build. The helper takes the common Hostkey lock, uses the shared
