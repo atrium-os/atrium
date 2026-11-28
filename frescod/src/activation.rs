@@ -381,6 +381,9 @@ pub struct Callers {
 /// The uids that may bind slots: `FRESCOD_SLOT_UIDS` (comma separated),
 /// else the user `_limen`.
 pub fn binders() -> Vec<u32> {
+    if let Some(ids) = launcher_peers() {
+        return ids.get("_limen").copied().into_iter().collect();
+    }
     if let Ok(s) = std::env::var("FRESCOD_SLOT_UIDS") {
         return s.split(',').filter_map(|u| u.trim().parse().ok()).collect();
     }
@@ -434,6 +437,9 @@ pub fn bind_slot(comp: &Mutex<fresco_scene_server::window::Compositor>, b: &fres
 
 /// Forum's uid: FRESCOD_FORUM_UID, else `_forum`'s.
 pub fn forum_uid() -> Option<u32> {
+    if let Some(ids) = launcher_peers() {
+        return ids.get("_forum").copied();
+    }
     match std::env::var("FRESCOD_FORUM_UID") {
         Ok(s) => s.trim().parse().ok(),
         Err(_) => uid_of("_forum"),
@@ -456,6 +462,10 @@ pub const DEFAULT_CONSUMERS: &[(&str, &[u8])] = &[
     // limend, for Files' "Show in Files" (scrinium.md §4.5).
     ("_limen", &[purpose::SHOW]),
 ];
+
+#[path = "activation/peers.rs"]
+mod peers;
+pub(crate) use peers::launcher_peers;
 
 /// A purpose by its name in `FRESCOD_ACTIVATION_UIDS`, or its number.
 fn purpose_named(n: &str) -> Option<u8> {
@@ -529,6 +539,9 @@ pub fn may_spend(may: &Option<Vec<u8>>, p: u8) -> bool {
 }
 
 pub fn consumers() -> Consumers {
+    if let Some(ids) = launcher_peers() {
+        return named_consumers(|name| ids.get(name).copied());
+    }
     if let Ok(s) = std::env::var("FRESCOD_ACTIVATION_UIDS") {
         let c = parse_consumers(&s);
         for (u, _) in c.iter().filter(|(_, p)| p.is_none()) {
@@ -536,9 +549,13 @@ pub fn consumers() -> Consumers {
         }
         return c;
     }
+    named_consumers(uid_of)
+}
+
+fn named_consumers(resolve: impl Fn(&str) -> Option<u32>) -> Consumers {
     let mut c = Consumers::new();
     for (name, ps) in DEFAULT_CONSUMERS {
-        if let Some(u) = uid_of(name) {
+        if let Some(u) = resolve(name) {
             merge(&mut c, u, Some(ps.to_vec()));
         }
     }
@@ -550,9 +567,14 @@ pub fn consumers() -> Consumers {
 /// separated), else the user `_sigillum-ui`. Read once.
 pub fn sheet_uids() -> &'static [u32] {
     static UIDS: OnceLock<Vec<u32>> = OnceLock::new();
-    UIDS.get_or_init(|| match std::env::var("FRESCOD_SHEET_UIDS") {
-        Ok(s) => s.split(',').filter_map(|u| u.trim().parse().ok()).collect(),
-        Err(_) => uid_of("_sigillum-ui").into_iter().collect(),
+    UIDS.get_or_init(|| {
+        if let Some(ids) = launcher_peers() {
+            return ids.get("_sigillum-ui").copied().into_iter().collect();
+        }
+        match std::env::var("FRESCOD_SHEET_UIDS") {
+            Ok(s) => s.split(',').filter_map(|u| u.trim().parse().ok()).collect(),
+            Err(_) => uid_of("_sigillum-ui").into_iter().collect(),
+        }
     })
 }
 
@@ -622,7 +644,7 @@ pub fn serve(path: &std::path::Path, allowed: Callers, focused: Arc<dyn Fn(u32) 
         // brokers' jails) and the peer uid below are the gate.
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666));
     }
-    eprintln!("frescod: activation tokens on {} for uids {allowed:?}", path.display());
+    eprintln!("frescod: activation tokens on {} for uids {allowed:?} pid={}", path.display(), std::process::id());
     std::thread::Builder::new().name("frescod-activation".into()).spawn(move || {
         for s in listener.incoming().flatten() {
             let uid = crate::socket_server::peer_xucred(&s).map(|(_, u)| u);
@@ -1065,6 +1087,28 @@ mod tests {
         assert_eq!(why(t.consume(1, &enter, 1001, purpose::FILL, YES, |_, _| true)), 0);
         let typed = t.mint(key(0x04, 0, 0));
         assert_eq!(why(t.consume(1, &typed, 1001, purpose::FILL, YES, |_, _| true)), refusal::WRONG_KIND);
+    }
+
+    #[test]
+    fn launcher_supplies_only_named_service_purposes() {
+        let ids = peers::read_peer_ids(|key| Some(match key {
+            "FRESCOD_PEER_SOURCE" => "launcher",
+            "FRESCOD_PEER_PORTCULLIS_UID" => "0",
+            "FRESCOD_PEER_LIMEN_UID" => "45678",
+            "FRESCOD_PEER_SIGILLUM_UI_UID" => "45679",
+            "FRESCOD_PEER_FORUM_UID" => "45680",
+            _ => return None,
+        }.into())).unwrap().unwrap();
+        let c = named_consumers(|name| ids.get(name).copied());
+        assert_eq!(c[&45678], Some(vec![purpose::SHOW]));
+        assert_eq!(c[&45679], Some(vec![purpose::IDENTITY]));
+        assert_eq!(c[&0], Some(vec![purpose::OPEN, purpose::CONSOLE, purpose::APPROVE, purpose::LINK]));
+        assert_eq!(ids.get("_forum"), Some(&45680));
+        assert_eq!(c.len(), 3);
+        assert!(!ids.contains_key("_tabula"));
+        for (name, _) in DEFAULT_CONSUMERS {
+            assert!(peers::PEER_ACCOUNTS.iter().any(|(account, _)| account == name));
+        }
     }
 
     #[test]

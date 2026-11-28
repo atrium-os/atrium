@@ -78,6 +78,34 @@ Domain ownership is fixed:
 | Logging                 | `atrium-log`    | Single structured-log collector (future; see §4.1)                 |
 | Timers                  | `atrium-timer`  | Manifest-driven scheduling (future; see §4.4)                      |
 
+### 3.1 Service account identities at jail entry
+
+A root-owned service manifest can ask the trusted launcher to resolve an
+account on the host before starting a jailed executable. The child receives
+the decimal UID as an environment value. For example, the compositor uses
+this declaration to identify the peer allowed to bind an embedded window:
+
+```toml
+[[exec.env]]
+key = "FRESCOD_PEER_LIMEN_UID"
+account = "_limen"
+```
+
+An entry supplies either a literal `value` or an `account`. A missing required
+account fails launch with its name and environment key. With `optional = true`,
+an absent account omits the key and its corresponding role. An account
+database error still fails launch. Duplicate keys, malformed names and
+conflicting account names that resolve to the same UID also fail. The service
+dry run exercises these lookups. jaild applies the service's existing
+environment allowlist to the resolved request.
+
+Fresco assigns each supplied identity its compiled-in role and activation
+purposes. It compares the supplied UID with the kernel's credentials for
+each accepted connection. For instance, Limen can bind a child viewport
+and consume a Show gesture. A clipboard broker retains only its clipboard
+and drag-and-drop purposes. The identity lookup requires no account database
+in the compositor jail.
+
 ## 4. Gap analysis vs systemd, with placement decisions
 
 For each capability systemd offers that's currently weaker or

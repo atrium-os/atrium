@@ -45,7 +45,65 @@ sh atrium-write/install-write.sh
 
 Record the SSH host-key fingerprint printed on serial. Cleanly reboot the same persistent clone with both `--hostfwd 24222:22` and `--hostfwd 24300:24300` on the VMM command. Port numbers on Hostkey must be reserved by its operator. The VMM binds both forwards to Hostkey loopback. Guest rc starts jaild, its service supervisor, Portcullis, Fresco, the three Forum components and Fenestra. Fenestra creates the separate session jail upon SSH mint.
 
-A pilot clone already commissioned with Daily 2 can upgrade its compositor independently. On the Mac, add `--compositor-only` as the fourth argument to `package-daily.sh`. Copy and verify `atrium-amd64-compositor.tar.gz` as above. In the guest, extract it under `/root`, run `sh /root/atrium-compositor/install-compositor.sh`, cleanly reboot and run `/usr/local/sbin/atrium-dev-check` on ttyu0. The compositor runs in its service jail with a private tmpfs for the 800×600 frame. On this fixed development seat, rc runs a short-lived client under the reserved _ostiarius UID outside a service jail. The Ostiarius login service is disabled for autostart. The client asks Portcullis to launch the declared Forum bar for atriumdev. Before starting the dock, rc matches the returned PID to the kernel jail and the UID to the broker’s session registration. App grants and SSH keys carry over from Daily 2.
+A pilot clone already commissioned with Daily 2 can upgrade its compositor independently. On the Mac, add `--compositor-only` as the fourth argument to `package-daily.sh`. Copy and verify `atrium-amd64-compositor.tar.gz` as above. In the guest, extract it under `/root`, run `sh /root/atrium-compositor/install-compositor.sh`, cleanly reboot and run `/usr/local/sbin/atrium-dev-check` on ttyu0. The package supplies the matched bootstrap, Portcullis daemon and Fresco executables and validates the new manifest and jaild policy before installation. The compositor runs in its service jail with a private tmpfs for the 800×600 frame. On this fixed development seat, rc runs a short-lived client under the reserved _ostiarius UID outside a service jail. The Ostiarius login service is disabled for autostart. The client asks Portcullis to launch the declared Forum bar for atriumdev. Before starting the dock, rc matches the returned PID to the kernel jail and the UID to the broker’s session registration. App grants and SSH keys carry over from Daily 2.
+
+### Launcher-supplied Fresco identities on a commissioned guest
+
+The service launcher looks up the configured accounts on the guest host
+before entering the Fresco jail. The root and Limen identities are required.
+Each present optional service gets its own numeric identity. Fenestra uses
+the resolved `_fenestra` account on the daily seat. The first viewport
+baseline at `c342` used a read-only public account database in the Fresco
+jail. Preserve that kit and its evidence. The second run uses a fresh
+disposable copy and removes that mount from Fresco. Limen retains its own
+read-only database to resolve its nested workers.
+
+On Hostkey, build the visible-scene and Portcullis kit in the next section
+at the new pin. From that same checkout build `atrium-portcullisd-bootstrap`
+with the same Portcullis release flags and build `frescod` with the accepted
+RDNA4 release flags. Use the guest-derived FreeBSD 16.0 sysroot for all
+products. Pass the three actual final release directories to the packager.
+
+```sh
+sh scripts/vaahana-amd64-dev/package-fresco-roles.sh \
+    "$gate_release" "$portcullis_release" "$frescod_release" "$PWD/atrium-fresco-roles.tgz"
+```
+
+Verify the two new archive hashes against the Hostkey build receipts, then
+extract both with `tar --no-same-owner --no-xattrs -xzf` in one fresh
+root-only guest staging directory. Use the second pin's scene kit so its
+own Portcullis receipt covers the exact installed daemon. Commission the
+matched roles **before** commissioning the viewport. This final policy
+includes both its exact peer keys and the ordinary read-only socket path.
+
+```sh
+roles=/root/PRIVATE_STAGING/atrium-fresco-roles
+kit=/root/PRIVATE_STAGING/atrium-physical-scene
+cmp "$roles/bin/portcullisd" "$kit/viewport/bin/portcullisd"
+cmp "$roles/checkout-revision.txt" "$kit/checkout-revision.txt"
+sh "$roles/install-fresco-roles.sh" install
+sh "$kit/viewport/install-portcullis.sh" install
+```
+
+Cleanly reboot the disposable guest. Verify both receipts and the desktop
+before the operator runs the paired viewer and existing live bind checks.
+
+```sh
+roles=/root/PRIVATE_STAGING/atrium-fresco-roles
+kit=/root/PRIVATE_STAGING/atrium-physical-scene
+sh "$roles/install-fresco-roles.sh" verify
+sh "$kit/viewport/install-portcullis.sh" verify
+/usr/local/sbin/atrium-dev-check
+sh "$kit/physical-scene-gate.sh" "$kit" viewport
+```
+
+The role verifier retains the current process environment’s role keys,
+current startup binder record, in-jail file absence checks, Limen hashes
+and purpose-by-purpose socket results in the role kit’s private `state/`.
+It removes an obsolete empty Fresco mountpoint only after the reboot and
+the live mount check. Capture the operator’s working Limen bind and
+wrong-role rejection, normal unprivileged Fenestra login, denial to an
+unrelated UID, and before/after viewport crops with the same boot ID.
 
 ## Socket-only graphics on the physical viewport test guest
 

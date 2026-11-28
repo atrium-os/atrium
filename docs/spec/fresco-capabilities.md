@@ -127,12 +127,24 @@ The VM checks (vm-tactus-check.sh, the probes) run unjailed, so they
 keep working with no change. The exclusive-grant check adds a registry
 file and a policy file to its scratch directory.
 
-## 8. The environment uid lists
+## 8. Service identities
 
-`FRESCOD_SLOT_UIDS`, `NOTIFY_UIDS`, `ACTIVATION_UIDS` and `FORUM_UID`
-name system services, not apps, so they are not in any user's policy.
-This spec leaves them alone. Folding them into Portcullis's
-`system_services` manifest is a separate, later change.
+The jailed service manifest selects `FRESCOD_PEER_SOURCE=launcher`. It
+declares the host account for each service role. The launcher resolves each
+account before jail entry and supplies its decimal UID. Fresco compares the
+kernel-reported socket peer UID with those numbers. The jail needs no
+password database.
+
+Limen may bind slots and consume SHOW. Forum may grant tokens. Sigillum UI
+owns trusted sheets and may consume IDENTITY. The other activation brokers
+receive the purposes assigned in `activation::DEFAULT_CONSUMERS`. The
+Fenestra link admits the resolved `_fenestra` UID only. An absent optional
+account leaves its role unassigned. Malformed or aliased role UIDs disable
+the configured peer grants.
+
+Standalone launchers retain their existing UID overrides. The notification
+layer and the session registry's shell-chrome grants use their existing
+sources independently of these service identities.
 
 ## 9. Build order
 

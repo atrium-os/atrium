@@ -1,15 +1,18 @@
-# Extend only the daily guest's [env].allowed_keys, retaining its other policy.
-/^\[/ { env_section = ($0 == "[env]"); in_keys = 0 }
-env_section && /^allowed_keys = \[$/ {
-    ++arrays
-    in_keys = 1
-    print
-    print "    \"FRESCOD_HEADLESS_PNG\","
-    print "    \"FRESCOD_HEADLESS_OUTPUTS\","
-    print "    \"FRESCOD_HEADLESS_SEAT\","
+# Gather only the shipped compositor keys needed by this daily profile.
+NR==FNR {
+    if ($0 ~ /^key[[:space:]]*=[[:space:]]*"FRESCOD_(PEER_[A-Z_]+|HEADLESS_(PNG|OUTPUTS|SEAT))"[[:space:]]*$/) {
+        split($0,parts,"\""); key=parts[2]
+        if (key in required) bad=1
+        required[key]=1; ordered[++count]=key
+    }
     next
 }
-in_keys && /^\]/ { in_keys = 0 }
-in_keys && /^[[:space:]]*"FRESCOD_HEADLESS_(PNG|OUTPUTS|SEAT)",[[:space:]]*$/ { next }
+/^\[/ { env_section=($0=="[env]"); in_keys=0 }
+env_section && /^allowed_keys = \[$/ { arrays++; in_keys=1; print; next }
+in_keys && /^\]/ {
+    for (i=1;i<=count;i++) if (!(ordered[i] in present)) print "    \"" ordered[i] "\","
+    in_keys=0
+}
+in_keys && /^[[:space:]]*"/ { split($0,parts,"\""); present[parts[2]]=1 }
 { print }
-END { if (arrays != 1) exit 1 }
+END { if (bad || arrays!=1 || count!=13 || in_keys) exit 1 }

@@ -112,6 +112,25 @@ pub fn current_username() -> Option<String> {
     username(unsafe { libc::getuid() })
 }
 
+/// Resolve a configured account in the caller's own account database.
+/// An absent name and a lookup failure have distinct results.
+pub fn account_uid(name: &str) -> io::Result<Option<u32>> {
+    let name = std::ffi::CString::new(name)?;
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut buf = [0u8; 16384];
+    let mut found = std::ptr::null_mut();
+    // SAFETY: name is terminated, and pwd, found and the correctly sized
+    // scratch buffer remain writable throughout this reentrant lookup.
+    let rc = unsafe {
+        libc::getpwnam_r(name.as_ptr(), pwd.as_mut_ptr(), buf.as_mut_ptr().cast(),
+                         buf.len(), &mut found)
+    };
+    if rc != 0 { return Err(io::Error::from_raw_os_error(rc)); }
+    // SAFETY: a non-null result after success is the initialized passwd
+    // record. Copy only its uid before the scratch storage goes away.
+    Ok((!found.is_null()).then(|| unsafe { (*found).pw_uid }))
+}
+
 pub fn username(uid: u32) -> Option<String> {
     let pw = unsafe { libc::getpwuid(uid) };
     if pw.is_null() {

@@ -50,6 +50,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use portcullis_peer::account_uid;
 
 use jaild::protocol::{
     CreateJailRequest, EnvPair, ExecSpec, MountKind, MountSpec, NetworkConfig,
@@ -501,10 +502,60 @@ impl ManifestSocket {
     }
 }
 
+/// Account references in root-owned service manifests are resolved on the host,
+/// before jaild receives the ordinary key/value environment for the jailed exec.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct ManifestEnv {
-    pub key:   String,
-    pub value: String,
+#[serde(untagged, deny_unknown_fields)]
+pub enum ManifestEnv {
+    Literal { key: String, value: String },
+    Account { key: String, account: String, #[serde(default)] optional: bool },
+}
+
+fn resolve_env(entries: &[ManifestEnv], lookup: impl Fn(&str) -> io::Result<Option<u32>>)
+    -> io::Result<Vec<EnvPair>>
+{
+    let mut keys = std::collections::BTreeSet::new();
+    let mut owners = BTreeMap::new();
+    let mut env = Vec::new();
+    for entry in entries {
+        let key = match entry { ManifestEnv::Literal { key, .. } | ManifestEnv::Account { key, .. } => key };
+        if !keys.insert(key) {
+            return Err(io::Error::other(format!("duplicate exec environment key {key}")));
+        }
+        let value = match entry {
+            ManifestEnv::Literal { value, .. } => value.clone(),
+            ManifestEnv::Account { account, optional, .. } => {
+                if account.is_empty() || account.len() > 32
+                    || !account.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+                    || !account.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') {
+                    return Err(io::Error::other(format!("{key}: invalid host account name {account:?}")));
+                }
+                let Some(uid) = lookup(account).map_err(|e| io::Error::other(format!("{key}: account {account}: {e}")))? else {
+                    if *optional { continue; }
+                    return Err(io::Error::other(format!("{key}: required host account {account} not found")));
+                };
+                if (uid == 0) != (account == "root") || uid == u32::MAX {
+                    return Err(io::Error::other(format!("{key}: invalid uid {uid} for {account}")));
+                }
+                if owners.insert(uid, account).is_some_and(|old| old != account) {
+                    return Err(io::Error::other(format!("{key}: different host account names share uid {uid}")));
+                }
+                uid.to_string()
+            }
+        };
+        env.push(EnvPair { key: key.clone(), value });
+    }
+    Ok(env)
+}
+
+impl ManifestExec {
+    pub fn to_exec_spec(&self) -> io::Result<ExecSpec> {
+        Ok(ExecSpec {
+            cwd: None, groups: vec![], path: self.path.clone(), argv: self.argv.clone(),
+            uid: self.uid, gid: self.gid, env: resolve_env(&self.env, account_uid)?,
+            stdio: false, listen: vec![], ready: false,
+        })
+    }
 }
 
 impl ServiceManifest {
@@ -516,9 +567,39 @@ impl ServiceManifest {
         Ok(m)
     }
 
+    /// Preserve the prepared mounts, listeners and per-instance environment.
+    /// Only trusted account references change when a service is restarted.
+    pub(crate) fn relaunch_request(&self, saved: &CreateJailRequest) -> io::Result<CreateJailRequest> {
+        self.relaunch_with(saved, account_uid)
+    }
+
+    fn relaunch_with(&self, saved: &CreateJailRequest, lookup: impl Fn(&str) -> io::Result<Option<u32>>)
+        -> io::Result<CreateJailRequest>
+    {
+        let mut request = saved.clone();
+        if let Some(source) = &self.exec {
+            let keys: std::collections::BTreeSet<_> = source.env.iter().filter_map(|e| match e {
+                ManifestEnv::Account { key, .. } => Some(key.as_str()),
+                _ => None,
+            }).collect();
+            if !keys.is_empty() {
+                let exec = request.exec.as_mut().ok_or_else(|| io::Error::other("missing prepared exec"))?;
+                let fresh = resolve_env(&source.env, lookup)?;
+                exec.env.retain(|p| !keys.contains(p.key.as_str()));
+                exec.env.extend(fresh.into_iter().filter(|p| keys.contains(p.key.as_str())));
+            }
+        }
+        Ok(request)
+    }
+
     /// Translate to the wire-protocol type.
-    pub fn to_create_request(&self) -> CreateJailRequest {
-        CreateJailRequest {
+    pub fn to_create_request(&self) -> io::Result<CreateJailRequest> {
+        let mut exec = self.exec.as_ref().map(ManifestExec::to_exec_spec).transpose()?;
+        if let Some(e) = &mut exec {
+            e.listen = self.sockets.iter().map(|k| k.path.clone()).collect();
+            e.ready = self.ready.as_ref().is_some_and(|r| r.notify);
+        }
+        Ok(CreateJailRequest {
             class: None,
             devices: vec![],
             rctl: None,
@@ -534,20 +615,7 @@ impl ServiceManifest {
                 size_mb: None,
                 owner: None,
             }).collect(),
-            exec: self.exec.as_ref().map(|e| ExecSpec { cwd: None,
-                groups: vec![],
-                path: e.path.clone(),
-                argv: e.argv.clone(),
-                uid:  e.uid,
-                gid:  e.gid,
-                env:  e.env.iter().map(|p| EnvPair {
-                    key:   p.key.clone(),
-                    value: p.value.clone(),
-                }).collect(),
-                stdio: false,
-                listen: self.sockets.iter().map(|k| k.path.clone()).collect(),
-                ready: self.ready.as_ref().is_some_and(|r| r.notify),
-            }),
+            exec,
             hostname: None,
             hostid: None,
             hostuuid: None,
@@ -557,7 +625,7 @@ impl ServiceManifest {
             devfs_grant: None,
             devfs_grants: vec![],
             fuse: None,
-        }
+        })
     }
 }
 
@@ -713,6 +781,72 @@ mod tests {
     }
 
     #[test]
+    fn account_environment_is_one_purpose_specific_uid_per_declared_key() {
+        let parse = |s: &str| toml::from_str::<ManifestEnv>(s).unwrap();
+        let source = parse("key='PEER_SOURCE'\nvalue='launcher'");
+        let limen = parse("key='SLOT_UID'\naccount='_limen'");
+        let sig = parse("key='SHEET_UID'\naccount='_sigillum-ui'\noptional=true");
+        let entries = [source, limen.clone(), sig.clone()];
+        let env = resolve_env(&entries, |name| Ok((name == "_limen").then_some(65022))).unwrap();
+        assert_eq!(env.iter().map(|p| (&*p.key, &*p.value)).collect::<Vec<_>>(),
+                   [("PEER_SOURCE", "launcher"), ("SLOT_UID", "65022")]);
+        assert!(resolve_env(&entries, |_| Ok(None)).unwrap_err().to_string().contains("required host account _limen"));
+        assert!(resolve_env(&[sig.clone()], |_| Err(io::Error::other("offline"))).is_err());
+        assert!(resolve_env(&[limen.clone(), sig], |_| Ok(Some(65022))).is_err());
+        assert!(resolve_env(&[limen.clone(), limen.clone()], |_| Ok(Some(65022))).is_err());
+        assert!(resolve_env(&[limen], |_| Ok(Some(0))).is_err());
+        let root = parse("key='BROKER_UID'\naccount='root'");
+        assert_eq!(resolve_env(&[root], account_uid).unwrap()[0].value, "0");
+        for bad in ["key='K'\naccount='_limen'\nvalue='65022'", "key='K'\naccount='_limen'\noptinal=true",
+                    "key='K'\nvalue='65022'\noptional=true"] {
+            assert!(toml::from_str::<ManifestEnv>(bad).is_err(), "{bad}");
+        }
+        for bad in ["", "0", "-root", "_one,root", "../_limen"] {
+            let bad = parse(&format!("key='K'\naccount={bad:?}"));
+            assert!(resolve_env(&[bad], |_| panic!("invalid names never reach NSS")).is_err());
+        }
+    }
+
+    #[test]
+    fn shipped_fresco_role_keys_translate_and_pass_the_shipped_jaild_policy() {
+        let mut m: ServiceManifest = toml::from_str(include_str!("../../../frescod/etc/services.d/40-atrium-frescod.toml")).unwrap();
+        let policy = toml::from_str(include_str!("../../../etc/jaild.policy.toml")).unwrap();
+        let exec = m.exec.as_mut().unwrap();
+        let roles = ["PORTCULLIS", "LIMEN", "FORUM", "TABULA", "SHARE", "PRAECO", "ARCA_UI", "SIGILLUM_UI", "FENESTRA"];
+        let accounts = ["root", "_limen", "_forum", "_tabula", "_share", "_praeco", "_arca-ui", "_sigillum-ui", "_fenestra"];
+        for (role, name) in roles.iter().zip(accounts) {
+            assert!(exec.env.iter().any(|e| matches!(e, ManifestEnv::Account { key, account, .. }
+                if key == &format!("FRESCOD_PEER_{role}_UID") && account == name)), "{role}");
+        }
+        let env = resolve_env(&exec.env, |name| Ok(accounts.iter().position(|n| *n == name).map(|i| i as u32))).unwrap();
+        exec.env.clear();
+        let mut req = m.to_create_request().unwrap();
+        req.exec.as_mut().unwrap().env = env;
+        jaild::validator::validate_create(&req, &policy).unwrap();
+        for legacy in ["FRESCOD_SLOT_UIDS", "FRESCOD_SHEET_UIDS", "FRESCOD_ACTIVATION_UIDS", "FRESCOD_FORUM_UID"] {
+            assert!(!policy.env.allowed_keys.iter().any(|k| k == legacy));
+        }
+    }
+
+    #[test]
+    fn relaunch_resolves_changed_roles_and_preserves_prepared_overrides() {
+        let m: ServiceManifest = toml::from_str("name='svc'\npath='/svc'\n[exec]\npath='/bin/svc'\nargv=['svc']\nuid=1\ngid=1\n[[exec.env]]\nkey='REQUIRED_UID'\naccount='root'\n[[exec.env]]\nkey='OPTIONAL_UID'\naccount='_atrium_fixture_unknown'\noptional=true\n[[exec.env]]\nkey='SETTING'\nvalue='default'").unwrap();
+        let mut saved = m.to_create_request().unwrap();
+        let exec = saved.exec.as_mut().unwrap();
+        exec.listen.push("/per-session/listen".into());
+        exec.env.iter_mut().find(|k| k.key == "SETTING").unwrap().value = "per-session".into();
+        let with = m.relaunch_with(&saved, |n| Ok(Some(if n == "root" { 0 } else { 1234 }))).unwrap();
+        let changed = m.relaunch_with(&with, |n| Ok(Some(if n == "root" { 0 } else { 4567 }))).unwrap();
+        let e = changed.exec.as_ref().unwrap();
+        assert!(e.env.iter().any(|p| p.key == "OPTIONAL_UID" && p.value == "4567"));
+        assert!(e.env.iter().any(|p| p.key == "SETTING" && p.value == "per-session"));
+        assert_eq!(e.listen, ["/per-session/listen"]);
+        let gone = m.relaunch_with(&changed, |n| Ok((n == "root").then_some(0))).unwrap();
+        assert!(!gone.exec.unwrap().env.iter().any(|p| p.key == "OPTIONAL_UID"));
+        assert!(m.relaunch_with(&changed, |_| Ok(None)).unwrap_err().to_string().contains("required host account root"));
+    }
+
+    #[test]
     fn to_create_request_round_trip() {
         let m = ServiceManifest {
             app_id: None,
@@ -738,7 +872,7 @@ mod tests {
             supervision: Supervision::default(),
             capabilities: Capabilities::default(),
         };
-        let req = m.to_create_request();
+        let req = m.to_create_request().unwrap();
         assert_eq!(req.name, "atrium-x");
         assert_eq!(req.mounts.len(), 1);
         assert!(matches!(req.mounts[0].kind, MountKind::RoNullfs));
@@ -995,14 +1129,14 @@ mod tests {
         let lyrad = ServiceManifest::load(&root.join("lyra/etc/services.d/35-atrium-lyrad.toml")).unwrap();
         assert_eq!(lyrad.sockets.len(), 1);
         assert_eq!(lyrad.sockets[0].mode_bits(), Some(0o660));
-        assert_eq!(lyrad.to_create_request().exec.unwrap().listen,
+        assert_eq!(lyrad.to_create_request().unwrap().exec.unwrap().listen,
                    vec!["/atrium/sockets/lyrad/lyrad.sock".to_string()]);
         let chor = ServiceManifest::load(&root.join("choragus/etc/services.d/36-atrium-choragusd.toml")).unwrap();
         assert_eq!(chor.sockets.len(), 7);
         assert!(chor.sockets.iter().all(|k| k.owner == 65017 && k.mode_bits() == Some(0o666)));
         // A manifest without [[sockets]] hands nothing over.
         let plain: ServiceManifest = toml::from_str("name = \"atrium-x\"\npath = \"/\"\n[exec]\npath = \"/x\"\nargv = [\"x\"]\nuid = 1\ngid = 1\n").unwrap();
-        assert!(plain.to_create_request().exec.unwrap().listen.is_empty());
+        assert!(plain.to_create_request().unwrap().exec.unwrap().listen.is_empty());
     }
 
     #[test]

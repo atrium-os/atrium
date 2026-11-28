@@ -125,6 +125,43 @@ argv = ["atrium-frescod"]
 uid  = 65010   # _frescod
 gid  = 65010
 
+# The launcher resolves account names before jail entry. Fresco compares
+# the supplied numbers to socket peer credentials. It assigns each broker
+# its own compiled-in purposes; an absent optional account has no role.
+[[exec.env]]
+key   = "FRESCOD_PEER_SOURCE"
+value = "launcher"
+[[exec.env]]
+key     = "FRESCOD_PEER_PORTCULLIS_UID"
+account = "root"
+[[exec.env]]
+key     = "FRESCOD_PEER_LIMEN_UID"
+account = "_limen"
+[[exec.env]]
+key      = "FRESCOD_PEER_FORUM_UID"
+account  = "_forum"
+optional = true
+[[exec.env]]
+key      = "FRESCOD_PEER_TABULA_UID"
+account  = "_tabula"
+optional = true
+[[exec.env]]
+key      = "FRESCOD_PEER_SHARE_UID"
+account  = "_share"
+optional = true
+[[exec.env]]
+key      = "FRESCOD_PEER_PRAECO_UID"
+account  = "_praeco"
+optional = true
+[[exec.env]]
+key      = "FRESCOD_PEER_ARCA_UI_UID"
+account  = "_arca-ui"
+optional = true
+[[exec.env]]
+key      = "FRESCOD_PEER_SIGILLUM_UI_UID"
+account  = "_sigillum-ui"
+optional = true
+
 # Fenestra's link (docs/spec/fenestra.md §19b): only fenestrad, as
 # _fenestra, may hold it. Served only where scripts/fenestra-service.sh made
 # /atrium/sockets/fenestra (owned _frescod, group _fenestra, 0750); on other
@@ -133,5 +170,6 @@ gid  = 65010
 key   = "FRESCOD_FENESTRA_SOCK"
 value = "/atrium/sockets/fenestra/fenestra.sock"
 [[exec.env]]
-key   = "FRESCOD_FENESTRA_UIDS"
-value = "65057"   # _fenestra
+key      = "FRESCOD_PEER_FENESTRA_UID"
+account  = "_fenestra"
+optional = true

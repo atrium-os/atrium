@@ -206,6 +206,7 @@ dependencies = [
  "postcard",
  "serde",
  "toml",
+ "toml_edit",
 ]
 
 [[package]]

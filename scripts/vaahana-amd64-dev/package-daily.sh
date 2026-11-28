@@ -11,6 +11,11 @@ case "${4:-}" in
 esac
 P=$D/$folder
 mkdir "$P"
+mkdir "$P/runtime"
+for b in atrium-portcullisd-bootstrap portcullisd frescod; do
+    file "$B/$b" | grep -q 'ELF 64-bit.*x86-64.*FreeBSD'
+    install -m 0755 "$B/$b" "$P/runtime/$b"
+done
 cat "$W/frescod/etc/services.d/40-atrium-frescod.toml" "$here/headless-profile.toml" > "$P/40-atrium-frescod.toml"
 cp "$here/install-compositor.sh" "$here/desktop.sh" "$here/frescod-policy.awk" "$here/atrium-dev-check" "$here/atrium-dev-desktop" "$P/"
 sh "$here/stage-session-bar.sh" "$W" "$B" "$P"
@@ -28,7 +33,7 @@ if [ "$folder" = atrium-daily ]; then
     cp "$W/fenestrad/etc/rc.d/atrium_fenestrad" "$P/fenestrad/etc/rc.d/"
     git -C "$W" diff HEAD -- atrium-paint/Cargo.lock atrium-sheets/Cargo.lock officina-convert/Cargo.lock fenestrad/Cargo.lock fenestra-session/Cargo.lock >"$P/lockfile.patch"
 fi
-(cd "$P" && shasum -a 256 sesstest) >"$P/SHA256-BINARIES"
+(cd "$P" && shasum -a 256 sesstest runtime/*) >"$P/SHA256-BINARIES"
 if [ -d "$P/bin" ]; then (cd "$P" && shasum -a 256 bin/*) >>"$P/SHA256-BINARIES"; fi
 COPYFILE_DISABLE=1 tar --format ustar --no-xattrs --no-acls --no-fflags --no-mac-metadata -C "$D" -czf "$D/$archive" "$folder"
 shasum -a 256 "$D/$archive"

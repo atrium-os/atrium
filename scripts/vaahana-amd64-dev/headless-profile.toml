@@ -1,9 +1,3 @@
-# Fresco resolves each activation broker's account to its kernel peer uid.
-[[mounts]]
-source = "/etc/pwd.db"
-dest = "etc/pwd.db"
-kind = "ro_nullfs"
-
 # Private in-memory frames for the headless development seat.
 [[volumes]]
 name = "frames"

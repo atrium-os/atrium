@@ -169,14 +169,18 @@ fn recompute(src: &Source, clients: &[(u8, Option<u32>, bool)]) -> Vec<u8> {
     out
 }
 
-/// Running as `_frescod`, or inside a jail.
+/// A launcher-managed compositor, a jailed one, or the standalone daemon
+/// running under its production account.
 fn production() -> bool {
+    if std::env::var_os("FRESCOD_PEER_SOURCE").is_some() || jailed() {
+        return true;
+    }
     let uid = unsafe { libc::getuid() };
     let frescod = std::ffi::CString::new("_frescod").ok()
         .map(|c| unsafe { libc::getpwnam(c.as_ptr()) })
         .filter(|p| !p.is_null())
         .map(|p| unsafe { (*p).pw_uid });
-    frescod == Some(uid) || jailed()
+    frescod == Some(uid)
 }
 
 #[cfg(target_os = "freebsd")]

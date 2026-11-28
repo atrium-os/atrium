@@ -392,6 +392,28 @@ to allow the remaining denial and teardown checks. The held captures, viewer
 reports and measured geometry are inputs to
 `python3 scripts/vaahana-amd64-dev/verify-physical-viewport.py "$captures" "$comparison"`.
 
+#### Hostkey desktop acceptance on 2026-11-29
+
+The signed two-window fixture at `c3428ac52` passed 13/13 after the
+commissioned FreeBSD 16.0 desktop passed 17/17. This first run used the
+public account database in the compositor jail for service identity lookup.
+Forum tiled the two 400×418 Documents. One authenticated TCP Fenestra viewer
+sent a left click at desktop (156,131), which A received at window-local
+(156,69). The desktop retained Forum's top bar and dock throughout.
+
+A's 62-byte camera SET, 42-byte commit and 26-byte ACK were the only
+physical-scene records in that edit. The worker published 19,200 texture
+bytes (19,259 encoded display-connection bytes); A separately sent 393 bytes
+on its window connection to repaint its controls. All four 80×60 crops
+matched the f64 sRGB reference and guest scanout exactly. A changed at 2,629
+displayed pixels. B stayed at version 1 with its entire parent raster and
+viewport byte-identical. Forum alone repainted its two-pixel focus border.
+The foreign attachment and foreign viewport requests were denied, all four
+fixture jails and their surfaces were removed, and zero scene bytes remained
+allocated. The independent review replayed all four crops and reconciled
+102 exported files in `physical-viewport/receipts/session-u6405ldk`, archive
+SHA-256 `1897bbe89fa53585600db6f265347d164f2b8aa218940d57d20798367fafd9b1`.
+
 The following layered diagram and phased plan describe the original renderer
 proposal. For the current native driver and application Vulkan capability gates,
 see the [Vulkan delivery plan](atrium-vulkan-delivery-plan.md).

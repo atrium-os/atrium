@@ -1756,10 +1756,12 @@ fn fenestra_sock() -> Option<std::path::PathBuf> {
     }
 }
 
-/// `FRESCOD_FENESTRA_UIDS`: the uids fenestrad may connect as (comma
-/// separated; default root only). A word that is not a uid is an error,
-/// never ignored.
+/// Only the launcher-resolved Fenestra account may hold the service link.
+/// Standalone deployments select peer UIDs with FRESCOD_FENESTRA_UIDS.
 fn fenestra_uids() -> std::io::Result<Vec<u32>> {
+    if let Some(ids) = activation::launcher_peers() {
+        return Ok(ids.get("_fenestra").copied().into_iter().collect());
+    }
     match std::env::var("FRESCOD_FENESTRA_UIDS") {
         Err(_) => Ok(vec![0]),
         Ok(v) => v

@@ -4617,7 +4617,10 @@ fn launch_session_component(component_id: &str, owner_name: &str,
         None => return Response::Error { message: format!(
             "session-component.unknown: {component_id:?} not declared in {SESSION_DIR}") },
     };
-    let mut create = manifest.to_create_request();
+    let mut create = match manifest.to_create_request() {
+        Ok(req) => req,
+        Err(e) => return Response::Error { message: format!("{component_id}: {e}") },
+    };
     // Allocate + register the per-session uid HERE (in the TCB): the registry
     // write to root-owned /var/run/atrium/app-registry stays out of jailed
     // _ostiarius, which only supplied owner_name. Reuse the existing binding for
@@ -4720,16 +4723,15 @@ fn teardown_session_component(jail_name: &str, shared: &Mutex<Tenants>) -> Respo
     // procs are gone (no EBUSY).
     if let Ok(o) = system_services::load_dir(std::path::Path::new(SESSION_DIR)) {
         if let Some(m) = o.manifests.into_iter().find(|m| m.name == jail_name) {
-            let create = m.to_create_request();
             // The state folder was mounted last, so it goes first.
-            if let Err(e) = host_mount::unmount_jail_dest(&create.path, STATE_DEST) {
+            if let Err(e) = host_mount::unmount_jail_dest(&m.path, STATE_DEST) {
                 if e.raw_os_error() != Some(libc::EINVAL) && e.kind() != std::io::ErrorKind::NotFound {
-                    eprintln!("portcullisd: teardown unmount {} {STATE_DEST}: {e}", create.path);
+                    eprintln!("portcullisd: teardown unmount {} {STATE_DEST}: {e}", m.path);
                 }
             }
-            for mt in &create.mounts {
-                if let Err(e) = host_mount::unmount_jail_dest(&create.path, &mt.dest) {
-                    eprintln!("portcullisd: teardown unmount {} {}: {e}", create.path, mt.dest);
+            for mt in &m.mounts {
+                if let Err(e) = host_mount::unmount_jail_dest(&m.path, &mt.dest) {
+                    eprintln!("portcullisd: teardown unmount {} {}: {e}", m.path, mt.dest);
                 }
             }
         }

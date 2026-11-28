@@ -576,6 +576,17 @@ allowed_keys = [
     "FRESCOD_FENESTRA_SOCK",
     "FRESCOD_GPU_SOCK",
     "FRESCOD_FENESTRA_UIDS",
+    # Individual peers resolved by the service launcher. Fresco assigns their purposes.
+    "FRESCOD_PEER_SOURCE",
+    "FRESCOD_PEER_LIMEN_UID",
+    "FRESCOD_PEER_FORUM_UID",
+    "FRESCOD_PEER_FENESTRA_UID",
+    "FRESCOD_PEER_TABULA_UID",
+    "FRESCOD_PEER_SHARE_UID",
+    "FRESCOD_PEER_PRAECO_UID",
+    "FRESCOD_PEER_ARCA_UI_UID",
+    "FRESCOD_PEER_SIGILLUM_UI_UID",
+    "FRESCOD_PEER_PORTCULLIS_UID",
 ]
 allowed_prefixes = [
     "ATRIUM_",        # all Atrium-namespaced vars

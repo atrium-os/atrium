@@ -16,7 +16,7 @@ serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", features = ["use-std"] }
 
 [features]
-guest-gate = ["dep:toml", "dep:limen"]
+guest-gate = ["dep:toml", "dep:toml_edit", "dep:limen"]
 
 [dependencies.limen]
 path = "../limen"
@@ -30,3 +30,7 @@ optional = true
 name = "fresco-3d-gate-host"
 path = "src/bin/fresco-3d-gate-host.rs"
 required-features = ["guest-gate"]
+
+[dependencies.toml_edit]
+version = "0.22"
+optional = true

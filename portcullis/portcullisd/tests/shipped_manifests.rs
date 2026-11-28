@@ -63,7 +63,7 @@ fn shipped_smoke_manifests_pass_the_shipped_policy() {
     assert!(out.errors.is_empty(), "unparseable: {:?}", out.errors);
     assert_eq!(out.manifests.len(), 10, "expected the ten smoke manifests");
     for m in out.manifests {
-        let mut req = m.to_create_request();
+        let mut req = m.to_create_request().unwrap();
         if m.capabilities.attach_mount {
             req.mounts.push(MountSpec { noexec: false,
                 source: "/var/run/atrium/caps/portcullisd/".into(),
@@ -87,7 +87,7 @@ fn lyrad_manifest_passes_the_shipped_policy_and_owns_the_audio_ruleset() {
     let out = load_dir(&repo().join("lyra/etc/services.d")).expect("read lyra/etc/services.d");
     assert!(out.errors.is_empty(), "unparseable: {:?}", out.errors);
     let m = out.manifests.iter().find(|m| m.name == "atrium-lyrad").expect("atrium-lyrad manifest");
-    let req = m.to_create_request();
+    let req = m.to_create_request().unwrap();
     if let Err(e) = validate_create(&req, &p) {
         panic!("atrium-lyrad: jaild would refuse it: {e:?}");
     }
@@ -102,7 +102,7 @@ fn choragusd_manifest_passes_the_shipped_policy() {
     let out = load_dir(&repo().join("choragus/etc/services.d")).expect("read choragus/etc/services.d");
     assert!(out.errors.is_empty(), "unparseable: {:?}", out.errors);
     let m = out.manifests.iter().find(|m| m.name == "atrium-choragusd").expect("atrium-choragusd manifest");
-    if let Err(e) = validate_create(&m.to_create_request(), &p) {
+    if let Err(e) = validate_create(&m.to_create_request().unwrap(), &p) {
         panic!("atrium-choragusd: jaild would refuse it: {e:?}");
     }
 }
@@ -116,7 +116,7 @@ fn limend_manifest_passes_the_shipped_policy() {
     let out = load_dir(&repo().join("limen/etc/services.d")).expect("read limen/etc/services.d");
     assert!(out.errors.is_empty(), "unparseable: {:?}", out.errors);
     let m = out.manifests.iter().find(|m| m.name == "atrium-limend").expect("atrium-limend manifest");
-    if let Err(e) = validate_create(&m.to_create_request(), &p) {
+    if let Err(e) = validate_create(&m.to_create_request().unwrap(), &p) {
         panic!("atrium-limend: jaild would refuse it: {e:?}");
     }
     assert_eq!(m.exec.as_ref().map(|e| e.uid), Some(65022));
@@ -131,7 +131,7 @@ fn ssh_agent_manifest_passes_the_shipped_policy() {
     let out = load_dir(&repo().join("arca/arca-ssh-agent/etc/services.d")).expect("read its services.d");
     assert!(out.errors.is_empty(), "unparseable: {:?}", out.errors);
     let m = out.manifests.iter().find(|m| m.name == "atrium-ssh-agent").expect("atrium-ssh-agent manifest");
-    if let Err(e) = validate_create(&m.to_create_request(), &p) {
+    if let Err(e) = validate_create(&m.to_create_request().unwrap(), &p) {
         panic!("atrium-ssh-agent: jaild would refuse it: {e:?}");
     }
     assert_eq!(m.exec.as_ref().map(|e| e.uid), Some(65047));

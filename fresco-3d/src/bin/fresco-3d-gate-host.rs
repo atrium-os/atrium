@@ -2,6 +2,8 @@
 //! The two fixture apps never receive the supervisor's evidence directory.
 #[path = "host/viewport.rs"]
 mod viewport;
+#[path = "host/activation_roles.rs"]
+mod activation_roles;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -528,6 +530,10 @@ fn run_jobs(
 }
 
 fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--activation-roles") {
+        return activation_roles::run(&std::env::args().skip(2).collect::<Vec<_>>());
+    }
+
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--viewport-binder")) {
         return viewport::binder();
     }

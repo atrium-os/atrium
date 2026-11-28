@@ -29,7 +29,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use jaild::protocol::{EnvPair, ExecSpec, MountKind, MountSpec, Request, Response, TmpfsOwner};
+use jaild::protocol::{CreateJailRequest, ExecSpec, MountKind, MountSpec, Request, Response, TmpfsOwner};
 use log::{error, info, warn};
 use portcullisd::host_mount;
 use portcullisd::init_phase::{self, InitOutcome};
@@ -94,6 +94,38 @@ usage:
                                      send anything to jaild
 ");
     ExitCode::from(2)
+}
+
+/// Resolve the main and first-run environments before publishing any socket.
+struct PreparedService {
+    manifest: ServiceManifest,
+    create_req: CreateJailRequest,
+    inits: Vec<Option<ExecSpec>>,
+    listeners: Vec<std::os::fd::OwnedFd>,
+}
+
+fn prepare_service(m: ServiceManifest, bind: bool) -> std::io::Result<PreparedService> {
+    let mut req = m.to_create_request()?;
+    let mut inits = Vec::with_capacity(m.volumes.len());
+    for volume in &m.volumes {
+        let init = volume.init.as_ref().map(|e| e.to_exec_spec()).transpose()
+            .map_err(|e| std::io::Error::other(format!("volume {:?} init refused: {e}", volume.name)))?;
+        inits.push(init);
+    }
+    let mut fds = Vec::new();
+    if bind && !m.sockets.is_empty() {
+        match listeners::bind_all(&m.sockets) {
+            Ok(bound) => {
+                info!("{}: bound {} socket(s) ahead of launch", m.name, bound.len());
+                fds = bound;
+            }
+            Err(e) => {
+                warn!("{}: binding its sockets: {e}; it will bind them itself", m.name);
+                if let Some(e) = &mut req.exec { e.listen.clear(); }
+            }
+        }
+    }
+    Ok(PreparedService { manifest: m, create_req: req, inits, listeners: fds })
 }
 
 fn main() -> ExitCode {
@@ -161,12 +193,16 @@ fn main() -> ExitCode {
         enabled.len(), services_dir.display());
 
     if dry_run {
-        for m in &enabled {
-            info!("dry-run: {}: name={} path={} mounts={} exec={}",
-                m.name, m.name, m.path, m.mounts.len(),
-                m.exec.is_some());
+        let mut failed = !errors.is_empty();
+        for m in enabled {
+            let name = m.name.clone();
+            match prepare_service(m, false) {
+                Ok(p) => info!("dry-run: {name}: name={name} path={} mounts={} exec={}",
+                               p.create_req.path, p.create_req.mounts.len(), p.create_req.exec.is_some()),
+                Err(e) => { error!("{name}: service launch refused: {e}"); failed = true; }
+            }
         }
-        return ExitCode::SUCCESS;
+        return if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS };
     }
 
     /* jaild and atrium-volumes are started by rc just before us and
@@ -228,23 +264,6 @@ fn main() -> ExitCode {
     let mut held: Vec<HeldJail> = Vec::new();
     let mut launch_failures = 0;
 
-    /* Bind every service's [[sockets]] BEFORE starting any service
-     * (fast-boot.md §5): from here on a client's connect succeeds whatever
-     * order the services come up in, and waits until the service accepts.
-     * A service whose sockets cannot be bound starts the old way (binding
-     * them itself) rather than not at all. */
-    let mut bound: std::collections::HashMap<String, Vec<std::os::fd::OwnedFd>> = Default::default();
-    for m in &enabled {
-        if m.sockets.is_empty() { continue; }
-        match listeners::bind_all(&m.sockets) {
-            Ok(fds) => {
-                info!("{}: bound {} socket(s) ahead of launch", m.name, fds.len());
-                bound.insert(m.name.clone(), fds);
-            }
-            Err(e) => warn!("{}: binding its sockets: {e}; it will bind them itself", m.name),
-        }
-    }
-
     /* The boot order (fast-boot.md §6), over every enabled manifest: one
      * whose preparation below fails counts as failed, so whatever is
      * `after` it is held rather than started against a missing service. */
@@ -253,12 +272,17 @@ fn main() -> ExitCode {
     }).collect());
     let mut pending: Vec<supervisor::Pending> = Vec::new();
 
-    'manifest: for m in enabled {
-        let mut create_req = m.to_create_request();
-        let listen_fds = bound.remove(&m.name).unwrap_or_default();
-        if listen_fds.is_empty() {
-            if let Some(e) = create_req.exec.as_mut() { e.listen.clear(); }
+    // All valid services' listeners exist before any service starts. Invalid
+    // manifests remain in the dependency graph and never publish a listener.
+    let mut prepared = Vec::new();
+    for m in enabled {
+        let name = m.name.clone();
+        match prepare_service(m, true) {
+            Ok(p) => prepared.push(p),
+            Err(e) => { error!("{name}: service launch refused: {e}"); launch_failures += 1; }
         }
+    }
+    'manifest: for PreparedService { manifest: m, mut create_req, inits, listeners: listen_fds } in prepared {
         /* --once launches in order and waits for nothing: no readiness pipe. */
         if matches!(driver, Driver::Once(_)) {
             if let Some(e) = create_req.exec.as_mut() { e.ready = false; }
@@ -302,27 +326,14 @@ fn main() -> ExitCode {
          * failure, the manifest's real launch is skipped — better
          * to leave the service down than to start it against a
          * half-initialized volume. */
-        for v in &m.volumes {
-            let Some(init_exec_m) = &v.init else { continue; };
+        for (v, init) in m.volumes.iter().zip(inits) {
+            let Some(init_exec) = init else { continue; };
             let Some((_, host_path)) = persistent_host_paths.iter()
                 .find(|(name, _)| name == &v.name) else {
                 error!("{}: volume {:?} has [init] but no host path \
                         (kind != persistent?)", m.name, v.name);
                 launch_failures += 1;
                 continue 'manifest;
-            };
-            let init_exec = ExecSpec { cwd: None,
-                groups: vec![],
-                path: init_exec_m.path.clone(),
-                argv: init_exec_m.argv.clone(),
-                uid:  init_exec_m.uid,
-                gid:  init_exec_m.gid,
-                env:  init_exec_m.env.iter().map(|p| EnvPair {
-                    key:   p.key.clone(),
-                    value: p.value.clone(),
-                }).collect(),
-                stdio: false,
-                listen: Vec::new(), ready: false,
             };
             let client = match &mut driver {
                 Driver::Once(c)      => c,
@@ -560,4 +571,29 @@ fn resolve_volumes(
         }
     }
     Ok((mounts, host_paths))
+}
+
+#[cfg(test)]
+mod account_tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn unresolved_main_or_init_account_preserves_the_existing_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("svc.sock");
+        // Binding would unlink and replace this live socket. Its inode verifies
+        // that neither affected launch reached the socket binding stage.
+        let _original = UnixListener::bind(&path).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        let inode = std::fs::symlink_metadata(&path).unwrap().ino();
+        let base = format!("name='svc'\npath='/svc'\n[[sockets]]\npath={:?}\n[exec]\npath='/daemon'\nargv=['daemon']\nuid=1\ngid=1", path);
+        for suffix in ["[[exec.env]]",
+                       "[[volumes]]\nname='store'\nkind='persistent'\nmount_at='/store'\nmode=448\nowner_uid=1\nowner_gid=1\n[volumes.init]\npath='/init'\nargv=['init']\nuid=1\ngid=1\n[[volumes.init.env]]"] {
+            let m: ServiceManifest = toml::from_str(&format!("{base}\n{suffix}\nkey='TEST_UID'\naccount='_atrium_fixture_unknown'")).unwrap();
+            let Err(e) = prepare_service(m, true) else { panic!("unexpected launch"); };
+            assert!(e.to_string().contains("required host account _atrium_fixture_unknown"), "{e}");
+            assert_eq!(std::fs::symlink_metadata(&path).unwrap().ino(), inode);
+        }
+    }
 }

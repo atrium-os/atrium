@@ -248,7 +248,7 @@ pub fn endpoint(
     publish_device_zone(&endpoint)?;
     let clock_endpoint = endpoint.clone();
     let fds = listeners::bind_all(&manifest.sockets)?;
-    let mut create_req = manifest.to_create_request();
+    let mut create_req = manifest.to_create_request()?;
     create_req.syscall_profile = Some("calendar-store".into());
     let broker = Path::new(crate::JAILD_SOCK);
     let mut supervisor = Supervisor::new(Client::connect(broker)?, broker.to_owned())?;

@@ -935,20 +935,21 @@ impl Supervisor {
     }
 
     fn relaunch(&mut self, idx: usize) {
-        let (after, name, req) = {
-            let s = &self.services[idx];
-            (
-                Duration::from_secs(s.manifest.supervision.restart_after_secs),
-                s.manifest.name.clone(),
-                /* Reuse the launch-time CreateJailRequest verbatim — its
-                 * `mounts` already include the resolved [[volumes]]
-                 * entries that to_create_request() alone would drop. */
-                Request::CreateJail(s.create_req.clone()),
-            )
-        };
+        let s = &self.services[idx];
+        let after = Duration::from_secs(s.manifest.supervision.restart_after_secs);
+        let name = s.manifest.name.clone();
         if after > Duration::ZERO {
             std::thread::sleep(after);
         }
+        let req = match s.manifest.relaunch_request(&s.create_req) {
+            Ok(request) => Request::CreateJail(request),
+            Err(e) => {
+                error!("{name}: restart refused: {e}");
+                self.services[idx].listeners.clear();
+                self.retire(idx);
+                return;
+            }
+        };
         info!("{}: restarting", name);
 
         debug!("{}: sending CreateJail", name);
