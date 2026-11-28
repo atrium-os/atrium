@@ -294,6 +294,52 @@ entitlement across additional launches by the same app/persona belongs in the
 production broker. The gate checks each jail’s RSS ceiling independently. Resident RAM, GPU memory guarantees and the general desktop viewport
 attachment described above require their own integration gates.
 
+#### Hostkey acceptance on 2026-11-29
+
+Hostkey built source `137f829e4` against the commissioned guest's FreeBSD
+16.0 amd64 sysroot. The stock Vaahana guest passed all 11 checks. A and B ran
+as UID 1001 in distinct app jails (JIDs 11 and 12); their `_fresco-render`
+workers ran as UID 65011 in JIDs 13 and 14. The kernel reported a 128 MiB
+RSS ceiling on each jail. Each app had a 2,048-byte logical grant (1,024
+committed and 1,024 staged) from a 4,096-byte test pool. Before launch the
+guest observed Forum running with zero 3D workers.
+
+| A's phase | Node records to worker | Other bytes to worker | Bytes back to app | Total across app socket |
+|---|---:|---:|---:|---:|
+| Negotiate viewport | 0 | 10 | 34 | 44 |
+| Install and commit initial scene | 282 | 42 | 26 | 350 |
+| Move camera and commit | 62 | 42 | 26 | **130** |
+
+The 62-byte SET includes the 48-byte camera value, its node wrapper and
+Aqueduct header. No mesh, light, material, output pixels or file descriptors
+crossed this socket for the camera edit. The negative controls and supervisor
+traffic are outside these three phases. Checking both raw byte streams against
+the worker's per-record ledger reproduced the totals.
+
+All six 80×60 linear RGBA frames agreed with the independent f64 reference.
+For A's moved view, maximum absolute RGB error was 5.52×10⁻⁷ and RMSE
+1.95×10⁻⁷. The silhouette changed at 803 pixels. B's retained graph and
+resolved snapshot were byte-identical through the edit, as were all 76,800
+framebuffer bytes. Both apps checked their private namespaces after the two
+initial frames existed. A's use of B's viewport capability was refused.
+A subsequent over-grant transaction preserved A's committed version, and B
+then added a surface binding within its own grant. All four jails and mounts
+were gone at teardown; the supervisor recorded zero scene bytes in use.
+
+The two initial and two camera-control snapshots from those jails also passed
+the Vulkan replay on an Apple M4 Max. Moving A's camera rewrote zero triangle
+bytes; its GPU frame's maximum RGB error was 5.52×10⁻⁷ and RMSE 3.53×10⁻⁷.
+The guest result above used the f32 worker backend. Native R9700 execution and
+general desktop viewport attachment remain separate gates.
+
+The exported guest archive SHA-256 is
+`1e81dc9e6a9d9054cb569fafcecf6ab9da041684e3a2baba394acb0725adbc6b`.
+Independent review verified the 56 guest receipt files against the archive,
+decoded the bilateral byte streams and recomputed errors from the raw frames.
+The operator retained the evidence in the Hostkey capture
+`physical-scene/receipts/capture-3gxm7zc0` and the lifecycle log in
+`physical-scene/session-yez5ggj3`.
+
 The following layered diagram and phased plan describe the original renderer
 proposal. For the current native driver and application Vulkan capability gates,
 see the [Vulkan delivery plan](atrium-vulkan-delivery-plan.md).
