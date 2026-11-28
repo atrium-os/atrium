@@ -54,6 +54,7 @@ impl WindowSceneState {
             || self.path_nodes.contains_key(&id)
             || self.glyph_run_nodes.contains_key(&id)
             || self.fill_nodes.contains_key(&id)
+            || self.mesh_views.contains_key(&id)
     }
 
     /// Depth of group `g` (a root group is 1).
@@ -160,12 +161,7 @@ impl WindowSceneState {
             self.check_parent(id, g.parent, writer)?;
         }
         // Replacing a leaf: drop it from the leaf maps and its placement.
-        self.rect_nodes.remove(&id);
-        self.texture_nodes.remove(&id);
-        self.path_nodes.remove(&id);
-        self.glyph_run_nodes.remove(&id);
-        self.glyph_turns.remove(&id);
-        self.fill_nodes.remove(&id);
+        self.clear_leaf(id);
         self.placements.remove(&id);
         self.group_nodes.insert(id, g);
         self.node_writers.insert(id, writer);
@@ -191,10 +187,22 @@ impl WindowSceneState {
         Ok(())
     }
 
+    fn clear_leaf(&mut self, id: u32) {
+        self.rect_nodes.remove(&id);
+        self.texture_nodes.remove(&id);
+        self.path_nodes.remove(&id);
+        self.glyph_run_nodes.remove(&id);
+        self.glyph_turns.remove(&id);
+        self.fill_nodes.remove(&id);
+        self.mesh_nodes.remove(&id);
+        self.mesh_views.remove(&id);
+    }
+
     /// A leaf is about to replace whatever is at `id`. If that was a group,
     /// its subtree goes (its children would otherwise name a missing
     /// parent). The leaf keeps the group's place in the tree.
     pub fn leaf_replaces(&mut self, id: u32) {
+        self.clear_leaf(id);
         if let Some(g) = self.group_nodes.get(&id).copied() {
             self.clear_subtree_below(id);
             self.group_nodes.remove(&id);
@@ -233,12 +241,7 @@ impl WindowSceneState {
     }
 
     fn drop_one(&mut self, id: u32) {
-        self.rect_nodes.remove(&id);
-        self.texture_nodes.remove(&id);
-        self.path_nodes.remove(&id);
-        self.glyph_run_nodes.remove(&id);
-        self.glyph_turns.remove(&id);
-        self.fill_nodes.remove(&id);
+        self.clear_leaf(id);
         self.group_nodes.remove(&id);
         self.placements.remove(&id);
         self.node_writers.remove(&id);

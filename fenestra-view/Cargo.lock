@@ -740,13 +740,30 @@ name = "fenestra-link"
 version = "0.1.0"
 
 [[package]]
+name = "fenestra-session"
+version = "0.1.0"
+dependencies = [
+ "fenestra-link",
+ "fenestra-wire",
+ "fresco-compute",
+ "fresco-render-core",
+ "fresco-scene-server",
+ "log",
+ "quinn",
+ "tokio",
+]
+
+[[package]]
 name = "fenestra-view"
 version = "0.1.0"
 dependencies = [
  "ab_glyph",
+ "aqueduct",
  "bytes",
+ "fenestra-session",
  "fenestra-wire",
  "fresco-compute",
+ "fresco-protocol",
  "fresco-render-core",
  "fresco-scene-server",
  "log",

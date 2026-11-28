@@ -153,6 +153,43 @@ fn idle_window_sends_nothing() {
     assert!(out.is_empty() && stats.bytes == 0);
 }
 
+/// Replacing a placed drawable with a mesh unplaces the id on both sides.
+#[test]
+fn placed_leaf_replaced_with_mesh_resource_replays() {
+    let mut host = frontend();
+    let scene = SceneState::default();
+    let win = window(&mut host);
+    let mut writer = Writer::new(1);
+    let mut v = viewer();
+    let rect = RectParams { x: 1., y: 1., w: 2., h: 2., r: 1., g: 0., b: 0., a: 1., radius: 0. };
+    for (op, bytes) in [set(5, scene_ops::ATRIUM_CORE_RECT, encode(&rect).unwrap()),
+        set(5, scene_ops::ATRIUM_CORE_PLACE, encode(&PlaceParams { parent: None, order: 1 }).unwrap())] {
+        host.dispatch(&msg(op, win, bytes), CLIENT).unwrap();
+    }
+    let state = host.window_state(u32::from(win)).unwrap();
+    assert!(writer.update(state, &scene, (W, H)));
+    let mut bytes = Vec::new();
+    writer.diff(state, &scene, None, &mut bytes);
+    assert_eq!(bytes[..4], 33_u32.to_le_bytes()); // Unextended BEGIN counts the tag.
+    assert_eq!(v.reader.feed(&mut v.fe, &mut v.scene, &bytes).unwrap(), Ack::Holds(1, 1));
+
+    let mesh = mesh::MeshParams { positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]], triangles: vec![[0, 1, 2]] };
+    let (op, b) = set(5, scene_ops::ATRIUM_CORE_MESH, encode(&mesh).unwrap());
+    host.dispatch(&msg(op, win, b), CLIENT).unwrap();
+    let state = host.window_state(u32::from(win)).unwrap();
+    assert!(writer.update(state, &scene, (W, H)));
+    bytes.clear();
+    writer.diff(state, &scene, v.reader.held(), &mut bytes);
+    assert_eq!(bytes[..4], 37_u32.to_le_bytes()); // Mesh scenes require the feature word.
+    assert_eq!(v.reader.feed(&mut v.fe, &mut v.scene, &bytes).unwrap(), Ack::Holds(1, 2));
+    let state = v.fe.window_state(u32::from(v.reader.window())).unwrap();
+    assert!(state.mesh_nodes.contains_key(&5));
+    assert!(!state.placements.contains_key(&5));
+    bytes[37] = 0xff; // An unsupported feature is refused before applying ops.
+    let mut other = viewer();
+    assert!(other.reader.feed(&mut other.fe, &mut other.scene, &bytes).is_err());
+}
+
 /// Ten changes to one node while a viewer is behind travel as one record.
 #[test]
 fn skipped_states_are_not_queued() {

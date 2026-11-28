@@ -574,11 +574,13 @@ fn window_frame_as(fe: &EnvelopeFrontend, id: u32, pos: (f32, f32), size: (f32, 
         w.path_ids.push(*id);
         w.paths.push(translate_path(&state.path_nodes[id], 0.0, 0.0));
     }
-    let mut fill_ids: Vec<&u32> = state.fill_nodes.keys().collect();
+    let mut fill_ids: Vec<&u32> = state.fill_nodes.keys().chain(state.mesh_views.keys()).collect();
     fill_ids.sort_unstable();
-    for id in fill_ids {
-        w.fill_ids.push(*id);
-        w.fills.push(translate_fill(&state.fill_nodes[id]));
+    for &id in fill_ids {
+        if let Some(fill) = window_fill(state, id) {
+            w.fill_ids.push(id);
+            w.fills.push(fill);
+        }
     }
     let mut tex_by_slot: std::collections::BTreeMap<u32, (Vec<TextureNode>, Vec<u32>)> =
         std::collections::BTreeMap::new();
@@ -959,8 +961,7 @@ fn grouped_frame_but(
             n.color[3] *= op;
             w.paths.push(n);
             Item::Path(w.paths.len() - 1)
-        } else if let Some(p) = state.fill_nodes.get(&id) {
-            let mut fl = translate_fill(p);
+        } else if let Some(mut fl) = window_fill(state, id) {
             let t = fl.transform;
             let s = x.s as f32;
             fl.transform = [s * t[0], s * t[1], s * t[2], s * t[3], x.x(t[4]), x.y(t[5])];
@@ -1011,7 +1012,7 @@ fn grouped_frame_but(
     // The flat layer: kind, then id, as `window_frame` draws a flat window.
     for id in sorted(state.rect_nodes.keys().filter(|i| unplaced(i)).collect()) { emit(w, &mut order, id, Xf::ID, 1.0, None); }
     for id in sorted(state.path_nodes.keys().filter(|i| unplaced(i)).collect()) { emit(w, &mut order, id, Xf::ID, 1.0, None); }
-    for id in sorted(state.fill_nodes.keys().filter(|i| unplaced(i)).collect()) { emit(w, &mut order, id, Xf::ID, 1.0, None); }
+    for id in sorted(state.fill_nodes.keys().chain(state.mesh_views.keys()).filter(|i| unplaced(i)).collect()) { emit(w, &mut order, id, Xf::ID, 1.0, None); }
     for id in sorted(state.texture_nodes.keys().filter(|i| unplaced(i)).collect()) { emit(w, &mut order, id, Xf::ID, 1.0, None); }
     for id in sorted(state.glyph_run_nodes.keys().filter(|i| unplaced(i)).collect()) { emit(w, &mut order, id, Xf::ID, 1.0, None); }
 
@@ -1204,7 +1205,8 @@ fn grouped_frame_but(
                         }),
                         // A slide's background: an opaque axis-aligned
                         // rectangle path.
-                        Item::Fill(i) => w.fills.get(i).is_some_and(|f| {
+                        // A projected triangle may occupy only half its corner-aligned bounds.
+                        Item::Fill(i) if !state.mesh_views.contains_key(&o.node) => w.fills.get(i).is_some_and(|f| {
                             let t = f.transform;
                             let solid = match &f.gradient {
                                 None => f.color[3] >= 1.0,
@@ -1367,6 +1369,9 @@ fn viewport(
                     hash_ser(&mut h, p);
                 } else if let Some(p) = state.fill_nodes.get(&k) {
                     hash_ser(&mut h, p);
+                } else if let Some(view) = state.mesh_views.get(&k) {
+                    hash_ser(&mut h, view);
+                    hash_ser(&mut h, &state.mesh_nodes.get(&view.mesh));
                 } else if let Some(p) = state.texture_nodes.get(&k) {
                     hash_ser(&mut h, p);
                     slots.push(p.slot_id);
@@ -1541,6 +1546,12 @@ fn translate_rect(p: &RectParams, ox: f32, oy: f32) -> SceneNode {
     }
 }
 
+fn window_fill(state: &fresco_scene_server::command::envelope_frontend::WindowSceneState, id: u32) -> Option<fresco_compute::fill::Fill> {
+    if let Some(p) = state.fill_nodes.get(&id) { return Some(translate_fill(p)); }
+    let view = state.mesh_views.get(&id)?;
+    Some(crate::mesh::project(state.mesh_nodes.get(&view.mesh)?, view))
+}
+
 fn translate_fill(p: &fresco_protocol::FillParams) -> fresco_compute::fill::Fill {
     use fresco_compute::fill::{Fill, FillRule, Gradient, GradientShape};
     use fresco_protocol::FillPaint;
@@ -1712,6 +1723,26 @@ mod group_tests {
     const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
     const BLUE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
     const ID: [f32; 6] = GroupParams::IDENTITY;
+
+    #[test]
+    fn a_projected_triangle_does_not_hide_its_whole_sprite_clip() {
+        use fresco_protocol::mesh::{MeshParams, MeshViewParams};
+        let mut state = WindowSceneState::new();
+        group(&mut state, 10, None, 0, ID, Some([0., 0., 64., 64.]));
+        state.mesh_nodes.insert(1, MeshParams {
+            positions: vec![[-1., -1., 0.5], [-1., 1., 0.5], [1., 1., 0.5]], triangles: vec![[0, 1, 2]],
+        });
+        state.mesh_views.insert(2, MeshViewParams {
+            mesh: 1, clip_from_mesh: [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]],
+            viewport: [0., 0., 64., 64.], color: RED,
+        });
+        state.node_writers.insert(2, 1);
+        place(&mut state, 2, Some(10), 0);
+        let mut w = WindowFrame { id: 1, size: (W, W), ..Default::default() };
+        assert!(grouped_frame(&state, &mut w, Some(&[10].into_iter().collect())));
+        assert_eq!(w.sprites.len(), 1);
+        assert!(!w.sprites[0].opaque);
+    }
 
     /// A turned glyph run (GLYPH_TURN) draws as fresco-compute draws the
     /// same run turned, flat or in a group (moved by it, the turn kept).

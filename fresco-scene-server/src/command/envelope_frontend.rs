@@ -76,6 +76,8 @@ pub struct WindowSceneState {
     pub path_nodes:      HashMap<u32, PathParams>,
     pub glyph_run_nodes: HashMap<u32, GlyphRunParams>,
     pub fill_nodes:      HashMap<u32, FillParams>,
+    pub mesh_nodes:      HashMap<u32, fresco_protocol::mesh::MeshParams>,
+    pub mesh_views:      HashMap<u32, fresco_protocol::mesh::MeshViewParams>,
     /// Glyph runs drawn turned (`ATRIUM_TEXT_GLYPH_TURN`), by node id; an
     /// entry counts only while that node is a glyph run, and setting the
     /// run again removes it (upright again).
@@ -1327,6 +1329,10 @@ impl EnvelopeFrontend {
         /* A node that would pass the client's budget is not applied
          * (crate::budget). FILL_TRANSFORM, GLYPH_TURN and PLACE change a node that is
          * there already and add nothing that grows. */
+        // Retained geometry is scoped to an app-owned window.
+        if win_id == 0 && matches!(p.op_id, scene_ops::ATRIUM_CORE_MESH | scene_ops::ATRIUM_CORE_MESH_VIEW) {
+            return Err(DispatchError::Forbidden);
+        }
         let charged = !matches!(p.op_id, scene_ops::ATRIUM_CORE_FILL_TRANSFORM | scene_ops::ATRIUM_CORE_PLACE | scene_ops::ATRIUM_TEXT_GLYPH_TURN);
         let bytes = crate::budget::node_bytes(p.params.len());
         if charged {
@@ -1335,47 +1341,24 @@ impl EnvelopeFrontend {
             }
         }
         let s = self.ensure_window_state(win_id);
-        /* GROUP and PLACE check the writer of the nodes they touch
-         * before recording one (command::groups). */
-        if !matches!(p.op_id, scene_ops::ATRIUM_CORE_GROUP | scene_ops::ATRIUM_CORE_PLACE) {
-            s.node_writers.insert(p.node_id, writer);
-        }
         match p.op_id {
             scene_ops::ATRIUM_CORE_RECT => {
                 let inner: RectParams = decode(&p.params)
                     .map_err(|_| DispatchError::BadPayload)?;
                 s.leaf_replaces(p.node_id);
                 s.rect_nodes.insert(p.node_id, inner);
-                /* Repeat-node-id replaces — evict from sibling op-kind
-                 * maps to maintain the invariant "node_id appears in
-                 * exactly one map." */
-                s.texture_nodes.remove(&p.node_id);
-                s.path_nodes.remove(&p.node_id);
-                s.glyph_run_nodes.remove(&p.node_id);
-                s.glyph_turns.remove(&p.node_id);
-                s.fill_nodes.remove(&p.node_id);
             }
             scene_ops::ATRIUM_CORE_TEXTURE => {
                 let inner: TextureParams = decode(&p.params)
                     .map_err(|_| DispatchError::BadPayload)?;
                 s.leaf_replaces(p.node_id);
                 s.texture_nodes.insert(p.node_id, inner);
-                s.rect_nodes.remove(&p.node_id);
-                s.path_nodes.remove(&p.node_id);
-                s.glyph_run_nodes.remove(&p.node_id);
-                s.glyph_turns.remove(&p.node_id);
-                s.fill_nodes.remove(&p.node_id);
             }
             scene_ops::ATRIUM_CORE_PATH => {
                 let inner: PathParams = decode(&p.params)
                     .map_err(|_| DispatchError::BadPayload)?;
                 s.leaf_replaces(p.node_id);
                 s.path_nodes.insert(p.node_id, inner);
-                s.rect_nodes.remove(&p.node_id);
-                s.texture_nodes.remove(&p.node_id);
-                s.glyph_run_nodes.remove(&p.node_id);
-                s.glyph_turns.remove(&p.node_id);
-                s.fill_nodes.remove(&p.node_id);
             }
             scene_ops::ATRIUM_TEXT_GLYPH_RUN => {
                 let mut inner: GlyphRunParams = decode(&p.params)
@@ -1391,11 +1374,6 @@ impl EnvelopeFrontend {
                 }
                 s.leaf_replaces(p.node_id);
                 s.glyph_run_nodes.insert(p.node_id, inner);
-                s.glyph_turns.remove(&p.node_id);
-                s.rect_nodes.remove(&p.node_id);
-                s.texture_nodes.remove(&p.node_id);
-                s.path_nodes.remove(&p.node_id);
-                s.fill_nodes.remove(&p.node_id);
             }
             scene_ops::ATRIUM_CORE_FILL => {
                 let inner: FillParams = decode(&p.params)
@@ -1406,11 +1384,24 @@ impl EnvelopeFrontend {
                 })?;
                 s.leaf_replaces(p.node_id);
                 s.fill_nodes.insert(p.node_id, inner);
-                s.rect_nodes.remove(&p.node_id);
-                s.texture_nodes.remove(&p.node_id);
-                s.path_nodes.remove(&p.node_id);
-                s.glyph_run_nodes.remove(&p.node_id);
-                s.glyph_turns.remove(&p.node_id);
+            }
+            scene_ops::ATRIUM_CORE_MESH => {
+                let mesh = fresco_protocol::mesh::MeshParams::from_wire(&p.params)
+                    .ok_or(DispatchError::BadPayload)?;
+                s.leaf_replaces(p.node_id);
+                // Geometry is a resource, so a replaced drawable loses its placement.
+                s.placements.remove(&p.node_id);
+                s.mesh_nodes.insert(p.node_id, mesh);
+            }
+            scene_ops::ATRIUM_CORE_MESH_VIEW => {
+                let view: fresco_protocol::mesh::MeshViewParams = decode(&p.params)
+                    .map_err(|_| DispatchError::BadPayload)?;
+                if !view.valid() || (s.mesh_views.len() >= fresco_protocol::mesh::MAX_VIEWS
+                    && !s.mesh_views.contains_key(&p.node_id)) {
+                    return Err(DispatchError::BadPayload);
+                }
+                s.leaf_replaces(p.node_id);
+                s.mesh_views.insert(p.node_id, view);
             }
             scene_ops::ATRIUM_CORE_FILL_TRANSFORM => {
                 let t: FillTransformParams = decode(&p.params)
@@ -1460,6 +1451,11 @@ impl EnvelopeFrontend {
                 log::debug!("SCENE_NODE_SET op_id={:#x} unhandled (no bundle loaded)", other);
                 return Ok(Vec::new());
             }
+        }
+        /* GROUP and PLACE check the writer of the nodes they touch
+         * before recording one (command::groups). */
+        if !matches!(p.op_id, scene_ops::ATRIUM_CORE_GROUP | scene_ops::ATRIUM_CORE_PLACE) {
+            s.node_writers.insert(p.node_id, writer);
         }
         if charged {
             s.node_ledger.charge(p.node_id, writer, bytes);
@@ -1741,13 +1737,6 @@ impl EnvelopeFrontend {
         s.leaf_replaces(p.node_id);
         s.node_ledger.charge(p.node_id, writer, bytes);
         s.glyph_run_nodes.insert(p.node_id, run);
-        s.glyph_turns.remove(&p.node_id);
-        s.rect_nodes.remove(&p.node_id);
-        s.texture_nodes.remove(&p.node_id);
-        s.path_nodes.remove(&p.node_id);
-        // A fill this id was before goes too (a slide's shape whose id
-        // a line of text took over stayed drawn under it).
-        s.fill_nodes.remove(&p.node_id);
         s.node_writers.insert(p.node_id, writer);
         Ok(Vec::new())
     }

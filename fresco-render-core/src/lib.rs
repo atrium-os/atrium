@@ -7,6 +7,7 @@
 //! Fenestra's viewers both use it, so a remote viewer draws a scene with
 //! exactly the code the host would.
 
+mod mesh;
 pub mod pack;
 pub mod sprites;
 pub mod record;

@@ -2103,6 +2103,10 @@ pub mod scene_ops {
     /// Moves an existing node (leaf or group) into a group, or back to
     /// the window root ([`super::PlaceParams`]).
     pub const ATRIUM_CORE_PLACE: u32 = 0x1007;
+    /// Retained XYZ vertices and indexed triangles (mesh::MeshParams).
+    pub const ATRIUM_CORE_MESH: u32 = 0x1008;
+    /// One solid-colour projection of a retained mesh (mesh::MeshViewParams).
+    pub const ATRIUM_CORE_MESH_VIEW: u32 = 0x1009;
 
     // atrium-text (0x2000..=0x2FFF). M6.1 ships atlas-based glyph runs;
     // 0x2002..=0x2FFF reserved for future text ops (color-emoji glyph
@@ -2116,6 +2120,8 @@ pub mod scene_ops {
 
     // Future engine bundles get their own ranges per spec §3.4.
 }
+
+pub mod mesh;
 
 // ── Scene op params ──────────────────────────────────────────────────
 

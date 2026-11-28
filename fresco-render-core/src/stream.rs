@@ -26,7 +26,7 @@
 //!
 //! | tag | body |
 //! |---|---|
-//! | `BEGIN` 1 | `epoch u64, base u64, version u64, width u32, height u32` (LE) |
+//! | `BEGIN` 1 | `epoch u64, base u64, version u64, width u32, height u32` (LE), then `features u32 = 1` only for mesh scenes |
 //! | `OP` 2 | `op u16 LE`, then the op's postcard payload |
 //! | `BLOB` 3 | a blob's bytes; its SHA-256 is computed on arrival |
 //! | `END` 4 | `version u64 LE` |
@@ -83,6 +83,9 @@ pub const MAX_GONE: usize = 4096;
 const SLOT_VERSIONS: usize = 64;
 
 const BEGIN_LEN: usize = 32;
+// Old readers require exactly BEGIN_LEN and refuse a mesh frame before
+// applying it. Plain 2D frames retain their original encoding.
+const FEATURE_MESH_VIEW: u32 = 1;
 
 /// The ops a stream may carry. Nothing else reaches the viewer's frontend:
 /// no window management, text, video, display or input ops.
@@ -182,6 +185,10 @@ fn node_ops(st: &WindowSceneState, id: u32) -> Vec<(u32, Vec<u8>)> {
         if let Some(t) = st.glyph_turns.get(&id) {
             ops.push((scene_ops::ATRIUM_TEXT_GLYPH_TURN, enc(encode(&fresco_protocol::GlyphTurnParams { turn: *t }))));
         }
+    } else if let Some(p) = st.mesh_nodes.get(&id) {
+        ops.push((scene_ops::ATRIUM_CORE_MESH, enc(encode(p))));
+    } else if let Some(p) = st.mesh_views.get(&id) {
+        ops.push((scene_ops::ATRIUM_CORE_MESH_VIEW, enc(encode(p))));
     } else if let Some(p) = st.fill_nodes.get(&id) {
         ops.push((scene_ops::ATRIUM_CORE_FILL, enc(encode(p))));
     } else {
@@ -200,6 +207,8 @@ fn all_nodes(st: &WindowSceneState) -> HashSet<u32> {
     ids.extend(st.path_nodes.keys());
     ids.extend(st.glyph_run_nodes.keys());
     ids.extend(st.fill_nodes.keys());
+    ids.extend(st.mesh_nodes.keys());
+    ids.extend(st.mesh_views.keys());
     ids.extend(st.group_nodes.keys());
     ids
 }
@@ -389,7 +398,11 @@ impl Writer {
         begin[16..24].copy_from_slice(&self.version.to_le_bytes());
         begin[24..28].copy_from_slice(&self.size.0.to_le_bytes());
         begin[28..32].copy_from_slice(&self.size.1.to_le_bytes());
-        record(out, tag::BEGIN, &[&begin]);
+        if st.mesh_nodes.is_empty() && st.mesh_views.is_empty() {
+            record(out, tag::BEGIN, &[&begin]);
+        } else {
+            record(out, tag::BEGIN, &[&begin, &FEATURE_MESH_VIEW.to_le_bytes()]);
+        }
 
         // Slots first: glyph runs check their colour twin is bound.
         let mut slots: Vec<(&u32, &SlotRec)> = self.slots.iter().filter(|(_, r)| after(r.changed)).collect();
@@ -678,7 +691,7 @@ impl Reader {
                 if self.frame.is_some() {
                     return Err(StreamError::Framing("BEGIN inside a frame"));
                 }
-                if body.len() != BEGIN_LEN {
+                if body.len() != BEGIN_LEN && body.get(BEGIN_LEN..) != Some(&FEATURE_MESH_VIEW.to_le_bytes()) {
                     return Err(StreamError::Framing("BEGIN of the wrong length"));
                 }
                 let u64_at = |i: usize| {

@@ -682,12 +682,12 @@ What breaks, and why it decides the default:
 
 **Way 2: retained 3D in the scene.** If the app describes its 3D as a retained scene (meshes,
 materials, transforms, a camera: wire-format.md's `NODE_MESH`, `NODE_CAMERA`, the
-`0x0C00` 3D range, which is sketched but not drawn by today's renderers), then 3D remotes like
+`0x0C00` 3D range, which describes the broader design), then 3D remotes like
 2D: meshes and textures go once as CAS blobs, and a frame is a few changed transforms. The
 viewer renders it at its own resolution and refresh, and it can **orbit, pan and zoom the camera
 locally with no round trip**, which no pixel protocol can do. This fits model viewers, CAD and
 scientific views, Artifex previews and web 3D content. It does not fit game engines, which
-wire-format.md already places outside Fresco's scope.
+wire-format.md already places outside Fresco's scope. [§19c](#19c-retained-mesh-and-camera-experiment) records the implemented mesh and camera subset and its measured input path.
 
 **Answer: pictures stay the default for Vulkan surfaces, and viewer-side 3D comes through the
 scene, not through remoted Vulkan.**
@@ -1894,6 +1894,66 @@ to the network is tried again until `--run-secs`; input queued while disconnecte
 
 **Next in R2.** On the display path, the desktop at the viewer's output while viewed (as headless
 does) and a run on a real display.
+
+## 19c. Retained mesh and camera experiment
+
+A window can retain position-only indexed geometry (`ATRIUM_CORE_MESH`, 0x1008)
+and draw it with a separate view (`ATRIUM_CORE_MESH_VIEW`, 0x1009). The view
+holds the geometry's window-local node ID, a row-major mesh-to-clip matrix, a
+viewport rectangle and one RGBA colour. The shared window packer clips each
+triangle against six homogeneous planes and projects it to a winding fill.
+The resulting silhouette can be placed in a group like other painted leaves.
+Each view draws a double-sided, single-colour union. Depth-tested materials,
+lighting and textures remain future work.
+
+The window owns the nodes and charges them against its usual sender budget.
+Geometry is limited to 256 finite XYZ positions and 128 index triples. A window
+accepts up to 32 views. The decoder checks both counts and all indices before
+allocating geometry. The Fenestra writer sends the geometry in the initial node
+record. An acknowledged camera change sends only the view record. Mesh frames
+extend `BEGIN` with a required feature word so older readers refuse the frame.
+Current 2D windows keep their existing framing. Mixed-version capability
+negotiation, pixel fallback, and a bridge from the CAS mesh/camera constructors
+are still open. Existing applications must explicitly adopt the new window ops.
+
+**Gate.** On an arm64 Mac, the test opens a session between the real Fenestra
+host and viewer over authenticated QUIC on UDP loopback. Both use the software
+reference renderer. A test app displays a red, notched plate with 81 vertices
+and 96 triangles at three measured depths. Each synthetic arrow press goes from
+the viewer input queue through its QUIC control stream to the host input
+callback, which updates the app's camera. The viewer reads the change on its
+window stream and rasters at 192×128. At each pose, the test compares all 24,576
+pixels to the host raster **and** an independent analytic coverage mask. The
+near edge moves 24 pixels, the notch 16, and the far edge 12.
+
+Three release processes each delivered one whole frame plus 30 camera updates,
+with all inputs accepted. The initial scene used 898 application bytes and
+every update used 123. This counts window-stream records, including compression
+and framing, and excludes the control stream and network overhead. Initial and
+moved BGRA8 raster SHA-256 values were
+`0a3425cd5d3efbe85528e4f19d4d23175914f4257c73b6c961b4bd56e8513077` and
+`240e2bdb63535c2b2aa8619303a0d304b9fd19ed785a6670e0f934088f2490b2`.
+
+| Loopback latency (ms) | Trial 1 median / p95 | Trial 2 median / p95 | Trial 3 median / p95 |
+|---|---:|---:|---:|
+| Viewer input enqueue to matching viewer raster | 1.197 / 1.634 | 1.096 / 1.120 | 1.120 / 1.172 |
+| Host scene publication to the same raster | 1.119 / 1.537 | 1.028 / 1.051 | 1.043 / 1.091 |
+
+Both timers end after software rasterization, the pixel copy and frame hash.
+This was a headless single-window run in one process. Physical input devices,
+panel scanout, an external network, renderer jails and GPU rendering are
+outside its timing boundary. A viewer-local camera would take a different path.
+Next, verify the same poses through a jailed application and a remote viewer
+with explicit support negotiation before enabling an application by default.
+
+Run from the repository root. The optional environment variable also saves both
+poses as PNGs.
+
+```sh
+FENESTRA_MESH_EVIDENCE="$PWD/scratch/fenestra-retained-mesh" \
+  cargo test --manifest-path fenestra-view/Cargo.toml --locked --release \
+  --no-default-features --test retained_mesh -- --nocapture
+```
 
 ## 20. Sources
 

@@ -24,3 +24,8 @@ ab_glyph = { version = "0.2", optional = true }
 default = ["window"]
 # The windowed viewer; headless mode needs neither.
 window = ["dep:winit", "dep:softbuffer", "dep:ab_glyph"]
+
+[dev-dependencies]
+aqueduct = { path = "../aqueduct" }
+fenestra-session = { path = "../fenestra-session" }
+fresco-protocol = { path = "../fresco-protocol" }
