@@ -1,9 +1,9 @@
 # RDNA4 backend — the Vulkan subset Atrium uses
 
 **Status:** inventory, 2026-11-03. Milestone M0 of
-[`atrium-rdna4-vulkan-backend.md`](atrium-rdna4-vulkan-backend.md). Taken from
-the source, not from the Vulkan spec: anything not listed here is out of scope
-until something in the tree needs it.
+[`atrium-rdna4-vulkan-backend.md`](atrium-rdna4-vulkan-backend.md). This inventory covers the first
+workloads. The [product roadmap](atrium-rdna4-vulkan-backend.md#product-direction-2026-11-28)
+extends coverage to AAA games and general compute as those workloads land.
 
 ## Tier A — the desktop (fresco-vulkan + the shader bundles)
 

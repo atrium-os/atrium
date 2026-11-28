@@ -15,8 +15,34 @@ certify them by rendering on both and comparing. The native backend is one more
 `Backend`, a Tier-3 that drives an RDNA4 GPU through `atrium-gpu-rs` and the
 v2.1 ABI, with a shader compiler that reuses the atrium-spv front end and IR.
 That keeps one SPIR-V front end for CPU and GPU, makes Tier-2 the semantic
-oracle for every GPU result, and avoids carrying a Linux-shaped C/C++ stack. The
-radv winsys port remains the fallback if the compiler stalls (§9).
+oracle for every GPU result, and keeps the hardware backend native to Atrium. Section 9 covers compiler alternatives.
+
+## Product direction (2026-11-28)
+
+The long-term graphics target is AAA games. The desktop feature inventory
+sets the first delivery milestone. As the driver matures, select real game
+workloads, record the Vulkan versions, extensions and limits each requires,
+and add reproducible cases to the hardware gate. Broaden core and extension
+conformance testing alongside that work. Presentation, frame pacing under
+load, memory residency and pipeline compilation latency need measurements
+from actual games. A successful compute dispatch or an offscreen draw verifies
+an earlier step.
+
+Compute is a parallel product goal. General compute uses the same SPIR-V
+front end, GIR, native compiler, GPU memory, queues and fences. Start with
+storage-buffer dispatch and synchronized readback through the Vulkan loader.
+Follow it with vector operations, a reduction and matrix multiplication;
+check numerical accuracy and measure transfers separately from execution.
+Use those workloads to decide where a small public C runtime with Rust
+bindings and tuned numerical libraries earns its place. CUDA or HIP source
+and binary compatibility require separate decisions.
+
+For the first RDNA4 integration the jailed Aqueduct executor compiles the
+app's compute pipeline and uses the [F6 GPU channel](gpu-app-path-f6.md).
+Fresco owns the native device and builds PM4 through the checked command
+builder, with a private GPU VM for each connection. The signed executor
+requests `gpu.access` for the F6 socket. An ordinary Vulkan app only
+needs `graphics = "vulkan"` to send Vulkan work to Aqueduct.
 
 ## 1. Goals and non-goals
 
@@ -236,12 +262,10 @@ M5 needs the `atrium-gpu-amd` isolation fixes (ABI §17 steps 2–3).
 
 ## 9. Fallback
 
-If the compiler core stalls at M2, two exits, in order of preference:
-
-1. Keep our compiler front half and use LLVM AMDGPU for instruction selection,
-   register allocation and encoding (§3).
-2. Port radv onto `atrium-gpu-rs` with a winsys shim (ABI §11). The ABI is
-   designed so this remains possible.
+If instruction selection, register allocation or encoding stalls, evaluate
+LLVM AMDGPU behind the same compiler front end (§3). The Atrium ICD,
+Aqueduct protocol, Fresco GPU service and FreeBSD device ABI remain the
+interfaces for both games and compute applications.
 
 ## 10. Open questions
 

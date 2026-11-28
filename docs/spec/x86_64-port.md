@@ -270,6 +270,13 @@ and the renderer's content index signed by Opifex, the repaired guest
 passed **15/15** checks after reboot. All four renderer jails reported real
 and effective UID 65011. The Forum frame changed from the blank baseline.
 
+The commissioned desktop subsequently passed 17/17 cold-boot checks with
+Fresco in its service jail. The Fenestra client edited a Write document
+and read back “silver birch” after reconnect (10/10). Ostiarius launches
+Forum bar as session chrome at (0,24), 800×38 on the 800×600 test seat.
+The labels and clock stayed visible with Write focused, and the Network
+menu opened and dismissed before and after reconnect.
+
 ### 7.1 Tessera root on a second disk
 
 The Hostkey storage test uses the UFS clone's EFI loader and kernel. A second
