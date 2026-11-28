@@ -376,6 +376,8 @@ pub const UPDATE_CLASSES: [&str; 3] = ["auto", "notify", "required"];
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
 pub struct Capabilities {
     pub graphics:   Option<String>,             /* "fresco" today */
+    /// Access to Fresco's per-connection GPU compute channel.
+    pub gpu: Option<GpuCaps>,
     pub clipboard:  Option<bool>,
     pub notify:     Option<bool>,
     #[serde(rename = "open-uri")]
@@ -691,6 +693,12 @@ impl Capabilities {
     }
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GpuCaps {
+    pub access: bool,
+}
+
 /// `[capabilities] input.*` (fresco-capabilities.md §3). Underscored as
 /// atrium-input.md §6 writes them; the kebab spelling the other keys use is
 /// accepted too.
@@ -890,6 +898,7 @@ impl Manifest {
 pub fn merge_capabilities(base: &Capabilities, ovr: &Capabilities) -> Capabilities {
     Capabilities {
         graphics:         ovr.graphics.clone().or_else(|| base.graphics.clone()),
+        gpu:              ovr.gpu.or(base.gpu),
         clipboard:        ovr.clipboard.or(base.clipboard),
         notify:           ovr.notify.or(base.notify),
         open_uri:         ovr.open_uri.or(base.open_uri),
@@ -1079,6 +1088,13 @@ floor = "256M"
         // An unknown key is a parse error (deny_unknown_fields), not ignored.
         assert!(crate::Manifest::from_str(&POOLED.replace("floor = \"256M\"", "flor = \"256M\"")).is_err());
     }
+    #[test]
+    fn gpu_capabilities_require_a_known_access_flag() {
+        assert!(toml::from_str::<crate::Capabilities>("gpu.scanout = true").is_err());
+        let caps: crate::Capabilities = toml::from_str("gpu.access = true").unwrap();
+        assert!(caps.gpu.unwrap().access);
+    }
+
     const GAME: &str = r#"
 [app]
 id = "org.example.game"

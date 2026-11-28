@@ -464,6 +464,7 @@ impl Policy {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(try_from = "StoredGrant", tag = "grant_format", rename = "atrium-grant-v2")]
 pub struct Grant {
     /// SHA-256 of the manifest text at grant time, prefixed `sha256:`.
     /// Recomputed on every launch; mismatch forces a re-prompt.
@@ -473,6 +474,30 @@ pub struct Grant {
     /// What capabilities the user has approved. Same shape as the
     /// manifest's `[capabilities]` section.
     pub capabilities:  Capabilities,
+}
+
+#[derive(Deserialize)]
+struct StoredGrant {
+    grant_format: Option<String>,
+    manifest_hash: String,
+    granted_at: String,
+    capabilities: Capabilities,
+}
+
+impl TryFrom<StoredGrant> for Grant {
+    type Error = &'static str;
+
+    fn try_from(mut stored: StoredGrant) -> Result<Self, Self::Error> {
+        match stored.grant_format.as_deref() {
+            Some("atrium-grant-v2") => {}
+            // Old grants preserved unknown manifest keys verbatim. The user
+            // could not approve access to the GPU service in that format.
+            None => stored.capabilities.gpu = None,
+            Some(_) => return Err("unknown grant format"),
+        }
+        Ok(Self { manifest_hash: stored.manifest_hash, granted_at: stored.granted_at,
+            capabilities: stored.capabilities })
+    }
 }
 
 impl Grant {
@@ -567,6 +592,7 @@ fn format_iso(unix_secs: i64) -> String {
 #[derive(Debug, Default)]
 pub struct CapabilityDelta {
     pub graphics:        Option<String>,        /* requested but not granted */
+    pub gpu_access:      bool,
     pub clipboard:       bool,
     pub notify:          bool,
     pub open_uri:        bool,
@@ -640,6 +666,7 @@ pub struct CapabilityDelta {
 impl CapabilityDelta {
     pub fn is_empty(&self) -> bool {
         self.graphics.is_none()
+            && !self.gpu_access
             && !self.clipboard
             && !self.notify
             && !self.open_uri
@@ -707,6 +734,7 @@ impl CapabilityDelta {
         if let Some(g) = &self.graphics {
             out.push(format!("Use the {g} graphics service"));
         }
+        if self.gpu_access { out.push("Run compute kernels through the GPU service".into()); }
         if self.clipboard       { out.push("Read and write the clipboard".into()); }
         if self.notify          { out.push("Show desktop notifications".into()); }
         if self.open_uri        { out.push("Ask the system to open URIs".into()); }
@@ -821,6 +849,8 @@ pub fn compute_delta(
 
     /* No prior grant → every requested cap is new. */
     let g = granted;
+    d.gpu_access = requested.gpu.is_some_and(|caps| caps.access)
+        && !g.and_then(|caps| caps.gpu).is_some_and(|caps| caps.access);
 
     if let Some(req_g) = &requested.graphics {
         let granted_g = g.and_then(|c| c.graphics.as_ref());
@@ -1253,9 +1283,32 @@ run_as = "_navpage"
         assert!(q.worker_rule_for("org.atrium.navigator.page", "_limen", None).unwrap().per_instance);
     }
 
+    #[test]
+    fn gpu_service_access_requires_its_own_grant() {
+        let vulkan = Capabilities { graphics: Some("vulkan".into()), ..Default::default() };
+        let mut requested = vulkan.clone();
+        requested.gpu = Some(portcullis_toml::GpuCaps { access: true });
+        assert!(compute_delta(&requested, Some(&vulkan), None, "hash").gpu_access);
+        assert!(compute_delta(&requested, Some(&requested), None, "hash").is_empty());
+        requested.gpu = Some(portcullis_toml::GpuCaps { access: false });
+        assert!(compute_delta(&requested, Some(&vulkan), None, "hash").is_empty());
+    }
+
+    #[test]
+    fn gpu_access_in_an_old_grant_requires_approval_after_upgrade() {
+        let old = "manifest_hash = 'a'\ngranted_at = 'b'\n[capabilities]\ngraphics = 'vulkan'\ngpu.access = true";
+        let mut grant: Grant = toml::from_str(old).unwrap();
+        assert!(grant.capabilities.gpu.is_none());
+        assert_eq!(grant.capabilities.graphics.as_deref(), Some("vulkan"));
+        grant.capabilities.gpu = Some(portcullis_toml::GpuCaps { access: true });
+        let current: Grant = toml::from_str(&toml::to_string(&grant).unwrap()).unwrap();
+        assert!(current.capabilities.gpu.unwrap().access);
+    }
+
     fn caps_full() -> Capabilities {
         Capabilities {
             graphics:   Some("fresco".into()),
+            gpu:        None,
             clipboard:  Some(true),
             notify:     Some(true),
             open_uri:   None,

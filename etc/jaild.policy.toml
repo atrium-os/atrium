@@ -17,6 +17,7 @@ schema_version = 1
 # ---------------------------------------------------------------
 [mount_sources]
 ro_paths = [
+    "/atrium/sockets/fresco-gpu",     # GPU executor: connect to the per-context compute channel
     # Base system libs + the dynamic linker — the minimal rootfs a
     # per-jail-root app needs to exec (the §9.1 isolation fix; see
     # ostiarius session_rootfs_mounts).
@@ -572,6 +573,7 @@ allowed_keys = [
     # /atrium/sockets mount) and the uids that may hold it (fenestra.md
     # §19b). Without the socket's directory frescod serves no link.
     "FRESCOD_FENESTRA_SOCK",
+    "FRESCOD_GPU_SOCK",
     "FRESCOD_FENESTRA_UIDS",
 ]
 allowed_prefixes = [

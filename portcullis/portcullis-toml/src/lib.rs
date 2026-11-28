@@ -22,7 +22,7 @@ pub mod validate;
 
 pub use schema::{
     merge_capabilities,
-    AppSection, Capabilities, FontsCap, InputCaps, InstancesPolicy, Manifest,
+    AppSection, Capabilities, FontsCap, GpuCaps, InputCaps, InstancesPolicy, Manifest,
     NetworkCap, OpenMode, OpensSection, PoolSection, ResourcesSection, RestartPolicy, SetupSection,
     SupervisionSection, WorkerSection, WorkerInput, WorkerLifetime, WorkerIsolation,
     RolesSection, IpcSection, BackgroundSection, ResidentSection, ResidentStart, ResidentRestart,

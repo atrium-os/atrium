@@ -24,6 +24,11 @@ pub fn apply_all(
     if let Some(g) = &caps.graphics {
         apply_graphics(g, jc, opts)?;
     }
+    if caps.gpu.is_some_and(|gpu| gpu.access) {
+        let source = opts.host_sockets.join("fresco-gpu");
+        let dest = jc.root_path.join("atrium/sockets/fresco-gpu");
+        jc.add_mount(&source, &dest, "nullfs", &["ro"]);
+    }
     if caps.clipboard == Some(true) {
         apply_socket("clipboard.sock", jc, opts);
     }
@@ -473,6 +478,23 @@ mod tests {
                           PathBuf::from("/atrium/sockets/aqueduct-gpu")]);
         assert_eq!(j.mounts[1].dst,
             PathBuf::from("/var/lib/atrium/jails/test/atrium/sockets/aqueduct-gpu"));
+    }
+
+    #[test]
+    fn gpu_access_mounts_only_the_read_only_channel() {
+        let mut caps = Capabilities::default();
+        caps.gpu = Some(portcullis_toml::GpuCaps { access: false });
+        let mut jail = jc();
+        apply_all(&caps, &mut jail, &opts()).unwrap();
+        assert!(jail.mounts.is_empty());
+        caps.gpu = Some(portcullis_toml::GpuCaps { access: true });
+        apply_all(&caps, &mut jail, &opts()).unwrap();
+        assert_eq!(jail.mounts.len(), 1);
+        assert_eq!(jail.mounts[0].src, opts().host_sockets.join("fresco-gpu"));
+        assert_eq!(jail.mounts[0].dst, jail.root_path.join("atrium/sockets/fresco-gpu"));
+        assert_eq!(jail.mounts[0].fstype, "nullfs");
+        assert_eq!(jail.mounts[0].opts, ["ro"]);
+        assert!(jail.devfs_actions.is_empty());
     }
 
     #[test]
