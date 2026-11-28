@@ -1,6 +1,7 @@
 //! Offscreen Vulkan 8×8 triangle and tightly packed RGBA8 readback.
 use ash::vk;
 use std::fmt::Write as _;
+use std::time::Instant;
 #[path = "../../tests/common/triangle_shaders.rs"]
 mod triangle_shaders;
 use triangle_shaders::{build_constant_color_fs, build_passthrough_vs, build_vertex_color_fs, build_vertex_color_vs};
@@ -28,10 +29,12 @@ const H: u32 = 8;
 pub enum Shading {
     Solid,
     VertexColor,
+    VertexColorBenchmark,
 }
 
 pub fn draw(shading: Shading) -> std::process::ExitCode {
-    let vertex_color = matches!(shading, Shading::VertexColor);
+    let benchmark = matches!(shading, Shading::VertexColorBenchmark);
+    let vertex_color = !matches!(shading, Shading::Solid);
     let entry = unsafe {
         match ash::Entry::load() {
             Ok(e)  => { println!("ash::Entry::load                  -> OK"); e }
@@ -251,8 +254,14 @@ pub fn draw(shading: Shading) -> std::process::ExitCode {
         .layout(pl)
         .render_pass(render_pass)
         .subpass(0);
+    let pipeline_start = Instant::now();
+    // SAFETY: the pipeline references live shader modules, layout and render pass on this device.
     let pipelines = unsafe { device.create_graphics_pipelines(
         vk::PipelineCache::null(), &[cp_info], None).map_err(|(_, e)| e).expect("pipelines") };
+    let pipeline_time = pipeline_start.elapsed();
+    if benchmark {
+        println!("BENCH pipeline_create_ns {}", pipeline_time.as_nanos());
+    }
     let pipeline = pipelines[0];
     println!("vkCreateGraphicsPipelines         -> OK");
 
@@ -342,9 +351,31 @@ pub fn draw(shading: Shading) -> std::process::ExitCode {
         device.end_command_buffer(cb).expect("end");
     }
     let cbs_to_submit = [cb];
-    let submit = vk::SubmitInfo::default().command_buffers(&cbs_to_submit);
-    unsafe { device.queue_submit(queue, &[submit], vk::Fence::null()).expect("submit"); }
-    unsafe { device.device_wait_idle().expect("wait_idle"); }
+    let submits = [vk::SubmitInfo::default().command_buffers(&cbs_to_submit)];
+    let submit_and_wait = || {
+        // SAFETY: cb is executable, recorded for queue family 0 and reused only after idle.
+        unsafe {
+            device.queue_submit(queue, &submits, vk::Fence::null()).expect("submit");
+            device.device_wait_idle().expect("wait_idle");
+        }
+    };
+    if benchmark {
+        const WARMUP: usize = 10;
+        const SAMPLES: usize = 100;
+        let mut elapsed_ns = [0u128; WARMUP + SAMPLES];
+        for elapsed in &mut elapsed_ns {
+            let start = Instant::now();
+            submit_and_wait();
+            *elapsed = start.elapsed().as_nanos();
+        }
+        // Writing the timing samples after the loop keeps serial I/O out of the measurement.
+        for (i, elapsed) in elapsed_ns.iter().enumerate() {
+            let phase = if i < WARMUP { "warmup" } else { "sample" };
+            println!("BENCH submit_wait_ns {phase} {i} {elapsed}");
+        }
+    } else {
+        submit_and_wait();
+    }
     println!("render + copy + WaitIdle          -> OK");
 
     // ── Pull readback through OP_GPU_BUFFER_READ. ───────────────
