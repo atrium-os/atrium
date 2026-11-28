@@ -303,6 +303,14 @@ Both draws lit 40 edge pixels. The stage exited 1, returned the function to
 the original host drivers, empty overrides, four bridge bindings and zero
 open consumers before releasing the hardware at 19:07 IST.
 
+The measured RGB values at (32,24) and (17,16) both match evaluation at
+the centre of a horizontal 2×1 fragment. Setting `PA_SC_VRS_OVERRIDE_CNTL`
+to force 1×1 shading added one register write to each draw. On the same
+R9700, test 22 still passed. Test 23 went from 600 wrong interior samples
+to 4 under the original tolerance. The centre matched exactly. At (19,20)
+the remaining discrepancy was alpha: `0x801d06dc` versus `0xff1d06dc`.
+All 3,368 exterior pixels still matched.
+
 ## 5. Log
 
 - **2026-11-12, stage 1 done.** First bare-metal boot: bundle `03715a5` booted via

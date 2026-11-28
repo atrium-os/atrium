@@ -2865,6 +2865,8 @@ tri_build(uint32_t *w, u_int max, uint64_t vs_va, uint64_t ps_va,
 	tri_reg(&p, R_PA_SC_SCREEN_EXTENT_CONTROL, 0);
 	tri_reg(&p, R_PA_SC_TILE_STEERING_OVERRIDE, 0);
 	tri_reg(&p, R_PA_SC_VRS_INFO, 0);
+	/* The readback checks interpolation at each individual pixel centre. */
+	tri_reg(&p, R_PA_SC_VRS_OVERRIDE_CNTL, 1u);	/* OVERRIDE, rate 1x1 */
 	tri_reg(&p, R_CB_RMI_GL2_CACHE_CONTROL, 0);
 	tri_reg(&p, R_SPI_BARYC_SSAA_CNTL, 1u << 2);
 	tri_reg(&p, R_SX_PS_DOWNCONVERT_CONTROL, 0xff);

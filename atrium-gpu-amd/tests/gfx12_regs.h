@@ -53,6 +53,7 @@
 #define R_PA_SC_VPORT_SCISSOR_0_TL                 0x28250u
 #define R_PA_SC_SCREEN_EXTENT_CONTROL              0x28358u
 #define R_PA_SC_TILE_STEERING_OVERRIDE             0x2835cu
+#define R_PA_SC_VRS_OVERRIDE_CNTL                  0x283d0u
 #define R_PA_SC_VRS_INFO                           0x283e0u
 #define R_VGT_MULTI_PRIM_IB_RESET_INDX             0x2840cu
 #define R_CB_RMI_GL2_CACHE_CONTROL                 0x28410u

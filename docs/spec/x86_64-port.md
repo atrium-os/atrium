@@ -263,6 +263,13 @@ workers had real and effective UID 65010. They must use the dedicated
 `_fresco-render` account (65011). The gate also needs FreeBSD's
 `ps -axo jid,uid,ucomm` field syntax for checking those processes.
 
+The stock UFS root had mode 0775. Portcullis checks ownership and write
+permissions on every ancestor of its system policy, including `/`. With
+the clone's root at 0755, the activation directory owned by `_frescod`,
+and the renderer's content index signed by Opifex, the repaired guest
+passed **15/15** checks after reboot. All four renderer jails reported real
+and effective UID 65011. The Forum frame changed from the blank baseline.
+
 ### 7.1 Tessera root on a second disk
 
 The Hostkey storage test uses the UFS clone's EFI loader and kernel. A second
