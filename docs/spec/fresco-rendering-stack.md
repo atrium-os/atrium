@@ -414,6 +414,22 @@ allocated. The independent review replayed all four crops and reconciled
 102 exported files in `physical-viewport/receipts/session-u6405ldk`, archive
 SHA-256 `1897bbe89fa53585600db6f265347d164f2b8aa218940d57d20798367fafd9b1`.
 
+The second Hostkey run at `f3ccd20fc` used the trusted service launcher.
+After a clean reboot its nine identity checks passed. Inside the running
+Fresco jail, all four public and private account file paths were absent.
+The launcher supplied the UIDs for Portcullis (0), Limen (65022) and
+Fenestra (65057) from the guest host's accounts. Limen alone could bind a
+viewport. The purpose checks also exercised an ordinary app user.
+
+The desktop passed 17/17 and the signed viewport gate passed 13/13. One
+authenticated Fenestra connection delivered 14 frames with zero decode
+errors. The click in A again used 130 bytes through acknowledgement and
+changed 2,629 displayed pixels. All four viewport crops exactly matched the
+independent CPU reference and guest scanout. B's full parent and child rasters
+stayed byte-identical through A's move. The 119-file guest archive for
+`physical-viewport/receipts/session-3uszcq7m` has SHA-256
+`6fa8fd4d6b89877332c41154fe36655bba7fbea5a821c7972396adfc124deeff`.
+
 The following layered diagram and phased plan describe the original renderer
 proposal. For the current native driver and application Vulkan capability gates,
 see the [Vulkan delivery plan](atrium-vulkan-delivery-plan.md).
