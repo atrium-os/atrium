@@ -1,0 +1,13 @@
+[app]
+id = "org.atrium.aqueduct.gpu"
+name = "GPU executor (one per app)"
+version = "1"
+entry = "bin/aqueduct-gpu-worker"
+
+[resources]
+memory = "1G"
+cpu = 100
+
+[resources.pool]
+weight = 1.0
+floor = "64M"

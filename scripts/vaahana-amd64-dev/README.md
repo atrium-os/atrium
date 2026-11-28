@@ -98,3 +98,19 @@ sh scripts/vaahana-amd64-dev/verify-menu.sh atrium-hostkey-dev "$evidence-menu" 
 ```
 
 The Vaahana operator can power off the guest cleanly over the serial root shell between reservations. Retain the private clone for day-to-day work and use a fresh copy of the immutable stock base to repeat commissioning.
+
+## Check Vulkan compute
+
+The Vulkan compute gate uses the same development seat. On the Mac, run
+`sh "$kit/vulkan/package-f6.sh" "$out/bin" "$p"` after the Portcullis build.
+Build the Khronos loader and the application and worker archives with
+`sh "$kit/vulkan/build.sh" "$W/.bootstrap-state/sysroot-amd64-r9700" "$loader_tar" "$p"`,
+where `loader_tar` names the upstream `vulkan-sdk-1.4.341.0` source archive.
+On the commissioned clone, extract each archive into root-private staging.
+Run `sh install-f6.sh` in the prerequisite package and reboot. The CPU
+control uses `sh install.sh native && sh verify.sh control` in the final
+Vulkan package. In the reserved physical interval with the matched GPU
+modules loaded, run `sh verify.sh native` from that same directory.
+Each verifier prints the directory containing its client and broker logs.
+The native check requires both the application's readback and Fresco's
+completed device fence.

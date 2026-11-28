@@ -1,0 +1,8 @@
+[app]
+id = "org.atrium.vulkan.roundtrip"
+name = "Vulkan compute roundtrip"
+version = "1"
+entry = "bin/loader_compute_roundtrip"
+
+[capabilities]
+graphics = "vulkan"

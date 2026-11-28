@@ -1,0 +1,31 @@
+#!/bin/sh
+# ROOT is the Atrium checkout. Build the four FreeBSD Cargo products first.
+# Supply the cross-built upstream Khronos loader and its distribution license.
+set -eu
+test "$#" -eq 3 || test "$#" -eq 4 || { echo "usage: $0 libvulkan.so.1 loader-LICENSE output-directory [control|native]" >&2; exit 2; }
+here=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+root=$(cd "$here/../../.." && pwd)
+loader=$1 license=$2 out=$3 mode=${4:-control}
+case "$mode" in control|native) ;; *) exit 2;; esac
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+work=$(mktemp -d "$out/package.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+p="$work/atrium-vulkan"
+mkdir -p "$p/bin" "$p/lib"
+target=target/x86_64-unknown-freebsd/release
+cp "$root/aqueduct-gpu-host/$target/aqueduct-gpu-host" "$p/bin/"
+cp "$root/atrium-spv-compile/$target/atrium-spv-compile" "$p/bin/"
+cp "$root/atrium-vk-icd/$target/examples/loader_compute_roundtrip" "$p/bin/"
+cp "$root/atrium-vk-icd/$target/libatrium_vk_icd.so" "$p/lib/"
+cp "$loader" "$p/lib/libvulkan.so.1"
+cp "$license" "$p/LICENSE-Vulkan-Loader"
+cp "$root/atrium-vk-icd/atrium_icd.json" "$p/"
+cp "$here"/app.toml "$here/worker.toml" "$here/native.toml" "$here/install.sh" "$here/verify.sh" "$root/scripts/lib/gate.sh" "$p/"
+for f in "$p"/bin/* "$p"/lib/*; do
+    file "$f" | grep -E 'ELF 64-bit LSB.*x86-64.*FreeBSD'
+    "${LLVM_STRIP:-/opt/homebrew/opt/llvm/bin/llvm-strip}" --strip-unneeded "$f"
+done
+(cd "$p" && shasum -a 256 bin/* lib/* *.sh *.toml *.json LICENSE-* > SHA256SUMS)
+(cd "$work" && COPYFILE_DISABLE=1 tar --no-xattrs -czf "$out/atrium-vulkan-$mode.tgz" atrium-vulkan)
+shasum -a 256 "$out/atrium-vulkan-$mode.tgz"

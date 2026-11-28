@@ -1,0 +1,16 @@
+[app]
+id = "org.atrium.aqueduct.gpu-rdna4"
+name = "RDNA4 compute executor"
+version = "1"
+entry = "bin/aqueduct-gpu-rdna4-worker"
+
+[capabilities.gpu]
+access = true
+
+[resources]
+memory = "1G"
+cpu = 100
+
+[resources.pool]
+weight = 1.0
+floor = "64M"
