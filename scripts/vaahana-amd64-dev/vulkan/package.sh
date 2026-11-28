@@ -37,6 +37,7 @@ for f in "$p"/bin/* "$p"/lib/*; do
     file "$f" | grep -E 'ELF 64-bit LSB.*x86-64.*FreeBSD'
     "${LLVM_STRIP:-/opt/homebrew/opt/llvm/bin/llvm-strip}" --strip-unneeded "$f"
 done
+sh "$here/check-icd-elf.sh" "$p/lib/libatrium_vk_icd.so"
 (cd "$p" && shasum -a 256 bin/* lib/* *.sh *.toml *.json LICENSE-* >> SHA256SUMS)
 (cd "$work" && COPYFILE_DISABLE=1 tar --no-xattrs -czf "$out/atrium-vulkan-$mode.tgz" atrium-vulkan)
 shasum -a 256 "$out/atrium-vulkan-$mode.tgz"

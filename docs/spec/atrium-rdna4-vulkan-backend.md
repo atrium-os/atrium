@@ -98,6 +98,21 @@ and uses a graphics-family queue in the app's GPU VM for rasterization. Once
 the hardware fence completes, the service packs logical rows from the physical
 attachment into the app's readback buffer. See [the F6 graphics protocol](gpu-app-path-f6.md#offscreen-rgba8-graphics).
 
+The first guest package (`697ffff5`, built from `d5337e697`) installed
+successfully and passed all 17 desktop checks after reboot. The guest Tier-2
+triangle passed 3/9 checks. FreeBSD's Vulkan loader found the manifest and
+rejected the ICD at `vkCreateInstance` with `Undefined symbol "main"`.
+The packaged shared library contained the PIE executable startup object
+`Scrt1.o`. Its two additional dynamic imports relative to the working compute
+ICD were `main` and `__libc_start1`. The client produced no pixels and the
+operator released Hostkey with its original GPU and audio drivers bound.
+The Mac-built repair archive `3c316336` replaces the ICD with
+`9098381916cf7ef8590ed7d6b0ed4dc63f29fdce3e9c4816c4c090b93c57f3fe`.
+The shared-library link uses the FreeBSD clang driver and requires symbol
+resolution with `-z defs`. The packaging check rejects the first ICD and a PIE
+executable, and accepts the repaired ICD and the known working compute ICD.
+The physical comparison awaits a passing guest Tier-2 readback.
+
 ## 1. Goals and non-goals
 
 **Goals**
