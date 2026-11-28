@@ -23,6 +23,22 @@ Record source revision, compiler and SDK, installed artifact hashes, workload in
 
 Update the active phase and the next acceptance case in [HANDOFF.md](../HANDOFF.md). The baseline gates remain regression cases as later workloads land.
 
+### Performance gates on Hostkey
+
+Use the same physical R9700 for both arms. Run the workload through RADV on Ubuntu, then through the native Atrium ICD in the Vaahana guest. Check the selected device and driver in both runs. Keep the CPU comparison as the correctness gate. The Linux-to-guest ratio measures the application’s experience across the entire stack, including the OS, VM, jail, IPC and synchronization. [RADV driver documentation](https://docs.mesa3d.org/drivers/radv.html)
+
+| When | What to measure | Gate |
+|---|---|---|
+| A change affects a hot path | Repeat the affected workload on Atrium against the last accepted Atrium revision. Examples include shader generation, queue submission, buffer copies, barriers and pipeline caching. | Investigate a repeatable regression outside the workload’s measured noise. Rerun Linux when attributing a gap or when the reference hardware or software changes. |
+| A milestone first enables a workload | Run both drivers with the same application source, SPIR-V, resources, dimensions, work counts, synchronization and output checks. | Archive correct outputs, absolute timings, the Atrium/Linux ratio and run-to-run spread. Establish the workload budget from the baseline and the product requirement. |
+| A phase closes | Replay the representative workloads affected by the phase on both drivers, including earlier cases that exercise the changed path. A discovery-only phase can carry forward applicable measurements and list any new operation still awaiting a comparable workload. | Meet the agreed workload budgets or document the measured shortfall, owner and next experiment. A missed budget stays open. A documentation-only change needs no GPU reservation. |
+
+For the first paired measurement, reuse the interpolated triangle. Warm the pipeline and repeatedly submit the same 8×8 draw and copy, with one completion wait per iteration on both drivers. Time from the application’s submit to completion with a monotonic clock and validate the full readback outside the timed interval. Measure cold pipeline creation separately. This case measures small-submit latency. Add sustained draws and larger render targets as the native path grows. For compute, record dispatch latency, throughput at useful sizes, and transfer time separately. For presentation, report median and p95/p99 frame times from a long enough frame sequence.
+
+Use the common flock for exclusive runs. Record GPU and driver identity, build revisions, guest vCPUs and host CPU placement, cache state, available clock/power/thermal readings, warm-up count and iteration count. Keep at least three independent runs per arm, alternate their order across sessions, and retain raw samples. Use validated GPU timestamp queries for GPU-only duration when both drivers support them. The Atrium queue currently reports zero timestamp-valid bits, so its first paired result uses application wall time. When a gap matters, isolate the dominant component and remeasure the change on the same workload.
+
+The [earlier Ubuntu shader benchmarks](../r9700-runs/bench-v7/README.md) provide per-shader timings and output comparisons on this card. The paired guest triangle captures establish pixel correctness. An end-to-end Atrium-versus-Linux performance baseline is still due.
+
 ### Phase 1 capability audit
 
 The offscreen triangle now records the device identity, API version, image and compute limits and device extensions returned by the Khronos loader before device creation. The first software capture on the Mac reported `software:2` and API 1.3.0 and still matched the complete reference frame. On Hostkey, the same signed client at `ac312acfd` identified `software:2` and `amd:4609` (GFX1201) on the guest's CPU and R9700 runs respectively. Both reported API 1.3.0 and the identical capabilities below. The desktop passed 17/17, CPU passed 9/9 and R9700 passed 13/13. The frame in each run matched the analytic reference at all 256 bytes. Hostkey restored the GPU and audio bindings and released and retested the flock at 22:53:38 IST. Raw frames, kernel receipts and the two query records are under `~/src/vaahana/target/atrium-hostkey-amd64/caps-ac312-pair-oh77l9q6`.
