@@ -19,10 +19,11 @@ for arm in before after; do
         set -- --reconnect-after 12
         click=25
     fi
-    # Escape dismisses a previous menu. No menu item is activated.
+    # A click inside the visible Write page dismisses any popup and focuses the document.
     cat >"$out/$arm-input" <<INPUT
-8 KEY 41 1
-8.1 KEY 41 0
+6 MOVE 390 255
+6.2 BTN 1 1
+6.4 BTN 1 0
 $click MOVE $x 43
 $click.2 BTN 1 1
 $click.4 BTN 1 0
