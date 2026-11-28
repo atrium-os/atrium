@@ -119,7 +119,7 @@ fn private_namespace(root: &Path, role: &str, visible: bool) -> Result<()> {
     if own != [role.as_bytes()[0], b'\n'] {
         return Err("own state sentinel differs".into());
     }
-    for forbidden in [
+    let mut forbidden_paths = vec![
         format!("state-{other}"),
         format!("bin/{entry}-{other}"),
         format!("var/lib/atrium/apps/org.atrium.fresco.{bundle_name}-{other}"),
@@ -128,7 +128,19 @@ fn private_namespace(root: &Path, role: &str, visible: bool) -> Result<()> {
         "tmp/fresco3d-evidence".to_string(),
         "var/lib/atrium/jails".to_string(),
         "bin/fresco-3d-renderer".to_string(),
-    ] {
+    ];
+    if visible {
+        forbidden_paths.extend(
+            [
+                "dev/fresco0",
+                "atrium/sockets/fresco-wm/fresco-wm.sock",
+                "atrium/sockets/fresco-gpu",
+                "atrium/sockets/aqueduct-gpu",
+            ]
+            .map(str::to_owned),
+        );
+    }
+    for forbidden in forbidden_paths {
         match std::fs::symlink_metadata(root.join(&forbidden)) {
             Err(e)
                 if matches!(
@@ -174,7 +186,7 @@ fn main() -> Result<()> {
         stream.set_write_timeout(Some(TIMEOUT))?;
     }
     if visible {
-        control.set_read_timeout(Some(Duration::from_secs(360)))?;
+        control.set_read_timeout(Some(Duration::from_secs(600)))?;
     }
     let mut parent = if visible {
         Some(window::Parent::open(&role)?)
@@ -312,6 +324,20 @@ mod tests {
                 fs::write(&leaked, b"secret")?;
                 assert!(private_namespace(&jail, role, visible).is_err());
                 fs::remove_file(leaked)?;
+                if visible {
+                    for forbidden in [
+                        "dev/fresco0",
+                        "atrium/sockets/fresco-wm/fresco-wm.sock",
+                        "atrium/sockets/fresco-gpu",
+                        "atrium/sockets/aqueduct-gpu",
+                    ] {
+                        let path = jail.join(forbidden);
+                        fs::create_dir_all(path.parent().unwrap())?;
+                        fs::write(&path, b"unexpected")?;
+                        assert!(private_namespace(&jail, role, true).is_err());
+                        fs::remove_file(path)?;
+                    }
+                }
                 fs::create_dir_all(jail.join("tmp/fresco3d-evidence"))?;
                 fs::write(
                     jail.join("tmp/fresco3d-evidence/frame-1.rgba32f-le"),

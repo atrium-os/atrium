@@ -1088,6 +1088,44 @@ mod limit_tests {
 }
 
 #[cfg(test)]
+mod display_tests {
+    use super::*;
+
+    #[test]
+    fn socket_only_display_translates_through_the_one_shot_lane_and_jaild_policy() {
+        let opts = BuildOpts {
+            root_path: "/var/lib/atrium/jails/fixture".into(),
+            host_sockets: "/atrium/sockets".into(),
+            user_home: "/home/user".into(),
+            user_name: "user".into(),
+            devfs_ruleset: portcullis_jail::APP_DEVFS_RULESET,
+            instance: Some("fixture".into()),
+            persist: false,
+            host_identity: portcullis_identity::derive(&[1; 32], "org.atrium.fixture"),
+            sysfil: None,
+        };
+        let policy = toml::from_str(include_str!("../../../etc/jaild.policy.toml")).unwrap();
+        for profile in ["fresco-socket", "fresco", "vulkan"] {
+            let text = format!("[app]\nid='org.atrium.fixture'\nname='Fixture'\nversion='1'\nentry='bin/app'\n[capabilities]\ngraphics='{profile}'");
+            let (manifest, report) = portcullis_toml::parse_and_validate(&text).unwrap();
+            assert!(report.is_ok() && report.warnings.is_empty(), "{report:?}");
+            let jail = build(&manifest, &opts).unwrap();
+            let translated = jaild_mounts(&jail, &opts.root_path);
+            if profile == "fresco-socket" {
+                let mounts = translated.unwrap();
+                let [mount] = mounts.as_slice() else { panic!("expected only the client socket directory"); };
+                assert_eq!(mount.source, "/atrium/sockets/fresco");
+                assert_eq!(mount.dest, "/atrium/sockets/fresco");
+                assert_eq!(mount.kind, jaild::protocol::MountKind::RoNullfs);
+                jaild::validator::validate_mount_for_runtime(&policy, mount).unwrap();
+            } else {
+                assert!(translated.unwrap_err().contains("device capabilities"));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod pane_tests {
     #[test]
     fn a_pane_runs_its_own_entry_with_no_capability_of_the_apps() {

@@ -47,6 +47,52 @@ Record the SSH host-key fingerprint printed on serial. Cleanly reboot the same p
 
 A pilot clone already commissioned with Daily 2 can upgrade its compositor independently. On the Mac, add `--compositor-only` as the fourth argument to `package-daily.sh`. Copy and verify `atrium-amd64-compositor.tar.gz` as above. In the guest, extract it under `/root`, run `sh /root/atrium-compositor/install-compositor.sh`, cleanly reboot and run `/usr/local/sbin/atrium-dev-check` on ttyu0. The compositor runs in its service jail with a private tmpfs for the 800×600 frame. On this fixed development seat, rc runs a short-lived client under the reserved _ostiarius UID outside a service jail. The Ostiarius login service is disabled for autostart. The client asks Portcullis to launch the declared Forum bar for atriumdev. Before starting the dock, rc matches the returned PID to the kernel jail and the UID to the broker’s session registration. App grants and SSH keys carry over from Daily 2.
 
+## Socket-only graphics on the physical viewport test guest
+
+On Hostkey, use the same pinned checkout, guest-derived FreeBSD 16.0 sysroot,
+Linux cross-linker flags and `TESSERA_CORE_LIB` as the gate build. Package
+the three Portcullis executables alongside the four scene binaries. The
+two-argument packager still produces the headless kit.
+
+```sh
+target=x86_64-unknown-freebsd
+cargo build --locked --release --manifest-path portcullis/Cargo.toml --target "$target" --bin opifex --bin portcullis --bin portcullisd
+cargo build --locked --release --manifest-path fresco-3d/Cargo.toml --target "$target" --features guest-gate --bins
+sh scripts/vaahana-amd64-dev/package-physical-scene.sh \
+    "fresco-3d/target/$target/release" "$PWD/atrium-physical-viewport.tgz" \
+    "portcullis/target/$target/release"
+```
+
+If the cross-build sets a final target directory, pass its actual release
+directories. On the **disposable commissioned guest copy**, check the archive
+SHA-256 against the Hostkey build, then extract with
+`tar --no-same-owner --no-xattrs -xzf` into a private root-owned directory
+under `/root` and run the following with its absolute path. Preserve that staging
+directory across the reboot for the boot stamp and digests.
+
+```sh
+kit=/root/PRIVATE_STAGING/atrium-physical-scene
+sh "$kit/viewport/install-portcullis.sh" install
+```
+
+After `VIEWPORT_PORTCULLIS_INSTALLED`, cleanly reboot the disposable guest.
+The existing rc services start the installed daemon and load the amended jaild
+policy. On ttyu0, verify the new boot, all three executable hashes, the root
+daemon's kernel-reported executable path, and the two service sockets before
+starting the viewer gate.
+
+```sh
+kit=/root/PRIVATE_STAGING/atrium-physical-scene
+sh "$kit/viewport/install-portcullis.sh" verify
+sh "$kit/physical-scene-gate.sh" "$kit" viewport
+```
+
+The installer adds the ordinary Fresco socket directory to the existing jaild
+read-only mount allowlist. The signed manifest's `graphics="fresco-socket"`
+grant uses that exact directory. The viewer gate checks the translated mounts,
+reaches the ordinary client endpoint and probes for unintended authorities
+inside both app jails.
+
 ## Reconnect, launch and edit
 
 In the developer's SSH config, use the established Hostkey login as the jump host. The guest config entry can look like the following. Substitute the path of the private key matching the public key that was installed.

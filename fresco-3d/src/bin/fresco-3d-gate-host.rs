@@ -434,6 +434,9 @@ fn run_jobs(
 ) -> Result<()> {
     let displayed = teardown.is_some();
     let ids = attest(jobs, out)?;
+    if displayed {
+        viewport::attest_parent_mounts(out, [&jobs[0].name, &jobs[1].name])?;
+    }
     if !pool.admit(ids[0], OWNER_BYTES)
         || !pool.admit(ids[1], OWNER_BYTES)
         || pool.admit(ids[0], OWNER_BYTES)

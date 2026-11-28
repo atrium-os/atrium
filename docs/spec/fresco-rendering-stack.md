@@ -343,7 +343,10 @@ The operator retained the evidence in the Hostkey capture
 #### Physical viewport in an app window
 
 The app owns a normal Forum Document window and connects to Fresco from its
-app jail. Its physical-scene worker receives a separate embed-only Fresco
+app jail using the signed `graphics = "fresco-socket"` capability. This
+mounts the ordinary client socket directory and requests zero devfs actions,
+which also permits a one-shot app instance to open its own window. Its
+physical-scene worker receives a separate embed-only Fresco
 connection. A trusted binder associates the worker's child surface with the
 parent using their private embed tokens. Each pair belongs to a distinct
 launch. A parent may place its toolbar alongside the viewport. It receives
@@ -371,8 +374,14 @@ At least 500 displayed A pixels must change and every B pixel must remain
 identical. Retain both full desktop PNGs, the scene traffic and denied
 cross-owner requests alongside the identity, layout and cleanup records.
 
-Use the four-binary FreeBSD build and package command above. In the guest,
-run `sh "$kit/physical-scene-gate.sh" "$kit" viewport`. The supervisor writes
+Build the four scene binaries above and the `opifex`, `portcullis` and
+`portcullisd` binaries from the same checkout and 16.0 SDK. Pass the
+Portcullis products directory as the third argument to
+`package-physical-scene.sh`. On the disposable commissioned guest, install
+the verified kit with `sh "$kit/viewport/install-portcullis.sh" install`,
+then cleanly reboot. The helper adds the ordinary Fresco directory to
+jaild's read-only mount allowlist and records the installed binary hashes.
+Run `sh "$kit/physical-scene-gate.sh" "$kit" viewport`. The supervisor writes
 its evidence directory to the console. Under its `run/` directory,
 `viewport-ready` holds A and B at version 1. Use Forum to tile their windows,
 then record the current geometry with `"$kit/bin/fresco-3d-gate-host"

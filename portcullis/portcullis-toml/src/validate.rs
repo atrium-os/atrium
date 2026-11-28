@@ -322,12 +322,11 @@ fn validate_capabilities(c: &Capabilities, ctx: &str, r: &mut Report) {
             }
         }
     }
-    /* graphics: "fresco" (windows) or "vulkan" (windows + the per-app GPU
-     * executor broker); warn on others. */
+    /* The jail builder accepts only the named graphics profiles. */
     if let Some(g) = &c.graphics {
-        if g != "fresco" && g != "vulkan" {
+        if !matches!(g.as_str(), "fresco-socket" | "fresco" | "vulkan") {
             r.warnings.push(format!(
-                "{ctx}.graphics = {g:?}: only \"fresco\" and \"vulkan\" are recognised"));
+                "{ctx}.graphics = {g:?}: expected \"fresco-socket\", \"fresco\" or \"vulkan\""));
         }
     }
 

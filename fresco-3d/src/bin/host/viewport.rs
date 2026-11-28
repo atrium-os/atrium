@@ -281,6 +281,41 @@ pub fn attach(
     Ok(())
 }
 
+/// The actual signed parents connect within their own mount namespaces.
+pub fn attest_parent_mounts(out: &Path, parents: [&str; 2]) -> Result<()> {
+    let mounts = query("/sbin/mount", &["-p"])?;
+    fs::write(out.join("mounts-live.txt"), &mounts)?;
+    for parent in parents {
+        let sockets = format!("/var/lib/atrium/jails/{parent}/atrium/sockets");
+        let expected = format!("{sockets}/fresco");
+        let mut found = 0;
+        for line in mounts.lines() {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            if fields.len() < 4 || !Path::new(fields[1]).starts_with(&sockets) {
+                continue;
+            }
+            if fields[0] != "/atrium/sockets/fresco"
+                || fields[1] != expected
+                || fields[2] != "nullfs"
+                || !fields[3].split(',').any(|opt| opt == "ro")
+            {
+                return Err(fail(format!(
+                    "unexpected live display mount for {parent}: {line}"
+                ))
+                .into());
+            }
+            found += 1;
+        }
+        if found != 1 {
+            return Err(fail(format!(
+                "expected one live read-only Fresco directory for {parent}, got {found}"
+            ))
+            .into());
+        }
+    }
+    Ok(())
+}
+
 pub fn barrier(out: &Path, published: &str, ack: &str) -> Result<()> {
     fs::write(out.join(published), b"ready\n")?;
     let until = Instant::now() + Duration::from_secs(150);

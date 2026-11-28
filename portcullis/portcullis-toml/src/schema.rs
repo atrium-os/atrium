@@ -375,7 +375,7 @@ pub const UPDATE_CLASSES: [&str; 3] = ["auto", "notify", "required"];
 /// are explicit fields.
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
 pub struct Capabilities {
-    pub graphics:   Option<String>,             /* "fresco" today */
+    pub graphics:   Option<String>,             /* "fresco-socket", "fresco" or "vulkan" */
     /// Access to Fresco's per-connection GPU compute channel.
     pub gpu: Option<GpuCaps>,
     pub clipboard:  Option<bool>,

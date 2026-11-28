@@ -16,6 +16,12 @@ for member in bin/fresco-3d-gate-app bin/fresco-3d-gate-host bin/fresco-3d-gate-
     digest=$(sha256 -q "$member")
     printf '%s  %s\n' "$digest" "$member" >> "$manifest"
 done
+if [ -d viewport ]; then
+    for member in viewport/install-portcullis.sh viewport/SHA256SUMS; do
+        digest=$(sha256 -q "$member")
+        printf '%s  %s\n' "$digest" "$member" >> "$manifest"
+    done
+fi
 cmp "$manifest" SHA256SUMS
 rm -f "$manifest"
 trap - EXIT
@@ -79,6 +85,7 @@ worker=org.atrium.fresco.path-worker
 app_a=org.atrium.fresco.path-a
 app_b=org.atrium.fresco.path-b
 if [ "$gate_mode" = viewport ]; then
+    sh ./viewport/install-portcullis.sh verify
     app_a=org.atrium.fresco.window-a
     app_b=org.atrium.fresco.window-b
     binder_dir=/usr/local/libexec/atrium
@@ -118,12 +125,18 @@ memory = "128M"
 cpu = 100
 MANIFEST
     case "$entry" in
-        window-a|window-b) printf '\n[capabilities]\ngraphics = "fresco"\n' >> "$tree/atrium.toml";;
+        window-a|window-b) printf '\n[capabilities]\ngraphics = "fresco-socket"\n' >> "$tree/atrium.toml";;
     esac
     # Exercise the actual jail-config translator, including socket reachability.
     portcullis launch --dry-run "$tree" > "$output/install/$id-jail-config.txt"
     case "$entry" in
-        window-a|window-b) grep -Fq '/atrium/sockets/fresco' "$output/install/$id-jail-config.txt";;
+        window-a|window-b)
+            awk '/^ +src: / { sources++ }
+                 /^ +src: "\/atrium\/sockets\/fresco",$/ { fresco++ }
+                 /^ +"ro",$/ { ro++ }
+                 /^ +devfs_actions: \[\],$/ { no_devices++ }
+                 END { exit !(sources == 1 && fresco == 1 && ro == 1 && no_devices == 1) }' \
+                "$output/install/$id-jail-config.txt";;
     esac
     opifex pack "$tree" --sign "$private_key" > "$output/install/$id-pack.txt" 2>&1
     opifex install "$tree" > "$output/install/$id-install.txt" 2>&1

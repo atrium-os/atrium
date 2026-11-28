@@ -263,7 +263,8 @@ keep-alive  = false               # if true, restart immediately on exit
 
 | Capability | Grants | Mechanism |
 |---|---|---|
-| `graphics = "fresco"` | Talk to compositor | nullfs `/atrium/sockets/fresco.sock` + devfs `/dev/fresco0` |
+| `graphics = "fresco-socket"` | Create windows, present and receive window events through the ordinary Fresco client socket | The signed app connects to `/atrium/sockets/fresco/fresco.sock` inside its jail. The capability adds one read-only nullfs mount of `/atrium/sockets/fresco`. The signed one-shot lane can express this with jaild’s existing `RoNullfs` mount and the base app devfs ruleset. |
+| `graphics = "fresco"` | Talk to compositor with device access | nullfs `/atrium/sockets/fresco` + devfs `/dev/fresco0` |
 | `graphics = "vulkan"` | `fresco`, plus third-party Vulkan (atrium-vk-icd) on the CPU executor | also nullfs `/atrium/sockets/aqueduct-gpu/`: the aqueduct-gpu broker, which hands each connection to an executor jail of its own ([tier2-robust-access.md](tier2-robust-access.md) §4). Reachability only: the app's shaders never run in its own jail or beside another app's. |
 | `gpu.access = true` | Connect to Fresco's per-context GPU compute service. The native Aqueduct executor requests this capability. Games request `graphics = "vulkan"` to reach Aqueduct. | Read-only nullfs mount of `/atrium/sockets/fresco-gpu`. Fresco owns the device and gives each connection its own GPU VM. See [F6](gpu-app-path-f6.md). |
 | Display scanout | The Fresco service owns the display lease. | jaild pins devfs ruleset 23 to the Fresco service and its UID. Ordinary app manifests requesting `gpu.scanout` fail validation. See the [GPU security model](gpu-security-model.md). |

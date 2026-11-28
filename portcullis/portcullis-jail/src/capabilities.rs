@@ -25,9 +25,7 @@ pub fn apply_all(
         apply_graphics(g, jc, opts)?;
     }
     if caps.gpu.is_some_and(|gpu| gpu.access) {
-        let source = opts.host_sockets.join("fresco-gpu");
-        let dest = jc.root_path.join("atrium/sockets/fresco-gpu");
-        jc.add_mount(&source, &dest, "nullfs", &["ro"]);
+        apply_client_socket("fresco-gpu", jc, opts);
     }
     if caps.clipboard == Some(true) {
         apply_socket("clipboard.sock", jc, opts);
@@ -203,6 +201,10 @@ pub fn apply_all(
 /// only: the app's draw records and shaders run in that jail, never here or
 /// alongside another app's (docs/spec/tier2-robust-access.md §4).
 pub fn apply_graphics(value: &str, jc: &mut JailConfig, opts: &BuildOpts) -> Result<(), BuildError> {
+    if value == "fresco-socket" {
+        apply_client_socket("fresco", jc, opts);
+        return Ok(());
+    }
     if value != "fresco" && value != "vulkan" {
         return Err(BuildError::UnsupportedGraphics(value.to_string()));
     }
@@ -277,6 +279,13 @@ pub fn apply_socket(name: &str, jc: &mut JailConfig, opts: &BuildOpts) {
     let src = opts.host_sockets.join(service);
     let dst_in_jail = jc.root_path.join("atrium/sockets").join(service);
     jc.add_mount(&src, &dst_in_jail, "nullfs", &["rw"]);
+}
+
+/// A client may connect to this service while the service owns its directory.
+fn apply_client_socket(service: &str, jc: &mut JailConfig, opts: &BuildOpts) {
+    let src = opts.host_sockets.join(service);
+    let dst = jc.root_path.join("atrium/sockets").join(service);
+    jc.add_mount(&src, &dst, "nullfs", &["ro"]);
 }
 
 /// `navigator-broker`: navigatord as the Navigator app (navigator-ui.md
