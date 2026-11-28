@@ -47,6 +47,108 @@ The existing [Fenestra mesh experiment](fenestra.md#19c-retained-mesh-and-camera
 covers transport of indexed geometry and a solid-colour view. Physical materials
 and lighting need their own negotiated wire representation before remote replay.
 
+### Renderer boundary (proposed)
+
+Keep the 2D scene renderer responsible for its existing paths, glyphs, images
+and window layout. Add one composition primitive: a private viewport surface.
+The 2D tree supplies placement, clipping and stacking among its other nodes.
+The existing compositor resolves the authorized surface, extent, colour space,
+alpha convention and completion fence. A 2D application incurs no 3D worker
+startup, GPU context or tracing reservation.
+
+An app that requests a physical viewport receives an owner-bound Aqueduct
+channel to an on-demand **3D renderer worker**. Portcullis and jaild launch the
+worker in a distinct jail. Physical scene edits go straight to this channel.
+Its interface owns meshes, materials, lighting, cameras and scene versions.
+Its implementation owns sampling, acceleration structures, motion history and
+image formation. The 2D renderer need not parse these types or link the path
+tracer. A broker-issued opaque viewport capability links the two streams;
+a 2D node that holds it can request composition but cannot map, export or
+read pixels using it. For example, a CAD app can place normal 2D toolbars
+above a 3D viewport and update the camera without republishing either tree.
+
+Share the existing broker, device arbitration, fences, input routing and
+compositor. A second compositor would duplicate window ownership and make
+focus, stacking, and mixed 2D/3D frames harder to synchronize. The extra cost
+of a separate 3D worker is a jail, a channel and a fenced surface handoff for
+an active 3D domain. Record first-viewport startup, steady-state copied bytes
+and edit-to-present latency independently. The initial delivery gate concerns
+correctness and isolation; it sets no unmeasured latency target.
+
+### Per-application renderer isolation and reserved memory
+
+**Design target.** An application keeps its existing app jail. Fresco runs its
+physical-scene renderer in a separate worker jail. The worker owns the app's
+mutable scene, camera, materials, acceleration data, accumulation and motion
+history. Windows belonging to the same authorized connection may share local
+resources. Preserve the independent namespaces and worker jails of distinct
+client/document trust domains, even under the same signed app. Open the worker
+on the domain's first physical viewport. Another application always receives
+a distinct worker and address space. The device broker owns GPU access, validates
+submissions and assigns disjoint GPU mappings. The compositor imports only
+completed output surfaces with read authority and an associated completion
+fence. A worker can write its own next frame while the compositor reads the
+last completed one. A resize or delayed render keeps that last frame visible.
+
+**Existing boundary.** Production split Fresco starts a renderer per client
+connection through Portcullis and jaild. One connection can own several windows,
+and one app can open several connections. The signed worker runs as
+`_fresco-render` with a required 512 MiB RSS ceiling. Shared UID does not
+identify the originating application. Existing 2D scene edits already resolve
+through the calling connection’s own window; the broker maps renderer-local
+window handles to its global window table. Reuse that scoping for physical
+nodes. Common entitlement accounting never grants access to a sibling
+connection’s objects. The broker sizes and maps two shared
+slots per window. Sizing a shared object leaves page residency to the kernel.
+The separate F6 application GPU path caps aggregate broker staging at 1 GiB
+and counts contexts per peer UID. These mechanisms bound demands. The headless
+physical-scene test below exercises a single renderer in one host process.
+See the [split renderer](fresco-f4-split.md), [F6 device channel](gpu-app-path-f6.md)
+and [memory governor](atrium-memory-pressure.md).
+
+**Ownership and admission.** Bind each renderer to an authenticated launch
+identity for the application and persona, scoped to its desktop session. Obtain
+that identity through the launch authority. Count all its connections, windows
+and delegated document workers against the same grant. A renderer generation
+scopes its resource handles. A broker must reject a handle from another owner
+or a retired generation, including after reuse of a jail or window number.
+Read-only shared assets can be deduplicated; mutable state and output storage
+belong to their owner.
+
+Before reporting a renderer ready, the broker must admit a declared minimum
+working set for its chosen quality and dimensions. Keep separate figures for
+the protected minimum, current backing and permitted maximum in each relevant
+heap: CPU scene/history and scratch, shared output slots, and device buffers.
+Charge a shared allocation once against physical capacity and record its
+authorized mappings. Preserve headroom for the compositor and OS. Admission
+must be atomic across applicable heaps and concurrent requests. Refuse or
+negotiate a smaller configuration if the minima do not fit. Account for the
+old and new surfaces together during resize. Above-minimum caches and sample
+history may yield to pressure; protect admitted minima until release.
+
+An admission ledger reserves **capacity**. To promise **resident backing**,
+the allocating service must acquire and retain the required pages or
+device-resident buffers before granting that promise. For RAM, use an
+enforceable residency mechanism for the promised region; for device memory,
+the driver must guarantee the specified heap and residency lifetime. On unified
+memory account for shared physical pages only once. RSS ceilings, address
+space mappings and allocation-size counters establish no residency guarantee.
+Report which promise succeeded and clean up every partial allocation on failure.
+
+On worker exit, application logout or forced restart, reject new work for the
+old generation, retire or cancel outstanding GPU work, release compositor
+imports and mappings, then return the actual backing and accounting grant.
+Reuse requires proof that no old writer or device submission can still access
+the storage. A restarted owner gets fresh or cleared backing and a new
+generation. Reconstruct its retained scene from acknowledged state or request
+a complete snapshot. Other apps keep their grants, history and last frames.
+
+| Phase | Completion gate |
+|---|---|
+| 1. Two jailed renderers and capacity admission | On an Atrium guest launch two signed apps. Record app and renderer JIDs, launch identities, generations and grants. Give both the same local object IDs and different scenes. Move A's camera and check B's state and full framebuffer against its own reference. Reject a cross-owner output handle. With a deliberately small pool, fill A's share, deny an extra allocation or second connection seeking extra entitlement, and let B allocate within its existing guarantee and complete another frame. Record ledger balances and release to baseline. |
+| 2. Back the guaranteed working set | Allocate supported RAM/device minima through their actual allocators. Inspect backing and the promised residency under pressure. Grow, resize and fault-inject an allocation failure while both clients render. A's burst must leave B's guaranteed allocation usable and the compositor progressing. Verify rollback in each heap. Report the evidence separately for RAM and each tested device heap. |
+| 3. Revoke, restart and compose | Terminate A mid-frame with an outstanding GPU fence. Check that B continues rendering, A's last completed output remains safe until detached, stale capabilities cannot access new backing, and the old grant is reclaimed after the fence and mappings retire. Restart A and compare both full outputs with independent references. Repeat under the native R9700 driver before claiming device-enforced GPU isolation for physical scenes. |
+
 ### Headless physical scene gate
 
 The retained scene in `fresco-render-core::physical` uses the window protocol’s
@@ -86,6 +188,63 @@ The measured extra RGB radiance of [0.166320, 0.026256, 0.010983] agrees with
 the product of the two reflectances, environment radiance and path fraction
 to six decimal places. The native Atrium R9700 ICD and cross-jail physical
 scene transport each need separate acceptance.
+
+### Camera delta and image acceptance (proposed)
+
+The physical channel uses Aqueduct framing and the existing scene-node
+set/clear vocabulary inside an owner-bound viewport. The initial transaction
+supplies two indexed meshes, a surface binding for each mesh with its diffuse
+linear RGB reflectance, one environment with linear RGB radiance, and one
+pinhole camera with origin, lower-left corner and horizontal/vertical image
+plane vectors. Give each a stable local node ID. A camera edit replaces only
+the value of the existing camera node. A viewport is a leaf in the 2D tree;
+its mesh and camera IDs have meaning only inside its owning 3D namespace.
+Negotiate this capability before sending physical records. Unsupported peers
+return an explicit unsupported result; remote Fenestra negotiation has a
+separate gate.
+
+Stage edits within a bounded transaction. At present/commit validate the
+owner, expected scene version, node kinds, references, work limits, and the
+complete reachable set before exposing a new version to the renderer.
+Clearing a mesh with live bindings must fail unless the transaction also
+removes or repoints them. Reusing an ID for another kind requires clearing its
+old dependencies. Reject incomplete transactions and retain the last committed
+image. A disconnect drops uncommitted edits. An ACK names the committed
+version; its output fence identifies the completed frame. Reconnect to a new
+generation requires a fresh scene snapshot. Return foreign or stale references
+as unavailable without exposing another app’s object metadata.
+
+1. Launch two separately signed apps on FreeBSD through Portcullis. Record
+   their app and renderer JIDs, authenticated owner bindings and disjoint
+   output grants from the trusted side. Give them overlapping local node IDs
+   and visibly distinct content. Use the existing 80×60, 64-sample, two-bounce
+   panel and floor fixture for A. Keep its original red material, geometry and
+   lighting constant for **both** camera poses; the prior headless example's
+   saved camera-moved image used a green panel, so recompute the CPU references.
+2. After the initial scene is acknowledged, send only a replacement of A's
+   camera and its commit for the moved pose. At the renderer endpoint, count
+   bytes actually read from and written to the attributed app socket. Report
+   setup, initial upload and camera-only edit separately. In each phase break
+   out requests, commits, replies and any asynchronous events, by direction.
+   Include each Aqueduct envelope's 10-byte header and encoded payload. Publish
+   the update alone and the whole edit through acknowledgement. Identify any
+   passed descriptors or out-of-band payload bytes separately. Verify there
+   was no mesh, material, light, bulk payload or framebuffer on the edit path.
+   Keep renderer-to-compositor traffic and GPU writes as separate measurements.
+3. Obtain the completed linear RGBA image for each version from the trusted
+   test harness without granting either app a readback capability to the
+   other's window. The independent f64 tracer uses fixture geometry and the
+   two prescribed poses. Check all 4,800 pixels per frame, opaque alpha and
+   finite channels, using the existing max channel error 0.016 and RGB RMSE
+   0.001. Require A's expected silhouette movement and stable background,
+   B's unchanged scene and framebuffer, and zero geometry re-upload for A's
+   camera edit. Verify a foreign or retired handle gives no state, pixels or
+   mutation. Check ordinary 2D-only rendering starts no 3D worker.
+4. Keep the receiver transcript, raw frames, CPU results, phase byte counts,
+   JIDs, allocator counters, device/backend identity and cleanup evidence. A
+   captured jailed update replayed on a host GPU verifies transport and replay
+   separately. End-to-end acceptance requires the running jailed path to
+   produce the measured frame from the accepted version.
 
 The following layered diagram and phased plan describe the original renderer
 proposal. For the current native driver and application Vulkan capability gates,
