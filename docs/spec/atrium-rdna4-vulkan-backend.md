@@ -111,7 +111,22 @@ The Mac-built repair archive `3c316336` replaces the ICD with
 The shared-library link uses the FreeBSD clang driver and requires symbol
 resolution with `-z defs`. The packaging check rejects the first ICD and a PIE
 executable, and accepts the repaired ICD and the known working compute ICD.
-The physical comparison awaits a passing guest Tier-2 readback.
+After the repair, the guest Tier-2 triangle passed 9/9 and the physical
+R9700 triangle passed 12/12 on 2026-11-28. All three RGBA8 readbacks
+matched byte for byte. The signed app cleared blue and drew eight red pixels
+with one non-indexed draw. The isolated RDNA4 worker acknowledged F6 graphics
+fence 1. The guest kernel created graphics queue `uq0`, retired its one
+submission by end-of-pipe interrupt at sequence 1 / fence 1, and reported
+zero faults and hangs. The operator restored the graphics-queue sysctl to 0,
+unloaded both modules, and restored the host GPU and audio drivers, empty
+overrides and four bridge bindings. Group 1 was released at 21:55:54 IST.
+
+The retained clone has the original logs and full frames in
+`/root/atrium-vulkan-control.UTkoCwBg` and `/root/atrium-vulkan-native.fJDgN9Lm`.
+On the Mac their captures are `triangle-resume-control-4n7ev725` and
+`triangle-repaired-r9700-reul7ub4` under `~/src/vaahana/target/atrium-hostkey-amd64`.
+The outer repair staging directory was private. Running the signed-app
+installer with umask 022 gave the unprivileged client access to its manifest.
 
 ## 1. Goals and non-goals
 

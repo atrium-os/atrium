@@ -41,6 +41,8 @@ if [ -e "$pub" ]; then cmp "$pub" "$work/public.pem"; else install -m 0644 "$wor
 
 app=org.atrium.vulkan.roundtrip
 worker=org.atrium.aqueduct.gpu
+# Opifex installs these signed app trees for unprivileged jail users.
+umask 022
 install_bundle() {
     opifex pack "$work/$1" --sign "$key"
     opifex install "$work/$1"
