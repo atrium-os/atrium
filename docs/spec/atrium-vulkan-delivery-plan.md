@@ -37,7 +37,21 @@ For the first paired measurement, reuse the interpolated triangle. Warm the pipe
 
 Use the common flock for exclusive runs. Record GPU and driver identity, build revisions, guest vCPUs and host CPU placement, cache state, available clock/power/thermal readings, warm-up count and iteration count. Keep at least three independent runs per arm, alternate their order across sessions, and retain raw samples. Use validated GPU timestamp queries for GPU-only duration when both drivers support them. The Atrium queue currently reports zero timestamp-valid bits, so its first paired result uses application wall time. When a gap matters, isolate the dominant component and remeasure the change on the same workload.
 
-The [earlier Ubuntu shader benchmarks](../r9700-runs/bench-v7/README.md) provide per-shader timings and output comparisons on this card. The paired guest triangle captures establish pixel correctness. An end-to-end Atrium-versus-Linux performance baseline is still due.
+The [earlier Ubuntu shader benchmarks](../r9700-runs/bench-v7/README.md) provide per-shader timings and output comparisons on this card. The paired guest triangle captures establish pixel correctness.
+
+#### First paired triangle baseline (2026-11-28)
+
+Hostkey built `loader_graphics_vertex_color_bench` from `d9ea4ddf9` for Ubuntu and the matched FreeBSD 16.0 SDK. Linux used Mesa RADV 25.2.8 and the Atrium guest used the accepted `eea6f2532` native stack. Both ran on the physical R9700. Three fresh processes per arm created one graphics pipeline each with an empty application pipeline cache. RADV used isolated empty cache directories with its disk shader cache disabled. Each guest launch received a fresh worker. Each process performed 10 warmups, then 100 timed calls from `vkQueueSubmit` through `vkDeviceWaitIdle` for one draw and image-to-buffer copy. Logging samples and mapping and checking the finished frame were outside the timed interval. [Raw timings in nanoseconds](../r9700-runs/2026-11-28-vulkan-triangle/timings.csv)
+
+| Application wall time | Linux RADV | Atrium guest | Atrium / RADV |
+|---|---:|---:|---:|
+| Warm submit to completion, median of process medians | 49.44 µs | 2,491.25 µs | 50.39× |
+| Warm submit to completion, pooled p95 across 300 samples | 64.64 µs | 2,548.64 µs | 39.43× |
+| First graphics pipeline creation, median of three calls | 0.999 ms | 0.553 ms | 0.55× |
+
+The warm process medians ranged from 35.72 to 49.87 µs on Linux and 2,488.61 to 2,504.69 µs in the guest. Cold pipeline creation ranged from 0.795 to 1.038 ms and 0.518 to 0.558 ms, respectively. Cold here means the first pipeline call in a new process, after device and shader-module creation. Atrium uses a specialized pipeline for this workload. All Linux runs preceded the guest runs. Both arms had host CPU affinity to cores 2 and 3, which the guest VMM and its two vCPUs shared. These application timings include CPU work and synchronization. Direct GPU execution time was unavailable in the guest.
+
+All six 256-byte readbacks matched the frozen reference. The guest kernel recorded 110 submissions per process and 330 interrupt retirements in total, with zero faults or hangs. The host restored both PCI functions, removed the disposable guest and retested the shared lock free at 23:09:03 IST. The first warm-latency investigation should time buffer upload, the worker and service calls, queue completion and readback packing separately. The paired run alone cannot apportion the 2.44 ms difference. The full local evidence directory is `~/src/vaahana/target/atrium-hostkey-amd64/perf-d9-pair-fp_2fqwn`.
 
 ### Phase 1 capability audit
 
