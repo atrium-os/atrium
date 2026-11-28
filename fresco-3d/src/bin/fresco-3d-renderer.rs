@@ -5,9 +5,13 @@ use fresco_3d::{Session, Snapshot, HELLO, MAX_RECORD, QUIT};
 use fresco_protocol::{control, scene_ops, SceneNodeClearPayload, CLASS_DISPLAY};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::net::UnixStream;
+#[path = "renderer/viewport.rs"]
+mod viewport;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use viewport::Viewport;
 
 fn err(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
@@ -86,6 +90,7 @@ struct Evidence {
     requests: File,
     replies: File,
     ledger: File,
+    viewport: Option<Viewport>,
 }
 impl Evidence {
     fn open(path: PathBuf) -> io::Result<Self> {
@@ -98,6 +103,7 @@ impl Evidence {
             requests,
             replies,
             ledger,
+            viewport: None,
         })
     }
     fn record(
@@ -181,7 +187,11 @@ fn commit_and_ack(
     evidence: &mut Evidence,
     replies: &mut impl Write,
 ) -> io::Result<Result<(), &'static str>> {
+    let mut display_rgba = None;
     let result = scene.commit(expected, |v, s, graph, px| {
+        if evidence.viewport.is_some() {
+            display_rgba = Some(viewport::encode(px)?);
+        }
         let mut created = Vec::new();
         if let Err(e) = evidence.frame(v, s, graph, px, &mut created) {
             for path in created {
@@ -196,6 +206,9 @@ fn commit_and_ack(
         Err("output") => return Err(err("frame publication failed")),
         Err(reason) => return Ok(Err(reason)),
     };
+    if let (Some(display), Some(rgba)) = (&mut evidence.viewport, display_rgba) {
+        display.present(version, rgba)?;
+    }
     let mut payload = version.to_le_bytes().to_vec();
     payload.extend(version.to_le_bytes());
     send_reply(
@@ -209,12 +222,32 @@ fn commit_and_ack(
     Ok(Ok(()))
 }
 
-fn serve(
-    app: impl Read,
-    replies: impl Write,
-    config: Config,
-    mut evidence: Evidence,
-) -> io::Result<()> {
+/// Once a displayed worker starts receiving an edit, its owner cannot leave
+/// a half-record pending and indefinitely prevent compositor event handling.
+struct DisplayRead<'a> {
+    app: &'a mut Capture<File, File>,
+    socket: &'a UnixStream,
+    deadline: std::time::Instant,
+}
+impl Read for DisplayRead<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let remaining = self
+            .deadline
+            .saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.socket.set_read_timeout(Some(remaining))?;
+        self.app.read(buf)
+    }
+}
+
+fn serve(app: File, replies: impl Write, config: Config, mut evidence: Evidence) -> io::Result<()> {
+    let display_socket = if evidence.viewport.is_some() {
+        Some(UnixStream::from(app.as_fd().try_clone_to_owned()?))
+    } else {
+        None
+    };
     let mut app = Capture::new(app, evidence.requests.try_clone()?);
     let mut replies = Capture::new(replies, evidence.replies.try_clone()?);
     let mut scene = Session::new(config.limit).map_err(err)?;
@@ -222,8 +255,21 @@ fn serve(
     let mut buf = [0; MAX_RECORD];
     // Bounded diagnostic captures. At most 64 completed output pairs.
     for _ in 0..4096 {
+        if let Some(viewport) = &mut evidence.viewport {
+            viewport.wait_for_app(app.io.as_raw_fd())?;
+        }
         let before = app.transferred;
-        let (h, p) = match envelope::read_message(&mut app, &mut buf) {
+        let received = if let Some(socket) = &display_socket {
+            let mut input = DisplayRead {
+                app: &mut app,
+                socket,
+                deadline: std::time::Instant::now() + std::time::Duration::from_secs(10),
+            };
+            envelope::read_message(&mut input, &mut buf)
+        } else {
+            envelope::read_message(&mut app, &mut buf)
+        };
+        let (h, p) = match received {
             Ok(m) => m,
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && app.transferred == before => {
                 return Ok(())
@@ -327,6 +373,19 @@ fn serve(
     }
     Err(err("diagnostic record budget exhausted"))
 }
+/// Guest stdin is the duplex app socket. A stalled ACK reader must release
+/// the worker and its embedded window just as a disconnected owner would.
+fn serve_socket(
+    app: UnixStream,
+    write_timeout: std::time::Duration,
+    config: Config,
+    evidence: Evidence,
+) -> io::Result<()> {
+    app.set_write_timeout(Some(write_timeout))?;
+    let input = File::from(app.as_fd().try_clone_to_owned()?);
+    serve(input, app, config, evidence)
+}
+
 fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.is_empty() {
@@ -337,7 +396,8 @@ fn main() -> io::Result<()> {
             return Err(err("bad bootstrap length"));
         }
         let fields: Vec<_> = bootstrap.split_ascii_whitespace().collect();
-        let ["START", token, generation, limit] = fields.as_slice() else {
+        let [mode @ ("START" | "START_DISPLAY"), token, generation, limit] = fields.as_slice()
+        else {
             return Err(err("bad bootstrap"));
         };
         let config = configuration(
@@ -348,12 +408,25 @@ fn main() -> io::Result<()> {
         )?;
         Session::new(config.limit).map_err(err)?;
         fs::DirBuilder::new().mode(0o700).create(&config.path)?;
-        let evidence = Evidence::open(config.path.clone())?;
-        let output = File::from(io::stdin().as_fd().try_clone_to_owned()?);
-        broker.write_all(b"READY\n")?;
-        serve(
-            File::from(io::stdin().as_fd().try_clone_to_owned()?),
-            output,
+        let mut evidence = Evidence::open(config.path.clone())?;
+        if *mode == "START_DISPLAY" {
+            broker.write_all(b"SEND_FRESCO\n")?;
+            let control = UnixStream::from(broker.as_fd().try_clone_to_owned()?);
+            control.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+            let socket = UnixStream::from(atrium_fdpass::recv_fd(control.as_raw_fd())?);
+            let (viewport, token) = Viewport::open(
+                socket,
+                config.generation,
+                private(&config.path.join("viewport.tsv"))?,
+            )?;
+            evidence.viewport = Some(viewport);
+            writeln!(broker, "READY {:032x}", u128::from_be_bytes(token))?;
+        } else {
+            broker.write_all(b"READY\n")?;
+        }
+        serve_socket(
+            UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?),
+            std::time::Duration::from_secs(10),
             config,
             evidence,
         )
@@ -529,5 +602,50 @@ mod tests {
         );
         assert_eq!(reader.raw, wire);
         assert_eq!(reader.transferred, 17);
+    }
+
+    #[test]
+    fn app_that_never_reads_acks_releases_worker() {
+        use std::time::Duration;
+        let dir = TestDir::new();
+        let config = Config {
+            path: dir.0.clone(),
+            token: [1; 16],
+            generation: 1,
+            limit: 65536,
+        };
+        let evidence = Evidence::open(dir.0.clone()).unwrap();
+        let (mut app, mut worker) = UnixStream::pair().unwrap();
+        worker.set_nonblocking(true).unwrap();
+        // Saturate just the outgoing direction, first in bulk, then consume
+        // any tail space below the stream's low-water mark.
+        for fill in [&[0; 8192][..], &[0][..]] {
+            loop {
+                match worker.write(fill) {
+                    Ok(0) => panic!("unexpected zero write"),
+                    Ok(_) => (),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("fill send buffer: {e}"),
+                }
+            }
+        }
+        worker.set_nonblocking(false).unwrap();
+        let hello = Header::new(CLASS_DISPLAY, HELLO, flag::RESPONSE_EXPECTED, 0).encode();
+        app.write_all(&hello).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let join = std::thread::spawn(move || {
+            let result = serve_socket(worker, Duration::from_millis(60), config, evidence);
+            tx.send(result).unwrap();
+        });
+        let result = rx.recv_timeout(Duration::from_secs(3));
+        drop(app);
+        join.join().unwrap();
+        let error = result.unwrap().unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        ));
+        assert_eq!(fs::read(dir.0.join("requests.aq")).unwrap(), hello);
+        assert!(fs::read(dir.0.join("replies.aq")).unwrap().is_empty());
     }
 }

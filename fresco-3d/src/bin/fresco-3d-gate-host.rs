@@ -1,5 +1,8 @@
 //! Trusted supervisor for the two-app acceptance gate in a disposable FreeBSD guest.
 //! The two fixture apps never receive the supervisor's evidence directory.
+#[path = "host/viewport.rs"]
+mod viewport;
+
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -42,8 +45,11 @@ fn query(bin: &str, args: &[&str]) -> Result<String> {
 }
 
 fn control_line(stream: &mut UnixStream) -> Result<String> {
+    control_line_with_timeout(stream, CALL_TIMEOUT)
+}
+fn control_line_with_timeout(stream: &mut UnixStream, timeout: Duration) -> Result<String> {
     // A stream timeout on individual bytes alone would allow dribbling forever.
-    let deadline = Instant::now() + CALL_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let mut line = Vec::new();
     while line.len() < 128 {
         let left = deadline
@@ -226,7 +232,11 @@ impl Pool {
     }
 }
 
-fn bootstrap(worker: &mut Job, owner: u32) -> Result<(String, u32)> {
+fn bootstrap(
+    worker: &mut Job,
+    owner: u32,
+    displayed: bool,
+) -> Result<(String, u32, Option<String>)> {
     // Opifex installs signed directories without write permission for other
     // users. Set the conventional scratch mode on this *live upper layer*.
     // The worker is paused on its private control fd until START.
@@ -242,18 +252,31 @@ fn bootstrap(worker: &mut Job, owner: u32) -> Result<(String, u32)> {
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     let token: String = bytes[..16].iter().map(|b| format!("{b:02x}")).collect();
     let generation = u32::from_ne_bytes(bytes[16..].try_into()?).max(1);
-    writeln!(worker.control, "START {token} {generation} {SCENE_BYTES}")?;
-    expect(&mut worker.control, "READY")?;
+    let op = if displayed { "START_DISPLAY" } else { "START" };
+    writeln!(worker.control, "{op} {token} {generation} {SCENE_BYTES}")?;
+    let child = if displayed {
+        expect(&mut worker.control, "SEND_FRESCO")?;
+        viewport::pass_display(&mut worker.control)?;
+        let line = control_line(&mut worker.control)?;
+        Some(
+            line.strip_prefix("READY ")
+                .ok_or("missing child token")?
+                .to_string(),
+        )
+    } else {
+        expect(&mut worker.control, "READY")?;
+        None
+    };
     eprintln!(
         "owner jid={owner} worker={} generation={generation} admitted={SCENE_BYTES}",
         worker.name
     );
-    Ok((token, generation))
+    Ok((token, generation, child))
 }
 
-fn export(worker: &Job, dir: &Path) -> Result<()> {
+fn export(worker: &Job, dir: &Path, displayed: bool) -> Result<()> {
     fs::DirBuilder::new().mode(0o700).create(dir)?;
-    for (name, max, exact) in [
+    let files = [
         ("frame-1.rgba32f-le", 76800, true),
         ("frame-2.rgba32f-le", 76800, true),
         ("frame-3.rgba32f-le", 76800, true),
@@ -266,48 +289,83 @@ fn export(worker: &Job, dir: &Path) -> Result<()> {
         ("requests.aq", 1 << 20, false),
         ("replies.aq", 1 << 20, false),
         ("receiver.tsv", 1 << 17, false),
-    ] {
-        // Resolve the worker-supplied path under its jail as the worker user.
-        // The host writes only fixed filenames under its own private directory.
-        let mut read = Command::new("/usr/bin/timeout")
-            .args([
-                "-k",
-                "1",
-                "8",
-                "/usr/sbin/jexec",
-                "-u",
-                "_fresco-render",
-                &worker.name,
-                "/bin/cat",
-                &format!("/tmp/fresco3d-evidence/{name}"),
-            ])
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let mut data = Vec::new();
-        let result = read
-            .stdout
-            .take()
-            .ok_or("missing export pipe")?
-            .take(max + 1)
-            .read_to_end(&mut data);
-        if result.is_err() || data.len() as u64 > max {
-            let _ = read.kill();
-        }
-        let status = read.wait()?;
-        result?;
-        if !status.success()
-            || data.is_empty()
-            || data.len() as u64 > max
-            || (exact && data.len() as u64 != max)
-        {
+    ];
+    for (name, max, exact) in
+        files
+            .into_iter()
+            .chain(displayed.then_some(("viewport.tsv", 1 << 17, false)))
+    {
+        let data = read_evidence(worker, name, max, exact)?;
+        fs::write(dir.join(name), data)?;
+    }
+    Ok(())
+}
+
+fn read_evidence(worker: &Job, name: &str, max: u64, exact: bool) -> Result<Vec<u8>> {
+    // Resolve the worker-supplied path under its jail as the worker user.
+    // The host writes only fixed filenames under its own private directory.
+    let mut read = Command::new("/usr/bin/timeout")
+        .args([
+            "-k",
+            "1",
+            "8",
+            "/usr/sbin/jexec",
+            "-u",
+            "_fresco-render",
+            &worker.name,
+            "/bin/cat",
+            &format!("/tmp/fresco3d-evidence/{name}"),
+        ])
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut data = Vec::new();
+    let result = read
+        .stdout
+        .take()
+        .ok_or("missing export pipe")?
+        .take(max + 1)
+        .read_to_end(&mut data);
+    if result.is_err() || data.len() as u64 > max {
+        let _ = read.kill();
+    }
+    let status = read.wait()?;
+    result?;
+    if !status.success()
+        || data.is_empty()
+        || data.len() as u64 > max
+        || (exact && data.len() as u64 != max)
+    {
+        return Err(fail(format!(
+            "invalid {} export {name}: {} bytes {status}",
+            worker.name,
+            data.len()
+        ))
+        .into());
+    }
+    Ok(data)
+}
+
+fn display_checkpoint(jobs: &[Job], out: &Path, label: &str, versions: [u64; 2]) -> Result<()> {
+    for ((job, role), version) in jobs[2..].iter().zip(["a", "b"]).zip(versions) {
+        let data = read_evidence(job, "viewport.tsv", 1 << 17, false)?;
+        let fields = std::str::from_utf8(&data)?
+            .lines()
+            .skip(1)
+            .map(|line| {
+                line.split('\t')
+                    .next()
+                    .ok_or("missing version")?
+                    .parse::<u64>()
+                    .map_err(|_| "invalid version")
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if fields != (1..=version).collect::<Vec<_>>() {
             return Err(fail(format!(
-                "invalid {} export {name}: {} bytes {status}",
-                worker.name,
-                data.len()
+                "unexpected {label} worker {role} viewport versions {fields:?}"
             ))
             .into());
         }
-        fs::write(dir.join(name), data)?;
+        fs::write(out.join(format!("viewport-{label}-{role}.tsv")), data)?;
     }
     Ok(())
 }
@@ -368,7 +426,13 @@ fn worker_policy(text: &str) -> Result<&'static str> {
     Ok("exact")
 }
 
-fn run_jobs(jobs: &mut [Job], out: &Path, pool: &mut Pool) -> Result<()> {
+fn run_jobs(
+    jobs: &mut [Job],
+    out: &Path,
+    pool: &mut Pool,
+    teardown: Option<&mut viewport::Teardown>,
+) -> Result<()> {
+    let displayed = teardown.is_some();
     let ids = attest(jobs, out)?;
     if !pool.admit(ids[0], OWNER_BYTES)
         || !pool.admit(ids[1], OWNER_BYTES)
@@ -377,19 +441,62 @@ fn run_jobs(jobs: &mut [Job], out: &Path, pool: &mut Pool) -> Result<()> {
     {
         return Err("grant admission failed".into());
     }
-    let a = bootstrap(&mut jobs[2], ids[0])?;
-    let b = bootstrap(&mut jobs[3], ids[1])?;
+    let a = bootstrap(&mut jobs[2], ids[0], displayed)?;
+    let b = bootstrap(&mut jobs[3], ids[1], displayed)?;
     if a.0 == b.0 {
         return Err("duplicate owner token".into());
     }
-    expect(&mut jobs[0].control, &format!("READY {} {}", a.0, a.1))?;
-    expect(&mut jobs[1].control, &format!("READY {} {}", b.0, b.1))?;
+    let mut parents = Vec::new();
+    for (job, grant) in jobs[..2].iter_mut().zip([&a, &b]) {
+        let prefix = format!("READY {} {}", grant.0, grant.1);
+        if displayed {
+            let line = control_line(&mut job.control)?;
+            let parent = line
+                .strip_prefix(&(prefix + " "))
+                .ok_or("app grant mismatch at viewport readiness")?;
+            parents.push(parent.to_string());
+        } else {
+            expect(&mut job.control, &prefix)?;
+        }
+    }
+    if let Some(teardown) = teardown {
+        viewport::attach(
+            out,
+            teardown,
+            parents.try_into().map_err(|_| "missing parent")?,
+            [
+                a.2.ok_or("missing child A token")?,
+                b.2.ok_or("missing child B token")?,
+            ],
+            jobs[0].uid,
+            &ids,
+            [a.1, b.1],
+        )?;
+        display_checkpoint(jobs, out, "before", [1, 1])?;
+        fs::write(out.join("geometry-ready.tsv"), viewport::geometry()?)?;
+        viewport::barrier(out, "viewport-ready", "before-captured")?;
+    }
     writeln!(jobs[0].control, "STEP {} {}", b.0, b.1)?;
+    if displayed {
+        fs::write(
+            out.join("input-ready"),
+            "click A via connected Fenestra viewer\n",
+        )?;
+        if control_line_with_timeout(&mut jobs[0].control, Duration::from_secs(150))?
+            != "CAMERA_MOVED"
+        {
+            return Err("displayed A did not acknowledge the new camera".into());
+        }
+        display_checkpoint(jobs, out, "after", [2, 1])?;
+        fs::write(out.join("geometry-after.tsv"), viewport::geometry()?)?;
+        viewport::barrier(out, "viewport-updated", "after-captured")?;
+        writeln!(jobs[0].control, "RESUME")?;
+    }
     expect(&mut jobs[0].control, "DONE")?;
     writeln!(jobs[1].control, "STEP")?;
     expect(&mut jobs[1].control, "DONE")?;
-    export(&jobs[2], &out.join("worker-a"))?;
-    export(&jobs[3], &out.join("worker-b"))?;
+    export(&jobs[2], &out.join("worker-a"), displayed)?;
+    export(&jobs[3], &out.join("worker-b"), displayed)?;
     for job in &mut jobs[..2] {
         writeln!(job.control, "QUIT")?;
     }
@@ -408,11 +515,26 @@ fn run_jobs(jobs: &mut [Job], out: &Path, pool: &mut Pool) -> Result<()> {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
-    fs::write(out.join("grants.txt"), format!("heap=retained-scene-application-bytes\ncapacity={}\n{} owner_jid={} worker_jid={} generation={} grant={}\n{} owner_jid={} worker_jid={} generation={} grant={}\nduplicate_refused=1\nover_capacity_refused=1\n",pool.capacity,APP_A,ids[0],ids[2],a.1,OWNER_BYTES,APP_B,ids[1],ids[3],b.1,OWNER_BYTES))?;
+    let app_ids = if displayed {
+        [viewport::APP_A, viewport::APP_B]
+    } else {
+        [APP_A, APP_B]
+    };
+    fs::write(out.join("grants.txt"), format!("heap=retained-scene-application-bytes\ncapacity={}\n{} owner_jid={} worker_jid={} generation={} grant={}\n{} owner_jid={} worker_jid={} generation={} grant={}\nduplicate_refused=1\nover_capacity_refused=1\n",pool.capacity,app_ids[0],ids[0],ids[2],a.1,OWNER_BYTES,app_ids[1],ids[1],ids[3],b.1,OWNER_BYTES))?;
     Ok(())
 }
 
 fn main() -> Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--viewport-binder")) {
+        return viewport::binder();
+    }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--viewport-geometry")) {
+        print!("{}", viewport::geometry()?);
+        return Ok(());
+    }
+    let displayed =
+        std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--viewport"));
+
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--worker-policy")) {
         let path = std::env::args_os().nth(2).ok_or("expected policy file")?;
         println!("{}", worker_policy(&fs::read_to_string(path)?)?);
@@ -420,8 +542,8 @@ fn main() -> Result<()> {
     }
     let out = PathBuf::from(
         std::env::args_os()
-            .nth(1)
-            .ok_or("usage: fresco-3d-gate-host NEW_OUTPUT_DIR")?,
+            .nth(if displayed { 2 } else { 1 })
+            .ok_or("usage: fresco-3d-gate-host [--viewport] NEW_OUTPUT_DIR")?,
     );
     fs::DirBuilder::new().mode(0o700).create(&out)?;
     let app_uid = query("/usr/bin/id", &["-u", "atriumdev"])?
@@ -435,6 +557,11 @@ fn main() -> Result<()> {
     let nonce = u32::from_ne_bytes(entropy);
     let (wa, aa) = UnixStream::pair()?;
     let (wb, ab) = UnixStream::pair()?;
+    let mut teardown = if displayed {
+        Some(viewport::Teardown::begin(&out)?)
+    } else {
+        None
+    };
     let mut jobs = Vec::new();
     let mut pool = Pool {
         capacity: 2 * OWNER_BYTES,
@@ -442,8 +569,22 @@ fn main() -> Result<()> {
     };
     let result = (|| {
         for (bundle, program, caller, uid, role, wire) in [
-            (APP_A, "app-a", "atriumdev", app_uid, "a", aa),
-            (APP_B, "app-b", "atriumdev", app_uid, "b", ab),
+            (
+                if displayed { viewport::APP_A } else { APP_A },
+                if displayed { "window-a" } else { "app-a" },
+                "atriumdev",
+                app_uid,
+                "a",
+                aa,
+            ),
+            (
+                if displayed { viewport::APP_B } else { APP_B },
+                if displayed { "window-b" } else { "app-b" },
+                "atriumdev",
+                app_uid,
+                "b",
+                ab,
+            ),
             (
                 WORKER,
                 "fresco-3d-renderer",
@@ -471,29 +612,44 @@ fn main() -> Result<()> {
                 &out,
             )?);
         }
-        run_jobs(&mut jobs, &out, &mut pool)
+        run_jobs(&mut jobs, &out, &mut pool, teardown.as_mut())
     })();
     let names = jobs.iter().map(|j| j.name.clone()).collect::<Vec<_>>();
     drop(jobs);
-    if let Err(cleanup) = cleared(&names, &out) {
-        let status = match result {
-            Ok(()) => "completed".into(),
-            Err(ref e) => format!("failed: {e}"),
-        };
-        let message = format!("gate {status}; cleanup failed: {cleanup}");
-        fs::write(out.join("cleanup.txt"), &message)?;
-        return Err(fail(message).into());
+    let mut issues = Vec::new();
+    if let Err(e) = &result {
+        issues.push(format!("gate failed: {e}"));
     }
-    pool.owners.clear();
-    fs::write(
-        out.join("cleanup.txt"),
-        format!(
-            "jails_removed={}\nscene_bytes_in_use={}\n",
-            names.len(),
-            pool.used()
-        ),
-    )?;
-    result
+    let mut evidence = String::new();
+    match cleared(&names, &out) {
+        Ok(()) => {
+            pool.owners.clear();
+            evidence += &format!(
+                "jails_removed={}\nscene_bytes_in_use={}\n",
+                names.len(),
+                pool.used()
+            );
+        }
+        Err(e) => issues.push(format!("jail cleanup failed: {e}")),
+    }
+    if let Some(teardown) = teardown {
+        match teardown.verify(&out) {
+            Ok(()) => evidence += "fixture_surfaces_released=1\n",
+            Err(e) => issues.push(format!("viewport cleanup failed: {e}")),
+        }
+    }
+    for issue in &issues {
+        evidence.push_str(issue);
+        evidence.push('\n');
+    }
+    if let Err(e) = fs::write(out.join("cleanup.txt"), evidence) {
+        issues.push(format!("writing cleanup evidence failed: {e}"));
+    }
+    if issues.is_empty() {
+        Ok(())
+    } else {
+        Err(fail(issues.join("; ")).into())
+    }
 }
 
 #[cfg(test)]

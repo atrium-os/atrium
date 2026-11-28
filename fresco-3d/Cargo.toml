@@ -7,13 +7,20 @@ publish = false
 description = "Owner-scoped retained physical scene worker for Fresco"
 
 [dependencies]
+atrium-fdpass = { path = "../atrium-fdpass" }
+fresco-client = { path = "../fresco-client" }
+libc = "0.2"
 aqueduct = { path = "../aqueduct" }
 fresco-protocol = { path = "../fresco-protocol" }
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", features = ["use-std"] }
 
 [features]
-guest-gate = ["dep:toml"]
+guest-gate = ["dep:toml", "dep:limen"]
+
+[dependencies.limen]
+path = "../limen"
+optional = true
 
 [dependencies.toml]
 version = "0.8"

@@ -20,7 +20,12 @@ cmp "$manifest" SHA256SUMS
 rm -f "$manifest"
 trap - EXIT
 . ./gate.sh
-gate_begin physical-scene-jails 11
+readonly gate_mode=${2:-headless}
+case "$gate_mode" in
+    headless) gate_begin physical-scene-jails 11;;
+    viewport) gate_begin physical-scene-viewport 13;;
+    *) gate_abort "expected headless or viewport";;
+esac
 test "$(id -u)" = 0
 test "$(cat /etc/atrium/vaahana-desktop-owner)" = atriumdev
 test "$(sysctl -n kern.racct.enable)" = 1
@@ -52,8 +57,8 @@ test ! -L "$publisher" || gate_abort "publisher symlink"
 test ! -L /etc/atrium/publishers
 test -d /etc/atrium/publishers
 test "$(stat -f '%u' /etc/atrium/publishers)" = 0
-mode=$(stat -f '%Lp' /etc/atrium/publishers)
-test "$((0$mode & 022))" -eq 0
+publisher_mode=$(stat -f '%Lp' /etc/atrium/publishers)
+test "$((0$publisher_mode & 022))" -eq 0
 if [ ! -e "$private_key" ]; then
     test ! -e "$publisher" || gate_abort "publisher has no matching private key"
     (umask 077 && openssl ecparam -name prime256v1 -genkey -noout -out "$work/publisher.key")
@@ -73,14 +78,28 @@ ok "restricted signer and matching root-owned public key"
 worker=org.atrium.fresco.path-worker
 app_a=org.atrium.fresco.path-a
 app_b=org.atrium.fresco.path-b
+if [ "$gate_mode" = viewport ]; then
+    app_a=org.atrium.fresco.window-a
+    app_b=org.atrium.fresco.window-b
+    binder_dir=/usr/local/libexec/atrium
+    test ! -L "$binder_dir"
+    test -d "$binder_dir"
+    test "$(stat -f '%u' "$binder_dir")" = 0
+    dir_mode=$(stat -f '%Lp' "$binder_dir")
+    test "$((0$dir_mode & 022))" -eq 0
+    binder_group=$(id -gn _limen)
+    install -S -o root -g "$binder_group" -m 0750 bin/fresco-3d-gate-host "$binder_dir/physical-view-bind"
+    cmp bin/fresco-3d-gate-host "$binder_dir/physical-view-bind"
+    ok "restricted slot binder installed for existing Limen authority"
+fi
 bundle() {
     id=$1 entry=$2 binary=$3
     tree=$work/$id
     install -d -m 0755 "$tree/bin"
     install -m 0755 "$kit/bin/$binary" "$tree/bin/$entry"
     case "$entry" in
-        app-a) printf 'a\n' > "$tree/state-a";;
-        app-b) printf 'b\n' > "$tree/state-b";;
+        app-a|window-a) printf 'a\n' > "$tree/state-a";;
+        app-b|window-b) printf 'b\n' > "$tree/state-b";;
     esac
     if [ "$id" = "$worker" ]; then
         install -d -m 0755 "$tree/tmp"
@@ -98,6 +117,14 @@ entry = "bin/$entry"
 memory = "128M"
 cpu = 100
 MANIFEST
+    case "$entry" in
+        window-a|window-b) printf '\n[capabilities]\ngraphics = "fresco"\n' >> "$tree/atrium.toml";;
+    esac
+    # Exercise the actual jail-config translator, including socket reachability.
+    portcullis launch --dry-run "$tree" > "$output/install/$id-jail-config.txt"
+    case "$entry" in
+        window-a|window-b) grep -Fq '/atrium/sockets/fresco' "$output/install/$id-jail-config.txt";;
+    esac
     opifex pack "$tree" --sign "$private_key" > "$output/install/$id-pack.txt" 2>&1
     opifex install "$tree" > "$output/install/$id-install.txt" 2>&1
     installed=/var/lib/atrium/apps/$id
@@ -105,8 +132,9 @@ MANIFEST
     cmp "$installed/bin/$entry" "$kit/bin/$binary"
     sha256 "$installed/atrium.toml" "$installed/content.index" "$installed/bin/$entry" >> "$output/installed-sha256.txt"
 }
-bundle "$app_a" app-a fresco-3d-gate-app
-bundle "$app_b" app-b fresco-3d-gate-app
+if [ "$gate_mode" = viewport ]; then parent=window; else parent=app; fi
+bundle "$app_a" "$parent-a" fresco-3d-gate-app
+bundle "$app_b" "$parent-b" fresco-3d-gate-app
 bundle "$worker" fresco-3d-renderer fresco-3d-renderer
 
 ok "signed apps and worker installed with matched entries"
@@ -142,7 +170,11 @@ awk '$1+0 > 0 && ($4=="forum-wm" || $4=="forum-bar" || $4=="forum-dock") {live=1
      END {exit !(live && !physical)}' "$output/processes-before.txt"
 ok "2D Forum observed with zero 3D workers before launch"
 rc=0
-bin/fresco-3d-gate-host "$output/run" || rc=$?
+if [ "$gate_mode" = viewport ]; then
+    bin/fresco-3d-gate-host --viewport "$output/run" || rc=$?
+else
+    bin/fresco-3d-gate-host "$output/run" || rc=$?
+fi
 jls jid name path > "$output/jails-after.txt"
 ps -axo jid,uid,ruid,ucomm > "$output/processes-after.txt"
 awk '$4=="fresco-3d-renderer" {exit 1}' "$output/processes-after.txt"
@@ -163,4 +195,12 @@ bin/fresco-3d-gate-verify "$output/run/worker-a" "$output/run/worker-b" "$output
 cat "$output/verification.txt"
 grep -Fqx PHYSICAL_3D_GATE_OK "$output/verification.txt"
 ok "six linear frames, camera-only traffic, isolation and refusal independently verified"
+if [ "$gate_mode" = viewport ]; then
+    grep -Fqx 'fixture_surfaces_released=1' "$output/run/cleanup.txt"
+    test -s "$output/run/viewport-owners.tsv"
+    grep -Fqx 'foreign_child_refused_before_bind=1' "$output/run/attachment-control.txt"
+    test -f "$output/run/before-captured"
+    test -f "$output/run/after-captured"
+    ok "owner-bound viewports captured before and after the viewer click"
+fi
 gate_end

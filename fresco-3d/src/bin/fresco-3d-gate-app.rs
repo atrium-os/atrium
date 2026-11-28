@@ -2,6 +2,8 @@
 //! gate supervisor channel on fd 1. Neither channel provides image readback.
 #[path = "../../../fresco-render-core/examples/physical_scene/fixture.rs"]
 mod fixture;
+#[path = "gate/window.rs"]
+mod window;
 
 use aqueduct::{envelope, flag, Header, CLASS_DISPLAY};
 use fixture::Camera;
@@ -103,11 +105,13 @@ fn command(control: &mut BufReader<UnixStream>) -> Result<String> {
 }
 
 /// Check paths from inside the application namespace at the post-ACK barrier.
-fn private_namespace(root: &Path, role: &str) -> Result<()> {
+fn private_namespace(root: &Path, role: &str, visible: bool) -> Result<()> {
+    let entry = if visible { "window" } else { "app" };
+    let bundle_name = if visible { "window" } else { "path" };
     let other = if role == "a" { "b" } else { "a" };
     let mut first = [0u8; 1];
     std::fs::File::open(root.join("atrium.toml"))?.read_exact(&mut first)?;
-    std::fs::File::open(root.join(format!("bin/app-{role}")))?.read_exact(&mut first)?;
+    std::fs::File::open(root.join(format!("bin/{entry}-{role}")))?.read_exact(&mut first)?;
     let mut own = Vec::new();
     std::fs::File::open(root.join(format!("state-{role}")))?
         .take(3)
@@ -117,8 +121,8 @@ fn private_namespace(root: &Path, role: &str) -> Result<()> {
     }
     for forbidden in [
         format!("state-{other}"),
-        format!("bin/app-{other}"),
-        format!("var/lib/atrium/apps/org.atrium.fresco.path-{other}"),
+        format!("bin/{entry}-{other}"),
+        format!("var/lib/atrium/apps/org.atrium.fresco.{bundle_name}-{other}"),
         "tmp/fresco3d-evidence/frame-1.rgba32f-le".to_string(),
         "tmp/fresco3d-evidence/scene-1.postcard".to_string(),
         "tmp/fresco3d-evidence".to_string(),
@@ -145,9 +149,12 @@ fn private_namespace(root: &Path, role: &str) -> Result<()> {
 
 fn main() -> Result<()> {
     let name = std::env::args().next().ok_or("missing executable name")?;
-    let role = match Path::new(&name).file_name().and_then(|s| s.to_str()) {
-        Some("app-a") => "a".to_string(),
-        Some("app-b") => "b".to_string(),
+    let entry = Path::new(&name).file_name().and_then(|s| s.to_str());
+    let visible = matches!(entry, Some("window-a" | "window-b"));
+    let signed = visible || matches!(entry, Some("app-a" | "app-b"));
+    let role = match entry {
+        Some("app-a" | "window-a") => "a".to_string(),
+        Some("app-b" | "window-b") => "b".to_string(),
         _ => {
             let mut args = std::env::args().skip(1);
             if args.next().as_deref() != Some("--role") {
@@ -166,6 +173,14 @@ fn main() -> Result<()> {
         stream.set_read_timeout(Some(TIMEOUT))?;
         stream.set_write_timeout(Some(TIMEOUT))?;
     }
+    if visible {
+        control.set_read_timeout(Some(Duration::from_secs(360)))?;
+    }
+    let mut parent = if visible {
+        Some(window::Parent::open(&role)?)
+    } else {
+        None
+    };
     let mut supervisor = BufReader::new(control);
     let handle: [u8; 24] = rpc(&mut worker, HELLO, &[], false)?
         .try_into()
@@ -199,7 +214,12 @@ fn main() -> Result<()> {
     commit(&mut worker, &handle, 0, None)?;
     let token: String = handle[..16].iter().map(|x| format!("{x:02x}")).collect();
     let generation = u64::from_le_bytes(handle[16..].try_into()?);
-    writeln!(supervisor.get_mut(), "READY {token} {generation}")?;
+    if let Some(parent) = &parent {
+        let embed: String = parent.token.iter().map(|b| format!("{b:02x}")).collect();
+        writeln!(supervisor.get_mut(), "READY {token} {generation} {embed}")?;
+    } else {
+        writeln!(supervisor.get_mut(), "READY {token} {generation}")?;
+    }
     let step = command(&mut supervisor)?;
     let foreign = if role == "a" {
         let fields: Vec<_> = step.split_whitespace().collect();
@@ -224,19 +244,28 @@ fn main() -> Result<()> {
         }
         None
     };
-    if matches!(
-        Path::new(&name).file_name().and_then(|s| s.to_str()),
-        Some("app-a" | "app-b")
-    ) {
+    if signed {
         // The supervisor releases STEP only after both initial frames exist.
-        private_namespace(Path::new("/"), &role)?;
+        private_namespace(Path::new("/"), &role, visible)?;
         eprintln!("APP_PRIVATE_NAMESPACE_OK {role}");
     }
     if let Some(foreign) = foreign {
         commit(&mut worker, &foreign, 1, Some(b"unavailable"))?;
+        if let Some(p) = parent.as_mut() {
+            p.camera_press()?;
+        }
         set_camera(&mut worker, &moved_camera())?;
     }
     commit(&mut worker, &handle, 1, None)?;
+    if role == "a" {
+        if let Some(p) = parent.as_mut() {
+            p.moved()?;
+            supervisor.get_mut().write_all(b"CAMERA_MOVED\n")?;
+            if command(&mut supervisor)? != "RESUME\n" {
+                return Err("expected RESUME after visible A v2 capture".into());
+            }
+        }
+    }
     // These extra floor bindings exercise the worker's per-version grant.
     // The denied transaction and the unchanged retry have separate ACKs.
     let extra = encode(&PhysicalSurfaceParams {
@@ -266,27 +295,33 @@ mod tests {
             std::env::temp_dir().join(format!("fresco-3d-namespace-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&root)?;
         let result = (|| -> io::Result<()> {
-            for (role, other) in [("a", "b"), ("b", "a")] {
-                let jail = root.join(role);
+            for (role, other, visible) in [
+                ("a", "b", false),
+                ("b", "a", false),
+                ("a", "b", true),
+                ("b", "a", true),
+            ] {
+                let entry = if visible { "window" } else { "app" };
+                let jail = root.join(format!("{entry}-{role}"));
                 fs::create_dir_all(jail.join("bin"))?;
                 fs::write(jail.join("atrium.toml"), b"[app]")?;
-                fs::write(jail.join(format!("bin/app-{role}")), b"entry")?;
+                fs::write(jail.join(format!("bin/{entry}-{role}")), b"entry")?;
                 fs::write(jail.join(format!("state-{role}")), format!("{role}\n"))?;
-                assert!(private_namespace(&jail, role).is_ok());
+                assert!(private_namespace(&jail, role, visible).is_ok());
                 let leaked = jail.join(format!("state-{other}"));
                 fs::write(&leaked, b"secret")?;
-                assert!(private_namespace(&jail, role).is_err());
+                assert!(private_namespace(&jail, role, visible).is_err());
                 fs::remove_file(leaked)?;
                 fs::create_dir_all(jail.join("tmp/fresco3d-evidence"))?;
                 fs::write(
                     jail.join("tmp/fresco3d-evidence/frame-1.rgba32f-le"),
                     b"frame",
                 )?;
-                assert!(private_namespace(&jail, role).is_err());
+                assert!(private_namespace(&jail, role, visible).is_err());
                 fs::remove_dir_all(jail.join("tmp"))?;
                 // ENOTDIR is an unexpected filesystem error, never proof of isolation.
                 fs::write(jail.join("tmp"), b"not a directory")?;
-                assert!(private_namespace(&jail, role).is_err());
+                assert!(private_namespace(&jail, role, visible).is_err());
             }
             Ok(())
         })();

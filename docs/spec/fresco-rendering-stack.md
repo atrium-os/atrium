@@ -340,6 +340,49 @@ The operator retained the evidence in the Hostkey capture
 `physical-scene/receipts/capture-3gxm7zc0` and the lifecycle log in
 `physical-scene/session-yez5ggj3`.
 
+#### Physical viewport in an app window
+
+The app owns a normal Forum Document window and connects to Fresco from its
+app jail. Its physical-scene worker receives a separate embed-only Fresco
+connection. A trusted binder associates the worker's child surface with the
+parent using their private embed tokens. Each pair belongs to a distinct
+launch. A parent may place its toolbar alongside the viewport. It receives
+the scene commit acknowledgement while the completed image travels directly
+from the worker to its own 2D renderer.
+
+For this desktop gate the worker converts its opaque, linear 80×60 frame to
+RGBA8 sRGB. It publishes a texture on the first commit and updates its region
+on subsequent commits. Each full update has 19,200 texel bytes on the display
+connection. The app-to-worker camera delta and the Fenestra network stream
+are separate measurements. The whole-desktop Fenestra session replays the
+child's textured surface at the placement supplied by the compositor. The
+physical scene and its path tracer stay in the guest.
+
+Run two signed parents and their two scene workers on the commissioned
+desktop. Record the trusted global parent and child IDs at each binding,
+then expose both slots side by side. Keep the same Fenestra viewer connected
+across the two captures. A remote click on A's camera button triggers one
+camera edit. Each capture must show each 80×60 child at (16,40) within its
+own parent, with matching Forum and Fenestra placement. Compare both crops
+on the guest scanout and the viewer's 800×600 desktop. Require identical
+local and remote RGB bytes in each crop and a match to the independent f64
+scene reference after sRGB encoding (maximum one RGB code, RMSE ≤0.5 codes).
+At least 500 displayed A pixels must change and every B pixel must remain
+identical. Retain both full desktop PNGs, the scene traffic and denied
+cross-owner requests alongside the identity, layout and cleanup records.
+
+Use the four-binary FreeBSD build and package command above. In the guest,
+run `sh "$kit/physical-scene-gate.sh" "$kit" viewport`. The supervisor writes
+its evidence directory to the console. Under its `run/` directory,
+`viewport-ready` holds A and B at version 1. Use Forum to tile their windows,
+then record the current geometry with `"$kit/bin/fresco-3d-gate-host"
+--viewport-geometry`. Capture both desktops before creating `before-captured`.
+After `input-ready`, send the click over the open viewer connection. Wait for
+`viewport-updated`, capture both desktops again, then create `after-captured`
+to allow the remaining denial and teardown checks. The held captures, viewer
+reports and measured geometry are inputs to
+`python3 scripts/vaahana-amd64-dev/verify-physical-viewport.py "$captures" "$comparison"`.
+
 The following layered diagram and phased plan describe the original renderer
 proposal. For the current native driver and application Vulkan capability gates,
 see the [Vulkan delivery plan](atrium-vulkan-delivery-plan.md).
