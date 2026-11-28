@@ -128,6 +128,31 @@ On the Mac their captures are `triangle-resume-control-4n7ev725` and
 The outer repair staging directory was private. Running the signed-app
 installer with umask 022 gave the unprivileged client access to its manifest.
 
+### Building the ICD on Hostkey
+
+Hostkey's Ubuntu host fetches Atrium directly and cross-compiles the FreeBSD
+amd64 ICD with the pinned Rust toolchain and Clang/LLD 19. Its private
+workspace is `/home/vaahana/atrium-host-build.caNVzjuI`. The sysroot
+`guest-sysroot.q8a9YL6J` there contains headers, libraries, CRT objects and
+rtld extracted from the immutable guest image through a read-only mount.
+FreeBSD reports both the guest kernel and userland as 16.0-CURRENT, ABI
+1600031. The kernel is the Atrium build at `456c30b0356c`; the saved base
+distribution checksum file identifies an earlier snapshot at `611046b15dbb`.
+The sysroot matches the installed world. A preliminary 14.3 SDK compile
+served only to check the host toolchain.
+
+The first ICD built on Hostkey with the guest's 16.0 SDK, from Atrium
+`0b3a7c8cb`, had SHA-256
+`e6dfc6792583d5ed45d17cd2b125d51744ca49d9506352ebf9e91727de160c6b`.
+It passed the ELF packaging check and all 9 Vulkan CPU checks on a disposable
+copy of the commissioned guest. Its 256-byte framebuffer matched the
+reference above. The physical 12/12 gate used the Mac-built 16.0 ICD.
+On the Ubuntu host, run
+`/home/vaahana/atrium-host-build.caNVzjuI/build-icd-fbsd16.sh` to reproduce
+the local build. The helper takes the common Hostkey lock, uses the shared
+Cargo build cache, and checks the resulting ELF. Its shared-cache output
+matched the guest-tested ICD byte for byte.
+
 ## 1. Goals and non-goals
 
 **Goals**
