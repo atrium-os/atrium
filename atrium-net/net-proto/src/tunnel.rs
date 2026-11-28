@@ -191,6 +191,17 @@ impl Tunnel {
         v
     }
 
+    pub fn link_address_inside(&self, ip: std::net::IpAddr) -> bool {
+        match ip.to_canonical() {
+            std::net::IpAddr::V4(addr) => self.routes_to(addr),
+            std::net::IpAddr::V6(_) => self.full,
+        }
+    }
+
+    pub fn link_domain_inside(&self, host: &str) -> bool {
+        self.domains.iter().any(|d| host == d || host.strip_suffix(d).is_some_and(|prefix| prefix.ends_with('.')))
+    }
+
     /// Whether `a` goes into the tunnel by these routes.
     pub fn routes_to(&self, a: Ipv4Addr) -> bool {
         self.full || self.includes.iter().chain(&self.addrs).any(|n| n.contains(a))
@@ -464,6 +475,18 @@ mod tests {
 
     fn host() -> HostView {
         HostView { others: vec![(Ipv4Addr::new(10, 88, 0, 50), 24)] }
+    }
+
+    #[test]
+    fn link_domains_and_addresses_follow_the_source_tunnel() {
+        let mut t = tunnel();
+        t.full = false;
+        assert!(t.link_domain_inside("corp.test") && t.link_domain_inside("a.corp.test"));
+        assert!(!t.link_domain_inside("notcorp.test"));
+        assert!(t.link_address_inside("::ffff:10.99.0.19".parse().unwrap()));
+        assert!(!t.link_address_inside("203.0.113.2".parse().unwrap()));
+        t.full = true;
+        assert!(t.link_address_inside("203.0.113.2".parse().unwrap()));
     }
 
     #[test]
