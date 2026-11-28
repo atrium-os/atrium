@@ -1,32 +1,9 @@
 //! Independent scalar reference. Intersect the plane, then test the three
 //! oriented half-spaces. The GPU implementation is not used here.
-use fresco_render_core::physical::PhysicalScene;
+use super::fixture::Fixture;
 
-pub type Vec3 = [f64; 3];
+use super::fixture::{add, cross, dot, scale, sub, unit, Vec3};
 pub const SAMPLES: u32 = 64;
-
-pub fn add(a: Vec3, b: Vec3) -> Vec3 {
-    std::array::from_fn(|i| a[i] + b[i])
-}
-pub fn sub(a: Vec3, b: Vec3) -> Vec3 {
-    std::array::from_fn(|i| a[i] - b[i])
-}
-pub fn scale(a: Vec3, k: f64) -> Vec3 {
-    a.map(|v| v * k)
-}
-pub fn dot(a: Vec3, b: Vec3) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-pub fn cross(a: Vec3, b: Vec3) -> Vec3 {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-pub fn unit(a: Vec3) -> Vec3 {
-    scale(a, 1.0 / dot(a, a).sqrt())
-}
 
 struct Triangle {
     p: [Vec3; 3],
@@ -114,7 +91,7 @@ pub struct Frame {
     pub lit_floor_panel_paths: Vec<u32>,
 }
 
-pub fn render(scene: &PhysicalScene, width: u32, height: u32, max_bounces: u32) -> Frame {
+pub fn render(scene: &Fixture, width: u32, height: u32, max_bounces: u32) -> Frame {
     let mut triangles = Vec::new();
     for (surface, item) in scene.surfaces.iter().enumerate() {
         for indices in &item.mesh.triangles {
@@ -123,7 +100,7 @@ pub fn render(scene: &PhysicalScene, width: u32, height: u32, max_bounces: u32) 
                 p,
                 normal: unit(cross(sub(p[1], p[0]), sub(p[2], p[0]))),
                 surface,
-                reflectance: item.material.reflectance.map(f64::from),
+                reflectance: item.reflectance.map(f64::from),
             });
         }
     }
@@ -135,7 +112,7 @@ pub fn render(scene: &PhysicalScene, width: u32, height: u32, max_bounces: u32) 
     };
     let c = &scene.camera;
     let origin = c.origin.map(f64::from);
-    let light = scene.light.radiance.map(f64::from);
+    let light = scene.radiance.map(f64::from);
     for y in 0..height {
         for x in 0..width {
             let u = (f64::from(x) + 0.5) / f64::from(width);

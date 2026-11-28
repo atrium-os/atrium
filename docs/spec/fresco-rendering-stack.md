@@ -49,6 +49,11 @@ and lighting need their own negotiated wire representation before remote replay.
 
 ### Renderer boundary (proposed)
 
+**Accepted name.** `fresco-3d` is the retained physical-scene subsystem of
+Fresco and the name of its Rust crate. Its per-domain worker executable is
+`fresco-3d-renderer`. The 2D renderer and compositor share only the viewport
+contract with this subsystem.
+
 Keep the 2D scene renderer responsible for its existing paths, glyphs, images
 and window layout. Add one composition primitive: a private viewport surface.
 The 2D tree supplies placement, clipping and stacking among its other nodes.
@@ -245,6 +250,49 @@ as unavailable without exposing another app’s object metadata.
    captured jailed update replayed on a host GPU verifies transport and replay
    separately. End-to-end acceptance requires the running jailed path to
    produce the measured frame from the accepted version.
+
+### Two-app jail gate implementation
+
+The `fresco-3d` gate supervisor provisions two private socketpairs and uses
+Portcullis to launch two signed apps and two instances of the signed
+`fresco-3d-renderer`. Each app receives only its connected endpoint.
+The trusted supervisor uses a separate control descriptor to synchronize the
+canary tests. The worker implements the physical channel using Aqueduct's
+ten-byte envelopes, indexed meshes, surface bindings, a uniform environment
+and a pinhole camera. Each successful commit renders in its worker before the
+app can observe completion. Captures for the gate stay inside the worker jail
+until the trusted supervisor exports them. Application replies carry a version
+and completion sequence.
+
+The first guest backend is a scalar f32 diffuse path tracer. Its triangle
+intersection and integration are independent of the gate's f64 plane/edge
+reference. The verifier selects the prescribed poses independently from the
+worker and checks every pixel. It also reconciles received bytes with the
+semantic record ledger. A supplemental Vulkan gate reads the worker's actual
+committed snapshots, draws both camera poses and B's control frame, compares
+them with the same references, and records geometry upload counts.
+
+Build all four guest executables on the host using the matched FreeBSD sysroot.
+The package script takes the release directory and a new archive path. Run the
+guest script in a disposable commissioned desktop with Portcullis, jaild and
+Opifex; the script prints its private evidence directory.
+
+```sh
+cargo build --release --locked --target x86_64-unknown-freebsd --manifest-path fresco-3d/Cargo.toml --features guest-gate --bins
+sh scripts/vaahana-amd64-dev/package-physical-scene.sh "$release_dir" "$new_archive"
+# Inside the guest after extracting the verified archive:
+sh "$kit/physical-scene-gate.sh" "$kit"
+# On a Vulkan-capable host, using the exported guest evidence:
+cargo run --release --locked --manifest-path fresco-render-core/Cargo.toml \
+    --example physical_jail_replay -- "$run/worker-a" "$run/worker-b" "$comparison" "$replay_output"
+```
+
+The grant for this gate is a reservation of logical retained-scene capacity,
+with separate staging and committed budgets. The test supervisor binds its two
+grants to the attested app instances and their JIDs. Enforcing a long-lived
+entitlement across additional launches by the same app/persona belongs in the
+production broker. The gate checks each jail’s RSS ceiling independently. Resident RAM, GPU memory guarantees and the general desktop viewport
+attachment described above require their own integration gates.
 
 The following layered diagram and phased plan describe the original renderer
 proposal. For the current native driver and application Vulkan capability gates,

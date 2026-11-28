@@ -3,12 +3,15 @@
 #[path = "physical_scene/reference.rs"]
 mod reference;
 
-use fresco_protocol::mesh::MeshParams;
+#[path = "physical_scene/fixture.rs"]
+mod fixture;
+use fixture::Fixture;
+use fixture::{fixture, moved_camera, Vec3, GREEN_PANEL, HEIGHT, WIDTH};
 use fresco_render_core::physical::{
     DiffuseMaterial, EnvironmentLight, PhysicalScene, PinholeCamera, Surface,
 };
 use fresco_vulkan::HeadlessRenderer;
-use reference::{add, cross, scale, sub, unit, Frame, Vec3, SAMPLES};
+use reference::{Frame, SAMPLES};
 use std::{
     error::Error,
     fmt::Write as _,
@@ -17,66 +20,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const WIDTH: u32 = 80;
-const HEIGHT: u32 = 60;
 const MAX_ERROR: f64 = 0.016;
 const MAX_RMSE: f64 = 0.001;
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
-
-fn camera(origin: Vec3, target: Vec3) -> PinholeCamera {
-    let forward = unit(sub(target, origin));
-    let right = unit(cross(forward, [0., 1., 0.]));
-    let up = cross(right, forward);
-    let height = 2. * (42_f64.to_radians() / 2.).tan();
-    let vertical = scale(up, height);
-    let horizontal = scale(right, height * f64::from(WIDTH) / f64::from(HEIGHT));
-    let lower_left = sub(add(origin, forward), scale(add(horizontal, vertical), 0.5));
-    PinholeCamera {
-        origin: origin.map(|x| x as f32),
-        lower_left: lower_left.map(|x| x as f32),
-        horizontal: horizontal.map(|x| x as f32),
-        vertical: vertical.map(|x| x as f32),
-    }
-}
-
-fn quad(positions: [[f32; 3]; 4], reflectance: [f32; 3]) -> Surface {
-    Surface {
-        mesh: MeshParams {
-            positions: positions.to_vec(),
-            triangles: vec![[0, 1, 2], [0, 2, 3]],
-        },
-        material: DiffuseMaterial { reflectance },
-    }
-}
-
-fn fixture() -> PhysicalScene {
-    PhysicalScene {
-        surfaces: vec![
-            quad(
-                [
-                    [-2.1, 0., -1.93],
-                    [-2.1, 0., 2.07],
-                    [2.1, 0., 2.07],
-                    [2.1, 0., -1.93],
-                ],
-                [0.64, 0.67, 0.71],
-            ),
-            quad(
-                [
-                    [-0.84, 0., -0.76],
-                    [0.84, 0., -0.76],
-                    [0.84, 1.41, -0.76],
-                    [-0.84, 1.41, -0.76],
-                ],
-                [0.84, 0.12, 0.045],
-            ),
-        ],
-        camera: camera([2.3, 1.8, 3.6], [0., 0.55, -0.15]),
-        light: EnvironmentLight {
-            radiance: [0.9, 0.95, 1.],
-        },
-    }
-}
 
 fn write_ppm(path: &Path, rgb: impl Iterator<Item = Vec3>) -> Result<()> {
     let mut bytes = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
@@ -102,14 +48,36 @@ struct Case {
 
 fn render_case(
     name: &str,
-    scene: &PhysicalScene,
+    scene: &Fixture,
     bounces: u32,
     gpu: &mut HeadlessRenderer,
     output: &Path,
     report: &mut String,
 ) -> Result<Case> {
     let cpu = reference::render(scene, WIDTH, HEIGHT, bounces);
-    let pixels = scene.render(gpu, SAMPLES, bounces)?;
+    let camera = &scene.camera;
+    let physical = PhysicalScene {
+        surfaces: scene
+            .surfaces
+            .iter()
+            .map(|s| Surface {
+                mesh: s.mesh.clone(),
+                material: DiffuseMaterial {
+                    reflectance: s.reflectance,
+                },
+            })
+            .collect(),
+        camera: PinholeCamera {
+            origin: camera.origin,
+            lower_left: camera.lower_left,
+            horizontal: camera.horizontal,
+            vertical: camera.vertical,
+        },
+        light: EnvironmentLight {
+            radiance: scene.radiance,
+        },
+    };
+    let pixels = physical.render(gpu, SAMPLES, bounces)?;
     if pixels.len() != cpu.rgb.len() {
         return Err(format!(
             "{name} read {} pixels, expected {}",
@@ -174,7 +142,7 @@ fn positive_controls(
     dark: &Case,
     green: &Case,
     moved: &Case,
-    scene: &PhysicalScene,
+    scene: &Fixture,
     report: &mut String,
 ) -> Result<()> {
     if dark.gpu.iter().any(|p| p[..3] != [0.; 3]) {
@@ -189,7 +157,7 @@ fn positive_controls(
         let camera_surface = moved.cpu.primary_surface[i];
         if surface.is_none() && camera_surface.is_none() {
             for sample in [&base.gpu[i], &single.gpu[i], &green.gpu[i], &moved.gpu[i]] {
-                if (0..3).any(|k| (sample[k] - scene.light.radiance[k]).abs() > 0.00001) {
+                if (0..3).any(|k| (sample[k] - scene.radiance[k]).abs() > 0.00001) {
                     return Err("background changed under a camera, material or bounce edit".into());
                 }
             }
@@ -208,9 +176,9 @@ fn positive_controls(
             std::array::from_fn(|k| f64::from(base.gpu[i][k]) - f64::from(single.gpu[i][k]));
         let predicted: Vec3 = std::array::from_fn(|k| {
             f64::from(paths) / f64::from(SAMPLES)
-                * f64::from(scene.surfaces[0].material.reflectance[k])
-                * f64::from(scene.surfaces[1].material.reflectance[k])
-                * f64::from(scene.light.radiance[k])
+                * f64::from(scene.surfaces[0].reflectance[k])
+                * f64::from(scene.surfaces[1].reflectance[k])
+                * f64::from(scene.radiance[k])
         });
         if (0..3).any(|k| (recovered[k] - predicted[k]).abs() > 2. * MAX_ERROR) {
             return Err(format!("floor indirect radiance disagrees with its {paths} independently counted floor/panel/environment paths at {i}").into());
@@ -248,13 +216,13 @@ fn run(output: &Path, report: &mut String) -> Result<()> {
     let base = render_case("two-bounce", &scene, 2, &mut gpu, output, report)?;
     let after_depth = gpu.physical_triangle_upload_bytes();
     let mut variant = scene.clone();
-    variant.surfaces[1].material.reflectance = [0.05, 0.74, 0.16];
+    variant.surfaces[1].reflectance = GREEN_PANEL;
     let green = render_case("green-panel", &variant, 2, &mut gpu, output, report)?;
     let after_material = gpu.physical_triangle_upload_bytes();
-    variant.camera = camera([-1.78, 1.54, 3.49], [0.15, 0.55, -0.18]);
+    variant.camera = moved_camera();
     let moved = render_case("camera-moved", &variant, 2, &mut gpu, output, report)?;
     let after_camera = gpu.physical_triangle_upload_bytes();
-    variant.light.radiance = [0.; 3];
+    variant.radiance = [0.; 3];
     let dark = render_case("light-off", &variant, 2, &mut gpu, output, report)?;
     let after_light = gpu.physical_triangle_upload_bytes();
     writeln!(report,"cumulative_gpu_triangle_upload_bytes: initial={initial} depth={after_depth} material={after_material} camera={after_camera} light={after_light}")?;

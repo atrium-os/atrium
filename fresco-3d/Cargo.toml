@@ -1,0 +1,25 @@
+[package]
+name = "fresco-3d"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Owner-scoped retained physical scene worker for Fresco"
+
+[dependencies]
+aqueduct = { path = "../aqueduct" }
+fresco-protocol = { path = "../fresco-protocol" }
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["use-std"] }
+
+[features]
+guest-gate = ["dep:toml"]
+
+[dependencies.toml]
+version = "0.8"
+optional = true
+
+[[bin]]
+name = "fresco-3d-gate-host"
+path = "src/bin/fresco-3d-gate-host.rs"
+required-features = ["guest-gate"]

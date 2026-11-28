@@ -1,0 +1,533 @@
+//! Trusted launcher binds one worker socket to an application and provides
+//! the capability on a separate bootstrap descriptor. Captures stay private.
+use aqueduct::{envelope, flag, Header, HEADER_LEN};
+use fresco_3d::{Session, Snapshot, HELLO, MAX_RECORD, QUIT};
+use fresco_protocol::{control, scene_ops, SceneNodeClearPayload, CLASS_DISPLAY};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::fd::AsFd;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+fn err(msg: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+struct Config {
+    path: PathBuf,
+    token: [u8; 16],
+    generation: u64,
+    limit: usize,
+}
+fn configuration(path: PathBuf, token: &str, generation: &str, limit: &str) -> io::Result<Config> {
+    if token.len() != 32 || !token.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(err("bad token"));
+    }
+    let token = u128::from_str_radix(token, 16)
+        .map_err(|_| err("bad token"))?
+        .to_be_bytes();
+    let generation = generation.parse().map_err(|_| err("bad generation"))?;
+    if generation == 0 {
+        return Err(err("zero generation"));
+    }
+    let limit = limit.parse().map_err(|_| err("bad grant"))?;
+    Ok(Config {
+        path,
+        token,
+        generation,
+        limit,
+    })
+}
+fn private(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+/// Tee only bytes the OS reports as transferred. Partial packets remain in
+/// the capture even when a subsequent syscall fails or the peer disconnects.
+struct Capture<T, W> {
+    io: T,
+    raw: W,
+    transferred: u64,
+}
+impl<T, W> Capture<T, W> {
+    fn new(io: T, raw: W) -> Self {
+        Self {
+            io,
+            raw,
+            transferred: 0,
+        }
+    }
+}
+impl<T: Read, W: Write> Read for Capture<T, W> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.io.read(buf)?;
+        self.transferred += n as u64;
+        self.raw.write_all(&buf[..n])?;
+        Ok(n)
+    }
+}
+impl<T: Write, W: Write> Write for Capture<T, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.io.write(buf)?;
+        self.transferred += n as u64;
+        self.raw.write_all(&buf[..n])?;
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.io.flush()?;
+        self.raw.flush()
+    }
+}
+
+struct Evidence {
+    path: PathBuf,
+    requests: File,
+    replies: File,
+    ledger: File,
+}
+impl Evidence {
+    fn open(path: PathBuf) -> io::Result<Self> {
+        let requests = private(&path.join("requests.aq"))?;
+        let replies = private(&path.join("replies.aq"))?;
+        let mut ledger = private(&path.join("receiver.tsv"))?;
+        writeln!(ledger, "direction\top\tbytes\tversion\tmesh_bytes")?;
+        Ok(Self {
+            path,
+            requests,
+            replies,
+            ledger,
+        })
+    }
+    fn record(
+        &mut self,
+        incoming: bool,
+        h: Header,
+        p: &[u8],
+        version: u64,
+        mesh_bytes: usize,
+    ) -> io::Result<()> {
+        let direction = if incoming { "in" } else { "out" };
+        writeln!(
+            self.ledger,
+            "{}\t{}\t{}\t{}\t{}",
+            direction,
+            h.op,
+            HEADER_LEN + p.len(),
+            version,
+            mesh_bytes
+        )
+    }
+    fn frame(
+        &mut self,
+        v: u64,
+        scene: &Snapshot,
+        graph: &[u8],
+        px: &[[f32; 4]],
+        created: &mut Vec<PathBuf>,
+    ) -> io::Result<()> {
+        // The supervisor consumes these files after a completed commit. Each
+        // file is synced before the version or its success reply is published.
+        let mut create = |name: String| -> io::Result<File> {
+            let path = self.path.join(name);
+            let file = private(&path)?;
+            created.push(path);
+            Ok(file)
+        };
+        let mut graph_file = create(format!("graph-{v}.aq"))?;
+        graph_file.write_all(graph)?;
+        graph_file.sync_all()?;
+        let mut scene_file = create(format!("scene-{v}.postcard"))?;
+        let bytes = fresco_protocol::encode(scene).map_err(|_| err("scene encode"))?;
+        scene_file.write_all(&bytes)?;
+        scene_file.sync_all()?;
+        let mut frame = create(format!("frame-{v}.rgba32f-le"))?;
+        let mut buf = io::BufWriter::new(&mut frame);
+        for channel in px.iter().flatten() {
+            buf.write_all(&channel.to_le_bytes())?;
+        }
+        buf.flush()?;
+        drop(buf);
+        frame.sync_all()
+    }
+}
+
+fn send_reply(
+    writer: &mut impl Write,
+    evidence: &mut Evidence,
+    op: u16,
+    flags: u16,
+    data: &[u8],
+    version: u64,
+) -> io::Result<()> {
+    let h = Header::new(
+        CLASS_DISPLAY,
+        op,
+        flags,
+        u32::try_from(data.len()).map_err(|_| err("reply size"))?,
+    );
+    envelope::write_message(writer, h, data)?;
+    writer.flush()?;
+    evidence.record(false, h, data, version, 0)
+}
+
+/// Publish the durable frame and advance the scene before touching the app
+/// socket. A failed acknowledgement ends this session: it cannot revoke an
+/// already committed version, even if some success bytes reached the peer.
+fn commit_and_ack(
+    scene: &mut Session,
+    expected: u64,
+    evidence: &mut Evidence,
+    replies: &mut impl Write,
+) -> io::Result<Result<(), &'static str>> {
+    let result = scene.commit(expected, |v, s, graph, px| {
+        let mut created = Vec::new();
+        if let Err(e) = evidence.frame(v, s, graph, px, &mut created) {
+            for path in created {
+                fs::remove_file(path)?;
+            }
+            return Err(e);
+        }
+        Ok(())
+    });
+    let version = match result {
+        Ok(v) => v,
+        Err("output") => return Err(err("frame publication failed")),
+        Err(reason) => return Ok(Err(reason)),
+    };
+    let mut payload = version.to_le_bytes().to_vec();
+    payload.extend(version.to_le_bytes());
+    send_reply(
+        replies,
+        evidence,
+        control::OP_SCENE_FRAME_END,
+        flag::IS_RESPONSE,
+        &payload,
+        version,
+    )?;
+    Ok(Ok(()))
+}
+
+fn serve(
+    app: impl Read,
+    replies: impl Write,
+    config: Config,
+    mut evidence: Evidence,
+) -> io::Result<()> {
+    let mut app = Capture::new(app, evidence.requests.try_clone()?);
+    let mut replies = Capture::new(replies, evidence.replies.try_clone()?);
+    let mut scene = Session::new(config.limit).map_err(err)?;
+    let mut negotiated = false;
+    let mut buf = [0; MAX_RECORD];
+    // Bounded diagnostic captures. At most 64 completed output pairs.
+    for _ in 0..4096 {
+        let before = app.transferred;
+        let (h, p) = match envelope::read_message(&mut app, &mut buf) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && app.transferred == before => {
+                return Ok(())
+            }
+            Err(e) => return Err(e),
+        };
+        let set = if h.op == control::OP_SCENE_NODE_SET {
+            fresco_3d::decode_set(p).ok()
+        } else {
+            None
+        };
+        let mesh_bytes = set
+            .as_ref()
+            .filter(|s| s.op_id == scene_ops::ATRIUM_CORE_MESH)
+            .map_or(0, |s| s.params.len());
+        evidence.record(true, h, p, scene.version, mesh_bytes)?;
+        let oneway = matches!(
+            h.op,
+            control::OP_SCENE_NODE_SET | control::OP_SCENE_NODE_CLEAR
+        );
+        let expected_flags = if oneway { 0 } else { flag::RESPONSE_EXPECTED };
+        let reply: Result<Vec<u8>, &str> = if h.opcode_class != CLASS_DISPLAY
+            || h.flags != expected_flags
+        {
+            scene.invalidate();
+            Err("invalid")
+        } else if h.op == HELLO && p.is_empty() && !negotiated {
+            negotiated = true;
+            let mut payload = config.token.to_vec();
+            payload.extend(config.generation.to_le_bytes());
+            Ok(payload)
+        } else if !negotiated {
+            Err("unsupported")
+        } else {
+            match h.op {
+                control::OP_SCENE_NODE_SET => {
+                    match set {
+                        Some(s) => {
+                            let _ = scene.set(&s);
+                        }
+                        None => scene.invalidate(),
+                    }
+                    continue;
+                }
+                control::OP_SCENE_NODE_CLEAR => {
+                    match fresco_3d::decode_exact::<SceneNodeClearPayload>(p) {
+                        Ok(c) => {
+                            let _ = scene.clear(c.node_id);
+                        }
+                        Err(_) => scene.invalidate(),
+                    }
+                    continue;
+                }
+                control::OP_SCENE_FRAME_END => {
+                    // Check the capability and generation before looking up a version.
+                    let cap = config.token;
+                    let generation = config.generation.to_le_bytes();
+                    if p.len() != 32
+                        || p.get(..16) != Some(cap.as_slice())
+                        || p.get(16..24) != Some(generation.as_slice())
+                    {
+                        scene.rollback();
+                        Err("unavailable")
+                    } else if scene.version >= 64 {
+                        scene.rollback();
+                        Err("capacity")
+                    } else {
+                        let expected = u64::from_le_bytes(
+                            p.get(24..)
+                                .and_then(|b| b.try_into().ok())
+                                .ok_or(err("bad commit"))?,
+                        );
+                        match commit_and_ack(&mut scene, expected, &mut evidence, &mut replies)? {
+                            Ok(()) => continue,
+                            Err(e) => Err(e),
+                        }
+                    }
+                }
+                QUIT if p.is_empty() => Ok(Vec::new()),
+                _ => {
+                    scene.invalidate();
+                    Err("unsupported")
+                }
+            }
+        };
+        let (flags, data) = match reply {
+            Ok(data) => (flag::IS_RESPONSE, data),
+            Err(e) => (flag::IS_RESPONSE | flag::IS_ERROR, e.as_bytes().to_vec()),
+        };
+        send_reply(
+            &mut replies,
+            &mut evidence,
+            h.op,
+            flags,
+            &data,
+            scene.version,
+        )?;
+        if h.op == QUIT && flags == flag::IS_RESPONSE {
+            return Ok(());
+        }
+    }
+    Err(err("diagnostic record budget exhausted"))
+}
+fn main() -> io::Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        let mut broker = File::from(io::stdout().as_fd().try_clone_to_owned()?);
+        let mut bootstrap = String::new();
+        BufReader::new((&broker).take(129)).read_line(&mut bootstrap)?;
+        if !bootstrap.ends_with('\n') || bootstrap.len() > 128 {
+            return Err(err("bad bootstrap length"));
+        }
+        let fields: Vec<_> = bootstrap.split_ascii_whitespace().collect();
+        let ["START", token, generation, limit] = fields.as_slice() else {
+            return Err(err("bad bootstrap"));
+        };
+        let config = configuration(
+            PathBuf::from("/tmp/fresco3d-evidence"),
+            token,
+            generation,
+            limit,
+        )?;
+        Session::new(config.limit).map_err(err)?;
+        fs::DirBuilder::new().mode(0o700).create(&config.path)?;
+        let evidence = Evidence::open(config.path.clone())?;
+        let output = File::from(io::stdin().as_fd().try_clone_to_owned()?);
+        broker.write_all(b"READY\n")?;
+        serve(
+            File::from(io::stdin().as_fd().try_clone_to_owned()?),
+            output,
+            config,
+            evidence,
+        )
+    } else {
+        let mut opts = std::collections::HashMap::new();
+        let mut pairs = args.chunks_exact(2);
+        for pair in &mut pairs {
+            if !matches!(
+                pair[0].as_str(),
+                "--output-dir" | "--token" | "--generation" | "--scene-limit"
+            ) || opts.insert(pair[0].as_str(), pair[1].as_str()).is_some()
+            {
+                return Err(err("invalid argument"));
+            }
+        }
+        if !pairs.remainder().is_empty() {
+            return Err(err("missing argument value"));
+        }
+        let opt = |k: &str| opts.get(k).copied().ok_or(err("missing argument"));
+        let config = configuration(
+            PathBuf::from(opt("--output-dir")?),
+            opt("--token")?,
+            opt("--generation")?,
+            opts.get("--scene-limit").copied().unwrap_or("65536"),
+        )?;
+        let evidence = Evidence::open(config.path.clone())?;
+        serve(
+            File::from(io::stdin().as_fd().try_clone_to_owned()?),
+            File::from(io::stdout().as_fd().try_clone_to_owned()?),
+            config,
+            evidence,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // Every test owns a newly created directory; concurrent test processes
+    // must never open or remove another run's evidence.
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            loop {
+                let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let path = std::env::temp_dir()
+                    .join(format!("fresco-3d-test-{}-{id}", std::process::id()));
+                match fs::DirBuilder::new().mode(0o700).create(&path) {
+                    Ok(()) => return Self(path),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create private evidence: {e}"),
+                }
+            }
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    fn candidate() -> Session {
+        use fresco_3d::{
+            PhysicalCameraParams, PhysicalEnvironmentParams, PhysicalSurfaceParams, CAMERA,
+            ENVIRONMENT, SURFACE,
+        };
+        use fresco_protocol::{encode, mesh::MeshParams, SceneNodeSetPayload};
+        let mut scene = Session::new(4096).unwrap();
+        let mesh = MeshParams {
+            positions: vec![[2., 0., 0.], [3., 0., 0.], [2., 1., 0.]],
+            triangles: vec![[0, 1, 2]],
+        };
+        let surface = PhysicalSurfaceParams {
+            mesh: 1,
+            reflectance: [1.; 3],
+        };
+        let light = PhysicalEnvironmentParams { radiance: [0.5; 3] };
+        let camera = PhysicalCameraParams {
+            origin: [0., 0., 1.],
+            lower_left: [0., 0., 0.],
+            horizontal: [1., 0., 0.],
+            vertical: [0., 1., 0.],
+        };
+        for (id, kind, params) in [
+            (1, scene_ops::ATRIUM_CORE_MESH, encode(&mesh)),
+            (2, SURFACE, encode(&surface)),
+            (3, ENVIRONMENT, encode(&light)),
+            (4, CAMERA, encode(&camera)),
+        ] {
+            scene
+                .set(&SceneNodeSetPayload {
+                    node_id: id,
+                    op_id: kind,
+                    params: params.unwrap(),
+                })
+                .unwrap();
+        }
+        scene
+    }
+
+    #[test]
+    fn failed_ack_cannot_revoke_a_committed_frame() {
+        let ack: Vec<u8> = Header::new(
+            CLASS_DISPLAY,
+            control::OP_SCENE_FRAME_END,
+            flag::IS_RESPONSE,
+            16,
+        )
+        .encode()
+        .into_iter()
+        .chain(1u64.to_le_bytes())
+        .chain(1u64.to_le_bytes())
+        .collect();
+        // Physical socket breaks mid-payload, diagnostic capture fails after
+        // the socket accepted all bytes, or semantic ledger fails after both.
+        for (socket_budget, capture_budget, ledger_fails) in
+            [(13, 26, false), (26, 13, false), (26, 26, true)]
+        {
+            let dir = TestDir::new();
+            let mut evidence = Evidence::open(dir.0.clone()).unwrap();
+            if ledger_fails {
+                evidence.ledger = File::open(dir.0.join("receiver.tsv")).unwrap();
+            }
+            let mut scene = candidate();
+            // A sufficiently large sink accepts the entire ACK in two writes. The
+            // capture fault then happens after the socket accepted the payload.
+            let mut socket = vec![0u8; socket_budget];
+            let mut stored = vec![0u8; capture_budget];
+            let mut writer = Capture::new(
+                io::Cursor::new(socket.as_mut_slice()),
+                io::Cursor::new(stored.as_mut_slice()),
+            );
+            assert!(commit_and_ack(&mut scene, 0, &mut evidence, &mut writer).is_err());
+            let transferred = writer.transferred as usize;
+            let captured = writer.raw.position() as usize;
+            assert_eq!(&socket[..transferred], &ack[..socket_budget]);
+            assert_eq!(
+                &stored[..captured],
+                &ack[..socket_budget.min(capture_budget)]
+            );
+            assert_eq!(scene.version, 1);
+            assert!(scene.used() > 0);
+            let px = fs::read(dir.0.join("frame-1.rgba32f-le")).unwrap();
+            assert_eq!(px.len(), fresco_3d::WIDTH * fresco_3d::HEIGHT * 16);
+            assert_eq!(&px[..4], &0.5f32.to_le_bytes());
+            assert!(
+                fresco_3d::decode_snapshot(&fs::read(dir.0.join("scene-1.postcard")).unwrap())
+                    .is_ok()
+            );
+            assert!(!fs::read(dir.0.join("graph-1.aq")).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn failed_read_keeps_header_and_partial_payload_in_capture() {
+        let mut wire = Header::new(
+            CLASS_DISPLAY,
+            control::OP_SCENE_FRAME_END,
+            flag::RESPONSE_EXPECTED,
+            32,
+        )
+        .encode()
+        .to_vec();
+        wire.extend_from_slice(&[9; 7]);
+        let mut reader = Capture::new(std::io::Cursor::new(&wire), Vec::new());
+        let mut data = [0; MAX_RECORD];
+        assert_eq!(
+            envelope::read_message(&mut reader, &mut data)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(reader.raw, wire);
+        assert_eq!(reader.transferred, 17);
+    }
+}
