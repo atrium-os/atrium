@@ -651,12 +651,12 @@ versus what we depend on others for.
   port). **Engine vendors write these.** Epic's UE, the Godot
   Foundation, etc. own their rendering algorithms (Lumen GI,
   Nanite, Godot's GI, etc.) — those are decades of investment we
-  cannot replicate. They port their existing HLSL/GLSL/MSL to
-  SPIR-V via tools they already use (`dxc`, `glslang`, `slangc`),
-  package with our manifest format, distribute. App code targeting
-  those engines runs on Atrium without modification of the engine's
-  app-facing API; the engine's RENDERER ports once, the engine's
-  app-facing surface unchanged.
+  cannot replicate. A port has two parts. An engine-side adapter emits
+  retained scene edits. Features that need the engine's rendering algorithms
+  also require compatible cooked assets, persistent resources and pass
+  scheduling in addition to shader modules. The [Godot and Unreal feasibility
+  study](fresco-3d-engine-extensions.md) traces both integration points and
+  sizes the first working scenes and reusable rigid-scene support.
 
 - **Vendor / research bundles**. **GPU vendors or research groups
   write these.** Hardware-optimized variants (NVIDIA-supplied RTX
