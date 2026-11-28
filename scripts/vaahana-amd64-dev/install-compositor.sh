@@ -35,4 +35,4 @@ install -S -m 0644 40-atrium-frescod.toml /etc/atrium/services.d/
 sysrc -q atrium_frescod_enable=NO
 install -S -m 0755 atrium-dev-desktop /usr/local/etc/rc.d/atrium-dev-desktop
 install -S -m 0755 atrium-dev-check /usr/local/sbin/atrium-dev-check
-install -S -m 0755 desktop.sh /usr/local/libexec/atrium/desktop.sh
+sh ./install-session-bar.sh

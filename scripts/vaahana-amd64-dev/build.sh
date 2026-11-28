@@ -18,7 +18,7 @@ export RUSTFLAGS="-C link-arg=--sysroot=$S -C link-arg=-L$S/lib -C link-arg=-L$S
 TRIPLE=x86_64-unknown-freebsd16.0 OUT="$D/lib/libtessera_core.a" TESSERA_CROSS_SYSROOT="$S" CC_BIN="$LLVM/clang" AR_BIN="$LLVM/llvm-ar" sh "$W/scripts/cross-build-core.sh"
 for crate in portcullis limen frescod forum-wm forum-bar forum-dock atrium-paint atrium-sheets atrium-write officina-convert fenestrad fenestra-session; do
     case "$crate" in
-        portcullis) bins='atrium-jaild atrium-volumes atrium-portcullisd-bootstrap portcullisd portcullis opifex';;
+        portcullis) bins='atrium-jaild atrium-volumes atrium-portcullisd-bootstrap portcullisd portcullis opifex sesstest';;
         limen) bins=limend;;
         frescod) bins='frescod fresco-renderer';;
         fenestrad) bins='fenestrad fenestra-shell';;

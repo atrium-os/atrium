@@ -2,7 +2,7 @@
 set -u
 . /usr/local/libexec/atrium/gate.sh
 expected=15
-if [ -e /etc/atrium/vaahana-desktop-owner ]; then expected=16; fi
+if [ -e /etc/atrium/vaahana-desktop-owner ]; then expected=17; fi
 gate_begin vaahana-amd64-dev "$expected"
 check 'amd64 kernel ABI' amd64:1600031 "$(uname -m):$(uname -K)"
 check 'ATRIUM-VAAHANA kernel SHA-256' 72f1d6a529502841d80998dbfda96ad994a3a6e03feeb9efff2d497c73576f7d "$(sha256 -q /boot/kernel/kernel)"
@@ -32,6 +32,12 @@ while [ "$attempt" -lt 120 ]; do
     attempt=$((attempt+1))
 done
 if [ -e /etc/atrium/vaahana-desktop-owner ]; then
+    bar_jid=$(jls -j app-org-atrium-forum-bar jid)
+    if ps -ax -o jid= -o uid= -o ruid= -o ucomm= | awk -v j="$bar_jid" '
+        NR==FNR {if ($2=="atriumdev" && $3=="org.atrium.forum-bar" && $4=="session") marked[$1]=1; next}
+        $4=="forum-bar" {n++; if (j+0<1 || $1!=j || $2!=$3 || !marked[$2]) bad=1}
+        END {exit !(n==1 && !bad)}' /var/run/atrium/app-registry -
+    then ok 'Forum bar owns its session role'; else bad 'Forum bar session role'; fi
     compositor_jid=$(jls -j atrium-frescod jid)
     if ps -ax -o jid= -o uid= -o ruid= -o gid= -o rgid= -o ucomm= | awk -v j="$compositor_jid" '
         $6=="frescod" || $6=="atrium-frescod" {

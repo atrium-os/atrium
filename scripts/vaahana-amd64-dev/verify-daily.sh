@@ -50,12 +50,44 @@ else:
 PYDOC
 read -r document page_x page_y <"$evidence/document"
 ok "visible Write document window $document"
+read_page() {
+    arm=$1
+    python3 - "$evidence/$arm" "$document" "$evidence/$arm-page.png" <<'PYPAGE'
+from pathlib import Path
+from PIL import Image
+import sys
+folder = Path(sys.argv[1])
+with Image.open(folder / "desktop.png") as image:
+    for line in (folder / "viewer.txt").read_text().splitlines():
+        fields = line.split()
+        if fields[:2] == ["placed", sys.argv[2]]:
+            x, y, w, h = map(int, fields[2:6])
+            area = image.crop((max(0, x), max(0, y+52), min(image.width, x+w), min(image.height, y+h-26)))
+            area.resize((area.width*3, area.height*3)).convert("L").save(sys.argv[3])
+            break
+    else:
+        sys.exit("Write document missing from the composition")
+PYPAGE
+    tesseract "$evidence/$arm-page.png" "$evidence/$arm-text" --psm 11 >/dev/null 2>&1
+}
+read_page before
+# An insertion caret can hide the first letter in OCR. Choose a pair whose
+# two individual words are both absent on the existing page.
+first=
+for pair in 'amber maple' 'silver birch' 'green cedar' 'red willow' 'blue spruce' 'gold oak'; do
+    first=${pair% *}
+    last=${pair#* }
+    if ! grep -Eiq "$first|$last" "$evidence/before-text.txt"; then break; fi
+    first=
+done
+if [ -z "$first" ]; then echo 'Use a fresh Write page for this edit check' >&2; exit 1; fi
+printf '%s %s\n' "$first" "$last" >"$evidence/edit-phrase"
 # Send ordinary HID input, with one word on each side of the reconnect.
-python3 - "$evidence/input" "$page_x" "$page_y" <<'PYINPUT'
+python3 - "$evidence/input" "$page_x" "$page_y" "$first" "$last" <<'PYINPUT'
 from pathlib import Path
 import sys
 events = [f"8 MOVE {int(sys.argv[2])} {int(sys.argv[3])}", "8.2 BTN 1 1", "8.4 BTN 1 0"]
-for start, word in [(10, "amber "), (31, "maple")]:
+for start, word in [(10, sys.argv[4] + " "), (31, sys.argv[5])]:
     for i, char in enumerate(word):
         usage = 44 if char == ' ' else 4 + ord(char) - ord('a')
         at = start + i * 0.3
@@ -77,28 +109,10 @@ if [ -s "$evidence/before-document" ] && [ -s "$evidence/after-document" ] && ! 
 else bad 'document frame did not change'; fi
 awk '$1=="connections" && $2>=2 {ok=1} END {exit !ok}' "$evidence/after/viewer.txt" && test -s "$evidence/after/desktop.png" && ok 'viewer saved the desktop after reconnect' || bad 'reconnected frame missing'
 # OCR the page body from the received composition, excluding toolbar and status.
-for arm in before after; do
-    python3 - "$evidence/$arm" "$document" "$evidence/$arm-page.png" <<'PYPAGE'
-from pathlib import Path
-from PIL import Image
-import sys
-folder = Path(sys.argv[1])
-with Image.open(folder / "desktop.png") as image:
-    for line in (folder / "viewer.txt").read_text().splitlines():
-        fields = line.split()
-        if fields[:2] == ["placed", sys.argv[2]]:
-            x, y, w, h = map(int, fields[2:6])
-            area = image.crop((max(0, x), max(0, y+52), min(image.width, x+w), min(image.height, y+h-26)))
-            area.resize((area.width*3, area.height*3)).convert("L").save(sys.argv[3])
-            break
-    else:
-        sys.exit("Write document missing from the composition")
-PYPAGE
-    tesseract "$evidence/$arm-page.png" "$evidence/$arm-text" --psm 11 >/dev/null 2>&1
-done
-phrase='amber[[:space:]]+maple'
+read_page after
+phrase="${first}[[:space:]]+${last}"
 if ! tr '\n' ' ' <"$evidence/before-text.txt" | grep -Eiq "$phrase" &&
     tr '\n' ' ' <"$evidence/after-text.txt" | grep -Eiq "$phrase"; then
-    ok 'amber maple appeared in the document across reconnect'
+    ok "$first $last appeared in the document across reconnect"
 else bad 'inspect the two page images and recognized text'; fi
 gate_end

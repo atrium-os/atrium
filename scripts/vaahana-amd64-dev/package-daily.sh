@@ -13,6 +13,7 @@ P=$D/$folder
 mkdir "$P"
 cat "$W/frescod/etc/services.d/40-atrium-frescod.toml" "$here/headless-profile.toml" > "$P/40-atrium-frescod.toml"
 cp "$here/install-compositor.sh" "$here/desktop.sh" "$here/frescod-policy.awk" "$here/atrium-dev-check" "$here/atrium-dev-desktop" "$P/"
+sh "$here/stage-session-bar.sh" "$W" "$B" "$P"
 git -C "$W" rev-parse HEAD >"$P/ATRIUM-REVISION"
 if [ "$folder" = atrium-daily ]; then
     mkdir -p "$P/scripts" "$P/fenestrad/etc/rc.d" "$P/bin"
@@ -26,7 +27,8 @@ if [ "$folder" = atrium-daily ]; then
     cp "$W/scripts/fenestra-service.sh" "$P/scripts/"
     cp "$W/fenestrad/etc/rc.d/atrium_fenestrad" "$P/fenestrad/etc/rc.d/"
     git -C "$W" diff HEAD -- atrium-paint/Cargo.lock atrium-sheets/Cargo.lock officina-convert/Cargo.lock fenestrad/Cargo.lock fenestra-session/Cargo.lock >"$P/lockfile.patch"
-    (cd "$P" && find bin -type f | sort | xargs shasum -a 256) >"$P/SHA256-BINARIES"
 fi
+(cd "$P" && shasum -a 256 sesstest) >"$P/SHA256-BINARIES"
+if [ -d "$P/bin" ]; then (cd "$P" && shasum -a 256 bin/*) >>"$P/SHA256-BINARIES"; fi
 COPYFILE_DISABLE=1 tar --format ustar --no-xattrs --no-acls --no-fflags --no-mac-metadata -C "$D" -czf "$D/$archive" "$folder"
 shasum -a 256 "$D/$archive"

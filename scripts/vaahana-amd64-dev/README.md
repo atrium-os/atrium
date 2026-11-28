@@ -31,7 +31,7 @@ tar --no-xattrs -xzf atrium-amd64-dev.tar.gz
 sh atrium-amd64/install.sh
 ```
 
-Cleanly reboot the same clone. From the root shell on ttyu0, run `/usr/local/sbin/atrium-dev-check`. Its fifteen checks cover the booted kernel and storage, serial console, service sockets, five processes inside jails, and a rendered frame that changed from the compositor-only baseline. The daily upgrade adds a sixteenth check for one compositor in the named service jail with real and effective UID and GID 65010. Boot evidence is under `/var/log/atrium`, `/var/log/portcullisd.log` and `/var/run/atrium/dev-desktop`.
+Cleanly reboot the same clone. From the root shell on ttyu0, run `/usr/local/sbin/atrium-dev-check`. Its fifteen checks cover the booted kernel and storage, serial console, service sockets, five processes inside jails, and a rendered frame that changed from the compositor-only baseline. The daily upgrade adds two checks. One locates the compositor in its service jail and verifies its real and effective UID and GID are 65010. The other locates the running Forum bar in its named jail and verifies its UID has the session role for atriumdev in the broker’s registry. Boot evidence is under `/var/log/atrium`, `/var/log/portcullisd.log` and `/var/run/atrium/dev-desktop`.
 
 The supplemental install provisions the persistent single-user seat `atriumdev`, allowed to mint Fenestra sessions for this development desktop, and enables public-key-only SSH for that account. The private signing key is generated on the clone and removed when commissioning exits. From the serial root shell:
 
@@ -45,7 +45,7 @@ sh atrium-write/install-write.sh
 
 Record the SSH host-key fingerprint printed on serial. Cleanly reboot the same persistent clone with both `--hostfwd 24222:22` and `--hostfwd 24300:24300` on the VMM command. Port numbers on Hostkey must be reserved by its operator. The VMM binds both forwards to Hostkey loopback. Guest rc starts jaild, its service supervisor, Portcullis, Fresco, the three Forum components and Fenestra. Fenestra creates the separate session jail upon SSH mint.
 
-A pilot clone already commissioned with Daily 2 can upgrade its compositor independently. On the Mac, add `--compositor-only` as the fourth argument to `package-daily.sh`. Copy and verify `atrium-amd64-compositor.tar.gz` as above. In the guest, extract it under `/root`, run `sh /root/atrium-compositor/install-compositor.sh`, cleanly reboot and run `/usr/local/sbin/atrium-dev-check` on ttyu0. The compositor runs in the login-class service jail with a private tmpfs bounded by jaild’s mount policy for the 800×600 frame. App grants and SSH keys carry over from Daily 2.
+A pilot clone already commissioned with Daily 2 can upgrade its compositor independently. On the Mac, add `--compositor-only` as the fourth argument to `package-daily.sh`. Copy and verify `atrium-amd64-compositor.tar.gz` as above. In the guest, extract it under `/root`, run `sh /root/atrium-compositor/install-compositor.sh`, cleanly reboot and run `/usr/local/sbin/atrium-dev-check` on ttyu0. The compositor runs in its service jail with a private tmpfs for the 800×600 frame. On this fixed development seat, rc runs a short-lived client under the reserved _ostiarius UID outside a service jail. The Ostiarius login service is disabled for autostart. The client asks Portcullis to launch the declared Forum bar for atriumdev. Before starting the dock, rc matches the returned PID to the kernel jail and the UID to the broker’s session registration. App grants and SSH keys carry over from Daily 2.
 
 ## Reconnect, launch and edit
 
@@ -78,7 +78,7 @@ fenestra-view/target/release/fenestra-view --transport tcp --connect 127.0.0.1:2
     --ssh 'ssh -T atrium-hostkey-dev env PATH=/usr/local/bin:/usr/bin:/bin'
 ```
 
-Write opens an untitled document. Click in its page and type. The acceptance script launches Write through Portcullis, identifies its document window by the PDF toolbar button, types “amber”, reconnects and types “maple”. It checks the changed window and reads the newly visible phrase from the desktop PNG using Pillow and Tesseract. Run it on a private test seat with a fresh document. The SSH and viewer examples above also work for manual editing.
+Write opens an untitled document. Click in its page and type. The acceptance script launches Write through Portcullis, identifies its document window by the PDF toolbar button, types one word before reconnect and a second word afterwards. It uses “amber maple” on a fresh page and selects two unused words if the page already contains text from an earlier run. It checks the changed window and reads the newly visible phrase from the desktop PNG using Pillow and Tesseract. Run it on a private test seat with a fresh document. The SSH and viewer examples above also work for manual editing.
 
 Paint and Sheets remain available as `org.atrium.paint` and `org.atrium.sheets`. Sheets opens its launcher. Its New button requires a trusted OPEN gesture, and the current Fenestra implementation delivers remote clicks with an empty activation token.
 
@@ -89,6 +89,12 @@ sh scripts/vaahana-amd64-dev/verify-daily.sh atrium-hostkey-dev "$evidence" \
 python3 scripts/vaahana-amd64-dev/verify-menubar.py "$evidence"
 ```
 
-The menubar check reads the “atrium” and “atelier” labels in Forum’s reserved strip in both captures. It also checks for visible marks across the left, center and right of the strip. It saves the two crops and OCR transcripts alongside the original images.
+The menubar check reads the “atrium” and “atelier” labels in Forum’s reserved strip in both captures. It checks the visible HH:MM clock and counts horizontal ink edges over the brand, workspace and controls. It saves the two crops and OCR transcripts alongside the original images. With Write still foreground, use the Network button’s center x coordinate from the 800×600 capture to check its popup. The verified layout places its center at x=510. This check opens the menu in two sessions, including after a transport reconnect. It verifies the menu belongs to the 800×38 bar and that its label is readable in each composed desktop.
+
+```sh
+network_x=510
+sh scripts/vaahana-amd64-dev/verify-menu.sh atrium-hostkey-dev "$evidence-menu" \
+    "$PWD/fenestra-view/target/release/fenestra-view" "$network_x"
+```
 
 The Vaahana operator can power off the guest cleanly over the serial root shell between reservations. Retain the private clone for day-to-day work and use a fresh copy of the immutable stock base to repeat commissioning.
