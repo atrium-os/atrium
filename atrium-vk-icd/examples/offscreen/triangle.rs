@@ -54,6 +54,23 @@ pub fn draw(shading: Shading) -> std::process::ExitCode {
     let pd = pds[0];
     println!("vkEnumeratePhysicalDevices        -> OK, picked device[0]");
 
+    // SAFETY: pd was enumerated from this live instance and is used with that instance.
+    let (props, extensions) = unsafe {
+        (instance.get_physical_device_properties(pd),
+         instance.enumerate_device_extension_properties(pd).expect("device extensions"))
+    };
+    let name = props.device_name_as_c_str().expect("terminated device name");
+    println!("Vulkan device {:?}, API {}.{}.{}", name,
+        vk::api_version_major(props.api_version), vk::api_version_minor(props.api_version),
+        vk::api_version_patch(props.api_version));
+    println!("Vulkan limits maxImageDimension2D={} maxComputeWorkGroupCount={:?} maxComputeWorkGroupSize={:?}",
+        props.limits.max_image_dimension2_d, props.limits.max_compute_work_group_count,
+        props.limits.max_compute_work_group_size);
+    for ext in &extensions {
+        let name = ext.extension_name_as_c_str().expect("terminated extension name");
+        println!("Vulkan device extension {:?} revision={}", name, ext.spec_version);
+    }
+
     let qp = vk::DeviceQueueCreateInfo::default()
         .queue_family_index(0)
         .queue_priorities(&[1.0]);

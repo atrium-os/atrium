@@ -22,3 +22,15 @@ Phases 3G and 3C can proceed in parallel once their phase 2 dependencies pass. A
 Record source revision, compiler and SDK, installed artifact hashes, workload inputs and the exact expected output. A physical pass requires the native worker receipt, a completed hardware fence, and exported application output from the same run. For pixel cases, compare all channels, including alpha, across the entire attachment. Keep failed captures beside passing ones. Schedule hardware through the common flock, restore both PCI functions and verify the host before closing the run.
 
 Update the active phase and the next acceptance case in [HANDOFF.md](../HANDOFF.md). The baseline gates remain regression cases as later workloads land.
+
+### Phase 1 capability audit
+
+The offscreen triangle now records the device identity, API version, image and compute limits and device extensions returned by the Khronos loader before device creation. The first software capture on the Mac reported `software:2` and API 1.3.0 and still matched the complete reference frame. The ICD currently supplies the same values below across backends. This table pairs the observed software query with the corresponding native implementation. A live native query must identify its own backend before it is accepted as hardware evidence.
+
+| Query | Software loader result | Native implementation at `eea6f2532` |
+|---|---|---|
+| Maximum 2D image dimension | 16,384 | The F6 offscreen target creation path accepts at most 64×64. |
+| Maximum dispatch group count | 65,535 in each dimension | The checked executor accepts a single 1×1×1 workgroup. |
+| Device extensions | `VK_KHR_swapchain` revision 70 and `VK_KHR_push_descriptor` revision 2 | The RDNA4 backend has no presentation implementation. The ICD push-descriptor entry points are stubs. |
+
+The first correction should reconcile extension and surface queries with the negotiated presentation capability, then check device creation for explicitly requested unsupported extensions. Track the numeric Vulkan core limits separately. Lowering a reported value below a mandatory minimum cannot establish conformance.
