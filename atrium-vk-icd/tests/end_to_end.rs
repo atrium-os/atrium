@@ -560,6 +560,8 @@ fn submit_flushes_recorded_frame_to_aqueduct_backend() {
     unsafe { vkEndCommandBuffer(cb); }
 
     // Build a VkSubmitInfo (size 72) referencing the cmdbuf.
+    let recorded = atrium_vk_icd::cmdbuf_recorded_bytes(cb);
+    assert!(!recorded.is_empty());
     let pre_count = sw_backend.submission_count();
     let mut submit_info = [0u8; 72];
     submit_info[0..4].copy_from_slice(&4u32.to_le_bytes()); // sType
@@ -580,11 +582,8 @@ fn submit_flushes_recorded_frame_to_aqueduct_backend() {
     assert!(post_count > pre_count,
         "backend should have observed the submit (pre={pre_count} post={post_count})");
 
-    // After submit, the cmdbuf's recording buffer should be empty
-    // (we swapped it out in vkQueueSubmit's drain).
-    let leftover = atrium_vk_icd::cmdbuf_recorded_bytes(cb);
-    assert_eq!(leftover.len(), 0,
-        "cmdbuf frame must be reset after submit, got {} bytes", leftover.len());
+    // An executable command buffer can be submitted again without recording.
+    assert_eq!(atrium_vk_icd::cmdbuf_recorded_bytes(cb), recorded);
 
     unsafe { vkDestroyCommandPool(device, pool, std::ptr::null()); }
     unsafe { vkDestroyDevice(device, std::ptr::null()); }

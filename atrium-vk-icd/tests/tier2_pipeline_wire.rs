@@ -284,14 +284,21 @@ fn vk_unmap_memory_syncs_buffer_writes_to_daemon() {
                          std::ptr::null(), &mut mem);
     }
     assert!(mem != 0);
-    unsafe { vkBindBufferMemory(device, buf, mem, 0); }
+    let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: this live allocation contains byte 12 and the binding fits it.
+    unsafe {
+        assert_eq!(vkMapMemory(device, mem, 12, 1, 0, &mut p), 0);
+        p.cast::<u8>().write(0x37);
+        vkUnmapMemory(device, mem);
+        assert_eq!(vkBindBufferMemory(device, buf, mem, 0), 0);
+    }
 
     // Map, write a recognisable pattern, unmap. The ICD must
     // forward the pattern through OP_GPU_BUFFER_WRITE.
-    let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
     unsafe { vkMapMemory(device, mem, 0, u64::MAX, 0, &mut p); }
     assert!(!p.is_null());
     let slice = unsafe { std::slice::from_raw_parts_mut(p as *mut u8, 64) };
+    assert_eq!(slice[12], 0x37, "late bind lost bytes written before binding");
     for (i, b) in slice.iter_mut().enumerate() {
         *b = (i as u8).wrapping_mul(7).wrapping_add(13);
     }
@@ -308,6 +315,39 @@ fn vk_unmap_memory_syncs_buffer_writes_to_daemon() {
     for (i, &b) in bytes.iter().enumerate() {
         assert_eq!(b, (i as u8).wrapping_mul(7).wrapping_add(13),
             "byte {i} not synced: got {b}");
+    }
+
+    // Simulate a device write after unmap. Submitting with no new host
+    // writes must preserve it. A synchronous map orders the wire messages.
+    let id = bufs[0].0;
+    let mut queue = std::ptr::null_mut();
+    let submit = ash::vk::SubmitInfo::default();
+    // SAFETY: the device, buffer and allocation are live; the submit has
+    // zero command buffers and the single-byte maps lie inside the buffer.
+    unsafe {
+        atrium_vk_icd::vkGetDeviceQueue(device, 0, 0, &mut queue);
+        assert!(!queue.is_null());
+        let submit_once = || atrium_vk_icd::vkQueueSubmit(
+            queue, 1, (&raw const submit).cast(), std::ptr::null_mut());
+        tier2_backend.buffer_write_bytes(id, 9, &[0xaa]).unwrap();
+        assert_eq!(submit_once(), 0);
+        assert_eq!(vkMapMemory(device, mem, 9, 1, 0, &mut p), 0);
+        assert_eq!(p.cast::<u8>().read(), 0xaa, "submit overwrote device-owned bytes");
+
+        // Only this mapped byte can change on the host between submits.
+        tier2_backend.buffer_write_bytes(id, 8, &[0xbb]).unwrap();
+        p.cast::<u8>().write(0x5a);
+        assert_eq!(submit_once(), 0);
+        let range = ash::vk::MappedMemoryRange::default()
+            .memory(<ash::vk::DeviceMemory as ash::vk::Handle>::from_raw(mem)).offset(9).size(1);
+        assert_eq!(atrium_vk_icd::vkInvalidateMappedMemoryRanges(
+            device, 1, (&raw const range).cast()), 0);
+        assert_eq!(tier2_backend.buffer_read_bytes(id, 8, 2).unwrap(), [0xbb, 0x5a]);
+        p.cast::<u8>().write(0xcc);
+        vkUnmapMemory(device, mem);
+        assert_eq!(vkMapMemory(device, mem, 8, 2, 0, &mut p), 0);
+        assert_eq!(std::slice::from_raw_parts(p.cast::<u8>(), 2), [0xbb, 0xcc]);
+        vkUnmapMemory(device, mem);
     }
 
     unsafe { vkDestroyInstance(instance, std::ptr::null()); }

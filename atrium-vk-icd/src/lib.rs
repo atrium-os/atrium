@@ -1136,12 +1136,21 @@ struct AtriumBuffer {
     buffer_id: Option<aqueduct_gpu::ids::ResourceId>,
 }
 
+#[derive(Clone)]
+enum HostMapping {
+    Fresh,
+    Mapped(std::ops::Range<u64>),
+    PendingUnmap(std::ops::Range<u64>),
+    Unmapped,
+}
+
 /// ICD-side state for a `VkDeviceMemory`.
 struct AtriumDeviceMemory {
     /// Host-allocated storage. Stable address used by vkMapMemory;
     /// also the source bytes for any daemon-side region (TODO:
     /// future IMPORT_REGION mapping makes this redundant).
     storage:   Box<[u8]>,
+    mapping:   HostMapping,
     /// Daemon-side region_id from OP_GPU_MEMORY_CREATE. None if
     /// the instance had no live client at allocation time.
     region_id: Option<aqueduct_gpu::ids::ResourceId>,
@@ -3668,7 +3677,7 @@ pub unsafe extern "C" fn vkAllocateMemory(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     if let Ok(mut m) = dev.memories.lock() {
-        m.insert(handle, AtriumDeviceMemory { storage, region_id });
+        m.insert(handle, AtriumDeviceMemory { storage, region_id, mapping: HostMapping::Fresh });
     } else {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -3718,23 +3727,21 @@ pub unsafe extern "C" fn vkMapMemory(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     let dev = &*(device as *const AtriumDevice);
-    let ptr = {
-        let m = match dev.memories.lock() {
-            Ok(m) => m,
-            Err(_) => return VK_ERROR_INITIALIZATION_FAILED,
-        };
-        let Some(mem) = m.get(&memory) else {
-            return VK_ERROR_INITIALIZATION_FAILED;
-        };
-        if (offset as usize) > mem.storage.len() {
-            return VK_ERROR_INITIALIZATION_FAILED;
-        }
-        // The Box's storage is stable as long as it lives in the
-        // HashMap (HashMap doesn't move its values). The pointer
-        // remains valid until vkFreeMemory removes the entry.
-        mem.storage.as_ptr().add(offset as usize) as *mut c_void
-    }; // drop the memories lock before the daemon round-trip below
     *pp_data = std::ptr::null_mut();
+    let (end, retry) = {
+        let Ok(mems) = dev.memories.lock() else { return VK_ERROR_INITIALIZATION_FAILED };
+        let Some(mem) = mems.get(&memory) else { return VK_ERROR_INITIALIZATION_FAILED };
+        let len = mem.storage.len() as u64;
+        let end = if size == u64::MAX { Some(len) } else { offset.checked_add(size) };
+        let Some(end) = end.filter(|&end| offset < end && end <= len) else {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        };
+        if matches!(mem.mapping, HostMapping::Mapped(_)) { return VK_ERROR_INITIALIZATION_FAILED; }
+        (end, matches!(mem.mapping, HostMapping::PendingUnmap(_)))
+    };
+    // A void unmap may have encountered a transport error. Preserve those
+    // bytes before the invalidate below can replace them with older data.
+    if retry && !flush_host_buffers_to_daemon(dev, Some(memory)) { return VK_ERROR_DEVICE_LOST; }
 
     // HOST_COHERENT coherence: pull the daemon's current bytes for
     // the mapped range so a plain map+read (no explicit
@@ -3751,7 +3758,11 @@ pub unsafe extern "C" fn vkMapMemory(
     let result = vkInvalidateMappedMemoryRanges(
         device, 1, range.as_ptr() as *const c_void);
     if checked_compute(dev.instance) && result != VK_SUCCESS { return result; }
-    *pp_data = ptr;
+    let Ok(mut mems) = dev.memories.lock() else { return VK_ERROR_INITIALIZATION_FAILED };
+    let Some(mem) = mems.get_mut(&memory) else { return VK_ERROR_INITIALIZATION_FAILED };
+    mem.mapping = HostMapping::Mapped(offset..end);
+    // SAFETY: the validated subrange lies in a live, fixed-address allocation.
+    *pp_data = unsafe { mem.storage.as_mut_ptr().add(offset as usize) }.cast();
     VK_SUCCESS
 }
 
@@ -3773,90 +3784,59 @@ pub unsafe extern "C" fn vkUnmapMemory(
     if device.is_null() || memory == 0 { return; }
     let dev = &*(device as *const AtriumDevice);
 
-    // Collect (buffer_id, offset_in_memory, size) for every
-    // bound buffer that has a daemon-side mirror. Hold the
-    // buffers lock only to take the snapshot; release before
-    // we lock the client (avoids any cross-lock surprises).
-    let bufs: Vec<(aqueduct_gpu::ids::ResourceId, u64, u64)> = match dev.buffers.lock() {
-        Ok(b) => b.values()
-            .filter_map(|buf| {
-                if buf.memory == Some(memory) {
-                    buf.buffer_id.map(|id| (id, buf.memory_offset, buf.size))
-                } else { None }
-            })
-            .collect(),
-        Err(_) => return,
-    };
-    if bufs.is_empty() { return; }
-
-    // Read the memory bytes into per-buffer copies.
-    let copies: Vec<(aqueduct_gpu::ids::ResourceId, Vec<u8>)> = match dev.memories.lock() {
-        Ok(m) => match m.get(&memory) {
-            Some(am) => bufs.iter().filter_map(|(id, off, size)| {
-                let start = *off as usize;
-                let end = start.checked_add(*size as usize)?;
-                if end > am.storage.len() { return None; }
-                Some((*id, am.storage[start..end].to_vec()))
-            }).collect(),
-            None => return,
-        },
-        Err(_) => return,
-    };
-
-    if dev.instance.is_null() { return; }
-    let inst = &*(dev.instance as *const AtriumInstance);
-    let Some(client) = inst.client.as_ref() else { return };
-    let Ok(mut c) = client.lock() else { return };
-    for (id, bytes) in copies {
-        let _ = c.write_buffer(id, 0, bytes);
+    {
+        let Ok(mut mems) = dev.memories.lock() else { return };
+        let Some(mem) = mems.get_mut(&memory) else { return };
+        let HostMapping::Mapped(range) = &mem.mapping else { return };
+        mem.mapping = HostMapping::PendingUnmap(range.clone());
     }
+    // The next submit or map retries a failed upload.
+    flush_host_buffers_to_daemon(dev, Some(memory));
 }
 
-/// Push EVERY host-backed buffer's current bytes to the daemon.
-///
-/// Persistently-mapped `HOST_COHERENT` memory (mapped once at
-/// allocation, written by the app every frame, never unmapped) never
-/// triggers the `vkUnmapMemory` / `vkFlushMappedMemoryRanges` upload
-/// path — and the spec doesn't require a flush for coherent memory.
-/// Without this, a compute stage that reads an app-written SSBO (the
-/// compositor's `op_rectangle` scene buffer) sees stale/zero bytes on
-/// the daemon side.  Flushing all bound buffers at submit time makes
-/// the host's pre-frame writes visible to the daemon before it
-/// executes the frame.  The frame's own ops (FillBuffer, compute
-/// write-back, CopyImgToBuf) then mutate the daemon copy afterwards,
-/// so pushing output/readback buffers here is harmless (their host
-/// bytes are overwritten device-side).
-///
-/// Bring-up shape: D5+ shared backing regions make guest writes
-/// visible without this explicit per-submit upload.
-unsafe fn flush_host_buffers_to_daemon(dev: &AtriumDevice) -> bool {
-    use aqueduct_gpu::ids::ResourceId;
-    let bufs: Vec<(ResourceId, u64, u64, u64)> = match dev.buffers.lock() {
-        Ok(b) => b.values().filter_map(|buf| {
-            match (buf.buffer_id, buf.memory) {
-                (Some(id), Some(mem)) => Some((id, mem, buf.memory_offset, buf.size)),
-                _ => None,
+/// A coherent map may receive host writes until unmap. Only the intersection
+/// with a bound buffer needs uploading. After the final upload, the daemon
+/// owns the current bytes until the host maps the memory again.
+unsafe fn flush_host_buffers_to_daemon(dev: &AtriumDevice, only_memory: Option<u64>) -> bool {
+    // Serialize the snapshot, writes and acknowledgement on this connection.
+    // Buffer and memory tables are released before any wire I/O.
+    let client = dev.instance.as_ref().and_then(|inst| inst.client.as_ref());
+    let mut client = match client.map(|mu| mu.lock()).transpose() {
+        Ok(client) => client,
+        Err(_) => return false,
+    };
+    let mut copies = Vec::new();
+    let mut closing = Vec::new();
+    {
+        let Ok(bufs) = dev.buffers.lock() else { return false };
+        let Ok(mems) = dev.memories.lock() else { return false };
+        for (&handle, mem) in mems.iter() {
+            if only_memory.is_some_and(|id| id != handle) { continue; }
+            if matches!(mem.mapping, HostMapping::PendingUnmap(_)) { closing.push(handle); }
+        }
+        for buf in bufs.values() {
+            let (Some(id), Some(handle)) = (buf.buffer_id, buf.memory) else { continue };
+            if only_memory.is_some_and(|id| id != handle) { continue; }
+            let Some(mem) = mems.get(&handle) else { continue };
+            let (HostMapping::Mapped(range) | HostMapping::PendingUnmap(range)) = &mem.mapping
+                else { continue };
+            let start = range.start.max(buf.memory_offset);
+            // Binding validates the entire buffer against its allocation.
+            let end = range.end.min(buf.memory_offset + buf.size);
+            if start < end {
+                copies.push((id, start - buf.memory_offset, mem.storage[start as usize..end as usize].to_vec()));
             }
-        }).collect(),
-        Err(_) => return false,
-    };
-    if bufs.is_empty() { return true; }
-    let copies: Vec<(ResourceId, Vec<u8>)> = match dev.memories.lock() {
-        Ok(m) => bufs.iter().filter_map(|(id, mem, off, size)| {
-            let am = m.get(mem)?;
-            let start = *off as usize;
-            let end = start.checked_add(*size as usize)?;
-            if end > am.storage.len() { return None; }
-            Some((*id, am.storage[start..end].to_vec()))
-        }).collect(),
-        Err(_) => return false,
-    };
-    if dev.instance.is_null() { return false; }
-    let inst = &*(dev.instance as *const AtriumInstance);
-    let Some(client) = inst.client.as_ref() else { return false };
-    let Ok(mut c) = client.lock() else { return false };
-    for (id, bytes) in copies {
-        if c.write_buffer(id, 0, bytes).is_err() { return false; }
+        }
+    }
+    for (id, offset, bytes) in copies {
+        let Some(c) = client.as_mut() else { return false };
+        if c.write_buffer(id, offset, bytes).is_err() { return false; }
+    }
+    if !closing.is_empty() {
+        let Ok(mut mems) = dev.memories.lock() else { return false };
+        for handle in closing {
+            if let Some(mem) = mems.get_mut(&handle) { mem.mapping = HostMapping::Unmapped; }
+        }
     }
     true
 }
@@ -3968,16 +3948,6 @@ pub unsafe extern "C" fn vkBindBufferMemory(
     }
     let dev = &*(device as *const AtriumDevice);
 
-    // Validate the binding ranges, capture region_id for the
-    // daemon-side create call below.
-    let (mem_size, region_id) = match dev.memories.lock() {
-        Ok(m) => match m.get(&memory) {
-            Some(am) => (am.storage.len() as u64, am.region_id),
-            None     => return VK_ERROR_INITIALIZATION_FAILED,
-        },
-        Err(_) => return VK_ERROR_INITIALIZATION_FAILED,
-    };
-
     let (size, usage) = {
         let buffers = match dev.buffers.lock() {
             Ok(b) => b,
@@ -3986,10 +3956,17 @@ pub unsafe extern "C" fn vkBindBufferMemory(
         let Some(buf) = buffers.get(&buffer) else {
             return VK_ERROR_INITIALIZATION_FAILED;
         };
-        if memory_offset.checked_add(buf.size).map(|end| end > mem_size).unwrap_or(true) {
-            return VK_ERROR_INITIALIZATION_FAILED;
-        }
         (buf.size, buf.usage)
+    };
+    let (region_id, seed) = {
+        let Ok(mems) = dev.memories.lock() else { return VK_ERROR_INITIALIZATION_FAILED };
+        let Some(mem) = mems.get(&memory) else { return VK_ERROR_INITIALIZATION_FAILED };
+        let Some(end) = memory_offset.checked_add(size).filter(|&end| end <= mem.storage.len() as u64)
+            else { return VK_ERROR_INITIALIZATION_FAILED };
+        // A late-bound mirror must see host data written before it existed.
+        let seed = (mem.region_id.is_some() && !matches!(mem.mapping, HostMapping::Fresh))
+            .then(|| mem.storage[memory_offset as usize..end as usize].to_vec());
+        (mem.region_id, seed)
     };
 
     // If the memory carries a daemon-side region_id, register a
@@ -4000,13 +3977,20 @@ pub unsafe extern "C" fn vkBindBufferMemory(
             let inst = &*(dev.instance as *const AtriumInstance);
             inst.client.as_ref().and_then(|m| {
                 m.lock().ok().and_then(|mut c| {
-                    c.create_buffer(aqueduct_gpu::payloads::BufferCreatePayload {
+                    let id = c.create_buffer(aqueduct_gpu::payloads::BufferCreatePayload {
                         buffer_id:      aqueduct_gpu::ids::ResourceId(0),
                         backing_region: region_id,
                         region_offset:  memory_offset,
                         size,
                         usage,
-                    }).ok()
+                    }).ok()?;
+                    if let Some(bytes) = seed {
+                        if c.write_buffer(id, 0, bytes).is_err() {
+                            let _ = c.destroy_buffer(id);
+                            return None;
+                        }
+                    }
+                    Some(id)
                 })
             })
         } else {
@@ -8008,7 +7992,7 @@ pub unsafe extern "C" fn vkQueueSubmit(
     // Make the app's pre-frame host writes (persistently-mapped
     // HOST_COHERENT buffers) visible to the daemon before it runs
     // this frame's compute / draws.
-    if !flush_host_buffers_to_daemon(dev) && inst.checked_compute { return VK_ERROR_DEVICE_LOST; }
+    if !flush_host_buffers_to_daemon(dev, None) && inst.checked_compute { return VK_ERROR_DEVICE_LOST; }
 
     // Walk each VkSubmitInfo. Stride is 72 bytes.
     let submits_base = p_submits as *const u8;
@@ -8095,7 +8079,7 @@ pub unsafe extern "C" fn vkQueueSubmit2(
 
     // Make the app's pre-frame host writes visible to the daemon
     // (see vkQueueSubmit).
-    if !flush_host_buffers_to_daemon(dev) && inst.checked_compute { return VK_ERROR_DEVICE_LOST; }
+    if !flush_host_buffers_to_daemon(dev, None) && inst.checked_compute { return VK_ERROR_DEVICE_LOST; }
 
     const SUBMIT_INFO_2_STRIDE: usize = 64;
     const CMDBUF_INFO_STRIDE: usize = 32;
