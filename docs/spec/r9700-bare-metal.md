@@ -326,6 +326,15 @@ interpolated centre was `0xff365b6e`. The clone retains
 `/root/runs/20261128T135408Z.log` and its matching `.kern`. Guest unload,
 host driver restoration and release of group 1 completed at 19:25 IST.
 
+The installed `/usr/local/bin/frescod` also rendered eight 640×480 scenes
+on the passed-through R9700 using its `gfx1201` backend. Every pixel in
+rects, damage, paths, pixels, pixels-damage, stack, moved and fullscreen
+matched the compute reference at tolerance zero. To repeat just these
+scenes, use `gpu-stage-run.sh <pci-ko-sha>,<gpu-ko-sha>,<installed-frescod-sha> fc-only`
+with the installed kernel cache at `/usr/local/share/atrium/fresco-kernels`.
+The clone retains `/root/runs/20261128T140158Z.log` and its kernel log.
+Both host drivers were restored and group 1 was released at 19:33 IST.
+
 ## 5. Log
 
 - **2026-11-12, stage 1 done.** First bare-metal boot: bundle `03715a5` booted via

@@ -9,6 +9,9 @@
 #   gpu-stage-run.sh <sha256>,<gpu sha256>,<test sha256>,<suite sha256>,<iso sha256> 5f
 #   FUZZ_SHA=<sha256> gpu-stage-run.sh <sha256>,<gpu sha256>,<test sha256> fz:<seconds>:<seed>
 #   FRESCO_SHA=<sha256> gpu-stage-run.sh <sha256>,<gpu sha256>,<test sha256> fc
+#   gpu-stage-run.sh <pci sha256>,<gpu sha256>,<installed frescod sha256> fc-only
+# fc-only runs the eight Fresco reference scenes with the installed kernel
+# cache and zero pixel tolerance. It runs alone and uses no si-client tests.
 #
 # The kmod must already be at /root/kmod/atrium_gpu_amd_pci.ko. Stage 5c2
 # (the client node on silicon) also needs the gpu module at
@@ -97,6 +100,8 @@ kenvs=""
 hold=0
 client=0
 render=0
+fresco_only=0
+client_bin=$TEST
 suites=0
 fuzz=""
 fcheck=0
@@ -117,6 +122,9 @@ for s in "$@"; do
 	5f) kenvs="$kenvs psp_bootload psp_ipfw gc_up_ok attach client"; hold=10; client=1; suites=1 ;;
 	fz:*:*) kenvs="$kenvs psp_bootload psp_ipfw gc_up_ok attach client"; hold=10; client=1; fuzz=${s#fz:} ;;
 	fc) kenvs="$kenvs psp_bootload psp_ipfw gc_up_ok attach client"; hold=10; client=1; fcheck=1 ;;
+	fc-only) [ "$#" -eq 1 ] || { echo "fc-only runs by itself" >&2; exit 2; }
+		kenvs="psp_bootload psp_ipfw gc_up_ok attach client"; hold=10; client=1; fresco_only=1
+		client_bin=/usr/local/bin/frescod ;;
 	*)  echo "unknown stage $s" >&2; exit 2 ;;
 	esac
 done
@@ -140,9 +148,9 @@ if [ -z "$got" ] || [ "$got" != "$want" ]; then
 fi
 echo "sha256 ok: $got"
 if [ "$client" = 1 ]; then
-	g=$(sha256 -q "$GPU_KO" 2>/dev/null); t=$(sha256 -q "$TEST" 2>/dev/null)
-	if [ -z "$want_gpu" ] || [ "$g" != "$want_gpu" ] || [ "$t" != "$want_test" ]; then
-		echo "REFUSED: $GPU_KO sha256 $g (want $want_gpu), $TEST sha256 $t (want $want_test)"
+	g=$(sha256 -q "$GPU_KO" 2>/dev/null); t=$(sha256 -q "$client_bin" 2>/dev/null)
+	if [ -z "$want_gpu" ] || [ -z "$want_test" ] || [ "$g" != "$want_gpu" ] || [ "$t" != "$want_test" ]; then
+		echo "REFUSED: $GPU_KO sha256 $g (want $want_gpu), $client_bin sha256 $t (want $want_test)"
 		exit 1
 	fi
 	echo "sha256 ok: gpu module $g, test $t"
@@ -194,7 +202,16 @@ if [ "$hold" -gt 0 ]; then
 		ls -l /dev/atrium-gpu0 /dev/atrium-gpu0ctl
 		# fc: frescod first, on a card with its whole re-init budget
 		# (run fc-b1e2ef3: si-client-test 14 had spent it all).
-		if [ "$render" = 1 ]; then
+		if [ "$fresco_only" = 1 ]; then
+			if [ "$result" -eq 0 ]; then
+				env -i PATH=/usr/local/bin:/usr/bin:/bin \
+				    FRESCO_COMPUTE_CACHE=/usr/local/share/atrium/fresco-kernels \
+				    FRESCOD_GPU_CHECK_TOL=0 FRESCOD_GPU_CHECK="${out%.log}-fc" \
+				    timeout 900 "$client_bin"; rc=$?
+				echo "frescod reference scenes rc=$rc"
+				[ "$rc" -eq 0 ] || result=1
+			fi
+		elif [ "$render" = 1 ]; then
 			if [ "$result" -eq 0 ]; then
 				timeout 600 "$TEST" --render-only; rc=$?
 				echo "si-client-test --render-only rc=$rc"
