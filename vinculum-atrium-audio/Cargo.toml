@@ -16,3 +16,10 @@ tempfile = "3"
 # Use the same bounded packet generator as the portable workspace.
 [patch.crates-io]
 pdl-compiler = { path = "../vinculum/third_party/pdl-compiler" }
+
+[dependencies.vinculum-control]
+path = "../vinculum/vinculum-control"
+
+[[bin]]
+name = "vinculum-audio"
+path = "src/main.rs"
