@@ -16,7 +16,7 @@ extra=
 if [ -n "${LINK_LIBDIR:-}" ]; then extra="-C link-arg=-L$LINK_LIBDIR"; fi
 export RUSTFLAGS="-C link-arg=--sysroot=$S -C link-arg=-L$S/lib -C link-arg=-L$S/usr/lib $extra -C link-arg=--dynamic-linker=/libexec/ld-elf.so.1 -C link-arg=$S/usr/lib/Scrt1.o -C link-arg=$S/usr/lib/crti.o -C link-arg=$S/usr/lib/crtbeginS.o -C link-arg=-lc -C link-arg=$S/usr/lib/crtendS.o -C link-arg=$S/usr/lib/crtn.o"
 TRIPLE=x86_64-unknown-freebsd16.0 OUT="$D/lib/libtessera_core.a" TESSERA_CROSS_SYSROOT="$S" CC_BIN="$LLVM/clang" AR_BIN="$LLVM/llvm-ar" sh "$W/scripts/cross-build-core.sh"
-for crate in portcullis limen frescod forum-wm forum-bar forum-dock atrium-paint atrium-sheets officina-convert fenestrad fenestra-session; do
+for crate in portcullis limen frescod forum-wm forum-bar forum-dock atrium-paint atrium-sheets atrium-write officina-convert fenestrad fenestra-session; do
     case "$crate" in
         portcullis) bins='atrium-jaild atrium-volumes atrium-portcullisd-bootstrap portcullisd portcullis opifex';;
         limen) bins=limend;;

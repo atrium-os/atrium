@@ -8,29 +8,22 @@ case "$ssh_name" in ''|-*|*[!A-Za-z0-9._-]*) echo 'Expected a simple SSH host al
 mkdir -m 0700 "$evidence"
 evidence=$(cd "$evidence" && pwd)
 . "$(dirname "$0")/../lib/gate.sh"
-gate_begin vaahana-daily 10
+gate_begin vaahana-write 10
 user=$(ssh -T -o BatchMode=yes "$ssh_name" id -un)
 check 'key-authenticated development shell' atriumdev "$user"
-ssh -T "$ssh_name" 'daemon -f -o /dev/null /usr/local/bin/portcullis launch --no-prompt org.atrium.sheets'
-app_jail=$(ssh -T "$ssh_name" 'i=0; while [ $i -lt 30 ]; do id=$(ps -ax -o jid= -o uid= -o ucomm= | awk '"'"'$1>0 && $2>=50000 && $3=="atrium-sheets" {print $1; exit}'"'"'); [ -z "$id" ] || { echo "$id"; exit; }; sleep 1; i=$((i+1)); done; exit 1')
-test "$app_jail" -gt 0 && ok "Sheets running in jail $app_jail" || bad 'Sheets jail missing'
+ssh -T "$ssh_name" 'daemon -f -o /dev/null /usr/local/bin/portcullis launch --no-prompt org.atrium.write'
+app_jail=$(ssh -T "$ssh_name" 'i=0; while [ $i -lt 30 ]; do id=$(ps -ax -o jid= -o uid= -o ucomm= | awk '"'"'$1>0 && $2>=50000 && $3=="atrium-write" {print $1; exit}'"'"'); [ -z "$id" ] || { echo "$id"; exit; }; sleep 1; i=$((i+1)); done; exit 1')
+test "$app_jail" -gt 0 && ok "Write running in jail $app_jail" || bad 'Write jail missing'
 view() {
     "$viewer" --headless --output 800x600 --transport tcp --connect "${FENESTRA_ADDR:-127.0.0.1:24300}" \
         --ssh "ssh -T -o BatchMode=yes $ssh_name env PATH=/usr/local/bin:/usr/bin:/bin" "$@"
 }
-# At 800×600 Forum places the dedicated Sheets launcher's New button at (128,86).
-cat >"$evidence/create-workbook" <<'INPUT'
-10 MOVE 128 86
-10.2 BTN 1 1
-10.4 BTN 1 0
-INPUT
-view --input "$evidence/create-workbook" --out "$evidence/before" --run-secs 28 >"$evidence/before.log" 2>&1
+view --out "$evidence/before" --run-secs 18 >"$evidence/before.log" 2>&1
 # Permit Fenestra to reclaim this probe's session jail before the second mint.
 # The program's grace period keeps the authenticated session available briefly.
 ssh -T "$ssh_name" 'i=0; while ps -ax -o jid= -o ucomm= | awk '"'"'$1>0 && $2 ~ /^atrium-fenestra-s/ {found=1} END {exit !found}'"'"'; do i=$((i+1)); [ "$i" -lt 180 ] || exit 1; sleep 1; done'
-# Locate the document from its rendered toolbar; the launcher lacks Save.
-# Read its compositor placement so the same grid cell works in a tiled window.
-python3 - "$evidence/before" >"$evidence/workbook" <<'PYDOC'
+# Identify Write by its rendered PDF toolbar button and choose a point on its page.
+python3 - "$evidence/before" >"$evidence/document" <<'PYDOC'
 from pathlib import Path
 from PIL import Image
 import io, re, subprocess, sys
@@ -49,35 +42,27 @@ for line in (folder / "viewer.txt").read_text().splitlines():
         header.save(buf, format="PNG")
     title = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "6"],
                            input=buf.getvalue(), capture_output=True, check=True).stdout.decode()
-    if re.search(r"\bSave\b", title, re.I) and 0 <= x+108 < 800 and 0 <= y+143 < 600:
-        print(wid, x+108, y+143)
+    if re.search(r"\bPDF\b", title, re.I) and 0 <= x+180 < 800 and 0 <= y+210 < 600:
+        print(wid, x+180, y+210)
         break
 else:
-    sys.exit("Workbook toolbar missing after New; inspect before/desktop.png")
+    sys.exit("Write toolbar missing; inspect before/desktop.png")
 PYDOC
-read -r workbook cell_x cell_y <"$evidence/workbook"
-ok "visible workbook window $workbook with Save toolbar"
-cat >"$evidence/input" <<INPUT
-10 MOVE $cell_x $cell_y
-10.1 BTN 1 1
-10.2 BTN 1 0
-11 KEY 30 1
-11.1 KEY 30 0
-11.2 KEY 31 1
-11.3 KEY 31 0
-11.4 KEY 32 1
-11.5 KEY 32 0
-12 KEY 40 1
-12.1 KEY 40 0
-31 KEY 79 1
-31.1 KEY 79 0
-32 KEY 33 1
-32.1 KEY 33 0
-32.2 KEY 34 1
-32.3 KEY 34 0
-33 KEY 40 1
-33.1 KEY 40 0
-INPUT
+read -r document page_x page_y <"$evidence/document"
+ok "visible Write document window $document"
+# Send ordinary HID input, with one word on each side of the reconnect.
+python3 - "$evidence/input" "$page_x" "$page_y" <<'PYINPUT'
+from pathlib import Path
+import sys
+events = [f"8 MOVE {int(sys.argv[2])} {int(sys.argv[3])}", "8.2 BTN 1 1", "8.4 BTN 1 0"]
+for start, word in [(10, "amber "), (31, "maple")]:
+    for i, char in enumerate(word):
+        usage = 44 if char == ' ' else 4 + ord(char) - ord('a')
+        at = start + i * 0.3
+        events.extend([f"{at:.1f} KEY {usage} 1", f"{at+0.1:.1f} KEY {usage} 0"])
+events.extend(["34 KEY 40 1", "34.1 KEY 40 0"])
+Path(sys.argv[1]).write_text("\n".join(events) + "\n")
+PYINPUT
 view --out "$evidence/after" --input "$evidence/input" --run-secs 45 --reconnect-after 21 >"$evidence/after.log" 2>&1
 for arm in before after; do
     grep -qx 'mode desktop' "$evidence/$arm/viewer.txt" && ok "$arm desktop composition" || bad "$arm missing desktop"
@@ -85,23 +70,35 @@ for arm in before after; do
 done
 # Compare only the identified document; changes to the launcher or dock cannot pass.
 for arm in before after; do
-    awk -v id="$workbook" '$1=="window" && $2==id {print $4}' "$evidence/$arm/viewer.txt" >"$evidence/$arm-sheet"
+    awk -v id="$document" '$1=="window" && $2==id {print $4}' "$evidence/$arm/viewer.txt" >"$evidence/$arm-document"
 done
-if [ -s "$evidence/before-sheet" ] && [ -s "$evidence/after-sheet" ] && ! cmp -s "$evidence/before-sheet" "$evidence/after-sheet"; then
-    ok 'edited workbook changed'
-else bad 'workbook frame did not change'; fi
+if [ -s "$evidence/before-document" ] && [ -s "$evidence/after-document" ] && ! cmp -s "$evidence/before-document" "$evidence/after-document"; then
+    ok 'edited document changed'
+else bad 'document frame did not change'; fi
 awk '$1=="connections" && $2>=2 {ok=1} END {exit !ok}' "$evidence/after/viewer.txt" && test -s "$evidence/after/desktop.png" && ok 'viewer saved the desktop after reconnect' || bad 'reconnected frame missing'
-# The cell contents must be readable in the remote image. Check both edits.
-python3 - "$evidence/after/desktop.png" "$evidence/cells.png" "$cell_x" "$cell_y" <<'PYIMAGE'
+# OCR the page body from the received composition, excluding toolbar and status.
+for arm in before after; do
+    python3 - "$evidence/$arm" "$document" "$evidence/$arm-page.png" <<'PYPAGE'
+from pathlib import Path
 from PIL import Image
 import sys
-x, y = map(int, sys.argv[3:])
-with Image.open(sys.argv[1]) as image:
-    area = image.crop((max(0, x-70), y-32, min(image.width, x+230), min(image.height, y+88)))
-    area.resize((area.width*4, area.height*4)).convert("L").save(sys.argv[2])
-PYIMAGE
-tesseract "$evidence/cells.png" "$evidence/visible" --psm 11 >/dev/null 2>&1
-if grep -Eq '(^|[^0-9])123([^0-9]|$)' "$evidence/visible.txt" && grep -Eq '(^|[^0-9])45([^0-9]|$)' "$evidence/visible.txt"; then
-    ok 'both typed cell values are visible'
-else bad 'inspect cells.png and visible.txt for 123 and 45'; fi
+folder = Path(sys.argv[1])
+with Image.open(folder / "desktop.png") as image:
+    for line in (folder / "viewer.txt").read_text().splitlines():
+        fields = line.split()
+        if fields[:2] == ["placed", sys.argv[2]]:
+            x, y, w, h = map(int, fields[2:6])
+            area = image.crop((max(0, x), max(0, y+52), min(image.width, x+w), min(image.height, y+h-26)))
+            area.resize((area.width*3, area.height*3)).convert("L").save(sys.argv[3])
+            break
+    else:
+        sys.exit("Write document missing from the composition")
+PYPAGE
+    tesseract "$evidence/$arm-page.png" "$evidence/$arm-text" --psm 11 >/dev/null 2>&1
+done
+phrase='amber[[:space:]]+maple'
+if ! tr '\n' ' ' <"$evidence/before-text.txt" | grep -Eiq "$phrase" &&
+    tr '\n' ' ' <"$evidence/after-text.txt" | grep -Eiq "$phrase"; then
+    ok 'amber maple appeared in the document across reconnect'
+else bad 'inspect the two page images and recognized text'; fi
 gate_end

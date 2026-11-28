@@ -14,9 +14,10 @@ LINK_LIBDIR="$out/lib" sh "$kit/build.sh" "$W/.bootstrap-state/sysroot-amd64-r97
 p=$(mktemp -d "$out/payload.XXXXXXXX")
 sh "$kit/package.sh" "$W" "$out/bin" "$p"
 sh "$kit/package-daily.sh" "$W" "$out/bin" "$p"
+sh "$kit/package-write.sh" "$W" "$out/bin" "$p"
 ```
 
-Both archives carry the source revision and individual ELF hashes. The bootable base is a 12 GiB GPT raw disk with an EFI system partition and `/dev/gpt/rootfs` on UFS. Stock base SHA-256 is `9306f0ead5f5a6c692ff11198d7297722a63f3abc6a40deca7dcfbfea13dd8ac`. Kernel `ATRIUM-VAAHANA` at FreeBSD source `456c30b0356c` has SHA-256 `72f1d6a529502841d80998dbfda96ad994a3a6e03feeb9efff2d497c73576f7d`. The verified stock clone had 7,530,816 KiB free. The working guest uses ordinary UFS development app directories with dedicated app UIDs.
+The archives carry the source revision and individual ELF hashes. The bootable base is a 12 GiB GPT raw disk with an EFI system partition and `/dev/gpt/rootfs` on UFS. Stock base SHA-256 is `9306f0ead5f5a6c692ff11198d7297722a63f3abc6a40deca7dcfbfea13dd8ac`. Kernel `ATRIUM-VAAHANA` at FreeBSD source `456c30b0356c` has SHA-256 `72f1d6a529502841d80998dbfda96ad994a3a6e03feeb9efff2d497c73576f7d`. The verified stock clone had 7,530,816 KiB free. The working guest uses ordinary UFS development app directories with dedicated app UIDs.
 
 ## Commission a clone
 
@@ -38,6 +39,8 @@ The supplemental install provisions the persistent single-user seat `atriumdev`,
 cd /root
 tar --no-xattrs -xzf atrium-amd64-daily.tar.gz
 sh atrium-daily/daily.sh /root/developer.pub
+tar --no-xattrs -xzf atrium-amd64-write.tar.gz
+sh atrium-write/install-write.sh
 ```
 
 Record the SSH host-key fingerprint printed on serial. Cleanly reboot the same persistent clone with both `--hostfwd 24222:22` and `--hostfwd 24300:24300` on the VMM command. Port numbers on Hostkey must be reserved by its operator. The VMM binds both forwards to Hostkey loopback. Guest rc starts jaild, its service supervisor, Portcullis, Fresco, the three Forum components and Fenestra. Fenestra creates the separate session jail upon SSH mint.
@@ -65,7 +68,7 @@ Verify the guest's host-key fingerprint against serial on the first connection. 
 ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:24300:127.0.0.1:24300 hostkey
 ssh atrium-hostkey-dev
 # In the guest developer shell:
-portcullis launch --no-prompt org.atrium.sheets
+portcullis launch --no-prompt org.atrium.write
 ```
 
 ```sh
@@ -75,12 +78,17 @@ fenestra-view/target/release/fenestra-view --transport tcp --connect 127.0.0.1:2
     --ssh 'ssh -T atrium-hostkey-dev env PATH=/usr/local/bin:/usr/bin:/bin'
 ```
 
-The viewer forwards keyboard and pointer input to the running desktop. Paint is available as `org.atrium.paint`. Its sample canvas opens magenta and exits after a minute. Sheets supplies the editable document. The host acceptance script launches Sheets through Portcullis, types 123, reconnects, types 45, and saves the composition and per-window PNGs. It checks rendered values with Pillow and Tesseract on the viewer Mac. Use a fresh desktop with no Sheets window open for the check.
+Write opens an untitled document. Click in its page and type. The acceptance script launches Write through Portcullis, identifies its document window by the PDF toolbar button, types “amber”, reconnects and types “maple”. It checks the changed window and reads the newly visible phrase from the desktop PNG using Pillow and Tesseract. Run it on a private test seat with a fresh document. The SSH and viewer examples above also work for manual editing.
+
+Paint and Sheets remain available as `org.atrium.paint` and `org.atrium.sheets`. Sheets opens its launcher. Its New button requires a trusted OPEN gesture, and the current Fenestra implementation delivers remote clicks with an empty activation token.
 
 ```sh
-sh scripts/vaahana-amd64-dev/verify-daily.sh atrium-hostkey-dev \
-    "$HOME/atrium-vm/evidence/vaahana-daily-$(date +%Y%m%d-%H%M%S)" \
+evidence="$HOME/atrium-vm/evidence/vaahana-daily-$(date +%Y%m%d-%H%M%S)"
+sh scripts/vaahana-amd64-dev/verify-daily.sh atrium-hostkey-dev "$evidence" \
     "$PWD/fenestra-view/target/release/fenestra-view"
+python3 scripts/vaahana-amd64-dev/verify-menubar.py "$evidence"
 ```
+
+The menubar check reads the “atrium” and “atelier” labels in Forum’s reserved strip in both captures. It also checks for visible marks across the left, center and right of the strip. It saves the two crops and OCR transcripts alongside the original images.
 
 The Vaahana operator can power off the guest cleanly over the serial root shell between reservations. Retain the private clone for day-to-day work and use a fresh copy of the immutable stock base to repeat commissioning.
