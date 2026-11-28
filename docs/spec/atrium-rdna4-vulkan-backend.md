@@ -19,6 +19,8 @@ oracle for every GPU result, and keeps the hardware backend native to Atrium. Se
 
 ## Product direction (2026-11-28)
 
+The [delivery plan](atrium-vulkan-delivery-plan.md) sets the implementation order and completion gates for the native graphics and compute stack.
+
 The long-term graphics target is AAA games. The desktop feature inventory
 sets the first delivery milestone. As the driver matures, select real game
 workloads, record the Vulkan versions, extensions and limits each requires,
@@ -188,6 +190,18 @@ interpolation destinations. The export consequently read unrelated registers.
 The coalescer now renames every machine instruction through its shared
 operand visitor. A regression verifies that the four exported components
 refer to the four interpolation results after the moves are removed.
+
+Hostkey rebuilt commit `eea6f2532` against the guest-derived FreeBSD 16.0
+SDK. After reboot the desktop passed 17/17, then the guest CPU passed 9/9
+and the physical R9700 passed 13/13 on the same disposable disk. Both
+exported 256-byte images match the analytic SHA-256 above. Each of the eight
+covered pixels has a distinct RGBA value. The native worker selected the
+vertex-colour pipeline, and the kernel retired one draw at fence 1 by
+interrupt with zero faults or hangs. The guest released the GPU and powered
+off. Hostkey restored `amdgpu` and `snd_hda_intel`, verified the overrides
+and bridges, removed the disposable disk and released the shared flock at
+22:43:10 IST. The CPU and native raw frames, installed hashes and logs are
+in `~/src/vaahana/target/atrium-hostkey-amd64/vertex-eea6-pair-mhvpzrbn`.
 
 ## 1. Goals and non-goals
 
@@ -402,8 +416,7 @@ M5 needs the `atrium-gpu-amd` isolation fixes (ABI §17 steps 2–3).
    calibrator rather than a CI dependency.
 4. **NGG complexity.** Mitigated by doing compute first and limiting V1
    geometry to vertex-only NGG.
-5. **Scope creep toward full Vulkan.** Mitigated by the M0 subset list; anything
-   outside it needs an explicit decision.
+5. **Breadth before usable workloads.** Use the delivery plan to expand the native implementation against measured desktop, game and compute requirements.
 
 ## 9. Fallback
 
