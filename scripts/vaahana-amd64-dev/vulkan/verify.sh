@@ -49,7 +49,7 @@ until [ -S "$sock" ] && grep -Fq 'broker: listening on ' "$run/broker"; do
 done
 own_socket=$(stat -f %i "$sock")
 check 'broker uid' 65014 "$(ps -p "$broker" -o uid | awk 'NR==2 {print $1}')"
-if timeout 90 su -l atriumdev -c '/usr/local/bin/portcullis launch org.atrium.vulkan.roundtrip' </dev/null >"$run/client" 2>&1; then ok 'jailed client exited successfully'; else bad 'client exit'; fi
+if timeout 90 sh ./as-atriumdev.sh /usr/local/bin/portcullis launch org.atrium.vulkan.roundtrip </dev/null >"$run/client" 2>&1; then ok 'jailed client exited successfully'; else bad 'client exit'; fi
 cat "$run/client" "$run/broker"
 contains() { if grep -Fq "$1" "$2"; then ok "$1"; else bad "$1"; fi; }
 contains 'seed buffer (1 slots) with 0xdeadbeef -> OK' "$run/client"

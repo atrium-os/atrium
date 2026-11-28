@@ -52,7 +52,7 @@ install -m 0644 lib/libvulkan.so.1 lib/libatrium_vk_icd.so "$work/$app/lib/"
 install -m 0644 atrium_icd.json "$work/$app/usr/share/vulkan/icd.d/"
 install -m 0644 app.toml "$work/$app/atrium.toml"
 install_bundle "$app"
-su -l atriumdev -c "/usr/local/bin/portcullis policy grant $app"
+sh ./as-atriumdev.sh /usr/local/bin/portcullis policy grant "$app" </dev/null
 install -d "$work/$worker/bin"
 install -m 0755 bin/aqueduct-gpu-host "$work/$worker/bin/aqueduct-gpu-worker"
 install -m 0755 bin/atrium-spv-compile "$work/$worker/bin/"

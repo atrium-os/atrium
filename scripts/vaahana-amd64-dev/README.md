@@ -114,3 +114,46 @@ modules loaded, run `sh verify.sh native` from that same directory.
 Each verifier prints the directory containing its client and broker logs.
 The native check requires both the application's readback and Fresco's
 completed device fence.
+
+### Running the released gate from ttyu0
+
+The guest reference run passed all seven checks on ttyu0 with FreeBSD
+`daemon -f` starting a detached session for each stage. Launching the
+installer as a background job on the controlling serial terminal left
+its `su` stopped. The final paired archive (SHA-256
+`61479eeb7baaae74b13655284894cf3552770b6f1ed13dc0701fcc3412d613f1`)
+uses that same login transition. Use the following in the guest's root
+shell from the extracted `atrium-vulkan` directory.
+
+```sh
+pkg=$(pwd -P)
+evidence=$(mktemp -d /root/vulkan-console.XXXXXXXX)
+run_stage() {
+    stage=$1
+    shift
+    stage_dir=$(mktemp -d "$evidence/$stage.XXXXXXXX") || return 1
+    log=$stage_dir/output
+    daemon -f /bin/sh -c '
+        log=$1
+        shift
+        timeout --foreground -k 3 180 "$@" </dev/null >"$log" 2>&1
+        printf "%s\n" "$?" >"$log.rc.tmp"
+        mv "$log.rc.tmp" "$log.rc"
+    ' sh "$log" "$@" || return 1
+    timeout --foreground 195 sh -c 'until test -f "$1"; do sleep 1; done' sh "$log.rc" || return 1
+    cat "$log"
+    test "$(cat "$log.rc")" = 0
+}
+run_stage install sh "$pkg/install.sh" native && run_stage control sh "$pkg/verify.sh" control
+```
+
+The installer grants the signed app to `atriumdev`, and `verify.sh` launches
+it under that account. The outer stages run as root. The CLI forwards
+its file descriptors to the app, so the fresh gate log captures its
+readback. In the authorized physical interval, with the F6 service
+ready, use `run_stage native sh "$pkg/verify.sh" native`. After a reboot,
+enter the package directory again and redefine the helper with a new
+evidence directory. Source builds after the paired archive use
+`chroot -u/-g/-G` to run the grant and launch without a login shell.
+On the development guest that credential drop returned uid 1001 and
+gid 1002 and the grant was acknowledged by Portcullis.

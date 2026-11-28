@@ -21,7 +21,7 @@ cp "$root/atrium-vk-icd/$target/libatrium_vk_icd.so" "$p/lib/"
 cp "$loader" "$p/lib/libvulkan.so.1"
 cp "$license" "$p/LICENSE-Vulkan-Loader"
 cp "$root/atrium-vk-icd/atrium_icd.json" "$p/"
-cp "$here"/app.toml "$here/worker.toml" "$here/native.toml" "$here/install.sh" "$here/verify.sh" "$root/scripts/lib/gate.sh" "$p/"
+cp "$here"/app.toml "$here/worker.toml" "$here/native.toml" "$here/install.sh" "$here/verify.sh" "$here/as-atriumdev.sh" "$root/scripts/lib/gate.sh" "$p/"
 for f in "$p"/bin/* "$p"/lib/*; do
     file "$f" | grep -E 'ELF 64-bit LSB.*x86-64.*FreeBSD'
     "${LLVM_STRIP:-/opt/homebrew/opt/llvm/bin/llvm-strip}" --strip-unneeded "$f"

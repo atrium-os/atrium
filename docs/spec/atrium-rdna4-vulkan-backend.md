@@ -53,6 +53,14 @@ invalidates mapped memory and expects 42. The reference and native runs
 use identical copies of the client, loader and ICD. Until memory coherence
 across submissions is implemented, this gate covers a single dispatch.
 
+The Hostkey software control passed all seven guest checks on 2026-11-28.
+The Khronos loader used the Atrium ICD from the signed application bundle.
+Broker UID 65014 launched a dedicated Tier-2 executor for app UID 50009.
+The buffer changed from the specified seed to 42 and the worker exited
+cleanly. The final matched ICD still requires a paired guest comparison with
+its native worker. On the Mac, the CPU backend passed both this compute
+workload and the offscreen graphics comparison through the Khronos loader.
+
 The next graphics comparison is `loader_graphics_clear`. Its offscreen
 8×8 RGBA8 target contains a red triangle and a blue clear color; the
 application copies it to a buffer and checks the center and corner.
