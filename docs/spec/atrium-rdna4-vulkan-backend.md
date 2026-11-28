@@ -70,8 +70,18 @@ expired, with the queue read pointer and fence both at zero. A GPU memory
 fault was logged during subsequent recovery. The guest shut down and the
 operator verified restoration of both host PCI functions and all bridges.
 Inspection found that the F6 path used the simulator form of the completion
-command on silicon. A repeat of the same signed workload with the corrected
-Fresco service will test whether this accounts for the stall.
+command on silicon.
+
+The corrected Fresco service from `f3d6db17bc` ran in JID 1 after reboot.
+The desktop passed 17/17, the CPU control passed 9/9 and the physical R9700
+passed 9/9 on its first rerun. The app seeded the buffer with `0xdeadbeef`,
+submitted one workgroup through the Khronos loader, waited for completion
+and read back 42. The native worker recorded F6 fence 1 for one dispatch.
+The kernel retired one submission by interrupt and recorded zero queue
+hangs. The installed Vulkan artifact hashes matched the failed run, as
+did both kernel modules. The operator restored the original host GPU,
+audio and bridge drivers and released the shared lock at 20:40:38 IST.
+This run verifies the single-dispatch storage-buffer path.
 
 The next graphics comparison is `loader_graphics_clear`. Its offscreen
 8×8 RGBA8 target contains a red triangle and a blue clear color; the
