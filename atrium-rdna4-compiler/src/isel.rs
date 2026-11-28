@@ -753,10 +753,17 @@ impl<'a> Isel<'a> {
                 let Some(&o) = self.consts.get(off) else {
                     return unsup("a stage input read at a dynamic offset");
                 };
-                if self.f.stage != Stage::Fragment {
-                    return unsup("vertex attributes (vertex buffers) come with stage 7e");
+                if self.f.stage == Stage::Vertex {
+                    if self.abi.vertex_buffer_sgpr().is_none() {
+                        return unsup("vertex input requires a checked fetch layout");
+                    }
+                    let ty = self.ty(res.unwrap());
+                    if *k != 0 || ty.scalar() != Scalar::F32 || o % 4 != 0 ||
+                        u64::from(o) + 4 * ty.comps() as u64 > 12 {
+                        return unsup("vertex input read outside packed position");
+                    }
                 }
-                let r = self.in_regs[*k as usize];
+                let r = *self.in_regs.get(*k as usize).ok_or_else(|| Error::Unsupported("missing stage input".into()))?;
                 self.map.insert(res.unwrap(), (r, (o / 4) as u8));
             }
             Op::Load(Space::Workgroup, off) => {
@@ -1790,6 +1797,16 @@ impl<'a> Isel<'a> {
             self.valu("V_CMP_GT_U32", c, vec![nv, lane], 0);
             self.salu("S_MOV_B32", O::Exec, vec![c]);
             self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_end });
+            if let Some(saddr) = self.abi.vertex_buffer_sgpr() {
+                // Fetch only in live vertex lanes, after the primitive export.
+                let address = O::R(self.vreg(Class::V, 1), 0);
+                self.valu("V_ADD_NC_U32", address, vec![O::PS(self.abi.base_vertex_sgpr()), O::PV(3)], 0);
+                self.valu("V_MUL_LO_U32", address, vec![address, O::Imm(crate::vertex_fetch::PACKED_POSITION.stride)], 0);
+                let position = self.vreg(Class::V, 3);
+                self.mi.push(MI::Global { name: "GLOBAL_LOAD_B96", vdst: Some(O::R(position, 0)), vaddr: address,
+                    saddr, data: None, ioff: 0, th: 0, scope: 0 });
+                self.in_regs.push(position);
+            }
         }
         self.exec_live = true;
         self.region(&f.body)?;

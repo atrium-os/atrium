@@ -18,6 +18,7 @@ pub mod isel;
 pub mod mir;
 pub mod regalloc;
 pub mod spill;
+pub mod vertex_fetch;
 
 use atrium_gir::Function;
 
@@ -61,6 +62,7 @@ pub struct Abi {
     pub push: bool,
     /// Vertex shader: number of varyings written to the attribute ring.
     pub vs_params: u8,
+    packed_position: bool,
 }
 
 impl Abi {
@@ -71,7 +73,7 @@ impl Abi {
         } else {
             0
         };
-        Abi { stage: f.stage, buffers: f.buffers.clone(), push: f.push_bytes > 0, vs_params }
+        Abi { stage: f.stage, buffers: f.buffers.clone(), push: f.push_bytes > 0, vs_params, packed_position: false }
     }
     /// First user SGPR.
     pub fn user_base(&self) -> u8 {
@@ -91,9 +93,14 @@ impl Abi {
     pub fn base_vertex_sgpr(&self) -> u8 {
         self.user_base() + self.attr_ring_sgprs()
     }
+    /// First SGPR of the checked vertex buffer base when packed fetch is enabled.
+    /// The pair follows all other user SGPRs.
+    pub fn vertex_buffer_sgpr(&self) -> Option<u8> {
+        self.packed_position.then(|| self.buffer_sgpr(self.buffers.len()) + 2 * u8::from(self.push))
+    }
     /// Number of user SGPRs.
     pub fn user_sgprs(&self) -> u8 {
-        self.fixed_user() + 2 * self.buffers.len() as u8 + if self.push { 2 } else { 0 }
+        self.fixed_user() + 2 * self.buffers.len() as u8 + 2 * u8::from(self.push) + 2 * u8::from(self.packed_position)
     }
     /// SGPR holding the address of `buffers[i]` (first of a pair).
     pub fn buffer_sgpr(&self, i: usize) -> u8 {
@@ -189,12 +196,15 @@ pub fn compile(f: &Function) -> Result<Binary, Error> {
 
 /// [`compile`] with options.
 pub fn compile_with(f: &Function, o: &Options) -> Result<Binary, Error> {
+    compile_with_abi(f, o, Abi::for_function(f))
+}
+
+fn compile_with_abi(f: &Function, o: &Options, abi: Abi) -> Result<Binary, Error> {
     atrium_gir::verify::verify(f).map_err(|e| Error::Internal(format!("invalid GIR: {e:?}")))?;
     if f.workgroup_bytes > 64 * 1024 {
         return Err(Error::Unsupported("more than 64 KiB of workgroup memory".into()));
     }
-    let abi = Abi::for_function(f);
-    if abi.user_sgprs() > 16 {
+    if abi.buffers.len() > 8 || abi.user_sgprs() > 16 {
         return Err(Error::Unsupported("more than 16 user SGPRs (8 buffers, or 7 plus push constants; one fewer in a vertex shader)".into()));
     }
     let u = atrium_gir::passes::uniformity::analyse(f);

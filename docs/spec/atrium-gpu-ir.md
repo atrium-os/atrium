@@ -188,6 +188,29 @@ LDS size and the input layout the command builder needs.
 5. **Hazard pass** from the hazard table (§3.8).
 6. **Encode** with `atrium-rdna4-isa`.
 
+### Packed position fetch on RDNA4
+
+The opt-in compiler entry `atrium_rdna4_compiler::vertex_fetch::compile`
+accepts one vertex-rate location-0 input from binding 0, with Vulkan format
+`R32G32B32_SFLOAT`, attribute offset 0 and stride 12. GIR must declare a
+three-component float input at that location. The default compiler entry
+continues to require an explicit fetch layout when a vertex shader reads an
+attribute.
+
+The new 64-bit buffer pointer occupies the last aligned user-SGPR pair, after
+the existing draw bases, storage-buffer pointers and optional push pointer.
+A position-only shader receives first vertex in s8, first instance in s9
+and the pointer in s[10:11]. The pointer includes the binding's byte offset.
+After the NGG live-vertex mask is active, `GLOBAL_LOAD_B96` reads XYZ at
+`(v3 + first_vertex) * 12`. A load-counter wait precedes consumption.
+
+A graphics service must validate the actual binding, allocation and
+non-indexed draw with `vertex_fetch::draw_range` before installing that
+pointer. The helper checks alignment, the complete byte extent and the
+addressing limit. The compiler tests cover the loader graphics clear
+example's passthrough shader, including emitted operands and position
+export. Graphics submission and pixel readback through F6 are pending.
+
 ## 7a. Performance: where we can beat Mesa, and how we measure
 
 The user's goal (2026-11-04): use the freedom from legacy and DRM shapes to
