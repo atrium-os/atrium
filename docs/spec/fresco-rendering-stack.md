@@ -1,10 +1,95 @@
 # Fresco rendering stack — architecture and rationale
 
-The Atrium graphics stack makes one load-bearing architectural
-decision: **the boundary apps see is at the *scene level*, not the
-GPU-command level.** Everything else falls out of that decision.
-This document records what the layering is, why each boundary is
-where it is, and (importantly) what we deliberately are NOT.
+Native Atrium applications can retain a physical description of a scene and let
+Fresco produce its image. Engines that own their rendering algorithms can use
+the jailed Atrium Vulkan ICD. Both paths can contribute surfaces to a desktop.
+
+## Retained physical scenes
+
+A native scene retains geometry in metres, surface materials, light sources and
+a camera. Moving the camera reuses the geometry. A light carries emitted
+radiance; a diffuse material carries a linear RGB reflectance in [0,1]. A camera
+specifies its origin and image plane. Applications describe these properties.
+Fresco chooses the integrator, sample sequence, acceleration data, scheduling
+and image reconstruction. Each estimate belongs to a scene, camera and quality
+configuration. On a change affecting incoming radiance, Fresco must discard or
+revalidate accumulated samples before reusing them.
+
+At the jail boundary, a native client sends a validated edit referencing
+scene objects already held by Fresco. A camera or instance-transform edit can
+reference the same mesh and material. The renderer owns the output image and
+can keep its working buffers local. Delta size depends on the edit and on what
+the receiving renderer has acknowledged. Initial scenes and new assets incur
+their full transfer cost. Engines presenting an image can pass a capability
+for that surface. Scene edits additionally convey the meaning of a change.
+
+Fresco can offer frame generation to retained clients. Stable instance and
+surface identity plus previous and current camera/object transforms give
+screen-space motion for corresponding rigid surface points. Animated geometry
+needs the two deformed positions or equivalent animation state. Reprojection
+also requires visibility checks: newly exposed surfaces need fresh samples,
+and moving lights or view-dependent reflections can change radiance with zero
+surface motion. A generated frame must preserve the app's simulation and input
+timeline. Motion vectors, history validation and synthesized presentation are
+design work beyond the first path-tracing gate.
+
+The initial renderer gate uses indexed triangles, two-sided diffuse surfaces,
+a uniform environment light and a pinhole camera. Rays start at pixel centres.
+At a hit, sample a cosine-weighted diffuse direction and multiply the path
+throughput by reflectance. An escaping ray collects environment radiance.
+Limit paths to two diffuse interactions; a further hit contributes zero.
+Measure the full linear RGB image before display conversion. The independent
+CPU integrator uses double precision and the same sample sequence. At 64
+samples per pixel the per-channel absolute difference must be at most 0.016
+and whole-image RGB RMSE at most 0.001. Exercise indirect light as well as a
+light, material and camera edit. This gate targets the headless renderer.
+The existing [Fenestra mesh experiment](fenestra.md#19c-retained-mesh-and-camera-experiment)
+covers transport of indexed geometry and a solid-colour view. Physical materials
+and lighting need their own negotiated wire representation before remote replay.
+
+### Headless physical scene gate
+
+The retained scene in `fresco-render-core::physical` uses the window protocol’s
+indexed `MeshParams`. Its pinhole camera views a neutral floor and a coloured
+panel lit by a uniform environment. Each quad consists of two triangles.
+`HeadlessRenderer::trace_physical` dispatches a Vulkan compute shader with a
+persistent storage buffer and reads back linear RGBA32F for verification. The
+scalar f64 CPU oracle intersects planes and tests oriented edges. The shader
+uses Möller–Trumbore intersections. Both consume the same deterministic random
+variates. They share scene input, with independent intersection and transport
+code.
+
+With a compute-capable Vulkan device selected, run from the repository root:
+
+```sh
+cargo run --release --locked --manifest-path fresco-render-core/Cargo.toml \
+    --example physical_scene -- scratch/fresco-physical-scene/results
+```
+
+The gate writes both linear readbacks, display previews and `metrics.txt`. It
+checks each pixel of five 80×60 images at 64 samples per pixel: one and two
+diffuse interactions, a panel-material edit, a camera move and light off.
+Scene settings occupy 96 bytes in the mapped GPU buffer per render. The first
+four triangles occupy 256 bytes. The panel edit rewrites two 16-byte albedos;
+the camera and light edits write zero triangle bytes. These counts measure
+host writes into the Vulkan scene buffer. The physical scene is supplied
+in-process in this gate. The earlier 123-byte camera measurement is for the
+Fenestra solid-mesh protocol and includes its window-stream framing.
+
+On the Apple M4 Max using MoltenVK 1.4.1, all five images passed. The main
+two-bounce frame's maximum absolute linear channel error was 5.52×10⁻⁷ and its
+RGB RMSE was 3.59×10⁻⁷. Across all five frames the largest error was 5.95×10⁻⁷.
+Turning off the environment produced zero radiance everywhere. Changing only
+the panel material changed the measured indirect colour on 434 floor pixels.
+At (38,35), 22 of 64 samples followed the floor → panel → environment path.
+The measured extra RGB radiance of [0.166320, 0.026256, 0.010983] agrees with
+the product of the two reflectances, environment radiance and path fraction
+to six decimal places. The native Atrium R9700 ICD and cross-jail physical
+scene transport each need separate acceptance.
+
+The following layered diagram and phased plan describe the original renderer
+proposal. For the current native driver and application Vulkan capability gates,
+see the [Vulkan delivery plan](atrium-vulkan-delivery-plan.md).
 
 ## 0. The layered model
 
@@ -55,11 +140,8 @@ where it is, and (importantly) what we deliberately are NOT.
                               ▼
    ┌────────────────────────────────────────────────────────┐
    │  Vulkan driver                                         │
-   │    Mesa for open-source vendors (Intel/AMD/Mali/...)   │
-   │    Proprietary for NVIDIA/Apple Silicon                │
-   │    atrium-virtio-gpu for our virtualized environment   │
-   │    (Vulkan-over-virtio-gpu via virgl is one option;    │
-   │     a native scenegraph rasterizer is another.)        │
+   │    Atrium ICD and native AMD driver on RDNA4           │
+   │    Host test examples: RADV on Linux, MoltenVK on Mac  │
    └────────────────────────────────────────────────────────┘
 ```
 
@@ -115,12 +197,8 @@ Direct consequences (mostly wins):
 
 Direct consequences (real costs):
 
-- **Apps cannot ship custom shaders.** They describe WHAT, not HOW.
-- **No existing graphics apps run unchanged.** Firefox, Blender,
-  Steam games — all assume Vulkan/GL/EGL. We've structurally
-  precluded "drop-in replacement for Linux desktop." (This is fine
-  if Atrium is a curated appliance OS; not fine if it's a
-  general-purpose desktop replacement.)
+- **The renderer defines the physical scene vocabulary.** Engines needing
+  custom shader pipelines can use the application Vulkan path (§4).
 - **The server's render loop is a contention point.** Fifty
   animating apps → server is the bottleneck. Mitigated by per-app
   GPU contexts inside fresco-server, parallel scenegraph traversal,
@@ -134,32 +212,10 @@ independent IR, ask vendors to implement backends for it. Don't do
 that. **At the bottom we use Vulkan + SPIR-V, not a competing IR
 of our own.**
 
-The argument is short:
-
-| What new GPU vendor has to do | Path A (we ship our own IR) | Path B (we use Vulkan) |
-|---|---|---|
-| Existing investment | None — they don't know Atrium-IR | Already shipping Vulkan driver |
-| New work to support Atrium | Implement full Atrium-IR backend | None |
-| Incentive | Convince vendor to do unpaid work | Already done |
-
-There's no path where vendors implement an Atrium-specific GPU IR
-because we asked nicely. Vulkan is what they already ship; we
-should consume it.
-
-The bottom-of-the-stack equivalence is then:
-
-- **Mesa** (open-source GPU drivers) becomes our Vulkan implementation
-  for Intel, AMD, Mali, etc. We don't compete with Mesa; we sit
-  above it.
-- **Proprietary vendor drivers** (NVIDIA, Apple Metal-via-MoltenVK,
-  closed Mali) are usable the same way.
-- **atrium-virtio-gpu** (our existing kmod) continues to serve VM /
-  embedded targets. Either as a Vulkan-over-virtio-gpu transport
-  (virgl-style) or as a native scenegraph rasterizer for tightly
-  controlled environments.
-
-We are NEVER trying to BE Mesa. We are trying to *consume* Mesa
-(plus other Vulkan drivers) from a higher abstraction layer.
+A host Vulkan implementation lets us run Fresco independently of Atrium's
+native driver. On AMD hardware in Atrium, the mediated ICD, compiler and
+FreeBSD driver implement the supported Vulkan profile. The delivery plan
+tracks individual capabilities through CPU and physical-device acceptance.
 
 ## 3. The middle layer: engine extensions
 
@@ -319,13 +375,8 @@ backends to consume it, DOES include a full shader compiler stack
 (GLSL/SPIR-V → NIR → vendor backend), AND DOES carry per-vendor
 runtime code paths in userspace.
 
-Atrium's stack is responsible for ONE of those four roles
-(orchestration: assemble SPIR-V at startup, dispatch per frame).
-The other three are entirely owned by Khronos + Mesa-and-friends +
-vendor drivers. The redesign in §3.1 specifically eliminated the
-last bit of host code we still had per frame; the layer is now
-substantially thinner than what the previous version of this spec
-described.
+The Fresco extension layer owns orchestration. The device backend owns
+shader compilation and submission; on native RDNA4 this is Atrium code.
 
 ### 3.4 Extensibility model
 
@@ -841,22 +892,14 @@ AX_TREE_FOCUS_CHANGE node_id
 Land in D5 alongside `pergola-ax`. Real differentiator vs. desktop
 Linux's fragmented AT-SPI.
 
-## 4. The "raw GPU access" escape hatch — and why we mostly don't need it
+## 4. Engines and compute applications
 
-Some workloads cannot fit any extensible scene model: graphics
-research, custom-shader-heavy demos, things that invent new
-techniques.
-
-Our position: **for the appliance-OS target Atrium serves, this is
-acceptable to leave unsupported.** The categories are narrow
-(probably <1% of intended apps), and the architectural cost of
-sanctioning raw GPU access for arbitrary apps is high (every
-security property in §1 weakens).
-
-If/when we need to support such a case (e.g. for system services
-like Fresco's own diagnostics), we'd add a sanctioned, signed-only
-"system extension" path — same tier-1 trust as the built-ins. We
-do NOT plan to expose raw Vulkan to general apps.
+An engine can bring its own renderer through the Khronos loader and Atrium’s
+native Vulkan ICD. Its jailed worker submits validated work through the broker.
+Fresco composes the presented image. This interface also serves compute clients.
+A retained physical scene is the higher-level contract for applications that
+delegate image formation to Fresco. Each contract has its own capability and
+correctness gates.
 
 ## 5. Implementation plan
 
@@ -941,52 +984,13 @@ scenegraph rasterizers (bypassing Vulkan) become a performance
 optimization for specific platforms, not a portability
 requirement.
 
-## 6. What this stack is deliberately NOT
+## 6. Implementation boundaries
 
-A useful list to keep us honest:
+The renderer consumes Vulkan. Atrium owns its native AMD driver and mediated
+ICD; host Vulkan implementations such as RADV and MoltenVK are available for
+development and comparison. The extension bundles in §3 are an option for
+retained operations. An engine using the application Vulkan contract can supply
+its own SPIR-V and pipelines within the capabilities the ICD implements.
 
-- **Not a Vulkan replacement.** We sit ABOVE Vulkan; we don't
-  compete with it.
-- **Not a Mesa replacement.** We CONSUME Mesa (and proprietary
-  Vulkan drivers); we don't reimplement the GPU-driver layer.
-- **Not a NIR / SPIR-V competitor.** We don't standardize an IR;
-  we use SPIR-V via Vulkan.
-- **Not a Wayland replacement that just renames things.** Wayland
-  apps still allocate their own GPU buffers and drive their own
-  GPU pipelines; the compositor stitches finished buffers. Atrium
-  apps emit scene structure; the compositor IS the renderer. Two
-  fundamentally different layering decisions.
-- **Not a games platform that runs Steam titles unmodified.**
-  Engines (UE, Godot, Unity if/when) need to port their renderer
-  backend to ship a SPIR-V bundle implementing their ops in our
-  manifest format (per §3.4). The port is bounded — one bundle,
-  no per-vendor work, no per-app work, the engine's app-facing
-  API is unchanged — but it is not zero. Apps already targeting a
-  ported engine run on Atrium without modification. Apps using an
-  unported engine don't run until someone ports it; this is the
-  standard cost of any new platform's first decade.
-- **Not a host-extension architecture.** Per the §3.1 redesign,
-  there is no dlopen path for arbitrary `.so` files into
-  fresco-server. Extensions are SPIR-V bundles. The host shim
-  carries a small closed set of CPU-bound preprocessors
-  (`shape_text`, `decode_image`, etc.) that extension authors
-  cannot extend. This is a deliberate constraint.
-- **Not a third-party-extension marketplace.** We don't preclude
-  it (the §3.5 trust model now permits user-installed bundles
-  safely), but we're not building one. Bundles ship with engines,
-  vendor packages, or curated distributions.
-
-## 7. Strategic verdict
-
-This stack is the right answer **if Atrium's target is a curated
-appliance OS with native or engine-ported apps**, which is what
-the Karythra-OS direction and Atrium-on-FreeBSD development
-imply.
-
-It is the wrong answer if Atrium is meant as a desktop Linux
-replacement that runs Firefox unchanged. We've structurally
-precluded that path.
-
-The bet: small-app-surface + Vulkan-as-bottom-contract + curated
-engine extensions covers the design space we actually care about,
-without requiring us to write or maintain a Mesa-equivalent.
+Fresco's host process loads the curated CPU preprocessors described in §3.1.
+Extensions ship SPIR-V and manifests and follow the trust policy in §3.5.

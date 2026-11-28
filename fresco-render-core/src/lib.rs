@@ -9,6 +9,7 @@
 
 mod mesh;
 pub mod pack;
+pub mod physical;
 pub mod sprites;
 pub mod record;
 pub mod stream;

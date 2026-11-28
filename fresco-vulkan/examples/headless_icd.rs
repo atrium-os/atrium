@@ -79,6 +79,7 @@ fn main() -> std::process::ExitCode {
         position: [128.0, 128.0],
         size:     [96.0, 96.0],
         color:    [1.0, 0.0, 0.0, 1.0],
+        ..SceneNode::default()
     }]);
     if let Err(e) = r.render_to_buffer() {
         eprintln!("  GAP render_to_buffer: {e:#}");

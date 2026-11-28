@@ -15,6 +15,7 @@
 
 mod renderer;
 mod headless;
+pub mod physical;
 mod pipeline;
 mod resource;
 mod frame;

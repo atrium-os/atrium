@@ -174,6 +174,8 @@ pub struct HeadlessRenderer {
     path_nodes:      Vec<PathNode>,
     glyph_run_batches: Vec<GlyphRunBatch>,
 
+    physical_trace: Option<crate::physical::TraceKernel>,
+
     /// Last instance count we logged; suppresses spam.
     last_logged_count: u32,
 }
@@ -251,8 +253,41 @@ impl HeadlessRenderer {
             texture_batches: Vec::new(),
             path_nodes:   Vec::new(),
             glyph_run_batches: Vec::new(),
+            physical_trace: None,
             last_logged_count: u32::MAX,
         })
+    }
+
+    /// Vulkan device selected for this renderer.
+    pub fn physical_device_name(&self) -> String {
+        // SAFETY: the instance owns this physical device.
+        let props = unsafe { self.instance.get_physical_device_properties(self.physical_device) };
+        props.device_name_as_c_str().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+
+    /// Geometry and albedo bytes written into the Vulkan scene buffer since creation.
+    pub fn physical_triangle_upload_bytes(&self) -> u64 {
+        self.physical_trace.as_ref().map_or(0, |t| t.triangle_upload_bytes)
+    }
+
+    /// Integrate diffuse surface radiance into a top-down linear RGBA32F image.
+    pub fn trace_physical(&mut self, triangles: &[crate::physical::TraceTriangle],
+                          view: &crate::physical::TraceView, samples: u32,
+                          max_bounces: u32) -> Result<Vec<[f32; 4]>> {
+        crate::physical::validate(self.extent, triangles, view, samples, max_bounces)?;
+        if self.physical_trace.is_none() {
+            // SAFETY: the renderer owns the instance, device and selected queue family.
+            let (props, families) = unsafe {
+                (self.instance.get_physical_device_memory_properties(self.physical_device),
+                 self.instance.get_physical_device_queue_family_properties(self.physical_device))
+            };
+            anyhow::ensure!(families[self.queue_family as usize].queue_flags.contains(vk::QueueFlags::COMPUTE),
+                            "the selected Vulkan queue lacks compute support");
+            self.physical_trace = Some(crate::physical::TraceKernel::new(
+                &self.device, &props, self.queue_family, self.extent)?);
+        }
+        self.physical_trace.as_mut().context("missing trace pipeline")?
+            .draw(self.queue, triangles, view, samples, max_bounces)
     }
 
     /// AOT-compile every op in `bundle_path` and register by op-id.
@@ -862,6 +897,7 @@ impl Drop for HeadlessRenderer {
     fn drop(&mut self) {
         unsafe {
             let _ = self.device.device_wait_idle();
+            drop(self.physical_trace.take());
             for (_, r) in self.resources.drain() {
                 match r {
                     Resource::Texture(t) => t.destroy(&self.device),
@@ -1053,7 +1089,7 @@ fn create_image_view(
     Ok(unsafe { device.create_image_view(&info, None) }?)
 }
 
-fn create_buffer(
+pub(crate) fn create_buffer(
     device:    &ash::Device,
     mem_props: &vk::PhysicalDeviceMemoryProperties,
     size:      vk::DeviceSize,
@@ -1063,13 +1099,26 @@ fn create_buffer(
     let info = vk::BufferCreateInfo::default()
         .size(size).usage(usage)
         .sharing_mode(vk::SharingMode::EXCLUSIVE);
-    let buf = unsafe { device.create_buffer(&info, None) }?;
-    let req = unsafe { device.get_buffer_memory_requirements(buf) };
-    let mem_type = find_memory_type(mem_props, req.memory_type_bits, props)?;
-    let alloc = vk::MemoryAllocateInfo::default()
-        .allocation_size(req.size).memory_type_index(mem_type);
-    let memory = unsafe { device.allocate_memory(&alloc, None) }?;
-    unsafe { device.bind_buffer_memory(buf, memory, 0) }?;
+    // SAFETY: the buffer and any allocated memory remain owned here until
+    // binding succeeds. On failure they have never been submitted to a queue.
+    let (buf, memory) = unsafe {
+        let buf = device.create_buffer(&info, None)?;
+        let req = device.get_buffer_memory_requirements(buf);
+        let allocation = find_memory_type(mem_props, req.memory_type_bits, props).and_then(|kind| {
+            let alloc = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(kind);
+            Ok(device.allocate_memory(&alloc, None)?)
+        });
+        let memory = match allocation {
+            Ok(memory) => memory,
+            Err(e) => { device.destroy_buffer(buf, None); return Err(e); }
+        };
+        if let Err(e) = device.bind_buffer_memory(buf, memory, 0) {
+            device.destroy_buffer(buf, None);
+            device.free_memory(memory, None);
+            return Err(e.into());
+        }
+        (buf, memory)
+    };
     Ok((buf, memory))
 }
 
@@ -1219,15 +1268,8 @@ mod tests {
 
         assert_eq!(pixels.len(), 64 * 64 * 4);
 
-        /* Every pixel must match the cleared color. Drivers may swizzle
-         * BGRA8 differently — check just the RGB channels with a
-         * tolerance for sRGB rounding. */
-        let mut nonred = 0;
-        for px in pixels.chunks_exact(4) {
-            if px[0] < 0xF0 || px[1] > 0x10 || px[2] > 0x10 {
-                nonred += 1;
-            }
-        }
+        // Red and opaque are endpoints in both linear and sRGB encoding.
+        let nonred = pixels.chunks_exact(4).filter(|px| *px != color).count();
         assert_eq!(nonred, 0, "expected all-red, found {nonred} divergent pixels");
     }
 
