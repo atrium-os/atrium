@@ -137,6 +137,11 @@ impl ResourceTable {
         self.memories.get(&id)
     }
 
+    /// The native worker allocates images separately from buffers.
+    pub fn image_in_region(&self, region: ResourceId) -> bool {
+        self.images.values().any(|image| image.backing_region == region)
+    }
+
     /// Insert an image record.
     pub fn insert_image(&mut self, id: ResourceId, rec: ImageRecord) {
         self.images.insert(id, rec);

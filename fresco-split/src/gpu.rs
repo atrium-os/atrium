@@ -66,38 +66,179 @@ pub enum GpuMsg {
     // ── app → broker ──────────────────────────────────────────────
     /// Load the first `bytes` of the upload slot (code header + machine
     /// code) as code object `id`. Answered by `CodeOk`.
-    Code { id: u32, bytes: u32 },
+    Code {
+        id: u32,
+        bytes: u32,
+    },
     /// Make buffer `id` of `bytes` in this context's VM. Answered by
     /// `BufferOk` with the staging slot as its fd.
-    Buffer { id: u32, bytes: u32 },
+    Buffer {
+        id: u32,
+        bytes: u32,
+    },
     /// Free buffer `id`. No answer.
-    Free { id: u32 },
+    Free {
+        id: u32,
+    },
     /// Copy `bytes` at `offset` of buffer `id`'s staging slot into the
     /// buffer. No answer: later work sees it.
-    Write { id: u32, offset: u32, bytes: u32 },
+    Write {
+        id: u32,
+        offset: u32,
+        bytes: u32,
+    },
     /// Copy `bytes` at `offset` of buffer `id` into its staging slot.
     /// Answered by `ReadDone`.
-    Read { id: u32, offset: u32, bytes: u32 },
+    Read {
+        id: u32,
+        offset: u32,
+        bytes: u32,
+    },
     /// Run the first `bytes` of the work slot (whole records) and answer
     /// `Done` or `Lost` with `fence`.
-    Submit { fence: u32, bytes: u32 },
+    Submit {
+        fence: u32,
+        bytes: u32,
+    },
+
+    /// Packed position VS and constant-colour FS, with RGBA IEEE f32 bits.
+    GraphicsPipeline {
+        id: u32,
+        rgba: [u32; 4],
+    },
+    GraphicsTarget {
+        id: u32,
+        width: u32,
+        height: u32,
+    },
+    FreeGraphicsPipeline {
+        id: u32,
+    },
+    FreeGraphicsTarget {
+        id: u32,
+    },
+    /// One GraphicsDraw copied out of the shared work slot.
+    Render {
+        fence: u32,
+        bytes: u32,
+    },
 
     // ── broker → app ──────────────────────────────────────────────
     /// The first record: the broker's GPU architecture (the id code
     /// headers must carry; `atrium_gpu_app::ARCH_RDNA4` is 1), and the
     /// upload and work slots, which follow as fds.
-    Hello { arch: u32, upload_bytes: u32, work_bytes: u32 },
-    CodeOk { id: u32 },
+    Hello {
+        arch: u32,
+        upload_bytes: u32,
+        work_bytes: u32,
+    },
+    GraphicsReady {
+        id: u32,
+    },
+    CodeOk {
+        id: u32,
+    },
     /// Buffer `id` is at `va` in this context's VM; its staging slot of
     /// `bytes` is the fd.
-    BufferOk { id: u32, va: u64, bytes: u32 },
-    ReadDone { id: u32 },
-    Done { fence: u32 },
+    BufferOk {
+        id: u32,
+        va: u64,
+        bytes: u32,
+    },
+    ReadDone {
+        id: u32,
+    },
+    Done {
+        fence: u32,
+    },
     /// The work behind `fence` hung or faulted (`errno`, usually EIO). The
     /// context is gone and the broker closes the connection.
-    Lost { fence: u32, errno: u32 },
+    Lost {
+        fence: u32,
+        errno: u32,
+    },
     /// The broker refused the last record and closes the connection.
-    Refused { reason: u32, detail: u32 },
+    Refused {
+        reason: u32,
+        detail: u32,
+    },
+}
+
+fn rgba(bits: [u32; 4]) -> Result<[u32; 4], Refused> {
+    bits.iter()
+        .all(|&v| (0.0..=1.0).contains(&f32::from_bits(v)))
+        .then_some(bits)
+        .ok_or(Refused("graphics RGBA"))
+}
+
+/// One nonindexed triangle followed by a full tightly packed RGBA8 copy.
+/// All handles refer to objects on this F6 connection; offsets are in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphicsDraw {
+    pub pipeline: u32,
+    pub target: u32,
+    pub vertex_buffer: u32,
+    pub vertex_offset: u64,
+    pub first_vertex: u32,
+    pub vertex_count: u32,
+    pub readback_buffer: u32,
+    pub readback_offset: u64,
+    pub clear_rgba: [u32; 4],
+}
+impl GraphicsDraw {
+    pub const BYTES: usize = 56;
+    pub fn encode(&self) -> [u8; Self::BYTES] {
+        let [r, g, b, a] = self.clear_rgba;
+        let words = [
+            self.pipeline,
+            self.target,
+            self.vertex_buffer,
+            self.vertex_offset as u32,
+            (self.vertex_offset >> 32) as u32,
+            self.first_vertex,
+            self.vertex_count,
+            self.readback_buffer,
+            self.readback_offset as u32,
+            (self.readback_offset >> 32) as u32,
+            r,
+            g,
+            b,
+            a,
+        ];
+        let mut out = [0; Self::BYTES];
+        for (dst, word) in out.chunks_exact_mut(4).zip(words) {
+            dst.copy_from_slice(&word.to_le_bytes());
+        }
+        out
+    }
+    pub fn decode(bytes: &[u8]) -> Result<Self, Refused> {
+        let (words, tail) = bytes.as_chunks::<4>();
+        let words: &[[u8; 4]; 14] = words
+            .try_into()
+            .map_err(|_| Refused("graphics record size"))?;
+        let [pipeline, target, vertex_buffer, vlo, vhi, first_vertex, vertex_count, readback_buffer, rlo, rhi, r, g, b, a] =
+            words.map(u32::from_le_bytes);
+        if !tail.is_empty()
+            || pipeline >= MAX_CODES
+            || target >= MAX_CODES
+            || vertex_buffer >= MAX_BUFFERS
+            || readback_buffer >= MAX_BUFFERS
+            || vertex_count != 3
+        {
+            return Err(Refused("graphics record fields"));
+        }
+        Ok(Self {
+            pipeline,
+            target,
+            vertex_buffer,
+            vertex_offset: u64::from(vlo) | u64::from(vhi) << 32,
+            first_vertex,
+            vertex_count,
+            readback_buffer,
+            readback_offset: u64::from(rlo) | u64::from(rhi) << 32,
+            clear_rgba: rgba([r, g, b, a])?,
+        })
+    }
 }
 
 mod kind {
@@ -107,6 +248,12 @@ mod kind {
     pub const WRITE: u32 = 0x304;
     pub const READ: u32 = 0x305;
     pub const SUBMIT: u32 = 0x306;
+    pub const GRAPHICS_PIPELINE: u32 = 0x307;
+    pub const GRAPHICS_TARGET: u32 = 0x308;
+    pub const FREE_PIPELINE: u32 = 0x309;
+    pub const FREE_TARGET: u32 = 0x30a;
+    pub const RENDER: u32 = 0x30b;
+    pub const GRAPHICS_READY: u32 = 0x387;
     pub const HELLO: u32 = 0x380;
     pub const CODE_OK: u32 = 0x381;
     pub const BUFFER_OK: u32 = 0x382;
@@ -126,6 +273,12 @@ impl GpuMsg {
             GpuMsg::Write { id, offset, bytes } => (WRITE, id, &[offset, bytes]),
             GpuMsg::Read { id, offset, bytes } => (READ, id, &[offset, bytes]),
             GpuMsg::Submit { fence, bytes } => (SUBMIT, fence, &[bytes]),
+            GpuMsg::GraphicsPipeline {id,ref rgba} => (GRAPHICS_PIPELINE,id,rgba),
+            GpuMsg::GraphicsTarget {id,width,height} => (GRAPHICS_TARGET,id,&[width,height]),
+            GpuMsg::FreeGraphicsPipeline {id} => (FREE_PIPELINE,id,&[]),
+            GpuMsg::FreeGraphicsTarget {id} => (FREE_TARGET,id,&[]),
+            GpuMsg::Render {fence,bytes} => (RENDER,fence,&[bytes]),
+            GpuMsg::GraphicsReady {id} => (GRAPHICS_READY,id,&[]),
             GpuMsg::Hello { arch, upload_bytes, work_bytes } => (HELLO, 0, &[arch, upload_bytes, work_bytes]),
             GpuMsg::CodeOk { id } => (CODE_OK, id, &[]),
             GpuMsg::BufferOk { id, va, bytes } => {
@@ -155,10 +308,11 @@ impl GpuMsg {
         let r = Rec(b);
         let (k, id) = (r.get(0), r.get(1));
         let args = match k {
-            FREE | CODE_OK | READ_DONE | DONE => 0,
-            CODE | BUFFER | SUBMIT | LOST => 1,
-            WRITE | READ | REFUSED => 2,
+            FREE | CODE_OK | READ_DONE | DONE | FREE_PIPELINE | FREE_TARGET | GRAPHICS_READY => 0,
+            CODE | BUFFER | SUBMIT | LOST | RENDER => 1,
+            WRITE | READ | REFUSED | GRAPHICS_TARGET => 2,
             HELLO | BUFFER_OK => 3,
+            GRAPHICS_PIPELINE => 4,
             _ => return Err(Refused("unknown kind")),
         };
         if (2 + args..8).any(|i| r.get(i) != 0) || r.0[32..].iter().any(|&c| c != 0) {
@@ -171,6 +325,15 @@ impl GpuMsg {
         let buf_id = |v: u32| if v < MAX_BUFFERS { Ok(v) } else { Err(Refused("buffer id out of range")) };
         let size = |v: u32| if (1..=MAX_BUFFER_BYTES).contains(&v) { Ok(v) } else { Err(Refused("size out of range")) };
         Ok(match k {
+            GRAPHICS_PIPELINE => GpuMsg::GraphicsPipeline {id:code_id(id)?, rgba:rgba([r.get(2),r.get(3),r.get(4),r.get(5)])?},
+            GRAPHICS_TARGET if (1..=64).contains(&r.get(2)) && (1..=64).contains(&r.get(3)) =>
+                GpuMsg::GraphicsTarget {id:code_id(id)?,width:r.get(2),height:r.get(3)},
+            GRAPHICS_TARGET => return Err(Refused("graphics target dimensions")),
+            RENDER if r.get(2) == GraphicsDraw::BYTES as u32 => GpuMsg::Render{fence:id,bytes:r.get(2)},
+            RENDER => return Err(Refused("graphics record size")),
+            FREE_TARGET => GpuMsg::FreeGraphicsTarget{id:code_id(id)?},
+            FREE_PIPELINE => GpuMsg::FreeGraphicsPipeline{id:code_id(id)?},
+            GRAPHICS_READY => GpuMsg::GraphicsReady{id:code_id(id)?},
             CODE => GpuMsg::Code { id: code_id(id)?, bytes: size(r.get(2))? },
             BUFFER => GpuMsg::Buffer { id: buf_id(id)?, bytes: size(r.get(2))? },
             FREE => GpuMsg::Free { id: buf_id(id)? },
@@ -201,7 +364,7 @@ impl GpuMsg {
                 | GpuMsg::Free { .. }
                 | GpuMsg::Write { .. }
                 | GpuMsg::Read { .. }
-                | GpuMsg::Submit { .. }
+                | GpuMsg::GraphicsPipeline {..} | GpuMsg::GraphicsTarget {..} | GpuMsg::FreeGraphicsPipeline{..} | GpuMsg::FreeGraphicsTarget{..} | GpuMsg::Render{..} | GpuMsg::Submit { .. }
         )
     }
 }
@@ -209,6 +372,56 @@ impl GpuMsg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_graphics_records_round_trip() {
+        let rgba = [0.0, 0.2, 0.7, 1.0].map(f32::to_bits);
+        for m in [
+            GpuMsg::GraphicsPipeline { id: 1, rgba },
+            GpuMsg::GraphicsTarget {
+                id: 2,
+                width: 8,
+                height: 8,
+            },
+            GpuMsg::FreeGraphicsPipeline { id: 1 },
+            GpuMsg::FreeGraphicsTarget { id: 2 },
+            GpuMsg::Render {
+                fence: 6,
+                bytes: GraphicsDraw::BYTES as u32,
+            },
+            GpuMsg::GraphicsReady { id: 1 },
+        ] {
+            assert_eq!(GpuMsg::decode(&m.encode()).unwrap(), m);
+            assert_eq!(m.from_app(), !matches!(m, GpuMsg::GraphicsReady { .. }));
+        }
+        let draw = GraphicsDraw {
+            pipeline: 1,
+            target: 2,
+            vertex_buffer: 3,
+            vertex_offset: 12,
+            first_vertex: 2,
+            vertex_count: 3,
+            readback_buffer: 4,
+            readback_offset: 4,
+            clear_rgba: rgba,
+        };
+        assert_eq!(GraphicsDraw::decode(&draw.encode()).unwrap(), draw);
+        assert!(GraphicsDraw::decode(&draw.encode()[..52]).is_err());
+        let bad = GraphicsDraw {
+            clear_rgba: [f32::NAN.to_bits(); 4],
+            ..draw
+        };
+        assert!(GraphicsDraw::decode(&bad.encode()).is_err());
+        assert!(GpuMsg::decode(
+            &GpuMsg::GraphicsTarget {
+                id: 2,
+                width: 65,
+                height: 8
+            }
+            .encode()
+        )
+        .is_err());
+    }
 
     #[test]
     fn round_trips() {

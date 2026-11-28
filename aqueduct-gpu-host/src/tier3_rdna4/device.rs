@@ -1,7 +1,8 @@
 use super::{
     f6,
     frame::{plan, Address, Pipeline, MAX_FRAME},
-    shader, BACKEND_ID,
+    graphics_frame::{self, Target},
+    graphics_shader, shader, BACKEND_ID,
 };
 use crate::backend::Backend;
 use aqueduct_gpu::{backends::BackendId, ids::ResourceId};
@@ -20,6 +21,8 @@ use std::{
 struct Context {
     device: Option<f6::Device>,
     pipelines: HashMap<ResourceId, Pipeline>,
+    graphics: HashMap<ResourceId, u32>,
+    targets: HashMap<ResourceId, Target>,
     // F6 code slots live until VM close. Reuse identical code across pipeline lifetimes.
     code: HashMap<Vec<u8>, u32>,
     buffers: HashMap<ResourceId, (u32, Address, Shm)>,
@@ -54,6 +57,8 @@ impl Rdna4Backend {
         Ok(Self(Mutex::new(Context {
             device: Some(f6::Device::open(path)?),
             pipelines: HashMap::new(),
+            graphics: HashMap::new(),
+            targets: HashMap::new(),
             code: HashMap::new(),
             buffers: HashMap::new(),
             fence: 0,
@@ -76,6 +81,7 @@ impl Backend for Rdna4Backend {
         HandshakeResponse::CAPS_COMPUTE
             | HandshakeResponse::CAPS_SPIRV_UPLOAD
             | HandshakeResponse::CAPS_CHECKED_COMPUTE
+            | HandshakeResponse::CAPS_CHECKED_GRAPHICS
     }
     fn max_frame_bytes(&self) -> u32 {
         MAX_FRAME
@@ -118,9 +124,65 @@ impl Backend for Rdna4Backend {
         );
         Ok(())
     }
+    fn register_graphics_pipeline(
+        &self,
+        id: ResourceId,
+        vs: &[u8],
+        fs: &[u8],
+        state: &aqueduct_gpu::Tier2PipelineStateBlob,
+    ) -> Result<(), String> {
+        graphics_frame::pipeline_state(state)?;
+        let rgba = graphics_shader::pipeline(vs, fs)?;
+        let mut ctx = self.context()?;
+        let slot = (0..MAX_CODES)
+            .find(|s| ctx.graphics.values().all(|id| id != s))
+            .ok_or("native graphics pipeline quota")?;
+        ctx.io(|d| d.graphics_resource(GpuMsg::GraphicsPipeline { id: slot, rgba }, slot))?;
+        ctx.graphics.insert(id, slot);
+        Ok(())
+    }
+    fn image_create_checked(&self, id: ResourceId, width: u32, height: u32) -> Result<(), String> {
+        let mut ctx = self.context()?;
+        let slot = (0..MAX_CODES)
+            .find(|s| ctx.targets.values().all(|t| t.slot != *s))
+            .ok_or("native graphics target quota")?;
+        ctx.io(|d| {
+            d.graphics_resource(
+                GpuMsg::GraphicsTarget {
+                    id: slot,
+                    width,
+                    height,
+                },
+                slot,
+            )
+        })?;
+        ctx.targets.insert(
+            id,
+            Target {
+                slot,
+                width,
+                height,
+            },
+        );
+        Ok(())
+    }
+    fn image_destroyed(&self, id: ResourceId) {
+        if let Ok(mut ctx) = self.context() {
+            if let Some(t) = ctx.targets.remove(&id) {
+                if let Err(e) = ctx.io(|d| d.send(GpuMsg::FreeGraphicsTarget { id: t.slot })) {
+                    log::warn!("{e}");
+                }
+            }
+        }
+    }
     fn pipeline_destroyed(&self, id: ResourceId) {
         if let Ok(mut ctx) = self.context() {
             ctx.pipelines.remove(&id);
+            if let Some(slot) = ctx.graphics.remove(&id) {
+                if let Err(e) = ctx.io(|d| d.send(GpuMsg::FreeGraphicsPipeline { id: slot })) {
+                    log::warn!("{e}");
+                }
+            }
         }
     }
     fn buffer_create_checked(&self, id: ResourceId, size: u64) -> Result<(), String> {
@@ -184,16 +246,37 @@ impl Backend for Rdna4Backend {
     }
     fn submit_frame_checked(&self, _: ResourceId, _: u64, commands: &[u8]) -> Result<bool, String> {
         let mut ctx = self.context()?;
-        let records = plan(commands, &ctx.pipelines, |id| {
-            ctx.buffers.get(&id).map(|b| b.1)
-        })?;
         let fence = ctx.fence.checked_add(1).ok_or("F6 fence space exhausted")?;
-        ctx.io(|d| d.submit(fence, &records))?;
+        let first = aqueduct_gpu::frame::FrameDecoder::new(commands)
+            .next()
+            .map_err(|e| e.to_string())?;
+        if matches!(
+            first,
+            Some((aqueduct_gpu::opcodes::FrameOp::BeginRenderPass, _))
+        ) {
+            let (draw, target) = graphics_frame::plan(
+                commands,
+                |id| ctx.targets.get(&id).copied(),
+                |id| ctx.graphics.get(&id).copied(),
+                |id| ctx.buffers.get(&id).map(|b| (b.0, b.1.size)),
+            )?;
+            ctx.io(|d| d.render(fence, &draw))?;
+            log::info!(
+                "rdna4: completed F6 graphics fence={fence} draws=1 target={}x{}",
+                target.width,
+                target.height
+            );
+        } else {
+            let records = plan(commands, &ctx.pipelines, |id| {
+                ctx.buffers.get(&id).map(|b| b.1)
+            })?;
+            ctx.io(|d| d.submit(fence, &records))?;
+            log::info!(
+                "rdna4: completed F6 compute fence={fence} dispatches={}",
+                records.len() / (3 * OP_RECORD)
+            );
+        }
         ctx.fence = fence;
-        log::info!(
-            "rdna4: completed F6 compute fence={fence} dispatches={}",
-            records.len() / (3 * OP_RECORD)
-        );
         Ok(true)
     }
     fn submit_frame(&self, fence: ResourceId, timeline: u64, commands: &[u8]) -> bool {

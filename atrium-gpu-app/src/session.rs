@@ -102,6 +102,9 @@ impl Arch for Rdna4 {
     }
 }
 
+#[cfg(feature = "graphics")]
+pub mod graphics;
+
 /// The driver under a session: one VM, buffers in it, submit and wait.
 pub trait Backend {
     /// A buffer bound in the VM.
@@ -164,6 +167,8 @@ pub struct Session<A: Arch, B: Backend> {
     bufs: HashMap<u32, Buffer<B>>,
     bytes: u64,
     lost: bool,
+    #[cfg(feature = "graphics")]
+    graphics: graphics::Resources<B::Buf>,
 }
 
 fn pages(bytes: u64) -> u64 {
@@ -176,7 +181,17 @@ impl<A: Arch, B: Backend> Session<A, B> {
     pub fn new(mut be: B) -> io::Result<Self> {
         let ring = be.alloc(RING_BYTES, true)?;
         let fence = be.alloc(PAGE, false)?;
-        Ok(Session { be, ring, fence, codes: HashMap::new(), bufs: HashMap::new(), bytes: 0, lost: false })
+        Ok(Session {
+            be,
+            ring,
+            fence,
+            codes: HashMap::new(),
+            bufs: HashMap::new(),
+            bytes: 0,
+            lost: false,
+            #[cfg(feature = "graphics")]
+            graphics: graphics::Resources::default(),
+        })
     }
 
     fn charge(&self, bytes: u64) -> Result<(), Error> {
@@ -313,6 +328,51 @@ pub mod amd {
         }
     }
 
+    impl AmdBackend {
+        fn run_queue(&mut self, ring: &Bo<'static>, dwords: u32, graphics: bool) -> io::Result<()> {
+            self.value = self
+                .value
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("syncobj timeline exhausted"))?;
+            // Other contexts can own the shared queue until their watchdog fires.
+            for attempt in 0..=4 {
+                let point = (&self.so, self.value);
+                let result = if graphics {
+                    self.vm.submit_graphics(ring, dwords, point)
+                } else {
+                    self.vm.submit(ring, dwords, ENGINE_COMPUTE, Some(point))
+                };
+                match result {
+                    Err(e) if e.raw_os_error() == Some(libc::EBUSY) && attempt < 4 => continue,
+                    result => {
+                        result?;
+                        break;
+                    }
+                }
+            }
+            self.so.wait(self.value, self.timeout_ms)
+        }
+    }
+
+    impl super::graphics::GraphicsBackend for AmdBackend {
+        fn check_graphics(&self) -> io::Result<()> {
+            let caps = self.vm.gpu().caps()?;
+            if self.is_gpusim || caps.isa_revision != 0x1201 || caps.isa_name != "gfx1201" {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "graphics needs a physical gfx1201",
+                ));
+            }
+            Ok(())
+        }
+        fn alloc_vram(&mut self, bytes: u64) -> io::Result<Bo<'static>> {
+            self.vm.alloc(bytes, atrium_gpu::amd::BO_VRAM)
+        }
+        fn run_graphics(&mut self, ring: &Bo<'static>, dwords: u32) -> io::Result<()> {
+            self.run_queue(ring, dwords, true)
+        }
+    }
+
     impl super::Backend for AmdBackend {
         type Buf = Bo<'static>;
 
@@ -331,18 +391,7 @@ pub mod amd {
             b.read(offset, out)
         }
         fn run(&mut self, ring: &Bo<'static>, dwords: u32) -> io::Result<()> {
-            self.value += 1;
-            // Another app's work may hold the shared queue for up to the
-            // watchdog's hang_ms; the driver then says EBUSY. Retry for
-            // longer than that before calling it lost.
-            let mut tries = 0;
-            loop {
-                match self.vm.submit(ring, dwords, ENGINE_COMPUTE, Some((&self.so, self.value))) {
-                    Err(e) if e.raw_os_error() == Some(libc::EBUSY) && tries < 4 => tries += 1,
-                    r => break r?,
-                }
-            }
-            self.so.wait(self.value, self.timeout_ms)
+            self.run_queue(ring, dwords, false)
         }
     }
 }
@@ -385,6 +434,57 @@ mod tests {
             self.runs.push(self.bufs[*ring].2[..dw as usize * 4].to_vec());
             if self.fail { Err(io::Error::from_raw_os_error(5)) } else { Ok(()) }
         }
+    }
+
+    #[cfg(feature = "graphics")]
+    impl graphics::GraphicsBackend for Mem {
+        fn check_graphics(&self) -> io::Result<()> {
+            Ok(())
+        }
+        fn alloc_vram(&mut self, bytes: u64) -> io::Result<usize> {
+            self.alloc(bytes, false)
+        }
+        fn run_graphics(&mut self, ring: &usize, dwords: u32) -> io::Result<()> {
+            self.run(ring, dwords)?;
+            // A marked device row lets the test distinguish physical pitch
+            // from the tightly packed application buffer after completion.
+            let target = self
+                .bufs
+                .iter_mut()
+                .find(|(_, _, data)| data.len() == 64 * 64 * 4)
+                .unwrap();
+            target.2[256..260].copy_from_slice(&[11, 22, 33, 44]);
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn graphics_session_validates_then_copies_fenced_rows() {
+        let mut s: Session<Rdna4, Mem> = Session::new(Mem::default()).unwrap();
+        let red = [1.0, 0.2, 0.2, 1.0].map(f32::to_bits);
+        let blue = [0.0, 0.0, 1.0, 1.0].map(f32::to_bits);
+        s.create_graphics_pipeline(1, red).unwrap();
+        s.create_graphics_target(2, 8, 8).unwrap();
+        s.create_buffer(3, 48).unwrap();
+        s.create_buffer(4, 268).unwrap();
+        s.write_buffer(4, 0, &[0xab; 268]).unwrap();
+        assert!(s.render(1, 2, (3, 4), (1, 3), (4, 8), blue).is_err());
+        assert!(s.render(1, 2, (3, 0), (1, 3), (4, 16), blue).is_err());
+        assert!(s.be.runs.is_empty());
+        s.render(1, 2, (3, 0), (1, 3), (4, 8), blue).unwrap();
+        assert_eq!(s.be.runs.len(), 1);
+        let mut out = [0; 268];
+        s.read_buffer(4, 0, &mut out).unwrap();
+        assert_eq!(&out[..8], &[0xab; 8]);
+        assert_eq!(&out[8..12], &[0, 0, 255, 255]);
+        assert_eq!(&out[40..44], &[11, 22, 33, 44]);
+        assert_eq!(&out[264..], &[0xab; 4]);
+        let retained = s.bytes;
+        s.free_graphics_pipeline(1).unwrap();
+        s.free_graphics_target(2).unwrap();
+        assert_eq!(s.bytes, retained - 2 * PAGE - 64 * 64 * 4);
+        assert!(s.render(1, 2, (3, 0), (1, 3), (4, 8), blue).is_err());
     }
 
     fn code() -> Vec<u8> {

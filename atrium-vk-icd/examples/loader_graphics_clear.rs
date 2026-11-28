@@ -47,90 +47,10 @@
 //!   non-0 -> see the printed step that failed.
 
 use ash::vk;
-use rspirv::binary::Assemble;
-use rspirv::spirv::{
-    AddressingModel, BuiltIn, Capability, Decoration, ExecutionMode,
-    ExecutionModel, FunctionControl, MemoryModel, StorageClass,
-};
-
-/// Vertex shader: reads `vec3` Location=0, writes `vec4(pos, 1.0)`
-/// as `gl_Position`.  Same shape as the test-suite passthrough VS
-/// but built inline so the example has no internal-test
-/// dependencies.
-fn build_passthrough_vs() -> Vec<u8> {
-    let mut b = rspirv::dr::Builder::new();
-    b.set_version(1, 0);
-    b.capability(Capability::Shader);
-    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
-
-    let void = b.type_void();
-    let f32_ty = b.type_float(32, None);
-    let i32_ty = b.type_int(32, 1);
-    let vec3 = b.type_vector(f32_ty, 3);
-    let vec4 = b.type_vector(f32_ty, 4);
-    let void_fn = b.type_function(void, vec![]);
-    let per_vertex = b.type_struct(vec![vec4]);
-    b.member_decorate(per_vertex, 0, Decoration::BuiltIn,
-        vec![rspirv::dr::Operand::BuiltIn(BuiltIn::Position)]);
-    b.member_decorate(per_vertex, 0, Decoration::Offset,
-        vec![rspirv::dr::Operand::LiteralBit32(0)]);
-    b.decorate(per_vertex, Decoration::Block, vec![]);
-    let ptr_pv = b.type_pointer(None, StorageClass::Output, per_vertex);
-    let ptr_out_vec4 = b.type_pointer(None, StorageClass::Output, vec4);
-    let ptr_in_vec3  = b.type_pointer(None, StorageClass::Input, vec3);
-    let in_pos = b.variable(ptr_in_vec3, None, StorageClass::Input, None);
-    b.decorate(in_pos, Decoration::Location,
-        vec![rspirv::dr::Operand::LiteralBit32(0)]);
-    let pv_var = b.variable(ptr_pv, None, StorageClass::Output, None);
-    let c_zero  = b.constant_bit32(i32_ty, 0u32);
-    let c_one_f = b.constant_bit32(f32_ty, 1.0f32.to_bits());
-    let main = b.begin_function(void, None, FunctionControl::NONE, void_fn).unwrap();
-    b.begin_block(None).unwrap();
-    let pos = b.load(vec3, None, in_pos, None, vec![]).unwrap();
-    let x = b.composite_extract(f32_ty, None, pos, vec![0]).unwrap();
-    let y = b.composite_extract(f32_ty, None, pos, vec![1]).unwrap();
-    let z = b.composite_extract(f32_ty, None, pos, vec![2]).unwrap();
-    let pos4 = b.composite_construct(vec4, None, vec![x, y, z, c_one_f]).unwrap();
-    let dst = b.access_chain(ptr_out_vec4, None, pv_var, vec![c_zero]).unwrap();
-    b.store(dst, pos4, None, vec![]).unwrap();
-    b.ret().unwrap();
-    b.end_function().unwrap();
-    b.entry_point(ExecutionModel::Vertex, main, "main", vec![in_pos, pv_var]);
-    let words: Vec<u32> = b.module().assemble();
-    let mut bytes = Vec::with_capacity(words.len() * 4);
-    for w in words { bytes.extend_from_slice(&w.to_le_bytes()); }
-    bytes
-}
-
-/// Fragment shader: writes a constant RGBA colour to Location=0.
-fn build_constant_color_fs(rgba: [f32; 4]) -> Vec<u8> {
-    let mut b = rspirv::dr::Builder::new();
-    b.set_version(1, 0);
-    b.capability(Capability::Shader);
-    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
-    let void = b.type_void();
-    let f32_ty = b.type_float(32, None);
-    let vec4_f32 = b.type_vector(f32_ty, 4);
-    let void_fn = b.type_function(void, vec![]);
-    let ptr_out = b.type_pointer(None, StorageClass::Output, vec4_f32);
-    let cs: Vec<_> = rgba.iter()
-        .map(|x| b.constant_bit32(f32_ty, x.to_bits())).collect();
-    let color = b.constant_composite(vec4_f32, cs);
-    let out = b.variable(ptr_out, None, StorageClass::Output, None);
-    b.decorate(out, Decoration::Location,
-               vec![rspirv::dr::Operand::LiteralBit32(0)]);
-    let main = b.begin_function(void, None, FunctionControl::NONE, void_fn).unwrap();
-    b.begin_block(None).unwrap();
-    b.store(out, color, None, vec![]).unwrap();
-    b.ret().unwrap();
-    b.end_function().unwrap();
-    b.entry_point(ExecutionModel::Fragment, main, "main", vec![out]);
-    b.execution_mode(main, ExecutionMode::OriginUpperLeft, vec![]);
-    let words: Vec<u32> = b.module().assemble();
-    let mut bytes = Vec::with_capacity(words.len() * 4);
-    for w in words { bytes.extend_from_slice(&w.to_le_bytes()); }
-    bytes
-}
+use std::fmt::Write as _;
+#[path = "../tests/common/triangle_shaders.rs"]
+mod triangle_shaders;
+use triangle_shaders::{build_constant_color_fs, build_passthrough_vs};
 
 /// Pick a memory type that satisfies `type_filter` and carries
 /// every flag in `want`.  Panics if none match.
@@ -277,10 +197,19 @@ fn main() -> std::process::ExitCode {
         .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
         .color_attachments(&color_refs);
     let subpasses = [subpass];
+    // Make the completed attachment writes visible to the following image copy.
+    let dependencies = [vk::SubpassDependency::default()
+        .src_subpass(0)
+        .dst_subpass(vk::SUBPASS_EXTERNAL)
+        .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+        .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags::TRANSFER)
+        .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
     let render_pass = unsafe { device.create_render_pass(
         &vk::RenderPassCreateInfo::default()
             .attachments(&atts)
-            .subpasses(&subpasses),
+            .subpasses(&subpasses)
+            .dependencies(&dependencies),
         None).expect("render_pass") };
     let fb_atts = [color_view];
     let framebuffer = unsafe { device.create_framebuffer(
@@ -307,11 +236,33 @@ fn main() -> std::process::ExitCode {
     let vi = vk::PipelineVertexInputStateCreateInfo::default()
         .vertex_binding_descriptions(&bindings)
         .vertex_attribute_descriptions(&attrs);
+    let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1).scissor_count(1);
+    let raster = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .line_width(1.0);
+    let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let attachments = [vk::PipelineColorBlendAttachmentState::default()
+        .color_write_mask(vk::ColorComponentFlags::RGBA)];
+    let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
+    let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
     let pl_info = vk::PipelineLayoutCreateInfo::default();
     let pl = unsafe { device.create_pipeline_layout(&pl_info, None).expect("pl") };
     let cp_info = vk::GraphicsPipelineCreateInfo::default()
         .stages(&stages)
         .vertex_input_state(&vi)
+        .input_assembly_state(&assembly)
+        .viewport_state(&viewport_state)
+        .rasterization_state(&raster)
+        .multisample_state(&multisample)
+        .color_blend_state(&blend)
+        .dynamic_state(&dynamic)
         .layout(pl)
         .render_pass(render_pass)
         .subpass(0);
@@ -396,6 +347,13 @@ fn main() -> std::process::ExitCode {
             .image_extent(vk::Extent3D { width: W, height: H, depth: 1 });
         device.cmd_copy_image_to_buffer(
             cb, color_img, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, rb, &[region]);
+        let publish = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ);
+        device.cmd_pipeline_barrier(
+            cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST,
+            vk::DependencyFlags::empty(), &[publish], &[], &[],
+        );
         device.end_command_buffer(cb).expect("end");
     }
     let cbs_to_submit = [cb];
@@ -430,7 +388,16 @@ fn main() -> std::process::ExitCode {
     // corner==blue proves the BeginRenderPass clear ran; if
     // tier-2 skipped the clear (old behaviour) it would be
     // (0,0,0,0) from the zero-allocated image.
-    let ok = center == red && corner == blue;
+    let mut raw = String::with_capacity(pixels.len() * 2);
+    for byte in &pixels {
+        write!(raw, "{byte:02x}").expect("format RGBA8 readback");
+    }
+    println!("RGBA8 {W}x{H} {raw}");
+    let covered = pixels.chunks_exact(4).filter(|p| *p == red).count();
+    let cleared = pixels.chunks_exact(4).filter(|p| *p == blue).count();
+    println!("coverage: {covered} red, {cleared} blue");
+    let ok = center == red && corner == blue
+        && covered > 1 && cleared > 1 && covered + cleared == (W * H) as usize;
 
     // ── Cleanup. ────────────────────────────────────────────────
     unsafe {

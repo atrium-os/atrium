@@ -551,6 +551,20 @@ Memory creation returns the corresponding `Result<MemoryCreateResponse, String>`
 The worker accepts up to 1,024 live session resources. Destroying an object
 releases its table slot. A pipeline uses validated SPIR-V uploaded on the same connection.
 
+The offscreen graphics profile additionally advertises `CAPS_CHECKED_GRAPHICS`
+(bit 6). Image creation takes the same checked acknowledgement and reserves
+dedicated backing for one single-sample RGBA8 target up to 64 × 64. A graphics
+pipeline references its uploaded vertex and fragment modules in that order.
+The checked `BeginRenderPass` extends the 12-byte body with the four little-endian
+float32 clear components and the four little-endian render-area fields (x, y,
+width, height). The worker accepts a full target clear, a pipeline bind, a full
+viewport and scissor, a packed float3 vertex binding, one nonindexed triangle,
+end of pass, a full tightly packed image-to-buffer copy, and a transfer-write
+to host-read memory barrier. The checked final barrier encodes five u32 fields:
+source stage, destination stage, memory barrier count of one, source access,
+and destination access. Acknowledgement follows device completion and copy.
+The client reads the resulting bytes through the bound session buffer.
+
 `OP_GPU_BUNDLE_LOAD` and `OP_GPU_BUNDLE_UNLOAD` are the lifecycle
 hooks for third-party scene-graph bundles (§7.3). LOAD takes a CAS
 hash of the manifest (which transitively references shader hashes,

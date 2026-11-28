@@ -229,8 +229,10 @@ dependencies = [
 name = "atrium-gpu-app"
 version = "0.1.0"
 dependencies = [
+ "atrium-gir",
  "atrium-gpu-rs",
  "atrium-rdna4-cmd",
+ "atrium-rdna4-compiler",
  "libc",
 ]
 

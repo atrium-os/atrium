@@ -157,3 +157,32 @@ evidence directory. Source builds after the paired archive use
 `chroot -u/-g/-G` to run the grant and launch without a login shell.
 On the development guest that credential drop returned uid 1001 and
 gid 1002 and the grant was acknowledged by Portcullis.
+
+### Offscreen Vulkan triangle
+
+On the Mac, `sh scripts/vaahana-amd64-dev/vulkan/triangle-reference.sh "$evidence"`
+renders the triangle through the Khronos loader and Atrium's Tier-2 software
+renderer. Its tightly packed 8×8 RGBA8 frame has eight red pixels, 56 blue
+pixels, and SHA-256 `22ec51fda9d1fbea7289eaa612e9c3b7bdd0bc477cdeab016940c73a99e8df8e`.
+The sample seeds its 256-byte destination before drawing. Each run prints
+the mapped bytes and stores the extracted frame as `rgba8.raw`.
+
+Pass `triangle` as the fourth argument to `vulkan/build.sh` to produce
+the guest kit. The `atrium-vulkan-triangle.tgz` archive includes the signed-app installer, both
+executors, updated compositor, and both Vulkan samples. Extract it into a
+root-private directory on the commissioned guest. From its `atrium-vulkan`
+directory, install the userspace bundles with `sh install.sh native`, then run
+`sh service/install-frescod-completion.sh` and reboot cleanly. After reboot
+run `sh service/install-frescod-completion.sh verify-boot`. Use the console
+helper above to run `run_stage triangle-control sh "$pkg/verify.sh" control triangle`.
+Save the guest evidence path printed by that run for the physical check.
+
+During the reserved physical run, the operator attaches the matched driver,
+saves the current value of `dev.atrium_gpu_amd.0.isolation.gfx_queues`, and
+enables that setting for the draw. Run
+`run_stage triangle-native sh "$pkg/verify.sh" native triangle "$control_evidence"`
+before restoring the original setting and releasing the device. The gate
+compares all 256 native bytes with both software runs and checks fresh
+kernel messages for a physical GFX queue with submissions and a completed
+fence. Keep the client, broker, readback, installed hashes and new kernel
+messages from the evidence directory.

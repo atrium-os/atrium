@@ -143,3 +143,30 @@ and no userspace interrupt. The driver supplies the interrupt that signals the
 submission syncobj. Gpusim uses its six-body-dword packet and raises the interrupt
 from that packet. Device discovery selects the form for each VM. F6 answers
 `DONE` only after its bounded syncobj wait succeeds.
+
+
+### Offscreen RGBA8 graphics
+
+Each F6 connection owns separate graphics pipeline and target tables. A
+pipeline describes a packed XYZ position input and a constant fragment color
+supplied as four finite floats in [0, 1]. Frescod compiles both stages from
+these typed inputs and checks the NGG and pixel shader ABIs. The vertex stage
+takes binding zero, location zero, stride 12, attribute offset zero, and a
+per-vertex R32G32B32_SFLOAT. The client receives only a pipeline handle.
+Targets are RGBA8 UNORM, single-sample, and 1–64 pixels per edge.
+
+A render message carries a fence and one 56-byte work record. The record
+names the pipeline, target, vertex buffer and readback buffer. It gives the
+first vertex, three-vertex count, binding and readback byte offsets, and the
+clear color. Before drawing, the service checks the complete vertex and
+readback windows against the connection's live buffers and charges the
+physical storage to that context. It clears a private linear 64×64 target
+and submits a broker-built indirect buffer to a strict graphics-family queue
+on the physical gfx1201 adapter. After the GPU fence, the service copies the
+logical rows from the 256-byte pitch into the tightly packed readback buffer
+and answers DONE. The caller can then read its buffer through ordinary F6
+staging. Both object kinds have explicit release messages.
+
+Host protocol and session tests cover these operations using a marked device
+row to check pitch and copy boundaries. Both reference and hardware runs use the same loader graphics clear app,
+with explicit Vulkan state and a full-image readback.

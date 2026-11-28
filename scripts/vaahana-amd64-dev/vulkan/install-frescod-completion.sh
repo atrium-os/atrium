@@ -14,6 +14,8 @@ grep -Eq '^path[[:space:]]*=[[:space:]]*"/usr/local/bin/atrium-frescod"$' "$serv
 grep -Fq '"/atrium/sockets/fresco-gpu/fresco-gpu.sock"' "$service"
 while read -r expected name; do test "$(sha256 -q "$name")" = "$expected"; done < SHA256SUMS
 old=3333549af78f650dd20974151c924ea82b91ba4fdb041835e78a8ba5bc09d351
+# The compute-verified service is the base for the offscreen graphics update.
+compute=656fd8564a34cd4276d4bd6adf93fe82e371000fcfa6ce5e42d162bfd4f7c2da
 new=$(sha256 -q frescod)
 test "$new" != "$old"
 src=/usr/local/bin/frescod
@@ -22,7 +24,7 @@ for dest in "$src" "$exe"; do
     test -f "$dest" && test ! -L "$dest"
     test "$(stat -f '%u:%g' "$dest")" = 0:0
     actual=$(sha256 -q "$dest")
-    case "$actual" in "$old"|"$new") ;; *) echo "unexpected compositor $dest $actual" >&2; exit 1 ;; esac
+    case "$actual" in "$old"|"$compute"|"$new") ;; *) echo "unexpected compositor $dest $actual" >&2; exit 1 ;; esac
     echo "$dest before $actual"
 done
 test "$(stat -f %Lp "$src")" = 755 && test "$(stat -f %Lp "$exe")" = 555
@@ -50,8 +52,8 @@ sysctl -n kern.boottime > boot-before.txt
 config_hashes > config-before.txt
 # Both preimages were validated before replacement. An interrupted install
 # may safely resume when either path already contains the new image.
-if [ "$(sha256 -q "$src")" = "$old" ]; then install -S -m 0755 -o root -g wheel frescod "$src"; fi
-if [ "$(sha256 -q "$exe")" = "$old" ]; then install -S -m 0555 -o root -g wheel frescod "$exe"; fi
+if [ "$(sha256 -q "$src")" != "$new" ]; then install -S -m 0755 -o root -g wheel frescod "$src"; fi
+if [ "$(sha256 -q "$exe")" != "$new" ]; then install -S -m 0555 -o root -g wheel frescod "$exe"; fi
 test "$(sha256 -q "$src")" = "$new" && test "$(sha256 -q "$exe")" = "$new"
 sha256 "$src" "$exe"
 echo 'FRESCOD_COMPLETION_INSTALLED'

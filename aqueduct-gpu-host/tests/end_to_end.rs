@@ -1030,3 +1030,46 @@ fn checked_compute_preserves_device_failure_and_fence_order() {
     drop(client);
     worker.join().unwrap().unwrap();
 }
+
+#[test]
+fn checked_graphics_reports_image_failure_and_prevents_backing_aliases() {
+    use aqueduct_gpu::{backends::BackendId, ids::ResourceId, payloads::{HandshakeResponse as H, ImageCreatePayload, BufferCreatePayload}};
+    use aqueduct_gpu_host::{Backend, Session};
+    use std::os::unix::net::UnixStream;
+
+    struct Targets;
+    impl Backend for Targets {
+        fn identity(&self) -> BackendId { BackendId::new(GpuVendor::Software, 0) }
+        fn caps(&self) -> u64 { H::CAPS_CHECKED_COMPUTE | H::CAPS_CHECKED_GRAPHICS }
+        fn max_frame_bytes(&self) -> u32 {4096}
+        fn max_fences_inflight(&self) -> u32 {1}
+        fn allocate_memory(&self, _:u64,_:u8) -> [u8;32] {[0;32]}
+        fn submit_frame(&self,_:ResourceId,_:u64,_:&[u8]) -> bool {false}
+        fn image_create_checked(&self,_:ResourceId,width:u32,_:u32) -> Result<(),String> {
+            if width == 7 {Err("device could not allocate target".into())} else {Ok(())}
+        }
+    }
+    let (app,worker) = UnixStream::pair().unwrap();
+    app.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let s = Session::new(Connection::wrap(worker).unwrap(),Arc::new(Targets));
+    let worker = thread::spawn(move || s.run());
+    let mut c = GpuClient::new(Connection::wrap(app).unwrap());
+    c.handshake(ClientKind::VulkanIcd).unwrap();
+    assert!(c.checked_graphics());
+    let mem = c.allocate_memory(256,MemoryUsage::BufferBacking).unwrap().region_id;
+    let target = ImageCreatePayload {image_id:ResourceId(0),backing_region:mem,region_offset:0,
+        format:37,width:8,height:8,depth:1,mip_levels:1,array_layers:1,usage:0x11};
+    let buffer = BufferCreatePayload {buffer_id:ResourceId(0),backing_region:mem,region_offset:0,size:4,usage:0x80};
+    assert!(c.create_image(ImageCreatePayload{width:7,..target.clone()}).is_err());
+    assert!(c.create_image(ImageCreatePayload{width:9,..target.clone()}).is_err());
+    let image = c.create_image(target.clone()).unwrap();
+    assert!(c.create_buffer(buffer.clone()).is_err());
+    assert!(c.create_image(target.clone()).is_err());
+    c.destroy_image(image).unwrap();
+    let buf = c.create_buffer(buffer).unwrap();
+    assert!(c.create_image(target.clone()).is_err());
+    c.destroy_buffer(buf).unwrap();
+    assert!(c.create_image(target).is_ok());
+    drop(c);
+    worker.join().unwrap().unwrap();
+}

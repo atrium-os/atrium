@@ -83,11 +83,20 @@ did both kernel modules. The operator restored the original host GPU,
 audio and bridge drivers and released the shared lock at 20:40:38 IST.
 This run verifies the single-dispatch storage-buffer path.
 
-The next graphics comparison is `loader_graphics_clear`. Its offscreen
-8×8 RGBA8 target contains a red triangle and a blue clear color; the
-application copies it to a buffer and checks the center and corner.
-That path needs a checked three-component vertex fetch, stage and target
-handles, a graphics queue and a fenced copy into the readback buffer.
+The first application graphics comparison uses `loader_graphics_clear` with
+a single-sample offscreen 8×8 RGBA8 attachment. The app binds packed XYZ
+vertices, clears blue, calls `vkCmdDraw`, copies to a buffer seeded with
+`0xcd`, waits, and reads back through the loader. The Mac Tier-2 reference
+contains eight red pixels and 56 blue pixels. The SHA-256 of the 256 tightly
+packed bytes is `22ec51fda9d1fbea7289eaa612e9c3b7bdd0bc477cdeab016940c73a99e8df8e`.
+The guest software control and R9700 gate compare every byte to this reference.
+
+The RDNA4 worker checks that the vertex shader writes its location-zero XYZ
+input and W=1 to Position and that the fragment shader writes a constant RGBA
+value to location zero. The F6 service compiles the corresponding GIR stages
+and uses a graphics-family queue in the app's GPU VM for rasterization. Once
+the hardware fence completes, the service packs logical rows from the physical
+attachment into the app's readback buffer. See [the F6 graphics protocol](gpu-app-path-f6.md#offscreen-rgba8-graphics).
 
 ## 1. Goals and non-goals
 

@@ -46,13 +46,20 @@ install_bundle() {
     opifex install "$work/$1"
     test -s "/var/lib/atrium/apps/$1/content.index"
 }
-install -d "$work/$app/bin" "$work/$app/lib" "$work/$app/usr/share/vulkan/icd.d"
-install -m 0755 bin/loader_compute_roundtrip "$work/$app/bin/"
-install -m 0644 lib/libvulkan.so.1 lib/libatrium_vk_icd.so "$work/$app/lib/"
-install -m 0644 atrium_icd.json "$work/$app/usr/share/vulkan/icd.d/"
-install -m 0644 app.toml "$work/$app/atrium.toml"
-install_bundle "$app"
-sh ./as-atriumdev.sh /usr/local/bin/portcullis policy grant "$app" </dev/null
+install_client() {
+    application=$1
+    program=$2
+    manifest=$3
+    install -d "$work/$application/bin" "$work/$application/lib" "$work/$application/usr/share/vulkan/icd.d"
+    install -m 0755 "bin/$program" "$work/$application/bin/"
+    install -m 0644 lib/libvulkan.so.1 lib/libatrium_vk_icd.so "$work/$application/lib/"
+    install -m 0644 atrium_icd.json "$work/$application/usr/share/vulkan/icd.d/"
+    install -m 0644 "$manifest" "$work/$application/atrium.toml"
+    install_bundle "$application"
+    sh ./as-atriumdev.sh /usr/local/bin/portcullis policy grant "$application" </dev/null
+}
+install_client "$app" loader_compute_roundtrip app.toml
+if [ -f triangle.toml ]; then install_client org.atrium.vulkan.triangle loader_graphics_clear triangle.toml; fi
 install -d "$work/$worker/bin"
 install -m 0755 bin/aqueduct-gpu-host "$work/$worker/bin/aqueduct-gpu-worker"
 install -m 0755 bin/atrium-spv-compile "$work/$worker/bin/"

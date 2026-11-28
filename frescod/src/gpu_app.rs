@@ -261,7 +261,10 @@ fn context(c: &Chan) -> String {
             Err(e) => return e.to_string(),
         };
         rate.take();
-        let fence = if let GpuMsg::Submit { fence, .. } = m { fence } else { 0 };
+        let fence = match m {
+            GpuMsg::Submit { fence, .. } | GpuMsg::Render { fence, .. } => fence,
+            _ => 0,
+        };
         let (reply, fd) = match serve_one(&mut s, &upload, &work, &mut staging, m) {
             Ok(r) => r,
             Err(Error::Lost(e)) => {
@@ -304,6 +307,25 @@ fn serve_one(
     m: GpuMsg,
 ) -> Result<(Option<GpuMsg>, Option<std::os::fd::RawFd>), Error> {
     Ok(match m {
+        GpuMsg::GraphicsPipeline {id,rgba} => {
+            s.create_graphics_pipeline(id,rgba)?;
+            (Some(GpuMsg::GraphicsReady{id}),None)
+        }
+        GpuMsg::GraphicsTarget {id,width,height} => {
+            s.create_graphics_target(id,width,height)?;
+            (Some(GpuMsg::GraphicsReady{id}),None)
+        }
+        GpuMsg::FreeGraphicsPipeline{id} => {s.free_graphics_pipeline(id)?;(None,None)}
+        GpuMsg::FreeGraphicsTarget{id} => {s.free_graphics_target(id)?;(None,None)}
+        GpuMsg::Render{fence,bytes} => {
+            use fresco_split::gpu::GraphicsDraw;
+            let copied: [u8;GraphicsDraw::BYTES]=work.as_slice().get(span(work.len(),0,bytes)?)
+                .and_then(|s|s.try_into().ok()).ok_or(Error::Range)?;
+            let draw=GraphicsDraw::decode(&copied).map_err(|_|Error::Range)?;
+            s.render(draw.pipeline,draw.target,(draw.vertex_buffer,draw.vertex_offset),
+                (draw.first_vertex,draw.vertex_count),(draw.readback_buffer,draw.readback_offset),draw.clear_rgba)?;
+            (Some(GpuMsg::Done{fence}),None)
+        }
         GpuMsg::Code { id, bytes } => {
             // Copied out once: the app may be rewriting the slot.
             let code = upload.as_slice()[span(upload.len(), 0, bytes)?].to_vec();

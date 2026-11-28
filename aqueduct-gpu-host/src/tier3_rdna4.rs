@@ -5,6 +5,10 @@ mod f6;
 #[cfg(any(target_os = "freebsd", test))]
 mod frame;
 #[cfg(any(target_os = "freebsd", test))]
+mod graphics_frame;
+#[cfg(any(target_os = "freebsd", test))]
+mod graphics_shader;
+#[cfg(any(target_os = "freebsd", test))]
 mod shader;
 
 use aqueduct_gpu::backends::{BackendId, GpuVendor};

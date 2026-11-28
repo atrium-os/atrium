@@ -1,0 +1,8 @@
+[app]
+id = "org.atrium.vulkan.triangle"
+name = "Offscreen Vulkan triangle"
+version = "1"
+entry = "bin/loader_graphics_clear"
+
+[capabilities]
+graphics = "vulkan"

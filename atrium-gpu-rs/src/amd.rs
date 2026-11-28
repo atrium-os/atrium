@@ -564,7 +564,11 @@ impl Gpu {
     pub fn create_vm(&self) -> io::Result<Vm<'_>> {
         let mut v = VmCreate::default();
         unsafe { call(self.fd, iowr(G, 12, std::mem::size_of::<VmCreate>()), &mut v)? };
-        Ok(Vm { gpu: self, fd: v.out_fd as RawFd, queues: [AtomicI32::new(-1), AtomicI32::new(-1)] })
+        Ok(Vm {
+            gpu: self,
+            fd: v.out_fd as RawFd,
+            queues: std::array::from_fn(|_| AtomicI32::new(-1)),
+        })
     }
 
     /// Create a timeline syncobj (its fd is kqueue-able, see [`Syncobj`]).
@@ -582,7 +586,6 @@ impl Gpu {
         unsafe { call(self.fd, ior(G, 6, std::mem::size_of::<Irqs>()), &mut q)? };
         Ok(q.count)
     }
-
 }
 
 impl AsRawFd for Gpu { fn as_raw_fd(&self) -> RawFd { self.fd } }
@@ -640,7 +643,11 @@ impl Drop for GpuCtl { fn drop(&mut self) { unsafe { libc::close(self.fd) }; } }
 
 /// A VM and, made on first use, one queue fd per engine (`queues[engine]`;
 /// -1 until then). Queues are closed before the VM.
-pub struct Vm<'a> { gpu: &'a Gpu, fd: RawFd, queues: [AtomicI32; 2] }
+pub struct Vm<'a> {
+    gpu: &'a Gpu,
+    fd: RawFd,
+    queues: [AtomicI32; 3],
+}
 
 impl<'a> Vm<'a> {
     /// The device this address space belongs to.
@@ -742,8 +749,15 @@ impl<'a> Vm<'a> {
 
     /// This VM's queue fd for `engine`, made on first use. On silicon (no
     /// gfx queue family) gfx work goes to a compute queue of its own.
-    fn queue(&self, engine: u32) -> io::Result<RawFd> {
-        let slot = self.queues.get(engine as usize).ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+    fn queue(&self, engine: u32, require_graphics: bool) -> io::Result<RawFd> {
+        if engine != ENGINE_COMPUTE && engine != ENGINE_GFX {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        // A strict graphics queue must never reuse a fallback compute queue.
+        let slot = self
+            .queues
+            .get(if require_graphics { 2 } else { engine as usize })
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
         let q = slot.load(Ordering::Acquire);
         if q >= 0 {
             return Ok(q);
@@ -751,8 +765,9 @@ impl<'a> Vm<'a> {
         let family = if engine == ENGINE_GFX { QUEUE_FAMILY_GFX } else { QUEUE_FAMILY_COMPUTE };
         let mut c = QueueCreate { struct_size: std::mem::size_of::<QueueCreate>() as u32, family_id: family, ..Default::default() };
         let create = iowr(G, 79, std::mem::size_of::<QueueCreate>());
+        // SAFETY: the ioctl initializes the queue in this VM and returns its fd.
         if let Err(e) = unsafe { call(self.fd, create, &mut c) } {
-            if family != QUEUE_FAMILY_GFX || e.raw_os_error() != Some(libc::EINVAL) {
+            if require_graphics || family != QUEUE_FAMILY_GFX || e.raw_os_error() != Some(libc::EINVAL) {
                 return Err(e);
             }
             c = QueueCreate { struct_size: std::mem::size_of::<QueueCreate>() as u32, family_id: QUEUE_FAMILY_COMPUTE, ..Default::default() };
@@ -793,7 +808,30 @@ impl<'a> Vm<'a> {
         signal: Option<(&Syncobj<'_>, u64)>,
         deadline_ns: u32,
     ) -> io::Result<()> {
-        let q = self.queue(engine)?;
+        let q = self.queue(engine, false)?;
+        self.submit_on(q, ring, n_dwords, signal, deadline_ns)
+    }
+
+    /// Submit only on a real graphics-family queue. A device without that
+    /// family returns the driver error before the IB is submitted.
+    pub fn submit_graphics(
+        &self,
+        ring: &Bo<'_>,
+        n_dwords: u32,
+        signal: (&Syncobj<'_>, u64),
+    ) -> io::Result<()> {
+        let q = self.queue(ENGINE_GFX, true)?;
+        self.submit_on(q, ring, n_dwords, Some(signal), 0)
+    }
+
+    fn submit_on(
+        &self,
+        q: RawFd,
+        ring: &Bo<'_>,
+        n_dwords: u32,
+        signal: Option<(&Syncobj<'_>, u64)>,
+        deadline_ns: u32,
+    ) -> io::Result<()> {
         let pt = signal.map(|(s, v)| SyncobjPoint { syncobj_fd: s.fd, pad: 0, value: v });
         let mut s = QueueSubmit {
             struct_size: std::mem::size_of::<QueueSubmit>() as u32,

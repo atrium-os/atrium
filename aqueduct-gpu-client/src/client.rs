@@ -151,7 +151,11 @@ impl GpuClient {
     /// Create an image. ID is pre-assigned. Returns it.
     pub fn create_image(&mut self, mut params: ImageCreatePayload) -> GpuClientResult<ResourceId> {
         params.image_id = self.alloc_id()?;
-        self.send(OP_GPU_IMAGE_CREATE, 0, &params)?;
+        if self.checked_graphics() {
+            self.send_mutation(OP_GPU_IMAGE_CREATE, &params)?;
+        } else {
+            self.send(OP_GPU_IMAGE_CREATE, 0, &params)?;
+        }
         Ok(params.image_id)
     }
 
@@ -542,6 +546,12 @@ impl GpuClient {
     pub fn checked_compute(&self) -> bool {
         self.handshake.as_ref().is_some_and(|h|
             h.caps & HandshakeResponse::CAPS_CHECKED_COMPUTE != 0)
+    }
+
+    /// The executor accepts the checked offscreen graphics profile.
+    pub fn checked_graphics(&self) -> bool {
+        self.checked_compute() && self.handshake.as_ref().is_some_and(|h|
+            h.caps & HandshakeResponse::CAPS_CHECKED_GRAPHICS != 0)
     }
 
     fn send<T: serde::Serialize>(&mut self, op: u16, flags: u16, payload: &T) -> GpuClientResult<()> {

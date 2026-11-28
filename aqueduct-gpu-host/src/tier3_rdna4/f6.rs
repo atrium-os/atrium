@@ -125,6 +125,29 @@ impl Device {
         self.reply(GpuMsg::CodeOk { id })
     }
 
+    pub fn graphics_resource(&self, message: GpuMsg, id: u32) -> Result<(), String> {
+        self.send(message)?;
+        self.reply(GpuMsg::GraphicsReady { id })
+    }
+
+    pub fn render(
+        &mut self,
+        fence: u32,
+        draw: &fresco_split::gpu::GraphicsDraw,
+    ) -> Result<(), String> {
+        let bytes = draw.encode();
+        self.work
+            .as_mut_slice()
+            .get_mut(..bytes.len())
+            .ok_or("F6 graphics record too large")?
+            .copy_from_slice(&bytes);
+        self.send(GpuMsg::Render {
+            fence,
+            bytes: u32::try_from(bytes.len()).map_err(|_| "F6 graphics record length")?,
+        })?;
+        self.reply(GpuMsg::Done { fence })
+    }
+
     pub fn submit(&mut self, fence: u32, records: &[u8]) -> Result<(), String> {
         self.work
             .as_mut_slice()

@@ -198,6 +198,17 @@ pub trait Backend: Send + Sync {
         Err("backend does not support native compute pipelines".into())
     }
 
+    /// Register the two session-local shader modules with a checked graphics executor.
+    fn register_graphics_pipeline(&self, _id: ResourceId, _vs: &[u8], _fs: &[u8],
+        _state: &aqueduct_gpu::Tier2PipelineStateBlob) -> Result<(), String> {
+        Err("unsupported native graphics pipeline".into())
+    }
+
+    /// Allocate the native RGBA8 target before acknowledging its creation.
+    fn image_create_checked(&self, _id: ResourceId, _width: u32, _height: u32) -> Result<(), String> {
+        Err("unsupported native graphics target".into())
+    }
+
     /// Release the resources belonging to a pipeline.
     fn pipeline_destroyed(&self, _id: ResourceId) {}
 

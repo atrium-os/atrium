@@ -3,11 +3,20 @@
 version = 4
 
 [[package]]
+name = "atrium-gir"
+version = "0.1.0"
+dependencies = [
+ "atrium-spv-ir",
+]
+
+[[package]]
 name = "atrium-gpu-app"
 version = "0.1.0"
 dependencies = [
+ "atrium-gir",
  "atrium-gpu-rs",
  "atrium-rdna4-cmd",
+ "atrium-rdna4-compiler",
  "atrium-rdna4-isa",
  "libc",
 ]
@@ -24,7 +33,19 @@ name = "atrium-rdna4-cmd"
 version = "0.1.0"
 
 [[package]]
+name = "atrium-rdna4-compiler"
+version = "0.1.0"
+dependencies = [
+ "atrium-gir",
+ "atrium-rdna4-isa",
+]
+
+[[package]]
 name = "atrium-rdna4-isa"
+version = "0.1.0"
+
+[[package]]
+name = "atrium-spv-ir"
 version = "0.1.0"
 
 [[package]]

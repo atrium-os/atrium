@@ -166,7 +166,7 @@ impl Session {
     fn dispatch(&mut self, m: Message) -> Result<()> {
         if self.backend.caps() & HandshakeResponse::CAPS_CHECKED_COMPUTE != 0 {
             match m.op {
-                OP_GPU_BUFFER_CREATE | OP_GPU_BUFFER_WRITE | OP_GPU_PIPELINE_CREATE | OP_GPU_FENCE_CREATE | OP_GPU_SUBMIT_FRAME => {
+                OP_GPU_IMAGE_CREATE | OP_GPU_BUFFER_CREATE | OP_GPU_BUFFER_WRITE | OP_GPU_PIPELINE_CREATE | OP_GPU_FENCE_CREATE | OP_GPU_SUBMIT_FRAME => {
                     let outcome = self.checked_compute_mutation(&m).map_err(|e| e.to_string());
                     if m.flags & flag::RESPONSE_EXPECTED != 0 {
                         return self.send_response(m.op, &outcome);
@@ -176,6 +176,7 @@ impl Session {
                         Err(why) => self.send_validation_err(m.op, None, &why),
                     };
                 }
+                OP_GPU_IMAGE_DESTROY if self.backend.caps() & HandshakeResponse::CAPS_CHECKED_GRAPHICS != 0 => {}
                 OP_GPU_HANDSHAKE | OP_GPU_MEMORY_CREATE | OP_GPU_MEMORY_DESTROY |
                 OP_GPU_BUFFER_DESTROY | OP_GPU_BUFFER_READ | OP_GPU_SHADER_RESOLVE |
                 OP_GPU_SHADER_UPLOAD | OP_GPU_PIPELINE_DESTROY |
@@ -223,10 +224,26 @@ impl Session {
     /// before touching device resources or advertising a completed fence.
     fn checked_compute_mutation(&mut self, m: &Message) -> Result<()> {
         use anyhow::ensure;
-        if matches!(m.op, OP_GPU_BUFFER_CREATE | OP_GPU_PIPELINE_CREATE | OP_GPU_FENCE_CREATE) {
+        if matches!(m.op, OP_GPU_IMAGE_CREATE | OP_GPU_BUFFER_CREATE | OP_GPU_PIPELINE_CREATE | OP_GPU_FENCE_CREATE) {
             ensure!(self.table.live_count() < MAX_CHECKED_RESOURCES, "native session resource quota");
         }
         match m.op {
+            OP_GPU_IMAGE_CREATE => {
+                ensure!(self.backend.caps() & HandshakeResponse::CAPS_CHECKED_GRAPHICS != 0, "native graphics unavailable");
+                let req: ImageCreatePayload = postcard::from_bytes(&m.payload)?;
+                ResourceTable::validate_namespace(req.image_id).map_err(anyhow::Error::msg)?;
+                ensure!(self.table.get_image(req.image_id).is_none(), "image already exists");
+                ensure!(req.format == 37 && req.usage == 0x11 && req.depth == 1 && req.mip_levels == 1
+                    && req.array_layers == 1 && (1..=64).contains(&req.width) && (1..=64).contains(&req.height),
+                    "unsupported native image");
+                let mem = self.table.get_memory(req.backing_region).context("image backing memory not in session")?;
+                ensure!(req.region_offset == 0 && 4 * u64::from(req.width) * u64::from(req.height) <= mem.size
+                    && !self.table.image_in_region(req.backing_region)
+                    && !self.table.buffer_overlaps(req.backing_region, 0, mem.size), "native image requires dedicated backing");
+                self.backend.image_create_checked(req.image_id, req.width, req.height).map_err(anyhow::Error::msg)?;
+                self.table.insert_image(req.image_id, ImageRecord { backing_region: req.backing_region,
+                    width: req.width, height: req.height, depth: req.depth, format: req.format });
+            }
             OP_GPU_BUFFER_CREATE => {
                 let req: BufferCreatePayload = postcard::from_bytes(&m.payload)?;
                 ResourceTable::validate_namespace(req.buffer_id).map_err(anyhow::Error::msg)?;
@@ -234,7 +251,7 @@ impl Session {
                 let memory = self.table.get_memory(req.backing_region).context("backing memory not in session")?;
                 let end = req.region_offset.checked_add(req.size).filter(|&n| n <= memory.size)
                     .context("buffer exceeds backing memory")?;
-                ensure!(!self.table.buffer_overlaps(req.backing_region, req.region_offset, end),
+                ensure!(!self.table.image_in_region(req.backing_region) && !self.table.buffer_overlaps(req.backing_region, req.region_offset, end),
                     "native worker cannot alias Vulkan memory");
                 self.backend.buffer_create_checked(req.buffer_id, req.size).map_err(anyhow::Error::msg)?;
                 self.table.insert_buffer(req.buffer_id, BufferRecord {
@@ -251,12 +268,22 @@ impl Session {
             OP_GPU_PIPELINE_CREATE => {
                 let req: PipelineCreatePayload = postcard::from_bytes(&m.payload)?;
                 ResourceTable::validate_namespace(req.pipeline_id).map_err(anyhow::Error::msg)?;
-                ensure!(matches!(req.kind, PipelineKind::Compute) && req.shaders.len() == 1, "one compute stage required");
                 ensure!(self.table.get_pipeline(req.pipeline_id).is_none(), "pipeline already exists");
-                let shader = self.table.get_shader(req.shaders[0]).context("shader not in session")?;
-                ensure!(!shader.spirv.is_empty(), "compute pipeline requires uploaded SPIR-V");
-                let state = postcard::from_bytes(&req.state_blob).context("invalid compute pipeline state")?;
-                self.backend.register_compute_pipeline(req.pipeline_id, &shader.spirv, &state).map_err(anyhow::Error::msg)?;
+                let shader = |id| self.table.get_shader(id).filter(|s| !s.spirv.is_empty())
+                    .context("uploaded shader not in session");
+                match (req.kind, req.shaders.as_slice()) {
+                    (PipelineKind::Compute, [cs]) => {
+                        let state = postcard::from_bytes(&req.state_blob).context("invalid compute state")?;
+                        self.backend.register_compute_pipeline(req.pipeline_id, &shader(*cs)?.spirv, &state)
+                            .map_err(anyhow::Error::msg)?;
+                    }
+                    (PipelineKind::Graphics, [vs, fs]) if self.backend.caps() & HandshakeResponse::CAPS_CHECKED_GRAPHICS != 0 => {
+                        let state = postcard::from_bytes(&req.state_blob).context("invalid graphics state")?;
+                        self.backend.register_graphics_pipeline(req.pipeline_id, &shader(*vs)?.spirv, &shader(*fs)?.spirv, &state)
+                            .map_err(anyhow::Error::msg)?;
+                    }
+                    _ => anyhow::bail!("unsupported native pipeline stages"),
+                }
                 self.table.insert_pipeline(req.pipeline_id, PipelineRecord { shaders: req.shaders });
             }
             OP_GPU_FENCE_CREATE => {

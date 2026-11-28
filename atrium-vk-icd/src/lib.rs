@@ -43,6 +43,8 @@
 #![allow(non_snake_case)]
 #![allow(non_camel_case_types)]
 
+mod native_graphics;
+
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_void};
 
@@ -160,6 +162,7 @@ struct AtriumInstance {
     client: Option<std::sync::Mutex<aqueduct_gpu_client::GpuClient>>,
     /// Backend acknowledges compute execution and its device fence synchronously.
     checked_compute: bool,
+    checked_graphics: bool,
     /// Physical devices discovered via the handshake. Each is a
     /// boxed pointer the loader sees as a `VkPhysicalDevice` handle.
     /// Owned: vkDestroyInstance walks this list and frees each.
@@ -1165,6 +1168,11 @@ struct AtriumQueue {
 unsafe fn checked_compute(instance: *mut AtriumInstance) -> bool {
     // SAFETY: a Vulkan device/physical device borrows its instance until destruction.
     unsafe { instance.as_ref() }.is_some_and(|i| i.checked_compute)
+}
+
+unsafe fn checked_graphics(instance: *mut AtriumInstance) -> bool {
+    // SAFETY: Vulkan device handles borrow their live instance.
+    unsafe { instance.as_ref() }.is_some_and(|i| i.checked_graphics)
 }
 
 /// Attempt the aqueduct-gpu socket connect + handshake. Returns the
@@ -2623,7 +2631,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceQueueFamilyProperties(
         | ash::vk::QueueFlags::COMPUTE
         | ash::vk::QueueFlags::TRANSFER;
     if let Some(pd) = (physical_device as *const AtriumPhysicalDevice).as_ref() {
-        if checked_compute(pd.instance) { qfp.queue_flags = ash::vk::QueueFlags::COMPUTE; }
+        if checked_compute(pd.instance) && !checked_graphics(pd.instance) { qfp.queue_flags = ash::vk::QueueFlags::COMPUTE; }
     }
     qfp.queue_count          = 1;
     qfp.timestamp_valid_bits = 0;
@@ -3191,7 +3199,28 @@ pub unsafe extern "C" fn vkCreateGraphicsPipelines(
 
     if checked_compute(dev.instance) {
         std::ptr::write_bytes(p_pipelines, 0, create_info_count as usize);
-        return ash::vk::Result::ERROR_FEATURE_NOT_PRESENT.as_raw();
+        if !checked_graphics(dev.instance) || p_create_infos.is_null() {
+            return ash::vk::Result::ERROR_FEATURE_NOT_PRESENT.as_raw();
+        }
+        let Some(client) = dev.instance.as_ref().and_then(|inst| inst.client.as_ref()) else {return VK_ERROR_DEVICE_LOST};
+        for i in 0..create_info_count as usize {
+            let info = &*p_create_infos.cast::<ash::vk::GraphicsPipelineCreateInfo>().add(i);
+            if !native_graphics::pipeline(info) || !dev.render_pass_load_ops.lock().is_ok_and(|p|
+                p.contains_key(&ash::vk::Handle::as_raw(info.render_pass))) {
+                return ash::vk::Result::ERROR_FEATURE_NOT_PRESENT.as_raw();
+            }
+            let Some((shaders, state)) = build_tier2_pipeline_blob(dev, info) else {return VK_ERROR_INITIALIZATION_FAILED};
+            let Some(id) = dev.id_alloc.lock().ok().and_then(|mut ids| ids.next()) else {return VK_ERROR_INITIALIZATION_FAILED};
+            let Ok(mut pipelines) = dev.pipelines.lock() else {return VK_ERROR_INITIALIZATION_FAILED};
+            let Ok(mut c) = client.lock() else {return VK_ERROR_DEVICE_LOST};
+            if c.create_pipeline_with_id(id, aqueduct_gpu::payloads::PipelineKind::Graphics, shaders, state).is_err() {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            let handle = u64::from(id.raw());
+            pipelines.insert(handle, id);
+            *p_pipelines.add(i) = handle;
+        }
+        return VK_SUCCESS;
     }
     for i in 0..create_info_count {
         // Allocate the local handle / daemon-side ResourceId.
@@ -4060,6 +4089,9 @@ pub unsafe extern "C" fn vkCmdSetViewport(
     p_viewports:     *const ash::vk::Viewport,
 ) {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    if cb.device.as_ref().is_some_and(|dev| checked_graphics(dev.instance)) && (_first_viewport != 0 || viewport_count != 1 || p_viewports.is_null()) {
+        let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetViewport, &[]); return;
+    }
     if p_viewports.is_null() { return; }
     for i in 0..viewport_count {
         let vp = &*p_viewports.offset(i as isize);
@@ -4086,6 +4118,10 @@ pub unsafe extern "C" fn vkCmdSetScissor(
     p_scissors:     *const ash::vk::Rect2D,
 ) {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    if cb.device.as_ref().is_some_and(|dev| checked_graphics(dev.instance)) && (_first_scissor != 0 || scissor_count != 1 || p_scissors.is_null()
+        || (*p_scissors).offset.x < 0 || (*p_scissors).offset.y < 0) {
+        let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetScissor, &[]); return;
+    }
     if p_scissors.is_null() { return; }
     for i in 0..scissor_count {
         let s = &*p_scissors.offset(i as isize);
@@ -4536,7 +4572,8 @@ pub unsafe extern "C" fn vkCreateImage(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     let dev = &*(device as *const AtriumDevice);
-    if checked_compute(dev.instance) { return VK_ERROR_FORMAT_NOT_SUPPORTED; }
+    if checked_compute(dev.instance) && (!checked_graphics(dev.instance) ||
+        !native_graphics::image(&*p_create_info.cast::<ash::vk::ImageCreateInfo>())) {return VK_ERROR_FORMAT_NOT_SUPPORTED;}
     let b = p_create_info as *const u8;
     let image_type   = std::ptr::read_unaligned(b.add(20) as *const u32);
     let format       = std::ptr::read_unaligned(b.add(24) as *const u32);
@@ -4576,8 +4613,9 @@ pub unsafe extern "C" fn vkDestroyImage(
 ) {
     if device.is_null() || image == 0 { return; }
     let dev = &*(device as *const AtriumDevice);
-    if let Ok(mut i) = dev.images.lock() {
-        i.remove(&image);
+    let id = dev.images.lock().ok().and_then(|mut map| map.remove(&image)).and_then(|img| img.image_id);
+    if let (Some(id), Some(inst)) = (id, dev.instance.as_ref().filter(|inst| inst.checked_graphics)) {
+        if let Some(mut c) = inst.client.as_ref().and_then(|mutex| mutex.lock().ok()) { let _ = c.destroy_image(id); }
     }
 }
 
@@ -4657,6 +4695,7 @@ pub unsafe extern "C" fn vkBindImageMemory(
         return VK_ERROR_INITIALIZATION_FAILED;
     };
 
+    if checked_graphics(dev.instance) && img.image_id.is_some() {return VK_ERROR_INITIALIZATION_FAILED;}
     let image_id = if let Some(region_id) = region_id {
         if !dev.instance.is_null() {
             let inst = &*(dev.instance as *const AtriumInstance);
@@ -4679,6 +4718,7 @@ pub unsafe extern "C" fn vkBindImageMemory(
         } else { None }
     } else { None };
 
+    if checked_graphics(dev.instance) && image_id.is_none() {return VK_ERROR_INITIALIZATION_FAILED;}
     let mut images = match dev.images.lock() {
         Ok(i) => i,
         Err(_) => return VK_ERROR_INITIALIZATION_FAILED,
@@ -4820,6 +4860,10 @@ pub unsafe extern "C" fn vkCreateImageView(
     let image = std::ptr::read_unaligned(
         (p_create_info as *const u8).add(24) as *const u64,
     );
+    if checked_graphics(dev.instance) && (!native_graphics::view(&*p_create_info.cast::<ash::vk::ImageViewCreateInfo>()) ||
+        !dev.images.lock().is_ok_and(|m| m.get(&image).is_some_and(|i| i.image_id.is_some()))) {
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
     let handle = dev.next_image_view_id.get();
     dev.next_image_view_id.set(handle + 1);
     if let Ok(mut v) = dev.image_views.lock() {
@@ -4861,6 +4905,8 @@ pub unsafe extern "C" fn vkCreateRenderPass(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     let dev = &*(device as *const AtriumDevice);
+    if checked_graphics(dev.instance) && !p_create_info.cast::<ash::vk::RenderPassCreateInfo>().as_ref()
+        .is_some_and(|info| native_graphics::pass(info)) {return ash::vk::Result::ERROR_FEATURE_NOT_PRESENT.as_raw();}
     let h = dev.next_render_pass_id.get();
     dev.next_render_pass_id.set(h + 1);
     *p_render_pass = h;
@@ -4889,10 +4935,14 @@ pub unsafe extern "C" fn vkCreateRenderPass(
 /// `vkDestroyRenderPass` — no-op; we don't track per-handle state.
 #[no_mangle]
 pub unsafe extern "C" fn vkDestroyRenderPass(
-    _device:        VkDevice,
-    _render_pass:   u64,
+    device:        VkDevice,
+    render_pass:   u64,
     _p_allocator:   *const c_void,
-) {}
+) {
+    if let Some(dev) = device.cast::<AtriumDevice>().as_ref() {
+        if let Ok(mut passes) = dev.render_pass_load_ops.lock() {passes.remove(&render_pass);}
+    }
+}
 
 /// `vkCreateRenderPass2` — Vulkan 1.2 mandatory richer variant of
 /// vkCreateRenderPass (per-subpass view masks, per-attachment
@@ -4985,6 +5035,15 @@ pub unsafe extern "C" fn vkCreateFramebuffer(
     let width            = std::ptr::read_unaligned(b.add(48) as *const u32);
     let height           = std::ptr::read_unaligned(b.add(52) as *const u32);
 
+    if checked_graphics(dev.instance) {
+        let info = &*p_create_info.cast::<ash::vk::FramebufferCreateInfo>();
+        if !info.p_next.is_null() || !info.flags.is_empty() || info.layers != 1 || attachment_count != 1 ||
+            p_attachments.is_null() || !dev.render_pass_load_ops.lock().is_ok_and(|p|
+                p.contains_key(&ash::vk::Handle::as_raw(info.render_pass))) {return VK_ERROR_INITIALIZATION_FAILED;}
+        let img = dev.image_views.lock().ok().and_then(|v| v.get(&*p_attachments).copied());
+        if !dev.images.lock().is_ok_and(|m| img.and_then(|id| m.get(&id)).is_some_and(|i|
+            i.width == width && i.height == height && i.image_id.is_some())) {return VK_ERROR_INITIALIZATION_FAILED;}
+    }
     let mut attachments = Vec::with_capacity(attachment_count as usize);
     if !p_attachments.is_null() {
         for i in 0..attachment_count {
@@ -5133,7 +5192,22 @@ pub unsafe extern "C" fn vkCmdBeginRenderPass(
     body[ 4.. 8].copy_from_slice(&clear_rgba8);
     let flags: u32 = if preserve { 0x1 } else { 0 };
     body[ 8..12].copy_from_slice(&flags.to_le_bytes());
-    let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::BeginRenderPass, &body);
+    if checked_graphics(dev.instance) {
+        let info = &*p_render_pass_begin.cast::<ash::vk::RenderPassBeginInfo>();
+        let mut extended = body.to_vec();
+        if info.p_next.is_null() && _contents == 0 && clear_count == 1 && !p_clears.is_null() &&
+            dev.render_pass_load_ops.lock().is_ok_and(|m| m.get(&render_pass) == Some(&1)) &&
+            attachments.len() == 1 && color_ids.len() == 1 {
+            for i in 0..4 {extended.extend_from_slice(&std::ptr::read_unaligned(p_clears.cast::<u32>().add(i)).to_le_bytes());}
+            extended.extend_from_slice(&info.render_area.offset.x.to_le_bytes());
+            extended.extend_from_slice(&info.render_area.offset.y.to_le_bytes());
+            extended.extend_from_slice(&info.render_area.extent.width.to_le_bytes());
+            extended.extend_from_slice(&info.render_area.extent.height.to_le_bytes());
+        }
+        let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::BeginRenderPass, &extended);
+    } else {
+        let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::BeginRenderPass, &body);
+    }
 
     // MRT: bind colour attachments 1..N (attachment 0 is the
     // BeginRenderPass primary target above).  Body: count u32
@@ -5819,6 +5893,19 @@ pub unsafe extern "C" fn vkCmdPipelineBarrier(
     _p_image_memory_barriers: *const c_void,
 ) {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    if cb.device.as_ref().is_some_and(|dev| checked_graphics(dev.instance)) &&
+        src_stage_mask == ash::vk::PipelineStageFlags::TRANSFER.as_raw() && dst_stage_mask == ash::vk::PipelineStageFlags::HOST.as_raw() {
+        let mut body = Vec::new();
+        if _dependency_flags == 0 && memory_barrier_count == 1 && buffer_barrier_count == 0 && image_barrier_count == 0 {
+            if let Some(m) = _p_memory_barriers.cast::<ash::vk::MemoryBarrier>().as_ref().filter(|m| m.p_next.is_null()) {
+                for word in [src_stage_mask, dst_stage_mask, 1, m.src_access_mask.as_raw(), m.dst_access_mask.as_raw()] {
+                    body.extend_from_slice(&word.to_le_bytes());
+                }
+            }
+        }
+        let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::PipelineBarrier, &body);
+        return;
+    }
     let mut body = [0u8; 12];
     body[ 0.. 4].copy_from_slice(&src_stage_mask.to_le_bytes());
     body[ 4.. 8].copy_from_slice(&dst_stage_mask.to_le_bytes());
@@ -6381,6 +6468,10 @@ pub unsafe extern "C" fn vkCmdCopyImageToBuffer(
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     let src_id = resolve_image(cb, src_image).raw();
     let dst_id = resolve_buffer(cb, dst_buffer).raw();
+    if cb.device.as_ref().is_some_and(|dev| checked_graphics(dev.instance)) && (region_count != 1 || p_regions.is_null()) {
+        let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::CopyImgToBuf, &[]);
+        return;
+    }
     let mut body = Vec::with_capacity(16 + (region_count as usize) * 56);
     body.extend_from_slice(&src_id.to_le_bytes());
     body.extend_from_slice(&dst_id.to_le_bytes());
@@ -8114,6 +8205,7 @@ pub unsafe extern "C" fn vkCreateInstance(
         loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
         client:  None,
         checked_compute: false,
+        checked_graphics: false,
         devices: Vec::new(),
     });
     let inst_ptr: *mut AtriumInstance = &mut *inst;
@@ -8129,6 +8221,7 @@ pub unsafe extern "C" fn vkCreateInstance(
             instance:           inst_ptr,
         });
         inst.checked_compute = client.checked_compute();
+        inst.checked_graphics = client.checked_graphics();
         inst.client = Some(std::sync::Mutex::new(client));
         inst.devices.push(Box::into_raw(pd));
     }
