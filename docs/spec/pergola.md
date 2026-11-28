@@ -10,6 +10,7 @@ D5 to land before D2 (vestibulum) and D3 (forum) so those apps come
 up on Pergola from day one rather than via direct `fresco-socket-rs`.
 
 **Companion docs:**
+- [Godot on Atrium as a Pergola app](godot-pergola-port.md) specifies the shared window, input, text, canvas and embedding work for the editor and exported games.
 - [docs/design/atrium-visual-language.md](../design/atrium-visual-language.md)
   — typography, color, spacing, shape, motion. Read first; widgets
   reference its tokens.

@@ -2,6 +2,8 @@
 
 **Proposed implementation backlog · 2026-11-29.** The first useful milestone is one mesh asset placed twice, with independent transforms and materials, rendered from an ordinary Godot camera. The second is a textured, lit scene. These milestones test the shared architecture before committing to Godot-specific shading and multipass effects. No item below claims an implemented Godot integration.
 
+The [Godot platform and Pergola port](godot-pergola-port.md) covers the editor, 2D canvas, export templates, platform services and the signed-game launch that exercise this 3D contract.
+
 ## Scope and baseline
 
 The target is the **runtime 3D rendering surface of Godot 4.6-stable**, commit `89cea143987d564363e15d207438530651d943ac`. It includes direct RenderingServer calls, stock materials, runtime-generated assets, programmable features and 3D/2D viewport boundaries. Forward+, Mobile and Compatibility produce different results and expose different features. Each fidelity claim names the reference renderer, settings and backend. The [coverage index](fresco-3d-godot-coverage.md) maps the pinned RenderingServer method inventory and the BaseMaterial3D and Environment property inventories back to this backlog. [Godot renderer comparison](https://docs.godotengine.org/en/4.6/tutorials/rendering/renderers.html#feature-comparison)
