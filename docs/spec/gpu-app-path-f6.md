@@ -132,3 +132,14 @@ is what lets the stanza go to `production`.
 ## Order
 G1 (driver, done 37148ed4), then G3 (library, testable without the broker), then G2 (with Fresco), then G4,
 then G5.
+
+
+### Device-specific RDNA4 completion
+
+The F6 session, the on-device app-path check and Fresco's compute renderer
+finish each compute stream with the same command builder. On R9700 it emits
+an eight-dword GFX12 end-of-pipe packet, including INT_CTXID, with GL2 writeback
+and no userspace interrupt. The driver supplies the interrupt that signals the
+submission syncobj. Gpusim uses its six-body-dword packet and raises the interrupt
+from that packet. Device discovery selects the form for each VM. F6 answers
+`DONE` only after its bounded syncobj wait succeeds.

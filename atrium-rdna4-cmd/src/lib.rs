@@ -96,6 +96,22 @@ impl Blob {
         self
     }
 
+    /// Finish an Atrium compute submission by writing 1 to its 64-bit fence.
+    /// On silicon the driver appends its own interrupting fence. Gpusim
+    /// delivers the completion interrupt from this packet instead.
+    pub fn finish_compute(&mut self, fence_va: u64, is_gpusim: bool) {
+        let lo = fence_va as u32;
+        let hi = (fence_va >> 32) as u32;
+        if is_gpusim {
+            self.packet(op::RELEASE_MEM, &[5 << 8, (2 << 29) | (2 << 24), lo, hi, 1, 0]);
+        } else {
+            // GFX12 CACHE_FLUSH_AND_INV_TS_EVENT, end of pipe, GL2 writeback.
+            let eop = 1 << 22 | 1 << 21 | 3 << 25 | 5 << 8 | 0x14;
+            // The silicon packet occupies eight dwords, including INT_CTXID.
+            self.packet(op::RELEASE_MEM, &[eop, 2 << 29, lo, hi, 1, 0, 0]);
+        }
+    }
+
     /// Write the 64-bit GPU timestamp to `va` once all earlier work in the
     /// queue has finished (RELEASE_MEM, BOTTOM_OF_PIPE_TS, data = timestamp,
     /// sent after write confirm). Ticks run at the device's counter

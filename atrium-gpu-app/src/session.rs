@@ -59,8 +59,8 @@ pub trait Arch {
     fn scratch_bytes(code: &Self::Code) -> u64;
     /// The command stream for `records`, every packet written here from
     /// checked values, ending with an end-of-pipe that writes `fence_va`
-    /// and raises the completion interrupt.
-    fn build(records: &[u8], code: &dyn Fn(u32) -> Option<Placed<Self::Code>>, fence_va: u64) -> Result<Vec<u8>, Refusal>;
+    /// in the form supported by the device.
+    fn build(records: &[u8], code: &dyn Fn(u32) -> Option<Placed<Self::Code>>, fence_va: u64, is_gpusim: bool) -> Result<Vec<u8>, Refusal>;
 }
 
 /// AMD RDNA4 (GFX12): [`CodeHeader`], [`crate::build`] and PM4.
@@ -68,7 +68,6 @@ pub struct Rdna4;
 
 /// Wave slots in a scratch ring the broker gives a code object.
 const SCRATCH_WAVES: u32 = 64;
-const IT_RELEASE_MEM: u32 = 0x49;
 
 impl Arch for Rdna4 {
     const ID: u32 = ARCH_RDNA4;
@@ -86,7 +85,7 @@ impl Arch for Rdna4 {
         }
     }
 
-    fn build(records: &[u8], code: &dyn Fn(u32) -> Option<Placed<CodeHeader>>, fence_va: u64) -> Result<Vec<u8>, Refusal> {
+    fn build(records: &[u8], code: &dyn Fn(u32) -> Option<Placed<CodeHeader>>, fence_va: u64, is_gpusim: bool) -> Result<Vec<u8>, Refusal> {
         let mut blob = crate::build(records, &|id| {
             code(id).map(|p| CodeBinding {
                 header: p.code,
@@ -98,8 +97,7 @@ impl Arch for Rdna4 {
                 }),
             })
         })?;
-        // End of pipe: write 1 to the fence and interrupt once it lands.
-        blob.packet(IT_RELEASE_MEM, &[5 << 8, (2 << 29) | (2 << 24), fence_va as u32, (fence_va >> 32) as u32, 1, 0]);
+        blob.finish_compute(fence_va, is_gpusim);
         Ok(blob.bytes())
     }
 }
@@ -108,6 +106,8 @@ impl Arch for Rdna4 {
 pub trait Backend {
     /// A buffer bound in the VM.
     type Buf;
+    /// Whether this VM is backed by the Atrium GPU simulator.
+    fn is_gpusim(&self) -> bool;
     /// A buffer of `bytes` in the VM; `gpu_readonly` maps it so a GPU store
     /// to it faults (the CPU side still fills it). Read-only buffers here are
     /// code and rings, so the device backend also binds them executable
@@ -266,7 +266,7 @@ impl<A: Arch, B: Backend> Session<A, B> {
             return Err(Error::Lost(io::Error::from_raw_os_error(libc_eio())));
         }
         let codes = &self.codes;
-        let stream = A::build(records, &|id| codes.get(&id).map(|c| c.placed), self.be.va(&self.fence))
+        let stream = A::build(records, &|id| codes.get(&id).map(|c| c.placed), self.be.va(&self.fence), self.be.is_gpusim())
             .map_err(Error::Work)?;
         if stream.len() as u64 > RING_BYTES {
             return Err(Error::Limit("command stream larger than the ring"));
@@ -302,18 +302,21 @@ pub mod amd {
         so: Syncobj<'static>,
         value: u64,
         timeout_ms: u32,
+        is_gpusim: bool,
     }
 
     impl AmdBackend {
         /// A fresh VM on `gpu`. `timeout_ms` bounds a wait; the driver's
         /// watchdog (`isolation.hang_ms`) normally fails hung work first.
         pub fn new(gpu: &'static Gpu, timeout_ms: u32) -> io::Result<Self> {
-            Ok(AmdBackend { vm: gpu.create_vm()?, so: gpu.create_syncobj()?, value: 0, timeout_ms })
+            Ok(AmdBackend { vm: gpu.create_vm()?, so: gpu.create_syncobj()?, value: 0, timeout_ms, is_gpusim: gpu.is_gpusim() })
         }
     }
 
     impl super::Backend for AmdBackend {
         type Buf = Bo<'static>;
+
+        fn is_gpusim(&self) -> bool { self.is_gpusim }
 
         fn alloc(&mut self, bytes: u64, gpu_readonly: bool) -> io::Result<Bo<'static>> {
             if gpu_readonly { self.vm.alloc_exec(bytes, 0) } else { self.vm.alloc(bytes, 0) }
@@ -352,6 +355,7 @@ mod tests {
     /// Memory standing in for a VM.
     #[derive(Default)]
     struct Mem {
+        gpusim: bool,
         next_va: u64,
         bufs: Vec<(u64, bool, Vec<u8>)>,
         runs: Vec<Vec<u8>>,
@@ -360,6 +364,7 @@ mod tests {
 
     impl Backend for Mem {
         type Buf = usize;
+        fn is_gpusim(&self) -> bool { self.gpusim }
         fn alloc(&mut self, bytes: u64, ro: bool) -> io::Result<usize> {
             self.next_va += 0x10_0000;
             self.bufs.push((self.next_va, ro, vec![0; bytes as usize]));
@@ -393,6 +398,34 @@ mod tests {
     }
 
     #[test]
+    fn app_submit_emits_the_completion_for_its_device() {
+        for is_gpusim in [false, true] {
+            let be = Mem { gpusim: is_gpusim, next_va: 1 << 32, ..Mem::default() };
+            let mut s: Session<Rdna4, Mem> = Session::new(be).unwrap();
+            s.load_code(0, &code()).unwrap();
+            let va = s.create_buffer(0, 256).unwrap();
+            s.submit(&work(va)).unwrap();
+
+            let fence = s.be.va(&s.fence);
+            let (lo, hi) = (fence as u32, (fence >> 32) as u32);
+            assert_ne!(hi, 0);
+            // Independent expected words from the driver test's emit_eop.
+            let expected = if is_gpusim {
+                vec![0xc0054902, 0x500, 0x42000000, lo, hi, 1, 0]
+            } else {
+                vec![0xc0064902, 0x06600514, 0x40000000, lo, hi, 1, 0, 0]
+            };
+            let words: Vec<_> = s.be.runs[0].chunks_exact(4)
+                .map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+            assert!(words.ends_with(&expected), "wrong device completion: {words:x?}");
+            let placed = s.codes[&0].placed;
+            let core = crate::build(&work(va), &|_| Some(CodeBinding { header: placed.code, va: placed.va, scratch: None })).unwrap();
+            assert_eq!(&words[..words.len() - expected.len()], core.dw);
+
+        }
+    }
+
+    #[test]
     fn runs_an_apps_work_from_a_read_only_ring() {
         let mut s: Session<Rdna4, Mem> = Session::new(Mem::default()).unwrap();
         s.load_code(0, &code()).unwrap();
@@ -408,7 +441,7 @@ mod tests {
         assert!(s.be.bufs[2].1, "code read-only");
         assert!(!s.be.bufs[3].1, "buffer writable");
         // The stream is exactly what the builder makes, plus the fence.
-        let want = Rdna4::build(&work(va), &|id| s.codes.get(&id).map(|c| c.placed), s.be.va(&s.fence)).unwrap();
+        let want = Rdna4::build(&work(va), &|id| s.codes.get(&id).map(|c| c.placed), s.be.va(&s.fence), s.be.is_gpusim()).unwrap();
         assert_eq!(s.be.runs[0], want);
     }
 

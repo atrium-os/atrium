@@ -10,8 +10,6 @@ use atrium_gpu::amd::{Gpu, Syncobj, Vm, ENGINE_COMPUTE};
 use atrium_gpu_app::{build, op, record, CodeBinding, CodeHeader};
 use atrium_rdna4_isa::encode;
 
-const IT_RELEASE_MEM: u32 = 0x49;
-
 fn inline_int(v: u32) -> u64 {
     128 + v as u64
 }
@@ -52,7 +50,7 @@ fn run_app_with(vm: &Vm<'_>, so: &Syncobj<'_>, value: u64, slot: &[u8], records:
     let ring = vm.alloc_exec(0x4000, 0).map_err(|e| format!("ring BO: {e}"))?;
     let fence_bo = vm.alloc(0x1000, 0).map_err(|e| format!("fence BO: {e}"))?;
     let fence = fence_bo.gpu_va();
-    blob.packet(IT_RELEASE_MEM, &[5 << 8, (2 << 29) | (2 << 24), fence as u32, (fence >> 32) as u32, 1, 0]);
+    blob.finish_compute(fence, vm.gpu().is_gpusim());
     ring.write(0, &blob.bytes()).map_err(|e| format!("ring write: {e}"))?;
     vm.submit(&ring, blob.dw.len() as u32, ENGINE_COMPUTE, Some((so, value)))
         .map_err(|e| format!("submit: {e}"))?;
