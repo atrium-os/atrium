@@ -29,11 +29,11 @@ const H: u32 = 8;
 pub enum Shading {
     Solid,
     VertexColor,
-    VertexColorBenchmark,
+    VertexColorBenchmark { samples: usize, trace_calls: bool },
 }
 
 pub fn draw(shading: Shading) -> std::process::ExitCode {
-    let benchmark = matches!(shading, Shading::VertexColorBenchmark);
+    let benchmark = matches!(shading, Shading::VertexColorBenchmark { .. });
     let vertex_color = !matches!(shading, Shading::Solid);
     let entry = unsafe {
         match ash::Entry::load() {
@@ -352,29 +352,34 @@ pub fn draw(shading: Shading) -> std::process::ExitCode {
     }
     let cbs_to_submit = [cb];
     let submits = [vk::SubmitInfo::default().command_buffers(&cbs_to_submit)];
-    let submit_and_wait = || {
-        // SAFETY: cb is executable, recorded for queue family 0 and reused only after idle.
-        unsafe {
-            device.queue_submit(queue, &submits, vk::Fence::null()).expect("submit");
-            device.device_wait_idle().expect("wait_idle");
-        }
-    };
-    if benchmark {
+    // SAFETY: cb is executable, recorded for queue family 0 and reused only after idle.
+    let submit = || unsafe { device.queue_submit(queue, &submits, vk::Fence::null()).expect("submit") };
+    // SAFETY: the device and submitted resources are live throughout the measurement.
+    let wait = || unsafe { device.device_wait_idle().expect("wait_idle") };
+    if let Shading::VertexColorBenchmark { samples, trace_calls } = shading {
         const WARMUP: usize = 10;
-        const SAMPLES: usize = 100;
-        let mut elapsed_ns = [0u128; WARMUP + SAMPLES];
-        for elapsed in &mut elapsed_ns {
+        let mut elapsed_ns = vec![0u128; WARMUP + samples];
+        let mut submit_ns = if trace_calls { vec![0u128; elapsed_ns.len()] } else { Vec::new() };
+        let loop_start = Instant::now();
+        for (i, elapsed) in elapsed_ns.iter_mut().enumerate() {
             let start = Instant::now();
-            submit_and_wait();
+            submit();
+            if trace_calls { submit_ns[i] = start.elapsed().as_nanos(); }
+            wait();
             *elapsed = start.elapsed().as_nanos();
         }
-        // Writing the timing samples after the loop keeps serial I/O out of the measurement.
+        println!("BENCH submit_loop_ns {}", loop_start.elapsed().as_nanos());
+        // Emit samples after the loop so output handling is outside the measured interval.
         for (i, elapsed) in elapsed_ns.iter().enumerate() {
             let phase = if i < WARMUP { "warmup" } else { "sample" };
             println!("BENCH submit_wait_ns {phase} {i} {elapsed}");
+            if trace_calls {
+                println!("TRACE submit_ns {} wait_idle_ns {} draw {}", submit_ns[i], elapsed - submit_ns[i], i);
+            }
         }
     } else {
-        submit_and_wait();
+        submit();
+        wait();
     }
     println!("render + copy + WaitIdle          -> OK");
 

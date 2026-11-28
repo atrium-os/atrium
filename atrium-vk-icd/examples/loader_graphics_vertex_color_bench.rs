@@ -3,5 +3,5 @@
 mod triangle;
 
 fn main() -> std::process::ExitCode {
-    triangle::draw(triangle::Shading::VertexColorBenchmark)
+    triangle::draw(triangle::Shading::VertexColorBenchmark { samples: 100, trace_calls: false })
 }
