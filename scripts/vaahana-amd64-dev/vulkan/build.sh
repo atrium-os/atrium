@@ -32,7 +32,7 @@ chmod 0755 "$build/clang-amd64"
 cmake -G Ninja -S "$src" -B "$build/amd64" -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_SYSTEM_NAME=FreeBSD -DCMAKE_SYSTEM_PROCESSOR=amd64 -DCMAKE_SYSROOT="$sysroot" \
     -DCMAKE_C_COMPILER="$build/clang-amd64" -DCMAKE_ASM_COMPILER="$build/clang-amd64" \
-    -DCMAKE_LINKER_TYPE=LLD -DVulkanHeaders_DIR="$headers/share/cmake/VulkanHeaders" \
+    -DVulkanHeaders_DIR="$headers/share/cmake/VulkanHeaders" \
     -DBUILD_WSI_XLIB_SUPPORT=OFF -DBUILD_WSI_XCB_SUPPORT=OFF -DBUILD_WSI_WAYLAND_SUPPORT=OFF \
     -DBUILD_WSI_XLIB_XRANDR_SUPPORT=OFF -DBUILD_TESTS=OFF
 cmake --build "$build/amd64" --target vulkan

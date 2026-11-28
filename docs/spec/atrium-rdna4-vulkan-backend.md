@@ -180,6 +180,15 @@ frame has SHA-256 `00a88b021dae21bcd332499ba66de8cd01df1ec48f8925d01fb700fc5fa2d
 The acceptance gate also compares the guest software and physical readbacks
 directly and requires a completed native GFX fence.
 
+At `f07d05293`, the guest CPU passed 9/9. The physical queue retired its
+draw and matched the 56 background pixels, but all 32 covered channel bytes
+differed. The native fragment compiler's copy coalescer removed four moves
+from the interpolated vec4 to the exported vec4 without renaming the
+interpolation destinations. The export consequently read unrelated registers.
+The coalescer now renames every machine instruction through its shared
+operand visitor. A regression verifies that the four exported components
+refer to the four interpolation results after the moves are removed.
+
 ## 1. Goals and non-goals
 
 **Goals**

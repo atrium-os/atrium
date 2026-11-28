@@ -146,40 +146,53 @@ pub fn merge(mi: &mut Vec<MI>, vregs: &[VRegInfo]) {
                 keep[pos] = false;
                 continue;
             }
-            match m {
-                MI::Valu { dst, sdst, src, .. } => {
-                    ren(dst);
-                    if let Some(s) = sdst {
-                        ren(s);
-                    }
-                    src.iter_mut().for_each(ren);
-                }
-                MI::Salu { dst, src, .. } => {
-                    ren(dst);
-                    src.iter_mut().for_each(ren);
-                }
-                MI::Global { vdst, vaddr, data, .. } => {
-                    vdst.iter_mut().for_each(ren);
-                    ren(vaddr);
-                    data.iter_mut().for_each(ren);
-                }
-                MI::Ds { vdst, addr, data, .. } => {
-                    vdst.iter_mut().for_each(ren);
-                    ren(addr);
-                    data.iter_mut().for_each(ren);
-                }
-                MI::Smem { sdst, soff, .. } => {
-                    ren(sdst);
-                    soff.iter_mut().for_each(ren);
-                }
-                MI::Scratch { vdst, data, .. } => {
-                    vdst.iter_mut().for_each(ren);
-                    data.iter_mut().for_each(ren);
-                }
-                _ => {}
+            for (operand, _, _) in m.operands_mut() {
+                ren(operand);
             }
         }
         let mut it = keep.iter();
         mi.retain(|_| *it.next().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smooth_rgba_export_reads_each_interpolation_result_after_merge() {
+        let groups = [VRegInfo { class: Class::V, size: 4 }; 2];
+        let mut instructions = Vec::new();
+        for component in 0..4 {
+            instructions.push(MI::Interp {
+                name: "V_INTERP_P2_F32",
+                vdst: O::R(0, component),
+                src: [O::PV(0), O::PV(1), O::PV(2)],
+            });
+        }
+        for component in 0..4 {
+            instructions.push(MI::Valu {
+                name: "V_MOV_B32",
+                dst: O::R(1, component),
+                sdst: None,
+                src: vec![O::R(0, component)],
+                neg: 0,
+            });
+        }
+        instructions.push(MI::Export {
+            tgt: 0,
+            src: std::array::from_fn(|c| Some(O::R(1, c as u8))),
+            done: true,
+        });
+
+        merge(&mut instructions, &groups);
+        let [interpolations @ .., MI::Export { src, .. }] = &instructions[..] else {
+            panic!("expected colour export");
+        };
+        assert_eq!(interpolations.len(), 4);
+        for (inst, channel) in interpolations.iter().zip(src) {
+            let MI::Interp { vdst, .. } = inst else { panic!("expected interpolation") };
+            assert_eq!(Some(*vdst), *channel);
+        }
     }
 }

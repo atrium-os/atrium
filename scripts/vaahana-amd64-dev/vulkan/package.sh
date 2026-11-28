@@ -40,6 +40,7 @@ if [ "$mode" = triangle ] || [ "$mode" = vertex-color ]; then
     cp "$service/frescod" "$p/service/frescod"
     file "$p/service/frescod" | grep -E 'ELF 64-bit LSB.*x86-64.*FreeBSD'
     "${LLVM_STRIP:-/opt/homebrew/opt/llvm/bin/llvm-strip}" --strip-unneeded "$p/service/frescod"
+    chmod 0755 "$p/service/frescod"
     cp "$here/install-frescod-completion.sh" "$p/service/"
     (cd "$p/service" && shasum -a 256 frescod install-frescod-completion.sh > SHA256SUMS)
     (cd "$p" && shasum -a 256 *.awk *-rgba8.sha256 service/SHA256SUMS > SHA256SUMS)
