@@ -33,8 +33,10 @@ pub struct Draw {
     pub rings_va: u64,
     /// Base of the 64 by 64 RGBA8 color buffer.
     pub target_va: u64,
-    /// Binding-zero position buffer, including its binding offset.
+    /// Binding-zero vertex buffer, including its binding offset.
     pub vertex_va: u64,
+    /// Interleaved XYZ/RGBA fetch and one smooth vec4 parameter export.
+    pub interpolated: bool,
     /// First non-indexed vertex in the bound buffer.
     pub first_vertex: u32,
     /// Vertex count for this draw.
@@ -295,10 +297,24 @@ impl Graphics {
         self.reg(SPI_SHADER_PGM_LO_ES, (d.vs_va >> 8) as u32);
         self.reg(SPI_SHADER_PGM_HI_ES, (d.vs_va >> 40) as u32);
         self.reg(SPI_SHADER_PGM_RSRC1_GS, (d.vs_vgprs - 1) / 8 | 0xc0 << 12);
-        self.reg(SPI_SHADER_PGM_RSRC2_GS, 4 << 1);
+        let descriptor_words = if d.interpolated { 4 } else { 0 };
+        self.reg(SPI_SHADER_PGM_RSRC2_GS, (4 + descriptor_words) << 1);
         self.reg(SPI_SHADER_PGM_RSRC4_GS, 0x3ff | 1 << 11 | 127 << 16);
+        if d.interpolated {
+            // The NGG vertex program stores one XYZW float parameter per vertex
+            // through this descriptor into the private attribute ring.
+            self.regs(
+                SPI_SHADER_USER_DATA_GS_0,
+                &[
+                    d.rings_va as u32,
+                    (d.rings_va >> 32) as u32 | (16 << 16) | (3 << 30),
+                    u32::MAX,
+                    4 | 5 << 3 | 6 << 6 | 7 << 9 | 63 << 12 | 2 << 21 | 3 << 28,
+                ],
+            );
+        }
         self.regs(
-            SPI_SHADER_USER_DATA_GS_0,
+            SPI_SHADER_USER_DATA_GS_0 + descriptor_words * 4,
             &[
                 d.first_vertex,
                 0,
@@ -319,8 +335,16 @@ impl Graphics {
         self.reg(SPI_SHADER_PGM_LO_PS + 4, (d.ps_va >> 40) as u32);
         self.reg(SPI_SHADER_PGM_RSRC1_PS, (d.ps_vgprs - 1) / 8 | 0xc0 << 12);
         self.reg(SPI_SHADER_PGM_RSRC2_PS, 0);
-        self.reg(SPI_SHADER_GS_OUT_CONFIG_PS, 1 << 10); // no parameter exports
+        // One parameter export (encoded as count minus one) and one PS input,
+        // or NO_PC_EXPORT for the constant-color pipeline.
+        self.reg(
+            SPI_SHADER_GS_OUT_CONFIG_PS,
+            if d.interpolated { 1 << 11 } else { 1 << 10 },
+        );
         self.regs(SPI_PS_INPUT_ENA, &[2, 2]); // PERSP_CENTER required even with no varyings
+        if d.interpolated {
+            self.reg(SPI_PS_INPUT_CNTL_0, 0); // smooth attribute at offset zero
+        }
         self.reg(SPI_PS_IN_CONTROL, 1 << 15);
         self.reg(PA_SC_HISZ_CONTROL, 2);
         self.reg(SPI_SHADER_Z_FORMAT, 0);
@@ -341,7 +365,8 @@ pub fn draw(d: &Draw) -> Result<Vec<u32>, &'static str> {
     if !(1..=256).contains(&d.vs_vgprs) || !(1..=256).contains(&d.ps_vgprs) {
         return Err("invalid shader VGPR count");
     }
-    let vertex_end = (u64::from(d.first_vertex) + u64::from(d.vertex_count)) * 12;
+    let stride = if d.interpolated { 28 } else { 12 };
+    let vertex_end = (u64::from(d.first_vertex) + u64::from(d.vertex_count)) * stride;
     if vertex_end > 1 << 31
         || !valid_va(d.vertex_va, 4, vertex_end)
         || !valid_va(d.vs_va, 256, 256)
@@ -377,6 +402,7 @@ mod tests {
             rings_va: 0x18000000,
             target_va: 0x90000,
             vertex_va: 0x100050004,
+            interpolated: false,
             first_vertex: 2,
             vertex_count: 3,
             width: 8,
@@ -384,11 +410,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn offscreen_stream_programs_fetch_draw_and_logical_viewport() {
-        let d = input();
-        let words = draw(&d).unwrap();
-        let mut rest = &words[..];
+    fn packets(mut rest: &[u32]) -> Vec<(u32, &[u32])> {
         let mut packets = Vec::new();
         while let Some((&h, tail)) = rest.split_first() {
             assert_eq!(h >> 30, 3);
@@ -398,6 +420,13 @@ mod tests {
             packets.push(((h >> 8) & 255, payload));
             rest = next;
         }
+        packets
+    }
+
+    #[test]
+    fn offscreen_stream_programs_fetch_draw_and_logical_viewport() {
+        let words = draw(&input()).unwrap();
+        let packets = packets(&words);
         assert!(packets.contains(&(
             0x76,
             &[(SPI_SHADER_USER_DATA_GS_0 - SH_BASE) / 4, 2, 0, 0x50004, 1][..]
@@ -407,6 +436,56 @@ mod tests {
             &[(PA_SC_WINDOW_SCISSOR_TL + 4 - CTX_BASE) / 4, 7 | (7 << 16)][..]
         )));
         assert_eq!(packets.last(), Some(&(0x2d, &[3, 2][..])));
+    }
+
+    #[test]
+    fn smooth_color_binds_the_ring_and_links_one_interpolant() {
+        let rings_va = 0x1_1800_0000;
+        let words = draw(&Draw {
+            rings_va,
+            interpolated: true,
+            ..input()
+        })
+        .unwrap();
+        let packets = packets(&words);
+        assert!(packets.contains(&(0x76, &[(SPI_SHADER_PGM_RSRC2_GS - SH_BASE) / 4, 8 << 1][..])));
+        assert!(packets.contains(&(
+            0x76,
+            &[
+                (SPI_SHADER_USER_DATA_GS_0 - SH_BASE) / 4,
+                0x1800_0000,
+                0xc010_0001,
+                u32::MAX,
+                0x3043_ffac
+            ][..]
+        )));
+        assert!(packets.contains(&(
+            0x76,
+            &[
+                (SPI_SHADER_USER_DATA_GS_0 - SH_BASE) / 4 + 4,
+                2,
+                0,
+                0x50004,
+                1
+            ][..]
+        )));
+        assert!(packets.contains(&(
+            0x76,
+            &[(SPI_SHADER_GS_OUT_CONFIG_PS - SH_BASE) / 4, 1 << 11][..]
+        )));
+        assert!(packets.contains(&(0x69, &[(SPI_PS_INPUT_CNTL_0 - CTX_BASE) / 4, 0][..])));
+        let first_vertex = (1 << 30) / 12;
+        assert!(draw(&Draw {
+            first_vertex,
+            ..input()
+        })
+        .is_ok());
+        assert!(draw(&Draw {
+            first_vertex,
+            interpolated: true,
+            ..input()
+        })
+        .is_err());
     }
 
     #[test]

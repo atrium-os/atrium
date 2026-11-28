@@ -163,6 +163,7 @@ struct AtriumInstance {
     /// Backend acknowledges compute execution and its device fence synchronously.
     checked_compute: bool,
     checked_graphics: bool,
+    vertex_color: bool,
     /// Physical devices discovered via the handshake. Each is a
     /// boxed pointer the loader sees as a `VkPhysicalDevice` handle.
     /// Owned: vkDestroyInstance walks this list and frees each.
@@ -3202,10 +3203,11 @@ pub unsafe extern "C" fn vkCreateGraphicsPipelines(
         if !checked_graphics(dev.instance) || p_create_infos.is_null() {
             return ash::vk::Result::ERROR_FEATURE_NOT_PRESENT.as_raw();
         }
-        let Some(client) = dev.instance.as_ref().and_then(|inst| inst.client.as_ref()) else {return VK_ERROR_DEVICE_LOST};
+        let Some(inst) = dev.instance.as_ref() else {return VK_ERROR_DEVICE_LOST};
+        let Some(client) = inst.client.as_ref() else {return VK_ERROR_DEVICE_LOST};
         for i in 0..create_info_count as usize {
             let info = &*p_create_infos.cast::<ash::vk::GraphicsPipelineCreateInfo>().add(i);
-            if !native_graphics::pipeline(info) || !dev.render_pass_load_ops.lock().is_ok_and(|p|
+            if !native_graphics::pipeline(info, inst.vertex_color) || !dev.render_pass_load_ops.lock().is_ok_and(|p|
                 p.contains_key(&ash::vk::Handle::as_raw(info.render_pass))) {
                 return ash::vk::Result::ERROR_FEATURE_NOT_PRESENT.as_raw();
             }
@@ -8206,6 +8208,7 @@ pub unsafe extern "C" fn vkCreateInstance(
         client:  None,
         checked_compute: false,
         checked_graphics: false,
+        vertex_color: false,
         devices: Vec::new(),
     });
     let inst_ptr: *mut AtriumInstance = &mut *inst;
@@ -8222,6 +8225,8 @@ pub unsafe extern "C" fn vkCreateInstance(
         });
         inst.checked_compute = client.checked_compute();
         inst.checked_graphics = client.checked_graphics();
+        inst.vertex_color = inst.checked_graphics && client.handshake_response().is_some_and(|h|
+            h.caps & aqueduct_gpu::payloads::HandshakeResponse::CAPS_VERTEX_COLOR != 0);
         inst.client = Some(std::sync::Mutex::new(client));
         inst.devices.push(Box::into_raw(pd));
     }

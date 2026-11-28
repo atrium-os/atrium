@@ -92,7 +92,7 @@ pub(super) unsafe fn pass(info: &vk::RenderPassCreateInfo) -> bool {
         && dep.dst_access_mask == vk::AccessFlags::TRANSFER_READ
 }
 
-pub(super) unsafe fn pipeline(info: &vk::GraphicsPipelineCreateInfo) -> bool {
+pub(super) unsafe fn pipeline(info: &vk::GraphicsPipelineCreateInfo, vertex_color: bool) -> bool {
     if !info.p_next.is_null()
         || !info.flags.is_empty()
         || info.stage_count != 2
@@ -144,7 +144,8 @@ pub(super) unsafe fn pipeline(info: &vk::GraphicsPipelineCreateInfo) -> bool {
     if !v.p_next.is_null()
         || !v.flags.is_empty()
         || v.vertex_binding_description_count != 1
-        || v.vertex_attribute_description_count != 1
+        || v.p_vertex_attribute_descriptions.is_null()
+        || !(1..=1 + u32::from(vertex_color)).contains(&v.vertex_attribute_description_count)
         || !ia.p_next.is_null()
         || !ia.flags.is_empty()
         || ia.topology != vk::PrimitiveTopology::TRIANGLE_LIST
@@ -179,10 +180,13 @@ pub(super) unsafe fn pipeline(info: &vk::GraphicsPipelineCreateInfo) -> bool {
         return false;
     }
     // SAFETY: each array has its exact expected count; null required pointers are rejected by as_ref.
-    let (Some(binding), Some(attr), Some(blend), states, mask) = (unsafe {
+    let (Some(binding), attrs, Some(blend), states, mask) = (unsafe {
         (
             v.p_vertex_binding_descriptions.as_ref(),
-            v.p_vertex_attribute_descriptions.as_ref(),
+            std::slice::from_raw_parts(
+                v.p_vertex_attribute_descriptions,
+                v.vertex_attribute_description_count as usize,
+            ),
             cb.p_attachments.as_ref(),
             std::slice::from_raw_parts(dyns.p_dynamic_states, 2),
             ms.p_sample_mask.as_ref(),
@@ -190,13 +194,20 @@ pub(super) unsafe fn pipeline(info: &vk::GraphicsPipelineCreateInfo) -> bool {
     }) else {
         return false;
     };
-    binding.binding == 0
-        && binding.stride == 12
+    let has_attribute = |location, offset, format| {
+        attrs.iter().any(|a| {
+            a.binding == 0 && a.location == location && a.offset == offset && a.format == format
+        })
+    };
+    let layout = match attrs.len() {
+        1 => binding.stride == 12,
+        2 => binding.stride == 28 && has_attribute(1, 12, vk::Format::R32G32B32A32_SFLOAT),
+        _ => false,
+    };
+    layout
+        && binding.binding == 0
         && binding.input_rate == vk::VertexInputRate::VERTEX
-        && attr.location == 0
-        && attr.binding == 0
-        && attr.format == vk::Format::R32G32B32_SFLOAT
-        && attr.offset == 0
+        && has_attribute(0, 0, vk::Format::R32G32B32_SFLOAT)
         && blend.blend_enable == 0
         && blend.color_write_mask == vk::ColorComponentFlags::RGBA
         && mask.is_none_or(|m| m & 1 == 1)

@@ -16,16 +16,18 @@ workload=${2:-compute}
 case "$workload" in
     compute) id=org.atrium.vulkan.roundtrip; program=loader_compute_roundtrip ;;
     triangle) id=org.atrium.vulkan.triangle; program=loader_graphics_clear ;;
-    *) echo 'usage: sh verify.sh control|native [compute|triangle] [control-evidence]' >&2; exit 2 ;;
+    vertex-color) id=org.atrium.vulkan.vertex-color; program=loader_graphics_vertex_color ;;
+    *) echo 'usage: sh verify.sh control|native [compute|triangle|vertex-color] [control-evidence]' >&2; exit 2 ;;
 esac
 checks=9
-if [ "$workload" = triangle ] && [ "$mode" = native ]; then
+if [ "$workload" != compute ] && [ "$mode" = native ]; then
     control=${3:?native triangle needs the matching guest control evidence directory}
-    test -f "$control/triangle-control.ok"
+    test -f "$control/$workload-control.ok"
     checks=12
+    if [ "$workload" = vertex-color ]; then checks=13; fi
 fi
 gate_name=vaahana-vulkan-$mode
-if [ "$workload" = triangle ]; then gate_name=$gate_name-triangle; fi
+if [ "$workload" != compute ]; then gate_name=$gate_name-$workload; fi
 gate_begin "$gate_name" "$checks"
 test "$(id -u)" = 0
 sock=/atrium/sockets/aqueduct-gpu/aqueduct-gpu.sock
@@ -43,7 +45,7 @@ verify_product lib/libvulkan.so.1 "$app/lib/libvulkan.so.1"
 verify_product lib/libatrium_vk_icd.so "$app/lib/libatrium_vk_icd.so"
 verify_product bin/aqueduct-gpu-host "$executor"
 verify_product bin/aqueduct-gpu-host /usr/local/libexec/atrium/vulkan-gate-broker
-if [ "$workload" = triangle ]; then
+if [ "$workload" != compute ]; then
     verify_product service/frescod /usr/local/bin/atrium-frescod
     verify_product service/frescod /usr/local/bin/frescod
 fi
@@ -67,7 +69,7 @@ until [ -S "$sock" ] && grep -Fq 'broker: listening on ' "$run/broker"; do
 done
 own_socket=$(stat -f %i "$sock")
 check 'broker uid' 65014 "$(ps -p "$broker" -o uid | awk 'NR==2 {print $1}')"
-if [ "$workload" = triangle ] && [ "$mode" = native ]; then
+if [ "$workload" != compute ] && [ "$mode" = native ]; then
     test "$(sysctl -n dev.atrium_gpu_amd.0.isolation.gfx_queues)" = 1 || gate_abort 'physical graphics queues are disabled'
     dmesg -a > "$run/kernel-before.log"
 fi
@@ -80,12 +82,12 @@ if [ "$workload" = compute ]; then
     contains 'PASS: full compute round-trip through the Khronos loader' "$run/client"
 else
     contains 'readback buffer (256B) + 0xCD seed -> OK' "$run/client"
-    if LC_ALL=C awk -f triangle-readback.awk "$run/client" > "$run/rgba8.raw"; then
-        ok '8 red and 56 blue pixels, red center and blue corner'
+    if LC_ALL=C awk -v workload="$workload" -f triangle-readback.awk "$run/client" > "$run/rgba8.raw"; then
+        ok 'all 64 RGBA pixels match the expected triangle and background'
     else
         bad 'incomplete or incorrect RGBA8 readback'
     fi
-    check 'all 256 RGBA8 bytes match the Mac reference' "$(cat triangle-rgba8.sha256)" "$(sha256 -q "$run/rgba8.raw")"
+    check 'all 256 RGBA8 bytes match the Mac reference' "$(cat "$workload-rgba8.sha256")" "$(sha256 -q "$run/rgba8.raw")"
 fi
 contains "broker: workers are $worker jails from portcullisd" "$run/broker"
 if grep -Eq 'broker: uid [1-9][0-9]* -> worker gpu[0-9]+ \(jail\)' "$run/broker"; then ok 'per-client executor jail'; else bad 'no executor jail'; fi
@@ -94,7 +96,8 @@ if [ "$mode" = control ]; then
 elif [ "$workload" = compute ]; then
     if grep -Eq 'rdna4: completed F6 compute fence=[1-9][0-9]* dispatches=1$' "$run/broker"; then ok 'native F6 fence'; else bad 'missing native F6 fence'; fi
 else
-    contains 'handshake complete: client_kind=VulkanIcd, backend=amd:4609' "$run/broker"
+    if [ "$workload" = vertex-color ]; then contains 'rdna4: installed F6 vertex-color pipeline' "$run/broker"; fi
+    contains 'handshake complete: client_kind=VulkanIcd, backend=amd:4609'  "$run/broker"
     if grep -Eq 'rdna4: completed F6 graphics fence=[1-9][0-9]* draws=1 target=8x8$' "$run/broker"; then
         ok 'worker acknowledged one completed 8x8 F6 draw'
     else
@@ -116,4 +119,4 @@ else
     done
 fi
 gate_end
-if [ "$workload" = triangle ] && [ "$mode" = control ]; then sha256 "$run/rgba8.raw" > "$run/triangle-control.ok"; fi
+if [ "$workload" != compute ] && [ "$mode" = control ]; then sha256 "$run/rgba8.raw" > "$run/$workload-control.ok"; fi

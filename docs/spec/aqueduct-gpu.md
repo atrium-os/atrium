@@ -565,6 +565,15 @@ source stage, destination stage, memory barrier count of one, source access,
 and destination access. Acknowledgement follows device completion and copy.
 The client reads the resulting bytes through the bound session buffer.
 
+`CAPS_VERTEX_COLOR` (bit 7) adds a second checked graphics pipeline. The
+application binds one 28-byte interleaved vertex, with float3 position at
+location 0, offset 0 and float4 color at location 1, offset 12. Its vertex
+shader passes the color unchanged to the smooth vec4 output at location 0;
+the fragment shader writes that interpolated input to color attachment 0.
+The worker validates both shader interfaces and the fixed-function state
+before creating a typed F6 varying pipeline. The pipeline's declared layout
+determines the checked vertex range for the draw.
+
 `OP_GPU_BUNDLE_LOAD` and `OP_GPU_BUNDLE_UNLOAD` are the lifecycle
 hooks for third-party scene-graph bundles (§7.3). LOAD takes a CAS
 hash of the manifest (which transitively references shader hashes,

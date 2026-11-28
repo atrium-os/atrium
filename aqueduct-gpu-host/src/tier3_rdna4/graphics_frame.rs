@@ -1,4 +1,5 @@
 //! Resolve the checked offscreen draw and copy into this F6 connection's slots.
+use super::graphics_shader::FragmentColor;
 use aqueduct_gpu::{
     frame::{BindVertexBufCmd, DrawCmd, FrameDecoder, SetViewportCmd},
     ids::ResourceId,
@@ -14,20 +15,32 @@ pub(super) struct Target {
     pub height: u32,
 }
 
-pub(super) fn pipeline_state(s: &Tier2PipelineStateBlob) -> Result<(), String> {
+#[derive(Clone, Copy)]
+pub(super) struct Pipeline {
+    pub slot: u32,
+    pub color: FragmentColor,
+}
+
+pub(super) fn pipeline_state(
+    s: &Tier2PipelineStateBlob,
+    color: FragmentColor,
+) -> Result<(), String> {
     let [binding] = s.vertex_input.bindings.as_slice() else {
         return Err("one vertex binding required".into());
     };
-    let [attr] = s.vertex_input.attributes.as_slice() else {
-        return Err("one vertex attribute required".into());
+    let varying = color == FragmentColor::Interpolated;
+    let attrs = &s.vertex_input.attributes;
+    let has_attribute = |location, offset, format| {
+        attrs.iter().any(|a| {
+            a.binding == 0 && a.location == location && a.offset == offset && a.format == format
+        })
     };
     if binding.binding != 0
         || binding.per_instance
-        || binding.stride != 12
-        || attr.binding != 0
-        || attr.location != 0
-        || attr.offset != 0
-        || attr.format != VertexFormat::R32g32b32Sfloat
+        || binding.stride != color.vertex_stride()
+        || attrs.len() != 1 + usize::from(varying)
+        || !has_attribute(0, 0, VertexFormat::R32g32b32Sfloat)
+        || (varying && !has_attribute(1, 12, VertexFormat::R32g32b32a32Sfloat))
         || s.topology != Tier2PrimitiveTopology::TriangleList
         || s.primitive_restart_enable
         || s.depth.is_some()
@@ -41,7 +54,7 @@ pub(super) fn pipeline_state(s: &Tier2PipelineStateBlob) -> Result<(), String> {
             .as_ref()
             .is_some_and(|b| b.enable || b.write_mask_rgba != [true; 4])
         || !s.blend_extra.is_empty()
-        || s.vs_varying_bytes != 0
+        || s.vs_varying_bytes != if varying { 16 } else { 0 }
         || s.fs_uses_implicit_lod
         || s.fs_uses_derivatives
         || s.fs_writes_depth
@@ -73,7 +86,7 @@ fn words<const N: usize>(bytes: &[u8]) -> Result<[u32; N], String> {
 pub(super) fn plan(
     commands: &[u8],
     target: impl Fn(ResourceId) -> Option<Target>,
-    pipeline: impl Fn(ResourceId) -> Option<u32>,
+    pipeline: impl Fn(ResourceId) -> Option<Pipeline>,
     buffer: impl Fn(ResourceId) -> Option<(u32, u32)>,
 ) -> Result<(GraphicsDraw, Target), String> {
     use FrameOp::*;
@@ -112,7 +125,8 @@ pub(super) fn plan(
     let vb = BindVertexBufCmd::from_bytes(op(&mut d, BindVertexBuf)?).map_err(|e| e.to_string())?;
     let (vertex_buffer, vsz) = buffer(ResourceId(vb.buffer_id)).ok_or("unknown vertex buffer")?;
     let draw = DrawCmd::from_bytes(op(&mut d, Draw)?).map_err(|e| e.to_string())?;
-    let vertex_bytes = (u64::from(draw.first_vertex) + u64::from(draw.vertex_count)) * 12;
+    let vertex_bytes = (u64::from(draw.first_vertex) + u64::from(draw.vertex_count))
+        * u64::from(pipeline.color.vertex_stride());
     if vb.binding != 0
         || vb.offset % 4 != 0
         || draw.vertex_count != 3
@@ -151,7 +165,7 @@ pub(super) fn plan(
     }
     Ok((
         GraphicsDraw {
-            pipeline,
+            pipeline: pipeline.slot,
             target: target.slot,
             vertex_buffer,
             vertex_offset: vb.offset,
@@ -190,15 +204,32 @@ mod tests {
             sample_count: 1,
             ..Default::default()
         };
-        assert!(pipeline_state(&state).is_ok());
+        assert!(pipeline_state(&state, FragmentColor::Constant([0; 4])).is_ok());
+        let mut varying = state.clone();
+        varying.vertex_input.bindings[0].stride = 28;
+        varying.vs_varying_bytes = 16;
+        varying.vertex_input.attributes.insert(
+            0,
+            VertexAttributeDesc {
+                location: 1,
+                binding: 0,
+                offset: 12,
+                format: VertexFormat::R32g32b32a32Sfloat,
+            },
+        );
+        assert!(pipeline_state(&varying, FragmentColor::Interpolated).is_ok());
+        assert!(pipeline_state(&varying, FragmentColor::Constant([0; 4])).is_err());
+        assert!(pipeline_state(&state, FragmentColor::Interpolated).is_err());
+        varying.vertex_input.attributes[0].offset = 16;
+        assert!(pipeline_state(&varying, FragmentColor::Interpolated).is_err());
         state.blend = Some(aqueduct_gpu::Tier2BlendState {
             write_mask_rgba: [true, false, true, true],
             ..Default::default()
         });
-        assert!(pipeline_state(&state).is_err());
+        assert!(pipeline_state(&state, FragmentColor::Constant([0; 4])).is_err());
         state.blend = None;
         state.vertex_input.bindings[0].stride = 16;
-        assert!(pipeline_state(&state).is_err());
+        assert!(pipeline_state(&state, FragmentColor::Constant([0; 4])).is_err());
     }
 
     fn frame(change: impl Fn(FrameOp, &mut Vec<u32>)) -> FrameBuilder {
@@ -227,6 +258,14 @@ mod tests {
         f
     }
     fn resolve(frame: &FrameBuilder) -> Result<GraphicsDraw, String> {
+        resolve_with(frame, FragmentColor::Constant([0; 4]), 52)
+    }
+
+    fn resolve_with(
+        frame: &FrameBuilder,
+        color: FragmentColor,
+        vertex_size: u32,
+    ) -> Result<GraphicsDraw, String> {
         plan(
             frame.as_bytes(),
             |id| {
@@ -236,15 +275,24 @@ mod tests {
                     height: 8,
                 })
             },
-            |id| (id == ResourceId(11)).then_some(3),
+            |id| (id == ResourceId(11)).then_some(Pipeline { slot: 3, color }),
             |id| match id.raw() {
-                12 => Some((5, 52)),
+                12 => Some((5, vertex_size)),
                 13 => Some((6, 264)),
                 _ => None,
             },
         )
         .map(|(draw, _)| draw)
     }
+    #[test]
+    fn vertex_color_checks_last_attribute_of_last_vertex() {
+        let f = frame(|_, _| {});
+        // Byte offset 4 and first vertex 1 consume four 28-byte records.
+        assert!(resolve_with(&f, FragmentColor::Interpolated, 116).is_ok());
+        assert!(resolve_with(&f, FragmentColor::Interpolated, 115).is_err());
+        assert!(resolve_with(&f, FragmentColor::Interpolated, 52).is_err());
+    }
+
     #[test]
     fn triangle_resolves_session_slots_and_preserves_offsets_and_colors() {
         let color = 0.375f32.to_bits();

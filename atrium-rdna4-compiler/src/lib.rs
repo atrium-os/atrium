@@ -62,7 +62,7 @@ pub struct Abi {
     pub push: bool,
     /// Vertex shader: number of varyings written to the attribute ring.
     pub vs_params: u8,
-    packed_position: bool,
+    vertex_fetch: Option<vertex_fetch::Layout>,
 }
 
 impl Abi {
@@ -73,7 +73,7 @@ impl Abi {
         } else {
             0
         };
-        Abi { stage: f.stage, buffers: f.buffers.clone(), push: f.push_bytes > 0, vs_params, packed_position: false }
+        Abi { stage: f.stage, buffers: f.buffers.clone(), push: f.push_bytes > 0, vs_params, vertex_fetch: None }
     }
     /// First user SGPR.
     pub fn user_base(&self) -> u8 {
@@ -96,11 +96,11 @@ impl Abi {
     /// First SGPR of the checked vertex buffer base when packed fetch is enabled.
     /// The pair follows all other user SGPRs.
     pub fn vertex_buffer_sgpr(&self) -> Option<u8> {
-        self.packed_position.then(|| self.buffer_sgpr(self.buffers.len()) + 2 * u8::from(self.push))
+        self.vertex_fetch.map(|_| self.buffer_sgpr(self.buffers.len()) + 2 * u8::from(self.push))
     }
     /// Number of user SGPRs.
     pub fn user_sgprs(&self) -> u8 {
-        self.fixed_user() + 2 * self.buffers.len() as u8 + 2 * u8::from(self.push) + 2 * u8::from(self.packed_position)
+        self.fixed_user() + 2 * self.buffers.len() as u8 + 2 * u8::from(self.push) + 2 * u8::from(self.vertex_fetch.is_some())
     }
     /// SGPR holding the address of `buffers[i]` (first of a pair).
     pub fn buffer_sgpr(&self, i: usize) -> u8 {

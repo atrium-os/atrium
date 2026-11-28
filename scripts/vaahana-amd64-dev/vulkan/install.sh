@@ -62,6 +62,7 @@ install_client() {
 }
 install_client "$app" loader_compute_roundtrip app.toml
 if [ -f triangle.toml ]; then install_client org.atrium.vulkan.triangle loader_graphics_clear triangle.toml; fi
+if [ -f vertex-color.toml ]; then install_client org.atrium.vulkan.vertex-color loader_graphics_vertex_color vertex-color.toml; fi
 install -d "$work/$worker/bin"
 install -m 0755 bin/aqueduct-gpu-host "$work/$worker/bin/aqueduct-gpu-worker"
 install -m 0755 bin/atrium-spv-compile "$work/$worker/bin/"

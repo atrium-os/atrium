@@ -89,6 +89,8 @@ impl HandshakeResponse {
     pub const CAPS_CHECKED_COMPUTE: u64 = 1 << 5;
     /// Checked RGBA8 offscreen triangle and full image readback.
     pub const CAPS_CHECKED_GRAPHICS: u64 = 1 << 6;
+    /// Checked graphics additionally supports smooth RGBA from interleaved vertices.
+    pub const CAPS_VERTEX_COLOR: u64 = 1 << 7;
 
     // ─── Tier-1 software backend capabilities ─────────────────────
     //

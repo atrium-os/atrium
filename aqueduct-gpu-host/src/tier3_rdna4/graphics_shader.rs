@@ -1,5 +1,4 @@
-//! Lower the straight-line vertex-fetch and constant-fragment profile to F6.
-//! Only the resolved fragment literals cross the service boundary.
+//! Resolve straight-line shader semantics before selecting a typed F6 graphics pipeline.
 use rspirv::dr::Operand::*;
 use rspirv::dr::{Instruction, Operand};
 use rspirv::spirv::{self as spv, ExecutionModel, Op, StorageClass as Class};
@@ -10,7 +9,7 @@ type Checked<T> = Result<T, &'static str>;
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 enum InterfaceDecoration {
     Block,
-    LocationZero,
+    Location(u32),
     PositionMember,
     OffsetZero,
 }
@@ -29,6 +28,7 @@ enum Value {
     Integer(u32),
     Scalar(u32),
     InputPosition,
+    InputColor,
     Component(u32),
     Position,
     PositionAddress,
@@ -39,7 +39,35 @@ fn id(i: &Instruction) -> Checked<u32> {
     i.result_id.ok_or("missing instruction result")
 }
 
-fn stage(bytes: &[u8], model: ExecutionModel) -> Checked<Option<[u32; 4]>> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FragmentColor {
+    Constant([u32; 4]),
+    Interpolated,
+}
+
+impl FragmentColor {
+    pub fn request(self, id: u32) -> fresco_split::gpu::GpuMsg {
+        use fresco_split::gpu::GpuMsg;
+        match self {
+            Self::Constant(rgba) => GpuMsg::GraphicsPipeline { id, rgba },
+            Self::Interpolated => GpuMsg::GraphicsVaryingPipeline { id },
+        }
+    }
+
+    pub fn vertex_stride(self) -> u32 {
+        match self {
+            Self::Constant(_) => 12,
+            Self::Interpolated => 28,
+        }
+    }
+}
+
+enum Stage {
+    Vertex { exports_color: bool },
+    Fragment(FragmentColor),
+}
+
+fn stage(bytes: &[u8], model: ExecutionModel) -> Checked<Stage> {
     if bytes.len() > 4096 || bytes.len() % 4 != 0 {
         return Err("unsupported graphics shader size");
     }
@@ -75,12 +103,14 @@ fn stage(bytes: &[u8], model: ExecutionModel) -> Checked<Option<[u32; 4]>> {
         return Err("unsupported entry point");
     }
     let mut values = HashMap::new();
-    let mut inputs = Vec::new();
-    let mut outputs = Vec::new();
+    let mut position_in = None;
+    let mut position_block = None;
+    let mut color_in = None;
+    let mut color_out = None;
     let mut decorations = HashSet::new();
     let mut expected = HashSet::new();
     let mut color = None;
-    let mut stores = 0;
+    let mut position_written = false;
     let mut returned = false;
     let valid_mode = match model {
         ExecutionModel::Vertex => m.execution_modes.is_empty(),
@@ -117,8 +147,11 @@ fn stage(bytes: &[u8], model: ExecutionModel) -> Checked<Option<[u32; 4]>> {
                 decorations.insert((*r, InterfaceDecoration::Block));
                 continue;
             }
-            (Op::Decorate, [IdRef(r), Decoration(spv::Decoration::Location), LiteralBit32(0)]) => {
-                decorations.insert((*r, InterfaceDecoration::LocationZero));
+            (
+                Op::Decorate,
+                [IdRef(r), Decoration(spv::Decoration::Location), LiteralBit32(loc @ 0..=1)],
+            ) => {
+                decorations.insert((*r, InterfaceDecoration::Location(*loc)));
                 continue;
             }
             (
@@ -166,13 +199,12 @@ fn stage(bytes: &[u8], model: ExecutionModel) -> Checked<Option<[u32; 4]>> {
                     return Err("variable storage class mismatch");
                 }
                 let r = id(i)?;
-                match (model, c, get(&t)) {
+                let slot = match (model, c, get(&t)) {
                     (ExecutionModel::Vertex, Class::Input, Some(Value::Vec3)) => {
-                        inputs.push(r);
-                        expected.insert((r, InterfaceDecoration::LocationZero));
+                        expected.insert((r, InterfaceDecoration::Location(0)));
+                        &mut position_in
                     }
                     (ExecutionModel::Vertex, Class::Output, Some(Value::PositionBlock)) => {
-                        outputs.push(r);
                         expected.extend([
                             (t, InterfaceDecoration::Block),
                             (t, InterfaceDecoration::PositionMember),
@@ -180,12 +212,25 @@ fn stage(bytes: &[u8], model: ExecutionModel) -> Checked<Option<[u32; 4]>> {
                         if decorations.contains(&(t, InterfaceDecoration::OffsetZero)) {
                             expected.insert((t, InterfaceDecoration::OffsetZero));
                         }
+                        &mut position_block
                     }
-                    (ExecutionModel::Fragment, Class::Output, Some(Value::Vec4)) => {
-                        outputs.push(r);
-                        expected.insert((r, InterfaceDecoration::LocationZero));
+                    (
+                        ExecutionModel::Vertex | ExecutionModel::Fragment,
+                        Class::Input,
+                        Some(Value::Vec4),
+                    ) => {
+                        let location = u32::from(model == ExecutionModel::Vertex);
+                        expected.insert((r, InterfaceDecoration::Location(location)));
+                        &mut color_in
+                    }
+                    (_, Class::Output, Some(Value::Vec4)) => {
+                        expected.insert((r, InterfaceDecoration::Location(0)));
+                        &mut color_out
                     }
                     _ => return Err("unsupported graphics interface variable"),
+                };
+                if slot.replace(r).is_some() {
+                    return Err("duplicate graphics interface");
                 }
                 Value::Variable(c, t)
             }
@@ -196,8 +241,11 @@ fn stage(bytes: &[u8], model: ExecutionModel) -> Checked<Option<[u32; 4]>> {
             {
                 continue
             }
-            (Op::Load, [IdRef(src)]) if inputs.as_slice() == [*src] && ty == Some(Value::Vec3) => {
+            (Op::Load, [IdRef(src)]) if position_in == Some(*src) && ty == Some(Value::Vec3) => {
                 Value::InputPosition
+            }
+            (Op::Load, [IdRef(src)]) if color_in == Some(*src) && ty == Some(Value::Vec4) => {
+                Value::InputColor
             }
             (Op::CompositeExtract, [IdRef(src), LiteralBit32(n @ 0..=2)])
                 if get(src) == Some(Value::InputPosition) && ty == Some(Value::Float) =>
@@ -220,7 +268,7 @@ fn stage(bytes: &[u8], model: ExecutionModel) -> Checked<Option<[u32; 4]>> {
             },
             (Op::AccessChain, [IdRef(base), IdRef(member)])
                 if model == ExecutionModel::Vertex
-                    && outputs.as_slice() == [*base]
+                    && position_block == Some(*base)
                     && get(member) == Some(Value::Integer(0))
                     && matches!(ty,Some(Value::Pointer(Class::Output,t)) if get(&t)==Some(Value::Vec4)) =>
             {
@@ -232,15 +280,21 @@ fn stage(bytes: &[u8], model: ExecutionModel) -> Checked<Option<[u32; 4]>> {
                         ExecutionModel::Vertex,
                         Some(Value::PositionAddress),
                         Some(Value::Position),
-                    ) => {}
-                    (ExecutionModel::Fragment, _, Some(Value::Color(rgba)))
-                        if outputs.as_slice() == [*dst] =>
+                    ) if !position_written => {
+                        position_written = true;
+                    }
+                    (_, _, Some(Value::InputColor))
+                        if color_out == Some(*dst) && color.is_none() =>
                     {
-                        color = Some(rgba)
+                        color = Some(FragmentColor::Interpolated);
+                    }
+                    (ExecutionModel::Fragment, _, Some(Value::Color(rgba)))
+                        if color_out == Some(*dst) && color.is_none() =>
+                    {
+                        color = Some(FragmentColor::Constant(rgba));
                     }
                     _ => return Err("unsupported graphics shader output"),
                 }
-                stores += 1;
                 continue;
             }
             (Op::Return, []) if !returned => {
@@ -251,32 +305,61 @@ fn stage(bytes: &[u8], model: ExecutionModel) -> Checked<Option<[u32; 4]>> {
         };
         values.insert(id(i)?, val);
     }
-    let expected_interfaces: HashSet<_> = outputs.iter().chain(&inputs).copied().collect();
+    let expected_interfaces: HashSet<_> = [position_in, position_block, color_in, color_out]
+        .into_iter()
+        .flatten()
+        .collect();
     let actual_interfaces: Option<HashSet<_>> = interface
         .iter()
         .map(|o| if let IdRef(r) = o { Some(*r) } else { None })
         .collect();
     if expected != decorations
-        || outputs.len() != 1
-        || inputs.len() != usize::from(model == ExecutionModel::Vertex)
         || interface.len() != expected_interfaces.len()
         || actual_interfaces != Some(expected_interfaces)
         || !returned
-        || stores != 1
     {
         return Err("invalid graphics shader interface or output");
     }
-    Ok(color)
+    match model {
+        ExecutionModel::Vertex
+            if position_written
+                && position_in.is_some()
+                && position_block.is_some()
+                && color_in.is_some() == color_out.is_some()
+                && color_out.is_some() == color.is_some() =>
+        {
+            Ok(Stage::Vertex {
+                exports_color: color.is_some(),
+            })
+        }
+        ExecutionModel::Fragment => {
+            let color = color.ok_or("missing fragment output")?;
+            if color_in.is_some() != (color == FragmentColor::Interpolated) {
+                return Err("fragment input does not match output");
+            }
+            Ok(Stage::Fragment(color))
+        }
+        _ => Err("incomplete shader interface"),
+    }
 }
 
-pub(super) fn pipeline(vs: &[u8], fs: &[u8]) -> Result<[u32; 4], String> {
-    stage(vs, ExecutionModel::Vertex)?;
-    let color = stage(fs, ExecutionModel::Fragment)?.ok_or("missing fragment color")?;
-    if color
-        .iter()
-        .any(|&bits| !(0.0..=1.0).contains(&f32::from_bits(bits)))
-    {
-        return Err("fragment color outside the native UNORM profile".into());
+pub(super) fn pipeline(vs: &[u8], fs: &[u8]) -> Result<FragmentColor, String> {
+    let Stage::Vertex { exports_color } = stage(vs, ExecutionModel::Vertex)? else {
+        return Err("missing vertex stage".into());
+    };
+    let Stage::Fragment(color) = stage(fs, ExecutionModel::Fragment)? else {
+        return Err("missing fragment stage".into());
+    };
+    if exports_color != (color == FragmentColor::Interpolated) {
+        return Err("unmatched smooth color interface".into());
+    }
+    if let FragmentColor::Constant(rgba) = color {
+        if rgba
+            .iter()
+            .any(|&bits| !(0.0..=1.0).contains(&f32::from_bits(bits)))
+        {
+            return Err("fragment color outside the native UNORM profile".into());
+        }
     }
     Ok(color)
 }
@@ -296,9 +379,79 @@ mod tests {
         for rgba in [[1.0, 0.2, 0.2, 1.0], [0.0, 0.25, 0.5, 0.75]] {
             assert_eq!(
                 pipeline(&vs, &samples::build_constant_color_fs(rgba)).unwrap(),
-                rgba.map(f32::to_bits)
+                FragmentColor::Constant(rgba.map(f32::to_bits))
             );
         }
+    }
+
+    fn encoded(module: &rspirv::dr::Module) -> Vec<u8> {
+        module
+            .assemble()
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect()
+    }
+
+    #[test]
+    fn smooth_color_links_only_matching_stages() {
+        let vs = samples::build_vertex_color_vs();
+        let fs = samples::build_vertex_color_fs();
+        assert_eq!(pipeline(&vs, &fs).unwrap(), FragmentColor::Interpolated);
+        let msg = pipeline(&vs, &fs).unwrap().request(7);
+        assert_eq!(
+            fresco_split::gpu::GpuMsg::decode(&msg.encode()).unwrap(),
+            fresco_split::gpu::GpuMsg::GraphicsVaryingPipeline { id: 7 }
+        );
+        assert!(pipeline(&samples::build_passthrough_vs(), &fs).is_err());
+        assert!(pipeline(&vs, &samples::build_constant_color_fs([1.; 4])).is_err());
+    }
+
+    #[test]
+    fn vertex_color_needs_exact_location_smooth_interpolation_and_color_store() {
+        let vs = samples::build_vertex_color_vs();
+        let fs = samples::build_vertex_color_fs();
+        let mut wrong_location = rspirv::dr::load_bytes(&vs).unwrap();
+        let loc = wrong_location
+            .annotations
+            .iter_mut()
+            .find(|i| {
+                matches!(
+                    i.operands.as_slice(),
+                    [
+                        IdRef(_),
+                        Decoration(spv::Decoration::Location),
+                        LiteralBit32(1)
+                    ]
+                )
+            })
+            .unwrap();
+        loc.operands[2] = LiteralBit32(0);
+        assert!(pipeline(&encoded(&wrong_location), &fs).is_err());
+
+        let mut flat = rspirv::dr::load_bytes(&fs).unwrap();
+        let input = flat
+            .types_global_values
+            .iter()
+            .find(|i| matches!(i.operands.as_slice(), [StorageClass(Class::Input)]))
+            .unwrap()
+            .result_id
+            .unwrap();
+        flat.annotations.push(Instruction::new(
+            Op::Decorate,
+            None,
+            None,
+            vec![IdRef(input), Decoration(spv::Decoration::Flat)],
+        ));
+        assert!(pipeline(&vs, &encoded(&flat)).is_err());
+
+        let mut missing_store = rspirv::dr::load_bytes(&vs).unwrap();
+        let ops = &mut missing_store.functions[0].blocks[0].instructions;
+        ops.remove(
+            ops.iter()
+                .rposition(|i| i.class.opcode == Op::Store)
+                .unwrap(),
+        );
+        assert!(pipeline(&encoded(&missing_store), &fs).is_err());
     }
 
     #[test]

@@ -1,0 +1,8 @@
+[app]
+id = "org.atrium.vulkan.vertex-color"
+name = "Offscreen Vulkan vertex colors"
+version = "1"
+entry = "bin/loader_graphics_vertex_color"
+
+[capabilities]
+graphics = "vulkan"

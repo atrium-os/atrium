@@ -106,6 +106,8 @@ pub enum GpuMsg {
         id: u32,
         rgba: [u32; 4],
     },
+    /// Interleaved XYZ and smooth RGBA, compiled by the broker.
+    GraphicsVaryingPipeline { id: u32 },
     GraphicsTarget {
         id: u32,
         width: u32,
@@ -253,6 +255,7 @@ mod kind {
     pub const FREE_PIPELINE: u32 = 0x309;
     pub const FREE_TARGET: u32 = 0x30a;
     pub const RENDER: u32 = 0x30b;
+    pub const GRAPHICS_VARYING_PIPELINE: u32 = 0x30c;
     pub const GRAPHICS_READY: u32 = 0x387;
     pub const HELLO: u32 = 0x380;
     pub const CODE_OK: u32 = 0x381;
@@ -273,6 +276,7 @@ impl GpuMsg {
             GpuMsg::Write { id, offset, bytes } => (WRITE, id, &[offset, bytes]),
             GpuMsg::Read { id, offset, bytes } => (READ, id, &[offset, bytes]),
             GpuMsg::Submit { fence, bytes } => (SUBMIT, fence, &[bytes]),
+            GpuMsg::GraphicsVaryingPipeline {id} => (GRAPHICS_VARYING_PIPELINE,id,&[]),
             GpuMsg::GraphicsPipeline {id,ref rgba} => (GRAPHICS_PIPELINE,id,rgba),
             GpuMsg::GraphicsTarget {id,width,height} => (GRAPHICS_TARGET,id,&[width,height]),
             GpuMsg::FreeGraphicsPipeline {id} => (FREE_PIPELINE,id,&[]),
@@ -308,7 +312,7 @@ impl GpuMsg {
         let r = Rec(b);
         let (k, id) = (r.get(0), r.get(1));
         let args = match k {
-            FREE | CODE_OK | READ_DONE | DONE | FREE_PIPELINE | FREE_TARGET | GRAPHICS_READY => 0,
+            FREE | CODE_OK | READ_DONE | DONE | FREE_PIPELINE | FREE_TARGET | GRAPHICS_READY | GRAPHICS_VARYING_PIPELINE => 0,
             CODE | BUFFER | SUBMIT | LOST | RENDER => 1,
             WRITE | READ | REFUSED | GRAPHICS_TARGET => 2,
             HELLO | BUFFER_OK => 3,
@@ -325,6 +329,7 @@ impl GpuMsg {
         let buf_id = |v: u32| if v < MAX_BUFFERS { Ok(v) } else { Err(Refused("buffer id out of range")) };
         let size = |v: u32| if (1..=MAX_BUFFER_BYTES).contains(&v) { Ok(v) } else { Err(Refused("size out of range")) };
         Ok(match k {
+            GRAPHICS_VARYING_PIPELINE => GpuMsg::GraphicsVaryingPipeline { id: code_id(id)? },
             GRAPHICS_PIPELINE => GpuMsg::GraphicsPipeline {id:code_id(id)?, rgba:rgba([r.get(2),r.get(3),r.get(4),r.get(5)])?},
             GRAPHICS_TARGET if (1..=64).contains(&r.get(2)) && (1..=64).contains(&r.get(3)) =>
                 GpuMsg::GraphicsTarget {id:code_id(id)?,width:r.get(2),height:r.get(3)},
@@ -364,7 +369,7 @@ impl GpuMsg {
                 | GpuMsg::Free { .. }
                 | GpuMsg::Write { .. }
                 | GpuMsg::Read { .. }
-                | GpuMsg::GraphicsPipeline {..} | GpuMsg::GraphicsTarget {..} | GpuMsg::FreeGraphicsPipeline{..} | GpuMsg::FreeGraphicsTarget{..} | GpuMsg::Render{..} | GpuMsg::Submit { .. }
+                | GpuMsg::GraphicsVaryingPipeline {..} | GpuMsg::GraphicsPipeline {..} | GpuMsg::GraphicsTarget {..} | GpuMsg::FreeGraphicsPipeline{..} | GpuMsg::FreeGraphicsTarget{..} | GpuMsg::Render{..} | GpuMsg::Submit { .. }
         )
     }
 }
@@ -378,6 +383,7 @@ mod tests {
         let rgba = [0.0, 0.2, 0.7, 1.0].map(f32::to_bits);
         for m in [
             GpuMsg::GraphicsPipeline { id: 1, rgba },
+            GpuMsg::GraphicsVaryingPipeline { id: 3 },
             GpuMsg::GraphicsTarget {
                 id: 2,
                 width: 8,
@@ -394,6 +400,10 @@ mod tests {
             assert_eq!(GpuMsg::decode(&m.encode()).unwrap(), m);
             assert_eq!(m.from_app(), !matches!(m, GpuMsg::GraphicsReady { .. }));
         }
+        let mut extra = GpuMsg::GraphicsVaryingPipeline { id: 3 }.encode();
+        extra[8] = 1;
+        assert!(GpuMsg::decode(&extra).is_err());
+        assert!(GpuMsg::decode(&GpuMsg::GraphicsVaryingPipeline { id: MAX_CODES }.encode()).is_err());
         let draw = GraphicsDraw {
             pipeline: 1,
             target: 2,

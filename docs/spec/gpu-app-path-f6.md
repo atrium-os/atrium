@@ -155,6 +155,12 @@ takes binding zero, location zero, stride 12, attribute offset zero, and a
 per-vertex R32G32B32_SFLOAT. The client receives only a pipeline handle.
 Targets are RGBA8 UNORM, single-sample, and 1–64 pixels per edge.
 
+A varying-pipeline request carries only a new pipeline handle. It selects the
+trusted XYZ/RGBA vertex fetch and smooth location-0 fragment input. Position
+and colour share a 28-byte binding, with the four colour floats starting at
+byte 12. Frescod validates the compiled stages and remembers this layout for
+draw-range checks.
+
 A render message carries a fence and one 56-byte work record. The record
 names the pipeline, target, vertex buffer and readback buffer. It gives the
 first vertex, three-vertex count, binding and readback byte offsets, and the

@@ -758,9 +758,10 @@ impl<'a> Isel<'a> {
                         return unsup("vertex input requires a checked fetch layout");
                     }
                     let ty = self.ty(res.unwrap());
-                    if *k != 0 || ty.scalar() != Scalar::F32 || o % 4 != 0 ||
-                        u64::from(o) + 4 * ty.comps() as u64 > 12 {
-                        return unsup("vertex input read outside packed position");
+                    let input = self.f.inputs.get(*k as usize).ok_or_else(|| Error::Unsupported("missing vertex input".into()))?;
+                    if ty.scalar() != Scalar::F32 || o % 4 != 0 ||
+                        u64::from(o) + 4 * ty.comps() as u64 > 4 * input.ty.comps() as u64 {
+                        return unsup("vertex input read outside its attribute");
                     }
                 }
                 let r = *self.in_regs.get(*k as usize).ok_or_else(|| Error::Unsupported("missing stage input".into()))?;
@@ -1797,15 +1798,23 @@ impl<'a> Isel<'a> {
             self.valu("V_CMP_GT_U32", c, vec![nv, lane], 0);
             self.salu("S_MOV_B32", O::Exec, vec![c]);
             self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_end });
-            if let Some(saddr) = self.abi.vertex_buffer_sgpr() {
+            if let (Some(layout), Some(saddr)) = (self.abi.vertex_fetch, self.abi.vertex_buffer_sgpr()) {
                 // Fetch only in live vertex lanes, after the primitive export.
                 let address = O::R(self.vreg(Class::V, 1), 0);
                 self.valu("V_ADD_NC_U32", address, vec![O::PS(self.abi.base_vertex_sgpr()), O::PV(3)], 0);
-                self.valu("V_MUL_LO_U32", address, vec![address, O::Imm(crate::vertex_fetch::PACKED_POSITION.stride)], 0);
-                let position = self.vreg(Class::V, 3);
-                self.mi.push(MI::Global { name: "GLOBAL_LOAD_B96", vdst: Some(O::R(position, 0)), vaddr: address,
-                    saddr, data: None, ioff: 0, th: 0, scope: 0 });
-                self.in_regs.push(position);
+                self.valu("V_MUL_LO_U32", address, vec![address, O::Imm(layout.stride())], 0);
+                // Space::Input indexes the GIR input list, independent of its location order.
+                for input in &f.inputs {
+                    let (name, width, ioff) = match input.location {
+                        0 => ("GLOBAL_LOAD_B96", 3, 0),
+                        1 => ("GLOBAL_LOAD_B128", 4, 12),
+                        _ => return unsup("unsupported vertex attribute location"),
+                    };
+                    let dest = self.vreg(Class::V, width);
+                    self.mi.push(MI::Global { name, vdst: Some(O::R(dest, 0)), vaddr: address,
+                        saddr, data: None, ioff, th: 0, scope: 0 });
+                    self.in_regs.push(dest);
+                }
             }
         }
         self.exec_live = true;

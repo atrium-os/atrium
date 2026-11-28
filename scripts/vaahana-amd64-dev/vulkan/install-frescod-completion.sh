@@ -16,6 +16,7 @@ while read -r expected name; do test "$(sha256 -q "$name")" = "$expected"; done 
 old=3333549af78f650dd20974151c924ea82b91ba4fdb041835e78a8ba5bc09d351
 # The compute-verified service is the base for the offscreen graphics update.
 compute=656fd8564a34cd4276d4bd6adf93fe82e371000fcfa6ce5e42d162bfd4f7c2da
+solid=66786bf861c92609eedd70c5d53b7cb47dc686ab3576a8b9658b60f811780799
 new=$(sha256 -q frescod)
 test "$new" != "$old"
 src=/usr/local/bin/frescod
@@ -24,7 +25,7 @@ for dest in "$src" "$exe"; do
     test -f "$dest" && test ! -L "$dest"
     test "$(stat -f '%u:%g' "$dest")" = 0:0
     actual=$(sha256 -q "$dest")
-    case "$actual" in "$old"|"$compute"|"$new") ;; *) echo "unexpected compositor $dest $actual" >&2; exit 1 ;; esac
+    case "$actual" in "$old"|"$compute"|"$solid"|"$new") ;; *) echo "unexpected compositor $dest $actual" >&2; exit 1 ;; esac
     echo "$dest before $actual"
 done
 test "$(stat -f %Lp "$src")" = 755 && test "$(stat -f %Lp "$exe")" = 555

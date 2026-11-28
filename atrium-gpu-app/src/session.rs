@@ -460,6 +460,21 @@ mod tests {
 
     #[cfg(feature = "graphics")]
     #[test]
+    fn interpolated_pipeline_requires_all_three_rgba_vertex_records() {
+        let mut s: Session<Rdna4, Mem> = Session::new(Mem::default()).unwrap();
+        s.create_graphics_varying_pipeline(1).unwrap();
+        s.create_graphics_target(2, 8, 8).unwrap();
+        s.create_buffer(3, 3 * 28).unwrap();
+        s.create_buffer(4, 256).unwrap();
+        let clear = [0.0, 0.0, 1.0, 1.0].map(f32::to_bits);
+        assert!(s.render(1, 2, (3, 4), (0, 3), (4, 0), clear).is_err());
+        assert!(s.be.runs.is_empty());
+        s.render(1, 2, (3, 0), (0, 3), (4, 0), clear).unwrap();
+        assert_eq!(s.be.runs.len(), 1);
+    }
+
+    #[cfg(feature = "graphics")]
+    #[test]
     fn graphics_session_validates_then_copies_fenced_rows() {
         let mut s: Session<Rdna4, Mem> = Session::new(Mem::default()).unwrap();
         let red = [1.0, 0.2, 0.2, 1.0].map(f32::to_bits);

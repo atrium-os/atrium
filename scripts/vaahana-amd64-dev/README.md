@@ -186,3 +186,11 @@ compares all 256 native bytes with both software runs and checks fresh
 kernel messages for a physical GFX queue with submissions and a completed
 fence. Keep the client, broker, readback, installed hashes and new kernel
 messages from the evidence directory.
+
+For the interpolated triangle, use build mode `vertex-color`. It adds
+`loader_graphics_vertex_color` to the signed guest kit. After installing
+the updated app bundles and rebooting with the updated service, run
+`sh verify.sh control vertex-color` and then
+`sh verify.sh native vertex-color "$control_evidence"` from that kit.
+The verifier checks every channel against the expected barycentric colour
+and compares the complete native frame to the saved guest CPU frame.

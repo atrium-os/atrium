@@ -161,6 +161,25 @@ the local build. The helper takes the common Hostkey lock, uses the shared
 Cargo build cache, and checks the resulting ELF. Its shared-cache output
 matched the guest-tested ICD byte for byte.
 
+### Interpolated vertex colour
+
+The smooth-colour profile uses a 28-byte vertex at binding 0. It contains
+XYZ float32 at location 0 followed by RGBA float32 at location 1. The vertex shader writes
+XYZ with W=1 to Position and passes RGBA through location 0. The fragment
+shader reads that smooth input and writes all four channels to the RGBA8
+attachment. The native vertex program writes one vec4 per vertex into the
+attribute ring. The pixel shader reads parameter zero at the pixel center.
+
+The 8×8 fixture uses screen-space vertices (2,2), (6,2) and (4,6) with
+respective vertex colours (224,32,64,48), (32,208,96,176) and (96,64,224,240)
+in RGBA8 units. The eight covered pixel centers have barycentric weights in
+sixteenths; their expected channels are integers, so the comparison can
+require exact bytes. The remaining 56 pixels keep the blue clear colour.
+Pixel (3,3) is RGBA (140,77,130,144). The independently calculated full
+frame has SHA-256 `00a88b021dae21bcd332499ba66de8cd01df1ec48f8925d01fb700fc5fa2df3d`.
+The acceptance gate also compares the guest software and physical readbacks
+directly and requires a completed native GFX fence.
+
 ## 1. Goals and non-goals
 
 **Goals**

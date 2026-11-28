@@ -21,7 +21,7 @@ use std::{
 struct Context {
     device: Option<f6::Device>,
     pipelines: HashMap<ResourceId, Pipeline>,
-    graphics: HashMap<ResourceId, u32>,
+    graphics: HashMap<ResourceId, graphics_frame::Pipeline>,
     targets: HashMap<ResourceId, Target>,
     // F6 code slots live until VM close. Reuse identical code across pipeline lifetimes.
     code: HashMap<Vec<u8>, u32>,
@@ -82,6 +82,7 @@ impl Backend for Rdna4Backend {
             | HandshakeResponse::CAPS_SPIRV_UPLOAD
             | HandshakeResponse::CAPS_CHECKED_COMPUTE
             | HandshakeResponse::CAPS_CHECKED_GRAPHICS
+            | HandshakeResponse::CAPS_VERTEX_COLOR
     }
     fn max_frame_bytes(&self) -> u32 {
         MAX_FRAME
@@ -131,14 +132,18 @@ impl Backend for Rdna4Backend {
         fs: &[u8],
         state: &aqueduct_gpu::Tier2PipelineStateBlob,
     ) -> Result<(), String> {
-        graphics_frame::pipeline_state(state)?;
-        let rgba = graphics_shader::pipeline(vs, fs)?;
+        let color = graphics_shader::pipeline(vs, fs)?;
+        graphics_frame::pipeline_state(state, color)?;
         let mut ctx = self.context()?;
         let slot = (0..MAX_CODES)
-            .find(|s| ctx.graphics.values().all(|id| id != s))
+            .find(|s| ctx.graphics.values().all(|p| p.slot != *s))
             .ok_or("native graphics pipeline quota")?;
-        ctx.io(|d| d.graphics_resource(GpuMsg::GraphicsPipeline { id: slot, rgba }, slot))?;
-        ctx.graphics.insert(id, slot);
+        ctx.io(|d| d.graphics_resource(color.request(slot), slot))?;
+        if color == graphics_shader::FragmentColor::Interpolated {
+            log::info!("rdna4: installed F6 vertex-color pipeline slot={slot}");
+        }
+        ctx.graphics
+            .insert(id, graphics_frame::Pipeline { slot, color });
         Ok(())
     }
     fn image_create_checked(&self, id: ResourceId, width: u32, height: u32) -> Result<(), String> {
@@ -178,8 +183,8 @@ impl Backend for Rdna4Backend {
     fn pipeline_destroyed(&self, id: ResourceId) {
         if let Ok(mut ctx) = self.context() {
             ctx.pipelines.remove(&id);
-            if let Some(slot) = ctx.graphics.remove(&id) {
-                if let Err(e) = ctx.io(|d| d.send(GpuMsg::FreeGraphicsPipeline { id: slot })) {
+            if let Some(p) = ctx.graphics.remove(&id) {
+                if let Err(e) = ctx.io(|d| d.send(GpuMsg::FreeGraphicsPipeline { id: p.slot })) {
                     log::warn!("{e}");
                 }
             }

@@ -307,6 +307,10 @@ fn serve_one(
     m: GpuMsg,
 ) -> Result<(Option<GpuMsg>, Option<std::os::fd::RawFd>), Error> {
     Ok(match m {
+        GpuMsg::GraphicsVaryingPipeline {id} => {
+            s.create_graphics_varying_pipeline(id)?;
+            (Some(GpuMsg::GraphicsReady{id}),None)
+        }
         GpuMsg::GraphicsPipeline {id,rgba} => {
             s.create_graphics_pipeline(id,rgba)?;
             (Some(GpuMsg::GraphicsReady{id}),None)

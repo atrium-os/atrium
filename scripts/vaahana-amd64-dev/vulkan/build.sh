@@ -1,14 +1,14 @@
 #!/bin/sh
-# Cross-build Khronos' loader and the Atrium compute gate on the Mac.
+# Cross-build Khronos' loader and the Atrium guest gates.
 # Input is the upstream vulkan-sdk-1.4.341.0 source tar.gz and matching SDK headers.
 set -eu
-test "$#" -eq 3 || test "$#" -eq 4 || { echo "usage: $0 FreeBSD-amd64-sysroot Vulkan-Loader-1.4.341.0.tar.gz output-dir [native|triangle]" >&2; exit 2; }
+test "$#" -eq 3 || test "$#" -eq 4 || { echo "usage: $0 FreeBSD-amd64-sysroot Vulkan-Loader-1.4.341.0.tar.gz output-dir [native|triangle|vertex-color]" >&2; exit 2; }
 here=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
 sysroot=$(cd "$1" && pwd)
 archive=$2
 mode=${4:-native}
-case "$mode" in native|triangle) ;; *) exit 2;; esac
+case "$mode" in native|triangle|vertex-color) ;; *) exit 2;; esac
 expected=fe982697c780a950641bfcf94707135c26c501352242d285fa95d087d691292e
 test "$(shasum -a 256 "$archive" | awk '{print $1}')" = "$expected"
 mkdir -p "$3"
@@ -41,9 +41,10 @@ for crate in aqueduct-gpu-host atrium-spv-compile; do
     (cd "$repo/$crate" && cargo build --locked --release --target "$target")
 done
 set -- --example loader_compute_roundtrip
-if [ "$mode" = triangle ]; then
+if [ "$mode" = vertex-color ]; then set -- "$@" --example loader_graphics_vertex_color; fi
+if [ "$mode" != native ]; then
     set -- "$@" --example loader_graphics_clear
     (cd "$repo/frescod" && cargo build --locked --release --target "$target" --features rdna4 --bin frescod)
 fi
 (cd "$repo/atrium-vk-icd" && cargo build --locked --release --target "$target" --lib "$@")
-LLVM_STRIP="$llvm/bin/llvm-strip" sh "$here/package.sh" "$build/amd64/loader/libvulkan.so.1" "$src/LICENSE.txt" "$build" "$mode"
+LLVM_READELF="$llvm/bin/llvm-readelf" LLVM_STRIP="$llvm/bin/llvm-strip" sh "$here/package.sh" "$build/amd64/loader/libvulkan.so.1" "$src/LICENSE.txt" "$build" "$mode"

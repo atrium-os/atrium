@@ -197,7 +197,15 @@ three-component float input at that location. The default compiler entry
 continues to require an explicit fetch layout when a vertex shader reads an
 attribute.
 
-The new 64-bit buffer pointer occupies the last aligned user-SGPR pair, after
+A second checked layout interleaves the same XYZ input with a location-1
+`R32G32B32A32_SFLOAT` colour at byte offset 12 and stride 28. The vertex
+program uses the same live-lane address for the XYZ and RGBA loads, with
+`GLOBAL_LOAD_B128` at the colour offset. A shader exporting the one smooth
+vec4 receives the attribute-ring descriptor in s[8:11], the draw bases in
+s[12:13], and the vertex buffer address in s[14:15]. The service checks the
+full stride-28 range before submission.
+
+The 64-bit buffer pointer occupies the last aligned user-SGPR pair, after
 the existing draw bases, storage-buffer pointers and optional push pointer.
 A position-only shader receives first vertex in s8, first instance in s9
 and the pointer in s[10:11]. The pointer includes the binding's byte offset.
