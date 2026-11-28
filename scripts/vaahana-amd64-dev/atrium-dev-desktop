@@ -1,0 +1,24 @@
+#!/bin/sh
+# PROVIDE: atrium_dev_desktop
+# REQUIRE: portcullisd atrium_portcullisd_bootstrap
+# KEYWORD: shutdown
+. /etc/rc.subr
+name=atrium_dev_desktop
+rcvar=atrium_dev_desktop_enable
+load_rc_config "$name"
+: ${atrium_dev_desktop_enable:=NO}
+start_cmd=desktop_start
+stop_cmd=desktop_stop
+desktop_start() {
+    ln -sf /atrium/sockets/fresco-activation/fresco-activation.sock /var/run/atrium/fresco-activation.sock
+    install -d -o root -g wheel -m 0755 /var/run/atrium/dev-desktop
+    if [ ! -e /etc/atrium/vaahana-desktop-owner ]; then
+        install -d -o _frescod -g _frescod -m 0700 /var/run/atrium/dev-desktop/frames
+    fi
+    /usr/sbin/daemon -f -o /var/log/atrium/dev-desktop.log /usr/local/libexec/atrium/desktop.sh
+}
+desktop_stop() {
+    # Child apps and renderer jails belong to Portcullis and jaild.
+    if [ ! -e /etc/atrium/vaahana-desktop-owner ]; then pkill -TERM -U _frescod -x frescod || :; fi
+}
+run_rc_command "$1"

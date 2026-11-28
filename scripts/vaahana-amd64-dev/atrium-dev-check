@@ -1,0 +1,52 @@
+#!/bin/sh
+set -u
+. /usr/local/libexec/atrium/gate.sh
+expected=15
+if [ -e /etc/atrium/vaahana-desktop-owner ]; then expected=16; fi
+gate_begin vaahana-amd64-dev "$expected"
+check 'amd64 kernel ABI' amd64:1600031 "$(uname -m):$(uname -K)"
+check 'ATRIUM-VAAHANA kernel SHA-256' 72f1d6a529502841d80998dbfda96ad994a3a6e03feeb9efff2d497c73576f7d "$(sha256 -q /boot/kernel/kernel)"
+check 'UEFI boot' UEFI "$(sysctl -n machdep.bootmethod)"
+mount -p | awk '$1=="/dev/gpt/rootfs" && $2=="/" && $3=="ufs" && $4 ~ /(^|,)rw(,|$)/ {ok=1} END {exit !ok}' && ok 'writable UFS root' || bad 'writable UFS root'
+check 'COM1 serial shell' /dev/ttyu0 "$(tty)"
+for sock in /atrium/sockets/fresco-activation/fresco-activation.sock /var/run/atrium/jaild.sock /var/run/atrium/atrium-volumes.sock /atrium/sockets/portcullis/portcullis.sock; do
+    [ -S "$sock" ] && ok "$sock" || bad "$sock"
+done
+r=/var/run/atrium/dev-desktop
+frame=$r/frames/screen.png
+if [ -e /etc/atrium/vaahana-desktop-owner ]; then
+    frame=/var/lib/atrium/jails/frescod/frames/screen.png
+fi
+jailed() {
+    ps -ax -o jid= -o uid= -o ruid= -o ucomm= | awk -v cmd="$1" -v uid="$2" '
+        $4==cmd {
+            found=1
+            if ($1<1 || $2!=$3 || (uid ? $2!=uid : ($2<50000 || $2>=65000))) wrong=1
+        }
+        END {exit !(found && !wrong)}'
+}
+attempt=0
+while [ "$attempt" -lt 120 ]; do
+    if jailed forum-dock 0 && jailed fresco-renderer 65011 && [ -s "$frame" ] && [ -s "$r/baseline.sha256" ] && [ "$(sha256 -q "$frame")" != "$(cat "$r/baseline.sha256")" ]; then break; fi
+    sleep 1
+    attempt=$((attempt+1))
+done
+if [ -e /etc/atrium/vaahana-desktop-owner ]; then
+    compositor_jid=$(jls -j atrium-frescod jid)
+    if ps -ax -o jid= -o uid= -o ruid= -o gid= -o rgid= -o ucomm= | awk -v j="$compositor_jid" '
+        $6=="frescod" || $6=="atrium-frescod" {
+            n++
+            if ($6!="atrium-frescod" || j+0<1 || $1!=j || $2!=65010 || $3!=65010 || $4!=65010 || $5!=65010) wrong=1
+        }
+        END {exit !(n==1 && !wrong)}'
+    then ok 'daily compositor is confined to its service jail'; else bad 'daily compositor confinement'; fi
+fi
+for item in atrium-limend:65022 forum-wm:0 forum-bar:0 forum-dock:0 fresco-renderer:65011; do
+    jailed "${item%:*}" "${item#*:}" && ok "$item in jail" || bad "$item in jail"
+done
+sig=$(od -An -tx1 -N8 "$frame" 2>/dev/null | tr -d ' \n')
+if [ "$sig" = 89504e470d0a1a0a ] && [ -s "$r/baseline.sha256" ] && [ "$(sha256 -q "$frame")" != "$(cat "$r/baseline.sha256")" ]; then
+    ok "Forum changed the rendered PNG: $(sha256 -q "$frame")"
+else bad 'Forum did not change the compositor baseline'; fi
+jls -n jid name path
+gate_end

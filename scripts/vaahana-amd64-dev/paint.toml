@@ -1,0 +1,10 @@
+[app]
+id = "org.atrium.paint"
+name = "Paint"
+version = "0.1.0"
+entry = "bin/atrium-paint"
+icon = "paint-brush-broad"
+
+[capabilities]
+graphics = "fresco"
+network = "none"

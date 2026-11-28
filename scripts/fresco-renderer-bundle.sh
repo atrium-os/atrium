@@ -44,7 +44,7 @@ cpu = 100
 weight = 1.0
 floor = "64M"
 T
-openssl dgst -sha256 -sign "$KEY" -out $B/atrium.toml.sig $B/atrium.toml
+"$OPIFEX" pack "$B" --sign "$KEY"
 "$OPIFEX" install $B
 
 # The renderer runs as a uid of its own, never as frescod: frescod (as

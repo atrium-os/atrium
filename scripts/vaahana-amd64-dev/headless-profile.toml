@@ -1,0 +1,24 @@
+# Fresco resolves each activation broker's account to its kernel peer uid.
+[[mounts]]
+source = "/etc/pwd.db"
+dest = "etc/pwd.db"
+kind = "ro_nullfs"
+
+# Private in-memory frames for the headless development seat.
+[[volumes]]
+name = "frames"
+kind = "tmpfs"
+mount_at = "/frames"
+mode = 448
+owner_uid = 65010
+owner_gid = 65010
+
+[[exec.env]]
+key = "FRESCOD_HEADLESS_PNG"
+value = "/frames/screen"
+[[exec.env]]
+key = "FRESCOD_HEADLESS_OUTPUTS"
+value = "800x600"
+[[exec.env]]
+key = "FRESCOD_HEADLESS_SEAT"
+value = "1"
