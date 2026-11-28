@@ -18,6 +18,8 @@ The audited worker accepts a 4 KiB maximum record and a grant up to 64 KiB of lo
 
 ## Godot
 
+The [Godot feature backlog](fresco-3d-godot-features.md) specifies the retained records, worker changes and acceptance fixtures for each runtime 3D feature family. Its [API coverage index](fresco-3d-godot-coverage.md) tracks the pinned upstream surface for future upgrades.
+
 Inspected upstream **4.6-stable, 89cea143**. A project GDExtension can observe the chosen scene's nodes and resources for the fixture. A general adapter for unmodified projects needs a rendering-server integration because a game can create instances directly through that server. The same producer and conformance captures serve both integrations.
 
 | Source path traced | Consequence for the adapter |
