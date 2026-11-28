@@ -7963,9 +7963,8 @@ pub unsafe extern "C" fn vkInvalidateMappedMemoryRanges(
 ///
 /// Walks: queue → device → instance.client. Each `VkSubmitInfo`'s
 /// `pCommandBuffers` array is read by offset; each cmdbuf's
-/// `frame` is swapped out (left empty so the cmdbuf stays usable
-/// after submit per Vk spec's "pending" → "invalid" semantics) and
-/// the byte stream handed to `submit_frame`.
+/// recorded frame is handed to `submit_frame`. The command buffer
+/// retains its commands for subsequent submissions until reset or rerecorded.
 ///
 /// `VkSubmitInfo` layout (size 72, no pNext set):
 ///   0   sType : u32
@@ -8022,17 +8021,10 @@ pub unsafe extern "C" fn vkQueueSubmit(
         for c in 0..cb_count {
             let cb_handle = *cb_array_pp.offset(c as isize);
             if cb_handle.is_null() { continue; }
-            let cb = &mut *(cb_handle as *mut AtriumCommandBuffer);
-            // Snapshot the FrameOp stream and reset the cmdbuf's
-            // builder to an empty one so the cmdbuf stays reusable
-            // (per Vk spec, post-submit a cmdbuf re-enters
-            // Executable; vkBegin will reset it for the next
-            // recording).
-            let snapshot = if inst.checked_compute { cb.frame.clone() } else {
-                std::mem::replace(&mut cb.frame,
-                    aqueduct_gpu::frame::FrameBuilder::new(ATRIUM_CMDBUF_INITIAL_CAPACITY))
-            };
-            if snapshot.is_empty() { continue; }
+            // SAFETY: the submit references a live command buffer whose recording is complete.
+            let cb = unsafe { &*(cb_handle as *const AtriumCommandBuffer) };
+            if cb.frame.is_empty() { continue; }
+            let snapshot = cb.frame.clone();
 
             let Ok(mut c) = client_mu.lock() else { return VK_ERROR_DEVICE_LOST; };
             dev.timeline.set(dev.timeline.get() + 1);

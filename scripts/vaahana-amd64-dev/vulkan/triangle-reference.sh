@@ -7,7 +7,8 @@ workload=${2:-triangle}
 case "$workload" in
     triangle) program=loader_graphics_clear ;;
     vertex-color) program=loader_graphics_vertex_color ;;
-    *) echo 'expected triangle or vertex-color' >&2; exit 2 ;;
+    vertex-color-bench) workload=vertex-color; program=loader_graphics_vertex_color_bench ;;
+    *) echo 'expected triangle, vertex-color or vertex-color-bench' >&2; exit 2 ;;
 esac
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
