@@ -1550,10 +1550,11 @@ sandbox decisions in Phase 2 are made with this end-state in mind.
 
 ## 10. Engine landscape
 
-Atrium's addressable game market is *not* AAA games using bespoke
-engines. Those engines never shipped on BSD and aren't going to. The
-addressable market is **game engines that ship an Atrium-native
-renderer** — and via them, every game built on the engine.
+Atrium targets AAA games through its native Vulkan ICD. An engine that
+ships an Atrium renderer offers another route for its games. Track the
+engine or game's executable environment, renderer dependencies and Vulkan
+feature profile separately. Each claim of support needs a runnable workload
+and a measured result. See the [Vulkan delivery gates](atrium-vulkan-delivery-plan.md).
 
 | Engine | Source posture | Effort to support Atrium |
 |---|---|---|
@@ -1562,7 +1563,7 @@ renderer** — and via them, every game built on the engine.
 | O3DE | Open (Apache), C++, RHI abstraction | Small-medium. Write an O3DE RHI for aqueduct-gpu, modelled on its existing Linux RHI. |
 | Unreal | Source-available, C++, multi-RHI | Medium downstream. Add an Atrium RHI; ship as Epic launcher patch or third-party fork. Upstream into Epic main is a separate conversation. |
 | Unity | Closed, SRP for custom render pipelines | Needs contractual relationship with Unity Inc. or a long-running SRP. Realistic only via company-to-company engagement. |
-| id Tech / Frostbite / RE Engine / Decima | Closed, bespoke, AAA-only | Off the table. These never ship on BSD anyway. |
+| id Tech / Frostbite / RE Engine / Decima | Closed, bespoke, AAA-only | Qualify individual titles when an authorized runnable build or a compatible runtime is available. |
 
 The wgpu path deserves special note: Bevy uses it, but so do many
 other Rust graphics apps and toolkits. An aqueduct-gpu backend for
@@ -1780,11 +1781,11 @@ when the bundle is loaded.
   imports from outside Atrium's trust boundary require an allowlisted
   provider; this matches Portcullis's broader capability model.
 
-**Apps the sandbox excludes:**
+**Workloads affected by the current sandbox:**
 
-- Games using `buffer-device-address` for raw memory chasing (rare
-  outside AAA bespoke engines we don't expect to run on Atrium
-  anyway).
+- Games that require raw buffer device addresses need an implementation
+  that enforces per-app GPU address-space isolation, or an engine path
+  that uses bounded descriptors. Record this dependency when selecting a title.
 - ML frameworks that import GPU memory from a closed-source vendor
   blob (e.g., CUDA).
 - Anything relying on closed-source GPU drivers that won't expose

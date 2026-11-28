@@ -25,9 +25,9 @@ Update the active phase and the next acceptance case in [HANDOFF.md](../HANDOFF.
 
 ### Phase 1 capability audit
 
-The offscreen triangle now records the device identity, API version, image and compute limits and device extensions returned by the Khronos loader before device creation. The first software capture on the Mac reported `software:2` and API 1.3.0 and still matched the complete reference frame. The ICD currently supplies the same values below across backends. This table pairs the observed software query with the corresponding native implementation. A live native query must identify its own backend before it is accepted as hardware evidence.
+The offscreen triangle now records the device identity, API version, image and compute limits and device extensions returned by the Khronos loader before device creation. The first software capture on the Mac reported `software:2` and API 1.3.0 and still matched the complete reference frame. On Hostkey, the same signed client at `ac312acfd` identified `software:2` and `amd:4609` (GFX1201) on the guest's CPU and R9700 runs respectively. Both reported API 1.3.0 and the identical capabilities below. The desktop passed 17/17, CPU passed 9/9 and R9700 passed 13/13. The frame in each run matched the analytic reference at all 256 bytes. Hostkey restored the GPU and audio bindings and released and retested the flock at 22:53:38 IST. Raw frames, kernel receipts and the two query records are under `~/src/vaahana/target/atrium-hostkey-amd64/caps-ac312-pair-oh77l9q6`.
 
-| Query | Software loader result | Native implementation at `eea6f2532` |
+| Query | Guest CPU and R9700 loader results | Native implementation at `eea6f2532` |
 |---|---|---|
 | Maximum 2D image dimension | 16,384 | The F6 offscreen target creation path accepts at most 64×64. |
 | Maximum dispatch group count | 65,535 in each dimension | The checked executor accepts a single 1×1×1 workgroup. |
