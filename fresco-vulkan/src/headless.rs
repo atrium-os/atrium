@@ -189,7 +189,7 @@ impl HeadlessRenderer {
             .context("ash::Entry::load — install vulkan-loader (lavapipe/venus/vendor)")?;
 
         let instance = create_instance(&entry)?;
-        let (physical_device, queue_family) = pick_physical_device(&instance)?;
+        let (physical_device, queue_family) = pick_physical_device(&instance, vk::QueueFlags::GRAPHICS, vk::API_VERSION_1_0)?;
         log_physical_device(&instance, physical_device);
         let device = create_device(&instance, physical_device, queue_family)?;
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
@@ -316,12 +316,8 @@ impl HeadlessRenderer {
     pub fn trace_with_gain(&mut self, triangles: &[crate::physical::TraceTriangle],
                            view: &crate::physical::TraceView, gain: f32)
                            -> Result<Vec<[f32;4]>,crate::physical::EffectError> {
-        use crate::physical::EffectError;
-        if !(0.0..=4.0).contains(&gain) {return Err(EffectError::Invalid);}
-        crate::physical::validate(self.extent,triangles,view,64,2).map_err(|e|
-            if e.is::<crate::physical::TraceWorkLimit>() { EffectError::Capacity } else { EffectError::Invalid })?;
-        let kernel=self.physical_trace.as_mut().filter(|k| k.has_effect()).ok_or(EffectError::Invalid)?;
-        kernel.draw(self.queue,triangles,view,64,2,gain).map_err(EffectError::Device)
+        self.physical_trace.as_mut().ok_or(crate::physical::EffectError::Invalid)?
+            .draw_with_gain(self.queue,triangles,view,gain)
     }
 
     /// AOT-compile every op in `bundle_path` and register by op-id.
@@ -967,7 +963,7 @@ impl Drop for HeadlessRenderer {
 
 // ── helpers ──────────────────────────────────────────────────────────
 
-fn create_instance(entry: &ash::Entry) -> Result<ash::Instance> {
+pub(crate) fn create_instance(entry: &ash::Entry) -> Result<ash::Instance> {
     let app_info = vk::ApplicationInfo::default()
         .application_name(c"fresco-vulkan-headless")
         .application_version(vk::make_api_version(0, 0, 1, 0))
@@ -994,7 +990,7 @@ fn create_instance(entry: &ash::Entry) -> Result<ash::Instance> {
         .context("create_instance")?)
 }
 
-fn pick_physical_device(instance: &ash::Instance)
+pub(crate) fn pick_physical_device(instance: &ash::Instance, required: vk::QueueFlags, min_version: u32)
     -> Result<(vk::PhysicalDevice, u32)>
 {
     /* Prefer hardware GPUs over the CPU-software lavapipe fallback.
@@ -1011,9 +1007,10 @@ fn pick_physical_device(instance: &ash::Instance)
     for &pd in &devices {
         let qf = unsafe { instance.get_physical_device_queue_family_properties(pd) };
         let Some(i) = qf.iter().position(
-            |p| p.queue_flags.contains(vk::QueueFlags::GRAPHICS)) else { continue };
+            |p| p.queue_count > 0 && p.queue_flags.contains(required)) else { continue };
 
         let props = unsafe { instance.get_physical_device_properties(pd) };
+        if vk::api_version_variant(props.api_version) != 0 || props.api_version < min_version { continue; }
         let bucket = match props.device_type {
             vk::PhysicalDeviceType::DISCRETE_GPU   => 0,
             vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
@@ -1027,7 +1024,7 @@ fn pick_physical_device(instance: &ash::Instance)
     by_type.into_iter()
         .flatten()
         .next()
-        .ok_or_else(|| anyhow!("no Vulkan device with a graphics queue"))
+        .ok_or_else(|| anyhow!("no compatible Vulkan device and queue for {required:?}"))
 }
 
 fn log_physical_device(instance: &ash::Instance, pd: vk::PhysicalDevice) {
@@ -1041,7 +1038,7 @@ fn log_physical_device(instance: &ash::Instance, pd: vk::PhysicalDevice) {
         vk::api_version_patch(api));
 }
 
-fn create_device(
+pub(crate) fn create_device(
     instance: &ash::Instance,
     physical_device: vk::PhysicalDevice,
     queue_family: u32,

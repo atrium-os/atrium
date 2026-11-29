@@ -16,6 +16,8 @@
 mod renderer;
 mod headless;
 pub mod physical;
+mod physical_device;
+pub use physical_device::PhysicalRenderer;
 mod pipeline;
 mod resource;
 mod frame;

@@ -292,7 +292,7 @@ impl TraceKernel {
         self.pipelines.len() == 3
     }
 
-    fn wait(&mut self) -> Result<()> {
+    pub(crate) fn wait(&mut self) -> Result<()> {
         if self.pending {
             // SAFETY: the last submit used this fence. A timeout preserves
             // both pending state and all resources referenced by that submit.
@@ -306,6 +306,38 @@ impl TraceKernel {
         Ok(())
     }
 
+    pub(crate) fn submit_with_gain(
+        &mut self,
+        queue: vk::Queue,
+        triangles: &[TraceTriangle],
+        view: &TraceView,
+        gain: f32,
+    ) -> Result<(), EffectError> {
+        if !self.has_effect() || !(0.0..=4.0).contains(&gain) {
+            return Err(EffectError::Invalid);
+        }
+        validate(self.size, triangles, view, 64, 2).map_err(|e| {
+            if e.is::<TraceWorkLimit>() {
+                EffectError::Capacity
+            } else {
+                EffectError::Invalid
+            }
+        })?;
+        self.submit(queue, triangles, view, 64, 2, gain)
+            .map_err(EffectError::Device)
+    }
+
+    pub(crate) fn draw_with_gain(
+        &mut self,
+        queue: vk::Queue,
+        triangles: &[TraceTriangle],
+        view: &TraceView,
+        gain: f32,
+    ) -> Result<Vec<[f32; 4]>, EffectError> {
+        self.submit_with_gain(queue, triangles, view, gain)?;
+        self.readback().map_err(EffectError::Device)
+    }
+
     pub(crate) fn draw(
         &mut self,
         queue: vk::Queue,
@@ -315,6 +347,19 @@ impl TraceKernel {
         max_bounces: u32,
         gain: f32,
     ) -> Result<Vec<[f32; 4]>> {
+        self.submit(queue, triangles, view, samples, max_bounces, gain)?;
+        self.readback()
+    }
+
+    fn submit(
+        &mut self,
+        queue: vk::Queue,
+        triangles: &[TraceTriangle],
+        view: &TraceView,
+        samples: u32,
+        max_bounces: u32,
+        gain: f32,
+    ) -> Result<()> {
         self.wait()?;
         let row = |v: [f32; 3], w: f32| [v[0], v[1], v[2], w].map(f32::to_bits);
         let header = [
@@ -363,6 +408,15 @@ impl TraceKernel {
             )?;
         }
         self.pending = true;
+        Ok(())
+    }
+
+    pub(crate) fn is_complete(&self) -> Result<bool> {
+        // SAFETY: the kernel owns this live fence through completion and readback.
+        Ok(unsafe { self.device.get_fence_status(self.fence) }?)
+    }
+
+    pub(crate) fn readback(&mut self) -> Result<Vec<[f32; 4]>> {
         self.wait()?;
         let n = self.size.width as usize * self.size.height as usize;
         let mut pixels = vec![[0.0f32; 4]; n];

@@ -23,16 +23,17 @@ def uint(n):
 
 
 class Worker:
-    def __init__(self, stack, binary, out, generation, artifact, digest):
+    def __init__(self, stack, binary, out, generation, artifact, digest, token=None):
         out.mkdir()
         self.out = out
         self.version = 0
+        self.token = token or secrets.token_hex(16)
         client, server = socket.socketpair()
         self.socket = stack.enter_context(client)
         client.settimeout(12)
         self.input = stack.enter_context(client.makefile("rb"))
         with server:
-            args = [binary, "--output-dir", out, "--token", secrets.token_hex(16),
+            args = [binary, "--output-dir", out, "--token", self.token,
                     "--generation", str(generation)]
             if artifact:
                 args += ["--bundle", artifact, "--digest", digest.hex(), "--storage-limit", "200000"]
@@ -152,13 +153,26 @@ def check(args):
             if len(receipt) != 3 or not receipt[-1].startswith("completed=2 "):
                 raise ValueError("missing GPU completion")
             print(worker.out.name, *receipt, sep="\n")
+        replacement = Worker(stack, args.worker, args.output / "restarted", 9,
+                             args.package, digest, token=a.token)
+        key = replacement.rpc(3, replacement.schema)
+        if key == a.key:
+            raise ValueError("an earlier generation kept its binding")
+        replacement.scene(rgb_a)
+        replacement.gain(a.key, .5)
+        replacement.commit(b"unavailable")
+        replacement.scene(rgb_a)
+        replacement.gain(key, .5)
+        replacement.commit()
+        replacement.check_frame(rgb_a, .5)
+        replacement.quit()
         # The received warm path contains only a rejected foreign gain, its
         # commit, the new gain and its commit. No other resource traffic fits.
         rows = [r.split("\t") for r in (a.out / "receiver.tsv").read_text().splitlines()[1:]]
         warm = [(int(r[1]),int(r[2]),int(r[4])) for r in rows if r[0]=="in" and r[3]=="1"]
         if warm != [(SET,10+5+len(oversized),len(oversized)),(COMMIT,42,0)] + [(SET,51,0),(COMMIT,42,0)] * 2:
             raise ValueError(f"unexpected warm traffic {warm}")
-    print("two owners, four fence-completed frames, 19,200 pixels verified")
+    print("two owners, one replacement generation, five fence-completed frames, 24,000 pixels verified")
 
 
 if __name__ == "__main__":

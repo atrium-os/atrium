@@ -593,3 +593,7 @@ fn signed_titles_render_their_pinned_implementation() {
         assert!(child.wait().unwrap().success(), "failed {id}");
     }
 }
+
+#[cfg(target_os = "freebsd")]
+#[path = "mounted.rs"]
+mod mounted;

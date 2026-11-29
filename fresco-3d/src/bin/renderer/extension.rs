@@ -10,7 +10,7 @@ use {
     fresco_bundle::physical::PhysicalBundle,
     fresco_vulkan::{
         physical::{TraceTriangle, TraceView},
-        HeadlessRenderer,
+        PhysicalRenderer,
     },
     std::{fs::File, io::Write, path::Path},
 };
@@ -24,10 +24,8 @@ pub(super) struct Extensions {
 #[cfg(feature = "vulkan-extension")]
 struct Loaded {
     bundle: PhysicalBundle,
-    renderer: HeadlessRenderer,
+    renderer: PhysicalRenderer,
     receipt: File,
-    // Keep the verified revision inode alive until the device and its fence retire.
-    _artifact: File,
 }
 
 impl Extensions {
@@ -53,29 +51,33 @@ impl Extensions {
         if namespace.is_some_and(|name| name != bundle.name) {
             return Err(err("bundle namespace differs from signed dependency"));
         }
-        let mut renderer = HeadlessRenderer::new(fresco_3d::WIDTH as u32, fresco_3d::HEIGHT as u32)
-            .map_err(io::Error::other)?;
-        let bytes = renderer
-            .activate_physical_bundle(&bundle, storage_limit)
-            .map_err(io::Error::other)?;
+        let renderer = PhysicalRenderer::new(
+            fresco_3d::WIDTH as u32,
+            fresco_3d::HEIGHT as u32,
+            &bundle,
+            file,
+            storage_limit,
+        )
+        .map_err(io::Error::other)?;
+        let bytes = renderer.allocation_bytes();
         let mut receipt = super::private(&evidence.join("device.tsv"))?;
         writeln!(
             receipt,
-            "device={} artifact={} sha256={} storage_grant={} allocation={}",
-            renderer.physical_device_name(),
+            "device={} artifact={} sha256={} storage_grant={} allocation={} queue_family={}",
+            renderer.device_name,
             bundle.name,
             digest
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>(),
             storage_limit,
-            bytes
+            bytes,
+            renderer.queue_family
         )?;
         self.loaded = Some(Loaded {
             bundle,
             renderer,
             receipt,
-            _artifact: file,
         });
         Ok(())
     }
