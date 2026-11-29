@@ -143,24 +143,28 @@ pub(crate) fn select(
             {
                 continue;
             }
-            // Historical entries may have been signed before a publisher key rotation.
-            if oc::check_release(
-                r,
-                &oc::Scope {
-                    root: &root,
-                    third_party: cat.third_party(),
-                    publishers: &local.publishers,
-                },
-            )
-            .is_err()
-            {
+            // Replay authenticated this release at its original log position. Recheck
+            // the signature with that key and the publisher's current scopes.
+            let publisher = local.publishers.iter().find(|p| p.id == r.publisher);
+            let historical = publisher.filter(|p| p.key_id != r.signer).and_then(|p| {
+                let index = p.past.iter().position(|key| key == &r.signer)?;
+                let mut at_signing = p.clone();
+                at_signing.key = p.past_keys.get(index)?.clone();
+                at_signing.key_id.clone_from(&r.signer);
+                Some(at_signing)
+            });
+            let scope = oc::Scope {
+                root: &root,
+                third_party: cat.third_party(),
+                publishers: historical
+                    .as_ref()
+                    .or(publisher)
+                    .map_or(&[], std::slice::from_ref),
+            };
+            if oc::check_release(r, &scope).is_err() {
                 continue;
             }
-            let recoveries = local
-                .publishers
-                .iter()
-                .find(|p| p.id == r.publisher)
-                .map_or(0, |p| p.recoveries);
+            let recoveries = publisher.map_or(0, |p| p.recoveries);
             let receipt = Receipt {
                 requirement: req.clone(),
                 version: r.version.clone(),
@@ -211,6 +215,43 @@ pub(crate) fn approval(manifest: &str, plan: &[Selection]) -> String {
         hash.update(s.receipt.recoveries.to_le_bytes());
     }
     oc::hex(&hash.finalize())
+}
+
+pub(crate) fn app_approval(
+    manifest: &str,
+    plan: &[Selection],
+    current: Option<&Record>,
+) -> Result<String, String> {
+    if plan.is_empty() && current.is_none_or(|r| r.runtimes.is_empty()) {
+        return Ok(approval(manifest, plan));
+    }
+    let revision = current
+        .map(crate::revision::key)
+        .transpose()?
+        .unwrap_or_default();
+    Ok(approval(
+        &format!("opifex-app-v2\0{revision}\0{manifest}"),
+        plan,
+    ))
+}
+
+pub(crate) fn summary(plan: &[Selection]) -> Vec<String> {
+    plan.iter()
+        .map(|s| {
+            format!(
+                "{} {} from {} in {} (ABI {})",
+                s.release.id,
+                s.release.version,
+                s.receipt.requirement.publisher,
+                s.receipt.requirement.catalog,
+                s.package.abi
+            )
+        })
+        .collect()
+}
+
+pub(crate) fn archive_bytes(plan: &[Selection]) -> u64 {
+    plan.iter().map(|s| s.release.archive_size).sum()
 }
 
 pub(crate) fn changes(plan: &[Selection], old: &[Receipt]) -> (Vec<String>, bool) {
@@ -279,6 +320,39 @@ pub(crate) fn check_base(sysroot: &Path, rec: &Record) -> Result<(), String> {
 }
 
 impl Daemon {
+    pub(crate) fn verify_rollback_runtimes(&self, tree: &Path, rec: &Record) -> Result<(), String> {
+        if rec.runtimes.is_empty() {
+            return Ok(());
+        }
+        directories(tree)?;
+        check_base(&self.sysroot, rec)?;
+        let cats = crate::catalogs::all(&self.state);
+        for receipt in &rec.runtimes {
+            let mut req = receipt.requirement.clone();
+            req.pin = Some(receipt.manifest_sha256.clone());
+            let selected = select(&[req], rec.installed_by, &cats, &[])?
+                .pop()
+                .ok_or("missing rollback runtime")?;
+            if selected.receipt.archive_sha256 != receipt.archive_sha256
+                || selected.receipt.recoveries != receipt.recoveries
+            {
+                return Err("rollback runtime publisher or archive changed".into());
+            }
+            let cache = self.runtime_cache().join(&receipt.archive_sha256);
+            let (_, entries) = checked_index(&cache, &selected.package)?;
+            for entry in entries {
+                let file = tree.join("usr/lib").join(&entry.path);
+                if Sha256::digest(read(&file, entry.size)?)[..] != entry.sha {
+                    return Err(format!(
+                        "{} differs from the signed rollback runtime",
+                        entry.path
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn runtime_cache(&self) -> PathBuf {
         self.root.join("opifex/runtimes")
     }
@@ -399,6 +473,25 @@ pub(crate) struct RuntimeUpdate {
 }
 
 impl RuntimeUpdate {
+    /// The catalog binds versions before download. A file-hash-only finding
+    /// stays unresolved until the new signed file index is available locally.
+    pub(crate) fn updates_affected_runtime(&self, notice: &crate::advisory::Notice) -> bool {
+        self.rec
+            .runtimes
+            .iter()
+            .filter(|r| notice.affects_runtime(r))
+            .any(|old| {
+                self.plan.iter().any(|s| {
+                    let next = &s.receipt;
+                    next.requirement == old.requirement
+                        && next.project == old.project
+                        && next.content != old.content
+                        && !notice.affected.contains(&next.version)
+                        && !notice.affected.iter().any(|a| a.starts_with("sha256:"))
+                })
+            })
+    }
+
     fn token(&self) -> Result<String, String> {
         Ok(approval(&crate::revision::key(&self.rec)?, &self.plan))
     }
@@ -408,13 +501,14 @@ impl RuntimeUpdate {
             kind: "app".into(),
             name: self.pending.name.clone(),
             description: self.pending.why.clone(),
-            latest: self.pending.to.clone(),
+            latest: self.rec.version.clone(),
             installed: Some(self.rec.version.clone()),
             publisher: self.rec.publisher.clone(),
-            catalog: self.rec.source.clone(),
+            catalog: self.rec.source.trim_start_matches("catalog:").to_string(),
             manifest_sha256: self.token()?,
             capabilities: crate::updates::caps(&self.manifest),
-            added: self.pending.added.clone(),
+            runtime_updates: summary(&self.plan),
+            archive_size: archive_bytes(&self.plan),
             recovered: self.recovered,
             ..Default::default()
         })
@@ -474,21 +568,29 @@ impl Daemon {
         manifest: &str,
         uid: u32,
         old: Option<&Record>,
-    ) -> Result<Vec<Selection>, String> {
+    ) -> Result<(u32, Vec<Selection>), String> {
         let m = portcullis_toml::Manifest::from_str(manifest).map_err(|e| e.to_string())?;
+        let existing = old.filter(|r| !r.runtimes.is_empty() || !m.shared_runtimes.is_empty());
+        if existing.is_some_and(|r| uid != 0 && uid != r.installed_by) {
+            return Err(
+                "only the installer or administrator may change this runtime delegation".into(),
+            );
+        }
+        let owner = existing.map_or(uid, |r| r.installed_by);
         if m.shared_runtimes.is_empty() {
-            return Ok(Vec::new());
+            return Ok((owner, Vec::new()));
         }
         let report = portcullis_toml::validate(&m);
         if !report.errors.is_empty() {
             return Err(report.errors.join(", "));
         }
-        select(
+        let plan = select(
             &m.shared_runtimes,
-            uid,
+            owner,
             &crate::catalogs::all(&self.state),
             old.map_or(&[], |r| &r.runtimes),
-        )
+        )?;
+        Ok((owner, plan))
     }
 
     pub(crate) fn runtime_update(
@@ -549,6 +651,19 @@ impl Daemon {
         }))
     }
 
+    pub(crate) fn selected_runtime(
+        &self,
+        rec: &Record,
+        uid: u32,
+        cats: &[Cat],
+        app: Option<&crate::updates::Pending>,
+    ) -> Result<Option<RuntimeUpdate>, String> {
+        if app.is_some_and(|p| p.action != crate::updates::Action::Refused) {
+            return Ok(None);
+        }
+        self.runtime_update(rec, uid, cats)
+    }
+
     pub(crate) fn runtime_only(&self, id: &str, uid: u32) -> Result<Option<RuntimeUpdate>, String> {
         let Some(rec) = self.store().get(id)? else {
             return Ok(None);
@@ -556,15 +671,8 @@ impl Daemon {
         if rec.runtimes.is_empty() {
             return Ok(None);
         }
-        if rec.source != "side-load" {
-            if let Ok((_, local, r)) = self.find(id, uid) {
-                if oc::version_cmp(&r.version, &rec.version).is_gt()
-                    || local.is_revoked(id, &rec.version) && r.version != rec.version
-                {
-                    return Ok(None);
-                }
-            }
-        }
-        self.runtime_update(&rec, uid, &crate::catalogs::all(&self.state))
+        let cats = crate::catalogs::all(&self.state);
+        let app = self.catalog_updates_for(std::slice::from_ref(&rec), &cats, uid)?;
+        self.selected_runtime(&rec, uid, &cats, app.first())
     }
 }

@@ -4,7 +4,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 . scripts/lib/gate.sh
-gate_begin opifex-inventory 4
+gate_begin opifex-inventory 6
 : "${VM_SSH_PORT:?set VM_SSH_PORT to the disposable guest SSH port}"
 export VSSH_CONNECT_TIMEOUT=30
 target=${TARGET:-aarch64-unknown-freebsd}
@@ -28,9 +28,10 @@ stage() {
 }
 
 daemon_test=$(build_test --manifest-path portcullis/Cargo.toml -p opifex --test daemon) || gate_abort "Opifex test build"
+sheet_test=$(build_test --manifest-path opifex-sheet/Cargo.toml --lib) || gate_abort "install sheet test build"
 curia_test=$(build_test --manifest-path curia/Cargo.toml --lib) || gate_abort "Curia test build"
 cargo build --offline --manifest-path portcullis/Cargo.toml --target "$target" --release -p portcullis-cli -p opifex --bin portcullis --bin opifex-check --bin opifex-fetch || gate_abort "worker and checker build"
-stage "$daemon_test" daemon-test && stage "$curia_test" curia-test || gate_abort "stage integration tests"
+stage "$sheet_test" sheet-test && stage "$daemon_test" daemon-test && stage "$curia_test" curia-test || gate_abort "stage integration tests"
 for bin in opifex-check opifex-fetch portcullis; do
     stage "portcullis/target/$target/release/$bin" "$bin" || gate_abort "stage $bin"
 done
@@ -48,8 +49,10 @@ for version in 1 2; do
 done
 echo 'extern int codec_version(void); int main(void) { return codec_version(); }' | "$cc" --target="$target" --sysroot="$PWD/sysroot" -fuse-ld=lld -x c - -x none "$local_dir/codec-1" -o "$local_dir/probe" || gate_abort "link runtime consumer"
 stage "$local_dir/probe" probe || gate_abort "stage runtime consumer"
-run daemon-test shared_runtimes_follow_each_apps_consent_and_revision
+run daemon-test runtime_cases::a_private_runtime_pin_survives_rotation_and_stays_with_its_installer
+run daemon-test runtime_cases::shared_runtimes_follow_each_apps_consent_and_revision
 run daemon-test app_updates_follow_each_installed_and_mounted_build
 run daemon-test activation_recovers_at_each_durable_rename_and_receipt_boundary
+run sheet-test sheet::tests::every_runtime_authority_is_visible_before_the_install_press
 run curia-test view::tests::app_updates_renders_findings_and_the_sheet_action
 gate_end

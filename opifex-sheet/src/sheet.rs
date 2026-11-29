@@ -52,6 +52,7 @@ pub struct Sheet {
     pub app: Described,
     /// Set when the sheet asks about adding a catalog, not an app.
     pub adding: Option<Adding>,
+    page: usize,
     pub focus: usize,
     pub notice: Option<&'static str>,
 }
@@ -59,11 +60,11 @@ pub struct Sheet {
 impl Sheet {
     pub fn new(app: Described) -> Sheet {
         // Not now is the default: Enter alone never installs.
-        Sheet { app, adding: None, focus: 1, notice: None }
+        Sheet { app, adding: None, page: 0, focus: 1, notice: None }
     }
 
     pub fn catalog(a: Adding) -> Sheet {
-        Sheet { app: Described::default(), adding: Some(a), focus: 1, notice: None }
+        Sheet { app: Described::default(), adding: Some(a), page: 0, focus: 1, notice: None }
     }
 
     /// The window's title.
@@ -80,6 +81,9 @@ impl Sheet {
             return format!("Add the catalog {}?", a.name);
         }
         let name = if self.app.name.is_empty() { &self.app.id } else { &self.app.name };
+        if self.runtime_only() {
+            return format!("Update shared runtimes for {name}?");
+        }
         if self.update() {
             format!("Update {name} to {}?", self.app.latest)
         } else {
@@ -87,8 +91,24 @@ impl Sheet {
         }
     }
 
-    /// The lines under the title.
+    fn runtime_only(&self) -> bool {
+        !self.app.runtime_updates.is_empty() && self.app.installed.as_deref() == Some(&self.app.latest)
+    }
+
+    const PAGE_LINES: usize = 10;
+
     pub fn lines(&self) -> Vec<(String, Tone)> {
+        let lines = self.body();
+        if self.app.runtime_updates.is_empty() { return lines; }
+        let start = self.page * Self::PAGE_LINES;
+        lines.into_iter().skip(start).take(Self::PAGE_LINES).collect()
+    }
+
+    fn more(&self) -> bool {
+        !self.app.runtime_updates.is_empty() && (self.page + 1) * Self::PAGE_LINES < self.body().len()
+    }
+
+    fn body(&self) -> Vec<(String, Tone)> {
         let mut v = Vec::new();
         if let Some(c) = &self.adding {
             v.push((format!("From {}", c.url), Tone::Quiet));
@@ -105,10 +125,16 @@ impl Sheet {
         if !a.description.is_empty() {
             v.push((a.description.clone(), Tone::Body));
         }
-        if a.local {
+        if self.runtime_only() {
+            v.push((format!("App {} · version {}", a.id, a.latest), Tone::Quiet));
+        } else if a.local {
             let key: String = a.publisher.chars().take(12).collect();
             v.push((format!("{} {} from a file, signed by key {key}", a.id, a.latest), Tone::Quiet));
-            v.push(("Not from a catalog: it won't update by itself. Install it only if you know where the file came from.".into(), Tone::Marked));
+            if a.runtime_updates.is_empty() {
+                v.push(("Not from a catalog: it won't update by itself. Install it only if you know where the file came from.".into(), Tone::Marked));
+            } else {
+                v.push(("Install this app from a file. Its delegated libraries update from their catalogs.".into(), Tone::Marked));
+            }
         } else if a.third_party {
             let who = if a.publisher_domains.is_empty() { a.publisher_name.clone() }
                       else { format!("{} ({})", a.publisher_name, a.publisher_domains.join(", ")) };
@@ -139,14 +165,28 @@ impl Sheet {
                 v.push((format!("  {w}"), if risky { Tone::Marked } else { Tone::Body }));
             }
         }
+        if !a.runtime_updates.is_empty() {
+            v.push(("Selected shared runtimes".into(), Tone::Body));
+            v.extend(a.runtime_updates.iter().cloned().map(|line| (line,Tone::Marked)));
+        }
         v.push((format!("{} to download.", crate::size(a.archive_size)), Tone::Quiet));
         if let Some(n) = self.notice {
             v.push((n.into(), Tone::Marked));
         }
-        v
+        if a.runtime_updates.is_empty() { return v; }
+        // Keep every character of a catalog identity or exact pin visible within the fixed sheet width.
+        let mut wrapped = Vec::new();
+        for (line,tone) in v {
+            let mut chars = line.chars().peekable();
+            while chars.peek().is_some() {
+                wrapped.push((chars.by_ref().take(48).collect(),tone));
+            }
+        }
+        wrapped
     }
 
     pub fn label(&self, r: Row) -> &'static str {
+        if r == Row::Install && self.more() { return "Continue"; }
         match (r, self.update()) {
             (Row::Install, _) if self.adding.is_some() => "Add",
             (Row::Install, false) => "Install",
@@ -157,6 +197,11 @@ impl Sheet {
 
     pub fn press(&mut self, i: usize, token: [u8; 16]) -> Do {
         match ROWS.get(i) {
+            Some(Row::Install) if self.more() => {
+                self.page += 1;
+                self.focus = 1;
+                Do::Redraw
+            }
             Some(Row::Install) => Do::Spend { token },
             Some(Row::NotNow) => Do::Done(Outcome::NotNow),
             None => Do::Nothing,
@@ -228,6 +273,28 @@ pub(crate) fn described(installed: Option<&str>) -> Described {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_runtime_authority_is_visible_before_the_install_press() {
+        let pin = "0a".repeat(32);
+        let catalog = "1f".repeat(32);
+        let id = format!("com.example.{}", "decoder".repeat(15));
+        let authority = format!("runtime:{id} from pub:0123456789abcdef in sha256:{catalog} (ABI codec-1, {pin})");
+        let mut app = described(None);
+        app.runtime_updates = vec!["org.atrium.codec 1.0".into(); 16];
+        app.capabilities = vec![authority.clone()];
+        let mut sheet = Sheet::new(app);
+        let mut text = String::new();
+        for _ in 0..16 {
+            for (line,_) in sheet.lines() { assert!(line.chars().count() <= 48); text.push_str(&line); }
+            if sheet.label(Row::Install) != "Continue" { break; }
+            assert_eq!(sheet.press(0,[0;16]), Do::Redraw);
+        }
+        assert!(text.contains(&pin) && text.contains(&catalog) && text.contains(&id));
+        assert_eq!(text.matches("org.atrium.codec 1.0").count(),16);
+        assert_eq!(sheet.press(0,[1;16]), Do::Spend{token:[1;16]});
+    }
+
 
     #[test]
     fn install_counts_only_with_its_press() {

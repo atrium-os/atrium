@@ -1359,10 +1359,12 @@ libraries = ["libcodec.so.1"]
 To build a consumer, link against the ABI at build time and pass
 `cargo atrium bundle --runtime-lib libcodec.so.1` for each delegated library.
 Opifex checks the runtime’s signed content index, ELF architecture and shared-object type,
+requires the declared name to match the ELF SONAME,
 then materializes read-only files by hard link from its archive-digest cache. Every app,
 including a signed side-load with a delegation, has its own active and previous tree.
 Its revision receipt includes each runtime’s source, publisher, ABI, signed manifest,
-archive, content digest and individual library hashes. The installed component query pages
+archive, content digest and individual library hashes. Rollback rechecks the retained
+bytes and catalog authority before switching. The installed component query pages
 these receipts. Curia uses the same component advisory matcher for private and shared copies.
 
 The FreeBSD check in `scripts/vm-opifex-inventory-check.sh` builds a dynamically linked
@@ -1370,7 +1372,10 @@ consumer and two library revisions on the host. It loads the old and new librari
 their respective roots, tests automatic and notify-only applications, keeps a private copy
 on its advisory, and checks rollback, retained lower mounts, final collection and rejection
 of an incompatible ABI and publisher. Removing the download source after the first install
-of each runtime verifies cache reuse by the second app.
+of each runtime verifies cache reuse by the second app. The same gate checks a private
+catalog through publisher rotation, an exact-pin side-load, installer ownership and the
+full authority on a multi-page install sheet. A private-copy backport and a second runtime
+exercise Curia’s per-component attribution across active and mounted revisions.
 
 ## 15. Decisions, with recommendations
 

@@ -80,7 +80,7 @@ fn decide(asker: u32, id: &str, show: impl FnOnce(Sheet) -> Result<Outcome, Stri
     if app.kind != "app" && app.kind != "font" {
         return Answer::Failed { why: format!("{id} is a {}, not an app or a font", app.kind) };
     }
-    if app.installed.as_deref() == Some(app.latest.as_str()) {
+    if app.runtime_updates.is_empty() && app.installed.as_deref() == Some(app.latest.as_str()) {
         return Answer::Installed;
     }
     let manifest_sha256 = app.manifest_sha256.clone();
@@ -143,7 +143,7 @@ fn decide_local(asker: u32, file: Option<std::os::fd::OwnedFd>, show: impl FnOnc
         Err(why) => return Answer::Failed { why },
     };
     drop(file);
-    if app.installed.as_deref() == Some(app.latest.as_str()) {
+    if app.runtime_updates.is_empty() && app.installed.as_deref() == Some(app.latest.as_str()) {
         return Answer::Installed;
     }
     let manifest_sha256 = app.manifest_sha256.clone();

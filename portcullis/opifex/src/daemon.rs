@@ -215,7 +215,7 @@ impl Daemon {
             }
             None => Vec::new(),
         };
-        let plan = if r.kind == "app" { self.app_plan(&r.manifest,uid,rec.as_ref())? } else { Vec::new() };
+        let (_,plan) = if r.kind == "app" { self.app_plan(&r.manifest,uid,rec.as_ref())? } else { (uid,Vec::new()) };
         let runtime_recovery = shared_runtime::changes(&plan,rec.as_ref().map_or(&[],|r| &r.runtimes)).1;
         let recovered = runtime_recovery || match (&rec, pubrec) { (Some(x), Some(p)) => p.recoveries > x.recoveries, _ => false };
         Ok(Described {
@@ -223,9 +223,12 @@ impl Daemon {
             latest: r.version.clone(),
             publisher: if r.publisher.is_empty() { r.signer.clone() } else { r.publisher.clone() },
             catalog: local.name.clone(),
-            capabilities, archive_size: r.archive_size,
-            installed: rec.map(|x| x.version),
-            manifest_sha256: shared_runtime::approval(&r.manifest,&plan), added,
+            capabilities, archive_size: r.archive_size.saturating_add(shared_runtime::archive_bytes(&plan)),
+            runtime_updates: if rec.as_ref().is_some_and(|old| old.version == r.version && shared_runtime::changes(&plan,&old.runtimes).0.is_empty()) {
+                Vec::new()
+            } else { shared_runtime::summary(&plan) },
+            installed: rec.as_ref().map(|x| x.version.clone()),
+            manifest_sha256: shared_runtime::app_approval(&r.manifest,&plan,rec.as_ref())?, added,
             publisher_name: pubrec.map(|p| p.name.clone()).unwrap_or_default(),
             publisher_domains: pubrec.map(|p| p.domains.clone()).unwrap_or_default(),
             third_party: cat.third_party(), recovered, local: false,
@@ -500,7 +503,7 @@ impl Daemon {
         self.updates_for(&self.store().load()?.apps, &cats, 0)
     }
 
-    pub(crate) fn updates_for(&self, apps: &[Record], cats: &[Cat], viewer: u32) -> Result<Vec<Pending>, String> {
+    pub(crate) fn catalog_updates_for(&self, apps: &[Record], cats: &[Cat], viewer: u32) -> Result<Vec<Pending>, String> {
         let prefs = self.prefs().load();
         let mut out = Vec::new();
         for rec in apps {
@@ -529,10 +532,10 @@ impl Daemon {
             let (action, added) = match rec.kind.as_str() {
                 "app" => {
                     let have = fs::read_to_string(self.root.join("apps").join(&rec.id).join("atrium.toml")).unwrap_or_default();
-                    let plan = self.app_plan(&r.manifest,rec.installed_by,Some(rec));
+                    let plan = self.app_plan(&r.manifest,if viewer == 0 { rec.installed_by } else { viewer },Some(rec));
                     match (plan, updates::decide(&have, &r.manifest, same, care)) {
                         (Err(e), _) => (Action::Refused,vec![e]),
-                        (Ok(p), (Action::Background | Action::Notify, a)) if shared_runtime::changes(&p,&rec.runtimes).1 => (Action::Ask,a),
+                        (Ok((_,p)), (Action::Background | Action::Notify, a)) if shared_runtime::changes(&p,&rec.runtimes).1 => (Action::Ask,a),
                         // After a key recovery the person is asked again (§7.7).
                         (_, (Action::Background | Action::Notify, a)) if same && recovered => (Action::Ask, a),
                         (_, d) => d,
@@ -556,9 +559,14 @@ impl Daemon {
             let name = updates::name(&r.manifest).unwrap_or_else(|| rec.id.clone());
             out.push(Pending { id: rec.id.clone(), name, from: rec.version.clone(), to: r.version.clone(), action, added, why });
         }
+        Ok(out)
+    }
+
+    pub(crate) fn updates_for(&self, apps: &[Record], cats: &[Cat], viewer: u32) -> Result<Vec<Pending>, String> {
+        let mut out = self.catalog_updates_for(apps,cats,viewer)?;
         for rec in apps.iter().filter(|r| !r.runtimes.is_empty() && (viewer == 0 || viewer == r.installed_by)) {
-            if out.iter().any(|p| p.id == rec.id && p.action != Action::Refused) { continue; }
-            match self.runtime_update(rec,rec.installed_by,cats) {
+            let app = out.iter().find(|p| p.id == rec.id);
+            match self.selected_runtime(rec,rec.installed_by,cats,app) {
                 Ok(Some(update)) => { out.retain(|p| p.id != rec.id); out.push(update.pending); }
                 Ok(None) => {}
                 Err(why) => {
@@ -752,18 +760,14 @@ impl Daemon {
             return Err(format!("{id}: a {} is installed by an administrator", r.kind));
         }
         let old = self.store().get(id)?;
-        if old.as_ref().is_some_and(|r| !r.runtimes.is_empty() && uid != 0 && uid != r.installed_by) {
-            return Err("only the installer or administrator may change this app's runtime delegation".into());
-        }
-        let owner = old.as_ref().filter(|r| !r.runtimes.is_empty()).map_or(uid,|r| r.installed_by);
-        let plan = if r.kind == "app" { self.app_plan(&r.manifest,owner,old.as_ref())? } else { Vec::new() };
+        let (owner,plan) = if r.kind == "app" { self.app_plan(&r.manifest,uid,old.as_ref())? } else { (uid,Vec::new()) };
         if approved.is_none() && !plan.is_empty() && old.as_ref().is_none_or(|rec|
             updates::caps(&r.manifest).iter().filter(|s| s.starts_with("runtime:")).any(|s| !rec.runtimes.iter().any(|p| p.requirement.authority() == *s))
             || shared_runtime::changes(&plan,&rec.runtimes).1) {
             return Err("new shared runtime authority requires consent on the install sheet".into());
         }
         if let Some(want) = approved {
-            if shared_runtime::approval(&r.manifest,&plan) != want {
+            if shared_runtime::app_approval(&r.manifest,&plan,old.as_ref())? != want {
                 return Err(format!("{id}: the catalog changed since the sheet was shown; ask again"));
             }
         }
@@ -984,12 +988,17 @@ impl Daemon {
             }
             None => Vec::new(),
         };
-        let plan = self.app_plan(&text,uid,rec.as_ref())?;
+        let (_,plan) = self.app_plan(&text,uid,rec.as_ref())?;
+        if rec.as_ref().is_some_and(|r| (!r.runtimes.is_empty() || !plan.is_empty()) && r.publisher != publisher) {
+            return Err("this file is from a different publisher".into());
+        }
+        let runtime_recovery = shared_runtime::changes(&plan,rec.as_ref().map_or(&[],|r| &r.runtimes)).1;
         Ok(Described {
             id: id.clone(), kind: "app".into(), name: s("name"), description: s("description"), latest: s("version"),
             publisher, capabilities: updates::caps(&text).into_iter().map(plain).collect(), archive_size: size,
-            installed: rec.map(|x| x.version), manifest_sha256: shared_runtime::approval(&text,&plan), added,
-            local: true, ..Default::default()
+            installed: rec.as_ref().map(|x| x.version.clone()), manifest_sha256: shared_runtime::app_approval(&text,&plan,rec.as_ref())?, added,
+            runtime_updates: shared_runtime::summary(&plan),
+            recovered: runtime_recovery, local: true, ..Default::default()
         })
     }
 
@@ -1031,30 +1040,32 @@ impl Daemon {
             }
             let prepared = (|| {
                 let text = fs::read_to_string(stage.join("atrium.toml")).map_err(|e| e.to_string())?;
-                let staged = portcullis_toml::Manifest::from_str(&text).map_err(|e| e.to_string())?;
-                if staged.shared_runtimes != m.shared_runtimes || staged.app.id != m.app.id || staged.app.version != m.app.version ||
-                    staged.bundle.as_ref().and_then(|b| b.content.as_ref()) != m.bundle.as_ref().and_then(|b| b.content.as_ref()) {
-                    return Err("manifest changed during staging".into());
-                }
                 let publisher = self.trust.verify_publisher(&stage,&text,portcullis_trust::Demand::PolicyDefault)?
                     .map(|h| oc::hex(&h)).unwrap_or_default();
-                let plan = self.app_plan(&text,uid,self.store().get(&m.app.id)?.as_ref())?;
+                let previous = self.store().get(&m.app.id)?;
+                if let Some(r) = previous.as_ref().filter(|r| !r.runtimes.is_empty() || !m.shared_runtimes.is_empty()) {
+                    if r.source != "side-load" || r.publisher != publisher || (uid != 0 && uid != r.installed_by) {
+                        return Err("this side-load cannot replace the installed publisher or runtime owner".into());
+                    }
+                }
+                let (owner,plan) = self.app_plan(&text,uid,previous.as_ref())?;
                 if !plan.is_empty() && (expect.is_none() || publisher.is_empty() || m.bundle.as_ref().and_then(|b| b.content.as_ref()).is_none()) {
                     return Err("a shared runtime requires a packed, signed bundle and install sheet approval".into());
                 }
-                if expect.is_some_and(|s| s != shared_runtime::approval(&text,&plan)) { return Err("not the file the sheet showed".into()); }
+                let approval = shared_runtime::app_approval(&text,&plan,previous.as_ref())?;
+                if expect.is_some_and(|s| s != approval) { return Err("not the file the sheet showed".into()); }
                 let runtimes = self.materialize(&stage,plan)?;
                 let runtime = crate::runtime::resolve(&entry,&stage,&self.sysroot,runtimes.is_empty())?;
-                Ok((text,publisher,runtimes,runtime))
+                Ok((text,publisher,owner,runtimes,runtime))
             })();
-            let (text,publisher,runtimes,runtime) = match prepared {
+            let (text,publisher,owner,runtimes,runtime) = match prepared {
                 Ok(p) => p, Err(e) => { let _ = fs::remove_dir_all(&stage); return Err(e); }
             };
             let rec = Record {
                 id: m.app.id.clone(), version: m.app.version.clone(), kind: "app".into(), publisher,
                 source: "side-load".into(), archive_sha256: String::new(),
                 content: m.bundle.as_ref().and_then(|b| b.content.clone()).unwrap_or_default(),
-                installed_by: uid, time: now(), verified_rps: Vec::new(), recoveries: 0, base: runtime.base,
+                installed_by: owner, time: now(), verified_rps: Vec::new(), recoveries: 0, base: runtime.base,
                 arch: portcullis_toml::layer::host_arch().into(), manifest_sha256: oc::hex(&Sha256::digest(&text)), inventory: None, runtimes,
             };
             self.finish(&stage, &m, rec, runtime.local_files)
@@ -1114,7 +1125,7 @@ impl Daemon {
             Some(_) => return Err("previous revision belongs to another app".into()),
             None => return Err("previous tree predates revision records; reinstall that signed release".into()),
         };
-        shared_runtime::check_base(&self.sysroot,&rec)?;
+        self.verify_rollback_runtimes(&prev, &rec)?;
         let current = crate::revision::key(&active)?;
         let new = app::state(&self.root).join("staging").join(format!("{id}.rollback"));
         if new.try_exists().map_err(|e| e.to_string())? { fs::remove_dir_all(&new).map_err(|e| e.to_string())?; }

@@ -238,6 +238,15 @@ pub fn refresh(
 }
 
 impl Notice {
+    pub(crate) fn affects_runtime(&self, runtime: &crate::shared_runtime::Receipt) -> bool {
+        self.component == runtime.project && (self.affected.contains(&runtime.version)
+            || runtime.libraries.iter().any(|(_,sha)| self.affected.contains(&format!("sha256:{sha}"))))
+    }
+
+    pub fn matches_runtime(&self, rec: &Record) -> bool {
+        rec.runtimes.iter().any(|r| self.affects_runtime(r))
+    }
+
     pub fn owns_build(&self, rec: &Record, source: &str) -> bool {
         !self.app.is_empty()
             && self.app == rec.id
@@ -251,7 +260,7 @@ impl Notice {
             return false;
         }
         if !self.app.is_empty()
-            && (!self.owns_build(rec, source) || self.fixed.contains(&rec.manifest_sha256))
+            && (!self.owns_build(rec, source) || self.fixed.contains(&rec.manifest_sha256) && !self.matches_runtime(rec))
         {
             return false;
         }

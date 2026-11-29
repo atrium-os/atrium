@@ -63,7 +63,7 @@ fn findings<'a>(feeds: &'a [Feed], rec: &Record) -> Vec<&'a advisory::Notice> {
                 .map(|s| &s.body)
         })
         .filter(|n| {
-            n.component.starts_with("base:")
+            n.component.starts_with("base:") || n.matches_runtime(rec)
                 || !backports.contains(&(&n.issuer, &n.id, &n.component))
         })
         .collect()
@@ -201,9 +201,12 @@ impl Daemon {
                 }
             }
             // Only promise a fix when the publisher attested this exact offered build.
+            let runtime = if pending.get(&rec.id).is_some_and(|p| p.action != Action::Refused) && !rec.runtimes.is_empty() {
+                self.runtime_only(&rec.id,uid)?
+            } else { None };
             let candidate = pending
                 .get(&rec.id)
-                .filter(|p| p.action != Action::Refused)
+                .filter(|p| p.action != Action::Refused && runtime.is_none())
                 .and_then(|_| self.find(&rec.id, uid).ok())
                 .map(|(_, _, r)| {
                     let mut offered = rec.clone();
@@ -215,8 +218,7 @@ impl Daemon {
             for n in current.iter().take(16) {
                 let next = if n.component.starts_with("base:") {
                     "Requires a base update"
-                } else if rec.runtimes.iter().any(|r| r.project == n.component)
-                    && pending.get(&rec.id).is_some_and(|p| p.action != Action::Refused && p.why.starts_with("Shared runtime")) {
+                } else if runtime.as_ref().is_some_and(|u| u.updates_affected_runtime(n)) {
                     "Shared runtime update available"
                 } else if candidate
                     .as_ref()

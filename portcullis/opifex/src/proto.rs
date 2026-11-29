@@ -84,7 +84,10 @@ pub struct Described {
     pub capabilities: Vec<String>,
     pub archive_size: u64,
     pub installed: Option<String>,
-    /// sha256 of the release's `atrium.toml`: what the sheet approves.
+    /// Selected runtime releases shown by the sheet. Empty for ordinary app installs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runtime_updates: Vec<String>,
+    /// Approval digest binding the manifest and its selected runtime releases.
     #[serde(default)]
     pub manifest_sha256: String,
     /// On an update: the capabilities the new release asks for that the

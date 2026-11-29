@@ -250,7 +250,8 @@ fn program_headers(b: &[u8]) -> Option<std::slice::ChunksExact<'_, u8>> {
 }
 
 pub(crate) fn check_library(b: &[u8], path: &Path, arch: &str) -> Result<(), String> {
-    elf_needed(b, path)?;
+    let soname = path.file_name().and_then(|name| name.to_str()).ok_or("invalid runtime filename")?;
+    dynamic_names(b, path, Some(soname))?;
     let machine = match arch { "aarch64" => 183, "amd64" => 62, _ => return Err("unsupported runtime architecture".into()) };
     let headers = program_headers(b).ok_or("invalid program headers")?;
     let mut dynamic = false;
@@ -270,6 +271,10 @@ pub(crate) fn check_library(b: &[u8], path: &Path, arch: &str) -> Result<(), Str
 /// Return the DT_NEEDED sonames of an ELF64 little-endian object. A static
 /// binary (no PT_DYNAMIC) yields an empty vec, which is not an error.
 fn elf_needed(b: &[u8], what: &Path) -> Result<Vec<String>, String> {
+    dynamic_names(b, what, None)
+}
+
+fn dynamic_names(b: &[u8], what: &Path, expected: Option<&str>) -> Result<Vec<String>, String> {
     let bad = |m: &str| format!("{}: {m}", what.display());
     if b.len() < 64 || &b[0..4] != b"\x7fELF" {
         return Err(bad("not an ELF file"));
@@ -312,6 +317,7 @@ fn elf_needed(b: &[u8], what: &Path) -> Result<Vec<String>, String> {
     };
 
     // First pass for DT_STRTAB (a vaddr), second for the DT_NEEDED offsets.
+    let mut soname = None;
     let mut strtab: Option<usize> = None;
     let mut needed_offs: Vec<u64> = Vec::new();
     let mut i = dyn_off;
@@ -322,29 +328,35 @@ fn elf_needed(b: &[u8], what: &Path) -> Result<Vec<String>, String> {
             0 => break,                       // DT_NULL
             1 if needed_offs.len() < 1024 => needed_offs.push(val),
             1 => return Err(bad("too many dependencies")),       // DT_NEEDED
+            14 if expected.is_some() => {
+                if soname.replace(val).is_some() { return Err(bad("duplicate DT_SONAME")); }
+            }
             5 => strtab = vaddr_to_off(val),  // DT_STRTAB
             _ => {}
         }
         i += 16;
     }
+    if expected.is_some() && soname.is_none() { return Err(bad("runtime library needs a declared DT_SONAME")); }
     let Some(strtab) = strtab else {
-        if needed_offs.is_empty() {
+        if needed_offs.is_empty() && soname.is_none() {
             return Ok(Vec::new());
         }
         return Err(bad("has DT_NEEDED but no resolvable DT_STRTAB"));
     };
 
-    let mut out = Vec::with_capacity(needed_offs.len());
-    for n in needed_offs {
+    let name_at = |n| {
         let name = usize::try_from(n).ok().and_then(|n| strtab.checked_add(n))
             .and_then(|start| b.get(start..)).and_then(|rest| {
                 let end = rest.iter().take(256).position(|c| *c == 0)?;
                 std::str::from_utf8(&rest[..end]).ok()
             }).filter(|s| !s.is_empty() && *s != "." && *s != ".." && s.bytes().all(|c|
                 c.is_ascii_alphanumeric() || b".-_+".contains(&c))).ok_or_else(|| bad("invalid dependency name"))?;
-        out.push(name.to_string());
+        Ok::<_,String>(name.to_string())
+    };
+    if let (Some(n),Some(expected)) = (soname,expected) {
+        if name_at(n)? != expected { return Err(bad("DT_SONAME differs from declared filename")); }
     }
-    Ok(out)
+    needed_offs.into_iter().map(name_at).collect()
 }
 
 #[cfg(test)]
