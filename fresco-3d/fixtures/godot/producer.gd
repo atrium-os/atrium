@@ -13,6 +13,8 @@ var pipe: FileAccess
 var handle := PackedByteArray()
 var version := 0
 var accepted := {}
+var denial := ""
+var default_material := StandardMaterial3D.new()
 
 func packet(op: int, flags: int, body: PackedByteArray) -> void:
 	var header := PackedByteArray([1, 1, 0, 0, 0, 0, 0, 0, 0, 0])
@@ -24,8 +26,18 @@ func packet(op: int, flags: int, body: PackedByteArray) -> void:
 
 func response_header(op: int, size: int) -> bool:
 	var header := pipe.get_buffer(10)
-	return header.size() == 10 and header.decode_u16(0) == 257 and header.decode_u16(2) == op \
-			and header.decode_u16(4) == 4 and header.decode_u32(6) == size
+	denial = ""
+	if header.size() == 10 and header.decode_u16(0) == 257 and header.decode_u16(2) == op:
+		var length := header.decode_u32(6)
+		if header.decode_u16(4) == 4 and length == size:
+			return true
+		if header.decode_u16(4) == 20 and length > 0 and length <= 128:
+			var body := pipe.get_buffer(length)
+			if body.size() == length:
+				denial = body.get_string_from_ascii()
+				return false
+	pipe.close()
+	return false
 
 func reply(op: int, size: int) -> PackedByteArray:
 	if not response_header(op, size):
@@ -36,7 +48,11 @@ func begin(stream: FileAccess) -> bool:
 	pipe = stream
 	packet(1, 2, PackedByteArray())
 	handle = reply(1, 24)
-	return handle.size() == 24
+	if handle.size() != 24:
+		return false
+	version = 0
+	accepted.clear()
+	return true
 
 func varuint(n: int) -> PackedByteArray:
 	var bytes := PackedByteArray()
@@ -67,19 +83,39 @@ func geometry(mesh: ArrayMesh) -> PackedByteArray:
 
 func instance_bytes(node: MeshInstance3D, mesh_id: int) -> PackedByteArray:
 	var material := node.get_active_material(0) as StandardMaterial3D
-	if material == null or material.albedo_texture != null or material.metallic != 0.0:
+	if material == null or material.albedo_color.a != 1.0:
 		return PackedByteArray()
+	for property in material.get_property_list():
+		var key: StringName = property.name
+		if property.usage & PROPERTY_USAGE_STORAGE and key != &"albedo_color" and not key.begins_with("resource_"):
+			if material.get(key) != default_material.get(key):
+				denial = "%s: unsupported material property %s" % [node.name, key]
+				return PackedByteArray()
 	var result := varuint(mesh_id) + rgb(material.albedo_color.srgb_to_linear())
 	var t := node.global_transform
 	for row in 3:
 		result.append_array(PackedFloat32Array([t.basis.x[row], t.basis.y[row], t.basis.z[row], t.origin[row]]).to_byte_array())
 	return result
 
+# The pinhole worker has no clipping stage. This static fixture admits only
+# meshes whose entire transformed bounding box lies between the camera planes.
+func inside_depth_range(node: MeshInstance3D, camera: Camera3D) -> bool:
+	var to_eye := camera.get_camera_transform().affine_inverse() * node.global_transform
+	var bounds := node.get_aabb()
+	for i in 8:
+		var depth := -(to_eye * bounds.get_endpoint(i)).z
+		if depth < camera.near or depth > camera.far:
+			denial = "%s: camera clipping required" % node.name
+			return false
+	return true
+
 func camera_bytes(view: Viewport) -> PackedByteArray:
 	var camera := view.get_camera_3d()
 	if camera == null or camera.projection != Camera3D.PROJECTION_PERSPECTIVE or camera.keep_aspect != Camera3D.KEEP_HEIGHT:
 		return PackedByteArray()
 	var dimensions := view.get_visible_rect().size
+	if dimensions != Vector2(80, 60) or camera.h_offset != 0 or camera.v_offset != 0:
+		return PackedByteArray()
 	var t := camera.get_camera_transform()
 	var vertical := t.basis.y * (2.0 * tan(deg_to_rad(camera.fov) / 2.0))
 	var horizontal := t.basis.x * vertical.length() * dimensions.aspect()

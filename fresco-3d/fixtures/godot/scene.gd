@@ -5,7 +5,12 @@ var view := SubViewport.new()
 var producer := Producer.new()
 var floor_node := MeshInstance3D.new()
 var panel := MeshInstance3D.new()
-var camera := Camera3D.new()
+class FixtureCamera extends Camera3D:
+	func _input(event: InputEvent) -> void:
+		if event is InputEventKey and event.pressed and event.keycode == KEY_RIGHT:
+			look_at_from_position(Vector3(-1.78,1.54,3.49), Vector3(0.15,0.55,-0.18))
+
+var camera := FixtureCamera.new()
 var world_env := WorldEnvironment.new()
 var quad := ArrayMesh.new()
 var geometry_bytes := PackedByteArray()
@@ -50,7 +55,7 @@ func records() -> Dictionary:
 	for entry in [[floor_node, 3], [panel, 4]]:
 		var node: MeshInstance3D = entry[0]
 		if node.is_inside_tree():
-			if node.mesh != quad:
+			if node.mesh != quad or not producer.inside_depth_range(node, camera):
 				return {}
 			result[1] = [Producer.MESH, geometry_bytes]
 			result[entry[1]] = [Producer.INSTANCE, producer.instance_bytes(node, 1)]
@@ -68,20 +73,57 @@ func run() -> void:
 	if relay.is_empty() or not producer.begin(relay.stdio):
 		quit(1)
 		return
+	# Unsupported input must be reported before any edit goes on the wire.
+	camera.near = 10
+	if not records().is_empty():
+		quit(1)
+		return
+	camera.near = 0.05
+	floor_node.material_override.emission_enabled = true
+	if producer.publish(records()) or not producer.denial.contains("emission"):
+		quit(1)
+		return
+	floor_node.material_override.emission_enabled = false
 	for step in range(1, 7):
 		if args[0] == "a":
 			match step:
-				2: camera.look_at_from_position(Vector3(-1.78,1.54,3.49), Vector3(0.15,0.55,-0.18))
+				2:
+					var event := InputEventKey.new()
+					event.pressed = true
+					event.keycode = KEY_RIGHT
+					view.push_input(event)
 				3: panel.position.x += 0.75
 				4: panel.material_override = material(Color(0.05,0.74,0.16))
 				5: view.remove_child(panel)
 				6: view.remove_child(floor_node)
 		var scene := records()
+		if args[0] == "a" and step == 2:
+			var stale_version := PackedByteArray()
+			stale_version.resize(8)
+			producer.packet(Producer.COMMIT, 2, producer.handle + stale_version)
+			if producer.response_header(Producer.COMMIT, 16) or producer.denial != "invalid":
+				quit(1)
+				return
+			var over_budget := scene.duplicate()
+			over_budget[7] = scene[1]
+			if producer.publish(over_budget) or producer.denial != "capacity":
+				quit(1)
+				return
+			var rejected := scene.duplicate()
+			rejected[7] = [0x7fff, PackedByteArray([0])]
+			if producer.publish(rejected) or producer.denial != "unsupported":
+				quit(1)
+				return
 		if scene.is_empty() or not producer.publish(scene):
 			printerr("Failed retained fixture commit ", step)
 			quit(1)
 			return
 		# The supervisor advances both games together after both workers ACK.
+		var draws := RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_TOTAL_DRAW_CALLS_IN_FRAME)
+		print("display=", DisplayServer.get_name(), " draws=", draws)
+		if DisplayServer.get_name() != "headless" or draws != 0:
+			quit(1)
+			return
 		print("FRAME ", step)
 		if OS.read_buffer_from_stdin(1) != PackedByteArray([1]):
 			quit(1)
@@ -90,6 +132,25 @@ func run() -> void:
 	if not producer.response_header(2, 0):
 		quit(1)
 		return
+	if args[0] == "b":
+		var old_handle := producer.handle
+		var next_relay := OS.execute_with_pipe(args[2], ["-U", args[1]])
+		if next_relay.is_empty() or not producer.begin(next_relay.stdio) or old_handle == producer.handle:
+			quit(1)
+			return
+		var zero := PackedByteArray()
+		zero.resize(8)
+		producer.packet(Producer.COMMIT, 2, old_handle + zero)
+		if producer.response_header(Producer.COMMIT, 16) or producer.denial != "unavailable":
+			quit(1)
+			return
+		if not producer.publish(records()):
+			quit(1)
+			return
+		producer.packet(2, 2, PackedByteArray())
+		if not producer.response_header(2, 0):
+			quit(1)
+			return
 	for node in [floor_node, panel]:
 		node.mesh = null
 		node.free()

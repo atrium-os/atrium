@@ -29,6 +29,27 @@ fn owner(dir: &Path, out: &Path, role: &str, report: &mut String) -> Result<[u8;
             (true, 2 | 3) => &[(4, INSTANCE)],
             _ => &[],
         };
+        if a && v == 1 {
+            let op = fresco_protocol::control::OP_SCENE_FRAME_END;
+            let stale = stream.take(true, op, flag::RESPONSE_EXPECTED, version)?;
+            let denied = stream.take(false, op, flag::IS_RESPONSE | flag::IS_ERROR, version)?;
+            if stale != [&handle[..], &0_u64.to_le_bytes()].concat() || denied != b"invalid" {
+                return Err("wrong stale version stimulus".into());
+            }
+            for (extra, reason) in [(MESH, b"capacity".as_slice()), (0x7fff, b"unsupported")] {
+                for (id, kind) in [(6, CAMERA), (7, extra)] {
+                    let node = fresco_3d::decode_set(&stream.take(true, SET, 0, version)?)?;
+                    if (node.node_id, node.op_id) != (id, kind) {
+                        return Err("wrong rejection stimulus".into());
+                    }
+                }
+                let commit = stream.take(true, op, flag::RESPONSE_EXPECTED, version)?;
+                let denial = stream.take(false, op, flag::IS_RESPONSE | flag::IS_ERROR, version)?;
+                if commit != [&handle[..], &version.to_le_bytes()].concat() || denial != reason {
+                    return Err("expected rejection at prior scene version".into());
+                }
+            }
+        }
         let before = stream.input_bytes();
         for &(id, kind) in sets {
             let node = fresco_3d::decode_set(&stream.take(true, SET, 0, version)?)?;
@@ -91,8 +112,45 @@ fn owner(dir: &Path, out: &Path, role: &str, report: &mut String) -> Result<[u8;
 }
 
 pub(super) fn verify(a: &Path, b: &Path, out: &Path, report: &mut String) -> Result<()> {
-    if owner(a, out, "A", report)? == owner(b, out, "B", report)? {
-        return Err("workers used the same handle".into());
+    let owner_a = owner(a, out, "A", report)?;
+    let owner_b = owner(b, out, "B", report)?;
+    let restart = b.with_file_name("b-restart");
+    let (mut stream, fresh) = Streams::hello(&restart)?;
+    if owner_a == owner_b || fresh == owner_b || fresh[16..] == owner_b[16..] {
+        return Err("workers reused handles or B's generation".into());
+    }
+    let op = fresco_protocol::control::OP_SCENE_FRAME_END;
+    let stale = stream.take(true, op, flag::RESPONSE_EXPECTED, 0)?;
+    let denied = stream.take(false, op, flag::IS_RESPONSE | flag::IS_ERROR, 0)?;
+    if stale != [&owner_b[..], &0_u64.to_le_bytes()].concat() || denied != b"unavailable" {
+        return Err("restart accepted or omitted stale handle".into());
+    }
+    let initial = super::graph(b, 1)?;
+    let mut replay = std::collections::BTreeMap::new();
+    for _ in 0..initial.len() {
+        let node = fresco_3d::decode_set(&stream.take(true, SET, 0, 0)?)?;
+        replay.insert(node.node_id, (node.op_id, node.params));
+    }
+    stream.commit(&fresh, 0)?;
+    if replay != initial || super::graph(&restart, 1)? != initial {
+        return Err("new generation did not replay the accepted graph".into());
+    }
+    for dir in [true, false] {
+        let flags = if dir {
+            flag::RESPONSE_EXPECTED
+        } else {
+            flag::IS_RESPONSE
+        };
+        if !stream.take(dir, QUIT, flags, 1)?.is_empty() {
+            return Err("invalid restart shutdown".into());
+        }
+    }
+    stream.finish(&restart, "B-restart")?;
+    let mut scene = fixture::fixture();
+    scene.surfaces[1].reflectance = fixture::GREEN_PANEL;
+    let result = frame::compare(&scene, &restart, out, "B-restart", 1, report)?;
+    if result.raw != super::wire::read_bounded(&b.join("frame-6.rgba32f-le"), result.raw.len())? {
+        return Err("replay output differs".into());
     }
     Ok(())
 }

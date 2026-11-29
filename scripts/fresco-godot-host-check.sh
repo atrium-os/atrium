@@ -12,5 +12,5 @@ bin=${CARGO_TARGET_DIR:-$crate/target}/release
 python3 "$crate/fixtures/godot/run.py" "${GODOT:-godot}" "$bin/fresco-3d-renderer" "$out" || gate_abort "Godot or worker failed"
 ok "two headless games completed six synchronized commits each"
 "$bin/fresco-3d-gate-verify" --godot "$out/a" "$out/b" "$out/verify" || gate_abort "image or wire oracle failed"
-ok "verified twelve full frames, handles and captured bytes"
+ok "verified thirteen full frames, handles and captured bytes"
 gate_end

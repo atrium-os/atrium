@@ -11,6 +11,16 @@ from contextlib import ExitStack, closing
 PROJECT = Path(__file__).resolve().parent
 
 
+async def start_worker(executable, listener, out, generation, files):
+    conn, _ = await asyncio.wait_for(asyncio.get_running_loop().sock_accept(listener), 15)
+    with closing(conn):
+        conn.setblocking(True)
+        return await asyncio.create_subprocess_exec(
+            executable, "--output-dir", str(out), "--token", secrets.token_hex(16),
+            "--generation", str(generation), "--scene-limit", "760", stdin=conn, stdout=conn,
+            stderr=files.enter_context((out / "worker.stderr").open("wb")))
+
+
 async def run(args):
     version = await asyncio.create_subprocess_exec(
         args.godot, "--version", stdout=asyncio.subprocess.PIPE)
@@ -31,23 +41,17 @@ async def run(args):
                 out = args.output / role
                 out.mkdir(mode=0o700)
                 path = str(socket_dir / role)
-                with closing(socket.socket(socket.AF_UNIX)) as listener:
-                    listener.bind(path)
-                    listener.listen(1)
-                    listener.setblocking(False)
-                    game = await asyncio.create_subprocess_exec(
+                listener = files.enter_context(closing(socket.socket(socket.AF_UNIX)))
+                listener.bind(path)
+                listener.listen(1)
+                listener.setblocking(False)
+                game = await asyncio.create_subprocess_exec(
                         args.godot, "--headless", "--path", str(PROJECT),
                         "--log-file", str(out / "engine.log"), "--script", "res://scene.gd",
                         "--", role, path, relay, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                         stderr=files.enter_context((out / "game.stderr").open("wb")))
-                    games.append(game)
-                    conn, _ = await asyncio.wait_for(asyncio.get_running_loop().sock_accept(listener), 15)
-                with closing(conn):
-                    conn.setblocking(True)
-                    workers.append(await asyncio.create_subprocess_exec(
-                        args.worker, "--output-dir", str(out), "--token", secrets.token_hex(16),
-                        "--generation", str(generation), stdin=conn, stdout=conn,
-                        stderr=files.enter_context((out / "worker.stderr").open("wb"))))
+                games.append(game)
+                workers.append(await start_worker(args.worker, listener, out, generation, files))
             for version in range(1, 7):
                 for game in games:
                     while line := await game.stdout.readline():
@@ -58,6 +62,9 @@ async def run(args):
                 for game in games:
                     game.stdin.write(b"\x01")
                     await game.stdin.drain()
+            restart = args.output / "b-restart"
+            restart.mkdir(mode=0o700)
+            workers.append(await start_worker(args.worker, listener, restart, 3, files))
             for child in games + workers:
                 if await child.wait():
                     raise RuntimeError(f"child failed; see {args.output}")
