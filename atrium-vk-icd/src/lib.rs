@@ -5856,6 +5856,10 @@ pub unsafe extern "C" fn vkCmdCopyBufferToImage(
 
 /// `vkCmdPipelineBarrier` — push a PipelineBarrier FrameOp.
 ///
+/// Checked compute dependencies and transfer-to-host publication carry both
+/// access masks for one global memory barrier. Other backends use the generic
+/// record described below.
+///
 /// Vk's model maps onto Atrium's: every barrier becomes a host-
 /// observable "wait for prior writes / make later reads see them"
 /// point. We carry srcStageMask + dstStageMask (and the buffer/
@@ -5879,8 +5883,12 @@ pub unsafe extern "C" fn vkCmdPipelineBarrier(
     _p_image_memory_barriers: *const c_void,
 ) {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
-    if cb.device.as_ref().is_some_and(|dev| checked_graphics(dev.instance)) &&
-        src_stage_mask == ash::vk::PipelineStageFlags::TRANSFER.as_raw() && dst_stage_mask == ash::vk::PipelineStageFlags::HOST.as_raw() {
+    let compute = ash::vk::PipelineStageFlags::COMPUTE_SHADER.as_raw();
+    let host = ash::vk::PipelineStageFlags::HOST.as_raw();
+    if cb.device.as_ref().is_some_and(|dev| {
+        (checked_graphics(dev.instance) && src_stage_mask == ash::vk::PipelineStageFlags::TRANSFER.as_raw() && dst_stage_mask == host)
+        || (checked_compute(dev.instance) && src_stage_mask == compute && (dst_stage_mask == compute || dst_stage_mask == host))
+    }) {
         let mut body = Vec::new();
         if _dependency_flags == 0 && memory_barrier_count == 1 && buffer_barrier_count == 0 && image_barrier_count == 0 {
             if let Some(m) = _p_memory_barriers.cast::<ash::vk::MemoryBarrier>().as_ref().filter(|m| m.p_next.is_null()) {

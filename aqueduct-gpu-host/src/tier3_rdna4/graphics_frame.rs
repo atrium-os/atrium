@@ -65,23 +65,7 @@ pub(super) fn pipeline_state(
     Ok(())
 }
 
-fn op<'a>(decoder: &mut FrameDecoder<'a>, expected: FrameOp) -> Result<&'a [u8], String> {
-    match decoder.next().map_err(|e| e.to_string())? {
-        Some((actual, bytes)) if actual == expected => Ok(bytes),
-        _ => Err(format!("native graphics expected {expected:?}")),
-    }
-}
-
-fn words<const N: usize>(bytes: &[u8]) -> Result<[u32; N], String> {
-    let (words, tail) = bytes.as_chunks::<4>();
-    let words: &[[u8; 4]; N] = words
-        .try_into()
-        .map_err(|_| "invalid graphics command length")?;
-    if !tail.is_empty() {
-        return Err("unaligned graphics command".into());
-    }
-    Ok(words.map(u32::from_le_bytes))
-}
+use super::frame::{op, words};
 
 pub(super) fn plan(
     commands: &[u8],

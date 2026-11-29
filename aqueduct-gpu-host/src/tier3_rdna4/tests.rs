@@ -1,3 +1,4 @@
+use super::frame::Access;
 use super::{
     frame::{plan, Address, Pipeline},
     shader,
@@ -88,8 +89,8 @@ fn state() -> Tier2ComputeStateBlob {
 fn native_compiler_uses_the_supplied_store_value_and_offset() {
     let first = shader::compile(&store_shader(0, 42), &state()).unwrap();
     let second = shader::compile(&store_shader(3, 57), &state()).unwrap();
-    assert_eq!(first.end_byte, 4);
-    assert_eq!(second.end_byte, 16);
+    assert_eq!(first.access, Access::Store(4));
+    assert_eq!(second.access, Access::Store(16));
     assert_ne!(first.code, second.code);
     assert_ne!(
         first.code,
@@ -121,7 +122,7 @@ fn native_dispatch_binds_the_descriptor_window_and_checks_the_whole_frame() {
         ResourceId(7),
         Pipeline {
             code: 3,
-            end_byte: 8,
+            access: Access::Store(8),
         },
     )]);
     let b = |id| {
@@ -167,7 +168,7 @@ fn native_dispatch_binds_the_descriptor_window_and_checks_the_whole_frame() {
             ResourceId(7),
             Pipeline {
                 code: 3,
-                end_byte: 9
+                access: Access::Store(9)
             }
         )]),
         b

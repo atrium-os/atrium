@@ -55,6 +55,8 @@ invalidates mapped memory and expects 42. The reference and native runs
 use identical copies of the client, loader and ICD. Until memory coherence
 across submissions is implemented, this gate covers a single dispatch.
 
+The native executor also admits the three pinned shaders and bounded multi-workgroup dispatches of the public retained-frame fixture. The validated command stream has two inter-pass compute dependencies and a final host publication. The loader, Aqueduct session, F6 records and simulator image results are covered in the [retained worker acceptance record](fresco-rendering-stack.md#native-executor-admission-for-the-public-two-pass-fixture). The physical R9700 evidence below covers the earlier scalar and graphics profiles.
+
 The Hostkey software control passed all seven guest checks on 2026-11-28.
 The Khronos loader used the Atrium ICD from the signed application bundle.
 Broker UID 65014 launched a dedicated Tier-2 executor for app UID 50009.

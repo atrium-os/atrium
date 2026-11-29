@@ -115,6 +115,7 @@ dependencies = [
  "atrium-gir",
  "atrium-gpu-app",
  "atrium-rdna4-compiler",
+ "atrium-rdna4-oracle",
  "atrium-spv-frontend",
  "atrium-spv-ir",
  "atrium-spv-loader",
@@ -198,6 +199,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "atrium-rdna4"
+version = "0.1.0"
+dependencies = [
+ "atrium-gir",
+ "atrium-rdna4-cmd",
+ "atrium-rdna4-compiler",
+ "atrium-spv-frontend",
+]
+
+[[package]]
 name = "atrium-rdna4-cmd"
 version = "0.1.0"
 
@@ -212,6 +223,19 @@ dependencies = [
 [[package]]
 name = "atrium-rdna4-isa"
 version = "0.1.0"
+
+[[package]]
+name = "atrium-rdna4-oracle"
+version = "0.1.0"
+dependencies = [
+ "atrium-gir",
+ "atrium-rdna4",
+ "atrium-rdna4-cmd",
+ "atrium-rdna4-compiler",
+ "atrium-rdna4-isa",
+ "atrium-spv-frontend",
+ "fresco-compute",
+]
 
 [[package]]
 name = "atrium-spv-blob"
@@ -521,6 +545,7 @@ dependencies = [
 name = "fresco-compute"
 version = "0.1.0"
 dependencies = [
+ "atrium-rdna4",
  "atrium-spv-ir",
  "atrium-spv-loader",
  "atrium-spv-runtime",

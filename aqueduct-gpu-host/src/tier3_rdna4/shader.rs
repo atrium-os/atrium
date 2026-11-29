@@ -1,4 +1,5 @@
 //! Prove the byte footprint of the kernel before admitting it to the GPU VM.
+use super::{frame::Access, RetainedStage};
 use aqueduct_gpu::Tier2ComputeStateBlob;
 use atrium_gir::{Node, Op, Space, Stage, Ty};
 use atrium_gpu_app::CodeHeader;
@@ -8,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 pub(super) struct Kernel {
     pub code: Vec<u8>,
-    pub end_byte: u64,
+    pub access: Access,
 }
 
 // Keep the frontend input finite and acyclic. The post-optimization GIR
@@ -192,28 +193,61 @@ fn check_input(bytes: &[u8]) -> Result<(), String> {
 }
 
 pub(super) fn compile(bytes: &[u8], state: &Tier2ComputeStateBlob) -> Result<Kernel, String> {
-    if [state.local_size_x, state.local_size_y, state.local_size_z] != [1; 3]
+    let retained = RetainedStage::identify(bytes);
+    let local_size = if retained.is_some() {
+        [8, 8, 1]
+    } else {
+        [1; 3]
+    };
+    if [state.local_size_x, state.local_size_y, state.local_size_z] != local_size
         || state.ssbo_binding_count != 1
         || state.workgroup_size != 0
         || state.uses_barrier
         || !state.spec_overrides.is_empty()
     {
-        return Err("native compute requires one scalar lane and one storage buffer".into());
+        return Err("unsupported native compute pipeline state".into());
     }
-    check_input(bytes)?;
-    crate::shader_validator::validate_spirv(bytes).map_err(|e| e.to_string())?;
+    if retained.is_none() {
+        check_input(bytes)?;
+        crate::shader_validator::validate_spirv(bytes).map_err(|e| e.to_string())?;
+    }
     let module = atrium_spv_frontend::translate(bytes).map_err(|e| e.to_string())?;
     let mut shader = atrium_gir::build::build(&module, 0).map_err(|e| format!("GIR: {e:?}"))?;
     atrium_gir::passes::optimize(&mut shader);
     if shader.stage != Stage::Compute
         || shader.name != "main"
-        || shader.local_size != [1; 3]
+        || shader.local_size != local_size
         || shader.buffers != [(0, 0)]
         || shader.push_bytes != 0
         || shader.workgroup_bytes != 0
     {
         return Err("unsupported native compute resources".into());
     }
+    let access = match retained {
+        Some(stage) => Access::Retained(stage),
+        None => Access::Store(store_footprint(&shader)?),
+    };
+    let binary = atrium_rdna4_compiler::compile(&shader).map_err(|e| format!("RDNA4: {e:?}"))?;
+    if binary.abi.user_sgprs() != 2 || (retained.is_none() && binary.scratch_dwords != 0) {
+        return Err("unsupported native dispatch ABI".into());
+    }
+    let machine: Vec<u8> = binary.code.into_iter().flat_map(u32::to_le_bytes).collect();
+    let header = CodeHeader {
+        code_bytes: u32::try_from(machine.len()).map_err(|_| "native shader too large")?,
+        vgprs: binary.vgprs,
+        user_sgprs: 2,
+        lds_bytes: 0,
+        scratch_dwords: binary.scratch_dwords,
+        threads: binary.local_size,
+        wave32: true,
+    };
+    Ok(Kernel {
+        code: header.encode(&machine),
+        access,
+    })
+}
+
+fn store_footprint(shader: &atrium_gir::Function) -> Result<u64, String> {
     let mut constants = HashMap::new();
     let mut end_byte = 0;
     for node in &shader.body {
@@ -242,22 +276,5 @@ pub(super) fn compile(bytes: &[u8], state: &Tier2ComputeStateBlob) -> Result<Ker
     if end_byte == 0 {
         return Err("native shader has no storage writes".into());
     }
-    let binary = atrium_rdna4_compiler::compile(&shader).map_err(|e| format!("RDNA4: {e:?}"))?;
-    if binary.abi.user_sgprs() != 2 || binary.scratch_dwords != 0 {
-        return Err("unsupported native dispatch ABI".into());
-    }
-    let machine: Vec<u8> = binary.code.into_iter().flat_map(u32::to_le_bytes).collect();
-    let header = CodeHeader {
-        code_bytes: u32::try_from(machine.len()).map_err(|_| "native shader too large")?,
-        vgprs: binary.vgprs,
-        user_sgprs: 2,
-        lds_bytes: 0,
-        scratch_dwords: 0,
-        threads: binary.local_size,
-        wave32: true,
-    };
-    Ok(Kernel {
-        code: header.encode(&machine),
-        end_byte,
-    })
+    Ok(end_byte)
 }

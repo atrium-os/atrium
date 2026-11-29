@@ -99,6 +99,7 @@ portcullis-ipc = { path = "../portcullis/portcullis-ipc" }
 fresco-split = { path = "../fresco-split" }
 
 [dev-dependencies]
+atrium-rdna4-oracle = { path = "../atrium-rdna4-oracle" }
 fresco-split = { path = "../fresco-split" }
 aqueduct-gpu-client = { path = "../aqueduct-gpu-client" }
 # Tier-2 registry integration test: build a SPIR-V shader,

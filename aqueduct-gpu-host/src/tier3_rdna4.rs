@@ -9,6 +9,8 @@ mod graphics_frame;
 #[cfg(any(target_os = "freebsd", test))]
 mod graphics_shader;
 #[cfg(any(target_os = "freebsd", test))]
+mod retained;
+#[cfg(any(target_os = "freebsd", test))]
 mod shader;
 
 use aqueduct_gpu::backends::{BackendId, GpuVendor};
@@ -38,4 +40,33 @@ fn ordered_write(id: u32, offset: u32, bytes: u32) -> Option<[fresco_split::gpu:
             bytes: 1,
         },
     ])
+}
+
+/// The executor's range proof applies only to these reviewed module bytes.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) enum RetainedStage {
+    Integrate,
+    Expose,
+    Swizzle,
+}
+
+impl RetainedStage {
+    pub(crate) fn identify(bytes: &[u8]) -> Option<Self> {
+        use sha2::{Digest, Sha256};
+        if bytes.len() > 16 * 1024 {
+            return None;
+        }
+        match format!("{:x}", Sha256::digest(bytes)).as_str() {
+            "90437352a2ce79d308eca8aaf8a4ee91f6f8ae5253b4996b3a3349bfd2def049" => {
+                Some(Self::Integrate)
+            }
+            "5ce5ffaa0fe75bd1e391cc864fa43732ee28d00196bff57176af647d06f81d58" => {
+                Some(Self::Expose)
+            }
+            "38da3581b79d07bc500554c0029a67d06e706d023c5c1b7374c1948a66d2bb12" => {
+                Some(Self::Swizzle)
+            }
+            _ => None,
+        }
+    }
 }

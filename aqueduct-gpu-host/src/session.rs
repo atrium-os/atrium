@@ -618,6 +618,13 @@ impl Session {
             }
         }
 
+        // Native range proofs identify the original signed-fixture module. Validate the
+        // normal annotated copy below, then give that backend the exact reviewed bytes.
+        let retained_source = (self.backend.identity() == crate::tier3_rdna4::BACKEND_ID
+            && self.backend.caps() & HandshakeResponse::CAPS_CHECKED_COMPUTE != 0
+            && crate::tier3_rdna4::RetainedStage::identify(&req.bytecode).is_some())
+            .then(|| req.bytecode.clone());
+
         // Phase 2.0 gate: structural + policy validation. Applies to
         // SPIR-V only; NIR bypasses (atrium-mesa emits trusted NIR).
         if matches!(req.kind, ShaderKind::SpirV) {
@@ -750,7 +757,7 @@ impl Session {
         // Retain the (validated/annotated) SPIR-V so a hardware backend
         // can build a VkPipeline from it at pipeline-create. SPIR-V only.
         let retained_spirv = if matches!(req.kind, ShaderKind::SpirV) {
-            std::mem::take(&mut req.bytecode)
+            retained_source.unwrap_or_else(|| std::mem::take(&mut req.bytecode))
         } else { Vec::new() };
         self.table.insert_shader(shader_id, ShaderRecord {
             bytecode_hash: req.bytecode_hash,

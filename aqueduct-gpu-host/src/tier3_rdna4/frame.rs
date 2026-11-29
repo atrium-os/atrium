@@ -1,4 +1,5 @@
 use aqueduct_gpu::ids::ResourceId;
+use aqueduct_gpu::{frame::FrameDecoder, opcodes::FrameOp};
 use atrium_gpu_app::{limits, op, record, OP_RECORD};
 use std::collections::HashMap;
 pub(super) const MAX_FRAME: u32 = 64 << 10;
@@ -6,18 +7,32 @@ pub(super) const MAX_FRAME: u32 = 64 << 10;
 #[derive(Clone, Copy)]
 pub(super) struct Pipeline {
     pub code: u32,
-    pub end_byte: u64,
+    pub access: Access,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Access {
+    Store(u64),
+    Retained(super::RetainedStage),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Window {
+    pub buffer: ResourceId,
+    pub offset: u32,
+    pub va: u64,
+    pub range: u64,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Address {
     pub va: u64,
     pub size: u32,
 }
 
-fn descriptor(
+pub(super) fn descriptor(
     body: &[u8],
     lookup: impl Fn(ResourceId) -> Option<Address>,
-) -> Result<(u64, u64), String> {
+) -> Result<Window, String> {
     let data: &[u8; 44] = body
         .try_into()
         .map_err(|_| "expected exactly one storage descriptor")?;
@@ -44,13 +59,15 @@ fn descriptor(
     if offset % 4 != 0 || range == 0 || range > remaining {
         return Err("invalid native descriptor window".into());
     }
-    Ok((
-        buffer
+    Ok(Window {
+        buffer: ResourceId(id),
+        offset: u32::try_from(offset).map_err(|_| "native descriptor offset")?,
+        va: buffer
             .va
             .checked_add(offset)
             .ok_or("native descriptor address overflow")?,
         range,
-    ))
+    })
 }
 
 pub(super) fn plan(
@@ -58,7 +75,6 @@ pub(super) fn plan(
     pipelines: &HashMap<ResourceId, Pipeline>,
     buffer: impl Fn(ResourceId) -> Option<Address>,
 ) -> Result<Vec<u8>, String> {
-    use aqueduct_gpu::{frame::FrameDecoder, opcodes::FrameOp};
     if commands.len() > MAX_FRAME as usize {
         return Err("native frame too large".into());
     }
@@ -81,8 +97,12 @@ pub(super) fn plan(
                     return Err("native dispatch requires one workgroup".into());
                 }
                 let p = pipeline.ok_or("missing native compute pipeline")?;
-                let (va, range) = target.ok_or("missing native storage descriptor")?;
-                if p.end_byte > range {
+                let window = target.ok_or("missing native storage descriptor")?;
+                let Access::Store(end_byte) = p.access else {
+                    return Err("expected complete retained frame".into());
+                };
+                let va = window.va;
+                if end_byte > window.range {
                     return Err("native shader store exceeds descriptor range".into());
                 }
                 if records.len() >= limits::MAX_DISPATCHES * 3 * OP_RECORD {
@@ -100,4 +120,25 @@ pub(super) fn plan(
         return Err("native frame contains no dispatch".into());
     }
     Ok(records)
+}
+
+pub(super) fn op<'a>(
+    decoder: &mut FrameDecoder<'a>,
+    expected: FrameOp,
+) -> Result<&'a [u8], String> {
+    match decoder.next().map_err(|e| e.to_string())? {
+        Some((actual, bytes)) if actual == expected => Ok(bytes),
+        _ => Err(format!("native frame expected {expected:?}")),
+    }
+}
+
+pub(super) fn words<const N: usize>(bytes: &[u8]) -> Result<[u32; N], String> {
+    let (words, tail) = bytes.as_chunks::<4>();
+    let words: &[[u8; 4]; N] = words
+        .try_into()
+        .map_err(|_| "invalid native command length")?;
+    if !tail.is_empty() {
+        return Err("unaligned native command".into());
+    }
+    Ok(words.map(u32::from_le_bytes))
 }

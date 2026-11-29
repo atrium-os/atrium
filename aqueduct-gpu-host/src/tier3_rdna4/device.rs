@@ -2,7 +2,7 @@ use super::{
     f6,
     frame::{plan, Address, Pipeline, MAX_FRAME},
     graphics_frame::{self, Target},
-    graphics_shader, shader, BACKEND_ID,
+    graphics_shader, retained, shader, BACKEND_ID,
 };
 use crate::backend::Backend;
 use aqueduct_gpu::{backends::BackendId, ids::ResourceId};
@@ -120,7 +120,7 @@ impl Backend for Rdna4Backend {
             id,
             Pipeline {
                 code: slot,
-                end_byte: kernel.end_byte,
+                access: kernel.access,
             },
         );
         Ok(())
@@ -271,6 +271,30 @@ impl Backend for Rdna4Backend {
                 target.width,
                 target.height
             );
+        } else if let Some(frame) = retained::decode(commands, &ctx.pipelines, |id| {
+            ctx.buffers.get(&id).map(|b| b.1)
+        })? {
+            let window = frame.window;
+            let slot = ctx
+                .buffers
+                .get(&window.buffer)
+                .ok_or("missing retained buffer")?
+                .0;
+            ctx.io(|d| d.read(slot, window.offset, retained::HEADER as u32))?;
+            let shm = &ctx
+                .buffers
+                .get(&window.buffer)
+                .ok_or("lost retained buffer")?
+                .2;
+            let range = span(u64::from(window.offset), retained::HEADER, shm.len())?;
+            let header = shm
+                .as_slice()
+                .get(range)
+                .and_then(|s| s.try_into().ok())
+                .ok_or("invalid retained header")?;
+            let records = frame.records(header)?;
+            ctx.io(|d| d.submit(fence, &records))?;
+            log::info!("rdna4: completed retained F6 fence={fence} dispatches=3");
         } else {
             let records = plan(commands, &ctx.pipelines, |id| {
                 ctx.buffers.get(&id).map(|b| b.1)
@@ -300,4 +324,110 @@ fn span(offset: u64, len: usize, total: usize) -> Result<std::ops::Range<usize>,
         .filter(|v| *v <= total)
         .ok_or("native buffer range")?;
     Ok(start..end)
+}
+
+#[cfg(test)]
+#[test]
+fn retained_reads_live_device_header_before_submit() {
+    use super::retained::tests::{commands, encode, header, pipelines, resolve, BYTES};
+    use atrium_gpu_app::{limits, ARCH_RDNA4, CODE_HEADER_SIZE};
+    use fresco_split::chan::{self, Chan, Raw};
+    use std::{os::unix::net::UnixStream, thread, time::Duration};
+
+    fn next(c: &Chan) -> GpuMsg {
+        let Raw::Rec(bytes, fds) = c.recv_raw().unwrap() else {
+            panic!("expected F6 request")
+        };
+        assert!(fds.is_empty());
+        GpuMsg::decode(&bytes).unwrap()
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let socket = temp.path().join("f6");
+    let listener = chan::listen(&socket).unwrap();
+    let peer = thread::spawn(move || {
+        let (c, _) = chan::accept(&listener).unwrap();
+        let timed = UnixStream::from(c.try_clone().unwrap().into_fd());
+        timed
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let upload = Shm::create(CODE_HEADER_SIZE + limits::MAX_CODE_BYTES as usize).unwrap();
+        let work = Shm::create(limits::MAX_RECORDS * OP_RECORD).unwrap();
+        c.send_raw(
+            &GpuMsg::Hello {
+                arch: ARCH_RDNA4,
+                upload_bytes: upload.len() as u32,
+                work_bytes: work.len() as u32,
+            }
+            .encode(),
+            &[upload.fd(), work.fd()],
+        )
+        .unwrap();
+        let mut staging = Shm::create((BYTES + 16) as usize).unwrap();
+        for (id, size) in [(0, 16), (1, BYTES + 16)] {
+            assert_eq!(next(&c), GpuMsg::Buffer { id, bytes: size });
+            let dummy = Shm::create(16).unwrap();
+            let fd = if id == 0 { dummy.fd() } else { staging.fd() };
+            c.send_raw(
+                &GpuMsg::BufferOk {
+                    id,
+                    va: if id == 0 { 4096 } else { 0x1_0000_0000 },
+                    bytes: size,
+                }
+                .encode(),
+                &[fd],
+            )
+            .unwrap();
+        }
+        let read = GpuMsg::Read {
+            id: 1,
+            offset: 16,
+            bytes: 96,
+        };
+        for invalid in [true, false] {
+            assert_eq!(next(&c), read);
+            let mut h = header();
+            if invalid {
+                h[8..12].copy_from_slice(&129u32.to_le_bytes());
+            }
+            staging.as_mut_slice()[16..112].copy_from_slice(&h);
+            c.send_raw(&GpuMsg::ReadDone { id: 1 }.encode(), &[])
+                .unwrap();
+        }
+        let records = resolve(&commands()).unwrap().records(&header()).unwrap();
+        assert_eq!(
+            next(&c),
+            GpuMsg::Submit {
+                fence: 1,
+                bytes: records.len() as u32
+            }
+        );
+        assert_eq!(&work.as_slice()[..records.len()], records);
+        c.send_raw(&GpuMsg::Done { fence: 1 }.encode(), &[])
+            .unwrap();
+        assert_eq!(next(&c), read);
+        c.send_raw(&GpuMsg::ReadDone { id: 0 }.encode(), &[])
+            .unwrap();
+        assert!(matches!(c.recv_raw().unwrap(), Raw::Eof));
+    });
+    let backend = Rdna4Backend::open_at(&socket).unwrap();
+    backend.buffer_create_checked(ResourceId(44), 16).unwrap();
+    backend
+        .buffer_create_checked(ResourceId(19), u64::from(BYTES + 16))
+        .unwrap();
+    backend.context().unwrap().pipelines = pipelines();
+    let frame = encode(&commands());
+    assert!(backend
+        .submit_frame_checked(ResourceId(5), 1, &frame)
+        .unwrap_err()
+        .contains("counts"));
+    assert!(backend
+        .submit_frame_checked(ResourceId(5), 1, &frame)
+        .unwrap());
+    assert!(backend
+        .submit_frame_checked(ResourceId(5), 2, &frame)
+        .is_err());
+    assert!(backend.context().is_err());
+    drop(backend);
+    peer.join().unwrap();
 }
