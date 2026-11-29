@@ -3,13 +3,25 @@
 # Inputs are unsigned packed trees. Only public rehearsal artifacts go to OUT.
 set -eu
 . "$(dirname "$0")/lib/gate.sh"
-gate_begin opifex-runtime-rollout 6
+gate_begin opifex-runtime-rollout 8
 [ "$#" = 4 ] || gate_abort "usage: $0 OPIFEX RUNTIME PLAYER OUT"
+pair_check=$(dirname "$0")/opifex-check-opus-player.py
+python3 "$pair_check" "$2" "$3" && ok "Player delegates the decoder dependency to the Opus release" || gate_abort "package pair"
 op=$1
 mkdir "$4"
 out=$(cd "$4" && pwd)
 keys=$(mktemp -d)
 trap 'rm -rf "$keys"' EXIT
+cp -R "$3" "$keys/no-delegation"
+# Rename the one table so all worker bytes and declared entries stay identical.
+sed 's/^\[\[shared-runtime\]\]$/[[removed-for-test]]/' "$3/atrium.toml" > "$keys/no-delegation/atrium.toml"
+if python3 "$pair_check" "$2" "$keys/no-delegation" > "$keys/result" 2>&1; then
+    bad "Player with no runtime delegation accepted"
+elif grep -q 'Player must delegate Opus' "$keys/result"; then
+    ok "missing Player delegation denied"
+else
+    gate_abort "missing-delegation control failed for another reason"
+fi
 for name in one two three platform catalog; do
     (umask 077; openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$keys/$name")
 done

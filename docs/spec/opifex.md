@@ -1410,11 +1410,13 @@ to 0.1.1 and append `portcullis/opifex/rollout/player-runtime.toml` to
 libvpx, libogg and libvorbis in the sysroot, build from `atrium-player/`:
 
 ```sh
-cargo atrium bundle --arch aarch64 --sysroot "$sysroot" --out "$out/player" --runtime-lib libopus.so.0 -- --locked
+CARGO_PROFILE_RELEASE_TRIM_PATHS=all CARGO_PROFILE_RELEASE_DEBUG=0 \
+  cargo atrium bundle --arch aarch64 --sysroot "$sysroot" --out "$out/player" --runtime-lib libopus.so.0 -- --locked
 ```
 
-Check the decoder's DT_NEEDED for `libopus.so.0`, its absence from the packed app and
-the signed delegation. Compare manifests and content indexes from independent builds
+Run `python3 scripts/opifex-check-opus-player.py "$out/opus/runtime" "$out/player"`
+from the repository root. It checks the release identity, worker DT_NEEDED, absence of
+a private Opus and exact delegation. It requires Python 3.11+ and llvm-readelf. Compare manifests and content indexes from independent builds
 before passing them to the platform signer. The normal Player manifest continues to
 build a self-contained release. For an offline rehearsal, pass unsigned packed trees
 to `scripts/opifex-runtime-rollout-check.sh "$OPIFEX" "$out/opus/runtime" "$out/player" "$out/rehearsal"`.
@@ -1426,8 +1428,13 @@ Its two-signature root, signed head and archives use disposable keys.
    Opifex CLI, daemon and checker, both jailed fetchers, the Portcullis launcher/daemon,
    the install sheet, Curia, frescod and its signed renderer bundle. Preserve each
    service's owner, capabilities and manifest. The host tools stay on the builder.
-   Verify the cohort checksums, run `scripts/vm-opifex-inventory-check.sh` on the
-   candidate system and confirm the displayed consent flow. Keep catalogs serving
+   After deploying and restarting the services, use `procstat -b` and the jail
+   mount configuration to locate each running executable. Compare `sha256 -q` of
+   each installed binary (including the checker, both fetcher bundle entries,
+   Curia and the renderer) to the corresponding `clients/` line in the builder's
+   SHA256SUMS. Run `scripts/vm-opifex-inventory-check.sh` for protocol coverage;
+   that gate stages its own test binaries. Confirm the displayed consent flow
+   with the installed clients as well. Keep catalogs serving
    older clients on their existing feed until every reader of the new feed supports
    runtime roots and log entries, including machines returning after being offline.
 2. At genesis, provision three separate hardware root keys, a distinct platform key
@@ -1442,16 +1449,36 @@ Its two-signature root, signed head and archives use disposable keys.
    policies and the old and new signing thresholds (§5.1.1).
 3. Sign the checked runtime and Player manifests with the platform key (§10.4).
    Archive the signed trees again, compute the final archive hashes, upload the
-   archives and license notices, and use the catalog template's incoming requests and
-   catalog-key-signed head. Publish Opus first. On a canary with the approved root,
-   sync, then stage Player. Check the install sheet's source, publisher and ABI,
-   play `tone-opus.webm` to completion, and check that Curia reports the installed
-   Opus version and build. Widen the rollout after a canary rollback to the previous
-   private-copy Player and relaunch has succeeded.
+   archives and license notices. Serve the candidate site under a separate
+   `/catalog-canary/` path on the catalog host. Point only the canary daemon's
+   `OPIFEX_CATALOG_URL` at that path. Seed it from the public log and use the same
+   approved root and catalog key. Install signed private-copy Player 0.1.0 through
+   Opifex and verify its installed record. At genesis this requires publishing the
+   private-copy release into the initial log. Append Opus, then Player 0.1.1 via
+   the template's incoming requests and sign the head. Sync on the canary, approve
+   the source, publisher and ABI on the install sheet, and play `tone-opus.webm`.
+   Check Player's status in Curia. Run `opifex components org.atrium.player`,
+   following each `next` offset with the same `revision` token. Compare the Opus
+   receipt's version, ABI, signer, manifest, archive and library digests to the
+   signed candidate. Roll back to 0.1.0, relaunch and play the fixture again. Freeze
+   public appends while staging and promote the exact tested append-only site after
+   these checks. If the public log advances, rebuild the candidate on its new head.
 4. If the canary fails, stop promoting Player. Keep the previous app revision and the
    signed runtime bytes for mounted revisions. For a published bad version append
    a signed yank and a fresh head, then issue a corrected version. Preserve catalog
    history and use §11 for advisory and rollback restrictions.
+
+Two differently named clean checkouts produced identical packed Player manifests,
+indexes and unsigned archives with the profile flags above. The arm64 library also
+matched across two independent build directories. In the guest the release daemon
+installed private Player 0.1.0, synced
+the next signed head, and accepted the 0.1.1 approval digest. A non-root Player
+ran from a copy of the installed root and decoded 87,048 PCM frames from the test
+clip. Rollback restored the private library's distinct digest and produced the same
+frame count. The component receipt matched the rehearsal signer and the candidate
+manifest, archive and library digests. The ten Opifex/Curia VM checks also passed. The rehearsal used a local
+archive fetcher and exercised the sheet protocol as an administrator. Production
+promotion still requires the deployed fetcher and interactive consent on the canary.
 
 The production signatures depend on the first hardware ceremony. The rehearsal output
 belongs to its disposable catalog. Catalog and archive hosting are still to be provisioned.

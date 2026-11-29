@@ -11,7 +11,7 @@ build_clients() {
     workspace=$1
     shift
     for bin do
-        cargo build --locked --offline --release --manifest-path "$workspace/Cargo.toml" --target "$target" --bin "$bin"
+        cargo build --locked --offline --release --target-dir "$workspace/target" --manifest-path "$workspace/Cargo.toml" --target "$target" --bin "$bin"
         cp "$workspace/target/$target/release/$bin" "$out/clients/$bin"
     done
 }
@@ -22,7 +22,7 @@ build_clients opifex-sheet opifex-sheetd
 for pair in portcullis/opifex sdk/cargo-atrium; do
     workspace=${pair%/*}
     bin=${pair#*/}
-    cargo build --locked --offline --release --manifest-path "$workspace/Cargo.toml" --bin "$bin"
+    cargo build --locked --offline --release --target-dir "$workspace/target" --manifest-path "$workspace/Cargo.toml" --bin "$bin"
     cp "$workspace/target/release/$bin" "$out/tools/$bin"
 done
 (cd "$out" && shasum -a 256 clients/* tools/* > SHA256SUMS)
