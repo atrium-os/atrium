@@ -84,13 +84,13 @@ class Worker:
         self.set(3, 0x100b, struct.pack("<3f", *rgb))
         self.set(4, 0x100c, struct.pack("<12f", 0,0,1, -1,-1,0, 2,0,0, 0,2,0))
 
-    def check_frame(self, rgb, gain):
+    def check_frame(self, rgb, gain, channels=(2, 1, 0)):
         data = (self.out / f"frame-{self.version}.rgba32f-le").read_bytes()
         if len(data) != 80 * 60 * 16:
             raise ValueError("incomplete output plane")
         for i, got in enumerate(struct.iter_unpack("<4f", data)):
             albedo = (.5,.25,.75) if i % 80 >= 40 else (1,1,1)
-            expected = tuple(gain * rgb[j] * albedo[j] for j in (2,1,0)) + (1,)
+            expected = tuple(gain * rgb[j] * albedo[j] for j in channels) + (1,)
             if not all(math.isclose(x,y,abs_tol=1e-5) for x,y in zip(got, expected)):
                 raise ValueError(f"{self.out.name} pixel {i}: {got} != {expected}")
         return data

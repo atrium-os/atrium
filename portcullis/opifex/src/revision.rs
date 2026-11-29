@@ -190,6 +190,7 @@ pub fn collect_unused(root: &Path, state: &Path) -> Result<(), String> {
             }
         }
     }
+    crate::renderer::collect(state,&keep)?;
     for entry in fs::read_dir(revisions).map_err(io)? {
         let entry = entry.map_err(io)?;
         let name = entry.file_name();
@@ -243,6 +244,8 @@ pub fn activate(
     state: &Path,
     stage: &Path,
     rec: &Record,
+    manifest: &portcullis_toml::Manifest,
+    trust: &portcullis_trust::Trust,
     keep_previous: bool,
 ) -> Result<(), String> {
     let staging = app::state(root).join("staging");
@@ -263,6 +266,13 @@ pub fn activate(
     mark(stage, &revision)?;
     sync_dir(&staging)?;
     let _switch = portcullis_mounts::revision_lock(root, true).map_err(io)?;
+    if manifest.bundle.as_ref().is_some_and(|b| b.renderer.is_some()) {
+        if let Err(e) = crate::renderer::pin(root, state, stage, rec, &revision, trust) {
+            remove_tree(stage)?;
+            sync_dir(&staging)?;
+            return Err(e);
+        }
+    }
     let current = root.join("apps").join(&rec.id);
     // Preserve the last pre-inventory install for rollback on the first upgrade.
     if current.try_exists().map_err(io)? && at(&current, state)?.is_none() {

@@ -283,12 +283,32 @@ impl Manifest {
     }
 }
 
+/// An immutable physical-renderer dependency carried by a signed release.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RendererDependency {
+    pub namespace: String,
+    pub digest: String,
+    pub mode: RendererMode,
+    pub project: Option<String>,
+    pub purpose: Option<String>,
+    pub package_signature: Option<String>,
+    pub grant_signature: Option<String>,
+    pub expires: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RendererMode { Public, TitlePrivate, Shared }
+
 /// `[bundle]` — distribution facts (atrium-bundle-format.md §4). Carried in the
 /// one canonical `atrium.toml` so a bundle can declare its form + target arches +
 /// canonical entry, which the legacy `portcullis-toml` schema couldn't express.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BundleSection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renderer: Option<RendererDependency>,
     #[serde(default)]
     pub form:   BundleForm,
     #[serde(default)]

@@ -16,6 +16,7 @@ pub mod installed;
 pub mod inventory;
 pub mod layer;
 pub mod proto;
+pub mod renderer;
 pub mod revision;
 pub mod rp;
 pub mod runtime;

@@ -1,14 +1,14 @@
 //! Trusted supervisor for the two-app acceptance gate in a disposable FreeBSD guest.
 //! The two fixture apps never receive the supervisor's evidence directory.
-#[path = "host/viewport.rs"]
-mod viewport;
 #[path = "host/activation_roles.rs"]
 mod activation_roles;
+#[path = "host/viewport.rs"]
+mod viewport;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -23,6 +23,7 @@ const RENDER_UID: u32 = 65011;
 const CAP_MB: u64 = 128;
 // Active and staged versions have independently bounded logical sizes.
 const SCENE_BYTES: u64 = 1024;
+const PHYSICAL_STORAGE: u64 = 200_000;
 const OWNER_BYTES: u64 = 2 * SCENE_BYTES;
 const CALL_TIMEOUT: Duration = Duration::from_secs(45);
 
@@ -237,6 +238,7 @@ impl Pool {
 fn bootstrap(
     worker: &mut Job,
     owner: u32,
+    pin: Option<opifex::renderer::Pinned>,
     displayed: bool,
 ) -> Result<(String, u32, Option<String>)> {
     // Opifex installs signed directories without write permission for other
@@ -255,7 +257,18 @@ fn bootstrap(
     let token: String = bytes[..16].iter().map(|b| format!("{b:02x}")).collect();
     let generation = u32::from_ne_bytes(bytes[16..].try_into()?).max(1);
     let op = if displayed { "START_DISPLAY" } else { "START" };
-    writeln!(worker.control, "{op} {token} {generation} {SCENE_BYTES}")?;
+    if let Some(pin) = pin {
+        let digest = opifex::content::hex(&pin.digest);
+        writeln!(
+            worker.control,
+            "{op} {token} {generation} {SCENE_BYTES} {digest} {PHYSICAL_STORAGE} {}",
+            pin.namespace
+        )?;
+        expect(&mut worker.control, "SEND_BUNDLE")?;
+        atrium_fdpass::send_fd(worker.control.as_raw_fd(), pin.file.as_raw_fd())?;
+    } else {
+        writeln!(worker.control, "{op} {token} {generation} {SCENE_BYTES}")?;
+    }
     let child = if displayed {
         expect(&mut worker.control, "SEND_FRESCO")?;
         viewport::pass_display(&mut worker.control)?;
@@ -446,8 +459,25 @@ fn run_jobs(
     {
         return Err("grant admission failed".into());
     }
-    let a = bootstrap(&mut jobs[2], ids[0], displayed)?;
-    let b = bootstrap(&mut jobs[3], ids[1], displayed)?;
+    let app_ids = if displayed {
+        [viewport::APP_A, viewport::APP_B]
+    } else {
+        [APP_A, APP_B]
+    };
+    let mut storage = Pool {
+        capacity: 2 * PHYSICAL_STORAGE,
+        owners: HashMap::new(),
+    };
+    let mut launch_worker = |i: usize| -> Result<_> {
+        let jail = Path::new("/var/lib/atrium/jails").join(&jobs[i].name);
+        let pin = opifex::renderer::for_mounted_title(app_ids[i], &jail)?;
+        if pin.is_some() && !storage.admit(ids[i], PHYSICAL_STORAGE) {
+            return Err("physical storage grant denied".into());
+        }
+        bootstrap(&mut jobs[2 + i], ids[i], pin, displayed)
+    };
+    let a = launch_worker(0)?;
+    let b = launch_worker(1)?;
     if a.0 == b.0 {
         return Err("duplicate owner token".into());
     }
@@ -520,11 +550,15 @@ fn run_jobs(
             std::thread::sleep(Duration::from_millis(50));
         }
     }
-    let app_ids = if displayed {
-        [viewport::APP_A, viewport::APP_B]
-    } else {
-        [APP_A, APP_B]
-    };
+    fs::write(
+        out.join("physical-storage.txt"),
+        format!(
+            "capacity={} reserved={} owners={}\n",
+            storage.capacity,
+            storage.used(),
+            storage.owners.len()
+        ),
+    )?;
     fs::write(out.join("grants.txt"), format!("heap=retained-scene-application-bytes\ncapacity={}\n{} owner_jid={} worker_jid={} generation={} grant={}\n{} owner_jid={} worker_jid={} generation={} grant={}\nduplicate_refused=1\nover_capacity_refused=1\n",pool.capacity,app_ids[0],ids[0],ids[2],a.1,OWNER_BYTES,app_ids[1],ids[1],ids[3],b.1,OWNER_BYTES))?;
     Ok(())
 }

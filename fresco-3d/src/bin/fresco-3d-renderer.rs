@@ -413,22 +413,47 @@ fn serve_socket(
     serve(input, app, config, evidence)
 }
 
+#[cfg(feature = "vulkan-extension")]
+fn install_bundle(
+    config: &mut Config,
+    file: File,
+    digest: &str,
+    storage: &str,
+    namespace: Option<&str>,
+) -> io::Result<()> {
+    if digest.len() != 64 || !digest.is_ascii() {
+        return Err(err("invalid artifact digest"));
+    }
+    let mut expected = [0; 32];
+    for (b, pair) in expected.iter_mut().zip(digest.as_bytes().chunks_exact(2)) {
+        *b = u8::from_str_radix(std::str::from_utf8(pair).map_err(|_| err("digest"))?, 16)
+            .map_err(|_| err("digest"))?;
+    }
+    let limit = storage.parse().map_err(|_| err("invalid storage grant"))?;
+    config
+        .extensions
+        .install(file, expected, limit, &config.path, namespace)
+}
+
 fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    if args.is_empty() {
+    if args.is_empty() || matches!(args.as_slice(), [key, _] if key == "--broker-evidence") {
         let mut broker = File::from(io::stdout().as_fd().try_clone_to_owned()?);
         let mut bootstrap = String::new();
-        BufReader::new((&broker).take(129)).read_line(&mut bootstrap)?;
-        if !bootstrap.ends_with('\n') || bootstrap.len() > 128 {
+        BufReader::new((&broker).take(385)).read_line(&mut bootstrap)?;
+        if !bootstrap.ends_with('\n') || bootstrap.len() > 384 {
             return Err(err("bad bootstrap length"));
         }
         let fields: Vec<_> = bootstrap.split_ascii_whitespace().collect();
-        let [mode @ ("START" | "START_DISPLAY"), token, generation, limit] = fields.as_slice()
+        let [mode @ ("START" | "START_DISPLAY"), token, generation, limit, extension @ ..] =
+            fields.as_slice()
         else {
             return Err(err("bad bootstrap"));
         };
         let config = configuration(
-            PathBuf::from("/tmp/fresco3d-evidence"),
+            args.get(1)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/tmp/fresco3d-evidence")),
             token,
             generation,
             limit,
@@ -436,6 +461,20 @@ fn main() -> io::Result<()> {
         Session::new(config.limit).map_err(err)?;
         fs::DirBuilder::new().mode(0o700).create(&config.path)?;
         let mut evidence = Evidence::open(config.path.clone())?;
+        let config = match extension {
+            [] => config,
+            #[cfg(feature = "vulkan-extension")]
+            [digest, storage, namespace] => {
+                let control = UnixStream::from(broker.as_fd().try_clone_to_owned()?);
+                control.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+                broker.write_all(b"SEND_BUNDLE\n")?;
+                let file = File::from(atrium_fdpass::recv_fd(control.as_raw_fd())?);
+                let mut config = config;
+                install_bundle(&mut config, file, digest, storage, Some(namespace))?;
+                config
+            }
+            _ => return Err(err("unavailable extension bootstrap")),
+        };
         if *mode == "START_DISPLAY" {
             broker.write_all(b"SEND_FRESCO\n")?;
             let control = UnixStream::from(broker.as_fd().try_clone_to_owned()?);
@@ -494,26 +533,12 @@ fn main() -> io::Result<()> {
             #[cfg(feature = "vulkan-extension")]
             {
                 let mut config = config;
-                let digest = opt("--digest")?;
-                if digest.len() != 64 || !digest.is_ascii() {
-                    return Err(err("invalid artifact digest"));
-                }
-                let mut expected = [0; 32];
-                for (b, pair) in expected.iter_mut().zip(digest.as_bytes().chunks_exact(2)) {
-                    *b = u8::from_str_radix(
-                        std::str::from_utf8(pair).map_err(|_| err("digest"))?,
-                        16,
-                    )
-                    .map_err(|_| err("digest"))?;
-                }
-                let storage_limit = opt("--storage-limit")?
-                    .parse()
-                    .map_err(|_| err("invalid storage grant"))?;
-                config.extensions.install(
+                install_bundle(
+                    &mut config,
                     File::open(opt("--bundle")?)?,
-                    expected,
-                    storage_limit,
-                    &config.path,
+                    opt("--digest")?,
+                    opt("--storage-limit")?,
+                    None,
                 )?;
                 config
             }

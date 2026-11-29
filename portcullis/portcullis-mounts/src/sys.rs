@@ -13,6 +13,7 @@ pub struct Mount {
     pub at: PathBuf,
     pub kind: PathBuf,
     pub id: [i32; 2],
+    pub read_only: bool,
 }
 #[cfg(target_os = "freebsd")]
 pub fn mounts() -> Option<Vec<Mount>> {
@@ -54,6 +55,7 @@ pub fn mounts() -> Option<Vec<Mount>> {
         return Some(buf.iter().map(|s| Mount {
             from: path(&s.f_mntfromname), at: path(&s.f_mntonname),
             kind: path(&s.f_fstypename), id: s.f_fsid,
+            read_only: s.f_flags & libc::MNT_RDONLY as u64 != 0,
         }).collect());
     }
     None

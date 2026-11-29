@@ -1089,3 +1089,6 @@ fn bootstrap_install_rechecks_ownership_under_the_activation_lock() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("managed by opifexd"));
     assert!(!active.join("bin/hello").exists());
 }
+
+#[path = "renderer/cases.rs"]
+mod renderer_cases;

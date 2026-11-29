@@ -174,6 +174,10 @@ pub fn stage(bundle: &Path, o: &Opts) -> Result<(Manifest, PathBuf), String> {
         let _ = fs::remove_dir_all(&stage);
         return Err(e);
     }
+    if fs::read(stage.join(MANIFEST)).map_err(|e| e.to_string())? != text.as_bytes() {
+        fs::remove_dir_all(&stage).map_err(|e| e.to_string())?;
+        return Err("staged manifest differs from the verified manifest".into());
+    }
     if stage.join(crate::revision::MARKER).symlink_metadata().is_ok() {
         let _ = fs::remove_dir_all(&stage);
         return Err("the revision marker is reserved for opifexd".into());

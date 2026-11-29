@@ -5,6 +5,7 @@ use std::io::{self, Read};
 
 const LIMIT: usize = 2 * 65536 + 4096 + 16;
 const EXPOSE: &str = "5ce5ffaa0fe75bd1e391cc864fa43732ee28d00196bff57176af647d06f81d58";
+const PRESERVE: &str = "b4ac42285a19a547980ff141836133551b83867227b02d0132361947eedf3879";
 const SWIZZLE: &str = "38da3581b79d07bc500554c0029a67d06e706d023c5c1b7374c1948a66d2bb12";
 
 #[derive(Deserialize)]
@@ -77,10 +78,12 @@ impl PhysicalBundle {
             return Err(invalid());
         }
         let mut stages = [Vec::new(), Vec::new()];
-        let plan = [
-            ("expose", "scene", "intermediate", EXPOSE),
-            ("swizzle", "intermediate", "frame", SWIZZLE),
-        ];
+        let second = match manifest.passes[1].module.as_str() {
+            "swizzle" => ("swizzle", "intermediate", "frame", SWIZZLE),
+            "preserve" => ("preserve", "intermediate", "frame", PRESERVE),
+            _ => return Err(invalid()),
+        };
+        let plan = [("expose", "scene", "intermediate", EXPOSE), second];
         for ((stage, wanted), words) in manifest.passes.iter().zip(plan).zip(&mut stages) {
             let (module, input, output, digest) = wanted;
             let spv = part(&mut rest, 65536)?;

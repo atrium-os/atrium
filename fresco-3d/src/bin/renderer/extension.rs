@@ -26,6 +26,8 @@ struct Loaded {
     bundle: PhysicalBundle,
     renderer: HeadlessRenderer,
     receipt: File,
+    // Keep the verified revision inode alive until the device and its fence retire.
+    _artifact: File,
 }
 
 impl Extensions {
@@ -36,11 +38,21 @@ impl Extensions {
         digest: [u8; 32],
         storage_limit: u64,
         evidence: &Path,
+        namespace: Option<&str>,
     ) -> io::Result<()> {
         if self.loaded.is_some() {
             return Err(err("ambiguous physical operation"));
         }
-        let bundle = PhysicalBundle::read(file, digest, aqueduct::cas::hash)?;
+        use std::os::fd::AsRawFd;
+        // SAFETY: the file owns its live descriptor, and F_GETFL takes no pointer.
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0 || flags & libc::O_ACCMODE != libc::O_RDONLY || !file.metadata()?.is_file() {
+            return Err(err("bundle descriptor must be a read-only regular file"));
+        }
+        let bundle = PhysicalBundle::read(&file, digest, aqueduct::cas::hash)?;
+        if namespace.is_some_and(|name| name != bundle.name) {
+            return Err(err("bundle namespace differs from signed dependency"));
+        }
         let mut renderer = HeadlessRenderer::new(fresco_3d::WIDTH as u32, fresco_3d::HEIGHT as u32)
             .map_err(io::Error::other)?;
         let bytes = renderer
@@ -63,6 +75,7 @@ impl Extensions {
             bundle,
             renderer,
             receipt,
+            _artifact: file,
         });
         Ok(())
     }

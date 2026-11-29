@@ -20,7 +20,11 @@ fresco-vulkan = { path = "../fresco-vulkan", optional = true }
 
 [features]
 vulkan-extension = ["dep:fresco-bundle", "dep:fresco-vulkan"]
-guest-gate = ["dep:toml", "dep:toml_edit", "dep:limen", "dep:portcullis-policy"]
+guest-gate = ["dep:opifex", "dep:toml", "dep:toml_edit", "dep:limen", "dep:portcullis-policy"]
+
+[dependencies.opifex]
+path = "../portcullis/opifex"
+optional = true
 
 [dependencies.portcullis-policy]
 path = "../portcullis/portcullis-policy"

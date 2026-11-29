@@ -284,9 +284,22 @@ impl Daemon {
 
     fn sync(&self, from: &Path) -> Result<Response, String> {
         let c = self.catalog();
-        if !c.dir.join(oc::ROOT).is_file() {
+        let origin = c.dir.join("origin.sha256");
+        if !c.dir.join(oc::ROOT).try_exists().map_err(|e| e.to_string())? {
+            if origin.try_exists().map_err(|e| e.to_string())? {
+                fs::remove_file(&origin).map_err(|e| e.to_string())?;
+            }
             let text = fs::read_to_string(&self.root_toml).map_err(|e| format!("{}: {e}", self.root_toml.display()))?;
             oc::Client::init(&c.dir, &text)?;
+            crate::revision::write(&origin, oc::hex(&Sha256::digest(text.as_bytes())).as_bytes())?;
+        } else if !origin.try_exists().map_err(|e| e.to_string())? {
+            // An established catalog can still sync using its authenticated pinned
+            // root if its original bootstrap configuration is no longer available.
+            if let Ok(configured) = fs::read(&self.root_toml) {
+                if fs::read(c.dir.join(oc::ROOT)).map_err(|e| e.to_string())? == configured {
+                    crate::revision::write(&origin, oc::hex(&Sha256::digest(configured)).as_bytes())?;
+                }
+            }
         }
         let from = from.to_string_lossy().to_string();
         let everything = from.is_empty();
@@ -428,12 +441,10 @@ impl Daemon {
         Ok(dir)
     }
 
-    fn finish(&self, stage: &Path, mut rec: Record, local_files: Vec<String>) -> Result<Response, String> {
+    fn finish(&self, stage: &Path, manifest: &portcullis_toml::Manifest, mut rec: Record, local_files: Vec<String>) -> Result<Response, String> {
         if !rec.publisher.is_empty() {
             if let Some(digest) = portcullis_toml::layer::content_digest(&rec.content) {
                 let entries = crate::content::read_index(stage, digest)?;
-                let manifest = fs::read_to_string(stage.join("atrium.toml")).map_err(|e| e.to_string())?;
-                let manifest = portcullis_toml::Manifest::from_str(&manifest).map_err(|e| format!("{e:?}"))?;
                 rec.inventory = crate::inventory::verified(stage, &entries, manifest.entry())?;
                 if let Some(i) = &mut rec.inventory {
                     i.components.retain(|c| !rec.base.iter().any(|(p,_)| p == &c.path));
@@ -442,7 +453,7 @@ impl Daemon {
                 }
             }
         }
-        crate::revision::activate(&self.root, &self.state, stage, &rec, true)?;
+        crate::revision::activate(&self.root, &self.state, stage, &rec, manifest, &self.trust, true)?;
         let (id, version) = (rec.id.clone(), rec.version.clone());
         Ok(Response::Done { id, version })
     }
@@ -586,7 +597,7 @@ impl Daemon {
         let swapped = r.copied > 0 || r.base != rec.base;
         rec.base = r.base;
         if swapped {
-            crate::revision::activate(&self.root, &self.state, &new, &rec, false)?;
+            crate::revision::activate(&self.root, &self.state, &new, &rec, &m, &self.trust, false)?;
         } else {
             let _ = fs::remove_dir_all(&new);
         }
@@ -817,7 +828,7 @@ impl Daemon {
                 installed_by: uid, time: now(), verified_rps, recoveries, base,
                 arch: r.arch.clone(), manifest_sha256: oc::hex(&Sha256::digest(&r.manifest)), inventory: None,
             };
-            self.finish(&stage, rec, Vec::new())
+            self.finish(&stage, &m, rec, Vec::new())
         })();
         let _ = fs::remove_dir_all(&dir);
         res
@@ -975,17 +986,21 @@ impl Daemon {
                 Ok(r) => r,
                 Err(e) => { let _ = fs::remove_dir_all(&stage); return Err(e); }
             };
-            let text = fs::read_to_string(dir.join("atrium.toml")).map_err(|e| e.to_string())?;
-            let publisher = self.trust.verify_publisher(&dir, &text, portcullis_trust::Demand::PolicyDefault)
-                .ok().flatten().map(|h| oc::hex(&h)).unwrap_or_default();
+            let text = fs::read_to_string(stage.join("atrium.toml")).map_err(|e| e.to_string())?;
+            let manifest_sha256 = oc::hex(&Sha256::digest(&text));
+            if expect.is_some_and(|want| want != manifest_sha256) {
+                return Err("staged manifest changed during installation".into());
+            }
+            let publisher = self.trust.verify_publisher(&stage, &text, portcullis_trust::Demand::PolicyDefault)?
+                .map(|h| oc::hex(&h)).unwrap_or_default();
             let rec = Record {
                 id: m.app.id.clone(), version: m.app.version.clone(), kind: "app".into(), publisher,
                 source: "side-load".into(), archive_sha256: String::new(),
                 content: m.bundle.as_ref().and_then(|b| b.content.clone()).unwrap_or_default(),
                 installed_by: uid, time: now(), verified_rps: Vec::new(), recoveries: 0, base: runtime.base,
-                arch: portcullis_toml::layer::host_arch().into(), manifest_sha256: oc::hex(&Sha256::digest(&text)), inventory: None,
+                arch: portcullis_toml::layer::host_arch().into(), manifest_sha256, inventory: None,
             };
-            self.finish(&stage, rec, runtime.local_files)
+            self.finish(&stage, &m, rec, runtime.local_files)
         })();
         if temp {
             let _ = fs::remove_dir_all(&dir);
@@ -1061,7 +1076,7 @@ impl Daemon {
             fs::remove_dir_all(&new).map_err(|e| e.to_string())?;
             return Err(format!("Rollback requires confirmation: {}. To approve this revision: opifex rollback {id} --confirm {current} {target}", warnings.join(", ")));
         }
-        crate::revision::activate(&self.root, &self.state, &new, &rec, true)?;
+        crate::revision::activate(&self.root, &self.state, &new, &rec, &manifest, &self.trust, true)?;
         Ok(Response::Done { id: id.into(), version: rec.version })
     }
 }

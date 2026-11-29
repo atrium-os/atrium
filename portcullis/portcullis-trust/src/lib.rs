@@ -132,6 +132,14 @@ impl Trust {
                 opifex_state: PathBuf::from(OPIFEX_STATE) }
     }
 
+    /// Authenticate a side-loaded revision against this machine's publisher keys,
+    /// including when a different catalog currently occupies the installed slot.
+    pub fn verify_local_publisher(&self, text: &[u8], signature: &[u8]) -> Result<[u8;32], String> {
+        let dir = self.publishers_dir.to_str().ok_or("invalid publisher directory")?;
+        portcullis_sig::verify_trusted_publisher(text, signature, &load_trusted_publishers(dir))
+            .map_err(|e| format!("untrusted local publisher: {e:?}"))
+    }
+
     pub fn require_signatures(&self) -> bool { self.require_signatures }
 
     /// Verify the app tree's manifest signature.

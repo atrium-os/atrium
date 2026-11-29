@@ -276,6 +276,10 @@ fn cmd_install(args: &[String]) -> Result<(), String> {
     };
     let (manifest, stage) = app::stage(&bundle, &opts)?;
     let id = manifest.app.id.clone();
+    if manifest.bundle.as_ref().and_then(|b|b.renderer.as_ref()).is_some() {
+        std::fs::remove_dir_all(&stage).map_err(|e|e.to_string())?;
+        return Err("renderer dependencies require the opifexd revision journal; use opifex side-load".into());
+    }
     if root.join("apps").join(&id).join(opifex::revision::MARKER).try_exists().map_err(|e| e.to_string())? {
         std::fs::remove_dir_all(&stage).map_err(|e| e.to_string())?;
         return Err("this app is managed by opifexd; use opifex side-load".into());
