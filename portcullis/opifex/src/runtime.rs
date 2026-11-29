@@ -150,10 +150,11 @@ pub fn rebase(app: &Path, new: &Path, entry: &str, sysroot: &Path, local: bool) 
     resolve(&new.join(entry), new, sysroot, local)
 }
 
-fn link_tree(src: &Path, dst: &Path) -> Result<(), String> {
+pub(crate) fn link_tree(src: &Path, dst: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
-    for e in std::fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))?.flatten() {
+    for e in std::fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))? {
+        let e = e.map_err(|e| e.to_string())?;
         let (from, to) = (e.path(), dst.join(e.file_name()));
         let t = e.file_type().map_err(|e| e.to_string())?;
         if t.is_dir() {
@@ -239,6 +240,33 @@ fn rd_u64(b: &[u8], off: usize) -> Option<u64> {
     Some(u64::from_le_bytes(b.get(off..off + 8)?.try_into().ok()?))
 }
 
+fn program_headers(b: &[u8]) -> Option<std::slice::ChunksExact<'_, u8>> {
+    let offset = usize::try_from(rd_u64(b, 0x20)?).ok()?;
+    let count = usize::from(rd_u16(b, 0x38)?);
+    if count == 0 { return Some([].chunks_exact(56)); }
+    let size = usize::from(rd_u16(b, 0x36)?);
+    if size < 56 || count > 4096 { return None; }
+    Some(b.get(offset..)?.get(..count.checked_mul(size)?)?.chunks_exact(size))
+}
+
+pub(crate) fn check_library(b: &[u8], path: &Path, arch: &str) -> Result<(), String> {
+    elf_needed(b, path)?;
+    let machine = match arch { "aarch64" => 183, "amd64" => 62, _ => return Err("unsupported runtime architecture".into()) };
+    let headers = program_headers(b).ok_or("invalid program headers")?;
+    let mut dynamic = false;
+    for header in headers {
+        match header.get(..4) {
+            Some([2,0,0,0]) => dynamic = true,
+            Some([3,0,0,0]) => return Err("runtime library has an interpreter".into()),
+            _ => {}
+        }
+    }
+    if rd_u16(b,16) != Some(3) || rd_u16(b,18) != Some(machine) || !dynamic {
+        return Err(format!("{}: expected a {arch} shared library", path.display()));
+    }
+    Ok(())
+}
+
 /// Return the DT_NEEDED sonames of an ELF64 little-endian object. A static
 /// binary (no PT_DYNAMIC) yields an empty vec, which is not an error.
 fn elf_needed(b: &[u8], what: &Path) -> Result<Vec<String>, String> {
@@ -249,21 +277,21 @@ fn elf_needed(b: &[u8], what: &Path) -> Result<Vec<String>, String> {
     if b[4] != 2 || b[5] != 1 {
         return Err(bad("not ELF64 little-endian"));
     }
-    let phoff = rd_u64(b, 0x20).ok_or_else(|| bad("truncated e_phoff"))? as usize;
-    let phentsize = rd_u16(b, 0x36).ok_or_else(|| bad("truncated e_phentsize"))? as usize;
-    let phnum = rd_u16(b, 0x38).ok_or_else(|| bad("truncated e_phnum"))? as usize;
+    let headers = program_headers(b).ok_or_else(|| bad("invalid program header table"))?;
 
     // Collect PT_LOAD segments so a vaddr can be mapped back to a file offset,
     // and locate PT_DYNAMIC.
     let mut loads: Vec<(u64, u64, u64)> = Vec::new(); // (vaddr, filesz, offset)
     let mut dynamic: Option<(usize, usize)> = None; // (offset, filesz)
-    for i in 0..phnum {
-        let ph = phoff + i * phentsize;
-        let p_type = rd_u16(b, ph).ok_or_else(|| bad("truncated phdr"))? as u32
-            | (rd_u16(b, ph + 2).ok_or_else(|| bad("truncated phdr"))? as u32) << 16;
-        let p_offset = rd_u64(b, ph + 0x08).ok_or_else(|| bad("truncated p_offset"))?;
-        let p_vaddr = rd_u64(b, ph + 0x10).ok_or_else(|| bad("truncated p_vaddr"))?;
-        let p_filesz = rd_u64(b, ph + 0x20).ok_or_else(|| bad("truncated p_filesz"))?;
+    for header in headers {
+        let p_type = u32::from(rd_u16(header, 0).ok_or_else(|| bad("truncated phdr"))?)
+            | u32::from(rd_u16(header, 2).ok_or_else(|| bad("truncated phdr"))?) << 16;
+        let p_offset = rd_u64(header, 8).ok_or_else(|| bad("truncated p_offset"))?;
+        let p_vaddr = rd_u64(header, 16).ok_or_else(|| bad("truncated p_vaddr"))?;
+        let p_filesz = rd_u64(header, 32).ok_or_else(|| bad("truncated p_filesz"))?;
+        if matches!(p_type, 1 | 2) && p_offset.checked_add(p_filesz).is_none_or(|n| n > b.len() as u64) {
+            return Err(bad("segment extends beyond file"));
+        }
         match p_type {
             1 => loads.push((p_vaddr, p_filesz, p_offset)), // PT_LOAD
             2 => dynamic = Some((p_offset as usize, p_filesz as usize)), // PT_DYNAMIC
@@ -276,7 +304,7 @@ fn elf_needed(b: &[u8], what: &Path) -> Result<Vec<String>, String> {
 
     let vaddr_to_off = |v: u64| -> Option<usize> {
         for (vaddr, filesz, offset) in &loads {
-            if v >= *vaddr && v < vaddr + filesz {
+            if v.checked_sub(*vaddr).is_some_and(|delta| delta < *filesz) {
                 return Some((offset + (v - vaddr)) as usize);
             }
         }
@@ -292,7 +320,8 @@ fn elf_needed(b: &[u8], what: &Path) -> Result<Vec<String>, String> {
         let val = rd_u64(b, i + 8).ok_or_else(|| bad("truncated Elf64_Dyn"))?;
         match tag {
             0 => break,                       // DT_NULL
-            1 => needed_offs.push(val),       // DT_NEEDED
+            1 if needed_offs.len() < 1024 => needed_offs.push(val),
+            1 => return Err(bad("too many dependencies")),       // DT_NEEDED
             5 => strtab = vaddr_to_off(val),  // DT_STRTAB
             _ => {}
         }
@@ -307,9 +336,13 @@ fn elf_needed(b: &[u8], what: &Path) -> Result<Vec<String>, String> {
 
     let mut out = Vec::with_capacity(needed_offs.len());
     for n in needed_offs {
-        let start = strtab + n as usize;
-        let end = b[start..].iter().position(|&c| c == 0).ok_or_else(|| bad("unterminated soname"))? + start;
-        out.push(String::from_utf8_lossy(&b[start..end]).into_owned());
+        let name = usize::try_from(n).ok().and_then(|n| strtab.checked_add(n))
+            .and_then(|start| b.get(start..)).and_then(|rest| {
+                let end = rest.iter().take(256).position(|c| *c == 0)?;
+                std::str::from_utf8(&rest[..end]).ok()
+            }).filter(|s| !s.is_empty() && *s != "." && *s != ".." && s.bytes().all(|c|
+                c.is_ascii_alphanumeric() || b".-_+".contains(&c))).ok_or_else(|| bad("invalid dependency name"))?;
+        out.push(name.to_string());
     }
     Ok(out)
 }

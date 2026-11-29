@@ -19,6 +19,18 @@ impl Report {
 pub fn validate(m: &Manifest) -> Report {
     let mut r = Report { errors: vec![], warnings: vec![] };
 
+    let mut runtimes = std::collections::BTreeSet::new();
+    if m.shared_runtimes.len() > 16 { r.errors.push("at most 16 shared runtimes per app".into()); }
+    let hex = |s: &str, n| s.len() == n && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    for dep in &m.shared_runtimes {
+        if !is_valid_app_id(&dep.id) || dep.id.len() > 128 || !runtimes.insert(&dep.id)
+            || !(dep.catalog == "atrium" || dep.catalog.strip_prefix("sha256:").is_some_and(|s| hex(s, 64)))
+            || !(dep.publisher == "platform" && dep.catalog == "atrium" || dep.publisher.strip_prefix("pub:").is_some_and(|s| hex(s, 16)))
+            || !runtime_token(&dep.abi) || dep.pin.as_ref().is_some_and(|s| !hex(s, 64)) {
+            r.errors.push("invalid or duplicate shared runtime delegation".into());
+        }
+    }
+
     /* ── [app] ──────────────────────────────────────────────── */
 
     if !is_valid_app_id(&m.app.id) {
@@ -554,6 +566,10 @@ pub fn is_safe_entry(e: &str) -> bool {
 }
 
 /// Whether an app ID uses the installed manifest's identifier syntax.
+pub fn runtime_token(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b))
+}
+
 pub fn is_valid_app_id(s: &str) -> bool {
     let mut chars = s.chars();
     let Some(first) = chars.next() else { return false };

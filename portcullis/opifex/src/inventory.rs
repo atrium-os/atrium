@@ -212,6 +212,7 @@ pub fn verified(tree: &Path, entries: &[Entry], entry: &str) -> Result<Option<In
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Detail {
     Component(Component),
+    Runtime(crate::shared_runtime::Receipt),
     Partial { path: String },
     Base { path: String, sha256: String },
 }
@@ -241,7 +242,7 @@ pub fn page(
     let mut rows = Vec::new();
     let mut remaining = crate::proto::MAX_LINE - 512;
     let mut next = None;
-    for row in components.chain(partial).chain(base).skip(offset) {
+    for row in components.chain(partial).chain(base).chain(rec.runtimes.iter().cloned().map(Detail::Runtime)).skip(offset) {
         let len = serde_json::to_vec(&row).map_err(|e| e.to_string())?.len() + 1;
         if len > remaining {
             next = Some(offset + rows.len());

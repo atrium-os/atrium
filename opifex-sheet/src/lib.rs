@@ -100,6 +100,9 @@ pub fn side_load(file: &std::fs::File) -> io::Result<Answer> {
 
 /// A capability in plain words, and whether the sheet marks it.
 pub fn words(cap: &str) -> (String, bool) {
+    if let Some(runtime) = cap.strip_prefix("runtime:") {
+        return (format!("run code from {runtime} inside this app"), true);
+    }
     let (w, risky) = match cap {
         "clipboard" => ("read and write the clipboard", false),
         "notify" => ("show notifications", false),

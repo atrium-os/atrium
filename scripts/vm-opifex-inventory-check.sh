@@ -4,13 +4,13 @@
 set -eu
 cd "$(dirname "$0")/.."
 . scripts/lib/gate.sh
-gate_begin opifex-inventory 3
+gate_begin opifex-inventory 4
 : "${VM_SSH_PORT:?set VM_SSH_PORT to the disposable guest SSH port}"
 export VSSH_CONNECT_TIMEOUT=30
 target=${TARGET:-aarch64-unknown-freebsd}
 local_dir=$(mktemp -d)
 guest_dir=$(scripts/vssh 'mktemp -d /var/tmp/opifex-inventory.XXXXXXXX')
-trap 'rm -f "$local_dir"/build.json; rmdir "$local_dir"' EXIT
+trap 'rm -f "$local_dir"/build.json "$local_dir"/codec-1 "$local_dir"/codec-2 "$local_dir"/probe; rmdir "$local_dir"' EXIT
 test -n "$guest_dir" || gate_abort "guest staging directory missing"
 
 build_test() {
@@ -36,11 +36,19 @@ for bin in opifex-check opifex-fetch portcullis; do
 done
 run() {
     binary=$1 name=$2
-    if output=$(scripts/vssh "cd '$guest_dir' && OPIFEX_TEST_PORTCULLIS=\$PWD/portcullis OPIFEX_GATE_MOUNTS=1 OPIFEX_TEST_CHECK=\$PWD/opifex-check OPIFEX_TEST_FETCH=\$PWD/opifex-fetch ./$binary --exact '$name' --nocapture" 2>&1) &&
+    if output=$(scripts/vssh "cd '$guest_dir' && OPIFEX_TEST_PORTCULLIS=\$PWD/portcullis OPIFEX_RUNTIME_FIXTURES=\$PWD OPIFEX_GATE_MOUNTS=1 OPIFEX_TEST_CHECK=\$PWD/opifex-check OPIFEX_TEST_FETCH=\$PWD/opifex-fetch ./$binary --exact '$name' --nocapture" 2>&1) &&
         echo "$output" | grep -q '1 passed; 0 failed'; then ok "$name"
     else printf '%s\n' "$output"; bad "$name"; fi
 }
 scripts/vssh 'id opifexgate >/dev/null 2>&1 || pw useradd opifexgate -d /nonexistent -s /usr/sbin/nologin' || gate_abort "test worker account"
+cc=${CLANG:-clang}
+for version in 1 2; do
+    echo "int codec_version(void) { return $version; }" | "$cc" --target="$target" --sysroot="$PWD/sysroot" -fuse-ld=lld -nostdlib -shared -fPIC -Wl,-soname,libopifexgate.so.1 -x c - -o "$local_dir/codec-$version" || gate_abort "build runtime $version"
+    stage "$local_dir/codec-$version" "codec-$version" || gate_abort "stage runtime fixture"
+done
+echo 'extern int codec_version(void); int main(void) { return codec_version(); }' | "$cc" --target="$target" --sysroot="$PWD/sysroot" -fuse-ld=lld -x c - -x none "$local_dir/codec-1" -o "$local_dir/probe" || gate_abort "link runtime consumer"
+stage "$local_dir/probe" probe || gate_abort "stage runtime consumer"
+run daemon-test shared_runtimes_follow_each_apps_consent_and_revision
 run daemon-test app_updates_follow_each_installed_and_mounted_build
 run daemon-test activation_recovers_at_each_durable_rename_and_receipt_boundary
 run curia-test view::tests::app_updates_renders_findings_and_the_sheet_action

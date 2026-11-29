@@ -41,7 +41,7 @@ pub const DRIVER_RULESET: u32 = 33;
 pub const DRIVER_UIDS: (u32, u32) = (61000, 61499);
 pub const DRIVER_JAIL: &str = "atrium-driver-";
 
-fn write_signed(tree: &Path, idx: &str, text: &str, key_pem: Option<&str>) -> Result<(), String> {
+pub(crate) fn write_signed(tree: &Path, idx: &str, text: &str, key_pem: Option<&str>) -> Result<(), String> {
     fs::write(tree.join(CONTENT_INDEX), idx).map_err(|e| format!("write {CONTENT_INDEX}: {e}"))?;
     fs::write(tree.join(MANIFEST), text).map_err(|e| format!("write {MANIFEST}: {e}"))?;
     let _ = fs::remove_file(tree.join(SIG));

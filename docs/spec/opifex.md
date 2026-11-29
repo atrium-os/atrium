@@ -34,7 +34,7 @@ Related: [atrium-bundle-format.md](atrium-bundle-format.md) (the bundle),
 ## 1. Short answer
 
 - **The Atrium catalog vouches only for what Atrium builds** (Shankar 2026-11-17). It holds
-  `org.atrium.*` apps, fonts, drivers, firmware, layers and the SDK. Atrium has no review
+  `org.atrium.*` apps, runtimes, fonts, drivers, firmware, layers and the SDK. Atrium has no review
   team, and a signature proves who published something, not that it is honest, so the
   project does not put third-party apps in front of people under its name. Anyone else runs
   their own catalog with the same format and tools (§6.5); a person adds it in Curia with a
@@ -136,11 +136,11 @@ A package is a bundle as in [atrium-bundle-format.md](atrium-bundle-format.md): 
 | `font` | `/usr/share/fonts/atrium-extra/<id>/` | platform | any person (fonts are shared; §8.1) |
 | `driver` | `/var/lib/atrium/apps/<id>/` plus its `devices.d` entry | platform (device-claim scope) | admin, with a press |
 | `firmware` | `/boot/firmware/<vendor>/` or `/usr/local/share/atrium/firmware/<driver>/` | platform | admin, with a press; usually pulled in by a driver |
+| `runtime` | Declared shared libraries in each opting app’s `/usr/lib` | platform or a publisher scoped to `runtime` in its verified namespace | through the opting app’s install or update sheet |
 | `command` | later (dev-tools §4.7: command bundles) | — | — |
 
 "Admin, with a press" means a person in the machine's admin group confirming on the sheet
-with a Sigillum press, as for other system changes. Kinds other than `app` are platform-only in
-v1 because each of them reaches beyond one jail: services run at boot, drivers get devices,
+with a Sigillum press, as for other system changes. Services, drivers, layers and fonts are platform-only because each reaches beyond one jail: services run at boot, drivers get devices,
 layers enter every workspace that names them, fonts are parsed by every app.
 
 ### 4.2 The content index: the signature covers every byte
@@ -181,7 +181,7 @@ change later.
 |---|---|---|---|
 | **root** (3 keys, any 2 sign) | Shankar, offline, on hardware tokens (YubiKey PIV, P-256) | `root.toml`: the other keys and their scopes; publisher recovery | years; rotated by 2-of-3 of the old set |
 | **catalog** | the publishing CI (§10.1) | tree heads of the log, with an expiry | months; replaced by a new `root.toml` |
-| **platform** | Shankar, on its own hardware token (§10.4) | `org.atrium.*` packages, all non-app kinds, the SDK registry | years; retired by a new `root.toml` (§5.1.1) |
+| **platform** | Shankar, on its own hardware token (§10.4) | `org.atrium.*` packages, system-wide package kinds, the SDK registry | years; retired by a new `root.toml` (§5.1.1) |
 | **publisher** | each publisher, in their own Arca (or any P-256 signer, e.g. cosign keyed) | their own packages | until they rotate |
 
 `root.toml` ships in the base system at `/etc/atrium/opifex/root.toml` and is the one trust
@@ -324,8 +324,7 @@ a repository and a key.
 
 - **Adding one:** a person adds a catalog in Curia by URL, with a Sigillum press and a plain
   sentence: "Apps from this catalog are checked by nobody but its publisher; Atrium has not
-  reviewed them." Added catalogs are machine-wide (an admin) or for one person (themselves,
-  apps only). Per-persona catalogs (a Work persona that installs only from the company's)
+  reviewed them." Added catalogs are machine-wide (an admin) or for one person. Per-persona catalogs (a Work persona that installs only from the company's)
   follow personas.md, later.
 - **Prefixes, checked by every machine:** a catalog may list only ids under domains its
   publishers prove (§5.2). When a machine adds the catalog, and when it first sees a new
@@ -333,7 +332,7 @@ a repository and a key.
   and `opifex-check` checks it. So a catalog can't publish `com.hdfcbank.` unless whoever
   controls hdfcbank.com put its key there. `org.atrium.` is never accepted from a third-party
   catalog, and an id already installed from one catalog is never replaced from another.
-- **Kinds:** third-party catalogs carry `app` only in v1 (§4.1).
+- **Kinds:** third-party catalogs carry apps and explicitly scoped runtime packages (§4.1).
 - **Same checks:** signed heads, consistency, publisher signatures, scopes, the install
   sheet, update rules. The sheet shows the catalog's name next to the publisher.
 - **Removing one:** stops updates for its apps and says so in Curia; installed apps keep
@@ -1319,6 +1318,59 @@ holds one-shot jails across updates and parent relaunch, and renders the Curia p
 The pre-inventory FreeBSD client and daemon also synced a four-release catalog with
 the companion feed and installed its signed version 2 bundle. Shared runtimes are
 specified in §11.2.
+
+### 14.13 Shared runtimes as built (2026-11-29)
+
+An app opts in by signing a declaration like this in its `atrium.toml`.
+
+```toml
+[[shared-runtime]]
+id = "org.atrium.runtime.codec"
+catalog = "atrium"
+publisher = "platform"
+abi = "codec-1"
+# pin = "<sha256 of exact signed runtime manifest, 64 lowercase hex digits>"
+```
+
+For an added catalog use `catalog = "sha256:<digest of the initially approved catalog root>"`
+and its stable `publisher = "pub:<16 hex digits>"`. Each app may name up to 16 runtimes.
+The installer shows the delegation and binds consent to the app manifest and selected runtime
+builds. Compatible updates follow that app’s timing preference. A publisher key recovery
+requires fresh approval. An exact pin selects one signed manifest.
+
+A runtime’s `atrium.toml` has the following shape. Its package tree holds the named files
+at its top level. Use `opifex runtime pack <tree> --manifest <template> --sign <key.pem>`,
+then the existing archive and catalog publication commands. An existing platform catalog
+needs a signed root granting its publishing key the `runtime` kind. Third-party maintainers
+need that kind in their publisher scope. Deploy runtime-aware clients before adding these
+entries to a catalog consumed by older clients.
+
+```toml
+kind = "runtime"
+[runtime]
+id = "org.atrium.runtime.codec"
+version = "1.2.0"
+abi = "codec-1"
+arch = "aarch64"
+project = "org.atrium.decoder:codec"
+libraries = ["libcodec.so.1"]
+```
+
+To build a consumer, link against the ABI at build time and pass
+`cargo atrium bundle --runtime-lib libcodec.so.1` for each delegated library.
+Opifex checks the runtime’s signed content index, ELF architecture and shared-object type,
+then materializes read-only files by hard link from its archive-digest cache. Every app,
+including a signed side-load with a delegation, has its own active and previous tree.
+Its revision receipt includes each runtime’s source, publisher, ABI, signed manifest,
+archive, content digest and individual library hashes. The installed component query pages
+these receipts. Curia uses the same component advisory matcher for private and shared copies.
+
+The FreeBSD check in `scripts/vm-opifex-inventory-check.sh` builds a dynamically linked
+consumer and two library revisions on the host. It loads the old and new libraries from
+their respective roots, tests automatic and notify-only applications, keeps a private copy
+on its advisory, and checks rollback, retained lower mounts, final collection and rejection
+of an incompatible ABI and publisher. Removing the download source after the first install
+of each runtime verifies cache reuse by the second app.
 
 ## 15. Decisions, with recommendations
 

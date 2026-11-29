@@ -122,7 +122,7 @@ impl Daemon {
         let (feeds, freshness) = self.health_feeds(uid)?;
         let mut apps = self.visible_apps(uid)?;
         let pending: BTreeMap<_, _> = self
-            .updates_for(&apps, &catalogs::all(&self.state))?
+            .updates_for(&apps, &catalogs::all(&self.state), self.person_for(uid)?)?
             .into_iter()
             .map(|p| (p.id.clone(), p))
             .collect();
@@ -215,6 +215,9 @@ impl Daemon {
             for n in current.iter().take(16) {
                 let next = if n.component.starts_with("base:") {
                     "Requires a base update"
+                } else if rec.runtimes.iter().any(|r| r.project == n.component)
+                    && pending.get(&rec.id).is_some_and(|p| p.action != Action::Refused && p.why.starts_with("Shared runtime")) {
+                    "Shared runtime update available"
                 } else if candidate
                     .as_ref()
                     .is_some_and(|r| !findings(&feeds, r).contains(n))

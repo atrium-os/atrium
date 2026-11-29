@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 
 pub mod driver;
 pub mod font;
+pub mod runtime;
 pub mod publisher;
 
 use publisher::{Publisher, PublisherEntry};
@@ -147,7 +148,7 @@ pub struct Root {
 }
 
 pub const ROOT_SCHEMA: &str = "atrium-catalog-root/1";
-pub const KINDS: [&str; 6] = ["app", "service", "layer", "font", "driver", "firmware"];
+pub const KINDS: [&str; 7] = ["app", "service", "layer", "font", "driver", "firmware", "runtime"];
 
 impl Root {
     pub fn parse(text: &str) -> Result<Root, String> {
@@ -391,6 +392,10 @@ pub struct Described {
 /// toolchain layer or a font package).
 pub fn describe(manifest: &str) -> Result<Described, String> {
     let v: toml::Value = manifest.parse().map_err(|e| format!("manifest: {e}"))?;
+    if v.get("kind").and_then(|k| k.as_str()) == Some("runtime") {
+        let m = runtime::Package::parse(manifest)?.runtime;
+        return Ok(Described { kind: "runtime".into(), id: m.id, version: m.version, arches: vec![m.arch], content: Some(m.content) });
+    }
     if v.get("kind").and_then(|k| k.as_str()) == Some("driver") {
         let m = driver::DriverManifest::from_str(manifest)?;
         let content = (!m.driver.content.is_empty()).then(|| m.driver.content.clone());
@@ -420,7 +425,7 @@ pub fn describe(manifest: &str) -> Result<Described, String> {
 }
 
 /// Who may publish in a catalog: its root.toml, whether it is a third-party
-/// catalog (apps only, never `org.atrium.`, publishers only), and the
+/// catalog (apps and scoped runtimes, never `org.atrium.`, publishers only), and the
 /// publisher records seen so far in its log.
 pub struct Scope<'a> {
     pub root: &'a Root,
@@ -454,8 +459,8 @@ fn signer_of<'a>(r: &Release, s: &'a Scope) -> Result<(&'a str, &'a [String], &'
 pub fn check_release(r: &Release, s: &Scope) -> Result<(), String> {
     let what = format!("{} {} {}", r.id, r.version, r.arch);
     let (pem, prefixes, kinds) = signer_of(r, s)?;
-    if s.third_party && (r.kind != "app" || r.id.starts_with("org.atrium.")) {
-        return Err(format!("{what}: a third-party catalog carries apps only, never org.atrium."));
+    if s.third_party && (!matches!(r.kind.as_str(), "app" | "runtime") || r.id.starts_with("org.atrium.")) {
+        return Err(format!("{what}: a third-party catalog allows only apps and scoped runtimes, never org.atrium."));
     }
     if !kinds.iter().any(|k| *k == r.kind) {
         return Err(format!("{what}: signer may not publish kind {}", r.kind));
@@ -746,7 +751,7 @@ impl Client {
     /// The Atrium catalog's state folder.
     pub fn open(dir: &Path) -> Client { Client { dir: dir.to_path_buf(), third_party: false } }
 
-    /// A third-party catalog's state folder: apps only, from publisher records.
+    /// A third-party catalog's state folder: apps and scoped runtimes, from publisher records.
     pub fn third_party(dir: &Path) -> Client { Client { dir: dir.to_path_buf(), third_party: true } }
 
     pub fn root(&self) -> Result<Root, String> {

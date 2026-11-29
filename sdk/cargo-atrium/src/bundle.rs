@@ -146,6 +146,10 @@ pub fn extra_libs(atrium_toml: &str) -> Result<Vec<String>, String> {
 /// sysroot elsewhere); what's found in its `lib` or `usr/lib` is base, so
 /// it's only checked for, as is the rtld.
 pub fn closure(programs: &[PathBuf], root: &Path, extra: &[String]) -> Result<Vec<Staged>, String> {
+    closure_with_runtimes(programs,root,extra,&[])
+}
+
+pub fn closure_with_runtimes(programs: &[PathBuf], root: &Path, extra: &[String], delegated: &[String]) -> Result<Vec<Staged>, String> {
     let mut out: Vec<Staged> = Vec::new();
     let mut seen = BTreeMap::new();
     let mut queue: Vec<(PathBuf, String)> = programs.iter().map(|p| (p.clone(), p.display().to_string())).collect();
@@ -158,6 +162,7 @@ pub fn closure(programs: &[PathBuf], root: &Path, extra: &[String]) -> Result<Ve
             names.sort();
             for n in names {
                 let from = root.join(d).join(&n);
+                if delegated.contains(&n) { hit = true; continue; }
                 if !from.is_file() || seen.contains_key(&n) {
                     continue;
                 }
@@ -184,7 +189,7 @@ pub fn closure(programs: &[PathBuf], root: &Path, extra: &[String]) -> Result<Ve
         }
         let origin = obj.parent().map(Path::to_path_buf).unwrap_or_default();
         for so in &d.needed {
-            if seen.contains_key(so) {
+            if seen.contains_key(so) || delegated.contains(so) {
                 continue;
             }
             if so.contains('/') {

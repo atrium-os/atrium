@@ -10,7 +10,7 @@
 //! proofs.toml                             the publisher domains this machine checked itself
 //! ```
 //!
-//! A third-party catalog carries apps only, never `org.atrium.`, and only
+//! A third-party catalog carries apps and explicitly scoped runtimes, never `org.atrium.`, and only
 //! through publisher records (opifex_catalog::Scope). Its releases are
 //! offered only once this machine has checked the publisher's domain proof
 //! itself ([`prove`]), so a catalog can't list `com.hdfcbank.` unless

@@ -90,7 +90,7 @@ P 123456 "$O" catalog root-sign site --key r2.key >/dev/null
 check "two token signatures" "2" "$(wc -l < site/root.toml.sig | tr -d ' ')"
 "$O" catalog head site --key catalog.pem >/dev/null
 check "a machine takes the signed root" "1" "$("$O" catalog sync state --from site --root site/root.toml 2>&1 | grep -c 'checked')"
-check "the platform key may publish every kind" "1" "$(grep -c 'kinds = \["app", "service", "layer", "font", "driver", "firmware"\]' site/root.toml)"
+check "the platform key may publish every kind" "1" "$(grep -c 'kinds = \["app", "service", "layer", "font", "driver", "firmware", "runtime"\]' site/root.toml)"
 
 echo "=== handover to new owners"
 "$O" catalog root-new site --next yes --name Atrium --root r4.key --root r5.key --root r6.key \

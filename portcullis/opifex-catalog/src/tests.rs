@@ -286,7 +286,7 @@ fn third_party_catalogs_refuse() {
     // Id must come from the key; signed by it; apps only; never org.atrium.
     assert!(log.append(&[pub_entry("register", &id2, &["example.com"], &["app"], &k1, &[&k1])]).unwrap_err().contains("derived"));
     assert!(log.append(&[pub_entry("register", &id, &["example.com"], &["app"], &k1, &[&k2])]).unwrap_err().contains("its key"));
-    assert!(log.append(&[pub_entry("register", &id, &["example.com"], &["font"], &k1, &[&k1])]).unwrap_err().contains("apps only"));
+    assert!(log.append(&[pub_entry("register", &id, &["example.com"], &["font"], &k1, &[&k1])]).unwrap_err().contains("only apps and scoped runtimes"));
     assert!(log.append(&[pub_entry("register", &id, &["atrium.org"], &["app"], &k1, &[&k1])]).unwrap_err().contains("org.atrium"));
     assert!(log.append(&[pub_entry("register", &id, &["Example.com"], &["app"], &k1, &[&k1])]).unwrap_err().contains("lowercase"));
     log.append(&[pub_entry("register", &id, &["example.com"], &["app"], &k1, &[&k1])]).unwrap();
