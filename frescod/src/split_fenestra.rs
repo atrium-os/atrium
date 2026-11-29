@@ -1,7 +1,7 @@
 //! The broker's end of Fenestra (fenestra.md §3.2).
 //!
-//! `fenestrad` connects to `FRESCOD_FENESTRA_SOCK` (its uid must be one of
-//! `FRESCOD_FENESTRA_UIDS`; one link at a time) and speaks
+//! `fenestrad` connects to `FRESCOD_FENESTRA_SOCK` with its authorized
+//! peer UID (one link at a time) and speaks
 //! [`fenestra_link`] records. While it has a session on, every renderer is
 //! given two stream slots (`Msg::Remote`) and streams all its windows; the
 //! broker relays a want to the renderer that has the window, and the
@@ -24,14 +24,15 @@ use fresco_split::chan::Shm;
 use fresco_split::Msg;
 
 use super::{Broker, Renderer};
+#[path = "split_fenestra/tickets.rs"]
+mod tickets;
+use tickets::{Route, Tickets};
 
 /// Each renderer's two stream slots.
 pub(super) const STREAM_SLOT_BYTES: usize = 4 << 20;
 /// Records queued for fenestrad; a fenestrad that lets this fill is cut
 /// off rather than waited on (no renderer or frame waits on it).
 const LINK_QUEUE: usize = 4096;
-/// Wants outstanding at one renderer.
-const MAX_TICKETS: usize = 256;
 /// Input events a second from the link, and the burst it may save up.
 const INPUT_PER_S: f64 = 2000.0;
 const INPUT_BURST: f64 = 400.0;
@@ -41,6 +42,9 @@ pub(super) struct Link {
     tx: Option<SyncSender<Rec>>,
     sock: Option<UnixStream>,
     on: bool,
+    session: Arc<()>,
+    // Outstanding external tickets for this session and their original windows.
+    pending: HashMap<u32, u32>,
     layout: Option<Rec>,
     chrome: Option<Rec>,
     /// The chrome could not be carried (logged once until it can again).
@@ -59,8 +63,33 @@ pub(super) struct Link {
 #[derive(Default)]
 pub(super) struct RStream {
     slots: Option<[Shm; 2]>,
-    /// Outstanding wants: ticket to the local window asked for.
-    tickets: HashMap<u32, u32>,
+    session: Option<Arc<()>>,
+    tickets: Tickets,
+}
+
+impl Link {
+    fn end(&mut self, route: Route, now: Option<(u64, u64)>) {
+        if self.pending.get(&route.ticket) == Some(&route.global) {
+            self.pending.remove(&route.ticket);
+            self.queue(Rec::End { window: route.global, ticket: route.ticket, now });
+        }
+    }
+
+    /// A stalled link keeps its socket reservation through reader cleanup.
+    fn queue(&mut self, rec: Rec) {
+        let Some(tx) = self.tx.as_ref() else { return };
+        match tx.try_send(rec) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                log::warn!("frescod: fenestrad stopped reading; cutting the link");
+                self.tx = None;
+                if let Some(s) = self.sock.as_ref() {
+                    let _ = s.shutdown(std::net::Shutdown::Both);
+                }
+            }
+        }
+    }
+
 }
 
 impl Broker {
@@ -103,7 +132,6 @@ impl Broker {
                 let _ = std::thread::Builder::new().name("frescod-fenestra".into()).spawn(move || {
                     let why = me.fenestra(s, &sink);
                     log::info!("frescod: fenestra link ended: {why}");
-                    me.end_link();
                 });
             }
         })?;
@@ -115,12 +143,13 @@ impl Broker {
         let (Ok(mut w), Ok(mut r)) = (s.try_clone(), s.try_clone()) else { return "cannot clone the socket".into() };
         {
             let mut f = self.fen.lock().unwrap();
+            if f.sock.is_some() { return "a second fenestra link refused".into(); }
             f.tx = Some(tx);
             f.sock = Some(s);
             f.layout = None;
             f.resizes.clear();
         }
-        let _ = std::thread::Builder::new().name("frescod-fenestra-out".into()).spawn(move || {
+        let writer = std::thread::Builder::new().name("frescod-fenestra-out".into()).spawn(move || {
             for rec in rx.iter() {
                 if fenestra_link::write(&mut w, &rec).is_err() {
                     let _ = w.shutdown(std::net::Shutdown::Both);
@@ -128,10 +157,19 @@ impl Broker {
                 }
             }
         });
+        let why = match writer {
+            Ok(_) => self.read_link(&mut r, sink),
+            Err(e) => e.to_string(),
+        };
+        self.end_link();
+        why
+    }
+
+    fn read_link(&self, r: &mut UnixStream, sink: &Sender<DisplayEvent>) -> String {
         let mut inputs = super::Bucket::new(INPUT_PER_S, INPUT_BURST);
         let mut pointer = Pointer::default();
         loop {
-            let rec = match fenestra_link::read(&mut r) {
+            let rec = match fenestra_link::read(r) {
                 Ok(Some(rec)) if !rec.from_broker() => rec,
                 Ok(Some(rec)) => return format!("refused {rec:?} (a broker's record)"),
                 Ok(None) => return "closed".into(),
@@ -142,7 +180,9 @@ impl Broker {
                 // fenestra-link checked it: an IP address, a printable name.
                 Rec::Viewer { viewers, addr, key } => crate::viewed::set_viewer(viewers, &addr, &key),
                 Rec::Peer { .. } => return "refused a Peer (a session's record)".into(),
-                Rec::Want { window, ticket, base } => self.want(window, ticket, base),
+                Rec::Want { window, ticket, base } => {
+                    if let Err(e) = self.want(window, ticket, base) { return e; }
+                }
                 Rec::Output { width, height, scale_milli } => {
                     let mut f = self.fen.lock().unwrap();
                     if f.on && f.output != Some((width, height, scale_milli)) {
@@ -217,6 +257,7 @@ impl Broker {
     }
 
     fn end_link(&self) {
+        self.set_remote(false);
         {
             let mut f = self.fen.lock().unwrap();
             if let Some(s) = f.sock.take() {
@@ -224,23 +265,10 @@ impl Broker {
             }
             f.tx = None;
         }
-        self.set_remote(false);
     }
 
-    /// Queue a record for fenestrad, or cut it off if it stopped reading.
     pub(super) fn to_fenestra(&self, rec: Rec) {
-        let mut f = self.fen.lock().unwrap();
-        let Some(tx) = f.tx.as_ref() else { return };
-        match tx.try_send(rec) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
-                log::warn!("frescod: fenestrad stopped reading; cutting the link");
-                f.tx = None;
-                if let Some(s) = f.sock.take() {
-                    let _ = s.shutdown(std::net::Shutdown::Both);
-                }
-            }
-        }
+        self.fen.lock().unwrap().queue(rec);
     }
 
     fn set_remote(&self, on: bool) {
@@ -249,6 +277,10 @@ impl Broker {
             if f.on == on {
                 return;
             }
+            for (ticket, window) in std::mem::take(&mut f.pending) {
+                f.queue(Rec::End { window, ticket, now: None });
+            }
+            f.session = Arc::new(());
             f.on = on;
             f.layout = None;
             f.resizes.clear();
@@ -260,22 +292,33 @@ impl Broker {
         log::info!("frescod: remote session {}", if on { "on" } else { "off" });
         let rs: Vec<Arc<Renderer>> = self.renderers.lock().unwrap().values().cloned().collect();
         for r in rs {
-            self.give_stream(&r, on);
+            self.sync_stream(&r);
         }
         self.redraw.wake();
     }
 
     /// Start or stop `r`'s streams. Called for a new renderer too.
-    pub(super) fn give_stream(&self, r: &Renderer, on: bool) {
+    pub(super) fn sync_stream(&self, r: &Renderer) {
         let mut st = r.stream.lock().unwrap();
-        st.tickets.clear();
+        let (session, on) = {
+            let f = self.fen.lock().unwrap();
+            if st.session.as_ref().is_some_and(|s| Arc::ptr_eq(s, &f.session)) || (!f.on && st.session.is_none()) {
+                return;
+            }
+            (f.session.clone(), f.on)
+        };
+        // Session changes already terminated the previous link's pending wants.
+        drop(st.tickets.reset_slots());
+        st.session = Some(session);
+        st.slots = None;
         if !on {
-            st.slots = None;
             let _ = r.tell(&Msg::Remote { on: false, bytes: 0 }, &[]);
             return;
         }
         let [Ok(a), Ok(b)] = [Shm::create(STREAM_SLOT_BYTES), Shm::create(STREAM_SLOT_BYTES)] else {
             log::warn!("frescod: client {}: no stream slots", r.client_id);
+            // Cancels old renderer output even if allocation failed during a reconnect.
+            let _ = r.tell(&Msg::Remote { on: false, bytes: 0 }, &[]);
             return;
         };
         if r.tell(&Msg::Remote { on: true, bytes: STREAM_SLOT_BYTES as u32 }, &[a.fd(), b.fd()]).is_ok() {
@@ -287,59 +330,96 @@ impl Broker {
         self.fen.lock().unwrap().on
     }
 
-    fn want(&self, global: u32, ticket: u32, base: Option<(u64, u64)>) {
+    fn want(&self, global: u32, ticket: u32, base: Option<(u64, u64)>) -> Result<(), String> {
+        let route = Route { global, ticket };
+        let session = {
+            let mut f = self.fen.lock().unwrap();
+            if f.pending.contains_key(&ticket) { return Err(format!("duplicate Fenestra ticket {ticket}")); }
+            if f.pending.len() >= tickets::MAX_TICKETS {
+                f.queue(Rec::End { window: global, ticket, now: None });
+                return Ok(());
+            }
+            f.pending.insert(ticket, global);
+            f.session.clone()
+        };
         let rs: Vec<Arc<Renderer>> = self.renderers.lock().unwrap().values().cloned().collect();
         for r in rs {
-            let Some(local) = r.local_of(global) else { continue };
+            // Lock order: windows, renderer stream, link. Registration and
+            // nonblocking send complete before this mapping can be destroyed.
+            let wins = r.wins.lock().unwrap();
+            let Some((&local, _)) = wins.iter().find(|(_, w)| u32::from(w.global) == global) else { continue };
             let mut st = r.stream.lock().unwrap();
-            if st.slots.is_none() || st.tickets.len() >= MAX_TICKETS || st.tickets.contains_key(&ticket) {
-                break;
+            let mut f = self.fen.lock().unwrap();
+            if !Arc::ptr_eq(&f.session, &session) { return Ok(()); }
+            if f.on && !r.gone.load(std::sync::atomic::Ordering::Relaxed) && st.slots.is_some()
+                && st.session.as_ref().is_some_and(|s| Arc::ptr_eq(s, &session)) {
+                match st.tickets.start(local, route) {
+                    Ok(Some(id)) => {
+                        if r.tell(&Msg::StreamWant { window: local, ticket: id, base }, &[]).is_ok() { return Ok(()); }
+                        st.tickets.finish(id, local)?;
+                    }
+                    Ok(None) => {}
+                    Err(why) => {
+                        log::warn!("frescod: client {} retiring renderer: {why}", r.client_id);
+                        r.chan.shutdown();
+                    }
+                }
             }
-            st.tickets.insert(ticket, local);
-            drop(st);
-            let _ = r.tell(&Msg::StreamWant { window: local, ticket, base }, &[]);
-            return;
+            f.end(route, None);
+            return Ok(());
         }
-        // No such window (or no room): the want ends with nothing.
-        self.to_fenestra(Rec::End { window: global, ticket, now: None });
+        let mut f = self.fen.lock().unwrap();
+        if Arc::ptr_eq(&f.session, &session) { f.end(route, None); }
+        Ok(())
     }
 
-    /// A renderer's stream record (serve() admitted its kind).
+    pub(super) fn cancel_wants(&self, r: &Renderer, window: Option<u32>) {
+        let mut st = r.stream.lock().unwrap();
+        let mut f = self.fen.lock().unwrap();
+        let current = st.session.as_ref().is_some_and(|s| Arc::ptr_eq(s, &f.session));
+        let mut end = |route| if current { f.end(route, None); };
+        if let Some(global) = window {
+            st.tickets.cancel_window(global).for_each(&mut end);
+        } else {
+            st.tickets.reset_slots().for_each(&mut end);
+            st.slots = None;
+        }
+    }
+
     pub(super) fn stream_record(&self, r: &Renderer, m: Msg) -> Result<(), String> {
         let local = m.window();
-        let global = r.wins.lock().unwrap().get(&local).map(|w| w.global as u32);
-        match m {
-            Msg::StreamChanged { .. } => {
-                if let Some(g) = global {
-                    self.to_fenestra(Rec::Changed { window: g });
-                }
+        if let Msg::StreamChanged { .. } = m {
+            if let Some(w) = r.wins.lock().unwrap().get(&local) {
+                self.to_fenestra(Rec::Changed { window: u32::from(w.global) });
             }
+            return Ok(());
+        }
+        let mut st = r.stream.lock().unwrap();
+        match m {
             Msg::StreamData { ticket, slot, len, .. } => {
-                let bytes = {
-                    let st = r.stream.lock().unwrap();
-                    if st.tickets.get(&ticket) != Some(&local) {
-                        return Err(format!("stream data for ticket {ticket} it was not asked for"));
-                    }
-                    let Some(slots) = st.slots.as_ref() else { return Err("stream data with no remote session".into()) };
-                    let s = slots[slot as usize].as_slice();
-                    if len == 0 || len as usize > s.len() || len as usize > fenestra_link::MAX_DATA {
-                        return Err(format!("stream data of {len} bytes"));
-                    }
-                    s[..len as usize].to_vec()
-                };
-                r.tell(&Msg::StreamDone { slot }, &[])?;
-                if let Some(g) = global {
-                    self.to_fenestra(Rec::Data { window: g, ticket, bytes });
+                if slot >= 2 || len == 0 || len as usize > STREAM_SLOT_BYTES || len as usize > fenestra_link::MAX_DATA {
+                    return Err(format!("invalid stream slot {slot} or length {len}"));
                 }
+                if st.tickets.old_slots(ticket) { return Ok(()); }
+                let route = st.tickets.route(ticket, local)?;
+                let slots = st.slots.as_ref().ok_or("stream data with no slots")?;
+                let data = slots[slot as usize].as_slice().get(..len as usize).ok_or("stream chunk too long")?;
+                if let Some(route) = route {
+                    let bytes = data.to_vec(); // copy before returning this slot's credit
+                    let mut f = self.fen.lock().unwrap();
+                    if st.session.as_ref().is_some_and(|s| Arc::ptr_eq(s, &f.session)) {
+                        f.queue(Rec::Data { window: route.global, ticket: route.ticket, bytes });
+                    }
+                }
+                // Return credit only against the slots this chunk used. A
+                // canceled window can still have a chunk in these slots.
+                r.tell(&Msg::StreamDone { slot }, &[])?;
             }
             Msg::StreamEnd { ticket, now, .. } => {
-                if r.stream.lock().unwrap().tickets.remove(&ticket) != Some(local) {
-                    return Err(format!("stream end for ticket {ticket} it was not asked for"));
-                }
-                // A window that went meanwhile ends with nothing.
-                let g = global.unwrap_or(0);
-                if g != 0 {
-                    self.to_fenestra(Rec::End { window: g, ticket, now });
+                if st.tickets.old_slots(ticket) { return Ok(()); }
+                if let Some(route) = st.tickets.finish(ticket, local)? {
+                    let mut f = self.fen.lock().unwrap();
+                    if st.session.as_ref().is_some_and(|s| Arc::ptr_eq(s, &f.session)) { f.end(route, now); }
                 }
             }
             _ => unreachable!("only stream records come here"),
@@ -542,3 +622,7 @@ fn remote_input(comp: &Arc<Mutex<Compositor>>, sink: &Sender<DisplayEvent>, i: I
     };
     let _ = sink.send(ev);
 }
+
+#[cfg(test)]
+#[path = "split_fenestra/broker_tests.rs"]
+mod broker_tests;

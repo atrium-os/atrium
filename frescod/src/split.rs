@@ -502,9 +502,7 @@ impl Broker {
             proc_: Mutex::new(proc_),
         });
         self.renderers.lock().unwrap().insert(client_id, r.clone());
-        if self.remote_on() {
-            self.give_stream(&r, true);
-        }
+        self.sync_stream(&r);
 
         // Its windows' events, as records.
         let (ev_tx, ev_rx) = mpsc::channel::<DisplayEvent>();
@@ -648,6 +646,7 @@ impl Broker {
             Msg::WindowDestroy { .. } => {
                 let w = r.wins.lock().unwrap().remove(&local).ok_or_else(|| format!("destroy of unknown window {local}"))?;
                 r.videos.lock().unwrap().retain(|&(win, _), _| win != local);
+                self.cancel_wants(r, Some(u32::from(w.global)));
                 self.drop_window(r, w.global);
             }
             Msg::WindowFullScreen { monitor, .. } => {
@@ -915,6 +914,7 @@ impl Broker {
     /// The renderer is gone or misbehaved: end it and everything it had.
     fn reap(&self, r: &Arc<Renderer>, subs: &EventSubs) {
         r.gone.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.cancel_wants(r, None);
         {
             // End the channel first: the renderer exits on end-of-file and
             // its jail goes with it. The kill is only the backstop for one

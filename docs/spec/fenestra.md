@@ -1613,9 +1613,17 @@ window, updated after each draw pass, says `STREAM_CHANGED` when one moves, and 
 The broker (`split_fenestra.rs`) relays wants to the renderer that has the window, copies
 answers out of slots it made, checks only the ticket and the length, and sends the layout
 when windows move. Input from the link (rate-limited again, 2000/s) goes through the
-injector's cursor, hit-test and focus path; it mints no activation token. The link's peer uid
-must be in `FRESCOD_FENESTRA_UIDS` (default root); one link at a time; a fenestrad that stops
-reading is cut off, never waited on.
+injector's cursor, hit-test and focus path. It mints no activation token. On the
+commissioned desktop, the peer UID must match the launcher's `FRESCOD_PEER_FENESTRA_UID`
+for `_fenestra`. Standalone deployments use `FRESCOD_FENESTRA_UIDS` (default UID 0).
+The broker accepts one link at a time and cuts off a fenestrad that stops reading.
+
+A Want belongs to the link and global window that requested it. The session waits
+for its End before sending the next layout or window closure. When the window
+disappears, its renderer exits, or dispatch fails, the broker must finish the Want
+on the original live link with an empty End. The session discards any partial
+difference. Late renderer records must neither finish the ticket twice nor reach a
+later window or link that reuses an identifier.
 
 **Differences from §3.2, for now.** Every window streams while a session is on (the whole
 screen mirrored, §4.2) rather than only windows on remote outputs; remote outputs with the
