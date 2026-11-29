@@ -1,0 +1,5 @@
+[[shared-runtime]]
+id = "org.atrium.runtime.opus"
+catalog = "atrium"
+publisher = "platform"
+abi = "libopus-0"

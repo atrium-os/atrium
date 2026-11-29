@@ -11,6 +11,7 @@ This folder is what the `atrium-os/catalog` repository holds (docs/spec/opifex.m
 - `keys/platform/*.pem`: the platform public keys, for checking the SDK registry's signature.
 - Secrets: `CATALOG_KEY`, the catalog key's PKCS#8 PEM. Root keys never touch CI. The platform
   key signs packages and the SDK index at release, never here.
+- Repository variable `ATRIUM_ROOT_SHA256` holds the independent SHA-256 of the approved current root. Set it from the ceremony copy and use the same value for local `publish.sh` runs. Both check and publish verify the digest, expiry and signature threshold. At rotation verify the successor with a client pinned to the previous root before changing the variable.
 - Settings: Pages from GitHub Actions; branch protection on `main` (reviews), so a release
   lands only through a reviewed pull request.
 
@@ -85,6 +86,8 @@ through its PIV application (Yubico's `ykman` and `libykcs11`: `brew install ykm
    opifex catalog root-sign site --key root1.key
    opifex catalog root-sign site --key root2.key
    ```
+
+   Compare the public keys and scopes with the ceremony record. The platform key must grant the `runtime` kind under `org.atrium.` for the first Opus release. Record the approved SHA-256 independently, then run `opifex catalog verify-root site --sha256 "$ATRIUM_ROOT_SHA256"`.
 
    `site/root.toml` also goes into the base system as `/etc/atrium/opifex/root.toml`.
    Keep the three tokens in three places: losing two before a handover leaves no way to sign.

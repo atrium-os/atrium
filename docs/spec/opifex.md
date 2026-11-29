@@ -1381,6 +1381,81 @@ full authority on a multi-page install sheet. The live split-compositor check ad
 two identical pages, withholds the final capture, then releases it and checks the approved digest. A private-copy backport and a second runtime
 exercise Curia’s per-component attribution across active and mounted revisions.
 
+### 14.14 First production runtime — arm64 Opus and Player
+
+The first candidate is Xiph libopus 1.6.1 for Player's decode worker. The worker already
+needs `libopus.so.0` and the repository has the audio-only `tone-opus.webm` fixture.
+The runtime supplies that one SONAME under ABI `libopus-0`, component `org.xiph:opus`.
+dav1d (AV1) and libvpx (VP8/VP9) are other candidates. Player keeps them private for
+this release. The pilot is arm64; amd64 needs its own build and playback check.
+
+**Build.** From a clean release checkout, run the following on the build host. The cohort
+directory contains the FreeBSD clients, host publisher and SDK and their SHA-256 sums.
+Use the pinned Rust toolchain and the arm64 FreeBSD sysroot. Put LLVM clang, lld,
+llvm-objcopy, CMake and Ninja on PATH. Supply the
+[Xiph release archive](https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz);
+the build checks it against the [upstream SHA-256](https://opus-codec.org/downloads/).
+The package carries the upstream notices inside the ELF and the builder emits a readable
+COPYING alongside it.
+
+```sh
+sh scripts/opifex-runtime-clients.sh "$out/cohort"
+export PATH="$out/cohort/tools:$PATH" OPIFEX="$out/cohort/tools/opifex"
+sh scripts/opifex-build-opus.sh "$source_tar" "$sysroot" "$OPIFEX" "$out/opus"
+```
+
+In a separate clean release checkout, change only Player's app version from 0.1.0
+to 0.1.1 and append `portcullis/opifex/rollout/player-runtime.toml` to
+`atrium-player/atrium.toml`. With the FreeBSD development files for Opus, dav1d,
+libvpx, libogg and libvorbis in the sysroot, build from `atrium-player/`:
+
+```sh
+cargo atrium bundle --arch aarch64 --sysroot "$sysroot" --out "$out/player" --runtime-lib libopus.so.0 -- --locked
+```
+
+Check the decoder's DT_NEEDED for `libopus.so.0`, its absence from the packed app and
+the signed delegation. Compare manifests and content indexes from independent builds
+before passing them to the platform signer. The normal Player manifest continues to
+build a self-contained release. For an offline rehearsal, pass unsigned packed trees
+to `scripts/opifex-runtime-rollout-check.sh "$OPIFEX" "$out/opus/runtime" "$out/player" "$out/rehearsal"`.
+Its two-signature root, signed head and archives use disposable keys.
+
+**Release order and stop conditions.**
+
+1. Stage the cohort through the base image and system bundle release paths. Include
+   Opifex CLI, daemon and checker, both jailed fetchers, the Portcullis launcher/daemon,
+   the install sheet, Curia, frescod and its signed renderer bundle. Preserve each
+   service's owner, capabilities and manifest. The host tools stay on the builder.
+   Verify the cohort checksums, run `scripts/vm-opifex-inventory-check.sh` on the
+   candidate system and confirm the displayed consent flow. Keep catalogs serving
+   older clients on their existing feed until every reader of the new feed supports
+   runtime roots and log entries, including machines returning after being offline.
+2. At genesis, provision three separate hardware root keys, a distinct platform key
+   and the CI catalog key. Follow the [catalog ceremony](../../portcullis/opifex/catalog-repo/README.md#the-key-ceremony-root-keys-on-hardware-tokens-opifexmd-51-149).
+   Inspect the exact root bytes, public key fingerprints, expiry and 2-of-3 threshold.
+   The platform role grants the `runtime` kind for the `org.atrium.` prefix, which
+   includes `org.atrium.runtime.opus`. The platform key's existing package authorities
+   are visible in that same root. Have two custodians sign those bytes. Distribute the
+   approved root in the base at `/etc/atrium/opifex/root.toml` and its digest through
+   the protected catalog configuration. Run `opifex catalog verify-root site --sha256 "$ATRIUM_ROOT_SHA256"`.
+   An existing catalog instead needs an authenticated successor retaining its current
+   policies and the old and new signing thresholds (§5.1.1).
+3. Sign the checked runtime and Player manifests with the platform key (§10.4).
+   Archive the signed trees again, compute the final archive hashes, upload the
+   archives and license notices, and use the catalog template's incoming requests and
+   catalog-key-signed head. Publish Opus first. On a canary with the approved root,
+   sync, then stage Player. Check the install sheet's source, publisher and ABI,
+   play `tone-opus.webm` to completion, and check that Curia reports the installed
+   Opus version and build. Widen the rollout after a canary rollback to the previous
+   private-copy Player and relaunch has succeeded.
+4. If the canary fails, stop promoting Player. Keep the previous app revision and the
+   signed runtime bytes for mounted revisions. For a published bad version append
+   a signed yank and a fresh head, then issue a corrected version. Preserve catalog
+   history and use §11 for advisory and rollback restrictions.
+
+The production signatures depend on the first hardware ceremony. The rehearsal output
+belongs to its disposable catalog. Catalog and archive hosting are still to be provisioned.
+
 ## 15. Decisions, with recommendations
 
 1. **Each catalog downloaded whole** for all lookups, not per-publisher DNS manifests or

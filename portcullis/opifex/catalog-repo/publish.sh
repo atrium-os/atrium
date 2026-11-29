@@ -26,6 +26,7 @@ MODE=${1:-check}
 OPIFEX=${OPIFEX:-opifex}
 SITE=site
 [ -f $SITE/root.toml ] || { echo "publish: no $SITE/root.toml (the signed root, from the key ceremony)"; exit 1; }
+"$OPIFEX" catalog verify-root "$SITE" --sha256 "${ATRIUM_ROOT_SHA256:?set the digest approved at the root ceremony}"
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 if [ "$MODE" = check ]; then

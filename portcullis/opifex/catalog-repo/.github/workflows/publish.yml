@@ -19,6 +19,8 @@ concurrency:
   cancel-in-progress: false
 jobs:
   catalog:
+    env:
+      ATRIUM_ROOT_SHA256: ${{ vars.ATRIUM_ROOT_SHA256 }}
     runs-on: ubuntu-24.04
     environment: ${{ github.event_name == 'pull_request' && 'check' || 'github-pages' }}
     steps:

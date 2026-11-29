@@ -998,6 +998,7 @@ dependencies = [
  "fresco-protocol",
  "libc",
  "lyra-protocol",
+ "navigator-control",
  "portcullis-ipc",
  "portcullis-peer",
  "portcullis-policy",
@@ -1053,6 +1054,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "navigator-control"
+version = "0.1.0"
+dependencies = [
+ "portcullis-ipc",
+ "postcard",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nuntius"
 version = "0.1.0"
 dependencies = [
@@ -1080,6 +1091,7 @@ dependencies = [
  "libc",
  "nuntius",
  "opifex-catalog",
+ "portcullis-mounts",
  "portcullis-peer",
  "portcullis-sig",
  "portcullis-token",
@@ -1247,6 +1259,24 @@ dependencies = [
  "portcullis-toml",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "portcullis-jail"
+version = "0.1.0"
+dependencies = [
+ "jaild-policy",
+ "portcullis-identity",
+ "portcullis-toml",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "portcullis-mounts"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "portcullis-jail",
 ]
 
 [[package]]

@@ -1,0 +1,8 @@
+kind = "runtime"
+[runtime]
+id = "org.atrium.runtime.opus"
+version = "1.6.1"
+abi = "libopus-0"
+arch = "aarch64"
+project = "org.xiph:opus"
+libraries = ["libopus.so.0"]

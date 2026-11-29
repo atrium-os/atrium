@@ -87,6 +87,28 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
             }.map_err(|e| e.to_string())?;
             std::fs::write(output, bytes).map_err(|e| e.to_string())
         }
+        ["verify-root", cat] => {
+            use std::io::Read;
+            let metadata = |name: &str| -> Result<String, String> {
+                let path = Path::new(cat).join(name);
+                let file = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                let mut text = String::new();
+                let limit = opifex::fetch::CATALOG_FILE_MAX;
+                file.take(limit + 1).read_to_string(&mut text).map_err(|e| format!("{name}: {e}"))?;
+                if text.len() as u64 > limit { return Err(format!("{name}: exceeds catalog limit")); }
+                Ok(text)
+            };
+            let text = metadata(oc::ROOT)?;
+            if oc::hex(&Sha256::digest(text.as_bytes())) != one("sha256")? {
+                return Err("root.toml differs from the independently approved SHA-256".into());
+            }
+            let root = oc::Root::parse(&text)?;
+            if root.expires <= now() { return Err("root.toml has expired".into()); }
+            let signers = root.count_signers(&text, &metadata(oc::ROOT_SIG)?);
+            if signers < root.threshold { return Err(format!("root.toml: {signers} distinct signers, need {}", root.threshold)); }
+            println!("opifex: verified {:?} root v{} with {signers} distinct signatures", root.name, root.version);
+            Ok(())
+        }
         ["root-sign", cat] => {
             let text = read(&format!("{cat}/{}", oc::ROOT))?;
             oc::Root::parse(&text)?;
@@ -194,7 +216,7 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        _ => Err("catalog: root-new | root-sign | add | yank | head | publish | sync | list | init | register | publisher | publishers (see opifex help)".into()),
+        _ => Err("catalog: root-new | root-sign | verify-root | add | yank | head | publish | sync | list | init | register | publisher | publishers (see opifex help)".into()),
     }
 }
 
