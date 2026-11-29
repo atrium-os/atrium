@@ -525,6 +525,33 @@ parent                    limend                 portcullisd       frescod      
   descriptor to a child only with a `SEND_FD` message for a role that takes one (§2.2): it
   is checked, narrowed and never read.
 
+### Provider identity on the Hostkey guest, 2026-11-29
+
+At `f1c0fabb7`, a signed parent registered to `atriumdev` as UID 50011
+requested two embeds through the running Limen service. Limen received UID
+43001 for the fixed provider and 50012 for the per-instance provider.
+Both matched the real and effective kernel UIDs of the corresponding
+processes in jails 23 and 26. The registry also identified UID 50012 as
+the parent user's instance of the requested provider.
+
+A separate call through the production launcher inside the Limen jail
+exercised a fixed provider with no parent. The reply and live UID both
+equalled 43001. A syscall trace recorded one descriptor send on success
+and zero when Portcullis refused the missing account `_limennosuch`.
+The normal parent received the same missing-account denial through Limen.
+Limen also refused that parent's settings request. The guest lacked an
+installed Curia. Positive settings descriptor ordering was exercised by
+the client tests.
+
+After a clean reboot the guest passed 8/8 provider, 9/9 identity, 17/17
+desktop and 13/13 viewport checks. Each live service jail lacked
+`/etc/passwd`, `/etc/master.passwd`, `/etc/pwd.db` and `/etc/spwd.db`.
+All four displayed viewport crops matched the guest-local and CPU frames.
+The provider jails exited, the temporary grant was revoked and the original
+worker policy was restored. The 154-file guest archive in
+`physical-viewport/receipts/session-7axjmzv9` has SHA-256
+`c639f7ff71421bf7c240f4d17ce3b7cfb255a7279d4413adcaf72ce89628ab3f`.
+
 ## 5. Slots
 
 ### 5.1 A slot is a child window pinned into its parent
