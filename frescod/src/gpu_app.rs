@@ -17,7 +17,7 @@
 //! never waited on.
 
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, Write};
 use std::sync::{Mutex, OnceLock};
 
 use atrium_gpu::amd::Gpu;
@@ -138,6 +138,7 @@ pub fn serve(path: &std::path::Path) -> io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666));
     }
+    let accounting = std::env::var_os("ATRIUM_F6_ACCOUNTING").as_deref() == Some(std::ffi::OsStr::new("1"));
     eprintln!("frescod: GPU channel on {}", path.display());
     std::thread::Builder::new().name("frescod-gpu-accept".into()).spawn(move || {
         let mut next = 0u64;
@@ -155,7 +156,10 @@ pub fn serve(path: &std::path::Path) -> io::Result<()> {
                     };
                     let _ = std::thread::Builder::new().name(format!("frescod-gpu-{conn}")).spawn(move || {
                         let _slot = slot;
-                        let why = context(&c);
+                        let why = context(&c, conn, uid, accounting);
+                        if accounting {
+                            let _ = writeln!(io::stderr().lock(), "F6 ended context={conn} peer_uid={uid} reason={why}");
+                        }
                         log::info!("frescod: GPU context {conn} (uid {uid}): {why}");
                     });
                 }
@@ -200,7 +204,7 @@ fn work_index(r: &atrium_gpu_app::Refusal) -> u32 {
 }
 
 /// One context; returns why it ended.
-fn context(c: &Chan) -> String {
+fn context(c: &Chan, conn: u64, uid: u32, accounting: bool) -> String {
     let Some(gpu) = device() else {
         refuse(c, reason::DEVICE, 0);
         return "no GPU".into();
@@ -215,8 +219,11 @@ fn context(c: &Chan) -> String {
             return format!("no app-path architecture for this GPU (ISA family {other:?})");
         }
     }
-    let session = AmdBackend::new(gpu, WAIT_MS).and_then(Session::<Rdna4, _>::new);
-    let mut s = match session {
+    let session = AmdBackend::new(gpu, WAIT_MS).and_then(|backend| {
+        let vm_fd = backend.vm_fd();
+        Ok((Session::<Rdna4, _>::new(backend)?, vm_fd))
+    });
+    let (mut s, vm_fd) = match session {
         Ok(s) => s,
         Err(e) => {
             refuse(c, reason::DEVICE, 0);
@@ -233,6 +240,9 @@ fn context(c: &Chan) -> String {
     let hello = GpuMsg::Hello { arch: Rdna4::ID, upload_bytes: UPLOAD_BYTES as u32, work_bytes: WORK_BYTES as u32 };
     if let Err(e) = c.send_now_raw(&hello.encode(), &[upload.fd(), work.fd()]) {
         return e.to_string();
+    }
+    if accounting {
+        let _ = writeln!(io::stderr().lock(), "F6 opened context={conn} peer_uid={uid} vm_fd={vm_fd} charged_bytes={}", s.charged_bytes());
     }
     let mut staging: HashMap<u32, Staging> = HashMap::new();
     let mut rate = Bucket::new(RECORDS_PER_S, RECORD_BURST);
@@ -279,6 +289,10 @@ fn context(c: &Chan) -> String {
             }
         };
         if let Some(reply) = reply {
+            // serve_one returns Done only after the device's matching timeline wait.
+            if let (true, GpuMsg::Done { fence }) = (accounting, &reply) {
+                let _ = writeln!(io::stderr().lock(), "F6 completed context={conn} peer_uid={uid} vm_fd={vm_fd} fence={fence} charged_bytes={}", s.charged_bytes());
+            }
             let fds: Vec<_> = fd.into_iter().collect();
             if c.send_now_raw(&reply.encode(), &fds).is_err() {
                 return "stopped reading".into();

@@ -91,6 +91,8 @@ driver; `AmdBackend` drives atrium-gpu-amd), so another GPU slots in without cha
 channel or the records. Tests: `atrium-gpu-fuzz honest` (8 checks) and `atrium-gpu-fuzz
 hostile` against `frescod` with `FRESCOD_GPU_ONLY=1` on gpusim.
 
+On a disposable commissioned guest, add an `[[exec.env]]` entry with `key = "ATRIUM_F6_ACCOUNTING"` and `value = "1"` to the root-owned `/etc/atrium/services.d/40-atrium-frescod.toml` before the operator boots the service. Read its stderr in `/var/log/atrium/atrium-frescod.log`. Remove the entry and restart the service during operator teardown to restore the default. For each live F6 connection it records the connection serial, peer UID and the broker's process-local descriptor for the driver-created GPU VM. At each device-completed fence it records the same tuple and the page-rounded resource charge the session enforces. The fixed submission ring, fence page, staging and driver metadata are separate. The peer UID belongs to the Aqueduct executor on the jailed renderer path. Match overlapping VM descriptors against the device service's descriptor inventory and bracket lifecycle changes with kernel VM and BO counters. Numeric descriptor values can be reused after close.
+
 Open: a global GPU memory budget across contexts (today one app can use up to 256 MiB, and
 gpusim answers ENOSPC once the pool is full), and folding the hostile run into
 `scripts/fresco-split-fuzz.sh`.

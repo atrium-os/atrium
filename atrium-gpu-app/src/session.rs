@@ -194,6 +194,10 @@ impl<A: Arch, B: Backend> Session<A, B> {
         })
     }
 
+    /// Page-rounded bytes admitted against this session's resource limit.
+    /// The fixed broker submission ring and fence are outside this allowance.
+    pub fn charged_bytes(&self) -> u64 { self.bytes }
+
     fn charge(&self, bytes: u64) -> Result<(), Error> {
         if self.bytes + bytes > MAX_CONTEXT_BYTES {
             Err(Error::Limit("context memory"))
@@ -306,7 +310,7 @@ const fn libc_eio() -> i32 {
 /// atrium-gpu-amd as a [`Backend`].
 #[cfg(feature = "device")]
 pub mod amd {
-    use std::io;
+    use std::{io, os::fd::{AsRawFd, RawFd}};
 
     use atrium_gpu::amd::{Bo, Gpu, Syncobj, Vm, ENGINE_COMPUTE};
 
@@ -321,6 +325,9 @@ pub mod amd {
     }
 
     impl AmdBackend {
+        /// Process-local descriptor for this session's live kernel GPU VM.
+        pub fn vm_fd(&self) -> RawFd { self.vm.as_raw_fd() }
+
         /// A fresh VM on `gpu`. `timeout_ms` bounds a wait; the driver's
         /// watchdog (`isolation.hang_ms`) normally fails hung work first.
         pub fn new(gpu: &'static Gpu, timeout_ms: u32) -> io::Result<Self> {
@@ -573,11 +580,21 @@ mod tests {
         for id in 0..3 {
             s.create_buffer(id, MAX_BUFFER_BYTES).unwrap();
         }
+        let mut sibling: Session<Rdna4, Mem> = Session::new(Mem::default()).unwrap();
+        sibling.create_buffer(0, 1).unwrap();
+        assert_eq!(sibling.charged_bytes(), PAGE);
+        assert_eq!(s.charged_bytes(), PAGE + 3 * MAX_BUFFER_BYTES);
         // The code page is charged too, so a fourth full buffer is over.
         assert!(matches!(s.create_buffer(3, MAX_BUFFER_BYTES), Err(Error::Limit("context memory"))));
         s.create_buffer(3, MAX_BUFFER_BYTES - 4096).unwrap();
         assert!(matches!(s.create_buffer(4, 4096), Err(Error::Limit("context memory"))));
+        assert_eq!(s.charged_bytes(), MAX_CONTEXT_BYTES);
+        assert_eq!(sibling.charged_bytes(), PAGE);
+        sibling.free_buffer(0).unwrap();
+        assert_eq!(sibling.charged_bytes(), 0);
+        assert_eq!(s.charged_bytes(), MAX_CONTEXT_BYTES);
         s.free_buffer(3).unwrap();
+        assert_eq!(s.charged_bytes(), PAGE + 3 * MAX_BUFFER_BYTES);
         s.create_buffer(4, 4096).unwrap();
         assert!(matches!(s.write_buffer(4, 4090, &[0; 7]), Err(Error::Range)));
         assert!(matches!(s.write_buffer(4, u64::MAX, &[0; 1]), Err(Error::Range)));

@@ -649,6 +649,10 @@ pub struct Vm<'a> {
     queues: [AtomicI32; 3],
 }
 
+impl AsRawFd for Vm<'_> {
+    fn as_raw_fd(&self) -> RawFd { self.fd }
+}
+
 impl<'a> Vm<'a> {
     /// The device this address space belongs to.
     pub fn gpu(&self) -> &'a Gpu { self.gpu }

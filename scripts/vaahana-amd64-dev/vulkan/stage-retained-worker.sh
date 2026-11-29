@@ -7,6 +7,10 @@ here=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 worker=$1 kit=$2 tree=$3
 test -x "$worker"
 mkdir -m 0755 "$tree"
+# install -d applies its mode to the named directories. Specify the parents
+# too so a private operator umask cannot hide the ICD or broker from the UID.
+install -d -m 0755 "$tree/usr" "$tree/usr/share" "$tree/usr/share/vulkan" \
+    "$tree/atrium" "$tree/atrium/sockets"
 install -d -m 0755 "$tree/bin" "$tree/lib" "$tree/usr/share/vulkan/icd.d" \
     "$tree/atrium/sockets/aqueduct-gpu" "$tree/tmp"
 install -m 0555 "$worker" "$tree/bin/fresco-3d-renderer"
