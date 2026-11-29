@@ -141,6 +141,10 @@ Statically-linked entries need no `lib/` at all (smallest bundle). IR (`form =
 "ir"`, WASM) bundles AOT-compile at install and cache the native result in Tessera
 keyed by `(bundle-hash, arch, sdk-version)` (`insula.md` §3.3–3.4).
 
+### Renderer extensions in a game release
+
+Package the engine-side adapter with the game's runtime. A title-private renderer extension ships inside the signed game tree and is the default for commercial extensions. For vendor-authorized shared distribution, the game release carries the vendor's title grant and pins the independently signed extension revision. The proposed Opifex resolver must verify the shared package before completing installation and preserve any revision required by an installed or rollback release. At launch, Portcullis checks the authenticated title against the grant. Games using only built-in physical operations need no renderer package. [Fresco activation policy and acceptance tests](fresco-rendering-stack.md#which-games-may-activate-an-extension)
+
 ## 6. The protocol stack
 
 ```

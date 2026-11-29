@@ -177,6 +177,22 @@ a complete snapshot. Other apps keep their grants, history and last frames.
 2. Compare each displayed result to an independent reference. Change only A's parameter. Check its received edit, matching GPU fence and changed pixels, B's unchanged output, and zero shader/mesh retransmission on the warm edit. Repeat with a missing feature, wrong schema, foreign handle and over-budget request. Each refusal preserves the previous valid version.
 3. Restart A with work in flight. Verify stale handles are refused, backend work and output grants retire before reuse, and B continues presenting. Run the complete chain on native hardware before claiming hardware isolation and a fenced zero-copy viewport for extensions. [Hardware acceptance plan](atrium-vulkan-delivery-plan.md)
 
+#### Which games may activate an extension
+
+**Distribution policy accepted 2026-11-29.** Keep the scenegraph format public. Choose one distribution mode for each renderer extension. A game declares which extension it needs; its declaration alone cannot authorize a vendor-restricted revision.
+
+| Mode | What ships | Activation rule |
+|---|---|---|
+| Public | A built-in operation or an extension explicitly distributed for public use. | Any app with the relevant graphics grant may negotiate the supported operation. |
+| Title-private (commercial default) | The extension is part of the game's signed Insula release. | The launch authority supplies the verified artifact from that title's installed tree only to its own worker. It is never globally registered by virtue of installation. |
+| Shared, vendor-licensed | One independently signed, immutable renderer package, plus a vendor-signed grant for each authorized title. Use this mode only when the vendor permits shared distribution. | At launch Portcullis verifies the grant against the installed game's authenticated publisher ID and app ID, the extension identity and the permitted revision. It supplies the pinned artifact and binding to that launch's worker. |
+
+For shared activation, bind the grant signer to the vendor responsible for the extension. Resolve the permitted revision to a verified digest before starting the worker. A grant for version A cannot silently activate an unlicensed update. Keep authorized revisions side by side when titles require them. Packaging metadata, a CAS digest, a copied grant or a client-supplied publisher string cannot independently give a worker access. Shared immutable bytes may deduplicate in Tessera. Scene objects, negotiated handles and writable GPU state remain scoped to the worker generation.
+
+The unit of authority is the launched title. Scripts and mods inside its trust domain can exercise the interfaces the title exposes. This policy controls platform-mediated activation. Vendors and game publishers remain responsible for distribution rights under their agreements.
+
+**Acceptance before shipping restricted activation.** Install two independently identified titles. Send identical extension requests from both. With a title-private package, only the bundled title succeeds. With a shared package and a grant for A, A succeeds and B is refused even after copying A's grant. Repeat with a different publisher claiming A's app ID, a mismatched revision and the wrong grant signer. Then give B its own valid grant and verify both workers render with the same installed artifact and disjoint state. A separate public extension must work for both under their ordinary graphics grants. Grant encoding, Opifex resolution and the Portcullis launch check remain implementation work.
+
 ### Headless physical scene gate
 
 The retained scene in `fresco-render-core::physical` uses the window protocol’s
@@ -876,6 +892,8 @@ loaded, use it; otherwise emit `atrium-core.solid_color` for
 unshaded fallback.)
 
 #### Distribution
+
+For retained 3D, the [title activation policy](#which-games-may-activate-an-extension) governs which installed artifacts each worker can use.
 
 Bundles are simple directory/archive trees. They can be:
 - Built into a server image (atrium-core)
