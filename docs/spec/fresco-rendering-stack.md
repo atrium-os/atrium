@@ -249,7 +249,21 @@ On the rebooted CPU-only FreeBSD guest, the installed worker ran in JID 12 with 
 
 The first physical attempt booted the R9700 and attested both signed jails. Instance creation stopped before a GPU submission. A CPU-only follow-up read both Vulkan libraries under the renderer UID and received a permission denial reading the discovery JSON. Its trace found the expected discovery path. The staging script now explicitly creates each public ancestor of the ICD and broker paths with mode 0755 even under umask 077. The operator restored both PCI functions after the attempt. Captures are `retained-e2a23aa63/physical-m4umbypl` and `preflight-yxsuf598`.
 
-The coordinated R9700 gate must run two same-UID workers on distinct GPU contexts, check charged allocations, independent images and fences through loss and recovery, then demonstrate retained compositor imports through release. The current viewport copies pixels. [Native executor and device gates](atrium-rdna4-vulkan-backend.md)
+#### R9700 public renderer and post-fence recovery
+
+On 29 November 2026 the commissioned FreeBSD 16 amd64 guest ran the public F3X bundle through the released native ICD, jailed Aqueduct executors and the R9700. The fixture supervisor was `4371e92c0`, the signed render worker was `b56526ef8` and the GPU service, ICD and executor came from `e2a23aa63`. Two renderer jails shared effective UID 65011. A moved the quad edge from column 40 to 60 with one 62-byte camera edit and a 42-byte commit. After A disconnected at its second completed fence, B stayed in its original jail and produced an identical frame. Replacement C rejected A's previous handle and recreated A's first frame. Independent review decoded all three request/reply streams and compared all 24,000 RGBA32F pixels with the analytic reference and the corresponding M4 planes. All matched byte-for-byte.
+
+| Checkpoint | Render JIDs | Kernel GPU VMs | Live buffer objects |
+| --- | --- | ---: | ---: |
+| Before launch | — | 0 | 0 |
+| A and B | 11, 12 | 2 | 12 |
+| B after A disconnected | 12 | 1 | 6 |
+| B and C | 12, 15 | 2 | 12 |
+| After teardown | — | 0 | 0 |
+
+Each frame completed three dispatches and a fence. The kernel recorded five interrupt retirements, zero failed fences, VM faults or hangs. Each worker reported a 161,888-byte storage allocation under its 200,000-byte grant. This run recorded the kernel's live object counts. The operator restored the GPU and audio PCI drivers, verified the host lock, and removed the disposable disk. The evidence archive in Vaahana's `target/atrium-hostkey-amd64/retained-e2a23aa63/physical-djg1aot6` has SHA-256 `cd4cf152bfa2eef16b94ee0962dad5d708e756cbc3a39d72360e4dfb800d5f2d`.
+
+Remaining device gates include per-session byte charges, budget refusal, loss while a fence is pending and release of a live compositor import. The current embedded viewport copies pixels. The redistributable vendor-shared and title-private fixtures have supported-host and RDNA4 simulator receipts. The Godot producer ran on its supported development host. Native editor and wider engine claims retain their own gates. [Native executor and device gates](atrium-rdna4-vulkan-backend.md)
 
 ### Headless physical scene gate
 
