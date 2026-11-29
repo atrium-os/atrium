@@ -14,7 +14,7 @@ for exe in opifex portcullis portcullisd; do
     file "$bin/$exe" | grep -E 'ELF 64-bit LSB.*x86-64.*FreeBSD'
     cp "$bin/$exe" "$p/bin/"
 done
-cp "$here/f6-policy.awk" "$here/install-f6.sh" "$p/"
-(cd "$p" && shasum -a 256 bin/* f6-policy.awk install-f6.sh > SHA256SUMS)
+cp "$here/f6-policy.awk" "$here/install-f6.sh" "$here/stage-retained-worker.sh" "$here/retained-worker.toml" "$p/"
+(cd "$p" && shasum -a 256 bin/* f6-policy.awk install-f6.sh stage-retained-worker.sh retained-worker.toml > SHA256SUMS)
 COPYFILE_DISABLE=1 tar --no-xattrs -czf "$out/atrium-vulkan-f6.tgz" -C "$work" atrium-vulkan-f6
 shasum -a 256 "$out/atrium-vulkan-f6.tgz"

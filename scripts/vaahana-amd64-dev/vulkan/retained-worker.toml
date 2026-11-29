@@ -1,0 +1,12 @@
+[app]
+id = "org.atrium.fresco.path-worker"
+name = "Fresco retained scene renderer"
+version = "2"
+entry = "bin/fresco-3d-renderer"
+
+[capabilities]
+graphics = "vulkan-socket"
+
+[resources]
+memory = "128M"
+cpu = 100

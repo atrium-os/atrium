@@ -1138,17 +1138,20 @@ mod display_tests {
             sysfil: None,
         };
         let policy = toml::from_str(include_str!("../../../etc/jaild.policy.toml")).unwrap();
-        for profile in ["fresco-socket", "fresco", "vulkan"] {
-            let text = format!("[app]\nid='org.atrium.fixture'\nname='Fixture'\nversion='1'\nentry='bin/app'\n[capabilities]\ngraphics='{profile}'");
+        let native_worker = include_str!("../../../scripts/vaahana-amd64-dev/vulkan/retained-worker.toml");
+        for profile in ["vulkan-socket", "fresco-socket", "fresco", "vulkan"] {
+            let text = native_worker.replace("vulkan-socket", profile);
             let (manifest, report) = portcullis_toml::parse_and_validate(&text).unwrap();
+            assert_eq!(manifest.capabilities.graphics.as_deref(), Some(profile));
             assert!(report.is_ok() && report.warnings.is_empty(), "{report:?}");
             let jail = build(&manifest, &opts).unwrap();
             let translated = jaild_mounts(&jail, &opts.root_path);
-            if profile == "fresco-socket" {
+            if matches!(profile, "fresco-socket" | "vulkan-socket") {
+                let path = if profile == "vulkan-socket" { "/atrium/sockets/aqueduct-gpu" } else { "/atrium/sockets/fresco" };
                 let mounts = translated.unwrap();
                 let [mount] = mounts.as_slice() else { panic!("expected only the client socket directory"); };
-                assert_eq!(mount.source, "/atrium/sockets/fresco");
-                assert_eq!(mount.dest, "/atrium/sockets/fresco");
+                assert_eq!(mount.source, path);
+                assert_eq!(mount.dest, path);
                 assert_eq!(mount.kind, jaild::protocol::MountKind::RoNullfs);
                 jaild::validator::validate_mount_for_runtime(&policy, mount).unwrap();
             } else {

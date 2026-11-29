@@ -336,9 +336,9 @@ fn validate_capabilities(c: &Capabilities, ctx: &str, r: &mut Report) {
     }
     /* The jail builder accepts only the named graphics profiles. */
     if let Some(g) = &c.graphics {
-        if !matches!(g.as_str(), "fresco-socket" | "fresco" | "vulkan") {
+        if !matches!(g.as_str(), "fresco-socket" | "vulkan-socket" | "fresco" | "vulkan") {
             r.warnings.push(format!(
-                "{ctx}.graphics = {g:?}: expected \"fresco-socket\", \"fresco\" or \"vulkan\""));
+                "{ctx}.graphics = {g:?}: expected \"fresco-socket\", \"vulkan-socket\", \"fresco\" or \"vulkan\""));
         }
     }
 

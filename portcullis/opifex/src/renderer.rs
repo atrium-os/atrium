@@ -266,7 +266,7 @@ fn declaration(tree: &Path, rec: &Record) -> Result<Option<(RendererDependency, 
         || rec.manifest_sha256 != content::hex(&Sha256::digest(text.as_bytes()))
         || !matches!(
             manifest.capabilities.graphics.as_deref(),
-            Some("fresco" | "fresco-socket" | "vulkan")
+            Some("fresco" | "fresco-socket" | "vulkan" | "vulkan-socket")
         )
         || manifest.bundle.as_ref().and_then(|b| b.content.as_ref()) != Some(&rec.content)
         || portcullis_toml::layer::content_digest(&rec.content).is_none()
@@ -555,7 +555,7 @@ pub fn open_project(
     if m.app.id != app_id
         || !matches!(
             m.capabilities.graphics.as_deref(),
-            Some("fresco" | "fresco-socket" | "vulkan")
+            Some("fresco" | "fresco-socket" | "vulkan" | "vulkan-socket")
         )
     {
         return Err("dev manifest identity or graphics grant mismatch".into());

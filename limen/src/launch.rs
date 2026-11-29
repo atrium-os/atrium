@@ -59,7 +59,7 @@ impl Portcullis {
 
 /// An embedded child's only way to frescod is the embed-only connection
 /// limend hands it (fresco-video.md §8 S1). `ExecInstance` mounts what the
-/// manifest asks for, so a provider whose manifest asks for `graphics` would
+/// manifest asks for, so a provider requesting display access would
 /// also get the ordinary app socket and could open top-level windows: it is
 /// refused. (An app that is both a provider and a normal app ships its
 /// provider as a separate bundle, until portcullisd can drop the mount for
@@ -68,7 +68,7 @@ fn no_app_socket(app: &str) -> Result<(), String> {
     let path = std::path::Path::new("/var/lib/atrium/apps").join(app).join("atrium.toml");
     let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let m = portcullis_toml::Manifest::from_str(&text).map_err(|e| format!("{}: {e:?}", path.display()))?;
-    if m.capabilities.graphics.is_some() {
+    if !matches!(m.capabilities.graphics.as_deref(), None | Some("vulkan-socket")) {
         return Err(format!("{app} asks for graphics, so its jail would hold frescod's app socket; an embed provider must not"));
     }
     Ok(())

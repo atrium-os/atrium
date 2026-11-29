@@ -18,6 +18,7 @@ schema_version = 1
 [mount_sources]
 ro_paths = [
     "/atrium/sockets/fresco",         # ordinary display clients connect through a read-only mount
+    "/atrium/sockets/aqueduct-gpu",   # Vulkan ICD clients connect to the Aqueduct broker
     "/atrium/sockets/fresco-gpu",     # GPU executor: connect to the per-context compute channel
     # Base system libs + the dynamic linker — the minimal rootfs a
     # per-jail-root app needs to exec (the §9.1 isolation fix; see

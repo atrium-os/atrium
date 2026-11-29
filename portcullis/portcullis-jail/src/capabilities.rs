@@ -197,6 +197,7 @@ pub fn apply_all(
 
 // ── individual translators ────────────────────────────────────
 
+/// `graphics = "vulkan-socket"`: only the Vulkan ICD's connection to Aqueduct.
 /// `graphics = "fresco"`: Fresco's client socket (windows, scenes).
 /// `graphics = "vulkan"`: that, plus the aqueduct-gpu broker's socket dir, so
 /// third-party Vulkan (atrium-vk-icd) can reach it. The broker hands each
@@ -206,6 +207,10 @@ pub fn apply_all(
 pub fn apply_graphics(value: &str, jc: &mut JailConfig, opts: &BuildOpts) -> Result<(), BuildError> {
     if value == "fresco-socket" {
         apply_client_socket("fresco", jc, opts);
+        return Ok(());
+    }
+    if value == "vulkan-socket" {
+        apply_client_socket("aqueduct-gpu", jc, opts);
         return Ok(());
     }
     if value != "fresco" && value != "vulkan" {
