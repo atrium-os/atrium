@@ -87,6 +87,9 @@ pub struct Described {
     /// Selected runtime releases shown by the sheet. Empty for ordinary app installs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runtime_updates: Vec<String>,
+    /// The installed app bytes are retained and only its runtime selection changes.
+    #[serde(default)]
+    pub runtime_only: bool,
     /// Approval digest binding the manifest and its selected runtime releases.
     #[serde(default)]
     pub manifest_sha256: String,

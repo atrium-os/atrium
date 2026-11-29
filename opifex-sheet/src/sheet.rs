@@ -16,6 +16,7 @@ pub enum Outcome {
 pub enum Do {
     Nothing,
     Redraw,
+    NextPage,
     /// Spend `token` with frescod; if it counts, Install.
     Spend { token: [u8; 16] },
     Done(Outcome),
@@ -84,6 +85,9 @@ impl Sheet {
         if self.runtime_only() {
             return format!("Update shared runtimes for {name}?");
         }
+        if self.app.local && self.app.installed.as_deref() == Some(&self.app.latest) {
+            return format!("Replace {name} from this file?");
+        }
         if self.update() {
             format!("Update {name} to {}?", self.app.latest)
         } else {
@@ -92,7 +96,7 @@ impl Sheet {
     }
 
     fn runtime_only(&self) -> bool {
-        !self.app.runtime_updates.is_empty() && self.app.installed.as_deref() == Some(&self.app.latest)
+        self.app.runtime_only
     }
 
     const PAGE_LINES: usize = 10;
@@ -197,11 +201,6 @@ impl Sheet {
 
     pub fn press(&mut self, i: usize, token: [u8; 16]) -> Do {
         match ROWS.get(i) {
-            Some(Row::Install) if self.more() => {
-                self.page += 1;
-                self.focus = 1;
-                Do::Redraw
-            }
             Some(Row::Install) => Do::Spend { token },
             Some(Row::NotNow) => Do::Done(Outcome::NotNow),
             None => Do::Nothing,
@@ -210,7 +209,11 @@ impl Sheet {
 
     /// What frescod said of the press on Install.
     pub fn spent(&mut self, counted: bool) -> Do {
-        if counted {
+        if counted && self.more() {
+            self.page += 1;
+            self.focus = 1;
+            Do::NextPage
+        } else if counted {
             Do::Done(Outcome::Install)
         } else {
             self.notice = Some("That press didn't count: the sheet was covered or had just moved. Press again.");
@@ -275,6 +278,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_rebuilt_file_identifies_the_app_and_signer_at_the_same_version() {
+        let app = Described { local:true, runtime_updates:vec!["codec 1".into()], ..described(Some("1.1")) };
+        let sheet = Sheet::new(app);
+        assert!(sheet.title().starts_with("Replace Hello from this file"));
+        assert!(sheet.lines().iter().any(|(l,_)| l.contains("from a file, signed by key")));
+    }
+
+    #[test]
     fn every_runtime_authority_is_visible_before_the_install_press() {
         let pin = "0a".repeat(32);
         let catalog = "1f".repeat(32);
@@ -288,7 +299,8 @@ mod tests {
         for _ in 0..16 {
             for (line,_) in sheet.lines() { assert!(line.chars().count() <= 48); text.push_str(&line); }
             if sheet.label(Row::Install) != "Continue" { break; }
-            assert_eq!(sheet.press(0,[0;16]), Do::Redraw);
+            assert_eq!(sheet.press(0,[1;16]), Do::Spend{token:[1;16]});
+            assert_eq!(sheet.spent(true), Do::NextPage);
         }
         assert!(text.contains(&pin) && text.contains(&catalog) && text.contains(&id));
         assert_eq!(text.matches("org.atrium.codec 1.0").count(),16);

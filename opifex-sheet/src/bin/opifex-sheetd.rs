@@ -80,7 +80,7 @@ fn decide(asker: u32, id: &str, show: impl FnOnce(Sheet) -> Result<Outcome, Stri
     if app.kind != "app" && app.kind != "font" {
         return Answer::Failed { why: format!("{id} is a {}, not an app or a font", app.kind) };
     }
-    if app.runtime_updates.is_empty() && app.installed.as_deref() == Some(app.latest.as_str()) {
+    if !app.runtime_only && app.installed.as_deref() == Some(app.latest.as_str()) {
         return Answer::Installed;
     }
     let manifest_sha256 = app.manifest_sha256.clone();
@@ -143,9 +143,6 @@ fn decide_local(asker: u32, file: Option<std::os::fd::OwnedFd>, show: impl FnOnc
         Err(why) => return Answer::Failed { why },
     };
     drop(file);
-    if app.runtime_updates.is_empty() && app.installed.as_deref() == Some(app.latest.as_str()) {
-        return Answer::Installed;
-    }
     let manifest_sha256 = app.manifest_sha256.clone();
     match show(Sheet::new(app)) {
         Ok(Outcome::NotNow) => Answer::Declined,
@@ -202,6 +199,40 @@ fn counted(token: [u8; 16]) -> bool {
 /// One sheet on screen at a time, whoever asks.
 static SHEET: Mutex<()> = Mutex::new(());
 
+/// A page transition disarms both pointer and keyboard input. A synchronous
+/// compositor reply fences the submitted frame. Drain events queued through
+/// that reply before allowing a new activation on this page.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PageInput { NeedsDraw, Draining, Ready }
+
+impl PageInput {
+    fn presented(&mut self, draw_and_fence: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+        *self = Self::NeedsDraw;
+        draw_and_fence()?;
+        *self = Self::Draining;
+        Ok(())
+    }
+
+    fn drained(&mut self) {
+        if *self == Self::Draining { *self = Self::Ready; }
+    }
+
+    fn dispatch(&mut self, sheet: &mut Sheet, action: opifex_sheet::sheet::Do, count: impl FnOnce([u8;16]) -> bool) -> opifex_sheet::sheet::Do {
+        use opifex_sheet::sheet::Do;
+        let action = match action {
+            Do::Spend { token } if *self == Self::Ready => sheet.spent(count(token)),
+            Do::Spend { .. } => Do::Nothing,
+            other => other,
+        };
+        if action == Do::NextPage { *self = Self::NeedsDraw; }
+        action
+    }
+
+    fn accept(&self, press: impl FnOnce() -> opifex_sheet::sheet::Do) -> opifex_sheet::sheet::Do {
+        if *self == Self::Ready { press() } else { opifex_sheet::sheet::Do::Nothing }
+    }
+}
+
 /// The sheet in front of the person: opifex-sheetd's own window on frescod.
 fn show(mut s: Sheet) -> Result<Outcome, String> {
     use fresco_client::{Connection, Event};
@@ -220,29 +251,43 @@ fn show(mut s: Sheet) -> Result<Outcome, String> {
     win.set_default_window(id as u16);
     let font = view::Font::open(&mut win);
     let (mut size, mut k) = ((w, h), win.window_scale(id));
+    if font.id == 0 { return Err("install sheet font unavailable".into()); }
     let guard = |win: &mut Connection, size: (f32, f32), k: f32| {
         let g = view::guard(lines, size.0, text);
         let r = [(g.x * k).ceil() as i32, (g.y * k).ceil() as i32, (g.w * k).floor() as i32, (g.h * k).floor() as i32];
-        if let Err(e) = win.window_guard(id, Some(r)) {
-            eprintln!("opifex-sheetd: frescod: guard: {e}");
-        }
+        win.window_guard(id, Some(r))
     };
-    guard(&mut win, size, k);
     let at = |r: view::Rect| (((r.x + 24.0) * k) as i32, ((r.y + r.h / 2.0) * k) as i32);
     let rs = view::rows(lines, size.0, text);
     let (a, b) = (at(rs[0]), at(rs[1]));
     eprintln!("opifex-sheetd: asking about {} {} (install={},{} notnow={},{})", s.adding.as_ref().map(|c| c.url.as_str()).unwrap_or(&s.app.id), s.app.latest, a.0, a.1, b.0, b.1);
     let until = Instant::now() + SHEET_FOR;
     let mut dirty = true;
+    let mut input = PageInput::NeedsDraw;
     let out = 'run: loop {
         if Instant::now() > until {
             eprintln!("opifex-sheetd: the sheet timed out");
             break Outcome::NotNow;
         }
+        if dirty {
+            dirty = false;
+            let result = if input == PageInput::NeedsDraw {
+                input.presented(|| {
+                    win.window_guard(id,None)?;
+                    view::draw(&mut win, font, &s, lines, size.0, size.1, k, text)?;
+                    guard(&mut win,size,k)?;
+                    win.set_read_timeout(Some(Duration::from_secs(2)))?;
+                    win.display_info()?;
+                    win.set_read_timeout(None)
+                })
+            } else { view::draw(&mut win, font, &s, lines, size.0, size.1, k, text) };
+            if let Err(e) = result { return Err(format!("install sheet presentation: {e}")); }
+        }
         loop {
+            if Instant::now() >= until { break 'run Outcome::NotNow; }
             let ev = match win.poll_event() {
                 Ok(Some(ev)) => ev,
-                Ok(None) => break,
+                Ok(None) => { input.drained(); break; }
                 Err(e) => {
                     eprintln!("opifex-sheetd: frescod: {e}");
                     break 'run Outcome::NotNow;
@@ -254,31 +299,23 @@ fn show(mut s: Sheet) -> Result<Outcome, String> {
                     if scale > 0.0 {
                         k = scale;
                     }
-                    guard(&mut win, size, k);
+                    input = PageInput::NeedsDraw;
                     Do::Redraw
                 }
-                Event::Key { hid_usage, pressed: true, repeat: false, activation, .. } => s.key(Key::from_hid(hid_usage), activation),
-                Event::PointerButton { x, y, pressed: true, activation, .. } => match view::hit(lines, size.0, text, x, y) {
-                    Some(i) => s.press(i, activation),
+                Event::Key { window_id, hid_usage, pressed: true, repeat: false, activation, .. } if window_id == id => input.accept(|| s.key(Key::from_hid(hid_usage), activation)),
+                Event::PointerButton { window_id, x, y, pressed: true, activation, .. } if window_id == id => match view::hit(lines, size.0, text, x, y) {
+                    Some(i) => input.accept(|| s.press(i, activation)),
                     None => Do::Nothing,
                 },
+                Event::BudgetRefused { window_id, .. } if window_id == id => return Err("install sheet frame refused".into()),
+                Event::FillsDropped { window_id, dropped } if window_id == id && !dropped.is_empty() => return Err("install sheet frame incomplete".into()),
                 Event::CloseRequested { .. } => Do::Done(Outcome::NotNow),
                 _ => Do::Nothing,
             };
-            let d = match d {
-                Do::Spend { token } => s.spent(counted(token)),
-                d => d,
-            };
-            match d {
+            match input.dispatch(&mut s,d,counted) {
                 Do::Done(o) => break 'run o,
-                Do::Redraw => dirty = true,
+                Do::NextPage | Do::Redraw => dirty = true,
                 _ => {}
-            }
-        }
-        if dirty {
-            dirty = false;
-            if let Err(e) = view::draw(&mut win, font, &s, lines, size.0, size.1, k, text) {
-                eprintln!("opifex-sheetd: draw: {e}");
             }
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -451,6 +488,28 @@ mod tests {
             archive_size: 1, installed: installed.map(Into::into), manifest_sha256: "ab".repeat(32), added: vec![],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn queued_presses_and_failed_frames_cannot_approve_the_next_page() {
+        use opifex_sheet::sheet::Do;
+        let mut s = Sheet::new(Described { runtime_updates: vec!["runtime 1".into(); 7], ..app(None) });
+        let mut input = PageInput::NeedsDraw;
+        let press = |input: &mut PageInput,s: &mut Sheet| {
+            let action = input.accept(|| s.press(0,[1;16]));
+            input.dispatch(s,action,|_| true)
+        };
+        input.presented(|| Ok(())).unwrap();
+        input.drained();
+        assert_eq!(press(&mut input,&mut s),Do::NextPage);
+        assert_eq!(press(&mut input,&mut s),Do::Nothing);
+        assert!(input.presented(|| Err(std::io::Error::other("frame refused"))).is_err());
+        input.drained();
+        assert_eq!(press(&mut input,&mut s),Do::Nothing);
+        input.presented(|| Ok(())).unwrap();
+        assert_eq!(press(&mut input,&mut s),Do::Nothing);
+        input.drained();
+        assert_eq!(press(&mut input,&mut s),Do::Done(Outcome::Install));
     }
 
     // One test: OPIFEX_SOCKET is process-wide.

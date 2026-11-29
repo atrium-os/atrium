@@ -239,6 +239,49 @@ fn shared_runtimes_follow_each_apps_consent_and_revision() {
         Response::Done { .. }
     ));
     assert_eq!(rec(pinned).source, "side-load");
+    let before = rec(pinned);
+    let rebuilt = w.d.join(format!("{pinned}-1"));
+    let mut core = fs::OpenOptions::new()
+        .append(true)
+        .open(rebuilt.join("bin/core"))
+        .unwrap();
+    std::io::Write::write_all(&mut core, b"same version rebuild").unwrap();
+    drop(core);
+    opifex::app::pack(&rebuilt, Some(&w.plat.sk)).unwrap();
+    let file = w.d.join("rebuilt.insula");
+    fs::write(&file, opifex::archive::pack(&rebuilt).unwrap()).unwrap();
+    let preview = w.daemon.handle_with(
+        SHEET,
+        Request::PreviewLocal { for_uid: 1001 },
+        Some(fs::File::open(file).unwrap().into()),
+    );
+    let Response::LocalPreview {
+        token,
+        app: description,
+    } = preview
+    else {
+        panic!("{preview:?}")
+    };
+    assert!(
+        description.local && !description.runtime_only && !description.runtime_updates.is_empty()
+    );
+    assert!(matches!(
+        ask(
+            &w,
+            SHEET,
+            Request::InstallLocalApproved {
+                token,
+                manifest_sha256: description.manifest_sha256,
+                for_uid: 1001
+            }
+        ),
+        Response::Done { .. }
+    ));
+    assert_eq!(rec(pinned).version, before.version);
+    assert_ne!(rec(pinned).manifest_sha256, before.manifest_sha256);
+    assert!(fs::read(app(pinned).join("bin/core"))
+        .unwrap()
+        .ends_with(b"same version rebuild"));
     let archived = rec(AUTO);
     let mount = w.d.join("running");
     if fixtures.is_some() {

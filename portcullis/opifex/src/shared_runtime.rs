@@ -507,6 +507,7 @@ impl RuntimeUpdate {
             catalog: self.rec.source.trim_start_matches("catalog:").to_string(),
             manifest_sha256: self.token()?,
             capabilities: crate::updates::caps(&self.manifest),
+            runtime_only: true,
             runtime_updates: summary(&self.plan),
             archive_size: archive_bytes(&self.plan),
             recovered: self.recovered,

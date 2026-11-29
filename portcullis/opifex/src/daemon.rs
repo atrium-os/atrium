@@ -224,6 +224,7 @@ impl Daemon {
             publisher: if r.publisher.is_empty() { r.signer.clone() } else { r.publisher.clone() },
             catalog: local.name.clone(),
             capabilities, archive_size: r.archive_size.saturating_add(shared_runtime::archive_bytes(&plan)),
+            runtime_only: false,
             runtime_updates: if rec.as_ref().is_some_and(|old| old.version == r.version && shared_runtime::changes(&plan,&old.runtimes).0.is_empty()) {
                 Vec::new()
             } else { shared_runtime::summary(&plan) },
