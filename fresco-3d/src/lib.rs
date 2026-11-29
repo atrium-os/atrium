@@ -12,6 +12,13 @@ pub use render::{HEIGHT, WIDTH};
 
 pub const HELLO: u16 = 1;
 pub const QUIT: u16 = 2;
+pub const NEGOTIATE: u16 = 3;
+pub const COLOUR: u32 = 0x6001;
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ColourParams {
+    pub binding: [u8; 32],
+    pub gain: f32,
+}
 pub const SURFACE: u32 = 0x100a;
 pub const ENVIRONMENT: u32 = 0x100b;
 pub const CAMERA: u32 = 0x100c;
@@ -72,7 +79,7 @@ impl Snapshot {
         let mut triangle_count = 0;
         for n in nodes.values() {
             let (surface, transform) = match n {
-                Node::Mesh(_) => continue,
+                Node::Mesh(_) | Node::Colour(_) => continue,
                 Node::Surface(s) => (s, None),
                 Node::Instance(i) => (&i.surface, Some(&i.world_from_mesh)),
                 Node::Camera(c) => {
@@ -221,6 +228,7 @@ enum Node {
     Mesh(Arc<MeshParams>),
     Surface(PhysicalSurfaceParams),
     Instance(PhysicalInstanceParams),
+    Colour(ColourParams),
     Environment(PhysicalEnvironmentParams),
     Camera(PhysicalCameraParams),
 }
@@ -232,7 +240,7 @@ impl Node {
             _ => 0,
         }
     }
-    fn parse(p: &SceneNodeSetPayload) -> Result<Self, &'static str> {
+    fn parse(p: &SceneNodeSetPayload, binding: Option<&[u8; 32]>) -> Result<Self, &'static str> {
         Ok(match p.op_id {
             ATRIUM_CORE_MESH => {
                 let m = MeshParams::from_wire(&p.params).ok_or("invalid")?;
@@ -240,6 +248,17 @@ impl Node {
                     return Err("invalid");
                 }
                 Self::Mesh(Arc::new(m))
+            }
+            COLOUR => {
+                let key = binding.ok_or("unsupported")?;
+                let c: ColourParams = decode_exact(&p.params)?;
+                if &c.binding != key {
+                    return Err("unavailable");
+                }
+                if !(0.0..=4.0).contains(&c.gain) {
+                    return Err("invalid");
+                }
+                Self::Colour(c)
             }
             INSTANCE => {
                 let i: PhysicalInstanceParams = decode_exact(&p.params)?;
@@ -280,6 +299,7 @@ fn graph_bytes(nodes: &Nodes) -> Result<Vec<u8>, &'static str> {
     for (&id, node) in nodes {
         let (op_id, params) = match node {
             Node::Mesh(m) => (ATRIUM_CORE_MESH, fresco_protocol::encode(m.as_ref())),
+            Node::Colour(c) => (COLOUR, fresco_protocol::encode(c)),
             Node::Instance(i) => (INSTANCE, fresco_protocol::encode(i)),
             Node::Surface(s) => (SURFACE, fresco_protocol::encode(s)),
             Node::Camera(c) => (CAMERA, fresco_protocol::encode(c)),
@@ -310,6 +330,7 @@ pub struct Session {
     edits: BTreeMap<u32, Option<Node>>,
     failed: Option<&'static str>,
     pub version: u64,
+    binding: Option<[u8; 32]>,
 }
 
 impl Session {
@@ -323,6 +344,7 @@ impl Session {
             edits: BTreeMap::new(),
             failed: None,
             version: 0,
+            binding: None,
         })
     }
 
@@ -362,7 +384,7 @@ impl Session {
 
     pub fn set(&mut self, p: &SceneNodeSetPayload) -> Result<(), &'static str> {
         let result = (|| {
-            let new = Node::parse(p)?;
+            let new = Node::parse(p, self.binding.as_ref())?;
             let old = match self.edits.get(&p.node_id) {
                 Some(value) => value.as_ref(),
                 None => self.active.get(&p.node_id),
@@ -385,11 +407,25 @@ impl Session {
         r
     }
 
+    /// Install one operation binding after trusted worker-side negotiation.
+    pub fn bind_colour(&mut self, key: [u8; 32]) {
+        self.binding = Some(key);
+    }
+
     /// Render and publish the candidate first. A failure leaves the old
     /// version live. The publication callback receives a completed CPU image.
     pub fn commit(
         &mut self,
         expected: u64,
+        publish: impl FnOnce(u64, &Snapshot, &[u8], &[[f32; 4]]) -> std::io::Result<()>,
+    ) -> Result<u64, &'static str> {
+        self.commit_with(expected, |_, _, _| Err("unsupported"), publish)
+    }
+
+    pub fn commit_with(
+        &mut self,
+        expected: u64,
+        effect: impl FnOnce(&Snapshot, f32, u64) -> Result<Vec<[f32; 4]>, &'static str>,
         publish: impl FnOnce(u64, &Snapshot, &[u8], &[[f32; 4]]) -> std::io::Result<()>,
     ) -> Result<u64, &'static str> {
         let r = (|| {
@@ -416,8 +452,16 @@ impl Session {
                 return Err("capacity");
             }
             let snapshot = Snapshot::resolve(&candidate)?;
-            let pixels = render::frame(&snapshot)?;
             let version = self.version.checked_add(1).ok_or("invalid")?;
+            let mut effects = candidate.values().filter_map(|node| match node {
+                Node::Colour(c) => Some(c),
+                _ => None,
+            });
+            let pixels = match (effects.next(), effects.next()) {
+                (None, None) => render::frame(&snapshot)?,
+                (Some(c), None) => effect(&snapshot, c.gain, version)?,
+                _ => return Err("invalid"),
+            };
             publish(version, &snapshot, &graph_bytes(&candidate)?, &pixels)
                 .map_err(|_| "output")?;
             self.active = candidate;

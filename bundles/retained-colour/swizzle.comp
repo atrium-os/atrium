@@ -1,0 +1,10 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "scene.glsl"
+layout(local_size_x=8, local_size_y=8) in;
+void main() {
+    uvec2 xy = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(xy, counts.xy))) return;
+    uint index = xy.y * counts.x + xy.x;
+    pixels[index] = pixels[counts.x * counts.y + index].bgra;
+}

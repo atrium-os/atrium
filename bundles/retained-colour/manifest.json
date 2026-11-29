@@ -1,0 +1,9 @@
+{
+  "name": "org.atrium.fresco.colour",
+  "operation": 24577,
+  "schema": 1,
+  "passes": [
+    { "module": "expose", "input": "scene", "output": "intermediate" },
+    { "module": "swizzle", "input": "intermediate", "output": "frame" }
+  ]
+}

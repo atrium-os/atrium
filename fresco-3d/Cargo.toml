@@ -15,7 +15,11 @@ fresco-protocol = { path = "../fresco-protocol" }
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", features = ["use-std"] }
 
+fresco-bundle = { path = "../fresco-bundle", optional = true }
+fresco-vulkan = { path = "../fresco-vulkan", optional = true }
+
 [features]
+vulkan-extension = ["dep:fresco-bundle", "dep:fresco-vulkan"]
 guest-gate = ["dep:toml", "dep:toml_edit", "dep:limen", "dep:portcullis-policy"]
 
 [dependencies.portcullis-policy]

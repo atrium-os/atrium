@@ -284,10 +284,39 @@ impl HeadlessRenderer {
             anyhow::ensure!(families[self.queue_family as usize].queue_flags.contains(vk::QueueFlags::COMPUTE),
                             "the selected Vulkan queue lacks compute support");
             self.physical_trace = Some(crate::physical::TraceKernel::new(
-                &self.device, &props, self.queue_family, self.extent)?);
+                &self.device, &props, self.queue_family, self.extent, None, u64::MAX)?);
         }
-        self.physical_trace.as_mut().context("missing trace pipeline")?
-            .draw(self.queue, triangles, view, samples, max_bounces)
+        let kernel = self.physical_trace.as_mut().context("missing trace pipeline")?;
+        anyhow::ensure!(!kernel.has_effect(), "physical trace has an active extension");
+        kernel.draw(self.queue, triangles, view, samples, max_bounces, 1.0)
+    }
+
+    /// Install the exact two-pass profile in an unused owner-local device.
+    pub fn activate_physical_bundle(&mut self, bundle: &fresco_bundle::physical::PhysicalBundle,
+                                    storage_limit: u64) -> Result<u64> {
+        anyhow::ensure!(self.physical_trace.is_none(), "physical dispatch already configured");
+        // SAFETY: the selected device and queue family belong to this instance.
+        let (props, families) = unsafe {
+            (self.instance.get_physical_device_memory_properties(self.physical_device),
+             self.instance.get_physical_device_queue_family_properties(self.physical_device))
+        };
+        anyhow::ensure!(families[self.queue_family as usize].queue_flags.contains(vk::QueueFlags::COMPUTE),
+                        "compute unsupported");
+        let kernel = crate::physical::TraceKernel::new(&self.device,&props,self.queue_family,self.extent,
+                                                       Some(bundle),storage_limit)?;
+        let charged=kernel.storage_bytes;
+        self.physical_trace=Some(kernel);
+        Ok(charged)
+    }
+
+    /// Integrate a scene, run its two admitted passes and wait for the fence.
+    pub fn trace_with_gain(&mut self, triangles: &[crate::physical::TraceTriangle],
+                           view: &crate::physical::TraceView, gain: f32) -> Result<Vec<[f32;4]>> {
+        anyhow::ensure!((0.0..=4.0).contains(&gain), "gain outside profile");
+        crate::physical::validate(self.extent,triangles,view,64,2)?;
+        let kernel=self.physical_trace.as_mut().context("no admitted bundle")?;
+        anyhow::ensure!(kernel.has_effect(), "no admitted two-pass pipeline");
+        kernel.draw(self.queue,triangles,view,64,2,gain)
     }
 
     /// AOT-compile every op in `bundle_path` and register by op-id.
@@ -1096,14 +1125,26 @@ pub(crate) fn create_buffer(
     usage:     vk::BufferUsageFlags,
     props:     vk::MemoryPropertyFlags,
 ) -> Result<(vk::Buffer, vk::DeviceMemory)> {
+    let (buffer,memory,_) = create_bounded_buffer(device,mem_props,size,usage,props,u64::MAX)?;
+    Ok((buffer,memory))
+}
+
+pub(crate) fn create_bounded_buffer(
+    device: &ash::Device, mem_props: &vk::PhysicalDeviceMemoryProperties, size: vk::DeviceSize,
+    usage: vk::BufferUsageFlags, props: vk::MemoryPropertyFlags, limit: u64,
+) -> Result<(vk::Buffer,vk::DeviceMemory,u64)> {
     let info = vk::BufferCreateInfo::default()
         .size(size).usage(usage)
         .sharing_mode(vk::SharingMode::EXCLUSIVE);
     // SAFETY: the buffer and any allocated memory remain owned here until
     // binding succeeds. On failure they have never been submitted to a queue.
-    let (buf, memory) = unsafe {
+    let allocated = unsafe {
         let buf = device.create_buffer(&info, None)?;
         let req = device.get_buffer_memory_requirements(buf);
+        if req.size > limit {
+            device.destroy_buffer(buf,None);
+            anyhow::bail!("physical storage allocation exceeds owner grant");
+        }
         let allocation = find_memory_type(mem_props, req.memory_type_bits, props).and_then(|kind| {
             let alloc = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(kind);
             Ok(device.allocate_memory(&alloc, None)?)
@@ -1117,9 +1158,9 @@ pub(crate) fn create_buffer(
             device.free_memory(memory, None);
             return Err(e.into());
         }
-        (buf, memory)
+        (buf, memory, req.size)
     };
-    Ok((buf, memory))
+    Ok(allocated)
 }
 
 fn find_memory_type(

@@ -16,7 +16,12 @@ use viewport::Viewport;
 fn err(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
 }
+#[path = "renderer/extension.rs"]
+mod extension;
+use extension::Extensions;
+
 struct Config {
+    extensions: Extensions,
     path: PathBuf,
     token: [u8; 16],
     generation: u64,
@@ -35,6 +40,7 @@ fn configuration(path: PathBuf, token: &str, generation: &str, limit: &str) -> i
     }
     let limit = limit.parse().map_err(|_| err("bad grant"))?;
     Ok(Config {
+        extensions: Extensions::default(),
         path,
         token,
         generation,
@@ -186,24 +192,30 @@ fn commit_and_ack(
     expected: u64,
     evidence: &mut Evidence,
     replies: &mut impl Write,
+    extensions: &mut Extensions,
 ) -> io::Result<Result<(), &'static str>> {
     let mut display_rgba = None;
-    let result = scene.commit(expected, |v, s, graph, px| {
-        if evidence.viewport.is_some() {
-            display_rgba = Some(viewport::encode(px)?);
-        }
-        let mut created = Vec::new();
-        if let Err(e) = evidence.frame(v, s, graph, px, &mut created) {
-            for path in created {
-                fs::remove_file(path)?;
+    let result = scene.commit_with(
+        expected,
+        |s, gain, v| extensions.render(s, gain, v),
+        |v, s, graph, px| {
+            if evidence.viewport.is_some() {
+                display_rgba = Some(viewport::encode(px)?);
             }
-            return Err(e);
-        }
-        Ok(())
-    });
+            let mut created = Vec::new();
+            if let Err(e) = evidence.frame(v, s, graph, px, &mut created) {
+                for path in created {
+                    fs::remove_file(path)?;
+                }
+                return Err(e);
+            }
+            Ok(())
+        },
+    );
     let version = match result {
         Ok(v) => v,
         Err("output") => return Err(err("frame publication failed")),
+        Err("device") => return Err(err("physical device submission failed")),
         Err(reason) => return Ok(Err(reason)),
     };
     if let (Some(display), Some(rgba)) = (&mut evidence.viewport, display_rgba) {
@@ -242,7 +254,12 @@ impl Read for DisplayRead<'_> {
     }
 }
 
-fn serve(app: File, replies: impl Write, config: Config, mut evidence: Evidence) -> io::Result<()> {
+fn serve(
+    app: File,
+    replies: impl Write,
+    mut config: Config,
+    mut evidence: Evidence,
+) -> io::Result<()> {
     let display_socket = if evidence.viewport.is_some() {
         Some(UnixStream::from(app.as_fd().try_clone_to_owned()?))
     } else {
@@ -305,6 +322,10 @@ fn serve(app: File, replies: impl Write, config: Config, mut evidence: Evidence)
             Err("unsupported")
         } else {
             match h.op {
+                fresco_3d::NEGOTIATE => config.extensions.negotiate(&config, p).map(|binding| {
+                    scene.bind_colour(binding);
+                    binding.to_vec()
+                }),
                 control::OP_SCENE_NODE_SET => {
                     match set {
                         Some(s) => {
@@ -342,7 +363,13 @@ fn serve(app: File, replies: impl Write, config: Config, mut evidence: Evidence)
                                 .and_then(|b| b.try_into().ok())
                                 .ok_or(err("bad commit"))?,
                         );
-                        match commit_and_ack(&mut scene, expected, &mut evidence, &mut replies)? {
+                        match commit_and_ack(
+                            &mut scene,
+                            expected,
+                            &mut evidence,
+                            &mut replies,
+                            &mut config.extensions,
+                        )? {
                             Ok(()) => continue,
                             Err(e) => Err(e),
                         }
@@ -436,7 +463,13 @@ fn main() -> io::Result<()> {
         for pair in &mut pairs {
             if !matches!(
                 pair[0].as_str(),
-                "--output-dir" | "--token" | "--generation" | "--scene-limit"
+                "--output-dir"
+                    | "--token"
+                    | "--generation"
+                    | "--scene-limit"
+                    | "--bundle"
+                    | "--digest"
+                    | "--storage-limit"
             ) || opts.insert(pair[0].as_str(), pair[1].as_str()).is_some()
             {
                 return Err(err("invalid argument"));
@@ -452,6 +485,41 @@ fn main() -> io::Result<()> {
             opt("--generation")?,
             opts.get("--scene-limit").copied().unwrap_or("65536"),
         )?;
+        let config = if ["--bundle", "--digest", "--storage-limit"]
+            .iter()
+            .any(|key| opts.contains_key(key))
+        {
+            #[cfg(not(feature = "vulkan-extension"))]
+            return Err(err("worker lacks Vulkan extension support"));
+            #[cfg(feature = "vulkan-extension")]
+            {
+                let mut config = config;
+                let digest = opt("--digest")?;
+                if digest.len() != 64 || !digest.is_ascii() {
+                    return Err(err("invalid artifact digest"));
+                }
+                let mut expected = [0; 32];
+                for (b, pair) in expected.iter_mut().zip(digest.as_bytes().chunks_exact(2)) {
+                    *b = u8::from_str_radix(
+                        std::str::from_utf8(pair).map_err(|_| err("digest"))?,
+                        16,
+                    )
+                    .map_err(|_| err("digest"))?;
+                }
+                let storage_limit = opt("--storage-limit")?
+                    .parse()
+                    .map_err(|_| err("invalid storage grant"))?;
+                config.extensions.install(
+                    File::open(opt("--bundle")?)?,
+                    expected,
+                    storage_limit,
+                    &config.path,
+                )?;
+                config
+            }
+        } else {
+            config
+        };
         let evidence = Evidence::open(config.path.clone())?;
         serve(
             File::from(io::stdin().as_fd().try_clone_to_owned()?),
@@ -560,7 +628,14 @@ mod tests {
                 io::Cursor::new(socket.as_mut_slice()),
                 io::Cursor::new(stored.as_mut_slice()),
             );
-            assert!(commit_and_ack(&mut scene, 0, &mut evidence, &mut writer).is_err());
+            assert!(commit_and_ack(
+                &mut scene,
+                0,
+                &mut evidence,
+                &mut writer,
+                &mut Extensions::default()
+            )
+            .is_err());
             let transferred = writer.transferred as usize;
             let captured = writer.raw.position() as usize;
             assert_eq!(&socket[..transferred], &ack[..socket_budget]);
@@ -609,6 +684,7 @@ mod tests {
         use std::time::Duration;
         let dir = TestDir::new();
         let config = Config {
+            extensions: Extensions::default(),
             path: dir.0.clone(),
             token: [1; 16],
             generation: 1,

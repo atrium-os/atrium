@@ -89,8 +89,8 @@ pub(crate) struct TraceKernel {
     set_layout: vk::DescriptorSetLayout,
     pool: vk::DescriptorPool,
     layout: vk::PipelineLayout,
-    shader: vk::ShaderModule,
-    pipeline: vk::Pipeline,
+    pipelines: Vec<vk::Pipeline>,
+    pub(crate) storage_bytes: u64,
     commands: vk::CommandPool,
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
@@ -105,14 +105,19 @@ impl TraceKernel {
         props: &vk::PhysicalDeviceMemoryProperties,
         family: u32,
         size: vk::Extent2D,
+        bundle: Option<&fresco_bundle::physical::PhysicalBundle>,
+        storage_limit: u64,
     ) -> Result<Self> {
-        let bytes = PIXEL_OFFSET as u64 + u64::from(size.width) * u64::from(size.height) * 16;
-        let (buffer, memory) = super::headless::create_buffer(
+        let planes = if bundle.is_some() { 2 } else { 1 };
+        let bytes =
+            PIXEL_OFFSET as u64 + u64::from(size.width) * u64::from(size.height) * 16 * planes;
+        let (buffer, memory, storage_bytes) = super::headless::create_bounded_buffer(
             device,
             props,
             bytes,
             vk::BufferUsageFlags::STORAGE_BUFFER,
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            storage_limit,
         )?;
         let mut k = Self {
             device: device.clone(),
@@ -123,8 +128,8 @@ impl TraceKernel {
             set_layout: vk::DescriptorSetLayout::null(),
             pool: vk::DescriptorPool::null(),
             layout: vk::PipelineLayout::null(),
-            shader: vk::ShaderModule::null(),
-            pipeline: vk::Pipeline::null(),
+            pipelines: Vec::new(),
+            storage_bytes,
             commands: vk::CommandPool::null(),
             cmd: vk::CommandBuffer::null(),
             fence: vk::Fence::null(),
@@ -177,23 +182,34 @@ impl TraceKernel {
                 &vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts),
                 None,
             )?;
-            k.shader = device
-                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?;
-            let stage = vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::COMPUTE)
-                .module(k.shader)
-                .name(c"main");
-            let info = vk::ComputePipelineCreateInfo::default()
-                .stage(stage)
-                .layout(k.layout);
-            k.pipeline = device
-                .create_compute_pipelines(vk::PipelineCache::null(), &[info], None)
-                .map_err(|(partial, e)| {
-                    for p in partial {
-                        device.destroy_pipeline(p, None);
+            let extra = bundle
+                .into_iter()
+                .flat_map(|b| b.stages().iter().map(Vec::as_slice));
+            for words in std::iter::once(code.as_slice()).chain(extra) {
+                let shader = device.create_shader_module(
+                    &vk::ShaderModuleCreateInfo::default().code(words),
+                    None,
+                )?;
+                let stage = vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::COMPUTE)
+                    .module(shader)
+                    .name(c"main");
+                let info = vk::ComputePipelineCreateInfo::default()
+                    .stage(stage)
+                    .layout(k.layout);
+                let result =
+                    device.create_compute_pipelines(vk::PipelineCache::null(), &[info], None);
+                device.destroy_shader_module(shader, None);
+                match result {
+                    Ok(pipelines) => k.pipelines.extend(pipelines),
+                    Err((partial, e)) => {
+                        for p in partial {
+                            device.destroy_pipeline(p, None);
+                        }
+                        return Err(e.into());
                     }
-                    e
-                })?[0];
+                }
+            }
             k.commands = device.create_command_pool(
                 &vk::CommandPoolCreateInfo::default().queue_family_index(family),
                 None,
@@ -206,7 +222,6 @@ impl TraceKernel {
             )?[0];
             k.fence = device.create_fence(&vk::FenceCreateInfo::default(), None)?;
             device.begin_command_buffer(k.cmd, &vk::CommandBufferBeginInfo::default())?;
-            device.cmd_bind_pipeline(k.cmd, vk::PipelineBindPoint::COMPUTE, k.pipeline);
             device.cmd_bind_descriptor_sets(
                 k.cmd,
                 vk::PipelineBindPoint::COMPUTE,
@@ -215,7 +230,28 @@ impl TraceKernel {
                 &[set],
                 &[],
             );
-            device.cmd_dispatch(k.cmd, size.width.div_ceil(8), size.height.div_ceil(8), 1);
+            for (i, &pipeline) in k.pipelines.iter().enumerate() {
+                if i != 0 {
+                    let barrier = vk::MemoryBarrier::default()
+                        .src_access_mask(
+                            vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::SHADER_READ,
+                        )
+                        .dst_access_mask(
+                            vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+                        );
+                    device.cmd_pipeline_barrier(
+                        k.cmd,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[barrier],
+                        &[],
+                        &[],
+                    );
+                }
+                device.cmd_bind_pipeline(k.cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+                device.cmd_dispatch(k.cmd, size.width.div_ceil(8), size.height.div_ceil(8), 1);
+            }
             let barrier = vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                 .dst_access_mask(vk::AccessFlags::HOST_READ);
@@ -231,6 +267,10 @@ impl TraceKernel {
             device.end_command_buffer(k.cmd)?;
         }
         Ok(k)
+    }
+
+    pub(crate) fn has_effect(&self) -> bool {
+        self.pipelines.len() == 3
     }
 
     fn wait(&mut self) -> Result<()> {
@@ -254,6 +294,7 @@ impl TraceKernel {
         view: &TraceView,
         samples: u32,
         max_bounces: u32,
+        gain: f32,
     ) -> Result<Vec<[f32; 4]>> {
         self.wait()?;
         let row = |v: [f32; 3], w: f32| [v[0], v[1], v[2], w].map(f32::to_bits);
@@ -268,7 +309,7 @@ impl TraceKernel {
             row(view.lower_left, 0.0),
             row(view.horizontal, 0.0),
             row(view.vertical, 0.0),
-            row(view.environment, 0.0),
+            row(view.environment, gain),
         ];
         // SAFETY: coherent memory is idle and large enough for the validated
         // input. Vulkan submission makes preceding host writes visible.
@@ -329,8 +370,9 @@ impl Drop for TraceKernel {
             let d = &self.device;
             d.destroy_fence(self.fence, None);
             d.destroy_command_pool(self.commands, None);
-            d.destroy_pipeline(self.pipeline, None);
-            d.destroy_shader_module(self.shader, None);
+            for pipeline in self.pipelines.drain(..) {
+                d.destroy_pipeline(pipeline, None);
+            }
             d.destroy_pipeline_layout(self.layout, None);
             d.destroy_descriptor_pool(self.pool, None);
             d.destroy_descriptor_set_layout(self.set_layout, None);

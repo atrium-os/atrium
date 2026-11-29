@@ -9,6 +9,8 @@
 //! This crate is pure data — it has no Vulkan dependency. Pipeline
 //! creation lives in fresco-vulkan, which queries the bundle by op-id.
 
+pub mod physical;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
