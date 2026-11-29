@@ -51,13 +51,7 @@ fn declarations() -> Result<Vec<Table>> {
     Ok(rows)
 }
 
-fn migrate(service: &str, policy: &str) -> Result<(String, String)> {
-    let mut doc = service.parse::<DocumentMut>()?;
-    if doc.get("name").and_then(|v| v.as_str()) != Some("atrium-frescod")
-        || doc.get("path").and_then(|v| v.as_str()) != Some("/var/lib/atrium/jails/frescod")
-    {
-        return Err("unexpected service identity".into());
-    }
+fn remove_public_db(doc: &mut DocumentMut) -> Result<()> {
     let mounts = doc
         .get_mut("mounts")
         .and_then(|v| v.as_array_of_tables_mut())
@@ -86,6 +80,33 @@ fn migrate(service: &str, policy: &str) -> Result<(String, String)> {
         return Err("duplicate public account database mount".into());
     }
     mounts.retain(|m| key(m, "source") != Some("/etc/pwd.db"));
+    Ok(())
+}
+
+fn migrate_limen(source: &str) -> Result<String> {
+    let mut doc = source.parse::<DocumentMut>()?;
+    if doc.get("name").and_then(|v| v.as_str()) != Some("atrium-limend")
+        || doc.get("path").and_then(|v| v.as_str()) != Some("/var/lib/atrium/jails/limend")
+        || doc
+            .get("exec")
+            .and_then(|v| v.get("path"))
+            .and_then(|v| v.as_str())
+            != Some("/usr/local/bin/atrium-limend")
+    {
+        return Err("unexpected Limen service identity".into());
+    }
+    remove_public_db(&mut doc)?;
+    Ok(doc.to_string())
+}
+
+fn migrate(service: &str, policy: &str) -> Result<(String, String)> {
+    let mut doc = service.parse::<DocumentMut>()?;
+    if doc.get("name").and_then(|v| v.as_str()) != Some("atrium-frescod")
+        || doc.get("path").and_then(|v| v.as_str()) != Some("/var/lib/atrium/jails/frescod")
+    {
+        return Err("unexpected service identity".into());
+    }
+    remove_public_db(&mut doc)?;
     let env = doc
         .get_mut("exec")
         .and_then(|v| v.get_mut("env"))
@@ -249,6 +270,9 @@ fn consume_as(account: &str, expected_uid: u32, expected_gid: u32) -> Result<()>
 
 pub(super) fn run(args: &[String]) -> Result<()> {
     match args {
+        [cmd, source, dest] if cmd == "migrate-limen" => {
+            fs::write(dest, migrate_limen(&fs::read_to_string(source)?)?)?;
+        }
         [cmd, service, policy, new_service, new_policy] if cmd == "migrate" => {
             let (s, p) = migrate(&fs::read_to_string(service)?, &fs::read_to_string(policy)?)?;
             fs::write(new_service, s)?;
@@ -333,6 +357,17 @@ value = "800x600"
         assert!(policy.contains("\n    \"/atrium/sockets/fresco\",\n"));
         assert!(migrate(&old.replace("65057", "0,65057"), &policy).is_err());
         assert_eq!(migrate(&service, &policy).unwrap(), (service, policy));
+    }
+
+    #[test]
+    fn limen_migration_only_removes_the_exact_public_mount() {
+        let base = "name='atrium-limend'\npath='/var/lib/atrium/jails/limend'\n[exec]\npath='/usr/local/bin/atrium-limend'\n[[mounts]]\nsource='/etc/atrium'\ndest='etc/atrium'\nkind='ro_nullfs'\n";
+        let legacy = format!(
+            "{base}[[mounts]]\nsource='/etc/pwd.db'\ndest='etc/pwd.db'\nkind='ro_nullfs'\n"
+        );
+        assert_eq!(migrate_limen(&legacy).unwrap(), base);
+        assert_eq!(migrate_limen(base).unwrap(), base);
+        assert!(migrate_limen(&legacy.replace("'/etc/pwd.db'", "'/etc/master.passwd'")).is_err());
     }
 
     #[test]

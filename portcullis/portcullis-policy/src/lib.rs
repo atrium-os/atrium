@@ -1011,12 +1011,18 @@ impl Policy {
     /// other, or anyone who can write there could grant any app anything.
     /// Missing file → empty policy (the normal case).
     pub fn load_system(path: &Path) -> io::Result<Self> {
+        match Self::load_system_required(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            result => result,
+        }
+    }
+
+    /// Read the validated policy file itself. Callers that can confer an
+    /// identity from an absent stanza need to distinguish a missing file.
+    pub fn load_system_required(path: &Path) -> io::Result<Self> {
+        use std::io::Read;
         use std::os::unix::fs::MetadataExt;
-        let meta = match fs::metadata(path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(e) => return Err(e),
-        };
+        let meta = fs::metadata(path)?;
         let check = |p: &Path, m: &fs::Metadata| -> io::Result<()> {
             if m.uid() != 0 || m.mode() & 0o022 != 0 {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!(
@@ -1035,7 +1041,14 @@ impl Policy {
             check(d, &fs::metadata(d)?)?;
             dir = d.parent();
         }
-        Self::load(path)
+        let mut file = fs::File::open(path)?;
+        let opened = file.metadata()?;
+        if (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
+            return Err(io::Error::other("system policy changed during authorization"));
+        }
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
+        toml::from_str(&text).map_err(io::Error::other)
     }
 
     /// Persist the system policy: root-owned, 0644, atomically.
@@ -1553,6 +1566,8 @@ run_as = "_navpage"
         assert!(Policy::load_system(&f).is_err());
         // Control: a missing file is an empty policy, not an error.
         assert!(Policy::load_system(&dir.join("absent.toml")).unwrap().grants.is_empty());
+        assert_eq!(Policy::load_system_required(&dir.join("absent.toml")).unwrap_err().kind(),
+                   io::ErrorKind::NotFound);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

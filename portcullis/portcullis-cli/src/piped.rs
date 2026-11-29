@@ -142,6 +142,7 @@ pub fn cmd_exec(args: &[String]) -> ExitCode {
         // is whatever the caller's shell left behind — `su -m` keeps root's,
         // so it silently named root (and a sudo'd shell could name anyone).
         // An explicit --user, checked against passwd in portcullis_oneshot.
+        expected_uid: None,
         user_name: match run_as {
             Some(u) => u,
             None => {

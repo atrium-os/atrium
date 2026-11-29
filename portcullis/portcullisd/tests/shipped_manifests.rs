@@ -116,8 +116,13 @@ fn limend_manifest_passes_the_shipped_policy() {
     let out = load_dir(&repo().join("limen/etc/services.d")).expect("read limen/etc/services.d");
     assert!(out.errors.is_empty(), "unparseable: {:?}", out.errors);
     let m = out.manifests.iter().find(|m| m.name == "atrium-limend").expect("atrium-limend manifest");
-    if let Err(e) = validate_create(&m.to_create_request().unwrap(), &p) {
+    let req = m.to_create_request().unwrap();
+    if let Err(e) = validate_create(&req, &p) {
         panic!("atrium-limend: jaild would refuse it: {e:?}");
+    }
+    for file in ["/etc/passwd", "/etc/master.passwd", "/etc/pwd.db", "/etc/spwd.db"] {
+        assert!(!req.mounts.iter().any(|mount| Path::new(file).starts_with(&mount.source)),
+            "limend would receive host account file {file}");
     }
     assert_eq!(m.exec.as_ref().map(|e| e.uid), Some(65022));
     assert!(m.sockets.iter().any(|s| s.path == "/atrium/sockets/limen/limend.sock"),

@@ -441,6 +441,8 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
         eprintln!("portcullisd: uid={uid} is app {app}; launches inherit owner={reg_owner}");
     }
     let owner = launch_owner(&user, registry.resolve(uid).map(|(o, _)| o));
+    let caller_app = registry.resolve(uid).map(|(_, app)| app);
+    let limen_peer = portcullisd::provider::is_limen_peer(&user, caller_app);
 
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream;
@@ -517,7 +519,7 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
          * Settings sees only its pixels. */
         if let Request::ExecSettingsPane { app_id, instance, serves, persona } = &req {
             let refuse = |why: String| Response::LaunchFailed { stage: "policy".into(), message: why };
-            if owner != LIMEN_USER {
+            if !limen_peer {
                 eprintln!("portcullisd: settings pane of {app_id} DENIED to uid {uid}: only limend asks");
                 write_response(&mut writer, &refuse("only limend starts a settings pane".into()))?;
                 continue;
@@ -549,13 +551,17 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
                     continue;
                 }
             };
+            if let Err(e) = portcullisd::provider::receipt_uid(&run_as, Some(pane_uid), Some(uid)) {
+                write_response(&mut writer, &Response::LaunchFailed { stage: "pane".into(), message: e })?;
+                continue;
+            }
             eprintln!("portcullisd: {app_id}'s settings pane for {person} in {persona} runs as {run_as}");
             let rule = portcullis_policy::WorkerRule {
-                callers: vec![LIMEN_USER.to_string()], caller_apps: Vec::new(), run_as,
-                per_instance: false, concurrent: Some(PROVIDERS_PER_APP),
+                callers: vec![portcullisd::provider::LIMEN.to_string()], caller_apps: Vec::new(), run_as,
+                per_instance: false, concurrent: Some(portcullisd::provider::PER_APP),
             };
             handle_exec_instance(app_id.clone(), instance.clone(), 16, (Some(PANE_MEMORY_MB), None, true), Some(rule), Vec::new(),
-                                 &owner, &shared, &LIMITER, &mut writer, &reader, None, Some(pane_uid), None, None, false,
+                                 &owner, &user, &shared, &LIMITER, &mut writer, &reader, None, Some(pane_uid), None, None, false,
                                  Some(data), None)?;
             continue;
         }
@@ -576,21 +582,20 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
                 continue;
             }
             let limits = (memory_mb, cpu_pct, require_memory_limit);
-            let mut rule = Policy::load_system(std::path::Path::new(SYSTEM_PATH)).ok()
-                .and_then(|p| p.worker_rule_for(&app_id, &owner, registry.resolve(uid).map(|(_, a)| a)).cloned());
-            /* ★ A Limen provider from its manifest (app-composition.md §5.1,
-             * dev-tools-plan.md M6): an installed app whose `[roles]
-             * implements` names a role, started by limend for a parent it
-             * serves, runs per instance (a uid of that parent's person and
-             * persona), as a system `[workers."id"] callers = ["_limen"],
-             * per_instance = true` rule would have it. Only for limend. */
-            if rule.is_none() && owner == LIMEN_USER && serves.is_some()
-                && launch::installed_manifest(&app_id).and_then(|m| m.roles).is_some_and(|r| !r.implements.is_empty()) {
-                rule = Some(portcullis_policy::WorkerRule {
-                    callers: vec![LIMEN_USER.to_string()], caller_apps: Vec::new(), run_as: String::new(),
-                    per_instance: true, concurrent: Some(PROVIDERS_PER_APP),
-                });
-            }
+            let path = std::path::Path::new(SYSTEM_PATH);
+            let policy = if limen_peer { Policy::load_system_required(path) } else { Policy::load_system(path) };
+            let rule_result = portcullisd::provider::worker_rule(
+                policy, &app_id, &user,
+                caller_app, serves,
+                || launch::installed_manifest(&app_id).and_then(|m| m.roles).is_some_and(|r| !r.implements.is_empty()),
+            );
+            let mut rule = match rule_result {
+                Ok(r) => r,
+                Err(e) => {
+                    write_response(&mut writer, &Response::LaunchFailed { stage: "policy".into(), message: e })?;
+                    continue;
+                }
+            };
             /* ★ An app with no system rule starts only its own id, or an id
              * under it (the Navigator's `org.atrium.navigator.converter`),
              * and only as itself: not another app's bundle as its own uid,
@@ -621,7 +626,7 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
              * person's `share` switch from the instance's persona to that
              * one is on (Settings, Between personas, turned on only after
              * Sigillum confirmed it's them). Anyone else: refused. */
-            if into.is_some() && !(owner == LIMEN_USER && serves.is_some() && rule.as_ref().is_some_and(|r| r.per_instance)) {
+            if into.is_some() && !(limen_peer && serves.is_some() && rule.as_ref().is_some_and(|r| r.per_instance)) {
                 eprintln!("portcullisd: ExecInstance of {app_id} in persona {into:?} DENIED to uid {uid}: only limend, for a provider");
                 write_response(&mut writer, &Response::LaunchFailed { stage: "policy".into(),
                     message: "only limend starts a provider in another persona".into() })?;
@@ -631,7 +636,7 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
              * only limend asks, for a provider it starts for an instance,
              * and below only for a workspace that instance's app picked and
              * a plugin whose manifest asks for it. */
-            if workspace.is_some() && !(owner == LIMEN_USER && serves.is_some() && rule.as_ref().is_some_and(|r| r.per_instance)) {
+            if workspace.is_some() && !(limen_peer && serves.is_some() && rule.as_ref().is_some_and(|r| r.per_instance)) {
                 eprintln!("portcullisd: ExecInstance of {app_id} with workspace {workspace:?} DENIED to uid {uid}: only limend, for a plugin");
                 write_response(&mut writer, &Response::LaunchFailed { stage: "policy".into(),
                     message: "only limend starts a plugin that reads a workspace".into() })?;
@@ -643,7 +648,7 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
             let mut domain = caller_domain(uid);
             if let Some(r) = rule.as_mut().filter(|r| r.per_instance) {
                 let served = match serves {
-                    Some(s) if r.callers.iter().any(|c| c == &owner) => s,
+                    Some(s) if r.callers.iter().any(|c| c == &user) => s,
                     _ => uid,
                 };
                 let reg = load_registry();
@@ -703,10 +708,17 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
                 }
             }
             // Asked (limend), the answer says whom the worker runs as.
-            let as_uid = if serves.is_some() {
-                as_uid.or_else(|| rule.as_ref().and_then(|r| uid_of_user(&r.run_as))).or(Some(uid))
-            } else { None };
-            handle_exec_instance(app_id, instance, tmpfs_mb, limits, rule, Vec::new(), &owner, &shared,
+            let account = portcullisd::provider::execution_account(rule.as_ref(), &user);
+            let as_uid = match portcullisd::provider::instance_receipt(
+                account, as_uid, limen_peer.then_some(uid), serves,
+            ) {
+                Ok(receipt) => receipt,
+                Err(e) => {
+                    write_response(&mut writer, &Response::LaunchFailed { stage: "worker".into(), message: e })?;
+                    continue;
+                }
+            };
+            handle_exec_instance(app_id, instance, tmpfs_mb, limits, rule, Vec::new(), &owner, &user, &shared,
                                  &LIMITER, &mut writer, &reader, None, as_uid, None, domain, false, None, work)?;
             continue;
         }
@@ -760,7 +772,7 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
                 concurrent: Some(WORKER_CALLS_PER_APP),
             };
             handle_exec_instance(app, Some(instance), 32, (None, None, false), Some(rule), Vec::new(),
-                                 &person, &shared, &LIMITER, &mut writer, &reader, None, None, Some(worker.clone()),
+                                 &person, &user, &shared, &LIMITER, &mut writer, &reader, None, None, Some(worker.clone()),
                                  Some((person.clone(), persona.clone())), false, None, None)?;
             continue;
         }
@@ -827,7 +839,7 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
             let instance = fetcher_instance(uid);
             eprintln!("portcullisd: system worker {bundle} {instance} for {app} ({person}) runs as {}", rule.run_as);
             handle_exec_instance(bundle.to_string(), Some(instance), 16, (None, None, true), Some(rule), Vec::new(),
-                                 &owner, &shared, &LIMITER, &mut writer, &reader, None, None, None, None, false, None, None)?;
+                                 &owner, &user, &shared, &LIMITER, &mut writer, &reader, None, None, None, None, false, None, None)?;
             continue;
         }
         /* ★ OpenFetcher (docs/spec/nuntius.md §2): a Nuntius of the caller's
@@ -871,7 +883,7 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
             eprintln!("portcullisd: fetcher {instance} for {app} (uid {uid})");
             // A fetcher needs no scratch space beyond its own small tmpfs.
             handle_exec_instance(portcullis_ipc::NUNTIUS_APP.to_string(), Some(instance), 16, (None, None, true), Some(rule), extra_env,
-                                 &owner, &shared, &LIMITER, &mut writer, &reader, None, None, None, caller_domain(uid), true, None, None)?;
+                                 &owner, &user, &shared, &LIMITER, &mut writer, &reader, None, None, None, caller_domain(uid), true, None, None)?;
             continue;
         }
         /* ★ OpenPortalFetcher (atrium-net.md §8.1): a captive portal's
@@ -928,7 +940,7 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
             portcullisd::portal::watch(true);
             // The sign-in page is the network's own: never in a tunnel.
             let r = handle_exec_instance(portcullis_ipc::NUNTIUS_APP.to_string(), Some(instance), 16, (None, None, true), Some(rule), extra_env,
-                                         &owner, &shared, &LIMITER, &mut writer, &reader, None, None, None, None, false, None, None);
+                                         &owner, &user, &shared, &LIMITER, &mut writer, &reader, None, None, None, None, false, None, None);
             portcullisd::portal::watch(false);
             r?;
             continue;
@@ -978,7 +990,7 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
             let instance = fetcher_instance(uid);
             eprintln!("portcullisd: CDM {instance} ({key_system}) for {app} (uid {uid})");
             handle_exec_instance(portcullis_ipc::HOSPES_CDM_APP.to_string(), Some(instance), 16, (None, None, true), Some(rule), Vec::new(),
-                                 &owner, &shared, &LIMITER, &mut writer, &reader, Some(&prepare), None, None, caller_domain(uid), false, None, None)?;
+                                 &owner, &user, &shared, &LIMITER, &mut writer, &reader, Some(&prepare), None, None, caller_domain(uid), false, None, None)?;
             continue;
         }
         /* ★ Opening files (opening-files.md §6.2): gated on the PEER UID, as
@@ -1352,6 +1364,7 @@ fn handle_exec_instance(
     rule:     Option<portcullis_policy::WorkerRule>,
     mut extra_env: Vec<(String, String)>,
     user:     &str,
+    peer_user: &str,
     shared:   &Mutex<Tenants>,
     limiter:  &Arc<Mutex<portcullisd::ratelimit::Limiter>>,
     writer:   &mut UnixStream,
@@ -1548,7 +1561,8 @@ fn handle_exec_instance(
         require_memory_limit: limits.2,
         // The worker's account; portcullis_oneshot resolves its uid and
         // home from passwd (Spec::user_name).
-        user_name: rule.as_ref().map(|r| r.run_as.clone()).unwrap_or_else(|| user.to_string()),
+        user_name: portcullisd::provider::execution_account(rule.as_ref(), peer_user).to_string(),
+        expected_uid: as_uid,
         extra_env,
         worker,
         pane,
@@ -1608,13 +1622,8 @@ fn handle_exec_instance(
     r
 }
 
-/// limend's user: the only caller a manifest's `[roles]` provider is
-/// started for without a system rule.
-const LIMEN_USER: &str = "_limen";
 /// A settings pane's memory: a list and its buttons (curia.md §15).
 const PANE_MEMORY_MB: u64 = 256;
-/// How many embeds of one manifest provider may run at once.
-const PROVIDERS_PER_APP: usize = 32;
 
 /// How many calls of one app's workers may run at once.
 const WORKER_CALLS_PER_APP: usize = 16;
@@ -2719,15 +2728,6 @@ fn handle_link(user: &str, req: Request, shared: &Mutex<Tenants>) -> Response {
         }
         _ => unreachable!("routed by serve()"),
     }
-}
-
-/// A user's uid, by name.
-fn uid_of_user(name: &str) -> Option<u32> {
-    let c = std::ffi::CString::new(name).ok()?;
-    // SAFETY: getpwnam with a valid C string; the field is read at once.
-    // (Rare here: only an `ExecInstance` that asked whom its worker runs as.)
-    let pw = unsafe { libc::getpwnam(c.as_ptr()) };
-    (!pw.is_null()).then(|| unsafe { (*pw).pw_uid })
 }
 
 /// Start `app` for `owner` on a thread, unless it is starting already.

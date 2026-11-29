@@ -83,6 +83,9 @@ pub struct Spec {
     /// the host's passwd, never supplied by the caller. ★ Must not be root:
     /// a one-shot worker never runs as uid 0 inside its jail (refused).
     pub user_name: String,
+    /// UID Portcullis named in its pre-descriptor handshake. The record
+    /// used to construct jaild's request must still match this credential.
+    pub expected_uid: Option<u32>,
     /// ★ Environment the CALLER of this lane adds for the worker, on top of
     /// the clean environment — set only by portcullisd from what it read
     /// itself (the fetcher's site list, nuntius.md §4), never from a
@@ -114,6 +117,19 @@ pub struct Spec {
     /// Work app's helper leaves by Work's tunnel too. Set only by
     /// portcullisd, from the caller's persona.
     pub fib: Option<u32>,
+}
+
+/// Verify the resolved execution account before accepting or using its UID.
+pub fn check_run_uid(account: &str, uid: u32, expected: Option<u32>) -> Result<(), String> {
+    if uid == 0 || uid == u32::MAX {
+        return Err(format!("one-shot account {account} cannot run as UID {uid}"));
+    }
+    if let Some(expected) = expected {
+        if expected != uid {
+            return Err(format!("one-shot account {account} now has UID {uid}, expected {expected}"));
+        }
+    }
+    Ok(())
 }
 
 /// Whether the kernel can enforce an rctl rule at all.
@@ -393,10 +409,8 @@ fn run_inner(spec: &Spec, stdio: Option<[std::os::fd::OwnedFd; 3]>, extra: Vec<s
     let Some(pw) = passwd_entry(&spec.user_name) else {
         return OneShot::Failed(format!("no passwd entry for {:?}", spec.user_name));
     };
-    if pw.uid == 0 {
-        return OneShot::Refused(
-            "one-shot workers never run as root inside their jail; call from an \
-             unprivileged user (portcullis.md §6.5.4)".into());
+    if let Err(why) = check_run_uid(&spec.user_name, pw.uid, spec.expected_uid) {
+        return OneShot::Refused(why);
     }
 
     // ★ The app's synthetic host identity (portcullis.md §9.1c): per APP, not
@@ -1018,6 +1032,15 @@ fn teardown(jail_path: &Path, jail_name: &str) {
 #[cfg(test)]
 mod limit_tests {
     use super::*;
+
+    #[test]
+    fn reported_identity_must_match_the_passwd_record_used_for_jaild() {
+        let reported = 65011;
+        assert!(check_run_uid("_renderer", reported, Some(reported)).is_ok());
+        assert!(check_run_uid("_renderer", 65010, Some(reported)).is_err());
+        assert!(check_run_uid("_renderer", 0, Some(reported)).is_err());
+        assert!(check_run_uid("atr50000", 50000, None).is_ok());
+    }
 
     fn res(memory: Option<&str>, cpu: Option<u32>) -> portcullis_toml::ResourcesSection {
         let mut t = String::new();

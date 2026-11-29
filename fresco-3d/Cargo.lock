@@ -203,6 +203,7 @@ dependencies = [
  "fresco-protocol",
  "libc",
  "limen",
+ "portcullis-policy",
  "postcard",
  "serde",
  "toml",

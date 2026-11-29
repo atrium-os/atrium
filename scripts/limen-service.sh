@@ -26,7 +26,7 @@ for d in dev libexec lib usr/lib usr/local/bin etc/atrium var/lib/atrium/apps va
          atrium/sockets/limen atrium/sockets/portcullis atrium/sockets/fresco-activation atrium/sockets/audio-attribution; do
     [ -d "$R/$d" ] || install -d "$R/$d"
 done
-for f in var/run/atrium/app-registry etc/pwd.db; do [ -e "$R/$f" ] || : > "$R/$f"; done
+[ -e "$R/var/run/atrium/app-registry" ] || : > "$R/var/run/atrium/app-registry"
 # A limend started by hand (tests) would hold the socket; the supervisor binds it.
 pkill -x limend 2>/dev/null || true
 echo "limen-service: commissioned. Restart atrium-portcullisd-bootstrap (or run it) to start atrium-limend."

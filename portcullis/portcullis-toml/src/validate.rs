@@ -553,7 +553,8 @@ pub fn is_safe_entry(e: &str) -> bool {
     })
 }
 
-fn is_valid_app_id(s: &str) -> bool {
+/// Whether an app ID uses the installed manifest's identifier syntax.
+pub fn is_valid_app_id(s: &str) -> bool {
     let mut chars = s.chars();
     let Some(first) = chars.next() else { return false };
     if !first.is_ascii_lowercase() { return false; }

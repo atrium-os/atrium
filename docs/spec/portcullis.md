@@ -1650,6 +1650,23 @@ runs as another uid, so frescod cannot signal it. frescod now speaks `ExecInstan
 itself rather than running `portcullis exec --daemon`. Verified in the VM with a renderer
 held in SIGSTOP: gone right after the hang-up.
 
+For Limen providers, Portcullis checks the operating-system peer account against
+the root-owned worker delegation. A fixed provider can launch without a parent.
+A manifest-discovered per-instance role requires a served parent and an absent
+system worker rule for the provider in a present, trusted system policy. A missing or unreadable policy refuses the
+launch; an explicit rule for a different caller also refuses that Limen request.
+
+Every authorized Limen provider (fixed, per-instance or settings pane) receives
+the existing `ReadyForFdsAs { uid }` handshake on Limen's connection. The UID
+comes from the selected execution account. For a per-instance provider or
+settings pane it must also match the authorized allocation. A missing account,
+the root UID or Limen’s own UID is refused before descriptors are accepted.
+The one-shot executor checks the actual launch account against that UID before
+constructing the jail. Ordinary callers that do not request a UID still
+receive `ReadyForFds`. For an unruled launch by a registered app, the person’s
+policy supplies the capability grant and the app’s own kernel peer account
+supplies the execution UID.
+
 ### 6.5.2d One copy of the mount mechanics
 
 Three lanes had three copies of "unmount everything under this root", at **three different

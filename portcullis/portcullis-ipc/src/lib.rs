@@ -1204,8 +1204,9 @@ pub enum Response {
     /// The Open press was spent. Send the 16 raw grant bytes, then the
     /// same workbook's descriptor via SCM_RIGHTS on this connection.
     ReadyForWorkbookCommit,
-    /// `ReadyForFds`, for an `ExecInstance` that named `serves`: the
-    /// worker will run as `uid`.
+    /// The selected execution account, before the caller hands over any fds.
+    /// Returned for Limen providers and settings panes, and other instances
+    /// that requested a served identity. Execution is pinned to this UID.
     ReadyForFdsAs { uid: u32 },
     /// Catalog → the apps this caller may launch.
     CatalogList { apps: Vec<CatalogEntry> },

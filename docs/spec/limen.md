@@ -494,11 +494,17 @@ parent                    limend                 portcullisd       frescod      
   limend asks frescod to `CONSUME` it for purpose `SHOW` with the embed's
   parent uid as presenter; only for a `picker` embed of the caller's, else
   `NOT_YOURS` or `NO_PRESS`.
-- **The child runs as its own user, never as `_limen`.** `ExecInstance` runs a worker as its
-  caller unless the system policy has a worker rule for it, so every provider needs one:
-  `[workers."<app>"] callers = ["_limen"], run_as = "<its user>"`. limend refuses a launch
-  without one before asking portcullisd, and expects that uid to own the child's window. No
-  portcullisd change was needed (`limen::launch`).
+- **Provider identity.** A fixed provider needs a system worker rule naming Limen as a
+  caller. A provider serving a parent may also qualify through its installed role. Settings
+  panes use Portcullis's separate parent and persona checks. Limen connects to the root
+  Portcullis peer and requires `ReadyForFdsAs { uid }` before handing over stdin, stdout or
+  stderr. For a fixed provider the UID belongs to the authorized worker account. For a
+  per-instance provider or settings pane it belongs to the selected app instance. The UID
+  must be valid, non-root and distinct from Limen's own. Limen uses that same UID for
+  the private Fresco connection. Its jail has no account database mount.
+  Upgrade Portcullis first or reboot both services into matching builds. A new Limen
+  refuses a legacy UID-less `ReadyForFds` reply and closes the request without transferring
+  descriptors.
 - **The child's only frescod connection is embed-only** (fresco-video.md §8 S1). Before
   sending anything else on the child's channel, limend opens a new connection to frescod's
   activation socket and sends `EMBED_CONNECT { owner_uid }` (0x0911), naming the child's

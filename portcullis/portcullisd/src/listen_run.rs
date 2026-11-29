@@ -214,7 +214,7 @@ pub fn compute(lo: &ListenOf, policy: &Policy, owner_uid: u32, net: Option<&Net>
 /// `lo`'s listen entries now, read fresh from the person's policy.
 pub fn now(lo: &ListenOf) -> Vec<NetListen> {
     let Ok(p) = Policy::load(&Policy::user_path(&lo.user)) else { return Vec::new() };
-    let Some(uid) = crate::uid_of_user(&lo.user) else { return Vec::new() };
+    let Ok(Some(uid)) = portcullis_peer::account_uid(&lo.user) else { return Vec::new() };
     let net = if lo.ports.iter().any(|p| p.2) { current() } else { None };
     compute(lo, &p, uid, net.as_ref())
 }

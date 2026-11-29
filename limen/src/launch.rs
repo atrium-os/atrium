@@ -14,8 +14,8 @@
 //! ["_limen"], run_as = "<its own user>"` is refused here, before
 //! portcullisd is asked, unless the app's manifest implements a role
 //! (`[roles]`, app-composition.md §5.1): portcullisd then runs it as a uid
-//! of the parent's instance and answers which. That uid is what limend then expects to own the
-//! child's window.
+//! of the parent's instance. On every admitted launch, portcullisd names
+//! the provider's actual UID before limend hands over any descriptors.
 
 use std::collections::HashMap;
 use std::io;
@@ -47,12 +47,13 @@ impl Portcullis {
         }
     }
 
-    fn run_as(&self, app: &str) -> Result<u32, String> {
+    fn admit_provider(&self, app: &str, serves: Option<u32>) -> Result<(), String> {
         let p = portcullis_policy::Policy::load_system(&self.policy)
             .map_err(|e| format!("system policy {}: {e}", self.policy.display()))?;
-        let rule = p.worker_rule(app, &self.caller)
-            .ok_or_else(|| format!("no worker rule lets {} start {app} as its own user", self.caller))?;
-        uid_of(&rule.run_as).ok_or_else(|| format!("no user {}", rule.run_as))
+        if p.worker_rule(app, &self.caller).is_none() && !(serves.is_some() && implements_a_role(app)) {
+            return Err(format!("no worker rule lets {} start {app} as its own user", self.caller));
+        }
+        no_app_socket(app)
     }
 }
 
@@ -76,13 +77,6 @@ fn no_app_socket(app: &str) -> Result<(), String> {
 /// Whether `app`'s installed manifest implements a role.
 fn implements_a_role(app: &str) -> bool {
     crate::catalogue::ROLES.iter().any(|r| crate::manifests::Installed::default().implements(app, r.name))
-}
-
-fn uid_of(name: &str) -> Option<u32> {
-    let c = std::ffi::CString::new(name).ok()?;
-    // SAFETY: getpwnam with a valid C string; the result is read at once.
-    let pw = unsafe { libc::getpwnam(c.as_ptr()) };
-    (!pw.is_null()).then(|| unsafe { (*pw).pw_uid })
 }
 
 /// The memory limit for an engine started any other way than as a whole
@@ -183,6 +177,59 @@ enum Exec {
     SettingsPane,
 }
 
+impl Exec {
+    fn request(self, app: &str, embed: EmbedId, serves: Option<u32>, persona: Option<&str>,
+               (memory_mb, cpu_pct): (Option<u64>, Option<u32>), workspace: Option<&str>) -> io::Result<portcullis_ipc::Request> {
+        use portcullis_ipc::Request;
+        let instance = Some(format!("limen-{embed:016x}"));
+        Ok(match (self, serves, persona) {
+            (Exec::SettingsPane, Some(serves), Some(persona)) =>
+                Request::ExecSettingsPane { app_id: app.to_string(), instance, serves, persona: persona.to_string() },
+            (Exec::SettingsPane, ..) => return Err(io::Error::other("a settings pane serves a parent in a persona")),
+            (Exec::Instance, ..) => Request::ExecInstance {
+                app_id: app.to_string(),
+                instance,
+                tmpfs_mb: 64,
+                // The provider's [resources] set the caps, and `memory_mb`
+                // only tightens them (a part of a page); a machine without
+                // racct refuses rather than runs it uncapped.
+                memory_mb,
+                cpu_pct,
+                require_memory_limit: true,
+                serves,
+                persona: persona.map(str::to_string),
+                workspace: workspace.map(str::to_string),
+            },
+        })
+    }
+}
+
+/// Transfer this provider's streams only after Portcullis names a distinct
+/// unprivileged identity. The same returned UID owns its Fresco window.
+fn handoff_provider(s: &mut UnixStream, request: &portcullis_ipc::Request, channel: &UnixStream, fetch: Option<UnixStream>, app: &str) -> io::Result<u32> {
+    use portcullis_ipc::{read_response_unbuffered, send_fds, write_request, Response};
+    write_request(s, request)?;
+    // SAFETY: geteuid takes no arguments and returns our effective credential.
+    let limen_uid = unsafe { libc::geteuid() };
+    let uid = match read_response_unbuffered(s)? {
+        Response::ReadyForFdsAs { uid } if uid != 0 && uid != u32::MAX && uid != limen_uid => uid,
+        Response::ReadyForFdsAs { .. } => return Err(io::Error::other("unsafe provider UID")),
+        Response::ReadyForFds => return Err(io::Error::other("portcullisd omitted the provider UID")),
+        Response::LaunchFailed { stage, message } => return Err(io::Error::other(format!("{stage}: {message}"))),
+        Response::Error { message } => return Err(io::Error::other(message)),
+        other => return Err(io::Error::other(format!("unexpected reply: {other:?}"))),
+    };
+    let stdout: std::os::fd::OwnedFd = match fetch {
+        Some(socket) => socket.into(),
+        None => std::fs::OpenOptions::new().write(true).open("/dev/null")?.into(),
+    };
+    let engine = app == crate::catalogue::NAVIGATOR_ENGINE;
+    if engine { crate::start_trace("limend", "ready-for-fds", app) }
+    send_fds(s, &[channel.as_raw_fd(), stdout.as_raw_fd(), 2])?;
+    if engine { crate::start_trace("limend", "fds-sent", app) }
+    Ok(uid)
+}
+
 impl Portcullis {
     #[allow(clippy::too_many_arguments)]
     fn start_as(&mut self, exec: Exec, app: &str, embed: EmbedId, channel: UnixStream, serves: Option<u32>, persona: Option<&str>, fetch: Option<UnixStream>, memory_mb: Option<u64>) -> Result<u32, String> {
@@ -191,71 +238,111 @@ impl Portcullis {
 
     #[allow(clippy::too_many_arguments)]
     fn start_limited(&mut self, exec: Exec, app: &str, embed: EmbedId, channel: UnixStream, serves: Option<u32>, persona: Option<&str>, fetch: Option<UnixStream>, memory_mb: Option<u64>, cpu_pct: Option<u32>, workspace: Option<&str>) -> Result<u32, String> {
-        use portcullis_ipc::{read_response, round_trip, send_fds, write_request, Request, Response};
-        // A provider from its manifest's [roles] implements has no system
-        // rule: portcullisd runs it as a uid of the parent's instance (as a
-        // per-instance rule would) and says which.
-        let mut uid = match self.run_as(app) {
-            _ if exec == Exec::SettingsPane => None,
-            Ok(u) => Some(u),
-            Err(_) if serves.is_some() && implements_a_role(app) => None,
-            Err(e) => return Err(e),
-        };
-        if exec == Exec::Instance { no_app_socket(app)? }
+        use portcullis_ipc::{round_trip, Request, Response};
+        if !crate::manifests::plausible_id(app) || !portcullis_toml::validate::is_valid_app_id(app) {
+            return Err("invalid provider app ID".into());
+        }
+        if exec == Exec::Instance { self.admit_provider(app, serves)? }
         let engine = app == "org.atrium.navigator.engine";
-        let go = || -> io::Result<UnixStream> {
+        let go = || -> io::Result<(UnixStream, u32)> {
             let path = portcullis_ipc::resolve_socket_path()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "portcullisd's socket is not there"))?;
             let mut s = UnixStream::connect(path)?;
+            if portcullis_peer::uid_gid(s.as_raw_fd())?.0 != 0 {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "portcullisd peer is not root"));
+            }
             s.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
             match round_trip(&mut s, &Request::Hello { version: portcullis_ipc::PROTO_VERSION })? {
-                Response::Hello { .. } => {}
+                Response::Hello { version } if version == portcullis_ipc::PROTO_VERSION => {}
                 other => return Err(io::Error::other(format!("hello: {other:?}"))),
             }
             if engine { crate::start_trace("limend", "exec-instance", app) }
-            let instance = Some(format!("limen-{embed:016x}"));
-            let req = match (exec, serves, persona) {
-                (Exec::SettingsPane, Some(serves), Some(persona)) =>
-                    Request::ExecSettingsPane { app_id: app.to_string(), instance, serves, persona: persona.to_string() },
-                (Exec::SettingsPane, ..) => return Err(io::Error::other("a settings pane serves a parent in a persona")),
-                (Exec::Instance, ..) => Request::ExecInstance {
-                    app_id: app.to_string(),
-                    instance,
-                    tmpfs_mb: 64,
-                    // The provider's [resources] set the caps, and `memory_mb`
-                    // only tightens them (a part of a page); a machine without
-                    // racct refuses rather than runs it uncapped.
-                    memory_mb,
-                    cpu_pct,
-                    require_memory_limit: true,
-                    serves,
-                    persona: persona.map(str::to_string),
-                    workspace: workspace.map(str::to_string),
-                },
-            };
-            write_request(&mut s, &req)?;
-            match read_response(&mut s)? {
-                Response::ReadyForFds => {}
-                Response::ReadyForFdsAs { uid: u } => uid = Some(u),
-                Response::LaunchFailed { stage, message } => return Err(io::Error::other(format!("{stage}: {message}"))),
-                Response::Error { message } => return Err(io::Error::other(message)),
-                other => return Err(io::Error::other(format!("unexpected reply: {other:?}"))),
-            }
-            let stdout: std::os::fd::OwnedFd = match fetch {
-                Some(socket) => socket.into(),
-                None => std::fs::OpenOptions::new().write(true).open("/dev/null")?.into(),
-            };
-            if engine { crate::start_trace("limend", "ready-for-fds", app) }
-            send_fds(&s, &[channel.as_raw_fd(), stdout.as_raw_fd(), 2])?;
-            if engine { crate::start_trace("limend", "fds-sent", app) }
+            let req = exec.request(app, embed, serves, persona, (memory_mb, cpu_pct), workspace)?;
+            let uid = handoff_provider(&mut s, &req, &channel, fetch, app)?;
             s.set_read_timeout(None)?;
-            Ok(s)
+            Ok((s, uid))
         };
-        let s = go().map_err(|e| e.to_string())?;
+        let (s, uid) = go().map_err(|e| e.to_string())?;
         drop(channel);
-        let uid = uid.ok_or_else(|| format!("portcullisd didn't say whom {app} runs as"))?;
         self.jails.insert(embed, s);
+        eprintln!("limend: provider ready embed={embed:016x} app={app} uid={uid}");
         Ok(uid)
+    }
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::*;
+    use portcullis_ipc::{read_request, recv_fds, write_response, Request, Response};
+    use std::io::{BufReader, Read, Write};
+
+    fn exchange(exec: Exec, serves: Option<u32>, reply: Response, success: Option<u32>) {
+        let (mut client, mut broker) = UnixStream::pair().unwrap();
+        let (channel, mut child) = UnixStream::pair().unwrap();
+        let (fetch, mut fetch_peer) = UnixStream::pair().unwrap();
+        for s in [&client, &broker, &child, &fetch_peer] {
+            s.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+        }
+        let pane = exec == Exec::SettingsPane;
+        let req = exec.request("org.example.provider", 19, serves, pane.then_some("work"), (None, None), None).unwrap();
+        let sender = std::thread::spawn(move || handoff_provider(&mut client, &req, &channel, Some(fetch), "org.example.provider"));
+        // Read only through the request newline. Any descriptor transfer
+        // before the authenticated reply must still be visible to recvmsg.
+        match read_request(&mut BufReader::with_capacity(1, &broker)).unwrap() {
+            Request::ExecSettingsPane { serves: 31000, persona, .. } if pane => assert_eq!(persona, "work"),
+            Request::ExecInstance { serves: parent, .. } if !pane => assert_eq!(parent, serves),
+            other => panic!("unexpected provider request {other:?}"),
+        }
+        broker.set_nonblocking(true).unwrap();
+        assert_eq!(recv_fds(&broker, 3).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        broker.set_nonblocking(false).unwrap();
+        write_response(&mut broker, &reply).unwrap();
+        let result = sender.join().unwrap();
+        if let Some(uid) = success {
+            assert_eq!(result.unwrap(), uid);
+            let [input, output, _err]: [_; 3] = recv_fds(&broker, 3).unwrap().try_into().unwrap();
+            UnixStream::from(input).write_all(b"C").unwrap();
+            UnixStream::from(output).write_all(b"F").unwrap();
+            let mut seen = [0];
+            child.read_exact(&mut seen).unwrap();
+            assert_eq!(seen, *b"C");
+            fetch_peer.read_exact(&mut seen).unwrap();
+            assert_eq!(seen, *b"F");
+        } else {
+            assert!(result.is_err());
+            assert_eq!(recv_fds(&broker, 3).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        }
+    }
+
+    #[test]
+    fn all_launches_require_a_bounded_manifest_id_before_receipts() {
+        let mut launcher = Portcullis::new("_limen");
+        let oversized = "a".repeat(256);
+        for app in ["provider\nuid=42", "unsafe/provider", oversized.as_str()] {
+            let (ch, _peer) = UnixStream::pair().unwrap();
+            assert_eq!(launcher.launch_settings(app, 5, ch, 31000, "work").unwrap_err(), "invalid provider app ID");
+            let (ch, _peer) = UnixStream::pair().unwrap();
+            assert_eq!(launcher.launch(app, 5, ch).unwrap_err(), "invalid provider app ID");
+        }
+        assert!(launcher.jails.is_empty());
+    }
+
+    #[test]
+    fn fixed_per_instance_and_settings_wait_for_provider_uid() {
+        for (exec, serves) in [(Exec::Instance, None), (Exec::Instance, Some(31000)), (Exec::SettingsPane, Some(31000))] {
+            exchange(exec, serves, Response::ReadyForFds, None);
+            exchange(exec, serves, Response::ReadyForFdsAs { uid: 31001 }, Some(31001));
+        }
+    }
+
+    #[test]
+    fn unsafe_denied_and_malformed_replies_release_no_fds() {
+        // SAFETY: geteuid returns this test client's effective credential.
+        for uid in [0, unsafe { libc::geteuid() }, u32::MAX] {
+            exchange(Exec::Instance, None, Response::ReadyForFdsAs { uid }, None);
+        }
+        exchange(Exec::SettingsPane, Some(31000), Response::Error { message: "refused".into() }, None);
+        exchange(Exec::Instance, Some(31000), Response::Hello { version: portcullis_ipc::PROTO_VERSION }, None);
     }
 }
 

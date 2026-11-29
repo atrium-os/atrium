@@ -16,7 +16,11 @@ serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", features = ["use-std"] }
 
 [features]
-guest-gate = ["dep:toml", "dep:toml_edit", "dep:limen"]
+guest-gate = ["dep:toml", "dep:toml_edit", "dep:limen", "dep:portcullis-policy"]
+
+[dependencies.portcullis-policy]
+path = "../portcullis/portcullis-policy"
+optional = true
 
 [dependencies.limen]
 path = "../limen"
@@ -34,3 +38,8 @@ required-features = ["guest-gate"]
 [dependencies.toml_edit]
 version = "0.22"
 optional = true
+
+[[bin]]
+name = "limen-roles-gate"
+path = "src/bin/limen-roles-gate.rs"
+required-features = ["guest-gate"]

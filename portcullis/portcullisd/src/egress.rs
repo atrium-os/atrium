@@ -61,6 +61,7 @@ pub fn start(ws_jail: &str, hosts: &[String], fib: Option<u32>) -> Result<(), St
         memory_mb: None,
         cpu_pct: None,
         require_memory_limit: false,
+        expected_uid: None,
         user_name: rule.run_as.clone(),
         extra_env: vec![("ATRIUM_EGRESS_HOSTS".into(), hosts.join(","))],
         worker: None,

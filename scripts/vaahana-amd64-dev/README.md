@@ -55,8 +55,9 @@ Each present optional service gets its own numeric identity. Fenestra uses
 the resolved `_fenestra` account on the daily seat. The first viewport
 baseline at `c342` used a read-only public account database in the Fresco
 jail. Preserve that kit and its evidence. The second run uses a fresh
-disposable copy and removes that mount from Fresco. Limen retains its own
-read-only database to resolve its nested workers.
+disposable copy and removes that mount from Fresco. At that intermediate
+pin Limen retained a separate read-only mount. The provider gate below
+removes it from Limen as well.
 
 On Hostkey, build the visible-scene and Portcullis kit in the next section
 at the new pin. From that same checkout build `atrium-portcullisd-bootstrap`
@@ -104,6 +105,39 @@ It removes an obsolete empty Fresco mountpoint only after the reboot and
 the live mount check. Capture the operator’s working Limen bind and
 wrong-role rejection, normal unprivileged Fenestra login, denial to an
 unrelated UID, and before/after viewport crops with the same boot ID.
+
+### Limen provider identity gate
+
+On a fresh disposable clone, use the same matched build and commissioning
+sequence, and build `limend` from the same pin. The fifth argument adds
+the Limen upgrade and signed provider stimulus to the role kit.
+
+```sh
+cargo build --locked --release --manifest-path limen/Cargo.toml --target x86_64-unknown-freebsd --bin limend
+sh scripts/vaahana-amd64-dev/package-fresco-roles.sh \
+    "$gate_release" "$portcullis_release" "$frescod_release" "$PWD/atrium-limen-roles.tgz" "$limen_release"
+```
+
+Verify and extract the two archives as above, commission roles then viewport,
+cleanly reboot, and run the role, desktop and same-viewer viewport checks.
+After the viewport establishes its disposable signer, run the provider gate
+on ttyu0.
+
+```sh
+sh "$roles/check-limen-roles.sh"
+```
+
+Keep the private directory printed as `LIMEN_PROVIDER_EVIDENCE`. The signed
+parent uses its normal registered identity and the running Limen service
+to attach a fixed-account provider and a per-instance provider. Each
+receipt is matched by embed ID, UID, actual provider process and kernel
+jail. A separate request from inside Limen’s jail exercises the no-parent
+launcher, including a traced missing-account refusal. The runtime settings
+probe verifies the denial to an ordinary parent. Positive settings-pane
+authorization belongs to Curia. Record separately if a real Curia pane is
+exercised on the commissioned seat. The gate restores its temporary worker
+rules and parent grant; the signed test bundles and account belong to the
+disposable disk.
 
 ## Socket-only graphics on the physical viewport test guest
 

@@ -96,7 +96,7 @@ ro_paths = [
     "/atrium/sockets/audio-device",
     "/usr/local/share/atrium/firmware/bluetooth",
     "/var/lib/atrium/apps",          # limend: installed manifests (embeds, roles); the share sheet: share-targets and icons
-    "/etc/pwd.db",                   # limend: a worker rule's run_as -> uid (no hashes)
+    "/etc/pwd.db",                   # Arca SSH agent: public account names for socket peers
 ]
 rw_paths = [
     # Aqueduct service-socket directory (all jails that talk to
