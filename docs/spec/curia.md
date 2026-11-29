@@ -591,3 +591,38 @@ the pane and its jail. Evidence is in
   show Work's remembered sites while Personal is in front. That is the
   decision: settings are the person's to manage across their personas.
   Nothing crosses into an app: the pane runs in the persona it shows.
+
+### 15.2 Positive settings-pane test on Hostkey, 2026-11-29
+
+The Hostkey FreeBSD 16.0 build of `ec64a21d7` supplied the production
+Curia, navigatord and navigator-settings executables. The signed Curia
+bundle on this development desktop requested `graphics = "fresco-socket"`,
+`app-grants = true` and the `app-settings` embed. Both bundles survived
+a guest reboot.
+
+Through Fenestra, atriumdev opened **Settings → Apps → Navigator → Settings**
+in Personal. Curia ran as UID 50012 in jail 11. For embed
+`18ec702a61ba2644`, Portcullis returned Navigator's registered Personal
+UID 50011 to Limen. The kernel reported real and effective UID 50011 for
+`/bin/navigator-settings`, PID 2302 in jail 15. The pane had its private
+data at `/app-data`, with execution disabled, and no network.
+
+The remote viewer showed **Sites that run live** with three test origins.
+**Ask again** removed one. Expanding the Settings window exposed **Ask
+again for every site**, which removed the remaining two. The file kept
+its inode. **Back to Apps** closed the pane and released its jail and
+data mount. The guest passed all 19 checks in
+`scripts/navigator-settings-pane-check.sh`.
+
+Before Back, all four 800×600 Fenestra frames matched the corresponding
+guest scanouts pixel for pixel. With the window expanded, the displayed
+536×420 pane also matched its individual child raster. After Back, the
+guest scanout and Forum showed removal, but the captured viewer still
+showed the retired child. This run verifies visible interaction and guest
+teardown; remote teardown remains open. Ordinary navigatord startup on
+this seat also requires its separate activation configuration.
+
+The signed installation was retained, powered off, on the Hostkey image
+`/home/vaahana/atrium-amd64-stock-geu09yyx/curia-seat-u2ug6hqg/curia-commissioned.raw`.
+The captures, UID receipts and pixel comparison are under
+`physical-viewport/curia/run-p9qh_4pn` in the Vaahana Hostkey evidence tree.

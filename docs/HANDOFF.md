@@ -44,6 +44,8 @@ Last updated: 2026-11-19.
 
 ## Recently finished
 
+- **Curia settings pane on Hostkey.** [Positive Fenestra and provider UID check](spec/curia.md#152-positive-settings-pane-test-on-hostkey-2026-11-29). Signed Curia opened Navigator's Personal pane through Limen. The provider UID matched and all 19 guest checks passed. Fenestra follow-up: trace removal of the child from the remote desktop after Back. The guest removed it, but the last viewer snapshot retained it.
+
 - **Godot editor and game export on Atrium, port design.** [Platform, Pergola and editor backlog](spec/godot-pergola-port.md#delivery-order-and-compatibility-claims). If commissioned, first cross-build the arm64 template and run an exported GDScript pack in a dev-app jail. The native 3D game gate adds the retained producer and mixed 2D/3D viewport.
 
 - **Fresco-3D engine extensions, planning complete.** [Title activation policy accepted](spec/fresco-rendering-stack.md#which-games-may-activate-an-extension). Shared licensing awaits grant encoding, package resolution and launch checks. [Extension jail, interfaces and native two-pass gate](spec/fresco-rendering-stack.md#engine-extensions-across-the-app-and-gpu-jails). [Godot implementation backlog and gates](spec/fresco-3d-godot-features.md#build-order-and-definition-of-done) and [engine estimates](spec/fresco-3d-engine-extensions.md#effort-and-decision-gates). If commissioned, start with the Godot camera fixture, then two instances sharing one mesh (G01–G06). A transparent UE5 port estimate needs an authorized engine checkout and a packaged cook.
