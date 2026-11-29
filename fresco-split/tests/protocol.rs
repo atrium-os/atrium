@@ -17,7 +17,7 @@ fn samples() -> Vec<Msg> {
         Msg::FocusEmbed { window: 9 },
         Msg::Guard { window: 9, rect: Some([0, 80, 1000, 40]) },
         Msg::Guard { window: 9, rect: None },
-        Msg::FrameReady { window: 1, slot: 1, seq: 77, animating: true },
+        Msg::FrameReady { window: 1, slot: 1, seq: 77, commit: 1 << 33, animating: true },
         Msg::Client { width: 1920, height: 1080, refresh_mhz: 60000, pixels: false, scale_milli: 1000 },
         Msg::Client { width: 800, height: 600, refresh_mhz: 0, pixels: true, scale_milli: 1500 },
         Msg::Slots { window: 1, bytes: slot::DEFAULT_SLOT_BYTES },

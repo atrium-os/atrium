@@ -181,12 +181,15 @@ fn seen_whole(window: u32, minted: u64, now: u64, any: bool) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) static TEST_SERIAL: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
 
     /// The record is one static: these tests take turns.
-    static SERIAL: Mutex<()> = Mutex::new(());
+    use super::TEST_SERIAL as SERIAL;
 
     #[test]
     fn a_slot_counts_only_after_half_a_second_clear_and_still() {

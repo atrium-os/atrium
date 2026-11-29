@@ -1336,7 +1336,10 @@ For an added catalog use `catalog = "sha256:<digest of the initially approved ca
 and its stable `publisher = "pub:<16 hex digits>"`. Each app may name up to 16 runtimes.
 The installer shows the delegation and binds consent to the app manifest and selected runtime
 builds. Compatible updates follow that app’s timing preference. A publisher key recovery
-requires fresh approval. An exact pin selects one signed manifest.
+requires fresh approval. An exact pin selects one signed manifest. On each runtime consent page Fresco binds
+the press to the sheet window and its submitted scene commit. The compositor checks
+that the press was minted after that page reached the display. A split renderer can
+complete display queries while the page is still waiting to raster or scan out.
 
 A runtime’s `atrium.toml` has the following shape. Its package tree holds the named files
 at its top level. Use `opifex runtime pack <tree> --manifest <template> --sign <key.pem>`,

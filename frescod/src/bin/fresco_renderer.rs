@@ -670,7 +670,7 @@ fn draw(broker: &Chan, state: &Mutex<State>, fe: &Mutex<EnvelopeFrontend>, scene
     for (&id, w) in s.wins.iter_mut() {
         let (true, Some((width, height))) = (w.slots.is_some(), w.size) else { continue };
         // Pixel mode draws animated groups as sprites (sprites.rs).
-        let commit;
+        let (commit, receipt);
         let wf = {
             let fe = fe.lock().unwrap();
             // A client between FRAME_BEGIN and FRAME_END has sent only part
@@ -680,7 +680,9 @@ fn draw(broker: &Chan, state: &Mutex<State>, fe: &Mutex<EnvelopeFrontend>, scene
             if fe.window_state(id).is_some_and(|s| s.in_frame) {
                 continue;
             }
-            commit = fe.window_state(id).map_or(0, |s| s.committed_frames);
+            (commit, receipt) = fe.window_state(id).map_or((0, 0), |s| {
+                (s.committed_frames, if s.track_presentation { s.committed_frames } else { 0 })
+            });
             let size = (width as f32, height as f32);
             if t2.is_some() {
                 let keep = w.sprites.as_ref().map(|s| s.keep()).unwrap_or_default();
@@ -720,7 +722,7 @@ fn draw(broker: &Chan, state: &Mutex<State>, fe: &Mutex<EnvelopeFrontend>, scene
                 Ok(Some(d)) => {
                     w.key = Some(key);
                     w.sig = None;
-                    send_pixels(broker, id, w, i, width, height, Some(d), animating);
+                    send_pixels(broker, id, w, i, width, height, Some(d), animating, receipt);
                 }
                 Ok(None) => w.key = Some(key),
                 Err(e) => {
@@ -772,7 +774,7 @@ fn draw(broker: &Chan, state: &Mutex<State>, fe: &Mutex<EnvelopeFrontend>, scene
                 };
                 w.sig = Some(sig);
                 w.key = Some(key);
-                send_pixels(broker, id, w, i, width, height, damage, animating);
+                send_pixels(broker, id, w, i, width, height, damage, animating, receipt);
                 continue;
             }
             None => {
@@ -810,7 +812,7 @@ fn draw(broker: &Chan, state: &Mutex<State>, fe: &Mutex<EnvelopeFrontend>, scene
         w.busy[i] = true;
         w.sig = Some(sig);
         w.key = Some(key);
-        send(broker, &Msg::FrameReady { window: id, slot: i as u32, seq: w.seq, animating });
+        send(broker, &Msg::FrameReady { window: id, slot: i as u32, seq: w.seq, animating, commit: receipt });
     }
     warming
 }
@@ -835,7 +837,7 @@ fn stream(broker: &Chan, state: &Mutex<State>, fe: &Mutex<EnvelopeFrontend>, sce
 /// Pixel mode: send `w.px`, which differs from the last drawing inside
 /// `damage` (`None`: anywhere), through free slot `i`.
 #[allow(clippy::too_many_arguments)]
-fn send_pixels(broker: &Chan, id: u32, w: &mut Win, i: usize, width: u32, height: u32, damage: Option<slot::Rect>, animating: bool) {
+fn send_pixels(broker: &Chan, id: u32, w: &mut Win, i: usize, width: u32, height: u32, damage: Option<slot::Rect>, animating: bool, commit: u64) {
     w.seq = w.seq.wrapping_add(1).max(1);
     w.history.push_back((w.seq, damage));
     while w.history.len() > 4 {
@@ -850,7 +852,7 @@ fn send_pixels(broker: &Chan, id: u32, w: &mut Win, i: usize, width: u32, height
     }
     w.slot_seq[i] = w.seq;
     w.busy[i] = true;
-    send(broker, &Msg::FrameReady { window: id, slot: i as u32, seq: w.seq, animating });
+    send(broker, &Msg::FrameReady { window: id, slot: i as u32, seq: w.seq, animating, commit });
 }
 
 fn send(broker: &Chan, m: &Msg) {

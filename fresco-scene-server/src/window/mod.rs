@@ -526,6 +526,26 @@ pub struct Window {
     /// The rect of itself it guards (`OP_WINDOW_GUARD`, `[x, y, w, h]`
     /// window pixels): frescod watches it for `purpose::PROMPT` presses.
     pub guard: Option<[i32; 4]>,
+    /// Guarded scene commit last confirmed on the display, and observation time.
+    pub presented: PresentedScene,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PresentedScene {
+    commit: u64,
+    at_ns: u64,
+}
+
+impl PresentedScene {
+    pub fn needs(&self, commit: u64) -> bool { commit > self.commit }
+
+    pub fn landed(&mut self, commit: u64, at_ns: u64) {
+        if self.needs(commit) { *self = Self { commit, at_ns }; }
+    }
+
+    pub fn precedes_press(&self, required: u64, minted: u64) -> bool {
+        required != 0 && self.commit >= required && minted > self.at_ns
+    }
 }
 
 impl Window {
@@ -550,6 +570,7 @@ impl Window {
             min_size: (0, 0),
             full_screen_on: None,
             guard: None,
+            presented: PresentedScene::default(),
             title_glyphs: Vec::new(),
             role:  WmRole::Document,
             owner_uid: 0,
@@ -576,6 +597,7 @@ impl Window {
             min_size: (0, 0),
             full_screen_on: None,
             guard: None,
+            presented: PresentedScene::default(),
             title_glyphs: Vec::new(),
             role:  WmRole::Document,
             owner_uid: 0,

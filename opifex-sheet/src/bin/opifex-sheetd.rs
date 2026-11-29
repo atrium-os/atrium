@@ -166,7 +166,7 @@ const QUIET_AFTER_DECLINE: Duration = Duration::from_secs(30);
 
 /// Spend `token`, a press on Install, as `PROMPT`: frescod counts it only
 /// if the guard (the rows) was seen whole, uncovered and still before it.
-fn counted(token: [u8; 16]) -> bool {
+fn counted(token: [u8; 16], page: Option<([u8; 16], u64)>) -> bool {
     use fresco_protocol::activation::{op, purpose, Consume, ConsumeResult};
     if token == fresco_protocol::activation::NONE {
         return false;
@@ -177,8 +177,16 @@ fn counted(token: [u8; 16]) -> bool {
         let mut c = aqueduct::Connection::connect(&path)?;
         // SAFETY: getuid cannot fail.
         let me = unsafe { libc::getuid() };
-        let payload = postcard::to_stdvec(&Consume { token, presenter_uid: me, purpose: purpose::PROMPT }).map_err(|e| bad(e.to_string()))?;
-        c.send_message(aqueduct::classes::CLASS_DISPLAY, op::CONSUME, aqueduct::flag::RESPONSE_EXPECTED, &payload)?;
+        let (op, payload) = match page {
+            Some((window, commit)) => {
+                use fresco_protocol::activation::{ConsumeFramePrompt, ConsumeWindow};
+                let prompt = ConsumeWindow { window, press: token, presenter_uid: me };
+                (op::CONSUME_FRAME_PROMPT, postcard::to_stdvec(&ConsumeFramePrompt { prompt, commit }))
+            }
+            None => (op::CONSUME, postcard::to_stdvec(&Consume { token, presenter_uid: me, purpose: purpose::PROMPT })),
+        };
+        let payload = payload.map_err(|e| bad(e.to_string()))?;
+        c.send_message(aqueduct::classes::CLASS_DISPLAY, op, aqueduct::flag::RESPONSE_EXPECTED, &payload)?;
         c.set_read_timeout(Some(Duration::from_millis(500)))?;
         let m = c.recv_message()?;
         postcard::from_bytes(&m.payload).map_err(|e| bad(e.to_string()))
@@ -199,16 +207,15 @@ fn counted(token: [u8; 16]) -> bool {
 /// One sheet on screen at a time, whoever asks.
 static SHEET: Mutex<()> = Mutex::new(());
 
-/// A page transition disarms both pointer and keyboard input. A synchronous
-/// compositor reply fences the submitted frame. Drain events queued through
-/// that reply before allowing a new activation on this page.
+/// Discard local input queued during page changes. For a runtime consent page
+/// the activation broker also checks which scene commit reached the display.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PageInput { NeedsDraw, Draining, Ready }
 
 impl PageInput {
-    fn presented(&mut self, draw_and_fence: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+    fn submitted(&mut self, draw: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
         *self = Self::NeedsDraw;
-        draw_and_fence()?;
+        draw()?;
         *self = Self::Draining;
         Ok(())
     }
@@ -252,8 +259,14 @@ fn show(mut s: Sheet) -> Result<Outcome, String> {
     let font = view::Font::open(&mut win);
     let (mut size, mut k) = ((w, h), win.window_scale(id));
     if font.id == 0 { return Err("install sheet font unavailable".into()); }
+    let runtime_pages = !s.app.runtime_updates.is_empty();
+    if runtime_pages { win.track_presentation().map_err(|e| format!("install sheet presentation: {e}"))?; }
+    let mut window_token = [0; 16];
+    let mut scene_commit = 0u64;
+    let mut page_commit = 0u64;
     let guard = |win: &mut Connection, size: (f32, f32), k: f32| {
         let g = view::guard(lines, size.0, text);
+        let g = if runtime_pages { view::Rect { x: 0.0, y: 0.0, w: size.0, h: size.1 } } else { g };
         let r = [(g.x * k).ceil() as i32, (g.y * k).ceil() as i32, (g.w * k).floor() as i32, (g.h * k).floor() as i32];
         win.window_guard(id, Some(r))
     };
@@ -271,14 +284,13 @@ fn show(mut s: Sheet) -> Result<Outcome, String> {
         }
         if dirty {
             dirty = false;
+            scene_commit = scene_commit.checked_add(1).ok_or("too many sheet frames")?;
             let result = if input == PageInput::NeedsDraw {
-                input.presented(|| {
+                page_commit = scene_commit;
+                input.submitted(|| {
                     win.window_guard(id,None)?;
                     view::draw(&mut win, font, &s, lines, size.0, size.1, k, text)?;
-                    guard(&mut win,size,k)?;
-                    win.set_read_timeout(Some(Duration::from_secs(2)))?;
-                    win.display_info()?;
-                    win.set_read_timeout(None)
+                    guard(&mut win,size,k)
                 })
             } else { view::draw(&mut win, font, &s, lines, size.0, size.1, k, text) };
             if let Err(e) = result { return Err(format!("install sheet presentation: {e}")); }
@@ -294,6 +306,10 @@ fn show(mut s: Sheet) -> Result<Outcome, String> {
                 }
             };
             let d = match ev {
+                Event::EmbedToken { window_id, token } if window_id == id => {
+                    window_token = token;
+                    Do::Nothing
+                }
                 Event::Resized { width, height, scale, .. } => {
                     size = (width, height);
                     if scale > 0.0 {
@@ -312,7 +328,7 @@ fn show(mut s: Sheet) -> Result<Outcome, String> {
                 Event::CloseRequested { .. } => Do::Done(Outcome::NotNow),
                 _ => Do::Nothing,
             };
-            match input.dispatch(&mut s,d,counted) {
+            match input.dispatch(&mut s, d, |token| counted(token, runtime_pages.then_some((window_token, page_commit)))) {
                 Do::Done(o) => break 'run o,
                 Do::NextPage | Do::Redraw => dirty = true,
                 _ => {}
@@ -499,14 +515,14 @@ mod tests {
             let action = input.accept(|| s.press(0,[1;16]));
             input.dispatch(s,action,|_| true)
         };
-        input.presented(|| Ok(())).unwrap();
+        input.submitted(|| Ok(())).unwrap();
         input.drained();
         assert_eq!(press(&mut input,&mut s),Do::NextPage);
         assert_eq!(press(&mut input,&mut s),Do::Nothing);
-        assert!(input.presented(|| Err(std::io::Error::other("frame refused"))).is_err());
+        assert!(input.submitted(|| Err(std::io::Error::other("frame refused"))).is_err());
         input.drained();
         assert_eq!(press(&mut input,&mut s),Do::Nothing);
-        input.presented(|| Ok(())).unwrap();
+        input.submitted(|| Ok(())).unwrap();
         assert_eq!(press(&mut input,&mut s),Do::Nothing);
         input.drained();
         assert_eq!(press(&mut input,&mut s),Do::Done(Outcome::Install));

@@ -327,9 +327,18 @@ impl<'a> Backend<'a> {
         }
     }
 
-    /// The fills the last render dropped, for each window it packed.
-    /// GPU renderer: a window's raster is still running (frescod looks
-    /// again soon, to show it once it lands).
+    /// Whether the surface selected for this flip holds the requested drawing.
+    pub fn drew_guard(&self, id: u32, pixel_gen: Option<u64>) -> bool {
+        let Backend::Gpu(gpu) = self else { return true };
+        let Some(window) = gpu.wins.get(&id) else { return false };
+        if !window.landed || gpu.cost_refused.contains(&id) { return false; }
+        if let Some(gen) = pixel_gen { return window.pixel_gen == Some(gen); }
+        gpu.last.iter().find(|(w, _)| *w == id).is_some_and(|(_, frame)| {
+            window.held.as_ref().is_some_and(|held| *held == fresco_compute::damage::tile_signatures(frame))
+        })
+    }
+
+    /// A GPU window raster is still running.
     pub fn rasters_pending(&self) -> bool {
         matches!(self, Backend::Gpu(g) if g.rasters_pending())
     }

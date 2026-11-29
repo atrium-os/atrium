@@ -214,3 +214,14 @@ F4b, then F4c (and F4c′), then F4d. F4f follows once F5 and the vault exist. F
 
 - **One renderer per client connection, not per window.** An app's windows are one trust domain, and the Navigator opens one connection per document, so for web content this is per document anyway. It also avoids moving one client's windows across processes.
 - **Client ids.** Client ids were a wrapping `u8` counter, so after 255 connections a new client could get the id of a live one, and with it that client's windows. Fixed alongside F4a′: a new connection takes a free id, and is refused if all 255 are in use. F4b replaces them with broker-issued 32-bit ids.
+
+### Presentation of guarded scene commits
+
+After `OP_SCENE_TRACK_PRESENTATION` a window’s `FRAME_READY` carries the committed
+scene number sampled with its drawing. Other clients keep zero in these reserved words.
+The broker snapshots both together. A guarded window can spend a
+`CONSUME_FRAME_PROMPT` press for a specific scene number and window token.
+Frescod records the commit when the output flip containing the complete window lands.
+The GPU backend checks the surface actually composed, and headless mode records a
+successful capture. The press must have been minted after presentation. A zero scene
+number cannot authorize a frame-bound prompt.

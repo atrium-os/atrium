@@ -36,6 +36,7 @@ pub struct Head<'a> {
     pub flip_done: Syncobj<'a>,
     /// The last frame committed (flip_done reaches it once it is up).
     pub frame: u64,
+    pub(super) guard_frames: Vec<(u64, super::GuardFrame)>,
     pub on_screen: usize,
     pub hdr_on: bool,
     pub staging: Vec<u8>,
@@ -97,6 +98,16 @@ impl Dirty {
 
 impl Head<'_> {
     /// The last committed frame is on screen.
+    pub fn observe_guard_flip(&mut self, comp: &std::sync::Mutex<fresco_scene_server::window::Compositor>) {
+        if self.guard_frames.is_empty() || !self.landed() { return; }
+        let now = crate::activation::now_ns();
+        for (frame, guard) in self.guard_frames.drain(..) {
+            if self.present && frame == self.frame && !crate::viewed::active() {
+                guard.landed(comp, now);
+            }
+        }
+    }
+
     pub fn landed(&self) -> bool {
         self.flip_done.query().map_or(true, |v| v >= self.frame)
     }
@@ -333,6 +344,7 @@ pub fn reconfigure<'a>(
                 }
                 h.staging = vec![0u8; (m.width * m.height * 4) as usize];
                 h.direct.clear();
+                h.guard_frames.clear();
                 h.hdr_on = hdr_on;
                 h.present = true;
             }
@@ -357,6 +369,7 @@ pub fn reconfigure<'a>(
                     copy_done: cx.gpu.create_syncobj()?,
                     flip_done: cx.gpu.create_syncobj()?,
                     frame: 0,
+                    guard_frames: Vec::new(),
                     on_screen: 0,
                     hdr_on,
                     staging: vec![0u8; (m.width * m.height * 4) as usize],

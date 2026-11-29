@@ -34,6 +34,8 @@
 mod activation;
 mod caps;
 mod credential;
+mod presentation;
+use presentation::GuardFrame;
 mod drag;
 mod notify;
 mod injector_reader;
@@ -701,6 +703,7 @@ fn main() -> std::io::Result<()> {
             (span_focus, strip_until, last_direct, direct_said) = (None, None, None, None);
         }
         let strip_end_due = strip_until.is_some_and(|t| t <= Instant::now());
+        for h in &mut heads { h.observe_guard_flip(&comp); }
         let cur = redraw.current();
         let heartbeat_due = last_render.elapsed() >= heartbeat;
         /* Video (fresco-video.md §4): the next queued frame's time, and with
@@ -775,6 +778,7 @@ fn main() -> std::io::Result<()> {
                     _ => video::VIDEOS.landed(video::monotonic_ns(), &comp),
                 }
             }
+            if heads.iter().any(|h| !h.guard_frames.is_empty()) { until_beat = until_beat.min(STALE_POLL); }
             if let Some(left) = next_island { until_beat = until_beat.min(left); }
             redraw.wait_past(last_gen, until_beat);
             continue;
@@ -795,6 +799,7 @@ fn main() -> std::io::Result<()> {
                 eprintln!("frescod: frame {} did not land across the reset ({e}); presenting anew", lead.frame);
             }
         }
+        for h in &mut heads { h.observe_guard_flip(&comp); }
         video::VIDEOS.landed(video::monotonic_ns(), &comp);
 
         /* Snapshot the generation AFTER the wait so damage during it is
@@ -831,8 +836,9 @@ fn main() -> std::io::Result<()> {
             heads.iter_mut().for_each(|h| h.direct.clear());
         }
         let compose = last_direct.is_none() || heads.iter().any(|h| h.present && !spanned(h));
+        let mut guards_in_frame = Vec::new();
         if compose {
-            render_one_frame(&mut renderer, &frontend, &comp, split.as_deref(), dw, dh)
+            guards_in_frame = render_one_frame(&mut renderer, &frontend, &comp, split.as_deref(), dw, dh)
                 .map_err(io_other)?;
             if animating() {
                 redraw.wake(); // the next frame, once this one's flip lands
@@ -858,6 +864,9 @@ fn main() -> std::io::Result<()> {
                 fresco_scene_server::window::ShownLayer { id, rect, alpha: Some(b.alpha_probe(s.window_id)) },
             ]);
         }
+        // A head can keep its old image when a flip is refused or the GPU
+        // is busy. Keep receipts only for heads that accepted this drawing.
+        let previous: Vec<_> = heads.iter().map(|h| h.frame).collect();
         last_present_ns = video::monotonic_ns();
         for h in heads.iter_mut().filter(|h| h.present && !spanned(h)) {
             if !h.landed() {
@@ -882,6 +891,14 @@ fn main() -> std::io::Result<()> {
                 present_span(&dpy, &mut heads, &group, last_direct.as_ref(), &mut framebuffer, dw, frame_deadline_ns, &hdr_enc)?;
             } else {
                 group.iter().for_each(|&k| heads[k].stale = true);
+            }
+        }
+
+        for (h, before) in heads.iter_mut().zip(previous) {
+            if h.present && h.frame != before && !(spanned(h) && last_direct.is_some()) && !viewed::active() {
+                h.guard_frames = guards_in_frame.iter().filter(|g| g.on(h.vp)
+                    && renderer.drew_guard(u32::from(g.id), g.pixel_gen)).cloned()
+                    .map(|g| (h.frame, g)).collect();
             }
         }
 
@@ -1665,7 +1682,7 @@ fn run_headless(png: &str) -> std::io::Result<()> {
         last_gen = redraw2.current();
         let t_render = Instant::now();
         trace("frame-begin", format!("gen={last_gen} slept_ms={}", floor.saturating_sub(since).as_millis()));
-        render_one_frame(&mut renderer, &frontend, &comp, split.as_deref(), W, H).map_err(io_other)?;
+        let guards = render_one_frame(&mut renderer, &frontend, &comp, split.as_deref(), W, H).map_err(io_other)?;
         trace("composited", format!("frame={}", frame_no + 1));
         /* No flip here: on screen once captured. */
         video::VIDEOS.landed(video::monotonic_ns(), &comp);
@@ -1708,7 +1725,11 @@ fn run_headless(png: &str) -> std::io::Result<()> {
         if let Some(img) = image::RgbaImage::from_raw(W, H, rgba) {
             let tmp = format!("{out}.new");
             if img.save_with_format(&tmp, image::ImageFormat::Png).is_ok() {
-                let _ = std::fs::rename(&tmp, &out);
+                if std::fs::rename(&tmp, &out).is_ok() && !viewed::active() {
+                    for guard in guards {
+                        guard.landed(&comp, activation::now_ns());
+                    }
+                }
                 trace("png-saved", format!("frame={frame_no}"));
             }
         }
@@ -1777,7 +1798,7 @@ fn render_one_frame(
     comp:     &Arc<Mutex<Compositor>>,
     split:    Option<&split::Broker>,
     screen_w: u32, screen_h: u32,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<Vec<GuardFrame>, Box<dyn std::error::Error>> {
     /* Toasts above every window, inside their band (tabula.md §5),
      * whatever the WM or the client asked; before sync, which passes
      * the sizes on to renderers. */
@@ -1819,6 +1840,10 @@ fn render_one_frame(
         out
     };
 
+    let guards: HashMap<u32, _> = comp.lock().unwrap().windows.iter()
+        .filter(|(_, w)| w.guard.is_some() && w.embed_token != [0; 16])
+        .map(|(&id, w)| (u32::from(id), (w.embed_token, w.presented))).collect();
+    let mut guards_in_frame = Vec::new();
     let mut windows: Vec<WindowFrame> = Vec::with_capacity(layers.len());
     /* The compute backend draws animated groups as sprites (sprites.rs). */
     let promote = renderer.takes_pixels();
@@ -1837,27 +1862,29 @@ fn render_one_frame(
         for (win_id, pos, size) in &layers {
             /* A window a renderer draws (split mode) comes as its last
              * checked frame, at the size the broker gave it. */
-            if let Some(p) = split.and_then(|b| b.pixels(*win_id)) {
-                windows.push(WindowFrame {
-                    id: *win_id,
-                    pos: *pos,
-                    size: (p.width, p.height),
-                    pixels: Some(p),
-                    ..Default::default()
-                });
-            } else if let Some(f) = split.and_then(|b| b.frame(*win_id)) {
-                windows.push(WindowFrame {
-                    id: *win_id,
-                    pos: *pos,
-                    size: (f.header.width, f.header.height),
-                    frame: Some(f),
-                    ..Default::default()
-                });
-            } else if let Some(w) = if promote {
-                pack::window_frame_promoted(&fe, *win_id, *pos, *size, &renderer.sprite_keep(*win_id))
+            let drawing = if let Some((commit, mut w)) = split.and_then(|b| b.drawing(*win_id)) {
+                w.pos = *pos;
+                Some((commit, w))
             } else {
-                pack::window_frame(&fe, *win_id, *pos, *size)
-            } {
+                let commit = fe.window_state(*win_id).filter(|s| !s.in_frame && s.track_presentation).map_or(0, |s| s.committed_frames);
+                let w = if promote {
+                    pack::window_frame_promoted(&fe, *win_id, *pos, *size, &renderer.sprite_keep(*win_id))
+                } else {
+                    pack::window_frame(&fe, *win_id, *pos, *size)
+                };
+                w.map(|w| (commit, w))
+            };
+            if let Some((commit, w)) = drawing {
+                if let Some(&(token, presented)) = guards.get(win_id) {
+                    if presented.needs(commit) {
+                        let (width, height) = render_backend::surface_size(&w);
+                        let (x, y) = (w.pos.0.round() as i32, w.pos.1.round() as i32);
+                        guards_in_frame.push(GuardFrame {
+                            id: u16::try_from(*win_id)?, token, commit, pixel_gen: w.pixels.as_ref().map(|p| p.gen),
+                            rect: [x, y, x.saturating_add(width as i32), y.saturating_add(height as i32)],
+                        });
+                    }
+                }
                 windows.push(w);
             }
         }
@@ -2079,6 +2106,7 @@ fn render_one_frame(
     /* A window's frame too costly to raster on the GPU (H6): its owner is
      * told; in split mode the broker passes it to the window's renderer. */
     for (id, cost, limit) in renderer.take_raster_refusals() {
+        guards_in_frame.retain(|g| u32::from(g.id) != id);
         comp.lock().unwrap().emit(fresco_scene_server::window::DisplayEvent::BudgetRefused {
             window_id: id, resource: fresco_protocol::budget::RASTER_TIME, id: 0, used: cost, limit,
         });
@@ -2087,6 +2115,7 @@ fn render_one_frame(
     if !drops.is_empty() {
         let mut c = comp.lock().unwrap();
         for (id, d) in drops {
+            if !d.is_empty() { guards_in_frame.retain(|g| u32::from(g.id) != id); }
             if let Ok(id) = u16::try_from(id) {
                 c.set_fill_drops(id, d);
             }
@@ -2114,7 +2143,7 @@ fn render_one_frame(
         fresco_scene_server::window::ShownLayer { id: id as u16, rect, alpha }
     }).collect();
     comp.lock().unwrap().shown = Some(shown);
-    Ok(())
+    Ok(guards_in_frame)
 }
 
 /// The frame deadline: one refresh interval, in ns (refresh is milli-Hz).

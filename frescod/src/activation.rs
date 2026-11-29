@@ -799,7 +799,7 @@ fn raise(comp: &Mutex<fresco_scene_server::window::Compositor>, uid: u32) -> fre
 
 /// One caller's requests: `CONSUME` on its purposes if it is a consumer, `GRANT` (with
 /// its own uid as the granter) if it is Forum; anything else is refused.
-fn conn_loop(s: std::os::unix::net::UnixStream, uid: u32, may_consume: Option<Option<Vec<u8>>>, may_grant: bool, focused: &(dyn Fn(u32) -> bool + Send + Sync), binder: Option<&Mutex<fresco_scene_server::window::Compositor>>, binders: &[u32], comp: &Mutex<fresco_scene_server::window::Compositor>) -> std::io::Result<()> {
+pub(super) fn conn_loop(s: std::os::unix::net::UnixStream, uid: u32, may_consume: Option<Option<Vec<u8>>>, may_grant: bool, focused: &(dyn Fn(u32) -> bool + Send + Sync), binder: Option<&Mutex<fresco_scene_server::window::Compositor>>, binders: &[u32], comp: &Mutex<fresco_scene_server::window::Compositor>) -> std::io::Result<()> {
     use aqueduct::envelope::flag;
     use fresco_protocol::activation::{op, Consume, Grant, RaiseResult};
     let raw = s.try_clone()?;
@@ -854,16 +854,26 @@ fn conn_loop(s: std::os::unix::net::UnixStream, uid: u32, may_consume: Option<Op
                 Ok(_) => refused(refusal::NOT_ALLOWED),
                 Err(_) => refused(refusal::UNKNOWN),
             }),
-            op::CONSUME_PROMPT | op::CONSUME_IDENTITY => {
+            op::CONSUME_PROMPT | op::CONSUME_IDENTITY | op::CONSUME_FRAME_PROMPT => {
                 let purpose = if msg.op == op::CONSUME_IDENTITY { purpose::IDENTITY } else { purpose::PROMPT };
-                fresco_protocol::encode(&match fresco_protocol::decode::<fresco_protocol::activation::ConsumeWindow>(&msg.payload) {
-                    Ok(q) if may_consume.as_ref().is_some_and(|m| may_spend(m, purpose))
+                let request = if msg.op == op::CONSUME_FRAME_PROMPT {
+                    fresco_protocol::decode::<fresco_protocol::activation::ConsumeFramePrompt>(&msg.payload)
+                        .map(|q| (q.prompt, Some(q.commit)))
+                } else {
+                    fresco_protocol::decode::<fresco_protocol::activation::ConsumeWindow>(&msg.payload).map(|q| (q, None))
+                };
+                fresco_protocol::encode(&match request {
+                    Ok((q, commit)) if may_consume.as_ref().is_some_and(|m| may_spend(m, purpose))
                         || purpose == purpose::PROMPT && self_spend(uid, &Consume { token: q.press, presenter_uid: q.presenter_uid, purpose }) => {
-                        let window = comp.lock().unwrap().window_by_token(&q.window);
+                        let window = {
+                            let c = comp.lock().unwrap();
+                            c.window_by_token(&q.window).and_then(|id| Some((id, c.windows.get(&id)?.presented)))
+                        };
                         let now = now_ns();
                         let mut tokens = table().lock().unwrap();
                         match window {
-                            Some(w) if tokens.live.get(&q.press).is_some_and(|e| e.window_id == u32::from(w)) =>
+                            Some((w, presented)) if tokens.live.get(&q.press).is_some_and(|e| e.window_id == u32::from(w)
+                                && commit.is_none_or(|n| presented.precedes_press(n, e.minted_ns))) =>
                                 tokens.consume(now, &q.press, q.presenter_uid, purpose, focused,
                                     |w, minted| crate::credential::visible_for_purpose(purpose, w, minted, now)),
                             _ => refused(refusal::WRONG_WINDOW),

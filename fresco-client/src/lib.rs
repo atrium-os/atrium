@@ -471,6 +471,11 @@ impl Connection {
         r.and(f)
     }
 
+    /// Enable presentation receipts for the default window's subsequent scene commits.
+    pub fn track_presentation(&mut self) -> io::Result<()> {
+        self.send_routable(control::OP_SCENE_TRACK_PRESENTATION, &())
+    }
+
     // ── Scene nodes ────────────────────────────────────────────────
 
     /// Install/update a scene node. Generic over op-id + params.

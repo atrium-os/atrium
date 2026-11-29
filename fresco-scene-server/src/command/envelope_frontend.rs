@@ -90,6 +90,8 @@ pub struct WindowSceneState {
     pub in_frame:        bool,
     /// Number of explicit frame ends received for this window.
     pub committed_frames: u64,
+    /// The owner requested frame-bound activation receipts for this window.
+    pub track_presentation: bool,
 
     /// `node_id → client_id` for every live node in this window,
     /// regardless of which op-kind map holds it. Used by
@@ -863,6 +865,12 @@ impl EnvelopeFrontend {
             control::OP_SLOT_CLEAR         => self.handle_slot_clear(msg),
             control::OP_SLOT_UPDATE_REGION => self.handle_slot_update_region(msg),
             control::OP_SCENE_FRAME_BEGIN  => self.handle_scene_frame_begin(msg),
+            control::OP_SCENE_TRACK_PRESENTATION => {
+                let id = self.check_routable(msg)?;
+                if id == 0 || !msg.payload.is_empty() { return Err(DispatchError::BadPayload); }
+                self.ensure_window_state(id).track_presentation = true;
+                Ok(Vec::new())
+            }
             control::OP_SCENE_FRAME_END    => self.handle_scene_frame_end(msg),
             control::OP_SCENE_NODE_SET     => self.handle_scene_node_set(msg),
             control::OP_SCENE_NODE_CLEAR   => self.handle_scene_node_clear(msg),

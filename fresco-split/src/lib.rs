@@ -121,7 +121,7 @@ pub enum Msg {
     /// `slot` (0 or 1) of `window` holds a new frame, sequence `seq`;
     /// `animating`: a declarative animation runs in it, so another follows
     /// at the next refresh (frescod composes at the display's rate).
-    FrameReady { window: u32, slot: u32, seq: u32, animating: bool },
+    FrameReady { window: u32, slot: u32, seq: u32, animating: bool, commit: u64 },
     /// One MIME type of the drag the next [`Msg::DragBegin`] on `window`
     /// starts (at most `fresco_protocol::drag::MAX_FORMATS`).
     DragFormat { window: u32, format: String },
@@ -505,11 +505,13 @@ impl Msg {
                 r.title(title);
                 r
             }
-            Msg::FrameReady { window, slot, seq, animating } => {
+            Msg::FrameReady { window, slot, seq, animating, commit } => {
                 let mut r = Rec::new(FRAME_READY, *window);
                 r.put(2, *slot);
                 r.put(3, *seq);
                 r.put(4, *animating as u32);
+                r.put(5, *commit as u32);
+                r.put(6, (*commit >> 32) as u32);
                 r
             }
             Msg::Client { width, height, refresh_mhz, pixels, scale_milli } => {
@@ -869,7 +871,7 @@ impl Msg {
             WINDOW_DESTROY | CLOSE | FOCUS_PARENT | FOCUS_EMBED => (0, false),
             WINDOW_MIN_SIZE => (2, false),
             GUARD => (5, false),
-            FRAME_READY => (3, false),
+            FRAME_READY => (5, false),
             GEOMETRY | MOTION => (2, false),
             SCROLL => (3, false),
             MAGNIFY => (4, false),
@@ -978,7 +980,7 @@ impl Msg {
                 },
             },
             WINDOW_TITLE => Msg::WindowTitle { window, title },
-            FRAME_READY => Msg::FrameReady { window, slot: slot(r.get(2))?, seq: r.get(3), animating: match r.get(4) { 0 => false, 1 => true, _ => return Err(Refused("flag not 0 or 1")) } },
+            FRAME_READY => Msg::FrameReady { window, slot: slot(r.get(2))?, seq: r.get(3), commit: u64::from(r.get(5)) | (u64::from(r.get(6)) << 32), animating: match r.get(4) { 0 => false, 1 => true, _ => return Err(Refused("flag not 0 or 1")) } },
             CLIENT => Msg::Client {
                 width: dim(r.get(2))?,
                 height: dim(r.get(3))?,

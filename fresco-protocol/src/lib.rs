@@ -79,6 +79,8 @@ pub mod control {
     // Scene frame boundaries
     pub const OP_SCENE_FRAME_BEGIN:  u16 = 0x0030;
     pub const OP_SCENE_FRAME_END:    u16 = 0x0031;
+    /// Track displayed commits for frame-bound prompt presses on this window.
+    pub const OP_SCENE_TRACK_PRESENTATION: u16 = 0x0032;
 
     // Scene node mutations
     pub const OP_SCENE_NODE_SET:     u16 = 0x0040;
@@ -2697,6 +2699,8 @@ pub mod activation {
         pub const CONSUME_PROMPT: u16 = 0x0904;
         /// Spend an IDENTITY press only in the sheet named by its window token.
         pub const CONSUME_IDENTITY: u16 = 0x0905;
+        /// ConsumeFramePrompt: the press must follow display of this scene commit.
+        pub const CONSUME_FRAME_PROMPT: u16 = 0x0906;
     }
 
     /// What a strip note says; frescod words it.
@@ -2774,6 +2778,12 @@ pub mod activation {
     }
 
     pub type ConsumePrompt = ConsumeWindow;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ConsumeFramePrompt {
+        pub prompt: ConsumeWindow,
+        pub commit: u64,
+    }
 
     /// Refusal reasons, for the broker's audit log.
     pub mod refusal {

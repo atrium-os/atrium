@@ -106,6 +106,8 @@ pub struct Broker {
     launch: Launch,
     /// The last good frame of every renderer-drawn window, by global id.
     frames: Mutex<HashMap<u32, Arc<fresco_compute::Frame>>>,
+    /// Held across publication and snapshot so the scene commit describes these exact bytes.
+    commits: Mutex<HashMap<u32, u64>>,
     /// Pixel mode: renderers raster their own windows (in their jails) and
     /// send pixels; the last good pixels of each window, by global id.
     pixels: bool,
@@ -191,6 +193,7 @@ impl Broker {
             screen,
             launch,
             frames: Mutex::new(HashMap::new()),
+            commits: Mutex::new(HashMap::new()),
             pixels,
             drawn: Arc::new(Mutex::new(HashMap::new())),
             spare: Mutex::new(HashMap::new()),
@@ -327,6 +330,23 @@ impl Broker {
                 ChromeMsg::Opened { .. } => return "sent a broker's record".into(),
             }
         }
+    }
+
+    /// Capture the renderer drawing and its scene commit together.
+    pub fn drawing(&self, id: u32) -> Option<(u64, crate::pack::WindowFrame)> {
+        let commits = self.commits.lock().unwrap();
+        let commit = *commits.get(&id)?;
+        let mut window = crate::pack::WindowFrame { id, ..Default::default() };
+        if self.pixels {
+            let pixels = self.pixels(id)?;
+            window.size = (pixels.width, pixels.height);
+            window.pixels = Some(pixels);
+        } else {
+            let frame = self.frame(id)?;
+            window.size = (frame.header.width, frame.header.height);
+            window.frame = Some(frame);
+        }
+        Some((commit, window))
     }
 
     /// The frame to compose for window `id`, if a renderer draws it.
@@ -670,7 +690,7 @@ impl Broker {
                     w.title = title;
                 }
             }
-            Msg::FrameReady { slot: s, animating, .. } => {
+            Msg::FrameReady { slot: s, animating, commit, .. } => {
                 if animating {
                     crate::split_animating_for(std::time::Duration::from_millis(100));
                 }
@@ -680,10 +700,12 @@ impl Broker {
                         let w = wins.get(&local).ok_or_else(|| format!("frame for unknown window {local}"))?;
                         (w.global, w.told)
                     };
+                    let mut commits = self.commits.lock().unwrap();
                     match self.take_pixels(r, local, global, width, height, s as usize) {
-                        Ok(()) => self.redraw.wake(),
+                        Ok(()) => { commits.insert(u32::from(global), commit); self.redraw.wake(); }
                         Err(e) => log::debug!("frescod: client {} window {local}: {e}", r.client_id),
                     }
+                    drop(commits);
                     r.tell(&Msg::FrameDone { window: local, slot: s }, &[])?;
                     return Ok(());
                 }
@@ -694,6 +716,8 @@ impl Broker {
                 };
                 match got {
                     (global, Ok((_, frame))) => {
+                        let mut commits = self.commits.lock().unwrap();
+                        commits.insert(u32::from(global), commit);
                         self.frames.lock().unwrap().insert(global as u32, Arc::new(frame));
                         self.redraw.wake();
                     }
@@ -905,6 +929,7 @@ impl Broker {
     fn drop_window(&self, r: &Renderer, global: u16) {
         self.spare.lock().unwrap().remove(&(global as u32));
         self.comp.lock().unwrap().destroy_with_focus_shift(global, r.client_id as u32);
+        self.commits.lock().unwrap().remove(&u32::from(global));
         self.frames.lock().unwrap().remove(&(global as u32));
         self.drawn.lock().unwrap().remove(&(global as u32));
         crate::video::VIDEOS.forget_window(global as u32);
