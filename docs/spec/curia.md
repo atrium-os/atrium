@@ -628,11 +628,41 @@ Before Back, all four 800×600 Fenestra frames matched the corresponding
 guest scanouts pixel for pixel. With the window expanded, the displayed
 536×420 pane also matched its individual child raster. After Back, the
 guest scanout and Forum showed removal, but the captured viewer still
-showed the retired child. This run verifies visible interaction and guest
-teardown; remote teardown remains open. Ordinary navigatord startup on
+showed the retired child. That first run verified visible interaction and
+guest teardown. Ordinary navigatord startup on
 this seat also requires its separate activation configuration.
 
 The signed installation was retained, powered off, on the Hostkey image
 `/home/vaahana/atrium-amd64-stock-geu09yyx/curia-seat-u2ug6hqg/curia-commissioned.raw`.
 The captures, UID receipts and pixel comparison are under
 `physical-viewport/curia/run-p9qh_4pn` in the Vaahana Hostkey evidence tree.
+
+#### Back to Apps on the same Fenestra connection
+
+A second run with the original broker traced the failure to ticket 150.
+Fenestra requested an update for Navigator's child surface 4 as its renderer
+exited. Dispatch failed. Fresco sent the new layout containing only Curia
+surface 3, but never answered the ticket. The Fenestra session received that
+layout and waited for the unfinished update before it could forward the
+layout and close the child stream. All 225,120 pixels of the former 536×420
+pane still differed from guest scanout three seconds after Back. The raw
+trace and frame pairs are in `physical-viewport/curia/back-regression/run-d4rz4at1`.
+
+Hostkey built `frescod` at `702aafb06` for FreeBSD 16.0-CURRENT. Its native
+broker regression passed in the guest over real renderer sockets and shared
+memory. After reboot, the desktop passed 17/17 checks. On one authenticated
+Fenestra TCP connection, the viewer opened Navigator's Personal pane, removed
+one test origin, removed the rest, and returned to Apps. Limen's provider UID
+50011 matched the running provider. All 19 pane checks passed.
+
+At each of the five stages (before opening, open, individual removal, bulk
+removal and Back), the viewer's entire 800×600 desktop matched the guest
+scanouts taken on either side of the snapshot. After Back, child 4 disappeared
+from both the viewer's layout and its saved window rasters. A second snapshot
+three seconds later still matched all 480,000 guest pixels. The original
+Fenestra session and viewer handled 23 frames on one connection with zero
+decoder errors. The provider jail and its data mount were released.
+
+The matched screenshots, guest checks and broker test log are in
+`physical-viewport/curia/back-regression/run-brld5stm`. The powered-off
+successor is `/home/vaahana/atrium-amd64-stock-geu09yyx/curia-back-89kyr72s/curia-commissioned.raw`.

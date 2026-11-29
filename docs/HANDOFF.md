@@ -45,7 +45,7 @@ Last updated: 2026-11-19.
 
 ## Recently finished
 
-- **Curia settings pane on Hostkey.** [Positive Fenestra and provider UID check](spec/curia.md#152-positive-settings-pane-test-on-hostkey-2026-11-29). Signed Curia opened Navigator's Personal pane through Limen. The provider UID matched and all 19 guest checks passed. Fenestra follow-up: trace removal of the child from the remote desktop after Back. The guest removed it, but the last viewer snapshot retained it.
+- **Curia settings pane on Hostkey.** [Provider UID and same-connection Fenestra teardown](spec/curia.md#back-to-apps-on-the-same-fenestra-connection). At `702aafb06`, Back to Apps released Navigator's pane and its jail. All 19 pane checks passed, and the remote desktop matched all 480,000 guest pixels after Back. The spec records the powered-off successor and capture directory.
 
 - **Godot editor and game export on Atrium, port design.** [Platform, Pergola and editor backlog](spec/godot-pergola-port.md#delivery-order-and-compatibility-claims). If commissioned, first cross-build the arm64 template and run an exported GDScript pack in a dev-app jail. The native 3D game gate adds the retained producer and mixed 2D/3D viewport.
 

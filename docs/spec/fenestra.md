@@ -1647,6 +1647,10 @@ takes the viewer's own trusted lane (the viewer's host strip, R4, stays outside 
 
 **Gates.**
 
+- On the Hostkey FreeBSD 16.0 desktop at `702aafb06`, Curia's Back to Apps
+  removed the Navigator settings child on the same viewer connection. The
+  post-Back remote frame matched all 480,000 guest pixels. See the
+  [ticket trace, native broker regression and frame comparisons](curia.md#back-to-apps-on-the-same-fenestra-connection).
 - `scripts/fenestra-loopback-check.sh` (Linux or macOS, no VM): the R1 recordings played by
   `fenestra-host-sim` to `fenestra-view` over loopback QUIC. 18/18: every window's SHA-256
   equal on the viewer, 0 bytes while idle, a reconnect resumes every held window as a
