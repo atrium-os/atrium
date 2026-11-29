@@ -78,8 +78,15 @@ pub fn with_content(text: &str, digest: &str) -> String {
 /// `opifex pack <tree> [--sign key.pem]`: index the tree, name the index in
 /// its manifest, and sign the manifest.
 pub fn pack(tree: &Path, key_pem: Option<&str>) -> Result<Manifest, String> {
+    pack_with_components(tree, key_pem, None)
+}
+
+pub fn pack_with_components(tree: &Path, key_pem: Option<&str>, inputs: Option<&Path>) -> Result<Manifest, String> {
     let text = fs::read_to_string(tree.join(MANIFEST)).map_err(|e| format!("{MANIFEST}: {e}"))?;
-    let entries = content::index_tree(tree)?;
+    let mut entries = content::index_tree(tree)?;
+    if entries.iter().any(|e| e.path == crate::revision::MARKER) { return Err("the revision marker is reserved for opifexd".into()); }
+    let manifest = Manifest::from_str(&text).map_err(|e| format!("{MANIFEST}: {e:?}"))?;
+    crate::inventory::pack(tree, &manifest, inputs, &mut entries)?;
     let idx = content::index_text(&entries);
     let digest = content::digest_text(&idx);
     let text = with_content(&text, &digest);
@@ -148,7 +155,10 @@ pub fn stage(bundle: &Path, o: &Opts) -> Result<(Manifest, PathBuf), String> {
             let want = portcullis_toml::layer::content_digest(c)
                 .ok_or_else(|| format!("[bundle] content {c:?}: sha256:<64 hex digits>"))?;
             content::read_index(bundle, want)
-                .and_then(|entries| content::place(bundle, &stage, &entries))
+                .and_then(|entries| {
+                    content::place(bundle, &stage, &entries)?;
+                    crate::inventory::verified(&stage, &entries, m.entry()).map(|_| ())
+                })
                 .and_then(|()| copy_top(bundle, &stage))
         }
         None if o.require_content => Err(format!(
@@ -163,6 +173,10 @@ pub fn stage(bundle: &Path, o: &Opts) -> Result<(Manifest, PathBuf), String> {
     if let Err(e) = res {
         let _ = fs::remove_dir_all(&stage);
         return Err(e);
+    }
+    if stage.join(crate::revision::MARKER).symlink_metadata().is_ok() {
+        let _ = fs::remove_dir_all(&stage);
+        return Err("the revision marker is reserved for opifexd".into());
     }
     Ok((m, stage))
 }

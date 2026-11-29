@@ -15,6 +15,10 @@ pub const MAX_LINE: usize = 64 * 1024;
 pub enum Request {
     /// What is installed.
     Installed,
+    AppUpdates { #[serde(default)] after: String },
+    CheckAppUpdates,
+    ComponentUsers { project: String, #[serde(default)] after: String },
+    Components { id: String, #[serde(default)] offset: usize, #[serde(default)] revision: String },
     /// What the catalog says about an id (no network). `for_uid`: from the
     /// sheet or root, describe it as that person sees the catalogs (their
     /// own added catalogs too); ignored from anyone else.
@@ -40,6 +44,7 @@ pub enum Request {
     InstallLocalApproved { token: String, manifest_sha256: String, for_uid: u32 },
     Uninstall { id: String },
     Rollback { id: String },
+    ConfirmRollback { id: String, current: String, target: String },
     /// Installed apps with a newer release, and what will happen to each.
     Updates,
     /// A person's care for one app's updates: `"notify"` (wait for me) or
@@ -106,6 +111,8 @@ pub struct Described {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "answer", rename_all = "snake_case")]
 pub enum Response {
+    AppUpdates { rows: Vec<crate::health::AppStatus> },
+    Components { revision: String, available: bool, rows: Vec<crate::inventory::Detail>, next: Option<usize> },
     Installed { apps: Vec<crate::installed::Record> },
     Described { app: Described },
     /// A side-load held for the sheet: what it is, and the token that installs it.
@@ -125,13 +132,15 @@ pub enum Response {
 
 /// Ask opifexd (`OPIFEX_SOCKET`, else [`SOCKET`]) one thing.
 pub fn ask(req: &Request) -> Result<Response, String> {
-    use std::io::{BufRead, Write};
+    use std::io::{BufRead, Read, Write};
     let sock = std::env::var("OPIFEX_SOCKET").unwrap_or_else(|_| SOCKET.into());
     let mut s = std::os::unix::net::UnixStream::connect(&sock).map_err(|e| format!("opifexd ({sock}): {e}"))?;
+    s.set_read_timeout(Some(std::time::Duration::from_secs(30))).map_err(|e| e.to_string())?;
     let mut line = serde_json::to_string(req).map_err(|e| e.to_string())?;
     line.push('\n');
     s.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
     let mut out = String::new();
-    std::io::BufReader::new(s).read_line(&mut out).map_err(|e| e.to_string())?;
+    std::io::BufReader::new(s).take(16 * 1024 * 1024 + 1).read_line(&mut out).map_err(|e| e.to_string())?;
+    if out.len() > 16 * 1024 * 1024 || !out.ends_with('\n') { return Err("incomplete or oversized Opifex reply".into()); }
     serde_json::from_str::<Response>(out.trim()).map_err(|e| format!("opifexd: {e}"))
 }

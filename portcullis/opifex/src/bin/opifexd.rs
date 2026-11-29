@@ -123,6 +123,10 @@ fn main() {
         },
         lock: Mutex::new(()),
     });
+    if let Err(e) = opifex::revision::recover(&d.root, &d.state) {
+        eprintln!("opifexd: recovering active revision: {e}");
+        std::process::exit(1);
+    }
     // Base files in app trees: a base update since the last start is caught
     // here even if its installer didn't run `opifex refresh-base`.
     {

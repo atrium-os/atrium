@@ -524,6 +524,8 @@ fn launch_inner(
         return Err(LaunchError::Failed("persona", "invalid persona name".into()));
     }
     let tree = PathBuf::from(APPS_DIR).join(app_id);
+    let activation = portcullis_mounts::hold_installed(&tree)
+        .map_err(|e| LaunchError::Failed("activation", e.to_string()))?;
     if !tree.exists() {
         return Err(LaunchError::Failed("manifest",
             format!("app id {app_id:?} not installed at {}", tree.display())));
@@ -544,6 +546,13 @@ fn launch_inner(
     let manifest = Manifest::from_str(&text)
         .map_err(|e| LaunchError::Failed("manifest",
                  format!("parse error: {e}")))?;
+    let pane_data = manifest.roles.as_ref().filter(|r| r.implements.iter().any(|n| n == "app-settings"))
+        .and_then(|r| r.app_settings.as_ref()).map(|s| s.data.clone())
+        .filter(|_| document.is_none() && portcullis_overlay::home_of(user).is_some());
+    if let Some(data) = &pane_data {
+        portcullisd::pane::bundle_has_none(&tree, data)
+            .map_err(|e| LaunchError::Failed("pane data", e.to_string()))?;
+    }
     let listen_of = crate::listen_run::ListenOf::of(user, &manifest, &text, persona);
     let calendar_window = if app_id == crate::calendar::APP {
         if manifest.app.id != app_id {
@@ -707,6 +716,10 @@ fn launch_inner(
                                     jail_path.to_str().unwrap()]) {
         return Err(LaunchError::Failed("mount", format!("nullfs: {e}")));
     }
+    if let Err(e) = portcullis_mounts::record_lower_revision(&tree, &jail_path) {
+        eprintln!("portcullisd: running revision unknown for {app_id}: {e}");
+    }
+    drop(activation);
     if let Err(e) = run("mount", &["-t", "unionfs",
                                     overlay_dir.to_str().unwrap(),
                                     jail_path.to_str().unwrap()]) {
@@ -832,11 +845,8 @@ fn launch_inner(
     /* An app with a settings pane (curia.md §15.1): the folder its pane
      * works on is not in its overlay but in the persona's key group, at the
      * path its manifest names, so the pane never reaches the overlay. */
-    let pane_data = manifest.roles.as_ref().filter(|r| r.implements.iter().any(|n| n == "app-settings"))
-        .and_then(|r| r.app_settings.as_ref()).map(|s| s.data.clone());
-    if let Some(data) = pane_data.filter(|_| document.is_none() && portcullis_overlay::home_of(user).is_some()) {
-        let placed = portcullisd::pane::bundle_has_none(&tree, &data)
-            .and_then(|_| portcullisd::pane::folder(user, persona, app_id, app_uid))
+    if let Some(data) = pane_data {
+        let placed = portcullisd::pane::folder(user, persona, app_id, app_uid)
             .and_then(|dir| portcullisd::pane::mountpoint(&jail_path, &data).map(|mp| (dir, mp)));
         match placed {
             Ok((dir, mp)) => jc.add_mount(&dir, &mp, "nullfs", &["rw", "nosuid", "noexec"]),

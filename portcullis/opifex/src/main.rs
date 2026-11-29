@@ -14,7 +14,7 @@
 //! left alone, though they are still walked for their own dependencies.)
 //!
 //! ```text
-//! opifex pack <bundle-dir> [--sign <key.pem>]
+//! opifex pack <bundle-dir> [--components <build.tsv>] [--sign <key.pem>]
 //! opifex install <bundle-dir> [--allow-unsigned] [--root <dir>] [--sysroot <dir>]
 //! opifex list                 [--root <dir>]
 //! opifex uninstall <app-id>   [--root <dir>]
@@ -85,7 +85,7 @@ fn main() -> ExitCode {
         "catalog"   => catalog::cmd(&args[2..]),
         "token"     => token::cmd(&args[2..]),
         "sign"      => cmd_sign(&args[2..]),
-        "describe" | "search" | "installed" | "get" | "sync" | "remove" | "side-load"
+        "component-users" | "components" | "app-updates" | "describe" | "search" | "installed" | "get" | "sync" | "remove" | "side-load"
         | "updates" | "update-care" | "tick" | "refresh-base" | "catalogs" | "follow" | "unfollow" => ask_daemon(&args[1..]),
         "help" | "-h" | "--help" => { usage(); Ok(()) }
         other => { eprintln!("opifex: unknown command: {other}"); usage(); return ExitCode::from(2); }
@@ -100,7 +100,7 @@ fn usage() {
     eprintln!(
         "Usage: opifex <command> [args]\n\n\
          Commands:\n  \
-           pack <bundle-dir> [--sign <key.pem>]\n      \
+           pack <bundle-dir> [--components <build.tsv>] [--sign <key.pem>]\n      \
              Index every file, name the index in atrium.toml, sign it.\n  \
            archive <packed-dir> <out.insula>   Write the .insula archive (INSB v2).\n  \
            unarchive <file.insula> <new-dir>   Unpack one (the publishing pipeline; not sandboxed).\n  \
@@ -129,13 +129,17 @@ fn usage() {
              A catalog of your own (§6.5): apps only, under domains its publishers prove.\n  \
            sign <dir>… --key <key> [--expect <list>] | sign --list <dir>…\n      \
              Sign packed manifests built elsewhere; --expect: only if a second build matches.\n  \
+           catalog sign-advisory <body.json> <out> --key <issuer-key>\n  \
+           catalog sign-advisories <snapshot.json> <out> --key <catalog-key>\n  \
            token list --module <pkcs11 lib> | token pub <key file>\n  \
            token ref --module <lib> --serial <s> --id <hex> --out <key file> [--pub <pem>]\n      \
              Keys on hardware tokens (YubiKey PIV): a key file names one; any --key/--sign takes it.\n  \
            token agent [--comment <c>] --out <key file> [--pub <pem>]\n      \
              A P-256 key in Arca, through the SSH agent (arca-ssh new --p256); signs like a PEM.\n\n\
          Through opifexd (OPIFEX_SOCKET, default /atrium/sockets/opifex/opifex.sock):\n  \
-           describe <id> | search <text> | installed\n  \
+           describe <id> | search <text> | installed | app-updates [after-id]\n  \
+           component-users <project> [after-id]   list apps containing a component\n  \
+           components <id> [offset revision]   page through installed component and base records\n  \
            get <id>            install the newest catalog release (root)\n  \
            side-load <path>    install a bundle folder or .insula file (root)\n  \
            remove <id> | sync [https://… | <catalog-dir>]   (root; no argument: the network)\n  \
@@ -177,9 +181,11 @@ fn take_root(args: &[String]) -> (PathBuf, PathBuf, Vec<String>) {
 fn cmd_pack(args: &[String]) -> Result<(), String> {
     let mut tree = None;
     let mut sign = None;
+    let mut inputs = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
+            "--components" => inputs = Some(Path::new(it.next().ok_or("--components needs a build inventory")?)),
             "--sign" => sign = Some(it.next().ok_or("--sign needs a key file")?.clone()),
             o if o.starts_with("--") => return Err(format!("pack: unknown flag {o}")),
             o => tree = Some(o.to_string()),
@@ -187,7 +193,7 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
     }
     let tree = tree.ok_or("pack: missing <bundle-dir>")?;
     let key = match sign { Some(k) => Some(std::fs::read_to_string(&k).map_err(|e| format!("{k}: {e}"))?), None => None };
-    let m = app::pack(Path::new(&tree), key.as_deref())?;
+    let m = app::pack_with_components(Path::new(&tree), key.as_deref(), inputs)?;
     println!("opifex: packed {} ({}){}", m.app.id,
              m.bundle.as_ref().and_then(|b| b.content.clone()).unwrap_or_default(),
              if key.is_some() { ", signed" } else { ", NOT signed" });
@@ -226,6 +232,19 @@ fn cmd_sign(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Bootstrap installs and daemon activations share the same writer lock.
+fn legacy_lock(root: &Path) -> Result<std::fs::File, String> {
+    let lock = portcullis_mounts::revision_lock(root, true).map_err(|e| e.to_string())?;
+    let state = std::env::var_os("OPIFEX_STATE").map(PathBuf::from)
+        .or_else(|| (root == Path::new(DEFAULT_ROOT)).then(|| PathBuf::from(portcullis_trust::OPIFEX_STATE)));
+    if let Some(dir) = state {
+        if dir.join(opifex::revision::JOURNAL).try_exists().map_err(|e| e.to_string())? {
+            return Err("package activation pending recovery by opifexd".into());
+        }
+    }
+    Ok(lock)
+}
+
 fn cmd_install(args: &[String]) -> Result<(), String> {
     let (root, sysroot, rest) = take_root(args);
     let mut allow_unsigned = false;
@@ -239,6 +258,12 @@ fn cmd_install(args: &[String]) -> Result<(), String> {
     }
     let bundle = PathBuf::from(src.ok_or("install: missing <bundle-dir>")?);
 
+    if root == Path::new(DEFAULT_ROOT) && !allow_unsigned && (Path::new(opifex::proto::SOCKET).exists() || std::env::var_os("OPIFEX_SOCKET").is_some()) {
+        let path = bundle.canonicalize().map_err(|e| e.to_string())?;
+        return ask_daemon(&["side-load".into(), path.to_str().ok_or("invalid bundle path")?.into()]);
+    }
+
+    let _switch = legacy_lock(&root)?;
     // 1–2. Manifest, trust gate (the same one portcullisd applies at launch),
     //      and every file against the signed content index, into staging.
     let trust = portcullis_trust::Trust::load();
@@ -251,6 +276,10 @@ fn cmd_install(args: &[String]) -> Result<(), String> {
     };
     let (manifest, stage) = app::stage(&bundle, &opts)?;
     let id = manifest.app.id.clone();
+    if root.join("apps").join(&id).join(opifex::revision::MARKER).try_exists().map_err(|e| e.to_string())? {
+        std::fs::remove_dir_all(&stage).map_err(|e| e.to_string())?;
+        return Err("this app is managed by opifexd; use opifex side-load".into());
+    }
     let entry = manifest.entry();
 
     // 3. Make it self-contained for its jail: resolve every program's lib closure +
@@ -281,6 +310,9 @@ fn ask_daemon(args: &[String]) -> Result<(), String> {
         "describe" => Request::Describe { id: arg(1)?, for_uid: None },
         "search" => Request::Search { text: arg(1)? },
         "installed" => Request::Installed,
+        "component-users" => Request::ComponentUsers { project: arg(1)?, after: args.get(2).cloned().unwrap_or_default() },
+        "components" => Request::Components { id: arg(1)?, offset: args.get(2).map(|s| s.parse()).transpose().map_err(|_| "invalid offset")?.unwrap_or(0), revision: args.get(3).cloned().unwrap_or_default() },
+        "app-updates" => Request::AppUpdates { after: args.get(1).cloned().unwrap_or_default() },
         "get" => Request::Install { id: arg(1)? },
         "side-load" => Request::InstallLocal { path: std::fs::canonicalize(arg(1)?).map_err(|e| e.to_string())?.display().to_string() },
         "remove" => Request::Uninstall { id: arg(1)? },
@@ -307,6 +339,8 @@ fn ask_daemon(args: &[String]) -> Result<(), String> {
     };
     match opifex::proto::ask(&req)? {
         Response::Error { message } => Err(message),
+        Response::AppUpdates { rows } => { println!("{}", serde_json::to_string(&rows).map_err(|e| e.to_string())?); Ok(()) }
+        answer @ Response::Components { .. } => { println!("{}", serde_json::to_string(&answer).map_err(|e| e.to_string())?); Ok(()) }
         Response::Installed { apps } => {
             for a in apps { println!("  {:<32} {:<10} {}", a.id, a.version, a.source); }
             Ok(())
@@ -377,6 +411,23 @@ fn ask_daemon(args: &[String]) -> Result<(), String> {
 fn cmd_rollback(args: &[String]) -> Result<(), String> {
     let (root, _sysroot, rest) = take_root(args);
     let id = rest.first().ok_or("rollback: missing <app-id>")?;
+    if !portcullis_toml::validate::is_valid_app_id(id) { return Err("invalid app id".into()); }
+    let switch = legacy_lock(&root)?;
+    if root.join("apps").join(id).join(opifex::revision::MARKER).try_exists().map_err(|e| e.to_string())? || std::env::var_os("OPIFEX_SOCKET").is_some() {
+        drop(switch);
+        let req = match rest.as_slice() {
+            [_] => opifex::proto::Request::Rollback { id: id.clone() },
+            [_, flag, current, target] if flag == "--confirm" => opifex::proto::Request::ConfirmRollback {
+                id: id.clone(), current: current.clone(), target: target.clone(),
+            },
+            _ => return Err("rollback <id> [--confirm <current> <target>]".into()),
+        };
+        return match opifex::proto::ask(&req)? {
+            opifex::proto::Response::Done { id, version } => { println!("{id} rolled back to {version}"); Ok(()) }
+            opifex::proto::Response::Error { message } => Err(message),
+            _ => Err("unexpected rollback response".into()),
+        };
+    }
     let dest = app::rollback(&root, id)?;
     println!("opifex: {id} rolled back -> {}", dest.display());
     Ok(())
@@ -530,6 +581,15 @@ fn cmd_list(args: &[String]) -> Result<(), String> {
 fn cmd_uninstall(args: &[String]) -> Result<(), String> {
     let (root, _sysroot, rest) = take_root(args);
     let id = rest.first().ok_or("uninstall: missing <app-id>")?;
+    let switch = legacy_lock(&root)?;
+    if !portcullis_toml::validate::is_valid_app_id(id) { return Err("invalid app id".into()); }
+    if root.join("apps").join(id).join(opifex::revision::MARKER).try_exists().map_err(|e| e.to_string())? {
+        drop(switch);
+        ask_daemon(&["remove".into(), id.clone()])?;
+        let overlay = root.join("overlays").join(id);
+        if overlay.try_exists().map_err(|e| e.to_string())? { std::fs::remove_dir_all(overlay).map_err(|e| e.to_string())?; }
+        return Ok(());
+    }
     let mut removed = false;
     for p in [root.join("apps").join(id), root.join("overlays").join(id), app::state(&root).join("prev").join(id)] {
         if p.exists() {

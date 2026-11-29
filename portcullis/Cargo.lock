@@ -1095,6 +1095,7 @@ dependencies = [
  "libc",
  "nuntius",
  "opifex-catalog",
+ "portcullis-mounts",
  "portcullis-peer",
  "portcullis-sig",
  "portcullis-token",

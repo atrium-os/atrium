@@ -32,7 +32,7 @@ Commands:
       function in the worker and lists the core's calls to it to replace
       with <name>_worker::call. --json: what changed, for Artifex.
   bundle [--arch amd64|aarch64] [--sign <key.pem>] [--out <dir>]
-         [--sysroot <dir>] [--no-strip] [--json] [-- cargo build args]
+         [--sysroot <dir>] [--no-strip] [--components <inventory>] [--json] [-- cargo build args]
       Build release and write an installable bundle: atrium.toml, the core
       and each worker at their entries, the icon, and every library they
       need with the loader (read from the programs, never run). Then
@@ -305,6 +305,7 @@ fn build_programs(progs: &[cargo_atrium::programs::Program], release: bool, cros
         if let Some(m) = &b.manifest {
             c.arg("--manifest-path").arg(m);
         }
+        c.env("CARGO_UNSTABLE_SBOM", "true").env("CARGO_BUILD_SBOM", "true");
         c.args(&b.args).args(args);
         match c.status() {
             Ok(s) if s.success() => {}
@@ -323,9 +324,35 @@ fn build_programs(progs: &[cargo_atrium::programs::Program], release: bool, cros
     }).collect())
 }
 
+/// Cargo's SBOM precursor describes the graph for this executable and target.
+fn cargo_components(path: &Path, entry: &str) -> Result<String, String> {
+    use std::collections::BTreeSet;
+    let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    if doc["version"].as_u64() != Some(1) { return Err("unsupported Cargo SBOM version".into()); }
+    let crates = doc["crates"].as_array().ok_or("missing crates")?;
+    let mut pending = vec![doc["root"].as_u64().ok_or("missing root")?];
+    let mut seen = BTreeSet::new();
+    let mut rows = BTreeSet::new();
+    while let Some(i) = pending.pop() {
+        if !seen.insert(i) { continue; }
+        let unit = usize::try_from(i).ok().and_then(|i| crates.get(i)).ok_or("invalid Cargo SBOM index")?;
+        let id = unit["id"].as_str().ok_or("missing Cargo package id")?;
+        if let Some((name, version)) = id.strip_prefix("registry+https://github.com/rust-lang/crates.io-index#")
+            .and_then(|id| id.split_once('@')) {
+            rows.insert(format!("component\tio.crates:{name}\t{version}\t-\t{entry}\n"));
+        }
+        for edge in unit["dependencies"].as_array().ok_or("missing dependency list")? {
+            if edge["kind"] == "normal" { pending.push(edge["index"].as_u64().ok_or("invalid dependency")?); }
+        }
+    }
+    Ok(rows.into_iter().collect())
+}
+
 fn cmd_bundle(args: &[String]) -> ExitCode {
     use cargo_atrium::{bundle, cross};
     let (mut arch, mut sign, mut out, mut sysroot, mut json, mut rest) = (None, None, None, None, false, Vec::new());
+    let mut components = None;
     let mut strip = true;
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -335,6 +362,10 @@ fn cmd_bundle(args: &[String]) -> ExitCode {
             "--out" => out = it.next().map(PathBuf::from),
             "--sysroot" => sysroot = it.next().map(PathBuf::from),
             "--json" => json = true,
+            "--components" => match it.next() {
+                Some(path) => components = Some(PathBuf::from(path)),
+                None => { eprintln!("--components needs a build inventory"); return ExitCode::from(2); }
+            },
             "--no-strip" => strip = false,
             "--" => rest.extend(it.by_ref().cloned()),
             o => {
@@ -485,6 +516,22 @@ fn cmd_bundle(args: &[String]) -> ExitCode {
             return fail(e);
         }
     }
+    if !prebuilt && components.is_none() {
+        let mut inventory = String::from("atrium-components-v1\n");
+        for (entry, binary) in &built {
+            inventory.push_str(&format!("component\tapp:{id}\t{version}\t-\t{entry}\npartial\t{entry}\n"));
+            let sbom = binary.with_added_extension("cargo-sbom.json");
+            if sbom.exists() {
+                match cargo_components(&sbom, entry) {
+                    Ok(rows) => inventory.push_str(&rows),
+                    Err(e) => return fail(format!("{}: {e}", sbom.display())),
+                }
+            }
+        }
+        let path = tree.join("components.index");
+        if let Err(e) = std::fs::write(&path, inventory) { return fail(e.to_string()); }
+        components = Some(path);
+    }
     // 4. Pack, sign, archive.
     let path = std::env::var("PATH").unwrap_or_default();
     let opifex = std::env::var_os("OPIFEX").map(PathBuf::from)
@@ -507,6 +554,7 @@ fn cmd_bundle(args: &[String]) -> ExitCode {
             let mut c = Command::new(op);
             quiet(&mut c);
             c.arg("pack").arg(&tree);
+            if let Some(path) = &components { c.arg("--components").arg(path); }
             if let Some(k) = &sign {
                 c.arg("--sign").arg(k);
             }

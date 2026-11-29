@@ -362,3 +362,78 @@ tmpfs /var/run/portcullis-exec/w tmpfs rw 0 0
         assert_eq!(v.iter().filter(|p| p.ends_with("jails/w")).count(), 2, "{v:?}");
     }
 }
+
+/// Save the revision visible on the read-only lower mount before an app's
+/// writable overlay hides it. Mount ids distinguish successive uses of a path.
+pub const REVISION_MARKER: &str = ".opifex-revision";
+const LIVE_REVISIONS: &str = "/var/run/atrium/opifex-mounts";
+
+/// Hold this from before reading the manifest until its lower mount has a receipt.
+/// Activation takes the exclusive side of the same host-owned lock.
+pub fn revision_lock(root: &Path, exclusive: bool) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = root.join("opifex");
+    std::fs::create_dir_all(&dir)?;
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
+        .custom_flags(libc::O_NOFOLLOW).mode(0o600).open(dir.join("activation.lock"))?;
+    if exclusive { file.lock()?; } else { file.lock_shared()?; }
+    Ok(file)
+}
+
+pub fn hold_installed(tree: &Path) -> std::io::Result<Option<std::fs::File>> {
+    let root = Path::new("/var/lib/atrium");
+    if tree.parent() != Some(root.join("apps").as_path()) { return Ok(None); }
+    let lock = revision_lock(root, false)?;
+    if Path::new("/var/db/atrium/opifex/activating.json").try_exists()? {
+        return Err(std::io::Error::other("package activation pending recovery"));
+    }
+    Ok(Some(lock))
+}
+
+fn receipt_path(mount: &sys::Mount) -> PathBuf {
+    Path::new(LIVE_REVISIONS).join(format!("{:08x}-{:08x}", mount.id[0], mount.id[1]))
+}
+
+/// The caller excludes new lower mounts while collecting the kernel snapshot.
+pub fn prune_revision_receipts(mounts: &[sys::Mount]) -> std::io::Result<()> {
+    let dir = Path::new(LIVE_REVISIONS);
+    if !dir.try_exists()? { return Ok(()); }
+    let live: std::collections::BTreeSet<_> = mounts.iter().map(receipt_path).collect();
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        if e.file_type()?.is_file() && !live.contains(&e.path()) { std::fs::remove_file(e.path())?; }
+    }
+    Ok(())
+}
+
+pub fn mounted_revision(mount: &sys::Mount) -> Option<String> {
+    std::fs::read_to_string(receipt_path(mount)).ok()
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+pub fn record_lower_revision(tree: &Path, at: &Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Read, Write};
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    if tree.parent() != Some(Path::new("/var/lib/atrium/apps")) { return Ok(()); }
+    let mount = sys::mounts().and_then(|m| m.into_iter().find(|m| m.at == at && m.kind == Path::new("nullfs") && m.from == tree))
+        .ok_or_else(|| Error::other("lower mount missing from kernel mount list"))?;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(LIVE_REVISIONS)?;
+    let path = receipt_path(&mount);
+    match std::fs::remove_file(&path) {
+        Ok(()) => (), Err(e) if e.kind() == ErrorKind::NotFound => (), Err(e) => return Err(e),
+    }
+    let marker = at.join(REVISION_MARKER);
+    let file = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(marker) {
+        Ok(f) if f.metadata()?.is_file() => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        _ => return Err(Error::other("invalid installed revision marker")),
+    };
+    let mut revision = String::new();
+    file.take(65).read_to_string(&mut revision)?;
+    if revision.len() != 64 || !revision.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::other("invalid installed revision"));
+    }
+    let mut out = std::fs::OpenOptions::new().write(true).create(true).truncate(true)
+        .mode(0o600).custom_flags(libc::O_NOFOLLOW).open(path)?;
+    out.write_all(revision.as_bytes())
+}

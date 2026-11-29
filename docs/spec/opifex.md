@@ -716,7 +716,7 @@ to the tree revision so an update, base refresh or rollback can switch tree and 
 together and recover the same pair after an interruption. From those records Opifex can
 answer both “what does this app contain?” and “which apps contain this component?” locally.
 
-**Security advisories.** Catalogs carry signed advisories in the checked log (§6.3).
+**Security advisories.** Catalogs publish separately signed advisory metadata alongside the v1 package log (§6.3).
 Each names an issuer, advisory id, component, affected releases or builds, and known fixed
 builds when available. A publisher can attest a backport for its own exact build even
 when the upstream version string stays the same. Honor each issuer only within its
@@ -753,6 +753,40 @@ both appear in Curia. Update just the first app while it runs. Verify its transi
 from **Reopen** to **Updated** on relaunch, the second app still awaiting its publisher,
 and a warning on rollback. Include a side-load without an inventory and an expired
 catalog to exercise the coverage and freshness states.
+
+#### Phase 1 review decisions (2026-11-29)
+
+- **Identity and coverage.** Use a namespaced component id, including a distinct id for a
+  fork. Match an upstream version or revision by exact equality. Bind each claim to the
+  architecture and signed digest of its containing file. Several static components can
+  name the same worker. List outputs with incomplete provenance. Only a trusted base
+  advisory mapping a base path and exact file digest can identify an affected base build.
+- **Advisory continuity.** Publish advisory metadata separately from the v1 package log,
+  under the same pinned catalog trust. A v1 client must continue to sync and install an
+  ordinary update after the catalog publishes an advisory. Match upstream statements
+  only inside the issuer's verified component namespace. A bundle publisher may attest
+  a fix only for its own exact app build. Only the original issuer or its authenticated
+  successor can amend or withdraw its advisory. Record last success, failure and signed
+  expiry separately for each catalog and advisory source. Keep known findings visible
+  while offline. Exercise replay, key rotation, withdrawal and two independently expiring
+  catalogs. Advisory signing grants no authority to install code.
+- **Activation and recovery.** Persist the full immutable revision record (including
+  architecture, manifest, content index, archive identity, origin, signer and base
+  digests) before activation. One durable commit decision selects tree and record.
+  Recover an interrupted activation before serving queries or admitting a launch.
+  Interrupt install, base refresh and rollback at each record write and rename. After
+  restart assert the exact files and record agree, including base hashes.
+- **Live revisions.** At launch associate each jail, including one-shot workers, with
+  the tree it actually mounted. Keep that identity until the jail exits. Also update
+  the second app in the gate and hold its old worker alive across the parent relaunch.
+  Curia must still show **Reopen** until the worker exits. If live evidence is
+  unavailable, show **Running revision unknown**.
+- **Who can see and approve.** Opifex resolves Curia's peer uid to the person and
+  filters app rows, source names and advisory details at the service boundary. Test
+  with two people and a private catalog. Capability increases and publisher recovery
+  use the existing sheet and its exact manifest digest. Rollback retains the admin
+  requirement. Show known target findings before approval and bind approval to both
+  current and target revisions. Refusal or a changed target leaves the app in place.
 
 ### 11.2 Phase 2 — Opt-in shared runtimes
 
@@ -978,8 +1012,7 @@ font on demand and a driver from a `nobody` device's notice.
   announced once. Praeco: opifexd posts on `PRAECO_SOCKET` as a system poster, so praecod
   needs `PRAECO_SYSTEM_POSTERS=0:Updates` (opifexd is root).
 - `opifex updates`, `opifex update-care <id> notify|auto`, `opifex tick`.
-- Not yet: Curia's Updates page (Curia's owner: it reads `Updates` and sends the person to the
-  sheet for an ask); batched admin approval for
+- Curia App updates shipped in §14.12. C5 deferred batched admin approval for
   platform kinds (C6, with the kinds); **key rotation and recovery move to C7**, where
   publisher keys other than the platform's first appear: until then the only publisher is
   the platform key, which rotates through `root.toml` (2-of-3).
@@ -1228,6 +1261,64 @@ opifexd, and `fdpass`.)
   written), opifexd test `base_files_follow_the_base` (refresh swaps once; a rollback gets the
   current rtld). Not yet run in the VM. Nothing installs the base yet: its installer must run
   `opifex refresh-base`.
+
+### 14.12 App updates phase 1 as built (2026-11-29)
+
+`opifex pack <tree> [--components build.tsv] [--sign key.pem]` writes
+`components.index` before hashing the content index and signing the manifest.
+The input starts with `atrium-components-v1`. Each following line has tab-separated fields.
+
+| Row | Fields following the row type |
+|---|---|
+| `component` | Namespaced project id, exact upstream revision, patch id or `-`, path to the containing regular file |
+| `partial` | Path to an output whose component provenance is incomplete |
+
+Several components may name one worker. The checker resolves each path to its signed
+file digest. It enforces 256 KiB and 4,096 rows. The packer marks unidentified executable
+and library inputs partial. `cargo atrium bundle` reads each executable's Cargo SBOM
+precursor, follows its normal dependency edges, and emits `io.crates:<name>` for crates.io
+artifacts. It keeps native, local and otherwise unidentified inputs partial. A build
+with more complete provenance can pass its own inventory through `--components`.
+
+Catalogs serve `advisories-v1.json` next to the v1 log. An issuer signs a JSON body
+with `opifex catalog sign-advisory <input> <output> --key <issuer-key>`. Its fields
+are `issuer`, `id`, `sequence`, `component`, and an `affected` array of exact
+revisions or `sha256:<file digest>` selectors. A `base:<path>` statement uses
+the base file's bare SHA-256. A publisher can set `app` and list exact signed
+manifest digests under `fixed`. To attest a backport for an upstream notice,
+set `addresses` to its issuer and id, with an empty `affected` list. The original
+issuer or its authenticated successor can increase the sequence and set `withdrawn`.
+The catalog signs the enclosing `name`, monotonic `serial`, Unix `expires` and
+signed `notices` array with `opifex catalog sign-advisories <input> <output> --key <catalog-key>`.
+The client enforces a 1 MiB feed and a maximum validity of 14 days. A failed check
+preserves previously authenticated findings and exposes its own freshness state.
+
+Each managed tree carries a host-written marker naming an immutable receipt. Activation
+syncs the staged files, records a recoverable decision and switches the tree and
+installed record under an exclusive lock. App and worker launchers hold its shared
+side from manifest verification through the read-only lower mount. Kernel mount ids
+identify lower trees that are still in use. A missing receipt yields an unknown
+running revision. The daily round and base refresh reclaim unused trees and receipts.
+A legacy install keeps its coverage marked unavailable. On its first managed update
+Opifex saves the old active receipt for rollback. A previous tree left by an older
+installer without a receipt requires reinstalling its signed release.
+
+`opifex app-updates [after-id]` returns the same person-scoped rows as Curia.
+`opifex components <id> [offset revision]` pages the component, coverage and base
+records for an exact installation. `opifex component-users <project> [after-id]`
+lists visible apps containing that component. Curia checks visible catalogs on opening the page,
+coalesces repeat checks for five minutes and reads local status while the page is open.
+The Review button opens the existing install sheet. A rollback with a known affected
+target or added capabilities requires an administrator to confirm the exact current
+and staged target receipt digests.
+
+The host tests cover side-loads, private catalog visibility, key rotation, withdrawals,
+replay, stale feeds, backports, base digests, component paging and activation recovery.
+`scripts/vm-opifex-inventory-check.sh` exercises signed installs on arm64 FreeBSD,
+holds one-shot jails across updates and parent relaunch, and renders the Curia page.
+The pre-inventory FreeBSD client and daemon also synced a four-release catalog with
+the companion feed and installed its signed version 2 bundle. Shared runtimes are
+specified in §11.2.
 
 ## 15. Decisions, with recommendations
 

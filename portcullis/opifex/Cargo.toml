@@ -30,6 +30,7 @@ name = "opifex-fetch"
 path = "src/bin/opifex-fetch.rs"
 
 [dependencies]
+portcullis-mounts = { path = "../portcullis-mounts" }
 portcullis-toml = { path = "../portcullis-toml" }
 portcullis-sig  = { path = "../portcullis-sig" }
 portcullis-token = { path = "../portcullis-token" }

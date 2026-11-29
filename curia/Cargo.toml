@@ -15,6 +15,8 @@ name = "curia"
 path = "src/main.rs"
 
 [dependencies]
+opifex = { path = "../portcullis/opifex" }
+opifex-sheet = { path = "../opifex-sheet" }
 pergola = { path = "../pergola" }
 limen = { path = "../limen" }
 fresco-client = { path = "../fresco-client" }

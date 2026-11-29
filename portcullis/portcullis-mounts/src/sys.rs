@@ -6,10 +6,16 @@
 
 use std::path::{Path, PathBuf};
 
-/// Every mount point on the machine, from getfsstat(2). `None` if the call
-/// failed or isn't here.
+/// Kernel identity of a mounted filesystem. Stacked mounts at one path
+/// retain distinct ids until they are unmounted.
+pub struct Mount {
+    pub from: PathBuf,
+    pub at: PathBuf,
+    pub kind: PathBuf,
+    pub id: [i32; 2],
+}
 #[cfg(target_os = "freebsd")]
-pub fn mount_points() -> Option<Vec<PathBuf>> {
+pub fn mounts() -> Option<Vec<Mount>> {
     use std::os::unix::ffi::OsStrExt;
     /// struct statfs as FreeBSD 12 and later lay it out (STATFS_VERSION
     /// 0x20140518). Declared here because the libc crate, built for a
@@ -41,16 +47,24 @@ pub fn mount_points() -> Option<Vec<PathBuf>> {
         // SAFETY: the kernel filled `got` entries.
         unsafe { buf.set_len(got) };
         if buf.iter().any(|s| s.f_version != STATFS_VERSION) { return None }
-        return Some(buf.iter().map(|s| {
-            let end = s.f_mntonname.iter().position(|b| *b == 0).unwrap_or(s.f_mntonname.len());
-            PathBuf::from(std::ffi::OsStr::from_bytes(&s.f_mntonname[..end]))
+        let path = |bytes: &[u8]| {
+            let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+            PathBuf::from(std::ffi::OsStr::from_bytes(&bytes[..end]))
+        };
+        return Some(buf.iter().map(|s| Mount {
+            from: path(&s.f_mntfromname), at: path(&s.f_mntonname),
+            kind: path(&s.f_fstypename), id: s.f_fsid,
         }).collect());
     }
     None
 }
 
 #[cfg(not(target_os = "freebsd"))]
-pub fn mount_points() -> Option<Vec<PathBuf>> { None }
+pub fn mounts() -> Option<Vec<Mount>> { None }
+
+pub fn mount_points() -> Option<Vec<PathBuf>> {
+    Some(mounts()?.into_iter().map(|m| m.at).collect())
+}
 
 #[cfg(target_os = "freebsd")]
 fn cpath(p: &Path) -> std::io::Result<std::ffi::CString> {

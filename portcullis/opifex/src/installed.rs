@@ -40,6 +40,22 @@ pub struct Record {
     /// (opifex.md §7.5).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub base: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub arch: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub manifest_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inventory: Option<crate::inventory::Inventory>,
+}
+
+impl Record {
+    /// Keep the v1 list wire shape. Full component details are paged by revision.
+    pub fn list_entry(mut self) -> Self {
+        self.inventory = None;
+        self.arch.clear();
+        self.manifest_sha256.clear();
+        self
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -56,7 +72,8 @@ impl Store {
     pub fn load(&self) -> Result<Installed, String> {
         match fs::read_to_string(&self.path) {
             Ok(t) => toml::from_str(&t).map_err(|e| format!("{}: {e}", self.path.display())),
-            Err(_) => Ok(Installed::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Installed::default()),
+            Err(e) => Err(format!("{}: {e}", self.path.display())),
         }
     }
 
@@ -64,9 +81,7 @@ impl Store {
         if let Some(d) = self.path.parent() {
             fs::create_dir_all(d).map_err(|e| e.to_string())?;
         }
-        let tmp = self.path.with_extension(format!("tmp{}", std::process::id()));
-        fs::write(&tmp, toml::to_string(i).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-        fs::rename(&tmp, &self.path).map_err(|e| e.to_string())
+        crate::revision::write(&self.path, toml::to_string(i).map_err(|e| e.to_string())?.as_bytes())
     }
 
     /// Record an install, replacing the app's previous record; returns that one.

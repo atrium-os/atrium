@@ -41,6 +41,7 @@ pub fn resolve_runtime(entry: &Path, dest: &Path, sysroot: &Path) -> Result<usiz
 pub struct Resolved {
     pub copied: usize,
     pub base: Vec<(String, String)>,
+    pub local_files: Vec<String>,
 }
 
 /// The base system's library directories (the rtld's built-in path), and
@@ -121,6 +122,7 @@ pub fn resolve(entry: &Path, dest: &Path, sysroot: &Path, local: bool) -> Result
             }
             let to = Path::new("usr/lib").join(&soname);
             out.copied += stage_to(&abs, &to, dest, sysroot)?;
+            out.local_files.push(to.to_string_lossy().into_owned());
             queue.push(dest.join(&to));
         }
     }

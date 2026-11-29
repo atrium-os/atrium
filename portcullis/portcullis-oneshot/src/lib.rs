@@ -359,6 +359,9 @@ fn run_inner(spec: &Spec, stdio: Option<[std::os::fd::OwnedFd; 3]>, extra: Vec<s
     let instance = spec.instance.clone();
     let tmpfs_mb = spec.tmpfs_mb;
     let tree = resolve_tree(target);
+    let activation = match portcullis_mounts::hold_installed(&tree) {
+        Ok(lock) => lock, Err(e) => return OneShot::Failed(format!("package activation: {e}")),
+    };
     let manifest_path = tree.join("atrium.toml");
     let text = match std::fs::read_to_string(&manifest_path) {
         Ok(t) => t,
@@ -499,6 +502,7 @@ fn run_inner(spec: &Spec, stdio: Option<[std::os::fd::OwnedFd; 3]>, extra: Vec<s
         teardown(&jail_path, &jail_name);
         return OneShot::Failed(e.to_string());
     }
+    drop(activation);
     tm.mark("mounts");
     // A networked worker resolves names through the host's resolvers (reached
     // over NAT). Written into the discarded tmpfs layer, never the signed tree.
@@ -971,11 +975,17 @@ fn mount_layers(tree: &Path, jail_path: &Path, jail_name: &str, tmpfs_mb: u32)
     let direct = portcullis_mounts::sys::nmount(&[("fstype", "nullfs"), ("fspath", &j), ("target", &t)], portcullis_mounts::sys::RDONLY);
     if !matches!(&direct, Err(e) if e.kind() == std::io::ErrorKind::Unsupported) {
         direct?;
+        if let Err(e) = portcullis_mounts::record_lower_revision(tree, jail_path) {
+            eprintln!("oneshot: running revision unknown for {jail_name}: {e}");
+        }
         portcullis_mounts::sys::nmount(&[("fstype", "tmpfs"), ("fspath", &u), ("from", "tmpfs"), ("size", &size)], 0)?;
         return portcullis_mounts::sys::nmount(&[("fstype", "unionfs"), ("fspath", &j), ("from", &u)], 0);
     }
     sh("mount", &["-t", "nullfs", "-o", "ro",
                    &tree.to_string_lossy(), &jail_path.to_string_lossy()])?;
+    if let Err(e) = portcullis_mounts::record_lower_revision(tree, jail_path) {
+        eprintln!("oneshot: running revision unknown for {jail_name}: {e}");
+    }
     let size = format!("size={tmpfs_mb}m");
     sh("mount", &["-t", "tmpfs", "-o", &size, "tmpfs", &upper.to_string_lossy()])?;
     sh("mount", &["-t", "unionfs", &upper.to_string_lossy(),

@@ -74,6 +74,19 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
     let one = |f: &str| flags.get(f).and_then(|v| v.last()).cloned().ok_or_else(|| format!("--{f} is needed"));
     let p: Vec<&str> = pos.iter().map(String::as_str).collect();
     match p.as_slice() {
+        ["sign-advisory", input, output] | ["sign-advisories", input, output] => {
+            use opifex::advisory::{self, Notice, Snapshot};
+            let text = read(input)?;
+            let key = read(&one("key")?)?;
+            let bytes = if p[0] == "sign-advisory" {
+                let notice: Notice = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+                serde_json::to_vec(&advisory::sign("notice", notice, &key)?)
+            } else {
+                let snapshot: Snapshot = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+                serde_json::to_vec(&advisory::sign("feed", snapshot, &key)?)
+            }.map_err(|e| e.to_string())?;
+            std::fs::write(output, bytes).map_err(|e| e.to_string())
+        }
         ["root-sign", cat] => {
             let text = read(&format!("{cat}/{}", oc::ROOT))?;
             oc::Root::parse(&text)?;

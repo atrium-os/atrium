@@ -374,6 +374,16 @@ refusal shows under the row ("not confirmed (NotAllowed); nothing changed"). Cur
 to eleven minutes for that answer. Model `AppsPage::directions`, `set_crossing`; portcullisd
 `Crossings`, `SetCrossing`. Checked in `vm-apps-access-check.sh` "Between personas".
 
+### 13.2 App updates (2026-11-29)
+
+App updates lists the installed apps visible to the person, with the publisher, update
+source, last successful checks and any affected components. Apps with an available update
+or a security finding appear first. Review opens the existing Opifex consent sheet.
+A running parent or worker can keep an affected build mounted after an update. The page
+then asks the person to reopen the app. Manual updates, missing component information and
+stale catalogs remain visible alongside known findings. Opifex owns matching, freshness,
+visibility and rollback decisions. [Opifex §14.12](opifex.md#1412-app-updates-phase-1-as-built-2026-11-29)
+
 ## 14. C4d as built: the Bluetooth page (2026-11-15)
 
 - Over vinculumd's control socket (bluetooth.md §13), `bluetooth-control/control.sock`,

@@ -64,7 +64,10 @@ pub fn apply_all(
         // dispensatord's media socket (device-assignment.md §6.6).
         apply_socket("removable-media.sock", jc, opts);
     }
-    if caps.removable_files == Some(true) || caps.workspace_exec == Some(true) {
+    if caps.app_grants == Some(true) {
+        apply_socket("opifex", jc, opts);
+    }
+    if caps.app_grants == Some(true) || caps.removable_files == Some(true) || caps.workspace_exec == Some(true) {
         // The install sheet's: the file manager hands it a double-clicked
         // `.insula` as a descriptor, an IDE the bundle it just made
         // (opifex.md §7.4, dev-tools.md §3.9). Asking only shows the person

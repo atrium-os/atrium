@@ -274,11 +274,7 @@ pub fn place(src: &Path, stage: &Path, entries: &[Entry]) -> Result<(), String> 
 
 pub fn open_nofollow(p: &Path) -> Result<fs::File, String> {
     use std::os::unix::fs::OpenOptionsExt;
-    #[cfg(target_os = "freebsd")]
-    const O_NOFOLLOW: i32 = 0x0100;
-    #[cfg(not(target_os = "freebsd"))]
-    const O_NOFOLLOW: i32 = 0o400000;
-    fs::OpenOptions::new().read(true).custom_flags(O_NOFOLLOW).open(p).map_err(|e| format!("{}: {e}", p.display()))
+    fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(p).map_err(|e| format!("{}: {e}", p.display()))
 }
 
 

@@ -601,7 +601,11 @@ fn main() {
     let workspaces = Mutable::with_dirty(curia::workspace_access::Page::default(), dirty.clone());
     let (workspaces_tx, workspaces_rx) = channel();
     let mut workspace_page_open = false;
-    let view = CuriaView { workspaces: workspaces.clone(), workspace_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), which: which.clone(), page: page.clone(), devs: devs.clone(), dev_scroll, disp: disp.clone(), disp_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), sound: sound.clone(), sound_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), apps: apps.clone(), apps_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), bt: bt.clone(), bt_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), bt_code: Mutable::with_dirty(Default::default(), dirty.clone()), persona_field: Mutable::with_dirty(Default::default(), dirty.clone()), persona_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), net_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), net_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), cred: cred.clone(), size: size.clone(), printers: printers.clone(), printers_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), printer_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), vpn: vpn.clone(), vpn_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), vpn_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), vpn_cred: vcred.clone() };
+    let updates = Mutable::with_dirty(curia::app_updates::Page::default(), dirty.clone());
+    let (updates_tx, updates_rx) = channel();
+    let mut next_updates = Instant::now();
+    let mut updates_open = false;
+    let view = CuriaView { updates: updates.clone(), updates_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), workspaces: workspaces.clone(), workspace_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), which: which.clone(), page: page.clone(), devs: devs.clone(), dev_scroll, disp: disp.clone(), disp_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), sound: sound.clone(), sound_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), apps: apps.clone(), apps_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), bt: bt.clone(), bt_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), bt_code: Mutable::with_dirty(Default::default(), dirty.clone()), persona_field: Mutable::with_dirty(Default::default(), dirty.clone()), persona_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), net_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), net_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), cred: cred.clone(), size: size.clone(), printers: printers.clone(), printers_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), printer_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), vpn: vpn.clone(), vpn_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), vpn_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), vpn_cred: vcred.clone() };
     let (ptx, prx) = channel();
     let refreshing = Arc::new(AtomicBool::new(false));
     let mut next_disp = Instant::now();
@@ -745,6 +749,38 @@ fn main() {
             if bch {
                 bt.set(b);
             }
+        }
+        {
+            let mut p = updates.get_cloned();
+            if let Ok((rows, status)) = updates_rx.try_recv() {
+                match rows {
+                    Ok(rows) => { p.rows = rows; p.status = status; }
+                    Err(error) => p.status = format!("Could not check app updates: {error}"),
+                }
+                p.busy = false;
+                updates.set(p.clone());
+            }
+            if which.get() == curia::view::Which::AppUpdates {
+                if !p.busy && (p.review.is_some() || Instant::now() >= next_updates) {
+                    let review = p.review.take();
+                    let opened = !updates_open;
+                    updates_open = true;
+                    let tx = updates_tx.clone();
+                    p.busy = true;
+                    updates.set(p);
+                    next_updates = Instant::now() + Duration::from_secs(15);
+                    std::thread::spawn(move || {
+                        let status = review.map(|id| curia::app_updates::review(&id).unwrap_or_else(|e| e)).unwrap_or_default();
+                        let _ = tx.send((curia::app_updates::load(), status));
+                        if opened {
+                            // The next page poll picks up the per-source refresh.
+                            if let Err(e) = opifex::proto::ask(&opifex::proto::Request::CheckAppUpdates) {
+                                eprintln!("curia: catalog refresh: {e}");
+                            }
+                        }
+                    });
+                }
+            } else { next_updates = Instant::now(); updates_open = false; }
         }
         // The Apps page: asked again every 10 s while it shows (an app
         // installed, or allowed at its launch), and after each change.

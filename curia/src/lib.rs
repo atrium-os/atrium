@@ -1,6 +1,7 @@
 //! Curia, the Settings app (docs/spec/curia.md). The pages' models are here
 //! (pure, tested on the host); `view.rs` draws them, `main.rs` does the I/O.
 
+pub mod app_updates;
 pub mod apps;
 pub mod bluetooth;
 pub mod devices;

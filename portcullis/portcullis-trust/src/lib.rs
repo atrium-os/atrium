@@ -205,7 +205,14 @@ impl Trust {
     /// A record naming a publisher the catalog no longer has, or one whose
     /// prefixes don't cover the app, is refused rather than passed on.
     fn catalog_publisher_keys(&self, app_id: &str) -> Result<Option<Vec<String>>, String> {
-        let Ok(text) = std::fs::read_to_string(self.opifex_state.join("installed.toml")) else { return Ok(None) };
+        if self.opifex_state.join("activating.json").try_exists().map_err(|e| format!("package activation: {e}"))? {
+            return Err("package activation is in progress; retry launch".into());
+        }
+        let text = match std::fs::read_to_string(self.opifex_state.join("installed.toml")) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("installed package records: {e}")),
+        };
         let installed: toml::Value = text.parse()
             .map_err(|e| format!("{}/installed.toml is malformed ({e}); refusing catalog apps", self.opifex_state.display()))?;
         let Some(rec) = installed.get("app").and_then(|a| a.as_array())

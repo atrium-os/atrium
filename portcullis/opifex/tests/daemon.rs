@@ -28,7 +28,14 @@ struct W { d: PathBuf, plat: K, cat: K, daemon: Daemon }
 
 fn world(tag: &str) -> W {
     let d = tmp(tag);
-    let (r1, r2, cat, plat) = (key(1), key(2), key(3), key(4));
+    let (r1, r2, cat, mut plat) = (key(1), key(2), key(3), key(4));
+    if std::env::var_os("OPIFEX_TEST_PORTCULLIS").is_some() {
+        use std::io::Read;
+        let mut seed = [0; 32];
+        fs::File::open("/dev/urandom").unwrap().read_exact(&mut seed).unwrap();
+        let (sk, pk) = portcullis_sig::new_key(seed).unwrap();
+        plat = K { sk, pk };
+    }
     let text = format!(
         "schema = \"{}\"\nname = \"Atrium\"\nversion = 1\nexpires = 4000000000\nthreshold = 1\n\n\
          [[key]]\npem = \"\"\"{}\"\"\"\nroles = [\"root\"]\n\n[[key]]\npem = \"\"\"{}\"\"\"\nroles = [\"root\"]\n\n\
@@ -38,12 +45,14 @@ fn world(tag: &str) -> W {
     fs::create_dir_all(d.join("cat")).unwrap();
     fs::write(d.join("cat/root.toml"), &text).unwrap();
     fs::write(d.join("root.toml"), &text).unwrap();
+    let checker = std::env::var("OPIFEX_TEST_CHECK").unwrap_or_else(|_| env!("CARGO_BIN_EXE_opifex-check").into());
+    let fetcher = std::env::var("OPIFEX_TEST_FETCH").unwrap_or_else(|_| env!("CARGO_BIN_EXE_opifex-fetch").into());
     let daemon = Daemon {
         root: d.join("root"), state: d.join("state"), root_toml: d.join("root.toml"),
-        check_bin: PathBuf::from(env!("CARGO_BIN_EXE_opifex-check")), sandbox: false, worker_uid: 0, sheet_uid: Some(65042),
+        check_bin: PathBuf::from(checker), sandbox: false, worker_uid: 0, sheet_uid: Some(65042),
         trust: portcullis_trust::Trust::new(d.join("pubs"), true), require_content: true, lock: Mutex::new(()),
-        fetch_cmd: vec![env!("CARGO_BIN_EXE_opifex-fetch").into(), "--dir".into(), d.join("web").display().to_string()],
-        fetch_any_cmd: vec![env!("CARGO_BIN_EXE_opifex-fetch").into(), "--dir".into(), d.join("web").display().to_string()],
+        fetch_cmd: vec![fetcher.clone(), "--dir".into(), d.join("web").display().to_string()],
+        fetch_any_cmd: vec![fetcher.clone(), "--dir".into(), d.join("web").display().to_string()],
         catalog_url: "https://example.org/cat/".into(),
         praeco: None, fonts: d.join("fonts"), system: d.join("sys"),
         sysroot: { let s = d.join("sysroot"); fs::create_dir_all(s.join("libexec")).unwrap(); fs::write(s.join("libexec/ld-elf.so.1"), b"rtld").unwrap(); s },
@@ -560,6 +569,31 @@ fn a_catalog_someone_added() {
     assert_eq!((rec.source.as_str(), rec.publisher.as_str(), rec.installed_by), ("catalog:apps.example.com", pid.as_str(), 1001));
     assert_eq!(rec.verified_rps, vec!["example.com".to_string()]);
 
+    use opifex::advisory::{self, Notice, Snapshot};
+    let visible = |uid, note: &str| {
+        match ask(&w, uid, Request::AppUpdates { after: String::new() }) {
+            Response::AppUpdates { rows } => rows.iter().any(|r| r.id == TP && r.notes.iter().any(|s| s.contains(note))),
+            other => panic!("{other:?}"),
+        }
+    };
+    let expires = now() + 3600;
+    let notice = Notice { issuer: pid.clone(), id: "publisher-1".into(), sequence: 1,
+        component: format!("app:{TP}"), app: TP.into(), affected: vec!["1.0".into()],
+        fixed: vec![], withdrawn: false, addresses: None };
+    let post = |serial, expires, n: &Notice, signer: &K| {
+        let notice = advisory::sign("notice", n.clone(), &signer.sk).unwrap();
+        let body = Snapshot { name: "Example Apps".into(), serial, expires, notices: vec![notice] };
+        fs::write(t.base.join(advisory::FEED), serde_json::to_vec(&advisory::sign("feed", body, &t.cat.sk).unwrap()).unwrap()).unwrap();
+        assert!(matches!(ask(&w, 0, Request::Sync { from: String::new() }), Response::Synced { .. }));
+    };
+    let atrium = Snapshot { name: "Atrium".into(), serial: 1, expires, notices: vec![] };
+    fs::write(w.d.join("cat").join(advisory::FEED), serde_json::to_vec(&advisory::sign("feed", atrium, &w.cat.sk).unwrap()).unwrap()).unwrap();
+    post(1, expires, &notice, &k1);
+    assert!(visible(1001, "publisher-1") && !visible(1002, "publisher-1"));
+    post(2, now()-1, &notice, &k1);
+    assert!(visible(1001, "out of date") && visible(1001, "publisher-1"));
+    let state = advisory::saved(&w.daemon.catalog().dir).unwrap();
+    assert!(state.error.is_empty() && state.last_success > 0);
     // A rotated key is the same publisher: the update goes in the background.
     pub_entry(&t, "rotate", &pid, &["example.com"], &k2, &[&k1, &k2]);
     pub_app(&w, &t, TP, "1.1", &k2, &pid);
@@ -567,6 +601,12 @@ fn a_catalog_someone_added() {
         Response::Synced { others, .. } => assert!(others.iter().any(|o| o.starts_with("apps.example.com: ")), "{others:?}"),
         o => panic!("{o:?}"),
     }
+    let mut amendment = notice.clone();
+    amendment.withdrawn = true; amendment.sequence = 2;
+    post(2, expires, &amendment, &k1);
+    assert!(visible(1001, "publisher-1"), "retired issuer cannot withdraw a finding");
+    post(2, expires, &amendment, &k2);
+    assert!(!visible(1001, "publisher-1") && !visible(1001, "out of date"));
     let ups = match ask(&w, 1001, Request::Updates) { Response::Updates { items, .. } => items, o => panic!("{o:?}") };
     let u = ups.iter().find(|u| u.id == TP).unwrap();
     assert_eq!((u.to.as_str(), u.action), ("1.1", Action::Background));
@@ -726,4 +766,326 @@ fn base_files_follow_the_base() {
     assert_eq!(fs::read(app.join("libexec/ld-elf.so.1")).unwrap(), b"rtld 2");
     assert_eq!(fs::read(app.join("bin/hello")).unwrap(), elf(1));
     assert_eq!(fs::read_dir(w.daemon.root.join("opifex/staging")).unwrap().count(), 0);
+}
+
+/// Two independently published app trees carry the same decoder. The optional
+/// FreeBSD gate pins two lower mounts just as parent and worker jails do.
+#[test]
+fn app_updates_follow_each_installed_and_mounted_build() {
+    use opifex::{advisory::{self, Notice, Snapshot}, health::AppStatus, revision};
+    const LIB: &str = "org.atrium.gatelibrary";
+    const WORKER: &str = "org.atrium.gateworker";
+    let mut w = world("component-updates");
+    let live = std::env::var_os("OPIFEX_GATE_MOUNTS").is_some();
+    struct GateKey(PathBuf);
+    impl Drop for GateKey { fn drop(&mut self) { let _ = fs::remove_file(&self.0); } }
+    let launcher = std::env::var_os("OPIFEX_TEST_PORTCULLIS");
+    let _key = launcher.as_ref().map(|_| {
+        assert!(live);
+        w.daemon.sysroot = PathBuf::from("/");
+        let dir = Path::new(portcullis_trust::PUBLISHERS_DIR);
+        fs::create_dir_all(dir).unwrap();
+        let path = dir.join(format!("opifex-gate-{}.pem", std::process::id()));
+        let mut file = fs::File::create_new(&path).unwrap();
+        std::io::Write::write_all(&mut file, w.plat.pk.as_bytes()).unwrap();
+        GateKey(path)
+    });
+    if live {
+        assert!(cfg!(target_os = "freebsd"));
+        w.daemon.root = "/var/lib/atrium".into();
+        for id in [LIB, WORKER] { assert!(!w.daemon.root.join("apps").join(id).exists()); }
+    }
+    let build = |id: &str, v: &str| {
+        let b = w.d.join(format!("{id}-{v}"));
+        let container = if id == LIB { "usr/lib/libdecoder.so" } else { "bin/worker" };
+        fs::create_dir_all(b.join("bin")).unwrap();
+        fs::create_dir_all(b.join("usr/lib")).unwrap();
+        fs::write(b.join("bin/core"), elf(1)).unwrap();
+        fs::write(b.join(container), elf(if v == "1" { 1 } else { 2 })).unwrap();
+        let entry = if launcher.is_some() && id == WORKER { "bin/worker" } else { "bin/core" };
+        if launcher.is_some() {
+            fs::copy("/bin/cat", b.join(entry)).unwrap();
+            std::io::Write::write_all(&mut fs::OpenOptions::new().append(true).open(b.join(entry)).unwrap(), v.as_bytes()).unwrap();
+        }
+        fs::write(b.join("atrium.toml"), format!(
+            "[app]\nid = \"{id}\"\nname = \"Decoder\"\nversion = \"{v}\"\nentry = \"{entry}\"\nupdates = \"notify\"\n[capabilities]\n")).unwrap();
+        let input = w.d.join("build-inputs");
+        fs::write(&input, format!("atrium-components-v1\ncomponent\tapp:{id}\t{v}\t-\tbin/core\ncomponent\torg.atrium.decoder:codec\t{v}\t-\t{container}\n")).unwrap();
+        opifex::app::pack_with_components(&b, Some(&w.plat.sk), Some(&input)).unwrap();
+        publish_dir(&w, &b, opifex_arch(), &format!("{id}-{v}"));
+    };
+    let notice = Notice { issuer: "platform".into(), id: "decoder-1".into(), sequence: 1,
+        component: "org.atrium.decoder:codec".into(), app: String::new(), affected: vec!["1".into()],
+        fixed: vec![], addresses: None, withdrawn: false };
+    let feed = |serial, expires, n: Notice, signer: &str| {
+        let body = Snapshot { name: "Atrium".into(), serial, expires, notices: vec![advisory::sign("notice", n, signer).unwrap()] };
+        fs::write(w.d.join("cat").join(advisory::FEED), serde_json::to_vec(&advisory::sign("feed", body, &w.cat.sk).unwrap()).unwrap()).unwrap();
+        assert!(matches!(sync(&w), Response::Synced { .. }));
+    };
+    let rows = || -> Vec<AppStatus> {
+        let r = ask(&w, 1001, Request::AppUpdates { after: String::new() });
+        match r { Response::AppUpdates { rows } => rows, other => panic!("{other:?}") }
+    };
+    let has = |id: &str, s: &str| rows().iter().any(|r| r.id == id && r.notes.iter().any(|n| n.contains(s)));
+    let install = |id: &str, version: &str| assert_eq!(ask(&w, 0, Request::Install { id: id.into() }),
+        Response::Done { id: id.into(), version: version.into() });
+    build(LIB, "1"); build(WORKER, "1");
+    let expires = now() + 3600;
+    feed(1, expires, notice.clone(), &w.plat.sk);
+    install(LIB, "1"); install(WORKER, "1");
+    assert!(has(LIB, "decoder-1") && has(WORKER, "Waiting for the publisher"));
+    assert_eq!(ask(&w, 1001, Request::ComponentUsers { project: "org.atrium.decoder:codec".into(), after: String::new() }),
+        Response::Found { ids: vec![LIB.into(), WORKER.into()] });
+    // An amended advisory with an unauthorized signature cannot clear either finding.
+    let mut withdrawal = notice.clone();
+    withdrawal.sequence = 2; withdrawal.withdrawn = true;
+    feed(2, expires, withdrawal.clone(), &w.cat.sk);
+    assert!(has(WORKER, "decoder-1") && has(WORKER, "out of date"));
+    feed(1, expires, notice.clone(), &w.plat.sk);
+    let pin = |id: &str, label: &str| {
+        let dir = w.d.join(label);
+        fs::create_dir_all(&dir).unwrap();
+        let tree = w.daemon.root.join("apps").join(id);
+        let lock = portcullis_mounts::hold_installed(&tree).unwrap();
+        portcullis_mounts::sys::nmount(&[("fstype","nullfs"),("fspath",dir.to_str().unwrap()),("target",tree.to_str().unwrap())], 1).unwrap();
+        portcullis_mounts::record_lower_revision(&tree, &dir).unwrap();
+        drop(lock);
+        dir
+    };
+    let launch = |id: &str, tag: &str| launcher.as_ref().map(|cli| {
+        use std::{io::{BufRead, Write}, process::{Command, Stdio}, sync::mpsc};
+        let mut child = Command::new(cli).args(["exec", "--user", "opifexgate", "--instance", tag, id])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            std::io::BufReader::new(stdout).read_line(&mut line).unwrap();
+            let _ = tx.send(line);
+        });
+        writeln!(child.stdin.as_mut().unwrap(), "ready-{tag}").unwrap();
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap(), format!("ready-{tag}\n"));
+        child
+    });
+    let stop = |mut child: std::process::Child| {
+        drop(child.stdin.take());
+        for _ in 0..200 {
+            if let Some(status) = child.try_wait().unwrap() { assert!(status.success()); return; }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("one-shot worker failed to exit");
+    };
+    let running_parent = launch(LIB, "inventoryparent");
+    let running_worker = launch(WORKER, "inventoryworker");
+    let parent = live.then(|| pin(LIB, "parent"));
+    let worker = live.then(|| pin(WORKER, "worker-old"));
+    build(LIB, "2"); sync(&w);
+    let appdir = w.daemon.root.join("apps").join(LIB);
+    let verified = revision::at(&appdir, &w.daemon.state).unwrap();
+    let guard = portcullis_mounts::revision_lock(&w.daemon.root, false).unwrap();
+    std::thread::scope(|threads| {
+        let update = threads.spawn(|| install(LIB, "2"));
+        let staged = opifex::app::state(&w.daemon.root).join("staging").join(format!("{LIB}.{}", std::process::id())).join(revision::MARKER);
+        for _ in 0..500 {
+            if staged.is_file() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(staged.is_file(), "update reached activation");
+        assert_eq!(revision::at(&appdir, &w.daemon.state).unwrap(), verified);
+        if live {
+            let target = w.d.join("paused-launch");
+            fs::create_dir(&target).unwrap();
+            portcullis_mounts::sys::nmount(&[("fstype","nullfs"),("fspath", target.to_str().unwrap()),("target", appdir.to_str().unwrap())], 1).unwrap();
+            assert_eq!(revision::at(&target, &w.daemon.state).unwrap(), verified);
+            portcullis_mounts::record_lower_revision(&appdir, &target).unwrap();
+            portcullis_mounts::sys::unmount(&target, false).unwrap();
+        }
+        drop(guard);
+        update.join().unwrap();
+    });
+    assert!(!has(LIB, "Waiting for the publisher") && has(WORKER, "Waiting for the publisher"));
+    if let Some(parent) = parent {
+        assert!(has(LIB, "Reopen"));
+        portcullis_mounts::sys::unmount(&parent, false).unwrap();
+        if let Some(child) = running_parent {
+            assert!(has(LIB, "Reopen")); stop(child);
+        }
+        assert!(has(LIB, "Updated"));
+    }
+    let old = revision::at(&opifex::app::state(&w.daemon.root).join("prev").join(LIB), &w.daemon.state).unwrap().unwrap();
+    assert!(has(LIB, "Rolling back"));
+    assert!(err(ask(&w, 0, Request::Rollback { id: LIB.into() })).contains("confirmation"));
+    let active = w.daemon.store().get(LIB).unwrap().unwrap();
+    for (uid, target) in [(0, String::from("wrong")), (1001, revision::key(&old).unwrap())] {
+        assert!(matches!(ask(&w, uid, Request::ConfirmRollback { id: LIB.into(), current: revision::key(&active).unwrap(), target }), Response::Error { .. }));
+        assert_eq!(w.daemon.store().get(LIB).unwrap(), Some(active.clone()));
+    }
+    assert!(matches!(ask(&w, 0, Request::ConfirmRollback { id: LIB.into(), current: revision::key(&active).unwrap(), target: revision::key(&old).unwrap() }), Response::Done { .. }));
+    assert_eq!(w.daemon.store().get(LIB).unwrap(), Some(old));
+    assert!(has(LIB, "decoder-1"));
+    build(WORKER, "2"); sync(&w); install(WORKER, "2");
+    if let Some(worker) = worker {
+        let parent = pin(WORKER, "parent-new");
+        assert!(has(WORKER, "Reopen"));
+        let new_parent = launch(WORKER, "inventorynew");
+        if launcher.is_none() { assert_eq!(fs::read(worker.join("bin/worker")).unwrap(), elf(1)); }
+        portcullis_mounts::sys::unmount(&worker, false).unwrap();
+        if let Some(child) = running_worker {
+            assert!(has(WORKER, "Reopen")); stop(child);
+        }
+        assert!(has(WORKER, "Updated"));
+        if let Some(child) = new_parent { stop(child); }
+        portcullis_mounts::sys::unmount(&parent, false).unwrap();
+    }
+    feed(2, now() - 1, withdrawal.clone(), &w.plat.sk);
+    assert!(has(LIB, "out of date") && has(LIB, "decoder-1"));
+    feed(2, expires, withdrawal, &w.plat.sk);
+    assert!(!has(LIB, "decoder-1") && !has(LIB, "out of date"));
+    feed(1, expires, notice, &w.plat.sk);
+    assert!(has(LIB, "out of date") && !has(LIB, "decoder-1"));
+    for id in [LIB, WORKER] { assert!(matches!(ask(&w, 0, Request::Uninstall { id: id.into() }), Response::Done { .. })); }
+}
+
+#[test]
+fn activation_recovers_at_each_durable_rename_and_receipt_boundary() {
+    use opifex::revision;
+    let w = world("revision-recovery");
+    let root = &w.daemon.root;
+    let state = &w.daemon.state;
+    for v in ["1", "2"] {
+        publish(&w, v, &elf(v.as_bytes()[0]));
+        sync(&w);
+        assert!(matches!(ask(&w, 0, Request::Install { id: ID.into() }), Response::Done { .. }));
+    }
+    let active = root.join("apps").join(ID);
+    let retained = opifex::app::state(root).join("prev").join(ID);
+    let staging = opifex::app::state(root).join("staging");
+    let staged = staging.join("recovery-test");
+    let new = revision::at(&active, state).unwrap().unwrap();
+    let old = revision::at(&retained, state).unwrap().unwrap();
+    for keep_previous in [true, false] {
+        let previous = if keep_previous { retained.clone() } else { staging.join(format!(".retired-{ID}")) };
+        for boundary in 0..4 {
+            // Start with the two verified trees. Reconstruct the durable
+            // filesystem state immediately after each step in the switch.
+            fs::rename(&active, &staged).unwrap();
+            fs::rename(&retained, &active).unwrap();
+            w.daemon.store().put(old.clone()).unwrap();
+            let intent = serde_json::json!({"id":ID, "staged":"recovery-test", "revision":revision::key(&new).unwrap(), "keep_previous":keep_previous});
+            revision::write(&state.join(revision::JOURNAL), &serde_json::to_vec(&intent).unwrap()).unwrap();
+            if boundary >= 1 { fs::rename(&active, &previous).unwrap(); }
+            if boundary >= 2 { fs::rename(&staged, &active).unwrap(); }
+            if boundary >= 3 { w.daemon.store().put(new.clone()).unwrap(); }
+            // A base refresh may safely discard its old tree once no jail holds it.
+            let saved = staging.join("old-fixture");
+            if !keep_previous {
+                let from = if boundary == 0 { &active } else { &previous };
+                opifex::runtime::rebase(from, &saved, "bin/hello", &w.daemon.sysroot, false).unwrap();
+            }
+            revision::recover(root, state).unwrap();
+            revision::recover(root, state).unwrap();
+            assert_eq!(w.daemon.store().get(ID).unwrap().as_ref(), Some(&new));
+            assert_eq!(revision::at(&active, state).unwrap().as_ref(), Some(&new));
+            assert_eq!(fs::read(active.join("bin/hello")).unwrap(), elf(b'2'));
+            if !keep_previous { fs::rename(&saved, &retained).unwrap(); }
+            assert_eq!(revision::at(&retained, state).unwrap().as_ref(), Some(&old));
+        }
+    }
+}
+
+#[test]
+fn private_legacy_records_and_large_component_pages() {
+    use opifex::inventory::{self, Component, Inventory};
+    let w = world("inventory-visibility");
+    let mut rec: opifex::installed::Record = toml::from_str(
+        "id='org.example.personal'\nversion='1'\nkind='app'\npublisher='local'\nsource='side-load'\ninstalled_by=1001\ntime=0\n"
+    ).unwrap();
+    w.daemon.store().put(rec.clone()).unwrap();
+    let request = || Request::AppUpdates { after: String::new() };
+    assert!(matches!(ask(&w, 1002, request()), Response::AppUpdates { rows } if rows.is_empty()));
+    assert!(matches!(ask(&w, 1001, request()), Response::AppUpdates { rows } if rows[0].notes.iter().any(|n| n == "Component information unavailable") && rows[0].notes.iter().any(|n| n == "Manual updates")));
+    rec.inventory = Some(Inventory { incomplete: vec![], components: (0..900).map(|i| Component {
+        project: format!("org.example:codec{i}"), revision: "abc".into(), patch: "-".into(), path: "bin/decoder".into(), sha256: "a".repeat(64),
+    }).collect() });
+    w.daemon.store().put(rec.clone()).unwrap();
+    assert!(serde_json::to_vec(&ask(&w, 1001, Request::Installed)).unwrap().len() < 1024);
+    let mut offset = 0;
+    let mut revision = String::new();
+    loop {
+        let page = ask(&w, 1001, Request::Components { id: rec.id.clone(), offset, revision: revision.clone() });
+        assert!(serde_json::to_vec(&page).unwrap().len() < opifex::proto::MAX_LINE);
+        let Response::Components { rows, next, revision: key, .. } = page else { panic!("{page:?}") };
+        assert!(!rows.is_empty());
+        offset += rows.len();
+        revision = key;
+        if next.is_none() { break; }
+        assert_eq!(next, Some(offset));
+    }
+    assert_eq!(offset, 900);
+    assert!(inventory::page(&rec, 1, "other").is_err());
+    // These individually valid inventories together exceed the client reply limit.
+    let apps: Vec<_> = (0..128).map(|i| {
+        let mut app = rec.clone();
+        app.id = format!("org.example.app{i}");
+        app
+    }).collect();
+    assert!(serde_json::to_vec(&apps).unwrap().len() > 16 * 1024 * 1024);
+    let list = Response::Installed { apps: apps.into_iter().map(opifex::installed::Record::list_entry).collect() };
+    assert!(serde_json::to_vec(&list).unwrap().len() < opifex::proto::MAX_LINE);
+}
+
+#[test]
+fn a_backport_only_clears_its_own_build_and_never_a_base_finding() {
+    use opifex::advisory::{self, Notice, Snapshot};
+    let w = world("backport");
+    publish(&w, "1.0", &elf(1));
+    sync(&w);
+    assert!(matches!(ask(&w, 0, Request::Install { id: ID.into() }), Response::Done { .. }));
+    let mut rec = w.daemon.store().get(ID).unwrap().unwrap();
+    let inv = rec.inventory.as_mut().unwrap();
+    inv.components[0].project = "org.atrium.decoder:codec".into();
+    rec.base = vec![("lib/libc.so.7".into(), "b".repeat(64))];
+    w.daemon.store().put(rec.clone()).unwrap();
+    let upstream = Notice { issuer:"platform".into(), id:"upstream-1".into(), sequence:1, component:"org.atrium.decoder:codec".into(),
+        app:String::new(), affected:vec!["1.0".into()], fixed:vec![], addresses:None, withdrawn:false };
+    let base = Notice { component:"base:lib/libc.so.7".into(), id:"base-1".into(), affected:vec!["b".repeat(64)], ..upstream.clone() };
+    let backport = Notice { app:ID.into(), id:"fix-1".into(), fixed:vec![rec.manifest_sha256.clone()], affected:vec![],
+        addresses:Some(("platform".into(), "upstream-1".into())), ..upstream.clone() };
+    let notices = [upstream, base, backport].into_iter().map(|n| advisory::sign("notice", n, &w.plat.sk).unwrap()).collect();
+    let snapshot = Snapshot { name:"Atrium".into(), serial:1, expires:now()+3600, notices };
+    fs::write(w.d.join("cat").join(advisory::FEED), serde_json::to_vec(&advisory::sign("feed", snapshot, &w.cat.sk).unwrap()).unwrap()).unwrap();
+    sync(&w);
+    let notes = || match ask(&w, 1001, Request::AppUpdates { after:String::new() }) {
+        Response::AppUpdates { rows } => rows[0].notes.join("\n"), other => panic!("{other:?}"),
+    };
+    assert!(notes().contains("Requires a base update") && !notes().contains("upstream-1"));
+    rec.manifest_sha256 = "c".repeat(64);
+    w.daemon.store().put(rec.clone()).unwrap();
+    assert!(notes().contains("upstream-1"));
+    rec.inventory.as_mut().unwrap().components[0].project = "org.example.fork:codec".into();
+    w.daemon.store().put(rec).unwrap();
+    assert!(!notes().contains("upstream-1"));
+}
+
+#[test]
+fn bootstrap_install_rechecks_ownership_under_the_activation_lock() {
+    let w = world("bootstrap-race");
+    publish(&w, "1.0", &elf(1));
+    let root = &w.daemon.root;
+    let lock = portcullis_mounts::revision_lock(root, true).unwrap();
+    let mut cli = std::process::Command::new(env!("CARGO_BIN_EXE_opifex"))
+        .arg("install").arg(w.d.join("b1.0")).arg("--root").arg(root)
+        .arg("--sysroot").arg(&w.daemon.sysroot).arg("--allow-unsigned")
+        .stderr(std::process::Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    assert!(cli.try_wait().unwrap().is_none());
+    // The first managed install publishes its marker before releasing the lock.
+    let active = root.join("apps").join(ID);
+    fs::create_dir_all(&active).unwrap();
+    fs::write(active.join(opifex::revision::MARKER), "a".repeat(64)).unwrap();
+    drop(lock);
+    let output = cli.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("managed by opifexd"));
+    assert!(!active.join("bin/hello").exists());
 }
