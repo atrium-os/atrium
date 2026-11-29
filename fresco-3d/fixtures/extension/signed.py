@@ -48,15 +48,18 @@ def run(binary, output, digest, foreign, variant, generation, ns):
         worker.scene(rgb)
         worker.gain(key, gain)
         worker.commit()
-        worker.check_frame(rgb, gain, (0,1,2) if variant == "preserve" else (2,1,0))
+        channels = (0,1,2) if variant == "preserve" else (2,1,0)
+        first = worker.check_frame(rgb, gain, channels)
         with socket.socket(fileno=os.dup(sys.stdout.fileno())) as lifecycle:
             lifecycle.settimeout(30)
             lifecycle.sendall(b"R")
             if lifecycle.recv(1) != b"C":
                 raise ValueError("missing collection checkpoint")
-        worker.gain(key, 1.0 - gain)
+        gain *= .5
+        worker.gain(key, gain)
         worker.commit()
-        worker.check_frame(rgb, 1.0 - gain, (0,1,2) if variant == "preserve" else (2,1,0))
+        if first == worker.check_frame(rgb, gain, channels):
+            raise ValueError("post-collection frame repeated the previous image")
         worker.quit()
         device = (worker.out / "device.tsv").read_text()
         if f"sha256={digest} " not in device or "completed=2 " not in device:

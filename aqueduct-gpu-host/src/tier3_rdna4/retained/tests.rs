@@ -6,7 +6,7 @@ use atrium_gpu_app::CodeHeader;
 const STAGES: [RetainedStage; 3] = [
     RetainedStage::Integrate,
     RetainedStage::Expose,
-    RetainedStage::Swizzle,
+    RetainedStage::PublishColour,
 ];
 pub(in crate::tier3_rdna4) const BYTES: u32 = 8288 + 80 * 60 * 32;
 const VA: u64 = 0x1_0000_0000;

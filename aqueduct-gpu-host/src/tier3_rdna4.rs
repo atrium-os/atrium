@@ -47,7 +47,7 @@ fn ordered_write(id: u32, offset: u32, bytes: u32) -> Option<[fresco_split::gpu:
 pub(crate) enum RetainedStage {
     Integrate,
     Expose,
-    Swizzle,
+    PublishColour,
 }
 
 impl RetainedStage {
@@ -63,8 +63,10 @@ impl RetainedStage {
             "5ce5ffaa0fe75bd1e391cc864fa43732ee28d00196bff57176af647d06f81d58" => {
                 Some(Self::Expose)
             }
-            "38da3581b79d07bc500554c0029a67d06e706d023c5c1b7374c1948a66d2bb12" => {
-                Some(Self::Swizzle)
+            // Both final stages read the exposure plane and write one output pixel.
+            "38da3581b79d07bc500554c0029a67d06e706d023c5c1b7374c1948a66d2bb12"
+            | "b4ac42285a19a547980ff141836133551b83867227b02d0132361947eedf3879" => {
+                Some(Self::PublishColour)
             }
             _ => None,
         }

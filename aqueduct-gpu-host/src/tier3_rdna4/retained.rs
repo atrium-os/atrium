@@ -1,4 +1,4 @@
-//! Admission for the reviewed integrator → exposure → swizzle command buffer.
+//! Admission for the reviewed integrator → exposure → final colour command buffer.
 use super::frame::{descriptor, op, words, Access, Address, Pipeline, Window, MAX_FRAME};
 use super::RetainedStage;
 use aqueduct_gpu::{frame::FrameDecoder, ids::ResourceId, opcodes::FrameOp};
@@ -53,7 +53,7 @@ pub(super) fn decode(
     let mut slots = [first.code, 0, 0];
     for (slot, stage) in slots[1..]
         .iter_mut()
-        .zip([RetainedStage::Expose, RetainedStage::Swizzle])
+        .zip([RetainedStage::Expose, RetainedStage::PublishColour])
     {
         if words(op(&mut d, FrameOp::PipelineBarrier)?)? != BETWEEN {
             return Err("missing retained compute visibility".into());
