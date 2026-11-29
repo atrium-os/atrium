@@ -132,6 +132,11 @@ def check(args):
             (denied / "stderr").write_bytes(failed.stderr)
             if not failed.returncode or failed.stdout or reason.encode() not in failed.stderr:
                 raise RuntimeError(f"missing fail-closed launch: {name}")
+        # Seventy resolved triangles fit the retained scene and exceed this
+        # backend's intersection-work limit. The generation must stay usable.
+        oversized = b"\x03" + struct.pack("<9f", 0,-1,0, 1,-1,0, 1,1,0) + bytes([70]) + bytes([0,1,2]) * 70
+        a.set(1,0x1008,oversized)
+        a.commit(b"capacity")
         a.gain(b.key,1.0)
         a.commit(b"unavailable")
         a.gain(a.key,1.25)
@@ -151,7 +156,7 @@ def check(args):
         # commit, the new gain and its commit. No other resource traffic fits.
         rows = [r.split("\t") for r in (a.out / "receiver.tsv").read_text().splitlines()[1:]]
         warm = [(int(r[1]),int(r[2]),int(r[4])) for r in rows if r[0]=="in" and r[3]=="1"]
-        if warm != [(SET,51,0),(COMMIT,42,0)] * 2:
+        if warm != [(SET,10+5+len(oversized),len(oversized)),(COMMIT,42,0)] + [(SET,51,0),(COMMIT,42,0)] * 2:
             raise ValueError(f"unexpected warm traffic {warm}")
     print("two owners, four fence-completed frames, 19,200 pixels verified")
 

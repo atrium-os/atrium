@@ -296,10 +296,13 @@ impl HeadlessRenderer {
                                     storage_limit: u64) -> Result<u64> {
         anyhow::ensure!(self.physical_trace.is_none(), "physical dispatch already configured");
         // SAFETY: the selected device and queue family belong to this instance.
-        let (props, families) = unsafe {
+        let (props, families, version) = unsafe {
             (self.instance.get_physical_device_memory_properties(self.physical_device),
-             self.instance.get_physical_device_queue_family_properties(self.physical_device))
+             self.instance.get_physical_device_queue_family_properties(self.physical_device),
+             self.instance.get_physical_device_properties(self.physical_device).api_version)
         };
+        anyhow::ensure!(vk::api_version_variant(version) == 0 && version >= vk::API_VERSION_1_1,
+                        "physical bundle requires Vulkan 1.1 for SPIR-V 1.3");
         anyhow::ensure!(families[self.queue_family as usize].queue_flags.contains(vk::QueueFlags::COMPUTE),
                         "compute unsupported");
         let kernel = crate::physical::TraceKernel::new(&self.device,&props,self.queue_family,self.extent,
@@ -311,12 +314,14 @@ impl HeadlessRenderer {
 
     /// Integrate a scene, run its two admitted passes and wait for the fence.
     pub fn trace_with_gain(&mut self, triangles: &[crate::physical::TraceTriangle],
-                           view: &crate::physical::TraceView, gain: f32) -> Result<Vec<[f32;4]>> {
-        anyhow::ensure!((0.0..=4.0).contains(&gain), "gain outside profile");
-        crate::physical::validate(self.extent,triangles,view,64,2)?;
-        let kernel=self.physical_trace.as_mut().context("no admitted bundle")?;
-        anyhow::ensure!(kernel.has_effect(), "no admitted two-pass pipeline");
-        kernel.draw(self.queue,triangles,view,64,2,gain)
+                           view: &crate::physical::TraceView, gain: f32)
+                           -> Result<Vec<[f32;4]>,crate::physical::EffectError> {
+        use crate::physical::EffectError;
+        if !(0.0..=4.0).contains(&gain) {return Err(EffectError::Invalid);}
+        crate::physical::validate(self.extent,triangles,view,64,2).map_err(|e|
+            if e.is::<crate::physical::TraceWorkLimit>() { EffectError::Capacity } else { EffectError::Invalid })?;
+        let kernel=self.physical_trace.as_mut().filter(|k| k.has_effect()).ok_or(EffectError::Invalid)?;
+        kernel.draw(self.queue,triangles,view,64,2,gain).map_err(EffectError::Device)
     }
 
     /// AOT-compile every op in `bundle_path` and register by op-id.

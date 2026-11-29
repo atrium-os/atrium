@@ -126,9 +126,13 @@ impl Extensions {
             let frame = loaded
                 .renderer
                 .trace_with_gain(&triangles, &view, gain)
-                .map_err(|e| {
-                    eprintln!("physical Vulkan submission: {e}");
-                    "device"
+                .map_err(|e| match e {
+                    fresco_vulkan::physical::EffectError::Capacity => "capacity",
+                    fresco_vulkan::physical::EffectError::Invalid => "invalid",
+                    fresco_vulkan::physical::EffectError::Device(source) => {
+                        eprintln!("physical Vulkan submission: {source}");
+                        "device"
+                    }
                 })?;
             writeln!(loaded.receipt, "completed={version} gain={gain}").map_err(|_| "output")?;
             return Ok(frame);

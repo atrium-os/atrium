@@ -27,6 +27,23 @@ const HEADER_ROWS: usize = 6;
 const PIXEL_OFFSET: usize = (HEADER_ROWS + 4 * MAX_TRIANGLES) * 16;
 const SPV: &[u8] = include_bytes!("../shaders/physical.comp.spv");
 
+#[derive(Debug)]
+pub struct TraceWorkLimit;
+impl std::fmt::Display for TraceWorkLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("trace exceeds intersection work limit")
+    }
+}
+impl std::error::Error for TraceWorkLimit {}
+
+/// A candidate rejected before device submission may be retried on its connection.
+#[derive(Debug)]
+pub enum EffectError {
+    Capacity,
+    Invalid,
+    Device(anyhow::Error),
+}
+
 pub(crate) fn validate(
     size: vk::Extent2D,
     triangles: &[TraceTriangle],
@@ -47,7 +64,9 @@ pub(crate) fn validate(
         * triangles.len().max(1) as u64
         * u64::from(samples)
         * u64::from(max_bounces + 1);
-    ensure!(work <= 64_000_000, "trace exceeds intersection work limit");
+    if work > 64_000_000 {
+        return Err(TraceWorkLimit.into());
+    }
     let coordinate = |v: &[f32; 3]| v.iter().all(|x| x.abs() <= 1e6);
     ensure!(
         [
