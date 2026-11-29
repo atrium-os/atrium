@@ -22,3 +22,5 @@ pub mod rp;
 pub mod runtime;
 pub mod sign;
 pub mod updates;
+
+pub mod shared_runtime;

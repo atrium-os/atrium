@@ -48,6 +48,11 @@ pub struct Pending {
 pub fn caps(manifest: &str) -> Vec<String> {
     let v: toml::Value = manifest.parse().unwrap_or(toml::Value::Table(Default::default()));
     let mut out = granted(&v);
+    for item in v.get("shared-runtime").and_then(|r| r.as_array()).into_iter().flatten() {
+        if let Ok(req) = item.clone().try_into::<portcullis_toml::schema::RuntimeRequirement>() {
+            out.push(req.authority());
+        }
+    }
     // An Artifex plugin that asks to read workspaces (dev-tools.md §3.8,
     // D28): the person still allows it per workspace in Artifex, but the
     // sheet names it and an update that starts asking is asked about.

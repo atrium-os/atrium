@@ -48,10 +48,32 @@ pub struct Manifest {
     /// (decision C3). Only this app's core may call them.
     #[serde(default)]
     pub workers:      Vec<WorkerSection>,
+    /// Library updates delegated to a named catalog publisher.
+    #[serde(default, rename = "shared-runtime", skip_serializing_if = "Vec::is_empty")]
+    pub shared_runtimes: Vec<RuntimeRequirement>,
     /// `[roles]` (app-composition.md §5.1): the Limen roles the app serves.
     pub roles:        Option<RolesSection>,
     /// `[ipc]` (app-composition.md §5.1): Aqueduct services it provides and uses.
     pub ipc:          Option<IpcSection>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeRequirement {
+    pub id: String,
+    pub catalog: String,
+    pub publisher: String,
+    pub abi: String,
+    /// Exact signed manifest digest when a publisher forbids floating updates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<String>,
+}
+
+impl RuntimeRequirement {
+    pub fn authority(&self) -> String {
+        format!("runtime:{} from {} in {} (ABI {}, {})", self.id, self.publisher, self.catalog,
+            self.abi, self.pin.as_deref().unwrap_or("compatible revisions"))
+    }
 }
 
 /// One `[[workers]]` entry.

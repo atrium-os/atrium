@@ -121,8 +121,8 @@ impl PublisherEntry {
             return Err(format!("{what}: kinds"));
         }
         if third_party {
-            if self.kinds.iter().any(|k| k != "app") || self.devices {
-                return Err(format!("{what}: a third-party catalog carries apps only"));
+            if self.kinds.iter().any(|k| !matches!(k.as_str(), "app" | "runtime")) || self.devices {
+                return Err(format!("{what}: a third-party catalog allows only apps and scoped runtimes"));
             }
             if self.domains.iter().any(|d| prefix_of(d).starts_with("org.atrium.") || d == "atrium.org") {
                 return Err(format!("{what}: org.atrium. is never accepted from a third-party catalog"));

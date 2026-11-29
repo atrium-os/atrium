@@ -46,12 +46,15 @@ pub struct Record {
     pub manifest_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inventory: Option<crate::inventory::Inventory>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runtimes: Vec<crate::shared_runtime::Receipt>,
 }
 
 impl Record {
     /// Keep the v1 list wire shape. Full component details are paged by revision.
     pub fn list_entry(mut self) -> Self {
         self.inventory = None;
+        self.runtimes.clear();
         self.arch.clear();
         self.manifest_sha256.clear();
         self

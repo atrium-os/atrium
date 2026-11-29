@@ -79,7 +79,7 @@ fn main() -> ExitCode {
         "list"      => cmd_list(&args[2..]),
         "uninstall" => cmd_uninstall(&args[2..]),
         "layer"     => cmd_layer(&args[2..]),
-        "font" | "driver" | "firmware" => cmd_pack_kind(&args[1], &args[2..]),
+        "runtime" | "font" | "driver" | "firmware" => cmd_pack_kind(&args[1], &args[2..]),
         "driver-for" => driver_for(&args[2..]),
         "update-all" => update_all(),
         "catalog"   => catalog::cmd(&args[2..]),
@@ -151,7 +151,7 @@ fn usage() {
            catalogs            the catalogs followed: the Atrium one and those people added\n  \
            follow <https://…> [<root sha256> [--everyone]]   show, then follow, a catalog (root)\n  \
            unfollow <slug>     stop following one; its apps stay, their updates stop\n\n\
-         font|driver|firmware pack <tree> --manifest <atrium.toml> [--sign <key.pem>]   (opifex.md §8)\n  \
+         font|driver|firmware|runtime pack <tree> --manifest <atrium.toml> [--sign <key.pem>]   (opifex.md §8)\n  \
            driver-for usb <vvvv:pppp> [<cc/ss/pp>] | hid <page>   look a device up in the synced catalog\n\n\
          --root:    Atrium state root, installed INTO (default {DEFAULT_ROOT}).\n\
          --sysroot: where runtime libs are READ FROM (default {DEFAULT_SYSROOT});\n      \
@@ -275,6 +275,10 @@ fn cmd_install(args: &[String]) -> Result<(), String> {
         catalog_key: None,
     };
     let (manifest, stage) = app::stage(&bundle, &opts)?;
+    if !manifest.shared_runtimes.is_empty() {
+        std::fs::remove_dir_all(&stage).map_err(|e| e.to_string())?;
+        return Err("shared runtime installation requires opifexd".into());
+    }
     let id = manifest.app.id.clone();
     if manifest.bundle.as_ref().and_then(|b|b.renderer.as_ref()).is_some() {
         std::fs::remove_dir_all(&stage).map_err(|e|e.to_string())?;
@@ -460,7 +464,7 @@ fn driver_for(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `opifex font|driver|firmware pack <tree> --manifest <toml> [--sign <key.pem>]`.
+/// `opifex font|driver|firmware|runtime pack <tree> --manifest <toml> [--sign <key.pem>]`.
 fn cmd_pack_kind(kind: &str, args: &[String]) -> Result<(), String> {
     let (mut manifest, mut sign, mut pos) = (None::<String>, None::<String>, Vec::new());
     let mut it = args.iter();
@@ -479,6 +483,7 @@ fn cmd_pack_kind(kind: &str, args: &[String]) -> Result<(), String> {
     let key = match sign { Some(k) => Some(std::fs::read_to_string(&k).map_err(|e| format!("{k}: {e}"))?), None => None };
     let tree = Path::new(tree);
     let (id, version, content) = match kind {
+        "runtime" => { let m = opifex::shared_runtime::pack(tree, &t, key.as_deref())?; (m.id, m.version, m.content) }
         "font" => { let m = opifex::font::pack(tree, &t, key.as_deref())?; (m.font.id, m.font.version, m.font.content) }
         "driver" => { let m = opifex::driver::pack_driver(tree, &t, key.as_deref())?; (m.driver.id, m.driver.version, m.driver.content) }
         _ => { let m = opifex::driver::pack_firmware(tree, &t, key.as_deref())?; (m.firmware.id, m.firmware.version, m.firmware.content) }

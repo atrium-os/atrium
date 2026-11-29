@@ -40,7 +40,7 @@ fn world(tag: &str) -> W {
         "schema = \"{}\"\nname = \"Atrium\"\nversion = 1\nexpires = 4000000000\nthreshold = 1\n\n\
          [[key]]\npem = \"\"\"{}\"\"\"\nroles = [\"root\"]\n\n[[key]]\npem = \"\"\"{}\"\"\"\nroles = [\"root\"]\n\n\
          [[key]]\npem = \"\"\"{}\"\"\"\nroles = [\"catalog\"]\n\n\
-         [[key]]\npem = \"\"\"{}\"\"\"\nroles = [\"platform\"]\nprefixes = [\"org.atrium.\"]\nkinds = [\"app\", \"font\", \"layer\", \"driver\", \"firmware\"]\n",
+         [[key]]\npem = \"\"\"{}\"\"\"\nroles = [\"platform\"]\nprefixes = [\"org.atrium.\"]\nkinds = [\"app\", \"font\", \"layer\", \"driver\", \"firmware\", \"runtime\"]\n",
         oc::ROOT_SCHEMA, r1.pk, r2.pk, cat.pk, plat.pk);
     fs::create_dir_all(d.join("cat")).unwrap();
     fs::write(d.join("cat/root.toml"), &text).unwrap();
@@ -1092,3 +1092,147 @@ fn bootstrap_install_rechecks_ownership_under_the_activation_lock() {
 
 #[path = "renderer/cases.rs"]
 mod renderer_cases;
+
+/// A dynamic executable linked to the test library runs in the FreeBSD gate.
+/// The host suite uses the same publication flow with a small ELF fixture.
+#[test]
+fn shared_runtimes_follow_each_apps_consent_and_revision() {
+    use opifex::{advisory, revision};
+    use std::os::unix::fs::MetadataExt;
+    const AUTO: &str = "org.atrium.runtimeauto";
+    const NOTIFY: &str = "org.atrium.runtimenotify";
+    const PRIVATE: &str = "org.atrium.runtimeprivate";
+    const RT: &str = "org.atrium.runtime.codec";
+    const LIB: &str = "libopifexgate.so.1";
+    const PROJECT: &str = "org.atrium.decoder:codec";
+    let mut w = world("shared-runtime");
+    let fixtures = std::env::var_os("OPIFEX_RUNTIME_FIXTURES").map(PathBuf::from);
+    if fixtures.is_some() {
+        w.daemon.sysroot = "/".into();
+        w.daemon.root = "/var/lib/atrium".into();
+        for id in [AUTO, NOTIFY, PRIVATE] { assert!(!w.daemon.root.join("apps").join(id).exists()); }
+    }
+    let bytes = |tag: u8| {
+        if let Some(dir) = &fixtures { return fs::read(dir.join(format!("codec-{tag}"))).unwrap(); }
+        let mut b = elf(tag);
+        b.resize(136,0);
+        b[16..18].copy_from_slice(&3u16.to_le_bytes());
+        let machine: u16 = if opifex_arch()=="aarch64" {183} else {62};
+        b[18..20].copy_from_slice(&machine.to_le_bytes());
+        b[32..40].copy_from_slice(&64u64.to_le_bytes());
+        b[54..56].copy_from_slice(&56u16.to_le_bytes());
+        b[56..58].copy_from_slice(&1u16.to_le_bytes());
+        b[64..68].copy_from_slice(&2u32.to_le_bytes());
+        b[72..80].copy_from_slice(&120u64.to_le_bytes());
+        b[96..104].copy_from_slice(&16u64.to_le_bytes());
+        b.push(tag);
+        b
+    };
+    let publish_runtime = |v: &str, abi: &str, tag: u8| {
+        let b = w.d.join(format!("runtime-{v}"));
+        fs::create_dir(&b).unwrap();
+        fs::write(b.join(LIB),bytes(tag)).unwrap();
+        let manifest = format!("kind='runtime'\n[runtime]\nid='{RT}'\nversion='{v}'\nabi='{abi}'\narch='{}'\nproject='{PROJECT}'\nlibraries=['{LIB}']\n",opifex_arch());
+        opifex::shared_runtime::pack(&b,&manifest,Some(&w.plat.sk)).unwrap();
+        let sha = publish_dir(&w,&b,opifex_arch(),&format!("codec-{v}"));
+        fs::remove_file(w.daemon.downloads().join(format!("{sha}.insula"))).unwrap();
+        sha
+    };
+    let old_archive = publish_runtime("1","stable",1);
+    let cache = w.daemon.root.join("opifex/runtimes");
+    let app = |id: &str| w.daemon.root.join("apps").join(id);
+    let requirement = format!("[[shared-runtime]]\nid='{RT}'\ncatalog='atrium'\npublisher='platform'\nabi='stable'\n");
+    let build = |id: &str, version: &str, requirement: &str| {
+        let b = w.d.join(format!("{id}-{version}"));
+        fs::create_dir_all(b.join("bin")).unwrap();
+        if let Some(dir) = &fixtures { fs::copy(dir.join("probe"),b.join("bin/core")).unwrap(); }
+        else { fs::write(b.join("bin/core"),elf(8)).unwrap(); }
+        let care = if id == NOTIFY { "notify" } else { "auto" };
+        fs::write(b.join("atrium.toml"),format!("[app]\nid='{id}'\nname='Decoder'\nversion='{version}'\nentry='bin/core'\nupdates='{care}'\n[capabilities]\n{requirement}")).unwrap();
+        let mut input = format!("atrium-components-v1\ncomponent\tapp:{id}\t{version}\t-\tbin/core\n");
+        if id == PRIVATE {
+            fs::create_dir_all(b.join("usr/lib")).unwrap();
+            fs::write(b.join("usr/lib").join(LIB),bytes(1)).unwrap();
+            input.push_str(&format!("component\t{PROJECT}\t1\t-\tusr/lib/{LIB}\n"));
+        }
+        let inputs = w.d.join("inputs"); fs::write(&inputs,input).unwrap();
+        opifex::app::pack_with_components(&b,Some(&w.plat.sk),Some(&inputs)).unwrap();
+        publish_dir(&w,&b,opifex_arch(),&format!("{id}-{version}"));
+    };
+    let install = |id: &str, token: &str| ask(&w,65042,Request::InstallApproved {id:id.into(),for_uid:1001,manifest_sha256:token.into()});
+    let desc = |id: &str| w.daemon.describe(id,1001).unwrap();
+    let rec = |id: &str| w.daemon.store().get(id).unwrap().unwrap();
+    let notes = |id: &str| {
+        let Response::AppUpdates {rows} = ask(&w,1001,Request::AppUpdates {after:String::new()}) else {panic!("update page failed")};
+        rows.into_iter().find(|r| r.id == id).unwrap().notes.join(" ")
+    };
+    for id in [AUTO,NOTIFY,PRIVATE] { build(id,"1",if id==PRIVATE {""} else {&requirement}); }
+    let notice = advisory::Notice { issuer:"platform".into(),id:"codec-fix".into(),sequence:1,component:PROJECT.into(),
+        app:String::new(),affected:vec!["1".into()],fixed:vec![],addresses:None,withdrawn:false };
+    let feed = advisory::Snapshot { name:"Atrium".into(),serial:1,expires:now()+3600,notices:vec![advisory::sign("notice",notice,&w.plat.sk).unwrap()] };
+    fs::write(w.d.join("cat").join(advisory::FEED),serde_json::to_vec(&advisory::sign("feed",feed,&w.cat.sk).unwrap()).unwrap()).unwrap();
+    assert!(matches!(sync(&w),Response::Synced{..}));
+    assert!(err(ask(&w,0,Request::Install{id:AUTO.into()})).contains("consent"));
+    for id in [AUTO,NOTIFY,PRIVATE] {
+        let d = desc(id);
+        assert_eq!(d.capabilities.iter().any(|s| s.starts_with("runtime:")),id!=PRIVATE);
+        assert!(matches!(install(id,&d.manifest_sha256),Response::Done{..}));
+        if id == AUTO { fs::remove_file(w.d.join("web/example.org/codec-1.insula")).unwrap(); }
+        assert!(notes(id).contains("codec-fix"));
+    }
+    let ino = |id: &str| fs::metadata(app(id).join("usr/lib").join(LIB)).unwrap().ino();
+    assert_eq!(ino(AUTO),ino(NOTIFY)); assert_ne!(ino(AUTO),ino(PRIVATE));
+    let archived = rec(AUTO);
+    let mount = w.d.join("running");
+    if fixtures.is_some() {
+        fs::create_dir(&mount).unwrap();
+        let tree = app(AUTO);
+        let lock = portcullis_mounts::hold_installed(&tree).unwrap();
+        portcullis_mounts::sys::nmount(&[("fstype","nullfs"),("fspath",mount.to_str().unwrap()),("target",tree.to_str().unwrap())],1).unwrap();
+        portcullis_mounts::record_lower_revision(&tree,&mount).unwrap();
+        drop(lock);
+    }
+    let old = rec(NOTIFY);
+    let new_archive = publish_runtime("2","stable",2);
+    publish_runtime("3","different",2);
+    assert!(matches!(sync(&w),Response::Synced{..}));
+    let items = w.daemon.updates().unwrap();
+    assert_eq!(items.len(),2);
+    assert!(items.iter().any(|p| p.id==NOTIFY && p.action==Action::Notify));
+    assert!(items.iter().any(|p| p.id==AUTO && p.action==Action::Background));
+    assert!(matches!(w.daemon.tick(false).unwrap(),Response::Ticked{installed,..} if installed.len()==1));
+    assert_eq!(rec(AUTO).runtimes[0].archive_sha256,new_archive);
+    assert_eq!(rec(NOTIFY),old);
+    fs::remove_file(w.d.join("web/example.org/codec-2.insula")).unwrap();
+    assert!(matches!(install(NOTIFY,&desc(NOTIFY).manifest_sha256),Response::Done{..}));
+    assert_eq!(ino(AUTO),ino(NOTIFY));
+    assert!(!notes(AUTO).contains("Waiting for the publisher"));
+    assert!(notes(PRIVATE).contains("Waiting for the publisher"));
+    if fixtures.is_some() {
+        assert!(notes(AUTO).contains("Reopen"));
+        for (tree,version) in [(&mount,1),(&app(AUTO),2),(&app(PRIVATE),1)] {
+            let s = std::process::Command::new("/usr/sbin/chroot").arg(tree).arg("/bin/core").status().unwrap();
+            assert_eq!(s.code(),Some(version));
+        }
+    }
+    assert!(err(ask(&w,0,Request::Rollback{id:AUTO.into()})).contains("confirmation"));
+    let current = revision::key(&rec(AUTO)).unwrap();
+    assert!(matches!(ask(&w,0,Request::ConfirmRollback{id:AUTO.into(),current,target:revision::key(&archived).unwrap()}),Response::Done{..}));
+    assert_eq!(rec(AUTO),archived);
+    assert_eq!(fs::read(app(AUTO).join("usr/lib").join(LIB)).unwrap(),bytes(1));
+    let wrong = requirement.replace("platform","pub:1111111111111111");
+    build(AUTO,"2",&wrong); sync(&w);
+    assert!(w.daemon.describe(AUTO,1001).is_err());
+    assert!(matches!(ask(&w,0,Request::Install{id:AUTO.into()}),Response::Error{..}));
+    assert_eq!(rec(AUTO),archived);
+    assert!(cache.join(&old_archive).is_dir());
+    for id in [AUTO,NOTIFY,PRIVATE] { assert!(matches!(ask(&w,0,Request::Uninstall{id:id.into()}),Response::Done{..})); }
+    w.daemon.tick(false).unwrap();
+    assert!(!cache.join(&new_archive).exists());
+    if fixtures.is_some() {
+        assert!(cache.join(&old_archive).exists());
+        portcullis_mounts::sys::unmount(&mount,false).unwrap();
+        w.daemon.tick(false).unwrap();
+    }
+    assert!(!cache.join(old_archive).exists());
+}

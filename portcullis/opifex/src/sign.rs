@@ -21,7 +21,7 @@ use std::path::Path;
 
 use crate::content::{digest_text, CONTENT_INDEX, MANIFEST, SIG};
 
-const KINDS: [(&str, &str); 6] = [("app", "bundle"), ("font", "font"), ("driver", "driver"),
+const KINDS: [(&str, &str); 7] = [("runtime", "runtime"), ("app", "bundle"), ("font", "font"), ("driver", "driver"),
                                   ("firmware", "firmware"), ("layer", "layer"), ("service", "bundle")];
 
 /// What a manifest says it is: (id, version, content).

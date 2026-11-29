@@ -32,7 +32,7 @@ Commands:
       function in the worker and lists the core's calls to it to replace
       with <name>_worker::call. --json: what changed, for Artifex.
   bundle [--arch amd64|aarch64] [--sign <key.pem>] [--out <dir>]
-         [--sysroot <dir>] [--no-strip] [--components <inventory>] [--json] [-- cargo build args]
+         [--sysroot <dir>] [--no-strip] [--components <inventory>] [--runtime-lib <soname>] [--json] [-- cargo build args]
       Build release and write an installable bundle: atrium.toml, the core
       and each worker at their entries, the icon, and every library they
       need with the loader (read from the programs, never run). Then
@@ -353,6 +353,7 @@ fn cmd_bundle(args: &[String]) -> ExitCode {
     use cargo_atrium::{bundle, cross};
     let (mut arch, mut sign, mut out, mut sysroot, mut json, mut rest) = (None, None, None, None, false, Vec::new());
     let mut components = None;
+    let mut delegated = Vec::new();
     let mut strip = true;
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -362,6 +363,10 @@ fn cmd_bundle(args: &[String]) -> ExitCode {
             "--out" => out = it.next().map(PathBuf::from),
             "--sysroot" => sysroot = it.next().map(PathBuf::from),
             "--json" => json = true,
+            "--runtime-lib" => match it.next() {
+                Some(name) if portcullis_toml::validate::runtime_token(name) && portcullis_toml::schema::valid_extra_lib(name) => delegated.push(name.clone()),
+                _ => { eprintln!("--runtime-lib needs a shared library filename"); return ExitCode::from(2); }
+            },
             "--components" => match it.next() {
                 Some(path) => components = Some(PathBuf::from(path)),
                 None => { eprintln!("--components needs a build inventory"); return ExitCode::from(2); }
@@ -507,7 +512,10 @@ fn cmd_bundle(args: &[String]) -> ExitCode {
         Ok(e) => e,
         Err(e) => return fail(e),
     };
-    let libs = match bundle::closure(&programs, &root, &extra) {
+    if !delegated.is_empty() && mv.get("shared-runtime").and_then(|v| v.as_array()).is_none_or(|list| list.is_empty()) {
+        return fail("--runtime-lib requires a signed [[shared-runtime]] declaration".into());
+    }
+    let libs = match bundle::closure_with_runtimes(&programs, &root, &extra, &delegated) {
         Ok(c) => c,
         Err(e) => return fail(if native { e } else { format!("{e}; from outside Atrium an app can only need base libraries (bundle in a workspace for the others)") }),
     };

@@ -1228,6 +1228,7 @@ fn clone_manifest_with(
     entry: String,
 ) -> Manifest {
     Manifest {
+        shared_runtimes: Vec::new(),
         app: portcullis_toml::AppSection {
             id:          base.app.id.clone(),
             name:        base.app.name.clone(),

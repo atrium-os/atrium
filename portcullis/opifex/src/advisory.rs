@@ -189,7 +189,7 @@ fn check(cat: &Cat, old: &Snapshot, bytes: &[u8], now: u64) -> Result<Snapshot, 
                 .iter()
                 .find(|p| p.id == n.issuer)
                 .ok_or("unknown advisory issuer")?;
-            if !p.kinds.iter().any(|k| k == "app")
+            if !p.kinds.iter().any(|k| k == "app" || n.app.is_empty() && k == "runtime")
                 || !p.domains.iter().any(|d| {
                     let prefix = oc::publisher::prefix_of(d);
                     (scope == prefix.trim_end_matches('.') || scope.starts_with(&prefix))
