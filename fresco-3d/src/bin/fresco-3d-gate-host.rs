@@ -2,6 +2,10 @@
 //! The two fixture apps never receive the supervisor's evidence directory.
 #[path = "host/activation_roles.rs"]
 mod activation_roles;
+#[path = "gate/client.rs"]
+mod client;
+#[path = "host/native_public.rs"]
+mod native_public;
 #[path = "host/viewport.rs"]
 mod viewport;
 
@@ -213,7 +217,7 @@ fn attest(jobs: &[Job], output: &Path) -> Result<Vec<u32>> {
         }
         std::thread::sleep(Duration::from_millis(150));
     }
-    Err("timed out identifying all four live jailed entrypoints; see individual logs".into())
+    Err("timed out identifying live jailed entrypoints; see individual logs".into())
 }
 
 // The physical channel receives an application-byte floor from this fixed
@@ -237,7 +241,7 @@ impl Pool {
 
 fn bootstrap(
     worker: &mut Job,
-    owner: u32,
+    owner: Option<u32>,
     pin: Option<opifex::renderer::Pinned>,
     displayed: bool,
 ) -> Result<(String, u32, Option<String>)> {
@@ -283,7 +287,7 @@ fn bootstrap(
         None
     };
     eprintln!(
-        "owner jid={owner} worker={} generation={generation} admitted={SCENE_BYTES}",
+        "owner_jid={owner:?} worker={} generation={generation} admitted={SCENE_BYTES}",
         worker.name
     );
     Ok((token, generation, child))
@@ -441,6 +445,25 @@ fn worker_policy(text: &str) -> Result<&'static str> {
     Ok("exact")
 }
 
+fn wait_for_exit(jobs: &mut [Job]) -> Result<()> {
+    let end = Instant::now() + CALL_TIMEOUT;
+    for job in jobs {
+        loop {
+            if let Some(status) = job.child.try_wait()? {
+                if !status.success() {
+                    return Err(fail(format!("{} exited {status}", job.name)).into());
+                }
+                break;
+            }
+            if Instant::now() >= end {
+                return Err("gate process failed to exit".into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    Ok(())
+}
+
 fn run_jobs(
     jobs: &mut [Job],
     out: &Path,
@@ -474,7 +497,7 @@ fn run_jobs(
         if pin.is_some() && !storage.admit(ids[i], PHYSICAL_STORAGE) {
             return Err("physical storage grant denied".into());
         }
-        bootstrap(&mut jobs[2 + i], ids[i], pin, displayed)
+        bootstrap(&mut jobs[2 + i], Some(ids[i]), pin, displayed)
     };
     let a = launch_worker(0)?;
     let b = launch_worker(1)?;
@@ -535,21 +558,7 @@ fn run_jobs(
     for job in &mut jobs[..2] {
         writeln!(job.control, "QUIT")?;
     }
-    let end = Instant::now() + CALL_TIMEOUT;
-    for job in jobs.iter_mut() {
-        loop {
-            if let Some(status) = job.child.try_wait()? {
-                if !status.success() {
-                    return Err(fail(format!("{} exited {status}", job.name)).into());
-                }
-                break;
-            }
-            if Instant::now() >= end {
-                return Err("gate process failed to exit".into());
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
+    wait_for_exit(jobs)?;
     fs::write(
         out.join("physical-storage.txt"),
         format!(
@@ -564,6 +573,17 @@ fn run_jobs(
 }
 
 fn main() -> Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--native-public")) {
+        let args = std::env::args_os()
+            .skip(2)
+            .map(PathBuf::from)
+            .collect::<Vec<_>>();
+        return match args.as_slice() {
+            [package, out] => native_public::run(package, out, false),
+            [package, out, flag] if flag.as_os_str() == "--observe" => native_public::run(package, out, true),
+            _ => Err("usage: fresco-3d-gate-host --native-public PUBLIC_F3X NEW_EVIDENCE_DIR [--observe]".into()),
+        };
+    }
     if std::env::args().nth(1).as_deref() == Some("--activation-roles") {
         return activation_roles::run(&std::env::args().skip(2).collect::<Vec<_>>());
     }
