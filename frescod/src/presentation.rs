@@ -33,6 +33,18 @@ impl GuardFrame {
     }
 }
 
+/// Only a confirmed fence for this submitted output frame can issue its receipts.
+pub fn observe_scanout(
+    pending: &mut Vec<(u64, GuardFrame)>, submitted: u64, timeline: std::io::Result<u64>,
+    comp: &Mutex<Compositor>,
+) {
+    if !timeline.is_ok_and(|value| value >= submitted) { return; }
+    let now = crate::activation::now_ns();
+    for (frame, guard) in pending.drain(..) {
+        if frame == submitted { guard.landed(comp, now); }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,7 +101,12 @@ mod tests {
         };
         let early = mint();
         assert!(!spend(early), "display mode is available while the final drawing is held");
-        final_page.landed(&comp, activation::now_ns());
+        let mut pending = vec![(17, final_page)];
+        observe_scanout(&mut pending, 17, Err(std::io::Error::other("fence unavailable")), &comp);
+        assert!(!spend(mint()), "failed fence query");
+        observe_scanout(&mut pending, 17, Ok(16), &comp);
+        assert!(!spend(mint()), "previous flip is still on screen");
+        observe_scanout(&mut pending, 17, Ok(17), &comp);
         assert!(!spend(early), "delayed input minted on Continue cannot approve Install");
         assert!(spend(mint()), "a fresh press on the presented page counts");
         drop(conn);

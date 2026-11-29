@@ -4,7 +4,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 . scripts/lib/gate.sh
-gate_begin opifex-inventory 9
+gate_begin opifex-inventory 10
 : "${VM_SSH_PORT:?set VM_SSH_PORT to the disposable guest SSH port}"
 export VSSH_CONNECT_TIMEOUT=30
 target=${TARGET:-aarch64-unknown-freebsd}
@@ -60,4 +60,20 @@ run sheet-daemon-test tests::queued_presses_and_failed_frames_cannot_approve_the
 run sheet-test sheet::tests::a_rebuilt_file_identifies_the_app_and_signer_at_the_same_version
 run sheet-test sheet::tests::every_runtime_authority_is_visible_before_the_install_press
 run curia-test view::tests::app_updates_renders_findings_and_the_sheet_action
+cargo build --offline --manifest-path frescod/Cargo.toml --release --target "$target" --bin frescod --bin fresco-renderer || gate_abort "compositor build"
+cargo build --offline --manifest-path opifex-sheet/Cargo.toml --release --target "$target" --bin opifex-sheetd || gate_abort "install sheet build"
+for bin in frescod fresco-renderer; do
+    stage "frescod/target/$target/release/$bin" "$bin" || gate_abort "stage $bin"
+done
+stage "opifex-sheet/target/$target/release/opifex-sheetd" opifex-sheetd || gate_abort "stage sheet daemon"
+python3 -c 'import sys, tarfile
+with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as archive:
+    for name in ("atrium-core", "atrium-text"):
+        archive.add("bundles/" + name, arcname=name)' | scripts/vssh "tar -xf - -C '$guest_dir'" || gate_abort "stage Fresco bundles"
+if scripts/vssh "sh -s '$guest_dir'" <scripts/tests/opifex-runtime-consent.sh; then
+    ok "live split sheet advances identical pages and waits for the final presentation"
+else
+    scripts/vssh "cat '$guest_dir/sheet.log'; tail -20 '$guest_dir/fresco.log'" || true
+    bad "live split consent sheet"
+fi
 gate_end

@@ -1377,7 +1377,8 @@ on its advisory, and checks rollback, retained lower mounts, final collection an
 of an incompatible ABI and publisher. Removing the download source after the first install
 of each runtime verifies cache reuse by the second app. The same gate checks a private
 catalog through publisher rotation, an exact-pin side-load, installer ownership and the
-full authority on a multi-page install sheet. A private-copy backport and a second runtime
+full authority on a multi-page install sheet. The live split-compositor check advances through
+two identical pages, withholds the final capture, then releases it and checks the approved digest. A private-copy backport and a second runtime
 exercise Curia’s per-component attribution across active and mounted revisions.
 
 ## 15. Decisions, with recommendations

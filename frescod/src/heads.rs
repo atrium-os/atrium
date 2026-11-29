@@ -97,17 +97,13 @@ impl Dirty {
 }
 
 impl Head<'_> {
-    /// The last committed frame is on screen.
     pub fn observe_guard_flip(&mut self, comp: &std::sync::Mutex<fresco_scene_server::window::Compositor>) {
-        if self.guard_frames.is_empty() || !self.landed() { return; }
-        let now = crate::activation::now_ns();
-        for (frame, guard) in self.guard_frames.drain(..) {
-            if self.present && frame == self.frame && !crate::viewed::active() {
-                guard.landed(comp, now);
-            }
+        if !self.guard_frames.is_empty() && self.present && !crate::viewed::active() {
+            crate::presentation::observe_scanout(&mut self.guard_frames, self.frame, self.flip_done.query(), comp);
         }
     }
 
+    /// The last committed frame is on screen.
     pub fn landed(&self) -> bool {
         self.flip_done.query().map_or(true, |v| v >= self.frame)
     }

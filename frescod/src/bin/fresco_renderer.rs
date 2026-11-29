@@ -92,6 +92,8 @@ struct Win {
     /// sent again.
     sig: Option<u64>,
     seq: u32,
+    /// Last requested scene receipt attempted by the renderer.
+    receipt: u64,
     title: String,
     /// The minimum size last told, points.
     min_size: (u32, u32),
@@ -692,6 +694,13 @@ fn draw(broker: &Chan, state: &Mutex<State>, fe: &Mutex<EnvelopeFrontend>, scene
             }
         };
         let Some(wf) = wf else { continue };
+        // A guarded redraw can be pixel-identical to its predecessor (for
+        // example after a resize). Publish its new commit with actual bytes.
+        if receipt != 0 && receipt != w.receipt {
+            if w.busy.iter().all(|busy| *busy) { continue; }
+            w.forget();
+            w.receipt = receipt;
+        }
         // An unchanged scene draws the same pixels: not packed again.
         let key = scene.window_key(&wf);
         if w.key == Some(key) && !w.sprites.as_ref().is_some_and(|s| s.warming()) {
