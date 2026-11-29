@@ -102,6 +102,7 @@ impl PhysicalRenderer {
             &context.device,
             &memory,
             queue_family,
+            properties.api_version,
             vk::Extent2D { width, height },
             Some(bundle),
             grant,

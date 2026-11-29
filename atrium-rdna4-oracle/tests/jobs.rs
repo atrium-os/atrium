@@ -17,6 +17,13 @@ fn write_42_shader_disassembles_to_what_we_wrote() {
 }
 
 #[test]
+fn retained_physical_integrator_compiles_for_rdna4() {
+    let shader = include_bytes!("../../fresco-vulkan/shaders/physical.v11.comp.spv");
+    let kernel = atrium_rdna4::Kernel::from_spirv(shader, &Default::default()).unwrap();
+    assert!(!kernel.bin.code.is_empty());
+}
+
+#[test]
 fn job_directory_round_trips_through_the_checker() {
     let dir = std::env::temp_dir().join(format!("rdna4-job-test-{}", std::process::id()));
     let c = cases::write_42();

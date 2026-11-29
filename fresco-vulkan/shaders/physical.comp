@@ -1,8 +1,10 @@
-// Build: glslangValidator -V --target-env vulkan1.0 physical.comp -o physical.comp.spv
+// glslangValidator -V --target-env vulkan1.0 physical.comp -o physical.comp.spv
+// glslangValidator -V --target-env vulkan1.1 physical.comp -o physical.v11.comp.spv
 #version 450
 layout(local_size_x=8, local_size_y=8) in;
 
-struct Triangle { vec4 a; vec4 b; vec4 c; vec4 albedo; };
+const uint ROWS_PER_TRIANGLE = 4u;
+const uint PIXEL_ROW = 128u * ROWS_PER_TRIANGLE;
 layout(std430, set=0, binding=0) buffer Scene {
     uvec4 counts; // width, height, triangles, samples
     vec4 eye;     // xyz origin, w diffuse interaction limit
@@ -10,8 +12,8 @@ layout(std430, set=0, binding=0) buffer Scene {
     vec4 horizontal;
     vec4 vertical;
     vec4 environment;
-    Triangle triangles[128];
-    vec4 pixels[];
+    // Four vec4s per retained triangle followed by the RGBA output plane.
+    vec4 rows[];
 };
 
 uint hash32(uint x) {
@@ -25,7 +27,8 @@ uint hash32(uint x) {
 vec3 diffuse(vec3 n, uint key) {
     float u = float(hash32(key) >> 8) / 16777216.0;
     float phi = 6.283185307179586 * (float(hash32(key + 1u) >> 8) / 16777216.0);
-    vec3 tangent = normalize(cross(abs(n.z) < 0.9 ? vec3(0,0,1) : vec3(0,1,0), n));
+    float use_z = abs(n.z) < 0.9 ? 1.0 : 0.0;
+    vec3 tangent = normalize(cross(vec3(0.0, 1.0 - use_z, use_z), n));
     return sqrt(u) * (cos(phi)*tangent + sin(phi)*cross(n,tangent)) + sqrt(1.0-u)*n;
 }
 
@@ -34,12 +37,16 @@ int nearest(vec3 origin, vec3 direction, out float distance) {
     int hit = -1;
     distance = 3.402823466e38;
     for (uint i=0u; i<counts.z; ++i) {
-        vec3 e1 = triangles[i].b.xyz - triangles[i].a.xyz;
-        vec3 e2 = triangles[i].c.xyz - triangles[i].a.xyz;
+        uint row = i * ROWS_PER_TRIANGLE;
+        vec3 a = rows[row].xyz;
+        vec3 b = rows[row + 1u].xyz;
+        vec3 c = rows[row + 2u].xyz;
+        vec3 e1 = b - a;
+        vec3 e2 = c - a;
         vec3 h = cross(direction, e2);
         float det = dot(e1, h);
         if (abs(det) < 1e-8) continue;
-        vec3 s = origin - triangles[i].a.xyz;
+        vec3 s = origin - a;
         float u = dot(s, h) / det;
         if (u < 0.0 || u > 1.0) continue;
         vec3 q = cross(s,e1);
@@ -56,7 +63,7 @@ int nearest(vec3 origin, vec3 direction, out float distance) {
 
 void main() {
     uvec2 xy = gl_GlobalInvocationID.xy;
-    if (any(greaterThanEqual(xy,counts.xy))) return;
+    if (xy.x >= counts.x || xy.y >= counts.y) return;
     uint pixel = xy.y * counts.x + xy.x;
     vec2 uv = (vec2(xy) + 0.5) / vec2(counts.xy);
     // Preserve image-plane displacements smaller than one world-coordinate ULP.
@@ -75,14 +82,17 @@ void main() {
                 break;
             }
             if (bounce == uint(eye.w)) break;
-            Triangle tri = triangles[hit];
-            vec3 n = normalize(cross(tri.b.xyz-tri.a.xyz,tri.c.xyz-tri.a.xyz));
+            uint row = uint(hit) * ROWS_PER_TRIANGLE;
+            vec3 a = rows[row].xyz;
+            vec3 b = rows[row + 1u].xyz;
+            vec3 c = rows[row + 2u].xyz;
+            vec3 n = normalize(cross(b-a,c-a));
             if (dot(ray,n) > 0.0) n = -n;
-            throughput *= tri.albedo.rgb;
+            throughput *= rows[row + 3u].rgb;
             origin += ray*t + n*0.0002;
             uint key = ((pixel*64u+s)*4u+bounce)*2u;
             ray = diffuse(n,key);
         }
     }
-    pixels[pixel] = vec4(total / float(counts.w),1);
+    rows[PIXEL_ROW + pixel] = vec4(total / float(counts.w),1);
 }

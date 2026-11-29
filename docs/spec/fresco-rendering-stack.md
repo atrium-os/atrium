@@ -219,6 +219,14 @@ On an M4 Max, `scripts/fresco-device-owner-host-check.sh` admitted the 161,888-b
 
 `scripts/fresco-renderer-mount-vm-check.sh` ran against a disposable arm64 FreeBSD 16.0-CURRENT guest, kernel `atrium-os-9f2eed03a36c`. A writable nullfs lower was refused. A read-only lower returned the signed artifact, an installed update invalidated admission from the stale mount, and a fresh lower resolved the new revision. The independently held original descriptor stayed readable after uninstall. The guest ran the Opifex resolver. The device-fence and pixel receipts are from the development host. The native F6 isolation and external-memory compositor release gates remain open.
 
+#### RDNA4 compiler check for the retained worker
+
+The Vulkan 1.1 worker and the native compiler consume the same physical integrator module. The storage buffer starts with six 16-byte header rows, then reserves four rows for each of 128 triangles. The first image starts at byte 8,288. The host validates the triangle count, extent, samples and bounce limit before dispatch. Vulkan 1.0 headless devices use the same source compiled for their SPIR-V environment.
+
+The native compiler produced 1,311 dwords for the integrator, 88 for the exposure pass, 77 for the public swizzle and 73 for the title-private/shared preserve pass. The three effect modules came from the signed-title fixture packages. Run `cargo test --release --locked --manifest-path atrium-rdna4-oracle/Cargo.toml --test jobs retained_physical_integrator_compiles_for_rdna4` to check the shipped integrator. On the M4 Max the five physical reference images covered 24,000 pixels with maximum absolute error below 0.0000006. The public and signed commercial gates also passed on the revised shader. Module digests, compiler output, image metrics and owner-fence receipts are in `scratch/fresco-engine-extension-20261129/rdna4-integrator`.
+
+The native executor currently admits straight-line constant stores and a single workgroup. The physical worker needs bounded scene reads, computed output addresses, multiple workgroups, and ordered visibility across three passes. The next native gate must admit that profile with verified buffer ranges and compare each owner's fenced image before exercising loss and compositor release on the R9700. [Native executor and device gates](atrium-rdna4-vulkan-backend.md)
+
 ### Headless physical scene gate
 
 The retained scene in `fresco-render-core::physical` uses the window protocol’s

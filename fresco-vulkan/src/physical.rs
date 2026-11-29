@@ -25,7 +25,8 @@ pub struct TraceView {
 const MAX_TRIANGLES: usize = 128;
 const HEADER_ROWS: usize = 6;
 const PIXEL_OFFSET: usize = (HEADER_ROWS + 4 * MAX_TRIANGLES) * 16;
-const SPV: &[u8] = include_bytes!("../shaders/physical.comp.spv");
+const SPV_V11: &[u8] = include_bytes!("../shaders/physical.v11.comp.spv");
+const SPV_V10: &[u8] = include_bytes!("../shaders/physical.comp.spv");
 
 #[derive(Debug)]
 pub struct TraceWorkLimit;
@@ -123,6 +124,7 @@ impl TraceKernel {
         device: &Device,
         props: &vk::PhysicalDeviceMemoryProperties,
         family: u32,
+        api_version: u32,
         size: vk::Extent2D,
         bundle: Option<&fresco_bundle::physical::PhysicalBundle>,
         storage_limit: u64,
@@ -156,7 +158,8 @@ impl TraceKernel {
             triangles: Vec::new(),
             triangle_upload_bytes: 0,
         };
-        let code = ash::util::read_spv(&mut std::io::Cursor::new(SPV))?;
+        let integrator = if api_version >= vk::API_VERSION_1_1 { SPV_V11 } else { SPV_V10 };
+        let code = ash::util::read_spv(&mut std::io::Cursor::new(integrator))?;
         // SAFETY: all objects belong to this device. Temporary descriptor and
         // pipeline info slices remain live for the calls that consume them.
         // The command references only handles owned by this kernel.

@@ -277,14 +277,15 @@ impl HeadlessRenderer {
         crate::physical::validate(self.extent, triangles, view, samples, max_bounces)?;
         if self.physical_trace.is_none() {
             // SAFETY: the renderer owns the instance, device and selected queue family.
-            let (props, families) = unsafe {
+            let (props, families, version) = unsafe {
                 (self.instance.get_physical_device_memory_properties(self.physical_device),
-                 self.instance.get_physical_device_queue_family_properties(self.physical_device))
+                 self.instance.get_physical_device_queue_family_properties(self.physical_device),
+                 self.instance.get_physical_device_properties(self.physical_device).api_version)
             };
             anyhow::ensure!(families[self.queue_family as usize].queue_flags.contains(vk::QueueFlags::COMPUTE),
                             "the selected Vulkan queue lacks compute support");
             self.physical_trace = Some(crate::physical::TraceKernel::new(
-                &self.device, &props, self.queue_family, self.extent, None, u64::MAX)?);
+                &self.device, &props, self.queue_family, version, self.extent, None, u64::MAX)?);
         }
         let kernel = self.physical_trace.as_mut().context("missing trace pipeline")?;
         anyhow::ensure!(!kernel.has_effect(), "physical trace has an active extension");
@@ -305,7 +306,7 @@ impl HeadlessRenderer {
                         "physical bundle requires Vulkan 1.1 for SPIR-V 1.3");
         anyhow::ensure!(families[self.queue_family as usize].queue_flags.contains(vk::QueueFlags::COMPUTE),
                         "compute unsupported");
-        let kernel = crate::physical::TraceKernel::new(&self.device,&props,self.queue_family,self.extent,
+        let kernel = crate::physical::TraceKernel::new(&self.device,&props,self.queue_family,version,self.extent,
                                                        Some(bundle),storage_limit)?;
         let charged=kernel.storage_bytes;
         self.physical_trace=Some(kernel);
