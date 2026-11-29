@@ -15,6 +15,7 @@ pub const QUIT: u16 = 2;
 pub const SURFACE: u32 = 0x100a;
 pub const ENVIRONMENT: u32 = 0x100b;
 pub const CAMERA: u32 = 0x100c;
+pub const INSTANCE: u32 = 0x100d;
 pub const MAX_RECORD: usize = 4096;
 pub const MAX_SCENE_BYTES: usize = 65536;
 
@@ -22,6 +23,27 @@ pub const MAX_SCENE_BYTES: usize = 65536;
 pub struct PhysicalSurfaceParams {
     pub mesh: u32,
     pub reflectance: [f32; 3],
+}
+/// A retained binding of a local mesh. Rows map [x, y, z, 1] to world metres.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PhysicalInstanceParams {
+    pub surface: PhysicalSurfaceParams,
+    pub world_from_mesh: [[f32; 4]; 3],
+}
+impl PhysicalInstanceParams {
+    fn valid(&self) -> bool {
+        let [a, b, c] = self.world_from_mesh.map(|r| r.map(f64::from));
+        let det = a[0] * (b[1] * c[2] - b[2] * c[1])
+            + a[1] * (b[2] * c[0] - b[0] * c[2])
+            + a[2] * (b[0] * c[1] - b[1] * c[0]);
+        self.surface.valid()
+            && det.abs() >= 1e-12
+            && self
+                .world_from_mesh
+                .iter()
+                .flatten()
+                .all(|v| v.abs() <= 1e6)
+    }
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PhysicalEnvironmentParams {
@@ -49,32 +71,41 @@ impl Snapshot {
         let mut surfaces = Vec::new();
         let mut triangle_count = 0;
         for n in nodes.values() {
-            match n {
-                Node::Mesh(_) => (),
-                Node::Surface(s) => {
-                    let Some(Node::Mesh(m)) = nodes.get(&s.mesh) else {
-                        return Err("invalid");
-                    };
-                    triangle_count += m.triangles.len();
-                    if triangle_count > MAX_TRIANGLES {
-                        return Err("capacity");
-                    }
-                    surfaces.push((m.as_ref().clone(), s.clone()));
-                }
+            let (surface, transform) = match n {
+                Node::Mesh(_) => continue,
+                Node::Surface(s) => (s, None),
+                Node::Instance(i) => (&i.surface, Some(&i.world_from_mesh)),
                 Node::Camera(c) => {
                     if camera.replace(c.clone()).is_some() {
                         return Err("invalid");
                     }
+                    continue;
                 }
                 Node::Environment(e) => {
                     if environment.replace(e.clone()).is_some() {
                         return Err("invalid");
                     }
+                    continue;
+                }
+            };
+            let Some(Node::Mesh(mesh)) = nodes.get(&surface.mesh) else {
+                return Err("invalid");
+            };
+            triangle_count += mesh.triangles.len();
+            if triangle_count > MAX_TRIANGLES {
+                return Err("capacity");
+            }
+            let mut resolved = mesh.as_ref().clone();
+            if let Some(rows) = transform {
+                for p in &mut resolved.positions {
+                    let [x, y, z] = *p;
+                    *p = rows.map(|[a, b, c, d]| a * x + b * y + c * z + d);
+                    if !valid_xyz(p) {
+                        return Err("invalid");
+                    }
                 }
             }
-        }
-        if surfaces.is_empty() {
-            return Err("invalid");
+            surfaces.push((resolved, surface.clone()));
         }
         Ok(Self {
             surfaces,
@@ -93,7 +124,7 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<Snapshot, &'static str> {
         return Err("invalid");
     }
     let (count, mut rest) = postcard::take_from_bytes::<usize>(bytes).map_err(|_| "invalid")?;
-    if !(1..=MAX_TRIANGLES).contains(&count) {
+    if count > MAX_TRIANGLES {
         return Err("invalid");
     }
     let mut surfaces = Vec::with_capacity(count);
@@ -189,6 +220,7 @@ pub fn decode_exact<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, &'stat
 enum Node {
     Mesh(Arc<MeshParams>),
     Surface(PhysicalSurfaceParams),
+    Instance(PhysicalInstanceParams),
     Environment(PhysicalEnvironmentParams),
     Camera(PhysicalCameraParams),
 }
@@ -208,6 +240,13 @@ impl Node {
                     return Err("invalid");
                 }
                 Self::Mesh(Arc::new(m))
+            }
+            INSTANCE => {
+                let i: PhysicalInstanceParams = decode_exact(&p.params)?;
+                if !i.valid() {
+                    return Err("invalid");
+                }
+                Self::Instance(i)
             }
             SURFACE => {
                 let s: PhysicalSurfaceParams = decode_exact(&p.params)?;
@@ -241,6 +280,7 @@ fn graph_bytes(nodes: &Nodes) -> Result<Vec<u8>, &'static str> {
     for (&id, node) in nodes {
         let (op_id, params) = match node {
             Node::Mesh(m) => (ATRIUM_CORE_MESH, fresco_protocol::encode(m.as_ref())),
+            Node::Instance(i) => (INSTANCE, fresco_protocol::encode(i)),
             Node::Surface(s) => (SURFACE, fresco_protocol::encode(s)),
             Node::Camera(c) => (CAMERA, fresco_protocol::encode(c)),
             Node::Environment(e) => (ENVIRONMENT, fresco_protocol::encode(e)),
@@ -489,6 +529,44 @@ mod tests {
             Ok(2)
         );
     }
+    #[test]
+    fn invalid_instance_never_publishes_and_can_be_retried() {
+        let mut session = configured();
+        let mut instance = PhysicalInstanceParams {
+            surface: PhysicalSurfaceParams {
+                mesh: 1,
+                reflectance: [0.5; 3],
+            },
+            world_from_mesh: [[-2., 0., 0., 1.], [0., 3., 0., 0.], [0., 0., 1., 0.]],
+        };
+        // Remove the existing surface first so the replacement fits this grant.
+        session.clear(2).unwrap();
+        set(&mut session, 5, INSTANCE, instance.clone()).unwrap();
+        session
+            .commit(1, |_, s, _, _| {
+                assert_eq!(s.surfaces[0].0.positions[0], [-3., 3., 0.]);
+                Ok(())
+            })
+            .unwrap();
+        for factor in [0., f32::NAN, f32::INFINITY] {
+            instance.world_from_mesh[0][0] = factor;
+            assert_eq!(
+                set(&mut session, 5, INSTANCE, instance.clone()),
+                Err("invalid")
+            );
+            assert_eq!(session.commit(2, |_, _, _, _| panic!()), Err("invalid"));
+        }
+        instance.world_from_mesh[0][0] = 1e6;
+        set(&mut session, 5, INSTANCE, instance).unwrap();
+        assert_eq!(session.commit(2, |_, _, _, _| panic!()), Err("invalid"));
+        session
+            .commit(2, |_, s, _, _| {
+                assert_eq!(s.surfaces[0].0.positions[0], [-3., 3., 0.]);
+                Ok(())
+            })
+            .unwrap();
+    }
+
     #[test]
     fn validate_staged_types_and_snapshot_lengths() {
         let mut s = configured();

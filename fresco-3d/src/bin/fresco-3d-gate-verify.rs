@@ -7,22 +7,19 @@ mod reference;
 #[path = "gate/wire.rs"]
 mod wire;
 
-use fixture::{fixture, moved_camera, GREEN_PANEL, HEIGHT, WIDTH};
+#[path = "gate/frame.rs"]
+mod frame;
+#[path = "gate/godot.rs"]
+mod godot;
+use fixture::{fixture, moved_camera, GREEN_PANEL};
 use std::{
     error::Error,
     fmt::Write as _,
     fs,
-    io::Write as _,
     path::{Path, PathBuf},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
-
-struct Compared {
-    raw: Vec<u8>,
-    rgb: Vec<[f32; 3]>,
-    primary: Vec<Option<usize>>,
-}
 
 fn frame(
     dir: &Path,
@@ -30,7 +27,7 @@ fn frame(
     role: &str,
     version: u32,
     report: &mut String,
-) -> Result<Compared> {
+) -> Result<frame::Compared> {
     let mut scene = fixture();
     if role == "B" {
         scene.surfaces[1].reflectance = GREEN_PANEL;
@@ -38,52 +35,7 @@ fn frame(
     if role == "A" && version >= 2 {
         scene.camera = moved_camera();
     }
-    let cpu = reference::render(&scene, WIDTH, HEIGHT, 2);
-    let size = WIDTH as usize * HEIGHT as usize * 16;
-    let raw = wire::read_bounded(&dir.join(format!("frame-{version}.rgba32f-le")), size)?;
-    if raw.len() != size {
-        return Err("incomplete worker frame".into());
-    }
-    let mut reference = std::io::BufWriter::new(fs::File::create(out.join(format!(
-        "{}-{version}.cpu.rgba64f-le",
-        role.to_ascii_lowercase()
-    )))?);
-    let mut decoded = Vec::with_capacity(cpu.rgb.len());
-    let mut max = 0_f64;
-    let mut squared = 0.;
-    for (pixel, want) in raw.chunks_exact(16).zip(&cpu.rgb) {
-        let mut got = [0_f32; 4];
-        for (ch, part) in got.iter_mut().zip(pixel.chunks_exact(4)) {
-            *ch = f32::from_le_bytes(part.try_into()?);
-        }
-        if got[3] != 1. || !got.iter().all(|c| c.is_finite()) || !want.iter().all(|c| c.is_finite())
-        {
-            return Err("non-finite radiance or invalid alpha".into());
-        }
-        decoded.push([got[0], got[1], got[2]]);
-        for ch in 0..3 {
-            let err = (f64::from(got[ch]) - want[ch]).abs();
-            max = max.max(err);
-            squared += err * err;
-            reference.write_all(&want[ch].to_le_bytes())?;
-        }
-        reference.write_all(&1_f64.to_le_bytes())?;
-    }
-    reference.flush()?;
-    let rmse = (squared / (cpu.rgb.len() * 3) as f64).sqrt();
-    writeln!(
-        report,
-        "{role} version={version} pixels={} finite_opaque=true max_abs={max:.9} rmse={rmse:.9}",
-        cpu.rgb.len()
-    )?;
-    if max > 0.016 || rmse > 0.001 {
-        return Err(format!("{role} version {version} exceeds tolerance").into());
-    }
-    Ok(Compared {
-        raw,
-        rgb: decoded,
-        primary: cpu.primary_surface,
-    })
+    frame::compare(&scene, dir, out, role, version, report)
 }
 
 fn graph(dir: &Path, version: u32) -> Result<std::collections::BTreeMap<u32, (u32, Vec<u8>)>> {
@@ -192,12 +144,22 @@ fn run(a: &Path, b: &Path, out: &Path, report: &mut String) -> Result<()> {
 
 fn main() -> Result<()> {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(Into::into).collect();
-    let [a, b, out] = args.as_slice() else {
-        return Err("usage: fresco-3d-gate-verify WORKER_A_DIR WORKER_B_DIR EVIDENCE_DIR".into());
+    let (a, b, out, godot) = match args.as_slice() {
+        [a, b, out] => (a, b, out, false),
+        [mode, a, b, out] if mode == Path::new("--godot") => (a, b, out, true),
+        _ => {
+            return Err(
+                "usage: fresco-3d-gate-verify [--godot] WORKER_A WORKER_B EVIDENCE_DIR".into(),
+            )
+        }
     };
     fs::create_dir_all(out)?;
     let mut report = String::new();
-    let result = run(a, b, out, &mut report);
+    let result = if godot {
+        godot::verify(a, b, out, &mut report)
+    } else {
+        run(a, b, out, &mut report)
+    };
     match &result {
         Ok(()) => writeln!(report, "PHYSICAL_3D_GATE_OK")?,
         Err(e) => writeln!(report, "FAIL {e}")?,

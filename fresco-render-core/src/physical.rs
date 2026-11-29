@@ -65,7 +65,7 @@ impl PhysicalScene {
     fn triangles(&self) -> Result<Vec<TraceTriangle>, &'static str> {
         // Each surface contains at least one triangle, so the same limit
         // bounds both the surface walk and the flattened GPU allocation.
-        if self.surfaces.is_empty() || self.surfaces.len() > MAX_TRIANGLES {
+        if self.surfaces.len() > MAX_TRIANGLES {
             return Err("invalid physical surface count");
         }
         let mut triangles = Vec::new();

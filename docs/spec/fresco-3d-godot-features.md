@@ -96,6 +96,18 @@ Use desktop Forward+ as the initial fidelity reference for advanced features. Co
 
 For G34–G36, arbitrary device code and render-thread callbacks execute only within their authorized app/device path. The worker accepts validated stage/resource descriptions with per-owner limits on passes, allocations, dispatches and in-flight work. Validate access ranges and hazards, apply device scheduling limits, and abandon a failed generation without invalidating other clients. Querying a texture or requesting a debug buffer never expands its read permissions.
 
+## Supported-host camera and shared mesh fixture
+
+The [headless Godot project](../../fresco-3d/fixtures/godot/scene.gd) constructs one indexed ArrayMesh and uses it for the floor and the panel. Each MeshInstance3D contributes its effective material and global transform. The camera supplies a vertical field of view and the viewport aspect. The producer sends the difference from the last acknowledged graph. This fixture exercises one perspective projection, a constant environment, and two-sided linear diffuse surfaces.
+
+The private worker accepts `INSTANCE` (0x100d). Its postcard payload is the existing mesh ID and linear reflectance followed by three rows of four little-endian f32 values. Rows map local positions into world metres. Each instance costs a logical node and its resolved triangles count toward the existing scene limit. The worker checks the matrix coefficients, absolute determinant (at least 1e-12), and transformed position bounds before publication. Mirrored transforms preserve vertex order and the integrator derives its two-sided normal from the transformed edges. The resolved capture keeps the existing surface format. Clearing all mesh bindings renders the environment.
+
+Run `GODOT=/path/to/godot sh scripts/fresco-godot-host-check.sh NEW_EVIDENCE_DIR` with the official 4.6-stable build and a Unix-stream-capable `nc`. The supervisor steps two Godot processes together. Each has a private worker with its own handle and uses the same node IDs. A moves the camera, translates one instance, changes its material, removes it, then unloads the remaining geometry. B commits its original scene after every edit. The verifier reconstructs each expected scene from the independent floor/panel reference, compares all 4,800 linear pixels, and reconciles both captured streams with the receiving worker's counters.
+
+The macOS arm64 run with Godot `4.6.stable.official.89cea1439` passed 3/3 checks on 2026-11-29. Each owner uploaded one mesh during its 308 bytes of initial edits. A's camera SET was 62 bytes and each instance SET was 75 bytes. Each commit and reply added 42 and 26 bytes respectively. B sent zero warm edit bytes and kept all 76,800 frame bytes identical. The maximum channel error across twelve frames was 0.000000610. The Mac captures and verifier report are in `scratch/fresco-engine-extension-20261129/godot`.
+
+Large assets, general camera projection and clipping, a native Pergola game viewport, and rendering-server support for arbitrary Godot projects have separate gates. Public shader package activation and native GPU isolation follow the [extension worker contract](fresco-rendering-stack.md#engine-extensions-across-the-app-and-gpu-jails).
+
 ## Features that reuse these contracts
 
 | Godot producer or subsystem | Implementation responsibility |

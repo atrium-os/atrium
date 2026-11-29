@@ -21,7 +21,7 @@ pub fn read_bounded(path: &Path, cap: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-struct Streams {
+pub(super) struct Streams {
     requests: Vec<u8>,
     replies: Vec<u8>,
     input_index: usize,
@@ -30,7 +30,68 @@ struct Streams {
 }
 
 impl Streams {
-    fn take(&mut self, input: bool, op: u16, flags: u16, version: u64) -> Result<Vec<u8>> {
+    pub(super) fn hello(dir: &Path) -> Result<(Self, [u8; 24])> {
+        let mut streams = Streams {
+            requests: read_bounded(&dir.join("requests.aq"), 64 * 1024)?,
+            replies: read_bounded(&dir.join("replies.aq"), 4 * 1024)?,
+            input_index: 0,
+            output_index: 0,
+            rows: "direction\top\tbytes\tversion\tmesh_bytes\n".into(),
+        };
+        if !streams
+            .take(true, HELLO, flag::RESPONSE_EXPECTED, 0)?
+            .is_empty()
+        {
+            return Err("unexpected HELLO body".into());
+        }
+        let own: [u8; 24] = streams
+            .take(false, HELLO, flag::IS_RESPONSE, 0)?
+            .try_into()
+            .map_err(|_| "invalid HELLO reply size")?;
+        Ok((streams, own))
+    }
+
+    pub(super) fn input_bytes(&self) -> usize {
+        self.input_index
+    }
+
+    pub(super) fn finish(self, dir: &Path, role: &str) -> Result<()> {
+        if self.input_index != self.requests.len() || self.output_index != self.replies.len() {
+            return Err("unexpected trailing traffic".into());
+        }
+        let logged = read_bounded(&dir.join("receiver.tsv"), 64 * 1024)?;
+        if logged != self.rows.as_bytes() {
+            return Err(format!(
+                "{role} receiver.tsv disagreed with raw envelopes; expected\n{}",
+                self.rows
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn commit(&mut self, own: &[u8; 24], version: u64) -> Result<(usize, usize)> {
+        let body = self.take(true, COMMIT, flag::RESPONSE_EXPECTED, version)?;
+        if body != [&own[..], &version.to_le_bytes()].concat() {
+            return Err("incorrect commit handle/version".into());
+        }
+        let next = version + 1;
+        let ack = self.take(false, COMMIT, flag::IS_RESPONSE, next)?;
+        if ack != [next.to_le_bytes(), next.to_le_bytes()].concat() {
+            return Err("incorrect version/fence ACK".into());
+        }
+        let commit = body.len() + HEADER_LEN;
+        let reply = ack.len() + HEADER_LEN;
+        Ok((commit, reply))
+    }
+
+    pub(super) fn take(
+        &mut self,
+        input: bool,
+        op: u16,
+        flags: u16,
+        version: u64,
+    ) -> Result<Vec<u8>> {
         let (data, i, dir) = if input {
             (&self.requests, &mut self.input_index, "in")
         } else {
@@ -70,23 +131,7 @@ pub struct Trace {
 }
 
 pub fn verify(dir: &Path, role: &str, report: &mut String) -> Result<Trace> {
-    let mut streams = Streams {
-        requests: read_bounded(&dir.join("requests.aq"), 64 * 1024)?,
-        replies: read_bounded(&dir.join("replies.aq"), 4 * 1024)?,
-        input_index: 0,
-        output_index: 0,
-        rows: "direction\top\tbytes\tversion\tmesh_bytes\n".into(),
-    };
-    if !streams
-        .take(true, HELLO, flag::RESPONSE_EXPECTED, 0)?
-        .is_empty()
-    {
-        return Err("unexpected HELLO body".into());
-    }
-    let own: [u8; 24] = streams
-        .take(false, HELLO, flag::IS_RESPONSE, 0)?
-        .try_into()
-        .map_err(|_| "invalid HELLO reply size")?;
+    let (mut streams, own) = Streams::hello(dir)?;
     writeln!(
         report,
         "{role} setup app_to_worker={} worker_to_app={} async=0",
@@ -182,31 +227,10 @@ pub fn verify(dir: &Path, role: &str, report: &mut String) -> Result<Trace> {
         } else {
             streams.input_index - before
         };
-        let body = streams.take(true, COMMIT, flag::RESPONSE_EXPECTED, version)?;
-        if body != [&own[..], &version.to_le_bytes()].concat() {
-            return Err("incorrect commit handle/version".into());
-        }
+        let (commit, reply) = streams.commit(&own, version)?;
         let next = version + 1;
-        let ack = streams.take(false, COMMIT, flag::IS_RESPONSE, next)?;
-        if ack != [next.to_le_bytes(), next.to_le_bytes()].concat() {
-            return Err("incorrect version/fence ACK".into());
-        }
-        let commit = body.len() + HEADER_LEN;
-        let reply = ack.len() + HEADER_LEN;
         writeln!(report,"{role} version={next} app_to_worker_node={request} app_to_worker_commit={commit} worker_to_app_ack={reply} worker_to_app_async=0 both_directions={}",request+commit+reply)?;
     }
-    if streams.input_index != streams.requests.len()
-        || streams.output_index != streams.replies.len()
-    {
-        return Err("unexpected trailing traffic".into());
-    }
-    let logged = read_bounded(&dir.join("receiver.tsv"), 64 * 1024)?;
-    if logged != streams.rows.as_bytes() {
-        return Err(format!(
-            "{role} receiver.tsv disagreed with raw envelopes; expected\n{}",
-            streams.rows
-        )
-        .into());
-    }
+    streams.finish(dir, role)?;
     Ok(Trace { own, foreign })
 }

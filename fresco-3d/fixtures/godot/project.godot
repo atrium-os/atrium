@@ -1,0 +1,11 @@
+config_version=5
+
+[application]
+config/name="Fresco retained fixture"
+
+[display]
+window/size/viewport_width=80
+window/size/viewport_height=60
+
+[rendering]
+renderer/rendering_method="gl_compatibility"
