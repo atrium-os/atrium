@@ -143,6 +143,12 @@ Still open:
 - Verified on gpusim 354fffb with the ABI rev 4 driver: three windows draw (`frescod-f4e-per-window-vms.png`). With `FRESCOD_GPU_ISOLATION_PROBE=1`, windows 2 and 3 raster to the address window 1's surface has in frescod's VM: both fault (EIO, `isolation.vm_faults` 2), and window 1 is drawn intact (`frescod-f4e-isolation-probe.png`). In the one-VM design that write would have landed in window 1.
 - The compute (Tier-2) renderer gets the same protection another way: F4g.
 
+#### Shared surface lifetime on the native GPU ABI
+
+The compositor reserves a duplicate VM descriptor before binding each shared surface. On driver ABI revision 5 the imported BO uses this descriptor to unbind on drop. A failed raw `Vm::import` leaves its input descriptor with the caller. Older drivers without `VM_UNBIND` keep the mapping until the BO closes.
+
+Run `(ulimit -n 24 && bo_share --import-lifetime)` in a dedicated guest process. With one descriptor available the pre-fix library accepted a read-only share it could not explicitly unbind. On arm64 FreeBSD with the gpusim device the fixed library refused both share and import. The same transferred descriptor succeeded after capacity was restored and the first compositor binding was dropped. After the producer handles closed, a duplicate bind still reported `EBUSY` and the imported BO retained the five test bytes. Kernel VM and BO counts started and finished at zero. The run exercises the binding used by window composition. A retained-3D worker currently publishes a copied texture and still needs its own native output export and compositor release. Receipts are in `scratch/fresco-engine-extension-20261129/import-gpusim-final`.
+
 ### F4g. Compute renderer: renderers raster their own windows. Done (2026-11-05)
 
 The CPU counterpart of F4e. With the compute renderer (the default), frescod never rasters a client's scene; each client's jailed renderer does.

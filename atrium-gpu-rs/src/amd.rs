@@ -24,7 +24,7 @@
 
 use std::ffi::CString;
 use std::io;
-use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use libc::{c_int, c_void, ioctl};
@@ -669,7 +669,7 @@ impl<'a> Vm<'a> {
             unsafe { libc::close(a.bo_fd as RawFd) };
             return Err(e);
         }
-        Ok(Bo { gpu: self.gpu, fd: a.bo_fd as RawFd, gpu_va: b.va, size, unbind_vm: -1 })
+        Ok(Bo { gpu: self.gpu, fd: a.bo_fd as RawFd, gpu_va: b.va, size, unbind_vm: None })
     }
 
     /// Allocate a BO the GPU may execute from in this VM and never write
@@ -700,7 +700,7 @@ impl<'a> Vm<'a> {
             unsafe { libc::close(a.bo_fd as RawFd) };
             return Err(e);
         }
-        Ok(Bo { gpu: self.gpu, fd: a.bo_fd as RawFd, gpu_va: va, size, unbind_vm: -1 })
+        Ok(Bo { gpu: self.gpu, fd: a.bo_fd as RawFd, gpu_va: va, size, unbind_vm: None })
     }
 
     /// Map `bo`, which another VM of the same device allocated, into this
@@ -709,17 +709,13 @@ impl<'a> Vm<'a> {
     /// handle may be dropped first; the pages live until both are gone and
     /// no queue can still touch them.
     pub fn share(&self, bo: &Bo<'_>, readonly: bool) -> io::Result<Bo<'a>> {
-        let fd = unsafe { libc::fcntl(bo.fd, libc::F_DUPFD_CLOEXEC, 0) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let fd = duplicate(bo.fd)?;
+        let unbind_vm = duplicate(self.fd)?;
         let flags = if readonly { BIND_READONLY } else { 0 };
-        let mut b = VmBind2 { vm_fd: self.fd as u32, bo_fd: fd as u32, flags, ..Default::default() };
-        if let Err(e) = unsafe { call(self.gpu.fd, iowr(G, 27, std::mem::size_of::<VmBind2>()), &mut b) } {
-            unsafe { libc::close(fd) };
-            return Err(e);
-        }
-        Ok(Bo { gpu: self.gpu, fd, gpu_va: b.va, size: bo.size, unbind_vm: self.dup_fd() })
+        let mut b = VmBind2 { vm_fd: self.fd as u32, bo_fd: fd.as_raw_fd() as u32, flags, ..Default::default() };
+        // SAFETY: both descriptors stay live through the ioctl, which fills b.va.
+        unsafe { call(self.gpu.fd, iowr(G, 27, std::mem::size_of::<VmBind2>()), &mut b)? };
+        Ok(Bo { gpu: self.gpu, fd: fd.into_raw_fd(), gpu_va: b.va, size: bo.size, unbind_vm: Some(unbind_vm) })
     }
 
     pub fn alloc(&self, size: u64, flags: u32) -> io::Result<Bo<'a>> {
@@ -730,7 +726,7 @@ impl<'a> Vm<'a> {
             unsafe { libc::close(a.bo_fd as RawFd) };
             return Err(e);
         }
-        Ok(Bo { gpu: self.gpu, fd: a.bo_fd as RawFd, gpu_va: b.va, size, unbind_vm: -1 })
+        Ok(Bo { gpu: self.gpu, fd: a.bo_fd as RawFd, gpu_va: b.va, size, unbind_vm: None })
     }
 
     /// Bind a BO obtained from elsewhere — a `bo_fd` passed in via SCM_RIGHTS
@@ -738,17 +734,13 @@ impl<'a> Vm<'a> {
     /// same underlying memory. This is the cross-address-space sharing path
     /// (e.g. a compositor importing a client's buffer): the BO is independent of
     /// any VM (ABI-v2), so the same object maps into many VMs at independent
-    /// GPU-VAs. Takes ownership of `bo_fd` (closed on drop).
+    /// GPU-VAs. On success the returned BO owns `bo_fd`. On error the caller keeps it.
     pub fn import(&self, bo_fd: RawFd, size: u64) -> io::Result<Bo<'a>> {
+        let unbind_vm = duplicate(self.fd)?;
         let mut b = VmBind { va: 0, vm_fd: self.fd as u32, bo_fd: bo_fd as u32 };
+        // SAFETY: the ioctl validates bo_fd and writes the address into b.va.
         unsafe { call(self.gpu.fd, iowr(G, 13, std::mem::size_of::<VmBind>()), &mut b)? };
-        Ok(Bo { gpu: self.gpu, fd: bo_fd, gpu_va: b.va, size, unbind_vm: self.dup_fd() })
-    }
-
-    /// A dup of this VM's fd for a shared BO's unbind on drop; -1 if the dup fails (the
-    /// mapping then lasts as long as the BO, as before VM_UNBIND).
-    fn dup_fd(&self) -> RawFd {
-        unsafe { libc::fcntl(self.fd, libc::F_DUPFD_CLOEXEC, 0) }
+        Ok(Bo { gpu: self.gpu, fd: bo_fd, gpu_va: b.va, size, unbind_vm: Some(unbind_vm) })
     }
 
     /// This VM's queue fd for `engine`, made on first use. On silicon (no
@@ -850,6 +842,16 @@ impl<'a> Vm<'a> {
     }
 }
 
+fn duplicate(fd: RawFd) -> io::Result<OwnedFd> {
+    // SAFETY: fcntl validates fd and returns a fresh descriptor on success.
+    let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if copy < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: copy is a newly allocated descriptor with no other owner.
+    Ok(unsafe { OwnedFd::from_raw_fd(copy) })
+}
+
 impl Drop for Vm<'_> {
     fn drop(&mut self) {
         for q in &self.queues {
@@ -873,9 +875,8 @@ pub struct Bo<'a> {
     size: u64,
     /// For a BO mapped into another VM ([`Vm::share`], [`Vm::import`]): a dup of that VM's
     /// fd, to `VM_UNBIND` the mapping on drop. Otherwise the binding would hold the VM
-    /// until every fd of the BO is gone, which for a long-lived shared BO is never. -1 if
-    /// none.
-    unbind_vm: RawFd,
+    /// until every fd of the BO is gone, which may be later than compositor release.
+    unbind_vm: Option<OwnedFd>,
 }
 
 impl<'a> Bo<'a> {
@@ -914,11 +915,11 @@ impl<'a> Bo<'a> {
 
 impl Drop for Bo<'_> {
     fn drop(&mut self) {
-        if self.unbind_vm >= 0 {
+        if let Some(vm) = &self.unbind_vm {
             // Best effort: an older driver (ENOTTY) keeps the mapping until the BO goes.
-            let mut u = VmUnbind { vm_fd: self.unbind_vm as u32, bo_fd: self.fd as u32, ..Default::default() };
+            let mut u = VmUnbind { vm_fd: vm.as_raw_fd() as u32, bo_fd: self.fd as u32, ..Default::default() };
+            // SAFETY: the BO and its retained VM descriptor are live until drop completes.
             let _ = unsafe { call(self.gpu.fd, iow(G, 28, std::mem::size_of::<VmUnbind>()), &mut u) };
-            unsafe { libc::close(self.unbind_vm) };
         }
         unsafe { libc::close(self.fd) };
     }
