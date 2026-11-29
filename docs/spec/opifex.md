@@ -5,7 +5,7 @@
 
 **Status:** accepted 2026-11-17 (Shankar: all §15 decisions as recommended; decision 1 with
 the Atrium catalog holding only what Atrium builds; GitHub Pages first, a domain later).
-C0 built 2026-11-17 (§14.1).
+C0 built 2026-11-17 (§14.1). The two app update phases in §§11.1–11.2 are planned.
 **Scope:** what a package is, who may publish one, how the catalog is signed, hosted and
 downloaded, how a package is fetched, checked and installed, what the person sees, updates and
 rollback, and how fonts, drivers, firmware, toolchain layers and the SDK crate registry ride on
@@ -690,6 +690,99 @@ required for the Atrium catalog, optional for third-party catalogs, shown on the
   with admin approval batched per sync.
 - The base system itself (kernel, base userland, base daemons) is not updated through the
   catalog in v1 (decision 12).
+
+### 11.1 Phase 1 — Component inventory and Curia App updates
+
+Opifex tracks the software in each installed Insula app. Curia shows which apps are
+current, which need action, and who can supply a fix. This work builds on the daily
+update round (§14.6) and ships independently of both base OS updates and phase 2.
+
+**At build time.** The bundle tools generate a component inventory for each architecture
+from the inputs that went into the release. Each entry identifies the upstream project,
+version or source revision, any publisher patch or backport, and the shipped files that
+contain it. A statically linked decoder names the executable or worker that contains it.
+A private shared library names its file in the bundle. The packer includes the inventory
+in `content.index`, so the existing manifest signature binds these claims to the shipped
+bytes (§4.2). Build tools mark gaps in coverage when they cannot identify an input.
+The checker bounds the inventory size and entry counts before parsing and checks each
+referenced file against the verified content index.
+
+**At install time.** Opifex joins the verified inventory to the installed record (§7.5).
+The record identifies the release, architecture, publisher, update source and exact tree
+installed, including the loader and libraries Opifex supplied from the base. Base files
+take their identity from the machine's base record even if the archive contained a copy.
+Private components take their update owner from the app's publisher. Scope the record
+to the tree revision so an update, base refresh or rollback can switch tree and inventory
+together and recover the same pair after an interruption. From those records Opifex can
+answer both “what does this app contain?” and “which apps contain this component?” locally.
+
+**Security advisories.** Catalogs carry signed advisories in the checked log (§6.3).
+Each names an issuer, advisory id, component, affected releases or builds, and known fixed
+builds when available. A publisher can attest a backport for its own exact build even
+when the upstream version string stays the same. Honor each issuer only within its
+trusted scope. An advisory can identify exposure but cannot authorize replacement code.
+Recompute matches locally when a checked catalog or an installed tree changes. The
+installed inventory stays on the device. A match against a private component waits for
+a signed app release. A match against a base file points to the base updater, which
+must run `opifex refresh-base` after installing the fix (§7.5).
+
+**In Curia.** The **App updates** page uses Opifex's local installed and update queries.
+It lists apps visible to the person, with their publisher, update source and last
+successful check. Group the items needing action first. An app's details name the
+advisory, affected component, update owner and available fix. The ordinary actions
+remain opening the existing consent sheet for added capabilities and applying a
+publisher update under the person's timing preference (§14.6).
+
+| What Opifex knows | What the person sees |
+|---|---|
+| A security fix is installed and an instance still holds the affected tree | **Reopen to finish the security update** |
+| The fixed tree is installed and every affected instance has exited | **Updated** |
+| A private component is affected and the catalog has no fixed app release | **Waiting for the publisher** |
+| A side-load has no trusted update source, or its catalog was removed | **Manual updates** or **Update source removed** |
+| An older bundle lacks an inventory, or some inputs are unidentified | **Component information unavailable** or **Partial component information** |
+| The last sync failed or the catalog head expired | Show the last successful check and why the current status is unknown |
+
+Coverage, source freshness and known findings are independent. For example, a side-load
+can show a known advisory alongside **Manual updates**. Determine activation from the tree
+held by each running jail, including workers (§7.5). Curia warns before a rollback would
+reactivate a known affected component and preserves the existing capability consent rules.
+
+**Phase 1 gate.** Install two apps containing the same affected decoder, one as a private
+library and one statically linked into a worker. Publish an advisory and verify that
+both appear in Curia. Update just the first app while it runs. Verify its transition
+from **Reopen** to **Updated** on relaunch, the second app still awaiting its publisher,
+and a warning on rollback. Include a side-load without an inventory and an expired
+catalog to exercise the coverage and freshness states.
+
+### 11.2 Phase 2 — Opt-in shared runtimes
+
+Private libraries remain the default. An app publisher may delegate updates for a named
+runtime to a maintainer who supports a stable ABI track. The signed app manifest names
+the runtime's package id, trusted catalog, stable publisher id and allowed ABI track.
+This delegates execution of future compatible runtime code inside that app's jail.
+Introducing or widening that delegation requires consent through the update sheet.
+An exact revision pin, such as a title's renderer extension, remains exact.
+
+The runtime is an independently signed library package. Phase 2 adds a runtime kind and
+publisher scope to the catalog rules in §§4.1 and 6.5. A runtime supplies only its
+declared libraries inside the opting app's tree. Opifex verifies catalog origin,
+publisher scope and signature, architecture, ABI track and content hashes, and rejects
+paths that would override base files or collide with app files. A missing or unverifiable
+runtime leaves the currently installed app intact.
+
+Opifex fetches a compatible revision once, stages a complete tree for each eligible
+app under its update policy, and records the exact runtime revision and digest in that
+tree's inventory. Each app switches independently. A running jail keeps its old tree
+until it exits. Preserve runtime revisions referenced by installed trees, running jails
+or retained rollback trees. Collect an unused revision only after its last reference
+is gone. Apps that need incompatible ABI tracks can coexist.
+
+**Phase 2 gate.** Install two opted-in apps and a third carrying the same library
+privately. Publish a compatible security fix. Verify one runtime download, both opted-in
+trees updated, the private copy still awaiting its app publisher, and **Reopen** for
+an instance using the old revision. Verify rollback selects the recorded revision,
+collection respects the running and rollback references, and a release from another
+publisher or ABI track cannot replace the selected runtime.
 
 ## 12. Not in the first version
 
