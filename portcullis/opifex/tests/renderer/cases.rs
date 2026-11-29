@@ -90,6 +90,16 @@ fn manifest(id: &str, v: &str, d: Option<&Dep>) -> String {
     }
     text
 }
+fn sign_project_manifest(tree: &Path, id: &str, decl: &Dep, machine: &K) {
+    let text = manifest(id, "1", Some(decl));
+    fs::write(
+        tree.join("atrium.toml.sig"),
+        signature(machine, text.as_bytes()),
+    )
+    .unwrap();
+    fs::write(tree.join("atrium.toml"), text).unwrap();
+}
+
 fn packed(
     w: &W,
     id: &str,
@@ -447,15 +457,7 @@ fn vendor_withdrawal_rotation_rollback_and_project_use() {
     );
     let tree = w.daemon.root.join("apps").join(dev_id);
     fs::create_dir(&tree).unwrap();
-    let sign_dev = |d: &Dep| {
-        let text = manifest(dev_id, "1", Some(d));
-        fs::write(
-            tree.join("atrium.toml.sig"),
-            signature(&dev, text.as_bytes()),
-        )
-        .unwrap();
-        fs::write(tree.join("atrium.toml"), text).unwrap();
-    };
+    let sign_dev = |d: &Dep| sign_project_manifest(&tree, dev_id, d, &dev);
     let project_open = |project, purpose| {
         renderer::open_project(
             &w.daemon.root,
@@ -484,13 +486,51 @@ fn vendor_withdrawal_rotation_rollback_and_project_use() {
     assert!(project_open(project, Use::Preview).is_err());
 }
 
+fn start_worker(
+    out: &Path,
+    name: &str,
+    variant: &str,
+    generation: usize,
+    pin: renderer::Pinned,
+    foreign: &[u8],
+) -> (std::process::Child, std::os::unix::net::UnixStream) {
+    use std::io::Read;
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
+    use std::time::Duration;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let (mut control, child_control) = UnixStream::pair().unwrap();
+    control
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    control
+        .set_write_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let child = std::process::Command::new("python3")
+        .arg(root.join("fresco-3d/fixtures/extension/signed.py"))
+        .args([
+            std::env::var("FRESCO_RENDERER_WORKER").unwrap(),
+            out.join(name).display().to_string(),
+            oc::hex(&pin.digest),
+            oc::hex(&Sha256::digest(foreign)),
+            variant.into(),
+            generation.to_string(),
+            pin.namespace,
+        ])
+        .stdin(pin.file)
+        .stdout(OwnedFd::from(child_control))
+        .spawn()
+        .unwrap();
+    let mut ready = [0; 1];
+    control.read_exact(&mut ready).unwrap();
+    assert_eq!(ready, *b"R");
+    (child, control)
+}
+
 #[test]
 #[ignore = "requires the supported-host Vulkan fixture and compiled shaders"]
 fn signed_titles_render_their_pinned_implementation() {
     let out = PathBuf::from(std::env::var_os("FRESCO_RENDERER_RECEIPTS").unwrap());
-    use std::io::{Read, Write};
-    use std::os::{fd::OwnedFd, unix::net::UnixStream};
-    use std::time::Duration;
+    use std::io::Write;
     let w = setup("renderer-gpu");
     let mut workers = Vec::new();
     let mut withdrawn = Vec::new();
@@ -543,32 +583,7 @@ fn signed_titles_render_their_pinned_implementation() {
             &w.daemon.trust,
         )
         .unwrap();
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let (mut control, child_control) = UnixStream::pair().unwrap();
-        control
-            .set_read_timeout(Some(Duration::from_secs(20)))
-            .unwrap();
-        control
-            .set_write_timeout(Some(Duration::from_secs(20)))
-            .unwrap();
-        let child = std::process::Command::new("python3")
-            .arg(root.join("fresco-3d/fixtures/extension/signed.py"))
-            .args([
-                std::env::var("FRESCO_RENDERER_WORKER").unwrap(),
-                out.join(name).display().to_string(),
-                oc::hex(&pin.digest),
-                oc::hex(&Sha256::digest(foreign)),
-                variant.into(),
-                (index + 1).to_string(),
-                pin.namespace,
-            ])
-            .stdin(pin.file)
-            .stdout(OwnedFd::from(child_control))
-            .spawn()
-            .unwrap();
-        let mut ready = [0; 1];
-        control.read_exact(&mut ready).unwrap();
-        assert_eq!(ready, *b"R");
+        let (child, control) = start_worker(&out, name, variant, index + 1, pin, &foreign);
         workers.push((id, child, control));
     }
     snapshot(&w, NS, &k, &withdrawn, EXPIRY);
@@ -591,6 +606,101 @@ fn signed_titles_render_their_pinned_implementation() {
     for (id, mut child, mut control) in workers {
         control.write_all(b"C").unwrap();
         assert!(child.wait().unwrap().success(), "failed {id}");
+    }
+}
+
+#[test]
+#[ignore = "requires the supported-host Vulkan fixture and compiled shaders"]
+fn signed_project_purpose_reaches_only_its_render_worker() {
+    use std::io::Write;
+    let out = PathBuf::from(std::env::var_os("FRESCO_RENDERER_RECEIPTS").unwrap());
+    let body = fs::read(out.join("preserve.f3x")).unwrap();
+    let foreign = fs::read(out.join("swizzle.f3x")).unwrap();
+    let w = setup("renderer-project-gpu");
+    let vendor = key(7);
+    let machine = key(9);
+    let devdir = w.d.join("devkey");
+    fs::create_dir(&devdir).unwrap();
+    fs::write(devdir.join("public.pem"), &machine.pk).unwrap();
+    let trust = portcullis_trust::Trust::new(w.d.join("pubs"), true).with_dev_dir(devdir);
+    snapshot(&w, NS, &vendor, &[], EXPIRY);
+    done(install(&w, NS, "1", None, Some(&body), &w.plat));
+
+    // The same machine publisher and dev id run two different project builds.
+    // Only the trusted launch fixture supplies each project token and purpose.
+    let id = "dev.fixture.workspace";
+    let tree = w.daemon.root.join("apps").join(id);
+    fs::create_dir(&tree).unwrap();
+    let pin = |token, purpose| {
+        renderer::pin_project(&w.daemon.root, &w.daemon.state, id, token, purpose, &trust)
+    };
+    let mut workers = Vec::new();
+    for (project, other, purpose, other_use, role, generation) in [
+        (
+            [1; 32],
+            [2; 32],
+            Use::Preview,
+            Use::Development,
+            "preview",
+            1,
+        ),
+        (
+            [2; 32],
+            [1; 32],
+            Use::Development,
+            Use::Preview,
+            "development",
+            2,
+        ),
+    ] {
+        let source = format!("project:{}", oc::hex(&project));
+        let (decl, _) = grant(
+            dep(Mode::Shared, NS, &body),
+            &vendor,
+            &publisher(&machine),
+            id,
+            &source,
+            purpose,
+        );
+        // A trusted machine signature cannot retarget an existing vendor grant.
+        let mut wrong_project = decl.clone();
+        wrong_project.project = Some(oc::hex(&other));
+        sign_project_manifest(&tree, id, &wrong_project, &machine);
+        assert_eq!(
+            pin(other, purpose).err().as_deref(),
+            Some("untrusted renderer signature")
+        );
+        let mut wrong_purpose = decl.clone();
+        wrong_purpose.purpose = Some(
+            if other_use == Use::Preview {
+                "preview"
+            } else {
+                "development"
+            }
+            .into(),
+        );
+        sign_project_manifest(&tree, id, &wrong_purpose, &machine);
+        assert_eq!(
+            pin(project, other_use).err().as_deref(),
+            Some("untrusted renderer signature")
+        );
+
+        sign_project_manifest(&tree, id, &decl, &machine);
+        assert!(pin(other, purpose).is_err());
+        assert!(pin(project, other_use).is_err());
+        assert!(pin(project, Use::Release).is_err());
+        let pinned = pin(project, purpose).unwrap();
+        assert_eq!(pinned.namespace, NS);
+        workers.push(start_worker(
+            &out, role, "preserve", generation, pinned, &foreign,
+        ));
+    }
+    // The first project's worker keeps its authenticated bytes when the dev id
+    // is rebuilt for Play. A fresh preview launch no longer has a matching manifest.
+    assert!(pin([1; 32], Use::Preview).is_err());
+    for (mut child, mut control) in workers {
+        control.write_all(b"C").unwrap();
+        assert!(child.wait().unwrap().success());
     }
 }
 

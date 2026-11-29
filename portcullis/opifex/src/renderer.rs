@@ -540,6 +540,19 @@ pub fn open_project(
     purpose: Use,
     trust: &portcullis_trust::Trust,
 ) -> Result<(File, [u8; 32])> {
+    pin_project(root, state, app_id, project, purpose, trust).map(|p| (p.file, p.digest))
+}
+
+/// The namespace, digest and descriptor all come from the same authorized
+/// machine-signed project manifest while the revision lock is held.
+pub fn pin_project(
+    root: &Path,
+    state: &Path,
+    app_id: &str,
+    project: [u8; 32],
+    purpose: Use,
+    trust: &portcullis_trust::Trust,
+) -> Result<Pinned> {
     if purpose == Use::Release
         || !portcullis_trust::is_dev(app_id)
         || !portcullis_toml::validate::is_valid_app_id(app_id)
@@ -577,7 +590,11 @@ pub fn open_project(
         RendererMode::TitlePrivate => tree.join("renderer.f3x"),
         _ => root.join("apps").join(&dep.namespace).join("renderer.f3x"),
     };
-    Ok((verified_reader(&path, &digest)?, digest))
+    Ok(Pinned {
+        file: verified_reader(&path, &digest)?,
+        digest,
+        namespace: dep.namespace.clone(),
+    })
 }
 
 /// Collect unreferenced revision links while the caller holds the switch lock.

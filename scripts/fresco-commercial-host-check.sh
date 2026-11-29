@@ -2,7 +2,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin fresco-commercial-host 4
+gate_begin fresco-commercial-host 5
 out=${1:?usage: fresco-commercial-host-check.sh NEW_EVIDENCE_DIR}
 mkdir -m 700 "$out" || gate_abort "fresh evidence directory required"
 out=$(cd "$out" && pwd)
@@ -21,4 +21,7 @@ ok "checked signed release, project, withdrawal and retention rules"
 tests renderer_cases::signed_titles_render_their_pinned_implementation -- --ignored --exact --nocapture > "$out/dispatch.log" 2>&1 || gate_abort "signed dispatch failed"
 grep -q '1 passed; 0 failed' "$out/dispatch.log" || gate_abort "device test was skipped"
 ok "verified public, title-private and shared signed releases on the device"
+tests renderer_cases::signed_project_purpose_reaches_only_its_render_worker -- --ignored --exact --nocapture > "$out/projects.log" 2>&1 || gate_abort "signed project dispatch failed"
+grep -q '1 passed; 0 failed' "$out/projects.log" || gate_abort "project device test was skipped"
+ok "verified separate signed preview and development workers on the device"
 gate_end
