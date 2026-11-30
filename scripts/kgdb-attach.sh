@@ -1,14 +1,12 @@
 #!/bin/sh
-# Attach aarch64-elf-gdb to the running QEMU's kernel.
+# Attach aarch64-elf-gdb to the running Vaahana VM's kernel.
 #
 # Prereqs:
 #   - VM started with scripts/run-vm.sh --kgdb (opens stub on
-#     127.0.0.1:1234).
+#     127.0.0.1:1234; works on both arm64 and amd64).
 #   - aarch64-elf-gdb installed (brew install aarch64-elf-gdb).
-#   - LAMINAR-DEV kernel built in the VM (writes the kernel.full
-#     under /usr/obj/usr/src/arm64.aarch64/sys/LAMINAR-DEV/,
-#     visible from host via the 9p share at
-#     ~/src/bsd/freebsd-src/usr/obj/...).
+#   - LAMINAR-DEV kernel built in the VM (writes kernel.full
+#     under /usr/obj/usr/src/arm64.aarch64/sys/LAMINAR-DEV/).
 #
 # Usage:
 #   scripts/kgdb-attach.sh                  # attach to LAMINAR-DEV
@@ -26,10 +24,10 @@
 #   (gdb) quit / detach
 #
 # Tips:
-#   - QEMU's stub is a "system" gdb stub: it sees vCPUs as gdb
-#     threads (one per -smp count).  It does NOT see kernel-level
-#     struct thread; we walk those via expressions.
-#   - Hardware watchpoints work (HVF passes them through).
+#   - Vaahana's stub is a "system" gdb stub: it sees vCPUs as gdb
+#     threads (one per --smp count), plus `monitor phys|virt|v2p|regs`.
+#     It does NOT see kernel-level struct thread; walk those via expressions.
+#   - Hardware breakpoints/watchpoints work (HVF passes them through).
 #   - Use Ctrl-C in gdb to interrupt; (gdb) c to resume.
 
 set -eu
@@ -70,10 +68,10 @@ if ! command -v aarch64-elf-gdb >/dev/null 2>&1; then
     exit 1
 fi
 
-# Pre-flight: is QEMU listening?
+# Pre-flight: is Vaahana's GDB stub listening?
 if ! nc -z 127.0.0.1 1234 2>/dev/null; then
     echo "error: nothing listening on 127.0.0.1:1234" >&2
-    echo "       hint: did you start the VM with --kgdb?" >&2
+    echo "       hint: did you start the VM with scripts/run-vm.sh --kgdb?" >&2
     exit 1
 fi
 

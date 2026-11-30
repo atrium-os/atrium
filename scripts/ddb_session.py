@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Talk to FreeBSD ddb over QEMU's TCP serial.
+"""Talk to FreeBSD ddb over Vaahana's `--serial tcp:127.0.0.1:4444`.
 
 Usage:
+  VAAHANA_EXTRA="--serial tcp:127.0.0.1:4444" sh scripts/run-vm.sh --daemon
   ddb_session.py "<commands separated by ;>" [timeout-per-cmd]
   ddb_session.py break          # send the alt_break sequence to drop into ddb
   ddb_session.py continue       # send 'c' to resume from ddb
   ddb_session.py quit           # quit the debugger entirely (q)
 """
-import socket, sys, time, select
+import os, socket, sys, time, select
 
-HOST, PORT = "127.0.0.1", 4444
+HOST, PORT = "127.0.0.1", int(os.environ.get("VAAHANA_SERIAL_PORT", "4444"))
 
 def open_sock():
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

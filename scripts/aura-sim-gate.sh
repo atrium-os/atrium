@@ -39,7 +39,7 @@
 #
 # AURA_JAIL=0 runs the daemons unjailed; AURA_ARCA=0 uses aura-keys'
 # memory store. The FreeBSD VM must have been started with
-#   NETDEV_EXTRA="hostfwd=udp:127.0.0.1:7701-:7701"
+#   VAAHANA_EXTRA="--hostfwd udp:7701:7701 ..."
 # (the vms step does it): the medium in the Linux VM sends to the host's
 # 127.0.0.1:7701 through its own slirp, and that forward carries it on.
 set -eu
@@ -415,9 +415,15 @@ w2() {
     "$V" "grep -q 'secret=\\|correct horse' $MLOG /tmp/aura/net.log && exit 1; true" && ok "no secret in aura-mlme's or atrium-net's log" || fail "secret leaked to a log"
 }
 
-# The QEMU monitor of the FreeBSD VM: `lan on|off` is the Ethernet cable.
+# Toggle Ethernet link on vtnet1 (`cable on|off`) via guest ifconfig
+# (Vaahana --control does not implement QEMU HMP set_link).
 cable() {
-    python3 -I -c "import socket,sys,time;s=socket.socket(socket.AF_UNIX);s.connect(sys.argv[1]);s.sendall(b'set_link lan '+sys.argv[2].encode()+b'\n');time.sleep(0.5)" "$HOME/atrium-vm/mon.sock" "$1"
+    if [ "$1" = "off" ]; then
+        "$V" 'ifconfig vtnet1 down' >/dev/null
+    else
+        "$V" 'ifconfig vtnet1 up' >/dev/null
+    fi
+    sleep 0.5
 }
 
 lanctl() {
@@ -1153,7 +1159,12 @@ w8() {
 }
 
 cablex() {
-    python3 -I -c "import socket,sys,time;s=socket.socket(socket.AF_UNIX);s.connect(sys.argv[1]);s.sendall(b'set_link cable '+sys.argv[2].encode()+b'\n');time.sleep(0.5)" "$HOME/atrium-vm/mon.sock" "$1"
+    # Note: Vaahana --control does not yet implement QEMU HMP `set_link`; toggle via guest ifconfig if needed.
+    if [ "$1" = "off" ]; then
+        "$V" 'ifconfig vtnet2 down' >/dev/null 2>&1 || true
+    else
+        "$V" 'ifconfig vtnet2 up' >/dev/null 2>&1 || true
+    fi
 }
 
 case "${1:-}" in
@@ -1162,7 +1173,7 @@ vms)
     if ! VSSH_CONNECT_TIMEOUT=5 "$V" true 2>/dev/null; then
         # vtnet1: the fake LAN (atrium-net/sim/lan.py); vtnet2: a cable to
         # the AP VM's wired 802.1X port (w8).
-        QEMU_EXTRA="-netdev socket,id=lan,udp=127.0.0.1:7801,localaddr=127.0.0.1:7802 -device virtio-net-pci,netdev=lan,mac=02:4e:00:00:00:01 -netdev socket,id=cable,udp=127.0.0.1:7811,localaddr=127.0.0.1:7812 -device virtio-net-pci,netdev=cable,mac=02:4e:00:00:02:02" NETDEV_EXTRA="hostfwd=udp:127.0.0.1:7701-:7701" sh "$ROOT/scripts/cloud-vm.sh" up
+        VAAHANA_EXTRA="--nic socket:local=127.0.0.1:7802,peer=127.0.0.1:7801,mac=02:4e:00:00:00:01 --nic socket:local=127.0.0.1:7812,peer=127.0.0.1:7811,mac=02:4e:00:00:02:02 --hostfwd udp:7701:7701" sh "$ROOT/scripts/cloud-vm.sh" up
     fi
     ARCH=aarch64 KERNCONF="$KERNCONF" sh "$ROOT/scripts/aura-vm-check.sh" kernel ;;
 w1 | test)

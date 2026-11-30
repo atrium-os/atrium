@@ -6,13 +6,11 @@
 #
 # Needs the shared VM slot (SSH port 24223) free and main's arm64 builds of
 # arca/arcad (arcad, arca-probe), arca/arca-courierd, portcullis (the CLI)
-# and navigator-fetch (navigator-fetchd). Boots a fresh overlay of the
-# navigator-i0-tessera root, runs navigator-signin-base/provision.sh in it,
-# shuts it down and leaves DEST/{base.qcow2,firmware-boot.qcow2,vars.fd}
-# mode 0444. A run makes its own writable copies:
-#
-#   cp -c DEST/firmware-boot.qcow2 DEST/vars.fd RUN/ && chmod 600 RUN/firmware-boot.qcow2 RUN/vars.fd
-#   qemu-img create -f qcow2 -F qcow2 -b DEST/base.qcow2 RUN/measurement.qcow2
+# and navigator-fetch (navigator-fetchd). Boots a cloned copy of the
+# navigator-i0-tessera root under Vaahana (`--net-restrict`), runs
+# navigator-signin-base/provision.sh in it, shuts it down and leaves
+# DEST/base.raw (and DEST/firmware-boot.raw if present) mode 0444. A run
+# clones its own writable copy via `cp -c DEST/base.raw RUN/measurement.raw`.
 #
 # Never keep a base under /tmp: macOS's daily clean-tmps deletes files there
 # that nothing read for three days (it took the previous base, 2026-11-24).
@@ -21,8 +19,14 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC=$HOME/atrium-vm/navigator-i0-tessera
 DEST=${1:-$HOME/atrium-vm/navigator-signin-base}
 T=aarch64-unknown-freebsd/release
-Q=$ROOT/external/qemu-build
-for f in "$SRC/root.raw" "$SRC/firmware-boot.qcow2" "$SRC/vars.fd" \
+VAAHANA_BIN=${VAAHANA_BIN:-$HOME/src/vaahana/target/release/vaahana}
+[ -x "$VAAHANA_BIN" ] || VAAHANA_BIN=$HOME/girivs82/vaahana/target/release/vaahana
+[ -x "$VAAHANA_BIN" ] || VAAHANA_BIN=$(command -v vaahana 2>/dev/null || true)
+VAAHANA_UEFI=${VAAHANA_UEFI_ARM64:-$HOME/src/vaahana/guest/uefi/vaahana-uefi.fd}
+[ -f "$VAAHANA_UEFI" ] || VAAHANA_UEFI=$HOME/girivs82/vaahana/guest/uefi/vaahana-uefi.fd
+[ -x "$VAAHANA_BIN" ] || { echo "missing vaahana binary: $VAAHANA_BIN" >&2; exit 1; }
+[ -f "$VAAHANA_UEFI" ] || { echo "missing vaahana UEFI: $VAAHANA_UEFI" >&2; exit 1; }
+for f in "$SRC/root.raw" \
          "$ROOT/arca/arcad/target/$T/arcad" "$ROOT/arca/arcad/target/$T/arca-probe" \
          "$ROOT/arca/arca-courierd/target/$T/arca-courierd" "$ROOT/portcullis/target/$T/portcullis" \
          "$ROOT/navigator-fetch/target/$T/navigator-fetchd"; do
@@ -32,10 +36,17 @@ test ! -e "$DEST" || { echo "$DEST exists; remove it (or pick another) first" >&
 if /usr/sbin/lsof -nP -iTCP:24223 -sTCP:LISTEN >/dev/null; then echo "port 24223 is in use (the shared slot)" >&2; exit 1; fi
 
 mkdir -p "$DEST/stage/fonts"
-cp -c "$SRC/firmware-boot.qcow2" "$DEST/firmware-boot.qcow2"
-cp "$SRC/vars.fd" "$DEST/vars.fd"
-chmod 600 "$DEST/firmware-boot.qcow2" "$DEST/vars.fd"
-qemu-img create -q -f qcow2 -F raw -b "$SRC/root.raw" "$DEST/base.qcow2"
+clone_raw() {
+    if [ "$(uname -s)" = Darwin ]; then cp -c "$1" "$2"; else cp --reflink=auto --sparse=always "$1" "$2"; fi
+}
+clone_raw "$SRC/root.raw" "$DEST/base.raw"
+chmod 600 "$DEST/base.raw"
+DISK_ARGS="--disk $DEST/base.raw"
+if [ -s "$SRC/firmware-boot.raw" ]; then
+    clone_raw "$SRC/firmware-boot.raw" "$DEST/firmware-boot.raw"
+    chmod 600 "$DEST/firmware-boot.raw"
+    DISK_ARGS="--disk $DEST/firmware-boot.raw --disk $DEST/base.raw"
+fi
 
 S=$DEST/stage
 cp "$ROOT/arca/arcad/target/$T/arcad" "$ROOT/arca/arcad/target/$T/arca-probe" \
@@ -45,20 +56,18 @@ cp "$ROOT/navigator-ladybird/mail-page/atrium.toml" "$S/mail-page.toml"
 cp "$ROOT"/fonts/ibm-plex/IBMPlex*.ttf "$ROOT/fonts/phosphor/Phosphor.ttf" "$S/fonts/"
 cp "$ROOT/scripts/navigator-signin-base/provision.sh" "$S/"
 
-"$Q/build/qemu-system-aarch64" -L "$Q/pc-bios" -accel hvf -cpu host -machine virt,gic-version=3 -smp 4 -m 4096 \
-    -drive "if=pflash,format=raw,unit=0,file=$HOME/atrium-vm/code.fd,readonly=on" \
-    -drive "if=pflash,format=raw,unit=1,file=$DEST/vars.fd" \
-    -drive "file=$DEST/firmware-boot.qcow2,format=qcow2,if=none,id=boot" -device virtio-blk-pci,drive=boot,bootindex=0 \
-    -drive "file=$DEST/base.qcow2,format=qcow2,if=none,id=tessera" -device virtio-blk-pci,drive=tessera,serial=i0-tessera-root \
-    -device virtio-net-pci,netdev=n -netdev user,id=n,restrict=on,hostfwd=tcp:127.0.0.1:24223-:22 \
-    -display none -serial "file:$DEST/provision-serial.log" -monitor none > "$DEST/qemu.log" 2>&1 &
+# shellcheck disable=SC2086
+"$VAAHANA_BIN" run --kernel "$VAAHANA_UEFI" --smp 4 --mem 4G \
+    $DISK_ARGS \
+    --net-restrict --hostfwd 24223:22 \
+    </dev/null > "$DEST/provision-serial.log" 2>&1 &
 qp=$!
 ssh_() { ssh -i "$HOME/.ssh/fresco_bsd_ed25519" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
              -o LogLevel=ERROR -o ConnectTimeout=10 -p 24223 root@localhost "$@"; }
 up=no
 for i in $(seq 1 60); do
     if ssh_ true 2>/dev/null; then up=yes; break; fi
-    kill -0 $qp || { echo "QEMU exited: $(cat "$DEST/qemu.log")" >&2; exit 1; }
+    kill -0 $qp || { echo "Vaahana exited: $(tail -20 "$DEST/provision-serial.log")" >&2; exit 1; }
     sleep 5
 done
 [ $up = yes ] || { kill $qp; echo "the guest never answered SSH" >&2; exit 1; }
@@ -68,9 +77,10 @@ done
 grep -q 'navigator-signin-base: provisioned' "$DEST/provision.log"
 ssh_ 'sync; shutdown -p now' || true
 for i in $(seq 1 60); do kill -0 $qp 2>/dev/null || break; sleep 2; done
-if kill -0 $qp 2>/dev/null; then echo "the guest did not power off; QEMU $qp left running" >&2; exit 1; fi
+if kill -0 $qp 2>/dev/null; then echo "the guest did not power off; Vaahana $qp left running" >&2; exit 1; fi
 grep -q 'unmount ENTRY' "$DEST/provision-serial.log" || echo "warning: no Tessera unmount line in the serial log" >&2
 rm -rf "$S"
-chmod 0444 "$DEST/base.qcow2" "$DEST/firmware-boot.qcow2" "$DEST/vars.fd"
-(cd "$DEST" && shasum -a 256 base.qcow2 > base.sha256)
-echo "navigator-signin-base: $DEST (base.qcow2 over $SRC/root.raw)"
+chmod 0444 "$DEST/base.raw"
+[ ! -f "$DEST/firmware-boot.raw" ] || chmod 0444 "$DEST/firmware-boot.raw"
+(cd "$DEST" && shasum -a 256 base.raw > base.sha256)
+echo "navigator-signin-base: $DEST (base.raw over $SRC/root.raw)"

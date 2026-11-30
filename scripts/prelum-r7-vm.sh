@@ -1,22 +1,30 @@
 #!/bin/sh
-# Prelum R7's desktop-to-IPPS gate. Starts its own disposable FreeBSD guest.
+# Prelum R7's desktop-to-IPPS gate. Starts its own disposable FreeBSD guest under Vaahana.
 set -eu
-if [ "$#" -ne 4 ]; then
-    echo "usage: $0 BASE_QCOW2 EFI_CODE EFI_VARS SSH_KEY" >&2
+if [ "$#" -eq 2 ]; then
+    base_arg=$1; key=$2
+elif [ "$#" -eq 4 ]; then
+    base_arg=$1; key=$4
+else
+    echo "usage: $0 BASE_RAW [UNUSED UNUSED] SSH_KEY" >&2
     exit 2
 fi
 scripts=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 repo=$(git -C "$scripts" rev-parse --show-toplevel)
-base=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
-code=$2
-vars=$3
-key=$4
-qemu=${QEMU:-qemu-system-aarch64}
+base=$(cd "$(dirname "$base_arg")" && pwd)/$(basename "$base_arg")
+case "$base" in
+    *.qcow2) echo "prelum-r7-vm: pass a raw FreeBSD image (.raw), not QCOW2 ($base)" >&2; exit 2 ;;
+esac
+vaahana_bin=${VAAHANA_BIN:-$HOME/src/vaahana/target/release/vaahana}
+[ -x "$vaahana_bin" ] || vaahana_bin=$HOME/girivs82/vaahana/target/release/vaahana
+[ -x "$vaahana_bin" ] || vaahana_bin=$(command -v vaahana 2>/dev/null || true)
+vaahana_uefi=${VAAHANA_UEFI_ARM64:-$HOME/src/vaahana/guest/uefi/vaahana-uefi.fd}
+[ -f "$vaahana_uefi" ] || vaahana_uefi=$HOME/girivs82/vaahana/guest/uefi/vaahana-uefi.fd
 ssh_port=${PRELUM_R7_SSH_PORT:-6329}
 ipps_port=${PRELUM_R7_IPPS_PORT:-19329}
 keep_vm=${PRELUM_R7_KEEP_VM:-0}
 # SSH attempts (one a second or slower) while the guest boots, and seconds to wait
-# for its power-down; raise both under TCG.
+# for its power-down.
 boot_wait=${PRELUM_R7_BOOT_WAIT:-80}
 shutdown_wait=${PRELUM_R7_SHUTDOWN_WAIT:-30}
 case "$boot_wait$shutdown_wait" in
@@ -27,10 +35,11 @@ case "$keep_vm" in
     *) echo "PRELUM_R7_KEEP_VM must be 0 or 1" >&2; exit 2 ;;
 esac
 guest=/tmp/prelum-r7-desktop-gate
-for path in "$base" "$code" "$vars" "$key"; do
+for path in "$base" "$vaahana_uefi" "$key"; do
     test -f "$path" || { echo "Missing gate input: $path" >&2; exit 2; }
 done
-for program in "$qemu" qemu-img ssh python3 openssl pdftotext pdfimages pdfinfo pdftoppm cargo clang; do
+test -x "$vaahana_bin" || { echo "Missing vaahana binary: $vaahana_bin" >&2; exit 2; }
+for program in ssh python3 openssl pdftotext pdfimages pdfinfo pdftoppm cargo clang; do
     command -v "$program" >/dev/null || { echo "Missing host tool: $program" >&2; exit 2; }
 done
 python3 - "$ssh_port" "$ipps_port" <<'PY'
@@ -54,7 +63,7 @@ git -C "$repo" rev-parse HEAD >"$D/revision"
 sh "$scripts/prelum-r7-build.sh" "$repo" "$D"
 test "$(git -C "$repo" rev-parse HEAD)" = "$(cat "$D/revision")"
 git -C "$repo" diff HEAD --quiet
-qemu_pid=
+vaahana_pid=
 sim_pid=
 guest_connected=
 remote() {
@@ -77,7 +86,7 @@ cleanup() {
     trap - EXIT
     evidence_collected=1
     if [ -n "$guest_connected" ]; then evidence_collected=0; fi
-    if [ -n "$qemu_pid" ] && kill -0 "$qemu_pid" 2>/dev/null; then
+    if [ -n "$vaahana_pid" ] && kill -0 "$vaahana_pid" 2>/dev/null; then
         if [ -n "$guest_connected" ]; then
             if collect_guest_artifacts >"$D/guest-artifacts.tar.gz" 2>"$D/guest-artifacts.log"; then
                 evidence_collected=1
@@ -89,20 +98,18 @@ cleanup() {
                 >"$D/shutdown.log" 2>&1 || status=1
         fi
         for i in $(seq "$shutdown_wait"); do
-            kill -0 "$qemu_pid" 2>/dev/null || break
+            kill -0 "$vaahana_pid" 2>/dev/null || break
             sleep 1
         done
-        if kill -0 "$qemu_pid" 2>/dev/null; then
-            echo "Isolated QEMU still running (pid $qemu_pid, logs in $D)" >&2
+        if kill -0 "$vaahana_pid" 2>/dev/null; then
+            echo "Isolated Vaahana still running (pid $vaahana_pid, logs in $D)" >&2
             status=1
         fi
     fi
-    if [ -n "$qemu_pid" ] && ! kill -0 "$qemu_pid" 2>/dev/null; then
-        if wait "$qemu_pid"; then
+    if [ -n "$vaahana_pid" ] && ! kill -0 "$vaahana_pid" 2>/dev/null; then
+        if wait "$vaahana_pid"; then
             if [ "$keep_vm" -eq 0 ] && [ "$evidence_collected" -eq 1 ]; then
-                if python3 "$scripts/disposable-vm-cleanup.py" "$D" vm.qcow2; then
-                    if [ ! -e "$D/vm.qcow2" ]; then rm -f "$D/vars.fd" || status=1; fi
-                else
+                if ! python3 "$scripts/disposable-vm-cleanup.py" "$D" vm.raw; then
                     status=1
                 fi
             fi
@@ -149,23 +156,22 @@ python3 -u "$scripts/prelum-fake-printer.py" --bind 127.0.0.1 --port "$ipps_port
     --tls-alt-cert "$D/ipps-alt.pem" --tls-alt-key "$D/ipps-alt.key" --tls-alt-flag "$D/use-alt-key" \
     >"$D/simulator.log" 2>&1 &
 sim_pid=$!
-qemu-img create -q -f qcow2 -F qcow2 -b "$base" "$D/vm.qcow2"
-cp "$vars" "$D/vars.fd"
-"$qemu" -machine virt,gic-version=3 -accel "${PRELUM_R7_ACCEL:-hvf}" \
-    -cpu "${PRELUM_R7_CPU:-host}" -smp 4 -m 6144 -display none \
-    -serial "file:$D/serial.log" -monitor none \
-    -drive "if=pflash,format=raw,readonly=on,file=$code" \
-    -drive "if=pflash,format=raw,file=$D/vars.fd" \
-    -drive "if=none,id=disk,format=qcow2,file=$D/vm.qcow2" -device virtio-blk-pci,drive=disk \
-    -netdev "user,id=n,net=1.2.3.0/24,host=1.2.3.2,hostfwd=tcp:127.0.0.1:$ssh_port-:22" \
-    -device virtio-net-pci,netdev=n >"$D/qemu.log" 2>&1 &
-qemu_pid=$!
+if [ "$(uname -s)" = Darwin ]; then
+    cp -c "$base" "$D/vm.raw"
+else
+    cp --reflink=auto --sparse=always "$base" "$D/vm.raw"
+fi
+"$vaahana_bin" run --kernel "$vaahana_uefi" --smp 4 --mem 6G \
+    --disk "$D/vm.raw" \
+    --net-cidr 1.2.3.0/24,host=1.2.3.2 --hostfwd "$ssh_port:22" \
+    </dev/null >"$D/serial.log" 2>&1 &
+vaahana_pid=$!
 for i in $(seq "$boot_wait"); do
-    kill -0 "$qemu_pid"
+    kill -0 "$vaahana_pid"
     if remote 'test "$(uname -s)" = FreeBSD' >"$D/ssh.log" 2>&1; then break; fi
     sleep 1
 done
-kill -0 "$qemu_pid"
+kill -0 "$vaahana_pid"
 remote "umask 022; mkdir '$guest' && printf '%s\n' '$marker' >'$guest/.isolated-gate' && mkdir '$guest/files'"
 guest_connected=1
 kill -0 "$sim_pid"

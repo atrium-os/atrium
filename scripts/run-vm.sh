@@ -15,10 +15,14 @@
 #   run-vm.sh --nvme PATH             # attach PCIe NVMe raw disk
 #   run-vm.sh --gpu-2d [WxH]          # attach headless 2D virtio-gpu
 #   run-vm.sh --gpu-dump PATH         # with --gpu-2d, write latest frame PPM
+#   run-vm.sh --serial SPEC           # primary serial console (`stdio`, `unix:PATH`, `tcp:HOST:PORT`)
+#   run-vm.sh --nic SPEC              # extra L2 UDP peer NIC (`socket:local=...,peer=...[,mac=...]`; repeatable)
+#   run-vm.sh --net-restrict          # block outbound WAN while keeping --hostfwd
+#   run-vm.sh --net-cidr SPEC         # custom user-mode NAT CIDR[,host=GW]
+#   run-vm.sh --gdb [PORT]            # RSP debug stub on 127.0.0.1:PORT (alias: --kgdb, default 1234)
 #   run-vm.sh --control SOCK          # control Unix socket (default: $VMDIR/ctl.sock; none disables)
 #   ARCH=amd64 run-vm.sh --carillon   # attach ivshmem-doorbell on /tmp/carillon.sock
 #   ARCH=amd64 run-vm.sh --gpu        # attach ivshmem-doorbell on /tmp/fresco-shmem.sock
-#   ARCH=amd64 run-vm.sh --gdb PORT   # RSP debug stub on 127.0.0.1:PORT
 #   ARCH=amd64 run-vm.sh --tpm-state D
 #
 # Environment:
@@ -154,6 +158,24 @@ while [ "$#" -gt 0 ]; do
             COMMON_EXTRA_ARGS="$COMMON_EXTRA_ARGS --gpu-dump $2"
             shift
             ;;
+        --serial)
+            [ "$#" -ge 2 ] || { echo "error: --serial requires SPEC" >&2; exit 2; }
+            COMMON_EXTRA_ARGS="$COMMON_EXTRA_ARGS --serial $2"
+            shift
+            ;;
+        --nic)
+            [ "$#" -ge 2 ] || { echo "error: --nic requires SPEC" >&2; exit 2; }
+            COMMON_EXTRA_ARGS="$COMMON_EXTRA_ARGS --nic $2"
+            shift
+            ;;
+        --net-restrict)
+            COMMON_EXTRA_ARGS="$COMMON_EXTRA_ARGS --net-restrict"
+            ;;
+        --net-cidr)
+            [ "$#" -ge 2 ] || { echo "error: --net-cidr requires CIDR[,host=GW]" >&2; exit 2; }
+            COMMON_EXTRA_ARGS="$COMMON_EXTRA_ARGS --net-cidr $2"
+            shift
+            ;;
         --gpu)
             [ "$ARCH" = amd64 ] || { echo "error: --gpu (ivshmem) requires ARCH=amd64 (use --gpu-2d for virtio-gpu)" >&2; exit 2; }
             SOCK="/tmp/fresco-shmem.sock"
@@ -167,12 +189,11 @@ while [ "$#" -gt 0 ]; do
             X86_EXTRA_ARGS="$X86_EXTRA_ARGS --ivshmem $SOCK"
             ;;
         --gdb|--kgdb)
-            [ "$ARCH" = amd64 ] || { echo "error: $1 requires ARCH=amd64" >&2; exit 2; }
-            if [ "$1" = --gdb ] && [ "$#" -ge 2 ]; then
-                X86_EXTRA_ARGS="$X86_EXTRA_ARGS --debug $2"
+            if [ "$#" -ge 2 ] && [ "${2#-}" = "$2" ]; then
+                COMMON_EXTRA_ARGS="$COMMON_EXTRA_ARGS --debug $2"
                 shift
             else
-                X86_EXTRA_ARGS="$X86_EXTRA_ARGS --debug 1234"
+                COMMON_EXTRA_ARGS="$COMMON_EXTRA_ARGS --debug 1234"
             fi
             ;;
         --control)
@@ -191,7 +212,7 @@ while [ "$#" -gt 0 ]; do
             exit 2
             ;;
         -h|--help)
-            sed -n '2,35p' "$0"
+            sed -n '2,37p' "$0"
             exit 0
             ;;
         *)

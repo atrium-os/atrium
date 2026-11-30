@@ -16,7 +16,7 @@ V="$ROOT/scripts/vssh"
 export VSSH_CONNECT_TIMEOUT="${VSSH_CONNECT_TIMEOUT:-30}"
 LAN_LOG="${LAN_LOG:-$HOME/atrium-vm/lan.log}"
 LEASE_S="${LEASE_S:-120}"
-LANDEV="-netdev socket,id=lan,udp=127.0.0.1:7801,localaddr=127.0.0.1:7802 -device virtio-net-pci,netdev=lan,mac=02:4e:00:00:00:01"
+LANDEV="--nic socket:local=127.0.0.1:7802,peer=127.0.0.1:7801,mac=02:4e:00:00:00:01"
 
 pass=0
 ok() { echo "ok   $1"; pass=$((pass + 1)); }
@@ -60,7 +60,7 @@ wait_addr() {
 
 case "${1:-}" in
 vm)
-    QEMU_EXTRA="$LANDEV" NETDEV_EXTRA="hostfwd=udp:127.0.0.1:7701-:7701" sh "$ROOT/scripts/cloud-vm.sh" up
+    VAAHANA_EXTRA="$LANDEV --hostfwd udp:7701:7701" sh "$ROOT/scripts/cloud-vm.sh" up
     ;;
 n0)
     CROSS_RUSTFLAGS=$(set -- env; . "$ROOT/scripts/cloud-vm.sh" >/dev/null; printf %s "$CROSS_RUSTFLAGS")
