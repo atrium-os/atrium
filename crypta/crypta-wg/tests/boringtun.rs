@@ -146,6 +146,10 @@ fn we_initiate_and_data_goes_both_ways() {
         let now = us.now();
         let acts = us.dev.peer(0).encapsulate(&ipv4(60 + i as usize, i), now);
         us.act(acts, &them.sock);
+        // Drain periodically so 50x1280B (~66 KiB) doesn't overflow FreeBSD's 42 KiB default UDP recv buffer.
+        if i % 10 == 9 {
+            pump(&mut us, &mut them);
+        }
     }
     pump(&mut us, &mut them);
     assert_eq!(us.got.len(), 50, "all of boringtun's packets arrived and opened");
