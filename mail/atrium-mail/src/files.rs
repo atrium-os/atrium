@@ -214,6 +214,14 @@ pub fn sealed(bytes: &[u8]) -> std::io::Result<std::os::fd::OwnedFd> {
     }
 }
 
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+pub fn sealed(_bytes: &[u8]) -> std::io::Result<std::os::fd::OwnedFd> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "sealed memfd requires FreeBSD or Linux",
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,6 +249,7 @@ mod tests {
         assert_eq!(size_words(12_345), "12 KB");
     }
 
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     #[test]
     fn sealed_is_read_only_and_whole() {
         use std::io::{Read, Write};

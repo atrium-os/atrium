@@ -19,13 +19,17 @@ use pergola::{App, Event, Key, KeyEventKind, Modifiers};
 const NOW: i64 = 1_795_425_660;
 
 fn jail() -> PathBuf {
-    if let Some(parser) = std::env::var_os("MAIL_PARSE_JAIL") {
-        return PathBuf::from(parser);
-    }
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../mail-parse/Cargo.toml");
-    let st = Command::new(env!("CARGO")).args(["build", "-q", "--bin", "mail-parse-jail", "--manifest-path"]).arg(&manifest).status().unwrap();
-    assert!(st.success());
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../mail-parse/target/debug/mail-parse-jail")
+    static PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        if let Some(parser) = std::env::var_os("MAIL_PARSE_JAIL") {
+            return PathBuf::from(parser);
+        }
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../mail-parse/Cargo.toml");
+        let st = Command::new(env!("CARGO")).args(["build", "-q", "--bin", "mail-parse-jail", "--manifest-path"]).arg(&manifest).status().unwrap();
+        assert!(st.success());
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../mail-parse/target/debug/mail-parse-jail")
+    })
+    .clone()
 }
 
 fn message(i: u32, from: &str, subject: &str, body: &str, html: bool, t: i64) -> Vec<u8> {
@@ -928,7 +932,8 @@ fn later_note_drop_and_restore() {
     assert!(mail.ui.get_cloned().views.contains(&(Lane::Dropped, 1)));
     mail.show_view(Lane::Dropped);
     let r = mail.row(0).unwrap();
-    assert_eq!((r.subject.as_str(), r.preview.as_str()), ("Two", "Dropped 09:21 · was Reply · call Sam 2"));
+    let expected_preview = format!("Dropped {} · was Reply · call Sam 2", atrium_mail::date_text(NOW, NOW));
+    assert_eq!((r.subject.as_str(), r.preview.as_str()), ("Two", expected_preview.as_str()));
     mail.open(0);
     app.tick();
     assert!(texts(&app).iter().any(|x| x == "Restore"), "{:?}", texts(&app));

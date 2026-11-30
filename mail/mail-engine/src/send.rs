@@ -98,14 +98,28 @@ impl Engine {
 
     /// [`Engine::send`], signed and/or encrypted with S/MIME (§10.1).
     pub fn send_protected(&self, account: AccountId, draft: &Draft, when: When, protect: crate::smime::Protect) -> Result<u64, Error> {
-        self.queue_message(account, draft, when, protect, None)
+        self.queue_message_at(account, draft, when, protect, None, now())
+    }
+
+    /// [`Engine::send_protected`] evaluated against an explicit clock instant `at`
+    /// (Unix seconds) so callers with an injected clock compare `when.later`,
+    /// undo deadlines, and message dates against the same clock.
+    pub fn send_protected_at(&self, account: AccountId, draft: &Draft, when: When, protect: crate::smime::Protect, at: i64) -> Result<u64, Error> {
+        self.queue_message_at(account, draft, when, protect, None, at)
     }
 
     pub(crate) fn queue_message(
         &self, account: AccountId, draft: &Draft, when: When,
         protect: crate::smime::Protect, invitation: Option<(&str, u32, Option<&mail_store::CalendarRevisions>)>,
     ) -> Result<u64, Error> {
-        let t = now();
+        self.queue_message_at(account, draft, when, protect, invitation, now())
+    }
+
+    fn queue_message_at(
+        &self, account: AccountId, draft: &Draft, when: When,
+        protect: crate::smime::Protect, invitation: Option<(&str, u32, Option<&mail_store::CalendarRevisions>)>,
+        t: i64,
+    ) -> Result<u64, Error> {
         let undo = when.undo_secs.clamp(*UNDO_SEND_RANGE.start(), *UNDO_SEND_RANGE.end());
         let later = when.later.filter(|l| *l > t + undo);
         let random = random16();

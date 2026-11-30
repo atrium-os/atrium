@@ -48,7 +48,12 @@ impl Engine {
 
     /// [`Engine::send_draft`], signed and/or encrypted (§10.1).
     pub fn send_draft_protected(&self, id: Option<u64>, account: AccountId, draft: &Draft, when: When, protect: crate::smime::Protect) -> Result<u64, Error> {
-        let send = self.send_protected(account, draft, when, protect)?;
+        self.send_draft_protected_at(id, account, draft, when, protect, now())
+    }
+
+    /// [`Engine::send_draft_protected`] evaluated against caller clock instant `at`.
+    pub fn send_draft_protected_at(&self, id: Option<u64>, account: AccountId, draft: &Draft, when: When, protect: crate::smime::Protect, at: i64) -> Result<u64, Error> {
+        let send = self.send_protected_at(account, draft, when, protect, at)?;
         if let Some(id) = id {
             self.discard_draft(id)?;
         }

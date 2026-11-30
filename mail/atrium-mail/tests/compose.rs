@@ -158,6 +158,13 @@ fn compose_send_undo() {
     let at = atrium_mail::compose::later_choices(NOW)[1].at;
     assert!(k.send(Some([1; 16]), Some(at)));
     assert_eq!(engine.store.outbox().unwrap()[0].1.later, Some(at));
+    // A scheduled time at or before NOW + undo is still treated as immediate.
+    let (c_past, _) = { mail.write_new(); mail.take_composes().remove(0) };
+    let k_past = Composer::new(engine.clone(), c_past, None, Arc::new(AtomicBool::new(true)), move || NOW);
+    k_past.to.set(TextEdit::new("arun@acme.example"));
+    assert!(k_past.send(Some([2; 16]), Some(NOW)));
+    let outbox = engine.store.outbox().unwrap();
+    assert_eq!(outbox.last().unwrap().1.later, None);
     // Discard throws a saved draft away.
     let (c, _) = { mail.write_new(); mail.take_composes().remove(0) };
     let k = Composer::new(engine.clone(), c, None, Arc::new(AtomicBool::new(true)), move || NOW);
@@ -230,12 +237,16 @@ fn rich_text() {
 }
 
 fn jail() -> std::path::PathBuf {
-    use std::path::Path;
-    if let Some(parser) = std::env::var_os("MAIL_PARSE_JAIL") { return parser.into(); }
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../mail-parse/Cargo.toml");
-    let st = std::process::Command::new(env!("CARGO")).args(["build", "-q", "--bin", "mail-parse-jail", "--manifest-path"]).arg(&manifest).status().unwrap();
-    assert!(st.success());
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../mail-parse/target/debug/mail-parse-jail")
+    static PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        use std::path::Path;
+        if let Some(parser) = std::env::var_os("MAIL_PARSE_JAIL") { return parser.into(); }
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../mail-parse/Cargo.toml");
+        let st = std::process::Command::new(env!("CARGO")).args(["build", "-q", "--bin", "mail-parse-jail", "--manifest-path"]).arg(&manifest).status().unwrap();
+        assert!(st.success());
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../mail-parse/target/debug/mail-parse-jail")
+    })
+    .clone()
 }
 
 /// A reply to an HTML message quotes it with its formatting: shown in a

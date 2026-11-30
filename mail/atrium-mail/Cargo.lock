@@ -2482,6 +2482,7 @@ name = "officina-text"
 version = "0.1.0"
 dependencies = [
  "atrium-fonts",
+ "hyphenation",
  "navigator-fontset",
  "officina-core",
  "officina-pict",
@@ -3052,6 +3053,7 @@ version = "0.1.0"
 dependencies = [
  "aqueduct",
  "fresco-protocol",
+ "libc",
  "portcullis-peer",
  "postcard",
  "serde",

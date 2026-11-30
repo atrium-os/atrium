@@ -15,8 +15,12 @@
 //!   MAIL_TRACE        print the window's state after each change (VM gates)
 
 use std::fs::File;
-use std::io::{Seek, Write};
-use std::os::fd::{AsFd, FromRawFd};
+use std::io::Write;
+use std::os::fd::AsFd;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+use std::io::Seek;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+use std::os::fd::FromRawFd;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
@@ -44,6 +48,7 @@ fn now() -> i64 {
 }
 
 /// Bytes as an anonymous file for the doc-viewer, read from the start.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn anon(bytes: &[u8]) -> std::io::Result<File> {
     let fd = unsafe { libc::memfd_create(c"mail".as_ptr(), libc::MFD_CLOEXEC) };
     if fd < 0 {
@@ -53,6 +58,14 @@ fn anon(bytes: &[u8]) -> std::io::Result<File> {
     f.write_all(bytes)?;
     f.rewind()?;
     Ok(f)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+fn anon(_bytes: &[u8]) -> std::io::Result<File> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "anonymous memfd requires FreeBSD or Linux",
+    ))
 }
 
 /// The doc-viewer showing a message's HTML body.

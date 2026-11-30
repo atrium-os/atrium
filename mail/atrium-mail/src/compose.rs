@@ -557,7 +557,7 @@ impl Composer {
             },
         };
         let protect = mail_engine::smime::Protect { sign, encrypt: ui.encrypt };
-        match self.engine.send_draft_protected(ui.draft_id, ui.account, &d, When { later, follow_up, ..When::default() }, protect) {
+        match self.engine.send_draft_protected_at(ui.draft_id, ui.account, &d, When { later, follow_up, ..When::default() }, protect, (self.now)()) {
             Ok(send) => {
                 let label = match later {
                     Some(t) => format!("Sending {}", crate::full_date(t)),
