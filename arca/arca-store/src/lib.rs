@@ -37,6 +37,8 @@ pub enum Error {
     BadInput(&'static str),
     Exists,
     Full,
+    /// The store header's rollback counter is older than the TPM NV counter.
+    Rollback,
 }
 
 impl From<std::io::Error> for Error {

@@ -304,3 +304,53 @@ fn corrupted_group_files_fail_closed() {
         assert!(check(&good[..n]).is_none(), "truncation to {n} accepted");
     }
 }
+
+#[test]
+fn rollback_counter_persists_and_rejects_tampered_or_rolled_back_header() {
+    let d = tempfile::tempdir().unwrap();
+    let mut s = Store::create(d.path(), "alice", &root(1)).unwrap();
+    assert_eq!(s.rollback_counter(), 0);
+    s.set_rollback_counter(5).unwrap();
+    assert_eq!(s.rollback_counter(), 5);
+    assert!(matches!(s.set_rollback_counter(4), Err(Error::Rollback)));
+    // Setting rollback counter also works while Locked (AFU resident).
+    s.lock();
+    s.set_rollback_counter(7).unwrap();
+    assert_eq!(s.rollback_counter(), 7);
+    drop(s);
+
+    // Reopen validates counter against NV high-water mark.
+    let mut s = Store::open(d.path(), "alice").unwrap();
+    assert_eq!(s.rollback_counter(), 7);
+    s.check_rollback(7).unwrap();
+    assert!(matches!(s.check_rollback(8), Err(Error::Rollback)));
+    s.unlock(&root(1)).unwrap();
+    drop(s);
+
+    // Tampering with the plaintext rollback_counter in the header must fail AEAD verification on unlock.
+    let h = d.path().join("header");
+    let mut bytes = fs::read(&h).unwrap();
+    // Counter u64 LE sits right before the 4-byte length prefix + 48-byte hdr_rollback.
+    let c_off = bytes.len() - (8 + 4 + 48);
+    assert_eq!(u64::from_le_bytes(bytes[c_off..c_off + 8].try_into().unwrap()), 7);
+    bytes[c_off..c_off + 8].copy_from_slice(&8u64.to_le_bytes());
+    fs::write(&h, &bytes).unwrap();
+    let mut s = Store::open(d.path(), "alice").unwrap();
+    assert_eq!(s.rollback_counter(), 8);
+    assert!(matches!(s.unlock(&root(1)), Err(Error::Unsealed)));
+
+    // Legacy ARCAHDR1 header (no rollback field) opens with counter 0 and fails check_rollback(1).
+    let d_v1 = tempfile::tempdir().unwrap();
+    let mut s_v1 = Store::create(d_v1.path(), "alice", &root(1)).unwrap();
+    drop(s_v1);
+    let h_v1 = d_v1.path().join("header");
+    let mut b_v1 = fs::read(&h_v1).unwrap();
+    b_v1[..8].copy_from_slice(b"ARCAHDR1");
+    b_v1.truncate(b_v1.len() - (8 + 4 + 48));
+    fs::write(&h_v1, &b_v1).unwrap();
+    s_v1 = Store::open(d_v1.path(), "alice").unwrap();
+    assert_eq!(s_v1.rollback_counter(), 0);
+    s_v1.check_rollback(0).unwrap();
+    assert!(matches!(s_v1.check_rollback(1), Err(Error::Rollback)));
+    s_v1.unlock(&root(1)).unwrap();
+}

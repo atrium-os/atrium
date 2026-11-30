@@ -62,6 +62,14 @@ pub struct State {
     /// their folders lock with them. Sticks' keys aren't here: sticks are
     /// unmounted at the lock screen already (device-assignment.md §4.6).
     group_keys: HashMap<String, Vec<[u8; 16]>>,
+    /// TPM 2.0 configuration (`tpm-boot.md` §4, §8 P2).
+    tpm_config: crate::tpm::TpmConfig,
+    /// Optional external signed boot PCR policy (`PolicyAuthorize`).
+    boot_policy: Option<crate::tpm::BootPolicyConfig>,
+    /// Active TPM runtime (pinned primary key + NV rollback counter).
+    tpm: Option<crate::tpm::TpmRuntime>,
+    /// Latched when an enrolled TPM store or pinned key fails validation.
+    tpm_failed: bool,
 }
 
 fn system_now() -> u64 {
@@ -105,7 +113,7 @@ fn map_err(e: Error) -> Reply {
         Error::BadInput(_) | Error::BadRecipient => status::MALFORMED,
         Error::WrongRootKey => status::WRONG_ROOT,
         Error::Exists => status::EXISTS,
-        Error::Io(_) | Error::Corrupt(_) | Error::Unsealed => status::INTERNAL,
+        Error::Io(_) | Error::Corrupt(_) | Error::Unsealed | Error::Rollback => status::INTERNAL,
     })
 }
 
@@ -182,7 +190,101 @@ impl State {
             verified: false,
             keyring: None,
             group_keys: HashMap::new(),
+            tpm_config: crate::tpm::TpmConfig::Disabled,
+            boot_policy: None,
+            tpm: None,
+            tpm_failed: false,
         })
+    }
+
+    /// Configure the TPM transport (`ARCA_TPM_PATH` / `ARCA_TPM_SWTPM` / `Disabled`).
+    pub fn set_tpm_config(&mut self, cfg: crate::tpm::TpmConfig) {
+        self.tpm_config = cfg;
+    }
+
+    /// Supply an external signed boot PCR policy for `PolicyAuthorize`.
+    pub fn set_boot_policy(&mut self, policy: crate::tpm::BootPolicyConfig) {
+        self.boot_policy = Some(policy);
+    }
+
+    /// Whether a TPM runtime is active for this `State`.
+    pub fn has_tpm(&self) -> bool {
+        self.tpm.is_some()
+    }
+
+    /// Borrow the active TPM runtime (for tests and diagnostics).
+    pub fn tpm_runtime_mut(&mut self) -> Option<&mut crate::tpm::TpmRuntime> {
+        self.tpm.as_mut()
+    }
+
+    fn ensure_tpm(&mut self) -> Result<bool, Error> {
+        if self.tpm.is_some() {
+            return Ok(true);
+        }
+        if self.tpm_failed {
+            return Err(Error::Unsealed);
+        }
+        let enrolled = crate::tpm::has_enrolled_state(&self.dir);
+        match crate::tpm::connect_transport(&self.tpm_config) {
+            Ok(Some(client)) => match crate::tpm::TpmRuntime::open_or_enroll(client, &self.dir) {
+                Ok(rt) => {
+                    self.tpm = Some(rt);
+                    Ok(true)
+                }
+                Err(e) => {
+                    self.tpm_failed = true;
+                    Err(e)
+                }
+            },
+            Ok(None) => {
+                if enrolled {
+                    eprintln!(
+                        "arcad: TPM-enrolled state exists in {}, but no TPM is available; failing closed",
+                        self.dir.display()
+                    );
+                    self.tpm_failed = true;
+                    return Err(Error::Unsealed);
+                }
+                Ok(false)
+            }
+            Err(e) => {
+                self.tpm_failed = true;
+                Err(e)
+            }
+        }
+    }
+
+    fn read_tpm_counter(&mut self) -> Result<Option<u64>, Error> {
+        if !self.ensure_tpm()? {
+            return Ok(None);
+        }
+        let Some(rt) = self.tpm.as_mut() else {
+            return Ok(None);
+        };
+        Ok(Some(rt.read_nv_counter()?))
+    }
+
+    /// Increment the TPM NV rollback counter on security-critical commits and
+    /// record the new value in every open store header (`tpm-boot.md` §4.4).
+    fn bump_rollback_counter(&mut self) -> Result<(), Error> {
+        if !self.ensure_tpm()? {
+            return Ok(());
+        }
+        let Some(rt) = self.tpm.as_mut() else {
+            return Ok(());
+        };
+        let new_c = rt.increment_nv_counter()?;
+        if let Some(m) = self.machine.as_mut() {
+            if m.state() != LockState::Sealed {
+                m.set_rollback_counter(new_c)?;
+            }
+        }
+        for store in self.stores.values_mut() {
+            if store.state() != LockState::Sealed {
+                store.set_rollback_counter(new_c)?;
+            }
+        }
+        Ok(())
     }
 
     fn mail_begin(&mut self, user: &str, publisher: &[u8; 32], app: &str, body: &[u8], renewing: bool) -> Reply {
@@ -655,13 +757,91 @@ impl State {
     // ── the machine store ────────────────────────────────────────────────
 
     /// Open the machine store (arca.md §6.4), creating it and its key on
-    /// first boot. Until TPM sealing lands (A4) the root key is a machine
-    /// secret in `<dir>/machine.key` (0600, arcad's own directory): it keeps
-    /// the store's files useless without that file, not against root.
+    /// first boot. When a TPM 2.0 is present (`tpm-boot.md` §4.3, §8 P2),
+    /// seals the machine root key via `PolicyAuthorize` + signed PCR policy,
+    /// migrates/overwrites plain `machine.key`, pins the SRK, and enforces
+    /// the NV monotonic rollback counter (§4.4). Falls back to Tier N
+    /// (`<dir>/machine.key`) only when no TPM is present and no TPM-enrolled
+    /// store exists.
     pub fn open_machine(&mut self) -> Result<(), Error> {
         use std::io::Read;
         let dir = self.dir.join("machine");
         let key_path = self.dir.join("machine.key");
+        let mac_tpm_path = self.dir.join("machine.tpm");
+        let has_store_dir =
+            dir.join("header").exists() || (dir.exists() && std::fs::read_dir(&dir)?.next().is_some());
+
+        let has_tpm = self.ensure_tpm()?;
+        if has_tpm {
+            let nv_counter = self.read_tpm_counter()?.ok_or(Error::Unsealed)?;
+            let was_enrolled_machine = mac_tpm_path.exists();
+            let raw = if was_enrolled_machine {
+                let policy = self.boot_policy.clone();
+                let rt = self.tpm.as_mut().ok_or(Error::Unsealed)?;
+                let key = rt.unseal_machine_key(&self.dir, policy.as_ref())?;
+                if key_path.exists() {
+                    let _ = crate::tpm::shred_and_remove(&key_path);
+                }
+                key
+            } else if key_path.exists() {
+                let mut key = LockedBuf::zeroed(32)?;
+                {
+                    let mut f = File::open(&key_path)?;
+                    f.read_exact(key.as_mut())?;
+                    if f.read(&mut [0u8; 1])? != 0 {
+                        return Err(Error::Corrupt("machine.key length"));
+                    }
+                }
+                let arr: [u8; 32] = key.as_ref().try_into().map_err(|_| Error::Corrupt("machine.key length"))?;
+                let policy = self.boot_policy.clone();
+                let rt = self.tpm.as_mut().ok_or(Error::Unsealed)?;
+                rt.seal_machine_key(&self.dir, &arr, policy.as_ref())?;
+                crate::tpm::shred_and_remove(&key_path)?;
+                eprintln!(
+                    "arcad: migrated machine store key to TPM (PolicyAuthorize); removed {}",
+                    key_path.display()
+                );
+                key
+            } else if has_store_dir {
+                return Err(Error::Unsealed);
+            } else {
+                let mut key = LockedBuf::random(32)?;
+                let tpm_rnd = {
+                    let rt = self.tpm.as_mut().ok_or(Error::Unsealed)?;
+                    rt.get_random_32()?
+                };
+                for (dst, src) in key.as_mut().iter_mut().zip(tpm_rnd.iter()) {
+                    *dst ^= *src;
+                }
+                let arr: [u8; 32] = key.as_ref().try_into().map_err(|_| Error::Corrupt("machine key length"))?;
+                let policy = self.boot_policy.clone();
+                let rt = self.tpm.as_mut().ok_or(Error::Unsealed)?;
+                rt.seal_machine_key(&self.dir, &arr, policy.as_ref())?;
+                key
+            };
+
+            let root = RootKey::from_bytes(raw.as_ref())?;
+            drop(raw);
+            let store = if has_store_dir {
+                let mut s = Store::open(&dir, MACHINE_USER)?;
+                if was_enrolled_machine {
+                    s.check_rollback(nv_counter)?;
+                }
+                s.unlock(&root)?;
+                if s.rollback_counter() < nv_counter {
+                    s.set_rollback_counter(nv_counter)?;
+                }
+                s
+            } else {
+                let mut s = Store::create(&dir, MACHINE_USER, &root)?;
+                s.set_rollback_counter(nv_counter)?;
+                s
+            };
+            self.machine = Some(store);
+            return Ok(());
+        }
+
+        // Tier N: no TPM present and no TPM-enrolled state on disk.
         let mut raw = LockedBuf::zeroed(32)?;
         match File::open(&key_path) {
             Ok(mut f) => {
@@ -671,6 +851,9 @@ impl State {
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if has_store_dir {
+                    return Err(Error::Unsealed);
+                }
                 getrandom::getrandom(raw.as_mut()).map_err(std::io::Error::other)?;
                 let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&key_path)?;
                 f.write_all(raw.as_ref())?;
@@ -685,7 +868,7 @@ impl State {
         );
         let root = RootKey::from_bytes(raw.as_ref())?;
         drop(raw);
-        let store = if dir.join("store").exists() || dir.exists() && std::fs::read_dir(&dir)?.next().is_some() {
+        let store = if has_store_dir {
             let mut s = Store::open(&dir, MACHINE_USER)?;
             s.unlock(&root)?;
             s
@@ -907,6 +1090,7 @@ impl State {
                 if gen > hw {
                     v.as_mut()[32..].copy_from_slice(&gen.to_le_bytes());
                     tri!(store.update(&m.id, &who, v.as_ref(), None));
+                    tri!(self.bump_rollback_counter());
                 }
                 ok(gen.max(hw).to_le_bytes().to_vec())
             }
@@ -923,6 +1107,7 @@ impl State {
                     return reply(status::NEEDS_VERIFICATION);
                 }
                 tri!(store.delete(&m.id, &Access { persona: &persona, recipient: &me }));
+                tri!(self.bump_rollback_counter());
                 match self.keyring.as_mut().unwrap().drop_key(&key_id) {
                     Ok(()) => ok(Vec::new()),
                     Err(e) if e == libc::ENOENT => ok(Vec::new()),
@@ -947,6 +1132,7 @@ impl State {
                     return reply(status::DENIED);
                 }
                 tri!(store.delete(&m.id, &Access { persona: &persona, recipient: &me }));
+                tri!(self.bump_rollback_counter());
                 if let Some(ids) = self.group_keys.get_mut(&user) {
                     ids.retain(|k| k != &key_id);
                 }
@@ -1008,6 +1194,9 @@ impl State {
                     Err(r) => return r,
                 };
                 let n = tri!(store.forget_persona(&persona));
+                if n > 0 {
+                    tri!(self.bump_rollback_counter());
+                }
                 ok((n as u32).to_le_bytes().to_vec())
             }
             volume_op::VK_OLDER => {
@@ -1078,6 +1267,7 @@ impl State {
                 if gen < hw {
                     v.as_mut()[32..].copy_from_slice(&gen.to_le_bytes());
                     tri!(store.update(&m.id, &who, v.as_ref(), None));
+                    tri!(self.bump_rollback_counter());
                 }
                 let mark = gen.min(hw);
                 let info = LoadInfo { key_id, uuid, group: 0, high_water: mark, owner_uid: 0, owner_label: label, older_read_only: false };
@@ -1458,7 +1648,11 @@ impl State {
                 if self.stores.contains_key(&user) || self.user_dir(&user).join("header").exists() {
                     return reply(status::EXISTS);
                 }
-                let s = tri!(Store::create(&self.user_dir(&user), &user, &k));
+                let nv_counter = tri!(self.read_tpm_counter());
+                let mut s = tri!(Store::create(&self.user_dir(&user), &user, &k));
+                if let Some(c) = nv_counter {
+                    tri!(s.set_rollback_counter(c));
+                }
                 self.stores.insert(user, s);
                 ok(Vec::new())
             }
@@ -1470,14 +1664,24 @@ impl State {
                 if r.end().is_err() {
                     return malformed();
                 }
+                let nv_counter = tri!(self.read_tpm_counter());
                 if !self.stores.contains_key(&user) {
                     if !self.user_dir(&user).join("header").exists() {
                         return reply(status::NO_STORE);
                     }
-                    let s = tri!(Store::open(&self.user_dir(&user), &user));
+                    let mut s = tri!(Store::open(&self.user_dir(&user), &user));
+                    if let Some(c) = nv_counter {
+                        tri!(s.check_rollback(c));
+                    }
+                    tri!(s.unlock(&k));
                     self.stores.insert(user.clone(), s);
+                } else {
+                    let s = self.stores.get_mut(&user).unwrap();
+                    if let Some(c) = nv_counter {
+                        tri!(s.check_rollback(c));
+                    }
+                    tri!(s.unlock(&k));
                 }
-                tri!(self.stores.get_mut(&user).unwrap().unlock(&k));
                 ok(Vec::new())
             }
             op::V_LOCK => {
@@ -1493,6 +1697,10 @@ impl State {
                         pending.store(true, std::sync::atomic::Ordering::Release);
                     }
                 }
+                let should_bump = self
+                    .stores
+                    .get(&user)
+                    .is_some_and(|s| s.state() != LockState::Sealed);
                 if let Some(s) = self.stores.get_mut(&user) {
                     s.lock();
                 }
@@ -1508,6 +1716,9 @@ impl State {
                 self.mail_leases.retain(|_, l| !l.belongs_to(&user));
                 self.handles.lock_user(&user);
                 self.jars.lock(&user);
+                if should_bump {
+                    tri!(self.bump_rollback_counter());
+                }
                 ok(Vec::new())
             }
             op::V_REWRAP => {
@@ -2002,6 +2213,9 @@ impl State {
             tri!(store.forget(&Access { persona: broker_op::WEB_PERSONA, recipient: rec }));
             n += 1;
         }
+        if !jars.is_empty() {
+            tri!(self.bump_rollback_counter());
+        }
         ok(n.to_le_bytes().to_vec())
     }
 
@@ -2060,6 +2274,9 @@ impl State {
                     n += 1;
                 }
             }
+        }
+        if n > 0 {
+            tri!(self.bump_rollback_counter());
         }
         ok(n.to_le_bytes().to_vec())
     }
@@ -2191,6 +2408,9 @@ impl State {
                 tri!(store.forget(&Access { persona: broker_op::WEB_PERSONA, recipient: rec }));
                 n += 1;
             }
+        }
+        if n > 0 {
+            tri!(self.bump_rollback_counter());
         }
         ok(n.to_le_bytes().to_vec())
     }

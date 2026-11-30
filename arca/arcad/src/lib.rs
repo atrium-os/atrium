@@ -26,6 +26,7 @@ pub mod server;
 pub mod share;
 pub mod ssh;
 pub mod tickets;
+pub mod tpm;
 pub mod verify;
 pub mod volume;
 

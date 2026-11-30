@@ -156,16 +156,19 @@ add path 'aura/key*' unhide
 # user 65032 = _aura-keys
 add path 'aura/key*' mode 0600 user 65032
 
-# Arca (arcad, arca.md §6.3): the basics plus the Tessera keyring, which
-# arcad alone writes (tessera-encryption.md §4.3). arcad runs as _arca, so
-# the node is handed to it in this jail's own devfs; the host's stays
-# root:wheel 0600. The kernel also refuses a jail without allow.tessera_keys.
+# Arca (arcad, arca.md §6.3): the basics plus the Tessera keyring and TPM
+# device node, which arcad alone opens (tessera-encryption.md §4.3,
+# tpm-boot.md §4.1). arcad runs as _arca, so the nodes are handed to it in
+# this jail's own devfs; the host's stay root:wheel 0600. The kernel also
+# refuses a jail without allow.tessera_keys.
 [atrium_arca=32]
 add include $devfsrules_hide_all
 add include $devfsrules_unhide_basic
 add path 'tesserakeys' unhide
 # user 65020 = _arca
 add path 'tesserakeys' mode 0600 user 65020
+add path 'tpm0' unhide
+add path 'tpm0' mode 0600 user 65020
 
 # The package catalog's drivers (opifex.md §8.2): the basics and nothing
 # else; each driver jail is shown its own device through devfs_grant.

@@ -27,6 +27,7 @@ legacy-jmap-worker = ["legacy-smime-integration", "dep:mail-proto", "dep:serde",
 
 [dependencies]
 arca-store      = { path = "../arca-store" }
+atrium-tpm      = { path = "../atrium-tpm" }
 portcullis-peer = { path = "../../portcullis/portcullis-peer" }
 ed25519-dalek   = { version = "2", default-features = false, features = ["zeroize"] }
 x25519-dalek    = { version = "2", features = ["static_secrets", "zeroize"] }

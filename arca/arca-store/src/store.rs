@@ -52,10 +52,12 @@ use crate::secret::LockedBuf;
 use crate::Error;
 
 const HEADER_MAGIC: &[u8; 8] = b"ARCAHDR1";
+const HEADER_MAGIC_V2: &[u8; 8] = b"ARCAHDR2";
 const GROUP_MAGIC: &[u8; 8] = b"ARCAGRP1";
 const KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 24;
 const TAG_LEN: usize = 16;
+const ROLLBACK_SEALED_LEN: usize = NONCE_LEN + 8 + TAG_LEN;
 /// Cap on any one sealed blob read from disk.
 const SEALED_CAP: usize = NONCE_LEN + TAG_LEN + caps::VALUE + caps::ACCOUNT + caps::SCOPE + 64;
 /// Cap on one group file: its own header plus its items.
@@ -109,6 +111,14 @@ fn aad_class(user: &str, class: Class) -> Vec<u8> {
     w.str("arca/v1/class");
     w.str(user);
     w.u8(class as u8);
+    w.buf
+}
+
+fn aad_rollback(user: &str, counter: u64) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.str("arca/v1/rollback");
+    w.str(user);
+    w.u64(counter);
     w.buf
 }
 
@@ -227,6 +237,10 @@ pub struct Store {
     /// The sealed master key and class keys as in the header file.
     hdr_master: Vec<u8>,
     hdr_class: Vec<(Class, Vec<u8>)>,
+    /// Monotonic TPM NV rollback counter recorded in the header (`tpm-boot.md` §4.4).
+    rollback_counter: u64,
+    /// AEAD-authenticated `rollback_counter` sealed under the `AfterFirstUnlock` key.
+    hdr_rollback: Vec<u8>,
     master: Option<LockedBuf>,
     afu: Option<LockedBuf>,
     wu: Option<LockedBuf>,
@@ -249,15 +263,24 @@ impl Store {
         let master = LockedBuf::random(KEY_LEN)?;
         let hdr_master = seal(&root.0, &aad_master(user), master.as_ref())?;
         let mut hdr_class = Vec::new();
+        let mut afu_init: Option<LockedBuf> = None;
         for c in Class::ALL {
             let k = LockedBuf::random(KEY_LEN)?;
             hdr_class.push((c, seal(&master, &aad_class(user, c), k.as_ref())?));
+            if c == Class::AfterFirstUnlock {
+                afu_init = Some(k);
+            }
         }
+        let afu_key = afu_init.ok_or(Error::Corrupt("missing AFU class key"))?;
+        let hdr_rollback = seal(&afu_key, &aad_rollback(user, 0), &0u64.to_le_bytes())?;
+        drop(afu_key);
         let mut s = Store {
             dir: dir.into(),
             user: user.into(),
             hdr_master,
             hdr_class,
+            rollback_counter: 0,
+            hdr_rollback,
             master: None,
             afu: None,
             wu: None,
@@ -273,9 +296,14 @@ impl Store {
     pub fn open(dir: &Path, user: &str) -> Result<Store, Error> {
         let bytes = read_capped(&dir.join("header"), 4096)?;
         let mut r = Reader::new(&bytes);
-        if r.raw(8)? != HEADER_MAGIC {
+        let magic = r.raw(8)?;
+        let is_v2 = if magic == HEADER_MAGIC_V2 {
+            true
+        } else if magic == HEADER_MAGIC {
+            false
+        } else {
             return Err(Error::Corrupt("header magic"));
-        }
+        };
         let hdr_user = r.str(caps::USER)?;
         if hdr_user != user {
             return Err(Error::Corrupt("header is for another user"));
@@ -293,12 +321,24 @@ impl Store {
             }
             hdr_class.push((c, r.bytes(NONCE_LEN + KEY_LEN + TAG_LEN)?.to_vec()));
         }
+        let (rollback_counter, hdr_rollback) = if is_v2 {
+            let c = r.u64()?;
+            let sealed = r.bytes(ROLLBACK_SEALED_LEN)?.to_vec();
+            if sealed.len() != ROLLBACK_SEALED_LEN {
+                return Err(Error::Corrupt("rollback tag length"));
+            }
+            (c, sealed)
+        } else {
+            (0, Vec::new())
+        };
         r.end()?;
         Ok(Store {
             dir: dir.into(),
             user: user.into(),
             hdr_master,
             hdr_class,
+            rollback_counter,
+            hdr_rollback,
             master: None,
             afu: None,
             wu: None,
@@ -309,7 +349,11 @@ impl Store {
 
     fn write_header(&self) -> Result<(), Error> {
         let mut w = Writer::new();
-        w.raw(HEADER_MAGIC);
+        if self.hdr_rollback.is_empty() {
+            w.raw(HEADER_MAGIC);
+        } else {
+            w.raw(HEADER_MAGIC_V2);
+        }
         w.str(&self.user);
         w.bytes(&self.hdr_master);
         w.u8(self.hdr_class.len() as u8);
@@ -317,7 +361,45 @@ impl Store {
             w.u8(*c as u8);
             w.bytes(s);
         }
+        if !self.hdr_rollback.is_empty() {
+            w.u64(self.rollback_counter);
+            w.bytes(&self.hdr_rollback);
+        }
         write_atomic(&self.dir.join("header"), &w.buf)
+    }
+
+    /// Monotonic rollback counter recorded in this store's header.
+    pub fn rollback_counter(&self) -> u64 {
+        self.rollback_counter
+    }
+
+    /// Reject the store if its recorded rollback counter is strictly below `min_counter`.
+    pub fn check_rollback(&self, min_counter: u64) -> Result<(), Error> {
+        if self.rollback_counter < min_counter {
+            return Err(Error::Rollback);
+        }
+        Ok(())
+    }
+
+    /// Authenticate and persist an updated monotonic rollback counter in the header.
+    ///
+    /// Requires the store to be `Locked` or `Unlocked` (`AfterFirstUnlock` key resident),
+    /// and refuses to decrease `rollback_counter`.
+    pub fn set_rollback_counter(&mut self, counter: u64) -> Result<(), Error> {
+        let afu = self.afu.as_ref().ok_or(Error::Locked)?;
+        if counter < self.rollback_counter {
+            return Err(Error::Rollback);
+        }
+        let sealed = seal(afu, &aad_rollback(&self.user, counter), &counter.to_le_bytes())?;
+        let prev_counter = self.rollback_counter;
+        let prev_hdr = std::mem::replace(&mut self.hdr_rollback, sealed);
+        self.rollback_counter = counter;
+        if let Err(e) = self.write_header() {
+            self.rollback_counter = prev_counter;
+            self.hdr_rollback = prev_hdr;
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn sealed_class(&self, c: Class) -> &[u8] {
@@ -333,6 +415,12 @@ impl Store {
         })?;
         let afu = open(&master, &aad_class(&self.user, Class::AfterFirstUnlock), self.sealed_class(Class::AfterFirstUnlock))?;
         let wu = open(&master, &aad_class(&self.user, Class::WhileUnlocked), self.sealed_class(Class::WhileUnlocked))?;
+        if !self.hdr_rollback.is_empty() {
+            let rb = open(&afu, &aad_rollback(&self.user, self.rollback_counter), &self.hdr_rollback)?;
+            if rb.as_ref() != self.rollback_counter.to_le_bytes() {
+                return Err(Error::Unsealed);
+            }
+        }
         self.master = Some(master);
         self.afu = Some(afu);
         self.wu = Some(wu);

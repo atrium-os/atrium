@@ -18,6 +18,10 @@
 //!   unusable (`NEEDS_VERIFICATION`).
 //! - `ARCA_TESSERA_KEYRING` (default `/dev/tesserakeys`, FreeBSD only): the
 //!   kernel keyring Tessera volume keys are loaded into.
+//! - `ARCA_TPM_PATH` (default `/dev/tpm0`, FreeBSD only): TPM 2.0 device node.
+//! - `ARCA_TPM_SWTPM`: `swtpm` endpoint (`unix:/path` or `tcp:host:port`,
+//!   or `none`), overriding `ARCA_TPM_PATH`.
+//! - `ARCA_BOOT_POLICY`: optional signed boot PCR policy file (`ATRMBPL1`).
 //! - `ARCA_ALLOW_UNSIGNED=1`: development only; serves apps launched without
 //!   a verified publisher. Logged loudly.
 //!
@@ -77,6 +81,20 @@ fn main() -> ExitCode {
                 == Ok(arcad::server::integration::SYNTHETIC_USER)
             {
                 s.legacy_smime_registry = Some(resolver.registry.clone());
+            }
+            // TPM 2.0 configuration (`tpm-boot.md` §4, §8 P2): owns `/dev/tpm0`
+            // (or `ARCA_TPM_SWTPM`), seals the machine store key, and enforces
+            // the NV monotonic rollback counter. Falls back to Tier N only when
+            // no TPM is present and no TPM-enrolled store exists.
+            s.set_tpm_config(arcad::tpm::TpmConfig::from_env());
+            if let Ok(bp_path) = std::env::var("ARCA_BOOT_POLICY") {
+                let trimmed = bp_path.trim();
+                if !trimmed.is_empty() {
+                    match arcad::tpm::BootPolicyConfig::load_file(std::path::Path::new(trimmed)) {
+                        Ok(bp) => s.set_boot_policy(bp),
+                        Err(e) => eprintln!("arcad: ARCA_BOOT_POLICY ({trimmed}): {e:?}"),
+                    }
+                }
             }
             // The machine store (§6.4) serves system services at the login
             // screen; a failure here leaves users' stores working.
