@@ -77,6 +77,8 @@ pub enum TextOp {
     SetBookmark { name: std::sync::Arc<str>, bookmark: Option<crate::model::Bookmark> },
     /// Sets bibliography source `id` (None: removes it).
     SetSource { id: crate::model::SourceId, source: Option<crate::model::BibSource> },
+    /// Sets document properties, Mark as Final, and Restrict Editing lock.
+    SetProperties { props: crate::docprops::DocProps },
     /// Nothing (what an op that didn't fit becomes).
     Nop,
 }
@@ -176,7 +178,7 @@ impl TextOp {
             // Ids move; nothing looks different.
             TextOp::PlaceStyle { .. } => return None,
             // Comments and bookmarks change no layout; the editor redraws on every action.
-            TextOp::SetComment { .. } | TextOp::SetRevision { .. } | TextOp::SetTracking { .. } | TextOp::SetBookmark { .. } => return None,
+            TextOp::SetComment { .. } | TextOp::SetRevision { .. } | TextOp::SetTracking { .. } | TextOp::SetBookmark { .. } | TextOp::SetProperties { .. } => return None,
             // A tombstone takes no room; its text is drawn only in review.
             TextOp::SetDeletion { .. } | TextOp::SetConflict { .. } => return None,
         })
@@ -333,7 +335,8 @@ impl TextOp {
                 TextOp::Split { block, at, id, style, props }
             }
             TextOp::SetPara { block, style, props } => {
-                if d.para(block as usize).is_none() || style as usize >= d.styles.styles.len() {
+                let fmt_bad = props.fmt.as_ref().is_some_and(|f| f.style as usize >= d.styles.styles.len() || f.props.fmt.is_some() || f.rev as usize >= crate::model::MAX_REVISIONS);
+                if d.para(block as usize).is_none() || style as usize >= d.styles.styles.len() || fmt_bad {
                     return TextOp::Nop;
                 }
                 let mut old = None;
@@ -616,6 +619,10 @@ impl TextOp {
                 d.header = header;
                 d.footer = footer;
                 old
+            }
+            TextOp::SetProperties { props } => {
+                let old = std::mem::replace(&mut d.props, props.bounded());
+                TextOp::SetProperties { props: old }
             }
         }
     }

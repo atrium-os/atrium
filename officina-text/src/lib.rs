@@ -13,12 +13,16 @@
 //! Lengths are in layout units ([`LU`] per point, integers), so layout is exact
 //! and the same on every machine.
 
+pub mod accessibility;
 pub mod bidi;
 pub mod compare;
+pub mod docprops;
 pub mod fields;
 pub mod find;
+pub mod inspector;
 pub mod layout;
 pub mod lists;
+pub mod mail_merge;
 pub mod math;
 pub mod merge;
 pub mod model;

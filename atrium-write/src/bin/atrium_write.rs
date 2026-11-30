@@ -22,8 +22,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use atrium_write::app::{Cmd, Ui, Write, PICKER_SLOT};
+use atrium_write::autocorrect::typed_delimiter;
 use atrium_write::doc::{self, Doc};
-use atrium_write::files::{encode, format_of, load, load_with, stem_of, Format};
+use atrium_write::files::{encode, format_of, load, load_merge_source, load_with, stem_of, Format};
+use atrium_write::tools_bar::ToolCmd;
 use officina_convert::launch::ConvertError;
 use limen::picker::{Filter, Kind, ToChild, ToParent};
 use limen::proto::ParentEvent;
@@ -49,6 +51,10 @@ enum Asking {
     Open,
     Compare,
     Merge,
+    MergeBase,
+    MergeTheirs,
+    MergeSource,
+    MailMergePdfDir,
     SaveAs,
     Picture,
     Watermark,
@@ -155,8 +161,10 @@ impl Run {
     /// closes cleanly if saved; with unsaved changes its autosave folder stays, and
     /// it comes back at the next start.
     fn show(&mut self, mut d: Doc, mut target: Option<Target>) {
-        // Write reads Word 97–2003 files but doesn't write them: Save asks where to keep a copy.
-        if matches!(target, Some(Target::Picked { format: Format::Doc, .. } | Target::Path { format: Format::Doc, .. })) {
+        // New from template (.dotx) never overwrites the template; Save asks where to put a copy.
+        if d.from_template {
+            target = None;
+        } else if matches!(target, Some(Target::Picked { format: Format::Doc, .. } | Target::Path { format: Format::Doc, .. })) {
             d.status = format!("{} Write reads Word 97–2003 files but doesn't write them: Save asks where to keep a copy.", d.status);
             target = None;
         }
@@ -244,10 +252,36 @@ impl Run {
             self.set_status("A PDF export is already running.");
             return;
         }
-        let (doc, stem, title) = {
+        let (bookmarks, tagged, pdfa_2b, range_text) = self.write.pdf_export_options();
+        let (doc, stem, title, known_pages) = {
             let d = self.write.doc.borrow();
             let e = d.ed.borrow();
-            (e.doc.clone(), stem_of(&d.name).to_string(), stem_of(&d.name).to_string())
+            let n = if e.pages.done() { e.pages.pages().len().max(1) } else { 10_000 };
+            (e.doc.clone(), stem_of(&d.name).to_string(), stem_of(&d.name).to_string(), n)
+        };
+        let page_range = if range_text.trim().is_empty() {
+            None
+        } else {
+            match officina_pdf::parse_page_range(&range_text, known_pages) {
+                Ok(r) => Some(r),
+                Err(why) => {
+                    self.set_status(format!("Invalid page range: {why}"));
+                    return;
+                }
+            }
+        };
+        let opts = officina_pdf::ExportOptions {
+            info: officina_pdf::Info {
+                title: if doc.props.title.is_empty() { title } else { doc.props.title.clone() },
+            },
+            author: doc.props.author.clone(),
+            subject: doc.props.subject.clone(),
+            keywords: doc.props.keywords.clone(),
+            lang: "en-US".to_string(),
+            bookmarks,
+            tagged,
+            pdfa_2b,
+            page_range,
         };
         let word = std::sync::Arc::new(std::sync::Mutex::new((format!("Exporting “{stem}.pdf”…"), false)));
         self.export = Some(word.clone());
@@ -258,7 +292,7 @@ impl Run {
                 let path = place_new(&dir, &stem, "pdf", |f| {
                     let w = io::BufWriter::new(f);
                     let mut tick = Instant::now();
-                    let (w, s) = officina_pdf::export(&doc, &fonts, &fonts, &officina_pdf::Info { title }, w, &mut |done, total| {
+                    let (w, s) = officina_pdf::export_with(&doc, &fonts, &fonts, &opts, w, &mut |done, total| {
                         if tick.elapsed() >= Duration::from_millis(250) {
                             tick = Instant::now();
                             word.lock().unwrap().0 = format!("Exporting PDF: page {done} of {total}…");
@@ -273,6 +307,57 @@ impl Run {
             *word.lock().unwrap() = match r {
                 Ok((path, s)) => (format!("Exported “{}” ({} pages).", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), s.pages), true),
                 Err(e) => (format!("Couldn't export the PDF: {e}."), true),
+            };
+        });
+        if let Err(e) = spawned {
+            self.export = None;
+            self.set_status(format!("Couldn't start the export: {e}."));
+        }
+    }
+
+    fn export_mail_merge_pdfs(&mut self, dir: &Path) {
+        if self.export.is_some() {
+            self.set_status("A PDF export is already running.");
+            return;
+        }
+        let Some(source) = self.write.tool_inputs.merge_source.borrow().clone() else {
+            self.set_status("Load a mail merge source first.");
+            return;
+        };
+        let (doc, stem) = {
+            let d = self.write.doc.borrow();
+            let cloned = d.ed.borrow().doc.clone();
+            let s = stem_of(&d.name).to_string();
+            (cloned, s)
+        };
+        let word = std::sync::Arc::new(std::sync::Mutex::new((format!("Exporting {} merged PDFs…", source.record_count()), false)));
+        self.export = Some(word.clone());
+        let dir = dir.to_path_buf();
+        let spawned = std::thread::Builder::new().name("mail-merge-pdfs".into()).spawn(move || {
+            let r = officina_text::layout::PinnedFonts::new().map_err(|e| io::Error::other(e)).and_then(|fonts| {
+                let total = source.record_count();
+                for i in 0..total {
+                    if let Some(map) = source.record_map(i) {
+                        let rec_doc = officina_text::mail_merge::apply_record(&doc, &map);
+                        let rec_stem = format!("{stem}-{}", i + 1);
+                        let opts = officina_pdf::ExportOptions {
+                            info: officina_pdf::Info { title: rec_stem.clone() },
+                            ..officina_pdf::ExportOptions::default()
+                        };
+                        place_new(&dir, &rec_stem, "pdf", |f| {
+                            let w = io::BufWriter::new(f);
+                            let (w, _) = officina_pdf::export_with(&rec_doc, &fonts, &fonts, &opts, w, &mut |_, _| {})?;
+                            w.into_inner().map_err(|e| e.into_error())?;
+                            Ok(())
+                        })?;
+                        word.lock().unwrap().0 = format!("Exported merged PDF {} of {total}…", i + 1);
+                    }
+                }
+                Ok(total)
+            });
+            *word.lock().unwrap() = match r {
+                Ok(total) => (format!("Exported {total} merged PDF(s)."), true),
+                Err(e) => (format!("Couldn't export merged PDFs: {e}."), true),
             };
         });
         if let Err(e) = spawned {
@@ -469,6 +554,7 @@ fn main() {
         (win.width, win.height),
     );
     write.keep_words(root.join("words"));
+    write.keep_autocorrect(root.join("autocorrect"));
     let mut run = Run { write, target: None, locked: None, root: root.clone(), export: None };
     run.show(doc, target);
     if let Some((dir, name)) = locked {
@@ -533,6 +619,7 @@ fn main() {
     let mut asking: Option<Asking> = None;
     let mut embed = None;
     let mut want_picker: Option<Asking> = None;
+    let mut merge_base: Option<(String, Doc)> = None;
     // Printing: the PDF being made, then the print sheet (or its Save).
     let mut print_pdf: Option<(std::sync::mpsc::Receiver<Result<Vec<u8>, String>>, String, Paper)> = None;
     let mut printing: Option<Printing> = None;
@@ -543,14 +630,68 @@ fn main() {
     let mut discard = false;
     'main: loop {
         let busy = asking.is_some() || printing.is_some() || print_pdf.is_some();
-        // Ctrl+P prints, as the toolbar's Print… does.
+        let mut typed_delim: Option<char> = None;
         let stepped = win.step_with(&mut app, Some(Duration::from_millis(if busy { 20 } else { 250 })), |ev| match ev {
-            fresco_client::Event::Key { hid_usage: 0x13, pressed: true, modifiers, repeat: false, .. } if modifiers & 0b0001_0001 != 0 => {
-                want_print = true;
-                true
+            fresco_client::Event::Key { hid_usage, pressed: true, modifiers, repeat, .. } => {
+                let ctrl = modifiers & 0b0001_0001 != 0;
+                let shift = modifiers & 0b0010_0010 != 0;
+                let alt = modifiers & 0b0100_0100 != 0;
+                if !repeat && ctrl && !alt && !shift && *hid_usage == 0x13 {
+                    want_print = true;
+                    return true;
+                }
+                if !repeat && ctrl && !alt && !shift && *hid_usage == 0x0A {
+                    run.write.cmds.lock().unwrap().push(Cmd::Tool(ToolCmd::GoToOpen));
+                    return true;
+                }
+                if !repeat && ctrl && shift && !alt && *hid_usage == 0x08 {
+                    run.write.cmds.lock().unwrap().push(Cmd::TrackToggle);
+                    return true;
+                }
+                if !repeat && ctrl && alt && *hid_usage == 0x11 {
+                    run.write.cmds.lock().unwrap().push(Cmd::ReviewNext);
+                    return true;
+                }
+                if !repeat && ctrl && alt && *hid_usage == 0x13 {
+                    run.write.cmds.lock().unwrap().push(Cmd::ReviewPrevious);
+                    return true;
+                }
+                if !repeat && ctrl && alt && *hid_usage == 0x04 {
+                    run.write.cmds.lock().unwrap().push(Cmd::ReviewAccept);
+                    return true;
+                }
+                if !repeat && ctrl && alt && *hid_usage == 0x15 {
+                    run.write.cmds.lock().unwrap().push(Cmd::ReviewReject);
+                    return true;
+                }
+                if ctrl && !alt && *hid_usage == 0x2E {
+                    run.write.cmds.lock().unwrap().push(Cmd::Tool(ToolCmd::ZoomIn));
+                    return true;
+                }
+                if ctrl && !alt && *hid_usage == 0x2D {
+                    run.write.cmds.lock().unwrap().push(Cmd::Tool(ToolCmd::ZoomOut));
+                    return true;
+                }
+                if !repeat && ctrl && !alt && *hid_usage == 0x27 {
+                    run.write.cmds.lock().unwrap().push(Cmd::Tool(ToolCmd::ZoomReset));
+                    return true;
+                }
+                if !run.write.allow_edit_key(*hid_usage, *modifiers) {
+                    run.set_status("Document is read-only.");
+                    return true;
+                }
+                if !run.write.has_any_text_bar_open() {
+                    if let Some(ch) = typed_delimiter(*hid_usage, *modifiers) {
+                        typed_delim = Some(ch);
+                    }
+                }
+                false
             }
             _ => false,
         });
+        if let Some(ch) = typed_delim {
+            run.write.after_text_delim(ch);
+        }
         match stepped {
             // Unsaved changes: ask first. Asked to close again while asking (or
             // while picking), the changes stay in the autosave folder.
@@ -572,6 +713,9 @@ fn main() {
                 Cmd::PasswordClose => run.password_cancelled(),
                 Cmd::CompareWith => want_picker = Some(Asking::Compare),
                 Cmd::MergeWith => want_picker = Some(Asking::Merge),
+                Cmd::MergeWithBase => want_picker = Some(Asking::MergeBase),
+                Cmd::Tool(ToolCmd::MailMergeLoad) => want_picker = Some(Asking::MergeSource),
+                Cmd::Tool(ToolCmd::MailMergeFinishPdfs) => want_picker = Some(Asking::MailMergePdfDir),
                 Cmd::InsertPicture => want_picker = Some(Asking::Picture),
                 Cmd::WatermarkPicture => want_picker = Some(Asking::Watermark),
                 Cmd::SaveAs => want_picker = Some(Asking::SaveAs),
@@ -634,10 +778,16 @@ fn main() {
             match (&embeds, win.embed_token()) {
                 (Some(e), Some(token)) => {
                     let name = run.write.doc.borrow().name.clone();
+                    let doc_exts = ["owrite", "docx", "dotx", "odt", "rtf", "txt", "md", "text"].map(String::from).to_vec();
+                    let merge_exts = ["csv", "tsv", "txt", "xlsx", "xlsm", "osheet", "ods", "xls"].map(String::from).to_vec();
                     let filter = match what {
-                        Asking::Open => Filter { kind: Kind::File, extensions: ["owrite", "docx", "odt", "txt", "md", "text"].map(String::from).to_vec(), multiple: false, write: true, title: "Open a document".into(), name: String::new(), origin: String::new() },
-                        Asking::Compare => Filter { kind: Kind::File, extensions: ["owrite", "docx", "odt", "txt", "md", "text"].map(String::from).to_vec(), multiple: false, write: false, title: format!("Compare “{}” with an earlier version", stem_of(&name)), name: String::new(), origin: String::new() },
-                        Asking::Merge => Filter { kind: Kind::File, extensions: ["owrite", "docx", "odt", "txt", "md", "text"].map(String::from).to_vec(), multiple: false, write: false, title: format!("Merge a reviewed copy into “{}”", stem_of(&name)), name: String::new(), origin: String::new() },
+                        Asking::Open => Filter { kind: Kind::File, extensions: doc_exts, multiple: false, write: true, title: "Open a document".into(), name: String::new(), origin: String::new() },
+                        Asking::Compare => Filter { kind: Kind::File, extensions: doc_exts, multiple: false, write: false, title: format!("Compare “{}” with an earlier version", stem_of(&name)), name: String::new(), origin: String::new() },
+                        Asking::Merge => Filter { kind: Kind::File, extensions: doc_exts, multiple: false, write: false, title: format!("Merge a reviewed copy into “{}”", stem_of(&name)), name: String::new(), origin: String::new() },
+                        Asking::MergeBase => Filter { kind: Kind::File, extensions: doc_exts, multiple: false, write: false, title: format!("Three-Way Merge: choose the base document for “{}”", stem_of(&name)), name: String::new(), origin: String::new() },
+                        Asking::MergeTheirs => Filter { kind: Kind::File, extensions: doc_exts, multiple: false, write: false, title: "Three-Way Merge: choose the other reviewed copy".into(), name: String::new(), origin: String::new() },
+                        Asking::MergeSource => Filter { kind: Kind::File, extensions: merge_exts, multiple: false, write: false, title: "Select mail merge data source (CSV or workbook)".into(), name: String::new(), origin: String::new() },
+                        Asking::MailMergePdfDir => Filter { kind: Kind::Folder, extensions: Vec::new(), multiple: false, write: true, title: format!("Choose folder for “{}” merged PDFs", stem_of(&name)), name: String::new(), origin: String::new() },
                         Asking::Picture => Filter { kind: Kind::File, extensions: ["png", "jpg", "jpeg", "gif", "webp"].map(String::from).to_vec(), multiple: false, write: false, title: "Insert a picture".into(), name: String::new(), origin: String::new() },
                         Asking::Watermark => Filter { kind: Kind::File, extensions: ["png", "jpg", "jpeg", "gif", "webp"].map(String::from).to_vec(), multiple: false, write: false, title: "Choose a picture for behind the text".into(), name: String::new(), origin: String::new() },
                         Asking::SaveAs => Filter { kind: Kind::Folder, extensions: Vec::new(), multiple: false, write: true, title: format!("Choose where to save “{}”", stem_of(&name)), name: String::new(), origin: String::new() },
@@ -687,6 +837,29 @@ fn main() {
                                 Err(e) => run.set_status(e),
                             }
                         }
+                        (Some(ToParent::File { name, .. }), Some(fd)) if asking == Some(Asking::MergeBase) => {
+                            match read_all(&mut File::from(fd)).map_err(|e| format!("Couldn't read “{name}”: {e}")).and_then(|data| load(&name, &data)) {
+                                Ok(base) => {
+                                    merge_base = Some((name, base));
+                                    want_picker = Some(Asking::MergeTheirs);
+                                }
+                                Err(e) => run.set_status(e),
+                            }
+                        }
+                        (Some(ToParent::File { name, .. }), Some(fd)) if asking == Some(Asking::MergeTheirs) => {
+                            if let Some((base_name, base)) = merge_base.take() {
+                                match read_all(&mut File::from(fd)).map_err(|e| format!("Couldn't read “{name}”: {e}")).and_then(|data| load(&name, &data)) {
+                                    Ok(theirs) => run.write.merge_three_way(&base, &theirs, &base_name, &name),
+                                    Err(e) => run.set_status(e),
+                                }
+                            }
+                        }
+                        (Some(ToParent::File { name, .. }), Some(fd)) if asking == Some(Asking::MergeSource) => {
+                            match read_all(&mut File::from(fd)).map_err(|e| format!("Couldn't read “{name}”: {e}")).and_then(|data| load_merge_source(&name, &data)) {
+                                Ok(src) => run.write.load_merge_source(src, &name),
+                                Err(e) => run.set_status(e),
+                            }
+                        }
                         (Some(ToParent::File { name, .. }), Some(fd)) if asking == Some(Asking::Compare) => {
                             match read_all(&mut File::from(fd)).map_err(|e| format!("Couldn't read “{name}”: {e}")).and_then(|data| load(&name, &data)) {
                                 Ok(older) => run.write.compare_with(&older, &name),
@@ -709,11 +882,13 @@ fn main() {
                     }
                 }
                 Ok(Some(ParentEvent::Message { bytes, .. })) => match ToParent::decode(&bytes) {
-                    Some(ToParent::Folder { at, read_only, name }) if matches!(asking, Some(Asking::SaveAs | Asking::ExportPdf)) => {
+                    Some(ToParent::Folder { at, read_only, name }) if matches!(asking, Some(Asking::SaveAs | Asking::ExportPdf | Asking::MailMergePdfDir)) => {
                         if read_only {
                             run.set_status(format!("“{name}” is read-only; choose another folder."));
                         } else if asking == Some(Asking::ExportPdf) {
                             run.export_pdf(Path::new(&at));
+                        } else if asking == Some(Asking::MailMergePdfDir) {
+                            run.export_mail_merge_pdfs(Path::new(&at));
                         } else {
                             run.save_into(Path::new(&at));
                         }

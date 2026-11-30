@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io;
 
+use officina_text::docprops::RestrictionMode;
 use officina_text::model::{BibStyle, CaptionKind, NoteNumFormat, NoteOptions, NoteRestart, NoteSeparator, NoteSettings, CellPad, RegionLook, TableBorders, TableStyle, VAlign, HAlign as TableAlign, LOOK_HEADER, LOOK_TOTAL, LOOK_FIRST_COLUMN, LOOK_LAST_COLUMN, LOOK_BANDED_ROWS, LOOK_BANDED_COLUMNS, Border, BorderStyle, ListDef, ListLevel, NumFormat, LineRestart, Caps, EFFECT_OUTLINE, EFFECT_SHADOW, EFFECT_EMBOSS, EFFECT_ENGRAVE, ArrowEnd, Dash, Geom, PathCmd, ShapeData, TextAnchor, Float, HAlign, Rel, Wrap, Section, SectionStart, Field, Leader, TabAlign, RevId, Align, AttrId, CharAttrs, CommentId, HeaderFooter, LineSpacing, ListKind, NoteId, NoteKind, Para, ParaProps, StyleKind, TextDoc, VertAlign, HEADER_FROM_EDGE, OBJECT_CHAR};
 
 use crate::xml::esc;
@@ -492,6 +493,13 @@ impl Out {
                         };
                         field_runs(&mut body, &props, &instr, &doc.field_text(f));
                     }
+                    OBJECT_CHAR if attrs.merge_field.is_some() => {
+                        flush(&mut text, &mut body);
+                        if let Some(mf) = &attrs.merge_field {
+                            let instr = format!(r#"MERGEFIELD "{}""#, mf.replace('"', ""));
+                            field_runs(&mut body, &props, &instr, &doc.merge_field_text(mf));
+                        }
+                    }
                     OBJECT_CHAR if attrs.equation.is_some() => {
                         flush(&mut text, &mut body);
                         if let Some(eq) = &attrs.equation {
@@ -534,7 +542,8 @@ impl Out {
                                     g += "</wpg:wgp>";
                                     ("wordprocessingGroup", g)
                                 };
-                                let _ = write!(body, r#"<w:r>{props}<w:drawing>{open}<wp:extent cx="{cx}" cy="{cy}"/>{}<wp:docPr id="{n}" name="Shape {n}"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/{uri}">{inner}</a:graphicData></a:graphic>{close}</w:drawing></w:r>"#, o.float.map_or(String::new(), |f| anchor_wrap(&f)));
+                                let descr = attrs.alt.as_deref().map(|a| format!(r#" descr="{}""#, esc(a))).unwrap_or_default();
+                                let _ = write!(body, r#"<w:r>{props}<w:drawing>{open}<wp:extent cx="{cx}" cy="{cy}"/>{}<wp:docPr id="{n}" name="Shape {n}"{descr}/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/{uri}">{inner}</a:graphicData></a:graphic>{close}</w:drawing></w:r>"#, o.float.map_or(String::new(), |f| anchor_wrap(&f)));
                             }
                         } else if let Some(o) = attrs.object {
                             if let Some(rid) = self.image(doc, o.image) {
@@ -545,8 +554,9 @@ impl Out {
                                     None => (r#"<wp:inline distT="0" distB="0" distL="0" distR="0">"#.to_string(), "</wp:inline>"),
                                     Some(f) => (anchor_open(&f, n), "</wp:anchor>"),
                                 };
-                                let _ = write!(body, r#"<w:r>{props}<w:drawing>{open}<wp:extent cx="{cx}" cy="{cy}"/>{}<wp:docPr id="{n}" name="Picture {n}"/><a:graphic>"#, o.float.map_or(String::new(), |f| anchor_wrap(&f)));
-                                let _ = write!(body, r#"<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="{n}" name="Picture {n}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="{rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic>{close}</w:drawing></w:r>"#);
+                                let descr = attrs.alt.as_deref().map(|a| format!(r#" descr="{}""#, esc(a))).unwrap_or_default();
+                                let _ = write!(body, r#"<w:r>{props}<w:drawing>{open}<wp:extent cx="{cx}" cy="{cy}"/>{}<wp:docPr id="{n}" name="Picture {n}"{descr}/><a:graphic>"#, o.float.map_or(String::new(), |f| anchor_wrap(&f)));
+                                let _ = write!(body, r#"<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="{n}" name="Picture {n}"{descr}/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="{rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic>{close}</w:drawing></w:r>"#);
                             }
                         }
                     }
@@ -638,12 +648,16 @@ impl Out {
         if current.is_some() && index(b + 1) != current {
             tail += r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#;
         }
-        self.para_of(doc, p, out, &lead, &tail);
+        self.para_of_next(doc, p, out, &lead, &tail, self.cur.and_then(|b| doc.para(b + 1).filter(|_| doc.same_cell(b, b + 1))));
         self.cur = None;
     }
 
     /// Paragraph `p`; `lead` goes before its runs (a note's number).
     fn para_of(&mut self, doc: &TextDoc, p: &Para, out: &mut String, lead: &str, tail: &str) {
+        self.para_of_next(doc, p, out, lead, tail, None);
+    }
+
+    fn para_of_next(&mut self, doc: &TextDoc, p: &Para, out: &mut String, lead: &str, tail: &str, next_para: Option<&Para>) {
         // A dropped capital: Word's frame paragraph holding the letter, then
         // the paragraph without it.
         if let (Some(Some(dc)), Some(c)) = (p.props.drop_cap, p.text.chars().next().filter(|c| c.is_alphanumeric())) {
@@ -700,14 +714,12 @@ impl Out {
         // The paragraph mark: inserted or deleted with the break after it, and
         // the formatting of an empty paragraph's run.
         let mut mark = String::new();
-        if let Some(b) = self.cur {
-            if let Some(next) = doc.para(b + 1).filter(|_| doc.same_cell(b, b + 1)) {
-                if let Some(r) = next.props.rev {
-                    let _ = write!(mark, "<w:ins{}/>", self.change_attrs(doc, r));
-                }
-                if let Some(&r) = self.del_breaks.get(&next.id) {
-                    let _ = write!(mark, "<w:del{}/>", self.change_attrs(doc, r));
-                }
+        if let Some(next) = next_para {
+            if let Some(r) = next.props.rev {
+                let _ = write!(mark, "<w:ins{}/>", self.change_attrs(doc, r));
+            }
+            if let Some(&r) = self.del_breaks.get(&next.id) {
+                let _ = write!(mark, "<w:del{}/>", self.change_attrs(doc, r));
             }
         }
         if p.text.is_empty() {
@@ -716,6 +728,16 @@ impl Out {
         }
         if !mark.is_empty() {
             let _ = write!(pp, "<w:rPr>{mark}</w:rPr>");
+        }
+        if let Some(pf) = &p.props.fmt {
+            let mut old_pp = String::new();
+            if pf.style != 0 {
+                if let Some(id) = self.styles.get(pf.style as usize) {
+                    let _ = write!(old_pp, r#"<w:pStyle w:val="{}"/>"#, esc(id));
+                }
+            }
+            old_pp += &ppr_body(&pf.props);
+            let _ = write!(pp, "<w:pPrChange{}><w:pPr>{old_pp}</w:pPr></w:pPrChange>", self.change_attrs(doc, pf.rev));
         }
         if let Some(i) = self.cur.and_then(|b| self.sect_end.get(&b)) {
             let _ = write!(pp, "\u{1}{i}\u{1}");
@@ -1328,9 +1350,18 @@ fn numbering_part(lists: &HashMap<(u32, ListKind), (u32, u32)>, restarts: &[(u32
 
 /// The document as a `.docx`.
 pub fn write<W: io::Write>(doc: &TextDoc, out: W) -> io::Result<W> {
+    write_with(doc, out, false)
+}
+
+/// Writes `doc` as a Word template (`.dotx`).
+pub fn write_template<W: io::Write>(doc: &TextDoc, out: W) -> io::Result<W> {
+    write_with(doc, out, true)
+}
+
+fn write_with<W: io::Write>(doc: &TextDoc, out: W, is_template: bool) -> io::Result<W> {
     // Unsettled merge conflicts: Word has none, this copy's version goes.
     if !doc.conflicts.is_empty() {
-        return write(&doc.without_conflicts(), out);
+        return write_with(&doc.without_conflicts(), out, is_template);
     }
     // Tracked deletions are written inline: put their text back, marked.
     let ex = (!doc.deletions.is_empty()).then(|| doc.expanded());
@@ -1434,7 +1465,7 @@ pub fn write<W: io::Write>(doc: &TextDoc, out: W) -> io::Result<W> {
             continue;
         }
         ours.sort_unstable();
-        let mut no = Out { rels: Vec::new(), media: Vec::new(), image_rel: HashMap::new(), link_rel: HashMap::new(), lists: HashMap::new(), restarts: Vec::new(), styles: ids.clone(), pic: 1000 * (note_parts.len() as u32 + 1), notes: HashMap::new(), media_stem: if kind == NoteKind::Foot { "fn_image" } else { "en_image" }, marks: HashMap::new(), cur: None, del_breaks: HashMap::new(), change: 0, targets: HashSet::new(), note_targets: HashSet::new(), bookmark: 0, sect_end: HashMap::new() };
+        let mut no = Out { rels: Vec::new(), media: Vec::new(), image_rel: HashMap::new(), link_rel: HashMap::new(), lists: HashMap::new(), restarts: Vec::new(), styles: ids.clone(), pic: 1000 * (note_parts.len() as u32 + 1), notes: HashMap::new(), media_stem: if kind == NoteKind::Foot { "fn_image" } else { "en_image" }, marks: HashMap::new(), cur: None, del_breaks: o.del_breaks.clone(), change: o.change, targets: HashSet::new(), note_targets: HashSet::new(), bookmark: 0, sect_end: HashMap::new() };
         let sep_body = match doc.settings.notes.get(kind).separator {
             NoteSeparator::Standard => r#"<w:p><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:separator/></w:r></w:p>"#,
             NoteSeparator::FullWidth => r#"<w:p><w:pPr><w:pBdr><w:bottom w:val="single" w:sz="4" w:space="1" w:color="000000"/></w:pBdr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr></w:p>"#,
@@ -1452,8 +1483,9 @@ pub fn write<W: io::Write>(doc: &TextDoc, out: W) -> io::Result<W> {
                 let mut q = p.clone();
                 q.props.list = None;
                 q.props.cell = None;
-                no.para_of(doc, &q, &mut x, &lead, "");
+                no.para_of_next(doc, &q, &mut x, &lead, "", note.paras.get(i + 1));
             }
+            o.change = no.change;
             let _ = write!(x, "</w:{tag}>");
         }
         let _ = write!(x, "</w:{part}>");
@@ -1540,7 +1572,7 @@ pub fn write<W: io::Write>(doc: &TextDoc, out: W) -> io::Result<W> {
                 continue;
             }
             // Its own paragraphs, with their pictures beside the part.
-            let mut ho = Out { rels: Vec::new(), media: Vec::new(), image_rel: HashMap::new(), link_rel: HashMap::new(), lists: HashMap::new(), restarts: Vec::new(), styles: ids.clone(), pic: 10_000 * n, notes: HashMap::new(), media_stem: if k == 0 { "hdr_image" } else { "ftr_image" }, marks: HashMap::new(), cur: None, del_breaks: HashMap::new(), change: 0, targets: HashSet::new(), note_targets: HashSet::new(), bookmark: 0, sect_end: HashMap::new() };
+            let mut ho = Out { rels: Vec::new(), media: Vec::new(), image_rel: HashMap::new(), link_rel: HashMap::new(), lists: HashMap::new(), restarts: Vec::new(), styles: ids.clone(), pic: 10_000 * n, notes: HashMap::new(), media_stem: if k == 0 { "hdr_image" } else { "ftr_image" }, marks: HashMap::new(), cur: None, del_breaks: o.del_breaks.clone(), change: o.change, targets: HashSet::new(), note_targets: HashSet::new(), bookmark: 0, sect_end: HashMap::new() };
             let mut x = format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:{tag} {W_NS} {DRAW_NS} {VML_NS}>"#);
             if mark {
                 watermark_para(doc, &mut ho, &mut x, n);
@@ -1552,13 +1584,14 @@ pub fn write<W: io::Write>(doc: &TextDoc, out: W) -> io::Result<W> {
                     x += &plain[a..b + 6];
                 }
             }
-            for p in &hf.paras {
+            for (pi, p) in hf.paras.iter().enumerate() {
                 let mut q = p.clone();
                 q.props.list = None;
                 q.props.cell = None;
                 q.props.section = None;
-                ho.para_of(doc, &q, &mut x, "", "");
+                ho.para_of_next(doc, &q, &mut x, "", "", hf.paras.get(pi + 1));
             }
+            o.change = ho.change;
             let _ = write!(x, "</w:{tag}>");
             parts.push((format!("word/{name}"), page_fields(&x)));
             let mut r = String::from(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#);
@@ -1627,30 +1660,66 @@ pub fn write<W: io::Write>(doc: &TextDoc, out: W) -> io::Result<W> {
     let sect = sect_pr(&secs[secs.len() - 1].1);
     let document = format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document {W_NS} {DRAW_NS}>{background}<w:body>{body}{sect}</w:body></w:document>"#, background = doc.settings.page_color.map(|c| format!(r#"<w:background w:color="{c:06X}"/>"#)).unwrap_or_default());
 
-    // Settings: tracking on, even pages' own headers, hyphenation, page colour, note settings.
+    // Settings: tracking on, protection, even pages' own headers, hyphenation, page colour, note settings.
     let custom_notes = doc.settings.notes != NoteOptions::default();
-    if doc.tracking || doc.even_pages.is_some() || doc.settings.hyphenate || doc.settings.page_color.is_some() || custom_notes {
+    if doc.tracking || doc.props.protection.is_some() || doc.even_pages.is_some() || doc.settings.hyphenate || doc.settings.page_color.is_some() || custom_notes {
         let even = if doc.even_pages.is_some() { "<w:evenAndOddHeaders/>" } else { "" };
         let track = if doc.tracking { "<w:trackRevisions/>" } else { "" };
         let hyph = if doc.settings.hyphenate { "<w:autoHyphenation/>" } else { "" };
         // Word shows the page colour only with this.
         let bg = if doc.settings.page_color.is_some() { "<w:displayBackgroundShape/>" } else { "" };
+        let prot_xml = if let Some(prot) = &doc.props.protection {
+            let edit = match prot.mode {
+                RestrictionMode::ReadOnly => "readOnly",
+                RestrictionMode::TrackedChangesOnly => "trackedChanges",
+                RestrictionMode::CommentsOnly => "comments",
+            };
+            let v_attrs = if let Some(v) = &prot.verifier {
+                let mut sh = String::with_capacity(32);
+                for b in v.salt {
+                    let _ = write!(sh, "{b:02x}");
+                }
+                let mut hh = String::with_capacity(64);
+                for b in v.hash {
+                    let _ = write!(hh, "{b:02x}");
+                }
+                format!(r#" w:atriumSalt="{sh}" w:atriumHash="{hh}""#)
+            } else {
+                String::new()
+            };
+            format!(r#"<w:documentProtection w:edit="{edit}" w:enforcement="1"{v_attrs}/>"#)
+        } else {
+            String::new()
+        };
         let notes_xml = if custom_notes {
             format!("{}{}", note_pr_xml("footnotePr", doc.settings.notes.footnote), note_pr_xml("endnotePr", doc.settings.notes.endnote))
         } else {
             String::new()
         };
         o.rel("settings", "settings.xml".into(), false);
-        // Schema order: displayBackgroundShape, trackRevisions, autoHyphenation, evenAndOddHeaders, footnotePr, endnotePr.
-        parts.push(("word/settings.xml".into(), format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings {W_NS}>{bg}{track}{hyph}{even}{notes_xml}</w:settings>"#)));
+        // Schema order: displayBackgroundShape, documentProtection, trackRevisions, autoHyphenation, evenAndOddHeaders, footnotePr, endnotePr.
+        parts.push(("word/settings.xml".into(), format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings {W_NS}>{bg}{prot_xml}{track}{hyph}{even}{notes_xml}</w:settings>"#)));
     }
+    let has_props = !doc.props.is_empty();
+    let has_custom = doc.props.marked_final;
     let has_bib_part = !doc.sources.is_empty() || doc.settings.bib_style != BibStyle::default();
     if has_bib_part {
         o.rel("customXml", "../customXml/item1.xml".into(), false);
     }
     let styles_xml = styles_part(doc, &ids, &mut o.lists, o.restarts.len());
     let mut z = ZipWriter::new(out);
-    let mut types = String::from(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Default Extension="jpeg" ContentType="image/jpeg"/><Default Extension="gif" ContentType="image/gif"/><Default Extension="webp" ContentType="image/webp"/><Default Extension="emf" ContentType="image/x-emf"/><Default Extension="wmf" ContentType="image/x-wmf"/><Default Extension="bmp" ContentType="image/bmp"/><Default Extension="svg" ContentType="image/svg+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>"#);
+    let main_ct = if is_template {
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml"
+    } else {
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+    };
+    let mut types = format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Default Extension="jpeg" ContentType="image/jpeg"/><Default Extension="gif" ContentType="image/gif"/><Default Extension="webp" ContentType="image/webp"/><Default Extension="emf" ContentType="image/x-emf"/><Default Extension="wmf" ContentType="image/x-wmf"/><Default Extension="bmp" ContentType="image/bmp"/><Default Extension="svg" ContentType="image/svg+xml"/><Override PartName="/word/document.xml" ContentType="{main_ct}"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>"#);
+    if has_props {
+        types += r#"<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>"#;
+    }
+    if has_custom {
+        types += r#"<Override PartName="/docProps/custom.xml" ContentType="application/vnd.openxmlformats-officedocument.custom-properties+xml"/>"#;
+    }
     if has_bib_part {
         types += r#"<Override PartName="/customXml/itemProps1.xml" ContentType="application/vnd.openxmlformats-officedocument.customXmlProperties+xml"/>"#;
     }
@@ -1675,7 +1744,21 @@ pub fn write<W: io::Write>(doc: &TextDoc, out: W) -> io::Result<W> {
     }
     types += "</Types>";
     z.add("[Content_Types].xml", types.as_bytes())?;
-    z.add("_rels/.rels", format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{REL}/officeDocument" Target="word/document.xml"/></Relationships>"#).as_bytes())?;
+    let mut pkg_rels = format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{REL}/officeDocument" Target="word/document.xml"/>"#);
+    if has_props {
+        pkg_rels += r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>"#;
+    }
+    if has_custom {
+        pkg_rels += r#"<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties" Target="docProps/custom.xml"/>"#;
+    }
+    pkg_rels += "</Relationships>";
+    z.add("_rels/.rels", pkg_rels.as_bytes())?;
+    if has_props {
+        z.add("docProps/core.xml", core_props_xml(&doc.props).as_bytes())?;
+    }
+    if has_custom {
+        z.add("docProps/custom.xml", custom_props_xml().as_bytes())?;
+    }
     z.add("word/document.xml", document.as_bytes())?;
     z.add("word/styles.xml", styles_xml.as_bytes())?;
     let mut rels = format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{REL}/styles" Target="styles.xml"/>"#);
@@ -1801,4 +1884,37 @@ fn note_pr_xml(tag: &str, s: NoteSettings) -> String {
         r#"<w:{tag}><w:numFmt w:val="{fmt}"/><w:numStart w:val="{}"/><w:numRestart w:val="{restart}"/></w:{tag}>"#,
         s.start.max(1)
     )
+}
+
+fn core_props_xml(p: &officina_text::docprops::DocProps) -> String {
+    let mut xml = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+    );
+    if !p.title.is_empty() {
+        let _ = write!(xml, "<dc:title>{}</dc:title>", esc(&p.title));
+    }
+    if !p.subject.is_empty() {
+        let _ = write!(xml, "<dc:subject>{}</dc:subject>", esc(&p.subject));
+    }
+    if !p.author.is_empty() {
+        let _ = write!(xml, "<dc:creator>{}</dc:creator>", esc(&p.author));
+    }
+    if !p.keywords.is_empty() {
+        let _ = write!(xml, "<cp:keywords>{}</cp:keywords>", esc(&p.keywords));
+    }
+    if !p.category.is_empty() {
+        let _ = write!(xml, "<cp:category>{}</cp:category>", esc(&p.category));
+    }
+    if !p.comments.is_empty() {
+        let _ = write!(xml, "<dc:description>{}</dc:description>", esc(&p.comments));
+    }
+    if p.marked_final {
+        xml += "<cp:contentStatus>Final</cp:contentStatus>";
+    }
+    xml += "</cp:coreProperties>";
+    xml
+}
+
+fn custom_props_xml() -> String {
+    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="_MarkAsFinal"><vt:bool>true</vt:bool></property></Properties>"#.to_string()
 }

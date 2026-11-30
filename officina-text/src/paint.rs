@@ -805,6 +805,11 @@ fn line(out: &mut Vec<Item>, doc: &TextDoc, fonts: &dyn Fonts, l: &ParaLayout, l
                                 run.text.push_str(&doc.caption_number(p.id, g.cluster));
                             }
                         }
+                        _ if ch == OBJECT_CHAR && f.merge_field.is_some() => {
+                            if let Some(mf) = &f.merge_field {
+                                run.text.push_str(&doc.merge_field_text(mf));
+                            }
+                        }
                         _ => match f.field {
                             Some(x) if ch == OBJECT_CHAR => run.text.push_str(&doc.field_text(x)),
                             _ => run.text.push_str(t),

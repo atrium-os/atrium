@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io;
 
+use officina_text::docprops::RestrictionMode;
 use officina_text::model::{BibStyle, CaptionKind, Border, BorderStyle, ListDef, ListLevel, NumFormat, LineRestart, AttrId, Caps, EFFECT_OUTLINE, EFFECT_SHADOW, EFFECT_EMBOSS, EFFECT_ENGRAVE, ArrowEnd, Dash, Geom, ShapeData, ShapeLine, TextAnchor, MAX_GROUP_DEPTH, MAX_GROUP_SHAPES, Float, HAlign, Rel, Wrap, Section, SectionStart, BlockId, Field, Leader, TabAlign, RevId, Align, CharAttrs, CommentId, HeaderFooter, LineSpacing, ListKind, NoteKind, NoteNumFormat, NoteOptions, NoteRestart, NoteSeparator, NoteSettings, Para, ParaProps, StyleKind, TextDoc, VertAlign, HEADER_FROM_EDGE, OBJECT_CHAR};
 
 use crate::xml::esc;
@@ -881,7 +882,7 @@ impl Out<'_> {
             }
             let attrs = doc.attrs.get(a).clone();
             let piece = &p.text[s as usize..e as usize];
-            let tracked = self.in_note == 0 && self.cur.is_some();
+            let tracked = (self.in_note == 0 && self.cur.is_some()) || (self.in_note == 1 && !p.text.is_empty());
             let mut fmt_end = false;
             if tracked {
                 if let Some(t) = attrs.deleted.filter(|_| attrs.object.is_none() && attrs.note.is_none()) {
@@ -975,6 +976,11 @@ impl Out<'_> {
                         }
                     }
                 }
+                if let Some(mf) = attrs.merge_field.as_ref().filter(|_| i < piece.len()) {
+                    let _ = write!(inner, r#"<text:database-display text:table-name="Sheet1" text:column-name="{}">"#, esc(mf));
+                    Self::text(&doc.merge_field_text(mf), &mut inner);
+                    inner += "</text:database-display>";
+                }
                 if i < piece.len() && attrs.object.is_none() {
                     // A note: its number and text, in place.
                     if let (Some(id), 0) = (attrs.note, self.in_note) {
@@ -989,12 +995,14 @@ impl Out<'_> {
                                 q.props.cell = None;
                                 self.para_of(&q, &mut inner);
                             }
+                            self.close_ins(&mut inner);
                             self.in_note -= 1;
                             inner += "</text:note-body></text:note>";
                         }
                     }
                 }
                 if i < piece.len() {
+                    let desc = attrs.alt.as_deref().map(|a| format!("<svg:desc>{}</svg:desc>", esc(a))).unwrap_or_default();
                     if let Some(o) = attrs.object.filter(|o| o.shape) {
                         if let Some(sd) = doc.shapes.get(o.image) {
                             self.shape_object(&sd.clone(), &o, &mut inner);
@@ -1024,7 +1032,7 @@ impl Out<'_> {
                                     format!(r#"draw:style-name="{st}" text:anchor-type="char"{x} svg:y="{}""#, pt(f.y as i64))
                                 }
                             };
-                            let _ = write!(inner, r#"<draw:frame draw:name="Picture {}" {place} svg:width="{}" svg:height="{}" draw:z-index="0"><draw:image xlink:href="{}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/></draw:frame>"#, self.frames, pt(o.width as i64), pt(o.height as i64), esc(&href));
+                            let _ = write!(inner, r#"<draw:frame draw:name="Picture {}" {place} svg:width="{}" svg:height="{}" draw:z-index="0"><draw:image xlink:href="{}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/>{desc}</draw:frame>"#, self.frames, pt(o.width as i64), pt(o.height as i64), esc(&href));
                         }
                     }
                 }
@@ -1611,7 +1619,7 @@ pub fn write<W: io::Write>(doc: &TextDoc, out: W) -> io::Result<W> {
             // Its own paragraphs: their automatic styles and pictures go
             // with the master page.
             let prefix = ["MH", "MHL", "MHF", "MF", "MFL", "MFF"][i * 3 + k];
-            let mut ho = Out { sequences: [false; 3], prefix, auto: String::new(), para_styles: HashMap::new(), text_styles: HashMap::new(), list_styles: HashMap::new(), lists_seen: Vec::new(), media: Vec::new(), objects: Vec::new(), next_obj: o.next_obj, image_names: HashMap::new(), marks: HashMap::new(), cur: None, regions: String::new(), nchange: 0, ins_open: None, pending_end: None, targets: std::collections::HashSet::new(), graphic_styles: HashMap::new(), shape_styles: 0, common: String::new(), common_names: std::mem::take(&mut o.common_names), pages: Vec::new(), page_changes: std::collections::HashSet::new(), sides: std::collections::HashSet::new(), in_note: 1, names: o.names.clone(), fonts: o.fonts.clone(), tables: 0, frames: 0, doc };
+            let mut ho = Out { sequences: [false; 3], prefix, auto: String::new(), para_styles: HashMap::new(), text_styles: HashMap::new(), list_styles: HashMap::new(), lists_seen: Vec::new(), media: Vec::new(), objects: Vec::new(), next_obj: o.next_obj, image_names: HashMap::new(), marks: HashMap::new(), cur: None, regions: String::new(), nchange: o.nchange, ins_open: None, pending_end: None, targets: std::collections::HashSet::new(), graphic_styles: HashMap::new(), shape_styles: 0, common: String::new(), common_names: std::mem::take(&mut o.common_names), pages: Vec::new(), page_changes: std::collections::HashSet::new(), sides: std::collections::HashSet::new(), in_note: 1, names: o.names.clone(), fonts: o.fonts.clone(), tables: 0, frames: 0, doc };
             let mut x = String::new();
             for p in &hf.paras {
                 let mut q = p.clone();
@@ -1620,6 +1628,9 @@ pub fn write<W: io::Write>(doc: &TextDoc, out: W) -> io::Result<W> {
                 q.props.section = None;
                 ho.para_of(&q, &mut x);
             }
+            ho.close_ins(&mut x);
+            o.nchange = ho.nchange;
+            o.regions += &ho.regions;
             let x = x.replace("{pages}", "<text:page-count>1</text:page-count>").replace("{page}", r#"<text:page-number text:select-page="current">1</text:page-number>"#);
             let _ = write!(master, "<style:{el}>{x}</style:{el}>");
             mp_styles += &ho.auto;
@@ -1683,7 +1694,11 @@ pub fn write<W: io::Write>(doc: &TextDoc, out: W) -> io::Result<W> {
 
     let mut z = ZipWriter::new(out);
     z.add_stored("mimetype", b"application/vnd.oasis.opendocument.text")?;
+    let has_meta = !doc.props.is_empty();
     let mut manifest = String::from(r#"<?xml version="1.0" encoding="UTF-8"?><manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.3"><manifest:file-entry manifest:full-path="/" manifest:media-type="application/vnd.oasis.opendocument.text"/><manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/><manifest:file-entry manifest:full-path="styles.xml" manifest:media-type="text/xml"/>"#);
+    if has_meta {
+        manifest += r#"<manifest:file-entry manifest:full-path="meta.xml" manifest:media-type="text/xml"/>"#;
+    }
     for (name, _) in &o.media {
         let mt = if name.ends_with(".emf") { "image/x-emf" } else if name.ends_with(".wmf") { "image/x-wmf" } else if name.ends_with(".bmp") { "image/bmp" } else if name.ends_with(".jpg") { "image/jpeg" } else if name.ends_with(".gif") { "image/gif" } else if name.ends_with(".webp") { "image/webp" } else if name.ends_with(".svg") { "image/svg+xml" } else { "image/png" };
         let _ = write!(manifest, r#"<manifest:file-entry manifest:full-path="{name}" manifest:media-type="{mt}"/>"#);
@@ -1697,6 +1712,9 @@ pub fn write<W: io::Write>(doc: &TextDoc, out: W) -> io::Result<W> {
     manifest += "</manifest:manifest>";
     z.add("content.xml", content.as_bytes())?;
     z.add("styles.xml", styles_xml.as_bytes())?;
+    if has_meta {
+        z.add("meta.xml", odf_meta_xml(&doc.props).as_bytes())?;
+    }
     z.add("META-INF/manifest.xml", manifest.as_bytes())?;
     for (name, bytes) in &o.media {
         z.add_stored(name, bytes)?;
@@ -1756,4 +1774,38 @@ fn odf_note_config_xml(kind: NoteKind, s: NoteSettings) -> String {
         r#"<text:notes-configuration text:note-class="{class}" style:num-format="{fmt}" text:start-value="{}" text:start-numbering-at="{at}" officina:separator="{sep}"/>"#,
         s.start.saturating_sub(1)
     )
+}
+
+fn odf_meta_xml(p: &officina_text::docprops::DocProps) -> String {
+    let mut m = String::new();
+    if !p.title.is_empty() {
+        let _ = write!(m, "<dc:title>{}</dc:title>", esc(&p.title));
+    }
+    if !p.subject.is_empty() {
+        let _ = write!(m, "<dc:subject>{}</dc:subject>", esc(&p.subject));
+    }
+    if !p.author.is_empty() {
+        let _ = write!(m, "<dc:creator>{}</dc:creator><meta:initial-creator>{}</meta:initial-creator>", esc(&p.author), esc(&p.author));
+    }
+    if !p.keywords.is_empty() {
+        let _ = write!(m, "<meta:keyword>{}</meta:keyword>", esc(&p.keywords));
+    }
+    if !p.comments.is_empty() {
+        let _ = write!(m, "<dc:description>{}</dc:description>", esc(&p.comments));
+    }
+    if !p.category.is_empty() {
+        let _ = write!(m, r#"<meta:user-defined meta:name="officina:category" meta:value-type="string">{}</meta:user-defined>"#, esc(&p.category));
+    }
+    if p.marked_final {
+        m += r#"<meta:user-defined meta:name="_MarkAsFinal" meta:value-type="boolean">true</meta:user-defined>"#;
+    }
+    if let Some(prot) = &p.protection {
+        let mode = match prot.mode {
+            RestrictionMode::ReadOnly => "readOnly",
+            RestrictionMode::TrackedChangesOnly => "trackedChanges",
+            RestrictionMode::CommentsOnly => "comments",
+        };
+        let _ = write!(m, r#"<meta:user-defined meta:name="officina:protection" meta:value-type="string">{mode}</meta:user-defined>"#);
+    }
+    format!(r#"<?xml version="1.0" encoding="UTF-8"?><office:document-meta {NS}><office:meta>{m}</office:meta></office:document-meta>"#)
 }

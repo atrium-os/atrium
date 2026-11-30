@@ -6,9 +6,11 @@
 //! a file is by its name.
 
 pub mod app;
+pub mod autocorrect;
 pub mod doc;
 pub mod files;
 pub mod page_look;
 pub mod para;
 pub mod refs;
 pub mod table;
+pub mod tools_bar;

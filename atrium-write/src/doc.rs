@@ -351,6 +351,9 @@ pub struct Doc {
     /// The password, while a protected document is open: saves and the
     /// journal are encrypted with it.
     pub protection: Option<Protection>,
+    /// Opened from a template (`.dotx`): Save prompts Save As rather than
+    /// overwriting the template.
+    pub from_template: bool,
 }
 
 impl Doc {
@@ -364,7 +367,7 @@ impl Doc {
         // Tracked edits are made as the comment author, dated from this session.
         e.author = crate::app::comment_author().0.into();
         e.now = crate::app::comment_date().into();
-        Self { ed: Rc::new(RefCell::new(e)), name: name.into(), dirty: false, status: String::new(), autosave: None, protection: None }
+        Self { ed: Rc::new(RefCell::new(e)), name: name.into(), dirty: false, status: String::new(), autosave: None, protection: None, from_template: false }
     }
 
     /// A native file.
@@ -443,6 +446,28 @@ impl Doc {
                 if let Err(e) = s.append(&Record::Action(a)) {
                     self.status = format!("Autosave failed: {e}");
                 }
+            }
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// Runs `ops` on the editor as a single undoable step and journals it.
+    pub fn apply_ops(
+        &mut self,
+        label: &str,
+        ops: Vec<officina_text::ops::TextOp>,
+        attrs: Vec<officina_text::model::CharAttrs>,
+        images: Vec<(u32, officina_text::model::ImageData)>,
+    ) -> bool {
+        if ops.is_empty() && attrs.is_empty() && images.is_empty() {
+            return false;
+        }
+        let logged = Logged::Run { label: label.to_string(), ops, merge: false, attrs, images };
+        self.ed.borrow_mut().replay(logged.clone());
+        if let Some(s) = &mut self.autosave {
+            if let Err(e) = s.append(&Record::Action(logged)) {
+                self.status = format!("Autosave failed: {e}");
             }
         }
         self.dirty = true;

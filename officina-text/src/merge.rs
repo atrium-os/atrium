@@ -702,6 +702,41 @@ impl TextDoc {
         Ok((d, mg))
     }
 
+    /// Three-way merge of `self` ("mine") and `other` ("theirs") against a
+    /// separate `base` document: untracked copies are compared against `base`
+    /// first, then non-conflicting changes from both copies are combined as
+    /// tracked revisions and overlapping edits become [`Conflicts`].
+    pub fn merged_three_way(&self, base: &TextDoc, other: &TextDoc, mine_author: &str, theirs_author: &str, date: &str) -> Result<(TextDoc, Merge), MergeError> {
+        if !self.live_conflicts().is_empty() || !other.live_conflicts().is_empty() {
+            return Err(MergeError::HasConflicts);
+        }
+        let base_clean = base.resolved_all(Resolve::Accept);
+        let base_vis = base_clean.visible_text();
+        let mine_doc = if !self.changes().is_empty() && self.resolved_all(Resolve::Reject).visible_text() == base_vis {
+            self.clone()
+        } else {
+            let clean_mine = self.resolved_all(Resolve::Accept);
+            let bx = base_clean.visible_text().join("\n");
+            let mx = clean_mine.visible_text().join("\n");
+            if bx.split_whitespace().count() >= 20 && crate::compare::similarity(&bx, &mx) < UNRELATED {
+                return Err(MergeError::NotSameOriginal);
+            }
+            base_clean.compare(&clean_mine, mine_author, date)
+        };
+        let theirs_doc = if !other.changes().is_empty() && other.resolved_all(Resolve::Reject).visible_text() == base_vis {
+            other.clone()
+        } else {
+            let clean_theirs = other.resolved_all(Resolve::Accept);
+            let bx = base_clean.visible_text().join("\n");
+            let tx = clean_theirs.visible_text().join("\n");
+            if bx.split_whitespace().count() >= 20 && crate::compare::similarity(&bx, &tx) < UNRELATED {
+                return Err(MergeError::NotSameOriginal);
+            }
+            base_clean.compare(&clean_theirs, theirs_author, date)
+        };
+        mine_doc.merged(&theirs_doc, theirs_author, date)
+    }
+
     /// Ops that settle conflict `id`, keeping what `how` says.
     pub fn take_ops(&mut self, id: ConflictId, how: Take) -> Vec<TextOp> {
         let Some(c) = self.conflicts().into_iter().find(|c| c.id == id) else { return Vec::new() };
@@ -1111,5 +1146,31 @@ mod tests {
             }
             assert_eq!(view(&all_mine), view(&a.resolved_all(Resolve::Accept)), "seed {seed}: mine");
         }
+    }
+
+    #[test]
+    fn three_way_merge_combines_untracked_branches_and_marks_conflicts() {
+        let base = build(&vec![
+            ("First paragraph with many shared words stays clear.".into(), vec![(0, CharAttrs::default())]),
+            ("Second paragraph with shared context for both editors.".into(), vec![(0, CharAttrs::default())]),
+            ("Third paragraph with many shared words stays clear.".into(), vec![(0, CharAttrs::default())]),
+        ]);
+        let mine = build(&vec![
+            ("First paragraph with many revised words stays clear.".into(), vec![(0, CharAttrs::default())]),
+            ("Second paragraph with Alice context for both editors.".into(), vec![(0, CharAttrs::default())]),
+            ("Third paragraph with many shared words stays clear.".into(), vec![(0, CharAttrs::default())]),
+        ]);
+        let theirs = build(&vec![
+            ("First paragraph with many shared words stays clear.".into(), vec![(0, CharAttrs::default())]),
+            ("Second paragraph with Bob context for both editors.".into(), vec![(0, CharAttrs::default())]),
+            ("Third paragraph with many updated words stays clear.".into(), vec![(0, CharAttrs::default())]),
+        ]);
+        let (merged, summary) = mine.merged_three_way(&base, &theirs, "Alice", "Bob", DATE).unwrap();
+        assert!(summary.applied >= 1, "Bob's non-conflicting edit applies: {summary:?}");
+        assert_eq!(summary.conflicts, 1, "Second paragraph change produces 1 conflict");
+        assert_eq!(merged.resolved_all(Resolve::Reject).visible_text(), base.visible_text());
+        let accepted = merged.resolved_all(Resolve::Accept).visible_text();
+        assert_eq!(accepted[0], "First paragraph with many revised words stays clear.");
+        assert_eq!(accepted[2], "Third paragraph with many updated words stays clear.");
     }
 }

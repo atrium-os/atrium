@@ -16,10 +16,9 @@ use pergola::node::Node;
 use pergola::theme::{font, type_size, Weight};
 use pergola::view::{Ctx, View};
 use officina_spell::{Dictionary, Speller};
-use officina_text::find::Query;
+use officina_text::find::{FindFormat, Query};
 use officina_text::merge::{MergeError, Take};
-use officina_text::track::EditKind;
-use officina_text::track::Resolve;
+use officina_text::track::{ChangeScope, EditKind, Resolve, ReviewView, ScopedEdit};
 use pergola_richtext::{Checker, Editor, MarginPages};
 use pergola::text_edit::TextEdit;
 use pergola::widgets::{Button, Check, Checkbox, MenuButton, MenuItem, MenuState, ScrollState, Segmented, TextField};
@@ -27,9 +26,11 @@ use pergola::{Color, Mutable, TextStyle};
 use pergola_richtext::editor::{Case, Toggle};
 use pergola_richtext::RichTextView;
 
+use crate::autocorrect::AutoCorrectTable;
 use crate::doc::Doc;
 use crate::para::{para_cmd, ParaBar, ParaCmd, ParaKind, ParaMenus, RULER_H};
 use crate::refs::{RefBar, RefCmd, RefUi};
+use crate::tools_bar::{render_side_by_side, ToolBars, ToolCmd, ToolInputs};
 
 pub const PICKER_SLOT: u64 = 1;
 pub const TOOLBAR_H: f32 = 48.0;
@@ -40,8 +41,56 @@ pub const FIND_H: f32 = 48.0;
 /// The paragraph styles the Style menu offers, in order.
 pub const STYLES: [&str; 5] = ["Normal", "Title", "Heading 1", "Heading 2", "Heading 3"];
 
-/// The Tools menu, in order.
-pub const TOOLS: [&str; 9] = ["Find and Replace", "Spelling", "Track Changes", "Review Changes", "Compare with…", "Merge with…", "Password…", "Continuous View", "Read Mode"];
+/// The Tools menu items and commands, in order.
+pub const TOOLS: [&str; 22] = [
+    "Find and Replace",
+    "Go To…",
+    "Spelling",
+    "AutoCorrect…",
+    "Word Count…",
+    "Track Changes",
+    "Review Changes",
+    "Side-by-Side Compare",
+    "Compare with…",
+    "Merge with…",
+    "Three-Way Merge…",
+    "Mail Merge…",
+    "Document Properties…",
+    "Accessibility Checker…",
+    "Document Inspector…",
+    "Restrict Editing…",
+    "Mark as Final",
+    "Password…",
+    "PDF Export Options…",
+    "Continuous View",
+    "Read Mode",
+    "Zoom 100%",
+];
+
+pub const TOOLS_CMDS: [Cmd; 22] = [
+    Cmd::FindOpen,
+    Cmd::Tool(ToolCmd::GoToOpen),
+    Cmd::SpellOpen,
+    Cmd::Tool(ToolCmd::AutoCorrectOpen),
+    Cmd::Tool(ToolCmd::WordCountOpen),
+    Cmd::TrackToggle,
+    Cmd::ReviewOpen,
+    Cmd::Tool(ToolCmd::CompareSplitToggle),
+    Cmd::CompareWith,
+    Cmd::MergeWith,
+    Cmd::MergeWithBase,
+    Cmd::Tool(ToolCmd::MailMergeOpen),
+    Cmd::Tool(ToolCmd::PropsOpen),
+    Cmd::Tool(ToolCmd::AccessibilityOpen),
+    Cmd::Tool(ToolCmd::InspectorOpen),
+    Cmd::Tool(ToolCmd::RestrictOpen),
+    Cmd::Tool(ToolCmd::MarkFinalToggle),
+    Cmd::PasswordOpen,
+    Cmd::Tool(ToolCmd::PdfOptsOpen),
+    Cmd::Continuous,
+    Cmd::ReadMode,
+    Cmd::Tool(ToolCmd::ZoomReset),
+];
 
 /// The alignment menu's East Asian languages: (label, BCP 47 tag; none
 /// for the document's).
@@ -241,6 +290,8 @@ pub enum Cmd {
     CompareWith,
     /// Merge another reviewed copy in (the app asks for the file).
     MergeWith,
+    /// Three-way merge with a separate base document and another copy.
+    MergeWithBase,
     /// Settle the picked conflict.
     ReviewTake(Take),
     /// Insert the table of contents, or bring it up to date.
@@ -308,6 +359,8 @@ pub enum Cmd {
     Para(ParaCmd),
     /// The Table of Contents…, Bookmark…, and Hyperlink… bars.
     Refs(RefCmd),
+    /// Round 6 tools, dialogs, review views, zoom, and mail merge.
+    Tool(ToolCmd),
 }
 
 /// The character commands of the Format menu and the Font… bar: Some
@@ -407,6 +460,8 @@ pub struct FindBar {
     pub open: bool,
     pub match_case: bool,
     pub whole_word: bool,
+    pub wildcards: bool,
+    pub format: FindFormat,
     /// What the last find or replace found.
     pub message: String,
 }
@@ -652,13 +707,32 @@ pub struct Write {
     pub speller: Rc<RefCell<Speller>>,
     /// Where words added to the dictionary are kept (one per line).
     pub words_file: Rc<RefCell<Option<std::path::PathBuf>>>,
+    /// Document zoom factor (1.0 = 100%, clamped 0.25..=4.0).
+    pub zoom: Mutable<f32>,
+    /// Round 6 tools state (Go To, Word Count, Properties, Restrict, etc.).
+    pub tools: Mutable<ToolBars>,
+    pub tool_inputs: Rc<ToolInputs>,
+    pub autocorrect: Rc<RefCell<AutoCorrectTable>>,
+    pub autocorrect_file: Rc<RefCell<Option<std::path::PathBuf>>>,
 }
 
 impl Write {
     pub fn new(doc: Doc, scroll: Mutable<ScrollState>, ui: Mutable<Ui>, rev: Mutable<u64>, size: (f32, f32)) -> Self {
-        let w = Self { doc: Rc::new(RefCell::new(doc)), scroll, ui, rev, cmds: Arc::new(Mutex::new(Vec::new())), size: Rc::new(Cell::new(size)), pane: Mutable::new(false), pane_scroll: Mutable::new(ScrollState::default()), read_was: Cell::new(false), outline: Mutable::new(false), outline_scroll: Mutable::new(ScrollState::default()), closing: Mutable::new(false), style_menu: Mutable::new(MenuState::default()), insert_menu: Mutable::new(MenuState::default()), align_menu: Mutable::new(MenuState::default()), style_bar: Mutable::new(StyleBar::default()), style_name: Mutable::new(TextEdit::new("")), style_align_menu: Mutable::new(MenuState::default()), style_font_menu: Mutable::new(MenuState::default()), style_base_menu: Mutable::new(MenuState::default()), style_next_menu: Mutable::new(MenuState::default()), find: Mutable::new(FindBar::default()), find_text: Mutable::new(TextEdit::new("")), replace_text: Mutable::new(TextEdit::new("")), tools_menu: Mutable::new(MenuState::default()), spell: Mutable::new(SpellBar::default()), xref: Mutable::new(XrefBar::default()), password: Mutable::new(PasswordBar::default()), password_text: Mutable::new(TextEdit::new("").secret(true)), note: Mutable::new(NoteBar::default()), note_text: Mutable::new(TextEdit::new("")), comment: Mutable::new(CommentBar::default()), comment_text: Mutable::new(TextEdit::new("")), margin: Mutable::new(MarginBar::default()), margin_header: Mutable::new(TextEdit::new("")), margin_footer: Mutable::new(TextEdit::new("")), margin_seg: Mutable::new(0), shape: Mutable::new(ShapeBar::default()), shape_text: Mutable::new(TextEdit::new("")), fill_menu: Mutable::new(MenuState::default()), format_menu: Mutable::new(MenuState::default()), font_open: Mutable::new(false), font_family_menu: Mutable::new(MenuState::default()), font_size_menu: Mutable::new(MenuState::default()), font_color_menu: Mutable::new(MenuState::default()), font_highlight_menu: Mutable::new(MenuState::default()), font_width_menu: Mutable::new(MenuState::default()), line_menu: Mutable::new(MenuState::default()), para: Mutable::new(ParaBar::default()), para_menus: Rc::new(ParaMenus::default()), refs: Mutable::new(RefBar::default()), refs_ui: Rc::new(RefUi::default()), ruler: Mutable::new(false), speller: Rc::new(RefCell::new(Speller::new(Dictionary::en_us()))), words_file: Rc::new(RefCell::new(None)) };
+        let w = Self { doc: Rc::new(RefCell::new(doc)), scroll, ui, rev, cmds: Arc::new(Mutex::new(Vec::new())), size: Rc::new(Cell::new(size)), pane: Mutable::new(false), pane_scroll: Mutable::new(ScrollState::default()), read_was: Cell::new(false), outline: Mutable::new(false), outline_scroll: Mutable::new(ScrollState::default()), closing: Mutable::new(false), style_menu: Mutable::new(MenuState::default()), insert_menu: Mutable::new(MenuState::default()), align_menu: Mutable::new(MenuState::default()), style_bar: Mutable::new(StyleBar::default()), style_name: Mutable::new(TextEdit::new("")), style_align_menu: Mutable::new(MenuState::default()), style_font_menu: Mutable::new(MenuState::default()), style_base_menu: Mutable::new(MenuState::default()), style_next_menu: Mutable::new(MenuState::default()), find: Mutable::new(FindBar::default()), find_text: Mutable::new(TextEdit::new("")), replace_text: Mutable::new(TextEdit::new("")), tools_menu: Mutable::new(MenuState::default()), spell: Mutable::new(SpellBar::default()), xref: Mutable::new(XrefBar::default()), password: Mutable::new(PasswordBar::default()), password_text: Mutable::new(TextEdit::new("").secret(true)), note: Mutable::new(NoteBar::default()), note_text: Mutable::new(TextEdit::new("")), comment: Mutable::new(CommentBar::default()), comment_text: Mutable::new(TextEdit::new("")), margin: Mutable::new(MarginBar::default()), margin_header: Mutable::new(TextEdit::new("")), margin_footer: Mutable::new(TextEdit::new("")), margin_seg: Mutable::new(0), shape: Mutable::new(ShapeBar::default()), shape_text: Mutable::new(TextEdit::new("")), fill_menu: Mutable::new(MenuState::default()), format_menu: Mutable::new(MenuState::default()), font_open: Mutable::new(false), font_family_menu: Mutable::new(MenuState::default()), font_size_menu: Mutable::new(MenuState::default()), font_color_menu: Mutable::new(MenuState::default()), font_highlight_menu: Mutable::new(MenuState::default()), font_width_menu: Mutable::new(MenuState::default()), line_menu: Mutable::new(MenuState::default()), para: Mutable::new(ParaBar::default()), para_menus: Rc::new(ParaMenus::default()), refs: Mutable::new(RefBar::default()), refs_ui: Rc::new(RefUi::default()), ruler: Mutable::new(false), speller: Rc::new(RefCell::new(Speller::new(Dictionary::en_us()))), words_file: Rc::new(RefCell::new(None)), zoom: Mutable::new(1.0), tools: Mutable::new(ToolBars::default()), tool_inputs: Rc::new(ToolInputs::default()), autocorrect: Rc::new(RefCell::new(AutoCorrectTable::default())), autocorrect_file: Rc::new(RefCell::new(None)) };
         w.attach_checker();
         w
+    }
+
+    /// Keeps AutoCorrect replacements persistently in `path`.
+    pub fn keep_autocorrect(&self, path: std::path::PathBuf) {
+        *self.autocorrect.borrow_mut() = AutoCorrectTable::load(&path);
+        *self.autocorrect_file.borrow_mut() = Some(path);
+    }
+
+    pub(crate) fn save_autocorrect(&self) {
+        if let Some(p) = self.autocorrect_file.borrow().as_ref() {
+            let _ = self.autocorrect.borrow().save(p);
+        }
     }
 
     /// Hands the speller to the document's editor.
@@ -690,13 +764,30 @@ impl Write {
     pub(crate) fn reveal_caret(&self) {
         let ed = self.doc.borrow().ed.clone();
         let (w, h) = self.size.get();
-        RichTextView::new(ed, self.scroll.clone(), self.rev.clone(), self.pages_rect(w, h)).reveal_caret();
+        RichTextView::new(ed, self.scroll.clone(), self.rev.clone(), self.pages_rect(w, h))
+            .zoom(self.zoom.get())
+            .reveal_caret();
+    }
+
+    pub(crate) fn update_tools(&self, f: impl FnOnce(&mut ToolBars)) {
+        let mut tb = self.tools.get_cloned();
+        f(&mut tb);
+        self.tools.set(tb);
     }
 
     /// A new document on screen, at its top.
     pub fn replace(&self, doc: Doc) -> Doc {
         let old = std::mem::replace(&mut *self.doc.borrow_mut(), doc);
         self.attach_checker();
+        self.update_tools(|tb| {
+            tb.unlocked = false;
+            tb.review_view = ReviewView::All;
+            tb.review_author = None;
+            tb.compare_split = false;
+            tb.mail_merge.preview = false;
+        });
+        *self.tool_inputs.compare_baseline.borrow_mut() = None;
+        *self.tool_inputs.view_cache.borrow_mut() = None;
         let mut st = self.scroll.get();
         st.physics.set_position(0.0);
         self.scroll.set(st);
@@ -713,7 +804,8 @@ impl Write {
         }
         let review = self.doc.borrow().ed.borrow().review;
         let ref_h = self.ref_bar_height();
-        let top = TOOLBAR_H + if self.style_bar.get_cloned().open { STYLE_H } else if ref_h > 0.0 { ref_h } else if self.margin.get_cloned().open || self.shape.get_cloned().open || self.font_open.get() || self.para_open() { MARGIN_H } else if review || self.find.get_cloned().open || self.spell.get_cloned().open || self.note.get_cloned().open || self.comment.get_cloned().open || self.xref.get_cloned().open { FIND_H } else { 0.0 };
+        let tool_h = self.tools.get_cloned().open_height();
+        let top = TOOLBAR_H + if self.style_bar.get_cloned().open { STYLE_H } else if ref_h > 0.0 { ref_h } else if tool_h > 0.0 { tool_h } else if review || self.find.get_cloned().open || self.margin.get_cloned().open || self.shape.get_cloned().open || self.font_open.get() || self.para_open() { MARGIN_H } else if self.spell.get_cloned().open || self.note.get_cloned().open || self.comment.get_cloned().open || self.xref.get_cloned().open || self.notice_banner().is_some() { FIND_H } else { 0.0 };
         let top = top + if self.ruler.get() { RULER_H } else { 0.0 };
         let w = if self.pane.get() || self.outline.get() { (w - PANE_W).max(200.0) } else { w };
         Rect::new(0.0, top, w, (h - top - STATUS_H).max(40.0))
@@ -721,7 +813,13 @@ impl Write {
 
     fn query(&self) -> Query {
         let f = self.find.get_cloned();
-        Query { text: self.find_text.get_cloned().text().to_string(), match_case: f.match_case, whole_word: f.whole_word }
+        Query {
+            text: self.find_text.get_cloned().text().to_string(),
+            match_case: f.match_case,
+            whole_word: f.whole_word,
+            wildcards: f.wildcards,
+            format: (!f.format.is_empty()).then_some(f.format),
+        }
     }
 
     /// Runs a spelling bar command.
@@ -1214,6 +1312,10 @@ impl Write {
     pub fn compare_with(&self, original: &Doc, name: &str) {
         let ed = self.doc.borrow().ed.clone();
         let orig = original.ed.borrow().doc.clone();
+        *self.tool_inputs.compare_baseline.borrow_mut() = Some((
+            name.to_string(),
+            Rc::new(RefCell::new(Editor::new(orig.clone(), crate::doc::fonts()))),
+        ));
         let n = ed.borrow_mut().compare_with(&orig);
         self.find.set(FindBar { open: false, ..self.find.get_cloned() });
         self.spell.set(SpellBar::default());
@@ -1226,8 +1328,7 @@ impl Write {
             Some(n) => format!("Compared with “{name}”: {n} edits."),
         };
         self.doc.borrow_mut().status = msg;
-        let (w, h) = self.size.get();
-        RichTextView::new(ed, self.scroll.clone(), self.rev.clone(), self.pages_rect(w, h)).reveal_caret();
+        self.reveal_caret();
         self.changed();
     }
 
@@ -1285,7 +1386,11 @@ impl Write {
             return;
         }
         let q = self.query();
-        if q.text.is_empty() {
+        if q.text.is_empty() && q.format.as_ref().is_none_or(|f| f.is_empty()) {
+            return;
+        }
+        if matches!(c, Cmd::Replace | Cmd::ReplaceAll) && self.is_body_locked() {
+            self.status("Document is read-only: replace is disabled.");
             return;
         }
         let with = self.replace_text.get_cloned().text().to_string();
@@ -1344,8 +1449,61 @@ impl Write {
                     Cmd::Format(i) => FORMAT_CMDS[i.min(FORMAT_CMDS.len() - 1)],
                     c => c,
                 };
+                if let Cmd::Tool(tc) = c {
+                    let forward = self.handle_tool_cmd(tc);
+                    if let Some(Cmd::ExportPdf) = forward {
+                        return true;
+                    }
+                    return forward.is_some();
+                }
+                if self.is_body_locked() {
+                    let allowed = match c {
+                        Cmd::Open
+                        | Cmd::Save
+                        | Cmd::SaveAs
+                        | Cmd::ExportPdf
+                        | Cmd::Print
+                        | Cmd::StylesPane
+                        | Cmd::OutlinePane
+                        | Cmd::Continuous
+                        | Cmd::ReadMode
+                        | Cmd::ReadClose
+                        | Cmd::OutlineGo(_)
+                        | Cmd::FindOpen
+                        | Cmd::FindClose
+                        | Cmd::FindNext
+                        | Cmd::FindPrevious
+                        | Cmd::MatchCase
+                        | Cmd::WholeWord
+                        | Cmd::PasswordOpen
+                        | Cmd::PasswordDone
+                        | Cmd::PasswordClose
+                        | Cmd::CloseSave
+                        | Cmd::CloseDiscard
+                        | Cmd::CloseCancel
+                        | Cmd::ReviewOpen
+                        | Cmd::ReviewClose
+                        | Cmd::ReviewPrevious
+                        | Cmd::ReviewNext
+                        | Cmd::Para(ParaCmd::Ruler) => true,
+                        Cmd::CommentAdd | Cmd::CommentEdit | Cmd::CommentOpen(_) | Cmd::CommentDone | Cmd::CommentReply | Cmd::CommentResolve | Cmd::CommentDelete | Cmd::CommentClose => {
+                            let d = self.doc.borrow();
+                            let e = d.ed.borrow();
+                            !e.doc.props.marked_final && e.doc.props.allows_comments()
+                        }
+                        _ => false,
+                    };
+                    if !allowed {
+                        self.status("Document is read-only: unlock editing or turn off Mark as Final first.");
+                        self.changed();
+                        return false;
+                    }
+                }
                 let d = self.doc.borrow();
                 let mut e = d.ed.borrow_mut();
+                if matches!(c, Cmd::FindOpen | Cmd::SpellOpen | Cmd::NoteInsert(_) | Cmd::NoteEdit | Cmd::CommentAdd | Cmd::CommentEdit | Cmd::CommentOpen(_) | Cmd::ReviewOpen | Cmd::XrefOpen | Cmd::MarginOpen | Cmd::ShapeOpen | Cmd::StyleOpen | Cmd::FontOpen | Cmd::Para(ParaCmd::Open(_)) | Cmd::Refs(RefCmd::TocOpen | RefCmd::BookmarkOpen | RefCmd::LinkOpen | RefCmd::NoteSettingsOpen | RefCmd::IndexOpen | RefCmd::CitationOpen | RefCmd::BibOpen)) {
+                    self.update_tools(|tb| tb.close_all());
+                }
                 // The bars share one place under the toolbar.
                 if matches!(c, Cmd::FindOpen | Cmd::SpellOpen | Cmd::NoteInsert(_) | Cmd::NoteEdit | Cmd::CommentAdd | Cmd::CommentEdit | Cmd::CommentOpen(_) | Cmd::XrefOpen | Cmd::MarginOpen | Cmd::ShapeOpen | Cmd::StyleOpen) {
                     e.review = false;
@@ -1426,6 +1584,14 @@ impl Write {
                 match c {
                     Cmd::TrackToggle => {
                         let on = !e.doc.tracking;
+                        let locked = crate::tools_bar::is_doc_review_locked(&e.doc, &self.tools.get_cloned());
+                        if !on && locked {
+                            drop(e);
+                            drop(d);
+                            self.status("Tracked Changes Only restriction is active.");
+                            self.changed();
+                            return false;
+                        }
                         e.set_tracking(on);
                     }
                     Cmd::ReviewOpen => {
@@ -1435,46 +1601,129 @@ impl Write {
                         self.spell.set(SpellBar::default());
                         self.note.set(NoteBar::default());
                         self.comment.set(CommentBar::default());
+                        let author = self.tools.get_cloned().review_author;
                         let ed = self.doc.borrow().ed.clone();
-                        let mut e = ed.borrow_mut();
-                        e.review = true;
-                        // Start at the edit at or after the caret.
-                        let c = (e.caret.block, e.caret.at);
-                        let i = e.edits().iter().position(|x| x.ranges[0].1 >= c).unwrap_or(0);
-                        e.review_select(i);
-                        drop(e);
-                        let (w, h) = self.size.get();
-                        RichTextView::new(ed, self.scroll.clone(), self.rev.clone(), self.pages_rect(w, h)).reveal_caret();
+                        {
+                            let mut e = ed.borrow_mut();
+                            e.review = true;
+                            let scoped = e.doc.scoped_edits_for_author(author.as_deref());
+                            let c = (e.caret.block, e.caret.at);
+                            let i = scoped
+                                .iter()
+                                .position(|x| x.scope == ChangeScope::Body && x.edit.ranges[0].1 >= c)
+                                .unwrap_or(0);
+                            e.review_at = i.min(scoped.len().saturating_sub(1));
+                            if let Some(se) = scoped.get(e.review_at) {
+                                if se.scope == ChangeScope::Body {
+                                    let (b, at) = se.edit.ranges[0].0;
+                                    e.set_caret(pergola_richtext::Pos::new(b, at), false);
+                                }
+                            }
+                        }
+                        self.reveal_caret();
                         self.changed();
                         return false;
                     }
-                    Cmd::ReviewClose => e.review = false,
+                    Cmd::ReviewClose => {
+                        e.review = false;
+                        self.update_tools(|tb| tb.review_view = ReviewView::All);
+                    }
                     Cmd::ReviewPrevious | Cmd::ReviewNext | Cmd::ReviewAccept | Cmd::ReviewReject | Cmd::ReviewAcceptAll | Cmd::ReviewRejectAll | Cmd::ReviewTake(_) => {
-                        let at = e.review_at;
+                        let tb = self.tools.get_cloned();
+                        let author = tb.review_author.clone();
+                        if matches!(c, Cmd::ReviewAccept | Cmd::ReviewReject | Cmd::ReviewAcceptAll | Cmd::ReviewRejectAll | Cmd::ReviewTake(_))
+                            && (crate::tools_bar::is_doc_body_locked(&e.doc, &tb) || crate::tools_bar::is_doc_review_locked(&e.doc, &tb))
+                        {
+                            drop(e);
+                            drop(d);
+                            self.status("Unlock editing restriction before accepting or rejecting changes.");
+                            self.changed();
+                            return false;
+                        }
+                        let scoped = e.doc.scoped_edits_for_author(author.as_deref());
+                        let at = e.review_at.min(scoped.len().saturating_sub(1));
                         match c {
                             Cmd::ReviewTake(how) => {
                                 e.review_take(how);
                             }
-                            Cmd::ReviewPrevious => e.review_select(at.saturating_sub(1)),
-                            Cmd::ReviewNext => e.review_select(at + 1),
-                            Cmd::ReviewAccept => {
-                                e.review_resolve(Resolve::Accept);
+                            Cmd::ReviewPrevious => {
+                                if !scoped.is_empty() {
+                                    let next_i = at.saturating_sub(1);
+                                    e.review_at = next_i;
+                                    if scoped[next_i].scope == ChangeScope::Body {
+                                        let (b, o) = scoped[next_i].edit.ranges[0].0;
+                                        e.set_caret(pergola_richtext::Pos::new(b, o), false);
+                                    }
+                                }
                             }
-                            Cmd::ReviewReject => {
-                                e.review_resolve(Resolve::Reject);
+                            Cmd::ReviewNext => {
+                                if !scoped.is_empty() {
+                                    let next_i = (at + 1).min(scoped.len() - 1);
+                                    e.review_at = next_i;
+                                    if scoped[next_i].scope == ChangeScope::Body {
+                                        let (b, o) = scoped[next_i].edit.ranges[0].0;
+                                        e.set_caret(pergola_richtext::Pos::new(b, o), false);
+                                    }
+                                }
                             }
-                            Cmd::ReviewAcceptAll => {
-                                e.resolve(Resolve::Accept, |_| true);
+                            Cmd::ReviewAccept | Cmd::ReviewReject => {
+                                let how = if matches!(c, Cmd::ReviewAccept) { Resolve::Accept } else { Resolve::Reject };
+                                if let Some(se) = scoped.get(at).cloned() {
+                                    let (ops, added) = {
+                                        let old_len = e.doc.attrs.len();
+                                        let mut cloned = e.doc.clone();
+                                        let ops = cloned.resolve_scoped_edit_ops(how, &se);
+                                        let added = (old_len..cloned.attrs.len())
+                                            .map(|k| cloned.attrs.get(k as officina_text::model::AttrId).clone())
+                                            .collect();
+                                        (ops, added)
+                                    };
+                                    drop(e);
+                                    drop(d);
+                                    self.doc.borrow_mut().apply_ops("Review Change", ops, added, Vec::new());
+                                    let ed = self.doc.borrow().ed.clone();
+                                    let remaining = ed.borrow().doc.scoped_edits_for_author(author.as_deref());
+                                    let next_i = at.min(remaining.len().saturating_sub(1));
+                                    ed.borrow_mut().review_at = next_i;
+                                    if let Some(rem) = remaining.get(next_i) {
+                                        if rem.scope == ChangeScope::Body {
+                                            let (b, o) = rem.edit.ranges[0].0;
+                                            ed.borrow_mut().set_caret(pergola_richtext::Pos::new(b, o), false);
+                                        }
+                                    }
+                                    self.reveal_caret();
+                                    self.changed();
+                                    return false;
+                                }
                             }
-                            _ => {
-                                e.resolve(Resolve::Reject, |_| true);
+                            Cmd::ReviewAcceptAll | Cmd::ReviewRejectAll => {
+                                let how = if matches!(c, Cmd::ReviewAcceptAll) { Resolve::Accept } else { Resolve::Reject };
+                                let (ops, added) = {
+                                    let old_len = e.doc.attrs.len();
+                                    let mut cloned = e.doc.clone();
+                                    let ops = cloned.resolve_ops(how, |rev| {
+                                        author.as_deref().is_none_or(|want| {
+                                            e.doc.revisions.get(rev).is_some_and(|r| &*r.author == want)
+                                        })
+                                    });
+                                    let added = (old_len..cloned.attrs.len())
+                                        .map(|k| cloned.attrs.get(k as officina_text::model::AttrId).clone())
+                                        .collect();
+                                    (ops, added)
+                                };
+                                drop(e);
+                                drop(d);
+                                self.doc.borrow_mut().apply_ops("Review All", ops, added, Vec::new());
+                                self.doc.borrow().ed.borrow_mut().review_at = 0;
+                                self.reveal_caret();
+                                self.changed();
+                                return false;
                             }
+                            _ => {}
                         }
                         drop(e);
                         drop(d);
-                        let ed = self.doc.borrow().ed.clone();
-                        let (w, h) = self.size.get();
-                        RichTextView::new(ed, self.scroll.clone(), self.rev.clone(), self.pages_rect(w, h)).reveal_caret();
+                        self.reveal_caret();
                         self.changed();
                         return false;
                     }
@@ -2006,16 +2255,22 @@ impl View for Write {
             x += 94.0;
         }
         {
-            let tracking = self.doc.borrow().ed.borrow().doc.tracking;
-            let continuous = self.doc.borrow().ed.borrow().continuous;
+            let (tracking, marked_final, continuous) = {
+                let d = self.doc.borrow();
+                let e = d.ed.borrow();
+                (e.doc.tracking, e.doc.props.marked_final, e.continuous)
+            };
+            let compare_split = self.tools.get_cloned().compare_split;
             let items: Vec<MenuItem> = TOOLS.iter().enumerate().map(|(i, s)| match i {
-                2 => MenuItem::new(*s).checked(tracking).separated(),
-                4 => MenuItem::new(*s).separated(),
-                7 => MenuItem::new(*s).checked(continuous).separated(),
+                5 => MenuItem::new(*s).checked(tracking).separated(),
+                7 => MenuItem::new(*s).checked(compare_split),
+                11 | 12 => MenuItem::new(*s).separated(),
+                16 => MenuItem::new(*s).checked(marked_final),
+                19 => MenuItem::new(*s).checked(continuous).separated(),
                 _ => MenuItem::new(*s),
             }).collect();
             let cmds = self.cmds.clone();
-            MenuButton::new("Tools".to_string(), self.tools_menu.clone(), items, move |i| cmds.lock().unwrap().push([Cmd::FindOpen, Cmd::SpellOpen, Cmd::TrackToggle, Cmd::ReviewOpen, Cmd::CompareWith, Cmd::MergeWith, Cmd::PasswordOpen, Cmd::Continuous, Cmd::ReadMode][i.min(8)])).at(x, 8.0).width(80.0).render(ctx);
+            MenuButton::new("Tools".to_string(), self.tools_menu.clone(), items, move |i| cmds.lock().unwrap().push(TOOLS_CMDS[i.min(TOOLS_CMDS.len() - 1)])).at(x, 8.0).width(80.0).render(ctx);
             x += 92.0;
         }
         {
@@ -2047,16 +2302,20 @@ impl View for Write {
         ctx.add(Node::Text { rect: Rect::new(x + 12.0, 14.0, (w - x - 24.0).max(0.0), 22.0), content: title, style: st(type_size::MD, Weight::Semibold, t.text_primary()) });
         ctx.add(Node::Rect { rect: Rect::new(0.0, TOOLBAR_H - 1.0, w, 1.0), fill: t.border_default(), radius: 0.0 });
 
-        // The find bar.
+        // The find bar (with wildcards and formatting filters on row 2).
         let fb = self.find.get_cloned();
         if fb.open {
             let y = TOOLBAR_H;
-            ctx.add(Node::Rect { rect: Rect::new(0.0, y, w, FIND_H), fill: t.bg_surface(), radius: 0.0 });
+            ctx.add(Node::Rect { rect: Rect::new(0.0, y, w, MARGIN_H), fill: t.bg_surface(), radius: 0.0 });
             let push = |c: Cmd| {
                 let cmds = self.cmds.clone();
                 move || cmds.lock().unwrap().push(c)
             };
-            let fw = ((w - 640.0) / 2.0).clamp(140.0, 260.0);
+            let push_tool = |tc: ToolCmd| {
+                let cmds = self.cmds.clone();
+                move || cmds.lock().unwrap().push(Cmd::Tool(tc))
+            };
+            let fw = ((w - 710.0) / 2.0).clamp(130.0, 240.0);
             let cmds = self.cmds.clone();
             TextField::new(self.find_text.clone()).placeholder("Find").autofocus(true).at(12.0, y + 8.0).width(fw).on_submit(move |_| cmds.lock().unwrap().push(Cmd::FindNext)).render(ctx);
             let mut x = 12.0 + fw + 6.0;
@@ -2067,20 +2326,37 @@ impl View for Write {
             let toggle = |on: bool, label: &str| if on { Button::primary(label) } else { Button::secondary(label) };
             toggle(fb.match_case, "Aa").at(x, y + 8.0).width(40.0).on_click(push(Cmd::MatchCase)).render(ctx);
             x += 44.0;
-            toggle(fb.whole_word, "Word").at(x, y + 8.0).width(56.0).on_click(push(Cmd::WholeWord)).render(ctx);
-            x += 72.0;
+            toggle(fb.whole_word, "Word").at(x, y + 8.0).width(54.0).on_click(push(Cmd::WholeWord)).render(ctx);
+            x += 58.0;
+            toggle(fb.wildcards, "Wildcards").at(x, y + 8.0).width(78.0).on_click(push_tool(ToolCmd::FindWildcardToggle)).render(ctx);
+            x += 86.0;
             let cmds = self.cmds.clone();
             TextField::new(self.replace_text.clone()).placeholder("Replace with").at(x, y + 8.0).width(fw).on_submit(move |_| cmds.lock().unwrap().push(Cmd::Replace)).render(ctx);
             x += fw + 6.0;
             Button::secondary("Replace").at(x, y + 8.0).width(76.0).on_click(push(Cmd::Replace)).render(ctx);
             x += 80.0;
             Button::secondary("All").at(x, y + 8.0).width(48.0).on_click(push(Cmd::ReplaceAll)).render(ctx);
-            x += 60.0;
-            if !fb.message.is_empty() {
-                ctx.add(Node::Text { rect: Rect::new(x, y + 15.0, (w - x - 56.0).max(0.0), 18.0), content: fb.message.clone(), style: st(type_size::SM, Weight::Regular, t.text_secondary()) });
-            }
             Button::secondary("Close").at(w - 76.0, y + 8.0).width(64.0).on_click(push(Cmd::FindClose)).render(ctx);
-            ctx.add(Node::Rect { rect: Rect::new(0.0, y + FIND_H - 1.0, w, 1.0), fill: t.border_default(), radius: 0.0 });
+            // Row 2: formatting filters and result message.
+            let ry = y + FIND_H + 8.0;
+            ctx.add(Node::Text { rect: Rect::new(12.0, ry + 6.0, 56.0, 20.0), content: "Format:".into(), style: st(type_size::SM, Weight::Regular, t.text_secondary()) });
+            let mut fx = 70.0;
+            for (on, label, wd, tc) in [
+                (fb.format.bold == Some(true), "Bold", 56.0, ToolCmd::FindFormatBold),
+                (fb.format.italic == Some(true), "Italic", 56.0, ToolCmd::FindFormatItalic),
+                (fb.format.underline == Some(true), "Underline", 82.0, ToolCmd::FindFormatUnderline),
+            ] {
+                toggle(on, label).at(fx, ry).width(wd).on_click(push_tool(tc)).render(ctx);
+                fx += wd + 6.0;
+            }
+            if !fb.format.is_empty() {
+                Button::secondary("Clear Format").at(fx, ry).width(96.0).on_click(push_tool(ToolCmd::FindFormatClear)).render(ctx);
+                fx += 104.0;
+            }
+            if !fb.message.is_empty() {
+                ctx.add(Node::Text { rect: Rect::new(fx, ry + 6.0, (w - fx - 12.0).max(0.0), 18.0), content: fb.message.clone(), style: st(type_size::SM, Weight::Regular, t.text_secondary()) });
+            }
+            ctx.add(Node::Rect { rect: Rect::new(0.0, y + MARGIN_H - 1.0, w, 1.0), fill: t.border_default(), radius: 0.0 });
         }
 
         // The spelling bar.
@@ -2521,27 +2797,58 @@ impl View for Write {
             ctx.add(Node::Rect { rect: Rect::new(0.0, y + FIND_H - 1.0, w, 1.0), fill: t.border_default(), radius: 0.0 });
         }
 
-        // The review bar: the picked edit in a sentence, and what to do with it.
-        let (reviewing, edits, picked, author, tracking) = {
-            let mut e = ed.borrow_mut();
-            let edits = e.edits();
-            let picked = e.review_edit();
-            let author = picked.as_ref().and_then(|x| e.doc.revisions.get(x.rev)).map(|r| r.author.to_string()).unwrap_or_default();
-            (e.review, edits, picked, author, e.doc.tracking)
+        // The review bar: scoped edits (body, notes, headers, footers, paragraph formatting),
+        // author filter, Original/No Markup/All views, and side-by-side compare toggle.
+        let tb = self.tools.get_cloned();
+        let (reviewing, scoped, review_at, authors, picked, author, tracking) = {
+            let e = ed.borrow();
+            let scoped: Vec<ScopedEdit> = e.doc.scoped_edits_for_author(tb.review_author.as_deref());
+            let authors = e.doc.review_authors();
+            let idx = e.review_at.min(scoped.len().saturating_sub(1));
+            let picked = scoped.get(idx).cloned();
+            let author = picked
+                .as_ref()
+                .and_then(|x| e.doc.revisions.get(x.edit.rev))
+                .map(|r| r.author.to_string())
+                .unwrap_or_default();
+            (e.review, scoped, idx, authors, picked, author, e.doc.tracking)
         };
         if reviewing {
             let y = TOOLBAR_H;
-            ctx.add(Node::Rect { rect: Rect::new(0.0, y, w, FIND_H), fill: t.bg_surface(), radius: 0.0 });
+            ctx.add(Node::Rect { rect: Rect::new(0.0, y, w, MARGIN_H), fill: t.bg_surface(), radius: 0.0 });
             let push = |c: Cmd| {
                 let cmds = self.cmds.clone();
                 move || cmds.lock().unwrap().push(c)
             };
+            let push_tool = |tc: ToolCmd| {
+                let cmds = self.cmds.clone();
+                move || cmds.lock().unwrap().push(Cmd::Tool(tc))
+            };
+            let scope_tag = |s: ChangeScope| -> String {
+                match s {
+                    ChangeScope::Body => String::new(),
+                    ChangeScope::Note(id) => format!("[Note #{}] ", id + 1),
+                    ChangeScope::Margin(slot) => format!("[{}] ", slot.label()),
+                }
+            };
             let line = match &picked {
-                Some(p) if matches!(p.kind, EditKind::Conflict(_)) => format!("Conflict · edit {} of {} · {}", edits.iter().position(|x| x == p).map_or(0, |i| i + 1), edits.len(), p.summary),
-                Some(p) => format!("Edit {} of {} · {author} · {}", edits.iter().position(|x| x == p).map_or(0, |i| i + 1), edits.len(), p.summary),
+                Some(p) if matches!(p.edit.kind, EditKind::Conflict(_)) => format!(
+                    "Conflict · {}edit {} of {} · {}",
+                    scope_tag(p.scope),
+                    review_at + 1,
+                    scoped.len(),
+                    p.edit.summary
+                ),
+                Some(p) => format!(
+                    "{}Edit {} of {} · {author} · {}",
+                    scope_tag(p.scope),
+                    review_at + 1,
+                    scoped.len(),
+                    p.edit.summary
+                ),
                 None => "No changes to review".to_string(),
             };
-            let conflict = picked.as_ref().is_some_and(|p| matches!(p.kind, EditKind::Conflict(_)));
+            let conflict = picked.as_ref().is_some_and(|p| matches!(p.edit.kind, EditKind::Conflict(_)));
             // A conflict's three choices take more room than accept and reject.
             let extra = if conflict { 200.0 } else { 0.0 };
             let bx = w - 540.0 - extra;
@@ -2554,7 +2861,7 @@ impl View for Write {
             Button::secondary("›").at(bx + 36.0, y + 8.0).width(32.0).on_click(push(Cmd::ReviewNext)).render(ctx);
             if conflict {
                 // A conflict: whose version stays.
-                let (mine, theirs) = picked.as_ref().map(|p| p.summary.split(" · ").map(|x| x.split(':').next().unwrap_or("").to_string()).collect::<Vec<_>>()).map(|v| (v.first().cloned().unwrap_or_default(), v.get(1).cloned().unwrap_or_default())).unwrap_or_default();
+                let (mine, theirs) = picked.as_ref().map(|p| p.edit.summary.split(" · ").map(|x| x.split(':').next().unwrap_or("").to_string()).collect::<Vec<_>>()).map(|v| (v.first().cloned().unwrap_or_default(), v.get(1).cloned().unwrap_or_default())).unwrap_or_default();
                 let short = |s: &str| if s.chars().count() > 10 { s.chars().take(9).chain(std::iter::once('…')).collect() } else { s.to_string() };
                 let bx2 = bx;
                 Button::primary(&format!("Keep {}", short(&mine))).at(bx2 + 76.0, y + 8.0).width(118.0).on_click(push(Cmd::ReviewTake(Take::Mine))).render(ctx);
@@ -2567,7 +2874,34 @@ impl View for Write {
             Button::secondary("Accept All").at(bx + extra + 228.0, y + 8.0).width(96.0).on_click(push(Cmd::ReviewAcceptAll)).render(ctx);
             Button::secondary("Reject All").at(bx + extra + 328.0, y + 8.0).width(92.0).on_click(push(Cmd::ReviewRejectAll)).render(ctx);
             Button::secondary("Close").at(w - 76.0, y + 8.0).width(64.0).on_click(push(Cmd::ReviewClose)).render(ctx);
-            ctx.add(Node::Rect { rect: Rect::new(0.0, y + FIND_H - 1.0, w, 1.0), fill: t.border_default(), radius: 0.0 });
+
+            // Row 2: Author filter, Original/No Markup/All view, and Side-by-Side compare toggle.
+            let ry = y + FIND_H + 8.0;
+            let mut rx = 12.0;
+            let mut author_items = vec![MenuItem::new("All Authors").radio(tb.review_author.is_none())];
+            for a in &authors {
+                author_items.push(MenuItem::new(a).radio(tb.review_author.as_deref() == Some(a.as_str())));
+            }
+            let cur_author = tb.review_author.clone().unwrap_or_else(|| "All Authors".into());
+            let cmds = self.cmds.clone();
+            MenuButton::new(fit_text(&cur_author, 120.0, &st(type_size::SM, Weight::Regular, t.text_primary())), self.tool_inputs.review_author_menu.clone(), author_items, move |i| cmds.lock().unwrap().push(Cmd::Tool(ToolCmd::ReviewAuthor(i)))).at(rx, ry).width(150.0).render(ctx);
+            rx += 162.0;
+            let views = [
+                (ReviewView::All, "All Markup", 92.0),
+                (ReviewView::NoMarkup, "No Markup", 92.0),
+                (ReviewView::Original, "Original", 82.0),
+            ];
+            for (v, lbl, wd) in views {
+                let b = if tb.review_view == v { Button::primary(lbl) } else { Button::secondary(lbl) };
+                b.at(rx, ry).width(wd).on_click(push_tool(ToolCmd::ReviewView(v))).render(ctx);
+                rx += wd + 4.0;
+            }
+            rx += 8.0;
+            if self.tool_inputs.compare_baseline.borrow().is_some() {
+                let sbs = if tb.compare_split { Button::primary("Side-by-Side ✓") } else { Button::secondary("Side-by-Side") };
+                sbs.at(rx, ry).width(126.0).on_click(push_tool(ToolCmd::CompareSplitToggle)).render(ctx);
+            }
+            ctx.add(Node::Rect { rect: Rect::new(0.0, y + MARGIN_H - 1.0, w, 1.0), fill: t.border_default(), radius: 0.0 });
         }
         // The password bar, over any other bar.
         let pb = self.password.get_cloned();
@@ -2591,26 +2925,40 @@ impl View for Write {
 
         // The reference bars (Table of Contents…, Bookmark…, Hyperlink…).
         self.ref_bar(ctx, w);
+        // Round 6 tool bars and protection notice banner.
+        self.render_tool_bars(ctx, w);
 
-        // The pages.
-        let cmds = self.cmds.clone();
-        let cmds2 = self.cmds.clone();
-        let cmds3 = self.cmds.clone();
-        let cmds4 = self.cmds.clone();
-        let cmds5 = self.cmds.clone();
-        let cmds6 = self.cmds.clone();
-        let refs_ui = self.refs_ui.clone();
-        RichTextView::new(ed.clone(), self.scroll.clone(), self.rev.clone(), self.pages_rect(w, h))
-            .on_find(move || cmds.lock().unwrap().push(Cmd::FindOpen))
-            .on_font(move || cmds3.lock().unwrap().push(Cmd::FontOpen))
-            .on_hyperlink(move || cmds4.lock().unwrap().push(Cmd::Refs(RefCmd::LinkOpen)))
-            .on_equation(move || cmds6.lock().unwrap().push(Cmd::Refs(RefCmd::EquationOpen)))
-            .on_link(move |url| {
-                *refs_ui.pending_link.borrow_mut() = Some(url);
-                cmds5.lock().unwrap().push(Cmd::Refs(RefCmd::FollowExternal));
-            })
-            .on_comment(move |id| cmds2.lock().unwrap().push(Cmd::CommentOpen(id)))
-            .emit(ctx);
+        // The pages (single view, preview Original/NoMarkup view, or Side-by-Side Compare).
+        let active_ed = self.preview_editor().unwrap_or_else(|| ed.clone());
+        let rect = self.pages_rect(w, h);
+        let split_base = if tb.compare_split {
+            self.tool_inputs.compare_baseline.borrow().clone()
+        } else {
+            None
+        };
+        if let Some((base_label, base_ed)) = split_base {
+            render_side_by_side(self, ctx, base_ed, &base_label, active_ed, rect);
+        } else {
+            let cmds = self.cmds.clone();
+            let cmds2 = self.cmds.clone();
+            let cmds3 = self.cmds.clone();
+            let cmds4 = self.cmds.clone();
+            let cmds5 = self.cmds.clone();
+            let cmds6 = self.cmds.clone();
+            let refs_ui = self.refs_ui.clone();
+            RichTextView::new(active_ed, self.scroll.clone(), self.rev.clone(), rect)
+                .zoom(self.zoom.get())
+                .on_find(move || cmds.lock().unwrap().push(Cmd::FindOpen))
+                .on_font(move || cmds3.lock().unwrap().push(Cmd::FontOpen))
+                .on_hyperlink(move || cmds4.lock().unwrap().push(Cmd::Refs(RefCmd::LinkOpen)))
+                .on_equation(move || cmds6.lock().unwrap().push(Cmd::Refs(RefCmd::EquationOpen)))
+                .on_link(move |url| {
+                    *refs_ui.pending_link.borrow_mut() = Some(url);
+                    cmds5.lock().unwrap().push(Cmd::Refs(RefCmd::FollowExternal));
+                })
+                .on_comment(move |id| cmds2.lock().unwrap().push(Cmd::CommentOpen(id)))
+                .emit(ctx);
+        }
         self.ruler_view(ctx, self.pages_rect(w, h));
 
         // The styles pane: every style in its own look; a click puts it on.
@@ -2770,21 +3118,22 @@ impl View for Write {
                 format!("{} words, {} characters", group(c.words), group(c.chars))
             };
             let mut pos = format!("Page {page} of {total} · {words}");
+            let all_scoped = e.doc.scoped_edits();
             // The page reads clean; the count says what is tracked.
-            if !edits.is_empty() {
+            if !all_scoped.is_empty() {
                 let mut people: Vec<officina_text::model::RevId> = Vec::new();
                 let mut names: Vec<&str> = Vec::new();
-                for x in edits.iter() {
-                    if !people.contains(&x.rev) {
-                        people.push(x.rev);
-                        if let Some(r) = e.doc.revisions.get(x.rev) {
+                for x in all_scoped.iter() {
+                    if !people.contains(&x.edit.rev) {
+                        people.push(x.edit.rev);
+                        if let Some(r) = e.doc.revisions.get(x.edit.rev) {
                             if !names.contains(&&*r.author) {
                                 names.push(&r.author);
                             }
                         }
                     }
                 }
-                let n = edits.len();
+                let n = all_scoped.len();
                 let things = if n == 1 { "1 edit".to_string() } else { format!("{n} edits") };
                 pos += &if names.len() > 1 { format!(" · {things} by {} people", names.len()) } else { format!(" · {things}") };
             }
@@ -2797,7 +3146,15 @@ impl View for Write {
                 format!("{pos} · {status}")
             }
         };
-        ctx.add(Node::Text { rect: Rect::new(12.0, sy + 4.0, (w - 24.0).max(0.0), 18.0), content: line, style: st(type_size::XS, Weight::Regular, t.text_secondary()) });
+        ctx.add(Node::Text { rect: Rect::new(12.0, sy + 4.0, (w - 144.0).max(0.0), 18.0), content: line, style: st(type_size::XS, Weight::Regular, t.text_secondary()) });
+        let push_tool = |tc: ToolCmd| {
+            let cmds = self.cmds.clone();
+            move || cmds.lock().unwrap().push(Cmd::Tool(tc))
+        };
+        let zoom_pct = (self.zoom.get() * 100.0).round() as u32;
+        Button::ghost("−").at((w - 124.0).max(12.0), sy + 1.0).width(28.0).on_click(push_tool(ToolCmd::ZoomOut)).render(ctx);
+        Button::ghost(&format!("{zoom_pct}%")).at((w - 94.0).max(42.0), sy + 1.0).width(54.0).on_click(push_tool(ToolCmd::ZoomReset)).render(ctx);
+        Button::ghost("+").at((w - 38.0).max(98.0), sy + 1.0).width(28.0).on_click(push_tool(ToolCmd::ZoomIn)).render(ctx);
 
         if self.ui.get_cloned().asking {
             let id = ctx.add(Node::Rect { rect: Rect::new(0.0, 0.0, w, h), fill: Color::TRANSPARENT, radius: 0.0 });

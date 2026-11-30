@@ -13,8 +13,9 @@
 //! deletion next to one of yours of the same revision joins it, so pressing
 //! Backspace ten times leaves one tombstone, not ten.
 
-use crate::model::{AttrId, BlockId, CharAttrs, DelId, DelPiece, Deletion, FmtChange, ParaProps, RevId, Revision, StyleId, TextDoc, OBJECT_CHAR};
+use crate::model::{AttrId, BlockId, CharAttrs, DelId, DelPiece, Deletion, FmtChange, HeaderFooter, NoteId, Para, ParaFmtChange, ParaProps, RevId, Revision, StyleId, TextDoc, OBJECT_CHAR};
 use crate::ops::{Fragment, TextOp};
+use std::sync::Arc;
 
 /// Bytes of the tombstone character.
 const TOMB: u32 = OBJECT_CHAR.len_utf8() as u32;
@@ -43,6 +44,73 @@ pub enum ChangeKind {
     InsertBreak,
     Delete(DelId),
     Format,
+}
+
+/// Which margin header/footer slot holds a tracked change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MarginSlot {
+    DefaultHeader,
+    DefaultFooter,
+    FirstHeader,
+    FirstFooter,
+    EvenHeader,
+    EvenFooter,
+}
+
+impl MarginSlot {
+    pub const ALL: [Self; 6] = [
+        Self::DefaultHeader,
+        Self::DefaultFooter,
+        Self::FirstHeader,
+        Self::FirstFooter,
+        Self::EvenHeader,
+        Self::EvenFooter,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DefaultHeader => "Header",
+            Self::DefaultFooter => "Footer",
+            Self::FirstHeader => "First Page Header",
+            Self::FirstFooter => "First Page Footer",
+            Self::EvenHeader => "Even Pages Header",
+            Self::EvenFooter => "Even Pages Footer",
+        }
+    }
+}
+
+/// Where a tracked change or edit lives in the document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ChangeScope {
+    Body,
+    Note(NoteId),
+    Margin(MarginSlot),
+}
+
+/// How tracked markup is displayed in the editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReviewView {
+    /// All markup and proposed changes.
+    #[default]
+    All,
+    /// Original document before pending revisions.
+    Original,
+    /// Proposed document with markup hidden (all changes previewed as accepted).
+    NoMarkup,
+}
+
+/// A tracked change tagged with its document scope.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScopedChange {
+    pub scope: ChangeScope,
+    pub change: Change,
+}
+
+/// A grouped review edit tagged with its document scope.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScopedEdit {
+    pub scope: ChangeScope,
+    pub edit: Edit,
 }
 
 /// A document with every deletion's text back in place, for formats that keep
@@ -84,10 +152,9 @@ impl TextDoc {
         }
         let mut seen = std::collections::HashSet::new();
         let mut stack: Vec<DelId> = Vec::new();
-        for b in self.blocks.iter() {
-            let Some(p) = b.as_para() else { continue };
+        let mut collect_para = |p: &Para| {
             if !p.text.contains(OBJECT_CHAR) {
-                continue;
+                return;
             }
             for (s, e, a) in p.spans() {
                 if s < e {
@@ -95,6 +162,21 @@ impl TextDoc {
                         stack.push(t);
                     }
                 }
+            }
+        };
+        for b in self.blocks.iter() {
+            if let Some(p) = b.as_para() {
+                collect_para(p);
+            }
+        }
+        for (_, note) in self.notes.iter() {
+            for p in &note.paras {
+                collect_para(p);
+            }
+        }
+        for hf in self.all_margins() {
+            for p in &hf.paras {
+                collect_para(p);
             }
         }
         while let Some(t) = stack.pop() {
@@ -184,7 +266,125 @@ impl TextDoc {
             }
             from = b + pieces.len();
         }
+        // Expand tombstones inside notes and headers/footers as well.
+        let note_ids: Vec<NoteId> = d.notes.iter().map(|(id, _)| id).collect();
+        for id in note_ids {
+            if let Some(mut note) = d.notes.get(id).map(|a| (**a).clone()) {
+                d.expand_para_vec(&mut note.paras, &mut breaks, &mut done);
+                d.notes.set(id, Some(note));
+            }
+        }
+        let mut hdr = d.header.take();
+        let mut ftr = d.footer.take();
+        let mut fp = d.first_page.take();
+        let mut ep = d.even_pages.take();
+        let (fh, ff) = fp.as_mut().map_or((None, None), |m| (m.header.as_mut(), m.footer.as_mut()));
+        let (eh, ef) = ep.as_mut().map_or((None, None), |m| (m.header.as_mut(), m.footer.as_mut()));
+        for hf in [hdr.as_mut(), ftr.as_mut(), fh, ff, eh, ef].into_iter().flatten() {
+            d.expand_para_vec(&mut hf.paras, &mut breaks, &mut done);
+        }
+        d.header = hdr;
+        d.footer = ftr;
+        d.first_page = fp;
+        d.even_pages = ep;
         Expanded { doc: d, deleted_breaks: breaks }
+    }
+
+    fn expand_para_vec(&mut self, paras: &mut Vec<Para>, breaks: &mut std::collections::HashMap<BlockId, RevId>, done: &mut std::collections::HashSet<DelId>) {
+        if self.deletions.is_empty() || paras.is_empty() {
+            return;
+        }
+        let mut from = paras.len();
+        loop {
+            let mut found = None;
+            'scan: for b in (0..from.min(paras.len())).rev() {
+                let p = &paras[b];
+                if !p.text.contains(OBJECT_CHAR) {
+                    continue;
+                }
+                let spans: Vec<(u32, u32, AttrId)> = p.spans().collect();
+                for &(s, e, a) in spans.iter().rev() {
+                    if e - s == TOMB && &p.text[s as usize..e as usize] == "\u{FFFC}" {
+                        if let Some(t) = self.attrs.get(a).deleted.filter(|t| !done.contains(t)) {
+                            if self.attrs.get(a).object.is_none() && self.attrs.get(a).note.is_none() {
+                                found = Some((b, s, t));
+                                break 'scan;
+                            }
+                        }
+                    }
+                }
+            }
+            let Some((b, at, t)) = found else { break };
+            done.insert(t);
+            let Some(del) = self.deletions.get(t).cloned() else { continue };
+            let pieces: Vec<DelPiece> = del
+                .pieces
+                .iter()
+                .map(|q| {
+                    let runs = q
+                        .runs
+                        .iter()
+                        .map(|&(s, a)| {
+                            let x = self.attrs.get(a).clone();
+                            if x.deleted.is_some() && x.object.is_none() && x.note.is_none() {
+                                (s, a)
+                            } else {
+                                let mut y = x;
+                                y.deleted = Some(t);
+                                (s, self.attrs.intern(y))
+                            }
+                        })
+                        .collect();
+                    DelPiece { para: q.para.clone(), text: q.text.clone(), runs }
+                })
+                .collect();
+            for q in &pieces[1..] {
+                if let Some((id, _, _)) = &q.para {
+                    breaks.insert(*id, del.rev);
+                }
+            }
+            restore_pieces_in_vec(paras, b, at, TOMB, &pieces);
+            from = b + pieces.len();
+        }
+    }
+
+    /// Converts inline deleted spans `(from, to, rev)` inside `paras` into tombstones
+    /// stored in `self.deletions` (shared by note and header/footer readers).
+    pub fn make_para_deletions(&mut self, paras: &mut Vec<Para>, mut ranges: Vec<((usize, u32), (usize, u32), RevId)>) {
+        ranges.retain(|r| r.0 < r.1 && r.1.0 < paras.len());
+        ranges.sort_by_key(|r| (r.0, r.1));
+        let mut merged: Vec<((usize, u32), (usize, u32), RevId)> = Vec::new();
+        for r in ranges {
+            if let Some(l) = merged.last_mut() {
+                if l.2 == r.2 && l.1 >= r.0 {
+                    l.1 = l.1.max(r.1);
+                    continue;
+                }
+                if l.1 > r.0 {
+                    let rest = (l.1, r.1, r.2);
+                    if rest.1 > rest.0 {
+                        merged.push(rest);
+                    }
+                    continue;
+                }
+            }
+            merged.push(r);
+        }
+        for (from, to, rev) in merged.into_iter().rev() {
+            let (b0, o0, b1, o1) = (from.0, from.1, to.0, to.1);
+            if b0 >= paras.len() || b1 >= paras.len() {
+                continue;
+            }
+            let (pieces, _) = self.deleted_pieces_in(paras, b0, o0, b1, o1, rev);
+            let kept = pieces.len() > 1 || !pieces[0].text.is_empty();
+            delete_range_in_vec(paras, b0, o0, b1, o1);
+            if kept {
+                let id = self.deletions.next_id();
+                self.deletions.set(id, Some(Deletion { rev, pieces }));
+                let a = self.attrs.intern(CharAttrs { deleted: Some(id), ..Default::default() });
+                splice_in_para(&mut paras[b0], o0, 0, &OBJECT_CHAR.to_string(), &[(0, a)]);
+            }
+        }
     }
 
     /// Turns text read as deleted into tombstones, for readers of formats that
@@ -226,14 +426,24 @@ impl TextDoc {
 
     /// The tracked changes in the text, in document order.
     pub fn changes(&self) -> Vec<Change> {
+        if self.revisions.is_empty() {
+            return Vec::new();
+        }
+        let paras: Vec<&Para> = self.blocks.iter().filter_map(|b| b.as_para()).collect();
+        self.para_slice_changes(&paras)
+    }
+
+    fn para_slice_changes(&self, paras: &[&Para]) -> Vec<Change> {
         let mut out: Vec<Change> = Vec::new();
         if self.revisions.is_empty() {
             return out;
         }
-        for (b, bl) in self.blocks.iter().enumerate() {
-            let Some(p) = bl.as_para() else { continue };
+        for (b, &p) in paras.iter().enumerate() {
             if let Some(r) = p.props.rev {
                 out.push(Change { kind: ChangeKind::InsertBreak, rev: r, from: (b, 0), to: (b, 0) });
+            }
+            if let Some(pf) = &p.props.fmt {
+                out.push(Change { kind: ChangeKind::Format, rev: pf.rev, from: (b, 0), to: (b, 0) });
             }
             for (s, e, a) in p.spans() {
                 if s == e {
@@ -241,7 +451,7 @@ impl TextDoc {
                 }
                 let x = self.attrs.get(a);
                 let mut push = |kind: ChangeKind, rev: RevId| match out.last_mut() {
-                    Some(l) if l.kind == kind && l.rev == rev && l.to == (b, s) && !matches!(kind, ChangeKind::Delete(_)) => l.to = (b, e),
+                    Some(l) if l.kind == kind && l.rev == rev && l.to == (b, s) && !matches!(kind, ChangeKind::Delete(_)) && l.from != l.to => l.to = (b, e),
                     _ => out.push(Change { kind, rev, from: (b, s), to: (b, e) }),
                 };
                 if let Some(t) = x.deleted {
@@ -259,6 +469,44 @@ impl TextDoc {
             }
         }
         out
+    }
+
+    /// Tracked changes across body, notes, and headers/footers.
+    pub fn scoped_changes(&self) -> Vec<ScopedChange> {
+        if self.revisions.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for c in self.changes() {
+            out.push(ScopedChange { scope: ChangeScope::Body, change: c });
+        }
+        for (id, note) in self.notes.iter() {
+            let refs: Vec<&Para> = note.paras.iter().collect();
+            for c in self.para_slice_changes(&refs) {
+                out.push(ScopedChange { scope: ChangeScope::Note(id), change: c });
+            }
+        }
+        for slot in MarginSlot::ALL {
+            if let Some(hf) = self.margin_slot(slot) {
+                let refs: Vec<&Para> = hf.paras.iter().collect();
+                for c in self.para_slice_changes(&refs) {
+                    out.push(ScopedChange { scope: ChangeScope::Margin(slot), change: c });
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns the header/footer stored in `slot`, if present.
+    pub fn margin_slot(&self, slot: MarginSlot) -> Option<&HeaderFooter> {
+        match slot {
+            MarginSlot::DefaultHeader => self.header.as_ref(),
+            MarginSlot::DefaultFooter => self.footer.as_ref(),
+            MarginSlot::FirstHeader => self.first_page.as_ref().and_then(|m| m.header.as_ref()),
+            MarginSlot::FirstFooter => self.first_page.as_ref().and_then(|m| m.footer.as_ref()),
+            MarginSlot::EvenHeader => self.even_pages.as_ref().and_then(|m| m.header.as_ref()),
+            MarginSlot::EvenFooter => self.even_pages.as_ref().and_then(|m| m.footer.as_ref()),
+        }
     }
 
     /// The text of paragraphs `b0..=b1` between the offsets as deletion pieces,
@@ -421,10 +669,84 @@ impl TextDoc {
         vec![TextOp::Restyle { block: block as u32, start, end, runs }]
     }
 
-    /// Ops that accept or reject every change whose revision `pick` takes, last
-    /// paragraph first so each op's positions are still those it was built on.
+    /// Ops that change paragraph `block`'s style and/or direct properties under revision `rev`:
+    /// keeps the prior formatting in `props.fmt` unless reverted back to baseline.
+    pub fn tracked_para_ops(&self, block: usize, style: StyleId, mut props: ParaProps, rev: RevId) -> Vec<TextOp> {
+        let Some(p) = self.para(block) else { return Vec::new() };
+        if style as usize >= self.styles.styles.len() {
+            return Vec::new();
+        }
+        if p.props.rev.is_some_and(|r| self.same_author(r, rev)) {
+            props.rev = p.props.rev;
+            props.fmt = p.props.fmt.clone();
+            return vec![TextOp::SetPara { block: block as u32, style, props }];
+        }
+        let (base_style, base_props, track_rev) = match &p.props.fmt {
+            Some(old) => (old.style, (*old.props).clone(), old.rev),
+            None => {
+                let mut cur = p.props.clone();
+                cur.fmt = None;
+                (p.style, cur, rev)
+            }
+        };
+        let mut compare_new = props.clone();
+        compare_new.rev = base_props.rev;
+        compare_new.fmt = None;
+        if style == base_style && compare_new == base_props {
+            props.fmt = None;
+            props.rev = p.props.rev;
+        } else {
+            props.rev = p.props.rev;
+            let mut clean_base = base_props;
+            clean_base.fmt = None;
+            props.fmt = Some(Arc::new(ParaFmtChange {
+                rev: track_rev,
+                style: base_style,
+                props: Box::new(clean_base),
+            }));
+        }
+        vec![TextOp::SetPara { block: block as u32, style, props }]
+    }
+
+    /// Ops that accept or reject every change whose revision `pick` takes, across
+    /// body, notes, and headers/footers.
     pub fn resolve_ops(&mut self, how: Resolve, pick: impl Fn(RevId) -> bool) -> Vec<TextOp> {
-        self.resolve_range_ops(how, pick, (0, 0), (usize::MAX, u32::MAX))
+        let mut ops = self.resolve_range_ops(how, &pick, (0, 0), (usize::MAX, u32::MAX));
+        let mut temp = self.clone();
+        // Also resolve tracked changes inside notes and margin headers/footers.
+        let note_ids: Vec<NoteId> = temp.notes.iter().map(|(id, _)| id).collect();
+        for id in note_ids {
+            if let Some(mut note) = temp.notes.get(id).map(|a| (**a).clone()) {
+                let mut dropped_dels = Vec::new();
+                if resolve_para_vec(&mut temp, &mut note.paras, how, &pick, &mut dropped_dels, None) {
+                    for t in dropped_dels {
+                        ops.push(TextOp::SetDeletion { id: t, del: None });
+                    }
+                    ops.push(TextOp::SetNote { id, note: Some(note) });
+                }
+            }
+        }
+        let mut hdr = temp.header.clone();
+        let mut ftr = temp.footer.clone();
+        let mut fp = temp.first_page.clone();
+        let mut ep = temp.even_pages.clone();
+        let mut margin_changed = false;
+        let mut margin_dels = Vec::new();
+        let (fh, ff) = fp.as_mut().map_or((None, None), |m| (m.header.as_mut(), m.footer.as_mut()));
+        let (eh, ef) = ep.as_mut().map_or((None, None), |m| (m.header.as_mut(), m.footer.as_mut()));
+        for hf in [hdr.as_mut(), ftr.as_mut(), fh, ff, eh, ef].into_iter().flatten() {
+            if resolve_para_vec(&mut temp, &mut hf.paras, how, &pick, &mut margin_dels, None) {
+                refresh_hf_text(&temp, hf);
+                margin_changed = true;
+            }
+        }
+        if margin_changed {
+            for t in margin_dels {
+                ops.push(TextOp::SetDeletion { id: t, del: None });
+            }
+            ops.push(TextOp::SetMargins { header: hdr, footer: ftr, first_page: fp, even_pages: ep });
+        }
+        ops
     }
 
     /// [`TextDoc::resolve_ops`] for the changes inside (`from`)..=(`to`) only: a
@@ -441,10 +763,26 @@ impl TextDoc {
             let _ = id;
             let spans: Vec<(u32, u32, AttrId)> = p.spans().filter(|s| s.0 < s.1).collect();
             let break_picked = props.rev.is_some_and(&pick) && inside(b, 0, 0);
-            if break_picked && how == Resolve::Accept {
-                let mut q = props.clone();
-                q.rev = None;
-                ops.push(TextOp::SetPara { block: b as u32, style, props: q });
+            let fmt_picked = props.fmt.as_ref().filter(|f| pick(f.rev)).cloned().filter(|_| inside(b, 0, 0));
+            if (break_picked && how == Resolve::Accept) || fmt_picked.is_some() {
+                match (fmt_picked.as_ref(), how) {
+                    (Some(pf), Resolve::Reject) => {
+                        let mut q = (*pf.props).clone();
+                        q.fmt = None;
+                        q.rev = props.rev;
+                        ops.push(TextOp::SetPara { block: b as u32, style: pf.style, props: q });
+                    }
+                    _ => {
+                        let mut q = props.clone();
+                        if break_picked && how == Resolve::Accept {
+                            q.rev = None;
+                        }
+                        if fmt_picked.is_some() && how == Resolve::Accept {
+                            q.fmt = None;
+                        }
+                        ops.push(TextOp::SetPara { block: b as u32, style, props: q });
+                    }
+                }
             }
             for &(s, e, a) in spans.iter().rev() {
                 if !inside(b, s, e) {
@@ -946,10 +1284,20 @@ impl TextDoc {
             }
             k += 1;
         }
-        // Formatting: one edit per revision and change, wherever it is.
+        // Formatting: one edit per revision and change, wherever it is (including paragraph formatting).
         let mut fmt: Vec<(RevId, String, Vec<((usize, u32), (usize, u32))>)> = Vec::new();
         for c in formats {
             let Some(p) = self.para(c.from.0) else { continue };
+            if c.from == c.to && c.from.1 == 0 {
+                if let Some(pf) = &p.props.fmt {
+                    let what = para_fmt_diff(&self.styles, pf.style, &pf.props, p.style, &p.props);
+                    match fmt.iter_mut().find(|f| f.0 == c.rev && f.1 == what) {
+                        Some(f) => f.2.push((c.from, c.to)),
+                        None => fmt.push((c.rev, what, vec![(c.from, c.to)])),
+                    }
+                }
+                continue;
+            }
             let a = self.attrs.get(p.attr_at(c.from.1));
             let Some(m) = a.fmt else { continue };
             let what = fmt_diff(self.attrs.get(m.old), a);
@@ -965,7 +1313,10 @@ impl TextDoc {
         }
         for (rev, what, ranges) in fmt {
             let n = ranges.len();
-            let summary = if n == 1 {
+            let is_para = ranges[0].0 == ranges[0].1 && ranges[0].0 .1 == 0;
+            let summary = if is_para {
+                if n == 1 { what } else { format!("{what} ({n} paragraphs)") }
+            } else if n == 1 {
                 let (_, t) = self.old_new(ranges[0].0, ranges[0].1, rev);
                 format!("{what}: {}", quote(&t))
             } else {
@@ -1063,6 +1414,471 @@ impl TextDoc {
         }
         ops
     }
+
+    /// Grouped edits across body, notes, and headers/footers.
+    pub fn scoped_edits(&self) -> Vec<ScopedEdit> {
+        let mut out: Vec<ScopedEdit> = self.edits().into_iter().map(|edit| ScopedEdit { scope: ChangeScope::Body, edit }).collect();
+        for (id, note) in self.notes.iter() {
+            for edit in self.edits_in_paras(&note.paras) {
+                out.push(ScopedEdit { scope: ChangeScope::Note(id), edit });
+            }
+        }
+        for slot in MarginSlot::ALL {
+            if let Some(hf) = self.margin_slot(slot) {
+                for edit in self.edits_in_paras(&hf.paras) {
+                    out.push(ScopedEdit { scope: ChangeScope::Margin(slot), edit });
+                }
+            }
+        }
+        out
+    }
+
+    /// Sorted unique revision authors present in the document.
+    pub fn review_authors(&self) -> Vec<String> {
+        let mut authors = std::collections::BTreeSet::new();
+        for (_, r) in self.revisions.iter() {
+            if !r.author.is_empty() {
+                authors.insert(r.author.to_string());
+            }
+        }
+        authors.into_iter().collect()
+    }
+
+    /// Scoped edits filtered to `author` (`None` = all authors).
+    pub fn scoped_edits_for_author(&self, author: Option<&str>) -> Vec<ScopedEdit> {
+        let mut all = self.scoped_edits();
+        if let Some(a) = author.filter(|s| !s.is_empty()) {
+            all.retain(|se| self.revisions.get(se.edit.rev).is_some_and(|r| r.author.as_ref() == a));
+        }
+        all
+    }
+
+    /// Ops that accept or reject one [`ScopedEdit`] in body, note, or margin header/footer.
+    pub fn resolve_scoped_edit_ops(&mut self, how: Resolve, se: &ScopedEdit) -> Vec<TextOp> {
+        match se.scope {
+            ChangeScope::Body => self.resolve_edit_ops(how, &se.edit),
+            ChangeScope::Note(id) => {
+                let mut temp = self.clone();
+                let Some(mut note) = temp.notes.get(id).map(|a| (**a).clone()) else { return Vec::new() };
+                let rev = se.edit.rev;
+                let mut dropped = Vec::new();
+                let mut ops = Vec::new();
+                let mut ranges = se.edit.ranges.clone();
+                ranges.sort_by(|a, b| b.0.cmp(&a.0));
+                let mut any = false;
+                for (from, to) in ranges {
+                    any |= resolve_para_vec(&mut temp, &mut note.paras, how, &|r| r == rev, &mut dropped, Some((from, to)));
+                }
+                if any {
+                    for t in dropped {
+                        ops.push(TextOp::SetDeletion { id: t, del: None });
+                    }
+                    ops.push(TextOp::SetNote { id, note: Some(note) });
+                }
+                ops
+            }
+            ChangeScope::Margin(slot) => {
+                let mut temp = self.clone();
+                let rev = se.edit.rev;
+                let mut dropped = Vec::new();
+                let mut ranges = se.edit.ranges.clone();
+                ranges.sort_by(|a, b| b.0.cmp(&a.0));
+                let mut hdr = temp.header.clone();
+                let mut ftr = temp.footer.clone();
+                let mut fp = temp.first_page.clone();
+                let mut ep = temp.even_pages.clone();
+                let target = match slot {
+                    MarginSlot::DefaultHeader => hdr.as_mut(),
+                    MarginSlot::DefaultFooter => ftr.as_mut(),
+                    MarginSlot::FirstHeader => fp.as_mut().and_then(|m| m.header.as_mut()),
+                    MarginSlot::FirstFooter => fp.as_mut().and_then(|m| m.footer.as_mut()),
+                    MarginSlot::EvenHeader => ep.as_mut().and_then(|m| m.header.as_mut()),
+                    MarginSlot::EvenFooter => ep.as_mut().and_then(|m| m.footer.as_mut()),
+                };
+                let Some(hf) = target else { return Vec::new() };
+                let mut any = false;
+                for (from, to) in ranges {
+                    any |= resolve_para_vec(&mut temp, &mut hf.paras, how, &|r| r == rev, &mut dropped, Some((from, to)));
+                }
+                let mut ops = Vec::new();
+                if any {
+                    refresh_hf_text(&temp, hf);
+                    for t in dropped {
+                        ops.push(TextOp::SetDeletion { id: t, del: None });
+                    }
+                    ops.push(TextOp::SetMargins { header: hdr, footer: ftr, first_page: fp, even_pages: ep });
+                }
+                ops
+            }
+        }
+    }
+
+    /// Grouped edits for an arbitrary slice of paragraphs (notes / headers / footers).
+    fn edits_in_paras(&self, paras: &[Para]) -> Vec<Edit> {
+        if self.revisions.is_empty() || paras.is_empty() {
+            return Vec::new();
+        }
+        let refs: Vec<&Para> = paras.iter().collect();
+        let changes = self.para_slice_changes(&refs);
+        if changes.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for c in changes {
+            let rev = c.rev;
+            let label = match c.kind {
+                ChangeKind::InsertBreak => "new paragraph".to_string(),
+                ChangeKind::Insert => {
+                    let t = slice_visible_in_paras(self, paras, c.from, c.to, Some(rev), true);
+                    format!("inserted {}", quote(&t))
+                }
+                ChangeKind::Delete(t) => {
+                    let txt = self.deletions.get(t).map_or_else(String::new, |d| d.text());
+                    format!("deleted {}", quote(&txt))
+                }
+                ChangeKind::Format => {
+                    if c.from == c.to && c.from.1 == 0 {
+                        paras.get(c.from.0)
+                            .and_then(|p| p.props.fmt.as_ref().map(|pf| para_fmt_diff(&self.styles, pf.style, &pf.props, p.style, &p.props)))
+                            .unwrap_or_else(|| "paragraph formatting".into())
+                    } else {
+                        let txt = slice_visible_in_paras(self, paras, c.from, c.to, None, false);
+                        let what = paras.get(c.from.0)
+                            .and_then(|p| self.attrs.get(p.attr_at(c.from.1)).fmt.map(|m| fmt_diff(self.attrs.get(m.old), self.attrs.get(p.attr_at(c.from.1)))))
+                            .unwrap_or_else(|| "formatting".into());
+                        format!("{what}: {}", quote(&txt))
+                    }
+                }
+            };
+            let kind = match c.kind {
+                ChangeKind::Insert => EditKind::Insert,
+                ChangeKind::InsertBreak => EditKind::Break,
+                ChangeKind::Delete(_) => EditKind::Delete,
+                ChangeKind::Format => EditKind::Format,
+            };
+            out.push(Edit { kind, rev, ranges: vec![(c.from, c.to)], old: String::new(), new: String::new(), minor: false, summary: label });
+        }
+        out
+    }
+
+    fn deleted_pieces_in(&self, paras: &[Para], b0: usize, o0: u32, b1: usize, o1: u32, rev: RevId) -> (Vec<DelPiece>, Vec<DelId>) {
+        let mut pieces = vec![DelPiece::default()];
+        let mut inlined = Vec::new();
+        let push = |pieces: &mut Vec<DelPiece>, text: &str, a: AttrId| {
+            let last = pieces.last_mut().expect("one piece at least");
+            if text.is_empty() {
+                return;
+            }
+            let at = last.text.len() as u32;
+            if last.runs.last().map(|r| r.1) != Some(a) {
+                last.runs.push((at, a));
+            }
+            last.text.push_str(text);
+        };
+        for b in b0..=b1 {
+            let Some(p) = paras.get(b) else { continue };
+            if b > b0 && !p.props.rev.is_some_and(|r| self.same_author(r, rev)) {
+                pieces.push(DelPiece { para: Some((p.id, p.style, p.props.clone())), text: String::new(), runs: Vec::new() });
+            }
+            let s0 = if b == b0 { o0 } else { 0 };
+            let e0 = if b == b1 { o1 } else { p.text.len() as u32 };
+            for (s, e, a) in p.spans() {
+                let (s, e) = (s.max(s0), e.min(e0));
+                if s >= e {
+                    continue;
+                }
+                let x = self.attrs.get(a);
+                if let Some(t) = x.deleted {
+                    if let Some(d) = self.deletions.get(t).filter(|d| d.rev == rev) {
+                        inlined.push(t);
+                        for (k, q) in d.pieces.iter().enumerate() {
+                            if k > 0 {
+                                pieces.push(DelPiece { para: q.para.clone(), text: String::new(), runs: Vec::new() });
+                            }
+                            for (i, &(qs, qa)) in q.runs.iter().enumerate() {
+                                let qe = q.runs.get(i + 1).map_or(q.text.len() as u32, |r| r.0);
+                                push(&mut pieces, &q.text[qs as usize..qe as usize], qa);
+                            }
+                        }
+                        continue;
+                    }
+                }
+                if x.deleted.is_none() && x.rev.is_some_and(|r| self.same_author(r, rev)) {
+                    continue;
+                }
+                push(&mut pieces, &p.text[s as usize..e as usize], a);
+            }
+        }
+        for p in pieces.iter_mut() {
+            if p.runs.is_empty() {
+                p.runs.push((0, 0));
+            }
+        }
+        (pieces, inlined)
+    }
+}
+
+fn para_fmt_diff(styles: &crate::model::StyleSheet, old_style: StyleId, old_props: &ParaProps, new_style: StyleId, new_props: &ParaProps) -> String {
+    let mut parts = Vec::new();
+    if old_style != new_style {
+        let name = styles.styles.get(new_style as usize).map_or("style", |s| s.name.as_ref());
+        parts.push(format!("style {name}"));
+    }
+    if old_props.align != new_props.align {
+        let a = match new_props.align {
+            Some(crate::model::Align::Start) => "aligned start",
+            Some(crate::model::Align::Center) => "centered",
+            Some(crate::model::Align::End) => "aligned end",
+            Some(crate::model::Align::Justify) => "justified",
+            None => "default alignment",
+        };
+        parts.push(a.to_string());
+    }
+    if old_props.indent_start != new_props.indent_start || old_props.first_line != new_props.first_line {
+        parts.push("indent".into());
+    }
+    if old_props.space_before != new_props.space_before || old_props.space_after != new_props.space_after || old_props.line_spacing != new_props.line_spacing {
+        parts.push("spacing".into());
+    }
+    if old_props.borders != new_props.borders {
+        parts.push("borders".into());
+    }
+    if old_props.shading != new_props.shading {
+        parts.push("shading".into());
+    }
+    if parts.is_empty() {
+        "paragraph formatting".into()
+    } else {
+        parts.join(", ")
+    }
+}
+
+fn slice_visible_in_paras(doc: &TextDoc, paras: &[Para], from: (usize, u32), to: (usize, u32), only_rev: Option<RevId>, _is_ins: bool) -> String {
+    let mut s = String::new();
+    for b in from.0..=to.0 {
+        let Some(p) = paras.get(b) else { break };
+        if b > from.0 {
+            s.push(' ');
+        }
+        let s0 = if b == from.0 { from.1 } else { 0 };
+        let e0 = if b == to.0 { to.1 } else { p.text.len() as u32 };
+        for (a, e, at) in p.spans() {
+            let (a, e) = (a.max(s0), e.min(e0));
+            if a >= e {
+                continue;
+            }
+            let x = doc.attrs.get(at);
+            if x.deleted.is_some() || x.conflict.is_some() {
+                continue;
+            }
+            if only_rev.is_some_and(|r| x.rev != Some(r)) {
+                continue;
+            }
+            s.push_str(&p.text[a as usize..e as usize]);
+        }
+    }
+    s
+}
+
+fn refresh_hf_text(doc: &TextDoc, hf: &mut HeaderFooter) {
+    let mut out = String::new();
+    for (i, p) in hf.paras.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        for (s, e, a) in p.spans() {
+            if s < e && doc.attrs.get(a).deleted.is_none() {
+                out.push_str(&p.text[s as usize..e as usize]);
+            }
+        }
+    }
+    hf.text = out;
+}
+
+fn splice_in_para(p: &mut Para, at: u32, del: u32, ins_text: &str, ins_runs: &[(u32, AttrId)]) {
+    let end = at.saturating_add(del).min(p.text.len() as u32);
+    if !p.text.is_char_boundary(at as usize) || !p.text.is_char_boundary(end as usize) {
+        return;
+    }
+    let after = p.attr_at(end);
+    p.text.replace_range(at as usize..end as usize, ins_text);
+    let n = ins_text.len() as u32;
+    let mut runs: Vec<(u32, AttrId)> = p.runs.iter().copied().filter(|r| r.0 < at || (r.0 == 0 && at == 0 && ins_text.is_empty())).collect();
+    if ins_text.is_empty() {
+        // none
+    } else if ins_runs.is_empty() {
+        let a = if at > 0 { p.attr_at(at) } else { after };
+        runs.push((at, a));
+    } else {
+        for &(s, a) in ins_runs {
+            runs.push((at + s, a));
+        }
+    }
+    runs.push((at + n, after));
+    for &(s, a) in p.runs.iter().filter(|r| r.0 > end) {
+        runs.push((s - del + n, a));
+    }
+    runs.sort_by_key(|r| r.0);
+    p.runs = runs;
+    p.normalize();
+}
+
+fn restyle_in_para(p: &mut Para, start: u32, end: u32, new_attr: AttrId) {
+    let after = p.attr_at(end);
+    let mut v: Vec<(u32, AttrId)> = p.runs.iter().copied().filter(|r| r.0 < start).collect();
+    v.push((start, new_attr));
+    if end < p.text.len() as u32 || start == end {
+        v.push((end, after));
+    }
+    v.extend(p.runs.iter().copied().filter(|r| r.0 > end));
+    v.sort_by_key(|r| r.0);
+    let mut w: Vec<(u32, AttrId)> = Vec::with_capacity(v.len());
+    for r in v {
+        match w.last_mut() {
+            Some(l) if l.0 == r.0 => *l = r,
+            _ => w.push(r),
+        }
+    }
+    p.runs = w;
+    p.normalize();
+}
+
+fn delete_range_in_vec(paras: &mut Vec<Para>, b0: usize, o0: u32, b1: usize, o1: u32) {
+    if b0 >= paras.len() || b1 >= paras.len() || (b1, o1) <= (b0, o0) {
+        return;
+    }
+    if b0 == b1 {
+        let end = o1.min(paras[b0].text.len() as u32);
+        splice_in_para(&mut paras[b0], o0, end.saturating_sub(o0), "", &[]);
+        return;
+    }
+    let tail_text = paras[b1].text[o1 as usize..].to_string();
+    let tail_runs: Vec<(u32, AttrId)> = paras[b1].spans().filter(|s| s.1 > o1).map(|(s, _, a)| (s.saturating_sub(o1), a)).collect();
+    let p0_del = (paras[b0].text.len() as u32).saturating_sub(o0);
+    splice_in_para(&mut paras[b0], o0, p0_del, &tail_text, &tail_runs);
+    paras.drain(b0 + 1..=b1);
+}
+
+fn restore_pieces_in_vec(paras: &mut Vec<Para>, b: usize, at: u32, len: u32, pieces: &[DelPiece]) {
+    if b >= paras.len() || pieces.is_empty() {
+        return;
+    }
+    let first = &pieces[0];
+    let first_runs: &[(u32, AttrId)] = if first.text.is_empty() { &[] } else { &first.runs };
+    splice_in_para(&mut paras[b], at, len, &first.text, first_runs);
+    let mut cur_b = b;
+    let mut pos = at + first.text.len() as u32;
+    for q in &pieces[1..] {
+        let (id, style, props) = q.para.clone().unwrap_or((0, 0, ParaProps::default()));
+        let n = paras[cur_b].text.len() as u32;
+        let tail_runs: Vec<(u32, AttrId)> = paras[cur_b].spans().filter(|s| s.1 > pos).map(|(s, _, a)| (s.saturating_sub(pos), a)).collect();
+        let tail = paras[cur_b].text.split_off(pos as usize);
+        let typing = paras[cur_b].attr_at(pos);
+        paras[cur_b].runs.retain(|r| r.0 < pos || r.0 == 0);
+        if pos == 0 {
+            paras[cur_b].runs = vec![(0, typing)];
+        }
+        paras[cur_b].normalize();
+        let mut np = Para { id, text: tail, runs: tail_runs, style, props };
+        np.normalize();
+        if !q.text.is_empty() {
+            splice_in_para(&mut np, 0, 0, &q.text, &q.runs);
+        }
+        let _ = n;
+        cur_b += 1;
+        paras.insert(cur_b, np);
+        pos = q.text.len() as u32;
+    }
+}
+
+fn resolve_para_vec(doc: &mut TextDoc, paras: &mut Vec<Para>, how: Resolve, pick: &impl Fn(RevId) -> bool, dropped_dels: &mut Vec<DelId>, range: Option<((usize, u32), (usize, u32))>) -> bool {
+    let mut changed = false;
+    let inside = |b: usize, s: u32, e: u32| range.is_none_or(|(from, to)| from <= (b, s) && (b, e) <= to);
+    let lo = range.map_or(0, |(from, _)| from.0);
+    let hi = range.map_or(paras.len(), |(_, to)| to.0.saturating_add(1).min(paras.len()));
+    for b in (lo..hi).rev() {
+        let break_picked = paras[b].props.rev.is_some_and(pick) && inside(b, 0, 0);
+        if break_picked && how == Resolve::Accept {
+            paras[b].props.rev = None;
+            changed = true;
+        }
+        if let Some(pf) = paras[b].props.fmt.as_ref().filter(|f| pick(f.rev)).cloned().filter(|_| inside(b, 0, 0)) {
+            match how {
+                Resolve::Accept => paras[b].props.fmt = None,
+                Resolve::Reject => {
+                    let cur_rev = paras[b].props.rev;
+                    paras[b].style = pf.style;
+                    paras[b].props = (*pf.props).clone();
+                    paras[b].props.rev = cur_rev;
+                    paras[b].props.fmt = None;
+                }
+            }
+            changed = true;
+        }
+        let spans: Vec<(u32, u32, AttrId)> = paras[b].spans().filter(|s| s.0 < s.1).collect();
+        for &(s, e, a) in spans.iter().rev() {
+            if !inside(b, s, e) {
+                continue;
+            }
+            let x = doc.attrs.get(a).clone();
+            if let Some(t) = x.deleted {
+                let Some(d) = doc.deletions.get(t).cloned() else { continue };
+                if !pick(d.rev) {
+                    continue;
+                }
+                match how {
+                    Resolve::Accept => splice_in_para(&mut paras[b], s, e - s, "", &[]),
+                    Resolve::Reject => {
+                        let pieces = doc.resolve_pieces(&d.pieces, how, pick, 0);
+                        restore_pieces_in_vec(paras, b, s, e - s, &pieces);
+                    }
+                }
+                doc.deletions.set(t, None);
+                dropped_dels.push(t);
+                changed = true;
+                continue;
+            }
+            if how == Resolve::Reject && x.rev.is_some_and(pick) {
+                splice_in_para(&mut paras[b], s, e - s, "", &[]);
+                changed = true;
+                continue;
+            }
+            let mut y = x.clone();
+            if let Some(m) = x.fmt.filter(|m| pick(m.rev)) {
+                match how {
+                    Resolve::Accept => y.fmt = None,
+                    Resolve::Reject => {
+                        let mut old = doc.attrs.get(m.old).clone();
+                        old.comments = x.comments.clone();
+                        old.rev = x.rev;
+                        y = old;
+                    }
+                }
+            }
+            if how == Resolve::Accept && x.rev.is_some_and(pick) {
+                y.rev = None;
+            }
+            if y != x {
+                let ya = doc.attrs.intern(y);
+                restyle_in_para(&mut paras[b], s, e, ya);
+                changed = true;
+            }
+        }
+        if break_picked && how == Resolve::Reject && b > 0 && b < paras.len() {
+            let second = paras.remove(b);
+            let at = paras[b - 1].text.len() as u32;
+            let empty_first = paras[b - 1].text.is_empty();
+            paras[b - 1].text.push_str(&second.text);
+            if empty_first {
+                paras[b - 1].runs = second.runs;
+            } else if !second.text.is_empty() {
+                paras[b - 1].runs.extend(second.runs.into_iter().map(|(s, a)| (s + at, a)));
+            }
+            paras[b - 1].normalize();
+            changed = true;
+        }
+    }
+    changed
 }
 
 #[cfg(test)]
@@ -1407,5 +2223,73 @@ mod tests {
         h.run(&mut d, "accept", ops);
         assert_eq!(d.edits().len(), 3);
         assert_eq!(d.visible_text()[4], "");
+    }
+
+    #[test]
+    fn para_format_notes_margins_and_author_filter_review() {
+        let mut d = doc();
+        let (ann, ops) = d.add_revision_ops(Revision { set: 1, author: "Ann".into(), date: "2026-11-30".into(), name: "".into() });
+        for op in ops {
+            op.apply(&mut d);
+        }
+        let (ben, ops) = d.add_revision_ops(Revision { set: 2, author: "Ben".into(), date: "2026-11-30".into(), name: "".into() });
+        for op in ops {
+            op.apply(&mut d);
+        }
+        // Paragraph formatting tracked change in body.
+        let mut props = d.para(0).unwrap().props.clone();
+        props.align = Some(crate::model::Align::Center);
+        for op in d.tracked_para_ops(0, 0, props, ann) {
+            op.apply(&mut d);
+        }
+        assert!(d.edits().iter().any(|e| e.kind == EditKind::Format && e.summary.contains("centered")));
+
+        // Tracked insertion + deletion inside a footnote.
+        let ann_attr = d.with_rev(0, ann);
+        let ben_attr = d.with_rev(0, ben);
+        let nid = d.notes.len() as NoteId;
+        let mut note_para = Para::new(d.new_id(), "Note added deleted", 0);
+        note_para.runs = vec![(0, 0), (5, ann_attr), (11, 0)];
+        let mut note_paras = vec![note_para];
+        d.make_para_deletions(&mut note_paras, vec![((0, 11), (0, 18), ben)]);
+        TextOp::SetNote { id: nid, note: Some(crate::model::Note { kind: crate::model::NoteKind::Foot, paras: note_paras }) }.apply(&mut d);
+        let note_anchor = d.attrs.intern(CharAttrs { note: Some(nid), ..Default::default() });
+        TextOp::Splice { block: 0, at: 0, del: 0, ins: Fragment { text: OBJECT_CHAR.to_string(), runs: vec![(0, note_anchor)] } }.apply(&mut d);
+
+        // Tracked insertion inside header.
+        let hdr_para = Para { id: d.new_id(), text: "Draft Header".into(), runs: vec![(0, ben_attr), (5, 0)], style: 0, props: ParaProps::default() };
+        TextOp::SetMargins {
+            header: Some(HeaderFooter { text: "Draft Header".into(), align: crate::model::Align::Start, paras: vec![hdr_para] }),
+            footer: None,
+            first_page: None,
+            even_pages: None,
+        }.apply(&mut d);
+
+        assert_eq!(d.review_authors(), vec!["Ann", "Ben"]);
+        assert_eq!(d.live_deletions().len(), 1);
+        let ann_edits = d.scoped_edits_for_author(Some("Ann"));
+        assert_eq!(ann_edits.len(), 2, "{ann_edits:?}");
+        let ben_edits = d.scoped_edits_for_author(Some("Ben"));
+        assert_eq!(ben_edits.len(), 2, "{ben_edits:?}");
+
+        // Expanded brings note deletion text back inline.
+        let ex = d.expanded();
+        let ex_note = ex.doc.notes.get(nid).unwrap();
+        assert!(ex_note.paras[0].text.contains("deleted"), "{}", ex_note.paras[0].text);
+
+        // Rejecting the paragraph formatting edit restores prior alignment.
+        let fmt_edit = ann_edits.iter().find(|se| se.scope == ChangeScope::Body && se.edit.kind == EditKind::Format).unwrap().clone();
+        for op in d.resolve_scoped_edit_ops(Resolve::Reject, &fmt_edit) {
+            op.apply(&mut d);
+        }
+        assert_eq!(d.para(0).unwrap().props.align, None);
+
+        // Accepting all clears notes and header tracked marks too.
+        for op in d.resolve_ops(Resolve::Accept, |_| true) {
+            op.apply(&mut d);
+        }
+        assert!(d.scoped_edits().is_empty(), "{:?}", d.scoped_edits());
+        assert_eq!(d.notes.get(nid).unwrap().paras[0].text, "Note added ");
+        assert_eq!(d.header.as_ref().unwrap().paras[0].text, "Draft Header");
     }
 }

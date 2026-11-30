@@ -32,7 +32,8 @@ use officina_core::container::{ContainerError, ContainerReader, ContainerWriter,
 use officina_core::wire::{Reader, WireError, Writer};
 
 use crate::math::{AccentKind, Equation, MathNode, MathRunKind, MAX_EQUATION_DEPTH, MAX_EQUATION_NODES, MAX_MATH_GROUP_ITEMS, MAX_MATH_TEXT, MAX_MATRIX_COLS, MAX_MATRIX_ROWS};
-use crate::model::{BibSource, BibStyle, IndexEntry, SourceId, SourceKind, MAX_BIB_FIELD, MAX_BIB_SOURCES, MAX_BIB_TAG, MAX_BIB_YEAR, MAX_INDEX_TEXT, NoteNumFormat, NoteOptions, NoteRestart, NoteSeparator, NoteSettings, Bookmark, bookmark_name_ok, MAX_BOOKMARKS, MAX_BOOKMARK_NAME, TocOptions, TocStyle, CellBorders, CellLook, CellPad, RowLook, VAlign, TableBorders, TableLook, TableStyle, RegionLook, MAX_TABLES, MAX_TABLE_STYLES, MAX_CELL_PAD, MAX_TWIPS_TABLE, MAX_CELLS, Border, BorderStyle, ParaBorders, DropCap, DROP_CAP_LINES, MAX_BORDER_WIDTH, MAX_BORDER_SPACE, ListDef, ListLevel, NumFormat, MAX_LEVEL_TEXT, MAX_LIST_START, MAX_LIST_DEFS, LineNumbering, LineRestart, Settings, PageBorders, Watermark, MAX_WATERMARK_TEXT, Caps, MAX_SPACING, SCALE_RANGE, EFFECTS, Float, Wrap, Rel, HAlign, MAX_FLOAT_OFFSET, Section, SectionStart, MAX_COLUMNS, Comment, Field, CommentId, DelId, DelPiece, Deletion, FmtChange, RevId, Revision, MAX_DELETIONS, MAX_DELETION_TEXT, MAX_CONFLICTS, ConflictId, TabStop, TabAlign, Leader, MAX_TABS, MAX_REVISIONS, MAX_COMMENTS, MAX_COMMENT_TEXT, Note, NoteId, NoteKind, VertAlign, MAX_NOTES, MAX_NOTE_PARAS, MAX_MARGIN_PARAS, Align, AttrId, CellRef, HeaderFooter, ImageData, ObjectRef, MAX_OBJECT_TWIPS, ListKind, ListRef, MAX_LIST_LEVEL, Block, CharAttrs, LineSpacing, PageSetup, Para, ParaProps, Style, StyleKind, StyleSheet, TextDoc, MAX_STYLES};
+use crate::docprops::{clean_alt, merge_field_name_ok, DocProps, EditRestriction, PasswordVerifier, RestrictionMode, MAX_ALT_TEXT, MAX_MERGE_FIELD, MAX_PROP};
+use crate::model::{BibSource, BibStyle, IndexEntry, ParaFmtChange, SourceId, SourceKind, MAX_BIB_FIELD, MAX_BIB_SOURCES, MAX_BIB_TAG, MAX_BIB_YEAR, MAX_INDEX_TEXT, NoteNumFormat, NoteOptions, NoteRestart, NoteSeparator, NoteSettings, Bookmark, bookmark_name_ok, MAX_BOOKMARKS, MAX_BOOKMARK_NAME, TocOptions, TocStyle, CellBorders, CellLook, CellPad, RowLook, VAlign, TableBorders, TableLook, TableStyle, RegionLook, MAX_TABLES, MAX_TABLE_STYLES, MAX_CELL_PAD, MAX_TWIPS_TABLE, MAX_CELLS, Border, BorderStyle, ParaBorders, DropCap, DROP_CAP_LINES, MAX_BORDER_WIDTH, MAX_BORDER_SPACE, ListDef, ListLevel, NumFormat, MAX_LEVEL_TEXT, MAX_LIST_START, MAX_LIST_DEFS, LineNumbering, LineRestart, Settings, PageBorders, Watermark, MAX_WATERMARK_TEXT, Caps, MAX_SPACING, SCALE_RANGE, EFFECTS, Float, Wrap, Rel, HAlign, MAX_FLOAT_OFFSET, Section, SectionStart, MAX_COLUMNS, Comment, Field, CommentId, DelId, DelPiece, Deletion, FmtChange, RevId, Revision, MAX_DELETIONS, MAX_DELETION_TEXT, MAX_CONFLICTS, ConflictId, TabStop, TabAlign, Leader, MAX_TABS, MAX_REVISIONS, MAX_COMMENTS, MAX_COMMENT_TEXT, Note, NoteId, NoteKind, VertAlign, MAX_NOTES, MAX_NOTE_PARAS, MAX_MARGIN_PARAS, Align, AttrId, CellRef, HeaderFooter, ImageData, ObjectRef, MAX_OBJECT_TWIPS, ListKind, ListRef, MAX_LIST_LEVEL, Block, CharAttrs, LineSpacing, PageSetup, Para, ParaProps, Style, StyleKind, StyleSheet, TextDoc, MAX_STYLES};
 use crate::ops::{Fragment, TextOp};
 use crate::paginate::Checkpoint;
 
@@ -60,6 +61,8 @@ pub const TABLE_STYLES: u16 = 17;
 pub const BOOKMARKS: u16 = 18;
 /// Bibliography sources.
 pub const SOURCES: u16 = 19;
+/// Document properties, Mark as Final, and Restrict Editing lock.
+pub const PROPERTIES: u16 = 20;
 
 /// Largest picture side recorded, pixels.
 pub const MAX_IMAGE_PX: u64 = 1 << 16;
@@ -115,7 +118,7 @@ pub fn encode_attrs(w: &mut Writer, a: &CharAttrs) {
     }
     // Bit 15: a second mask follows (tracked deletions and formatting).
     let float = a.object.and_then(|o| o.float);
-    let ext = a.deleted.is_some() as u16 | (a.fmt.is_some() as u16) << 1 | (a.conflict.is_some() as u16) << 2 | (a.field.is_some() as u16) << 3 | (float.is_some() as u16) << 4 | (a.object.is_some_and(|o| o.shape) as u16) << 5 | (a.lang_ea.is_some() as u16) << 6 | ((look_mask(a) != 0) as u16) << 7 | (a.sequence.is_some() as u16) << 8 | (a.index_entry.is_some() as u16) << 9 | (a.equation.is_some() as u16) << 10;
+    let ext = a.deleted.is_some() as u16 | (a.fmt.is_some() as u16) << 1 | (a.conflict.is_some() as u16) << 2 | (a.field.is_some() as u16) << 3 | (float.is_some() as u16) << 4 | (a.object.is_some_and(|o| o.shape) as u16) << 5 | (a.lang_ea.is_some() as u16) << 6 | ((look_mask(a) != 0) as u16) << 7 | (a.sequence.is_some() as u16) << 8 | (a.index_entry.is_some() as u16) << 9 | (a.equation.is_some() as u16) << 10 | ((a.object.is_some() && a.alt.is_some()) as u16) << 11 | (a.merge_field.is_some() as u16) << 12;
     if ext != 0 {
         m |= 1 << 15;
     }
@@ -230,6 +233,14 @@ pub fn encode_attrs(w: &mut Writer, a: &CharAttrs) {
     if let Some(eq) = &a.equation {
         encode_equation(w, eq);
     }
+    if a.object.is_some() {
+        if let Some(alt) = &a.alt {
+            w.str(&clean_alt(alt));
+        }
+    }
+    if let Some(mf) = &a.merge_field {
+        w.str(&mf[..mf.floor_char_boundary(MAX_MERGE_FIELD)]);
+    }
 }
 
 /// Which of the letters' look fields are set (ext bit 7's own mask).
@@ -240,7 +251,7 @@ fn look_mask(a: &CharAttrs) -> u8 {
 pub fn decode_attrs(r: &mut Reader) -> Result<CharAttrs, WireError> {
     let m = r.u16()?;
     let ext = if m >> 15 != 0 { r.u16()? } else { 0 };
-    if ext >> 11 != 0 || (m >> 15 != 0 && ext == 0) || (ext >> 4 & 3 != 0 && m & (1 << 10) == 0) {
+    if ext >> 13 != 0 || (m >> 15 != 0 && ext == 0) || (ext >> 4 & 3 != 0 && m & (1 << 10) == 0) || (ext & (1 << 11) != 0 && m & (1 << 10) == 0) {
         return Err(WireError::Invalid("attribute mask"));
     }
     let on = |i: u32| m & (1 << i) != 0;
@@ -456,6 +467,22 @@ pub fn decode_attrs(r: &mut Reader) -> Result<CharAttrs, WireError> {
             return Err(WireError::Invalid("conflicting inline marker"));
         }
         a.equation = Some(Arc::new(decode_equation(r)?));
+    }
+    if ext & (1 << 11) != 0 {
+        let alt = clean_alt(r.str("alt text", MAX_ALT_TEXT as u64)?);
+        if !alt.is_empty() {
+            a.alt = Some(Arc::from(alt));
+        }
+    }
+    if ext & (1 << 12) != 0 {
+        if a.object.is_some() || a.note.is_some() || a.field.is_some() || a.sequence.is_some() || a.index_entry.is_some() || a.equation.is_some() {
+            return Err(WireError::Invalid("conflicting inline marker"));
+        }
+        let mf = r.str("merge field", MAX_MERGE_FIELD as u64)?;
+        if !merge_field_name_ok(mf) {
+            return Err(WireError::Invalid("merge field"));
+        }
+        a.merge_field = Some(Arc::from(mf.trim()));
     }
     Ok(a)
 }
@@ -739,7 +766,7 @@ pub fn encode_props(w: &mut Writer, p: &ParaProps) {
     }
     // Bit 15: a second mask follows (tab stops, table of contents entry).
     let more = box_mask(p);
-    let ext = p.tabs.is_some() as u16 | (p.toc.is_some() as u16) << 1 | (p.section.is_some() as u16) << 2 | (p.section.is_some_and(|x| x.page.is_some()) as u16) << 3 | (p.rtl.is_some() as u16) << 4 | ((more != 0) as u16) << 5 | (p.figure_list.is_some() as u16) << 6 | (p.section.is_some_and(|x| x.notes.is_some()) as u16) << 7 | (p.index_list.is_some() as u16) << 8 | (p.bib_list as u16) << 9;
+    let ext = p.tabs.is_some() as u16 | (p.toc.is_some() as u16) << 1 | (p.section.is_some() as u16) << 2 | (p.section.is_some_and(|x| x.page.is_some()) as u16) << 3 | (p.rtl.is_some() as u16) << 4 | ((more != 0) as u16) << 5 | (p.figure_list.is_some() as u16) << 6 | (p.section.is_some_and(|x| x.notes.is_some()) as u16) << 7 | (p.index_list.is_some() as u16) << 8 | (p.bib_list as u16) << 9 | (p.fmt.is_some() as u16) << 10;
     if ext != 0 {
         m |= 1 << 15;
     }
@@ -898,6 +925,13 @@ pub fn encode_props(w: &mut Writer, p: &ParaProps) {
     }
     if let Some(lvl) = p.index_list {
         w.u8(lvl.min(2));
+    }
+    if let Some(fmt) = &p.fmt {
+        w.var(fmt.rev as u64);
+        w.u16(fmt.style);
+        let mut clean = (*fmt.props).clone();
+        clean.fmt = None;
+        encode_props(w, &clean);
     }
 }
 
@@ -1367,6 +1401,68 @@ fn decode_bib_source(r: &mut Reader) -> Result<BibSource, WireError> {
     Ok(src)
 }
 
+fn encode_doc_props(w: &mut Writer, p: &DocProps) {
+    let p = p.bounded();
+    w.str(&p.title);
+    w.str(&p.subject);
+    w.str(&p.author);
+    w.str(&p.keywords);
+    w.str(&p.category);
+    w.str(&p.comments);
+    let flags = p.marked_final as u8
+        | (p.protection.is_some() as u8) << 1
+        | (p.protection.as_ref().is_some_and(|x| x.verifier.is_some()) as u8) << 2;
+    w.u8(flags);
+    if let Some(prot) = &p.protection {
+        w.u8(prot.mode as u8);
+        if let Some(v) = &prot.verifier {
+            for &b in &v.salt {
+                w.u8(b);
+            }
+            for &b in &v.hash {
+                w.u8(b);
+            }
+        }
+    }
+}
+
+fn decode_doc_props(r: &mut Reader) -> Result<DocProps, WireError> {
+    let cap = MAX_PROP as u64;
+    let mut p = DocProps {
+        title: r.str("title", cap)?.to_string(),
+        subject: r.str("subject", cap)?.to_string(),
+        author: r.str("author", cap)?.to_string(),
+        keywords: r.str("keywords", cap)?.to_string(),
+        category: r.str("category", cap)?.to_string(),
+        comments: r.str("comments", cap)?.to_string(),
+        marked_final: false,
+        protection: None,
+    };
+    let flags = r.u8()?;
+    if flags >> 3 != 0 || ((flags & 4 != 0) && (flags & 2 == 0)) {
+        return Err(WireError::Invalid("properties flags"));
+    }
+    p.marked_final = flags & 1 != 0;
+    if flags & 2 != 0 {
+        let mode = RestrictionMode::from_tag(r.u8()?).ok_or(WireError::Invalid("restriction mode"))?;
+        let verifier = if flags & 4 != 0 {
+            let mut salt = [0u8; 16];
+            for b in &mut salt {
+                *b = r.u8()?;
+            }
+            let mut hash = [0u8; 32];
+            for b in &mut hash {
+                *b = r.u8()?;
+            }
+            Some(PasswordVerifier { salt, hash })
+        } else {
+            None
+        };
+        p.protection = Some(EditRestriction { mode, verifier });
+    }
+    Ok(p.bounded())
+}
+
 fn encode_note_settings(w: &mut Writer, n: NoteSettings) {
     let n = n.bounded();
     w.u8(match n.format {
@@ -1545,9 +1641,13 @@ pub fn decode_settings(r: &mut Reader) -> Result<Settings, WireError> {
 const MAX_TWIPS: i64 = 31_680;
 
 pub fn decode_props(r: &mut Reader) -> Result<ParaProps, WireError> {
+    decode_props_inner(r, true)
+}
+
+fn decode_props_inner(r: &mut Reader, allow_fmt: bool) -> Result<ParaProps, WireError> {
     let m = r.u16()?;
     let ext = if m >> 15 != 0 { r.u16()? } else { 0 };
-    if ext >> 10 != 0 || ((ext & 8 != 0 || ext & 128 != 0) && ext & 4 == 0) || (m >> 15 != 0 && ext == 0) {
+    if ext >> 11 != 0 || ((ext & 8 != 0 || ext & 128 != 0) && ext & 4 == 0) || (m >> 15 != 0 && ext == 0) || (!allow_fmt && ext & (1 << 10) != 0) {
         return Err(WireError::Invalid("paragraph mask"));
     }
     let more = if ext & 32 != 0 { r.u8()? } else { 0 };
@@ -1773,6 +1873,12 @@ pub fn decode_props(r: &mut Reader) -> Result<ParaProps, WireError> {
         }
         p.bib_list = true;
     }
+    if ext & (1 << 10) != 0 {
+        let rev = r.len("revision", MAX_REVISIONS as u64 - 1)? as RevId;
+        let style = r.u16()?;
+        let old_props = decode_props_inner(r, false)?;
+        p.fmt = Some(Arc::new(ParaFmtChange { rev, style, props: Box::new(old_props) }));
+    }
     Ok(p)
 }
 
@@ -1929,6 +2035,9 @@ fn decode_block(r: &mut Reader, attrs: usize, styles: usize) -> Result<Block, Wi
                 return Err(WireError::Invalid("paragraph style"));
             }
             let props = decode_props(r)?;
+            if props.fmt.as_ref().is_some_and(|f| f.style as usize >= styles) {
+                return Err(WireError::Invalid("paragraph format style"));
+            }
             let text = r.str("paragraph text", MAX_TEXT)?.to_string();
             let runs = decode_runs(r, &text, attrs)?;
             let mut p = Para { id, text, runs, style, props };
@@ -2368,6 +2477,10 @@ pub fn encode_op(op: &TextOp) -> Vec<u8> {
                 }
             }
         }
+        TextOp::SetProperties { props } => {
+            w.u8(25);
+            encode_doc_props(&mut w, props);
+        }
         TextOp::SetConflict { id, alt } => {
             w.u8(14);
             w.var(*id as u64);
@@ -2517,7 +2630,11 @@ pub fn decode_op(b: &[u8], attrs: usize, styles: usize) -> Result<TextOp, WireEr
             if style as usize >= styles {
                 return Err(WireError::Invalid("style"));
             }
-            TextOp::Split { block, at, id, style, props: decode_props(&mut r)? }
+            let props = decode_props(&mut r)?;
+            if props.fmt.as_ref().is_some_and(|f| f.style as usize >= styles) {
+                return Err(WireError::Invalid("paragraph format style"));
+            }
+            TextOp::Split { block, at, id, style, props }
         }
         4 => TextOp::Join { block: u32v(&mut r, "block")? },
         5 => {
@@ -2526,7 +2643,11 @@ pub fn decode_op(b: &[u8], attrs: usize, styles: usize) -> Result<TextOp, WireEr
             if style as usize >= styles {
                 return Err(WireError::Invalid("style"));
             }
-            TextOp::SetPara { block, style, props: decode_props(&mut r)? }
+            let props = decode_props(&mut r)?;
+            if props.fmt.as_ref().is_some_and(|f| f.style as usize >= styles) {
+                return Err(WireError::Invalid("paragraph format style"));
+            }
+            TextOp::SetPara { block, style, props }
         }
         6 => {
             let at = u32v(&mut r, "block")?;
@@ -2704,6 +2825,7 @@ pub fn decode_op(b: &[u8], attrs: usize, styles: usize) -> Result<TextOp, WireEr
             };
             TextOp::SetSource { id, source }
         }
+        25 => TextOp::SetProperties { props: decode_doc_props(&mut r)? },
         _ => return Err(WireError::Invalid("op")),
     };
     if !r.is_empty() {
@@ -2916,6 +3038,11 @@ pub fn save<W: Write>(doc: &TextDoc, checkpoints: &[Checkpoint], out: W) -> io::
         }
         c.add(SOURCES, &w.into_bytes())?;
     }
+    if !doc.props.is_empty() {
+        let mut w = Writer::new();
+        encode_doc_props(&mut w, &doc.props);
+        c.add(PROPERTIES, &w.into_bytes())?;
+    }
 
     if !checkpoints.is_empty() {
         let mut w = Writer::new();
@@ -3086,6 +3213,13 @@ pub fn load(data: &[u8]) -> Result<Loaded, LoadError> {
         }
         if !r.is_empty() {
             return Err(LoadError::Bad("SOURCES chunk"));
+        }
+    }
+    if c.entries().iter().any(|e| e.kind == PROPERTIES) {
+        let mut r = Reader::new(one(PROPERTIES, "PROPERTIES chunk")?);
+        doc.props = decode_doc_props(&mut r)?;
+        if !r.is_empty() {
+            return Err(LoadError::Bad("PROPERTIES chunk"));
         }
     }
 
@@ -3722,6 +3856,54 @@ mod tests {
         pw2.u16(1 << 8);
         pw2.u8(3);
         assert!(decode_props(&mut Reader::new(&pw2.into_bytes())).is_err());
+    }
+
+    #[test]
+    fn properties_alt_merge_field_and_para_fmt_round_trip() {
+        let mut d = TextDoc::new();
+        d.blocks.remove(0);
+        let mut p = DocProps::default();
+        p.title = "Annual Report".into();
+        p.author = "Alice".into();
+        p.marked_final = true;
+        p.protection = Some(EditRestriction::with_salt(RestrictionMode::TrackedChangesOnly, "pass123", [7u8; 16]));
+        d.props = p.clone();
+        let rev = d.revisions.add(Revision { set: 1, author: "Alice".into(), date: "2026-11-30".into(), name: "".into() }).unwrap();
+        let pic = d.attrs.intern(CharAttrs {
+            object: Some(ObjectRef { image: 0, width: 1440, height: 720, float: None, shape: false }),
+            alt: Some("Revenue chart".into()),
+            ..Default::default()
+        });
+        let img = crate::model::ImageData { bytes: Arc::from([1u8, 2, 3]), width: 10, height: 10 };
+        d.images.add(img);
+        let mf = d.attrs.intern(CharAttrs { merge_field: Some("Recipient".into()), ..Default::default() });
+        d.push_para("\u{FFFC} Dear \u{FFFC}", 0, vec![(0, pic), (3, 0), (9, mf)]);
+        let mut para = d.para(0).unwrap().clone();
+        para.props.align = Some(Align::Center);
+        para.props.fmt = Some(Arc::new(ParaFmtChange { rev, style: 0, props: Box::new(ParaProps::default()) }));
+        d.blocks.update(0, |b| *b = Block::Para(para));
+
+        let saved = save_to_vec(&d, &[]);
+        let back = load(&saved).unwrap().doc;
+        assert_eq!(back.props, p);
+        assert!(back.props.protection.as_ref().unwrap().verify("pass123"));
+        let bp = back.para(0).unwrap();
+        assert_eq!(back.attrs.get(bp.attr_at(0)).alt.as_deref(), Some("Revenue chart"));
+        assert_eq!(back.attrs.get(bp.attr_at(9)).merge_field.as_deref(), Some("Recipient"));
+        assert_eq!(bp.props.fmt.as_ref().map(|f| f.rev), Some(rev));
+
+        let op = TextOp::SetProperties { props: p };
+        assert_eq!(decode_op(&encode_op(&op), back.attrs.len(), back.styles.styles.len()).unwrap(), op);
+
+        // Nested ParaFmtChange must be rejected.
+        let mut pw = Writer::new();
+        pw.u16(1 << 15);
+        pw.u16(1 << 10);
+        pw.var(0);
+        pw.u16(0);
+        pw.u16(1 << 15);
+        pw.u16(1 << 10);
+        assert!(decode_props(&mut Reader::new(&pw.into_bytes())).is_err());
     }
 
     #[test]

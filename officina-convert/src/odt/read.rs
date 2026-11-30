@@ -23,6 +23,7 @@
 //! nested more than one deep (their text kept), fields other than page numbers (their
 //! text kept), drawings and charts, embedded objects.
 
+use officina_text::docprops::{clean_alt, clean_prop, merge_field_name_ok, EditRestriction, RestrictionMode};
 use officina_text::model::PageSetup;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -1564,6 +1565,7 @@ impl<'a> Reader<'a> {
                         if let Some(o) = self.odf_shape(x) {
                             let mut b = a.clone();
                             b.object = Some(o);
+                            b.alt = x.child("svg:desc").map(|d| clean_alt(&d.text())).filter(|s| !s.is_empty()).map(|s| Arc::from(s.as_str()));
                             p.push(&OBJECT_CHAR.to_string(), &b);
                         }
                     }
@@ -1586,6 +1588,7 @@ impl<'a> Reader<'a> {
                                 if let Some(o) = self.picture(x) {
                                     let mut b = a.clone();
                                     b.object = Some(o);
+                                    b.alt = x.child("svg:desc").map(|d| clean_alt(&d.text())).filter(|s| !s.is_empty()).map(|s| Arc::from(s.as_str()));
                                     p.push(&OBJECT_CHAR.to_string(), &b);
                                 } else if let Some(t) = x.child("draw:text-box") {
                                     if at == Where::Margin {
@@ -1637,8 +1640,22 @@ impl<'a> Reader<'a> {
                         }
                     }
                     "office:annotation" | "office:annotation-end" => self.rep.note(Kind::Dropped, "comments in notes, headers and footers"),
-                    "text:change" | "text:change-start" | "text:change-end" if at == Where::Body && !self.in_note => self.change_mark(x, p, a),
-                    "text:change" | "text:change-start" | "text:change-end" => self.rep.note(Kind::Approximate, "tracked changes in notes, headers and footers (shown as they stand)"),
+                    "text:change" | "text:change-start" | "text:change-end" if !self.in_shape => self.change_mark(x, p, a),
+                    "text:database-display" if !self.in_shape => {
+                        if let Some(name) = x.attr("text:column-name").map(str::trim).filter(|s| merge_field_name_ok(s)) {
+                            let mut ma = a.clone();
+                            ma.object = None;
+                            ma.note = None;
+                            ma.field = None;
+                            ma.sequence = None;
+                            ma.index_entry = None;
+                            ma.equation = None;
+                            ma.merge_field = Some(Arc::from(name));
+                            p.push(&OBJECT_CHAR.to_string(), &ma);
+                        } else {
+                            self.inline(x, p, a, at);
+                        }
+                    }
                     "text:sequence" if at == Where::Body && !self.in_note && !self.in_shape => {
                         let name = x.attr("text:name").unwrap_or("");
                         let kind = CaptionKind::from_name(name);
@@ -2014,7 +2031,7 @@ impl<'a> Reader<'a> {
             props.space_after = props.space_after.or(Some(0));
         }
         let mut p = Para::default();
-        if !self.in_note {
+        if !self.in_shape {
             // An insertion open across the break before this paragraph.
             if let Some(&(_, r)) = self.ins_open.last() {
                 let same = match (self.last_cell, cell) {
@@ -2676,6 +2693,44 @@ pub fn read(data: &[u8]) -> Result<(TextDoc, Loaded), OdtError> {
         }
         if item(&st, "TabsRelativeToIndent").is_some_and(|x| x.text().trim() == "false") {
             r.tabs_from_indent = false;
+        }
+    }
+    if let Ok(Some(meta_xml)) = part(&archive, "meta.xml") {
+        if let Some(meta) = meta_xml.child("office:meta") {
+            let take = |tag: &str, nl: bool| -> String {
+                meta.child(tag).map(|x| clean_prop(&x.text(), nl)).unwrap_or_default()
+            };
+            r.doc.props.title = take("dc:title", false);
+            r.doc.props.subject = take("dc:subject", false);
+            let creator = take("dc:creator", false);
+            r.doc.props.author = if !creator.is_empty() { creator } else { take("meta:initial-creator", false) };
+            let kw: Vec<String> = meta.children("meta:keyword").map(|x| clean_prop(&x.text(), false)).filter(|s| !s.is_empty()).collect();
+            if !kw.is_empty() {
+                r.doc.props.keywords = clean_prop(&kw.join(", "), false);
+            }
+            r.doc.props.comments = take("dc:description", true);
+            for ud in meta.children("meta:user-defined").take(64) {
+                match ud.attr("meta:name") {
+                    Some("officina:category") => r.doc.props.category = clean_prop(&ud.text(), false),
+                    Some("_MarkAsFinal") => {
+                        if matches!(ud.text().trim(), "true" | "1") {
+                            r.doc.props.marked_final = true;
+                        }
+                    }
+                    Some("officina:protection") => {
+                        let mode = match ud.text().trim() {
+                            "trackedChanges" => Some(RestrictionMode::TrackedChangesOnly),
+                            "comments" => Some(RestrictionMode::CommentsOnly),
+                            "readOnly" => Some(RestrictionMode::ReadOnly),
+                            _ => None,
+                        };
+                        if let Some(mode) = mode {
+                            r.doc.props.protection = Some(EditRestriction { mode, verifier: None });
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
     }
     r.font_decls(styles.as_ref());

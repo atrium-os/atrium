@@ -82,6 +82,10 @@ pub struct CharAttrs {
     /// Text effects, a mask of [`EFFECT_OUTLINE`], [`EFFECT_SHADOW`],
     /// [`EFFECT_EMBOSS`] and [`EFFECT_ENGRAVE`].
     pub effects: Option<u8>,
+    /// Accessibility alt text on a picture or shape (`object.is_some()`).
+    pub alt: Option<Arc<str>>,
+    /// Mail merge field name on this U+FFFC character (`«Name»` or preview record value).
+    pub merge_field: Option<Arc<str>>,
 }
 
 /// Most letter spacing either way, twips (Word's 1,584: 79.2 pt).
@@ -1156,6 +1160,8 @@ impl CharAttrs {
             spacing: self.spacing.or(under.spacing),
             scale: self.scale.or(under.scale),
             effects: self.effects.or(under.effects),
+            alt: self.alt.clone().or_else(|| under.alt.clone()),
+            merge_field: self.merge_field.clone().or_else(|| under.merge_field.clone()),
         }
     }
 }
@@ -1199,11 +1205,13 @@ pub struct CharFormat {
     /// Percent.
     pub scale: u16,
     pub effects: u8,
+    pub alt: Option<Arc<str>>,
+    pub merge_field: Option<Arc<str>>,
 }
 
 impl Default for CharFormat {
     fn default() -> Self {
-        CharFormat { bold: false, italic: false, underline: false, strike: false, size: 22, color: 0x000000, highlight: None, family: "IBM Plex Sans".into(), link: None, object: None, vert: VertAlign::Baseline, note: None, comments: None, rev: None, deleted: None, fmt: None, conflict: None, field: None, sequence: None, index_entry: None, equation: None, lang_ea: None, caps: Caps::Normal, hidden: false, dstrike: false, spacing: 0, scale: 100, effects: 0 }
+        CharFormat { bold: false, italic: false, underline: false, strike: false, size: 22, color: 0x000000, highlight: None, family: "IBM Plex Sans".into(), link: None, object: None, vert: VertAlign::Baseline, note: None, comments: None, rev: None, deleted: None, fmt: None, conflict: None, field: None, sequence: None, index_entry: None, equation: None, lang_ea: None, caps: Caps::Normal, hidden: false, dstrike: false, spacing: 0, scale: 100, effects: 0, alt: None, merge_field: None }
     }
 }
 
@@ -1286,6 +1294,12 @@ impl CharFormat {
         }
         if a.field.is_some() {
             self.field = a.field;
+        }
+        if a.alt.is_some() {
+            self.alt = a.alt.clone();
+        }
+        if a.merge_field.is_some() {
+            self.merge_field = a.merge_field.clone();
         }
         if let Some(v) = &a.family {
             self.family = v.clone();
@@ -1457,6 +1471,15 @@ pub struct DropCap {
 
 pub const DROP_CAP_LINES: std::ops::RangeInclusive<u8> = 2..=10;
 
+/// Tracked: a paragraph's style or direct properties changed under `rev`;
+/// `style` and `props` record what the paragraph had before.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ParaFmtChange {
+    pub rev: RevId,
+    pub style: StyleId,
+    pub props: Box<ParaProps>,
+}
+
 /// Direct paragraph properties; `None` takes the style's value. Lengths in twips.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct ParaProps {
@@ -1518,6 +1541,9 @@ pub struct ParaProps {
     /// Its cell in a table inside the cell `cell` (one level deep: a table
     /// further in is read into this one).
     pub inner: Option<CellRef>,
+    /// Tracked: paragraph formatting changed under a revision; holds the prior
+    /// style and properties.
+    pub fmt: Option<Arc<ParaFmtChange>>,
 }
 
 impl ParaProps {
@@ -1553,6 +1579,7 @@ impl ParaProps {
             line_numbers: self.line_numbers.or(under.line_numbers),
             hyphenate: self.hyphenate.or(under.hyphenate),
             inner: self.inner.or(under.inner),
+            fmt: self.fmt.clone().or_else(|| under.fmt.clone()),
         }
     }
 }
@@ -2402,7 +2429,7 @@ impl Para {
         let delta = new_end as i64 - old_end as i64;
         let mid = {
             let a = self.attr_at((pre as u32).saturating_sub(1));
-            if attrs.get(a).object.is_some() || attrs.get(a).note.is_some() || attrs.get(a).field.is_some() || attrs.get(a).sequence.is_some() || attrs.get(a).equation.is_some() { plain } else { a }
+            if attrs.get(a).object.is_some() || attrs.get(a).note.is_some() || attrs.get(a).field.is_some() || attrs.get(a).sequence.is_some() || attrs.get(a).equation.is_some() || attrs.get(a).merge_field.is_some() { plain } else { a }
         };
         let mut runs = Vec::with_capacity(self.runs.len() + 2);
         for &(at, a) in &self.runs {
@@ -2687,6 +2714,10 @@ pub struct TextDoc {
     pub(crate) sequence_values: HashMap<(BlockId, u32), u64>,
     /// Per-page restarted note numbers resolved from pagination (derived; not saved).
     pub(crate) page_note_numbers: HashMap<NoteId, u32>,
+    /// Document properties, Mark as Final, and Restrict Editing lock.
+    pub props: crate::docprops::DocProps,
+    /// Active mail merge preview values (derived; not saved, not part of undo).
+    pub merge_preview: Option<HashMap<Arc<str>, Arc<str>>>,
     next_id: BlockId,
     /// What ops changed since [`TextDoc::take_changes`] last ran.
     changes: Option<Edit>,
@@ -2725,7 +2756,7 @@ impl Default for TextDoc {
 impl TextDoc {
     /// One empty Normal paragraph.
     pub fn new() -> TextDoc {
-        let mut d = TextDoc { blocks: BlockTree::default(), attrs: AttrTable::default(), styles: StyleSheet::default(), page: PageSetup::default(), header: None, footer: None, first_page: None, even_pages: None, images: Images::default(), shapes: Store::new(MAX_SHAPES), notes: Notes::default(), comments: Comments::default(), revisions: Store::new(MAX_REVISIONS), deletions: Store::new(MAX_DELETIONS), conflicts: Store::new(MAX_CONFLICTS), tracking: false, settings: Settings::default(), tables: Default::default(), bookmarks: Default::default(), sources: Store::new(MAX_BIB_SOURCES), field_values: HashMap::new(), sequence_values: HashMap::new(), page_note_numbers: HashMap::new(), next_id: 1, changes: None };
+        let mut d = TextDoc { blocks: BlockTree::default(), attrs: AttrTable::default(), styles: StyleSheet::default(), page: PageSetup::default(), header: None, footer: None, first_page: None, even_pages: None, images: Images::default(), shapes: Store::new(MAX_SHAPES), notes: Notes::default(), comments: Comments::default(), revisions: Store::new(MAX_REVISIONS), deletions: Store::new(MAX_DELETIONS), conflicts: Store::new(MAX_CONFLICTS), tracking: false, settings: Settings::default(), tables: Default::default(), bookmarks: Default::default(), sources: Store::new(MAX_BIB_SOURCES), field_values: HashMap::new(), sequence_values: HashMap::new(), page_note_numbers: HashMap::new(), props: crate::docprops::DocProps::default(), merge_preview: None, next_id: 1, changes: None };
         let id = d.new_id();
         d.blocks.insert(0, Block::Para(Para::new(id, "", 0)));
         d
@@ -3436,6 +3467,14 @@ impl TextDoc {
         let mut v: Vec<(u32, NoteId)> = m.iter().filter(|(_, &(k, _))| k == NoteKind::End).map(|(&id, &(_, n))| (n, id)).collect();
         v.sort_unstable();
         v.into_iter().map(|x| x.1).collect()
+    }
+
+    /// What mail merge field `name` shows: preview record value if active, or `«name»`.
+    pub fn merge_field_text(&self, name: &str) -> String {
+        if let Some(val) = self.merge_preview.as_ref().and_then(|m| m.get(name)) {
+            return val.to_string();
+        }
+        format!("«{name}»")
     }
 
     /// All the text, paragraphs joined by '\n' (tests, word count, export).

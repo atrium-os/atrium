@@ -6,19 +6,102 @@
 //! match a slice of blocks at a time, so a caller can show results as they come
 //! and stay responsive on a 1,500-page document.
 
-use crate::model::{TextDoc, OBJECT_CHAR};
+use crate::model::{AttrId, Para, TextDoc, OBJECT_CHAR};
 use crate::ops::{Fragment, TextOp};
 
 /// Longest query, in characters (a longer one is cut).
 pub const MAX_QUERY: usize = 1000;
 /// Most matches one [`Search`] keeps.
 pub const MAX_MATCHES: usize = 1 << 20;
+/// Step budget for wildcard matching on one start position (prevents catastrophic backtracking).
+const MAX_WILDCARD_STEPS: usize = 65_536;
+
+/// Character/paragraph formatting criteria for Find/Replace.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FindFormat {
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
+    pub underline: Option<bool>,
+    /// `Some(None)` matches unhighlighted text; `Some(Some(rgb))` matches that colour (or `Some(Some(u32::MAX))` matches any highlight).
+    pub highlight: Option<Option<u32>>,
+    pub color: Option<u32>,
+    pub family: Option<String>,
+    /// Font size in half-points (e.g. 24 = 12 pt).
+    pub size: Option<u16>,
+    /// Paragraph style name (case-insensitive substring or exact match).
+    pub style_name: Option<String>,
+}
+
+impl FindFormat {
+    pub fn is_empty(&self) -> bool {
+        self.bold.is_none()
+            && self.italic.is_none()
+            && self.underline.is_none()
+            && self.highlight.is_none()
+            && self.color.is_none()
+            && self.family.is_none()
+            && self.size.is_none()
+            && self.style_name.is_none()
+    }
+
+    pub fn matches_attr(&self, doc: &TextDoc, p: &Para, a: AttrId) -> bool {
+        if let Some(sname) = &self.style_name {
+            let p_name = doc.styles.styles.get(p.style as usize).map_or("", |s| s.name.as_ref());
+            if !p_name.eq_ignore_ascii_case(sname.trim()) {
+                return false;
+            }
+        }
+        let (_, cf) = doc.styles.para_format(p.style, &p.props);
+        let run = doc.styles.char_format(&cf, doc.attrs.get(a));
+        if let Some(b) = self.bold {
+            if run.bold != b {
+                return false;
+            }
+        }
+        if let Some(i) = self.italic {
+            if run.italic != i {
+                return false;
+            }
+        }
+        if let Some(u) = self.underline {
+            if run.underline != u {
+                return false;
+            }
+        }
+        if let Some(h) = self.highlight {
+            match h {
+                None if run.highlight.is_some() => return false,
+                Some(c) if c == u32::MAX && run.highlight.is_none() => return false,
+                Some(c) if c != u32::MAX && run.highlight != Some(c & 0xFF_FFFF) => return false,
+                _ => {}
+            }
+        }
+        if let Some(c) = self.color {
+            if run.color != (c & 0xFF_FFFF) {
+                return false;
+            }
+        }
+        if let Some(fam) = &self.family {
+            if !run.family.eq_ignore_ascii_case(fam.trim()) {
+                return false;
+            }
+        }
+        if let Some(sz) = self.size {
+            if run.size != sz {
+                return false;
+            }
+        }
+        true
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Query {
     pub text: String,
     pub match_case: bool,
     pub whole_word: bool,
+    pub wildcards: bool,
+    pub format: Option<FindFormat>,
 }
 
 /// A match: bytes `start..end` of paragraph `block`.
@@ -33,63 +116,207 @@ fn word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tok {
+    Lit(char),
+    AnyOne,
+    AnyStar,
+}
+
 /// The compiled form of a query.
 #[derive(Debug, Clone)]
 pub struct Matcher {
-    folded: Vec<char>,
+    toks: Vec<Tok>,
     match_case: bool,
     whole_word: bool,
+    wildcards: bool,
+    format: Option<FindFormat>,
+}
+
+fn compile_tokens(text: &str, match_case: bool, wildcards: bool) -> Vec<Tok> {
+    if !wildcards {
+        return text.chars().take(MAX_QUERY).map(|c| Tok::Lit(fold(c, match_case))).collect();
+    }
+    let mut out = Vec::new();
+    let mut chars = text.chars().take(MAX_QUERY);
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' | '~' => {
+                if let Some(next) = chars.next() {
+                    out.push(Tok::Lit(fold(next, match_case)));
+                } else {
+                    out.push(Tok::Lit(fold(c, match_case)));
+                }
+            }
+            '?' => out.push(Tok::AnyOne),
+            '*' => {
+                if out.last() != Some(&Tok::AnyStar) {
+                    out.push(Tok::AnyStar);
+                }
+            }
+            _ => out.push(Tok::Lit(fold(c, match_case))),
+        }
+    }
+    out
 }
 
 impl Matcher {
     pub fn new(q: &Query) -> Matcher {
         let match_case = q.match_case;
-        let folded = q.text.chars().take(MAX_QUERY).map(|c| fold(c, match_case)).collect();
-        Matcher { folded, match_case, whole_word: q.whole_word }
+        let toks = compile_tokens(&q.text, match_case, q.wildcards);
+        let format = q.format.clone().filter(|f| !f.is_empty());
+        Matcher { toks, match_case, whole_word: q.whole_word, wildcards: q.wildcards, format }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.folded.is_empty()
+        self.toks.is_empty() && self.format.is_none()
+    }
+
+    fn whole_word_ok(&self, text: &str, start: usize, end: usize) -> bool {
+        if !self.whole_word || start >= end {
+            return true;
+        }
+        let before = text[..start].chars().next_back();
+        let after = text[end..].chars().next();
+        let first = text[start..].chars().next();
+        let last = text[..end].chars().next_back();
+        !(before.is_some_and(word_char) && first.is_some_and(word_char) || after.is_some_and(word_char) && last.is_some_and(word_char))
     }
 
     /// Whether `text[start..]` begins with a match, and where it ends.
     fn at(&self, text: &str, start: usize) -> Option<usize> {
-        let mut it = text[start..].char_indices();
-        for &q in &self.folded {
-            let (_, c) = it.next()?;
-            if fold(c, self.match_case) != q {
+        if !self.wildcards {
+            let mut it = text[start..].char_indices();
+            for &tok in &self.toks {
+                let Tok::Lit(q) = tok else { return None };
+                let (_, c) = it.next()?;
+                if fold(c, self.match_case) != q {
+                    return None;
+                }
+            }
+            let end = it.next().map_or(text.len(), |(i, _)| start + i);
+            return self.whole_word_ok(text, start, end).then_some(end);
+        }
+        // Bounded lazy wildcard match starting at `start`.
+        let chars: Vec<(usize, char)> = text[start..].char_indices().collect();
+        let mut steps = 0usize;
+        let mut ti = 0usize;
+        let mut ci = 0usize;
+        let mut star_ti: Option<usize> = None;
+        let mut star_ci = 0usize;
+        loop {
+            steps += 1;
+            if steps > MAX_WILDCARD_STEPS {
                 return None;
             }
-        }
-        let end = it.next().map_or(text.len(), |(i, _)| start + i);
-        if self.whole_word {
-            let before = text[..start].chars().next_back();
-            let after = text[end..].chars().next();
-            let first = text[start..].chars().next();
-            let last = text[..end].chars().next_back();
-            if before.is_some_and(word_char) && first.is_some_and(word_char) || after.is_some_and(word_char) && last.is_some_and(word_char) {
+            if ti == self.toks.len() {
+                let end = chars.get(ci).map_or(text.len(), |(off, _)| start + *off);
+                if self.whole_word_ok(text, start, end) {
+                    return Some(end);
+                }
+                if let Some(st) = star_ti {
+                    if star_ci < chars.len() {
+                        star_ci += 1;
+                        ci = star_ci;
+                        ti = st + 1;
+                        continue;
+                    }
+                }
                 return None;
             }
+            match self.toks[ti] {
+                Tok::AnyStar => {
+                    star_ti = Some(ti);
+                    star_ci = ci;
+                    ti += 1;
+                }
+                Tok::AnyOne if ci < chars.len() => {
+                    ci += 1;
+                    ti += 1;
+                }
+                Tok::Lit(q) if ci < chars.len() && fold(chars[ci].1, self.match_case) == q => {
+                    ci += 1;
+                    ti += 1;
+                }
+                _ => {
+                    let Some(st) = star_ti else { return None };
+                    if star_ci >= chars.len() {
+                        return None;
+                    }
+                    star_ci += 1;
+                    ci = star_ci;
+                    ti = st + 1;
+                }
+            }
         }
-        Some(end)
+    }
+
+    fn format_ok(&self, doc: &TextDoc, p: &Para, s: u32, e: u32) -> bool {
+        let Some(fmt) = &self.format else { return true };
+        let first_start = p.runs.first().map_or(p.text.len() as u32, |r| r.0);
+        if s < first_start && !fmt.matches_attr(doc, p, p.attr_at(s)) {
+            return false;
+        }
+        let mut any = s < first_start;
+        for (rs, re, a) in p.spans() {
+            if re <= s || rs >= e {
+                continue;
+            }
+            any = true;
+            if !fmt.matches_attr(doc, p, a) {
+                return false;
+            }
+        }
+        any || fmt.matches_attr(doc, p, p.attr_at(s))
+    }
+
+    /// Calls `f(start, end)` for each match in paragraph `p` (with optional format filter).
+    pub fn each_in_para(&self, doc: &TextDoc, p: &Para, from: usize, mut f: impl FnMut(u32, u32) -> bool) {
+        if self.is_empty() || from > p.text.len() || !p.text.is_char_boundary(from) {
+            return;
+        }
+        if self.toks.is_empty() {
+            let Some(fmt) = &self.format else { return };
+            for (rs, re, a) in p.spans() {
+                if re as usize <= from || rs >= re {
+                    continue;
+                }
+                let s = rs.max(from as u32);
+                if fmt.matches_attr(doc, p, a) && !f(s, re) {
+                    return;
+                }
+            }
+            return;
+        }
+        self.each(&p.text, from, |s, e| {
+            if self.format_ok(doc, p, s, e) {
+                f(s, e)
+            } else {
+                true
+            }
+        });
     }
 
     /// Calls `f(start, end)` for each match in `text` from byte `from`, in order,
     /// not overlapping, until `f` returns false.
     pub fn each(&self, text: &str, from: usize, mut f: impl FnMut(u32, u32) -> bool) {
-        if self.folded.is_empty() || from > text.len() || !text.is_char_boundary(from) {
+        if self.toks.is_empty() || from > text.len() || !text.is_char_boundary(from) {
             return;
         }
-        let first = self.folded[0];
+        let first_lit = match self.toks[0] {
+            Tok::Lit(c) => Some(c),
+            Tok::AnyOne | Tok::AnyStar => None,
+        };
         let mut i = from;
         while i < text.len() {
             let c = text[i..].chars().next().expect("in range");
-            if fold(c, self.match_case) == first {
+            if first_lit.is_none_or(|f_ch| fold(c, self.match_case) == f_ch) {
                 if let Some(end) = self.at(text, i) {
+                    let advance = end.max(i + c.len_utf8());
                     if !f(i as u32, end as u32) {
                         return;
                     }
-                    i = end;
+                    i = advance;
                     continue;
                 }
             }
@@ -140,11 +367,13 @@ impl TextDoc {
                 let from = if step == 0 { at as usize } else { 0 };
                 let to = if step == n { at as usize } else { usize::MAX };
                 let mut hit = None;
-                m.each(&p.text, from, |s, e| {
+                m.each_in_para(self, p, from, |s, e| {
                     if (s as usize) < to {
                         hit = Some(Match { block: b, start: s, end: e });
+                        false
+                    } else {
+                        false
                     }
-                    false
                 });
                 if hit.is_some() {
                     return hit;
@@ -155,7 +384,7 @@ impl TextDoc {
                 let b = (block + n - step % n) % n;
                 let Some(p) = self.para(b) else { continue };
                 let mut hit = None;
-                m.each(&p.text, 0, |s, e| {
+                m.each_in_para(self, p, 0, |s, e| {
                     let ok = match step {
                         0 => e <= at,
                         s0 if s0 == n => e > at,
@@ -186,9 +415,10 @@ impl TextDoc {
         let mut found = Vec::new();
         for b in 0..self.blocks.len() {
             if let Some(p) = self.para(b) {
-                for (s, e) in m.all(&p.text) {
+                m.each_in_para(self, p, 0, |s, e| {
                     found.push((b, s, e, p.attr_at(s)));
-                }
+                    true
+                });
             }
         }
         for (b, s, e, a) in found.into_iter().rev() {
@@ -247,7 +477,7 @@ impl Search {
             let b = self.next + b;
             let Some(p) = blk.as_para() else { continue };
             let (ms, capped) = (&mut self.matches, &mut self.capped);
-            self.m.each(&p.text, 0, |s, e| {
+            self.m.each_in_para(doc, p, 0, |s, e| {
                 if ms.len() >= MAX_MATCHES {
                     *capped = true;
                     return false;
@@ -327,6 +557,21 @@ pub fn count(text: &str) -> Counts {
     c
 }
 
+/// Extended word count statistics for the Word Count bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DocStats {
+    pub pages: usize,
+    pub words: u64,
+    pub chars: u64,
+    pub chars_no_spaces: u64,
+    pub paragraphs: u64,
+    pub lines: u64,
+    pub notes_words: u64,
+    pub notes_chars: u64,
+    pub shapes_words: u64,
+    pub shapes_chars: u64,
+}
+
 impl TextDoc {
     /// Counts over the body (headers and footers aside).
     pub fn counts(&self) -> Counts {
@@ -337,6 +582,51 @@ impl TextDoc {
             }
         }
         c
+    }
+
+    /// Detailed word/character/paragraph/line/page statistics, optionally including
+    /// footnotes, endnotes, and text boxes (`shapes`).
+    pub fn doc_stats(&self, pages: &[crate::paginate::Page], include_notes_and_boxes: bool) -> DocStats {
+        let body = self.counts();
+        let mut notes = Counts::default();
+        for (_, note) in self.notes.iter() {
+            for p in &note.paras {
+                notes.add(count(&p.text));
+            }
+        }
+        let mut shapes = Counts::default();
+        for (_, shape) in self.shapes.iter() {
+            for p in shape.all_paras() {
+                shapes.add(count(&p.text));
+            }
+        }
+        let lines: u64 = if pages.is_empty() {
+            body.paragraphs
+        } else {
+            pages.iter().flat_map(|pg| pg.slices.iter()).map(|s| (s.lines.end - s.lines.start) as u64).sum::<u64>().max(body.paragraphs)
+        };
+        let mut words = body.words;
+        let mut chars = body.chars;
+        let mut chars_no_spaces = body.chars_no_spaces;
+        let mut paragraphs = body.paragraphs;
+        if include_notes_and_boxes {
+            words += notes.words + shapes.words;
+            chars += notes.chars + shapes.chars;
+            chars_no_spaces += notes.chars_no_spaces + shapes.chars_no_spaces;
+            paragraphs += notes.paragraphs + shapes.paragraphs;
+        }
+        DocStats {
+            pages: pages.len(),
+            words,
+            chars,
+            chars_no_spaces,
+            paragraphs,
+            lines,
+            notes_words: notes.words,
+            notes_chars: notes.chars,
+            shapes_words: shapes.words,
+            shapes_chars: shapes.chars,
+        }
     }
 }
 
@@ -517,5 +807,34 @@ mod tests {
         let d = doc(&["One two.", "", "three"]);
         let c = d.counts();
         assert_eq!((c.words, c.paragraphs), (3, 2));
+    }
+
+    #[test]
+    fn wildcard_and_format_search_work_together() {
+        let m = Matcher::new(&Query { text: "f?x*jmp".into(), wildcards: true, ..Default::default() });
+        assert_eq!(m.all("the fox can jmp and fix-all-jmp"), vec![(4, 15), (20, 31)]);
+        let lit = Matcher::new(&Query { text: r"a\*b\?c".into(), wildcards: true, ..Default::default() });
+        assert_eq!(lit.all("axbc a*b?c"), vec![(5, 10)]);
+        let tilde = Matcher::new(&Query { text: "a~*b".into(), wildcards: true, ..Default::default() });
+        assert_eq!(tilde.all("a*b axxb"), vec![(0, 3)]);
+
+        let mut d = TextDoc::new();
+        d.blocks.remove(0);
+        let bold = d.attrs.intern(CharAttrs { bold: Some(true), ..Default::default() });
+        d.push_para("alpha alpha", 0, vec![(0, 0), (6, bold)]);
+        let q = Query {
+            text: "alpha".into(),
+            format: Some(FindFormat { bold: Some(true), ..Default::default() }),
+            ..Default::default()
+        };
+        let hit = d.find(&q, 0, 0, true).unwrap();
+        assert_eq!((hit.block, hit.start, hit.end), (0, 6, 11));
+        let empty_fmt_q = Query {
+            text: String::new(),
+            format: Some(FindFormat { bold: Some(true), ..Default::default() }),
+            ..Default::default()
+        };
+        let hit2 = d.find(&empty_fmt_q, 0, 0, true).unwrap();
+        assert_eq!((hit2.start, hit2.end), (6, 11));
     }
 }

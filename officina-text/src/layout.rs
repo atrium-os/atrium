@@ -599,6 +599,7 @@ pub fn layout_wrapped(doc: &TextDoc, p: &Para, width: i64, fonts: &dyn Fonts, ba
             }
             (None, Some(n)) => shape_with_label(fonts, text, &f, |_| doc.note_label(n)),
             (None, None) if f.sequence.is_some() => shape_with_label(fonts, text, &f, |off| doc.caption_number(p.id, s + off)),
+            (None, None) if f.merge_field.is_some() => shape_with_label(fonts, text, &f, |_| doc.merge_field_text(f.merge_field.as_deref().unwrap_or_default())),
             (None, None) => match f.field {
                 Some(x) => shape_with_label(fonts, text, &f, |_| doc.field_text(x)),
                 None if f.caps == Caps::Small => {
@@ -1038,6 +1039,9 @@ fn key(doc: &TextDoc, p: &Para, width: i64, bands: &[Band]) -> u64 {
         }
         if let Some(x) = at.field {
             doc.field_text(x).hash(&mut h);
+        }
+        if let Some(mf) = &at.merge_field {
+            doc.merge_field_text(mf).hash(&mut h);
         }
     }
     // Styles change rarely; their identity is part of the key through the

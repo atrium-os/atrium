@@ -30,6 +30,8 @@ pub mod odp;
 pub mod ods;
 pub mod pptx;
 pub mod report;
+pub mod rtf;
+pub mod mail_merge;
 pub mod sealed;
 #[cfg(feature = "read")]
 mod sheet_protection;

@@ -199,11 +199,12 @@ fn main() {
                 std::process::exit(1);
             }
         },
-        "docx" | "odt" | "doc" => {
+        "docx" | "dotx" | "odt" | "doc" | "rtf" => {
             let got = match what.as_str() {
-                "docx" => officina_convert::docx::read(&input).map_err(|e| e.to_string()),
+                "docx" | "dotx" => officina_convert::docx::read(&input).map_err(|e| e.to_string()),
                 // A protected .doc is decrypted by its reader.
                 "doc" => officina_convert::doc::read(&input, password.as_deref()).map_err(|e| e.to_string()),
+                "rtf" => officina_convert::rtf::read(&input).map_err(|e| e.to_string()).map(|(doc, l)| (doc, officina_convert::docx::Loaded { report: l.report, paragraphs: l.paragraphs, pictures: l.pictures })),
                 _ => officina_convert::odt::read(&input).map_err(|e| e.to_string()),
             };
             match got {
@@ -250,7 +251,7 @@ fn main() {
             }
         }
         _ => {
-            eprintln!("error\tusage: officina-convert xlsx|xls|ods|docx|doc|odt|pptx|ppt|odp < in > out (.osheet, .owrite or .oslides)");
+            eprintln!("error\tusage: officina-convert xlsx|xls|ods|docx|dotx|doc|odt|rtf|pptx|ppt|odp < in > out (.osheet, .owrite or .oslides)");
             std::process::exit(2);
         }
     }

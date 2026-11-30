@@ -25,9 +25,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use officina_text::docprops::{clean_alt, clean_prop, merge_field_name_ok, EditRestriction, PasswordVerifier, RestrictionMode};
 use officina_text::fields;
 use officina_text::paginate::{COLUMN_BREAK, PAGE_BREAK};
-use officina_text::model::{BibSource, BibStyle, IndexEntry, SourceId, SourceKind, MAX_BIB_SOURCES, NoteNumFormat, NoteOptions, NoteRestart, NoteSeparator, NoteSettings, Bookmark, is_user_bookmark, MAX_BOOKMARKS, CaptionKind, CellBorders, CellPad, RowLook, VAlign, TableBorders, TableLook, TableStyle, HAlign as TableAlign, LOOK_HEADER, LOOK_TOTAL, LOOK_FIRST_COLUMN, LOOK_LAST_COLUMN, LOOK_BANDED_ROWS, LOOK_BANDED_COLUMNS, MAX_TABLE_STYLES, MAX_CELL_PAD, Border, BorderStyle, ParaBorders, DropCap, DROP_CAP_LINES, ListDef, ListLevel, NumFormat, LineNumbering, LineRestart, MAX_LIST_START, Caps, MAX_SPACING, SCALE_RANGE, EFFECT_OUTLINE, EFFECT_SHADOW, EFFECT_EMBOSS, EFFECT_ENGRAVE, Float, HAlign, Rel, Wrap, DEFAULT_FLOAT_GAP, MAX_FLOAT_OFFSET, Section, SectionStart, MAX_COLUMNS, BlockId, Field, Leader, TabAlign, TabStop, MAX_TABS, FmtChange, RevId, Revision, Align, Block, CellRef, CharAttrs, Comment, CommentId, MAX_COMMENTS, MAX_COMMENT_TEXT, HeaderFooter, Margins, ImageData, LineSpacing, ListKind, ListRef, Note, NoteId, NoteKind, ObjectRef, PageSetup, ParaProps, Style, StyleId, StyleKind, TextDoc, VertAlign, MAX_LIST_LEVEL, MAX_NOTES, MAX_NOTE_PARAS, MAX_MARGIN_PARAS, MAX_OBJECT_TWIPS, MAX_STYLES, OBJECT_CHAR};
+use officina_text::model::{BibSource, BibStyle, IndexEntry, ParaFmtChange, SourceId, SourceKind, MAX_BIB_SOURCES, NoteNumFormat, NoteOptions, NoteRestart, NoteSeparator, NoteSettings, Bookmark, is_user_bookmark, MAX_BOOKMARKS, CaptionKind, CellBorders, CellPad, RowLook, VAlign, TableBorders, TableLook, TableStyle, HAlign as TableAlign, LOOK_HEADER, LOOK_TOTAL, LOOK_FIRST_COLUMN, LOOK_LAST_COLUMN, LOOK_BANDED_ROWS, LOOK_BANDED_COLUMNS, MAX_TABLE_STYLES, MAX_CELL_PAD, Border, BorderStyle, ParaBorders, DropCap, DROP_CAP_LINES, ListDef, ListLevel, NumFormat, LineNumbering, LineRestart, MAX_LIST_START, Caps, MAX_SPACING, SCALE_RANGE, EFFECT_OUTLINE, EFFECT_SHADOW, EFFECT_EMBOSS, EFFECT_ENGRAVE, Float, HAlign, Rel, Wrap, DEFAULT_FLOAT_GAP, MAX_FLOAT_OFFSET, Section, SectionStart, MAX_COLUMNS, BlockId, Field, Leader, TabAlign, TabStop, MAX_TABS, FmtChange, RevId, Revision, Align, Block, CellRef, CharAttrs, Comment, CommentId, MAX_COMMENTS, MAX_COMMENT_TEXT, HeaderFooter, Margins, ImageData, LineSpacing, ListKind, ListRef, Note, NoteId, NoteKind, ObjectRef, PageSetup, ParaProps, Style, StyleId, StyleKind, TextDoc, VertAlign, MAX_LIST_LEVEL, MAX_NOTES, MAX_NOTE_PARAS, MAX_MARGIN_PARAS, MAX_OBJECT_TWIPS, MAX_STYLES, OBJECT_CHAR};
 
 use crate::report::{Kind, Report};
 use crate::xml::{self, El};
@@ -694,6 +695,10 @@ struct Reader<'a> {
     break_rev: Option<(RevId, Option<CellRef>)>,
     dels: Vec<((usize, u32), (usize, u32), RevId)>,
     del_marks: Vec<(usize, RevId)>,
+    /// Note/margin local deletions (paragraph offset relative to current note/margin).
+    sub_dels: Option<Vec<((usize, u32), (usize, u32), RevId)>>,
+    sub_base: usize,
+    sub_del_marks: Vec<(usize, RevId)>,
     /// Cross-references: bookmark names fields refer to (by index, see
     /// [`fields::UNBOUND`]), what each showed, bookmarks met and not yet
     /// on a paragraph, and the paragraph each bookmark is on.
@@ -1476,21 +1481,19 @@ impl<'a> Reader<'a> {
         if !self.active.is_empty() && !self.in_note && !field.in_margin {
             a.comments = Some(self.active.as_slice().into());
         }
-        if !self.in_note && !field.in_margin {
-            a.rev = self.ins;
-            // A formatting change: the attributes before it.
-            if let Some(ch) = x.child("w:rPr").and_then(|r| r.child("w:rPrChange")) {
-                if let Some(rev) = self.rev_of(ch) {
-                    let mut old = ch.child("w:rPr").map(|r| rpr(r, &mut self.rep)).unwrap_or_default();
-                    if let Some(rs) = ch.child("w:rPr").and_then(|r| r.child("w:rStyle")).and_then(val).and_then(|s| self.styles.get(s)) {
-                        old.style = Some(*rs);
-                    }
-                    old.link = a.link.clone();
-                    old.comments = a.comments.clone();
-                    old.rev = a.rev;
-                    if old != a {
-                        a.fmt = Some(FmtChange { rev, old: self.doc.attrs.intern(old) });
-                    }
+        a.rev = self.ins;
+        // A formatting change: the attributes before it.
+        if let Some(ch) = x.child("w:rPr").and_then(|r| r.child("w:rPrChange")) {
+            if let Some(rev) = self.rev_of(ch) {
+                let mut old = ch.child("w:rPr").map(|r| rpr(r, &mut self.rep)).unwrap_or_default();
+                if let Some(rs) = ch.child("w:rPr").and_then(|r| r.child("w:rStyle")).and_then(val).and_then(|s| self.styles.get(s)) {
+                    old.style = Some(*rs);
+                }
+                old.link = a.link.clone();
+                old.comments = a.comments.clone();
+                old.rev = a.rev;
+                if old != a {
+                    a.fmt = Some(FmtChange { rev, old: self.doc.attrs.intern(old) });
                 }
             }
         }
@@ -1575,6 +1578,16 @@ impl<'a> Reader<'a> {
                                             let mut attrs = f.sequence_attrs.unwrap_or_else(|| a.clone());
                                             attrs.sequence = Some(kind);
                                             p.push(&OBJECT_CHAR.to_string(), &attrs, field);
+                                        } else if let Some(mf) = merge_field(&f.instr).filter(|_| !self.in_shape) {
+                                            let mut ma = a.clone();
+                                            ma.object = None;
+                                            ma.note = None;
+                                            ma.field = None;
+                                            ma.sequence = None;
+                                            ma.index_entry = None;
+                                            ma.equation = None;
+                                            ma.merge_field = Some(Arc::from(mf.as_str()));
+                                            p.push(&OBJECT_CHAR.to_string(), &ma, field);
                                         } else if field.live_ref(&f.instr) && field.shows_result() {
                                             self.push_ref(p, &a, &f.instr, &f.result, field);
                                         }
@@ -1626,6 +1639,7 @@ impl<'a> Reader<'a> {
                                 if let Some(o) = o {
                                     let mut pa = a.clone();
                                     pa.object = Some(o);
+                                    pa.alt = drawing_alt(k);
                                     p.push(&OBJECT_CHAR.to_string(), &pa, field);
                                 }
                             }
@@ -1633,6 +1647,7 @@ impl<'a> Reader<'a> {
                                 if let Some(o) = vml.flatten() {
                                     let mut pa = a.clone();
                                     pa.object = Some(o);
+                                    pa.alt = k.find("v:shape").or_else(|| k.find("v:image")).and_then(|e| e.attr("alt")).map(clean_alt).filter(|s| !s.is_empty()).map(|s| Arc::from(s.as_str()));
                                     p.push(&OBJECT_CHAR.to_string(), &pa, field);
                                 }
                             }
@@ -1707,6 +1722,18 @@ impl<'a> Reader<'a> {
                         self.runs(x, p, link, &mut index);
                         continue;
                     }
+                    if let Some(mf) = merge_field(instr).filter(|_| !self.in_shape) {
+                        let mut a = x.find("w:r").map(|r| self.run_attrs(r, link, field)).unwrap_or_default();
+                        a.object = None;
+                        a.note = None;
+                        a.field = None;
+                        a.sequence = None;
+                        a.index_entry = None;
+                        a.equation = None;
+                        a.merge_field = Some(Arc::from(mf.as_str()));
+                        p.push(&OBJECT_CHAR.to_string(), &a, field);
+                        continue;
+                    }
                     match page_field(instr) {
                         Some(s) if field.in_margin => {
                             let a = x.find("w:rPr").map(|r| rpr(r, &mut self.rep)).unwrap_or_default();
@@ -1735,13 +1762,13 @@ impl<'a> Reader<'a> {
                         self.runs(b, p, link, field);
                     }
                 }
-                "w:ins" | "w:moveTo" if !self.in_note && !field.in_margin => {
+                "w:ins" | "w:moveTo" => {
                     let was = self.ins;
                     self.ins = self.rev_of(x).or(was);
                     self.runs(x, p, link, field);
                     self.ins = was;
                 }
-                "w:del" | "w:moveFrom" if !self.in_note && !field.in_margin => {
+                "w:del" | "w:moveFrom" => {
                     // Read inline, made a tombstone once the text is read.
                     if let Some(rev) = self.rev_of(x) {
                         let was = p.del;
@@ -1750,16 +1777,12 @@ impl<'a> Reader<'a> {
                         p.del = was;
                     }
                 }
-                "w:ins" | "w:moveTo" | "w:smartTag" | "w:customXml" | "w:sdt" | "w:sdtContent" | "w:dir" | "w:bdo" => {
-                    if x.name == "w:ins" || x.name == "w:moveTo" {
-                        self.rep.note(Kind::Approximate, "tracked changes in notes, headers and footers (insertions kept, deletions dropped)");
-                    }
+                "w:smartTag" | "w:customXml" | "w:sdt" | "w:sdtContent" | "w:dir" | "w:bdo" => {
                     let inner = if x.name == "w:sdt" { x.child("w:sdtContent") } else { Some(x) };
                     if let Some(i) = inner {
                         self.runs(i, p, link, field);
                     }
                 }
-                "w:del" | "w:moveFrom" => self.rep.note(Kind::Approximate, "tracked changes in notes, headers and footers (insertions kept, deletions dropped)"),
                 "m:oMath" => match crate::math::read_omml(x, false) {
                     Ok(eq) => {
                         let mut ea = CharAttrs { equation: Some(Arc::new(eq)), ..Default::default() };
@@ -2033,7 +2056,7 @@ impl<'a> Reader<'a> {
         if cell.is_some() {
             props.space_after = props.space_after.or(Some(0));
         }
-        let tracked = !self.in_note && !field.in_margin;
+        let tracked = !self.in_shape;
         if tracked {
             // Only a break inside one cell (or outside tables) is ours to mark.
             let same = |a: Option<CellRef>, b: Option<CellRef>| match (a, b) {
@@ -2042,6 +2065,16 @@ impl<'a> Reader<'a> {
                 _ => false,
             };
             props.rev = self.break_rev.take().filter(|b| same(b.1, cell)).map(|b| b.0);
+        }
+        if let Some(ch) = pp.and_then(|p| p.child("w:pPrChange")) {
+            if let Some(rev) = self.rev_of(ch) {
+                let old_pp = ch.child("w:pPr");
+                let old_style = old_pp.and_then(|p| p.child("w:pStyle")).and_then(val).and_then(|s| self.styles.get(s).copied()).filter(|&s| self.doc.styles.styles[s as usize].kind == StyleKind::Para).unwrap_or(0);
+                let mut old_props = old_pp.map(|p| ppr(p, &mut self.rep)).unwrap_or_default();
+                old_props.fmt = None;
+                old_props.rev = None;
+                props.fmt = Some(Arc::new(ParaFmtChange { rev, style: old_style, props: Box::new(old_props) }));
+            }
         }
         let mark_rpr = pp.and_then(|p| p.child("w:rPr"));
         let mut p = Para::default();
@@ -2140,16 +2173,31 @@ impl<'a> Reader<'a> {
             }
         }
         if tracked {
-            self.dels.extend(p.dels.iter().map(|&(s, e, r)| ((k, s), (k, e), r)));
-            // The paragraph mark inserted: the break after it; deleted: it
-            // joins the next paragraph.
-            if let Some(m) = mark_rpr {
-                if let Some(x) = m.child("w:ins").or_else(|| m.child("w:moveTo")) {
-                    self.break_rev = self.rev_of(x).map(|r| (r, cell));
+            if let Some(sdels) = &mut self.sub_dels {
+                let local = k.saturating_sub(self.sub_base);
+                sdels.extend(p.dels.iter().map(|&(s, e, r)| ((local, s), (local, e), r)));
+                if let Some(m) = mark_rpr {
+                    if let Some(x) = m.child("w:ins").or_else(|| m.child("w:moveTo")) {
+                        self.break_rev = self.rev_of(x).map(|r| (r, cell));
+                    }
+                    if let Some(x) = m.child("w:del").or_else(|| m.child("w:moveFrom")) {
+                        if let Some(r) = self.rev_of(x) {
+                            self.sub_del_marks.push((local, r));
+                        }
+                    }
                 }
-                if let Some(x) = m.child("w:del").or_else(|| m.child("w:moveFrom")) {
-                    if let Some(r) = self.rev_of(x) {
-                        self.del_marks.push((k, r));
+            } else {
+                self.dels.extend(p.dels.iter().map(|&(s, e, r)| ((k, s), (k, e), r)));
+                // The paragraph mark inserted: the break after it; deleted: it
+                // joins the next paragraph.
+                if let Some(m) = mark_rpr {
+                    if let Some(x) = m.child("w:ins").or_else(|| m.child("w:moveTo")) {
+                        self.break_rev = self.rev_of(x).map(|r| (r, cell));
+                    }
+                    if let Some(x) = m.child("w:del").or_else(|| m.child("w:moveFrom")) {
+                        if let Some(r) = self.rev_of(x) {
+                            self.del_marks.push((k, r));
+                        }
                     }
                 }
             }
@@ -2182,10 +2230,17 @@ impl<'a> Reader<'a> {
             let el = if kind == NoteKind::Foot { self.foot_xml.get(&id) } else { self.end_xml.get(&id) }.cloned();
             self.rels = if kind == NoteKind::Foot { self.foot_rels.clone() } else { self.end_rels.clone() };
             let before = self.doc.blocks.len();
+            self.sub_dels = Some(Vec::new());
+            self.sub_del_marks.clear();
+            self.sub_base = before;
+            self.break_rev = None;
             if let Some(el) = el {
                 let mut field = FieldState::default();
                 self.box_blocks(&el, &mut field, 0);
             }
+            let mut sub_dels = self.sub_dels.take().unwrap_or_default();
+            let sub_del_marks = std::mem::take(&mut self.sub_del_marks);
+            self.break_rev = None;
             let mut paras = Vec::new();
             while self.doc.blocks.len() > before {
                 if let Some(Block::Para(mut p)) = self.doc.blocks.remove(before) {
@@ -2194,6 +2249,7 @@ impl<'a> Reader<'a> {
                 }
             }
             // The space Word puts after the number.
+            let mut trimmed_first = false;
             if let Some(p) = paras.first_mut() {
                 if p.text.starts_with(' ') {
                     p.text.remove(0);
@@ -2201,8 +2257,26 @@ impl<'a> Reader<'a> {
                         r.0 = r.0.saturating_sub(1);
                     }
                     p.normalize();
+                    trimmed_first = true;
                 }
             }
+            if trimmed_first {
+                for (a, b, _) in &mut sub_dels {
+                    if a.0 == 0 {
+                        a.1 = a.1.saturating_sub(1);
+                    }
+                    if b.0 == 0 {
+                        b.1 = b.1.saturating_sub(1);
+                    }
+                }
+            }
+            for (k, rev) in sub_del_marks {
+                if k + 1 < paras.len() {
+                    let end = paras[k].text.len() as u32;
+                    sub_dels.push(((k, end), (k + 1, 0), rev));
+                }
+            }
+            self.doc.make_para_deletions(&mut paras, sub_dels);
             if paras.len() > MAX_NOTE_PARAS {
                 paras.truncate(MAX_NOTE_PARAS);
             }
@@ -2226,8 +2300,15 @@ impl<'a> Reader<'a> {
             let Some(e) = part(self.archive, &target).ok().flatten() else { continue };
             self.rels = rels(self.archive, &target).unwrap_or_default();
             let before = self.doc.blocks.len();
+            self.sub_dels = Some(Vec::new());
+            self.sub_del_marks.clear();
+            self.sub_base = before;
+            self.break_rev = None;
             let mut field = FieldState { in_margin: true, ..Default::default() };
             self.box_blocks(&e, &mut field, 0);
+            let mut sub_dels = self.sub_dels.take().unwrap_or_default();
+            let sub_del_marks = std::mem::take(&mut self.sub_del_marks);
+            self.break_rev = None;
             let mut paras = Vec::new();
             while self.doc.blocks.len() > before {
                 if let Some(Block::Para(mut p)) = self.doc.blocks.remove(before) {
@@ -2235,6 +2316,16 @@ impl<'a> Reader<'a> {
                     p.props.list = None;
                     paras.push(p);
                 }
+            }
+            for (k, rev) in sub_del_marks {
+                if k + 1 < paras.len() && paras[k].props.cell.is_none() && paras[k + 1].props.cell.is_none() {
+                    let end = paras[k].text.len() as u32;
+                    sub_dels.push(((k, end), (k + 1, 0), rev));
+                }
+            }
+            let has_cells = paras.iter().any(|p| p.props.cell.is_some());
+            if !has_cells {
+                self.doc.make_para_deletions(&mut paras, sub_dels);
             }
             let mut paras = officina_text::model::rows_as_lines(paras);
             // Trailing empty paragraphs take room for nothing.
@@ -2799,6 +2890,84 @@ fn is_bibliography(instr: &str) -> bool {
     instr.split_whitespace().next().is_some_and(|w| w.eq_ignore_ascii_case("BIBLIOGRAPHY"))
 }
 
+fn drawing_alt(drawing: &El) -> Option<Arc<str>> {
+    drawing
+        .find("wp:docPr")
+        .or_else(|| drawing.find("pic:cNvPr"))
+        .and_then(|e| e.attr("descr"))
+        .map(clean_alt)
+        .filter(|s| !s.is_empty())
+        .map(|s| Arc::from(s.as_str()))
+}
+
+fn merge_field(instr: &str) -> Option<String> {
+    let rest = instr.trim_start();
+    let head = rest.get(..10)?;
+    if !head.eq_ignore_ascii_case("MERGEFIELD") {
+        return None;
+    }
+    let after = rest.get(10..)?;
+    if !after.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let after = after.trim_start();
+    let name = if let Some(quoted) = after.strip_prefix('"') {
+        quoted.split('"').next().unwrap_or("").trim().to_string()
+    } else {
+        after.split_whitespace().next().unwrap_or("").trim().to_string()
+    };
+    merge_field_name_ok(&name).then_some(name)
+}
+
+fn read_doc_properties(archive: &Archive, doc: &mut TextDoc) {
+    if let Ok(Some(core)) = part(archive, "docProps/core.xml") {
+        let take = |name: &str, allow_nl: bool| -> String {
+            child_local(&core, name)
+                .map(|x| clean_prop(&x.text(), allow_nl))
+                .unwrap_or_default()
+        };
+        doc.props.title = take("title", false);
+        doc.props.subject = take("subject", false);
+        doc.props.author = take("creator", false);
+        doc.props.keywords = take("keywords", false);
+        doc.props.category = take("category", false);
+        doc.props.comments = take("description", true);
+        if take("contentStatus", false).eq_ignore_ascii_case("Final") {
+            doc.props.marked_final = true;
+        }
+    }
+    if let Ok(Some(custom)) = part(archive, "docProps/custom.xml") {
+        for prop in custom.els().filter(|e| local_name(&e.name) == "property").take(128) {
+            if prop.attr("name") == Some("_MarkAsFinal") {
+                if let Some(val) = child_local(prop, "bool") {
+                    if matches!(val.text().trim(), "true" | "1") {
+                        doc.props.marked_final = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn decode_hex_exact<const N: usize>(s: &str) -> Option<[u8; N]> {
+    if s.len() != N * 2 {
+        return None;
+    }
+    let mut out = [0u8; N];
+    let bytes = s.as_bytes();
+    for (i, pair) in bytes.chunks_exact(2).enumerate() {
+        let h = std::str::from_utf8(pair).ok()?;
+        out[i] = u8::from_str_radix(h, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn read_doc_verifier(prot: &El) -> Option<PasswordVerifier> {
+    let salt = prot.attr("w:atriumSalt").and_then(decode_hex_exact::<16>)?;
+    let hash = prot.attr("w:atriumHash").and_then(decode_hex_exact::<32>)?;
+    Some(PasswordVerifier { salt, hash })
+}
+
 fn citation_field(instr: &str) -> Option<&str> {
     let mut words = instr.split_whitespace();
     if !words.next()?.eq_ignore_ascii_case("CITATION") {
@@ -3140,7 +3309,8 @@ pub fn read(data: &[u8]) -> Result<(TextDoc, Loaded), DocxError> {
     };
     let mut doc = TextDoc::new();
     doc.blocks.remove(0);
-    let mut r = Reader { archive: &archive, doc, rep: Report::default(), styles: HashMap::new(), numbering: Numbering::read(numbering.as_ref()), rels: rels_main.clone(), images: HashMap::new(), next_table: 1, table_styles: HashMap::new(), pictures: 0, even_odd: false, boxes: Vec::new(), box_depth: 0, theme: None, shape_text: Vec::new(), in_shape: false, foot_xml: HashMap::new(), end_xml: HashMap::new(), foot_rels: HashMap::new(), end_rels: HashMap::new(), pending: Vec::new(), in_note: false, margin_parts: Vec::new(), comment_xml: HashMap::new(), comment_parent: HashMap::new(), comment_done: HashMap::new(), comment_ids: HashMap::new(), active: Vec::new(), revs: HashMap::new(), ins: None, break_rev: None, dels: Vec::new(), del_marks: Vec::new(), ref_names: Vec::new(), ref_index: HashMap::new(), ref_shown: HashMap::new(), open_marks: Vec::new(), marks: HashMap::new(), note_marks: HashMap::new(), source_tags: HashMap::new(), sec_from: 0, secs: Vec::new(), drop: None, frame: None };
+    let mut r = Reader { archive: &archive, doc, rep: Report::default(), styles: HashMap::new(), numbering: Numbering::read(numbering.as_ref()), rels: rels_main.clone(), images: HashMap::new(), next_table: 1, table_styles: HashMap::new(), pictures: 0, even_odd: false, boxes: Vec::new(), box_depth: 0, theme: None, shape_text: Vec::new(), in_shape: false, foot_xml: HashMap::new(), end_xml: HashMap::new(), foot_rels: HashMap::new(), end_rels: HashMap::new(), pending: Vec::new(), in_note: false, margin_parts: Vec::new(), comment_xml: HashMap::new(), comment_parent: HashMap::new(), comment_done: HashMap::new(), comment_ids: HashMap::new(), active: Vec::new(), revs: HashMap::new(), ins: None, break_rev: None, dels: Vec::new(), del_marks: Vec::new(), sub_dels: None, sub_base: 0, sub_del_marks: Vec::new(), ref_names: Vec::new(), ref_index: HashMap::new(), ref_shown: HashMap::new(), open_marks: Vec::new(), marks: HashMap::new(), note_marks: HashMap::new(), source_tags: HashMap::new(), sec_from: 0, secs: Vec::new(), drop: None, frame: None };
+    read_doc_properties(&archive, &mut r.doc);
     r.source_tags = read_bib_sources(&archive, &mut r.doc);
     for (kind, key) in [("footnotes", "w:footnote"), ("endnotes", "w:endnote")] {
         let Some(p) = find(kind) else { continue };
@@ -3206,6 +3376,18 @@ pub fn read(data: &[u8]) -> Result<(TextDoc, Loaded), DocxError> {
             }
             if let Some(ep) = s.child("w:endnotePr") {
                 r.doc.settings.notes.endnote = read_note_pr(ep, r.doc.settings.notes.endnote);
+            }
+            if let Some(prot) = s.child("w:documentProtection") {
+                let enforced = prot.attr("w:enforcement").is_none_or(|v| matches!(v, "1" | "true" | "on"));
+                if enforced {
+                    let mode = match prot.attr("w:edit") {
+                        Some("trackedChanges") => RestrictionMode::TrackedChangesOnly,
+                        Some("comments") => RestrictionMode::CommentsOnly,
+                        _ => RestrictionMode::ReadOnly,
+                    };
+                    let verifier = read_doc_verifier(prot);
+                    r.doc.props.protection = Some(EditRestriction { mode, verifier });
+                }
             }
         }
     }

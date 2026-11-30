@@ -6,7 +6,7 @@ pub mod write;
 
 #[cfg(feature = "read")]
 pub use read::{read, DocxError, Loaded};
-pub use write::write;
+pub use write::{write, write_template};
 
 #[cfg(test)]
 pub(crate) mod tests {

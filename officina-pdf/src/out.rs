@@ -30,14 +30,40 @@ struct FontUse {
     glyphs: BTreeMap<u16, String>,
 }
 
+/// One tagged structure item anchored on a page.
+pub(crate) struct TagEntry {
+    pub tag: String,
+    pub page_idx: usize,
+    pub mcid: u32,
+    pub alt: Option<String>,
+}
+
+/// One heading bookmark for `/Outlines`.
+pub(crate) struct OutlineEntry {
+    pub level: u8,
+    pub title: String,
+    pub page_idx: usize,
+    pub y_pt: f64,
+}
+
+/// One tagged segment in a page's content stream.
+#[allow(dead_code)]
+pub(crate) enum ContentSegment {
+    Plain(Vec<Op>),
+    Marked { tag: String, mcid: u32, ops: Vec<Op> },
+    Artifact(Vec<Op>),
+}
+
 /// One page being written: its operators and what they name.
 #[derive(Default)]
 pub(crate) struct Page {
     pub c: Vec<Op>,
+    pub segments: Vec<ContentSegment>,
     annots: Vec<Object>,
     fonts: BTreeSet<u16>,
     xobjects: BTreeMap<String, Ref>,
     gstates: BTreeMap<String, Object>,
+    pub tagged_mcids: Vec<(u32, String, Option<String>)>,
 }
 
 impl Page {
@@ -287,13 +313,38 @@ impl<W: Write> Pdf<W> {
 
     /// Writes `page`, `pw` × `ph` points.
     pub fn end_page(&mut self, page: Page, pw: f64, ph: f64) -> io::Result<()> {
+        let Page { c, segments, annots, fonts, xobjects, gstates, tagged_mcids } = page;
+        let stream_bytes = if segments.is_empty() {
+            write_ops(&c)
+        } else {
+            let mut buf = Vec::new();
+            for seg in &segments {
+                match seg {
+                    ContentSegment::Plain(ops) => buf.extend(write_ops(ops)),
+                    ContentSegment::Artifact(ops) => {
+                        buf.extend(b"/Artifact BMC\n");
+                        buf.extend(write_ops(ops));
+                        buf.extend(b"EMC\n");
+                    }
+                    ContentSegment::Marked { tag, mcid, ops } => {
+                        buf.extend(format!("/{tag} <</MCID {mcid}>> BDC\n").bytes());
+                        buf.extend(write_ops(ops));
+                        buf.extend(b"EMC\n");
+                    }
+                }
+            }
+            if !c.is_empty() {
+                buf.extend(write_ops(&c));
+            }
+            buf
+        };
         let content = self.o.reserve();
-        self.o.stream(content, Dict::new(), &write_ops(&page.c), true)?;
+        self.o.stream(content, Dict::new(), &stream_bytes, true)?;
         let obj = self.o.reserve();
         let mut res = Dict::new();
-        if !page.fonts.is_empty() {
+        if !fonts.is_empty() {
             let mut f = Dict::new();
-            for face in &page.fonts {
+            for face in &fonts {
                 f.insert(&format!("F{face}"), reference(self.fonts_used[face].obj));
             }
             res.insert("Font", Object::Dict(f));
@@ -305,13 +356,13 @@ impl<W: Write> Pdf<W> {
             }
             Object::Dict(d)
         };
-        if !page.xobjects.is_empty() {
-            res.insert("XObject", named(page.xobjects.into_iter().map(|(k, r)| (k, reference(r))).collect()));
+        if !xobjects.is_empty() {
+            res.insert("XObject", named(xobjects.into_iter().map(|(k, r)| (k, reference(r))).collect()));
         }
-        if !page.gstates.is_empty() {
-            res.insert("ExtGState", named(page.gstates));
+        if !gstates.is_empty() {
+            res.insert("ExtGState", named(gstates));
         }
-        self.stats.links += page.annots.len();
+        self.stats.links += annots.len();
         let mut p = dict([
             ("Type", name("Page")),
             ("Parent", reference(self.tree)),
@@ -319,8 +370,12 @@ impl<W: Write> Pdf<W> {
             ("Resources", Object::Dict(res)),
             ("Contents", reference(content)),
         ]);
-        if !page.annots.is_empty() {
-            p.insert("Annots", Object::Array(page.annots));
+        if !tagged_mcids.is_empty() {
+            p.insert("StructParents", int(self.kids.len() as i64));
+            p.insert("Tabs", name("S"));
+        }
+        if !annots.is_empty() {
+            p.insert("Annots", Object::Array(annots));
         }
         self.o.obj(obj, &Object::Dict(p))?;
         self.kids.push(obj);
@@ -328,9 +383,11 @@ impl<W: Write> Pdf<W> {
         Ok(())
     }
 
-    /// The fonts (now that every glyph is known), the page tree and the
-    /// document information; `creator` is the app.
-    pub fn finish(mut self, files: &dyn FontFiles, title: &str, creator: &str) -> io::Result<(W, Stats)> {
+    pub fn finish(self, files: &dyn FontFiles, title: &str, creator: &str) -> io::Result<(W, Stats)> {
+        self.finish_with(files, &FinishMeta { title, creator, ..Default::default() })
+    }
+
+    pub fn finish_with(mut self, files: &dyn FontFiles, meta: &FinishMeta<'_>) -> io::Result<(W, Stats)> {
         let o = &mut self.o;
         for (&face, fu) in &self.fonts_used {
             let bytes = files.face(face).expect("parsed before");
@@ -394,16 +451,311 @@ impl<W: Write> Pdf<W> {
         self.stats.images = self.pictures.values().filter(|v| v.is_some()).count();
 
         o.obj(self.tree, &Object::Dict(dict([("Type", name("Pages")), ("Kids", array(self.kids.iter().map(|k| reference(*k)))), ("Count", int(self.kids.len() as i64))])))?;
-        o.obj(self.catalog, &Object::Dict(dict([("Type", name("Catalog")), ("Pages", reference(self.tree))])))?;
-        let mut inf = dict([("Producer", Object::String(b"Officina"[..].into())), ("Creator", Object::String(creator.as_bytes().into()))]);
-        if !title.is_empty() {
-            inf.insert("Title", text_string(title));
+        let mut cat = dict([("Type", name("Catalog")), ("Pages", reference(self.tree))]);
+        if !meta.lang.is_empty() {
+            cat.insert("Lang", text_string(meta.lang));
+        } else if meta.tagged || meta.pdfa_2b {
+            cat.insert("Lang", text_string("en"));
+        }
+        if !meta.outlines.is_empty() {
+            let ol_ref = write_outlines(o, &self.kids, meta.outlines)?;
+            cat.insert("Outlines", reference(ol_ref));
+            cat.insert("PageMode", name("UseOutlines"));
+        }
+        if meta.tagged {
+            let st_ref = write_struct_tree(o, &self.kids, meta.tags)?;
+            cat.insert("MarkInfo", Object::Dict(dict([("Marked", Object::Bool(true))])));
+            cat.insert("StructTreeRoot", reference(st_ref));
+        }
+        if meta.pdfa_2b {
+            let icc_ref = o.reserve();
+            let icc = srgb_icc_v2_profile();
+            o.stream(icc_ref, dict([("N", int(3))]), &icc, true)?;
+            let oi = Object::Dict(dict([
+                ("Type", name("OutputIntent")),
+                ("S", name("GTS_PDFA1")),
+                ("OutputConditionIdentifier", Object::String(b"sRGB IEC61966-2.1"[..].into())),
+                ("Info", Object::String(b"sRGB IEC61966-2.1"[..].into())),
+                ("RegistryName", Object::String(b"http://www.color.org"[..].into())),
+                ("DestOutputProfile", reference(icc_ref)),
+            ]));
+            cat.insert("OutputIntents", array([oi]));
+            let meta_ref = o.reserve();
+            let xmp = pdfa_xmp(meta);
+            o.stream(meta_ref, dict([("Type", name("Metadata")), ("Subtype", name("XML"))]), xmp.as_bytes(), false)?;
+            cat.insert("Metadata", reference(meta_ref));
+        }
+        o.obj(self.catalog, &Object::Dict(cat))?;
+        let mut inf = dict([("Producer", Object::String(b"Officina"[..].into())), ("Creator", Object::String(meta.creator.as_bytes().into()))]);
+        if !meta.title.is_empty() {
+            inf.insert("Title", text_string(meta.title));
+        }
+        if !meta.author.is_empty() {
+            inf.insert("Author", text_string(meta.author));
+        }
+        if !meta.subject.is_empty() {
+            inf.insert("Subject", text_string(meta.subject));
+        }
+        if !meta.keywords.is_empty() {
+            inf.insert("Keywords", text_string(meta.keywords));
         }
         o.obj(self.info, &Object::Dict(inf))?;
         let (w, bytes) = self.o.finish(self.catalog, Some(self.info))?;
         self.stats.bytes = bytes;
         Ok((w, self.stats))
     }
+}
+
+#[derive(Default)]
+pub(crate) struct FinishMeta<'a> {
+    pub title: &'a str,
+    pub creator: &'a str,
+    pub author: &'a str,
+    pub subject: &'a str,
+    pub keywords: &'a str,
+    pub lang: &'a str,
+    pub outlines: &'a [OutlineEntry],
+    pub tags: &'a [TagEntry],
+    pub tagged: bool,
+    pub pdfa_2b: bool,
+}
+
+fn write_outlines<W: Write>(o: &mut Writer<W>, kids: &[Ref], entries: &[OutlineEntry]) -> io::Result<Ref> {
+    let root = o.reserve();
+    let n = entries.len();
+    let refs: Vec<Ref> = (0..n).map(|_| o.reserve()).collect();
+    // Build parent + children relationships from heading levels.
+    let mut parent = vec![root; n];
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut top_children: Vec<usize> = Vec::new();
+    let mut stack: Vec<(u8, usize)> = Vec::new();
+    for (i, e) in entries.iter().enumerate() {
+        while let Some(&(lvl, _)) = stack.last() {
+            if lvl < e.level {
+                break;
+            }
+            stack.pop();
+        }
+        if let Some(&(_, pidx)) = stack.last() {
+            parent[i] = refs[pidx];
+            children[pidx].push(i);
+        } else {
+            top_children.push(i);
+        }
+        stack.push((e.level, i));
+    }
+
+    // Map each item to its prev/next sibling.
+    let mut prev_of = vec![None; n];
+    let mut next_of = vec![None; n];
+    let link_siblings = |sibs: &[usize], prev_of: &mut [Option<Ref>], next_of: &mut [Option<Ref>]| {
+        for (pos, &idx) in sibs.iter().enumerate() {
+            if pos > 0 {
+                prev_of[idx] = Some(refs[sibs[pos - 1]]);
+            }
+            if pos + 1 < sibs.len() {
+                next_of[idx] = Some(refs[sibs[pos + 1]]);
+            }
+        }
+    };
+    link_siblings(&top_children, &mut prev_of, &mut next_of);
+    for ch in &children {
+        link_siblings(ch, &mut prev_of, &mut next_of);
+    }
+
+    for (i, e) in entries.iter().enumerate() {
+        let page_ref = kids.get(e.page_idx).copied().unwrap_or(kids[0]);
+        let mut d = dict([
+            ("Title", text_string(&e.title)),
+            ("Parent", reference(parent[i])),
+            ("Dest", Object::Array(vec![reference(page_ref), name("XYZ"), int(0), real(e.y_pt), Object::Null])),
+        ]);
+        if let Some(pr) = prev_of[i] {
+            d.insert("Prev", reference(pr));
+        }
+        if let Some(nx) = next_of[i] {
+            d.insert("Next", reference(nx));
+        }
+        if !children[i].is_empty() {
+            d.insert("First", reference(refs[children[i][0]]));
+            d.insert("Last", reference(refs[*children[i].last().unwrap()]));
+            d.insert("Count", int(children[i].len() as i64));
+        }
+        o.obj(refs[i], &Object::Dict(d))?;
+    }
+
+    let mut rd = dict([
+        ("Type", name("Outlines")),
+        ("Count", int(n as i64)),
+    ]);
+    if let Some(&first) = top_children.first() {
+        rd.insert("First", reference(refs[first]));
+    }
+    if let Some(&last) = top_children.last() {
+        rd.insert("Last", reference(refs[last]));
+    }
+    o.obj(root, &Object::Dict(rd))?;
+    Ok(root)
+}
+
+fn write_struct_tree<W: Write>(o: &mut Writer<W>, kids: &[Ref], tags: &[TagEntry]) -> io::Result<Ref> {
+    let root = o.reserve();
+    let doc_elem = o.reserve();
+    let parent_tree = o.reserve();
+    let elem_refs: Vec<Ref> = (0..tags.len()).map(|_| o.reserve()).collect();
+    let mut per_page: Vec<Vec<Object>> = vec![Vec::new(); kids.len()];
+
+    for (i, t) in tags.iter().enumerate() {
+        let page_ref = kids.get(t.page_idx).copied().unwrap_or(kids[0]);
+        let mut d = dict([
+            ("Type", name("StructElem")),
+            ("S", name(&t.tag)),
+            ("P", reference(doc_elem)),
+            ("Pg", reference(page_ref)),
+            ("K", int(t.mcid as i64)),
+        ]);
+        if let Some(alt) = &t.alt {
+            d.insert("Alt", text_string(alt));
+        }
+        o.obj(elem_refs[i], &Object::Dict(d))?;
+        if let Some(arr) = per_page.get_mut(t.page_idx) {
+            arr.push(reference(elem_refs[i]));
+        }
+    }
+
+    let mut nums_arr = Vec::with_capacity(per_page.len() * 2);
+    for (pi, arr) in per_page.into_iter().enumerate() {
+        nums_arr.push(int(pi as i64));
+        nums_arr.push(Object::Array(arr));
+    }
+    o.obj(parent_tree, &Object::Dict(dict([("Nums", Object::Array(nums_arr))])))?;
+    o.obj(doc_elem, &Object::Dict(dict([
+        ("Type", name("StructElem")),
+        ("S", name("Document")),
+        ("P", reference(root)),
+        ("K", Object::Array(elem_refs.into_iter().map(reference).collect())),
+    ])))?;
+    o.obj(root, &Object::Dict(dict([
+        ("Type", name("StructTreeRoot")),
+        ("K", reference(doc_elem)),
+        ("ParentTree", reference(parent_tree)),
+        ("ParentTreeNextKey", int(kids.len() as i64)),
+    ])))?;
+    Ok(root)
+}
+
+fn xmp_esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if !c.is_control() => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn pdfa_xmp(meta: &FinishMeta<'_>) -> String {
+    let title = xmp_esc(meta.title);
+    let author = xmp_esc(meta.author);
+    let subject = xmp_esc(meta.subject);
+    let keywords = xmp_esc(meta.keywords);
+    let creator = xmp_esc(meta.creator);
+    format!(
+        r#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:pdf="http://ns.adobe.com/pdf/1.3/" xmlns:xmp="http://ns.adobe.com/xap/1.0/">
+   <pdfaid:part>2</pdfaid:part>
+   <pdfaid:conformance>B</pdfaid:conformance>
+   <dc:title><rdf:Alt><rdf:li xml:lang="x-default">{title}</rdf:li></rdf:Alt></dc:title>
+   <dc:creator><rdf:Seq><rdf:li>{author}</rdf:li></rdf:Seq></dc:creator>
+   <dc:description><rdf:Alt><rdf:li xml:lang="x-default">{subject}</rdf:li></rdf:Alt></dc:description>
+   <pdf:Keywords>{keywords}</pdf:Keywords>
+   <pdf:Producer>Officina</pdf:Producer>
+   <xmp:CreatorTool>{creator}</xmp:CreatorTool>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>"#
+    )
+}
+
+/// Minimal valid ICC v2.1 sRGB profile (D50 PCS whitepoint, sRGB primaries & gamma 2.2 TRCs).
+fn srgb_icc_v2_profile() -> Vec<u8> {
+    let mut tags: Vec<(&[u8; 4], Vec<u8>)> = Vec::new();
+    // 'desc' tag (textDescriptionType)
+    let mut desc = vec![b'd', b'e', b's', b'c', 0, 0, 0, 0];
+    let text = b"sRGB IEC61966-2.1\0";
+    desc.extend_from_slice(&(text.len() as u32).to_be_bytes());
+    desc.extend_from_slice(text);
+    desc.resize(desc.len() + 75, 0);
+    tags.push((b"desc", desc));
+
+    // 'cprt' tag (textType)
+    let mut cprt = vec![b't', b'e', b'x', b't', 0, 0, 0, 0];
+    cprt.extend_from_slice(b"Public Domain\0");
+    tags.push((b"cprt", cprt));
+
+    // Helper for 'XYZ ' tag (s15Fixed16Number triplets)
+    let xyz = |x: f64, y: f64, z: f64| -> Vec<u8> {
+        let mut v = vec![b'X', b'Y', b'Z', b' ', 0, 0, 0, 0];
+        for val in [x, y, z] {
+            let fixed = (val * 65536.0).round() as i32;
+            v.extend_from_slice(&fixed.to_be_bytes());
+        }
+        v
+    };
+    tags.push((b"wtpt", xyz(0.95045, 1.00000, 1.08905)));
+    tags.push((b"rXYZ", xyz(0.43607, 0.22249, 0.01392)));
+    tags.push((b"gXYZ", xyz(0.38515, 0.71687, 0.09708)));
+    tags.push((b"bXYZ", xyz(0.14307, 0.06061, 0.71410)));
+
+    // 'curv' tag: gamma 2.2 (u8Fixed8Number 2.2 = 0x0233)
+    let mut curv = vec![b'c', b'u', b'r', b'v', 0, 0, 0, 0];
+    curv.extend_from_slice(&1u32.to_be_bytes());
+    curv.extend_from_slice(&0x0233u16.to_be_bytes());
+    tags.push((b"rTRC", curv.clone()));
+    tags.push((b"gTRC", curv.clone()));
+    tags.push((b"bTRC", curv));
+
+    let tag_count = tags.len();
+    let header_and_table = 128 + 4 + tag_count * 12;
+    let mut body = Vec::new();
+    let mut table = Vec::with_capacity(4 + tag_count * 12);
+    table.extend_from_slice(&(tag_count as u32).to_be_bytes());
+    for (sig, payload) in &tags {
+        let off = header_and_table + body.len();
+        table.extend_from_slice(*sig);
+        table.extend_from_slice(&(off as u32).to_be_bytes());
+        table.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        body.extend_from_slice(payload);
+        while body.len() % 4 != 0 {
+            body.push(0);
+        }
+    }
+    let total = 128 + table.len() + body.len();
+    let mut out = vec![0u8; 128];
+    out[0..4].copy_from_slice(&(total as u32).to_be_bytes());
+    out[4..8].copy_from_slice(b"ATRM");
+    out[8..12].copy_from_slice(&[0x02, 0x10, 0x00, 0x00]); // v2.1.0
+    out[12..16].copy_from_slice(b"mntr");
+    out[16..20].copy_from_slice(b"RGB ");
+    out[20..24].copy_from_slice(b"XYZ ");
+    out[36..40].copy_from_slice(b"acsp");
+    out[40..44].copy_from_slice(b"APPL");
+    // PCS illuminant D50 (0.9642, 1.0, 0.8249)
+    out[68..72].copy_from_slice(&((0.9642f64 * 65536.0).round() as i32).to_be_bytes());
+    out[72..76].copy_from_slice(&65536i32.to_be_bytes());
+    out[76..80].copy_from_slice(&((0.8249f64 * 65536.0).round() as i32).to_be_bytes());
+    out.extend_from_slice(&table);
+    out.extend_from_slice(&body);
+    out
 }
 
 /// Colour glyph `gid` of `face` as an image XObject (RGB with a soft mask);
