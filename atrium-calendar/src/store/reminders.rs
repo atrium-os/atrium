@@ -6,6 +6,7 @@ use crate::Zone;
 use chrono::{DateTime, Days, Utc};
 
 const MAX_REMINDERS: usize = 256;
+const MAX_RECEIPTS: usize = 256;
 const MAX_SERIES_REMINDERS: usize = 64;
 const MAX_SERIES_EXCLUSIONS: usize = 128;
 const MAX_SERIES_SCAN_WEEKS: u64 = 52;
@@ -90,6 +91,26 @@ impl Alarm {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Receipt {
+    pub(super) slot: Slot,
+    trigger: Trigger,
+    received: i64,
+    due: i64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    from_series: bool,
+}
+
+impl Receipt {
+    pub(super) fn same_trigger(&self, other: &Self) -> bool {
+        self.slot == other.slot && self.trigger == other.trigger
+    }
+
+    pub(super) fn same_trigger_as_alarm(&self, alarm: &Alarm) -> bool {
+        self.slot == alarm.slot && Some(self.trigger) == alarm.trigger
+    }
+}
+
 /// Whole-series reminder opt-in bound to one `Kind::Weekly` master.
 /// Occurrences are materialized lazily when due (bounded by `MAX_REMINDERS`
 /// and `MAX_SERIES_SCAN_WEEKS`), respecting overrides, moves, skips,
@@ -101,6 +122,8 @@ pub(super) struct SeriesAlarm {
     pub(super) from_date: NaiveDate,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) muted_occurrences: Vec<NaiveDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) fired_through_due: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,14 +212,42 @@ fn trigger(row: &Entry, zone: Option<Tz>) -> Option<Trigger> {
     })
 }
 
-pub(super) fn valid(alarms: &[Alarm]) -> bool {
+pub(super) fn snapshot_version(
+    alarms: &[Alarm],
+    receipts: &[Receipt],
+    series: &[SeriesAlarm],
+) -> u8 {
+    if !receipts.is_empty() || series.iter().any(|s| s.fired_through_due.is_some()) {
+        16
+    } else if !series.is_empty()
+        || alarms.iter().any(|a| {
+            a.snooze_until.is_some()
+                || a.snooze_count > 0
+                || a.from_series
+                || a.last_fired_due.is_some()
+        })
+    {
+        15
+    } else if !alarms.is_empty() {
+        14
+    } else {
+        13
+    }
+}
+
+pub(super) fn valid(alarms: &[Alarm], receipts: &[Receipt]) -> bool {
     alarms.len() <= MAX_REMINDERS
+        && receipts.len() <= MAX_RECEIPTS
         && alarms.iter().enumerate().all(|(i, a)| {
             !alarms[..i].iter().any(|b| b.slot == a.slot)
+                && !receipts.iter().any(|r| r.slot == a.slot)
                 && a.trigger.is_none_or(|t| t.due < t.end)
                 && (a.received.is_none() || a.trigger.is_some())
                 && a.snooze_count <= MAX_SNOOZE_COUNT
                 && (a.snooze_until.is_none() || (a.received.is_some() && a.trigger.is_some()))
+        })
+        && receipts.iter().enumerate().all(|(i, r)| {
+            !receipts[..i].iter().any(|b| b.slot == r.slot) && r.trigger.due < r.trigger.end
         })
 }
 
@@ -212,8 +263,58 @@ pub(super) fn valid_series(series: &[SeriesAlarm], entries: &[Entry]) -> bool {
         })
 }
 
+fn record_receipt(receipts: &mut Vec<Receipt>, receipt: Receipt) {
+    if let Some(pos) = receipts.iter().position(|r| r.slot == receipt.slot) {
+        receipts[pos] = receipt;
+    } else {
+        receipts.push(receipt);
+    }
+    while receipts.len() > MAX_RECEIPTS {
+        let Some((oldest_idx, _)) = receipts.iter().enumerate().min_by_key(|(_, r)| {
+            (r.due, r.received, *r.slot.event.as_bytes(), r.slot.original)
+        }) else {
+            break;
+        };
+        receipts.swap_remove(oldest_idx);
+    }
+}
+
+fn is_settled_alarm(alarm: &Alarm, stamp: i64) -> bool {
+    alarm.received.is_some()
+        && alarm.snooze_until.is_none()
+        && alarm.trigger.is_some_and(|t| t.end <= stamp)
+}
+
+fn graduate_settled(snap: &mut Snapshot, stamp: i64) -> bool {
+    let mut graduated = false;
+    let mut kept = Vec::with_capacity(snap.reminders.len());
+    for alarm in snap.reminders.drain(..) {
+        if is_settled_alarm(&alarm, stamp) {
+            if let (Some(t), Some(received)) = (alarm.trigger, alarm.received) {
+                let due = alarm.effective_due().unwrap_or(t.due);
+                record_receipt(
+                    &mut snap.receipts,
+                    Receipt {
+                        slot: alarm.slot,
+                        trigger: t,
+                        received,
+                        due,
+                        from_series: alarm.from_series,
+                    },
+                );
+                graduated = true;
+                continue;
+            }
+        }
+        kept.push(alarm);
+    }
+    snap.reminders = kept;
+    graduated
+}
+
 pub(super) fn reschedule(
     alarms: &mut Vec<Alarm>,
+    receipts: &mut Vec<Receipt>,
     series: &mut Vec<SeriesAlarm>,
     entries: &[Entry],
     zone: Option<Tz>,
@@ -238,6 +339,12 @@ pub(super) fn reschedule(
             alarm.revision = revision;
         }
         true
+    });
+    receipts.retain(|receipt| {
+        let Some(row) = receipt.slot.row(entries) else {
+            return false;
+        };
+        trigger(&row, zone) == Some(receipt.trigger)
     });
 }
 
@@ -365,6 +472,7 @@ impl Store {
                     revision: next_rev,
                     from_date,
                     muted_occurrences: Vec::new(),
+                    fired_through_due: None,
                 });
             }
             (true, Some(i)) => {
@@ -382,7 +490,7 @@ impl Store {
             (false, None) => return Ok(()),
         }
         next.revision = next_rev;
-        next.version = 15;
+        next.version = snapshot_version(&next.reminders, &next.receipts, &next.series_reminders);
         self.persist(next)?;
         self.undo = None;
         self.fresh_due = None;
@@ -445,15 +553,18 @@ impl Store {
                 }
             }
             (true, None, None) => {
-                if next.reminders.len() >= MAX_REMINDERS {
-                    return Err("Calendar reminder limit reached".into());
-                }
                 let raw = slot.row(&next.entries).ok_or("Refresh the event first")?;
                 let t = trigger(&raw, Some(self.viewing_zone()))
                     .ok_or("Reminder time is unresolved")?;
-                if t.due <= Utc::now().timestamp() {
+                let now_stamp = Utc::now().timestamp();
+                if t.due <= now_stamp {
                     return Err("Choose a future meeting".into());
                 }
+                graduate_settled(&mut next, now_stamp);
+                if next.reminders.len() >= MAX_REMINDERS {
+                    return Err("Calendar reminder limit reached".into());
+                }
+                next.receipts.retain(|r| r.slot != slot);
                 next.reminders.push(Alarm {
                     slot,
                     revision: next_rev,
@@ -469,6 +580,11 @@ impl Store {
                 let mut changed = false;
                 if let Some(i) = found_opt {
                     next.reminders.remove(i);
+                    changed = true;
+                }
+                let old_receipts = next.receipts.len();
+                next.receipts.retain(|r| r.slot != slot);
+                if next.receipts.len() != old_receipts {
                     changed = true;
                 }
                 if let (Some(si), Some(orig)) = (series_opt, slot.original) {
@@ -488,11 +604,7 @@ impl Store {
             (true, Some(_), _) => return Ok(()),
         }
         next.revision = next_rev;
-        next.version = if next.series_reminders.is_empty() {
-            14
-        } else {
-            15
-        };
+        next.version = snapshot_version(&next.reminders, &next.receipts, &next.series_reminders);
         self.persist(next)?;
         self.undo = None;
         self.fresh_due = None;
@@ -539,7 +651,7 @@ impl Store {
         let mut next = self.state.clone();
         next.reminders[idx].snooze_until = Some(wake_at);
         next.reminders[idx].snooze_count = next.reminders[idx].snooze_count.saturating_add(1);
-        next.version = 15;
+        next.version = snapshot_version(&next.reminders, &next.receipts, &next.series_reminders);
         self.persist(next)?;
         if self.fresh_due.is_some_and(|(s, _)| s == slot) {
             self.fresh_due = None;
@@ -560,77 +672,26 @@ impl Store {
         let mut fresh = None;
         let mut due_count = 0;
 
-        // 1. Materialize any due occurrences from whole-series opt-ins (bounded).
-        if !self.state.series_reminders.is_empty() {
-            let zone = (self.device_available || self.has_pinned_zone())
-                .then(|| self.viewing_zone());
-            for rule in &self.state.series_reminders {
-                if blocked.contains(&rule.series) {
-                    continue;
-                }
-                let Some(master) = self
-                    .state
-                    .entries
-                    .iter()
-                    .find(|e| e.id == rule.series && e.kind == Kind::Weekly)
-                else {
-                    continue;
-                };
-                for orig in candidate_series_slots(rule, master, &self.state.entries, now) {
-                    let slot = Slot {
-                        event: master.id,
-                        original: Some(orig),
-                    };
-                    let exists = next
-                        .as_ref()
-                        .unwrap_or(&self.state)
-                        .reminders
-                        .iter()
-                        .any(|a| a.slot == slot);
-                    if exists {
-                        continue;
-                    }
-                    let Some(row) = slot.row(&self.state.entries) else {
-                        continue;
-                    };
-                    if row.zone.is_none() && zone.is_none() {
-                        continue;
-                    }
-                    let Some(t) = trigger(&row, zone) else {
-                        continue;
-                    };
-                    if t.due > stamp {
-                        continue;
-                    }
-                    let snap = next.get_or_insert_with(|| self.state.clone());
-                    if snap.reminders.len() >= MAX_REMINDERS {
-                        break;
-                    }
-                    snap.version = 15;
-                    snap.reminders.push(Alarm {
-                        slot,
-                        revision: rule.revision,
-                        trigger: Some(t),
-                        received: Some(stamp),
-                        snooze_until: None,
-                        snooze_count: 0,
-                        last_fired_due: Some(t.due),
-                        from_series: true,
-                    });
-                    due_count += 1;
-                    if previous.is_some_and(|p| p < t.due && stamp.saturating_sub(p) <= FRESH_SECONDS)
-                        && t.end > stamp
-                    {
-                        fresh = Some((slot, t.due));
-                    }
-                }
-            }
+        // 0. Move ended active alarms into bounded receipt history first so
+        //    delivered receipts never starve active reminder or snooze slots.
+        if self.state.reminders.iter().any(|a| is_settled_alarm(a, stamp)) {
+            let snap = next.get_or_insert_with(|| self.state.clone());
+            graduate_settled(snap, stamp);
         }
 
-        // 2. Fire due single-occurrence alarms and expired snoozes.
-        let existing_len = self.state.reminders.len();
-        for i in 0..existing_len {
-            let alarm = &self.state.reminders[i];
+        // 1. Fire due single-occurrence alarms and expired snoozes.
+        let mut fired_any = false;
+        let active_len = next
+            .as_ref()
+            .unwrap_or(&self.state)
+            .reminders
+            .len();
+        for i in 0..active_len {
+            let alarm = next
+                .as_ref()
+                .unwrap_or(&self.state)
+                .reminders[i]
+                .clone();
             let Some(t) = alarm.trigger else { continue };
             if blocked.contains(&alarm.slot.event) {
                 continue;
@@ -642,6 +703,7 @@ impl Store {
                 let snap = next.get_or_insert_with(|| self.state.clone());
                 snap.reminders[i].received = Some(stamp);
                 snap.reminders[i].last_fired_due = Some(t.due);
+                fired_any = true;
                 due_count += 1;
                 if previous.is_some_and(|p| p < t.due && stamp.saturating_sub(p) <= FRESH_SECONDS)
                     && t.end > stamp
@@ -654,6 +716,7 @@ impl Store {
                     snap.reminders[i].snooze_until = None;
                     snap.reminders[i].received = Some(stamp);
                     snap.reminders[i].last_fired_due = Some(wake_at);
+                    fired_any = true;
                     due_count += 1;
                     if previous
                         .is_some_and(|p| p < wake_at && stamp.saturating_sub(p) <= FRESH_SECONDS)
@@ -664,8 +727,124 @@ impl Store {
                 }
             }
         }
+        if fired_any {
+            if let Some(snap) = next.as_mut() {
+                graduate_settled(snap, stamp);
+            }
+        }
 
-        if let Some(next) = next {
+        // 2. Materialize any due occurrences from whole-series opt-ins (bounded).
+        if !self.state.series_reminders.is_empty() {
+            let zone = (self.device_available || self.has_pinned_zone())
+                .then(|| self.viewing_zone());
+            for si in 0..self.state.series_reminders.len() {
+                let rule = &self.state.series_reminders[si];
+                if blocked.contains(&rule.series) {
+                    continue;
+                }
+                let Some(master) = self
+                    .state
+                    .entries
+                    .iter()
+                    .find(|e| e.id == rule.series && e.kind == Kind::Weekly)
+                else {
+                    continue;
+                };
+                let prev_fired_through = rule.fired_through_due;
+                let mut due_candidates = Vec::new();
+                for orig in candidate_series_slots(rule, master, &self.state.entries, now) {
+                    let slot = Slot {
+                        event: master.id,
+                        original: Some(orig),
+                    };
+                    let Some(row) = slot.row(&self.state.entries) else {
+                        continue;
+                    };
+                    if row.zone.is_none() && zone.is_none() {
+                        continue;
+                    }
+                    let Some(t) = trigger(&row, zone) else {
+                        continue;
+                    };
+                    if t.due > stamp || prev_fired_through.is_some_and(|ft| t.due <= ft) {
+                        continue;
+                    }
+                    due_candidates.push((t, orig, slot, row.id));
+                }
+                due_candidates.sort_by_key(|(t, orig, _, _)| (t.due, *orig));
+
+                let mut watermark_blocked = false;
+                let mut new_fired_through = prev_fired_through;
+                for (t, _orig, slot, row_id) in due_candidates {
+                    if blocked.contains(&row_id) {
+                        watermark_blocked = true;
+                        continue;
+                    }
+                    let cur = next.as_ref().unwrap_or(&self.state);
+                    let already_present = cur.reminders.iter().any(|a| a.slot == slot)
+                        || cur.receipts.iter().any(|r| r.slot == slot);
+                    if already_present {
+                        if !watermark_blocked {
+                            new_fired_through =
+                                Some(new_fired_through.map_or(t.due, |ft| ft.max(t.due)));
+                        }
+                        continue;
+                    }
+                    if t.end <= stamp {
+                        let snap = next.get_or_insert_with(|| self.state.clone());
+                        record_receipt(
+                            &mut snap.receipts,
+                            Receipt {
+                                slot,
+                                trigger: t,
+                                received: stamp,
+                                due: t.due,
+                                from_series: true,
+                            },
+                        );
+                        due_count += 1;
+                        if !watermark_blocked {
+                            new_fired_through =
+                                Some(new_fired_through.map_or(t.due, |ft| ft.max(t.due)));
+                        }
+                    } else {
+                        let snap = next.get_or_insert_with(|| self.state.clone());
+                        if snap.reminders.len() >= MAX_REMINDERS {
+                            break;
+                        }
+                        snap.reminders.push(Alarm {
+                            slot,
+                            revision: rule.revision,
+                            trigger: Some(t),
+                            received: Some(stamp),
+                            snooze_until: None,
+                            snooze_count: 0,
+                            last_fired_due: Some(t.due),
+                            from_series: true,
+                        });
+                        due_count += 1;
+                        if previous
+                            .is_some_and(|p| p < t.due && stamp.saturating_sub(p) <= FRESH_SECONDS)
+                            && t.end > stamp
+                        {
+                            fresh = Some((slot, t.due));
+                        }
+                        if !watermark_blocked {
+                            new_fired_through =
+                                Some(new_fired_through.map_or(t.due, |ft| ft.max(t.due)));
+                        }
+                    }
+                }
+                if new_fired_through != prev_fired_through {
+                    let snap = next.get_or_insert_with(|| self.state.clone());
+                    snap.series_reminders[si].fired_through_due = new_fired_through;
+                }
+            }
+        }
+
+        if let Some(mut next) = next {
+            next.version =
+                snapshot_version(&next.reminders, &next.receipts, &next.series_reminders);
             self.persist(next)?;
             self.fresh_due = if due_count == 1 { fresh } else { None };
         }
@@ -700,6 +879,31 @@ impl Store {
                 due: effective_due,
                 history,
                 snoozed_until,
+            });
+        }
+        for r in &self.state.receipts {
+            if blocked.contains(&r.slot.event) {
+                continue;
+            }
+            let Some(row) = r.slot.row(&self.state.entries) else {
+                continue;
+            };
+            if blocked.contains(&row.id) {
+                continue;
+            }
+            let history =
+                r.trigger.end <= stamp || stamp.saturating_sub(r.due) > 300;
+            if history {
+                review.history += 1;
+            } else {
+                review.upcoming += 1;
+            }
+            review.items.push(ReviewItem {
+                slot: Some(r.slot),
+                title: row.title.clone(),
+                due: r.due,
+                history,
+                snoozed_until: None,
             });
         }
         review.items.sort_by_key(|item| {

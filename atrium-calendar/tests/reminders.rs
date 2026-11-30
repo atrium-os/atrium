@@ -1,5 +1,5 @@
 use atrium_calendar::{store::Store, EditScope, Entry, Kind, Span};
-use chrono::{Days, TimeZone, Utc};
+use chrono::{DateTime, Days, NaiveDate, TimeZone, Utc};
 use uuid::Uuid;
 
 #[test]
@@ -831,4 +831,311 @@ fn snooze_reschedules_bounded_duration_without_stale_replay_and_bridges_praeco()
         store.snooze_reminder(slot, 60, at_wake).unwrap();
     }
     assert!(store.snooze_reminder(slot, 60, at_wake).is_err());
+}
+
+#[test]
+fn eight_staggered_series_through_week_32_do_not_starve_week_33_one_offs_or_snoozes_and_do_not_replay_moved_occurrence(
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    store.sync_device(chrono_tz::UTC).unwrap();
+
+    let first = Utc::now().date_naive() + Days::new(2);
+    let mut series_ids = Vec::new();
+    let mut entries = Vec::new();
+    for i in 0..8u16 {
+        let id = Uuid::new_v4();
+        let day = first + Days::new(u64::from(i % 4));
+        let start = 540 + i * 30;
+        let row = Entry {
+            id,
+            date: day,
+            title: format!("Series {i}"),
+            kind: Kind::Weekly,
+            span: Span {
+                start,
+                end: start + 25,
+            },
+            excluded: vec![],
+            zone: None,
+            source: None,
+            import_hash: None,
+            invitation: None,
+        };
+        let rev = store.day(day).revision;
+        store.add(rev, row.clone()).unwrap();
+        let rev = store.day(day).revision;
+        store.set_series_reminder(rev, id, day, true).unwrap();
+        series_ids.push((id, day, start));
+        entries.push(row);
+    }
+
+    // Move Series 0's Week 2 occurrence (+7 days) to +2 days and +2 hours.
+    let (s0_id, s0_day, s0_start) = series_ids[0];
+    let w2_orig = s0_day + Days::new(7);
+    let w2_moved = w2_orig + Days::new(2);
+    let mut w2_change = entries[0].fields_on(w2_moved);
+    w2_change.date = w2_moved;
+    w2_change.span = Span {
+        start: s0_start + 120,
+        end: s0_start + 145,
+    };
+    let rev = store.day(w2_orig).revision;
+    store
+        .change(rev, s0_id, w2_orig, EditScope::ThisEvent, Some(w2_change))
+        .unwrap();
+
+    // Advance all 8 staggered series through Weeks 1..=32 (32 * 8 = 256 occurrences),
+    // pausing mid-meeting on Week 32 of Series 7 to snooze an active reminder.
+    let mut events: Vec<(DateTime<Utc>, Option<(usize, NaiveDate)>)> = Vec::new();
+    for week in 0..32u64 {
+        for (idx, &(_, base_day, base_start)) in series_ids.iter().enumerate() {
+            if idx == 0 && week == 1 {
+                // Old Week 2 slot must NOT fire; moved slot fires instead.
+                let old_due = w2_orig
+                    .and_hms_opt(u32::from(base_start / 60), u32::from(base_start % 60), 0)
+                    .unwrap()
+                    .and_utc();
+                events.push((old_due, None));
+                let moved_start = s0_start + 120;
+                let moved_due = w2_moved
+                    .and_hms_opt(u32::from(moved_start / 60), u32::from(moved_start % 60), 0)
+                    .unwrap()
+                    .and_utc();
+                events.push((moved_due, Some((0, w2_orig))));
+                continue;
+            }
+            let occ_day = base_day + Days::new(week * 7);
+            let due = occ_day
+                .and_hms_opt(u32::from(base_start / 60), u32::from(base_start % 60), 0)
+                .unwrap()
+                .and_utc();
+            events.push((due, Some((idx, occ_day))));
+        }
+    }
+    events.sort_by_key(|(due, _)| *due);
+
+    for &(due, expect) in &events {
+        let prior = due - chrono::Duration::seconds(1);
+        store.tick_reminders(prior).unwrap();
+        let lease = store.poll_reminders(None, prior.timestamp()).token;
+        store.tick_reminders(due).unwrap();
+        let poll = store.poll_reminders(Some(lease), due.timestamp());
+        if let Some((idx, orig)) = expect {
+            let fresh = poll.fresh.unwrap_or_else(|| {
+                panic!("expected fresh reminder for series {idx} on {orig} at {due}")
+            });
+            assert_eq!(fresh.slot.event_id(), series_ids[idx].0);
+            assert_eq!(fresh.slot.original_date(), Some(orig));
+        } else {
+            assert!(
+                poll.fresh.is_none(),
+                "moved Week 2 occurrence must not fire at old slot {due}"
+            );
+        }
+    }
+
+    // Snooze Series 7's active Week 32 reminder before it ends.
+    let (s7_id, s7_day, s7_start) = series_ids[7];
+    let w32_s7_orig = s7_day + Days::new(31 * 7);
+    let w32_s7_due = w32_s7_orig
+        .and_hms_opt(u32::from(s7_start / 60), u32::from(s7_start % 60), 0)
+        .unwrap()
+        .and_utc();
+    let snooze_at = w32_s7_due + chrono::Duration::seconds(60);
+    let snooze_slot = atrium_calendar::store::reminders::Slot::for_row(
+        &Entry {
+            id: s7_id,
+            date: w32_s7_orig,
+            title: "Series 7".into(),
+            kind: Kind::Weekly,
+            span: Span {
+                start: s7_start,
+                end: s7_start + 25,
+            },
+            excluded: vec![],
+            zone: None,
+            source: None,
+            import_hash: None,
+            invitation: None,
+        },
+        w32_s7_orig,
+    );
+    let wake_at = store.snooze_reminder(snooze_slot, 600, snooze_at).unwrap();
+
+    // Reload from disk.
+    drop(store);
+    let mut store = Store::open(dir.path()).unwrap();
+    store.sync_device(chrono_tz::UTC).unwrap();
+
+    // Active snooze survived reload and fires fresh at wake_at.
+    let before_wake = chrono::DateTime::from_timestamp(wake_at - 1, 0).unwrap();
+    store.tick_reminders(before_wake).unwrap();
+    let lease = store.poll_reminders(None, before_wake.timestamp()).token;
+    let at_wake = chrono::DateTime::from_timestamp(wake_at, 0).unwrap();
+    store.tick_reminders(at_wake).unwrap();
+    let wake_poll = store.poll_reminders(Some(lease), at_wake.timestamp());
+    assert_eq!(wake_poll.fresh_due, Some(wake_at));
+    assert_eq!(
+        wake_poll.fresh.as_ref().map(|f| f.slot),
+        Some(snooze_slot)
+    );
+
+    // Add a new one-off reminder in Week 33 (must not be refused).
+    let w33_one_off_day = first + Days::new(32 * 7 + 5);
+    let one_off_id = Uuid::new_v4();
+    let rev = store.day(w33_one_off_day).revision;
+    store
+        .add(
+            rev,
+            Entry {
+                id: one_off_id,
+                date: w33_one_off_day,
+                title: "Week 33 One-off".into(),
+                kind: Kind::Appointment,
+                span: Span {
+                    start: 800,
+                    end: 830,
+                },
+                excluded: vec![],
+                zone: None,
+                source: None,
+                import_hash: None,
+                invitation: None,
+            },
+        )
+        .unwrap();
+    let rev = store.day(w33_one_off_day).revision;
+    store
+        .set_reminder(rev, one_off_id, w33_one_off_day, true)
+        .unwrap();
+
+    // Advance through Week 33: all 8 series occurrences and the one-off fire fresh.
+    let mut w33_events: Vec<(DateTime<Utc>, Uuid, Option<NaiveDate>)> = series_ids
+        .iter()
+        .map(|&(id, base_day, base_start)| {
+            let orig = base_day + Days::new(32 * 7);
+            let due = orig
+                .and_hms_opt(u32::from(base_start / 60), u32::from(base_start % 60), 0)
+                .unwrap()
+                .and_utc();
+            (due, id, Some(orig))
+        })
+        .collect();
+    let one_off_due = w33_one_off_day.and_hms_opt(13, 20, 0).unwrap().and_utc();
+    w33_events.push((one_off_due, one_off_id, None));
+    w33_events.sort_by_key(|(due, _, _)| *due);
+
+    for &(due, expected_id, expected_orig) in &w33_events {
+        let prior = due - chrono::Duration::seconds(1);
+        store.tick_reminders(prior).unwrap();
+        let lease = store.poll_reminders(None, prior.timestamp()).token;
+        store.tick_reminders(due).unwrap();
+        let poll = store.poll_reminders(Some(lease), due.timestamp());
+        let fresh = poll.fresh.unwrap_or_else(|| {
+            panic!("expected fresh reminder in Week 33 for {expected_id} at {due}")
+        });
+        assert_eq!(fresh.slot.event_id(), expected_id);
+        assert_eq!(fresh.slot.original_date(), expected_orig);
+    }
+
+    // Old moved Week 2 occurrence must not replay after Week 33 and reload.
+    let count_moved_w2 = |review: &atrium_calendar::store::reminders::Review| {
+        review
+            .items
+            .iter()
+            .filter(|item| {
+                item.slot.is_some_and(|s| {
+                    s.event_id() == s0_id && s.original_date() == Some(w2_orig)
+                })
+            })
+            .count()
+    };
+    let after_w33 = one_off_due + chrono::Duration::seconds(10);
+    let rev_before = store.reminder_review(after_w33.timestamp());
+    assert!(rev_before.history <= 256);
+    assert_eq!(rev_before.upcoming, 1);
+    assert!(count_moved_w2(&rev_before) <= 1);
+
+    drop(store);
+    let mut store = Store::open(dir.path()).unwrap();
+    store.sync_device(chrono_tz::UTC).unwrap();
+    let later = after_w33 + chrono::Duration::seconds(60);
+    store.tick_reminders(later).unwrap();
+    let poll_later = store.poll_reminders(None, later.timestamp());
+    assert!(poll_later.fresh.is_none());
+    assert!(count_moved_w2(&poll_later.review) <= 1);
+    assert!(poll_later.review.history <= 256);
+
+    // Once the Week 33 one-off ends, it graduates cleanly into bounded receipt history.
+    let settled = one_off_due + chrono::Duration::minutes(31);
+    store.tick_reminders(settled).unwrap();
+    let rev_settled = store.reminder_review(settled.timestamp());
+    assert_eq!(rev_settled.upcoming, 0);
+    assert!(rev_settled.history <= 256);
+    assert!(rev_settled.items.len() <= 256);
+}
+
+#[test]
+fn corrupted_snapshot_with_overlapping_or_overlong_receipts_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    store.sync_device(chrono_tz::UTC).unwrap();
+    let day = Utc::now().date_naive() + Days::new(1);
+    let id = Uuid::new_v4();
+    store
+        .add(
+            0,
+            Entry {
+                id,
+                date: day,
+                title: "Overlap".into(),
+                kind: Kind::Appointment,
+                span: Span {
+                    start: 600,
+                    end: 615,
+                },
+                excluded: vec![],
+                zone: None,
+                source: None,
+                import_hash: None,
+                invitation: None,
+            },
+        )
+        .unwrap();
+    store.set_reminder(1, id, day, true).unwrap();
+    let due = day.and_hms_opt(10, 0, 0).unwrap().and_utc();
+    store.tick_reminders(due).unwrap();
+    drop(store);
+
+    let path = dir.path().join("calendar.json");
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let mut doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let active_alarm = doc["reminders"][0].clone();
+    let trigger = active_alarm["trigger"].clone();
+    doc["version"] = serde_json::json!(16);
+    doc["receipts"] = serde_json::json!([{
+        "slot": active_alarm["slot"],
+        "trigger": trigger,
+        "received": due.timestamp(),
+        "due": due.timestamp()
+    }]);
+    std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+    assert!(Store::open(dir.path()).is_err());
+
+    // Over-limit receipt list (> 256) is also rejected.
+    doc["reminders"] = serde_json::json!([]);
+    let many: Vec<serde_json::Value> = (0..257)
+        .map(|_| {
+            serde_json::json!({
+                "slot": { "event": Uuid::new_v4(), "original": null },
+                "trigger": trigger,
+                "received": due.timestamp(),
+                "due": due.timestamp()
+            })
+        })
+        .collect();
+    doc["receipts"] = serde_json::Value::Array(many);
+    std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+    assert!(Store::open(dir.path()).is_err());
 }

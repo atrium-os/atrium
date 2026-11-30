@@ -38,6 +38,8 @@ struct Snapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     reminders: Vec<reminders::Alarm>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    receipts: Vec<reminders::Receipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     series_reminders: Vec<reminders::SeriesAlarm>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     cancelled: Vec<crate::invitation::Cancellation>,
@@ -45,6 +47,7 @@ struct Snapshot {
 
 struct UndoState {
     reminders: Vec<reminders::Alarm>,
+    receipts: Vec<reminders::Receipt>,
     series_reminders: Vec<reminders::SeriesAlarm>,
     receipt: UndoReceipt,
     date: NaiveDate,
@@ -85,8 +88,8 @@ impl Store {
                 }
                 let mut snapshot: Snapshot = serde_json::from_slice(&bytes)?;
 
-                if !matches!(snapshot.version, 1..=15)
-                    || !reminders::valid(&snapshot.reminders)
+                if !matches!(snapshot.version, 1..=16)
+                    || !reminders::valid(&snapshot.reminders, &snapshot.receipts)
                     || !reminders::valid_series(&snapshot.series_reminders, &snapshot.entries)
                     || snapshot.cancelled.len() > MAX_ENTRIES
                     || validate_records(&snapshot.entries).is_err()
@@ -107,6 +110,7 @@ impl Store {
                 entries: Vec::new(),
                 cancelled: Vec::new(),
                 reminders: Vec::new(),
+                receipts: Vec::new(),
                 series_reminders: Vec::new(),
             },
             Err(e) => return Err(e),
@@ -251,7 +255,13 @@ impl Store {
         }
         CalendarPage {
             meeting_changes: self.outstanding().count(),
-            reminders: self.state.reminders.iter().map(|a| a.slot).collect(),
+            reminders: self
+                .state
+                .reminders
+                .iter()
+                .map(|a| a.slot)
+                .chain(self.state.receipts.iter().map(|r| r.slot))
+                .collect(),
             series_reminders: self.series_reminder_ids(),
             muted_series_slots: self.muted_series_slots(),
             undo: None,
@@ -487,6 +497,7 @@ impl Store {
             receipt,
             date,
             reminders: previous.reminders,
+            receipts: previous.receipts,
             series_reminders: previous.series_reminders,
             entries: previous.entries,
             cancelled: previous.cancelled,
@@ -502,15 +513,38 @@ impl Store {
             .ok_or(UNDO_EXPIRED)?;
         let date = previous.date;
         // Keep the receipt usable if staging fails. Publishing consumes it at rename.
-        let mut alarms = previous.reminders.clone();
-        // Keep receipts earned after the edit for unchanged triggers.
-        for alarm in &mut alarms {
-            if let Some(current) = self.state.reminders.iter().find(|r| r.same_trigger(alarm)) {
-                *alarm = current.clone();
+        let mut alarms = Vec::with_capacity(previous.reminders.len());
+        let mut receipts = previous.receipts.clone();
+        // Keep receipts earned after the edit for unchanged triggers, preserving
+        // the disjointness invariant between active alarms and settled receipts.
+        for alarm in &previous.reminders {
+            if let Some(current_receipt) = self
+                .state
+                .receipts
+                .iter()
+                .find(|r| r.same_trigger_as_alarm(alarm))
+            {
+                if let Some(pos) = receipts.iter().position(|r| r.slot == current_receipt.slot) {
+                    receipts[pos] = current_receipt.clone();
+                } else {
+                    receipts.push(current_receipt.clone());
+                }
+            } else if let Some(current) = self.state.reminders.iter().find(|r| r.same_trigger(alarm))
+            {
+                alarms.push(current.clone());
+            } else {
+                alarms.push(alarm.clone());
             }
         }
+        for r in &mut receipts {
+            if let Some(current) = self.state.receipts.iter().find(|c| c.same_trigger(r)) {
+                *r = current.clone();
+            }
+        }
+        receipts.retain(|r| !alarms.iter().any(|a| a.slot == r.slot));
         self.publish_with_reminders(
             alarms,
+            receipts,
             previous.series_reminders.clone(),
             receipt.revision,
             previous.entries.clone(),
@@ -533,6 +567,7 @@ impl Store {
     ) -> Result<Snapshot, String> {
         self.publish_with_reminders(
             self.state.reminders.clone(),
+            self.state.receipts.clone(),
             self.state.series_reminders.clone(),
             revision,
             entries,
@@ -547,6 +582,7 @@ impl Store {
     fn publish_with_reminders(
         &mut self,
         mut alarms: Vec<reminders::Alarm>,
+        mut receipts: Vec<reminders::Receipt>,
         mut series_alarms: Vec<reminders::SeriesAlarm>,
         revision: u64,
         mut entries: Vec<Entry>,
@@ -583,17 +619,19 @@ impl Store {
         let zone = pinned_zone
             .or(device_zone)
             .or(self.device_available.then_some(chrono_tz::UTC));
-        reminders::reschedule(&mut alarms, &mut series_alarms, &entries, zone, revision);
-        let version = if !series_alarms.is_empty() {
-            15
-        } else if !alarms.is_empty() {
-            14
-        } else {
-            13
-        };
+        reminders::reschedule(
+            &mut alarms,
+            &mut receipts,
+            &mut series_alarms,
+            &entries,
+            zone,
+            revision,
+        );
+        let version = reminders::snapshot_version(&alarms, &receipts, &series_alarms);
         let next = Snapshot {
             version,
             reminders: alarms,
+            receipts,
             series_reminders: series_alarms,
             opening_view,
             cancelled,
