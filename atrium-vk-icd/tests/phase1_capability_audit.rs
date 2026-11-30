@@ -34,17 +34,53 @@ use atrium_vk_icd::{
     VkExtensionProperties, vkCreateAtriumSurfaceEXT, vkCreateDevice, vkCreateImage,
     vkCreateInstance, vkCreateSwapchainKHR, vkDestroyDevice, vkDestroyImage, vkDestroyInstance,
     vkDestroySurfaceKHR, vkEnumerateDeviceExtensionProperties, vkEnumeratePhysicalDevices,
-    vkGetDeviceQueue, vkGetPhysicalDeviceProperties, vkGetPhysicalDeviceSurfaceCapabilities2KHR,
-    vkGetPhysicalDeviceSurfaceCapabilitiesKHR, vkGetPhysicalDeviceSurfaceFormats2KHR,
-    vkGetPhysicalDeviceSurfaceFormatsKHR, vkGetPhysicalDeviceSurfacePresentModesKHR,
-    vkGetPhysicalDeviceSurfaceSupportKHR, vkQueuePresentKHR,
+    vkGetDeviceQueue, vkGetPhysicalDeviceFeatures2, vkGetPhysicalDeviceFormatProperties,
+    vkGetPhysicalDeviceImageFormatProperties, vkGetPhysicalDeviceImageFormatProperties2,
+    vkGetPhysicalDeviceProperties, vkGetPhysicalDeviceProperties2,
+    vkGetPhysicalDeviceSurfaceCapabilities2KHR, vkGetPhysicalDeviceSurfaceCapabilitiesKHR,
+    vkGetPhysicalDeviceSurfaceFormats2KHR, vkGetPhysicalDeviceSurfaceFormatsKHR,
+    vkGetPhysicalDeviceSurfacePresentModesKHR, vkGetPhysicalDeviceSurfaceSupportKHR,
+    vkQueuePresentKHR,
 };
 use common::{EnvLock, VkDevice, VkInstance, VkPhysicalDevice, VkQueue, tmp_socket};
 
 const VK_SUCCESS: i32 = vk::Result::SUCCESS.as_raw();
+const VK_ERROR_INITIALIZATION_FAILED: i32 = vk::Result::ERROR_INITIALIZATION_FAILED.as_raw();
 const VK_ERROR_EXTENSION_NOT_PRESENT: i32 = vk::Result::ERROR_EXTENSION_NOT_PRESENT.as_raw();
+const VK_ERROR_FEATURE_NOT_PRESENT: i32 = vk::Result::ERROR_FEATURE_NOT_PRESENT.as_raw();
 const VK_ERROR_FORMAT_NOT_SUPPORTED: i32 = vk::Result::ERROR_FORMAT_NOT_SUPPORTED.as_raw();
 const VK_ERROR_SURFACE_LOST_KHR: i32 = vk::Result::ERROR_SURFACE_LOST_KHR.as_raw();
+
+/// Host-CPU mock of a compute-only checked RDNA4 executor (no `CAPS_CHECKED_GRAPHICS`).
+struct MockRdna4ComputeOnly;
+
+impl Backend for MockRdna4ComputeOnly {
+    fn identity(&self) -> BackendId {
+        BackendId::new(GpuVendor::Amd, 0x1201)
+    }
+
+    fn caps(&self) -> u64 {
+        HandshakeResponse::CAPS_COMPUTE
+            | HandshakeResponse::CAPS_SPIRV_UPLOAD
+            | HandshakeResponse::CAPS_CHECKED_COMPUTE
+    }
+
+    fn max_frame_bytes(&self) -> u32 {
+        64 << 10
+    }
+
+    fn max_fences_inflight(&self) -> u32 {
+        1
+    }
+
+    fn allocate_memory(&self, _: u64, _: u8) -> [u8; 32] {
+        [0; 32]
+    }
+
+    fn submit_frame(&self, _: ResourceId, _: u64, _: &[u8]) -> bool {
+        true
+    }
+}
 
 /// Host-CPU mock of `Rdna4Backend` (`amd:4609` / GFX1201) carrying the exact
 /// negotiated capability flags from `aqueduct-gpu-host/src/tier3_rdna4/device.rs`
@@ -619,6 +655,272 @@ fn numeric_vulkan_core_limits_audit_never_lowers_below_mandatory_minimums() {
                 vkDestroyDevice(device, std::ptr::null());
             }
         }
+
+        // SAFETY: instance was created above.
+        unsafe { vkDestroyInstance(instance, std::ptr::null()); }
+        let _ = std::fs::remove_file(&sock);
+    }
+}
+
+#[test]
+fn properties2_features2_formats_and_device_validation_over_aqueduct_backends() {
+    let cache_dir = tempfile::TempDir::new().expect("tempdir");
+    let registry = Arc::new(Tier2Registry::new(LoaderConfig {
+        cache_root: cache_dir.path().to_path_buf(),
+        abi_version: atrium_spv_ir::TIER2_SHADER_ABI_VERSION,
+        compile_binary: PathBuf::from("/nonexistent/atrium-spv-compile"),
+    }));
+
+    // 1. Checked RDNA4 graphics (`amd:4609`): wave32 subgroup, 64 MiB buffer/alloc,
+    //    64x64 1-mip R8G8B8A8_UNORM OPTIMAL image format properties, strict feature/queue checks.
+    {
+        let (sock, _server) = spawn_listener("p1-pnext-rdna4", Arc::new(MockRdna4Profile));
+        let _env = EnvLock::set(&sock);
+
+        let mut instance: VkInstance = std::ptr::null_mut();
+        // SAFETY: instance out-pointer is valid.
+        assert_eq!(unsafe { vkCreateInstance(std::ptr::null(), std::ptr::null(), &mut instance) }, VK_SUCCESS);
+        let mut pds: [VkPhysicalDevice; 1] = [std::ptr::null_mut(); 1];
+        let mut count: u32 = 1;
+        // SAFETY: instance is live.
+        assert_eq!(unsafe { vkEnumeratePhysicalDevices(instance, &mut count, pds.as_mut_ptr()) }, VK_SUCCESS);
+        let pd = pds[0];
+
+        let mut drv = vk::PhysicalDeviceDriverProperties::default();
+        let mut sg = vk::PhysicalDeviceSubgroupProperties {
+            p_next: (&mut drv as *mut vk::PhysicalDeviceDriverProperties).cast::<c_void>(),
+            ..Default::default()
+        };
+        let mut p13 = vk::PhysicalDeviceVulkan13Properties {
+            p_next: (&mut sg as *mut vk::PhysicalDeviceSubgroupProperties).cast::<c_void>(),
+            ..Default::default()
+        };
+        let mut p12 = vk::PhysicalDeviceVulkan12Properties {
+            p_next: (&mut p13 as *mut vk::PhysicalDeviceVulkan13Properties).cast::<c_void>(),
+            ..Default::default()
+        };
+        let mut p11 = vk::PhysicalDeviceVulkan11Properties {
+            p_next: (&mut p12 as *mut vk::PhysicalDeviceVulkan12Properties).cast::<c_void>(),
+            ..Default::default()
+        };
+        let mut p2 = vk::PhysicalDeviceProperties2 {
+            p_next: (&mut p11 as *mut vk::PhysicalDeviceVulkan11Properties).cast::<c_void>(),
+            ..Default::default()
+        };
+        // SAFETY: pd is live and p2 chains writable Vulkan 1.1/1.2/1.3/Subgroup/Driver structs.
+        unsafe { vkGetPhysicalDeviceProperties2(pd, (&mut p2 as *mut vk::PhysicalDeviceProperties2).cast::<c_void>()); }
+        assert_eq!(sg.subgroup_size, 32);
+        assert_eq!(p11.subgroup_size, 32);
+        assert_eq!(p11.max_memory_allocation_size, 64 * 1024 * 1024);
+        assert_eq!(p13.min_subgroup_size, 32);
+        assert_eq!(p13.max_subgroup_size, 32);
+        assert_eq!(p13.max_compute_workgroup_subgroups, 4);
+        assert_eq!(p13.max_buffer_size, 64 * 1024 * 1024);
+        assert_eq!(drv.driver_name_as_c_str().unwrap().to_str().unwrap(), "Atrium Vulkan ICD");
+        assert_eq!(drv.driver_info_as_c_str().unwrap().to_str().unwrap(), "atrium-vk-icd (amd:4609)");
+        assert_eq!(p12.driver_info_as_c_str().unwrap().to_str().unwrap(), "atrium-vk-icd (amd:4609)");
+
+        // Features2 clears dirtied 1.1/1.2/1.3 feature structs to VK_FALSE.
+        let mut f13 = vk::PhysicalDeviceVulkan13Features { dynamic_rendering: vk::TRUE, ..Default::default() };
+        let mut f12 = vk::PhysicalDeviceVulkan12Features {
+            p_next: (&mut f13 as *mut vk::PhysicalDeviceVulkan13Features).cast::<c_void>(),
+            timeline_semaphore: vk::TRUE,
+            ..Default::default()
+        };
+        let mut f11 = vk::PhysicalDeviceVulkan11Features {
+            p_next: (&mut f12 as *mut vk::PhysicalDeviceVulkan12Features).cast::<c_void>(),
+            multiview: vk::TRUE,
+            ..Default::default()
+        };
+        let mut f2 = vk::PhysicalDeviceFeatures2 {
+            p_next: (&mut f11 as *mut vk::PhysicalDeviceVulkan11Features).cast::<c_void>(),
+            ..Default::default()
+        };
+        // SAFETY: pd is live and f2 chain is writable.
+        unsafe { vkGetPhysicalDeviceFeatures2(pd, (&mut f2 as *mut vk::PhysicalDeviceFeatures2).cast::<c_void>()); }
+        assert_eq!(f11.multiview, vk::FALSE);
+        assert_eq!(f12.timeline_semaphore, vk::FALSE);
+        assert_eq!(f13.dynamic_rendering, vk::FALSE);
+
+        // Format and ImageFormatProperties2 reflect RDNA4's real 64x64 / R8G8B8A8_UNORM / 1-mip limits.
+        let mut fp = vk::FormatProperties::default();
+        // SAFETY: pd and fp are valid.
+        unsafe { vkGetPhysicalDeviceFormatProperties(pd, vk::Format::R8G8B8A8_UNORM, &mut fp); }
+        assert_eq!(fp.optimal_tiling_features, vk::FormatFeatureFlags::COLOR_ATTACHMENT | vk::FormatFeatureFlags::TRANSFER_SRC);
+        assert!(fp.linear_tiling_features.is_empty());
+
+        let info2 = vk::PhysicalDeviceImageFormatInfo2::default()
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .ty(vk::ImageType::TYPE_2D)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC);
+        let mut out2 = vk::ImageFormatProperties2::default();
+        // SAFETY: pd, info2, and out2 are valid.
+        assert_eq!(
+            unsafe {
+                vkGetPhysicalDeviceImageFormatProperties2(
+                    pd,
+                    (&info2 as *const vk::PhysicalDeviceImageFormatInfo2).cast::<c_void>(),
+                    (&mut out2 as *mut vk::ImageFormatProperties2).cast::<c_void>(),
+                )
+            },
+            VK_SUCCESS,
+        );
+        assert_eq!(out2.image_format_properties.max_extent, vk::Extent3D { width: 64, height: 64, depth: 1 });
+        assert_eq!(out2.image_format_properties.max_mip_levels, 1);
+        assert_eq!(out2.image_format_properties.max_array_layers, 1);
+
+        // Unsupported format on RDNA4 is rejected with VK_ERROR_FORMAT_NOT_SUPPORTED.
+        let mut ifp = vk::ImageFormatProperties::default();
+        // SAFETY: pd and ifp are valid.
+        assert_eq!(
+            unsafe {
+                vkGetPhysicalDeviceImageFormatProperties(
+                    pd,
+                    vk::Format::B8G8R8A8_UNORM,
+                    vk::ImageType::TYPE_2D,
+                    vk::ImageTiling::OPTIMAL,
+                    vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                    vk::ImageCreateFlags::empty(),
+                    &mut ifp,
+                )
+            },
+            VK_ERROR_FORMAT_NOT_SUPPORTED,
+        );
+
+        // vkCreateDevice rejects unsupported features (VK_ERROR_FEATURE_NOT_PRESENT) and invalid queues.
+        let prio = [1.0_f32];
+        let valid_q = [vk::DeviceQueueCreateInfo::default().queue_family_index(0).queue_priorities(&prio)];
+        let bad_feats = vk::PhysicalDeviceFeatures { robust_buffer_access: vk::TRUE, ..Default::default() };
+        let bad_feat_info = vk::DeviceCreateInfo::default().queue_create_infos(&valid_q).enabled_features(&bad_feats);
+        let mut dev: VkDevice = std::ptr::null_mut();
+        // SAFETY: pd and bad_feat_info are valid.
+        assert_eq!(
+            unsafe { vkCreateDevice(pd, (&bad_feat_info as *const vk::DeviceCreateInfo).cast::<c_void>(), std::ptr::null(), &mut dev) },
+            VK_ERROR_FEATURE_NOT_PRESENT,
+        );
+        assert!(dev.is_null());
+
+        let bad_q = [vk::DeviceQueueCreateInfo::default().queue_family_index(1).queue_priorities(&prio)];
+        let bad_q_info = vk::DeviceCreateInfo::default().queue_create_infos(&bad_q);
+        // SAFETY: pd and bad_q_info are valid.
+        assert_eq!(
+            unsafe { vkCreateDevice(pd, (&bad_q_info as *const vk::DeviceCreateInfo).cast::<c_void>(), std::ptr::null(), &mut dev) },
+            VK_ERROR_INITIALIZATION_FAILED,
+        );
+        assert!(dev.is_null());
+
+        // Valid queue create info + all-false features succeeds.
+        let ok_feats = vk::PhysicalDeviceFeatures::default();
+        let ok_info = vk::DeviceCreateInfo::default().queue_create_infos(&valid_q).enabled_features(&ok_feats);
+        // SAFETY: pd and ok_info are valid.
+        assert_eq!(
+            unsafe { vkCreateDevice(pd, (&ok_info as *const vk::DeviceCreateInfo).cast::<c_void>(), std::ptr::null(), &mut dev) },
+            VK_SUCCESS,
+        );
+        assert!(!dev.is_null());
+
+        // SAFETY: handles belong to this test.
+        unsafe {
+            vkDestroyDevice(dev, std::ptr::null());
+            vkDestroyInstance(instance, std::ptr::null());
+        }
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    // 2. Checked compute-only RDNA4 rejects all image formats and reports COMPUTE-only subgroup stages.
+    {
+        let (sock, _server) = spawn_listener("p1-pnext-rdna4-cs", Arc::new(MockRdna4ComputeOnly));
+        let _env = EnvLock::set(&sock);
+
+        let mut instance: VkInstance = std::ptr::null_mut();
+        // SAFETY: instance out-pointer is valid.
+        assert_eq!(unsafe { vkCreateInstance(std::ptr::null(), std::ptr::null(), &mut instance) }, VK_SUCCESS);
+        let mut pds: [VkPhysicalDevice; 1] = [std::ptr::null_mut(); 1];
+        let mut count: u32 = 1;
+        // SAFETY: instance is live.
+        assert_eq!(unsafe { vkEnumeratePhysicalDevices(instance, &mut count, pds.as_mut_ptr()) }, VK_SUCCESS);
+        let pd = pds[0];
+
+        let mut sg = vk::PhysicalDeviceSubgroupProperties::default();
+        let mut p2 = vk::PhysicalDeviceProperties2 {
+            p_next: (&mut sg as *mut vk::PhysicalDeviceSubgroupProperties).cast::<c_void>(),
+            ..Default::default()
+        };
+        // SAFETY: pd and p2 chain are valid.
+        unsafe { vkGetPhysicalDeviceProperties2(pd, (&mut p2 as *mut vk::PhysicalDeviceProperties2).cast::<c_void>()); }
+        assert_eq!(sg.subgroup_size, 32);
+        assert_eq!(sg.supported_stages, vk::ShaderStageFlags::COMPUTE);
+
+        let mut ifp = vk::ImageFormatProperties::default();
+        // SAFETY: pd and ifp are valid.
+        assert_eq!(
+            unsafe {
+                vkGetPhysicalDeviceImageFormatProperties(
+                    pd,
+                    vk::Format::R8G8B8A8_UNORM,
+                    vk::ImageType::TYPE_2D,
+                    vk::ImageTiling::OPTIMAL,
+                    vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                    vk::ImageCreateFlags::empty(),
+                    &mut ifp,
+                )
+            },
+            VK_ERROR_FORMAT_NOT_SUPPORTED,
+        );
+
+        // SAFETY: instance was created above.
+        unsafe { vkDestroyInstance(instance, std::ptr::null()); }
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    // 3. Tier2Backend (`software:2`): subgroup_size 1, 256 MiB maxBufferSize, 16384x16384 14-mip image format props.
+    {
+        let (sock, _server) = spawn_listener("p1-pnext-tier2", Arc::new(Tier2Backend::new(registry)));
+        let _env = EnvLock::set(&sock);
+
+        let mut instance: VkInstance = std::ptr::null_mut();
+        // SAFETY: instance out-pointer is valid.
+        assert_eq!(unsafe { vkCreateInstance(std::ptr::null(), std::ptr::null(), &mut instance) }, VK_SUCCESS);
+        let mut pds: [VkPhysicalDevice; 1] = [std::ptr::null_mut(); 1];
+        let mut count: u32 = 1;
+        // SAFETY: instance is live.
+        assert_eq!(unsafe { vkEnumeratePhysicalDevices(instance, &mut count, pds.as_mut_ptr()) }, VK_SUCCESS);
+        let pd = pds[0];
+
+        let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
+        let mut sg = vk::PhysicalDeviceSubgroupProperties {
+            p_next: (&mut p13 as *mut vk::PhysicalDeviceVulkan13Properties).cast::<c_void>(),
+            ..Default::default()
+        };
+        let mut p2 = vk::PhysicalDeviceProperties2 {
+            p_next: (&mut sg as *mut vk::PhysicalDeviceSubgroupProperties).cast::<c_void>(),
+            ..Default::default()
+        };
+        // SAFETY: pd and p2 chain are valid.
+        unsafe { vkGetPhysicalDeviceProperties2(pd, (&mut p2 as *mut vk::PhysicalDeviceProperties2).cast::<c_void>()); }
+        assert_eq!(sg.subgroup_size, 1);
+        assert_eq!(p13.max_buffer_size, 256 * 1024 * 1024);
+
+        let mut ifp = vk::ImageFormatProperties::default();
+        // SAFETY: pd and ifp are valid.
+        assert_eq!(
+            unsafe {
+                vkGetPhysicalDeviceImageFormatProperties(
+                    pd,
+                    vk::Format::B8G8R8A8_UNORM,
+                    vk::ImageType::TYPE_2D,
+                    vk::ImageTiling::OPTIMAL,
+                    vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                    vk::ImageCreateFlags::empty(),
+                    &mut ifp,
+                )
+            },
+            VK_SUCCESS,
+        );
+        assert_eq!(ifp.max_extent, vk::Extent3D { width: 16384, height: 16384, depth: 1 });
+        assert_eq!(ifp.max_mip_levels, 14);
+        assert_eq!(ifp.max_array_layers, 256);
 
         // SAFETY: instance was created above.
         unsafe { vkDestroyInstance(instance, std::ptr::null()); }

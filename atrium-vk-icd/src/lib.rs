@@ -105,12 +105,20 @@ const VK_ERROR_DEVICE_LOST: VkResult = -4;
 /// negotiated backend.
 const VK_ERROR_EXTENSION_NOT_PRESENT: VkResult =
     ash::vk::Result::ERROR_EXTENSION_NOT_PRESENT.as_raw();
+/// `VK_ERROR_FEATURE_NOT_PRESENT` (-8) — returned by `vkCreateDevice`
+/// when a caller requests an unsupported device feature.
+const VK_ERROR_FEATURE_NOT_PRESENT: VkResult =
+    ash::vk::Result::ERROR_FEATURE_NOT_PRESENT.as_raw();
 /// `VK_ERROR_SURFACE_LOST_KHR` (-1000000000) — returned by surface and WSI
 /// entry points when the negotiated backend has no presentation support.
 const VK_ERROR_SURFACE_LOST_KHR: VkResult =
     ash::vk::Result::ERROR_SURFACE_LOST_KHR.as_raw();
 /// Upper bound on requested device extensions scanned in `vkCreateDevice`.
 const MAX_DEVICE_EXTENSION_REQUESTS: u32 = 256;
+/// Upper bound on `VkDeviceCreateInfo::queueCreateInfoCount`.
+const MAX_QUEUE_CREATE_INFOS: u32 = 64;
+/// Upper bound on Vulkan `pNext` chain depth across all `*2` and create-info walkers.
+const MAX_PNEXT_CHAIN_DEPTH: usize = 64;
 /// `VK_EVENT_SET` (3) / `VK_EVENT_RESET` (4) — `vkGetEventStatus`
 /// returns these to convey signal state.  Arc 131: a previous
 /// implementation returned `VK_SUCCESS = 0` for "set", which
@@ -1290,6 +1298,342 @@ unsafe fn validate_requested_device_extensions(
         };
         if !supported.iter().any(|(ext_name, _)| *ext_name == requested) {
             return VK_ERROR_EXTENSION_NOT_PRESENT;
+        }
+    }
+    VK_SUCCESS
+}
+
+/// Write a UTF-8 string into a fixed-size NUL-terminated Vulkan `c_char` array.
+fn write_c_str_field<const N: usize>(dst: &mut [c_char; N], text: &str) {
+    dst.fill(0);
+    if N == 0 {
+        return;
+    }
+    let bytes = text.as_bytes();
+    let len = bytes.len().min(N - 1);
+    for (i, &b) in bytes.iter().take(len).enumerate() {
+        dst[i] = b as c_char;
+    }
+    dst[len] = 0;
+}
+
+/// Deterministic 16-byte UUID derived from a domain tag and two u32 identifiers.
+fn uuid_from_seed(tag: &[u8], a: u32, b: u32) -> [u8; ash::vk::UUID_SIZE] {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(tag);
+    h.update(a.to_le_bytes());
+    h.update(b.to_le_bytes());
+    let digest = h.finalize();
+    let mut out = [0u8; ash::vk::UUID_SIZE];
+    out.copy_from_slice(&digest[..ash::vk::UUID_SIZE]);
+    out
+}
+
+/// Bounded, cycle-safe mutable `pNext` walker. Stops on null, cycle, or depth limit.
+unsafe fn for_each_pnext_mut(
+    mut cur: *mut c_void,
+    mut visit: impl FnMut(ash::vk::StructureType, *mut c_void),
+) -> usize {
+    let mut visited = [0usize; MAX_PNEXT_CHAIN_DEPTH];
+    let mut count = 0usize;
+    while !cur.is_null() && count < MAX_PNEXT_CHAIN_DEPTH {
+        let addr = cur as usize;
+        if visited[..count].contains(&addr) {
+            break;
+        }
+        visited[count] = addr;
+        count += 1;
+        let base = cur as *const u8;
+        // SAFETY: every Vulkan pNext node begins with VkBaseOutStructure (sType@0, pNext@8).
+        let s_type = ash::vk::StructureType::from_raw(unsafe {
+            std::ptr::read_unaligned(base as *const i32)
+        });
+        // SAFETY: pNext pointer sits at byte offset 8 of VkBaseOutStructure on 64-bit targets.
+        let next = unsafe { std::ptr::read_unaligned(base.add(8) as *const *mut c_void) };
+        visit(s_type, cur);
+        cur = next;
+    }
+    count
+}
+
+/// Bounded, cycle-safe read-only `pNext` walker for create-info validation.
+/// Returns `VK_ERROR_INITIALIZATION_FAILED` on cycle or excessive depth.
+unsafe fn for_each_pnext_const(
+    mut cur: *const c_void,
+    mut visit: impl FnMut(ash::vk::StructureType, *const c_void) -> VkResult,
+) -> VkResult {
+    let mut visited = [0usize; MAX_PNEXT_CHAIN_DEPTH];
+    let mut count = 0usize;
+    while !cur.is_null() {
+        if count >= MAX_PNEXT_CHAIN_DEPTH {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        let addr = cur as usize;
+        if visited[..count].contains(&addr) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        visited[count] = addr;
+        count += 1;
+        let base = cur as *const u8;
+        // SAFETY: every Vulkan pNext node begins with VkBaseInStructure (sType@0, pNext@8).
+        let s_type = ash::vk::StructureType::from_raw(unsafe {
+            std::ptr::read_unaligned(base as *const i32)
+        });
+        // SAFETY: pNext pointer sits at byte offset 8 of VkBaseInStructure on 64-bit targets.
+        let next = unsafe { std::ptr::read_unaligned(base.add(8) as *const *const c_void) };
+        let r = visit(s_type, cur);
+        if r != VK_SUCCESS {
+            return r;
+        }
+        cur = next;
+    }
+    VK_SUCCESS
+}
+
+fn any_core_feature_enabled(f: &ash::vk::PhysicalDeviceFeatures) -> bool {
+    [
+        f.robust_buffer_access,
+        f.full_draw_index_uint32,
+        f.image_cube_array,
+        f.independent_blend,
+        f.geometry_shader,
+        f.tessellation_shader,
+        f.sample_rate_shading,
+        f.dual_src_blend,
+        f.logic_op,
+        f.multi_draw_indirect,
+        f.draw_indirect_first_instance,
+        f.depth_clamp,
+        f.depth_bias_clamp,
+        f.fill_mode_non_solid,
+        f.depth_bounds,
+        f.wide_lines,
+        f.large_points,
+        f.alpha_to_one,
+        f.multi_viewport,
+        f.sampler_anisotropy,
+        f.texture_compression_etc2,
+        f.texture_compression_astc_ldr,
+        f.texture_compression_bc,
+        f.occlusion_query_precise,
+        f.pipeline_statistics_query,
+        f.vertex_pipeline_stores_and_atomics,
+        f.fragment_stores_and_atomics,
+        f.shader_tessellation_and_geometry_point_size,
+        f.shader_image_gather_extended,
+        f.shader_storage_image_extended_formats,
+        f.shader_storage_image_multisample,
+        f.shader_storage_image_read_without_format,
+        f.shader_storage_image_write_without_format,
+        f.shader_uniform_buffer_array_dynamic_indexing,
+        f.shader_sampled_image_array_dynamic_indexing,
+        f.shader_storage_buffer_array_dynamic_indexing,
+        f.shader_storage_image_array_dynamic_indexing,
+        f.shader_clip_distance,
+        f.shader_cull_distance,
+        f.shader_float64,
+        f.shader_int64,
+        f.shader_int16,
+        f.shader_resource_residency,
+        f.shader_resource_min_lod,
+        f.sparse_binding,
+        f.sparse_residency_buffer,
+        f.sparse_residency_image2_d,
+        f.sparse_residency_image3_d,
+        f.sparse_residency2_samples,
+        f.sparse_residency4_samples,
+        f.sparse_residency8_samples,
+        f.sparse_residency16_samples,
+        f.sparse_residency_aliased,
+        f.variable_multisample_rate,
+        f.inherited_queries,
+    ]
+    .iter()
+    .any(|&v| v != 0)
+}
+
+fn any_vulkan11_feature_enabled(f: &ash::vk::PhysicalDeviceVulkan11Features) -> bool {
+    [
+        f.storage_buffer16_bit_access,
+        f.uniform_and_storage_buffer16_bit_access,
+        f.storage_push_constant16,
+        f.storage_input_output16,
+        f.multiview,
+        f.multiview_geometry_shader,
+        f.multiview_tessellation_shader,
+        f.variable_pointers_storage_buffer,
+        f.variable_pointers,
+        f.protected_memory,
+        f.sampler_ycbcr_conversion,
+        f.shader_draw_parameters,
+    ]
+    .iter()
+    .any(|&v| v != 0)
+}
+
+fn any_vulkan12_feature_enabled(f: &ash::vk::PhysicalDeviceVulkan12Features) -> bool {
+    [
+        f.sampler_mirror_clamp_to_edge,
+        f.draw_indirect_count,
+        f.storage_buffer8_bit_access,
+        f.uniform_and_storage_buffer8_bit_access,
+        f.storage_push_constant8,
+        f.shader_buffer_int64_atomics,
+        f.shader_shared_int64_atomics,
+        f.shader_float16,
+        f.shader_int8,
+        f.descriptor_indexing,
+        f.shader_input_attachment_array_dynamic_indexing,
+        f.shader_uniform_texel_buffer_array_dynamic_indexing,
+        f.shader_storage_texel_buffer_array_dynamic_indexing,
+        f.shader_uniform_buffer_array_non_uniform_indexing,
+        f.shader_sampled_image_array_non_uniform_indexing,
+        f.shader_storage_buffer_array_non_uniform_indexing,
+        f.shader_storage_image_array_non_uniform_indexing,
+        f.shader_input_attachment_array_non_uniform_indexing,
+        f.shader_uniform_texel_buffer_array_non_uniform_indexing,
+        f.shader_storage_texel_buffer_array_non_uniform_indexing,
+        f.descriptor_binding_uniform_buffer_update_after_bind,
+        f.descriptor_binding_sampled_image_update_after_bind,
+        f.descriptor_binding_storage_image_update_after_bind,
+        f.descriptor_binding_storage_buffer_update_after_bind,
+        f.descriptor_binding_uniform_texel_buffer_update_after_bind,
+        f.descriptor_binding_storage_texel_buffer_update_after_bind,
+        f.descriptor_binding_update_unused_while_pending,
+        f.descriptor_binding_partially_bound,
+        f.descriptor_binding_variable_descriptor_count,
+        f.runtime_descriptor_array,
+        f.sampler_filter_minmax,
+        f.scalar_block_layout,
+        f.imageless_framebuffer,
+        f.uniform_buffer_standard_layout,
+        f.shader_subgroup_extended_types,
+        f.separate_depth_stencil_layouts,
+        f.host_query_reset,
+        f.timeline_semaphore,
+        f.buffer_device_address,
+        f.buffer_device_address_capture_replay,
+        f.buffer_device_address_multi_device,
+        f.vulkan_memory_model,
+        f.vulkan_memory_model_device_scope,
+        f.vulkan_memory_model_availability_visibility_chains,
+        f.shader_output_viewport_index,
+        f.shader_output_layer,
+        f.subgroup_broadcast_dynamic_id,
+    ]
+    .iter()
+    .any(|&v| v != 0)
+}
+
+fn any_vulkan13_feature_enabled(f: &ash::vk::PhysicalDeviceVulkan13Features) -> bool {
+    [
+        f.robust_image_access,
+        f.inline_uniform_block,
+        f.descriptor_binding_inline_uniform_block_update_after_bind,
+        f.pipeline_creation_cache_control,
+        f.private_data,
+        f.shader_demote_to_helper_invocation,
+        f.shader_terminate_invocation,
+        f.subgroup_size_control,
+        f.compute_full_subgroups,
+        f.synchronization2,
+        f.texture_compression_astc_hdr,
+        f.shader_zero_initialize_workgroup_memory,
+        f.dynamic_rendering,
+        f.shader_integer_dot_product,
+        f.maintenance4,
+    ]
+    .iter()
+    .any(|&v| v != 0)
+}
+
+/// Validate `VkDeviceCreateInfo::pEnabledFeatures` and feature structs in `pNext`.
+/// Since all optional features are currently reported `VK_FALSE`, any non-zero
+/// requested feature returns `VK_ERROR_FEATURE_NOT_PRESENT`.
+unsafe fn validate_requested_device_features(p_create_info: *const c_void) -> VkResult {
+    if p_create_info.is_null() {
+        return VK_SUCCESS;
+    }
+    // SAFETY: non-null p_create_info points to a caller-owned VkDeviceCreateInfo.
+    let info = unsafe { &*(p_create_info as *const ash::vk::DeviceCreateInfo) };
+    if !info.p_enabled_features.is_null() {
+        // SAFETY: caller supplied a readable VkPhysicalDeviceFeatures struct.
+        let feats = unsafe { &*info.p_enabled_features };
+        if any_core_feature_enabled(feats) {
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+    }
+    // SAFETY: info.p_next is null or a valid Vulkan pNext chain; walker bounds depth and cycles.
+    unsafe {
+        for_each_pnext_const(info.p_next, |s_type, node| {
+            use ash::vk::StructureType as ST;
+            match s_type {
+                ST::PHYSICAL_DEVICE_FEATURES_2 => {
+                    // SAFETY: sType identifies a caller-owned VkPhysicalDeviceFeatures2.
+                    let f2 = &*(node as *const ash::vk::PhysicalDeviceFeatures2);
+                    if any_core_feature_enabled(&f2.features) {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                ST::PHYSICAL_DEVICE_VULKAN_1_1_FEATURES => {
+                    // SAFETY: sType identifies a caller-owned VkPhysicalDeviceVulkan11Features.
+                    let f11 = &*(node as *const ash::vk::PhysicalDeviceVulkan11Features);
+                    if any_vulkan11_feature_enabled(f11) {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                ST::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES => {
+                    // SAFETY: sType identifies a caller-owned VkPhysicalDeviceVulkan12Features.
+                    let f12 = &*(node as *const ash::vk::PhysicalDeviceVulkan12Features);
+                    if any_vulkan12_feature_enabled(f12) {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                ST::PHYSICAL_DEVICE_VULKAN_1_3_FEATURES => {
+                    // SAFETY: sType identifies a caller-owned VkPhysicalDeviceVulkan13Features.
+                    let f13 = &*(node as *const ash::vk::PhysicalDeviceVulkan13Features);
+                    if any_vulkan13_feature_enabled(f13) {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                _ => {}
+            }
+            VK_SUCCESS
+        })
+    }
+}
+
+/// Validate `VkDeviceCreateInfo::pQueueCreateInfos`.
+/// Atrium exposes a single queue family (`0`) with `queueCount = 1`.
+unsafe fn validate_requested_device_queues(p_create_info: *const c_void) -> VkResult {
+    if p_create_info.is_null() {
+        return VK_SUCCESS;
+    }
+    // SAFETY: non-null p_create_info points to a caller-owned VkDeviceCreateInfo.
+    let info = unsafe { &*(p_create_info as *const ash::vk::DeviceCreateInfo) };
+    let count = info.queue_create_info_count;
+    if count == 0 {
+        return VK_SUCCESS;
+    }
+    if info.p_queue_create_infos.is_null() || count > MAX_QUEUE_CREATE_INFOS {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let mut seen_family_0 = false;
+    for i in 0..count as usize {
+        // SAFETY: p_queue_create_infos has at least `count` entries for this call.
+        let qci = unsafe { &*info.p_queue_create_infos.add(i) };
+        if qci.queue_family_index != 0 || seen_family_0 {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        seen_family_0 = true;
+        if qci.queue_count != 1 || qci.p_queue_priorities.is_null() {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        // SAFETY: queue_count == 1 and p_queue_priorities is non-null.
+        let priority = unsafe { *qci.p_queue_priorities };
+        if !priority.is_finite() || !(0.0..=1.0).contains(&priority) {
+            return VK_ERROR_INITIALIZATION_FAILED;
         }
     }
     VK_SUCCESS
@@ -2810,30 +3154,43 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceMemoryProperties(
     *p_memory_properties = mp;
 }
 
-/// `vkGetPhysicalDeviceFormatProperties` — what's supported for a
-/// given image format. Skeleton: every format reports zero
-/// supported features. Apps that respect this will fall back to
-/// the Vulkan-mandated minimum format list.
+/// `vkGetPhysicalDeviceFormatProperties` — format support reconciled with
+/// the negotiated backend's capabilities.
 #[no_mangle]
 pub unsafe extern "C" fn vkGetPhysicalDeviceFormatProperties(
-    _physical_device:    VkPhysicalDevice,
+    physical_device:     VkPhysicalDevice,
     format:              ash::vk::Format,
     p_format_properties: *mut ash::vk::FormatProperties,
 ) {
     if p_format_properties.is_null() { return; }
     use ash::vk::FormatFeatureFlags as F;
-
-    // Tier-1 (tiny-skia) capability matrix:
-    //   - Color UNORM/SRGB: sample + color-attachment (+blend) +
-    //     blit src/dst + transfer src/dst + linear filter.
-    //   - Depth/stencil: sample + depth-stencil-attachment +
-    //     transfer + blit.
-    //   - Vertex-friendly numeric formats: vertex_buffer flag in
-    //     bufferFeatures.
-    //   - Everything else: zeroed (== FORMAT_NOT_SUPPORTED in
-    //     the per-feature sense).
     use ash::vk::Format as Fmt;
     let mut props = ash::vk::FormatProperties::default();
+
+    // SAFETY: physical_device is null or a live AtriumPhysicalDevice whose instance outlives it.
+    let pd_inst = unsafe {
+        (physical_device as *const AtriumPhysicalDevice)
+            .as_ref()
+            .and_then(|pd| pd.instance.as_ref())
+    };
+    if let Some(inst) = pd_inst.filter(|i| i.checked_compute) {
+        if inst.checked_graphics {
+            match format {
+                Fmt::R8G8B8A8_UNORM => {
+                    props.optimal_tiling_features = F::COLOR_ATTACHMENT | F::TRANSFER_SRC;
+                }
+                Fmt::R32G32B32_SFLOAT => {
+                    props.buffer_features = F::VERTEX_BUFFER;
+                }
+                Fmt::R32G32B32A32_SFLOAT if inst.vertex_color => {
+                    props.buffer_features = F::VERTEX_BUFFER;
+                }
+                _ => {}
+            }
+        }
+        *p_format_properties = props;
+        return;
+    }
 
     let color_features =
           F::SAMPLED_IMAGE
@@ -2852,13 +3209,8 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceFormatProperties(
         | F::TRANSFER_SRC
         | F::TRANSFER_DST;
 
-    // Arc 89: rewritten against ash::vk::Format constants
-    // (was hand-typed numeric literals; comments listed UINT
-    // and SINT swapped for the R32_* family -- the *code*
-    // worked because it used a range, but a reader reaching
-    // for "what does 98 mean?" got the wrong answer).
     match format {
-        // Tier-1 (tiny-skia) composes natively in these.
+        // Tier-1 / Tier-2 software paths support these color formats.
         Fmt::R8G8B8A8_UNORM | Fmt::R8G8B8A8_SRGB
         | Fmt::B8G8R8A8_UNORM | Fmt::B8G8R8A8_SRGB => {
             props.optimal_tiling_features = color_features;
@@ -2871,8 +3223,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceFormatProperties(
             props.optimal_tiling_features = depth_features;
             props.linear_tiling_features  = depth_features;
         }
-        // Common 32-bit numeric vertex formats -- bufferFeatures
-        // only (sample/colour-attachment isn't expected here).
+        // Common 32-bit numeric vertex/texel-buffer formats.
         Fmt::R32_UINT       | Fmt::R32_SINT       | Fmt::R32_SFLOAT
         | Fmt::R32G32_UINT  | Fmt::R32G32_SINT  | Fmt::R32G32_SFLOAT
         | Fmt::R32G32B32_UINT | Fmt::R32G32B32_SINT | Fmt::R32G32B32_SFLOAT
@@ -2882,63 +3233,61 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceFormatProperties(
                 | F::UNIFORM_TEXEL_BUFFER
                 | F::STORAGE_TEXEL_BUFFER;
         }
-        _ => {} // zero-features = unsupported
+        _ => {}
     }
 
     *p_format_properties = props;
 }
 
 /// `vkGetPhysicalDeviceImageFormatProperties` — describe whether
-/// a (format, type, tiling, usage, flags) combination is
-/// supported and what extents/mip-levels/sample-counts the
-/// implementation allows for it.
-///
-/// Apps that follow Vulkan best practices call this BEFORE
-/// vkCreateImage to validate the request. atrium-vk-icd has been
-/// silently passing every vkCreateImage through to the daemon
-/// (tier-1 silently dropping unsupported requests on the floor);
-/// returning supported caps from this entry point lets apps
-/// front-load the rejection / fallback decision.
-///
-/// Tier-1 acceptance policy (subject to tier widening when
-/// llvmpipe lands):
-///   - 2D images at R8G8B8A8_UNORM (37) or B8G8R8A8_UNORM (44)
-///     OR any depth format — supported at 16K×16K, 14 mip
-///     levels, 256 array layers, 1-sample.
-///   - 1D / 3D / cube images — rejected with FORMAT_NOT_SUPPORTED.
-///     (Tier-1 has no path for them.)
-///   - Tiling LINEAR vs OPTIMAL — both accepted (no GPU layout
-///     to honor; tiny-skia treats both identically).
-///   - flags = 0 — sparse / aliased / cube-compat / etc. all
-///     rejected.
-///
-/// We don't enforce usage bits — the daemon accepts every
-/// usage today.
+/// a `(format, type, tiling, usage, flags)` combination is supported
+/// and its real backend extent/mip/layer/sample bounds.
 #[no_mangle]
 pub unsafe extern "C" fn vkGetPhysicalDeviceImageFormatProperties(
-    _physical_device:           VkPhysicalDevice,
+    physical_device:            VkPhysicalDevice,
     format:                     ash::vk::Format,
     image_type:                 ash::vk::ImageType,
-    _tiling:                    ash::vk::ImageTiling,
-    _usage:                     ash::vk::ImageUsageFlags,
+    tiling:                     ash::vk::ImageTiling,
+    usage:                      ash::vk::ImageUsageFlags,
     flags:                      ash::vk::ImageCreateFlags,
     p_image_format_properties:  *mut ash::vk::ImageFormatProperties,
 ) -> VkResult {
     if p_image_format_properties.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    // Only 2D supported in tier-1.
-    if image_type != ash::vk::ImageType::TYPE_2D {
+    *p_image_format_properties = ash::vk::ImageFormatProperties::default();
+    if image_type != ash::vk::ImageType::TYPE_2D || !flags.is_empty() {
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
-    if !flags.is_empty() {
-        return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    }
-    // Format whitelist.  Arc 90: rewritten against
-    // `ash::vk::Format` constants (was a numeric-literal
-    // bitmask) to match the same symbolic style as
-    // vkGetPhysicalDeviceFormatProperties after Arc 89.
+
     use ash::vk::Format as Fmt;
+    // SAFETY: physical_device is null or a live AtriumPhysicalDevice whose instance outlives it.
+    let pd_inst = unsafe {
+        (physical_device as *const AtriumPhysicalDevice)
+            .as_ref()
+            .and_then(|pd| pd.instance.as_ref())
+    };
+    if let Some(inst) = pd_inst.filter(|i| i.checked_compute) {
+        let allowed_usage = ash::vk::ImageUsageFlags::COLOR_ATTACHMENT
+            | ash::vk::ImageUsageFlags::TRANSFER_SRC;
+        if !inst.checked_graphics
+            || format != Fmt::R8G8B8A8_UNORM
+            || tiling != ash::vk::ImageTiling::OPTIMAL
+            || usage.is_empty()
+            || !(usage & !allowed_usage).is_empty()
+        {
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        let mut props = ash::vk::ImageFormatProperties::default();
+        props.max_extent = ash::vk::Extent3D { width: 64, height: 64, depth: 1 };
+        props.max_mip_levels   = 1;
+        props.max_array_layers = 1;
+        props.sample_counts    = ash::vk::SampleCountFlags::TYPE_1;
+        props.max_resource_size = 64u64 * 64u64 * 4u64;
+        *p_image_format_properties = props;
+        return VK_SUCCESS;
+    }
+
     let supported = matches!(format,
         Fmt::R8G8B8A8_UNORM | Fmt::R8G8B8A8_SRGB
         | Fmt::B8G8R8A8_UNORM | Fmt::B8G8R8A8_SRGB
@@ -2950,11 +3299,9 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceImageFormatProperties(
 
     let mut props = ash::vk::ImageFormatProperties::default();
     props.max_extent = ash::vk::Extent3D { width: 16384, height: 16384, depth: 1 };
-    props.max_mip_levels   = 14; // log2(16384) + 1
+    props.max_mip_levels   = 14;
     props.max_array_layers = 256;
     props.sample_counts    = ash::vk::SampleCountFlags::TYPE_1;
-    // Spec-defined: must be at least 2^31 for >=2D images. Use a
-    // generous cap reflecting our 16K×16K×8-byte worst case.
     props.max_resource_size = 16384u64 * 16384u64 * 16u64;
     *p_image_format_properties = props;
     VK_SUCCESS
@@ -3016,30 +3363,203 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceImageFormatProperties2(
 //   8 : void* pNext
 //   16: inner-properties block
 
-/// Walk the pNext chain starting at `start_p_next`, logging any
-/// non-null entry whose sType we don't recognise. Today we do
-/// nothing useful with it — extension property structs (e.g.
-/// PhysicalDeviceVulkan11Properties, PhysicalDeviceDriverProperties)
-/// stay zeroed.
-///
-/// Returns the count of links walked, for diagnostic logging.
+/// Walk the pNext chain starting at `start_p_next` with cycle and depth bounds.
 unsafe fn walk_p_next_chain(start_p_next: *mut c_void) -> u32 {
-    let mut n: u32 = 0;
-    let mut cur = start_p_next as *mut u8;
-    while !cur.is_null() {
-        let _s_type = std::ptr::read_unaligned(cur as *const u32);
-        let next    = std::ptr::read_unaligned(cur.add(8) as *const *mut c_void);
-        // Note: we don't populate extension structs today; the
-        // caller's zero-init is what the app sees. If we ever add
-        // VK_KHR_driver_properties etc., dispatch on _s_type here.
-        cur = next as *mut u8;
-        n += 1;
-        if n > 64 {
-            // Pathological chain; bail to avoid an infinite loop.
-            break;
-        }
+    // SAFETY: start_p_next is null or a caller-owned Vulkan pNext chain.
+    unsafe { for_each_pnext_mut(start_p_next, |_, _| {}) as u32 }
+}
+
+/// Populate known Vulkan 1.1/1.2/1.3, Subgroup, and Driver property structs
+/// chained onto `VkPhysicalDeviceProperties2::pNext`.
+unsafe fn populate_properties2_pnext(
+    pd:     &AtriumPhysicalDevice,
+    p_next: *mut c_void,
+) {
+    use ash::vk::{
+        ConformanceVersion, DriverId, PhysicalDeviceDriverProperties,
+        PhysicalDeviceSubgroupProperties, PhysicalDeviceVulkan11Properties,
+        PhysicalDeviceVulkan12Properties, PhysicalDeviceVulkan13Properties,
+        PointClippingBehavior, ResolveModeFlags, SampleCountFlags,
+        ShaderFloatControlsIndependence, ShaderStageFlags, StructureType as ST,
+        SubgroupFeatureFlags,
+    };
+
+    // SAFETY: pd.instance borrows the owning instance for the physical device's lifetime.
+    let (is_checked_compute, is_checked_graphics) = unsafe {
+        (checked_compute(pd.instance), checked_graphics(pd.instance))
+    };
+    let subgroup_size: u32 = match pd.backend_vendor {
+        aqueduct_gpu::backends::GpuVendor::Amd => 32,
+        _ => 1,
+    };
+    let subgroup_stages = if is_checked_compute && !is_checked_graphics {
+        ShaderStageFlags::COMPUTE
+    } else {
+        ShaderStageFlags::COMPUTE | ShaderStageFlags::VERTEX | ShaderStageFlags::FRAGMENT
+    };
+    let subgroup_ops = SubgroupFeatureFlags::BASIC;
+    let driver_info_str = format!(
+        "atrium-vk-icd ({}:{})",
+        pd.backend_vendor.name(),
+        pd.backend_generation,
+    );
+    let max_buf_or_alloc: u64 = if is_checked_compute {
+        64 * 1024 * 1024
+    } else {
+        256 * 1024 * 1024
+    };
+    let device_uuid = uuid_from_seed(
+        b"atrium-vk-icd-device",
+        pd.backend_vendor as u32,
+        u32::from(pd.backend_generation),
+    );
+    let driver_uuid = uuid_from_seed(b"atrium-vk-icd-driver", ATRIUM_ICD_API_VERSION, 0);
+    let conformance = ConformanceVersion { major: 0, minor: 0, subminor: 0, patch: 0 };
+
+    // SAFETY: p_next is null or a caller-owned Vulkan pNext chain; walker guards cycles/depth.
+    unsafe {
+        for_each_pnext_mut(p_next, |s_type, node| match s_type {
+            ST::PHYSICAL_DEVICE_SUBGROUP_PROPERTIES => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceSubgroupProperties node.
+                let dst = &mut *(node as *mut PhysicalDeviceSubgroupProperties);
+                let next = dst.p_next;
+                *dst = PhysicalDeviceSubgroupProperties {
+                    s_type: ST::PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
+                    p_next: next,
+                    subgroup_size,
+                    supported_stages: subgroup_stages,
+                    supported_operations: subgroup_ops,
+                    quad_operations_in_all_stages: ash::vk::FALSE,
+                    ..Default::default()
+                };
+            }
+            ST::PHYSICAL_DEVICE_DRIVER_PROPERTIES => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceDriverProperties node.
+                let dst = &mut *(node as *mut PhysicalDeviceDriverProperties);
+                let next = dst.p_next;
+                let mut filled = PhysicalDeviceDriverProperties {
+                    s_type: ST::PHYSICAL_DEVICE_DRIVER_PROPERTIES,
+                    p_next: next,
+                    driver_id: DriverId::from_raw(0),
+                    conformance_version: conformance,
+                    ..Default::default()
+                };
+                write_c_str_field(&mut filled.driver_name, "Atrium Vulkan ICD");
+                write_c_str_field(&mut filled.driver_info, &driver_info_str);
+                *dst = filled;
+            }
+            ST::PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceVulkan11Properties node.
+                let dst = &mut *(node as *mut PhysicalDeviceVulkan11Properties);
+                let next = dst.p_next;
+                *dst = PhysicalDeviceVulkan11Properties {
+                    s_type: ST::PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES,
+                    p_next: next,
+                    device_uuid,
+                    driver_uuid,
+                    device_luid: [0; ash::vk::LUID_SIZE],
+                    device_node_mask: 0,
+                    device_luid_valid: ash::vk::FALSE,
+                    subgroup_size,
+                    subgroup_supported_stages: subgroup_stages,
+                    subgroup_supported_operations: subgroup_ops,
+                    subgroup_quad_operations_in_all_stages: ash::vk::FALSE,
+                    point_clipping_behavior: PointClippingBehavior::ALL_CLIP_PLANES,
+                    max_multiview_view_count: 0,
+                    max_multiview_instance_index: 0,
+                    protected_no_fault: ash::vk::FALSE,
+                    max_per_set_descriptors: 1024,
+                    max_memory_allocation_size: max_buf_or_alloc,
+                    ..Default::default()
+                };
+            }
+            ST::PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceVulkan12Properties node.
+                let dst = &mut *(node as *mut PhysicalDeviceVulkan12Properties);
+                let next = dst.p_next;
+                let mut filled = PhysicalDeviceVulkan12Properties {
+                    s_type: ST::PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES,
+                    p_next: next,
+                    driver_id: DriverId::from_raw(0),
+                    conformance_version: conformance,
+                    denorm_behavior_independence: ShaderFloatControlsIndependence::NONE,
+                    rounding_mode_independence: ShaderFloatControlsIndependence::NONE,
+                    supported_depth_resolve_modes: ResolveModeFlags::NONE,
+                    supported_stencil_resolve_modes: ResolveModeFlags::NONE,
+                    framebuffer_integer_color_sample_counts: SampleCountFlags::TYPE_1,
+                    ..Default::default()
+                };
+                write_c_str_field(&mut filled.driver_name, "Atrium Vulkan ICD");
+                write_c_str_field(&mut filled.driver_info, &driver_info_str);
+                *dst = filled;
+            }
+            ST::PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceVulkan13Properties node.
+                let dst = &mut *(node as *mut PhysicalDeviceVulkan13Properties);
+                let next = dst.p_next;
+                *dst = PhysicalDeviceVulkan13Properties {
+                    s_type: ST::PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES,
+                    p_next: next,
+                    min_subgroup_size: subgroup_size,
+                    max_subgroup_size: subgroup_size,
+                    max_compute_workgroup_subgroups: 128 / subgroup_size,
+                    required_subgroup_size_stages: ShaderStageFlags::empty(),
+                    storage_texel_buffer_offset_alignment_bytes: 256,
+                    storage_texel_buffer_offset_single_texel_alignment: ash::vk::FALSE,
+                    uniform_texel_buffer_offset_alignment_bytes: 256,
+                    uniform_texel_buffer_offset_single_texel_alignment: ash::vk::FALSE,
+                    max_buffer_size: max_buf_or_alloc,
+                    ..Default::default()
+                };
+            }
+            _ => {}
+        });
     }
-    n
+}
+
+/// Populate known Vulkan 1.1/1.2/1.3 feature structs chained onto
+/// `VkPhysicalDeviceFeatures2::pNext`. Every optional feature stays `VK_FALSE`.
+unsafe fn populate_features2_pnext(p_next: *mut c_void) {
+    use ash::vk::{
+        PhysicalDeviceVulkan11Features, PhysicalDeviceVulkan12Features,
+        PhysicalDeviceVulkan13Features, StructureType as ST,
+    };
+    // SAFETY: p_next is null or a caller-owned Vulkan pNext chain; walker guards cycles/depth.
+    unsafe {
+        for_each_pnext_mut(p_next, |s_type, node| match s_type {
+            ST::PHYSICAL_DEVICE_VULKAN_1_1_FEATURES => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceVulkan11Features node.
+                let dst = &mut *(node as *mut PhysicalDeviceVulkan11Features);
+                let next = dst.p_next;
+                *dst = PhysicalDeviceVulkan11Features {
+                    s_type: ST::PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
+                    p_next: next,
+                    ..Default::default()
+                };
+            }
+            ST::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceVulkan12Features node.
+                let dst = &mut *(node as *mut PhysicalDeviceVulkan12Features);
+                let next = dst.p_next;
+                *dst = PhysicalDeviceVulkan12Features {
+                    s_type: ST::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+                    p_next: next,
+                    ..Default::default()
+                };
+            }
+            ST::PHYSICAL_DEVICE_VULKAN_1_3_FEATURES => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceVulkan13Features node.
+                let dst = &mut *(node as *mut PhysicalDeviceVulkan13Features);
+                let next = dst.p_next;
+                *dst = PhysicalDeviceVulkan13Features {
+                    s_type: ST::PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+                    p_next: next,
+                    ..Default::default()
+                };
+            }
+            _ => {}
+        });
+    }
 }
 
 #[no_mangle]
@@ -3052,7 +3572,10 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceProperties2(
     let p_next = std::ptr::read_unaligned(base.add(8) as *const *mut c_void);
     let inner = base.add(16) as *mut ash::vk::PhysicalDeviceProperties;
     vkGetPhysicalDeviceProperties(physical_device, inner);
-    let _ = walk_p_next_chain(p_next);
+    // SAFETY: physical_device was checked non-null and borrows a live AtriumPhysicalDevice.
+    let pd = unsafe { &*(physical_device as *const AtriumPhysicalDevice) };
+    // SAFETY: p_next is null or a caller-owned Vulkan pNext chain.
+    unsafe { populate_properties2_pnext(pd, p_next); }
 }
 
 #[no_mangle]
@@ -3065,7 +3588,8 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceFeatures2(
     let p_next = std::ptr::read_unaligned(base.add(8) as *const *mut c_void);
     let inner = base.add(16) as *mut ash::vk::PhysicalDeviceFeatures;
     vkGetPhysicalDeviceFeatures(physical_device, inner);
-    let _ = walk_p_next_chain(p_next);
+    // SAFETY: p_next is null or a caller-owned Vulkan pNext chain.
+    unsafe { populate_features2_pnext(p_next); }
 }
 
 #[no_mangle]
@@ -3153,12 +3677,23 @@ pub unsafe extern "C" fn vkCreateDevice(
     if p_device.is_null() || physical_device.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    // Reject explicitly requested unsupported/unadvertised extensions before
-    // allocating any device or daemon resources.
+    // Reject explicitly requested unsupported/unadvertised extensions,
+    // unsupported features, or invalid queue create infos before allocating
+    // any device or daemon resources.
     // SAFETY: physical_device is non-null; p_create_info is null or a live VkDeviceCreateInfo.
     let ext_check = unsafe { validate_requested_device_extensions(physical_device, p_create_info) };
     if ext_check != VK_SUCCESS {
         return ext_check;
+    }
+    // SAFETY: p_create_info is null or a live VkDeviceCreateInfo with valid feature pointers.
+    let feat_check = unsafe { validate_requested_device_features(p_create_info) };
+    if feat_check != VK_SUCCESS {
+        return feat_check;
+    }
+    // SAFETY: p_create_info is null or a live VkDeviceCreateInfo with valid queue create infos.
+    let queue_check = unsafe { validate_requested_device_queues(p_create_info) };
+    if queue_check != VK_SUCCESS {
+        return queue_check;
     }
     let pd = &*(physical_device as *const AtriumPhysicalDevice);
     let inst_ptr = pd.instance;
@@ -10719,6 +11254,392 @@ mod tests {
         // SAFETY: headless_phys is live and supported is writable.
         assert_eq!(unsafe { vkGetPhysicalDeviceSurfaceSupportKHR(headless_phys, 0, 7, &mut supported) }, VK_SUCCESS);
         assert_eq!(supported, VK_FALSE);
+    }
+
+    #[test]
+    fn properties2_and_features2_populate_vulkan11_12_13_subgroup_and_driver_pnext() {
+        use ash::vk;
+
+        let mut amd_inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: true,
+            checked_graphics: true,
+            vertex_color: true,
+            can_present: false,
+            devices: Vec::new(),
+        };
+        let amd_pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: aqueduct_gpu::backends::GpuVendor::Amd,
+            backend_generation: 0x1201,
+            instance: &mut amd_inst as *mut AtriumInstance,
+        };
+        let amd_phys: VkPhysicalDevice = &amd_pd as *const _ as *mut _;
+
+        #[repr(C)]
+        struct UnknownNode {
+            s_type: i32,
+            p_next: *mut c_void,
+            sentinel: u32,
+        }
+        let mut unknown = UnknownNode { s_type: 999_999, p_next: std::ptr::null_mut(), sentinel: 0xCAFE_BABE };
+        let mut drv = vk::PhysicalDeviceDriverProperties {
+            p_next: (&mut unknown as *mut UnknownNode).cast::<c_void>(),
+            ..Default::default()
+        };
+        let mut sg = vk::PhysicalDeviceSubgroupProperties {
+            p_next: (&mut drv as *mut vk::PhysicalDeviceDriverProperties).cast::<c_void>(),
+            ..Default::default()
+        };
+        let mut p13 = vk::PhysicalDeviceVulkan13Properties {
+            p_next: (&mut sg as *mut vk::PhysicalDeviceSubgroupProperties).cast::<c_void>(),
+            ..Default::default()
+        };
+        let mut p12 = vk::PhysicalDeviceVulkan12Properties {
+            p_next: (&mut p13 as *mut vk::PhysicalDeviceVulkan13Properties).cast::<c_void>(),
+            ..Default::default()
+        };
+        let mut p11 = vk::PhysicalDeviceVulkan11Properties {
+            p_next: (&mut p12 as *mut vk::PhysicalDeviceVulkan12Properties).cast::<c_void>(),
+            ..Default::default()
+        };
+        let mut p2 = vk::PhysicalDeviceProperties2 {
+            p_next: (&mut p11 as *mut vk::PhysicalDeviceVulkan11Properties).cast::<c_void>(),
+            ..Default::default()
+        };
+
+        // SAFETY: amd_phys borrows live stack structs; p2 chains valid writable pNext nodes.
+        unsafe { vkGetPhysicalDeviceProperties2(amd_phys, (&mut p2 as *mut vk::PhysicalDeviceProperties2).cast::<c_void>()); }
+        assert_eq!(p2.properties.api_version, ATRIUM_ICD_API_VERSION);
+        assert_eq!(sg.subgroup_size, 32);
+        assert_eq!(sg.supported_operations, vk::SubgroupFeatureFlags::BASIC);
+        assert_eq!(sg.supported_stages, vk::ShaderStageFlags::COMPUTE | vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT);
+        assert_eq!(sg.quad_operations_in_all_stages, vk::FALSE);
+        assert_eq!(drv.driver_name_as_c_str().unwrap().to_str().unwrap(), "Atrium Vulkan ICD");
+        assert_eq!(drv.driver_info_as_c_str().unwrap().to_str().unwrap(), "atrium-vk-icd (amd:4609)");
+        assert_eq!(
+            (drv.conformance_version.major, drv.conformance_version.minor,
+             drv.conformance_version.subminor, drv.conformance_version.patch),
+            (0, 0, 0, 0),
+        );
+        assert_eq!(p11.subgroup_size, 32);
+        assert_eq!(p11.max_per_set_descriptors, 1024);
+        assert_eq!(p11.max_memory_allocation_size, 64 * 1024 * 1024);
+        assert_ne!(p11.device_uuid, [0u8; 16]);
+        assert_ne!(p11.driver_uuid, [0u8; 16]);
+        assert_ne!(p11.device_uuid, p11.driver_uuid);
+        assert_eq!(p12.driver_name_as_c_str().unwrap().to_str().unwrap(), "Atrium Vulkan ICD");
+        assert_eq!(p12.framebuffer_integer_color_sample_counts, vk::SampleCountFlags::TYPE_1);
+        assert_eq!(p13.min_subgroup_size, 32);
+        assert_eq!(p13.max_subgroup_size, 32);
+        assert_eq!(p13.max_compute_workgroup_subgroups, 4);
+        assert_eq!(p13.max_buffer_size, 64 * 1024 * 1024);
+        assert_eq!(unknown.sentinel, 0xCAFE_BABE, "unknown sType node must stay untouched");
+
+        // Features2 overwrites pre-dirtied 1.1/1.2/1.3 feature structs with VK_FALSE while preserving links.
+        let mut f13 = vk::PhysicalDeviceVulkan13Features {
+            dynamic_rendering: vk::TRUE,
+            synchronization2: vk::TRUE,
+            maintenance4: vk::TRUE,
+            ..Default::default()
+        };
+        let mut f12 = vk::PhysicalDeviceVulkan12Features {
+            p_next: (&mut f13 as *mut vk::PhysicalDeviceVulkan13Features).cast::<c_void>(),
+            timeline_semaphore: vk::TRUE,
+            buffer_device_address: vk::TRUE,
+            ..Default::default()
+        };
+        let mut f11 = vk::PhysicalDeviceVulkan11Features {
+            p_next: (&mut f12 as *mut vk::PhysicalDeviceVulkan12Features).cast::<c_void>(),
+            multiview: vk::TRUE,
+            shader_draw_parameters: vk::TRUE,
+            ..Default::default()
+        };
+        let mut f2 = vk::PhysicalDeviceFeatures2 {
+            p_next: (&mut f11 as *mut vk::PhysicalDeviceVulkan11Features).cast::<c_void>(),
+            features: vk::PhysicalDeviceFeatures { geometry_shader: vk::TRUE, ..Default::default() },
+            ..Default::default()
+        };
+        // SAFETY: amd_phys and f2 chain are valid writable structs.
+        unsafe { vkGetPhysicalDeviceFeatures2(amd_phys, (&mut f2 as *mut vk::PhysicalDeviceFeatures2).cast::<c_void>()); }
+        assert!(!any_core_feature_enabled(&f2.features));
+        assert!(!any_vulkan11_feature_enabled(&f11));
+        assert!(!any_vulkan12_feature_enabled(&f12));
+        assert!(!any_vulkan13_feature_enabled(&f13));
+        assert_eq!(f11.p_next, (&mut f12 as *mut vk::PhysicalDeviceVulkan12Features).cast::<c_void>());
+        assert_eq!(f12.p_next, (&mut f13 as *mut vk::PhysicalDeviceVulkan13Features).cast::<c_void>());
+
+        // Cycle protection: a -> b -> a terminates cleanly without hanging.
+        let mut cyc_a = vk::PhysicalDeviceSubgroupProperties::default();
+        let mut cyc_b = vk::PhysicalDeviceDriverProperties::default();
+        cyc_a.p_next = (&mut cyc_b as *mut vk::PhysicalDeviceDriverProperties).cast::<c_void>();
+        cyc_b.p_next = (&mut cyc_a as *mut vk::PhysicalDeviceSubgroupProperties).cast::<c_void>();
+        let mut cyc_p2 = vk::PhysicalDeviceProperties2 {
+            p_next: (&mut cyc_a as *mut vk::PhysicalDeviceSubgroupProperties).cast::<c_void>(),
+            ..Default::default()
+        };
+        // SAFETY: cyc_p2 forms a 2-node cycle; walker tracks visited addresses and stops.
+        unsafe { vkGetPhysicalDeviceProperties2(amd_phys, (&mut cyc_p2 as *mut vk::PhysicalDeviceProperties2).cast::<c_void>()); }
+        assert_eq!(cyc_a.subgroup_size, 32);
+        assert_eq!(cyc_b.driver_name_as_c_str().unwrap().to_str().unwrap(), "Atrium Vulkan ICD");
+    }
+
+    #[test]
+    fn create_device_enforces_features_and_queue_create_infos() {
+        use ash::vk;
+
+        let mut inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: false,
+            checked_graphics: false,
+            vertex_color: false,
+            can_present: true,
+            devices: Vec::new(),
+        };
+        let pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: aqueduct_gpu::backends::GpuVendor::Software,
+            backend_generation: 0,
+            instance: &mut inst as *mut AtriumInstance,
+        };
+        let phys: VkPhysicalDevice = &pd as *const _ as *mut _;
+
+        // Valid queue + all-false features succeeds.
+        let prio = [1.0_f32];
+        let valid_q = [vk::DeviceQueueCreateInfo::default().queue_family_index(0).queue_priorities(&prio)];
+        let false_feats = vk::PhysicalDeviceFeatures::default();
+        let ok_info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&valid_q)
+            .enabled_features(&false_feats);
+        let mut dev: VkDevice = std::ptr::null_mut();
+        // SAFETY: phys and ok_info are valid for this call; dev is writable.
+        assert_eq!(
+            unsafe { vkCreateDevice(phys, (&ok_info as *const vk::DeviceCreateInfo).cast::<c_void>(), std::ptr::null(), &mut dev) },
+            VK_SUCCESS,
+        );
+        assert!(!dev.is_null());
+        // SAFETY: dev was created above.
+        unsafe { vkDestroyDevice(dev, std::ptr::null()); }
+
+        // Unsupported core feature in pEnabledFeatures returns VK_ERROR_FEATURE_NOT_PRESENT.
+        let bad_core = vk::PhysicalDeviceFeatures { sampler_anisotropy: vk::TRUE, ..Default::default() };
+        let info = vk::DeviceCreateInfo::default().queue_create_infos(&valid_q).enabled_features(&bad_core);
+        let mut out: VkDevice = std::ptr::null_mut();
+        // SAFETY: phys and info are live for this call.
+        assert_eq!(
+            unsafe { vkCreateDevice(phys, (&info as *const vk::DeviceCreateInfo).cast::<c_void>(), std::ptr::null(), &mut out) },
+            VK_ERROR_FEATURE_NOT_PRESENT,
+        );
+        assert!(out.is_null());
+
+        // Unsupported features in pNext (Features2, Vulkan11/12/13Features) return VK_ERROR_FEATURE_NOT_PRESENT.
+        let mut bad_f2 = vk::PhysicalDeviceFeatures2 {
+            features: vk::PhysicalDeviceFeatures { geometry_shader: vk::TRUE, ..Default::default() },
+            ..Default::default()
+        };
+        let mut bad_f11 = vk::PhysicalDeviceVulkan11Features { multiview: vk::TRUE, ..Default::default() };
+        let mut bad_f12 = vk::PhysicalDeviceVulkan12Features { timeline_semaphore: vk::TRUE, ..Default::default() };
+        let mut bad_f13 = vk::PhysicalDeviceVulkan13Features { dynamic_rendering: vk::TRUE, ..Default::default() };
+        for p_next in [
+            (&mut bad_f2 as *mut vk::PhysicalDeviceFeatures2).cast::<c_void>(),
+            (&mut bad_f11 as *mut vk::PhysicalDeviceVulkan11Features).cast::<c_void>(),
+            (&mut bad_f12 as *mut vk::PhysicalDeviceVulkan12Features).cast::<c_void>(),
+            (&mut bad_f13 as *mut vk::PhysicalDeviceVulkan13Features).cast::<c_void>(),
+        ] {
+            let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&valid_q);
+            info.p_next = p_next;
+            // SAFETY: phys and info with p_next node are live for this call.
+            assert_eq!(
+                unsafe { vkCreateDevice(phys, (&info as *const vk::DeviceCreateInfo).cast::<c_void>(), std::ptr::null(), &mut out) },
+                VK_ERROR_FEATURE_NOT_PRESENT,
+            );
+            assert!(out.is_null());
+        }
+
+        // Cyclic pNext on DeviceCreateInfo fails closed with VK_ERROR_INITIALIZATION_FAILED.
+        let mut cyc = vk::PhysicalDeviceVulkan13Features::default();
+        cyc.p_next = (&mut cyc as *mut vk::PhysicalDeviceVulkan13Features).cast::<c_void>();
+        let mut cyc_info = vk::DeviceCreateInfo::default().queue_create_infos(&valid_q);
+        cyc_info.p_next = (&cyc as *const vk::PhysicalDeviceVulkan13Features).cast::<c_void>();
+        // SAFETY: cyc_info chains a self-loop detected by for_each_pnext_const.
+        assert_eq!(
+            unsafe { vkCreateDevice(phys, (&cyc_info as *const vk::DeviceCreateInfo).cast::<c_void>(), std::ptr::null(), &mut out) },
+            VK_ERROR_INITIALIZATION_FAILED,
+        );
+
+        // Invalid pQueueCreateInfos cases all fail with VK_ERROR_INITIALIZATION_FAILED.
+        let bad_family = [vk::DeviceQueueCreateInfo::default().queue_family_index(1).queue_priorities(&prio)];
+        let dup_family = [valid_q[0], valid_q[0]];
+        let two_prios = [0.5_f32, 1.0_f32];
+        let too_many_queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(0).queue_priorities(&two_prios)];
+        let zero_queues = [vk::DeviceQueueCreateInfo {
+            s_type: vk::StructureType::DEVICE_QUEUE_CREATE_INFO,
+            queue_family_index: 0,
+            queue_count: 0,
+            p_queue_priorities: prio.as_ptr(),
+            ..Default::default()
+        }];
+        let null_prios = [vk::DeviceQueueCreateInfo {
+            s_type: vk::StructureType::DEVICE_QUEUE_CREATE_INFO,
+            queue_family_index: 0,
+            queue_count: 1,
+            p_queue_priorities: std::ptr::null(),
+            ..Default::default()
+        }];
+        let neg_prio = [-0.1_f32];
+        let high_prio = [1.5_f32];
+        let nan_prio = [f32::NAN];
+        let bad_prios = [
+            vk::DeviceQueueCreateInfo::default().queue_family_index(0).queue_priorities(&neg_prio),
+            vk::DeviceQueueCreateInfo::default().queue_family_index(0).queue_priorities(&high_prio),
+            vk::DeviceQueueCreateInfo::default().queue_family_index(0).queue_priorities(&nan_prio),
+        ];
+        for queues in [
+            bad_family.as_slice(),
+            dup_family.as_slice(),
+            too_many_queues.as_slice(),
+            zero_queues.as_slice(),
+            null_prios.as_slice(),
+            &bad_prios[0..1],
+            &bad_prios[1..2],
+            &bad_prios[2..3],
+        ] {
+            let info = vk::DeviceCreateInfo::default().queue_create_infos(queues);
+            // SAFETY: phys and info are live for this call.
+            assert_eq!(
+                unsafe { vkCreateDevice(phys, (&info as *const vk::DeviceCreateInfo).cast::<c_void>(), std::ptr::null(), &mut out) },
+                VK_ERROR_INITIALIZATION_FAILED,
+            );
+            assert!(out.is_null());
+        }
+        let mut null_q_list = vk::DeviceCreateInfo::default();
+        null_q_list.queue_create_info_count = 1;
+        null_q_list.p_queue_create_infos = std::ptr::null();
+        // SAFETY: null p_queue_create_infos is rejected before dereference.
+        assert_eq!(
+            unsafe { vkCreateDevice(phys, (&null_q_list as *const vk::DeviceCreateInfo).cast::<c_void>(), std::ptr::null(), &mut out) },
+            VK_ERROR_INITIALIZATION_FAILED,
+        );
+    }
+
+    #[test]
+    fn format_and_image_format_properties_reconcile_with_negotiated_backend() {
+        use ash::vk;
+
+        // Checked RDNA4 graphics with vertex_color.
+        let mut rdna4_inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: true,
+            checked_graphics: true,
+            vertex_color: true,
+            can_present: false,
+            devices: Vec::new(),
+        };
+        let rdna4_pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: aqueduct_gpu::backends::GpuVendor::Amd,
+            backend_generation: 0x1201,
+            instance: &mut rdna4_inst as *mut AtriumInstance,
+        };
+        let rdna4_phys: VkPhysicalDevice = &rdna4_pd as *const _ as *mut _;
+
+        let mut fp = vk::FormatProperties::default();
+        // SAFETY: rdna4_phys and fp are valid.
+        unsafe { vkGetPhysicalDeviceFormatProperties(rdna4_phys, vk::Format::R8G8B8A8_UNORM, &mut fp); }
+        assert_eq!(fp.optimal_tiling_features, vk::FormatFeatureFlags::COLOR_ATTACHMENT | vk::FormatFeatureFlags::TRANSFER_SRC);
+        assert!(fp.linear_tiling_features.is_empty());
+        assert!(fp.buffer_features.is_empty());
+
+        // SAFETY: rdna4_phys and fp are valid.
+        unsafe { vkGetPhysicalDeviceFormatProperties(rdna4_phys, vk::Format::B8G8R8A8_UNORM, &mut fp); }
+        assert!(fp.optimal_tiling_features.is_empty() && fp.linear_tiling_features.is_empty() && fp.buffer_features.is_empty());
+
+        // SAFETY: rdna4_phys and fp are valid.
+        unsafe { vkGetPhysicalDeviceFormatProperties(rdna4_phys, vk::Format::R32G32B32_SFLOAT, &mut fp); }
+        assert_eq!(fp.buffer_features, vk::FormatFeatureFlags::VERTEX_BUFFER);
+        // SAFETY: rdna4_phys and fp are valid.
+        unsafe { vkGetPhysicalDeviceFormatProperties(rdna4_phys, vk::Format::R32G32B32A32_SFLOAT, &mut fp); }
+        assert_eq!(fp.buffer_features, vk::FormatFeatureFlags::VERTEX_BUFFER);
+
+        // RDNA4 image format properties: 64x64, 1 mip, 1 layer, OPTIMAL R8G8B8A8_UNORM only.
+        let mut ifp = vk::ImageFormatProperties::default();
+        // SAFETY: rdna4_phys and ifp are valid.
+        assert_eq!(
+            unsafe {
+                vkGetPhysicalDeviceImageFormatProperties(
+                    rdna4_phys,
+                    vk::Format::R8G8B8A8_UNORM,
+                    vk::ImageType::TYPE_2D,
+                    vk::ImageTiling::OPTIMAL,
+                    vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+                    vk::ImageCreateFlags::empty(),
+                    &mut ifp,
+                )
+            },
+            VK_SUCCESS,
+        );
+        assert_eq!(ifp.max_extent, vk::Extent3D { width: 64, height: 64, depth: 1 });
+        assert_eq!(ifp.max_mip_levels, 1);
+        assert_eq!(ifp.max_array_layers, 1);
+        assert_eq!(ifp.sample_counts, vk::SampleCountFlags::TYPE_1);
+        assert_eq!(ifp.max_resource_size, 64 * 64 * 4);
+
+        // Reject unsupported tiling, usage, and format on RDNA4.
+        for (fmt, tiling, usage) in [
+            (vk::Format::R8G8B8A8_UNORM, vk::ImageTiling::LINEAR, vk::ImageUsageFlags::COLOR_ATTACHMENT),
+            (vk::Format::R8G8B8A8_UNORM, vk::ImageTiling::OPTIMAL, vk::ImageUsageFlags::SAMPLED),
+            (vk::Format::B8G8R8A8_UNORM, vk::ImageTiling::OPTIMAL, vk::ImageUsageFlags::COLOR_ATTACHMENT),
+            (vk::Format::D32_SFLOAT, vk::ImageTiling::OPTIMAL, vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT),
+        ] {
+            // SAFETY: rdna4_phys and ifp are valid.
+            assert_eq!(
+                unsafe {
+                    vkGetPhysicalDeviceImageFormatProperties(
+                        rdna4_phys, fmt, vk::ImageType::TYPE_2D, tiling, usage, vk::ImageCreateFlags::empty(), &mut ifp,
+                    )
+                },
+                VK_ERROR_FORMAT_NOT_SUPPORTED,
+            );
+        }
+
+        // Compute-only checked backend supports no graphics formats at all.
+        let mut compute_inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: true,
+            checked_graphics: false,
+            vertex_color: false,
+            can_present: false,
+            devices: Vec::new(),
+        };
+        let compute_pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: aqueduct_gpu::backends::GpuVendor::Amd,
+            backend_generation: 0x1201,
+            instance: &mut compute_inst as *mut AtriumInstance,
+        };
+        let compute_phys: VkPhysicalDevice = &compute_pd as *const _ as *mut _;
+        // SAFETY: compute_phys and fp/ifp are valid.
+        unsafe { vkGetPhysicalDeviceFormatProperties(compute_phys, vk::Format::R8G8B8A8_UNORM, &mut fp); }
+        assert!(fp.optimal_tiling_features.is_empty());
+        // SAFETY: compute_phys and ifp are valid.
+        assert_eq!(
+            unsafe {
+                vkGetPhysicalDeviceImageFormatProperties(
+                    compute_phys,
+                    vk::Format::R8G8B8A8_UNORM,
+                    vk::ImageType::TYPE_2D,
+                    vk::ImageTiling::OPTIMAL,
+                    vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                    vk::ImageCreateFlags::empty(),
+                    &mut ifp,
+                )
+            },
+            VK_ERROR_FORMAT_NOT_SUPPORTED,
+        );
     }
 
     #[test]
