@@ -7,7 +7,9 @@
 //! subscribers on its allowlist (Forum). Nothing an app sends is drawn
 //! as markup, and nothing names an app but the registry.
 
+pub mod quiet;
 pub mod reminders;
+pub mod seat;
 
 pub mod proto {
     use serde::{Deserialize, Serialize};
@@ -20,6 +22,10 @@ pub mod proto {
         /// reply `u8 status | u64 id`.
         pub const POST: u16 = 0x00;
         pub const POST_REMINDER: u16 = 0x04;
+        /// Live reminder with cleaned title, optional location and body
+        /// (`ReminderPost`, postcard). Redacted by Praeco on locked seats and
+        /// suppressed during quiet hours.
+        pub const POST_REMINDER_DETAIL: u16 = 0x05;
         pub const WAIT_REMINDER: u16 = 0x13;
         pub const REMINDER: u16 = 0x82;
         /// `Withdraw { id }`; an app may withdraw only its own.
@@ -56,6 +62,22 @@ pub mod proto {
         pub const NOT_RUNNING: u8 = 6;
         /// `ACT`: frescod didn't vouch for the press.
         pub const NO_PRESS: u8 = 7;
+        /// `POST_REMINDER*`: suppressed by quiet hours; private review retained.
+        pub const QUIET: u8 = 8;
+    }
+
+    /// Maximum raw wire bytes accepted for `POST_REMINDER_DETAIL`.
+    pub const REMINDER_POST_MAX: usize = 4096;
+    /// Maximum cleaned bytes for a reminder location line.
+    pub const LOCATION_MAX: usize = 128;
+
+    /// Detailed live reminder payload (`POST_REMINDER_DETAIL`).
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ReminderPost {
+        pub due_ms: u64,
+        pub title: String,
+        pub location: String,
+        pub body: String,
     }
 
     /// At most this many actions on a notification.
@@ -527,7 +549,29 @@ pub mod server {
                                 mailbox.deliver(uid, id, due)
                             } else { status::RATE_LIMITED }
                         }
+                        (_, None) => status::MALFORMED,
                         _ => status::NOT_ALLOWED,
+                    };
+                    reply(&mut conn, m.op, st, 0)?;
+                }
+                op::POST_REMINDER_DETAIL => {
+                    let st = if m.payload.len() > proto::REMINDER_POST_MAX {
+                        status::MALFORMED
+                    } else if let Ok(post) = postcard::from_bytes::<proto::ReminderPost>(&m.payload) {
+                        match reminders {
+                            Some(mailbox) if crate::reminders::fresh(post.due_ms) && mailbox.binding(uid).is_some() => {
+                                let mut state = shared.state.lock().map_err(|_| io::Error::other("Praeco unavailable"))?;
+                                if state.rate.allow(uid, Instant::now()) {
+                                    state.next_id = state.next_id.checked_add(1).ok_or_else(|| io::Error::other("ID limit"))?;
+                                    let id = state.next_id;
+                                    drop(state);
+                                    mailbox.deliver_detailed(uid, id, &post)
+                                } else { status::RATE_LIMITED }
+                            }
+                            _ => status::NOT_ALLOWED,
+                        }
+                    } else {
+                        status::MALFORMED
                     };
                     reply(&mut conn, m.op, st, 0)?;
                 }
@@ -543,7 +587,7 @@ pub mod server {
                     mailbox.finish(uid);
                     ready?;
                     let mut payload = Vec::new();
-                    if let Some(n) = event.filter(|n| crate::reminders::fresh(n.at_ms) && mailbox.binding(uid).as_ref() == Some(&binding)) {
+                    if let Some(n) = event.and_then(|n| mailbox.prepare_delivery(uid, &binding, n)) {
                         payload = postcard::to_stdvec(&n).map_err(io::Error::other)?;
                     }
                     return conn.send_message(proto::CLASS, op::REMINDER, flag::ASYNC_EVENT, &payload);

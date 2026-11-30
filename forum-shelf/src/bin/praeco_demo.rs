@@ -15,6 +15,8 @@
 //! `--forge <id>` (tests): acts on notification `id` with a press frescod
 //! never minted, as a subscriber would; praecod must refuse it.
 
+#[cfg(any(target_os = "freebsd", target_os = "linux"))]
+mod demo {
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc, Arc};
@@ -61,7 +63,7 @@ fn window(name: &str, fill: Color, secs: u64, rx: mpsc::Receiver<()>) {
     }
 }
 
-fn main() {
+pub fn run() {
     let sock = praeco::client::socket();
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--forge") {
@@ -136,4 +138,15 @@ fn main() {
     if let Some(t) = shown {
         let _ = t.join();
     }
+}
+}
+
+#[cfg(any(target_os = "freebsd", target_os = "linux"))]
+fn main() {
+    demo::run();
+}
+
+#[cfg(not(any(target_os = "freebsd", target_os = "linux")))]
+fn main() {
+    eprintln!("praeco-demo runs on FreeBSD or Linux.");
 }

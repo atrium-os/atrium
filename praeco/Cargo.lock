@@ -404,6 +404,7 @@ version = "0.1.0"
 dependencies = [
  "aqueduct",
  "fresco-protocol",
+ "libc",
  "portcullis-peer",
  "postcard",
  "serde",

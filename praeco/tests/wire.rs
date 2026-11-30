@@ -299,3 +299,250 @@ fn a_shelf_launched_as_an_app_hears_only_its_persons_notifications() {
     // Not bob's, from the history or after.
     assert!(matches!(any_event(&mut shelf), Event::Posted(n) if n.id == id));
 }
+
+fn reminder_conn(
+    s: &std::sync::Arc<Shared>,
+    mailbox: &std::sync::Arc<praeco::reminders::Mailbox>,
+    uid: u32,
+) -> Connection {
+    let (a, b) = UnixStream::pair().unwrap();
+    let s = s.clone();
+    let m = mailbox.clone();
+    std::thread::spawn(move || {
+        let _ = praeco::server::serve_with_reminders(Connection::wrap(b).unwrap(), uid, s, Some(&m));
+    });
+    Connection::wrap(a).unwrap()
+}
+
+fn now_ms() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+}
+
+fn recv_reminder_event(c: &mut Connection) -> Option<proto::Notification> {
+    let m = c
+        .recv_message_or_timeout(Duration::from_secs(5))
+        .unwrap()
+        .expect("reminder event");
+    assert_eq!(m.op, op::REMINDER);
+    if m.payload.is_empty() {
+        return None;
+    }
+    Some(postcard::from_bytes(&m.payload).unwrap())
+}
+
+fn temp_reminder_env(tag: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("praeco-wire-rem-{tag}-{}-{nonce}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let reg = dir.join("registry");
+    let seat = dir.join("active-session");
+    let quiet = dir.join("quiet.conf");
+    (dir, reg, seat, quiet)
+}
+
+#[test]
+fn reminders_wire_enforces_active_seat_fail_closed() {
+    const WORK_CAL: u32 = 2001;
+    const WORK_SHELF: u32 = 2002;
+    let (dir, reg, seat, _quiet) = temp_reminder_env("seat");
+    std::fs::write(
+        &reg,
+        format!("{WORK_CAL} alice org.atrium.calendar persona=work\n{WORK_SHELF} alice org.atrium.forum-shelf persona=work\n"),
+    )
+    .unwrap();
+    let s = Shared::new(Box::new(|_| None), vec![WORK_SHELF]);
+    let mailbox = std::sync::Arc::new(praeco::reminders::Mailbox::with_policy(
+        reg.to_str().unwrap().to_owned(),
+        seat.clone(),
+        None,
+    ));
+
+    let post = proto::ReminderPost {
+        due_ms: now_ms(),
+        title: "Design Review".into(),
+        location: "Studio A".into(),
+        body: "Slide deck".into(),
+    };
+    let wire_post = postcard::to_stdvec(&post).unwrap();
+
+    // Missing seat file: both WAIT_REMINDER and POST_REMINDER_DETAIL fail closed.
+    let mut shelf = reminder_conn(&s, &mailbox, WORK_SHELF);
+    assert_eq!(rpc(&mut shelf, op::WAIT_REMINDER, &[]).0, status::NOT_ALLOWED);
+    let mut cal = reminder_conn(&s, &mailbox, WORK_CAL);
+    assert_eq!(rpc(&mut cal, op::POST_REMINDER_DETAIL, &wire_post).0, status::NOT_ALLOWED);
+
+    // Another user on the seat: fail closed.
+    std::fs::write(&seat, "bob\n").unwrap();
+    let mut shelf = reminder_conn(&s, &mailbox, WORK_SHELF);
+    assert_eq!(rpc(&mut shelf, op::WAIT_REMINDER, &[]).0, status::NOT_ALLOWED);
+    assert_eq!(rpc(&mut cal, op::POST_REMINDER_DETAIL, &wire_post).0, status::NOT_ALLOWED);
+
+    // Corrupt seat file: fail closed.
+    std::fs::write(&seat, [0xff, 0xfe]).unwrap();
+    let mut shelf = reminder_conn(&s, &mailbox, WORK_SHELF);
+    assert_eq!(rpc(&mut shelf, op::WAIT_REMINDER, &[]).0, status::NOT_ALLOWED);
+
+    // Active unlocked seat: delivery succeeds with full details.
+    std::fs::write(&seat, "alice\n").unwrap();
+    let mut shelf = reminder_conn(&s, &mailbox, WORK_SHELF);
+    assert_eq!(rpc(&mut shelf, op::WAIT_REMINDER, &[]).0, status::OK);
+    let fresh = proto::ReminderPost { due_ms: now_ms(), ..post };
+    assert_eq!(
+        rpc(&mut cal, op::POST_REMINDER_DETAIL, &postcard::to_stdvec(&fresh).unwrap()).0,
+        status::OK
+    );
+    let n = recv_reminder_event(&mut shelf).expect("active seat reminder");
+    assert_eq!(n.app, "org.atrium.calendar");
+    assert_eq!(n.title, "Design Review");
+    assert_eq!(n.body, "Studio A\nSlide deck");
+    assert_eq!(n.persona.as_deref(), Some("work"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reminders_wire_redacts_on_locked_seat_and_bounds_peer_payload() {
+    const WORK_CAL: u32 = 2011;
+    const WORK_SHELF: u32 = 2012;
+    let (dir, reg, seat, _quiet) = temp_reminder_env("lock");
+    let lock = praeco::seat::locked_path(&seat);
+    std::fs::write(
+        &reg,
+        format!("{WORK_CAL} alice org.atrium.calendar persona=work\n{WORK_SHELF} alice org.atrium.forum-shelf persona=work\n"),
+    )
+    .unwrap();
+    std::fs::write(&seat, "alice\n").unwrap();
+    std::fs::write(&lock, "alice\n").unwrap();
+
+    let s = Shared::new(Box::new(|_| None), vec![WORK_SHELF]);
+    let mailbox = std::sync::Arc::new(praeco::reminders::Mailbox::with_policy(
+        reg.to_str().unwrap().to_owned(),
+        seat.clone(),
+        None,
+    ));
+
+    // Oversized and malformed peer payloads are rejected with MALFORMED.
+    let mut cal = reminder_conn(&s, &mailbox, WORK_CAL);
+    let huge = vec![0u8; proto::REMINDER_POST_MAX + 1];
+    assert_eq!(rpc(&mut cal, op::POST_REMINDER_DETAIL, &huge).0, status::MALFORMED);
+    assert_eq!(rpc(&mut cal, op::POST_REMINDER_DETAIL, &[0xff]).0, status::MALFORMED);
+    assert_eq!(rpc(&mut cal, op::POST_REMINDER, &[1, 2, 3]).0, status::MALFORMED);
+
+    // Locked seat: private title/location/body never cross the wire.
+    let mut shelf = reminder_conn(&s, &mailbox, WORK_SHELF);
+    assert_eq!(rpc(&mut shelf, op::WAIT_REMINDER, &[]).0, status::OK);
+    let secret = proto::ReminderPost {
+        due_ms: now_ms(),
+        title: "Secret Layoff Discussion".into(),
+        location: "Legal Room 8".into(),
+        body: "Confidential HR notes".into(),
+    };
+    assert_eq!(
+        rpc(&mut cal, op::POST_REMINDER_DETAIL, &postcard::to_stdvec(&secret).unwrap()).0,
+        status::OK
+    );
+    let m = shelf
+        .recv_message_or_timeout(Duration::from_secs(5))
+        .unwrap()
+        .expect("redacted frame");
+    assert_eq!(m.op, op::REMINDER);
+    // Raw wire bytes must not contain any private text.
+    assert!(!m.payload.windows(b"Layoff".len()).any(|w| w == b"Layoff"));
+    assert!(!m.payload.windows(b"Legal".len()).any(|w| w == b"Legal"));
+    assert!(!m.payload.windows(b"Confidential".len()).any(|w| w == b"Confidential"));
+    let n: proto::Notification = postcard::from_bytes(&m.payload).unwrap();
+    assert_eq!(n.title, praeco::reminders::REDACTED_REMINDER_TITLE);
+    assert!(n.body.is_empty());
+    assert!(n.actions.is_empty());
+    assert_eq!(n.urgency, proto::urgency::LOW);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reminders_wire_enforces_quiet_hours_and_persona_isolation() {
+    const WORK_CAL: u32 = 2021;
+    const WORK_SHELF: u32 = 2022;
+    const PERS_CAL: u32 = 2023;
+    const PERS_SHELF: u32 = 2024;
+    let (dir, reg, seat, quiet) = temp_reminder_env("quiet");
+    std::fs::write(
+        &reg,
+        format!(
+            "{WORK_CAL} alice org.atrium.calendar persona=work\n\
+             {WORK_SHELF} alice org.atrium.forum-shelf persona=work\n\
+             {PERS_CAL} alice org.atrium.calendar\n\
+             {PERS_SHELF} alice org.atrium.forum-shelf\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(&seat, "alice\n").unwrap();
+    std::fs::write(&quiet, "persona=work 19:00-07:00 weekends\n").unwrap();
+
+    let s = Shared::new(Box::new(|_| None), vec![WORK_SHELF, PERS_SHELF]);
+    let mailbox = std::sync::Arc::new(praeco::reminders::Mailbox::with_policy(
+        reg.to_str().unwrap().to_owned(),
+        seat.clone(),
+        Some(quiet.clone()),
+    ));
+    // Monday 21:00: Work is quiet, Personal is active.
+    mailbox.set_clock(praeco::quiet::LocalClock::new(0, 21, 0));
+
+    let mut work_shelf = reminder_conn(&s, &mailbox, WORK_SHELF);
+    let mut pers_shelf = reminder_conn(&s, &mailbox, PERS_SHELF);
+    assert_eq!(rpc(&mut work_shelf, op::WAIT_REMINDER, &[]).0, status::OK);
+    assert_eq!(rpc(&mut pers_shelf, op::WAIT_REMINDER, &[]).0, status::OK);
+
+    let mut work_cal = reminder_conn(&s, &mailbox, WORK_CAL);
+    let mut pers_cal = reminder_conn(&s, &mailbox, PERS_CAL);
+
+    let work_post = proto::ReminderPost {
+        due_ms: now_ms(),
+        title: "Work Sync".into(),
+        location: "HQ".into(),
+        body: String::new(),
+    };
+    assert_eq!(
+        rpc(&mut work_cal, op::POST_REMINDER_DETAIL, &postcard::to_stdvec(&work_post).unwrap()).0,
+        status::QUIET
+    );
+
+    let pers_post = proto::ReminderPost {
+        due_ms: now_ms(),
+        title: "Personal Dinner".into(),
+        location: "Home".into(),
+        body: String::new(),
+    };
+    assert_eq!(
+        rpc(&mut pers_cal, op::POST_REMINDER_DETAIL, &postcard::to_stdvec(&pers_post).unwrap()).0,
+        status::OK
+    );
+
+    // Personal shelf gets Personal's reminder; Work shelf times out empty.
+    let pers_n = recv_reminder_event(&mut pers_shelf).expect("personal reminder");
+    assert_eq!(pers_n.title, "Personal Dinner");
+    assert_eq!(pers_n.body, "Home");
+    assert_eq!(pers_n.persona, None);
+    assert_eq!(recv_reminder_event(&mut work_shelf), None);
+
+    // Corrupt quiet policy fails closed for both personas.
+    std::fs::write(&quiet, "not valid policy\n").unwrap();
+    let mut pers_shelf = reminder_conn(&s, &mailbox, PERS_SHELF);
+    assert_eq!(rpc(&mut pers_shelf, op::WAIT_REMINDER, &[]).0, status::OK);
+    let pers_post2 = proto::ReminderPost { due_ms: now_ms(), ..pers_post };
+    assert_eq!(
+        rpc(&mut pers_cal, op::POST_REMINDER_DETAIL, &postcard::to_stdvec(&pers_post2).unwrap()).0,
+        status::QUIET
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

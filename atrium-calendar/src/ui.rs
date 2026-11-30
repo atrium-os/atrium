@@ -790,7 +790,23 @@ pub fn run() -> io::Result<()> {
             );
             if let Ok(poll) = next {
                 token = Some(poll.token);
-                if let Some(due) = poll
+                if let Some(fresh) = poll.fresh {
+                    if let Some(due_ms) = u64::try_from(fresh.due)
+                        .ok()
+                        .and_then(|d| d.checked_mul(1000))
+                    {
+                        // The private review already contains this receipt on every sink outcome.
+                        // Praeco enforces authoritative seat presence, quiet hours, and
+                        // lock-screen redaction before any live delivery.
+                        let post = praeco::proto::ReminderPost {
+                            due_ms,
+                            title: fresh.title,
+                            location: fresh.location,
+                            body: String::new(),
+                        };
+                        let _ = praeco::reminders::post_detail(&praeco::client::socket(), &post);
+                    }
+                } else if let Some(due) = poll
                     .fresh_due
                     .and_then(|d| u64::try_from(d).ok())
                     .and_then(|d| d.checked_mul(1000))

@@ -1,0 +1,373 @@
+//! End-to-end host integration tests for forum-shelf + praeco live reminder
+//! delivery: authoritative seat handling (fail-closed), quiet hours,
+//! lock-screen redaction, and persona isolation.
+
+use std::fs;
+use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
+use std::sync::{mpsc, Arc};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use forum_shelf::{
+    DeliveryOutcome, LocalClock, QuietPolicy, QuietWindow, SeatState, Shelf, CALENDAR_APP_ID,
+};
+use praeco::proto::{status, ReminderPost};
+use praeco::reminders::{Mailbox, REDACTED_REMINDER_TITLE};
+use praeco::server::{serve_with_reminders, Shared};
+
+const WORK_CAL: u32 = 6001;
+const WORK_SHELF: u32 = 6002;
+const PERS_CAL: u32 = 6003;
+const PERS_SHELF: u32 = 6004;
+
+fn now_ms() -> u64 {
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+}
+
+struct Harness {
+    dir: PathBuf,
+    seat: PathBuf,
+    lock: PathBuf,
+    quiet: PathBuf,
+    mailbox: Arc<Mailbox>,
+    work_cal: PathBuf,
+    work_shelf: PathBuf,
+    pers_cal: PathBuf,
+    pers_shelf: PathBuf,
+}
+
+impl Harness {
+    fn new(tag: &str) -> Self {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        let dir = PathBuf::from(format!("/tmp/fs-{tag}-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let reg = dir.join("registry");
+        let seat = dir.join("active-session");
+        let lock = praeco::seat::locked_path(&seat);
+        let quiet = dir.join("quiet.conf");
+        fs::write(
+            &reg,
+            format!(
+                "{WORK_CAL} alice org.atrium.calendar persona=work\n\
+                 {WORK_SHELF} alice org.atrium.forum-shelf persona=work\n\
+                 {PERS_CAL} alice org.atrium.calendar\n\
+                 {PERS_SHELF} alice org.atrium.forum-shelf\n"
+            ),
+        )
+        .unwrap();
+
+        let shared = Shared::new(Box::new(|_| None), vec![WORK_SHELF, PERS_SHELF]);
+        let mailbox = Arc::new(Mailbox::with_policy(
+            reg.to_str().unwrap().to_owned(),
+            seat.clone(),
+            Some(quiet.clone()),
+        ));
+        mailbox.set_clock(LocalClock::new(0, 10, 0));
+
+        let spawn = |name: &str, uid: u32| -> PathBuf {
+            let sock = dir.join(name);
+            let listener = UnixListener::bind(&sock).unwrap();
+            let s = shared.clone();
+            let m = mailbox.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let s = s.clone();
+                    let m = m.clone();
+                    std::thread::spawn(move || {
+                        if let Ok(conn) = aqueduct::Connection::wrap(stream) {
+                            let _ = serve_with_reminders(conn, uid, s, Some(&m));
+                        }
+                    });
+                }
+            });
+            sock
+        };
+
+        let work_cal = spawn("wc.sock", WORK_CAL);
+        let work_shelf = spawn("ws.sock", WORK_SHELF);
+        let pers_cal = spawn("pc.sock", PERS_CAL);
+        let pers_shelf = spawn("ps.sock", PERS_SHELF);
+
+        Self {
+            dir,
+            seat,
+            lock,
+            quiet,
+            mailbox,
+            work_cal,
+            work_shelf,
+            pers_cal,
+            pers_shelf,
+        }
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn shelf_and_praeco_fail_closed_on_missing_and_inactive_seat_and_isolate_personas() {
+    let h = Harness::new("seat");
+    let mut work_shelf = Shelf::for_persona("alice", Some("work".into()));
+    let mut pers_shelf = Shelf::for_persona("alice", None);
+
+    // Missing seat file fails closed at both Praeco and Shelf.
+    work_shelf.refresh_seat(&h.seat);
+    assert_eq!(work_shelf.seat_state, SeatState::Unavailable);
+    assert!(praeco::reminders::watch(&h.work_shelf, || {}).is_err());
+    let post = ReminderPost {
+        due_ms: now_ms(),
+        title: "Quarterly Review".into(),
+        location: "Boardroom 2".into(),
+        body: "Confidential slides".into(),
+    };
+    assert_eq!(
+        praeco::reminders::post_detail(&h.work_cal, &post).unwrap(),
+        status::NOT_ALLOWED
+    );
+
+    // Other user on seat fails closed.
+    fs::write(&h.seat, "bob\n").unwrap();
+    work_shelf.refresh_seat(&h.seat);
+    assert_eq!(work_shelf.seat_state, SeatState::OtherUser);
+    assert_eq!(
+        praeco::reminders::post_detail(&h.work_cal, &post).unwrap(),
+        status::NOT_ALLOWED
+    );
+
+    // Active unlocked seat: Work shelf renders full reminder; Personal rejects it.
+    fs::write(&h.seat, "alice\n").unwrap();
+    work_shelf.refresh_seat(&h.seat);
+    pers_shelf.refresh_seat(&h.seat);
+    assert_eq!(work_shelf.seat_state, SeatState::ActiveUnlocked);
+
+    let (tx, rx) = mpsc::channel();
+    let ws = h.work_shelf.clone();
+    let waiter = std::thread::spawn(move || {
+        praeco::reminders::watch(&ws, || {
+            let _ = tx.send(());
+        })
+    });
+    rx.recv().unwrap();
+    let fresh = ReminderPost {
+        due_ms: now_ms(),
+        ..post
+    };
+    assert_eq!(
+        praeco::reminders::post_detail(&h.work_cal, &fresh).unwrap(),
+        status::OK
+    );
+    let received = waiter.join().unwrap().unwrap().expect("live work reminder");
+    assert_eq!(
+        pers_shelf.posted_reminder(received.clone(), 0.0),
+        DeliveryOutcome::DeniedSeatOrIdentity
+    );
+    assert_eq!(
+        work_shelf.posted_reminder(received, 0.0),
+        DeliveryOutcome::ShownUnlocked { audible: true }
+    );
+    let shown = work_shelf.display_toasts();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].app, CALENDAR_APP_ID);
+    assert_eq!(shown[0].title, "Quarterly Review");
+    assert_eq!(shown[0].body_lines, vec!["Boardroom 2", "Confidential slides"]);
+    assert!(!shown[0].redacted && shown[0].audible);
+
+    // Switching seat to another user immediately hides all visible displays.
+    fs::write(&h.seat, "bob\n").unwrap();
+    work_shelf.refresh_seat(&h.seat);
+    assert!(work_shelf.display_toasts().is_empty());
+}
+
+#[test]
+fn shelf_and_praeco_redact_on_locked_seat_and_corrupt_lock_file() {
+    let h = Harness::new("lock");
+    fs::write(&h.seat, "alice\n").unwrap();
+
+    let mut work_shelf = Shelf::for_persona("alice", Some("work".into()));
+    work_shelf.refresh_seat(&h.seat);
+
+    // First reminder arrives while unlocked.
+    let (tx, rx) = mpsc::channel();
+    let ws = h.work_shelf.clone();
+    let waiter = std::thread::spawn(move || {
+        praeco::reminders::watch(&ws, || {
+            let _ = tx.send(());
+        })
+    });
+    rx.recv().unwrap();
+    let post1 = ReminderPost {
+        due_ms: now_ms(),
+        title: "Board Strategy".into(),
+        location: "Suite 404".into(),
+        body: "Secret numbers".into(),
+    };
+    assert_eq!(
+        praeco::reminders::post_detail(&h.work_cal, &post1).unwrap(),
+        status::OK
+    );
+    let unlocked = waiter.join().unwrap().unwrap().expect("unlocked reminder");
+    assert_eq!(
+        work_shelf.posted_reminder(unlocked, 0.0),
+        DeliveryOutcome::ShownUnlocked { audible: true }
+    );
+    assert_eq!(work_shelf.display_toasts()[0].title, "Board Strategy");
+
+    // Lock the seat: existing visible toast is immediately redacted.
+    fs::write(&h.lock, "alice\n").unwrap();
+    work_shelf.refresh_seat(&h.seat);
+    let redacted_one = work_shelf.display_toasts();
+    assert_eq!(redacted_one.len(), 1);
+    assert!(redacted_one[0].redacted && !redacted_one[0].audible);
+    assert_eq!(redacted_one[0].app, CALENDAR_APP_ID);
+    assert_eq!(redacted_one[0].title, "1 reminder");
+    assert!(redacted_one[0].body_lines.is_empty());
+
+    // A second reminder arriving while locked is redacted in Praeco before wire send.
+    let (tx, rx) = mpsc::channel();
+    let ws = h.work_shelf.clone();
+    let locked_waiter = std::thread::spawn(move || {
+        praeco::reminders::watch(&ws, || {
+            let _ = tx.send(());
+        })
+    });
+    rx.recv().unwrap();
+    let post2 = ReminderPost {
+        due_ms: now_ms(),
+        title: "Private Doctor Visit".into(),
+        location: "Clinic 9".into(),
+        body: "Lab results".into(),
+    };
+    assert_eq!(
+        praeco::reminders::post_detail(&h.work_cal, &post2).unwrap(),
+        status::OK
+    );
+    let locked_n = locked_waiter
+        .join()
+        .unwrap()
+        .unwrap()
+        .expect("redacted wire notice");
+    assert_eq!(locked_n.title, REDACTED_REMINDER_TITLE);
+    assert!(locked_n.body.is_empty());
+    assert!(locked_n.actions.is_empty());
+    assert_eq!(
+        work_shelf.posted_reminder(locked_n, 100.0),
+        DeliveryOutcome::ShownRedactedLocked
+    );
+    let redacted_two = work_shelf.display_toasts();
+    assert_eq!(redacted_two.len(), 1);
+    assert_eq!(redacted_two[0].title, "2 reminders");
+    assert!(redacted_two[0].body_lines.is_empty());
+
+    // Corrupt lock file fails closed to redacted.
+    fs::write(&h.lock, [0xff, 0x00]).unwrap();
+    work_shelf.refresh_seat(&h.seat);
+    assert_eq!(work_shelf.seat_state, SeatState::ActiveLocked);
+    assert!(work_shelf.display_toasts()[0].redacted);
+}
+
+#[test]
+fn shelf_and_praeco_enforce_per_persona_quiet_hours_and_preserve_silent_review() {
+    let h = Harness::new("quiet");
+    fs::write(&h.seat, "alice\n").unwrap();
+    fs::write(&h.quiet, "persona=work 19:00-07:00\n").unwrap();
+    let late = LocalClock::new(0, 21, 0);
+    h.mailbox.set_clock(late);
+
+    let mut work_shelf = Shelf::for_persona("alice", Some("work".into()));
+    let mut pers_shelf = Shelf::for_persona("alice", None);
+    work_shelf.refresh_seat(&h.seat);
+    work_shelf.refresh_quiet(Some(&h.quiet), late);
+    pers_shelf.refresh_seat(&h.seat);
+    pers_shelf.refresh_quiet(Some(&h.quiet), late);
+
+    // Work reminder suppressed during Work quiet hours.
+    let quiet_post = ReminderPost {
+        due_ms: now_ms(),
+        title: "After-Hours Escalation".into(),
+        location: "Pager".into(),
+        body: String::new(),
+    };
+    assert_eq!(
+        praeco::reminders::post_detail(&h.work_cal, &quiet_post).unwrap(),
+        status::QUIET
+    );
+
+    // Personal reminder still delivers normally during Work quiet hours.
+    let (tx, rx) = mpsc::channel();
+    let ps = h.pers_shelf.clone();
+    let pers_waiter = std::thread::spawn(move || {
+        praeco::reminders::watch(&ps, || {
+            let _ = tx.send(());
+        })
+    });
+    rx.recv().unwrap();
+    let pers_post = ReminderPost {
+        due_ms: now_ms(),
+        title: "Evening Walk".into(),
+        location: "Park".into(),
+        body: String::new(),
+    };
+    assert_eq!(
+        praeco::reminders::post_detail(&h.pers_cal, &pers_post).unwrap(),
+        status::OK
+    );
+    let pers_n = pers_waiter
+        .join()
+        .unwrap()
+        .unwrap()
+        .expect("personal live reminder");
+    assert_eq!(
+        pers_shelf.posted_reminder(pers_n, 200.0),
+        DeliveryOutcome::ShownUnlocked { audible: true }
+    );
+    let pers_shown = pers_shelf.display_toasts();
+    assert_eq!(pers_shown.len(), 1);
+    assert_eq!(pers_shown[0].title, "Evening Walk");
+    assert_eq!(pers_shown[0].body_lines, vec!["Park"]);
+
+    // Direct shelf quiet-hours suppression preserves silent review per persona.
+    let mut policy = QuietPolicy::default();
+    policy.set_persona(
+        None,
+        QuietWindow {
+            dnd: true,
+            ..QuietWindow::default()
+        },
+    );
+    pers_shelf.set_quiet_policy(policy);
+    let suppressed = praeco::proto::Notification {
+        id: 99,
+        app: CALENDAR_APP_ID.into(),
+        user: "alice".into(),
+        urgency: praeco::proto::urgency::NORMAL,
+        title: "Quiet Personal Reminder".into(),
+        body: "Keep silent".into(),
+        at_ms: now_ms(),
+        actions: vec![],
+        uid: PERS_CAL,
+        persona: None,
+    };
+    assert_eq!(
+        pers_shelf.posted_reminder(suppressed, 300.0),
+        DeliveryOutcome::SuppressedQuiet
+    );
+    assert_eq!(pers_shelf.silent_review_for_persona(None).len(), 1);
+    assert_eq!(
+        pers_shelf.silent_review_for_persona(None)[0].title,
+        "Quiet Personal Reminder"
+    );
+    assert!(pers_shelf.silent_review_for_persona(Some("work")).is_empty());
+}

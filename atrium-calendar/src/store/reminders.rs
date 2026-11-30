@@ -67,10 +67,20 @@ pub struct ReviewItem {
     pub history: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FreshReminder {
+    pub due: i64,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub location: String,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Poll {
     pub token: Uuid,
     pub fresh_due: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fresh: Option<FreshReminder>,
     pub review: Review,
 }
 
@@ -303,7 +313,7 @@ impl Store {
         let previous_poll = token.zip(self.poll_lease).and_then(|(key, (held, last))| {
             (key == held && (0..=FRESH_SECONDS).contains(&now.saturating_sub(last))).then_some(last)
         });
-        let due = self.fresh_due.take().and_then(|(slot, due)| {
+        let fresh_slot = self.fresh_due.take().and_then(|(slot, due)| {
             (previous_poll.is_some_and(|last| last <= due)
                 && (0..=FRESH_SECONDS).contains(&now.saturating_sub(due))
                 && !self.uncertain_reminders().contains(&slot.event)
@@ -312,13 +322,28 @@ impl Store {
                         && a.received.is_some()
                         && a.trigger.is_some_and(|t| t.due == due)
                 }))
-            .then_some(due)
+            .then_some((slot, due))
+        });
+        let due = fresh_slot.map(|(_, due)| due);
+        let fresh = fresh_slot.and_then(|(slot, due)| {
+            let row = slot.row(&self.state.entries)?;
+            let location = row
+                .invitation
+                .as_ref()
+                .map(|i| i.location.clone())
+                .unwrap_or_default();
+            Some(FreshReminder {
+                due,
+                title: row.title.clone(),
+                location,
+            })
         });
         let token = Uuid::new_v4();
         self.poll_lease = Some((token, now));
         Poll {
             token,
             fresh_due: due,
+            fresh,
             review: self.reminder_review(now),
         }
     }

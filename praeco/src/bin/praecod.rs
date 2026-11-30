@@ -35,10 +35,20 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    eprintln!("praecod: listening on {sock}; registry {registry}; subscribers {subscribers:?}; system posters {system:?}");
+    let seat = praeco::seat::default_path();
+    let quiet = praeco::quiet::path_from_env(praeco::quiet::ENV_QUIET_POLICY);
+    eprintln!(
+        "praecod: listening on {sock}; registry {registry}; seat {}; quiet {:?}; subscribers {subscribers:?}; system posters {system:?}",
+        seat.display(),
+        quiet
+    );
     // The registry changes as apps launch: read it per lookup (it is a
     // small file; posts are rate-limited).
-    let reminders = std::sync::Arc::new(praeco::reminders::Mailbox::new(registry.clone()));
+    let reminders = std::sync::Arc::new(praeco::reminders::Mailbox::with_policy(
+        registry.clone(),
+        seat,
+        quiet,
+    ));
     let registry2 = registry.clone();
     let resolve = move |uid: u32| {
         if let Some((_, name)) = system.iter().find(|(u, _)| *u == uid) {

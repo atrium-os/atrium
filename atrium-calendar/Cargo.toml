@@ -40,3 +40,6 @@ praeco = { optional = true, path = "../praeco" }
 atrium-open = { optional = true, path = "../atrium-open" }
 limen = { optional = true, path = "../limen" }
 pergola = { optional = true, path = "../pergola" }
+
+[dev-dependencies]
+praeco = { path = "../praeco" }

@@ -138,8 +138,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         assert_eq!(n.app, "org.atrium.calendar");
                         assert_eq!(n.user, "calfixture");
                         assert_eq!(n.persona.as_deref(), Some("work"));
-                        assert_eq!(n.title, "Reminder");
-                        assert!(n.body.is_empty() && n.actions.is_empty());
+                        if args.get(3).map(String::as_str) == Some("locked") {
+                            assert_eq!(n.title, praeco::reminders::REDACTED_REMINDER_TITLE);
+                            assert!(n.body.is_empty());
+                        } else {
+                            assert!(
+                                n.title == praeco::reminders::REDACTED_REMINDER_TITLE
+                                    || n.title.starts_with("Synthetic reminder ")
+                            );
+                        }
+                        assert!(n.actions.is_empty());
                         println!(
                             "LIVE id={} due_ms={} owner={} persona=work",
                             n.id, n.at_ms, n.user

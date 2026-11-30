@@ -1,14 +1,33 @@
-//! Silent, transient reminder delivery. Only a waiting, registered shelf in
-//! the poster's own persona may receive one. Ordinary history is independent.
-use crate::proto::{self, op, status, Notification};
+//! Transient reminder delivery with authoritative seat verification,
+//! per-persona quiet-hours policy, and lock-screen redaction
+//! (docs/spec/calendar.md §6, §7.30; docs/spec/tabula.md §5.3–5.4;
+//! docs/spec/lock-screen.md).
+//!
+//! Only a waiting, registered shelf on the authoritative active seat in the
+//! poster's own owner and persona may receive a live reminder. Ordinary
+//! subscription history is independent.
+
+use crate::proto::{self, op, status, Notification, ReminderPost};
+use crate::quiet::{LocalClock, QuietPolicy};
+use crate::seat::{self, SeatState};
+use crate::text;
 use aqueduct::{envelope, flag, Header};
 use portcullis_peer::AppRegistry;
 use std::collections::BTreeMap;
 use std::io;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Generic title used whenever reminder details are redacted for a locked seat.
+pub const REDACTED_REMINDER_TITLE: &str = "Reminder";
+
+/// Maximum concurrent live-reminder waiters held in memory.
+const MAX_WAITERS: usize = 64;
+
+/// Maximum wire bytes read for a single `op::REMINDER` event.
+const MAX_REMINDER_EVENT_BYTES: usize = 2048;
 
 pub fn fresh(due: u64) -> bool {
     SystemTime::now()
@@ -17,6 +36,20 @@ pub fn fresh(due: u64) -> bool {
         .and_then(|now| u64::try_from(now.as_millis()).ok())
         .and_then(|now| now.checked_sub(due))
         .is_some_and(|age| age < 5000)
+}
+
+/// Redact a notification for a locked seat: strip title, location, body, and
+/// interactive actions, leaving only generic non-intrusive reminder text.
+pub fn redact_for_lock_screen(mut n: Notification, count: usize) -> Notification {
+    n.urgency = proto::urgency::LOW;
+    n.title = if count <= 1 {
+        REDACTED_REMINDER_TITLE.into()
+    } else {
+        format!("{count} reminders")
+    };
+    n.body.clear();
+    n.actions.clear();
+    n
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -40,6 +73,17 @@ fn binding(reg: &AppRegistry, uid: u32) -> Option<Binding> {
     })
 }
 
+fn format_body(location: &str, body: &str) -> String {
+    let loc = text::clean(location.as_bytes(), proto::LOCATION_MAX, false);
+    let body = text::clean(body.as_bytes(), text::BODY_MAX, true);
+    match (loc.is_empty(), body.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => loc,
+        (true, false) => body,
+        (false, false) => text::clean(format!("{loc}\n{body}").as_bytes(), text::BODY_MAX, true),
+    }
+}
+
 struct Waiter {
     binding: Binding,
     tx: mpsc::SyncSender<Notification>,
@@ -47,25 +91,100 @@ struct Waiter {
 
 pub struct Mailbox {
     registry: String,
+    seat_path: PathBuf,
+    quiet_policy_path: Option<PathBuf>,
+    quiet_override: Mutex<Option<QuietPolicy>>,
+    clock_override: Mutex<Option<LocalClock>>,
     waiters: Mutex<BTreeMap<u32, Waiter>>,
 }
 
 impl Mailbox {
+    /// Construct a mailbox using the default authoritative seat path
+    /// (`PRAECO_SEAT` or Ostiarius's `ACTIVE_SESSION`) and optional
+    /// `PRAECO_QUIET_POLICY`.
     pub fn new(registry: String) -> Self {
+        Self::with_policy(
+            registry,
+            seat::default_path(),
+            crate::quiet::path_from_env(crate::quiet::ENV_QUIET_POLICY),
+        )
+    }
+
+    /// Construct a mailbox with explicit authoritative seat and quiet-hours
+    /// policy paths.
+    pub fn with_policy(
+        registry: String,
+        seat_path: PathBuf,
+        quiet_policy_path: Option<PathBuf>,
+    ) -> Self {
         Self {
             registry,
+            seat_path,
+            quiet_policy_path,
+            quiet_override: Mutex::new(None),
+            clock_override: Mutex::new(None),
             waiters: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Override the quiet-hours policy in memory (used by tests and callers
+    /// managing policy programmatically).
+    pub fn set_quiet_policy(&self, policy: Option<QuietPolicy>) {
+        if let Ok(mut g) = self.quiet_override.lock() {
+            *g = policy;
+        }
+    }
+
+    /// Override the local wall clock (for deterministic quiet-hours testing).
+    pub fn set_clock(&self, clock: Option<LocalClock>) {
+        if let Ok(mut g) = self.clock_override.lock() {
+            *g = clock;
+        }
+    }
+
+    /// Query authoritative seat state for `owner` (fails closed).
+    pub fn seat_state(&self, owner: &str) -> SeatState {
+        seat::state_for(&self.seat_path, owner)
+    }
+
+    /// Evaluate quiet hours for `persona` (fails closed on unreadable/corrupt
+    /// policy or unavailable clock).
+    pub fn is_quiet(&self, persona: Option<&str>) -> bool {
+        let clock = match self.clock_override.lock() {
+            Ok(g) => (*g).or_else(LocalClock::now_local),
+            Err(_) => return true,
+        };
+        match self.quiet_override.lock() {
+            Ok(g) => {
+                if let Some(policy) = g.as_ref() {
+                    if policy.is_empty() {
+                        return false;
+                    }
+                    return match clock {
+                        Some(c) => policy.is_quiet(persona, c),
+                        None => true,
+                    };
+                }
+            }
+            Err(_) => return true,
+        }
+        QuietPolicy::is_quiet_at_path(self.quiet_policy_path.as_deref(), persona, clock)
     }
 
     pub(crate) fn binding(&self, uid: u32) -> Option<Binding> {
         binding(&AppRegistry::load(&self.registry).ok()?, uid)
     }
 
+    /// Register one bounded live-reminder wait for `uid`.
+    /// Fails closed if `uid` is unresolved or its owner is not on the
+    /// authoritative active seat.
     pub(crate) fn wait(&self, uid: u32) -> Option<(Binding, mpsc::Receiver<Notification>)> {
         let who = self.binding(uid)?;
+        if !self.seat_state(&who.owner).is_active_owner() {
+            return None;
+        }
         let mut waiters = self.waiters.lock().ok()?;
-        if waiters.contains_key(&uid) {
+        if waiters.contains_key(&uid) || waiters.len() >= MAX_WAITERS {
             return None;
         }
         let (tx, rx) = mpsc::sync_channel(1);
@@ -85,42 +204,124 @@ impl Mailbox {
         }
     }
 
+    /// Deliver a bare (generic) live reminder for `uid` with due timestamp.
     pub(crate) fn deliver(&self, uid: u32, id: u64, due: u64) -> u8 {
+        self.deliver_inner(uid, id, due, None)
+    }
+
+    /// Deliver a detailed live reminder for `uid`, enforcing authoritative
+    /// seat presence, quiet-hours suppression, persona isolation, and
+    /// lock-screen redaction before dispatching to any waiting receiver.
+    pub(crate) fn deliver_detailed(&self, uid: u32, id: u64, post: &ReminderPost) -> u8 {
+        self.deliver_inner(uid, id, post.due_ms, Some(post))
+    }
+
+    fn deliver_inner(
+        &self,
+        uid: u32,
+        id: u64,
+        due: u64,
+        detail: Option<&ReminderPost>,
+    ) -> u8 {
         let Ok(reg) = AppRegistry::load(&self.registry) else {
             return status::NOT_ALLOWED;
         };
         let Some(poster) = binding(&reg, uid) else {
             return status::NOT_ALLOWED;
         };
-        let notice = Notification {
+        let seat = self.seat_state(&poster.owner);
+        if !seat.is_active_owner() {
+            return status::NOT_ALLOWED;
+        }
+        if self.is_quiet(poster.persona.as_deref()) {
+            return status::QUIET;
+        }
+
+        let (urgency, title, body) = match (detail, seat) {
+            (Some(post), SeatState::ActiveUnlocked) => {
+                let cleaned_title = text::clean(post.title.as_bytes(), text::TITLE_MAX, false);
+                let title = if cleaned_title.is_empty() {
+                    REDACTED_REMINDER_TITLE.into()
+                } else {
+                    cleaned_title
+                };
+                let body = format_body(&post.location, &post.body);
+                (proto::urgency::NORMAL, title, body)
+            }
+            _ => (
+                proto::urgency::LOW,
+                REDACTED_REMINDER_TITLE.into(),
+                String::new(),
+            ),
+        };
+
+        let mut notice = Notification {
             id,
             uid,
             at_ms: due,
             app: poster.app.clone(),
             user: poster.owner.clone(),
             persona: poster.persona.clone(),
-            urgency: proto::urgency::LOW,
-            title: "Reminder".into(),
-            body: String::new(),
+            urgency,
+            title,
+            body,
             actions: vec![],
         };
+        if seat.is_locked() {
+            notice = redact_for_lock_screen(notice, 1);
+        }
+
         let Ok(waiters) = self.waiters.lock() else {
             return status::NOT_ALLOWED;
         };
         for (&receiver, w) in waiters.iter() {
-            if w.binding.owner == poster.owner
-                && w.binding.persona == poster.persona
-                && binding(&reg, receiver).as_ref() == Some(&w.binding)
-                && w.tx.try_send(notice.clone()).is_ok()
+            if w.binding.owner != poster.owner
+                || w.binding.persona != poster.persona
+                || binding(&reg, receiver).as_ref() != Some(&w.binding)
             {
+                continue;
+            }
+            let receiver_seat = self.seat_state(&w.binding.owner);
+            if !receiver_seat.is_active_owner() {
+                continue;
+            }
+            let outbound = if receiver_seat.is_locked() {
+                redact_for_lock_screen(notice.clone(), 1)
+            } else {
+                notice.clone()
+            };
+            if w.tx.try_send(outbound).is_ok() {
                 return status::OK;
             }
         }
         status::NOT_RUNNING
     }
+
+    /// Re-verify freshness, binding, authoritative seat, lock state, and quiet
+    /// hours immediately before transmitting `op::REMINDER` on the wire so a
+    /// lock or user switch during the wait cannot leak private details.
+    pub(crate) fn prepare_delivery(
+        &self,
+        uid: u32,
+        expected: &Binding,
+        n: Notification,
+    ) -> Option<Notification> {
+        if !fresh(n.at_ms) || self.binding(uid).as_ref() != Some(expected) {
+            return None;
+        }
+        let seat = self.seat_state(&expected.owner);
+        if !seat.is_active_owner() || self.is_quiet(expected.persona.as_deref()) {
+            return None;
+        }
+        if seat.is_locked() {
+            Some(redact_for_lock_screen(n, 1))
+        } else {
+            Some(n)
+        }
+    }
 }
 
-fn request(sock: &Path, operation: u16, payload: &[u8]) -> io::Result<UnixStream> {
+fn exchange_status(sock: &Path, operation: u16, payload: &[u8]) -> io::Result<(UnixStream, u8)> {
     let mut s = UnixStream::connect(sock)?;
     s.set_write_timeout(Some(Duration::from_secs(1)))?;
     s.set_read_timeout(Some(Duration::from_secs(2)))?;
@@ -136,8 +337,18 @@ fn request(sock: &Path, operation: u16, payload: &[u8]) -> io::Result<UnixStream
         || h.op != operation
         || h.flags != flag::IS_RESPONSE
         || p.len() != 9
-        || p.first() != Some(&status::OK)
     {
+        return Err(io::Error::other("Invalid live reminder reply"));
+    }
+    let Some(&st) = p.first() else {
+        return Err(io::Error::other("Short live reminder reply"));
+    };
+    Ok((s, st))
+}
+
+fn request(sock: &Path, operation: u16, payload: &[u8]) -> io::Result<UnixStream> {
+    let (s, st) = exchange_status(sock, operation, payload)?;
+    if st != status::OK {
         return Err(io::Error::other("Live reminder unavailable"));
     }
     Ok(s)
@@ -148,12 +359,27 @@ pub fn post(sock: &Path, due_ms: u64) -> io::Result<()> {
     request(sock, op::POST_REMINDER, &due_ms.to_le_bytes()).map(drop)
 }
 
+/// Post a detailed live reminder. Returns the Praeco status code (`OK`,
+/// `QUIET`, `NOT_RUNNING`, `NOT_ALLOWED`, `RATE_LIMITED`, or `MALFORMED`).
+pub fn post_detail(sock: &Path, post: &ReminderPost) -> io::Result<u8> {
+    let payload = postcard::to_stdvec(post)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    if payload.len() > proto::REMINDER_POST_MAX {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Reminder post exceeds maximum size",
+        ));
+    }
+    let (_, st) = exchange_status(sock, op::POST_REMINDER_DETAIL, &payload)?;
+    Ok(st)
+}
+
 /// Register a single bounded wait. An empty result lets the shelf reconnect.
 pub fn watch(sock: &Path, ready: impl FnOnce()) -> io::Result<Option<Notification>> {
     let mut s = request(sock, op::WAIT_REMINDER, &[])?;
     ready();
     s.set_read_timeout(Some(Duration::from_secs(5)))?;
-    let mut buffer = [0; 1024];
+    let mut buffer = [0; MAX_REMINDER_EVENT_BYTES];
     let (h, p) = envelope::read_message(&mut s, &mut buffer)?;
     if h.opcode_class != proto::CLASS || h.op != op::REMINDER || h.flags != flag::ASYNC_EVENT {
         return Err(io::Error::other("Invalid private reminder event"));
@@ -168,18 +394,40 @@ pub fn watch(sock: &Path, ready: impl FnOnce()) -> io::Result<Option<Notificatio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs::OpenOptions;
+    use crate::quiet::QuietWindow;
+    use std::fs::{self, OpenOptions};
     use std::io::{Seek, Write};
     use std::os::unix::fs::OpenOptionsExt;
 
-    #[test]
-    fn a_waiter_rebound_to_another_persona_cannot_receive_the_original_offer() {
+    fn now_ms() -> u64 {
+        u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap()
+    }
+
+    fn temp_fixture(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("praeco-reminders-{}-{nonce}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "praeco-reminders-{tag}-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let reg = dir.join("registry");
+        let seat = dir.join("active-session");
+        (dir, reg, seat)
+    }
+
+    #[test]
+    fn a_waiter_rebound_to_another_persona_cannot_receive_the_original_offer() {
+        let (dir, path, seat_path) = temp_fixture("rebound");
+        fs::write(&seat_path, "alice\n").unwrap();
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -188,7 +436,7 @@ mod tests {
             .unwrap();
         let calendar = "501 alice org.atrium.calendar persona=work";
         writeln!(file, "{calendar}\n502 alice org.atrium.forum persona=work").unwrap();
-        let mailbox = Mailbox::new(path.to_str().unwrap().to_owned());
+        let mailbox = Mailbox::with_policy(path.to_str().unwrap().to_owned(), seat_path, None);
         let (_, rx) = mailbox.wait(502).unwrap();
         assert!(mailbox.wait(503).is_none());
         assert!(mailbox.wait(502).is_none());
@@ -211,6 +459,169 @@ mod tests {
             (2, 20, "alice", Some("work"))
         );
         assert!(n.body.is_empty() && n.actions.is_empty());
-        std::fs::remove_file(path).unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn missing_inactive_or_wrong_user_seat_fails_closed() {
+        let (dir, reg, seat_path) = temp_fixture("seat-closed");
+        fs::write(
+            &reg,
+            "501 alice org.atrium.calendar persona=work\n\
+             502 alice org.atrium.forum persona=work\n",
+        )
+        .unwrap();
+        let mailbox = Mailbox::with_policy(reg.to_str().unwrap().to_owned(), seat_path.clone(), None);
+
+        // Missing seat file: wait and delivery both fail closed.
+        assert!(mailbox.wait(502).is_none());
+        assert_eq!(mailbox.deliver(501, 1, now_ms()), status::NOT_ALLOWED);
+
+        // Another user on the seat: fail closed.
+        fs::write(&seat_path, "bob\n").unwrap();
+        assert!(mailbox.wait(502).is_none());
+        assert_eq!(mailbox.deliver(501, 2, now_ms()), status::NOT_ALLOWED);
+
+        // Active seat lets waiter register; switching away afterwards blocks delivery
+        // and prepare_delivery drops any in-flight offer.
+        fs::write(&seat_path, "alice\n").unwrap();
+        let (binding, rx) = mailbox.wait(502).unwrap();
+        fs::write(&seat_path, "bob\n").unwrap();
+        assert_eq!(mailbox.deliver(501, 3, now_ms()), status::NOT_ALLOWED);
+        assert!(rx.try_recv().is_err());
+
+        // Seat becomes active, offer is enqueued, then seat file disappears before send.
+        fs::write(&seat_path, "alice\n").unwrap();
+        let due = now_ms();
+        let post = ReminderPost {
+            due_ms: due,
+            title: "Private 1:1".into(),
+            location: "Room 9".into(),
+            body: "Confidential notes".into(),
+        };
+        assert_eq!(mailbox.deliver_detailed(501, 4, &post), status::OK);
+        let queued = rx.try_recv().unwrap();
+        assert_eq!(queued.title, "Private 1:1");
+        fs::remove_file(&seat_path).unwrap();
+        assert!(mailbox.prepare_delivery(502, &binding, queued).is_none());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn locked_seat_redacts_title_location_and_body_and_toctou_lock_redacts_in_flight() {
+        let (dir, reg, seat_path) = temp_fixture("locked");
+        let lock_path = seat::locked_path(&seat_path);
+        fs::write(
+            &reg,
+            "501 alice org.atrium.calendar persona=work\n\
+             502 alice org.atrium.forum persona=work\n",
+        )
+        .unwrap();
+        fs::write(&seat_path, "alice\n").unwrap();
+        let mailbox = Mailbox::with_policy(reg.to_str().unwrap().to_owned(), seat_path.clone(), None);
+        let (binding, rx) = mailbox.wait(502).unwrap();
+
+        let post = ReminderPost {
+            due_ms: now_ms(),
+            title: "Board Acquisition Call".into(),
+            location: "Executive Suite 12".into(),
+            body: "Bring Q4 acquisition numbers".into(),
+        };
+
+        // Unlocked: full cleaned details delivered.
+        assert_eq!(mailbox.deliver_detailed(501, 10, &post), status::OK);
+        let unlocked = rx.try_recv().unwrap();
+        assert_eq!(unlocked.title, "Board Acquisition Call");
+        assert!(unlocked.body.contains("Executive Suite 12"));
+        assert!(unlocked.body.contains("Bring Q4 acquisition numbers"));
+        assert_eq!(unlocked.urgency, proto::urgency::NORMAL);
+
+        // If the seat locks before wire transmission, prepare_delivery redacts in flight.
+        fs::write(&lock_path, "alice\n").unwrap();
+        let in_flight_redacted = mailbox.prepare_delivery(502, &binding, unlocked).unwrap();
+        assert_eq!(in_flight_redacted.title, REDACTED_REMINDER_TITLE);
+        assert!(in_flight_redacted.body.is_empty());
+        assert!(in_flight_redacted.actions.is_empty());
+        assert_eq!(in_flight_redacted.urgency, proto::urgency::LOW);
+
+        // Deliver while locked: redacted before entering the waiter channel.
+        assert_eq!(mailbox.deliver_detailed(501, 11, &post), status::OK);
+        let locked = rx.try_recv().unwrap();
+        assert_eq!(locked.title, REDACTED_REMINDER_TITLE);
+        assert!(locked.body.is_empty());
+        assert!(locked.actions.is_empty());
+        assert_eq!(locked.urgency, proto::urgency::LOW);
+        assert!(!locked.title.contains("Board") && !locked.body.contains("Suite"));
+
+        // Corrupt lock file fails closed to redacted.
+        fs::write(&lock_path, [0xff, 0xfe]).unwrap();
+        assert_eq!(mailbox.deliver_detailed(501, 12, &post), status::OK);
+        let corrupt = rx.try_recv().unwrap();
+        assert_eq!(corrupt.title, REDACTED_REMINDER_TITLE);
+        assert!(corrupt.body.is_empty());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn quiet_hours_suppress_only_matching_persona_and_system_suppresses_all() {
+        let (dir, reg, seat_path) = temp_fixture("quiet");
+        fs::write(
+            &reg,
+            "501 alice org.atrium.calendar persona=work\n\
+             502 alice org.atrium.forum persona=work\n\
+             503 alice org.atrium.calendar\n\
+             504 alice org.atrium.forum\n",
+        )
+        .unwrap();
+        fs::write(&seat_path, "alice\n").unwrap();
+        let mailbox = Mailbox::with_policy(reg.to_str().unwrap().to_owned(), seat_path, None);
+        let (_, rx_work) = mailbox.wait(502).unwrap();
+        let (_, rx_personal) = mailbox.wait(504).unwrap();
+
+        let mut policy = QuietPolicy::default();
+        policy.set_persona(
+            Some("work".into()),
+            QuietWindow {
+                dnd: false,
+                window: Some((19 * 60, 7 * 60)),
+                weekends: true,
+            },
+        );
+        mailbox.set_quiet_policy(Some(policy.clone()));
+        // Monday 20:30: Work is quiet, Personal is not.
+        mailbox.set_clock(LocalClock::new(0, 20, 30));
+
+        let post = ReminderPost {
+            due_ms: now_ms(),
+            title: "Standup".into(),
+            location: "Room A".into(),
+            body: String::new(),
+        };
+        assert_eq!(mailbox.deliver_detailed(501, 1, &post), status::QUIET);
+        assert!(rx_work.try_recv().is_err());
+
+        // Personal is unaffected by Work quiet hours.
+        assert_eq!(mailbox.deliver_detailed(503, 2, &post), status::OK);
+        let personal = rx_personal.try_recv().unwrap();
+        assert_eq!(personal.persona, None);
+        assert_eq!(personal.title, "Standup");
+
+        // Outside Work quiet hours (Tuesday 09:00): Work delivers.
+        mailbox.set_clock(LocalClock::new(1, 9, 0));
+        assert_eq!(mailbox.deliver_detailed(501, 3, &post), status::OK);
+        let work = rx_work.try_recv().unwrap();
+        assert_eq!(work.persona.as_deref(), Some("work"));
+        assert_eq!(work.title, "Standup");
+
+        // System-wide DND suppresses both Work and Personal.
+        policy.system.dnd = true;
+        mailbox.set_quiet_policy(Some(policy));
+        assert_eq!(mailbox.deliver_detailed(501, 4, &post), status::QUIET);
+        assert_eq!(mailbox.deliver_detailed(503, 5, &post), status::QUIET);
+        assert!(rx_work.try_recv().is_err() && rx_personal.try_recv().is_err());
+
+        let _ = fs::remove_dir_all(dir);
     }
 }
