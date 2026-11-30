@@ -25,6 +25,9 @@ use std::sync::{Arc, Mutex};
 use fresco_protocol::WmRole;
 use fresco_scene_server::window::{Compositor, DisplayEvent};
 use fresco_split::chan::{Chan, Recv, Shm};
+use fresco_split::output_lease::{
+    OutputImportSpec, OutputImportTable, PinnedOutputRef, ReleasedOutput,
+};
 use fresco_split::slot::{self, DEFAULT_SLOT_BYTES};
 use fresco_split::{Input, Msg, Role, MAX_WINDOWS, MAX_WINDOW_DIM};
 
@@ -99,6 +102,28 @@ impl Renderer {
     }
 }
 
+/// Imported BO fd owned by the compositor until retirement. Dropping closes the fd.
+struct ImportedBoFd(OwnedFd);
+
+/// Pinned Output-lease lifetime token for a retained renderer output.
+/// Dropped strictly after the compositor BO handle unbinds/closes.
+struct OutputLeaseToken {
+    window: u32,
+    output_id: u32,
+    generation: u64,
+}
+
+impl Drop for OutputLeaseToken {
+    fn drop(&mut self) {
+        log::debug!(
+            "frescod: retired retained output lease window={} output={} gen={}",
+            self.window,
+            self.output_id,
+            self.generation
+        );
+    }
+}
+
 pub struct Broker {
     comp: Arc<Mutex<Compositor>>,
     redraw: Redraw,
@@ -118,6 +143,8 @@ pub struct Broker {
     spare: Mutex<HashMap<u32, Arc<crate::pack::Pixels>>>,
     drawings: std::sync::atomic::AtomicU64,
     renderers: Mutex<HashMap<u8, Arc<Renderer>>>,
+    /// Retained renderer output BOs + Output leases pinned until compositor retirement.
+    output_imports: Mutex<OutputImportTable<ImportedBoFd, OutputLeaseToken>>,
     subs: Mutex<Option<EventSubs>>,
     next_handle: std::sync::atomic::AtomicU32,
     /// The link to fenestrad (split_fenestra.rs).
@@ -199,6 +226,7 @@ impl Broker {
             spare: Mutex::new(HashMap::new()),
             drawings: std::sync::atomic::AtomicU64::new(1),
             renderers: Mutex::new(HashMap::new()),
+            output_imports: Mutex::new(OutputImportTable::with_deferred_unbind()),
             subs: Mutex::new(None),
             next_handle: std::sync::atomic::AtomicU32::new(1),
             fen: Mutex::new(fenestra::Link::default()),
@@ -352,6 +380,85 @@ impl Broker {
     /// The frame to compose for window `id`, if a renderer draws it.
     pub fn frame(&self, id: u32) -> Option<Arc<fresco_compute::Frame>> {
         self.frames.lock().unwrap().get(&id).cloned()
+    }
+
+    /// Pin every active retained output for `windows` during compositor frame
+    /// `frame_seq` so its imported BO and Output lease cannot be freed early.
+    pub fn begin_output_compose(&self, windows: &[u32], frame_seq: u64) -> Vec<PinnedOutputRef> {
+        self.output_imports
+            .lock()
+            .unwrap()
+            .begin_compose(windows, frame_seq)
+    }
+
+    /// Duplicate the imported BO fd for any live (active or retiring-while-pinned)
+    /// `(window, output_id)` so the GPU backend can bind it into the compositor VM
+    /// (`Vm::import`) even if the renderer superseded the front after `begin_output_compose`.
+    pub fn clone_output_fd(&self, window: u32, output_id: u32) -> Option<OwnedFd> {
+        let imports = self.output_imports.lock().unwrap();
+        let (_, bo) = imports.get_live(window, output_id)?;
+        bo.0.try_clone().ok()
+    }
+
+    /// Drain any unpinned retained-output releases (from superseding imports,
+    /// `OutputRetire`, `WindowDestroy`, or client disconnect), invoking
+    /// `before_lease_drop` (compositor GPU `VM_UNBIND`) strictly before dropping
+    /// their `OutputLeaseToken`s and notifying still-connected renderers with
+    /// `Msg::OutputReleased`.
+    pub fn drain_pending_output_releases_with(
+        &self,
+        before_lease_drop: impl FnMut(&[ReleasedOutput]),
+    ) -> Vec<ReleasedOutput> {
+        let released = self
+            .output_imports
+            .lock()
+            .unwrap()
+            .drain_pending_releases_with(before_lease_drop);
+        self.notify_released_outputs(&released);
+        released
+    }
+
+    /// Release all compose pins for `frame_seq` and flush pending unbinds.
+    /// Invokes `before_lease_drop` after dropping broker-held BO fds and before
+    /// dropping the Output lease tokens (so the GPU backend can unbind its VM
+    /// BO mappings first), then notifies still-connected renderers with
+    /// `Msg::OutputReleased`.
+    pub fn end_output_compose_with(
+        &self,
+        frame_seq: u64,
+        before_lease_drop: impl FnMut(&[ReleasedOutput]),
+    ) -> Vec<ReleasedOutput> {
+        let released = self
+            .output_imports
+            .lock()
+            .unwrap()
+            .end_compose_with(frame_seq, before_lease_drop);
+        self.notify_released_outputs(&released);
+        released
+    }
+
+    fn notify_released_outputs(&self, released: &[ReleasedOutput]) {
+        if released.is_empty() {
+            return;
+        }
+        let renderers = self.renderers.lock().unwrap();
+        let targets: Vec<(Arc<Renderer>, ReleasedOutput)> = released
+            .iter()
+            .filter_map(|&rel| renderers.get(&rel.client_id).cloned().map(|r| (r, rel)))
+            .collect();
+        drop(renderers);
+        for (r, rel) in targets {
+            if let Some(local) = r.local_of(rel.window) {
+                let _ = r.tell(
+                    &Msg::OutputReleased {
+                        window: local,
+                        output_id: rel.output_id,
+                        generation: rel.generation,
+                    },
+                    &[],
+                );
+            }
+        }
     }
 
     /// The last pixels a renderer drew for window `id` (pixel mode).
@@ -593,9 +700,14 @@ impl Broker {
         let mut creates = Bucket::new(CREATES_PER_S, CREATE_BURST);
         loop {
             records.take();
-            let m = match r.chan.recv() {
-                Ok(Recv::Msg(m, fds)) if m.from_renderer() && fds.is_empty() => m,
-                Ok(Recv::Msg(m, _)) => return format!("refused {m:?} (not a renderer's record, or fds attached)"),
+            let (m, bo_fd) = match r.chan.recv() {
+                Ok(Recv::Msg(m, mut fds)) if matches!(m, Msg::OutputImport { .. }) && fds.len() == 1 => {
+                    (m, fds.pop())
+                }
+                Ok(Recv::Msg(m, fds)) if m.from_renderer() && !matches!(m, Msg::OutputImport { .. }) && fds.is_empty() => {
+                    (m, None)
+                }
+                Ok(Recv::Msg(m, _)) => return format!("refused {m:?} (not a renderer's record, or wrong fd count)"),
                 Ok(Recv::Refused(e)) => return format!("refused a record: {}", e.0),
                 Ok(Recv::Eof) => return "closed".into(),
                 Err(e) => return e.to_string(),
@@ -603,13 +715,13 @@ impl Broker {
             if matches!(m, Msg::WindowCreate { .. }) {
                 creates.take();
             }
-            if let Err(e) = self.record(r, uid, m) {
+            if let Err(e) = self.record(r, uid, m, bo_fd) {
                 return e;
             }
         }
     }
 
-    fn record(&self, r: &Renderer, uid: u32, m: Msg) -> Result<(), String> {
+    fn record(&self, r: &Renderer, uid: u32, m: Msg, bo_fd: Option<OwnedFd>) -> Result<(), String> {
         let local = m.window();
         match m {
             Msg::WindowCreate { width, height, role, pos, title, embed_pending, .. } => {
@@ -890,6 +1002,79 @@ impl Broker {
                 self.redraw.wake();
             }
             Msg::StreamChanged { .. } | Msg::StreamData { .. } | Msg::StreamEnd { .. } => self.stream_record(r, m)?,
+            Msg::OutputImport { output_id, generation, width, height, bytes, fence, .. } => {
+                let (global, told) = {
+                    let wins = r.wins.lock().unwrap();
+                    let w = wins.get(&local).ok_or_else(|| format!("output import for unknown window {local}"))?;
+                    (w.global, w.told)
+                };
+                if (width, height) != told {
+                    return Err(format!("output import size {width}x{height} differs from window size {}x{}", told.0, told.1));
+                }
+                let fd = bo_fd.ok_or("output import missing BO fd")?;
+                let global_u32 = u32::from(global);
+                let spec = OutputImportSpec {
+                    client_id: r.client_id,
+                    window: global_u32,
+                    output_id,
+                    generation,
+                    width,
+                    height,
+                    bytes,
+                    fence,
+                };
+                let released = self
+                    .output_imports
+                    .lock()
+                    .unwrap()
+                    .import(
+                        spec,
+                        ImportedBoFd(fd),
+                        OutputLeaseToken {
+                            window: global_u32,
+                            output_id,
+                            generation,
+                        },
+                    )
+                    .map_err(|e| format!("output import refused: {e}"))?;
+                if let Some(rel) = released {
+                    r.tell(
+                        &Msg::OutputReleased {
+                            window: local,
+                            output_id: rel.output_id,
+                            generation: rel.generation,
+                        },
+                        &[],
+                    )?;
+                }
+                self.redraw.wake();
+            }
+            Msg::OutputRetire { output_id, generation, .. } => {
+                let global = r
+                    .wins
+                    .lock()
+                    .unwrap()
+                    .get(&local)
+                    .map(|w| w.global)
+                    .ok_or_else(|| format!("output retire for unknown window {local}"))?;
+                let released = self
+                    .output_imports
+                    .lock()
+                    .unwrap()
+                    .request_retire(r.client_id, u32::from(global), output_id, generation)
+                    .map_err(|e| format!("output retire refused: {e}"))?;
+                if let Some(rel) = released {
+                    r.tell(
+                        &Msg::OutputReleased {
+                            window: local,
+                            output_id: rel.output_id,
+                            generation: rel.generation,
+                        },
+                        &[],
+                    )?;
+                }
+                self.redraw.wake();
+            }
             _ => unreachable!("serve() admits only a renderer's records"),
         }
         Ok(())
@@ -927,6 +1112,23 @@ impl Broker {
     }
 
     fn drop_window(&self, r: &Renderer, global: u16) {
+        let released = self
+            .output_imports
+            .lock()
+            .unwrap()
+            .retire_window(r.client_id, u32::from(global));
+        for rel in released {
+            if let Some(local) = r.local_of(rel.window) {
+                let _ = r.tell(
+                    &Msg::OutputReleased {
+                        window: local,
+                        output_id: rel.output_id,
+                        generation: rel.generation,
+                    },
+                    &[],
+                );
+            }
+        }
         self.spare.lock().unwrap().remove(&(global as u32));
         self.comp.lock().unwrap().destroy_with_focus_shift(global, r.client_id as u32);
         self.commits.lock().unwrap().remove(&u32::from(global));
@@ -962,6 +1164,8 @@ impl Broker {
         for w in wins {
             self.drop_window(r, w.global);
         }
+        let _ = self.output_imports.lock().unwrap().disconnect_client(r.client_id);
+        self.redraw.wake();
         self.renderers.lock().unwrap().remove(&r.client_id);
         socket_server::free_client_id(r.client_id);
     }
@@ -1224,4 +1428,182 @@ fn wm_role(r: Role) -> WmRole {
         Role::Popup => WmRole::Document,
     }
 }
+
+#[cfg(test)]
+mod output_import_tests {
+    use super::*;
+
+    fn recv_one(c: &Chan) -> Msg {
+        let mut p = libc::pollfd {
+            fd: c.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `p` is one valid pollfd borrowing `c` for the duration of `poll`.
+        assert_eq!(unsafe { libc::poll(&mut p, 1, 1000) }, 1);
+        match c.recv().unwrap() {
+            Recv::Msg(m, _) => m,
+            _ => panic!("expected split record"),
+        }
+    }
+
+    #[test]
+    fn broker_pins_imported_output_across_compose_and_releases_on_retirement_and_reap() {
+        let fe = fresco_render_core::record::frontend();
+        let b = Broker::from_env(
+            fe.compositor_arc().clone(),
+            crate::redraw::RedrawSignal::new(),
+            (160, 100, 60000),
+            true,
+            false,
+        )
+        .unwrap();
+        let (ours, peer) = Chan::pair().unwrap();
+        let (proc_sock, _hold) = UnixStream::pair().unwrap();
+        let r = Arc::new(Renderer {
+            client_id: crate::socket_server::alloc_client_id().unwrap(),
+            handle: 101,
+            opener: None,
+            origins: Default::default(),
+            chan: ours,
+            drag_formats: Default::default(),
+            gone: AtomicBool::new(false),
+            wins: Default::default(),
+            videos: Default::default(),
+            stream: Default::default(),
+            proc_: Mutex::new(Proc::Jail {
+                name: "retained-output-fixture".into(),
+                sock: proc_sock,
+                exited: Arc::new(AtomicBool::new(true)),
+            }),
+        });
+        b.renderers.lock().unwrap().insert(r.client_id, r.clone());
+        let global = b.comp.lock().unwrap().create(u32::from(r.client_id), (16, 16));
+        r.wins.lock().unwrap().insert(
+            1,
+            Win {
+                global,
+                slots: [Shm::create(4096).unwrap(), Shm::create(4096).unwrap()],
+                told: (16, 16),
+            },
+        );
+        let global_u32 = u32::from(global);
+
+        // Import output 1 with a real fd, then pin it in compose frame 1.
+        let fd1: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+        b.record(
+            &r,
+            1000,
+            Msg::OutputImport {
+                window: 1,
+                output_id: 1,
+                generation: 1,
+                width: 16,
+                height: 16,
+                bytes: 16 * 16 * 4,
+                fence: 1,
+            },
+            Some(fd1),
+        )
+        .unwrap();
+        let pinned = b.begin_output_compose(&[global_u32], 1);
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned[0].output_id, 1);
+
+        // Supersede with output 2 while frame 1 is still composing: output 1 stays pinned,
+        // AND clone_output_fd(global_u32, 1) still succeeds despite active_front moving to 2!
+        let fd2: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+        b.record(
+            &r,
+            1000,
+            Msg::OutputImport {
+                window: 1,
+                output_id: 2,
+                generation: 1,
+                width: 16,
+                height: 16,
+                bytes: 16 * 16 * 4,
+                fence: 2,
+            },
+            Some(fd2),
+        )
+        .unwrap();
+        assert!(b.output_imports.lock().unwrap().is_live(global_u32, 1));
+        assert!(
+            b.clone_output_fd(global_u32, 1).is_some(),
+            "pinned output 1 must remain cloneable even after output 2 supersedes active_front"
+        );
+
+        // Finish compose frame 1: gpu unbind hook runs and renderer gets OutputReleased(1).
+        let mut unbound = Vec::new();
+        let rel = b.end_output_compose_with(1, |rels| {
+            unbound.extend(rels.iter().map(|x| x.output_id));
+        });
+        assert_eq!(unbound, vec![1]);
+        assert_eq!(rel.len(), 1);
+        assert_eq!(
+            recv_one(&peer),
+            Msg::OutputReleased {
+                window: 1,
+                output_id: 1,
+                generation: 1,
+            }
+        );
+        assert!(!b.output_imports.lock().unwrap().is_live(global_u32, 1));
+        assert!(b.output_imports.lock().unwrap().is_live(global_u32, 2));
+
+        // Unpinned supersede (output 3 replaces unpinned output 2): output 2 queues in
+        // pending_unbind so GPU VM unbind runs BEFORE OutputLeaseToken drop & OutputReleased!
+        let fd3: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+        b.record(
+            &r,
+            1000,
+            Msg::OutputImport {
+                window: 1,
+                output_id: 3,
+                generation: 1,
+                width: 16,
+                height: 16,
+                bytes: 16 * 16 * 4,
+                fence: 3,
+            },
+            Some(fd3),
+        )
+        .unwrap();
+        assert_eq!(b.output_imports.lock().unwrap().pending_unbind_count(), 1);
+        let mut unbound_unpinned = Vec::new();
+        let drained = b.drain_pending_output_releases_with(|rels| {
+            unbound_unpinned.extend(rels.iter().map(|x| x.output_id));
+        });
+        assert_eq!(unbound_unpinned, vec![2]);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(
+            recv_one(&peer),
+            Msg::OutputReleased {
+                window: 1,
+                output_id: 2,
+                generation: 1,
+            }
+        );
+
+        // Pin output 3 in compose frame 2, then reap renderer (disconnect mid-compose).
+        let _ = b.begin_output_compose(&[global_u32], 2);
+        let subs: EventSubs = Arc::new(Mutex::new(Vec::new()));
+        b.reap(&r, &subs);
+        assert!(
+            b.output_imports.lock().unwrap().is_live(global_u32, 3),
+            "in-flight output 3 must remain pinned across disconnect until compose ends"
+        );
+        let mut unbound3 = Vec::new();
+        let rel3 = b.end_output_compose_with(2, |rels| {
+            unbound3.extend(rels.iter().map(|x| x.output_id));
+        });
+        assert_eq!(unbound3, vec![3]);
+        assert_eq!(rel3.len(), 1);
+        assert_eq!(rel3[0].output_id, 3);
+        assert_eq!(b.output_imports.lock().unwrap().live_count(), 0);
+        assert_eq!(b.output_imports.lock().unwrap().pending_unbind_count(), 0);
+    }
+}
+
 

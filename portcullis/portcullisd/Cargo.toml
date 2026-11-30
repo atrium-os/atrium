@@ -56,6 +56,7 @@ portcullis-mounts   = { path = "../portcullis-mounts" }
 portcullis-peer     = { path = "../portcullis-peer" }
 portcullis-ipc      = { path = "../portcullis-ipc" }
 portcullis-protocol = { path = "../portcullis-protocol" }
+opifex              = { path = "../opifex" }
 jaild               = { path = "../jaild" }
 # The sysfil class table (app_sysfil in launch.rs), not only the tests.
 jaild-policy        = { path = "../jaild-policy" }
@@ -84,4 +85,6 @@ log                 = "0.4"
 env_logger          = "0.11"
 
 [dev-dependencies]
+base64   = "0.22"
+sha2     = "0.10"
 tempfile = "3"

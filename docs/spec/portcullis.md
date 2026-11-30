@@ -1668,6 +1668,14 @@ receive `ReadyForFds`. For an unruled launch by a registered app, the person’s
 policy supplies the capability grant and the app’s own kernel peer account
 supplies the execution UID.
 
+### 6.5.2h Renderer extension generation leases and active-worker authority (2026-11-30)
+
+When an installed bundle declares `[bundle.renderer]`, `portcullisd` (`renderer_leases::RendererLeaseRegistry`) resolves its verified Opifex revision (`opifex::revision::at` + `opifex::renderer::open_release`) and acquires a durable `LeaseKind::Generation` hard link (`opifex::renderer::ArtifactLease`) before completing `ExecInstance` fd handoff or creating an app jail in `launch_inner`. Missing revision markers, missing/corrupt/expired vendor authority snapshots, or withdrawn grants/packages fail closed and refuse launch before any jail or descriptor handoff occurs.
+
+- **Active-worker re-evaluation**: running generations are tracked in a bounded registry (`MAX_TRACKED_GENERATIONS = 4096`) with their immutable `GenerationReceipt`. `end_jail_on_hangup` periodically re-evaluates the active generation via `opifex::renderer::evaluate_active_worker`, and `Request::Revoke` / `Request::Reload` trigger immediate sweeps across the affected app or all active generations.
+- **`FinishCurrent` vs `Terminate`**: under `finish-current`, a withdrawn generation transitions to `Draining` and is allowed to finish while new launches are refused immediately. Under `terminate-running` — or whenever the vendor authority snapshot is missing, corrupt, expired, or has a mismatched vendor identity — evaluation fails closed to `Terminate` and `portcullisd` SIGKILLs and removes the jail.
+- **Teardown and independent `Output` leases**: dropping or explicitly retiring the RAII `GenerationLeaseGuard` on exit, error, hang-up, or revocation removes the `gen-*` lease link in `renderer-store/leases/`. Any `LeaseKind::Output` lease derived via `derive_output_lease` (`MAX_OUTPUT_LEASES_PER_GEN = 64`) lives independently in `OutputLeaseHandle` / `retained_outputs` until compositor retirement so Opifex GC never reclaims an immutable artifact still referenced by an imported compositor BO.
+
 ### 6.5.2d One copy of the mount mechanics
 
 Three lanes had three copies of "unmount everything under this root", at **three different

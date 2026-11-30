@@ -368,7 +368,9 @@ fn main() -> std::io::Result<()> {
     const HEARTBEAT_COST_FACTOR: u32 = 8;
     let mut heartbeat = IDLE_HEARTBEAT;
     let mut slow_render_warned = false;
-    let mut last_gen: u64 = 0;              /* 0 != initial 1 -> render frame 0 */
+    let mut last_gen: u64 = 0;
+    let mut next_compose_seq: u64 = 1;
+    let mut active_compose_seq: Option<u64> = None;              /* 0 != initial 1 -> render frame 0 */
     /* Viewed from elsewhere: the viewer's output while viewed (from the
      * link), the one the desktop has now, and whether a monitor change
      * just put the monitors' layout back under it. */
@@ -723,6 +725,11 @@ fn main() -> std::io::Result<()> {
         /* Hidden sprite content (the next slide) rasters a part a drawing. */
         let warming = renderer.sprites_warming();
         let warm_due = warming && last_render.elapsed() >= sprites::WARM_POLL;
+        if let Some(b) = split.as_deref() {
+            b.drain_pending_output_releases_with(|released| {
+                renderer.release_retained_outputs(released);
+            });
+        }
         if cur == last_gen && !heartbeat_due && !reset_due && !video_due && !strip_end_due && !raster_due && !warm_due {
             /* Heads that missed the newest frame get it once they land. */
             let mut stale = false;
@@ -801,6 +808,11 @@ fn main() -> std::io::Result<()> {
         }
         for h in &mut heads { h.observe_guard_flip(&comp); }
         video::VIDEOS.landed(video::monotonic_ns(), &comp);
+        if let (Some(prev_seq), Some(b)) = (active_compose_seq.take(), split.as_deref()) {
+            b.end_output_compose_with(prev_seq, |released| {
+                renderer.release_retained_outputs(released);
+            });
+        }
 
         /* Snapshot the generation AFTER the wait so damage during it is
          * folded into this present rather than triggering an extra one. */
@@ -837,8 +849,12 @@ fn main() -> std::io::Result<()> {
         }
         let compose = last_direct.is_none() || heads.iter().any(|h| h.present && !spanned(h));
         let mut guards_in_frame = Vec::new();
+        let mut this_compose_seq = None;
         if compose {
-            guards_in_frame = render_one_frame(&mut renderer, &frontend, &comp, split.as_deref(), dw, dh)
+            let seq = next_compose_seq;
+            next_compose_seq = next_compose_seq.wrapping_add(1).max(1);
+            this_compose_seq = Some(seq);
+            guards_in_frame = render_one_frame(&mut renderer, &frontend, &comp, split.as_deref(), dw, dh, Some(seq))
                 .map_err(io_other)?;
             if animating() {
                 redraw.wake(); // the next frame, once this one's flip lands
@@ -894,11 +910,24 @@ fn main() -> std::io::Result<()> {
             }
         }
 
+        let mut flipped_any = false;
         for (h, before) in heads.iter_mut().zip(previous) {
+            if h.present && h.frame != before {
+                flipped_any = true;
+            }
             if h.present && h.frame != before && !(spanned(h) && last_direct.is_some()) && !viewed::active() {
                 h.guard_frames = guards_in_frame.iter().filter(|g| g.on(h.vp)
                     && renderer.drew_guard(u32::from(g.id), g.pixel_gen)).cloned()
                     .map(|g| (h.frame, g)).collect();
+            }
+        }
+        if let Some(seq) = this_compose_seq {
+            if flipped_any {
+                active_compose_seq = Some(seq);
+            } else if let Some(b) = split.as_deref() {
+                b.end_output_compose_with(seq, |released| {
+                    renderer.release_retained_outputs(released);
+                });
             }
         }
 
@@ -1660,6 +1689,11 @@ fn run_headless(png: &str) -> std::io::Result<()> {
         // in that gap must not put the video compositor to sleep for 200 ms.
         let video_active = last_video.is_some_and(|t| t.elapsed() < HEADLESS_MIN_INTERVAL);
         let capture_wait = HEADLESS_MIN_INTERVAL.saturating_sub(last_capture.elapsed());
+        if let Some(b) = split.as_deref() {
+            b.drain_pending_output_releases_with(|released| {
+                renderer.release_retained_outputs(released);
+            });
+        }
         if cur == last_gen && !heartbeat_due && !video_at.is_some_and(|t| t <= now_ns)
             && !(capture_pending && capture_wait.is_zero()) {
             let mut until_beat = heartbeat.saturating_sub(last_render.elapsed());
@@ -1682,10 +1716,16 @@ fn run_headless(png: &str) -> std::io::Result<()> {
         last_gen = redraw2.current();
         let t_render = Instant::now();
         trace("frame-begin", format!("gen={last_gen} slept_ms={}", floor.saturating_sub(since).as_millis()));
-        let guards = render_one_frame(&mut renderer, &frontend, &comp, split.as_deref(), W, H).map_err(io_other)?;
+        let headless_compose_seq = frame_no + 1;
+        let guards = render_one_frame(&mut renderer, &frontend, &comp, split.as_deref(), W, H, Some(headless_compose_seq)).map_err(io_other)?;
         trace("composited", format!("frame={}", frame_no + 1));
         /* No flip here: on screen once captured. */
         video::VIDEOS.landed(video::monotonic_ns(), &comp);
+        if let Some(b) = split.as_deref() {
+            b.end_output_compose_with(headless_compose_seq, |released| {
+                renderer.release_retained_outputs(released);
+            });
+        }
         frame_no += 1;
         let now_animating = animating();
         if now_animating {
@@ -1798,6 +1838,7 @@ fn render_one_frame(
     comp:     &Arc<Mutex<Compositor>>,
     split:    Option<&split::Broker>,
     screen_w: u32, screen_h: u32,
+    compose_seq: Option<u64>,
 ) -> Result<Vec<GuardFrame>, Box<dyn std::error::Error>> {
     /* Toasts above every window, inside their band (tabula.md §5),
      * whatever the WM or the client asked; before sync, which passes
@@ -2100,6 +2141,11 @@ fn render_one_frame(
             let title = u16::try_from(w.id).ok().and_then(|id| c.windows.get(&id)).map(|w| w.title.clone()).unwrap_or_default();
             (w.id, key, title)
         }));
+    }
+    if let (Some(b), Some(seq)) = (split, compose_seq) {
+        let win_ids: Vec<u32> = windows.iter().map(|w| w.id).collect();
+        let pinned = b.begin_output_compose(&win_ids, seq);
+        renderer.sync_retained_outputs(&pinned, |w, oid| b.clone_output_fd(w, oid));
     }
     renderer.render(ScreenInput { windows, uploads, clears })?;
     /* Fills packed here that did not draw: their owners hear which. */

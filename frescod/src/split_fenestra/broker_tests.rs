@@ -88,7 +88,7 @@ fn destroy_reuse_reconnect_failed_send_and_reap_complete_original_wants() {
         };
         assert_eq!((window, got, now), (global, ticket, expected));
     };
-    let record = |msg| b.record(&r, 1000, msg).unwrap();
+    let record = |msg| b.record(&r, 1000, msg, None).unwrap();
     let parent = open(7);
     let child = open(9);
     b.set_remote(true);

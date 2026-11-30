@@ -1110,6 +1110,9 @@ fn from_broker(
                     return log::warn!("fresco-renderer: {e}");
                 }
             }
+            Msg::OutputReleased { output_id, generation, .. } => {
+                log::debug!("fresco-renderer: compositor released output {output_id} (gen {generation})");
+            }
             _ => unreachable!("from_renderer() covers the rest"),
         }
         redraw.wake();

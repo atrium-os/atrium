@@ -22,6 +22,7 @@
 pub mod chan;
 pub mod chrome;
 pub mod gpu;
+pub mod output_lease;
 pub mod production;
 pub mod slot;
 
@@ -263,6 +264,16 @@ pub enum Msg {
     StreamWant { window: u32, ticket: u32, base: Option<(u64, u64)> },
     /// Broker: stream slot `slot` is free again.
     StreamDone { slot: u32 },
+    /// Renderer → broker (with 1 BO fd via `SCM_RIGHTS`): import a completed
+    /// retained-renderer output BO for `window` at `(output_id, generation)`.
+    OutputImport { window: u32, output_id: u32, generation: u64, width: u32, height: u32, bytes: u32, fence: u64 },
+    /// Renderer → broker: request retiring a previously imported output BO.
+    /// If the compositor is still reading the BO, release waits until the
+    /// compose frame completes, then answers [`Msg::OutputReleased`].
+    OutputRetire { window: u32, output_id: u32, generation: u64 },
+    /// Broker → renderer: the compositor has unbound/dropped the imported BO
+    /// and released its pinned output lease; backing may now be reclaimed.
+    OutputReleased { window: u32, output_id: u32, generation: u64 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -347,6 +358,9 @@ mod kind {
     pub const REMOTE: u32 = 0x160;
     pub const STREAM_WANT: u32 = 0x161;
     pub const STREAM_DONE: u32 = 0x162;
+    pub const OUTPUT_IMPORT: u32 = 24;
+    pub const OUTPUT_RETIRE: u32 = 25;
+    pub const OUTPUT_RELEASED: u32 = 0x163;
 }
 
 /// Layout: word 0 kind, word 1 window, words 2..8 arguments, bytes 32..96
@@ -457,6 +471,9 @@ impl Msg {
             | Msg::StreamData { window, .. }
             | Msg::StreamEnd { window, .. }
             | Msg::StreamWant { window, .. }
+            | Msg::OutputImport { window, .. }
+            | Msg::OutputRetire { window, .. }
+            | Msg::OutputReleased { window, .. }
             | Msg::WindowFullScreen { window, .. } => window,
             Msg::Client { .. } | Msg::Appearance { .. } | Msg::Output { .. } | Msg::Remote { .. } | Msg::StreamDone { .. } => 0,
         }
@@ -849,6 +866,32 @@ impl Msg {
                 r.put(12, *internal as u32);
                 r
             }
+            Msg::OutputImport { window, output_id, generation, width, height, bytes, fence } => {
+                let mut r = Rec::new(OUTPUT_IMPORT, *window);
+                r.put(2, *output_id);
+                r.put(3, *width);
+                r.put(4, *height);
+                r.put(5, *bytes);
+                r.put(6, *generation as u32);
+                r.put(7, (*generation >> 32) as u32);
+                r.put(8, *fence as u32);
+                r.put(9, (*fence >> 32) as u32);
+                r
+            }
+            Msg::OutputRetire { window, output_id, generation } => {
+                let mut r = Rec::new(OUTPUT_RETIRE, *window);
+                r.put(2, *output_id);
+                r.put(3, *generation as u32);
+                r.put(4, (*generation >> 32) as u32);
+                r
+            }
+            Msg::OutputReleased { window, output_id, generation } => {
+                let mut r = Rec::new(OUTPUT_RELEASED, *window);
+                r.put(2, *output_id);
+                r.put(3, *generation as u32);
+                r.put(4, (*generation >> 32) as u32);
+                r
+            }
         };
         r.0
     }
@@ -913,6 +956,8 @@ impl Msg {
             STREAM_END | STREAM_WANT => (6, false),
             REMOTE => (2, false),
             STREAM_DONE => (1, false),
+            OUTPUT_IMPORT => (6, false),
+            OUTPUT_RETIRE | OUTPUT_RELEASED => (3, false),
             _ => return Err(Refused("unknown kind")),
         };
         if (2 + args..8).any(|i| r.get(i) != 0) {
@@ -938,6 +983,8 @@ impl Msg {
                 64
             } else if k == OUTPUT {
                 52
+            } else if k == OUTPUT_IMPORT {
+                40
             } else if matches!(k, KEY | BUTTON | DRAG_BEGIN | DROP | EMBED_TOKEN | POPUP_PLACE | POPUP_CLAIM | POPUP_HOSTED) {
                 48
             } else {
@@ -1197,6 +1244,46 @@ impl Msg {
                 }
                 Msg::Pad { window, kind: k, device: r.get(2), usage: r.get(3), value }
             }
+            OUTPUT_IMPORT => {
+                let output_id = r.get(2);
+                if output_id == 0 {
+                    return Err(Refused("output id zero"));
+                }
+                let width = dim(r.get(3))?;
+                let height = dim(r.get(4))?;
+                let bytes = r.get(5);
+                let min_bytes = u64::from(width)
+                    .checked_mul(u64::from(height))
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or(Refused("output size overflow"))?;
+                if bytes == 0
+                    || bytes > output_lease::MAX_OUTPUT_BO_BYTES
+                    || u64::from(bytes) < min_bytes
+                {
+                    return Err(Refused("output buffer size"));
+                }
+                let generation = u64::from(r.get(6)) | u64::from(r.get(7)) << 32;
+                if generation == 0 {
+                    return Err(Refused("generation zero"));
+                }
+                let fence = u64::from(r.get(8)) | u64::from(r.get(9)) << 32;
+                Msg::OutputImport { window, output_id, generation, width, height, bytes, fence }
+            }
+            OUTPUT_RETIRE | OUTPUT_RELEASED => {
+                let output_id = r.get(2);
+                if output_id == 0 {
+                    return Err(Refused("output id zero"));
+                }
+                let generation = u64::from(r.get(3)) | u64::from(r.get(4)) << 32;
+                if generation == 0 {
+                    return Err(Refused("generation zero"));
+                }
+                if k == OUTPUT_RETIRE {
+                    Msg::OutputRetire { window, output_id, generation }
+                } else {
+                    Msg::OutputReleased { window, output_id, generation }
+                }
+            }
             _ => unreachable!(),
         })
     }
@@ -1229,6 +1316,8 @@ impl Msg {
                 | Msg::StreamChanged { .. }
                 | Msg::StreamData { .. }
                 | Msg::StreamEnd { .. }
+                | Msg::OutputImport { .. }
+                | Msg::OutputRetire { .. }
         )
     }
 }

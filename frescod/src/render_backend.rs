@@ -374,6 +374,29 @@ impl<'a> Backend<'a> {
         }
     }
 
+    /// Ensure every retained output pinned for the current frame is imported
+    /// into the compositor GPU VM (reserving its `VM_UNBIND` descriptor).
+    pub fn sync_retained_outputs(
+        &mut self,
+        pinned: &[fresco_split::output_lease::PinnedOutputRef],
+        fetch_fd: impl FnMut(u32, u32) -> Option<std::os::fd::OwnedFd>,
+    ) {
+        if let Backend::Gpu(g) = self {
+            g.sync_retained_outputs(pinned, fetch_fd);
+        }
+    }
+
+    /// Unbind and drop compositor GPU VM BO mappings for retired retained
+    /// outputs strictly before their independent Opifex `Output` leases retire.
+    pub fn release_retained_outputs(
+        &mut self,
+        released: &[fresco_split::output_lease::ReleasedOutput],
+    ) {
+        if let Backend::Gpu(g) = self {
+            g.release_retained_outputs(released);
+        }
+    }
+
     /// Where the last render changed the screen: `Some([x0, y0, x1, y1))`
     /// (empty when nothing did), `None` when it may have changed anywhere.
     pub fn damage(&self) -> Option<[u32; 4]> {
@@ -869,6 +892,10 @@ pub struct GpuCompute<'a> {
     ring: Ring<'a>,
     /// Each window's VM and what it holds, by window id.
     wins: HashMap<u32, WinVm<'a>>,
+    /// Retained renderer outputs imported into frescod's compositor VM.
+    /// Dropping a `Bo` triggers `VM_UNBIND` (via its dup'd VM fd) and closes
+    /// the imported BO fd deterministically on compositor retirement.
+    imported_outputs: HashMap<fresco_split::output_lease::OutputKey, Bo<'a>>,
     /// Bumped each time a window's surface is redrawn.
     version: HashMap<u32, u64>,
     /// Per window, the recent versions and the surface rect each changed
@@ -1143,6 +1170,7 @@ impl<'a> GpuCompute<'a> {
             staging,
             ring,
             wins: HashMap::new(),
+            imported_outputs: HashMap::new(),
             version: HashMap::new(),
             changes: HashMap::new(),
             composed: HashMap::new(),
@@ -1163,6 +1191,61 @@ impl<'a> GpuCompute<'a> {
     /// Whether a window's raster is still running on the GPU.
     pub fn rasters_pending(&self) -> bool {
         self.wins.values().any(|v| v.inflight.is_some())
+    }
+
+    /// Import any newly pinned retained renderer output BOs into frescod's VM.
+    /// A failed `Vm::import` leaves the cloned `OwnedFd` with this caller so it
+    /// closes cleanly without leaking descriptors.
+    pub fn sync_retained_outputs(
+        &mut self,
+        pinned: &[fresco_split::output_lease::PinnedOutputRef],
+        mut fetch_fd: impl FnMut(u32, u32) -> Option<std::os::fd::OwnedFd>,
+    ) {
+        use std::os::fd::{AsRawFd, IntoRawFd};
+        for p in pinned {
+            let key = fresco_split::output_lease::OutputKey {
+                window: p.window,
+                output_id: p.output_id,
+                generation: p.generation,
+            };
+            if self.imported_outputs.contains_key(&key) {
+                continue;
+            }
+            let Some(fd) = fetch_fd(p.window, p.output_id) else {
+                continue;
+            };
+            match self.vm.import(fd.as_raw_fd(), u64::from(p.bytes)) {
+                Ok(bo) => {
+                    // `Vm::import` takes ownership of `bo_fd` on success.
+                    let _ = fd.into_raw_fd();
+                    self.imported_outputs.insert(key, bo);
+                }
+                Err(e) => {
+                    log::warn!(
+                        "gpu: retained output import window={} output={} gen={} refused: {e}",
+                        p.window,
+                        p.output_id,
+                        p.generation
+                    );
+                }
+            }
+        }
+    }
+
+    /// Deterministically drop imported compositor VM BO mappings for retired
+    /// outputs (`Bo::drop` runs `VM_UNBIND` + `close(bo_fd)`).
+    pub fn release_retained_outputs(
+        &mut self,
+        released: &[fresco_split::output_lease::ReleasedOutput],
+    ) {
+        for r in released {
+            let key = fresco_split::output_lease::OutputKey {
+                window: r.window,
+                output_id: r.output_id,
+                generation: r.generation,
+            };
+            self.imported_outputs.remove(&key);
+        }
     }
 
     /// Whether a window's raster finished since it was last looked at (a

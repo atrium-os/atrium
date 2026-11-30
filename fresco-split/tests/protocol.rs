@@ -81,7 +81,52 @@ fn samples() -> Vec<Msg> {
         Msg::Remote { on: true, bytes: 4 << 20 },
         Msg::Remote { on: false, bytes: 0 },
         Msg::StreamDone { slot: 1 },
+        Msg::OutputImport { window: 3, output_id: 7, generation: 0x1_0000_0002, width: 80, height: 60, bytes: 80 * 60 * 4, fence: 0xdead_beef_0000_0009 },
+        Msg::OutputRetire { window: 3, output_id: 7, generation: 0x1_0000_0002 },
+        Msg::OutputReleased { window: 3, output_id: 7, generation: 0x1_0000_0002 },
     ]
+}
+
+#[test]
+fn output_import_and_retire_records_are_bounded() {
+    let imp = Msg::OutputImport {
+        window: 3,
+        output_id: 7,
+        generation: 1,
+        width: 80,
+        height: 60,
+        bytes: 80 * 60 * 4,
+        fence: 5,
+    };
+    assert!(imp.from_renderer());
+    assert!(Msg::OutputRetire { window: 3, output_id: 7, generation: 1 }.from_renderer());
+    assert!(!Msg::OutputReleased { window: 3, output_id: 7, generation: 1 }.from_renderer());
+
+    // Zero output_id or generation refused.
+    assert!(Msg::decode(&Msg::OutputImport { window: 3, output_id: 0, generation: 1, width: 80, height: 60, bytes: 80 * 60 * 4, fence: 5 }.encode()).is_err());
+    assert!(Msg::decode(&Msg::OutputImport { window: 3, output_id: 7, generation: 0, width: 80, height: 60, bytes: 80 * 60 * 4, fence: 5 }.encode()).is_err());
+    assert!(Msg::decode(&Msg::OutputRetire { window: 3, output_id: 0, generation: 1 }.encode()).is_err());
+    assert!(Msg::decode(&Msg::OutputReleased { window: 3, output_id: 1, generation: 0 }.encode()).is_err());
+
+    // Buffer too small for RGBA dimensions or above MAX_OUTPUT_BO_BYTES refused.
+    assert!(Msg::decode(&Msg::OutputImport { window: 3, output_id: 7, generation: 1, width: 80, height: 60, bytes: 80 * 60 * 4 - 1, fence: 5 }.encode()).is_err());
+    assert!(Msg::decode(&Msg::OutputImport {
+        window: 3,
+        output_id: 7,
+        generation: 1,
+        width: 80,
+        height: 60,
+        bytes: fresco_split::output_lease::MAX_OUTPUT_BO_BYTES + 1,
+        fence: 5,
+    }.encode()).is_err());
+
+    // Non-zero trailing padding refused.
+    let mut dirty_imp = imp.encode();
+    dirty_imp[40] = 1;
+    assert!(Msg::decode(&dirty_imp).is_err());
+    let mut dirty_rel = Msg::OutputReleased { window: 3, output_id: 7, generation: 1 }.encode();
+    dirty_rel[32] = 1;
+    assert!(Msg::decode(&dirty_rel).is_err());
 }
 
 #[test]

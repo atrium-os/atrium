@@ -1498,6 +1498,35 @@ fn handle_exec_instance(
     } else {
         None
     };
+    /* ★ Renderer extension generation lease (opifex::renderer): acquired
+     * before fd handoff so a missing/corrupt/withdrawn authority fails closed
+     * without wasting descriptors, held across the worker jail's life, and
+     * retired on teardown. */
+    let renderer_lease = if manifest.bundle.as_ref().and_then(|b| b.renderer.as_ref()).is_some()
+        && !portcullis_trust::is_dev(&app_id)
+    {
+        let lease_jail = match portcullis_jail::jaild_instance_name(&app_id, instance.as_deref()) {
+            Some(name) => name,
+            None => return write_response(writer, &Response::LaunchFailed {
+                stage: "renderer-authority".into(),
+                message: format!("invalid jail instance name for renderer worker {app_id}"),
+            }),
+        };
+        match portcullisd::renderer_leases::RendererLeaseRegistry::global()
+            .admit_installed_if_declared(&app_id, &lease_jail, &manifest, &portcullis_trust::Trust::load())
+        {
+            Ok(guard) => guard,
+            Err(why) => {
+                eprintln!("portcullisd: REFUSED renderer worker {app_id}: {why}");
+                return write_response(writer, &Response::LaunchFailed {
+                    stage: "renderer-authority".into(),
+                    message: why,
+                });
+            }
+        }
+    } else {
+        None
+    };
     if engine { portcullis_oneshot::start_trace("portcullisd", "ready-for-fds", &app_id) }
     write_response(writer, &match as_uid {
         Some(uid) => Response::ReadyForFdsAs { uid },
@@ -1575,11 +1604,12 @@ fn handle_exec_instance(
      * is ending a worker that ignored end-of-file on its stdin, as frescod
      * does for a renderer), the jail is removed. Without this the caller had
      * no way to end a worker that runs as another uid (a worker rule). */
+    let renderer_gen_id = renderer_lease.as_ref().map(|g| g.generation_id());
     let watch = jail_name_for(&spec).and_then(|name| {
         // A system worker's jail also ends at its wall-clock bound.
         let life = portcullis_ipc::SYSTEM_WORKERS.iter().any(|(_, b)| *b == app_id)
             .then(|| std::time::Instant::now() + portcullisd::system_worker::LIFE);
-        reader.get_ref().try_clone().ok().map(|c| end_jail_on_hangup(c, name, life))
+        reader.get_ref().try_clone().ok().map(|c| end_jail_on_hangup(c, name, life, renderer_gen_id))
     });
     // A system worker runs only with its time bound watched.
     if watch.is_none() && portcullis_ipc::SYSTEM_WORKERS.iter().any(|(_, b)| *b == app_id) {
@@ -1606,6 +1636,14 @@ fn handle_exec_instance(
             Response::LaunchFailed { stage: "oneshot".into(), message: why }
         }
     };
+    // Retire the generation lease deterministically once the worker jail ends
+    // (any independently derived compositor Output leases stay pinned until
+    // compositor retirement).
+    if let Some(guard) = renderer_lease {
+        if let Err(e) = guard.retire() {
+            eprintln!("portcullisd: retire renderer generation lease for {}: {e}", spec.target);
+        }
+    }
     // The slot is held for the jail's whole life — `run_with_stdio` blocks
     // until the entry exits — and released here, or by the guard's Drop on
     // any early return or panic above.
@@ -1654,11 +1692,60 @@ struct Watch {
     write: Mutex<()>,
 }
 
-/// Watch `caller` until the watch is done; if it hangs up first, or `until`
-/// passes, remove the jail `name` (its processes are killed, and
-/// `run_with_stdio` returns). Meanwhile it answers the one request the
-/// caller may write there, `InstanceUsage`.
-fn end_jail_on_hangup(caller: UnixStream, name: String, until: Option<std::time::Instant>) -> Arc<Watch> {
+/// Force-terminate a worker or app jail: SIGKILL processes first so a worker
+/// ignoring SIGTERM (or SIGSTOP'd) cannot stall removal, then remove the jail.
+fn terminate_jail(name: &str) {
+    let _ = std::process::Command::new("pkill").args(["-9", "-j", name])
+        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    if let Err(e) = portcullisd::jaild_jail::remove(name) {
+        eprintln!("portcullisd: remove {name}: {e}");
+    }
+}
+
+/// Re-evaluate running renderer workers against current vendor authority and
+/// terminate any whose snapshot requires `Terminate` (failing closed on
+/// missing/corrupt/expired snapshots, while letting `FinishCurrent` workers finish).
+fn enforce_renderer_authority(actions: &[portcullisd::renderer_leases::WorkerAction]) {
+    for action in actions {
+        match action {
+            portcullisd::renderer_leases::WorkerAction::KeepRunning => {}
+            portcullisd::renderer_leases::WorkerAction::FinishCurrent {
+                generation_id,
+                jail_name,
+                app_id,
+                reason,
+            } => {
+                eprintln!(
+                    "portcullisd: renderer worker {app_id} (jail {jail_name}, gen {generation_id}) \
+                     draining under finish-current policy: {reason}"
+                );
+            }
+            portcullisd::renderer_leases::WorkerAction::Terminate {
+                generation_id,
+                jail_name,
+                app_id,
+                reason,
+            } => {
+                eprintln!(
+                    "portcullisd: terminating renderer worker {app_id} (jail {jail_name}, gen {generation_id}): {reason}"
+                );
+                terminate_jail(jail_name);
+            }
+        }
+    }
+}
+
+/// Watch `caller` until the watch is done; if it hangs up first, `until`
+/// passes, or `renderer_gen`'s authority snapshot transitions to `Terminate`,
+/// remove the jail `name` (its processes are killed, and `run_with_stdio`
+/// returns). Meanwhile it answers the one request the caller may write there,
+/// `InstanceUsage`.
+fn end_jail_on_hangup(
+    caller: UnixStream,
+    name: String,
+    until: Option<std::time::Instant>,
+    renderer_gen: Option<u64>,
+) -> Arc<Watch> {
     use std::sync::atomic::Ordering;
     let watch = Arc::new(Watch { done: std::sync::atomic::AtomicBool::new(false), write: Mutex::new(()) });
     let w = watch.clone();
@@ -1667,7 +1754,43 @@ fn end_jail_on_hangup(caller: UnixStream, name: String, until: Option<std::time:
         let mut answered: Option<std::time::Instant> = None;
         // A caller that stops reading its answers gets no more of them.
         let mut deaf = false;
+        let mut authority_ticks: u8 = 0;
+        let mut draining_logged = false;
         while !w.done.load(Ordering::Acquire) {
+            if let Some(gen_id) = renderer_gen {
+                authority_ticks = authority_ticks.wrapping_add(1);
+                if authority_ticks % 4 == 0 {
+                    match portcullisd::renderer_leases::RendererLeaseRegistry::global()
+                        .reevaluate_generation(gen_id)
+                    {
+                        portcullisd::renderer_leases::WorkerAction::KeepRunning => {}
+                        portcullisd::renderer_leases::WorkerAction::FinishCurrent {
+                            app_id,
+                            reason,
+                            ..
+                        } => {
+                            if !draining_logged {
+                                draining_logged = true;
+                                eprintln!(
+                                    "portcullisd: renderer worker {app_id} (jail {name}, gen {gen_id}) \
+                                     draining under finish-current policy: {reason}"
+                                );
+                            }
+                        }
+                        portcullisd::renderer_leases::WorkerAction::Terminate {
+                            app_id,
+                            reason,
+                            ..
+                        } => {
+                            eprintln!(
+                                "portcullisd: terminating renderer worker {app_id} (jail {name}, gen {gen_id}): {reason}"
+                            );
+                            terminate_jail(&name);
+                            return;
+                        }
+                    }
+                }
+            }
             let expired = until.is_some_and(|t| std::time::Instant::now() >= t);
             let mut p = libc::pollfd { fd: caller.as_raw_fd(), events: libc::POLLIN, revents: 0 };
             // SAFETY: `p` is one live pollfd on the stack for the call, and
@@ -1682,13 +1805,7 @@ fn end_jail_on_hangup(caller: UnixStream, name: String, until: Option<std::time:
             if got == 0 {
                 if expired { eprintln!("portcullisd: worker jail {name} reached its time limit; removing it") }
                 else { eprintln!("portcullisd: caller hung up; removing worker jail {name}") }
-                // SIGKILL first: removing the jail alone sends SIGTERM and
-                // waits for a worker that may be ignoring it (or stopped).
-                let _ = std::process::Command::new("pkill").args(["-9", "-j", &name])
-                    .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
-                if let Err(e) = portcullisd::jaild_jail::remove(&name) {
-                    eprintln!("portcullisd: remove {name}: {e}");
-                }
+                terminate_jail(&name);
                 return;
             }
             let Ok(got) = usize::try_from(got) else { continue };   // EAGAIN, EINTR
@@ -4809,7 +4926,12 @@ fn handle(req: Request, user: &str, shared: &Mutex<Tenants>) -> Response {
                 return Response::Error { message: format!("no grant for {app_id}") };
             }
             let path = tp.policy_path.clone();
-            match tp.policy.save(&path) {
+            let save_res = tp.policy.save(&path);
+            drop(s);
+            let actions = portcullisd::renderer_leases::RendererLeaseRegistry::global()
+                .reevaluate_app(&app_id);
+            enforce_renderer_authority(&actions);
+            match save_res {
                 Ok(()) => Response::Ok,
                 Err(e) => Response::Error { message: format!("save: {e}") },
             }
@@ -4819,6 +4941,10 @@ fn handle(req: Request, user: &str, shared: &Mutex<Tenants>) -> Response {
             /* Drop this tenant's cached entry; next request re-loads
              * from disk. Other tenants' caches are untouched. */
             s.cache.remove(user);
+            drop(s);
+            let actions = portcullisd::renderer_leases::RendererLeaseRegistry::global()
+                .reevaluate_all();
+            enforce_renderer_authority(&actions);
             Response::Ok
         }
         /* Both launch verbs are routed in serve(), which holds the fd-passing

@@ -657,6 +657,20 @@ fn launch_inner(
         sysfil,
     };
 
+    /* ★ Renderer extension generation lease: verified against Opifex revision
+     * & vendor authority fail-closed before mounting the jail, held for the
+     * app's lifetime, and retired on teardown. */
+    let renderer_lease = if manifest.bundle.as_ref().and_then(|b| b.renderer.as_ref()).is_some()
+        && !portcullisd::manifest_trust::is_dev(app_id)
+    {
+        let lease_jail = portcullis_jail::jail_name_for_instance(app_id, opts.instance.as_deref());
+        portcullisd::renderer_leases::RendererLeaseRegistry::global()
+            .admit_installed_if_declared(app_id, &lease_jail, &manifest, &portcullis_trust::Trust::load())
+            .map_err(|e| LaunchError::Failed("renderer-authority", e))?
+    } else {
+        None
+    };
+
     /* Mount overlay once; both setup and runtime jails see the same
      * union, so setup writes to /usr/local etc. are visible to the
      * runtime app. */
@@ -975,6 +989,11 @@ fn launch_inner(
     let outcome = run_one_jail(&jc, &jail_path, stdio, extra, &app_run, refresh_groups.then_some(app_uid), recovery_start);
 
     let clean = full_teardown(&jail_path, Some(&jc.name));
+    if let Some(guard) = renderer_lease {
+        if let Err(e) = guard.retire() {
+            eprintln!("portcullisd: retire renderer generation lease for {app_id}: {e}");
+        }
+    }
     if refresh_groups && !clean {
         return Err(LaunchError::Failed("teardown", "Files' old mounts are still in use".into()));
     }
