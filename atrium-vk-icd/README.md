@@ -65,8 +65,13 @@ Behavioral correctness fixes worth flagging:
 - **Instance extensions advertised**: `VK_KHR_surface`,
   `VK_EXT_atrium_surface`, `VK_EXT_debug_utils` (no-op stubs),
   `VK_KHR_get_surface_capabilities2`.
-- **Device extensions advertised**: `VK_KHR_swapchain`,
-  `VK_KHR_push_descriptor`.
+- **Device extensions advertised**: `VK_KHR_swapchain` (rev 70) iff
+  the negotiated Aqueduct backend advertises `CAPS_SHARE_SURFACE`
+  (zero device extensions for non-presenting backends such as
+  `Rdna4Backend` and headless `Tier2Backend`). `VK_KHR_push_descriptor`
+  is withheld while its command entry points are stubs, and
+  `vkCreateDevice` rejects any unadvertised extension with
+  `VK_ERROR_EXTENSION_NOT_PRESENT`.
 - **Bootstrap probes**: `vkEnumerateInstance{Version,Extension,Layer}Properties`,
   `vkEnumerateDeviceExtensionProperties`.
 - **Physical-device probes** (1.0 + 1.1+ pNext variants + KHR aliases):

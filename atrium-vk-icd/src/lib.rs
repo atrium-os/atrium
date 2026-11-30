@@ -100,6 +100,17 @@ const VK_INCOMPLETE: VkResult = 5;
 /// as an irrecoverable mismatch between caller + ICD state).
 /// Arc 125.
 const VK_ERROR_DEVICE_LOST: VkResult = -4;
+/// `VK_ERROR_EXTENSION_NOT_PRESENT` (-7) — returned by `vkCreateDevice`
+/// when a caller requests a device extension not advertised by the
+/// negotiated backend.
+const VK_ERROR_EXTENSION_NOT_PRESENT: VkResult =
+    ash::vk::Result::ERROR_EXTENSION_NOT_PRESENT.as_raw();
+/// `VK_ERROR_SURFACE_LOST_KHR` (-1000000000) — returned by surface and WSI
+/// entry points when the negotiated backend has no presentation support.
+const VK_ERROR_SURFACE_LOST_KHR: VkResult =
+    ash::vk::Result::ERROR_SURFACE_LOST_KHR.as_raw();
+/// Upper bound on requested device extensions scanned in `vkCreateDevice`.
+const MAX_DEVICE_EXTENSION_REQUESTS: u32 = 256;
 /// `VK_EVENT_SET` (3) / `VK_EVENT_RESET` (4) — `vkGetEventStatus`
 /// returns these to convey signal state.  Arc 131: a previous
 /// implementation returned `VK_SUCCESS = 0` for "set", which
@@ -164,6 +175,8 @@ struct AtriumInstance {
     checked_compute: bool,
     checked_graphics: bool,
     vertex_color: bool,
+    /// Backend negotiated `HandshakeResponse::CAPS_SHARE_SURFACE` (presentation).
+    can_present: bool,
     /// Physical devices discovered via the handshake. Each is a
     /// boxed pointer the loader sees as a `VkPhysicalDevice` handle.
     /// Owned: vkDestroyInstance walks this list and frees each.
@@ -1183,6 +1196,103 @@ unsafe fn checked_compute(instance: *mut AtriumInstance) -> bool {
 unsafe fn checked_graphics(instance: *mut AtriumInstance) -> bool {
     // SAFETY: Vulkan device handles borrow their live instance.
     unsafe { instance.as_ref() }.is_some_and(|i| i.checked_graphics)
+}
+
+unsafe fn can_present(instance: *mut AtriumInstance) -> bool {
+    // SAFETY: Vulkan device/physical-device handles borrow their live instance.
+    unsafe { instance.as_ref() }.is_some_and(|i| i.can_present)
+}
+
+unsafe fn physical_device_can_present(physical_device: VkPhysicalDevice) -> bool {
+    // SAFETY: caller passes null or a live AtriumPhysicalDevice handle whose instance outlives it.
+    unsafe {
+        (physical_device as *const AtriumPhysicalDevice)
+            .as_ref()
+            .is_some_and(|pd| can_present(pd.instance))
+    }
+}
+
+unsafe fn device_can_present(device: VkDevice) -> bool {
+    // SAFETY: caller passes null or a live AtriumDevice handle whose instance outlives it.
+    unsafe {
+        (device as *const AtriumDevice)
+            .as_ref()
+            .is_some_and(|dev| can_present(dev.instance))
+    }
+}
+
+/// Device-level extensions advertised for `physical_device`.
+///
+/// Advertises only extensions backed by real implementations on the negotiated
+/// backend:
+/// - `VK_KHR_swapchain` (rev 70) iff the backend negotiated `CAPS_SHARE_SURFACE`.
+/// - `VK_KHR_push_descriptor` is withheld while its command entry points are stubs.
+unsafe fn device_extensions_for(
+    physical_device: VkPhysicalDevice,
+) -> &'static [(&'static [u8], u32)] {
+    const WITH_SWAPCHAIN: &[(&[u8], u32)] = &[(b"VK_KHR_swapchain\0", 70)];
+    const NONE: &[(&[u8], u32)] = &[];
+    // SAFETY: physical_device is null or a live AtriumPhysicalDevice handle.
+    if unsafe { physical_device_can_present(physical_device) } {
+        WITH_SWAPCHAIN
+    } else {
+        NONE
+    }
+}
+
+/// Read a NUL-terminated Vulkan extension name bounded by
+/// `VK_MAX_EXTENSION_NAME_SIZE` (256 bytes including NUL).
+unsafe fn read_bounded_ext_name<'a>(ptr: *const c_char) -> Option<&'a [u8]> {
+    if ptr.is_null() {
+        return None;
+    }
+    let bytes = ptr as *const u8;
+    for len in 0..VK_MAX_EXTENSION_NAME_SIZE {
+        // SAFETY: caller provides a readable C string of at most VK_MAX_EXTENSION_NAME_SIZE bytes.
+        if unsafe { *bytes.add(len) } == 0 {
+            // SAFETY: bytes[0..=len] were verified readable up to and including the NUL byte.
+            return Some(unsafe { std::slice::from_raw_parts(bytes, len + 1) });
+        }
+    }
+    None
+}
+
+/// Validate `VkDeviceCreateInfo::ppEnabledExtensionNames` against the extensions
+/// advertised for `physical_device`. Returns `VK_ERROR_EXTENSION_NOT_PRESENT`
+/// for any unadvertised, unsupported, null, or overlong extension name.
+unsafe fn validate_requested_device_extensions(
+    physical_device: VkPhysicalDevice,
+    p_create_info:   *const c_void,
+) -> VkResult {
+    if p_create_info.is_null() {
+        return VK_SUCCESS;
+    }
+    // SAFETY: non-null p_create_info points to a caller-owned VkDeviceCreateInfo for this call.
+    let info = unsafe { &*(p_create_info as *const ash::vk::DeviceCreateInfo) };
+    let count = info.enabled_extension_count;
+    if count == 0 {
+        return VK_SUCCESS;
+    }
+    if info.pp_enabled_extension_names.is_null() {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if count > MAX_DEVICE_EXTENSION_REQUESTS {
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+    // SAFETY: physical_device was checked non-null by vkCreateDevice and borrows a live handle.
+    let supported = unsafe { device_extensions_for(physical_device) };
+    for i in 0..count as usize {
+        // SAFETY: pp_enabled_extension_names has at least `count` pointers for this call.
+        let name_ptr = unsafe { *info.pp_enabled_extension_names.add(i) };
+        // SAFETY: each element is null or a NUL-terminated extension name string.
+        let Some(requested) = (unsafe { read_bounded_ext_name(name_ptr) }) else {
+            return VK_ERROR_EXTENSION_NOT_PRESENT;
+        };
+        if !supported.iter().any(|(ext_name, _)| *ext_name == requested) {
+            return VK_ERROR_EXTENSION_NOT_PRESENT;
+        }
+    }
+    VK_SUCCESS
 }
 
 /// Attempt the aqueduct-gpu socket connect + handshake. Returns the
@@ -3036,12 +3146,19 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceQueueFamilyProperties2(
 #[no_mangle]
 pub unsafe extern "C" fn vkCreateDevice(
     physical_device:  VkPhysicalDevice,
-    _p_create_info:   *const c_void, /* const VkDeviceCreateInfo* */
+    p_create_info:    *const c_void, /* const VkDeviceCreateInfo* */
     _p_allocator:     *const c_void, /* const VkAllocationCallbacks* */
     p_device:         *mut VkDevice,
 ) -> VkResult {
     if p_device.is_null() || physical_device.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    // Reject explicitly requested unsupported/unadvertised extensions before
+    // allocating any device or daemon resources.
+    // SAFETY: physical_device is non-null; p_create_info is null or a live VkDeviceCreateInfo.
+    let ext_check = unsafe { validate_requested_device_extensions(physical_device, p_create_info) };
+    if ext_check != VK_SUCCESS {
+        return ext_check;
     }
     let pd = &*(physical_device as *const AtriumPhysicalDevice);
     let inst_ptr = pd.instance;
@@ -7195,7 +7312,7 @@ pub unsafe extern "C" fn vkResetQueryPool(
 /// header + presentMask[32] u32 + modes u32 + 4-pad).
 #[no_mangle]
 pub unsafe extern "C" fn vkGetDeviceGroupPresentCapabilitiesKHR(
-    _device: VkDevice,
+    device: VkDevice,
     p_device_group_present_capabilities: *mut c_void,
 ) -> VkResult {
     if p_device_group_present_capabilities.is_null() {
@@ -7206,40 +7323,53 @@ pub unsafe extern "C" fn vkGetDeviceGroupPresentCapabilitiesKHR(
     // Zero the entire 32-slot mask + 4-byte modes + pad (132 B
     // after the 16-byte header).
     std::ptr::write_bytes(out.add(16), 0, 132);
-    // presentMask[0] = 0x1 (device 0 can present to itself).
-    std::ptr::write_unaligned(out.add(16) as *mut u32, 1);
-    // modes = VK_DEVICE_GROUP_PRESENT_MODE_LOCAL_BIT_KHR (0x1).
-    std::ptr::write_unaligned(out.add(144) as *mut u32, 1);
+    // SAFETY: device is null or a live AtriumDevice handle for this call.
+    if unsafe { device_can_present(device) } {
+        // presentMask[0] = 0x1 (device 0 can present to itself).
+        std::ptr::write_unaligned(out.add(16) as *mut u32, 1);
+        // modes = VK_DEVICE_GROUP_PRESENT_MODE_LOCAL_BIT_KHR (0x1).
+        std::ptr::write_unaligned(out.add(144) as *mut u32, 1);
+    }
     let _ = walk_p_next_chain(out_p_next);
     VK_SUCCESS
 }
 
 /// `vkGetDeviceGroupSurfacePresentModesKHR` — writes the supported
-/// device-group present modes for (device, surface). Tier-1
-/// returns LOCAL_BIT only.
+/// device-group present modes for (device, surface). Reports
+/// LOCAL_BIT iff the negotiated backend supports presentation.
 #[no_mangle]
 pub unsafe extern "C" fn vkGetDeviceGroupSurfacePresentModesKHR(
-    _device:  VkDevice,
-    _surface: u64,
+    device:   VkDevice,
+    surface:  u64,
     p_modes:  *mut u32,
 ) -> VkResult {
     if p_modes.is_null() { return VK_ERROR_INITIALIZATION_FAILED; }
+    // SAFETY: device is null or a live AtriumDevice handle for this call.
+    if surface == 0 || !unsafe { device_can_present(device) } {
+        *p_modes = 0;
+        return VK_ERROR_SURFACE_LOST_KHR;
+    }
     *p_modes = 1; // VK_DEVICE_GROUP_PRESENT_MODE_LOCAL_BIT_KHR
     VK_SUCCESS
 }
 
 /// `vkGetPhysicalDevicePresentRectanglesKHR` — returns the
-/// rectangles that compose the surface. Tier-1's whole-screen
-/// model: zero rectangles (the spec treats this as "the entire
-/// surface").
+/// rectangles that compose the surface. Whole-screen model: zero
+/// rectangles when presentation is supported, `VK_ERROR_SURFACE_LOST_KHR`
+/// otherwise.
 #[no_mangle]
 pub unsafe extern "C" fn vkGetPhysicalDevicePresentRectanglesKHR(
-    _physical_device: VkPhysicalDevice,
-    _surface:         u64,
-    p_rect_count:     *mut u32,
-    _p_rects:         *mut c_void,
+    physical_device: VkPhysicalDevice,
+    surface:         u64,
+    p_rect_count:    *mut u32,
+    _p_rects:        *mut c_void,
 ) -> VkResult {
-    if !p_rect_count.is_null() { *p_rect_count = 0; }
+    if p_rect_count.is_null() { return VK_ERROR_INITIALIZATION_FAILED; }
+    *p_rect_count = 0;
+    // SAFETY: physical_device is null or a live AtriumPhysicalDevice handle.
+    if surface == 0 || !unsafe { physical_device_can_present(physical_device) } {
+        return VK_ERROR_SURFACE_LOST_KHR;
+    }
     VK_SUCCESS
 }
 
@@ -8193,6 +8323,7 @@ pub unsafe extern "C" fn vkCreateInstance(
         checked_compute: false,
         checked_graphics: false,
         vertex_color: false,
+        can_present: false,
         devices: Vec::new(),
     });
     let inst_ptr: *mut AtriumInstance = &mut *inst;
@@ -8211,6 +8342,8 @@ pub unsafe extern "C" fn vkCreateInstance(
         inst.checked_graphics = client.checked_graphics();
         inst.vertex_color = inst.checked_graphics && client.handshake_response().is_some_and(|h|
             h.caps & aqueduct_gpu::payloads::HandshakeResponse::CAPS_VERTEX_COLOR != 0);
+        inst.can_present = client.handshake_response().is_some_and(|h|
+            h.caps & aqueduct_gpu::payloads::HandshakeResponse::CAPS_SHARE_SURFACE != 0);
         inst.client = Some(std::sync::Mutex::new(client));
         inst.devices.push(Box::into_raw(pd));
     }
@@ -8373,48 +8506,25 @@ pub unsafe extern "C" fn vkEnumerateInstanceExtensionProperties(
     if to_copy < n { VK_INCOMPLETE } else { VK_SUCCESS }
 }
 
-/// Device-level extensions advertised by atrium-vk-icd.
-///
-/// VK_KHR_swapchain is the load-blocking one for any windowed
-/// app: the Khronos loader filters its swapchain dispatch through
-/// vkEnumerateDeviceExtensionProperties — apps that pass it in
-/// vkCreateDevice::enabledExtensions[] would otherwise hit
-/// VK_ERROR_EXTENSION_NOT_PRESENT even though atrium-vk-icd's
-/// vkCreateSwapchainKHR is fully wired.
-///
-/// VK_EXT_debug_marker stays an instance-level "no-op stub" via
-/// debug_utils — adding a separate device entry would be churn
-/// for no gain (debug_marker is legacy, superseded by
-/// debug_utils).
-const ATRIUM_DEVICE_EXTENSIONS: &[(&[u8], u32)] = &[
-    (b"VK_KHR_swapchain\0", 70),
-    // VK_KHR_push_descriptor — apps that bind descriptors at
-    // draw time without going through vkAllocateDescriptorSets
-    // (Slang/wgpu's fast path; SaschaWillems samples) probe for
-    // this extension. We expose no-op cmd stubs (see "push-
-    // descriptor + descriptor-update-template stubs" below);
-    // tier-1's renderer ignores per-draw descriptor bindings.
-    (b"VK_KHR_push_descriptor\0", 2),
-];
-
 /// `vkEnumerateDeviceExtensionProperties` — returns the device-
-/// level extensions atrium-vk-icd supports. Same two-call
-/// contract as the instance variant: caller passes null
-/// pProperties first to size, then a real buffer to fill.
+/// level extensions backed by real implementations on `physical_device`.
+///
+/// Only advertises `VK_KHR_swapchain` (rev 70) when the negotiated
+/// backend sets `HandshakeResponse::CAPS_SHARE_SURFACE`. Withholds
+/// `VK_KHR_push_descriptor` while its command entry points are stubs.
 #[no_mangle]
 pub unsafe extern "C" fn vkEnumerateDeviceExtensionProperties(
-    _physical_device: VkPhysicalDevice,
+    physical_device:  VkPhysicalDevice,
     _p_layer_name:    *const c_char,
     p_property_count: *mut u32,
     p_properties:     *mut VkExtensionProperties,
 ) -> VkResult {
     if p_property_count.is_null() {
-        // Arc 93: was `-7` with the same misleading comment as
-        // vkEnumerateInstanceExtensionProperties (Arc 92).
-        // Same fix: use the named const.
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    let n = ATRIUM_DEVICE_EXTENSIONS.len() as u32;
+    // SAFETY: physical_device is null or a live AtriumPhysicalDevice handle.
+    let exts = unsafe { device_extensions_for(physical_device) };
+    let n = exts.len() as u32;
     if p_properties.is_null() {
         *p_property_count = n;
         return VK_SUCCESS;
@@ -8422,7 +8532,7 @@ pub unsafe extern "C" fn vkEnumerateDeviceExtensionProperties(
     let cap = *p_property_count;
     let to_copy = cap.min(n);
     for i in 0..to_copy {
-        let (name, ver) = ATRIUM_DEVICE_EXTENSIONS[i as usize];
+        let (name, ver) = exts[i as usize];
         let mut props = VkExtensionProperties {
             extensionName: [0; VK_MAX_EXTENSION_NAME_SIZE],
             specVersion:   ver,
@@ -8667,21 +8777,22 @@ pub unsafe extern "C" fn vkCmdInsertDebugUtilsLabelEXT(
     _p_label_info: *const c_void,
 ) {}
 
-/// `vkGetPhysicalDeviceSurfaceSupportKHR` — always returns
-/// VK_TRUE for queue family 0 (our single family supports
-/// graphics+compute+transfer, and the spec sketch puts present
-/// on the same family). Per Vk, any other family + the only
-/// surface we can present to gets VK_TRUE too — Atrium's
-/// single-queue model is the source of truth.
+/// `vkGetPhysicalDeviceSurfaceSupportKHR` — returns `VK_TRUE` iff
+/// `queue_family_index == 0`, `surface != 0`, and the negotiated
+/// backend advertised `HandshakeResponse::CAPS_SHARE_SURFACE`.
 #[no_mangle]
 pub unsafe extern "C" fn vkGetPhysicalDeviceSurfaceSupportKHR(
-    _physical_device:     VkPhysicalDevice,
-    _queue_family_index:  u32,
-    _surface:             u64,
-    p_supported:          *mut u32,
+    physical_device:     VkPhysicalDevice,
+    queue_family_index:  u32,
+    surface:             u64,
+    p_supported:         *mut u32,
 ) -> VkResult {
     if p_supported.is_null() { return VK_ERROR_INITIALIZATION_FAILED; }
-    *p_supported = VK_TRUE;
+    // SAFETY: physical_device is null or a live AtriumPhysicalDevice handle.
+    let supported = queue_family_index == 0
+        && surface != 0
+        && unsafe { physical_device_can_present(physical_device) };
+    *p_supported = if supported { VK_TRUE } else { VK_FALSE };
     VK_SUCCESS
 }
 
@@ -8724,13 +8835,17 @@ fn atrium_surface_extent() -> (u32, u32) {
 
 #[no_mangle]
 pub unsafe extern "C" fn vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
-    _physical_device: VkPhysicalDevice,
-    _surface:         u64,
+    physical_device:  VkPhysicalDevice,
+    surface:          u64,
     p_caps:           *mut c_void, /* VkSurfaceCapabilitiesKHR */
 ) -> VkResult {
     if p_caps.is_null() { return VK_ERROR_INITIALIZATION_FAILED; }
     let b = p_caps as *mut u8;
     std::ptr::write_bytes(b, 0, 52);
+    // SAFETY: physical_device is null or a live AtriumPhysicalDevice handle.
+    if surface == 0 || !unsafe { physical_device_can_present(physical_device) } {
+        return VK_ERROR_SURFACE_LOST_KHR;
+    }
     let put32 = |off: usize, v: u32| {
         std::ptr::copy_nonoverlapping(
             v.to_le_bytes().as_ptr(), b.add(off), 4,
@@ -8797,19 +8912,23 @@ const ATRIUM_DEFAULT_COLOR_SPACE: u32 =
 /// VkSurfaceFormatKHR is 8 bytes (format u32 + colorSpace u32).
 #[no_mangle]
 pub unsafe extern "C" fn vkGetPhysicalDeviceSurfaceFormatsKHR(
-    _physical_device:     VkPhysicalDevice,
-    _surface:             u64,
+    physical_device:      VkPhysicalDevice,
+    surface:              u64,
     p_surface_format_count: *mut u32,
     p_surface_formats:    *mut c_void, /* VkSurfaceFormatKHR* */
 ) -> VkResult {
     if p_surface_format_count.is_null() { return VK_ERROR_INITIALIZATION_FAILED; }
+    // SAFETY: physical_device is null or a live AtriumPhysicalDevice handle.
+    if surface == 0 || !unsafe { physical_device_can_present(physical_device) } {
+        *p_surface_format_count = 0;
+        return VK_SUCCESS;
+    }
     let n = ATRIUM_SURFACE_FORMATS.len() as u32;
     if p_surface_formats.is_null() {
         *p_surface_format_count = n;
         return VK_SUCCESS;
     }
     let cap = *p_surface_format_count;
-    if cap == 0 { return VK_SUCCESS; }
     let to_copy = cap.min(n);
     let b = p_surface_formats as *mut u8;
     let put32 = |off: usize, v: u32| {
@@ -8872,14 +8991,17 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceSurfaceFormats2KHR(
     let surface = std::ptr::read_unaligned(info.add(16) as *const u64);
     let _ = walk_p_next_chain(info_p_next);
 
+    // SAFETY: physical_device is null or a live AtriumPhysicalDevice handle.
+    if surface == 0 || !unsafe { physical_device_can_present(physical_device) } {
+        *p_surface_format_count = 0;
+        return VK_SUCCESS;
+    }
     let n = ATRIUM_SURFACE_FORMATS.len() as u32;
     if p_surface_formats.is_null() {
         *p_surface_format_count = n;
-        let _ = physical_device; let _ = surface;
         return VK_SUCCESS;
     }
     let cap = *p_surface_format_count;
-    if cap == 0 { return VK_SUCCESS; }
     let to_copy = cap.min(n);
 
     // Each VkSurfaceFormat2KHR is 16-byte header (sType+pad+pNext)
@@ -8907,22 +9029,27 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceSurfaceFormats2KHR(
     if to_copy < n { VK_INCOMPLETE } else { VK_SUCCESS }
 }
 
-/// `vkGetPhysicalDeviceSurfacePresentModesKHR` — FIFO only (the
-/// spec's required mode + the natural pairing with Atrium's
-/// server-side vblank pacing per §6.5.5).
+/// `vkGetPhysicalDeviceSurfacePresentModesKHR` — FIFO only when the
+/// negotiated backend supports presentation (`CAPS_SHARE_SURFACE`),
+/// zero modes otherwise.
 #[no_mangle]
 pub unsafe extern "C" fn vkGetPhysicalDeviceSurfacePresentModesKHR(
-    _physical_device:        VkPhysicalDevice,
-    _surface:                u64,
+    physical_device:         VkPhysicalDevice,
+    surface:                 u64,
     p_present_mode_count:    *mut u32,
     p_present_modes:         *mut u32,
 ) -> VkResult {
     if p_present_mode_count.is_null() { return VK_ERROR_INITIALIZATION_FAILED; }
+    // SAFETY: physical_device is null or a live AtriumPhysicalDevice handle.
+    if surface == 0 || !unsafe { physical_device_can_present(physical_device) } {
+        *p_present_mode_count = 0;
+        return VK_SUCCESS;
+    }
     if p_present_modes.is_null() {
         *p_present_mode_count = 1;
         return VK_SUCCESS;
     }
-    if *p_present_mode_count == 0 { return VK_SUCCESS; }
+    if *p_present_mode_count == 0 { return VK_INCOMPLETE; }
     *p_present_modes = VK_PRESENT_MODE_FIFO_KHR;
     *p_present_mode_count = 1;
     VK_SUCCESS
@@ -8957,6 +9084,12 @@ pub unsafe extern "C" fn vkCreateSwapchainKHR(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     let dev = &*(device as *const AtriumDevice);
+    // Checked native backends without CAPS_SHARE_SURFACE have no presentation path.
+    // SAFETY: dev.instance borrows the owning instance for the device's lifetime.
+    if unsafe { checked_compute(dev.instance) && !can_present(dev.instance) } {
+        *p_swapchain = 0;
+        return VK_ERROR_SURFACE_LOST_KHR;
+    }
     let b = p_create_info as *const u8;
     let surface = std::ptr::read_unaligned(b.add(24) as *const u64);
     let n       = std::ptr::read_unaligned(b.add(32) as *const u32).max(1).min(8);
@@ -9152,6 +9285,18 @@ pub unsafe extern "C" fn vkQueuePresentKHR(
     let dev = &*(q._device as *const AtriumDevice);
     if dev.instance.is_null() { return VK_SUCCESS; }
     let inst = &*(dev.instance as *const AtriumInstance);
+    if inst.checked_compute && !inst.can_present {
+        let b = p_present_info as *const u8;
+        let sc_count = std::ptr::read_unaligned(b.add(32) as *const u32).min(64);
+        let p_results = std::ptr::read_unaligned(b.add(56) as *const *mut VkResult);
+        if !p_results.is_null() {
+            for i in 0..sc_count {
+                // SAFETY: caller supplied pResults with at least swapchainCount entries.
+                *p_results.offset(i as isize) = VK_ERROR_SURFACE_LOST_KHR;
+            }
+        }
+        return VK_ERROR_SURFACE_LOST_KHR;
+    }
     let Some(client_mu) = inst.client.as_ref() else { return VK_SUCCESS; };
 
     let b = p_present_info as *const u8;
@@ -9316,12 +9461,21 @@ mod tests {
         assert!(lookup(b"vkGetPhysicalDeviceSurfaceCapabilities2KHR\0").is_some());
         assert!(lookup(b"vkGetPhysicalDeviceSurfaceFormats2KHR\0").is_some());
 
-        // Drive Formats2 against an opaque physical-device handle.
+        // Presenting instance + physical-device handle.
+        let mut present_inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: false,
+            checked_graphics: false,
+            vertex_color: false,
+            can_present: true,
+            devices: Vec::new(),
+        };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             backend_vendor: aqueduct_gpu::backends::GpuVendor::Software,
             backend_generation: 0,
-            instance: std::ptr::null_mut(),
+            instance: &mut present_inst as *mut AtriumInstance,
         };
         let phys: VkPhysicalDevice = &pd as *const _ as *mut _;
 
@@ -9368,6 +9522,46 @@ mod tests {
         assert_eq!(read(88),  50); // slot 3: B8G8R8A8_SRGB
         // sType preserved by us (we don't touch the header).
         assert_eq!(read(0), 1_000_119_002);
+
+        // Non-presenting physical device reports 0 formats and SURFACE_LOST for caps.
+        let mut headless_inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: true,
+            checked_graphics: true,
+            vertex_color: true,
+            can_present: false,
+            devices: Vec::new(),
+        };
+        let headless_pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: aqueduct_gpu::backends::GpuVendor::Amd,
+            backend_generation: 0x1201,
+            instance: &mut headless_inst as *mut AtriumInstance,
+        };
+        let headless_phys: VkPhysicalDevice = &headless_pd as *const _ as *mut _;
+        let mut headless_count: u32 = 99;
+        // SAFETY: headless_phys borrows live stack structs; info matches VkPhysicalDeviceSurfaceInfo2KHR.
+        let r = unsafe {
+            vkGetPhysicalDeviceSurfaceFormats2KHR(
+                headless_phys, info.as_ptr() as *const c_void,
+                &mut headless_count, std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(r, VK_SUCCESS);
+        assert_eq!(headless_count, 0);
+
+        let mut caps2 = [0xAAu8; 16 + 52];
+        caps2[8..16].copy_from_slice(&0u64.to_le_bytes()); // pNext = null
+        // SAFETY: headless_phys borrows live stack structs; caps2 holds VkSurfaceCapabilities2KHR.
+        let r = unsafe {
+            vkGetPhysicalDeviceSurfaceCapabilities2KHR(
+                headless_phys, info.as_ptr() as *const c_void,
+                caps2.as_mut_ptr() as *mut c_void,
+            )
+        };
+        assert_eq!(r, VK_ERROR_SURFACE_LOST_KHR);
+        assert!(caps2[16..].iter().all(|&b| b == 0));
     }
 
     #[test]
@@ -9543,36 +9737,87 @@ mod tests {
                 std::str::from_utf8(&name[..name.len()-1]).unwrap());
         }
 
-        // GetDeviceGroupSurfacePresentModesKHR must report
-        // LOCAL_BIT only.
+        let mut present_inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: false,
+            checked_graphics: false,
+            vertex_color: false,
+            can_present: true,
+            devices: Vec::new(),
+        };
+        let pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: aqueduct_gpu::backends::GpuVendor::Software,
+            backend_generation: 0,
+            instance: &mut present_inst as *mut AtriumInstance,
+        };
+        let phys: VkPhysicalDevice = &pd as *const _ as *mut _;
+        let mut dev: VkDevice = std::ptr::null_mut();
+        // SAFETY: phys borrows live stack structs; dev is a writable output slot.
+        assert_eq!(
+            unsafe { vkCreateDevice(phys, std::ptr::null(), std::ptr::null(), &mut dev) },
+            VK_SUCCESS,
+        );
+
+        // GetDeviceGroupSurfacePresentModesKHR reports LOCAL_BIT on presenting device.
         let f = lookup(b"vkGetDeviceGroupSurfacePresentModesKHR\0").unwrap();
+        // SAFETY: vkGetDeviceGroupSurfacePresentModesKHR has this exact C ABI signature.
         let g: unsafe extern "C" fn(VkDevice, u64, *mut u32) -> VkResult =
             unsafe { std::mem::transmute(f) };
         let mut modes: u32 = 0xdead;
-        let r = unsafe { g(std::ptr::null_mut(), 1, &mut modes) };
+        // SAFETY: dev is live and modes is writable.
+        let r = unsafe { g(dev, 1, &mut modes) };
         assert_eq!(r, VK_SUCCESS);
-        assert_eq!(modes, 1, "LOCAL_BIT only on tier-1 single-device");
+        assert_eq!(modes, 1, "LOCAL_BIT only on presenting single-device");
 
-        // PresentRectanglesKHR size-query writes 0.
+        // Non-presenting / null device rejects surface present modes.
+        let mut no_modes: u32 = 0xdead;
+        // SAFETY: null device is handled fail-closed; no_modes is writable.
+        let r = unsafe { g(std::ptr::null_mut(), 1, &mut no_modes) };
+        assert_eq!(r, VK_ERROR_SURFACE_LOST_KHR);
+        assert_eq!(no_modes, 0);
+
+        // PresentRectanglesKHR size-query writes 0 on presenting device,
+        // and returns SURFACE_LOST on non-presenting physical device.
         let f = lookup(b"vkGetPhysicalDevicePresentRectanglesKHR\0").unwrap();
+        // SAFETY: vkGetPhysicalDevicePresentRectanglesKHR has this exact C ABI signature.
         let g: unsafe extern "C" fn(VkPhysicalDevice, u64, *mut u32, *mut c_void) -> VkResult =
             unsafe { std::mem::transmute(f) };
         let mut n: u32 = 0xdead;
-        let r = unsafe { g(std::ptr::null_mut(), 1, &mut n, std::ptr::null_mut()) };
+        // SAFETY: phys is live and n is writable.
+        let r = unsafe { g(phys, 1, &mut n, std::ptr::null_mut()) };
         assert_eq!(r, VK_SUCCESS);
         assert_eq!(n, 0);
+        let mut n_none: u32 = 0xdead;
+        // SAFETY: null physical device is handled fail-closed; n_none is writable.
+        let r = unsafe { g(std::ptr::null_mut(), 1, &mut n_none, std::ptr::null_mut()) };
+        assert_eq!(r, VK_ERROR_SURFACE_LOST_KHR);
+        assert_eq!(n_none, 0);
 
-        // DeviceGroupPresentCapabilities: presentMask[0]=1, modes=1.
+        // DeviceGroupPresentCapabilities: presentMask[0]=1, modes=1 on presenting device;
+        // zeroed on non-presenting device.
         let f = lookup(b"vkGetDeviceGroupPresentCapabilitiesKHR\0").unwrap();
+        // SAFETY: vkGetDeviceGroupPresentCapabilitiesKHR has this exact C ABI signature.
         let g: unsafe extern "C" fn(VkDevice, *mut c_void) -> VkResult =
             unsafe { std::mem::transmute(f) };
         let mut out = [0u8; 16 + 132];
-        // sType + null pNext (pre-zero).
-        let r = unsafe { g(std::ptr::null_mut(), out.as_mut_ptr() as *mut _) };
+        // SAFETY: dev is live and out holds VkDeviceGroupPresentCapabilitiesKHR.
+        let r = unsafe { g(dev, out.as_mut_ptr() as *mut _) };
         assert_eq!(r, VK_SUCCESS);
-        let read = |off: usize| u32::from_le_bytes(out[off..off+4].try_into().unwrap());
-        assert_eq!(read(16), 1, "presentMask[0]");
-        assert_eq!(read(144), 1, "modes = LOCAL_BIT");
+        let read = |buf: &[u8], off: usize| u32::from_le_bytes(buf[off..off+4].try_into().unwrap());
+        assert_eq!(read(&out, 16), 1, "presentMask[0]");
+        assert_eq!(read(&out, 144), 1, "modes = LOCAL_BIT");
+
+        let mut out_none = [0u8; 16 + 132];
+        // SAFETY: null device is handled fail-closed and out_none is writable.
+        let r = unsafe { g(std::ptr::null_mut(), out_none.as_mut_ptr() as *mut _) };
+        assert_eq!(r, VK_SUCCESS);
+        assert_eq!(read(&out_none, 16), 0, "no presentMask on non-presenting device");
+        assert_eq!(read(&out_none, 144), 0, "no modes on non-presenting device");
+
+        // SAFETY: dev was created by vkCreateDevice above.
+        unsafe { vkDestroyDevice(dev, std::ptr::null()); }
     }
 
     #[test]
@@ -10179,9 +10424,51 @@ mod tests {
         assert!(l.max_per_stage_descriptor_sampled_images >= 16);
         // Vertex pipeline:
         assert!(l.max_vertex_input_bindings >= 16);
+        assert!(l.max_vertex_input_attribute_offset >= 2047);
+        assert!(l.max_vertex_input_binding_stride >= 2048);
         assert!(l.max_vertex_output_components >= 64);
         assert!(l.max_fragment_input_components >= 64);
         assert!(l.max_fragment_output_attachments >= 4);
+        assert!(l.max_fragment_combined_output_resources >= 4);
+
+        // Phase 1 full numeric core limits audit (Vulkan 1.3 Required Limits):
+        assert!(l.max_image_dimension1_d >= 4096);
+        assert!(l.max_image_dimension3_d >= 256);
+        assert!(l.max_texel_buffer_elements >= 65536);
+        assert!(l.max_memory_allocation_count >= 4096);
+        assert!(l.max_sampler_allocation_count >= 4000);
+        assert!(l.buffer_image_granularity.is_power_of_two() && l.buffer_image_granularity <= 131072);
+        assert!(l.max_per_stage_descriptor_storage_images >= 4);
+        assert!(l.max_per_stage_descriptor_input_attachments >= 4);
+        assert!(l.max_per_stage_resources >= 128);
+        assert!(l.max_descriptor_set_samplers >= 96);
+        assert!(l.max_descriptor_set_uniform_buffers >= 72);
+        assert!(l.max_descriptor_set_uniform_buffers_dynamic >= 8);
+        assert!(l.max_descriptor_set_storage_buffers >= 24);
+        assert!(l.max_descriptor_set_storage_buffers_dynamic >= 4);
+        assert!(l.max_descriptor_set_sampled_images >= 96);
+        assert!(l.max_descriptor_set_storage_images >= 24);
+        assert!(l.max_descriptor_set_input_attachments >= 4);
+        assert!(l.sub_pixel_precision_bits >= 4);
+        assert!(l.sub_texel_precision_bits >= 4);
+        assert!(l.mipmap_precision_bits >= 4);
+        assert!(l.max_draw_indexed_index_value >= (1 << 24) - 1);
+        assert!(l.max_draw_indirect_count >= 1);
+        assert!(l.max_sampler_lod_bias >= 2.0);
+        assert!(l.max_sampler_anisotropy >= 1.0);
+        assert!(l.max_viewport_dimensions[0] >= l.max_image_dimension2_d);
+        assert!(l.max_viewport_dimensions[1] >= l.max_image_dimension2_d);
+        assert!(l.viewport_bounds_range[0] <= -(2.0 * l.max_viewport_dimensions[0] as f32));
+        assert!(l.viewport_bounds_range[1] >= (2.0 * l.max_viewport_dimensions[0] as f32) - 1.0);
+        assert!(l.min_memory_map_alignment >= 64 && l.min_memory_map_alignment.is_power_of_two());
+        assert!(l.min_texel_buffer_offset_alignment <= 256 && l.min_texel_buffer_offset_alignment.is_power_of_two());
+        assert!(l.min_uniform_buffer_offset_alignment <= 256 && l.min_uniform_buffer_offset_alignment.is_power_of_two());
+        assert!(l.min_storage_buffer_offset_alignment <= 256 && l.min_storage_buffer_offset_alignment.is_power_of_two());
+        assert!(l.min_texel_offset <= -8 && l.max_texel_offset >= 7);
+        assert!(l.max_framebuffer_layers >= 256);
+        assert!(l.max_sample_mask_words >= 1);
+        assert!(l.discrete_queue_priorities >= 2);
+        assert!(l.non_coherent_atom_size <= 256 && l.non_coherent_atom_size.is_power_of_two());
 
         let f_di = lookup(b"vkDestroyInstance\0").unwrap();
         let di: unsafe extern "C" fn(VkInstance, *const c_void) =
@@ -10190,26 +10477,248 @@ mod tests {
     }
 
     #[test]
-    fn enumerate_device_extensions_lists_swapchain() {
+    fn enumerate_device_extensions_matches_negotiated_presentation_capability() {
         let f = lookup(b"vkEnumerateDeviceExtensionProperties\0").unwrap();
         let typed: unsafe extern "C" fn(VkPhysicalDevice, *const c_char, *mut u32, *mut VkExtensionProperties) -> VkResult =
             unsafe { std::mem::transmute(f) };
+
+        // Null physical device (no negotiated backend) must advertise zero extensions.
         let mut count: u32 = 99;
         let r = unsafe { typed(std::ptr::null_mut(), std::ptr::null(), &mut count, std::ptr::null_mut()) };
         assert_eq!(r, VK_SUCCESS);
-        assert_eq!(count, 2);
+        assert_eq!(count, 0);
 
+        // Backend without CAPS_SHARE_SURFACE (e.g. RDNA4) advertises zero extensions.
+        let mut headless_inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: true,
+            checked_graphics: true,
+            vertex_color: true,
+            can_present: false,
+            devices: Vec::new(),
+        };
+        let headless_pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: aqueduct_gpu::backends::GpuVendor::Amd,
+            backend_generation: 0x1201,
+            instance: &mut headless_inst as *mut AtriumInstance,
+        };
+        let mut headless_count: u32 = 99;
+        // SAFETY: headless_pd borrows live stack structs; headless_count is writable.
+        let r = unsafe {
+            typed(&headless_pd as *const _ as *mut _, std::ptr::null(), &mut headless_count, std::ptr::null_mut())
+        };
+        assert_eq!(r, VK_SUCCESS);
+        assert_eq!(headless_count, 0);
+
+        // Backend with CAPS_SHARE_SURFACE advertises ONLY VK_KHR_swapchain (rev 70),
+        // withholding VK_KHR_push_descriptor while its command entry points are stubs.
+        let mut present_inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: false,
+            checked_graphics: false,
+            vertex_color: false,
+            can_present: true,
+            devices: Vec::new(),
+        };
+        let present_pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: aqueduct_gpu::backends::GpuVendor::Software,
+            backend_generation: 0,
+            instance: &mut present_inst as *mut AtriumInstance,
+        };
+        let present_phys = &present_pd as *const _ as *mut _;
+        let mut present_count: u32 = 99;
+        // SAFETY: present_phys borrows live stack structs; present_count is writable.
+        let r = unsafe { typed(present_phys, std::ptr::null(), &mut present_count, std::ptr::null_mut()) };
+        assert_eq!(r, VK_SUCCESS);
+        assert_eq!(present_count, 1);
+
+        // SAFETY: VkExtensionProperties is a POD C struct valid when all-zero.
         let mut props: [VkExtensionProperties; 4] = unsafe { std::mem::zeroed() };
         let mut cap: u32 = 4;
-        let _ = unsafe { typed(std::ptr::null_mut(), std::ptr::null(), &mut cap, props.as_mut_ptr()) };
-        assert_eq!(cap, 2);
-        let names: Vec<String> = (0..2).map(|i| {
-            let bytes: Vec<u8> = props[i].extensionName.iter()
-                .take_while(|&&c| c != 0).map(|&c| c as u8).collect();
-            String::from_utf8(bytes).unwrap()
-        }).collect();
-        assert_eq!(names[0], "VK_KHR_swapchain");
-        assert_eq!(names[1], "VK_KHR_push_descriptor");
+        // SAFETY: props has 4 writable slots and present_phys is live.
+        let r = unsafe { typed(present_phys, std::ptr::null(), &mut cap, props.as_mut_ptr()) };
+        assert_eq!(r, VK_SUCCESS);
+        assert_eq!(cap, 1);
+        let bytes: Vec<u8> = props[0].extensionName.iter()
+            .take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+        assert_eq!(String::from_utf8(bytes).unwrap(), "VK_KHR_swapchain");
+        assert_eq!(props[0].specVersion, 70);
+    }
+
+    #[test]
+    fn create_device_enforces_advertised_extensions() {
+        let mut present_inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: false,
+            checked_graphics: false,
+            vertex_color: false,
+            can_present: true,
+            devices: Vec::new(),
+        };
+        let present_pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: aqueduct_gpu::backends::GpuVendor::Software,
+            backend_generation: 0,
+            instance: &mut present_inst as *mut AtriumInstance,
+        };
+        let present_phys = &present_pd as *const _ as *mut _;
+
+        let mut headless_inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: false,
+            checked_graphics: false,
+            vertex_color: false,
+            can_present: false,
+            devices: Vec::new(),
+        };
+        let headless_pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: aqueduct_gpu::backends::GpuVendor::Software,
+            backend_generation: 2,
+            instance: &mut headless_inst as *mut AtriumInstance,
+        };
+        let headless_phys = &headless_pd as *const _ as *mut _;
+
+        // Presenting device accepts VK_KHR_swapchain.
+        let swapchain_ext = [c"VK_KHR_swapchain".as_ptr()];
+        let info = ash::vk::DeviceCreateInfo::default().enabled_extension_names(&swapchain_ext);
+        let mut dev: VkDevice = std::ptr::null_mut();
+        // SAFETY: present_phys and info are live for this call; dev is writable.
+        assert_eq!(
+            unsafe { vkCreateDevice(present_phys, &info as *const _ as *const c_void, std::ptr::null(), &mut dev) },
+            VK_SUCCESS,
+        );
+        assert!(!dev.is_null());
+        // SAFETY: dev was created by vkCreateDevice above.
+        unsafe { vkDestroyDevice(dev, std::ptr::null()); }
+
+        // Presenting device rejects stubbed VK_KHR_push_descriptor and unknown extensions.
+        for unsupported in [c"VK_KHR_push_descriptor", c"VK_KHR_ray_tracing_pipeline"] {
+            let exts = [unsupported.as_ptr()];
+            let bad_info = ash::vk::DeviceCreateInfo::default().enabled_extension_names(&exts);
+            let mut out: VkDevice = std::ptr::null_mut();
+            // SAFETY: present_phys and bad_info are live for this call; out is writable.
+            let r = unsafe {
+                vkCreateDevice(present_phys, &bad_info as *const _ as *const c_void, std::ptr::null(), &mut out)
+            };
+            assert_eq!(r, VK_ERROR_EXTENSION_NOT_PRESENT);
+            assert!(out.is_null());
+        }
+
+        // Non-presenting device rejects VK_KHR_swapchain with VK_ERROR_EXTENSION_NOT_PRESENT.
+        let mut out: VkDevice = std::ptr::null_mut();
+        // SAFETY: headless_phys and info are live for this call; out is writable.
+        let r = unsafe {
+            vkCreateDevice(headless_phys, &info as *const _ as *const c_void, std::ptr::null(), &mut out)
+        };
+        assert_eq!(r, VK_ERROR_EXTENSION_NOT_PRESENT);
+        assert!(out.is_null());
+
+        // Non-presenting device succeeds when no extensions are requested.
+        let empty_info = ash::vk::DeviceCreateInfo::default();
+        // SAFETY: headless_phys and empty_info are live for this call; out is writable.
+        let r = unsafe {
+            vkCreateDevice(headless_phys, &empty_info as *const _ as *const c_void, std::ptr::null(), &mut out)
+        };
+        assert_eq!(r, VK_SUCCESS);
+        assert!(!out.is_null());
+        // SAFETY: out was created by vkCreateDevice above.
+        unsafe { vkDestroyDevice(out, std::ptr::null()); }
+
+        // Malformed extension inputs fail closed without UB.
+        let null_name = [std::ptr::null::<c_char>()];
+        let null_entry_info = ash::vk::DeviceCreateInfo::default().enabled_extension_names(&null_name);
+        let mut out: VkDevice = std::ptr::null_mut();
+        // SAFETY: null_entry_info points to a valid 1-element slice holding a null string pointer.
+        assert_eq!(
+            unsafe { vkCreateDevice(present_phys, &null_entry_info as *const _ as *const c_void, std::ptr::null(), &mut out) },
+            VK_ERROR_EXTENSION_NOT_PRESENT,
+        );
+        let overlong = [b'A' as c_char; VK_MAX_EXTENSION_NAME_SIZE + 8];
+        let overlong_ptrs = [overlong.as_ptr()];
+        let overlong_info = ash::vk::DeviceCreateInfo::default().enabled_extension_names(&overlong_ptrs);
+        // SAFETY: overlong has >= VK_MAX_EXTENSION_NAME_SIZE readable bytes without NUL.
+        assert_eq!(
+            unsafe { vkCreateDevice(present_phys, &overlong_info as *const _ as *const c_void, std::ptr::null(), &mut out) },
+            VK_ERROR_EXTENSION_NOT_PRESENT,
+        );
+        let mut null_list_info = ash::vk::DeviceCreateInfo::default();
+        null_list_info.enabled_extension_count = 1;
+        null_list_info.pp_enabled_extension_names = std::ptr::null();
+        // SAFETY: null_list_info is a live VkDeviceCreateInfo; null pointer list is checked before deref.
+        assert_eq!(
+            unsafe { vkCreateDevice(present_phys, &null_list_info as *const _ as *const c_void, std::ptr::null(), &mut out) },
+            VK_ERROR_INITIALIZATION_FAILED,
+        );
+        let mut huge_count_info = ash::vk::DeviceCreateInfo::default();
+        huge_count_info.enabled_extension_count = MAX_DEVICE_EXTENSION_REQUESTS + 1;
+        huge_count_info.pp_enabled_extension_names = swapchain_ext.as_ptr();
+        // SAFETY: huge_count_info is rejected by MAX_DEVICE_EXTENSION_REQUESTS before indexing.
+        assert_eq!(
+            unsafe { vkCreateDevice(present_phys, &huge_count_info as *const _ as *const c_void, std::ptr::null(), &mut out) },
+            VK_ERROR_EXTENSION_NOT_PRESENT,
+        );
+    }
+
+    #[test]
+    fn surface_support_reconciles_with_negotiated_presentation_capability() {
+        let mut present_inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: false,
+            checked_graphics: false,
+            vertex_color: false,
+            can_present: true,
+            devices: Vec::new(),
+        };
+        let present_pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: aqueduct_gpu::backends::GpuVendor::Software,
+            backend_generation: 0,
+            instance: &mut present_inst as *mut AtriumInstance,
+        };
+        let present_phys = &present_pd as *const _ as *mut _;
+
+        let mut headless_inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: true,
+            checked_graphics: true,
+            vertex_color: true,
+            can_present: false,
+            devices: Vec::new(),
+        };
+        let headless_pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: aqueduct_gpu::backends::GpuVendor::Amd,
+            backend_generation: 0x1201,
+            instance: &mut headless_inst as *mut AtriumInstance,
+        };
+        let headless_phys = &headless_pd as *const _ as *mut _;
+
+        let mut supported = 99u32;
+        // SAFETY: present_phys is live and supported is writable.
+        assert_eq!(unsafe { vkGetPhysicalDeviceSurfaceSupportKHR(present_phys, 0, 7, &mut supported) }, VK_SUCCESS);
+        assert_eq!(supported, VK_TRUE);
+
+        // Out-of-range queue family and null surface report VK_FALSE even on presenting device.
+        // SAFETY: present_phys is live and supported is writable.
+        assert_eq!(unsafe { vkGetPhysicalDeviceSurfaceSupportKHR(present_phys, 1, 7, &mut supported) }, VK_SUCCESS);
+        assert_eq!(supported, VK_FALSE);
+        // SAFETY: present_phys is live and supported is writable.
+        assert_eq!(unsafe { vkGetPhysicalDeviceSurfaceSupportKHR(present_phys, 0, 0, &mut supported) }, VK_SUCCESS);
+        assert_eq!(supported, VK_FALSE);
+
+        // Non-presenting backend reports VK_FALSE even for queue family 0 and valid surface.
+        // SAFETY: headless_phys is live and supported is writable.
+        assert_eq!(unsafe { vkGetPhysicalDeviceSurfaceSupportKHR(headless_phys, 0, 7, &mut supported) }, VK_SUCCESS);
+        assert_eq!(supported, VK_FALSE);
     }
 
     #[test]
