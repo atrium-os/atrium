@@ -1511,6 +1511,14 @@ extension review, paired with [atrium-bundle-format.md](atrium-bundle-format.md#
   decisions, and a running v1 generation + held v1 output lease surviving v2/v3 installs, a second
   title on v1, interrupted v4 install recovery, and v3→v2 rollback before GC reclaims v1 upon
   output lease retirement.
+- **Preview, dev launch, and signed export parity (P2 #5)**: vendor authority snapshots support
+  explicit `allow_preview` and `allow_development` flags; `resolve_project_launch` returns
+  `ProjectLaunchOutcome::Authorized` or an explicit valid `Unsupported` outcome (missing
+  launcher project binding, vendor-disallowed preview/dev, or ungranted project) while failing
+  closed on cross-project reuse or tampering; `write_export_declaration` pins verified artifacts
+  and release grants into unsigned export trees without holding signing keys, verified by host
+  tests for clean editor-free `.insula` installs, two-project publisher isolation, and explicit
+  unsupported preview handling.
 
 ## 15. Decisions, with recommendations
 

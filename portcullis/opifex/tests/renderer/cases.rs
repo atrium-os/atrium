@@ -1267,6 +1267,371 @@ fn running_v1_through_v2_v3_sibling_interrupted_install_rollback_and_output_leas
     assert!(obj(&h3).exists(), "rollback v3 object must remain");
 }
 
+fn authority_toml_with_dev_policy(
+    ns: &str,
+    vendor: &str,
+    pkg_keys: &[&K],
+    grant_keys: &[&K],
+    key_epoch: u64,
+    allow_preview: bool,
+    allow_development: bool,
+    expires: u64,
+) -> Vec<u8> {
+    let policy = serde_json::json!({
+        "namespace": ns,
+        "vendor": vendor,
+        "package_keys": pkg_keys.iter().map(|k| &k.pk).collect::<Vec<_>>(),
+        "grant_keys": grant_keys.iter().map(|k| &k.pk).collect::<Vec<_>>(),
+        "expires": expires,
+        "key_epoch": key_epoch,
+        "active_workers": "finish-current",
+        "allow_preview": allow_preview,
+        "allow_development": allow_development,
+        "withdrawn": [],
+        "withdrawn_packages": [],
+    });
+    toml::to_string(&policy).unwrap().into_bytes()
+}
+
+#[test]
+fn clean_install_of_exported_game_without_editor_and_signing_outside_scripts() {
+    // Clean target machine: no editor installed and no dev keys configured.
+    let w = world("renderer-clean-export");
+    fs::create_dir_all(w.d.join("pubs")).unwrap();
+    let release_signer = key(19);
+    fs::write(w.d.join("pubs/release.pem"), &release_signer.pk).unwrap();
+    fs::write(w.d.join("pubs/game.pem"), &w.plat.pk).unwrap();
+
+    let pkg_k = key(6);
+    let grant_k = key(7);
+    let shared_bytes = b"vendor-shared-export-artifact";
+    let priv_bytes = b"title-private-export-artifact";
+
+    // Provision vendor authority and extension package on clean target (still no editor).
+    renderer::install_authority(
+        &w.daemon.state,
+        NS,
+        &authority_toml_with_dev_policy(NS, VENDOR, &[&pkg_k], &[&grant_k], 1, false, false, EXPIRY),
+    )
+    .unwrap();
+    done(install(&w, NS, "1", None, Some(shared_bytes), &w.plat));
+
+    let src_dir = w.d.join("export-artifacts");
+    fs::create_dir_all(&src_dir).unwrap();
+    let priv_src = src_dir.join("private.f3x");
+    let shared_src = src_dir.join("shared.f3x");
+    let wrong_src = src_dir.join("wrong.f3x");
+    fs::write(&priv_src, priv_bytes).unwrap();
+    fs::write(&shared_src, shared_bytes).unwrap();
+    fs::write(&wrong_src, b"tampered-bytes").unwrap();
+
+    // Helper to create an unsigned export staging tree (as the exporter does before external signing).
+    let make_stage = |name: &str, app_id: &str| {
+        let dir = w.d.join("export-stage").join(name);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        fs::write(dir.join("bin/game"), elf(7)).unwrap();
+        fs::write(dir.join("atrium.toml"), manifest(app_id, "1.0", None)).unwrap();
+        dir
+    };
+
+    // 1. Exporter refuses dev.* app IDs, project/preview fields, tampered bytes, and private file in Shared export.
+    let dev_stage = make_stage("dev-id", "dev.fixture.exported");
+    let priv_dep = dep(Mode::TitlePrivate, NS, priv_bytes);
+    assert!(renderer::write_export_declaration(&dev_stage, &priv_dep, Some(&priv_src))
+        .unwrap_err()
+        .contains("dev.*"));
+
+    let preview_stage = make_stage("preview-leak", A);
+    let (leaked_preview, _) = grant(
+        dep_signed_by(Mode::Shared, NS, shared_bytes, &pkg_k),
+        &grant_k,
+        &publisher(&release_signer),
+        A,
+        &format!("project:{}", oc::hex(&[0xAA; 32])),
+        Use::Preview,
+    );
+    assert!(renderer::write_export_declaration(&preview_stage, &leaked_preview, Some(&shared_src))
+        .unwrap_err()
+        .contains("project preview or development"));
+
+    let bad_bytes_stage = make_stage("bad-bytes", A);
+    assert!(renderer::write_export_declaration(&bad_bytes_stage, &priv_dep, Some(&wrong_src))
+        .unwrap_err()
+        .contains("differ from declared digest"));
+
+    let (shared_dep, _) = grant(
+        dep_signed_by(Mode::Shared, NS, shared_bytes, &pkg_k),
+        &grant_k,
+        &publisher(&release_signer),
+        A,
+        "side-load",
+        Use::Release,
+    );
+    let stray_priv_stage = make_stage("stray-private", A);
+    fs::write(stray_priv_stage.join("renderer.f3x"), shared_bytes).unwrap();
+    assert!(renderer::write_export_declaration(&stray_priv_stage, &shared_dep, Some(&shared_src))
+        .unwrap_err()
+        .contains("must not bundle a private renderer.f3x"));
+
+    // 2. Clean Shared export: exporter records exact digest & grant WITHOUT any signing key,
+    //    then external signer signs & packs into an .insula archive installed on the clean target.
+    let shared_stage = make_stage("shared-clean", A);
+    let digest = renderer::write_export_declaration(&shared_stage, &shared_dep, Some(&shared_src)).unwrap();
+    assert_eq!(digest, <[u8; 32]>::from(Sha256::digest(shared_bytes)));
+    opifex::app::pack(&shared_stage, Some(&release_signer.sk)).unwrap();
+    let archive_bytes = opifex::archive::pack(&shared_stage).unwrap();
+    let archive_path = w.d.join("shared-export.insula");
+    fs::write(&archive_path, &archive_bytes).unwrap();
+    done(ask(
+        &w,
+        0,
+        Request::InstallLocal {
+            path: archive_path.display().to_string(),
+        },
+    ));
+    let pin = renderer::open_release(&w.daemon.root, &w.daemon.state, A, &revision(&w, A), &w.daemon.trust).unwrap();
+    assert_eq!(bytes(&pin.file), shared_bytes);
+    assert_eq!(pin.namespace, NS);
+    assert_eq!(pin.receipt.purpose, Use::Release);
+
+    // 3. Clean TitlePrivate export: exporter writes verified renderer.f3x + manifest,
+    //    external signer signs & packs, clean target installs & runs with zero editor presence.
+    let priv_stage = make_stage("private-clean", B);
+    let priv_digest = renderer::write_export_declaration(&priv_stage, &priv_dep, Some(&priv_src)).unwrap();
+    assert_eq!(priv_digest, <[u8; 32]>::from(Sha256::digest(priv_bytes)));
+    opifex::app::pack(&priv_stage, Some(&release_signer.sk)).unwrap();
+    let priv_archive = w.d.join("private-export.insula");
+    fs::write(&priv_archive, opifex::archive::pack(&priv_stage).unwrap()).unwrap();
+    done(ask(
+        &w,
+        0,
+        Request::InstallLocal {
+            path: priv_archive.display().to_string(),
+        },
+    ));
+    let pin_b = renderer::open_release(&w.daemon.root, &w.daemon.state, B, &revision(&w, B), &w.daemon.trust).unwrap();
+    assert_eq!(bytes(&pin_b.file), priv_bytes);
+    assert_eq!(pin_b.receipt.purpose, Use::Release);
+}
+
+#[test]
+fn two_projects_under_same_editor_publisher_only_authorized_project_previews() {
+    let w = world("renderer-two-projects");
+    fs::create_dir_all(w.d.join("pubs")).unwrap();
+    fs::write(w.d.join("pubs/game.pem"), &w.plat.pk).unwrap();
+
+    let pkg_k = key(6);
+    let grant_k = key(7);
+    let editor_machine = key(9);
+    let devdir = w.d.join("devkey");
+    fs::create_dir_all(&devdir).unwrap();
+    fs::write(devdir.join("public.pem"), &editor_machine.pk).unwrap();
+    let trust = portcullis_trust::Trust::new(w.d.join("pubs"), true).with_dev_dir(devdir);
+
+    let ext_bytes = b"restricted-vendor-shader-bytes";
+    done(install(&w, NS, "1", None, Some(ext_bytes), &w.plat));
+    renderer::install_authority(
+        &w.daemon.state,
+        NS,
+        &authority_toml_with_dev_policy(NS, VENDOR, &[&pkg_k], &[&grant_k], 1, true, true, EXPIRY),
+    )
+    .unwrap();
+
+    let dev_id = "dev.editor.preview";
+    let tree = w.daemon.root.join("apps").join(dev_id);
+    fs::create_dir_all(&tree).unwrap();
+
+    let project_a = [0xAA; 32];
+    let project_b = [0xBB; 32];
+    let source_a = format!("project:{}", oc::hex(&project_a));
+    let (grant_a_preview, _) = grant(
+        dep_signed_by(Mode::Shared, NS, ext_bytes, &pkg_k),
+        &grant_k,
+        &publisher(&editor_machine),
+        dev_id,
+        &source_a,
+        Use::Preview,
+    );
+    sign_project_manifest(&tree, dev_id, &grant_a_preview, &editor_machine);
+
+    // Authorized project A previews the restricted operation cleanly.
+    match renderer::resolve_project_launch(
+        &w.daemon.root,
+        &w.daemon.state,
+        dev_id,
+        Some(project_a),
+        Use::Preview,
+        &trust,
+    )
+    .unwrap()
+    {
+        renderer::ProjectLaunchOutcome::Authorized(pin) => {
+            assert_eq!(bytes(&pin.file), ext_bytes);
+            assert_eq!(pin.namespace, NS);
+            assert_eq!(pin.receipt.purpose, Use::Preview);
+        }
+        other => panic!("expected Authorized for project A, got {other:?}"),
+    }
+
+    // Sibling project B under the SAME editor publisher is refused on project A's manifest.
+    assert!(renderer::resolve_project_launch(
+        &w.daemon.root,
+        &w.daemon.state,
+        dev_id,
+        Some(project_b),
+        Use::Preview,
+        &trust,
+    )
+    .is_err());
+
+    // Even if the editor re-signs the manifest with project B's token, the vendor grant signature fails.
+    let mut retargeted = grant_a_preview.clone();
+    retargeted.project = Some(oc::hex(&project_b));
+    sign_project_manifest(&tree, dev_id, &retargeted, &editor_machine);
+    assert!(renderer::resolve_project_launch(
+        &w.daemon.root,
+        &w.daemon.state,
+        dev_id,
+        Some(project_b),
+        Use::Preview,
+        &trust,
+    )
+    .unwrap_err()
+    .contains("untrusted renderer signature"));
+
+    // Project A's preview grant cannot be used for Development (explicit Unsupported) or Release (Err).
+    sign_project_manifest(&tree, dev_id, &grant_a_preview, &editor_machine);
+    assert!(matches!(
+        renderer::resolve_project_launch(
+            &w.daemon.root,
+            &w.daemon.state,
+            dev_id,
+            Some(project_a),
+            Use::Development,
+            &trust,
+        )
+        .unwrap(),
+        renderer::ProjectLaunchOutcome::Unsupported { .. }
+    ));
+    assert!(renderer::resolve_project_launch(
+        &w.daemon.root,
+        &w.daemon.state,
+        dev_id,
+        Some(project_a),
+        Use::Release,
+        &trust,
+    )
+    .is_err());
+}
+
+#[test]
+fn unsupported_preview_returns_explicit_unsupported_outcome_without_fallback_or_leak() {
+    let w = world("renderer-unsupported-preview");
+    fs::create_dir_all(w.d.join("pubs")).unwrap();
+    fs::write(w.d.join("pubs/game.pem"), &w.plat.pk).unwrap();
+
+    let pkg_k = key(6);
+    let grant_k = key(7);
+    let editor_machine = key(9);
+    let devdir = w.d.join("devkey");
+    fs::create_dir_all(&devdir).unwrap();
+    fs::write(devdir.join("public.pem"), &editor_machine.pk).unwrap();
+    let trust = portcullis_trust::Trust::new(w.d.join("pubs"), true).with_dev_dir(devdir);
+
+    let ext_bytes = b"vendor-policy-gated-shader";
+    done(install(&w, NS, "1", None, Some(ext_bytes), &w.plat));
+    renderer::install_authority(
+        &w.daemon.state,
+        NS,
+        &authority_toml_with_dev_policy(NS, VENDOR, &[&pkg_k], &[&grant_k], 1, true, true, EXPIRY),
+    )
+    .unwrap();
+
+    let dev_id = "dev.editor.sandbox";
+    let tree = w.daemon.root.join("apps").join(dev_id);
+    fs::create_dir_all(&tree).unwrap();
+    let project = [0xCC; 32];
+    let source = format!("project:{}", oc::hex(&project));
+
+    // 1. No launcher-attested project binding (`None`) -> explicit Unsupported outcome.
+    let ungranted_dep = dep_signed_by(Mode::Shared, NS, ext_bytes, &pkg_k);
+    sign_project_manifest(&tree, dev_id, &ungranted_dep, &editor_machine);
+    assert!(matches!(
+        renderer::resolve_project_launch(&w.daemon.root, &w.daemon.state, dev_id, None, Use::Preview, &trust).unwrap(),
+        renderer::ProjectLaunchOutcome::Unsupported { ref reason } if reason.contains("project identity binding")
+    ));
+
+    // 2. Shared manifest with no preview grant provisioned -> explicit Unsupported outcome (no fallback).
+    assert!(matches!(
+        renderer::resolve_project_launch(&w.daemon.root, &w.daemon.state, dev_id, Some(project), Use::Preview, &trust).unwrap(),
+        renderer::ProjectLaunchOutcome::Unsupported { ref reason } if reason.contains("no vendor preview grant")
+    ));
+
+    // 3. Vendor authority disables `allow_preview` while still permitting `allow_development` and `Release`.
+    let (preview_dep, _) = grant(
+        dep_signed_by(Mode::Shared, NS, ext_bytes, &pkg_k),
+        &grant_k,
+        &publisher(&editor_machine),
+        dev_id,
+        &source,
+        Use::Preview,
+    );
+    let (dev_dep, _) = grant(
+        dep_signed_by(Mode::Shared, NS, ext_bytes, &pkg_k),
+        &grant_k,
+        &publisher(&editor_machine),
+        dev_id,
+        &source,
+        Use::Development,
+    );
+    let (rel_dep, _) = grant(
+        dep_signed_by(Mode::Shared, NS, ext_bytes, &pkg_k),
+        &grant_k,
+        &publisher(&w.plat),
+        A,
+        "side-load",
+        Use::Release,
+    );
+    done(install(&w, A, "1", Some(&rel_dep), None, &w.plat));
+
+    renderer::install_authority(
+        &w.daemon.state,
+        NS,
+        &authority_toml_with_dev_policy(NS, VENDOR, &[&pkg_k], &[&grant_k], 2, false, true, EXPIRY),
+    )
+    .unwrap();
+    sign_project_manifest(&tree, dev_id, &preview_dep, &editor_machine);
+    assert!(matches!(
+        renderer::resolve_project_launch(&w.daemon.root, &w.daemon.state, dev_id, Some(project), Use::Preview, &trust).unwrap(),
+        renderer::ProjectLaunchOutcome::Unsupported { ref reason } if reason.contains("preview use not permitted")
+    ));
+    assert!(renderer::pin_project(&w.daemon.root, &w.daemon.state, dev_id, project, Use::Preview, &trust)
+        .unwrap_err()
+        .contains("preview use not permitted"));
+
+    // Development (Play) and signed Release still work under `allow_preview = false, allow_development = true`.
+    sign_project_manifest(&tree, dev_id, &dev_dep, &editor_machine);
+    assert!(matches!(
+        renderer::resolve_project_launch(&w.daemon.root, &w.daemon.state, dev_id, Some(project), Use::Development, &trust).unwrap(),
+        renderer::ProjectLaunchOutcome::Authorized(pin) if bytes(&pin.file) == ext_bytes
+    ));
+    assert_eq!(bytes(&open(&w, A, &revision(&w, A)).unwrap().0), ext_bytes);
+
+    // 4. Vendor authority disables both `allow_preview` and `allow_development`: Development becomes Unsupported, Release still works.
+    renderer::install_authority(
+        &w.daemon.state,
+        NS,
+        &authority_toml_with_dev_policy(NS, VENDOR, &[&pkg_k], &[&grant_k], 3, false, false, EXPIRY),
+    )
+    .unwrap();
+    assert!(matches!(
+        renderer::resolve_project_launch(&w.daemon.root, &w.daemon.state, dev_id, Some(project), Use::Development, &trust).unwrap(),
+        renderer::ProjectLaunchOutcome::Unsupported { ref reason } if reason.contains("development use not permitted")
+    ));
+    assert_eq!(bytes(&open(&w, A, &revision(&w, A)).unwrap().0), ext_bytes);
+}
+
 #[cfg(target_os = "freebsd")]
 #[path = "mounted.rs"]
 mod mounted;

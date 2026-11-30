@@ -71,6 +71,10 @@ pub enum ActiveWorkerDecision {
     Terminate { reason: String },
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Authority {
@@ -84,8 +88,16 @@ struct Authority {
     key_epoch: u64,
     #[serde(default)]
     active_workers: ActiveWorkerPolicy,
+    /// Whether the vendor permits editor `preview` launches under this authority.
+    #[serde(default = "default_true")]
+    allow_preview: bool,
+    /// Whether the vendor permits `development` (Play/debug) launches under this authority.
+    #[serde(default = "default_true")]
+    allow_development: bool,
     #[serde(default)]
     withdrawn: BTreeSet<String>,
+    /// Withdrawn extension package digests (`sha256:<64 hex>` or `<64 hex>`),
+    /// blocking both `public` and `shared` releases referencing those bytes.
     #[serde(default)]
     withdrawn_packages: BTreeSet<String>,
 }
@@ -97,6 +109,8 @@ struct ParsedAuthority {
     expires: u64,
     key_epoch: u64,
     active_workers: ActiveWorkerPolicy,
+    allow_preview: bool,
+    allow_development: bool,
     withdrawn_grants: BTreeSet<[u8; 32]>,
     withdrawn_packages: BTreeSet<[u8; 32]>,
 }
@@ -149,6 +163,8 @@ fn parse_authority(raw: &[u8], namespace: &str) -> Result<ParsedAuthority> {
         expires: policy.expires,
         key_epoch: policy.key_epoch,
         active_workers: policy.active_workers,
+        allow_preview: policy.allow_preview,
+        allow_development: policy.allow_development,
         withdrawn_grants,
         withdrawn_packages,
     })
@@ -336,6 +352,15 @@ fn verify_against_policy(
 ) -> Result<()> {
     if policy.withdrawn_packages.contains(digest) {
         return Err("withdrawn renderer package".into());
+    }
+    match purpose {
+        Use::Preview if !policy.allow_preview => {
+            return Err("preview use not permitted by vendor authority".into());
+        }
+        Use::Development if !policy.allow_development => {
+            return Err("development use not permitted by vendor authority".into());
+        }
+        _ => (),
     }
     signature(
         dep.package_signature.as_ref(),
@@ -798,6 +823,7 @@ fn create_lease(
 }
 
 /// Capability handed to one renderer generation by its supervisor.
+#[derive(Debug)]
 pub struct Pinned {
     pub file: File,
     pub digest: [u8; 32],
@@ -1012,6 +1038,268 @@ pub fn pin_project(
             key_epoch: eval.key_epoch,
         },
     })
+}
+
+/// Structured outcome for project preview / development launch resolution.
+/// Distinguishes explicit unsupported preview/development from hard verification
+/// failures so callers record unsupported preview as a valid outcome instead of
+/// silently falling back or leaking another project's grant.
+#[derive(Debug)]
+pub enum ProjectLaunchOutcome {
+    /// Project is explicitly authorized for this purpose and holds the verified
+    /// read-only artifact capability.
+    Authorized(Pinned),
+    /// Preview or development use of this extension is explicitly unsupported
+    /// (for example: no launcher-attested project binding, vendor authority
+    /// disallows preview/development, or the manifest carries no grant for this
+    /// non-release purpose).
+    Unsupported { reason: String },
+}
+
+/// Resolve a project preview or development launch, recording unsupported
+/// preview as an explicit valid outcome while failing closed (`Err`) on
+/// tampering, cross-project token mismatch, unsigned dev builds, expired or
+/// withdrawn authority, or forged vendor signatures.
+pub fn resolve_project_launch(
+    root: &Path,
+    state: &Path,
+    app_id: &str,
+    project: Option<[u8; 32]>,
+    purpose: Use,
+    trust: &portcullis_trust::Trust,
+) -> Result<ProjectLaunchOutcome> {
+    if purpose == Use::Release
+        || !portcullis_trust::is_dev(app_id)
+        || !portcullis_toml::validate::is_valid_app_id(app_id)
+        || app_id.len() > 128
+    {
+        return Err("invalid dev launch identity".into());
+    }
+    let Some(project) = project else {
+        return Ok(ProjectLaunchOutcome::Unsupported {
+            reason: format!(
+                "{} launch requires a launcher-attested project identity binding",
+                purpose.name()
+            ),
+        });
+    };
+    let _lock = portcullis_mounts::revision_lock(root, false).map_err(msg)?;
+    let tree = root.join("apps").join(app_id);
+    let bytes = bounded(opened(&tree.join("atrium.toml")).map_err(msg)?, 1024 * 1024)?;
+    let text = std::str::from_utf8(&bytes).map_err(msg)?;
+    let m = Manifest::from_str(text).map_err(|e| format!("{e:?}"))?;
+    if m.app.id != app_id
+        || !matches!(
+            m.capabilities.graphics.as_deref(),
+            Some("fresco" | "fresco-socket" | "vulkan" | "vulkan-socket")
+        )
+    {
+        return Err("dev manifest identity or graphics grant mismatch".into());
+    }
+    let publisher = trust
+        .verify_publisher(&tree, text, portcullis_trust::Demand::Required)?
+        .ok_or("unsigned dev launch")?;
+    let publisher_hex = content::hex(&publisher);
+    let dep = artifact(&m).ok_or("project has no renderer declaration")?;
+    let expected_project = content::hex(&project);
+
+    // If a shared/public vendor authority explicitly disallows this purpose,
+    // record it as an explicit unsupported outcome rather than a silent fallback.
+    if dep.mode != RendererMode::TitlePrivate {
+        let policy = load_authority(state, &dep.namespace)?;
+        if purpose == Use::Preview && !policy.allow_preview {
+            return Ok(ProjectLaunchOutcome::Unsupported {
+                reason: "preview use not permitted by vendor authority".into(),
+            });
+        }
+        if purpose == Use::Development && !policy.allow_development {
+            return Ok(ProjectLaunchOutcome::Unsupported {
+                reason: "development use not permitted by vendor authority".into(),
+            });
+        }
+    }
+
+    // A manifest that carries no project/purpose preview grant yet (e.g., an
+    // ungranted shared preview or a release-only manifest) is an explicit
+    // unsupported preview outcome, provided it does not claim another project's token.
+    if dep.project.is_none() && dep.purpose.is_none() && dep.grant_signature.is_none() && dep.mode == RendererMode::Shared {
+        return Ok(ProjectLaunchOutcome::Unsupported {
+            reason: format!("no vendor {} grant provisioned for this project", purpose.name()),
+        });
+    }
+    if dep.project.as_deref() == Some(expected_project.as_str())
+        && dep.purpose.is_some()
+        && dep.purpose.as_deref() != Some(purpose.name())
+    {
+        return Ok(ProjectLaunchOutcome::Unsupported {
+            reason: format!(
+                "project grant is scoped to {:?}, not {:?}",
+                dep.purpose.as_deref().unwrap_or(""),
+                purpose.name()
+            ),
+        });
+    }
+
+    let source = format!("project:{expected_project}");
+    let eval = authority(state, dep, &source, &publisher_hex, app_id, purpose)?;
+    let digest = eval.digest;
+    let file = match dep.mode {
+        RendererMode::TitlePrivate => verified_reader(&tree.join("renderer.f3x"), &digest)?,
+        _ => {
+            let pkg_path = root.join("apps").join(&dep.namespace).join("renderer.f3x");
+            match verified_reader(&pkg_path, &digest) {
+                Ok(f) => f,
+                Err(_) => {
+                    let cached = store(state).join("objects").join(content::hex(&digest));
+                    verified_reader(&cached, &digest)?
+                }
+            }
+        }
+    };
+    Ok(ProjectLaunchOutcome::Authorized(Pinned {
+        file,
+        digest,
+        namespace: dep.namespace.clone(),
+        receipt: GenerationReceipt {
+            revision: None,
+            namespace: dep.namespace.clone(),
+            digest,
+            mode: dep.mode,
+            vendor: eval.vendor,
+            source,
+            publisher: publisher_hex,
+            title: app_id.to_string(),
+            purpose,
+            dep: dep.clone(),
+            active_workers: eval.active_workers,
+            key_epoch: eval.key_epoch,
+        },
+    }))
+}
+
+/// Record the exact verified `[bundle.renderer]` declaration (and private
+/// `renderer.f3x` payload for `TitlePrivate` releases) into an un-signed export
+/// staging tree before external signing and packing (`opifex::app::pack`).
+///
+/// Signing authority stays strictly outside project scripts and the exporter:
+/// this function never accepts or uses any signing key, refuses `dev.` app IDs
+/// and non-release project/preview fields, verifies artifact bytes against the
+/// immutable digest, and validates the resulting manifest schema.
+pub fn write_export_declaration(
+    tree: &Path,
+    dep: &RendererDependency,
+    artifact_source: Option<&Path>,
+) -> Result<[u8; 32]> {
+    if dep.project.is_some() || dep.purpose.is_some() {
+        return Err("exported release cannot carry project preview or development fields".into());
+    }
+    if dep.namespace.len() > 128 || !portcullis_toml::validate::is_valid_app_id(&dep.namespace) {
+        return Err("invalid renderer namespace".into());
+    }
+    let digest = portcullis_toml::layer::content_digest(&dep.digest)
+        .ok_or("invalid immutable renderer digest")?;
+    let manifest_path = tree.join("atrium.toml");
+    let raw_manifest = bounded(opened(&manifest_path).map_err(msg)?, 1024 * 1024)?;
+    let text = std::str::from_utf8(&raw_manifest).map_err(msg)?;
+    let existing = Manifest::from_str(text).map_err(|e| format!("{e:?}"))?;
+    if portcullis_trust::is_dev(&existing.app.id) {
+        return Err("exported release cannot use a dev.* app identity".into());
+    }
+    if !matches!(
+        existing.capabilities.graphics.as_deref(),
+        Some("fresco" | "fresco-socket" | "vulkan" | "vulkan-socket")
+    ) {
+        return Err("exported renderer release requires a graphics grant".into());
+    }
+
+    match dep.mode {
+        RendererMode::TitlePrivate => {
+            if dep.package_signature.is_some()
+                || dep.grant_signature.is_some()
+                || dep.expires.is_some()
+            {
+                return Err("private renderer carries vendor activation fields".into());
+            }
+            let src = artifact_source.ok_or("title-private export requires renderer.f3x bytes")?;
+            let bytes = bounded(opened(src).map_err(msg)?, MAX_ARTIFACT)?;
+            if Sha256::digest(&bytes)[..] != digest[..] {
+                return Err("exported renderer bytes differ from declared digest".into());
+            }
+            let dst = tree.join("renderer.f3x");
+            let tmp = tree.join(format!(".renderer.{}.tmp", random_hex16()?));
+            let mut f = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o644)
+                .open(&tmp)
+                .map_err(msg)?;
+            if let Err(e) = f.write_all(&bytes).and_then(|_| f.sync_all()) {
+                let _ = fs::remove_file(&tmp);
+                return Err(msg(e));
+            }
+            if let Err(e) = fs::rename(&tmp, &dst) {
+                let _ = fs::remove_file(&tmp);
+                return Err(msg(e));
+            }
+        }
+        RendererMode::Shared => {
+            if dep.package_signature.is_none()
+                || dep.grant_signature.is_none()
+                || dep.expires.is_none()
+            {
+                return Err("shared renderer export requires package signature, grant signature, and expiry".into());
+            }
+            if let Some(src) = artifact_source {
+                verified_reader(src, &digest)?;
+            }
+            if tree.join("renderer.f3x").try_exists().map_err(msg)? {
+                return Err("shared renderer export must not bundle a private renderer.f3x".into());
+            }
+        }
+        RendererMode::Public => {
+            if dep.package_signature.is_none() {
+                return Err("public renderer export requires vendor package signature".into());
+            }
+            if dep.grant_signature.is_some() || dep.expires.is_some() {
+                return Err("public renderer export cannot carry a title grant".into());
+            }
+            if let Some(src) = artifact_source {
+                verified_reader(src, &digest)?;
+            }
+            if tree.join("renderer.f3x").try_exists().map_err(msg)? {
+                return Err("public renderer export must not bundle a private renderer.f3x".into());
+            }
+        }
+    }
+
+    let mut doc: toml::Table = toml::from_str(text).map_err(msg)?;
+    let bundle = doc
+        .entry("bundle")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut()
+        .ok_or("manifest [bundle] is not a table")?;
+    let dep_val = toml::Value::try_from(dep).map_err(msg)?;
+    bundle.insert("renderer".into(), dep_val);
+    let updated = toml::to_string(&doc).map_err(msg)?;
+    // Re-validate against the real Portcullis manifest schema before replacing atrium.toml.
+    Manifest::from_str(&updated).map_err(|e| format!("{e:?}"))?;
+    let tmp = tree.join(format!(".atrium.toml.{}.tmp", random_hex16()?));
+    let mut f = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o644)
+        .open(&tmp)
+        .map_err(msg)?;
+    if let Err(e) = f.write_all(updated.as_bytes()).and_then(|_| f.sync_all()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(msg(e));
+    }
+    if let Err(e) = fs::rename(&tmp, &manifest_path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(msg(e));
+    }
+    sync(tree)?;
+    Ok(digest)
 }
 
 /// Collect unreferenced revision links while the caller holds the switch lock.
