@@ -38,6 +38,41 @@ pub const MAX_SILENT_REVIEW: usize = 500;
 /// Calendar app ID used to label generic lock-screen reminder counts.
 pub const CALENDAR_APP_ID: &str = "org.atrium.calendar";
 
+/// Default snooze duration offered on an unlocked reminder toast (10 minutes).
+pub const DEFAULT_SNOOZE_SECS: u32 = 600;
+/// Minimum allowed snooze duration in seconds (1 minute).
+pub const MIN_SNOOZE_SECS: u32 = praeco::proto::MIN_SNOOZE_SECS;
+/// Maximum allowed snooze duration in seconds (24 hours).
+pub const MAX_SNOOZE_SECS: u32 = praeco::proto::MAX_SNOOZE_SECS;
+
+/// Request emitted when the user clicks Snooze on an unlocked reminder toast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnoozeRequest {
+    pub id: u64,
+    pub duration_secs: u32,
+}
+
+/// Locally tracked snoozed reminder waiting for its wake deadline.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SnoozedReminder {
+    pub n: Notification,
+    pub wake_at_ms: f64,
+}
+
+/// Outcome of attempting to snooze a reminder on [`Shelf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SnoozeOutcome {
+    /// Refused because authoritative seat is locked, corrupt, inactive, or
+    /// unavailable (fail closed per `SeatState::is_unlocked()`).
+    RefusedLockedOrInactive,
+    /// Refused because duration is outside `[MIN_SNOOZE_SECS, MAX_SNOOZE_SECS]`.
+    InvalidDuration,
+    /// Refused because no active reminder with this `id` exists on this shelf.
+    NotFound,
+    /// Snoozed cleanly and removed from active toasts.
+    Snoozed { wake_at_ms: f64, quiet: bool },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Toast {
     pub n: Notification,
@@ -78,6 +113,8 @@ pub struct DisplayToast {
     pub actions: Vec<Action>,
     pub redacted: bool,
     pub audible: bool,
+    /// True only for an active reminder on a verified unlocked seat.
+    pub can_snooze: bool,
 }
 
 /// Result of attempting to deliver a notification or live reminder to [`Shelf`].
@@ -116,6 +153,8 @@ pub struct Shelf {
     pub toasts: VecDeque<Toast>,
     /// Silent/deferred items held during quiet hours, preserving review state.
     pub silent_review: VecDeque<SilentRecord>,
+    /// Active reminders snoozed on this shelf, bounded to `MAX_TOASTS`.
+    pub snoozed_queue: VecDeque<SnoozedReminder>,
 }
 
 impl Default for Shelf {
@@ -138,6 +177,7 @@ impl Shelf {
             clock: None,
             toasts: VecDeque::new(),
             silent_review: VecDeque::new(),
+            snoozed_queue: VecDeque::new(),
         }
     }
 
@@ -328,6 +368,64 @@ impl Shelf {
         self.withdrawn(id, now)
     }
 
+    /// Snooze an active reminder toast on this shelf.
+    /// Fail-closed: always refused unless `self.seat_state.is_unlocked()` holds,
+    /// `duration_secs` is within `[MIN_SNOOZE_SECS, MAX_SNOOZE_SECS]`, and `id`
+    /// names a currently active reminder belonging to this shelf's user/persona.
+    pub fn snooze_reminder(&mut self, id: u64, duration_secs: u32, now: f64) -> SnoozeOutcome {
+        if !self.seat_state.is_unlocked() {
+            return SnoozeOutcome::RefusedLockedOrInactive;
+        }
+        if !(MIN_SNOOZE_SECS..=MAX_SNOOZE_SECS).contains(&duration_secs) {
+            return SnoozeOutcome::InvalidDuration;
+        }
+        let Some(pos) = self
+            .toasts
+            .iter()
+            .position(|t| t.n.id == id && t.is_reminder && t.n.user == self.user)
+        else {
+            return SnoozeOutcome::NotFound;
+        };
+        if let Some(ref expected) = self.persona_filter {
+            if self.toasts[pos].n.persona != *expected {
+                return SnoozeOutcome::NotFound;
+            }
+        }
+        let Some(toast) = self.toasts.remove(pos) else {
+            return SnoozeOutcome::NotFound;
+        };
+        self.fill(now);
+        let wake_at_ms = now + f64::from(duration_secs) * 1000.0;
+        let quiet = self.is_quiet_for(toast.n.persona.as_deref());
+        if self.snoozed_queue.len() >= MAX_TOASTS {
+            self.snoozed_queue.pop_front();
+        }
+        self.snoozed_queue.push_back(SnoozedReminder {
+            n: toast.n,
+            wake_at_ms,
+        });
+        SnoozeOutcome::Snoozed { wake_at_ms, quiet }
+    }
+
+    /// Re-evaluate any snoozed reminders whose deadline has arrived against the
+    /// current authoritative seat, lock, and quiet-hours policy.
+    pub fn tick_snoozed(&mut self, now: f64) -> Vec<DeliveryOutcome> {
+        let mut ready = Vec::new();
+        let mut remaining = VecDeque::with_capacity(self.snoozed_queue.len());
+        while let Some(item) = self.snoozed_queue.pop_front() {
+            if item.wake_at_ms <= now {
+                ready.push(item);
+            } else {
+                remaining.push_back(item);
+            }
+        }
+        self.snoozed_queue = remaining;
+        ready
+            .into_iter()
+            .map(|item| self.posted_reminder(item.n, now))
+            .collect()
+    }
+
     /// Time out what has been up long enough; bring waiting ones on.
     /// High urgency stays until dismissed. Returns whether anything changed.
     pub fn tick(&mut self, now: f64) -> bool {
@@ -408,6 +506,7 @@ impl Shelf {
                             actions: Vec::new(),
                             redacted: true,
                             audible: false,
+                            can_snooze: false,
                         }
                     })
                     .collect()
@@ -423,6 +522,7 @@ impl Shelf {
                     actions: t.n.actions.clone(),
                     redacted: false,
                     audible: t.audible,
+                    can_snooze: t.is_reminder,
                 })
                 .collect(),
         }
@@ -449,6 +549,8 @@ pub struct ShelfView {
     /// Set by a click on an action: the toast, the action and the press
     /// (the main loop has frescod grant it to the app, tabula.md §5.3).
     pub acted: Mutable<Option<Pressed>>,
+    /// Set by a click on Snooze on an unlocked reminder toast.
+    pub snoozed: Mutable<Option<SnoozeRequest>>,
 }
 
 #[cfg(any(target_os = "freebsd", target_os = "linux"))]
@@ -529,6 +631,24 @@ impl View for ShelfView {
                             }));
                         }));
                     }
+                    ctx.pop();
+                }
+                if toast.can_snooze {
+                    let row = ctx.push(Node::stack(Axis::Horizontal, Rect::ZERO_SIZED, 6.0));
+                    ctx.set_flex(
+                        row,
+                        FlexStyle {
+                            padding: 0.0,
+                            ..FlexStyle::default()
+                        },
+                    );
+                    let (snoozed, id) = (self.snoozed.clone(), toast.id);
+                    ctx.place(Button::secondary("Snooze 10m".to_string()).on_click(move || {
+                        snoozed.set(Some(SnoozeRequest {
+                            id,
+                            duration_secs: DEFAULT_SNOOZE_SECS,
+                        }));
+                    }));
                     ctx.pop();
                 }
             }
@@ -871,6 +991,7 @@ mod tests {
             shelf: Mutable::new(s.clone()),
             dismissed: Mutable::new(None),
             acted: Mutable::new(None),
+            snoozed: Mutable::new(None),
         };
         let (tree, _) = pergola::view::render(&view, pergola::theme::Semantic::LIGHT);
         let texts: Vec<String> = tree
@@ -923,6 +1044,7 @@ mod tests {
             shelf: Mutable::new(s),
             dismissed: Mutable::new(None),
             acted: Mutable::new(None),
+            snoozed: Mutable::new(None),
         };
         let (tree, _) = pergola::view::render(&view, pergola::theme::Semantic::LIGHT);
         let texts: Vec<String> = tree

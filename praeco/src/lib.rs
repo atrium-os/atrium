@@ -26,8 +26,14 @@ pub mod proto {
         /// (`ReminderPost`, postcard). Redacted by Praeco on locked seats and
         /// suppressed during quiet hours.
         pub const POST_REMINDER_DETAIL: u16 = 0x05;
+        /// Subscribers only (unlocked active seat): [`super::SnoozeReminder`].
+        pub const SNOOZE_REMINDER: u16 = 0x06;
         pub const WAIT_REMINDER: u16 = 0x13;
+        /// Posting app: wait for one snooze request targeting its live reminder.
+        pub const WAIT_SNOOZE: u16 = 0x14;
         pub const REMINDER: u16 = 0x82;
+        /// Pushed to a waiting reminder poster when the user snoozes on an unlocked seat.
+        pub const SNOOZED: u16 = 0x83;
         /// `Withdraw { id }`; an app may withdraw only its own.
         pub const WITHDRAW: u16 = 0x01;
         /// v1: a postcard [`super::Post`], with actions; reply as `POST`.
@@ -70,6 +76,12 @@ pub mod proto {
     pub const REMINDER_POST_MAX: usize = 4096;
     /// Maximum cleaned bytes for a reminder location line.
     pub const LOCATION_MAX: usize = 128;
+    /// Minimum allowed reminder snooze duration in seconds (1 minute).
+    pub const MIN_SNOOZE_SECS: u32 = 60;
+    /// Maximum allowed reminder snooze duration in seconds (24 hours).
+    pub const MAX_SNOOZE_SECS: u32 = 24 * 60 * 60;
+    /// Maximum raw wire bytes accepted for `SNOOZE_REMINDER`.
+    pub const SNOOZE_REQUEST_MAX: usize = 64;
 
     /// Detailed live reminder payload (`POST_REMINDER_DETAIL`).
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +90,20 @@ pub mod proto {
         pub title: String,
         pub location: String,
         pub body: String,
+    }
+
+    /// Shelf -> Praeco snooze request (`SNOOZE_REMINDER`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct SnoozeReminder {
+        pub id: u64,
+        pub duration_secs: u32,
+    }
+
+    /// Praeco -> Calendar snooze event (`SNOOZED`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ReminderSnoozed {
+        pub id: u64,
+        pub duration_secs: u32,
     }
 
     /// At most this many actions on a notification.
@@ -555,8 +581,8 @@ pub mod server {
                     reply(&mut conn, m.op, st, 0)?;
                 }
                 op::POST_REMINDER_DETAIL => {
-                    let st = if m.payload.len() > proto::REMINDER_POST_MAX {
-                        status::MALFORMED
+                    let (st, delivered_id) = if m.payload.len() > proto::REMINDER_POST_MAX {
+                        (status::MALFORMED, 0)
                     } else if let Ok(post) = postcard::from_bytes::<proto::ReminderPost>(&m.payload) {
                         match reminders {
                             Some(mailbox) if crate::reminders::fresh(post.due_ms) && mailbox.binding(uid).is_some() => {
@@ -565,15 +591,48 @@ pub mod server {
                                     state.next_id = state.next_id.checked_add(1).ok_or_else(|| io::Error::other("ID limit"))?;
                                     let id = state.next_id;
                                     drop(state);
-                                    mailbox.deliver_detailed(uid, id, &post)
-                                } else { status::RATE_LIMITED }
+                                    let st = mailbox.deliver_detailed(uid, id, &post);
+                                    (st, if st == status::OK { id } else { 0 })
+                                } else { (status::RATE_LIMITED, 0) }
                             }
-                            _ => status::NOT_ALLOWED,
+                            _ => (status::NOT_ALLOWED, 0),
+                        }
+                    } else {
+                        (status::MALFORMED, 0)
+                    };
+                    reply(&mut conn, m.op, st, delivered_id)?;
+                }
+                op::SNOOZE_REMINDER => {
+                    let st = if !shared.subscribers_allowed.contains(&uid) {
+                        status::NOT_ALLOWED
+                    } else if m.payload.len() > proto::SNOOZE_REQUEST_MAX {
+                        status::MALFORMED
+                    } else if let Ok(req) = postcard::from_bytes::<proto::SnoozeReminder>(&m.payload) {
+                        match reminders {
+                            Some(mailbox) => mailbox.snooze(uid, req),
+                            None => status::NOT_ALLOWED,
                         }
                     } else {
                         status::MALFORMED
                     };
                     reply(&mut conn, m.op, st, 0)?;
+                }
+                op::WAIT_SNOOZE => {
+                    let Some(mailbox) = reminders.filter(|_| m.payload.is_empty()) else {
+                        return reply(&mut conn, m.op, status::NOT_ALLOWED, 0);
+                    };
+                    let Some((binding, rx)) = mailbox.wait_snooze(uid) else {
+                        return reply(&mut conn, m.op, status::NOT_ALLOWED, 0);
+                    };
+                    let ready = reply(&mut conn, m.op, status::OK, 0);
+                    let event = ready.as_ref().ok().and_then(|_| rx.recv_timeout(Duration::from_secs(3)).ok());
+                    mailbox.finish_snooze(uid);
+                    ready?;
+                    let mut payload = Vec::new();
+                    if let Some(ev) = event.and_then(|ev| mailbox.prepare_snooze_delivery(uid, &binding, ev)) {
+                        payload = postcard::to_stdvec(&ev).map_err(io::Error::other)?;
+                    }
+                    return conn.send_message(proto::CLASS, op::SNOOZED, flag::ASYNC_EVENT, &payload);
                 }
                 op::WAIT_REMINDER => {
                     let Some(mailbox) = reminders.filter(|_| m.payload.is_empty() && shared.subscribers_allowed.contains(&uid)) else {

@@ -38,11 +38,14 @@ struct Snapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     reminders: Vec<reminders::Alarm>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    series_reminders: Vec<reminders::SeriesAlarm>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     cancelled: Vec<crate::invitation::Cancellation>,
 }
 
 struct UndoState {
     reminders: Vec<reminders::Alarm>,
+    series_reminders: Vec<reminders::SeriesAlarm>,
     receipt: UndoReceipt,
     date: NaiveDate,
     entries: Vec<Entry>,
@@ -82,8 +85,9 @@ impl Store {
                 }
                 let mut snapshot: Snapshot = serde_json::from_slice(&bytes)?;
 
-                if !matches!(snapshot.version, 1..=14)
+                if !matches!(snapshot.version, 1..=15)
                     || !reminders::valid(&snapshot.reminders)
+                    || !reminders::valid_series(&snapshot.series_reminders, &snapshot.entries)
                     || snapshot.cancelled.len() > MAX_ENTRIES
                     || validate_records(&snapshot.entries).is_err()
                 {
@@ -103,6 +107,7 @@ impl Store {
                 entries: Vec::new(),
                 cancelled: Vec::new(),
                 reminders: Vec::new(),
+                series_reminders: Vec::new(),
             },
             Err(e) => return Err(e),
         };
@@ -247,6 +252,8 @@ impl Store {
         CalendarPage {
             meeting_changes: self.outstanding().count(),
             reminders: self.state.reminders.iter().map(|a| a.slot).collect(),
+            series_reminders: self.series_reminder_ids(),
+            muted_series_slots: self.muted_series_slots(),
             undo: None,
             clock_gap: crate::zone::missing_minutes(date, self.viewing_zone()),
             date,
@@ -480,6 +487,7 @@ impl Store {
             receipt,
             date,
             reminders: previous.reminders,
+            series_reminders: previous.series_reminders,
             entries: previous.entries,
             cancelled: previous.cancelled,
         });
@@ -503,6 +511,7 @@ impl Store {
         }
         self.publish_with_reminders(
             alarms,
+            previous.series_reminders.clone(),
             receipt.revision,
             previous.entries.clone(),
             previous.cancelled.clone(),
@@ -524,6 +533,7 @@ impl Store {
     ) -> Result<Snapshot, String> {
         self.publish_with_reminders(
             self.state.reminders.clone(),
+            self.state.series_reminders.clone(),
             revision,
             entries,
             cancelled,
@@ -533,9 +543,11 @@ impl Store {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn publish_with_reminders(
         &mut self,
         mut alarms: Vec<reminders::Alarm>,
+        mut series_alarms: Vec<reminders::SeriesAlarm>,
         revision: u64,
         mut entries: Vec<Entry>,
         mut cancelled: Vec<crate::invitation::Cancellation>,
@@ -571,10 +583,18 @@ impl Store {
         let zone = pinned_zone
             .or(device_zone)
             .or(self.device_available.then_some(chrono_tz::UTC));
-        reminders::reschedule(&mut alarms, &entries, zone, revision);
+        reminders::reschedule(&mut alarms, &mut series_alarms, &entries, zone, revision);
+        let version = if !series_alarms.is_empty() {
+            15
+        } else if !alarms.is_empty() {
+            14
+        } else {
+            13
+        };
         let next = Snapshot {
-            version: if alarms.is_empty() { 13 } else { 14 },
+            version,
             reminders: alarms,
+            series_reminders: series_alarms,
             opening_view,
             cancelled,
             pinned_zone,

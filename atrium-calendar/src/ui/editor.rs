@@ -417,6 +417,28 @@ impl Planner {
             );
             return;
         }
+        if whole && edit.kind == Kind::Weekly {
+            if let Some(page) = self.data.get_cloned() {
+                let series_enabled = page.series_reminder_enabled(edit.id);
+                self.button(
+                    ctx,
+                    345.,
+                    button_y,
+                    255.,
+                    if series_enabled {
+                        "Turn series reminder off"
+                    } else {
+                        "Remind for whole series"
+                    },
+                    Action::SetSeriesReminder {
+                        revision: edit.revision,
+                        id: edit.id,
+                        from_date: edit.shown,
+                        enabled: !series_enabled,
+                    },
+                );
+            }
+        }
         if !whole
             && matches!(
                 edit.kind,
@@ -426,7 +448,7 @@ impl Planner {
             if let Some(page) = self.data.get_cloned() {
                 if let Some(row) = page.on(edit.shown).find(|r| r.id == edit.id) {
                     let slot = atrium_calendar::store::reminders::Slot::for_row(&row, edit.shown);
-                    let enabled = page.reminders.contains(&slot);
+                    let enabled = page.reminder_enabled_for(slot);
                     self.button(
                         ctx,
                         345.,

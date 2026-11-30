@@ -371,3 +371,126 @@ fn shelf_and_praeco_enforce_per_persona_quiet_hours_and_preserve_silent_review()
     );
     assert!(pers_shelf.silent_review_for_persona(Some("work")).is_empty());
 }
+
+#[test]
+fn shelf_and_praeco_snooze_enforce_unlocked_seat_bounds_quiet_wake_and_persona_isolation() {
+    use forum_shelf::{DEFAULT_SNOOZE_SECS, SnoozeOutcome};
+
+    let h = Harness::new("snooze");
+    fs::write(&h.seat, "alice\n").unwrap();
+
+    let mut work_shelf = Shelf::for_persona("alice", Some("work".into()));
+    let mut pers_shelf = Shelf::for_persona("alice", None);
+    work_shelf.refresh_seat(&h.seat);
+    pers_shelf.refresh_seat(&h.seat);
+
+    // Deliver a fresh Work reminder through Praeco.
+    let (tx, rx) = mpsc::channel();
+    let ws = h.work_shelf.clone();
+    let waiter = std::thread::spawn(move || {
+        praeco::reminders::watch(&ws, || {
+            let _ = tx.send(());
+        })
+    });
+    rx.recv().unwrap();
+    let post = ReminderPost {
+        due_ms: now_ms(),
+        title: "Design Sync".into(),
+        location: "Studio C".into(),
+        body: String::new(),
+    };
+    let (st, delivered_id) =
+        praeco::reminders::post_detail_with_id(&h.work_cal, &post).unwrap();
+    assert_eq!(st, status::OK);
+    let received = waiter.join().unwrap().unwrap().expect("live work reminder");
+    assert_eq!(received.id, delivered_id);
+    assert_eq!(
+        work_shelf.posted_reminder(received, 1000.0),
+        DeliveryOutcome::ShownUnlocked { audible: true }
+    );
+    assert!(work_shelf.display_toasts()[0].can_snooze);
+
+    // Invalid durations refused.
+    assert_eq!(
+        work_shelf.snooze_reminder(delivered_id, 59, 1100.0),
+        SnoozeOutcome::InvalidDuration
+    );
+    assert_eq!(
+        work_shelf.snooze_reminder(delivered_id, 86_401, 1100.0),
+        SnoozeOutcome::InvalidDuration
+    );
+
+    // Locked seat: `can_snooze` is false and snooze is refused at both Shelf and Praeco.
+    fs::write(&h.lock, "alice\n").unwrap();
+    work_shelf.refresh_seat(&h.seat);
+    assert!(!work_shelf.display_toasts()[0].can_snooze);
+    assert_eq!(
+        work_shelf.snooze_reminder(delivered_id, DEFAULT_SNOOZE_SECS, 1200.0),
+        SnoozeOutcome::RefusedLockedOrInactive
+    );
+    assert_eq!(
+        praeco::reminders::snooze(&h.work_shelf, delivered_id, DEFAULT_SNOOZE_SECS).unwrap(),
+        status::NOT_ALLOWED
+    );
+
+    // Unlock: Personal shelf cannot snooze Work's reminder.
+    fs::remove_file(&h.lock).unwrap();
+    work_shelf.refresh_seat(&h.seat);
+    assert_eq!(
+        pers_shelf.snooze_reminder(delivered_id, DEFAULT_SNOOZE_SECS, 1300.0),
+        SnoozeOutcome::NotFound
+    );
+    assert_eq!(
+        praeco::reminders::snooze(&h.pers_shelf, delivered_id, DEFAULT_SNOOZE_SECS).unwrap(),
+        status::NOT_ALLOWED
+    );
+
+    // Unlocked Work shelf snoozes cleanly; Calendar watcher receives snooze;
+    // second snooze of same ID is refused (no replay).
+    let (stx, srx) = mpsc::channel();
+    let wc = h.work_cal.clone();
+    let cal_waiter = std::thread::spawn(move || {
+        praeco::reminders::watch_snooze(&wc, || {
+            let _ = stx.send(());
+        })
+    });
+    srx.recv().unwrap();
+    let outcome = work_shelf.snooze_reminder(delivered_id, DEFAULT_SNOOZE_SECS, 1400.0);
+    let expected_wake = 1400.0 + f64::from(DEFAULT_SNOOZE_SECS) * 1000.0;
+    assert_eq!(
+        outcome,
+        SnoozeOutcome::Snoozed {
+            wake_at_ms: expected_wake,
+            quiet: false
+        }
+    );
+    assert!(work_shelf.display_toasts().is_empty());
+    assert_eq!(
+        praeco::reminders::snooze(&h.work_shelf, delivered_id, DEFAULT_SNOOZE_SECS).unwrap(),
+        status::OK
+    );
+    let ev = cal_waiter.join().unwrap().unwrap().expect("snooze event");
+    assert_eq!((ev.id, ev.duration_secs), (delivered_id, DEFAULT_SNOOZE_SECS));
+    assert_eq!(
+        work_shelf.snooze_reminder(delivered_id, DEFAULT_SNOOZE_SECS, 1500.0),
+        SnoozeOutcome::NotFound
+    );
+
+    // If quiet hours become active before wake, tick_snoozed suppresses silently
+    // into Work's silent review instead of showing an intrusive toast.
+    let mut qp = QuietPolicy::default();
+    qp.set_persona(
+        Some("work".into()),
+        QuietWindow {
+            dnd: true,
+            ..QuietWindow::default()
+        },
+    );
+    work_shelf.set_quiet_policy(qp);
+    work_shelf.set_clock(LocalClock::new(0, 21, 0));
+    let outcomes = work_shelf.tick_snoozed(expected_wake);
+    assert_eq!(outcomes, vec![DeliveryOutcome::SuppressedQuiet]);
+    assert!(work_shelf.display_toasts().is_empty());
+    assert_eq!(work_shelf.silent_review_for_persona(Some("work")).len(), 1);
+    assert!(work_shelf.silent_review_for_persona(None).is_empty());
+}

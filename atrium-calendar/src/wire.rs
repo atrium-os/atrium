@@ -36,6 +36,16 @@ pub enum Request {
         shown: NaiveDate,
         enabled: bool,
     },
+    SetSeriesReminder {
+        revision: u64,
+        id: uuid::Uuid,
+        from_date: NaiveDate,
+        enabled: bool,
+    },
+    SnoozeReminder {
+        slot: crate::store::reminders::Slot,
+        duration_secs: i64,
+    },
     PollReminders {
         token: Option<uuid::Uuid>,
     },
@@ -381,6 +391,24 @@ pub fn serve(s: &mut UnixStream, store: &mut Store) -> io::Result<()> {
             }) => store
                 .set_reminder(revision, id, shown, enabled)
                 .map(|()| store.page(shown, Some(CalendarView::Today))),
+            Ok(Request::SetSeriesReminder {
+                revision,
+                id,
+                from_date,
+                enabled,
+            }) => store
+                .set_series_reminder(revision, id, from_date, enabled)
+                .map(|()| store.page(from_date, Some(CalendarView::Today))),
+            Ok(Request::SnoozeReminder {
+                slot,
+                duration_secs,
+            }) => {
+                let now = chrono::Utc::now();
+                let res = store
+                    .snooze_reminder(slot, duration_secs, now)
+                    .map(|_| store.reminder_review(now.timestamp()));
+                return send(s, flag::IS_RESPONSE, &res);
+            }
             Ok(Request::ReminderReview) => {
                 return send(
                     s,

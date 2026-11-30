@@ -74,6 +74,12 @@ pub struct CalendarPage {
     pub meeting_changes: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reminders: Vec<crate::store::reminders::Slot>,
+    /// Whole-series reminder opt-ins `(series_id, from_date)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub series_reminders: Vec<(Uuid, NaiveDate)>,
+    /// Individual slots explicitly muted from an opted-in weekly series.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub muted_series_slots: Vec<crate::store::reminders::Slot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undo: Option<crate::UndoReceipt>,
     pub date: NaiveDate,
@@ -155,5 +161,29 @@ impl CalendarPage {
             revision: self.revision,
             entries: self.entries,
         }
+    }
+
+    /// Whether `slot` currently has a reminder enabled (either explicitly or
+    /// via a whole-series opt-in covering its original date and not muted).
+    pub fn reminder_enabled_for(&self, slot: crate::store::reminders::Slot) -> bool {
+        if self.reminders.contains(&slot) {
+            return true;
+        }
+        if let Some(orig) = slot.original_date() {
+            if self
+                .series_reminders
+                .iter()
+                .any(|&(s, from)| s == slot.event_id() && orig >= from)
+                && !self.muted_series_slots.contains(&slot)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether whole-series reminder opt-in is enabled for `series_id`.
+    pub fn series_reminder_enabled(&self, series_id: Uuid) -> bool {
+        self.series_reminders.iter().any(|&(s, _)| s == series_id)
     }
 }

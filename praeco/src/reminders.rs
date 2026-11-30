@@ -7,7 +7,10 @@
 //! poster's own owner and persona may receive a live reminder. Ordinary
 //! subscription history is independent.
 
-use crate::proto::{self, op, status, Notification, ReminderPost};
+use crate::proto::{
+    self, op, status, Notification, ReminderPost, ReminderSnoozed, SnoozeReminder,
+    MAX_SNOOZE_SECS, MIN_SNOOZE_SECS, SNOOZE_REQUEST_MAX,
+};
 use crate::quiet::{LocalClock, QuietPolicy};
 use crate::seat::{self, SeatState};
 use crate::text;
@@ -18,13 +21,19 @@ use std::io;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Generic title used whenever reminder details are redacted for a locked seat.
 pub const REDACTED_REMINDER_TITLE: &str = "Reminder";
 
 /// Maximum concurrent live-reminder waiters held in memory.
 const MAX_WAITERS: usize = 64;
+
+/// Maximum active delivered reminders eligible for a single-use snooze.
+const MAX_ACTIVE_REMINDERS: usize = 64;
+
+/// How long an active delivered reminder remains eligible for snooze.
+const ACTIVE_REMINDER_TTL: Duration = Duration::from_secs(300);
 
 /// Maximum wire bytes read for a single `op::REMINDER` event.
 const MAX_REMINDER_EVENT_BYTES: usize = 2048;
@@ -89,6 +98,17 @@ struct Waiter {
     tx: mpsc::SyncSender<Notification>,
 }
 
+struct SnoozeWaiter {
+    binding: Binding,
+    tx: mpsc::SyncSender<ReminderSnoozed>,
+}
+
+struct ActiveReminder {
+    poster_uid: u32,
+    binding: Binding,
+    delivered_at: Instant,
+}
+
 pub struct Mailbox {
     registry: String,
     seat_path: PathBuf,
@@ -96,6 +116,8 @@ pub struct Mailbox {
     quiet_override: Mutex<Option<QuietPolicy>>,
     clock_override: Mutex<Option<LocalClock>>,
     waiters: Mutex<BTreeMap<u32, Waiter>>,
+    snooze_waiters: Mutex<BTreeMap<u32, SnoozeWaiter>>,
+    active: Mutex<BTreeMap<u64, ActiveReminder>>,
 }
 
 impl Mailbox {
@@ -124,6 +146,8 @@ impl Mailbox {
             quiet_override: Mutex::new(None),
             clock_override: Mutex::new(None),
             waiters: Mutex::new(BTreeMap::new()),
+            snooze_waiters: Mutex::new(BTreeMap::new()),
+            active: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -291,10 +315,136 @@ impl Mailbox {
                 notice.clone()
             };
             if w.tx.try_send(outbound).is_ok() {
+                drop(waiters);
+                self.record_active(id, uid, poster);
                 return status::OK;
             }
         }
         status::NOT_RUNNING
+    }
+
+    fn record_active(&self, id: u64, poster_uid: u32, binding: Binding) {
+        let Ok(mut active) = self.active.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        active.retain(|_, v| now.saturating_duration_since(v.delivered_at) < ACTIVE_REMINDER_TTL);
+        while active.len() >= MAX_ACTIVE_REMINDERS {
+            let Some(&oldest) = active.keys().next() else {
+                break;
+            };
+            active.remove(&oldest);
+        }
+        active.insert(
+            id,
+            ActiveReminder {
+                poster_uid,
+                binding,
+                delivered_at: now,
+            },
+        );
+    }
+
+    /// Register one bounded wait for snooze requests targeting `uid`'s own reminders.
+    pub(crate) fn wait_snooze(
+        &self,
+        uid: u32,
+    ) -> Option<(Binding, mpsc::Receiver<ReminderSnoozed>)> {
+        let who = self.binding(uid)?;
+        if !self.seat_state(&who.owner).is_active_owner() {
+            return None;
+        }
+        let mut waiters = self.snooze_waiters.lock().ok()?;
+        if waiters.contains_key(&uid) || waiters.len() >= MAX_WAITERS {
+            return None;
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        waiters.insert(
+            uid,
+            SnoozeWaiter {
+                binding: who.clone(),
+                tx,
+            },
+        );
+        Some((who, rx))
+    }
+
+    pub(crate) fn finish_snooze(&self, uid: u32) {
+        if let Ok(mut w) = self.snooze_waiters.lock() {
+            w.remove(&uid);
+        }
+    }
+
+    /// Handle a subscriber's snooze request for an active reminder `req.id`.
+    /// Enforces bounded duration, unlocked authoritative seat (fail closed on
+    /// locked/corrupt/inactive/missing seat), same owner & persona isolation,
+    /// and single-use consumption (no stale replay).
+    pub(crate) fn snooze(&self, by_uid: u32, req: SnoozeReminder) -> u8 {
+        if !(MIN_SNOOZE_SECS..=MAX_SNOOZE_SECS).contains(&req.duration_secs) {
+            return status::MALFORMED;
+        }
+        let Ok(reg) = AppRegistry::load(&self.registry) else {
+            return status::NOT_ALLOWED;
+        };
+        let Some(caller) = binding(&reg, by_uid) else {
+            return status::NOT_ALLOWED;
+        };
+        if !self.seat_state(&caller.owner).is_unlocked() {
+            return status::NOT_ALLOWED;
+        }
+        let target = {
+            let Ok(mut active) = self.active.lock() else {
+                return status::NOT_ALLOWED;
+            };
+            let now = Instant::now();
+            active
+                .retain(|_, v| now.saturating_duration_since(v.delivered_at) < ACTIVE_REMINDER_TTL);
+            let Some(found) = active.get(&req.id) else {
+                return status::NOT_YOURS;
+            };
+            if found.binding.owner != caller.owner || found.binding.persona != caller.persona {
+                return status::NOT_ALLOWED;
+            }
+            let Some(entry) = active.remove(&req.id) else {
+                return status::NOT_YOURS;
+            };
+            entry
+        };
+
+        let Ok(waiters) = self.snooze_waiters.lock() else {
+            return status::NOT_ALLOWED;
+        };
+        if let Some(w) = waiters.get(&target.poster_uid) {
+            if w.binding == target.binding
+                && binding(&reg, target.poster_uid).as_ref() == Some(&target.binding)
+                && w.tx
+                    .try_send(ReminderSnoozed {
+                        id: req.id,
+                        duration_secs: req.duration_secs,
+                    })
+                    .is_ok()
+            {
+                return status::OK;
+            }
+        }
+        status::NOT_RUNNING
+    }
+
+    /// Re-verify binding and unlocked authoritative seat before delivering
+    /// `op::SNOOZED` to the posting app.
+    pub(crate) fn prepare_snooze_delivery(
+        &self,
+        uid: u32,
+        expected: &Binding,
+        ev: ReminderSnoozed,
+    ) -> Option<ReminderSnoozed> {
+        if self.binding(uid).as_ref() != Some(expected) {
+            return None;
+        }
+        if !self.seat_state(&expected.owner).is_unlocked() {
+            return None;
+        }
+        Some(ev)
     }
 
     /// Re-verify freshness, binding, authoritative seat, lock state, and quiet
@@ -321,7 +471,7 @@ impl Mailbox {
     }
 }
 
-fn exchange_status(sock: &Path, operation: u16, payload: &[u8]) -> io::Result<(UnixStream, u8)> {
+fn exchange_reply(sock: &Path, operation: u16, payload: &[u8]) -> io::Result<(UnixStream, u8, u64)> {
     let mut s = UnixStream::connect(sock)?;
     s.set_write_timeout(Some(Duration::from_secs(1)))?;
     s.set_read_timeout(Some(Duration::from_secs(2)))?;
@@ -343,11 +493,15 @@ fn exchange_status(sock: &Path, operation: u16, payload: &[u8]) -> io::Result<(U
     let Some(&st) = p.first() else {
         return Err(io::Error::other("Short live reminder reply"));
     };
-    Ok((s, st))
+    let id_bytes: [u8; 8] = p
+        .get(1..9)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| io::Error::other("Short live reminder reply"))?;
+    Ok((s, st, u64::from_le_bytes(id_bytes)))
 }
 
 fn request(sock: &Path, operation: u16, payload: &[u8]) -> io::Result<UnixStream> {
-    let (s, st) = exchange_status(sock, operation, payload)?;
+    let (s, st, _) = exchange_reply(sock, operation, payload)?;
     if st != status::OK {
         return Err(io::Error::other("Live reminder unavailable"));
     }
@@ -362,6 +516,13 @@ pub fn post(sock: &Path, due_ms: u64) -> io::Result<()> {
 /// Post a detailed live reminder. Returns the Praeco status code (`OK`,
 /// `QUIET`, `NOT_RUNNING`, `NOT_ALLOWED`, `RATE_LIMITED`, or `MALFORMED`).
 pub fn post_detail(sock: &Path, post: &ReminderPost) -> io::Result<u8> {
+    post_detail_with_id(sock, post).map(|(st, _)| st)
+}
+
+/// Post a detailed live reminder, returning `(status, delivered_id)`.
+/// `delivered_id` is non-zero when `status == OK` and can be matched against
+/// a subsequent `watch_snooze` event.
+pub fn post_detail_with_id(sock: &Path, post: &ReminderPost) -> io::Result<(u8, u64)> {
     let payload = postcard::to_stdvec(post)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
     if payload.len() > proto::REMINDER_POST_MAX {
@@ -370,8 +531,52 @@ pub fn post_detail(sock: &Path, post: &ReminderPost) -> io::Result<u8> {
             "Reminder post exceeds maximum size",
         ));
     }
-    let (_, st) = exchange_status(sock, op::POST_REMINDER_DETAIL, &payload)?;
+    let (_, st, id) = exchange_reply(sock, op::POST_REMINDER_DETAIL, &payload)?;
+    Ok((st, id))
+}
+
+/// Shelf: request a bounded snooze on delivered reminder `id`.
+/// Returns the Praeco status (`OK`, `NOT_RUNNING`, `NOT_ALLOWED`, `NOT_YOURS`,
+/// or `MALFORMED`). Always refused on a locked or inactive seat.
+pub fn snooze(sock: &Path, id: u64, duration_secs: u32) -> io::Result<u8> {
+    if !(MIN_SNOOZE_SECS..=MAX_SNOOZE_SECS).contains(&duration_secs) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Snooze duration out of range",
+        ));
+    }
+    let req = SnoozeReminder { id, duration_secs };
+    let payload = postcard::to_stdvec(&req)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    if payload.len() > SNOOZE_REQUEST_MAX {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Snooze request exceeds maximum size",
+        ));
+    }
+    let (_, st, _) = exchange_reply(sock, op::SNOOZE_REMINDER, &payload)?;
     Ok(st)
+}
+
+/// Calendar app: register a bounded wait for one snooze request on its own
+/// delivered reminder.
+pub fn watch_snooze(sock: &Path, ready: impl FnOnce()) -> io::Result<Option<ReminderSnoozed>> {
+    let mut s = request(sock, op::WAIT_SNOOZE, &[])?;
+    ready();
+    s.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut buffer = [0; SNOOZE_REQUEST_MAX];
+    let (h, p) = envelope::read_message(&mut s, &mut buffer)?;
+    if h.opcode_class != proto::CLASS || h.op != op::SNOOZED || h.flags != flag::ASYNC_EVENT {
+        return Err(io::Error::other("Invalid snooze event"));
+    }
+    if p.is_empty() {
+        return Ok(None);
+    }
+    let ev: ReminderSnoozed = postcard::from_bytes(p).map_err(io::Error::other)?;
+    if !(MIN_SNOOZE_SECS..=MAX_SNOOZE_SECS).contains(&ev.duration_secs) {
+        return Err(io::Error::other("Invalid snooze duration"));
+    }
+    Ok(Some(ev))
 }
 
 /// Register a single bounded wait. An empty result lets the shelf reconnect.

@@ -546,3 +546,130 @@ fn reminders_wire_enforces_quiet_hours_and_persona_isolation() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn reminders_wire_snooze_enforces_unlocked_seat_bounds_single_use_and_persona_isolation() {
+    const WORK_CAL: u32 = 2031;
+    const WORK_SHELF: u32 = 2032;
+    const PERS_SHELF: u32 = 2033;
+    const OTHER_APP: u32 = 2034;
+    let (dir, reg, seat, _quiet) = temp_reminder_env("snooze");
+    let lock = praeco::seat::locked_path(&seat);
+    std::fs::write(
+        &reg,
+        format!(
+            "{WORK_CAL} alice org.atrium.calendar persona=work\n\
+             {WORK_SHELF} alice org.atrium.forum-shelf persona=work\n\
+             {PERS_SHELF} alice org.atrium.forum-shelf\n\
+             {OTHER_APP} alice com.example.other persona=work\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(&seat, "alice\n").unwrap();
+
+    let s = Shared::new(Box::new(|_| None), vec![WORK_SHELF, PERS_SHELF]);
+    let mailbox = std::sync::Arc::new(praeco::reminders::Mailbox::with_policy(
+        reg.to_str().unwrap().to_owned(),
+        seat.clone(),
+        None,
+    ));
+
+    // Deliver one live reminder to Work shelf.
+    let mut work_shelf = reminder_conn(&s, &mailbox, WORK_SHELF);
+    assert_eq!(rpc(&mut work_shelf, op::WAIT_REMINDER, &[]).0, status::OK);
+    let mut work_cal = reminder_conn(&s, &mailbox, WORK_CAL);
+    let post = proto::ReminderPost {
+        due_ms: now_ms(),
+        title: "Snooze Target".into(),
+        location: "Room 3".into(),
+        body: String::new(),
+    };
+    let (st, delivered_id) = rpc(
+        &mut work_cal,
+        op::POST_REMINDER_DETAIL,
+        &postcard::to_stdvec(&post).unwrap(),
+    );
+    assert_eq!(st, status::OK);
+    assert_ne!(delivered_id, 0);
+    let delivered = recv_reminder_event(&mut work_shelf).expect("live reminder");
+    assert_eq!(delivered.id, delivered_id);
+
+    let snooze_bytes = |id: u64, secs: u32| {
+        postcard::to_stdvec(&proto::SnoozeReminder {
+            id,
+            duration_secs: secs,
+        })
+        .unwrap()
+    };
+
+    // Non-subscriber refused.
+    let mut other = reminder_conn(&s, &mailbox, OTHER_APP);
+    assert_eq!(
+        rpc(&mut other, op::SNOOZE_REMINDER, &snooze_bytes(delivered_id, 600)).0,
+        status::NOT_ALLOWED
+    );
+
+    // Oversized / out-of-range duration refused with MALFORMED.
+    let mut ws_ctrl = reminder_conn(&s, &mailbox, WORK_SHELF);
+    assert_eq!(
+        rpc(&mut ws_ctrl, op::SNOOZE_REMINDER, &vec![0u8; proto::SNOOZE_REQUEST_MAX + 1]).0,
+        status::MALFORMED
+    );
+    assert_eq!(
+        rpc(&mut ws_ctrl, op::SNOOZE_REMINDER, &snooze_bytes(delivered_id, 59)).0,
+        status::MALFORMED
+    );
+    assert_eq!(
+        rpc(&mut ws_ctrl, op::SNOOZE_REMINDER, &snooze_bytes(delivered_id, 86_401)).0,
+        status::MALFORMED
+    );
+
+    // Locked seat and corrupt lock file refuse snooze (fail closed).
+    std::fs::write(&lock, "alice\n").unwrap();
+    assert_eq!(
+        rpc(&mut ws_ctrl, op::SNOOZE_REMINDER, &snooze_bytes(delivered_id, 600)).0,
+        status::NOT_ALLOWED
+    );
+    std::fs::write(&lock, [0xff, 0xfe]).unwrap();
+    assert_eq!(
+        rpc(&mut ws_ctrl, op::SNOOZE_REMINDER, &snooze_bytes(delivered_id, 600)).0,
+        status::NOT_ALLOWED
+    );
+    std::fs::remove_file(&lock).unwrap();
+
+    // Personal shelf cannot snooze Work's reminder (persona isolation, does not consume ID).
+    let mut pers_ctrl = reminder_conn(&s, &mailbox, PERS_SHELF);
+    assert_eq!(
+        rpc(&mut pers_ctrl, op::SNOOZE_REMINDER, &snooze_bytes(delivered_id, 600)).0,
+        status::NOT_ALLOWED
+    );
+
+    // Unlocked matching Work shelf succeeds and delivers to Work Calendar's WAIT_SNOOZE.
+    let mut cal_snooze = reminder_conn(&s, &mailbox, WORK_CAL);
+    assert_eq!(rpc(&mut cal_snooze, op::WAIT_SNOOZE, &[]).0, status::OK);
+    assert_eq!(
+        rpc(&mut ws_ctrl, op::SNOOZE_REMINDER, &snooze_bytes(delivered_id, 600)).0,
+        status::OK
+    );
+    let m = cal_snooze
+        .recv_message_or_timeout(Duration::from_secs(5))
+        .unwrap()
+        .expect("snooze event");
+    assert_eq!(m.op, op::SNOOZED);
+    let ev: proto::ReminderSnoozed = postcard::from_bytes(&m.payload).unwrap();
+    assert_eq!(
+        ev,
+        proto::ReminderSnoozed {
+            id: delivered_id,
+            duration_secs: 600
+        }
+    );
+
+    // Replaying the same delivered ID is refused (single-use, no stale replay).
+    assert_eq!(
+        rpc(&mut ws_ctrl, op::SNOOZE_REMINDER, &snooze_bytes(delivered_id, 600)).0,
+        status::NOT_YOURS
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

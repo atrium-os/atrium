@@ -166,11 +166,13 @@ mod desktop {
         let dismissed = Mutable::with_dirty(None, dirty.clone());
         let width = Mutable::with_dirty(window.width, dirty.clone());
         let acted = Mutable::with_dirty(None, dirty.clone());
+        let snoozed = Mutable::with_dirty(None, dirty.clone());
         let view = ShelfView {
             w: width.clone(),
             shelf: shelf.clone(),
             dismissed: dismissed.clone(),
             acted: acted.clone(),
+            snoozed: snoozed.clone(),
         };
         let mut app = App::new_with_flag(view, dirty);
         let t0 = Instant::now();
@@ -218,11 +220,31 @@ mod desktop {
                     }
                 }
             }
+            if let Some(req) = snoozed.get_cloned() {
+                snoozed.set(None);
+                // Snooze is strictly refused while locked or off the active seat.
+                if s.seat_state.is_unlocked() {
+                    if let forum_shelf::SnoozeOutcome::Snoozed { .. } =
+                        s.snooze_reminder(req.id, req.duration_secs, now())
+                    {
+                        let praeco = praeco_path.clone();
+                        std::thread::spawn(move || {
+                            let _ = praeco::reminders::snooze(
+                                Path::new(&praeco),
+                                req.id,
+                                req.duration_secs,
+                            );
+                        });
+                        changed = true;
+                    }
+                }
+            }
             if let Some(id) = dismissed.get_cloned() {
                 s.dismiss(id, now());
                 dismissed.set(None);
                 changed = true;
             }
+            changed |= !s.tick_snoozed(now()).is_empty();
             changed |= s.tick(now());
             if changed {
                 shelf.set(s);

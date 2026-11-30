@@ -41,6 +41,16 @@ enum Action {
         shown: NaiveDate,
         enabled: bool,
     },
+    SetSeriesReminder {
+        revision: u64,
+        id: Uuid,
+        from_date: NaiveDate,
+        enabled: bool,
+    },
+    SnoozeReminder {
+        slot: atrium_calendar::store::reminders::Slot,
+        duration_secs: i64,
+    },
     Undo(atrium_calendar::UndoReceipt),
     Resume,
     Load,
@@ -81,6 +91,7 @@ enum Reply {
     Calendar(CalendarPage),
     Results(Results),
     Change(atrium_calendar::store::meeting_changes::ChangeDetail),
+    Review(atrium_calendar::store::reminders::Review),
 }
 
 struct Planner {
@@ -237,6 +248,34 @@ impl Planner {
                 id,
                 shown,
                 enabled,
+            });
+        }
+        if let Action::SetSeriesReminder {
+            revision,
+            id,
+            from_date,
+            enabled,
+        } = action
+        {
+            self.editor
+                .get_cloned()
+                .ok_or("Open the event first")?
+                .check_saved()?;
+            return Ok(Request::SetSeriesReminder {
+                revision,
+                id,
+                from_date,
+                enabled,
+            });
+        }
+        if let Action::SnoozeReminder {
+            slot,
+            duration_secs,
+        } = action
+        {
+            return Ok(Request::SnoozeReminder {
+                slot,
+                duration_secs,
             });
         }
         if let Action::CreateZoned(kind) = action {
@@ -462,16 +501,40 @@ impl View for Planner {
             .render(ctx);
             let page = page.min(review.items.len().saturating_sub(1) / 6);
             for (i, item) in review.items.iter().skip(page * 6).take(6).enumerate() {
+                let y = 162. + 46. * i as f32;
                 if let Some(at) = chrono::DateTime::from_timestamp(item.due, 0) {
                     let at = at.with_timezone(&data.viewing_zone);
-                    let title: String = item.title.chars().take(45).collect();
-                    Label::new(format!(
-                        "{} · {} · {title}",
-                        if item.history { "History" } else { "Current" },
-                        at.format("%b %d %H:%M")
-                    ))
-                    .at(18., 162. + 46. * i as f32)
-                    .render(ctx);
+                    let title: String = item.title.chars().take(36).collect();
+                    let label = if let Some(until) = item
+                        .snoozed_until
+                        .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
+                    {
+                        let until = until.with_timezone(&data.viewing_zone);
+                        format!("Snoozed until {} · {title}", until.format("%H:%M"))
+                    } else {
+                        format!(
+                            "{} · {} · {title}",
+                            if item.history { "History" } else { "Current" },
+                            at.format("%b %d %H:%M")
+                        )
+                    };
+                    Label::new(label).at(18., y).render(ctx);
+                    if !item.history && item.snoozed_until.is_none() {
+                        if let Some(slot) = item.slot {
+                            self.button(
+                                ctx,
+                                560.,
+                                y - 6.,
+                                120.,
+                                "Snooze 10m",
+                                Action::SnoozeReminder {
+                                    slot,
+                                    duration_secs:
+                                        atrium_calendar::store::reminders::DEFAULT_SNOOZE_SECONDS,
+                                },
+                            );
+                        }
+                    }
                 }
             }
             if page > 0 {
@@ -779,6 +842,40 @@ pub fn run() -> io::Result<()> {
     let (changes_tx, changes_rx) = mpsc::channel::<(Option<Uuid>, Result<ReviewPoll, String>)>();
     let (poll_changes, requests) = mpsc::sync_channel(1);
     let path = socket.clone();
+    let delivered_slots = Arc::new(std::sync::Mutex::new(
+        std::collections::VecDeque::<(u64, atrium_calendar::store::reminders::Slot)>::new(),
+    ));
+    {
+        let slots = delivered_slots.clone();
+        let fasti_path = socket.clone();
+        let review_tx = review_tx.clone();
+        std::thread::spawn(move || loop {
+            match praeco::reminders::watch_snooze(&praeco::client::socket(), || {}) {
+                Ok(Some(ev)) => {
+                    let slot = slots.lock().ok().and_then(|mut q| {
+                        let pos = q.iter().position(|(id, _)| *id == ev.id)?;
+                        q.remove(pos).map(|(_, s)| s)
+                    });
+                    if let Some(slot) = slot {
+                        if let Ok(review) = atrium_calendar::wire::exchange::<
+                            atrium_calendar::store::reminders::Review,
+                        >(
+                            &fasti_path,
+                            &Request::SnoozeReminder {
+                                slot,
+                                duration_secs: i64::from(ev.duration_secs),
+                            },
+                        ) {
+                            let _ = review_tx.try_send(review);
+                        }
+                    }
+                }
+                Ok(None) => continue,
+                Err(_) => std::thread::sleep(std::time::Duration::from_secs(2)),
+            }
+        });
+    }
+    let slots_for_poll = delivered_slots.clone();
     std::thread::spawn(move || {
         let mut token = None;
         while let Ok(selected) = requests.recv() {
@@ -804,7 +901,21 @@ pub fn run() -> io::Result<()> {
                             location: fresh.location,
                             body: String::new(),
                         };
-                        let _ = praeco::reminders::post_detail(&praeco::client::socket(), &post);
+                        if let Ok((praeco::proto::status::OK, id)) =
+                            praeco::reminders::post_detail_with_id(
+                                &praeco::client::socket(),
+                                &post,
+                            )
+                        {
+                            if id != 0 {
+                                if let Ok(mut q) = slots_for_poll.lock() {
+                                    while q.len() >= 32 {
+                                        q.pop_front();
+                                    }
+                                    q.push_back((id, fresh.slot));
+                                }
+                            }
+                        }
                     }
                 } else if let Some(due) = poll
                     .fresh_due
@@ -1065,6 +1176,9 @@ pub fn run() -> io::Result<()> {
                                 Request::MeetingChange { .. } => {
                                     atrium_calendar::wire::exchange(&path, &req).map(Reply::Change)
                                 }
+                                Request::SnoozeReminder { .. } => {
+                                    atrium_calendar::wire::exchange(&path, &req).map(Reply::Review)
+                                }
                                 req => page(&path, &req).map(Reply::Calendar),
                             };
                             let _ = tx.send((action, reply));
@@ -1079,6 +1193,10 @@ pub fn run() -> io::Result<()> {
             match reply {
                 Ok(Reply::Change(change)) => {
                     planner.import.set(Some(Screen::MeetingChange(change)))
+                }
+                Ok(Reply::Review(review)) => {
+                    planner.reminder_review.set(review);
+                    planner.status.set("Reminder snoozed".into());
                 }
                 Err(e) if matches!(action, Action::MeetingChange(_)) => {
                     planner.import.set(Some(Screen::InvitationProblem(e)))
@@ -1162,6 +1280,12 @@ pub fn run() -> io::Result<()> {
                                 "Reminder set for the saved start"
                             }
                             Action::SetReminder { enabled: false, .. } => "Reminder turned off",
+                            Action::SetSeriesReminder { enabled: true, .. } => {
+                                "Whole-series reminder enabled"
+                            }
+                            Action::SetSeriesReminder { enabled: false, .. } => {
+                                "Whole-series reminder turned off"
+                            }
                             Action::SetZone(_) => "Viewing time zone saved",
                             Action::SetOpening(_) => "Opening view saved",
                             Action::Hold(_) => "Held on this device",

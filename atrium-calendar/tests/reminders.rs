@@ -479,3 +479,356 @@ fn fasti_live_reminder_enforces_seat_quiet_hours_lock_redaction_and_persona_isol
 
     assert_eq!(op::POST_REMINDER_DETAIL, 0x05);
 }
+
+#[test]
+fn whole_series_reminder_respects_moves_cancellations_mutes_and_persists_across_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Store::open(dir.path()).unwrap();
+    s.sync_device(chrono_tz::UTC).unwrap();
+
+    let w1 = Utc::now().date_naive() + Days::new(2);
+    let w2 = w1 + Days::new(7);
+    let w2_moved = w2 + Days::new(1);
+    let w3 = w1 + Days::new(14);
+    let w4 = w1 + Days::new(21);
+    let w5 = w1 + Days::new(28);
+
+    let id = Uuid::new_v4();
+    let weekly = Entry {
+        id,
+        date: w1,
+        span: Span {
+            start: 600,
+            end: 630,
+        },
+        title: "Team Standup".into(),
+        kind: Kind::Weekly,
+        excluded: vec![],
+        zone: None,
+        source: None,
+        import_hash: None,
+        invitation: None,
+    };
+    s.add(0, weekly.clone()).unwrap();
+    // Enable whole-series reminder starting at Week 1.
+    s.set_series_reminder(1, id, w1, true).unwrap();
+    assert!(s.has_series_reminder(id));
+
+    // Move Week 2 to the following day at 14:00–14:30.
+    let mut moved_fields = weekly.fields_on(w2_moved);
+    moved_fields.date = w2_moved;
+    moved_fields.span = Span {
+        start: 840,
+        end: 870,
+    };
+    let rev = s.day(w2).revision;
+    s.change(rev, id, w2, EditScope::ThisEvent, Some(moved_fields))
+        .unwrap();
+
+    // Cancel/delete Week 3 occurrence.
+    let rev = s.day(w3).revision;
+    s.change(rev, id, w3, EditScope::ThisEvent, None).unwrap();
+
+    // Mute Week 4 occurrence individually without disabling the whole series.
+    let rev = s.day(w4).revision;
+    s.set_reminder(rev, id, w4, false).unwrap();
+    assert!(s.has_series_reminder(id));
+
+    // Reload from disk to verify snapshot version 15 persistence.
+    drop(s);
+    let mut s = Store::open(dir.path()).unwrap();
+    s.sync_device(chrono_tz::UTC).unwrap();
+    assert!(s.has_series_reminder(id));
+
+    let page_w4 = s.page(w4, None);
+    let row_w4 = page_w4.on(w4).find(|e| e.id == id).unwrap();
+    let slot_w4 = atrium_calendar::store::reminders::Slot::for_row(&row_w4, w4);
+    assert!(!page_w4.reminder_enabled_for(slot_w4));
+    let page_w5 = s.page(w5, None);
+    let row_w5 = page_w5.on(w5).find(|e| e.id == id).unwrap();
+    let slot_w5 = atrium_calendar::store::reminders::Slot::for_row(&row_w5, w5);
+    assert!(page_w5.reminder_enabled_for(slot_w5));
+
+    // Week 1 fires fresh at 10:00.
+    let w1_due = w1.and_hms_opt(10, 0, 0).unwrap().and_utc();
+    let w1_prior = w1_due - chrono::Duration::seconds(1);
+    s.tick_reminders(w1_prior).unwrap();
+    let lease = s.poll_reminders(None, w1_prior.timestamp()).token;
+    s.tick_reminders(w1_due).unwrap();
+    let poll1 = s.poll_reminders(Some(lease), w1_due.timestamp());
+    assert_eq!(poll1.fresh_due, Some(w1_due.timestamp()));
+    assert_eq!(poll1.review.items.len(), 1);
+
+    // Week 2 does NOT fire at its old 10:00 slot.
+    let w2_old = w2.and_hms_opt(10, 0, 0).unwrap().and_utc();
+    s.tick_reminders(w2_old).unwrap();
+    assert_eq!(s.reminder_review(w2_old.timestamp()).items.len(), 1);
+
+    // Week 2 DOES fire fresh at its moved Wednesday 14:00 slot.
+    let w2_new = w2_moved.and_hms_opt(14, 0, 0).unwrap().and_utc();
+    let w2_prior = w2_new - chrono::Duration::seconds(1);
+    s.tick_reminders(w2_prior).unwrap();
+    let lease = s.poll_reminders(None, w2_prior.timestamp()).token;
+    s.tick_reminders(w2_new).unwrap();
+    let poll2 = s.poll_reminders(Some(lease), w2_new.timestamp());
+    assert_eq!(poll2.fresh_due, Some(w2_new.timestamp()));
+    assert_eq!(poll2.review.items.len(), 2);
+
+    // Week 3 (cancelled) fires nothing.
+    let w3_due = w3.and_hms_opt(10, 0, 0).unwrap().and_utc();
+    s.tick_reminders(w3_due).unwrap();
+    assert_eq!(s.reminder_review(w3_due.timestamp()).items.len(), 2);
+
+    // Week 4 (individually muted) fires nothing.
+    let w4_due = w4.and_hms_opt(10, 0, 0).unwrap().and_utc();
+    s.tick_reminders(w4_due).unwrap();
+    assert_eq!(s.reminder_review(w4_due.timestamp()).items.len(), 2);
+
+    // Week 5 fires fresh at 10:00.
+    let w5_due = w5.and_hms_opt(10, 0, 0).unwrap().and_utc();
+    let w5_prior = w5_due - chrono::Duration::seconds(1);
+    s.tick_reminders(w5_prior).unwrap();
+    let lease = s.poll_reminders(None, w5_prior.timestamp()).token;
+    s.tick_reminders(w5_due).unwrap();
+    let poll5 = s.poll_reminders(Some(lease), w5_due.timestamp());
+    assert_eq!(poll5.fresh_due, Some(w5_due.timestamp()));
+    assert_eq!(poll5.review.items.len(), 3);
+
+    // Deleting the whole series drops the series rule; Undo restores it.
+    let rev = s.day(w5).revision;
+    let receipt = s
+        .change(rev, id, w5, EditScope::WholeSeries, None)
+        .unwrap()
+        .expect("undo receipt");
+    assert!(!s.has_series_reminder(id));
+    s.undo(receipt).unwrap();
+    assert!(s.has_series_reminder(id));
+}
+
+#[test]
+fn snooze_reschedules_bounded_duration_without_stale_replay_and_bridges_praeco() {
+    use atrium_calendar::store::reminders::{
+        MAX_SNOOZE_COUNT, MAX_SNOOZE_SECONDS, MIN_SNOOZE_SECONDS,
+    };
+    use praeco::proto::{status, ReminderPost};
+    use praeco::quiet::{LocalClock, QuietPolicy, QuietWindow};
+    use praeco::reminders::Mailbox;
+    use praeco::server::{serve_with_reminders, Shared};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{mpsc, Arc};
+
+    const WORK_CAL: u32 = 5201;
+    const WORK_SHELF: u32 = 5202;
+    const PERS_SHELF: u32 = 5203;
+
+    let env_dir = tempfile::tempdir().unwrap();
+    let reg = env_dir.path().join("registry");
+    let seat = env_dir.path().join("active-session");
+    let lock = praeco::seat::locked_path(&seat);
+    std::fs::write(
+        &reg,
+        format!(
+            "{WORK_CAL} alice org.atrium.calendar persona=work\n\
+             {WORK_SHELF} alice org.atrium.forum-shelf persona=work\n\
+             {PERS_SHELF} alice org.atrium.forum-shelf\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(&seat, "alice\n").unwrap();
+
+    let shared = Shared::new(Box::new(|_| None), vec![WORK_SHELF, PERS_SHELF]);
+    let mailbox = Arc::new(Mailbox::with_policy(
+        reg.to_str().unwrap().to_owned(),
+        seat.clone(),
+        None,
+    ));
+
+    let spawn = |name: &str, uid: u32| -> std::path::PathBuf {
+        let sock = env_dir.path().join(name);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let s = shared.clone();
+        let m = mailbox.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let s = s.clone();
+                let m = m.clone();
+                std::thread::spawn(move || {
+                    if let Ok(conn) = aqueduct::Connection::wrap(stream) {
+                        let _ = serve_with_reminders(conn, uid, s, Some(&m));
+                    }
+                });
+            }
+        });
+        sock
+    };
+    let work_cal = spawn("wc.sock", WORK_CAL);
+    let work_shelf = spawn("ws.sock", WORK_SHELF);
+    let pers_shelf = spawn("ps.sock", PERS_SHELF);
+
+    let store_dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(store_dir.path()).unwrap();
+    store.sync_device(chrono_tz::UTC).unwrap();
+    let day = Utc::now().date_naive() + Days::new(2);
+    let id = Uuid::new_v4();
+    store
+        .add(
+            0,
+            Entry {
+                id,
+                date: day,
+                title: "Architecture Review".into(),
+                kind: Kind::Appointment,
+                span: Span {
+                    start: 600,
+                    end: 660,
+                },
+                excluded: vec![],
+                zone: None,
+                source: None,
+                import_hash: None,
+                invitation: None,
+            },
+        )
+        .unwrap();
+    store.set_reminder(1, id, day, true).unwrap();
+
+    let due = day.and_hms_opt(10, 0, 0).unwrap().and_utc();
+    let prior = due - chrono::Duration::seconds(1);
+    store.tick_reminders(prior).unwrap();
+    let lease = store.poll_reminders(None, prior.timestamp()).token;
+    store.tick_reminders(due).unwrap();
+    let poll = store.poll_reminders(Some(lease), due.timestamp());
+    let fresh = poll.fresh.expect("initial fresh reminder");
+    let slot = fresh.slot;
+
+    // Deliver live reminder to Work shelf and obtain its delivered ID.
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let ws = work_shelf.clone();
+    let watch_rem = std::thread::spawn(move || {
+        praeco::reminders::watch(&ws, || {
+            let _ = ready_tx.send(());
+        })
+    });
+    ready_rx.recv().unwrap();
+    let now_ms = u64::try_from(Utc::now().timestamp_millis()).unwrap();
+    let post = ReminderPost {
+        due_ms: now_ms,
+        title: fresh.title.clone(),
+        location: String::new(),
+        body: String::new(),
+    };
+    let (st, delivered_id) = praeco::reminders::post_detail_with_id(&work_cal, &post).unwrap();
+    assert_eq!(st, status::OK);
+    assert_ne!(delivered_id, 0);
+    let _ = watch_rem.join().unwrap().unwrap().expect("delivered notice");
+
+    // 1. Out-of-bounds snooze durations rejected in both Fasti and Praeco.
+    assert!(store
+        .snooze_reminder(slot, MIN_SNOOZE_SECONDS - 1, due)
+        .is_err());
+    assert!(store
+        .snooze_reminder(slot, MAX_SNOOZE_SECONDS + 1, due)
+        .is_err());
+    assert!(praeco::reminders::snooze(&work_shelf, delivered_id, 59).is_err());
+    assert!(praeco::reminders::snooze(&work_shelf, delivered_id, 86_401).is_err());
+
+    // 2. Snooze refused on locked seat, corrupt lock file, missing seat, and foreign persona.
+    std::fs::write(&lock, "alice\n").unwrap();
+    assert_eq!(
+        praeco::reminders::snooze(&work_shelf, delivered_id, 600).unwrap(),
+        status::NOT_ALLOWED
+    );
+    std::fs::write(&lock, [0xff, 0x00]).unwrap();
+    assert_eq!(
+        praeco::reminders::snooze(&work_shelf, delivered_id, 600).unwrap(),
+        status::NOT_ALLOWED
+    );
+    std::fs::remove_file(&lock).unwrap();
+    assert_eq!(
+        praeco::reminders::snooze(&pers_shelf, delivered_id, 600).unwrap(),
+        status::NOT_ALLOWED
+    );
+
+    // 3. Unlocked Work shelf snoozes; Calendar receives snooze event once; replay refused.
+    let (snooze_ready_tx, snooze_ready_rx) = mpsc::channel();
+    let wc = work_cal.clone();
+    let watch_snz = std::thread::spawn(move || {
+        praeco::reminders::watch_snooze(&wc, || {
+            let _ = snooze_ready_tx.send(());
+        })
+    });
+    snooze_ready_rx.recv().unwrap();
+    assert_eq!(
+        praeco::reminders::snooze(&work_shelf, delivered_id, 600).unwrap(),
+        status::OK
+    );
+    let snz_ev = watch_snz.join().unwrap().unwrap().expect("snooze event");
+    assert_eq!((snz_ev.id, snz_ev.duration_secs), (delivered_id, 600));
+    // Replaying the same delivered ID is rejected.
+    assert_eq!(
+        praeco::reminders::snooze(&work_shelf, delivered_id, 600).unwrap(),
+        status::NOT_YOURS
+    );
+
+    // 4. Fasti persists snooze across restart and fires once at wake_at without replaying old receipt.
+    let snoozed_at = due + chrono::Duration::seconds(60);
+    let wake_at = store
+        .snooze_reminder(slot, i64::from(snz_ev.duration_secs), snoozed_at)
+        .unwrap();
+    assert_eq!(wake_at, snoozed_at.timestamp() + 600);
+    let mid_review = store.reminder_review(snoozed_at.timestamp() + 30);
+    assert_eq!(mid_review.items.len(), 1);
+    assert_eq!(mid_review.items[0].snoozed_until, Some(wake_at));
+
+    drop(store);
+    let mut store = Store::open(store_dir.path()).unwrap();
+    store.sync_device(chrono_tz::UTC).unwrap();
+
+    let before_wake = chrono::DateTime::from_timestamp(wake_at - 1, 0).unwrap();
+    store.tick_reminders(before_wake).unwrap();
+    let lease = store.poll_reminders(None, before_wake.timestamp()).token;
+    let at_wake = chrono::DateTime::from_timestamp(wake_at, 0).unwrap();
+    store.tick_reminders(at_wake).unwrap();
+    let wake_poll = store.poll_reminders(Some(lease), at_wake.timestamp());
+    assert_eq!(wake_poll.fresh_due, Some(wake_at));
+    assert_eq!(wake_poll.review.items.len(), 1);
+    assert_eq!(wake_poll.review.items[0].snoozed_until, None);
+    // Polling again never replays.
+    assert_eq!(
+        store
+            .poll_reminders(Some(wake_poll.token), at_wake.timestamp())
+            .fresh_due,
+        None
+    );
+
+    // 5. If wake lands during quiet hours, Praeco suppresses live delivery while
+    //    Fasti keeps the private review intact.
+    let mut quiet = QuietPolicy::default();
+    quiet.set_persona(
+        Some("work".into()),
+        QuietWindow {
+            dnd: true,
+            ..QuietWindow::default()
+        },
+    );
+    mailbox.set_quiet_policy(Some(quiet));
+    mailbox.set_clock(LocalClock::new(0, 10, 11));
+    let wake_post = ReminderPost {
+        due_ms: u64::try_from(Utc::now().timestamp_millis()).unwrap(),
+        title: wake_poll.fresh.unwrap().title,
+        location: String::new(),
+        body: String::new(),
+    };
+    assert_eq!(
+        praeco::reminders::post_detail(&work_cal, &wake_post).unwrap(),
+        status::QUIET
+    );
+
+    // 6. Snoozing past the meeting end or past MAX_SNOOZE_COUNT is rejected.
+    let ended = day.and_hms_opt(11, 0, 0).unwrap().and_utc();
+    assert!(store.snooze_reminder(slot, 600, ended).is_err());
+    for _ in 1..MAX_SNOOZE_COUNT {
+        store.snooze_reminder(slot, 60, at_wake).unwrap();
+    }
+    assert!(store.snooze_reminder(slot, 60, at_wake).is_err());
+}
