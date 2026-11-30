@@ -40,8 +40,8 @@ EVIDENCE_DIR="${EVIDENCE_DIR:-$ROOT/scratch/vaahana-wave3-evidence}"
 SYSROOT="$ROOT/sysroot-amd64"
 LLVM_STRIP="${LLVM_STRIP:-/opt/homebrew/opt/llvm/bin/llvm-strip}"
 
-# 18 checks: prereqs + 15 FreeBSD guest test suites + clean ACPI S5 poweroff + clone cleanup
-gate_begin vaahana-mac-gate 18
+# 21 checks: prereqs + 18 FreeBSD guest test suites + clean ACPI S5 poweroff + clone cleanup
+gate_begin vaahana-mac-gate 21
 
 [ -x "$VAAHANA_BIN" ] || gate_abort "VAAHANA_BIN missing or not executable: $VAAHANA_BIN"
 [ -f "$VAAHANA_UEFI" ] || gate_abort "VAAHANA_UEFI missing: $VAAHANA_UEFI"
@@ -182,6 +182,7 @@ f3d = load_artifacts(os.path.join(EVIDENCE_DIR, "fresco-3d-build.json"))
 suites = [
     ("praeco_lib", "praeco_lib", pr[("lib", "praeco")], ""),
     ("praeco_wire", "praeco_wire", pr[("test", "wire")], ""),
+    ("forum_shelf_lib", "forum_shelf_lib", fs[("lib", "forum_shelf")], ""),
     ("forum_shelf_reminders", "forum_shelf_reminders", fs[("test", "reminders")], ""),
     ("atrium_calendar_lib", "atrium_calendar_lib", cal[("lib", "atrium_calendar")], ""),
     ("atrium_calendar_reminders", "atrium_calendar_reminders", cal[("test", "reminders")], ""),
@@ -193,7 +194,9 @@ suites = [
     ("atrium_vk_icd_phase1_capability_audit", "vk_phase1", vk[("test", "phase1_capability_audit")], ""),
     ("atrium_vk_icd_loader_contract", "vk_loader_contract", vk[("test", "loader_contract")], ""),
     ("atrium_vk_icd_tier2_pipeline_wire", "vk_tier2_pipeline_wire", vk[("test", "tier2_pipeline_wire")], ""),
+    ("atrium_vk_icd_tier2_present", "vk_tier2_present", vk[("test", "tier2_present")], ""),
     ("atrium_vk_icd_tier2_render_pixels", "vk_tier2_render_pixels", vk[("test", "tier2_render_pixels")], ""),
+    ("atrium_vk_icd_tier2_compute", "vk_tier2_compute", vk[("test", "tier2_compute")], ""),
     ("atrium_vk_icd_end_to_end", "vk_end_to_end", vk[("test", "end_to_end")], ""),
 ]
 
@@ -261,7 +264,7 @@ try:
         send_cmd(proc, reader, f"cp /root/tests/atrium-spv-compile {spv_dir}/", "SPV", 30)
 
         for idx, (suite_name, bin_name, _, extra_args) in enumerate(suites):
-            out = send_cmd(proc, reader, f"/root/tests/{bin_name} {extra_args}; echo EXIT_CODE=$?", f"S{idx}", 300)
+            out = send_cmd(proc, reader, f"cd /root/tests && LD_LIBRARY_PATH=/root/tests /root/tests/{bin_name} {extra_args}; echo EXIT_CODE=$?", f"S{idx}", 300)
             m_rc = re.search(r"EXIT_CODE=(\d+)", out)
             rc = int(m_rc.group(1)) if m_rc else -1
             m_res = re.findall(r"test result: [^\r\n]+", out)
