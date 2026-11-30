@@ -1,5 +1,6 @@
-# AVDTP/SBC profile driver. The host checks uid 65026 on handoff and the
-# driver checks the root publisher (uid 0). Only choragusd's external-device door is mounted.
+# AVDTP/SBC and AVRCP profile driver. The host checks uid 65026 on handoff and
+# the driver checks the root publisher (uid 0). Only choragusd's external-device
+# and media-control doors are mounted.
 enabled = true
 name = "atrium-vinculum-audio"
 path = "/var/lib/atrium/jails/vinculum-audio"
@@ -36,8 +37,13 @@ source = "/atrium/sockets/audio-device"
 dest = "atrium/sockets/audio-device"
 kind = "ro_nullfs"
 
+[[mounts]]
+source = "/atrium/sockets/media-control"
+dest = "atrium/sockets/media-control"
+kind = "ro_nullfs"
+
 [exec]
 path = "/usr/local/bin/atrium-vinculum-audio"
-argv = ["atrium-vinculum-audio", "/atrium/sockets/bluetooth-audio/audio.sock", "0", "/atrium/sockets/audio-device/audio-device.sock"]
+argv = ["atrium-vinculum-audio", "/atrium/sockets/bluetooth-audio/audio.sock", "0", "/atrium/sockets/audio-device/audio-device.sock", "/atrium/sockets/media-control/media-control.sock"]
 uid = 65026
 gid = 65026

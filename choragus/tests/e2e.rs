@@ -569,3 +569,157 @@ fn only_the_audio_device_grant_adds_an_output() {
     let (s, _e, _r) = start_with("device-badrate", &reg, "org.atrium.player audio-device\n", &[("audio-device.sock", CAP_DEVICE)], None);
     assert!(Device::connect(s[0].to_str().unwrap(), &headphones(22_050)).is_err());
 }
+
+fn start_custom(
+    tag: &'static str,
+    registry: &str,
+    grants: &str,
+    listeners: &[(&str, u8)],
+    seat: bool,
+    device_driver_uid: Option<u32>,
+    limen_uid: Option<u32>,
+) -> (PathBuf, Vec<PathBuf>, mpsc::Receiver<ToEngine>, mpsc::Receiver<Ring>) {
+    let d = dir(tag);
+    let lyrad = d.join("lyrad.sock");
+    let (eng, rings) = fake_lyrad(lyrad.clone());
+    std::fs::write(d.join("registry"), registry).unwrap();
+    let seat_path = d.join("active-session");
+    let socks: Vec<PathBuf> = listeners.iter().map(|(n, _)| d.join(n)).collect();
+    let cfg = Config {
+        listeners: socks.iter().zip(listeners).map(|(p, (_, c))| (p.to_string_lossy().into(), *c)).collect(),
+        lyrad: lyrad.to_string_lossy().into(),
+        registry: Some(d.join("registry").to_string_lossy().into()),
+        policy_base: None,
+        grants: GrantStore::parse(grants),
+        seat,
+        seat_path: seat_path.to_string_lossy().into(),
+        strict: true,
+        device_rate: 48_000,
+        device_channels: 2,
+        period_frames: 128,
+        state_dir: None,
+        device_driver_uid,
+        limen_uid,
+    };
+    std::thread::spawn(move || daemon::run(cfg));
+    for _ in 0..200 {
+        if socks.iter().all(|s| s.exists()) { break; }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    (seat_path, socks, eng, rings)
+}
+
+#[test]
+fn device_driver_uid_reaches_media_control_fail_closed_without_seat_and_controls_active_seat() {
+    // Player app holds `audio` only (no `media-control`), while our uid is
+    // configured as `--device-driver-uid` (as `_vinculum-audio` 65026 is).
+    let reg = format!("{} alice org.atrium.player\n", me());
+    let (seat_path, s, _e, _r) = start_custom(
+        "driver-media",
+        &reg,
+        "org.atrium.player audio\n",
+        &[("audio.sock", CAP_AUDIO), ("media-control.sock", CAP_MEDIA)],
+        true,
+        Some(me()),
+        None,
+    );
+
+    // Admitted on media-control even without a `media-control` grant.
+    // Even if the driver asks for `lock_screen = false`, choragusd pins it to lock-screen visibility.
+    let mut driver = Media::connect(s[1].to_str().unwrap(), false).expect("driver welcome");
+    driver.socket().set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+
+    // Fail-closed while no active-session file exists.
+    driver.send(&ToMedia::NowPlaying).unwrap();
+    assert_eq!(now_playing(&mut driver), None);
+    driver.control(MediaAction::Pause).unwrap();
+    assert_eq!(driver.recv().unwrap(), FromMedia::Denied { code: DenyCode::NotGranted });
+
+    // System driver may not forge focus or alter lock-screen title settings.
+    driver.send(&ToMedia::Focused { app_id: "org.atrium.player".into() }).unwrap();
+    assert_eq!(driver.recv().unwrap(), FromMedia::Denied { code: DenyCode::NotGranted });
+    driver.send(&ToMedia::SetLockTitles { on: true }).unwrap();
+    assert_eq!(driver.recv().unwrap(), FromMedia::Denied { code: DenyCode::NotGranted });
+
+    // Once alice is the active seat, the driver sees redacted now-playing and steers Play/Pause.
+    std::fs::write(&seat_path, "alice\n").unwrap();
+    let mut app = Client::connect(s[0].to_str().unwrap(), None).expect("app welcome");
+    app.socket().set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    app.session(
+        SessionState::Playing,
+        "Private Song",
+        "Private Artist",
+        action::PLAY | action::PAUSE,
+        Some(180.0),
+        Some(2.0),
+    ).unwrap();
+    let np = now_playing(&mut driver).expect("driver sees active session");
+    assert_eq!(np.app_id, "org.atrium.player");
+    assert_eq!(np.state, SessionState::Playing);
+    assert_eq!((np.title.as_str(), np.artist.as_str()), ("", ""), "driver must stay lock-screen redacted");
+
+    driver.control(MediaAction::Pause).unwrap();
+    assert_eq!(
+        app.next_event().unwrap(),
+        ToApp::SessionAction { action: MediaAction::Pause, seek_offset: None, seek_time: None }
+    );
+    driver.control(MediaAction::Play).unwrap();
+    assert_eq!(
+        app.next_event().unwrap(),
+        ToApp::SessionAction { action: MediaAction::Play, seek_offset: None, seek_time: None }
+    );
+
+    // Seat disappears -> driver fails closed again.
+    std::fs::remove_file(&seat_path).unwrap();
+    driver.control(MediaAction::Pause).unwrap();
+    assert_eq!(driver.recv().unwrap(), FromMedia::Denied { code: DenyCode::NotGranted });
+    driver.send(&ToMedia::NowPlaying).unwrap();
+    assert_eq!(now_playing(&mut driver), None);
+}
+
+#[test]
+fn device_driver_uid_cannot_escalate_to_other_doors_and_unrelated_uids_stay_refused() {
+    // Empty launch registry: system service uid 65026 has no app entry.
+    let (_seat, s, _e, _r) = start_custom(
+        "driver-doors",
+        "",
+        "",
+        &[
+            ("media-control.sock", CAP_MEDIA),
+            ("audio.sock", CAP_AUDIO),
+            ("audio-capture.sock", CAP_MICROPHONE),
+            ("audio-monitor.sock", CAP_MONITOR),
+            ("audio-control.sock", CAP_CONTROL),
+            ("audio-attribution.sock", choragus::app::CAP_ATTRIBUTION),
+        ],
+        true,
+        Some(me()),
+        None,
+    );
+
+    // Admitted on media-control without a registry entry.
+    let _media = Media::connect(s[0].to_str().unwrap(), true).expect("driver admitted on media-control");
+
+    // Refused on every unauthorized door.
+    assert_eq!(Client::connect(s[1].to_str().unwrap(), None).err().unwrap().kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(Client::connect(s[2].to_str().unwrap(), None).err().unwrap().kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(Client::connect(s[3].to_str().unwrap(), None).err().unwrap().kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(Control::connect(s[4].to_str().unwrap()).err().unwrap().kind(), std::io::ErrorKind::PermissionDenied);
+    let mut attr = UnixStream::connect(&s[5]).unwrap();
+    attr.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let _ = wire::send(&mut attr, &ToAttribution::Issue { child_uid: 1, parent_uid: 2 });
+    assert!(wire::recv::<_, FromAttribution>(&mut attr).is_err(), "driver must be refused on audio-attribution");
+
+    // Unrelated uid (does not match device_driver_uid, not in registry) is refused on both media-control and audio-device.
+    let (_seat2, s2, _e2, _r2) = start_custom(
+        "driver-unrelated",
+        "",
+        "",
+        &[("media-control.sock", CAP_MEDIA), ("audio-device.sock", CAP_DEVICE)],
+        true,
+        Some(me().wrapping_add(1)),
+        None,
+    );
+    assert_eq!(Media::connect(s2[0].to_str().unwrap(), true).err().unwrap().kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(Device::connect(s2[1].to_str().unwrap(), &headphones(48_000)).err().unwrap().kind(), std::io::ErrorKind::PermissionDenied);
+}

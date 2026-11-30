@@ -109,10 +109,11 @@ struct ControlConn {
 }
 
 /// A now-playing connection (`media-control/`): Forum's bar, forum-wm, the
-/// lock screen.
+/// lock screen, or the system audio-device driver (`user: None`, scoped to the
+/// active seat's user with `lock_screen: true`).
 struct MediaConn {
     writer: UnixStream,
-    user: String,
+    user: Option<String>,
     lock_screen: bool,
     /// What it was last told, so it hears only changes.
     last: Option<Option<NowPlaying>>,
@@ -362,10 +363,15 @@ impl State {
 }
 
 impl State {
-    /// What `conn` should see now: its user's active session, if that user
-    /// is the seat's; titles only off the lock screen or if the user allows.
+    /// What `conn` should see now: its user's active session (or the active
+    /// seat's user for a system device driver), if that user is the seat's;
+    /// titles only off the lock screen or if the user allows.
     fn now_playing_for(&mut self, conn: u64) -> Option<NowPlaying> {
-        let (user, lock) = self.media_conns.get(&conn).map(|c| (c.user.clone(), c.lock_screen))?;
+        let (bound_user, lock) = self.media_conns.get(&conn).map(|c| (c.user.clone(), c.lock_screen))?;
+        let user = match bound_user {
+            Some(u) => u,
+            None => self.volume_user()?,
+        };
         if !self.active(&user) {
             return None;
         }
@@ -384,7 +390,10 @@ impl State {
     /// Tell `user`'s now-playing connections (or everyone's) what changed.
     fn notify_media(&mut self, user: Option<&str>) {
         let conns: Vec<u64> = self.media_conns.iter()
-            .filter(|(_, c)| user.map_or(true, |u| c.user == u))
+            .filter(|(_, c)| match (&c.user, user) {
+                (Some(cu), Some(u)) => cu == u,
+                _ => true,
+            })
             .map(|(id, _)| *id).collect();
         for conn in conns {
             let np = self.now_playing_for(conn);
@@ -1068,30 +1077,40 @@ fn serve_control(mut c: UnixStream, state: Shared, cfg: Arc<Config>, socket_caps
 }
 
 /// Handle one now-playing connection (`media-control/`,
-/// atrium-player-pip-keys.md §4). It sees and steers only its own user's
-/// active session, and only while that user's session is the seat's.
+/// atrium-player-pip-keys.md §4). User clients see and steer only their own
+/// user's active session while on the seat. The configured system audio-device
+/// driver (`--device-driver-uid`, e.g. `_vinculum-audio` 65026) is admitted on
+/// the `media-control` door only, pinned to lock-screen visibility, refused
+/// `Focused` and `SetLockTitles`, and fails closed when no seat user is active.
 fn serve_media(mut c: UnixStream, state: Shared, cfg: Arc<Config>, socket_caps: u8) {
     let uid = match lyra_protocol::peer::peer_uid(c.as_raw_fd()) {
         Ok(u) => u,
         Err(_) => return,
     };
     let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
-    let lock_screen = match wire::recv::<_, ToMedia>(&mut c) {
+    let requested_lock_screen = match wire::recv::<_, ToMedia>(&mut c) {
         Ok(ToMedia::Hello { lock_screen, .. }) => lock_screen,
         _ => return,
     };
     let _ = c.set_read_timeout(None);
-    let registry = cfg.registry.as_deref().map(|p| AppRegistry::load(p).unwrap_or_default());
-    let grant = |user: &str, app_id: &str| match &cfg.policy_base {
-        Some(base) => GrantStore::load_portcullis(base, user).granted(app_id),
-        None => cfg.grants.granted(app_id),
-    };
-    let claimed = portcullis_peer::username(uid).unwrap_or_default();
-    let verified = crate::identity::resolve(uid, &claimed, registry.as_ref(), cfg.strict, socket_caps, grant);
-    let Some(v) = verified.filter(|v| v.caps & CAP_MEDIA != 0) else {
-        eprintln!("choragusd: uid {uid} refused on media-control (no media-control grant)");
-        let _ = wire::send(&mut c, &FromMedia::Denied { code: DenyCode::NotGranted });
-        return;
+    let (app_id, bound_user, lock_screen) = if cfg.device_driver_uid == Some(uid) && socket_caps == CAP_MEDIA {
+        // System audio-device driver (lyra-external-device.md §5): counts as a
+        // lock screen (forced regardless of Hello), targets only the active seat.
+        ("_vinculum-audio".to_string(), None, true)
+    } else {
+        let registry = cfg.registry.as_deref().map(|p| AppRegistry::load(p).unwrap_or_default());
+        let grant = |user: &str, app_id: &str| match &cfg.policy_base {
+            Some(base) => GrantStore::load_portcullis(base, user).granted(app_id),
+            None => cfg.grants.granted(app_id),
+        };
+        let claimed = portcullis_peer::username(uid).unwrap_or_default();
+        let verified = crate::identity::resolve(uid, &claimed, registry.as_ref(), cfg.strict, socket_caps, grant);
+        let Some(v) = verified.filter(|v| v.caps & CAP_MEDIA != 0) else {
+            eprintln!("choragusd: uid {uid} refused on media-control (no media-control grant)");
+            let _ = wire::send(&mut c, &FromMedia::Denied { code: DenyCode::NotGranted });
+            return;
+        };
+        (v.app_id, Some(v.user), requested_lock_screen)
     };
     if wire::send(&mut c, &FromMedia::Welcome).is_err() {
         return;
@@ -1102,12 +1121,12 @@ fn serve_media(mut c: UnixStream, state: Shared, cfg: Arc<Config>, socket_caps: 
         let mut st = state.lock().unwrap();
         st.next_conn += 1;
         let id = st.next_conn;
-        st.media_conns.insert(id, MediaConn { writer, user: v.user.clone(), lock_screen, last: None });
+        st.media_conns.insert(id, MediaConn { writer, user: bound_user.clone(), lock_screen, last: None });
         id
     };
-    eprintln!("choragusd: now-playing '{}' (user {}, uid {uid}{}) connected", v.app_id, v.user,
+    eprintln!("choragusd: now-playing '{}' (user {}, uid {uid}{}) connected", app_id,
+        bound_user.as_deref().unwrap_or("<active-seat>"),
         if lock_screen { ", lock screen" } else { "" });
-    let user = v.user.as_str();
     while let Ok(msg) = wire::recv::<_, ToMedia>(&mut c) {
         let mut st = state.lock().unwrap();
         match msg {
@@ -1118,17 +1137,26 @@ fn serve_media(mut c: UnixStream, state: Shared, cfg: Arc<Config>, socket_caps: 
                 st.to_media(conn, &FromMedia::NowPlaying(np));
             }
             ToMedia::Control { action, seek_offset, seek_time } => {
-                if !st.active(user) {
+                let target_user = match &bound_user {
+                    Some(u) => Some(u.clone()),
+                    None => st.volume_user(),
+                };
+                let Some(user) = target_user.filter(|u| st.active(u)) else {
                     st.to_media(conn, &FromMedia::Denied { code: DenyCode::NotGranted });
                     continue;
-                }
+                };
                 // Not offered, or nothing active: ignored (a key press with
                 // nothing playing does nothing).
-                if let Some((app, m)) = st.media.control(user, action, seek_offset, seek_time) {
+                if let Some((app, m)) = st.media.control(&user, action, seek_offset, seek_time) {
                     st.to_app(app, &m);
                 }
             }
             ToMedia::Focused { app_id } => {
+                // Only persona-bound window managers may report focus.
+                let Some(user) = bound_user.as_deref() else {
+                    st.to_media(conn, &FromMedia::Denied { code: DenyCode::NotGranted });
+                    continue;
+                };
                 if app_id.len() > wire::MAX_APP_ID {
                     st.to_media(conn, &FromMedia::Denied { code: DenyCode::BadFormat });
                     continue;
@@ -1136,11 +1164,11 @@ fn serve_media(mut c: UnixStream, state: Shared, cfg: Arc<Config>, socket_caps: 
                 st.media.focused(user, &app_id);
             }
             ToMedia::SetLockTitles { on } => {
-                // The user's choice, made in settings: not by the lock screen.
-                if lock_screen {
+                // The user's choice, made in settings: not by the lock screen or a device driver.
+                let Some(user) = bound_user.as_deref().filter(|_| !lock_screen) else {
                     st.to_media(conn, &FromMedia::Denied { code: DenyCode::NotGranted });
                     continue;
-                }
+                };
                 if let Err(e) = st.volumes.update(user, |u| u.lock_titles = on) {
                     eprintln!("choragusd: saving {user}'s settings: {e}");
                 }
@@ -1149,7 +1177,7 @@ fn serve_media(mut c: UnixStream, state: Shared, cfg: Arc<Config>, socket_caps: 
         }
     }
     state.lock().unwrap().media_conns.remove(&conn);
-    eprintln!("choragusd: now-playing '{}' (uid {uid}) disconnected", v.app_id);
+    eprintln!("choragusd: now-playing '{}' (uid {uid}) disconnected", app_id);
 }
 
 fn new_ticket() -> io::Result<Ticket> {
