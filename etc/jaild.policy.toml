@@ -1194,4 +1194,11 @@ ioctls = [
 # at the policy-wide mode) instead of refusing the policy.
 # ---------------------------------------------------------------
 [sysfil_class_modes]
+# Verified in deny mode across VM gates and/or audited down to every syscall,
+# ioctl, sockopt and address family used by the dedicated binary:
+calendar-store = 2
+develop = 2
+fenestrad = 2
+fuse-server = 2
+terminal = 2
 usb-driver = 2
