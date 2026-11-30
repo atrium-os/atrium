@@ -1,0 +1,28 @@
+[package]
+name        = "atrium-tpm"
+version     = "0.1.0"
+edition     = "2021"
+license     = "MIT OR Apache-2.0"
+publish     = false
+description = "Minimal pure-Rust TPM 2.0 client and probe tool for Arca (docs/spec/tpm-boot.md)."
+
+[lib]
+name = "atrium_tpm"
+path = "src/lib.rs"
+
+[[bin]]
+name = "atrium-tpm"
+path = "src/bin/atrium-tpm.rs"
+
+[dependencies]
+aes       = "0.8"
+getrandom = { version = "0.2", features = ["std"] }
+hmac      = "0.12"
+libc      = "0.2"
+p256      = { version = "0.13", features = ["ecdsa", "ecdh"] }
+sha2      = "0.10"
+subtle    = "2.6"
+zeroize   = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3"
