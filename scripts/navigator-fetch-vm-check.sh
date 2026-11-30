@@ -99,17 +99,14 @@ echo "  CA + cert for $PUB / public.fixture.test / example.com; server on 127.0.
 
 # ---- boot with the fixture network ----------------------------------------
 STAGE="boot"
-say "$STAGE  (slirp net 1.2.3.0/24, $PUB:80/443 -> host fixture)"
-# ★ guestfwd's cmd: runs once per connection; a wrapper because cloud-vm.sh
-# word-splits the -netdev options, so the command can hold no spaces.
-for p in 80:18080 443:18443; do
-    printf '#!/bin/sh\nexec nc 127.0.0.1 %s\n' "${p#*:}" > "$FIX/fwd${p%%:*}"; chmod +x "$FIX/fwd${p%%:*}"
-done
-NETDEV_EXTRA="net=1.2.3.0/24,host=1.2.3.2,dns=1.2.3.3,guestfwd=tcp:$PUB:80-cmd:$FIX/fwd80,guestfwd=tcp:$PUB:443-cmd:$FIX/fwd443"
-if pgrep -f "file=$VMDIR/vm.qcow2" >/dev/null && ! pgrep -f "guestfwd=tcp:$PUB" >/dev/null; then
-    die "the VM is running WITHOUT the fixture network; run: sh scripts/cloud-vm.sh down"
+say "$STAGE  (Vaahana net 1.2.3.0/24, $PUB:80/443 -> host fixture)"
+VAAHANA_EXTRA="--net-cidr 1.2.3.0/24,host=1.2.3.2 --guestfwd $PUB:80:127.0.0.1:18080 --guestfwd $PUB:443:127.0.0.1:18443"
+if [ -f "$VMDIR/vaahana.pid" ] && kill -0 "$(cat "$VMDIR/vaahana.pid" 2>/dev/null || true)" 2>/dev/null; then
+    vargs=$(ps -o args= -p "$(cat "$VMDIR/vaahana.pid")" 2>/dev/null || true)
+    printf '%s\n' "$vargs" | grep -q -- "--guestfwd $PUB:80:127.0.0.1:18080" \
+        || die "the VM is running WITHOUT the fixture network; run: sh scripts/cloud-vm.sh down"
 fi
-NETDEV_EXTRA="$NETDEV_EXTRA" sh "$ROOT/scripts/cloud-vm.sh" up || die "boot"
+VAAHANA_EXTRA="$VAAHANA_EXTRA" sh "$ROOT/scripts/cloud-vm.sh" up || die "boot"
 GIP=$("$VSSH" "ifconfig vtnet0 inet | awk '/inet /{print \$2}'" | tr -d '\r')
 echo "  guest vtnet0 $GIP"
 # pf's NAT names the egress interface; DHCP changed nothing about it, but the

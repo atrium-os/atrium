@@ -8,11 +8,10 @@ that no gateway names, portcullisd talks to a stand-in for cryptad's socket
 attempt; it reads a whole line, because portcullisd writes the request in
 more than one write).
 
-The fixture names (navigator-i6-fixture.py) reach the host through one QEMU
-forward: boot with
-    -netdev user,...,guestfwd=tcp:10.0.2.102:443-cmd:/usr/bin/nc 127.0.0.1 PORT
-(a script that execs nc, as the Crypta relays do) and serve the fixture on
-PORT:
+The fixture names (navigator-i6-fixture.py) reach the host through one Vaahana
+guestfwd: boot with
+    vaahana run ... --guestfwd 10.0.2.102:443:127.0.0.1:PORT
+and serve the fixture on PORT:
     python3 scripts/navigator-i6-fixture.py cert DIR
     python3 scripts/navigator-i6-fixture.py serve DIR --port PORT > fixture.log
 

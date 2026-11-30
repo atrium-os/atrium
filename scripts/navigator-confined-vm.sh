@@ -131,22 +131,20 @@ python3 -I "$FIX/server.py" "$FIX" "$ROOT/navigator-ui/fixtures" > "$FIX/server.
 SRVPID=$!
 sleep 1
 kill -0 "$SRVPID" 2>/dev/null || die "fixture server: $(cat "$FIX/server.log")"
-for p in 80:18081 443:18444; do
-    printf '#!/bin/sh\nexec nc 127.0.0.1 %s\n' "${p#*:}" > "$FIX/fwd${p%%:*}"; chmod +x "$FIX/fwd${p%%:*}"
-done
 echo "  $SITES at $PUB (server on 127.0.0.1:18081/18444)"
 
 echo "=== boot"
-NETDEV_EXTRA="net=1.2.3.0/24,host=1.2.3.2,dns=1.2.3.3,guestfwd=tcp:$PUB:80-cmd:$FIX/fwd80,guestfwd=tcp:$PUB:443-cmd:$FIX/fwd443"
-if pgrep -f "file=$VMDIR/vm.qcow2" >/dev/null && ! pgrep -f "guestfwd=tcp:$PUB:80-cmd:$FIX" >/dev/null; then
-    die "the VM is running without this fixture network: sh scripts/cloud-vm.sh down"
+VAAHANA_EXTRA="--net-cidr 1.2.3.0/24,host=1.2.3.2 --guestfwd $PUB:80:127.0.0.1:18081 --guestfwd $PUB:443:127.0.0.1:18444"
+if [ -f "$VMDIR/vaahana.pid" ] && kill -0 "$(cat "$VMDIR/vaahana.pid" 2>/dev/null || true)" 2>/dev/null; then
+    vargs=$(ps -o args= -p "$(cat "$VMDIR/vaahana.pid")" 2>/dev/null || true)
+    printf '%s\n' "$vargs" | grep -q -- "--guestfwd $PUB:80:127.0.0.1:18081" \
+        || die "the VM is running without this fixture network: sh scripts/cloud-vm.sh down"
 fi
-QX=""
 if [ "$PORTAL_LAN" = 1 ]; then
     # The portal LAN on a second NIC (atrium-net-gate.sh's), its control
     # on 127.0.0.1:7803. lan.py runs to the end: with resolv.conf on
     # unbound forwarding to the LAN, sshd's lookups stall without it.
-    QX="-netdev socket,id=lan,udp=127.0.0.1:7801,localaddr=127.0.0.1:7802 -device virtio-net-pci,netdev=lan,mac=02:4e:00:00:00:01"
+    VAAHANA_EXTRA="$VAAHANA_EXTRA --nic socket:local=127.0.0.1:7802,peer=127.0.0.1:7801,mac=02:4e:00:00:00:01"
     pkill -f atrium-net/sim/lan.py 2>/dev/null || true
     python3 "$ROOT/atrium-net/sim/lan.py" 3600 > "$OUT/lan.log" 2>&1 &
     LANPID=$!
@@ -161,7 +159,7 @@ s.sendto(sys.argv[1].encode(), ("127.0.0.1", 7803)); print(s.recv(4096).decode()
 PY
 }
 lanstat() { lanctl stats | python3 -c "import json,sys; print(json.load(sys.stdin).get('$1', 0))"; }
-QEMU_EXTRA="$QX" NETDEV_EXTRA="$NETDEV_EXTRA" sh "$ROOT/scripts/cloud-vm.sh" up || die "boot"
+VAAHANA_EXTRA="$VAAHANA_EXTRA" sh "$ROOT/scripts/cloud-vm.sh" up || die "boot"
 [ "$PORTAL_LAN" != 1 ] || g "ifconfig vtnet1 >/dev/null 2>&1" || die "no vtnet1: the VM was booted without the portal LAN (sh scripts/cloud-vm.sh down)"
 [ "$(g "sysctl -n kern.racct.enable" | tr -d '\r')" = 1 ] || die "kern.racct.enable is 0 (loader.conf, then reboot)"
 

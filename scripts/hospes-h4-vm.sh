@@ -103,21 +103,25 @@ pkill -f "$FIX/relay.py" 2>/dev/null || true
 python3 -I "$FIX/relay.py" "$FIX" "https://$PROXY/no_auth" > "$FIX/relay.log" 2>&1 &
 RELAY=$!
 trap 'kill $RELAY 2>/dev/null' EXIT INT TERM
-printf '#!/bin/sh\nexec nc 127.0.0.1 18445\n' > "$FIX/fwd443"; chmod +x "$FIX/fwd443"
 sleep 1
 kill -0 "$RELAY" 2>/dev/null || die "relay: $(cat "$FIX/relay.log")"
 
 # ---- the VM, with the fixture network and the fork kernel -----------------------------
 say "boot"
 # One VM at a time: the other architecture's goes down first.
-case $ARCH in amd64) OTHER=aarch64 ;; *) OTHER=amd64 ;; esac
-if pgrep -f "qemu-system" >/dev/null && ! pgrep -f "file=$VMDIR/vm.qcow2" >/dev/null; then
+case $ARCH in
+    amd64) OTHER=aarch64; OTHER_VMDIR=$HOME/atrium-vm ;;
+    *)     OTHER=amd64; OTHER_VMDIR=$HOME/atrium-vm-amd64 ;;
+esac
+if [ -f "$OTHER_VMDIR/vaahana.pid" ] && kill -0 "$(cat "$OTHER_VMDIR/vaahana.pid" 2>/dev/null || true)" 2>/dev/null; then
     ARCH=$OTHER sh "$ROOT/scripts/cloud-vm.sh" down >&2
 fi
-if pgrep -f "file=$VMDIR/vm.qcow2" >/dev/null && ! pgrep -f "guestfwd=tcp:$PUB:443-cmd:$FIX" >/dev/null; then
-    ARCH=$ARCH sh "$ROOT/scripts/cloud-vm.sh" down >&2
+if [ -f "$VMDIR/vaahana.pid" ] && kill -0 "$(cat "$VMDIR/vaahana.pid" 2>/dev/null || true)" 2>/dev/null; then
+    vargs=$(ps -o args= -p "$(cat "$VMDIR/vaahana.pid")" 2>/dev/null || true)
+    printf '%s\n' "$vargs" | grep -q -- "--guestfwd $PUB:443:127.0.0.1:18445" \
+        || ARCH=$ARCH sh "$ROOT/scripts/cloud-vm.sh" down >&2
 fi
-NETDEV_EXTRA="net=1.2.3.0/24,host=1.2.3.2,dns=1.2.3.3,guestfwd=tcp:$PUB:443-cmd:$FIX/fwd443" \
+VAAHANA_EXTRA="--net-cidr 1.2.3.0/24,host=1.2.3.2 --guestfwd $PUB:443:127.0.0.1:18445" \
     ARCH=$ARCH sh "$ROOT/scripts/cloud-vm.sh" up >&2 || die "boot"
 if [ "$("$V" 'sysctl -n kern.bootfile' | tr -d '\r')" != /boot/kernel.atrium/kernel ]; then
     ARCH=$ARCH sh "$ROOT/scripts/hospes-k1-vm.sh" kernel >&2 || die "fork kernel"

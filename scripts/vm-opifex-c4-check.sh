@@ -4,14 +4,14 @@
 # bundle whose only capability is net-fetch (its own Nuntius, its sites
 # narrowed), and refuses a catalog whose history was forked.
 #
-# The network is the hermetic fixture of nuntius-vm-check.sh: slirp in
+# The network is the hermetic fixture of nuntius-vm-check.sh: Vaahana NAT in
 # 1.2.3.0/24, 1.2.3.100:443 forwarded to a host-side HTTPS server with a
 # throwaway CA, here serving files (the catalog and the archives). Boot the VM
 # with it first:
 #
-#   sh scripts/vm-opifex-c4-check.sh netdev          # prints NETDEV_EXTRA
-#   NETDEV_EXTRA="$(sh scripts/vm-opifex-c4-check.sh netdev)" sh scripts/run-vm.sh   # Mac
-#   NETDEV_EXTRA="…" sh scripts/cloud-vm.sh up                                       # cloud
+#   sh scripts/vm-opifex-c4-check.sh netdev          # prints VAAHANA_EXTRA
+#   VAAHANA_EXTRA="$(sh scripts/vm-opifex-c4-check.sh netdev)" sh scripts/run-vm.sh   # Mac
+#   VAAHANA_EXTRA="$(sh scripts/vm-opifex-c4-check.sh netdev)" sh scripts/cloud-vm.sh up
 #   ARCH=aarch64 sh scripts/vm-opifex-c4-check.sh
 #
 # Ends "opifex-c4: N failed". It redeploys the portcullis stack and Nuntius
@@ -33,9 +33,8 @@ PUB=1.2.3.100
 HOST=public.fixture.test
 OTHER=other.fixture.test
 mkdir -p "$FIX"
-printf '#!/bin/sh\nexec nc 127.0.0.1 18444\n' > "$FIX/fwd443"; chmod +x "$FIX/fwd443"
-if [ "${1:-}" = netdev ]; then
-    echo "net=1.2.3.0/24,host=1.2.3.2,dns=1.2.3.3,guestfwd=tcp:$PUB:443-cmd:$FIX/fwd443"
+if [ "${1:-}" = netdev ] || [ "${1:-}" = vaahana-args ]; then
+    echo "--net-cidr 1.2.3.0/24,host=1.2.3.2 --guestfwd $PUB:443:127.0.0.1:18444"
     exit 0
 fi
 export ARCH=${ARCH:-amd64}
@@ -79,7 +78,7 @@ python3 -I "$FIX/fileserver.py" "$FIX" "$FIX/web" > "$FIX/server.log" 2>&1 &
 SRVPID=$!
 sleep 1
 kill -0 "$SRVPID" 2>/dev/null || die "file server: $(cat "$FIX/server.log")"
-V "nc -z -w 5 $PUB 443" >/dev/null 2>&1 || die "the guest can't reach $PUB:443: boot it with NETDEV_EXTRA=\"\$(sh $0 netdev)\""
+V "nc -z -w 5 $PUB 443" >/dev/null 2>&1 || die "the guest can't reach $PUB:443: boot it with VAAHANA_EXTRA=\"\$(sh $0 netdev)\""
 ok "the guest reaches the fixture server"
 
 echo "=== cross-build"

@@ -8,6 +8,7 @@
 #   run-vm.sh --daemon                # background to $VMDIR/vaahana.log
 #   run-vm.sh --extra-disk PATH       # attach an extra virtio raw/tar disk
 #   run-vm.sh --hostfwd HOST:GUEST    # extra TCP forward (2222:22 is always added)
+#   run-vm.sh --guestfwd SPEC         # forward guest TCP IP:PORT to host IP:PORT (repeatable)
 #   run-vm.sh --pci                   # expose PCIe ECAM + GICv2m (default on amd64)
 #   run-vm.sh --hda [none|wav:PATH]   # attach Intel HDA audio device (aliases: --audio)
 #   run-vm.sh --xhci                  # attach PCIe xHCI 1.1 USB controller
@@ -118,6 +119,11 @@ while [ "$#" -gt 0 ]; do
             HOSTFWD_ARGS="$HOSTFWD_ARGS --hostfwd $2"
             shift
             ;;
+        --guestfwd)
+            [ "$#" -ge 2 ] || { echo "error: --guestfwd requires GUEST_IP:PORT:HOST_IP:PORT" >&2; exit 2; }
+            COMMON_EXTRA_ARGS="$COMMON_EXTRA_ARGS --guestfwd $2"
+            shift
+            ;;
         --pci)
             add_pci_once
             ;;
@@ -218,7 +224,7 @@ while [ "$#" -gt 0 ]; do
             exit 2
             ;;
         -h|--help)
-            sed -n '2,39p' "$0"
+            sed -n '2,41p' "$0"
             exit 0
             ;;
         *)
