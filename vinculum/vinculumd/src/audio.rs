@@ -14,6 +14,7 @@ use vinculum_host::{Host, HostEvent};
 use vinculum_sdp::{self as sdp, Element, Query};
 
 const AVDTP: u16 = 0x19;
+pub const AVCTP: u16 = 0x17;
 const AUDIO_SINK: u16 = 0x110b;
 const MAX_SDU: usize = 672;
 const SDP_WAIT: u64 = 10_000;
@@ -41,6 +42,7 @@ struct Sink {
     media: Option<u16>,
     media_fd: Option<UnixDatagram>,
     closing: bool,
+    avctp: Option<u16>,
 }
 
 pub struct Audio {
@@ -97,6 +99,10 @@ impl Audio {
         })
     }
 
+    pub fn enabled(&self) -> bool {
+        self.listener.is_some()
+    }
+
     pub fn idle(&self) -> bool {
         self.worker.is_some() && self.sink.is_none()
     }
@@ -138,6 +144,7 @@ impl Audio {
             media: None,
             media_fd: None,
             closing: false,
+            avctp: None,
         });
     }
 
@@ -164,7 +171,7 @@ impl Audio {
         self.worker = None;
         self.reader = Reader::default();
         if let Some(s) = self.sink.take() {
-            for cid in [s.sdp.map(|d| d.cid), s.signal, s.media]
+            for cid in [s.sdp.map(|d| d.cid), s.signal, s.media, s.avctp]
                 .into_iter()
                 .flatten()
             {
@@ -188,6 +195,28 @@ impl Audio {
     }
 
     pub fn event(&mut self, host: &mut Host, e: &HostEvent, now: u64) -> bool {
+        if let HostEvent::ChannelOpen {
+            handle,
+            cid,
+            psm: AVCTP,
+            ..
+        } = *e
+        {
+            let allowed = self.worker.is_some()
+                && host.is_encrypted(handle)
+                && self
+                    .sink
+                    .as_ref()
+                    .is_some_and(|s| s.handle == handle && s.attached && s.avctp.is_none());
+            if allowed {
+                if let Some(s) = self.sink.as_mut() {
+                    s.avctp = Some(cid);
+                }
+            } else {
+                host.l2cap_disconnect(handle, cid, now);
+            }
+            return true;
+        }
         let (h, cid) = match *e {
             HostEvent::ChannelOpen { handle, cid, .. }
             | HostEvent::ChannelData { handle, cid, .. }
@@ -199,7 +228,8 @@ impl Audio {
             s.handle == h
                 && (s.sdp.as_ref().is_some_and(|d| d.cid == cid)
                     || s.signal == Some(cid)
-                    || s.media == Some(cid))
+                    || s.media == Some(cid)
+                    || s.avctp == Some(cid))
         }) else {
             return false;
         };
@@ -287,6 +317,11 @@ impl Audio {
                         now,
                     );
                 }
+                ToHost::Avctp(data) if !data.is_empty() && data.len() <= MAX_SDU => {
+                    if let Some(avctp) = s.avctp {
+                        host.l2cap_send(s.handle, avctp, &data, now).map_err(bad)?;
+                    }
+                }
                 _ => return Err(bad("invalid audio channel operation")),
             }
         }
@@ -360,6 +395,15 @@ impl Sink {
                 self.closing = false;
                 FromHost::MediaClosed
             }
+            HostEvent::ChannelData { payload, .. }
+                if self.avctp == Some(cid) && payload.len() <= MAX_SDU =>
+            {
+                FromHost::Avctp(payload.clone())
+            }
+            HostEvent::ChannelClosed { .. } if self.avctp == Some(cid) => {
+                self.avctp = None;
+                return Ok(());
+            }
             _ => return Err(bad("profile channel closed or unexpected data")),
         };
         w.write_all(&vinculum_control::encode(&reply))
@@ -404,5 +448,125 @@ mod tests {
         let _right = UnixStream::connect(path).unwrap();
         assert!(broker.accept());
         assert!(broker.idle());
+    }
+
+    #[test]
+    fn avctp_channel_is_scoped_to_the_attached_encrypted_sink() {
+        use vinculum_hci_proto::hci::{self, ErrorCode, OpCode};
+        use vinculum_host::testing::{complete, event, ready_host, status};
+
+        const H: u16 = 7;
+        let mut host = ready_host(4);
+        host.on_frame(
+            event(hci::ConnectionComplete {
+                status: ErrorCode::Success,
+                connection_handle: H,
+                bd_addr: hci::Address::try_from(0xA1A2_A3A4_A5A6u64).unwrap(),
+                link_type: hci::LinkType::Acl,
+                encryption_enabled: hci::Enable::Disabled,
+            }),
+            0,
+        );
+        host.encrypt(H, [1; 16], 0).unwrap();
+        host.on_frame(status(OpCode::AuthenticationRequested, ErrorCode::Success), 0);
+        host.on_frame(event(hci::AuthenticationComplete { status: ErrorCode::Success, connection_handle: H }), 0);
+        host.on_frame(status(OpCode::SetConnectionEncryption, ErrorCode::Success), 0);
+        host.on_frame(
+            event(hci::EncryptionChange {
+                status: ErrorCode::Success,
+                connection_handle: H,
+                encryption_enabled: hci::EncryptionEnabled::BrEdrAesCcm,
+            }),
+            0,
+        );
+        host.on_frame(
+            complete(hci::ReadEncryptionKeySizeComplete {
+                status: ErrorCode::Success,
+                connection_handle: H,
+                key_size: 16,
+                num_hci_command_packets: 1,
+            }),
+            0,
+        );
+        assert!(host.is_encrypted(H));
+
+        let (worker_host, mut worker_client) = UnixStream::pair().unwrap();
+        worker_host.set_nonblocking(true).unwrap();
+        let mut broker = Audio {
+            listener: None,
+            uid: 0,
+            worker: Some(worker_host),
+            reader: Reader::default(),
+            sink: None,
+            missing_profile: Default::default(),
+        };
+
+        // AVCTP before any audio sink is attached is claimed and refused.
+        assert!(broker.event(
+            &mut host,
+            &HostEvent::ChannelOpen { handle: H, cid: 0x41, psm: AVCTP, peer_mtu: 672 },
+            10,
+        ));
+        assert!(broker.sink.is_none());
+
+        // Attach a sink on handle H.
+        broker.sink = Some(Sink {
+            handle: H,
+            id: 9,
+            name: "Headphones".into(),
+            sdp: None,
+            signal: Some(0x40),
+            attached: true,
+            media: None,
+            media_fd: None,
+            closing: false,
+            avctp: None,
+        });
+
+        // AVCTP from a different link handle is refused without touching our sink.
+        assert!(broker.event(
+            &mut host,
+            &HostEvent::ChannelOpen { handle: H + 1, cid: 0x42, psm: AVCTP, peer_mtu: 672 },
+            20,
+        ));
+        assert_eq!(broker.sink.as_ref().unwrap().avctp, None);
+
+        // AVCTP on the attached encrypted sink is accepted.
+        assert!(broker.event(
+            &mut host,
+            &HostEvent::ChannelOpen { handle: H, cid: 0x43, psm: AVCTP, peer_mtu: 672 },
+            30,
+        ));
+        assert_eq!(broker.sink.as_ref().unwrap().avctp, Some(0x43));
+
+        // Duplicate AVCTP channel is refused; existing channel stays open.
+        assert!(broker.event(
+            &mut host,
+            &HostEvent::ChannelOpen { handle: H, cid: 0x44, psm: AVCTP, peer_mtu: 672 },
+            35,
+        ));
+        assert_eq!(broker.sink.as_ref().unwrap().avctp, Some(0x43));
+
+        // Incoming AVCTP payload is forwarded to the worker.
+        let pdu = vec![0x10, 0x11, 0x0E, 0x00, 0x48, 0x7C, 0x46, 0x00];
+        assert!(broker.event(
+            &mut host,
+            &HostEvent::ChannelData { handle: H, cid: 0x43, payload: pdu.clone() },
+            40,
+        ));
+        let mut buf = [0u8; 64];
+        let n = worker_client.read(&mut buf).unwrap();
+        let mut r = Reader::default();
+        r.push(&buf[..n]);
+        assert_eq!(r.next::<FromHost>().unwrap(), Some(FromHost::Avctp(pdu)));
+
+        // Closing AVCTP clears the channel without tearing down the A2DP sink.
+        assert!(broker.event(
+            &mut host,
+            &HostEvent::ChannelClosed { handle: H, cid: 0x43 },
+            50,
+        ));
+        assert!(broker.sink.is_some());
+        assert_eq!(broker.sink.as_ref().unwrap().avctp, None);
     }
 }

@@ -1,0 +1,29 @@
+// Single-packet AVCTP (AVCTP 1.4 §6.1) and AV/C pass-through (AVRCP 1.6 §9.4).
+// Copyright (c) 2026, Atrium contributors. BSD-2-Clause.
+little_endian_packets
+
+packet AvctpSingle {
+  ipid: 1,
+  cr: 1,
+  packet_type: 2,
+  label: 4,
+  pid_msb: 8,
+  pid_lsb: 8,
+  payload: 8[],
+}
+
+packet AvcHeader {
+  ctype: 4,
+  cts: 4,
+  subunit_id: 3,
+  subunit_type: 5,
+  opcode: 8,
+  operands: 8[],
+}
+
+packet PassThrough {
+  operation_id: 7,
+  state_flag: 1,
+  _size_(data): 8,
+  data: 8[],
+}

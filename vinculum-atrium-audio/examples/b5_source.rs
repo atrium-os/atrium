@@ -35,14 +35,29 @@ impl Bridge {
     }
 }
 impl Channels for Bridge {
-    fn exchange(&mut self, cmd: &[u8], reply: &mut [u8; MAX_SDU]) -> io::Result<usize> {
-        self.write(1, cmd)?;
+    fn send_signal(&mut self, packet: &[u8]) -> io::Result<()> {
+        self.write(1, packet)
+    }
+    fn recv_signal(&mut self, reply: &mut [u8; MAX_SDU]) -> io::Result<usize> {
+        self.write(5, &[])?;
         let len = usize::from(self.word()?);
         let buf = reply
             .get_mut(..len)
             .ok_or_else(|| io::Error::other("oversized reply"))?;
         io::stdin().read_exact(buf)?;
         Ok(len)
+    }
+    fn try_recv_signal(&mut self, buf: &mut [u8; MAX_SDU]) -> io::Result<Option<usize>> {
+        self.write(6, &[])?;
+        let len = usize::from(self.word()?);
+        if len == 0 {
+            return Ok(None);
+        }
+        let dst = buf
+            .get_mut(..len)
+            .ok_or_else(|| io::Error::other("oversized reply"))?;
+        io::stdin().read_exact(dst)?;
+        Ok(Some(len))
     }
     fn open_media(&mut self) -> io::Result<u16> {
         self.write(2, &[])?;

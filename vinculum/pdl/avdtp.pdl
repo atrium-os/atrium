@@ -41,3 +41,10 @@ packet SbcCodec {
   minimum: 8,
   maximum: 8,
 }
+
+packet DelayReport {
+  rfa: 2,
+  acp_seid: 6,
+  delay_msb: 8,
+  delay_lsb: 8,
+}

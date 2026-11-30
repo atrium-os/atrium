@@ -111,7 +111,7 @@ async def run(binary, offer, selected, rate, joint):
     connection = await source.connect(sink.public_address, transport=PhysicalTransport.BR_EDR)
     spec = l2cap.ClassicChannelSpec(psm=avdtp.AVDTP_PSM, mtu=MAX_SDU)
     signal = await connection.create_l2cap_channel(spec)
-    replies = asyncio.Queue(maxsize=1)
+    replies = asyncio.Queue(maxsize=16)
     signal.sink = replies.put_nowait
     media = None
     process = await asyncio.create_subprocess_exec(
@@ -124,8 +124,16 @@ async def run(binary, offer, selected, rate, joint):
             data = await process.stdout.readexactly(size)
             if header == b"\x01":
                 signal.write(data)
+            elif header == b"\x05" and not data:
                 reply = await asyncio.wait_for(replies.get(), 3)
                 process.stdin.write(struct.pack(">H", len(reply)) + reply)
+                await process.stdin.drain()
+            elif header == b"\x06" and not data:
+                if replies.empty():
+                    process.stdin.write(struct.pack(">H", 0))
+                else:
+                    reply = replies.get_nowait()
+                    process.stdin.write(struct.pack(">H", len(reply)) + reply)
                 await process.stdin.drain()
             elif header == b"\x02" and not data and media is None:
                 media = await connection.create_l2cap_channel(spec)

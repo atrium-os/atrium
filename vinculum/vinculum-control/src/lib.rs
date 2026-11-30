@@ -239,23 +239,26 @@ mod tests {
     }
 }
 
-/// One connection represents one authorized remote sink. Signal packets use
-/// this stream; MediaReady is followed by a descriptor for outgoing media SDUs.
+/// One connection represents one authorized remote sink. Signal and AVCTP
+/// packets use this stream; MediaReady is followed by a descriptor for outgoing
+/// media SDUs.
 pub mod audio {
     use serde::{Deserialize, Serialize};
 
-    #[derive(Debug, Serialize, Deserialize)]
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
     pub enum FromHost {
         Attach { id: u64, name: String },
         Signal(Vec<u8>),
         MediaReady { mtu: u16 },
         MediaClosed,
+        Avctp(Vec<u8>),
     }
 
-    #[derive(Debug, Serialize, Deserialize)]
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
     pub enum ToHost {
         Signal(Vec<u8>),
         OpenMedia,
         CloseMedia,
+        Avctp(Vec<u8>),
     }
 }

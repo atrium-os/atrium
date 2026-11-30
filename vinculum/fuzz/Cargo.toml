@@ -75,3 +75,9 @@ name = "avdtp"
 path = "fuzz_targets/avdtp.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "avrcp"
+path = "fuzz_targets/avrcp.rs"
+test = false
+doc = false

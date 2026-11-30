@@ -975,6 +975,9 @@ pub fn run(cfg: Config, mut link: Link, store: Box<dyn KeyStore>, bonds: Vec<(Id
         host.register_psm(hid::PSM_CONTROL);
         host.register_psm(hid::PSM_INTERRUPT);
     }
+    if audio.enabled() {
+        host.register_psm(crate::audio::AVCTP);
+    }
     let off = cfg.power_file.as_deref().and_then(|p| std::fs::read_to_string(p).ok()).is_some_and(|t| t.trim() == "off");
     if off {
         eprintln!("vinculumd: Bluetooth is off (kept in the state file)");
