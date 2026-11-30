@@ -21,11 +21,12 @@
 #   sh scripts/aura-ap-vm.sh ssh CMD   run a command in the VM as root
 #   sh scripts/aura-ap-vm.sh down      power off
 #
-# No KVM in the cloud container: TCG, -cpu neoverse-n2 (stock QEMU's MOPS
-# bug, RUNBOOK §13). First boot with package install takes ~5-8 min.
+# Runs under Vaahana (`vaahana run`, arm64 HVF on Apple Silicon macOS or KVM on
+# arm64 Linux; RUNBOOK §13). First boot with package install takes ~1-5 min.
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+HOST_OS=$(uname -s)
 D=${AURA_AP_DIR:-$HOME/aura-ap-vm}
 KVER=6.8.0-147
 SSH_PORT=${AURA_AP_SSH:-2223}
@@ -37,6 +38,34 @@ PORTS=http://ports.ubuntu.com/ubuntu-ports/pool
 DEBS="main/l/linux/linux-modules-extra-${KVER}-generic_${KVER}.${KVER#6.8.0-}_arm64.deb
 universe/w/wpa/hostapd_2.10-21ubuntu0.4_arm64.deb
 main/i/iw/iw_6.7-1build1_arm64.deb"
+
+if [ -z "${VAAHANA_BIN:-}" ]; then
+    if [ -x "$HOME/src/vaahana/target/release/vaahana" ]; then
+        VAAHANA_BIN="$HOME/src/vaahana/target/release/vaahana"
+    elif [ -x "$HOME/girivs82/vaahana/target/release/vaahana" ]; then
+        VAAHANA_BIN="$HOME/girivs82/vaahana/target/release/vaahana"
+    elif command -v vaahana >/dev/null 2>&1; then
+        VAAHANA_BIN=$(command -v vaahana)
+    else
+        VAAHANA_BIN="$HOME/src/vaahana/target/release/vaahana"
+    fi
+fi
+
+if [ -z "${VAAHANA_UEFI_ARM64:-}" ]; then
+    if [ -f "$HOME/src/vaahana/guest/uefi/vaahana-uefi.fd" ]; then
+        VAAHANA_UEFI_ARM64="$HOME/src/vaahana/guest/uefi/vaahana-uefi.fd"
+    else
+        VAAHANA_UEFI_ARM64="$HOME/girivs82/vaahana/guest/uefi/vaahana-uefi.fd"
+    fi
+fi
+
+clone_raw() {
+    if [ "$HOST_OS" = Darwin ]; then
+        cp -c "$1" "$2"
+    else
+        cp --reflink=auto --sparse=always "$1" "$2"
+    fi
+}
 
 # The command goes over stdin, so it may hold any quotes.
 gssh() {
@@ -77,28 +106,40 @@ runcmd:
   - systemctl disable --now hostapd.service || true
   - touch /var/lib/aura-ap-ready
 EOF
+    python3 "$ROOT/scripts/lib/make-cidata.py" "$D/seed.iso" "$D/www/meta-data" "$D/www/user-data"
 }
 
 up() {
     fetch
     seed
-    if ! [ -f "$D/vm.qcow2" ]; then
-        qemu-img create -q -f qcow2 -F qcow2 -b "$D/base.img" "$D/vm.qcow2" 8G
-        cp /usr/share/AAVMF/AAVMF_CODE.no-secboot.fd "$D/code.fd"
-        cp /usr/share/AAVMF/AAVMF_VARS.fd "$D/vars.fd"
+    [ -x "$VAAHANA_BIN" ] || { echo "aura-ap-vm: VAAHANA_BIN not found: $VAAHANA_BIN" >&2; exit 1; }
+    [ -f "$VAAHANA_UEFI_ARM64" ] || { echo "aura-ap-vm: VAAHANA_UEFI_ARM64 not found: $VAAHANA_UEFI_ARM64" >&2; exit 1; }
+    if ! [ -f "$D/base.raw" ]; then
+        python3 "$ROOT/scripts/lib/qcow2-to-raw.py" "$D/base.img" "$D/base.raw" --size 8G
+    fi
+    if ! [ -f "$D/vm.raw" ]; then
+        clone_raw "$D/base.raw" "$D/vm.raw"
     fi
     pkill -f "http.server $HTTP_PORT" 2>/dev/null || true
     (cd "$D/www" && nohup python3 -m http.server "$HTTP_PORT" --bind 127.0.0.1 >"$D/http.log" 2>&1 &)
-    if ! [ -f "$D/qemu.pid" ] || ! kill -0 "$(cat "$D/qemu.pid")" 2>/dev/null; then
-        qemu-system-aarch64 -machine virt,gic-version=3 -accel tcg,thread=multi -cpu neoverse-n2 \
-            -smp "${AURA_AP_SMP:-2}" -m 2048 \
-            -drive if=pflash,format=raw,unit=0,file="$D/code.fd",readonly=on \
-            -drive if=pflash,format=raw,unit=1,file="$D/vars.fd" \
-            -drive if=virtio,format=qcow2,file="$D/vm.qcow2" \
-            -netdev user,id=n0,hostfwd=tcp:127.0.0.1:$SSH_PORT-:22 -device virtio-net-pci,netdev=n0 \
-            -netdev socket,id=cable,udp=127.0.0.1:7812,localaddr=127.0.0.1:7811 -device virtio-net-pci,netdev=cable,mac=02:4e:00:00:02:01 \
-            -smbios "type=1,serial=ds=nocloud;s=http://10.0.2.2:$HTTP_PORT/" \
-            -display none -serial "file:$D/console.log" -daemonize -pidfile "$D/qemu.pid"
+    if ! [ -f "$D/vaahana.pid" ] || ! kill -0 "$(cat "$D/vaahana.pid" 2>/dev/null || true)" 2>/dev/null; then
+        rm -f "$D/ctl.sock"
+        "$VAAHANA_BIN" run \
+            --kernel "$VAAHANA_UEFI_ARM64" \
+            --smp "${AURA_AP_SMP:-2}" \
+            --mem "${AURA_AP_MEM:-2G}" \
+            --disk "$D/vm.raw" \
+            --disk "$D/seed.iso" \
+            --hostfwd "$SSH_PORT:22" \
+            --nic "socket:local=127.0.0.1:7811,peer=127.0.0.1:7812,mac=02:4e:00:00:02:01" \
+            --control "$D/ctl.sock" \
+            < /dev/null > "$D/console.log" 2>&1 &
+        printf '%s\n' "$!" > "$D/vaahana.pid"
+        sleep 2
+        kill -0 "$(cat "$D/vaahana.pid")" 2>/dev/null || {
+            echo "aura-ap-vm: vaahana did not start (see $D/console.log)" >&2
+            exit 1
+        }
     fi
     i=0
     until gssh test -f /var/lib/aura-ap-ready 2>/dev/null; do
@@ -140,7 +181,7 @@ ap() {
 }
 
 # Wired 802.1X (wifi.md §7.5): the NIC on the cable to the FreeBSD VM
-# (QEMU socket netdev, MAC 02:4e:00:00:02:01) becomes a switch port that
+# (Vaahana `--nic socket:...`, MAC 02:4e:00:00:02:01) becomes a switch port that
 # asks for a sign-in: hostapd with driver=wired, and DHCP only while
 # authorized (hostapd's output piped through wired-port.sh). Run after `ap`, which stops every hostapd.
 wired() {
@@ -175,6 +216,21 @@ blackout() {
         nohup sh -c 'sleep $1; cp /tmp/air-signal.keep /tmp/air-signal.new && mv /tmp/air-signal.new /tmp/air-signal' </dev/null >/dev/null 2>&1 &"
 }
 
+down() {
+    gssh "poweroff" || true
+    if [ -f "$D/vaahana.pid" ]; then
+        pid=$(cat "$D/vaahana.pid" 2>/dev/null || true)
+        i=0
+        while [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && [ $i -lt 5 ]; do
+            i=$((i + 1))
+            sleep 1
+        done
+        [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+    fi
+    rm -f "$D/vaahana.pid" "$D/ctl.sock"
+    pkill -f "http.server $HTTP_PORT" 2>/dev/null || true
+}
+
 case "${1:-}" in
 up) up ;;
 blackout) blackout "$2" ;;
@@ -184,6 +240,6 @@ wired) wired ;;
 wired-log) gssh "tail -n 80 /tmp/hostapd-wired.log; echo ---; cat /tmp/wired-port.log; echo ---; tail -n 20 /tmp/udhcpd-wired.log" ;;
 log) gssh "tail -n 60 /tmp/hostapd.log; echo ---; tail -n 20 /tmp/air.log; echo ---; tail -n 20 /tmp/udhcpd.log" ;;
 ssh) shift; gssh "$*" ;;
-down) gssh "poweroff" || true; sleep 5; [ -f "$D/qemu.pid" ] && kill "$(cat "$D/qemu.pid")" 2>/dev/null || true ;;
+down) down ;;
 *) sed -n 2,20p "$0"; exit 2 ;;
 esac

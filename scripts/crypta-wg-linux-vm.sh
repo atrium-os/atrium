@@ -1,9 +1,10 @@
 #!/bin/sh
 # crypta-wg against Linux kernel WireGuard (docs/spec/vpn.md §11, V0): an
-# Ubuntu 24.04 amd64 cloud VM (TCG, no KVM here) with wg0 at 10.99.0.1,
-# and crypta-wg's udp_peer example on the host at 10.99.0.2 over a plain
-# UDP socket (QEMU user networking: host 127.0.0.1:$HOST_PORT is the
-# guest's 10.0.2.2, the guest's :51820 is forwarded to host :$WG_PORT).
+# Ubuntu 24.04 amd64 cloud VM under Vaahana (`x86-sys`: pptk on Apple Silicon
+# macOS, KVM or `--accel soft` on Linux) with wg0 at 10.99.0.1, and
+# crypta-wg's udp_peer example on the host at 10.99.0.2 over UDP (user NAT:
+# host 127.0.0.1:$HOST_PORT is the guest's 10.0.2.2, and the guest's :51820
+# is forwarded to host :$WG_PORT).
 #
 #   sh scripts/crypta-wg-linux-vm.sh up      download (once), boot, wait for ssh
 #   sh scripts/crypta-wg-linux-vm.sh check   both directions; ends "crypta-wg-linux: N failed"
@@ -12,6 +13,8 @@
 # wireguard-tools (GPL) is only a test tool in the VM, never shipped.
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+HOST_OS=$(uname -s)
+HOST_ARCH=$(uname -m)
 D=${CRYPTA_LINUX_DIR:-$HOME/crypta-linux-vm}
 SSH_PORT=${CRYPTA_LINUX_SSH:-2224}
 HTTP_PORT=${CRYPTA_LINUX_HTTP:-8771}
@@ -20,7 +23,36 @@ HOST_PORT=${CRYPTA_LINUX_HOSTPORT:-41820}
 KEY=$HOME/.ssh/fresco_bsd_ed25519
 IMG_URL=https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img
 DEB=http://archive.ubuntu.com/ubuntu/pool/main/w/wireguard/wireguard-tools_1.0.20210914-1ubuntu4_amd64.deb
-QEMU=${QEMU_BIN:-qemu-system-x86_64}
+
+if [ -z "${VAAHANA_BIN:-}" ]; then
+    if [ -x "$HOME/src/vaahana/target/release/vaahana" ]; then
+        VAAHANA_BIN="$HOME/src/vaahana/target/release/vaahana"
+    elif [ -x "$HOME/girivs82/vaahana/target/release/vaahana" ]; then
+        VAAHANA_BIN="$HOME/girivs82/vaahana/target/release/vaahana"
+    elif command -v vaahana >/dev/null 2>&1; then
+        VAAHANA_BIN=$(command -v vaahana)
+    else
+        VAAHANA_BIN="$HOME/src/vaahana/target/release/vaahana"
+    fi
+fi
+
+if [ -z "${VAAHANA_UEFI_X86:-}" ]; then
+    if [ -n "${VAAHANA_UEFI:-}" ]; then
+        VAAHANA_UEFI_X86="$VAAHANA_UEFI"
+    elif [ -f "$HOME/src/vaahana/guest/uefi/vaahana-uefi-x86.fd" ]; then
+        VAAHANA_UEFI_X86="$HOME/src/vaahana/guest/uefi/vaahana-uefi-x86.fd"
+    else
+        VAAHANA_UEFI_X86="$HOME/girivs82/vaahana/guest/uefi/vaahana-uefi-x86.fd"
+    fi
+fi
+
+clone_raw() {
+    if [ "$HOST_OS" = Darwin ]; then
+        cp -c "$1" "$2"
+    else
+        cp --reflink=auto --sparse=always "$1" "$2"
+    fi
+}
 
 gssh() {
     printf '%s\n' "$*" | ssh -i "$KEY" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
@@ -46,16 +78,43 @@ runcmd:
   - modprobe wireguard
   - touch /var/lib/crypta-ready
 EOF
-    [ -f "$D/vm.qcow2" ] || qemu-img create -q -f qcow2 -F qcow2 -b "$D/base.img" "$D/vm.qcow2" 8G
+    [ -x "$VAAHANA_BIN" ] || { echo "crypta-wg-linux: VAAHANA_BIN not found: $VAAHANA_BIN" >&2; exit 1; }
+    [ -f "$VAAHANA_UEFI_X86" ] || { echo "crypta-wg-linux: VAAHANA_UEFI_X86 not found: $VAAHANA_UEFI_X86" >&2; exit 1; }
+    python3 "$ROOT/scripts/lib/make-cidata.py" "$D/seed.iso" "$D/www/meta-data" "$D/www/user-data"
+    if ! [ -f "$D/base.raw" ]; then
+        python3 "$ROOT/scripts/lib/qcow2-to-raw.py" "$D/base.img" "$D/base.raw" --size 8G
+    fi
+    if ! [ -f "$D/vm.raw" ]; then
+        clone_raw "$D/base.raw" "$D/vm.raw"
+    fi
     pkill -f "http.server $HTTP_PORT" 2>/dev/null || true
     (cd "$D/www" && nohup python3 -m http.server "$HTTP_PORT" --bind 127.0.0.1 >"$D/http.log" 2>&1 &)
-    if ! [ -f "$D/qemu.pid" ] || ! kill -0 "$(cat "$D/qemu.pid")" 2>/dev/null; then
-        $QEMU -machine q35 -accel tcg,thread=multi -cpu max -smp 2 -m 2048 \
-            -drive if=virtio,format=qcow2,file="$D/vm.qcow2" \
-            -netdev user,id=n0,hostfwd=tcp:127.0.0.1:$SSH_PORT-:22,hostfwd=udp:127.0.0.1:$WG_PORT-:51820 \
-            -device virtio-net-pci,netdev=n0 \
-            -smbios "type=1,serial=ds=nocloud;s=http://10.0.2.2:$HTTP_PORT/" \
-            -display none -serial "file:$D/console.log" -daemonize -pidfile "$D/qemu.pid"
+    if ! [ -f "$D/vaahana.pid" ] || ! kill -0 "$(cat "$D/vaahana.pid" 2>/dev/null || true)" 2>/dev/null; then
+        VAAHANA_ACCEL_ARGS=""
+        if [ "$HOST_OS" = Linux ] && [ "$HOST_ARCH" = x86_64 ]; then
+            VAAHANA_ACCEL_ARGS="--accel ${VAAHANA_ACCEL:-auto}"
+        fi
+        rm -f "$D/ctl.sock"
+        # shellcheck disable=SC2086
+        "$VAAHANA_BIN" x86-sys \
+            $VAAHANA_ACCEL_ARGS \
+            --firmware "$VAAHANA_UEFI_X86" \
+            --pci \
+            --smp "${CRYPTA_LINUX_SMP:-2}" \
+            --mem "${CRYPTA_LINUX_MEM:-2G}" \
+            --disk "$D/vm.raw" \
+            --disk "$D/seed.iso,ro" \
+            --net \
+            --hostfwd "$SSH_PORT:22" \
+            --hostfwd "udp:$WG_PORT:51820" \
+            --control "$D/ctl.sock" \
+            < /dev/null > "$D/console.log" 2>&1 &
+        printf '%s\n' "$!" > "$D/vaahana.pid"
+        sleep 2
+        kill -0 "$(cat "$D/vaahana.pid")" 2>/dev/null || {
+            echo "crypta-wg-linux: vaahana did not start (see $D/console.log)" >&2
+            exit 1
+        }
     fi
     i=0
     until gssh test -f /var/lib/crypta-ready 2>/dev/null; do
@@ -101,9 +160,24 @@ check() {
     [ "$fails" = 0 ]
 }
 
+down() {
+    gssh poweroff || true
+    if [ -f "$D/vaahana.pid" ]; then
+        pid=$(cat "$D/vaahana.pid" 2>/dev/null || true)
+        i=0
+        while [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && [ $i -lt 5 ]; do
+            i=$((i + 1))
+            sleep 1
+        done
+        [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+    fi
+    rm -f "$D/vaahana.pid" "$D/ctl.sock"
+    pkill -f "http.server $HTTP_PORT" 2>/dev/null || true
+}
+
 case "${1:-}" in
 up) up ;;
 check) check ;;
-down) gssh poweroff || true; sleep 5; [ -f "$D/qemu.pid" ] && kill "$(cat "$D/qemu.pid")" 2>/dev/null || true ;;
+down) down ;;
 *) echo "usage: $0 up|check|down" >&2; exit 2 ;;
 esac
