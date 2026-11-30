@@ -16,8 +16,8 @@
 #
 # Environment:
 #   ARCH         aarch64 (default) or amd64
-#   SMP          vCPUs (default: 4 for arm64, 1 for translated amd64 on macOS)
-#   MEM          RAM (default: 4G for arm64, 2G for translated amd64 on macOS;
+#   SMP          vCPUs (default: 4 for arm64 and amd64)
+#   MEM          RAM (default: 4G for arm64 and amd64;
 #                plain integer treated as MiB)
 #   VMDIR        default: $HOME/atrium-vm (aarch64) or $HOME/atrium-vm-amd64
 #   VAAHANA_DISK explicit root disk raw image
@@ -43,13 +43,8 @@ if [ "$ARCH" = aarch64 ]; then
 else
     VMDIR="${VMDIR:-$HOME/atrium-vm-amd64}"
     DEFAULT_BASE="$HOME/atrium-vm/vaahana-amd64/base.raw"
-    if [ "$HOST_OS" = Darwin ] && [ "$HOST_ARCH" = arm64 ]; then
-        SMP="${SMP:-1}"
-        MEM="${MEM:-2G}"
-    else
-        SMP="${SMP:-4}"
-        MEM="${MEM:-4G}"
-    fi
+    SMP="${SMP:-4}"
+    MEM="${MEM:-4G}"
 fi
 
 # Backward compatibility for legacy numeric MiB MEM values (e.g. MEM=4096).

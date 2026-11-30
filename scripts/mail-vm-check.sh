@@ -22,9 +22,10 @@ die() { printf '\nFAILED: %s\n' "$*" >&2; exit 1; }
 
 say "cross-build (mail-parse-jail, mail-sync-worker, the dovecot tests)"
 set -- env; . "$ROOT/scripts/cloud-vm.sh"; set --
-S="$VMDIR/sysroot"
-export CC_aarch64_unknown_freebsd=clang AR_aarch64_unknown_freebsd="${AR_aarch64_unknown_freebsd:-$(command -v llvm-ar || echo /opt/homebrew/opt/llvm/bin/llvm-ar)}"
-export CFLAGS_aarch64_unknown_freebsd="--target=aarch64-unknown-freebsd --sysroot=$S"
+S="${SYSROOT:-$VMDIR/sysroot}"
+TARGET_US=$(printf '%s' "$TARGET" | tr - _)
+AR_BIN=$(command -v llvm-ar || { [ -x /opt/homebrew/opt/llvm/bin/llvm-ar ] && echo /opt/homebrew/opt/llvm/bin/llvm-ar; } || command -v ar || echo /opt/homebrew/opt/llvm/bin/llvm-ar)
+export "CC_${TARGET_US}=clang" "AR_${TARGET_US}=$AR_BIN" "CFLAGS_${TARGET_US}=--target=$TARGET --sysroot=$S"
 export CARGO_INCREMENTAL=0
 xb() { (cd "$ROOT/mail/$1" && RUSTFLAGS="$CROSS_RUSTFLAGS" cargo build -q --target "$TARGET" --bin "$2") || die "build of $2"; }
 xb mail-parse mail-parse-jail

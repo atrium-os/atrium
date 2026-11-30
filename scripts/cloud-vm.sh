@@ -2,7 +2,7 @@
 # Manage FreeBSD 16.0-CURRENT Atrium dev VMs under Vaahana (zero QEMU).
 #
 # Defaults to arm64 (`vaahana run` on Apple Silicon HVF, SMP=4, MEM=4G).
-# Pass ARCH=amd64 for x86-64 (`vaahana x86-sys`: SMP=1, MEM=2G on Apple
+# Pass ARCH=amd64 for x86-64 (`vaahana x86-sys`: SMP=4, MEM=4G on Apple
 # Silicon macOS; native KVM or `--accel soft` on x86-64 Linux).
 #
 #   sh scripts/cloud-vm.sh setup     # base raw image, first boot, ssh, sysroot, portcullis stack
@@ -67,7 +67,7 @@ clone_raw() {
     if [ "$HOST_OS" = Darwin ]; then
         cp -c "$1" "$2"
     else
-        cp --reflink=auto "$1" "$2"
+        cp --reflink=auto --sparse=always "$1" "$2"
     fi
 }
 
@@ -106,11 +106,7 @@ KEY="$HOME/.ssh/fresco_bsd_ed25519"
 SNAPS="${SNAPS:-https://download.freebsd.org/snapshots/VM-IMAGES/16.0-CURRENT/$ARCH}"
 FALLBACK_SNAPS="https://ftp.nl.freebsd.org/pub/FreeBSD/snapshots/VM-IMAGES/16.0-CURRENT/$ARCH/Latest"
 
-if [ "$ARCH" = amd64 ] && [ "$HOST_OS" = Darwin ] && [ "$HOST_ARCH" = arm64 ]; then
-    # Translated x86-sys firmware boot on Apple Silicon requires --smp 1 and caps --mem at 3G.
-    SMP="${SMP:-1}"
-    MEM="${MEM:-2G}"
-elif [ "$HOST_OS" = Darwin ]; then
+if [ "$HOST_OS" = Darwin ]; then
     SMP="${SMP:-4}"
     MEM="${MEM:-4G}"
 else
@@ -118,7 +114,7 @@ else
     MEM="${MEM:-8G}"
 fi
 
-SYSROOT="$VMDIR/sysroot"
+SYSROOT="${SYSROOT:-$VMDIR/sysroot}"
 VM_SSH_PORT="${VM_SSH_PORT:-2222}"
 
 say() { printf '\n=== %s\n' "$*"; }
@@ -408,8 +404,8 @@ PY
     done
     command -v timeout >/dev/null || die "missing host tool: timeout"
     VMDIR=$(mktemp -d "${TMPDIR:-/tmp}/atrium-gate.XXXXXX") || die "mktemp"
-    export VMDIR VM_SSH_PORT
-    SYSROOT="$VMDIR/sysroot"
+    SYSROOT="$base/sysroot"
+    export VMDIR VM_SSH_PORT SYSROOT
     printf 'Gate evidence: %s\n' "$VMDIR"
     vmm_pid=
     trap disposable_cleanup EXIT

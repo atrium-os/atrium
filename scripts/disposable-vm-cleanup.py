@@ -23,7 +23,7 @@ def disk_identity(path):
 
 
 def raise_scan_error(error):
-    if not isinstance(error, FileNotFoundError):
+    if not isinstance(error, (FileNotFoundError, PermissionError)):
         raise error
 
 
@@ -56,7 +56,7 @@ def qcow_disks(roots):
                             if path.suffix.lower() == '.qcow2':
                                 raise ValueError(f'Unrecognized QCOW2 image: {path}')
                             continue
-                except FileNotFoundError:
+                except (FileNotFoundError, PermissionError):
                     continue
                 yield path
 
@@ -95,7 +95,7 @@ def remove_disks(run_dir, names, extra_roots=()):
                 target = image.parent / backing
                 try:
                     dependencies[disk_identity(target)] = image
-                except FileNotFoundError:
+                except (FileNotFoundError, PermissionError):
                     continue
 
     for path, identity in disks.items():

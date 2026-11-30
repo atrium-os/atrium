@@ -3,7 +3,7 @@
 # fresh disposable APFS clone under Vaahana on Apple Silicon macOS.
 #
 # Defaults to ARCH=aarch64 (native HVF via `vaahana run`, SMP=4). Set
-# ARCH=amd64 to run x86_64-unknown-freebsd (`vaahana x86-sys`, SMP=1).
+# ARCH=amd64 to run x86_64-unknown-freebsd (`vaahana x86-sys`, SMP=4, MEM=4G).
 #
 # Usage:
 #   sh scripts/vaahana-mac-gate.sh [--skip-build]
@@ -269,7 +269,7 @@ try:
                    "--disk", RUN_RAW, "--disk", STAGE_TAR]
         poweroff_label = "PSCI SYSTEM_OFF clean poweroff"
     else:
-        vmm_cmd = [VAAHANA, "x86-sys", "--firmware", UEFI, "--pci", "--mem", "2G", "--smp", "1",
+        vmm_cmd = [VAAHANA, "x86-sys", "--firmware", UEFI, "--pci", "--mem", "4G", "--smp", "4",
                    "--disk", RUN_RAW, "--disk", f"{STAGE_TAR},ro", "--net"]
         poweroff_label = "ACPI S5 clean poweroff"
 
