@@ -849,11 +849,29 @@ impl Out<'_> {
             let _ = write!(out, r#"<text:bookmark text:name="{}"/>"#, ref_name(p.id));
         }
         let marks = if self.in_note == 0 { self.cur.and_then(|b| self.marks.get(&b)).cloned().unwrap_or_default() } else { Vec::new() };
+        let bms = if self.in_note == 0 && self.cur.is_some() { doc.bookmarks_on(p.id, p.text.len(), &p.text) } else { Vec::new() };
         let mut m = 0;
-        for (s, e, a) in p.spans() {
+        let mut bi = 0;
+        let mut spans = Vec::new();
+        for (mut s, e, a) in p.spans() {
+            if !bms.is_empty() && s < e {
+                for &(_, off) in &bms {
+                    if off > s && off < e {
+                        spans.push((s, off, a));
+                        s = off;
+                    }
+                }
+            }
+            spans.push((s, e, a));
+        }
+        for (s, e, a) in spans {
             while m < marks.len() && marks[m].0 <= s {
                 self.annotation(out, marks[m].1, marks[m].2);
                 m += 1;
+            }
+            while bi < bms.len() && bms[bi].1 <= s {
+                let _ = write!(out, r#"<text:bookmark text:name="{}"/>"#, esc(&bms[bi].0));
+                bi += 1;
             }
             if s == e {
                 continue;
@@ -963,6 +981,9 @@ impl Out<'_> {
         }
         for &(_, end, id) in &marks[m..] {
             self.annotation(out, end, id);
+        }
+        for (name, _) in &bms[bi..] {
+            let _ = write!(out, r#"<text:bookmark text:name="{}"/>"#, esc(name));
         }
         // An insertion runs on over the break after this paragraph when that
         // break is inserted too.
@@ -1311,12 +1332,17 @@ pub fn write<W: io::Write>(doc: &TextDoc, out: W) -> io::Result<W> {
             } else if doc.para(b).is_some_and(|p| p.props.toc.is_some()) {
                 // A table of contents: its run of entries as the index body.
                 let mut end = b;
-                let mut depth = 3;
+                let mut depth = doc.settings.toc.max_level.clamp(1, 9);
                 while let Some(l) = doc.para(end).filter(|p| end < to && p.props.cell.is_none() && list_of(doc, end).is_none()).and_then(|p| p.props.toc) {
                     depth = depth.max(l.min(9));
                     end += 1;
                 }
-                let _ = write!(body, r#"<text:table-of-content text:protected="true" text:name="Table of Contents{}"><text:table-of-content-source text:outline-level="{depth}" text:use-index-marks="false"/><text:index-body>"#, b + 1);
+                let source = if doc.settings.toc.show_page_numbers {
+                    format!(r#"<text:table-of-content-source text:outline-level="{depth}" text:use-index-marks="false"/>"#)
+                } else {
+                    format!(r#"<text:table-of-content-source text:outline-level="{depth}" text:use-index-marks="false"><text:table-of-content-entry-template text:outline-level="1" text:style-name="{}"><text:index-entry-text/></text:table-of-content-entry-template></text:table-of-content-source>"#, esc(&o.names[0]))
+                };
+                let _ = write!(body, r#"<text:table-of-content text:protected="true" text:name="Table of Contents{}">{source}<text:index-body>"#, b + 1);
                 for k in b..end.max(b + 1) {
                     o.para(k, &mut body);
                 }

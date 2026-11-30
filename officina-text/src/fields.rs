@@ -13,7 +13,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::model::{AttrId, Block, BlockId, CaptionKind, CharAttrs, Field, Leader, Para, ParaProps, StyleId, TabAlign, TabStop, TextDoc, MAX_REF_TEXT, OBJECT_CHAR};
+use crate::model::{AttrId, Block, BlockId, CaptionKind, Caps, CharAttrs, Field, Leader, Para, ParaProps, StyleId, TabAlign, TabStop, TextDoc, TocOptions, TocStyle, MAX_REF_TEXT, OBJECT_CHAR};
 use crate::ops::TextOp;
 use crate::paginate::Page;
 
@@ -101,6 +101,55 @@ impl TextDoc {
             Field::PageRef(target) => Some(target),
             _ => None,
         })
+    }
+
+    /// The heading or caption paragraph a TOC or caption-list entry jumps to.
+    pub fn toc_target(&self, p: &Para) -> Option<BlockId> {
+        if p.props.toc.is_none() && p.props.figure_list.is_none() {
+            return None;
+        }
+        for (_, f) in self.fields_in(p) {
+            let target = f.target();
+            if self.index_of(target).is_some() {
+                return Some(target);
+            }
+        }
+        for &(_, attr) in &p.runs {
+            if let Some(name) = self.attrs.get(attr).link.as_deref().and_then(|u| u.strip_prefix('#')) {
+                if let Some(bm) = self.bookmarks.get(name) {
+                    if self.index_of(bm.block).is_some() {
+                        return Some(bm.block);
+                    }
+                }
+            }
+        }
+        let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let raw = p.text.split('\t').next().unwrap_or(&p.text);
+        let title = norm(raw.trim());
+        if title.is_empty() {
+            return None;
+        }
+        if let Some(kind) = p.props.figure_list {
+            return self.blocks.iter().filter_map(|b| b.as_para()).find(|q| {
+                self.caption_kinds(q)[kind as usize] && norm(&self.caption_text(q)) == title
+            }).map(|q| q.id);
+        }
+        let level = p.props.toc?;
+        let mut fallback = None;
+        for b in self.blocks.iter() {
+            let Some(q) = b.as_para() else { continue };
+            if q.props.toc.is_some() || q.props.figure_list.is_some() || q.props.cell.is_some() {
+                continue;
+            }
+            let Some(ql) = self.styles.para_format(q.style, &q.props).0.outline_level else { continue };
+            if norm(&self.ref_text(q)) == title {
+                if ql == level {
+                    return Some(q.id);
+                }
+                fallback.get_or_insert(q.id);
+            }
+        }
+        fallback
     }
 
     /// The fields in paragraph `p`: (byte, field).
@@ -342,6 +391,53 @@ pub fn relink_toc(doc: &mut TextDoc) -> usize {
     n
 }
 
+/// Readers: infer `doc.settings.toc` style and leader from the document's
+/// generated TOC entries (preserving `max_level` and `show_page_numbers`
+/// already parsed from TOC field switches or ODF index source attributes).
+pub fn infer_toc_options(doc: &mut TextDoc) {
+    let Some((first, end)) = toc_range(doc, None) else { return };
+    let (leader, style) = {
+        let entries: Vec<&Para> = (first..end).filter_map(|i| doc.para(i)).collect();
+        if entries.is_empty() {
+            return;
+        }
+        let leader = if doc.settings.toc.show_page_numbers {
+            entries.iter().find_map(|p| {
+                let pf = doc.styles.para_format(p.style, &p.props).0;
+                pf.tabs.iter().rev().find(|t| t.align == TabAlign::End).map(|t| t.leader)
+            })
+        } else {
+            None
+        };
+        let style = entries
+            .iter()
+            .copied()
+            .find(|p| p.props.toc == Some(1))
+            .or_else(|| entries.first().copied())
+            .map(|p| {
+                let (pf, base_cf) = doc.styles.para_format(p.style, &p.props);
+                let cf = doc.styles.char_format(&base_cf, doc.attrs.get(p.attr_at(0)));
+                let level = p.props.toc.unwrap_or(1);
+                if cf.bold && cf.color == 0x1F4E79 {
+                    TocStyle::Modern
+                } else if (level <= 1 && cf.bold && cf.caps == Caps::Small) || (level >= 2 && cf.italic && pf.space_after == 60) {
+                    TocStyle::Formal
+                } else if pf.space_after == 20 && ((level <= 1 && pf.space_before == 80) || (level >= 2 && pf.indent_start == 240 * (level as i32 - 1))) {
+                    TocStyle::Simple
+                } else {
+                    TocStyle::Classic
+                }
+            });
+        (leader, style)
+    };
+    if let Some(l) = leader {
+        doc.settings.toc.leader = l;
+    }
+    if let Some(s) = style {
+        doc.settings.toc.style = s;
+    }
+}
+
 /// One entry of a table of contents: heading level, text, heading id.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TocEntry {
@@ -402,15 +498,53 @@ pub fn index_range(doc: &TextDoc, near: Option<usize>, figures: Option<CaptionKi
 
 /// The paragraph props of a level-`level` entry, for a column `width` twips wide.
 pub fn entry_props(level: u8, width: i32) -> ParaProps {
+    toc_entry_props(level, width, TocOptions::default())
+}
+
+/// The paragraph props of a level-`level` TOC entry under `opts`.
+pub fn toc_entry_props(level: u8, width: i32, opts: TocOptions) -> ParaProps {
+    let level = level.clamp(1, 9);
+    let step = match opts.style {
+        TocStyle::Classic | TocStyle::Formal => TOC_INDENT,
+        TocStyle::Modern => 280,
+        TocStyle::Simple => 240,
+    };
+    let (space_before, space_after) = match opts.style {
+        TocStyle::Classic => (if level == 1 { 120 } else { 0 }, 40),
+        TocStyle::Modern => (if level == 1 { 160 } else { 20 }, 60),
+        TocStyle::Formal => (if level == 1 { 160 } else { 0 }, 60),
+        TocStyle::Simple => (if level == 1 { 80 } else { 0 }, 20),
+    };
     ParaProps {
         toc: Some(level),
-        indent_start: Some(TOC_INDENT * (level as i32 - 1)),
-        space_before: Some(if level == 1 { 120 } else { 0 }),
-        space_after: Some(40),
-        tabs: Some(vec![TabStop { pos: width.max(1), align: TabAlign::End, leader: Leader::Dots }]),
+        indent_start: Some(step * (level as i32 - 1)),
+        space_before: Some(space_before),
+        space_after: Some(space_after),
+        tabs: opts.show_page_numbers.then(|| vec![TabStop { pos: width.max(1), align: TabAlign::End, leader: opts.leader }]),
         // The heading's text ends before its page number.
         indent_end: Some(0),
         ..Default::default()
+    }
+}
+
+/// Direct character attributes for a level-`level` TOC entry in `style`.
+pub fn toc_entry_char_attrs(level: u8, style: TocStyle) -> CharAttrs {
+    match style {
+        TocStyle::Classic | TocStyle::Simple => CharAttrs::default(),
+        TocStyle::Modern => {
+            if level <= 1 {
+                CharAttrs { bold: Some(true), color: Some(0x1F4E79), ..Default::default() }
+            } else {
+                CharAttrs { color: Some(0x333333), ..Default::default() }
+            }
+        }
+        TocStyle::Formal => {
+            if level <= 1 {
+                CharAttrs { bold: Some(true), caps: Some(Caps::Small), ..Default::default() }
+            } else {
+                CharAttrs { italic: Some(true), ..Default::default() }
+            }
+        }
     }
 }
 
@@ -418,16 +552,32 @@ pub fn entry_props(level: u8, width: i32) -> ParaProps {
 /// tab, a page reference. `ids` gives each entry's block id (reused ids
 /// where an update keeps them); `attr` is the text's attributes.
 pub fn entry_blocks(doc: &mut TextDoc, entries: &[TocEntry], ids: &mut dyn FnMut(&mut TextDoc) -> BlockId, style: StyleId, attr: AttrId, width: i32) -> Vec<Block> {
+    entry_blocks_with(doc, entries, ids, style, attr, width, TocOptions::default())
+}
+
+/// Like [`entry_blocks`], applying `opts` (style, leader, page numbers).
+pub fn entry_blocks_with(doc: &mut TextDoc, entries: &[TocEntry], ids: &mut dyn FnMut(&mut TextDoc) -> BlockId, style: StyleId, base_attr: AttrId, width: i32, opts: TocOptions) -> Vec<Block> {
     let mut out = Vec::with_capacity(entries.len());
+    let base = doc.attrs.get(base_attr).clone();
     for e in entries {
-        let mut fa: CharAttrs = doc.attrs.get(attr).clone();
-        fa.field = Some(Field::PageRef(e.target));
-        let fa = doc.attrs.intern(fa);
-        let text = format!("{}\t{}", e.text, OBJECT_CHAR);
-        let tab = e.text.len() as u32 + 1;
-        let mut p = Para::new(ids(doc), &text, style);
-        p.runs = vec![(0, attr), (tab, fa)];
-        p.props = entry_props(e.level, width);
+        let styled = toc_entry_char_attrs(e.level, opts.style);
+        let merged = styled.over(&base);
+        let attr = doc.attrs.intern(merged.clone());
+        let mut p = if opts.show_page_numbers {
+            let mut fa = merged;
+            fa.field = Some(Field::PageRef(e.target));
+            let fa = doc.attrs.intern(fa);
+            let text = format!("{}\t{}", e.text, OBJECT_CHAR);
+            let tab = e.text.len() as u32 + 1;
+            let mut p = Para::new(ids(doc), &text, style);
+            p.runs = vec![(0, attr), (tab, fa)];
+            p
+        } else {
+            let mut p = Para::new(ids(doc), &e.text, style);
+            p.runs = vec![(0, attr)];
+            p
+        };
+        p.props = toc_entry_props(e.level, width, opts);
         out.push(Block::Para(p));
     }
     out
@@ -437,8 +587,14 @@ pub fn entry_blocks(doc: &mut TextDoc, entries: &[TocEntry], ids: &mut dyn FnMut
 /// `at`, or, if the document has one, that bring it up to date. An empty list
 /// means it is already current (or there are no headings to list).
 pub fn toc_ops(doc: &mut TextDoc, at: usize, max_level: u8) -> Vec<TextOp> {
-    let entries = toc_entries(doc, max_level);
-    generated_ops(doc, at, &entries, None)
+    toc_ops_with(doc, at, TocOptions { max_level: max_level.clamp(1, 9), ..TocOptions::default() })
+}
+
+/// Like [`toc_ops`], configured by `opts` (depth, style, leader, page numbers).
+pub fn toc_ops_with(doc: &mut TextDoc, at: usize, mut opts: TocOptions) -> Vec<TextOp> {
+    opts.max_level = opts.max_level.clamp(1, 9);
+    let entries = toc_entries(doc, opts.max_level);
+    generated_ops(doc, at, &entries, None, opts)
 }
 
 pub fn figure_list_ops(doc: &mut TextDoc, at: usize, kind: CaptionKind) -> Vec<TextOp> {
@@ -450,16 +606,47 @@ pub fn figure_list_ops(doc: &mut TextDoc, at: usize, kind: CaptionKind) -> Vec<T
             if entries.len() == MAX_TOC_ENTRIES { break; }
         }
     }
-    generated_ops(doc, at, &entries, Some(kind))
+    generated_ops(doc, at, &entries, Some(kind), TocOptions::default())
 }
 
-fn generated_ops(doc: &mut TextDoc, at: usize, entries: &[TocEntry], figures: Option<CaptionKind>) -> Vec<TextOp> {
+fn toc_entry_matches(doc: &TextDoc, p: &Para, e: &TocEntry, figures: Option<CaptionKind>, opts: TocOptions) -> bool {
+    if figures.is_none() && p.props.toc != Some(e.level) {
+        return false;
+    }
+    if opts.show_page_numbers {
+        if doc.fields_in(p).first().map(|x| x.1) != Some(Field::PageRef(e.target)) {
+            return false;
+        }
+        if p.text.strip_suffix(&format!("\t{OBJECT_CHAR}")) != Some(e.text.as_str()) {
+            return false;
+        }
+    } else if !doc.fields_in(p).is_empty() || p.text != e.text {
+        return false;
+    }
+    if figures.is_some() {
+        return true;
+    }
+    let (pf, base_cf) = doc.styles.para_format(p.style, &p.props);
+    if opts.show_page_numbers && pf.tabs.last().map_or(Leader::None, |t| t.leader) != opts.leader {
+        return false;
+    }
+    let want_props = toc_entry_props(e.level, 1440, opts);
+    if want_props.space_after.is_some_and(|sa| pf.space_after != sa) {
+        return false;
+    }
+    let cf = doc.styles.char_format(&base_cf, doc.attrs.get(p.attr_at(0)));
+    let want_ca = toc_entry_char_attrs(e.level, opts.style);
+    let want_cf = doc.styles.char_format(&doc.styles.para_format(0, &ParaProps::default()).1, &want_ca);
+    cf.bold == want_cf.bold && cf.italic == want_cf.italic && cf.caps == want_cf.caps && cf.color == want_cf.color
+}
+
+fn generated_ops(doc: &mut TextDoc, at: usize, entries: &[TocEntry], figures: Option<CaptionKind>, opts: TocOptions) -> Vec<TextOp> {
     let width = (doc.page.width - doc.page.margin_start - doc.page.margin_end).max(1440);
     let existing = index_range(doc, figures.map(|_| at), figures);
     let style = 0;
     let attr = doc.attrs.intern(CharAttrs::default());
     let blocks = |d: &mut TextDoc, ids: &mut dyn FnMut(&mut TextDoc) -> BlockId| {
-        let mut blocks = entry_blocks(d, entries, ids, style, attr, width);
+        let mut blocks = entry_blocks_with(d, entries, ids, style, attr, width, opts);
         if let Some(kind) = figures {
             for b in &mut blocks {
                 if let Some(p) = b.as_para_mut() {
@@ -472,10 +659,10 @@ fn generated_ops(doc: &mut TextDoc, at: usize, entries: &[TocEntry], figures: Op
     };
     match existing {
         Some((first, end)) => {
-            // Same entries, same props: nothing to do (page numbers are fields).
+            // Same entries, same style/leader/options: nothing to do (page numbers are fields).
             let olds: Vec<&Para> = (first..end).filter_map(|i| doc.para(i)).collect();
             let same = olds.len() == entries.len()
-                && olds.iter().zip(entries).all(|(p, e)| (figures.is_some() || p.props.toc == Some(e.level)) && doc.fields_in(p).first().map(|x| x.1) == Some(Field::PageRef(e.target)) && p.text.strip_suffix(&format!("\t{OBJECT_CHAR}")) == Some(e.text.as_str()));
+                && olds.iter().zip(entries).all(|(p, e)| toc_entry_matches(doc, p, e, figures, opts));
             if same {
                 return Vec::new();
             }
@@ -648,5 +835,42 @@ mod tests {
         run(&mut d, ops);
         let (mut c, mut p) = (LayoutCache::default(), Paginator::new(&d));
         assert!(settle(&mut d, &mut p, &mut c) <= MAX_ROUNDS);
+    }
+
+    #[test]
+    fn toc_options_control_levels_styles_leaders_and_targets() {
+        let mut d = book(2, 1);
+        let h3 = d.styles.by_name("Heading 3").unwrap();
+        d.push_para("Subdetail", h3, vec![]);
+        let classic = TocOptions { max_level: 1, style: TocStyle::Classic, leader: Leader::Dots, show_page_numbers: true };
+        let ops = toc_ops_with(&mut d, 0, classic);
+        run(&mut d, ops);
+        assert_eq!(toc_range(&d, None), Some((0, 2)), "only level 1 headings");
+        assert!(toc_ops_with(&mut d, 0, classic).is_empty(), "current at max_level 1");
+
+        // Expand depth to 3 and switch style to Modern with dash leader.
+        let modern = TocOptions { max_level: 3, style: TocStyle::Modern, leader: Leader::Dashes, show_page_numbers: true };
+        let ops = toc_ops_with(&mut d, 0, modern);
+        assert!(!ops.is_empty(), "style/depth change regenerates TOC");
+        run(&mut d, ops);
+        assert_eq!(toc_range(&d, None), Some((0, 5)), "H1 + H2 + H3 included");
+        let p0 = d.para(0).unwrap();
+        assert_eq!(d.attrs.get(p0.attr_at(0)).bold, Some(true));
+        assert_eq!(d.attrs.get(p0.attr_at(0)).color, Some(0x1F4E79));
+        assert_eq!(p0.props.tabs.as_ref().unwrap()[0].leader, Leader::Dashes);
+        assert!(toc_ops_with(&mut d, 0, modern).is_empty(), "current after update");
+
+        // Switch style to Formal without page numbers; toc_target still finds the heading.
+        let formal_no_pages = TocOptions { max_level: 2, style: TocStyle::Formal, leader: Leader::None, show_page_numbers: false };
+        let ops = toc_ops_with(&mut d, 0, formal_no_pages);
+        assert!(!ops.is_empty());
+        run(&mut d, ops);
+        assert_eq!(toc_range(&d, None), Some((0, 4)));
+        let p0 = d.para(0).unwrap();
+        assert_eq!(p0.text, "Chapter 1");
+        assert!(d.fields_in(p0).is_empty());
+        assert_eq!(d.attrs.get(p0.attr_at(0)).caps, Some(Caps::Small));
+        let target = d.toc_target(p0).expect("resolves heading without page number");
+        assert_eq!(d.para(d.index_of(target).unwrap()).unwrap().text, "Chapter 1");
     }
 }

@@ -384,11 +384,30 @@ impl Out {
     fn runs(&mut self, doc: &TextDoc, p: &Para, out: &mut String) {
         let caption_link = doc.figure_list_target(p).map(ref_name);
         let marks = self.cur.and_then(|b| self.marks.get(&b)).cloned().unwrap_or_default();
+        let bms = if self.cur.is_some() { doc.bookmarks_on(p.id, p.text.len(), &p.text) } else { Vec::new() };
         let mut m = 0;
-        for (s, e, a) in p.spans() {
+        let mut bi = 0;
+        let mut spans = Vec::new();
+        for (mut s, e, a) in p.spans() {
+            if !bms.is_empty() && s < e {
+                for &(_, off) in &bms {
+                    if off > s && off < e {
+                        spans.push((s, off, a));
+                        s = off;
+                    }
+                }
+            }
+            spans.push((s, e, a));
+        }
+        for (s, e, a) in spans {
             while m < marks.len() && marks[m].0 <= s {
                 comment_marker(out, marks[m].1, marks[m].2);
                 m += 1;
+            }
+            while bi < bms.len() && bms[bi].1 <= s {
+                self.bookmark += 1;
+                let _ = write!(out, r#"<w:bookmarkStart w:id="{id}" w:name="{name}"/><w:bookmarkEnd w:id="{id}"/>"#, id = self.bookmark, name = esc(&bms[bi].0));
+                bi += 1;
             }
             if s == e {
                 continue;
@@ -520,6 +539,10 @@ impl Out {
         for &(_, end, id) in &marks[m..] {
             comment_marker(out, end, id);
         }
+        for (name, _) in &bms[bi..] {
+            self.bookmark += 1;
+            let _ = write!(out, r#"<w:bookmarkStart w:id="{id}" w:name="{name}"/><w:bookmarkEnd w:id="{id}"/>"#, id = self.bookmark, name = esc(name));
+        }
     }
 
     fn para(&mut self, doc: &TextDoc, b: usize, out: &mut String) {
@@ -535,7 +558,14 @@ impl Out {
         if let Some(list) = current.filter(|_| b == 0 || index(b - 1) != current) {
             let switches = match list {
                 Some(kind) => format!(r#"\c "{}" \h \z"#, kind.name()),
-                None => format!(r#"\o "1-{}" \h \z \u"#, toc_depth(doc, b)),
+                None => {
+                    let depth = toc_depth(doc, b);
+                    if doc.settings.toc.show_page_numbers {
+                        format!(r#"\o "1-{depth}" \h \z \u"#)
+                    } else {
+                        format!(r#"\o "1-{depth}" \h \z \u \n "1-{depth}""#)
+                    }
+                }
             };
             let _ = write!(lead, r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC {switches} </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>"#);
         }
@@ -965,9 +995,9 @@ fn table_style_xml(name: &str, t: &TableStyle) -> String {
     s + "</w:style>"
 }
 
-/// The deepest heading level the table of contents starting at `b` lists (at least 3).
+/// The deepest heading level the table of contents starting at `b` lists.
 fn toc_depth(doc: &TextDoc, b: usize) -> u8 {
-    let mut d = 3;
+    let mut d = doc.settings.toc.max_level.clamp(1, 9);
     let mut i = b;
     while let Some(l) = doc.para(i).and_then(|q| q.props.toc) {
         d = d.max(l.min(9));

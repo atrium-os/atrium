@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use officina_text::fields;
 use officina_text::paginate::{COLUMN_BREAK, PAGE_BREAK};
-use officina_text::model::{CaptionKind, CellBorders, CellPad, RowLook, VAlign, TableBorders, TableLook, TableStyle, HAlign as TableAlign, LOOK_HEADER, LOOK_TOTAL, LOOK_FIRST_COLUMN, LOOK_LAST_COLUMN, LOOK_BANDED_ROWS, LOOK_BANDED_COLUMNS, MAX_TABLE_STYLES, MAX_CELL_PAD, Border, BorderStyle, ParaBorders, DropCap, DROP_CAP_LINES, ListDef, ListLevel, NumFormat, LineNumbering, LineRestart, MAX_LIST_START, Caps, MAX_SPACING, SCALE_RANGE, EFFECT_OUTLINE, EFFECT_SHADOW, EFFECT_EMBOSS, EFFECT_ENGRAVE, Float, HAlign, Rel, Wrap, DEFAULT_FLOAT_GAP, MAX_FLOAT_OFFSET, Section, SectionStart, MAX_COLUMNS, BlockId, Field, Leader, TabAlign, TabStop, MAX_TABS, FmtChange, RevId, Revision, Align, Block, CellRef, CharAttrs, Comment, CommentId, MAX_COMMENTS, MAX_COMMENT_TEXT, HeaderFooter, Margins, ImageData, LineSpacing, ListKind, ListRef, Note, NoteId, NoteKind, ObjectRef, PageSetup, ParaProps, Style, StyleId, StyleKind, TextDoc, VertAlign, MAX_LIST_LEVEL, MAX_NOTES, MAX_NOTE_PARAS, MAX_MARGIN_PARAS, MAX_OBJECT_TWIPS, MAX_STYLES, OBJECT_CHAR};
+use officina_text::model::{Bookmark, is_user_bookmark, MAX_BOOKMARKS, CaptionKind, CellBorders, CellPad, RowLook, VAlign, TableBorders, TableLook, TableStyle, HAlign as TableAlign, LOOK_HEADER, LOOK_TOTAL, LOOK_FIRST_COLUMN, LOOK_LAST_COLUMN, LOOK_BANDED_ROWS, LOOK_BANDED_COLUMNS, MAX_TABLE_STYLES, MAX_CELL_PAD, Border, BorderStyle, ParaBorders, DropCap, DROP_CAP_LINES, ListDef, ListLevel, NumFormat, LineNumbering, LineRestart, MAX_LIST_START, Caps, MAX_SPACING, SCALE_RANGE, EFFECT_OUTLINE, EFFECT_SHADOW, EFFECT_EMBOSS, EFFECT_ENGRAVE, Float, HAlign, Rel, Wrap, DEFAULT_FLOAT_GAP, MAX_FLOAT_OFFSET, Section, SectionStart, MAX_COLUMNS, BlockId, Field, Leader, TabAlign, TabStop, MAX_TABS, FmtChange, RevId, Revision, Align, Block, CellRef, CharAttrs, Comment, CommentId, MAX_COMMENTS, MAX_COMMENT_TEXT, HeaderFooter, Margins, ImageData, LineSpacing, ListKind, ListRef, Note, NoteId, NoteKind, ObjectRef, PageSetup, ParaProps, Style, StyleId, StyleKind, TextDoc, VertAlign, MAX_LIST_LEVEL, MAX_NOTES, MAX_NOTE_PARAS, MAX_MARGIN_PARAS, MAX_OBJECT_TWIPS, MAX_STYLES, OBJECT_CHAR};
 
 use crate::report::{Kind, Report};
 use crate::xml::{self, El};
@@ -645,7 +645,7 @@ struct Reader<'a> {
     ref_names: Vec<String>,
     ref_index: HashMap<String, u64>,
     ref_shown: HashMap<Field, String>,
-    open_marks: Vec<String>,
+    open_marks: Vec<(String, u32, bool)>,
     marks: HashMap<String, BlockId>,
     /// Sections: the block the current one starts at, and the page sizes of
     /// those before the last.
@@ -1484,6 +1484,14 @@ impl<'a> Reader<'a> {
                                         f.toc_result = is_toc(&f.instr);
                                         f.figure_list = figure_index(&f.instr);
                                         f.sequence = sequence_field(&f.instr);
+                                        if f.toc_result && f.figure_list.is_none() && !self.in_note && !field.in_margin {
+                                            if let Some((depth, show_pages)) = toc_switches(&f.instr) {
+                                                if let Some(d) = depth {
+                                                    self.doc.settings.toc.max_level = d;
+                                                }
+                                                self.doc.settings.toc.show_page_numbers = show_pages;
+                                            }
+                                        }
                                     }
                                 }
                                 Some("end") => {
@@ -1591,8 +1599,8 @@ impl<'a> Reader<'a> {
                     }
                 }
                 "w:hyperlink" => {
-                    let target = x.attr("r:id").and_then(|id| self.rels.get(id)).filter(|r| r.2).map(|r| Arc::from(&r.1[..r.1.len().min(8192)]));
-                    let anchor = x.attr("w:anchor").map(|a| Arc::from(format!("#{}", &a[..a.len().min(1024)]).as_str()));
+                    let target = x.attr("r:id").and_then(|id| self.rels.get(id)).filter(|r| r.2).map(|r| Arc::from(&r.1[..r.1.floor_char_boundary(8192)]));
+                    let anchor = x.attr("w:anchor").map(|a| Arc::from(format!("#{}", &a[..a.floor_char_boundary(1024)]).as_str()));
                     let l = target.or(anchor);
                     self.runs(x, p, l.as_ref().or(link), field);
                 }
@@ -1628,7 +1636,7 @@ impl<'a> Reader<'a> {
                 "w:bookmarkStart" if !self.in_note && !field.in_margin => {
                     if let Some(n) = x.attr("w:name").filter(|n| !n.is_empty() && n.len() <= 256 && *n != "_GoBack") {
                         if self.open_marks.len() < 64 {
-                            self.open_marks.push(n.to_string());
+                            self.open_marks.push((n.to_string(), p.text.len() as u32, true));
                         }
                     }
                 }
@@ -1967,8 +1975,12 @@ impl<'a> Reader<'a> {
         }
         if !self.open_marks.is_empty() && !self.in_note && !field.in_margin {
             let id = self.doc.para(k).map_or(0, |q| q.id);
-            for n in std::mem::take(&mut self.open_marks) {
-                self.marks.entry(n).or_insert(id);
+            let extra = if anchored.is_some() { OBJECT_CHAR.len_utf8() as u32 } else { 0 };
+            for (n, off, user) in std::mem::take(&mut self.open_marks) {
+                self.marks.entry(n.clone()).or_insert(id);
+                if user && is_user_bookmark(&n) && self.doc.bookmarks.len() < MAX_BOOKMARKS {
+                    self.doc.bookmarks.entry(Arc::from(n.as_str())).or_insert(Bookmark { block: id, offset: off.saturating_add(extra) });
+                }
             }
         }
         if tracked {
@@ -2300,6 +2312,13 @@ impl<'a> Reader<'a> {
                     self.section(x);
                 }
                 "w:commentRangeStart" | "w:commentRangeEnd" => self.comment_mark(x),
+                "w:bookmarkStart" if !self.in_note => {
+                    if let Some(n) = x.attr("w:name").filter(|n| !n.is_empty() && n.len() <= 256 && *n != "_GoBack") {
+                        if self.open_marks.len() < 64 {
+                            self.open_marks.push((n.to_string(), 0, true));
+                        }
+                    }
+                }
                 "w:customXml" | "w:ins" | "w:moveTo" => self.body(x),
                 _ => {}
             }
@@ -2546,7 +2565,7 @@ pub(crate) fn hyperlink_field(instr: &str) -> Option<Arc<str>> {
     let t = target.filter(|t| !t.is_empty())?;
     // A bookmark alone is "\l name": "#name"; the target given first otherwise.
     let t = if instr.contains("\\l") && !t.contains('#') && !t.contains(':') { format!("#{t}") } else { t };
-    Some(Arc::from(&t[..t.len().min(8192)]))
+    Some(Arc::from(&t[..t.floor_char_boundary(8192)]))
 }
 
 /// A reference field's kind and bookmark: `PAGEREF name` (true) or `REF name`.
@@ -2584,6 +2603,56 @@ fn figure_index(instr: &str) -> Option<CaptionKind> {
 
 fn is_toc(instr: &str) -> bool {
     instr.split_whitespace().next().is_some_and(|w| w.eq_ignore_ascii_case("TOC"))
+}
+
+/// Parses `\o "1-N"` (depth) and `\n` (suppress page numbers) from a TOC field instruction.
+fn toc_switches(instr: &str) -> Option<(Option<u8>, bool)> {
+    let mut words = instr.split_whitespace();
+    if !words.next()?.eq_ignore_ascii_case("TOC") {
+        return None;
+    }
+    let mut depth: Option<u8> = None;
+    let mut show_pages = true;
+    let tokens: Vec<&str> = words.collect();
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if tok.eq_ignore_ascii_case(r"\o") {
+            if let Some(arg) = tokens.get(i + 1) {
+                let s = arg.trim_matches('"');
+                let hi = s.rsplit_once('-').map_or(s, |(_, b)| b);
+                if let Ok(n) = hi.trim().parse::<u8>() {
+                    if (1..=9).contains(&n) {
+                        depth = Some(n);
+                    }
+                }
+                i += 2;
+                continue;
+            }
+        } else if tok.eq_ignore_ascii_case(r"\n") {
+            match tokens.get(i + 1) {
+                Some(next) if !next.starts_with('\\') => {
+                    let s = next.trim_matches('"');
+                    if let Some((a, b)) = s.split_once('-') {
+                        if let (Ok(lo), Ok(hi)) = (a.trim().parse::<u8>(), b.trim().parse::<u8>()) {
+                            if lo <= 1 && hi >= depth.unwrap_or(1) {
+                                show_pages = false;
+                            }
+                        }
+                    } else if s.trim().parse::<u8>().ok() == Some(1) && depth == Some(1) {
+                        show_pages = false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                _ => {
+                    show_pages = false;
+                }
+            }
+        }
+        i += 1;
+    }
+    Some((depth, show_pages))
 }
 
 /// `{page}` or `{pages}` for a page number field's instruction.
@@ -2819,6 +2888,7 @@ pub fn read(data: &[u8]) -> Result<(TextDoc, Loaded), DocxError> {
     r.read_replies(&comment_order);
     let lost = fields::bind(&mut r.doc, &r.ref_names, &r.marks, &r.ref_shown);
     fields::relink_toc(&mut r.doc);
+    fields::infer_toc_options(&mut r.doc);
     if lost > 0 {
         r.rep.note(Kind::Approximate, "cross-references to missing bookmarks (kept as text)");
     }

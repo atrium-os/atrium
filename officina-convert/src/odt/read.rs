@@ -28,7 +28,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use officina_text::fields;
-use officina_text::model::{CaptionKind, CellBorders, CellLook, CellPad, RowLook, VAlign, TableBorders, TableLook, MAX_CELL_PAD, Border, BorderStyle, ParaBorders, PageBorders, MAX_BORDER_SPACE, DropCap, DROP_CAP_LINES, ListDef, ListLevel, NumFormat, LineNumbering, LineRestart, MAX_LIST_START, Caps, MAX_SPACING, SCALE_RANGE, EFFECT_OUTLINE, EFFECT_SHADOW, EFFECT_EMBOSS, EFFECT_ENGRAVE, Float, HAlign, Rel, Wrap, MAX_FLOAT_OFFSET, Section, SectionStart, MAX_COLUMNS, BlockId, Field, Leader, TabAlign, TabStop, MAX_TABS, DelPiece, Deletion, FmtChange, RevId, Revision, Align, Block, CellRef, CharAttrs, Comment, CommentId, MAX_COMMENT_TEXT, HeaderFooter, Margins, ImageData, LineSpacing, ListKind, ListRef, Note, NoteId, NoteKind, ObjectRef, ParaProps, Style, StyleId, StyleKind, TextDoc, VertAlign, MAX_LIST_LEVEL, MAX_NOTE_PARAS, MAX_MARGIN_PARAS, MAX_OBJECT_TWIPS, MAX_STYLES, OBJECT_CHAR};
+use officina_text::model::{Bookmark, is_user_bookmark, MAX_BOOKMARKS, CaptionKind, CellBorders, CellLook, CellPad, RowLook, VAlign, TableBorders, TableLook, MAX_CELL_PAD, Border, BorderStyle, ParaBorders, PageBorders, MAX_BORDER_SPACE, DropCap, DROP_CAP_LINES, ListDef, ListLevel, NumFormat, LineNumbering, LineRestart, MAX_LIST_START, Caps, MAX_SPACING, SCALE_RANGE, EFFECT_OUTLINE, EFFECT_SHADOW, EFFECT_EMBOSS, EFFECT_ENGRAVE, Float, HAlign, Rel, Wrap, MAX_FLOAT_OFFSET, Section, SectionStart, MAX_COLUMNS, BlockId, Field, Leader, TabAlign, TabStop, MAX_TABS, DelPiece, Deletion, FmtChange, RevId, Revision, Align, Block, CellRef, CharAttrs, Comment, CommentId, MAX_COMMENT_TEXT, HeaderFooter, Margins, ImageData, LineSpacing, ListKind, ListRef, Note, NoteId, NoteKind, ObjectRef, ParaProps, Style, StyleId, StyleKind, TextDoc, VertAlign, MAX_LIST_LEVEL, MAX_NOTE_PARAS, MAX_MARGIN_PARAS, MAX_OBJECT_TWIPS, MAX_STYLES, OBJECT_CHAR};
 
 use crate::report::{Kind, Report};
 use crate::xml::{self, El, Node};
@@ -576,7 +576,7 @@ struct Reader<'a> {
     ref_names: Vec<String>,
     ref_index: HashMap<String, u64>,
     ref_shown: HashMap<Field, String>,
-    open_marks: Vec<String>,
+    open_marks: Vec<(String, u32, bool)>,
     marks: HashMap<String, BlockId>,
     in_toc: bool,
     figure_list: Option<CaptionKind>,
@@ -1439,7 +1439,7 @@ impl<'a> Reader<'a> {
                     "text:a" => {
                         let mut b = a.clone();
                         if let Some(h) = x.attr("xlink:href") {
-                            b.link = Some(Arc::from(&h[..h.len().min(8192)]));
+                            b.link = Some(Arc::from(&h[..h.floor_char_boundary(8192)]));
                         }
                         self.inline(x, p, &b, at);
                     }
@@ -1515,10 +1515,10 @@ impl<'a> Reader<'a> {
                             attrs.sequence = Some(kind);
                             p.push(&OBJECT_CHAR.to_string(), &attrs);
                             if let Some(reference) = x.attr("text:ref-name").filter(|n| !n.is_empty() && n.len() <= 256 && self.open_marks.len() < 63) {
-                                self.open_marks.push(reference.to_string());
+                                self.open_marks.push((reference.to_string(), p.text.len() as u32, false));
                                 // Writer hyperlinks its generated indexes to a zero-based sequence bookmark.
                                 if let Some(index) = reference.strip_prefix("ref").and_then(|n| n.strip_prefix(name)).filter(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())) {
-                                    self.open_marks.push(format!("{name}!{index}%7Csequence"));
+                                    self.open_marks.push((format!("{name}!{index}%7Csequence"), p.text.len() as u32, false));
                                 }
                             }
                         } else {
@@ -1528,7 +1528,7 @@ impl<'a> Reader<'a> {
                     "text:bookmark" | "text:bookmark-start" if at == Where::Body && !self.in_note => {
                         if let Some(n) = x.attr("text:name").filter(|n| !n.is_empty() && n.len() <= 256) {
                             if self.open_marks.len() < 64 {
-                                self.open_marks.push(n.to_string());
+                                self.open_marks.push((n.to_string(), p.text.len() as u32, true));
                             }
                         }
                     }
@@ -1854,8 +1854,11 @@ impl<'a> Reader<'a> {
         });
         if !self.open_marks.is_empty() && !self.in_note {
             let id = self.doc.para(k).map_or(0, |q| q.id);
-            for n in std::mem::take(&mut self.open_marks) {
-                self.marks.entry(n).or_insert(id);
+            for (n, off, user) in std::mem::take(&mut self.open_marks) {
+                self.marks.entry(n.clone()).or_insert(id);
+                if user && is_user_bookmark(&n) && self.doc.bookmarks.len() < MAX_BOOKMARKS {
+                    self.doc.bookmarks.entry(Arc::from(n.as_str())).or_insert(Bookmark { block: id, offset: off });
+                }
             }
         }
         self.flush_boxes(cell);
@@ -2145,6 +2148,15 @@ impl<'a> Reader<'a> {
                     }
                 }
                 "text:table-of-content" => {
+                    if let Some(src) = x.child("text:table-of-content-source") {
+                        if let Some(lvl) = src.attr("text:outline-level").and_then(|v| v.parse::<u8>().ok()).filter(|l| (1..=9).contains(l)) {
+                            self.doc.settings.toc.max_level = lvl;
+                        }
+                        let templates: Vec<&El> = src.children("text:table-of-content-entry-template").collect();
+                        if !templates.is_empty() && templates.iter().all(|t| t.child("text:index-entry-page-number").is_none()) {
+                            self.doc.settings.toc.show_page_numbers = false;
+                        }
+                    }
                     if let Some(b) = x.child("text:index-body") {
                         let was = self.in_toc;
                         for y in b.els() {
@@ -2153,6 +2165,13 @@ impl<'a> Reader<'a> {
                             self.body(&El { name: "x".into(), attrs: vec![], kids: vec![Node::El(y.clone())] });
                         }
                         self.in_toc = was;
+                    }
+                }
+                "text:bookmark" | "text:bookmark-start" if !self.in_note => {
+                    if let Some(n) = x.attr("text:name").filter(|n| !n.is_empty() && n.len() <= 256) {
+                        if self.open_marks.len() < 64 {
+                            self.open_marks.push((n.to_string(), 0, true));
+                        }
                     }
                 }
                 "text:illustration-index" | "text:table-index" => {
@@ -2412,6 +2431,7 @@ pub fn read(data: &[u8]) -> Result<(TextDoc, Loaded), OdtError> {
     r.read_shape_text();
     let lost = fields::bind(&mut r.doc, &r.ref_names, &r.marks, &r.ref_shown);
     fields::relink_toc(&mut r.doc);
+    fields::infer_toc_options(&mut r.doc);
     if lost > 0 {
         r.rep.note(Kind::Approximate, "cross-references to missing bookmarks (kept as text)");
     }

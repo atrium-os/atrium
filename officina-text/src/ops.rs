@@ -73,6 +73,8 @@ pub enum TextOp {
     SetTable { id: u32, look: Option<crate::model::TableLook> },
     /// Sets the table style `name` (None: takes it out).
     SetTableStyle { name: std::sync::Arc<str>, style: Option<crate::model::TableStyle> },
+    /// Sets bookmark `name` to `bookmark` (None: removes it).
+    SetBookmark { name: std::sync::Arc<str>, bookmark: Option<crate::model::Bookmark> },
     /// Nothing (what an op that didn't fit becomes).
     Nop,
 }
@@ -171,8 +173,8 @@ impl TextOp {
             TextOp::SetNote { .. } | TextOp::SetShape { .. } | TextOp::SetStyle { .. } => return None,
             // Ids move; nothing looks different.
             TextOp::PlaceStyle { .. } => return None,
-            // Comments change no layout; the editor redraws on every action.
-            TextOp::SetComment { .. } | TextOp::SetRevision { .. } | TextOp::SetTracking { .. } => return None,
+            // Comments and bookmarks change no layout; the editor redraws on every action.
+            TextOp::SetComment { .. } | TextOp::SetRevision { .. } | TextOp::SetTracking { .. } | TextOp::SetBookmark { .. } => return None,
             // A tombstone takes no room; its text is drawn only in review.
             TextOp::SetDeletion { .. } | TextOp::SetConflict { .. } => return None,
         })
@@ -479,6 +481,21 @@ impl TextOp {
                     None => d.styles.tables.remove(&name),
                 };
                 TextOp::SetTableStyle { name, style: old }
+            }
+            TextOp::SetBookmark { name, bookmark } => {
+                if !crate::model::bookmark_name_ok(&name) {
+                    return TextOp::Nop;
+                }
+                let old = match bookmark {
+                    Some(bm) => {
+                        if !d.bookmarks.contains_key(&name) && d.bookmarks.len() >= crate::model::MAX_BOOKMARKS {
+                            return TextOp::Nop;
+                        }
+                        d.bookmarks.insert(name.clone(), bm)
+                    }
+                    None => d.bookmarks.remove(&name),
+                };
+                TextOp::SetBookmark { name, bookmark: old }
             }
             TextOp::SetMargins { header, footer, first_page, even_pages } => TextOp::SetMargins {
                 header: std::mem::replace(&mut d.header, header),

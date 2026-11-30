@@ -164,3 +164,114 @@ fn a_missing_page_reference_with_no_cached_text_leaves_no_contents_entry() {
     assert_eq!(typing.field, None);
     assert_eq!(typing.bold, Some(true));
 }
+
+#[test]
+fn toc_levels_and_styles_round_trip_through_native_docx_and_odt() {
+    use officina_text::model::{TocOptions, TocStyle};
+    use officina_text::native;
+
+    for opts in [
+        TocOptions { max_level: 2, style: TocStyle::Modern, leader: Leader::Dashes, show_page_numbers: true },
+        TocOptions { max_level: 4, style: TocStyle::Formal, leader: Leader::None, show_page_numbers: false },
+        TocOptions { max_level: 1, style: TocStyle::Simple, leader: Leader::Line, show_page_numbers: true },
+        TocOptions { max_level: 3, style: TocStyle::Modern, leader: Leader::None, show_page_numbers: true },
+    ] {
+        let mut d = TextDoc::new();
+        d.blocks.remove(0);
+        let h1 = d.styles.by_name("Heading 1").unwrap();
+        let h2 = d.styles.by_name("Heading 2").unwrap();
+        let h3 = d.styles.by_name("Heading 3").unwrap();
+        d.push_para("Chapter One", h1, vec![]);
+        d.push_para("Section One", h2, vec![]);
+        d.push_para("Detail One", h3, vec![]);
+        d.settings.toc = opts;
+        for op in fields::toc_ops_with(&mut d, 0, opts) {
+            op.apply(&mut d);
+        }
+        let want_range = fields::toc_range(&d, None).unwrap();
+
+        let nat = native::load(&native::save_to_vec(&d, &[])).unwrap().doc;
+        let dx = docx::read(&docx::write(&d, Vec::new()).unwrap()).unwrap().0;
+        let od = odt::read(&odt::write(&d, Vec::new()).unwrap()).unwrap().0;
+
+        assert_eq!(nat.settings.toc, opts, "native: {opts:?}");
+        for (label, mut back) in [("native", nat), ("docx", dx), ("odt", od)] {
+            assert_eq!(back.settings.toc.max_level, opts.max_level, "{label}: depth {opts:?}");
+            assert_eq!(back.settings.toc.style, opts.style, "{label}: style {opts:?}");
+            assert_eq!(back.settings.toc.show_page_numbers, opts.show_page_numbers, "{label}: pages {opts:?}");
+            if opts.show_page_numbers {
+                assert_eq!(back.settings.toc.leader, opts.leader, "{label}: leader {opts:?}");
+            }
+            assert_eq!(fields::toc_range(&back, None), Some(want_range), "{label}: range {opts:?}");
+            let first = back.para(0).unwrap();
+            let target = back.toc_target(first).expect("TOC target resolves");
+            assert_eq!(back.para(back.index_of(target).unwrap()).unwrap().text, "Chapter One", "{label}");
+            assert!(fields::toc_ops_with(&mut back, 0, opts).is_empty(), "{label}: current after round trip {opts:?}");
+        }
+    }
+}
+
+#[test]
+fn bookmarks_and_hyperlinks_round_trip_through_native_docx_and_odt() {
+    use officina_text::model::{Bookmark, CharAttrs, LINK_COLOR};
+    use officina_text::native;
+
+    let mut d = TextDoc::new();
+    d.blocks.remove(0);
+    let ext = d.attrs.intern(CharAttrs { link: Some("https://example.org/docs?a=1&b=2".into()), color: Some(LINK_COLOR), underline: Some(true), ..Default::default() });
+    let mail = d.attrs.intern(CharAttrs { link: Some("mailto:team@example.org".into()), color: Some(LINK_COLOR), underline: Some(true), ..Default::default() });
+    let int = d.attrs.intern(CharAttrs { link: Some("#target_mid".into()), color: Some(LINK_COLOR), underline: Some(true), ..Default::default() });
+    let b0 = d.push_para("Visit site or email or jump.", 0, vec![(0, 0), (6, ext), (10, 0), (14, mail), (19, 0), (23, int), (27, 0)]);
+    let b1 = d.push_para("Hello bookmarked world!", 0, vec![]);
+    let b2 = d.push_para("", 0, vec![]);
+    let id0 = d.para(b0).unwrap().id;
+    let id1 = d.para(b1).unwrap().id;
+    let id2 = d.para(b2).unwrap().id;
+    d.bookmarks.insert("start_mark".into(), Bookmark { block: id0, offset: 0 });
+    d.bookmarks.insert("target_mid".into(), Bookmark { block: id1, offset: 6 });
+    d.bookmarks.insert("end_mark".into(), Bookmark { block: id1, offset: 23 });
+    d.bookmarks.insert("empty_mark".into(), Bookmark { block: id2, offset: 0 });
+    // Also add a cross-reference field to ensure its synthetic _Ref bookmark does not leak into user bookmarks.
+    let mut fa = CharAttrs::default();
+    fa.field = Some(Field::PageRef(id1));
+    let fa = d.attrs.intern(fa);
+    d.push_para(&format!("Page {OBJECT_CHAR}"), 0, vec![(0, 0), (5, fa)]);
+
+    let nat = native::load(&native::save_to_vec(&d, &[])).unwrap().doc;
+    let dx = docx::read(&docx::write(&d, Vec::new()).unwrap()).unwrap().0;
+    let od = odt::read(&odt::write(&d, Vec::new()).unwrap()).unwrap().0;
+
+    for (label, back) in [("native", nat), ("docx", dx), ("odt", od)] {
+        let bms: Vec<(String, usize, u32)> = back.live_bookmarks().into_iter().map(|(n, b, o)| (n.to_string(), b, o)).collect();
+        assert_eq!(
+            bms,
+            vec![
+                ("empty_mark".into(), b2, 0),
+                ("end_mark".into(), b1, 23),
+                ("start_mark".into(), b0, 0),
+                ("target_mid".into(), b1, 6),
+            ],
+            "{label} bookmarks"
+        );
+        let p0 = back.para(b0).unwrap();
+        let links: Vec<(String, String)> = p0
+            .spans()
+            .filter_map(|(s, e, a)| {
+                let u = back.attrs.get(a).link.as_ref()?;
+                Some((p0.text[s as usize..e as usize].to_string(), u.to_string()))
+            })
+            .collect();
+        assert_eq!(
+            links,
+            vec![
+                ("site".into(), "https://example.org/docs?a=1&b=2".into()),
+                ("email".into(), "mailto:team@example.org".into()),
+                ("jump".into(), "#target_mid".into()),
+            ],
+            "{label} hyperlinks"
+        );
+        // Internal link target resolves via bookmark_pos to the exact mid-paragraph offset.
+        let target_name = links[2].1.strip_prefix('#').unwrap();
+        assert_eq!(back.bookmark_pos(target_name), Some((b1, 6)), "{label} internal link resolution");
+    }
+}

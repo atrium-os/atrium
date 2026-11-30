@@ -33,7 +33,7 @@ use pergola_document::Faces;
 
 use officina_text::track::{Edit, EditKind};
 
-use crate::editor::{DragKind, ObjectDrag, Editor, Outcome, Pos};
+use crate::editor::{DragKind, Follow, ObjectDrag, Editor, Outcome, Pos};
 
 /// Space between pages and around them, in units.
 pub const GAP: f32 = 16.0;
@@ -181,6 +181,10 @@ pub struct RichTextView {
     on_find: Option<Rc<dyn Fn()>>,
     /// Ctrl+D: the app's Font… bar.
     on_font: Option<Rc<dyn Fn()>>,
+    /// Ctrl+K: the app's Hyperlink… bar.
+    on_hyperlink: Option<Rc<dyn Fn()>>,
+    /// Clicking an external hyperlink in the document.
+    on_link: Option<Rc<dyn Fn(String)>>,
     on_comment: Option<Rc<dyn Fn(CommentId)>>,
 }
 
@@ -218,7 +222,7 @@ fn in_edit(e: &Edit, block: usize, start: u32, end: u32) -> bool {
 
 impl RichTextView {
     pub fn new(editor: Rc<RefCell<Editor>>, scroll: Mutable<ScrollState>, rev: Mutable<u64>, rect: Rect) -> Self {
-        RichTextView { editor, scroll, rev, rect, zoom: 1.0, key: 0x7274_6578, on_find: None, on_font: None, on_comment: None }
+        RichTextView { editor, scroll, rev, rect, zoom: 1.0, key: 0x7274_6578, on_find: None, on_font: None, on_hyperlink: None, on_link: None, on_comment: None }
     }
     pub fn zoom(mut self, z: f32) -> Self {
         self.zoom = z.clamp(0.25, 5.0);
@@ -231,6 +235,18 @@ impl RichTextView {
     /// Called on Ctrl+F (and Ctrl+H) in the text.
     pub fn on_font(mut self, f: impl Fn() + 'static) -> Self {
         self.on_font = Some(Rc::new(f));
+        self
+    }
+
+    /// Called on Ctrl+K in the text.
+    pub fn on_hyperlink(mut self, f: impl Fn() + 'static) -> Self {
+        self.on_hyperlink = Some(Rc::new(f));
+        self
+    }
+
+    /// Called when an external hyperlink in the document is clicked.
+    pub fn on_link(mut self, f: impl Fn(String) + 'static) -> Self {
+        self.on_link = Some(Rc::new(f));
         self
     }
 
@@ -703,7 +719,7 @@ impl RichTextView {
             more
         });
         {
-            let (ed, sc, rev, find, font) = (self.editor.clone(), self.scroll.clone(), self.rev.clone(), self.on_find.clone(), self.on_font.clone());
+            let (ed, sc, rev, find, font, hyperlink) = (self.editor.clone(), self.scroll.clone(), self.rev.clone(), self.on_find.clone(), self.on_font.clone(), self.on_hyperlink.clone());
             let g = g.clone();
             ctx.on_key(body, move |ev| {
                 let Event::Key { kind, key, modifiers, chars } = ev else { return };
@@ -749,6 +765,13 @@ impl RichTextView {
                         }
                         return;
                     }
+                    Outcome::Hyperlink => {
+                        drop(e);
+                        if let Some(f) = &hyperlink {
+                            f();
+                        }
+                        return;
+                    }
                     Outcome::Copy(t) => {
                         let _ = pergola::clipboard::copy_text(&t, false);
                     }
@@ -768,21 +791,53 @@ impl RichTextView {
             });
         }
         {
-            let (ed, sc, rev) = (self.editor.clone(), self.scroll.clone(), self.rev.clone());
+            let (ed, sc, rev, on_link) = (self.editor.clone(), self.scroll.clone(), self.rev.clone(), self.on_link.clone());
             let g = g.clone();
             let start = std::cell::Cell::new((0usize, 0i64, 0i64));
+            let press_pt = std::cell::Cell::new(Point::new(0.0, 0.0));
             ctx.on_drag(body, move |phase, p| {
                 let st = sc.get();
                 let mut e = ed.borrow_mut();
+                let (pg, lx, ly) = local(&e, &g, st.physics.y, p);
                 if e.reading {
-                    // Nothing edits in read mode.
+                    // Nothing edits in read mode, but clicking TOC entries and links still follows them.
+                    match phase {
+                        DragPhase::Start => press_pt.set(p),
+                        DragPhase::End => {
+                            let sp = press_pt.get();
+                            if (p.x - sp.x).abs() + (p.y - sp.y).abs() <= 4.0 {
+                                let pos = e.hit(pg, lx, ly);
+                                let follow = e.link_at_point(pg, lx, ly).and_then(|u| e.follow_link(&u)).or_else(|| e.follow_toc_at(pos.block).then(|| Follow::Toc(e.caret.block)));
+                                match follow {
+                                    Some(Follow::Toc(_)) | Some(Follow::Bookmark(_)) => {
+                                        let c = e.caret;
+                                        let target_pg = e.spot(c).page;
+                                        let mut st = sc.get();
+                                        show_page(&g, &mut st, target_pg);
+                                        if st != sc.get() {
+                                            sc.set(st);
+                                        }
+                                        rev.set(rev.get().wrapping_add(1));
+                                    }
+                                    Some(Follow::External(u)) => {
+                                        drop(e);
+                                        if let Some(f) = &on_link {
+                                            f(u);
+                                        }
+                                    }
+                                    None => {}
+                                }
+                            }
+                        }
+                        DragPhase::Move => {}
+                    }
                     return;
                 }
-                let (pg, lx, ly) = local(&e, &g, st.physics.y, p);
                 // A press on a floating picture or shape picks it; a drag
                 // moves it (one undo step when let go).
                 match phase {
                     DragPhase::Start => {
+                        press_pt.set(p);
                         let picked = e.picture_at_caret().map(|(b, at, _)| (b, at));
                         let grip = (HANDLE as f64 / g.k) as i64;
                         let lift = (TURN_LIFT as f64 / g.k) as i64;
@@ -840,6 +895,31 @@ impl RichTextView {
                         // Format Painter: the selection just made takes the look.
                         if e.dragging.is_none() && e.painter.is_some() && e.paint_format(false) {
                             return rev.set(rev.get().wrapping_add(1));
+                        }
+                        if e.dragging.is_none() && !e.has_selection() {
+                            let sp = press_pt.get();
+                            if (p.x - sp.x).abs() + (p.y - sp.y).abs() <= 4.0 {
+                                let pos = e.caret;
+                                let follow = e.link_at_point(pg, lx, ly).and_then(|u| e.follow_link(&u)).or_else(|| e.follow_toc_at(pos.block).then(|| Follow::Toc(e.caret.block)));
+                                match follow {
+                                    Some(Follow::Toc(_)) | Some(Follow::Bookmark(_)) => {
+                                        let mut st = sc.get();
+                                        reveal(&mut e, &g, &mut st);
+                                        if st != sc.get() {
+                                            sc.set(st);
+                                        }
+                                        return rev.set(rev.get().wrapping_add(1));
+                                    }
+                                    Some(Follow::External(u)) => {
+                                        drop(e);
+                                        if let Some(f) = &on_link {
+                                            f(u);
+                                        }
+                                        return rev.set(rev.get().wrapping_add(1));
+                                    }
+                                    None => {}
+                                }
+                            }
                         }
                         let Some(d) = e.dragging.take() else { return };
                         // A press that hardly moved only picks.
@@ -1111,7 +1191,7 @@ mod tests {
     }
     impl View for Host {
         fn render(&self, ctx: &mut Ctx) {
-            RichTextView { editor: self.v.editor.clone(), scroll: self.v.scroll.clone(), rev: self.v.rev.clone(), rect: self.v.rect, zoom: 1.0, key: 7, on_find: None, on_font: None, on_comment: None }.emit(ctx);
+            RichTextView { editor: self.v.editor.clone(), scroll: self.v.scroll.clone(), rev: self.v.rev.clone(), rect: self.v.rect, zoom: 1.0, key: 7, on_find: None, on_font: None, on_hyperlink: None, on_link: None, on_comment: None }.emit(ctx);
         }
     }
 
@@ -1582,5 +1662,75 @@ mod tests {
         app.handle_event(Event::Key { kind: KeyEventKind::Down, key: Key::Right, modifiers: Modifiers::default(), chars: String::new() });
         let d = app.tick();
         assert!(added(&d) <= 3, "{d:?}");
+    }
+
+    #[test]
+    fn clicking_toc_entry_and_bookmark_link_jumps_caret_and_scroll() {
+        let (mut app, ed, scroll) = host(220);
+        {
+            let mut e = ed.borrow_mut();
+            let h1 = e.doc.styles.by_name("Heading 1").unwrap();
+            let target_heading = 180;
+            let target_bm = 150;
+            e.doc.blocks.update(target_heading, |b| {
+                let p = b.as_para_mut().unwrap();
+                p.style = h1;
+                p.text = "Distant Chapter".into();
+                p.runs = vec![(0, 0)];
+            });
+            let d = e.doc.clone();
+            e.pages.reset(&d);
+            while !e.paginate(Duration::from_secs(5)) {}
+            e.set_caret(Pos::new(target_bm, 5), false);
+            assert!(e.insert_bookmark("far_mark"));
+            e.set_caret(Pos::new(0, 0), false);
+            assert!(e.insert_toc());
+            // Insert an internal bookmark link right after the TOC on page 0.
+            e.set_caret(Pos::new(1, 0), false);
+            assert!(e.set_link("#far_mark", Some("JumpFar")));
+            while !e.paginate(Duration::from_secs(5)) {}
+        }
+        app.tick();
+        assert_eq!(scroll.get().physics.y, 0.0);
+
+        let g = Geom::of(&ed.borrow(), Rect::new(0.0, 0.0, 900.0, 700.0), 1.0);
+        let pb = g.page(0);
+        let win = |x: i64, y: i64| Point::new((g.left_of(0) + pb.mx + x as f64 * g.k) as f32, (pb.top + pb.my + y as f64 * g.k) as f32);
+
+        // 1. Click the TOC entry on block 0 -> jumps to Distant Chapter and scrolls down.
+        let s = ed.borrow_mut().spot(Pos::new(0, 2));
+        let toc_pt = win(s.x + 100, s.y + s.h / 2);
+        app.handle_event(Event::PointerDown { at: toc_pt });
+        app.handle_event(Event::PointerUp { at: toc_pt });
+        app.tick();
+        assert_eq!(ed.borrow().doc.para(ed.borrow().caret.block).unwrap().text, "Distant Chapter");
+        assert!(scroll.get().physics.y > 500.0, "scrolled down to heading: {}", scroll.get().physics.y);
+
+        // 2. Scroll back to top and click the internal #far_mark link on block 1.
+        let mut st = scroll.get();
+        st.physics.set_position(0.0);
+        scroll.set(st);
+        app.tick();
+        let s = ed.borrow_mut().spot(Pos::new(1, 2));
+        let link_pt = win(s.x + 100, s.y + s.h / 2);
+        app.handle_event(Event::PointerDown { at: link_pt });
+        app.handle_event(Event::PointerUp { at: link_pt });
+        app.tick();
+        assert_eq!(ed.borrow().caret, Pos::new(151, 5), "jumped to bookmark block (shifted +1 by TOC) and offset");
+        assert!(scroll.get().physics.y > 400.0, "scrolled down to bookmark: {}", scroll.get().physics.y);
+
+        // 3. Dragging across the link selects text without jumping.
+        let mut st = scroll.get();
+        st.physics.set_position(0.0);
+        scroll.set(st);
+        app.tick();
+        let s0 = ed.borrow_mut().spot(Pos::new(1, 0));
+        let s1 = ed.borrow_mut().spot(Pos::new(1, 7));
+        app.handle_event(Event::PointerDown { at: win(s0.x, s0.y + s0.h / 2) });
+        app.handle_event(Event::PointerMove { at: win(s1.x, s1.y + s1.h / 2) });
+        app.handle_event(Event::PointerUp { at: win(s1.x, s1.y + s1.h / 2) });
+        app.tick();
+        assert!(ed.borrow().has_selection());
+        assert_eq!(ed.borrow().caret.block, 1);
     }
 }

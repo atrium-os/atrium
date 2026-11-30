@@ -15,7 +15,7 @@ use officina_text::fields;
 use officina_text::find::{count, Counts, Matcher, Query, WordCounter};
 use officina_text::layout::{Fonts, LayoutCache, Line, ParaLayout};
 use officina_text::lists::Numbering;
-use officina_text::model::{CaptionKind, builtin_table_styles, CellPad, TableLook, VAlign, Border, ParaBorders, DropCap, ListDef, ListLevel, LineNumbering, LineSpacing, ParaFormat, Settings, TabStop, TabAlign, Leader, MAX_TABS, LIST_INDENT, Caps, VertAlign, MAX_SPACING, SCALE_RANGE, EFFECTS, Float, HAlign, Rel, Wrap, Section, SectionStart, MAX_COLUMNS, Field, Align, AttrId, Block, CellRef, CharAttrs, CharFormat, Comment, CommentId, ImageData, NoteId, NoteKind, Para, MAX_CELLS, ListKind, ListRef, ObjectRef, ParaProps, StyleId, TextDoc, MAX_LIST_LEVEL, MAX_OBJECT_TWIPS, OBJECT_CHAR};
+use officina_text::model::{Bookmark, bookmark_name_ok, LINK_COLOR, MAX_BOOKMARKS, TocOptions, CaptionKind, builtin_table_styles, CellPad, TableLook, VAlign, Border, ParaBorders, DropCap, ListDef, ListLevel, LineNumbering, LineSpacing, ParaFormat, Settings, TabStop, TabAlign, Leader, MAX_TABS, LIST_INDENT, Caps, VertAlign, MAX_SPACING, SCALE_RANGE, EFFECTS, Float, HAlign, Rel, Wrap, Section, SectionStart, MAX_COLUMNS, Field, Align, AttrId, Block, CellRef, CharAttrs, CharFormat, Comment, CommentId, ImageData, NoteId, NoteKind, Para, MAX_CELLS, ListKind, ListRef, ObjectRef, ParaProps, StyleId, TextDoc, MAX_LIST_LEVEL, MAX_OBJECT_TWIPS, OBJECT_CHAR};
 use officina_text::ops::{Fragment, TextOp};
 use officina_text::paginate::{COLUMN_BREAK, PAGE_BREAK};
 use officina_text::model::{RevId, Revision};
@@ -68,7 +68,20 @@ pub enum Outcome {
     Find,
     /// Ctrl+D: the app opens its Font… bar.
     Font,
+    /// Ctrl+K: the app opens its Hyperlink… bar.
+    Hyperlink,
     Ignored,
+}
+
+/// What clicking a link or TOC entry resolved to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Follow {
+    /// Jumped the caret to a heading or caption block from a TOC/list entry.
+    Toc(usize),
+    /// Jumped the caret to a named bookmark inside this document.
+    Bookmark(String),
+    /// Clicked an external URL (http/https/mailto/etc.).
+    External(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -550,9 +563,21 @@ impl Editor {
                 (!v.is_empty()).then(|| v.into())
             });
         }
+        // Typing inside a link stays in the link; at its end it doesn't.
+        let after_link = (p.at < para.text.len() as u32).then(|| self.doc.attrs.get(after).link.clone()).flatten();
+        let link_end = base.link.is_some() && base.link != after_link;
+        if link_end {
+            base.link = None;
+            if base.color == Some(LINK_COLOR) {
+                base.color = None;
+            }
+            if base.underline == Some(true) {
+                base.underline = None;
+            }
+        }
         let t = match self.typing.clone() {
             Some(t) => t,
-            None if pic || comment_change => CharAttrs::default(),
+            None if pic || comment_change || link_end => CharAttrs::default(),
             None => return None,
         };
         let mut a = t.over(&base);
@@ -860,12 +885,367 @@ impl Editor {
         Some(id)
     }
 
-    /// Inserts a table of contents (headings 1 to 3) before the caret's
-    /// paragraph, or brings the document's one up to date. False when there
-    /// is nothing to do (no headings, or it is current: page numbers are
+    /// The document's table-of-contents options (depth, style, leader, page numbers).
+    pub fn toc_options(&self) -> TocOptions {
+        self.doc.settings.toc
+    }
+
+    /// Inserts a table of contents using the document's TOC options before the
+    /// caret's paragraph, or brings the document's one up to date. False when
+    /// there is nothing to do (no headings, or it is current: page numbers are
     /// fields and keep themselves current).
     pub fn insert_toc(&mut self) -> bool {
-        self.insert_index(None)
+        self.insert_toc_with(self.doc.settings.toc)
+    }
+
+    /// Inserts or updates the table of contents with explicit `opts` (depth,
+    /// style, leader, page numbers), saving `opts` in `doc.settings.toc` in
+    /// the same undo step.
+    pub fn insert_toc_with(&mut self, mut opts: TocOptions) -> bool {
+        opts.max_level = opts.max_level.clamp(1, 9);
+        let at = self.caret.block;
+        let had = fields::toc_range(&self.doc, None);
+        let toc_ops = fields::toc_ops_with(&mut self.doc, at, opts);
+        let settings_changed = self.doc.settings.toc != opts;
+        if toc_ops.is_empty() && !settings_changed {
+            return false;
+        }
+        if had.is_none() && toc_ops.is_empty() {
+            // No headings to insert yet; still record the chosen TOC options if changed.
+            let mut s = self.doc.settings.clone();
+            s.toc = opts;
+            self.apply("Table of Contents Options", vec![TextOp::SetSettings { settings: s }], Kind::Other);
+            return true;
+        }
+        let mut ops = Vec::with_capacity(toc_ops.len() + 1);
+        if settings_changed {
+            let mut s = self.doc.settings.clone();
+            s.toc = opts;
+            ops.push(TextOp::SetSettings { settings: s });
+        }
+        ops.extend(toc_ops);
+        let label = if had.is_some() { "Update Table of Contents" } else { "Insert Table of Contents" };
+        self.apply(label, ops, Kind::Other);
+        let end = fields::toc_range(&self.doc, None).map_or(0, |r| r.1);
+        match had {
+            Some((_, old_end)) if self.caret.block >= old_end && self.anchor.block >= old_end => {
+                let d = end as isize - old_end as isize;
+                self.caret.block = (self.caret.block as isize + d) as usize;
+                self.anchor.block = (self.anchor.block as isize + d) as usize;
+            }
+            _ => {
+                let p = Pos::new(end.min(self.blocks().saturating_sub(1)), 0);
+                self.caret = p;
+                self.anchor = p;
+            }
+        }
+        self.clamp_caret();
+        self.goal_x = None;
+        true
+    }
+
+    /// Updates `doc.settings.toc` to `opts` and, if a table of contents already
+    /// exists, regenerates it in the same undo step.
+    pub fn set_toc_options(&mut self, mut opts: TocOptions) -> bool {
+        opts.max_level = opts.max_level.clamp(1, 9);
+        if fields::toc_range(&self.doc, None).is_some() {
+            return self.insert_toc_with(opts);
+        }
+        if self.doc.settings.toc == opts {
+            return false;
+        }
+        let mut s = self.doc.settings.clone();
+        s.toc = opts;
+        self.apply("Table of Contents Options", vec![TextOp::SetSettings { settings: s }], Kind::Other);
+        true
+    }
+
+    /// Target block index if `block` is a TOC or caption-list entry.
+    pub fn toc_target_at(&self, block: usize) -> Option<usize> {
+        let p = self.doc.para(block)?;
+        let id = self.doc.toc_target(p)?;
+        self.doc.index_of(id)
+    }
+
+    /// Jumps the caret to the heading/caption targeted by TOC entry `block`.
+    pub fn follow_toc_at(&mut self, block: usize) -> bool {
+        let Some(target) = self.toc_target_at(block) else { return false };
+        self.set_caret(Pos::new(target, 0), false);
+        true
+    }
+
+    // ---- bookmarks & hyperlinks ----
+
+    /// All live bookmarks in alphabetical order: `(name, block_index, byte_offset)`.
+    pub fn bookmarks(&self) -> Vec<(String, usize, u32)> {
+        self.doc.live_bookmarks().into_iter().map(|(n, b, o)| (n.to_string(), b, o)).collect()
+    }
+
+    /// Inserts or updates bookmark `name` at the caret position (one undo step).
+    pub fn insert_bookmark(&mut self, name: &str) -> bool {
+        let name = name.trim();
+        if !bookmark_name_ok(name) {
+            return false;
+        }
+        if !self.doc.bookmarks.contains_key(name) && self.doc.bookmarks.len() >= MAX_BOOKMARKS {
+            return false;
+        }
+        let Some(p) = self.doc.para(self.caret.block) else { return false };
+        let bm = Bookmark { block: p.id, offset: self.caret.at.min(p.text.len() as u32) };
+        if self.doc.bookmarks.get(name) == Some(&bm) {
+            return false;
+        }
+        self.apply("Insert Bookmark", vec![TextOp::SetBookmark { name: std::sync::Arc::from(name), bookmark: Some(bm) }], Kind::Other);
+        true
+    }
+
+    /// Deletes named bookmark `name` (one undo step).
+    pub fn delete_bookmark(&mut self, name: &str) -> bool {
+        let name = name.trim();
+        if !self.doc.bookmarks.contains_key(name) {
+            return false;
+        }
+        self.apply("Delete Bookmark", vec![TextOp::SetBookmark { name: std::sync::Arc::from(name), bookmark: None }], Kind::Other);
+        true
+    }
+
+    /// Moves the caret to named bookmark `name`.
+    pub fn goto_bookmark(&mut self, name: &str) -> bool {
+        let Some((block, offset)) = self.doc.bookmark_pos(name) else { return false };
+        self.set_caret(Pos::new(block, offset), false);
+        true
+    }
+
+    /// Validates a hyperlink target (external URL or `#bookmark`).
+    fn clean_link_url(url: &str) -> Option<String> {
+        let s = url.trim();
+        if s.is_empty() || s.len() > 8192 || s.chars().any(char::is_control) {
+            return None;
+        }
+        if let Some(bm) = s.strip_prefix('#') {
+            if !bookmark_name_ok(bm) {
+                return None;
+            }
+        }
+        Some(s.to_string())
+    }
+
+    /// Contiguous range and URL of the hyperlink at `pos`, if any.
+    fn link_span_at(&self, pos: Pos) -> Option<(String, (Pos, Pos))> {
+        let p = self.doc.para(pos.block)?;
+        if p.text.is_empty() {
+            return None;
+        }
+        let spans: Vec<(u32, u32, AttrId)> = p.spans().collect();
+        let at = pos.at.min(p.text.len() as u32);
+        let idx = spans
+            .iter()
+            .position(|&(s, e, a)| s <= at && at < e && self.doc.attrs.get(a).link.is_some())
+            .or_else(|| {
+                (at > 0).then(|| {
+                    spans.iter().position(|&(s, e, a)| s < at && at <= e && self.doc.attrs.get(a).link.is_some())
+                }).flatten()
+            })?;
+        let uri = self.doc.attrs.get(spans[idx].2).link.as_ref()?.clone();
+        let mut lo = idx;
+        while lo > 0 && self.doc.attrs.get(spans[lo - 1].2).link.as_ref() == Some(&uri) {
+            lo -= 1;
+        }
+        let mut hi = idx;
+        while hi + 1 < spans.len() && self.doc.attrs.get(spans[hi + 1].2).link.as_ref() == Some(&uri) {
+            hi += 1;
+        }
+        Some((uri.to_string(), (Pos::new(pos.block, spans[lo].0), Pos::new(pos.block, spans[hi].1))))
+    }
+
+    /// The hyperlink at the caret or selection: `(url, display_text, (start, end))`.
+    pub fn link_at_caret(&self) -> Option<(String, String, (Pos, Pos))> {
+        if self.has_selection() {
+            let (a, b) = self.selection();
+            for k in a.block..=b.block {
+                let Some(p) = self.doc.para(k) else { continue };
+                let s = if k == a.block { a.at } else { 0 };
+                let e = if k == b.block { b.at } else { p.text.len() as u32 };
+                for (rs, re, attr) in p.spans() {
+                    if re <= s || rs >= e {
+                        continue;
+                    }
+                    if let Some(uri) = &self.doc.attrs.get(attr).link {
+                        return Some((uri.to_string(), self.selected_text(), (a, b)));
+                    }
+                }
+            }
+            return None;
+        }
+        let (uri, (a, b)) = self.link_span_at(self.caret)?;
+        let p = self.doc.para(a.block)?;
+        let text = p.text[a.at as usize..b.at as usize].to_string();
+        Some((uri, text, (a, b)))
+    }
+
+    /// Creates or updates a hyperlink at the selection, existing link at caret,
+    /// or inserts a new link at the caret (one undo step).
+    pub fn set_link(&mut self, url: &str, display_text: Option<&str>) -> bool {
+        let Some(url) = Self::clean_link_url(url) else { return false };
+        let clean_display = display_text.map(|t| t.chars().filter(|c| !c.is_control()).collect::<String>()).filter(|t| !t.is_empty());
+        let arc_url: std::sync::Arc<str> = std::sync::Arc::from(url.as_str());
+
+        let (range, is_edit) = if self.has_selection() {
+            (Some(self.selection()), self.link_at_caret().is_some())
+        } else if let Some((_, _, r)) = self.link_at_caret() {
+            (Some(r), true)
+        } else {
+            (None, false)
+        };
+        let label = if is_edit { "Edit Hyperlink" } else { "Insert Hyperlink" };
+
+        if let Some((a, b)) = range {
+            let existing_text = if a.block == b.block {
+                self.doc.para(a.block).map_or_else(String::new, |p| p.text[a.at as usize..b.at as usize].to_string())
+            } else {
+                self.selected_text()
+            };
+            if let Some(new_text) = clean_display.filter(|t| *t != existing_text) {
+                let base_attr = self.doc.para(a.block).map_or(0, |p| p.attr_at(a.at));
+                let plain_id = self.doc.plain_attr(base_attr);
+                let mut ca = self.doc.attrs.get(plain_id).clone();
+                ca.link = Some(arc_url);
+                if ca.color.is_none() {
+                    ca.color = Some(LINK_COLOR);
+                }
+                ca.underline = Some(true);
+                let link_attr = self.doc.attrs.intern(ca);
+                self.anchor = a;
+                self.caret = b;
+                let (mut ops, start) = self.delete_selection_ops();
+                ops.push(TextOp::Splice { block: start.block as u32, at: start.at, del: 0, ins: Fragment { text: new_text.clone(), runs: vec![(0, link_attr)] } });
+                self.apply(label, ops, Kind::Other);
+                let end = Pos::new(start.block, start.at + new_text.len() as u32);
+                self.caret = end;
+                self.anchor = end;
+                self.typing = None;
+                self.goal_x = None;
+                return true;
+            }
+            let mut ops = Vec::new();
+            for k in a.block..=b.block {
+                let s = if k == a.block { a.at } else { 0 };
+                let e = if k == b.block { b.at } else { self.len(k) };
+                if s < e {
+                    let u = arc_url.clone();
+                    ops.extend(self.doc.format_ops(k, s, e, move |ca| {
+                        ca.link = Some(u.clone());
+                        if ca.color.is_none() {
+                            ca.color = Some(LINK_COLOR);
+                        }
+                        ca.underline = Some(true);
+                    }));
+                }
+            }
+            if ops.is_empty() {
+                return false;
+            }
+            self.apply(label, ops, Kind::Other);
+            return true;
+        }
+
+        // Insert a brand-new hyperlink at the caret.
+        let text = clean_display.unwrap_or_else(|| url.clone());
+        let start = self.caret;
+        let base_attr = self.typing_attr(start).unwrap_or_else(|| self.doc.para(start.block).map_or(0, |p| p.attr_at(start.at.saturating_sub(1))));
+        let plain_id = self.doc.plain_attr(base_attr);
+        let plain = self.doc.attrs.get(plain_id).clone();
+        let mut ca = plain.clone();
+        ca.link = Some(arc_url);
+        if ca.color.is_none() {
+            ca.color = Some(LINK_COLOR);
+        }
+        ca.underline = Some(true);
+        let link_attr = self.doc.attrs.intern(ca);
+        let ops = vec![TextOp::Splice { block: start.block as u32, at: start.at, del: 0, ins: Fragment { text: text.clone(), runs: vec![(0, link_attr)] } }];
+        self.apply(label, ops, Kind::Other);
+        let end = Pos::new(start.block, start.at + text.len() as u32);
+        self.caret = end;
+        self.anchor = end;
+        // Continuing to type after inserting a link stays unlinked.
+        let mut after = plain;
+        after.link = None;
+        if after.color == Some(LINK_COLOR) {
+            after.color = None;
+        }
+        after.underline = None;
+        self.typing = Some(after);
+        self.goal_x = None;
+        true
+    }
+
+    /// Removes the hyperlink on the selection or the link under the caret (one undo step).
+    pub fn remove_link(&mut self) -> bool {
+        let Some((_, _, (a, b))) = self.link_at_caret() else { return false };
+        let mut ops = Vec::new();
+        for k in a.block..=b.block {
+            let s = if k == a.block { a.at } else { 0 };
+            let e = if k == b.block { b.at } else { self.len(k) };
+            if s < e {
+                ops.extend(self.doc.format_ops(k, s, e, |ca| {
+                    if ca.link.is_some() {
+                        ca.link = None;
+                        if ca.color == Some(LINK_COLOR) {
+                            ca.color = None;
+                        }
+                        if ca.underline == Some(true) {
+                            ca.underline = None;
+                        }
+                    }
+                }));
+            }
+        }
+        if ops.is_empty() {
+            return false;
+        }
+        self.apply("Remove Hyperlink", ops, Kind::Other);
+        true
+    }
+
+    /// Follows hyperlink `uri`: jumps to an internal `#bookmark` or returns `Follow::External`.
+    pub fn follow_link(&mut self, uri: &str) -> Option<Follow> {
+        if let Some(name) = uri.strip_prefix('#') {
+            if self.goto_bookmark(name) {
+                return Some(Follow::Bookmark(name.to_string()));
+            }
+            return None;
+        }
+        (!uri.is_empty()).then(|| Follow::External(uri.to_string()))
+    }
+
+    /// Follows a link or TOC entry at document position `pos`.
+    pub fn follow_at(&mut self, pos: Pos) -> Option<Follow> {
+        if let Some((uri, _)) = self.link_span_at(pos) {
+            if let Some(f) = self.follow_link(&uri) {
+                return Some(f);
+            }
+        }
+        if self.follow_toc_at(pos.block) {
+            return Some(Follow::Toc(self.caret.block));
+        }
+        None
+    }
+
+    /// Hit-tests painted `Item::Link` rectangles on `page` at content-box
+    /// coordinates `(x, y)` (layout units).
+    pub fn link_at_point(&mut self, page: usize, x: i64, y: i64) -> Option<String> {
+        let setup = self.pages.pages().get(page)?.setup;
+        let px = x + officina_text::twips(setup.margin_start as i64);
+        let py = y + officina_text::twips(setup.margin_top as i64);
+        let col_w = self.pages.width();
+        let fonts = self.fonts_rc();
+        let numbering = Numbering::build(&self.doc);
+        let pages_text = self.pages.pages().len().max(1).to_string();
+        let items = officina_text::paint::paint_page(&self.doc, self.pages.pages(), page, col_w, &mut self.cache, &*fonts, &numbering, &pages_text);
+        items.into_iter().find_map(|item| match item {
+            officina_text::paint::Item::Link { x: lx, y: ly, w, h, uri } if px >= lx && px <= lx + w && py >= ly && py <= ly + h => Some(uri),
+            _ => None,
+        })
     }
 
     /// Add a caption below the current paragraph or table and leave the
@@ -4280,6 +4660,7 @@ impl Editor {
                     self.toggle(Toggle::AllCaps);
                     Outcome::Edited
                 }
+                "k" if !m.shift => Outcome::Hyperlink,
                 "k" if m.shift => {
                     self.toggle(Toggle::SmallCaps);
                     Outcome::Edited
@@ -5892,6 +6273,100 @@ pub(crate) mod tests {
         assert_eq!(l[0], "(I)", "{l:?}");
         assert!(e.set_list_level(0, |lv| lv.start = 4));
         assert_eq!(labels(&mut e)[0], "(IV)");
+    }
+
+    #[test]
+    fn toc_options_update_undo_and_follow() {
+        use officina_text::model::TocStyle;
+        let mut d = TextDoc::new();
+        d.blocks.remove(0);
+        let h1 = d.styles.by_name("Heading 1").unwrap();
+        let h2 = d.styles.by_name("Heading 2").unwrap();
+        let h3 = d.styles.by_name("Heading 3").unwrap();
+        d.push_para("Intro", h1, vec![]);
+        d.push_para("Body one", 0, vec![]);
+        d.push_para("Details", h2, vec![]);
+        d.push_para("Fine print", h3, vec![]);
+        let mut e = Editor::new(d, Rc::new(FixedFonts));
+        e.set_caret(Pos::new(0, 0), false);
+
+        let depth1 = TocOptions { max_level: 1, style: TocStyle::Classic, leader: Leader::Dots, show_page_numbers: true };
+        assert!(e.insert_toc_with(depth1));
+        assert_eq!(fields::toc_range(&e.doc, None), Some((0, 1)));
+        assert_eq!(e.toc_options(), depth1);
+
+        // Changing options updates the existing TOC in one undo step.
+        let modern = TocOptions { max_level: 3, style: TocStyle::Modern, leader: Leader::Dashes, show_page_numbers: true };
+        assert!(e.set_toc_options(modern));
+        assert_eq!(fields::toc_range(&e.doc, None), Some((0, 3)));
+        assert_eq!(e.toc_options(), modern);
+        assert_eq!(e.doc.attrs.get(e.doc.para(0).unwrap().attr_at(0)).bold, Some(true));
+        assert_eq!(e.doc.para(0).unwrap().props.tabs.as_ref().unwrap()[0].leader, Leader::Dashes);
+
+        // Clicking / following the third TOC entry jumps to "Fine print".
+        assert!(e.follow_toc_at(2));
+        assert_eq!(e.doc.para(e.caret.block).unwrap().text, "Fine print");
+
+        // One undo reverts both the TOC entries and the TOC options.
+        assert!(e.undo());
+        assert_eq!(fields::toc_range(&e.doc, None), Some((0, 1)));
+        assert_eq!(e.toc_options(), depth1);
+    }
+
+    #[test]
+    fn bookmarks_and_hyperlinks_edit_remove_ctrl_k_and_follow() {
+        let mut e = ed(&["Go to destination or visit site.", "Destination paragraph here."]);
+        // Ctrl+K requests the Hyperlink bar; Ctrl+Shift+K stays SmallCaps.
+        assert_eq!(e.key(Key::Char, CTRL, "k", 0), Outcome::Hyperlink);
+        assert_eq!(e.key(Key::Char, CTRL_SHIFT, "k", 0), Outcome::Edited);
+
+        // Insert bookmark at mid-paragraph offset in block 1.
+        e.set_caret(Pos::new(1, 12), false);
+        assert!(!e.insert_bookmark("bad name"));
+        assert!(!e.insert_bookmark("a#b"));
+        assert!(e.insert_bookmark("dest"));
+        assert_eq!(e.bookmarks(), vec![("dest".to_string(), 1, 12)]);
+
+        // Create an internal bookmark link on "destination" (bytes 6..17 of block 0).
+        e.anchor = Pos::new(0, 6);
+        e.caret = Pos::new(0, 17);
+        assert!(e.set_link("#dest", None));
+        assert_eq!(e.link_at_caret().map(|x| x.0), Some("#dest".to_string()));
+        assert_eq!(e.doc.attrs.get(e.doc.para(0).unwrap().attr_at(8)).color, Some(LINK_COLOR));
+
+        // Follow internal link -> jumps to exact bookmark position.
+        assert_eq!(e.follow_at(Pos::new(0, 8)), Some(Follow::Bookmark("dest".to_string())));
+        assert_eq!(e.caret, Pos::new(1, 12));
+
+        // Edit the link from caret (no selection) to an external URL and new display text.
+        e.set_caret(Pos::new(0, 8), false);
+        assert!(e.set_link("https://example.org/", Some("docs")));
+        assert!(e.doc.para(0).unwrap().text.starts_with("Go to docs or"));
+        assert_eq!(e.follow_at(Pos::new(0, 7)), Some(Follow::External("https://example.org/".to_string())));
+
+        // Remove the link (one undo step) and undo restores it.
+        e.set_caret(Pos::new(0, 7), false);
+        assert!(e.remove_link());
+        assert_eq!(e.link_at_caret(), None);
+        assert!(e.undo());
+        e.set_caret(Pos::new(0, 7), false);
+        assert_eq!(e.link_at_caret().map(|x| x.0), Some("https://example.org/".to_string()));
+
+        // Insert a brand-new link at the caret without selection; typing after is unlinked.
+        e.set_caret(Pos::new(1, 0), false);
+        assert!(e.set_link("#dest", Some("Jump")));
+        assert!(e.insert(" "));
+        assert!(e.doc.para(1).unwrap().text.starts_with("Jump Destination"));
+        assert_eq!(e.doc.attrs.get(e.doc.para(1).unwrap().attr_at(0)).link.as_deref(), Some("#dest"));
+        assert_eq!(e.doc.attrs.get(e.doc.para(1).unwrap().attr_at(4)).link, None);
+
+        // Delete bookmark and verify undo restores it.
+        assert!(e.delete_bookmark("dest"));
+        assert!(e.bookmarks().is_empty());
+        assert!(!e.goto_bookmark("dest"));
+        assert!(e.undo());
+        assert!(e.goto_bookmark("dest"));
+        assert_eq!(e.caret.block, 1);
     }
 }
 

@@ -29,6 +29,7 @@ use pergola_richtext::RichTextView;
 
 use crate::doc::Doc;
 use crate::para::{para_cmd, ParaBar, ParaCmd, ParaKind, ParaMenus, RULER_H};
+use crate::refs::{RefBar, RefCmd, RefUi};
 
 pub const PICKER_SLOT: u64 = 1;
 pub const TOOLBAR_H: f32 = 48.0;
@@ -47,7 +48,7 @@ pub const TOOLS: [&str; 9] = ["Find and Replace", "Spelling", "Track Changes", "
 pub const LANGS_EA: [(&str, Option<&str>); 5] = [("Asian Text as Document", None), ("Chinese (Simplified)", Some("zh-Hans")), ("Chinese (Traditional)", Some("zh-Hant")), ("Japanese", Some("ja")), ("Korean", Some("ko"))];
 
 /// The Insert menu, in order.
-pub const INSERT: [&str; 47] = ["Picture…", "Table", "Row Below", "Column Right", "Delete Row", "Delete Column", "Page Numbers", "Footnote", "Endnote", "Edit Note", "Comment", "Edit Comment", "Table of Contents", "Cross-reference…", "Section Break", "Continuous Section Break", "Section Break to Odd Page", "Section Break to Even Page", "One Column", "Two Columns", "Three Columns", "Line Between Columns", "In Line with Text", "Wrap Square", "Wrap Top and Bottom", "Behind Text", "In Front of Text", "Picture Left", "Picture Centre", "Picture Right", "Portrait", "Landscape", "A4 Paper", "Letter Paper", "Normal Margins", "Narrow Margins", "Header and Footer…", "Text Box", "Shape…", "Table Tools…", "Page Background…", "Figure Caption", "Table Caption", "Equation Caption", "Table of Figures", "List of Tables", "List of Equations"];
+pub const INSERT: [&str; 50] = ["Picture…", "Table", "Row Below", "Column Right", "Delete Row", "Delete Column", "Page Numbers", "Footnote", "Endnote", "Edit Note", "Comment", "Edit Comment", "Table of Contents", "Cross-reference…", "Section Break", "Continuous Section Break", "Section Break to Odd Page", "Section Break to Even Page", "One Column", "Two Columns", "Three Columns", "Line Between Columns", "In Line with Text", "Wrap Square", "Wrap Top and Bottom", "Behind Text", "In Front of Text", "Picture Left", "Picture Centre", "Picture Right", "Portrait", "Landscape", "A4 Paper", "Letter Paper", "Normal Margins", "Narrow Margins", "Header and Footer…", "Text Box", "Shape…", "Table Tools…", "Page Background…", "Figure Caption", "Table Caption", "Equation Caption", "Table of Figures", "List of Tables", "List of Equations", "Table of Contents…", "Bookmark…", "Hyperlink…"];
 
 /// The shapes the shape bar draws: (label, preset; "textBox", "line" and
 /// "arrow" are the editor's own).
@@ -301,6 +302,8 @@ pub enum Cmd {
     ShapeClose,
     /// The paragraph bars and the ruler.
     Para(ParaCmd),
+    /// The Table of Contents…, Bookmark…, and Hyperlink… bars.
+    Refs(RefCmd),
 }
 
 /// The character commands of the Format menu and the Font… bar: Some
@@ -384,7 +387,7 @@ pub const PAGE_CMDS: [PageCmd; 6] = [PageCmd::Portrait, PageCmd::Landscape, Page
 impl Cmd {
     /// The command of Insert menu item `i`.
     pub fn insert(i: usize) -> Cmd {
-        [Cmd::InsertPicture, Cmd::Table, Cmd::RowBelow, Cmd::ColumnRight, Cmd::DeleteRow, Cmd::DeleteColumn, Cmd::PageNumbers, Cmd::NoteInsert(NoteKind::Foot), Cmd::NoteInsert(NoteKind::End), Cmd::NoteEdit, Cmd::CommentAdd, Cmd::CommentEdit, Cmd::Toc, Cmd::XrefOpen, Cmd::SectionBreak(SectionStart::NextPage), Cmd::SectionBreak(SectionStart::Continuous), Cmd::SectionBreak(SectionStart::OddPage), Cmd::SectionBreak(SectionStart::EvenPage), Cmd::Columns(1), Cmd::Columns(2), Cmd::Columns(3), Cmd::ColumnRule, Cmd::Wrap(None), Cmd::Wrap(Some(Wrap::Square)), Cmd::Wrap(Some(Wrap::TopBottom)), Cmd::Wrap(Some(Wrap::Behind)), Cmd::Wrap(Some(Wrap::InFront)), Cmd::FloatAlign(HAlign::Start), Cmd::FloatAlign(HAlign::Center), Cmd::FloatAlign(HAlign::End), Cmd::Page(PAGE_CMDS[0]), Cmd::Page(PAGE_CMDS[1]), Cmd::Page(PAGE_CMDS[2]), Cmd::Page(PAGE_CMDS[3]), Cmd::Page(PAGE_CMDS[4]), Cmd::Page(PAGE_CMDS[5]), Cmd::MarginOpen, Cmd::ShapeInsert(SHAPES.len() - 1), Cmd::ShapeOpen, Cmd::Para(ParaCmd::Open(ParaKind::Table)), Cmd::Para(ParaCmd::Open(ParaKind::Page)), Cmd::Caption(CaptionKind::Figure), Cmd::Caption(CaptionKind::Table), Cmd::Caption(CaptionKind::Equation), Cmd::CaptionList(CaptionKind::Figure), Cmd::CaptionList(CaptionKind::Table), Cmd::CaptionList(CaptionKind::Equation)][i.min(INSERT.len() - 1)]
+        [Cmd::InsertPicture, Cmd::Table, Cmd::RowBelow, Cmd::ColumnRight, Cmd::DeleteRow, Cmd::DeleteColumn, Cmd::PageNumbers, Cmd::NoteInsert(NoteKind::Foot), Cmd::NoteInsert(NoteKind::End), Cmd::NoteEdit, Cmd::CommentAdd, Cmd::CommentEdit, Cmd::Toc, Cmd::XrefOpen, Cmd::SectionBreak(SectionStart::NextPage), Cmd::SectionBreak(SectionStart::Continuous), Cmd::SectionBreak(SectionStart::OddPage), Cmd::SectionBreak(SectionStart::EvenPage), Cmd::Columns(1), Cmd::Columns(2), Cmd::Columns(3), Cmd::ColumnRule, Cmd::Wrap(None), Cmd::Wrap(Some(Wrap::Square)), Cmd::Wrap(Some(Wrap::TopBottom)), Cmd::Wrap(Some(Wrap::Behind)), Cmd::Wrap(Some(Wrap::InFront)), Cmd::FloatAlign(HAlign::Start), Cmd::FloatAlign(HAlign::Center), Cmd::FloatAlign(HAlign::End), Cmd::Page(PAGE_CMDS[0]), Cmd::Page(PAGE_CMDS[1]), Cmd::Page(PAGE_CMDS[2]), Cmd::Page(PAGE_CMDS[3]), Cmd::Page(PAGE_CMDS[4]), Cmd::Page(PAGE_CMDS[5]), Cmd::MarginOpen, Cmd::ShapeInsert(SHAPES.len() - 1), Cmd::ShapeOpen, Cmd::Para(ParaCmd::Open(ParaKind::Table)), Cmd::Para(ParaCmd::Open(ParaKind::Page)), Cmd::Caption(CaptionKind::Figure), Cmd::Caption(CaptionKind::Table), Cmd::Caption(CaptionKind::Equation), Cmd::CaptionList(CaptionKind::Figure), Cmd::CaptionList(CaptionKind::Table), Cmd::CaptionList(CaptionKind::Equation), Cmd::Refs(RefCmd::TocOpen), Cmd::Refs(RefCmd::BookmarkOpen), Cmd::Refs(RefCmd::LinkOpen)][i.min(INSERT.len() - 1)]
     }
 }
 
@@ -630,6 +633,9 @@ pub struct Write {
     /// The paragraph bars (in the Font… bar's place) and their menus.
     pub para: Mutable<ParaBar>,
     pub para_menus: Rc<ParaMenus>,
+    /// The Table of Contents…, Bookmark…, and Hyperlink… bars.
+    pub refs: Mutable<RefBar>,
+    pub refs_ui: Rc<RefUi>,
     /// The ruler is shown over the pages.
     pub ruler: Mutable<bool>,
     pub speller: Rc<RefCell<Speller>>,
@@ -639,7 +645,7 @@ pub struct Write {
 
 impl Write {
     pub fn new(doc: Doc, scroll: Mutable<ScrollState>, ui: Mutable<Ui>, rev: Mutable<u64>, size: (f32, f32)) -> Self {
-        let w = Self { doc: Rc::new(RefCell::new(doc)), scroll, ui, rev, cmds: Arc::new(Mutex::new(Vec::new())), size: Rc::new(Cell::new(size)), pane: Mutable::new(false), pane_scroll: Mutable::new(ScrollState::default()), read_was: Cell::new(false), outline: Mutable::new(false), outline_scroll: Mutable::new(ScrollState::default()), closing: Mutable::new(false), style_menu: Mutable::new(MenuState::default()), insert_menu: Mutable::new(MenuState::default()), align_menu: Mutable::new(MenuState::default()), style_bar: Mutable::new(StyleBar::default()), style_name: Mutable::new(TextEdit::new("")), style_align_menu: Mutable::new(MenuState::default()), style_font_menu: Mutable::new(MenuState::default()), style_base_menu: Mutable::new(MenuState::default()), style_next_menu: Mutable::new(MenuState::default()), find: Mutable::new(FindBar::default()), find_text: Mutable::new(TextEdit::new("")), replace_text: Mutable::new(TextEdit::new("")), tools_menu: Mutable::new(MenuState::default()), spell: Mutable::new(SpellBar::default()), xref: Mutable::new(XrefBar::default()), password: Mutable::new(PasswordBar::default()), password_text: Mutable::new(TextEdit::new("").secret(true)), note: Mutable::new(NoteBar::default()), note_text: Mutable::new(TextEdit::new("")), comment: Mutable::new(CommentBar::default()), comment_text: Mutable::new(TextEdit::new("")), margin: Mutable::new(MarginBar::default()), margin_header: Mutable::new(TextEdit::new("")), margin_footer: Mutable::new(TextEdit::new("")), margin_seg: Mutable::new(0), shape: Mutable::new(ShapeBar::default()), shape_text: Mutable::new(TextEdit::new("")), fill_menu: Mutable::new(MenuState::default()), format_menu: Mutable::new(MenuState::default()), font_open: Mutable::new(false), font_family_menu: Mutable::new(MenuState::default()), font_size_menu: Mutable::new(MenuState::default()), font_color_menu: Mutable::new(MenuState::default()), font_highlight_menu: Mutable::new(MenuState::default()), font_width_menu: Mutable::new(MenuState::default()), line_menu: Mutable::new(MenuState::default()), para: Mutable::new(ParaBar::default()), para_menus: Rc::new(ParaMenus::default()), ruler: Mutable::new(false), speller: Rc::new(RefCell::new(Speller::new(Dictionary::en_us()))), words_file: Rc::new(RefCell::new(None)) };
+        let w = Self { doc: Rc::new(RefCell::new(doc)), scroll, ui, rev, cmds: Arc::new(Mutex::new(Vec::new())), size: Rc::new(Cell::new(size)), pane: Mutable::new(false), pane_scroll: Mutable::new(ScrollState::default()), read_was: Cell::new(false), outline: Mutable::new(false), outline_scroll: Mutable::new(ScrollState::default()), closing: Mutable::new(false), style_menu: Mutable::new(MenuState::default()), insert_menu: Mutable::new(MenuState::default()), align_menu: Mutable::new(MenuState::default()), style_bar: Mutable::new(StyleBar::default()), style_name: Mutable::new(TextEdit::new("")), style_align_menu: Mutable::new(MenuState::default()), style_font_menu: Mutable::new(MenuState::default()), style_base_menu: Mutable::new(MenuState::default()), style_next_menu: Mutable::new(MenuState::default()), find: Mutable::new(FindBar::default()), find_text: Mutable::new(TextEdit::new("")), replace_text: Mutable::new(TextEdit::new("")), tools_menu: Mutable::new(MenuState::default()), spell: Mutable::new(SpellBar::default()), xref: Mutable::new(XrefBar::default()), password: Mutable::new(PasswordBar::default()), password_text: Mutable::new(TextEdit::new("").secret(true)), note: Mutable::new(NoteBar::default()), note_text: Mutable::new(TextEdit::new("")), comment: Mutable::new(CommentBar::default()), comment_text: Mutable::new(TextEdit::new("")), margin: Mutable::new(MarginBar::default()), margin_header: Mutable::new(TextEdit::new("")), margin_footer: Mutable::new(TextEdit::new("")), margin_seg: Mutable::new(0), shape: Mutable::new(ShapeBar::default()), shape_text: Mutable::new(TextEdit::new("")), fill_menu: Mutable::new(MenuState::default()), format_menu: Mutable::new(MenuState::default()), font_open: Mutable::new(false), font_family_menu: Mutable::new(MenuState::default()), font_size_menu: Mutable::new(MenuState::default()), font_color_menu: Mutable::new(MenuState::default()), font_highlight_menu: Mutable::new(MenuState::default()), font_width_menu: Mutable::new(MenuState::default()), line_menu: Mutable::new(MenuState::default()), para: Mutable::new(ParaBar::default()), para_menus: Rc::new(ParaMenus::default()), refs: Mutable::new(RefBar::default()), refs_ui: Rc::new(RefUi::default()), ruler: Mutable::new(false), speller: Rc::new(RefCell::new(Speller::new(Dictionary::en_us()))), words_file: Rc::new(RefCell::new(None)) };
         w.attach_checker();
         w
     }
@@ -666,6 +672,16 @@ impl Write {
         self.rev.set(self.rev.get().wrapping_add(1));
     }
 
+    pub(crate) fn status(&self, msg: &str) {
+        self.doc.borrow_mut().status = msg.to_string();
+    }
+
+    pub(crate) fn reveal_caret(&self) {
+        let ed = self.doc.borrow().ed.clone();
+        let (w, h) = self.size.get();
+        RichTextView::new(ed, self.scroll.clone(), self.rev.clone(), self.pages_rect(w, h)).reveal_caret();
+    }
+
     /// A new document on screen, at its top.
     pub fn replace(&self, doc: Doc) -> Doc {
         let old = std::mem::replace(&mut *self.doc.borrow_mut(), doc);
@@ -685,7 +701,8 @@ impl Write {
             return Rect::new(0.0, 0.0, w, h);
         }
         let review = self.doc.borrow().ed.borrow().review;
-        let top = TOOLBAR_H + if self.style_bar.get_cloned().open { STYLE_H } else if self.margin.get_cloned().open || self.shape.get_cloned().open || self.font_open.get() || self.para_open() { MARGIN_H } else if review || self.find.get_cloned().open || self.spell.get_cloned().open || self.note.get_cloned().open || self.comment.get_cloned().open || self.xref.get_cloned().open { FIND_H } else { 0.0 };
+        let ref_h = self.ref_bar_height();
+        let top = TOOLBAR_H + if self.style_bar.get_cloned().open { STYLE_H } else if ref_h > 0.0 { ref_h } else if self.margin.get_cloned().open || self.shape.get_cloned().open || self.font_open.get() || self.para_open() { MARGIN_H } else if review || self.find.get_cloned().open || self.spell.get_cloned().open || self.note.get_cloned().open || self.comment.get_cloned().open || self.xref.get_cloned().open { FIND_H } else { 0.0 };
         let top = top + if self.ruler.get() { RULER_H } else { 0.0 };
         let w = if self.pane.get() || self.outline.get() { (w - PANE_W).max(200.0) } else { w };
         Rect::new(0.0, top, w, (h - top - STATUS_H).max(40.0))
@@ -1342,6 +1359,31 @@ impl Write {
                 if matches!(c, Cmd::FindOpen | Cmd::SpellOpen | Cmd::NoteInsert(_) | Cmd::NoteEdit | Cmd::CommentAdd | Cmd::CommentEdit | Cmd::CommentOpen(_) | Cmd::ReviewOpen | Cmd::XrefOpen | Cmd::ShapeOpen | Cmd::StyleOpen | Cmd::MarginOpen | Cmd::FontOpen) && self.para_open() {
                     self.para.set(ParaBar { open: None, ..self.para.get_cloned() });
                 }
+                // So do the reference bars (TOC…, Bookmark…, Hyperlink…).
+                if matches!(c, Cmd::FindOpen | Cmd::SpellOpen | Cmd::NoteInsert(_) | Cmd::NoteEdit | Cmd::CommentAdd | Cmd::CommentEdit | Cmd::CommentOpen(_) | Cmd::ReviewOpen | Cmd::XrefOpen | Cmd::ShapeOpen | Cmd::StyleOpen | Cmd::MarginOpen | Cmd::FontOpen | Cmd::Para(ParaCmd::Open(_))) {
+                    self.refs.set(RefBar::default());
+                }
+                if matches!(c, Cmd::Refs(RefCmd::TocOpen | RefCmd::BookmarkOpen | RefCmd::LinkOpen)) {
+                    e.review = false;
+                    self.style_bar.set(StyleBar::default());
+                    self.shape.set(ShapeBar::default());
+                    self.xref.set(XrefBar::default());
+                    self.margin.set(MarginBar::default());
+                    self.find.set(FindBar::default());
+                    self.spell.set(SpellBar::default());
+                    self.note.set(NoteBar::default());
+                    self.comment.set(CommentBar::default());
+                    self.font_open.set(false);
+                    if self.para_open() {
+                        self.para.set(ParaBar { open: None, ..self.para.get_cloned() });
+                    }
+                }
+                if let Cmd::Refs(rc) = c {
+                    drop(e);
+                    drop(d);
+                    self.handle_ref_cmd(rc);
+                    return false;
+                }
                 if c == Cmd::FontOpen || matches!(c, Cmd::Para(ParaCmd::Open(_))) {
                     e.review = false;
                     self.style_bar.set(StyleBar::default());
@@ -1897,6 +1939,7 @@ impl View for Write {
                 44..=46 => {
                     MenuItem::new(if caption_lists[i - 44] { format!("Update {s}") } else { s.to_string() })
                 }
+                47 => MenuItem::new(*s).separated(),
                 36 | 37 => MenuItem::new(*s).separated(),
                 30..=35 => {
                     let m = MenuItem::new(*s).radio(PAGE_CMDS[i - 30].is(&page));
@@ -2473,11 +2516,26 @@ impl View for Write {
         }
 
 
+        // The reference bars (Table of Contents…, Bookmark…, Hyperlink…).
+        self.ref_bar(ctx, w);
+
         // The pages.
         let cmds = self.cmds.clone();
         let cmds2 = self.cmds.clone();
         let cmds3 = self.cmds.clone();
-        RichTextView::new(ed.clone(), self.scroll.clone(), self.rev.clone(), self.pages_rect(w, h)).on_find(move || cmds.lock().unwrap().push(Cmd::FindOpen)).on_font(move || cmds3.lock().unwrap().push(Cmd::FontOpen)).on_comment(move |id| cmds2.lock().unwrap().push(Cmd::CommentOpen(id))).emit(ctx);
+        let cmds4 = self.cmds.clone();
+        let cmds5 = self.cmds.clone();
+        let refs_ui = self.refs_ui.clone();
+        RichTextView::new(ed.clone(), self.scroll.clone(), self.rev.clone(), self.pages_rect(w, h))
+            .on_find(move || cmds.lock().unwrap().push(Cmd::FindOpen))
+            .on_font(move || cmds3.lock().unwrap().push(Cmd::FontOpen))
+            .on_hyperlink(move || cmds4.lock().unwrap().push(Cmd::Refs(RefCmd::LinkOpen)))
+            .on_link(move |url| {
+                *refs_ui.pending_link.borrow_mut() = Some(url);
+                cmds5.lock().unwrap().push(Cmd::Refs(RefCmd::FollowExternal));
+            })
+            .on_comment(move |id| cmds2.lock().unwrap().push(Cmd::CommentOpen(id)))
+            .emit(ctx);
         self.ruler_view(ctx, self.pages_rect(w, h));
 
         // The styles pane: every style in its own look; a click puts it on.

@@ -92,6 +92,19 @@ pub fn sealed_file_with(
     Ok(f.into())
 }
 
+#[cfg(not(any(target_os = "freebsd", target_os = "linux")))]
+pub fn sealed_file(_name: &str, _bytes: &[u8]) -> io::Result<OwnedFd> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "sealed memfd requires FreeBSD or Linux"))
+}
+
+#[cfg(not(any(target_os = "freebsd", target_os = "linux")))]
+pub fn sealed_file_with(
+    _name: &str,
+    _write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
+) -> io::Result<OwnedFd> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "sealed memfd requires FreeBSD or Linux"))
+}
+
 /// Narrow `fd` to read, seek and fstat (FreeBSD Capsicum); rights travel
 /// with the descriptor, so the child can't widen them. Elsewhere a no-op.
 pub fn narrow(fd: &OwnedFd) -> io::Result<()> {

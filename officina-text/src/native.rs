@@ -31,7 +31,7 @@ use std::sync::Arc;
 use officina_core::container::{ContainerError, ContainerReader, ContainerWriter, DocKind, Limits};
 use officina_core::wire::{Reader, WireError, Writer};
 
-use crate::model::{CellBorders, CellLook, CellPad, RowLook, VAlign, TableBorders, TableLook, TableStyle, RegionLook, MAX_TABLES, MAX_TABLE_STYLES, MAX_CELL_PAD, MAX_TWIPS_TABLE, MAX_CELLS, Border, BorderStyle, ParaBorders, DropCap, DROP_CAP_LINES, MAX_BORDER_WIDTH, MAX_BORDER_SPACE, ListDef, ListLevel, NumFormat, MAX_LEVEL_TEXT, MAX_LIST_START, MAX_LIST_DEFS, LineNumbering, LineRestart, Settings, PageBorders, Watermark, MAX_WATERMARK_TEXT, Caps, MAX_SPACING, SCALE_RANGE, EFFECTS, Float, Wrap, Rel, HAlign, MAX_FLOAT_OFFSET, Section, SectionStart, MAX_COLUMNS, Comment, Field, CommentId, DelId, DelPiece, Deletion, FmtChange, RevId, Revision, MAX_DELETIONS, MAX_DELETION_TEXT, MAX_CONFLICTS, ConflictId, TabStop, TabAlign, Leader, MAX_TABS, MAX_REVISIONS, MAX_COMMENTS, MAX_COMMENT_TEXT, Note, NoteId, NoteKind, VertAlign, MAX_NOTES, MAX_NOTE_PARAS, MAX_MARGIN_PARAS, Align, AttrId, CellRef, HeaderFooter, ImageData, ObjectRef, MAX_OBJECT_TWIPS, ListKind, ListRef, MAX_LIST_LEVEL, Block, CharAttrs, LineSpacing, PageSetup, Para, ParaProps, Style, StyleKind, StyleSheet, TextDoc, MAX_STYLES};
+use crate::model::{Bookmark, bookmark_name_ok, MAX_BOOKMARKS, MAX_BOOKMARK_NAME, TocOptions, TocStyle, CellBorders, CellLook, CellPad, RowLook, VAlign, TableBorders, TableLook, TableStyle, RegionLook, MAX_TABLES, MAX_TABLE_STYLES, MAX_CELL_PAD, MAX_TWIPS_TABLE, MAX_CELLS, Border, BorderStyle, ParaBorders, DropCap, DROP_CAP_LINES, MAX_BORDER_WIDTH, MAX_BORDER_SPACE, ListDef, ListLevel, NumFormat, MAX_LEVEL_TEXT, MAX_LIST_START, MAX_LIST_DEFS, LineNumbering, LineRestart, Settings, PageBorders, Watermark, MAX_WATERMARK_TEXT, Caps, MAX_SPACING, SCALE_RANGE, EFFECTS, Float, Wrap, Rel, HAlign, MAX_FLOAT_OFFSET, Section, SectionStart, MAX_COLUMNS, Comment, Field, CommentId, DelId, DelPiece, Deletion, FmtChange, RevId, Revision, MAX_DELETIONS, MAX_DELETION_TEXT, MAX_CONFLICTS, ConflictId, TabStop, TabAlign, Leader, MAX_TABS, MAX_REVISIONS, MAX_COMMENTS, MAX_COMMENT_TEXT, Note, NoteId, NoteKind, VertAlign, MAX_NOTES, MAX_NOTE_PARAS, MAX_MARGIN_PARAS, Align, AttrId, CellRef, HeaderFooter, ImageData, ObjectRef, MAX_OBJECT_TWIPS, ListKind, ListRef, MAX_LIST_LEVEL, Block, CharAttrs, LineSpacing, PageSetup, Para, ParaProps, Style, StyleKind, StyleSheet, TextDoc, MAX_STYLES};
 use crate::ops::{Fragment, TextOp};
 use crate::paginate::Checkpoint;
 
@@ -55,6 +55,8 @@ pub const SETTINGS: u16 = 15;
 /// Tables' own looks, and table styles.
 pub const TABLES: u16 = 16;
 pub const TABLE_STYLES: u16 = 17;
+/// Named bookmarks.
+pub const BOOKMARKS: u16 = 18;
 
 /// Largest picture side recorded, pixels.
 pub const MAX_IMAGE_PX: u64 = 1 << 16;
@@ -949,8 +951,9 @@ pub fn encode_settings(w: &mut Writer, s: &Settings) {
             });
         }
     }
-    // The page's look; a file from before it ends here.
-    w.u8(s.page_color.is_some() as u8 | (s.page_borders.is_some() as u8) << 1 | (s.watermark.is_some() as u8) << 2);
+    // The page's look and TOC options; a file from before it ends here.
+    let toc_custom = s.toc != TocOptions::default();
+    w.u8(s.page_color.is_some() as u8 | (s.page_borders.is_some() as u8) << 1 | (s.watermark.is_some() as u8) << 2 | (toc_custom as u8) << 3);
     if let Some(c) = s.page_color {
         w.var(c as u64 & 0xff_ffff);
     }
@@ -981,6 +984,22 @@ pub fn encode_settings(w: &mut Writer, s: &Settings) {
             w.var((*scale).min(MAX_WATERMARK_SCALE) as u64);
             w.u8(*washout as u8);
         }
+    }
+    if toc_custom {
+        w.u8(s.toc.max_level.clamp(1, 9));
+        w.u8(match s.toc.style {
+            TocStyle::Classic => 0,
+            TocStyle::Modern => 1,
+            TocStyle::Formal => 2,
+            TocStyle::Simple => 3,
+        });
+        w.u8(match s.toc.leader {
+            Leader::None => 0,
+            Leader::Dots => 1,
+            Leader::Dashes => 2,
+            Leader::Line => 3,
+        });
+        w.u8(s.toc.show_page_numbers as u8);
     }
 }
 
@@ -1017,7 +1036,7 @@ pub fn decode_settings(r: &mut Reader) -> Result<Settings, WireError> {
         return Ok(s);
     }
     let m = r.u8()?;
-    if m > 7 {
+    if m > 15 {
         return Err(WireError::Invalid("page look"));
     }
     let flag = |r: &mut Reader| -> Result<bool, WireError> {
@@ -1058,6 +1077,28 @@ pub fn decode_settings(r: &mut Reader) -> Result<Settings, WireError> {
             }
             _ => return Err(WireError::Invalid("watermark")),
         });
+    }
+    if m & 8 != 0 {
+        let max_level = r.u8()?;
+        if !(1..=9).contains(&max_level) {
+            return Err(WireError::Invalid("toc depth"));
+        }
+        let style = match r.u8()? {
+            0 => TocStyle::Classic,
+            1 => TocStyle::Modern,
+            2 => TocStyle::Formal,
+            3 => TocStyle::Simple,
+            _ => return Err(WireError::Invalid("toc style")),
+        };
+        let leader = match r.u8()? {
+            0 => Leader::None,
+            1 => Leader::Dots,
+            2 => Leader::Dashes,
+            3 => Leader::Line,
+            _ => return Err(WireError::Invalid("toc leader")),
+        };
+        let show_page_numbers = flag(r)?;
+        s.toc = TocOptions { max_level, style, leader, show_page_numbers };
     }
     Ok(s)
 }
@@ -1849,6 +1890,18 @@ pub fn encode_op(op: &TextOp) -> Vec<u8> {
                 }
             }
         }
+        TextOp::SetBookmark { name, bookmark } => {
+            w.u8(23);
+            w.str(&name[..name.floor_char_boundary(MAX_BOOKMARK_NAME)]);
+            match bookmark {
+                None => w.u8(0),
+                Some(bm) => {
+                    w.u8(1);
+                    w.var(bm.block);
+                    w.var(bm.offset as u64);
+                }
+            }
+        }
         TextOp::SetConflict { id, alt } => {
             w.u8(14);
             w.var(*id as u64);
@@ -2160,6 +2213,22 @@ pub fn decode_op(b: &[u8], attrs: usize, styles: usize) -> Result<TextOp, WireEr
             };
             TextOp::SetTableStyle { name, style }
         }
+        23 => {
+            let name: Arc<str> = r.str("bookmark", MAX_BOOKMARK_NAME as u64)?.into();
+            if !bookmark_name_ok(&name) {
+                return Err(WireError::Invalid("bookmark name"));
+            }
+            let bookmark = match r.u8()? {
+                0 => None,
+                1 => {
+                    let block = r.var()?;
+                    let offset = r.len("bookmark offset", MAX_TEXT)? as u32;
+                    Some(Bookmark { block, offset })
+                }
+                _ => return Err(WireError::Invalid("bookmark")),
+            };
+            TextOp::SetBookmark { name, bookmark }
+        }
         _ => return Err(WireError::Invalid("op")),
     };
     if !r.is_empty() {
@@ -2349,6 +2418,19 @@ pub fn save<W: Write>(doc: &TextDoc, checkpoints: &[Checkpoint], out: W) -> io::
         }
         c.add(TABLE_STYLES, &w.into_bytes())?;
     }
+    let live_bms = doc.live_bookmarks();
+    if !live_bms.is_empty() {
+        let mut w = Writer::new();
+        w.var(live_bms.len().min(MAX_BOOKMARKS) as u64);
+        for (name, bi, off) in live_bms.into_iter().take(MAX_BOOKMARKS) {
+            if let Some(p) = doc.para(bi) {
+                w.str(&name[..name.floor_char_boundary(MAX_BOOKMARK_NAME)]);
+                w.var(p.id);
+                w.var(off as u64);
+            }
+        }
+        c.add(BOOKMARKS, &w.into_bytes())?;
+    }
 
     if !checkpoints.is_empty() {
         let mut w = Writer::new();
@@ -2483,6 +2565,24 @@ pub fn load(data: &[u8]) -> Result<Loaded, LoadError> {
         }
         if !r.is_empty() {
             return Err(LoadError::Bad("TABLE_STYLES chunk"));
+        }
+    }
+    if c.entries().iter().any(|e| e.kind == BOOKMARKS) {
+        let mut r = Reader::new(one(BOOKMARKS, "BOOKMARKS chunk")?);
+        let n = r.count("bookmarks", MAX_BOOKMARKS as u64, 3)?;
+        for _ in 0..n {
+            let name: Arc<str> = r.str("bookmark", MAX_BOOKMARK_NAME as u64)?.into();
+            if !bookmark_name_ok(&name) {
+                return Err(LoadError::Bad("bookmark name"));
+            }
+            let block = r.var()?;
+            let offset = r.len("bookmark offset", MAX_TEXT)? as u32;
+            if doc.bookmarks.insert(name, Bookmark { block, offset }).is_some() {
+                return Err(LoadError::Bad("bookmark defined twice"));
+            }
+        }
+        if !r.is_empty() {
+            return Err(LoadError::Bad("BOOKMARKS chunk"));
         }
     }
 
@@ -2978,6 +3078,8 @@ mod tests {
             TextOp::SetTracking { on: true },
             TextOp::SetStyle { id: 5, style: Some(Style { name: "Quote".into(), kind: StyleKind::Para, parent: Some(0), next: Some(5), para: ParaProps { indent_start: Some(720), ..Default::default() }, chars: CharAttrs { italic: Some(true), ..Default::default() } }) },
             TextOp::SetStyle { id: 5, style: None },
+            TextOp::SetBookmark { name: "intro".into(), bookmark: Some(Bookmark { block: 1, offset: 4 }) },
+            TextOp::SetBookmark { name: "intro".into(), bookmark: None },
             TextOp::Nop,
         ];
         for op in ops {
@@ -2987,6 +3089,35 @@ mod tests {
             back.apply(&mut d);
         }
         assert!(decode_op(&encode_op(&TextOp::Restyle { block: 0, start: 0, end: 1, runs: vec![(0, 99)] }), 3, 5).is_err(), "an attribute outside the table");
+    }
+
+    #[test]
+    fn toc_options_and_bookmarks_round_trip_and_reject_bad_inputs() {
+        let mut d = TextDoc::new();
+        let b1 = d.push_para("Introduction paragraph", 0, vec![]);
+        let id0 = d.para(0).unwrap().id;
+        let id1 = d.para(b1).unwrap().id;
+        d.settings.toc = TocOptions { max_level: 5, style: TocStyle::Formal, leader: Leader::Dashes, show_page_numbers: false };
+        d.bookmarks.insert("top".into(), Bookmark { block: id0, offset: 0 });
+        d.bookmarks.insert("intro".into(), Bookmark { block: id1, offset: 5 });
+        let bytes = save_to_vec(&d, &[]);
+        let back = load(&bytes).unwrap().doc;
+        assert_eq!(back.settings.toc, d.settings.toc);
+        assert_eq!(back.bookmarks, d.bookmarks);
+        assert_eq!(back.bookmark_pos("intro"), Some((b1, 5)));
+
+        // Invalid bookmark names and out-of-range TOC depths are refused.
+        assert!(decode_op(&encode_op(&TextOp::SetBookmark { name: "bad name".into(), bookmark: None }), 1, 1).is_err());
+        assert!(decode_op(&encode_op(&TextOp::SetBookmark { name: "a#b".into(), bookmark: None }), 1, 1).is_err());
+        let mut w = Writer::new();
+        w.u8(0); // hyphenate
+        w.u8(0); // line_numbers
+        w.u8(8); // toc bit
+        w.u8(10); // invalid max_level > 9
+        w.u8(0);
+        w.u8(1);
+        w.u8(1);
+        assert!(decode_settings(&mut Reader::new(&w.into_bytes())).is_err());
     }
 
     #[test]

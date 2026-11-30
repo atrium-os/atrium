@@ -1561,8 +1561,90 @@ impl Default for LineNumbering {
     }
 }
 
-/// The document's settings: line numbers, hyphenation, and the look of
-/// every page (its colour, a border round it, a watermark behind the text).
+/// Visual style preset for a generated table of contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TocStyle {
+    /// Traditional dotted-leader layout.
+    #[default]
+    Classic,
+    /// Bold accented top-level entries with open spacing.
+    Modern,
+    /// Small-caps bold top-level entries with italic sub-levels.
+    Formal,
+    /// Compact layout with tighter spacing and indent.
+    Simple,
+}
+
+impl TocStyle {
+    pub const ALL: [TocStyle; 4] = [TocStyle::Classic, TocStyle::Modern, TocStyle::Formal, TocStyle::Simple];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            TocStyle::Classic => "Classic",
+            TocStyle::Modern => "Modern",
+            TocStyle::Formal => "Formal",
+            TocStyle::Simple => "Simple",
+        }
+    }
+}
+
+/// Settings for a generated table of contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TocOptions {
+    /// Deepest heading level included (1..=9).
+    pub max_level: u8,
+    /// Visual style applied to generated entries.
+    pub style: TocStyle,
+    /// Tab leader between title and page number.
+    pub leader: Leader,
+    /// Whether generated entries include right-aligned page numbers.
+    pub show_page_numbers: bool,
+}
+
+impl Default for TocOptions {
+    fn default() -> Self {
+        TocOptions { max_level: 3, style: TocStyle::Classic, leader: Leader::Dots, show_page_numbers: true }
+    }
+}
+
+/// Default link text colour (sRGB).
+pub const LINK_COLOR: u32 = 0x0563C1;
+
+/// Most named bookmarks a document may hold.
+pub const MAX_BOOKMARKS: usize = 10_000;
+/// Longest bookmark name, in bytes.
+pub const MAX_BOOKMARK_NAME: usize = 128;
+
+/// A named bookmark anchored inside a paragraph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Bookmark {
+    pub block: BlockId,
+    pub offset: u32,
+}
+
+/// Whether `name` is a valid bookmark identifier (non-empty, bounded, no
+/// whitespace, control characters or `#`).
+pub fn bookmark_name_ok(name: &str) -> bool {
+    !name.is_empty() && name.len() <= MAX_BOOKMARK_NAME && !name.chars().any(|c| c.is_control() || c.is_whitespace() || c == '#')
+}
+
+/// Whether `name` is a user-visible bookmark (excludes internal auto-generated
+/// bookmarks emitted by Word, LibreOffice or our own cross-reference writers).
+pub fn is_user_bookmark(name: &str) -> bool {
+    bookmark_name_ok(name)
+        && name != "_GoBack"
+        && !name.starts_with("_Ref")
+        && !name.starts_with("_Toc")
+        && !name.starts_with("_Hlk")
+        && !name.starts_with("__RefHeading__")
+        && !name.ends_with("%7Csequence")
+        && !name.ends_with("|sequence")
+        && !name.ends_with("|outline")
+}
+
+/// The document's settings: line numbers, hyphenation, the look of
+/// every page (its colour, a border round it, a watermark behind the text),
+/// and table-of-contents defaults.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct Settings {
     pub line_numbers: Option<LineNumbering>,
@@ -1572,6 +1654,8 @@ pub struct Settings {
     pub page_color: Option<u32>,
     pub page_borders: Option<PageBorders>,
     pub watermark: Option<Watermark>,
+    /// Table-of-contents depth, style, leader and page-number setting.
+    pub toc: TocOptions,
 }
 
 /// Rules round the page: each side's, `space` points from the text (or,
@@ -2142,6 +2226,8 @@ pub struct TextDoc {
     /// Tables' own looks by table id (a table without one has single rules
     /// everywhere).
     pub tables: std::collections::BTreeMap<u32, TableLook>,
+    /// Named bookmarks (name → paragraph id and byte offset).
+    pub bookmarks: std::collections::BTreeMap<Arc<str>, Bookmark>,
     /// What each field shows, as last worked out (derived: not saved, not
     /// part of undo); see [`crate::fields`].
     pub field_values: HashMap<Field, Arc<str>>,
@@ -2185,7 +2271,7 @@ impl Default for TextDoc {
 impl TextDoc {
     /// One empty Normal paragraph.
     pub fn new() -> TextDoc {
-        let mut d = TextDoc { blocks: BlockTree::default(), attrs: AttrTable::default(), styles: StyleSheet::default(), page: PageSetup::default(), header: None, footer: None, first_page: None, even_pages: None, images: Images::default(), shapes: Store::new(MAX_SHAPES), notes: Notes::default(), comments: Comments::default(), revisions: Store::new(MAX_REVISIONS), deletions: Store::new(MAX_DELETIONS), conflicts: Store::new(MAX_CONFLICTS), tracking: false, settings: Settings::default(), tables: Default::default(), field_values: HashMap::new(), sequence_values: HashMap::new(), next_id: 1, changes: None };
+        let mut d = TextDoc { blocks: BlockTree::default(), attrs: AttrTable::default(), styles: StyleSheet::default(), page: PageSetup::default(), header: None, footer: None, first_page: None, even_pages: None, images: Images::default(), shapes: Store::new(MAX_SHAPES), notes: Notes::default(), comments: Comments::default(), revisions: Store::new(MAX_REVISIONS), deletions: Store::new(MAX_DELETIONS), conflicts: Store::new(MAX_CONFLICTS), tracking: false, settings: Settings::default(), tables: Default::default(), bookmarks: Default::default(), field_values: HashMap::new(), sequence_values: HashMap::new(), next_id: 1, changes: None };
         let id = d.new_id();
         d.blocks.insert(0, Block::Para(Para::new(id, "", 0)));
         d
@@ -2236,6 +2322,53 @@ impl TextDoc {
 
     pub fn para(&self, i: usize) -> Option<&Para> {
         self.blocks.get(i).and_then(Block::as_para)
+    }
+
+    /// Position `(block_index, byte_offset)` of named bookmark `name`, clamped
+    /// to a valid character boundary in its paragraph.
+    pub fn bookmark_pos(&self, name: &str) -> Option<(usize, u32)> {
+        let bm = self.bookmarks.get(name)?;
+        let bi = self.blocks.iter().position(|b| b.id() == bm.block)?;
+        let p = self.para(bi)?;
+        let off = p.text.floor_char_boundary((bm.offset as usize).min(p.text.len())) as u32;
+        Some((bi, off))
+    }
+
+    /// All live bookmarks in alphabetical name order: `(name, block_index, offset)`.
+    pub fn live_bookmarks(&self) -> Vec<(Arc<str>, usize, u32)> {
+        if self.bookmarks.is_empty() {
+            return Vec::new();
+        }
+        let mut by_id: HashMap<BlockId, usize> = HashMap::new();
+        for (i, b) in self.blocks.iter().enumerate() {
+            if b.as_para().is_some() {
+                by_id.insert(b.id(), i);
+            }
+        }
+        self.bookmarks
+            .iter()
+            .filter_map(|(name, bm)| {
+                let &bi = by_id.get(&bm.block)?;
+                let p = self.para(bi)?;
+                let off = p.text.floor_char_boundary((bm.offset as usize).min(p.text.len())) as u32;
+                Some((name.clone(), bi, off))
+            })
+            .collect()
+    }
+
+    /// Live bookmarks anchored on paragraph `id`, sorted by `(offset, name)`.
+    pub fn bookmarks_on(&self, id: BlockId, text_len: usize, text: &str) -> Vec<(Arc<str>, u32)> {
+        let mut v: Vec<(Arc<str>, u32)> = self
+            .bookmarks
+            .iter()
+            .filter(|(_, bm)| bm.block == id)
+            .map(|(name, bm)| {
+                let off = text.floor_char_boundary((bm.offset as usize).min(text_len)) as u32;
+                (name.clone(), off)
+            })
+            .collect();
+        v.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        v
     }
 
     /// The cell block `i` is in.

@@ -1,0 +1,553 @@
+//! References bars: Table of Contents… (levels, style, leader, page numbers),
+//! Bookmark… (add, delete, go to), and Hyperlink… / Ctrl+K (create, edit,
+//! remove external URL or internal bookmark links).
+
+use std::cell::RefCell;
+
+use officina_text::fields;
+use officina_text::model::{Leader, TocStyle};
+use pergola::geom::Rect;
+use pergola::node::Node;
+use pergola::theme::{font, type_size, Weight};
+use pergola::view::{Ctx, View};
+use pergola::text_edit::TextEdit;
+use pergola::widgets::{Button, MenuButton, MenuItem, MenuState, TextField};
+use pergola::{Mutable, TextStyle};
+
+use crate::app::{Cmd, Write, FIND_H, MARGIN_H, TOOLBAR_H};
+
+/// Which reference bar is open under the toolbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefBarKind {
+    Toc,
+    Bookmark,
+    Hyperlink,
+}
+
+/// State of the active reference bar.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RefBar {
+    pub open: Option<RefBarKind>,
+    /// Selected bookmark index in the Bookmark bar.
+    pub bm_at: usize,
+    /// Whether the caret or selection held an existing link when Hyperlink… opened.
+    pub link_editing: bool,
+    pub message: String,
+}
+
+/// Widgets state for the reference bars.
+pub struct RefUi {
+    pub toc_style: Mutable<MenuState>,
+    pub toc_leader: Mutable<MenuState>,
+    pub bm_name: Mutable<TextEdit>,
+    pub link_url: Mutable<TextEdit>,
+    pub link_text: Mutable<TextEdit>,
+    pub link_bm_menu: Mutable<MenuState>,
+    pub pending_link: RefCell<Option<String>>,
+}
+
+impl Default for RefUi {
+    fn default() -> Self {
+        RefUi {
+            toc_style: Mutable::new(MenuState::default()),
+            toc_leader: Mutable::new(MenuState::default()),
+            bm_name: Mutable::new(TextEdit::new("")),
+            link_url: Mutable::new(TextEdit::new("")),
+            link_text: Mutable::new(TextEdit::new("")),
+            link_bm_menu: Mutable::new(MenuState::default()),
+            pending_link: RefCell::new(None),
+        }
+    }
+}
+
+/// Commands for the Table of Contents…, Bookmark…, and Hyperlink… bars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefCmd {
+    TocOpen,
+    /// Step max heading level up (true) or down (false), within 1..=9.
+    TocLevel(bool),
+    /// Pick `TocStyle::ALL[i]`.
+    TocStyle(usize),
+    /// Pick `TOC_LEADERS[i]`.
+    TocLeader(usize),
+    /// Toggle page numbers in the TOC.
+    TocPageNumbers,
+    /// Insert or update the TOC using the current options.
+    TocApply,
+    BookmarkOpen,
+    BookmarkAdd,
+    /// Cycle selected bookmark forward (true) or backward (false).
+    BookmarkMove(bool),
+    BookmarkGoTo,
+    BookmarkDelete,
+    LinkOpen,
+    /// Fill `#<bookmark>` from live bookmark index `i`.
+    LinkPickBookmark(usize),
+    LinkApply,
+    LinkRemove,
+    /// Follow the `#bookmark` currently in the Hyperlink bar.
+    LinkFollow,
+    /// Report an external hyperlink clicked in the document.
+    FollowExternal,
+    Close,
+}
+
+/// Leader choices in the TOC options bar.
+pub const TOC_LEADERS: [(&str, Leader); 4] = [
+    ("Dots", Leader::Dots),
+    ("Dashes", Leader::Dashes),
+    ("Line", Leader::Line),
+    ("None", Leader::None),
+];
+
+impl Write {
+    pub(crate) fn ref_bar_height(&self) -> f32 {
+        match self.refs.get_cloned().open {
+            Some(RefBarKind::Hyperlink) => MARGIN_H,
+            Some(RefBarKind::Toc | RefBarKind::Bookmark) => FIND_H,
+            None => 0.0,
+        }
+    }
+
+    pub(crate) fn handle_ref_cmd(&self, c: RefCmd) {
+        let mut rb = self.refs.get_cloned();
+        let ed = self.doc.borrow().ed.clone();
+        match c {
+            RefCmd::Close => {
+                self.refs.set(RefBar::default());
+                self.changed();
+                return;
+            }
+            RefCmd::FollowExternal => {
+                if let Some(url) = self.refs_ui.pending_link.borrow_mut().take() {
+                    self.status(&format!("Link: {url}"));
+                }
+                return;
+            }
+            RefCmd::TocOpen => {
+                rb = RefBar { open: Some(RefBarKind::Toc), ..RefBar::default() };
+            }
+            RefCmd::TocLevel(up) => {
+                let mut opts = ed.borrow().toc_options();
+                opts.max_level = if up { opts.max_level.saturating_add(1).min(9) } else { opts.max_level.saturating_sub(1).max(1) };
+                ed.borrow_mut().set_toc_options(opts);
+                rb.message.clear();
+            }
+            RefCmd::TocStyle(i) => {
+                let mut opts = ed.borrow().toc_options();
+                opts.style = TocStyle::ALL[i.min(TocStyle::ALL.len() - 1)];
+                ed.borrow_mut().set_toc_options(opts);
+                rb.message.clear();
+            }
+            RefCmd::TocLeader(i) => {
+                let mut opts = ed.borrow().toc_options();
+                opts.leader = TOC_LEADERS[i.min(TOC_LEADERS.len() - 1)].1;
+                ed.borrow_mut().set_toc_options(opts);
+                rb.message.clear();
+            }
+            RefCmd::TocPageNumbers => {
+                let mut opts = ed.borrow().toc_options();
+                opts.show_page_numbers = !opts.show_page_numbers;
+                ed.borrow_mut().set_toc_options(opts);
+                rb.message.clear();
+            }
+            RefCmd::TocApply => {
+                let opts = ed.borrow().toc_options();
+                let had = fields::toc_range(&ed.borrow().doc, None).is_some();
+                if ed.borrow_mut().insert_toc_with(opts) {
+                    rb.message = if had { "Table of contents updated.".into() } else { "Table of contents inserted.".into() };
+                } else {
+                    rb.message = if had { "Table of contents is up to date.".into() } else { "Add a heading first.".into() };
+                }
+            }
+            RefCmd::BookmarkOpen => {
+                let n = ed.borrow().bookmarks().len();
+                self.refs_ui.bm_name.set(TextEdit::new(""));
+                rb = RefBar { open: Some(RefBarKind::Bookmark), bm_at: rb.bm_at.min(n.saturating_sub(1)), ..RefBar::default() };
+            }
+            RefCmd::BookmarkAdd => {
+                let name = self.refs_ui.bm_name.get_cloned().text().trim().to_string();
+                if ed.borrow_mut().insert_bookmark(&name) {
+                    let bms = ed.borrow().bookmarks();
+                    rb.bm_at = bms.iter().position(|b| b.0 == name).unwrap_or(0);
+                    rb.message = format!("Bookmark “{name}” saved.");
+                    self.refs_ui.bm_name.set(TextEdit::new(""));
+                } else {
+                    rb.message = "Enter a name without spaces or #.".into();
+                }
+            }
+            RefCmd::BookmarkMove(fwd) => {
+                let n = ed.borrow().bookmarks().len();
+                if n > 0 {
+                    rb.bm_at = if fwd { (rb.bm_at + 1) % n } else { (rb.bm_at + n - 1) % n };
+                    rb.message.clear();
+                }
+            }
+            RefCmd::BookmarkGoTo => {
+                let name = ed.borrow().bookmarks().get(rb.bm_at).map(|b| b.0.clone());
+                if let Some(name) = name {
+                    if ed.borrow_mut().goto_bookmark(&name) {
+                        self.reveal_caret();
+                        rb.message = format!("Moved to “{name}”.");
+                    }
+                }
+            }
+            RefCmd::BookmarkDelete => {
+                let name = ed.borrow().bookmarks().get(rb.bm_at).map(|b| b.0.clone());
+                if let Some(name) = name {
+                    if ed.borrow_mut().delete_bookmark(&name) {
+                        let n = ed.borrow().bookmarks().len();
+                        rb.bm_at = rb.bm_at.min(n.saturating_sub(1));
+                        rb.message = format!("Removed “{name}”.");
+                    }
+                }
+            }
+            RefCmd::LinkOpen => {
+                let (url, text, editing) = match ed.borrow().link_at_caret() {
+                    Some((u, t, _)) => (u, t, true),
+                    None => (String::new(), ed.borrow().selected_text(), false),
+                };
+                self.refs_ui.link_url.set(TextEdit::new(&url));
+                self.refs_ui.link_text.set(TextEdit::new(&text));
+                rb = RefBar { open: Some(RefBarKind::Hyperlink), link_editing: editing, ..RefBar::default() };
+            }
+            RefCmd::LinkPickBookmark(i) => {
+                if let Some((name, _, _)) = ed.borrow().bookmarks().get(i) {
+                    self.refs_ui.link_url.set(TextEdit::new(&format!("#{name}")));
+                    rb.message = format!("Target: bookmark “{name}”.");
+                }
+            }
+            RefCmd::LinkApply => {
+                let url = self.refs_ui.link_url.get_cloned().text().to_string();
+                let text = self.refs_ui.link_text.get_cloned().text().to_string();
+                let disp = (!text.is_empty()).then_some(text.as_str());
+                if ed.borrow_mut().set_link(&url, disp) {
+                    self.refs.set(RefBar::default());
+                    self.status("Hyperlink saved.");
+                    self.changed();
+                    return;
+                }
+                rb.message = "Enter a valid URL or #bookmark.".into();
+            }
+            RefCmd::LinkRemove => {
+                if ed.borrow_mut().remove_link() {
+                    self.refs.set(RefBar::default());
+                    self.status("Hyperlink removed.");
+                    self.changed();
+                    return;
+                }
+                rb.message = "No hyperlink at caret.".into();
+            }
+            RefCmd::LinkFollow => {
+                let url = self.refs_ui.link_url.get_cloned().text().trim().to_string();
+                if let Some(name) = url.strip_prefix('#') {
+                    if ed.borrow_mut().goto_bookmark(name) {
+                        self.reveal_caret();
+                        rb.message = format!("Moved to “{name}”.");
+                    } else {
+                        rb.message = format!("Bookmark “{name}” not found.");
+                    }
+                } else if !url.is_empty() {
+                    self.status(&format!("Link: {url}"));
+                }
+            }
+        }
+        self.refs.set(rb);
+        self.changed();
+    }
+
+    /// Draws the active reference bar (Table of Contents…, Bookmark…, or Hyperlink…).
+    pub(crate) fn ref_bar(&self, ctx: &mut Ctx, w: f32) {
+        let rb = self.refs.get_cloned();
+        let Some(kind) = rb.open else { return };
+        let t = ctx.theme;
+        let st = |size, weight, color| TextStyle { family: font::SANS.into(), size, weight, color };
+        let push = |c: RefCmd| {
+            let cmds = self.cmds.clone();
+            move || cmds.lock().unwrap().push(Cmd::Refs(c))
+        };
+        let menu_push = |f: fn(usize) -> RefCmd| {
+            let cmds = self.cmds.clone();
+            move |i: usize| cmds.lock().unwrap().push(Cmd::Refs(f(i)))
+        };
+        let ed = self.doc.borrow().ed.clone();
+        let y = TOOLBAR_H;
+        let h = if kind == RefBarKind::Hyperlink { MARGIN_H } else { FIND_H };
+        ctx.add(Node::Rect { rect: Rect::new(0.0, y, w, h), fill: t.bg_surface(), radius: 0.0 });
+        match kind {
+            RefBarKind::Toc => {
+                let opts = ed.borrow().toc_options();
+                let has_toc = fields::toc_range(&ed.borrow().doc, None).is_some();
+                let ry = y + 8.0;
+                let mut x = 12.0;
+                ctx.add(Node::Text { rect: Rect::new(x, ry + 6.0, 52.0, 20.0), content: "Levels".into(), style: st(type_size::SM, Weight::Semibold, t.text_primary()) });
+                x += 54.0;
+                Button::secondary("−").at(x, ry).width(28.0).on_click(push(RefCmd::TocLevel(false))).render(ctx);
+                x += 32.0;
+                ctx.add(Node::Text { rect: Rect::new(x, ry + 6.0, 32.0, 20.0), content: format!("1–{}", opts.max_level), style: st(type_size::SM, Weight::Semibold, t.text_primary()) });
+                x += 34.0;
+                Button::secondary("+").at(x, ry).width(28.0).on_click(push(RefCmd::TocLevel(true))).render(ctx);
+                x += 40.0;
+                ctx.add(Node::Text { rect: Rect::new(x, ry + 6.0, 40.0, 20.0), content: "Style".into(), style: st(type_size::SM, Weight::Regular, t.text_secondary()) });
+                x += 42.0;
+                let style_items: Vec<MenuItem> = TocStyle::ALL.iter().map(|s| MenuItem::new(s.name()).radio(*s == opts.style)).collect();
+                MenuButton::new(opts.style.name().to_string(), self.refs_ui.toc_style.clone(), style_items, menu_push(RefCmd::TocStyle)).at(x, ry).width(104.0).render(ctx);
+                x += 114.0;
+                ctx.add(Node::Text { rect: Rect::new(x, ry + 6.0, 52.0, 20.0), content: "Leader".into(), style: st(type_size::SM, Weight::Regular, t.text_secondary()) });
+                x += 54.0;
+                let leader_items: Vec<MenuItem> = TOC_LEADERS.iter().map(|(n, l)| MenuItem::new(*n).radio(*l == opts.leader)).collect();
+                let leader_now = TOC_LEADERS.iter().find(|(_, l)| *l == opts.leader).map_or("Dots", |(n, _)| *n);
+                MenuButton::new(leader_now.to_string(), self.refs_ui.toc_leader.clone(), leader_items, menu_push(RefCmd::TocLeader)).at(x, ry).width(92.0).render(ctx);
+                x += 102.0;
+                let pn = if opts.show_page_numbers { "Page Numbers ✓" } else { "Page Numbers" };
+                Button::secondary(pn).at(x, ry).width(126.0).on_click(push(RefCmd::TocPageNumbers)).render(ctx);
+                x += 134.0;
+                Button::primary(if has_toc { "Update" } else { "Insert" }).at(x, ry).width(76.0).on_click(push(RefCmd::TocApply)).render(ctx);
+                x += 84.0;
+                if !rb.message.is_empty() && x + 120.0 < w - 84.0 {
+                    ctx.add(Node::Text { rect: Rect::new(x, ry + 7.0, (w - x - 88.0).max(0.0), 18.0), content: rb.message.clone(), style: st(type_size::SM, Weight::Regular, t.text_secondary()) });
+                }
+                Button::secondary("Close").at(w - 76.0, ry).width(64.0).on_click(push(RefCmd::Close)).render(ctx);
+            }
+            RefBarKind::Bookmark => {
+                let bms = ed.borrow().bookmarks();
+                let ry = y + 8.0;
+                let mut x = 12.0;
+                let cmds = self.cmds.clone();
+                TextField::new(self.refs_ui.bm_name.clone()).placeholder("Bookmark name").autofocus(true).at(x, ry).width(180.0).on_submit(move |_| cmds.lock().unwrap().push(Cmd::Refs(RefCmd::BookmarkAdd))).render(ctx);
+                x += 186.0;
+                Button::primary("Add").at(x, ry).width(56.0).on_click(push(RefCmd::BookmarkAdd)).render(ctx);
+                x += 68.0;
+                if bms.is_empty() {
+                    ctx.add(Node::Text { rect: Rect::new(x, ry + 7.0, 140.0, 18.0), content: "No bookmarks".into(), style: st(type_size::SM, Weight::Regular, t.text_secondary()) });
+                    x += 144.0;
+                } else {
+                    let at = rb.bm_at.min(bms.len() - 1);
+                    Button::secondary("‹").at(x, ry).width(32.0).on_click(push(RefCmd::BookmarkMove(false))).render(ctx);
+                    x += 36.0;
+                    let nw = 180.0f32.min((w - x - 340.0).max(100.0));
+                    ctx.add(Node::Rect { rect: Rect::new(x, ry, nw, 32.0), fill: t.bg_canvas(), radius: 6.0 });
+                    ctx.add(Node::Text { rect: Rect::new(x + 10.0, ry + 7.0, (nw - 20.0).max(16.0), 18.0), content: bms[at].0.clone(), style: st(type_size::MD, Weight::Regular, t.text_primary()) });
+                    x += nw + 4.0;
+                    Button::secondary("›").at(x, ry).width(32.0).on_click(push(RefCmd::BookmarkMove(true))).render(ctx);
+                    x += 40.0;
+                    ctx.add(Node::Text { rect: Rect::new(x, ry + 7.0, 56.0, 18.0), content: format!("{} of {}", at + 1, bms.len()), style: st(type_size::SM, Weight::Regular, t.text_secondary()) });
+                    x += 60.0;
+                    Button::secondary("Go To").at(x, ry).width(64.0).on_click(push(RefCmd::BookmarkGoTo)).render(ctx);
+                    x += 68.0;
+                    Button::secondary("Delete").at(x, ry).width(68.0).on_click(push(RefCmd::BookmarkDelete)).render(ctx);
+                    x += 76.0;
+                }
+                if !rb.message.is_empty() && x + 100.0 < w - 84.0 {
+                    ctx.add(Node::Text { rect: Rect::new(x, ry + 7.0, (w - x - 88.0).max(0.0), 18.0), content: rb.message.clone(), style: st(type_size::SM, Weight::Regular, t.text_secondary()) });
+                }
+                Button::secondary("Close").at(w - 76.0, ry).width(64.0).on_click(push(RefCmd::Close)).render(ctx);
+            }
+            RefBarKind::Hyperlink => {
+                let (ry, ry2) = (y + 8.0, y + FIND_H + 8.0);
+                let bms = ed.borrow().bookmarks();
+                // Row 1: target URL or #bookmark, bookmark picker, Apply, Remove, Close.
+                let mut x = 12.0;
+                ctx.add(Node::Text { rect: Rect::new(x, ry + 6.0, 44.0, 20.0), content: "Link".into(), style: st(type_size::SM, Weight::Semibold, t.text_primary()) });
+                x += 48.0;
+                let uw = (w - x - 390.0).clamp(180.0, 420.0);
+                let cmds = self.cmds.clone();
+                TextField::new(self.refs_ui.link_url.clone()).placeholder("https://example.org or #bookmark").autofocus(true).at(x, ry).width(uw).on_submit(move |_| cmds.lock().unwrap().push(Cmd::Refs(RefCmd::LinkApply))).render(ctx);
+                x += uw + 8.0;
+                let bm_items: Vec<MenuItem> = if bms.is_empty() {
+                    vec![MenuItem::new("No bookmarks").enabled(false)]
+                } else {
+                    bms.iter().map(|(n, _, _)| MenuItem::new(n.clone())).collect()
+                };
+                MenuButton::new("Bookmark".to_string(), self.refs_ui.link_bm_menu.clone(), bm_items, menu_push(RefCmd::LinkPickBookmark)).at(x, ry).width(110.0).render(ctx);
+                x += 118.0;
+                Button::primary("Apply").at(x, ry).width(68.0).on_click(push(RefCmd::LinkApply)).render(ctx);
+                x += 74.0;
+                if rb.link_editing {
+                    Button::secondary("Remove").at(x, ry).width(76.0).on_click(push(RefCmd::LinkRemove)).render(ctx);
+                }
+                Button::secondary("Close").at(w - 76.0, ry).width(64.0).on_click(push(RefCmd::Close)).render(ctx);
+
+                // Row 2: display text, Follow button for internal bookmarks, status hint.
+                let mut x = 12.0;
+                ctx.add(Node::Text { rect: Rect::new(x, ry2 + 6.0, 44.0, 20.0), content: "Text".into(), style: st(type_size::SM, Weight::Regular, t.text_secondary()) });
+                x += 48.0;
+                let cmds = self.cmds.clone();
+                TextField::new(self.refs_ui.link_text.clone()).placeholder("Display text (optional)").at(x, ry2).width(uw).on_submit(move |_| cmds.lock().unwrap().push(Cmd::Refs(RefCmd::LinkApply))).render(ctx);
+                x += uw + 8.0;
+                let cur_url = self.refs_ui.link_url.get_cloned().text().trim().to_string();
+                if cur_url.starts_with('#') {
+                    Button::secondary("Follow").at(x, ry2).width(72.0).on_click(push(RefCmd::LinkFollow)).render(ctx);
+                    x += 80.0;
+                }
+                if !rb.message.is_empty() {
+                    ctx.add(Node::Text { rect: Rect::new(x, ry2 + 7.0, (w - x - 16.0).max(0.0), 18.0), content: rb.message.clone(), style: st(type_size::SM, Weight::Regular, t.text_secondary()) });
+                }
+            }
+        }
+        ctx.add(Node::Rect { rect: Rect::new(0.0, y + h - 1.0, w, 1.0), fill: t.border_default(), radius: 0.0 });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{Ui, INSERT};
+    use crate::doc::Doc;
+    use pergola::interaction::Interactions;
+    use pergola::node::NodeTree;
+    use pergola::theme::Semantic;
+    use pergola::widgets::ScrollState;
+    use pergola::Mutable;
+    use pergola_richtext::Pos;
+
+    fn write(text: &str) -> Write {
+        let doc = Doc::from_text("t.txt", text.as_bytes()).unwrap();
+        Write::new(doc, Mutable::new(ScrollState::default()), Mutable::new(Ui::default()), Mutable::new(0), (1600.0, 720.0))
+    }
+
+    fn run(w: &Write, c: Cmd) {
+        w.cmds.lock().unwrap().push(c);
+        w.take_cmds();
+    }
+
+    fn texts(w: &Write) -> Vec<String> {
+        let (mut tree, mut inter) = (NodeTree::new(), Interactions::new());
+        let mut ctx = Ctx::new(&mut tree, &mut inter, Semantic::LIGHT);
+        w.render(&mut ctx);
+        tree.iter().filter_map(|(_, n)| if let Node::Text { content, .. } = n { Some(content.to_string()) } else { None }).collect()
+    }
+
+    #[test]
+    fn toc_options_bar_configures_levels_style_leader_and_updates_toc() {
+        let w = write("Overview\nSubtopic\nDeep note");
+        let ed = w.doc.borrow().ed.clone();
+        {
+            let mut e = ed.borrow_mut();
+            e.set_caret(Pos::new(0, 0), false);
+            e.style_named("Heading 1");
+            e.set_caret(Pos::new(1, 0), false);
+            e.style_named("Heading 2");
+            e.set_caret(Pos::new(2, 0), false);
+            e.style_named("Heading 3");
+            e.set_caret(Pos::new(0, 0), false);
+        }
+        let i = INSERT.iter().position(|l| *l == "Table of Contents…").unwrap();
+        run(&w, Cmd::insert(i));
+        assert_eq!(w.refs.get_cloned().open, Some(RefBarKind::Toc));
+        assert!(texts(&w).iter().any(|t| t == "Levels"));
+
+        // Configure depth 2, Modern style, Dashes leader, then Insert.
+        run(&w, Cmd::Refs(RefCmd::TocLevel(false)));
+        run(&w, Cmd::Refs(RefCmd::TocStyle(1)));
+        run(&w, Cmd::Refs(RefCmd::TocLeader(1)));
+        run(&w, Cmd::Refs(RefCmd::TocApply));
+        assert_eq!(fields::toc_range(&ed.borrow().doc, None), Some((0, 2)));
+        assert_eq!(ed.borrow().toc_options().max_level, 2);
+        assert_eq!(ed.borrow().toc_options().style, TocStyle::Modern);
+        assert_eq!(ed.borrow().toc_options().leader, Leader::Dashes);
+
+        // Increase depth to 3 and hide page numbers -> live updates existing TOC.
+        run(&w, Cmd::Refs(RefCmd::TocLevel(true)));
+        assert_eq!(fields::toc_range(&ed.borrow().doc, None), Some((0, 3)));
+        run(&w, Cmd::Refs(RefCmd::TocPageNumbers));
+        assert!(!ed.borrow().toc_options().show_page_numbers);
+        assert!(ed.borrow().doc.fields_in(ed.borrow().doc.para(0).unwrap()).is_empty());
+
+        // Clicking/following entry 2 jumps to "Deep note".
+        assert!(ed.borrow_mut().follow_toc_at(2));
+        assert_eq!(ed.borrow().doc.para(ed.borrow().caret.block).unwrap().text, "Deep note");
+        run(&w, Cmd::Refs(RefCmd::Close));
+        assert_eq!(w.refs.get_cloned().open, None);
+    }
+
+    #[test]
+    fn bookmark_bar_adds_navigates_deletes_and_undoes() {
+        let w = write("First paragraph.\nSecond target paragraph.");
+        let ed = w.doc.borrow().ed.clone();
+        let i = INSERT.iter().position(|l| *l == "Bookmark…").unwrap();
+        run(&w, Cmd::insert(i));
+        assert_eq!(w.refs.get_cloned().open, Some(RefBarKind::Bookmark));
+
+        // Invalid name rejected with message.
+        w.refs_ui.bm_name.set(TextEdit::new("bad name"));
+        run(&w, Cmd::Refs(RefCmd::BookmarkAdd));
+        assert!(ed.borrow().bookmarks().is_empty());
+        assert!(w.refs.get_cloned().message.contains("without spaces"));
+
+        // Add two bookmarks at distinct positions.
+        ed.borrow_mut().set_caret(Pos::new(1, 7), false);
+        w.refs_ui.bm_name.set(TextEdit::new("sec_two"));
+        run(&w, Cmd::Refs(RefCmd::BookmarkAdd));
+        ed.borrow_mut().set_caret(Pos::new(0, 0), false);
+        w.refs_ui.bm_name.set(TextEdit::new("alpha"));
+        run(&w, Cmd::Refs(RefCmd::BookmarkAdd));
+        assert_eq!(ed.borrow().bookmarks(), vec![("alpha".into(), 0, 0), ("sec_two".into(), 1, 7)]);
+        assert!(texts(&w).iter().any(|t| t == "Go To"));
+
+        // Cycle to "sec_two" and click Go To.
+        run(&w, Cmd::Refs(RefCmd::BookmarkMove(true)));
+        run(&w, Cmd::Refs(RefCmd::BookmarkGoTo));
+        assert_eq!(ed.borrow().caret, Pos::new(1, 7));
+
+        // Delete "sec_two" and undo restores it.
+        run(&w, Cmd::Refs(RefCmd::BookmarkDelete));
+        assert_eq!(ed.borrow().bookmarks(), vec![("alpha".into(), 0, 0)]);
+        ed.borrow_mut().undo();
+        assert_eq!(ed.borrow().bookmarks().len(), 2);
+    }
+
+    #[test]
+    fn hyperlink_bar_creates_edits_follows_and_removes_external_and_bookmark_links() {
+        let w = write("Read docs or jump here.\nDestination section.");
+        let ed = w.doc.borrow().ed.clone();
+        ed.borrow_mut().set_caret(Pos::new(1, 12), false);
+        assert!(ed.borrow_mut().insert_bookmark("dest_sec"));
+
+        // Select "docs" (bytes 5..9 of block 0) and open Hyperlink…
+        {
+            let mut e = ed.borrow_mut();
+            e.anchor = Pos::new(0, 5);
+            e.caret = Pos::new(0, 9);
+        }
+        let i = INSERT.iter().position(|l| *l == "Hyperlink…").unwrap();
+        run(&w, Cmd::insert(i));
+        assert_eq!(w.refs.get_cloned().open, Some(RefBarKind::Hyperlink));
+        assert_eq!(w.refs_ui.link_text.get_cloned().text(), "docs");
+        assert!(texts(&w).iter().any(|t| t == "Bookmark"));
+
+        // Apply external URL.
+        w.refs_ui.link_url.set(TextEdit::new("https://example.org/guide"));
+        run(&w, Cmd::Refs(RefCmd::LinkApply));
+        assert_eq!(w.refs.get_cloned().open, None);
+        ed.borrow_mut().set_caret(Pos::new(0, 6), false);
+        assert_eq!(ed.borrow().link_at_caret().map(|x| x.0), Some("https://example.org/guide".into()));
+
+        // Reopen on the existing link, pick bookmark #dest_sec, follow it, then apply.
+        run(&w, Cmd::Refs(RefCmd::LinkOpen));
+        assert!(w.refs.get_cloned().link_editing);
+        assert_eq!(w.refs_ui.link_url.get_cloned().text(), "https://example.org/guide");
+        run(&w, Cmd::Refs(RefCmd::LinkPickBookmark(0)));
+        assert_eq!(w.refs_ui.link_url.get_cloned().text(), "#dest_sec");
+        assert!(texts(&w).iter().any(|t| t == "Follow"));
+        run(&w, Cmd::Refs(RefCmd::LinkApply));
+        ed.borrow_mut().set_caret(Pos::new(0, 6), false);
+        assert_eq!(ed.borrow().link_at_caret().map(|x| x.0), Some("#dest_sec".into()));
+
+        // Follow from the bar moves caret to the bookmark.
+        run(&w, Cmd::Refs(RefCmd::LinkOpen));
+        run(&w, Cmd::Refs(RefCmd::LinkFollow));
+        assert_eq!(ed.borrow().caret, Pos::new(1, 12));
+
+        // Remove the link.
+        ed.borrow_mut().set_caret(Pos::new(0, 6), false);
+        run(&w, Cmd::Refs(RefCmd::LinkOpen));
+        run(&w, Cmd::Refs(RefCmd::LinkRemove));
+        assert_eq!(ed.borrow().link_at_caret(), None);
+
+        // External link click reports the target URL on the status line.
+        *w.refs_ui.pending_link.borrow_mut() = Some("https://example.org/guide".into());
+        run(&w, Cmd::Refs(RefCmd::FollowExternal));
+        assert_eq!(w.doc.borrow().status, "Link: https://example.org/guide");
+    }
+}
