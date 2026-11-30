@@ -355,6 +355,18 @@ fn recover_locked(root: &Path, state: &Path) -> Result<(), String> {
         fs::rename(stage, &dest).map_err(io)?;
         sync_dir(&apps)?;
         sync_dir(&staging)?;
+    } else if dest.try_exists().map_err(io)? {
+        let current = at(&dest, state)?;
+        if current != Some(rec.clone())
+            && current.is_some()
+            && current == Store::new(&state.join("installed.toml")).get(&s.id)?
+        {
+            // Interrupted before `dest` was replaced and the staged tree is gone:
+            // discard the unapplied journal and preserve the previous usable pair.
+            fs::remove_file(journal).map_err(io)?;
+            sync_dir(state)?;
+            return Ok(());
+        }
     }
     if at(&dest, state)? != Some(rec.clone()) {
         return Err("active tree differs from journal".into());

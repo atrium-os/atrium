@@ -1483,6 +1483,35 @@ promotion still requires the deployed fetcher and interactive consent on the can
 The production signatures depend on the first hardware ceremony. The rehearsal output
 belongs to its disposable catalog. Catalog and archive hosting are still to be provisioned.
 
+### 14.14 Renderer extension authority, withdrawal, and generation leases (2026-11-30)
+
+In `opifex::renderer` and `opifex::revision` (closing P1 #1 and P1 #2 of the Fresco engine
+extension review, paired with [atrium-bundle-format.md](atrium-bundle-format.md#renderer-extensions-in-a-game-release)):
+
+- **Authority snapshots & withdrawal**: `renderer-authorities/<namespace>.toml` adds optional
+  explicit `namespace` matching, monotonic `key_epoch`, `withdrawn_packages` (SHA-256 package
+  digests blocking both `public` and `shared` releases), and `active_workers` (`finish-current`
+  default vs `terminate-running`). `install_authority` validates bounds and hex digests, enforces
+  stable `vendor` identity and non-decreasing `key_epoch`, and writes atomically (0600 in a 0700
+  directory). `Pinned` carries an immutable `GenerationReceipt`, and `evaluate_active_worker`
+  re-evaluates running generations against current authority (returning `Continue`,
+  `FinishCurrent`, or fail-closed `Terminate`).
+- **Exact dependency retention & recovery**: `ArtifactLease` (`LeaseKind::Generation` and
+  `LeaseKind::Output` via `acquire_generation_lease`, `acquire_output_lease`, and
+  `derive_output_lease`) tracks running worker generations and GPU/compositor output imports
+  independently in `renderer-store/leases/` (bounded to 4,096 leases, random filenames, root-only
+  0700) so `revision::collect_unused` retains immutable objects across v1→v2→v3 upgrades and
+  rollbacks until the last applicable reference retires. `revision::recover` discards an unapplied
+  journal whose staged tree was lost before replacing the active tree while preserving the
+  previously committed active/rollback pair.
+- **Host tests** (`opifex/tests/renderer/cases.rs`): verified two live catalogs advertising the
+  same extension name and version with different bytes plus cross-catalog grant replay refusal,
+  dual-key package and grant key rotation/recovery with epoch monotonicity, grant and package
+  withdrawal with sibling preservation and `finish-current` vs `terminate-running` active-worker
+  decisions, and a running v1 generation + held v1 output lease surviving v2/v3 installs, a second
+  title on v1, interrupted v4 install recovery, and v3→v2 rollback before GC reclaims v1 upon
+  output lease retirement.
+
 ## 15. Decisions, with recommendations
 
 1. **Each catalog downloaded whole** for all lookups, not per-publisher DNS manifests or

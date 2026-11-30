@@ -704,6 +704,569 @@ fn signed_project_purpose_reaches_only_its_render_worker() {
     }
 }
 
+fn publish_third_dir(w: &W, t: &Third, dir: &Path, k: &K, publisher_id: &str) {
+    let archive = opifex::archive::pack(dir).unwrap();
+    let sha = oc::hex(&Sha256::digest(&archive));
+    let url = format!("https://dl.example.com/{sha}.insula");
+    fs::create_dir_all(w.d.join("web/dl.example.com")).unwrap();
+    fs::write(w.d.join(format!("web/dl.example.com/{sha}.insula")), &archive).unwrap();
+    let mut e = oc::release_entry(
+        dir,
+        opifex_arch(),
+        &sha,
+        archive.len() as u64,
+        vec![url],
+        &k.pk,
+        now(),
+    )
+    .unwrap();
+    e.release.as_mut().unwrap().publisher = publisher_id.into();
+    let log = oc::Log::third_party(&t.base);
+    log.append(&[e]).unwrap();
+    log.sign_head(&t.cat.sk, now(), 14).unwrap();
+}
+
+fn dep_signed_by(mode: Mode, ns: &str, body: &[u8], pkg_key: &K) -> Dep {
+    let mut d = Dep {
+        namespace: ns.into(),
+        digest: format!("sha256:{}", oc::hex(&Sha256::digest(body))),
+        mode,
+        project: None,
+        purpose: None,
+        package_signature: None,
+        grant_signature: None,
+        expires: None,
+    };
+    if mode != Mode::TitlePrivate {
+        d.package_signature = Some(signature(
+            pkg_key,
+            &renderer::package_statement(VENDOR, &d).unwrap(),
+        ));
+    }
+    d
+}
+
+fn authority_toml(
+    ns: &str,
+    vendor: &str,
+    pkg_keys: &[&K],
+    grant_keys: &[&K],
+    key_epoch: u64,
+    active_workers: &str,
+    withdrawn: &[String],
+    withdrawn_packages: &[String],
+    expires: u64,
+) -> Vec<u8> {
+    let policy = serde_json::json!({
+        "namespace": ns,
+        "vendor": vendor,
+        "package_keys": pkg_keys.iter().map(|k| &k.pk).collect::<Vec<_>>(),
+        "grant_keys": grant_keys.iter().map(|k| &k.pk).collect::<Vec<_>>(),
+        "expires": expires,
+        "key_epoch": key_epoch,
+        "active_workers": active_workers,
+        "withdrawn": withdrawn,
+        "withdrawn_packages": withdrawn_packages,
+    });
+    toml::to_string(&policy).unwrap().into_bytes()
+}
+
+fn third_at(w: &W, host: &str, name: &str, seed: u8) -> Third {
+    let base = w.d.join("web").join(host).join("cat");
+    fs::create_dir_all(&base).unwrap();
+    let (r1, r2, cat) = (key(seed), key(seed + 1), key(seed + 2));
+    let text = format!(
+        "schema = \"{}\"\nname = {name:?}\nversion = 1\nexpires = 4000000000\nthreshold = 2\n\n\
+         [[key]]\npem = \"\"\"{}\"\"\"\nroles = [\"root\"]\n\n[[key]]\npem = \"\"\"{}\"\"\"\nroles = [\"root\"]\n\n\
+         [[key]]\npem = \"\"\"{}\"\"\"\nroles = [\"catalog\"]\n",
+        oc::ROOT_SCHEMA, r1.pk, r2.pk, cat.pk
+    );
+    fs::write(base.join("root.toml"), text).unwrap();
+    Third {
+        base,
+        cat,
+        roots: vec![r1, r2],
+    }
+}
+
+#[test]
+fn two_live_catalogs_same_name_and_version_different_bytes_and_cross_catalog_grant_rejection() {
+    let w = world("renderer-two-catalogs");
+    fs::create_dir_all(w.d.join("pubs")).unwrap();
+    fs::write(w.d.join("pubs/game.pem"), &w.plat.pk).unwrap();
+    // Initialize system catalog first so catalogs::all() works cleanly.
+    publish(&w, "1", &elf(1));
+    assert!(matches!(sync(&w), Response::Synced { .. }));
+
+    let ext_ns = "com.example.fixture.ext";
+    let title_a = "com.example.fixture.game.a";
+    let title_b = "com.example.fixture.game.b";
+    let title_replay = "com.example.fixture.game.replay";
+    let bytes_a = b"catalog-one-extension-v1";
+    let bytes_b = b"catalog-two-extension-v1";
+
+    let pkg_k = key(6);
+    let grant_k = key(7);
+    let auth_bytes = authority_toml(
+        ext_ns,
+        VENDOR,
+        &[&pkg_k],
+        &[&grant_k],
+        1,
+        "finish-current",
+        &[],
+        &[],
+        EXPIRY,
+    );
+    renderer::install_authority(&w.daemon.state, ext_ns, &auth_bytes).unwrap();
+
+    // Wrong-namespace snapshot cannot be installed for ext_ns.
+    let bad_ns_auth = authority_toml(
+        "org.other.namespace",
+        VENDOR,
+        &[&pkg_k],
+        &[&grant_k],
+        2,
+        "finish-current",
+        &[],
+        &[],
+        EXPIRY,
+    );
+    assert!(renderer::install_authority(&w.daemon.state, ext_ns, &bad_ns_auth)
+        .unwrap_err()
+        .contains("namespace mismatch"));
+
+    // Two live third-party catalogs on the SAME machine, BOTH publishing
+    // `com.example.fixture.ext` version `1.0` with DIFFERENT bytes.
+    let cat1 = third_at(&w, "cat1.example.com", "Catalog One", 40);
+    let cat2 = third_at(&w, "cat2.example.com", "Catalog Two", 50);
+    let pub1 = key(60);
+    let pub2 = key(61);
+    let pid1 = oc::publisher::publisher_id(&pub1.pk).unwrap();
+    let pid2 = oc::publisher::publisher_id(&pub2.pk).unwrap();
+    pub_entry(&cat1, "register", &pid1, &["example.com"], &pub1, &[&pub1]);
+    pub_entry(&cat2, "register", &pid2, &["example.com"], &pub2, &[&pub2]);
+    fs::create_dir_all(w.d.join("web/example.com/.well-known")).unwrap();
+    fs::write(
+        w.d.join("web/example.com/.well-known/atrium-publisher"),
+        format!(
+            "{}\n{}\n",
+            oc::publisher::proof_text(&pid1),
+            oc::publisher::proof_text(&pid2),
+        ),
+    )
+    .unwrap();
+
+    let url1 = "https://cat1.example.com/cat/";
+    let url2 = "https://cat2.example.com/cat/";
+    let root1 = match ask(&w, 0, Request::PreviewCatalog { url: url1.into() }) {
+        Response::CatalogPreview { root_sha256, .. } => root_sha256,
+        other => panic!("{other:?}"),
+    };
+    let root2 = match ask(&w, 0, Request::PreviewCatalog { url: url2.into() }) {
+        Response::CatalogPreview { root_sha256, .. } => root_sha256,
+        other => panic!("{other:?}"),
+    };
+    assert_ne!(root1, root2);
+    let scope1 = format!("catalog:sha256:{root1}");
+    let scope2 = format!("catalog:sha256:{root2}");
+
+    // Catalog 1 publishes ext_ns v1.0 (bytes_a) + title_a pinning bytes_a with scope1 grant.
+    let pkg1 = packed(&w, ext_ns, "1.0", None, Some(bytes_a), &pub1);
+    publish_third_dir(&w, &cat1, &pkg1, &pub1, &pid1);
+    let (dep_a, _) = grant(
+        dep_signed_by(Mode::Shared, ext_ns, bytes_a, &pkg_k),
+        &grant_k,
+        &pid1,
+        title_a,
+        &scope1,
+        Use::Release,
+    );
+    let game_a = packed(&w, title_a, "1.0", Some(&dep_a), None, &pub1);
+    publish_third_dir(&w, &cat1, &game_a, &pub1, &pid1);
+
+    // Catalog 2 publishes the SAME name & version (ext_ns v1.0) with DIFFERENT bytes_b,
+    // plus title_b pinning bytes_b (scope2) and title_replay replaying scope1's grant.
+    let pkg2 = packed(&w, ext_ns, "1.0", None, Some(bytes_b), &pub2);
+    publish_third_dir(&w, &cat2, &pkg2, &pub2, &pid2);
+    let (dep_b, _) = grant(
+        dep_signed_by(Mode::Shared, ext_ns, bytes_b, &pkg_k),
+        &grant_k,
+        &pid2,
+        title_b,
+        &scope2,
+        Use::Release,
+    );
+    let game_b = packed(&w, title_b, "1.0", Some(&dep_b), None, &pub2);
+    publish_third_dir(&w, &cat2, &game_b, &pub2, &pid2);
+
+    let (dep_replay, _) = grant(
+        dep_signed_by(Mode::Shared, ext_ns, bytes_a, &pkg_k),
+        &grant_k,
+        &pid2,
+        title_replay,
+        &scope1, // wrong catalog root anchor!
+        Use::Release,
+    );
+    let game_replay = packed(&w, title_replay, "1.0", Some(&dep_replay), None, &pub2);
+    publish_third_dir(&w, &cat2, &game_replay, &pub2, &pid2);
+
+    for (url, root_sha256) in [(url1, root1), (url2, root2)] {
+        assert!(matches!(
+            ask(
+                &w,
+                0,
+                Request::AddCatalog {
+                    url: url.into(),
+                    root_sha256,
+                    machine: true,
+                    for_uid: 0,
+                }
+            ),
+            Response::CatalogAdded { .. }
+        ));
+    }
+
+    // Install ext_ns v1.0 from Catalog 1 (bytes_a) and title_a: succeeds with exact bytes_a.
+    done(ask(&w, 0, Request::Install { id: ext_ns.into() }));
+    done(ask(&w, 0, Request::Install { id: title_a.into() }));
+    assert_eq!(
+        bytes(&open(&w, title_a, &revision(&w, title_a)).unwrap().0),
+        bytes_a
+    );
+
+    // Title B from Catalog 2 pins bytes_b; even though ext_ns v1.0 is installed,
+    // its bytes differ from bytes_b, so install is refused (`release pin`).
+    assert!(err(ask(&w, 0, Request::Install { id: title_b.into() })).contains("release pin"));
+
+    // Title Replay from Catalog 2 carries a Catalog 1 grant for bytes_a;
+    // even though bytes_a are already interned, the catalog anchor differs (`signature`).
+    assert!(err(ask(&w, 0, Request::Install { id: title_replay.into() })).contains("signature"));
+}
+
+#[test]
+fn vendor_package_and_grant_key_rotation_recovery_and_epoch_monotonicity() {
+    let w = world("renderer-key-rotation");
+    fs::create_dir_all(w.d.join("pubs")).unwrap();
+    fs::write(w.d.join("pubs/game.pem"), &w.plat.pk).unwrap();
+
+    let pkg_k1 = key(6);
+    let pkg_k2 = key(16);
+    let grant_k1 = key(7);
+    let grant_k2 = key(17);
+    let pkg_bytes = b"vendor-shared-shader-v1";
+    done(install(&w, NS, "1", None, Some(pkg_bytes), &w.plat));
+
+    // Epoch 1: original package and grant keys.
+    assert_eq!(
+        renderer::install_authority(
+            &w.daemon.state,
+            NS,
+            &authority_toml(NS, VENDOR, &[&pkg_k1], &[&grant_k1], 1, "finish-current", &[], &[], EXPIRY),
+        )
+        .unwrap(),
+        1
+    );
+    let p = publisher(&w.plat);
+    let (dep_a, _) = grant(
+        dep_signed_by(Mode::Shared, NS, pkg_bytes, &pkg_k1),
+        &grant_k1,
+        &p,
+        A,
+        "side-load",
+        Use::Release,
+    );
+    done(install(&w, A, "1", Some(&dep_a), None, &w.plat));
+    assert_eq!(bytes(&open(&w, A, &revision(&w, A)).unwrap().0), pkg_bytes);
+
+    // Epoch 2: dual-key rotation overlap for BOTH package_keys and grant_keys.
+    assert_eq!(
+        renderer::install_authority(
+            &w.daemon.state,
+            NS,
+            &authority_toml(
+                NS,
+                VENDOR,
+                &[&pkg_k1, &pkg_k2],
+                &[&grant_k1, &grant_k2],
+                2,
+                "finish-current",
+                &[],
+                &[],
+                EXPIRY,
+            ),
+        )
+        .unwrap(),
+        2
+    );
+    let (dep_b, _) = grant(
+        dep_signed_by(Mode::Shared, NS, pkg_bytes, &pkg_k2),
+        &grant_k2,
+        &p,
+        B,
+        "side-load",
+        Use::Release,
+    );
+    done(install(&w, B, "1", Some(&dep_b), None, &w.plat));
+    // Both old-key A and rotated-key B launch offline during overlap.
+    assert_eq!(bytes(&open(&w, A, &revision(&w, A)).unwrap().0), pkg_bytes);
+    assert_eq!(bytes(&open(&w, B, &revision(&w, B)).unwrap().0), pkg_bytes);
+
+    // Epoch 3: recovery / retirement removes pkg_k1 and grant_k1.
+    assert_eq!(
+        renderer::install_authority(
+            &w.daemon.state,
+            NS,
+            &authority_toml(
+                NS,
+                VENDOR,
+                &[&pkg_k2],
+                &[&grant_k2],
+                3,
+                "terminate-running",
+                &[],
+                &[],
+                EXPIRY,
+            ),
+        )
+        .unwrap(),
+        3
+    );
+    // Title A signed by retired/compromised keys is denied on new launch; rotated B still works.
+    assert!(open(&w, A, &revision(&w, A))
+        .unwrap_err()
+        .contains("signature"));
+    assert_eq!(bytes(&open(&w, B, &revision(&w, B)).unwrap().0), pkg_bytes);
+
+    // Snapshot rollback to an older key_epoch or vendor rename is refused.
+    assert!(renderer::install_authority(
+        &w.daemon.state,
+        NS,
+        &authority_toml(NS, VENDOR, &[&pkg_k1], &[&grant_k1], 1, "finish-current", &[], &[], EXPIRY),
+    )
+    .unwrap_err()
+    .contains("key_epoch regressed"));
+    assert!(renderer::install_authority(
+        &w.daemon.state,
+        NS,
+        &authority_toml(NS, "Other Vendor", &[&pkg_k2], &[&grant_k2], 4, "finish-current", &[], &[], EXPIRY),
+    )
+    .unwrap_err()
+    .contains("vendor identity changed"));
+}
+
+#[test]
+fn withdrawn_grant_and_package_enforce_active_worker_policy_and_preserve_sibling() {
+    let w = world("renderer-active-policy");
+    fs::create_dir_all(w.d.join("pubs")).unwrap();
+    fs::write(w.d.join("pubs/game.pem"), &w.plat.pk).unwrap();
+
+    let pkg_k = key(6);
+    let grant_k = key(7);
+    let pkg_bytes = b"shared-vendor-artifact";
+    let pkg_digest = format!("sha256:{}", oc::hex(&Sha256::digest(pkg_bytes)));
+    done(install(&w, NS, "1", None, Some(pkg_bytes), &w.plat));
+
+    renderer::install_authority(
+        &w.daemon.state,
+        NS,
+        &authority_toml(NS, VENDOR, &[&pkg_k], &[&grant_k], 1, "finish-current", &[], &[], EXPIRY),
+    )
+    .unwrap();
+
+    let p = publisher(&w.plat);
+    let base_dep = dep_signed_by(Mode::Shared, NS, pkg_bytes, &pkg_k);
+    let (dep_a, grant_a_id) = grant(base_dep.clone(), &grant_k, &p, A, "side-load", Use::Release);
+    let (dep_b, _) = grant(base_dep, &grant_k, &p, B, "side-load", Use::Release);
+    done(install(&w, A, "1", Some(&dep_a), None, &w.plat));
+    done(install(&w, B, "1", Some(&dep_b), None, &w.plat));
+
+    // Launch both titles while authorized (old games & extension package remain installed).
+    let pin_a = renderer::open_release(&w.daemon.root, &w.daemon.state, A, &revision(&w, A), &w.daemon.trust).unwrap();
+    let pin_b = renderer::open_release(&w.daemon.root, &w.daemon.state, B, &revision(&w, B), &w.daemon.trust).unwrap();
+    assert_eq!(
+        renderer::evaluate_active_worker(&w.daemon.state, &pin_a.receipt),
+        renderer::ActiveWorkerDecision::Continue
+    );
+
+    // Withdraw A's grant with declared `finish-current` active-worker policy.
+    renderer::install_authority(
+        &w.daemon.state,
+        NS,
+        &authority_toml(
+            NS,
+            VENDOR,
+            &[&pkg_k],
+            &[&grant_k],
+            2,
+            "finish-current",
+            &[grant_a_id.clone()],
+            &[],
+            EXPIRY,
+        ),
+    )
+    .unwrap();
+    // New launch of A is refused; already-running A gets FinishCurrent; sibling B stays authorized.
+    assert!(open(&w, A, &revision(&w, A)).unwrap_err().contains("withdrawn"));
+    assert!(matches!(
+        renderer::evaluate_active_worker(&w.daemon.state, &pin_a.receipt),
+        renderer::ActiveWorkerDecision::FinishCurrent { ref reason } if reason.contains("withdrawn")
+    ));
+    assert_eq!(bytes(&pin_a.file), pkg_bytes);
+    assert_eq!(bytes(&open(&w, B, &revision(&w, B)).unwrap().0), pkg_bytes);
+    assert_eq!(
+        renderer::evaluate_active_worker(&w.daemon.state, &pin_b.receipt),
+        renderer::ActiveWorkerDecision::Continue
+    );
+
+    // Escalate snapshot to `terminate-running`: already-running A must terminate; sibling B still continues.
+    renderer::install_authority(
+        &w.daemon.state,
+        NS,
+        &authority_toml(
+            NS,
+            VENDOR,
+            &[&pkg_k],
+            &[&grant_k],
+            3,
+            "terminate-running",
+            &[grant_a_id],
+            &[],
+            EXPIRY,
+        ),
+    )
+    .unwrap();
+    assert!(matches!(
+        renderer::evaluate_active_worker(&w.daemon.state, &pin_a.receipt),
+        renderer::ActiveWorkerDecision::Terminate { ref reason } if reason.contains("withdrawn")
+    ));
+    assert_eq!(
+        renderer::evaluate_active_worker(&w.daemon.state, &pin_b.receipt),
+        renderer::ActiveWorkerDecision::Continue
+    );
+
+    // Withdraw the entire package digest: sibling B is now blocked on new launch AND terminated if running.
+    renderer::install_authority(
+        &w.daemon.state,
+        NS,
+        &authority_toml(
+            NS,
+            VENDOR,
+            &[&pkg_k],
+            &[&grant_k],
+            4,
+            "terminate-running",
+            &[],
+            &[pkg_digest],
+            EXPIRY,
+        ),
+    )
+    .unwrap();
+    assert!(open(&w, B, &revision(&w, B))
+        .unwrap_err()
+        .contains("withdrawn renderer package"));
+    assert!(matches!(
+        renderer::evaluate_active_worker(&w.daemon.state, &pin_b.receipt),
+        renderer::ActiveWorkerDecision::Terminate { ref reason } if reason.contains("withdrawn renderer package")
+    ));
+}
+
+#[test]
+fn running_v1_through_v2_v3_sibling_interrupted_install_rollback_and_output_lease_gc() {
+    let w = world("renderer-lifecycle-gc");
+    fs::create_dir_all(w.d.join("pubs")).unwrap();
+    fs::write(w.d.join("pubs/game.pem"), &w.plat.pk).unwrap();
+
+    let pkg_k = key(6);
+    let grant_k = key(7);
+    let p = publisher(&w.plat);
+    renderer::install_authority(
+        &w.daemon.state,
+        NS,
+        &authority_toml(NS, VENDOR, &[&pkg_k], &[&grant_k], 1, "finish-current", &[], &[], EXPIRY),
+    )
+    .unwrap();
+
+    let b1 = b"ext-bytes-v1";
+    let b2 = b"ext-bytes-v2";
+    let b3 = b"ext-bytes-v3";
+    let h1 = oc::hex(&Sha256::digest(b1));
+    let h2 = oc::hex(&Sha256::digest(b2));
+    let h3 = oc::hex(&Sha256::digest(b3));
+    let obj = |h: &str| w.daemon.state.join("renderer-store/objects").join(h);
+
+    // Install v1 of the extension package and two titles A (v1) and B (v1).
+    done(install(&w, NS, "1", None, Some(b1), &w.plat));
+    let (dep_a1, _) = grant(dep_signed_by(Mode::Shared, NS, b1, &pkg_k), &grant_k, &p, A, "side-load", Use::Release);
+    let (dep_b1, _) = grant(dep_signed_by(Mode::Shared, NS, b1, &pkg_k), &grant_k, &p, B, "side-load", Use::Release);
+    done(install(&w, A, "1", Some(&dep_a1), None, &w.plat));
+    done(install(&w, B, "1", Some(&dep_b1), None, &w.plat));
+
+    // Launch Title A v1 -> hold a running generation lease AND an independent compositor/GPU output lease.
+    let rev_a1 = revision(&w, A);
+    let pin_a1 = renderer::open_release(&w.daemon.root, &w.daemon.state, A, &rev_a1, &w.daemon.trust).unwrap();
+    assert_eq!(bytes(&pin_a1.file), b1);
+    let gen_a1 = pin_a1.acquire_generation_lease(&w.daemon.root, &w.daemon.state).unwrap();
+    let out_a1 = gen_a1.derive_output_lease().unwrap();
+    assert_eq!(out_a1.kind, renderer::LeaseKind::Output);
+    drop(pin_a1);
+
+    // Upgrade extension and Title A through v2 and v3; verify exact bytes & grant on each revision.
+    done(install(&w, NS, "2", None, Some(b2), &w.plat));
+    let (dep_a2, _) = grant(dep_signed_by(Mode::Shared, NS, b2, &pkg_k), &grant_k, &p, A, "side-load", Use::Release);
+    done(install(&w, A, "2", Some(&dep_a2), None, &w.plat));
+    let rev_a2 = revision(&w, A);
+    assert_eq!(bytes(&open(&w, A, &rev_a2).unwrap().0), b2);
+
+    done(install(&w, NS, "3", None, Some(b3), &w.plat));
+    let (dep_a3, _) = grant(dep_signed_by(Mode::Shared, NS, b3, &pkg_k), &grant_k, &p, A, "side-load", Use::Release);
+    done(install(&w, A, "3", Some(&dep_a3), None, &w.plat));
+    let rev_a3 = revision(&w, A);
+    assert_eq!(bytes(&open(&w, A, &rev_a3).unwrap().0), b3);
+    assert!(open(&w, A, &rev_a1).is_err(), "superseded v1 revision is no longer active for A");
+
+    // Second title B on v1 still launches with exact v1 bytes even after NS upgraded to v3!
+    assert_eq!(bytes(&open(&w, B, &revision(&w, B)).unwrap().0), b1);
+
+    // Interrupted install of A v4: journal written, staged directory lost before replacing apps/A.
+    let intent = serde_json::json!({
+        "id": A,
+        "staged": "interrupted-v4-missing",
+        "revision": rev_a2,
+        "keep_previous": true
+    });
+    opifex::revision::write(
+        &w.daemon.state.join(opifex::revision::JOURNAL),
+        &serde_json::to_vec(&intent).unwrap(),
+    )
+    .unwrap();
+    assert!(open(&w, A, &rev_a3).unwrap_err().contains("in progress"));
+    // Recovery discards the unapplied journal and preserves the previous usable v3/v2 pair.
+    opifex::revision::recover(&w.daemon.root, &w.daemon.state).unwrap();
+    assert_eq!(revision(&w, A), rev_a3);
+    assert_eq!(bytes(&open(&w, A, &rev_a3).unwrap().0), b3);
+
+    // Retire A's v1 worker AND uninstall B: now ONLY `out_a1` (v1 output import) holds D1.
+    gen_a1.retire().unwrap();
+    done(ask(&w, 0, Request::Uninstall { id: B.into() }));
+    opifex::revision::collect_unused(&w.daemon.root, &w.daemon.state).unwrap();
+    assert!(obj(&h1).exists(), "v1 object must remain retained while v1 output lease is held");
+    assert_eq!(bytes(&out_a1.file), b1);
+
+    // Roll back Title A from v3 -> v2 while v1 output lease is still held.
+    done(ask(&w, 0, Request::Rollback { id: A.into() }));
+    assert_eq!(bytes(&open(&w, A, &revision(&w, A)).unwrap().0), b2);
+    assert!(obj(&h1).exists());
+    assert_eq!(bytes(&out_a1.file), b1);
+
+    // Retire the last v1 reference (`out_a1`) and collect: D1 is now reclaimed, D2 & D3 stay.
+    out_a1.retire().unwrap();
+    opifex::revision::collect_unused(&w.daemon.root, &w.daemon.state).unwrap();
+    assert!(!obj(&h1).exists(), "v1 object must be collected once last output lease retires");
+    assert!(obj(&h2).exists(), "active v2 object must remain");
+    assert!(obj(&h3).exists(), "rollback v3 object must remain");
+}
+
 #[cfg(target_os = "freebsd")]
 #[path = "mounted.rs"]
 mod mounted;

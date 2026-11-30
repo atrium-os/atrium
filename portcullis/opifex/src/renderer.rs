@@ -1,12 +1,13 @@
 //! Installed renderer dependencies are pinned before the Opifex switch journal.
-//! A revision link and an open worker/import descriptor are independent owners
-//! of the same immutable inode. Collection never truncates a pinned object.
+//! A revision link, a running worker generation lease, and a held GPU/output
+//! lease are independent owners of the same immutable inode. Collection never
+//! truncates or unlinks a referenced object.
 use crate::{content, installed::Record, revision};
 use portcullis_toml::{
     schema::{RendererDependency, RendererMode},
     Manifest,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
@@ -18,6 +19,12 @@ use std::{
 };
 
 const MAX_ARTIFACT: usize = 135184;
+const MAX_AUTHORITY_BYTES: usize = 65536;
+const MAX_KEYS: usize = 8;
+const MAX_WITHDRAWN_GRANTS: usize = 4096;
+const MAX_WITHDRAWN_PACKAGES: usize = 1024;
+const MAX_ACTIVE_LEASES: usize = 4096;
+
 type Result<T> = std::result::Result<T, String>;
 fn msg(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -39,15 +46,188 @@ impl Use {
     }
 }
 
+/// Effective point of a vendor withdrawal or key retirement for generations
+/// already admitted before the authority snapshot changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ActiveWorkerPolicy {
+    /// Already-admitted generations may finish until closed; new launches and
+    /// rollbacks are refused immediately.
+    #[default]
+    FinishCurrent,
+    /// Already-running generations must be terminated when authority is re-evaluated.
+    TerminateRunning,
+}
+
+/// Decision returned when re-evaluating current authority for a running worker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActiveWorkerDecision {
+    /// Still authorized under the current authority snapshot.
+    Continue,
+    /// No longer authorized for new launches, but the current authority declares
+    /// `finish-current` for already-admitted generations.
+    FinishCurrent { reason: String },
+    /// Must be terminated immediately (`terminate-running`, or snapshot cannot be trusted).
+    Terminate { reason: String },
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Authority {
+    #[serde(default)]
+    namespace: Option<String>,
     vendor: String,
     package_keys: Vec<String>,
     grant_keys: Vec<String>,
     expires: u64,
     #[serde(default)]
+    key_epoch: u64,
+    #[serde(default)]
+    active_workers: ActiveWorkerPolicy,
+    #[serde(default)]
     withdrawn: BTreeSet<String>,
+    #[serde(default)]
+    withdrawn_packages: BTreeSet<String>,
+}
+
+struct ParsedAuthority {
+    vendor: String,
+    package_keys: Vec<String>,
+    grant_keys: Vec<String>,
+    expires: u64,
+    key_epoch: u64,
+    active_workers: ActiveWorkerPolicy,
+    withdrawn_grants: BTreeSet<[u8; 32]>,
+    withdrawn_packages: BTreeSet<[u8; 32]>,
+}
+
+fn parse_digest32(entry: &str) -> Option<[u8; 32]> {
+    let hex = entry.strip_prefix("sha256:").unwrap_or(entry);
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    opifex_catalog::unhex32(hex)
+}
+
+fn parse_authority(raw: &[u8], namespace: &str) -> Result<ParsedAuthority> {
+    let text = std::str::from_utf8(raw).map_err(msg)?;
+    let policy: Authority = toml::from_str(text).map_err(msg)?;
+    if let Some(ns) = &policy.namespace {
+        if ns != namespace {
+            return Err("renderer authority namespace mismatch".into());
+        }
+    }
+    if policy.vendor.is_empty()
+        || policy.package_keys.is_empty()
+        || policy.package_keys.len() > MAX_KEYS
+        || policy.grant_keys.len() > MAX_KEYS
+        || policy.withdrawn.len() > MAX_WITHDRAWN_GRANTS
+        || policy.withdrawn_packages.len() > MAX_WITHDRAWN_PACKAGES
+    {
+        return Err("expired or invalid renderer authority snapshot".into());
+    }
+    let withdrawn_grants = policy
+        .withdrawn
+        .iter()
+        .map(|entry| {
+            opifex_catalog::unhex32(entry)
+                .filter(|_| entry.bytes().all(|b| b.is_ascii_hexdigit()))
+                .ok_or("invalid renderer withdrawal digest")
+        })
+        .collect::<std::result::Result<BTreeSet<_>, _>>()
+        .map_err(msg)?;
+    let withdrawn_packages = policy
+        .withdrawn_packages
+        .iter()
+        .map(|entry| parse_digest32(entry).ok_or("invalid renderer package withdrawal digest"))
+        .collect::<std::result::Result<BTreeSet<_>, _>>()
+        .map_err(msg)?;
+    Ok(ParsedAuthority {
+        vendor: policy.vendor,
+        package_keys: policy.package_keys,
+        grant_keys: policy.grant_keys,
+        expires: policy.expires,
+        key_epoch: policy.key_epoch,
+        active_workers: policy.active_workers,
+        withdrawn_grants,
+        withdrawn_packages,
+    })
+}
+
+fn load_authority(state: &Path, namespace: &str) -> Result<ParsedAuthority> {
+    if namespace.len() > 128 || !portcullis_toml::validate::is_valid_app_id(namespace) {
+        return Err("invalid renderer namespace".into());
+    }
+    let raw = bounded(
+        opened(
+            &state
+                .join("renderer-authorities")
+                .join(format!("{namespace}.toml")),
+        )
+        .map_err(msg)?,
+        MAX_AUTHORITY_BYTES,
+    )?;
+    let parsed = parse_authority(&raw, namespace)?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(msg)?
+        .as_secs();
+    if now >= parsed.expires {
+        return Err("expired or invalid renderer authority snapshot".into());
+    }
+    Ok(parsed)
+}
+
+/// Atomically install or rotate an operator-provisioned authority snapshot for
+/// `namespace`. Preserves the stable vendor identity and enforces monotonic
+/// `key_epoch` against any previously installed snapshot so rollback to an
+/// older pre-withdrawal or pre-recovery snapshot is refused.
+pub fn install_authority(state: &Path, namespace: &str, raw_toml: &[u8]) -> Result<u64> {
+    if namespace.len() > 128 || !portcullis_toml::validate::is_valid_app_id(namespace) {
+        return Err("invalid renderer namespace".into());
+    }
+    if raw_toml.len() > MAX_AUTHORITY_BYTES {
+        return Err("renderer authority snapshot exceeds limit".into());
+    }
+    let next = parse_authority(raw_toml, namespace)?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(msg)?
+        .as_secs();
+    if now >= next.expires {
+        return Err("expired renderer authority snapshot".into());
+    }
+    fs::create_dir_all(state).map_err(msg)?;
+    let dir = state.join("renderer-authorities");
+    private_dir(&dir)?;
+    let dest = dir.join(format!("{namespace}.toml"));
+    if dest.try_exists().map_err(msg)? {
+        let prev_raw = bounded(opened(&dest).map_err(msg)?, MAX_AUTHORITY_BYTES)?;
+        let prev = parse_authority(&prev_raw, namespace)?;
+        if next.vendor != prev.vendor {
+            return Err("renderer authority vendor identity changed".into());
+        }
+        if next.key_epoch < prev.key_epoch {
+            return Err("renderer authority key_epoch regressed".into());
+        }
+    }
+    let tmp = dir.join(format!(".{namespace}.{}.tmp", random_hex16()?));
+    let mut f = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(msg)?;
+    if let Err(e) = f.write_all(raw_toml).and_then(|_| f.sync_all()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(msg(e));
+    }
+    if let Err(e) = fs::rename(&tmp, &dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(msg(e));
+    }
+    sync(&dir)?;
+    Ok(next.key_epoch)
 }
 
 /// Fields use byte counts so publisher or catalog names cannot introduce fields.
@@ -120,6 +300,14 @@ fn bounded(reader: impl Read, max: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn random_hex16() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .map_err(msg)?;
+    Ok(content::hex(&bytes))
+}
+
 fn signature(sig: Option<&String>, bytes: &[u8], keys: &[String]) -> Result<()> {
     let encoded = sig
         .filter(|s| s.len() <= 128)
@@ -129,6 +317,53 @@ fn signature(sig: Option<&String>, bytes: &[u8], keys: &[String]) -> Result<()> 
         .map_err(|_| "untrusted renderer signature".into())
 }
 
+struct EvaluatedAuthority {
+    digest: [u8; 32],
+    vendor: Option<String>,
+    active_workers: ActiveWorkerPolicy,
+    key_epoch: u64,
+}
+
+fn verify_against_policy(
+    policy: &ParsedAuthority,
+    dep: &RendererDependency,
+    digest: &[u8; 32],
+    source: &str,
+    publisher: &str,
+    title: &str,
+    purpose: Use,
+    now: u64,
+) -> Result<()> {
+    if policy.withdrawn_packages.contains(digest) {
+        return Err("withdrawn renderer package".into());
+    }
+    signature(
+        dep.package_signature.as_ref(),
+        &package_statement(&policy.vendor, dep)?,
+        &policy.package_keys,
+    )?;
+    match dep.mode {
+        RendererMode::Shared => {
+            if now >= dep.expires.ok_or("missing title grant expiry")? {
+                return Err("expired renderer grant".into());
+            }
+            let grant = grant_statement(&policy.vendor, dep, source, publisher, title, purpose)?;
+            if policy
+                .withdrawn_grants
+                .contains(&<[u8; 32]>::from(Sha256::digest(&grant)))
+            {
+                return Err("withdrawn renderer grant".into());
+            }
+            signature(dep.grant_signature.as_ref(), &grant, &policy.grant_keys)?;
+        }
+        RendererMode::Public if dep.grant_signature.is_some() || dep.expires.is_some() => {
+            return Err("public package carries a title grant".into())
+        }
+        _ => (),
+    }
+    Ok(())
+}
+
 fn authority(
     state: &Path,
     dep: &RendererDependency,
@@ -136,7 +371,7 @@ fn authority(
     publisher: &str,
     title: &str,
     purpose: Use,
-) -> Result<[u8; 32]> {
+) -> Result<EvaluatedAuthority> {
     match purpose {
         Use::Release if dep.project.is_some() || dep.purpose.is_some() => {
             return Err("project grant in release".into())
@@ -162,61 +397,25 @@ fn authority(
         {
             return Err("private renderer carries vendor activation fields".into());
         }
-        return Ok(digest);
+        return Ok(EvaluatedAuthority {
+            digest,
+            vendor: None,
+            active_workers: ActiveWorkerPolicy::FinishCurrent,
+            key_epoch: 0,
+        });
     }
-    let raw = bounded(
-        opened(
-            &state
-                .join("renderer-authorities")
-                .join(format!("{}.toml", dep.namespace)),
-        )
-        .map_err(msg)?,
-        65536,
-    )?;
-    let policy: Authority = toml::from_str(std::str::from_utf8(&raw).map_err(msg)?).map_err(msg)?;
-    let withdrawals = policy
-        .withdrawn
-        .iter()
-        .map(|entry| {
-            opifex_catalog::unhex32(entry)
-                .filter(|_| entry.bytes().all(|b| b.is_ascii_hexdigit()))
-                .ok_or("invalid renderer withdrawal digest")
-        })
-        .collect::<std::result::Result<BTreeSet<_>, _>>()
-        .map_err(msg)?;
+    let policy = load_authority(state, &dep.namespace)?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(msg)?
         .as_secs();
-    if now >= policy.expires
-        || policy.vendor.is_empty()
-        || policy.package_keys.len() > 8
-        || policy.grant_keys.len() > 8
-    {
-        return Err("expired or invalid renderer authority snapshot".into());
-    }
-    signature(
-        dep.package_signature.as_ref(),
-        &package_statement(&policy.vendor, dep)?,
-        &policy.package_keys,
-    )?;
-    match dep.mode {
-        RendererMode::Shared => {
-            if now >= dep.expires.ok_or("missing title grant expiry")? {
-                return Err("expired renderer grant".into());
-            }
-            let grant = grant_statement(&policy.vendor, dep, source, publisher, title, purpose)?;
-            if withdrawals.contains(&<[u8; 32]>::from(Sha256::digest(&grant))) {
-                return Err("withdrawn renderer grant".into());
-            }
-            signature(dep.grant_signature.as_ref(), &grant, &policy.grant_keys)?;
-        }
-        RendererMode::Public if dep.grant_signature.is_some() || dep.expires.is_some() => {
-            return Err("public package carries a title grant".into())
-        }
-        _ => (),
-    }
-    Ok(digest)
+    verify_against_policy(&policy, dep, &digest, source, publisher, title, purpose, now)?;
+    Ok(EvaluatedAuthority {
+        digest,
+        vendor: Some(policy.vendor),
+        active_workers: policy.active_workers,
+        key_epoch: policy.key_epoch,
+    })
 }
 
 fn private_dir(dir: &Path) -> Result<()> {
@@ -364,7 +563,7 @@ pub(crate) fn pin(
     trust: &portcullis_trust::Trust,
 ) -> Result<()> {
     let (dep, digest) = declaration(tree, rec)?.ok_or("staged renderer declaration disappeared")?;
-    authority(
+    let eval = authority(
         state,
         &dep,
         &release_source(tree, state, rec, trust)?,
@@ -372,6 +571,9 @@ pub(crate) fn pin(
         &rec.id,
         Use::Release,
     )?;
+    if eval.digest != digest {
+        return Err("renderer digest mismatch".into());
+    }
     let base = store(state);
     private_dir(&base)?;
     let cas = base.join("objects");
@@ -426,11 +628,195 @@ pub(crate) fn pin(
     }
 }
 
+/// Immutable facts recorded when a renderer generation is admitted, enabling
+/// live re-evaluation against updated authority snapshots while the worker runs.
+#[derive(Clone, Debug)]
+pub struct GenerationReceipt {
+    pub revision: Option<String>,
+    pub namespace: String,
+    pub digest: [u8; 32],
+    pub mode: RendererMode,
+    pub vendor: Option<String>,
+    pub source: String,
+    pub publisher: String,
+    pub title: String,
+    pub purpose: Use,
+    pub dep: RendererDependency,
+    pub active_workers: ActiveWorkerPolicy,
+    pub key_epoch: u64,
+}
+
+/// Re-evaluate current vendor authority for an already-admitted running worker.
+pub fn evaluate_active_worker(state: &Path, receipt: &GenerationReceipt) -> ActiveWorkerDecision {
+    if receipt.mode == RendererMode::TitlePrivate {
+        return ActiveWorkerDecision::Continue;
+    }
+    let policy = match load_authority(state, &receipt.namespace) {
+        Ok(p) => p,
+        Err(reason) => return ActiveWorkerDecision::Terminate { reason },
+    };
+    let now = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_secs(),
+        Err(e) => {
+            return ActiveWorkerDecision::Terminate {
+                reason: e.to_string(),
+            }
+        }
+    };
+    let verdict = if receipt.vendor.as_deref() != Some(policy.vendor.as_str()) {
+        Err("renderer authority vendor identity changed".into())
+    } else {
+        verify_against_policy(
+            &policy,
+            &receipt.dep,
+            &receipt.digest,
+            &receipt.source,
+            &receipt.publisher,
+            &receipt.title,
+            receipt.purpose,
+            now,
+        )
+    };
+    match verdict {
+        Ok(()) => ActiveWorkerDecision::Continue,
+        Err(reason) => match policy.active_workers {
+            ActiveWorkerPolicy::FinishCurrent => ActiveWorkerDecision::FinishCurrent { reason },
+            ActiveWorkerPolicy::TerminateRunning => ActiveWorkerDecision::Terminate { reason },
+        },
+    }
+}
+
+/// Lifetime domain of an independent artifact lease.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeaseKind {
+    /// A running renderer worker generation.
+    Generation,
+    /// A pending GPU job or compositor output import that may outlive the worker
+    /// and outlive installed/rollback revisions across successive upgrades.
+    Output,
+}
+
+impl LeaseKind {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Generation => "gen",
+            Self::Output => "out",
+        }
+    }
+}
+
+/// Independent, durable reference to a verified immutable renderer object in
+/// `renderer-store/objects/`. Holds both a hard link in `renderer-store/leases/`
+/// (preventing GC from unlinking the object until retired) and a verified
+/// read-only descriptor.
+pub struct ArtifactLease {
+    pub file: File,
+    pub digest: [u8; 32],
+    pub namespace: String,
+    pub kind: LeaseKind,
+    root: PathBuf,
+    state: PathBuf,
+    link_path: Option<PathBuf>,
+}
+
+impl ArtifactLease {
+    /// Derive an independent output/device lease from an active generation (or
+    /// existing lease) so compositor imports and pending GPU jobs track their
+    /// lifetimes separately from the worker generation and installed revisions.
+    pub fn derive_output_lease(&self) -> Result<ArtifactLease> {
+        create_lease(
+            &self.root,
+            &self.state,
+            &self.digest,
+            &self.namespace,
+            LeaseKind::Output,
+        )
+    }
+
+    /// Explicitly retire this lease, removing its store link so GC may collect
+    /// the underlying object once no other installed, rollback, generation, or
+    /// output references remain.
+    pub fn retire(mut self) -> Result<()> {
+        self.remove_link()
+    }
+
+    fn remove_link(&mut self) -> Result<()> {
+        let Some(path) = self.link_path.take() else {
+            return Ok(());
+        };
+        let _lock = portcullis_mounts::revision_lock(&self.root, true).map_err(msg)?;
+        match fs::remove_file(&path) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(msg(e)),
+        }
+        if let Some(dir) = path.parent() {
+            sync(dir)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ArtifactLease {
+    fn drop(&mut self) {
+        let _ = self.remove_link();
+    }
+}
+
+fn create_lease(
+    root: &Path,
+    state: &Path,
+    digest: &[u8; 32],
+    namespace: &str,
+    kind: LeaseKind,
+) -> Result<ArtifactLease> {
+    let _lock = portcullis_mounts::revision_lock(root, true).map_err(msg)?;
+    let base = store(state);
+    private_dir(&base)?;
+    let cas = base.join("objects");
+    let leases = base.join("leases");
+    private_dir(&cas)?;
+    private_dir(&leases)?;
+    let count = fs::read_dir(&leases).map_err(msg)?.count();
+    if count >= MAX_ACTIVE_LEASES {
+        return Err("too many active renderer artifact leases".into());
+    }
+    let object = cas.join(content::hex(digest));
+    let file = verified_reader(&object, digest)?;
+    let link_path = leases.join(format!("{}-{}", kind.prefix(), random_hex16()?));
+    fs::hard_link(&object, &link_path).map_err(msg)?;
+    sync(&leases)?;
+    Ok(ArtifactLease {
+        file,
+        digest: *digest,
+        namespace: namespace.to_string(),
+        kind,
+        root: root.to_path_buf(),
+        state: state.to_path_buf(),
+        link_path: Some(link_path),
+    })
+}
+
 /// Capability handed to one renderer generation by its supervisor.
 pub struct Pinned {
     pub file: File,
     pub digest: [u8; 32],
     pub namespace: String,
+    pub receipt: GenerationReceipt,
+}
+
+impl Pinned {
+    /// Acquire a durable running-generation lease retaining the verified
+    /// immutable object across subsequent title upgrades and rollbacks.
+    pub fn acquire_generation_lease(&self, root: &Path, state: &Path) -> Result<ArtifactLease> {
+        create_lease(root, state, &self.digest, &self.namespace, LeaseKind::Generation)
+    }
+
+    /// Acquire a durable device/output lease whose lifetime is tracked
+    /// independently from the worker generation and installed revisions.
+    pub fn acquire_output_lease(&self, root: &Path, state: &Path) -> Result<ArtifactLease> {
+        create_lease(root, state, &self.digest, &self.namespace, LeaseKind::Output)
+    }
 }
 
 /// Resolve the kernel's read-only lower mount for an already attested jail.
@@ -511,21 +897,34 @@ fn open_locked(
         return Err("release identity mismatch".into());
     }
     let (dep, digest) = declaration(&tree, &rec)?.ok_or("title has no renderer dependency")?;
-    authority(
-        state,
-        &dep,
-        &release_source(&tree, state, &rec, trust)?,
-        &rec.publisher,
-        app_id,
-        Use::Release,
-    )?;
+    let source = release_source(&tree, state, &rec, trust)?;
+    let eval = authority(state, &dep, &source, &rec.publisher, app_id, Use::Release)?;
+    if eval.digest != digest {
+        return Err("renderer digest mismatch".into());
+    }
+    let namespace = dep.namespace.clone();
+    let mode = dep.mode;
     Ok(Pinned {
         file: verified_reader(
             &store(state).join("revisions").join(expected_revision),
             &digest,
         )?,
         digest,
-        namespace: dep.namespace,
+        namespace: namespace.clone(),
+        receipt: GenerationReceipt {
+            revision: Some(expected_revision.to_string()),
+            namespace,
+            digest,
+            mode,
+            vendor: eval.vendor,
+            source,
+            publisher: rec.publisher,
+            title: app_id.to_string(),
+            purpose: Use::Release,
+            dep,
+            active_workers: eval.active_workers,
+            key_epoch: eval.key_epoch,
+        },
     })
 }
 
@@ -576,29 +975,49 @@ pub fn pin_project(
     let publisher = trust
         .verify_publisher(&tree, text, portcullis_trust::Demand::Required)?
         .ok_or("unsigned dev launch")?;
+    let publisher_hex = content::hex(&publisher);
     let dep = artifact(&m).ok_or("project has no renderer declaration")?;
     let source = format!("project:{}", content::hex(&project));
-    let digest = authority(
-        state,
-        dep,
-        &source,
-        &content::hex(&publisher),
-        app_id,
-        purpose,
-    )?;
-    let path = match dep.mode {
-        RendererMode::TitlePrivate => tree.join("renderer.f3x"),
-        _ => root.join("apps").join(&dep.namespace).join("renderer.f3x"),
+    let eval = authority(state, dep, &source, &publisher_hex, app_id, purpose)?;
+    let digest = eval.digest;
+    let file = match dep.mode {
+        RendererMode::TitlePrivate => verified_reader(&tree.join("renderer.f3x"), &digest)?,
+        _ => {
+            let pkg_path = root.join("apps").join(&dep.namespace).join("renderer.f3x");
+            match verified_reader(&pkg_path, &digest) {
+                Ok(f) => f,
+                Err(_) => {
+                    let cached = store(state).join("objects").join(content::hex(&digest));
+                    verified_reader(&cached, &digest)?
+                }
+            }
+        }
     };
     Ok(Pinned {
-        file: verified_reader(&path, &digest)?,
+        file,
         digest,
         namespace: dep.namespace.clone(),
+        receipt: GenerationReceipt {
+            revision: None,
+            namespace: dep.namespace.clone(),
+            digest,
+            mode: dep.mode,
+            vendor: eval.vendor,
+            source,
+            publisher: publisher_hex,
+            title: app_id.to_string(),
+            purpose,
+            dep: dep.clone(),
+            active_workers: eval.active_workers,
+            key_epoch: eval.key_epoch,
+        },
     })
 }
 
 /// Collect unreferenced revision links while the caller holds the switch lock.
-/// Open worker, device or presentation descriptors retain the unlinked inode.
+/// Objects still linked by an installed revision, rollback revision, mounted/
+/// retired jail revision, active generation lease, or held GPU/output lease
+/// have `nlink() > 1` and are retained until the last applicable reference retires.
 pub(crate) fn collect(state: &Path, keep: &BTreeSet<String>) -> Result<()> {
     let base = store(state);
     if !base.try_exists().map_err(msg)? {
