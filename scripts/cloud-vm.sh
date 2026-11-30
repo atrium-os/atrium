@@ -24,6 +24,10 @@
 # port's VM (docs/spec/x86_64-port.md): q35 + OVMF, still TCG here; on a host
 # with /dev/kvm (the R9700 box) it uses KVM automatically.
 #
+# VMM=qemu (default) or VMM=vaahana (opt-in for ARCH=amd64): runs `vaahana
+# x86-sys --accel ${VAAHANA_ACCEL:-auto}` (no-KVM `x86-soft` JIT when /dev/kvm
+# is absent) using $VAAHANA_BIN and $VAAHANA_UEFI against a raw disk image.
+#
 # QEMU_EXTRA=<args> is appended to QEMU's command line (e.g. the sound card
 # scripts/lyra-vm-check.sh asks for).
 #
@@ -36,6 +40,11 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ARCH="${ARCH:-aarch64}"
+VMM="${VMM:-qemu}"
+case "$VMM" in
+    qemu|vaahana) ;;
+    *) echo "VMM must be qemu or vaahana" >&2; exit 2 ;;
+esac
 case "$ARCH" in
     aarch64|arm64) ARCH=aarch64; VMDIR="${VMDIR:-$HOME/atrium-vm}"
                    QEMU=qemu-system-aarch64; RUST_TRIPLE=aarch64-unknown-freebsd
@@ -44,6 +53,9 @@ case "$ARCH" in
                    QEMU=qemu-system-x86_64;  RUST_TRIPLE=x86_64-unknown-freebsd ;;
     *) echo "ARCH must be aarch64 or amd64" >&2; exit 2 ;;
 esac
+VAAHANA_BIN="${VAAHANA_BIN:-$(command -v vaahana 2>/dev/null || echo "$HOME/girivs82/vaahana/target/release/vaahana")}"
+VAAHANA_UEFI="${VAAHANA_UEFI:-$HOME/girivs82/vaahana/guest/uefi/vaahana-uefi-x86.fd}"
+VAAHANA_ACCEL="${VAAHANA_ACCEL:-auto}"
 KEY="$HOME/.ssh/fresco_bsd_ed25519"
 SNAPS="https://download.freebsd.org/snapshots/VM-IMAGES/16.0-CURRENT/$ARCH"
 SMP="${SMP:-$(nproc)}"
@@ -93,6 +105,40 @@ EOF
 }
 
 boot() {
+    if [ "$VMM" = vaahana ]; then
+        [ "$ARCH" = amd64 ] || die "VMM=vaahana requires ARCH=amd64"
+        [ "${GPUSIM:-0}" = 0 ] || die "VMM=vaahana does not support GPUSIM=1 yet"
+        [ -x "$VAAHANA_BIN" ] || die "VAAHANA_BIN not found or not executable: $VAAHANA_BIN"
+        [ -f "$VAAHANA_UEFI" ] || die "VAAHANA_UEFI firmware not found: $VAAHANA_UEFI"
+        if [ -f "$VMDIR/vaahana.pid" ] && kill -0 "$(cat "$VMDIR/vaahana.pid")" 2>/dev/null; then
+            echo "  already running"
+            return
+        fi
+        RAW_DISK="$VMDIR/vm.raw"
+        if [ ! -f "$RAW_DISK" ]; then
+            [ -f "$VMDIR/vm.qcow2" ] || die "missing $RAW_DISK and $VMDIR/vm.qcow2"
+            qemu-img convert -f qcow2 -O raw "$VMDIR/vm.qcow2" "$RAW_DISK" || die "qemu-img convert to raw"
+        fi
+        VAAHANA_DISKS="--disk $RAW_DISK"
+        if [ -f "$VMDIR/devroot.img" ] && [ "${TESSERA_ROOT:-0}" = 1 ]; then
+            VAAHANA_DISKS="--disk $VMDIR/devroot.img --disk $RAW_DISK"
+        elif [ -f "$VMDIR/devroot.img" ]; then
+            VAAHANA_DISKS="--disk $RAW_DISK --disk $VMDIR/devroot.img"
+        fi
+        # shellcheck disable=SC2086
+        "$VAAHANA_BIN" x86-sys --accel "$VAAHANA_ACCEL" \
+            --smp "$SMP" --mem "$MEM" --pci \
+            --firmware "$VAAHANA_UEFI" \
+            $VAAHANA_DISKS \
+            --net --hostfwd "$VM_SSH_PORT:22" \
+            ${VAAHANA_EXTRA:-} \
+            < /dev/null > "$VMDIR/vaahana.log" 2>&1 &
+        qemu_pid=$!
+        printf '%s\n' "$qemu_pid" > "$VMDIR/vaahana.pid"
+        sleep 2
+        kill -0 "$qemu_pid" 2>/dev/null || die "vaahana did not start: $(cat "$VMDIR/vaahana.log")"
+        return
+    fi
     pgrep -f "file=$VMDIR/vm.qcow2" >/dev/null && { echo "  already running"; return; }
     if [ "$ARCH" = amd64 ]; then
         if [ -w /dev/kvm ]; then ACCEL="-accel kvm -cpu host"
@@ -371,10 +417,19 @@ case "${1:-}" in
     up)    mkdir -p "$VMDIR"; boot; wait_ssh ;;
     down)  "$ROOT/scripts/vssh" 'shutdown -p now' >/dev/null 2>&1
            t0=$(date +%s)
-           while pgrep -f "file=$VMDIR/vm.qcow2" >/dev/null; do
-               [ $(( $(date +%s) - t0 )) -gt 180 ] && { python3 -I -c "import socket,sys;s=socket.socket(socket.AF_UNIX);s.connect(sys.argv[1]);s.sendall(b'quit\n')" "$VMDIR/mon.sock"; break; }
-               sleep 3
-           done; echo "  down" ;;
+           if [ "$VMM" = vaahana ] && [ -f "$VMDIR/vaahana.pid" ]; then
+               vpid=$(cat "$VMDIR/vaahana.pid")
+               while kill -0 "$vpid" 2>/dev/null; do
+                   [ $(( $(date +%s) - t0 )) -gt 180 ] && { kill "$vpid" 2>/dev/null || :; break; }
+                   sleep 2
+               done
+               rm -f "$VMDIR/vaahana.pid"
+           else
+               while pgrep -f "file=$VMDIR/vm.qcow2" >/dev/null; do
+                   [ $(( $(date +%s) - t0 )) -gt 180 ] && { python3 -I -c "import socket,sys;s=socket.socket(socket.AF_UNIX);s.connect(sys.argv[1]);s.sendall(b'quit\n')" "$VMDIR/mon.sock"; break; }
+                   sleep 3
+               done
+           fi; echo "  down" ;;
     e2e)   e2e ;;
     test)  shift; disposable_test "$@" ;;
     lyra)  cross_env; shift; sh "$ROOT/scripts/lyra-vm-check.sh" "$@" ;;
