@@ -14,6 +14,268 @@ pub const HELLO: u16 = 1;
 pub const QUIT: u16 = 2;
 pub const NEGOTIATE: u16 = 3;
 pub const COLOUR: u32 = 0x6001;
+pub const MAX_AUTHORIZED_OPS: usize = 64;
+pub const NEGOTIATE_REQUEST_LEN: usize = 40;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+pub enum OperationScope {
+    /// Available to any title under ordinary graphics grants.
+    Public,
+    /// Bundled inside one signed title tree; restricted to that title.
+    TitlePrivate,
+    /// Redistributable vendor artifact; requires an explicit per-title grant.
+    VendorShared,
+}
+
+/// One authorized operation entry in a worker connection's generation-local table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthorizedOperation {
+    pub digest: [u8; 32],
+    pub name: String,
+    pub operation: u32,
+    pub schema: u32,
+    pub scope: OperationScope,
+}
+
+impl AuthorizedOperation {
+    pub fn new(
+        digest: [u8; 32],
+        name: impl Into<String>,
+        operation: u32,
+        schema: u32,
+        scope: OperationScope,
+    ) -> Result<Self, OpTableError> {
+        let name = name.into();
+        if operation == 0
+            || schema == 0
+            || name.is_empty()
+            || name.len() > 128
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+        {
+            return Err(OpTableError::InvalidDescriptor);
+        }
+        Ok(Self {
+            digest,
+            name,
+            operation,
+            schema,
+            scope,
+        })
+    }
+
+    pub fn negotiate_request(&self) -> [u8; NEGOTIATE_REQUEST_LEN] {
+        let mut req = [0u8; NEGOTIATE_REQUEST_LEN];
+        req[..32].copy_from_slice(&self.digest);
+        req[32..36].copy_from_slice(&self.operation.to_le_bytes());
+        req[36..40].copy_from_slice(&self.schema.to_le_bytes());
+        req
+    }
+}
+
+/// Connection- and generation-bound handle returned by `OperationTable::negotiate`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NegotiatedBinding {
+    pub key: [u8; 32],
+    pub owner_token: [u8; 16],
+    pub generation: u64,
+    pub digest: [u8; 32],
+    pub operation: u32,
+    pub schema: u32,
+    pub scope: OperationScope,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpTableError {
+    InvalidGeneration,
+    InvalidDescriptor,
+    Capacity,
+    AmbiguousOperation {
+        operation: u32,
+        existing_digest: [u8; 32],
+        conflicting_digest: [u8; 32],
+        existing_schema: u32,
+        conflicting_schema: u32,
+    },
+    DuplicateArtifact {
+        digest: [u8; 32],
+    },
+    InvalidRequest,
+    Unauthorized,
+    WrongConnection,
+    StaleGeneration,
+    NotNegotiated,
+}
+
+impl std::fmt::Display for OpTableError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidGeneration => f.write_str("worker generation must be non-zero"),
+            Self::InvalidDescriptor => f.write_str("invalid physical operation descriptor"),
+            Self::Capacity => f.write_str("authorized operation table capacity exceeded"),
+            Self::AmbiguousOperation {
+                operation,
+                existing_schema,
+                conflicting_schema,
+                ..
+            } => write!(
+                f,
+                "ambiguous physical operation {operation:#x}: schema {existing_schema} conflicts with {conflicting_schema}"
+            ),
+            Self::DuplicateArtifact { .. } => f.write_str("duplicate physical artifact digest"),
+            Self::InvalidRequest => f.write_str("invalid negotiation request"),
+            Self::Unauthorized => f.write_str("operation or artifact is not authorized"),
+            Self::WrongConnection => f.write_str("submission connection token mismatch"),
+            Self::StaleGeneration => f.write_str("submission generation is stale"),
+            Self::NotNegotiated => f.write_str("operation has not been negotiated"),
+        }
+    }
+}
+
+impl std::error::Error for OpTableError {}
+
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Per-connection, per-generation operation table derived exclusively from a
+/// worker's authorized artifact set. Rejects colliding operation numbers and
+/// schemas instead of permitting a global last-loaded winner.
+pub struct OperationTable {
+    owner_token: [u8; 16],
+    generation: u64,
+    descriptors: Vec<AuthorizedOperation>,
+    by_operation: BTreeMap<u32, usize>,
+    negotiated: BTreeMap<u32, NegotiatedBinding>,
+}
+
+impl OperationTable {
+    pub fn new(owner_token: [u8; 16], generation: u64) -> Result<Self, OpTableError> {
+        if generation == 0 {
+            return Err(OpTableError::InvalidGeneration);
+        }
+        Ok(Self {
+            owner_token,
+            generation,
+            descriptors: Vec::new(),
+            by_operation: BTreeMap::new(),
+            negotiated: BTreeMap::new(),
+        })
+    }
+
+    pub fn owner_token(&self) -> [u8; 16] {
+        self.owner_token
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn register(&mut self, op: AuthorizedOperation) -> Result<(), OpTableError> {
+        if self.descriptors.len() >= MAX_AUTHORIZED_OPS {
+            return Err(OpTableError::Capacity);
+        }
+        if op.operation == 0 || op.schema == 0 || op.name.is_empty() {
+            return Err(OpTableError::InvalidDescriptor);
+        }
+        if let Some(&idx) = self.by_operation.get(&op.operation) {
+            let existing = &self.descriptors[idx];
+            return Err(OpTableError::AmbiguousOperation {
+                operation: op.operation,
+                existing_digest: existing.digest,
+                conflicting_digest: op.digest,
+                existing_schema: existing.schema,
+                conflicting_schema: op.schema,
+            });
+        }
+        if self.descriptors.iter().any(|d| d.digest == op.digest) {
+            return Err(OpTableError::DuplicateArtifact { digest: op.digest });
+        }
+        let idx = self.descriptors.len();
+        let code = op.operation;
+        self.descriptors.push(op);
+        self.by_operation.insert(code, idx);
+        Ok(())
+    }
+
+    pub fn discover(&self) -> &[AuthorizedOperation] {
+        &self.descriptors
+    }
+
+    pub fn negotiate(&mut self, request: &[u8]) -> Result<NegotiatedBinding, OpTableError> {
+        if request.len() != NEGOTIATE_REQUEST_LEN {
+            return Err(OpTableError::InvalidRequest);
+        }
+        let digest: [u8; 32] = request
+            .get(..32)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(OpTableError::InvalidRequest)?;
+        let operation = u32::from_le_bytes(
+            request
+                .get(32..36)
+                .and_then(|s| s.try_into().ok())
+                .ok_or(OpTableError::InvalidRequest)?,
+        );
+        let schema = u32::from_le_bytes(
+            request
+                .get(36..40)
+                .and_then(|s| s.try_into().ok())
+                .ok_or(OpTableError::InvalidRequest)?,
+        );
+        let Some(&idx) = self.by_operation.get(&operation) else {
+            return Err(OpTableError::Unauthorized);
+        };
+        let entry = &self.descriptors[idx];
+        if entry.digest != digest || entry.schema != schema {
+            return Err(OpTableError::Unauthorized);
+        }
+        let mut material = Vec::with_capacity(25 + 16 + 8 + NEGOTIATE_REQUEST_LEN);
+        material.extend_from_slice(b"Fresco physical binding 1");
+        material.extend_from_slice(&self.owner_token);
+        material.extend_from_slice(&self.generation.to_le_bytes());
+        material.extend_from_slice(request);
+        let binding = NegotiatedBinding {
+            key: aqueduct::cas::hash(&material),
+            owner_token: self.owner_token,
+            generation: self.generation,
+            digest: entry.digest,
+            operation: entry.operation,
+            schema: entry.schema,
+            scope: entry.scope,
+        };
+        self.negotiated.insert(operation, binding.clone());
+        Ok(binding)
+    }
+
+    pub fn validate_binding(
+        &self,
+        owner_token: &[u8; 16],
+        generation: u64,
+        operation: u32,
+        key: &[u8; 32],
+    ) -> Result<&NegotiatedBinding, OpTableError> {
+        if owner_token != &self.owner_token {
+            return Err(OpTableError::WrongConnection);
+        }
+        if generation != self.generation {
+            return Err(OpTableError::StaleGeneration);
+        }
+        let binding = self
+            .negotiated
+            .get(&operation)
+            .ok_or(OpTableError::NotNegotiated)?;
+        if !ct_eq_32(&binding.key, key) {
+            return Err(OpTableError::Unauthorized);
+        }
+        Ok(binding)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ColourParams {
     pub binding: [u8; 32],
@@ -252,7 +514,7 @@ impl Node {
             COLOUR => {
                 let key = binding.ok_or("unsupported")?;
                 let c: ColourParams = decode_exact(&p.params)?;
-                if &c.binding != key {
+                if !ct_eq_32(&c.binding, key) {
                     return Err("unavailable");
                 }
                 if !(0.0..=4.0).contains(&c.gain) {
@@ -330,7 +592,9 @@ pub struct Session {
     edits: BTreeMap<u32, Option<Node>>,
     failed: Option<&'static str>,
     pub version: u64,
+    identity: Option<([u8; 16], u64)>,
     binding: Option<[u8; 32]>,
+    bound_colour: Option<NegotiatedBinding>,
 }
 
 impl Session {
@@ -344,8 +608,24 @@ impl Session {
             edits: BTreeMap::new(),
             failed: None,
             version: 0,
+            identity: None,
             binding: None,
+            bound_colour: None,
         })
+    }
+
+    /// Create a session bound to one connection token and generation.
+    pub fn new_for_connection(
+        grant: usize,
+        owner_token: [u8; 16],
+        generation: u64,
+    ) -> Result<Self, &'static str> {
+        if generation == 0 {
+            return Err("invalid generation");
+        }
+        let mut session = Self::new(grant)?;
+        session.identity = Some((owner_token, generation));
+        Ok(session)
     }
 
     pub fn used(&self) -> usize {
@@ -410,6 +690,53 @@ impl Session {
     /// Install one operation binding after trusted worker-side negotiation.
     pub fn bind_colour(&mut self, key: [u8; 32]) {
         self.binding = Some(key);
+        self.bound_colour = None;
+    }
+
+    /// Install a connection- and generation-verified operation binding.
+    /// Rejects foreign-connection or stale-generation bindings without
+    /// mutating committed scene state or existing bindings.
+    pub fn bind_operation(&mut self, binding: NegotiatedBinding) -> Result<(), &'static str> {
+        if let Some((token, generation)) = self.identity {
+            if binding.owner_token != token || binding.generation != generation {
+                return Err("unavailable");
+            }
+        }
+        if binding.operation != COLOUR {
+            return Err("unsupported");
+        }
+        self.binding = Some(binding.key);
+        self.bound_colour = Some(binding);
+        Ok(())
+    }
+
+    pub fn active_binding(&self) -> Option<&NegotiatedBinding> {
+        self.bound_colour.as_ref()
+    }
+
+    /// Validate connection identity and generation before committing.
+    /// Rejections roll back staged edits without altering committed state.
+    pub fn commit_for(
+        &mut self,
+        owner_token: &[u8; 16],
+        generation: u64,
+        expected: u64,
+        effect: impl FnOnce(&Snapshot, f32, u64) -> Result<Vec<[f32; 4]>, &'static str>,
+        publish: impl FnOnce(u64, &Snapshot, &[u8], &[[f32; 4]]) -> std::io::Result<()>,
+    ) -> Result<u64, &'static str> {
+        if let Some((expected_token, expected_generation)) = self.identity {
+            if owner_token != &expected_token || generation != expected_generation {
+                self.rollback();
+                return Err("unavailable");
+            }
+        }
+        if let Some(bound) = &self.bound_colour {
+            if &bound.owner_token != owner_token || bound.generation != generation {
+                self.rollback();
+                return Err("unavailable");
+            }
+        }
+        self.commit_with(expected, effect, publish)
     }
 
     /// Render and publish the candidate first. A failure leaves the old
@@ -634,5 +961,286 @@ mod tests {
         wire.pop();
         assert!(decode_set(&wire).is_err());
         assert!(decode_set(&[0xff; 10]).is_err());
+    }
+
+    fn seed_scene(session: &mut Session, radiance: [f32; 3]) {
+        set(
+            session,
+            1,
+            ATRIUM_CORE_MESH,
+            MeshParams {
+                positions: vec![[2., 1., 0.], [2., 0., 0.], [3., 1., 0.]],
+                triangles: vec![[0, 1, 2]],
+            },
+        )
+        .unwrap();
+        set(
+            session,
+            2,
+            SURFACE,
+            PhysicalSurfaceParams {
+                mesh: 1,
+                reflectance: [1.; 3],
+            },
+        )
+        .unwrap();
+        set(
+            session,
+            3,
+            ENVIRONMENT,
+            PhysicalEnvironmentParams { radiance },
+        )
+        .unwrap();
+        set(
+            session,
+            4,
+            CAMERA,
+            PhysicalCameraParams {
+                origin: [0., 0., 1.],
+                lower_left: [0., 0., 0.],
+                horizontal: [1., 0., 0.],
+                vertical: [0., 1., 0.],
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn title_boundary_rejects_collisions_unauthorized_ops_and_stale_bindings_without_scene_changes()
+    {
+        let public_op = AuthorizedOperation::new(
+            [0x11; 32],
+            "org.atrium.fresco.colour",
+            COLOUR,
+            1,
+            OperationScope::Public,
+        )
+        .unwrap();
+        let restricted_op = AuthorizedOperation::new(
+            [0x22; 32],
+            "com.vendor.preserve",
+            COLOUR,
+            1,
+            OperationScope::VendorShared,
+        )
+        .unwrap();
+
+        // (a) Public and restricted bundles claiming the same op number (0x6001)
+        // must be rejected as ambiguous on one worker (no last-loaded winner).
+        let owner_a = [0xa0; 16];
+        let mut table_a1 = OperationTable::new(owner_a, 1).unwrap();
+        table_a1.register(public_op.clone()).unwrap();
+        assert_eq!(
+            table_a1.register(restricted_op.clone()),
+            Err(OpTableError::AmbiguousOperation {
+                operation: COLOUR,
+                existing_digest: [0x11; 32],
+                conflicting_digest: [0x22; 32],
+                existing_schema: 1,
+                conflicting_schema: 1,
+            })
+        );
+        assert_eq!(table_a1.discover(), &[public_op.clone()]);
+
+        // A separate restricted title has its own disjoint table and binding.
+        let owner_b = [0xb0; 16];
+        let mut table_b1 = OperationTable::new(owner_b, 1).unwrap();
+        table_b1.register(restricted_op.clone()).unwrap();
+        let restricted_binding = table_b1
+            .negotiate(&restricted_op.negotiate_request())
+            .unwrap();
+        assert_eq!(restricted_binding.scope, OperationScope::VendorShared);
+
+        // (b) Title A with only the public grant cannot negotiate the restricted
+        // artifact, and submitting a restricted binding fails without mutating scene state.
+        assert_eq!(
+            table_a1.negotiate(&restricted_op.negotiate_request()),
+            Err(OpTableError::Unauthorized)
+        );
+        let public_binding_g1 = table_a1.negotiate(&public_op.negotiate_request()).unwrap();
+        assert_eq!(public_binding_g1.scope, OperationScope::Public);
+        assert_ne!(public_binding_g1.key, restricted_binding.key);
+
+        let mut session_a1 = Session::new_for_connection(4096, owner_a, 1).unwrap();
+        session_a1.bind_operation(public_binding_g1.clone()).unwrap();
+        seed_scene(&mut session_a1, [0.75, 0.5, 0.25]);
+        set(
+            &mut session_a1,
+            5,
+            COLOUR,
+            ColourParams {
+                binding: public_binding_g1.key,
+                gain: 0.5,
+            },
+        )
+        .unwrap();
+        let swizzle_pixel = |s: &Snapshot, gain: f32| -> [f32; 4] {
+            let [r, g, b] = s.environment.radiance.map(|c| c * gain);
+            [b, g, r, 1.0]
+        };
+        assert_eq!(
+            session_a1.commit_for(
+                &owner_a,
+                1,
+                0,
+                |s, gain, _| Ok(vec![swizzle_pixel(s, gain); WIDTH * HEIGHT]),
+                |v, _, _, px| {
+                    assert_eq!(v, 1);
+                    assert_eq!(px[0], [0.125, 0.25, 0.375, 1.0]);
+                    Ok(())
+                },
+            ),
+            Ok(1)
+        );
+        let used_after_v1 = session_a1.used();
+
+        // Attempting to bind the foreign restricted handle or submit a scene edit
+        // using it fails without changing version, active nodes, or active binding.
+        assert_eq!(
+            session_a1.bind_operation(restricted_binding.clone()),
+            Err("unavailable")
+        );
+        assert_eq!(session_a1.active_binding(), Some(&public_binding_g1));
+        set(
+            &mut session_a1,
+            3,
+            ENVIRONMENT,
+            PhysicalEnvironmentParams { radiance: [0.1; 3] },
+        )
+        .unwrap();
+        assert_eq!(
+            set(
+                &mut session_a1,
+                5,
+                COLOUR,
+                ColourParams {
+                    binding: restricted_binding.key,
+                    gain: 1.0,
+                },
+            ),
+            Err("unavailable")
+        );
+        assert_eq!(
+            session_a1.commit_for(
+                &owner_a,
+                1,
+                1,
+                |_, _, _| panic!("unauthorized op must not render"),
+                |_, _, _, _| panic!("unauthorized op must not publish"),
+            ),
+            Err("unavailable")
+        );
+        assert_eq!(session_a1.version, 1);
+        assert_eq!(session_a1.used(), used_after_v1);
+        // Confirm committed scene still holds original radiance [0.75, 0.5, 0.25].
+        assert_eq!(
+            session_a1.commit_for(
+                &owner_a,
+                1,
+                1,
+                |s, gain, _| Ok(vec![swizzle_pixel(s, gain); WIDTH * HEIGHT]),
+                |_, s, _, px| {
+                    assert_eq!(s.environment.radiance, [0.75, 0.5, 0.25]);
+                    assert_eq!(px[0], [0.125, 0.25, 0.375, 1.0]);
+                    Ok(())
+                },
+            ),
+            Ok(2)
+        );
+
+        // (c) Worker restarts on generation 2 (same owner_token): old generation-1
+        // binding and old generation-1 commit are rejected without scene changes.
+        let mut table_a2 = OperationTable::new(owner_a, 2).unwrap();
+        table_a2.register(public_op.clone()).unwrap();
+        let public_binding_g2 = table_a2.negotiate(&public_op.negotiate_request()).unwrap();
+        assert_ne!(public_binding_g2.key, public_binding_g1.key);
+        assert_eq!(
+            table_a2.validate_binding(&owner_a, 1, COLOUR, &public_binding_g1.key),
+            Err(OpTableError::StaleGeneration)
+        );
+
+        let mut session_a2 = Session::new_for_connection(4096, owner_a, 2).unwrap();
+        // Stale generation-1 NegotiatedBinding refused by bind_operation.
+        assert_eq!(
+            session_a2.bind_operation(public_binding_g1.clone()),
+            Err("unavailable")
+        );
+        session_a2.bind_operation(public_binding_g2.clone()).unwrap();
+        seed_scene(&mut session_a2, [0.75, 0.5, 0.25]);
+        // Stale generation-1 key inside ColourParams refused on set + commit.
+        assert_eq!(
+            set(
+                &mut session_a2,
+                5,
+                COLOUR,
+                ColourParams {
+                    binding: public_binding_g1.key,
+                    gain: 0.5,
+                },
+            ),
+            Err("unavailable")
+        );
+        assert_eq!(
+            session_a2.commit_for(
+                &owner_a,
+                2,
+                0,
+                |_, _, _| panic!("stale binding must not render"),
+                |_, _, _, _| panic!("stale binding must not publish"),
+            ),
+            Err("unavailable")
+        );
+        assert_eq!(session_a2.version, 0);
+        assert_eq!(session_a2.used(), 0);
+
+        // Fresh generation-2 binding succeeds; stale generation-1 commit handle fails.
+        seed_scene(&mut session_a2, [0.75, 0.5, 0.25]);
+        set(
+            &mut session_a2,
+            5,
+            COLOUR,
+            ColourParams {
+                binding: public_binding_g2.key,
+                gain: 0.5,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            session_a2.commit_for(
+                &owner_a,
+                1,
+                0,
+                |_, _, _| panic!("stale generation handle must not render"),
+                |_, _, _, _| panic!("stale generation handle must not publish"),
+            ),
+            Err("unavailable")
+        );
+        assert_eq!(session_a2.version, 0);
+
+        seed_scene(&mut session_a2, [0.75, 0.5, 0.25]);
+        set(
+            &mut session_a2,
+            5,
+            COLOUR,
+            ColourParams {
+                binding: public_binding_g2.key,
+                gain: 0.5,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            session_a2.commit_for(
+                &owner_a,
+                2,
+                0,
+                |s, gain, _| Ok(vec![swizzle_pixel(s, gain); WIDTH * HEIGHT]),
+                |v, _, _, px| {
+                    assert_eq!(v, 1);
+                    assert_eq!(px[0], [0.125, 0.25, 0.375, 1.0]);
+                    Ok(())
+                },
+            ),
+            Ok(1)
+        );
     }
 }

@@ -189,13 +189,17 @@ fn send_reply(
 /// already committed version, even if some success bytes reached the peer.
 fn commit_and_ack(
     scene: &mut Session,
+    owner_token: &[u8; 16],
+    generation: u64,
     expected: u64,
     evidence: &mut Evidence,
     replies: &mut impl Write,
     extensions: &mut Extensions,
 ) -> io::Result<Result<(), &'static str>> {
     let mut display_rgba = None;
-    let result = scene.commit_with(
+    let result = scene.commit_for(
+        owner_token,
+        generation,
         expected,
         |s, gain, v| extensions.render(s, gain, v),
         |v, s, graph, px| {
@@ -267,7 +271,8 @@ fn serve(
     };
     let mut app = Capture::new(app, evidence.requests.try_clone()?);
     let mut replies = Capture::new(replies, evidence.replies.try_clone()?);
-    let mut scene = Session::new(config.limit).map_err(err)?;
+    let mut scene =
+        Session::new_for_connection(config.limit, config.token, config.generation).map_err(err)?;
     let mut negotiated = false;
     let mut buf = [0; MAX_RECORD];
     // Bounded diagnostic captures. At most 64 completed output pairs.
@@ -322,10 +327,14 @@ fn serve(
             Err("unsupported")
         } else {
             match h.op {
-                fresco_3d::NEGOTIATE => config.extensions.negotiate(&config, p).map(|binding| {
-                    scene.bind_colour(binding);
-                    binding.to_vec()
-                }),
+                fresco_3d::NEGOTIATE => config
+                    .extensions
+                    .negotiate(&config.token, config.generation, p)
+                    .and_then(|binding| {
+                        let key = binding.key;
+                        scene.bind_operation(binding)?;
+                        Ok(key.to_vec())
+                    }),
                 control::OP_SCENE_NODE_SET => {
                     match set {
                         Some(s) => {
@@ -365,6 +374,8 @@ fn serve(
                         );
                         match commit_and_ack(
                             &mut scene,
+                            &config.token,
+                            config.generation,
                             expected,
                             &mut evidence,
                             &mut replies,
@@ -430,9 +441,20 @@ fn install_bundle(
             .map_err(|_| err("digest"))?;
     }
     let limit = storage.parse().map_err(|_| err("invalid storage grant"))?;
-    config
-        .extensions
-        .install(file, expected, limit, &config.path, namespace)
+    let scope = match namespace {
+        None | Some("org.atrium.fresco.colour") => fresco_3d::OperationScope::Public,
+        Some(_) => fresco_3d::OperationScope::VendorShared,
+    };
+    config.extensions.install(
+        file,
+        expected,
+        limit,
+        &config.path,
+        namespace,
+        config.token,
+        config.generation,
+        scope,
+    )
 }
 
 fn main() -> io::Result<()> {
@@ -655,6 +677,8 @@ mod tests {
             );
             assert!(commit_and_ack(
                 &mut scene,
+                &[0; 16],
+                1,
                 0,
                 &mut evidence,
                 &mut writer,
@@ -748,5 +772,294 @@ mod tests {
         ));
         assert_eq!(fs::read(dir.0.join("requests.aq")).unwrap(), hello);
         assert!(fs::read(dir.0.join("replies.aq")).unwrap().is_empty());
+    }
+
+    fn wire_rpc(
+        sock: &mut UnixStream,
+        op: u16,
+        payload: &[u8],
+        expect_error: bool,
+    ) -> Vec<u8> {
+        let h = Header::new(
+            CLASS_DISPLAY,
+            op,
+            flag::RESPONSE_EXPECTED,
+            u32::try_from(payload.len()).unwrap(),
+        );
+        envelope::write_message(sock, h, payload).unwrap();
+        sock.flush().unwrap();
+        let mut buf = [0u8; MAX_RECORD];
+        let (rh, rp) = envelope::read_message(sock, &mut buf).unwrap();
+        assert_eq!(rh.opcode_class, CLASS_DISPLAY);
+        assert_eq!(rh.op, op);
+        let expected_flags = if expect_error {
+            flag::IS_RESPONSE | flag::IS_ERROR
+        } else {
+            flag::IS_RESPONSE
+        };
+        assert_eq!(rh.flags, expected_flags);
+        rp.to_vec()
+    }
+
+    fn wire_set<T: serde::Serialize>(sock: &mut UnixStream, node_id: u32, op_id: u32, val: T) {
+        let payload = fresco_protocol::encode(&fresco_protocol::SceneNodeSetPayload {
+            node_id,
+            op_id,
+            params: fresco_protocol::encode(&val).unwrap(),
+        })
+        .unwrap();
+        let h = Header::new(
+            CLASS_DISPLAY,
+            control::OP_SCENE_NODE_SET,
+            0,
+            u32::try_from(payload.len()).unwrap(),
+        );
+        envelope::write_message(sock, h, &payload).unwrap();
+    }
+
+    fn wire_seed_scene(sock: &mut UnixStream, radiance: [f32; 3]) {
+        use fresco_3d::{
+            PhysicalCameraParams, PhysicalEnvironmentParams, PhysicalSurfaceParams, CAMERA,
+            ENVIRONMENT, SURFACE,
+        };
+        use fresco_protocol::mesh::MeshParams;
+        wire_set(
+            sock,
+            1,
+            scene_ops::ATRIUM_CORE_MESH,
+            MeshParams {
+                positions: vec![[2., 0., 0.], [3., 0., 0.], [2., 1., 0.]],
+                triangles: vec![[0, 1, 2]],
+            },
+        );
+        wire_set(
+            sock,
+            2,
+            SURFACE,
+            PhysicalSurfaceParams {
+                mesh: 1,
+                reflectance: [1.; 3],
+            },
+        );
+        wire_set(
+            sock,
+            3,
+            ENVIRONMENT,
+            PhysicalEnvironmentParams { radiance },
+        );
+        wire_set(
+            sock,
+            4,
+            CAMERA,
+            PhysicalCameraParams {
+                origin: [0., 0., 1.],
+                lower_left: [0., 0., 0.],
+                horizontal: [1., 0., 0.],
+                vertical: [0., 1., 0.],
+            },
+        );
+    }
+
+    fn wire_commit(
+        sock: &mut UnixStream,
+        handle: &[u8; 24],
+        expected_version: u64,
+        expect_error: bool,
+    ) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(32);
+        payload.extend_from_slice(handle);
+        payload.extend_from_slice(&expected_version.to_le_bytes());
+        wire_rpc(sock, control::OP_SCENE_FRAME_END, &payload, expect_error)
+    }
+
+    #[test]
+    fn worker_wire_enforces_title_boundary_public_only_and_generation_roll() {
+        use fresco_3d::{
+            AuthorizedOperation, ColourParams, OperationScope, OperationTable, COLOUR, HEIGHT,
+            NEGOTIATE, WIDTH,
+        };
+        use std::time::Duration;
+
+        let public_op = AuthorizedOperation::new(
+            [0x11; 32],
+            "org.atrium.fresco.colour",
+            COLOUR,
+            1,
+            OperationScope::Public,
+        )
+        .unwrap();
+        let restricted_op = AuthorizedOperation::new(
+            [0x22; 32],
+            "com.vendor.preserve",
+            COLOUR,
+            1,
+            OperationScope::VendorShared,
+        )
+        .unwrap();
+
+        let owner_token = [0x42; 16];
+
+        // Start generation-1 worker authorized ONLY for the public swizzle op.
+        let mut table_g1 = OperationTable::new(owner_token, 1).unwrap();
+        table_g1.register(public_op.clone()).unwrap();
+        // Attempting to register the colliding restricted op on the same worker fails.
+        assert!(table_g1.register(restricted_op.clone()).is_err());
+
+        let ext_g1 = Extensions::with_test_table(table_g1, |s, gain, _| {
+            let [r, g, b] = s.environment.radiance.map(|c| c * gain);
+            Ok(vec![[b, g, r, 1.0]; WIDTH * HEIGHT])
+        });
+        assert_eq!(ext_g1.discover(), &[public_op.clone()]);
+
+        let dir1 = TestDir::new();
+        let config1 = Config {
+            extensions: ext_g1,
+            path: dir1.0.clone(),
+            token: owner_token,
+            generation: 1,
+            limit: 65536,
+        };
+        let evidence1 = Evidence::open(dir1.0.clone()).unwrap();
+        let (mut app1, worker1) = UnixStream::pair().unwrap();
+        app1.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let t1 = std::thread::spawn(move || {
+            serve_socket(worker1, Duration::from_secs(5), config1, evidence1).unwrap();
+        });
+
+        let handle_g1: [u8; 24] = wire_rpc(&mut app1, HELLO, &[], false)
+            .try_into()
+            .unwrap();
+        assert_eq!(&handle_g1[..16], &owner_token);
+        assert_eq!(&handle_g1[16..], &1u64.to_le_bytes());
+
+        // Public-only worker refuses restricted digest on NEGOTIATE.
+        assert_eq!(
+            wire_rpc(&mut app1, NEGOTIATE, &restricted_op.negotiate_request(), true),
+            b"unavailable"
+        );
+        // Public digest succeeds.
+        let binding_g1: [u8; 32] =
+            wire_rpc(&mut app1, NEGOTIATE, &public_op.negotiate_request(), false)
+                .try_into()
+                .unwrap();
+
+        // Commit frame 1 using the authorized public binding.
+        wire_seed_scene(&mut app1, [0.75, 0.5, 0.25]);
+        wire_set(
+            &mut app1,
+            5,
+            COLOUR,
+            ColourParams {
+                binding: binding_g1,
+                gain: 0.5,
+            },
+        );
+        let ack1 = wire_commit(&mut app1, &handle_g1, 0, false);
+        assert_eq!(&ack1[..8], &1u64.to_le_bytes());
+        let frame1 = fs::read(dir1.0.join("frame-1.rgba32f-le")).unwrap();
+        // Swizzle output: [b, g, r, 1] = [0.125, 0.25, 0.375, 1.0].
+        assert_eq!(&frame1[0..4], &0.125f32.to_le_bytes());
+        assert_eq!(&frame1[4..8], &0.25f32.to_le_bytes());
+        assert_eq!(&frame1[8..12], &0.375f32.to_le_bytes());
+
+        // Now try a restricted/forged binding + radiance edit -> rejected without scene mutation.
+        wire_set(
+            &mut app1,
+            3,
+            fresco_3d::ENVIRONMENT,
+            fresco_3d::PhysicalEnvironmentParams {
+                radiance: [0.9, 0.1, 0.1],
+            },
+        );
+        wire_set(
+            &mut app1,
+            5,
+            COLOUR,
+            ColourParams {
+                binding: [0xee; 32],
+                gain: 1.0,
+            },
+        );
+        assert_eq!(wire_commit(&mut app1, &handle_g1, 1, true), b"unavailable");
+        assert!(!dir1.0.join("frame-2.rgba32f-le").exists());
+
+        // Subsequent commit with no new edits re-renders original committed scene unchanged!
+        let ack2 = wire_commit(&mut app1, &handle_g1, 1, false);
+        assert_eq!(&ack2[..8], &2u64.to_le_bytes());
+        let frame2 = fs::read(dir1.0.join("frame-2.rgba32f-le")).unwrap();
+        assert_eq!(frame2, frame1);
+
+        assert!(wire_rpc(&mut app1, QUIT, &[], false).is_empty());
+        t1.join().unwrap();
+
+        // Start generation-2 replacement worker (same owner_token, generation rolled to 2).
+        let mut table_g2 = OperationTable::new(owner_token, 2).unwrap();
+        table_g2.register(public_op.clone()).unwrap();
+        let ext_g2 = Extensions::with_test_table(table_g2, |s, gain, _| {
+            let [r, g, b] = s.environment.radiance.map(|c| c * gain);
+            Ok(vec![[b, g, r, 1.0]; WIDTH * HEIGHT])
+        });
+        let dir2 = TestDir::new();
+        let config2 = Config {
+            extensions: ext_g2,
+            path: dir2.0.clone(),
+            token: owner_token,
+            generation: 2,
+            limit: 65536,
+        };
+        let evidence2 = Evidence::open(dir2.0.clone()).unwrap();
+        let (mut app2, worker2) = UnixStream::pair().unwrap();
+        app2.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let t2 = std::thread::spawn(move || {
+            serve_socket(worker2, Duration::from_secs(5), config2, evidence2).unwrap();
+        });
+
+        let handle_g2: [u8; 24] = wire_rpc(&mut app2, HELLO, &[], false)
+            .try_into()
+            .unwrap();
+        assert_eq!(&handle_g2[..16], &owner_token);
+        assert_eq!(&handle_g2[16..], &2u64.to_le_bytes());
+
+        // Old generation-1 commit handle is rejected.
+        assert_eq!(wire_commit(&mut app2, &handle_g1, 0, true), b"unavailable");
+
+        // Negotiate fresh generation-2 binding (distinct from generation 1).
+        let binding_g2: [u8; 32] =
+            wire_rpc(&mut app2, NEGOTIATE, &public_op.negotiate_request(), false)
+                .try_into()
+                .unwrap();
+        assert_ne!(binding_g2, binding_g1);
+
+        // Old generation-1 binding submitted on generation 2 is rejected without scene changes.
+        wire_seed_scene(&mut app2, [0.75, 0.5, 0.25]);
+        wire_set(
+            &mut app2,
+            5,
+            COLOUR,
+            ColourParams {
+                binding: binding_g1,
+                gain: 0.5,
+            },
+        );
+        assert_eq!(wire_commit(&mut app2, &handle_g2, 0, true), b"unavailable");
+        assert!(!dir2.0.join("frame-1.rgba32f-le").exists());
+
+        // Fresh generation-2 binding succeeds and produces the expected frame.
+        wire_seed_scene(&mut app2, [0.75, 0.5, 0.25]);
+        wire_set(
+            &mut app2,
+            5,
+            COLOUR,
+            ColourParams {
+                binding: binding_g2,
+                gain: 0.5,
+            },
+        );
+        let ack_g2 = wire_commit(&mut app2, &handle_g2, 0, false);
+        assert_eq!(&ack_g2[..8], &1u64.to_le_bytes());
+        assert_eq!(fs::read(dir2.0.join("frame-1.rgba32f-le")).unwrap(), frame1);
+
+        assert!(wire_rpc(&mut app2, QUIT, &[], false).is_empty());
+        t2.join().unwrap();
     }
 }

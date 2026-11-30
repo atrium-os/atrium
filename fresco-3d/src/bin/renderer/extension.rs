@@ -1,7 +1,10 @@
 #[cfg(feature = "vulkan-extension")]
 use super::err;
-use super::Config;
-use fresco_3d::Snapshot;
+#[cfg(any(test, feature = "vulkan-extension"))]
+use fresco_3d::AuthorizedOperation;
+#[cfg(feature = "vulkan-extension")]
+use fresco_3d::OperationScope;
+use fresco_3d::{NegotiatedBinding, OperationTable, Snapshot};
 #[cfg(feature = "vulkan-extension")]
 use std::io;
 
@@ -10,26 +13,50 @@ use {
     fresco_bundle::physical::PhysicalBundle,
     fresco_vulkan::{
         physical::{TraceTriangle, TraceView},
-        PhysicalRenderer,
+        DeviceBudgetLedger, PhysicalRenderer,
     },
-    std::{fs::File, io::Write, path::Path},
+    std::{fs::File, io::Write, path::Path, sync::Arc},
 };
+
+#[cfg(test)]
+type TestEffectFn = Box<dyn FnMut(&Snapshot, f32, u64) -> Result<Vec<[f32; 4]>, &'static str> + Send>;
 
 #[derive(Default)]
 pub(super) struct Extensions {
+    table: Option<OperationTable>,
     #[cfg(feature = "vulkan-extension")]
     loaded: Option<Loaded>,
+    #[cfg(test)]
+    test_effect: Option<TestEffectFn>,
 }
 
 #[cfg(feature = "vulkan-extension")]
 struct Loaded {
-    bundle: PhysicalBundle,
     renderer: PhysicalRenderer,
     receipt: File,
 }
 
 impl Extensions {
+    #[cfg(test)]
+    pub fn with_test_table(
+        table: OperationTable,
+        effect: impl FnMut(&Snapshot, f32, u64) -> Result<Vec<[f32; 4]>, &'static str> + Send + 'static,
+    ) -> Self {
+        Self {
+            table: Some(table),
+            #[cfg(feature = "vulkan-extension")]
+            loaded: None,
+            test_effect: Some(Box::new(effect)),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn discover(&self) -> &[AuthorizedOperation] {
+        self.table.as_ref().map_or(&[], OperationTable::discover)
+    }
+
     #[cfg(feature = "vulkan-extension")]
+    #[allow(clippy::too_many_arguments)]
     pub fn install(
         &mut self,
         file: File,
@@ -37,6 +64,9 @@ impl Extensions {
         storage_limit: u64,
         evidence: &Path,
         namespace: Option<&str>,
+        owner_token: [u8; 16],
+        generation: u64,
+        scope: OperationScope,
     ) -> io::Result<()> {
         if self.loaded.is_some() {
             return Err(err("ambiguous physical operation"));
@@ -51,12 +81,46 @@ impl Extensions {
         if namespace.is_some_and(|name| name != bundle.name) {
             return Err(err("bundle namespace differs from signed dependency"));
         }
-        let renderer = PhysicalRenderer::new(
+        let descriptor = AuthorizedOperation::new(
+            bundle.digest,
+            bundle.name.clone(),
+            bundle.operation,
+            bundle.schema,
+            scope,
+        )
+        .map_err(|_| err("invalid physical operation descriptor"))?;
+        let mut table = match self.table.take() {
+            Some(existing)
+                if existing.owner_token() == owner_token && existing.generation() == generation =>
+            {
+                existing
+            }
+            Some(_) => return Err(err("extension table identity mismatch")),
+            None => OperationTable::new(owner_token, generation)
+                .map_err(|_| err("invalid worker generation"))?,
+        };
+        if let Err(conflict) = table.register(descriptor) {
+            self.table = Some(table);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                conflict.to_string(),
+            ));
+        }
+        let ledger = match DeviceBudgetLedger::new(storage_limit) {
+            Ok(ledger) => Arc::new(ledger),
+            Err(e) => {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string()));
+            }
+        };
+        let renderer = PhysicalRenderer::new_for_owner(
             fresco_3d::WIDTH as u32,
             fresco_3d::HEIGHT as u32,
             &bundle,
             file,
             storage_limit,
+            owner_token,
+            generation,
+            ledger,
         )
         .map_err(io::Error::other)?;
         let bytes = renderer.allocation_bytes();
@@ -74,38 +138,24 @@ impl Extensions {
             bytes,
             renderer.queue_family
         )?;
-        self.loaded = Some(Loaded {
-            bundle,
-            renderer,
-            receipt,
-        });
+        self.table = Some(table);
+        self.loaded = Some(Loaded { renderer, receipt });
         Ok(())
     }
 
-    pub fn negotiate(&self, config: &Config, request: &[u8]) -> Result<[u8; 32], &'static str> {
-        #[cfg(feature = "vulkan-extension")]
-        if let Some(loaded) = &self.loaded {
-            let bundle = &loaded.bundle;
-            let schema = [
-                bundle.digest.as_slice(),
-                &bundle.operation.to_le_bytes(),
-                &bundle.schema.to_le_bytes(),
-            ]
-            .concat();
-            if request == schema {
-                return Ok(aqueduct::cas::hash(
-                    &[
-                        b"Fresco physical binding 1",
-                        config.token.as_slice(),
-                        &config.generation.to_le_bytes(),
-                        request,
-                    ]
-                    .concat(),
-                ));
-            }
+    pub fn negotiate(
+        &mut self,
+        token: &[u8; 16],
+        generation: u64,
+        request: &[u8],
+    ) -> Result<NegotiatedBinding, &'static str> {
+        let Some(table) = &mut self.table else {
+            return Err("unavailable");
+        };
+        if &table.owner_token() != token || table.generation() != generation {
+            return Err("unavailable");
         }
-        let _ = (config, request);
-        Err("unavailable")
+        table.negotiate(request).map_err(|_| "unavailable")
     }
 
     pub fn render(
@@ -151,6 +201,10 @@ impl Extensions {
                 })?;
             writeln!(loaded.receipt, "completed={version} gain={gain}").map_err(|_| "output")?;
             return Ok(frame);
+        }
+        #[cfg(test)]
+        if let Some(effect) = &mut self.test_effect {
+            return effect(scene, gain, version);
         }
         let _ = (scene, gain, version);
         Err("unsupported")

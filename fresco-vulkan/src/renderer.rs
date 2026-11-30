@@ -207,46 +207,67 @@ impl Renderer {
     /// pass + render pass. For step 4, just creating them validates
     /// that the bundle's SPIR-V + the host's descriptor-set layouts
     /// agree (Vulkan would reject pipeline creation otherwise).
+    ///
+    /// Op-ID collisions against already-registered ops fail closed instead
+    /// of silently overwriting with a last-loaded winner.
     pub fn load_bundle(&mut self, bundle_path: &Path) -> Result<()> {
         let bundle = fresco_bundle::Bundle::load(bundle_path)
             .with_context(|| format!("load bundle {}", bundle_path.display()))?;
-        log::info!("bundle '{}' v{}: {} op(s)",
-            bundle.manifest.name, bundle.manifest.version, bundle.manifest.ops.len());
+        log::info!("bundle '{}' v{}: {} op(s) (scope={:?})",
+            bundle.manifest.name, bundle.manifest.version, bundle.manifest.ops.len(),
+            bundle.manifest.scope);
+
+        crate::headless::ensure_no_op_collisions(&self.op_pipelines, &bundle)?;
 
         let max_instances = bundle.manifest.gpu_resources
             .get("max_instances")
             .and_then(|v| v.as_u64())
             .unwrap_or(65_536) as u32;
 
+        let mut compiled: Vec<(u32, OpPipelines, OpFrameResources)> =
+            Vec::with_capacity(bundle.manifest.ops.len());
         for op in bundle.ops() {
-            let pipelines = OpPipelines::create(
-                &self.device, op, self.render_pass, self.extent)?;
-            let frame = OpFrameResources::create(
-                &self.device, &self.instance, self.physical_device,
-                op_kind(op.id),
-                pipelines.compute_set_layout,
-                pipelines.render_set_layout,
-                max_instances)?;
-            frame.write_screen(self.extent.width, self.extent.height);
-            log::info!("  op {} '{}' → pipelines + buffers (cap {} instances)",
-                op.id, op.name, max_instances);
-
-            if self.op_pipelines.contains_key(&op.id) {
-                /* Op-ID collisions across bundles get a warning per
-                 * §3.4 of the spec ("last bundle wins"). For the POC
-                 * we only load one bundle, so this fires only on a
-                 * packaging mistake within the bundle. */
-                log::warn!("op-id {} collision: replacing existing entry", op.id);
-                let prev = self.op_pipelines.remove(&op.id).unwrap();
-                let prev_frame = self.op_frames.remove(&op.id);
-                unsafe {
-                    self.device.device_wait_idle().ok();
-                    prev.destroy(&self.device);
-                    if let Some(f) = prev_frame { f.destroy(&self.device); }
+            let created = (|| -> Result<(OpPipelines, OpFrameResources)> {
+                let pipelines = OpPipelines::create(
+                    &self.device, op, self.render_pass, self.extent)?;
+                let frame = match OpFrameResources::create(
+                    &self.device, &self.instance, self.physical_device,
+                    op_kind(op.id),
+                    pipelines.compute_set_layout,
+                    pipelines.render_set_layout,
+                    max_instances)
+                {
+                    Ok(frame) => frame,
+                    Err(err) => {
+                        // SAFETY: pipelines were just created on self.device and never submitted.
+                        unsafe { pipelines.destroy(&self.device); }
+                        return Err(err);
+                    }
+                };
+                frame.write_screen(self.extent.width, self.extent.height);
+                Ok((pipelines, frame))
+            })();
+            match created {
+                Ok((pipelines, frame)) => {
+                    log::info!("  op {} '{}' → pipelines + buffers (cap {} instances)",
+                        op.id, op.name, max_instances);
+                    compiled.push((op.id, pipelines, frame));
+                }
+                Err(err) => {
+                    // SAFETY: compiled entries belong to self.device and were never submitted.
+                    unsafe {
+                        for (_, pipelines, frame) in compiled {
+                            frame.destroy(&self.device);
+                            pipelines.destroy(&self.device);
+                        }
+                    }
+                    return Err(err);
                 }
             }
-            self.op_pipelines.insert(op.id, pipelines);
-            self.op_frames.insert(op.id, frame);
+        }
+        for (op_id, pipelines, frame) in compiled {
+            self.op_pipelines.insert(op_id, pipelines);
+            self.op_frames.insert(op_id, frame);
         }
         Ok(())
     }

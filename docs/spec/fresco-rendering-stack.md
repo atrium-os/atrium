@@ -213,7 +213,9 @@ The guest acceptance supervisor resolves the attested title's lower mount and re
 
 #### Device allocation and lower-mount checks
 
-The physical extension worker creates one compute queue and one explicitly allocated Vulkan device-memory block for the integrator, intermediate and final plane. It selects a compute-capable Vulkan 1.1 device with no optional device features. The requested grant bounds the driver's aligned memory requirement before allocation. A bounded fence wait precedes storage reuse or readback. The context owns the verified package descriptor until the fence and device retire. A failed terminal wait other than device loss quarantines that worker's resources through process exit and prevents new device admission in that process. Vulkan driver-internal memory, scheduling and physical residency require device-level accounting.
+The physical extension worker creates one compute queue and one explicitly allocated Vulkan device-memory block for the integrator, intermediate and final plane. It selects a compute-capable Vulkan 1.1 device with no optional device features. The requested grant bounds the driver's aligned memory requirement before allocation, and each admitted context receives a monotonic `OwnerContextId` bound to `(owner_token, generation)` inside `DeviceBudgetLedger` (enforcing both per-owner grants and an aggregate ceiling). A bounded fence wait precedes storage reuse or readback. The context owns the verified package descriptor until the fence and device retire. On `ERROR_DEVICE_LOST`, the lost context's resources and budget charge retire cleanly so a replacement generation can recover; on any other failed terminal wait (such as `TIMEOUT`), the ledger quarantines only that `(owner_token, generation)`, preserves its resources and retains its charged bytes without poisoning live sibling owners. Vulkan driver-internal memory, scheduling and physical residency require device-level accounting, and a hardware device-wide reset can still interrupt sibling owners sharing the physical GPU.
+
+On the host/simulator path (`cargo test` in `fresco-bundle`, `fresco-vulkan`, and `fresco-3d` including `--features vulkan-extension`), automated tests verify: (a) rejecting colliding public and restricted bundles claiming operation `0x6001`/schema `1` as well as duplicate op-IDs in `Bundle::load` and `load_bundle` (no global last-loaded winner), (b) rejecting restricted discovery/negotiation/submission on a public-only title without mutating committed scene state, (c) rejecting stale generation-1 handles and bindings after worker restart/generation roll without mutating scene state, and (d) two sibling owners sharing a `DeviceBudgetLedger` where owner A hits budget exhaustion, pending-fence `ERROR_DEVICE_LOST` recovery, and pending-fence `TIMEOUT` per-context quarantine while sibling B keeps its `OwnerContextId`, allocation, and exact pixel output intact. Physical R9700 runs remain required for native hardware budget refusal with a live sibling, hardware in-flight loss/reset, and live compositor-import release.
 
 On an M4 Max, `scripts/fresco-device-owner-host-check.sh` admitted the 161,888-byte requirement exactly and refused 161,887 bytes. A real unsignalled submission from owner A was observed before retirement. The test submitted work to B, retired A, checked B’s 4,800 pixels against its previous frame and a reference, then checked a fresh device. The public worker gate also starts a replacement generation with the same owner token and rejects the old extension binding before accepting replay.
 
@@ -934,44 +936,23 @@ the standardized core.
 
 #### How a bundle is composed into the per-frame pass
 
-#### How a bundle is composed into the per-frame pass
+Each bundle and physical extension artifact carries an explicit scope (`Public`, `TitlePrivate`, or `VendorShared`) across registration, discovery, and dispatch:
 
-At startup, fresco-server walks the manifest of every loaded
-bundle and builds a single dispatch table:
+- **2D compositor bundles (`fresco-bundle` / `fresco-vulkan`)**: `Bundle::load` rejects duplicate op-IDs inside a manifest, and `HeadlessRenderer::load_bundle` / `Renderer::load_bundle` reject any op-ID collision against already-registered ops fail-closed (no global "last bundle wins" overwrite), keeping previously registered pipelines intact.
+- **Retained-3D physical workers (`fresco-bundle::physical::PhysicalOpTable`, `fresco-3d::OperationTable`)**: each worker derives its operation table exclusively from its own connection and generation's authorized artifact set (`(owner_token, generation)`). No startup-wide or global last-loaded table participates. Registering two artifacts that claim the same operation number (with the same or different schema or scope) fails closed as ambiguous without mutating existing registrations. Every negotiation binds `[digest: 32][operation: u32 LE][schema: u32 LE]` to `(owner_token, generation)`, and every submission (`OP_SCENE_NODE_SET` and `OP_SCENE_FRAME_END`) is validated against the active connection, generation, and negotiated binding; unauthorized or stale-generation submissions fail explicitly without mutating committed scene state.
 
-```
-op-id → (compute entrypoint, render pipeline) ─→ which bundle owns it
-```
+Platform activation authorizes a vendor's named, signed implementation for a title's worker; this enforces title-scoped activation on the host and is distinct from preventing a party that already holds raw shader bytes from repackaging them under another publisher identity.
 
-Op-ID collisions across bundles are resolved by load order with a
-warning logged (last bundle wins). Two extensions claiming the
-same op-ID is almost always a packaging mistake and should fail
-loud.
-
-The per-frame compute kernel reads each scene node's op-ID, looks
-up the dispatch table, and invokes the corresponding extension's
-SPIR-V compute fragment for that node. All extensions execute
-within the same compute pass; SPIR-V's linkage allows one composed
-kernel to invoke many entry points. (For the small N of bundles
-expected in practice — single digits — the dispatch is a switch
-on op-ID, not a full dynamic dispatch system.)
+For 2D compositor passes, the per-frame compute kernel reads each scene node's op-ID, looks up the validated dispatch table, and invokes the corresponding extension's SPIR-V compute fragment for that node.
 
 #### Capability discovery from the app side
 
-Apps query at startup which bundles are loaded and which ops each
-provides:
+Discovery is scoped to the caller's authorized table and reports each entry's scope (`Public`, `TitlePrivate`, `VendorShared`):
 
-```
-Request::ListExtensions
-    → Response::Extensions {
-          bundles: [ { name, version, ops: [...] }, ... ]
-      }
-```
+- For 2D compositor sessions: `Request::ListExtensions` returns only bundles visible to that connection with their scope and ops.
+- For retained-3D workers: `OperationTable::discover` / `PhysicalOpTable::discover` exposes only artifacts authorized for that worker's `(owner_token, generation)` along with their scope, digest, operation ID, and schema. A title with only a public grant cannot discover, negotiate, or invoke a `TitlePrivate` or `VendorShared` artifact claiming the same operation number.
 
-Apps adapt: use the high-quality op if available, fall back to a
-coarser one if not. (For example, if `ueke.global_illumination` is
-loaded, use it; otherwise emit `atrium-core.solid_color` for
-unshaded fallback.)
+Apps adapt: use the high-quality op if available, fall back to a coarser one if not. (For example, if `ueke.global_illumination` is authorized and loaded, use it; otherwise emit `atrium-core.solid_color` for unshaded fallback.)
 
 #### Distribution
 
@@ -998,8 +979,8 @@ problem into a much smaller one. The risk surfaces are now:
 | ...execute arbitrary host code? | **No.** | No dlopen path. Bundles ship SPIR-V, not native binaries. |
 | ...make syscalls? | **No.** | SPIR-V has no syscall vocabulary — no file I/O, no network, no fork/exec, no signal handling. The instruction set just doesn't contain those concepts. |
 | ...corrupt fresco-server's heap or stack? | **No.** | SPIR-V runs in the GPU's memory space, not the host's. Out-of-bounds in compute touches GPU memory only. |
-| ...corrupt other apps' GPU memory? | Bounded by Vulkan's protections. | Each compute dispatch operates on the buffers the host shim binds to it. The host shim only binds the current frame's scene buffer + the extension's declared resources. Cross-app texture leaks would require fresco-server to bind the wrong textures — a fresco-server bug, not an extension capability. |
-| ...cause GPU hangs (TDR / driver reset)? | **Yes** (infinite loops in compute). | Bounded by spirv-val's structural checks (terminating CFG required) plus the OS's GPU watchdog. Worst case: a buggy bundle triggers a driver reset; the system recovers; the bundle is logged and marked unloadable. |
+| ...corrupt other apps' GPU memory? | **Requires per-owner device contexts + buffer bounds.** | Descriptor binding and structural `spirv-val` alone are insufficient for production isolation. Retained-3D workers allocate one Vulkan 1.1 compute context per `(owner_token, generation)` (`OwnerContextId`) with no optional device features enabled, one explicitly bounded storage allocation checked against per-owner and aggregate `DeviceBudgetLedger` ceilings, and pre-dispatch validation of extent (`1..=1024`), triangle count (`<= 128`), samples (`1..=64`), bounces (`<= 2`), and intersection work (`<= 64,000,000`). Hardware GPU VM isolation (`F6`) separates physical address spaces across contexts. |
+| ...cause GPU hangs (TDR / driver reset) or starve siblings? | **Bounded per context, but a device-wide reset can interrupt siblings.** | Structural `spirv-val` checks cannot rule out all long-running shaders. Each context enforces its own storage/work budget and bounded fence wait (`ERROR_DEVICE_LOST` retires the faulting context's charge for clean replacement-generation recovery; `TIMEOUT` quarantines only that `(owner_token, generation)` and retains its charge without poisoning sibling owners in the ledger). On physical GPUs, however, a hardware-level device-wide reset can still interrupt sibling owners sharing the same physical device; native preemption and scheduling fairness require hardware-level gates. |
 | ...produce wrong output? | **Yes.** | A bundle with bad SPIR-V renders garbage. That's a quality issue, not a security issue. |
 
 This is dramatically less dangerous than the previous host-`.so`

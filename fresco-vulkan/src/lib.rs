@@ -16,8 +16,12 @@
 mod renderer;
 mod headless;
 pub mod physical;
-mod physical_device;
-pub use physical_device::PhysicalRenderer;
+pub mod physical_device;
+pub use physical_device::{
+    aligned_storage_bytes, required_storage_bytes, BudgetScope, DeviceBudgetLedger,
+    IsolationError, OwnerBudgetSnapshot, OwnerContextId, PhysicalRenderer, RetirementOutcome,
+    SimulatedColourMode, SimulatedFenceOutcome, SimulatedPhysicalContext, SimulatedSubmission,
+};
 mod pipeline;
 mod resource;
 mod frame;

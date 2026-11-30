@@ -325,44 +325,69 @@ impl HeadlessRenderer {
     /// Same machinery as the windowed Renderer's load_bundle — pipelines
     /// + per-op frame resources land here so the per-frame recording
     /// (M2.4c) can dispatch by op-id.
+    ///
+    /// Op-ID collisions against already-registered ops fail closed instead
+    /// of silently overwriting with a last-loaded winner.
     pub fn load_bundle(&mut self, bundle_path: &Path) -> Result<()> {
         let bundle = fresco_bundle::Bundle::load(bundle_path)
             .with_context(|| format!("load bundle {}", bundle_path.display()))?;
-        log::info!("bundle '{}' v{}: {} op(s)",
+        log::info!("bundle '{}' v{}: {} op(s) (scope={:?})",
             bundle.manifest.name,
             bundle.manifest.version,
-            bundle.manifest.ops.len());
+            bundle.manifest.ops.len(),
+            bundle.manifest.scope);
+
+        ensure_no_op_collisions(&self.op_pipelines, &bundle)?;
 
         let max_instances = bundle.manifest.gpu_resources
             .get("max_instances")
             .and_then(|v| v.as_u64())
             .unwrap_or(65_536) as u32;
 
+        let mut compiled: Vec<(u32, OpPipelines, OpFrameResources)> =
+            Vec::with_capacity(bundle.manifest.ops.len());
         for op in bundle.ops() {
-            let pipelines = OpPipelines::create(
-                &self.device, op, self.render_pass, self.extent)?;
-            let frame = OpFrameResources::create(
-                &self.device, &self.instance, self.physical_device,
-                op_kind(op.id),
-                pipelines.compute_set_layout,
-                pipelines.render_set_layout,
-                max_instances)?;
-            frame.write_screen(self.extent.width, self.extent.height);
-            log::info!("  op {} '{}' → pipelines + buffers (cap {})",
-                op.id, op.name, max_instances);
-
-            if self.op_pipelines.contains_key(&op.id) {
-                log::warn!("op-id {} collision: replacing existing entry", op.id);
-                let prev = self.op_pipelines.remove(&op.id).unwrap();
-                let prev_frame = self.op_frames.remove(&op.id);
-                unsafe {
-                    self.device.device_wait_idle().ok();
-                    prev.destroy(&self.device);
-                    if let Some(f) = prev_frame { f.destroy(&self.device); }
+            let created = (|| -> Result<(OpPipelines, OpFrameResources)> {
+                let pipelines = OpPipelines::create(
+                    &self.device, op, self.render_pass, self.extent)?;
+                let frame = match OpFrameResources::create(
+                    &self.device, &self.instance, self.physical_device,
+                    op_kind(op.id),
+                    pipelines.compute_set_layout,
+                    pipelines.render_set_layout,
+                    max_instances)
+                {
+                    Ok(frame) => frame,
+                    Err(err) => {
+                        // SAFETY: pipelines were just created on self.device and never submitted.
+                        unsafe { pipelines.destroy(&self.device); }
+                        return Err(err);
+                    }
+                };
+                frame.write_screen(self.extent.width, self.extent.height);
+                Ok((pipelines, frame))
+            })();
+            match created {
+                Ok((pipelines, frame)) => {
+                    log::info!("  op {} '{}' → pipelines + buffers (cap {})",
+                        op.id, op.name, max_instances);
+                    compiled.push((op.id, pipelines, frame));
+                }
+                Err(err) => {
+                    // SAFETY: compiled entries belong to self.device and were never submitted.
+                    unsafe {
+                        for (_, pipelines, frame) in compiled {
+                            frame.destroy(&self.device);
+                            pipelines.destroy(&self.device);
+                        }
+                    }
+                    return Err(err);
                 }
             }
-            self.op_pipelines.insert(op.id, pipelines);
-            self.op_frames.insert(op.id, frame);
+        }
+        for (op_id, pipelines, frame) in compiled {
+            self.op_pipelines.insert(op_id, pipelines);
+            self.op_frames.insert(op_id, frame);
         }
         Ok(())
     }
@@ -1399,4 +1424,66 @@ mod tests {
         assert!(white_pixels > 1000,
             "expected white rect pixels, found {white_pixels}");
     }
+
+    #[test]
+    fn colliding_bundle_op_id_is_rejected_without_overwriting_existing() {
+        let mut existing = std::collections::HashMap::new();
+        existing.insert(0x6001u32, "public-swizzle");
+
+        // Build a valid temporary bundle claiming the colliding op 0x6001.
+        let dir = std::env::temp_dir().join(format!(
+            "fresco-vulkan-collision-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("compute")).unwrap();
+        std::fs::create_dir_all(dir.join("pipelines")).unwrap();
+        let valid_spv = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("shaders/physical.comp.spv");
+        std::fs::copy(&valid_spv, dir.join("compute/a.spv")).unwrap();
+        std::fs::copy(&valid_spv, dir.join("pipelines/a.vert.spv")).unwrap();
+        std::fs::copy(&valid_spv, dir.join("pipelines/a.frag.spv")).unwrap();
+        std::fs::write(
+            dir.join("manifest.json"),
+            r#"{
+                "name": "vendor-restricted",
+                "version": 1,
+                "scope": "vendor-shared",
+                "ops": [
+                    { "id": 24577, "name": "preserve", "compute_entry": "compute/a.spv:main", "render_pipeline": "pipelines/a" }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let bundle = fresco_bundle::Bundle::load(&dir).expect("load temp bundle");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let err = ensure_no_op_collisions(&existing, &bundle)
+            .expect_err("colliding op-id across bundles must be rejected");
+        assert!(
+            err.to_string().contains("0x6001"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(existing.get(&0x6001), Some(&"public-swizzle"));
+    }
+}
+
+/// Reject any bundle whose manifest claims an op-id already present in
+/// `existing`, preventing silent last-loaded-winner overwrites.
+pub(crate) fn ensure_no_op_collisions<V>(
+    existing: &std::collections::HashMap<u32, V>,
+    bundle: &fresco_bundle::Bundle,
+) -> Result<()> {
+    for op in bundle.ops() {
+        if existing.contains_key(&op.id) {
+            anyhow::bail!(
+                "op-id {:#x} ('{}') from bundle '{}' (scope={:?}) collides with an already-registered op",
+                op.id,
+                op.name,
+                bundle.manifest.name,
+                bundle.manifest.scope,
+            );
+        }
+    }
+    Ok(())
 }

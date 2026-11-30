@@ -17,12 +17,34 @@ use std::process::Command;
 
 use serde::Deserialize;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BundleScope {
+    /// Available to any title under ordinary graphics grants.
+    Public,
+    /// Bundled inside one signed title tree; restricted to that title.
+    TitlePrivate,
+    /// Redistributable vendor artifact; requires an explicit per-title grant.
+    VendorShared,
+}
+
+fn default_public_scope() -> BundleScope {
+    BundleScope::Public
+}
+
+const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+const MAX_BUNDLE_OPS: usize = 64;
+
 #[derive(Debug, thiserror::Error)]
 pub enum BundleError {
     #[error("manifest read: {path}: {source}")]
     ManifestRead { path: PathBuf, source: std::io::Error },
     #[error("manifest parse: {path}: {source}")]
     ManifestParse { path: PathBuf, source: serde_json::Error },
+    #[error("manifest exceeds limit: {path}: {msg}")]
+    ManifestInvalid { path: PathBuf, msg: String },
+    #[error("duplicate op-id {op_id:#x} in bundle manifest {path}")]
+    DuplicateOpId { path: PathBuf, op_id: u32 },
     #[error("spv read: {path}: {source}")]
     SpvRead { path: PathBuf, source: std::io::Error },
     #[error("spv decode: {path}: {msg}")]
@@ -36,6 +58,8 @@ pub enum BundleError {
 pub struct Manifest {
     pub name:    String,
     pub version: u32,
+    #[serde(default = "default_public_scope")]
+    pub scope:   BundleScope,
     pub ops:     Vec<ManifestOp>,
     #[serde(default)]
     pub depends_on:    Vec<String>,
@@ -80,12 +104,37 @@ impl Bundle {
     /// `manifest.json`).
     pub fn load(path: &Path) -> Result<Self, BundleError> {
         let manifest_path = path.join("manifest.json");
+        let meta = std::fs::metadata(&manifest_path).map_err(|e| BundleError::ManifestRead {
+            path: manifest_path.clone(), source: e,
+        })?;
+        if meta.len() > MAX_MANIFEST_BYTES {
+            return Err(BundleError::ManifestInvalid {
+                path: manifest_path,
+                msg: format!("{} bytes exceeds {MAX_MANIFEST_BYTES}-byte limit", meta.len()),
+            });
+        }
         let raw = std::fs::read(&manifest_path).map_err(|e| BundleError::ManifestRead {
             path: manifest_path.clone(), source: e,
         })?;
         let manifest: Manifest = serde_json::from_slice(&raw).map_err(|e| {
             BundleError::ManifestParse { path: manifest_path.clone(), source: e }
         })?;
+        if manifest.ops.len() > MAX_BUNDLE_OPS {
+            return Err(BundleError::ManifestInvalid {
+                path: manifest_path,
+                msg: format!("{} ops exceeds {MAX_BUNDLE_OPS}-op limit", manifest.ops.len()),
+            });
+        }
+
+        let mut seen_op_ids = std::collections::HashSet::with_capacity(manifest.ops.len());
+        for op in &manifest.ops {
+            if !seen_op_ids.insert(op.id) {
+                return Err(BundleError::DuplicateOpId {
+                    path: manifest_path.clone(),
+                    op_id: op.id,
+                });
+            }
+        }
 
         let mut by_op_id = HashMap::new();
         for op in &manifest.ops {
@@ -129,7 +178,18 @@ impl Bundle {
 
 // ── helpers ─────────────────────────────────────────────────────────
 
+const MAX_SPV_BYTES: u64 = 16 * 1024 * 1024;
+
 fn load_spv(path: &Path) -> Result<Vec<u32>, BundleError> {
+    let meta = std::fs::metadata(path).map_err(|e| BundleError::SpvRead {
+        path: path.to_path_buf(), source: e,
+    })?;
+    if meta.len() > MAX_SPV_BYTES {
+        return Err(BundleError::SpvDecode {
+            path: path.to_path_buf(),
+            msg: format!("{} bytes exceeds {MAX_SPV_BYTES}-byte limit", meta.len()),
+        });
+    }
     let bytes = std::fs::read(path).map_err(|e| BundleError::SpvRead {
         path: path.to_path_buf(), source: e,
     })?;
@@ -209,5 +269,53 @@ mod tests {
         assert!(rect.compute_spirv.len() > 8);  // actual SPIR-V, not empty
         assert!(rect.vertex_spirv.len() > 8);
         assert!(rect.fragment_spirv.len() > 8);
+    }
+
+    #[test]
+    fn load_rejects_duplicate_op_id_instead_of_last_wins() {
+        let dir = std::env::temp_dir().join(format!(
+            "fresco-bundle-dup-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("compute")).unwrap();
+        std::fs::create_dir_all(dir.join("pipelines")).unwrap();
+        // Minimal valid-header SPIR-V stub (magic + version + generator + bound + schema)
+        // used when spirv-val is not installed; use real atrium-core spv if present.
+        let core = atrium_core_path();
+        let copy_or_stub = |src_rel: &str, dst_rel: &str| {
+            let src = core.join(src_rel);
+            let dst = dir.join(dst_rel);
+            if src.exists() {
+                std::fs::copy(src, dst).unwrap();
+            } else {
+                let mut words = Vec::new();
+                for w in [0x07230203u32, 0x00010000, 0, 1, 0] {
+                    words.extend_from_slice(&w.to_le_bytes());
+                }
+                std::fs::write(dst, words).unwrap();
+            }
+        };
+        copy_or_stub("compute/op_rectangle.comp.spv", "compute/a.spv");
+        copy_or_stub("pipelines/op_rectangle.vert.spv", "pipelines/a.vert.spv");
+        copy_or_stub("pipelines/op_rectangle.frag.spv", "pipelines/a.frag.spv");
+
+        let manifest = r#"{
+            "name": "colliding-bundle",
+            "version": 1,
+            "scope": "title-private",
+            "ops": [
+                { "id": 24577, "name": "first", "compute_entry": "compute/a.spv:main", "render_pipeline": "pipelines/a" },
+                { "id": 24577, "name": "second", "compute_entry": "compute/a.spv:main", "render_pipeline": "pipelines/a" }
+            ]
+        }"#;
+        std::fs::write(dir.join("manifest.json"), manifest).unwrap();
+
+        let err = Bundle::load(&dir).err().expect("duplicate op-id must fail");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            matches!(err, BundleError::DuplicateOpId { op_id: 24577, .. }),
+            "expected DuplicateOpId(24577), got: {err:?}"
+        );
     }
 }
