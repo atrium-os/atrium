@@ -23,6 +23,7 @@
 #   run-vm.sh --control SOCK          # control Unix socket (default: $VMDIR/ctl.sock; none disables)
 #   ARCH=amd64 run-vm.sh --carillon   # attach ivshmem-doorbell on /tmp/carillon.sock
 #   ARCH=amd64 run-vm.sh --gpu        # attach ivshmem-doorbell on /tmp/fresco-shmem.sock
+#   ARCH=amd64 TPM=1 run-vm.sh        # attach software TPM 2.0 (state in $VMDIR/tpm-state)
 #   ARCH=amd64 run-vm.sh --tpm-state D
 #
 # Environment:
@@ -31,6 +32,8 @@
 #   MEM          RAM (default: 4G for arm64 and amd64;
 #                plain integer treated as MiB)
 #   VMDIR        default: $HOME/atrium-vm (aarch64) or $HOME/atrium-vm-amd64
+#   TPM          1 to attach software TPM 2.0 on amd64 (fails on aarch64)
+#   TPM_STATE_DIR TPM state directory when TPM=1 (default: $VMDIR/tpm-state)
 #   VAAHANA_CTL  control Unix socket (default: $VMDIR/ctl.sock; 'none' disables)
 #   VAAHANA_DISK explicit root disk raw image
 #   VM_SSH_PORT  default: 2222
@@ -85,6 +88,8 @@ fi
 VM_SSH_PORT="${VM_SSH_PORT:-2222}"
 ALL_DISKS="${ALL_DISKS:-0}"
 VAAHANA_CTL="${VAAHANA_CTL:-$VMDIR/ctl.sock}"
+TPM="${TPM:-0}"
+TPM_STATE_DIR="${TPM_STATE_DIR:-}"
 DAEMON=0
 EXTRA_DISK_ARGS=""
 HOSTFWD_ARGS="--hostfwd ${VM_SSH_PORT}:22"
@@ -202,9 +207,10 @@ while [ "$#" -gt 0 ]; do
             shift
             ;;
         --tpm-state)
-            [ "$ARCH" = amd64 ] || { echo "error: --tpm-state requires ARCH=amd64" >&2; exit 2; }
+            [ "$ARCH" = amd64 ] || { echo "error: --tpm-state is not supported on aarch64 (vaahana run does not yet expose --tpm-state)" >&2; exit 2; }
             [ "$#" -ge 2 ] || { echo "error: --tpm-state requires DIR" >&2; exit 2; }
-            X86_EXTRA_ARGS="$X86_EXTRA_ARGS --tpm-state $2"
+            TPM=1
+            TPM_STATE_DIR="$2"
             shift
             ;;
         --venus|--bochs|--ramfb|--display|--tablet|--gpusim|--virtio-gpu)
@@ -212,7 +218,7 @@ while [ "$#" -gt 0 ]; do
             exit 2
             ;;
         -h|--help)
-            sed -n '2,37p' "$0"
+            sed -n '2,39p' "$0"
             exit 0
             ;;
         *)
@@ -222,6 +228,24 @@ while [ "$#" -gt 0 ]; do
     esac
     shift
 done
+
+case "$TPM" in
+    0|"") ;;
+    1)
+        if [ "$ARCH" = aarch64 ]; then
+            echo "error: TPM=1 is not supported on aarch64 (vaahana run does not yet expose --tpm-state)" >&2
+            exit 2
+        fi
+        TPM_STATE_DIR="${TPM_STATE_DIR:-$VMDIR/tpm-state}"
+        mkdir -p "$TPM_STATE_DIR"
+        chmod 700 "$TPM_STATE_DIR"
+        X86_EXTRA_ARGS="$X86_EXTRA_ARGS --tpm-state $TPM_STATE_DIR"
+        ;;
+    *)
+        echo "error: TPM must be 0 or 1 (got '$TPM')" >&2
+        exit 2
+        ;;
+esac
 
 ROOT_DISK="${VAAHANA_DISK:-}"
 if [ -z "$ROOT_DISK" ]; then

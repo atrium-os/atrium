@@ -166,6 +166,12 @@ hint.vtgpu.0.disabled="1"
 # place — no xz baseline restore needed.
 EOF
 
+if [ "$(uname -m)" = amd64 ]; then
+    echo 'hw.dmar.enable="1"' >> $ALTROOT/boot/loader.conf
+else
+    echo 'tpm_load="YES"' >> $ALTROOT/boot/loader.conf
+fi
+
 mkdir -p $ALTROOT/boot/modules
 cp $ATRIUM_KMOD $ALTROOT/boot/modules/
 

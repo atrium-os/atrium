@@ -780,7 +780,8 @@ if [ -f "$D/kmod/tessera_fs.ko" ]; then
     # nullfs must be preloaded, not demand-loaded: an on-demand load races jail
     # mounts and panics getnewvnode intermittently.
     grep -q '^nullfs_load' /boot/loader.conf 2>/dev/null || echo 'nullfs_load="YES"' >> /boot/loader.conf
-    echo "  installed tessera_fs.ko + ensured nullfs_load=YES"
+    grep -q '^tpm_load' /boot/loader.conf 2>/dev/null || echo 'tpm_load="YES"' >> /boot/loader.conf
+    echo "  installed tessera_fs.ko + ensured nullfs_load=YES, tpm_load=YES"
 fi
 
 echo "== devfs rulesets =="

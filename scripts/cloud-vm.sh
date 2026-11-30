@@ -7,6 +7,7 @@
 #
 #   sh scripts/cloud-vm.sh setup     # base raw image, first boot, ssh, sysroot, portcullis stack
 #   sh scripts/cloud-vm.sh up        # boot an existing image, wait for ssh
+#   ARCH=amd64 TPM=1 sh scripts/cloud-vm.sh up   # attach software TPM 2.0 (--tpm-state $TPM_STATE_DIR)
 #   TESSERA_ROOT=1 sh scripts/cloud-vm.sh up   # boot from $VMDIR/devroot.img
 #   sh scripts/cloud-vm.sh down      # clean poweroff
 #   sh scripts/cloud-vm.sh test sheets|navigator-ui|navigator-live|mail
@@ -140,6 +141,21 @@ vaahana_cmd_args() {
         VAAHANA_DISKS="--disk $RAW_DISK"
     fi
 
+    TPM_ARGS=""
+    case "${TPM:-0}" in
+        0|"") ;;
+        1)
+            [ "$ARCH" = amd64 ] || die "TPM=1 is not supported on aarch64 (vaahana run does not yet expose --tpm-state)"
+            TPM_STATE_DIR="${TPM_STATE_DIR:-$VMDIR/tpm-state}"
+            mkdir -p "$TPM_STATE_DIR" || die "failed to create TPM_STATE_DIR: $TPM_STATE_DIR"
+            chmod 700 "$TPM_STATE_DIR" || die "failed to chmod 700 TPM_STATE_DIR: $TPM_STATE_DIR"
+            TPM_ARGS="--tpm-state $TPM_STATE_DIR"
+            ;;
+        *)
+            die "TPM must be 0 or 1 (got '${TPM}')"
+            ;;
+    esac
+
     if [ "$ARCH" = aarch64 ]; then
         [ -f "$VAAHANA_UEFI_ARM64" ] || die "VAAHANA_UEFI_ARM64 firmware not found: $VAAHANA_UEFI_ARM64"
         VAAHANA_CMD_MODE="run"
@@ -151,7 +167,7 @@ vaahana_cmd_args() {
             VAAHANA_ACCEL_ARGS="--accel $VAAHANA_ACCEL"
         fi
         VAAHANA_CMD_MODE="x86-sys"
-        VAAHANA_MODE_ARGS="$VAAHANA_ACCEL_ARGS --firmware $VAAHANA_UEFI_X86 --pci --smp $SMP --mem $MEM $VAAHANA_DISKS --net --hostfwd $VM_SSH_PORT:22"
+        VAAHANA_MODE_ARGS="$VAAHANA_ACCEL_ARGS --firmware $VAAHANA_UEFI_X86 --pci --smp $SMP --mem $MEM $VAAHANA_DISKS --net --hostfwd $VM_SSH_PORT:22 $TPM_ARGS"
     fi
 }
 
@@ -191,7 +207,7 @@ wait_ssh() {
 provision_firstboot_serial() {
     vaahana_cmd_args
     K=$(cut -d' ' -f1,2 "$KEY.pub")
-    python3 - "$VMDIR/firstboot.log" "$K" "$VAAHANA_BIN" "$VAAHANA_CMD_MODE" $VAAHANA_MODE_ARGS ${VAAHANA_EXTRA:-} <<'EOF'
+    ARCH="$ARCH" python3 - "$VMDIR/firstboot.log" "$K" "$VAAHANA_BIN" "$VAAHANA_CMD_MODE" $VAAHANA_MODE_ARGS ${VAAHANA_EXTRA:-} <<'EOF'
 import os
 import re
 import subprocess
@@ -268,6 +284,7 @@ with open(log_path, "wb") as logf:
             f"printf '%s\\n' '{pubkey}' > /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys",
             "grep -q '^PermitRootLogin prohibit-password' /etc/ssh/sshd_config || printf '\\nPermitRootLogin prohibit-password\\nPubkeyAuthentication yes\\n' >> /etc/ssh/sshd_config",
             "grep -q '^kern.racct.enable' /boot/loader.conf || echo 'kern.racct.enable=1' >> /boot/loader.conf",
+            "grep -q '^hw.dmar.enable' /boot/loader.conf || echo 'hw.dmar.enable=\"1\"' >> /boot/loader.conf" if os.environ.get("ARCH") == "amd64" else "grep -q '^tpm_load' /boot/loader.conf || echo 'tpm_load=\"YES\"' >> /boot/loader.conf",
             "service sshd keygen",
         ]):
             send(proc, r, line, f"P{idx}", 120)
@@ -341,6 +358,11 @@ setup() {
     "$ROOT/scripts/vssh" 'mkdir -p /usr/local/bin /usr/local/etc/rc.d /usr/local/lib
         id navtest >/dev/null 2>&1 || pw useradd navtest -m
         grep -q "^kern.racct.enable" /boot/loader.conf || echo "kern.racct.enable=1" >> /boot/loader.conf' || die "guest prep"
+    if [ "$ARCH" = amd64 ]; then
+        "$ROOT/scripts/vssh" 'grep -q "^hw.dmar.enable" /boot/loader.conf || echo "hw.dmar.enable=\"1\"" >> /boot/loader.conf' || die "guest prep dmar"
+    else
+        "$ROOT/scripts/vssh" 'grep -q "^tpm_load" /boot/loader.conf || echo "tpm_load=\"YES\"" >> /boot/loader.conf' || die "guest prep tpm"
+    fi
     echo "  /usr/local dirs, broker user navtest, kern.racct.enable=1 enabled"
 
     say "cross sysroot from the guest"

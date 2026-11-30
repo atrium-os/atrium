@@ -30,6 +30,7 @@ for module in nullfs unionfs tmpfs; do
     sysrc -q kld_list+="$module"
 done
 grep -Fqx 'kern.racct.enable="1"' /boot/loader.conf.local 2>/dev/null || echo 'kern.racct.enable="1"' >>/boot/loader.conf.local
+grep -Fqx 'hw.dmar.enable="1"' /boot/loader.conf.local 2>/dev/null || echo 'hw.dmar.enable="1"' >>/boot/loader.conf.local
 for name in atrium_jaild atrium_volumes atrium_portcullisd_bootstrap portcullisd atrium_dev_desktop; do sysrc -q "${name}_enable=YES"; done
 sysrc -q portcullisd_socket=/atrium/sockets/portcullis/portcullis.sock
 sh ./limen-service.sh bin/limend 41-atrium-limend.toml

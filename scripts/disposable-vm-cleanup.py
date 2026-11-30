@@ -53,8 +53,6 @@ def qcow_disks(roots):
                     seen.add(path)
                     with path.open('rb') as image:
                         if image.read(4) != b'QFI\xfb':
-                            if path.suffix.lower() == '.qcow2':
-                                raise ValueError(f'Unrecognized QCOW2 image: {path}')
                             continue
                 except (FileNotFoundError, PermissionError):
                     continue

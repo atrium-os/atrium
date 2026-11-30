@@ -102,6 +102,9 @@ EOF
 # virtual and its MSI works.
 if [ "$(uname -m)" = amd64 ]; then
     echo 'hw.pci.honor_msi_blacklist="0"' >> $T/boot/loader.conf
+    echo 'hw.dmar.enable="1"' >> $T/boot/loader.conf
+else
+    echo 'tpm_load="YES"' >> $T/boot/loader.conf
 fi
 
 echo "=== /etc: fstab (tessera root + 9p host share), rc.conf (net+sshd) ==="
