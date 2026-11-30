@@ -8,7 +8,7 @@
 # writable mount now frees them (tessera_fs_reap_unlinked).
 #
 # Per round: guest-unlinked-orphan.sh arm holds N files and 5 directories
-# open, unlinks them, lets the unlink commit; power is cut (QMP quit); verify
+# open, unlinks them, lets the unlink commit; power is cut (`pkill -KILL vaahana`); verify
 # mounts, requires reaped >= N+5 (dead-arm guard: the orphans really were
 # durable), survivors byte-exact (incl. a hardlink whose other name went),
 # nothing left in the removed dirs, and a clean fsck. Stops at the first bad
@@ -18,7 +18,7 @@
 set -u
 BSD="$(cd "$(dirname "$0")/.." && pwd)"
 ROUNDS=${ROUNDS:-2}; N=${N:-40}
-VSSH="$BSD/scripts/vssh"; SOCK=/tmp/qmp.sock
+VSSH="$BSD/scripts/vssh"
 KEY="$HOME/.ssh/fresco_bsd_ed25519"
 SSHO="-i $KEY -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
 

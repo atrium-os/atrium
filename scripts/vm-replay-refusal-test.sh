@@ -21,7 +21,7 @@
 #   2. create files, a populated directory and a hard link, and overwrite a
 #      file that was already committed,
 #   3. wait past kern.metadelay so the syncer writes the redo buffers,
-#   4. power-cut exactly like vm-crash-soak-create.sh (QMP `quit`), relaunch.
+#   4. power-cut exactly like vm-crash-soak-create.sh (`pkill -KILL vaahana`), relaunch.
 #
 # PASS = the replay refused and DROPPED the entries (mechanism counters, so a
 # run where the scenario never reproduced cannot pass), none of the lost names
@@ -38,7 +38,7 @@
 #   sh scripts/vm-replay-refusal-test.sh
 set -u
 BSD="$(cd "$(dirname "$0")/.." && pwd)"
-VSSH="$BSD/scripts/vssh"; SOCK=/tmp/qmp.sock
+VSSH="$BSD/scripts/vssh"
 DEV=/dev/vtbd2; M=/mnt/scratch
 
 KO="$BSD/atrium-tessera/kmod/tessera_fs.ko"

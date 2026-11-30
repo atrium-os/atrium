@@ -5,15 +5,14 @@
 # Runs on the HOST after vm-automount-check.sh (users, jaild, dispensatord,
 # devfs rules, jclient) and vm-share-jail.sh (Scrinium's user grantfm):
 #
-#   ARCH=amd64 QEMU_BIN=$HOME/qemu-atrium/build/qemu-system-x86_64 TCG_CPU=Haswell-noTSX \
-#     QEMU_EXTRA="-device qemu-xhci" sh scripts/cloud-vm.sh up   # frescod needs AVX2
+#   ARCH=amd64 VAAHANA_EXTRA="--xhci" sh scripts/cloud-vm.sh up
 #   sh scripts/vm-open-files.sh [out-dir]
 #
 # The app is org.test.opener (atrium-open's open-probe): it opens FLAC and
 # plain text to view and OpenDocument text to edit, declares nothing else,
 # and reports for each file what it got and what it could do with it.
 # Scrinium is org.test.files (uid 50603, removable-files) for alice; the
-# files are on a FAT stick plugged in through the QEMU monitor. Checks:
+# files are on a FAT stick plugged in through Vaahana's control socket. Checks:
 #
 #   - a FLAC: no default app, so Open with lists the opener; a press on it
 #     starts the opener (portcullisd, its own jail and uid), which gets the
@@ -60,30 +59,17 @@ fails=0
 ok() { echo "  ok $1"; }
 bad() { echo "  FAIL $1"; fails=$((fails+1)); }
 check() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1: expected [$2] got [$3]"; fi; }
-mon() { python3 -I -c '
-import socket,sys,time
-s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.settimeout(0.5)
-def drain():
-    out=b""
-    try:
-        while True:
-            b=s.recv(4096)
-            if not b: break
-            out+=b
-    except socket.timeout: pass
-    return out
-drain()
-for c in sys.argv[2:]:
-    s.sendall(c.encode()+b"\n"); time.sleep(1)
-    sys.stdout.write(drain().decode(errors="replace"))
-' "$VMDIR/mon.sock" "$@"; }
+# shellcheck source=lib/vaahana-ctl.sh
+. "$ROOT/scripts/lib/vaahana-ctl.sh"
+CTL=$(vaahana_ctl_sock)
+ctl() { vaahana_ctl "$CTL" "$@"; }
 mkdir -p "$OUT"
 rm -f "$OUT"/*.png
 
 V 'test -x /root/am/atrium-portcullisd-jclient && id grantfm >/dev/null' || { echo "run vm-automount-check.sh and vm-share-jail.sh first"; echo "open-files: 1 failed"; exit 1; }
 
 # What an earlier run that was stopped left: its sticks, Scrinium's jails.
-for d in $(mon "info usb" | tr -d '\r' | grep -o 'ID: ost[0-9]*' | cut -d' ' -f2); do mon "device_del $d" >/dev/null; done
+for d in $( (ctl "usb-list" 2>/dev/null || true) | tr ';' '\n' | sed -n 's/.*id=\(ost[0-9]*\).*/\1/p'); do ctl "usb-detach $d" >/dev/null 2>&1 || true; done
 V "pkill -f /bin/scrinium; pkill -x open-probe; pkill -x atrium-write; pkill -x limend; pkill -x limen-view-probe; pkill -x navigator-page; pkill -x atrium-pdf; for j in \$(jls name | grep '^app-scrinium-o'); do for m in \$(mount -p | awk -v r=/var/lib/atrium/jails/\$j/ 'index(\$2, r)==1 {print \$2}' | sort -r); do umount -f \$m; done; /root/am/atrium-portcullisd-jclient /var/run/atrium/jaild.sock remove \$j >/dev/null; done; true"
 sleep 3
 
@@ -296,7 +282,7 @@ check "the opener's manifest says what it opens" "yes" "$(V "grep -q 'mode = \"e
 echo "=== alice logs in; the stick"
 V "printf 'alice\n' > /atrium/sockets/ostiarius/active-session; : > /atrium/sockets/ostiarius/session-locked"; sleep 6
 before=$(V "sysctl -n kern.disks")
-mon "drive_add 0 if=none,id=ostick$RUN,file=$IMG,format=raw" "device_add usb-storage,id=ost$RUN,drive=ostick$RUN" | tr -d '\r' | grep -iE "error|fail" | sed 's/^/  qemu: /'
+ctl "usb-attach storage id=ost$RUN file=$IMG" 2>&1 | grep -iE "error|fail" | sed 's/^/  vaahana: /'
 sleep 12
 DA=$(V "sysctl -n kern.disks" | tr ' ' '\n' | grep '^da' | while read d; do echo " $before " | grep -q " $d " || echo $d; done | head -1)
 PART=${DA}s1
@@ -618,7 +604,7 @@ case "$r" in *"not a type Atrium opens"*) ok "a script type is refused" ;; *) ba
 
 echo "=== clean up"
 V "pkill -f /bin/scrinium; pkill -x open-probe; sleep 2; pkill -x atrium-write; pkill -x limend; umount $RF/tmp/of $RF/sock $RF/atrium/sockets/portcullis $RF/atrium/sockets/fresco 2>/dev/null; for m in \$(mount -p | awk '\$2 ~ \"^$RF/\" {print \$2}' | sort -r); do umount -f \$m; done; $JC $JS remove $JF >/dev/null 2>&1; true"
-mon "device_del ost$RUN" >/dev/null; sleep 4
+ctl "usb-detach ost$RUN" >/dev/null; sleep 4
 V "rm -f /etc/atrium/publishers/of-gate.pem"
 V "grep -E 'open|REFUSED|opener' $PLOG | grep -v '^open-probe' | tail -12" | sed 's/^/  log: /'
 echo "open-files: $fails failed"

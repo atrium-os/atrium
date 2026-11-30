@@ -175,10 +175,15 @@ if gap > 3 * $PROBE_INTERVAL:
     # ---- STALL: passive state FIRST (ddb perturbs CPU%), then ddb ----
     echo "########## STALL at probe $probes ($(date)) ##########" | tee -a "$OUT/capture"
     {
-        echo "qemu cpu: $(ps -axo %cpu,command | grep '[q]emu-system-aarch64' | head -1 | awk '{print $1}')%"
+        echo "vaahana cpu: $(ps -axo %cpu,command | grep -E '[v]aahana (run|x86-sys)' | head -1 | awk '{print $1}')%"
         echo "--- per-vCPU PC (passive, pre-ddb) ---"
-        printf 'info registers -a\n' | timeout 15 nc -U -w 6 /tmp/qmp.sock 2>/dev/null \
-            | grep -E "^CPU#|^ PC=" | head -12
+        # shellcheck source=lib/vaahana-ctl.sh
+        . "$BSD/scripts/lib/vaahana-ctl.sh"
+        CTL=$(vaahana_ctl_sock)
+        for cpu in 0 1 2 3; do
+            printf 'cpu%d: ' "$cpu"
+            vaahana_ctl "$CTL" "regs $cpu" 2>/dev/null || break
+        done
     } >>"$OUT/capture" 2>&1
     timeout 60 python3 "$BSD/scripts/ddb_session.py" break >/dev/null 2>&1
     timeout 180 python3 "$BSD/scripts/ddb_session.py" "ps" 15 >"$OUT/ps" 2>&1

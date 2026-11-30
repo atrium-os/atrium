@@ -42,7 +42,7 @@ VSSH="$BSD/scripts/vssh"
 KEY="$HOME/.ssh/fresco_bsd_ed25519"
 SSHO="-i $KEY -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
 # HANGDUMP=<path>: if the guest stops answering ssh mid-run, dump its memory
-# there (QEMU monitor) BEFORE anything resets it — see
+# there (Vaahana --control) BEFORE anything resets it — see
 # reference_hung_guest_memory_dump in project memory for reading the dump.
 HANGDUMP=${HANGDUMP:-}
 
@@ -70,28 +70,16 @@ if [ -n "$HANGDUMP" ]; then
             fi
             if [ $fails -ge 3 ]; then
                 echo "HANG: guest unreachable — dumping memory to $HANGDUMP"
-                python3 - "$HANGDUMP" <<'PY'
-import socket, sys, time
-s = socket.socket(socket.AF_UNIX); s.connect("/tmp/qmp.sock"); s.settimeout(2)
-time.sleep(0.3)
-try: s.recv(65536)
-except Exception: pass
-reg = b""
-s.sendall(b"info registers -a\n"); time.sleep(1.5)
-try:
-    while True:
-        d = s.recv(1 << 20)
-        if not d: break
-        reg += d
-except Exception: pass
-open(sys.argv[1] + ".regs", "wb").write(reg)
-s.sendall(("dump-guest-memory %s\n" % sys.argv[1]).encode())
-s.settimeout(900); buf = b""
-while b"(qemu)" not in buf[-20:]:
-    d = s.recv(4096)
-    if not d: break
-    buf += d
-PY
+                # shellcheck source=lib/vaahana-ctl.sh
+                . "$BSD/scripts/lib/vaahana-ctl.sh"
+                CTL=$(vaahana_ctl_sock)
+                {
+                    for cpu in 0 1 2 3; do
+                        printf 'cpu%d: ' "$cpu"
+                        vaahana_ctl "$CTL" "regs $cpu" 2>/dev/null || break
+                    done
+                } > "$HANGDUMP.regs"
+                vaahana_ctl "$CTL" "dump $HANGDUMP" || true
                 echo "HANG: dump written"
                 exit 0
             fi

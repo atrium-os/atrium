@@ -6,7 +6,7 @@
 # deployed. On a Linux build host the formatter needs libmd-dev. Set
 # VM_SSH_PORT and VMDIR to the disposable guest’s forwarded port and directory.
 #
-#   ARCH=amd64 QEMU_EXTRA="-device qemu-xhci" sh scripts/cloud-vm.sh up
+#   ARCH=amd64 VAAHANA_EXTRA="--xhci" sh scripts/cloud-vm.sh up
 #   sh scripts/vm-automount-check.sh
 #
 # It cross-builds jaild, atrium-dispensatord and atrium-capsa-fuse, installs
@@ -14,7 +14,7 @@
 # it) and scripts/capsa-service.sh, makes users alice (1011) and bob (1012),
 # and builds an MBR stick image with one FAT32 partition here. It plays the
 # session by writing ostiarius's seat and lock files, and plugs the stick
-# through the QEMU monitor (usb-storage). Checks:
+# through Vaahana's control socket (usb-storage). Checks:
 #
 #   - nobody logged in: the partition is not mounted;
 #   - alice logs in: /media/daNs1 appears, alice's alone (0700), the file on
@@ -38,29 +38,16 @@ TRIPLE=x86_64-unknown-freebsd
 VM_SSH_PORT=${VM_SSH_PORT:-2222}
 K="-i $HOME/.ssh/fresco_bsd_ed25519 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
 V() { "$ROOT/scripts/vssh" "$@"; }
-mon() { python3 -I -c '
-import socket,sys,time
-s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.settimeout(0.5)
-def drain():
-    out=b""
-    try:
-        while True:
-            b=s.recv(4096)
-            if not b: break
-            out+=b
-    except socket.timeout: pass
-    return out
-drain()
-for c in sys.argv[2:]:
-    s.sendall(c.encode()+b"\n"); time.sleep(1)
-    sys.stdout.write(drain().decode(errors="replace"))
-' "$VMDIR/mon.sock" "$@"; }
+# shellcheck source=lib/vaahana-ctl.sh
+. "$ROOT/scripts/lib/vaahana-ctl.sh"
+CTL=$(vaahana_ctl_sock)
+ctl() { vaahana_ctl "$CTL" "$@"; }
 fails=0
 ok() { echo "  ok $1"; }
 bad() { echo "  FAIL $1"; fails=$((fails+1)); }
 
 V true >/dev/null 2>&1 || { echo "the VM does not answer over ssh (scripts/cloud-vm.sh up)"; echo "automount: 1 failed"; exit 1; }
-V 'usbconfig list >/dev/null 2>&1' || { echo "the VM has no USB controller (QEMU_EXTRA=\"-device qemu-xhci\")"; echo "automount: 1 failed"; exit 1; }
+V 'usbconfig list >/dev/null 2>&1' || { echo "the VM has no USB controller (VAAHANA_EXTRA=\"--xhci\")"; echo "automount: 1 failed"; exit 1; }
 
 echo "== cross-build"
 CROSS_RUSTFLAGS=$(cd "$ROOT" && ARCH=amd64 sh -c '. ./scripts/cloud-vm.sh >/dev/null; printf %s "$CROSS_RUSTFLAGS"' sh env)
@@ -160,12 +147,12 @@ lock() { V "printf '%s\n' '$1' > $LOCK"; sleep 6; }
 mounted() { V "mount -p | tr -s '\t' ' ' | grep -q ' $M fusefs'"; }
 plug() {
   before=$(V "sysctl -n kern.disks")
-  mon "drive_add 0 if=none,id=stick$1,file=${2:-$IMG},format=raw" "device_add usb-storage,id=st$1,drive=stick$1" | tr -d '\r' | grep -iE "error|fail" | sed 's/^/  qemu: /'
+  ctl "usb-attach storage id=st$1 file=${2:-$IMG}" 2>&1 | grep -iE "error|fail" | sed 's/^/  vaahana: /'
   sleep 10
   DA=$(V "sysctl -n kern.disks" | tr ' ' '\n' | grep '^da' | while read d; do echo " $before " | grep -q " $d " || echo $d; done | head -1)
   PART=${DA}s1; M=/media/$PART
 }
-unplug() { mon "device_del st$1" >/dev/null; sleep 8; }
+unplug() { ctl "usb-detach st$1" >/dev/null; sleep 8; }
 
 echo "== plugged in at the login screen"
 plug 1$RUN

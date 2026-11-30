@@ -5,8 +5,7 @@
 # jails of their own. Runs on the HOST after vm-automount-check.sh (which
 # installs jaild, dispensatord, capsa-fuse, the rule, pin 31 and the users):
 #
-#   ARCH=amd64 QEMU_BIN=$HOME/qemu-atrium/build/qemu-system-x86_64 TCG_CPU=Haswell-noTSX \
-#     QEMU_EXTRA="-device qemu-xhci" sh scripts/cloud-vm.sh up
+#   ARCH=amd64 VAAHANA_EXTRA="--xhci" sh scripts/cloud-vm.sh up
 #   sh scripts/vm-automount-check.sh
 #   sh scripts/vm-scrinium-check.sh [out-dir]
 #
@@ -34,23 +33,10 @@ WAIT=${WAIT:-45}
 K="-i $HOME/.ssh/fresco_bsd_ed25519 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
 V() { "$ROOT/scripts/vssh" "$@"; }
 get() { scp -q $K -P 2222 "root@localhost:$1" "$2"; }
-mon() { python3 -I -c '
-import socket,sys,time
-s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.settimeout(0.5)
-def drain():
-    out=b""
-    try:
-        while True:
-            b=s.recv(4096)
-            if not b: break
-            out+=b
-    except socket.timeout: pass
-    return out
-drain()
-for c in sys.argv[2:]:
-    s.sendall(c.encode()+b"\n"); time.sleep(1)
-    sys.stdout.write(drain().decode(errors="replace"))
-' "$VMDIR/mon.sock" "$@"; }
+# shellcheck source=lib/vaahana-ctl.sh
+. "$ROOT/scripts/lib/vaahana-ctl.sh"
+CTL=$(vaahana_ctl_sock)
+ctl() { vaahana_ctl "$CTL" "$@"; }
 fails=0
 ok() { echo "  ok $1"; }
 bad() { echo "  FAIL $1"; fails=$((fails+1)); }
@@ -142,7 +128,7 @@ EOS
 echo "== the stick, alice logged in"
 V "printf 'alice\n' > /atrium/sockets/ostiarius/active-session; : > /atrium/sockets/ostiarius/session-locked"; sleep 4
 before=$(V "sysctl -n kern.disks")
-mon "drive_add 0 if=none,id=scst$RUN,file=$IMG,format=raw" "device_add usb-storage,id=scs$RUN,drive=scst$RUN" | tr -d '\r' | grep -iE "error|fail" | sed 's/^/  qemu: /'
+ctl "usb-attach storage id=scs$RUN file=$IMG" 2>&1 | grep -iE "error|fail" | sed 's/^/  vaahana: /'
 sleep 12
 DA=$(V "sysctl -n kern.disks" | tr ' ' '\n' | grep '^da' | while read d; do echo " $before " | grep -q " $d " || echo $d; done | head -1)
 PART=${DA}s1; M=/media/$PART
@@ -264,7 +250,7 @@ V "mount -p | grep -q '$RN/media'" && bad "the grant outlived the app's jail" ||
 echo "== clean up"
 V "pkill -f scrinium; pkill -x limend; pkill -x frescod; umount $RF/sock; umount $RF/tmp/sc; umount $RF/atrium/home; umount $RF/atrium/workspaces; umount $RF/atrium/sockets/arca 2>/dev/null; $JC $JS remove $JF >/dev/null; rm -rf /tmp/sc-home"
 V "sed -i '' '/ org.atrium.scrinium\$/d; / org.test.notes\$/d' $REG; rm -rf $APPS/org.atrium.scrinium $APPS/org.test.notes"
-mon "device_del scs$RUN" >/dev/null; sleep 4
+ctl "usb-detach scs$RUN" >/dev/null; sleep 4
 for f in frescod limend scrinium picker demo demo2 demo3 demo4; do get /tmp/sc/$f.log "$OUT/$f.log" 2>/dev/null; done
 echo "scrinium: $fails failed"
 exit $fails

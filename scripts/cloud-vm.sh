@@ -162,9 +162,16 @@ boot() {
         return
     fi
     vaahana_cmd_args
+    CTL_SOCK="${VAAHANA_CTL:-$VMDIR/ctl.sock}"
+    CTL_ARGS=""
+    if [ "$CTL_SOCK" != none ]; then
+        rm -f "$CTL_SOCK"
+        CTL_ARGS="--control $CTL_SOCK"
+    fi
     # shellcheck disable=SC2086
     "$VAAHANA_BIN" "$VAAHANA_CMD_MODE" \
         $VAAHANA_MODE_ARGS \
+        $CTL_ARGS \
         ${VAAHANA_EXTRA:-} \
         < /dev/null > "$VMDIR/vaahana.log" 2>&1 &
     vmm_pid=$!
@@ -443,7 +450,7 @@ disposable_cleanup() {
         echo "Vaahana exited abnormally; VM state kept in $VMDIR" >&2
         exit 1
     fi
-    rm -f "$VMDIR/vaahana.pid"
+    rm -f "$VMDIR/vaahana.pid" "${VAAHANA_CTL:-$VMDIR/ctl.sock}"
     if ! python3 "$ROOT/scripts/disposable-vm-cleanup.py" "$VMDIR" vm.raw; then
         result=1
     fi
@@ -461,7 +468,7 @@ case "${1:-}" in
                    [ $(( $(date +%s) - t0 )) -gt 180 ] && { kill "$vpid" 2>/dev/null || :; break; }
                    sleep 2
                done
-               rm -f "$VMDIR/vaahana.pid"
+               rm -f "$VMDIR/vaahana.pid" "${VAAHANA_CTL:-$VMDIR/ctl.sock}"
            fi
            echo "  down" ;;
     e2e)   e2e ;;

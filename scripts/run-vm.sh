@@ -8,10 +8,17 @@
 #   run-vm.sh --daemon                # background to $VMDIR/vaahana.log
 #   run-vm.sh --extra-disk PATH       # attach an extra virtio raw/tar disk
 #   run-vm.sh --hostfwd HOST:GUEST    # extra TCP forward (2222:22 is always added)
+#   run-vm.sh --pci                   # expose PCIe ECAM + GICv2m (default on amd64)
+#   run-vm.sh --hda [none|wav:PATH]   # attach Intel HDA audio device (aliases: --audio)
+#   run-vm.sh --xhci                  # attach PCIe xHCI 1.1 USB controller
+#   run-vm.sh --usb SPEC              # attach virtual or host USB device (repeatable)
+#   run-vm.sh --nvme PATH             # attach PCIe NVMe raw disk
+#   run-vm.sh --gpu-2d [WxH]          # attach headless 2D virtio-gpu
+#   run-vm.sh --gpu-dump PATH         # with --gpu-2d, write latest frame PPM
+#   run-vm.sh --control SOCK          # control Unix socket (default: $VMDIR/ctl.sock; none disables)
 #   ARCH=amd64 run-vm.sh --carillon   # attach ivshmem-doorbell on /tmp/carillon.sock
 #   ARCH=amd64 run-vm.sh --gpu        # attach ivshmem-doorbell on /tmp/fresco-shmem.sock
 #   ARCH=amd64 run-vm.sh --gdb PORT   # RSP debug stub on 127.0.0.1:PORT
-#   ARCH=amd64 run-vm.sh --control S  # Vaahana control unix socket
 #   ARCH=amd64 run-vm.sh --tpm-state D
 #
 # Environment:
@@ -20,6 +27,7 @@
 #   MEM          RAM (default: 4G for arm64 and amd64;
 #                plain integer treated as MiB)
 #   VMDIR        default: $HOME/atrium-vm (aarch64) or $HOME/atrium-vm-amd64
+#   VAAHANA_CTL  control Unix socket (default: $VMDIR/ctl.sock; 'none' disables)
 #   VAAHANA_DISK explicit root disk raw image
 #   VM_SSH_PORT  default: 2222
 #   VAAHANA_BIN / VAAHANA_UEFI_ARM64 / VAAHANA_UEFI_X86 / VAAHANA_EXTRA
@@ -72,10 +80,20 @@ fi
 
 VM_SSH_PORT="${VM_SSH_PORT:-2222}"
 ALL_DISKS="${ALL_DISKS:-0}"
+VAAHANA_CTL="${VAAHANA_CTL:-$VMDIR/ctl.sock}"
 DAEMON=0
 EXTRA_DISK_ARGS=""
 HOSTFWD_ARGS="--hostfwd ${VM_SSH_PORT}:22"
+COMMON_EXTRA_ARGS=""
 X86_EXTRA_ARGS=""
+PCI_ADDED=0
+
+add_pci_once() {
+    if [ "$ARCH" = aarch64 ] && [ "$PCI_ADDED" = 0 ]; then
+        COMMON_EXTRA_ARGS="$COMMON_EXTRA_ARGS --pci"
+        PCI_ADDED=1
+    fi
+}
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -91,8 +109,53 @@ while [ "$#" -gt 0 ]; do
             HOSTFWD_ARGS="$HOSTFWD_ARGS --hostfwd $2"
             shift
             ;;
+        --pci)
+            add_pci_once
+            ;;
+        --hda)
+            add_pci_once
+            if [ "$#" -ge 2 ] && [ "${2#-}" = "$2" ]; then
+                COMMON_EXTRA_ARGS="$COMMON_EXTRA_ARGS --hda $2"
+                shift
+            else
+                COMMON_EXTRA_ARGS="$COMMON_EXTRA_ARGS --hda none"
+            fi
+            ;;
+        --audio)
+            add_pci_once
+            COMMON_EXTRA_ARGS="$COMMON_EXTRA_ARGS --hda none"
+            ;;
+        --xhci)
+            add_pci_once
+            COMMON_EXTRA_ARGS="$COMMON_EXTRA_ARGS --xhci"
+            ;;
+        --usb)
+            [ "$#" -ge 2 ] || { echo "error: --usb requires SPEC" >&2; exit 2; }
+            add_pci_once
+            COMMON_EXTRA_ARGS="$COMMON_EXTRA_ARGS --usb $2"
+            shift
+            ;;
+        --nvme)
+            [ "$#" -ge 2 ] || { echo "error: --nvme requires PATH" >&2; exit 2; }
+            add_pci_once
+            COMMON_EXTRA_ARGS="$COMMON_EXTRA_ARGS --nvme $2"
+            shift
+            ;;
+        --gpu-2d)
+            if [ "$#" -ge 2 ] && [ "${2#-}" = "$2" ]; then
+                COMMON_EXTRA_ARGS="$COMMON_EXTRA_ARGS --gpu $2"
+                shift
+            else
+                COMMON_EXTRA_ARGS="$COMMON_EXTRA_ARGS --gpu"
+            fi
+            ;;
+        --gpu-dump)
+            [ "$#" -ge 2 ] || { echo "error: --gpu-dump requires PATH" >&2; exit 2; }
+            COMMON_EXTRA_ARGS="$COMMON_EXTRA_ARGS --gpu-dump $2"
+            shift
+            ;;
         --gpu)
-            [ "$ARCH" = amd64 ] || { echo "error: --gpu (ivshmem) requires ARCH=amd64" >&2; exit 2; }
+            [ "$ARCH" = amd64 ] || { echo "error: --gpu (ivshmem) requires ARCH=amd64 (use --gpu-2d for virtio-gpu)" >&2; exit 2; }
             SOCK="/tmp/fresco-shmem.sock"
             [ -S "$SOCK" ] || { echo "error: $SOCK not found" >&2; exit 1; }
             X86_EXTRA_ARGS="$X86_EXTRA_ARGS --ivshmem $SOCK"
@@ -113,9 +176,8 @@ while [ "$#" -gt 0 ]; do
             fi
             ;;
         --control)
-            [ "$ARCH" = amd64 ] || { echo "error: --control requires ARCH=amd64" >&2; exit 2; }
             [ "$#" -ge 2 ] || { echo "error: --control requires SOCKET" >&2; exit 2; }
-            X86_EXTRA_ARGS="$X86_EXTRA_ARGS --control $2"
+            VAAHANA_CTL="$2"
             shift
             ;;
         --tpm-state)
@@ -124,12 +186,12 @@ while [ "$#" -gt 0 ]; do
             X86_EXTRA_ARGS="$X86_EXTRA_ARGS --tpm-state $2"
             shift
             ;;
-        --venus|--bochs|--ramfb|--display|--tablet|--audio|--gpusim|--virtio-gpu)
+        --venus|--bochs|--ramfb|--display|--tablet|--gpusim|--virtio-gpu)
             echo "error: '$1' was a QEMU-specific flag; Vaahana does not support it" >&2
             exit 2
             ;;
         -h|--help)
-            sed -n '2,28p' "$0"
+            sed -n '2,35p' "$0"
             exit 0
             ;;
         *)
@@ -166,6 +228,11 @@ if [ -f "$VMDIR/vaahana.pid" ] && kill -0 "$(cat "$VMDIR/vaahana.pid" 2>/dev/nul
     exit 1
 fi
 
+if [ "$VAAHANA_CTL" != none ]; then
+    rm -f "$VAAHANA_CTL"
+    COMMON_EXTRA_ARGS="$COMMON_EXTRA_ARGS --control $VAAHANA_CTL"
+fi
+
 taskpolicy -B -p $$ 2>/dev/null || true
 
 set --
@@ -188,7 +255,7 @@ fi
 
 if [ "$DAEMON" = 1 ]; then
     # shellcheck disable=SC2086
-    "$@" $EXTRA_DISK_ARGS $HOSTFWD_ARGS $X86_EXTRA_ARGS ${VAAHANA_EXTRA:-} \
+    "$@" $EXTRA_DISK_ARGS $HOSTFWD_ARGS $COMMON_EXTRA_ARGS $X86_EXTRA_ARGS ${VAAHANA_EXTRA:-} \
         < /dev/null > "$VMDIR/vaahana.log" 2>&1 &
     vpid=$!
     printf '%s\n' "$vpid" > "$VMDIR/vaahana.pid"
@@ -198,5 +265,5 @@ if [ "$DAEMON" = 1 ]; then
 else
     printf '%s\n' "$$" > "$VMDIR/vaahana.pid"
     # shellcheck disable=SC2086
-    exec "$@" $EXTRA_DISK_ARGS $HOSTFWD_ARGS $X86_EXTRA_ARGS ${VAAHANA_EXTRA:-}
+    exec "$@" $EXTRA_DISK_ARGS $HOSTFWD_ARGS $COMMON_EXTRA_ARGS $X86_EXTRA_ARGS ${VAAHANA_EXTRA:-}
 fi

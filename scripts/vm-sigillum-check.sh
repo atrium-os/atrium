@@ -1,12 +1,10 @@
 #!/bin/sh
 # Sigillum S2 gate (docs/spec/sigillum.md §16.2): a USB security key through
 # a per-key driver jail and the jailed broker, end to end. Runs on the HOST
-# of the cloud amd64 VM (scripts/cloud-vm.sh), started with QEMU's emulated
-# U2F key (the atrium-os/qemu fork built against libu2f-emu, with
-# scripts/qemu-patches applied; see scripts/build-qemu.sh) and a keyboard:
+# of the cloud amd64 VM (scripts/cloud-vm.sh), started with Vaahana's emulated
+# U2F key and a keyboard:
 #
-#   ARCH=amd64 QEMU_BIN=~/qemu-atrium/build/qemu-system-x86_64 \
-#     QEMU_EXTRA="-device qemu-xhci -device usb-kbd -device u2f-emulated" \
+#   ARCH=amd64 VAAHANA_EXTRA="--xhci --usb hid:kbd --usb u2f" \
 #     sh scripts/cloud-vm.sh up
 #   sh scripts/vm-sigillum-check.sh [TACTUSD]
 #
@@ -38,14 +36,14 @@
 #     after three wrong passcodes (each checked by PAM, through ostiarius
 #     and portcullisd), signs once the right one is typed, and the next
 #     use asks again;
-#   - a key hot-plugged through the QEMU monitor gets a jail from the devd
+#   - a key hot-plugged through Vaahana's control socket gets a jail from the devd
 #     path, and unplugging it removes that jail (and only that one).
 #
 # ARCH=aarch64 runs it against the arm64 VM instead (VMDIR ~/atrium-vm, the
 # Mac's HVF guest; its cross sysroot is $VMDIR/sysroot).
 #
-# SIGILLUM_REAL_KEY=1: a real key passed through by QEMU usb-host (on the Mac,
-# qemu as root: scripts/sigillum-fido-vm.sh). The ceremonies then run one by
+# SIGILLUM_REAL_KEY=1: a real key passed through by Vaahana `usb host:VID:PID`
+# (non-root via `hidapi` fallback: scripts/sigillum-fido-vm.sh). The ceremonies then run one by
 # one, each waiting until the file $GO_DIR/<step> exists (register, assert;
 # webauthn too with SIGILLUM_WEBAUTHN=1), so whoever touches the key is told
 # first; the hot-plug section, which adds emulated keys, is skipped. The
@@ -65,12 +63,10 @@ REAL=${SIGILLUM_REAL_KEY:-}
 GO_DIR=${GO_DIR:-/tmp/sigillum-go}
 K="-i $HOME/.ssh/fresco_bsd_ed25519 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
 V() { "$ROOT/scripts/vssh" "$@"; }
-mon() { python3 -I -c '
-import socket,sys,time
-s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])
-for c in sys.argv[2:]:
-    s.sendall(c.encode()+b"\n"); time.sleep(0.5)
-' "$VMDIR/mon.sock" "$@"; }
+# shellcheck source=lib/vaahana-ctl.sh
+. "$ROOT/scripts/lib/vaahana-ctl.sh"
+CTL=$(vaahana_ctl_sock)
+ctl() { vaahana_ctl "$CTL" "$@"; }
 fails=0
 ok() { echo "  ok $1"; }
 bad() { echo "  FAIL $1"; fails=$((fails+1)); }
@@ -360,10 +356,10 @@ grep -q "^next-use status=3 " $C && ok "the next use asks again (no passcode lef
 if [ -n "$REAL" ]; then echo "== hot-plug skipped (real key)"; echo "sigillum: $fails failed"; exit $fails; fi
 echo "== hot-plug and unplug a second key (devd path)"
 before=$(V 'jls -n name | grep -c "^name=atrium-sigillum-fido-"')
-mon "device_add u2f-emulated,id=fido9"; sleep 10
+ctl "usb-attach u2f id=fido9" >/dev/null; sleep 10
 J2=$(V "jls -n name | sed -n 's/^name=\\(atrium-sigillum-fido-[0-9]*\\)\$/\\1/p' | grep -vx '$J' | head -1")
 [ -n "$J2" ] && ok "hot-plugged key got $J2" || bad "no jail for the hot-plugged key ($before before)"
-mon "device_del fido9"; sleep 8
+ctl "usb-detach fido9" >/dev/null; sleep 8
 [ -n "$J2" ] && { V "jls -n name | grep -qx 'name=$J2'" && bad "$J2 still there after unplug" || ok "unplug removed $J2"; }
 V "jls -n name | grep -qx 'name=$J'" && ok "$J untouched" || bad "$J went away too"
 echo "sigillum: $fails failed"

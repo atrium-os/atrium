@@ -4,7 +4,7 @@
 # The delete-side twin of vm-crash-soak.sh. Per cycle: interleaved mkdir /
 # create / symlink / hardlink / rename (cross-dir and same-dir, plus a whole
 # directory move) under a continuous on-demand GC loop, left MOUNTED AND DIRTY,
-# then an abrupt QMP `quit` + relaunch, then remount + tessera-fsck.
+# then an abrupt `pkill -KILL vaahana` power cut + relaunch, then remount + tessera-fsck.
 #
 # WHAT THIS GUARDS (cd759fe9): every namespace-ADDING vop commits an inode
 # mutation and a dirent write as two separate steps, and they used to be
@@ -26,7 +26,7 @@
 #   CYCLES=30 sh scripts/vm-crash-soak-create.sh
 set -u
 BSD="$(cd "$(dirname "$0")/.." && pwd)"
-VSSH="$BSD/scripts/vssh"; SOCK=/tmp/qmp.sock
+VSSH="$BSD/scripts/vssh"
 CYCLES=${CYCLES:-30}; DEV=/dev/vtbd2; M=/mnt/scratch
 
 # ★ Gate on the module built from THIS tree unless told otherwise.
@@ -44,7 +44,7 @@ relaunch(){
   # ★ Redirect the SUBSHELL's own fds, not just run-vm.sh's. `( cmd & )`
   # forks this script, and that fork inherits OUR stdout — which, when a
   # suite driver pipes us, is the pipe. The fork then lives as long as
-  # QEMU and holds the write end open, so `tee` never sees EOF and the
+  # Vaahana and holds the write end open, so `tee` never sees EOF and the
   # driver hangs AFTER we have already exited. (That is what stalled the
   # suite between phases; `exit 0` alone could not fix it, because the
   # process holding the pipe was never this one.) setsid would also do

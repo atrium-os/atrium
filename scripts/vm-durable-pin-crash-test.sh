@@ -18,7 +18,7 @@
 # preflight keeps the reserve alive), so this drives it with test hooks:
 #   fault_commit_fail=2      commits on the scratch volume fail after the drains
 #   fault_pinscan_drain=1    run the scan + drain a failed flush's preflight does
-# then writes more to reuse whatever was released, cuts power (QMP quit), and
+# then writes more to reuse whatever was released, cuts power (`pkill -KILL vaahana`), and
 # after the reboot mounts (replay), re-reads all committed data, and fscks.
 #
 # PASS per round: mounted; committed data and checksummed files byte-exact; no
@@ -29,7 +29,7 @@
 set -u
 BSD="$(cd "$(dirname "$0")/.." && pwd)"
 ROUNDS=${ROUNDS:-3}
-VSSH="$BSD/scripts/vssh"; SOCK=/tmp/qmp.sock
+VSSH="$BSD/scripts/vssh"
 KEY="$HOME/.ssh/fresco_bsd_ed25519"
 SSHO="-i $KEY -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
 

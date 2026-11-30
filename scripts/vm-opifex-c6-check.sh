@@ -3,10 +3,10 @@
 # and firmware from the catalog, and dispensatord offering a catalog driver
 # for a USB device nobody drives.
 #
-# The VM needs a USB controller (hotplug goes through the QEMU monitor):
+# The VM needs a USB controller (hotplug goes through Vaahana's control socket):
 #
-#   QEMU_EXTRA="-device qemu-xhci" sh scripts/run-vm.sh                    # Mac (~/atrium-vm)
-#   ARCH=amd64 QEMU_EXTRA="-device qemu-xhci" sh scripts/cloud-vm.sh up    # cloud
+#   sh scripts/run-vm.sh --xhci                                   # Mac (~/atrium-vm)
+#   ARCH=amd64 VAAHANA_EXTRA="--xhci" sh scripts/cloud-vm.sh up   # cloud
 #   ARCH=aarch64 sh scripts/vm-opifex-c6-check.sh
 #
 # The catalog is a local folder (opifex sync <dir>) with the archives already
@@ -18,7 +18,7 @@
 #     library falls back to it for a kana and maps its file; a changed file
 #     is refused; uninstalled, its lines and folder are gone;
 #   - a layer from the catalog: in layers/<name>@<version>, then removed;
-#   - devices.idx after the sync; a QEMU MTP device (46f4:0004, no driver)
+#   - devices.idx after the sync; a virtual MTP device (46f4:0004, no driver)
 #     plugged in: dispensatord says the catalog has a driver for it;
 #   - the driver installed with its firmware: its devices.d file, its
 #     folder, the firmware folder; after a dispensatord restart its rule
@@ -32,12 +32,10 @@ set -- env
 set --
 K="-i $HOME/.ssh/fresco_bsd_ed25519 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
 V() { "$ROOT/scripts/vssh" "$@"; }
-mon() { python3 -I -c '
-import socket,sys,time
-s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])
-for c in sys.argv[2:]:
-    s.sendall(c.encode()+b"\n"); time.sleep(0.5)
-' "$VMDIR/mon.sock" "$@"; }
+# shellcheck source=lib/vaahana-ctl.sh
+. "$ROOT/scripts/lib/vaahana-ctl.sh"
+CTL=$(vaahana_ctl_sock)
+ctl() { vaahana_ctl "$CTL" "$@"; }
 fails=0
 ok() { echo "  ok $1"; }
 bad() { echo "  FAIL $1"; fails=$((fails+1)); }
@@ -45,8 +43,8 @@ check() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1: expected [$2] got [$3]
 die() { echo "  FAIL $1"; echo "opifex-c6: $((fails+1)) failed"; exit 1; }
 
 V true >/dev/null 2>&1 || die "the VM does not answer over ssh"
-V 'usbconfig list >/dev/null 2>&1' || die "the VM has no USB controller: boot it with QEMU_EXTRA=\"-device qemu-xhci\""
-[ -S "$VMDIR/mon.sock" ] || die "no QEMU monitor at $VMDIR/mon.sock"
+V 'usbconfig list >/dev/null 2>&1' || die "the VM has no USB controller: boot it with --xhci (or VAAHANA_EXTRA=\"--xhci\")"
+[ -S "$CTL" ] || die "no Vaahana control socket at $CTL"
 
 echo "=== cross-build"
 (cd "$ROOT/portcullis" && RUSTFLAGS="$CROSS_RUSTFLAGS" cargo build -q --release --target "$TARGET" -p opifex) || die "opifex cross-build"
@@ -180,12 +178,12 @@ RULES() { V "grep 'atrium-dispensatord: [0-9]* rules,' $DLOG | tail -1 | sed 's/
 R0=$(RULES)
 N0=$(V "wc -l < $DLOG" | tr -d '\r ')
 V "mkdir -p /tmp/c6mtp" >/dev/null
-mon "device_add usb-mtp,rootdir=/tmp,readonly=on,id=c6mtp" >/dev/null
+ctl "usb-attach mtp id=c6mtp rootdir=/tmp" >/dev/null
 sleep 8
 NEW() { V "tail -n +$((N0+1)) $DLOG"; }
 check "nobody drives it" "1" "$(NEW | grep -c '46f4:0004.*no driver and no rule' | awk '{print ($1>0)}')"
 check "dispensatord: the catalog has a driver" "1" "$(NEW | grep -c 'the catalog has a driver, org.atrium.driver.c6mtp' | awk '{print ($1>0)}')"
-mon "device_del c6mtp" >/dev/null; sleep 3
+ctl "usb-detach c6mtp" >/dev/null; sleep 3
 
 echo "=== the driver, with its firmware"
 DR=org.atrium.driver.c6mtp
@@ -195,7 +193,7 @@ check "its devices.d file, root's, 0644" "0 644" "$(V "stat -f '%u %Lp' /usr/loc
 check "its folder" "yes" "$(V "test -x /usr/local/libexec/atrium/drivers/$DR/c6mtp && echo yes")"
 V "service atrium-dispensatord onerestart >/dev/null 2>&1; sleep 3"
 N0=$(V "wc -l < $DLOG" | tr -d '\r ')
-mon "device_add usb-mtp,rootdir=/tmp,readonly=on,id=c6mtp" >/dev/null
+ctl "usb-attach mtp id=c6mtp rootdir=/tmp" >/dev/null
 sleep 8
 check "dispensatord loaded its rule" "$((R0+1))" "$(RULES)"
 check "its rule takes the device" "1" "$(NEW | grep 'c6mtp' | grep -vc 'the catalog has a driver' | awk '{print ($1>0)}')"
@@ -206,7 +204,7 @@ check "and no catalog offer this time" "0" "$(NEW | grep -c 'the catalog has a d
 check "jaild started the driver's jail" "1" "$(NEW | grep -c '> atrium-driver-c6mtp-.* via ' | awk '{print ($1>0)}')"
 check "the driver runs as its uid" "1" "$(V "ps -axo uid,command | grep -c '^ *61061 .*c6mtp 600'" | tr -d '\r ' | awk '{print ($1>0)}')"
 NEW | grep c6mtp | head -3 | sed 's/^/    /'
-mon "device_del c6mtp" >/dev/null; sleep 3
+ctl "usb-detach c6mtp" >/dev/null; sleep 3
 check "uninstall the driver" "1" "$(Q remove $DR | grep -c 'done')"
 check "uninstall the firmware" "1" "$(Q remove org.atrium.firmware.c6 | grep -c 'done')"
 check "all gone" "gone" "$(V "ls /usr/local/etc/atrium/devices.d/60-$DR.toml /usr/local/libexec/atrium/drivers/$DR /usr/local/share/atrium/firmware/c6fw 2>/dev/null | wc -l" | tr -d '\r ' | sed 's/^0$/gone/')"

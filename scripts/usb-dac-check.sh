@@ -1,8 +1,8 @@
 #!/bin/sh
 # Lyra on a REAL USB DAC passed through to the Mac's VM (usb-host-vm.sh).
 #
-#   sudo USB="08bb:27c4" sh scripts/usb-host-vm.sh   # VM with the DAC
-#   sh scripts/usb-dac-check.sh                       # as yourself
+#   USB="08bb:27c4" sh scripts/usb-host-vm.sh         # VM with the DAC
+#   sh scripts/usb-dac-check.sh
 #
 # For each sound card snd_uaudio attached (or DAC_UNITS="1 2", pcm units):
 # make it the default unit, start lyrad (_lyra) and choragusd (_choragus) as
@@ -11,12 +11,12 @@
 # device follows a stream that starts alone (lyra-hires.md §3), and lyrad
 # logs whether the period went out bit-perfect. SIGNAL=counter plays a
 # counter instead and checks it arrived exactly: in lyrad's dump, and, with
-# WAV=<host wav>, in what a qemu audiodev recorded (qemu-xhci-audio-check.sh). A person listens; the script
+# WAV=<host wav>, in what Vaahana recorded (qemu-xhci-audio-check.sh). A person listens; the script
 # checks what it can see:
 #   - the card is uaudio's, and lyrad opened it (sndstat shows lyrad's channel)
 #   - the samples lyrad sent held the tone for ~TONE_SECS (LYRA_DUMP)
 #   - the channel's underrun counter before and after (reported).
-# USB isochronous transfers go guest xHCI -> qemu -> libusb -> macOS, so an
+# USB isochronous transfers go guest xHCI -> Vaahana -> nusb -> macOS, so an
 # xrun or two at start is the transport, not lyrad; the count is reported.
 #
 # LYRA_PREBUILT=<dir> skips the cross-build. Release builds by default.
@@ -36,7 +36,7 @@ ok() { printf '  ok   %s\n' "$*"; }
 bad() { printf '  FAIL %s\n' "$*"; FAILS=$((FAILS + 1)); }
 v() { "$VSSH" "$@"; }
 
-v true >/dev/null 2>&1 || die "cannot reach the VM (sudo USB=vid:pid sh scripts/usb-host-vm.sh)"
+v true >/dev/null 2>&1 || die "cannot reach the VM (USB=vid:pid sh scripts/usb-host-vm.sh)"
 SYSTEM_LYRAD=0; v "jls name" 2>/dev/null | grep -qx atrium-lyrad && SYSTEM_LYRAD=1
 
 if [ -n "${LYRA_PREBUILT:-}" ]; then

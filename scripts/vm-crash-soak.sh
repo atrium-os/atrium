@@ -5,7 +5,7 @@
 # on), run a dirty workload — reflink copies + appends, `cp -R` of a source tree
 # and `rm -rf` of the previous one — under a continuous on-demand GC loop so the
 # epoch sweep, the publish mark and the pinscan swap all fire, then leave the
-# volume MOUNTED AND DIRTY and cut power with an abrupt QMP `quit` + relaunch.
+# volume MOUNTED AND DIRTY and cut power with an abrupt `pkill -KILL vaahana` + relaunch.
 # The devroot is cut too, so "did it boot" is part of every cycle. Then remount,
 # unmount and run tessera-fsck as the oracle.
 #
@@ -29,7 +29,7 @@
 #   CYCLES=50 PER=8 sh scripts/vm-crash-soak.sh
 set -u
 BSD="$(cd "$(dirname "$0")/.." && pwd)"
-VSSH="$BSD/scripts/vssh"; SOCK=/tmp/qmp.sock
+VSSH="$BSD/scripts/vssh"
 CYCLES=${CYCLES:-30}; PER=${PER:-8}
 DEV=/dev/vtbd2; M=/mnt/scratch; TREE=/usr/include
 
@@ -50,7 +50,7 @@ relaunch(){
   # ★ Redirect the SUBSHELL's own fds, not just run-vm.sh's. `( cmd & )`
   # forks this script, and that fork inherits OUR stdout — which, when a
   # suite driver pipes us, is the pipe. The fork then lives as long as
-  # QEMU and holds the write end open, so `tee` never sees EOF and the
+  # Vaahana and holds the write end open, so `tee` never sees EOF and the
   # driver hangs AFTER we have already exited. (That is what stalled the
   # suite between phases; `exit 0` alone could not fix it, because the
   # process holding the pipe was never this one.) setsid would also do

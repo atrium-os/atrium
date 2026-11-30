@@ -3,7 +3,7 @@
 # device, choragusd as _choragus, apps at registry uids, every result read back
 # from LYRA_DUMP (the exact samples lyrad sent the device).
 #
-#   QEMU_EXTRA="$(sh scripts/lyra-vm-check.sh qemu-args)" sh scripts/cloud-vm.sh up
+#   VAAHANA_EXTRA="$(sh scripts/lyra-vm-check.sh vaahana-args)" sh scripts/cloud-vm.sh up
 #   sh scripts/cloud-vm.sh lyra          # cross-builds, stages, runs this
 #
 # Checks (numbers are lyra-v1.md §8's):
@@ -54,10 +54,10 @@ CLOCK_DEVICE="${CLOCK_DEVICE:-0}"
 PROFILE=debug; [ -n "${LYRA_RELEASE:-}" ] && PROFILE=release
 FAILS=0
 
-if [ "${1:-}" = qemu-args ]; then
-    # QEMU's HDA codec with no host audio: the guest's snd_hda drives it at
-    # the device rate, and LYRA_DUMP is the ground truth.
-    echo "-audiodev none,id=snd0 -device intel-hda -device hda-output,audiodev=snd0"
+if [ "${1:-}" = vaahana-args ] || [ "${1:-}" = qemu-args ]; then
+    # Vaahana's PCI Intel HDA codec with no host audio: the guest's snd_hda
+    # drives it at the device rate, and LYRA_DUMP is the ground truth.
+    echo "--hda none"
     exit 0
 fi
 

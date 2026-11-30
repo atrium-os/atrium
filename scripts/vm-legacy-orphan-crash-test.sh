@@ -28,7 +28,7 @@
 set -u
 BSD="$(cd "$(dirname "$0")/.." && pwd)"
 ROUNDS=${ROUNDS:-2}; N=${N:-40}; MODE=${MODE:-race}
-VSSH="$BSD/scripts/vssh"; SOCK=/tmp/qmp.sock
+VSSH="$BSD/scripts/vssh"
 KEY="$HOME/.ssh/fresco_bsd_ed25519"
 SSHO="-i $KEY -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
 

@@ -6,7 +6,7 @@
 # stack deployed (scripts/deploy-portcullis.sh). Best with a sound card and a
 # USB controller:
 #
-#   ARCH=amd64 QEMU_EXTRA="-device qemu-xhci -device usb-kbd -device intel-hda -device hda-output" \
+#   ARCH=amd64 VAAHANA_EXTRA="--hda none --xhci --usb hid:kbd" \
 #     sh scripts/cloud-vm.sh up
 #   sh scripts/vm-devices-check.sh
 #
@@ -19,8 +19,8 @@
 #     /dev/dsp resolves there through sound(4)'s clone handler;
 #   - tactusd's devfs shows atkbd0 and bpsm0 when the machine has them;
 #   - neither service sees the other's nodes;
-#   - a USB sound card hot-plugged through the QEMU monitor is shown to lyrad
-#     within seconds, and is gone after unplugging; the first card stays.
+#   - a USB sound card hot-plugged through Vaahana's control socket is shown
+#     to lyrad within seconds, and is gone after unplugging; the first card stays.
 #
 # Ends "devices: N failed".
 set -u
@@ -29,12 +29,10 @@ VMDIR=${VMDIR:-$HOME/atrium-vm-amd64}
 TRIPLE=x86_64-unknown-freebsd
 K="-i $HOME/.ssh/fresco_bsd_ed25519 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
 V() { "$ROOT/scripts/vssh" "$@"; }
-mon() { python3 -I -c '
-import socket,sys,time
-s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])
-for c in sys.argv[2:]:
-    s.sendall(c.encode()+b"\n"); time.sleep(0.5)
-' "$VMDIR/mon.sock" "$@"; }
+# shellcheck source=lib/vaahana-ctl.sh
+. "$ROOT/scripts/lib/vaahana-ctl.sh"
+CTL=$(vaahana_ctl_sock)
+ctl() { vaahana_ctl "$CTL" "$@"; }
 fails=0
 ok() { echo "  ok $1"; }
 bad() { echo "  FAIL $1"; fails=$((fails+1)); }
@@ -90,7 +88,7 @@ echo "== lyrad"
 PCMS=$(V "sysctl -N dev.pcm 2>/dev/null | sed -n 's/^dev\.pcm\.\([0-9]*\)\.%desc\$/\1/p' | sort -u | tr '\n' ' '")
 echo "  sound cards: ${PCMS:-none}"
 if [ -z "$PCMS" ]; then
-  echo "  skip: no sound card (add -device intel-hda -device hda-output)"
+  echo "  skip: no sound card (boot with --hda none)"
 else
   for u in $PCMS; do
     V "test -e $L/dsp$u && test -e $L/mixer$u" && ok "lyrad sees dsp$u and mixer$u" || bad "lyrad lacks dsp$u/mixer$u ($(V "ls $L | tr '\n' ' '"))"
@@ -111,11 +109,11 @@ V "ls $T | grep -qE '^(dsp|mixer)'" && bad "tactusd sees sound nodes" || ok "tac
 
 echo "== hot-plug a USB sound card"
 before=$(V "ls $L | grep -c '^dsp[0-9]'")
-mon "device_add usb-audio,id=ua9"; sleep 10
+ctl "usb-attach audio id=ua9" >/dev/null; sleep 10
 after=$(V "ls $L | grep -c '^dsp[0-9]'")
 NEW=$(V "sysctl -N dev.pcm 2>/dev/null | sed -n 's/^dev\.pcm\.\([0-9]*\)\.%desc\$/\1/p' | sort -u | tail -1")
 if [ "$after" -gt "$before" ]; then ok "hot-plugged card shown to lyrad (dsp$NEW)"; else bad "no new dsp in lyrad's devfs ($before -> $after; host: $(V 'ls /dev | grep ^dsp | tr "\n" " "'))"; fi
-mon "device_del ua9"; sleep 6
+ctl "usb-detach ua9" >/dev/null; sleep 6
 gone=$(V "ls $L | grep -c '^dsp[0-9]'")
 [ "$gone" -eq "$before" ] && ok "unplugged card gone, the others stay ($gone)" || bad "after unplug lyrad has $gone dsp nodes, had $before"
 V 'cat /var/run/atrium/dispensator.state' | sed 's/^/  state: /'

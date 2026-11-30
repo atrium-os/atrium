@@ -1,11 +1,9 @@
 #!/bin/sh
 # Tactus T2 check (docs/spec/atrium-input.md §8): real USB HID through a
 # jailed tactusd into frescod and a window. Runs on the HOST of the cloud
-# amd64 VM (scripts/cloud-vm.sh), which must have been started with QEMU's
-# USB devices:
+# amd64 VM (scripts/cloud-vm.sh), started with Vaahana's USB devices:
 #
-#   ARCH=amd64 TCG_CPU=Haswell-noTSX QEMU_BIN=~/atrium-os/qemu/build/qemu-system-x86_64 \
-#     QEMU_EXTRA="-device qemu-xhci -device usb-kbd -device usb-tablet -device usb-mouse" \
+#   ARCH=amd64 VAAHANA_EXTRA="--xhci --usb hid:kbd --usb hid:tablet --usb hid:mouse" \
 #     sh scripts/cloud-vm.sh up
 #   sh scripts/vm-tactus-check.sh TACTUSD FRESCOD INPUT_PROBE
 #
@@ -14,12 +12,12 @@
 # atrium-tactusd jail (scripts/tactus-service.sh, devfs ruleset 26, the
 # jaild policy entries), starts it through portcullisd-bootstrap, runs a
 # headless frescod (no GPU needed) and the probe window, then types and
-# clicks through the QEMU monitor and checks what the window got:
+# clicks through Vaahana's control socket and checks what the window got:
 # keys with shift, a token on each press and none on releases or repeats,
 # a held key repeating, a click with a token, motion, a scroll, a hot-plugged keyboard
 # and frescod waiting for tactusd when it restarts. Ends "tactus: N failed".
 #
-# PS/2 (T4): start the VM with no USB input (QEMU_EXTRA=""), so QEMU's
+# PS/2 (T4): start the VM with no USB input (VAAHANA_EXTRA=""), so the
 # i8042 keyboard and mouse are the only ones, and pass tactus-console:
 #
 #   PS2=1 sh scripts/vm-tactus-check.sh TACTUSD FRESCOD INPUT_PROBE TACTUS_CONSOLE
@@ -70,12 +68,10 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 VMDIR=${VMDIR:-$HOME/atrium-vm-amd64}
 K="-i $HOME/.ssh/fresco_bsd_ed25519 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
 V() { "$ROOT/scripts/vssh" "$@"; }
-mon() { python3 -I -c '
-import socket,sys,time
-s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])
-for c in sys.argv[2:]:
-    s.sendall(c.encode()+b"\n"); time.sleep(0.5)
-' "$VMDIR/mon.sock" "$@"; }
+# shellcheck source=lib/vaahana-ctl.sh
+. "$ROOT/scripts/lib/vaahana-ctl.sh"
+CTL=$(vaahana_ctl_sock)
+ctl() { vaahana_ctl "$CTL" "$@"; }
 fails=0
 ok() { echo "  ok $1"; }
 bad() { echo "  FAIL $1"; fails=$((fails+1)); }
@@ -283,17 +279,18 @@ EOF
   exit $fails
 fi
 
-echo "== type and click (QEMU monitor)"
-mon "mouse_set 5" "sendkey shift-a" "sendkey b" "sendkey c 1500" "mouse_move 20 10" "mouse_button 1" "mouse_button 0" "mouse_move 0 0 2"
+echo "== type and click (Vaahana control)"
+# Note: Vaahana `sendkey` is press+release (no hold-duration yet) and `mouse-move` takes dx dy (no wheel dz yet).
+ctl "sendkey shift-a" "sendkey b" "sendkey c" "mouse-move 20 10" "mouse-button 1" "mouse-button 0" >/dev/null
 sleep 4
 if [ "$PS2" = 1 ]; then
   V 'grep -E "atkbd0|bpsm0" /var/log/atrium/atrium-tactusd.log | tail -4; grep tactus-console /var/log/messages | tail -3'
   V 'grep -q "device [0-9]* /dev/atkbd0" /var/log/atrium/atrium-tactusd.log' && ok "tactusd has atkbd0" || bad "tactusd has no atkbd0"
   V 'grep -q "device [0-9]* /dev/bpsm0" /var/log/atrium/atrium-tactusd.log' && ok "tactusd has bpsm0" || bad "tactusd has no bpsm0"
 else
-mon "device_add usb-kbd,id=tk2"; sleep 8
-mon "sendkey d"; sleep 3
-mon "device_del tk2"; sleep 5
+ctl "usb-attach hid id=tk2 kind=kbd" >/dev/null; sleep 8
+ctl "sendkey d" >/dev/null; sleep 3
+ctl "usb-detach tk2" >/dev/null; sleep 5
 fi
 V 'cat /tmp/probe.log' > /tmp/tactus-probe.log
 cat /tmp/tactus-probe.log | head -40
@@ -317,7 +314,7 @@ if [ "$PS2" = 1 ]; then
   V 'grep -c "atkbd0 to tactusd" /var/log/messages' | sed 's/^/  atkbd0 handed to tactusd times: /'
   sleep 4
 fi
-mon "sendkey e"; sleep 3
+ctl "sendkey e" >/dev/null; sleep 3
 V 'grep -q "usage=0x0008 pressed=1" /tmp/probe.log' && ok "input after tactusd restart" || bad "no input after tactusd restart"
 V 'echo $(ls /var/lib/atrium/jails/tactusd/dev)' | sed 's/^/  tactusd jail \/dev: /'
 V 'ls /var/lib/atrium/jails/frescod/dev 2>/dev/null | grep -c hidraw' | sed 's/^/  hidraw nodes in frescod jail devfs (needs a frescod jail restart to apply): /'

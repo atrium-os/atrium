@@ -18,7 +18,7 @@
 #
 # HOW: guest-reserve-exhaustion.sh crash-arm builds a small volume, commits a
 # set of checksummed files, starves reclaim (STARVE=1 by default) and starts
-# churn; this script polls the flush counters and cuts power (QMP quit) only
+# churn; this script polls the flush counters and cuts power (`pkill -KILL vaahana`) only
 # while flushes are failing (see the loop below), relaunches
 # the VM, and crash-verify mounts (journal replay), walks the tree, re-reads
 # the checksummed files, and fscks. Repeats CUTS times and STOPS AT THE FIRST
@@ -32,7 +32,7 @@
 set -u
 BSD="$(cd "$(dirname "$0")/.." && pwd)"
 CUTS=${CUTS:-5}; WARMUP=${WARMUP:-20}; POLL=${POLL:-3}; MAX_WAIT=${MAX_WAIT:-600}; MAX_SKIPS=${MAX_SKIPS:-$CUTS}; skipped=0
-VSSH="$BSD/scripts/vssh"; SOCK=/tmp/qmp.sock
+VSSH="$BSD/scripts/vssh"
 KEY="$HOME/.ssh/fresco_bsd_ed25519"
 SSHO="-i $KEY -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
 ENVS="PART_MB=${PART_MB:-256} STARVE=${STARVE:-1} SLOW_RECLAIM=${SLOW_RECLAIM:-0} PREFLIGHT=${PREFLIGHT:-1}"

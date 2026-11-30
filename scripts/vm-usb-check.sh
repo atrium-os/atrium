@@ -6,21 +6,20 @@
 # (scripts/cloud-vm.sh) with the Portcullis stack deployed and a USB
 # controller on the machine:
 #
-#   ARCH=amd64 QEMU_EXTRA="-device qemu-xhci" sh scripts/cloud-vm.sh up
+#   ARCH=amd64 VAAHANA_EXTRA="--xhci" sh scripts/cloud-vm.sh up
 #   sh scripts/vm-usb-check.sh
 #
 # It cross-builds jaild, atrium-dispensatord and a stand-in driver
 # (dispensator/examples/usb-probe.rs), installs them, and for the test only:
 # devfs ruleset 29 (basics only), a jaild pin for it (atrium-usbprobe-*,
 # grant_nodes ugen#.# and usb/#.#.0) and a devices.d file with two rules.
-# Then it hot-plugs through the QEMU monitor:
+# Then it hot-plugs through Vaahana's control socket:
 #
 #   - usb-audio (46f4:0002, which uaudio(4) claims): the rule has
 #     detach_kernel, so dispensatord detaches uaudio and starts the probe;
-#   - usb-ccid (class 0x0B, no kernel driver) when this QEMU has it: the
-#     nomatch path; then dispensatord is restarted and must find the reader
-#     again through usbconfig, since devinfo never lists an unclaimed USB
-#     interface.
+#   - usb-ccid (class 0x0B, no kernel driver): the nomatch path; then
+#     dispensatord is restarted and must find the reader again through
+#     usbconfig, since devinfo never lists an unclaimed USB interface.
 #
 # For each: the probe's jail is up and stays up (the probe exits, ending its
 # jail, unless it can open both nodes, read the device's ids, and sees no
@@ -35,30 +34,16 @@ VMDIR=${VMDIR:-$HOME/atrium-vm-amd64}
 TRIPLE=x86_64-unknown-freebsd
 K="-i $HOME/.ssh/fresco_bsd_ed25519 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
 V() { "$ROOT/scripts/vssh" "$@"; }
-# Monitor commands; prints QEMU's answers.
-mon() { python3 -I -c '
-import socket,sys,time
-s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.settimeout(0.5)
-def drain():
-    out=b""
-    try:
-        while True:
-            b=s.recv(4096)
-            if not b: break
-            out+=b
-    except socket.timeout: pass
-    return out
-drain()
-for c in sys.argv[2:]:
-    s.sendall(c.encode()+b"\n"); time.sleep(1)
-    sys.stdout.write(drain().decode(errors="replace"))
-' "$VMDIR/mon.sock" "$@"; }
+# shellcheck source=lib/vaahana-ctl.sh
+. "$ROOT/scripts/lib/vaahana-ctl.sh"
+CTL=$(vaahana_ctl_sock)
+ctl() { vaahana_ctl "$CTL" "$@"; }
 fails=0
 ok() { echo "  ok $1"; }
 bad() { echo "  FAIL $1"; fails=$((fails+1)); }
 
 V true >/dev/null 2>&1 || { echo "the VM does not answer over ssh (scripts/cloud-vm.sh up)"; echo "usb: 1 failed"; exit 1; }
-V 'usbconfig list >/dev/null 2>&1' || { echo "the VM has no USB controller (QEMU_EXTRA=\"-device qemu-xhci\")"; echo "usb: 1 failed"; exit 1; }
+V 'usbconfig list >/dev/null 2>&1' || { echo "the VM has no USB controller (VAAHANA_EXTRA=\"--xhci\")"; echo "usb: 1 failed"; exit 1; }
 
 echo "== cross-build"
 CROSS_RUSTFLAGS=$(cd "$ROOT" && ARCH=amd64 sh -c '. ./scripts/cloud-vm.sh >/dev/null; printf %s "$CROSS_RUSTFLAGS"' sh env)
@@ -181,20 +166,21 @@ gone() {
 
 RUN=$$
 # Leftovers of an earlier run that did not finish.
-mon "device_del usbgate-ccid" "device_del usbgate-aud" "device_del usbgate-mtp" >/dev/null 2>&1; sleep 2
+for d in usbgate-ccid usbgate-aud usbgate-mtp; do ctl "usb-detach $d" >/dev/null 2>&1 || true; done
+sleep 2
 
 echo "== usb-audio (uaudio claims it; detach_kernel)"
-mon "device_add usb-audio,id=usbgate-aud$RUN" | tr -d '\r' | grep -iE "error|warn" | sed 's/^/  qemu: /'
+ctl "usb-attach audio id=usbgate-aud$RUN" 2>&1 | grep -iE "error|warn" | sed 's/^/  vaahana: /'
 sleep 6
 if check usbtest-audio a; then
   V "grep -q 'kernel driver detached' /var/log/atrium/dispensatord.log" && ok "uaudio was detached first" || echo "  (no kernel driver had it: the nomatch path ran instead; is snd_uaudio loaded?)"
-  mon "device_del usbgate-aud$RUN" >/dev/null; gone
+  ctl "usb-detach usbgate-aud$RUN" >/dev/null; gone
 fi
 
 echo "== usb-ccid (no kernel driver)"
-out=$(mon "device_add usb-ccid,id=usbgate-ccid$RUN" | tr -d '\r')
+out=$(ctl "usb-attach ccid id=usbgate-ccid$RUN" 2>&1)
 if echo "$out" | grep -qiE "not a valid device|error"; then
-  echo "  skip: this QEMU has no usb-ccid ($(echo "$out" | grep -iE 'error|valid' | head -1))"
+  echo "  skip: usb-ccid attach error ($(echo "$out" | grep -iE 'error|valid' | head -1))"
 else
   sleep 6
   if check usbtest-ccid c; then
@@ -204,7 +190,7 @@ else
     V "jls -n name | grep -qx 'name=$J'" && ok "after a restart the reader has its jail again ($J)" || bad "after a restart no jail for $key: $(V "tail -4 /var/log/atrium/dispensatord.log | tr '\n' ';'")"
     echo "== the Devices list (§6.10)"
     MTP=no
-    mon "device_add usb-mtp,id=usbgate-mtp$RUN,rootdir=/tmp,readonly=on" | tr -d '\r' | grep -qiE "error|not a valid" || MTP=yes
+    ctl "usb-attach mtp id=usbgate-mtp$RUN rootdir=/tmp" 2>&1 | grep -qiE "error|not a valid" || MTP=yes
     sleep 6
     V '/usr/local/bin/atrium-dispensatord --devices' > /tmp/usbgate-devices 2>&1
     head -1 /tmp/usbgate-devices | grep -q '^ok ' && ok "root lists $(head -1 /tmp/usbgate-devices | cut -d' ' -f2) devices" || bad "list: $(head -3 /tmp/usbgate-devices | tr '\n' ';')"
@@ -212,13 +198,13 @@ else
     grep -q '^uhub0 usbus kernel uhub' /tmp/usbgate-devices && ok "the root hub: FreeBSD's driver" || bad "uhub0 line: '$(grep '^uhub0 ' /tmp/usbgate-devices)'"
     if [ $MTP = yes ]; then
       grep -E '^ugen[0-9.]+:0 usb nobody: no driver and no rule \[.*intclass=0x06' /tmp/usbgate-devices >/dev/null && ok "an MTP device: nobody's, no driver and no rule" || bad "MTP line: '$(grep 'intclass=0x06' /tmp/usbgate-devices)'"
-      mon "device_del usbgate-mtp$RUN" >/dev/null; sleep 4
+      ctl "usb-detach usbgate-mtp$RUN" >/dev/null; sleep 4
       V '/usr/local/bin/atrium-dispensatord --devices' | grep -q 'intclass=0x06' && bad "MTP still listed after unplug" || ok "unplugged: off the list"
     else
-      echo "  (no usb-mtp in this QEMU: the unclaimed line not checked)"
+      echo "  (usb-mtp unavailable: the unclaimed line not checked)"
     fi
     V "su -m nobody -c '/usr/local/bin/atrium-dispensatord --devices'" | grep -q 'status 2' && ok "nobody (no session) may not list it" || bad "a non-session user listed devices"
-    mon "device_del usbgate-ccid$RUN" >/dev/null; gone
+    ctl "usb-detach usbgate-ccid$RUN" >/dev/null; gone
   fi
 fi
 
