@@ -269,79 +269,66 @@ one. The devroot is a maintained-in-place image, so this setting exists only
 inside it. If the devroot is ever rebuilt, re-apply:
 `sysrc varmfs="NO"` (a backup of the prior file is at `/etc/rc.conf.pre-varmfs`).
 
-### Boot (no GPU server attached — smoke test)
+### Boot under Vaahana (default arm64 HVF, or ARCH=amd64)
 ```sh
-~/src/bsd/scripts/run-vm.sh
+~/src/bsd/scripts/run-vm.sh                 # arm64 HVF (SMP=4, MEM=4G, vaahana run)
+ARCH=amd64 ~/src/bsd/scripts/run-vm.sh      # amd64 (SMP=1, MEM=2G on Mac, vaahana x86-sys)
+sh ~/src/bsd/scripts/vaahana-mac-gate.sh    # 21-check disposable Mac gate (arm64 HVF default; ARCH=amd64 supported)
 ```
-- Boots with `-nographic`, serial on stdio.
-- HVF accel, 4 vCPU, 4 GiB RAM, GIC v3.
-- DHCP gives `10.0.2.15` (qemu user-net), gateway `10.0.2.2`.
-- SSH host-fwd: `localhost:2222 → guest:22`.
-- 9p share `bsd_share` exposes `~/src/bsd` to guest at `/mnt/host` (auto-mounts via fstab).
+- Serial console on stdio (or `$VMDIR/vaahana.log` with `--daemon`), zero QEMU dependency.
+- Default NAT network: guest gets `10.0.2.15`, gateway `10.0.2.2`, DNS `10.0.2.3`.
+- SSH host-fwd: `localhost:2222 → guest:22` (`VM_SSH_PORT` overrides).
+- Base images on Mac: `~/atrium-vm/vaahana-arm64/base.raw` (`arm64`) and `~/atrium-vm/vaahana-amd64/base.raw` (`amd64`).
 
-### Boot with GPU server attached
+### Boot with GPU/ivshmem server attached (`ARCH=amd64`)
 ```sh
 # Terminal 1 — start the GPU server first
 cd ~/src/fresco && cargo run --release
 
-# Terminal 2 — boot the VM with ivshmem-doorbell
-~/src/bsd/scripts/run-vm.sh --gpu
+# Terminal 2 — boot the amd64 VM with ivshmem-doorbell
+ARCH=amd64 ~/src/bsd/scripts/run-vm.sh --gpu
 ```
-The script aborts if `/tmp/fresco-shmem.sock` does not exist when `--gpu` is given.
+The script aborts if `/tmp/fresco-shmem.sock` does not exist when `--gpu` is given (`--carillon` uses `/tmp/carillon.sock`).
 
 ### SSH into running VM
 ```sh
 ~/src/bsd/scripts/vssh                    # interactive
 ~/src/bsd/scripts/vssh "uname -a"         # one-shot
-~/src/bsd/scripts/vssh "kldload p9fs; mount -t p9fs -o trans=virtio bsd_share /mnt/host"
 ```
-Key: `~/.ssh/fresco_bsd_ed25519`. Root password (for serial console fallback): `fresco`.
+Key: `~/.ssh/fresco_bsd_ed25519`. Root has no password on stock images (serial console or key-based SSH).
 
 ### Copy files to/from VM
-Two channels:
-- **9p share** — host's `~/src/bsd/` is the guest's `/mnt/host/`. Cross-compile binaries into `~/src/bsd/<crate>/target/...` on host; they appear in the VM at `/mnt/host/<crate>/target/...`.
 - **scp over the SSH forward** —
   ```sh
   scp -i ~/.ssh/fresco_bsd_ed25519 -P 2222 some-file root@localhost:/root/
   ```
-
-> ⚠️ **Do NOT `execve` a binary directly off the 9p mount — it panics p9fs.**
-> Running (especially several concurrent) binaries from `/mnt/host/.../target/...`
-> demand-pages them over 9p; `kern_execve → namei → p9fs_lookup → p9fs_vget_common
-> → vfs_hash_insert → vput_final → freevnode` hits a vnode double-free and the
-> kernel panics into ddb (`freevnode: ...`). Recovery: `python3 scripts/ddb_session.py
-> "reset"` (ZFS root reboots clean). **Copy binaries to local ZFS first, then run
-> them there:** `cp /mnt/host/<crate>/target/.../<bin> /root/wmtest/ && /root/wmtest/<bin>`.
-> Prefer `--release` cross-builds (≈5 MB vs ≈100 MB debug) — a single sequential
-> `cp` is far gentler on p9fs than concurrent execve mmap faults.
+- **Read-only stage tar on `/dev/vtbd1`** — automated runners (`scripts/vaahana-mac-gate.sh`) attach a 4096-byte-padded `.tar` as the second `--disk` and extract `/dev/vtbd1` directly in the guest.
 
 ### Shutdown
-**Always use `~/src/bsd/scripts/vshutdown`.** It finds whichever dev VM is running (Fresco or Tessera dev-root — any qemu from `external/qemu-build`), issues `shutdown -p now`, waits for QEMU to exit on its own (up to 60 s), and only escalates (SIGTERM, then SIGKILL; exit 1) if genuinely stuck. It refuses (exit 2) when more than one VM runs — `vssh` reaches only one — or when a `vm-*-test.sh` / crash-soak harness owns the VM: the harness would relaunch it, so stop the harness instead. `VSSH_CONNECT_TIMEOUT=30 vssh …` raises vssh's 3 s connect timeout (ssh keeps the first `-o`, so passing `-o ConnectTimeout` after it does nothing).
+**Always use `~/src/bsd/scripts/vshutdown`.** It finds whichever Vaahana dev VM is running (`vaahana run` or `vaahana x86-sys`), issues `sync; shutdown -p now` over SSH, waits for Vaahana to exit cleanly via PSCI `SYSTEM_OFF` / ACPI S5 (up to 60 s), and only escalates (`SIGTERM`, then `SIGKILL`; exit 1) if genuinely stuck. It refuses (exit 2) when more than one VM runs — `vssh` reaches only one — or when a `vm-*-test.sh`, `vm-crash-soak*.sh`, or `vaahana-mac-gate.sh` harness owns the VM. `VSSH_CONNECT_TIMEOUT=30 vssh …` raises vssh's 3 s connect timeout (ssh keeps the first `-o`, so passing `-o ConnectTimeout` after it does nothing).
 
-The dev VM root is on **ZFS** (since the 2026-05-09 rebuild — see §11 *Dev VM rebuild milestone*). ZFS imports cleanly after any unclean shutdown — no fsck, no qcow2 corruption from mid-write `kill -9`. The historical "UFS softdep flush + SIGKILL = lost cargo caches" failure mode is gone. `pkill -f qemu-system-aarch64` is now a safe-ish recovery, though `vshutdown` is still preferred for in-flight write hygiene.
-
-> **Never run `cargo build --release` (or any --release-profile cargo) inside the VM.** It hangs the guest hard every single time — SSH dies, only `kill -9 qemu` recovers, and that corrupts the qcow2. The 12 GB VM RAM is exhausted by rustc + LTO under HVF before swap reaches steady state. Even small crates trip this. Always cross-compile from the macOS host (§4); the host config in `~/src/bsd/.cargo/config.toml` already targets `aarch64-unknown-freebsd`. C builds in the VM are fine and stay there.
+> **Never run `cargo build --release` inside the VM.** Always cross-compile from the macOS/Linux host (§4) and stage binaries onto the guest via `scp` or a stage tar.
 
 ---
 
-## 3. QEMU command-line cheat-sheet
+## 3. Vaahana command-line cheat-sheet
 
-Built into `scripts/run-vm.sh`, but reference here for one-offs:
+Built into `scripts/run-vm.sh`, `scripts/cloud-vm.sh`, and `scripts/vaahana-mac-gate.sh`:
 
 ```sh
-~/src/bsd/external/qemu-build/build/qemu-system-aarch64 \
-  -accel hvf -cpu host -machine virt,gic-version=3 \
-  -smp 4 -m 12288 \
-  -drive if=pflash,format=raw,unit=0,file=~/src/bsd/vm/edk2-aarch64-code.fd,readonly=on \
-  -drive if=pflash,format=raw,unit=1,file=~/src/bsd/vm/edk2-arm-vars.fd \
-  -drive if=virtio,file=~/src/bsd/vm/vm.qcow2,format=qcow2,cache=writeback \
-  -device virtio-net-pci,netdev=net0 \
-  -netdev user,id=net0,hostfwd=tcp::2222-:22 \
-  -fsdev local,id=share,path=$HOME/src/bsd,security_model=none \
-  -device virtio-9p-pci,fsdev=share,mount_tag=bsd_share \
-  -nographic \
-  -chardev socket,path=/tmp/fresco-shmem.sock,id=ivshmem \
-  -device ivshmem-doorbell,vectors=2,chardev=ivshmem
+# arm64 native HVF on Apple Silicon:
+~/src/vaahana/target/release/vaahana run \
+  --kernel ~/src/vaahana/guest/uefi/vaahana-uefi.fd \
+  --smp 4 --mem 4G \
+  --disk ~/atrium-vm/vaahana-arm64/vm.raw \
+  --hostfwd 2222:22
+
+# x86-64 guest (translated under pptk+HVF on Apple Silicon with --smp 1 --mem <=3G; KVM/soft on Linux x86_64):
+~/src/vaahana/target/release/vaahana x86-sys \
+  --firmware ~/src/vaahana/guest/uefi/vaahana-uefi-x86.fd --pci \
+  --smp 1 --mem 2G \
+  --disk ~/atrium-vm/vaahana-amd64/vm.raw \
+  --net --hostfwd 2222:22
 ```
 
 Key bits:
@@ -5080,43 +5067,38 @@ work also runs in Linux cloud sessions and on a remote R9700 box. This section
 is how to do that. What each workstream has reached is in
 [docs/STATUS.md](docs/STATUS.md).
 
-### 13.1 FreeBSD VM in a cloud session (`scripts/cloud-vm.sh`)
+### 13.1 FreeBSD VM under Vaahana (`scripts/cloud-vm.sh` & `scripts/vaahana-mac-gate.sh`)
 
-QEMU under **TCG** (no `/dev/kvm`: ~50–100× slower than HVF). Fine for jail,
-Portcullis and driver functional tests; never quote its timings as product
-numbers (a jail create+teardown is ~3 s here vs ~51 ms on the Mac). Needs
-`download.freebsd.org` in the environment's allowed domains.
+`scripts/cloud-vm.sh` uses **Vaahana** exclusively (QEMU removed): `vaahana run`
+on Apple Silicon HVF (`ARCH=aarch64` default, `SMP=4`, `MEM=4G`) and `vaahana x86-sys`
+for `ARCH=amd64` (`SMP=1`, `MEM=2G` on Apple Silicon; `--accel auto` on x86-64 Linux).
+Needs FreeBSD snapshot access when provisioning from scratch (reuses local
+`~/atrium-vm/vaahana-{arm64,amd64}/base.raw` via sparse `cp -c` clone when present).
 
 ```sh
-sh scripts/cloud-vm.sh setup   # ~12 min: apt pkgs, 16-CURRENT snapshot image, ssh over serial,
-                               #   sysroot pulled from the guest, Portcullis stack deployed
-sh scripts/cloud-vm.sh up      # boot an existing image, wait for ssh
+sh scripts/cloud-vm.sh setup   # base .raw image, first-boot ssh over serial, sysroot, Portcullis stack
+sh scripts/cloud-vm.sh up      # boot $VMDIR/vm.raw under Vaahana, wait for ssh
 sh scripts/cloud-vm.sh down    # clean poweroff
 sh scripts/cloud-vm.sh e2e     # navigator-jail-e2e.sh --quick on a synthetic page
 . scripts/cloud-vm.sh env      # exports CROSS_RUSTFLAGS + TARGET for cross-builds
+sh scripts/vaahana-mac-gate.sh # 21-check disposable Mac gate (arm64 HVF default; ARCH=amd64 supported)
 ```
 
 Run a gate with its own disposable guest using
 `sh scripts/cloud-vm.sh test sheets`, `test navigator-ui`, `test navigator-live`,
-or `test mail`. Start from a prepared, powered-off ZFS base in `VMDIR`.
-The runner uses a QCOW2 overlay and a private copy of the EFI variables.
-It uses SSH port 6222 by default. Set `ATRIUM_TEST_SSH_PORT` to a different
-unused port for concurrent runs. The printed evidence directory contains
-the gate transcript, QEMU and shutdown logs, and default screenshot outputs.
-Once QEMU exits cleanly, cleanup checks for dependent images and removes
-the disposable disk if unused. Add nonstandard image locations to
-`ATRIUM_VM_IMAGE_ROOTS` before the run. Custom Tessera harnesses can pass
-both their disposable `.qcow2` and `.raw` disk filenames to the cleanup
-helper after shutdown and evidence collection.
+or `test mail`. It clones `vm.raw` sparsely (`cp -c` on macOS, `--reflink=auto`
+on Linux) holding `/private/tmp/vaahana-mac-heavy.lock` on macOS, boots Vaahana
+on SSH port 6222 (`ATRIUM_TEST_SSH_PORT` overrides), collects logs/screenshots,
+powers off cleanly, and removes the disposable `vm.raw` via
+`scripts/disposable-vm-cleanup.py` (no `qemu-img` required for `.raw`).
 
 | knob | meaning |
 |---|---|
-| `ARCH=amd64` | x86_64 guest (q35 + OVMF), state in `~/atrium-vm-amd64`; default arm64 in `~/atrium-vm` |
-| `MEM`, `SMP` | guest RAM (default 8G) and CPUs |
+| `ARCH=aarch64\|amd64` | defaults to `aarch64` on arm64 hosts (`~/atrium-vm`), `amd64` on x86-64 (`~/atrium-vm-amd64`) |
+| `MEM`, `SMP` | guest RAM and CPUs (`4G` / `4` for arm64 Mac; `2G` / `1` for translated amd64 Mac; `8G` / host CPUs on Linux) |
 | `TESSERA_ROOT=1` | boot from `$VMDIR/devroot.img` (built by `scripts/build-tessera-devroot.sh`) |
-| `GPUSIM=1` + `QEMU_BIN` + `GPUSIM_DIR` | attach the gpusim RDNA4 PCI device (needs the atrium-os/qemu fork) |
-| `TCG_CPU` | amd64 CPU model; default Nehalem. Tier-2 x86 code needs AVX2: `TCG_CPU=Haswell-noTSX` with the fork QEMU |
-| `NETDEV_EXTRA` | appended to the slirp netdev (fixture networks, see 13.6) |
+| `VAAHANA_BASE_RAW` | pre-downloaded raw image to sparse-clone during `setup` |
+| `VAAHANA_EXTRA` | extra arguments passed to `vaahana` |
 
 Cross-building for the guest: `. scripts/cloud-vm.sh env`, then
 `RUSTFLAGS="$CROSS_RUSTFLAGS" cargo build --target "$TARGET" ...`. Never set

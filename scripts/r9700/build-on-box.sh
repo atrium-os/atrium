@@ -26,7 +26,7 @@ deps)
     apt-get update -q
     DEBIAN_FRONTEND=noninteractive apt-get install -y -q \
         clang-19 lld-19 llvm-19 llvm-19-dev libclang-19-dev flex bison libarchive-dev time \
-        qemu-system-x86 qemu-utils ovmf gdisk mtools dosfstools zstd xz-utils curl git \
+        gdisk mtools dosfstools zstd xz-utils curl git \
         build-essential pkg-config openssh-client python3 bc
     say "rust"
     command -v rustup >/dev/null || curl -fsS https://sh.rustup.rs | sh -s -- -y --profile minimal
@@ -49,8 +49,8 @@ build)
     say "gpu kmods"
     [ -d "$SRC/sys/rust" ] || sh "$ROOT/scripts/gpu-kmod-rust.sh" prepare > "$HOME/gpukmod.log" 2>&1
     sh "$ROOT/scripts/gpu-kmod-rust.sh" build >> "$HOME/gpukmod.log" 2>&1 || die "gpu kmods (see ~/gpukmod.log)"
-    say "helper VM (KVM)"
-    [ -f "$HOME/atrium-vm-amd64/vm.qcow2" ] || \
+    say "helper VM (Vaahana KVM)"
+    [ -f "$HOME/atrium-vm-amd64/vm.raw" ] || \
         ARCH=amd64 SETUP_VM_ONLY=1 sh "$ROOT/scripts/cloud-vm.sh" setup > "$HOME/vmsetup.log" 2>&1 || die "VM setup (see ~/vmsetup.log)"
     say "bundle"
     ARCH=amd64 sh "$ROOT/scripts/r9700/make-image.sh" 2>&1 | grep -v SCHILY | tee "$HOME/mkimg.log" | tail -4
@@ -73,12 +73,14 @@ testboot)
     dd if="$T/esp.img" of="$T/disk.img" bs=512 seek=2048 conv=notrunc status=none
     s3=$(sgdisk -i 3 "$T/disk.img" | awk '/First sector/ {print $3}')
     zstd -q -dc "$T/b/root.ufs.zst" | dd of="$T/disk.img" bs=512 seek="$s3" conv=notrunc,sparse status=none
-    cp /usr/share/OVMF/OVMF_VARS_4M.fd "$T/vars.fd"
-    qemu-system-x86_64 -enable-kvm -machine q35 -cpu host -smp 4 -m 4G -display none \
-        -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd -drive if=pflash,format=raw,file="$T/vars.fd" \
-        -drive file="$T/disk.img",format=raw,if=none,id=d0 -device nvme,drive=d0,serial=testboot \
-        -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2224-:22 -device e1000,netdev=n0,mac=52:54:00:12:34:56 \
-        -serial file:"$T/serial.log" -daemonize -pidfile "$T/qemu.pid"
+    VBIN="${VAAHANA_BIN:-$(command -v vaahana || echo "$HOME/src/vaahana/target/release/vaahana")}"
+    VUEFI="${VAAHANA_UEFI_X86:-$HOME/src/vaahana/guest/uefi/vaahana-uefi-x86.fd}"
+    [ -x "$VBIN" ] || die "vaahana binary not found: $VBIN"
+    [ -f "$VUEFI" ] || die "vaahana-uefi-x86.fd not found: $VUEFI"
+    "$VBIN" x86-sys --firmware "$VUEFI" --pci --smp 4 --mem 4G \
+        --nvme "$T/disk.img" --net --hostfwd 2224:22 \
+        < /dev/null > "$T/serial.log" 2>&1 &
+    printf '%s\n' "$!" > "$T/vaahana.pid"
     ok=0
     for i in $(seq 1 60); do
         if ssh -i "$HOME/.ssh/fresco_bsd_ed25519" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
@@ -88,7 +90,7 @@ testboot)
         fi
         sleep 5
     done
-    kill "$(cat "$T/qemu.pid")" 2>/dev/null || true
+    kill "$(cat "$T/vaahana.pid")" 2>/dev/null || true
     [ "$ok" = 1 ] || { tail -40 "$T/serial.log"; die "test boot: no ssh"; }
     echo "TESTBOOT OK ($B)"
     ;;

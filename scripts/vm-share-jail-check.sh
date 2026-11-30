@@ -7,8 +7,7 @@
 # socket and lets only _limen bind slots and only _share spend SHARE; the
 # share sheet runs as _share. Runs on the HOST:
 #
-#   ARCH=amd64 QEMU_BIN=$HOME/qemu-atrium/build/qemu-system-x86_64 TCG_CPU=Haswell-noTSX \
-#     sh scripts/cloud-vm.sh up
+#   sh scripts/cloud-vm.sh up   # (or ARCH=amd64 sh scripts/cloud-vm.sh up)
 #   sh scripts/vm-share-jail-check.sh [out-dir]
 #
 # Ends "share-jail: N failed".

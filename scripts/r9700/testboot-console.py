@@ -1,64 +1,106 @@
 #!/usr/bin/env python3
-"""Run commands on the KVM test-boot guest's serial console (root, no password).
+"""Run commands on the Vaahana test-boot guest's serial console (root, no password).
 
     python3 -I scripts/r9700/testboot-console.py 'cmd1' 'cmd2' ...
 
 Restarts the test-boot VM from ~/r9700-testboot (made by build-on-box.sh
-testboot) with its serial port on a unix socket, waits for login, logs in as
-root and prints each command's output. For when ssh into the guest fails.
+testboot) under Vaahana, waits for login, logs in as root and prints each
+command's output. For when ssh into the guest fails.
 """
-import os, socket, subprocess, sys, time
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
 
 T = os.path.expanduser("~/r9700-testboot")
-SOCK = os.path.join(T, "serial.sock")
+VAAHANA = os.environ.get("VAAHANA_BIN") or shutil.which("vaahana") or os.path.expanduser("~/src/vaahana/target/release/vaahana")
+UEFI = os.environ.get("VAAHANA_UEFI_X86") or os.path.expanduser("~/src/vaahana/guest/uefi/vaahana-uefi-x86.fd")
 
-def sh(cmd):
-    return subprocess.run(cmd, shell=True, capture_output=True, text=True)
-
-pid = os.path.join(T, "qemu.pid")
-if os.path.exists(pid):
-    sh(f"kill $(cat {pid}) 2>/dev/null; sleep 2")
-sh(f"pkill -f 'file={T}/disk.img' ; sleep 1; rm -f {SOCK}")
-subprocess.run([
-    "qemu-system-x86_64", "-enable-kvm", "-machine", "q35", "-cpu", "host", "-smp", "4", "-m", "4G",
-    "-display", "none",
-    "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
-    "-drive", f"if=pflash,format=raw,file={T}/vars.fd",
-    "-drive", f"file={T}/disk.img,format=raw,if=none,id=d0", "-device", "nvme,drive=d0,serial=testboot",
-    "-netdev", "user,id=n0,hostfwd=tcp:127.0.0.1:2224-:22",
-    "-device", "e1000,netdev=n0,mac=52:54:00:12:34:56",
-    "-chardev", f"socket,id=s0,path={SOCK},server=on,wait=off,logfile={T}/serial-console.log",
-    "-serial", "chardev:s0", "-daemonize", "-pidfile", pid], check=True)
-
-s = None
-for _ in range(60):
+pid_file = os.path.join(T, "vaahana.pid")
+if os.path.exists(pid_file):
     try:
-        s = socket.socket(socket.AF_UNIX); s.connect(SOCK); break
+        subprocess.run(["kill", open(pid_file).read().strip()], check=False)
+        time.sleep(2)
     except OSError:
-        time.sleep(1)
-s.settimeout(1)
+        pass
+subprocess.run(["pkill", "-f", f"{T}/disk.img"], check=False)
+time.sleep(1)
+
+proc = subprocess.Popen(
+    [
+        VAAHANA, "x86-sys", "--firmware", UEFI, "--pci", "--smp", "4", "--mem", "4G",
+        "--nvme", f"{T}/disk.img", "--net", "--hostfwd", "2224:22",
+    ],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+)
+with open(pid_file, "w") as pf:
+    pf.write(f"{proc.pid}\n")
+
+buf = bytearray()
+cond = threading.Condition()
+eof = False
+
+def reader_loop():
+    global eof
+    with open(f"{T}/serial-console.log", "wb") as logf:
+        while True:
+            chunk = os.read(proc.stdout.fileno(), 65536)
+            if not chunk:
+                with cond:
+                    eof = True
+                    cond.notify_all()
+                return
+            logf.write(chunk)
+            logf.flush()
+            with cond:
+                buf.extend(chunk)
+                cond.notify_all()
+
+threading.Thread(target=reader_loop, daemon=True).start()
 
 def read_for(sec):
-    out = b""; end = time.time() + sec
-    while time.time() < end:
-        try:
-            d = s.recv(65536)
-            if d: out += d
-        except socket.timeout:
-            pass
-    return out.decode(errors="replace")
+    end = time.monotonic() + sec
+    start = len(buf)
+    time.sleep(sec)
+    with cond:
+        return bytes(buf[start:]).decode(errors="replace")
 
-buf = ""
-deadline = time.time() + 600
-while "login:" not in buf and time.time() < deadline:
-    buf += read_for(5)
-if "login:" not in buf:
-    print(buf[-3000:]); sys.exit("no login prompt in 10 min")
-s.sendall(b"root\r"); read_for(4)
-s.sendall(b"stty cols 200; export TERM=dumb PS1='# '\r"); read_for(2)
+deadline = time.monotonic() + 600
+pos = 0
+while time.monotonic() < deadline:
+    with cond:
+        text = bytes(buf[pos:]).decode(errors="replace")
+        if "login:" in text:
+            break
+        if eof:
+            print(bytes(buf[-3000:]).decode(errors="replace"))
+            sys.exit("vaahana exited before login:")
+        cond.wait(timeout=2.0)
+else:
+    print(bytes(buf[-3000:]).decode(errors="replace"))
+    sys.exit("no login prompt in 10 min")
+
+proc.stdin.write(b"root\r")
+proc.stdin.flush()
+read_for(4)
+proc.stdin.write(b"stty cols 200; export TERM=dumb PS1='# '\r")
+proc.stdin.flush()
+read_for(2)
+
 for c in sys.argv[1:]:
-    s.sendall(c.encode() + b"; echo __END__\r")
-    out = ""; end = time.time() + 120
-    while out.count("__END__") < 2 and time.time() < end:
-        out += read_for(2)
+    start_len = len(buf)
+    proc.stdin.write(c.encode() + b"; echo __END__\r")
+    proc.stdin.flush()
+    end = time.monotonic() + 120
+    out = ""
+    while time.monotonic() < end:
+        with cond:
+            out = bytes(buf[start_len:]).decode(errors="replace")
+        if out.count("__END__") >= 2:
+            break
+        time.sleep(1)
     print(f"### {c}\n{out}")

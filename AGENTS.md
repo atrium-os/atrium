@@ -60,9 +60,9 @@ The long-form references are:
   See [docs/LANGUAGE-POLICY.md](docs/LANGUAGE-POLICY.md).
 - **Build on the host, never in the VM.** The VM is for running and testing.
   Never run `cargo build --release` (or any release-profile cargo) inside the
-  VM: it hangs the guest and `kill -9` of QEMU corrupts the qcow2.
-- **Never `execve` a binary off the 9p share** (`/mnt/host`): it panics p9fs.
-  Stage with `scp` and run from the guest's local disk.
+  VM: it can hang or exhaust guest memory.
+- **Stage binaries onto the guest via `scp` or read-only stage tar (`vaahana-mac-gate.sh`)**
+  and run from the guest's local disk; never `execve` a binary off a host share.
 - **Proof of concept: features over stability.** Target 16.0-CURRENT and use
   the native FreeBSD API rather than portable fallbacks.
 
@@ -101,19 +101,23 @@ sh scripts/core-host-tests.sh                     # Tessera core C tests, plain 
 
 ## The dev VM
 
-- Create disposable test VMs when a check needs them. After the run, shut
-  them down and remove their temporary disks once no remaining VM depends on
-  them. Keep logs, screenshots, and test results as evidence. Use
-  `scripts/cloud-vm.sh test` for the Sheets, Navigator, and Mail cloud gates.
-  Custom runners can call `scripts/disposable-vm-cleanup.py` with their run
-  directory and disk filenames after QEMU exits (see RUNBOOK).
-- `scripts/run-vm.sh` boots it, `scripts/vssh` runs commands in it,
-  `scripts/vshutdown` stops it. Always stop it with `vshutdown`.
-- **The Mac VM is shared by several agents working in parallel.** Don't boot,
-  reboot or stop it without an OK typed by Shankar (inside a Claude project,
-  ask the coordinator), and never stop a VM someone else started. `vshutdown` refuses when more than one VM runs or a
-  test harness owns the VM; stop the harness instead, since killing a harness
-  can relaunch or kill its VM.
+- Create disposable test VMs when a check needs them (under **Vaahana**, no
+  QEMU). On Apple Silicon macOS, use native **arm64 HVF** (`vaahana run`,
+  default) for regular checks and `ARCH=amd64` (`vaahana x86-sys`) for
+  x86-64 checks; hold `/private/tmp/vaahana-mac-heavy.lock` and clone raw
+  base images with `cp -c`. After the run, shut them down and remove their
+  temporary disks once no remaining VM depends on them. Keep logs,
+  screenshots, and test results as evidence. Use `scripts/cloud-vm.sh test`
+  for the Sheets, Navigator, and Mail gates and `scripts/vaahana-mac-gate.sh`
+  for the Apple Silicon Mac gate. Custom runners can call
+  `scripts/disposable-vm-cleanup.py` with their run directory and `.raw`
+  disk filenames after Vaahana exits (see RUNBOOK).
+- `scripts/run-vm.sh` boots it (`vaahana run` arm64 default; `ARCH=amd64` for
+  x86-64), `scripts/vssh` runs commands in it, `scripts/vshutdown` stops it.
+  Always stop it with `vshutdown`.
+- **Do not stop a VM someone else started** (`vshutdown` refuses when more
+  than one Vaahana VM runs or a test/gate harness owns the VM; stop the
+  harness instead).
 - `vssh` has a 3 s connect timeout and fails with empty output when the guest
   is busy; use `VSSH_CONNECT_TIMEOUT=30` for scripted work and check for a
   marker at the destination.
@@ -121,8 +125,9 @@ sh scripts/core-host-tests.sh                     # Tessera core C tests, plain 
   IST) deletes anything under `/tmp` (`/private/tmp`) not accessed for 3
   days. Long-lived build trees and VM base images live under `~/atrium-vm`
   or `~/src`, never `/tmp`.
-- In cloud sessions use `scripts/cloud-vm.sh` (QEMU under TCG; never quote its
-  timings as product numbers). See RUNBOOK §13.
+- `scripts/cloud-vm.sh` runs under Vaahana (`arm64` HVF default on Apple
+  Silicon; `vaahana x86-sys` with `--accel auto` on Linux). Never quote
+  translated or TCG timings as product numbers. See RUNBOOK §13.
 
 ## Handing work over
 

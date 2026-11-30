@@ -6,8 +6,7 @@
 # jclient) and vm-share-jail.sh (jaild, dispensatord, atrium-share-sftp,
 # users sg-unlock 50093 and sg-ui 65021):
 #
-#   ARCH=amd64 QEMU_BIN=$HOME/qemu-atrium/build/qemu-system-x86_64 TCG_CPU=Haswell-noTSX \
-#     QEMU_EXTRA="-device qemu-xhci" sh scripts/cloud-vm.sh up   # frescod needs AVX2
+#   sh scripts/cloud-vm.sh up   # (or ARCH=amd64 sh scripts/cloud-vm.sh up)
 #   sh scripts/vm-scrinium-connect.sh [out-dir]
 #
 # The server is an sshd on this host (port 2022, user `sharetest`), which

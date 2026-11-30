@@ -6,9 +6,7 @@
 # through portcullisd, each in a jail of its own. Runs on the HOST; ends
 # "apps-grid-jail: N failed".
 #
-#   TARGETS=x86_64-softmmu sh scripts/build-qemu.sh       (once)
-#   ARCH=amd64 QEMU_BIN=$HOME/qemu-atrium/build/qemu-system-x86_64 \
-#     TCG_CPU=Haswell-noTSX sh scripts/cloud-vm.sh up
+#   sh scripts/cloud-vm.sh up   # (or ARCH=amd64 sh scripts/cloud-vm.sh up)
 #   sh scripts/vm-apps-grid-jail-check.sh [out-dir]
 #
 # (frescod's Tier-2 renderer needs AVX2: hence Haswell-noTSX, which needs the
@@ -50,7 +48,7 @@ bad() { echo "  FAIL: $*"; fails=$((fails + 1)); }
 die() { echo "  FATAL: $*"; echo "apps-grid-jail: 1 failed"; exit 1; }
 
 g true || die "the VM does not answer over ssh"
-g "grep -q AVX2 /var/run/dmesg.boot" || die "the guest has no AVX2 (boot with TCG_CPU=Haswell-noTSX and the fork QEMU)"
+g "uname -m | grep -qxE 'arm64|aarch64' || grep -q AVX2 /var/run/dmesg.boot" || die "the guest has no AVX2 (use ARCH=amd64 sh scripts/cloud-vm.sh up)"
 
 echo "== cross-build"
 RF=$(cd "$ROOT" && sh -c '. ./scripts/cloud-vm.sh >/dev/null 2>&1; printf %s "$CROSS_RUSTFLAGS"' sh env)

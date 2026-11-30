@@ -4,8 +4,7 @@
 # the amd64 cloud VM. Runs on the HOST after cloud-vm.sh up (and the
 # open-files gate's users: alice, uid 1011). Ends "homes: N failed".
 #
-#   ARCH=amd64 QEMU_BIN=$HOME/qemu-atrium/build/qemu-system-x86_64 TCG_CPU=Haswell-noTSX \
-#     sh scripts/cloud-vm.sh up
+#   sh scripts/cloud-vm.sh up   # (or ARCH=amd64 sh scripts/cloud-vm.sh up)
 #   sh scripts/vm-homes-check.sh
 #
 # The app is home_probe (portcullisd's example): it reports its uid, whether

@@ -4,8 +4,7 @@
 # live headless frescod in the cloud amd64 VM, with real (injected) clicks.
 # Runs on the HOST after the VM is up:
 #
-#   ARCH=amd64 QEMU_BIN=$HOME/qemu-atrium/build/qemu-system-x86_64 TCG_CPU=Haswell-noTSX \
-#     sh scripts/cloud-vm.sh up
+#   sh scripts/cloud-vm.sh up   # (or ARCH=amd64 sh scripts/cloud-vm.sh up)
 #   sh scripts/vm-share-check.sh [out-dir]
 #
 # (frescod's compute renderer is x86-64-v3: on the default Nehalem CPU it

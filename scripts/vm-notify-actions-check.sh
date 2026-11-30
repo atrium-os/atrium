@@ -5,8 +5,7 @@
 # signed test apps (praeco-demo) in their jails; praecod runs on the host. Runs on the HOST; ends
 # "notify-actions: N failed".
 #
-#   ARCH=amd64 QEMU_BIN=$HOME/qemu-atrium/build/qemu-system-x86_64 \
-#     TCG_CPU=Haswell-noTSX sh scripts/cloud-vm.sh up
+#   sh scripts/cloud-vm.sh up   # (or ARCH=amd64 sh scripts/cloud-vm.sh up)
 #   sh scripts/vm-notify-actions-check.sh [out-dir]
 #
 # Checks: Chat (running, listening, with a window) posts "Ana: lunch on

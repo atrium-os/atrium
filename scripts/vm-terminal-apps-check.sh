@@ -106,9 +106,8 @@ V "mkdir -p /atrium/sockets/fresco; cd $B && env FRESCOD_SPLIT=0 FRESCOD_HEADLES
    daemon -f -o $B/frescod.log $B/frescod </dev/null"
 i=0; while [ $i -lt 60 ] && ! V "test -S /atrium/sockets/fresco/fresco.sock"; do sleep 2; i=$((i+1)); done
 V "chmod 666 $B/*.sock /atrium/sockets/fresco/fresco.sock"
-# Tier-2 rendering needs AVX2: on the default Nehalem TCG CPU frescod dies
-# of SIGILL at its first frame (boot with QEMU_BIN=<fork> TCG_CPU=Haswell-noTSX).
-V "grep -q AVX2 /var/run/dmesg.boot" || { bad "the VM's CPU has no AVX2: cloud-vm.sh down, then up with QEMU_BIN=\$HOME/qemu-atrium/build/qemu-system-x86_64 TCG_CPU=Haswell-noTSX"; echo "terminal-apps: $fails failed"; exit 1; }
+# Tier-2 rendering needs AVX2 on amd64 (Vaahana enables AVX2; arm64 uses native NEON).
+V "uname -m | grep -qxE 'arm64|aarch64' || grep -q AVX2 /var/run/dmesg.boot" || { bad "the VM's CPU has no AVX2: cloud-vm.sh down, then ARCH=amd64 sh scripts/cloud-vm.sh up"; echo "terminal-apps: $fails failed"; exit 1; }
 V "test -S $B/activation.sock" && ok "frescod is up" || { bad "frescod: $(V "tail -3 $B/frescod.log")"; echo "terminal-apps: $fails failed"; exit 1; }
 inj() { V "printf '%s\n' $(printf "'%s' " "$@") | nc -N -U $B/inject.sock" >/dev/null; }
 press() { inj "MOVE $1 $2" "BTN 1 1" "BTN 1 0"; sleep ${GAP:-4}; }

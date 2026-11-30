@@ -4,8 +4,7 @@
 # cloud-vm.sh up and the open-files gate's users (alice). Ends
 # "console: N failed".
 #
-#   ARCH=amd64 QEMU_BIN=$HOME/qemu-atrium/build/qemu-system-x86_64 TCG_CPU=Haswell-noTSX \
-#     QEMU_EXTRA="-device qemu-xhci" sh scripts/cloud-vm.sh up
+#   ARCH=amd64 sh scripts/cloud-vm.sh up   # or default arm64 on Vaahana HVF
 #   sh scripts/vm-console-check.sh [out-dir]
 #
 # Apps (all signed by the gate's publisher key):

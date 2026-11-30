@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
-"""Run the hardware-free M9 gate from first boot through poweroff."""
+"""Run the hardware-free M9 gate from first boot through poweroff under Vaahana."""
 import argparse
 import fcntl
 import hashlib
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import signal
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
 SNAPSHOTS = "https://download.freebsd.org/snapshots/VM-IMAGES/16.0-CURRENT/amd64"
-STOCK_IMAGE = re.compile(r"FreeBSD-16\.0-CURRENT-amd64-zfs-(?P<build>(?P<date>\d{8})-[0-9a-f]+-\d+)\.qcow2\.xz")
+FALLBACK_SNAPSHOTS = "https://ftp.nl.freebsd.org/pub/FreeBSD/snapshots/VM-IMAGES/16.0-CURRENT/amd64/Latest"
+STOCK_IMAGE = re.compile(r"FreeBSD-16\.0-CURRENT-amd64-zfs-(?P<build>(?P<date>\d{8})-[0-9a-f]+-\d+)\.raw\.xz")
 
 
 def fetch(url, destination=None):
@@ -35,43 +38,57 @@ def image_digest(path):
     return digest.hexdigest()
 
 
-def latest_image_name():
-    dates = re.findall(r'href="(\d{8})/"', fetch(f"{SNAPSHOTS}/"))
-    if not dates:
-        raise ValueError("no dated FreeBSD amd64 snapshots in the official index")
-    date = max(dates)
-    names = re.findall(r'href="([^"]+)"', fetch(f"{SNAPSHOTS}/{date}/"))
-    images = [match[0] for match in map(STOCK_IMAGE.fullmatch, names) if match and match["date"] == date]
-    if len(images) != 1:
-        raise ValueError(f"expected one stock amd64 ZFS qcow2 snapshot for {date}")
-    return images[0]
+def latest_image_source():
+    try:
+        dates = re.findall(r'href="(\d{8})/"', fetch(f"{SNAPSHOTS}/"))
+        if dates:
+            date = max(dates)
+            names = re.findall(r'href="([^"]+)"', fetch(f"{SNAPSHOTS}/{date}/"))
+            images = [match[0] for match in map(STOCK_IMAGE.fullmatch, names) if match and match["date"] == date]
+            if len(images) == 1:
+                m = STOCK_IMAGE.fullmatch(images[0])
+                return f"{SNAPSHOTS}/{date}", images[0], f"CHECKSUM.SHA256-{m['build']}"
+    except subprocess.SubprocessError:
+        pass
+    return FALLBACK_SNAPSHOTS, "FreeBSD-16.0-CURRENT-amd64-zfs.raw.xz", "CHECKSUM.SHA256"
 
 
 def prepare_image(cache, image):
     # Serialize discovery and publication so parallel first runs share a download.
     with (cache / ".m9-image.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        manifest_url = None
         if image is None:
-            images = list(cache.glob("FreeBSD-*-amd64-zfs-*.qcow2.xz"))
+            images = list(cache.glob("FreeBSD-*-amd64-zfs*.raw.xz"))
             if len(images) > 1:
                 raise ValueError("select one of the cached snapshots with --image")
             if images:
                 image = images[0]
             else:
-                image = cache / latest_image_name()
+                base_url, img_name, manifest_name = latest_image_source()
+                image = cache / img_name
+                manifest_url = f"{base_url}/{manifest_name}"
         elif not image.is_file():
             raise FileNotFoundError(image)
 
         stock = STOCK_IMAGE.fullmatch(image.name)
-        if not stock:  # Explicit, locally supplied image from a different build.
+        if not stock and image.name != "FreeBSD-16.0-CURRENT-amd64-zfs.raw.xz":
             return image, image_digest(image)
-        url = f"{SNAPSHOTS}/{stock['date']}"
-        manifest = cache / f"CHECKSUM.SHA256-{stock['build']}"
-        checksums = manifest.read_text() if manifest.is_file() else fetch(f"{url}/{manifest.name}")
-        entry = re.search(rf"^SHA256 \({re.escape(image.name)}\) = ([0-9a-f]{{64}})$", checksums, re.M)
+        if stock:
+            url = f"{SNAPSHOTS}/{stock['date']}"
+            manifest_name = f"CHECKSUM.SHA256-{stock['build']}"
+            manifest_url = manifest_url or f"{url}/{manifest_name}"
+        else:
+            url = FALLBACK_SNAPSHOTS
+            manifest_name = "CHECKSUM.SHA256-Latest"
+            manifest_url = manifest_url or f"{url}/CHECKSUM.SHA256"
+
+        manifest = cache / manifest_name
+        checksums = manifest.read_text() if manifest.is_file() else fetch(manifest_url)
+        entry = re.search(r"^SHA256 \((FreeBSD-16\.0-CURRENT-amd64-zfs(?:-[0-9]{8}-[0-9a-f]+-\d+)?\.raw\.xz)\) = ([0-9a-f]{64})$", checksums, re.M)
         if not entry:
             raise ValueError(f"missing exact SHA256 entry for {image.name}")
-        expected = entry[1]
+        expected = entry[2]
         if image.is_file():
             if image_digest(image) != expected:
                 raise ValueError(f"SHA256 mismatch for {image}")
@@ -118,39 +135,62 @@ def prepare_sysroot(cache, digest, ssh):
     return vmdir
 
 
-def provision(console, public_key):
-    """Commission SSH over the stock image's serial login, then enable rctl."""
-    pending = b""
+class SerialPipe:
+    def __init__(self, proc, log_path):
+        self.proc = proc
+        self.log_path = log_path
+        self.buf = bytearray()
+        self.cond = threading.Condition()
+        self.eof = False
+        threading.Thread(target=self._run, daemon=True).start()
 
-    def wait(pattern, seconds):
-        nonlocal pending
+    def _run(self):
+        fd = self.proc.stdout.fileno()
+        with open(self.log_path, "wb") as logf:
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    with self.cond:
+                        self.eof = True
+                        self.cond.notify_all()
+                    return
+                logf.write(chunk)
+                logf.flush()
+                with self.cond:
+                    self.buf.extend(chunk)
+                    if b"\x1b[6n" in self.buf:
+                        self.proc.stdin.write(b"\x1b[24;80R")
+                        self.proc.stdin.flush()
+                        self.buf = bytearray(self.buf.replace(b"\x1b[6n", b""))
+                    self.cond.notify_all()
+
+    def wait(self, pattern, seconds):
+        rx = re.compile(pattern)
         deadline = time.monotonic() + seconds
-        while time.monotonic() < deadline:
-            match = re.search(pattern, pending)
-            if match:
-                pending = pending[match.end():]
-                return
-            try:
-                chunk = console.recv(65536)
-            except socket.timeout:
-                continue
-            if not chunk:
-                raise RuntimeError("guest serial console closed")
-            pending += chunk
-            if b"\x1b[6n" in pending:
-                console.sendall(b"\x1b[24;80R")
-                pending = pending.replace(b"\x1b[6n", b"")
-        raise TimeoutError(f"serial console waiting for {pattern!r}")
+        with self.cond:
+            while True:
+                match = rx.search(self.buf)
+                if match:
+                    self.buf = bytearray(self.buf[match.end():])
+                    return
+                if self.eof:
+                    raise RuntimeError("guest serial console closed")
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError(f"serial console waiting for {pattern!r}")
+                self.cond.wait(timeout=min(rem, 1.0))
 
-    def send(line):
-        console.sendall(line.encode() + b"\r")
+    def send(self, line):
+        self.proc.stdin.write(line.encode() + b"\r")
+        self.proc.stdin.flush()
 
-    console.settimeout(1)
-    send("")
-    wait(rb"login: ", 600)
-    send("root")
-    wait(rb"# ", 45)
-    # Short writes avoid the stock console's long-line editing/redraw.
+
+def provision(serial, public_key):
+    """Commission SSH over the stock image's serial login, then enable rctl."""
+    serial.send("")
+    serial.wait(rb"login: ", 600)
+    serial.send("root")
+    serial.wait(rb"# ", 45)
     for line in [
         "install -d -m 0700 /root/.ssh",
         f"printf '%s' '{public_key[:40]}' > /root/.ssh/authorized_keys",
@@ -160,32 +200,48 @@ def provision(console, public_key):
         "echo 'PermitRootLogin prohibit-password' >> /etc/ssh/sshd_config",
         "echo kern.racct.enable=1 >> /boot/loader.conf",
     ]:
-        send(line)
-        wait(rb"# ", 60)
-    send("shutdown -r now")
+        serial.send(line)
+        serial.wait(rb"# ", 60)
+    serial.send("shutdown -r now")
 
 
-def firmware(qemu):
-    for code, variables in [
-        (qemu.parent.parent / "share/qemu/edk2-x86_64-code.fd",
-         qemu.parent.parent / "share/qemu/edk2-i386-vars.fd"),
-        (Path("/usr/share/OVMF/OVMF_CODE_4M.fd"), Path("/usr/share/OVMF/OVMF_VARS_4M.fd")),
-    ]:
-        if code.is_file() and variables.is_file():
-            return code, variables
-    raise RuntimeError("amd64 QEMU UEFI firmware and variable template missing")
+def resolve_vaahana():
+    env_bin = os.environ.get("VAAHANA_BIN")
+    if env_bin and os.access(env_bin, os.X_OK):
+        vaahana = env_bin
+    else:
+        for cand in [
+            Path.home() / "src/vaahana/target/release/vaahana",
+            Path.home() / "girivs82/vaahana/target/release/vaahana",
+        ]:
+            if cand.is_file() and os.access(cand, os.X_OK):
+                vaahana = str(cand)
+                break
+        else:
+            vaahana = shutil.which("vaahana")
+    if not vaahana:
+        raise RuntimeError("vaahana binary not found (set VAAHANA_BIN)")
+
+    env_uefi = os.environ.get("VAAHANA_UEFI_X86") or os.environ.get("VAAHANA_UEFI")
+    if env_uefi and Path(env_uefi).is_file():
+        uefi = env_uefi
+    else:
+        for cand in [
+            Path.home() / "src/vaahana/guest/uefi/vaahana-uefi-x86.fd",
+            Path.home() / "girivs82/vaahana/guest/uefi/vaahana-uefi-x86.fd",
+        ]:
+            if cand.is_file():
+                uefi = str(cand)
+                break
+        else:
+            raise RuntimeError("vaahana-uefi-x86.fd not found (set VAAHANA_UEFI_X86)")
+    return vaahana, uefi
 
 
 def boot_and_run(cache, image, digest, out):
-    qemu = shutil.which("qemu-system-x86_64")
-    if not qemu:
-        raise RuntimeError("install qemu-system-x86_64")
-    code, variables = firmware(Path(qemu).resolve())
-    # Allocate fresh writable state. Leave the input image and sysroot untouched.
-    with (out / "vm.qcow2").open("xb") as disk:
+    vaahana, uefi = resolve_vaahana()
+    with (out / "vm.raw").open("xb") as disk:
         subprocess.run(["xz", "-dc", image], stdout=disk, check=True)
-    subprocess.run(["qemu-img", "resize", "vm.qcow2", "+20G"], cwd=out, check=True)
-    shutil.copyfile(variables, out / "vars.fd")
     key = out / "guest-key"
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key], check=True)
     public_key = " ".join(key.with_suffix(".pub").read_text().split()[:2])
@@ -195,28 +251,23 @@ def boot_and_run(cache, image, digest, out):
     ssh = ["ssh", "-i", key, "-p", port, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
            "-o", "ConnectTimeout=4", "-o", "StrictHostKeyChecking=accept-new",
            "-o", f"UserKnownHostsFile={out / 'known_hosts'}", "root@127.0.0.1"]
-    command = [qemu, "-machine", "q35", "-accel", "tcg,thread=multi", "-cpu", "Haswell-noTSX",
-               "-smp", "4", "-m", "4096", "-display", "none",
-               "-drive", f"if=pflash,format=raw,unit=0,file={code},readonly=on",
-               "-drive", "if=pflash,format=raw,unit=1,file=vars.fd",
-               "-drive", "file=vm.qcow2,format=qcow2,if=virtio",
-               "-netdev", f"user,id=m9,hostfwd=tcp:127.0.0.1:{port}-:22",
-               "-device", "virtio-net-pci,netdev=m9",
-               "-chardev", "socket,id=console,path=serial.sock,server=on,wait=off,logfile=serial.log",
-               "-serial", "chardev:console", "-monitor", "unix:monitor.sock,server=on,wait=off"]
-    with (out / "qemu.log").open("w") as log:
-        vm = subprocess.Popen(command, cwd=out, stdout=log, stderr=log, start_new_session=True)
+
+    if platform.system() == "Darwin" and platform.machine() == "arm64":
+        smp, mem = "1", "2G"
+    else:
+        smp, mem = "4", "4G"
+
+    command = [
+        vaahana, "x86-sys", "--firmware", uefi, "--pci",
+        "--smp", smp, "--mem", mem,
+        "--disk", "vm.raw", "--net", "--hostfwd", f"{port}:22",
+    ]
+    vm = subprocess.Popen(command, cwd=out, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, start_new_session=True)
+    serial = SerialPipe(vm, out / "serial.log")
     ready = False
     try:
-        for _ in range(100):
-            if vm.poll() is not None:
-                raise RuntimeError("QEMU exited during startup; see qemu.log")
-            if (out / "serial.sock").is_socket():
-                break
-            time.sleep(0.1)
-        with socket.socket(socket.AF_UNIX) as console:
-            console.connect(str(out / "serial.sock"))
-            provision(console, public_key)
+        provision(serial, public_key)
         deadline = time.monotonic() + 600
         while time.monotonic() < deadline and vm.poll() is None:
             try:
@@ -266,30 +317,27 @@ def boot_and_run(cache, image, digest, out):
                 except subprocess.TimeoutExpired:
                     pass
             if not ssh_shutdown_sent and vm.poll() is None:
-                with socket.socket(socket.AF_UNIX) as monitor:
-                    monitor.settimeout(5)
-                    monitor.connect(str(out / "monitor.sock"))
-                    monitor.sendall(b"system_powerdown\n")
+                vm.terminate()
             try:
                 vm.wait(timeout=120)
             except subprocess.TimeoutExpired:
-                raise RuntimeError(f"poweroff timed out; QEMU pid {vm.pid}, disk and key retained in {out}")
+                raise RuntimeError(f"poweroff timed out; Vaahana pid {vm.pid}, disk and key retained in {out}")
         if vm.returncode != 0:
-            raise RuntimeError(f"QEMU exited with status {vm.returncode}; see {out}/qemu.log")
+            raise RuntimeError(f"Vaahana exited with status {vm.returncode}; see {out}/serial.log")
         print("Dedicated guest powered off.", flush=True)
-        subprocess.run(["python3", ROOT / "scripts/disposable-vm-cleanup.py", out, "vm.qcow2"],
+        subprocess.run(["python3", ROOT / "scripts/disposable-vm-cleanup.py", out, "vm.raw"],
                        check=True)
-        for name in ("guest-key", "guest-key.pub", "vars.fd"):
-            if name == "vars.fd" and (out / "vm.qcow2").exists():
-                continue
-            (out / name).unlink()
+        for name in ("guest-key", "guest-key.pub"):
+            p = out / name
+            if p.exists():
+                p.unlink()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cache", type=Path, default=Path(os.getenv("VMDIR", "~/atrium-vm-amd64")),
                         help="snapshot and sysroot cache (created on first run)")
-    parser.add_argument("--image", type=Path, help="select the stock .qcow2.xz when the cache has multiple snapshots")
+    parser.add_argument("--image", type=Path, help="select the stock .raw.xz when the cache has multiple snapshots")
     args = parser.parse_args()
     cache = args.cache.expanduser().resolve()
     cache.mkdir(parents=True, exist_ok=True)

@@ -35,9 +35,9 @@ SSHO="-i $KEY -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o Log
 
 wait_ready() { i=0; while [ $i -lt 60 ]; do timeout 15 $VSSH 'echo ready' 2>/dev/null | grep -q ready && return 0; i=$((i+1)); sleep 5; done; return 1; }
 power_cut_and_relaunch() {
-    echo quit | nc -U -w2 $SOCK >/dev/null 2>&1
-    i=0; while [ $i -lt 15 ]; do pgrep -f qemu-system-aarch64 >/dev/null || break; i=$((i+1)); sleep 2; done
-    pgrep -f qemu-system-aarch64 >/dev/null && pkill -9 -f qemu-system-aarch64; sleep 2
+    pkill -KILL -f '(^|/)vaahana (run|x86-sys)' >/dev/null 2>&1 || true
+    i=0; while [ $i -lt 15 ]; do pgrep -f '(^|/)vaahana (run|x86-sys)' >/dev/null || break; i=$((i+1)); sleep 2; done
+    pgrep -f '(^|/)vaahana (run|x86-sys)' >/dev/null && pkill -KILL -f '(^|/)vaahana (run|x86-sys)'; sleep 2
     ( cd "$BSD" && ./scripts/run-vm.sh >/tmp/dpin-boot.log 2>&1 </dev/null & ) >/dev/null 2>&1 </dev/null
     sleep 20
     wait_ready

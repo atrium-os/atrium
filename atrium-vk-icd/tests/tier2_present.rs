@@ -207,7 +207,7 @@ fn vk_app_renders_into_swapchain_image_then_present_round_trips_pixels() {
         flags: vk::PipelineShaderStageCreateFlags::empty(),
         stage: vk::ShaderStageFlags::VERTEX,
         module: vk::ShaderModule::from_raw(vs_mod),
-        p_name: b"main\0".as_ptr() as *const i8,
+        p_name: b"main\0".as_ptr() as *const std::ffi::c_char,
         p_specialization_info: std::ptr::null(),
         _marker: std::marker::PhantomData,
     };
@@ -217,7 +217,7 @@ fn vk_app_renders_into_swapchain_image_then_present_round_trips_pixels() {
         flags: vk::PipelineShaderStageCreateFlags::empty(),
         stage: vk::ShaderStageFlags::FRAGMENT,
         module: vk::ShaderModule::from_raw(fs_mod),
-        p_name: b"main\0".as_ptr() as *const i8,
+        p_name: b"main\0".as_ptr() as *const std::ffi::c_char,
         p_specialization_info: std::ptr::null(),
         _marker: std::marker::PhantomData,
     };
@@ -536,7 +536,7 @@ fn vk_app_multi_frame_loop_each_present_distinct() {
         flags: vk::PipelineShaderStageCreateFlags::empty(),
         stage: vk::ShaderStageFlags::VERTEX,
         module: vk::ShaderModule::from_raw(vs_mod),
-        p_name: b"main\0".as_ptr() as *const i8,
+        p_name: b"main\0".as_ptr() as *const std::ffi::c_char,
         p_specialization_info: std::ptr::null(),
         _marker: std::marker::PhantomData,
     };
@@ -546,7 +546,7 @@ fn vk_app_multi_frame_loop_each_present_distinct() {
         flags: vk::PipelineShaderStageCreateFlags::empty(),
         stage: vk::ShaderStageFlags::FRAGMENT,
         module: vk::ShaderModule::from_raw(fs_mod),
-        p_name: b"main\0".as_ptr() as *const i8,
+        p_name: b"main\0".as_ptr() as *const std::ffi::c_char,
         p_specialization_info: std::ptr::null(),
         _marker: std::marker::PhantomData,
     };

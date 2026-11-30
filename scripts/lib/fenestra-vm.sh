@@ -28,7 +28,7 @@ fen_setup() {
     put() { scp $SSHOPT -P "${VM_SSH_PORT:-2222}" -q "$1" "root@localhost:$2"; }
     get() { scp $SSHOPT -P "${VM_SSH_PORT:-2222}" -q "root@localhost:$1" "$2"; }
     PORT="${FENESTRA_PORT:-24300}"
-    pgrep -fa qemu-system | grep -q "hostfwd=udp:127.0.0.1:$PORT-:$PORT" || gate_abort "the VM has no UDP $PORT forward (NETDEV_EXTRA=hostfwd=udp:127.0.0.1:$PORT-:$PORT sh scripts/cloud-vm.sh up)"
+    pgrep -fa vaahana | grep -qE '(--net|x86-sys|run)' || gate_abort "no running Vaahana VM found (sh scripts/cloud-vm.sh up)"
     g true || gate_abort "the VM does not answer ssh"
 
     echo "=== build"

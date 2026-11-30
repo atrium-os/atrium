@@ -158,7 +158,7 @@ fn vk_app_hello_triangle_reaches_tier2_pixels() {
         flags: vk::PipelineShaderStageCreateFlags::empty(),
         stage: vk::ShaderStageFlags::VERTEX,
         module: vk::ShaderModule::from_raw(vs_mod),
-        p_name: b"main\0".as_ptr() as *const i8,
+        p_name: b"main\0".as_ptr() as *const std::ffi::c_char,
         p_specialization_info: std::ptr::null(),
         _marker: std::marker::PhantomData,
     };
@@ -168,7 +168,7 @@ fn vk_app_hello_triangle_reaches_tier2_pixels() {
         flags: vk::PipelineShaderStageCreateFlags::empty(),
         stage: vk::ShaderStageFlags::FRAGMENT,
         module: vk::ShaderModule::from_raw(fs_mod),
-        p_name: b"main\0".as_ptr() as *const i8,
+        p_name: b"main\0".as_ptr() as *const std::ffi::c_char,
         p_specialization_info: std::ptr::null(),
         _marker: std::marker::PhantomData,
     };
@@ -500,7 +500,7 @@ fn vk_app_push_constants_flow_into_fragment_shader() {
         flags: vk::PipelineShaderStageCreateFlags::empty(),
         stage: vk::ShaderStageFlags::VERTEX,
         module: vk::ShaderModule::from_raw(vs_mod),
-        p_name: b"main\0".as_ptr() as *const i8,
+        p_name: b"main\0".as_ptr() as *const std::ffi::c_char,
         p_specialization_info: std::ptr::null(),
         _marker: std::marker::PhantomData,
     };
@@ -510,7 +510,7 @@ fn vk_app_push_constants_flow_into_fragment_shader() {
         flags: vk::PipelineShaderStageCreateFlags::empty(),
         stage: vk::ShaderStageFlags::FRAGMENT,
         module: vk::ShaderModule::from_raw(fs_mod),
-        p_name: b"main\0".as_ptr() as *const i8,
+        p_name: b"main\0".as_ptr() as *const std::ffi::c_char,
         p_specialization_info: std::ptr::null(),
         _marker: std::marker::PhantomData,
     };

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Remove explicitly owned QCOW2 or raw disks after the runner reaps QEMU."""
+"""Remove explicitly owned raw or QCOW2 disks after the VMM runner exits."""
 import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -75,28 +76,34 @@ def remove_disks(run_dir, names, extra_roots=()):
     if not disks:
         return
 
-    roots = {root.resolve() for root in
-             (run_dir, Path(tempfile.gettempdir()), Path('/tmp'), Path('/var/tmp'),
-              Path.home() / 'atrium-vm', Path.home() / 'atrium-vm-amd64',
-              *extra_roots)}
+    qemu_img = shutil.which('qemu-img')
+    if any(path.suffix == '.qcow2' for path in disks) and not qemu_img:
+        raise ValueError('qemu-img is required to remove QCOW2 images safely')
+
     dependencies = {}
-    # Include every image, even an image whose own removal was requested.
-    # Leaving a backing chain intact is preferable to guessing its lifetime.
-    for image in qcow_disks(sorted(roots)):
-        info = disk_info(image, shared=True)
-        backing = info.get('full-backing-filename')
-        if backing:
-            target = image.parent / backing
-            try:
-                dependencies[disk_identity(target)] = image
-            except FileNotFoundError:
-                continue
+    if qemu_img:
+        roots = {root.resolve() for root in
+                 (run_dir, Path(tempfile.gettempdir()), Path('/tmp'), Path('/var/tmp'),
+                  Path.home() / 'atrium-vm', Path.home() / 'atrium-vm-amd64',
+                  *extra_roots)}
+        # Include every image, even an image whose own removal was requested.
+        # Leaving a backing chain intact is preferable to guessing its lifetime.
+        for image in qcow_disks(sorted(roots)):
+            info = disk_info(image, shared=True)
+            backing = info.get('full-backing-filename')
+            if backing:
+                target = image.parent / backing
+                try:
+                    dependencies[disk_identity(target)] = image
+                except FileNotFoundError:
+                    continue
 
     for path, identity in disks.items():
         if identity in dependencies:
             print(f'Kept {path} because {dependencies[identity]} depends on it.')
             continue
-        disk_info(path, image_format='raw' if path.suffix == '.raw' else 'qcow2')
+        if path.suffix == '.qcow2':
+            disk_info(path, image_format='qcow2')
         if disk_identity(path) != identity:
             raise ValueError(f'Disk changed during cleanup: {path}')
         path.unlink()

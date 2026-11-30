@@ -7,7 +7,7 @@
 # compiler's error lands in Problems and the gutter; a click on the problem
 # jumps to its line; the Terminal button opens proj's terminal; with clangd
 # on the workspace's PATH (the c-dev layer) a diagnostic comes from it too.
-# Runs on the HOST after cloud-vm.sh up (QEMU fork, TCG_CPU=Haswell-noTSX).
+# Runs on the HOST after cloud-vm.sh up (Vaahana).
 # CDEV=<c-dev layer tree> installs it first (build-c-dev-layer.sh's output);
 # RUST=<Rust layer tree> installs that too, makes proj a Rust workspace and
 # checks rust-analyzer on rs/main.rs. Its bin/cargo-atrium must be main's
@@ -214,7 +214,7 @@ EOS
 for a in $TERM_ID $ART; do V "su -m alice -c 'portcullis policy grant $a' >/dev/null 2>&1; portcullis policy grant --system $a >/dev/null 2>&1"; done
 
 echo "=== frescod"
-V "grep -q AVX2 /var/run/dmesg.boot" || { bad "the VM's CPU has no AVX2: cloud-vm.sh down, then up with QEMU_BIN=\$HOME/qemu-atrium/build/qemu-system-x86_64 TCG_CPU=Haswell-noTSX"; echo "artifex: $fails failed"; exit 1; }
+V "uname -m | grep -qxE 'arm64|aarch64' || grep -q AVX2 /var/run/dmesg.boot" || { bad "the VM's CPU has no AVX2: cloud-vm.sh down, then ARCH=amd64 sh scripts/cloud-vm.sh up"; echo "artifex: $fails failed"; exit 1; }
 V "mkdir -p /atrium/sockets/fresco; cd $B && env FRESCOD_SPLIT=0 FRESCOD_HEADLESS_PNG=$B/screen FRESCOD_SOCK=/atrium/sockets/fresco/fresco.sock FRESCOD_WM_SOCK=$B/wm.sock \
    FRESCOD_INPUT_SOCK=$B/inject.sock FRESCOD_ACTIVATION_SOCK=$B/activation.sock FRESCOD_SLOT_UIDS=0,65022 FRESCOD_DEV_CAPS=all \
    FRESCOD_INJECT_ACTIVATION=1 FRESCOD_TOKEN_LIFE_MS=${TOKEN_LIFE_MS:-15000} FRESCOD_ACTIVATION_UIDS=0,65042=prompt \

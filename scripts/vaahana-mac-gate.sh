@@ -1,16 +1,21 @@
 #!/bin/sh
-# vaahana-mac-gate.sh: run cross-built x86_64-unknown-freebsd Atrium test suites
-# inside a fresh disposable APFS clone under Vaahana on Apple Silicon macOS.
+# vaahana-mac-gate.sh: run cross-built FreeBSD Atrium test suites inside a
+# fresh disposable APFS clone under Vaahana on Apple Silicon macOS.
+#
+# Defaults to ARCH=aarch64 (native HVF via `vaahana run`, SMP=4). Set
+# ARCH=amd64 to run x86_64-unknown-freebsd (`vaahana x86-sys`, SMP=1).
 #
 # Usage:
 #   sh scripts/vaahana-mac-gate.sh [--skip-build]
 #
 # Environment overrides:
+#   ARCH          aarch64 (default) or amd64
 #   VAAHANA_BIN   default: $HOME/src/vaahana/target/release/vaahana
-#   VAAHANA_UEFI  default: $HOME/src/vaahana/guest/uefi/vaahana-uefi-x86.fd
-#   BASE_RAW      default: $HOME/atrium-vm/vaahana-amd64/base.raw
+#   VAAHANA_UEFI  default: vaahana-uefi.fd (arm64) or vaahana-uefi-x86.fd (amd64)
+#   BASE_RAW      default: $HOME/atrium-vm/vaahana-{arm64,amd64}/base.raw
+#   SYSROOT       default: <repo>/sysroot (arm64) or <repo>/sysroot-amd64 (amd64)
 #   VAAHANA_LOCK  default: /private/tmp/vaahana-mac-heavy.lock
-#   EVIDENCE_DIR  default: <repo>/scratch/vaahana-wave3-evidence
+#   EVIDENCE_DIR  default: <repo>/scratch/vaahana-gate-evidence
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -21,7 +26,7 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --skip-build) SKIP_BUILD=1 ;;
         -h|--help)
-            sed -n '2,13p' "$0"
+            sed -n '2,18p' "$0"
             exit 0
             ;;
         *)
@@ -32,51 +37,70 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 
+ARCH="${ARCH:-aarch64}"
+case "$ARCH" in
+    aarch64|arm64)
+        ARCH=aarch64
+        RUST_TARGET=aarch64-unknown-freebsd
+        SYSROOT="${SYSROOT:-$ROOT/sysroot}"
+        BASE_RAW="${BASE_RAW:-$HOME/atrium-vm/vaahana-arm64/base.raw}"
+        VAAHANA_UEFI="${VAAHANA_UEFI:-$HOME/src/vaahana/guest/uefi/vaahana-uefi.fd}"
+        ;;
+    amd64|x86_64)
+        ARCH=amd64
+        RUST_TARGET=x86_64-unknown-freebsd
+        SYSROOT="${SYSROOT:-$ROOT/sysroot-amd64}"
+        BASE_RAW="${BASE_RAW:-$HOME/atrium-vm/vaahana-amd64/base.raw}"
+        VAAHANA_UEFI="${VAAHANA_UEFI:-$HOME/src/vaahana/guest/uefi/vaahana-uefi-x86.fd}"
+        ;;
+    *)
+        echo "error: ARCH must be aarch64 or amd64" >&2
+        exit 2
+        ;;
+esac
+
 VAAHANA_BIN="${VAAHANA_BIN:-$HOME/src/vaahana/target/release/vaahana}"
-VAAHANA_UEFI="${VAAHANA_UEFI:-$HOME/src/vaahana/guest/uefi/vaahana-uefi-x86.fd}"
-BASE_RAW="${BASE_RAW:-$HOME/atrium-vm/vaahana-amd64/base.raw}"
 VAAHANA_LOCK="${VAAHANA_LOCK:-/private/tmp/vaahana-mac-heavy.lock}"
-EVIDENCE_DIR="${EVIDENCE_DIR:-$ROOT/scratch/vaahana-wave3-evidence}"
-SYSROOT="$ROOT/sysroot-amd64"
+EVIDENCE_DIR="${EVIDENCE_DIR:-$ROOT/scratch/vaahana-gate-evidence}"
 LLVM_STRIP="${LLVM_STRIP:-/opt/homebrew/opt/llvm/bin/llvm-strip}"
 
-# 21 checks: prereqs + 18 FreeBSD guest test suites + clean ACPI S5 poweroff + clone cleanup
+# 21 checks: prereqs + 18 FreeBSD guest test suites + clean poweroff + clone cleanup
 gate_begin vaahana-mac-gate 21
 
 [ -x "$VAAHANA_BIN" ] || gate_abort "VAAHANA_BIN missing or not executable: $VAAHANA_BIN"
 [ -f "$VAAHANA_UEFI" ] || gate_abort "VAAHANA_UEFI missing: $VAAHANA_UEFI"
 [ -f "$BASE_RAW" ] || gate_abort "BASE_RAW missing: $BASE_RAW"
 [ -f "$SYSROOT/usr/lib/Scrt1.o" ] && [ -f "$SYSROOT/libexec/ld-elf.so.1" ] \
-    || gate_abort "sysroot-amd64 incomplete in $SYSROOT"
+    || gate_abort "sysroot incomplete in $SYSROOT"
 [ -x "$LLVM_STRIP" ] || gate_abort "llvm-strip missing: $LLVM_STRIP"
-ok "prerequisites (vaahana, uefi, base.raw, sysroot-amd64, llvm-strip)"
+ok "prerequisites ($ARCH, vaahana, uefi, base.raw, sysroot, llvm-strip)"
 
 mkdir -p "$EVIDENCE_DIR"
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
-    (cd "$ROOT/praeco" && cargo test --no-run --target x86_64-unknown-freebsd --message-format=json-render-diagnostics > "$EVIDENCE_DIR/praeco-build.json") \
-        || gate_abort "cross-build praeco"
-    (cd "$ROOT/forum-shelf" && cargo test --no-run --target x86_64-unknown-freebsd --message-format=json-render-diagnostics > "$EVIDENCE_DIR/forum-shelf-build.json") \
-        || gate_abort "cross-build forum-shelf"
-    (cd "$ROOT/atrium-calendar" && cargo test --no-run --target x86_64-unknown-freebsd --message-format=json-render-diagnostics > "$EVIDENCE_DIR/atrium-calendar-build.json") \
-        || gate_abort "cross-build atrium-calendar"
-    (cd "$ROOT/portcullis" && cargo test -p opifex --no-run --target x86_64-unknown-freebsd --message-format=json-render-diagnostics > "$EVIDENCE_DIR/opifex-build.json") \
-        || gate_abort "cross-build opifex"
-    (cd "$ROOT/fresco-3d" && cargo test --no-run --target x86_64-unknown-freebsd --features vulkan-extension --message-format=json-render-diagnostics > "$EVIDENCE_DIR/fresco-3d-build.json") \
-        || gate_abort "cross-build fresco-3d"
-    (cd "$ROOT/atrium-spv-compile" && cargo build --target x86_64-unknown-freebsd) \
-        || gate_abort "cross-build atrium-spv-compile"
+    (cd "$ROOT/praeco" && cargo test --no-run --target "$RUST_TARGET" --message-format=json-render-diagnostics > "$EVIDENCE_DIR/praeco-build.json") \
+        || gate_abort "cross-build praeco ($RUST_TARGET)"
+    (cd "$ROOT/forum-shelf" && cargo test --no-run --target "$RUST_TARGET" --message-format=json-render-diagnostics > "$EVIDENCE_DIR/forum-shelf-build.json") \
+        || gate_abort "cross-build forum-shelf ($RUST_TARGET)"
+    (cd "$ROOT/atrium-calendar" && cargo test --no-run --target "$RUST_TARGET" --message-format=json-render-diagnostics > "$EVIDENCE_DIR/atrium-calendar-build.json") \
+        || gate_abort "cross-build atrium-calendar ($RUST_TARGET)"
+    (cd "$ROOT/portcullis" && cargo build -p opifex --bin opifex-check --bin opifex-fetch --target "$RUST_TARGET" && cargo test -p opifex --no-run --target "$RUST_TARGET" --message-format=json-render-diagnostics > "$EVIDENCE_DIR/opifex-build.json") \
+        || gate_abort "cross-build opifex ($RUST_TARGET)"
+    (cd "$ROOT/fresco-3d" && cargo test --no-run --target "$RUST_TARGET" --features vulkan-extension --message-format=json-render-diagnostics > "$EVIDENCE_DIR/fresco-3d-build.json") \
+        || gate_abort "cross-build fresco-3d ($RUST_TARGET)"
+    (cd "$ROOT/atrium-spv-compile" && cargo build --target "$RUST_TARGET") \
+        || gate_abort "cross-build atrium-spv-compile ($RUST_TARGET)"
     # Shared library (cdylib) must not link executable Scrt1.o.
-    (cd "$ROOT/atrium-vk-icd" && RUSTFLAGS="-C link-arg=--sysroot=$SYSROOT -C link-arg=-L$SYSROOT/lib -C link-arg=-L$SYSROOT/usr/lib -C link-arg=$SYSROOT/usr/lib/crti.o -C link-arg=$SYSROOT/usr/lib/crtbeginS.o -C link-arg=-lc -C link-arg=$SYSROOT/usr/lib/crtendS.o -C link-arg=$SYSROOT/usr/lib/crtn.o" cargo build --lib --target x86_64-unknown-freebsd --message-format=json-render-diagnostics > "$EVIDENCE_DIR/atrium-vk-icd-lib.json") \
-        || gate_abort "cross-build atrium-vk-icd cdylib"
-    (cd "$ROOT/atrium-vk-icd" && cargo test --no-run --target x86_64-unknown-freebsd --message-format=json-render-diagnostics > "$EVIDENCE_DIR/atrium-vk-icd-build.json") \
-        || gate_abort "cross-build atrium-vk-icd tests"
+    (cd "$ROOT/atrium-vk-icd" && RUSTFLAGS="-C link-arg=--sysroot=$SYSROOT -C link-arg=-L$SYSROOT/lib -C link-arg=-L$SYSROOT/usr/lib -C link-arg=$SYSROOT/usr/lib/crti.o -C link-arg=$SYSROOT/usr/lib/crtbeginS.o -C link-arg=-lc -C link-arg=$SYSROOT/usr/lib/crtendS.o -C link-arg=$SYSROOT/usr/lib/crtn.o" cargo build --lib --target "$RUST_TARGET" --message-format=json-render-diagnostics > "$EVIDENCE_DIR/atrium-vk-icd-lib.json") \
+        || gate_abort "cross-build atrium-vk-icd cdylib ($RUST_TARGET)"
+    (cd "$ROOT/atrium-vk-icd" && cargo test --no-run --target "$RUST_TARGET" --message-format=json-render-diagnostics > "$EVIDENCE_DIR/atrium-vk-icd-build.json") \
+        || gate_abort "cross-build atrium-vk-icd tests ($RUST_TARGET)"
 fi
 
 RESULTS_FILE="$EVIDENCE_DIR/gate-results.tsv"
 rm -f "$RESULTS_FILE"
 
-python3 - "$ROOT" "$VAAHANA_BIN" "$VAAHANA_UEFI" "$BASE_RAW" "$VAAHANA_LOCK" "$EVIDENCE_DIR" "$LLVM_STRIP" "$RESULTS_FILE" <<'PY'
+python3 - "$ROOT" "$ARCH" "$RUST_TARGET" "$VAAHANA_BIN" "$VAAHANA_UEFI" "$BASE_RAW" "$VAAHANA_LOCK" "$EVIDENCE_DIR" "$LLVM_STRIP" "$RESULTS_FILE" <<'PY'
 import fcntl
 import json
 import os
@@ -89,10 +113,10 @@ import tempfile
 import threading
 import time
 
-ROOT, VAAHANA, UEFI, BASE_RAW, LOCK_PATH, EVIDENCE_DIR, LLVM_STRIP, RESULTS_FILE = sys.argv[1:9]
+ROOT, ARCH, RUST_TARGET, VAAHANA, UEFI, BASE_RAW, LOCK_PATH, EVIDENCE_DIR, LLVM_STRIP, RESULTS_FILE = sys.argv[1:11]
 VM_DIR = os.path.dirname(BASE_RAW)
-RUN_RAW = os.path.join(VM_DIR, f"gate-run-{os.getpid()}.raw")
-STAGE_TAR = os.path.join(VM_DIR, f"gate-stage-{os.getpid()}.tar")
+RUN_RAW = os.path.join(VM_DIR, f"gate-run-{ARCH}-{os.getpid()}.raw")
+STAGE_TAR = os.path.join(VM_DIR, f"gate-stage-{ARCH}-{os.getpid()}.tar")
 SERIAL_LOG = os.path.join(EVIDENCE_DIR, "vaahana-mac-gate-serial.log")
 
 
@@ -207,11 +231,11 @@ for _, bin_name, host_path, _ in suites:
         file_map.append((bin_name, host_path))
         seen.add(bin_name)
 file_map.extend([
-    ("libatrium_vk_icd.so", os.path.join(ROOT, "atrium-vk-icd/target/x86_64-unknown-freebsd/debug/libatrium_vk_icd.so")),
+    ("libatrium_vk_icd.so", os.path.join(ROOT, f"atrium-vk-icd/target/{RUST_TARGET}/debug/libatrium_vk_icd.so")),
     ("atrium_icd.json", os.path.join(ROOT, "atrium-vk-icd/atrium_icd.json")),
-    ("opifex-check", os.path.join(ROOT, "portcullis/target/x86_64-unknown-freebsd/debug/opifex-check")),
-    ("opifex-fetch", os.path.join(ROOT, "portcullis/target/x86_64-unknown-freebsd/debug/opifex-fetch")),
-    ("atrium-spv-compile", os.path.join(ROOT, "atrium-spv-compile/target/x86_64-unknown-freebsd/debug/atrium-spv-compile")),
+    ("opifex-check", os.path.join(ROOT, f"portcullis/target/{RUST_TARGET}/debug/opifex-check")),
+    ("opifex-fetch", os.path.join(ROOT, f"portcullis/target/{RUST_TARGET}/debug/opifex-fetch")),
+    ("atrium-spv-compile", os.path.join(ROOT, f"atrium-spv-compile/target/{RUST_TARGET}/debug/atrium-spv-compile")),
 ])
 
 try:
@@ -240,12 +264,17 @@ rows = []
 poweroff_rc = -1
 try:
     subprocess.run(["cp", "-c", BASE_RAW, RUN_RAW], check=True)
+    if ARCH == "aarch64":
+        vmm_cmd = [VAAHANA, "run", "--kernel", UEFI, "--mem", "2G", "--smp", "4",
+                   "--disk", RUN_RAW, "--disk", STAGE_TAR]
+        poweroff_label = "PSCI SYSTEM_OFF clean poweroff"
+    else:
+        vmm_cmd = [VAAHANA, "x86-sys", "--firmware", UEFI, "--pci", "--mem", "2G", "--smp", "1",
+                   "--disk", RUN_RAW, "--disk", f"{STAGE_TAR},ro", "--net"]
+        poweroff_label = "ACPI S5 clean poweroff"
+
     with open(SERIAL_LOG, "wb") as logf:
-        proc = subprocess.Popen(
-            [VAAHANA, "x86-sys", "--firmware", UEFI, "--pci", "--mem", "2G", "--smp", "1",
-             "--disk", RUN_RAW, "--disk", f"{STAGE_TAR},ro", "--net"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        )
+        proc = subprocess.Popen(vmm_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         reader = SerialReader(proc, logf)
         _, p = reader.wait_for(rb"login:", 300)
         proc.stdin.write(b"root\r")
@@ -253,7 +282,7 @@ try:
         reader.wait_for(rb"root@.*#", 60, start_pos=p)
 
         vk_dir = os.path.join(ROOT, "atrium-vk-icd")
-        op_dir = os.path.join(ROOT, "portcullis/target/x86_64-unknown-freebsd/debug")
+        op_dir = os.path.join(ROOT, f"portcullis/target/{RUST_TARGET}/debug")
         spv_dir = os.path.join(ROOT, "atrium-spv-compile/target/debug")
         send_cmd(proc, reader, f"mkdir -p /root/tests {vk_dir} {op_dir} {spv_dir}", "MKD", 30)
         st = send_cmd(proc, reader, "tar xf /dev/vtbd1 -C /root/tests; echo stage_rc=$?", "STAGED", 120)
@@ -290,7 +319,7 @@ cleanup_ok = 0 if (not os.path.exists(RUN_RAW) and not os.path.exists(STAGE_TAR)
 with open(RESULTS_FILE, "w") as rf:
     for name, rc, summary in rows:
         rf.write(f"{name}\t{rc}\t{summary}\n")
-    rf.write(f"__poweroff__\t{poweroff_rc}\tACPI S5 clean poweroff\n")
+    rf.write(f"__poweroff__\t{poweroff_rc}\t{poweroff_label}\n")
     rf.write(f"__cleanup__\t{cleanup_ok}\tdisposable clone & stage tar deleted\n")
 PY
 py_rc=$?

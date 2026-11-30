@@ -91,7 +91,7 @@ fn vk_create_graphics_pipelines_lands_tier2_state_on_backend() {
         flags: vk::PipelineShaderStageCreateFlags::empty(),
         stage: vk::ShaderStageFlags::VERTEX,
         module: vk::ShaderModule::from_raw(vs_mod),
-        p_name: b"main\0".as_ptr() as *const i8,
+        p_name: b"main\0".as_ptr() as *const std::ffi::c_char,
         p_specialization_info: std::ptr::null(),
         _marker: std::marker::PhantomData,
     };
@@ -101,7 +101,7 @@ fn vk_create_graphics_pipelines_lands_tier2_state_on_backend() {
         flags: vk::PipelineShaderStageCreateFlags::empty(),
         stage: vk::ShaderStageFlags::FRAGMENT,
         module: vk::ShaderModule::from_raw(fs_mod),
-        p_name: b"main\0".as_ptr() as *const i8,
+        p_name: b"main\0".as_ptr() as *const std::ffi::c_char,
         p_specialization_info: std::ptr::null(),
         _marker: std::marker::PhantomData,
     };

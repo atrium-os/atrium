@@ -122,7 +122,7 @@ fn vk_app_compute_dispatch_drives_cs_main_per_invocation() {
         flags: vk::PipelineShaderStageCreateFlags::empty(),
         stage: vk::ShaderStageFlags::COMPUTE,
         module: vk::ShaderModule::from_raw(cs_mod),
-        p_name: b"main\0".as_ptr() as *const i8,
+        p_name: b"main\0".as_ptr() as *const std::ffi::c_char,
         p_specialization_info: std::ptr::null(),
         _marker: std::marker::PhantomData,
     };
@@ -301,7 +301,7 @@ fn vk_app_compute_ssbo_write_lands_in_output_buffer() {
         flags: vk::PipelineShaderStageCreateFlags::empty(),
         stage: vk::ShaderStageFlags::COMPUTE,
         module: vk::ShaderModule::from_raw(cs_mod),
-        p_name: b"main\0".as_ptr() as *const i8,
+        p_name: b"main\0".as_ptr() as *const std::ffi::c_char,
         p_specialization_info: std::ptr::null(),
         _marker: std::marker::PhantomData,
     };
@@ -471,7 +471,7 @@ fn vk_app_compute_ssbo_scalar_write() {
         flags: vk::PipelineShaderStageCreateFlags::empty(),
         stage: vk::ShaderStageFlags::COMPUTE,
         module: vk::ShaderModule::from_raw(cs_mod),
-        p_name: b"main\0".as_ptr() as *const i8,
+        p_name: b"main\0".as_ptr() as *const std::ffi::c_char,
         p_specialization_info: std::ptr::null(),
         _marker: std::marker::PhantomData,
     };
@@ -644,7 +644,7 @@ fn vk_app_compute_vkspecialisationinfo_end_to_end() {
         flags: vk::PipelineShaderStageCreateFlags::empty(),
         stage: vk::ShaderStageFlags::COMPUTE,
         module: vk::ShaderModule::from_raw(cs_mod),
-        p_name: b"main\0".as_ptr() as *const i8,
+        p_name: b"main\0".as_ptr() as *const std::ffi::c_char,
         p_specialization_info: &spec_info,
         _marker: std::marker::PhantomData,
     };
@@ -808,7 +808,7 @@ fn vk_app_compute_local_invocation_id_visible_to_shader() {
         flags: vk::PipelineShaderStageCreateFlags::empty(),
         stage: vk::ShaderStageFlags::COMPUTE,
         module: vk::ShaderModule::from_raw(cs_mod),
-        p_name: b"main\0".as_ptr() as *const i8,
+        p_name: b"main\0".as_ptr() as *const std::ffi::c_char,
         p_specialization_info: std::ptr::null(),
         _marker: std::marker::PhantomData,
     };
@@ -983,7 +983,7 @@ fn vk_app_compute_global_invocation_id_folds_local_size() {
         flags: vk::PipelineShaderStageCreateFlags::empty(),
         stage: vk::ShaderStageFlags::COMPUTE,
         module: vk::ShaderModule::from_raw(cs_mod),
-        p_name: b"main\0".as_ptr() as *const i8,
+        p_name: b"main\0".as_ptr() as *const std::ffi::c_char,
         p_specialization_info: std::ptr::null(),
         _marker: std::marker::PhantomData,
     };
@@ -1158,7 +1158,7 @@ fn vk_app_compute_global_invocation_id_z_via_stack() {
         flags: vk::PipelineShaderStageCreateFlags::empty(),
         stage: vk::ShaderStageFlags::COMPUTE,
         module: vk::ShaderModule::from_raw(cs_mod),
-        p_name: b"main\0".as_ptr() as *const i8,
+        p_name: b"main\0".as_ptr() as *const std::ffi::c_char,
         p_specialization_info: std::ptr::null(),
         _marker: std::marker::PhantomData,
     };
@@ -1313,7 +1313,7 @@ fn vk_app_compute_ssbo_read_modify_write() {
         flags: vk::PipelineShaderStageCreateFlags::empty(),
         stage: vk::ShaderStageFlags::COMPUTE,
         module: vk::ShaderModule::from_raw(cs_mod),
-        p_name: b"main\0".as_ptr() as *const i8,
+        p_name: b"main\0".as_ptr() as *const std::ffi::c_char,
         p_specialization_info: std::ptr::null(),
         _marker: std::marker::PhantomData,
     };
@@ -1478,7 +1478,7 @@ fn vk_app_compute_multi_binding_ssbo_routes_to_correct_buffers() {
         flags: vk::PipelineShaderStageCreateFlags::empty(),
         stage: vk::ShaderStageFlags::COMPUTE,
         module: vk::ShaderModule::from_raw(cs_mod),
-        p_name: b"main\0".as_ptr() as *const i8,
+        p_name: b"main\0".as_ptr() as *const std::ffi::c_char,
         p_specialization_info: std::ptr::null(),
         _marker: std::marker::PhantomData,
     };
@@ -1644,7 +1644,7 @@ fn vk_app_compute_four_binding_ssbo_routes_correctly() {
         flags: vk::PipelineShaderStageCreateFlags::empty(),
         stage: vk::ShaderStageFlags::COMPUTE,
         module: vk::ShaderModule::from_raw(cs_mod),
-        p_name: b"main\0".as_ptr() as *const i8,
+        p_name: b"main\0".as_ptr() as *const std::ffi::c_char,
         p_specialization_info: std::ptr::null(),
         _marker: std::marker::PhantomData,
     };
@@ -1763,7 +1763,7 @@ fn vk_app_compute_multi_binding_via_cranelift_force() {
         flags: vk::PipelineShaderStageCreateFlags::empty(),
         stage: vk::ShaderStageFlags::COMPUTE,
         module: vk::ShaderModule::from_raw(cs_mod),
-        p_name: b"main\0".as_ptr() as *const i8,
+        p_name: b"main\0".as_ptr() as *const std::ffi::c_char,
         p_specialization_info: std::ptr::null(),
         _marker: std::marker::PhantomData,
     };
@@ -1925,7 +1925,7 @@ fn vk_app_compute_dynamic_ssbo_index_writes_per_lane() {
         flags: vk::PipelineShaderStageCreateFlags::empty(),
         stage: vk::ShaderStageFlags::COMPUTE,
         module: vk::ShaderModule::from_raw(cs_mod),
-        p_name: b"main\0".as_ptr() as *const i8,
+        p_name: b"main\0".as_ptr() as *const std::ffi::c_char,
         p_specialization_info: std::ptr::null(),
         _marker: std::marker::PhantomData,
     };
@@ -2035,7 +2035,7 @@ fn vk_app_compute_dynamic_ssbo_read_then_write_with_prefill() {
         flags: vk::PipelineShaderStageCreateFlags::empty(),
         stage: vk::ShaderStageFlags::COMPUTE,
         module: vk::ShaderModule::from_raw(cs_mod),
-        p_name: b"main\0".as_ptr() as *const i8,
+        p_name: b"main\0".as_ptr() as *const std::ffi::c_char,
         p_specialization_info: std::ptr::null(),
         _marker: std::marker::PhantomData,
     };
@@ -2264,7 +2264,7 @@ fn vk_app_compute_atomic_iadd_accumulates_per_lane() {
         flags: vk::PipelineShaderStageCreateFlags::empty(),
         stage: vk::ShaderStageFlags::COMPUTE,
         module: vk::ShaderModule::from_raw(cs_mod),
-        p_name: b"main\0".as_ptr() as *const i8,
+        p_name: b"main\0".as_ptr() as *const std::ffi::c_char,
         p_specialization_info: std::ptr::null(),
         _marker: std::marker::PhantomData,
     };
@@ -2447,7 +2447,7 @@ fn vk_app_compute_histogram_end_to_end() {
         flags: vk::PipelineShaderStageCreateFlags::empty(),
         stage: vk::ShaderStageFlags::COMPUTE,
         module: vk::ShaderModule::from_raw(cs_mod),
-        p_name: b"main\0".as_ptr() as *const i8,
+        p_name: b"main\0".as_ptr() as *const std::ffi::c_char,
         p_specialization_info: std::ptr::null(),
         _marker: std::marker::PhantomData,
     };
@@ -2572,7 +2572,7 @@ fn vk_app_compute_histogram_via_cranelift_force() {
         flags: vk::PipelineShaderStageCreateFlags::empty(),
         stage: vk::ShaderStageFlags::COMPUTE,
         module: vk::ShaderModule::from_raw(cs_mod),
-        p_name: b"main\0".as_ptr() as *const i8,
+        p_name: b"main\0".as_ptr() as *const std::ffi::c_char,
         p_specialization_info: std::ptr::null(),
         _marker: std::marker::PhantomData,
     };
@@ -2780,7 +2780,7 @@ fn vk_app_compute_lambert_lighting_end_to_end() {
         flags: vk::PipelineShaderStageCreateFlags::empty(),
         stage: vk::ShaderStageFlags::COMPUTE,
         module: vk::ShaderModule::from_raw(cs_mod),
-        p_name: b"main\0".as_ptr() as *const i8,
+        p_name: b"main\0".as_ptr() as *const std::ffi::c_char,
         p_specialization_info: std::ptr::null(),
         _marker: std::marker::PhantomData,
     };
@@ -2982,7 +2982,7 @@ fn vk_app_compute_long_vec4_chain_end_to_end() {
         p_next: std::ptr::null(), flags: vk::PipelineShaderStageCreateFlags::empty(),
         stage: vk::ShaderStageFlags::COMPUTE,
         module: vk::ShaderModule::from_raw(cs_mod),
-        p_name: b"main\0".as_ptr() as *const i8,
+        p_name: b"main\0".as_ptr() as *const std::ffi::c_char,
         p_specialization_info: std::ptr::null(), _marker: std::marker::PhantomData,
     };
     let info = vk::ComputePipelineCreateInfo {
@@ -3142,7 +3142,7 @@ fn vk_app_compute_parallel_sum_end_to_end() {
         p_next: std::ptr::null(), flags: vk::PipelineShaderStageCreateFlags::empty(),
         stage: vk::ShaderStageFlags::COMPUTE,
         module: vk::ShaderModule::from_raw(cs_mod),
-        p_name: b"main\0".as_ptr() as *const i8,
+        p_name: b"main\0".as_ptr() as *const std::ffi::c_char,
         p_specialization_info: std::ptr::null(), _marker: std::marker::PhantomData,
     };
     let info = vk::ComputePipelineCreateInfo {
@@ -3313,7 +3313,7 @@ fn vk_app_compute_storage_image_write_end_to_end() {
         flags: vk::PipelineShaderStageCreateFlags::empty(),
         stage: vk::ShaderStageFlags::COMPUTE,
         module: vk::ShaderModule::from_raw(cs_mod),
-        p_name: b"main\0".as_ptr() as *const i8,
+        p_name: b"main\0".as_ptr() as *const std::ffi::c_char,
         p_specialization_info: std::ptr::null(),
         _marker: std::marker::PhantomData,
     };
@@ -3525,7 +3525,7 @@ fn vk_app_compute_storage_image_plus_ssbo_couse() {
         flags: vk::PipelineShaderStageCreateFlags::empty(),
         stage: vk::ShaderStageFlags::COMPUTE,
         module: vk::ShaderModule::from_raw(cs_mod),
-        p_name: b"main\0".as_ptr() as *const i8,
+        p_name: b"main\0".as_ptr() as *const std::ffi::c_char,
         p_specialization_info: std::ptr::null(),
         _marker: std::marker::PhantomData,
     };
@@ -3733,7 +3733,7 @@ fn vk_app_compute_storage_image_read_roundtrip() {
         flags: vk::PipelineShaderStageCreateFlags::empty(),
         stage: vk::ShaderStageFlags::COMPUTE,
         module: vk::ShaderModule::from_raw(cs_mod),
-        p_name: b"main\0".as_ptr() as *const i8,
+        p_name: b"main\0".as_ptr() as *const std::ffi::c_char,
         p_specialization_info: std::ptr::null(),
         _marker: std::marker::PhantomData,
     };
@@ -3854,7 +3854,7 @@ fn vk_app_compute_storage_image_via_descriptor_set() {
         flags: vk::PipelineShaderStageCreateFlags::empty(),
         stage: vk::ShaderStageFlags::COMPUTE,
         module: vk::ShaderModule::from_raw(cs_mod),
-        p_name: b"main\0".as_ptr() as *const i8,
+        p_name: b"main\0".as_ptr() as *const std::ffi::c_char,
         p_specialization_info: std::ptr::null(),
         _marker: std::marker::PhantomData,
     };
