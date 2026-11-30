@@ -25,8 +25,10 @@
 # with /dev/kvm (the R9700 box) it uses KVM automatically.
 #
 # VMM=qemu (default) or VMM=vaahana (opt-in for ARCH=amd64): runs `vaahana
-# x86-sys --accel ${VAAHANA_ACCEL:-auto}` (no-KVM `x86-soft` JIT when /dev/kvm
-# is absent) using $VAAHANA_BIN and $VAAHANA_UEFI against a raw disk image.
+# x86-sys` (passing `--accel ${VAAHANA_ACCEL:-auto}` on x86-64 Linux, where
+# no-KVM `x86-soft` JIT is used if /dev/kvm is absent; on macOS Apple Silicon
+# `vaahana x86-sys` translates via pptk+HVF with default SMP=1, MEM=2G) using
+# $VAAHANA_BIN and $VAAHANA_UEFI against a raw disk image.
 #
 # QEMU_EXTRA=<args> is appended to QEMU's command line (e.g. the sound card
 # scripts/lyra-vm-check.sh asks for).
@@ -53,13 +55,51 @@ case "$ARCH" in
                    QEMU=qemu-system-x86_64;  RUST_TRIPLE=x86_64-unknown-freebsd ;;
     *) echo "ARCH must be aarch64 or amd64" >&2; exit 2 ;;
 esac
-VAAHANA_BIN="${VAAHANA_BIN:-$(command -v vaahana 2>/dev/null || echo "$HOME/girivs82/vaahana/target/release/vaahana")}"
-VAAHANA_UEFI="${VAAHANA_UEFI:-$HOME/girivs82/vaahana/guest/uefi/vaahana-uefi-x86.fd}"
+HOST_OS="$(uname -s)"
+HOST_ARCH="$(uname -m)"
+host_ncpu() {
+    if command -v nproc >/dev/null 2>&1; then nproc
+    elif command -v sysctl >/dev/null 2>&1; then sysctl -n hw.ncpu
+    else echo 2; fi
+}
+host_sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'
+    else shasum -a 256 "$1" | awk '{print $1}'; fi
+}
+if [ -z "${VAAHANA_BIN:-}" ]; then
+    if [ -x "$HOME/src/vaahana/target/release/vaahana" ]; then
+        VAAHANA_BIN="$HOME/src/vaahana/target/release/vaahana"
+    elif [ -x "$HOME/girivs82/vaahana/target/release/vaahana" ]; then
+        VAAHANA_BIN="$HOME/girivs82/vaahana/target/release/vaahana"
+    elif command -v vaahana >/dev/null 2>&1; then
+        VAAHANA_BIN="$(command -v vaahana)"
+    else
+        VAAHANA_BIN="$HOME/src/vaahana/target/release/vaahana"
+    fi
+fi
+if [ -z "${VAAHANA_UEFI:-}" ]; then
+    if [ -f "$HOME/src/vaahana/guest/uefi/vaahana-uefi-x86.fd" ]; then
+        VAAHANA_UEFI="$HOME/src/vaahana/guest/uefi/vaahana-uefi-x86.fd"
+    elif [ -f "$HOME/girivs82/vaahana/guest/uefi/vaahana-uefi-x86.fd" ]; then
+        VAAHANA_UEFI="$HOME/girivs82/vaahana/guest/uefi/vaahana-uefi-x86.fd"
+    elif [ "$HOST_OS" = Darwin ]; then
+        VAAHANA_UEFI="$HOME/src/vaahana/guest/uefi/vaahana-uefi-x86.fd"
+    else
+        VAAHANA_UEFI="$HOME/girivs82/vaahana/guest/uefi/vaahana-uefi-x86.fd"
+    fi
+fi
 VAAHANA_ACCEL="${VAAHANA_ACCEL:-auto}"
 KEY="$HOME/.ssh/fresco_bsd_ed25519"
-SNAPS="https://download.freebsd.org/snapshots/VM-IMAGES/16.0-CURRENT/$ARCH"
-SMP="${SMP:-$(nproc)}"
-MEM="${MEM:-8G}"
+SNAPS="${SNAPS:-https://download.freebsd.org/snapshots/VM-IMAGES/16.0-CURRENT/$ARCH}"
+if [ "$VMM" = vaahana ] && [ "$HOST_OS" = Darwin ]; then
+    # Translated x86-sys firmware boot on Apple Silicon currently requires
+    # --smp 1 (until translated INIT/SIPI lands) and caps --mem at 3G.
+    SMP="${SMP:-1}"
+    MEM="${MEM:-2G}"
+else
+    SMP="${SMP:-$(host_ncpu)}"
+    MEM="${MEM:-8G}"
+fi
 SYSROOT="$VMDIR/sysroot"
 VM_SSH_PORT="${VM_SSH_PORT:-2222}"
 
@@ -114,7 +154,7 @@ boot() {
             echo "  already running"
             return
         fi
-        RAW_DISK="$VMDIR/vm.raw"
+        RAW_DISK="${VAAHANA_DISK:-$VMDIR/vm.raw}"
         if [ ! -f "$RAW_DISK" ]; then
             [ -f "$VMDIR/vm.qcow2" ] || die "missing $RAW_DISK and $VMDIR/vm.qcow2"
             qemu-img convert -f qcow2 -O raw "$VMDIR/vm.qcow2" "$RAW_DISK" || die "qemu-img convert to raw"
@@ -125,8 +165,12 @@ boot() {
         elif [ -f "$VMDIR/devroot.img" ]; then
             VAAHANA_DISKS="--disk $RAW_DISK --disk $VMDIR/devroot.img"
         fi
+        VAAHANA_ACCEL_ARGS=""
+        if [ "$HOST_OS" = Linux ] && [ "$HOST_ARCH" = x86_64 ]; then
+            VAAHANA_ACCEL_ARGS="--accel $VAAHANA_ACCEL"
+        fi
         # shellcheck disable=SC2086
-        "$VAAHANA_BIN" x86-sys --accel "$VAAHANA_ACCEL" \
+        "$VAAHANA_BIN" x86-sys $VAAHANA_ACCEL_ARGS \
             --smp "$SMP" --mem "$MEM" --pci \
             --firmware "$VAAHANA_UEFI" \
             $VAAHANA_DISKS \
@@ -254,7 +298,7 @@ setup() {
         echo "  $D/$IMG"
         curl -fsS -o "$VMDIR/$IMG" "$SNAPS/$D/$IMG" || die "download"
         want=$(curl -fsS "$SNAPS/$D/$SUM" | grep "($IMG)" | awk '{print $NF}')
-        got=$(sha256sum "$VMDIR/$IMG" | cut -d' ' -f1)
+        got=$(host_sha256 "$VMDIR/$IMG")
         [ -n "$want" ] && [ "$want" = "$got" ] || die "checksum mismatch: $IMG"
         xz -dT0 "$VMDIR/$IMG" && mv "$VMDIR/${IMG%.xz}" "$VMDIR/vm.qcow2"
         qemu-img resize -q "$VMDIR/vm.qcow2" +20G     # ZFS root grows on first boot
