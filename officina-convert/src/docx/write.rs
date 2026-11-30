@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io;
 
-use officina_text::model::{NoteNumFormat, NoteOptions, NoteRestart, NoteSeparator, NoteSettings, CellPad, RegionLook, TableBorders, TableStyle, VAlign, HAlign as TableAlign, LOOK_HEADER, LOOK_TOTAL, LOOK_FIRST_COLUMN, LOOK_LAST_COLUMN, LOOK_BANDED_ROWS, LOOK_BANDED_COLUMNS, Border, BorderStyle, ListDef, ListLevel, NumFormat, LineRestart, Caps, EFFECT_OUTLINE, EFFECT_SHADOW, EFFECT_EMBOSS, EFFECT_ENGRAVE, ArrowEnd, Dash, Geom, PathCmd, ShapeData, TextAnchor, Float, HAlign, Rel, Wrap, Section, SectionStart, Field, Leader, TabAlign, RevId, Align, AttrId, CharAttrs, CommentId, HeaderFooter, LineSpacing, ListKind, NoteId, NoteKind, Para, ParaProps, StyleKind, TextDoc, VertAlign, HEADER_FROM_EDGE, OBJECT_CHAR};
+use officina_text::model::{BibStyle, CaptionKind, NoteNumFormat, NoteOptions, NoteRestart, NoteSeparator, NoteSettings, CellPad, RegionLook, TableBorders, TableStyle, VAlign, HAlign as TableAlign, LOOK_HEADER, LOOK_TOTAL, LOOK_FIRST_COLUMN, LOOK_LAST_COLUMN, LOOK_BANDED_ROWS, LOOK_BANDED_COLUMNS, Border, BorderStyle, ListDef, ListLevel, NumFormat, LineRestart, Caps, EFFECT_OUTLINE, EFFECT_SHADOW, EFFECT_EMBOSS, EFFECT_ENGRAVE, ArrowEnd, Dash, Geom, PathCmd, ShapeData, TextAnchor, Float, HAlign, Rel, Wrap, Section, SectionStart, Field, Leader, TabAlign, RevId, Align, AttrId, CharAttrs, CommentId, HeaderFooter, LineSpacing, ListKind, NoteId, NoteKind, Para, ParaProps, StyleKind, TextDoc, VertAlign, HEADER_FROM_EDGE, OBJECT_CHAR};
 
 use crate::xml::esc;
 use crate::zip::ZipWriter;
@@ -453,6 +453,21 @@ impl Out {
                         flush(&mut text, &mut body);
                         let _ = write!(body, r#"<w:r>{props}<w:br w:type="column"/></w:r>"#);
                     }
+                    OBJECT_CHAR if attrs.index_entry.is_some() => {
+                        flush(&mut text, &mut body);
+                        if let Some(xe) = &attrs.index_entry {
+                            let esc_xe = |s: &str| s.replace('\\', r"\\").replace('"', r#"\""#).replace(':', r"\:");
+                            let spec = match &xe.sub {
+                                Some(sub) => format!("{}:{}", esc_xe(&xe.main), esc_xe(sub)),
+                                None => esc_xe(&xe.main),
+                            };
+                            let _ = write!(
+                                body,
+                                r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:rPr><w:vanish/></w:rPr><w:instrText xml:space="preserve"> XE "{}" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+                                esc(&spec)
+                            );
+                        }
+                    }
                     OBJECT_CHAR if attrs.sequence.is_some() => {
                         flush(&mut text, &mut body);
                         if let Some(kind) = attrs.sequence {
@@ -467,6 +482,13 @@ impl Out {
                             Field::TextRef(t) => format!("REF {} \\h", ref_name(t)),
                             Field::NumRef(t) => format!("REF {} \\r \\h", ref_name(t)),
                             Field::NoteRef(nid) => format!("NOTEREF _Note{nid} \\h"),
+                            Field::Citation(sid) => {
+                                if let Some(src) = doc.sources.get(sid) {
+                                    format!("CITATION {} \\l 1033", src.tag)
+                                } else {
+                                    "CITATION Unknown \\l 1033".to_string()
+                                }
+                            }
                         };
                         field_runs(&mut body, &props, &instr, &doc.field_text(f));
                     }
@@ -557,28 +579,47 @@ impl Out {
     }
 
     fn para(&mut self, doc: &TextDoc, b: usize, out: &mut String) {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum GenKind {
+            Toc,
+            Figure(CaptionKind),
+            AlphaIndex,
+            Bibliography,
+        }
         let Some(p) = doc.para(b) else { return };
         self.cur = Some(b);
-        // A table of contents is a TOC field over its run of entries.
+        // Generated fields (TOC, caption lists, alphabetical index, bibliography) wrap their run of paragraphs.
         let index = |i: usize| {
             let q = doc.para(i).filter(|q| q.props.cell.is_none())?;
-            q.props.figure_list.map(Some).or_else(|| q.props.toc.map(|_| None))
+            if let Some(kind) = q.props.figure_list {
+                Some(GenKind::Figure(kind))
+            } else if q.props.toc.is_some() {
+                Some(GenKind::Toc)
+            } else if q.props.index_list.is_some() {
+                Some(GenKind::AlphaIndex)
+            } else if q.props.bib_list {
+                Some(GenKind::Bibliography)
+            } else {
+                None
+            }
         };
         let current = index(b);
         let mut lead = String::new();
         if let Some(list) = current.filter(|_| b == 0 || index(b - 1) != current) {
-            let switches = match list {
-                Some(kind) => format!(r#"\c "{}" \h \z"#, kind.name()),
-                None => {
+            let instr = match list {
+                GenKind::Figure(kind) => format!(r#"TOC \c "{}" \h \z"#, kind.name()),
+                GenKind::Toc => {
                     let depth = toc_depth(doc, b);
                     if doc.settings.toc.show_page_numbers {
-                        format!(r#"\o "1-{depth}" \h \z \u"#)
+                        format!(r#"TOC \o "1-{depth}" \h \z \u"#)
                     } else {
-                        format!(r#"\o "1-{depth}" \h \z \u \n "1-{depth}""#)
+                        format!(r#"TOC \o "1-{depth}" \h \z \u \n "1-{depth}""#)
                     }
                 }
+                GenKind::AlphaIndex => r#"INDEX \h "A" \c "1""#.to_string(),
+                GenKind::Bibliography => "BIBLIOGRAPHY".to_string(),
             };
-            let _ = write!(lead, r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC {switches} </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>"#);
+            let _ = write!(lead, r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> {instr} </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>"#);
         }
         if self.targets.contains(&p.id) {
             self.bookmark += 1;
@@ -1597,9 +1638,16 @@ pub fn write<W: io::Write>(doc: &TextDoc, out: W) -> io::Result<W> {
         // Schema order: displayBackgroundShape, trackRevisions, autoHyphenation, evenAndOddHeaders, footnotePr, endnotePr.
         parts.push(("word/settings.xml".into(), format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings {W_NS}>{bg}{track}{hyph}{even}{notes_xml}</w:settings>"#)));
     }
+    let has_bib_part = !doc.sources.is_empty() || doc.settings.bib_style != BibStyle::default();
+    if has_bib_part {
+        o.rel("customXml", "../customXml/item1.xml".into(), false);
+    }
     let styles_xml = styles_part(doc, &ids, &mut o.lists, o.restarts.len());
     let mut z = ZipWriter::new(out);
     let mut types = String::from(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Default Extension="jpeg" ContentType="image/jpeg"/><Default Extension="gif" ContentType="image/gif"/><Default Extension="webp" ContentType="image/webp"/><Default Extension="emf" ContentType="image/x-emf"/><Default Extension="wmf" ContentType="image/x-wmf"/><Default Extension="bmp" ContentType="image/bmp"/><Default Extension="svg" ContentType="image/svg+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>"#);
+    if has_bib_part {
+        types += r#"<Override PartName="/customXml/itemProps1.xml" ContentType="application/vnd.openxmlformats-officedocument.customXmlProperties+xml"/>"#;
+    }
     if !o.lists.is_empty() {
         types += r#"<Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>"#;
     }
@@ -1652,7 +1700,80 @@ pub fn write<W: io::Write>(doc: &TextDoc, out: W) -> io::Result<W> {
     for (name, bytes) in o.media.iter().chain(note_media.iter()) {
         z.add_stored(name, bytes)?;
     }
+    if has_bib_part {
+        z.add("customXml/item1.xml", bib_sources_xml(doc).as_bytes())?;
+        z.add(
+            "customXml/itemProps1.xml",
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><ds:datastoreItem ds:itemID="{6668398D-A668-4E3E-A5EB-62B293D839F1}" xmlns:ds="http://schemas.openxmlformats.org/officeDocument/2006/customXml"><ds:schemaRefs><ds:schemaRef ds:uri="http://schemas.openxmlformats.org/officeDocument/2006/bibliography"/></ds:schemaRefs></ds:datastoreItem>"#,
+        )?;
+        z.add(
+            "customXml/_rels/item1.xml.rels",
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXmlProps" Target="itemProps1.xml"/></Relationships>"#,
+        )?;
+    }
     z.finish()
+}
+
+fn bib_sources_xml(doc: &TextDoc) -> String {
+    let (style_name, selected) = match doc.settings.bib_style {
+        BibStyle::Apa => ("APA", r"\APASixthEditionOfficeOnline.xsl"),
+        BibStyle::Chicago => ("Chicago", r"\CHICAGO.XSL"),
+        BibStyle::Ieee => ("IEEE", r"\IEEE2006OfficeOnline.xsl"),
+    };
+    let mut xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><b:Sources SelectedStyle="{selected}" StyleName="{style_name}" xmlns:b="http://schemas.openxmlformats.org/officeDocument/2006/bibliography" xmlns="http://schemas.openxmlformats.org/officeDocument/2006/bibliography">"#
+    );
+    for (_, src) in doc.live_sources() {
+        let _ = write!(xml, "<b:Source><b:Tag>{}</b:Tag><b:SourceType>{}</b:SourceType>", esc(&src.tag), src.kind.docx_type());
+        if !src.author.is_empty() {
+            xml += "<b:Author><b:Author><b:NameList>";
+            for part in src.author.split(';') {
+                let p = part.trim();
+                if p.is_empty() {
+                    continue;
+                }
+                let (last, first) = if let Some((l, f)) = p.split_once(',') {
+                    (l.trim(), f.trim())
+                } else if let Some((f, l)) = p.rsplit_once(' ') {
+                    (l.trim(), f.trim())
+                } else {
+                    (p, "")
+                };
+                xml += "<b:Person>";
+                if !last.is_empty() {
+                    let _ = write!(xml, "<b:Last>{}</b:Last>", esc(last));
+                }
+                if !first.is_empty() {
+                    let _ = write!(xml, "<b:First>{}</b:First>", esc(first));
+                }
+                xml += "</b:Person>";
+            }
+            xml += "</b:NameList></b:Author></b:Author>";
+        }
+        if !src.title.is_empty() {
+            let _ = write!(xml, "<b:Title>{}</b:Title>", esc(&src.title));
+        }
+        if !src.year.is_empty() {
+            let _ = write!(xml, "<b:Year>{}</b:Year>", esc(&src.year));
+        }
+        if !src.publisher.is_empty() {
+            let _ = write!(xml, "<b:Publisher>{}</b:Publisher>", esc(&src.publisher));
+        }
+        if !src.journal.is_empty() {
+            let tag = match src.kind {
+                officina_text::model::SourceKind::Conference => "b:ConferenceName",
+                officina_text::model::SourceKind::Web => "b:InternetSiteTitle",
+                _ => "b:JournalName",
+            };
+            let _ = write!(xml, "<{tag}>{}</{tag}>", esc(&src.journal));
+        }
+        if !src.url.is_empty() {
+            let _ = write!(xml, "<b:URL>{}</b:URL>", esc(&src.url));
+        }
+        xml += "</b:Source>";
+    }
+    xml += "</b:Sources>";
+    xml
 }
 
 /// Emit a `<w:footnotePr>` or `<w:endnotePr>` element for `s`.

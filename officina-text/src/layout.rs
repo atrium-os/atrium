@@ -561,8 +561,8 @@ pub fn layout_wrapped(doc: &TextDoc, p: &Para, width: i64, fonts: &dyn Fonts, ba
         let text: &str = &cased;
         // Tabs: four spaces' width for now (tab stops come with the ruler).
         let mut g = match (&f.object, f.note) {
-            // A tombstone (tracked deletion) and hidden text take no room.
-            _ if f.deleted.is_some() || f.conflict.is_some() || f.hidden => text.char_indices().map(|(i, _)| Glyph { face: OBJECT_FACE, id: 0, adv: 0, dx: 0, dy: 0, cluster: i as u32, fmt: 0 }).collect(),
+            // A tombstone (tracked deletion), hidden text, and XE index marks take no room.
+            _ if f.deleted.is_some() || f.conflict.is_some() || f.hidden || f.index_entry.is_some() => text.char_indices().map(|(i, _)| Glyph { face: OBJECT_FACE, id: 0, adv: 0, dx: 0, dy: 0, cluster: i as u32, fmt: 0 }).collect(),
             (Some(o), _) => shape_with_objects(fonts, text, &f, o, full.max(LU)),
             (None, Some(n)) => shape_with_label(fonts, text, &f, |_| doc.note_label(n)),
             (None, None) if f.sequence.is_some() => shape_with_label(fonts, text, &f, |off| doc.caption_number(p.id, s + off)),

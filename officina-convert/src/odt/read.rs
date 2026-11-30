@@ -28,7 +28,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use officina_text::fields;
-use officina_text::model::{Bookmark, is_user_bookmark, MAX_BOOKMARKS, CaptionKind, CellBorders, CellLook, CellPad, RowLook, VAlign, TableBorders, TableLook, MAX_CELL_PAD, Border, BorderStyle, ParaBorders, PageBorders, MAX_BORDER_SPACE, DropCap, DROP_CAP_LINES, ListDef, ListLevel, NumFormat, LineNumbering, LineRestart, MAX_LIST_START, Caps, MAX_SPACING, SCALE_RANGE, EFFECT_OUTLINE, EFFECT_SHADOW, EFFECT_EMBOSS, EFFECT_ENGRAVE, Float, HAlign, Rel, Wrap, MAX_FLOAT_OFFSET, Section, SectionStart, MAX_COLUMNS, BlockId, Field, Leader, TabAlign, TabStop, MAX_TABS, DelPiece, Deletion, FmtChange, RevId, Revision, Align, Block, CellRef, CharAttrs, Comment, CommentId, MAX_COMMENT_TEXT, HeaderFooter, Margins, ImageData, LineSpacing, ListKind, ListRef, Note, NoteId, NoteKind, NoteNumFormat, NoteOptions, NoteRestart, NoteSeparator, NoteSettings, MAX_NOTES, ObjectRef, ParaProps, Style, StyleId, StyleKind, TextDoc, VertAlign, MAX_LIST_LEVEL, MAX_NOTE_PARAS, MAX_MARGIN_PARAS, MAX_OBJECT_TWIPS, MAX_STYLES, OBJECT_CHAR};
+use officina_text::model::{BibSource, BibStyle, IndexEntry, SourceId, SourceKind, MAX_BIB_SOURCES, Bookmark, is_user_bookmark, MAX_BOOKMARKS, CaptionKind, CellBorders, CellLook, CellPad, RowLook, VAlign, TableBorders, TableLook, MAX_CELL_PAD, Border, BorderStyle, ParaBorders, PageBorders, MAX_BORDER_SPACE, DropCap, DROP_CAP_LINES, ListDef, ListLevel, NumFormat, LineNumbering, LineRestart, MAX_LIST_START, Caps, MAX_SPACING, SCALE_RANGE, EFFECT_OUTLINE, EFFECT_SHADOW, EFFECT_EMBOSS, EFFECT_ENGRAVE, Float, HAlign, Rel, Wrap, MAX_FLOAT_OFFSET, Section, SectionStart, MAX_COLUMNS, BlockId, Field, Leader, TabAlign, TabStop, MAX_TABS, DelPiece, Deletion, FmtChange, RevId, Revision, Align, Block, CellRef, CharAttrs, Comment, CommentId, MAX_COMMENT_TEXT, HeaderFooter, Margins, ImageData, LineSpacing, ListKind, ListRef, Note, NoteId, NoteKind, NoteNumFormat, NoteOptions, NoteRestart, NoteSeparator, NoteSettings, MAX_NOTES, ObjectRef, ParaProps, Style, StyleId, StyleKind, TextDoc, VertAlign, MAX_LIST_LEVEL, MAX_NOTE_PARAS, MAX_MARGIN_PARAS, MAX_OBJECT_TWIPS, MAX_STYLES, OBJECT_CHAR};
 
 use crate::report::{Kind, Report};
 use crate::xml::{self, El, Node};
@@ -629,7 +629,11 @@ struct Reader<'a> {
     open_marks: Vec<(String, u32, bool)>,
     marks: HashMap<String, BlockId>,
     note_marks: HashMap<String, NoteId>,
+    source_tags: HashMap<String, SourceId>,
+    open_xe: HashMap<String, (Option<String>, usize)>,
     in_toc: bool,
+    in_alpha_index: bool,
+    in_bib: bool,
     figure_list: Option<CaptionKind>,
     /// Tab stops count from the start indent (ODF's way; LibreOffice turns it
     /// off for documents from Word).
@@ -1064,6 +1068,16 @@ impl<'a> Reader<'a> {
                     NoteKind::Foot => self.doc.settings.notes.footnote = ns,
                     NoteKind::End => self.doc.settings.notes.endnote = ns,
                 }
+            }
+        }
+        if let Some(bc) = st.child("text:bibliography-configuration") {
+            if let Some(style) = bc.attr("officina:bib-style").and_then(BibStyle::from_name) {
+                self.doc.settings.bib_style = style;
+            } else if bc.attr("text:numbered-entries") == Some("true") {
+                self.doc.settings.bib_style = BibStyle::Ieee;
+            }
+            for s in bc.children("officina:source").take(MAX_BIB_SOURCES) {
+                self.register_odt_source(s);
             }
         }
         let (dp, dc) = defaults.map(|d| (d.child("style:paragraph-properties").map(para_props).unwrap_or_default(), d.child("style:text-properties").map(|t| text_props(t, &self.fonts)).unwrap_or_default())).unwrap_or_default();
@@ -1642,7 +1656,63 @@ impl<'a> Reader<'a> {
                         let shown = x.text();
                         self.push_ref(p, a, kind, x.attr("text:ref-name").unwrap_or(""), &shown);
                     }
-                    "text:bookmark" | "text:bookmark-start" | "text:bookmark-end" | "text:soft-page-break" | "text:reference-mark" | "text:reference-mark-start" | "text:reference-mark-end" | "text:alphabetical-index-mark" | "text:toc-mark" | "text:sequence-ref" => {}
+                    "text:alphabetical-index-mark" if at == Where::Body && !self.in_note => {
+                        let sv = x.attr("text:string-value").unwrap_or("").trim();
+                        let k1 = x.attr("text:key1").unwrap_or("").trim();
+                        let entry = if !k1.is_empty() {
+                            let sub = (!sv.is_empty() && sv != k1).then_some(sv);
+                            IndexEntry::new(k1, sub)
+                        } else {
+                            IndexEntry::new(sv, None)
+                        };
+                        if let Some(xe) = entry {
+                            let xa = CharAttrs { index_entry: Some(xe), ..Default::default() };
+                            p.push(&OBJECT_CHAR.to_string(), &xa);
+                        }
+                    }
+                    "text:alphabetical-index-mark-start" if at == Where::Body && !self.in_note => {
+                        if let Some(id) = x.attr("text:id").filter(|id| !id.is_empty() && id.len() <= 128 && self.open_xe.len() < 1024) {
+                            let k1 = x.attr("text:key1").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                            self.open_xe.insert(id.to_string(), (k1, p.text.len()));
+                        }
+                    }
+                    "text:alphabetical-index-mark-end" if at == Where::Body && !self.in_note => {
+                        if let Some(id) = x.attr("text:id") {
+                            if let Some((k1, start)) = self.open_xe.remove(id) {
+                                let covered = p.text.get(start..).unwrap_or("").replace(OBJECT_CHAR, "").trim().to_string();
+                                let entry = match k1 {
+                                    Some(main) => {
+                                        let sub = (!covered.is_empty() && covered != main).then_some(covered.as_str());
+                                        IndexEntry::new(&main, sub)
+                                    }
+                                    None => IndexEntry::new(&covered, None),
+                                };
+                                if let Some(xe) = entry {
+                                    let xa = CharAttrs { index_entry: Some(xe), ..Default::default() };
+                                    p.push(&OBJECT_CHAR.to_string(), &xa);
+                                }
+                            }
+                        }
+                    }
+                    "text:bibliography-mark" if at == Where::Body && !self.in_note => {
+                        let shown = x.text();
+                        if let Some(sid) = self.register_odt_source(x) {
+                            let mut ca = a.clone();
+                            ca.field = Some(Field::Citation(sid));
+                            ca.object = None;
+                            ca.note = None;
+                            ca.index_entry = None;
+                            if !shown.trim().is_empty() {
+                                self.doc.field_values.entry(Field::Citation(sid)).or_insert_with(|| {
+                                    shown.trim().chars().take(officina_text::model::MAX_REF_TEXT).collect::<String>().into()
+                                });
+                            }
+                            p.push(&OBJECT_CHAR.to_string(), &ca);
+                        } else if !shown.is_empty() {
+                            p.push(&shown, a);
+                        }
+                    }
+                    "text:bookmark" | "text:bookmark-start" | "text:bookmark-end" | "text:soft-page-break" | "text:reference-mark" | "text:reference-mark-start" | "text:reference-mark-end" | "text:alphabetical-index-mark" | "text:alphabetical-index-mark-start" | "text:alphabetical-index-mark-end" | "text:toc-mark" | "text:sequence-ref" => {}
                     "text:ruby" => {
                         if let Some(b) = x.child("text:ruby-base") {
                             self.inline(b, p, a, at);
@@ -1663,6 +1733,32 @@ impl<'a> Reader<'a> {
                 },
             }
         }
+    }
+
+    fn register_odt_source(&mut self, x: &El) -> Option<SourceId> {
+        let tag = x.attr("text:identifier")?.trim();
+        if !officina_text::model::bib_tag_ok(tag) {
+            return None;
+        }
+        if let Some(&sid) = self.source_tags.get(tag) {
+            return Some(sid);
+        }
+        let kind = x.attr("text:bibliography-type").map(SourceKind::from_odt_type).unwrap_or_default();
+        let journal = x.attr("text:journal").or_else(|| x.attr("text:booktitle")).unwrap_or("");
+        let candidate = BibSource {
+            tag: tag.into(),
+            kind,
+            author: x.attr("text:author").unwrap_or("").into(),
+            title: x.attr("text:title").unwrap_or("").into(),
+            year: x.attr("text:year").unwrap_or("").into(),
+            publisher: x.attr("text:publisher").unwrap_or("").into(),
+            journal: journal.into(),
+            url: x.attr("text:url").unwrap_or("").into(),
+        };
+        let clean = candidate.sanitized()?;
+        let sid = self.doc.sources.add(clean)?;
+        self.source_tags.insert(tag.to_string(), sid);
+        Some(sid)
     }
 
     /// Our revision for a change's author (one per author, dated by their
@@ -1907,7 +2003,22 @@ impl<'a> Reader<'a> {
                 props.tabs = Some(pf.tabs.iter().map(|t| TabStop { pos: (t.pos + ind).max(0), ..*t }).collect());
             }
         }
-        if (self.in_toc || self.figure_list.is_some()) && cell.is_none() && !self.in_note && !p.text.is_empty() {
+        if self.in_alpha_index && cell.is_none() && !self.in_note && !p.text.is_empty() {
+            let sname = self.doc.styles.styles[style as usize].name.to_ascii_lowercase();
+            let first_bold = p.runs.first().is_some_and(|r| r.1.bold == Some(true));
+            let trimmed = p.text.trim();
+            let has_field = p.runs.iter().any(|r| r.1.field.is_some());
+            let level = if sname.contains("separator") || sname.contains("heading") || (!has_field && !p.text.contains('\t') && first_bold && trimmed.chars().count() <= 2) {
+                0
+            } else if sname.ends_with("2") || pf.indent_start >= 240 {
+                2
+            } else {
+                1
+            };
+            props.index_list = Some(level);
+        } else if self.in_bib && cell.is_none() && !self.in_note && !p.text.is_empty() {
+            props.bib_list = true;
+        } else if (self.in_toc || self.figure_list.is_some()) && cell.is_none() && !self.in_note && !p.text.is_empty() {
             let name = self.doc.styles.styles[style as usize].name.to_ascii_lowercase();
             let level = name.strip_prefix("contents").or_else(|| name.strip_prefix("toc")).and_then(|n| n.trim().parse::<u8>().ok()).filter(|l| (1..=9).contains(l)).unwrap_or(1);
             props.figure_list = self.figure_list;
@@ -1955,6 +2066,7 @@ impl<'a> Reader<'a> {
                 q.props = props;
             }
         });
+        self.open_xe.clear();
         if !self.open_marks.is_empty() && !self.in_note {
             let id = self.doc.para(k).map_or(0, |q| q.id);
             for (n, off, user) in std::mem::take(&mut self.open_marks) {
@@ -2290,7 +2402,27 @@ impl<'a> Reader<'a> {
                         self.figure_list = outer;
                     }
                 }
-                "text:alphabetical-index" | "text:bibliography" | "text:user-index" | "text:object-index" => {
+                "text:alphabetical-index" => {
+                    if let Some(body) = x.child("text:index-body") {
+                        let was = self.in_alpha_index;
+                        for y in body.els() {
+                            self.in_alpha_index = y.name != "text:index-title";
+                            self.body(&El { name: "x".into(), attrs: vec![], kids: vec![Node::El(y.clone())] });
+                        }
+                        self.in_alpha_index = was;
+                    }
+                }
+                "text:bibliography" => {
+                    if let Some(body) = x.child("text:index-body") {
+                        let was = self.in_bib;
+                        for y in body.els() {
+                            self.in_bib = y.name != "text:index-title";
+                            self.body(&El { name: "x".into(), attrs: vec![], kids: vec![Node::El(y.clone())] });
+                        }
+                        self.in_bib = was;
+                    }
+                }
+                "text:user-index" | "text:object-index" => {
                     self.rep.note(Kind::Approximate, "tables of contents and indexes (their text kept)");
                     if let Some(b) = x.child("text:index-body") {
                         self.body(b);
@@ -2495,7 +2627,7 @@ pub fn read(data: &[u8]) -> Result<(TextDoc, Loaded), OdtError> {
     let text = body.child("office:text").or_else(|| body.els().next().filter(|x| body.els().count() == 1 && !x.name.starts_with("office:spreadsheet") && !x.name.starts_with("office:presentation") && !x.name.starts_with("office:drawing") && x.els().any(|p| matches!(p.name.as_str(), "text:p" | "text:h" | "text:list" | "table:table")))).ok_or_else(|| OdtError::Bad("no text body".into()))?;
     let mut doc = TextDoc::new();
     doc.blocks.remove(0);
-    let mut r = Reader { archive: &archive, doc, rep: Report::default(), fonts: HashMap::new(), styles: HashMap::new(), ours: HashMap::new(), lists: HashMap::new(), list_defs: HashMap::new(), columns: HashMap::new(), cell_styles: HashMap::new(), span_above: HashMap::new(), row_styles: HashMap::new(), table_styles: HashMap::new(), graphic: HashMap::new(), sec_styles: HashMap::new(), page_cols: Section::default(), sec_marks: Vec::new(), masters: HashMap::new(), usages: HashMap::new(), master_marks: Vec::new(), sec_stack: Vec::new(), last_list: HashMap::new(), next_list: 0, next_table: 1, images: HashMap::new(), pictures: 0, boxes: Vec::new(), box_depth: 0, shape_text: Vec::new(), in_shape: false, pending: Vec::new(), in_note: false, in_margin: false, margin_els: Vec::new(), annotations: HashMap::new(), reply_to: Vec::new(), ends: annotation_ends(text), active: Vec::new(), events: Vec::new(), regions: HashMap::new(), revs: HashMap::new(), ins_open: Vec::new(), last_cell: None, ref_names: Vec::new(), ref_index: HashMap::new(), ref_shown: HashMap::new(), open_marks: Vec::new(), marks: HashMap::new(), note_marks: HashMap::new(), in_toc: false, figure_list: None, tabs_from_indent: true };
+    let mut r = Reader { archive: &archive, doc, rep: Report::default(), fonts: HashMap::new(), styles: HashMap::new(), ours: HashMap::new(), lists: HashMap::new(), list_defs: HashMap::new(), columns: HashMap::new(), cell_styles: HashMap::new(), span_above: HashMap::new(), row_styles: HashMap::new(), table_styles: HashMap::new(), graphic: HashMap::new(), sec_styles: HashMap::new(), page_cols: Section::default(), sec_marks: Vec::new(), masters: HashMap::new(), usages: HashMap::new(), master_marks: Vec::new(), sec_stack: Vec::new(), last_list: HashMap::new(), next_list: 0, next_table: 1, images: HashMap::new(), pictures: 0, boxes: Vec::new(), box_depth: 0, shape_text: Vec::new(), in_shape: false, pending: Vec::new(), in_note: false, in_margin: false, margin_els: Vec::new(), annotations: HashMap::new(), reply_to: Vec::new(), ends: annotation_ends(text), active: Vec::new(), events: Vec::new(), regions: HashMap::new(), revs: HashMap::new(), ins_open: Vec::new(), last_cell: None, ref_names: Vec::new(), ref_index: HashMap::new(), ref_shown: HashMap::new(), open_marks: Vec::new(), marks: HashMap::new(), note_marks: HashMap::new(), source_tags: HashMap::new(), open_xe: HashMap::new(), in_toc: false, in_alpha_index: false, in_bib: false, figure_list: None, tabs_from_indent: true };
     if let Some(st) = part(&archive, "settings.xml")? {
         fn item<'e>(e: &'e El, name: &str) -> Option<&'e El> {
             if e.name == "config:config-item" && e.attr("config:name") == Some(name) {

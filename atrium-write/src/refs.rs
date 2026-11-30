@@ -1,11 +1,14 @@
 //! References bars: Table of Contents… (levels, style, leader, page numbers),
 //! Bookmark… (add, delete, go to), Hyperlink… / Ctrl+K (create, edit, remove
-//! external URL or internal bookmark links), and Footnote & Endnote Settings….
+//! external URL or internal bookmark links), Footnote & Endnote Settings…,
+//! Index… (Mark Entry `XE`, browse/navigate marks, Insert/Update Index),
+//! Citation… (manage sources, APA/Chicago/IEEE, Insert Citation), and
+//! Bibliography… (style, Insert/Update Bibliography).
 
 use std::cell::RefCell;
 
 use officina_text::fields;
-use officina_text::model::{Leader, MAX_LIST_START, NoteKind, NoteNumFormat, NoteRestart, NoteSeparator, NoteSettings, TocStyle};
+use officina_text::model::{BibSource, BibStyle, Leader, MAX_LIST_START, NoteKind, NoteNumFormat, NoteRestart, NoteSeparator, NoteSettings, SourceKind, TocStyle};
 use pergola::geom::Rect;
 use pergola::node::Node;
 use pergola::theme::{font, type_size, Weight};
@@ -23,6 +26,9 @@ pub enum RefBarKind {
     Bookmark,
     Hyperlink,
     NoteSettings,
+    Index,
+    Citation,
+    Bibliography,
 }
 
 /// State of the active reference bar.
@@ -31,6 +37,12 @@ pub struct RefBar {
     pub open: Option<RefBarKind>,
     /// Selected bookmark index in the Bookmark bar.
     pub bm_at: usize,
+    /// Selected XE mark index in the Index bar.
+    pub index_at: usize,
+    /// Selected source index in the Citation bar.
+    pub source_at: usize,
+    /// Source type for a newly added bibliography source.
+    pub source_kind: SourceKind,
     /// Whether the caret or selection held an existing link when Hyperlink… opened.
     pub link_editing: bool,
     /// Which note stream (Footnotes vs Endnotes) the Note Settings bar edits.
@@ -45,6 +57,9 @@ impl Default for RefBar {
         RefBar {
             open: None,
             bm_at: 0,
+            index_at: 0,
+            source_at: 0,
+            source_kind: SourceKind::Book,
             link_editing: false,
             note_kind: NoteKind::Foot,
             note_section: false,
@@ -66,6 +81,15 @@ pub struct RefUi {
     pub note_fmt: Mutable<MenuState>,
     pub note_restart: Mutable<MenuState>,
     pub note_sep: Mutable<MenuState>,
+    pub idx_main: Mutable<TextEdit>,
+    pub idx_sub: Mutable<TextEdit>,
+    pub bib_style: Mutable<MenuState>,
+    pub src_kind: Mutable<MenuState>,
+    pub src_tag: Mutable<TextEdit>,
+    pub src_author: Mutable<TextEdit>,
+    pub src_title: Mutable<TextEdit>,
+    pub src_year: Mutable<TextEdit>,
+    pub src_pub: Mutable<TextEdit>,
 }
 
 impl Default for RefUi {
@@ -82,6 +106,15 @@ impl Default for RefUi {
             note_fmt: Mutable::new(MenuState::default()),
             note_restart: Mutable::new(MenuState::default()),
             note_sep: Mutable::new(MenuState::default()),
+            idx_main: Mutable::new(TextEdit::new("")),
+            idx_sub: Mutable::new(TextEdit::new("")),
+            bib_style: Mutable::new(MenuState::default()),
+            src_kind: Mutable::new(MenuState::default()),
+            src_tag: Mutable::new(TextEdit::new("")),
+            src_author: Mutable::new(TextEdit::new("")),
+            src_title: Mutable::new(TextEdit::new("")),
+            src_year: Mutable::new(TextEdit::new("")),
+            src_pub: Mutable::new(TextEdit::new("")),
         }
     }
 }
@@ -130,6 +163,36 @@ pub enum RefCmd {
     NoteSeparator(usize),
     /// Clear the per-section note settings override back to Document defaults.
     NoteSectionReset,
+    /// Open `Insert ▸ Index…` bar.
+    IndexOpen,
+    /// Mark an `XE` entry at the caret / selection end.
+    IndexMark,
+    /// Insert or update the generated alphabetical index.
+    IndexApply,
+    /// Cycle through marked `XE` entries forward (true) or backward (false).
+    IndexMove(bool),
+    /// Jump caret to the currently selected `XE` mark.
+    IndexGoTo,
+    /// Remove the currently selected `XE` mark.
+    IndexDelete,
+    /// Open `Insert ▸ Citation…` bar.
+    CitationOpen,
+    /// Switch citation/bibliography style (`BibStyle::ALL[i]`).
+    BibStyle(usize),
+    /// Pick source kind (`SourceKind::ALL[i]`) for adding a source.
+    SourceKind(usize),
+    /// Add a bibliography source to the document store.
+    SourceAdd,
+    /// Cycle selected bibliography source forward (true) or backward (false).
+    SourceMove(bool),
+    /// Delete the selected bibliography source from the document store.
+    SourceDelete,
+    /// Insert an inline citation for the selected bibliography source.
+    CitationInsert,
+    /// Open `Insert ▸ Bibliography…` bar.
+    BibOpen,
+    /// Insert or update the generated bibliography.
+    BibApply,
     Close,
 }
 
@@ -159,8 +222,8 @@ pub const NOTE_SEPARATORS: [(&str, NoteSeparator); 4] = [
 impl Write {
     pub(crate) fn ref_bar_height(&self) -> f32 {
         match self.refs.get_cloned().open {
-            Some(RefBarKind::Hyperlink | RefBarKind::NoteSettings) => MARGIN_H,
-            Some(RefBarKind::Toc | RefBarKind::Bookmark) => FIND_H,
+            Some(RefBarKind::Hyperlink | RefBarKind::NoteSettings | RefBarKind::Index | RefBarKind::Citation) => MARGIN_H,
+            Some(RefBarKind::Toc | RefBarKind::Bookmark | RefBarKind::Bibliography) => FIND_H,
             None => 0.0,
         }
     }
@@ -345,6 +408,153 @@ impl Write {
                     rb.message = "Section uses document settings.".into();
                 }
             }
+            RefCmd::IndexOpen => {
+                let sel = ed.borrow().selected_text();
+                let pre = sel.lines().next().unwrap_or("").trim().to_string();
+                let n = ed.borrow().index_marks().len();
+                self.refs_ui.idx_main.set(TextEdit::new(&pre));
+                self.refs_ui.idx_sub.set(TextEdit::new(""));
+                rb = RefBar { open: Some(RefBarKind::Index), index_at: rb.index_at.min(n.saturating_sub(1)), ..RefBar::default() };
+            }
+            RefCmd::IndexMark => {
+                let main = self.refs_ui.idx_main.get_cloned().text().trim().to_string();
+                let sub_raw = self.refs_ui.idx_sub.get_cloned().text().trim().to_string();
+                let sub = (!sub_raw.is_empty()).then_some(sub_raw.as_str());
+                if ed.borrow_mut().mark_index_entry(&main, sub) {
+                    let marks = ed.borrow().index_marks();
+                    rb.index_at = marks.len().saturating_sub(1);
+                    rb.message = match sub {
+                        Some(s) => format!("Marked “{main}: {s}”."),
+                        None => format!("Marked “{main}”."),
+                    };
+                    self.refs_ui.idx_main.set(TextEdit::new(""));
+                    self.refs_ui.idx_sub.set(TextEdit::new(""));
+                } else {
+                    rb.message = "Enter a valid index entry term.".into();
+                }
+            }
+            RefCmd::IndexApply => {
+                let had = ed.borrow().has_index();
+                if ed.borrow_mut().insert_index() {
+                    rb.message = if had { "Index updated.".into() } else { "Index inserted.".into() };
+                } else {
+                    rb.message = if had { "Index is up to date.".into() } else { "Mark an index entry first.".into() };
+                }
+            }
+            RefCmd::IndexMove(fwd) => {
+                let n = ed.borrow().index_marks().len();
+                if n > 0 {
+                    rb.index_at = if fwd { (rb.index_at + 1) % n } else { (rb.index_at + n - 1) % n };
+                    rb.message.clear();
+                }
+            }
+            RefCmd::IndexGoTo => {
+                let mark = ed.borrow().index_marks().get(rb.index_at).cloned();
+                if let Some(m) = mark {
+                    if ed.borrow_mut().goto_index_mark(m.block_index, m.offset) {
+                        self.reveal_caret();
+                        rb.message = format!("Moved to “{}”.", m.entry.main);
+                    }
+                }
+            }
+            RefCmd::IndexDelete => {
+                let mark = ed.borrow().index_marks().get(rb.index_at).cloned();
+                if let Some(m) = mark {
+                    if ed.borrow_mut().remove_index_mark(m.block_index, m.offset) {
+                        let n = ed.borrow().index_marks().len();
+                        rb.index_at = rb.index_at.min(n.saturating_sub(1));
+                        rb.message = format!("Removed “{}”.", m.entry.main);
+                    }
+                }
+            }
+            RefCmd::CitationOpen => {
+                let n = ed.borrow().sources().len();
+                rb = RefBar { open: Some(RefBarKind::Citation), source_at: rb.source_at.min(n.saturating_sub(1)), source_kind: rb.source_kind, ..RefBar::default() };
+            }
+            RefCmd::BibStyle(i) => {
+                let style = BibStyle::ALL[i.min(BibStyle::ALL.len() - 1)];
+                if ed.borrow_mut().set_bib_style(style) {
+                    rb.message = format!("Style set to {}.", style.name());
+                } else {
+                    rb.message.clear();
+                }
+            }
+            RefCmd::SourceKind(i) => {
+                rb.source_kind = SourceKind::ALL[i.min(SourceKind::ALL.len() - 1)];
+                rb.message.clear();
+            }
+            RefCmd::SourceAdd => {
+                let tag = self.refs_ui.src_tag.get_cloned().text().trim().to_string();
+                let author = self.refs_ui.src_author.get_cloned().text().trim().to_string();
+                let title = self.refs_ui.src_title.get_cloned().text().trim().to_string();
+                let year = self.refs_ui.src_year.get_cloned().text().trim().to_string();
+                let pub_or_j = self.refs_ui.src_pub.get_cloned().text().trim().to_string();
+                let (publisher, journal) = match rb.source_kind {
+                    SourceKind::Article | SourceKind::Conference => (String::new(), pub_or_j),
+                    _ => (pub_or_j, String::new()),
+                };
+                let src = BibSource {
+                    tag: tag.clone().into(),
+                    kind: rb.source_kind,
+                    author: author.into(),
+                    title: title.into(),
+                    year: year.into(),
+                    publisher: publisher.into(),
+                    journal: journal.into(),
+                    url: "".into(),
+                };
+                let added = ed.borrow_mut().add_source(src);
+                if let Some(id) = added {
+                    let list = ed.borrow().sources();
+                    rb.source_at = list.iter().position(|(sid, _)| *sid == id).unwrap_or(0);
+                    rb.message = format!("Added source “{tag}”.");
+                    self.refs_ui.src_tag.set(TextEdit::new(""));
+                    self.refs_ui.src_author.set(TextEdit::new(""));
+                    self.refs_ui.src_title.set(TextEdit::new(""));
+                    self.refs_ui.src_year.set(TextEdit::new(""));
+                    self.refs_ui.src_pub.set(TextEdit::new(""));
+                } else {
+                    rb.message = "Enter a unique tag without spaces.".into();
+                }
+            }
+            RefCmd::SourceMove(fwd) => {
+                let n = ed.borrow().sources().len();
+                if n > 0 {
+                    rb.source_at = if fwd { (rb.source_at + 1) % n } else { (rb.source_at + n - 1) % n };
+                    rb.message.clear();
+                }
+            }
+            RefCmd::SourceDelete => {
+                let target = ed.borrow().sources().get(rb.source_at).cloned();
+                if let Some((sid, src)) = target {
+                    if ed.borrow_mut().remove_source(sid) {
+                        let n = ed.borrow().sources().len();
+                        rb.source_at = rb.source_at.min(n.saturating_sub(1));
+                        rb.message = format!("Removed source “{}”.", src.tag);
+                    }
+                }
+            }
+            RefCmd::CitationInsert => {
+                let target = ed.borrow().sources().get(rb.source_at).cloned();
+                if let Some((sid, src)) = target {
+                    if ed.borrow_mut().insert_citation(sid) {
+                        rb.message = format!("Cited “{}”.", src.tag);
+                    }
+                } else {
+                    rb.message = "Add a source first.".into();
+                }
+            }
+            RefCmd::BibOpen => {
+                rb = RefBar { open: Some(RefBarKind::Bibliography), ..RefBar::default() };
+            }
+            RefCmd::BibApply => {
+                let had = ed.borrow().has_bibliography();
+                if ed.borrow_mut().insert_bibliography() {
+                    rb.message = if had { "Bibliography updated.".into() } else { "Bibliography inserted.".into() };
+                } else {
+                    rb.message = if had { "Bibliography is up to date.".into() } else { "Add a source first.".into() };
+                }
+            }
         }
         self.refs.set(rb);
         self.changed();
@@ -381,7 +591,7 @@ impl Write {
         };
         let ed = self.doc.borrow().ed.clone();
         let y = TOOLBAR_H;
-        let h = if matches!(kind, RefBarKind::Hyperlink | RefBarKind::NoteSettings) { MARGIN_H } else { FIND_H };
+        let h = if matches!(kind, RefBarKind::Hyperlink | RefBarKind::NoteSettings | RefBarKind::Index | RefBarKind::Citation) { MARGIN_H } else { FIND_H };
         ctx.add(Node::Rect { rect: Rect::new(0.0, y, w, h), fill: t.bg_surface(), radius: 0.0 });
         match kind {
             RefBarKind::Toc => {
@@ -561,6 +771,149 @@ impl Write {
                 let sep_items: Vec<MenuItem> = NOTE_SEPARATORS.iter().map(|(n, s)| MenuItem::new(*n).radio(*s == cur.separator)).collect();
                 let sep_now = NOTE_SEPARATORS.iter().find(|(_, s)| *s == cur.separator).map_or("Standard", |(n, _)| *n);
                 MenuButton::new(sep_now.to_string(), self.refs_ui.note_sep.clone(), sep_items, menu_push(RefCmd::NoteSeparator)).at(x, ry2).width(114.0).render(ctx);
+            }
+            RefBarKind::Index => {
+                let marks = ed.borrow().index_marks();
+                let has_idx = ed.borrow().has_index();
+                let ry = y + 8.0;
+                let ry2 = y + FIND_H + 4.0;
+
+                // Row 1: Mark Entry (XE) + Insert/Update Index.
+                let mut x = 12.0;
+                ctx.add(Node::Text { rect: Rect::new(x, ry + 6.0, 44.0, 20.0), content: "Entry".into(), style: st(type_size::SM, Weight::Semibold, t.text_primary()) });
+                x += 46.0;
+                let cmds_m = self.cmds.clone();
+                TextField::new(self.refs_ui.idx_main.clone()).placeholder("Main entry").at(x, ry).width(190.0).on_submit(move |_| cmds_m.lock().unwrap().push(Cmd::Refs(RefCmd::IndexMark))).render(ctx);
+                x += 198.0;
+                ctx.add(Node::Text { rect: Rect::new(x, ry + 6.0, 62.0, 20.0), content: "Subentry".into(), style: st(type_size::SM, Weight::Regular, t.text_secondary()) });
+                x += 64.0;
+                let cmds_s = self.cmds.clone();
+                TextField::new(self.refs_ui.idx_sub.clone()).placeholder("Optional").at(x, ry).width(150.0).on_submit(move |_| cmds_s.lock().unwrap().push(Cmd::Refs(RefCmd::IndexMark))).render(ctx);
+                x += 158.0;
+                Button::primary("Mark Entry").at(x, ry).width(96.0).on_click(push(RefCmd::IndexMark)).render(ctx);
+                x += 104.0;
+                Button::secondary(if has_idx { "Update Index" } else { "Insert Index" }).at(x, ry).width(112.0).on_click(push(RefCmd::IndexApply)).render(ctx);
+                Button::secondary("Close").at(w - 76.0, ry).width(64.0).on_click(push(RefCmd::Close)).render(ctx);
+
+                // Row 2: Browse, Go To, Delete marked XE entries.
+                let mut x = 12.0;
+                let count = marks.len();
+                let at = rb.index_at.min(count.saturating_sub(1));
+                ctx.add(Node::Text { rect: Rect::new(x, ry2 + 6.0, 86.0, 20.0), content: format!("Marks ({count})"), style: st(type_size::SM, Weight::Regular, t.text_secondary()) });
+                x += 88.0;
+                if let Some(m) = marks.get(at) {
+                    Button::secondary("◀").at(x, ry2).width(28.0).on_click(push(RefCmd::IndexMove(false))).render(ctx);
+                    x += 32.0;
+                    Button::secondary("▶").at(x, ry2).width(28.0).on_click(push(RefCmd::IndexMove(true))).render(ctx);
+                    x += 36.0;
+                    let label = match &m.entry.sub {
+                        Some(sub) => format!("{}: {sub}", m.entry.main),
+                        None => m.entry.main.to_string(),
+                    };
+                    ctx.add(Node::Text { rect: Rect::new(x, ry2 + 6.0, 220.0, 20.0), content: label, style: st(type_size::SM, Weight::Semibold, t.text_primary()) });
+                    x += 226.0;
+                    Button::secondary("Go To").at(x, ry2).width(64.0).on_click(push(RefCmd::IndexGoTo)).render(ctx);
+                    x += 70.0;
+                    Button::secondary("Delete").at(x, ry2).width(68.0).on_click(push(RefCmd::IndexDelete)).render(ctx);
+                    x += 76.0;
+                } else {
+                    ctx.add(Node::Text { rect: Rect::new(x, ry2 + 6.0, 170.0, 20.0), content: "No index entries yet.".into(), style: st(type_size::SM, Weight::Regular, t.text_secondary()) });
+                    x += 176.0;
+                }
+                if !rb.message.is_empty() && x + 80.0 < w - 12.0 {
+                    ctx.add(Node::Text { rect: Rect::new(x, ry2 + 7.0, (w - x - 16.0).max(0.0), 18.0), content: rb.message.clone(), style: st(type_size::SM, Weight::Regular, t.text_secondary()) });
+                }
+            }
+            RefBarKind::Citation => {
+                let sources = ed.borrow().sources();
+                let style_now = ed.borrow().bib_style();
+                let ry = y + 8.0;
+                let ry2 = y + FIND_H + 4.0;
+
+                // Row 1: Style picker, source browser, Insert Citation, Delete Source, Close.
+                let mut x = 12.0;
+                ctx.add(Node::Text { rect: Rect::new(x, ry + 6.0, 40.0, 20.0), content: "Style".into(), style: st(type_size::SM, Weight::Regular, t.text_secondary()) });
+                x += 42.0;
+                let style_items: Vec<MenuItem> = BibStyle::ALL.iter().map(|s| MenuItem::new(s.name()).radio(*s == style_now)).collect();
+                MenuButton::new(style_now.name().to_string(), self.refs_ui.bib_style.clone(), style_items, menu_push(RefCmd::BibStyle)).at(x, ry).width(96.0).render(ctx);
+                x += 108.0;
+                let count = sources.len();
+                let at = rb.source_at.min(count.saturating_sub(1));
+                if let Some((_, src)) = sources.get(at) {
+                    Button::secondary("◀").at(x, ry).width(28.0).on_click(push(RefCmd::SourceMove(false))).render(ctx);
+                    x += 32.0;
+                    Button::secondary("▶").at(x, ry).width(28.0).on_click(push(RefCmd::SourceMove(true))).render(ctx);
+                    x += 36.0;
+                    let summary = if !src.author.is_empty() && !src.year.is_empty() {
+                        format!("[{}] {} ({})", src.tag, src.author, src.year)
+                    } else if !src.title.is_empty() {
+                        format!("[{}] {}", src.tag, src.title)
+                    } else {
+                        format!("[{}]", src.tag)
+                    };
+                    ctx.add(Node::Text { rect: Rect::new(x, ry + 6.0, 240.0, 20.0), content: summary, style: st(type_size::SM, Weight::Semibold, t.text_primary()) });
+                    x += 246.0;
+                    Button::primary("Insert Citation").at(x, ry).width(120.0).on_click(push(RefCmd::CitationInsert)).render(ctx);
+                    x += 126.0;
+                    Button::secondary("Delete").at(x, ry).width(68.0).on_click(push(RefCmd::SourceDelete)).render(ctx);
+                    x += 76.0;
+                } else {
+                    ctx.add(Node::Text { rect: Rect::new(x, ry + 6.0, 170.0, 20.0), content: "No sources yet.".into(), style: st(type_size::SM, Weight::Regular, t.text_secondary()) });
+                    x += 176.0;
+                }
+                if !rb.message.is_empty() && x + 80.0 < w - 84.0 {
+                    ctx.add(Node::Text { rect: Rect::new(x, ry + 7.0, (w - x - 88.0).max(0.0), 18.0), content: rb.message.clone(), style: st(type_size::SM, Weight::Regular, t.text_secondary()) });
+                }
+                Button::secondary("Close").at(w - 76.0, ry).width(64.0).on_click(push(RefCmd::Close)).render(ctx);
+
+                // Row 2: Add new source (Tag, Type, Author, Title, Year, Publisher/Journal, Add Source).
+                let mut x = 12.0;
+                let cmds_a = self.cmds.clone();
+                TextField::new(self.refs_ui.src_tag.clone()).placeholder("Tag (e.g. Knu97)").at(x, ry2).width(120.0).on_submit(move |_| cmds_a.lock().unwrap().push(Cmd::Refs(RefCmd::SourceAdd))).render(ctx);
+                x += 126.0;
+                let kind_items: Vec<MenuItem> = SourceKind::ALL.iter().map(|k| MenuItem::new(k.name()).radio(*k == rb.source_kind)).collect();
+                MenuButton::new(rb.source_kind.name().to_string(), self.refs_ui.src_kind.clone(), kind_items, menu_push(RefCmd::SourceKind)).at(x, ry2).width(102.0).render(ctx);
+                x += 108.0;
+                let cmds_au = self.cmds.clone();
+                TextField::new(self.refs_ui.src_author.clone()).placeholder("Author (Last, First)").at(x, ry2).width(160.0).on_submit(move |_| cmds_au.lock().unwrap().push(Cmd::Refs(RefCmd::SourceAdd))).render(ctx);
+                x += 166.0;
+                let cmds_ti = self.cmds.clone();
+                TextField::new(self.refs_ui.src_title.clone()).placeholder("Title").at(x, ry2).width(170.0).on_submit(move |_| cmds_ti.lock().unwrap().push(Cmd::Refs(RefCmd::SourceAdd))).render(ctx);
+                x += 176.0;
+                let cmds_yr = self.cmds.clone();
+                TextField::new(self.refs_ui.src_year.clone()).placeholder("Year").at(x, ry2).width(64.0).on_submit(move |_| cmds_yr.lock().unwrap().push(Cmd::Refs(RefCmd::SourceAdd))).render(ctx);
+                x += 70.0;
+                let cmds_pb = self.cmds.clone();
+                let pub_ph = match rb.source_kind {
+                    SourceKind::Article | SourceKind::Conference => "Journal / Venue",
+                    _ => "Publisher",
+                };
+                TextField::new(self.refs_ui.src_pub.clone()).placeholder(pub_ph).at(x, ry2).width(136.0).on_submit(move |_| cmds_pb.lock().unwrap().push(Cmd::Refs(RefCmd::SourceAdd))).render(ctx);
+                x += 144.0;
+                Button::primary("Add Source").at(x, ry2).width(96.0).on_click(push(RefCmd::SourceAdd)).render(ctx);
+            }
+            RefBarKind::Bibliography => {
+                let style_now = ed.borrow().bib_style();
+                let n_src = ed.borrow().sources().len();
+                let has_bib = ed.borrow().has_bibliography();
+                let ry = y + 8.0;
+                let mut x = 12.0;
+                ctx.add(Node::Text { rect: Rect::new(x, ry + 6.0, 40.0, 20.0), content: "Style".into(), style: st(type_size::SM, Weight::Semibold, t.text_primary()) });
+                x += 42.0;
+                let style_items: Vec<MenuItem> = BibStyle::ALL.iter().map(|s| MenuItem::new(s.name()).radio(*s == style_now)).collect();
+                MenuButton::new(style_now.name().to_string(), self.refs_ui.bib_style.clone(), style_items, menu_push(RefCmd::BibStyle)).at(x, ry).width(96.0).render(ctx);
+                x += 108.0;
+                let count_txt = if n_src == 1 { "1 source".to_string() } else { format!("{n_src} sources") };
+                ctx.add(Node::Text { rect: Rect::new(x, ry + 6.0, 86.0, 20.0), content: count_txt, style: st(type_size::SM, Weight::Regular, t.text_secondary()) });
+                x += 92.0;
+                Button::primary(if has_bib { "Update Bibliography" } else { "Insert Bibliography" }).at(x, ry).width(154.0).on_click(push(RefCmd::BibApply)).render(ctx);
+                x += 162.0;
+                Button::secondary("Sources…").at(x, ry).width(88.0).on_click(push(RefCmd::CitationOpen)).render(ctx);
+                x += 96.0;
+                if !rb.message.is_empty() && x + 80.0 < w - 84.0 {
+                    ctx.add(Node::Text { rect: Rect::new(x, ry + 7.0, (w - x - 88.0).max(0.0), 18.0), content: rb.message.clone(), style: st(type_size::SM, Weight::Regular, t.text_secondary()) });
+                }
+                Button::secondary("Close").at(w - 76.0, ry).width(64.0).on_click(push(RefCmd::Close)).render(ctx);
             }
         }
         ctx.add(Node::Rect { rect: Rect::new(0.0, y + h - 1.0, w, 1.0), fill: t.border_default(), radius: 0.0 });
@@ -852,6 +1205,125 @@ mod tests {
         run(&w, Cmd::Refs(RefCmd::NoteSectionReset));
         assert_eq!(ed.borrow().section_note_options(), None);
         assert_eq!(ed.borrow().doc.note_label(fn2), "iii");
+        run(&w, Cmd::Refs(RefCmd::Close));
+        assert_eq!(w.refs.get_cloned().open, None);
+    }
+
+    #[test]
+    fn index_bar_marks_navigates_deletes_and_inserts_index() {
+        let w = write("Algorithms overview.\nSorting details.\n");
+        let ed = w.doc.borrow().ed.clone();
+        // Select "Algorithms" in paragraph 0 and open Insert ▸ Index…
+        {
+            let mut e = ed.borrow_mut();
+            e.anchor = Pos::new(0, 0);
+            e.caret = Pos::new(0, 10);
+        }
+        let i = INSERT.iter().position(|l| *l == "Index…").unwrap();
+        run(&w, Cmd::insert(i));
+        assert_eq!(w.refs.get_cloned().open, Some(RefBarKind::Index));
+        assert_eq!(w.refs_ui.idx_main.get_cloned().text(), "Algorithms");
+        assert!(texts(&w).iter().any(|t| t == "Mark Entry"));
+
+        // Mark primary entry.
+        run(&w, Cmd::Refs(RefCmd::IndexMark));
+        assert_eq!(ed.borrow().index_marks().len(), 1);
+
+        // Move to paragraph 1 and mark subentry Algorithms: quicksort.
+        ed.borrow_mut().set_caret(Pos::new(1, 7), false);
+        w.refs_ui.idx_main.set(TextEdit::new("Algorithms"));
+        w.refs_ui.idx_sub.set(TextEdit::new("quicksort"));
+        run(&w, Cmd::Refs(RefCmd::IndexMark));
+        assert_eq!(ed.borrow().index_marks().len(), 2);
+
+        // Cycle marks and Go To first mark (paragraph 0).
+        run(&w, Cmd::Refs(RefCmd::IndexMove(false)));
+        run(&w, Cmd::Refs(RefCmd::IndexGoTo));
+        assert_eq!(ed.borrow().caret.block, 0);
+
+        // Insert Index at end of doc -> generates A, Algorithms, quicksort.
+        ed.borrow_mut().set_caret(Pos::new(2, 0), false);
+        run(&w, Cmd::Refs(RefCmd::IndexApply));
+        assert!(ed.borrow().has_index());
+        let (first, end) = fields::index_list_range(&ed.borrow().doc, None).unwrap();
+        assert_eq!(end - first, 3);
+        assert!(texts(&w).iter().any(|t| t == "Update Index"));
+
+        // Delete the subentry ("Algorithms: quicksort") and Update Index -> leaves "A", "Algorithms" (2 paragraphs).
+        run(&w, Cmd::Refs(RefCmd::IndexMove(true)));
+        run(&w, Cmd::Refs(RefCmd::IndexDelete));
+        assert_eq!(ed.borrow().index_marks().len(), 1);
+        run(&w, Cmd::Refs(RefCmd::IndexApply));
+        let (first, end) = fields::index_list_range(&ed.borrow().doc, None).unwrap();
+        assert_eq!(end - first, 2);
+        run(&w, Cmd::Refs(RefCmd::Close));
+        assert_eq!(w.refs.get_cloned().open, None);
+    }
+
+    #[test]
+    fn citation_and_bibliography_bars_manage_sources_styles_and_generate_bibliography() {
+        let w = write("Consensus systems.\n\n");
+        let ed = w.doc.borrow().ed.clone();
+        let ci = INSERT.iter().position(|l| *l == "Citation…").unwrap();
+        run(&w, Cmd::insert(ci));
+        assert_eq!(w.refs.get_cloned().open, Some(RefBarKind::Citation));
+        assert!(texts(&w).iter().any(|t| t == "Add Source"));
+
+        // Invalid tag rejected.
+        w.refs_ui.src_tag.set(TextEdit::new("bad tag"));
+        run(&w, Cmd::Refs(RefCmd::SourceAdd));
+        assert!(ed.borrow().sources().is_empty());
+
+        // Add two sources (Book + Article).
+        w.refs_ui.src_tag.set(TextEdit::new("Knu97"));
+        w.refs_ui.src_author.set(TextEdit::new("Knuth, Donald E."));
+        w.refs_ui.src_title.set(TextEdit::new("The Art of Computer Programming"));
+        w.refs_ui.src_year.set(TextEdit::new("1997"));
+        w.refs_ui.src_pub.set(TextEdit::new("Addison-Wesley"));
+        run(&w, Cmd::Refs(RefCmd::SourceAdd));
+
+        run(&w, Cmd::Refs(RefCmd::SourceKind(1))); // Article
+        w.refs_ui.src_tag.set(TextEdit::new("Lam78"));
+        w.refs_ui.src_author.set(TextEdit::new("Lamport, Leslie"));
+        w.refs_ui.src_title.set(TextEdit::new("Time, Clocks"));
+        w.refs_ui.src_year.set(TextEdit::new("1978"));
+        w.refs_ui.src_pub.set(TextEdit::new("CACM"));
+        run(&w, Cmd::Refs(RefCmd::SourceAdd));
+        assert_eq!(ed.borrow().sources().len(), 2);
+        assert!(texts(&w).iter().any(|t| t == "Insert Citation"));
+
+        // Cite Lam78 at paragraph 0.
+        ed.borrow_mut().set_caret(Pos::new(0, 18), false);
+        run(&w, Cmd::Refs(RefCmd::CitationInsert));
+        {
+            let e = ed.borrow();
+            let p0 = e.doc.para(0).unwrap();
+            let cites = e.doc.fields_in(p0);
+            assert_eq!(cites.len(), 1);
+            assert_eq!(e.doc.field_text(cites[0].1), "(Lamport, 1978)");
+        }
+
+        // Open Insert ▸ Bibliography…, switch to IEEE, and Insert Bibliography.
+        let bi = INSERT.iter().position(|l| *l == "Bibliography…").unwrap();
+        run(&w, Cmd::insert(bi));
+        assert_eq!(w.refs.get_cloned().open, Some(RefBarKind::Bibliography));
+        assert!(texts(&w).iter().any(|t| t == "Insert Bibliography"));
+        run(&w, Cmd::Refs(RefCmd::BibStyle(2))); // IEEE
+        ed.borrow_mut().set_caret(Pos::new(1, 0), false);
+        run(&w, Cmd::Refs(RefCmd::BibApply));
+        assert!(ed.borrow().has_bibliography());
+        assert!(texts(&w).iter().any(|t| t == "Update Bibliography"));
+        let (bf, be) = fields::bib_range(&ed.borrow().doc, None).unwrap();
+        assert_eq!(be - bf, 2);
+        assert!(ed.borrow().doc.para(bf).unwrap().text.starts_with("[1] L. Lamport"));
+
+        // Switch style to Chicago -> live updates existing bibliography AND inline citation!
+        run(&w, Cmd::Refs(RefCmd::BibStyle(1))); // Chicago
+        assert_eq!(ed.borrow().bib_style(), BibStyle::Chicago);
+        let p0 = ed.borrow().doc.para(0).unwrap().clone();
+        let f0 = ed.borrow().doc.fields_in(&p0)[0].1;
+        assert_eq!(ed.borrow().doc.field_text(f0), "(Lamport 1978)");
+        assert!(ed.borrow().doc.para(bf).unwrap().text.starts_with("Knuth, Donald E. 1997."));
         run(&w, Cmd::Refs(RefCmd::Close));
         assert_eq!(w.refs.get_cloned().open, None);
     }

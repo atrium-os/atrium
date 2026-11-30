@@ -15,7 +15,7 @@ use officina_text::fields;
 use officina_text::find::{count, Counts, Matcher, Query, WordCounter};
 use officina_text::layout::{Fonts, LayoutCache, Line, ParaLayout};
 use officina_text::lists::Numbering;
-use officina_text::model::{Bookmark, bookmark_name_ok, LINK_COLOR, MAX_BOOKMARKS, MAX_LIST_START, NoteOptions, TocOptions, CaptionKind, builtin_table_styles, CellPad, TableLook, VAlign, Border, ParaBorders, DropCap, ListDef, ListLevel, LineNumbering, LineSpacing, ParaFormat, Settings, TabStop, TabAlign, Leader, MAX_TABS, LIST_INDENT, Caps, VertAlign, MAX_SPACING, SCALE_RANGE, EFFECTS, Float, HAlign, Rel, Wrap, Section, SectionStart, MAX_COLUMNS, Field, Align, AttrId, Block, CellRef, CharAttrs, CharFormat, Comment, CommentId, ImageData, NoteId, NoteKind, Para, MAX_CELLS, ListKind, ListRef, ObjectRef, ParaProps, StyleId, TextDoc, MAX_LIST_LEVEL, MAX_OBJECT_TWIPS, OBJECT_CHAR};
+use officina_text::model::{BibSource, BibStyle, IndexEntry, SourceId, MAX_BIB_SOURCES, MAX_INDEX_ENTRIES, Bookmark, bookmark_name_ok, LINK_COLOR, MAX_BOOKMARKS, MAX_LIST_START, NoteOptions, TocOptions, CaptionKind, builtin_table_styles, CellPad, TableLook, VAlign, Border, ParaBorders, DropCap, ListDef, ListLevel, LineNumbering, LineSpacing, ParaFormat, Settings, TabStop, TabAlign, Leader, MAX_TABS, LIST_INDENT, Caps, VertAlign, MAX_SPACING, SCALE_RANGE, EFFECTS, Float, HAlign, Rel, Wrap, Section, SectionStart, MAX_COLUMNS, Field, Align, AttrId, Block, CellRef, CharAttrs, CharFormat, Comment, CommentId, ImageData, NoteId, NoteKind, Para, MAX_CELLS, ListKind, ListRef, ObjectRef, ParaProps, StyleId, TextDoc, MAX_LIST_LEVEL, MAX_OBJECT_TWIPS, OBJECT_CHAR};
 use officina_text::ops::{Fragment, TextOp};
 use officina_text::paginate::{COLUMN_BREAK, PAGE_BREAK};
 use officina_text::model::{RevId, Revision};
@@ -82,6 +82,10 @@ pub enum Follow {
     Bookmark(String),
     /// Jumped the caret to a cross-reference target block (heading, bookmark, caption, list item, or note anchor).
     Xref(usize),
+    /// Jumped the caret to a marked index entry's paragraph from a generated index entry.
+    Index(usize),
+    /// Jumped the caret to a bibliography entry from an inline citation.
+    Bibliography(usize),
     /// Clicked an external URL (http/https/mailto/etc.).
     External(String),
 }
@@ -547,12 +551,12 @@ impl Editor {
         let para = self.doc.para(p.block)?;
         // Tombstones (tracked deletions) before the caret don't format typing.
         let mut k = p.at;
-        while k >= 3 && para.text[..k as usize].ends_with(OBJECT_CHAR) && { let x = self.doc.attrs.get(para.attr_at(k - 3)); x.deleted.is_some() || x.conflict.is_some() } {
+        while k >= 3 && para.text[..k as usize].ends_with(OBJECT_CHAR) && { let x = self.doc.attrs.get(para.attr_at(k - 3)); x.deleted.is_some() || x.conflict.is_some() || x.index_entry.is_some() } {
             k -= 3;
         }
         let before = para.attr_at(k.saturating_sub(1));
         let mut base = self.doc.attrs.get(before).clone();
-        let mut pic = base.object.take().is_some() | base.note.take().is_some() | base.field.take().is_some() | base.sequence.take().is_some() | base.deleted.take().is_some() | base.conflict.take().is_some() | (k != p.at);
+        let mut pic = base.object.take().is_some() | base.note.take().is_some() | base.field.take().is_some() | base.sequence.take().is_some() | base.index_entry.take().is_some() | base.deleted.take().is_some() | base.conflict.take().is_some() | (k != p.at);
         // Tracking marks are the typing's own, never inherited.
         pic |= base.rev.take().is_some() | base.fmt.take().is_some();
         // Typing inside commented text stays in the comment; at its end it doesn't.
@@ -585,6 +589,7 @@ impl Editor {
         let mut a = t.over(&base);
         a.object = None;
         a.note = None;
+        a.index_entry = None;
         a.deleted = None;
         a.conflict = None;
         a.rev = None;
@@ -1220,18 +1225,23 @@ impl Editor {
         (!uri.is_empty()).then(|| Follow::External(uri.to_string()))
     }
 
-    /// Follows a link, TOC entry, or cross-reference field at document position `pos`.
+    /// Follows a link, TOC entry, index entry, or cross-reference/citation field at document position `pos`.
     pub fn follow_at(&mut self, pos: Pos) -> Option<Follow> {
         if let Some((uri, _)) = self.link_span_at(pos) {
             if let Some(f) = self.follow_link(&uri) {
                 return Some(f);
             }
         }
+        if let Some(field) = self.field_at(pos) {
+            if let Some(f) = self.follow_field(field) {
+                return Some(f);
+            }
+        }
         if self.follow_toc_at(pos.block) {
             return Some(Follow::Toc(self.caret.block));
         }
-        if let Some(field) = self.field_at(pos) {
-            return self.follow_field(field);
+        if self.follow_index_at(pos.block) {
+            return Some(Follow::Index(self.caret.block));
         }
         None
     }
@@ -1306,17 +1316,25 @@ impl Editor {
         None
     }
 
-    /// Jumps the caret to the target of cross-reference `field`.
+    /// Jumps the caret to the target of cross-reference or citation `field`.
     pub fn follow_field(&mut self, field: Field) -> Option<Follow> {
-        let target = match field {
-            Field::PageRef(id) | Field::TextRef(id) | Field::NumRef(id) => Pos::new(self.doc.index_of(id)?, 0),
+        match field {
+            Field::PageRef(id) | Field::TextRef(id) | Field::NumRef(id) => {
+                let target = Pos::new(self.doc.index_of(id)?, 0);
+                self.set_caret(target, false);
+                Some(Follow::Xref(target.block))
+            }
             Field::NoteRef(nid) => {
                 let (b, off) = self.doc.anchor_of(nid)?;
-                Pos::new(b, off)
+                self.set_caret(Pos::new(b, off), false);
+                Some(Follow::Xref(b))
             }
-        };
-        self.set_caret(target, false);
-        Some(Follow::Xref(target.block))
+            Field::Citation(sid) => {
+                let b = fields::bib_entry_block(&self.doc, sid)?;
+                self.set_caret(Pos::new(b, 0), false);
+                Some(Follow::Bibliography(b))
+            }
+        }
     }
 
     /// Hit-tests painted `Item::Link` rectangles on `page` at content-box
@@ -1352,10 +1370,10 @@ impl Editor {
     }
 
     pub fn insert_figure_list(&mut self, kind: CaptionKind) -> bool {
-        self.insert_index(Some(kind))
+        self.insert_generated_list(Some(kind))
     }
 
-    fn insert_index(&mut self, figures: Option<CaptionKind>) -> bool {
+    fn insert_generated_list(&mut self, figures: Option<CaptionKind>) -> bool {
         let at = figures.map_or(self.caret.block, |_| self.table_range(self.caret.block).start);
         let had = fields::index_range(&self.doc, figures.map(|_| at), figures);
         let (ops, label) = match figures {
@@ -1401,11 +1419,12 @@ impl Editor {
     }
 
     /// Inserts a field at the caret (replacing the selection): a reference
-    /// to a block's page/text/item-number or a footnote/endnote's number.
+    /// to a block's page/text/item-number, a footnote/endnote's number, or a citation.
     pub fn insert_field(&mut self, field: Field) -> bool {
         let valid = match field {
             Field::PageRef(id) | Field::TextRef(id) | Field::NumRef(id) => self.doc.index_of(id).is_some(),
             Field::NoteRef(nid) => self.doc.anchor_of(nid).is_some(),
+            Field::Citation(sid) => self.doc.sources.get(sid).is_some(),
         };
         if !valid {
             return false;
@@ -1417,11 +1436,195 @@ impl Editor {
         a.field = Some(field);
         let fa = self.doc.attrs.intern(a);
         ops.push(TextOp::Splice { block: start.block as u32, at: start.at, del: 0, ins: Fragment { text: OBJECT_CHAR.to_string(), runs: vec![(0, fa)] } });
-        self.apply("Insert Cross-reference", ops, Kind::Other);
+        let label = if matches!(field, Field::Citation(_)) { "Insert Citation" } else { "Insert Cross-reference" };
+        self.apply(label, ops, Kind::Other);
         let p = Pos::new(start.block, start.at + OBJECT_CHAR.len_utf8() as u32);
         self.caret = p;
         self.anchor = p;
         self.goal_x = None;
+        true
+    }
+
+    // ---------- Index Entries (XE) & Alphabetical Index ----------
+
+    /// Places an invisible `XE` index entry mark right after the selection (or at the caret).
+    pub fn mark_index_entry(&mut self, main: &str, sub: Option<&str>) -> bool {
+        let Some(entry) = IndexEntry::new(main, sub) else { return false };
+        if fields::index_marks(&self.doc).len() >= MAX_INDEX_ENTRIES {
+            return false;
+        }
+        let (_, end) = self.selection();
+        let Some(p) = self.doc.para(end.block) else { return false };
+        let at = p.text.floor_char_boundary((end.at as usize).min(p.text.len())) as u32;
+        let xa = self.doc.attrs.intern(CharAttrs { index_entry: Some(entry), ..Default::default() });
+        let op = TextOp::Splice { block: end.block as u32, at, del: 0, ins: Fragment { text: OBJECT_CHAR.to_string(), runs: vec![(0, xa)] } };
+        self.apply("Mark Index Entry", vec![op], Kind::Other);
+        let after = Pos::new(end.block, at + OBJECT_CHAR.len_utf8() as u32);
+        self.caret = after;
+        self.anchor = after;
+        self.goal_x = None;
+        true
+    }
+
+    /// All live `XE` index marks in document order.
+    pub fn index_marks(&self) -> Vec<fields::IndexMark> {
+        fields::index_marks(&self.doc)
+    }
+
+    /// Removes the `XE` index entry mark at `(block_index, offset)` in one undo step.
+    pub fn remove_index_mark(&mut self, block_index: usize, offset: u32) -> bool {
+        let Some(p) = self.doc.para(block_index) else { return false };
+        let off = offset as usize;
+        if !p.text.get(off..).is_some_and(|s| s.starts_with(OBJECT_CHAR)) {
+            return false;
+        }
+        if self.doc.attrs.get(p.attr_at(offset)).index_entry.is_none() {
+            return false;
+        }
+        let len = OBJECT_CHAR.len_utf8() as u32;
+        let op = TextOp::Splice { block: block_index as u32, at: offset, del: len, ins: Fragment::default() };
+        self.apply("Remove Index Entry", vec![op], Kind::Other);
+        true
+    }
+
+    /// Jumps the caret to the `XE` index mark at `(block_index, offset)`.
+    pub fn goto_index_mark(&mut self, block_index: usize, offset: u32) -> bool {
+        let Some(p) = self.doc.para(block_index) else { return false };
+        let mut at = p.text.floor_char_boundary((offset as usize).min(p.text.len())) as u32;
+        if self.tomb_at(Pos::new(block_index, at)) {
+            at = (at + OBJECT_CHAR.len_utf8() as u32).min(p.text.len() as u32);
+        }
+        self.set_caret(Pos::new(block_index, at), false);
+        true
+    }
+
+    /// Whether the document currently has a generated alphabetical index.
+    pub fn has_index(&self) -> bool {
+        fields::index_list_range(&self.doc, None).is_some()
+    }
+
+    /// Inserts an alphabetical index before the caret's paragraph, or updates an existing one.
+    pub fn insert_index(&mut self) -> bool {
+        let had = fields::index_list_range(&self.doc, Some(self.caret.block));
+        let at = self.caret.block.min(self.doc.blocks.len());
+        let pages: Vec<_> = self.pages.pages().to_vec();
+        let ops = fields::index_ops_with(&mut self.doc, at, Some(&pages));
+        if ops.is_empty() {
+            return false;
+        }
+        let label = if had.is_some() { "Update Index" } else { "Insert Index" };
+        self.apply(label, ops, Kind::Other);
+        true
+    }
+
+    /// The target `(block, offset)` of the generated index entry at `block`, if any.
+    pub fn index_target_at(&self, block: usize) -> Option<Pos> {
+        let p = self.doc.para(block)?;
+        let (bid, off) = self.doc.index_target(p)?;
+        let bi = self.doc.index_of(bid)?;
+        let tp = self.doc.para(bi)?;
+        let mut at = tp.text.floor_char_boundary((off as usize).min(tp.text.len())) as u32;
+        if self.tomb_at(Pos::new(bi, at)) {
+            at = (at + OBJECT_CHAR.len_utf8() as u32).min(tp.text.len() as u32);
+        }
+        Some(Pos::new(bi, at))
+    }
+
+    /// Jumps the caret to the target of the generated index entry at `block`.
+    pub fn follow_index_at(&mut self, block: usize) -> bool {
+        let Some(target) = self.index_target_at(block) else { return false };
+        self.set_caret(target, false);
+        true
+    }
+
+    // ---------- Citations & Bibliography ----------
+
+    /// Document-wide citation and bibliography formatting style (APA, Chicago, IEEE).
+    pub fn bib_style(&self) -> BibStyle {
+        self.doc.settings.bib_style
+    }
+
+    /// Sets the document-wide citation/bibliography style (and refreshes any existing bibliography) in one undo step.
+    pub fn set_bib_style(&mut self, style: BibStyle) -> bool {
+        if self.doc.settings.bib_style == style {
+            return false;
+        }
+        let mut s = self.doc.settings.clone();
+        s.bib_style = style;
+        let mut ops = vec![TextOp::SetSettings { settings: s }];
+        if let Some((first, _)) = fields::bib_range(&self.doc, None) {
+            // Compute updated bibliography under the new style.
+            let old_style = self.doc.settings.bib_style;
+            self.doc.settings.bib_style = style;
+            let bops = fields::bib_ops(&mut self.doc, first);
+            self.doc.settings.bib_style = old_style;
+            ops.extend(bops);
+        }
+        self.apply("Bibliography Style", ops, Kind::Other);
+        true
+    }
+
+    /// All bibliography sources in sorted tag order.
+    pub fn sources(&self) -> Vec<(SourceId, BibSource)> {
+        self.doc.live_sources()
+    }
+
+    /// Adds a new bibliography source to the document store; returns its id.
+    pub fn add_source(&mut self, source: BibSource) -> Option<SourceId> {
+        let clean = source.sanitized()?;
+        if self.doc.source_by_tag(&clean.tag).is_some() {
+            return None;
+        }
+        let id = self.doc.sources.next_id();
+        if id as usize >= MAX_BIB_SOURCES {
+            return None;
+        }
+        self.apply("Add Source", vec![TextOp::SetSource { id, source: Some(clean) }], Kind::Other);
+        Some(id)
+    }
+
+    /// Updates an existing bibliography source in the document store.
+    pub fn update_source(&mut self, id: SourceId, source: BibSource) -> bool {
+        if id as usize >= MAX_BIB_SOURCES || self.doc.sources.get(id).is_none() {
+            return false;
+        }
+        let Some(clean) = source.sanitized() else { return false };
+        if self.doc.sources.iter().any(|(other, s)| other != id && s.tag == clean.tag) {
+            return false;
+        }
+        self.apply("Update Source", vec![TextOp::SetSource { id, source: Some(clean) }], Kind::Other);
+        true
+    }
+
+    /// Removes bibliography source `id` from the document store.
+    pub fn remove_source(&mut self, id: SourceId) -> bool {
+        if self.doc.sources.get(id).is_none() {
+            return false;
+        }
+        self.apply("Delete Source", vec![TextOp::SetSource { id, source: None }], Kind::Other);
+        true
+    }
+
+    /// Inserts an inline citation field referencing source `id` at the caret.
+    pub fn insert_citation(&mut self, id: SourceId) -> bool {
+        self.insert_field(Field::Citation(id))
+    }
+
+    /// Whether the document currently has a generated bibliography.
+    pub fn has_bibliography(&self) -> bool {
+        fields::bib_range(&self.doc, None).is_some()
+    }
+
+    /// Inserts a bibliography before the caret's paragraph, or updates an existing one.
+    pub fn insert_bibliography(&mut self) -> bool {
+        let had = fields::bib_range(&self.doc, Some(self.caret.block));
+        let at = self.caret.block.min(self.doc.blocks.len());
+        let ops = fields::bib_ops(&mut self.doc, at);
+        if ops.is_empty() {
+            return false;
+        }
+        let label = if had.is_some() { "Update Bibliography" } else { "Insert Bibliography" };
+        self.apply(label, ops, Kind::Other);
         true
     }
 
@@ -4369,9 +4572,9 @@ impl Editor {
         Pos::new(p.block, g as u32)
     }
 
-    /// Whether a tombstone (a tracked deletion) or a conflict marker is at `p`.
+    /// Whether a tombstone (a tracked deletion), conflict marker, or invisible `XE` index mark is at `p`.
     pub fn tomb_at(&self, p: Pos) -> bool {
-        self.doc.para(p.block).is_some_and(|q| q.text[p.at.min(q.text.len() as u32) as usize..].starts_with(OBJECT_CHAR) && { let x = self.doc.attrs.get(q.attr_at(p.at)); x.deleted.is_some() || x.conflict.is_some() })
+        self.doc.para(p.block).is_some_and(|q| q.text[p.at.min(q.text.len() as u32) as usize..].starts_with(OBJECT_CHAR) && { let x = self.doc.attrs.get(q.attr_at(p.at)); x.deleted.is_some() || x.conflict.is_some() || x.index_entry.is_some() })
     }
 
     /// Left and Right on a line with right-to-left text move on screen:
@@ -6636,6 +6839,102 @@ pub(crate) mod tests {
         assert_eq!(e.note_options(), NoteOptions::default());
         assert_eq!(e.doc.note_label(fn_id), "1");
         assert_eq!(e.doc.note_label(en_id), "i");
+    }
+
+    #[test]
+    fn index_marks_generated_index_citations_and_bibliography_edit_and_undo() {
+        use officina_text::model::{BibSource, BibStyle, SourceKind};
+        let mut e = ed(&["Alpha topic", "Beta topic", ""]);
+        // Mark two XE entries (one with subentry) and verify caret glides over invisible XE mark.
+        e.set_caret(Pos::new(0, 0), false);
+        e.set_caret(Pos::new(0, 5), true); // select "Alpha"
+        assert!(e.mark_index_entry("Alpha", None));
+        assert_eq!(e.index_marks().len(), 1);
+        // Selected text was NOT deleted!
+        assert!(e.doc.para(0).unwrap().text.starts_with("Alpha"));
+
+        e.set_caret(Pos::new(1, 4), false);
+        assert!(e.mark_index_entry("Beta", Some("sub")));
+        assert_eq!(e.index_marks().len(), 2);
+
+        // Insert Index at end, verify alphabetical groups and follow_at / goto_index_mark.
+        e.set_caret(Pos::new(2, 0), false);
+        assert!(e.insert_index());
+        assert!(e.has_index());
+        let (ifirst, iend) = fields::index_list_range(&e.doc, None).unwrap();
+        assert_eq!(iend - ifirst, 5, "A, Alpha, B, Beta, sub");
+        assert_eq!(e.follow_at(Pos::new(ifirst + 1, 0)), Some(Follow::Index(0)));
+        assert_eq!(e.caret.block, 0);
+        assert_eq!(e.follow_at(Pos::new(ifirst + 4, 0)), Some(Follow::Index(1)));
+        assert_eq!(e.caret.block, 1);
+
+        // Undo Insert Index and remove mark cleanly.
+        assert!(e.undo());
+        assert!(!e.has_index());
+        let m0 = e.index_marks()[0].clone();
+        assert!(e.remove_index_mark(m0.block_index, m0.offset));
+        assert_eq!(e.index_marks().len(), 1);
+        assert!(e.undo());
+        assert_eq!(e.index_marks().len(), 2);
+
+        // Citations & Bibliography: add two sources, cite, generate bibliography, switch styles, undo.
+        let s1 = e
+            .add_source(BibSource {
+                tag: "Zed21".into(),
+                kind: SourceKind::Book,
+                author: "Zed, Zara".into(),
+                title: "Zed Book".into(),
+                year: "2021".into(),
+                publisher: "Press".into(),
+                journal: "".into(),
+                url: "".into(),
+            })
+            .unwrap();
+        // Duplicate tag is refused.
+        assert!(e.add_source(BibSource { tag: "Zed21".into(), ..Default::default() }).is_none());
+        let s2 = e
+            .add_source(BibSource {
+                tag: "Ace24".into(),
+                kind: SourceKind::Article,
+                author: "Ace, Ada".into(),
+                title: "Ace Paper".into(),
+                year: "2024".into(),
+                publisher: "IEEE".into(),
+                journal: "Trans".into(),
+                url: "".into(),
+            })
+            .unwrap();
+        assert_eq!(e.sources().len(), 2);
+
+        e.set_caret(Pos::new(0, 0), false);
+        assert!(e.insert_citation(s1));
+        assert!(e.insert_citation(s2));
+        while !e.paginate(Duration::from_secs(5)) {}
+        assert_eq!(e.doc.field_text(Field::Citation(s1)), "(Zed, 2021)");
+        assert_eq!(e.doc.field_text(Field::Citation(s2)), "(Ace, 2024)");
+
+        e.set_caret(Pos::new(2, 0), false);
+        assert!(e.insert_bibliography());
+        assert!(e.has_bibliography());
+        let (bf, be) = fields::bib_range(&e.doc, None).unwrap();
+        assert_eq!(be - bf, 2);
+        assert!(e.doc.para(bf).unwrap().text.starts_with("Ace, A. (2024)"));
+
+        // Switch style to IEEE -> updates citations AND refreshes existing bibliography in one undo step!
+        assert!(e.set_bib_style(BibStyle::Ieee));
+        while !e.paginate(Duration::from_secs(5)) {}
+        assert_eq!(e.doc.field_text(Field::Citation(s1)), "[1]");
+        assert_eq!(e.doc.field_text(Field::Citation(s2)), "[2]");
+        let (bf, _) = fields::bib_range(&e.doc, None).unwrap();
+        assert!(e.doc.para(bf).unwrap().text.starts_with("[1] Z. Zed"));
+        assert_eq!(e.follow_field(Field::Citation(s2)), Some(Follow::Bibliography(bf + 1)));
+
+        // Undo style switch restores APA citations and bibliography!
+        assert!(e.undo());
+        while !e.paginate(Duration::from_secs(5)) {}
+        assert_eq!(e.bib_style(), BibStyle::Apa);
+        assert_eq!(e.doc.field_text(Field::Citation(s1)), "(Zed, 2021)");
+        assert!(e.doc.para(bf).unwrap().text.starts_with("Ace, A. (2024)"));
     }
 }
 

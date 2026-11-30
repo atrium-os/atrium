@@ -367,6 +367,7 @@ fn broader_cross_references_round_trip_through_native_docx_and_odt() {
                     Field::TextRef(id) => (1, back.index_of(id)),
                     Field::NumRef(id) => (2, back.index_of(id)),
                     Field::NoteRef(nid) => (3, back.anchor_of(nid).map(|(b, _)| b)),
+                    Field::Citation(_) => (4, None),
                 };
                 (tag, blk, back.field_text(f))
             })
@@ -504,5 +505,174 @@ fn footnote_and_endnote_settings_round_trip_through_native_docx_and_odt() {
         let fields = back.fields_in(ref_p);
         assert_eq!(fields.len(), 1, "{label} note ref count");
         assert_eq!(back.field_text(fields[0].1), "†", "{label} note ref text");
+    }
+}
+
+fn settle_doc(d: &mut TextDoc, p: &mut officina_text::paginate::Paginator, c: &mut officina_text::layout::LayoutCache) {
+    use officina_text::layout::FixedFonts;
+    for _ in 0..=fields::MAX_ROUNDS {
+        assert!(p.run(d, c, &FixedFonts, usize::MAX));
+        let ch = fields::resolve(d, p.pages());
+        let (Some(&a), Some(&b)) = (ch.first(), ch.last()) else { return };
+        p.edit(d, c, &FixedFonts, officina_text::model::Edit { first: a, last: b + 1, delta: 0 });
+    }
+}
+
+#[test]
+fn index_entries_and_generated_index_round_trip_native_docx_odt() {
+    use officina_text::layout::LayoutCache;
+    use officina_text::model::{CharAttrs, IndexEntry};
+    use officina_text::native;
+    use officina_text::paginate::Paginator;
+    let mut d = TextDoc::new();
+    d.blocks.remove(0);
+
+    let xe_algo = d.attrs.intern(CharAttrs { index_entry: IndexEntry::new("Algorithms", None), ..Default::default() });
+    let xe_sort = d.attrs.intern(CharAttrs { index_entry: IndexEntry::new("Algorithms", Some("quicksort")), ..Default::default() });
+    let xe_kern = d.attrs.intern(CharAttrs { index_entry: IndexEntry::new("Kernel", None), ..Default::default() });
+
+    d.push_para(&format!("Algorithms{OBJECT_CHAR} are fundamental."), 0, vec![(0, 0), (10, xe_algo), (13, 0)]);
+    for _ in 0..8 {
+        d.push_para(&"filler words for paging across sheets ".repeat(25), 0, vec![]);
+    }
+    d.push_para(&format!("Quicksort{OBJECT_CHAR} and Kernel{OBJECT_CHAR} topics."), 0, vec![(0, 0), (9, xe_sort), (12, 0), (23, xe_kern), (26, 0)]);
+
+    let (mut c, mut p) = (LayoutCache::default(), Paginator::new(&d));
+    settle_doc(&mut d, &mut p, &mut c);
+    let end_at = d.blocks.len();
+    for op in fields::index_ops_with(&mut d, end_at, Some(p.pages())) {
+        Op::apply(op, &mut d);
+    }
+    settle_doc(&mut d, &mut p, &mut c);
+
+    let nat = native::load(&native::save_to_vec(&d, &[])).unwrap().doc;
+    let dx = docx::read(&docx::write(&d, Vec::new()).unwrap()).unwrap().0;
+    let od = odt::read(&odt::write(&d, Vec::new()).unwrap()).unwrap().0;
+
+    for (label, mut back) in [("native", nat), ("docx", dx), ("odt", od)] {
+        let marks = fields::index_marks(&back);
+        assert_eq!(marks.len(), 3, "{label}: expected 3 XE marks, got {marks:?}");
+        assert_eq!(marks[0].entry, IndexEntry::new("Algorithms", None).unwrap(), "{label} mark 0");
+        assert_eq!(marks[1].entry, IndexEntry::new("Algorithms", Some("quicksort")).unwrap(), "{label} mark 1");
+        assert_eq!(marks[2].entry, IndexEntry::new("Kernel", None).unwrap(), "{label} mark 2");
+
+        let (first, end) = fields::index_list_range(&back, None).unwrap_or_else(|| panic!("{label}: missing generated index"));
+        assert_eq!(end - first, 5, "{label}: A, Algorithms, quicksort, K, Kernel");
+
+        let (mut bc, mut bp) = (LayoutCache::default(), Paginator::new(&back));
+        settle_doc(&mut back, &mut bp, &mut bc);
+
+        assert_eq!(back.para(first).unwrap().props.index_list, Some(0), "{label} group A");
+        assert_eq!(back.para(first).unwrap().text, "A", "{label} group A text");
+        let p_algo = back.para(first + 1).unwrap();
+        assert_eq!(p_algo.props.index_list, Some(1), "{label} main entry");
+        let f_algo = back.fields_in(p_algo);
+        assert_eq!(f_algo.len(), 1, "{label} Algorithms page ref");
+        assert_eq!(back.field_text(f_algo[0].1), "1", "{label} Algorithms page 1");
+        assert!(back.index_target(p_algo).is_some(), "{label} Algorithms target");
+
+        let p_sub = back.para(first + 2).unwrap();
+        assert_eq!(p_sub.props.index_list, Some(2), "{label} subentry");
+        let f_sub = back.fields_in(p_sub);
+        assert_eq!(f_sub.len(), 1, "{label} quicksort page ref");
+        assert_ne!(back.field_text(f_sub[0].1), "1", "{label} quicksort on later page");
+        assert!(back.index_target(p_sub).is_some(), "{label} quicksort target");
+
+        assert_eq!(back.para(first + 3).unwrap().props.index_list, Some(0), "{label} group K");
+        let p_kern = back.para(first + 4).unwrap();
+        assert_eq!(p_kern.props.index_list, Some(1), "{label} Kernel entry");
+        assert!(back.index_target(p_kern).is_some(), "{label} Kernel target");
+    }
+}
+
+#[test]
+fn citations_sources_and_bibliography_round_trip_native_docx_odt() {
+    use officina_text::layout::LayoutCache;
+    use officina_text::model::{BibSource, BibStyle, CharAttrs, SourceKind};
+    use officina_text::native;
+    use officina_text::paginate::Paginator;
+    let mut d = TextDoc::new();
+    d.blocks.remove(0);
+    d.settings.bib_style = BibStyle::Ieee;
+
+    let s1 = BibSource {
+        tag: "Knu97".into(),
+        kind: SourceKind::Book,
+        author: "Knuth, Donald E.".into(),
+        title: "The Art of Computer Programming".into(),
+        year: "1997".into(),
+        publisher: "Addison-Wesley".into(),
+        journal: "".into(),
+        url: "".into(),
+    };
+    let s2 = BibSource {
+        tag: "Lam78".into(),
+        kind: SourceKind::Article,
+        author: "Lamport, Leslie".into(),
+        title: "Time, Clocks, and the Ordering of Events".into(),
+        year: "1978".into(),
+        publisher: "ACM".into(),
+        journal: "Communications of the ACM".into(),
+        url: "https://example.org/lam78".into(),
+    };
+    let s3 = BibSource {
+        tag: "Uncited2025".into(),
+        kind: SourceKind::Report,
+        author: "Doe, Jane".into(),
+        title: "Background Notes".into(),
+        year: "2025".into(),
+        publisher: "Atrium Lab".into(),
+        journal: "".into(),
+        url: "".into(),
+    };
+    let id1 = d.sources.add(s1.clone()).unwrap();
+    let id2 = d.sources.add(s2.clone()).unwrap();
+    let _id3 = d.sources.add(s3.clone()).unwrap();
+
+    let c2 = d.attrs.intern(CharAttrs { field: Some(Field::Citation(id2)), ..Default::default() });
+    let c1 = d.attrs.intern(CharAttrs { field: Some(Field::Citation(id1)), ..Default::default() });
+    d.push_para(&format!("Lamport {OBJECT_CHAR} precedes Knuth {OBJECT_CHAR} here."), 0, vec![(0, 0), (8, c2), (11, 0), (27, c1), (30, 0)]);
+
+    let (mut c, mut p) = (LayoutCache::default(), Paginator::new(&d));
+    settle_doc(&mut d, &mut p, &mut c);
+    assert_eq!(d.field_text(Field::Citation(id2)), "[1]");
+    assert_eq!(d.field_text(Field::Citation(id1)), "[2]");
+    let end_at = d.blocks.len();
+    for op in fields::bib_ops(&mut d, end_at) {
+        Op::apply(op, &mut d);
+    }
+
+    let nat = native::load(&native::save_to_vec(&d, &[])).unwrap().doc;
+    let dx = docx::read(&docx::write(&d, Vec::new()).unwrap()).unwrap().0;
+    let od = odt::read(&odt::write(&d, Vec::new()).unwrap()).unwrap().0;
+
+    for (label, mut back) in [("native", nat), ("docx", dx), ("odt", od)] {
+        assert_eq!(back.settings.bib_style, BibStyle::Ieee, "{label} bib style");
+        assert_eq!(back.live_sources().len(), 3, "{label} all 3 sources preserved including uncited");
+        let (_, got_s2) = back.source_by_tag("Lam78").unwrap_or_else(|| panic!("{label} missing Lam78"));
+        assert_eq!(got_s2.title.as_ref(), "Time, Clocks, and the Ordering of Events", "{label} Lam78 title");
+        assert_eq!(got_s2.journal.as_ref(), "Communications of the ACM", "{label} Lam78 journal");
+        assert_eq!(got_s2.url.as_ref(), "https://example.org/lam78", "{label} Lam78 url");
+
+        let p0 = back.para(0).unwrap();
+        let cites = back.fields_in(p0);
+        assert_eq!(cites.len(), 2, "{label} 2 inline citation fields");
+        let (mut bc, mut bp) = (LayoutCache::default(), Paginator::new(&back));
+        settle_doc(&mut back, &mut bp, &mut bc);
+        assert_eq!(back.field_text(cites[0].1), "[1]", "{label} first IEEE citation");
+        assert_eq!(back.field_text(cites[1].1), "[2]", "{label} second IEEE citation");
+
+        let (bf, be) = fields::bib_range(&back, None).unwrap_or_else(|| panic!("{label} missing bibliography range"));
+        assert_eq!(be - bf, 3, "{label} 3 bibliography paragraphs");
+        assert!(back.para(bf).unwrap().text.starts_with("[1] L. Lamport"), "{label} first bib entry");
+        assert!(back.para(bf + 1).unwrap().text.starts_with("[2] D. E. Knuth"), "{label} second bib entry");
+
+        // Switch style to APA after round-trip: live citations reformat cleanly!
+        let mut s = back.settings.clone();
+        s.bib_style = BibStyle::Apa;
+        Op::apply(officina_text::ops::TextOp::SetSettings { settings: s }, &mut back);
+        settle_doc(&mut back, &mut bp, &mut bc);
+        assert_eq!(back.field_text(cites[0].1), "(Lamport, 1978)", "{label} APA reformat");
+        assert_eq!(back.field_text(cites[1].1), "(Knuth, 1997)", "{label} APA reformat 2");
     }
 }

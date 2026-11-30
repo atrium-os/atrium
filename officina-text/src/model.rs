@@ -59,6 +59,9 @@ pub struct CharAttrs {
     pub field: Option<Field>,
     /// An inline sequence number, derived from the order of its U+FFFC markers.
     pub sequence: Option<CaptionKind>,
+    /// An index entry mark (`XE` field) on this U+FFFC character; takes no room
+    /// on the page and feeds Insert/Update Index.
+    pub index_entry: Option<IndexEntry>,
     /// The language of East Asian text (BCP 47, "ja-JP", "zh-TW"): which
     /// forms a Han character takes (Word's `w:lang w:eastAsia`).
     pub lang_ea: Option<Arc<str>>,
@@ -130,35 +133,270 @@ impl CaptionKind {
     }
 }
 
+/// Maximum byte length of an index main entry or subentry.
+pub const MAX_INDEX_TEXT: usize = 256;
+/// Maximum number of distinct entries in a generated alphabetical index.
+pub const MAX_INDEX_ENTRIES: usize = 10_000;
+/// Maximum number of page references listed for one index entry.
+pub const MAX_INDEX_REFS_PER_ENTRY: usize = 64;
+
+/// Whether `s` is a valid index term (non-empty after trim, bounded, no control chars).
+pub fn index_text_ok(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty() && t.len() <= MAX_INDEX_TEXT && !t.chars().any(char::is_control)
+}
+
+/// An index entry mark (`XE` field): primary term and optional subentry
+/// (Word's `Main:Sub`, ODF's `text:key1` + `text:string-value`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct IndexEntry {
+    pub main: Arc<str>,
+    pub sub: Option<Arc<str>>,
+}
+
+impl IndexEntry {
+    /// Builds a validated, trimmed index entry. Empty `sub` becomes `None`.
+    pub fn new(main: &str, sub: Option<&str>) -> Option<Self> {
+        let m = main.trim();
+        if !index_text_ok(m) {
+            return None;
+        }
+        let s = match sub.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) if index_text_ok(s) => Some(Arc::<str>::from(s)),
+            Some(_) => return None,
+            None => None,
+        };
+        Some(IndexEntry { main: Arc::from(m), sub: s })
+    }
+
+    /// Whether this entry satisfies length and character bounds.
+    pub fn is_valid(&self) -> bool {
+        index_text_ok(&self.main) && self.main.trim() == self.main.as_ref() && self.sub.as_deref().is_none_or(|s| index_text_ok(s) && s.trim() == s)
+    }
+}
+
+/// A bibliography source id in [`TextDoc::sources`].
+pub type SourceId = u32;
+
+/// Maximum number of bibliography sources a document may hold.
+pub const MAX_BIB_SOURCES: usize = 2_000;
+/// Maximum byte length of a bibliography citation tag (key).
+pub const MAX_BIB_TAG: usize = 64;
+/// Maximum byte length of a bibliography text field (author, title, publisher, journal, url).
+pub const MAX_BIB_FIELD: usize = 512;
+/// Maximum byte length of a bibliography year string.
+pub const MAX_BIB_YEAR: usize = 32;
+
+/// Whether `tag` is a valid citation tag (non-empty, bounded, no whitespace,
+/// control characters, quotes, backslashes, or `#`).
+pub fn bib_tag_ok(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= MAX_BIB_TAG
+        && !tag.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '#' | '{' | '}' | '[' | ']'))
+}
+
+/// Whether `s` is a valid optional bibliography text field within `max` bytes.
+pub fn bib_field_ok(s: &str, max: usize) -> bool {
+    s.len() <= max && !s.chars().any(char::is_control)
+}
+
+/// Citation and bibliography formatting style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BibStyle {
+    /// APA author-year: `(Smith, 2024)` / `Smith, A. (2024). Title. Publisher.`
+    #[default]
+    Apa,
+    /// Chicago author-date: `(Smith 2024)` / `Smith, Alice. 2024. Title. Publisher.`
+    Chicago,
+    /// IEEE numeric in order of citation: `[1]` / `[1] A. Smith, Title. Publisher, 2024.`
+    Ieee,
+}
+
+impl BibStyle {
+    pub const ALL: [BibStyle; 3] = [BibStyle::Apa, BibStyle::Chicago, BibStyle::Ieee];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            BibStyle::Apa => "APA",
+            BibStyle::Chicago => "Chicago",
+            BibStyle::Ieee => "IEEE",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Self> {
+        let low = s.trim().to_ascii_lowercase();
+        if low.contains("ieee") {
+            Some(BibStyle::Ieee)
+        } else if low.contains("chicago") {
+            Some(BibStyle::Chicago)
+        } else if low.contains("apa") {
+            Some(BibStyle::Apa)
+        } else {
+            None
+        }
+    }
+}
+
+/// Kind of bibliographic source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SourceKind {
+    #[default]
+    Book,
+    Article,
+    Web,
+    Report,
+    Conference,
+}
+
+impl SourceKind {
+    pub const ALL: [SourceKind; 5] = [
+        SourceKind::Book,
+        SourceKind::Article,
+        SourceKind::Web,
+        SourceKind::Report,
+        SourceKind::Conference,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            SourceKind::Book => "Book",
+            SourceKind::Article => "Article",
+            SourceKind::Web => "Web",
+            SourceKind::Report => "Report",
+            SourceKind::Conference => "Conference",
+        }
+    }
+
+    pub fn docx_type(self) -> &'static str {
+        match self {
+            SourceKind::Book => "Book",
+            SourceKind::Article => "JournalArticle",
+            SourceKind::Web => "InternetSite",
+            SourceKind::Report => "Report",
+            SourceKind::Conference => "ConferenceProceedings",
+        }
+    }
+
+    pub fn from_docx_type(s: &str) -> Self {
+        match s.trim() {
+            "JournalArticle" | "ArticleInAPeriodical" => SourceKind::Article,
+            "InternetSite" | "DocumentFromInternetSite" | "ElectronicSource" => SourceKind::Web,
+            "Report" => SourceKind::Report,
+            "ConferenceProceedings" => SourceKind::Conference,
+            _ => SourceKind::Book,
+        }
+    }
+
+    pub fn odt_type(self) -> &'static str {
+        match self {
+            SourceKind::Book => "book",
+            SourceKind::Article => "article",
+            SourceKind::Web => "www",
+            SourceKind::Report => "techreport",
+            SourceKind::Conference => "inproceedings",
+        }
+    }
+
+    pub fn from_odt_type(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "article" => SourceKind::Article,
+            "www" | "misc" | "email" => SourceKind::Web,
+            "techreport" | "manual" | "mastersthesis" | "phdthesis" => SourceKind::Report,
+            "inproceedings" | "conference" | "proceedings" => SourceKind::Conference,
+            _ => SourceKind::Book,
+        }
+    }
+}
+
+/// One bibliographic source stored in [`TextDoc::sources`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct BibSource {
+    pub tag: Arc<str>,
+    pub kind: SourceKind,
+    /// Author(s); separate multiple authors with `;` (e.g. `Smith, Alice; Jones, Bob`).
+    pub author: Arc<str>,
+    pub title: Arc<str>,
+    pub year: Arc<str>,
+    pub publisher: Arc<str>,
+    /// Journal, conference, or site name.
+    pub journal: Arc<str>,
+    pub url: Arc<str>,
+}
+
+impl BibSource {
+    /// Whether all fields satisfy length and character bounds.
+    pub fn is_valid(&self) -> bool {
+        bib_tag_ok(&self.tag)
+            && bib_field_ok(&self.author, MAX_BIB_FIELD)
+            && bib_field_ok(&self.title, MAX_BIB_FIELD)
+            && bib_field_ok(&self.year, MAX_BIB_YEAR)
+            && bib_field_ok(&self.publisher, MAX_BIB_FIELD)
+            && bib_field_ok(&self.journal, MAX_BIB_FIELD)
+            && bib_field_ok(&self.url, MAX_BIB_FIELD)
+    }
+
+    /// Trims and strips control characters, clamping each field to its bound.
+    pub fn sanitized(mut self) -> Option<Self> {
+        let clean = |s: &str, max: usize| -> Arc<str> {
+            let filtered: String = s.chars().filter(|c| !c.is_control()).collect();
+            let t = filtered.trim();
+            Arc::from(&t[..t.floor_char_boundary(max)])
+        };
+        let tag = clean(&self.tag, MAX_BIB_TAG);
+        if !bib_tag_ok(&tag) {
+            return None;
+        }
+        self.tag = tag;
+        self.author = clean(&self.author, MAX_BIB_FIELD);
+        self.title = clean(&self.title, MAX_BIB_FIELD);
+        self.year = clean(&self.year, MAX_BIB_YEAR);
+        self.publisher = clean(&self.publisher, MAX_BIB_FIELD);
+        self.journal = clean(&self.journal, MAX_BIB_FIELD);
+        self.url = clean(&self.url, MAX_BIB_FIELD);
+        Some(self)
+    }
+}
+
+pub type Sources = Store<BibSource>;
+
 /// A value shown in the text and worked out after pagination: a reference
 /// to a paragraph (by its id) showing its page number, text or list item
-/// number, or a reference to a footnote/endnote showing its live label.
+/// number, a reference to a footnote/endnote showing its live label, or
+/// an inline citation referencing a bibliography source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Field {
     PageRef(BlockId),
     TextRef(BlockId),
     NumRef(BlockId),
     NoteRef(NoteId),
+    Citation(SourceId),
 }
 
 impl Field {
     pub fn target(self) -> BlockId {
         match self {
             Field::PageRef(b) | Field::TextRef(b) | Field::NumRef(b) => b,
-            Field::NoteRef(_) => 0,
+            Field::NoteRef(_) | Field::Citation(_) => 0,
         }
     }
 
     pub fn block_target(self) -> Option<BlockId> {
         match self {
             Field::PageRef(b) | Field::TextRef(b) | Field::NumRef(b) => Some(b),
-            Field::NoteRef(_) => None,
+            Field::NoteRef(_) | Field::Citation(_) => None,
         }
     }
 
     pub fn note_target(self) -> Option<NoteId> {
         match self {
             Field::NoteRef(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    pub fn source_target(self) -> Option<SourceId> {
+        match self {
+            Field::Citation(s) => Some(s),
             _ => None,
         }
     }
@@ -907,6 +1145,7 @@ impl CharAttrs {
             conflict: self.conflict.or(under.conflict),
             field: self.field.or(under.field),
             sequence: self.sequence.or(under.sequence),
+            index_entry: self.index_entry.clone().or_else(|| under.index_entry.clone()),
             lang_ea: self.lang_ea.clone().or_else(|| under.lang_ea.clone()),
             caps: self.caps.or(under.caps),
             hidden: self.hidden.or(under.hidden),
@@ -943,6 +1182,8 @@ pub struct CharFormat {
     pub field: Option<Field>,
     /// An inline sequence number, derived from the order of its U+FFFC markers.
     pub sequence: Option<CaptionKind>,
+    /// An index entry mark (`XE` field) anchored at this U+FFFC character.
+    pub index_entry: Option<IndexEntry>,
     /// See [`CharAttrs::lang_ea`].
     pub lang_ea: Option<Arc<str>>,
     pub caps: Caps,
@@ -957,7 +1198,7 @@ pub struct CharFormat {
 
 impl Default for CharFormat {
     fn default() -> Self {
-        CharFormat { bold: false, italic: false, underline: false, strike: false, size: 22, color: 0x000000, highlight: None, family: "IBM Plex Sans".into(), link: None, object: None, vert: VertAlign::Baseline, note: None, comments: None, rev: None, deleted: None, fmt: None, conflict: None, field: None, sequence: None, lang_ea: None, caps: Caps::Normal, hidden: false, dstrike: false, spacing: 0, scale: 100, effects: 0 }
+        CharFormat { bold: false, italic: false, underline: false, strike: false, size: 22, color: 0x000000, highlight: None, family: "IBM Plex Sans".into(), link: None, object: None, vert: VertAlign::Baseline, note: None, comments: None, rev: None, deleted: None, fmt: None, conflict: None, field: None, sequence: None, index_entry: None, lang_ea: None, caps: Caps::Normal, hidden: false, dstrike: false, spacing: 0, scale: 100, effects: 0 }
     }
 }
 
@@ -1031,6 +1272,9 @@ impl CharFormat {
         }
         if a.sequence.is_some() {
             self.sequence = a.sequence;
+        }
+        if a.index_entry.is_some() {
+            self.index_entry = a.index_entry.clone();
         }
         if a.field.is_some() {
             self.field = a.field;
@@ -1239,6 +1483,11 @@ pub struct ParaProps {
     pub toc: Option<u8>,
     /// An entry in the generated list for this caption sequence.
     pub figure_list: Option<CaptionKind>,
+    /// An entry or letter heading in a generated alphabetical index
+    /// (`0` = letter heading, `1` = main entry, `2` = subentry).
+    pub index_list: Option<u8>,
+    /// Whether this paragraph is an entry in a generated bibliography.
+    pub bib_list: bool,
     /// The paragraph starts a section with these settings (never from a
     /// style). On the first paragraph it sets the first section's columns.
     pub section: Option<Section>,
@@ -1285,6 +1534,8 @@ impl ParaProps {
             tabs: self.tabs.clone().or_else(|| under.tabs.clone()),
             toc: self.toc.or(under.toc),
             figure_list: self.figure_list,
+            index_list: self.index_list,
+            bib_list: self.bib_list,
             section: self.section.or(under.section),
             rtl: self.rtl.or(under.rtl),
             borders: self.borders.or(under.borders),
@@ -1845,6 +2096,8 @@ pub struct Settings {
     pub toc: TocOptions,
     /// Document-wide footnote and endnote numbering and separator settings.
     pub notes: NoteOptions,
+    /// Document-wide citation and bibliography style (APA, Chicago, IEEE).
+    pub bib_style: BibStyle,
 }
 
 /// Rules round the page: each side's, `space` points from the text (or,
@@ -2417,6 +2670,8 @@ pub struct TextDoc {
     pub tables: std::collections::BTreeMap<u32, TableLook>,
     /// Named bookmarks (name → paragraph id and byte offset).
     pub bookmarks: std::collections::BTreeMap<Arc<str>, Bookmark>,
+    /// Document bibliography sources (referenced by [`Field::Citation`]).
+    pub sources: Sources,
     /// What each field shows, as last worked out (derived: not saved, not
     /// part of undo); see [`crate::fields`].
     pub field_values: HashMap<Field, Arc<str>>,
@@ -2462,7 +2717,7 @@ impl Default for TextDoc {
 impl TextDoc {
     /// One empty Normal paragraph.
     pub fn new() -> TextDoc {
-        let mut d = TextDoc { blocks: BlockTree::default(), attrs: AttrTable::default(), styles: StyleSheet::default(), page: PageSetup::default(), header: None, footer: None, first_page: None, even_pages: None, images: Images::default(), shapes: Store::new(MAX_SHAPES), notes: Notes::default(), comments: Comments::default(), revisions: Store::new(MAX_REVISIONS), deletions: Store::new(MAX_DELETIONS), conflicts: Store::new(MAX_CONFLICTS), tracking: false, settings: Settings::default(), tables: Default::default(), bookmarks: Default::default(), field_values: HashMap::new(), sequence_values: HashMap::new(), page_note_numbers: HashMap::new(), next_id: 1, changes: None };
+        let mut d = TextDoc { blocks: BlockTree::default(), attrs: AttrTable::default(), styles: StyleSheet::default(), page: PageSetup::default(), header: None, footer: None, first_page: None, even_pages: None, images: Images::default(), shapes: Store::new(MAX_SHAPES), notes: Notes::default(), comments: Comments::default(), revisions: Store::new(MAX_REVISIONS), deletions: Store::new(MAX_DELETIONS), conflicts: Store::new(MAX_CONFLICTS), tracking: false, settings: Settings::default(), tables: Default::default(), bookmarks: Default::default(), sources: Store::new(MAX_BIB_SOURCES), field_values: HashMap::new(), sequence_values: HashMap::new(), page_note_numbers: HashMap::new(), next_id: 1, changes: None };
         let id = d.new_id();
         d.blocks.insert(0, Block::Para(Para::new(id, "", 0)));
         d
@@ -2559,6 +2814,18 @@ impl TextDoc {
             })
             .collect();
         v.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        v
+    }
+
+    /// Finds a bibliography source by its unique citation tag.
+    pub fn source_by_tag(&self, tag: &str) -> Option<(SourceId, &BibSource)> {
+        self.sources.iter().find(|(_, s)| s.tag.as_ref() == tag).map(|(id, s)| (id, s.as_ref()))
+    }
+
+    /// All bibliography sources in `(tag, id, source)` order, sorted by tag.
+    pub fn live_sources(&self) -> Vec<(SourceId, BibSource)> {
+        let mut v: Vec<(SourceId, BibSource)> = self.sources.iter().map(|(id, s)| (id, (**s).clone())).collect();
+        v.sort_by(|a, b| a.1.tag.to_ascii_lowercase().cmp(&b.1.tag.to_ascii_lowercase()).then_with(|| a.0.cmp(&b.0)));
         v
     }
 

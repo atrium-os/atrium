@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io;
 
-use officina_text::model::{CaptionKind, Border, BorderStyle, ListDef, ListLevel, NumFormat, LineRestart, AttrId, Caps, EFFECT_OUTLINE, EFFECT_SHADOW, EFFECT_EMBOSS, EFFECT_ENGRAVE, ArrowEnd, Dash, Geom, ShapeData, ShapeLine, TextAnchor, MAX_GROUP_DEPTH, MAX_GROUP_SHAPES, Float, HAlign, Rel, Wrap, Section, SectionStart, BlockId, Field, Leader, TabAlign, RevId, Align, CharAttrs, CommentId, HeaderFooter, LineSpacing, ListKind, NoteKind, NoteNumFormat, NoteOptions, NoteRestart, NoteSeparator, NoteSettings, Para, ParaProps, StyleKind, TextDoc, VertAlign, HEADER_FROM_EDGE, OBJECT_CHAR};
+use officina_text::model::{BibStyle, CaptionKind, Border, BorderStyle, ListDef, ListLevel, NumFormat, LineRestart, AttrId, Caps, EFFECT_OUTLINE, EFFECT_SHADOW, EFFECT_EMBOSS, EFFECT_ENGRAVE, ArrowEnd, Dash, Geom, ShapeData, ShapeLine, TextAnchor, MAX_GROUP_DEPTH, MAX_GROUP_SHAPES, Float, HAlign, Rel, Wrap, Section, SectionStart, BlockId, Field, Leader, TabAlign, RevId, Align, CharAttrs, CommentId, HeaderFooter, LineSpacing, ListKind, NoteKind, NoteNumFormat, NoteOptions, NoteRestart, NoteSeparator, NoteSettings, Para, ParaProps, StyleKind, TextDoc, VertAlign, HEADER_FROM_EDGE, OBJECT_CHAR};
 
 use crate::xml::esc;
 use crate::zip::ZipWriter;
@@ -905,6 +905,16 @@ impl Out<'_> {
                     continue;
                 }
                 Self::text(&piece[from..i], &mut inner);
+                if let Some(xe) = attrs.index_entry.as_ref().filter(|_| i < piece.len()) {
+                    match &xe.sub {
+                        Some(sub) => {
+                            let _ = write!(inner, r#"<text:alphabetical-index-mark text:string-value="{}" text:key1="{}"/>"#, esc(sub), esc(&xe.main));
+                        }
+                        None => {
+                            let _ = write!(inner, r#"<text:alphabetical-index-mark text:string-value="{}"/>"#, esc(&xe.main));
+                        }
+                    }
+                }
                 if let Some(kind) = attrs.sequence.filter(|_| i < piece.len()) {
                     self.sequences[kind as usize] = true;
                     let name = kind.name();
@@ -919,7 +929,7 @@ impl Out<'_> {
                                 Field::PageRef(_) => "page",
                                 Field::TextRef(_) => "text",
                                 Field::NumRef(_) => "number",
-                                Field::NoteRef(_) => unreachable!(),
+                                Field::NoteRef(_) | Field::Citation(_) => unreachable!(),
                             };
                             let _ = write!(inner, r#"<text:bookmark-ref text:reference-format="{fmt}" text:ref-name="{}">"#, ref_name(t));
                             Self::text(&doc.field_text(f), &mut inner);
@@ -931,6 +941,34 @@ impl Out<'_> {
                             let _ = write!(inner, r#"<text:note-ref text:note-class="{class}" text:reference-format="text" text:ref-name="{pre}{}">"#, nid + 1);
                             Self::text(&doc.field_text(f), &mut inner);
                             inner += "</text:note-ref>";
+                        }
+                        Field::Citation(sid) => {
+                            if let Some(src) = doc.sources.get(sid) {
+                                let _ = write!(inner, r#"<text:bibliography-mark text:bibliography-type="{}" text:identifier="{}""#, src.kind.odt_type(), esc(&src.tag));
+                                if !src.author.is_empty() {
+                                    let _ = write!(inner, r#" text:author="{}""#, esc(&src.author));
+                                }
+                                if !src.title.is_empty() {
+                                    let _ = write!(inner, r#" text:title="{}""#, esc(&src.title));
+                                }
+                                if !src.year.is_empty() {
+                                    let _ = write!(inner, r#" text:year="{}""#, esc(&src.year));
+                                }
+                                if !src.publisher.is_empty() {
+                                    let _ = write!(inner, r#" text:publisher="{}""#, esc(&src.publisher));
+                                }
+                                if !src.journal.is_empty() {
+                                    let _ = write!(inner, r#" text:journal="{}""#, esc(&src.journal));
+                                }
+                                if !src.url.is_empty() {
+                                    let _ = write!(inner, r#" text:url="{}""#, esc(&src.url));
+                                }
+                                inner.push('>');
+                                Self::text(&doc.field_text(f), &mut inner);
+                                inner += "</text:bibliography-mark>";
+                            } else {
+                                Self::text(&doc.field_text(f), &mut inner);
+                            }
                         }
                     }
                 }
@@ -1343,6 +1381,20 @@ pub fn write<W: io::Write>(doc: &TextDoc, out: W) -> io::Result<W> {
                     b += 1;
                 }
                 let _ = write!(body, "</text:index-body></text:{tag}>");
+            } else if doc.para(b).is_some_and(|p| p.props.index_list.is_some()) {
+                let _ = write!(body, r#"<text:alphabetical-index text:protected="true" text:name="Alphabetical Index{}"><text:alphabetical-index-source text:alphabetical-separators="true"><text:alphabetical-index-entry-template text:outline-level="1" text:style-name="{}"><text:index-entry-text/><text:index-entry-tab-stop style:type="right" style:leader-char="."/><text:index-entry-page-number/></text:alphabetical-index-entry-template></text:alphabetical-index-source><text:index-body>"#, b + 1, esc(&o.names[0]));
+                while b < to && doc.para(b).is_some_and(|p| p.props.index_list.is_some() && p.props.cell.is_none() && list_of(doc, b).is_none()) {
+                    o.para(b, &mut body);
+                    b += 1;
+                }
+                body += "</text:index-body></text:alphabetical-index>";
+            } else if doc.para(b).is_some_and(|p| p.props.bib_list) {
+                let _ = write!(body, r#"<text:bibliography text:protected="true" text:name="Bibliography{}"><text:bibliography-source/><text:index-body>"#, b + 1);
+                while b < to && doc.para(b).is_some_and(|p| p.props.bib_list && p.props.cell.is_none() && list_of(doc, b).is_none()) {
+                    o.para(b, &mut body);
+                    b += 1;
+                }
+                body += "</text:index-body></text:bibliography>";
             } else if doc.para(b).is_some_and(|p| p.props.toc.is_some()) {
                 // A table of contents: its run of entries as the index body.
                 let mut end = b;
@@ -1427,6 +1479,30 @@ pub fn write<W: io::Write>(doc: &TextDoc, out: W) -> io::Result<W> {
     if doc.settings.notes != NoteOptions::default() {
         defaults += &odf_note_config_xml(NoteKind::Foot, doc.settings.notes.footnote);
         defaults += &odf_note_config_xml(NoteKind::End, doc.settings.notes.endnote);
+    }
+    if !doc.sources.is_empty() || doc.settings.bib_style != BibStyle::default() {
+        let numbered = doc.settings.bib_style == BibStyle::Ieee;
+        let (pre, suf) = if numbered { ("[", "]") } else { ("(", ")") };
+        let _ = write!(
+            defaults,
+            r#"<text:bibliography-configuration text:prefix="{pre}" text:suffix="{suf}" text:numbered-entries="{numbered}" officina:bib-style="{}">"#,
+            doc.settings.bib_style.name()
+        );
+        for (_, src) in doc.live_sources() {
+            let _ = write!(
+                defaults,
+                r#"<officina:source text:bibliography-type="{}" text:identifier="{}" text:author="{}" text:title="{}" text:year="{}" text:publisher="{}" text:journal="{}" text:url="{}"/>"#,
+                src.kind.odt_type(),
+                esc(&src.tag),
+                esc(&src.author),
+                esc(&src.title),
+                esc(&src.year),
+                esc(&src.publisher),
+                esc(&src.journal),
+                esc(&src.url)
+            );
+        }
+        defaults += "</text:bibliography-configuration>";
     }
 
     // The page: ODF's header and footer sit inside the margins, so the page

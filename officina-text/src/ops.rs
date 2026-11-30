@@ -75,6 +75,8 @@ pub enum TextOp {
     SetTableStyle { name: std::sync::Arc<str>, style: Option<crate::model::TableStyle> },
     /// Sets bookmark `name` to `bookmark` (None: removes it).
     SetBookmark { name: std::sync::Arc<str>, bookmark: Option<crate::model::Bookmark> },
+    /// Sets bibliography source `id` (None: removes it).
+    SetSource { id: crate::model::SourceId, source: Option<crate::model::BibSource> },
     /// Nothing (what an op that didn't fit becomes).
     Nop,
 }
@@ -170,7 +172,7 @@ impl TextOp {
             // Every page may change (the paginator resets on a new geometry).
             TextOp::SetPage { .. } | TextOp::SetMargins { .. } | TextOp::SetList { .. } | TextOp::SetSettings { .. } | TextOp::SetTable { .. } | TextOp::SetTableStyle { .. } => Edit { first: 0, last: 0, delta: 0 },
             // Noted by `apply`, from the anchor.
-            TextOp::SetNote { .. } | TextOp::SetShape { .. } | TextOp::SetStyle { .. } => return None,
+            TextOp::SetNote { .. } | TextOp::SetShape { .. } | TextOp::SetStyle { .. } | TextOp::SetSource { .. } => return None,
             // Ids move; nothing looks different.
             TextOp::PlaceStyle { .. } => return None,
             // Comments and bookmarks change no layout; the editor redraws on every action.
@@ -467,13 +469,19 @@ impl TextOp {
             }
             TextOp::SetSettings { settings } => {
                 let old = std::mem::replace(&mut d.settings, settings);
+                let mut invalidate = false;
                 if old.notes != d.settings.notes {
                     d.notes.renumber();
                     d.page_note_numbers.clear();
-                    if !d.notes.is_empty() {
-                        let n = d.blocks.len();
-                        d.note(crate::model::Edit { first: 0, last: n, delta: 0 });
-                    }
+                    invalidate |= !d.notes.is_empty();
+                }
+                if old.bib_style != d.settings.bib_style {
+                    d.field_values.retain(|f, _| !matches!(f, crate::model::Field::Citation(_)));
+                    invalidate |= !d.sources.is_empty();
+                }
+                if invalidate {
+                    let n = d.blocks.len();
+                    d.note(crate::model::Edit { first: 0, last: n, delta: 0 });
                 }
                 TextOp::SetSettings { settings: old }
             }
@@ -515,6 +523,26 @@ impl TextOp {
                     None => d.bookmarks.remove(&name),
                 };
                 TextOp::SetBookmark { name, bookmark: old }
+            }
+            TextOp::SetSource { id, source } => {
+                if id as usize >= crate::model::MAX_BIB_SOURCES {
+                    return TextOp::Nop;
+                }
+                if let Some(s) = &source {
+                    if !s.is_valid() {
+                        return TextOp::Nop;
+                    }
+                    if d.sources.iter().any(|(other, x)| other != id && x.tag == s.tag) {
+                        return TextOp::Nop;
+                    }
+                }
+                let old = d.sources.set(id, source);
+                d.field_values.remove(&crate::model::Field::Citation(id));
+                let n = d.blocks.len();
+                if n > 0 {
+                    d.note(crate::model::Edit { first: 0, last: n, delta: 0 });
+                }
+                TextOp::SetSource { id, source: old }
             }
             TextOp::SetMargins { header, footer, first_page, even_pages } => TextOp::SetMargins {
                 header: std::mem::replace(&mut d.header, header),

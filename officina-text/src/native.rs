@@ -31,7 +31,7 @@ use std::sync::Arc;
 use officina_core::container::{ContainerError, ContainerReader, ContainerWriter, DocKind, Limits};
 use officina_core::wire::{Reader, WireError, Writer};
 
-use crate::model::{NoteNumFormat, NoteOptions, NoteRestart, NoteSeparator, NoteSettings, Bookmark, bookmark_name_ok, MAX_BOOKMARKS, MAX_BOOKMARK_NAME, TocOptions, TocStyle, CellBorders, CellLook, CellPad, RowLook, VAlign, TableBorders, TableLook, TableStyle, RegionLook, MAX_TABLES, MAX_TABLE_STYLES, MAX_CELL_PAD, MAX_TWIPS_TABLE, MAX_CELLS, Border, BorderStyle, ParaBorders, DropCap, DROP_CAP_LINES, MAX_BORDER_WIDTH, MAX_BORDER_SPACE, ListDef, ListLevel, NumFormat, MAX_LEVEL_TEXT, MAX_LIST_START, MAX_LIST_DEFS, LineNumbering, LineRestart, Settings, PageBorders, Watermark, MAX_WATERMARK_TEXT, Caps, MAX_SPACING, SCALE_RANGE, EFFECTS, Float, Wrap, Rel, HAlign, MAX_FLOAT_OFFSET, Section, SectionStart, MAX_COLUMNS, Comment, Field, CommentId, DelId, DelPiece, Deletion, FmtChange, RevId, Revision, MAX_DELETIONS, MAX_DELETION_TEXT, MAX_CONFLICTS, ConflictId, TabStop, TabAlign, Leader, MAX_TABS, MAX_REVISIONS, MAX_COMMENTS, MAX_COMMENT_TEXT, Note, NoteId, NoteKind, VertAlign, MAX_NOTES, MAX_NOTE_PARAS, MAX_MARGIN_PARAS, Align, AttrId, CellRef, HeaderFooter, ImageData, ObjectRef, MAX_OBJECT_TWIPS, ListKind, ListRef, MAX_LIST_LEVEL, Block, CharAttrs, LineSpacing, PageSetup, Para, ParaProps, Style, StyleKind, StyleSheet, TextDoc, MAX_STYLES};
+use crate::model::{BibSource, BibStyle, IndexEntry, SourceId, SourceKind, MAX_BIB_FIELD, MAX_BIB_SOURCES, MAX_BIB_TAG, MAX_BIB_YEAR, MAX_INDEX_TEXT, NoteNumFormat, NoteOptions, NoteRestart, NoteSeparator, NoteSettings, Bookmark, bookmark_name_ok, MAX_BOOKMARKS, MAX_BOOKMARK_NAME, TocOptions, TocStyle, CellBorders, CellLook, CellPad, RowLook, VAlign, TableBorders, TableLook, TableStyle, RegionLook, MAX_TABLES, MAX_TABLE_STYLES, MAX_CELL_PAD, MAX_TWIPS_TABLE, MAX_CELLS, Border, BorderStyle, ParaBorders, DropCap, DROP_CAP_LINES, MAX_BORDER_WIDTH, MAX_BORDER_SPACE, ListDef, ListLevel, NumFormat, MAX_LEVEL_TEXT, MAX_LIST_START, MAX_LIST_DEFS, LineNumbering, LineRestart, Settings, PageBorders, Watermark, MAX_WATERMARK_TEXT, Caps, MAX_SPACING, SCALE_RANGE, EFFECTS, Float, Wrap, Rel, HAlign, MAX_FLOAT_OFFSET, Section, SectionStart, MAX_COLUMNS, Comment, Field, CommentId, DelId, DelPiece, Deletion, FmtChange, RevId, Revision, MAX_DELETIONS, MAX_DELETION_TEXT, MAX_CONFLICTS, ConflictId, TabStop, TabAlign, Leader, MAX_TABS, MAX_REVISIONS, MAX_COMMENTS, MAX_COMMENT_TEXT, Note, NoteId, NoteKind, VertAlign, MAX_NOTES, MAX_NOTE_PARAS, MAX_MARGIN_PARAS, Align, AttrId, CellRef, HeaderFooter, ImageData, ObjectRef, MAX_OBJECT_TWIPS, ListKind, ListRef, MAX_LIST_LEVEL, Block, CharAttrs, LineSpacing, PageSetup, Para, ParaProps, Style, StyleKind, StyleSheet, TextDoc, MAX_STYLES};
 use crate::ops::{Fragment, TextOp};
 use crate::paginate::Checkpoint;
 
@@ -57,6 +57,8 @@ pub const TABLES: u16 = 16;
 pub const TABLE_STYLES: u16 = 17;
 /// Named bookmarks.
 pub const BOOKMARKS: u16 = 18;
+/// Bibliography sources.
+pub const SOURCES: u16 = 19;
 
 /// Largest picture side recorded, pixels.
 pub const MAX_IMAGE_PX: u64 = 1 << 16;
@@ -112,7 +114,7 @@ pub fn encode_attrs(w: &mut Writer, a: &CharAttrs) {
     }
     // Bit 15: a second mask follows (tracked deletions and formatting).
     let float = a.object.and_then(|o| o.float);
-    let ext = a.deleted.is_some() as u16 | (a.fmt.is_some() as u16) << 1 | (a.conflict.is_some() as u16) << 2 | (a.field.is_some() as u16) << 3 | (float.is_some() as u16) << 4 | (a.object.is_some_and(|o| o.shape) as u16) << 5 | (a.lang_ea.is_some() as u16) << 6 | ((look_mask(a) != 0) as u16) << 7 | (a.sequence.is_some() as u16) << 8;
+    let ext = a.deleted.is_some() as u16 | (a.fmt.is_some() as u16) << 1 | (a.conflict.is_some() as u16) << 2 | (a.field.is_some() as u16) << 3 | (float.is_some() as u16) << 4 | (a.object.is_some_and(|o| o.shape) as u16) << 5 | (a.lang_ea.is_some() as u16) << 6 | ((look_mask(a) != 0) as u16) << 7 | (a.sequence.is_some() as u16) << 8 | (a.index_entry.is_some() as u16) << 9;
     if ext != 0 {
         m |= 1 << 15;
     }
@@ -181,6 +183,7 @@ pub fn encode_attrs(w: &mut Writer, a: &CharAttrs) {
             Field::TextRef(b) => (1, b),
             Field::NumRef(b) => (2, b),
             Field::NoteRef(n) => (3, n as u64),
+            Field::Citation(s) => (4, s as u64),
         };
         w.u8(k);
         w.var(b);
@@ -219,6 +222,10 @@ pub fn encode_attrs(w: &mut Writer, a: &CharAttrs) {
     if let Some(sequence) = a.sequence {
         w.u8(sequence as u8);
     }
+    if let Some(xe) = &a.index_entry {
+        w.str(&xe.main[..xe.main.floor_char_boundary(MAX_INDEX_TEXT)]);
+        w.str(xe.sub.as_deref().map_or("", |s| &s[..s.floor_char_boundary(MAX_INDEX_TEXT)]));
+    }
 }
 
 /// Which of the letters' look fields are set (ext bit 7's own mask).
@@ -229,7 +236,7 @@ fn look_mask(a: &CharAttrs) -> u8 {
 pub fn decode_attrs(r: &mut Reader) -> Result<CharAttrs, WireError> {
     let m = r.u16()?;
     let ext = if m >> 15 != 0 { r.u16()? } else { 0 };
-    if ext >> 9 != 0 || (m >> 15 != 0 && ext == 0) || (ext >> 4 & 3 != 0 && m & (1 << 10) == 0) {
+    if ext >> 10 != 0 || (m >> 15 != 0 && ext == 0) || (ext >> 4 & 3 != 0 && m & (1 << 10) == 0) {
         return Err(WireError::Invalid("attribute mask"));
     }
     let on = |i: u32| m & (1 << i) != 0;
@@ -323,6 +330,12 @@ pub fn decode_attrs(r: &mut Reader) -> Result<CharAttrs, WireError> {
                     return Err(WireError::Invalid("note field"));
                 }
                 Field::NoteRef(b as NoteId)
+            }
+            4 => {
+                if b >= MAX_BIB_SOURCES as u64 {
+                    return Err(WireError::Invalid("citation field"));
+                }
+                Field::Citation(b as SourceId)
             }
             _ => return Err(WireError::Invalid("field")),
         });
@@ -425,6 +438,15 @@ pub fn decode_attrs(r: &mut Reader) -> Result<CharAttrs, WireError> {
         }
         a.sequence = Some(decode_caption_kind(r)?);
     }
+    if ext & (1 << 9) != 0 {
+        if a.object.is_some() || a.note.is_some() || a.field.is_some() || a.sequence.is_some() {
+            return Err(WireError::Invalid("conflicting inline marker"));
+        }
+        let main = r.str("index entry", MAX_INDEX_TEXT as u64)?;
+        let sub = r.str("index subentry", MAX_INDEX_TEXT as u64)?;
+        let entry = IndexEntry::new(main, (!sub.is_empty()).then_some(sub)).ok_or(WireError::Invalid("index entry"))?;
+        a.index_entry = Some(entry);
+    }
     Ok(a)
 }
 
@@ -442,7 +464,7 @@ pub fn encode_props(w: &mut Writer, p: &ParaProps) {
     }
     // Bit 15: a second mask follows (tab stops, table of contents entry).
     let more = box_mask(p);
-    let ext = p.tabs.is_some() as u16 | (p.toc.is_some() as u16) << 1 | (p.section.is_some() as u16) << 2 | (p.section.is_some_and(|x| x.page.is_some()) as u16) << 3 | (p.rtl.is_some() as u16) << 4 | ((more != 0) as u16) << 5 | (p.figure_list.is_some() as u16) << 6 | (p.section.is_some_and(|x| x.notes.is_some()) as u16) << 7;
+    let ext = p.tabs.is_some() as u16 | (p.toc.is_some() as u16) << 1 | (p.section.is_some() as u16) << 2 | (p.section.is_some_and(|x| x.page.is_some()) as u16) << 3 | (p.rtl.is_some() as u16) << 4 | ((more != 0) as u16) << 5 | (p.figure_list.is_some() as u16) << 6 | (p.section.is_some_and(|x| x.notes.is_some()) as u16) << 7 | (p.index_list.is_some() as u16) << 8 | (p.bib_list as u16) << 9;
     if ext != 0 {
         m |= 1 << 15;
     }
@@ -598,6 +620,9 @@ pub fn encode_props(w: &mut Writer, p: &ParaProps) {
     }
     if let Some(kind) = p.figure_list {
         w.u8(kind as u8);
+    }
+    if let Some(lvl) = p.index_list {
+        w.u8(lvl.min(2));
     }
 }
 
@@ -963,10 +988,11 @@ pub fn encode_settings(w: &mut Writer, s: &Settings) {
             });
         }
     }
-    // The page's look, TOC options and note settings; a file from before it ends here.
+    // The page's look, TOC options, note settings, and bibliography style; a file from before it ends here.
     let toc_custom = s.toc != TocOptions::default();
     let notes_custom = s.notes != NoteOptions::default();
-    w.u8(s.page_color.is_some() as u8 | (s.page_borders.is_some() as u8) << 1 | (s.watermark.is_some() as u8) << 2 | (toc_custom as u8) << 3 | (notes_custom as u8) << 4);
+    let bib_custom = s.bib_style != BibStyle::default();
+    w.u8(s.page_color.is_some() as u8 | (s.page_borders.is_some() as u8) << 1 | (s.watermark.is_some() as u8) << 2 | (toc_custom as u8) << 3 | (notes_custom as u8) << 4 | (bib_custom as u8) << 5);
     if let Some(c) = s.page_color {
         w.var(c as u64 & 0xff_ffff);
     }
@@ -1017,6 +1043,53 @@ pub fn encode_settings(w: &mut Writer, s: &Settings) {
     if notes_custom {
         encode_note_options(w, s.notes);
     }
+    if bib_custom {
+        w.u8(match s.bib_style {
+            BibStyle::Apa => 0,
+            BibStyle::Chicago => 1,
+            BibStyle::Ieee => 2,
+        });
+    }
+}
+
+fn encode_bib_source(w: &mut Writer, s: &BibSource) {
+    w.str(&s.tag[..s.tag.floor_char_boundary(MAX_BIB_TAG)]);
+    w.u8(match s.kind {
+        SourceKind::Book => 0,
+        SourceKind::Article => 1,
+        SourceKind::Web => 2,
+        SourceKind::Report => 3,
+        SourceKind::Conference => 4,
+    });
+    w.str(&s.author[..s.author.floor_char_boundary(MAX_BIB_FIELD)]);
+    w.str(&s.title[..s.title.floor_char_boundary(MAX_BIB_FIELD)]);
+    w.str(&s.year[..s.year.floor_char_boundary(MAX_BIB_YEAR)]);
+    w.str(&s.publisher[..s.publisher.floor_char_boundary(MAX_BIB_FIELD)]);
+    w.str(&s.journal[..s.journal.floor_char_boundary(MAX_BIB_FIELD)]);
+    w.str(&s.url[..s.url.floor_char_boundary(MAX_BIB_FIELD)]);
+}
+
+fn decode_bib_source(r: &mut Reader) -> Result<BibSource, WireError> {
+    let tag: Arc<str> = r.str("source tag", MAX_BIB_TAG as u64)?.into();
+    let kind = match r.u8()? {
+        0 => SourceKind::Book,
+        1 => SourceKind::Article,
+        2 => SourceKind::Web,
+        3 => SourceKind::Report,
+        4 => SourceKind::Conference,
+        _ => return Err(WireError::Invalid("source kind")),
+    };
+    let author: Arc<str> = r.str("source author", MAX_BIB_FIELD as u64)?.into();
+    let title: Arc<str> = r.str("source title", MAX_BIB_FIELD as u64)?.into();
+    let year: Arc<str> = r.str("source year", MAX_BIB_YEAR as u64)?.into();
+    let publisher: Arc<str> = r.str("source publisher", MAX_BIB_FIELD as u64)?.into();
+    let journal: Arc<str> = r.str("source journal", MAX_BIB_FIELD as u64)?.into();
+    let url: Arc<str> = r.str("source url", MAX_BIB_FIELD as u64)?.into();
+    let src = BibSource { tag, kind, author, title, year, publisher, journal, url };
+    if !src.is_valid() {
+        return Err(WireError::Invalid("bibliography source"));
+    }
+    Ok(src)
 }
 
 fn encode_note_settings(w: &mut Writer, n: NoteSettings) {
@@ -1115,7 +1188,7 @@ pub fn decode_settings(r: &mut Reader) -> Result<Settings, WireError> {
         return Ok(s);
     }
     let m = r.u8()?;
-    if m > 31 {
+    if m > 63 {
         return Err(WireError::Invalid("page look"));
     }
     let flag = |r: &mut Reader| -> Result<bool, WireError> {
@@ -1182,6 +1255,14 @@ pub fn decode_settings(r: &mut Reader) -> Result<Settings, WireError> {
     if m & 16 != 0 {
         s.notes = decode_note_options(r)?;
     }
+    if m & 32 != 0 {
+        s.bib_style = match r.u8()? {
+            0 => BibStyle::Apa,
+            1 => BibStyle::Chicago,
+            2 => BibStyle::Ieee,
+            _ => return Err(WireError::Invalid("bibliography style")),
+        };
+    }
     Ok(s)
 }
 
@@ -1191,7 +1272,7 @@ const MAX_TWIPS: i64 = 31_680;
 pub fn decode_props(r: &mut Reader) -> Result<ParaProps, WireError> {
     let m = r.u16()?;
     let ext = if m >> 15 != 0 { r.u16()? } else { 0 };
-    if ext >> 8 != 0 || ((ext & 8 != 0 || ext & 128 != 0) && ext & 4 == 0) || (m >> 15 != 0 && ext == 0) {
+    if ext >> 10 != 0 || ((ext & 8 != 0 || ext & 128 != 0) && ext & 4 == 0) || (m >> 15 != 0 && ext == 0) {
         return Err(WireError::Invalid("paragraph mask"));
     }
     let more = if ext & 32 != 0 { r.u8()? } else { 0 };
@@ -1400,6 +1481,22 @@ pub fn decode_props(r: &mut Reader) -> Result<ParaProps, WireError> {
             return Err(WireError::Invalid("conflicting generated index"));
         }
         p.figure_list = Some(decode_caption_kind(r)?);
+    }
+    if ext & 256 != 0 {
+        if p.toc.is_some() || p.figure_list.is_some() {
+            return Err(WireError::Invalid("conflicting generated index"));
+        }
+        let lvl = r.u8()?;
+        if lvl > 2 {
+            return Err(WireError::Invalid("index level"));
+        }
+        p.index_list = Some(lvl);
+    }
+    if ext & 512 != 0 {
+        if p.toc.is_some() || p.figure_list.is_some() || p.index_list.is_some() {
+            return Err(WireError::Invalid("conflicting generated index"));
+        }
+        p.bib_list = true;
     }
     Ok(p)
 }
@@ -1985,6 +2082,17 @@ pub fn encode_op(op: &TextOp) -> Vec<u8> {
                 }
             }
         }
+        TextOp::SetSource { id, source } => {
+            w.u8(24);
+            w.var(*id as u64);
+            match source {
+                None => w.u8(0),
+                Some(s) => {
+                    w.u8(1);
+                    encode_bib_source(&mut w, s);
+                }
+            }
+        }
         TextOp::SetConflict { id, alt } => {
             w.u8(14);
             w.var(*id as u64);
@@ -2312,6 +2420,15 @@ pub fn decode_op(b: &[u8], attrs: usize, styles: usize) -> Result<TextOp, WireEr
             };
             TextOp::SetBookmark { name, bookmark }
         }
+        24 => {
+            let id = r.len("source", MAX_BIB_SOURCES as u64 - 1)? as SourceId;
+            let source = match r.u8()? {
+                0 => None,
+                1 => Some(decode_bib_source(&mut r)?),
+                _ => return Err(WireError::Invalid("source")),
+            };
+            TextOp::SetSource { id, source }
+        }
         _ => return Err(WireError::Invalid("op")),
     };
     if !r.is_empty() {
@@ -2514,6 +2631,16 @@ pub fn save<W: Write>(doc: &TextDoc, checkpoints: &[Checkpoint], out: W) -> io::
         }
         c.add(BOOKMARKS, &w.into_bytes())?;
     }
+    if !doc.sources.is_empty() {
+        let mut w = Writer::new();
+        let items: Vec<(SourceId, &BibSource)> = doc.sources.iter().map(|(id, s)| (id, s.as_ref())).take(MAX_BIB_SOURCES).collect();
+        w.var(items.len() as u64);
+        for (id, src) in items {
+            w.var(id as u64);
+            encode_bib_source(&mut w, src);
+        }
+        c.add(SOURCES, &w.into_bytes())?;
+    }
 
     if !checkpoints.is_empty() {
         let mut w = Writer::new();
@@ -2666,6 +2793,24 @@ pub fn load(data: &[u8]) -> Result<Loaded, LoadError> {
         }
         if !r.is_empty() {
             return Err(LoadError::Bad("BOOKMARKS chunk"));
+        }
+    }
+    if c.entries().iter().any(|e| e.kind == SOURCES) {
+        let mut r = Reader::new(one(SOURCES, "SOURCES chunk")?);
+        let n = r.count("sources", MAX_BIB_SOURCES as u64, 9)?;
+        let mut seen_tags: std::collections::HashSet<Arc<str>> = std::collections::HashSet::new();
+        for _ in 0..n {
+            let id = r.len("source", MAX_BIB_SOURCES as u64 - 1)? as SourceId;
+            let src = decode_bib_source(&mut r)?;
+            if !seen_tags.insert(src.tag.clone()) {
+                return Err(LoadError::Bad("duplicate bibliography source tag"));
+            }
+            if doc.sources.set(id, Some(src)).is_some() {
+                return Err(LoadError::Bad("bibliography source defined twice"));
+            }
+        }
+        if !r.is_empty() {
+            return Err(LoadError::Bad("SOURCES chunk"));
         }
     }
 
@@ -3234,6 +3379,74 @@ mod tests {
         bad_ns.u8(0);
         bad_ns.u8(0);
         assert!(decode_settings(&mut Reader::new(&bad_ns.into_bytes())).is_err());
+    }
+
+    #[test]
+    fn index_and_bibliography_round_trip_and_reject_bad_inputs() {
+        let mut d = TextDoc::new();
+        d.blocks.remove(0);
+        d.settings.bib_style = BibStyle::Ieee;
+        let src = BibSource {
+            tag: "Knu97".into(),
+            kind: SourceKind::Book,
+            author: "Knuth, Donald E.".into(),
+            title: "The Art of Computer Programming".into(),
+            year: "1997".into(),
+            publisher: "Addison-Wesley".into(),
+            journal: "".into(),
+            url: "".into(),
+        };
+        let sid = d.sources.add(src.clone()).unwrap();
+        let xe_a = d.attrs.intern(CharAttrs { index_entry: IndexEntry::new("Sorting", Some("quicksort")), ..Default::default() });
+        let cite_a = d.attrs.intern(CharAttrs { field: Some(Field::Citation(sid)), ..Default::default() });
+        let obj = crate::model::OBJECT_CHAR;
+        d.push_para(&format!("Quicksort{obj} is classic {obj}."), 0, vec![(0, 0), (9, xe_a), (12, 0), (24, cite_a), (27, 0)]);
+        let n1 = d.blocks.len();
+        for op in crate::fields::index_ops(&mut d, n1) {
+            officina_core::history::Op::apply(op, &mut d);
+        }
+        let n2 = d.blocks.len();
+        for op in crate::fields::bib_ops(&mut d, n2) {
+            officina_core::history::Op::apply(op, &mut d);
+        }
+        let bytes = save_to_vec(&d, &[]);
+        let back = load(&bytes).unwrap().doc;
+        assert_eq!(back.settings.bib_style, BibStyle::Ieee);
+        assert_eq!(back.sources.get(sid).map(|s| (**s).clone()), Some(src.clone()));
+        assert_eq!(crate::fields::index_marks(&back).len(), 1);
+        assert_eq!(crate::fields::index_marks(&back)[0].entry, IndexEntry::new("Sorting", Some("quicksort")).unwrap());
+        assert!(crate::fields::index_list_range(&back, None).is_some());
+        assert!(crate::fields::bib_range(&back, None).is_some());
+
+        // SetSource op round-trips and rejects invalid tags/bounds.
+        let op = TextOp::SetSource { id: 0, source: Some(src) };
+        assert_eq!(decode_op(&encode_op(&op), 1, 1).unwrap(), op);
+        let bad_op = TextOp::SetSource { id: 0, source: Some(BibSource { tag: "bad tag".into(), ..Default::default() }) };
+        assert!(decode_op(&encode_op(&bad_op), 1, 1).is_err());
+        let bad_id_op = TextOp::SetSource { id: MAX_BIB_SOURCES as u32, source: None };
+        assert!(decode_op(&encode_op(&bad_id_op), 1, 1).is_err());
+
+        // Invalid bib_style in settings rejected.
+        let mut w = Writer::new();
+        w.u8(0);
+        w.u8(0);
+        w.u8(32); // bib_style bit
+        w.u8(9);  // invalid enum value
+        assert!(decode_settings(&mut Reader::new(&w.into_bytes())).is_err());
+
+        // Conflicting index_list + bib_list paragraph props rejected.
+        let mut pw = Writer::new();
+        pw.u16(1 << 15);
+        pw.u16((1 << 8) | (1 << 9));
+        pw.u8(1);
+        assert!(decode_props(&mut Reader::new(&pw.into_bytes())).is_err());
+
+        // Out-of-range index_list level rejected.
+        let mut pw2 = Writer::new();
+        pw2.u16(1 << 15);
+        pw2.u16(1 << 8);
+        pw2.u8(3);
+        assert!(decode_props(&mut Reader::new(&pw2.into_bytes())).is_err());
     }
 
     #[test]

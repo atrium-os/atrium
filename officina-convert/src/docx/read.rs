@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use officina_text::fields;
 use officina_text::paginate::{COLUMN_BREAK, PAGE_BREAK};
-use officina_text::model::{NoteNumFormat, NoteOptions, NoteRestart, NoteSeparator, NoteSettings, Bookmark, is_user_bookmark, MAX_BOOKMARKS, CaptionKind, CellBorders, CellPad, RowLook, VAlign, TableBorders, TableLook, TableStyle, HAlign as TableAlign, LOOK_HEADER, LOOK_TOTAL, LOOK_FIRST_COLUMN, LOOK_LAST_COLUMN, LOOK_BANDED_ROWS, LOOK_BANDED_COLUMNS, MAX_TABLE_STYLES, MAX_CELL_PAD, Border, BorderStyle, ParaBorders, DropCap, DROP_CAP_LINES, ListDef, ListLevel, NumFormat, LineNumbering, LineRestart, MAX_LIST_START, Caps, MAX_SPACING, SCALE_RANGE, EFFECT_OUTLINE, EFFECT_SHADOW, EFFECT_EMBOSS, EFFECT_ENGRAVE, Float, HAlign, Rel, Wrap, DEFAULT_FLOAT_GAP, MAX_FLOAT_OFFSET, Section, SectionStart, MAX_COLUMNS, BlockId, Field, Leader, TabAlign, TabStop, MAX_TABS, FmtChange, RevId, Revision, Align, Block, CellRef, CharAttrs, Comment, CommentId, MAX_COMMENTS, MAX_COMMENT_TEXT, HeaderFooter, Margins, ImageData, LineSpacing, ListKind, ListRef, Note, NoteId, NoteKind, ObjectRef, PageSetup, ParaProps, Style, StyleId, StyleKind, TextDoc, VertAlign, MAX_LIST_LEVEL, MAX_NOTES, MAX_NOTE_PARAS, MAX_MARGIN_PARAS, MAX_OBJECT_TWIPS, MAX_STYLES, OBJECT_CHAR};
+use officina_text::model::{BibSource, BibStyle, IndexEntry, SourceId, SourceKind, MAX_BIB_SOURCES, NoteNumFormat, NoteOptions, NoteRestart, NoteSeparator, NoteSettings, Bookmark, is_user_bookmark, MAX_BOOKMARKS, CaptionKind, CellBorders, CellPad, RowLook, VAlign, TableBorders, TableLook, TableStyle, HAlign as TableAlign, LOOK_HEADER, LOOK_TOTAL, LOOK_FIRST_COLUMN, LOOK_LAST_COLUMN, LOOK_BANDED_ROWS, LOOK_BANDED_COLUMNS, MAX_TABLE_STYLES, MAX_CELL_PAD, Border, BorderStyle, ParaBorders, DropCap, DROP_CAP_LINES, ListDef, ListLevel, NumFormat, LineNumbering, LineRestart, MAX_LIST_START, Caps, MAX_SPACING, SCALE_RANGE, EFFECT_OUTLINE, EFFECT_SHADOW, EFFECT_EMBOSS, EFFECT_ENGRAVE, Float, HAlign, Rel, Wrap, DEFAULT_FLOAT_GAP, MAX_FLOAT_OFFSET, Section, SectionStart, MAX_COLUMNS, BlockId, Field, Leader, TabAlign, TabStop, MAX_TABS, FmtChange, RevId, Revision, Align, Block, CellRef, CharAttrs, Comment, CommentId, MAX_COMMENTS, MAX_COMMENT_TEXT, HeaderFooter, Margins, ImageData, LineSpacing, ListKind, ListRef, Note, NoteId, NoteKind, ObjectRef, PageSetup, ParaProps, Style, StyleId, StyleKind, TextDoc, VertAlign, MAX_LIST_LEVEL, MAX_NOTES, MAX_NOTE_PARAS, MAX_MARGIN_PARAS, MAX_OBJECT_TWIPS, MAX_STYLES, OBJECT_CHAR};
 
 use crate::report::{Kind, Report};
 use crate::xml::{self, El};
@@ -703,6 +703,8 @@ struct Reader<'a> {
     open_marks: Vec<(String, u32, bool)>,
     marks: HashMap<String, BlockId>,
     note_marks: HashMap<String, NoteId>,
+    /// Bibliography sources loaded from `customXml/*` by citation tag.
+    source_tags: HashMap<String, SourceId>,
     /// Sections: the block the current one starts at, and the page sizes of
     /// those before the last.
     sec_from: usize,
@@ -787,6 +789,8 @@ fn all_of<'a>(e: &'a El, name: &str, out: &mut Vec<&'a El>, depth: usize) {
 struct Para {
     /// At least one character was emitted inside a TOC result.
     has_toc_result: bool,
+    has_index_result: bool,
+    has_bib_result: bool,
     figure_list: Option<CaptionKind>,
     text: String,
     runs: Vec<(u32, CharAttrs)>,
@@ -801,6 +805,8 @@ impl Para {
             return;
         }
         self.has_toc_result |= field.in_toc();
+        self.has_index_result |= field.in_index();
+        self.has_bib_result |= field.in_bib();
         self.figure_list = self.figure_list.or_else(|| field.stack.iter().rev().find_map(|f| f.figure_list));
         let at = self.text.len() as u32;
         if self.runs.last().map(|r| &r.1) != Some(a) {
@@ -1538,6 +1544,8 @@ impl<'a> Reader<'a> {
                                     if let Some(f) = field.stack.last_mut().filter(|f| f.stage == Stage::Instr) {
                                         f.stage = Stage::Result;
                                         f.toc_result = is_toc(&f.instr);
+                                        f.index_result = is_index(&f.instr);
+                                        f.bib_result = is_bibliography(&f.instr);
                                         f.figure_list = figure_index(&f.instr);
                                         f.sequence = sequence_field(&f.instr);
                                         if f.toc_result && f.figure_list.is_none() && !self.in_note && !field.in_margin {
@@ -1557,7 +1565,13 @@ impl<'a> Reader<'a> {
                                                 p.push(s, &a, field);
                                             }
                                         }
-                                        if let Some(kind) = f.sequence.or_else(|| sequence_field(&f.instr)).filter(|_| field.live_sequences() && field.shows_result()) {
+                                        if let Some(xe) = xe_field(&f.instr).filter(|_| field.live_sequences() && field.shows_result()) {
+                                            let mut xa = CharAttrs::default();
+                                            xa.index_entry = Some(xe);
+                                            p.push(&OBJECT_CHAR.to_string(), &xa, field);
+                                        } else if let Some(tag) = citation_field(&f.instr).filter(|_| field.live_sequences() && field.shows_result()) {
+                                            self.push_citation(p, &a, tag, &f.result, field);
+                                        } else if let Some(kind) = f.sequence.or_else(|| sequence_field(&f.instr)).filter(|_| field.live_sequences() && field.shows_result()) {
                                             let mut attrs = f.sequence_attrs.unwrap_or_else(|| a.clone());
                                             attrs.sequence = Some(kind);
                                             p.push(&OBJECT_CHAR.to_string(), &attrs, field);
@@ -1583,8 +1597,8 @@ impl<'a> Reader<'a> {
                                     p.push(&t, &a, field);
                                 } else if let Some(f) = field.stack.last_mut().filter(|f| f.sequence.is_some()) {
                                     f.sequence_attrs.get_or_insert_with(|| a.clone());
-                                } else if let Some(i) = field.stack.iter().rposition(|f| f.stage == Stage::Result && field.live_ref(&f.instr)) {
-                                    // A reference's result, kept to show until pages are laid out.
+                                } else if let Some(i) = field.stack.iter().rposition(|f| f.stage == Stage::Result && (field.live_ref(&f.instr) || (field.live_sequences() && citation_field(&f.instr).is_some()))) {
+                                    // A reference's or citation's result, kept to show until pages are laid out.
                                     if field.stack[i + 1..].iter().all(|f| f.stage == Stage::Result) && field.stack[i].result.len() < 1024 {
                                         field.stack[i].result.push_str(&t);
                                     }
@@ -1668,6 +1682,20 @@ impl<'a> Reader<'a> {
                 }
                 "w:fldSimple" => {
                     let instr = x.attr("w:instr").unwrap_or("");
+                    if let Some(xe) = xe_field(instr).filter(|_| field.live_sequences() && field.shows_result()) {
+                        let mut xa = CharAttrs::default();
+                        xa.index_entry = Some(xe);
+                        p.push(&OBJECT_CHAR.to_string(), &xa, field);
+                        continue;
+                    }
+                    if let Some(tag) = citation_field(instr).filter(|_| field.live_sequences() && field.shows_result()) {
+                        let mut a = x.find("w:r").map(|r| self.run_attrs(r, link, field)).unwrap_or_default();
+                        a.object = None;
+                        a.note = None;
+                        let shown: String = x.children("w:r").flat_map(|r| r.children("w:t")).map(|t| t.text()).collect();
+                        self.push_citation(p, &a, tag, &shown, field);
+                        continue;
+                    }
                     if let Some(kind) = sequence_field(instr).filter(|_| field.live_sequences() && field.shows_result()) {
                         let mut a = x.find("w:r").map(|r| self.run_attrs(r, link, field)).unwrap_or_default();
                         a.sequence = Some(kind);
@@ -1832,6 +1860,24 @@ impl<'a> Reader<'a> {
         }
     }
 
+    fn push_citation(&mut self, p: &mut Para, a: &CharAttrs, tag: &str, shown: &str, field: &FieldState) {
+        if let Some(&sid) = self.source_tags.get(tag) {
+            let mut ca = a.clone();
+            ca.field = Some(Field::Citation(sid));
+            ca.object = None;
+            ca.note = None;
+            ca.index_entry = None;
+            if !shown.trim().is_empty() {
+                self.doc.field_values.entry(Field::Citation(sid)).or_insert_with(|| {
+                    shown.trim().chars().take(officina_text::model::MAX_REF_TEXT).collect::<String>().into()
+                });
+            }
+            p.push(&OBJECT_CHAR.to_string(), &ca, field);
+        } else if !shown.is_empty() {
+            p.push(shown, a, field);
+        }
+    }
+
     /// A reference field read: a U+FFFC whose field names its bookmark (bound
     /// once the document is read); `shown` is what the file showed.
     fn push_ref(&mut self, p: &mut Para, a: &CharAttrs, instr: &str, shown: &str, field: &FieldState) {
@@ -1978,6 +2024,21 @@ impl<'a> Reader<'a> {
         self.runs(e, &mut p, None, field);
         if p.figure_list.is_some() && cell.is_none() && !field.in_note && !field.in_margin {
             props.figure_list = p.figure_list;
+        } else if p.has_index_result && cell.is_none() && !self.in_note && !field.in_margin {
+            let sname = self.doc.styles.styles[style as usize].name.to_ascii_lowercase();
+            let first_bold = p.runs.first().is_some_and(|r| r.1.bold == Some(true));
+            let trimmed = p.text.trim();
+            let has_field = p.runs.iter().any(|r| r.1.field.is_some());
+            let level = if sname.contains("indexheading") || (!has_field && !p.text.contains('\t') && first_bold && trimmed.chars().count() <= 2) {
+                0
+            } else if sname.ends_with("index2") || sname.ends_with("index 2") || props.indent_start.unwrap_or(0) >= 240 {
+                2
+            } else {
+                1
+            };
+            props.index_list = Some(level);
+        } else if p.has_bib_result && cell.is_none() && !self.in_note && !field.in_margin {
+            props.bib_list = true;
         } else if p.has_toc_result && cell.is_none() && !self.in_note && !field.in_margin {
             let name = self.doc.styles.styles[style as usize].name.to_ascii_lowercase();
             let level = name.strip_prefix("toc").or_else(|| name.strip_prefix("contents")).and_then(|n| n.trim().parse::<u8>().ok()).filter(|l| (1..=9).contains(l)).unwrap_or(1);
@@ -2556,6 +2617,8 @@ struct Frame {
     instr: String,
     /// Set at the separator once the complete TOC instruction is known.
     toc_result: bool,
+    index_result: bool,
+    bib_result: bool,
     figure_list: Option<CaptionKind>,
     sequence: Option<CaptionKind>,
     sequence_attrs: Option<CharAttrs>,
@@ -2585,7 +2648,7 @@ impl FieldState {
         self.stack.iter().all(|f| match f.stage {
             Stage::Outside => true,
             Stage::Instr => false,
-            Stage::Result => !(self.in_margin && page_field(&f.instr).is_some()) && !(self.live_ref(&f.instr)) && (f.sequence.is_none() || !self.live_sequences()),
+            Stage::Result => !(self.in_margin && page_field(&f.instr).is_some()) && !(self.live_ref(&f.instr)) && !(self.live_sequences() && (citation_field(&f.instr).is_some() || xe_field(&f.instr).is_some())) && (f.sequence.is_none() || !self.live_sequences()),
         })
     }
     /// A reference this reader makes a field of (not in margins or notes).
@@ -2595,6 +2658,14 @@ impl FieldState {
     /// Inside a table of contents' result.
     fn in_toc(&self) -> bool {
         self.stack.iter().any(|f| f.toc_result)
+    }
+    /// Inside an alphabetical index's result.
+    fn in_index(&self) -> bool {
+        self.stack.iter().any(|f| f.index_result)
+    }
+    /// Inside a bibliography's result.
+    fn in_bib(&self) -> bool {
+        self.stack.iter().any(|f| f.bib_result)
     }
 }
 
@@ -2690,6 +2761,159 @@ fn figure_index(instr: &str) -> Option<CaptionKind> {
 
 fn is_toc(instr: &str) -> bool {
     instr.split_whitespace().next().is_some_and(|w| w.eq_ignore_ascii_case("TOC"))
+}
+
+fn is_index(instr: &str) -> bool {
+    instr.split_whitespace().next().is_some_and(|w| w.eq_ignore_ascii_case("INDEX"))
+}
+
+fn is_bibliography(instr: &str) -> bool {
+    instr.split_whitespace().next().is_some_and(|w| w.eq_ignore_ascii_case("BIBLIOGRAPHY"))
+}
+
+fn citation_field(instr: &str) -> Option<&str> {
+    let mut words = instr.split_whitespace();
+    if !words.next()?.eq_ignore_ascii_case("CITATION") {
+        return None;
+    }
+    let tag = words.next()?.trim_matches('"');
+    officina_text::model::bib_tag_ok(tag).then_some(tag)
+}
+
+/// Parses a Word `XE "Main"` or `XE "Main:Sub"` field instruction.
+fn xe_field(instr: &str) -> Option<IndexEntry> {
+    let rest = instr.trim_start();
+    let head = rest.get(..2)?;
+    if !head.eq_ignore_ascii_case("XE") {
+        return None;
+    }
+    let after = rest.get(2..)?;
+    if !after.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = after.trim_start();
+    let (main, sub) = if let Some(r) = rest.strip_prefix('"') {
+        let mut main = String::new();
+        let mut sub: Option<String> = None;
+        let mut chars = r.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(n) = chars.next() {
+                    if let Some(s) = sub.as_mut() {
+                        s.push(n);
+                    } else {
+                        main.push(n);
+                    }
+                }
+            } else if c == '"' {
+                break;
+            } else if c == ':' && sub.is_none() {
+                sub = Some(String::new());
+            } else if let Some(s) = sub.as_mut() {
+                s.push(c);
+            } else {
+                main.push(c);
+            }
+            if main.len() + sub.as_ref().map_or(0, String::len) > officina_text::model::MAX_INDEX_TEXT * 2 + 4 {
+                break;
+            }
+        }
+        (main, sub)
+    } else {
+        let tok = rest.split_whitespace().next()?;
+        match tok.split_once(':') {
+            Some((m, s)) => (m.to_string(), Some(s.to_string())),
+            None => (tok.to_string(), None),
+        }
+    };
+    IndexEntry::new(&main, sub.as_deref())
+}
+
+fn local_name(s: &str) -> &str {
+    s.rsplit_once(':').map_or(s, |(_, l)| l)
+}
+
+fn child_local<'a>(e: &'a El, name: &str) -> Option<&'a El> {
+    e.els().find(|k| local_name(&k.name) == name)
+}
+
+fn read_bib_sources(archive: &Archive, doc: &mut TextDoc) -> HashMap<String, SourceId> {
+    let mut tags = HashMap::new();
+    let names: Vec<String> = archive
+        .entries
+        .iter()
+        .map(|e| e.name.as_str())
+        .filter(|n| n.starts_with("customXml/") && n.ends_with(".xml") && !n.contains("Props"))
+        .take(32)
+        .map(str::to_string)
+        .collect();
+    for name in names {
+        let Ok(Some(root)) = part(archive, &name) else { continue };
+        if local_name(&root.name) != "Sources" {
+            continue;
+        }
+        if let Some(style) = root.attr("StyleName").or_else(|| root.attr("SelectedStyle")).and_then(BibStyle::from_name) {
+            doc.settings.bib_style = style;
+        }
+        for s in root.els().filter(|k| local_name(&k.name) == "Source").take(MAX_BIB_SOURCES) {
+            let field = |n: &str| child_local(s, n).map(|x| x.text().trim().to_string()).unwrap_or_default();
+            let tag = field("Tag");
+            if tag.is_empty() || tags.contains_key(&tag) {
+                continue;
+            }
+            let kind = SourceKind::from_docx_type(&field("SourceType"));
+            let mut authors = Vec::new();
+            if let Some(outer_a) = child_local(s, "Author") {
+                let inner = child_local(outer_a, "Author").unwrap_or(outer_a);
+                if let Some(nl) = child_local(inner, "NameList") {
+                    for p in nl.els().filter(|k| local_name(&k.name) == "Person").take(64) {
+                        let last = child_local(p, "Last").map(|x| x.text().trim().to_string()).unwrap_or_default();
+                        let first = child_local(p, "First").map(|x| x.text().trim().to_string()).unwrap_or_default();
+                        let middle = child_local(p, "Middle").map(|x| x.text().trim().to_string()).unwrap_or_default();
+                        let given = [first.as_str(), middle.as_str()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" ");
+                        if !last.is_empty() && !given.is_empty() {
+                            authors.push(format!("{last}, {given}"));
+                        } else if !last.is_empty() {
+                            authors.push(last);
+                        } else if !given.is_empty() {
+                            authors.push(given);
+                        }
+                    }
+                } else if let Some(corp) = child_local(inner, "Corporate") {
+                    let c = corp.text().trim().to_string();
+                    if !c.is_empty() {
+                        authors.push(c);
+                    }
+                }
+            }
+            let journal = {
+                let j = field("JournalName");
+                if !j.is_empty() {
+                    j
+                } else {
+                    let c = field("ConferenceName");
+                    if !c.is_empty() { c } else { field("InternetSiteTitle") }
+                }
+            };
+            let candidate = BibSource {
+                tag: tag.clone().into(),
+                kind,
+                author: authors.join("; ").into(),
+                title: field("Title").into(),
+                year: field("Year").into(),
+                publisher: field("Publisher").into(),
+                journal: journal.into(),
+                url: field("URL").into(),
+            };
+            if let Some(clean) = candidate.sanitized() {
+                if let Some(sid) = doc.sources.add(clean) {
+                    tags.insert(tag, sid);
+                }
+            }
+        }
+        break;
+    }
+    tags
 }
 
 /// Parses `\o "1-N"` (depth) and `\n` (suppress page numbers) from a TOC field instruction.
@@ -2888,7 +3112,8 @@ pub fn read(data: &[u8]) -> Result<(TextDoc, Loaded), DocxError> {
     };
     let mut doc = TextDoc::new();
     doc.blocks.remove(0);
-    let mut r = Reader { archive: &archive, doc, rep: Report::default(), styles: HashMap::new(), numbering: Numbering::read(numbering.as_ref()), rels: rels_main.clone(), images: HashMap::new(), next_table: 1, table_styles: HashMap::new(), pictures: 0, even_odd: false, boxes: Vec::new(), box_depth: 0, theme: None, shape_text: Vec::new(), in_shape: false, foot_xml: HashMap::new(), end_xml: HashMap::new(), foot_rels: HashMap::new(), end_rels: HashMap::new(), pending: Vec::new(), in_note: false, margin_parts: Vec::new(), comment_xml: HashMap::new(), comment_parent: HashMap::new(), comment_done: HashMap::new(), comment_ids: HashMap::new(), active: Vec::new(), revs: HashMap::new(), ins: None, break_rev: None, dels: Vec::new(), del_marks: Vec::new(), ref_names: Vec::new(), ref_index: HashMap::new(), ref_shown: HashMap::new(), open_marks: Vec::new(), marks: HashMap::new(), note_marks: HashMap::new(), sec_from: 0, secs: Vec::new(), drop: None, frame: None };
+    let mut r = Reader { archive: &archive, doc, rep: Report::default(), styles: HashMap::new(), numbering: Numbering::read(numbering.as_ref()), rels: rels_main.clone(), images: HashMap::new(), next_table: 1, table_styles: HashMap::new(), pictures: 0, even_odd: false, boxes: Vec::new(), box_depth: 0, theme: None, shape_text: Vec::new(), in_shape: false, foot_xml: HashMap::new(), end_xml: HashMap::new(), foot_rels: HashMap::new(), end_rels: HashMap::new(), pending: Vec::new(), in_note: false, margin_parts: Vec::new(), comment_xml: HashMap::new(), comment_parent: HashMap::new(), comment_done: HashMap::new(), comment_ids: HashMap::new(), active: Vec::new(), revs: HashMap::new(), ins: None, break_rev: None, dels: Vec::new(), del_marks: Vec::new(), ref_names: Vec::new(), ref_index: HashMap::new(), ref_shown: HashMap::new(), open_marks: Vec::new(), marks: HashMap::new(), note_marks: HashMap::new(), source_tags: HashMap::new(), sec_from: 0, secs: Vec::new(), drop: None, frame: None };
+    r.source_tags = read_bib_sources(&archive, &mut r.doc);
     for (kind, key) in [("footnotes", "w:footnote"), ("endnotes", "w:endnote")] {
         let Some(p) = find(kind) else { continue };
         let Some(x) = part(&archive, &p)? else { continue };

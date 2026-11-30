@@ -810,10 +810,11 @@ impl RichTextView {
                                 let follow = e
                                     .link_at_point(pg, lx, ly)
                                     .and_then(|u| e.follow_link(&u))
+                                    .or_else(|| e.field_at_point(pg, lx, ly).and_then(|f| e.follow_field(f)))
                                     .or_else(|| e.follow_toc_at(pos.block).then(|| Follow::Toc(e.caret.block)))
-                                    .or_else(|| e.field_at_point(pg, lx, ly).and_then(|f| e.follow_field(f)));
+                                    .or_else(|| e.follow_index_at(pos.block).then(|| Follow::Index(e.caret.block)));
                                 match follow {
-                                    Some(Follow::Toc(_)) | Some(Follow::Bookmark(_)) | Some(Follow::Xref(_)) => {
+                                    Some(Follow::Toc(_)) | Some(Follow::Bookmark(_)) | Some(Follow::Xref(_)) | Some(Follow::Index(_)) | Some(Follow::Bibliography(_)) => {
                                         let c = e.caret;
                                         let target_pg = e.spot(c).page;
                                         let mut st = sc.get();
@@ -907,10 +908,11 @@ impl RichTextView {
                                 let follow = e
                                     .link_at_point(pg, lx, ly)
                                     .and_then(|u| e.follow_link(&u))
+                                    .or_else(|| e.field_at_point(pg, lx, ly).and_then(|f| e.follow_field(f)))
                                     .or_else(|| e.follow_toc_at(pos.block).then(|| Follow::Toc(e.caret.block)))
-                                    .or_else(|| e.field_at_point(pg, lx, ly).and_then(|f| e.follow_field(f)));
+                                    .or_else(|| e.follow_index_at(pos.block).then(|| Follow::Index(e.caret.block)));
                                 match follow {
-                                    Some(Follow::Toc(_)) | Some(Follow::Bookmark(_)) | Some(Follow::Xref(_)) => {
+                                    Some(Follow::Toc(_)) | Some(Follow::Bookmark(_)) | Some(Follow::Xref(_)) | Some(Follow::Index(_)) | Some(Follow::Bibliography(_)) => {
                                         let mut st = sc.get();
                                         reveal(&mut e, &g, &mut st);
                                         if st != sc.get() {
@@ -1807,5 +1809,75 @@ mod tests {
         app.handle_event(Event::PointerUp { at: trailing });
         app.tick();
         assert_eq!(ed.borrow().caret.block, 0, "whitespace click must not jump away");
+    }
+
+    #[test]
+    fn clicking_index_entry_and_citation_jumps_caret_and_scrolls() {
+        use officina_text::model::{BibSource, BibStyle, SourceKind};
+        let (mut app, ed, scroll) = host(200);
+        let (marked_blk, index_entry_blk, bib_blk) = {
+            let mut e = ed.borrow_mut();
+            let marked_blk = 160;
+            e.set_caret(Pos::new(marked_blk, 5), false);
+            assert!(e.mark_index_entry("Scheduling", None));
+            let sid = e
+                .add_source(BibSource {
+                    tag: "Lam78".into(),
+                    kind: SourceKind::Article,
+                    author: "Lamport, Leslie".into(),
+                    title: "Time, Clocks".into(),
+                    year: "1978".into(),
+                    publisher: "ACM".into(),
+                    journal: "CACM".into(),
+                    url: "".into(),
+                })
+                .unwrap();
+            e.set_bib_style(BibStyle::Apa);
+            // Insert index at top of document (block 0) so it's visible on page 0.
+            e.set_caret(Pos::new(0, 0), false);
+            assert!(e.insert_index());
+            // Insert citation at block 2 (right after index: "S", "Scheduling\tpage").
+            let after_idx = officina_text::fields::index_list_range(&e.doc, None).unwrap().1;
+            e.set_caret(Pos::new(after_idx, 0), false);
+            assert!(e.insert_citation(sid));
+            // Insert bibliography at the very bottom of the document (distant page).
+            let end_blk = e.doc.blocks.len() - 1;
+            e.set_caret(Pos::new(end_blk, 0), false);
+            assert!(e.insert_bibliography());
+            while !e.paginate(Duration::from_secs(5)) {}
+            let (idx_first, _) = officina_text::fields::index_list_range(&e.doc, None).unwrap();
+            let (bib_first, _) = officina_text::fields::bib_range(&e.doc, None).unwrap();
+            // Marked block shifted down by 2 (the 2 index paragraphs inserted at block 0).
+            (marked_blk + 2, idx_first + 1, bib_first)
+        };
+        app.tick();
+        assert_eq!(scroll.get().physics.y, 0.0);
+
+        let g = Geom::of(&ed.borrow(), Rect::new(0.0, 0.0, 900.0, 700.0), 1.0);
+        let pb = g.page(0);
+        let win = |x: i64, y: i64| Point::new((g.left_of(0) + pb.mx + x as f64 * g.k) as f32, (pb.top + pb.my + y as f64 * g.k) as f32);
+
+        // 1. Click on the Index entry ("Scheduling") on page 0 -> jumps to marked_blk and scrolls down.
+        let s = ed.borrow_mut().spot(Pos::new(index_entry_blk, 2));
+        let pt = win(s.x + 10, s.y + s.h / 2);
+        app.handle_event(Event::PointerDown { at: pt });
+        app.handle_event(Event::PointerUp { at: pt });
+        app.tick();
+        assert_eq!(ed.borrow().caret.block, marked_blk);
+        assert!(scroll.get().physics.y > 400.0, "scrolled to marked index entry: {}", scroll.get().physics.y);
+
+        // 2. Scroll back to top and click directly on the inline citation -> jumps to bib_blk.
+        let mut st = scroll.get();
+        st.physics.set_position(0.0);
+        scroll.set(st);
+        app.tick();
+        let cite_blk = index_entry_blk + 1;
+        let s = ed.borrow_mut().spot(Pos::new(cite_blk, 0));
+        let pt = win(s.x + 20, s.y + s.h / 2);
+        app.handle_event(Event::PointerDown { at: pt });
+        app.handle_event(Event::PointerUp { at: pt });
+        app.tick();
+        assert_eq!(ed.borrow().caret.block, bib_blk);
+        assert!(scroll.get().physics.y > 400.0, "scrolled to bibliography entry: {}", scroll.get().physics.y);
     }
 }
