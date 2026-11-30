@@ -31,7 +31,7 @@ use std::sync::Arc;
 use officina_core::container::{ContainerError, ContainerReader, ContainerWriter, DocKind, Limits};
 use officina_core::wire::{Reader, WireError, Writer};
 
-use crate::model::{Bookmark, bookmark_name_ok, MAX_BOOKMARKS, MAX_BOOKMARK_NAME, TocOptions, TocStyle, CellBorders, CellLook, CellPad, RowLook, VAlign, TableBorders, TableLook, TableStyle, RegionLook, MAX_TABLES, MAX_TABLE_STYLES, MAX_CELL_PAD, MAX_TWIPS_TABLE, MAX_CELLS, Border, BorderStyle, ParaBorders, DropCap, DROP_CAP_LINES, MAX_BORDER_WIDTH, MAX_BORDER_SPACE, ListDef, ListLevel, NumFormat, MAX_LEVEL_TEXT, MAX_LIST_START, MAX_LIST_DEFS, LineNumbering, LineRestart, Settings, PageBorders, Watermark, MAX_WATERMARK_TEXT, Caps, MAX_SPACING, SCALE_RANGE, EFFECTS, Float, Wrap, Rel, HAlign, MAX_FLOAT_OFFSET, Section, SectionStart, MAX_COLUMNS, Comment, Field, CommentId, DelId, DelPiece, Deletion, FmtChange, RevId, Revision, MAX_DELETIONS, MAX_DELETION_TEXT, MAX_CONFLICTS, ConflictId, TabStop, TabAlign, Leader, MAX_TABS, MAX_REVISIONS, MAX_COMMENTS, MAX_COMMENT_TEXT, Note, NoteId, NoteKind, VertAlign, MAX_NOTES, MAX_NOTE_PARAS, MAX_MARGIN_PARAS, Align, AttrId, CellRef, HeaderFooter, ImageData, ObjectRef, MAX_OBJECT_TWIPS, ListKind, ListRef, MAX_LIST_LEVEL, Block, CharAttrs, LineSpacing, PageSetup, Para, ParaProps, Style, StyleKind, StyleSheet, TextDoc, MAX_STYLES};
+use crate::model::{NoteNumFormat, NoteOptions, NoteRestart, NoteSeparator, NoteSettings, Bookmark, bookmark_name_ok, MAX_BOOKMARKS, MAX_BOOKMARK_NAME, TocOptions, TocStyle, CellBorders, CellLook, CellPad, RowLook, VAlign, TableBorders, TableLook, TableStyle, RegionLook, MAX_TABLES, MAX_TABLE_STYLES, MAX_CELL_PAD, MAX_TWIPS_TABLE, MAX_CELLS, Border, BorderStyle, ParaBorders, DropCap, DROP_CAP_LINES, MAX_BORDER_WIDTH, MAX_BORDER_SPACE, ListDef, ListLevel, NumFormat, MAX_LEVEL_TEXT, MAX_LIST_START, MAX_LIST_DEFS, LineNumbering, LineRestart, Settings, PageBorders, Watermark, MAX_WATERMARK_TEXT, Caps, MAX_SPACING, SCALE_RANGE, EFFECTS, Float, Wrap, Rel, HAlign, MAX_FLOAT_OFFSET, Section, SectionStart, MAX_COLUMNS, Comment, Field, CommentId, DelId, DelPiece, Deletion, FmtChange, RevId, Revision, MAX_DELETIONS, MAX_DELETION_TEXT, MAX_CONFLICTS, ConflictId, TabStop, TabAlign, Leader, MAX_TABS, MAX_REVISIONS, MAX_COMMENTS, MAX_COMMENT_TEXT, Note, NoteId, NoteKind, VertAlign, MAX_NOTES, MAX_NOTE_PARAS, MAX_MARGIN_PARAS, Align, AttrId, CellRef, HeaderFooter, ImageData, ObjectRef, MAX_OBJECT_TWIPS, ListKind, ListRef, MAX_LIST_LEVEL, Block, CharAttrs, LineSpacing, PageSetup, Para, ParaProps, Style, StyleKind, StyleSheet, TextDoc, MAX_STYLES};
 use crate::ops::{Fragment, TextOp};
 use crate::paginate::Checkpoint;
 
@@ -179,6 +179,8 @@ pub fn encode_attrs(w: &mut Writer, a: &CharAttrs) {
         let (k, b) = match f {
             Field::PageRef(b) => (0, b),
             Field::TextRef(b) => (1, b),
+            Field::NumRef(b) => (2, b),
+            Field::NoteRef(n) => (3, n as u64),
         };
         w.u8(k);
         w.var(b);
@@ -315,6 +317,13 @@ pub fn decode_attrs(r: &mut Reader) -> Result<CharAttrs, WireError> {
         a.field = Some(match k {
             0 => Field::PageRef(b),
             1 => Field::TextRef(b),
+            2 => Field::NumRef(b),
+            3 => {
+                if b >= MAX_NOTES as u64 {
+                    return Err(WireError::Invalid("note field"));
+                }
+                Field::NoteRef(b as NoteId)
+            }
             _ => return Err(WireError::Invalid("field")),
         });
     }
@@ -433,7 +442,7 @@ pub fn encode_props(w: &mut Writer, p: &ParaProps) {
     }
     // Bit 15: a second mask follows (tab stops, table of contents entry).
     let more = box_mask(p);
-    let ext = p.tabs.is_some() as u16 | (p.toc.is_some() as u16) << 1 | (p.section.is_some() as u16) << 2 | (p.section.is_some_and(|x| x.page.is_some()) as u16) << 3 | (p.rtl.is_some() as u16) << 4 | ((more != 0) as u16) << 5 | (p.figure_list.is_some() as u16) << 6;
+    let ext = p.tabs.is_some() as u16 | (p.toc.is_some() as u16) << 1 | (p.section.is_some() as u16) << 2 | (p.section.is_some_and(|x| x.page.is_some()) as u16) << 3 | (p.rtl.is_some() as u16) << 4 | ((more != 0) as u16) << 5 | (p.figure_list.is_some() as u16) << 6 | (p.section.is_some_and(|x| x.notes.is_some()) as u16) << 7;
     if ext != 0 {
         m |= 1 << 15;
     }
@@ -529,6 +538,9 @@ pub fn encode_props(w: &mut Writer, p: &ParaProps) {
         w.u8(x.rule as u8);
         if let Some(g) = &x.page {
             encode_page(w, g);
+        }
+        if let Some(no) = x.notes {
+            encode_note_options(w, no);
         }
     }
     if let Some(v) = p.rtl {
@@ -951,9 +963,10 @@ pub fn encode_settings(w: &mut Writer, s: &Settings) {
             });
         }
     }
-    // The page's look and TOC options; a file from before it ends here.
+    // The page's look, TOC options and note settings; a file from before it ends here.
     let toc_custom = s.toc != TocOptions::default();
-    w.u8(s.page_color.is_some() as u8 | (s.page_borders.is_some() as u8) << 1 | (s.watermark.is_some() as u8) << 2 | (toc_custom as u8) << 3);
+    let notes_custom = s.notes != NoteOptions::default();
+    w.u8(s.page_color.is_some() as u8 | (s.page_borders.is_some() as u8) << 1 | (s.watermark.is_some() as u8) << 2 | (toc_custom as u8) << 3 | (notes_custom as u8) << 4);
     if let Some(c) = s.page_color {
         w.var(c as u64 & 0xff_ffff);
     }
@@ -1001,6 +1014,72 @@ pub fn encode_settings(w: &mut Writer, s: &Settings) {
         });
         w.u8(s.toc.show_page_numbers as u8);
     }
+    if notes_custom {
+        encode_note_options(w, s.notes);
+    }
+}
+
+fn encode_note_settings(w: &mut Writer, n: NoteSettings) {
+    let n = n.bounded();
+    w.u8(match n.format {
+        NoteNumFormat::Decimal => 0,
+        NoteNumFormat::LowerRoman => 1,
+        NoteNumFormat::UpperRoman => 2,
+        NoteNumFormat::LowerLetter => 3,
+        NoteNumFormat::UpperLetter => 4,
+        NoteNumFormat::Symbol => 5,
+    });
+    w.var(n.start as u64);
+    w.u8(match n.restart {
+        NoteRestart::Continuous => 0,
+        NoteRestart::Section => 1,
+        NoteRestart::Page => 2,
+    });
+    w.u8(match n.separator {
+        NoteSeparator::Standard => 0,
+        NoteSeparator::FullWidth => 1,
+        NoteSeparator::Double => 2,
+        NoteSeparator::None => 3,
+    });
+}
+
+fn decode_note_settings(r: &mut Reader) -> Result<NoteSettings, WireError> {
+    let format = match r.u8()? {
+        0 => NoteNumFormat::Decimal,
+        1 => NoteNumFormat::LowerRoman,
+        2 => NoteNumFormat::UpperRoman,
+        3 => NoteNumFormat::LowerLetter,
+        4 => NoteNumFormat::UpperLetter,
+        5 => NoteNumFormat::Symbol,
+        _ => return Err(WireError::Invalid("note format")),
+    };
+    let start = r.len("note start", MAX_LIST_START as u64)? as u32;
+    if start == 0 {
+        return Err(WireError::Invalid("note start"));
+    }
+    let restart = match r.u8()? {
+        0 => NoteRestart::Continuous,
+        1 => NoteRestart::Section,
+        2 => NoteRestart::Page,
+        _ => return Err(WireError::Invalid("note restart")),
+    };
+    let separator = match r.u8()? {
+        0 => NoteSeparator::Standard,
+        1 => NoteSeparator::FullWidth,
+        2 => NoteSeparator::Double,
+        3 => NoteSeparator::None,
+        _ => return Err(WireError::Invalid("note separator")),
+    };
+    Ok(NoteSettings { format, start, restart, separator })
+}
+
+fn encode_note_options(w: &mut Writer, o: NoteOptions) {
+    encode_note_settings(w, o.footnote);
+    encode_note_settings(w, o.endnote);
+}
+
+fn decode_note_options(r: &mut Reader) -> Result<NoteOptions, WireError> {
+    Ok(NoteOptions { footnote: decode_note_settings(r)?, endnote: decode_note_settings(r)? })
 }
 
 /// Largest picture watermark, percent of the content box's width.
@@ -1036,7 +1115,7 @@ pub fn decode_settings(r: &mut Reader) -> Result<Settings, WireError> {
         return Ok(s);
     }
     let m = r.u8()?;
-    if m > 15 {
+    if m > 31 {
         return Err(WireError::Invalid("page look"));
     }
     let flag = |r: &mut Reader| -> Result<bool, WireError> {
@@ -1100,6 +1179,9 @@ pub fn decode_settings(r: &mut Reader) -> Result<Settings, WireError> {
         let show_page_numbers = flag(r)?;
         s.toc = TocOptions { max_level, style, leader, show_page_numbers };
     }
+    if m & 16 != 0 {
+        s.notes = decode_note_options(r)?;
+    }
     Ok(s)
 }
 
@@ -1109,7 +1191,7 @@ const MAX_TWIPS: i64 = 31_680;
 pub fn decode_props(r: &mut Reader) -> Result<ParaProps, WireError> {
     let m = r.u16()?;
     let ext = if m >> 15 != 0 { r.u16()? } else { 0 };
-    if ext >> 7 != 0 || (ext & 8 != 0 && ext & 4 == 0) || (m >> 15 != 0 && ext == 0) {
+    if ext >> 8 != 0 || ((ext & 8 != 0 || ext & 128 != 0) && ext & 4 == 0) || (m >> 15 != 0 && ext == 0) {
         return Err(WireError::Invalid("paragraph mask"));
     }
     let more = if ext & 32 != 0 { r.u8()? } else { 0 };
@@ -1238,9 +1320,10 @@ pub fn decode_props(r: &mut Reader) -> Result<ParaProps, WireError> {
             1 => true,
             _ => return Err(WireError::Invalid("flag")),
         };
-        // Bit 3: the section's own page setup follows.
+        // Bit 3: the section's own page setup follows. Bit 7: own note settings.
         let page = if ext & 8 != 0 { Some(decode_page(r)?) } else { None };
-        p.section = Some(Section { start, columns, gap, rule, page });
+        let notes = if ext & 128 != 0 { Some(decode_note_options(r)?) } else { None };
+        p.section = Some(Section { start, columns, gap, rule, page, notes });
     }
     // Bit 4: the paragraph's direction.
     if ext & 16 != 0 {
@@ -2819,7 +2902,7 @@ mod tests {
         }
         d.blocks.update(3, |b| b.as_para_mut().unwrap().props = ParaProps { align: Some(Align::Justify), line_spacing: Some(LineSpacing::Exact(300)), keep_together: Some(true), first_line: Some(-200), list: Some(Some(ListRef { id: 3, kind: ListKind::Numbered, level: 2 })), ..Default::default() });
         d.blocks.update(4, |b| b.as_para_mut().unwrap().props.cell = Some(CellRef { table: 2, row: 7, col: 1, width: 2000, ..Default::default() }));
-        d.blocks.update(9, |b| b.as_para_mut().unwrap().props.section = Some(Section { start: SectionStart::Continuous, columns: 3, gap: 400, rule: true, page: None }));
+        d.blocks.update(9, |b| b.as_para_mut().unwrap().props.section = Some(Section { start: SectionStart::Continuous, columns: 3, gap: 400, rule: true, page: None, notes: None }));
         d.blocks.update(10, |b| b.as_para_mut().unwrap().props.section = Some(Section { page: Some(PageSetup { width: 16838, height: 11906, ..PageSetup::default() }), ..Section::default() }));
         d.page.margin_start = 1000;
         d.footer = Some(HeaderFooter { text: "Page {page} of {pages}".into(), align: Align::Center, paras: Vec::new() });
@@ -3118,6 +3201,39 @@ mod tests {
         w.u8(1);
         w.u8(1);
         assert!(decode_settings(&mut Reader::new(&w.into_bytes())).is_err());
+
+        // NoteOptions (doc + per-section) and NumRef/NoteRef round-trip; invalid values rejected.
+        let mut d2 = TextDoc::new();
+        let no = NoteOptions {
+            footnote: NoteSettings { format: NoteNumFormat::Symbol, start: 3, restart: NoteRestart::Page, separator: NoteSeparator::Double },
+            endnote: NoteSettings { format: NoteNumFormat::UpperLetter, start: 2, restart: NoteRestart::Section, separator: NoteSeparator::None },
+        };
+        let sec_no = NoteOptions {
+            footnote: NoteSettings { format: NoteNumFormat::LowerLetter, start: 4, restart: NoteRestart::Section, separator: NoteSeparator::FullWidth },
+            endnote: NoteSettings::default_end(),
+        };
+        d2.settings.notes = no;
+        let b_sec = d2.push_para("Section 2", 0, vec![]);
+        d2.blocks.update(b_sec, |b| b.as_para_mut().unwrap().props.section = Some(Section { notes: Some(sec_no), ..Section::default() }));
+        let num_a = d2.attrs.intern(CharAttrs { field: Some(Field::NumRef(d2.para(0).unwrap().id)), ..Default::default() });
+        let note_a = d2.attrs.intern(CharAttrs { field: Some(Field::NoteRef(5)), ..Default::default() });
+        d2.push_para("\u{FFFC}\u{FFFC}", 0, vec![(0, num_a), (3, note_a)]);
+        let back2 = load(&save_to_vec(&d2, &[])).unwrap().doc;
+        assert_eq!(back2.settings.notes, no);
+        assert_eq!(back2.para(b_sec).unwrap().props.section.unwrap().notes, Some(sec_no));
+        assert_eq!(back2.attrs.get(num_a).field, Some(Field::NumRef(d2.para(0).unwrap().id)));
+        assert_eq!(back2.attrs.get(note_a).field, Some(Field::NoteRef(5)));
+
+        // Out-of-range note start (0) and invalid format are refused.
+        let mut bad_ns = Writer::new();
+        bad_ns.u8(0); // hyphenate
+        bad_ns.u8(0); // line_numbers
+        bad_ns.u8(16); // notes bit
+        bad_ns.u8(0); // decimal
+        bad_ns.var(0); // start == 0 (invalid)
+        bad_ns.u8(0);
+        bad_ns.u8(0);
+        assert!(decode_settings(&mut Reader::new(&bad_ns.into_bytes())).is_err());
     }
 
     #[test]

@@ -341,6 +341,14 @@ impl TextOp {
                     p.style = style;
                 });
                 let (style, props) = old.expect("set");
+                if d.para(block as usize).is_some_and(|p| p.props.section != props.section) {
+                    d.notes.renumber();
+                    d.page_note_numbers.clear();
+                    if !d.notes.is_empty() {
+                        let n = d.blocks.len();
+                        d.note(crate::model::Edit { first: 0, last: n, delta: 0 });
+                    }
+                }
                 TextOp::SetPara { block, style, props }
             }
             TextOp::Insert { at, blocks } => {
@@ -457,7 +465,18 @@ impl TextOp {
                 };
                 TextOp::SetList { id, def: old }
             }
-            TextOp::SetSettings { settings } => TextOp::SetSettings { settings: std::mem::replace(&mut d.settings, settings) },
+            TextOp::SetSettings { settings } => {
+                let old = std::mem::replace(&mut d.settings, settings);
+                if old.notes != d.settings.notes {
+                    d.notes.renumber();
+                    d.page_note_numbers.clear();
+                    if !d.notes.is_empty() {
+                        let n = d.blocks.len();
+                        d.note(crate::model::Edit { first: 0, last: n, delta: 0 });
+                    }
+                }
+                TextOp::SetSettings { settings: old }
+            }
             TextOp::SetTable { id, look } => {
                 let old = match look {
                     Some(x) => {

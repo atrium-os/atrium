@@ -16,9 +16,9 @@ pub fn sections_doc() -> TextDoc {
         d.blocks.update(k, |b| b.as_para_mut().unwrap().props.section = Some(s));
     };
     mark(&mut d, 0, Section { columns: 2, ..Section::default() });
-    mark(&mut d, 4, Section { start: SectionStart::Continuous, columns: 3, gap: 360, rule: true, page: None });
+    mark(&mut d, 4, Section { start: SectionStart::Continuous, columns: 3, gap: 360, rule: true, page: None, notes: None });
     mark(&mut d, 8, Section { start: SectionStart::NextPage, columns: 1, page: Some(PageSetup { width: 16838, height: 11906, margin_top: 1000, margin_bottom: 1000, margin_start: 1200, margin_end: 1200 }), ..Section::default() });
-    mark(&mut d, 12, Section { start: SectionStart::Continuous, columns: 2, gap: 1080, rule: false, page: None });
+    mark(&mut d, 12, Section { start: SectionStart::Continuous, columns: 2, gap: 1080, rule: false, page: None, notes: None });
     d
 }
 

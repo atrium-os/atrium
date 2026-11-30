@@ -1,11 +1,11 @@
 //! References bars: Table of Contents… (levels, style, leader, page numbers),
-//! Bookmark… (add, delete, go to), and Hyperlink… / Ctrl+K (create, edit,
-//! remove external URL or internal bookmark links).
+//! Bookmark… (add, delete, go to), Hyperlink… / Ctrl+K (create, edit, remove
+//! external URL or internal bookmark links), and Footnote & Endnote Settings….
 
 use std::cell::RefCell;
 
 use officina_text::fields;
-use officina_text::model::{Leader, TocStyle};
+use officina_text::model::{Leader, MAX_LIST_START, NoteKind, NoteNumFormat, NoteRestart, NoteSeparator, NoteSettings, TocStyle};
 use pergola::geom::Rect;
 use pergola::node::Node;
 use pergola::theme::{font, type_size, Weight};
@@ -22,17 +22,35 @@ pub enum RefBarKind {
     Toc,
     Bookmark,
     Hyperlink,
+    NoteSettings,
 }
 
 /// State of the active reference bar.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefBar {
     pub open: Option<RefBarKind>,
     /// Selected bookmark index in the Bookmark bar.
     pub bm_at: usize,
     /// Whether the caret or selection held an existing link when Hyperlink… opened.
     pub link_editing: bool,
+    /// Which note stream (Footnotes vs Endnotes) the Note Settings bar edits.
+    pub note_kind: NoteKind,
+    /// Whether Note Settings edits the current section's override (true) or the document (false).
+    pub note_section: bool,
     pub message: String,
+}
+
+impl Default for RefBar {
+    fn default() -> Self {
+        RefBar {
+            open: None,
+            bm_at: 0,
+            link_editing: false,
+            note_kind: NoteKind::Foot,
+            note_section: false,
+            message: String::new(),
+        }
+    }
 }
 
 /// Widgets state for the reference bars.
@@ -44,6 +62,10 @@ pub struct RefUi {
     pub link_text: Mutable<TextEdit>,
     pub link_bm_menu: Mutable<MenuState>,
     pub pending_link: RefCell<Option<String>>,
+    pub xref_kind: Mutable<MenuState>,
+    pub note_fmt: Mutable<MenuState>,
+    pub note_restart: Mutable<MenuState>,
+    pub note_sep: Mutable<MenuState>,
 }
 
 impl Default for RefUi {
@@ -56,11 +78,15 @@ impl Default for RefUi {
             link_text: Mutable::new(TextEdit::new("")),
             link_bm_menu: Mutable::new(MenuState::default()),
             pending_link: RefCell::new(None),
+            xref_kind: Mutable::new(MenuState::default()),
+            note_fmt: Mutable::new(MenuState::default()),
+            note_restart: Mutable::new(MenuState::default()),
+            note_sep: Mutable::new(MenuState::default()),
         }
     }
 }
 
-/// Commands for the Table of Contents…, Bookmark…, and Hyperlink… bars.
+/// Commands for the Table of Contents…, Bookmark…, Hyperlink…, and Note Settings… bars.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefCmd {
     TocOpen,
@@ -89,6 +115,21 @@ pub enum RefCmd {
     LinkFollow,
     /// Report an external hyperlink clicked in the document.
     FollowExternal,
+    NoteSettingsOpen,
+    /// Switch Note Settings between Footnotes and Endnotes.
+    NoteKind(NoteKind),
+    /// Switch Note Settings between Document (false) and This Section (true).
+    NoteScope(bool),
+    /// Pick `NoteNumFormat::ALL[i]`.
+    NoteFormat(usize),
+    /// Step starting number up (true) or down (false).
+    NoteStart(bool),
+    /// Pick `NOTE_RESTARTS[i]`.
+    NoteRestart(usize),
+    /// Pick `NOTE_SEPARATORS[i]`.
+    NoteSeparator(usize),
+    /// Clear the per-section note settings override back to Document defaults.
+    NoteSectionReset,
     Close,
 }
 
@@ -100,10 +141,25 @@ pub const TOC_LEADERS: [(&str, Leader); 4] = [
     ("None", Leader::None),
 ];
 
+/// Restart mode choices in the Note Settings bar.
+pub const NOTE_RESTARTS: [(&str, NoteRestart); 3] = [
+    ("Continuous", NoteRestart::Continuous),
+    ("Each Section", NoteRestart::Section),
+    ("Each Page", NoteRestart::Page),
+];
+
+/// Separator line choices in the Note Settings bar.
+pub const NOTE_SEPARATORS: [(&str, NoteSeparator); 4] = [
+    ("Standard", NoteSeparator::Standard),
+    ("Full Width", NoteSeparator::FullWidth),
+    ("Double", NoteSeparator::Double),
+    ("None", NoteSeparator::None),
+];
+
 impl Write {
     pub(crate) fn ref_bar_height(&self) -> f32 {
         match self.refs.get_cloned().open {
-            Some(RefBarKind::Hyperlink) => MARGIN_H,
+            Some(RefBarKind::Hyperlink | RefBarKind::NoteSettings) => MARGIN_H,
             Some(RefBarKind::Toc | RefBarKind::Bookmark) => FIND_H,
             None => 0.0,
         }
@@ -251,9 +307,62 @@ impl Write {
                     self.status(&format!("Link: {url}"));
                 }
             }
+            RefCmd::NoteSettingsOpen => {
+                let has_sec = ed.borrow().section_note_options().is_some();
+                rb = RefBar { open: Some(RefBarKind::NoteSettings), note_kind: NoteKind::Foot, note_section: has_sec, ..RefBar::default() };
+            }
+            RefCmd::NoteKind(k) => {
+                rb.note_kind = k;
+                rb.message.clear();
+            }
+            RefCmd::NoteScope(sec) => {
+                rb.note_section = sec;
+                rb.message.clear();
+            }
+            RefCmd::NoteFormat(i) => {
+                let fmt = NoteNumFormat::ALL[i.min(NoteNumFormat::ALL.len() - 1)];
+                self.edit_note_settings(&rb, |s| s.format = fmt);
+                rb.message.clear();
+            }
+            RefCmd::NoteStart(up) => {
+                self.edit_note_settings(&rb, |s| {
+                    s.start = if up { s.start.saturating_add(1).min(MAX_LIST_START) } else { s.start.saturating_sub(1).max(1) };
+                });
+                rb.message.clear();
+            }
+            RefCmd::NoteRestart(i) => {
+                let r = NOTE_RESTARTS[i.min(NOTE_RESTARTS.len() - 1)].1;
+                self.edit_note_settings(&rb, |s| s.restart = r);
+                rb.message.clear();
+            }
+            RefCmd::NoteSeparator(i) => {
+                let sep = NOTE_SEPARATORS[i.min(NOTE_SEPARATORS.len() - 1)].1;
+                self.edit_note_settings(&rb, |s| s.separator = sep);
+                rb.message.clear();
+            }
+            RefCmd::NoteSectionReset => {
+                if ed.borrow_mut().set_section_note_options(None) {
+                    rb.message = "Section uses document settings.".into();
+                }
+            }
         }
         self.refs.set(rb);
         self.changed();
+    }
+
+    fn edit_note_settings(&self, rb: &RefBar, f: impl FnOnce(&mut NoteSettings)) {
+        let ed = self.doc.borrow().ed.clone();
+        let mut e = ed.borrow_mut();
+        let mut opts = if rb.note_section { e.effective_note_options() } else { e.note_options() };
+        match rb.note_kind {
+            NoteKind::Foot => f(&mut opts.footnote),
+            NoteKind::End => f(&mut opts.endnote),
+        }
+        if rb.note_section {
+            e.set_section_note_options(Some(opts));
+        } else {
+            e.set_note_options(opts);
+        }
     }
 
     /// Draws the active reference bar (Table of Contents…, Bookmark…, or Hyperlink…).
@@ -272,7 +381,7 @@ impl Write {
         };
         let ed = self.doc.borrow().ed.clone();
         let y = TOOLBAR_H;
-        let h = if kind == RefBarKind::Hyperlink { MARGIN_H } else { FIND_H };
+        let h = if matches!(kind, RefBarKind::Hyperlink | RefBarKind::NoteSettings) { MARGIN_H } else { FIND_H };
         ctx.add(Node::Rect { rect: Rect::new(0.0, y, w, h), fill: t.bg_surface(), radius: 0.0 });
         match kind {
             RefBarKind::Toc => {
@@ -383,6 +492,75 @@ impl Write {
                 if !rb.message.is_empty() {
                     ctx.add(Node::Text { rect: Rect::new(x, ry2 + 7.0, (w - x - 16.0).max(0.0), 18.0), content: rb.message.clone(), style: st(type_size::SM, Weight::Regular, t.text_secondary()) });
                 }
+            }
+            RefBarKind::NoteSettings => {
+                let (ry, ry2) = (y + 8.0, y + FIND_H + 8.0);
+                let (opts, has_sec_override) = {
+                    let e = ed.borrow();
+                    let o = if rb.note_section { e.effective_note_options() } else { e.note_options() };
+                    (o, e.section_note_options().is_some())
+                };
+                let cur = match rb.note_kind {
+                    NoteKind::Foot => opts.footnote,
+                    NoteKind::End => opts.endnote,
+                };
+                // Row 1: Footnotes/Endnotes toggle, Document/This Section scope, Reset override, Close.
+                let mut x = 12.0;
+                ctx.add(Node::Text { rect: Rect::new(x, ry + 6.0, 52.0, 20.0), content: "Notes".into(), style: st(type_size::SM, Weight::Semibold, t.text_primary()) });
+                x += 54.0;
+                for (label, k) in [("Footnotes", NoteKind::Foot), ("Endnotes", NoteKind::End)] {
+                    let b = if rb.note_kind == k { Button::primary(label) } else { Button::secondary(label) };
+                    b.at(x, ry).width(88.0).on_click(push(RefCmd::NoteKind(k))).render(ctx);
+                    x += 92.0;
+                }
+                x += 12.0;
+                ctx.add(Node::Text { rect: Rect::new(x, ry + 6.0, 46.0, 20.0), content: "Scope".into(), style: st(type_size::SM, Weight::Regular, t.text_secondary()) });
+                x += 48.0;
+                for (label, sec, bw) in [("Document", false, 88.0), ("This Section", true, 104.0)] {
+                    let b = if rb.note_section == sec { Button::primary(label) } else { Button::secondary(label) };
+                    b.at(x, ry).width(bw).on_click(push(RefCmd::NoteScope(sec))).render(ctx);
+                    x += bw + 4.0;
+                }
+                if rb.note_section && has_sec_override {
+                    x += 8.0;
+                    Button::secondary("Use Document").at(x, ry).width(114.0).on_click(push(RefCmd::NoteSectionReset)).render(ctx);
+                    x += 120.0;
+                } else if rb.note_section {
+                    x += 8.0;
+                    ctx.add(Node::Text { rect: Rect::new(x, ry + 7.0, 190.0, 18.0), content: "Inheriting document settings".into(), style: st(type_size::SM, Weight::Regular, t.text_secondary()) });
+                    x += 194.0;
+                }
+                if !rb.message.is_empty() && x + 100.0 < w - 84.0 {
+                    ctx.add(Node::Text { rect: Rect::new(x, ry + 7.0, (w - x - 88.0).max(0.0), 18.0), content: rb.message.clone(), style: st(type_size::SM, Weight::Regular, t.text_secondary()) });
+                }
+                Button::secondary("Close").at(w - 76.0, ry).width(64.0).on_click(push(RefCmd::Close)).render(ctx);
+
+                // Row 2: Format, Start number stepper, Restart mode, Separator line style.
+                let mut x = 12.0;
+                ctx.add(Node::Text { rect: Rect::new(x, ry2 + 6.0, 52.0, 20.0), content: "Format".into(), style: st(type_size::SM, Weight::Regular, t.text_secondary()) });
+                x += 54.0;
+                let fmt_items: Vec<MenuItem> = NoteNumFormat::ALL.iter().map(|f| MenuItem::new(f.name()).radio(*f == cur.format)).collect();
+                MenuButton::new(cur.format.name().to_string(), self.refs_ui.note_fmt.clone(), fmt_items, menu_push(RefCmd::NoteFormat)).at(x, ry2).width(104.0).render(ctx);
+                x += 116.0;
+                ctx.add(Node::Text { rect: Rect::new(x, ry2 + 6.0, 40.0, 20.0), content: "Start".into(), style: st(type_size::SM, Weight::Regular, t.text_secondary()) });
+                x += 42.0;
+                Button::secondary("−").at(x, ry2).width(28.0).on_click(push(RefCmd::NoteStart(false))).render(ctx);
+                x += 32.0;
+                ctx.add(Node::Text { rect: Rect::new(x, ry2 + 6.0, 34.0, 20.0), content: cur.start.to_string(), style: st(type_size::SM, Weight::Semibold, t.text_primary()) });
+                x += 36.0;
+                Button::secondary("+").at(x, ry2).width(28.0).on_click(push(RefCmd::NoteStart(true))).render(ctx);
+                x += 40.0;
+                ctx.add(Node::Text { rect: Rect::new(x, ry2 + 6.0, 54.0, 20.0), content: "Restart".into(), style: st(type_size::SM, Weight::Regular, t.text_secondary()) });
+                x += 56.0;
+                let rst_items: Vec<MenuItem> = NOTE_RESTARTS.iter().map(|(n, r)| MenuItem::new(*n).radio(*r == cur.restart)).collect();
+                let rst_now = NOTE_RESTARTS.iter().find(|(_, r)| *r == cur.restart).map_or("Continuous", |(n, _)| *n);
+                MenuButton::new(rst_now.to_string(), self.refs_ui.note_restart.clone(), rst_items, menu_push(RefCmd::NoteRestart)).at(x, ry2).width(120.0).render(ctx);
+                x += 132.0;
+                ctx.add(Node::Text { rect: Rect::new(x, ry2 + 6.0, 68.0, 20.0), content: "Separator".into(), style: st(type_size::SM, Weight::Regular, t.text_secondary()) });
+                x += 70.0;
+                let sep_items: Vec<MenuItem> = NOTE_SEPARATORS.iter().map(|(n, s)| MenuItem::new(*n).radio(*s == cur.separator)).collect();
+                let sep_now = NOTE_SEPARATORS.iter().find(|(_, s)| *s == cur.separator).map_or("Standard", |(n, _)| *n);
+                MenuButton::new(sep_now.to_string(), self.refs_ui.note_sep.clone(), sep_items, menu_push(RefCmd::NoteSeparator)).at(x, ry2).width(114.0).render(ctx);
             }
         }
         ctx.add(Node::Rect { rect: Rect::new(0.0, y + h - 1.0, w, 1.0), fill: t.border_default(), radius: 0.0 });
@@ -549,5 +727,132 @@ mod tests {
         *w.refs_ui.pending_link.borrow_mut() = Some("https://example.org/guide".into());
         run(&w, Cmd::Refs(RefCmd::FollowExternal));
         assert_eq!(w.doc.borrow().status, "Link: https://example.org/guide");
+    }
+
+    #[test]
+    fn broader_xref_bar_covers_bookmarks_captions_numbered_items_and_notes() {
+        use officina_text::fields::XrefKind;
+        use officina_text::model::{CaptionKind, ListKind, NoteKind};
+
+        let w = write("Bookmarked intro\nItem one\nItem two\nNote host.\nRefs: ");
+        let ed = w.doc.borrow().ed.clone();
+        {
+            let mut e = ed.borrow_mut();
+            e.set_caret(Pos::new(0, 0), false);
+            assert!(e.insert_bookmark("intro_mark"));
+            e.anchor = Pos::new(1, 0);
+            e.caret = Pos::new(2, 4);
+            e.toggle_list(ListKind::Numbered);
+            e.set_caret(Pos::new(2, 0), false);
+            e.insert_caption(CaptionKind::Table);
+            e.insert("Metrics");
+            e.set_caret(Pos::new(4, 9), false);
+            e.insert_note(NoteKind::Foot, "Foot detail").unwrap();
+            e.insert_note(NoteKind::End, "End detail").unwrap();
+            let last = e.doc.blocks.len() - 1;
+            let len = e.doc.para(last).unwrap().text.len() as u32;
+            e.set_caret(Pos::new(last, len), false);
+        }
+
+        // Open Cross-reference… with no headings: auto-selects Bookmarks.
+        let i = INSERT.iter().position(|l| *l == "Cross-reference…").unwrap();
+        run(&w, Cmd::insert(i));
+        assert!(w.xref.get_cloned().open);
+        assert_eq!(w.xref.get_cloned().kind, XrefKind::Bookmark);
+        assert!(texts(&w).iter().any(|t| t == "Bookmarks"));
+        run(&w, Cmd::XrefInsert(false));
+
+        // Switch to Captions and insert text.
+        run(&w, Cmd::XrefKind(XrefKind::ALL.iter().position(|k| *k == XrefKind::Caption).unwrap()));
+        assert_eq!(w.xref.get_cloned().kind, XrefKind::Caption);
+        run(&w, Cmd::XrefInsert(false));
+
+        // Switch to Numbered Items, move to item 2, insert Item Number.
+        run(&w, Cmd::XrefKind(XrefKind::ALL.iter().position(|k| *k == XrefKind::NumberedItem).unwrap()));
+        assert!(texts(&w).iter().any(|t| t == "Item Number"));
+        run(&w, Cmd::XrefMove(true));
+        run(&w, Cmd::XrefInsertNum);
+
+        // Switch to Footnotes and Endnotes and insert Note Numbers.
+        run(&w, Cmd::XrefKind(XrefKind::ALL.iter().position(|k| *k == XrefKind::Footnote).unwrap()));
+        assert!(texts(&w).iter().any(|t| t == "Note Number"));
+        run(&w, Cmd::XrefInsertNum);
+        run(&w, Cmd::XrefKind(XrefKind::ALL.iter().position(|k| *k == XrefKind::Endnote).unwrap()));
+        run(&w, Cmd::XrefInsertNum);
+
+        let e = ed.borrow();
+        let last = e.doc.para(e.doc.blocks.len() - 1).unwrap();
+        let values: Vec<String> = e.doc.fields_in(last).into_iter().map(|(_, f)| e.doc.field_text(f)).collect();
+        assert_eq!(values, vec!["Bookmarked intro", "Table 1: Metrics", "2.", "1", "i"]);
+    }
+
+    #[test]
+    fn note_settings_bar_configures_document_and_section_notes_and_undoes() {
+        let w = write("Section one.\nSection two.");
+        let ed = w.doc.borrow().ed.clone();
+        let (fn1, en1, fn2) = {
+            let mut e = ed.borrow_mut();
+            e.set_caret(Pos::new(0, 11), false);
+            let fn1 = e.insert_note(NoteKind::Foot, "First foot").unwrap();
+            let en1 = e.insert_note(NoteKind::End, "First end").unwrap();
+            e.set_caret(Pos::new(1, 0), false);
+            e.insert_section_break(officina_text::model::SectionStart::NextPage);
+            let b2 = e.caret.block;
+            let len = e.doc.para(b2).unwrap().text.len() as u32;
+            e.set_caret(Pos::new(b2, len), false);
+            let fn2 = e.insert_note(NoteKind::Foot, "Second foot").unwrap();
+            e.set_caret(Pos::new(0, 0), false);
+            (fn1, en1, fn2)
+        };
+
+        let i = INSERT.iter().position(|l| *l == "Note Settings…").unwrap();
+        run(&w, Cmd::insert(i));
+        assert_eq!(w.refs.get_cloned().open, Some(RefBarKind::NoteSettings));
+        assert!(texts(&w).iter().any(|t| t == "Separator"));
+
+        // Configure document-wide footnotes: LowerRoman, start 3, Each Section, Double separator.
+        run(&w, Cmd::Refs(RefCmd::NoteFormat(1))); // LowerRoman
+        run(&w, Cmd::Refs(RefCmd::NoteStart(true))); // 2
+        run(&w, Cmd::Refs(RefCmd::NoteStart(true))); // 3
+        run(&w, Cmd::Refs(RefCmd::NoteRestart(1))); // Section
+        run(&w, Cmd::Refs(RefCmd::NoteSeparator(2))); // Double
+        // Configure document-wide endnotes: UpperLetter, start 2, FullWidth separator.
+        run(&w, Cmd::Refs(RefCmd::NoteKind(NoteKind::End)));
+        run(&w, Cmd::Refs(RefCmd::NoteFormat(4))); // UpperLetter
+        run(&w, Cmd::Refs(RefCmd::NoteStart(true))); // 2
+        run(&w, Cmd::Refs(RefCmd::NoteSeparator(1))); // FullWidth
+        {
+            let e = ed.borrow();
+            let opts = e.note_options();
+            assert_eq!(opts.footnote.format, NoteNumFormat::LowerRoman);
+            assert_eq!(opts.footnote.start, 3);
+            assert_eq!(opts.footnote.restart, NoteRestart::Section);
+            assert_eq!(opts.footnote.separator, NoteSeparator::Double);
+            assert_eq!(opts.endnote.format, NoteNumFormat::UpperLetter);
+            assert_eq!(opts.endnote.start, 2);
+            assert_eq!(opts.endnote.separator, NoteSeparator::FullWidth);
+            assert_eq!(e.doc.note_label(fn1), "iii");
+            assert_eq!(e.doc.note_label(en1), "B");
+            assert_eq!(e.doc.note_label(fn2), "iii");
+        }
+
+        // Move caret into Section 2 and override its footnote format to Symbol (*), start 1.
+        let s2_block = ed.borrow().doc.anchor_of(fn2).unwrap().0;
+        ed.borrow_mut().set_caret(Pos::new(s2_block, 0), false);
+        run(&w, Cmd::Refs(RefCmd::NoteKind(NoteKind::Foot)));
+        run(&w, Cmd::Refs(RefCmd::NoteScope(true)));
+        run(&w, Cmd::Refs(RefCmd::NoteFormat(5))); // Symbol
+        run(&w, Cmd::Refs(RefCmd::NoteStart(false))); // 2
+        run(&w, Cmd::Refs(RefCmd::NoteStart(false))); // 1
+        assert!(texts(&w).iter().any(|t| t == "Use Document"));
+        assert_eq!(ed.borrow().doc.note_label(fn1), "iii");
+        assert_eq!(ed.borrow().doc.note_label(fn2), "*");
+
+        // Reset section override -> falls back to document settings (iii).
+        run(&w, Cmd::Refs(RefCmd::NoteSectionReset));
+        assert_eq!(ed.borrow().section_note_options(), None);
+        assert_eq!(ed.borrow().doc.note_label(fn2), "iii");
+        run(&w, Cmd::Refs(RefCmd::Close));
+        assert_eq!(w.refs.get_cloned().open, None);
     }
 }

@@ -108,7 +108,7 @@ pub fn number(k: u32, f: NumFormat) -> String {
 }
 
 /// a, b, … z, aa, ab, …
-fn alpha(mut k: u32) -> String {
+pub fn alpha(mut k: u32) -> String {
     let mut s = Vec::new();
     while k > 0 {
         k -= 1;

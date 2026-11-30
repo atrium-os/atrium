@@ -28,7 +28,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use officina_text::fields;
-use officina_text::model::{Bookmark, is_user_bookmark, MAX_BOOKMARKS, CaptionKind, CellBorders, CellLook, CellPad, RowLook, VAlign, TableBorders, TableLook, MAX_CELL_PAD, Border, BorderStyle, ParaBorders, PageBorders, MAX_BORDER_SPACE, DropCap, DROP_CAP_LINES, ListDef, ListLevel, NumFormat, LineNumbering, LineRestart, MAX_LIST_START, Caps, MAX_SPACING, SCALE_RANGE, EFFECT_OUTLINE, EFFECT_SHADOW, EFFECT_EMBOSS, EFFECT_ENGRAVE, Float, HAlign, Rel, Wrap, MAX_FLOAT_OFFSET, Section, SectionStart, MAX_COLUMNS, BlockId, Field, Leader, TabAlign, TabStop, MAX_TABS, DelPiece, Deletion, FmtChange, RevId, Revision, Align, Block, CellRef, CharAttrs, Comment, CommentId, MAX_COMMENT_TEXT, HeaderFooter, Margins, ImageData, LineSpacing, ListKind, ListRef, Note, NoteId, NoteKind, ObjectRef, ParaProps, Style, StyleId, StyleKind, TextDoc, VertAlign, MAX_LIST_LEVEL, MAX_NOTE_PARAS, MAX_MARGIN_PARAS, MAX_OBJECT_TWIPS, MAX_STYLES, OBJECT_CHAR};
+use officina_text::model::{Bookmark, is_user_bookmark, MAX_BOOKMARKS, CaptionKind, CellBorders, CellLook, CellPad, RowLook, VAlign, TableBorders, TableLook, MAX_CELL_PAD, Border, BorderStyle, ParaBorders, PageBorders, MAX_BORDER_SPACE, DropCap, DROP_CAP_LINES, ListDef, ListLevel, NumFormat, LineNumbering, LineRestart, MAX_LIST_START, Caps, MAX_SPACING, SCALE_RANGE, EFFECT_OUTLINE, EFFECT_SHADOW, EFFECT_EMBOSS, EFFECT_ENGRAVE, Float, HAlign, Rel, Wrap, MAX_FLOAT_OFFSET, Section, SectionStart, MAX_COLUMNS, BlockId, Field, Leader, TabAlign, TabStop, MAX_TABS, DelPiece, Deletion, FmtChange, RevId, Revision, Align, Block, CellRef, CharAttrs, Comment, CommentId, MAX_COMMENT_TEXT, HeaderFooter, Margins, ImageData, LineSpacing, ListKind, ListRef, Note, NoteId, NoteKind, NoteNumFormat, NoteOptions, NoteRestart, NoteSeparator, NoteSettings, MAX_NOTES, ObjectRef, ParaProps, Style, StyleId, StyleKind, TextDoc, VertAlign, MAX_LIST_LEVEL, MAX_NOTE_PARAS, MAX_MARGIN_PARAS, MAX_OBJECT_TWIPS, MAX_STYLES, OBJECT_CHAR};
 
 use crate::report::{Kind, Report};
 use crate::xml::{self, El, Node};
@@ -546,7 +546,57 @@ fn odf_columns(c: &El) -> Section {
     // LibreOffice writes a separator only when it draws one, and draws it
     // even styled "none" (as it writes Word's).
     let rule = c.child("style:column-sep").is_some_and(|s| s.attr("style:width").is_none_or(|w| w.trim_start().trim_start_matches(['0', '.']).starts_with(|c: char| c.is_ascii_digit())));
-    Section { start: SectionStart::Continuous, columns: n, gap: gap.unwrap_or(720).clamp(0, 2880) as i32, rule, page: None }
+    Section { start: SectionStart::Continuous, columns: n, gap: gap.unwrap_or(720).clamp(0, 2880) as i32, rule, page: None, notes: None }
+}
+
+/// A `<text:notes-configuration>` element.
+fn odf_note_config(e: &El) -> Option<(NoteKind, NoteSettings)> {
+    let kind = match e.attr("text:note-class") {
+        Some("endnote") => NoteKind::End,
+        Some("footnote") => NoteKind::Foot,
+        _ => return None,
+    };
+    let mut s = if kind == NoteKind::End { NoteOptions::default().endnote } else { NoteOptions::default().footnote };
+    if let Some(fmt) = e.attr("style:num-format") {
+        match fmt {
+            "1" => s.format = NoteNumFormat::Decimal,
+            "i" => s.format = NoteNumFormat::LowerRoman,
+            "I" => s.format = NoteNumFormat::UpperRoman,
+            "a" => s.format = NoteNumFormat::LowerLetter,
+            "A" => s.format = NoteNumFormat::UpperLetter,
+            "*" | "chicago" => s.format = NoteNumFormat::Symbol,
+            _ => {}
+        }
+    }
+    if let Some(sv) = e.attr("text:start-value").and_then(|v| v.parse::<u32>().ok()) {
+        s.start = sv.saturating_add(1).clamp(1, MAX_LIST_START);
+    }
+    if let Some(at) = e.attr("text:start-numbering-at") {
+        match at {
+            "document" => s.restart = NoteRestart::Continuous,
+            "chapter" => s.restart = NoteRestart::Section,
+            "page" => s.restart = NoteRestart::Page,
+            _ => {}
+        }
+    }
+    if let Some(sep) = e.attr("officina:separator") {
+        match sep {
+            "standard" => s.separator = NoteSeparator::Standard,
+            "full" => s.separator = NoteSeparator::FullWidth,
+            "double" => s.separator = NoteSeparator::Double,
+            "none" => s.separator = NoteSeparator::None,
+            _ => {}
+        }
+    }
+    Some((kind, s))
+}
+
+#[derive(Clone, Copy)]
+enum RefKind {
+    Page,
+    Text,
+    Num,
+    Note,
 }
 
 /// A style as the file has it.
@@ -578,6 +628,7 @@ struct Reader<'a> {
     ref_shown: HashMap<Field, String>,
     open_marks: Vec<(String, u32, bool)>,
     marks: HashMap<String, BlockId>,
+    note_marks: HashMap<String, NoteId>,
     in_toc: bool,
     figure_list: Option<CaptionKind>,
     /// Tab stops count from the start indent (ODF's way; LibreOffice turns it
@@ -883,8 +934,22 @@ impl<'a> Reader<'a> {
                             self.graphic.insert(name.to_string(), (s.attr("style:parent-style-name").map(str::to_string), props));
                         }
                         Some("section") => {
-                            if let Some(c) = s.child("style:section-properties").and_then(|p| p.child("style:columns")) {
-                                self.sec_styles.insert(name.to_string(), odf_columns(c));
+                            if let Some(sp) = s.child("style:section-properties") {
+                                let mut sec = sp.child("style:columns").map(odf_columns).unwrap_or(Section { start: SectionStart::Continuous, ..Section::default() });
+                                let mut opts = None;
+                                for nc in sp.children("text:notes-configuration") {
+                                    if let Some((kind, ns)) = odf_note_config(nc) {
+                                        let o = opts.get_or_insert_with(NoteOptions::default);
+                                        match kind {
+                                            NoteKind::Foot => o.footnote = ns,
+                                            NoteKind::End => o.endnote = ns,
+                                        }
+                                    }
+                                }
+                                sec.notes = opts;
+                                if sp.child("style:columns").is_some() || sec.notes.is_some() {
+                                    self.sec_styles.insert(name.to_string(), sec);
+                                }
                             }
                         }
                         Some("table-cell") => {
@@ -992,6 +1057,14 @@ impl<'a> Reader<'a> {
             let restart = if n.attr("text:restart-on-page") == Some("true") { LineRestart::Page } else { LineRestart::Continuous };
             let distance = tw(n.attr("text:offset")).unwrap_or(0).max(0);
             self.doc.settings.line_numbers = Some(LineNumbering { start: 1, count_by, distance, restart });
+        }
+        for nc in st.children("text:notes-configuration") {
+            if let Some((kind, ns)) = odf_note_config(nc) {
+                match kind {
+                    NoteKind::Foot => self.doc.settings.notes.footnote = ns,
+                    NoteKind::End => self.doc.settings.notes.endnote = ns,
+                }
+            }
         }
         let (dp, dc) = defaults.map(|d| (d.child("style:paragraph-properties").map(para_props).unwrap_or_default(), d.child("style:text-properties").map(|t| text_props(t, &self.fonts)).unwrap_or_default())).unwrap_or_default();
         for (name, _, _) in &named {
@@ -1485,6 +1558,14 @@ impl<'a> Reader<'a> {
                         match x.child("text:note-body") {
                             Some(body) if at == Where::Body && !self.in_note => {
                                 if let Some(nid) = self.doc.notes.add(Note { kind, paras: Vec::new() }) {
+                                    if let Some(id_attr) = x.attr("text:id").filter(|n| !n.is_empty() && n.len() <= 256) {
+                                        if self.note_marks.len() < MAX_NOTES {
+                                            self.note_marks.insert(id_attr.to_string(), nid);
+                                        }
+                                        if self.open_marks.len() < 64 {
+                                            self.open_marks.push((id_attr.to_string(), p.text.len() as u32, false));
+                                        }
+                                    }
                                     let mut na = a.clone();
                                     na.vert = None;
                                     na.object = None;
@@ -1534,15 +1615,32 @@ impl<'a> Reader<'a> {
                     }
                     "text:sequence-ref" if self.figure_list.is_some() && at == Where::Body && !self.in_note && x.attr("text:reference-format") == Some("page") => {
                         if let Some(name) = x.attr("text:ref-name").filter(|n| !n.is_empty() && n.len() <= 256) {
-                            self.push_ref(p, a, true, name, &x.text());
+                            self.push_ref(p, a, RefKind::Page, name, &x.text());
                         } else {
                             self.inline(x, p, a, at);
                         }
                     }
-                    "text:bookmark-ref" if at == Where::Body && !self.in_note && matches!(x.attr("text:reference-format"), Some("page" | "text")) && x.attr("text:ref-name").is_some_and(|n| !n.is_empty()) => {
-                        let page = x.attr("text:reference-format") == Some("page");
+                    "text:bookmark-ref" if at == Where::Body && !self.in_note && x.attr("text:ref-name").is_some_and(|n| !n.is_empty() && n.len() <= 256) => {
+                        let kind = match x.attr("text:reference-format") {
+                            Some("page") => Some(RefKind::Page),
+                            Some("text") => Some(RefKind::Text),
+                            Some("number" | "number-no-superior" | "number-all-superior") => Some(RefKind::Num),
+                            _ => None,
+                        };
+                        if let Some(kind) = kind {
+                            let shown = x.text();
+                            self.push_ref(p, a, kind, x.attr("text:ref-name").unwrap_or(""), &shown);
+                        } else {
+                            self.inline(x, p, a, at);
+                        }
+                    }
+                    "text:note-ref" if at == Where::Body && !self.in_note && x.attr("text:ref-name").is_some_and(|n| !n.is_empty() && n.len() <= 256) => {
+                        let kind = match x.attr("text:reference-format") {
+                            Some("page") => RefKind::Page,
+                            _ => RefKind::Note,
+                        };
                         let shown = x.text();
-                        self.push_ref(p, a, page, x.attr("text:ref-name").unwrap_or(""), &shown);
+                        self.push_ref(p, a, kind, x.attr("text:ref-name").unwrap_or(""), &shown);
                     }
                     "text:bookmark" | "text:bookmark-start" | "text:bookmark-end" | "text:soft-page-break" | "text:reference-mark" | "text:reference-mark-start" | "text:reference-mark-end" | "text:alphabetical-index-mark" | "text:toc-mark" | "text:sequence-ref" => {}
                     "text:ruby" => {
@@ -1721,7 +1819,7 @@ impl<'a> Reader<'a> {
 
     /// A reference field read: a U+FFFC whose field names its bookmark
     /// (bound once the document is read); `shown` is what the file showed.
-    fn push_ref(&mut self, p: &mut Para, a: &CharAttrs, page: bool, name: &str, shown: &str) {
+    fn push_ref(&mut self, p: &mut Para, a: &CharAttrs, kind: RefKind, name: &str, shown: &str) {
         let k = match self.ref_index.get(name) {
             Some(&k) => k,
             None if self.ref_names.len() < 1 << 20 => {
@@ -1732,7 +1830,12 @@ impl<'a> Reader<'a> {
             }
             None => return,
         };
-        let f = if page { Field::PageRef(fields::UNBOUND | k) } else { Field::TextRef(fields::UNBOUND | k) };
+        let f = match kind {
+            RefKind::Page => Field::PageRef(fields::UNBOUND | k),
+            RefKind::Text => Field::TextRef(fields::UNBOUND | k),
+            RefKind::Num => Field::NumRef(fields::UNBOUND | k),
+            RefKind::Note => Field::NoteRef(fields::UNBOUND_NOTE | (k as u32)),
+        };
         self.ref_shown.entry(f).or_insert_with(|| shown.to_string());
         let mut fa = a.clone();
         fa.field = Some(f);
@@ -1821,7 +1924,7 @@ impl<'a> Reader<'a> {
                             let a = p.runs.iter().rev().find(|r| r.0 <= at).map(|r| r.1.clone()).unwrap_or_default();
                             p.text.truncate(tab + 1);
                             p.runs.retain(|r| r.0 < at);
-                            self.push_ref(&mut p, &a, true, &name, &num);
+                            self.push_ref(&mut p, &a, RefKind::Page, &name, &num);
                         }
                     }
                 }
@@ -2142,7 +2245,7 @@ impl<'a> Reader<'a> {
                     self.sec_stack.push(mine);
                     self.body(x);
                     self.sec_stack.pop();
-                    if !self.in_toc && self.doc.blocks.len() > i && (mine.columns, mine.gap, mine.rule) != (outer.columns, outer.gap, outer.rule) {
+                    if !self.in_toc && self.doc.blocks.len() > i && (mine.columns, mine.gap, mine.rule, mine.notes) != (outer.columns, outer.gap, outer.rule, outer.notes) {
                         self.sec_marks.push((i, mine, true));
                         self.sec_marks.push((self.doc.blocks.len(), Section { start: SectionStart::Continuous, ..outer }, false));
                     }
@@ -2392,7 +2495,7 @@ pub fn read(data: &[u8]) -> Result<(TextDoc, Loaded), OdtError> {
     let text = body.child("office:text").or_else(|| body.els().next().filter(|x| body.els().count() == 1 && !x.name.starts_with("office:spreadsheet") && !x.name.starts_with("office:presentation") && !x.name.starts_with("office:drawing") && x.els().any(|p| matches!(p.name.as_str(), "text:p" | "text:h" | "text:list" | "table:table")))).ok_or_else(|| OdtError::Bad("no text body".into()))?;
     let mut doc = TextDoc::new();
     doc.blocks.remove(0);
-    let mut r = Reader { archive: &archive, doc, rep: Report::default(), fonts: HashMap::new(), styles: HashMap::new(), ours: HashMap::new(), lists: HashMap::new(), list_defs: HashMap::new(), columns: HashMap::new(), cell_styles: HashMap::new(), span_above: HashMap::new(), row_styles: HashMap::new(), table_styles: HashMap::new(), graphic: HashMap::new(), sec_styles: HashMap::new(), page_cols: Section::default(), sec_marks: Vec::new(), masters: HashMap::new(), usages: HashMap::new(), master_marks: Vec::new(), sec_stack: Vec::new(), last_list: HashMap::new(), next_list: 0, next_table: 1, images: HashMap::new(), pictures: 0, boxes: Vec::new(), box_depth: 0, shape_text: Vec::new(), in_shape: false, pending: Vec::new(), in_note: false, in_margin: false, margin_els: Vec::new(), annotations: HashMap::new(), reply_to: Vec::new(), ends: annotation_ends(text), active: Vec::new(), events: Vec::new(), regions: HashMap::new(), revs: HashMap::new(), ins_open: Vec::new(), last_cell: None, ref_names: Vec::new(), ref_index: HashMap::new(), ref_shown: HashMap::new(), open_marks: Vec::new(), marks: HashMap::new(), in_toc: false, figure_list: None, tabs_from_indent: true };
+    let mut r = Reader { archive: &archive, doc, rep: Report::default(), fonts: HashMap::new(), styles: HashMap::new(), ours: HashMap::new(), lists: HashMap::new(), list_defs: HashMap::new(), columns: HashMap::new(), cell_styles: HashMap::new(), span_above: HashMap::new(), row_styles: HashMap::new(), table_styles: HashMap::new(), graphic: HashMap::new(), sec_styles: HashMap::new(), page_cols: Section::default(), sec_marks: Vec::new(), masters: HashMap::new(), usages: HashMap::new(), master_marks: Vec::new(), sec_stack: Vec::new(), last_list: HashMap::new(), next_list: 0, next_table: 1, images: HashMap::new(), pictures: 0, boxes: Vec::new(), box_depth: 0, shape_text: Vec::new(), in_shape: false, pending: Vec::new(), in_note: false, in_margin: false, margin_els: Vec::new(), annotations: HashMap::new(), reply_to: Vec::new(), ends: annotation_ends(text), active: Vec::new(), events: Vec::new(), regions: HashMap::new(), revs: HashMap::new(), ins_open: Vec::new(), last_cell: None, ref_names: Vec::new(), ref_index: HashMap::new(), ref_shown: HashMap::new(), open_marks: Vec::new(), marks: HashMap::new(), note_marks: HashMap::new(), in_toc: false, figure_list: None, tabs_from_indent: true };
     if let Some(st) = part(&archive, "settings.xml")? {
         fn item<'e>(e: &'e El, name: &str) -> Option<&'e El> {
             if e.name == "config:config-item" && e.attr("config:name") == Some(name) {
@@ -2429,7 +2532,8 @@ pub fn read(data: &[u8]) -> Result<(TextDoc, Loaded), OdtError> {
     r.read_notes();
     r.read_margins();
     r.read_shape_text();
-    let lost = fields::bind(&mut r.doc, &r.ref_names, &r.marks, &r.ref_shown);
+    r.doc.notes.renumber();
+    let lost = fields::bind_with_notes(&mut r.doc, &r.ref_names, &r.marks, &r.note_marks, &r.ref_shown);
     fields::relink_toc(&mut r.doc);
     fields::infer_toc_options(&mut r.doc);
     if lost > 0 {

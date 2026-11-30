@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use officina_text::fields;
 use officina_text::paginate::{COLUMN_BREAK, PAGE_BREAK};
-use officina_text::model::{Bookmark, is_user_bookmark, MAX_BOOKMARKS, CaptionKind, CellBorders, CellPad, RowLook, VAlign, TableBorders, TableLook, TableStyle, HAlign as TableAlign, LOOK_HEADER, LOOK_TOTAL, LOOK_FIRST_COLUMN, LOOK_LAST_COLUMN, LOOK_BANDED_ROWS, LOOK_BANDED_COLUMNS, MAX_TABLE_STYLES, MAX_CELL_PAD, Border, BorderStyle, ParaBorders, DropCap, DROP_CAP_LINES, ListDef, ListLevel, NumFormat, LineNumbering, LineRestart, MAX_LIST_START, Caps, MAX_SPACING, SCALE_RANGE, EFFECT_OUTLINE, EFFECT_SHADOW, EFFECT_EMBOSS, EFFECT_ENGRAVE, Float, HAlign, Rel, Wrap, DEFAULT_FLOAT_GAP, MAX_FLOAT_OFFSET, Section, SectionStart, MAX_COLUMNS, BlockId, Field, Leader, TabAlign, TabStop, MAX_TABS, FmtChange, RevId, Revision, Align, Block, CellRef, CharAttrs, Comment, CommentId, MAX_COMMENTS, MAX_COMMENT_TEXT, HeaderFooter, Margins, ImageData, LineSpacing, ListKind, ListRef, Note, NoteId, NoteKind, ObjectRef, PageSetup, ParaProps, Style, StyleId, StyleKind, TextDoc, VertAlign, MAX_LIST_LEVEL, MAX_NOTES, MAX_NOTE_PARAS, MAX_MARGIN_PARAS, MAX_OBJECT_TWIPS, MAX_STYLES, OBJECT_CHAR};
+use officina_text::model::{NoteNumFormat, NoteOptions, NoteRestart, NoteSeparator, NoteSettings, Bookmark, is_user_bookmark, MAX_BOOKMARKS, CaptionKind, CellBorders, CellPad, RowLook, VAlign, TableBorders, TableLook, TableStyle, HAlign as TableAlign, LOOK_HEADER, LOOK_TOTAL, LOOK_FIRST_COLUMN, LOOK_LAST_COLUMN, LOOK_BANDED_ROWS, LOOK_BANDED_COLUMNS, MAX_TABLE_STYLES, MAX_CELL_PAD, Border, BorderStyle, ParaBorders, DropCap, DROP_CAP_LINES, ListDef, ListLevel, NumFormat, LineNumbering, LineRestart, MAX_LIST_START, Caps, MAX_SPACING, SCALE_RANGE, EFFECT_OUTLINE, EFFECT_SHADOW, EFFECT_EMBOSS, EFFECT_ENGRAVE, Float, HAlign, Rel, Wrap, DEFAULT_FLOAT_GAP, MAX_FLOAT_OFFSET, Section, SectionStart, MAX_COLUMNS, BlockId, Field, Leader, TabAlign, TabStop, MAX_TABS, FmtChange, RevId, Revision, Align, Block, CellRef, CharAttrs, Comment, CommentId, MAX_COMMENTS, MAX_COMMENT_TEXT, HeaderFooter, Margins, ImageData, LineSpacing, ListKind, ListRef, Note, NoteId, NoteKind, ObjectRef, PageSetup, ParaProps, Style, StyleId, StyleKind, TextDoc, VertAlign, MAX_LIST_LEVEL, MAX_NOTES, MAX_NOTE_PARAS, MAX_MARGIN_PARAS, MAX_OBJECT_TWIPS, MAX_STYLES, OBJECT_CHAR};
 
 use crate::report::{Kind, Report};
 use crate::xml::{self, El};
@@ -414,6 +414,49 @@ fn props_over(over: &ParaProps, under: &ParaProps) -> ParaProps {
     over.over(under)
 }
 
+/// Reads `<w:footnotePr>` or `<w:endnotePr>` into `NoteSettings`.
+fn read_note_pr(el: &El, default: NoteSettings) -> NoteSettings {
+    let mut s = default;
+    if let Some(fmt) = el.child("w:numFmt").and_then(val) {
+        s.format = match fmt {
+            "decimal" => NoteNumFormat::Decimal,
+            "lowerRoman" => NoteNumFormat::LowerRoman,
+            "upperRoman" => NoteNumFormat::UpperRoman,
+            "lowerLetter" => NoteNumFormat::LowerLetter,
+            "upperLetter" => NoteNumFormat::UpperLetter,
+            "chicago" => NoteNumFormat::Symbol,
+            _ => s.format,
+        };
+    }
+    if let Some(st) = el.child("w:numStart").and_then(val).and_then(|v| v.parse::<u32>().ok()) {
+        s.start = st.clamp(1, MAX_LIST_START);
+    }
+    if let Some(rs) = el.child("w:numRestart").and_then(val) {
+        s.restart = match rs {
+            "continuous" => NoteRestart::Continuous,
+            "eachSect" => NoteRestart::Section,
+            "eachPage" => NoteRestart::Page,
+            _ => s.restart,
+        };
+    }
+    s
+}
+
+/// Reads `<w:footnote w:type="separator">` / `<w:endnote w:type="separator">`.
+fn read_note_separator(sep: &El) -> NoteSeparator {
+    if sep.find("w:separator").is_some() {
+        NoteSeparator::Standard
+    } else if let Some(b) = sep.find("w:pBdr").and_then(|p| p.child("w:bottom")) {
+        match b.attr("w:val") {
+            Some("none" | "nil") => NoteSeparator::None,
+            Some("double") => NoteSeparator::Double,
+            _ => NoteSeparator::FullWidth,
+        }
+    } else {
+        NoteSeparator::None
+    }
+}
+
 /// A `w:sectPr`'s columns and how its section starts.
 fn sect_settings(s: &El) -> Section {
     let start = match s.child("w:type").and_then(val) {
@@ -429,6 +472,18 @@ fn sect_settings(s: &El) -> Section {
         x.columns = n.clamp(1, MAX_COLUMNS as i64) as u8;
         x.gap = twips(c.attr("w:space")).unwrap_or(720).clamp(0, 2880);
         x.rule = matches!(c.attr("w:sep"), Some("1" | "true" | "on"));
+    }
+    let fn_pr = s.child("w:footnotePr");
+    let en_pr = s.child("w:endnotePr");
+    if fn_pr.is_some() || en_pr.is_some() {
+        let mut no = NoteOptions::default();
+        if let Some(f) = fn_pr {
+            no.footnote = read_note_pr(f, no.footnote);
+        }
+        if let Some(e) = en_pr {
+            no.endnote = read_note_pr(e, no.endnote);
+        }
+        x.notes = Some(no);
     }
     x
 }
@@ -647,6 +702,7 @@ struct Reader<'a> {
     ref_shown: HashMap<Field, String>,
     open_marks: Vec<(String, u32, bool)>,
     marks: HashMap<String, BlockId>,
+    note_marks: HashMap<String, NoteId>,
     /// Sections: the block the current one starts at, and the page sizes of
     /// those before the last.
     sec_from: usize,
@@ -1579,6 +1635,12 @@ impl<'a> Reader<'a> {
                                 if !known || self.in_note || field.in_margin {
                                     self.rep.note(Kind::Dropped, "footnotes and endnotes in notes, headers and footers");
                                 } else if let Some(nid) = self.doc.notes.add(Note { kind, paras: Vec::new() }) {
+                                    let pos = p.text.len() as u32;
+                                    for (name, off, _) in &self.open_marks {
+                                        if *off == pos {
+                                            self.note_marks.entry(name.clone()).or_insert(nid);
+                                        }
+                                    }
                                     let mut na = a.clone();
                                     na.vert = None;
                                     na.style = None;
@@ -1773,7 +1835,7 @@ impl<'a> Reader<'a> {
     /// A reference field read: a U+FFFC whose field names its bookmark (bound
     /// once the document is read); `shown` is what the file showed.
     fn push_ref(&mut self, p: &mut Para, a: &CharAttrs, instr: &str, shown: &str, field: &FieldState) {
-        let Some((page, name)) = ref_field(instr) else { return };
+        let Some((kind, name)) = ref_field(instr) else { return };
         let k = match self.ref_index.get(name) {
             Some(&k) => k,
             None if self.ref_names.len() < 1 << 20 => {
@@ -1784,7 +1846,12 @@ impl<'a> Reader<'a> {
             }
             None => return,
         };
-        let f = if page { Field::PageRef(fields::UNBOUND | k) } else { Field::TextRef(fields::UNBOUND | k) };
+        let f = match kind {
+            RefKind::Page => Field::PageRef(fields::UNBOUND | k),
+            RefKind::Text => Field::TextRef(fields::UNBOUND | k),
+            RefKind::Num => Field::NumRef(fields::UNBOUND | k),
+            RefKind::Note => Field::NoteRef(fields::UNBOUND_NOTE | (k as NoteId)),
+        };
         self.ref_shown.entry(f).or_insert_with(|| shown.to_string());
         let mut fa = a.clone();
         fa.field = Some(f);
@@ -2568,16 +2635,36 @@ pub(crate) fn hyperlink_field(instr: &str) -> Option<Arc<str>> {
     Some(Arc::from(&t[..t.floor_char_boundary(8192)]))
 }
 
-/// A reference field's kind and bookmark: `PAGEREF name` (true) or `REF name`.
-fn ref_field(instr: &str) -> Option<(bool, &str)> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RefKind {
+    Page,
+    Text,
+    Num,
+    Note,
+}
+
+/// A reference field's kind and bookmark: `PAGEREF name`, `REF name`,
+/// `REF name \r` (list number), or `NOTEREF name`.
+fn ref_field(instr: &str) -> Option<(RefKind, &str)> {
     let mut w = instr.split_whitespace();
-    let page = match w.next()?.to_ascii_uppercase().as_str() {
-        "PAGEREF" => true,
-        "REF" => false,
+    let head = w.next()?.to_ascii_uppercase();
+    let name = w.next()?.trim_matches('"');
+    if name.is_empty() || name.starts_with('\\') {
+        return None;
+    }
+    let kind = match head.as_str() {
+        "PAGEREF" => RefKind::Page,
+        "NOTEREF" => RefKind::Note,
+        "REF" => {
+            if w.any(|tok| matches!(tok.to_ascii_lowercase().as_str(), r"\r" | r"\n" | r"\w")) {
+                RefKind::Num
+            } else {
+                RefKind::Text
+            }
+        }
         _ => return None,
     };
-    let name = w.next()?.trim_matches('"');
-    (!name.is_empty() && !name.starts_with('\\')).then_some((page, name))
+    Some((kind, name))
 }
 
 /// Decimal, incrementing caption fields. Other counters keep their cached result.
@@ -2801,10 +2888,18 @@ pub fn read(data: &[u8]) -> Result<(TextDoc, Loaded), DocxError> {
     };
     let mut doc = TextDoc::new();
     doc.blocks.remove(0);
-    let mut r = Reader { archive: &archive, doc, rep: Report::default(), styles: HashMap::new(), numbering: Numbering::read(numbering.as_ref()), rels: rels_main.clone(), images: HashMap::new(), next_table: 1, table_styles: HashMap::new(), pictures: 0, even_odd: false, boxes: Vec::new(), box_depth: 0, theme: None, shape_text: Vec::new(), in_shape: false, foot_xml: HashMap::new(), end_xml: HashMap::new(), foot_rels: HashMap::new(), end_rels: HashMap::new(), pending: Vec::new(), in_note: false, margin_parts: Vec::new(), comment_xml: HashMap::new(), comment_parent: HashMap::new(), comment_done: HashMap::new(), comment_ids: HashMap::new(), active: Vec::new(), revs: HashMap::new(), ins: None, break_rev: None, dels: Vec::new(), del_marks: Vec::new(), ref_names: Vec::new(), ref_index: HashMap::new(), ref_shown: HashMap::new(), open_marks: Vec::new(), marks: HashMap::new(), sec_from: 0, secs: Vec::new(), drop: None, frame: None };
+    let mut r = Reader { archive: &archive, doc, rep: Report::default(), styles: HashMap::new(), numbering: Numbering::read(numbering.as_ref()), rels: rels_main.clone(), images: HashMap::new(), next_table: 1, table_styles: HashMap::new(), pictures: 0, even_odd: false, boxes: Vec::new(), box_depth: 0, theme: None, shape_text: Vec::new(), in_shape: false, foot_xml: HashMap::new(), end_xml: HashMap::new(), foot_rels: HashMap::new(), end_rels: HashMap::new(), pending: Vec::new(), in_note: false, margin_parts: Vec::new(), comment_xml: HashMap::new(), comment_parent: HashMap::new(), comment_done: HashMap::new(), comment_ids: HashMap::new(), active: Vec::new(), revs: HashMap::new(), ins: None, break_rev: None, dels: Vec::new(), del_marks: Vec::new(), ref_names: Vec::new(), ref_index: HashMap::new(), ref_shown: HashMap::new(), open_marks: Vec::new(), marks: HashMap::new(), note_marks: HashMap::new(), sec_from: 0, secs: Vec::new(), drop: None, frame: None };
     for (kind, key) in [("footnotes", "w:footnote"), ("endnotes", "w:endnote")] {
         let Some(p) = find(kind) else { continue };
         let Some(x) = part(&archive, &p)? else { continue };
+        if let Some(sep) = x.children(key).find(|n| n.attr("w:type") == Some("separator")) {
+            let s = read_note_separator(sep);
+            if kind == "footnotes" {
+                r.doc.settings.notes.footnote.separator = s;
+            } else {
+                r.doc.settings.notes.endnote.separator = s;
+            }
+        }
         let mut m = HashMap::new();
         // Separators and continuation notices aren't notes.
         for n in x.children(key).filter(|n| n.attr("w:type").is_none_or(|t| t == "normal")).take(MAX_NOTES) {
@@ -2852,6 +2947,14 @@ pub fn read(data: &[u8]) -> Result<(TextDoc, Loaded), DocxError> {
         r.even_odd = st.as_ref().is_some_and(|s| s.child("w:evenAndOddHeaders").is_some_and(on));
         r.doc.tracking = st.as_ref().is_some_and(|s| s.child("w:trackRevisions").is_some_and(on));
         r.doc.settings.hyphenate = st.as_ref().is_some_and(|s| s.child("w:autoHyphenation").is_some_and(on));
+        if let Some(s) = st.as_ref() {
+            if let Some(fp) = s.child("w:footnotePr") {
+                r.doc.settings.notes.footnote = read_note_pr(fp, r.doc.settings.notes.footnote);
+            }
+            if let Some(ep) = s.child("w:endnotePr") {
+                r.doc.settings.notes.endnote = read_note_pr(ep, r.doc.settings.notes.endnote);
+            }
+        }
     }
     r.doc.styles.lists = r.numbering.defs.iter().map(|(k, v)| (*k, v.clone())).collect();
     r.doc.settings.page_color = doc_xml.child("w:background").and_then(|b| color(b.attr("w:color"))).filter(|&c| c != 0xFFFFFF);
@@ -2886,7 +2989,8 @@ pub fn read(data: &[u8]) -> Result<(TextDoc, Loaded), DocxError> {
     r.read_margins();
     r.read_shape_text();
     r.read_replies(&comment_order);
-    let lost = fields::bind(&mut r.doc, &r.ref_names, &r.marks, &r.ref_shown);
+    r.doc.notes.renumber();
+    let lost = fields::bind_with_notes(&mut r.doc, &r.ref_names, &r.marks, &r.note_marks, &r.ref_shown);
     fields::relink_toc(&mut r.doc);
     fields::infer_toc_options(&mut r.doc);
     if lost > 0 {

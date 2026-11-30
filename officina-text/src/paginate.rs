@@ -1573,7 +1573,7 @@ mod tests {
     }
 
     fn sec(columns: u8, start: SectionStart) -> Option<Section> {
-        Some(Section { start, columns, gap: 200, rule: true, page: None })
+        Some(Section { start, columns, gap: 200, rule: true, page: None, notes: None })
     }
 
     fn set_section(d: &mut TextDoc, b: usize, s: Option<Section>) {

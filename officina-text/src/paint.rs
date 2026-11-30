@@ -443,10 +443,26 @@ pub fn paint_page(doc: &TextDoc, pages: &[Page], i: usize, col_w: i64, cache: &m
         out.push(Item::Rect { x: mx + x - RULE / 2, y: my + top, w: RULE, h: (bottom - top).max(RULE), color: RULE_COLOR });
     }
 
-    // Footnotes at the foot, endnotes after the text: a short rule above
+    // Footnotes at the foot, endnotes after the text: a configurable rule above
     // each, then each note's label in its hang and its text.
-    for y in [page.foot_rule, page.end_rule].into_iter().flatten() {
-        out.push(Item::Rect { x: mx, y: my + y + NOTE_RULE_SPACE / 2 - RULE / 2, w: (col_w / 3).max(crate::LU), h: RULE, color: 0x000000 });
+    let note_opts = doc.note_options_at(page.start.block);
+    for (y_opt, sep) in [(page.foot_rule, note_opts.footnote.separator), (page.end_rule, note_opts.endnote.separator)] {
+        let Some(y) = y_opt else { continue };
+        let cy = my + y + NOTE_RULE_SPACE / 2 - RULE / 2;
+        match sep {
+            crate::model::NoteSeparator::Standard => {
+                out.push(Item::Rect { x: mx, y: cy, w: (col_w / 3).max(crate::LU), h: RULE, color: 0x000000 });
+            }
+            crate::model::NoteSeparator::FullWidth => {
+                out.push(Item::Rect { x: mx, y: cy, w: col_w.max(crate::LU), h: RULE, color: 0x000000 });
+            }
+            crate::model::NoteSeparator::Double => {
+                let w = (col_w / 3).max(crate::LU);
+                out.push(Item::Rect { x: mx, y: cy - RULE, w, h: RULE, color: 0x000000 });
+                out.push(Item::Rect { x: mx, y: cy + RULE * 2, w, h: RULE, color: 0x000000 });
+            }
+            crate::model::NoteSeparator::None => {}
+        }
     }
     for s in &page.notes {
         let Some(note) = doc.notes.get(s.note) else { continue };
@@ -1297,6 +1313,26 @@ mod tests {
         let small = items.iter().filter_map(|i| if let Item::Glyphs(r) = i { Some(r) } else { None }).find(|r| r.text == "1").unwrap();
         assert!(small.size < crate::pt(11));
         assert!(p.pages()[0].foot_rule.is_some() && p.pages()[0].end_rule.is_some());
+
+        // Separator choices change the painted footnote/endnote rules.
+        let rule_rects = |doc: &TextDoc, pages: &[crate::paginate::Page], w: i64| -> Vec<i64> {
+            let mut c = LayoutCache::default();
+            paint_page(doc, pages, 0, w, &mut c, &FixedFonts, &Numbering::build(doc), "1")
+                .into_iter()
+                .filter_map(|i| match i {
+                    Item::Rect { w: rw, h: rh, color: 0, .. } if rh == RULE => Some(rw),
+                    _ => None,
+                })
+                .collect()
+        };
+        let std_w = (p.width() / 3).max(crate::LU);
+        assert_eq!(rule_rects(&d, p.pages(), p.width()), vec![std_w, std_w]);
+        d.settings.notes.footnote.separator = crate::model::NoteSeparator::Double;
+        d.settings.notes.endnote.separator = crate::model::NoteSeparator::FullWidth;
+        assert_eq!(rule_rects(&d, p.pages(), p.width()), vec![std_w, std_w, p.width()]);
+        d.settings.notes.footnote.separator = crate::model::NoteSeparator::None;
+        d.settings.notes.endnote.separator = crate::model::NoteSeparator::None;
+        assert!(rule_rects(&d, p.pages(), p.width()).is_empty());
     }
 }
 

@@ -275,3 +275,234 @@ fn bookmarks_and_hyperlinks_round_trip_through_native_docx_and_odt() {
         assert_eq!(back.bookmark_pos(target_name), Some((b1, 6)), "{label} internal link resolution");
     }
 }
+
+#[test]
+fn broader_cross_references_round_trip_through_native_docx_and_odt() {
+    use officina_text::model::{Bookmark, CaptionKind, CharAttrs, ListKind, ListRef, Note, NoteKind};
+    use officina_text::native;
+
+    let mut d = TextDoc::new();
+    d.blocks.remove(0);
+
+    // 0: bookmarked paragraph
+    let b_bm = d.push_para("Scope and Goals", 0, vec![]);
+    let bm_id = d.para(b_bm).unwrap().id;
+    d.bookmarks.insert("scope_bm".into(), Bookmark { block: bm_id, offset: 0 });
+
+    // 1: caption paragraph ("Figure \u{FFFC}: System Diagram")
+    let mut seq_a = CharAttrs::default();
+    seq_a.sequence = Some(CaptionKind::Figure);
+    let seq_id = d.attrs.intern(seq_a);
+    let b_cap = d.push_para(&format!("Figure {OBJECT_CHAR}: System Diagram"), 0, vec![(0, 0), (7, seq_id), (10, 0)]);
+    let cap_id = d.para(b_cap).unwrap().id;
+
+    // 2..=3: numbered list items
+    let b_n1 = d.push_para("First Step", 0, vec![]);
+    let b_n2 = d.push_para("Second Step", 0, vec![]);
+    let lr = Some(ListRef { id: 1, kind: ListKind::Numbered, level: 0 });
+    d.blocks.update(b_n1, |b| b.as_para_mut().unwrap().props.list = Some(lr));
+    d.blocks.update(b_n2, |b| b.as_para_mut().unwrap().props.list = Some(lr));
+    let n2_id = d.para(b_n2).unwrap().id;
+
+    // 4: paragraph anchoring a footnote and an endnote
+    let fn_pid = d.new_id();
+    let en_pid = d.new_id();
+    let fn_id = d.notes.add(Note { kind: NoteKind::Foot, paras: vec![Para::new(fn_pid, "Footnote explanation.", 0)] }).unwrap();
+    let en_id = d.notes.add(Note { kind: NoteKind::End, paras: vec![Para::new(en_pid, "Endnote citation.", 0)] }).unwrap();
+    let mut fa_fn = CharAttrs::default();
+    fa_fn.note = Some(fn_id);
+    let a_fn = d.attrs.intern(fa_fn);
+    let mut fa_en = CharAttrs::default();
+    fa_en.note = Some(en_id);
+    let a_en = d.attrs.intern(fa_en);
+    let b_notes = d.push_para(&format!("Claim{OBJECT_CHAR} and source{OBJECT_CHAR}."), 0, vec![(0, 0), (5, a_fn), (8, 0), (19, a_en), (22, 0)]);
+    let notes_blk = d.para(b_notes).unwrap().id;
+
+    // 5: summary paragraph holding all cross-reference field kinds
+    let ref_fields = [
+        Field::TextRef(bm_id),
+        Field::PageRef(bm_id),
+        Field::TextRef(cap_id),
+        Field::PageRef(cap_id),
+        Field::NumRef(n2_id),
+        Field::TextRef(n2_id),
+        Field::PageRef(n2_id),
+        Field::NoteRef(fn_id),
+        Field::PageRef(notes_blk),
+        Field::NoteRef(en_id),
+    ];
+    let mut text = String::new();
+    let mut runs = Vec::new();
+    for (i, &f) in ref_fields.iter().enumerate() {
+        if i > 0 {
+            let at = text.len() as u32;
+            runs.push((at, 0));
+            text.push_str(" | ");
+        }
+        let mut a = CharAttrs::default();
+        a.field = Some(f);
+        let aid = d.attrs.intern(a);
+        let at = text.len() as u32;
+        runs.push((at, aid));
+        text.push(OBJECT_CHAR);
+    }
+    let b_refs = d.push_para(&text, 0, runs);
+    d.field_values.insert(Field::PageRef(bm_id), "1".into());
+    d.field_values.insert(Field::PageRef(cap_id), "1".into());
+    d.field_values.insert(Field::PageRef(n2_id), "1".into());
+    d.field_values.insert(Field::PageRef(notes_blk), "1".into());
+
+    let nat = native::load(&native::save_to_vec(&d, &[])).unwrap().doc;
+    let dx = docx::read(&docx::write(&d, Vec::new()).unwrap()).unwrap().0;
+    let od = odt::read(&odt::write(&d, Vec::new()).unwrap()).unwrap().0;
+
+    for (label, back) in [("native", nat), ("docx", dx), ("odt", od)] {
+        let p = back.para(b_refs).expect("refs para");
+        let got: Vec<(u8, Option<usize>, String)> = back
+            .fields_in(p)
+            .into_iter()
+            .map(|(_, f)| {
+                let (tag, blk) = match f {
+                    Field::PageRef(id) => (0, back.index_of(id)),
+                    Field::TextRef(id) => (1, back.index_of(id)),
+                    Field::NumRef(id) => (2, back.index_of(id)),
+                    Field::NoteRef(nid) => (3, back.anchor_of(nid).map(|(b, _)| b)),
+                };
+                (tag, blk, back.field_text(f))
+            })
+            .collect();
+        let pg = if label == "native" { "?" } else { "1" };
+        assert_eq!(
+            got,
+            vec![
+                (1, Some(b_bm), "Scope and Goals".into()),
+                (0, Some(b_bm), pg.into()),
+                (1, Some(b_cap), "Figure 1: System Diagram".into()),
+                (0, Some(b_cap), pg.into()),
+                (2, Some(b_n2), "2.".into()),
+                (1, Some(b_n2), "Second Step".into()),
+                (0, Some(b_n2), pg.into()),
+                (3, Some(b_notes), "1".into()),
+                (0, Some(b_notes), pg.into()),
+                (3, Some(b_notes), "i".into()),
+            ],
+            "{label} broader cross-references"
+        );
+        // Synthetic _Ref / _Note bookmarks must not leak into user bookmarks.
+        let bms: Vec<String> = back.live_bookmarks().into_iter().map(|(n, _, _)| n.to_string()).collect();
+        assert_eq!(bms, vec!["scope_bm".to_string()], "{label} user bookmarks");
+    }
+}
+
+#[test]
+fn footnote_and_endnote_settings_round_trip_through_native_docx_and_odt() {
+    use officina_text::model::{
+        CharAttrs, Note, NoteKind, NoteNumFormat, NoteOptions, NoteRestart, NoteSeparator, NoteSettings, Section, SectionStart,
+    };
+    use officina_text::native;
+
+    let mut d = TextDoc::new();
+    d.blocks.remove(0);
+
+    let doc_opts = NoteOptions {
+        footnote: NoteSettings {
+            format: NoteNumFormat::LowerRoman,
+            start: 3,
+            restart: NoteRestart::Section,
+            separator: NoteSeparator::Double,
+        },
+        endnote: NoteSettings {
+            format: NoteNumFormat::UpperLetter,
+            start: 2,
+            restart: NoteRestart::Continuous,
+            separator: NoteSeparator::FullWidth,
+        },
+    };
+    let sec1_opts = NoteOptions {
+        footnote: NoteSettings {
+            format: NoteNumFormat::Symbol,
+            start: 1,
+            restart: NoteRestart::Page,
+            separator: NoteSeparator::None,
+        },
+        endnote: NoteSettings {
+            format: NoteNumFormat::UpperRoman,
+            start: 5,
+            restart: NoteRestart::Section,
+            separator: NoteSeparator::Standard,
+        },
+    };
+    d.settings.notes = doc_opts;
+
+    let add_note_para = |d: &mut TextDoc, text: &str, kind: NoteKind, body: &str| -> (usize, u32) {
+        let pid = d.new_id();
+        let nid = d.notes.add(Note { kind, paras: vec![Para::new(pid, body, 0)] }).unwrap();
+        let mut a = CharAttrs::default();
+        a.note = Some(nid);
+        let aid = d.attrs.intern(a);
+        let full = format!("{text}{OBJECT_CHAR}");
+        let b = d.push_para(&full, 0, vec![(0, 0), (text.len() as u32, aid)]);
+        (b, nid)
+    };
+
+    // Section 0 (doc settings): footnotes iii, iv; endnote B
+    let (_, fn0a) = add_note_para(&mut d, "S0 FnA", NoteKind::Foot, "First foot");
+    let (_, fn0b) = add_note_para(&mut d, "S0 FnB", NoteKind::Foot, "Second foot");
+    let (_, en0) = add_note_para(&mut d, "S0 EnA", NoteKind::End, "First end");
+
+    // Section 1 (override): footnotes *, †; endnote V
+    let (s1_b, fn1a) = add_note_para(&mut d, "S1 FnA", NoteKind::Foot, "Third foot");
+    d.blocks.update(s1_b, |b| {
+        b.as_para_mut().unwrap().props.section = Some(Section { start: SectionStart::NextPage, notes: Some(sec1_opts), ..Section::default() });
+    });
+    let (_, fn1b) = add_note_para(&mut d, "S1 FnB", NoteKind::Foot, "Fourth foot");
+    let (_, en1) = add_note_para(&mut d, "S1 EnA", NoteKind::End, "Second end");
+
+    // Section 2 (back to doc settings, Section restart -> iii)
+    let (s2_b, fn2) = add_note_para(&mut d, "S2 FnA", NoteKind::Foot, "Fifth foot");
+    d.blocks.update(s2_b, |b| {
+        b.as_para_mut().unwrap().props.section = Some(Section { start: SectionStart::NextPage, notes: None, ..Section::default() });
+    });
+
+    // Cross-reference to fn1b (whose ordinal restarted inside Section 1)
+    let mut ref_a = CharAttrs::default();
+    ref_a.field = Some(Field::NoteRef(fn1b));
+    let ref_aid = d.attrs.intern(ref_a);
+    let b_ref = d.push_para(&format!("See note {OBJECT_CHAR}"), 0, vec![(0, 0), (9, ref_aid)]);
+
+    let orig_labels = [fn0a, fn0b, en0, fn1a, fn1b, en1, fn2].map(|id| d.note_label(id));
+    assert_eq!(orig_labels, ["iii", "iv", "B", "*", "†", "V", "iii"]);
+
+    let nat = native::load(&native::save_to_vec(&d, &[])).unwrap().doc;
+    let dx = docx::read(&docx::write(&d, Vec::new()).unwrap()).unwrap().0;
+    let od = odt::read(&odt::write(&d, Vec::new()).unwrap()).unwrap().0;
+
+    for (label, back) in [("native", nat), ("docx", dx), ("odt", od)] {
+        assert_eq!(back.settings.notes, doc_opts, "{label} doc note settings");
+        let s1 = back.para(s1_b).unwrap().props.section.expect("section 1 present").notes.expect("section 1 notes");
+        assert_eq!(
+            (s1.footnote.format, s1.footnote.start, s1.footnote.restart, s1.endnote.format, s1.endnote.start, s1.endnote.restart),
+            (sec1_opts.footnote.format, sec1_opts.footnote.start, sec1_opts.footnote.restart, sec1_opts.endnote.format, sec1_opts.endnote.start, sec1_opts.endnote.restart),
+            "{label} section 1 note settings"
+        );
+        if label != "docx" {
+            assert_eq!(s1, sec1_opts, "{label} section 1 separators");
+        }
+        // Check all 7 note labels in document order.
+        let mut got_labels = Vec::new();
+        for b in back.blocks.iter() {
+            if let Some(p) = b.as_para() {
+                for (_, _, a) in p.spans() {
+                    if let Some(nid) = back.attrs.get(a).note {
+                        got_labels.push(back.note_label(nid));
+                    }
+                }
+            }
+        }
+        assert_eq!(got_labels, orig_labels, "{label} note labels");
+        let ref_p = back.para(b_ref).unwrap();
+        let fields = back.fields_in(ref_p);
+        assert_eq!(fields.len(), 1, "{label} note ref count");
+        assert_eq!(back.field_text(fields[0].1), "†", "{label} note ref text");
+    }
+}

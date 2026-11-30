@@ -131,17 +131,35 @@ impl CaptionKind {
 }
 
 /// A value shown in the text and worked out after pagination: a reference
-/// to a paragraph (by its id), showing its page number or its text.
+/// to a paragraph (by its id) showing its page number, text or list item
+/// number, or a reference to a footnote/endnote showing its live label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Field {
     PageRef(BlockId),
     TextRef(BlockId),
+    NumRef(BlockId),
+    NoteRef(NoteId),
 }
 
 impl Field {
     pub fn target(self) -> BlockId {
         match self {
-            Field::PageRef(b) | Field::TextRef(b) => b,
+            Field::PageRef(b) | Field::TextRef(b) | Field::NumRef(b) => b,
+            Field::NoteRef(_) => 0,
+        }
+    }
+
+    pub fn block_target(self) -> Option<BlockId> {
+        match self {
+            Field::PageRef(b) | Field::TextRef(b) | Field::NumRef(b) => Some(b),
+            Field::NoteRef(_) => None,
+        }
+    }
+
+    pub fn note_target(self) -> Option<NoteId> {
+        match self {
+            Field::NoteRef(n) => Some(n),
+            _ => None,
         }
     }
 }
@@ -389,6 +407,8 @@ pub struct Notes {
     list: Vec<Option<Arc<Note>>>,
     /// (kind, number) by note id, in anchor order; rebuilt when anchors change.
     numbers: std::cell::RefCell<Option<Arc<HashMap<NoteId, (NoteKind, u32)>>>>,
+    /// Per-note active format by note id (rebuilt alongside `numbers`).
+    formats: std::cell::RefCell<Option<Arc<HashMap<NoteId, NoteNumFormat>>>>,
 }
 
 impl Notes {
@@ -426,14 +446,178 @@ impl Notes {
     /// Anchors moved, came or went: numbers are recounted when next asked.
     pub fn renumber(&self) {
         *self.numbers.borrow_mut() = None;
+        *self.formats.borrow_mut() = None;
     }
 }
 
-/// A note number as shown: 1, 2, 3 for footnotes; i, ii, iii for endnotes.
+/// Numbering format for footnotes and endnotes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum NoteNumFormat {
+    #[default]
+    Decimal,
+    LowerRoman,
+    UpperRoman,
+    LowerLetter,
+    UpperLetter,
+    Symbol,
+}
+
+impl NoteNumFormat {
+    pub const ALL: [NoteNumFormat; 6] = [
+        NoteNumFormat::Decimal,
+        NoteNumFormat::LowerRoman,
+        NoteNumFormat::UpperRoman,
+        NoteNumFormat::LowerLetter,
+        NoteNumFormat::UpperLetter,
+        NoteNumFormat::Symbol,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            NoteNumFormat::Decimal => "1, 2, 3",
+            NoteNumFormat::LowerRoman => "i, ii, iii",
+            NoteNumFormat::UpperRoman => "I, II, III",
+            NoteNumFormat::LowerLetter => "a, b, c",
+            NoteNumFormat::UpperLetter => "A, B, C",
+            NoteNumFormat::Symbol => "*, †, ‡",
+        }
+    }
+}
+
+/// When footnote or endnote numbering restarts at `start`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum NoteRestart {
+    #[default]
+    Continuous,
+    Section,
+    Page,
+}
+
+impl NoteRestart {
+    pub const ALL: [NoteRestart; 3] = [NoteRestart::Continuous, NoteRestart::Section, NoteRestart::Page];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            NoteRestart::Continuous => "Continuous",
+            NoteRestart::Section => "Each Section",
+            NoteRestart::Page => "Each Page",
+        }
+    }
+}
+
+/// Separator rule drawn above footnotes or endnotes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum NoteSeparator {
+    /// Short single hairline (1/3 of column width).
+    #[default]
+    Standard,
+    /// Single hairline across the full column width.
+    FullWidth,
+    /// Short double hairline.
+    Double,
+    /// No separator line.
+    None,
+}
+
+impl NoteSeparator {
+    pub const ALL: [NoteSeparator; 4] = [
+        NoteSeparator::Standard,
+        NoteSeparator::FullWidth,
+        NoteSeparator::Double,
+        NoteSeparator::None,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            NoteSeparator::Standard => "Standard",
+            NoteSeparator::FullWidth => "Full Width",
+            NoteSeparator::Double => "Double",
+            NoteSeparator::None => "None",
+        }
+    }
+}
+
+/// Numbering and separator settings for footnotes or endnotes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NoteSettings {
+    pub format: NoteNumFormat,
+    /// Starting number (1..=[`MAX_LIST_START`]).
+    pub start: u32,
+    pub restart: NoteRestart,
+    pub separator: NoteSeparator,
+}
+
+impl NoteSettings {
+    pub const fn default_foot() -> Self {
+        NoteSettings { format: NoteNumFormat::Decimal, start: 1, restart: NoteRestart::Continuous, separator: NoteSeparator::Standard }
+    }
+
+    pub const fn default_end() -> Self {
+        NoteSettings { format: NoteNumFormat::LowerRoman, start: 1, restart: NoteRestart::Continuous, separator: NoteSeparator::Standard }
+    }
+
+    pub fn bounded(mut self) -> Self {
+        self.start = self.start.clamp(1, MAX_LIST_START);
+        self
+    }
+}
+
+/// Combined footnote and endnote settings (per document or per section).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NoteOptions {
+    pub footnote: NoteSettings,
+    pub endnote: NoteSettings,
+}
+
+impl Default for NoteOptions {
+    fn default() -> Self {
+        NoteOptions { footnote: NoteSettings::default_foot(), endnote: NoteSettings::default_end() }
+    }
+}
+
+impl NoteOptions {
+    pub fn get(self, kind: NoteKind) -> NoteSettings {
+        match kind {
+            NoteKind::Foot => self.footnote,
+            NoteKind::End => self.endnote,
+        }
+    }
+
+    pub fn get_mut(&mut self, kind: NoteKind) -> &mut NoteSettings {
+        match kind {
+            NoteKind::Foot => &mut self.footnote,
+            NoteKind::End => &mut self.endnote,
+        }
+    }
+
+    pub fn bounded(self) -> Self {
+        NoteOptions { footnote: self.footnote.bounded(), endnote: self.endnote.bounded() }
+    }
+}
+
+/// Formats note ordinal `n` in `format`.
+pub fn format_note_number(format: NoteNumFormat, n: u32) -> String {
+    let n = n.max(1);
+    match format {
+        NoteNumFormat::Decimal => n.to_string(),
+        NoteNumFormat::LowerRoman => crate::lists::roman(n).to_lowercase(),
+        NoteNumFormat::UpperRoman => crate::lists::roman(n).to_uppercase(),
+        NoteNumFormat::LowerLetter => crate::lists::alpha(n),
+        NoteNumFormat::UpperLetter => crate::lists::alpha(n).to_uppercase(),
+        NoteNumFormat::Symbol => {
+            const SYMS: [&str; 6] = ["*", "†", "‡", "§", "‖", "¶"];
+            let idx = ((n - 1) % 6) as usize;
+            let rep = (((n - 1) / 6) + 1).min(8) as usize;
+            SYMS[idx].repeat(rep)
+        }
+    }
+}
+
+/// A note number as shown with default format: 1, 2, 3 for footnotes; i, ii, iii for endnotes.
 pub fn note_label(kind: NoteKind, n: u32) -> String {
     match kind {
-        NoteKind::Foot => n.to_string(),
-        NoteKind::End => crate::lists::roman(n).to_lowercase(),
+        NoteKind::Foot => format_note_number(NoteNumFormat::Decimal, n),
+        NoteKind::End => format_note_number(NoteNumFormat::LowerRoman, n),
     }
 }
 
@@ -1139,11 +1323,13 @@ pub struct Section {
     /// The section's own page size and margins; `None`: the document's.
     /// A section with a page of its own starts on a new page.
     pub page: Option<PageSetup>,
+    /// The section's own footnote/endnote settings; `None`: the document's.
+    pub notes: Option<NoteOptions>,
 }
 
 impl Default for Section {
     fn default() -> Self {
-        Section { start: SectionStart::NextPage, columns: 1, gap: 720, rule: false, page: None }
+        Section { start: SectionStart::NextPage, columns: 1, gap: 720, rule: false, page: None, notes: None }
     }
 }
 
@@ -1634,6 +1820,7 @@ pub fn is_user_bookmark(name: &str) -> bool {
     bookmark_name_ok(name)
         && name != "_GoBack"
         && !name.starts_with("_Ref")
+        && !name.starts_with("_Note")
         && !name.starts_with("_Toc")
         && !name.starts_with("_Hlk")
         && !name.starts_with("__RefHeading__")
@@ -1644,7 +1831,7 @@ pub fn is_user_bookmark(name: &str) -> bool {
 
 /// The document's settings: line numbers, hyphenation, the look of
 /// every page (its colour, a border round it, a watermark behind the text),
-/// and table-of-contents defaults.
+/// table-of-contents defaults, and footnote/endnote settings.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct Settings {
     pub line_numbers: Option<LineNumbering>,
@@ -1656,6 +1843,8 @@ pub struct Settings {
     pub watermark: Option<Watermark>,
     /// Table-of-contents depth, style, leader and page-number setting.
     pub toc: TocOptions,
+    /// Document-wide footnote and endnote numbering and separator settings.
+    pub notes: NoteOptions,
 }
 
 /// Rules round the page: each side's, `space` points from the text (or,
@@ -2233,6 +2422,8 @@ pub struct TextDoc {
     pub field_values: HashMap<Field, Arc<str>>,
     /// Ordinals at the previous pagination, to invalidate distant caption lines after edits.
     pub(crate) sequence_values: HashMap<(BlockId, u32), u64>,
+    /// Per-page restarted note numbers resolved from pagination (derived; not saved).
+    pub(crate) page_note_numbers: HashMap<NoteId, u32>,
     next_id: BlockId,
     /// What ops changed since [`TextDoc::take_changes`] last ran.
     changes: Option<Edit>,
@@ -2271,7 +2462,7 @@ impl Default for TextDoc {
 impl TextDoc {
     /// One empty Normal paragraph.
     pub fn new() -> TextDoc {
-        let mut d = TextDoc { blocks: BlockTree::default(), attrs: AttrTable::default(), styles: StyleSheet::default(), page: PageSetup::default(), header: None, footer: None, first_page: None, even_pages: None, images: Images::default(), shapes: Store::new(MAX_SHAPES), notes: Notes::default(), comments: Comments::default(), revisions: Store::new(MAX_REVISIONS), deletions: Store::new(MAX_DELETIONS), conflicts: Store::new(MAX_CONFLICTS), tracking: false, settings: Settings::default(), tables: Default::default(), bookmarks: Default::default(), field_values: HashMap::new(), sequence_values: HashMap::new(), next_id: 1, changes: None };
+        let mut d = TextDoc { blocks: BlockTree::default(), attrs: AttrTable::default(), styles: StyleSheet::default(), page: PageSetup::default(), header: None, footer: None, first_page: None, even_pages: None, images: Images::default(), shapes: Store::new(MAX_SHAPES), notes: Notes::default(), comments: Comments::default(), revisions: Store::new(MAX_REVISIONS), deletions: Store::new(MAX_DELETIONS), conflicts: Store::new(MAX_CONFLICTS), tracking: false, settings: Settings::default(), tables: Default::default(), bookmarks: Default::default(), field_values: HashMap::new(), sequence_values: HashMap::new(), page_note_numbers: HashMap::new(), next_id: 1, changes: None };
         let id = d.new_id();
         d.blocks.insert(0, Block::Para(Para::new(id, "", 0)));
         d
@@ -2650,17 +2841,54 @@ impl TextDoc {
         i
     }
 
-    /// (kind, number) of each anchored note, footnotes and endnotes each
-    /// counted from 1 in the order of their anchors.
+    /// Effective footnote and endnote settings at block `block` (section override or document default).
+    pub fn note_options_at(&self, block: usize) -> NoteOptions {
+        let mut opts = self.settings.notes.bounded();
+        for i in (0..=block.min(self.blocks.len().saturating_sub(1))).rev() {
+            if let Some(sec) = self.para(i).filter(|p| p.props.cell.is_none()).and_then(|p| p.props.section) {
+                if let Some(o) = sec.notes {
+                    opts = o.bounded();
+                }
+                break;
+            }
+        }
+        opts
+    }
+
+    /// (kind, number) of each anchored note, obeying document and per-section
+    /// `start` and `Section` restart settings in anchor order.
     pub fn note_numbers(&self) -> Arc<HashMap<NoteId, (NoteKind, u32)>> {
         if let Some(m) = self.notes.numbers.borrow().as_ref() {
             return m.clone();
         }
         let mut m = HashMap::new();
-        let (mut foot, mut end) = (0u32, 0u32);
+        let mut fmts = HashMap::new();
+        let mut cur = self.settings.notes.bounded();
+        let mut foot = cur.footnote.start.saturating_sub(1);
+        let mut end = cur.endnote.start.saturating_sub(1);
         if !self.notes.is_empty() {
-            for b in self.blocks.iter() {
+            for (bi, b) in self.blocks.iter().enumerate() {
                 let Some(p) = b.as_para() else { continue };
+                if p.props.cell.is_none() {
+                    if let Some(sec) = p.props.section {
+                        let next = sec.notes.unwrap_or(self.settings.notes).bounded();
+                        if bi == 0 {
+                            cur = next;
+                            foot = cur.footnote.start.saturating_sub(1);
+                            end = cur.endnote.start.saturating_sub(1);
+                        } else {
+                            let foot_restart = next.footnote.restart == NoteRestart::Section || next.footnote.start != cur.footnote.start;
+                            let end_restart = next.endnote.restart == NoteRestart::Section || next.endnote.start != cur.endnote.start;
+                            cur = next;
+                            if foot_restart {
+                                foot = cur.footnote.start.saturating_sub(1);
+                            }
+                            if end_restart {
+                                end = cur.endnote.start.saturating_sub(1);
+                            }
+                        }
+                    }
+                }
                 if !p.text.contains(OBJECT_CHAR) {
                     continue;
                 }
@@ -2673,29 +2901,39 @@ impl TextDoc {
                             continue;
                         }
                         let Some(n) = self.notes.get(id) else { continue };
-                        let k = match n.kind {
+                        let (k, fmt) = match n.kind {
                             NoteKind::Foot => {
-                                foot += 1;
-                                foot
+                                foot = foot.saturating_add(1);
+                                (foot, cur.footnote.format)
                             }
                             NoteKind::End => {
-                                end += 1;
-                                end
+                                end = end.saturating_add(1);
+                                (end, cur.endnote.format)
                             }
                         };
                         m.insert(id, (n.kind, k));
+                        fmts.insert(id, fmt);
                     }
                 }
             }
         }
         let m = Arc::new(m);
         *self.notes.numbers.borrow_mut() = Some(m.clone());
+        *self.notes.formats.borrow_mut() = Some(Arc::new(fmts));
         m
     }
 
-    /// The label note `id`'s anchor shows ("" for a note with no anchor).
+    /// The label note `id`'s anchor shows ("" for a note with no anchor),
+    /// applying document/section format, start, and section/page restart.
     pub fn note_label(&self, id: NoteId) -> String {
-        self.note_numbers().get(&id).map(|&(k, n)| note_label(k, n)).unwrap_or_default()
+        let nums = self.note_numbers();
+        let Some(&(kind, base_n)) = nums.get(&id) else { return String::new() };
+        let n = self.page_note_numbers.get(&id).copied().unwrap_or(base_n);
+        let fmt = self.notes.formats.borrow().as_ref().and_then(|m| m.get(&id).copied()).unwrap_or(match kind {
+            NoteKind::Foot => NoteNumFormat::Decimal,
+            NoteKind::End => NoteNumFormat::LowerRoman,
+        });
+        format_note_number(fmt, n)
     }
 
     /// Where note `id` is anchored: (block, byte).

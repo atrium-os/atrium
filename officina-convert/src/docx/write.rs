@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io;
 
-use officina_text::model::{CellPad, RegionLook, TableBorders, TableStyle, VAlign, HAlign as TableAlign, LOOK_HEADER, LOOK_TOTAL, LOOK_FIRST_COLUMN, LOOK_LAST_COLUMN, LOOK_BANDED_ROWS, LOOK_BANDED_COLUMNS, Border, BorderStyle, ListDef, ListLevel, NumFormat, LineRestart, Caps, EFFECT_OUTLINE, EFFECT_SHADOW, EFFECT_EMBOSS, EFFECT_ENGRAVE, ArrowEnd, Dash, Geom, PathCmd, ShapeData, TextAnchor, Float, HAlign, Rel, Wrap, Section, SectionStart, Field, Leader, TabAlign, RevId, Align, AttrId, CharAttrs, CommentId, HeaderFooter, LineSpacing, ListKind, NoteId, NoteKind, Para, ParaProps, StyleKind, TextDoc, VertAlign, HEADER_FROM_EDGE, OBJECT_CHAR};
+use officina_text::model::{NoteNumFormat, NoteOptions, NoteRestart, NoteSeparator, NoteSettings, CellPad, RegionLook, TableBorders, TableStyle, VAlign, HAlign as TableAlign, LOOK_HEADER, LOOK_TOTAL, LOOK_FIRST_COLUMN, LOOK_LAST_COLUMN, LOOK_BANDED_ROWS, LOOK_BANDED_COLUMNS, Border, BorderStyle, ListDef, ListLevel, NumFormat, LineRestart, Caps, EFFECT_OUTLINE, EFFECT_SHADOW, EFFECT_EMBOSS, EFFECT_ENGRAVE, ArrowEnd, Dash, Geom, PathCmd, ShapeData, TextAnchor, Float, HAlign, Rel, Wrap, Section, SectionStart, Field, Leader, TabAlign, RevId, Align, AttrId, CharAttrs, CommentId, HeaderFooter, LineSpacing, ListKind, NoteId, NoteKind, Para, ParaProps, StyleKind, TextDoc, VertAlign, HEADER_FROM_EDGE, OBJECT_CHAR};
 
 use crate::xml::esc;
 use crate::zip::ZipWriter;
@@ -313,6 +313,8 @@ struct Out {
     change: u32,
     /// Paragraphs fields refer to, by id: each gets a bookmark.
     targets: std::collections::HashSet<officina_text::model::BlockId>,
+    /// Notes referenced by `Field::NoteRef`: their reference run gets a `_Note<id>` bookmark.
+    note_targets: std::collections::HashSet<NoteId>,
     bookmark: u32,
     /// Paragraphs that end a section, by block: the section's number (its
     /// `w:sectPr`, filled in once the body is written).
@@ -463,17 +465,26 @@ impl Out {
                         let instr = match f {
                             Field::PageRef(t) => format!("PAGEREF {} \\h", ref_name(t)),
                             Field::TextRef(t) => format!("REF {} \\h", ref_name(t)),
+                            Field::NumRef(t) => format!("REF {} \\r \\h", ref_name(t)),
+                            Field::NoteRef(nid) => format!("NOTEREF _Note{nid} \\h"),
                         };
                         field_runs(&mut body, &props, &instr, &doc.field_text(f));
                     }
                     OBJECT_CHAR if attrs.note.is_some() => {
                         flush(&mut text, &mut body);
                         let id = attrs.note.expect("checked");
-                        if let Some(&(kind, n)) = self.notes.get(&id) {
+                        if let Some(&(kind, _n)) = self.notes.get(&id) {
+                            let xml_id = id + 1;
                             let tag = if kind == NoteKind::Foot { "footnoteReference" } else { "endnoteReference" };
                             // The mark keeps its run's look, raised.
                             let mark = rpr(&CharAttrs { vert: Some(VertAlign::Super), note: None, ..attrs.clone() }, &self.styles);
-                            let _ = write!(body, r#"<w:r>{mark}<w:{tag} w:id="{n}"/></w:r>"#);
+                            if self.note_targets.contains(&id) {
+                                self.bookmark += 1;
+                                let bm = self.bookmark;
+                                let _ = write!(body, r#"<w:bookmarkStart w:id="{bm}" w:name="_Note{id}"/><w:r>{mark}<w:{tag} w:id="{xml_id}"/></w:r><w:bookmarkEnd w:id="{bm}"/>"#);
+                            } else {
+                                let _ = write!(body, r#"<w:r>{mark}<w:{tag} w:id="{xml_id}"/></w:r>"#);
+                            }
                         }
                     }
                     OBJECT_CHAR => {
@@ -1283,11 +1294,18 @@ pub fn write<W: io::Write>(doc: &TextDoc, out: W) -> io::Result<W> {
     let ids: Vec<String> = doc.styles.styles.iter().enumerate().map(|(i, s)| style_id(&s.name, i)).collect();
     // Notes are numbered in the file in anchor order, each kind from 1.
     let notes: HashMap<NoteId, (NoteKind, u32)> = doc.note_numbers().iter().map(|(&id, &k)| (id, k)).collect();
-    let mut o = Out { rels: Vec::new(), media: Vec::new(), image_rel: HashMap::new(), link_rel: HashMap::new(), lists: HashMap::new(), restarts: Vec::new(), styles: ids.clone(), pic: 0, notes: notes.clone(), media_stem: "image", marks: HashMap::new(), cur: None, del_breaks, change: 1_000_000, targets: HashSet::new(), bookmark: 0, sect_end: HashMap::new() };
-    // Paragraphs that fields refer to get bookmarks.
+    let mut o = Out { rels: Vec::new(), media: Vec::new(), image_rel: HashMap::new(), link_rel: HashMap::new(), lists: HashMap::new(), restarts: Vec::new(), styles: ids.clone(), pic: 0, notes: notes.clone(), media_stem: "image", marks: HashMap::new(), cur: None, del_breaks, change: 1_000_000, targets: HashSet::new(), note_targets: HashSet::new(), bookmark: 0, sect_end: HashMap::new() };
+    // Paragraphs and notes that fields refer to get bookmarks.
     for bl in doc.blocks.iter() {
         if let Some(p) = bl.as_para() {
-            o.targets.extend(doc.fields_in(p).into_iter().map(|f| f.1.target()));
+            for (_, f) in doc.fields_in(p) {
+                if let Some(bt) = f.block_target() {
+                    o.targets.insert(bt);
+                }
+                if let Some(nt) = f.note_target() {
+                    o.note_targets.insert(nt);
+                }
+            }
         }
     }
     // Comments: a reply's range is the comment it answers.
@@ -1369,12 +1387,19 @@ pub fn write<W: io::Write>(doc: &TextDoc, out: W) -> io::Result<W> {
             continue;
         }
         ours.sort_unstable();
-        let mut no = Out { rels: Vec::new(), media: Vec::new(), image_rel: HashMap::new(), link_rel: HashMap::new(), lists: HashMap::new(), restarts: Vec::new(), styles: ids.clone(), pic: 1000 * (note_parts.len() as u32 + 1), notes: HashMap::new(), media_stem: if kind == NoteKind::Foot { "fn_image" } else { "en_image" }, marks: HashMap::new(), cur: None, del_breaks: HashMap::new(), change: 0, targets: HashSet::new(), bookmark: 0, sect_end: HashMap::new() };
-        let mut x = format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:{part} {W_NS} {DRAW_NS}><w:{tag} w:type="separator" w:id="-1"><w:p><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:separator/></w:r></w:p></w:{tag}><w:{tag} w:type="continuationSeparator" w:id="0"><w:p><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:continuationSeparator/></w:r></w:p></w:{tag}>"#);
+        let mut no = Out { rels: Vec::new(), media: Vec::new(), image_rel: HashMap::new(), link_rel: HashMap::new(), lists: HashMap::new(), restarts: Vec::new(), styles: ids.clone(), pic: 1000 * (note_parts.len() as u32 + 1), notes: HashMap::new(), media_stem: if kind == NoteKind::Foot { "fn_image" } else { "en_image" }, marks: HashMap::new(), cur: None, del_breaks: HashMap::new(), change: 0, targets: HashSet::new(), note_targets: HashSet::new(), bookmark: 0, sect_end: HashMap::new() };
+        let sep_body = match doc.settings.notes.get(kind).separator {
+            NoteSeparator::Standard => r#"<w:p><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:separator/></w:r></w:p>"#,
+            NoteSeparator::FullWidth => r#"<w:p><w:pPr><w:pBdr><w:bottom w:val="single" w:sz="4" w:space="1" w:color="000000"/></w:pBdr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr></w:p>"#,
+            NoteSeparator::Double => r#"<w:p><w:pPr><w:pBdr><w:bottom w:val="double" w:sz="4" w:space="1" w:color="000000"/></w:pBdr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr></w:p>"#,
+            NoteSeparator::None => r#"<w:p/>"#,
+        };
+        let mut x = format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:{part} {W_NS} {DRAW_NS}><w:{tag} w:type="separator" w:id="-1">{sep_body}</w:{tag}><w:{tag} w:type="continuationSeparator" w:id="0"><w:p><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:continuationSeparator/></w:r></w:p></w:{tag}>"#);
         // Lists in notes come out as plain paragraphs (the numbering part is the body's).
-        for (n, id) in ours {
+        for (_n, id) in ours {
             let Some(note) = doc.notes.get(id) else { continue };
-            let _ = write!(x, r#"<w:{tag} w:id="{n}">"#);
+            let xml_id = id + 1;
+            let _ = write!(x, r#"<w:{tag} w:id="{xml_id}">"#);
             for (i, p) in note.paras.iter().enumerate() {
                 let lead = if i == 0 { format!(r#"<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:{tag}Ref/></w:r><w:r><w:t xml:space="preserve"> </w:t></w:r>"#) } else { String::new() };
                 let mut q = p.clone();
@@ -1468,7 +1493,7 @@ pub fn write<W: io::Write>(doc: &TextDoc, out: W) -> io::Result<W> {
                 continue;
             }
             // Its own paragraphs, with their pictures beside the part.
-            let mut ho = Out { rels: Vec::new(), media: Vec::new(), image_rel: HashMap::new(), link_rel: HashMap::new(), lists: HashMap::new(), restarts: Vec::new(), styles: ids.clone(), pic: 10_000 * n, notes: HashMap::new(), media_stem: if k == 0 { "hdr_image" } else { "ftr_image" }, marks: HashMap::new(), cur: None, del_breaks: HashMap::new(), change: 0, targets: HashSet::new(), bookmark: 0, sect_end: HashMap::new() };
+            let mut ho = Out { rels: Vec::new(), media: Vec::new(), image_rel: HashMap::new(), link_rel: HashMap::new(), lists: HashMap::new(), restarts: Vec::new(), styles: ids.clone(), pic: 10_000 * n, notes: HashMap::new(), media_stem: if k == 0 { "hdr_image" } else { "ftr_image" }, marks: HashMap::new(), cur: None, del_breaks: HashMap::new(), change: 0, targets: HashSet::new(), note_targets: HashSet::new(), bookmark: 0, sect_end: HashMap::new() };
             let mut x = format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:{tag} {W_NS} {DRAW_NS} {VML_NS}>"#);
             if mark {
                 watermark_para(doc, &mut ho, &mut x, n);
@@ -1537,7 +1562,8 @@ pub fn write<W: io::Write>(doc: &TextDoc, out: W) -> io::Result<W> {
                 None => geo + &v,
             };
         }
-        format!("<w:sectPr>{sect}{ty}{geo}{cols}{title}</w:sectPr>")
+        let note_pr = x.notes.map(|no| format!("{}{}", note_pr_xml("footnotePr", no.footnote), note_pr_xml("endnotePr", no.endnote))).unwrap_or_default();
+        format!("<w:sectPr>{sect}{note_pr}{ty}{geo}{cols}{title}</w:sectPr>")
     };
     if secs.len() > 1 {
         // Text never holds U+0001 (escaped out), so the pieces alternate.
@@ -1554,16 +1580,22 @@ pub fn write<W: io::Write>(doc: &TextDoc, out: W) -> io::Result<W> {
     let sect = sect_pr(&secs[secs.len() - 1].1);
     let document = format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document {W_NS} {DRAW_NS}>{background}<w:body>{body}{sect}</w:body></w:document>"#, background = doc.settings.page_color.map(|c| format!(r#"<w:background w:color="{c:06X}"/>"#)).unwrap_or_default());
 
-    // Settings: tracking on, even pages' own headers.
-    if doc.tracking || doc.even_pages.is_some() || doc.settings.hyphenate || doc.settings.page_color.is_some() {
+    // Settings: tracking on, even pages' own headers, hyphenation, page colour, note settings.
+    let custom_notes = doc.settings.notes != NoteOptions::default();
+    if doc.tracking || doc.even_pages.is_some() || doc.settings.hyphenate || doc.settings.page_color.is_some() || custom_notes {
         let even = if doc.even_pages.is_some() { "<w:evenAndOddHeaders/>" } else { "" };
         let track = if doc.tracking { "<w:trackRevisions/>" } else { "" };
         let hyph = if doc.settings.hyphenate { "<w:autoHyphenation/>" } else { "" };
         // Word shows the page colour only with this.
         let bg = if doc.settings.page_color.is_some() { "<w:displayBackgroundShape/>" } else { "" };
+        let notes_xml = if custom_notes {
+            format!("{}{}", note_pr_xml("footnotePr", doc.settings.notes.footnote), note_pr_xml("endnotePr", doc.settings.notes.endnote))
+        } else {
+            String::new()
+        };
         o.rel("settings", "settings.xml".into(), false);
-        // Schema order: displayBackgroundShape, trackRevisions, autoHyphenation, evenAndOddHeaders.
-        parts.push(("word/settings.xml".into(), format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings {W_NS}>{bg}{track}{hyph}{even}</w:settings>"#)));
+        // Schema order: displayBackgroundShape, trackRevisions, autoHyphenation, evenAndOddHeaders, footnotePr, endnotePr.
+        parts.push(("word/settings.xml".into(), format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings {W_NS}>{bg}{track}{hyph}{even}{notes_xml}</w:settings>"#)));
     }
     let styles_xml = styles_part(doc, &ids, &mut o.lists, o.restarts.len());
     let mut z = ZipWriter::new(out);
@@ -1621,4 +1653,25 @@ pub fn write<W: io::Write>(doc: &TextDoc, out: W) -> io::Result<W> {
         z.add_stored(name, bytes)?;
     }
     z.finish()
+}
+
+/// Emit a `<w:footnotePr>` or `<w:endnotePr>` element for `s`.
+fn note_pr_xml(tag: &str, s: NoteSettings) -> String {
+    let fmt = match s.format {
+        NoteNumFormat::Decimal => "decimal",
+        NoteNumFormat::LowerRoman => "lowerRoman",
+        NoteNumFormat::UpperRoman => "upperRoman",
+        NoteNumFormat::LowerLetter => "lowerLetter",
+        NoteNumFormat::UpperLetter => "upperLetter",
+        NoteNumFormat::Symbol => "chicago",
+    };
+    let restart = match s.restart {
+        NoteRestart::Continuous => "continuous",
+        NoteRestart::Section => "eachSect",
+        NoteRestart::Page => "eachPage",
+    };
+    format!(
+        r#"<w:{tag}><w:numFmt w:val="{fmt}"/><w:numStart w:val="{}"/><w:numRestart w:val="{restart}"/></w:{tag}>"#,
+        s.start.max(1)
+    )
 }

@@ -13,7 +13,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::model::{AttrId, Block, BlockId, CaptionKind, Caps, CharAttrs, Field, Leader, Para, ParaProps, StyleId, TabAlign, TabStop, TextDoc, TocOptions, TocStyle, MAX_REF_TEXT, OBJECT_CHAR};
+use crate::lists::Numbering;
+use crate::model::{AttrId, Block, BlockId, CaptionKind, Caps, CharAttrs, Field, Leader, NoteId, NoteKind, NoteRestart, Para, ParaProps, StyleId, TabAlign, TabStop, TextDoc, TocOptions, TocStyle, MAX_REF_TEXT, OBJECT_CHAR};
 use crate::ops::TextOp;
 use crate::paginate::Page;
 
@@ -32,13 +33,22 @@ impl TextDoc {
     }
 
     /// What field `f` shows: its value as last worked out, or, before that, a
-    /// text reference's text and "?" for a page.
+    /// text/number/note reference's live value and "?" for a page.
     pub fn field_text(&self, f: Field) -> String {
         if let Some(v) = self.field_values.get(&f) {
             return v.to_string();
         }
         match f {
             Field::TextRef(b) => self.index_of(b).and_then(|i| self.para(i)).map_or_else(|| "?".to_string(), |p| self.ref_text(p)),
+            Field::NumRef(b) => self
+                .index_of(b)
+                .and_then(|i| Numbering::build(self).label(i).map(|s| s.to_string()).or_else(|| self.para(i).map(|p| self.ref_text(p))))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "?".to_string()),
+            Field::NoteRef(id) => {
+                let l = self.note_label(id);
+                if l.is_empty() { "?".to_string() } else { l }
+            }
             Field::PageRef(_) => "?".to_string(),
         }
     }
@@ -170,14 +180,95 @@ impl TextDoc {
     }
 }
 
-/// Works every field out against `pages` (complete) and stores the values;
-/// returns the blocks, in order, whose fields now show something else.
+/// Works every field (and per-page note numbering) out against `pages`
+/// (complete) and stores the values; returns the blocks, in order, whose
+/// fields or note anchors now show something else.
 pub fn resolve(doc: &mut TextDoc, pages: &[Page]) -> Vec<usize> {
     let mut changed = Vec::new();
+    // Per-page note numbering when any footnote/endnote uses `NoteRestart::Page`.
+    let has_page_restart = !doc.notes.is_empty()
+        && (doc.settings.notes.footnote.restart == NoteRestart::Page
+            || doc.settings.notes.endnote.restart == NoteRestart::Page
+            || doc.blocks.iter().filter_map(|b| b.as_para()).any(|p| {
+                p.props.section.and_then(|s| s.notes).is_some_and(|n| n.footnote.restart == NoteRestart::Page || n.endnote.restart == NoteRestart::Page)
+            }));
+    let mut new_page_notes: HashMap<NoteId, u32> = HashMap::new();
+    if has_page_restart && !pages.is_empty() {
+        let mut seen: HashSet<NoteId> = HashSet::new();
+        for pg in pages {
+            let opts = doc.note_options_at(pg.start.block);
+            let mut foot = opts.footnote.start.saturating_sub(1);
+            let mut end = opts.endnote.start.saturating_sub(1);
+            let mut cur_opts = opts;
+            // Collect footnotes anchored on this page in order.
+            for ns in &pg.notes {
+                if ns.para == 0 && ns.lines.start == 0 && seen.insert(ns.note) {
+                    if let Some(note) = doc.notes.get(ns.note) {
+                        if note.kind == NoteKind::Foot && cur_opts.footnote.restart == NoteRestart::Page {
+                            foot = foot.saturating_add(1);
+                            new_page_notes.insert(ns.note, foot);
+                        }
+                    }
+                }
+            }
+            for s in &pg.slices {
+                let Some(p) = doc.para(s.block) else { continue };
+                if s.lines.start == 0 && p.props.cell.is_none() {
+                    if let Some(sec) = p.props.section {
+                        cur_opts = sec.notes.unwrap_or(doc.settings.notes).bounded();
+                        if cur_opts.footnote.restart == NoteRestart::Page {
+                            foot = cur_opts.footnote.start.saturating_sub(1);
+                        }
+                        if cur_opts.endnote.restart == NoteRestart::Page {
+                            end = cur_opts.endnote.start.saturating_sub(1);
+                        }
+                    }
+                }
+                if s.lines.start != 0 || !p.text.contains(OBJECT_CHAR) {
+                    continue;
+                }
+                for (off, ch) in p.text.char_indices() {
+                    if ch != OBJECT_CHAR {
+                        continue;
+                    }
+                    if let Some(id) = doc.attrs.get(p.attr_at(off as u32)).note {
+                        if !seen.insert(id) {
+                            continue;
+                        }
+                        if let Some(note) = doc.notes.get(id) {
+                            match note.kind {
+                                NoteKind::Foot if cur_opts.footnote.restart == NoteRestart::Page => {
+                                    foot = foot.saturating_add(1);
+                                    new_page_notes.insert(id, foot);
+                                }
+                                NoteKind::End if cur_opts.endnote.restart == NoteRestart::Page => {
+                                    end = end.saturating_add(1);
+                                    new_page_notes.insert(id, end);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if new_page_notes != doc.page_note_numbers {
+        for &id in doc.page_note_numbers.keys().chain(new_page_notes.keys()) {
+            if doc.page_note_numbers.get(&id) != new_page_notes.get(&id) {
+                if let Some((b, _)) = doc.anchor_of(id) {
+                    changed.push(b);
+                }
+            }
+        }
+        doc.page_note_numbers = new_page_notes;
+    }
+
     let mut sequences = HashMap::new();
     // Which blocks hold fields, and what they refer to.
     let mut holders: Vec<(usize, Vec<Field>)> = Vec::new();
     let mut wanted: HashSet<BlockId> = HashSet::new();
+    let mut need_numbering = false;
     for (i, b) in doc.blocks.iter().enumerate() {
         let Some(p) = b.as_para() else { continue };
         let mut renumbered = false;
@@ -194,13 +285,22 @@ pub fn resolve(doc: &mut TextDoc, pages: &[Page]) -> Vec<usize> {
         if renumbered { changed.push(i); }
         let f: Vec<Field> = doc.fields_in(p).into_iter().map(|x| x.1).collect();
         if !f.is_empty() {
-            wanted.extend(f.iter().map(|x| x.target()));
+            for &field in &f {
+                if let Some(bt) = field.block_target() {
+                    wanted.insert(bt);
+                }
+                if matches!(field, Field::NumRef(_)) {
+                    need_numbering = true;
+                }
+            }
             holders.push((i, f));
         }
     }
     doc.sequence_values = sequences;
     if holders.is_empty() {
         doc.field_values.clear();
+        changed.sort_unstable();
+        changed.dedup();
         return changed;
     }
     let mut at: HashMap<BlockId, usize> = HashMap::new();
@@ -209,16 +309,30 @@ pub fn resolve(doc: &mut TextDoc, pages: &[Page]) -> Vec<usize> {
             at.insert(b.id(), i);
         }
     }
+    let numbering = need_numbering.then(|| Numbering::build(doc));
     let page_of = |i: usize| pages.partition_point(|p| p.start.block < i || (p.start.block == i && p.start.line == 0)).saturating_sub(1);
     let mut values: HashMap<Field, Arc<str>> = HashMap::new();
     for (i, fs) in &holders {
         let mut differs = false;
         for &f in fs {
             if !values.contains_key(&f) {
-                let v: Arc<str> = match (f, at.get(&f.target())) {
-                    (_, None) => "?".into(),
-                    (Field::PageRef(_), Some(&k)) => (page_of(k) + 1).to_string().into(),
-                    (Field::TextRef(_), Some(&k)) => doc.para(k).map_or_else(|| "?".to_string(), |p| doc.ref_text(p)).into(),
+                let v: Arc<str> = match f {
+                    Field::PageRef(b) => at.get(&b).map_or_else(|| "?".into(), |&k| (page_of(k) + 1).to_string().into()),
+                    Field::TextRef(b) => at.get(&b).and_then(|&k| doc.para(k)).map_or_else(|| "?".into(), |p| doc.ref_text(p).into()),
+                    Field::NumRef(b) => at
+                        .get(&b)
+                        .and_then(|&k| {
+                            numbering
+                                .as_ref()
+                                .and_then(|n| n.label(k).map(|s| s.to_string()))
+                                .or_else(|| doc.para(k).map(|p| doc.ref_text(p)))
+                        })
+                        .filter(|s| !s.is_empty())
+                        .map_or_else(|| "?".into(), Into::into),
+                    Field::NoteRef(id) => {
+                        let l = doc.note_label(id);
+                        if l.is_empty() { "?".into() } else { l.into() }
+                    }
                 };
                 values.insert(f, v);
             }
@@ -238,28 +352,54 @@ pub fn resolve(doc: &mut TextDoc, pages: &[Page]) -> Vec<usize> {
 /// their list as target `UNBOUND | k`, until [`bind`].
 pub const UNBOUND: BlockId = 1 << 63;
 
+/// Readers: an unbound note reference (`Field::NoteRef(UNBOUND_NOTE | k)`)
+/// before `note_marks` are bound via [`bind_notes`].
+pub const UNBOUND_NOTE: NoteId = 1 << 31;
+
 /// Readers: points each unbound field at the paragraph its bookmark name
 /// marks (`marks`: name → paragraph id) and keeps what the file showed for it
 /// (`shown`, by the unbound field) as its value until pagination works it
 /// out. A field whose bookmark the file doesn't have becomes the text it
 /// showed. Returns how many became text.
 pub fn bind(doc: &mut TextDoc, names: &[String], marks: &HashMap<String, BlockId>, shown: &HashMap<Field, String>) -> usize {
+    bind_with_notes(doc, names, marks, &HashMap::new(), shown)
+}
+
+/// Like [`bind`], also binding `Field::NoteRef(UNBOUND_NOTE | k)` against
+/// `note_marks` (bookmark/note id → `NoteId`).
+pub fn bind_with_notes(doc: &mut TextDoc, names: &[String], marks: &HashMap<String, BlockId>, note_marks: &HashMap<String, NoteId>, shown: &HashMap<Field, String>) -> usize {
+    let is_unbound = |f: Field| match f {
+        Field::PageRef(t) | Field::TextRef(t) | Field::NumRef(t) => t & UNBOUND != 0,
+        Field::NoteRef(n) => n & UNBOUND_NOTE != 0,
+    };
     let rebind = |f: Field| -> Option<Field> {
-        let t = f.target();
-        if t & UNBOUND == 0 {
+        if !is_unbound(f) {
             return Some(f);
         }
-        let id = *names.get((t & !UNBOUND) as usize).and_then(|n| marks.get(n))?;
-        Some(match f {
-            Field::PageRef(_) => Field::PageRef(id),
-            Field::TextRef(_) => Field::TextRef(id),
-        })
+        match f {
+            Field::PageRef(t) => {
+                let id = *names.get((t & !UNBOUND) as usize).and_then(|n| marks.get(n))?;
+                Some(Field::PageRef(id))
+            }
+            Field::TextRef(t) => {
+                let id = *names.get((t & !UNBOUND) as usize).and_then(|n| marks.get(n))?;
+                Some(Field::TextRef(id))
+            }
+            Field::NumRef(t) => {
+                let id = *names.get((t & !UNBOUND) as usize).and_then(|n| marks.get(n))?;
+                Some(Field::NumRef(id))
+            }
+            Field::NoteRef(n) => {
+                let id = *names.get((n & !UNBOUND_NOTE) as usize).and_then(|name| note_marks.get(name))?;
+                Some(Field::NoteRef(id))
+            }
+        }
     };
     let mut lost = 0;
     let mut map: HashMap<AttrId, (AttrId, Option<Field>, Option<Field>)> = HashMap::new();
     for i in 0..doc.blocks.len() {
         let Some(p) = doc.para(i) else { continue };
-        if !p.runs.iter().any(|r| doc.attrs.get(r.1).field.is_some_and(|f| f.target() & UNBOUND != 0)) {
+        if !p.runs.iter().any(|r| doc.attrs.get(r.1).field.is_some_and(is_unbound)) {
             continue;
         }
         let p = p.clone();
@@ -269,7 +409,7 @@ pub fn bind(doc: &mut TextDoc, names: &[String], marks: &HashMap<String, BlockId
             let (na, was, now) = *map.entry(a).or_insert_with(|| {
                 let x = doc.attrs.get(a).clone();
                 match x.field {
-                    Some(f) if f.target() & UNBOUND != 0 => {
+                    Some(f) if is_unbound(f) => {
                         let now = rebind(f);
                         let mut y = x.clone();
                         y.field = now;
@@ -436,6 +576,130 @@ pub fn infer_toc_options(doc: &mut TextDoc) {
     if let Some(s) = style {
         doc.settings.toc.style = s;
     }
+}
+
+/// Category of selectable cross-reference target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum XrefKind {
+    Heading,
+    Bookmark,
+    Caption,
+    NumberedItem,
+    Footnote,
+    Endnote,
+}
+
+impl XrefKind {
+    pub const ALL: [XrefKind; 6] = [
+        XrefKind::Heading,
+        XrefKind::Bookmark,
+        XrefKind::Caption,
+        XrefKind::NumberedItem,
+        XrefKind::Footnote,
+        XrefKind::Endnote,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            XrefKind::Heading => "Headings",
+            XrefKind::Bookmark => "Bookmarks",
+            XrefKind::Caption => "Captions",
+            XrefKind::NumberedItem => "Numbered Items",
+            XrefKind::Footnote => "Footnotes",
+            XrefKind::Endnote => "Endnotes",
+        }
+    }
+}
+
+/// One selectable cross-reference target for the Cross-reference… bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XrefTarget {
+    pub kind: XrefKind,
+    pub block: BlockId,
+    pub note: Option<NoteId>,
+    pub level: u8,
+    pub label: String,
+}
+
+/// Lists all cross-reference targets of `kind` in `doc` (bounded by [`MAX_TOC_ENTRIES`]).
+pub fn xref_targets(doc: &TextDoc, kind: XrefKind) -> Vec<XrefTarget> {
+    let mut out = Vec::new();
+    match kind {
+        XrefKind::Heading => {
+            for e in toc_entries(doc, 9) {
+                out.push(XrefTarget { kind, block: e.target, note: None, level: e.level, label: e.text });
+            }
+        }
+        XrefKind::Bookmark => {
+            for (name, bi, _) in doc.live_bookmarks().into_iter().take(MAX_TOC_ENTRIES) {
+                let Some(p) = doc.para(bi) else { continue };
+                let snippet = doc.ref_text(p);
+                let label = if snippet.is_empty() { name.to_string() } else { format!("{name}: {snippet}") };
+                out.push(XrefTarget { kind, block: p.id, note: None, level: 1, label });
+            }
+        }
+        XrefKind::Caption => {
+            for b in doc.blocks.iter() {
+                let Some(p) = b.as_para() else { continue };
+                if doc.caption_kinds(p).contains(&true) {
+                    let label = doc.ref_text(p);
+                    if !label.is_empty() {
+                        out.push(XrefTarget { kind, block: p.id, note: None, level: 1, label });
+                        if out.len() == MAX_TOC_ENTRIES {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        XrefKind::NumberedItem => {
+            let num = Numbering::build(doc);
+            for (i, b) in doc.blocks.iter().enumerate() {
+                let Some(p) = b.as_para() else { continue };
+                if p.props.toc.is_some() || p.props.figure_list.is_some() {
+                    continue;
+                }
+                let Some(list) = doc.styles.para_format(p.style, &p.props).0.list.filter(|l| l.kind == crate::model::ListKind::Numbered) else { continue };
+                let prefix = num.label(i).unwrap_or_default();
+                let body = doc.ref_text(p);
+                let label = if prefix.is_empty() { body } else if body.is_empty() { prefix } else { format!("{prefix} {body}") };
+                if !label.is_empty() {
+                    out.push(XrefTarget { kind, block: p.id, note: None, level: list.level.saturating_add(1).min(9), label });
+                    if out.len() == MAX_TOC_ENTRIES {
+                        break;
+                    }
+                }
+            }
+        }
+        XrefKind::Footnote | XrefKind::Endnote => {
+            let want = if kind == XrefKind::Footnote { NoteKind::Foot } else { NoteKind::End };
+            let nums = doc.note_numbers();
+            let mut seen = HashSet::new();
+            for b in doc.blocks.iter() {
+                let Some(p) = b.as_para() else { continue };
+                if !p.text.contains(OBJECT_CHAR) {
+                    continue;
+                }
+                for (off, ch) in p.text.char_indices() {
+                    if ch != OBJECT_CHAR {
+                        continue;
+                    }
+                    let Some(nid) = doc.attrs.get(p.attr_at(off as u32)).note else { continue };
+                    if !seen.insert(nid) || nums.get(&nid).map(|x| x.0) != Some(want) {
+                        continue;
+                    }
+                    let mark = doc.note_label(nid);
+                    let body = doc.notes.get(nid).and_then(|n| n.paras.first()).map(|np| doc.ref_text(np)).unwrap_or_default();
+                    let label = if body.is_empty() { format!("[{mark}]") } else { format!("[{mark}] {body}") };
+                    out.push(XrefTarget { kind, block: p.id, note: Some(nid), level: 1, label });
+                    if out.len() == MAX_TOC_ENTRIES {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// One entry of a table of contents: heading level, text, heading id.
@@ -872,5 +1136,82 @@ mod tests {
         assert_eq!(d.attrs.get(p0.attr_at(0)).caps, Some(Caps::Small));
         let target = d.toc_target(p0).expect("resolves heading without page number");
         assert_eq!(d.para(d.index_of(target).unwrap()).unwrap().text, "Chapter 1");
+    }
+
+    #[test]
+    fn broader_xrefs_and_note_settings_resolve_and_restart() {
+        use crate::model::{Bookmark, ListKind, ListRef, NoteNumFormat, NoteOptions, NoteRestart, NoteSeparator, NoteSettings, Section, SectionStart};
+        let mut d = TextDoc::new();
+        d.blocks.remove(0);
+        let h1 = d.styles.by_name("Heading 1").unwrap();
+        let b_head = d.push_para("Chapter One", h1, vec![]);
+        let b_bm = d.push_para("Bookmarked paragraph.", 0, vec![]);
+        let fig = d.attrs.intern(CharAttrs { sequence: Some(CaptionKind::Figure), ..Default::default() });
+        let b_cap = d.push_para(&format!("Figure {OBJECT_CHAR}: Plot"), 0, vec![(0, 0), (7, fig), (10, 0)]);
+        let b_item1 = d.push_para("First step", 0, vec![]);
+        let b_item2 = d.push_para("Second step", 0, vec![]);
+        for idx in [b_item1, b_item2] {
+            d.blocks.update(idx, |b| b.as_para_mut().unwrap().props.list = Some(Some(ListRef { id: 1, kind: ListKind::Numbered, level: 0 })));
+        }
+        let b_fn1 = d.push_para("Text with first footnote.", 0, vec![]);
+        let ops = d.insert_note_ops(b_fn1, 4, NoteKind::Foot, "First note", 0);
+        run(&mut d, ops);
+        let b_sec2 = d.push_para("Section two with second footnote.", 0, vec![]);
+        d.blocks.update(b_sec2, |b| b.as_para_mut().unwrap().props.section = Some(Section { start: SectionStart::NextPage, ..Section::default() }));
+        let ops = d.insert_note_ops(b_sec2, 7, NoteKind::Foot, "Second note", 0);
+        run(&mut d, ops);
+        let ops = d.insert_note_ops(b_sec2, 15, NoteKind::End, "An endnote", 0);
+        run(&mut d, ops);
+        let id_bm = d.para(b_bm).unwrap().id;
+        let id_cap = d.para(b_cap).unwrap().id;
+        let id_item2 = d.para(b_item2).unwrap().id;
+        d.bookmarks.insert("key_point".into(), Bookmark { block: id_bm, offset: 0 });
+
+        // xref_targets enumerates all 6 categories.
+        assert_eq!(xref_targets(&d, XrefKind::Heading).len(), 1);
+        assert_eq!(xref_targets(&d, XrefKind::Bookmark)[0].block, id_bm);
+        assert_eq!(xref_targets(&d, XrefKind::Caption)[0].label, "Figure 1: Plot");
+        assert_eq!(xref_targets(&d, XrefKind::NumberedItem).len(), 2);
+        assert_eq!(xref_targets(&d, XrefKind::Footnote).len(), 2);
+        assert_eq!(xref_targets(&d, XrefKind::Endnote).len(), 1);
+        let fn2_id = xref_targets(&d, XrefKind::Footnote)[1].note.unwrap();
+        let en1_id = xref_targets(&d, XrefKind::Endnote)[0].note.unwrap();
+
+        // Insert NumRef to item 2 and NoteRef to footnote 2 and endnote 1.
+        let num_a = d.attrs.intern(CharAttrs { field: Some(Field::NumRef(id_item2)), ..Default::default() });
+        let fn_a = d.attrs.intern(CharAttrs { field: Some(Field::NoteRef(fn2_id)), ..Default::default() });
+        let en_a = d.attrs.intern(CharAttrs { field: Some(Field::NoteRef(en1_id)), ..Default::default() });
+        let cap_a = d.attrs.intern(CharAttrs { field: Some(Field::TextRef(id_cap)), ..Default::default() });
+        d.push_para(&format!("{OBJECT_CHAR}/{OBJECT_CHAR}/{OBJECT_CHAR}/{OBJECT_CHAR}"), 0, vec![(0, num_a), (4, fn_a), (8, en_a), (12, cap_a)]);
+        let (mut c, mut p) = (LayoutCache::default(), Paginator::new(&d));
+        settle(&mut d, &mut p, &mut c);
+        assert_eq!(d.field_text(Field::NumRef(id_item2)), "2.");
+        assert_eq!(d.field_text(Field::NoteRef(fn2_id)), "2");
+        assert_eq!(d.field_text(Field::NoteRef(en1_id)), "i");
+        assert_eq!(d.field_text(Field::TextRef(id_cap)), "Figure 1: Plot");
+
+        // Switch footnote settings to Symbol, start=2, restart per section; endnotes to UpperRoman start=3.
+        let mut s = d.settings.clone();
+        s.notes = NoteOptions {
+            footnote: NoteSettings { format: NoteNumFormat::Symbol, start: 2, restart: NoteRestart::Section, separator: NoteSeparator::Double },
+            endnote: NoteSettings { format: NoteNumFormat::UpperRoman, start: 3, restart: NoteRestart::Continuous, separator: NoteSeparator::FullWidth },
+        };
+        run(&mut d, vec![TextOp::SetSettings { settings: s }]);
+        settle(&mut d, &mut p, &mut c);
+        assert_eq!(d.note_label(0), "†", "start=2 symbol");
+        assert_eq!(d.note_label(fn2_id), "†", "restarted at section 2");
+        assert_eq!(d.field_text(Field::NoteRef(fn2_id)), "†");
+        assert_eq!(d.field_text(Field::NoteRef(en1_id)), "III");
+
+        // Switch footnote restart to Page (with Decimal start=1): page 1 note 0 -> "1", page 2 note 1 -> "1".
+        let mut s = d.settings.clone();
+        s.notes.footnote = NoteSettings { format: NoteNumFormat::Decimal, start: 1, restart: NoteRestart::Page, separator: NoteSeparator::Standard };
+        run(&mut d, vec![TextOp::SetSettings { settings: s }]);
+        settle(&mut d, &mut p, &mut c);
+        assert!(p.pages().len() >= 2, "section break puts second note on page 2");
+        assert_eq!(d.note_label(0), "1");
+        assert_eq!(d.note_label(fn2_id), "1", "restarted on page 2");
+        assert_eq!(d.field_text(Field::NoteRef(fn2_id)), "1");
+        let _ = b_head;
     }
 }

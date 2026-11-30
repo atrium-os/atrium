@@ -48,7 +48,7 @@ pub const TOOLS: [&str; 9] = ["Find and Replace", "Spelling", "Track Changes", "
 pub const LANGS_EA: [(&str, Option<&str>); 5] = [("Asian Text as Document", None), ("Chinese (Simplified)", Some("zh-Hans")), ("Chinese (Traditional)", Some("zh-Hant")), ("Japanese", Some("ja")), ("Korean", Some("ko"))];
 
 /// The Insert menu, in order.
-pub const INSERT: [&str; 50] = ["Picture…", "Table", "Row Below", "Column Right", "Delete Row", "Delete Column", "Page Numbers", "Footnote", "Endnote", "Edit Note", "Comment", "Edit Comment", "Table of Contents", "Cross-reference…", "Section Break", "Continuous Section Break", "Section Break to Odd Page", "Section Break to Even Page", "One Column", "Two Columns", "Three Columns", "Line Between Columns", "In Line with Text", "Wrap Square", "Wrap Top and Bottom", "Behind Text", "In Front of Text", "Picture Left", "Picture Centre", "Picture Right", "Portrait", "Landscape", "A4 Paper", "Letter Paper", "Normal Margins", "Narrow Margins", "Header and Footer…", "Text Box", "Shape…", "Table Tools…", "Page Background…", "Figure Caption", "Table Caption", "Equation Caption", "Table of Figures", "List of Tables", "List of Equations", "Table of Contents…", "Bookmark…", "Hyperlink…"];
+pub const INSERT: [&str; 51] = ["Picture…", "Table", "Row Below", "Column Right", "Delete Row", "Delete Column", "Page Numbers", "Footnote", "Endnote", "Edit Note", "Comment", "Edit Comment", "Table of Contents", "Cross-reference…", "Section Break", "Continuous Section Break", "Section Break to Odd Page", "Section Break to Even Page", "One Column", "Two Columns", "Three Columns", "Line Between Columns", "In Line with Text", "Wrap Square", "Wrap Top and Bottom", "Behind Text", "In Front of Text", "Picture Left", "Picture Centre", "Picture Right", "Portrait", "Landscape", "A4 Paper", "Letter Paper", "Normal Margins", "Narrow Margins", "Header and Footer…", "Text Box", "Shape…", "Table Tools…", "Page Background…", "Figure Caption", "Table Caption", "Equation Caption", "Table of Figures", "List of Tables", "List of Equations", "Table of Contents…", "Bookmark…", "Hyperlink…", "Note Settings…"];
 
 /// The shapes the shape bar draws: (label, preset; "textBox", "line" and
 /// "arrow" are the editor's own).
@@ -249,10 +249,14 @@ pub enum Cmd {
     CaptionList(CaptionKind),
     XrefOpen,
     XrefClose,
-    /// The previous or next heading in the cross-reference bar.
+    /// Switch the cross-reference target category (`XrefKind::ALL[i]`).
+    XrefKind(usize),
+    /// The previous or next target in the cross-reference bar.
     XrefMove(bool),
-    /// Insert a reference to the bar's heading: its page (true) or its text.
+    /// Insert a reference to the bar's target: its page (true) or text/note number (false).
     XrefInsert(bool),
+    /// Insert an item-number (`NumRef`) or note-number (`NoteRef`) reference.
+    XrefInsertNum,
     /// A section break at the caret.
     SectionBreak(SectionStart),
     /// The caret's section in this many columns.
@@ -387,7 +391,7 @@ pub const PAGE_CMDS: [PageCmd; 6] = [PageCmd::Portrait, PageCmd::Landscape, Page
 impl Cmd {
     /// The command of Insert menu item `i`.
     pub fn insert(i: usize) -> Cmd {
-        [Cmd::InsertPicture, Cmd::Table, Cmd::RowBelow, Cmd::ColumnRight, Cmd::DeleteRow, Cmd::DeleteColumn, Cmd::PageNumbers, Cmd::NoteInsert(NoteKind::Foot), Cmd::NoteInsert(NoteKind::End), Cmd::NoteEdit, Cmd::CommentAdd, Cmd::CommentEdit, Cmd::Toc, Cmd::XrefOpen, Cmd::SectionBreak(SectionStart::NextPage), Cmd::SectionBreak(SectionStart::Continuous), Cmd::SectionBreak(SectionStart::OddPage), Cmd::SectionBreak(SectionStart::EvenPage), Cmd::Columns(1), Cmd::Columns(2), Cmd::Columns(3), Cmd::ColumnRule, Cmd::Wrap(None), Cmd::Wrap(Some(Wrap::Square)), Cmd::Wrap(Some(Wrap::TopBottom)), Cmd::Wrap(Some(Wrap::Behind)), Cmd::Wrap(Some(Wrap::InFront)), Cmd::FloatAlign(HAlign::Start), Cmd::FloatAlign(HAlign::Center), Cmd::FloatAlign(HAlign::End), Cmd::Page(PAGE_CMDS[0]), Cmd::Page(PAGE_CMDS[1]), Cmd::Page(PAGE_CMDS[2]), Cmd::Page(PAGE_CMDS[3]), Cmd::Page(PAGE_CMDS[4]), Cmd::Page(PAGE_CMDS[5]), Cmd::MarginOpen, Cmd::ShapeInsert(SHAPES.len() - 1), Cmd::ShapeOpen, Cmd::Para(ParaCmd::Open(ParaKind::Table)), Cmd::Para(ParaCmd::Open(ParaKind::Page)), Cmd::Caption(CaptionKind::Figure), Cmd::Caption(CaptionKind::Table), Cmd::Caption(CaptionKind::Equation), Cmd::CaptionList(CaptionKind::Figure), Cmd::CaptionList(CaptionKind::Table), Cmd::CaptionList(CaptionKind::Equation), Cmd::Refs(RefCmd::TocOpen), Cmd::Refs(RefCmd::BookmarkOpen), Cmd::Refs(RefCmd::LinkOpen)][i.min(INSERT.len() - 1)]
+        [Cmd::InsertPicture, Cmd::Table, Cmd::RowBelow, Cmd::ColumnRight, Cmd::DeleteRow, Cmd::DeleteColumn, Cmd::PageNumbers, Cmd::NoteInsert(NoteKind::Foot), Cmd::NoteInsert(NoteKind::End), Cmd::NoteEdit, Cmd::CommentAdd, Cmd::CommentEdit, Cmd::Toc, Cmd::XrefOpen, Cmd::SectionBreak(SectionStart::NextPage), Cmd::SectionBreak(SectionStart::Continuous), Cmd::SectionBreak(SectionStart::OddPage), Cmd::SectionBreak(SectionStart::EvenPage), Cmd::Columns(1), Cmd::Columns(2), Cmd::Columns(3), Cmd::ColumnRule, Cmd::Wrap(None), Cmd::Wrap(Some(Wrap::Square)), Cmd::Wrap(Some(Wrap::TopBottom)), Cmd::Wrap(Some(Wrap::Behind)), Cmd::Wrap(Some(Wrap::InFront)), Cmd::FloatAlign(HAlign::Start), Cmd::FloatAlign(HAlign::Center), Cmd::FloatAlign(HAlign::End), Cmd::Page(PAGE_CMDS[0]), Cmd::Page(PAGE_CMDS[1]), Cmd::Page(PAGE_CMDS[2]), Cmd::Page(PAGE_CMDS[3]), Cmd::Page(PAGE_CMDS[4]), Cmd::Page(PAGE_CMDS[5]), Cmd::MarginOpen, Cmd::ShapeInsert(SHAPES.len() - 1), Cmd::ShapeOpen, Cmd::Para(ParaCmd::Open(ParaKind::Table)), Cmd::Para(ParaCmd::Open(ParaKind::Page)), Cmd::Caption(CaptionKind::Figure), Cmd::Caption(CaptionKind::Table), Cmd::Caption(CaptionKind::Equation), Cmd::CaptionList(CaptionKind::Figure), Cmd::CaptionList(CaptionKind::Table), Cmd::CaptionList(CaptionKind::Equation), Cmd::Refs(RefCmd::TocOpen), Cmd::Refs(RefCmd::BookmarkOpen), Cmd::Refs(RefCmd::LinkOpen), Cmd::Refs(RefCmd::NoteSettingsOpen)][i.min(INSERT.len() - 1)]
     }
 }
 
@@ -532,12 +536,19 @@ pub struct CommentBar {
     pub done: bool,
 }
 
-/// The cross-reference bar: which heading it points at.
-#[derive(Debug, Clone, Default, PartialEq)]
+/// The cross-reference bar: which target category and item it points at.
+#[derive(Debug, Clone, PartialEq)]
 pub struct XrefBar {
     pub open: bool,
-    /// Index into the editor's [`Editor::ref_targets`].
+    pub kind: officina_text::fields::XrefKind,
+    /// Index into the editor's [`Editor::xref_targets`] for `kind`.
     pub at: usize,
+}
+
+impl Default for XrefBar {
+    fn default() -> Self {
+        XrefBar { open: false, kind: officina_text::fields::XrefKind::Heading, at: 0 }
+    }
 }
 
 /// `s` cut with an ellipsis to fit `room` wide in `style`.
@@ -1363,7 +1374,7 @@ impl Write {
                 if matches!(c, Cmd::FindOpen | Cmd::SpellOpen | Cmd::NoteInsert(_) | Cmd::NoteEdit | Cmd::CommentAdd | Cmd::CommentEdit | Cmd::CommentOpen(_) | Cmd::ReviewOpen | Cmd::XrefOpen | Cmd::ShapeOpen | Cmd::StyleOpen | Cmd::MarginOpen | Cmd::FontOpen | Cmd::Para(ParaCmd::Open(_))) {
                     self.refs.set(RefBar::default());
                 }
-                if matches!(c, Cmd::Refs(RefCmd::TocOpen | RefCmd::BookmarkOpen | RefCmd::LinkOpen)) {
+                if matches!(c, Cmd::Refs(RefCmd::TocOpen | RefCmd::BookmarkOpen | RefCmd::LinkOpen | RefCmd::NoteSettingsOpen)) {
                     e.review = false;
                     self.style_bar.set(StyleBar::default());
                     self.shape.set(ShapeBar::default());
@@ -1623,31 +1634,64 @@ impl Write {
                             return false;
                         }
                     }
-                    Cmd::XrefOpen | Cmd::XrefClose | Cmd::XrefMove(_) | Cmd::XrefInsert(_) => {
-                        let n = e.ref_targets().len();
+                    Cmd::XrefOpen | Cmd::XrefClose | Cmd::XrefKind(_) | Cmd::XrefMove(_) | Cmd::XrefInsert(_) | Cmd::XrefInsertNum => {
+                        use officina_text::fields::XrefKind;
+                        use officina_text::model::Field;
                         let mut xb = self.xref.get_cloned();
                         match c {
                             Cmd::XrefOpen => {
+                                let chosen = if !e.xref_targets(xb.kind).is_empty() {
+                                    Some(xb.kind)
+                                } else {
+                                    XrefKind::ALL.into_iter().find(|&k| !e.xref_targets(k).is_empty())
+                                };
+                                let n = chosen.map_or(0, |k| e.xref_targets(k).len());
                                 drop(e);
                                 drop(d);
-                                if n == 0 {
-                                    self.doc.borrow_mut().status = "No headings to refer to: use the Heading styles".into();
+                                let Some(kind) = chosen else {
+                                    self.doc.borrow_mut().status = "No cross-reference targets (headings, bookmarks, captions, numbered items, or notes).".into();
                                     self.changed();
                                     return false;
-                                }
+                                };
                                 self.find.set(FindBar { open: false, ..self.find.get_cloned() });
                                 self.spell.set(SpellBar::default());
                                 self.note.set(NoteBar::default());
                                 self.comment.set(CommentBar::default());
-                                self.xref.set(XrefBar { open: true, at: xb.at.min(n - 1) });
+                                self.xref.set(XrefBar { open: true, kind, at: if kind == xb.kind { xb.at.min(n - 1) } else { 0 } });
                                 self.changed();
                                 return false;
                             }
                             Cmd::XrefClose => xb = XrefBar::default(),
-                            Cmd::XrefMove(fwd) if n > 0 => xb.at = if fwd { (xb.at + 1) % n } else { (xb.at + n - 1) % n },
+                            Cmd::XrefKind(i) => {
+                                xb.kind = XrefKind::ALL[i.min(XrefKind::ALL.len() - 1)];
+                                xb.at = 0;
+                            }
+                            Cmd::XrefMove(fwd) => {
+                                let n = e.xref_targets(xb.kind).len();
+                                if n > 0 {
+                                    xb.at = if fwd { (xb.at + 1) % n } else { (xb.at + n - 1) % n };
+                                }
+                            }
                             Cmd::XrefInsert(page) => {
-                                if let Some(t) = e.ref_targets().get(xb.at) {
-                                    let f = if page { officina_text::model::Field::PageRef(t.0) } else { officina_text::model::Field::TextRef(t.0) };
+                                let targets = e.xref_targets(xb.kind);
+                                if let Some(t) = targets.get(xb.at) {
+                                    let f = if page {
+                                        Field::PageRef(t.block)
+                                    } else if let Some(nid) = t.note {
+                                        Field::NoteRef(nid)
+                                    } else {
+                                        Field::TextRef(t.block)
+                                    };
+                                    e.insert_field(f);
+                                }
+                            }
+                            Cmd::XrefInsertNum => {
+                                let targets = e.xref_targets(xb.kind);
+                                if let Some(t) = targets.get(xb.at) {
+                                    let f = match t.note {
+                                        Some(nid) => Field::NoteRef(nid),
+                                        None => Field::NumRef(t.block),
+                                    };
                                     e.insert_field(f);
                                 }
                             }
@@ -2074,32 +2118,61 @@ impl View for Write {
             ctx.add(Node::Rect { rect: Rect::new(0.0, y + FIND_H - 1.0, w, 1.0), fill: t.border_default(), radius: 0.0 });
         }
 
-        // The cross-reference bar: a heading, and what of it to show.
+        // The cross-reference bar: target category, item picker, and insert format.
         let xb = self.xref.get_cloned();
         if xb.open {
+            use officina_text::fields::XrefKind;
             let y = TOOLBAR_H;
             ctx.add(Node::Rect { rect: Rect::new(0.0, y, w, FIND_H), fill: t.bg_surface(), radius: 0.0 });
             let push = |c: Cmd| {
                 let cmds = self.cmds.clone();
                 move || cmds.lock().unwrap().push(c)
             };
-            let targets = ed.borrow().ref_targets();
-            ctx.add(Node::Text { rect: Rect::new(12.0, y + 14.0, 120.0, 20.0), content: "Refer to".into(), style: st(type_size::MD, Weight::Semibold, t.text_primary()) });
-            let mut x = 96.0;
+            let targets = ed.borrow().xref_targets(xb.kind);
+            let at = xb.at.min(targets.len().saturating_sub(1));
+            ctx.add(Node::Text { rect: Rect::new(12.0, y + 14.0, 62.0, 20.0), content: "Refer to".into(), style: st(type_size::MD, Weight::Semibold, t.text_primary()) });
+            let mut x = 76.0;
+            let kind_items: Vec<MenuItem> = XrefKind::ALL.iter().map(|k| MenuItem::new(k.name()).radio(*k == xb.kind)).collect();
+            let cmds = self.cmds.clone();
+            MenuButton::new(xb.kind.name().to_string(), self.refs_ui.xref_kind.clone(), kind_items, move |i| cmds.lock().unwrap().push(Cmd::XrefKind(i))).at(x, y + 8.0).width(134.0).render(ctx);
+            x += 140.0;
             Button::secondary("‹").at(x, y + 8.0).width(32.0).on_click(push(Cmd::XrefMove(false))).render(ctx);
             x += 36.0;
-            let nw = (w - x - 36.0 - 380.0).max(120.0);
-            let name = targets.get(xb.at).map_or(String::new(), |(_, lvl, text)| format!("{}{}", "  ".repeat(lvl.saturating_sub(1) as usize), text));
+            let buttons_w = if xb.kind == XrefKind::NumberedItem { 316.0 } else { 236.0 };
+            let nw = (w - x - 36.0 - 110.0 - buttons_w - 84.0).max(110.0);
+            let name = targets.get(at).map_or_else(|| "None".to_string(), |tgt| format!("{}{}", "  ".repeat(tgt.level.saturating_sub(1) as usize), tgt.label));
             ctx.add(Node::Rect { rect: Rect::new(x, y + 8.0, nw, 32.0), fill: t.bg_canvas(), radius: 6.0 });
             ctx.add(Node::Text { rect: Rect::new(x + 10.0, y + 15.0, nw - 20.0, 18.0), content: fit_text(&name, nw - 20.0, &st(type_size::MD, Weight::Regular, t.text_primary())), style: st(type_size::MD, Weight::Regular, t.text_primary()) });
             x += nw + 4.0;
             Button::secondary("›").at(x, y + 8.0).width(32.0).on_click(push(Cmd::XrefMove(true))).render(ctx);
-            x += 44.0;
-            ctx.add(Node::Text { rect: Rect::new(x, y + 15.0, 60.0, 18.0), content: format!("{} of {}", xb.at + 1, targets.len()), style: st(type_size::SM, Weight::Regular, t.text_secondary()) });
-            x += 64.0;
-            Button::primary("Page Number").at(x, y + 8.0).width(112.0).on_click(push(Cmd::XrefInsert(true))).render(ctx);
-            x += 116.0;
-            Button::secondary("Heading Text").at(x, y + 8.0).width(112.0).on_click(push(Cmd::XrefInsert(false))).render(ctx);
+            x += 40.0;
+            let count_txt = if targets.is_empty() { "0 of 0".to_string() } else { format!("{} of {}", at + 1, targets.len()) };
+            ctx.add(Node::Text { rect: Rect::new(x, y + 15.0, 56.0, 18.0), content: count_txt, style: st(type_size::SM, Weight::Regular, t.text_secondary()) });
+            x += 60.0;
+            match xb.kind {
+                XrefKind::Heading => {
+                    Button::primary("Page Number").at(x, y + 8.0).width(112.0).on_click(push(Cmd::XrefInsert(true))).render(ctx);
+                    x += 116.0;
+                    Button::secondary("Heading Text").at(x, y + 8.0).width(112.0).on_click(push(Cmd::XrefInsert(false))).render(ctx);
+                }
+                XrefKind::Bookmark | XrefKind::Caption => {
+                    Button::primary("Page Number").at(x, y + 8.0).width(112.0).on_click(push(Cmd::XrefInsert(true))).render(ctx);
+                    x += 116.0;
+                    Button::secondary("Text").at(x, y + 8.0).width(84.0).on_click(push(Cmd::XrefInsert(false))).render(ctx);
+                }
+                XrefKind::NumberedItem => {
+                    Button::primary("Item Number").at(x, y + 8.0).width(106.0).on_click(push(Cmd::XrefInsertNum)).render(ctx);
+                    x += 110.0;
+                    Button::secondary("Item Text").at(x, y + 8.0).width(88.0).on_click(push(Cmd::XrefInsert(false))).render(ctx);
+                    x += 92.0;
+                    Button::secondary("Page Number").at(x, y + 8.0).width(108.0).on_click(push(Cmd::XrefInsert(true))).render(ctx);
+                }
+                XrefKind::Footnote | XrefKind::Endnote => {
+                    Button::primary("Note Number").at(x, y + 8.0).width(112.0).on_click(push(Cmd::XrefInsertNum)).render(ctx);
+                    x += 116.0;
+                    Button::secondary("Page Number").at(x, y + 8.0).width(112.0).on_click(push(Cmd::XrefInsert(true))).render(ctx);
+                }
+            }
             Button::secondary("Close").at(w - 76.0, y + 8.0).width(64.0).on_click(push(Cmd::XrefClose)).render(ctx);
             ctx.add(Node::Rect { rect: Rect::new(0.0, y + FIND_H - 1.0, w, 1.0), fill: t.border_default(), radius: 0.0 });
         }

@@ -807,9 +807,13 @@ impl RichTextView {
                             let sp = press_pt.get();
                             if (p.x - sp.x).abs() + (p.y - sp.y).abs() <= 4.0 {
                                 let pos = e.hit(pg, lx, ly);
-                                let follow = e.link_at_point(pg, lx, ly).and_then(|u| e.follow_link(&u)).or_else(|| e.follow_toc_at(pos.block).then(|| Follow::Toc(e.caret.block)));
+                                let follow = e
+                                    .link_at_point(pg, lx, ly)
+                                    .and_then(|u| e.follow_link(&u))
+                                    .or_else(|| e.follow_toc_at(pos.block).then(|| Follow::Toc(e.caret.block)))
+                                    .or_else(|| e.field_at_point(pg, lx, ly).and_then(|f| e.follow_field(f)));
                                 match follow {
-                                    Some(Follow::Toc(_)) | Some(Follow::Bookmark(_)) => {
+                                    Some(Follow::Toc(_)) | Some(Follow::Bookmark(_)) | Some(Follow::Xref(_)) => {
                                         let c = e.caret;
                                         let target_pg = e.spot(c).page;
                                         let mut st = sc.get();
@@ -900,9 +904,13 @@ impl RichTextView {
                             let sp = press_pt.get();
                             if (p.x - sp.x).abs() + (p.y - sp.y).abs() <= 4.0 {
                                 let pos = e.caret;
-                                let follow = e.link_at_point(pg, lx, ly).and_then(|u| e.follow_link(&u)).or_else(|| e.follow_toc_at(pos.block).then(|| Follow::Toc(e.caret.block)));
+                                let follow = e
+                                    .link_at_point(pg, lx, ly)
+                                    .and_then(|u| e.follow_link(&u))
+                                    .or_else(|| e.follow_toc_at(pos.block).then(|| Follow::Toc(e.caret.block)))
+                                    .or_else(|| e.field_at_point(pg, lx, ly).and_then(|f| e.follow_field(f)));
                                 match follow {
-                                    Some(Follow::Toc(_)) | Some(Follow::Bookmark(_)) => {
+                                    Some(Follow::Toc(_)) | Some(Follow::Bookmark(_)) | Some(Follow::Xref(_)) => {
                                         let mut st = sc.get();
                                         reveal(&mut e, &g, &mut st);
                                         if st != sc.get() {
@@ -1732,5 +1740,72 @@ mod tests {
         app.tick();
         assert!(ed.borrow().has_selection());
         assert_eq!(ed.borrow().caret.block, 1);
+    }
+
+    #[test]
+    fn clicking_cross_reference_field_jumps_caret_and_scroll_while_margin_click_places_caret() {
+        use officina_text::model::{Field, NoteKind};
+
+        let (mut app, ed, scroll) = host(220);
+        let (target_blk, fn_anchor) = {
+            let mut e = ed.borrow_mut();
+            let target_blk = 175;
+            e.set_caret(Pos::new(target_blk, 0), false);
+            e.toggle_list(officina_text::model::ListKind::Numbered);
+            let target_id = e.doc.para(target_blk).unwrap().id;
+            e.set_caret(Pos::new(190, 6), false);
+            let fn_id = e.insert_note(NoteKind::Foot, "Distant note").unwrap();
+            let fn_anchor = e.doc.anchor_of(fn_id).unwrap();
+
+            // Put two cross-reference fields on block 0: NumRef and NoteRef.
+            e.set_caret(Pos::new(0, 0), false);
+            e.insert("Ref ");
+            assert!(e.insert_field(Field::NumRef(target_id)));
+            e.insert(" and ");
+            assert!(e.insert_field(Field::NoteRef(fn_id)));
+            while !e.paginate(Duration::from_secs(5)) {}
+            (target_blk, fn_anchor)
+        };
+        app.tick();
+        assert_eq!(scroll.get().physics.y, 0.0);
+
+        let g = Geom::of(&ed.borrow(), Rect::new(0.0, 0.0, 900.0, 700.0), 1.0);
+        let pb = g.page(0);
+        let win = |x: i64, y: i64| Point::new((g.left_of(0) + pb.mx + x as f64 * g.k) as f32, (pb.top + pb.my + y as f64 * g.k) as f32);
+
+        // 1. Click directly on the NumRef field at offset 4 of block 0 -> jumps to block 175 and scrolls.
+        let s = ed.borrow_mut().spot(Pos::new(0, 4));
+        let pt = win(s.x + 20, s.y + s.h / 2);
+        app.handle_event(Event::PointerDown { at: pt });
+        app.handle_event(Event::PointerUp { at: pt });
+        app.tick();
+        assert_eq!(ed.borrow().caret, Pos::new(target_blk, 0));
+        assert!(scroll.get().physics.y > 400.0, "scrolled down to numbered item: {}", scroll.get().physics.y);
+
+        // 2. Scroll back to top and click directly on the NoteRef field (offset 12 of block 0).
+        let mut st = scroll.get();
+        st.physics.set_position(0.0);
+        scroll.set(st);
+        app.tick();
+        let note_ref_off = ed.borrow().doc.fields_in(ed.borrow().doc.para(0).unwrap())[1].0;
+        let s = ed.borrow_mut().spot(Pos::new(0, note_ref_off));
+        let pt = win(s.x + 20, s.y + s.h / 2);
+        app.handle_event(Event::PointerDown { at: pt });
+        app.handle_event(Event::PointerUp { at: pt });
+        app.tick();
+        assert_eq!(ed.borrow().caret, Pos::new(fn_anchor.0, fn_anchor.1));
+        assert!(scroll.get().physics.y > 400.0, "scrolled down to footnote anchor: {}", scroll.get().physics.y);
+
+        // 3. Scroll back to top and click in trailing whitespace on block 0 (past the fields, inside the page) -> stays on block 0.
+        let mut st = scroll.get();
+        st.physics.set_position(0.0);
+        scroll.set(st);
+        app.tick();
+        let s_end = ed.borrow_mut().spot(Pos::new(0, 0));
+        let trailing = win(s_end.x + 20_000, s_end.y + s_end.h / 2);
+        app.handle_event(Event::PointerDown { at: trailing });
+        app.handle_event(Event::PointerUp { at: trailing });
+        app.tick();
+        assert_eq!(ed.borrow().caret.block, 0, "whitespace click must not jump away");
     }
 }

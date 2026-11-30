@@ -15,7 +15,7 @@ use officina_text::fields;
 use officina_text::find::{count, Counts, Matcher, Query, WordCounter};
 use officina_text::layout::{Fonts, LayoutCache, Line, ParaLayout};
 use officina_text::lists::Numbering;
-use officina_text::model::{Bookmark, bookmark_name_ok, LINK_COLOR, MAX_BOOKMARKS, TocOptions, CaptionKind, builtin_table_styles, CellPad, TableLook, VAlign, Border, ParaBorders, DropCap, ListDef, ListLevel, LineNumbering, LineSpacing, ParaFormat, Settings, TabStop, TabAlign, Leader, MAX_TABS, LIST_INDENT, Caps, VertAlign, MAX_SPACING, SCALE_RANGE, EFFECTS, Float, HAlign, Rel, Wrap, Section, SectionStart, MAX_COLUMNS, Field, Align, AttrId, Block, CellRef, CharAttrs, CharFormat, Comment, CommentId, ImageData, NoteId, NoteKind, Para, MAX_CELLS, ListKind, ListRef, ObjectRef, ParaProps, StyleId, TextDoc, MAX_LIST_LEVEL, MAX_OBJECT_TWIPS, OBJECT_CHAR};
+use officina_text::model::{Bookmark, bookmark_name_ok, LINK_COLOR, MAX_BOOKMARKS, MAX_LIST_START, NoteOptions, TocOptions, CaptionKind, builtin_table_styles, CellPad, TableLook, VAlign, Border, ParaBorders, DropCap, ListDef, ListLevel, LineNumbering, LineSpacing, ParaFormat, Settings, TabStop, TabAlign, Leader, MAX_TABS, LIST_INDENT, Caps, VertAlign, MAX_SPACING, SCALE_RANGE, EFFECTS, Float, HAlign, Rel, Wrap, Section, SectionStart, MAX_COLUMNS, Field, Align, AttrId, Block, CellRef, CharAttrs, CharFormat, Comment, CommentId, ImageData, NoteId, NoteKind, Para, MAX_CELLS, ListKind, ListRef, ObjectRef, ParaProps, StyleId, TextDoc, MAX_LIST_LEVEL, MAX_OBJECT_TWIPS, OBJECT_CHAR};
 use officina_text::ops::{Fragment, TextOp};
 use officina_text::paginate::{COLUMN_BREAK, PAGE_BREAK};
 use officina_text::model::{RevId, Revision};
@@ -73,13 +73,15 @@ pub enum Outcome {
     Ignored,
 }
 
-/// What clicking a link or TOC entry resolved to.
+/// What clicking a link, TOC entry, or cross-reference resolved to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Follow {
     /// Jumped the caret to a heading or caption block from a TOC/list entry.
     Toc(usize),
     /// Jumped the caret to a named bookmark inside this document.
     Bookmark(String),
+    /// Jumped the caret to a cross-reference target block (heading, bookmark, caption, list item, or note anchor).
+    Xref(usize),
     /// Clicked an external URL (http/https/mailto/etc.).
     External(String),
 }
@@ -1218,7 +1220,7 @@ impl Editor {
         (!uri.is_empty()).then(|| Follow::External(uri.to_string()))
     }
 
-    /// Follows a link or TOC entry at document position `pos`.
+    /// Follows a link, TOC entry, or cross-reference field at document position `pos`.
     pub fn follow_at(&mut self, pos: Pos) -> Option<Follow> {
         if let Some((uri, _)) = self.link_span_at(pos) {
             if let Some(f) = self.follow_link(&uri) {
@@ -1228,7 +1230,93 @@ impl Editor {
         if self.follow_toc_at(pos.block) {
             return Some(Follow::Toc(self.caret.block));
         }
+        if let Some(field) = self.field_at(pos) {
+            return self.follow_field(field);
+        }
         None
+    }
+
+    /// Returns the cross-reference field directly at or immediately before `pos`.
+    pub fn field_at(&self, pos: Pos) -> Option<Field> {
+        let p = self.doc.para(pos.block)?;
+        let at = (pos.at as usize).min(p.text.len());
+        let after = p.text[at..].starts_with(OBJECT_CHAR).then_some(at);
+        let before = p.text[..at].char_indices().next_back().filter(|&(_, c)| c == OBJECT_CHAR).map(|(i, _)| i);
+        [after, before]
+            .into_iter()
+            .flatten()
+            .find_map(|i| self.doc.attrs.get(p.attr_at(i as u32)).field)
+    }
+
+    /// Hit-tests rendered cross-reference fields on `page` at content-box
+    /// coordinates `(x, y)` (layout units). Only matches clicks directly on a
+    /// field's glyphs (not trailing whitespace on the same line).
+    pub fn field_at_point(&mut self, page: usize, x: i64, y: i64) -> Option<Field> {
+        let pg = self.pages.pages().get(page)?.clone();
+        let pad = officina_text::twips(officina_text::model::CELL_PAD as i64);
+        let mut hit_line = None;
+        'outer: for s in &pg.slices {
+            if self.doc.cell(s.block).is_some() && (x < s.x - pad || x >= s.x + s.w + pad) {
+                continue;
+            }
+            if self.doc.cell(s.block).is_none()
+                && (x < s.x - COL_SLOP || x >= s.x + s.w + COL_SLOP)
+                && pg.slices.iter().any(|t| t.x != s.x && self.doc.cell(t.block).is_none() && x >= t.x - COL_SLOP && x < t.x + t.w + COL_SLOP)
+            {
+                continue;
+            }
+            let l = self.layout(s.block);
+            let mut yy = s.y;
+            for li in s.lines.clone() {
+                let h = l.lines[li].height;
+                if y >= yy && y < yy + h {
+                    hit_line = Some((s.block, li, s.x));
+                    break 'outer;
+                }
+                yy += h;
+            }
+        }
+        let (block, li, sx) = hit_line?;
+        let l = self.layout(block);
+        let line = l.lines.get(li)?;
+        let p = self.doc.para(block)?;
+        let bytes = p.text.as_bytes();
+        let gl = &l.glyphs[line.glyphs.clone()];
+        let lx = x - sx;
+        let mut gx = line.x;
+        let mut i = 0;
+        while i < gl.len() {
+            let c = gl[i].cluster;
+            let mut w = 0;
+            while i < gl.len() && gl[i].cluster == c {
+                w += gl[i].adv;
+                i += 1;
+            }
+            if line.space_extra != 0 && bytes.get(c as usize) == Some(&b' ') {
+                w += line.space_extra;
+            }
+            if lx >= gx && lx < gx + w {
+                if p.text.get(c as usize..).is_some_and(|s| s.starts_with(OBJECT_CHAR)) {
+                    return self.doc.attrs.get(p.attr_at(c)).field;
+                }
+                return None;
+            }
+            gx += w;
+        }
+        None
+    }
+
+    /// Jumps the caret to the target of cross-reference `field`.
+    pub fn follow_field(&mut self, field: Field) -> Option<Follow> {
+        let target = match field {
+            Field::PageRef(id) | Field::TextRef(id) | Field::NumRef(id) => Pos::new(self.doc.index_of(id)?, 0),
+            Field::NoteRef(nid) => {
+                let (b, off) = self.doc.anchor_of(nid)?;
+                Pos::new(b, off)
+            }
+        };
+        self.set_caret(target, false);
+        Some(Follow::Xref(target.block))
     }
 
     /// Hit-tests painted `Item::Link` rectangles on `page` at content-box
@@ -1306,10 +1394,20 @@ impl Editor {
         fields::toc_entries(&self.doc, 9).into_iter().map(|e| (e.target, e.level, e.text)).collect()
     }
 
+    /// Cross-reference targets of category `kind` (headings, bookmarks, captions,
+    /// numbered list items, footnotes, or endnotes).
+    pub fn xref_targets(&self, kind: fields::XrefKind) -> Vec<fields::XrefTarget> {
+        fields::xref_targets(&self.doc, kind)
+    }
+
     /// Inserts a field at the caret (replacing the selection): a reference
-    /// to paragraph `target`'s page or text.
+    /// to a block's page/text/item-number or a footnote/endnote's number.
     pub fn insert_field(&mut self, field: Field) -> bool {
-        if self.doc.index_of(field.target()).is_none() {
+        let valid = match field {
+            Field::PageRef(id) | Field::TextRef(id) | Field::NumRef(id) => self.doc.index_of(id).is_some(),
+            Field::NoteRef(nid) => self.doc.anchor_of(nid).is_some(),
+        };
+        if !valid {
             return false;
         }
         let (mut ops, start) = self.delete_selection_ops();
@@ -1348,6 +1446,58 @@ impl Editor {
             return false;
         }
         self.apply("Edit Note", ops, Kind::Other);
+        true
+    }
+
+    /// Document-wide footnote and endnote settings.
+    pub fn note_options(&self) -> NoteOptions {
+        self.doc.settings.notes
+    }
+
+    /// Updates document-wide footnote and endnote settings in one undoable step.
+    pub fn set_note_options(&mut self, mut opts: NoteOptions) -> bool {
+        opts.footnote.start = opts.footnote.start.clamp(1, MAX_LIST_START);
+        opts.endnote.start = opts.endnote.start.clamp(1, MAX_LIST_START);
+        if self.doc.settings.notes == opts {
+            return false;
+        }
+        let mut s = self.doc.settings.clone();
+        s.notes = opts;
+        self.apply("Footnote & Endnote Settings", vec![TextOp::SetSettings { settings: s }], Kind::Other);
+        true
+    }
+
+    /// Per-section footnote/endnote settings override for the caret's section, if any.
+    pub fn section_note_options(&self) -> Option<NoteOptions> {
+        let k = self.section_start(self.caret.block);
+        self.doc.para(k).and_then(|p| p.props.section).and_then(|s| s.notes)
+    }
+
+    /// Effective footnote/endnote settings at the caret (section override or document default).
+    pub fn effective_note_options(&self) -> NoteOptions {
+        self.doc.note_options_at(self.caret.block)
+    }
+
+    /// Sets or clears the per-section footnote/endnote settings override on the
+    /// caret's section (one undoable step).
+    pub fn set_section_note_options(&mut self, opts: Option<NoteOptions>) -> bool {
+        let opts = opts.map(|mut o| {
+            o.footnote.start = o.footnote.start.clamp(1, MAX_LIST_START);
+            o.endnote.start = o.endnote.start.clamp(1, MAX_LIST_START);
+            o
+        });
+        let k = self.section_start(self.caret.block);
+        let Some(q) = self.doc.para(k) else { return false };
+        let old = q.props.section;
+        let base = old.unwrap_or_default();
+        let new = Section { notes: opts, ..base };
+        if old == Some(new) || (old.is_none() && new == Section::default()) {
+            return false;
+        }
+        let mut props = q.props.clone();
+        props.section = if k == 0 && new == Section::default() { None } else { Some(new) };
+        let op = TextOp::SetPara { block: k as u32, style: q.style, props };
+        self.apply("Section Note Settings", vec![op], Kind::Other);
         true
     }
 
@@ -6367,6 +6517,125 @@ pub(crate) mod tests {
         assert!(e.undo());
         assert!(e.goto_bookmark("dest"));
         assert_eq!(e.caret.block, 1);
+    }
+
+    #[test]
+    fn broader_xrefs_follow_and_note_settings_undo_redo() {
+        use officina_text::fields::XrefKind;
+        use officina_text::model::{NoteNumFormat, NoteOptions, NoteRestart, NoteSeparator, NoteSettings};
+
+        let mut d = TextDoc::new();
+        d.blocks.remove(0);
+        let h1 = d.styles.by_name("Heading 1").unwrap();
+        d.push_para("Overview", h1, vec![]);
+        for s in ["Alpha step", "Beta step", "Note anchor.", "Refs: "] {
+            d.push_para(s, 0, vec![]);
+        }
+        let mut e = Editor::new(d, Rc::new(FixedFonts));
+        // Bookmark on block 0.
+        e.set_caret(Pos::new(0, 0), false);
+        assert!(e.insert_bookmark("intro_bm"));
+
+        // Numbered list on blocks 1..=2.
+        e.anchor = Pos::new(1, 0);
+        e.caret = Pos::new(2, 4);
+        e.toggle_list(ListKind::Numbered);
+
+        // Caption inserted after block 2 -> lands at block 3.
+        e.set_caret(Pos::new(2, 0), false);
+        e.insert_caption(CaptionKind::Figure);
+        e.insert("Architecture");
+
+        // Footnote & endnote on block 4 ("Note anchor.").
+        e.set_caret(Pos::new(4, 11), false);
+        let fn_id = e.insert_note(NoteKind::Foot, "Footnote detail").unwrap();
+        let en_id = e.insert_note(NoteKind::End, "Endnote detail").unwrap();
+
+        // Enumerate targets for every XrefKind.
+        assert_eq!(e.xref_targets(XrefKind::Heading).len(), 1);
+        assert_eq!(e.xref_targets(XrefKind::Bookmark).len(), 1);
+        assert_eq!(e.xref_targets(XrefKind::Caption).len(), 1);
+        assert_eq!(e.xref_targets(XrefKind::NumberedItem).len(), 2);
+        assert_eq!(e.xref_targets(XrefKind::Footnote).len(), 1);
+        assert_eq!(e.xref_targets(XrefKind::Endnote).len(), 1);
+
+        let bm_blk = e.xref_targets(XrefKind::Bookmark)[0].block;
+        let cap_blk = e.xref_targets(XrefKind::Caption)[0].block;
+        let num_blk = e.xref_targets(XrefKind::NumberedItem)[1].block;
+        let fn_t = e.xref_targets(XrefKind::Footnote)[0].note.unwrap();
+        let en_t = e.xref_targets(XrefKind::Endnote)[0].note.unwrap();
+        assert_eq!((fn_t, en_t), (fn_id, en_id));
+
+        // Invalid NoteRef is rejected.
+        assert!(!e.insert_field(Field::NoteRef(999)));
+
+        // Insert fields in the last paragraph (block 5: "Refs: ").
+        e.set_caret(Pos::new(5, 6), false);
+        assert!(e.insert_field(Field::TextRef(bm_blk)));
+        e.insert(" ");
+        assert!(e.insert_field(Field::TextRef(cap_blk)));
+        e.insert(" ");
+        assert!(e.insert_field(Field::NumRef(num_blk)));
+        e.insert(" ");
+        assert!(e.insert_field(Field::NoteRef(fn_id)));
+        e.insert(" ");
+        assert!(e.insert_field(Field::NoteRef(en_id)));
+        while !e.paginate(Duration::from_secs(5)) {}
+
+        let p = e.doc.para(5).unwrap();
+        let fields = e.doc.fields_in(p);
+        assert_eq!(fields.len(), 5);
+        assert_eq!(e.doc.field_text(fields[0].1), "Overview");
+        assert_eq!(e.doc.field_text(fields[1].1), "Figure 1: Architecture");
+        assert_eq!(e.doc.field_text(fields[2].1), "2.");
+        assert_eq!(e.doc.field_text(fields[3].1), "1");
+        assert_eq!(e.doc.field_text(fields[4].1), "i");
+
+        // Follow NumRef -> jumps to numbered item block 2.
+        assert_eq!(e.follow_at(Pos::new(5, fields[2].0)), Some(Follow::Xref(2)));
+        assert_eq!(e.caret, Pos::new(2, 0));
+        // Follow NoteRef -> jumps to exact note anchor offset on block 4.
+        let anchor_pos = e.doc.anchor_of(fn_id).unwrap();
+        assert_eq!(e.follow_at(Pos::new(5, fields[3].0)), Some(Follow::Xref(anchor_pos.0)));
+        assert_eq!(e.caret, Pos::new(anchor_pos.0, anchor_pos.1));
+
+        // Update document-wide note settings and verify labels + NoteRef update + undo.
+        let custom = NoteOptions {
+            footnote: NoteSettings {
+                format: NoteNumFormat::Symbol,
+                start: 1,
+                restart: NoteRestart::Continuous,
+                separator: NoteSeparator::Double,
+            },
+            endnote: NoteSettings {
+                format: NoteNumFormat::UpperLetter,
+                start: 3,
+                restart: NoteRestart::Continuous,
+                separator: NoteSeparator::FullWidth,
+            },
+        };
+        assert!(e.set_note_options(custom));
+        assert!(!e.set_note_options(custom));
+        assert_eq!(e.doc.note_label(fn_id), "*");
+        assert_eq!(e.doc.note_label(en_id), "C");
+        assert_eq!(e.doc.field_text(Field::NoteRef(fn_id)), "*");
+        assert_eq!(e.doc.field_text(Field::NoteRef(en_id)), "C");
+
+        // Section-level note override and undo.
+        e.set_caret(Pos::new(4, 0), false);
+        let mut sec_opts = custom;
+        sec_opts.footnote.format = NoteNumFormat::UpperRoman;
+        sec_opts.footnote.start = 4;
+        assert!(e.set_section_note_options(Some(sec_opts)));
+        assert_eq!(e.section_note_options(), Some(sec_opts));
+        assert_eq!(e.doc.note_label(fn_id), "IV");
+        assert!(e.undo());
+        assert_eq!(e.section_note_options(), None);
+        assert_eq!(e.doc.note_label(fn_id), "*");
+        assert!(e.undo());
+        assert_eq!(e.note_options(), NoteOptions::default());
+        assert_eq!(e.doc.note_label(fn_id), "1");
+        assert_eq!(e.doc.note_label(en_id), "i");
     }
 }
 

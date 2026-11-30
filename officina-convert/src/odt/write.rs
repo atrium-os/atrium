@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io;
 
-use officina_text::model::{CaptionKind, Border, BorderStyle, ListDef, ListLevel, NumFormat, LineRestart, AttrId, Caps, EFFECT_OUTLINE, EFFECT_SHADOW, EFFECT_EMBOSS, EFFECT_ENGRAVE, ArrowEnd, Dash, Geom, ShapeData, ShapeLine, TextAnchor, MAX_GROUP_DEPTH, MAX_GROUP_SHAPES, Float, HAlign, Rel, Wrap, Section, SectionStart, BlockId, Field, Leader, TabAlign, RevId, Align, CharAttrs, CommentId, HeaderFooter, LineSpacing, ListKind, NoteKind, Para, ParaProps, StyleKind, TextDoc, VertAlign, HEADER_FROM_EDGE, OBJECT_CHAR};
+use officina_text::model::{CaptionKind, Border, BorderStyle, ListDef, ListLevel, NumFormat, LineRestart, AttrId, Caps, EFFECT_OUTLINE, EFFECT_SHADOW, EFFECT_EMBOSS, EFFECT_ENGRAVE, ArrowEnd, Dash, Geom, ShapeData, ShapeLine, TextAnchor, MAX_GROUP_DEPTH, MAX_GROUP_SHAPES, Float, HAlign, Rel, Wrap, Section, SectionStart, BlockId, Field, Leader, TabAlign, RevId, Align, CharAttrs, CommentId, HeaderFooter, LineSpacing, ListKind, NoteKind, NoteNumFormat, NoteOptions, NoteRestart, NoteSeparator, NoteSettings, Para, ParaProps, StyleKind, TextDoc, VertAlign, HEADER_FROM_EDGE, OBJECT_CHAR};
 
 use crate::xml::esc;
 use crate::zip::ZipWriter;
@@ -913,21 +913,34 @@ impl Out<'_> {
                     let _ = write!(inner, r#"<text:sequence text:name="{name}" text:ref-name="seq{}_{}" text:formula="ooow:{name}+1" style:num-format="1">{number}</text:sequence>"#, p.id, offset);
                 }
                 if let (true, Some(f)) = (i < piece.len(), attrs.field) {
-                    let (fmt, t) = match f {
-                        Field::PageRef(t) => ("page", t),
-                        Field::TextRef(t) => ("text", t),
-                    };
-                    let _ = write!(inner, r#"<text:bookmark-ref text:reference-format="{fmt}" text:ref-name="{}">"#, ref_name(t));
-                    Self::text(&doc.field_text(f), &mut inner);
-                    inner += "</text:bookmark-ref>";
+                    match f {
+                        Field::PageRef(t) | Field::TextRef(t) | Field::NumRef(t) => {
+                            let fmt = match f {
+                                Field::PageRef(_) => "page",
+                                Field::TextRef(_) => "text",
+                                Field::NumRef(_) => "number",
+                                Field::NoteRef(_) => unreachable!(),
+                            };
+                            let _ = write!(inner, r#"<text:bookmark-ref text:reference-format="{fmt}" text:ref-name="{}">"#, ref_name(t));
+                            Self::text(&doc.field_text(f), &mut inner);
+                            inner += "</text:bookmark-ref>";
+                        }
+                        Field::NoteRef(nid) => {
+                            let kind = doc.notes.get(nid).map_or(NoteKind::Foot, |n| n.kind);
+                            let (class, pre) = if kind == NoteKind::End { ("endnote", "edn") } else { ("footnote", "ftn") };
+                            let _ = write!(inner, r#"<text:note-ref text:note-class="{class}" text:reference-format="text" text:ref-name="{pre}{}">"#, nid + 1);
+                            Self::text(&doc.field_text(f), &mut inner);
+                            inner += "</text:note-ref>";
+                        }
+                    }
                 }
                 if i < piece.len() && attrs.object.is_none() {
                     // A note: its number and text, in place.
                     if let (Some(id), 0) = (attrs.note, self.in_note) {
-                        if let (Some(&(kind, n)), Some(note)) = (self.doc.note_numbers().get(&id), self.doc.notes.get(id)) {
+                        if let (Some(&(kind, _)), Some(note)) = (self.doc.note_numbers().get(&id), self.doc.notes.get(id)) {
                             let (class, pre) = if kind == NoteKind::Foot { ("footnote", "ftn") } else { ("endnote", "edn") };
-                            let label = officina_text::model::note_label(kind, n);
-                            let _ = write!(inner, r#"<text:note text:id="{pre}{n}" text:note-class="{class}"><text:note-citation>{label}</text:note-citation><text:note-body>"#);
+                            let label = self.doc.note_label(id);
+                            let _ = write!(inner, r#"<text:note text:id="{pre}{}" text:note-class="{class}"><text:note-citation>{}</text:note-citation><text:note-body>"#, id + 1, esc(&label));
                             self.in_note += 1;
                             for q in &note.paras {
                                 let mut q = q.clone();
@@ -1263,7 +1276,7 @@ pub fn write<W: io::Write>(doc: &TextDoc, out: W) -> io::Result<W> {
     }
     for bl in doc.blocks.iter() {
         if let Some(p) = bl.as_para() {
-            o.targets.extend(doc.fields_in(p).into_iter().map(|f| f.1.target()));
+            o.targets.extend(doc.fields_in(p).into_iter().filter_map(|f| f.1.block_target()));
         }
     }
     // Comments: each anchored one's start and end; its replies right after its start.
@@ -1307,11 +1320,12 @@ pub fn write<W: io::Write>(doc: &TextDoc, out: W) -> io::Result<W> {
     for (i, &(from, x)) in secs.iter().enumerate() {
         let to = secs.get(i + 1).map_or(n, |s| s.0);
         let next_continuous = secs.get(i + 1).is_some_and(|s| s.1.start == SectionStart::Continuous);
-        let wrap = x.columns > 1 || x.rule;
+        let wrap = x.columns > 1 || x.rule || x.notes.is_some();
         if wrap {
             let sep = if x.rule { r##"<style:column-sep style:width="0.0071in" style:color="#000000" style:height="100%" style:vertical-align="top"/>"## } else { "" };
+            let notes_xml = x.notes.map(|no| format!("{}{}", odf_note_config_xml(NoteKind::Foot, no.footnote), odf_note_config_xml(NoteKind::End, no.endnote))).unwrap_or_default();
             // Columns balance only above a continuous break, as on screen.
-            let _ = write!(o.auto, r#"<style:style style:name="Sect{i}" style:family="section"><style:section-properties text:dont-balance-text-columns="{}"><style:columns fo:column-count="{}" fo:column-gap="{}">{sep}</style:columns></style:section-properties></style:style>"#, !next_continuous, x.columns, pt(x.gap as i64));
+            let _ = write!(o.auto, r#"<style:style style:name="Sect{i}" style:family="section"><style:section-properties text:dont-balance-text-columns="{}"><style:columns fo:column-count="{}" fo:column-gap="{}">{sep}</style:columns>{notes_xml}</style:section-properties></style:style>"#, !next_continuous, x.columns, pt(x.gap as i64));
             let _ = write!(body, r#"<text:section text:style-name="Sect{i}" text:name="Section{}">"#, i + 1);
         }
         let mut b = from;
@@ -1409,6 +1423,10 @@ pub fn write<W: io::Write>(doc: &TextDoc, out: W) -> io::Result<W> {
     if let Some(n) = doc.settings.line_numbers {
         let offset = if n.distance > 0 { format!(r#" text:offset="{}""#, pt(n.distance as i64)) } else { String::new() };
         let _ = write!(defaults, r#"<text:linenumbering-configuration text:number-lines="true" text:increment="{}"{offset} style:num-format="1" text:number-position="left" text:restart-on-page="{}"/>"#, n.count_by, n.restart == LineRestart::Page);
+    }
+    if doc.settings.notes != NoteOptions::default() {
+        defaults += &odf_note_config_xml(NoteKind::Foot, doc.settings.notes.footnote);
+        defaults += &odf_note_config_xml(NoteKind::End, doc.settings.notes.endnote);
     }
 
     // The page: ODF's header and footer sit inside the margins, so the page
@@ -1606,4 +1624,32 @@ fn split_page_breaks(p: &Para) -> Vec<Para> {
         from = to + 1;
     }
     out
+}
+
+/// Emit a `<text:notes-configuration>` element for `kind` and `s`.
+fn odf_note_config_xml(kind: NoteKind, s: NoteSettings) -> String {
+    let class = if kind == NoteKind::End { "endnote" } else { "footnote" };
+    let fmt = match s.format {
+        NoteNumFormat::Decimal => "1",
+        NoteNumFormat::LowerRoman => "i",
+        NoteNumFormat::UpperRoman => "I",
+        NoteNumFormat::LowerLetter => "a",
+        NoteNumFormat::UpperLetter => "A",
+        NoteNumFormat::Symbol => "*",
+    };
+    let at = match s.restart {
+        NoteRestart::Continuous => "document",
+        NoteRestart::Section => "chapter",
+        NoteRestart::Page => "page",
+    };
+    let sep = match s.separator {
+        NoteSeparator::Standard => "standard",
+        NoteSeparator::FullWidth => "full",
+        NoteSeparator::Double => "double",
+        NoteSeparator::None => "none",
+    };
+    format!(
+        r#"<text:notes-configuration text:note-class="{class}" style:num-format="{fmt}" text:start-value="{}" text:start-numbering-at="{at}" officina:separator="{sep}"/>"#,
+        s.start.saturating_sub(1)
+    )
 }
