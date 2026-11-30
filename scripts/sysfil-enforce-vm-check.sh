@@ -32,19 +32,19 @@ CLANG="${CLANG:-/opt/homebrew/opt/llvm/bin/clang}"
 LD_LLD="${LD_LLD:-/opt/homebrew/bin/ld.lld}"
 LLVM_STRIP="${LLVM_STRIP:-/opt/homebrew/opt/llvm/bin/llvm-strip}"
 POL="$ROOT/etc/jaild.policy.toml"
-CLASSES="calendar-store develop fenestrad fuse-server terminal usb-driver"
+CLASSES="app calendar-store develop device fenestrad fuse-server networked renderer share-server terminal usb-driver"
 
-# 20 checks:
+# 30 checks:
 #   1  prerequisites
 #   2  cross-build (sysfil-enforce-test + sysfil-probe)
 #   3  security.jail.param.sysfil.mode present
-#   4-15  6 promoted classes * (probe mode=2 & denied=0, positive+negative enforce & seen.*)
-#   16 immutability (jail -m cannot change sysfil.mode)
-#   17 inherit-and-narrow (child jail cannot loosen mode=2 to 1)
-#   18 policy default log mode (app resolves to sysfil.mode=1)
-#   19 clean PSCI SYSTEM_OFF poweroff
-#   20 disposable vm.raw cleanup via disposable-vm-cleanup.py
-gate_begin sysfil-enforce 20
+#   4-25  11 promoted classes * (probe mode=2 & denied=0, positive+negative enforce & seen.*)
+#   26 immutability (jail -m cannot change sysfil.mode)
+#   27 inherit-and-narrow (child jail cannot loosen mode=2 to 1)
+#   28 policy default enforce mode (base resolves to sysfil.mode=2)
+#   29 clean PSCI SYSTEM_OFF poweroff
+#   30 disposable vm.raw cleanup via disposable-vm-cleanup.py
+gate_begin sysfil-enforce 30
 
 [ -x "$VAAHANA_BIN" ] || gate_abort "VAAHANA_BIN missing or not executable: $VAAHANA_BIN"
 [ -f "$VAAHANA_UEFI" ] || gate_abort "VAAHANA_UEFI missing: $VAAHANA_UEFI"
@@ -71,11 +71,11 @@ PROBE_BIN="$ROOT/scripts/sysfil/sysfil-probe/target/aarch64-unknown-freebsd/rele
 ok "cross-build sysfil-enforce-test and sysfil-probe (aarch64-unknown-freebsd)"
 
 # Resolve every class using resolve-profile.py with NO mode override so the
-# test directly proves [sysfil_class_modes] promotes these classes to mode=2
-# while [sysfil] mode=1 keeps `app` in log mode.
+# test directly proves [sysfil] mode=2 and [sysfil_class_modes] enforce
+# mode=2 across all 11 classes and the base profile.
 PARAMS_FILE="$EVIDENCE_DIR/resolved-params.sh"
 : > "$PARAMS_FILE"
-for cls in $CLASSES app; do
+for cls in $CLASSES base; do
     p=$(python3 -I "$ROOT/scripts/sysfil/resolve-profile.py" "$POL" "$cls") \
         || gate_abort "resolve-profile.py failed for $cls"
     var=$(printf '%s' "$cls" | tr '-' '_')
@@ -262,7 +262,7 @@ try:
             for cls in CLASSES:
                 var = cls.replace("-", "_")
                 j = f"sf_{var}"
-                net_args = "ip4=inherit ip6=inherit" if cls in ("terminal", "develop") else ""
+                net_args = "ip4=inherit ip6=inherit" if cls in ("networked", "share-server", "terminal", "develop") else ""
                 probe_cmd = (
                     f". /var/tmp/sysfil-test/resolved-params.sh && "
                     f"eval \"P=\\$PARAMS_{var}\" && "
@@ -345,22 +345,23 @@ try:
             else:
                 rows.append(("inherit_and_narrow", 1, inh_out.strip().replace("\r", "").replace("\n", " | ")))
 
-            # Policy default mode=1: `app` remains in log mode (`mode=1`) until learned.
-            app_cmd = (
+            # Policy default mode=2: `base` (with no [sysfil_class_modes] entry)
+            # resolves to enforcing mode (`mode=2`) via [sysfil] mode=2.
+            base_cmd = (
                 ". /var/tmp/sysfil-test/resolved-params.sh && "
-                "jail -r sf_app >/dev/null 2>&1 || true; "
-                "jail -c name=sf_app path=/ persist $PARAMS_app >/dev/null && "
-                "M=$(jls -j sf_app -h sysfil.mode | tail -1) && "
-                "jexec -U nobody sf_app /var/tmp/sysfil-test/sysfil-probe && "
-                "D=$(jls -j sf_app -h sysfil.denied | tail -1) && "
-                "echo \"APP_RES mode=$M denied=$D\"; "
-                "jail -r sf_app >/dev/null 2>&1 || true"
+                "jail -r sf_base >/dev/null 2>&1 || true; "
+                "jail -c name=sf_base path=/ persist $PARAMS_base >/dev/null && "
+                "M=$(jls -j sf_base -h sysfil.mode | tail -1) && "
+                "jexec -U nobody sf_base /var/tmp/sysfil-test/sysfil-probe && "
+                "D=$(jls -j sf_base -h sysfil.denied | tail -1) && "
+                "echo \"BASE_RES mode=$M denied=$D\"; "
+                "jail -r sf_base >/dev/null 2>&1 || true"
             )
-            app_out = send_cmd(proc, reader, app_cmd, "APP", 60)
-            if "sysfil-probe ok" in app_out and "APP_RES mode=1 denied=0" in app_out:
-                rows.append(("app_stays_log_mode", 0, "mode=1, sysfil-probe ok, sysfil.denied=0"))
+            base_out = send_cmd(proc, reader, base_cmd, "BASE", 60)
+            if "sysfil-probe ok" in base_out and "BASE_RES mode=2 denied=0" in base_out:
+                rows.append(("policy_default_enforce_mode", 0, "base mode=2, sysfil-probe ok, sysfil.denied=0"))
             else:
-                rows.append(("app_stays_log_mode", 1, app_out.strip().replace("\r", "").replace("\n", " | ")))
+                rows.append(("policy_default_enforce_mode", 1, base_out.strip().replace("\r", "").replace("\n", " | ")))
 
         proc.stdin.write(b"shutdown -p now\r")
         proc.stdin.flush()

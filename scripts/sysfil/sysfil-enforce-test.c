@@ -4,13 +4,16 @@
  *
  * usage: sysfil-enforce-test <class>
  *   where <class> is one of:
- *     calendar-store, develop, fenestrad, fuse-server, terminal, usb-driver
+ *     app, calendar-store, develop, device, fenestrad, fuse-server,
+ *     networked, renderer, share-server, terminal, usb-driver
  */
 #include <sys/types.h>
 #include <sys/eventfd.h>
 #include <sys/filio.h>
 #include <sys/ioctl.h>
 #include <sys/ktrace.h>
+#include <sys/mman.h>
+#include <sys/procdesc.h>
 #include <sys/ptrace.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -26,12 +29,16 @@
 #include <termios.h>
 #include <unistd.h>
 
-#define IOC_DIOCGSECTORSIZE 0x40046480UL
-#define IOC_DIOCGMEDIASIZE  0x40086481UL
-#define IOC_FIOSSHMLPGCNF   0x80306664UL
-#define IOC_USB_FS_START    0x800155c0UL
-#define IOC_USB_SET_PWR     0x80045580UL
-#define OPT_IPV6_MSFILTER   74
+#define IOC_DIOCGSECTORSIZE   0x40046480UL
+#define IOC_DIOCGMEDIASIZE    0x40086481UL
+#define IOC_FIOSSHMLPGCNF     0x80306664UL
+#define IOC_HIDIOCGRAWINFO    0x40085520UL
+#define IOC_HIDIOCGRAWNAME128 0x40805521UL
+#define IOC_USB_GET_DEVINFO   0x41705570UL
+#define IOC_SIOCGIFAFLAG_IN6  0xc1206949UL
+#define IOC_USB_FS_START      0x800155c0UL
+#define IOC_USB_SET_PWR       0x80045580UL
+#define OPT_IPV6_MSFILTER     74
 
 static int fails = 0;
 
@@ -67,6 +74,37 @@ check_not_eperm(const char *name, int rc)
 		printf("  FAIL %s (blocked by sysfil EPERM)\n", name);
 		fails++;
 	}
+}
+
+static void
+check_not_enosys(const char *name, int rc)
+{
+	if (rc == 0 || errno != ENOSYS) {
+		printf("  ok %s (passed sysfil, rc=%d errno=%d)\n", name, rc, rc < 0 ? errno : 0);
+	} else {
+		printf("  FAIL %s (blocked by sysfil ENOSYS)\n", name);
+		fails++;
+	}
+}
+
+static void
+test_pdfork_ok(const char *name)
+{
+	int fdp = -1;
+	pid_t pid;
+
+	errno = 0;
+	pid = pdfork(&fdp, 0);
+	if (pid < 0) {
+		printf("  FAIL %s (pdfork failed errno=%d: %s)\n", name, errno, strerror(errno));
+		fails++;
+		return;
+	}
+	if (pid == 0)
+		_exit(0);
+	if (fdp >= 0)
+		close(fdp);
+	printf("  ok %s\n", name);
 }
 
 static void
@@ -139,7 +177,107 @@ main(int argc, char **argv)
 	errno = 0;
 	check_errno("deny: socket(AF_ROUTE)", socket(AF_ROUTE, SOCK_RAW, 0), EAFNOSUPPORT);
 
-	if (strcmp(cls, "calendar-store") == 0 || strcmp(cls, "fenestrad") == 0) {
+	if (strcmp(cls, "app") == 0 || strcmp(cls, "renderer") == 0) {
+		int shmfd;
+		errno = 0;
+		shmfd = shm_open(SHM_ANON, O_RDWR | O_CREAT, 0600);
+		check_ok("allow: shm_open(SHM_ANON)", shmfd >= 0);
+		if (shmfd >= 0)
+			close(shmfd);
+		errno = 0;
+		check_errno("deny: fork()", (int)fork(), ENOSYS);
+		errno = 0;
+		check_errno("deny: mlockall()", mlockall(MCL_CURRENT), ENOSYS);
+		errno = 0;
+		check_errno("deny: ptrace(PT_TRACE_ME)", ptrace(PT_TRACE_ME, 0, NULL, 0), ENOSYS);
+		errno = 0;
+		check_errno("deny: ioctl(TIOCSCTTY)", ioctl(pfd[0], TIOCSCTTY, 0), EPERM);
+		errno = 0;
+		check_errno("deny: getsockopt(SO_ACCEPTCONN)",
+		    getsockopt(usock, SOL_SOCKET, SO_ACCEPTCONN, &n, &slen), EPERM);
+		errno = 0;
+		check_errno("deny: socket(AF_INET)", socket(AF_INET, SOCK_STREAM, 0), EAFNOSUPPORT);
+	} else if (strcmp(cls, "device") == 0) {
+		errno = 0;
+		check_not_eperm("allow: ioctl(HIDIOCGRAWINFO)", ioctl(pfd[0], IOC_HIDIOCGRAWINFO, buf));
+		errno = 0;
+		check_not_eperm("allow: ioctl(HIDIOCGRAWNAME_128)", ioctl(pfd[0], IOC_HIDIOCGRAWNAME128, buf));
+		errno = 0;
+		check_not_eperm("allow: ioctl(USB_GET_DEVICEINFO)", ioctl(pfd[0], IOC_USB_GET_DEVINFO, buf));
+		errno = 0;
+		check_errno("deny: fork()", (int)fork(), ENOSYS);
+		errno = 0;
+		check_errno("deny: ptrace(PT_TRACE_ME)", ptrace(PT_TRACE_ME, 0, NULL, 0), ENOSYS);
+		errno = 0;
+		check_errno("deny: ioctl(USB_FS_START)", ioctl(pfd[0], IOC_USB_FS_START, &n), EPERM);
+		errno = 0;
+		check_errno("deny: ioctl(DIOCGMEDIASIZE)", ioctl(pfd[0], IOC_DIOCGMEDIASIZE, &u64), EPERM);
+		errno = 0;
+		check_errno("deny: socket(AF_INET)", socket(AF_INET, SOCK_STREAM, 0), EAFNOSUPPORT);
+	} else if (strcmp(cls, "networked") == 0) {
+		int nlsock = -1;
+		test_pdfork_ok("allow: pdfork()");
+		errno = 0;
+		isock = socket(AF_INET, SOCK_STREAM, 0);
+		check_ok("allow: socket(AF_INET)", isock >= 0);
+		if (isock >= 0) {
+			errno = 0;
+			check_ok("allow: setsockopt(TCP_NODELAY)",
+			    setsockopt(isock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) == 0);
+			errno = 0;
+			check_ok("allow: setsockopt(IP_TOS)",
+			    setsockopt(isock, IPPROTO_IP, IP_TOS, &one, sizeof(one)) == 0);
+		}
+		errno = 0;
+		i6sock = socket(AF_INET6, SOCK_STREAM, 0);
+		check_ok("allow: socket(AF_INET6)", i6sock >= 0);
+		errno = 0;
+		nlsock = socket(AF_NETLINK, SOCK_RAW, 0);
+		check_ok("allow: socket(AF_NETLINK)", nlsock >= 0);
+		if (nlsock >= 0)
+			close(nlsock);
+		errno = 0;
+		check_not_eperm("allow: ioctl(SIOCGIFAFLAG_IN6)",
+		    ioctl(i6sock >= 0 ? i6sock : usock, IOC_SIOCGIFAFLAG_IN6, buf));
+		errno = 0;
+		check_errno("deny: fork()", (int)fork(), ENOSYS);
+		errno = 0;
+		check_errno("deny: ptrace(PT_TRACE_ME)", ptrace(PT_TRACE_ME, 0, NULL, 0), ENOSYS);
+		errno = 0;
+		check_errno("deny: ioctl(TIOCSCTTY)", ioctl(pfd[0], TIOCSCTTY, 0), EPERM);
+		errno = 0;
+		check_errno("deny: ioctl(DIOCGMEDIASIZE)", ioctl(pfd[0], IOC_DIOCGMEDIASIZE, &u64), EPERM);
+		errno = 0;
+		check_errno("deny: setsockopt(IPV6_MSFILTER)",
+		    setsockopt(i6sock >= 0 ? i6sock : usock, IPPROTO_IPV6, OPT_IPV6_MSFILTER, buf, 16), EPERM);
+	} else if (strcmp(cls, "share-server") == 0) {
+		test_fork_ok("allow: fork()+waitpid()", 0);
+		errno = 0;
+		check_not_enosys("allow: mlockall()", mlockall(MCL_CURRENT));
+		errno = 0;
+		isock = socket(AF_INET, SOCK_STREAM, 0);
+		check_ok("allow: socket(AF_INET)", isock >= 0);
+		if (isock >= 0) {
+			errno = 0;
+			check_ok("allow: setsockopt(TCP_NODELAY)",
+			    setsockopt(isock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) == 0);
+			errno = 0;
+			check_errno("deny: setsockopt(IP_TTL)",
+			    setsockopt(isock, IPPROTO_IP, IP_TTL, &one, sizeof(one)), EPERM);
+		}
+		errno = 0;
+		i6sock = socket(AF_INET6, SOCK_STREAM, 0);
+		check_ok("allow: socket(AF_INET6)", i6sock >= 0);
+		errno = 0;
+		check_errno("deny: ptrace(PT_TRACE_ME)", ptrace(PT_TRACE_ME, 0, NULL, 0), ENOSYS);
+		errno = 0;
+		check_errno("deny: ioctl(DIOCGMEDIASIZE)", ioctl(pfd[0], IOC_DIOCGMEDIASIZE, &u64), EPERM);
+		errno = 0;
+		check_errno("deny: ioctl(TIOCSCTTY)", ioctl(pfd[0], TIOCSCTTY, 0), EPERM);
+		errno = 0;
+		check_errno("deny: setsockopt(IPV6_MSFILTER)",
+		    setsockopt(i6sock >= 0 ? i6sock : usock, IPPROTO_IPV6, OPT_IPV6_MSFILTER, buf, 16), EPERM);
+	} else if (strcmp(cls, "calendar-store") == 0 || strcmp(cls, "fenestrad") == 0) {
 		errno = 0;
 		check_ok("allow: getsockopt(SO_ACCEPTCONN)",
 		    getsockopt(usock, SOL_SOCKET, SO_ACCEPTCONN, &n, &slen) == 0);

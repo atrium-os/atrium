@@ -942,10 +942,9 @@ sockets = [
 # accept-filter, reuseport-LB and KTLS socket options; largepage shm.
 # ---------------------------------------------------------------
 [sysfil]
-# 1 = log only, 2 = deny, 3 = deny + SIGSYS.  Log only until the profiles
-# have been run against the real apps (scripts/sysfil/learn.sh; the kernel
-# logs each missing call as "sysfil: ... would deny ..."); then 2.
-mode     = 1
+# 1 = log only, 2 = deny, 3 = deny + SIGSYS. Learned live against real
+# Atrium binaries on atrium-os FreeBSD 16 arm64 (docs/spec/jail-sysfil.md).
+mode     = 2
 required = false    # true once every launcher names a class
 
 [sysfil.profiles.base]
@@ -1092,13 +1091,14 @@ ioctls = [
 
 # Network share servers (network-shares.md §4.4 item 3): one per mounted
 # share, jailed with its own vnet. They hold /dev/fuse (opened by jaild) and
-# one TCP connection to the share's host: base plus inet/inet6 and the TCP
+# one TCP connection to the share's host: base plus inet/inet6, mlockall
+# (atrium-share-webdav keeps credential pages out of swap) and the TCP
 # keepalive options, no disk ioctls and none of networked's IP options.
 [sysfil.profiles.share-server]
 include  = ["base"]
-# The WebDAV server forks a dialer before entering Capsicum (HTTP servers
+# The WebDAV/SFTP server forks a dialer before entering Capsicum (HTTP servers
 # close idle connections; capability mode can't open new ones).
-syscalls = ["fork", "wait4"]
+syscalls = ["fork", "wait4", "mlockall"]
 families = ["inet", "inet6"]
 sockopts = [
     "6:1",          # TCP_NODELAY
@@ -1119,15 +1119,21 @@ include = ["base"]
 # its filter: hence the interface ioctls, netlink and the read-only module
 # queries (learnt in log mode, M0 gate). Setting flags or an address needs
 # PRIV_NET_* as the jail's root; the app's own user gets EPERM.
+# nuntiusd uses libcasper (cap_init() -> pdfork, setsid) before entering
+# Capsicum and getifaddrs(3) (SIOCGIFAFLAG_IN6 for IPv6 address flags).
 [sysfil.profiles.networked]
 include  = ["base"]
 families = ["inet", "inet6", "netlink"]
-syscalls = ["modstat", "modfnext", "modfind", "kldnext", "kldfirstmod", "kldstat", "kldfind"]
+syscalls = [
+    "modstat", "modfnext", "modfind", "kldnext", "kldfirstmod", "kldstat", "kldfind",
+    "pdfork", "setsid",
+]
 ioctls = [
     "0xc0206911",   # SIOCGIFFLAGS
     "0x80206910",   # SIOCSIFFLAGS (priv)
     "0x8020693c",   # SIOCSIFLLADDR (priv)
     "0xc0206920",   # SIOCGIFINDEX
+    "0xc1206949",   # SIOCGIFAFLAG_IN6 (getifaddrs)
 ]
 sockopts = [
     "6:1",          # TCP_NODELAY
@@ -1194,11 +1200,15 @@ ioctls = [
 # at the policy-wide mode) instead of refusing the policy.
 # ---------------------------------------------------------------
 [sysfil_class_modes]
-# Verified in deny mode across VM gates and/or audited down to every syscall,
-# ioctl, sockopt and address family used by the dedicated binary:
+# Verified in deny mode across VM gates and live atrium-os arm64 binary runs:
+app = 2
 calendar-store = 2
 develop = 2
+device = 2
 fenestrad = 2
 fuse-server = 2
+networked = 2
+renderer = 2
+share-server = 2
 terminal = 2
 usb-driver = 2
