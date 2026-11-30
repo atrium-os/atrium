@@ -31,6 +31,7 @@ use std::sync::Arc;
 use officina_core::container::{ContainerError, ContainerReader, ContainerWriter, DocKind, Limits};
 use officina_core::wire::{Reader, WireError, Writer};
 
+use crate::math::{AccentKind, Equation, MathNode, MathRunKind, MAX_EQUATION_DEPTH, MAX_EQUATION_NODES, MAX_MATH_GROUP_ITEMS, MAX_MATH_TEXT, MAX_MATRIX_COLS, MAX_MATRIX_ROWS};
 use crate::model::{BibSource, BibStyle, IndexEntry, SourceId, SourceKind, MAX_BIB_FIELD, MAX_BIB_SOURCES, MAX_BIB_TAG, MAX_BIB_YEAR, MAX_INDEX_TEXT, NoteNumFormat, NoteOptions, NoteRestart, NoteSeparator, NoteSettings, Bookmark, bookmark_name_ok, MAX_BOOKMARKS, MAX_BOOKMARK_NAME, TocOptions, TocStyle, CellBorders, CellLook, CellPad, RowLook, VAlign, TableBorders, TableLook, TableStyle, RegionLook, MAX_TABLES, MAX_TABLE_STYLES, MAX_CELL_PAD, MAX_TWIPS_TABLE, MAX_CELLS, Border, BorderStyle, ParaBorders, DropCap, DROP_CAP_LINES, MAX_BORDER_WIDTH, MAX_BORDER_SPACE, ListDef, ListLevel, NumFormat, MAX_LEVEL_TEXT, MAX_LIST_START, MAX_LIST_DEFS, LineNumbering, LineRestart, Settings, PageBorders, Watermark, MAX_WATERMARK_TEXT, Caps, MAX_SPACING, SCALE_RANGE, EFFECTS, Float, Wrap, Rel, HAlign, MAX_FLOAT_OFFSET, Section, SectionStart, MAX_COLUMNS, Comment, Field, CommentId, DelId, DelPiece, Deletion, FmtChange, RevId, Revision, MAX_DELETIONS, MAX_DELETION_TEXT, MAX_CONFLICTS, ConflictId, TabStop, TabAlign, Leader, MAX_TABS, MAX_REVISIONS, MAX_COMMENTS, MAX_COMMENT_TEXT, Note, NoteId, NoteKind, VertAlign, MAX_NOTES, MAX_NOTE_PARAS, MAX_MARGIN_PARAS, Align, AttrId, CellRef, HeaderFooter, ImageData, ObjectRef, MAX_OBJECT_TWIPS, ListKind, ListRef, MAX_LIST_LEVEL, Block, CharAttrs, LineSpacing, PageSetup, Para, ParaProps, Style, StyleKind, StyleSheet, TextDoc, MAX_STYLES};
 use crate::ops::{Fragment, TextOp};
 use crate::paginate::Checkpoint;
@@ -114,7 +115,7 @@ pub fn encode_attrs(w: &mut Writer, a: &CharAttrs) {
     }
     // Bit 15: a second mask follows (tracked deletions and formatting).
     let float = a.object.and_then(|o| o.float);
-    let ext = a.deleted.is_some() as u16 | (a.fmt.is_some() as u16) << 1 | (a.conflict.is_some() as u16) << 2 | (a.field.is_some() as u16) << 3 | (float.is_some() as u16) << 4 | (a.object.is_some_and(|o| o.shape) as u16) << 5 | (a.lang_ea.is_some() as u16) << 6 | ((look_mask(a) != 0) as u16) << 7 | (a.sequence.is_some() as u16) << 8 | (a.index_entry.is_some() as u16) << 9;
+    let ext = a.deleted.is_some() as u16 | (a.fmt.is_some() as u16) << 1 | (a.conflict.is_some() as u16) << 2 | (a.field.is_some() as u16) << 3 | (float.is_some() as u16) << 4 | (a.object.is_some_and(|o| o.shape) as u16) << 5 | (a.lang_ea.is_some() as u16) << 6 | ((look_mask(a) != 0) as u16) << 7 | (a.sequence.is_some() as u16) << 8 | (a.index_entry.is_some() as u16) << 9 | (a.equation.is_some() as u16) << 10;
     if ext != 0 {
         m |= 1 << 15;
     }
@@ -226,6 +227,9 @@ pub fn encode_attrs(w: &mut Writer, a: &CharAttrs) {
         w.str(&xe.main[..xe.main.floor_char_boundary(MAX_INDEX_TEXT)]);
         w.str(xe.sub.as_deref().map_or("", |s| &s[..s.floor_char_boundary(MAX_INDEX_TEXT)]));
     }
+    if let Some(eq) = &a.equation {
+        encode_equation(w, eq);
+    }
 }
 
 /// Which of the letters' look fields are set (ext bit 7's own mask).
@@ -236,7 +240,7 @@ fn look_mask(a: &CharAttrs) -> u8 {
 pub fn decode_attrs(r: &mut Reader) -> Result<CharAttrs, WireError> {
     let m = r.u16()?;
     let ext = if m >> 15 != 0 { r.u16()? } else { 0 };
-    if ext >> 10 != 0 || (m >> 15 != 0 && ext == 0) || (ext >> 4 & 3 != 0 && m & (1 << 10) == 0) {
+    if ext >> 11 != 0 || (m >> 15 != 0 && ext == 0) || (ext >> 4 & 3 != 0 && m & (1 << 10) == 0) {
         return Err(WireError::Invalid("attribute mask"));
     }
     let on = |i: u32| m & (1 << i) != 0;
@@ -447,7 +451,278 @@ pub fn decode_attrs(r: &mut Reader) -> Result<CharAttrs, WireError> {
         let entry = IndexEntry::new(main, (!sub.is_empty()).then_some(sub)).ok_or(WireError::Invalid("index entry"))?;
         a.index_entry = Some(entry);
     }
+    if ext & (1 << 10) != 0 {
+        if a.object.is_some() || a.note.is_some() || a.field.is_some() || a.sequence.is_some() || a.index_entry.is_some() {
+            return Err(WireError::Invalid("conflicting inline marker"));
+        }
+        a.equation = Some(Arc::new(decode_equation(r)?));
+    }
     Ok(a)
+}
+
+fn encode_equation(w: &mut Writer, eq: &Equation) {
+    w.u8(eq.display as u8);
+    encode_math_node(w, &eq.root);
+}
+
+fn encode_math_node(w: &mut Writer, n: &MathNode) {
+    match n {
+        MathNode::Empty => w.u8(0),
+        MathNode::Run { kind, text } => {
+            w.u8(1);
+            w.u8(*kind as u8);
+            w.str(&text[..text.floor_char_boundary(MAX_MATH_TEXT)]);
+        }
+        MathNode::Row(items) => {
+            w.u8(2);
+            let k = items.len().min(MAX_MATH_GROUP_ITEMS);
+            w.var(k as u64);
+            for item in &items[..k] {
+                encode_math_node(w, item);
+            }
+        }
+        MathNode::Frac { num, den, bar } => {
+            w.u8(3);
+            w.u8(*bar as u8);
+            encode_math_node(w, num);
+            encode_math_node(w, den);
+        }
+        MathNode::Sup { base, sup } => {
+            w.u8(4);
+            encode_math_node(w, base);
+            encode_math_node(w, sup);
+        }
+        MathNode::Sub { base, sub } => {
+            w.u8(5);
+            encode_math_node(w, base);
+            encode_math_node(w, sub);
+        }
+        MathNode::SubSup { base, sub, sup } => {
+            w.u8(6);
+            encode_math_node(w, base);
+            encode_math_node(w, sub);
+            encode_math_node(w, sup);
+        }
+        MathNode::Root { deg, base } => {
+            w.u8(7);
+            match deg {
+                None => w.u8(0),
+                Some(d) => {
+                    w.u8(1);
+                    encode_math_node(w, d);
+                }
+            }
+            encode_math_node(w, base);
+        }
+        MathNode::Delim { open, close, sep, items } => {
+            w.u8(8);
+            w.u32(*open as u32);
+            w.u32(*close as u32);
+            w.u32(sep.map_or(0, |c| c as u32));
+            let k = items.len().min(MAX_MATH_GROUP_ITEMS);
+            w.var(k as u64);
+            for item in &items[..k] {
+                encode_math_node(w, item);
+            }
+        }
+        MathNode::Nary { op, sub, sup, body } => {
+            w.u8(9);
+            w.u32(*op as u32);
+            w.u8((sub.is_some() as u8) | ((sup.is_some() as u8) << 1));
+            if let Some(s) = sub {
+                encode_math_node(w, s);
+            }
+            if let Some(s) = sup {
+                encode_math_node(w, s);
+            }
+            encode_math_node(w, body);
+        }
+        MathNode::Limits { base, under, over } => {
+            w.u8(10);
+            w.u8((under.is_some() as u8) | ((over.is_some() as u8) << 1));
+            encode_math_node(w, base);
+            if let Some(u) = under {
+                encode_math_node(w, u);
+            }
+            if let Some(o) = over {
+                encode_math_node(w, o);
+            }
+        }
+        MathNode::Accent { kind, base } => {
+            w.u8(11);
+            w.u8(*kind as u8);
+            encode_math_node(w, base);
+        }
+        MathNode::Matrix { rows } => {
+            w.u8(12);
+            let nr = rows.len().min(MAX_MATRIX_ROWS);
+            w.var(nr as u64);
+            for row in &rows[..nr] {
+                let nc = row.len().min(MAX_MATRIX_COLS);
+                w.var(nc as u64);
+                for cell in &row[..nc] {
+                    encode_math_node(w, cell);
+                }
+            }
+        }
+    }
+}
+
+fn decode_equation(r: &mut Reader) -> Result<Equation, WireError> {
+    let display = match r.u8()? {
+        0 => false,
+        1 => true,
+        _ => return Err(WireError::Invalid("equation display")),
+    };
+    let mut nodes = 0usize;
+    let root = decode_math_node(r, 1, &mut nodes)?;
+    let eq = Equation { display, root };
+    eq.validate().map_err(|_| WireError::Invalid("equation bounds"))?;
+    Ok(eq)
+}
+
+fn decode_math_char(r: &mut Reader, allow_zero: bool) -> Result<char, WireError> {
+    let v = r.u32()?;
+    if v == 0 && allow_zero {
+        return Ok('\0');
+    }
+    let ch = char::from_u32(v).ok_or(WireError::Invalid("equation char"))?;
+    if ch.is_control() {
+        return Err(WireError::Invalid("equation char"));
+    }
+    Ok(ch)
+}
+
+fn decode_math_node(r: &mut Reader, depth: usize, nodes: &mut usize) -> Result<MathNode, WireError> {
+    if depth > MAX_EQUATION_DEPTH {
+        return Err(WireError::Invalid("equation depth"));
+    }
+    *nodes += 1;
+    if *nodes > MAX_EQUATION_NODES {
+        return Err(WireError::Invalid("equation nodes"));
+    }
+    match r.u8()? {
+        0 => Ok(MathNode::Empty),
+        1 => {
+            let kind = match r.u8()? {
+                0 => MathRunKind::Ident,
+                1 => MathRunKind::Number,
+                2 => MathRunKind::Op,
+                3 => MathRunKind::Text,
+                _ => return Err(WireError::Invalid("equation run kind")),
+            };
+            let text = r.str("equation text", MAX_MATH_TEXT as u64)?;
+            if text.chars().any(char::is_control) {
+                return Err(WireError::Invalid("equation text"));
+            }
+            Ok(MathNode::Run { kind, text: Arc::from(text) })
+        }
+        2 => {
+            let n = r.count("equation items", MAX_MATH_GROUP_ITEMS as u64, 1)?;
+            let mut v = Vec::with_capacity(n);
+            for _ in 0..n {
+                v.push(decode_math_node(r, depth + 1, nodes)?);
+            }
+            Ok(MathNode::Row(v))
+        }
+        3 => {
+            let bar = match r.u8()? {
+                0 => false,
+                1 => true,
+                _ => return Err(WireError::Invalid("fraction bar")),
+            };
+            let num = Box::new(decode_math_node(r, depth + 1, nodes)?);
+            let den = Box::new(decode_math_node(r, depth + 1, nodes)?);
+            Ok(MathNode::Frac { num, den, bar })
+        }
+        4 => Ok(MathNode::Sup {
+            base: Box::new(decode_math_node(r, depth + 1, nodes)?),
+            sup: Box::new(decode_math_node(r, depth + 1, nodes)?),
+        }),
+        5 => Ok(MathNode::Sub {
+            base: Box::new(decode_math_node(r, depth + 1, nodes)?),
+            sub: Box::new(decode_math_node(r, depth + 1, nodes)?),
+        }),
+        6 => Ok(MathNode::SubSup {
+            base: Box::new(decode_math_node(r, depth + 1, nodes)?),
+            sub: Box::new(decode_math_node(r, depth + 1, nodes)?),
+            sup: Box::new(decode_math_node(r, depth + 1, nodes)?),
+        }),
+        7 => {
+            let has_deg = match r.u8()? {
+                0 => false,
+                1 => true,
+                _ => return Err(WireError::Invalid("root degree")),
+            };
+            let deg = if has_deg { Some(Box::new(decode_math_node(r, depth + 1, nodes)?)) } else { None };
+            let base = Box::new(decode_math_node(r, depth + 1, nodes)?);
+            Ok(MathNode::Root { deg, base })
+        }
+        8 => {
+            let open = decode_math_char(r, true)?;
+            let close = decode_math_char(r, true)?;
+            let sep_ch = decode_math_char(r, true)?;
+            let sep = (sep_ch != '\0').then_some(sep_ch);
+            let n = r.count("delim items", MAX_MATH_GROUP_ITEMS as u64, 1)?;
+            let mut items = Vec::with_capacity(n);
+            for _ in 0..n {
+                items.push(decode_math_node(r, depth + 1, nodes)?);
+            }
+            Ok(MathNode::Delim { open, close, sep, items })
+        }
+        9 => {
+            let op = decode_math_char(r, false)?;
+            let mask = r.u8()?;
+            if mask >> 2 != 0 {
+                return Err(WireError::Invalid("nary mask"));
+            }
+            let sub = if mask & 1 != 0 { Some(Box::new(decode_math_node(r, depth + 1, nodes)?)) } else { None };
+            let sup = if mask & 2 != 0 { Some(Box::new(decode_math_node(r, depth + 1, nodes)?)) } else { None };
+            let body = Box::new(decode_math_node(r, depth + 1, nodes)?);
+            Ok(MathNode::Nary { op, sub, sup, body })
+        }
+        10 => {
+            let mask = r.u8()?;
+            if mask >> 2 != 0 {
+                return Err(WireError::Invalid("limits mask"));
+            }
+            let base = Box::new(decode_math_node(r, depth + 1, nodes)?);
+            let under = if mask & 1 != 0 { Some(Box::new(decode_math_node(r, depth + 1, nodes)?)) } else { None };
+            let over = if mask & 2 != 0 { Some(Box::new(decode_math_node(r, depth + 1, nodes)?)) } else { None };
+            Ok(MathNode::Limits { base, under, over })
+        }
+        11 => {
+            let kind = match r.u8()? {
+                0 => AccentKind::Hat,
+                1 => AccentKind::Bar,
+                2 => AccentKind::Tilde,
+                3 => AccentKind::Vec,
+                4 => AccentKind::Dot,
+                5 => AccentKind::DDot,
+                6 => AccentKind::UnderBar,
+                _ => return Err(WireError::Invalid("accent kind")),
+            };
+            let base = Box::new(decode_math_node(r, depth + 1, nodes)?);
+            Ok(MathNode::Accent { kind, base })
+        }
+        12 => {
+            let nr = r.count("matrix rows", MAX_MATRIX_ROWS as u64, 1)?;
+            if nr == 0 {
+                return Err(WireError::Invalid("empty matrix"));
+            }
+            let mut rows = Vec::with_capacity(nr);
+            for _ in 0..nr {
+                let nc = r.count("matrix cols", MAX_MATRIX_COLS as u64, 1)?;
+                let mut row = Vec::with_capacity(nc);
+                for _ in 0..nc {
+                    row.push(decode_math_node(r, depth + 1, nodes)?);
+                }
+                rows.push(row);
+            }
+            Ok(MathNode::Matrix { rows })
+        }
+        _ => Err(WireError::Invalid("equation node")),
+    }
 }
 
 fn decode_caption_kind(r: &mut Reader) -> Result<crate::model::CaptionKind, WireError> {
@@ -3477,5 +3752,44 @@ mod tests {
         }
         // Most damage is caught by the checksums; none panics.
         assert!(ok < 3000);
+    }
+
+    #[test]
+    fn equations_round_trip_and_reject_deep_or_conflicting_wire() {
+        let mut d = TextDoc::new();
+        let eq1 = Arc::new(Equation::parse_linear_with("x = (-b ± √(b^2-4ac))/(2a)", true).unwrap());
+        let eq2 = Arc::new(Equation::parse_linear_with("∑_{i=1}^n i^2 + matrix(1, 0; 0, 1)", false).unwrap());
+        let a1 = d.attrs.intern(CharAttrs { equation: Some(eq1.clone()), ..Default::default() });
+        let a2 = d.attrs.intern(CharAttrs { equation: Some(eq2.clone()), ..Default::default() });
+        d.push_para(&format!("A {} B {}", crate::model::OBJECT_CHAR, crate::model::OBJECT_CHAR), 0, vec![(0, 0), (2, a1), (5, 0), (8, a2), (11, 0)]);
+
+        let bytes = save_to_vec(&d, &[]);
+        let back = load(&bytes).unwrap().doc;
+        let p = back.para(1).unwrap();
+        assert_eq!(back.attrs.get(p.attr_at(2)).equation.as_ref(), Some(&eq1));
+        assert_eq!(back.attrs.get(p.attr_at(8)).equation.as_ref(), Some(&eq2));
+
+        // Wire nesting > MAX_EQUATION_DEPTH (64) rejected.
+        let mut w = Writer::new();
+        w.u16(1 << 15);
+        w.u16(1 << 10);
+        w.u8(0); // inline
+        for _ in 0..=MAX_EQUATION_DEPTH {
+            w.u8(3); // Frac
+            w.u8(1); // bar
+            w.u8(0); // num = Empty
+        }
+        w.u8(0); // den = Empty
+        assert!(decode_attrs(&mut Reader::new(&w.into_bytes())).is_err());
+
+        // Conflicting equation + field rejected.
+        let mut cw = Writer::new();
+        cw.u16(1 << 15);
+        cw.u16((1 << 3) | (1 << 10));
+        cw.u8(0);
+        cw.var(1);
+        cw.u8(0);
+        cw.u8(0);
+        assert!(decode_attrs(&mut Reader::new(&cw.into_bytes())).is_err());
     }
 }

@@ -29,6 +29,7 @@ pub enum RefBarKind {
     Index,
     Citation,
     Bibliography,
+    Equation,
 }
 
 /// State of the active reference bar.
@@ -49,6 +50,10 @@ pub struct RefBar {
     pub note_kind: NoteKind,
     /// Whether Note Settings edits the current section's override (true) or the document (false).
     pub note_section: bool,
+    /// Whether Equation bar inserts as Display (true) or Inline (false).
+    pub eq_display: bool,
+    /// Existing equation position being edited, if any.
+    pub eq_pos: Option<(usize, u32)>,
     pub message: String,
 }
 
@@ -63,6 +68,8 @@ impl Default for RefBar {
             link_editing: false,
             note_kind: NoteKind::Foot,
             note_section: false,
+            eq_display: true,
+            eq_pos: None,
             message: String::new(),
         }
     }
@@ -90,6 +97,7 @@ pub struct RefUi {
     pub src_title: Mutable<TextEdit>,
     pub src_year: Mutable<TextEdit>,
     pub src_pub: Mutable<TextEdit>,
+    pub eq_linear: Mutable<TextEdit>,
 }
 
 impl Default for RefUi {
@@ -115,6 +123,7 @@ impl Default for RefUi {
             src_title: Mutable::new(TextEdit::new("")),
             src_year: Mutable::new(TextEdit::new("")),
             src_pub: Mutable::new(TextEdit::new("")),
+            eq_linear: Mutable::new(TextEdit::new("")),
         }
     }
 }
@@ -193,8 +202,34 @@ pub enum RefCmd {
     BibOpen,
     /// Insert or update the generated bibliography.
     BibApply,
+    /// Open `Insert ▸ Equation…` (or `Alt+=`) bar.
+    EquationOpen,
+    /// Insert or update the equation from linear form.
+    EquationApply,
+    /// Toggle between Display and Inline equation mode.
+    EquationDisplay,
+    /// Insert a linear-form snippet from [`EQ_SNIPPETS`].
+    EquationSnippet(usize),
     Close,
 }
+
+/// Quick symbol/template snippets on the Equation bar: `(button_label, linear_snippet)`.
+pub const EQ_SNIPPETS: [(&str, &str); 14] = [
+    ("a/b", "()/()"),
+    ("xⁿ", "^"),
+    ("xₙ", "_"),
+    ("√", "√()"),
+    ("ⁿ√", "root(n, )"),
+    ("∑", "∑_{i=1}^n "),
+    ("∫", "∫_a^b "),
+    ("∏", "∏_{i=1}^n "),
+    ("[∶]", "matrix(a, b; c, d)"),
+    ("±", "±"),
+    ("≠", "≠"),
+    ("≤", "≤"),
+    ("≥", "≥"),
+    ("∞", "∞"),
+];
 
 /// Leader choices in the TOC options bar.
 pub const TOC_LEADERS: [(&str, Leader); 4] = [
@@ -222,7 +257,7 @@ pub const NOTE_SEPARATORS: [(&str, NoteSeparator); 4] = [
 impl Write {
     pub(crate) fn ref_bar_height(&self) -> f32 {
         match self.refs.get_cloned().open {
-            Some(RefBarKind::Hyperlink | RefBarKind::NoteSettings | RefBarKind::Index | RefBarKind::Citation) => MARGIN_H,
+            Some(RefBarKind::Hyperlink | RefBarKind::NoteSettings | RefBarKind::Index | RefBarKind::Citation | RefBarKind::Equation) => MARGIN_H,
             Some(RefBarKind::Toc | RefBarKind::Bookmark | RefBarKind::Bibliography) => FIND_H,
             None => 0.0,
         }
@@ -555,6 +590,63 @@ impl Write {
                     rb.message = if had { "Bibliography is up to date.".into() } else { "Add a source first.".into() };
                 }
             }
+            RefCmd::EquationOpen => {
+                let cur = ed.borrow().equation_at_caret();
+                match cur {
+                    Some((pos, eq)) => {
+                        self.refs_ui.eq_linear.set(TextEdit::new(&eq.to_linear()));
+                        rb = RefBar {
+                            open: Some(RefBarKind::Equation),
+                            eq_display: eq.display,
+                            eq_pos: Some((pos.block, pos.at)),
+                            message: "Editing equation.".into(),
+                            ..RefBar::default()
+                        };
+                    }
+                    None => {
+                        rb = RefBar {
+                            open: Some(RefBarKind::Equation),
+                            eq_display: true,
+                            eq_pos: None,
+                            ..RefBar::default()
+                        };
+                    }
+                }
+            }
+            RefCmd::EquationDisplay => {
+                rb.eq_display = !rb.eq_display;
+                rb.message.clear();
+            }
+            RefCmd::EquationSnippet(i) => {
+                if let Some(&(_, snip)) = EQ_SNIPPETS.get(i) {
+                    let mut te = self.refs_ui.eq_linear.get_cloned();
+                    let mut s = te.text().to_string();
+                    s.push_str(snip);
+                    te = TextEdit::new(&s);
+                    self.refs_ui.eq_linear.set(te);
+                }
+            }
+            RefCmd::EquationApply => {
+                let linear = self.refs_ui.eq_linear.get_cloned().text().trim().to_string();
+                let res = if let Some((b, at)) = rb.eq_pos {
+                    ed.borrow_mut().update_equation(pergola_richtext::Pos::new(b, at), &linear, Some(rb.eq_display)).map(|ok| ok.then_some(pergola_richtext::Pos::new(b, at)))
+                } else {
+                    ed.borrow_mut().insert_equation(&linear, rb.eq_display).map(Some)
+                };
+                match res {
+                    Ok(Some(pos)) => {
+                        rb.eq_pos = Some((pos.block, pos.at));
+                        rb.message = "Equation applied.".into();
+                    }
+                    Ok(None) => {
+                        rb.eq_pos = None;
+                        rb.message = "Equation target no longer exists.".into();
+                    }
+                    Err(e) => {
+                        rb.message = format!("Equation error: {e}");
+                    }
+                }
+            }
         }
         self.refs.set(rb);
         self.changed();
@@ -591,7 +683,7 @@ impl Write {
         };
         let ed = self.doc.borrow().ed.clone();
         let y = TOOLBAR_H;
-        let h = if matches!(kind, RefBarKind::Hyperlink | RefBarKind::NoteSettings | RefBarKind::Index | RefBarKind::Citation) { MARGIN_H } else { FIND_H };
+        let h = if matches!(kind, RefBarKind::Hyperlink | RefBarKind::NoteSettings | RefBarKind::Index | RefBarKind::Citation | RefBarKind::Equation) { MARGIN_H } else { FIND_H };
         ctx.add(Node::Rect { rect: Rect::new(0.0, y, w, h), fill: t.bg_surface(), radius: 0.0 });
         match kind {
             RefBarKind::Toc => {
@@ -914,6 +1006,42 @@ impl Write {
                     ctx.add(Node::Text { rect: Rect::new(x, ry + 7.0, (w - x - 88.0).max(0.0), 18.0), content: rb.message.clone(), style: st(type_size::SM, Weight::Regular, t.text_secondary()) });
                 }
                 Button::secondary("Close").at(w - 76.0, ry).width(64.0).on_click(push(RefCmd::Close)).render(ctx);
+            }
+            RefBarKind::Equation => {
+                let ry = y + 8.0;
+                let ry2 = y + FIND_H + 4.0;
+                let editing = rb.eq_pos.is_some();
+
+                // Row 1: Linear-form equation input, Display/Inline toggle, Insert/Update, Close.
+                let mut x = 12.0;
+                ctx.add(Node::Text { rect: Rect::new(x, ry + 6.0, 68.0, 20.0), content: "Equation".into(), style: st(type_size::SM, Weight::Semibold, t.text_primary()) });
+                x += 72.0;
+                let fw = (w - x - 300.0).clamp(180.0, 640.0);
+                let cmds_eq = self.cmds.clone();
+                TextField::new(self.refs_ui.eq_linear.clone())
+                    .placeholder("x = (-b ± √(b^2-4ac))/(2a)")
+                    .autofocus(true)
+                    .at(x, ry)
+                    .width(fw)
+                    .on_submit(move |_| cmds_eq.lock().unwrap().push(Cmd::Refs(RefCmd::EquationApply)))
+                    .render(ctx);
+                x += fw + 8.0;
+                let mode = if rb.eq_display { "Display" } else { "Inline" };
+                Button::secondary(mode).at(x, ry).width(76.0).on_click(push(RefCmd::EquationDisplay)).render(ctx);
+                x += 82.0;
+                Button::primary(if editing { "Update" } else { "Insert" }).at(x, ry).width(76.0).on_click(push(RefCmd::EquationApply)).render(ctx);
+                Button::secondary("Close").at(w - 76.0, ry).width(64.0).on_click(push(RefCmd::Close)).render(ctx);
+
+                // Row 2: Quick math snippets + status/error message.
+                let mut x = 12.0;
+                for (i, &(label, _)) in EQ_SNIPPETS.iter().enumerate() {
+                    let bw = if label.len() > 2 { 40.0 } else { 32.0 };
+                    Button::secondary(label).at(x, ry2).width(bw).on_click(push(RefCmd::EquationSnippet(i))).render(ctx);
+                    x += bw + 4.0;
+                }
+                if !rb.message.is_empty() && x + 80.0 < w - 12.0 {
+                    ctx.add(Node::Text { rect: Rect::new(x + 6.0, ry2 + 7.0, (w - x - 18.0).max(0.0), 18.0), content: rb.message.clone(), style: st(type_size::SM, Weight::Regular, t.text_secondary()) });
+                }
             }
         }
         ctx.add(Node::Rect { rect: Rect::new(0.0, y + h - 1.0, w, 1.0), fill: t.border_default(), radius: 0.0 });
@@ -1326,5 +1454,47 @@ mod tests {
         assert!(ed.borrow().doc.para(bf).unwrap().text.starts_with("Knuth, Donald E. 1997."));
         run(&w, Cmd::Refs(RefCmd::Close));
         assert_eq!(w.refs.get_cloned().open, None);
+    }
+
+    #[test]
+    fn equation_bar_inserts_edits_and_reports_invalid_linear_form() {
+        let w = write("Roots:");
+        let ed = w.doc.borrow().ed.clone();
+        let ei = INSERT.iter().position(|l| *l == "Equation…").unwrap();
+        run(&w, Cmd::insert(ei));
+        assert_eq!(w.refs.get_cloned().open, Some(RefBarKind::Equation));
+        assert!(texts(&w).iter().any(|t| t == "Insert"));
+
+        // Invalid nested equation surfaces an error without crashing or mutating doc.
+        let deep = "(".repeat(70) + "x" + &")".repeat(70);
+        w.refs_ui.eq_linear.set(TextEdit::new(&deep));
+        run(&w, Cmd::Refs(RefCmd::EquationApply));
+        assert!(w.refs.get_cloned().message.contains("Equation error"));
+        assert_eq!(ed.borrow().doc.blocks.len(), 1);
+
+        // Insert quadratic formula in Display mode.
+        w.refs_ui.eq_linear.set(TextEdit::new("x = (-b ± √(b^2-4ac))/(2a)"));
+        run(&w, Cmd::Refs(RefCmd::EquationApply));
+        assert_eq!(ed.borrow().doc.blocks.len(), 2);
+        assert!(texts(&w).iter().any(|t| t == "Update"));
+
+        // Edit the inserted equation, toggle to Inline, and re-apply.
+        let (_, eq) = ed.borrow().equation_at_caret().unwrap();
+        assert!(eq.display);
+        assert_eq!(eq.to_linear(), "x = (-b ± √(b^2 - 4ac))/(2a)");
+
+        run(&w, Cmd::Refs(RefCmd::EquationDisplay));
+        run(&w, Cmd::Refs(RefCmd::EquationSnippet(0))); // appends "()/()"
+        w.refs_ui.eq_linear.set(TextEdit::new("E = mc^2"));
+        run(&w, Cmd::Refs(RefCmd::EquationApply));
+        let (_, eq2) = ed.borrow().equation_at_caret().unwrap();
+        assert!(!eq2.display);
+        assert_eq!(eq2.to_linear(), "E = mc^2");
+
+        // Reopening Equation… while caret is on E = mc^2 pre-fills its linear form.
+        run(&w, Cmd::Refs(RefCmd::Close));
+        run(&w, Cmd::insert(ei));
+        assert_eq!(w.refs_ui.eq_linear.get_cloned().text(), "E = mc^2");
+        assert!(w.refs.get_cloned().eq_pos.is_some());
     }
 }

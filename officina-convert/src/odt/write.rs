@@ -394,6 +394,8 @@ struct Out<'a> {
     list_styles: HashMap<(u32, ListKind), String>,
     lists_seen: Vec<u32>,
     media: Vec<(String, Vec<u8>)>,
+    objects: Vec<(String, Vec<u8>)>,
+    next_obj: usize,
     image_names: HashMap<u32, String>,
     tables: u32,
     frames: u32,
@@ -487,6 +489,7 @@ impl Out<'_> {
         k.object = None;
         k.note = None;
         k.sequence = None;
+        k.equation = None;
         k.rev = None;
         k.deleted = None;
         k.fmt = None;
@@ -996,6 +999,20 @@ impl Out<'_> {
                         if let Some(sd) = doc.shapes.get(o.image) {
                             self.shape_object(&sd.clone(), &o, &mut inner);
                         }
+                    } else if let Some(eq) = &attrs.equation {
+                        self.frames += 1;
+                        let obj_dir = format!("Object {}", self.next_obj);
+                        self.next_obj += 1;
+                        let eq_box = officina_text::math::layout_equation(&officina_text::layout::FixedFonts, &officina_text::model::CharFormat::default(), eq);
+                        let w_tw = (eq_box.width * 20 / officina_text::LU).max(200);
+                        let h_tw = ((eq_box.ascent + eq_box.descent) * 20 / officina_text::LU).max(200);
+                        let _ = write!(
+                            inner,
+                            r#"<draw:frame draw:name="{obj_dir}" text:anchor-type="as-char" svg:width="{}" svg:height="{}" draw:z-index="0"><draw:object xlink:href="./{obj_dir}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/></draw:frame>"#,
+                            pt(w_tw),
+                            pt(h_tw)
+                        );
+                        self.objects.push((obj_dir, crate::math::write_mathml_document(eq).into_bytes()));
                     } else if let Some(o) = attrs.object {
                         if let Some(href) = self.image(o.image) {
                             self.frames += 1;
@@ -1302,7 +1319,7 @@ pub fn write<W: io::Write>(doc: &TextDoc, out: W) -> io::Result<W> {
         return write(&doc.without_conflicts(), out);
     }
     let named: Vec<(String, String)> = doc.styles.styles.iter().enumerate().map(|(i, s)| style_name(&s.name, i)).collect();
-    let mut o = Out { sequences: [false; 3], doc, prefix: "", names: named.iter().map(|n| n.0.clone()).collect(), fonts: vec![doc.styles.default_char.family.to_string()], auto: String::new(), para_styles: HashMap::new(), text_styles: HashMap::new(), list_styles: HashMap::new(), lists_seen: Vec::new(), media: Vec::new(), image_names: HashMap::new(), tables: 0, frames: 0, in_note: 0, marks: HashMap::new(), cur: None, regions: String::new(), nchange: 0, ins_open: None, pending_end: None, targets: std::collections::HashSet::new(), graphic_styles: HashMap::new(), shape_styles: 0, common: String::new(), common_names: std::collections::HashSet::new(), pages: Vec::new(), page_changes: std::collections::HashSet::new(), sides: std::collections::HashSet::new() };
+    let mut o = Out { sequences: [false; 3], doc, prefix: "", names: named.iter().map(|n| n.0.clone()).collect(), fonts: vec![doc.styles.default_char.family.to_string()], auto: String::new(), para_styles: HashMap::new(), text_styles: HashMap::new(), list_styles: HashMap::new(), lists_seen: Vec::new(), media: Vec::new(), objects: Vec::new(), next_obj: 1, image_names: HashMap::new(), tables: 0, frames: 0, in_note: 0, marks: HashMap::new(), cur: None, regions: String::new(), nchange: 0, ins_open: None, pending_end: None, targets: std::collections::HashSet::new(), graphic_styles: HashMap::new(), shape_styles: 0, common: String::new(), common_names: std::collections::HashSet::new(), pages: Vec::new(), page_changes: std::collections::HashSet::new(), sides: std::collections::HashSet::new() };
     let mut last_page = None;
     for k in 0..doc.blocks.len() {
         if let Some(x) = doc.para(k).filter(|p| p.props.cell.is_none()).and_then(|p| p.props.section) {
@@ -1594,7 +1611,7 @@ pub fn write<W: io::Write>(doc: &TextDoc, out: W) -> io::Result<W> {
             // Its own paragraphs: their automatic styles and pictures go
             // with the master page.
             let prefix = ["MH", "MHL", "MHF", "MF", "MFL", "MFF"][i * 3 + k];
-            let mut ho = Out { sequences: [false; 3], prefix, auto: String::new(), para_styles: HashMap::new(), text_styles: HashMap::new(), list_styles: HashMap::new(), lists_seen: Vec::new(), media: Vec::new(), image_names: HashMap::new(), marks: HashMap::new(), cur: None, regions: String::new(), nchange: 0, ins_open: None, pending_end: None, targets: std::collections::HashSet::new(), graphic_styles: HashMap::new(), shape_styles: 0, common: String::new(), common_names: std::mem::take(&mut o.common_names), pages: Vec::new(), page_changes: std::collections::HashSet::new(), sides: std::collections::HashSet::new(), in_note: 1, names: o.names.clone(), fonts: o.fonts.clone(), tables: 0, frames: 0, doc };
+            let mut ho = Out { sequences: [false; 3], prefix, auto: String::new(), para_styles: HashMap::new(), text_styles: HashMap::new(), list_styles: HashMap::new(), lists_seen: Vec::new(), media: Vec::new(), objects: Vec::new(), next_obj: o.next_obj, image_names: HashMap::new(), marks: HashMap::new(), cur: None, regions: String::new(), nchange: 0, ins_open: None, pending_end: None, targets: std::collections::HashSet::new(), graphic_styles: HashMap::new(), shape_styles: 0, common: String::new(), common_names: std::mem::take(&mut o.common_names), pages: Vec::new(), page_changes: std::collections::HashSet::new(), sides: std::collections::HashSet::new(), in_note: 1, names: o.names.clone(), fonts: o.fonts.clone(), tables: 0, frames: 0, doc };
             let mut x = String::new();
             for p in &hf.paras {
                 let mut q = p.clone();
@@ -1612,6 +1629,8 @@ pub fn write<W: io::Write>(doc: &TextDoc, out: W) -> io::Result<W> {
                 }
             }
             o.media.extend(ho.media);
+            o.objects.extend(ho.objects);
+            o.next_obj = ho.next_obj;
             o.common += &ho.common;
             o.common_names = ho.common_names;
         }
@@ -1669,12 +1688,21 @@ pub fn write<W: io::Write>(doc: &TextDoc, out: W) -> io::Result<W> {
         let mt = if name.ends_with(".emf") { "image/x-emf" } else if name.ends_with(".wmf") { "image/x-wmf" } else if name.ends_with(".bmp") { "image/bmp" } else if name.ends_with(".jpg") { "image/jpeg" } else if name.ends_with(".gif") { "image/gif" } else if name.ends_with(".webp") { "image/webp" } else if name.ends_with(".svg") { "image/svg+xml" } else { "image/png" };
         let _ = write!(manifest, r#"<manifest:file-entry manifest:full-path="{name}" manifest:media-type="{mt}"/>"#);
     }
+    for (dir, _) in &o.objects {
+        let _ = write!(
+            manifest,
+            r#"<manifest:file-entry manifest:full-path="{dir}/" manifest:media-type="application/vnd.oasis.opendocument.formula"/><manifest:file-entry manifest:full-path="{dir}/content.xml" manifest:media-type="text/xml"/>"#
+        );
+    }
     manifest += "</manifest:manifest>";
     z.add("content.xml", content.as_bytes())?;
     z.add("styles.xml", styles_xml.as_bytes())?;
     z.add("META-INF/manifest.xml", manifest.as_bytes())?;
     for (name, bytes) in &o.media {
         z.add_stored(name, bytes)?;
+    }
+    for (dir, bytes) in &o.objects {
+        z.add(&format!("{dir}/content.xml"), bytes)?;
     }
     z.finish()
 }

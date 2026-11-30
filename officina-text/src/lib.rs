@@ -19,6 +19,7 @@ pub mod fields;
 pub mod find;
 pub mod layout;
 pub mod lists;
+pub mod math;
 pub mod merge;
 pub mod model;
 pub mod native;

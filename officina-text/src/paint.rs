@@ -758,6 +758,22 @@ fn line(out: &mut Vec<Item>, doc: &TextDoc, fonts: &dyn Fonts, l: &ParaLayout, l
                 if let Some(u) = &f.link {
                     out.push(Item::Link { x: left + pen, y: baseline - h, w: g.adv, h, uri: u.to_string() });
                 }
+            } else if f.deleted.is_none() && f.conflict.is_none() && !f.hidden {
+                if let Some(eq_b) = f.equation.as_ref().and_then(|_| l.equations.get(g.id as usize)) {
+                    if let (Some(rev), Some(b)) = (f.rev.or(f.fmt.map(|m| m.rev)), block) {
+                        out.push(Item::Change { x: left + pen, y: top, w: g.adv, h: lh, block: b, start: g.cluster, end: g.cluster + OBJECT_CHAR.len_utf8() as u32, rev });
+                    }
+                    if let Some(h) = f.highlight {
+                        out.push(Item::Rect { x: left + pen, y: top, w: g.adv, h: lh, color: h });
+                    }
+                    if let Some(c) = &f.comments {
+                        out.push(Item::Mark { x: left + pen, y: top, w: g.adv, h: lh, comments: c.clone() });
+                    }
+                    crate::math::paint_equation(out, eq_b, left + pen, baseline);
+                    if let Some(u) = &f.link {
+                        out.push(Item::Link { x: left + pen, y: baseline - eq_b.ascent, w: eq_b.width, h: eq_b.ascent + eq_b.descent, uri: u.to_string() });
+                    }
+                }
             }
             pen += g.adv;
             i += 1;
@@ -952,6 +968,7 @@ pub fn list_label_format(l: &ParaLayout) -> CharFormat {
     f.strike = false;
     f.link = None;
     f.object = None;
+    f.equation = None;
     f
 }
 

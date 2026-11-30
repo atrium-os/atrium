@@ -62,6 +62,8 @@ pub struct CharAttrs {
     /// An index entry mark (`XE` field) on this U+FFFC character; takes no room
     /// on the page and feeds Insert/Update Index.
     pub index_entry: Option<IndexEntry>,
+    /// An equation anchored on this U+FFFC character.
+    pub equation: Option<Arc<crate::math::Equation>>,
     /// The language of East Asian text (BCP 47, "ja-JP", "zh-TW"): which
     /// forms a Han character takes (Word's `w:lang w:eastAsia`).
     pub lang_ea: Option<Arc<str>>,
@@ -1146,6 +1148,7 @@ impl CharAttrs {
             field: self.field.or(under.field),
             sequence: self.sequence.or(under.sequence),
             index_entry: self.index_entry.clone().or_else(|| under.index_entry.clone()),
+            equation: self.equation.clone().or_else(|| under.equation.clone()),
             lang_ea: self.lang_ea.clone().or_else(|| under.lang_ea.clone()),
             caps: self.caps.or(under.caps),
             hidden: self.hidden.or(under.hidden),
@@ -1184,6 +1187,8 @@ pub struct CharFormat {
     pub sequence: Option<CaptionKind>,
     /// An index entry mark (`XE` field) anchored at this U+FFFC character.
     pub index_entry: Option<IndexEntry>,
+    /// An equation anchored at this U+FFFC character.
+    pub equation: Option<Arc<crate::math::Equation>>,
     /// See [`CharAttrs::lang_ea`].
     pub lang_ea: Option<Arc<str>>,
     pub caps: Caps,
@@ -1198,7 +1203,7 @@ pub struct CharFormat {
 
 impl Default for CharFormat {
     fn default() -> Self {
-        CharFormat { bold: false, italic: false, underline: false, strike: false, size: 22, color: 0x000000, highlight: None, family: "IBM Plex Sans".into(), link: None, object: None, vert: VertAlign::Baseline, note: None, comments: None, rev: None, deleted: None, fmt: None, conflict: None, field: None, sequence: None, index_entry: None, lang_ea: None, caps: Caps::Normal, hidden: false, dstrike: false, spacing: 0, scale: 100, effects: 0 }
+        CharFormat { bold: false, italic: false, underline: false, strike: false, size: 22, color: 0x000000, highlight: None, family: "IBM Plex Sans".into(), link: None, object: None, vert: VertAlign::Baseline, note: None, comments: None, rev: None, deleted: None, fmt: None, conflict: None, field: None, sequence: None, index_entry: None, equation: None, lang_ea: None, caps: Caps::Normal, hidden: false, dstrike: false, spacing: 0, scale: 100, effects: 0 }
     }
 }
 
@@ -1275,6 +1280,9 @@ impl CharFormat {
         }
         if a.index_entry.is_some() {
             self.index_entry = a.index_entry.clone();
+        }
+        if a.equation.is_some() {
+            self.equation = a.equation.clone();
         }
         if a.field.is_some() {
             self.field = a.field;
@@ -2394,7 +2402,7 @@ impl Para {
         let delta = new_end as i64 - old_end as i64;
         let mid = {
             let a = self.attr_at((pre as u32).saturating_sub(1));
-            if attrs.get(a).object.is_some() || attrs.get(a).note.is_some() || attrs.get(a).field.is_some() || attrs.get(a).sequence.is_some() { plain } else { a }
+            if attrs.get(a).object.is_some() || attrs.get(a).note.is_some() || attrs.get(a).field.is_some() || attrs.get(a).sequence.is_some() || attrs.get(a).equation.is_some() { plain } else { a }
         };
         let mut runs = Vec::with_capacity(self.runs.len() + 2);
         for &(at, a) in &self.runs {

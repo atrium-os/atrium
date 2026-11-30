@@ -20,6 +20,7 @@ pub mod docx;
 pub mod html_clipboard;
 pub mod launch;
 mod lookxml;
+pub mod math;
 pub mod odt;
 pub mod pictures;
 #[cfg(feature = "read")]

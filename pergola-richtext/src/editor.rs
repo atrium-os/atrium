@@ -70,6 +70,8 @@ pub enum Outcome {
     Font,
     /// Ctrl+K: the app opens its Hyperlink… bar.
     Hyperlink,
+    /// Alt+=: the app opens its Equation… bar.
+    Equation,
     Ignored,
 }
 
@@ -556,7 +558,7 @@ impl Editor {
         }
         let before = para.attr_at(k.saturating_sub(1));
         let mut base = self.doc.attrs.get(before).clone();
-        let mut pic = base.object.take().is_some() | base.note.take().is_some() | base.field.take().is_some() | base.sequence.take().is_some() | base.index_entry.take().is_some() | base.deleted.take().is_some() | base.conflict.take().is_some() | (k != p.at);
+        let mut pic = base.object.take().is_some() | base.note.take().is_some() | base.field.take().is_some() | base.sequence.take().is_some() | base.index_entry.take().is_some() | base.equation.take().is_some() | base.deleted.take().is_some() | base.conflict.take().is_some() | (k != p.at);
         // Tracking marks are the typing's own, never inherited.
         pic |= base.rev.take().is_some() | base.fmt.take().is_some();
         // Typing inside commented text stays in the comment; at its end it doesn't.
@@ -590,6 +592,7 @@ impl Editor {
         a.object = None;
         a.note = None;
         a.index_entry = None;
+        a.equation = None;
         a.deleted = None;
         a.conflict = None;
         a.rev = None;
@@ -890,6 +893,202 @@ impl Editor {
         self.anchor = p;
         self.goal_x = None;
         Some(id)
+    }
+
+    /// Returns the equation at or immediately before the caret (or selected as a single character).
+    pub fn equation_at_caret(&self) -> Option<(Pos, std::sync::Arc<officina_text::math::Equation>)> {
+        let obj_len = OBJECT_CHAR.len_utf8() as u32;
+        let (a, b) = self.selection();
+        let candidates: Vec<Pos> = if a.block == b.block && b.at == a.at + obj_len {
+            vec![a]
+        } else {
+            let mut v = vec![self.caret];
+            if let Some(prev) = self.caret.at.checked_sub(obj_len) {
+                v.push(Pos::new(self.caret.block, prev));
+            }
+            v
+        };
+        for pos in candidates {
+            let Some(p) = self.doc.para(pos.block) else { continue };
+            if p.text.get(pos.at as usize..).is_some_and(|s| s.starts_with(OBJECT_CHAR)) {
+                let attrs = self.doc.attrs.get(p.attr_at(pos.at));
+                if attrs.deleted.is_none() {
+                    if let Some(eq) = &attrs.equation {
+                        return Some((pos, eq.clone()));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Hit-tests rendered equations on `page` at content-box coordinates `(x, y)` (layout units).
+    pub fn equation_at_point(&mut self, page: usize, x: i64, y: i64) -> Option<(Pos, std::sync::Arc<officina_text::math::Equation>)> {
+        let pg = self.pages.pages().get(page)?.clone();
+        let pad = officina_text::twips(officina_text::model::CELL_PAD as i64);
+        let mut hit_line = None;
+        'outer: for s in &pg.slices {
+            if self.doc.cell(s.block).is_some() && (x < s.x - pad || x >= s.x + s.w + pad) {
+                continue;
+            }
+            if self.doc.cell(s.block).is_none()
+                && (x < s.x - COL_SLOP || x >= s.x + s.w + COL_SLOP)
+                && pg.slices.iter().any(|t| t.x != s.x && self.doc.cell(t.block).is_none() && x >= t.x - COL_SLOP && x < t.x + t.w + COL_SLOP)
+            {
+                continue;
+            }
+            let l = self.layout(s.block);
+            let mut yy = s.y;
+            for li in s.lines.clone() {
+                let h = l.lines[li].height;
+                if y >= yy && y < yy + h {
+                    hit_line = Some((s.block, li, s.x));
+                    break 'outer;
+                }
+                yy += h;
+            }
+        }
+        let (block, li, sx) = hit_line?;
+        let l = self.layout(block);
+        let line = l.lines.get(li)?;
+        let p = self.doc.para(block)?;
+        let bytes = p.text.as_bytes();
+        let gl = &l.glyphs[line.glyphs.clone()];
+        let lx = x - sx;
+        let mut gx = line.x;
+        let mut i = 0;
+        while i < gl.len() {
+            let c = gl[i].cluster;
+            let mut w = 0;
+            while i < gl.len() && gl[i].cluster == c {
+                w += gl[i].adv;
+                i += 1;
+            }
+            if line.space_extra != 0 && bytes.get(c as usize) == Some(&b' ') {
+                w += line.space_extra;
+            }
+            if lx >= gx && lx < gx + w {
+                if p.text.get(c as usize..).is_some_and(|s| s.starts_with(OBJECT_CHAR)) {
+                    let attrs = self.doc.attrs.get(p.attr_at(c));
+                    if attrs.deleted.is_none() {
+                        if let Some(eq) = &attrs.equation {
+                            return Some((Pos::new(block, c), eq.clone()));
+                        }
+                    }
+                }
+                return None;
+            }
+            gx += w;
+        }
+        None
+    }
+
+    /// Bounding box `(page, x, y, w, h)` in page content coordinates of the equation at `(block, at)`.
+    pub fn equation_box(&mut self, block: usize, at: u32) -> Option<(usize, i64, i64, i64, i64)> {
+        let p = self.doc.para(block)?;
+        if !p.text.get(at as usize..).is_some_and(|s| s.starts_with(OBJECT_CHAR)) {
+            return None;
+        }
+        let attrs = self.doc.attrs.get(p.attr_at(at));
+        if attrs.equation.is_none() || attrs.deleted.is_some() {
+            return None;
+        }
+        let s = self.spot(Pos::new(block, at));
+        let l = self.layout(block);
+        let g = l.glyphs.iter().find(|g| g.cluster == at && g.face == officina_text::layout::OBJECT_FACE)?;
+        let eq_b = l.equations.get(g.id as usize)?;
+        let li = l.line_of(at);
+        let line = l.lines.get(li)?;
+        let natural = line.ascent + line.descent;
+        let baseline = s.y + line.skip + line.ascent + (line.height - line.skip - natural).max(0) / 2;
+        Some((s.page, s.x, baseline - eq_b.ascent, eq_b.width, eq_b.ascent + eq_b.descent))
+    }
+
+    /// Inserts an equation parsed from `linear` form at the caret (replacing any selection).
+    /// When `display` is true and the caret paragraph is non-empty, inserts a centered
+    /// display paragraph after the caret's paragraph.
+    pub fn insert_equation(&mut self, linear: &str, display: bool) -> Result<Pos, officina_text::math::EqParseError> {
+        let eq = std::sync::Arc::new(officina_text::math::Equation::parse_linear_with(linear, display)?);
+        let (mut ops, start) = self.delete_selection_ops();
+        let base = self.typing_attr(start).unwrap_or_else(|| self.doc.para(start.block).map_or(0, |p| p.attr_at(start.at.saturating_sub(1))));
+        let plain = self.doc.plain_attr(base);
+        let mut attrs = self.doc.attrs.get(plain).clone();
+        attrs.equation = Some(eq);
+        let eq_attr = self.doc.attrs.intern(attrs);
+        let obj_len = OBJECT_CHAR.len_utf8() as u32;
+        let cur_empty = self.doc.para(start.block).is_some_and(|p| p.text.is_empty());
+
+        let (eq_pos, after_pos) = if display && !cur_empty {
+            let insert_at = start.block + 1;
+            let mut np = Para::new(self.doc.new_id(), &OBJECT_CHAR.to_string(), 0);
+            np.runs = vec![(0, eq_attr)];
+            np.props.align = Some(Align::Center);
+            ops.push(TextOp::Insert { at: insert_at as u32, blocks: vec![Block::Para(np)] });
+            (Pos::new(insert_at, 0), Pos::new(insert_at, obj_len))
+        } else {
+            if display {
+                if let Some(p) = self.doc.para(start.block) {
+                    if p.props.align.is_none() {
+                        let mut props = p.props.clone();
+                        props.align = Some(Align::Center);
+                        ops.push(TextOp::SetPara { block: start.block as u32, style: p.style, props });
+                    }
+                }
+            }
+            ops.push(TextOp::Splice {
+                block: start.block as u32,
+                at: start.at,
+                del: 0,
+                ins: Fragment { text: OBJECT_CHAR.to_string(), runs: vec![(0, eq_attr)] },
+            });
+            (start, Pos::new(start.block, start.at + obj_len))
+        };
+        self.apply("Insert Equation", ops, Kind::Other);
+        self.caret = after_pos;
+        self.anchor = after_pos;
+        self.goal_x = None;
+        Ok(eq_pos)
+    }
+
+    /// Replaces the equation at `pos` with `linear` (and optional `display` mode) in one undo step.
+    pub fn update_equation(&mut self, pos: Pos, linear: &str, display: Option<bool>) -> Result<bool, officina_text::math::EqParseError> {
+        let Some(p) = self.doc.para(pos.block) else { return Ok(false) };
+        if !p.text.get(pos.at as usize..).is_some_and(|s| s.starts_with(OBJECT_CHAR)) {
+            return Ok(false);
+        }
+        let sole_eq = p.text == OBJECT_CHAR.to_string();
+        let (p_style, mut p_props) = (p.style, p.props.clone());
+        let old_attr = p.attr_at(pos.at);
+        let mut attrs = self.doc.attrs.get(old_attr).clone();
+        let Some(old_eq) = attrs.equation.take() else {
+            return Ok(false);
+        };
+        let disp = display.unwrap_or(old_eq.display);
+        let eq = std::sync::Arc::new(officina_text::math::Equation::parse_linear_with(linear, disp)?);
+        attrs.equation = Some(eq);
+        let new_attr = self.doc.attrs.intern(attrs);
+        let obj_len = OBJECT_CHAR.len_utf8() as u32;
+        let mut ops = vec![TextOp::Restyle {
+            block: pos.block as u32,
+            start: pos.at,
+            end: pos.at + obj_len,
+            runs: vec![(pos.at, new_attr)],
+        }];
+        if sole_eq {
+            if disp && p_props.align.is_none() {
+                p_props.align = Some(Align::Center);
+                ops.push(TextOp::SetPara { block: pos.block as u32, style: p_style, props: p_props });
+            } else if !disp && old_eq.display && p_props.align == Some(Align::Center) {
+                p_props.align = None;
+                ops.push(TextOp::SetPara { block: pos.block as u32, style: p_style, props: p_props });
+            }
+        }
+        self.apply("Edit Equation", ops, Kind::Other);
+        let after = Pos::new(pos.block, pos.at + obj_len);
+        self.caret = after;
+        self.anchor = after;
+        self.goal_x = None;
+        Ok(true)
     }
 
     /// The document's table-of-contents options (depth, style, leader, page numbers).
@@ -5068,6 +5267,7 @@ impl Editor {
                 }
                 _ => Outcome::Ignored,
             },
+            Key::Char if !cmd && m.alt && chars == "=" => Outcome::Equation,
             Key::Char => edited(self.insert(chars)),
             // Tab in a list item (at its start, or over several paragraphs)
             // changes its level; elsewhere it types a tab.
@@ -6935,6 +7135,54 @@ pub(crate) mod tests {
         assert_eq!(e.bib_style(), BibStyle::Apa);
         assert_eq!(e.doc.field_text(Field::Citation(s1)), "(Zed, 2021)");
         assert!(e.doc.para(bf).unwrap().text.starts_with("Ace, A. (2024)"));
+    }
+
+    #[test]
+    fn equations_insert_edit_undo_point_hit_and_reject_hostile() {
+        let mut d = TextDoc::new();
+        d.blocks.update(0, |b| b.as_para_mut().unwrap().text = "Root: ".into());
+        let mut e = Editor::new(d, Rc::new(FixedFonts));
+        e.set_caret(Pos::new(0, 6), false);
+
+        // Alt+= opens Equation bar.
+        assert_eq!(e.key(Key::Char, Modifiers { alt: true, ..NO }, "=", 0), Outcome::Equation);
+
+        // Hostile deeply-nested equation fails cleanly without modifying doc.
+        let deep = "(".repeat(70) + "x" + &")".repeat(70);
+        assert!(e.insert_equation(&deep, false).is_err());
+        assert_eq!(e.doc.para(0).unwrap().text, "Root: ");
+
+        // Inline equation insert, then typing after it keeps plain text.
+        let pos = e.insert_equation("x = (-b ± √(b^2-4ac))/(2a)", false).unwrap();
+        assert_eq!(pos, Pos::new(0, 6));
+        e.insert(" ok");
+        assert!(e.doc.para(0).unwrap().text.ends_with(" ok"));
+        assert!(e.doc.attrs.get(e.doc.para(0).unwrap().attr_at(10)).equation.is_none());
+
+        // Move caret back to equation, inspect & hit-test, update to display/new expr, undo/redo.
+        e.set_caret(Pos::new(0, 6), false);
+        let (epos, eq) = e.equation_at_caret().unwrap();
+        assert_eq!(epos, Pos::new(0, 6));
+        assert_eq!(eq.to_linear(), "x = (-b ± √(b^2 - 4ac))/(2a)");
+
+        while !e.paginate(Duration::from_secs(5)) {}
+        let (pg, bx, by, bw, bh) = e.equation_box(0, 6).unwrap();
+        assert!(bw > 0 && bh > 0);
+        let hit = e.equation_at_point(pg, bx + bw / 2, by + bh / 2).unwrap();
+        assert_eq!(hit.0, Pos::new(0, 6));
+
+        assert!(e.update_equation(Pos::new(0, 6), "∑_{i=1}^n i^2", Some(true)).unwrap());
+        assert!(e.equation_at_caret().unwrap().1.display);
+        assert!(e.undo());
+        e.set_caret(Pos::new(0, 6), false);
+        assert!(!e.equation_at_caret().unwrap().1.display);
+
+        // Display equation on non-empty paragraph creates centered block after it.
+        e.set_caret(Pos::new(0, e.len(0)), false);
+        let dpos = e.insert_equation("E = mc^2", true).unwrap();
+        assert_eq!(dpos, Pos::new(1, 0));
+        assert_eq!(e.doc.para(1).unwrap().props.align, Some(Align::Center));
+        assert!(e.equation_at_caret().unwrap().1.display);
     }
 }
 

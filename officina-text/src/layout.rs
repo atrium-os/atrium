@@ -397,6 +397,8 @@ pub struct ParaLayout {
     pub pad_top: i64,
     pub pad_bottom: i64,
     pub drop: Option<DropLayout>,
+    /// Laid-out equations indexed by `Glyph::id` on `OBJECT_FACE` equation glyphs.
+    pub equations: Vec<crate::math::EqBox>,
 }
 
 impl ParaLayout {
@@ -543,6 +545,7 @@ pub fn layout_wrapped(doc: &TextDoc, p: &Para, width: i64, fonts: &dyn Fonts, ba
     let full = width - twips(pf.indent_start as i64) - twips(pf.indent_end as i64);
     let mut formats: Vec<CharFormat> = Vec::new();
     let mut glyphs: Vec<Glyph> = Vec::new();
+    let mut equations: Vec<crate::math::EqBox> = Vec::new();
     let mut run_fmt: Vec<(u32, u16)> = Vec::new();
     for (s, e, a) in p.spans() {
         let mut f = doc.styles.char_format(&cf, doc.attrs.get(a));
@@ -564,6 +567,36 @@ pub fn layout_wrapped(doc: &TextDoc, p: &Para, width: i64, fonts: &dyn Fonts, ba
             // A tombstone (tracked deletion), hidden text, and XE index marks take no room.
             _ if f.deleted.is_some() || f.conflict.is_some() || f.hidden || f.index_entry.is_some() => text.char_indices().map(|(i, _)| Glyph { face: OBJECT_FACE, id: 0, adv: 0, dx: 0, dy: 0, cluster: i as u32, fmt: 0 }).collect(),
             (Some(o), _) => shape_with_objects(fonts, text, &f, o, full.max(LU)),
+            (None, None) if f.equation.is_some() => {
+                let eq = f.equation.as_ref().expect("checked");
+                let mut out = Vec::new();
+                let mut from = 0;
+                for (i, ch) in text.char_indices().chain(std::iter::once((text.len(), '\0'))) {
+                    if ch != OBJECT_CHAR && i < text.len() {
+                        continue;
+                    }
+                    if i > from {
+                        out.extend(fonts.shape(&text[from..i], &f).into_iter().map(|mut g| {
+                            g.cluster += from as u32;
+                            g
+                        }));
+                    }
+                    if i < text.len() {
+                        let eq_box = crate::math::layout_equation(fonts, &f, eq);
+                        let adv = eq_box.width;
+                        let eq_id = if equations.len() < u16::MAX as usize {
+                            let id = equations.len() as u16;
+                            equations.push(eq_box);
+                            id
+                        } else {
+                            u16::MAX
+                        };
+                        out.push(Glyph { face: OBJECT_FACE, id: eq_id, adv, dx: 0, dy: 0, cluster: i as u32, fmt: 0 });
+                    }
+                    from = i + ch.len_utf8();
+                }
+                out
+            }
             (None, Some(n)) => shape_with_label(fonts, text, &f, |_| doc.note_label(n)),
             (None, None) if f.sequence.is_some() => shape_with_label(fonts, text, &f, |off| doc.caption_number(p.id, s + off)),
             (None, None) => match f.field {
@@ -850,13 +883,22 @@ pub fn layout_wrapped(doc: &TextDoc, p: &Para, width: i64, fonts: &dyn Fonts, ba
                 desc = desc.max(d);
                 nat = nat.max(h);
             }
-            // Pictures sit on the baseline and make the line as tall as they are.
+            // Pictures and equations sit on the baseline and make the line as tall as they are.
             for g in glyphs[g0..gi].iter().filter(|g| g.face == OBJECT_FACE) {
                 if let Some(o) = formats[g.fmt as usize].object.as_ref().filter(|o| o.float.is_none()) {
                     let h = object_height(o, g.adv);
                     if h > asc {
                         nat += h - asc;
                         asc = h;
+                    }
+                } else if let Some(eq_b) = formats[g.fmt as usize].equation.as_ref().and_then(|_| equations.get(g.id as usize)) {
+                    if eq_b.ascent > asc {
+                        nat += eq_b.ascent - asc;
+                        asc = eq_b.ascent;
+                    }
+                    if eq_b.descent > desc {
+                        nat += eq_b.descent - desc;
+                        desc = eq_b.descent;
                     }
                 }
             }
@@ -928,7 +970,7 @@ pub fn layout_wrapped(doc: &TextDoc, p: &Para, width: i64, fonts: &dyn Fonts, ba
     let height = lines.iter().map(|l| l.height).sum();
     let pad = |b: Option<crate::model::Border>| b.map_or(0, |b| twips((b.space as i64) * 20 + b.thickness() as i64));
     let (pad_top, pad_bottom) = (pad(pf.borders.top), pad(pf.borders.bottom));
-    ParaLayout { space_before: twips(pf.space_before.max(0) as i64) + pad_top, space_after: twips(pf.space_after.max(0) as i64) + pad_bottom, pad_top, pad_bottom, drop, format: pf, formats, glyphs, lines, height, levels: bidi.map(|b| b.0).unwrap_or_default(), rtl }
+    ParaLayout { space_before: twips(pf.space_before.max(0) as i64) + pad_top, space_after: twips(pf.space_after.max(0) as i64) + pad_bottom, pad_top, pad_bottom, drop, format: pf, formats, glyphs, lines, height, levels: bidi.map(|b| b.0).unwrap_or_default(), rtl, equations }
 }
 
 /// The format index of the run holding byte `b`.

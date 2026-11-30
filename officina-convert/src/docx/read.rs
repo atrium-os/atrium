@@ -1760,7 +1760,35 @@ impl<'a> Reader<'a> {
                     }
                 }
                 "w:del" | "w:moveFrom" => self.rep.note(Kind::Approximate, "tracked changes in notes, headers and footers (insertions kept, deletions dropped)"),
-                "m:oMath" | "m:oMathPara" => self.rep.note(Kind::Dropped, "equations"),
+                "m:oMath" => match crate::math::read_omml(x, false) {
+                    Ok(eq) => {
+                        let mut ea = CharAttrs { equation: Some(Arc::new(eq)), ..Default::default() };
+                        if let Some(l) = link {
+                            ea.link = Some(l.clone());
+                        }
+                        p.push(&OBJECT_CHAR.to_string(), &ea, field);
+                    }
+                    Err(_) => self.rep.note(Kind::Dropped, "equations"),
+                },
+                "m:oMathPara" => {
+                    let mut any = false;
+                    for om in x.els().filter(|e| e.name == "m:oMath" || e.name == "oMath") {
+                        any = true;
+                        match crate::math::read_omml(om, true) {
+                            Ok(eq) => {
+                                let mut ea = CharAttrs { equation: Some(Arc::new(eq)), ..Default::default() };
+                                if let Some(l) = link {
+                                    ea.link = Some(l.clone());
+                                }
+                                p.push(&OBJECT_CHAR.to_string(), &ea, field);
+                            }
+                            Err(_) => self.rep.note(Kind::Dropped, "equations"),
+                        }
+                    }
+                    if !any {
+                        self.rep.note(Kind::Dropped, "equations");
+                    }
+                }
                 "w:commentRangeStart" | "w:commentRangeEnd" => self.comment_mark(x),
                 _ => {}
             }

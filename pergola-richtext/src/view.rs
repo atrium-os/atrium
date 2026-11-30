@@ -183,6 +183,8 @@ pub struct RichTextView {
     on_font: Option<Rc<dyn Fn()>>,
     /// Ctrl+K: the app's Hyperlink… bar.
     on_hyperlink: Option<Rc<dyn Fn()>>,
+    /// Alt+= or clicking an equation: the app's Equation… bar.
+    on_equation: Option<Rc<dyn Fn()>>,
     /// Clicking an external hyperlink in the document.
     on_link: Option<Rc<dyn Fn(String)>>,
     on_comment: Option<Rc<dyn Fn(CommentId)>>,
@@ -222,7 +224,7 @@ fn in_edit(e: &Edit, block: usize, start: u32, end: u32) -> bool {
 
 impl RichTextView {
     pub fn new(editor: Rc<RefCell<Editor>>, scroll: Mutable<ScrollState>, rev: Mutable<u64>, rect: Rect) -> Self {
-        RichTextView { editor, scroll, rev, rect, zoom: 1.0, key: 0x7274_6578, on_find: None, on_font: None, on_hyperlink: None, on_link: None, on_comment: None }
+        RichTextView { editor, scroll, rev, rect, zoom: 1.0, key: 0x7274_6578, on_find: None, on_font: None, on_hyperlink: None, on_equation: None, on_link: None, on_comment: None }
     }
     pub fn zoom(mut self, z: f32) -> Self {
         self.zoom = z.clamp(0.25, 5.0);
@@ -241,6 +243,12 @@ impl RichTextView {
     /// Called on Ctrl+K in the text.
     pub fn on_hyperlink(mut self, f: impl Fn() + 'static) -> Self {
         self.on_hyperlink = Some(Rc::new(f));
+        self
+    }
+
+    /// Called on Alt+= or clicking an equation in the document.
+    pub fn on_equation(mut self, f: impl Fn() + 'static) -> Self {
+        self.on_equation = Some(Rc::new(f));
         self
     }
 
@@ -511,6 +519,17 @@ impl RichTextView {
                         Item::Link { .. } => {}
                     }
                 }
+                if let Some((epos, _)) = ed.equation_at_caret() {
+                    if let Some((_, x, y, w, h)) = ed.equation_box(epos.block, epos.at).filter(|bx| bx.0 == i) {
+                        let accent = t.accent_fg();
+                        let (fx, fy) = (ox + pb.mx + x as f64 * g.k, oy + pb.my + y as f64 * g.k);
+                        let (fw, fh) = ((w as f64 * g.k).max(2.0) as f32, (h as f64 * g.k).max(2.0) as f32);
+                        let (fx, fy) = (q(fx - 2.0), q(fy - 2.0));
+                        for r in [Rect::new(fx, fy, fw + 4.0, 1.0), Rect::new(fx, fy + fh + 3.0, fw + 4.0, 1.0), Rect::new(fx, fy, 1.0, fh + 4.0), Rect::new(fx + fw + 3.0, fy, 1.0, fh + 4.0)] {
+                            ctx.add(Node::Rect { rect: r, fill: accent, radius: 0.0 });
+                        }
+                    }
+                }
                 // The picked floating object: a frame round it, and where a
                 // drag would put it.
                 if let Some((b, at, o)) = ed.picture_at_caret() {
@@ -719,7 +738,7 @@ impl RichTextView {
             more
         });
         {
-            let (ed, sc, rev, find, font, hyperlink) = (self.editor.clone(), self.scroll.clone(), self.rev.clone(), self.on_find.clone(), self.on_font.clone(), self.on_hyperlink.clone());
+            let (ed, sc, rev, find, font, hyperlink, equation) = (self.editor.clone(), self.scroll.clone(), self.rev.clone(), self.on_find.clone(), self.on_font.clone(), self.on_hyperlink.clone(), self.on_equation.clone());
             let g = g.clone();
             ctx.on_key(body, move |ev| {
                 let Event::Key { kind, key, modifiers, chars } = ev else { return };
@@ -772,6 +791,13 @@ impl RichTextView {
                         }
                         return;
                     }
+                    Outcome::Equation => {
+                        drop(e);
+                        if let Some(f) = &equation {
+                            f();
+                        }
+                        return;
+                    }
                     Outcome::Copy(t) => {
                         let _ = pergola::clipboard::copy_text(&t, false);
                     }
@@ -791,7 +817,7 @@ impl RichTextView {
             });
         }
         {
-            let (ed, sc, rev, on_link) = (self.editor.clone(), self.scroll.clone(), self.rev.clone(), self.on_link.clone());
+            let (ed, sc, rev, on_link, on_equation) = (self.editor.clone(), self.scroll.clone(), self.rev.clone(), self.on_link.clone(), self.on_equation.clone());
             let g = g.clone();
             let start = std::cell::Cell::new((0usize, 0i64, 0i64));
             let press_pt = std::cell::Cell::new(Point::new(0.0, 0.0));
@@ -927,7 +953,16 @@ impl RichTextView {
                                         }
                                         return rev.set(rev.get().wrapping_add(1));
                                     }
-                                    None => {}
+                                    None => {
+                                        if let Some((epos, _)) = e.equation_at_point(pg, lx, ly) {
+                                            e.set_caret(epos, false);
+                                            drop(e);
+                                            if let Some(f) = &on_equation {
+                                                f();
+                                            }
+                                            return rev.set(rev.get().wrapping_add(1));
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1201,7 +1236,7 @@ mod tests {
     }
     impl View for Host {
         fn render(&self, ctx: &mut Ctx) {
-            RichTextView { editor: self.v.editor.clone(), scroll: self.v.scroll.clone(), rev: self.v.rev.clone(), rect: self.v.rect, zoom: 1.0, key: 7, on_find: None, on_font: None, on_hyperlink: None, on_link: None, on_comment: None }.emit(ctx);
+            RichTextView { editor: self.v.editor.clone(), scroll: self.v.scroll.clone(), rev: self.v.rev.clone(), rect: self.v.rect, zoom: 1.0, key: 7, on_find: None, on_font: None, on_hyperlink: None, on_equation: None, on_link: None, on_comment: None }.emit(ctx);
         }
     }
 

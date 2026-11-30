@@ -1174,6 +1174,28 @@ impl<'a> Reader<'a> {
         a
     }
 
+    fn read_odf_equation(&self, obj: &El) -> Option<Result<officina_text::math::Equation, officina_text::math::EqParseError>> {
+        if let Some(m) = obj.els().find(|e| e.name == "math:math" || e.name == "math") {
+            return Some(crate::math::read_mathml(m, None));
+        }
+        let href = obj.attr("xlink:href")?;
+        let trimmed = href.trim_start_matches("./").trim_end_matches('/');
+        if trimmed.is_empty() || trimmed.contains("..") {
+            return None;
+        }
+        let path = if trimmed.ends_with(".xml") { trimmed.to_string() } else { format!("{trimmed}/content.xml") };
+        let bytes = self.archive.read_name(&path).ok().flatten()?;
+        if bytes.len() > (1 << 20) {
+            return Some(Err(officina_text::math::EqParseError::TooLong));
+        }
+        let root = xml::parse(&bytes).ok()?;
+        let local = root.name.rsplit(':').next().unwrap_or(&root.name);
+        if local != "math" {
+            return None;
+        }
+        Some(crate::math::read_mathml(&root, None))
+    }
+
     fn picture(&mut self, frame: &El) -> Option<ObjectRef> {
         let img = frame.child("draw:image")?;
         let href = img.attr("xlink:href")?.trim_start_matches("./").to_string();
@@ -1546,24 +1568,41 @@ impl<'a> Reader<'a> {
                         }
                     }
                     "draw:frame" => {
-                        if let Some(o) = self.picture(x) {
-                            let mut b = a.clone();
-                            b.object = Some(o);
-                            p.push(&OBJECT_CHAR.to_string(), &b);
-                        } else if let Some(t) = x.child("draw:text-box") {
-                            if at == Where::Margin {
-                                self.rep.note(Kind::Approximate, "text boxes (their text kept in line)");
-                                for q in t.els() {
-                                    if q.name == "text:p" || q.name == "text:h" {
-                                        self.inline(q, p, a, at);
-                                    }
-                                }
-                            } else {
-                                self.rep.note(Kind::Approximate, "text boxes (their text kept after the paragraph)");
-                                self.boxes.push(t.clone());
+                        let eq_res = x.child("draw:object").and_then(|obj| self.read_odf_equation(obj));
+                        match eq_res {
+                            Some(Ok(eq)) => {
+                                let mut ea = a.clone();
+                                ea.vert = None;
+                                ea.object = None;
+                                ea.note = None;
+                                ea.field = None;
+                                ea.sequence = None;
+                                ea.index_entry = None;
+                                ea.equation = Some(Arc::new(eq));
+                                p.push(&OBJECT_CHAR.to_string(), &ea);
                             }
-                        } else if x.child("draw:object").is_some() {
-                            self.rep.note(Kind::Dropped, "charts and embedded objects");
+                            Some(Err(_)) => self.rep.note(Kind::Dropped, "equations"),
+                            None => {
+                                if let Some(o) = self.picture(x) {
+                                    let mut b = a.clone();
+                                    b.object = Some(o);
+                                    p.push(&OBJECT_CHAR.to_string(), &b);
+                                } else if let Some(t) = x.child("draw:text-box") {
+                                    if at == Where::Margin {
+                                        self.rep.note(Kind::Approximate, "text boxes (their text kept in line)");
+                                        for q in t.els() {
+                                            if q.name == "text:p" || q.name == "text:h" {
+                                                self.inline(q, p, a, at);
+                                            }
+                                        }
+                                    } else {
+                                        self.rep.note(Kind::Approximate, "text boxes (their text kept after the paragraph)");
+                                        self.boxes.push(t.clone());
+                                    }
+                                } else if x.child("draw:object").is_some() {
+                                    self.rep.note(Kind::Dropped, "charts and embedded objects");
+                                }
+                            }
                         }
                     }
                     "draw:a" => self.inline(x, p, a, at),

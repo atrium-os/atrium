@@ -15,7 +15,7 @@ use officina_text::model::{BibStyle, CaptionKind, NoteNumFormat, NoteOptions, No
 use crate::xml::esc;
 use crate::zip::ZipWriter;
 
-const W_NS: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#;
+const W_NS: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math""#;
 const DRAW_NS: &str = r#"xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" xmlns:wpg="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup""#;
 const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
@@ -491,6 +491,12 @@ impl Out {
                             }
                         };
                         field_runs(&mut body, &props, &instr, &doc.field_text(f));
+                    }
+                    OBJECT_CHAR if attrs.equation.is_some() => {
+                        flush(&mut text, &mut body);
+                        if let Some(eq) = &attrs.equation {
+                            crate::math::write_omml(eq, &mut body);
+                        }
                     }
                     OBJECT_CHAR if attrs.note.is_some() => {
                         flush(&mut text, &mut body);
