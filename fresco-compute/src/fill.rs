@@ -703,6 +703,8 @@ pub struct FillCache {
     lines: std::collections::HashMap<Vec<u32>, (u64, Option<std::sync::Arc<Vec<[f32; 4]>>>)>,
     tick: u64,
     words: usize,
+    hits: u64,
+    misses: u64,
 }
 
 /// Packs a cache entry lives without being used.
@@ -783,8 +785,10 @@ impl FillCache {
         let key = cache_key(f, width, height);
         if let Some((used, r)) = self.map.get_mut(&key) {
             *used = self.tick;
+            self.hits += 1;
             return r.clone();
         }
+        self.misses += 1;
         let (tick, lines, words) = (self.tick, &mut self.lines, &mut self.words);
         let r = std::sync::Arc::new(prepare_with(f, width, height, |f| {
             let e = lines.entry(lines_key(f)).or_insert_with(|| {
@@ -798,6 +802,18 @@ impl FillCache {
         self.words += r.as_ref().as_ref().map_or(0, |p| p.block.len());
         self.map.insert(key, (self.tick, r.clone()));
         r
+    }
+
+    /// Cumulative `(hits, misses)` across [`FillCache::get`] calls.
+    pub fn stats(&self) -> (u64, u64) {
+        (self.hits, self.misses)
+    }
+
+    /// Drop all cached flattened paths and tiled blocks.
+    pub fn clear(&mut self) {
+        self.map.clear();
+        self.lines.clear();
+        self.words = 0;
     }
 
     /// Paths held flattened (in local space).

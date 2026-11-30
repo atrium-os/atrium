@@ -11,10 +11,13 @@
 
 use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use atrium_spv_loader::{CsMain, LoadedShader, LoaderConfig, ShaderCache};
 use atrium_spv_runtime::{SsboDesc, SsboTable};
+
+/// Maximum scratch mask length retained across frames (4 MiB).
+const MAX_SCRATCH_MASK_WORDS: usize = 1 << 20;
 
 /// The SSBO descriptor for any slice: its bytes.
 fn desc<T>(s: &[T]) -> SsboDesc {
@@ -30,6 +33,7 @@ pub struct Tier2 {
     raster: (Arc<LoadedShader>, CsMain),
     compose: (Arc<LoadedShader>, CsMain),
     threads: usize,
+    mask_scratch: Mutex<Vec<u32>>,
 }
 
 fn err(m: String) -> io::Error {
@@ -64,7 +68,37 @@ impl Tier2 {
         let threads = std::env::var("FRESCO_RASTER_THREADS").ok().and_then(|v| v.parse().ok())
             .unwrap_or(if cpus >= 3 { cpus - 1 } else { cpus })
             .max(1);
-        Ok(Self { _cache: cache, bin, raster, compose, threads })
+        Ok(Self {
+            _cache: cache,
+            bin,
+            raster,
+            compose,
+            threads,
+            mask_scratch: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn take_mask_scratch(&self, words: usize) -> Vec<u32> {
+        let mut buf = self
+            .mask_scratch
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        buf.clear();
+        buf.resize(words, 0);
+        buf
+    }
+
+    fn return_mask_scratch(&self, mut buf: Vec<u32>) {
+        if buf.capacity() > MAX_SCRATCH_MASK_WORDS {
+            return;
+        }
+        buf.clear();
+        if let Ok(mut g) = self.mask_scratch.lock() {
+            if g.capacity() < buf.capacity() {
+                *g = buf;
+            }
+        }
     }
 
     /// Like [`Tier2::new`], from `FRESCO_COMPUTE_CACHE` (default
@@ -114,7 +148,7 @@ impl Tier2 {
     /// frame may come from an untrusted renderer: it is validated first.
     pub fn render(&self, frame: &Frame, target: &mut [u32]) -> io::Result<()> {
         frame.validate(target.len()).map_err(err)?;
-        let mut mask = vec![0u32; frame.mask_words()];
+        let mask = self.take_mask_scratch(frame.mask_words());
         let header = [frame.header];
         let mut table = [SsboDesc::default(); binding::COUNT];
         table[binding::FRAME as usize] = desc(&header);
@@ -128,6 +162,7 @@ impl Tier2 {
         // return, and `validate` checked the header against the buffers, so
         // the kernels stay within them.
         unsafe { self.render_table(&table, &frame.header) };
+        self.return_mask_scratch(mask);
         Ok(())
     }
 
@@ -154,7 +189,7 @@ impl Tier2 {
         if tiles.iter().map(area).sum::<u64>() >= u64::from(h.tiles_x) * u64::from(h.tiles_y) {
             return self.render(frame, target);
         }
-        let mut mask = vec![0u32; frame.mask_words()];
+        let mask = self.take_mask_scratch(frame.mask_words());
         let header = [frame.header];
         let mut table = [SsboDesc::default(); binding::COUNT];
         table[binding::FRAME as usize] = desc(&header);
@@ -179,6 +214,7 @@ impl Tier2 {
             self.dispatch(self.bin.1, &t, h.bin_groups(), [BIN_LOCAL, 1, 1]);
             self.dispatch_rects(self.raster.1, &t, &groups, [RASTER_LOCAL, RASTER_LOCAL, 1]);
         }
+        self.return_mask_scratch(mask);
         Ok(())
     }
 
@@ -192,7 +228,7 @@ impl Tier2 {
         }
         frame.validate(target.len()).map_err(err)?;
         let h = &frame.header;
-        let mut mask = vec![0u32; frame.mask_words()];
+        let mask = self.take_mask_scratch(frame.mask_words());
         let header = [frame.header];
         let mut table = [SsboDesc::default(); binding::COUNT];
         table[binding::FRAME as usize] = desc(&header);
@@ -233,6 +269,7 @@ impl Tier2 {
             self.dispatch(self.bin.1, &t, h.bin_groups(), [BIN_LOCAL, 1, 1]);
             self.dispatch_lanes(self.raster.1, &t, &items);
         }
+        self.return_mask_scratch(mask);
         Ok(())
     }
 

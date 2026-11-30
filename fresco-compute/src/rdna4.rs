@@ -213,6 +213,7 @@ pub struct Rdna4Arch {
     c: Compose,
     s: Shift,
     offsets: [u64; 4],
+    code_blob: Vec<u8>,
     /// gpusim's RELEASE_MEM (6 body dwords, with the interrupt) instead of
     /// GFX12's (7, the last INT_CTXID): see `Stream::end`.
     gpusim: bool,
@@ -224,7 +225,16 @@ impl Rdna4Arch {
         let (raster_off, end) = k.code_layout();
         let compose_off = end.next_multiple_of(CODE_ALIGN);
         let shift_off = (compose_off + c.code().len() as u64).next_multiple_of(CODE_ALIGN);
-        Ok(Rdna4Arch { k, c, s, offsets: [0, raster_off, compose_off, shift_off], gpusim: false })
+        let offsets = [0, raster_off, compose_off, shift_off];
+        let [bin, raster] = k.code();
+        let mut code_blob = bin;
+        code_blob.resize(offsets[1] as usize, 0);
+        code_blob.extend(raster);
+        code_blob.resize(offsets[2] as usize, 0);
+        code_blob.extend(c.code());
+        code_blob.resize(offsets[3] as usize, 0);
+        code_blob.extend(s.code());
+        Ok(Rdna4Arch { k, c, s, offsets, code_blob, gpusim: false })
     }
 }
 
@@ -239,15 +249,7 @@ impl crate::gpu::Arch for Rdna4Arch {
     }
 
     fn code(&self) -> Vec<u8> {
-        let [bin, raster] = self.k.code();
-        let mut code = bin;
-        code.resize(self.offsets[1] as usize, 0);
-        code.extend(raster);
-        code.resize(self.offsets[2] as usize, 0);
-        code.extend(self.c.code());
-        code.resize(self.offsets[3] as usize, 0);
-        code.extend(self.s.code());
-        code
+        self.code_blob.clone()
     }
 
     fn code_offsets(&self) -> [u64; 4] {

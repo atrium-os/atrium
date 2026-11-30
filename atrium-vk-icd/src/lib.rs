@@ -44,6 +44,9 @@
 #![allow(non_camel_case_types)]
 
 mod native_graphics;
+mod residency;
+
+pub use residency::ResidencyStats;
 
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_void};
@@ -263,6 +266,22 @@ struct AtriumCommandBuffer {
     /// vkCmd* uses it to resolve VkBuffer → ResourceId via the
     /// device's `buffers` map. Set at vkAllocateCommandBuffers.
     device: *mut AtriumDevice,
+    /// Bounded tracking of `VkBuffer` handles referenced during recording.
+    referenced_buffers: Vec<u64>,
+    /// Bounded tracking of `VkImage` handles referenced during recording.
+    referenced_images: Vec<u64>,
+    /// Bounded tracking of `VkPipeline` handles bound during recording.
+    referenced_pipelines: Vec<u64>,
+    /// Daemon `ResourceId::raw()` values of buffers this cmdbuf may mutate on device.
+    written_buffer_ids: Vec<u32>,
+    /// True if a compute dispatch was recorded in this command buffer.
+    has_compute_dispatch: bool,
+    /// Shadow push-constant staging buffer for partial/offset updates and reuse checks.
+    push_constants: [u8; residency::MAX_PUSH_CONSTANT_BYTES],
+    /// High-water byte length written into `push_constants` during this recording.
+    push_constants_len: usize,
+    /// Last emitted `(stage_flags_low_byte, payload_bytes)` in the current pass/scope.
+    last_emitted_push_constants: Option<(u8, Vec<u8>)>,
 }
 
 /// Test-only accessor — peek at a cmdbuf's recorded byte stream.
@@ -272,8 +291,24 @@ struct AtriumCommandBuffer {
 #[doc(hidden)]
 pub fn cmdbuf_recorded_bytes(cb: VkCommandBuffer) -> Vec<u8> {
     if cb.is_null() { return Vec::new(); }
+    // SAFETY: caller passes a valid `AtriumCommandBuffer` pointer from `vkAllocateCommandBuffers`.
     let cbref = unsafe { &*(cb as *const AtriumCommandBuffer) };
     cbref.frame.as_bytes().to_vec()
+}
+
+/// Test-only accessor — inspect Phase 2 persistent residency and cache hit/miss counters.
+/// Not part of any Vulkan ABI.
+#[doc(hidden)]
+pub unsafe fn device_residency_stats(device: VkDevice) -> ResidencyStats {
+    if device.is_null() {
+        return ResidencyStats::default();
+    }
+    // SAFETY: caller passes a live `AtriumDevice` handle from `vkCreateDevice`.
+    let dev = unsafe { &*(device as *const AtriumDevice) };
+    dev.residency_stats
+        .lock()
+        .map(|s| *s)
+        .unwrap_or_default()
 }
 
 /// ICD-side state behind a `VkDevice`. The first slot holds the
@@ -307,15 +342,26 @@ struct AtriumDevice {
     /// (the host endpoint keys its shader cache by
     /// `(hash, backend_id, kind)`).
     backend: aqueduct_gpu::backends::BackendId,
+    /// Deterministic pipeline cache UUID matching `vkGetPhysicalDeviceProperties`.
+    pipeline_cache_uuid: [u8; ash::vk::UUID_SIZE],
     /// Resource-ID allocator for ICD-side handles
     /// (VkPipeline, VkPipelineLayout, future VkBuffer/VkImage).
     /// Namespaced under `IdNamespace::IcdRuntime` so they don't
     /// collide with Builtin/Bundle IDs.
     id_alloc: std::sync::Mutex<aqueduct_gpu_client::IdAllocator>,
-    /// Per-VkPipeline state: maps VkPipeline u64 → ResourceId
-    /// that vkCmdBindPipeline references in the BindPipeline
-    /// FrameOp.
-    pipelines: std::sync::Mutex<std::collections::HashMap<u64, aqueduct_gpu::ids::ResourceId>>,
+    /// Per-VkPipeline state: maps VkPipeline u64 → daemon ResourceId
+    /// with refcounted key deduplication for identical live pipelines.
+    pipelines: std::sync::Mutex<residency::LivePipelineRegistry>,
+    /// Monotonic counter for aliased `VkPipeline` handles (>= 1 << 32 so they
+    /// never collide with 32-bit `ResourceId::raw()` handles).
+    next_pipeline_alias_id: std::cell::Cell<u64>,
+    /// Bounded device-local cache of validated/uploaded SPIR-V shaders keyed by SHA-256.
+    shader_cache: std::sync::Mutex<residency::DeviceShaderCache>,
+    /// Per-VkPipelineCache state (bounded count & per-cache byte cap).
+    pipeline_caches: std::sync::Mutex<std::collections::HashMap<u64, residency::AtriumPipelineCache>>,
+    next_pipeline_cache_id: std::cell::Cell<u64>,
+    /// Cross-submit residency and cache hit/miss telemetry.
+    residency_stats: std::sync::Mutex<ResidencyStats>,
     /// Per-VkDeviceMemory state. Each entry owns a host-allocated
     /// `Box<[u8]>` for the storage (stable address for vkMapMemory)
     /// AND optionally a daemon-side `region_id` from
@@ -425,6 +471,8 @@ struct AtriumDescriptorWrite {
     sampler_id: u32,
     offset:     u64,
     range:      u64,
+    buffer_handle: u64,
+    image_handle:  u64,
 }
 
 /// Per-VkDescriptorSet state.
@@ -1155,6 +1203,12 @@ struct AtriumBuffer {
     /// region_id. None until then; FrameOps that reference this
     /// buffer (BindVertexBuf etc.) need this set.
     buffer_id: Option<aqueduct_gpu::ids::ResourceId>,
+    /// Last synced host-to-daemon `(start..end, sha256)` relative to buffer offset 0.
+    last_synced: Option<(u64, u64, [u8; 32])>,
+    /// True if a submit may have modified this buffer on the device since last sync.
+    device_dirty: bool,
+    /// Monotonic generation bumped on bind/free/invalidate.
+    generation: u64,
 }
 
 #[derive(Clone)]
@@ -2935,6 +2989,11 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceProperties(
     props.vendor_id      = pd.backend_vendor as u32;
     props.device_id      = pd.backend_generation as u32;
     props.device_type    = ash::vk::PhysicalDeviceType::VIRTUAL_GPU;
+    props.pipeline_cache_uuid = uuid_from_seed(
+        b"atrium-pipeline-cache-uuid",
+        pd.backend_vendor as u32,
+        pd.backend_generation as u32,
+    );
 
     // ── Limits ──────────────────────────────────────────────────
     //
@@ -3724,12 +3783,22 @@ pub unsafe extern "C" fn vkCreateDevice(
         backend: aqueduct_gpu::backends::BackendId::new(
             pd.backend_vendor, pd.backend_generation,
         ),
+        pipeline_cache_uuid: uuid_from_seed(
+            b"atrium-pipeline-cache-uuid",
+            pd.backend_vendor as u32,
+            pd.backend_generation as u32,
+        ),
         id_alloc: std::sync::Mutex::new(
             aqueduct_gpu_client::IdAllocator::with_namespace(
                 aqueduct_gpu::ids::IdNamespace::IcdRuntime,
             ),
         ),
-        pipelines: std::sync::Mutex::new(std::collections::HashMap::new()),
+        pipelines: std::sync::Mutex::new(residency::LivePipelineRegistry::default()),
+        next_pipeline_alias_id: std::cell::Cell::new(1u64 << 32),
+        shader_cache: std::sync::Mutex::new(residency::DeviceShaderCache::default()),
+        pipeline_caches: std::sync::Mutex::new(std::collections::HashMap::new()),
+        next_pipeline_cache_id: std::cell::Cell::new(1),
+        residency_stats: std::sync::Mutex::new(ResidencyStats::default()),
         memories:  std::sync::Mutex::new(std::collections::HashMap::new()),
         next_memory_id: std::cell::Cell::new(1),
         buffers:        std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -3787,10 +3856,52 @@ pub unsafe extern "C" fn vkDestroyDevice(
         return;
     }
     let dev = Box::from_raw(device as *mut AtriumDevice);
-    if let Some(inst) = dev.instance.as_ref().filter(|i| i.checked_compute) {
+    let live_pipelines = dev
+        .pipelines
+        .lock()
+        .map(|mut p| p.drain_daemon_ids())
+        .unwrap_or_default();
+    let live_buffers: Vec<_> = dev
+        .buffers
+        .lock()
+        .map(|mut b| b.drain().filter_map(|(_, v)| v.buffer_id).collect())
+        .unwrap_or_default();
+    let live_images: Vec<_> = dev
+        .images
+        .lock()
+        .map(|mut i| i.drain().filter_map(|(_, v)| v.image_id).collect())
+        .unwrap_or_default();
+    let live_memories: Vec<_> = dev
+        .memories
+        .lock()
+        .map(|mut m| m.drain().filter_map(|(_, v)| v.region_id).collect())
+        .unwrap_or_default();
+    if let Some(inst) = dev.instance.as_ref() {
         if let Some(mut client) = inst.client.as_ref().and_then(|c| c.lock().ok()) {
-            let _ = client.destroy_fence(dev.fence);
+            for pid in live_pipelines {
+                let _ = client.destroy_pipeline(pid);
+            }
+            for bid in live_buffers {
+                let _ = client.destroy_buffer(bid);
+            }
+            if !inst.checked_compute || inst.checked_graphics {
+                for iid in live_images {
+                    let _ = client.destroy_image(iid);
+                }
+            }
+            for rid in live_memories {
+                let _ = client.destroy_memory(rid);
+            }
+            if dev.fence != aqueduct_gpu::ids::ResourceId(0) {
+                let _ = client.destroy_fence(dev.fence);
+            }
         }
+    }
+    if let Ok(mut sc) = dev.shader_cache.lock() {
+        sc.clear();
+    }
+    if let Ok(mut pc) = dev.pipeline_caches.lock() {
+        pc.clear();
     }
     for q in &dev.queues {
         let _ = Box::from_raw(*q);
@@ -3848,7 +3959,7 @@ pub unsafe extern "C" fn vkDestroyPipelineLayout(
 #[no_mangle]
 pub unsafe extern "C" fn vkCreateGraphicsPipelines(
     device:             VkDevice,
-    _pipeline_cache:    u64,   /* VkPipelineCache */
+    pipeline_cache:     u64,   /* VkPipelineCache */
     create_info_count:  u32,
     p_create_infos:     *const c_void,
     _p_allocator:       *const c_void,
@@ -3857,7 +3968,23 @@ pub unsafe extern "C" fn vkCreateGraphicsPipelines(
     if device.is_null() || p_pipelines.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    if create_info_count > residency::MAX_SUBMIT_COUNT {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     let dev = &*(device as *const AtriumDevice);
+
+    let record_stats = |hit: bool, daemon_reuse: bool| {
+        if let Ok(mut s) = dev.residency_stats.lock() {
+            if hit {
+                s.pipeline_cache_hits += 1;
+            } else {
+                s.pipeline_cache_misses += 1;
+            }
+            if daemon_reuse {
+                s.daemon_pipeline_reuses += 1;
+            }
+        }
+    };
 
     if checked_compute(dev.instance) {
         std::ptr::write_bytes(p_pipelines, 0, create_info_count as usize);
@@ -3872,21 +3999,161 @@ pub unsafe extern "C" fn vkCreateGraphicsPipelines(
                 p.contains_key(&ash::vk::Handle::as_raw(info.render_pass))) {
                 return ash::vk::Result::ERROR_FEATURE_NOT_PRESENT.as_raw();
             }
-            let Some((shaders, state)) = build_tier2_pipeline_blob(dev, info) else {return VK_ERROR_INITIALIZATION_FAILED};
+            let Some((shaders, state, key_hash)) = build_tier2_pipeline_blob(dev, info) else {return VK_ERROR_INITIALIZATION_FAILED};
+            if let Ok(mut pipelines) = dev.pipelines.lock() {
+                if let Some(existing_id) = pipelines.acquire_live(&key_hash) {
+                    let alias_handle = dev.next_pipeline_alias_id.get();
+                    dev.next_pipeline_alias_id
+                        .set(alias_handle.wrapping_add(1).max(1u64 << 32));
+                    pipelines.insert_alias(alias_handle, existing_id, key_hash);
+                    *p_pipelines.add(i) = alias_handle;
+                    record_stats(true, true);
+                    if pipeline_cache != 0 {
+                        if let Ok(mut caches) = dev.pipeline_caches.lock() {
+                            if let Some(cache) = caches.get_mut(&pipeline_cache) {
+                                cache.insert(
+                                    residency::CachedPipelineKind::Graphics,
+                                    key_hash,
+                                    state,
+                                );
+                            }
+                        }
+                    }
+                    continue;
+                }
+            } else {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            let cached_blob = if pipeline_cache != 0 {
+                dev.pipeline_caches.lock().ok().and_then(|c| {
+                    c.get(&pipeline_cache)
+                        .and_then(|pc| {
+                            pc.get(residency::CachedPipelineKind::Graphics, &key_hash)
+                                .map(|b| b.to_vec())
+                        })
+                })
+            } else {
+                None
+            };
+            let hit_pcache = cached_blob.is_some();
+            let effective_state = cached_blob.unwrap_or(state);
+
             let Some(id) = dev.id_alloc.lock().ok().and_then(|mut ids| ids.next()) else {return VK_ERROR_INITIALIZATION_FAILED};
             let Ok(mut pipelines) = dev.pipelines.lock() else {return VK_ERROR_INITIALIZATION_FAILED};
             let Ok(mut c) = client.lock() else {return VK_ERROR_DEVICE_LOST};
-            if c.create_pipeline_with_id(id, aqueduct_gpu::payloads::PipelineKind::Graphics, shaders, state).is_err() {
+            if c.create_pipeline_with_id(id, aqueduct_gpu::payloads::PipelineKind::Graphics, shaders, effective_state.clone()).is_err() {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             let handle = u64::from(id.raw());
-            pipelines.insert(handle, id);
+            pipelines.insert_new(handle, id, Some(key_hash));
+            drop(pipelines);
+            if pipeline_cache != 0 {
+                if let Ok(mut caches) = dev.pipeline_caches.lock() {
+                    if let Some(cache) = caches.get_mut(&pipeline_cache) {
+                        cache.insert(
+                            residency::CachedPipelineKind::Graphics,
+                            key_hash,
+                            effective_state,
+                        );
+                    }
+                }
+            }
+            record_stats(hit_pcache, false);
             *p_pipelines.add(i) = handle;
         }
         return VK_SUCCESS;
     }
     for i in 0..create_info_count {
-        // Allocate the local handle / daemon-side ResourceId.
+        if !p_create_infos.is_null() {
+            let info = &*(p_create_infos as *const ash::vk::GraphicsPipelineCreateInfo)
+                .offset(i as isize);
+            if let Some((shaders, state_blob, key_hash)) = build_tier2_pipeline_blob(dev, info) {
+                if let Ok(mut pipelines) = dev.pipelines.lock() {
+                    if let Some(existing_id) = pipelines.acquire_live(&key_hash) {
+                        let alias_handle = dev.next_pipeline_alias_id.get();
+                        dev.next_pipeline_alias_id
+                            .set(alias_handle.wrapping_add(1).max(1u64 << 32));
+                        pipelines.insert_alias(alias_handle, existing_id, key_hash);
+                        *p_pipelines.offset(i as isize) = alias_handle;
+                        if pipeline_cache != 0 {
+                            if let Ok(mut caches) = dev.pipeline_caches.lock() {
+                                if let Some(cache) = caches.get_mut(&pipeline_cache) {
+                                    cache.insert(
+                                        residency::CachedPipelineKind::Graphics,
+                                        key_hash,
+                                        state_blob,
+                                    );
+                                }
+                            }
+                        }
+                        record_stats(true, true);
+                        continue;
+                    }
+                } else {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+
+                let cached_blob = if pipeline_cache != 0 {
+                    dev.pipeline_caches.lock().ok().and_then(|c| {
+                        c.get(&pipeline_cache).and_then(|pc| {
+                            pc.get(residency::CachedPipelineKind::Graphics, &key_hash)
+                                .map(|b| b.to_vec())
+                        })
+                    })
+                } else {
+                    None
+                };
+                let hit_pcache = cached_blob.is_some();
+                let effective_state = cached_blob.unwrap_or(state_blob);
+
+                let id = {
+                    let mut alloc = match dev.id_alloc.lock() {
+                        Ok(a) => a,
+                        Err(_) => return VK_ERROR_INITIALIZATION_FAILED,
+                    };
+                    match alloc.next() {
+                        Some(id) => id,
+                        None     => return VK_ERROR_INITIALIZATION_FAILED,
+                    }
+                };
+                let handle = id.raw() as u64;
+                if let Ok(mut pipelines) = dev.pipelines.lock() {
+                    pipelines.insert_new(handle, id, Some(key_hash));
+                } else {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                *p_pipelines.offset(i as isize) = handle;
+
+                if !dev.instance.is_null() {
+                    let inst = &*(dev.instance as *const AtriumInstance);
+                    if let Some(client) = inst.client.as_ref() {
+                        if let Ok(mut c) = client.lock() {
+                            let _ = c.create_pipeline_with_id(
+                                id,
+                                aqueduct_gpu::payloads::PipelineKind::Graphics,
+                                shaders,
+                                effective_state.clone(),
+                            );
+                        }
+                    }
+                }
+                if pipeline_cache != 0 {
+                    if let Ok(mut caches) = dev.pipeline_caches.lock() {
+                        if let Some(cache) = caches.get_mut(&pipeline_cache) {
+                            cache.insert(
+                                residency::CachedPipelineKind::Graphics,
+                                key_hash,
+                                effective_state,
+                            );
+                        }
+                    }
+                }
+                record_stats(hit_pcache, false);
+                continue;
+            }
+        }
+
+        // Fallback when p_create_infos is null or missing shaders / vertex input.
         let id = {
             let mut alloc = match dev.id_alloc.lock() {
                 Ok(a) => a,
@@ -3899,52 +4166,23 @@ pub unsafe extern "C" fn vkCreateGraphicsPipelines(
         };
         let handle = id.raw() as u64;
         if let Ok(mut pipelines) = dev.pipelines.lock() {
-            pipelines.insert(handle, id);
+            pipelines.insert_new(handle, id, None);
         } else {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         *p_pipelines.offset(i as isize) = handle;
-
-        // Parse the create-info if it's there. p_create_infos
-        // is permitted to be null only if create_info_count==0
-        // per the spec; we tolerate null defensively and skip
-        // the daemon-side register in that case.
-        if p_create_infos.is_null() { continue; }
-        let info = &*(p_create_infos as *const ash::vk::GraphicsPipelineCreateInfo)
-            .offset(i as isize);
-
-        let (shaders, state_blob) = match build_tier2_pipeline_blob(dev, info) {
-            Some(x) => x,
-            None => continue, // missing shaders / vertex input -- skip
-        };
-
-        if !dev.instance.is_null() {
-            let inst = &*(dev.instance as *const AtriumInstance);
-            if let Some(client) = inst.client.as_ref() {
-                if let Ok(mut c) = client.lock() {
-                    let _ = c.create_pipeline_with_id(
-                        id,
-                        aqueduct_gpu::payloads::PipelineKind::Graphics,
-                        shaders,
-                        state_blob,
-                    );
-                }
-            }
-        }
     }
     VK_SUCCESS
 }
 
 /// Walk a `VkGraphicsPipelineCreateInfo` and assemble the
-/// (shader_ids, postcard-encoded Tier2PipelineStateBlob)
-/// pair the daemon needs. Returns `None` if the info is
-/// missing required pieces (shader stages, vertex-input
-/// state) so the caller can skip the daemon-side register
-/// without aborting the whole batch.
+/// `(shader_ids, postcard-encoded Tier2PipelineStateBlob, canonical_key_hash)`
+/// tuple the daemon and pipeline cache need. Returns `None` if the info is
+/// missing required pieces or exceeds bounded descriptor/stage counts.
 unsafe fn build_tier2_pipeline_blob(
     dev: &AtriumDevice,
     info: &ash::vk::GraphicsPipelineCreateInfo,
-) -> Option<(Vec<aqueduct_gpu::ids::ResourceId>, Vec<u8>)> {
+) -> Option<(Vec<aqueduct_gpu::ids::ResourceId>, Vec<u8>, [u8; 32])> {
     use aqueduct_gpu::{
         Tier2BlendState, Tier2CullMode, Tier2DepthState, Tier2FrontFace,
         Tier2PipelineStateBlob, Tier2PrimitiveTopology, Tier2RasterState,
@@ -3952,7 +4190,10 @@ unsafe fn build_tier2_pipeline_blob(
         VertexFormat, VertexInputState,
     };
 
-    if info.stage_count == 0 || info.p_stages.is_null() {
+    if info.stage_count == 0
+        || info.stage_count > residency::MAX_SHADER_STAGES
+        || info.p_stages.is_null()
+    {
         return None;
     }
 
@@ -3960,6 +4201,10 @@ unsafe fn build_tier2_pipeline_blob(
     // record wants index 0 = VS, index 1 = FS by convention.
     let mut vs_id: Option<aqueduct_gpu::ids::ResourceId> = None;
     let mut fs_id: Option<aqueduct_gpu::ids::ResourceId> = None;
+    let mut vs_hash = [0u8; 32];
+    let mut fs_hash = [0u8; 32];
+    let mut vs_entry: Vec<u8> = b"main".to_vec();
+    let mut fs_entry: Vec<u8> = b"main".to_vec();
     let mut vs_varying_bytes: u32 = 0;
     let mut fs_uses_implicit_lod = false;
     let mut fs_uses_derivatives = false;
@@ -3970,17 +4215,29 @@ unsafe fn build_tier2_pipeline_blob(
         let mod_handle: u64 = std::mem::transmute(stage.module);
         let m = shaders_map.get(&mod_handle);
         let rid = m.and_then(|m| m.shader_id);
+        let entry = if stage.p_name.is_null() {
+            b"main".to_vec()
+        } else {
+            // SAFETY: p_name is a NUL-terminated Vulkan entry-point C string for this call.
+            unsafe { CStr::from_ptr(stage.p_name) }.to_bytes().to_vec()
+        };
         match stage.stage {
             ash::vk::ShaderStageFlags::VERTEX => {
                 vs_id = rid;
-                if let Some(am) = m { vs_varying_bytes = am.vs_varying_bytes; }
+                vs_entry = entry;
+                if let Some(am) = m {
+                    vs_varying_bytes = am.vs_varying_bytes;
+                    vs_hash = am.bytecode_hash;
+                }
             }
             ash::vk::ShaderStageFlags::FRAGMENT => {
                 fs_id = rid;
+                fs_entry = entry;
                 if let Some(am) = m {
                     fs_uses_implicit_lod = am.uses_implicit_lod;
                     fs_uses_derivatives = am.uses_derivatives;
                     fs_writes_depth = am.writes_frag_depth;
+                    fs_hash = am.bytecode_hash;
                 }
             }
             _ => {} // tess/geom not in tier-2 yet
@@ -3994,6 +4251,16 @@ unsafe fn build_tier2_pipeline_blob(
     let vi = info.p_vertex_input_state;
     if vi.is_null() { return None; }
     let vi = &*vi;
+    if vi.vertex_binding_description_count > residency::MAX_VERTEX_BINDINGS
+        || vi.vertex_attribute_description_count > residency::MAX_VERTEX_ATTRIBUTES
+    {
+        return None;
+    }
+    if (vi.vertex_binding_description_count > 0 && vi.p_vertex_binding_descriptions.is_null())
+        || (vi.vertex_attribute_description_count > 0 && vi.p_vertex_attribute_descriptions.is_null())
+    {
+        return None;
+    }
     let mut bindings = Vec::with_capacity(vi.vertex_binding_description_count as usize);
     for b in 0..vi.vertex_binding_description_count {
         let bd = &*vi.p_vertex_binding_descriptions.offset(b as isize);
@@ -4069,6 +4336,8 @@ unsafe fn build_tier2_pipeline_blob(
         let cb = &*info.p_color_blend_state;
         if cb.attachment_count == 0 || cb.p_attachments.is_null() {
             None
+        } else if cb.attachment_count > residency::MAX_COLOR_ATTACHMENTS {
+            return None;
         } else {
             for i in 1..cb.attachment_count {
                 blend_extra.push(conv_blend(&*cb.p_attachments.add(i as usize)));
@@ -4174,7 +4443,14 @@ unsafe fn build_tier2_pipeline_blob(
         fs_writes_depth,
     };
     let bytes = postcard::to_allocvec(&blob).ok()?;
-    Some((vec![vs_id, fs_id], bytes))
+    let key_hash = residency::graphics_pipeline_key_hash(
+        &vs_hash,
+        &fs_hash,
+        &vs_entry,
+        &fs_entry,
+        &bytes,
+    );
+    Some((vec![vs_id, fs_id], bytes, key_hash))
 }
 
 fn convert_vk_blend_factor(f: ash::vk::BlendFactor) -> aqueduct_gpu::Tier2BlendFactor {
@@ -4248,9 +4524,9 @@ fn convert_vk_compare_op(o: ash::vk::CompareOp) -> aqueduct_gpu::Tier2CompareOp 
     }
 }
 
-/// `vkDestroyPipeline` — remove the (VkPipeline → ResourceId)
-/// entry from the device's pipelines map. The ResourceId itself
-/// stays consumed; we don't reuse IDs.
+/// `vkDestroyPipeline` — remove the VkPipeline entry from the device's
+/// refcounted pipeline registry and destroy the daemon pipeline once its
+/// final live handle is released.
 #[no_mangle]
 pub unsafe extern "C" fn vkDestroyPipeline(
     device:       VkDevice,
@@ -4259,12 +4535,10 @@ pub unsafe extern "C" fn vkDestroyPipeline(
 ) {
     if device.is_null() || pipeline == 0 { return; }
     let dev = &*(device as *const AtriumDevice);
-    let id = dev.pipelines.lock().ok().and_then(|mut p| p.remove(&pipeline));
+    let id = dev.pipelines.lock().ok().and_then(|mut p| p.remove(pipeline));
     if let (Some(id), Some(inst)) = (id, dev.instance.as_ref()) {
-        if inst.checked_compute {
-            if let Some(mut client) = inst.client.as_ref().and_then(|c| c.lock().ok()) {
-                let _ = client.destroy_pipeline(id);
-            }
+        if let Some(mut client) = inst.client.as_ref().and_then(|c| c.lock().ok()) {
+            let _ = client.destroy_pipeline(id);
         }
     }
 }
@@ -4347,7 +4621,24 @@ pub unsafe extern "C" fn vkFreeMemory(
     if device.is_null() || memory == 0 { return; }
     let dev = &*(device as *const AtriumDevice);
     let region = dev.memories.lock().ok().and_then(|mut m| m.remove(&memory)).and_then(|m| m.region_id);
-    if let (Some(id), Some(inst)) = (region, dev.instance.as_ref().filter(|i| i.checked_compute)) {
+    if let Ok(mut bufs) = dev.buffers.lock() {
+        for buf in bufs.values_mut() {
+            if buf.memory == Some(memory) {
+                buf.memory = None;
+                buf.last_synced = None;
+                buf.device_dirty = false;
+                buf.generation = buf.generation.wrapping_add(1);
+            }
+        }
+    }
+    if let Ok(mut imgs) = dev.images.lock() {
+        for img in imgs.values_mut() {
+            if img.memory == Some(memory) {
+                img.memory = None;
+            }
+        }
+    }
+    if let (Some(id), Some(inst)) = (region, dev.instance.as_ref()) {
         if let Some(mut client) = inst.client.as_ref().and_then(|c| c.lock().ok()) {
             let _ = client.destroy_memory(id);
         }
@@ -4447,9 +4738,21 @@ pub unsafe extern "C" fn vkUnmapMemory(
 }
 
 /// A coherent map may receive host writes until unmap. Only the intersection
-/// with a bound buffer needs uploading. After the final upload, the daemon
-/// owns the current bytes until the host maps the memory again.
+/// with a bound buffer needs uploading. Unchanged immutable mappings reuse the
+/// daemon-resident buffer bytes across consecutive submits without re-uploading.
 unsafe fn flush_host_buffers_to_daemon(dev: &AtriumDevice, only_memory: Option<u64>) -> bool {
+    use sha2::Digest;
+
+    struct PendingCopy {
+        buf_handle: u64,
+        generation: u64,
+        id: aqueduct_gpu::ids::ResourceId,
+        offset: u64,
+        end: u64,
+        digest: [u8; 32],
+        bytes: Vec<u8>,
+    }
+
     // Serialize the snapshot, writes and acknowledgement on this connection.
     // Buffer and memory tables are released before any wire I/O.
     let client = dev.instance.as_ref().and_then(|inst| inst.client.as_ref());
@@ -4457,8 +4760,9 @@ unsafe fn flush_host_buffers_to_daemon(dev: &AtriumDevice, only_memory: Option<u
         Ok(client) => client,
         Err(_) => return false,
     };
-    let mut copies = Vec::new();
+    let mut copies: Vec<PendingCopy> = Vec::new();
     let mut closing = Vec::new();
+    let mut skipped: u64 = 0;
     {
         let Ok(bufs) = dev.buffers.lock() else { return false };
         let Ok(mems) = dev.memories.lock() else { return false };
@@ -4466,7 +4770,7 @@ unsafe fn flush_host_buffers_to_daemon(dev: &AtriumDevice, only_memory: Option<u
             if only_memory.is_some_and(|id| id != handle) { continue; }
             if matches!(mem.mapping, HostMapping::PendingUnmap(_)) { closing.push(handle); }
         }
-        for buf in bufs.values() {
+        for (&buf_handle, buf) in bufs.iter() {
             let (Some(id), Some(handle)) = (buf.buffer_id, buf.memory) else { continue };
             if only_memory.is_some_and(|id| id != handle) { continue; }
             let Some(mem) = mems.get(&handle) else { continue };
@@ -4474,15 +4778,54 @@ unsafe fn flush_host_buffers_to_daemon(dev: &AtriumDevice, only_memory: Option<u
                 else { continue };
             let start = range.start.max(buf.memory_offset);
             // Binding validates the entire buffer against its allocation.
-            let end = range.end.min(buf.memory_offset + buf.size);
+            let end = range.end.min(buf.memory_offset.saturating_add(buf.size));
             if start < end {
-                copies.push((id, start - buf.memory_offset, mem.storage[start as usize..end as usize].to_vec()));
+                let slice = &mem.storage[start as usize..end as usize];
+                let digest: [u8; 32] = sha2::Sha256::digest(slice).into();
+                let rel_start = start - buf.memory_offset;
+                let rel_end = end - buf.memory_offset;
+                if !buf.device_dirty && buf.last_synced == Some((rel_start, rel_end, digest)) {
+                    skipped += 1;
+                    continue;
+                }
+                copies.push(PendingCopy {
+                    buf_handle,
+                    generation: buf.generation,
+                    id,
+                    offset: rel_start,
+                    end: rel_end,
+                    digest,
+                    bytes: slice.to_vec(),
+                });
             }
         }
     }
-    for (id, offset, bytes) in copies {
+    if skipped > 0 {
+        if let Ok(mut stats) = dev.residency_stats.lock() {
+            stats.buffer_uploads_skipped += skipped;
+        }
+    }
+    let mut synced = Vec::with_capacity(copies.len());
+    for copy in copies {
         let Some(c) = client.as_mut() else { return false };
-        if c.write_buffer(id, offset, bytes).is_err() { return false; }
+        if c.write_buffer(copy.id, copy.offset, copy.bytes).is_err() { return false; }
+        synced.push((copy.buf_handle, copy.generation, copy.id, copy.offset, copy.end, copy.digest));
+    }
+    if !synced.is_empty() {
+        let count = synced.len() as u64;
+        if let Ok(mut bufs) = dev.buffers.lock() {
+            for (buf_handle, generation, id, offset, end, digest) in synced {
+                if let Some(buf) = bufs.get_mut(&buf_handle) {
+                    if buf.generation == generation && buf.buffer_id == Some(id) {
+                        buf.last_synced = Some((offset, end, digest));
+                        buf.device_dirty = false;
+                    }
+                }
+            }
+        }
+        if let Ok(mut stats) = dev.residency_stats.lock() {
+            stats.buffer_uploads_sent += count;
+        }
     }
     if !closing.is_empty() {
         let Ok(mut mems) = dev.memories.lock() else { return false };
@@ -4526,7 +4869,7 @@ pub unsafe extern "C" fn vkCreateBuffer(
     if let Ok(mut b) = dev.buffers.lock() {
         b.insert(handle, AtriumBuffer {
             size, memory: None, memory_offset: 0, usage,
-            buffer_id: None,
+            buffer_id: None, last_synced: None, device_dirty: false, generation: 1,
         });
     } else {
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -4535,8 +4878,8 @@ pub unsafe extern "C" fn vkCreateBuffer(
     VK_SUCCESS
 }
 
-/// `vkDestroyBuffer` — drop the AtriumBuffer entry. The underlying
-/// VkDeviceMemory is independent and survives.
+/// `vkDestroyBuffer` — drop the AtriumBuffer entry and release any
+/// daemon-side buffer resource. Underlying VkDeviceMemory survives.
 #[no_mangle]
 pub unsafe extern "C" fn vkDestroyBuffer(
     device:       VkDevice,
@@ -4547,10 +4890,8 @@ pub unsafe extern "C" fn vkDestroyBuffer(
     let dev = &*(device as *const AtriumDevice);
     let id = dev.buffers.lock().ok().and_then(|mut b| b.remove(&buffer)).and_then(|b| b.buffer_id);
     if let (Some(id), Some(inst)) = (id, dev.instance.as_ref()) {
-        if inst.checked_compute {
-            if let Some(mut client) = inst.client.as_ref().and_then(|c| c.lock().ok()) {
-                let _ = client.destroy_buffer(id);
-            }
+        if let Some(mut client) = inst.client.as_ref().and_then(|c| c.lock().ok()) {
+            let _ = client.destroy_buffer(id);
         }
     }
 }
@@ -4600,7 +4941,7 @@ pub unsafe extern "C" fn vkBindBufferMemory(
     }
     let dev = &*(device as *const AtriumDevice);
 
-    let (size, usage) = {
+    let (size, usage, old_buffer_id) = {
         let buffers = match dev.buffers.lock() {
             Ok(b) => b,
             Err(_) => return VK_ERROR_INITIALIZATION_FAILED,
@@ -4608,7 +4949,10 @@ pub unsafe extern "C" fn vkBindBufferMemory(
         let Some(buf) = buffers.get(&buffer) else {
             return VK_ERROR_INITIALIZATION_FAILED;
         };
-        (buf.size, buf.usage)
+        if checked_compute(dev.instance) && buf.buffer_id.is_some() {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        (buf.size, buf.usage, buf.buffer_id)
     };
     let (region_id, seed) = {
         let Ok(mems) = dev.memories.lock() else { return VK_ERROR_INITIALIZATION_FAILED };
@@ -4621,6 +4965,11 @@ pub unsafe extern "C" fn vkBindBufferMemory(
         (mem.region_id, seed)
     };
 
+    let seed_digest: Option<[u8; 32]> = seed.as_ref().map(|bytes| {
+        use sha2::Digest;
+        sha2::Sha256::digest(bytes).into()
+    });
+
     // If the memory carries a daemon-side region_id, register a
     // daemon-side buffer too. Subsequent FrameOps that reference
     // this buffer use the returned ResourceId.
@@ -4629,6 +4978,9 @@ pub unsafe extern "C" fn vkBindBufferMemory(
             let inst = &*(dev.instance as *const AtriumInstance);
             inst.client.as_ref().and_then(|m| {
                 m.lock().ok().and_then(|mut c| {
+                    if let Some(old_id) = old_buffer_id {
+                        let _ = c.destroy_buffer(old_id);
+                    }
                     let id = c.create_buffer(aqueduct_gpu::payloads::BufferCreatePayload {
                         buffer_id:      aqueduct_gpu::ids::ResourceId(0),
                         backing_region: region_id,
@@ -4666,14 +5018,21 @@ pub unsafe extern "C" fn vkBindBufferMemory(
     buf.memory        = Some(memory);
     buf.memory_offset = memory_offset;
     buf.buffer_id     = buffer_id;
+    buf.device_dirty  = false;
+    buf.generation    = buf.generation.wrapping_add(1);
+    buf.last_synced   = seed_digest.map(|digest| (0, size, digest));
+    drop(buffers);
+    if seed_digest.is_some() && buffer_id.is_some() {
+        if let Ok(mut stats) = dev.residency_stats.lock() {
+            stats.buffer_uploads_sent += 1;
+        }
+    }
     VK_SUCCESS
 }
 
 /// `vkCmdBindPipeline` — push a `BindPipeline` FrameOp with the
-/// resolved ResourceId. The Vk `pipelineBindPoint` is ignored —
-/// Atrium's FrameOp dispatch is single-bind-point (the host
-/// figures out whether to dispatch to graphics or compute from
-/// the pipeline's bundle definition).
+/// resolved daemon ResourceId and record the pipeline handle for
+/// submit-time liveness verification.
 #[no_mangle]
 pub unsafe extern "C" fn vkCmdBindPipeline(
     command_buffer:       VkCommandBuffer,
@@ -4681,15 +5040,21 @@ pub unsafe extern "C" fn vkCmdBindPipeline(
     pipeline:             u64,
 ) {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
-    // Resolve VkPipeline → ResourceId via the owning device's
-    // pipelines map. Walk back-pointer: cmdbuf → device.
-    //
-    // (Today: cmdbufs don't carry a device back-pointer; vkCmd*
-    // is per-buffer but resolution needs the device. Use the
-    // pipeline u64 directly as the ResourceId raw — they're the
-    // same value by our convention above. Future: thread the
-    // device pointer through cmdbuf for stricter validation.)
-    let id_raw = pipeline as u32;
+    if pipeline != 0 {
+        residency::push_unique_bounded(&mut cb.referenced_pipelines, pipeline);
+    }
+    let id_raw = if !cb.device.is_null() {
+        // SAFETY: `cb.device` borrows the owning `AtriumDevice` for the cmdbuf lifetime.
+        let dev = unsafe { &*(cb.device as *const AtriumDevice) };
+        dev.pipelines
+            .lock()
+            .ok()
+            .and_then(|p| p.daemon_id_for(pipeline))
+            .map(|id| id.raw())
+            .unwrap_or(pipeline as u32)
+    } else {
+        pipeline as u32
+    };
     let _ = cb.frame.push(
         aqueduct_gpu::opcodes::FrameOp::BindPipeline,
         &id_raw.to_le_bytes(),
@@ -5061,12 +5426,37 @@ pub unsafe extern "C" fn vkCmdPushConstants(
 ) {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     if p_values.is_null() || size == 0 { return; }
-    let mut body = Vec::with_capacity(4 + size as usize);
-    body.push(stage_flags as u8);
-    body.push(offset as u8);
-    body.push(0); body.push(0); // reserved u16
-    let payload = std::slice::from_raw_parts(p_values as *const u8, size as usize);
-    body.extend_from_slice(payload);
+    let Some(end) = (offset as usize).checked_add(size as usize) else { return };
+    if end > residency::MAX_PUSH_CONSTANT_BYTES {
+        return;
+    }
+    // SAFETY: caller provides `size` readable bytes at `p_values` within the 128-byte push-constant cap.
+    let payload = unsafe { std::slice::from_raw_parts(p_values as *const u8, size as usize) };
+    cb.push_constants[offset as usize..end].copy_from_slice(payload);
+    cb.push_constants_len = cb.push_constants_len.max(end);
+    let effective = &cb.push_constants[..cb.push_constants_len];
+    let stage_byte = stage_flags as u8;
+    if cb
+        .last_emitted_push_constants
+        .as_ref()
+        .is_some_and(|(s, prev)| *s == stage_byte && prev.as_slice() == effective)
+    {
+        if !cb.device.is_null() {
+            // SAFETY: `cb.device` borrows the owning `AtriumDevice` for the cmdbuf lifetime.
+            let dev = unsafe { &*(cb.device as *const AtriumDevice) };
+            if let Ok(mut stats) = dev.residency_stats.lock() {
+                stats.push_constant_reuses += 1;
+            }
+        }
+        return;
+    }
+    let mut body = Vec::with_capacity(4 + effective.len());
+    body.push(stage_byte);
+    body.push(0); // effective slice starts at offset 0 of the patched shadow buffer
+    body.push(0);
+    body.push(0); // reserved u16
+    body.extend_from_slice(effective);
+    cb.last_emitted_push_constants = Some((stage_byte, effective.to_vec()));
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::PushConstants, &body);
 }
 
@@ -5123,6 +5513,9 @@ pub unsafe extern "C" fn vkCmdBindVertexBuffers(
     for i in 0..binding_count {
         let buffer_handle = *p_buffers.offset(i as isize);
         let offset        = *p_offsets.offset(i as isize);
+        if buffer_handle != 0 {
+            residency::push_unique_bounded(&mut cb.referenced_buffers, buffer_handle);
+        }
         let rid = resolve_buffer(cb, buffer_handle);
         let _ = cb.frame.push_bind_vertex_buf(aqueduct_gpu::frame::BindVertexBufCmd {
             binding: first_binding + i,
@@ -5147,6 +5540,9 @@ pub unsafe extern "C" fn vkCmdBindIndexBuffer(
     index_type:     u32, /* VkIndexType */
 ) {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    if buffer != 0 {
+        residency::push_unique_bounded(&mut cb.referenced_buffers, buffer);
+    }
     let rid = resolve_buffer(cb, buffer);
     let it = match index_type {
         0 => aqueduct_gpu::frame::IndexType::Uint16,
@@ -5252,7 +5648,7 @@ pub unsafe extern "C" fn vkDestroyImage(
     if device.is_null() || image == 0 { return; }
     let dev = &*(device as *const AtriumDevice);
     let id = dev.images.lock().ok().and_then(|mut map| map.remove(&image)).and_then(|img| img.image_id);
-    if let (Some(id), Some(inst)) = (id, dev.instance.as_ref().filter(|inst| inst.checked_graphics)) {
+    if let (Some(id), Some(inst)) = (id, dev.instance.as_ref().filter(|inst| !inst.checked_compute || inst.checked_graphics)) {
         if let Some(mut c) = inst.client.as_ref().and_then(|mutex| mutex.lock().ok()) { let _ = c.destroy_image(id); }
     }
 }
@@ -5400,7 +5796,7 @@ pub unsafe extern "C" fn vkCreateShaderModule(
     let b = p_create_info as *const u8;
     let code_size: u64 = std::ptr::read_unaligned(b.add(24) as *const u64);
     let p_code: *const u32 = std::ptr::read_unaligned(b.add(32) as *const *const u32);
-    if code_size == 0 || p_code.is_null() || code_size % 4 != 0 {
+    if code_size == 0 || code_size > (16 << 20) || p_code.is_null() || code_size % 4 != 0 {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
 
@@ -5413,6 +5809,43 @@ pub unsafe extern "C" fn vkCreateShaderModule(
     let mut hasher = sha2::Sha256::new();
     hasher.update(&bytes);
     let bytecode_hash: [u8; 32] = hasher.finalize().into();
+
+    // Device-local SPIR-V shader cache hit: reuse validated daemon `ResourceId`
+    // and pre-scanned SPIR-V reflection without re-scanning or re-uploading.
+    if let Some(cached) = dev
+        .shader_cache
+        .lock()
+        .ok()
+        .and_then(|sc| sc.get(&bytecode_hash, code_size))
+    {
+        if let Ok(mut stats) = dev.residency_stats.lock() {
+            stats.shader_cache_hits += 1;
+        }
+        let handle = dev.next_shader_id.get();
+        dev.next_shader_id.set(handle + 1);
+        if let Ok(mut s) = dev.shaders.lock() {
+            s.insert(handle, AtriumShaderModule {
+                shader_id: Some(cached.shader_id),
+                bytecode_hash,
+                local_size: cached.local_size,
+                ssbo_binding_count: cached.ssbo_binding_count,
+                workgroup_size: cached.workgroup_size,
+                uses_barrier: cached.uses_barrier,
+                vs_varying_bytes: cached.vs_varying_bytes,
+                uses_implicit_lod: cached.uses_implicit_lod,
+                uses_derivatives: cached.uses_derivatives,
+                writes_frag_depth: cached.writes_frag_depth,
+            });
+        } else {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        *p_shader_module = handle;
+        return VK_SUCCESS;
+    }
+
+    if let Ok(mut stats) = dev.residency_stats.lock() {
+        stats.shader_cache_misses += 1;
+    }
 
     // Extract LocalSize + SSBO binding count before
     // upload_shader consumes `bytes`.
@@ -5444,6 +5877,25 @@ pub unsafe extern "C" fn vkCreateShaderModule(
 
     if checked_compute(dev.instance) && shader_id.is_none() {
         return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if let Some(id) = shader_id {
+        if let Ok(mut sc) = dev.shader_cache.lock() {
+            sc.insert(
+                bytecode_hash,
+                residency::CachedShaderEntry {
+                    code_size,
+                    shader_id: id,
+                    local_size,
+                    ssbo_binding_count,
+                    workgroup_size,
+                    uses_barrier,
+                    vs_varying_bytes,
+                    uses_implicit_lod,
+                    uses_derivatives,
+                    writes_frag_depth,
+                },
+            );
+        }
     }
     let handle = dev.next_shader_id.get();
     dev.next_shader_id.set(handle + 1);
@@ -5669,6 +6121,9 @@ pub unsafe extern "C" fn vkCreateFramebuffer(
     let dev = &*(device as *const AtriumDevice);
     let b = p_create_info as *const u8;
     let attachment_count = std::ptr::read_unaligned(b.add(32) as *const u32);
+    if attachment_count > residency::MAX_FRAMEBUFFER_ATTACHMENTS {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     let p_attachments    = std::ptr::read_unaligned(b.add(40) as *const *const u64);
     let width            = std::ptr::read_unaligned(b.add(48) as *const u32);
     let height           = std::ptr::read_unaligned(b.add(52) as *const u32);
@@ -5733,6 +6188,7 @@ pub unsafe extern "C" fn vkCmdBeginRenderPass(
 ) {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     if p_render_pass_begin.is_null() || cb.device.is_null() { return; }
+    cb.last_emitted_push_constants = None;
     let dev = &*(cb.device as *const AtriumDevice);
     let b = p_render_pass_begin as *const u8;
     let render_pass = std::ptr::read_unaligned(b.add(16) as *const u64);
@@ -5766,21 +6222,28 @@ pub unsafe extern "C" fn vkCmdBeginRenderPass(
     // (non-depth formats) and depth (VkFormat 124..=130) so
     // multiple colour attachments are bound as MRT targets
     // rather than mis-assumed as colour[0] + depth[1].
-    let resolve_full = |view: u64| -> Option<(aqueduct_gpu::ids::ResourceId, bool)> {
+    let resolve_full = |view: u64| -> Option<(u64, aqueduct_gpu::ids::ResourceId, bool)> {
         let img = dev.image_views.lock().ok()
             .and_then(|v| v.get(&view).copied())?;
         let images = dev.images.lock().ok()?;
         let entry = images.get(&img)?;
         let id = entry.image_id?;
         let is_depth = (124..=130).contains(&entry.format);
-        Some((id, is_depth))
+        Some((img, id, is_depth))
     };
     let mut color_ids: Vec<aqueduct_gpu::ids::ResourceId> = Vec::new();
     let mut depth_image_id: Option<aqueduct_gpu::ids::ResourceId> = None;
     for &view in &attachments {
+        if let Ok(views) = dev.image_views.lock() {
+            if let Some(&img_handle) = views.get(&view) {
+                if img_handle != 0 {
+                    residency::push_unique_bounded(&mut cb.referenced_images, img_handle);
+                }
+            }
+        }
         match resolve_full(view) {
-            Some((id, true))  => { if depth_image_id.is_none() { depth_image_id = Some(id); } }
-            Some((id, false)) => color_ids.push(id),
+            Some((_, id, true))  => { if depth_image_id.is_none() { depth_image_id = Some(id); } }
+            Some((_, id, false)) => color_ids.push(id),
             None => {}
         }
     }
@@ -5916,16 +6379,23 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
 ) {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     if p_rendering_info.is_null() || cb.device.is_null() { return; }
+    cb.last_emitted_push_constants = None;
     let dev = &*(cb.device as *const AtriumDevice);
     let info = p_rendering_info as *const u8;
     let color_count = std::ptr::read_unaligned(info.add(44) as *const u32);
     let p_color     = std::ptr::read_unaligned(info.add(48) as *const *const u8);
 
-    let (image_id, clear_rgba8) = if color_count > 0 && !p_color.is_null() {
+    let (image_id, clear_rgba8, preserve) = if color_count > 0 && !p_color.is_null() {
         let att = p_color; // first attachment
         let view = std::ptr::read_unaligned(att.add(16) as *const u64);
+        let load_op = std::ptr::read_unaligned(att.add(44) as *const u32);
         let img = dev.image_views.lock().ok()
             .and_then(|v| v.get(&view).copied());
+        if let Some(img_handle) = img {
+            if img_handle != 0 {
+                residency::push_unique_bounded(&mut cb.referenced_images, img_handle);
+            }
+        }
         let image_id = img.and_then(|i| {
             dev.images.lock().ok()
                 .and_then(|m| m.get(&i).and_then(|x| x.image_id))
@@ -5940,15 +6410,17 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
             (bl.clamp(0.0, 1.0) * 255.0) as u8,
             (a.clamp(0.0, 1.0)  * 255.0) as u8,
         ];
-        (image_id, clear)
+        (image_id, clear, load_op == 0)
     } else {
-        (None, [0u8, 0, 0, 255])
+        (None, [0u8, 0, 0, 255], false)
     };
 
     let mut body = [0u8; 12];
     let tid = image_id.map(|i| i.raw()).unwrap_or(0);
     body[ 0.. 4].copy_from_slice(&tid.to_le_bytes());
     body[ 4.. 8].copy_from_slice(&clear_rgba8);
+    let flags: u32 = if preserve { 0x1 } else { 0 };
+    body[ 8..12].copy_from_slice(&flags.to_le_bytes());
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::BeginRenderPass, &body);
 }
 
@@ -6340,6 +6812,7 @@ pub unsafe extern "C" fn vkUpdateDescriptorSets(
                     write.buffer_id = bid;
                     write.offset    = offset;
                     write.range     = range;
+                    write.buffer_handle = buf;
                 }
                 // 0 = SAMPLER, 1 = COMBINED_IMAGE_SAMPLER,
                 // 2 = SAMPLED_IMAGE, 3 = STORAGE_IMAGE,
@@ -6359,6 +6832,7 @@ pub unsafe extern "C" fn vkUpdateDescriptorSets(
                         .map(|r| r.raw()).unwrap_or(0);
                     write.sampler_id = sid;
                     write.image_id   = iid;
+                    write.image_handle = img;
                 }
                 _ => {}
             }
@@ -6403,6 +6877,15 @@ pub unsafe extern "C" fn vkCmdBindDescriptorSets(
         body.extend_from_slice(&(first_set + i).to_le_bytes());
         body.extend_from_slice(&(set.writes.len() as u32).to_le_bytes());
         for w in &set.writes {
+            if w.buffer_handle != 0 {
+                residency::push_unique_bounded(&mut cb.referenced_buffers, w.buffer_handle);
+            }
+            if w.image_handle != 0 {
+                residency::push_unique_bounded(&mut cb.referenced_images, w.image_handle);
+            }
+            if matches!(w.descriptor_type, 7 | 9) && w.buffer_id != 0 {
+                residency::push_unique_bounded(&mut cb.written_buffer_ids, w.buffer_id);
+            }
             body.extend_from_slice(&w.binding.to_le_bytes());
             body.extend_from_slice(&w.descriptor_type.to_le_bytes());
             body.extend_from_slice(&w.buffer_id.to_le_bytes());
@@ -6434,8 +6917,17 @@ pub unsafe extern "C" fn vkCmdCopyBuffer(
 ) {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     if p_regions.is_null() || cb.device.is_null() { return; }
+    if src_buffer != 0 {
+        residency::push_unique_bounded(&mut cb.referenced_buffers, src_buffer);
+    }
+    if dst_buffer != 0 {
+        residency::push_unique_bounded(&mut cb.referenced_buffers, dst_buffer);
+    }
     let src_id = resolve_buffer(cb, src_buffer).raw();
     let dst_id = resolve_buffer(cb, dst_buffer).raw();
+    if dst_id != 0 {
+        residency::push_unique_bounded(&mut cb.written_buffer_ids, dst_id);
+    }
     let mut body = Vec::with_capacity(12 + (region_count as usize) * 24);
     body.extend_from_slice(&src_id.to_le_bytes());
     body.extend_from_slice(&dst_id.to_le_bytes());
@@ -6478,6 +6970,12 @@ pub unsafe extern "C" fn vkCmdCopyBufferToImage(
 ) {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     if p_regions.is_null() || cb.device.is_null() { return; }
+    if src_buffer != 0 {
+        residency::push_unique_bounded(&mut cb.referenced_buffers, src_buffer);
+    }
+    if dst_image != 0 {
+        residency::push_unique_bounded(&mut cb.referenced_images, dst_image);
+    }
     let dev = &*(cb.device as *const AtriumDevice);
     let src_id = resolve_buffer(cb, src_buffer).raw();
     let dst_id = dev.images.lock().ok()
@@ -6712,13 +7210,16 @@ pub unsafe extern "C" fn vkQueueWaitIdle(
 #[no_mangle]
 pub unsafe extern "C" fn vkCreateComputePipelines(
     device:             VkDevice,
-    _pipeline_cache:    u64,
+    pipeline_cache:     u64,
     create_info_count:  u32,
     p_create_infos:     *const c_void,
     _p_allocator:       *const c_void,
     p_pipelines:        *mut u64,
 ) -> VkResult {
     if device.is_null() || p_pipelines.is_null() {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if create_info_count > residency::MAX_SUBMIT_COUNT {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     let dev = &*(device as *const AtriumDevice);
@@ -6729,68 +7230,173 @@ pub unsafe extern "C" fn vkCreateComputePipelines(
         if p_create_infos.is_null() { return VK_ERROR_INITIALIZATION_FAILED; }
     }
     for i in 0..create_info_count {
-        let id = {
-            let mut alloc = match dev.id_alloc.lock() {
-                Ok(a) => a,
-                Err(_) => return VK_ERROR_INITIALIZATION_FAILED,
-            };
-            match alloc.next() {
-                Some(id) => id,
-                None     => return VK_ERROR_INITIALIZATION_FAILED,
-            }
-        };
         if !p_create_infos.is_null() {
             // SAFETY: Vulkan supplies create_info_count initialized infos.
             let info = &*(p_create_infos as *const ash::vk::ComputePipelineCreateInfo).add(i as usize);
-            if let Err(error) = register_compute_stage(dev, id, info, strict) { return error; }
-        }
-        let handle = u64::from(id.raw());
-        if let Ok(mut pipelines) = dev.pipelines.lock() {
-            pipelines.insert(handle, id);
+            let prepared = match prepare_compute_stage(dev, info, strict) {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
+            match prepared {
+                PreparedComputeStage::LiveReuse { key_hash, state_bytes } => {
+                    if let Ok(mut pipelines) = dev.pipelines.lock() {
+                        if let Some(existing_id) = pipelines.acquire_live(&key_hash) {
+                            let alias_handle = dev.next_pipeline_alias_id.get();
+                            dev.next_pipeline_alias_id
+                                .set(alias_handle.wrapping_add(1).max(1u64 << 32));
+                            pipelines.insert_alias(alias_handle, existing_id, key_hash);
+                            drop(pipelines);
+                            if pipeline_cache != 0 {
+                                if let Ok(mut caches) = dev.pipeline_caches.lock() {
+                                    if let Some(cache) = caches.get_mut(&pipeline_cache) {
+                                        cache.insert(
+                                            residency::CachedPipelineKind::Compute,
+                                            key_hash,
+                                            state_bytes,
+                                        );
+                                    }
+                                }
+                            }
+                            if let Ok(mut stats) = dev.residency_stats.lock() {
+                                stats.pipeline_cache_hits += 1;
+                                stats.daemon_pipeline_reuses += 1;
+                            }
+                            *p_pipelines.add(i as usize) = alias_handle;
+                            continue;
+                        }
+                    } else {
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    let id = {
+                        let mut alloc = match dev.id_alloc.lock() {
+                            Ok(a) => a,
+                            Err(_) => return VK_ERROR_INITIALIZATION_FAILED,
+                        };
+                        match alloc.next() {
+                            Some(id) => id,
+                            None     => return VK_ERROR_INITIALIZATION_FAILED,
+                        }
+                    };
+                    if let Err(error) = submit_compute_stage(
+                        dev,
+                        id,
+                        pipeline_cache,
+                        key_hash,
+                        info,
+                        state_bytes,
+                        strict,
+                    ) {
+                        return error;
+                    }
+                    let handle = u64::from(id.raw());
+                    if let Ok(mut pipelines) = dev.pipelines.lock() {
+                        pipelines.insert_new(handle, id, Some(key_hash));
+                    } else {
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    *p_pipelines.add(i as usize) = handle;
+                }
+                PreparedComputeStage::LocalOnly => {
+                    let id = {
+                        let mut alloc = match dev.id_alloc.lock() {
+                            Ok(a) => a,
+                            Err(_) => return VK_ERROR_INITIALIZATION_FAILED,
+                        };
+                        match alloc.next() {
+                            Some(id) => id,
+                            None     => return VK_ERROR_INITIALIZATION_FAILED,
+                        }
+                    };
+                    let handle = u64::from(id.raw());
+                    if let Ok(mut pipelines) = dev.pipelines.lock() {
+                        pipelines.insert_new(handle, id, None);
+                    } else {
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    *p_pipelines.add(i as usize) = handle;
+                }
+            }
         } else {
-            return VK_ERROR_INITIALIZATION_FAILED;
+            let id = {
+                let mut alloc = match dev.id_alloc.lock() {
+                    Ok(a) => a,
+                    Err(_) => return VK_ERROR_INITIALIZATION_FAILED,
+                };
+                match alloc.next() {
+                    Some(id) => id,
+                    None     => return VK_ERROR_INITIALIZATION_FAILED,
+                }
+            };
+            let handle = u64::from(id.raw());
+            if let Ok(mut pipelines) = dev.pipelines.lock() {
+                pipelines.insert_new(handle, id, None);
+            } else {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            *p_pipelines.add(i as usize) = handle;
         }
-        *p_pipelines.add(i as usize) = handle;
     }
     VK_SUCCESS
 }
 
-// Legacy offline ICD instances keep local pipeline handles. A checked compute
-// worker must acknowledge the chosen entry point before its handle is published.
-unsafe fn register_compute_stage(dev: &AtriumDevice, id: aqueduct_gpu::ids::ResourceId,
-    info: &ash::vk::ComputePipelineCreateInfo, strict: bool) -> Result<(), VkResult> {
-    let Some(client) = dev.instance.as_ref().and_then(|i| i.client.as_ref()) else { return Ok(()); };
+enum PreparedComputeStage {
+    LiveReuse {
+        key_hash: [u8; 32],
+        state_bytes: Vec<u8>,
+    },
+    LocalOnly,
+}
+
+unsafe fn prepare_compute_stage(
+    dev: &AtriumDevice,
+    info: &ash::vk::ComputePipelineCreateInfo,
+    strict: bool,
+) -> Result<PreparedComputeStage, VkResult> {
+    if dev.instance.as_ref().and_then(|i| i.client.as_ref()).is_none() {
+        return Ok(PreparedComputeStage::LocalOnly);
+    }
     if strict && (info.stage.p_name.is_null()
         || std::ffi::CStr::from_ptr(info.stage.p_name).to_bytes() != b"main"
         || info.stage.stage != ash::vk::ShaderStageFlags::COMPUTE) {
         return Err(ash::vk::Result::ERROR_FEATURE_NOT_PRESENT.as_raw());
     }
     use ash::vk::Handle;
-    let (cs_rid, local_size, ssbo_binding_count, workgroup_size, uses_barrier) = {
+    let (cs_hash, local_size, ssbo_binding_count, workgroup_size, uses_barrier) = {
         let shaders = dev.shaders.lock().map_err(|_| VK_ERROR_INITIALIZATION_FAILED)?;
         let shader = shaders.get(&info.stage.module.as_raw());
-        let Some((rid, shader)) = shader.and_then(|s| s.shader_id.map(|rid| (rid, s))) else {
-            return if strict { Err(VK_ERROR_INITIALIZATION_FAILED) } else { Ok(()) };
+        let Some(shader) = shader.filter(|s| s.shader_id.is_some()) else {
+            return if strict { Err(VK_ERROR_INITIALIZATION_FAILED) } else { Ok(PreparedComputeStage::LocalOnly) };
         };
-        (rid, shader.local_size, shader.ssbo_binding_count, shader.workgroup_size, shader.uses_barrier)
+        (
+            shader.bytecode_hash,
+            shader.local_size,
+            shader.ssbo_binding_count,
+            shader.workgroup_size,
+            shader.uses_barrier,
+        )
     };
-    // Parse VkSpecializationInfo if the host supplied one.
-    // Vulkan's SpecializationMapEntry { constantID, offset,
-    // size } slices the host's pData buffer.  Tier-2's
-    // compile pipeline accepts 32-bit overrides; sizes
-    // other than 1/2/4 fall back to a zero-padded read
-    // into a u32 LE bit pattern.  Bool spec constants
-    // accept any non-zero byte as `true`.
-    let mut spec_overrides: Vec<(u32, u32)> = Vec::new();
+    let mut raw_overrides: Vec<(u32, u32)> = Vec::new();
     if !info.stage.p_specialization_info.is_null() {
         let sp = &*info.stage.p_specialization_info;
-        if !sp.p_map_entries.is_null() && sp.map_entry_count > 0 {
+        if sp.map_entry_count > residency::MAX_SPEC_MAP_ENTRIES
+            || sp.data_size > residency::MAX_SPEC_DATA_BYTES
+        {
+            return Err(VK_ERROR_INITIALIZATION_FAILED);
+        }
+        if sp.map_entry_count > 0 {
+            if sp.p_map_entries.is_null() {
+                return Err(VK_ERROR_INITIALIZATION_FAILED);
+            }
+            if sp.data_size > 0 && sp.p_data.is_null() {
+                return Err(VK_ERROR_INITIALIZATION_FAILED);
+            }
             let data_slice = if !sp.p_data.is_null() && sp.data_size > 0 {
-                std::slice::from_raw_parts(
-                    sp.p_data as *const u8, sp.data_size)
+                // SAFETY: caller supplies `data_size` readable bytes bounded by MAX_SPEC_DATA_BYTES.
+                std::slice::from_raw_parts(sp.p_data as *const u8, sp.data_size)
             } else {
                 &[]
             };
+            // SAFETY: caller supplies `map_entry_count` entries bounded by MAX_SPEC_MAP_ENTRIES.
             let entries = std::slice::from_raw_parts(
                 sp.p_map_entries, sp.map_entry_count as usize);
             for entry in entries {
@@ -6803,10 +7409,18 @@ unsafe fn register_compute_stage(dev: &AtriumDevice, id: aqueduct_gpu::ids::Reso
                 let take = sz.min(avail).min(4);
                 let mut bytes = [0u8; 4];
                 bytes[..take].copy_from_slice(&data_slice[off..off + take]);
-                spec_overrides.push((entry.constant_id, u32::from_le_bytes(bytes)));
+                raw_overrides.push((entry.constant_id, u32::from_le_bytes(bytes)));
             }
         }
     }
+    let spec_overrides = residency::canonicalize_spec_overrides(&raw_overrides);
+    let entry_name = if info.stage.p_name.is_null() {
+        b"main".as_slice()
+    } else {
+        // SAFETY: `p_name` is a NUL-terminated Vulkan entry point string for this call.
+        std::ffi::CStr::from_ptr(info.stage.p_name).to_bytes()
+    };
+    let key_hash = residency::compute_pipeline_key_hash(&cs_hash, entry_name, &spec_overrides);
     let blob = aqueduct_gpu::Tier2ComputeStateBlob {
         local_size_x: local_size.map(|(x, _, _)| x).unwrap_or(1),
         local_size_y: local_size.map(|(_, y, _)| y).unwrap_or(1),
@@ -6816,10 +7430,73 @@ unsafe fn register_compute_stage(dev: &AtriumDevice, id: aqueduct_gpu::ids::Reso
         spec_overrides,
         uses_barrier,
     };
-    let bytes = postcard::to_allocvec(&blob).map_err(|_| VK_ERROR_INITIALIZATION_FAILED)?;
-    let mut client = client.lock().map_err(|_| VK_ERROR_DEVICE_LOST)?;
-    let result = client.create_pipeline_with_id(id, aqueduct_gpu::payloads::PipelineKind::Compute, vec![cs_rid], bytes);
-    if strict { result.map_err(|_| VK_ERROR_INITIALIZATION_FAILED) } else { Ok(()) }
+    let state_bytes = postcard::to_allocvec(&blob).map_err(|_| VK_ERROR_INITIALIZATION_FAILED)?;
+    Ok(PreparedComputeStage::LiveReuse { key_hash, state_bytes })
+}
+
+// Legacy offline ICD instances keep local pipeline handles. A checked compute
+// worker must acknowledge the chosen entry point before its handle is published.
+unsafe fn submit_compute_stage(
+    dev: &AtriumDevice,
+    id: aqueduct_gpu::ids::ResourceId,
+    pipeline_cache: u64,
+    key_hash: [u8; 32],
+    info: &ash::vk::ComputePipelineCreateInfo,
+    state_bytes: Vec<u8>,
+    strict: bool,
+) -> Result<(), VkResult> {
+    let Some(client) = dev.instance.as_ref().and_then(|i| i.client.as_ref()) else { return Ok(()); };
+    use ash::vk::Handle;
+    let cs_rid = {
+        let shaders = dev.shaders.lock().map_err(|_| VK_ERROR_INITIALIZATION_FAILED)?;
+        let shader = shaders.get(&info.stage.module.as_raw());
+        let Some(rid) = shader.and_then(|s| s.shader_id) else {
+            return if strict { Err(VK_ERROR_INITIALIZATION_FAILED) } else { Ok(()) };
+        };
+        rid
+    };
+    let cached_blob = if pipeline_cache != 0 {
+        dev.pipeline_caches.lock().ok().and_then(|c| {
+            c.get(&pipeline_cache).and_then(|pc| {
+                pc.get(residency::CachedPipelineKind::Compute, &key_hash)
+                    .map(|b| b.to_vec())
+            })
+        })
+    } else {
+        None
+    };
+    let hit_pcache = cached_blob.is_some();
+    let effective_bytes = cached_blob.unwrap_or(state_bytes);
+    let mut client_guard = client.lock().map_err(|_| VK_ERROR_DEVICE_LOST)?;
+    let result = client_guard.create_pipeline_with_id(
+        id,
+        aqueduct_gpu::payloads::PipelineKind::Compute,
+        vec![cs_rid],
+        effective_bytes.clone(),
+    );
+    drop(client_guard);
+    if strict && result.is_err() {
+        return Err(VK_ERROR_INITIALIZATION_FAILED);
+    }
+    if result.is_ok() && pipeline_cache != 0 {
+        if let Ok(mut caches) = dev.pipeline_caches.lock() {
+            if let Some(cache) = caches.get_mut(&pipeline_cache) {
+                cache.insert(
+                    residency::CachedPipelineKind::Compute,
+                    key_hash,
+                    effective_bytes,
+                );
+            }
+        }
+    }
+    if let Ok(mut stats) = dev.residency_stats.lock() {
+        if hit_pcache {
+            stats.pipeline_cache_hits += 1;
+        } else {
+            stats.pipeline_cache_misses += 1;
+        }
+    }
+    Ok(())
 }
 
 /// `vkCmdDispatch` — push a `Dispatch` FrameOp.
@@ -6832,6 +7509,7 @@ pub unsafe extern "C" fn vkCmdDispatch(
     group_count_z:  u32,
 ) {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    cb.has_compute_dispatch = true;
     let _ = cb.frame.push_dispatch(aqueduct_gpu::frame::DispatchCmd {
         group_count_x, group_count_y, group_count_z,
     });
@@ -6852,7 +7530,13 @@ pub unsafe extern "C" fn vkCmdFillBuffer(
     data:           u32,
 ) {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    if dst_buffer != 0 {
+        residency::push_unique_bounded(&mut cb.referenced_buffers, dst_buffer);
+    }
     let rid = resolve_buffer(cb, dst_buffer).raw();
+    if rid != 0 {
+        residency::push_unique_bounded(&mut cb.written_buffer_ids, rid);
+    }
     let mut body = [0u8; 28];
     body[ 0.. 4].copy_from_slice(&rid.to_le_bytes());
     body[ 8..16].copy_from_slice(&dst_offset.to_le_bytes());
@@ -6884,6 +7568,9 @@ pub unsafe extern "C" fn vkCmdDrawIndirect(
     stride:         u32,
 ) {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    if buffer != 0 {
+        residency::push_unique_bounded(&mut cb.referenced_buffers, buffer);
+    }
     let rid = resolve_buffer(cb, buffer).raw();
     let mut body = [0u8; 24];
     body[ 0.. 4].copy_from_slice(&rid.to_le_bytes());
@@ -6907,6 +7594,9 @@ pub unsafe extern "C" fn vkCmdDrawIndexedIndirect(
     stride:         u32,
 ) {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    if buffer != 0 {
+        residency::push_unique_bounded(&mut cb.referenced_buffers, buffer);
+    }
     let rid = resolve_buffer(cb, buffer).raw();
     let mut body = [0u8; 24];
     body[ 0.. 4].copy_from_slice(&rid.to_le_bytes());
@@ -6925,6 +7615,10 @@ pub unsafe extern "C" fn vkCmdDispatchIndirect(
     offset:         u64,
 ) {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    cb.has_compute_dispatch = true;
+    if buffer != 0 {
+        residency::push_unique_bounded(&mut cb.referenced_buffers, buffer);
+    }
     let rid = resolve_buffer(cb, buffer).raw();
     let mut body = [0u8; 16];
     body[ 0.. 4].copy_from_slice(&rid.to_le_bytes());
@@ -7034,6 +7728,12 @@ pub unsafe extern "C" fn vkCmdCopyImage(
     p_regions:       *const c_void,
 ) {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    if src_image != 0 {
+        residency::push_unique_bounded(&mut cb.referenced_images, src_image);
+    }
+    if dst_image != 0 {
+        residency::push_unique_bounded(&mut cb.referenced_images, dst_image);
+    }
     let src_id = resolve_image(cb, src_image).raw();
     let dst_id = resolve_image(cb, dst_image).raw();
     let mut body = Vec::with_capacity(24 + (region_count as usize) * 68);
@@ -7068,6 +7768,12 @@ pub unsafe extern "C" fn vkCmdBlitImage(
     filter:          u32, /* VkFilter */
 ) {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    if src_image != 0 {
+        residency::push_unique_bounded(&mut cb.referenced_images, src_image);
+    }
+    if dst_image != 0 {
+        residency::push_unique_bounded(&mut cb.referenced_images, dst_image);
+    }
     let src_id = resolve_image(cb, src_image).raw();
     let dst_id = resolve_image(cb, dst_image).raw();
     let mut body = Vec::with_capacity(24 + (region_count as usize) * 80);
@@ -7112,8 +7818,17 @@ pub unsafe extern "C" fn vkCmdCopyImageToBuffer(
     p_regions:       *const c_void,
 ) {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    if src_image != 0 {
+        residency::push_unique_bounded(&mut cb.referenced_images, src_image);
+    }
+    if dst_buffer != 0 {
+        residency::push_unique_bounded(&mut cb.referenced_buffers, dst_buffer);
+    }
     let src_id = resolve_image(cb, src_image).raw();
     let dst_id = resolve_buffer(cb, dst_buffer).raw();
+    if dst_id != 0 {
+        residency::push_unique_bounded(&mut cb.written_buffer_ids, dst_id);
+    }
     if cb.device.as_ref().is_some_and(|dev| checked_graphics(dev.instance)) && (region_count != 1 || p_regions.is_null()) {
         let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::CopyImgToBuf, &[]);
         return;
@@ -7379,6 +8094,19 @@ pub unsafe extern "C" fn vkCmdExecuteCommands(
         if sec.state != CmdBufferState::Executable {
             continue;
         }
+        for &b in &sec.referenced_buffers {
+            residency::push_unique_bounded(&mut primary.referenced_buffers, b);
+        }
+        for &im in &sec.referenced_images {
+            residency::push_unique_bounded(&mut primary.referenced_images, im);
+        }
+        for &p in &sec.referenced_pipelines {
+            residency::push_unique_bounded(&mut primary.referenced_pipelines, p);
+        }
+        for &wb in &sec.written_buffer_ids {
+            residency::push_unique_bounded(&mut primary.written_buffer_ids, wb);
+        }
+        primary.has_compute_dispatch |= sec.has_compute_dispatch;
         let bytes = sec.frame.as_bytes();
         let mut off = 0;
         while off + 8 <= bytes.len() {
@@ -7492,6 +8220,14 @@ pub unsafe extern "C" fn vkAllocateCommandBuffers(
             state: CmdBufferState::Initial,
             frame: aqueduct_gpu::frame::FrameBuilder::new(ATRIUM_CMDBUF_INITIAL_CAPACITY),
             device: dev_ptr,
+            referenced_buffers: Vec::new(),
+            referenced_images: Vec::new(),
+            referenced_pipelines: Vec::new(),
+            written_buffer_ids: Vec::new(),
+            has_compute_dispatch: false,
+            push_constants: [0u8; residency::MAX_PUSH_CONSTANT_BYTES],
+            push_constants_len: 0,
+            last_emitted_push_constants: None,
         });
         let cb_raw = Box::into_raw(cb);
         pool.buffers.push(cb_raw);
@@ -7546,6 +8282,14 @@ pub unsafe extern "C" fn vkBeginCommandBuffer(
     let cb = &mut *(command_buffer as *mut AtriumCommandBuffer);
     cb.state = CmdBufferState::Recording;
     cb.frame = aqueduct_gpu::frame::FrameBuilder::new(ATRIUM_CMDBUF_INITIAL_CAPACITY);
+    cb.referenced_buffers.clear();
+    cb.referenced_images.clear();
+    cb.referenced_pipelines.clear();
+    cb.written_buffer_ids.clear();
+    cb.has_compute_dispatch = false;
+    cb.push_constants.fill(0);
+    cb.push_constants_len = 0;
+    cb.last_emitted_push_constants = None;
     VK_SUCCESS
 }
 
@@ -7586,6 +8330,14 @@ pub unsafe extern "C" fn vkResetCommandBuffer(
     let cb = &mut *(command_buffer as *mut AtriumCommandBuffer);
     cb.state = CmdBufferState::Initial;
     cb.frame = aqueduct_gpu::frame::FrameBuilder::new(ATRIUM_CMDBUF_INITIAL_CAPACITY);
+    cb.referenced_buffers.clear();
+    cb.referenced_images.clear();
+    cb.referenced_pipelines.clear();
+    cb.written_buffer_ids.clear();
+    cb.has_compute_dispatch = false;
+    cb.push_constants.fill(0);
+    cb.push_constants_len = 0;
+    cb.last_emitted_push_constants = None;
     VK_SUCCESS
 }
 
@@ -8272,60 +9024,161 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceExternalSemaphoreProperties(
     let _ = walk_p_next_chain(out_p_next);
 }
 
-// ── VkPipelineCache stubs ───────────────────────────────────────
+// ── VkPipelineCache (Phase 2 persistent cache) ──────────────────
 //
-// Modern engines (wgpu, Bevy, RPCS3, RenderDoc replay tooling)
-// always pass a VkPipelineCache to vkCreateGraphicsPipelines /
-// vkCreateComputePipelines to avoid re-compiling shaders across
-// runs, and call vkGetPipelineCacheData on shutdown to save it
-// to disk. atrium-vk-icd's shader caching lives daemon-side
-// (resolve_shader hash → blob) and is already cross-run, so the
-// VkPipelineCache here is a pure compat shim: distinct handle,
-// empty data on read, SUCCESS on merge.
+// Stores bounded, integrity-checked compiled pipeline state blobs
+// keyed by `(kind, shader_hashes, entry_points, canonical_spec_overrides,
+// state_blob)` and matched to the device's `vendor_id`, `device_id`,
+// and `pipeline_cache_uuid`. When `device` is null (compat shim tests),
+// falls back to lightweight empty handles.
 
 #[no_mangle]
 pub unsafe extern "C" fn vkCreatePipelineCache(
-    _device:         VkDevice,
-    _p_create_info:  *const c_void,
-    _p_allocator:    *const c_void,
-    p_cache:         *mut u64,
+    device:         VkDevice,
+    p_create_info:  *const c_void,
+    _p_allocator:   *const c_void,
+    p_cache:        *mut u64,
 ) -> VkResult {
     if p_cache.is_null() { return VK_ERROR_INITIALIZATION_FAILED; }
-    static NEXT_ID: std::sync::atomic::AtomicU64 =
-        std::sync::atomic::AtomicU64::new(1);
-    *p_cache = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if device.is_null() {
+        static NEXT_ID: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        *p_cache = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return VK_SUCCESS;
+    }
+    let dev = &*(device as *const AtriumDevice);
+    let vendor_id = dev.backend.vendor as u32;
+    let device_id = dev.backend.generation as u32;
+    let uuid = dev.pipeline_cache_uuid;
+
+    // VkPipelineCacheCreateInfo layout:
+    //   0  sType (u32)
+    //   8  pNext (ptr)
+    //   16 flags (u32)
+    //   24 initialDataSize (usize / u64)
+    //   32 pInitialData (*const c_void)
+    let cache = if !p_create_info.is_null() {
+        let b = p_create_info as *const u8;
+        let init_size = std::ptr::read_unaligned(b.add(24) as *const usize);
+        let init_data = std::ptr::read_unaligned(b.add(32) as *const *const u8);
+        if init_size > 0 && !init_data.is_null() && init_size <= residency::MAX_PIPELINE_CACHE_BYTES + 64 * 1024 {
+            // SAFETY: caller supplies `init_size` readable bytes for `VkPipelineCacheCreateInfo::pInitialData`.
+            let bytes = std::slice::from_raw_parts(init_data, init_size);
+            residency::AtriumPipelineCache::deserialize(vendor_id, device_id, uuid, bytes)
+        } else {
+            residency::AtriumPipelineCache::new(vendor_id, device_id, uuid)
+        }
+    } else {
+        residency::AtriumPipelineCache::new(vendor_id, device_id, uuid)
+    };
+
+    let Ok(mut caches) = dev.pipeline_caches.lock() else {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    };
+    if caches.len() >= residency::MAX_PIPELINE_CACHES {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let handle = dev.next_pipeline_cache_id.get();
+    dev.next_pipeline_cache_id.set(handle + 1);
+    caches.insert(handle, cache);
+    *p_cache = handle;
     VK_SUCCESS
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn vkDestroyPipelineCache(
-    _device: VkDevice, _cache: u64, _p_allocator: *const c_void,
-) {}
+    device: VkDevice, cache: u64, _p_allocator: *const c_void,
+) {
+    if device.is_null() || cache == 0 { return; }
+    let dev = &*(device as *const AtriumDevice);
+    if let Ok(mut caches) = dev.pipeline_caches.lock() {
+        caches.remove(&cache);
+    }
+}
 
-/// `vkGetPipelineCacheData` — report size=0 (no data) on the
-/// first call (caller queries size). Subsequent call with a
-/// non-null buffer also writes 0 bytes and returns SUCCESS.
-/// Apps that round-trip cache data to disk will save an empty
-/// blob; loading an empty blob back in vkCreatePipelineCache is
-/// well-defined.
+/// `vkGetPipelineCacheData` — two-call query returning the versioned,
+/// SHA-256 checksummed binary blob for `cache`. When `device` is null
+/// (legacy shim mode), reports size = 0.
 #[no_mangle]
 pub unsafe extern "C" fn vkGetPipelineCacheData(
-    _device:  VkDevice,
-    _cache:   u64,
-    p_size:   *mut usize,
-    _p_data:  *mut c_void,
+    device:  VkDevice,
+    cache:   u64,
+    p_size:  *mut usize,
+    p_data:  *mut c_void,
 ) -> VkResult {
-    if !p_size.is_null() { *p_size = 0; }
-    VK_SUCCESS
+    if p_size.is_null() { return VK_ERROR_INITIALIZATION_FAILED; }
+    if device.is_null() || cache == 0 {
+        *p_size = 0;
+        return VK_SUCCESS;
+    }
+    let dev = &*(device as *const AtriumDevice);
+    let blob = {
+        let Ok(caches) = dev.pipeline_caches.lock() else {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        };
+        let Some(entry) = caches.get(&cache) else {
+            *p_size = 0;
+            return VK_SUCCESS;
+        };
+        entry.serialize()
+    };
+    if p_data.is_null() {
+        *p_size = blob.len();
+        return VK_SUCCESS;
+    }
+    let cap = *p_size;
+    let n = cap.min(blob.len());
+    if n > 0 {
+        // SAFETY: caller provides `cap` writable bytes at `p_data`.
+        std::ptr::copy_nonoverlapping(blob.as_ptr(), p_data as *mut u8, n);
+    }
+    *p_size = n;
+    if cap < blob.len() {
+        VK_INCOMPLETE
+    } else {
+        VK_SUCCESS
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn vkMergePipelineCaches(
-    _device:        VkDevice,
-    _dst_cache:     u64,
-    _src_cache_count: u32,
-    _p_src_caches:  *const u64,
-) -> VkResult { VK_SUCCESS }
+    device:          VkDevice,
+    dst_cache:       u64,
+    src_cache_count: u32,
+    p_src_caches:    *const u64,
+) -> VkResult {
+    if device.is_null() || dst_cache == 0 {
+        return VK_SUCCESS;
+    }
+    if src_cache_count == 0 {
+        return VK_SUCCESS;
+    }
+    if p_src_caches.is_null() || src_cache_count > residency::MAX_MERGE_PIPELINE_CACHES {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let dev = &*(device as *const AtriumDevice);
+    // SAFETY: caller provides `src_cache_count` handles bounded by `MAX_MERGE_PIPELINE_CACHES`.
+    let src_handles = std::slice::from_raw_parts(p_src_caches, src_cache_count as usize);
+    let Ok(mut caches) = dev.pipeline_caches.lock() else {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    };
+    let mut srcs = Vec::with_capacity(src_handles.len());
+    for &h in src_handles {
+        if h == 0 || h == dst_cache {
+            continue;
+        }
+        if let Some(c) = caches.get(&h) {
+            srcs.push(c.clone());
+        }
+    }
+    let Some(dst) = caches.get_mut(&dst_cache) else {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    };
+    for s in &srcs {
+        dst.merge_from(s);
+    }
+    VK_SUCCESS
+}
 
 /// `vkFreeDescriptorSets` — release descriptor sets back to the
 /// pool. atrium-vk-icd's descriptor sets are non-resource-owning
@@ -8483,10 +9336,41 @@ pub unsafe extern "C" fn vkTrimCommandPool(
 /// type as HOST_COHERENT (vkGetPhysicalDeviceMemoryProperties),
 /// so this is spec-required to be a SUCCESS no-op for any range
 /// we'd see.
+/// `vkFlushMappedMemoryRanges` — flush writes to mapped host-visible
+/// memory ranges immediately to the daemon, honoring unchanged-range
+/// deduplication so immutable buffers are not re-uploaded.
 #[no_mangle]
 pub unsafe extern "C" fn vkFlushMappedMemoryRanges(
-    _device: VkDevice, _range_count: u32, _p_ranges: *const c_void,
-) -> VkResult { VK_SUCCESS }
+    device: VkDevice, range_count: u32, p_ranges: *const c_void,
+) -> VkResult {
+    if range_count == 0 {
+        return VK_SUCCESS;
+    }
+    if device.is_null() || p_ranges.is_null() || range_count > residency::MAX_MAPPED_MEMORY_RANGES {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let dev = &*(device as *const AtriumDevice);
+    if dev.instance.is_null() {
+        return VK_SUCCESS;
+    }
+    const STRIDE: usize = 40;
+    let base = p_ranges as *const u8;
+    let mut mems: Vec<u64> = Vec::with_capacity(range_count as usize);
+    for i in 0..range_count {
+        // SAFETY: caller provides `range_count` VkMappedMemoryRange structs bounded by MAX_MAPPED_MEMORY_RANGES.
+        let p = base.add(STRIDE * i as usize);
+        let memory = std::ptr::read_unaligned(p.add(16) as *const u64);
+        if memory != 0 && !mems.contains(&memory) {
+            mems.push(memory);
+        }
+    }
+    for memory in mems {
+        if !flush_host_buffers_to_daemon(dev, Some(memory)) && checked_compute(dev.instance) {
+            return VK_ERROR_DEVICE_LOST;
+        }
+    }
+    VK_SUCCESS
+}
 
 /// `vkInvalidateMappedMemoryRanges` — pull daemon-side buffer
 /// state back into the client's mapped pointer so the next read
@@ -8524,6 +9408,9 @@ pub unsafe extern "C" fn vkInvalidateMappedMemoryRanges(
     if range_count == 0 || p_ranges.is_null() {
         return VK_SUCCESS;
     }
+    if range_count > residency::MAX_MAPPED_MEMORY_RANGES {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     let dev = &*(device as *const AtriumDevice);
     if dev.instance.is_null() {
         return VK_SUCCESS;
@@ -8553,6 +9440,7 @@ pub unsafe extern "C" fn vkInvalidateMappedMemoryRanges(
     struct PullTask {
         memory: u64,
         mem_offset: usize, // where to write back in mem.storage
+        buffer_handle: u64,
         buffer_id: aqueduct_gpu::ids::ResourceId,
         buf_offset: u64,   // start offset within the buffer to read
         size: u64,         // bytes to read
@@ -8568,7 +9456,7 @@ pub unsafe extern "C" fn vkInvalidateMappedMemoryRanges(
             let r_end = if r_size == !0u64 { mem_size } else {
                 r_offset.saturating_add(r_size).min(mem_size)
             };
-            for buf in bufs.values() {
+            for (&buf_handle, buf) in bufs.iter() {
                 if buf.memory != Some(mem_handle) { continue; }
                 let Some(daemon_id) = buf.buffer_id else { continue };
                 let b_start = buf.memory_offset;
@@ -8580,6 +9468,7 @@ pub unsafe extern "C" fn vkInvalidateMappedMemoryRanges(
                 tasks.push(PullTask {
                     memory: mem_handle,
                     mem_offset: lo as usize,
+                    buffer_handle: buf_handle,
                     buffer_id: daemon_id,
                     buf_offset: lo - b_start,
                     size: hi - lo,
@@ -8591,27 +9480,93 @@ pub unsafe extern "C" fn vkInvalidateMappedMemoryRanges(
 
     // Round-trip each pull, then copy results back into mem.storage.
     let Ok(mut client) = client_mu.lock() else { return VK_ERROR_INITIALIZATION_FAILED };
-    let mut pulled: Vec<(u64, usize, Vec<u8>)> = Vec::with_capacity(tasks.len());
+    let mut pulled: Vec<(u64, u64, usize, Vec<u8>)> = Vec::with_capacity(tasks.len());
     for t in &tasks {
         match client.read_buffer(t.buffer_id, t.buf_offset, t.size) {
-            Ok(bytes) => pulled.push((t.memory, t.mem_offset, bytes)),
+            Ok(bytes) => pulled.push((t.memory, t.buffer_handle, t.mem_offset, bytes)),
             Err(_) if client.checked_compute() => return VK_ERROR_DEVICE_LOST,
             Err(_) => {}
         }
     }
     drop(client);
 
-    if let Ok(mut mems) = dev.memories.lock() {
-        for (mem_handle, off, bytes) in pulled {
+    if let (Ok(mut mems), Ok(mut bufs)) = (dev.memories.lock(), dev.buffers.lock()) {
+        use sha2::Digest;
+        for (mem_handle, buf_handle, off, bytes) in pulled {
             if let Some(mem) = mems.get_mut(&mem_handle) {
                 let end = off.checked_add(bytes.len()).unwrap_or(off);
                 if end <= mem.storage.len() {
                     mem.storage[off..end].copy_from_slice(&bytes);
+                    if let Some(buf) = bufs.get_mut(&buf_handle) {
+                        buf.device_dirty = false;
+                        let lo = off as u64;
+                        let hi = end as u64;
+                        let b_start = buf.memory_offset;
+                        let b_end = b_start.saturating_add(buf.size);
+                        let mapped_match = match &mem.mapping {
+                            HostMapping::Mapped(r) | HostMapping::PendingUnmap(r) => {
+                                r.start.max(b_start) == lo && r.end.min(b_end) == hi
+                            }
+                            _ => false,
+                        };
+                        if mapped_match && lo >= b_start && hi <= b_end {
+                            let digest: [u8; 32] = sha2::Sha256::digest(&mem.storage[off..end]).into();
+                            buf.last_synced = Some((lo - b_start, hi - b_start, digest));
+                        } else {
+                            buf.last_synced = None;
+                        }
+                    }
                 }
             }
         }
     }
     VK_SUCCESS
+}
+
+fn validate_cmdbuf_resources_live(dev: &AtriumDevice, cb: &AtriumCommandBuffer) -> bool {
+    if !cb.referenced_buffers.is_empty() {
+        let Ok(bufs) = dev.buffers.lock() else { return false; };
+        for &h in &cb.referenced_buffers {
+            let Some(buf) = bufs.get(&h) else { return false; };
+            if buf.memory.is_none() || buf.buffer_id.is_none() {
+                return false;
+            }
+        }
+    }
+    if !cb.referenced_images.is_empty() {
+        let Ok(imgs) = dev.images.lock() else { return false; };
+        for &h in &cb.referenced_images {
+            if !imgs.contains_key(&h) {
+                return false;
+            }
+        }
+    }
+    if !cb.referenced_pipelines.is_empty() {
+        let Ok(pipes) = dev.pipelines.lock() else { return false; };
+        for &h in &cb.referenced_pipelines {
+            if !pipes.contains_handle(h) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn mark_cmdbuf_written_buffers_dirty(dev: &AtriumDevice, cb: &AtriumCommandBuffer) {
+    if cb.written_buffer_ids.is_empty() && !cb.has_compute_dispatch {
+        return;
+    }
+    if let Ok(mut bufs) = dev.buffers.lock() {
+        for buf in bufs.values_mut() {
+            let written_by_id = buf
+                .buffer_id
+                .is_some_and(|id| cb.written_buffer_ids.contains(&id.raw()));
+            let storage_usage = cb.has_compute_dispatch && (buf.usage & 0x20 != 0);
+            if written_by_id || storage_usage {
+                buf.device_dirty = true;
+            }
+        }
+    }
 }
 
 /// `vkQueueSubmit` — flush each submitted cmdbuf's FrameOp stream
@@ -8660,7 +9615,10 @@ pub unsafe extern "C" fn vkQueueSubmit(
     let Some(client_mu) = inst.client.as_ref() else { return VK_SUCCESS; };
     if dev.fence == aqueduct_gpu::ids::ResourceId(0) { return VK_SUCCESS; }
 
-    if p_submits.is_null() || submit_count == 0 { return VK_SUCCESS; }
+    if submit_count == 0 { return VK_SUCCESS; }
+    if p_submits.is_null() || submit_count > residency::MAX_SUBMIT_COUNT {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
 
     // Make the app's pre-frame host writes (persistently-mapped
     // HOST_COHERENT buffers) visible to the daemon before it runs
@@ -8674,12 +9632,16 @@ pub unsafe extern "C" fn vkQueueSubmit(
         let cb_count    = std::ptr::read_unaligned(info.add(40) as *const u32);
         let cb_array_pp = std::ptr::read_unaligned(info.add(48) as *const *const VkCommandBuffer);
         if cb_count == 0 || cb_array_pp.is_null() { continue; }
+        if cb_count > residency::MAX_CMDBUFS_PER_SUBMIT { return VK_ERROR_INITIALIZATION_FAILED; }
 
         for c in 0..cb_count {
             let cb_handle = *cb_array_pp.offset(c as isize);
             if cb_handle.is_null() { continue; }
             // SAFETY: the submit references a live command buffer whose recording is complete.
             let cb = unsafe { &*(cb_handle as *const AtriumCommandBuffer) };
+            if !validate_cmdbuf_resources_live(dev, cb) {
+                return VK_ERROR_DEVICE_LOST;
+            }
             if cb.frame.is_empty() { continue; }
             let snapshot = cb.frame.clone();
 
@@ -8689,6 +9651,8 @@ pub unsafe extern "C" fn vkQueueSubmit(
             if c.submit_frame(dev.fence, snapshot, timeline).is_err() && inst.checked_compute {
                 return VK_ERROR_DEVICE_LOST;
             }
+            drop(c);
+            mark_cmdbuf_written_buffers_dirty(dev, cb);
         }
     }
     // Spec: signal the supplied VkFence once the submitted work
@@ -8748,7 +9712,10 @@ pub unsafe extern "C" fn vkQueueSubmit2(
     let inst = &*(dev.instance as *const AtriumInstance);
     let Some(client_mu) = inst.client.as_ref() else { return VK_SUCCESS; };
     if dev.fence == aqueduct_gpu::ids::ResourceId(0) { return VK_SUCCESS; }
-    if p_submits.is_null() || submit_count == 0 { return VK_SUCCESS; }
+    if submit_count == 0 { return VK_SUCCESS; }
+    if p_submits.is_null() || submit_count > residency::MAX_SUBMIT_COUNT {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
 
     // Make the app's pre-frame host writes visible to the daemon
     // (see vkQueueSubmit).
@@ -8762,11 +9729,15 @@ pub unsafe extern "C" fn vkQueueSubmit2(
         let cb_count    = std::ptr::read_unaligned(info.add(32) as *const u32);
         let cb_array_p  = std::ptr::read_unaligned(info.add(40) as *const *const u8);
         if cb_count == 0 || cb_array_p.is_null() { continue; }
+        if cb_count > residency::MAX_CMDBUFS_PER_SUBMIT { return VK_ERROR_INITIALIZATION_FAILED; }
         for c in 0..cb_count {
             let cbi = cb_array_p.add(CMDBUF_INFO_STRIDE * c as usize);
             let cb_handle = std::ptr::read_unaligned(cbi.add(16) as *const VkCommandBuffer);
             if cb_handle.is_null() { continue; }
             let cb = &mut *(cb_handle as *mut AtriumCommandBuffer);
+            if !validate_cmdbuf_resources_live(dev, cb) {
+                return VK_ERROR_DEVICE_LOST;
+            }
             let snapshot = if inst.checked_compute { cb.frame.clone() } else {
                 std::mem::replace(&mut cb.frame,
                     aqueduct_gpu::frame::FrameBuilder::new(ATRIUM_CMDBUF_INITIAL_CAPACITY))
@@ -8778,6 +9749,8 @@ pub unsafe extern "C" fn vkQueueSubmit2(
             if c.submit_frame(dev.fence, snapshot, timeline).is_err() && inst.checked_compute {
                 return VK_ERROR_DEVICE_LOST;
             }
+            drop(c);
+            mark_cmdbuf_written_buffers_dirty(dev, cb);
         }
     }
     // Same fence-signal contract as vkQueueSubmit (see comment

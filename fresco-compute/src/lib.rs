@@ -313,15 +313,19 @@ pub fn srgb_to_linear(c: f32) -> f32 {
 /// a linear value `v` encodes to the largest `b` with `v >= enc[b - 1]`,
 /// which is exactly `round(encode(v) * 255)`.
 pub fn lut() -> Vec<f32> {
-    let mut l = Vec::with_capacity(512);
-    for b in 0..256 {
-        l.push(srgb_to_linear(b as f32 / 255.0));
-    }
-    for b in 0..255 {
-        l.push(srgb_to_linear((b as f32 + 0.5) / 255.0));
-    }
-    l.push(f32::INFINITY);
-    l
+    static LUT: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut l = Vec::with_capacity(512);
+        for b in 0..256 {
+            l.push(srgb_to_linear(b as f32 / 255.0));
+        }
+        for b in 0..255 {
+            l.push(srgb_to_linear((b as f32 + 0.5) / 255.0));
+        }
+        l.push(f32::INFINITY);
+        l
+    })
+    .clone()
 }
 
 fn bbox(x0: f32, y0: f32, x1: f32, y1: f32) -> [f32; 4] {
