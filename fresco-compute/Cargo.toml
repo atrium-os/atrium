@@ -10,6 +10,7 @@ description = "Fresco's 2D renderer as two compute kernels (bin + raster) writin
 atrium-spv-loader  = { path = "../atrium-spv-loader" }
 atrium-spv-runtime = { path = "../atrium-spv-runtime" }
 atrium-spv-ir      = { path = "../atrium-spv-ir" }
+rspirv             = "0.13"
 # `cranelift`: compile the kernels in-process into the loader's cache, for
 # hosts without atrium-spv-compile (it needs the bespoke backend's pptk).
 atrium-spv-frontend          = { path = "../atrium-spv-frontend", optional = true }

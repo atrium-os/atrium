@@ -425,8 +425,39 @@ fn emit_function(
     // Loops with i32 induction variables push past a
     // bump allocator's budget, so the int pool recycles
     // dead W-regs the same way the f32 V-pool does.
+    const SSBO_BASE_REGS: [u8; 6] = [16, 17, 13, 14, 15, 12];
+    let mut ssbo_sorted: Vec<(u32, (u32, u32))> = if func.stage == ShaderStage::Compute {
+        func.ssbo_bindings.iter().map(|(vid, sb)| (*vid, *sb)).collect()
+    } else {
+        Vec::new()
+    };
+    ssbo_sorted.sort_by_key(|(_, (_, binding))| *binding);
+    if ssbo_sorted.len() > SSBO_BASE_REGS.len() {
+        return Err(BackendError::Unsupported(format!(
+            "bespoke compute supports at most {} SSBO bindings (got {})",
+            SSBO_BASE_REGS.len(),
+            ssbo_sorted.len()
+        )));
+    }
     let mut ints: HashMap<ValueId, asm::Wreg> = HashMap::new();
     let mut int_pool = IntPool::new();
+    // Reserve SSBO base registers and X19 (image/barrier table anchor) BEFORE
+    // Phi pre-allocation so loop/if Phi W-registers never collide with them.
+    for &n in &SSBO_BASE_REGS[..ssbo_sorted.len()] {
+        int_pool.free.retain(|&r| r != n);
+    }
+    let uses_storage_image = func.blocks.values().any(|b|
+        b.insts.iter().any(|i| matches!(&i.op,
+            Op::ImageRead { .. } | Op::ImageWrite { .. }
+            | Op::ImageReadLod { .. } | Op::ImageWriteLod { .. }
+            | Op::ImageTexelPointer { .. }
+            | Op::ImageQuerySize(_))));
+    let uses_barrier = func.blocks.values().any(|b|
+        b.insts.iter().any(|i| matches!(&i.op, Op::Barrier)));
+    if uses_storage_image || uses_barrier {
+        int_pool.free.retain(|&r| r != 19);
+        int_pool.used_callee_saved = true;
+    }
 
     // Stage-specific "primary output pointer" register
     // (the AAPCS64 slot the shader writes its main result
@@ -1407,37 +1438,8 @@ fn emit_function(
     // ABI v5: X2 is always the SSBO table (16-byte entries
     // `{base, size}`, the sink 16 bytes before entry 0), even
     // for one binding.
-    if func.stage == ShaderStage::Compute && !func.ssbo_bindings.is_empty() {
-        let mut sorted: Vec<(u32, (u32, u32))> = func.ssbo_bindings.iter()
-            .map(|(vid, sb)| (*vid, *sb)).collect();
-        sorted.sort_by_key(|(_, (_, binding))| *binding);
-        // Caller-saved scratch regs that don't overlap the
-        // regalloc int pool (X19..X28) or the AAPCS64 arg
-        // regs (X0..X7) or platform-reserved X18.  X16/X17
-        // are AAPCS64 IP0/IP1 (intra-procedure-call scratch);
-        // X12..X15 are general caller-saved temps.  X9..X11
-        // are also caller-saved but are touched contextually
-        // by the image-sample helper, so left out of this
-        // pool.  Six slots = practical ceiling for the
-        // pre-materialize strategy; shaders needing more
-        // bindings would need the per-access indirect-load
-        // model.
-        const SSBO_BASE_REGS: [u8; 6] = [16, 17, 13, 14, 15, 12];
-        if sorted.len() > SSBO_BASE_REGS.len() {
-            return Err(BackendError::Unsupported(format!(
-                "bespoke compute supports at most {} SSBO bindings (got {})",
-                SSBO_BASE_REGS.len(), sorted.len())));
-        }
-        // Reserve the SSBO base regs from IntPool: those
-        // physical registers (W13..W17 are the same as
-        // X13..X17) overlap the int regalloc's primary
-        // caller-saved tier.  Without this reservation the
-        // body's regalloc would hand them out for arithmetic
-        // and overwrite the SSBO pointers we just loaded.
-        for &n in &SSBO_BASE_REGS[..sorted.len()] {
-            int_pool.free.retain(|&r| r != n);
-        }
-        for (i, (vid, (_set, binding))) in sorted.iter().enumerate() {
+    if !ssbo_sorted.is_empty() {
+        for (i, (vid, (_set, binding))) in ssbo_sorted.iter().enumerate() {
             let dst = asm::Xreg(SSBO_BASE_REGS[i]);
             if *binding > 2046 {
                 return Err(BackendError::Unsupported(format!(
@@ -1536,23 +1538,9 @@ fn emit_function(
     // saved register the runtime helper preserves.  Reserving
     // X19 forces the callee-saved int prologue (stp/ldp),
     // which saves the caller's X19 before our `mov x19, x0`.
-    let uses_storage_image = func.blocks.values().any(|b|
-        b.insts.iter().any(|i| matches!(&i.op,
-            Op::ImageRead { .. } | Op::ImageWrite { .. }
-            | Op::ImageReadLod { .. } | Op::ImageWriteLod { .. }
-            | Op::ImageTexelPointer { .. }
-            | Op::ImageQuerySize(_))));
-    // Op::Barrier also calls through the X19-anchored image
-    // table (specifically [X19, #IMG_TABLE_BARRIER_OFFSET]), so
-    // any compute shader with a barrier needs the same prologue
-    // -- stash X0 into X19 once at function entry so the
-    // post-call image-table base survives across barrier calls
-    // even when the shader doesn't use storage images.  Arc 150.
-    let uses_barrier = func.blocks.values().any(|b|
-        b.insts.iter().any(|i| matches!(&i.op, Op::Barrier)));
+    // Image/barrier table base: X19 was already reserved from `int_pool` before
+    // Phi pre-allocation when `uses_storage_image || uses_barrier`.
     if uses_storage_image || uses_barrier {
-        int_pool.free.retain(|&r| r != 19);
-        int_pool.used_callee_saved = true;
         a.emit(asm::mov_x(asm::Xreg(19), asm::Xreg(0)));
     }
 
@@ -5380,23 +5368,42 @@ fn emit_function(
                 live_iregs.sort();
 
                 let sp = asm::Xreg(31);
+                let x1 = asm::Xreg(1);
+                let x2 = asm::Xreg(2);
+                let x3 = asm::Xreg(3);
+                let x4 = asm::Xreg(4);
+                let x5 = asm::Xreg(5);
+                let x6 = asm::Xreg(6);
+                let x7 = asm::Xreg(7);
+                let x8 = asm::Xreg(8);
                 let x9 = asm::Xreg(9);
                 let x19 = asm::Xreg(19);
                 let lr = asm::Xreg(30);
 
                 let n_v = live_vregs.len() as u16;
                 let n_i = live_iregs.len() as u16;
-                // Frame: [0]   LR save (8 B + 8 pad to 16)
-                //        [16..]  V-reg spills (16 B each)
-                //        [16 + n_v*16 ..] int spills (4 B each)
-                let iregs_base: u16 = 16 + n_v * 16;
+                // Frame: [0]   LR, [8] X8 (workgroup_buf),
+                //        [16]  X2 (ssbo_table), [24] X1 (push_constants),
+                //        [32..72] X3..X7 (compute grid/local ids),
+                //        [80..]   V-reg spills (16 B each),
+                //        [80 + n_v*16 ..] int spills (4 B each).
+                let vregs_base: u16 = 80;
+                let iregs_base: u16 = vregs_base + n_v * 16;
                 let raw = iregs_base + n_i * 4;
                 let frame_bytes: u16 = (raw + 15) & !15;
                 a.emit(asm::sub_imm_x(sp, sp, frame_bytes));
                 a.emit(asm::str_x_offset(lr, sp, 0));
+                a.emit(asm::str_x_offset(x8, sp, 8));
+                a.emit(asm::str_x_offset(x2, sp, 16));
+                a.emit(asm::str_x_offset(x1, sp, 24));
+                a.emit(asm::str_x_offset(x3, sp, 32));
+                a.emit(asm::str_x_offset(x4, sp, 40));
+                a.emit(asm::str_x_offset(x5, sp, 48));
+                a.emit(asm::str_x_offset(x6, sp, 56));
+                a.emit(asm::str_x_offset(x7, sp, 64));
                 for (i, n) in live_vregs.iter().enumerate() {
                     a.emit(asm::str_q_offset(
-                        asm::Vreg(*n), sp, 16 + (i as u16) * 16));
+                        asm::Vreg(*n), sp, vregs_base + (i as u16) * 16));
                 }
                 for (i, n) in live_iregs.iter().enumerate() {
                     a.emit(asm::str_w_offset(
@@ -5405,17 +5412,29 @@ fn emit_function(
                 // ldr x9, [x19, #64] = IMG_TABLE_BARRIER_OFFSET
                 a.emit(asm::ldr_x_offset(x9, x19, IMG_TABLE_BARRIER_OFFSET_U16));
                 a.emit(asm::blr_x(x9));
-                // Restore.
+                // Restore caller-saved spill slots, base pointers, and SSBO bases.
                 for (i, n) in live_vregs.iter().enumerate() {
                     a.emit(asm::ldr_q_offset(
-                        asm::Vreg(*n), sp, 16 + (i as u16) * 16));
+                        asm::Vreg(*n), sp, vregs_base + (i as u16) * 16));
                 }
                 for (i, n) in live_iregs.iter().enumerate() {
                     a.emit(asm::ldr_w_offset(
                         asm::Wreg(*n), sp, iregs_base + (i as u16) * 4));
                 }
+                a.emit(asm::ldr_x_offset(x7, sp, 64));
+                a.emit(asm::ldr_x_offset(x6, sp, 56));
+                a.emit(asm::ldr_x_offset(x5, sp, 48));
+                a.emit(asm::ldr_x_offset(x4, sp, 40));
+                a.emit(asm::ldr_x_offset(x3, sp, 32));
+                a.emit(asm::ldr_x_offset(x1, sp, 24));
+                a.emit(asm::ldr_x_offset(x2, sp, 16));
+                a.emit(asm::ldr_x_offset(x8, sp, 8));
                 a.emit(asm::ldr_x_offset(lr, sp, 0));
                 a.emit(asm::add_imm_x(sp, sp, frame_bytes));
+                for &(base_reg, binding) in &ssbo_base_reloads {
+                    a.emit(asm::ldr_x_offset(
+                        base_reg, x2, (binding * 16) as u16));
+                }
             }
             other => {
                 return Err(BackendError::Unsupported(format!(

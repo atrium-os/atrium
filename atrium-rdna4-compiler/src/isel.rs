@@ -115,7 +115,9 @@ fn scan_special(r: &Region, off_uses: &mut HashMap<ValueId, usize>, extracts: &m
     for n in r {
         match n {
             Node::Inst(i) => match &i.op {
-                Op::Load(_, o) | Op::Store(_, o, _) | Op::Atomic(_, _, o, _) => *off_uses.entry(*o).or_default() += 1,
+                Op::Load(_, o) | Op::Store(_, o, _) | Op::Atomic(_, _, o, _) | Op::AtomicCompareExchange(_, o, _, _) => {
+                    *off_uses.entry(*o).or_default() += 1
+                }
                 Op::Extract(a, k) => {
                     let e = extracts.entry(*a).or_default();
                     e.0 += 1;
@@ -235,7 +237,7 @@ impl<'a> Isel<'a> {
         let written = defs
             .iter()
             .filter_map(|i| match &i.op {
-                Op::Store(sp, ..) | Op::Atomic(_, sp, ..) => Some(*sp),
+                Op::Store(sp, ..) | Op::Atomic(_, sp, ..) | Op::AtomicCompareExchange(sp, ..) => Some(*sp),
                 _ => None,
             })
             .collect();
@@ -780,7 +782,7 @@ impl<'a> Isel<'a> {
                 };
                 let (addr, o) = self.ds_address(*off)?;
                 let d = self.def_v(r);
-                self.mi.push(MI::Ds { name, vdst: Some(O::R(d, 0)), addr, data: None, off: o });
+                self.mi.push(MI::Ds { name, vdst: Some(O::R(d, 0)), addr, data: None, data1: None, off: o });
             }
             Op::Store(Space::Workgroup, off, v) => {
                 let name = match self.ty(*v).comps() {
@@ -791,7 +793,7 @@ impl<'a> Isel<'a> {
                 };
                 let (addr, o) = self.ds_address(*off)?;
                 let data = self.vgroup(*v)?;
-                self.mi.push(MI::Ds { name, vdst: None, addr, data: Some(data), off: o });
+                self.mi.push(MI::Ds { name, vdst: None, addr, data: Some(data), data1: None, off: o });
             }
             Op::Atomic(o, Space::Workgroup, off, v) => {
                 let r = res.unwrap();
@@ -812,7 +814,18 @@ impl<'a> Isel<'a> {
                 let data = self.vgroup(*v)?;
                 // The RTN forms always write vdst; give it a register.
                 let vdst = if name.contains("RTN") { Some(O::R(self.def_v(r), 0)) } else { None };
-                self.mi.push(MI::Ds { name, vdst, addr, data: Some(data), off });
+                self.mi.push(MI::Ds { name, vdst, addr, data: Some(data), data1: None, off });
+            }
+            Op::AtomicCompareExchange(Space::Workgroup, off, exp, des) => {
+                let r = res.unwrap();
+                let used = self.uses.get(&r).copied().unwrap_or(0) > 0;
+                let name = if used { "DS_CMPSTORE_RTN_B32" } else { "DS_CMPSTORE_B32" };
+                let (addr, off) = self.ds_address(*off)?;
+                // RDNA4 DS_CMPSTORE: DATA0 = cmp (expected), DATA1 = src (desired).
+                let cmp = self.vgroup(*exp)?;
+                let src = self.vgroup(*des)?;
+                let vdst = if used { Some(O::R(self.def_v(r), 0)) } else { None };
+                self.mi.push(MI::Ds { name, vdst, addr, data: Some(cmp), data1: Some(src), off });
             }
             Op::Load(space, off) if self.smem_ok(*space, *off, res.unwrap()) => {
                 let sbase = self.saddr(*space)?;
@@ -889,6 +902,29 @@ impl<'a> Isel<'a> {
                 let vdst = if used { Some(O::R(self.def_v(r), 0)) } else { None };
                 // Device scope: other workgroups see the result.
                 self.mi.push(MI::Global { name, vdst, vaddr, saddr, data: Some(data), ioff, th: used as u8, scope: 2 });
+            }
+            Op::AtomicCompareExchange(space, off, exp, des) => {
+                let saddr = self.saddr(*space)?;
+                let (vaddr, ioff) = self.address(*off)?;
+                let r = res.unwrap();
+                let used = self.uses.get(&r).copied().unwrap_or(0) > 0;
+                // RDNA4 GLOBAL_ATOMIC_CMPSWAP_B32: VSRC[31:0] = desired (src), VSRC[63:32] = expected (cmp).
+                let data = self.vreg(Class::V, 2);
+                let des_val = self.src(*des, 0)?;
+                self.valu("V_MOV_B32", O::R(data, 0), vec![des_val], 0);
+                let exp_val = self.src(*exp, 0)?;
+                self.valu("V_MOV_B32", O::R(data, 1), vec![exp_val], 0);
+                let vdst = if used { Some(O::R(self.def_v(r), 0)) } else { None };
+                self.mi.push(MI::Global {
+                    name: "GLOBAL_ATOMIC_CMPSWAP_B32",
+                    vdst,
+                    vaddr,
+                    saddr,
+                    data: Some(O::R(data, 0)),
+                    ioff,
+                    th: used as u8,
+                    scope: 2,
+                });
             }
             Op::Barrier => self.mi.push(MI::Barrier),
             Op::Subgroup(o, args) => self.subgroup(*o, args, res.unwrap())?,
@@ -1272,7 +1308,7 @@ impl<'a> Isel<'a> {
                     }
                 }
                 let d = O::R(self.def_v(r), 0);
-                self.mi.push(MI::Ds { name: "DS_BPERMUTE_B32", vdst: Some(d), addr, data: Some(x), off: 0 });
+                self.mi.push(MI::Ds { name: "DS_BPERMUTE_B32", vdst: Some(d), addr, data: Some(x), data1: None, off: 0 });
             }
             SubgroupOp::Reduce(g) | SubgroupOp::InclusiveScan(g) | SubgroupOp::ExclusiveScan(g) => {
                 self.wave_scan(o, g, args[0], r)?;
@@ -1406,7 +1442,7 @@ impl<'a> Isel<'a> {
         let ls = self.f.local_size;
         let want = self.builtin_comps.get(&r).copied().unwrap_or(7);
         if self.f.stage != Stage::Compute
-            && matches!(b, Builtin::LocalId | Builtin::GlobalId | Builtin::WorkgroupId | Builtin::LocalIndex | Builtin::SubgroupId | Builtin::NumSubgroups)
+            && matches!(b, Builtin::LocalId | Builtin::GlobalId | Builtin::WorkgroupId | Builtin::NumWorkgroups | Builtin::LocalIndex | Builtin::SubgroupId | Builtin::NumSubgroups)
         {
             return unsup(format!("{b:?} in a {:?} shader", self.f.stage));
         }
@@ -1429,6 +1465,15 @@ impl<'a> Isel<'a> {
                 for k in (0..3u8).filter(|k| want & (1 << k) != 0) {
                     let g = self.tgid(k);
                     self.valu("V_MOV_B32", O::R(d, k), vec![g], 0);
+                }
+            }
+            Builtin::NumWorkgroups => {
+                let Some(base) = self.abi.num_workgroups_sgpr() else {
+                    return Err(Error::Internal("NumWorkgroups SGPR missing from ABI".into()));
+                };
+                let d = self.def_v(r);
+                for k in (0..3u8).filter(|k| want & (1 << k) != 0) {
+                    self.valu("V_MOV_B32", O::R(d, k), vec![O::PS(base + k)], 0);
                 }
             }
             Builtin::LocalIndex => {

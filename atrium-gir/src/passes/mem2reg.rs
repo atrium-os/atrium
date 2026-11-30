@@ -56,7 +56,8 @@ fn candidates(f: &Function) -> BTreeMap<u32, Ty> {
                     let (var, off, ty) = match &i.op {
                         Op::Load(Space::Private(v), o) => (*v, *o, f.ty(i.result.unwrap())),
                         Op::Store(Space::Private(v), o, x) => (*v, *o, f.ty(*x)),
-                        Op::Atomic(_, Space::Private(v), _, _) => {
+                        Op::Atomic(_, Space::Private(v), _, _)
+                        | Op::AtomicCompareExchange(Space::Private(v), _, _, _) => {
                             bad.insert(*v);
                             continue;
                         }
@@ -252,7 +253,10 @@ fn renumber(r: &mut Region, map: &HashMap<u32, u32>) {
     for n in r {
         match n {
             Node::Inst(i) => match &mut i.op {
-                Op::Load(Space::Private(v), _) | Op::Store(Space::Private(v), ..) | Op::Atomic(_, Space::Private(v), ..) => {
+                Op::Load(Space::Private(v), _)
+                | Op::Store(Space::Private(v), ..)
+                | Op::Atomic(_, Space::Private(v), ..)
+                | Op::AtomicCompareExchange(Space::Private(v), ..) => {
                     *v = map[v];
                 }
                 _ => {}
@@ -280,7 +284,8 @@ fn splittable(f: &Function, k: &HashMap<ValueId, u32>) -> BTreeMap<u32, Ty> {
                     let (var, off, ty) = match &i.op {
                         Op::Load(Space::Private(v), o) => (*v, *o, f.ty(i.result.unwrap())),
                         Op::Store(Space::Private(v), o, x) => (*v, *o, f.ty(*x)),
-                        Op::Atomic(_, Space::Private(v), _, _) => {
+                        Op::Atomic(_, Space::Private(v), _, _)
+                        | Op::AtomicCompareExchange(Space::Private(v), _, _, _) => {
                             bad.insert(*v);
                             continue;
                         }

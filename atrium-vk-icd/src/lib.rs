@@ -822,24 +822,28 @@ fn scan_spirv_writes_frag_depth(spirv: &[u8]) -> bool {
 ///
 /// Algorithm: two passes over the SPIR-V word stream.
 ///   1. Build set of `OpTypePointer` result-ids whose
-///      StorageClass is `StorageBuffer` (12).
-///   2. Walk `OpVariable` instructions; if their result-type
-///      is in the StorageBuffer-pointer set, remember the
-///      variable id.  Then walk `OpDecorate` for `Binding`
-///      (33) on those variables -- count the matches.
+/// Scan SPIR-V bytecode for the storage-buffer binding count
+/// (`ssbo_binding_count`). Handles both modern `StorageClass::StorageBuffer`
+/// (12) and legacy SPIR-V 1.0 `StorageClass::Uniform` (2) + `BufferBlock` (3),
+/// and accounts for sparse bindings by taking `max(count, max_binding + 1)`
+/// (bounded to `MAX_SSBO_BINDING_SLOTS` = 64 so untrusted bytecode cannot
+/// request an unbounded binding table).
 fn scan_spirv_ssbo_binding_count(spirv: &[u8]) -> u32 {
+    const MAX_SSBO_BINDING_SLOTS: u32 = 64;
     if spirv.len() < 20 || spirv.len() % 4 != 0 { return 0; }
     let magic = u32::from_le_bytes(spirv[0..4].try_into().unwrap());
     if magic != 0x07230203 { return 0; }
-    let mut ssbo_ptr_type_ids: std::collections::HashSet<u32>
-        = std::collections::HashSet::new();
-    let mut ssbo_var_ids: std::collections::HashSet<u32>
-        = std::collections::HashSet::new();
-    // Word at given byte offset.
     let word_at = |off: usize| -> u32 {
         u32::from_le_bytes(spirv[off..off + 4].try_into().unwrap())
     };
-    // Pass 1: pointer-type + variable ids.
+    let mut buffer_block_structs: std::collections::HashSet<u32>
+        = std::collections::HashSet::new();
+    let mut pointers: Vec<(u32, u32, u32)> = Vec::new();
+    let mut variables: Vec<(u32, u32)> = Vec::new();
+    // Pass 1: collect BufferBlock decorations, OpTypePointer, and OpVariable.
+    // Note: in SPIR-V logical layout OpDecorate (section 7) precedes
+    // OpTypePointer (section 8), so collecting pointers and resolving after
+    // Pass 1 works regardless of instruction order.
     let mut cursor = 20;
     while cursor + 4 <= spirv.len() {
         let head = word_at(cursor);
@@ -848,27 +852,51 @@ fn scan_spirv_ssbo_binding_count(spirv: &[u8]) -> u32 {
         if word_count == 0 { return 0; }
         let instr_bytes = word_count * 4;
         if cursor + instr_bytes > spirv.len() { return 0; }
-        // OpTypePointer = 32: <result_id, storage_class, type_id>
-        if opcode == 32 && word_count >= 4 {
-            let result_id = word_at(cursor + 4);
-            let storage = word_at(cursor + 8);
-            // StorageClass StorageBuffer = 12.
-            if storage == 12 {
-                ssbo_ptr_type_ids.insert(result_id);
+        match opcode {
+            // OpDecorate = 71: <target_id, decoration, operands...>
+            71 if word_count >= 3 => {
+                let target = word_at(cursor + 4);
+                let deco   = word_at(cursor + 8);
+                // Decoration BufferBlock = 3.
+                if deco == 3 {
+                    buffer_block_structs.insert(target);
+                }
             }
-        }
-        // OpVariable = 59: <result_type, result_id, storage_class>
-        if opcode == 59 && word_count >= 4 {
-            let result_type = word_at(cursor + 4);
-            let result_id   = word_at(cursor + 8);
-            if ssbo_ptr_type_ids.contains(&result_type) {
-                ssbo_var_ids.insert(result_id);
+            // OpTypePointer = 32: <result_id, storage_class, pointee_type_id>
+            32 if word_count >= 4 => {
+                let result_id = word_at(cursor + 4);
+                let storage   = word_at(cursor + 8);
+                let pointee   = word_at(cursor + 12);
+                pointers.push((result_id, storage, pointee));
             }
+            // OpVariable = 59: <result_type, result_id, storage_class>
+            59 if word_count >= 4 => {
+                let result_type = word_at(cursor + 4);
+                let result_id   = word_at(cursor + 8);
+                variables.push((result_type, result_id));
+            }
+            _ => {}
         }
         cursor += instr_bytes;
     }
-    // Pass 2: count Binding-decorated SSBO variables.
+    let mut ssbo_ptr_type_ids: std::collections::HashSet<u32>
+        = std::collections::HashSet::new();
+    for (id, storage, pointee) in pointers {
+        // StorageBuffer (12), or legacy Uniform (2) pointing to BufferBlock struct.
+        if storage == 12 || (storage == 2 && buffer_block_structs.contains(&pointee)) {
+            ssbo_ptr_type_ids.insert(id);
+        }
+    }
+    let mut ssbo_var_ids: std::collections::HashSet<u32>
+        = std::collections::HashSet::new();
+    for (result_type, result_id) in variables {
+        if ssbo_ptr_type_ids.contains(&result_type) {
+            ssbo_var_ids.insert(result_id);
+        }
+    }
+    // Pass 2: count Binding-decorated SSBO variables and track max binding + 1.
     let mut count = 0u32;
+    let mut max_slot_plus_one = 0u32;
     let mut seen: std::collections::HashSet<u32>
         = std::collections::HashSet::new();
     let mut cursor = 20;
@@ -879,18 +907,22 @@ fn scan_spirv_ssbo_binding_count(spirv: &[u8]) -> u32 {
         if word_count == 0 { break; }
         let instr_bytes = word_count * 4;
         if cursor + instr_bytes > spirv.len() { break; }
-        // OpDecorate = 71: <target_id, decoration, operands...>
+        // OpDecorate = 71: <target_id, decoration, binding_literal...>
         if opcode == 71 && word_count >= 4 {
-            let target = word_at(cursor + 4);
-            let deco   = word_at(cursor + 8);
+            let target  = word_at(cursor + 4);
+            let deco    = word_at(cursor + 8);
+            let binding = word_at(cursor + 12);
             // Decoration Binding = 33.
             if deco == 33 && ssbo_var_ids.contains(&target) && seen.insert(target) {
                 count += 1;
+                if binding < MAX_SSBO_BINDING_SLOTS {
+                    max_slot_plus_one = max_slot_plus_one.max(binding + 1);
+                }
             }
         }
         cursor += instr_bytes;
     }
-    count
+    count.max(max_slot_plus_one)
 }
 
 /// Scan SPIR-V bytecode for the total byte size of all
@@ -981,8 +1013,8 @@ fn scan_spirv_workgroup_size(spirv: &[u8]) -> u32 {
                 }
                 type_size.insert(id, sum);
             }
-            // OpConstant = 43: <result_type, result_id, value>
-            43 if word_count >= 4 => {
+            // OpConstant = 43 / OpSpecConstant = 50: <result_type, result_id, value>
+            43 | 50 if word_count >= 4 => {
                 let id = word_at(cursor + 8);
                 let val = word_at(cursor + 12);
                 const_val.insert(id, val);
@@ -1016,47 +1048,49 @@ fn scan_spirv_workgroup_size(spirv: &[u8]) -> u32 {
     total
 }
 
-/// Scan SPIR-V bytecode for the `LocalSize` execution mode
-/// and return `(x, y, z)` if present. Hand-rolled: no
+/// Scan SPIR-V bytecode for the `LocalSize` (17) or `LocalSizeId` (38)
+/// execution mode and return `(x, y, z)` if present. Hand-rolled: no
 /// dependency on rspirv from the lib (only tests pull it in).
-///
-/// SPIR-V layout: 5-word header followed by 32-bit-word
-/// instructions where each instruction's first word is
-/// `(word_count << 16) | opcode`. We're looking for
-/// `OpExecutionMode` (opcode 16) with `mode = LocalSize`
-/// (17), whose operand layout is
-/// `[target_id, mode, x, y, z]`.
 fn scan_spirv_local_size(spirv: &[u8]) -> Option<(u32, u32, u32)> {
     if spirv.len() < 20 || spirv.len() % 4 != 0 { return None; }
     // Validate magic.
     let magic = u32::from_le_bytes(spirv[0..4].try_into().unwrap());
     if magic != 0x07230203 { return None; }
+    let word_at = |off: usize| -> u32 {
+        u32::from_le_bytes(spirv[off..off + 4].try_into().unwrap())
+    };
+    let mut local_size_ids: Option<(u32, u32, u32)> = None;
+    let mut const_val: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
     let mut cursor = 20; // skip 5-word header
     while cursor + 4 <= spirv.len() {
-        let head = u32::from_le_bytes(spirv[cursor..cursor + 4].try_into().unwrap());
+        let head = word_at(cursor);
         let word_count = (head >> 16) as usize;
         let opcode = (head & 0xFFFF) as u16;
         if word_count == 0 { return None; } // malformed
         let instr_bytes = word_count * 4;
         if cursor + instr_bytes > spirv.len() { return None; }
-        // OpExecutionMode = 16, with mode operand at word index 2.
+        // OpExecutionMode = 16, mode = LocalSize (17).
         if opcode == 16 && word_count >= 6 {
-            let mode = u32::from_le_bytes(
-                spirv[cursor + 8..cursor + 12].try_into().unwrap());
-            // LocalSize = 17.
+            let mode = word_at(cursor + 8);
             if mode == 17 {
-                let x = u32::from_le_bytes(
-                    spirv[cursor + 12..cursor + 16].try_into().unwrap());
-                let y = u32::from_le_bytes(
-                    spirv[cursor + 16..cursor + 20].try_into().unwrap());
-                let z = u32::from_le_bytes(
-                    spirv[cursor + 20..cursor + 24].try_into().unwrap());
-                return Some((x, y, z));
+                return Some((word_at(cursor + 12), word_at(cursor + 16), word_at(cursor + 20)));
             }
+        }
+        // OpExecutionModeId = 331, mode = LocalSizeId (38).
+        if opcode == 331 && word_count >= 6 {
+            let mode = word_at(cursor + 8);
+            if mode == 38 {
+                local_size_ids = Some((word_at(cursor + 12), word_at(cursor + 16), word_at(cursor + 20)));
+            }
+        }
+        // OpConstant = 43 / OpSpecConstant = 50: <result_type, result_id, value>
+        if (opcode == 43 || opcode == 50) && word_count >= 4 {
+            const_val.insert(word_at(cursor + 8), word_at(cursor + 12));
         }
         cursor += instr_bytes;
     }
-    None
+    let (xi, yi, zi) = local_size_ids?;
+    Some((*const_val.get(&xi)?, *const_val.get(&yi)?, *const_val.get(&zi)?))
 }
 
 /// ICD-side state for a `VkImage`. Created by vkCreateImage;
@@ -3456,7 +3490,12 @@ unsafe fn populate_properties2_pnext(
     } else {
         ShaderStageFlags::COMPUTE | ShaderStageFlags::VERTEX | ShaderStageFlags::FRAGMENT
     };
-    let subgroup_ops = SubgroupFeatureFlags::BASIC;
+    let subgroup_ops = SubgroupFeatureFlags::BASIC
+        | SubgroupFeatureFlags::VOTE
+        | SubgroupFeatureFlags::ARITHMETIC
+        | SubgroupFeatureFlags::BALLOT
+        | SubgroupFeatureFlags::SHUFFLE
+        | SubgroupFeatureFlags::SHUFFLE_RELATIVE;
     let driver_info_str = format!(
         "atrium-vk-icd ({}:{})",
         pd.backend_vendor.name(),
@@ -12286,7 +12325,15 @@ mod tests {
         unsafe { vkGetPhysicalDeviceProperties2(amd_phys, (&mut p2 as *mut vk::PhysicalDeviceProperties2).cast::<c_void>()); }
         assert_eq!(p2.properties.api_version, ATRIUM_ICD_API_VERSION);
         assert_eq!(sg.subgroup_size, 32);
-        assert_eq!(sg.supported_operations, vk::SubgroupFeatureFlags::BASIC);
+        assert_eq!(
+            sg.supported_operations,
+            vk::SubgroupFeatureFlags::BASIC
+                | vk::SubgroupFeatureFlags::VOTE
+                | vk::SubgroupFeatureFlags::ARITHMETIC
+                | vk::SubgroupFeatureFlags::BALLOT
+                | vk::SubgroupFeatureFlags::SHUFFLE
+                | vk::SubgroupFeatureFlags::SHUFFLE_RELATIVE,
+        );
         assert_eq!(sg.supported_stages, vk::ShaderStageFlags::COMPUTE | vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT);
         assert_eq!(sg.quad_operations_in_all_stages, vk::FALSE);
         assert_eq!(drv.driver_name_as_c_str().unwrap().to_str().unwrap(), "Atrium Vulkan ICD");
@@ -12896,6 +12943,60 @@ mod tests {
         assert_eq!(scan_spirv_workgroup_size(&build(4)), 16);
         assert_eq!(scan_spirv_workgroup_size(&build(64)), 256);
         assert_eq!(scan_spirv_workgroup_size(&build(1)), 4);
+    }
+
+    #[test]
+    fn scanners_handle_sparse_buffer_block_and_local_size_id_and_spec_array() {
+        use rspirv::binary::Assemble;
+        use rspirv::spirv::{
+            AddressingModel, Capability, Decoration, ExecutionMode, ExecutionModel,
+            FunctionControl, MemoryModel, StorageClass,
+        };
+        let mut b = rspirv::dr::Builder::new();
+        b.set_version(1, 3);
+        b.capability(Capability::Shader);
+        b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+        let void = b.type_void();
+        let u32_ty = b.type_int(32, 0);
+        let void_fn = b.type_function(void, vec![]);
+
+        let s_legacy = b.type_struct(vec![u32_ty]);
+        b.decorate(s_legacy, Decoration::BufferBlock, vec![]);
+        let s_modern = b.type_struct(vec![u32_ty]);
+        b.decorate(s_modern, Decoration::Block, vec![]);
+
+        let p_legacy = b.type_pointer(None, StorageClass::Uniform, s_legacy);
+        let p_modern = b.type_pointer(None, StorageClass::StorageBuffer, s_modern);
+        let v0 = b.variable(p_legacy, None, StorageClass::Uniform, None);
+        b.decorate(v0, Decoration::DescriptorSet, vec![rspirv::dr::Operand::LiteralBit32(0)]);
+        b.decorate(v0, Decoration::Binding, vec![rspirv::dr::Operand::LiteralBit32(0)]);
+        let v3 = b.variable(p_modern, None, StorageClass::StorageBuffer, None);
+        b.decorate(v3, Decoration::DescriptorSet, vec![rspirv::dr::Operand::LiteralBit32(0)]);
+        b.decorate(v3, Decoration::Binding, vec![rspirv::dr::Operand::LiteralBit32(3)]);
+
+        let wg_len = b.spec_constant_bit32(u32_ty, 16);
+        let wg_arr = b.type_array(u32_ty, wg_len);
+        let p_wg = b.type_pointer(None, StorageClass::Workgroup, wg_arr);
+        b.variable(p_wg, None, StorageClass::Workgroup, None);
+
+        let lx = b.spec_constant_bit32(u32_ty, 32);
+        let ly = b.constant_bit32(u32_ty, 2);
+        let lz = b.constant_bit32(u32_ty, 1);
+
+        let main = b.begin_function(void, None, FunctionControl::NONE, void_fn).unwrap();
+        b.begin_block(None).unwrap();
+        b.ret().unwrap();
+        b.end_function().unwrap();
+        b.entry_point(ExecutionModel::GLCompute, main, "main", vec![v0, v3]);
+        b.execution_mode_id(main, ExecutionMode::LocalSizeId, [lx, ly, lz]);
+
+        let words: Vec<u32> = b.module().assemble();
+        let mut bytes = Vec::with_capacity(words.len() * 4);
+        for w in words { bytes.extend_from_slice(&w.to_le_bytes()); }
+
+        assert_eq!(scan_spirv_ssbo_binding_count(&bytes), 4);
+        assert_eq!(scan_spirv_workgroup_size(&bytes), 64);
+        assert_eq!(scan_spirv_local_size(&bytes), Some((32, 2, 1)));
     }
 
     #[test]

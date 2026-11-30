@@ -36,6 +36,7 @@ pub mod gpu;
 pub mod rdna4;
 pub mod reference;
 pub mod tier2;
+pub mod workloads;
 
 /// SPIR-V of the bin kernel (local size 64).
 pub const BIN_SPV: &[u8] = include_bytes!("../shaders/bin.comp.spv");

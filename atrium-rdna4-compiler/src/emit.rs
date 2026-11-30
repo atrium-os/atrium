@@ -253,11 +253,19 @@ impl<'a> E<'a> {
                     if n.ends_with("B128") { 4 } else if n.ends_with("B96") { 3 } else if n.ends_with("B64") { 2 } else { 1 }
                 };
                 let w = width(name);
+                let dw = if name.contains("ATOMIC") { 1 } else { w };
+                let sw = if name.contains("CMPSWAP_B32") {
+                    2
+                } else if name.contains("CMPSWAP_B64") {
+                    4
+                } else {
+                    dw
+                };
                 let mut touch = self.regs(*vaddr, 1);
                 if let Some(x) = data {
-                    touch.extend(self.regs(*x, if name.contains("ATOMIC") { 1 } else { w }));
+                    touch.extend(self.regs(*x, sw));
                 }
-                let dregs = vdst.map(|x| self.regs(x, if name.contains("ATOMIC") { 1 } else { w })).unwrap_or_default();
+                let dregs = vdst.map(|x| self.regs(x, dw)).unwrap_or_default();
                 touch.extend(dregs.iter().copied());
                 self.wait_for(&touch);
                 self.sgpr_reads(&[*saddr as u16, *saddr as u16 + 1]);
@@ -308,10 +316,13 @@ impl<'a> E<'a> {
                 ]);
                 self.smem.extend(d..d + n);
             }
-            MI::Ds { name, vdst, addr, data, off } => {
+            MI::Ds { name, vdst, addr, data, data1, off } => {
                 let w: u16 = if name.ends_with("B128") { 4 } else if name.ends_with("B64") { 2 } else { 1 };
                 let mut touch = self.regs(*addr, 1);
                 if let Some(x) = data {
+                    touch.extend(self.regs(*x, w));
+                }
+                if let Some(x) = data1 {
                     touch.extend(self.regs(*x, w));
                 }
                 let dregs = vdst.map(|x| self.regs(x, w)).unwrap_or_default();
@@ -327,6 +338,9 @@ impl<'a> E<'a> {
                 }
                 if let Some(x) = data {
                     f.push(("DATA0", (self.code(*x) - 256) as u64));
+                }
+                if let Some(x) = data1 {
+                    f.push(("DATA1", (self.code(*x) - 256) as u64));
                 }
                 self.a.emit(name, "ENC_VDS", &f);
                 self.ds.push_back(dregs);

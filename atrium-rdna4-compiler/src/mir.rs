@@ -106,8 +106,10 @@ pub enum MI {
         vdst: Option<O>,
         /// Byte-address VGPR.
         addr: O,
-        /// Stored data / atomic operand.
+        /// Stored data / atomic operand (or `cmp` for `DS_CMPSTORE`).
         data: Option<O>,
+        /// Second stored data / atomic operand (`src` for `DS_CMPSTORE`).
+        data1: Option<O>,
         /// Immediate byte offset (0..=65535).
         off: u16,
     },
@@ -240,12 +242,15 @@ impl MI {
                     r(x, false);
                 }
             }
-            MI::Ds { vdst, addr, data, .. } => {
+            MI::Ds { vdst, addr, data, data1, .. } => {
                 if let Some(x) = vdst {
                     r(x, true);
                 }
                 r(addr, false);
                 if let Some(x) = data {
+                    r(x, false);
+                }
+                if let Some(x) = data1 {
                     r(x, false);
                 }
             }
@@ -321,22 +326,32 @@ impl MI {
                 v.extend(src.iter_mut().map(|s| (s, false, 1)));
             }
             MI::Global { name, vdst, vaddr, data, .. } => {
-                let w = width(name);
+                let dw = if name.contains("ATOMIC") { 1 } else { width(name) };
+                let sw = if name.contains("CMPSWAP_B32") {
+                    2
+                } else if name.contains("CMPSWAP_B64") {
+                    4
+                } else {
+                    dw
+                };
                 if let Some(x) = vdst {
-                    v.push((x, true, w));
+                    v.push((x, true, dw));
                 }
                 v.push((vaddr, false, 1));
                 if let Some(x) = data {
-                    v.push((x, false, w));
+                    v.push((x, false, sw));
                 }
             }
-            MI::Ds { name, vdst, addr, data, .. } => {
+            MI::Ds { name, vdst, addr, data, data1, .. } => {
                 let w = width(name);
                 if let Some(x) = vdst {
                     v.push((x, true, w));
                 }
                 v.push((addr, false, 1));
                 if let Some(x) = data {
+                    v.push((x, false, w));
+                }
+                if let Some(x) = data1 {
                     v.push((x, false, w));
                 }
             }

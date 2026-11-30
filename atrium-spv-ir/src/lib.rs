@@ -1401,6 +1401,8 @@ pub enum ShaderStage {
 pub enum BuiltinKind {
     /// `gl_WorkgroupID` (Compute only).  uvec3.
     WorkgroupId,
+    /// `gl_NumWorkGroups` (Compute only).  uvec3.
+    NumWorkgroups,
     /// `gl_LocalInvocationID` (Compute only).  uvec3.
     LocalInvocationId,
     /// `gl_GlobalInvocationID` (Compute only).  uvec3.

@@ -39,6 +39,7 @@ const OP_VARIABLE:             u32 = 59;
 const OP_DECORATE:             u32 = 71;
 
 /* SPIR-V Decoration enum values. */
+const DECORATION_BUFFER_BLOCK:   u32 = 3;
 const DECORATION_BINDING:        u32 = 33;
 const DECORATION_DESCRIPTOR_SET: u32 = 34;
 
@@ -65,13 +66,16 @@ pub fn reflect(spirv: &[u32]) -> Result<Vec<ReflectedBinding>> {
     }
 
     /* First pass: collect decorations + type info indexed by result-id. */
-    let mut decor_set:     HashMap<u32, u32> = HashMap::new();
-    let mut decor_binding: HashMap<u32, u32> = HashMap::new();
+    let mut decor_set:        HashMap<u32, u32> = HashMap::new();
+    let mut decor_binding:    HashMap<u32, u32> = HashMap::new();
+    let mut buffer_block_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
     /* id → (storage_class, pointee_type_id) */
     let mut pointers:      HashMap<u32, (u32, u32)> = HashMap::new();
     /* id → ptr_type_id; storage_class read from the pointer type. */
     let mut variables:     HashMap<u32, u32> = HashMap::new();
     let mut sampled_image_ids: std::collections::HashSet<u32> =
+        std::collections::HashSet::new();
+    let mut storage_image_ids: std::collections::HashSet<u32> =
         std::collections::HashSet::new();
 
     let mut i = 5;  /* skip 5-word header */
@@ -85,14 +89,18 @@ pub fn reflect(spirv: &[u32]) -> Result<Vec<ReflectedBinding>> {
         let operands = &spirv[i + 1 .. i + wc];
 
         match op {
-            OP_DECORATE if operands.len() >= 3 => {
-                let target  = operands[0];
-                let decor   = operands[1];
-                let literal = operands[2];
-                match decor {
-                    DECORATION_DESCRIPTOR_SET => { decor_set.insert(target, literal); }
-                    DECORATION_BINDING        => { decor_binding.insert(target, literal); }
-                    _ => {}
+            OP_DECORATE if operands.len() >= 2 => {
+                let target = operands[0];
+                let decor  = operands[1];
+                if decor == DECORATION_BUFFER_BLOCK {
+                    buffer_block_ids.insert(target);
+                } else if operands.len() >= 3 {
+                    let literal = operands[2];
+                    match decor {
+                        DECORATION_DESCRIPTOR_SET => { decor_set.insert(target, literal); }
+                        DECORATION_BINDING        => { decor_binding.insert(target, literal); }
+                        _ => {}
+                    }
                 }
             }
             OP_TYPE_POINTER if operands.len() == 3 => {
@@ -108,12 +116,17 @@ pub fn reflect(spirv: &[u32]) -> Result<Vec<ReflectedBinding>> {
                  * inner image type for descriptor selection. */
                 sampled_image_ids.insert(operands[0]);
             }
+            OP_TYPE_IMAGE if operands.len() >= 7 => {
+                /* OpTypeImage: result_id, sampled_type, dim, depth, arrayed, ms, sampled, ...
+                 * sampled == 2 denotes a storage image (without sampler). */
+                if operands[6] == 2 {
+                    storage_image_ids.insert(operands[0]);
+                } else {
+                    sampled_image_ids.insert(operands[0]);
+                }
+            }
             OP_TYPE_IMAGE if !operands.is_empty() => {
-                /* Bare OpTypeImage (no sampler) → STORAGE_IMAGE in
-                 * descriptor terms. We don't generate any of these in
-                 * atrium-core today, but recognise it so future bundles
-                 * with imageStore() compute kernels reflect cleanly. */
-                sampled_image_ids.insert(operands[0]);  /* treated below */
+                storage_image_ids.insert(operands[0]);
             }
             _ => {}
         }
@@ -136,15 +149,19 @@ pub fn reflect(spirv: &[u32]) -> Result<Vec<ReflectedBinding>> {
 
         let ty = match storage_class {
             STORAGE_STORAGE_BUFFER => vk::DescriptorType::STORAGE_BUFFER,
-            STORAGE_UNIFORM        => vk::DescriptorType::UNIFORM_BUFFER,
+            STORAGE_UNIFORM => {
+                if buffer_block_ids.contains(&pointee) {
+                    vk::DescriptorType::STORAGE_BUFFER
+                } else {
+                    vk::DescriptorType::UNIFORM_BUFFER
+                }
+            }
             STORAGE_UNIFORM_CONSTANT => {
-                if sampled_image_ids.contains(&pointee) {
+                if storage_image_ids.contains(&pointee) {
+                    vk::DescriptorType::STORAGE_IMAGE
+                } else if sampled_image_ids.contains(&pointee) {
                     vk::DescriptorType::COMBINED_IMAGE_SAMPLER
                 } else {
-                    /* Uniform constant that isn't a sampled-image: fall
-                     * back to combined-image-sampler. The atrium-core
-                     * bundles only use sampler2D under this storage
-                     * class, so this branch is the conservative default. */
                     vk::DescriptorType::COMBINED_IMAGE_SAMPLER
                 }
             }
@@ -200,4 +217,57 @@ pub fn build_set_layout_bindings(
 #[allow(dead_code)]
 pub fn has_sampler(bindings: &[ReflectedBinding]) -> bool {
     bindings.iter().any(|b| b.ty == vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spv_inst(op: u32, ops: &[u32]) -> Vec<u32> {
+        let wc = (ops.len() + 1) as u32;
+        let mut v = vec![(wc << 16) | op];
+        v.extend_from_slice(ops);
+        v
+    }
+
+    #[test]
+    fn reflect_distinguishes_storage_image_and_buffer_block() {
+        // Minimal SPIR-V word stream exercising OpTypeImage(sampled=2 -> STORAGE_IMAGE),
+        // OpTypeImage(sampled=1 -> COMBINED_IMAGE_SAMPLER via OpTypeSampledImage),
+        // StorageClass::Uniform + BufferBlock (-> STORAGE_BUFFER), and
+        // StorageClass::Uniform without BufferBlock (-> UNIFORM_BUFFER).
+        let mut w = vec![SPIRV_MAGIC, 0x0001_0300, 0, 64, 0];
+        // Decorate var ids (set=0, binding=0..3) and BufferBlock on struct id=10.
+        w.extend(spv_inst(OP_DECORATE, &[10, DECORATION_BUFFER_BLOCK]));
+        for (var, bind) in [(30, 0), (31, 1), (32, 2), (33, 3)] {
+            w.extend(spv_inst(OP_DECORATE, &[var, DECORATION_DESCRIPTOR_SET, 0]));
+            w.extend(spv_inst(OP_DECORATE, &[var, DECORATION_BINDING, bind]));
+        }
+        // Types: id 1 = void/u32 placeholder; id 10,11 = structs; 12 = OpTypeImage(sampled=2);
+        // 13 = OpTypeImage(sampled=1); 14 = OpTypeSampledImage(13).
+        w.extend(spv_inst(OP_TYPE_IMAGE, &[12, 1, 1, 0, 0, 0, 2, 0]));
+        w.extend(spv_inst(OP_TYPE_IMAGE, &[13, 1, 1, 0, 0, 0, 1, 0]));
+        w.extend(spv_inst(OP_TYPE_SAMPLED_IMAGE, &[14, 13]));
+        // Pointers: 20..23
+        w.extend(spv_inst(OP_TYPE_POINTER, &[20, STORAGE_UNIFORM, 10]));
+        w.extend(spv_inst(OP_TYPE_POINTER, &[21, STORAGE_UNIFORM, 11]));
+        w.extend(spv_inst(OP_TYPE_POINTER, &[22, STORAGE_UNIFORM_CONSTANT, 12]));
+        w.extend(spv_inst(OP_TYPE_POINTER, &[23, STORAGE_UNIFORM_CONSTANT, 14]));
+        // Variables: 30..33
+        w.extend(spv_inst(OP_VARIABLE, &[20, 30, STORAGE_UNIFORM]));
+        w.extend(spv_inst(OP_VARIABLE, &[21, 31, STORAGE_UNIFORM]));
+        w.extend(spv_inst(OP_VARIABLE, &[22, 32, STORAGE_UNIFORM_CONSTANT]));
+        w.extend(spv_inst(OP_VARIABLE, &[23, 33, STORAGE_UNIFORM_CONSTANT]));
+
+        let reflected = reflect(&w).unwrap();
+        assert_eq!(
+            reflected,
+            vec![
+                ReflectedBinding { set: 0, binding: 0, ty: vk::DescriptorType::STORAGE_BUFFER },
+                ReflectedBinding { set: 0, binding: 1, ty: vk::DescriptorType::UNIFORM_BUFFER },
+                ReflectedBinding { set: 0, binding: 2, ty: vk::DescriptorType::STORAGE_IMAGE },
+                ReflectedBinding { set: 0, binding: 3, ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER },
+            ]
+        );
+    }
 }

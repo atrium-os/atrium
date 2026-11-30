@@ -60,6 +60,8 @@ pub struct Abi {
     pub buffers: Vec<(u32, u32)>,
     /// The kernel reads push constants.
     pub push: bool,
+    /// Compute shader: reads `NumWorkgroups` (three user SGPRs after `push`).
+    pub num_workgroups: bool,
     /// Vertex shader: number of varyings written to the attribute ring.
     pub vs_params: u8,
     vertex_fetch: Option<vertex_fetch::Layout>,
@@ -73,7 +75,9 @@ impl Abi {
         } else {
             0
         };
-        Abi { stage: f.stage, buffers: f.buffers.clone(), push: f.push_bytes > 0, vs_params, vertex_fetch: None }
+        let num_workgroups = f.stage == Stage::Compute
+            && region_uses_builtin(&f.body, atrium_gir::Builtin::NumWorkgroups);
+        Abi { stage: f.stage, buffers: f.buffers.clone(), push: f.push_bytes > 0, num_workgroups, vs_params, vertex_fetch: None }
     }
     /// First user SGPR.
     pub fn user_base(&self) -> u8 {
@@ -100,7 +104,11 @@ impl Abi {
     }
     /// Number of user SGPRs.
     pub fn user_sgprs(&self) -> u8 {
-        self.fixed_user() + 2 * self.buffers.len() as u8 + 2 * u8::from(self.push) + 2 * u8::from(self.vertex_fetch.is_some())
+        self.fixed_user()
+            + 2 * self.buffers.len() as u8
+            + 2 * u8::from(self.push)
+            + 3 * u8::from(self.num_workgroups)
+            + 2 * u8::from(self.vertex_fetch.is_some())
     }
     /// SGPR holding the address of `buffers[i]` (first of a pair).
     pub fn buffer_sgpr(&self, i: usize) -> u8 {
@@ -109,6 +117,11 @@ impl Abi {
     /// First user SGPR of the push-constant block address.
     pub fn push_sgpr(&self) -> Option<u8> {
         self.push.then(|| self.buffer_sgpr(self.buffers.len()))
+    }
+    /// First user SGPR of the 3-dword `(num_workgroups.x, .y, .z)` grid
+    /// dimensions, when the compute shader reads `Builtin::NumWorkgroups`.
+    pub fn num_workgroups_sgpr(&self) -> Option<u8> {
+        self.num_workgroups.then(|| self.buffer_sgpr(self.buffers.len()) + 2 * u8::from(self.push))
     }
     /// SGPRs the hardware fills before the shader starts (system and user
     /// SGPRs, and the fragment primitive mask); allocation starts after.
@@ -171,6 +184,14 @@ pub struct Binary {
 }
 
 use atrium_gir::Stage;
+
+fn region_uses_builtin(r: &atrium_gir::Region, builtin: atrium_gir::Builtin) -> bool {
+    r.iter().any(|node| match node {
+        atrium_gir::Node::Inst(i) => matches!(i.op, atrium_gir::Op::Builtin(b) if b == builtin),
+        atrium_gir::Node::If { then, els, .. } => region_uses_builtin(then, builtin) || region_uses_builtin(els, builtin),
+        atrium_gir::Node::Loop { body, .. } => region_uses_builtin(body, builtin),
+    })
+}
 
 /// Compile options.
 #[derive(Debug, Clone)]

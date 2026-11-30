@@ -195,6 +195,9 @@ impl<'a> V<'a> {
             Op::Load(_, o) => ty(*o) == Ty::I32,
             Op::Store(_, o, _) => ty(*o) == Ty::I32,
             Op::Atomic(_, _, o, v) => ty(*o) == Ty::I32 && ty(*v) == Ty::I32 && res == Some(Ty::I32),
+            Op::AtomicCompareExchange(_, o, e, d) => {
+                ty(*o) == Ty::I32 && ty(*e) == Ty::I32 && ty(*d) == Ty::I32 && res == Some(Ty::I32)
+            }
             Op::Barrier | Op::Yield(_) | Op::Continue(_) | Op::Break(_) | Op::Return => true,
             Op::Export(v) => v.len() == self.f.outputs.len() && v.iter().zip(&self.f.outputs).all(|(x, o)| ty(*x) == o.ty),
             Op::Subgroup(o, v) => {

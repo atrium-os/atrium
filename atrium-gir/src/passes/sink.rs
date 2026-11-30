@@ -50,7 +50,7 @@ fn written(r: &Region, out: &mut HashSet<Space>) {
     for n in r {
         match n {
             Node::Inst(i) => {
-                if let Op::Store(s, ..) | Op::Atomic(_, s, ..) = &i.op {
+                if let Op::Store(s, ..) | Op::Atomic(_, s, ..) | Op::AtomicCompareExchange(s, ..) = &i.op {
                     out.insert(*s);
                 }
             }

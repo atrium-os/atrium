@@ -532,6 +532,7 @@ dependencies = [
  "fresco-compute",
  "fresco-vulkan",
  "libc",
+ "rspirv",
  "tempfile",
 ]
 

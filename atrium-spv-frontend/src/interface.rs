@@ -404,6 +404,8 @@ impl InterfaceContext {
                         let mapped = match b {
                             SpvBuiltIn::WorkgroupId =>
                                 Some(atrium_spv_ir::BuiltinKind::WorkgroupId),
+                            SpvBuiltIn::NumWorkgroups =>
+                                Some(atrium_spv_ir::BuiltinKind::NumWorkgroups),
                             SpvBuiltIn::LocalInvocationId =>
                                 Some(atrium_spv_ir::BuiltinKind::LocalInvocationId),
                             SpvBuiltIn::GlobalInvocationId =>

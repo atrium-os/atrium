@@ -261,6 +261,7 @@ dependencies = [
  "atrium-spv-ir",
  "atrium-spv-loader",
  "env_logger",
+ "fresco-compute",
  "libloading",
  "postcard",
  "rspirv",
@@ -513,6 +514,7 @@ dependencies = [
  "atrium-spv-ir",
  "atrium-spv-loader",
  "atrium-spv-runtime",
+ "rspirv",
 ]
 
 [[package]]

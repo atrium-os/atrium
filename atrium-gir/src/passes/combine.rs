@@ -101,7 +101,7 @@ fn region(r: &mut Region, defs: &HashMap<ValueId, Op>, types: &[Ty]) -> bool {
         }
         // Nothing between the first load and here may write memory.
         let clean = r[first..j].iter().all(|n| match n {
-            Node::Inst(i) => !matches!(i.op, Op::Store(..) | Op::Atomic(..) | Op::Barrier),
+            Node::Inst(i) => !matches!(i.op, Op::Store(..) | Op::Atomic(..) | Op::AtomicCompareExchange(..) | Op::Barrier),
             _ => false,
         });
         if !clean {

@@ -66,6 +66,18 @@ pub fn tmp_socket(name: &str) -> PathBuf {
 /// spawns to lower SPIR-V.  Located next to our own test
 /// binary's target/debug/ tree.
 pub fn locate_compile_binary() -> PathBuf {
+    if let Some(env_path) = std::env::var_os("ATRIUM_SPV_COMPILE") {
+        let p = PathBuf::from(env_path);
+        if p.exists() {
+            return p;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let sibling = exe.with_file_name("atrium-spv-compile");
+        if sibling.exists() {
+            return sibling;
+        }
+    }
     // Sibling crate's own target dir, found from this crate's
     // manifest dir (robust to cargo's build-dir layout).
     let mut p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -75,7 +87,7 @@ pub fn locate_compile_binary() -> PathBuf {
     p.push("debug");
     p.push("atrium-spv-compile");
     assert!(p.exists(),
-        "atrium-spv-compile not at {} -- run \
+        "atrium-spv-compile not at {} (nor ATRIUM_SPV_COMPILE / sibling exe) -- run \
          `cd atrium-spv-compile && cargo build` first", p.display());
     p
 }

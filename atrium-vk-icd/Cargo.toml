@@ -33,6 +33,7 @@ postcard        = { version = "1", features = ["use-std"] }
 aqueduct-gpu-host = { path = "../aqueduct-gpu-host" }
 atrium-spv-loader = { path = "../atrium-spv-loader" }
 atrium-spv-ir     = { path = "../atrium-spv-ir" }
+fresco-compute    = { path = "../fresco-compute" }
 rspirv            = "0.13"
 tempfile          = "3"
 env_logger        = "0.11"

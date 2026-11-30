@@ -634,6 +634,7 @@ impl<'a> Builder<'a> {
                     spv::BuiltinKind::GlobalInvocationId => (Builtin::GlobalId, Ty::V(Scalar::I32, 3)),
                     spv::BuiltinKind::LocalInvocationId => (Builtin::LocalId, Ty::V(Scalar::I32, 3)),
                     spv::BuiltinKind::WorkgroupId => (Builtin::WorkgroupId, Ty::V(Scalar::I32, 3)),
+                    spv::BuiltinKind::NumWorkgroups => (Builtin::NumWorkgroups, Ty::V(Scalar::I32, 3)),
                     spv::BuiltinKind::LocalInvocationIndex => (Builtin::LocalIndex, Ty::I32),
                     spv::BuiltinKind::SubgroupSize => (Builtin::SubgroupSize, Ty::I32),
                     spv::BuiltinKind::SubgroupLocalInvocationId => (Builtin::SubgroupLocalId, Ty::I32),
@@ -711,6 +712,12 @@ impl<'a> Builder<'a> {
                 let (s, off) = self.ptr(ptr)?;
                 let v = self.val(value)?;
                 Val::V(self.emit(r, Ty::I32, Op::Atomic(o, s, off, v)))
+            }
+            S::AtomicCompareExchange { ptr, expected, desired } => {
+                let (s, off) = self.ptr(ptr)?;
+                let exp = self.val(expected)?;
+                let des = self.val(desired)?;
+                Val::V(self.emit(r, Ty::I32, Op::AtomicCompareExchange(s, off, exp, des)))
             }
             S::Barrier => {
                 Self::emit_void(r, Op::Barrier);

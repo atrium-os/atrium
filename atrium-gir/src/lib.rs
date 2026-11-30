@@ -253,6 +253,8 @@ pub enum Builtin {
     LocalId,
     /// `gl_WorkGroupID` (`vec3<i32>`).
     WorkgroupId,
+    /// `gl_NumWorkGroups` (`vec3<i32>`).
+    NumWorkgroups,
     /// `gl_LocalInvocationIndex` (`i32`).
     LocalIndex,
     /// `gl_SubgroupSize` (`i32`): [`SUBGROUP_SIZE`].
@@ -487,6 +489,9 @@ pub enum Op {
     Store(Space, ValueId, ValueId),
     /// Atomic RMW on a 32-bit word; the result is the old value.
     Atomic(AtomicOp, Space, ValueId, ValueId),
+    /// Atomic compare-exchange on a 32-bit word (`offset`, `expected`, `desired`);
+    /// writes `desired` if `*ptr == expected`, returns the old value.
+    AtomicCompareExchange(Space, ValueId, ValueId, ValueId),
     /// Workgroup execution and memory barrier.
     Barrier,
     /// Subgroup operation. Depends on which invocations are active, so it
@@ -520,7 +525,7 @@ impl Op {
             Op::Const(_) | Op::Builtin(_) | Op::Barrier | Op::Return => vec![],
             Op::Un(_, a) | Op::Conv(_, a) | Op::Bitcast(a) | Op::Extract(a, _) | Op::Load(_, a) => vec![*a],
             Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(_, a, b) | Op::Atomic(_, _, a, b) => vec![*a, *b],
-            Op::Fma(a, b, c) | Op::Select(a, b, c) => vec![*a, *b, *c],
+            Op::Fma(a, b, c) | Op::Select(a, b, c) | Op::AtomicCompareExchange(_, a, b, c) => vec![*a, *b, *c],
             Op::Construct(v) | Op::Yield(v) | Op::Continue(v) | Op::Break(v) | Op::Subgroup(_, v) | Op::Export(v) => v.clone(),
         }
     }
@@ -533,7 +538,7 @@ impl Op {
             Op::Const(_) | Op::Builtin(_) | Op::Barrier | Op::Return => vec![],
             Op::Un(_, a) | Op::Conv(_, a) | Op::Bitcast(a) | Op::Extract(a, _) | Op::Load(_, a) => vec![a],
             Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(_, a, b) | Op::Atomic(_, _, a, b) => vec![a, b],
-            Op::Fma(a, b, c) | Op::Select(a, b, c) => vec![a, b, c],
+            Op::Fma(a, b, c) | Op::Select(a, b, c) | Op::AtomicCompareExchange(_, a, b, c) => vec![a, b, c],
             Op::Construct(v) | Op::Yield(v) | Op::Continue(v) | Op::Break(v) | Op::Subgroup(_, v) | Op::Export(v) => v.iter_mut().collect(),
         }
     }
@@ -694,6 +699,7 @@ impl Function {
                         Op::Load(s, o) => format!("load {s:?} + {o}"),
                         Op::Store(s, o, v) => format!("store {s:?} + {o}, {v}"),
                         Op::Atomic(a, s, o, v) => format!("atomic.{a:?} {s:?} + {o}, {v}"),
+                        Op::AtomicCompareExchange(s, o, e, d) => format!("atomic.cmpxchg {s:?} + {o}, {e}, {d}"),
                         Op::Barrier => "barrier".into(),
                         Op::Subgroup(o, v) => format!("subgroup.{o:?} {}", list(v)),
                         Op::Export(v) => format!("export {}", list(v)),

@@ -41,6 +41,7 @@ struct Wg<'a> {
     f: &'a Function,
     n: usize,
     wg_id: [u32; 3],
+    groups: [u32; 3],
     vals: Vec<Vec<Lane>>,
     status: Vec<Status>,
     private: Vec<Vec<Vec<u8>>>,
@@ -343,6 +344,7 @@ impl<'a> Wg<'a> {
                     Some(match k {
                         Builtin::LocalId => [lid[0], lid[1], lid[2], 0],
                         Builtin::WorkgroupId => [self.wg_id[0], self.wg_id[1], self.wg_id[2], 0],
+                        Builtin::NumWorkgroups => [self.groups[0], self.groups[1], self.groups[2], 0],
                         Builtin::GlobalId => {
                             let g = |i: usize| self.wg_id[i] * ls[i] + lid[i];
                             [g(0), g(1), g(2), 0]
@@ -393,6 +395,16 @@ impl<'a> Wg<'a> {
                         AtomicOp::Exchange => v,
                     };
                     self.store(*s, off, 1, [new, 0, 0, 0], l)?;
+                    Some([old, 0, 0, 0])
+                }
+                Op::AtomicCompareExchange(s, off, exp, des) => {
+                    let off = self.get(*off, l)[0];
+                    let exp = self.get(*exp, l)[0];
+                    let des = self.get(*des, l)[0];
+                    let old = self.load(*s, off, 1, l)?[0];
+                    if old == exp {
+                        self.store(*s, off, 1, [des, 0, 0, 0], l)?;
+                    }
                     Some([old, 0, 0, 0])
                 }
                 Op::Barrier => None,
@@ -521,6 +533,7 @@ pub fn run(f: &Function, groups: [u32; 3], buffers: &mut Buffers) -> Result<(), 
                     f,
                     n,
                     wg_id: [x, y, z],
+                    groups,
                     vals: vec![vec![[0; 4]; n]; f.types.len()],
                     status: vec![Status::Running; n],
                     private: vec![f.privates.iter().map(|b| vec![0u8; *b as usize]).collect(); n],
@@ -569,6 +582,7 @@ pub fn run_graphics(f: &Function, invs: &[Invocation], buffers: &mut Buffers) ->
         f,
         n,
         wg_id: [0; 3],
+        groups: [1, 1, 1],
         vals: vec![vec![[0; 4]; n]; f.types.len()],
         status: vec![Status::Running; n],
         private: vec![f.privates.iter().map(|b| vec![0u8; *b as usize]).collect(); n],

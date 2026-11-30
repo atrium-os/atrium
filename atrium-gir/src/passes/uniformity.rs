@@ -38,7 +38,9 @@ fn written_buffers(r: &Region, out: &mut HashSet<Space>) {
     for n in r {
         match n {
             Node::Inst(i) => match &i.op {
-                Op::Store(s @ Space::Buffer { .. }, ..) | Op::Atomic(_, s @ Space::Buffer { .. }, ..) => {
+                Op::Store(s @ Space::Buffer { .. }, ..)
+                | Op::Atomic(_, s @ Space::Buffer { .. }, ..)
+                | Op::AtomicCompareExchange(s @ Space::Buffer { .. }, ..) => {
                     out.insert(*s);
                 }
                 _ => {}
@@ -112,8 +114,8 @@ impl<'a> U<'a> {
                         continue;
                     }
                     let source = match &i.op {
-                        Op::Builtin(b) => !matches!(b, Builtin::WorkgroupId | Builtin::SubgroupSize | Builtin::SubgroupId | Builtin::NumSubgroups | Builtin::BaseVertex | Builtin::BaseInstance),
-                        Op::Atomic(..) => true,
+                        Op::Builtin(b) => !matches!(b, Builtin::WorkgroupId | Builtin::NumWorkgroups | Builtin::SubgroupSize | Builtin::SubgroupId | Builtin::NumSubgroups | Builtin::BaseVertex | Builtin::BaseInstance),
+                        Op::Atomic(..) | Op::AtomicCompareExchange(..) => true,
                         Op::Load(Space::Private(_) | Space::Input(_), _) => true,
                         Op::Load(s @ Space::Buffer { .. }, _) => self.written.contains(s),
                         _ => false,
