@@ -1,5 +1,7 @@
 # A functional-safety variant of Atrium on Solum (an ADAS OS)
 
+> **Status: dropped (2026-12-01).** Solum was dropped in favor of Atrium's native FreeBSD security stack (see [solum.md](../spec/solum.md) §0). Retained for historical reference only; do not implement items from this document.
+
 **Date:** 2026-11-27. **Asked by:** Shankar: "if we wanted to create a variant of Atrium for
 a functional safety application like an ADAS OS, then we would need additional
 protections. What are they and can we achieve it without losing performance? Do we need

@@ -1,5 +1,7 @@
 # Is virtio the right device interface for Solum?
 
+> **Status: dropped (2026-12-01).** Solum was dropped in favor of Atrium's native FreeBSD security stack (see [solum.md](../spec/solum.md) §0). Retained for historical reference only; do not implement items from this document.
+
 **Date:** 2026-11-27. **Asked by:** Shankar: "is virtio the right abstraction for Solum? It
 is widely used by emulators, but do a technical study. Can it be improved upon? Is there a
 better way to do this by thinking outside the box?"

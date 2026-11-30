@@ -1,13 +1,11 @@
 # Solum: a thin hypervisor for Atrium
 
-**Status: accepted 2026-11-27** (Shankar: "agreed to all", every §13 decision as recommended). Nothing here is built. Shankar asked: "thin hypervisor
+**Status: dropped 2026-12-01** (previously accepted 2026-11-27; nothing beyond P0 nested-bhyve prototyping was built). Shankar asked: "thin hypervisor
 over bare metal for Atrium without affecting performance. Can bhyve be this hypervisor?
 Should we build one with Rust instead to tailor it for Atrium with jails?" The goals, in
 his words: "crash protection, security, abstracting devices with standardised interfaces,
 passthrough when required for performance with necessary safeguards", and "performance
 should be near native, hence the 'thin' part".
-**Owner:** this thread until accepted; then a new hypervisor workstream, with the kernel
-thread for the fork changes.
 **Related:** [gpu-security-model.md](gpu-security-model.md),
 [fresco-f4-split.md](fresco-f4-split.md) §F4e, [fresco-recovery.md](fresco-recovery.md),
 [tpm-boot.md](tpm-boot.md), [arca.md](arca.md),
@@ -17,6 +15,17 @@ thread for the fork changes.
 [x86_64-port.md](x86_64-port.md), [r9700-bare-metal.md](r9700-bare-metal.md),
 `docs/reviews/2026-11-07-linux-compat-scoping.md`,
 `docs/reviews/2026-11-07-freebsd-kernel-security-rust.md`.
+
+## 0. Why Solum was dropped (2026-12-01)
+
+Following an architecture audit on 2026-12-01, Atrium officially retired Solum before any S0 hypervisor code was written (the obsolete P0 nested-`bhyve` Mac scripts `scripts/solum-p0*` were removed alongside this update):
+
+- **Zero cross-subsystem dependency:** Nothing in product code and no other spec in `docs/spec/` depended on Solum.
+- **Native isolation already covers most of the driver threat surface:** Bluetooth (`Vinculum`), HID input (`Tactus`), and untrusted filesystems (`Capsa`) run in jailed/Capsicum user-space Rust; Wi-Fi (`Aura`) uses custom Rust kmods plus jailed `aura-mlme`/`aura-keys` with no `net80211`/`wpa_supplicant`; GPU isolation uses per-client VMIDs, MES queue resets, VRAM scrubbing, and `frescod` epoch replay; and app-to-kernel isolation relies on `jail-sysfil` plus the stripped `ATRIUM` kernel (which Solum would not protect anyway since all jails remain in one main kernel).
+- **Disproportionate TCB, hardware constraints, and dual-path tax:** Delivering a multi-arch Type-1 hypervisor (VMX/SVM/EL2, VT-d/AMD-Vi/SMMUv3 with interrupt remapping, PCIe/ACS/FLR quirks, ACPI S3 resume/AML quirks, sealed shared-memory links, and a KVM-shaped guest-domain API to replace nested `bhyve`), plus maintaining a permanent non-Solum fallback path and a 25-feature Vaahana emulation backlog (`docs/reviews/2026-11-27-solum-vaahana-requests.md`), collides with consumer `arm64` (almost none have EL2 + UEFI + TPM 2.0 + GICv3/ITS + SMMUv3) and `x86_64` desktop hardware realities.
+- **Replacement direction:** Focus on universal, single-architecture FreeBSD security foundations — [tpm-boot.md](tpm-boot.md) (TPM 2.0 sealing, measured/secure boot in jailed `arcad`), in-kernel `dmar(4)`/`smmu` enabled by default, `jail-sysfil` enforcement (`mode = 2`), `atrium-gpu-amd` silicon isolation/fuzz gates, and (if needed later) per-process IOMMU domains (`devassign`) directly on FreeBSD's `dmar`/`smmu`.
+
+The remainder of this document is kept as a historical design record so future threads understand the constraints evaluated before dropping it.
 
 ## 1. Short answer
 

@@ -1,6 +1,6 @@
 # TPM, measured boot and secure boot
 
-**Status: proposed 2026-11-18.** Nothing here is built. Shankar asked: "what is the plan
+**Status: accepted 2026-12-01** (all §10 recommendations accepted when Solum was dropped). Shankar asked: "what is the plan
 for a TPM? do we have access to TPMs on various hardware and secure boot?", then "ok" to
 writing it up as a spec.
 **Owner:** the Arca thread (phase A4) for the TPM client and sealing; the boot thread for

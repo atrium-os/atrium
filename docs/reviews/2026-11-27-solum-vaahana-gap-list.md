@@ -1,5 +1,7 @@
 # Vaahana's answer to Solum's requests (summary)
 
+> **Status: dropped (2026-12-01).** Solum was dropped in favor of Atrium's native FreeBSD security stack (see [solum.md](../spec/solum.md) §0). Retained for historical reference only; do not implement items from this document.
+
 **Date:** 2026-11-27. **Source:** Vaahana's "Vaahana for Solum: gap list and plan"
 (Vaahana main at e10b71b, code reading only, nothing run), which Shankar passed on. The
 PDF is in the project files under `solum/vaahana-solum-gap-list.pdf`. It answers

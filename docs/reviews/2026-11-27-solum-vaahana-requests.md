@@ -1,5 +1,7 @@
 # What Solum needs from Vaahana
 
+> **Status: dropped (2026-12-01).** Solum was dropped in favor of Atrium's native FreeBSD security stack (see [solum.md](../spec/solum.md) §0). Retained for historical reference only; do not implement items from this document.
+
 **From:** the Atrium Solum workstream (spec: `docs/spec/solum.md` in atrium-os/atrium,
 accepted 2026-11-27). **Date:** 2026-11-27.
 
