@@ -102,6 +102,7 @@ RUN_DIR=$(mkdir -p "$HOME/atrium-vm" && mktemp -d "$HOME/atrium-vm/w10-fenestra-
 chmod 700 "$RUN_DIR"
 vmm_pid=
 VP=
+G=
 
 cleanup() {
     rc=$?
@@ -109,7 +110,7 @@ cleanup() {
     [ -n "${VP:-}" ] && kill "$VP" 2>/dev/null || true
     if [ "${FEN_REUSE_VM:-0}" != 1 ] && [ -n "${vmm_pid:-}" ]; then
         if kill -0 "$vmm_pid" 2>/dev/null; then
-            g "pkill -x fenestrad; pkill -x fenestra-session; pkill -x fenestra-3d-gate-app; pkill -x frescod; pkill -x portcullisd; pkill -x atrium-jaild; true" >/dev/null 2>&1 || true
+            g "pkill -x fenestrad; pkill -x fenestra-session; pkill -x fenestra-3d-gate-app; pkill -x frescod; pkill -x portcullisd; pkill -x atrium-jaild; ${G:+rm -rf $G;} true" >/dev/null 2>&1 || true
             ssh $SSHOPT -o ConnectTimeout=10 -o ServerAliveInterval=3 -o ServerAliveCountMax=3 -p "$VM_SSH_PORT" root@localhost 'sync; shutdown -p now' >"$RUN_DIR/shutdown.log" 2>&1 || true
             elapsed=0
             while kill -0 "$vmm_pid" 2>/dev/null && [ "$elapsed" -lt 120 ]; do
@@ -260,7 +261,6 @@ fi
 
 echo "=== stage binaries, policies, and bundles"
 D=/opt/fenestra-3d
-G=/tmp/fen3d
 T="$TARGET/release"
 BINS="$ROOT/frescod/target/$T/frescod
       $ROOT/frescod/target/$T/fresco-renderer
@@ -273,7 +273,10 @@ BINS="$ROOT/frescod/target/$T/frescod
       $ROOT/portcullis/target/$T/portcullis
       $ROOT/portcullis/target/$T/opifex"
 
-g "pkill -x fenestrad; pkill -x fenestra-session; pkill -x fenestra-3d-gate-app; pkill -x frescod; pkill -x portcullisd; pkill -x atrium-jaild; sleep 1; rm -rf $D $G; mkdir -p $D $G; chmod 755 $D $G; true"
+g "pkill -x fenestrad; pkill -x fenestra-session; pkill -x fenestra-3d-gate-app; pkill -x frescod; pkill -x portcullisd; pkill -x atrium-jaild; sleep 1; rm -rf $D; mkdir -p $D; chmod 755 $D; true"
+G=$(g "mktemp -d /tmp/fen3d.XXXXXX" | tr -d '\r')
+case "$G" in /tmp/fen3d.*) ;; *) gate_abort "bad guest mktemp dir: $G" ;; esac
+g "chmod 755 $G"
 for b in $BINS; do
     put "$b" "$D/" || gate_abort "scp $(basename "$b")"
     want=$(shasum -a 256 "$b" | cut -d' ' -f1)
@@ -586,6 +589,6 @@ wait_jail_gone
 check "after grace, session jail system-fenestra-60500 is gone" gone \
     "$(g "jls -j system-fenestra-60500 jid >/dev/null 2>&1" && echo present || echo gone)"
 
-g "pkill -x fenestrad; pkill -x fenestra-session; pkill -x fenestra-3d-gate-app; pkill -x frescod; pkill -x portcullisd; pkill -x atrium-jaild; true"
+g "pkill -x fenestrad; pkill -x fenestra-session; pkill -x fenestra-3d-gate-app; pkill -x frescod; pkill -x portcullisd; pkill -x atrium-jaild; rm -rf $G; true"
 echo "  evidence in $RUN_DIR"
 gate_end

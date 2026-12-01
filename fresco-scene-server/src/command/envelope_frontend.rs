@@ -39,7 +39,7 @@ use std::sync::{Arc, Mutex};
 use aqueduct::{Message, MessageKind};
 use fresco_protocol::{
     control, decode, encode, scene_ops,
-    SceneNodeSetPayload, SceneNodeClearPayload,
+    SceneNodeClearPayload,
     SlotSetPayload, SlotClearPayload, SlotUpdateRegionPayload, SlotKind, TextureFormat,
     RectParams, TextureParams, PathParams, GlyphRunParams, FillParams, FillTransformParams,
     WindowCreatePayload, WindowDestroyPayload,
