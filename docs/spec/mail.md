@@ -659,11 +659,26 @@ The linked module defines all 43 decoder functions declared in `tessera_rs.h` an
 All 20 host decoder unit tests passed. The module, build recipe, logs and symbol lists
 are in `~/atrium-vm/evidence/mail/a5-rust-host-2026-11-27/`.
 
-**Pending guest acceptance.** Once Shankar assigns a disposable Mac VM slot, install
-this module on the private boot overlay before booting the test root. Put the same
-module in the A5 stage and run `scripts/mail-at-rest-vm-check.sh run STAGE EVIDENCE`
-with the owned `a5-zram-backing` disk. Record the boot kernel, A1 module match and
-all 46 results.
+**Guest acceptance (2026-12-01, Vaahana arm64 HVF).** Verified on disposable `cp -c`
+clones of the `ATRIUM` `9f2eed03a36c` Tessera arm64 guest (`navigator-i0-tessera`,
+kernel ELF build ID `8004f97d78996b08c6b98cfb0d0d6fce61bbbd94`) with a 6 GiB
+`a5-zram-backing.raw` virtio disk (`VM_SSH_PORT=2251` under
+`/private/tmp/vaahana-mac-heavy.lock`):
+- First verified `scratch/mail-a5-rust-20261127/tessera_fs.ko` (`e29285651`, SHA-256
+  `31c28979e83b23e4a314f02c2377a0c2d13cee84138dda4e89037f17cd269998`, ELF build ID
+  `55d184fc784c6f5b29b57bc2f6353775f989a5a6`): all 317 undefined imports resolved against
+  the guest kernel, A1 matched the staged module to `vtbd0p3:/boot/kernel.atrium/tessera_fs.ko`,
+  and `scripts/mail-at-rest-vm-check.sh` passed **46/46** (`MAIL_AT_REST_EXIT=0`:
+  `128,800` bytes written to `vtbd2.eli`, `0` marker copies on raw `a5-zram-backing.raw`,
+  plain controls `1`+`4` raw and `16,384` plain swap).
+- Rebuilt the non-LTO Rust-decoder module on `w10/tessera-a5` (including `9e70a0fa4` and
+  the `tessera_fs_inherit_parent` BSD gid-inheritance fix in `tessera_fs.c`; SHA-256
+  `2438f582cf90ff6cda48ebf8a87257c0026812e952010423711e8b86c383ee69`, 43 `tessera_rs_*`
+  entry points, 0 missing kernel symbols, 4 oversized frames <= `BASELINE=5`).
+  `scripts/mail-at-rest-vm-check.sh` (`--offline` in `cb()` for workspace lockfile
+  parity) passed **46/46** (`MAIL_AT_REST_EXIT=0`: A1 SHA-256 match, `107,711` bytes
+  written to `vtbd2.eli`, `0` raw copies, plain controls `1`+`3` raw and `16,384` plain
+  swap). Evidence is in `~/atrium-vm/evidence/w10-a5-rust-20261201/` on the Mac.
 
 **Not proposed:** evicting the whole store at screen lock (a while-unlocked class). That
 would stop background sync, which writes new mail while the screen is locked. If it is

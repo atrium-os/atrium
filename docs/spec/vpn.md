@@ -431,7 +431,18 @@ kernel's open group.
    `owner=alice/work scoped=1`. Both state files must be root:_frescod 0640.
    The gate sends `persona-forget` directly and checks that the machine
    profile survives. The separate 87-check run above covers raw-device
-   erasure. The sealed service run is pending.
+   erasure. **Verified (2026-12-01, Vaahana arm64 HVF, `VM_SSH_PORT=2251`):**
+   `REQUIRE_SEALED_WORK=1 NO_UI=1 ARCH=arm64 VM_SSH_PORT=2251 sh scripts/vm-personas-check.sh`
+   passed **51/51 (`personas: 0 failed`)** on `ATRIUM` `9f2eed03a36c` with Rust
+   `tessera_fs.ko` (`2438f582cf90ff6cda48ebf8a87257c0026812e952010423711e8b86c383ee69`),
+   synthetic `alice`/`bob` on a Tessera `/home` (`vtbd2`), unlocked Arcas,
+   `atrium-volumes`, and `/root/sealed/tessera-keyload`. Verified `alice`'s Work
+   `.crypta` (`root:0700`) shares Work's open key group (`25542815197341849`),
+   `0600` Work profile (`owner=alice/work scoped=1`), `root:_frescod 0640` state
+   files, and `persona-forget`; also caught and fixed `tessera_fs.c` BSD
+   `gid`-inheritance on file creation (`the file manager's file keeps Work's
+   group`). Evidence in
+   `~/atrium-vm/evidence/w10-a5-rust-20261201/final-2438f582/sealed-work-logout/`.
 2. Host-built arm64 FreeBSD 16 executables from `e29285651` are staged
    under `~/atrium-vm/evidence/vpn-work-20261127/` with `SHA256`. The
    navigatord test binary contains all 87 source test names. Copy the

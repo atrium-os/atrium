@@ -32938,6 +32938,35 @@ tessera_vop_mknod(struct vop_mknod_args *ap)
 	return (0);
 }
 
+/* Inherit the parent directory's gid (BSD VFS semantics), S_ISGID on
+ * subdirectories, and quota domain; clear S_ISGID if the caller is not
+ * in the resulting group and lacks PRIV_VFS_SETGID. */
+static void
+tessera_fs_inherit_parent(struct tessera_mount *tmp_,
+    const struct tessera_node *dn, const struct vattr *vap,
+    const struct componentname *cnp, bool is_dir,
+    tessera_inode_record_t *cino)
+{
+	tessera_inode_record_t pino;
+	bool have_pino = (tessera_fs_inode_get(tmp_, (uint32_t)dn->inode_no,
+	    &pino) == TESSERA_OK);
+
+	if (vap != NULL && vap->va_gid != (gid_t)VNOVAL)
+		cino->gid = vap->va_gid;
+	else
+		cino->gid = have_pino ? pino.gid : cnp->cn_cred->cr_groups[0];
+
+	if (is_dir && have_pino && (pino.mode & 02000) != 0)
+		cino->mode |= 02000;
+	if ((cino->mode & 02000) != 0 &&
+	    !groupmember(cino->gid, cnp->cn_cred) &&
+	    priv_check_cred(cnp->cn_cred, PRIV_VFS_SETGID) != 0)
+		cino->mode &= ~02000;
+
+	if (have_pino)
+		cino->quota_domain = pino.quota_domain;
+}
+
 static int
 tessera_vop_create_impl_wk(struct vop_create_args *ap, const struct tessera_fs_wctx *w)
 {
@@ -33020,13 +33049,10 @@ tessera_vop_create_impl_wk(struct vop_create_args *ap, const struct tessera_fs_w
 			}
 			cino.mode = (vap->va_mode & 07777) | ifmt;
 		}
-		/* va_uid/va_gid normally come in as VNOVAL — the FS is
-		 * responsible for setting the new file's owner to the
-		 * calling process. UFS/FFS use cnp->cn_cred. */
+		/* va_uid normally comes in as VNOVAL — set owner from calling
+		 * cred; gid, S_ISGID checks, and quota domain come from parent. */
 		cino.uid = (vap->va_uid != (uid_t)VNOVAL)
 		    ? vap->va_uid : cnp->cn_cred->cr_uid;
-		cino.gid = (vap->va_gid != (gid_t)VNOVAL)
-		    ? vap->va_gid : cnp->cn_cred->cr_groups[0];
 		struct timeval tv;
 		getmicrotime(&tv);
 		uint64_t now_ns = (uint64_t)tv.tv_sec * 1000000000ULL +
@@ -33039,15 +33065,7 @@ tessera_vop_create_impl_wk(struct vop_create_args *ap, const struct tessera_fs_w
 		    ? (uint64_t)vap->va_rdev : 0;
 		cino.nlink = 1;
 		cino.flags = 0;
-		/* Inherit the parent directory's quota domain so the new file
-		 * is charged to the same tree (tessera-quotas.md §4.1). 0 (the
-		 * common case) falls through to the mount's default domain. */
-		{
-			tessera_inode_record_t pino;
-			if (tessera_fs_inode_get(tmp_, (uint32_t)dn->inode_no,
-			    &pino) == TESSERA_OK)
-				cino.quota_domain = pino.quota_domain;
-		}
+		tessera_fs_inherit_parent(tmp_, dn, vap, cnp, false, &cino);
 		tessera_fs_ino_set_mft(&cino, pub_hash, TESSERA_MFT_INLINE);
 
 		if (tmp_->flush_mtx_init && !_cr_gated) {
@@ -33582,8 +33600,6 @@ tessera_vop_mkdir_wk(struct vop_mkdir_args *ap, const struct tessera_fs_wctx *w)
 	cino.mode     = ((vap->va_mode & 07777) | 0040000);  /* S_IFDIR */
 	cino.uid      = (vap->va_uid != (uid_t)VNOVAL)
 	    ? vap->va_uid : cnp->cn_cred->cr_uid;
-	cino.gid      = (vap->va_gid != (gid_t)VNOVAL)
-	    ? vap->va_gid : cnp->cn_cred->cr_groups[0];
 	struct timeval tv;
 	getmicrotime(&tv);
 	uint64_t now_ns = (uint64_t)tv.tv_sec * 1000000000ULL +
@@ -33595,14 +33611,7 @@ tessera_vop_mkdir_wk(struct vop_mkdir_args *ap, const struct tessera_fs_wctx *w)
 	/* Record the parent so the ancestor walk (rename loop check) and ".."
 	 * d_fileno work without an in-memory descent chain. */
 	cino.parent_dir_inode = (uint32_t)dn->inode_no;
-	/* Inherit the parent's quota domain (tessera-quotas.md §4.1) so a
-	 * subdirectory joins its tree's domain and propagates it further. */
-	{
-		tessera_inode_record_t pino;
-		if (tessera_fs_inode_get(tmp_, (uint32_t)dn->inode_no, &pino)
-		    == TESSERA_OK)
-			cino.quota_domain = pino.quota_domain;
-	}
+	tessera_fs_inherit_parent(tmp_, dn, vap, cnp, true, &cino);
 	tessera_fs_ino_set_mft(&cino, pub_hash, TESSERA_MFT_DIRECTORY);
 
 	if (tmp_->flush_mtx_init && !_mk_gated) {
@@ -33882,7 +33891,6 @@ tessera_vop_symlink_wk(struct vop_symlink_args *ap, const struct tessera_fs_wctx
 	cino.gen      = 1;
 	cino.mode     = 0120777;     /* S_IFLNK | 0777 */
 	cino.uid      = cnp->cn_cred->cr_uid;
-	cino.gid      = cnp->cn_cred->cr_groups[0];
 	struct timeval tv;
 	getmicrotime(&tv);
 	uint64_t now_ns = (uint64_t)tv.tv_sec * 1000000000ULL +
@@ -33890,13 +33898,7 @@ tessera_vop_symlink_wk(struct vop_symlink_args *ap, const struct tessera_fs_wctx
 	cino.atime_ns = cino.mtime_ns = cino.ctime_ns = cino.btime_ns = now_ns;
 	cino.size  = tlen;
 	cino.nlink = 1;
-	/* Inherit the parent's quota domain (tessera-quotas.md §4.1). */
-	{
-		tessera_inode_record_t pino;
-		if (tessera_fs_inode_get(tmp_, (uint32_t)dn->inode_no, &pino)
-		    == TESSERA_OK)
-			cino.quota_domain = pino.quota_domain;
-	}
+	tessera_fs_inherit_parent(tmp_, dn, NULL, cnp, false, &cino);
 	tessera_fs_ino_set_mft(&cino, pub_hash, TESSERA_MFT_SYMLINK);
 
 	if (tmp_->flush_mtx_init && !_sl_gated) {

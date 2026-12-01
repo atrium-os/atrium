@@ -574,15 +574,40 @@ the seeded host image clean. The revised check rejected a missing image,
 empty output and a failing command that printed a clean result.
 Logs and the module are in `scratch/tessera-storage-20261128/` on the Mac.
 
-Guest verification is pending on a separate disposable keyed Tessera guest.
-Run the commit-refusal gate (20 checks including byte-for-byte readback
-on read-only remount) and the logout gate (20 held rounds). Both require
-a successful fsck with an explicit clean result when checking an image.
-The refusal gate formats plain fixtures. Separately verify a sealed
-volume retains its last committed roots, journal recovery and file data
-across a refused final flush. Check nested md teardown on the disposable
-guest with a committed marker, offline fsck and device detach. The saved
-logout run establishes only the process-writer case.
+Guest verification (2026-12-01, Vaahana arm64 HVF) ran on disposable `cp -c`
+clones of the `ATRIUM` `9f2eed03a36c` Tessera arm64 guest (`navigator-i0-tessera`)
+using the Rust-decoder `tessera_fs.ko` built from `w10/tessera-a5` (includes
+`9e70a0fa4` and `tessera_fs_inherit_parent()`, which inherits `pino.gid` on
+`vop_create`/`mkdir`/`symlink` per BSD VFS semantics and propagates/guards
+`S_ISGID`; module SHA-256
+`2438f582cf90ff6cda48ebf8a87257c0026812e952010423711e8b86c383ee69`, 43
+`tessera_rs_*` entry points, 0 missing kernel symbols, 4 oversized frames <=
+`BASELINE=5`):
+
+- Host: `RUST_DECODE=1 sh scripts/core-host-tests.sh` **48/48** (24 plain + 24
+  ASan/UBSan + 5 fuzz corpora replayed clean); `cargo test -p tessera-decode`
+  **20/20**.
+- `scripts/tessera-commit-refusal-vm-check.sh`: **20/20** (0 failed; `tessera-fsck -n`
+  explicitly CLEAN and byte-for-byte readback on RO remount across control, GC,
+  flush, and ENXIO).
+- `scripts/vm-commit-fail-test.sh` (scratch disk `vtbd2`): **7/7** (`#135: ALL
+  CHECKS PASSED`).
+- Sealed volume commit refusal + recovery (`tessera-mkfs-sealed`,
+  `tessera-keyload`, `gnop` write failure): `commit_failed` latched (`0 -> 1`),
+  clean unmount, `tessera-fsck -n --key-file` CLEAN, and committed data matched
+  byte-for-byte after RO remount.
+- `scripts/vm-logout-check.sh` (`HELD_ROUNDS=20` on Tessera `/home` with key
+  groups): **29/29** (0 failed, including 20/20 `held-by-root` forced unmounts,
+  `md` detach, `atrium-volumes-cli` key-group reopen before unmounted
+  `tessera-fsck -n` CLEAN, and round-marker readback; fixed `VM_SSH_PORT`,
+  `pgrep -x stay_probe`, and key-group reopen before unmounted `fsck`).
+- Nested `md` teardown (child `md` over `overlay.img` on parent Tessera mount
+  with a committed marker and an active writer across `umount -f`, child
+  `mdconfig -d`, `tessera-fsck -n` CLEAN + RO marker readback, parent `umount` +
+  `mdconfig -d`, parent `tessera-fsck -n` CLEAN): all 7 checks passed
+  (`SEALED_AND_NESTED_OK`).
+
+Evidence is in `~/atrium-vm/evidence/w10-a5-rust-20261201/final-2438f582/`.
 
 ## 10. Snapshots and versioning
 

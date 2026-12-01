@@ -84,9 +84,9 @@ V "test -S $ASOCK && test -x $AP && pgrep -qx atrium-arcad" \
     || { echo "  needs arcad running jailed (VK_ONLY=1 NAV=0 sh scripts/arca-vm-test.sh)"; echo "logout: 1 failed"; exit 1; }
 V "pkill -f stay_probe; pkill -x portcullisd; pkill -x atrium-ostiarius; pkill -f 'nc -lkU /atrium/sockets/fresco'; sleep 1; rm -rf $B; mkdir -p $B; chmod 755 $B" >/dev/null 2>&1
 for b in release/portcullisd release/portcullis release/opifex release/ostiarius release/examples/home_probe; do
-    scp -q $K -P 2222 "$TGT/$TARGET/$b" root@localhost:$B/ || { bad "copy $b"; echo "logout: $fails failed"; exit 1; }
+    scp -q $K -P "${VM_SSH_PORT:-2222}" "$TGT/$TARGET/$b" root@localhost:$B/ || { bad "copy $b"; echo "logout: $fails failed"; exit 1; }
 done
-scp -q $K -P 2222 "$ROOT/portcullis/ostiarius/etc/services.d/45-atrium-ostiarius.toml" \
+scp -q $K -P "${VM_SSH_PORT:-2222}" "$ROOT/portcullis/ostiarius/etc/services.d/45-atrium-ostiarius.toml" \
     "$ROOT/portcullis/ostiarius/etc/pam.d/atrium-login" root@localhost:$B/ \
     || { bad "copy the manifest"; echo "logout: $fails failed"; exit 1; }
 
@@ -196,7 +196,7 @@ launch work; LW=$(probe_line $B/probe-work.log); echo "  $LW"
 RUNS1=$(field "$LW" runs); RUNS1=${RUNS1#runs=}
 [ -n "$LP" ] && ok "Personal's probe ran" || bad "Personal's probe: $(V "tail -3 $B/probe-personal.log")"
 [ -n "$LW" ] && ok "Work's probe ran" || bad "Work's probe: $(V "tail -3 $B/probe-work.log")"
-check "both probes still running" 2 "$(V "pgrep -f stay_probe | wc -l | tr -d ' '")"
+check "both probes still running" 2 "$(V "pgrep -x stay_probe | wc -l | tr -d ' '")"
 
 echo "=== 3. mounted, in their key groups"
 M=$(mounted_under)
@@ -224,7 +224,7 @@ r=$(ost '{"op":"logout"}')
 check "ostiarius: no active session" '{"status":"ok","active":null}' "$r"
 
 echo "=== 5. after logout"
-check "the probes are gone" 0 "$(V "pgrep -f stay_probe | wc -l | tr -d ' '")"
+check "the probes are gone" 0 "$(V "pgrep -x stay_probe | wc -l | tr -d ' '")"
 check "nothing mounted under ~$U/.atrium" "" "$(mounted_under)"
 check "portcullisd: overlays unmounted" yes \
     "$(V "diff $LOG.before $LOG | grep -q '$U logging out: .* overlays unmounted' && echo yes || echo no")"
@@ -274,6 +274,12 @@ if [ "$(V "df -T $WORK 2>/dev/null | awk 'NR==2 {print \$2}'")" = tessera ]; the
             break
         fi
         ost '{"op":"login","user":"'"$U"'","password":"'"$PW"'","frontend":"cli"}' >/dev/null
+        if [ $KGROUPS = yes ]; then
+            AV_CLI=$(V "command -v atrium-volumes-cli 2>/dev/null" || true)
+            if [ -n "$AV_CLI" ] && V "test -S /var/run/atrium/atrium-volumes.sock"; then
+                V "$AV_CLI /var/run/atrium/atrium-volumes.sock folders $U work 0 0/700 $HA/.atrium/persona-apps/work >/dev/null"
+            fi
+        fi
         if [ -n "$FSCK" ]; then
             if r=$(V "$FSCK -n $WORK.img 2>&1") &&
                 printf '%s\n' "$r" | grep -qE '^[[:space:]]*result:[[:space:]]+CLEAN — no inconsistencies found$'; then

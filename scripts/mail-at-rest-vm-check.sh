@@ -63,7 +63,7 @@ host_build() {
     # cb DIR NAME KIND [test] -- cargo args: build, copy the one executable.
     cb() {
         dir=$1 name=$2 as=$3 wanttest=$4; shift 5
-        exe=$(cd "$ROOT/$dir" && cargo "$@" --locked --target "$T" --message-format=json-render-diagnostics 2>"$st/.build.err" |
+        exe=$(cd "$ROOT/$dir" && cargo "$@" --offline --target "$T" --message-format=json-render-diagnostics 2>"$st/.build.err" |
             python3 -I -c '
 import json, sys
 name, test = sys.argv[1], sys.argv[2] == "1"
