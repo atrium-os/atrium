@@ -298,6 +298,38 @@ impl Ready {
     }
 }
 
+#[derive(Default)]
+struct RenderCache {
+    epoch: u64,
+    audience: HashMap<(usize, usize), CachedAudiencePart>,
+    thumbs: HashMap<(u64, usize), CachedThumb>,
+    notes: HashMap<(usize, u32, u32, u32), Vec<(f32, String)>>,
+}
+
+struct CachedAudiencePart {
+    place_bits: [u64; 3],
+    scale_bits: u64,
+    nodes: Vec<Node>,
+}
+
+struct CachedThumb {
+    done: usize,
+    rect_bits: [u32; 4],
+    scale_bits: u64,
+    nodes: Vec<Node>,
+}
+
+impl RenderCache {
+    fn sync_epoch(&mut self) {
+        let e = render::cache_epoch();
+        if self.epoch != e {
+            self.epoch = e;
+            self.audience.clear();
+            self.thumbs.clear();
+        }
+    }
+}
+
 pub struct Stage {
     pub deck: Deck,
     pub deck_key: u64,
@@ -327,6 +359,7 @@ pub struct Stage {
     /// A slide number being typed.
     pub typed: String,
     pub acts: Arc<Mutex<Vec<Act>>>,
+    render_cache: RefCell<RenderCache>,
 }
 
 impl Stage {
@@ -352,6 +385,7 @@ impl Stage {
             started: Instant::now(),
             typed: String::new(),
             acts: Arc::new(Mutex::new(Vec::new())),
+            render_cache: RefCell::new(RenderCache::default()),
         }
     }
 
@@ -478,43 +512,62 @@ impl View for Audience {
         free(ctx, root);
         ctx.add(Node::Rect { rect: Rect::new(0.0, 0.0, w, h), fill: BLACK, radius: 0.0 });
         let (stage, place) = st.stage();
+        let place_bits = [place.k.to_bits(), place.x.to_bits(), place.y.to_bits()];
+        let scale_bits = st.scale.to_bits();
         let mut order = st.resident.clone();
         if let Some(t) = st.top.filter(|t| order.contains(t)) {
             order.retain(|&s| s != t);
             order.push(t);
         }
-        st.ids.clear();
+        let ended = st.ended;
+        let visible = st.visible;
+        let blank = st.blank;
+        let Stage { deck, deck_key, ready, resident, done: done_map, ids, playing, scale, render_cache, .. } = &mut *st;
+        ids.clear();
+        let mut cache = render_cache.borrow_mut();
+        cache.sync_epoch();
         for s in order {
-            let Some(r) = st.ready.get(&s).cloned() else { continue };
-            let on = st.visible == Some(s) && !st.ended;
+            let Some(r) = ready.get(&s).cloned() else { continue };
+            let on = visible == Some(s) && !ended;
             ctx.key(1 + s as u64);
             let layer = ctx.push(Node::layer(stage, if on { 1.0 } else { 0.0 }, true));
             free(ctx, layer);
-            st.ids.insert((s, None), layer);
-            let done = st.done.get(&s).copied().unwrap_or(0);
-            for part in &r.parts {
-                let mut out = Vec::new();
-                render::nodes(&st.deck, st.deck_key, &part.items, place, st.scale, &mut out);
+            ids.insert((s, None), layer);
+            let done = done_map.get(&s).copied().unwrap_or(0);
+            for (part_idx, part) in r.parts.iter().enumerate() {
+                let entry = cache.audience.entry((s, part_idx)).or_insert_with(|| {
+                    let mut nodes = Vec::new();
+                    render::nodes(deck, *deck_key, &part.items, place, *scale, &mut nodes);
+                    CachedAudiencePart { place_bits, scale_bits, nodes }
+                });
+                if entry.place_bits != place_bits || entry.scale_bits != scale_bits {
+                    entry.nodes.clear();
+                    render::nodes(deck, *deck_key, &part.items, place, *scale, &mut entry.nodes);
+                    entry.place_bits = place_bits;
+                    entry.scale_bits = scale_bits;
+                }
                 match part.shape {
                     None => {
-                        for n in out {
-                            ctx.add(n);
+                        for n in &entry.nodes {
+                            ctx.add(n.clone());
                         }
                     }
                     Some(sh) => {
                         let shown = show::shown(&r.builds, &r.steps, sh, done);
                         ctx.key((1 << 40) + sh as u64);
-                        let l = ctx.push(Node::layer(stage, if shown { 1.0 } else { 0.0 }, false));
+                        // Clip to `stage` (matching the parent slide layer) so frescod
+                        // pre-warms hidden build layers ahead of Go::Step.
+                        let l = ctx.push(Node::layer(stage, if shown { 1.0 } else { 0.0 }, true));
                         free(ctx, l);
-                        for n in out {
-                            ctx.add(n);
+                        for n in &entry.nodes {
+                            ctx.add(n.clone());
                         }
                         ctx.pop();
-                        st.ids.insert((s, Some(sh)), l);
+                        ids.insert((s, Some(sh)), l);
                     }
                 }
             }
-            if st.playing == Some(s) {
+            if *playing == Some(s) {
                 for (n, (_, xf, vw, vh)) in r.videos().into_iter().enumerate() {
                     let b = render::bounds(&draw::mul(&place.xform(), &xf), vw, vh);
                     ctx.key((2 << 40) + n as u64);
@@ -524,11 +577,15 @@ impl View for Audience {
             }
             ctx.pop();
         }
-        if st.ended {
+        if cache.audience.len() > 64 {
+            cache.audience.retain(|&(s, _), _| resident.contains(&s));
+        }
+        drop(cache);
+        if ended {
             ctx.key(3 << 40);
             ctx.add(Node::Text { rect: Rect::new(24.0, 24.0, (w - 48.0).max(0.0), 28.0), content: "End of slide show. Click or press a key to exit.".into(), style: text(18.0, Weight::Regular, Color::rgba(0.7, 0.7, 0.7, 1.0)) });
         }
-        if let Some(c) = st.blank {
+        if let Some(c) = blank {
             ctx.key(4 << 40);
             ctx.add(Node::Rect { rect: Rect::new(0.0, 0.0, w, h), fill: c, radius: 0.0 });
         }
@@ -572,11 +629,26 @@ fn thumb(ctx: &mut Ctx, st: &Stage, role: u64, i: usize, done: usize, r: Rect) {
     free(ctx, g);
     ctx.add(Node::Rect { rect: r, fill: BLACK, radius: 0.0 });
     if let Some(ready) = st.ready.get(&i) {
-        let (_, place) = fit(st.deck.size, r);
-        let mut out = Vec::new();
-        render::nodes(&st.deck, st.deck_key, &ready.items_at(done), place, st.scale, &mut out);
-        for n in out {
-            ctx.add(n);
+        let rect_bits = [r.x().to_bits(), r.y().to_bits(), r.w().to_bits(), r.h().to_bits()];
+        let scale_bits = st.scale.to_bits();
+        let mut cache = st.render_cache.borrow_mut();
+        cache.sync_epoch();
+        let entry = cache.thumbs.entry((role, i)).or_insert_with(|| {
+            let (_, place) = fit(st.deck.size, r);
+            let mut nodes = Vec::new();
+            render::nodes(&st.deck, st.deck_key, &ready.items_at(done), place, st.scale, &mut nodes);
+            CachedThumb { done, rect_bits, scale_bits, nodes }
+        });
+        if entry.done != done || entry.rect_bits != rect_bits || entry.scale_bits != scale_bits {
+            let (_, place) = fit(st.deck.size, r);
+            entry.nodes.clear();
+            render::nodes(&st.deck, st.deck_key, &ready.items_at(done), place, st.scale, &mut entry.nodes);
+            entry.done = done;
+            entry.rect_bits = rect_bits;
+            entry.scale_bits = scale_bits;
+        }
+        for n in &entry.nodes {
+            ctx.add(n.clone());
         }
     }
     ctx.pop();
@@ -612,6 +684,7 @@ impl View for Presenter {
         let done = st.show.done;
         let (cur_box, _) = fit(st.deck.size, Rect::new(pad, top, cw, body_h));
         if st.ended {
+            ctx.key(1 << 48);
             ctx.add(Node::Rect { rect: cur_box, fill: BLACK, radius: 0.0 });
         } else {
             thumb(ctx, &st, 1, cur, done, cur_box);
@@ -619,54 +692,95 @@ impl View for Presenter {
         // Next.
         let rx = 2.0 * pad + cw;
         let rw = (w - rx - pad).max(40.0);
+        ctx.key(0x5052_0001);
         ctx.add(Node::Text { rect: Rect::new(rx, top, rw, 20.0), content: "Next".into(), style: text(13.0, Weight::Semibold, dim) });
         let nh = rw * st.deck.size.1 as f32 / st.deck.size.0.max(1) as f32;
         let next_box = Rect::new(rx, top + 24.0, rw, nh.min(body_h * 0.5));
-        match st.next_view() {
+        let next_view = st.next_view();
+        match next_view {
             Some((i, d)) => {
                 let (b, _) = fit(st.deck.size, next_box);
                 thumb(ctx, &st, 2, i, d, b);
             }
             None => {
+                ctx.key(2 << 48);
+                let g = ctx.push(Node::layer(next_box, 1.0, true));
+                free(ctx, g);
                 ctx.add(Node::Rect { rect: next_box, fill: BLACK, radius: 0.0 });
                 ctx.add(Node::Text { rect: Rect::new(rx + 12.0, next_box.y() + 12.0, rw - 24.0, 20.0), content: "End of the show".into(), style: text(14.0, Weight::Regular, dim) });
+                ctx.pop();
             }
         }
-        // Notes.
+        // Notes: isolated in a keyed layer and cached per (slide, wrap width, height, line height)
+        // so variable note line counts never shift Buttons or Sorter siblings or re-wrap per paint.
         let ny = next_box.y() + next_box.h() + pad;
+        ctx.key(0x5052_0002);
         ctx.add(Node::Text { rect: Rect::new(rx, ny, rw, 20.0), content: "Notes".into(), style: text(13.0, Weight::Semibold, dim) });
-        let notes = st.ready.get(&cur).map(|r| r.notes.clone()).unwrap_or_default();
-        let notes = if notes.trim().is_empty() { "No notes.".to_string() } else { notes };
         let style = text(17.0, Weight::Regular, fg);
         let lh = pergola::text::line_height(&style);
         let bottom = top + body_h;
-        let mut y = ny + 24.0;
-        'notes: for para in notes.split('\n') {
-            for line in pergola::text::lines(para, &style, rw) {
-                if y + lh > bottom {
-                    break 'notes;
+        let notes_top = ny + 24.0;
+        let notes_h = (bottom - notes_top).max(0.0);
+        ctx.key(4 << 48);
+        let nb = ctx.push(Node::layer(Rect::new(rx, notes_top, rw, notes_h), 1.0, false));
+        free(ctx, nb);
+        {
+            let mut cache = st.render_cache.borrow_mut();
+            let key = (cur, rw.to_bits(), lh.to_bits(), notes_h.to_bits());
+            if !cache.notes.contains_key(&key) && st.ready.contains_key(&cur) {
+                let notes_text = st.ready.get(&cur).map(|r| r.notes.as_str()).unwrap_or("");
+                let raw = if notes_text.trim().is_empty() { "No notes." } else { notes_text };
+                let mut wrapped = Vec::new();
+                let mut dy = 0.0f32;
+                'notes: for para in raw.split('\n') {
+                    for line in pergola::text::lines(para, &style, rw) {
+                        if dy + lh > notes_h {
+                            break 'notes;
+                        }
+                        wrapped.push((dy, line));
+                        dy += lh;
+                    }
+                    dy += 6.0;
                 }
-                ctx.add(Node::Text { rect: Rect::new(rx, y, rw, lh), content: line, style: style.clone() });
-                y += lh;
+                if cache.notes.len() > 64 {
+                    cache.notes.retain(|&(s, ..), _| s == cur);
+                }
+                cache.notes.insert(key, wrapped);
             }
-            y += 6.0;
+            if let Some(lines) = cache.notes.get(&key) {
+                for (dy, line) in lines {
+                    ctx.add(Node::Text { rect: Rect::new(rx, notes_top + *dy, rw, lh), content: line.clone(), style: style.clone() });
+                }
+            } else {
+                let mut dy = 0.0f32;
+                for line in pergola::text::lines("No notes.", &style, rw) {
+                    if dy + lh > notes_h {
+                        break;
+                    }
+                    ctx.add(Node::Text { rect: Rect::new(rx, notes_top + dy, rw, lh), content: line, style: style.clone() });
+                    dy += lh;
+                }
+            }
         }
+        ctx.pop();
 
         // Buttons.
         let acts = st.acts.clone();
         let mut x = pad;
-        for (label, a, bw) in [("Previous", Act::Prev, 104.0), ("Next", Act::Next, 88.0), ("Black Screen", Act::Black, 124.0), ("End Show", Act::Exit, 104.0)] {
+        for (bidx, (label, a, bw)) in [("Previous", Act::Prev, 104.0), ("Next", Act::Next, 88.0), ("Black Screen", Act::Black, 124.0), ("End Show", Act::Exit, 104.0)].into_iter().enumerate() {
             let acts = acts.clone();
+            ctx.key((5 << 48) + bidx as u64);
             Button::secondary(label).at(x, buttons_y).width(bw).on_click(move || acts.lock().unwrap().push(a)).render(ctx);
             x += bw + 8.0;
         }
 
         // The sorter: click a slide to show it.
         let sy = h - sorter_h;
+        ctx.key(0x5052_0003);
         ctx.add(Node::Rect { rect: Rect::new(0.0, sy - 8.0, w, 1.0), fill: Color::rgba(1.0, 1.0, 1.0, 0.12), radius: 0.0 });
         let th = SORT_W * st.deck.size.1 as f32 / st.deck.size.0.max(1) as f32;
         let range = st.sorter();
-        for (k, i) in range.enumerate() {
+        for (k, i) in range.clone().enumerate() {
             let x = pad + k as f32 * SORT_ROOM;
             let r = Rect::new(x, sy + 4.0, SORT_W, th);
             ctx.key(1000 + i as u64);
@@ -679,10 +793,23 @@ impl View for Presenter {
             thumb(ctx, &st, 3, i, steps, r);
             let hidden = st.ready.get(&i).is_some_and(|r| r.hidden);
             if hidden {
+                ctx.key((7 << 48) | i as u64);
                 ctx.add(Node::Rect { rect: r, fill: Color::rgba(0.0, 0.0, 0.0, 0.55), radius: 0.0 });
             }
             let label = if hidden { format!("{} (hidden)", i + 1) } else { (i + 1).to_string() };
+            ctx.key((6 << 48) | i as u64);
             ctx.add(Node::Text { rect: Rect::new(x, sy + th + 8.0, SORT_W, 16.0), content: label, style: text(12.0, Weight::Regular, dim) });
+        }
+        {
+            let mut cache = st.render_cache.borrow_mut();
+            if cache.thumbs.len() > 64 {
+                let next_idx = next_view.map(|(i, _)| i);
+                cache.thumbs.retain(|&(role, i), _| match role {
+                    1 => i == cur,
+                    2 => Some(i) == next_idx,
+                    _ => range.contains(&i),
+                });
+            }
         }
         ctx.pop();
     }
@@ -789,7 +916,7 @@ pub fn present(deck: Deck, deck_key: u64, fonts: Rc<dyn Fonts>, start: usize, em
         st.scale = aud.win.scale() as f64;
         st.presenter = pres.as_ref().map_or((0.0, 0.0), |p| (p.win.width, p.win.height));
     }
-    let mut run = Running { stage: stage.clone(), handle: 0, live: None, report: Report::default(), auto: None, settle: None, players: Vec::new(), embeds, log: std::env::var_os("ATRIUM_SLIDES_ANIM_LOG").is_some() };
+    let mut run = Running { stage: stage.clone(), handle: 0, live: None, pres_dirty: false, resident_dirty: false, deferred_since: None, report: Report::default(), auto: None, settle: None, players: Vec::new(), embeds, log: std::env::var_os("ATRIUM_SLIDES_ANIM_LOG").is_some() };
     let go = {
         let mut st = stage.borrow_mut();
         let Stage { show, deck, .. } = &mut *st;
@@ -848,10 +975,16 @@ pub fn present(deck: Deck, deck_key: u64, fonts: Rc<dyn Fonts>, start: usize, em
         }
         if second.elapsed() >= Duration::from_secs(1) {
             second = Instant::now();
-            if let Some(p) = pres.as_mut() {
-                p.paint()?;
+            if pres.is_some() {
+                run.pres_dirty = true;
+                run.deferred_since.get_or_insert_with(Instant::now);
             }
         }
+        // Paint deferred resident preloads and presenter updates once no
+        // audience animation is active (or after a 2 s safety fallback) so
+        // staging off-screen slides or presenter rasterization never steals
+        // frescod frame time from an active transition or build.
+        run.flush_deferred(&mut aud, pres.as_mut())?;
         idle();
         // Pictures decoded on the workers (a slide drawn from previews
         // sharpens): painted again between animations.
@@ -866,12 +999,13 @@ pub fn present(deck: Deck, deck_key: u64, fonts: Rc<dyn Fonts>, start: usize, em
         for t in [run.auto, run.settle, press_at].into_iter().flatten() {
             wait = wait.min(t.saturating_duration_since(Instant::now()));
         }
-        let mut fds = vec![libc::pollfd { fd: aud.win.connection().as_raw_fd(), events: libc::POLLIN, revents: 0 }];
-        if let Some(p) = pres.as_mut() {
-            fds.push(libc::pollfd { fd: p.win.connection().as_raw_fd(), events: libc::POLLIN, revents: 0 });
-        }
-        // SAFETY: fds is a live array of pollfd of the length given.
-        unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait.as_millis() as i32) };
+        let mut fds = [
+            libc::pollfd { fd: aud.win.connection().as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: pres.as_mut().map_or(-1, |p| p.win.connection().as_raw_fd()), events: libc::POLLIN, revents: 0 },
+        ];
+        let nfds: libc::nfds_t = if pres.is_some() { 2 } else { 1 };
+        // SAFETY: fds is a live stack array of pollfd of at least `nfds` elements.
+        unsafe { libc::poll(fds.as_mut_ptr(), nfds, wait.as_millis().min(i32::MAX as u128) as i32) };
     }
     run.stop_videos();
     let mut report = run.report.clone();
@@ -884,6 +1018,11 @@ struct Running {
     handle: u32,
     /// The animation running, by handle.
     live: Option<u32>,
+    /// Whether the presenter view has pending updates deferred until `live` clears.
+    pres_dirty: bool,
+    /// Whether updating `Stage::resident` (to preload the next slide) was deferred until `live` clears.
+    resident_dirty: bool,
+    deferred_since: Option<Instant>,
     report: Report,
     /// When the slide moves on by itself (its transition's `after_ms`).
     auto: Option<Instant>,
@@ -895,6 +1034,29 @@ struct Running {
 }
 
 impl Running {
+    fn flush_deferred(&mut self, aud: &mut Pane<Audience>, pres: Option<&mut Pane<Presenter>>) -> io::Result<()> {
+        let due = (self.pres_dirty || self.resident_dirty) && (self.live.is_none() || self.deferred_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(2)));
+        if !due {
+            return Ok(());
+        }
+        if self.resident_dirty {
+            self.resident_dirty = false;
+            {
+                let mut st = self.stage.borrow_mut();
+                st.resident = { let Stage { show, deck, .. } = &mut *st; show.resident(deck) };
+                st.prepare();
+            }
+            aud.paint()?;
+        }
+        if self.pres_dirty {
+            self.pres_dirty = false;
+            if let Some(p) = pres {
+                p.paint()?;
+            }
+        }
+        self.deferred_since = None;
+        Ok(())
+    }
     fn finished(&mut self, f: &fresco_protocol::AnimationFinishedEvent) {
         if self.live == Some(f.handle) {
             self.live = None;
@@ -971,6 +1133,7 @@ impl Running {
             Go::Stay => {}
             Go::End => {
                 self.cancel(aud);
+                self.resident_dirty = false;
                 let mut st = self.stage.borrow_mut();
                 st.ended = true;
                 self.auto = None;
@@ -986,6 +1149,7 @@ impl Running {
             }
             Go::Back { slide, done } => {
                 self.cancel(aud);
+                self.resident_dirty = false;
                 let mut st = self.stage.borrow_mut();
                 st.visible = Some(slide);
                 st.top = Some(slide);
@@ -997,19 +1161,30 @@ impl Running {
             }
             Go::Slide { from, to, transition } => {
                 self.cancel(aud);
-                // First the new slide's layers, unseen, as before it arrives.
-                {
+                self.resident_dirty = false;
+                // First ensure the new slide's layers exist unseen (at `done == 0`),
+                // unless already staged in `resident`/`ids` with matching z-order,
+                // or no transition or step-0 build will run.
+                let need_prepaint = {
                     let mut st = self.stage.borrow_mut();
+                    let prev_top = st.top;
+                    let prev_ended = st.ended;
+                    let had_to = st.resident.contains(&to) && st.ids.contains_key(&(to, None)) && st.done.get(&to) == Some(&0);
                     st.ended = false;
-                    st.ready(to);
+                    let step0_has_builds = !st.ready(to).steps.first().is_none_or(|v| v.is_empty());
+                    let has_transition = from.is_some() && transition.is_some_and(|t| t.kind != TransitionKind::Cut);
                     st.done.insert(to, 0);
                     if !st.resident.contains(&to) {
                         st.resident.push(to);
                     }
                     let over_old = transition.is_some_and(|t| old_on_top(t.kind));
                     st.top = if over_old { from } else { Some(to) };
+                    let already_staged = had_to && !prev_ended && st.top == prev_top;
+                    (has_transition || step0_has_builds) && !already_staged
+                };
+                if need_prepaint {
+                    aud.paint()?;
                 }
-                aud.paint()?;
                 // Then its end state, with the tracks that lead there.
                 let tracks = {
                     let mut st = self.stage.borrow_mut();
@@ -1025,11 +1200,17 @@ impl Running {
                     st.done.insert(to, 1);
                     tracks.extend(st.step_tracks(to, 0, tr_ms));
                     tracks.truncate(fresco_protocol::ANIM_MAX_TRACKS);
-                    st.resident = { let Stage { show, deck, .. } = &mut *st; show.resident(deck) };
-                    st.prepare();
+                    if tracks.is_empty() {
+                        st.resident = { let Stage { show, deck, .. } = &mut *st; show.resident(deck) };
+                        st.prepare();
+                    }
                     tracks
                 };
                 ran = self.animate(aud, tracks);
+                if self.live.is_some() {
+                    self.resident_dirty = true;
+                    self.deferred_since.get_or_insert_with(Instant::now);
+                }
                 self.settle = Some(Instant::now() + Duration::from_millis(ran as u64));
             }
         }
@@ -1042,10 +1223,21 @@ impl Running {
         } else if matches!(go, Go::Back { .. }) {
             self.auto = None;
         }
-        self.stage.borrow_mut().prepare();
+        if self.live.is_none() {
+            self.stage.borrow_mut().prepare();
+        }
         aud.paint()?;
         if let Some(p) = pres {
-            p.paint()?;
+            if self.live.is_some() {
+                self.pres_dirty = true;
+                self.deferred_since.get_or_insert_with(Instant::now);
+            } else {
+                p.paint()?;
+                self.pres_dirty = false;
+                if !self.resident_dirty {
+                    self.deferred_since = None;
+                }
+            }
         }
         Ok(())
     }
@@ -1182,5 +1374,79 @@ mod tests {
         assert_eq!(act_of_key(0x27), Some(Act::Digit(0)));
         assert_eq!(act_of_key(0x04), None);
         assert_eq!(elapsed(Duration::from_secs(3723)), "1:02:03");
+    }
+
+    #[test]
+    fn build_layers_use_stage_clip_and_render_caches_reuse_and_match() {
+        use officina_slides::model::*;
+        use officina_slides::ops::new_slide;
+        use officina_text::layout::FixedFonts;
+
+        let mut deck = Deck::new();
+        let lay = deck.layout_of_kind("obj").or_else(|| deck.layout_of_kind("title")).map(|l| l.id).unwrap();
+        for s_idx in 0..3 {
+            let mut s = new_slide(&mut deck, lay);
+            let id1 = deck.new_id();
+            s.shapes.push(Shape::rect(id1, Rect::new(100_000, 100_000, 400_000, 300_000), Fill::Solid(Color::rgb(0x2F6FDB))));
+            s.builds.push(Build { shape: id1, effect: Effect::Fade, trigger: Trigger::OnClick, ms: 400, delay_ms: 0, by_paragraph: false });
+            s.notes = Some(TextBody::plain(&format!("Notes for slide {s_idx}\nSecond line")));
+            deck.push_slide(s);
+        }
+
+        let stage = Rc::new(RefCell::new(Stage::new(deck, 0xcafe, Rc::new(FixedFonts))));
+        {
+            let mut st = stage.borrow_mut();
+            st.audience = (1280.0, 720.0);
+            st.presenter = (1280.0, 720.0);
+            st.scale = 2.0;
+            st.visible = Some(0);
+            st.top = Some(0);
+            st.resident = vec![0, 1];
+            st.done.insert(0, 0);
+            st.done.insert(1, 0);
+            st.prepare();
+        }
+        let mut aud = App::new(Audience(stage.clone()));
+        let mut pres = App::new(Presenter(stage.clone()));
+
+        let first_aud_nodes = {
+            let _ = aud.tick();
+            aud.tree().len()
+        };
+        assert!(first_aud_nodes > 0);
+        {
+            let st = stage.borrow();
+            let build_id = *st.ids.get(&(0, Some(st.ready.get(&0).unwrap().builds[0].shape))).unwrap();
+            let node = aud.tree().get(build_id).unwrap();
+            match node {
+                Node::Stack { clip, opacity, .. } => {
+                    assert!(*clip, "hidden build layer must set clip=true for frescod pre-warming");
+                    assert_eq!(*opacity, 0.0);
+                }
+                other => panic!("expected Stack for build shape, got {other:?}"),
+            }
+            assert!(st.render_cache.borrow().audience.len() >= 2);
+        }
+
+        // Second render hits cache cleanly and produces identical tree size / zero deltas on unchanged state.
+        aud.invalidate();
+        let deltas_aud = aud.tick().len();
+        assert_eq!(deltas_aud, 0);
+        assert_eq!(aud.tree().len(), first_aud_nodes);
+
+        // Presenter cache also populates and renders cleanly across repeat ticks.
+        let first_pres_nodes = {
+            let _ = pres.tick();
+            pres.tree().len()
+        };
+        assert!(first_pres_nodes > 0);
+        {
+            let st = stage.borrow();
+            assert!(!st.render_cache.borrow().thumbs.is_empty());
+            assert!(!st.render_cache.borrow().notes.is_empty());
+        }
+        pres.invalidate();
+        let _ = pres.tick();
+        assert_eq!(pres.tree().len(), first_pres_nodes);
     }
 }

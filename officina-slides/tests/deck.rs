@@ -422,3 +422,12 @@ fn a_thousand_slide_deck_opens_reading_only_what_it_shows() {
     assert_eq!(l.loaded_count(), 1);
     assert!(took.as_millis() < 1000, "{took:?}");
 }
+
+#[test]
+fn truncated_backing_chunk_fails_cleanly() {
+    let d = deck_with(4);
+    let mut b = bytes(&d);
+    // Truncating into the container tail refuses to open rather than panicking.
+    b.truncate(b.len().saturating_sub(24));
+    assert!(native::load(Arc::new(b)).is_err());
+}

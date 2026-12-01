@@ -19,7 +19,7 @@ use officina_text::model::{AttrId, CharAttrs, ListKind, ListRef, ParaProps, Text
 
 use super::geom;
 use crate::odt::read::{length, para_props, text_props};
-use crate::pptx::read::{mime_of, Loaded, MAX_MEDIA_BYTES};
+use crate::pptx::read::{mime_of, Loaded, MAX_MEDIA_BYTES, MAX_XML_BYTES};
 use crate::report::{Kind, Report};
 use crate::xml::{self, El, Node};
 use crate::zip::Archive;
@@ -50,10 +50,12 @@ impl From<crate::zip::ZipError> for OdpError {
 }
 
 fn part(a: &Archive, name: &str) -> Result<Option<El>, OdpError> {
-    match a.read_name(name)? {
-        Some(b) => xml::parse(&b).map(Some).map_err(|e| OdpError::Xml(format!("{name}: {e}"))),
-        None => Ok(None),
+    let Some(e) = a.find(name) else { return Ok(None) };
+    if e.size > MAX_XML_BYTES {
+        return Err(OdpError::Bad(format!("{name} exceeds {} MiB XML limit", MAX_XML_BYTES >> 20)));
     }
+    let b = a.read(e)?;
+    xml::parse(&b).map(Some).map_err(|e| OdpError::Xml(format!("{name}: {e}")))
 }
 
 /// An ODF length in EMU.
@@ -337,6 +339,10 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn media(&mut self, href: &str) -> Option<MediaId> {
+        self.media_kind(href, true)
+    }
+
+    fn media_kind(&mut self, href: &str, is_picture: bool) -> Option<MediaId> {
         let href = href.strip_prefix("vnd.sun.star.Package:").unwrap_or(href);
         let target = href.trim_start_matches("./").to_string();
         if target.contains("://") || target.starts_with("../") || target.starts_with('/') {
@@ -360,7 +366,11 @@ impl<'a> Reader<'a> {
         let id = got.map(|b| {
             let (mime, shown) = mime_of(&target, &b);
             if !shown {
-                self.rep.note_at(Kind::Approximate, "pictures in formats not drawn (TIFF, SVM) kept and shown as boxes", || target.clone());
+                if is_picture {
+                    self.rep.note_at(Kind::Approximate, "pictures in formats not drawn (TIFF, SVM) kept and shown as boxes", || target.clone());
+                } else {
+                    self.rep.note_at(Kind::Approximate, "media in formats not played kept as boxes", || target.clone());
+                }
             }
             self.loaded.pictures += 1;
             self.deck.add_media(mime, &b)
@@ -917,11 +927,6 @@ impl<'a> Reader<'a> {
             _ => None,
         };
         let id = self.deck.new_id();
-        for k in ["draw:id", "xml:id"] {
-            if let Some(v) = e.attr(k) {
-                ids.insert(v.to_string(), id);
-            }
-        }
         let chain = self.shape_chain(e);
         let (frame, rot) = self.place(e);
         let mut s = Shape::new(id, frame, ShapeKind::Group { child: Rect::default(), shapes: Vec::new() });
@@ -947,9 +952,6 @@ impl<'a> Reader<'a> {
         match name {
             "draw:g" => {
                 let kids = self.tree(e, depth + 1, ids);
-                if kids.is_empty() {
-                    return None;
-                }
                 let mut bb: Option<(i64, i64, i64, i64)> = None;
                 for k in &kids {
                     if let Some(f) = k.frame {
@@ -967,13 +969,12 @@ impl<'a> Reader<'a> {
             }
             "draw:frame" => {
                 let first = e.els().find(|k| !matches!(k.name.as_str(), "svg:title" | "svg:desc" | "draw:contour-polygon" | "draw:contour-path" | "office:event-listeners" | "draw:glue-point" | "draw:image-map"));
-                match first.map(|k| k.name.as_str()) {
-                    Some("draw:text-box") => {
-                        let tb = first.unwrap();
+                match first {
+                    Some(tb) if tb.name == "draw:text-box" => {
                         let text = self.body(tb, &chain, ph.is_some(), text_style);
                         s.kind = ShapeKind::Geom { geom: Some(Geom::preset("rect")), fill: Some(fill.unwrap_or(Fill::None)), line: Some(line.unwrap_or_else(Stroke::none)), text: Some(text) };
                     }
-                    Some("draw:image") => {
+                    Some(img) if img.name == "draw:image" => {
                         if graphic(&chain, "fo:clip").is_some_and(|c| c.starts_with("rect(") && c.chars().any(|ch| ch.is_ascii_digit() && ch != '0')) {
                             self.rep.note(Kind::Approximate, "picture crops left off");
                         }
@@ -990,7 +991,7 @@ impl<'a> Reader<'a> {
                         }
                         s.kind = ShapeKind::Picture { media, crop: [0; 4], line: line.filter(|l| l.color.is_some()) };
                     }
-                    Some("draw:object") | Some("draw:object-ole") => {
+                    Some(obj) if matches!(obj.name.as_str(), "draw:object" | "draw:object-ole") => {
                         let media = e.children("draw:image").filter_map(|i| i.attr("xlink:href")).find_map(|h| self.media(h));
                         match media {
                             Some(m) => {
@@ -1006,22 +1007,34 @@ impl<'a> Reader<'a> {
                             }
                         }
                     }
-                    Some("table:table") => {
-                        let t = first.unwrap();
+                    Some(t) if t.name == "table:table" => {
+                        for k in ["draw:id", "xml:id"] {
+                            if let Some(v) = e.attr(k) {
+                                ids.insert(v.to_string(), s.id);
+                            }
+                        }
                         return Some(self.table(s, t));
                     }
-                    Some("draw:plugin") => {
-                        let p = first.unwrap();
-                        let m = p.attr("xlink:href").and_then(|h| self.media(h));
-                        match m.filter(|m| self.deck.media(*m).is_some_and(|x| x.mime.starts_with("video/"))) {
-                            Some(m) => {
+                    Some(p) if p.name == "draw:plugin" => {
+                        let m = p.attr("xlink:href").and_then(|h| self.media_kind(h, false));
+                        let is_av = m.is_some_and(|m| {
+                            self.deck.media(m).is_some_and(|x| x.mime.starts_with("video/") || x.mime.starts_with("audio/"))
+                                || p.attr("draw:mime-type") == Some("application/vnd.sun.star.media")
+                        });
+                        if is_av {
+                            if let Some(m) = m {
                                 let poster = e.children("draw:image").filter_map(|i| i.attr("xlink:href")).find_map(|h| self.media(h));
                                 s.kind = ShapeKind::Video { media: m, poster };
-                            }
-                            None => {
+                            } else {
                                 self.rep.note(Kind::Dropped, "sounds and plug-ins");
                                 return None;
                             }
+                        } else if let Some(poster) = e.children("draw:image").filter_map(|i| i.attr("xlink:href")).find_map(|h| self.media(h)) {
+                            self.rep.note(Kind::Approximate, "sounds and plug-ins shown as their poster");
+                            s.kind = ShapeKind::Picture { media: poster, crop: [0; 4], line: None };
+                        } else {
+                            self.rep.note(Kind::Dropped, "sounds and plug-ins");
+                            return None;
                         }
                     }
                     _ => {
@@ -1104,6 +1117,11 @@ impl<'a> Reader<'a> {
                 s.kind = ShapeKind::Geom { geom: Some(geom), fill: Some(fill), line: Some(line.unwrap_or_else(Stroke::none)), text };
             }
         }
+        for k in ["draw:id", "xml:id"] {
+            if let Some(v) = e.attr(k) {
+                ids.insert(v.to_string(), s.id);
+            }
+        }
         self.loaded.shapes += 1;
         Some(s)
     }
@@ -1118,29 +1136,41 @@ impl<'a> Reader<'a> {
         let frame = g.frame.unwrap_or_default();
         let mut cols: Vec<i64> = Vec::new();
         let mut rows: Vec<&'a El> = Vec::new();
-        fn walk<'a>(r: &Reader<'a>, e: &'a El, cols: &mut Vec<i64>, rows: &mut Vec<&'a El>, d: usize) {
+        fn walk<'a>(r: &Reader<'a>, e: &'a El, cols: &mut Vec<i64>, rows: &mut Vec<&'a El>, d: usize, trimmed: &mut bool) {
             for k in e.els() {
                 match k.name.as_str() {
                     "table:table-column" => {
-                        let n = k.attr("table:number-columns-repeated").and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).clamp(1, 64);
+                        let raw_n = k.attr("table:number-columns-repeated").and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
+                        if raw_n > 64 {
+                            *trimmed = true;
+                        }
+                        let n = raw_n.clamp(1, 64);
                         let w = get(&r.st.chain("table-column", k.attr("table:style-name")), "style:table-column-properties", "style:column-width").and_then(emu).unwrap_or(0).max(0);
                         for _ in 0..n {
                             if cols.len() < 256 {
                                 cols.push(w);
+                            } else {
+                                *trimmed = true;
                             }
                         }
                     }
                     "table:table-row" => {
                         if rows.len() < 1000 {
                             rows.push(k);
+                        } else {
+                            *trimmed = true;
                         }
                     }
-                    "table:table-columns" | "table:table-header-columns" | "table:table-column-group" | "table:table-rows" | "table:table-header-rows" | "table:table-row-group" if d < 4 => walk(r, k, cols, rows, d + 1),
+                    "table:table-columns" | "table:table-header-columns" | "table:table-column-group" | "table:table-rows" | "table:table-header-rows" | "table:table-row-group" if d < 4 => walk(r, k, cols, rows, d + 1, trimmed),
                     _ => {}
                 }
             }
         }
-        walk(self, t, &mut cols, &mut rows, 0);
+        let mut trimmed = false;
+        walk(self, t, &mut cols, &mut rows, 0, &mut trimmed);
+        if trimmed {
+            self.rep.note(Kind::Approximate, "large tables trimmed to the limit");
+        }
         let ncols = cols.len().max(rows.iter().map(|r| r.els().filter(|c| c.name.starts_with("table:")).count()).max().unwrap_or(1)).max(1);
         cols.resize(ncols, 0);
         if cols.contains(&0) {
@@ -1229,17 +1259,19 @@ impl<'a> Reader<'a> {
 
     fn transition(&mut self, chain: &[&'a El]) -> Option<Transition> {
         let g = |k: &str| get(chain, "style:drawing-page-properties", k);
-        let auto = g("presentation:transition-type") == Some("automatic");
+        let tt = g("presentation:transition-type");
+        let auto = tt == Some("automatic");
         let after_ms = if auto { g("presentation:duration").and_then(millis) } else { None };
         let ty = g("smil:type");
-        if ty.is_none() && after_ms.is_none() {
+        let speed = g("presentation:transition-speed");
+        if ty.is_none() && after_ms.is_none() && speed.is_none() {
             if g("presentation:transition-style").is_some_and(|s| s != "none") {
                 self.rep.note(Kind::Approximate, "transitions not in the set drawn as fades");
                 return Some(Transition { kind: TransitionKind::Fade, ms: 500, on_click: true, after_ms: None });
             }
             return None;
         }
-        let ms = match g("presentation:transition-speed") {
+        let ms = match speed {
             Some("slow") => 1000,
             Some("medium") => 750,
             _ => 500,
@@ -1277,14 +1309,15 @@ impl<'a> Reader<'a> {
                 TransitionKind::Fade
             }
         };
-        Some(Transition { kind, ms, on_click: !auto, after_ms })
+        let on_click = !auto && tt != Some("semi-automatic");
+        Some(Transition { kind, ms, on_click, after_ms })
     }
 
     fn builds(&mut self, page: &El, ids: &HashMap<String, ShapeId>) -> Vec<Build> {
         let mut out = Vec::new();
         let Some(root) = page.children("anim:par").find(|p| p.attr("presentation:node-type") == Some("timing-root")) else { return out };
         fn walk<'e>(e: &'e El, d: usize, out: &mut Vec<&'e El>, interactive: &mut bool) {
-            if d > 16 || out.len() > 10_000 {
+            if d > 16 || out.len() >= 4096 {
                 return;
             }
             for k in e.els() {
@@ -1294,6 +1327,9 @@ impl<'a> Reader<'a> {
                 }
                 if k.attr("presentation:preset-class").is_some() {
                     out.push(k);
+                    if out.len() >= 4096 {
+                        return;
+                    }
                 } else {
                     walk(k, d + 1, out, interactive);
                 }
@@ -1362,7 +1398,10 @@ impl<'a> Reader<'a> {
                     continue;
                 }
             };
-            let Some(shape) = target(n, 0).and_then(|t| ids.get(t)).copied() else { continue };
+            let Some(shape) = target(n, 0).and_then(|t| ids.get(t)).copied() else {
+                self.rep.note(Kind::Dropped, "builds on dropped shapes");
+                continue;
+            };
             let trigger = match n.attr("presentation:node-type") {
                 Some("on-click") => Trigger::OnClick,
                 Some("after-previous") => Trigger::AfterPrevious,
@@ -1448,7 +1487,10 @@ pub fn read(data: &[u8]) -> Result<(Deck, Loaded), OdpError> {
 
     // Masters, one layout each.
     let mut layout_of: HashMap<String, LayoutId> = HashMap::new();
-    let masters: Vec<&El> = styles.as_ref().and_then(|s| s.child("office:master-styles")).map(|m| m.children("style:master-page").collect()).unwrap_or_default();
+    let masters: Vec<&El> = styles.as_ref().and_then(|s| s.child("office:master-styles")).map(|m| m.children("style:master-page").take(MAX_MASTERS + 1).collect()).unwrap_or_default();
+    if masters.len() > MAX_MASTERS {
+        r.rep.note(Kind::Dropped, "masters past the limit");
+    }
     let mut sized = false;
     for mp in masters.into_iter().take(MAX_MASTERS) {
         let Some(sname) = mp.attr("style:name") else { continue };
@@ -1516,12 +1558,13 @@ pub fn read(data: &[u8]) -> Result<(Deck, Loaded), OdpError> {
         slide.transition = r.transition(&dp);
         slide.builds = r.builds(page, &ids);
         if let Some(n) = page.child("presentation:notes") {
-            let frame = n.children("draw:frame").find(|f| f.attr("presentation:class") == Some("notes"));
-            if let Some(tb) = frame.and_then(|f| f.child("draw:text-box")) {
-                let chain = r.shape_chain(frame.unwrap());
-                let t = r.body(tb, &chain, false, None);
-                if !t.text().trim().is_empty() {
-                    slide.notes = Some(t);
+            if let Some(frame) = n.children("draw:frame").find(|f| f.attr("presentation:class") == Some("notes")) {
+                if let Some(tb) = frame.child("draw:text-box") {
+                    let chain = r.shape_chain(frame);
+                    let t = r.body(tb, &chain, false, None);
+                    if !t.text().trim().is_empty() {
+                        slide.notes = Some(t);
+                    }
                 }
             }
         }

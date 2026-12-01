@@ -285,7 +285,7 @@ impl FrameEdit {
     pub fn motion(&mut self, deck: &mut Deck, fonts: &dyn Fonts, m: Motion, extend: bool) {
         let Some(d) = text_of(deck, self.slide, self.shape) else { return };
         let c = self.caret;
-        let t = d.para(c.block).map_or(String::new(), |p| p.text.clone());
+        let t = d.para(c.block).map_or("", |p| p.text.as_str());
         let mut keep_goal = false;
         let to = match m {
             Motion::Left if !extend && self.has_selection() => self.selection().0,

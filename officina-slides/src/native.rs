@@ -62,9 +62,17 @@ impl Backing {
     fn chunk(&self, i: usize) -> Result<&[u8], Damaged> {
         let e = self.entries.get(i).ok_or_else(|| Damaged(format!("no chunk {i}")))?;
         let data = (*self.data).as_ref();
-        let o = e.offset as usize;
-        let crc = u32::from_le_bytes(data[o + 8..o + 12].try_into().unwrap());
-        let p = &data[o + CHUNK_HEADER..o + CHUNK_HEADER + e.len as usize];
+        let o = usize::try_from(e.offset).map_err(|_| Damaged(format!("chunk {i} offset")))?;
+        let crc_start = o.checked_add(8).ok_or_else(|| Damaged(format!("chunk {i} offset overflow")))?;
+        let start = o.checked_add(CHUNK_HEADER).ok_or_else(|| Damaged(format!("chunk {i} offset overflow")))?;
+        let crc_bytes: [u8; 4] = data
+            .get(crc_start..start)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| Damaged(format!("chunk {i} header past the end")))?;
+        let crc = u32::from_le_bytes(crc_bytes);
+        let len = usize::try_from(e.len).map_err(|_| Damaged(format!("chunk {i} length")))?;
+        let end = start.checked_add(len).ok_or_else(|| Damaged(format!("chunk {i} length overflow")))?;
+        let p = data.get(start..end).ok_or_else(|| Damaged(format!("chunk {i} past the end")))?;
         if crc32(p) != crc {
             return Err(Damaged(format!("chunk {i} fails its checksum")));
         }
@@ -1223,4 +1231,25 @@ pub fn missing_media(deck: &mut Deck) -> Result<Vec<MediaId>, Damaged> {
         media_of_shapes(&l.shapes, &mut used);
     }
     Ok(used.into_iter().filter(|id| !deck.media.contains_key(id)).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backing_chunk_rejects_out_of_bounds_and_overflow() {
+        let backing = Backing {
+            data: Arc::new(vec![0u8; 16]),
+            entries: Arc::new(vec![
+                Entry { kind: SLIDE, offset: 8, len: 4 },
+                Entry { kind: SLIDE, offset: 0, len: 10 },
+                Entry { kind: SLIDE, offset: u64::MAX - 4, len: 4 },
+            ]),
+        };
+        assert!(backing.chunk(0).is_err());
+        assert!(backing.chunk(1).is_err());
+        assert!(backing.chunk(2).is_err());
+        assert!(backing.chunk(3).is_err());
+    }
 }

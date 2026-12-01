@@ -134,3 +134,205 @@ fn hostile_odp_xml() {
     let s = d.slide(0).unwrap();
     assert!(s.shapes.iter().any(|x| x.text().is_some_and(|t| t.text().contains("deep"))));
 }
+
+#[test]
+fn all_caps_and_small_caps_round_trip() {
+    use officina_text::model::{Caps, CharAttrs};
+    let mut deck = Deck::new();
+    let layout = deck.layout_of_kind("titleOnly").unwrap().id;
+    let mut s = officina_slides::ops::new_slide(&mut deck, layout);
+    let id = deck.new_id();
+    let mut tb = TextBody::plain("Upper Small Normal");
+    let all_a = tb.doc.attrs.intern(CharAttrs { caps: Some(Caps::All), ..Default::default() });
+    let small_a = tb.doc.attrs.intern(CharAttrs { caps: Some(Caps::Small), ..Default::default() });
+    let norm_a = tb.doc.attrs.intern(CharAttrs { caps: Some(Caps::Normal), ..Default::default() });
+    tb.doc.blocks.update(0, |b| {
+        b.as_para_mut().unwrap().runs = vec![(0, all_a), (6, small_a), (12, norm_a)];
+    });
+    s.shapes.push(Shape::new(id, Rect::new(500_000, 1_500_000, 4_000_000, 1_000_000), ShapeKind::Geom { geom: Some(Geom::preset("rect")), fill: Some(Fill::None), line: Some(Stroke::none()), text: Some(tb) }));
+    deck.push_slide(s);
+
+    for to_odp in [false, true] {
+        let bytes = if to_odp { odp::write(&mut deck, Vec::new()).unwrap() } else { pptx::write(&mut deck, Vec::new()).unwrap() };
+        let (mut back, loaded) = if to_odp { odp::read(&bytes).unwrap() } else { pptx::read(&bytes).unwrap() };
+        assert!(!loaded.report.lines().iter().any(|l| l.contains("all caps")), "{:?}", loaded.report.lines());
+        let s = back.slide(0).unwrap();
+        let sh = s.shapes.iter().find(|x| x.text().is_some_and(|t| t.text().contains("Upper"))).unwrap();
+        let t = sh.text().unwrap();
+        let p = t.doc.para(0).unwrap();
+        let caps: Vec<Option<Caps>> = p.runs.iter().map(|&(_, aid)| t.doc.attrs.get(aid).caps).collect();
+        assert!(caps.contains(&Some(Caps::All)) && caps.contains(&Some(Caps::Small)), "{caps:?}");
+    }
+}
+
+#[test]
+fn audio_and_video_media_round_trip_across_pptx_and_odp() {
+    let mut deck = Deck::new();
+    let layout = deck.layout_of_kind("titleOnly").unwrap().id;
+    let mut s = officina_slides::ops::new_slide(&mut deck, layout);
+    let poster = deck.add_media("image/png", &sample::png(8, 8));
+    let avi = deck.add_media("video/x-msvideo", b"RIFF0000AVI ");
+    let m4a = deck.add_media("audio/mp4", b"\x00\x00\x00\x18ftypM4A ");
+    let id1 = deck.new_id();
+    let id2 = deck.new_id();
+    s.shapes.push(Shape::new(id1, Rect::new(100_000, 100_000, 1_000_000, 1_000_000), ShapeKind::Video { media: avi, poster: Some(poster) }));
+    s.shapes.push(Shape::new(id2, Rect::new(1_200_000, 100_000, 1_000_000, 1_000_000), ShapeKind::Video { media: m4a, poster: None }));
+    deck.push_slide(s);
+
+    let p_bytes = pptx::write(&mut deck, Vec::new()).unwrap();
+    let (mut p_back, p_loaded) = pptx::read(&p_bytes).unwrap();
+    assert!(!p_loaded.report.lines().iter().any(|l| l.contains("TIFF")), "{:?}", p_loaded.report.lines());
+    let o_bytes = odp::write(&mut p_back, Vec::new()).unwrap();
+    let (mut o_back, o_loaded) = odp::read(&o_bytes).unwrap();
+    assert!(!o_loaded.report.lines().iter().any(|l| l.contains("TIFF") || l.contains("sounds")), "{:?}", o_loaded.report.lines());
+    let s = o_back.slide(0).unwrap();
+    let vids: Vec<_> = s.shapes.iter().filter(|sh| matches!(sh.kind, ShapeKind::Video { .. })).collect();
+    assert_eq!(vids.len(), 2);
+}
+
+#[test]
+fn cut_transition_empty_group_and_ole_build_target() {
+    // 1. Cut transition with on_click=false and empty Group survive .odp.
+    let mut deck = Deck::new();
+    let layout = deck.layout_of_kind("blank").unwrap().id;
+    let mut s = officina_slides::ops::new_slide(&mut deck, layout);
+    let gid = deck.new_id();
+    s.shapes.push(Shape::new(gid, Rect::new(0, 0, 100_000, 100_000), ShapeKind::Group { child: Rect::new(0, 0, 100_000, 100_000), shapes: Vec::new() }));
+    s.transition = Some(Transition { kind: TransitionKind::Cut, ms: 1000, on_click: false, after_ms: None });
+    deck.push_slide(s);
+    let o_bytes = odp::write(&mut deck, Vec::new()).unwrap();
+    let (mut o_back, _) = odp::read(&o_bytes).unwrap();
+    let s = o_back.slide(0).unwrap();
+    assert_eq!(s.shapes.len(), 1);
+    assert!(matches!(s.shapes[0].kind, ShapeKind::Group { .. }));
+    assert_eq!(s.transition, Some(Transition { kind: TransitionKind::Cut, ms: 1000, on_click: false, after_ms: None }));
+
+    // 2. OLE fallback picture keeps the outer graphicFrame's build target,
+    //    while a build on a dropped chart emits an explicit note instead of a ghost build.
+    let mut d2 = Deck::new();
+    let l2 = d2.layout_of_kind("blank").unwrap().id;
+    let mut s2 = officina_slides::ops::new_slide(&mut d2, l2);
+    let pid = d2.new_id();
+    s2.shapes.push(Shape::new(pid, Rect::new(0, 0, 1_000_000, 1_000_000), ShapeKind::Picture { media: d2.add_media("image/png", &sample::png(4, 4)), crop: [0; 4], line: None }));
+    d2.push_slide(s2);
+    let base = pptx::write(&mut d2, Vec::new()).unwrap();
+    let a = officina_convert::zip::Archive::open(&base).unwrap();
+    let slide_xml = String::from_utf8(a.read_name("ppt/slides/slide1.xml").unwrap().unwrap()).unwrap();
+    let pic_start = slide_xml.find("<p:pic>").unwrap();
+    let pic_end = slide_xml.find("</p:pic>").unwrap() + "</p:pic>".len();
+    let pic_xml = &slide_xml[pic_start..pic_end];
+    let ole_frame = format!(
+        r#"<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="777" name="Obj"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="0" y="0"/><a:ext cx="1000000" cy="1000000"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/presentationml/2006/main"><p:oleObj name="Eq">{pic_xml}</p:oleObj></a:graphicData></a:graphic></p:graphicFrame><p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="888" name="Chart"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="0" y="0"/><a:ext cx="1000000" cy="1000000"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"/></a:graphic></p:graphicFrame>"#
+    );
+    let timing = r#"<p:timing><p:tnLst><p:par><p:cTn id="1" nodeType="tmRoot"><p:childTnLst><p:seq><p:cTn id="2" nodeType="mainSeq"><p:childTnLst><p:par><p:cTn id="3" presetID="1" presetClass="entr" nodeType="clickEffect"><p:childTnLst><p:set><p:cBhvr><p:cTn id="4" dur="500"/><p:tgtEl><p:spTgt spid="777"/></p:tgtEl></p:cBhvr></p:set></p:childTnLst></p:cTn></p:par><p:par><p:cTn id="5" presetID="1" presetClass="entr" nodeType="clickEffect"><p:childTnLst><p:set><p:cBhvr><p:cTn id="6" dur="500"/><p:tgtEl><p:spTgt spid="888"/></p:tgtEl></p:cBhvr></p:set></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:seq></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>"#;
+    let patched = format!("{}{ole_frame}{}", &slide_xml[..pic_start], &slide_xml[pic_end..]).replacen("</p:sld>", &format!("{timing}</p:sld>"), 1);
+    let mut zw = officina_convert::zip::ZipWriter::new(Vec::new());
+    for e in &a.entries {
+        let bytes = if e.name == "ppt/slides/slide1.xml" { patched.as_bytes().to_vec() } else { a.read(e).unwrap() };
+        zw.add(&e.name, &bytes).unwrap();
+    }
+    let pkg = zw.finish().unwrap();
+    let (mut back, loaded) = pptx::read(&pkg).unwrap();
+    assert!(loaded.report.lines().iter().any(|l| l.contains("builds on dropped shapes")), "{:?}", loaded.report.lines());
+    let sb = back.slide(0).unwrap();
+    assert_eq!(sb.builds.len(), 1);
+    assert_eq!(sb.builds[0].shape, sb.shapes[0].id);
+}
+
+#[test]
+fn oversized_xml_and_table_limits_are_bounded() {
+    // Huge ODP table grid/rows clamped with explicit note, never unbounded.
+    let mut deck = Deck::new();
+    let l = deck.layout_of_kind("blank").unwrap().id;
+    let mut s = officina_slides::ops::new_slide(&mut deck, l);
+    let id = deck.new_id();
+    s.shapes.push(Shape::rect(id, Rect::new(0, 0, 1_000_000, 1_000_000), Fill::Solid(Color::rgb(0x112233))));
+    deck.push_slide(s);
+    let odp_bytes = odp::write(&mut deck, Vec::new()).unwrap();
+    let a = officina_convert::zip::Archive::open(&odp_bytes).unwrap();
+    let content = String::from_utf8(a.read_name("content.xml").unwrap().unwrap()).unwrap();
+    let tbl = r#"<draw:frame svg:x="1cm" svg:y="1cm" svg:width="10cm" svg:height="5cm"><table:table><table:table-column table:number-columns-repeated="999999"/><table:table-row><table:table-cell><text:p>ok</text:p></table:table-cell></table:table-row></table:table></draw:frame>"#;
+    let patched = content.replacen("</draw:page>", &format!("{tbl}</draw:page>"), 1);
+    let mut zw = officina_convert::zip::ZipWriter::new(Vec::new());
+    for e in &a.entries {
+        let data = if e.name == "content.xml" { patched.as_bytes().to_vec() } else { a.read(e).unwrap() };
+        zw.add(&e.name, &data).unwrap();
+    }
+    let (_, loaded) = odp::read(&zw.finish().unwrap()).unwrap();
+    assert!(loaded.report.lines().iter().any(|l| l.contains("large tables trimmed to the limit")), "{:?}", loaded.report.lines());
+
+    // PPTX bounds: table cols>256/rows>1000 trimmed with note, gradient stops capped at 64, builds capped at 4096.
+    let pptx_bytes = pptx::write(&mut deck, Vec::new()).unwrap();
+    let pa = officina_convert::zip::Archive::open(&pptx_bytes).unwrap();
+    let sxml = String::from_utf8(pa.read_name("ppt/slides/slide1.xml").unwrap().unwrap()).unwrap();
+    let mut cols = String::new();
+    for _ in 0..270 {
+        cols.push_str(r#"<a:gridCol w="10000"/>"#);
+    }
+    let mut rows = String::new();
+    for _ in 0..1010 {
+        rows.push_str(r#"<a:tr h="10000"><a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>x</a:t></a:r></a:p></a:txBody></a:tc></a:tr>"#);
+    }
+    let pptx_tbl = format!(
+        r#"<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="50" name="BigTbl"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="0" y="0"/><a:ext cx="1000000" cy="1000000"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblGrid>{cols}</a:tblGrid>{rows}</a:tbl></a:graphicData></a:graphic></p:graphicFrame>"#
+    );
+    let mut stops = String::new();
+    for i in 0..80 {
+        stops.push_str(&format!(r#"<a:gs pos="{}"><a:srgbClr val="112233"/></a:gs>"#, i * 1000));
+    }
+    let grad_sp = format!(
+        r#"<p:sp><p:nvSpPr><p:cNvPr id="51" name="Grad"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="500000" cy="500000"/></a:xfrm><a:prstGeom prst="rect"/><a:gradFill><a:gsLst>{stops}</a:gsLst></a:gradFill></p:spPr></p:sp>"#
+    );
+    let mut builds = String::new();
+    for k in 0..4120 {
+        let tid = 10 + k * 2;
+        builds.push_str(&format!(
+            r#"<p:par><p:cTn id="{tid}" presetID="1" presetClass="entr" nodeType="clickEffect"><p:childTnLst><p:set><p:cBhvr><p:cTn id="{}" dur="500"/><p:tgtEl><p:spTgt spid="51"/></p:tgtEl></p:cBhvr></p:set></p:childTnLst></p:cTn></p:par>"#,
+            tid + 1
+        ));
+    }
+    let timing = format!(
+        r#"<p:timing><p:tnLst><p:par><p:cTn id="1" nodeType="tmRoot"><p:childTnLst><p:seq><p:cTn id="2" nodeType="mainSeq"><p:childTnLst>{builds}</p:childTnLst></p:cTn></p:seq></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>"#
+    );
+    let patched_s = sxml
+        .replacen("</p:spTree>", &format!("{pptx_tbl}{grad_sp}</p:spTree>"), 1)
+        .replacen("</p:sld>", &format!("{timing}</p:sld>"), 1);
+    let mut zw2 = officina_convert::zip::ZipWriter::new(Vec::new());
+    for e in &pa.entries {
+        let data = if e.name == "ppt/slides/slide1.xml" { patched_s.as_bytes().to_vec() } else { pa.read(e).unwrap() };
+        zw2.add(&e.name, &data).unwrap();
+    }
+    let (mut p_back, p_loaded) = pptx::read(&zw2.finish().unwrap()).unwrap();
+    assert!(p_loaded.report.lines().iter().any(|l| l.contains("large tables trimmed to the limit")), "{:?}", p_loaded.report.lines());
+    let sl = p_back.slide(0).unwrap();
+    assert_eq!(sl.builds.len(), 4096);
+    let grad = sl.shapes.iter().find(|sh| sh.name.as_ref() == "Grad").unwrap();
+    match &grad.kind {
+        ShapeKind::Geom { fill: Some(Fill::Gradient { stops, .. }), .. } => assert_eq!(stops.len(), 64),
+        other => panic!("expected gradient shape, got {other:?}"),
+    }
+
+    // PPTX MAX_XML_BYTES (> 128 MiB uncompressed XML part under ZIP ratio guard) is refused cleanly.
+    let mut big_xml = Vec::with_capacity((128 << 20) + 1024);
+    big_xml.extend_from_slice(b"<!--");
+    let mut state: u32 = 0x1234_5678;
+    for _ in 0..300_000 {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        big_xml.push(b'a' + (state % 26) as u8);
+    }
+    big_xml.resize((128 << 20) + 512, b' ');
+    big_xml.extend_from_slice(b"--><p:sld/>");
+    let mut zw3 = officina_convert::zip::ZipWriter::new(Vec::new());
+    for e in &pa.entries {
+        if e.name == "ppt/slides/slide1.xml" {
+            zw3.add(&e.name, &big_xml).unwrap();
+        } else {
+            zw3.add(&e.name, &pa.read(e).unwrap()).unwrap();
+        }
+    }
+    let err = pptx::read(&zw3.finish().unwrap()).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("XML limit"), "unexpected error: {msg}");
+}

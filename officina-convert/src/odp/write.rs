@@ -429,7 +429,7 @@ impl W<'_> {
                 rest = r;
                 continue;
             }
-            let c = rest.chars().next().unwrap();
+            let Some(c) = rest.chars().next() else { break };
             rest = &rest[c.len_utf8()..];
             match c {
                 ' ' => spaces += 1,
@@ -607,9 +607,6 @@ impl W<'_> {
         let common = format!(r#"{name}{id}{hidden} draw:layer="{layer}""#);
         match &sh.kind {
             ShapeKind::Group { child, shapes } => {
-                if shapes.is_empty() {
-                    return;
-                }
                 let _ = write!(out, "<draw:g{name}{id}{hidden}>{desc}");
                 stack.push(GroupXf { frame: r.frame, child: *child, rot: sh.rot });
                 for k in shapes {
@@ -728,11 +725,14 @@ impl W<'_> {
         let mut s = String::new();
         if !ty.is_empty() {
             let _ = write!(s, r#" smil:type="{ty}" smil:subtype="{sub}"{} presentation:transition-speed="{speed}""#, if rev { r#" smil:direction="reverse""# } else { "" });
+        } else {
+            let _ = write!(s, r#" presentation:transition-speed="{speed}""#);
         }
         match t.after_ms {
             Some(ms) if !t.on_click || ms > 0 => {
                 let _ = write!(s, r#" presentation:transition-type="automatic" presentation:duration="PT{:.3}S""#, ms as f64 / 1000.0);
             }
+            _ if !t.on_click => s.push_str(r#" presentation:transition-type="semi-automatic""#),
             _ => s.push_str(r#" presentation:transition-type="manual""#),
         }
         s
@@ -753,8 +753,16 @@ fn timing(builds: &[Build]) -> String {
         match b.trigger {
             Trigger::OnClick => clicks.push(vec![vec![b]]),
             _ if clicks.is_empty() => clicks.push(vec![vec![b]]),
-            Trigger::WithPrevious => clicks.last_mut().unwrap().last_mut().unwrap().push(b),
-            Trigger::AfterPrevious => clicks.last_mut().unwrap().push(vec![b]),
+            Trigger::WithPrevious => {
+                if let Some(tg) = clicks.last_mut().and_then(|c| c.last_mut()) {
+                    tg.push(b);
+                }
+            }
+            Trigger::AfterPrevious => {
+                if let Some(c) = clicks.last_mut() {
+                    c.push(vec![b]);
+                }
+            }
         }
     }
     let mut s = String::from(r#"<anim:par presentation:node-type="timing-root"><anim:seq presentation:node-type="main-sequence">"#);

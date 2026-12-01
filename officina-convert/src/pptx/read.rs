@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use officina_slides::model::*;
 use officina_slides::ops::{EMU_MAX_SIDE, EMU_MIN_SIDE};
-use officina_text::model::{Align, AttrId, CharAttrs, LineSpacing, ListKind, ListRef, ParaProps, TextDoc, VertAlign};
+use officina_text::model::{Align, AttrId, Caps, CharAttrs, LineSpacing, ListKind, ListRef, ParaProps, TextDoc, VertAlign};
 
 use crate::report::{Kind, Report};
 use crate::xml::{self, El};
@@ -53,14 +53,20 @@ pub struct Loaded {
 
 /// Most bytes one picture or video may have.
 pub const MAX_MEDIA_BYTES: usize = 512 << 20;
+/// Most bytes one XML part may have.
+pub(crate) const MAX_XML_BYTES: u64 = 128 << 20;
+const MAX_STOPS: usize = 64;
+const MAX_BUILDS: usize = 4096;
 
 type Rels = HashMap<String, (String, String, bool)>;
 
 fn part(a: &Archive, name: &str) -> Result<Option<El>, PptxError> {
-    match a.read_name(name)? {
-        Some(b) => xml::parse(&b).map(Some).map_err(|e| PptxError::Xml(format!("{name}: {e}"))),
-        None => Ok(None),
+    let Some(e) = a.find(name) else { return Ok(None) };
+    if e.size > MAX_XML_BYTES {
+        return Err(PptxError::Bad(format!("{name} exceeds {} MiB XML limit", MAX_XML_BYTES >> 20)));
     }
+    let b = a.read(e)?;
+    xml::parse(&b).map(Some).map_err(|e| PptxError::Xml(format!("{name}: {e}")))
 }
 
 /// A part's relationships: id → (type's last segment, target, external).
@@ -179,8 +185,18 @@ pub(crate) fn mime_of(name: &str, b: &[u8]) -> (&'static str, bool) {
         "mp4" | "m4v" => ("video/mp4", true),
         "mov" => ("video/quicktime", true),
         "webm" => ("video/webm", true),
+        "avi" => ("video/x-msvideo", true),
+        "wmv" => ("video/x-ms-wmv", true),
+        "mpg" | "mpeg" => ("video/mpeg", true),
+        "mkv" => ("video/x-matroska", true),
+        "ogv" => ("video/ogg", true),
         "mp3" => ("audio/mpeg", true),
         "wav" => ("audio/wav", true),
+        "m4a" => ("audio/mp4", true),
+        "ogg" | "oga" => ("audio/ogg", true),
+        "wma" => ("audio/x-ms-wma", true),
+        "flac" => ("audio/flac", true),
+        "aac" => ("audio/aac", true),
         _ => {
             if let Some(k) = officina_pict::sniff(b) {
                 (k.mime(), true)
@@ -198,6 +214,10 @@ pub(crate) fn mime_of(name: &str, b: &[u8]) -> (&'static str, bool) {
 impl<'a> Reader<'a> {
     /// The media a relationship names, read once.
     fn media(&mut self, rels: &Rels, rid: &str) -> Option<MediaId> {
+        self.media_kind(rels, rid, true)
+    }
+
+    fn media_kind(&mut self, rels: &Rels, rid: &str, is_picture: bool) -> Option<MediaId> {
         let (_, target, external) = rels.get(rid)?;
         if *external {
             self.rep.note(Kind::Dropped, "linked (not embedded) pictures and videos");
@@ -220,7 +240,11 @@ impl<'a> Reader<'a> {
         let id = got.map(|b| {
             let (mime, shown) = mime_of(target, &b);
             if !shown {
-                self.rep.note_at(Kind::Approximate, "pictures in formats not drawn (TIFF) kept and shown as boxes", || target.clone());
+                if is_picture {
+                    self.rep.note_at(Kind::Approximate, "pictures in formats not drawn (TIFF) kept and shown as boxes", || target.clone());
+                } else {
+                    self.rep.note_at(Kind::Approximate, "media in formats not played kept as boxes", || target.clone());
+                }
             }
             self.loaded.pictures += 1;
             self.deck.add_media(mime, &b)
@@ -272,6 +296,10 @@ impl<'a> Reader<'a> {
                     let mut stops = Vec::new();
                     if let Some(l) = f.child("a:gsLst") {
                         for g in l.children("a:gs") {
+                            if stops.len() >= MAX_STOPS {
+                                self.rep.note(Kind::Approximate, "gradients trimmed to 64 stops");
+                                break;
+                            }
                             if let Some(c) = self.color(ctx, g) {
                                 stops.push(GradientStop { pos: num(g, "pos").unwrap_or(0).clamp(0, 100_000) as u32, color: c });
                             }
@@ -478,8 +506,7 @@ impl<'a> Reader<'a> {
                 Some("square") => Some(true),
                 _ => None,
             };
-            if b.child("a:normAutofit").is_some() {
-                let n = b.child("a:normAutofit").unwrap();
+            if let Some(n) = b.child("a:normAutofit") {
                 t.autofit = Some(Autofit::Shrink { scale: num(n, "fontScale").unwrap_or(100_000).clamp(1_000, 100_000) as u32, spacing_cut: num(n, "lnSpcReduction").unwrap_or(0).clamp(0, 100_000) as u32 });
             } else if b.child("a:spAutoFit").is_some() {
                 t.autofit = Some(Autofit::Resize);
@@ -627,8 +654,12 @@ impl<'a> Reader<'a> {
                 _ => None,
             };
         }
-        if r.attr("cap").is_some_and(|c| c != "none") {
-            self.rep.note(Kind::Approximate, "all caps and small caps");
+        match r.attr("cap") {
+            Some("all") => a.caps = Some(Caps::All),
+            Some("small") => a.caps = Some(Caps::Small),
+            Some("none") => a.caps = Some(Caps::Normal),
+            Some(other) => self.rep.note_at(Kind::Approximate, "unsupported text capitalization", || other.to_string()),
+            None => {}
         }
         if let Some(l) = r.child("a:latin").and_then(|l| l.attr("typeface")) {
             if !l.is_empty() {
@@ -833,9 +864,6 @@ impl<'a> Reader<'a> {
         let id = self.deck.new_id();
         let nv = e.els().find(|k| local(&k.name).starts_with("nv"));
         let (name, descr, hidden, fid, ph) = self.nv(nv);
-        if let Some(f) = fid {
-            ctx.ids.insert(f, id);
-        }
         let sp_pr = kid(e, "spPr").or_else(|| kid(e, "grpSpPr"));
         let x = sp_pr.and_then(|s| s.child("a:xfrm")).or_else(|| kid(e, "xfrm")).and_then(Self::xfrm);
         let mut shape = Shape::new(id, Rect::default(), ShapeKind::Group { child: Rect::default(), shapes: Vec::new() });
@@ -903,7 +931,7 @@ impl<'a> Reader<'a> {
                     embed.or(link)
                 });
                 match (video, poster) {
-                    (Some(v), p) => match self.media(ctx.rels, &v) {
+                    (Some(v), p) => match self.media_kind(ctx.rels, &v, false) {
                         Some(m) => ShapeKind::Video { media: m, poster: p },
                         None => match p {
                             Some(p) => ShapeKind::Picture { media: p, crop, line },
@@ -929,13 +957,20 @@ impl<'a> Reader<'a> {
                 let data = e.find("a:graphicData");
                 let uri = data.and_then(|d| d.attr("uri")).unwrap_or("");
                 if let Some(tbl) = data.and_then(|d| d.child("a:tbl")) {
-                    return Some(self.table(ctx, shape, tbl));
+                    let s = self.table(ctx, shape, tbl);
+                    if let Some(f) = fid {
+                        ctx.ids.insert(f, s.id);
+                    }
+                    return Some(s);
                 }
                 if let Some(ole) = data.and_then(|d| d.find("p:pic")) {
                     // An embedded object's picture.
                     let mut s = self.shape(ctx, ole, depth + 1)?;
                     if s.frame.is_none() {
                         s.frame = shape.frame;
+                    }
+                    if let Some(f) = fid {
+                        ctx.ids.insert(f, s.id);
                     }
                     self.rep.note(Kind::Approximate, "embedded objects shown as their picture");
                     return Some(s);
@@ -944,6 +979,9 @@ impl<'a> Reader<'a> {
                     self.rep.note(Kind::Dropped, "charts");
                 } else if uri.ends_with("/diagram") {
                     if let Some(g) = data.and_then(|d| d.child("dgm:relIds")).and_then(|r| self.diagram(ctx, shape.clone(), r, depth)) {
+                        if let Some(f) = fid {
+                            ctx.ids.insert(f, g.id);
+                        }
                         return Some(g);
                     }
                     self.rep.note(Kind::Dropped, "SmartArt diagrams");
@@ -958,6 +996,9 @@ impl<'a> Reader<'a> {
             }
             _ => return None,
         };
+        if let Some(f) = fid {
+            ctx.ids.insert(f, shape.id);
+        }
         self.loaded.shapes += 1;
         Some(shape)
     }
@@ -1021,24 +1062,29 @@ impl<'a> Reader<'a> {
     /// A table drawn as a group of cells, each a rectangle with its text.
     fn table(&mut self, ctx: &mut Ctx, mut g: Shape, tbl: &El) -> Shape {
         self.rep.note(Kind::Approximate, "tables kept as groups of cells");
-        let cols: Vec<i64> = tbl.child("a:tblGrid").map(|t| t.children("a:gridCol").map(|c| num(c, "w").unwrap_or(0).max(0)).collect()).unwrap_or_default();
+        let mut cols: Vec<i64> = tbl.child("a:tblGrid").map(|t| t.children("a:gridCol").take(257).map(|c| num(c, "w").unwrap_or(0).clamp(0, EMU_MAX_SIDE)).collect()).unwrap_or_default();
         let frame = g.frame.unwrap_or_default();
         let mut cells = Vec::new();
         let mut y = 0i64;
-        let rows: Vec<&El> = tbl.children("a:tr").collect();
-        let heights: Vec<i64> = rows.iter().map(|r| num(r, "h").unwrap_or(0).max(0)).collect();
+        let mut rows: Vec<&El> = tbl.children("a:tr").take(1001).collect();
+        if cols.len() > 256 || rows.len() > 1000 {
+            self.rep.note(Kind::Approximate, "large tables trimmed to the limit");
+            cols.truncate(256);
+            rows.truncate(1000);
+        }
+        let heights: Vec<i64> = rows.iter().map(|r| num(r, "h").unwrap_or(0).clamp(0, EMU_MAX_SIDE)).collect();
         for (ri, tr) in rows.iter().enumerate() {
             let mut x = 0i64;
-            for (ci, tc) in tr.children("a:tc").enumerate() {
+            for (ci, tc) in tr.children("a:tc").take(cols.len().max(256)).enumerate() {
                 let w0 = cols.get(ci).copied().unwrap_or(0);
                 if on(tc, "hMerge") || on(tc, "vMerge") {
-                    x += w0;
+                    x = x.saturating_add(w0);
                     continue;
                 }
-                let span = num(tc, "gridSpan").unwrap_or(1).clamp(1, 1000) as usize;
+                let span = num(tc, "gridSpan").unwrap_or(1).clamp(1, 256) as usize;
                 let rspan = num(tc, "rowSpan").unwrap_or(1).clamp(1, 1000) as usize;
-                let w: i64 = (ci..ci + span).map(|i| cols.get(i).copied().unwrap_or(0)).sum();
-                let h: i64 = (ri..ri + rspan).map(|i| heights.get(i).copied().unwrap_or(0)).sum();
+                let w: i64 = (ci..ci + span).fold(0i64, |acc, i| acc.saturating_add(cols.get(i).copied().unwrap_or(0)));
+                let h: i64 = (ri..ri + rspan).fold(0i64, |acc, i| acc.saturating_add(heights.get(i).copied().unwrap_or(0)));
                 let id = self.deck.new_id();
                 let pr = tc.child("a:tcPr");
                 let fill = pr.and_then(|p| self.fill(ctx, p)).unwrap_or(Fill::None);
@@ -1333,16 +1379,23 @@ fn transition(rep: &mut Report, t: &El) -> Option<Transition> {
 /// Builds: the entrance and exit effects a slide's timing tree names.
 fn builds(rep: &mut Report, timing: &El, ids: &HashMap<u32, ShapeId>) -> Vec<Build> {
     let mut out = Vec::new();
-    fn walk<'e>(e: &'e El, f: &mut dyn FnMut(&'e El)) {
+    fn walk<'e>(e: &'e El, depth: usize, f: &mut dyn FnMut(&'e El)) {
+        if depth > 64 {
+            return;
+        }
         for k in e.els() {
             if k.name == "p:cTn" && k.attr("presetClass").is_some() {
                 f(k);
             } else {
-                walk(k, f);
+                walk(k, depth + 1, f);
             }
         }
     }
-    walk(timing, &mut |c| {
+    walk(timing, 0, &mut |c| {
+        if out.len() >= MAX_BUILDS {
+            rep.note(Kind::Dropped, "builds past the limit");
+            return;
+        }
         let class = c.attr("presetClass").unwrap_or("");
         let preset = num(c, "presetID").unwrap_or(0);
         let sub = num(c, "presetSubtype").unwrap_or(0);
@@ -1380,21 +1433,27 @@ fn builds(rep: &mut Report, timing: &El, ids: &HashMap<u32, ShapeId>) -> Vec<Bui
             }
         };
         let Some(tgt) = c.find("p:spTgt") else { return };
-        let Some(sid) = num(tgt, "spid").and_then(|v| ids.get(&(v as u32)).copied()) else { return };
+        let Some(sid) = num(tgt, "spid").and_then(|v| u32::try_from(v).ok()).and_then(|k| ids.get(&k).copied()) else {
+            rep.note(Kind::Dropped, "builds on dropped shapes");
+            return;
+        };
         let by_paragraph = tgt.child("p:txEl").is_some();
         // The effect's own length: the longest animation under it.
         let mut ms = 0u32;
-        fn durs(e: &El, ms: &mut u32) {
+        fn durs(e: &El, depth: usize, ms: &mut u32) {
+            if depth > 32 {
+                return;
+            }
             for k in e.els() {
                 if k.name == "p:cTn" {
                     if let Some(d) = k.attr("dur").and_then(|d| d.parse::<u32>().ok()) {
                         *ms = (*ms).max(d.min(60_000));
                     }
                 }
-                durs(k, ms);
+                durs(k, depth + 1, ms);
             }
         }
-        durs(c, &mut ms);
+        durs(c, 0, &mut ms);
         let delay_ms = c.child("p:stCondLst").and_then(|s| s.child("p:cond")).and_then(|d| d.attr("delay")).and_then(|d| d.parse::<u32>().ok()).unwrap_or(0).min(60_000);
         // One build per shape and effect: paragraph-by-paragraph effects
         // repeat per paragraph in the file.
@@ -1425,7 +1484,10 @@ pub fn read(data: &[u8]) -> Result<(Deck, Loaded), PptxError> {
     // Masters and their layouts.
     let mut layout_ids: HashMap<String, (LayoutId, ClrMap)> = HashMap::new();
     let mut first_theme = true;
-    let master_parts: Vec<String> = pres.child("p:sldMasterIdLst").map(|l| l.children("p:sldMasterId").filter_map(|m| m.attr("r:id")).filter_map(|id| prels.get(id).map(|t| t.1.clone())).collect()).unwrap_or_default();
+    let master_parts: Vec<String> = pres.child("p:sldMasterIdLst").map(|l| l.children("p:sldMasterId").filter_map(|m| m.attr("r:id")).filter_map(|id| prels.get(id).map(|t| t.1.clone())).take(MAX_MASTERS + 1).collect()).unwrap_or_default();
+    if master_parts.len() > MAX_MASTERS {
+        r.rep.note(Kind::Dropped, "masters past the limit");
+    }
     for mp in master_parts.iter().take(MAX_MASTERS) {
         let Some(m) = part(&archive, mp)? else { continue };
         let mrels = rels(&archive, mp)?;
@@ -1452,7 +1514,7 @@ pub fn read(data: &[u8]) -> Result<(Deck, Loaded), PptxError> {
         let (title_style, body_style, other_style) = (ls(&mut r, "p:titleStyle"), ls(&mut r, "p:bodyStyle"), ls(&mut r, "p:otherStyle"));
         let name = c_sld.and_then(|c| c.attr("name")).unwrap_or("Master").into();
         r.deck.masters.push(Master { id: mid, name, background, shapes, title_style, body_style, other_style });
-        let lparts: Vec<String> = m.child("p:sldLayoutIdLst").map(|l| l.children("p:sldLayoutId").filter_map(|x| x.attr("r:id")).filter_map(|id| mrels.get(id).map(|t| t.1.clone())).collect()).unwrap_or_default();
+        let lparts: Vec<String> = m.child("p:sldLayoutIdLst").map(|l| l.children("p:sldLayoutId").filter_map(|x| x.attr("r:id")).filter_map(|id| mrels.get(id).map(|t| t.1.clone())).take(MAX_LAYOUTS + 1).collect()).unwrap_or_default();
         for lp in lparts {
             if r.deck.layouts.len() >= MAX_LAYOUTS {
                 r.rep.note(Kind::Dropped, "layouts past the limit");
@@ -1491,7 +1553,7 @@ pub fn read(data: &[u8]) -> Result<(Deck, Loaded), PptxError> {
 
     // Slides.
     r.on_slide = true;
-    let slide_parts: Vec<String> = pres.child("p:sldIdLst").map(|l| l.children("p:sldId").filter_map(|s| s.attr("r:id")).filter_map(|id| prels.get(id).map(|t| t.1.clone())).collect()).unwrap_or_default();
+    let slide_parts: Vec<String> = pres.child("p:sldIdLst").map(|l| l.children("p:sldId").filter_map(|s| s.attr("r:id")).filter_map(|id| prels.get(id).map(|t| t.1.clone())).take(MAX_SLIDES + 1).collect()).unwrap_or_default();
     for sp in slide_parts {
         if r.deck.slide_count() >= MAX_SLIDES {
             r.rep.note(Kind::Dropped, "slides past the limit");

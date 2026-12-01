@@ -10,6 +10,9 @@ use atrium_slides::files::{encode, load_file_with, load_with, Format};
 use officina_convert::launch::ConvertError;
 
 fn converter() -> PathBuf {
+    if let Some(p) = std::env::var_os("OFFICINA_CONVERT").filter(|v| !v.is_empty()) {
+        return PathBuf::from(p);
+    }
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../officina-convert");
     let st = Command::new(env!("CARGO")).args(["build", "-q", "--release", "--bin", "officina-convert"]).current_dir(&dir).status().unwrap();
     assert!(st.success());

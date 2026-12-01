@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 use std::io::{self, Write};
 
 use officina_slides::model::*;
-use officina_text::model::{Align, CharAttrs, LineSpacing, ParaProps, VertAlign};
+use officina_text::model::{Align, Caps, CharAttrs, LineSpacing, ParaProps, VertAlign};
 
 use crate::xml::esc;
 use crate::zip::ZipWriter;
@@ -66,8 +66,18 @@ pub(crate) fn ext_of(mime: &str) -> &'static str {
         "video/mp4" => "mp4",
         "video/quicktime" => "mov",
         "video/webm" => "webm",
+        "video/x-msvideo" => "avi",
+        "video/x-ms-wmv" => "wmv",
+        "video/mpeg" => "mpg",
+        "video/x-matroska" => "mkv",
+        "video/ogg" => "ogv",
         "audio/mpeg" => "mp3",
         "audio/wav" => "wav",
+        "audio/mp4" => "m4a",
+        "audio/ogg" => "ogg",
+        "audio/x-ms-wma" => "wma",
+        "audio/flac" => "flac",
+        "audio/aac" => "aac",
         _ => "bin",
     }
 }
@@ -245,6 +255,12 @@ impl W<'_> {
             Some(VertAlign::Super) => at.push_str(" baseline=\"30000\""),
             Some(VertAlign::Sub) => at.push_str(" baseline=\"-25000\""),
             _ => {}
+        }
+        match a.caps {
+            Some(Caps::All) => at.push_str(" cap=\"all\""),
+            Some(Caps::Small) => at.push_str(" cap=\"small\""),
+            Some(Caps::Normal) => at.push_str(" cap=\"none\""),
+            None => {}
         }
         let mut kids = String::new();
         if let Some(c) = color_override {

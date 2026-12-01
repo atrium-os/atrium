@@ -150,7 +150,19 @@ impl PptFile {
 
     /// The picture record at `at` in the Pictures stream, decrypted.
     pub fn picture(&self, at: usize) -> Option<Vec<u8>> {
-        let mut b = self.pictures.get(at..)?.to_vec();
+        let slice = self.pictures.get(at..)?;
+        if slice.len() < 8 {
+            return None;
+        }
+        let mut hdr = [0u8; 8];
+        hdr.copy_from_slice(&slice[..8]);
+        if let Some(k) = &self.cipher {
+            let mut rc4 = Rc4::new(&k.block_key(0));
+            rc4.apply(&mut hdr);
+        }
+        let len = rec::u32_at(&hdr, 4) as usize;
+        let end = 8usize.saturating_add(len).min(slice.len()).min(8 + crate::pptx::read::MAX_MEDIA_BYTES);
+        let mut b = slice[..end].to_vec();
         if let Some(k) = &self.cipher {
             decrypt_record(&mut b, 0, k, 0);
         }

@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use officina_slides::draw::{self, DrawItem, Paint as DPaint, Xform};
@@ -121,6 +122,16 @@ pub const BUDGET: usize = 256 << 20;
 /// The size key a preview's own decode is cached under.
 const PREVIEW_KEY: u32 = u32::MAX;
 
+// Deliberately process-wide even though `CACHE` is thread-local: an epoch
+// bump from another thread safely over-invalidates downstream node caches.
+static CACHE_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic generation bumped when [`pump`] inserts or evicts cached
+/// decoded pictures, so downstream node caches stay coherent.
+pub fn cache_epoch() -> u64 {
+    CACHE_EPOCH.load(Ordering::Relaxed)
+}
+
 thread_local! {
     static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
 }
@@ -141,15 +152,20 @@ impl Cache {
 
     fn put(&mut self, key: (u64, MediaId, u32, u32), image: Option<Image>) {
         let n = image.as_ref().map_or(0, |i| i.data().rgba.len());
+        let mut evicted = false;
         while self.bytes + n > BUDGET && !self.map.is_empty() {
             let (&k, _) = self.map.iter().min_by_key(|(_, e)| e.2).expect("not empty");
             let e = self.map.remove(&k).expect("present");
             self.bytes -= e.1;
+            evicted = true;
         }
         self.tick += 1;
         self.bytes += n;
         if let Some(old) = self.map.insert(key, (image, n, self.tick)) {
             self.bytes -= old.1;
+        }
+        if evicted {
+            CACHE_EPOCH.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -210,7 +226,7 @@ pub fn picture(deck: &Deck, deck_key: u64, media: MediaId, w: f64, h: f64) -> Op
 /// Brings back the decodes the workers finished: true when any did (the
 /// window paints again to show them).
 pub fn pump(done: Vec<crate::decode::Done>) -> bool {
-    CACHE.with(|c| {
+    let any = CACHE.with(|c| {
         let mut c = c.borrow_mut();
         let mut any = false;
         for d in done {
@@ -222,7 +238,11 @@ pub fn pump(done: Vec<crate::decode::Done>) -> bool {
             }
         }
         any
-    })
+    });
+    if any {
+        CACHE_EPOCH.fetch_add(1, Ordering::Relaxed);
+    }
+    any
 }
 
 thread_local! {
@@ -276,7 +296,7 @@ pub fn decoding() -> usize {
 /// Pergola nodes for `items` placed at `at`; `scale` is the display's
 /// device px per point (pictures decode for it).
 pub fn nodes(deck: &Deck, deck_key: u64, items: &[DrawItem], at: Place, scale: f64, out: &mut Vec<Node>) {
-    let faces = Faces::shared().ok();
+    let mut faces: Option<Option<&Faces>> = None;
     let base = at.xform();
     for it in items {
         match it {
@@ -285,18 +305,27 @@ pub fn nodes(deck: &Deck, deck_key: u64, items: &[DrawItem], at: Place, scale: f
                 // Window px per EMU along the shape (for stroke widths).
                 let k = (m[0] * m[3] - m[1] * m[2]).abs().sqrt();
                 for p in paths {
+                    if p.filled {
+                        if let Some(DPaint::Picture(media)) = fill {
+                            picture_box(deck, deck_key, *media, &m, *w, *h, scale, out);
+                        }
+                    }
+                    let shape_fill = if p.filled {
+                        match fill {
+                            Some(DPaint::Picture(_)) | None => None,
+                            Some(f) => paint(f, &m),
+                        }
+                    } else {
+                        None
+                    };
+                    let has_stroke = stroke.is_some() && p.stroked;
+                    if shape_fill.is_none() && !has_stroke {
+                        continue;
+                    }
                     let data = path_data(p, *w, *h, &m);
                     let mut sh = Shape::new(data);
-                    if p.filled {
-                        match fill {
-                            Some(DPaint::Picture(media)) => picture_box(deck, deck_key, *media, &m, *w, *h, scale, out),
-                            Some(f) => {
-                                if let Some(pt) = paint(f, &m) {
-                                    sh = sh.fill(pt);
-                                }
-                            }
-                            None => {}
-                        }
+                    if let Some(pt) = shape_fill {
+                        sh = sh.fill(pt);
                     }
                     if let (Some(s), true) = (stroke, p.stroked) {
                         // Hairlines stay a device pixel wide.
@@ -344,7 +373,7 @@ pub fn nodes(deck: &Deck, deck_key: u64, items: &[DrawItem], at: Place, scale: f
                 for t in items {
                     match t {
                         Item::Glyphs(r) => {
-                            let Some(face) = faces.and_then(|fs| fs.get(r.face as usize)) else { continue };
+                            let Some(face) = (*faces.get_or_insert_with(|| Faces::shared().ok())).and_then(|fs| fs.get(r.face as usize)) else { continue };
                             let (x, y) = draw::apply(&m, r.x as f64, r.y as f64);
                             let run: Vec<PGlyph> = r.glyphs.iter().map(|g| PGlyph { id: g.id, dx: (g.x as f64 * s) as f32, dy: (g.dy as f64 * s) as f32 }).collect();
                             out.push(Node::Glyphs { origin: Point::new(x as f32, y as f32), face: face.clone(), size: (r.size as f64 * s) as f32, color: rgb(r.color), glyphs: Arc::from(run), turn });
@@ -454,5 +483,46 @@ mod tests {
         let sharp = picture(&deck, key, m, 1280.0, 800.0).unwrap();
         assert_eq!((sharp.data().width, sharp.data().height), (1280, 800));
         assert_eq!(decoding(), 0);
+    }
+
+    #[test]
+    fn pump_advances_cache_epoch_and_picture_fill_skips_unused_shape() {
+        let mut deck = Deck::new();
+        let m = deck.add_media("image/png", &png(640, 400, 255));
+        let (mime, w, h, b) = crate::decode::make_preview(&deck.media_bytes(m).unwrap()).unwrap();
+        assert!(deck.set_preview(m, mime, w, h, &b));
+        let key = 0x7e58;
+        let epoch0 = cache_epoch();
+        let _ = picture(&deck, key, m, 1280.0, 800.0).unwrap();
+        let t0 = std::time::Instant::now();
+        while !pump(crate::decode::take_decoded()) {
+            assert!(t0.elapsed().as_secs() < 20, "the decode never came back");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(cache_epoch() > epoch0, "pump must bump cache_epoch when decoded image arrives");
+
+        let item = DrawItem::Path {
+            xf: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            w: 100.0,
+            h: 80.0,
+            paths: vec![officina_slides::model::Path {
+                w: 100,
+                h: 80,
+                cmds: vec![
+                    officina_slides::model::PathCmd::Move(0, 0),
+                    officina_slides::model::PathCmd::Line(100, 0),
+                    officina_slides::model::PathCmd::Line(100, 80),
+                    officina_slides::model::PathCmd::Close,
+                ],
+                filled: true,
+                stroked: false,
+            }],
+            fill: Some(DPaint::Picture(m)),
+            stroke: None,
+        };
+        let mut out = Vec::new();
+        nodes(&deck, key, &[item], Place { k: 1.0, x: 0.0, y: 0.0 }, 1.0, &mut out);
+        assert_eq!(out.len(), 1);
+        assert!(matches!(out[0], Node::Image { .. }));
     }
 }
