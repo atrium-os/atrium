@@ -1,0 +1,35 @@
+[package]
+name = "officina-diagram"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Officina's headless vector diagramming engine (docs/spec/officina-diagram.md): ShapeSheet cell/formula model, Visio geometry lowering, connectors/glue/routing, masters/stencils, layers, undoable ops, .odiagram/.ostencil native format, DrawItem display list, SVG and optional PNG export. No UI, no XML parser, no image decoder."
+
+[lib]
+name = "officina_diagram"
+path = "src/lib.rs"
+
+[features]
+default = []
+# Raster PNG export using tiny-skia + ttf-parser glyph outlines + miniz_oxide
+# (takes pre-decoded RGBA buffers from the caller; links zero image decoders).
+png = ["dep:tiny-skia", "dep:ttf-parser"]
+
+[dependencies]
+officina-core = { path = "../officina-core" }
+officina-shapes = { path = "../officina-shapes" }
+officina-text = { path = "../officina-text" }
+# Pure Rust deflate (MIT OR Zlib OR Apache-2.0); used for PNG encoding.
+miniz_oxide = "0.8"
+# Optional raster PNG export: tiny-skia (BSD-3), ttf-parser (MIT OR Apache-2.0).
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"], optional = true }
+ttf-parser = { version = "0.25", default-features = false, features = ["std"], optional = true }
+
+# navigator-fonts vendors a one-line fix to pathfinder_simd (see its
+# vendor/README.md); standalone crates depending on officina-text repeat it.
+[patch.crates-io]
+pathfinder_simd = { path = "../navigator-fonts/vendor/pathfinder_simd" }
+
+[profile.release]
+debug = 1

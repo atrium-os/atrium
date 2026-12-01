@@ -1,0 +1,790 @@
+//! Backend-independent display list (`docs/spec/officina-diagram.md` §6.1).
+//!
+//! Lowers a [`Diagram`] page into a flat list of [`DrawItem`]s in **points**
+//! (`72 pt = 1 in`), **top-left `(0, 0)`**, **Y-down** coordinates. The interactive
+//! Pergola/Fresco canvas, PDF export (`officina-pdf`), SVG export (`svg.rs`), and
+//! PNG rasterizer (`png.rs`) all render from this same display list so on-screen
+//! editing and exports match pixel-for-pixel.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use officina_text::layout::{layout_para, Fonts};
+use officina_text::model::{Align, CharAttrs, LineSpacing, ParaProps, TextDoc};
+use officina_text::paint::{paint_para, Item as TextPaintItem};
+
+use crate::arrows::{build_arrow, trim_polyline};
+use crate::geom::{
+    apply, clip_hatch_to_path, det, lower_shape_geoms, mul, shape_to_parent, text_to_parent,
+    unmirror_text_xform, Affine2D, FillRule, PathStep, VecPath, IDENTITY,
+};
+use crate::model::*;
+use crate::shapesheet::{resolve_geoms, resolve_style, ResolvedStyle};
+use crate::units::PT_PER_IN;
+
+/// Options controlling display-list generation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DrawOptions {
+    /// When `true`, omits construction `InfiniteLine` guides and checks `Layer::print`
+    /// instead of `Layer::visible`.
+    pub for_print: bool,
+    /// Composite linked background pages (bottom-left aligned, cycle-guarded).
+    pub include_background: bool,
+    /// Optional page background fill (defaults to opaque white).
+    pub page_fill: Option<Rgba>,
+}
+
+impl Default for DrawOptions {
+    fn default() -> Self {
+        DrawOptions {
+            for_print: false,
+            include_background: true,
+            page_fill: Some(rgb(255, 255, 255)),
+        }
+    }
+}
+
+/// Resolved paint in page-space points (top-left Y-down).
+#[derive(Debug, Clone, PartialEq)]
+pub enum DrawPaint {
+    Solid(Rgba),
+    Linear {
+        stops: Vec<(f32, Rgba)>,
+        from: (f64, f64),
+        to: (f64, f64),
+    },
+    Radial {
+        stops: Vec<(f32, Rgba)>,
+        center: (f64, f64),
+        radius: f64,
+    },
+}
+
+/// Resolved stroke style in points.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrawStroke {
+    pub color: Rgba,
+    pub width_pt: f64,
+    pub cap: LineCap,
+    pub join: LineJoin,
+    pub miter_limit: f64,
+    pub dash: DashPattern,
+}
+
+/// One lowered primitive in page-space points (top-left `(0, 0)`, Y-down).
+#[derive(Debug, Clone, PartialEq)]
+pub enum DrawItem {
+    Path {
+        shape_id: Option<ShapeId>,
+        steps: Vec<PathStep>,
+        fill_rule: FillRule,
+        fill: Option<DrawPaint>,
+        stroke: Option<DrawStroke>,
+    },
+    Image {
+        shape_id: Option<ShapeId>,
+        media: MediaId,
+        /// Maps image box `(0..w_pt, 0..h_pt)` Y-down into page-space points.
+        xf: Affine2D,
+        w_pt: f64,
+        h_pt: f64,
+        crop: [f64; 4],
+    },
+    Text {
+        shape_id: ShapeId,
+        /// Maps `officina_text` layout units `(lu_x, lu_y)` Y-down into page-space points.
+        xf: Affine2D,
+        items: Vec<TextPaintItem>,
+        plain_text: String,
+    },
+    PushGroup {
+        shape_id: Option<ShapeId>,
+        opacity: f32,
+    },
+    PopGroup,
+}
+
+/// Lowers `doc.pages[page_idx]` into a display list in page-space points (top-left Y-down).
+pub fn draw_page(
+    doc: &Diagram,
+    page_idx: usize,
+    fonts: &dyn Fonts,
+    opts: &DrawOptions,
+) -> Vec<DrawItem> {
+    let Some(fg) = doc.pages.get(page_idx) else {
+        return Vec::new();
+    };
+    let fg_w_pt = fg.width_in.max(0.0) * PT_PER_IN;
+    let fg_h_pt = fg.height_in.max(0.0) * PT_PER_IN;
+    let mut out = Vec::new();
+
+    if let Some(bg_col) = opts.page_fill {
+        out.push(DrawItem::Path {
+            shape_id: None,
+            steps: rect_steps_pt(0.0, 0.0, fg_w_pt, fg_h_pt),
+            fill_rule: FillRule::EvenOdd,
+            fill: Some(DrawPaint::Solid(bg_col)),
+            stroke: None,
+        });
+    }
+
+    // Visio bottom-left Y-up inches → page-space top-left Y-down points.
+    let page_to_pt: Affine2D = [PT_PER_IN, 0.0, 0.0, -PT_PER_IN, 0.0, fg_h_pt];
+
+    // Collect background page chain (cycle-guarded, deepest background first),
+    // all aligned at the foreground page's bottom-left origin (0, 0).
+    if opts.include_background {
+        let mut chain = Vec::new();
+        let mut seen = HashSet::new();
+        seen.insert(fg.id);
+        let mut cur = fg.back_page;
+        while let Some(bid) = cur {
+            if chain.len() >= MAX_INHERIT_DEPTH || !seen.insert(bid) {
+                break;
+            }
+            if let Some(bp) = doc.page(bid) {
+                chain.push(bp);
+                cur = bp.back_page;
+            } else {
+                break;
+            }
+        }
+        for bp in chain.into_iter().rev() {
+            draw_page_shapes(doc, bp, &page_to_pt, fonts, opts, &mut out);
+        }
+    }
+
+    draw_page_shapes(doc, fg, &page_to_pt, fonts, opts, &mut out);
+    out
+}
+
+fn draw_page_shapes(
+    doc: &Diagram,
+    page: &Page,
+    page_to_pt: &Affine2D,
+    fonts: &dyn Fonts,
+    opts: &DrawOptions,
+    out: &mut Vec<DrawItem>,
+) {
+    for &sid in &page.top_level {
+        draw_shape(doc, page, sid, &IDENTITY, page_to_pt, &[], None, fonts, opts, 0, out);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_shape(
+    doc: &Diagram,
+    page: &Page,
+    sid: ShapeId,
+    parent_visio: &Affine2D,
+    page_to_pt: &Affine2D,
+    inherited_layers: &[LayerId],
+    inherited_master: Option<MasterId>,
+    fonts: &dyn Fonts,
+    opts: &DrawOptions,
+    depth: usize,
+    out: &mut Vec<DrawItem>,
+) {
+    if depth > MAX_GROUP_DEPTH {
+        return;
+    }
+    let Some(shape) = page.shape(sid) else { return };
+    if shape.kind == ShapeKind::Guide && opts.for_print {
+        return;
+    }
+
+    let eff_layers = if shape.layer_members.is_empty() {
+        inherited_layers
+    } else {
+        &shape.layer_members
+    };
+    let (visible, print, _, _, _, layer_color) = page.effective_layer_state(eff_layers);
+    if opts.for_print {
+        if !print {
+            return;
+        }
+    } else if !visible {
+        return;
+    }
+
+    let eff_master = shape.master_id.or(inherited_master);
+    let style = resolve_style(doc, shape, eff_master);
+    let opacity = style.opacity.clamp(0.0, 1.0);
+    let pushed_group = opacity < 0.999;
+    if pushed_group {
+        out.push(DrawItem::PushGroup { shape_id: Some(sid), opacity });
+    }
+
+    let m_visio = mul(parent_visio, &shape_to_parent(&shape.xform));
+    let m_pt = mul(page_to_pt, &m_visio);
+
+    // 1. Foreign embedded image shape.
+    if let ShapeKind::Foreign { media: Some(media) } = shape.kind {
+        let w_pt = shape.xform.width.max(0.0) * PT_PER_IN;
+        let h_pt = shape.xform.height.max(0.0) * PT_PER_IN;
+        if w_pt > 0.0 && h_pt > 0.0 {
+            // Map image box (0..w_pt, 0..h_pt) Y-down into shape local inches (0..w, h..0) Y-up.
+            let local_to_in: Affine2D = [
+                1.0 / PT_PER_IN,
+                0.0,
+                0.0,
+                -1.0 / PT_PER_IN,
+                0.0,
+                shape.xform.height,
+            ];
+            out.push(DrawItem::Image {
+                shape_id: Some(sid),
+                media,
+                xf: mul(&m_pt, &local_to_in),
+                w_pt,
+                h_pt,
+                crop: [0.0; 4],
+            });
+        }
+    }
+
+    // 2. Shape geometry paths, hatches, shadows, and arrowheads.
+    let geoms = resolve_geoms(doc, shape, eff_master);
+    let local_paths = lower_shape_geoms(&geoms, shape.xform.width, shape.xform.height);
+    let layer_rgba = layer_color.map(|rgb24| (rgb24 << 8) | 0xFF);
+
+    let resolved_stroke = {
+        let st = &style.stroke;
+        if st.width_pt > 0.0 {
+            layer_rgba
+                .or_else(|| st.color.map(|c| c.resolve(&doc.theme, &doc.palette)))
+                .map(|col| {
+                    (
+                        DrawStroke {
+                            color: col,
+                            width_pt: st.width_pt,
+                            cap: st.cap,
+                            join: st.join,
+                            miter_limit: st.miter_limit.max(1.0),
+                            dash: st.dash.clone(),
+                        },
+                        st,
+                    )
+                })
+        } else {
+            None
+        }
+    };
+
+    // Optional drop shadow behind filled/stroked paths.
+    if let Some(sh) = style.shadow {
+        let sh_col = with_alpha(sh.color.resolve(&doc.theme, &doc.palette), sh.opacity);
+        let shift: Affine2D = [1.0, 0.0, 0.0, 1.0, sh.offset_x_in * PT_PER_IN, -sh.offset_y_in * PT_PER_IN];
+        let sh_xf = mul(&shift, &m_pt);
+        for vp in &local_paths {
+            if vp.filled && !matches!(style.fill, Fill::None) {
+                out.push(DrawItem::Path {
+                    shape_id: Some(sid),
+                    steps: transform_steps(&vp.steps, &sh_xf),
+                    fill_rule: vp.fill_rule,
+                    fill: Some(DrawPaint::Solid(sh_col)),
+                    stroke: None,
+                });
+            }
+        }
+    }
+
+    for vp in &local_paths {
+        // Handle picture fill inside shape bounding box.
+        if vp.filled {
+            if let Fill::Picture { media, crop } = style.fill {
+                let w_pt = shape.xform.width.max(0.0) * PT_PER_IN;
+                let h_pt = shape.xform.height.max(0.0) * PT_PER_IN;
+                if w_pt > 0.0 && h_pt > 0.0 {
+                    let local_to_in: Affine2D = [
+                        1.0 / PT_PER_IN,
+                        0.0,
+                        0.0,
+                        -1.0 / PT_PER_IN,
+                        0.0,
+                        shape.xform.height,
+                    ];
+                    out.push(DrawItem::Image {
+                        shape_id: Some(sid),
+                        media,
+                        xf: mul(&m_pt, &local_to_in),
+                        w_pt,
+                        h_pt,
+                        crop,
+                    });
+                }
+            }
+        }
+
+        // Fill paint (or hatch background).
+        let fill_paint = if vp.filled {
+            resolve_draw_paint(
+                doc,
+                &style.fill,
+                layer_rgba,
+                shape.xform.width,
+                shape.xform.height,
+                &m_pt,
+            )
+        } else {
+            None
+        };
+
+        // Check arrowheads on open stroked paths.
+        let mut emitted_arrow_stroke = false;
+        if vp.stroked {
+            if let Some((ref dstroke, raw_stroke)) = resolved_stroke {
+                if (raw_stroke.begin_arrow > 0 || raw_stroke.end_arrow > 0) && is_open_polyline(vp) {
+                    if let Some(poly) = extract_polyline(vp) {
+                        if poly.len() >= 2 {
+                            let sw_in = (raw_stroke.width_pt / PT_PER_IN).max(1.0 / 72.0);
+                            let begin_dir = (poly[0].0 - poly[1].0, poly[0].1 - poly[1].1);
+                            let n = poly.len();
+                            let end_dir = (poly[n - 1].0 - poly[n - 2].0, poly[n - 1].1 - poly[n - 2].1);
+                            let b_arrow = build_arrow(
+                                raw_stroke.begin_arrow,
+                                raw_stroke.begin_arrow_size,
+                                poly[0],
+                                begin_dir,
+                                sw_in,
+                            );
+                            let e_arrow = build_arrow(
+                                raw_stroke.end_arrow,
+                                raw_stroke.end_arrow_size,
+                                poly[n - 1],
+                                end_dir,
+                                sw_in,
+                            );
+                            let t_start = b_arrow.as_ref().map_or(0.0, |a| a.trim_in);
+                            let t_end = e_arrow.as_ref().map_or(0.0, |a| a.trim_in);
+                            let trimmed = trim_polyline(&poly, t_start, t_end);
+                            if trimmed.len() >= 2 {
+                                let mut shaft = Vec::with_capacity(trimmed.len());
+                                for (i, &(x, y)) in trimmed.iter().enumerate() {
+                                    if i == 0 {
+                                        shaft.push(PathStep::MoveTo(x, y));
+                                    } else {
+                                        shaft.push(PathStep::LineTo(x, y));
+                                    }
+                                }
+                                out.push(DrawItem::Path {
+                                    shape_id: Some(sid),
+                                    steps: transform_steps(&shaft, &m_pt),
+                                    fill_rule: vp.fill_rule,
+                                    fill: fill_paint.clone(),
+                                    stroke: Some(dstroke.clone()),
+                                });
+                            }
+                            for arrow in b_arrow.into_iter().chain(e_arrow) {
+                                if let Some(fp) = arrow.fill {
+                                    out.push(DrawItem::Path {
+                                        shape_id: Some(sid),
+                                        steps: transform_steps(&fp.steps, &m_pt),
+                                        fill_rule: fp.fill_rule,
+                                        fill: Some(DrawPaint::Solid(dstroke.color)),
+                                        stroke: None,
+                                    });
+                                }
+                                if let Some(sp) = arrow.stroke {
+                                    out.push(DrawItem::Path {
+                                        shape_id: Some(sid),
+                                        steps: transform_steps(&sp.steps, &m_pt),
+                                        fill_rule: sp.fill_rule,
+                                        fill: None,
+                                        stroke: Some(DrawStroke {
+                                            dash: DashPattern::Solid,
+                                            ..dstroke.clone()
+                                        }),
+                                    });
+                                }
+                            }
+                            emitted_arrow_stroke = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !emitted_arrow_stroke {
+            let stroke_opt = if vp.stroked {
+                resolved_stroke.as_ref().map(|(ds, _)| ds.clone())
+            } else {
+                None
+            };
+            if fill_paint.is_some() || stroke_opt.is_some() {
+                out.push(DrawItem::Path {
+                    shape_id: Some(sid),
+                    steps: transform_steps(&vp.steps, &m_pt),
+                    fill_rule: vp.fill_rule,
+                    fill: fill_paint,
+                    stroke: stroke_opt,
+                });
+            }
+        }
+
+        // Analytical hatch fill strokes clipped to shape interior (§6.2 Rule 3).
+        if vp.filled {
+            if let Fill::Hatch { pattern, fg, spacing_in, .. } = style.fill {
+                let segs = clip_hatch_to_path(vp, pattern, spacing_in.max(0.02), 2_048);
+                if !segs.is_empty() {
+                    let mut steps = Vec::with_capacity(segs.len() * 2);
+                    for (p0, p1) in segs {
+                        steps.push(PathStep::MoveTo(p0.0, p0.1));
+                        steps.push(PathStep::LineTo(p1.0, p1.1));
+                    }
+                    let fg_col = layer_rgba.unwrap_or_else(|| fg.resolve(&doc.theme, &doc.palette));
+                    out.push(DrawItem::Path {
+                        shape_id: Some(sid),
+                        steps: transform_steps(&steps, &m_pt),
+                        fill_rule: FillRule::EvenOdd,
+                        fill: None,
+                        stroke: Some(DrawStroke {
+                            color: fg_col,
+                            width_pt: 0.75,
+                            cap: LineCap::Butt,
+                            join: LineJoin::Miter,
+                            miter_limit: 4.0,
+                            dash: DashPattern::Solid,
+                        }),
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. Group children in z-order.
+    if shape.kind == ShapeKind::Group {
+        for &cid in &shape.children {
+            draw_shape(
+                doc,
+                page,
+                cid,
+                &m_visio,
+                page_to_pt,
+                eff_layers,
+                eff_master,
+                fonts,
+                opts,
+                depth + 1,
+                out,
+            );
+        }
+    }
+
+    // 4. Shape text block (un-mirrored M_text, shaped via officina-text).
+    if !shape.text.is_empty() {
+        emit_shape_text(doc, shape, &style, &m_visio, page_to_pt, fonts, out);
+    }
+
+    if pushed_group {
+        out.push(DrawItem::PopGroup);
+    }
+}
+
+fn emit_shape_text(
+    doc: &Diagram,
+    shape: &Shape,
+    style: &ResolvedStyle,
+    m_shape_visio: &Affine2D,
+    page_to_pt: &Affine2D,
+    fonts: &dyn Fonts,
+    out: &mut Vec<DrawItem>,
+) {
+    let txt_w_in = shape
+        .text
+        .xform
+        .map_or(shape.xform.width, |t| t.width)
+        .abs()
+        .max(0.25);
+    let txt_h_in = shape
+        .text
+        .xform
+        .map_or(shape.xform.height, |t| t.height)
+        .abs()
+        .max(0.15);
+
+    let m_txt_raw = match shape.text.xform.as_ref() {
+        Some(t) => text_to_parent(m_shape_visio, t),
+        None => *m_shape_visio,
+    };
+    let m_txt_visio = if det(&m_txt_raw) < 0.0 {
+        unmirror_text_xform(m_txt_raw, txt_w_in, txt_h_in)
+    } else {
+        m_txt_raw
+    };
+    let m_txt_pt = mul(page_to_pt, &m_txt_visio);
+
+    let [ml, mt, mr, mb] = style.text_margin_in;
+    let inner_w_in = (txt_w_in - ml - mr).max(0.1);
+    let inner_h_in = (txt_h_in - mt - mb).max(0.1);
+
+    // Optional text halo background (Visio `TextBkgnd`).
+    if let Some(bg) = style.text_bkgnd {
+        let bg_col = bg.resolve(&doc.theme, &doc.palette);
+        let box_steps = vec![
+            PathStep::MoveTo(0.0, 0.0),
+            PathStep::LineTo(txt_w_in, 0.0),
+            PathStep::LineTo(txt_w_in, txt_h_in),
+            PathStep::LineTo(0.0, txt_h_in),
+            PathStep::Close,
+        ];
+        out.push(DrawItem::Path {
+            shape_id: Some(shape.id),
+            steps: transform_steps(&box_steps, &m_txt_pt),
+            fill_rule: FillRule::EvenOdd,
+            fill: Some(DrawPaint::Solid(bg_col)),
+            stroke: None,
+        });
+    }
+
+    // Build temporary `officina_text::model::TextDoc` from `ShapeText`.
+    let mut tdoc = TextDoc::new();
+    let mut paragraphs: Vec<(String, Vec<(u32, u32)>, u32)> = Vec::new();
+    let mut cur_text = String::new();
+    let mut cur_runs: Vec<(u32, u32)> = Vec::new();
+    let mut cur_para_ix = shape.text.runs.first().map_or(0, |r| r.para_ix);
+
+    for run in &shape.text.runs {
+        let chunk = if let Some(fix) = run.field_ix {
+            shape
+                .text
+                .fields
+                .iter()
+                .find(|f| f.ix == fix)
+                .map(|f| f.cached.as_str())
+                .unwrap_or(run.text.as_str())
+        } else {
+            run.text.as_str()
+        };
+        let cs = shape
+            .text
+            .char_styles
+            .iter()
+            .find(|c| c.ix == run.char_ix)
+            .cloned()
+            .unwrap_or_default();
+        let col_rgba = cs.color.resolve(&doc.theme, &doc.palette);
+        let attr_id = tdoc.attrs.intern(CharAttrs {
+            bold: Some(cs.bold),
+            italic: Some(cs.italic),
+            underline: Some(cs.underline),
+            strike: Some(cs.strike),
+            size: Some((cs.size_pt * 2.0).round().clamp(2.0, 2000.0) as u16),
+            color: Some(col_rgba >> 8),
+            family: Some(Arc::from(cs.font.as_str())),
+            ..CharAttrs::default()
+        });
+
+        for (li, seg) in chunk.split('\n').enumerate() {
+            if li > 0 {
+                paragraphs.push((
+                    std::mem::take(&mut cur_text),
+                    std::mem::take(&mut cur_runs),
+                    cur_para_ix,
+                ));
+                cur_para_ix = run.para_ix;
+            }
+            if !seg.is_empty() {
+                let start = cur_text.len() as u32;
+                cur_text.push_str(seg);
+                cur_runs.push((start, attr_id));
+            }
+        }
+    }
+    paragraphs.push((cur_text, cur_runs, cur_para_ix));
+
+    for (text, runs, para_ix) in paragraphs {
+        let bi = tdoc.push_para(&text, 0, runs);
+        let ps = shape
+            .text
+            .para_styles
+            .iter()
+            .find(|p| p.ix == para_ix)
+            .cloned()
+            .unwrap_or_default();
+        let align = match ps.align {
+            HAlign::Left => Align::Start,
+            HAlign::Center => Align::Center,
+            HAlign::Right => Align::End,
+            HAlign::Justify => Align::Justify,
+        };
+        let mult = (ps.line_spacing * 100.0).round().clamp(50.0, 500.0) as u16;
+        tdoc.blocks.update(bi, |b| {
+            if let Some(p) = b.as_para_mut() {
+                p.props = ParaProps {
+                    align: Some(align),
+                    space_before: Some((ps.space_before_pt * 20.0).round() as i32),
+                    space_after: Some((ps.space_after_pt * 20.0).round() as i32),
+                    line_spacing: Some(LineSpacing::Multiple(mult)),
+                    ..ParaProps::default()
+                };
+            }
+        });
+    }
+
+    let width_lu = (inner_w_in * PT_PER_IN * officina_text::LU as f64).round().max(officina_text::LU as f64) as i64;
+    let avail_h_lu = (inner_h_in * PT_PER_IN * officina_text::LU as f64).round().max(officina_text::LU as f64) as i64;
+
+    let mut layouts = Vec::new();
+    let mut total_h_lu = 0i64;
+    let n = tdoc.blocks.len();
+    for i in 0..n {
+        let Some(p) = tdoc.para(i) else { continue };
+        let pl = layout_para(&tdoc, p, width_lu, fonts);
+        if i > 0 {
+            total_h_lu += pl.space_before;
+        }
+        let top = total_h_lu;
+        total_h_lu += pl.height;
+        if i + 1 < n {
+            total_h_lu += pl.space_after;
+        }
+        layouts.push((i, pl, top));
+    }
+
+    let v_align = style.v_align;
+    let dy_lu = match v_align {
+        VAlign::Top => 0,
+        VAlign::Middle => (avail_h_lu - total_h_lu) / 2,
+        VAlign::Bottom => avail_h_lu - total_h_lu,
+    };
+
+    let mut items = Vec::new();
+    for (bi, pl, top) in &layouts {
+        let Some(p) = tdoc.para(*bi) else { continue };
+        paint_para(&mut items, &tdoc, fonts, pl, &p.text, 0, *top + dy_lu, None);
+    }
+    if items.is_empty() {
+        return;
+    }
+
+    // Map layout units `(lu_x, lu_y)` (top-left of inner box, Y-down) into shape-local
+    // Visio inches `(in_x, in_y)` (bottom-left of text box, Y-up):
+    //   in_x = ml + lu_x / (72 * LU)
+    //   in_y = (txt_h_in - mt) - lu_y / (72 * LU)
+    let lu_to_in = 1.0 / (PT_PER_IN * officina_text::LU as f64);
+    let lu_to_visio: Affine2D = [lu_to_in, 0.0, 0.0, -lu_to_in, ml, txt_h_in - mt];
+    let text_xf = mul(&m_txt_pt, &lu_to_visio);
+
+    out.push(DrawItem::Text {
+        shape_id: shape.id,
+        xf: text_xf,
+        items,
+        plain_text: shape.text.plain_string(),
+    });
+}
+
+fn resolve_draw_paint(
+    doc: &Diagram,
+    fill: &Fill,
+    layer_rgba: Option<Rgba>,
+    w_in: f64,
+    h_in: f64,
+    m_pt: &Affine2D,
+) -> Option<DrawPaint> {
+    match fill {
+        Fill::None | Fill::Picture { .. } => None,
+        Fill::Solid(c) => Some(DrawPaint::Solid(
+            layer_rgba.unwrap_or_else(|| c.resolve(&doc.theme, &doc.palette)),
+        )),
+        Fill::Hatch { bg, .. } => bg.map(|c| DrawPaint::Solid(c.resolve(&doc.theme, &doc.palette))),
+        Fill::Linear { stops, angle_deg } => {
+            if stops.is_empty() {
+                return None;
+            }
+            let rad = angle_deg.to_radians();
+            let (dx, dy) = (rad.cos(), rad.sin());
+            let cx = w_in * 0.5;
+            let cy = h_in * 0.5;
+            let half = ((w_in * dx).abs() + (h_in * dy).abs()) * 0.5;
+            let p0 = apply(m_pt, cx - dx * half, cy - dy * half);
+            let p1 = apply(m_pt, cx + dx * half, cy + dy * half);
+            let st = stops
+                .iter()
+                .map(|s| (s.pos.clamp(0.0, 1.0), s.color.resolve(&doc.theme, &doc.palette)))
+                .collect();
+            Some(DrawPaint::Linear { stops: st, from: p0, to: p1 })
+        }
+        Fill::Radial { stops, cx, cy, radius } => {
+            if stops.is_empty() {
+                return None;
+            }
+            let c_pt = apply(m_pt, cx * w_in, cy * h_in);
+            let edge_pt = apply(m_pt, (cx + radius) * w_in, cy * h_in);
+            let r_pt = (edge_pt.0 - c_pt.0).hypot(edge_pt.1 - c_pt.1).max(1.0);
+            let st = stops
+                .iter()
+                .map(|s| (s.pos.clamp(0.0, 1.0), s.color.resolve(&doc.theme, &doc.palette)))
+                .collect();
+            Some(DrawPaint::Radial { stops: st, center: c_pt, radius: r_pt })
+        }
+    }
+}
+
+fn transform_steps(steps: &[PathStep], m: &Affine2D) -> Vec<PathStep> {
+    steps
+        .iter()
+        .map(|&s| match s {
+            PathStep::MoveTo(x, y) => {
+                let (nx, ny) = apply(m, x, y);
+                PathStep::MoveTo(nx, ny)
+            }
+            PathStep::LineTo(x, y) => {
+                let (nx, ny) = apply(m, x, y);
+                PathStep::LineTo(nx, ny)
+            }
+            PathStep::CubicTo(x1, y1, x2, y2, x3, y3) => {
+                let (nx1, ny1) = apply(m, x1, y1);
+                let (nx2, ny2) = apply(m, x2, y2);
+                let (nx3, ny3) = apply(m, x3, y3);
+                PathStep::CubicTo(nx1, ny1, nx2, ny2, nx3, ny3)
+            }
+            PathStep::Close => PathStep::Close,
+        })
+        .collect()
+}
+
+fn rect_steps_pt(x: f64, y: f64, w: f64, h: f64) -> Vec<PathStep> {
+    vec![
+        PathStep::MoveTo(x, y),
+        PathStep::LineTo(x + w, y),
+        PathStep::LineTo(x + w, y + h),
+        PathStep::LineTo(x, y + h),
+        PathStep::Close,
+    ]
+}
+
+fn is_open_polyline(vp: &VecPath) -> bool {
+    !vp.steps.iter().any(|s| matches!(s, PathStep::Close | PathStep::CubicTo(..)))
+        && vp.steps.len() >= 2
+}
+
+fn extract_polyline(vp: &VecPath) -> Option<Vec<(f64, f64)>> {
+    let mut pts = Vec::with_capacity(vp.steps.len());
+    for &st in &vp.steps {
+        match st {
+            PathStep::MoveTo(x, y) | PathStep::LineTo(x, y) => pts.push((x, y)),
+            _ => return None,
+        }
+    }
+    Some(pts)
+}
+
+fn with_alpha(c: Rgba, opacity: f32) -> Rgba {
+    let a = ((c & 0xFF) as f32 * opacity.clamp(0.0, 1.0)).round().clamp(0.0, 255.0) as u32;
+    (c & 0xFFFF_FF00) | a
+}
+
+/// Converts a [`DashPattern`] + line width (pt) to concrete dash/gap lengths in points.
+pub fn dash_lengths_pt(dash: &DashPattern, width_pt: f64) -> Option<(Vec<f64>, f64)> {
+    let w = width_pt.max(0.75);
+    match dash {
+        DashPattern::Solid => None,
+        DashPattern::Dash => Some((vec![w * 4.0, w * 3.0], 0.0)),
+        DashPattern::Dot => Some((vec![w, w * 2.0], 0.0)),
+        DashPattern::DashDot => Some((vec![w * 4.0, w * 2.0, w, w * 2.0], 0.0)),
+        DashPattern::DashDotDot => Some((vec![w * 4.0, w * 2.0, w, w * 2.0, w, w * 2.0], 0.0)),
+        DashPattern::LongDash => Some((vec![w * 8.0, w * 3.0], 0.0)),
+        DashPattern::Custom(v, phase) => (!v.is_empty()).then(|| (v.clone(), *phase)),
+    }
+}
