@@ -568,6 +568,28 @@ pub fn render_display_list(
     stats
 }
 
+/// Emits the white page paper rectangle clipped to `cam.viewport`, painted
+/// underneath both the snap grid and diagram shapes.
+pub fn render_page_paper(ctx: &mut Ctx, page: &Page, cam: &Camera) {
+    let vx = cam.viewport.x();
+    let vy = cam.viewport.y();
+    let vx1 = vx + cam.viewport.w();
+    let vy1 = vy + cam.viewport.h();
+    let p_tl = cam.in_to_screen(page.height_in, 0.0, page.height_in);
+    let p_br = cam.in_to_screen(page.height_in, page.width_in, 0.0);
+    let x0 = p_tl.x.max(vx);
+    let y0 = p_tl.y.max(vy);
+    let x1 = p_br.x.min(vx1);
+    let y1 = p_br.y.min(vy1);
+    if x1 > x0 && y1 > y0 {
+        ctx.add(Node::Rect {
+            rect: Rect::new(x0, y0, x1 - x0, y1 - y0),
+            fill: Color::rgba(1.0, 1.0, 1.0, 1.0),
+            radius: 0.0,
+        });
+    }
+}
+
 /// Emits the adaptively coarsened snap grid into 1–2 batched `FillParams`
 /// (Rule 4: coarsens whenever screen pitch `< 8 px`, bounded in local viewport coords).
 pub fn render_snap_grid(

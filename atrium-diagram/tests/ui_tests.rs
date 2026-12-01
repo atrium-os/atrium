@@ -1182,3 +1182,110 @@ fn vsdx_export_preserves_inert_parts_in_vsdm_strips_in_vsdx_and_pdf_tiles_cleanl
     assert_eq!(stats.skipped_backgrounds, 1, "background page skipped standalone");
     assert!(stats.stats.pages >= 4, "16x12 in diagram on Letter portrait must tile to >= 4 sheets (got {})", stats.stats.pages);
 }
+
+#[test]
+fn grid_paints_under_shapes_and_connector_renders_visibly_between_boxes() {
+    use fresco_protocol::FillPaint;
+    use officina_diagram::model::{Color, Diagram, Fill, Shape, ShapeText, Stroke};
+    use pergola::node::Node;
+
+    // Build the exact 2-box + 1-connector scene (blue Ingress, green Egress, charcoal arrow Link).
+    let mut diagram = Diagram::new();
+    diagram.pages[0].width_in = 11.0;
+    diagram.pages[0].height_in = 8.5;
+
+    let mut s1 = Shape::new_rect(1, 1.9, 4.45, 2.2, 1.1);
+    s1.style.fill = Some(Fill::Solid(Color::rgb(0x25, 0x63, 0xEB)));
+    s1.text = ShapeText::plain("Atrium Ingress");
+
+    let mut s2 = Shape::new_rect(2, 6.4, 4.45, 2.2, 1.1);
+    s2.style.fill = Some(Fill::Solid(Color::rgb(0x16, 0xA3, 0x4A)));
+    s2.text = ShapeText::plain("FreeBSD Egress");
+
+    let mut conn = Shape::new_connector(3, 4.1, 5.0, 6.4, 5.0);
+    conn.style.stroke = Some(Stroke {
+        color: Some(Color::rgb(0x1F, 0x29, 0x37)),
+        width_pt: 1.8,
+        end_arrow: 4,
+        ..Default::default()
+    });
+    diagram.pages[0].add_shape(s1);
+    diagram.pages[0].add_shape(s2);
+    diagram.pages[0].add_shape(conn);
+
+    let dirty = Arc::new(AtomicBool::new(true));
+    let view = DiagramApp::new(
+        atrium_diagram::doc::Doc::from_diagram("visual.odiagram", diagram),
+        dirty.clone(),
+        (1280.0, 800.0),
+    );
+    let mut app = App::new_with_flag(view.clone(), dirty);
+    view.canvas.borrow_mut().show_grid = true;
+    let _ = app.tick();
+
+    // Collect every Node::Fill in exact paint order from the emitted NodeTree.
+    let fills: Vec<&fresco_protocol::FillParams> = collect_all_node_ids(app.tree())
+        .into_iter()
+        .filter_map(|id| match app.tree().get(id) {
+            Some(Node::Fill(fp)) => Some(fp.as_ref()),
+            _ => None,
+        })
+        .collect();
+
+    // Identify grid fill (`Color::rgba(0.55, 0.60, 0.68, 0.22)`, batched grid segments)
+    // vs blue box (b > r + 0.3), green box (g > r + 0.2), and charcoal connector (dark r,g,b < 0.08).
+    let mut grid_indices = Vec::new();
+    let mut blue_indices = Vec::new();
+    let mut green_indices = Vec::new();
+    let mut dark_connector_spans = Vec::new();
+
+    for (idx, fp) in fills.iter().enumerate() {
+        if let FillPaint::Solid { r, g, b, a } = fp.paint {
+            if (r - 0.55).abs() < 0.05 && (a - 0.22).abs() < 0.05 && fp.verbs.len() > 20 {
+                grid_indices.push(idx);
+            } else if b > r + 0.3 && b > g + 0.2 {
+                blue_indices.push(idx);
+            } else if g > r + 0.2 && g > b + 0.1 {
+                green_indices.push(idx);
+            } else if r < 0.08 && g < 0.08 && b < 0.08 && a > 0.9 {
+                let mut min_x = f32::INFINITY;
+                let mut max_x = f32::NEG_INFINITY;
+                for &[lx, ly] in &fp.points {
+                    let sx = fp.transform[0] * lx + fp.transform[2] * ly + fp.transform[4];
+                    min_x = min_x.min(sx);
+                    max_x = max_x.max(sx);
+                }
+                if min_x.is_finite() {
+                    dark_connector_spans.push((idx, min_x, max_x));
+                }
+            }
+        }
+    }
+
+    assert!(!grid_indices.is_empty(), "snap grid fill must be emitted");
+    assert!(!blue_indices.is_empty(), "blue Ingress box fill must be emitted");
+    assert!(!green_indices.is_empty(), "green Egress box fill must be emitted");
+
+    let max_grid_idx = *grid_indices.iter().max().unwrap();
+    let min_shape_idx = blue_indices.iter().chain(green_indices.iter()).copied().min().unwrap();
+    assert!(
+        max_grid_idx < min_shape_idx,
+        "snap grid (max idx {max_grid_idx}) MUST paint strictly BEFORE shapes (min shape idx {min_shape_idx})"
+    );
+
+    // Connector shaft + arrowhead must span between the right edge of blue box (x=4.1 in)
+    // and left edge of green box (x=6.4 in).
+    let cam = view.canvas.borrow().camera;
+    let x_begin = cam.in_to_screen(8.5, 4.1, 5.0).x;
+    let x_end = cam.in_to_screen(8.5, 6.4, 5.0).x;
+    let has_connector_shaft = dark_connector_spans
+        .iter()
+        .any(|&(_, x0, x1)| x0 <= x_begin + 3.0 && x1 >= x_end - 20.0 && (x1 - x0) > (x_end - x_begin) * 0.7);
+    let has_connector_arrow = dark_connector_spans
+        .iter()
+        .any(|&(_, x0, x1)| x1 >= x_end - 2.0 && x0 >= x_end - 30.0 && (x1 - x0) > 2.0);
+    assert!(
+        has_connector_shaft && has_connector_arrow,
+        "visible connector shaft & arrowhead must span [{x_begin:.1}..{x_end:.1}], got {dark_connector_spans:?}"
+    );
+}

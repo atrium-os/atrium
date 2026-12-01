@@ -32,7 +32,8 @@ use crate::frame::FrameEdit;
 use crate::inspector::{self, InspectorAction, INSPECTOR_W};
 use crate::palette::{self, PaletteState};
 use crate::render::{
-    render_display_list, render_overlays, render_rulers, render_snap_grid, RenderStats, RULER_SIZE,
+    render_display_list, render_overlays, render_page_paper, render_rulers, render_snap_grid,
+    RenderStats, RULER_SIZE,
 };
 use crate::stencil_dock::{self, DockAction, DockTab, DOCK_W, TABS_H};
 
@@ -1274,19 +1275,28 @@ impl View for DiagramApp {
             radius: 0.0,
         });
 
-        // Render page display list, adaptive batched snap grid, overlays, and rulers.
+        // Render in strict z-order: page paper -> snap grid -> diagram shapes/connectors -> overlays -> rulers.
         {
             let doc_ref = self.doc.borrow();
             let cv = self.canvas.borrow();
             let cam = cv.camera;
-            let draw_opts = DrawOptions::default();
+            let mut grid_stats = RenderStats::default();
+            if let Some(page) = doc_ref.current_page() {
+                render_page_paper(ctx, page, &cam);
+                if cv.show_grid {
+                    render_snap_grid(ctx, page, &cam, &mut grid_stats);
+                }
+            }
+            let draw_opts = DrawOptions {
+                page_fill: None,
+                ..DrawOptions::default()
+            };
             let items = draw_page(&doc_ref.diagram, doc_ref.page_idx, self.fonts.as_ref(), &draw_opts);
             let mut stats =
                 render_display_list(ctx, &doc_ref.diagram, self.doc_key.get(), &items, &cam);
+            stats.grid_fills = grid_stats.grid_fills;
+            stats.fills_emitted = stats.fills_emitted.saturating_add(grid_stats.fills_emitted);
             if let Some(page) = doc_ref.current_page() {
-                if cv.show_grid {
-                    render_snap_grid(ctx, page, &cam, &mut stats);
-                }
                 let caret_screen = cv.text_edit.as_ref().and_then(|ed| ed.caret_screen(page, &cam));
                 let ov = cv.overlay_state(caret_screen);
                 render_overlays(ctx, page, &cam, &ov);

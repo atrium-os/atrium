@@ -1267,6 +1267,7 @@ impl<'a> ReaderCtx<'a> {
         // Direct `<Cell>` children (single-row ShapeSheet sections).
         let mut shape_opaque_bytes = 0usize;
         let mut has_1d_cell = false;
+        let mut explicit_xf: u8 = 0; // bits 0..6: PinX, PinY, LocPinX, LocPinY, Width, Height, Angle
         let mut line1d = shape.line_1d.unwrap_or_default();
         let mut txt_xf: Option<TextTransform> = None;
 
@@ -1275,6 +1276,18 @@ impl<'a> ReaderCtx<'a> {
                 continue;
             };
             if is_modeled_direct_cell(&cname) {
+                if cell.val.as_f64().is_some() {
+                    match cname.as_str() {
+                        "PinX" => explicit_xf |= 1 << 0,
+                        "PinY" => explicit_xf |= 1 << 1,
+                        "LocPinX" => explicit_xf |= 1 << 2,
+                        "LocPinY" => explicit_xf |= 1 << 3,
+                        "Width" => explicit_xf |= 1 << 4,
+                        "Height" => explicit_xf |= 1 << 5,
+                        "Angle" => explicit_xf |= 1 << 6,
+                        _ => {}
+                    }
+                }
                 apply_direct_cell(
                     &cname,
                     &cell,
@@ -1311,6 +1324,41 @@ impl<'a> ReaderCtx<'a> {
         if has_1d_cell {
             shape.is_1d = true;
             shape.line_1d = Some(line1d);
+            // `[MS-VSDX]` 1D transform derivation: when a 1D connector specifies BeginX/Y & EndX/Y
+            // without explicit PinX/Y, LocPinX/Y, Width, Height, or Angle cells, derive the missing
+            // transform cells from the 1D endpoints so local `(0,0)..(Width,0)` maps to `Begin..End`.
+            let dx = line1d.end_x - line1d.begin_x;
+            let dy = line1d.end_y - line1d.begin_y;
+            let len = dx.hypot(dy);
+            if dx.is_finite() && dy.is_finite() && len.is_finite() {
+                if (explicit_xf & (1 << 4)) == 0 {
+                    shape.xform.width = len;
+                }
+                if (explicit_xf & (1 << 5)) == 0 {
+                    shape.xform.height = 0.0;
+                }
+                if (explicit_xf & (1 << 6)) == 0 {
+                    shape.xform.angle = if len > 1e-12 { dy.atan2(dx) } else { 0.0 };
+                }
+                if (explicit_xf & (1 << 2)) == 0 {
+                    shape.xform.loc_pin_x = shape.xform.width * 0.5;
+                }
+                if (explicit_xf & (1 << 3)) == 0 {
+                    shape.xform.loc_pin_y = shape.xform.height * 0.5;
+                }
+                if (explicit_xf & (1 << 0)) == 0 {
+                    let mid_x = line1d.begin_x + dx * 0.5;
+                    if mid_x.is_finite() {
+                        shape.xform.pin_x = mid_x;
+                    }
+                }
+                if (explicit_xf & (1 << 1)) == 0 {
+                    let mid_y = line1d.begin_y + dy * 0.5;
+                    if mid_y.is_finite() {
+                        shape.xform.pin_y = mid_y;
+                    }
+                }
+            }
         } else if shape.line_1d.is_some() {
             // Preserve local routing/jump overrides applied to a master-inherited 1D shape.
             shape.line_1d = Some(line1d);
@@ -1373,6 +1421,19 @@ impl<'a> ReaderCtx<'a> {
                     }
                 }
             }
+        }
+
+        // Synthesize implicit straight 1D line geometry when a standalone 1D connector omits `<Section N="Geometry">`.
+        if has_1d_cell && shape.geoms.is_empty() && enclosing_master.is_none() && shape.xform.width > 1e-9 {
+            shape.geoms.push(GeomSection {
+                ix: 0,
+                no_fill: true,
+                rows: vec![
+                    GeomRow::MoveTo { x: 0.0, y: 0.0 },
+                    GeomRow::LineTo { x: shape.xform.width, y: 0.0 },
+                ],
+                ..Default::default()
+            });
         }
 
         // `<ForeignData>` media attachment.
@@ -3305,5 +3366,92 @@ mod tests {
         let lines = loaded.report.lines();
         assert!(lines.iter().any(|l| l.contains("StyleSheet")));
         assert!(lines.iter().any(|l| l.contains("BackPage")));
+    }
+
+    #[test]
+    fn vsdx_1d_connector_without_explicit_pin_derives_xform_and_draws_arrow() {
+        use officina_diagram::draw::{draw_page, DrawItem, DrawOptions};
+        use officina_diagram::geom::PathStep;
+        use officina_text::layout::FixedFonts;
+
+        let mut zw = ZipWriter::new(Vec::new());
+        zw.add(
+            "_rels/.rels",
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/document" Target="visio/document.xml"/></Relationships>"#,
+        ).unwrap();
+        zw.add(
+            "visio/document.xml",
+            br#"<?xml version="1.0"?><VisioDocument xmlns="http://schemas.microsoft.com/office/visio/2012/main"/>"#,
+        ).unwrap();
+        zw.add(
+            "visio/_rels/document.xml.rels",
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/pages" Target="pages/pages.xml"/></Relationships>"#,
+        ).unwrap();
+        zw.add(
+            "visio/pages/pages.xml",
+            br#"<?xml version="1.0"?><Pages xmlns="http://schemas.microsoft.com/office/visio/2012/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><Page ID="0" Name="P1"><PageSheet><Cell N="PageWidth" V="11"/><Cell N="PageHeight" V="8.5"/></PageSheet><Rel r:id="rId1"/></Page></Pages>"#,
+        ).unwrap();
+        zw.add(
+            "visio/pages/_rels/pages.xml.rels",
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/page" Target="page1.xml"/></Relationships>"#,
+        ).unwrap();
+        zw.add(
+            "visio/pages/page1.xml",
+            br#"<?xml version="1.0"?><PageContents xmlns="http://schemas.microsoft.com/office/visio/2012/main"><Shapes>
+                <Shape ID="1" Name="A" Type="Shape">
+                    <Cell N="PinX" V="3"/><Cell N="PinY" V="5"/><Cell N="Width" V="2.2"/><Cell N="Height" V="1.1"/>
+                    <Cell N="LocPinX" V="1.1"/><Cell N="LocPinY" V="0.55"/>
+                    <Section N="Geometry" IX="0"><Row T="RelMoveTo" IX="1"><Cell N="X" V="0"/><Cell N="Y" V="0"/></Row><Row T="RelLineTo" IX="2"><Cell N="X" V="1"/><Cell N="Y" V="0"/></Row><Row T="RelLineTo" IX="3"><Cell N="X" V="1"/><Cell N="Y" V="1"/></Row><Row T="RelLineTo" IX="4"><Cell N="X" V="0"/><Cell N="Y" V="1"/></Row><Row T="RelLineTo" IX="5"><Cell N="X" V="0"/><Cell N="Y" V="0"/></Row></Section>
+                </Shape>
+                <Shape ID="2" Name="B" Type="Shape">
+                    <Cell N="PinX" V="7.5"/><Cell N="PinY" V="5"/><Cell N="Width" V="2.2"/><Cell N="Height" V="1.1"/>
+                    <Cell N="LocPinX" V="1.1"/><Cell N="LocPinY" V="0.55"/>
+                    <Section N="Geometry" IX="0"><Row T="RelMoveTo" IX="1"><Cell N="X" V="0"/><Cell N="Y" V="0"/></Row><Row T="RelLineTo" IX="2"><Cell N="X" V="1"/><Cell N="Y" V="0"/></Row><Row T="RelLineTo" IX="3"><Cell N="X" V="1"/><Cell N="Y" V="1"/></Row><Row T="RelLineTo" IX="4"><Cell N="X" V="0"/><Cell N="Y" V="1"/></Row><Row T="RelLineTo" IX="5"><Cell N="X" V="0"/><Cell N="Y" V="0"/></Row></Section>
+                </Shape>
+                <Shape ID="3" Name="Link" Type="Shape">
+                    <Cell N="BeginX" V="4.1"/><Cell N="BeginY" V="5"/><Cell N="EndX" V="6.4"/><Cell N="EndY" V="5"/>
+                    <Cell N="ObjType" V="2"/><Cell N="EndArrow" V="4"/><Cell N="LineWeight" V="0.025"/>
+                    <Section N="Geometry" IX="0"><Cell N="NoFill" V="1"/><Row T="MoveTo" IX="1"><Cell N="X" V="0"/><Cell N="Y" V="0"/></Row><Row T="LineTo" IX="2"><Cell N="X" V="2.3"/><Cell N="Y" V="0"/></Row></Section>
+                </Shape>
+                <Shape ID="4" Name="ImplicitLink" Type="Shape">
+                    <Cell N="BeginX" V="4.1"/><Cell N="BeginY" V="4"/><Cell N="EndX" V="6.4"/><Cell N="EndY" V="4"/>
+                    <Cell N="ObjType" V="2"/><Cell N="EndArrow" V="4"/>
+                </Shape>
+            </Shapes></PageContents>"#,
+        ).unwrap();
+        let bytes = zw.finish().unwrap();
+
+        let (doc, _) = read(&bytes).expect("read 1D connector vsdx");
+        let link = doc.pages[0].shape(3).expect("shape 3");
+        assert!(link.is_1d);
+        assert!((link.xform.pin_x - 5.25).abs() < 1e-9);
+        assert!((link.xform.pin_y - 5.0).abs() < 1e-9);
+        assert!((link.xform.width - 2.3).abs() < 1e-9);
+        assert!((link.xform.loc_pin_x - 1.15).abs() < 1e-9);
+        assert!(link.xform.loc_pin_y.abs() < 1e-9);
+
+        let implicit = doc.pages[0].shape(4).expect("shape 4");
+        assert_eq!(implicit.geoms.len(), 1, "implicit 1D geometry synthesized");
+
+        let items = draw_page(&doc, 0, &FixedFonts, &DrawOptions::default());
+        let target_y_pt = (8.5 - 5.0) * 72.0; // 252.0 pt
+        let link_paths: Vec<_> = items
+            .iter()
+            .filter_map(|it| match it {
+                DrawItem::Path { shape_id: Some(3), steps, fill, stroke, .. } => Some((steps, fill, stroke)),
+                _ => None,
+            })
+            .collect();
+        // Expect stroked shaft + filled EndArrow triangle for shape 3.
+        let has_shaft = link_paths.iter().any(|(steps, _, stroke)| {
+            stroke.is_some()
+                && steps.iter().any(|st| matches!(*st, PathStep::MoveTo(x, y) if (x - 4.1 * 72.0).abs() < 1.0 && (y - target_y_pt).abs() < 1.0))
+        });
+        let has_arrow = link_paths.iter().any(|(steps, fill, _)| {
+            fill.is_some()
+                && steps.iter().any(|st| matches!(*st, PathStep::MoveTo(x, y) | PathStep::LineTo(x, y) if (x - 6.4 * 72.0).abs() < 1.0 && (y - target_y_pt).abs() < 1.0))
+        });
+        assert!(has_shaft, "shape 3 connector shaft must span from box A right edge (x=4.1 in)");
+        assert!(has_arrow, "shape 3 connector arrowhead must reach box B left edge (x=6.4 in)");
     }
 }
