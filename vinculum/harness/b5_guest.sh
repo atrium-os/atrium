@@ -48,11 +48,11 @@ for file in services/*; do
 done
 kldload -n nullfs
 socket=/var/run/atrium/b5-jaild.sock
-daemon -o /root/b5-check/jaild.log /usr/local/bin/atrium-jaild serve --policy /root/b5-check/jaild.policy.toml --socket "$socket" --state /root/b5-check/jaild.state
+daemon -o /root/b5-check/jaild.log /usr/local/bin/atrium-jaild serve --policy /root/b5-check/jaild.policy.toml --socket "$socket" --state /root/b5-check/jaild.state </dev/null >/dev/null 2>&1
 sim=/atrium/sockets/vinculum-controllers/b5-$$.sock
 [ ! -e "$sim" ]
-daemon -o /root/b5-check/hci.log /root/b5-check/vinculum-hci --controller "tcp:127.0.0.1:$B5_HCI_PORT" --host-listen "$sim" --host-uid 65024
+daemon -o /root/b5-check/hci.log /root/b5-check/vinculum-hci --controller "tcp:127.0.0.1:$B5_HCI_PORT" --host-listen "$sim" --host-uid 65024 </dev/null >/dev/null 2>&1
 for i in 1 2 3 4 5; do [ -S "$sim" ] && break; sleep 1; done
 chgrp _vinculum "$sim"
 chmod 0660 "$sim"
-daemon -o /root/b5-check/services.log /usr/local/bin/atrium-portcullisd-bootstrap --volumes-socket '' --socket "$socket" --services-dir /root/b5-check/services
+daemon -o /root/b5-check/services.log /usr/local/bin/atrium-portcullisd-bootstrap --volumes-socket '' --socket "$socket" --services-dir /root/b5-check/services </dev/null >/dev/null 2>&1

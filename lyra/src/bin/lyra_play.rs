@@ -15,7 +15,7 @@
 //!   play it at volume 1 on a bit-perfect path; qemu-xhci-isoch.md §4 A).
 
 use lyra_protocol::client::Client;
-use lyra_protocol::wire::{Role, StreamParams, ToApp};
+use lyra_protocol::wire::{action, MediaAction, Role, SessionState, StreamParams, ToApp};
 
 const CHUNK: usize = 256;
 
@@ -60,6 +60,7 @@ fn main() {
     let total = (secs * rate as f32) as u64;
     let mut written = 0u64;
     let mut started = false;
+    let media_session = std::env::var("LYRA_PLAY_MEDIA_SESSION").is_ok_and(|v| v == "1");
     let counter = std::env::var("LYRA_PLAY_SIGNAL").is_ok_and(|v| v == "counter");
     if counter {
         eprintln!("lyra-play: counter signal in place of the tone");
@@ -95,11 +96,23 @@ fn main() {
                         std::process::exit(2);
                     }
                     Ok(Some(ToApp::Underrun { frames, .. })) => eprintln!("lyra-play: underrun, {frames} frames"),
+                    Ok(Some(ToApp::SessionAction { action, .. })) if media_session => {
+                        eprintln!("lyra-play: session action {action:?}");
+                        let state = match action {
+                            MediaAction::Pause | MediaAction::Stop => SessionState::Paused,
+                            MediaAction::Play => SessionState::Playing,
+                            _ => SessionState::Playing,
+                        };
+                        let _ = c.session(state, "Tone", "Lyra", action::PLAY | action::PAUSE, Some(secs as f64), None);
+                    }
                     _ => {}
                 }
                 if !started {
                     // ring primed: start playing.
                     let _ = c.start(&s);
+                    if media_session {
+                        let _ = c.session(SessionState::Playing, "Tone", "Lyra", action::PLAY | action::PAUSE, Some(secs as f64), Some(0.0));
+                    }
                     started = true;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(2));
@@ -109,12 +122,18 @@ fn main() {
     }
     if !started {
         let _ = c.start(&s);
+        if media_session {
+            let _ = c.session(SessionState::Playing, "Tone", "Lyra", action::PLAY | action::PAUSE, Some(secs as f64), Some(0.0));
+        }
     }
     let _ = c.drain(&s);
     loop {
         match c.next_event() {
             Ok(ToApp::Drained { .. }) => break,
             Ok(ToApp::Underrun { frames, .. }) => eprintln!("lyra-play: underrun, {frames} frames"),
+            Ok(ToApp::SessionAction { action, .. }) if media_session => {
+                eprintln!("lyra-play: session action {action:?}");
+            }
             Ok(ToApp::StreamLost { .. }) | Err(_) => { eprintln!("lyra-play: stream lost"); break; }
             Ok(_) => {}
         }

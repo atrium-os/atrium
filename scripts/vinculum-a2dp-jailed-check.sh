@@ -3,7 +3,7 @@
 set -eu
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin vinculum-a2dp-jailed 7
+gate_begin vinculum-a2dp-jailed 11
 : "${B5_SSH:?path to an SSH wrapper for the disposable B5 guest}"
 : "${B5_HCI:?Bumble transport on the same simulated radio as vinculumd}"
 : "${B5_RESULTS:?new directory for gate evidence}"
@@ -42,14 +42,37 @@ for rate in 48000 44100; do
     sleep 1
     if grep -q '^AVDTP connected' "$log"; then gate_abort "AVDTP opened before consent"; fi
     ok "$rate Hz sink paired without receiving an AVDTP channel"
+    before_audio=$(g 'wc -l < /var/log/atrium/atrium-vinculum-audio.log 2>/dev/null || echo 0')
     ctl audio "$addr" on || gate_abort "grant"
     wait_line '^AVDTP started' "$log" || gate_abort "AVDTP start ($log)"
-    g "cd /root/b5-check && for ch in 0 1; do hz=440; [ \"\$ch\" = 0 ] || hz=880; daemon -u b5player -o $guest_logs/player-$rate-\$ch.log env LYRA_PLAY_ONLY=\$ch LYRA_PLAY_FREQ=\$hz LYRA_PLAY_RATE=$rate /usr/local/bin/lyra-play /atrium/sockets/audio/audio.sock media 4 </dev/null >/dev/null 2>&1; done" || gate_abort "start players"
+    wait_line '^DelayReport accepted 1500' "$log" || gate_abort "initial delay report ($log)"
+    g "cd /root/b5-check && for ch in 0 1; do hz=440; ms=1; [ \"\$ch\" = 0 ] || { hz=880; ms=0; }; daemon -u b5player -o $guest_logs/player-$rate-\$ch.log env LYRA_PLAY_ONLY=\$ch LYRA_PLAY_FREQ=\$hz LYRA_PLAY_RATE=$rate LYRA_PLAY_MEDIA_SESSION=\$ms /usr/local/bin/lyra-play /atrium/sockets/audio/audio.sock media 6 </dev/null >/dev/null 2>&1; done" || gate_abort "start players"
     sleep 1
     touch "$B5_RESULTS/capture-$rate"
     wait_line '^Tone verified' "$log" || gate_abort "decoded tones ($log)"
     ok "$rate Hz stereo music through choragusd, lyrad and the jailed profile"
-    g "for i in 1 2 3 4 5 6 7 8; do if grep -q 'lyra-play: done' $guest_logs/player-$rate-0.log && grep -q 'lyra-play: done' $guest_logs/player-$rate-1.log; then cat $guest_logs/player-$rate-*.log; exit 0; fi; sleep 1; done; exit 1" > "$B5_RESULTS/players-$rate" || gate_abort "players did not drain"
+    wait_line '^DelayReport accepted 2500' "$log" || gate_abort "dynamic delay report ($log)"
+    for i in 1 2 3 4 5; do
+        if g "tail -n +$((before_audio+1)) /var/log/atrium/atrium-vinculum-audio.log" > "$B5_RESULTS/audio-$rate.log" \
+            && grep -q "delay_reporting=true" "$B5_RESULTS/audio-$rate.log" \
+            && grep -q "delay report 1500 tenths-ms" "$B5_RESULTS/audio-$rate.log" \
+            && grep -q "delay report 2500 tenths-ms" "$B5_RESULTS/audio-$rate.log"; then
+            break
+        fi
+        sleep 1
+    done
+    grep -q "delay_reporting=true" "$B5_RESULTS/audio-$rate.log" || gate_abort "delay reporting not negotiated ($rate Hz)"
+    grep -q "delay report 1500 tenths-ms" "$B5_RESULTS/audio-$rate.log" || gate_abort "initial delay report missing in driver log ($rate Hz)"
+    grep -q "delay report 2500 tenths-ms" "$B5_RESULTS/audio-$rate.log" || gate_abort "dynamic delay report missing in driver log ($rate Hz)"
+    ok "$rate Hz AVDTP delay reporting (150 ms -> 250 ms) negotiated and updated"
+    wait_line '^AVRCP Play/Pause accepted' "$log" || gate_abort "AVRCP Play/Pause ($log)"
+    g "for i in 1 2 3 4 5 6 7 8 9 10; do if grep -q 'lyra-play: done' $guest_logs/player-$rate-0.log && grep -q 'lyra-play: done' $guest_logs/player-$rate-1.log; then cat $guest_logs/player-$rate-*.log; exit 0; fi; sleep 1; done; exit 1" > "$B5_RESULTS/players-$rate" || gate_abort "players did not drain"
+    g "tail -n +$((before_audio+1)) /var/log/atrium/atrium-vinculum-audio.log" > "$B5_RESULTS/audio-$rate.log"
+    grep -q "avrcp action Pause" "$B5_RESULTS/audio-$rate.log" || gate_abort "AVRCP Pause missing in driver log ($rate Hz)"
+    grep -q "avrcp action Play" "$B5_RESULTS/audio-$rate.log" || gate_abort "AVRCP Play missing in driver log ($rate Hz)"
+    grep -q "lyra-play: session action Pause" "$B5_RESULTS/players-$rate" || gate_abort "AVRCP Pause did not reach media session ($rate Hz)"
+    grep -q "lyra-play: session action Play" "$B5_RESULTS/players-$rate" || gate_abort "AVRCP Play did not reach media session ($rate Hz)"
+    ok "$rate Hz AVRCP Pause/Play reached Choragus media-control and active session"
     before=$(g 'wc -l < /var/log/atrium/atrium-choragusd.log')
     ctl audio "$addr" off || gate_abort "revoke"
     wait_line '^Media channel released' "$log" || gate_abort "revocation left the media channel open"

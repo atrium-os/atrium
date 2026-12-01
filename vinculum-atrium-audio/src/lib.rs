@@ -56,7 +56,12 @@ impl<C: Channels> Output<C> {
         downstream_delay: u32,
     ) -> io::Result<Self> {
         // Drain any initial AVDTP_DELAYREPORT before announcing to Lyra.
-        stream.poll_signalling()?;
+        if let Some(tenths_ms) = stream.poll_signalling()?.or_else(|| stream.delay_tenths_ms()) {
+            eprintln!(
+                "vinculum-audio: delay report {tenths_ms} tenths-ms ({} frames)",
+                stream.reported_delay_frames()
+            );
+        }
         let frames = stream.pcm_frames();
         let reported = stream.reported_delay_frames();
         let device = Device::connect(
@@ -147,7 +152,12 @@ impl<C: Channels> Output<C> {
         }
 
         // Pick up any incoming AVDTP_DELAYREPORT before publishing this tick's page.
-        self.stream.poll_signalling()?;
+        if let Some(tenths_ms) = self.stream.poll_signalling()? {
+            eprintln!(
+                "vinculum-audio: delay report {tenths_ms} tenths-ms ({} frames)",
+                self.stream.reported_delay_frames()
+            );
+        }
 
         self.pcm.fill(0.0);
         let read = self.device.ring.read(&mut self.pcm);
@@ -174,7 +184,12 @@ impl<C: Channels> Output<C> {
             consumed: self.device.ring.consumed(),
         });
         // Answer any delay report that arrived while encoding/sending.
-        self.stream.poll_signalling()?;
+        if let Some(tenths_ms) = self.stream.poll_signalling()? {
+            eprintln!(
+                "vinculum-audio: delay report {tenths_ms} tenths-ms ({} frames)",
+                self.stream.reported_delay_frames()
+            );
+        }
         self.played += frames;
         Ok(())
     }
@@ -192,6 +207,7 @@ impl<C: Channels + AvctpChannel> Output<C> {
     pub fn poll_avctp(&mut self) -> io::Result<usize> {
         let actions = self.avrcp.poll(self.stream.channels_mut())?;
         for action in &actions {
+            eprintln!("vinculum-audio: avrcp action {action:?}");
             if let Some(media) = self.media.as_mut() {
                 media.control(media_action(*action))?;
             }
