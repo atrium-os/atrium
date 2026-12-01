@@ -315,17 +315,17 @@ impl<'a> Emit<'a> {
 
     // ── operand access ────────────────────────────────────────────────
 
-    fn g(&self, v: VReg) -> G {
+    fn g(&self, v: VReg) -> Result<G, BackendError> {
         match self.loc(v) {
-            Loc::Reg(PReg::G(r)) => G::R(G32[r as usize]),
-            Loc::Slot(s) => G::M(self.slot_d(s)),
-            Loc::Reg(PReg::X(_)) => unreachable!("GPR vreg in an XMM register"),
+            Loc::Reg(PReg::G(r)) => Ok(G::R(G32[r as usize])),
+            Loc::Slot(s) => Ok(G::M(self.slot_d(s))),
+            Loc::Reg(PReg::X(x)) => Err(Self::unexpected_xmm("GPR vreg", v, x)),
         }
     }
 
     /// GPR operand in a register, loading a spilled one into `scratch`.
     fn g_reg(&mut self, v: VReg, scratch: AsmRegister32) -> Result<AsmRegister32, BackendError> {
-        match self.g(v) {
+        match self.g(v)? {
             G::R(r) => Ok(r),
             G::M(m) => {
                 self.a.mov(scratch, m).map_err(enc)?;
@@ -335,15 +335,15 @@ impl<'a> Emit<'a> {
     }
 
     /// Register a GPR result is computed into: its own, or eax if spilled.
-    fn g_dst(&self, v: VReg) -> AsmRegister32 {
-        match self.g(v) {
-            G::R(r) => r,
-            G::M(_) => eax,
+    fn g_dst(&self, v: VReg) -> Result<AsmRegister32, BackendError> {
+        match self.g(v)? {
+            G::R(r) => Ok(r),
+            G::M(_) => Ok(eax),
         }
     }
 
     fn g_fin(&mut self, v: VReg, r: AsmRegister32) -> Result<(), BackendError> {
-        match self.g(v) {
+        match self.g(v)? {
             G::R(d) if d == r => Ok(()),
             G::R(d) => self.a.mov(d, r).map_err(enc),
             G::M(m) => self.a.mov(m, r).map_err(enc),
@@ -360,13 +360,17 @@ impl<'a> Emit<'a> {
         }
     }
 
+    fn unexpected_xmm(what: &str, v: VReg, r: u8) -> BackendError {
+        BackendError::Internal(format!("{what} v{} allocated to XMM register xmm{r}", v.0))
+    }
+
     /// Store a 64-bit result computed in `r` (r11 for spilled dests).
     fn p_fin(&mut self, v: VReg, r: AsmRegister64) -> Result<(), BackendError> {
         match self.loc(v) {
             Loc::Reg(PReg::G(d)) if G64[d as usize] == r => Ok(()),
             Loc::Reg(PReg::G(d)) => self.a.mov(G64[d as usize], r).map_err(enc),
             Loc::Slot(s) => self.a.mov(qword_ptr(rsp + 16 * s as i32), r).map_err(enc),
-            Loc::Reg(PReg::X(_)) => unreachable!(),
+            Loc::Reg(PReg::X(x)) => Err(Self::unexpected_xmm("pointer dest", v, x)),
         }
     }
 
@@ -385,7 +389,7 @@ impl<'a> Emit<'a> {
                 self.a.mov(r11, qword_ptr(rsp + 16 * s as i32)).map_err(enc)?;
                 Ok(r11)
             }
-            Loc::Reg(PReg::X(_)) => unreachable!(),
+            Loc::Reg(PReg::X(x)) => Err(Self::unexpected_xmm("pointer operand", v, x)),
         }
     }
 
@@ -453,7 +457,7 @@ impl<'a> Emit<'a> {
 
     /// Set flags for "is `c` non-zero".
     fn test_bool(&mut self, c: VReg) -> Result<(), BackendError> {
-        match self.g(c) {
+        match self.g(c)? {
             G::R(r) => self.a.test(r, r).map_err(enc),
             G::M(m) => self.a.cmp(m, 0).map_err(enc),
         }
@@ -485,7 +489,7 @@ impl<'a> Emit<'a> {
                     self.a.mov(r, qword_ptr(at)).map_err(enc)?;
                     self.p_fin(*d, r)?;
                 } else {
-                    let r = self.g_dst(*d);
+                    let r = self.g_dst(*d)?;
                     self.a.mov(r, dword_ptr(at)).map_err(enc)?;
                     self.g_fin(*d, r)?;
                 }
@@ -542,7 +546,9 @@ impl<'a> Emit<'a> {
                     match self.loc(d) {
                         Loc::Reg(PReg::G(r)) => self.a.mov(G32[r as usize], 1).map_err(enc)?,
                         Loc::Slot(s) => self.a.mov(self.slot_d(s), 1).map_err(enc)?,
-                        Loc::Reg(PReg::X(_)) => unreachable!(),
+                        Loc::Reg(PReg::X(x)) => {
+                            return Err(Self::unexpected_xmm("LoadNumWorkgroups dest", d, x));
+                        }
                     }
                 }
                 self.a.set_label(&mut done).map_err(enc)?;
@@ -550,14 +556,16 @@ impl<'a> Emit<'a> {
             }
             M::AtomicStore { addr, s } => {
                 let m = self.mem(*addr)?;
-                g2!(self.a, mov, eax, self.g(*s))?;
+                let g_src = self.g(*s)?;
+                g2!(self.a, mov, eax, g_src)?;
                 self.a.xchg(m, eax).map_err(enc)?;
             }
             M::AtomicRmw { op, d, addr, v } => self.atomic_rmw(*op, *d, *addr, *v)?,
             M::AtomicCas { d, addr, expected, desired } => {
                 let m = self.mem(*addr)?;
-                g2!(self.a, mov, eax, self.g(*expected))?;
-                match self.g(*desired) {
+                let ge = self.g(*expected)?;
+                g2!(self.a, mov, eax, ge)?;
+                match self.g(*desired)? {
                     G::R(r) => {
                         self.a.lock().cmpxchg(m, r).map_err(enc)?;
                     }
@@ -674,7 +682,8 @@ impl<'a> Emit<'a> {
             M::XSelect { d, c, t, f } => {
                 // Mask from the bool: 0 → 0, 1 → all ones; vblendvps picks
                 // t where the mask's sign bit is set.
-                g2!(self.a, mov, eax, self.g(*c))?;
+                let gc = self.g(*c)?;
+                g2!(self.a, mov, eax, gc)?;
                 self.a.neg(eax).map_err(enc)?;
                 self.a.vmovd(XS1, eax).map_err(enc)?;
                 let rf = self.x_reg(*f, XS0)?;
@@ -687,12 +696,12 @@ impl<'a> Emit<'a> {
             }
 
             // ── GPR ───────────────────────────────────────────────────
-            M::GConst { d, imm } => match self.g(*d) {
+            M::GConst { d, imm } => match self.g(*d)? {
                 G::R(r) if *imm == 0 => self.a.xor(r, r).map_err(enc)?,
                 G::R(r) => self.a.mov(r, *imm).map_err(enc)?,
                 G::M(m) => self.a.mov(m, *imm).map_err(enc)?,
             },
-            M::GMov { d, s } => match (self.g(*d), self.g(*s)) {
+            M::GMov { d, s } => match (self.g(*d)?, self.g(*s)?) {
                 (G::R(rd), G::R(rs)) if rd == rs => {}
                 (G::R(rd), src) => g2!(self.a, mov, rd, src)?,
                 (G::M(md), G::R(rs)) => self.a.mov(md, rs).map_err(enc)?,
@@ -706,11 +715,15 @@ impl<'a> Emit<'a> {
             M::GBin { op, d, a, b } => self.gbin(*op, *d, *a, *b)?,
             M::GShift { op, d, a, b } => self.shift(*op, *d, *a, *b)?,
             M::GUn { op, d, a } => {
-                let rd = self.g_dst(*d);
+                let rd = self.g_dst(*d)?;
                 match op {
-                    GUnOp::Lzcnt => g2!(self.a, lzcnt, rd, self.g(*a))?,
+                    GUnOp::Lzcnt => {
+                        let ga = self.g(*a)?;
+                        g2!(self.a, lzcnt, rd, ga)?;
+                    }
                     GUnOp::Rbit => {
-                        g2!(self.a, mov, eax, self.g(*a))?;
+                        let ga = self.g(*a)?;
+                        g2!(self.a, mov, eax, ga)?;
                         self.a.bswap(eax).map_err(enc)?;
                         for (sh, mask) in [(4, 0x0f0f_0f0fu32), (2, 0x3333_3333), (1, 0x5555_5555)] {
                             // eax = ((eax >> sh) & m) | ((eax & m) << sh)
@@ -724,8 +737,9 @@ impl<'a> Emit<'a> {
                         self.a.mov(rd, eax).map_err(enc)?;
                     }
                     GUnOp::Neg | GUnOp::Not => {
-                        if self.g(*a).reg() != Some(rd) {
-                            g2!(self.a, mov, rd, self.g(*a))?;
+                        let ga = self.g(*a)?;
+                        if ga.reg() != Some(rd) {
+                            g2!(self.a, mov, rd, ga)?;
                         }
                         if *op == GUnOp::Neg {
                             self.a.neg(rd).map_err(enc)?;
@@ -745,8 +759,8 @@ impl<'a> Emit<'a> {
             }
             M::GBinI { op, d, a, imm } => self.gbin_imm(*op, *d, *a, *imm)?,
             M::GShiftI { op, d, a, imm } => {
-                let rd = self.g_dst(*d);
-                let ga = self.g(*a);
+                let rd = self.g_dst(*d)?;
+                let ga = self.g(*a)?;
                 if ga.reg() != Some(rd) {
                     g2!(self.a, mov, rd, ga)?;
                 }
@@ -763,7 +777,8 @@ impl<'a> Emit<'a> {
             }
             M::GCmp { cc, d, a, b } => {
                 let ra = self.g_reg(*a, eax)?;
-                g2!(self.a, cmp, ra, self.g(*b))?;
+                let gb = self.g(*b)?;
+                g2!(self.a, cmp, ra, gb)?;
                 let a = &mut self.a;
                 match cc {
                     ICond::Eq => a.sete(al),
@@ -814,20 +829,22 @@ impl<'a> Emit<'a> {
             }
             M::GSelect { d, c, t, f } => {
                 self.test_bool(*c)?;
-                let rd = self.g_dst(*d);
-                if self.g(*t).reg() == Some(rd) {
-                    g2!(self.a, cmove, rd, self.g(*f))?;
+                let rd = self.g_dst(*d)?;
+                let gt = self.g(*t)?;
+                let gf = self.g(*f)?;
+                if gt.reg() == Some(rd) {
+                    g2!(self.a, cmove, rd, gf)?;
                 } else {
-                    if self.g(*f).reg() != Some(rd) {
-                        g2!(self.a, mov, rd, self.g(*f))?; // mov keeps the flags
+                    if gf.reg() != Some(rd) {
+                        g2!(self.a, mov, rd, gf)?; // mov keeps the flags
                     }
-                    g2!(self.a, cmovne, rd, self.g(*t))?;
+                    g2!(self.a, cmovne, rd, gt)?;
                 }
                 self.g_fin(*d, rd)?;
             }
             M::GLoad { d, addr } => {
                 let m = self.mem(*addr)?;
-                let rd = self.g_dst(*d);
+                let rd = self.g_dst(*d)?;
                 self.a.mov(rd, m).map_err(enc)?;
                 self.g_fin(*d, rd)?;
             }
@@ -841,7 +858,7 @@ impl<'a> Emit<'a> {
             M::CvtSToF { d, a } => {
                 let rd = self.x_dst(*d);
                 self.a.vxorps(rd, rd, rd).map_err(enc)?;
-                match self.g(*a) {
+                match self.g(*a)? {
                     G::R(r) => self.a.vcvtsi2ss(rd, rd, r).map_err(enc)?,
                     G::M(m) => self.a.vcvtsi2ss(rd, rd, m).map_err(enc)?,
                 }
@@ -849,7 +866,8 @@ impl<'a> Emit<'a> {
             }
             M::CvtUToF { d, a } => {
                 // Zero-extend to 64 bits (a 32-bit mov does), convert as i64.
-                g2!(self.a, mov, eax, self.g(*a))?;
+                let ga = self.g(*a)?;
+                g2!(self.a, mov, eax, ga)?;
                 let rd = self.x_dst(*d);
                 self.a.vxorps(rd, rd, rd).map_err(enc)?;
                 self.a.vcvtsi2ss(rd, rd, rax).map_err(enc)?;
@@ -907,7 +925,7 @@ impl<'a> Emit<'a> {
                 a.nop().map_err(enc)?;
                 self.g_fin(*d, eax)?;
             }
-            M::MovXToG { d, s } => match (self.g(*d), self.x_ss(*s)) {
+            M::MovXToG { d, s } => match (self.g(*d)?, self.x_ss(*s)) {
                 (G::R(rd), X::R(rs)) => self.a.vmovd(rd, rs).map_err(enc)?,
                 (G::R(rd), X::M(ms)) => self.a.mov(rd, ms).map_err(enc)?,
                 (G::M(md), X::R(rs)) => self.a.vmovd(md, rs).map_err(enc)?,
@@ -916,7 +934,7 @@ impl<'a> Emit<'a> {
                     self.a.mov(md, eax).map_err(enc)?;
                 }
             },
-            M::MovGToX { d, s } => match (self.x_ss(*d), self.g(*s)) {
+            M::MovGToX { d, s } => match (self.x_ss(*d), self.g(*s)?) {
                 (X::R(rd), G::R(rs)) => self.a.vmovd(rd, rs).map_err(enc)?,
                 (X::R(rd), G::M(ms)) => self.a.vmovd(rd, ms).map_err(enc)?,
                 (X::M(md), G::R(rs)) => self.a.mov(md, rs).map_err(enc)?,
@@ -948,7 +966,7 @@ impl<'a> Emit<'a> {
                 }
             }
             M::CaseEq { s, imm, t } => {
-                match self.g(*s) {
+                match self.g(*s)? {
                     G::R(r) => self.a.cmp(r, *imm).map_err(enc)?,
                     G::M(m) => self.a.cmp(m, *imm).map_err(enc)?,
                 }
@@ -964,9 +982,10 @@ impl<'a> Emit<'a> {
         match inst {
             MInst::GCmp { a, b, .. } => {
                 let ra = self.g_reg(*a, eax)?;
-                g2!(self.a, cmp, ra, self.g(*b))
+                let gb = self.g(*b)?;
+                g2!(self.a, cmp, ra, gb)
             }
-            MInst::GCmpI { a, imm, .. } => match self.g(*a) {
+            MInst::GCmpI { a, imm, .. } => match self.g(*a)? {
                 G::R(r) => self.a.cmp(r, *imm).map_err(enc),
                 G::M(m) => self.a.cmp(m, *imm).map_err(enc),
             },
@@ -1041,14 +1060,16 @@ impl<'a> Emit<'a> {
                 }
             }
             MInst::GSelect { d, t, f, .. } => {
-                let rd = self.g_dst(*d);
-                if self.g(*t).reg() == Some(rd) {
-                    self.cmovcc(cc.inv(), rd, self.g(*f))?;
+                let rd = self.g_dst(*d)?;
+                let gt = self.g(*t)?;
+                let gf = self.g(*f)?;
+                if gt.reg() == Some(rd) {
+                    self.cmovcc(cc.inv(), rd, gf)?;
                 } else {
-                    if self.g(*f).reg() != Some(rd) {
-                        g2!(self.a, mov, rd, self.g(*f))?; // mov keeps the flags
+                    if gf.reg() != Some(rd) {
+                        g2!(self.a, mov, rd, gf)?; // mov keeps the flags
                     }
-                    self.cmovcc(cc, rd, self.g(*t))?;
+                    self.cmovcc(cc, rd, gt)?;
                 }
                 self.g_fin(*d, rd)?;
             }
@@ -1101,7 +1122,7 @@ impl<'a> Emit<'a> {
         match self.loc(table) {
             Loc::Reg(PReg::G(r)) => self.a.mov(rax, G64[r as usize]).map_err(enc)?,
             Loc::Slot(k) => self.a.mov(rax, qword_ptr(rsp + 16 * k as i32)).map_err(enc)?,
-            Loc::Reg(PReg::X(_)) => unreachable!(),
+            Loc::Reg(PReg::X(x)) => return Err(Self::unexpected_xmm("helper table", table, x)),
         }
         self.a.mov(r11, qword_ptr(rax + fn_off)).map_err(enc)?;
 
@@ -1183,7 +1204,7 @@ impl<'a> Emit<'a> {
 
     fn atomic_rmw(&mut self, op: AtomicOp, d: VReg, addr: Addr, v: VReg) -> Result<(), BackendError> {
         let m = self.mem(addr)?;
-        let gv = self.g(v);
+        let gv = self.g(v)?;
         match op {
             AtomicOp::Add => {
                 g2!(self.a, mov, eax, gv)?;
@@ -1305,13 +1326,13 @@ impl<'a> Emit<'a> {
         match self.loc(sink) {
             Loc::Reg(PReg::G(r)) => self.a.cmova(rd, G64[r as usize]).map_err(enc)?,
             Loc::Slot(k) => self.a.cmova(rd, qword_ptr(rsp + 16 * k as i32)).map_err(enc)?,
-            Loc::Reg(PReg::X(_)) => unreachable!(),
+            Loc::Reg(PReg::X(x)) => return Err(Self::unexpected_xmm("guard sink", sink, x)),
         }
         self.p_fin(d, rd)
     }
 
     fn bool_from_al(&mut self, d: VReg) -> Result<(), BackendError> {
-        let rd = self.g_dst(d);
+        let rd = self.g_dst(d)?;
         self.a.movzx(rd, al).map_err(enc)?;
         self.g_fin(d, rd)
     }
@@ -1594,8 +1615,8 @@ impl<'a> Emit<'a> {
                 GOp::Xor => g2!(asm, xor, d, s),
             }
         }
-        let (ga, gb) = (self.g(a), self.g(b));
-        let G::R(rd) = self.g(d) else {
+        let (ga, gb) = (self.g(a)?, self.g(b)?);
+        let G::R(rd) = self.g(d)? else {
             g2!(self.a, mov, eax, ga)?;
             apply(&mut self.a, op, eax, gb)?;
             return self.g_fin(d, eax);
@@ -1637,8 +1658,8 @@ impl<'a> Emit<'a> {
     }
 
     fn gbin_imm(&mut self, op: GOp, d: VReg, a: VReg, imm: i32) -> Result<(), BackendError> {
-        let ga = self.g(a);
-        let rd = self.g_dst(d);
+        let ga = self.g(a)?;
+        let rd = self.g_dst(d)?;
         match (op, ga) {
             (GOp::Mul, G::R(x)) => self.a.imul_3(rd, x, imm).map_err(enc)?,
             (GOp::Mul, G::M(m)) => self.a.imul_3(rd, m, imm).map_err(enc)?,
@@ -1664,8 +1685,8 @@ impl<'a> Emit<'a> {
 
     fn shift(&mut self, op: ShiftOp, d: VReg, a: VReg, b: VReg) -> Result<(), BackendError> {
         let rb = self.g_reg(b, r11d)?;
-        let rd = self.g_dst(d);
-        let ga = self.g(a);
+        let rd = self.g_dst(d)?;
+        let ga = self.g(a)?;
         macro_rules! sh {
             ($m:ident) => {
                 match ga {
@@ -1692,13 +1713,14 @@ impl<'a> Emit<'a> {
         // The divisor, as it will be after rdx is clobbered.
         let gb = match self.loc(b) {
             Loc::Reg(PReg::G(r)) if r == gpr::RDX => G::R(r11d),
-            _ => self.g(b),
+            _ => self.g(b)?,
         };
         let mut zero = self.a.create_label();
         let mut done = self.a.create_label();
         let mut go = self.a.create_label();
         self.a.mov(r11, rdx).map_err(enc)?;
-        g2!(self.a, mov, eax, self.g(a))?;
+        let ga = self.g(a)?;
+        g2!(self.a, mov, eax, ga)?;
         match gb {
             G::R(r) => self.a.cmp(r, 0).map_err(enc)?,
             G::M(m) => self.a.cmp(m, 0).map_err(enc)?,
@@ -1769,4 +1791,50 @@ impl G {
 fn to64(r: AsmRegister32) -> AsmRegister64 {
     let i = G32.iter().position(|&x| x == r).expect("GPR");
     G64[i]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_num_workgroups_xmm_dest_or_table_returns_internal_error() {
+        let vc = VCode {
+            insts: vec![
+                MInst::Entry { defs: vec![VReg(0)] },
+                MInst::LoadNumWorkgroups {
+                    table: VReg(0),
+                    dst: [VReg(1), VReg(2), VReg(3)],
+                },
+                MInst::Ret,
+            ],
+            classes: vec![Class::P, Class::G, Class::G, Class::G],
+            fixed: HashMap::new(),
+            hints: HashMap::new(),
+            num_labels: 0,
+            local_bytes: 0,
+            helper_bytes: 16,
+        };
+        let bad_dst = Allocation {
+            locs: vec![
+                Loc::Reg(PReg::G(gpr::RDX)),
+                Loc::Reg(PReg::G(gpr::RCX)),
+                Loc::Reg(PReg::X(0)),
+                Loc::Reg(PReg::G(gpr::R9)),
+            ],
+            num_slots: 0,
+        };
+        assert!(matches!(emit(&vc, &bad_dst), Err(BackendError::Internal(_))));
+
+        let bad_table = Allocation {
+            locs: vec![
+                Loc::Reg(PReg::X(1)),
+                Loc::Reg(PReg::G(gpr::RCX)),
+                Loc::Reg(PReg::G(gpr::R8)),
+                Loc::Reg(PReg::G(gpr::R9)),
+            ],
+            num_slots: 0,
+        };
+        assert!(matches!(emit(&vc, &bad_table), Err(BackendError::Internal(_))));
+    }
 }

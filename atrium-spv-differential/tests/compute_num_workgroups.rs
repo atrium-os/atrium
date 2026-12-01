@@ -60,33 +60,46 @@ fn link_to_shared_library(obj: &Path, out: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// ABI v5 SSBO descriptor table with `atrium_num_workgroups` populated in the
-/// second header word (`[table - 8]`), or `0` when `with_nwg_helper` is false.
-struct TestSsboTable {
-    words: Vec<u64>,
-    _sink: Box<[u64; atrium_spv_runtime::SSBO_SINK_BYTES / 8]>,
+/// ABI v5 SSBO descriptor table: either [`atrium_spv_runtime::SsboTable`]
+/// (which populates `atrium_num_workgroups` in `[table - 8]`), or a raw
+/// header with slot `-8 == 0` when `with_nwg_helper` is false.
+enum TestSsboTable {
+    Runtime(atrium_spv_runtime::SsboTable),
+    NullHelper {
+        words: Vec<u64>,
+        _sink: Box<[u64; atrium_spv_runtime::SSBO_SINK_BYTES / 8]>,
+    },
 }
 
 impl TestSsboTable {
     fn new(bufs: &[&mut [u8]], with_nwg_helper: bool) -> Self {
+        if with_nwg_helper {
+            let descs: Vec<atrium_spv_runtime::SsboDesc> = bufs
+                .iter()
+                .map(|b| atrium_spv_runtime::SsboDesc {
+                    base: b.as_ptr() as u64,
+                    size: b.len() as u64,
+                })
+                .collect();
+            return Self::Runtime(atrium_spv_runtime::SsboTable::new(&descs));
+        }
         let mut sink = Box::new([0u64; atrium_spv_runtime::SSBO_SINK_BYTES / 8]);
         let mut words = Vec::with_capacity(2 + 2 * bufs.len());
         words.push(sink.as_mut_ptr() as u64);
-        words.push(if with_nwg_helper {
-            atrium_spv_runtime::atrium_num_workgroups as *const () as usize as u64
-        } else {
-            0
-        });
+        words.push(0);
         for b in bufs {
             words.push(b.as_ptr() as u64);
             words.push(b.len() as u64);
         }
-        Self { words, _sink: sink }
+        Self::NullHelper { words, _sink: sink }
     }
 
     fn as_ptr(&self) -> *mut u8 {
-        // SAFETY: `words` always has the two 8-byte header slots before entry 0.
-        unsafe { self.words.as_ptr().add(2) as *mut u8 }
+        match self {
+            Self::Runtime(t) => t.as_ptr(),
+            // SAFETY: `words` always has the two 8-byte header slots before entry 0.
+            Self::NullHelper { words, .. } => unsafe { words.as_ptr().add(2) as *mut u8 },
+        }
     }
 }
 
@@ -539,7 +552,7 @@ fn differential_num_workgroups_access_chain_and_fallback() {
     assert_eq!(words_from_bytes(&cl_bufs[0]), words_from_bytes(&interp_bufs[0]));
     assert_eq!(words_from_bytes(&bk_bufs[0]), words_from_bytes(&interp_bufs[0]));
 
-    // Plain SsboTable::new (header slot -8 == 0) must safely fall back to [1, 1, 1].
+    // Null helper slot (header slot -8 == 0) must safely fall back to [1, 1, 1].
     let mut cl_fb = vec![vec![0u8; 6 * 4]];
     run_compute_backend(&spv, NativeBackend::Cranelift, [1, 1, 1], ls, &mut cl_fb, false, false);
     let mut bk_fb = vec![vec![0u8; 6 * 4]];

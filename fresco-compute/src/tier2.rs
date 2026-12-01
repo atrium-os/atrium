@@ -212,7 +212,7 @@ impl Tier2 {
         // group rects are within the raster grid.
         unsafe {
             self.dispatch(self.bin.1, &t, h.bin_groups(), [BIN_LOCAL, 1, 1]);
-            self.dispatch_rects(self.raster.1, &t, &groups, [RASTER_LOCAL, RASTER_LOCAL, 1]);
+            self.dispatch_rects(self.raster.1, &t, h.raster_groups(), &groups, [RASTER_LOCAL, RASTER_LOCAL, 1]);
         }
         self.return_mask_scratch(mask);
         Ok(())
@@ -267,7 +267,7 @@ impl Tier2 {
         // raster grid.
         unsafe {
             self.dispatch(self.bin.1, &t, h.bin_groups(), [BIN_LOCAL, 1, 1]);
-            self.dispatch_lanes(self.raster.1, &t, &items);
+            self.dispatch_lanes(self.raster.1, &t, h.raster_groups(), &items);
         }
         self.return_mask_scratch(mask);
         Ok(())
@@ -275,7 +275,7 @@ impl Tier2 {
 
     /// Run `cs` for workgroups `[gx, gy]` with only lanes `lx0..lx1`,
     /// `ly0..ly1` of each (items `[gx, gy, lx0, ly0, lx1, ly1]`).
-    unsafe fn dispatch_lanes(&self, cs: CsMain, table: &SsboTable, items: &[[u32; 6]]) {
+    unsafe fn dispatch_lanes(&self, cs: CsMain, table: &SsboTable, groups: [u32; 3], items: &[[u32; 6]]) {
         if items.is_empty() {
             return;
         }
@@ -286,6 +286,7 @@ impl Tier2 {
         std::thread::scope(|s| {
             for part in items.chunks(chunk) {
                 s.spawn(move || {
+                    let _nwg = NumWorkgroupsGuard::new(groups);
                     let mut img = atrium_spv_runtime::image_table_buffer(0);
                     atrium_spv_runtime::write_barrier_helper_ptr(&mut img, atrium_spv_runtime::atrium_barrier);
                     let out = table_addr as *mut u8;
@@ -416,13 +417,13 @@ impl Tier2 {
         table[cb::LUT as usize] = desc(&c.lut);
         let table = SsboTable::new(&table);
         // SAFETY: as in `compose`; the group rects are within its grid.
-        unsafe { self.dispatch_rects(self.compose.1, &table, &groups, [COMPOSE_LOCAL, COMPOSE_LOCAL, 1]) };
+        unsafe { self.dispatch_rects(self.compose.1, &table, g, &groups, [COMPOSE_LOCAL, COMPOSE_LOCAL, 1]) };
         Ok(())
     }
 
     /// Run the workgroups in `rects` (`[gx0, gy0, gx1, gy1)`, z 0), each
     /// once even where rects overlap, spread over the threads.
-    unsafe fn dispatch_rects(&self, cs: CsMain, table: &SsboTable, rects: &[[u32; 4]], local: [u32; 3]) {
+    unsafe fn dispatch_rects(&self, cs: CsMain, table: &SsboTable, groups: [u32; 3], rects: &[[u32; 4]], local: [u32; 3]) {
         let mut ids: Vec<(u32, u32)> = rects
             .iter()
             .flat_map(|r| (r[1]..r[3]).flat_map(move |y| (r[0]..r[2]).map(move |x| (x, y))))
@@ -439,6 +440,7 @@ impl Tier2 {
         std::thread::scope(|s| {
             for part in ids.chunks(chunk) {
                 s.spawn(move || {
+                    let _nwg = NumWorkgroupsGuard::new(groups);
                     let mut img = atrium_spv_runtime::image_table_buffer(0);
                     atrium_spv_runtime::write_barrier_helper_ptr(&mut img, atrium_spv_runtime::atrium_barrier);
                     let out = table_addr as *mut u8;
@@ -457,34 +459,163 @@ impl Tier2 {
     }
 
     unsafe fn dispatch(&self, cs: CsMain, table: &SsboTable, groups: [u32; 3], local: [u32; 3]) {
-        let total = groups[0] as u64 * groups[1] as u64 * groups[2] as u64;
-        let n = (self.threads as u64).min(total).max(1);
-        let chunk = total.div_ceil(n);
-        let table_addr = table.as_ptr() as usize;
-        let _ = table; // borrowed for the whole scope below
-        std::thread::scope(|s| {
-            for t in 0..n {
-                let (lo, hi) = (t * chunk, ((t + 1) * chunk).min(total));
-                s.spawn(move || {
-                    // X0: the storage-image table; the bespoke backend lowers
-                    // a barrier through its slot, so it must not be null.
-                    let mut img = atrium_spv_runtime::image_table_buffer(0);
-                    atrium_spv_runtime::write_barrier_helper_ptr(&mut img, atrium_spv_runtime::atrium_barrier);
-                    let out = table_addr as *mut u8;
-                    for w in lo..hi {
-                        let gx = (w % groups[0] as u64) as u32;
-                        let gy = ((w / groups[0] as u64) % groups[1] as u64) as u32;
-                        let gz = (w / (groups[0] as u64 * groups[1] as u64)) as u32;
-                        for lz in 0..local[2] {
-                            for ly in 0..local[1] {
-                                for lx in 0..local[0] {
-                                    cs(img.as_ptr(), std::ptr::null(), out, gx, gy, gz, lx, ly, lz, std::ptr::null_mut());
-                                }
+        // SAFETY: caller upholds `table` and `cs` lifetimes/bounds.
+        unsafe { dispatch_workgroups(self.threads, cs, table, groups, local) };
+    }
+}
+
+/// Restores `THREAD_NUM_WORKGROUPS` to `[1, 1, 1]` on drop so panics/unwinds
+/// never leak stale grid dimensions on worker threads.
+struct NumWorkgroupsGuard;
+
+impl NumWorkgroupsGuard {
+    fn new(groups: [u32; 3]) -> Self {
+        atrium_spv_runtime::set_thread_num_workgroups(groups);
+        Self
+    }
+}
+
+impl Drop for NumWorkgroupsGuard {
+    fn drop(&mut self) {
+        atrium_spv_runtime::clear_thread_num_workgroups();
+    }
+}
+
+/// Dispatch `cs` across `threads` scoped workers with `SsboTable` and TLS
+/// `gl_NumWorkGroups` populated via [`NumWorkgroupsGuard`].
+unsafe fn dispatch_workgroups(threads: usize, cs: CsMain, table: &SsboTable, groups: [u32; 3], local: [u32; 3]) {
+    let total = groups[0] as u64 * groups[1] as u64 * groups[2] as u64;
+    let n = (threads as u64).min(total).max(1);
+    let chunk = total.div_ceil(n);
+    let table_addr = table.as_ptr() as usize;
+    let _ = table; // borrowed for the whole scope below
+    std::thread::scope(|s| {
+        for t in 0..n {
+            let (lo, hi) = (t * chunk, ((t + 1) * chunk).min(total));
+            s.spawn(move || {
+                let _nwg = NumWorkgroupsGuard::new(groups);
+                // X0: the storage-image table; the bespoke backend lowers
+                // a barrier through its slot, so it must not be null.
+                let mut img = atrium_spv_runtime::image_table_buffer(0);
+                atrium_spv_runtime::write_barrier_helper_ptr(&mut img, atrium_spv_runtime::atrium_barrier);
+                let out = table_addr as *mut u8;
+                for w in lo..hi {
+                    let gx = (w % groups[0] as u64) as u32;
+                    let gy = ((w / groups[0] as u64) % groups[1] as u64) as u32;
+                    let gz = (w / (groups[0] as u64 * groups[1] as u64)) as u32;
+                    for lz in 0..local[2] {
+                        for ly in 0..local[1] {
+                            for lx in 0..local[0] {
+                                cs(img.as_ptr(), std::ptr::null(), out, gx, gy, gz, lx, ly, lz, std::ptr::null_mut());
                             }
                         }
                     }
-                });
-            }
+                }
+            });
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "C" fn read_nwg_via_ssbo_table(
+        _uni: *const u8,
+        _pc: *const u8,
+        out: *mut u8,
+        gx: u32,
+        gy: u32,
+        gz: u32,
+        _lx: u32,
+        _ly: u32,
+        _lz: u32,
+        _wg: *mut u8,
+    ) {
+        // SAFETY: `out` is `SsboTable::as_ptr()`, which places the
+        // `atrium_num_workgroups` helper pointer at `SSBO_NUM_WORKGROUPS_OFFSET`
+        // (-8) and binding 0's `{ base, size }` descriptor at offset 0.
+        unsafe {
+            let helper_addr = out
+                .offset(atrium_spv_runtime::SSBO_NUM_WORKGROUPS_OFFSET as isize)
+                .cast::<u64>()
+                .read_unaligned();
+            assert_ne!(helper_addr, 0, "SsboTable::new must populate word 1");
+            let helper: unsafe extern "C" fn(*mut u32) = std::mem::transmute(helper_addr as usize);
+            let mut nwg = [0u32; 3];
+            helper(nwg.as_mut_ptr());
+            let base = out.cast::<u64>().read_unaligned() as *mut u32;
+            let wg_idx = ((gz * nwg[1] + gy) * nwg[0] + gx) as usize;
+            std::ptr::copy_nonoverlapping(nwg.as_ptr(), base.add(wg_idx * 3), 3);
+        }
+    }
+
+    #[test]
+    fn ssbo_table_new_exposes_real_num_workgroups_and_guard_clears_on_unwind() {
+        let grid = [3u32, 2, 4];
+        let total = (grid[0] * grid[1] * grid[2]) as usize;
+        let mut words = vec![0u32; total * 3];
+        let desc0 = SsboDesc {
+            base: words.as_mut_ptr() as u64,
+            size: (words.len() * std::mem::size_of::<u32>()) as u64,
+        };
+        let table = SsboTable::new(&[desc0]);
+        // SAFETY: `table` covers `words` for every `(gx, gy, gz)` in `grid`.
+        unsafe { dispatch_workgroups(2, read_nwg_via_ssbo_table, &table, grid, [1, 1, 1]) };
+        for (wg, chunk) in words.chunks_exact(3).enumerate() {
+            assert_eq!(chunk, &grid, "workgroup {wg} saw stale NumWorkgroups");
+        }
+        assert_eq!(atrium_spv_runtime::thread_num_workgroups(), [1, 1, 1]);
+
+        // Verify NumWorkgroupsGuard restores [1, 1, 1] when a Rust scope unwinds.
+        let res = std::panic::catch_unwind(|| {
+            let _guard = NumWorkgroupsGuard::new([5, 3, 2]);
+            assert_eq!(atrium_spv_runtime::thread_num_workgroups(), [5, 3, 2]);
+            panic!("simulated unwind");
         });
+        assert!(res.is_err());
+        assert_eq!(atrium_spv_runtime::thread_num_workgroups(), [1, 1, 1]);
+    }
+
+    #[cfg(feature = "cranelift")]
+    #[test]
+    fn compiled_num_workgroups_kernel_reads_real_grid_via_ssbo_table_new() {
+        use atrium_spv_backend_cranelift::{compile_blob, Target};
+        let ls = [2u32, 2, 1];
+        let grid = [3u32, 2, 4];
+        let spv = crate::workloads::build_num_workgroups_3d_spv(ls);
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ShaderCache::new(LoaderConfig {
+            cache_root: dir.path().to_path_buf(),
+            abi_version: atrium_spv_ir::TIER2_SHADER_ABI_VERSION,
+            compile_binary: PathBuf::new(),
+        });
+        let version_dir = cache.version_dir();
+        std::fs::create_dir_all(&version_dir).unwrap();
+        let hash = ShaderCache::hash(&spv);
+        let module = atrium_spv_frontend::translate(&spv).expect("frontend");
+        let compiled = compile_blob(&module, Target::host()).expect("cranelift");
+        std::fs::write(version_dir.join(format!("{hash}.pcmap")), &compiled.pcmap).unwrap();
+        std::fs::write(version_dir.join(format!("{hash}.afblob")), &compiled.blob).unwrap();
+        let loaded = cache.load_or_compile(&spv).expect("load_or_compile");
+        let cs = loaded.entry_points.cs_main.expect("cs_main");
+
+        let total_inv = (grid[0] * ls[0] * grid[1] * ls[1] * grid[2] * ls[2]) as usize;
+        let mut words = vec![0xDEAD_BEEFu32; total_inv * 6];
+        let desc0 = SsboDesc {
+            base: words.as_mut_ptr() as u64,
+            size: (words.len() * std::mem::size_of::<u32>()) as u64,
+        };
+        let table = SsboTable::new(&[desc0]);
+        // SAFETY: `words` is sized for `total_inv * 6` u32 lanes and outlives dispatch.
+        unsafe { dispatch_workgroups(2, cs, &table, grid, ls) };
+        for inv in 0..total_inv {
+            let base = inv * 6;
+            assert_eq!(
+                &words[base..base + 3],
+                &grid,
+                "invocation {inv} got silent [1,1,1] instead of {grid:?}"
+            );
+        }
     }
 }

@@ -339,10 +339,16 @@ pub const SSBO_DESC_BYTES: usize = 16;
 pub const SSBO_SINK_BYTES: usize = 64;
 
 /// Byte offset, relative to the table pointer the shader gets, of the
-/// sink's address: the 16 bytes before entry 0 hold `{ u64 sink, 0 }`.
+/// sink's address: the 16 bytes before entry 0 hold
+/// `{ u64 sink, u64 atrium_num_workgroups }`.
 pub const SSBO_SINK_OFFSET: i32 = -16;
 
-/// An ABI v5 StorageBuffer descriptor table with its sink. Pass
+/// Byte offset, relative to the table pointer the shader gets, of the
+/// `atrium_num_workgroups` helper pointer in header word 1.
+pub const SSBO_NUM_WORKGROUPS_OFFSET: i32 = -8;
+
+/// An ABI v5 StorageBuffer descriptor table with its sink and runtime helper
+/// header (`[sink_ptr, atrium_num_workgroups]` before entry 0). Pass
 /// [`SsboTable::as_ptr`] as the shader's table argument; keep the table
 /// (and the buffers it describes) alive while the shader runs. Out-of-
 /// bounds writes from any invocation land in the sink and are lost;
@@ -355,11 +361,14 @@ pub struct SsboTable {
 
 impl SsboTable {
     /// A table over `descs`, entry i for binding i.
+    ///
+    /// Writes `sink_ptr` to header word 0 (`[table_ptr - 16]`) and
+    /// `atrium_num_workgroups` to header word 1 (`[table_ptr - 8]`).
     pub fn new(descs: &[SsboDesc]) -> Self {
         let mut sink = Box::new([0u64; SSBO_SINK_BYTES / 8]);
         let mut words = Vec::with_capacity(2 + 2 * descs.len());
         words.push(sink.as_mut_ptr() as u64);
-        words.push(0);
+        words.push(atrium_num_workgroups as *const () as usize as u64);
         for d in descs {
             words.push(d.base);
             words.push(d.size);
@@ -369,7 +378,11 @@ impl SsboTable {
 
     /// The table pointer for the shader: entry 0.
     pub fn as_ptr(&self) -> *mut u8 {
-        // SAFETY: `words` always holds the two header words.
+        // SAFETY: `words` always starts with the two 8-byte header words
+        // (`[sink_ptr, atrium_num_workgroups]` at `SSBO_SINK_OFFSET = -16` and
+        // `SSBO_NUM_WORKGROUPS_OFFSET = -8` relative to entry 0), so `.add(2)`
+        // stays within the `words` allocation (one-past-the-end when `descs`
+        // is empty) and reads at -16/-8 stay within the live `words` header.
         unsafe { self.words.as_ptr().add(2) as *mut u8 }
     }
 }
@@ -3010,6 +3023,43 @@ compare_enable: 0, compare_op: 0,
         assert_eq!(out, [9, 4, 2]);
         clear_thread_num_workgroups();
         assert_eq!(thread_num_workgroups(), [1, 1, 1]);
+    }
+
+    #[test]
+    fn ssbo_table_header_populates_sink_and_num_workgroups_helper() {
+        assert_eq!(SSBO_SINK_OFFSET, -16);
+        assert_eq!(SSBO_NUM_WORKGROUPS_OFFSET, -8);
+
+        let mut buf = [0u8; 32];
+        let descs = [SsboDesc::of(&mut buf)];
+        for table in [SsboTable::new(&[]), SsboTable::new(&descs)] {
+            let ptr = table.as_ptr();
+            // SAFETY: `SsboTable::new` always places two 8-byte header words
+            // at offsets `SSBO_SINK_OFFSET` (-16) and `SSBO_NUM_WORKGROUPS_OFFSET` (-8).
+            let (word0, word1) = unsafe {
+                let w0 = ptr.offset(SSBO_SINK_OFFSET as isize).cast::<u64>().read_unaligned();
+                let w1 = ptr
+                    .offset(SSBO_NUM_WORKGROUPS_OFFSET as isize)
+                    .cast::<u64>()
+                    .read_unaligned();
+                (w0, w1)
+            };
+            assert_ne!(word0, 0, "sink pointer must be non-null");
+            assert_eq!(
+                word1,
+                atrium_num_workgroups as *const () as usize as u64,
+                "word 1 must hold atrium_num_workgroups helper pointer"
+            );
+
+            set_thread_num_workgroups([7, 5, 3]);
+            // SAFETY: `word1` was just verified to equal `atrium_num_workgroups`.
+            let helper: unsafe extern "C" fn(*mut u32) = unsafe { std::mem::transmute(word1 as usize) };
+            let mut out = [0u32; 3];
+            // SAFETY: `out` has room for 3 `u32` elements.
+            unsafe { helper(out.as_mut_ptr()) };
+            assert_eq!(out, [7, 5, 3]);
+            clear_thread_num_workgroups();
+        }
     }
 
     #[test]
