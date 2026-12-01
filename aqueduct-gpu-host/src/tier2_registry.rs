@@ -1540,20 +1540,72 @@ fn is_top_left_edge(p: (f32, f32), q: (f32, f32), ccw: bool) -> bool {
     (p.1 == q.1 && q.0 > p.0) || q.1 < p.1
 }
 
+trait EdgeMaskLane: Copy {
+    type Mask: Copy + std::ops::BitAnd<Output = Self::Mask>;
+    fn gt_zero(self) -> Self::Mask;
+    fn ge_zero(self) -> Self::Mask;
+    fn lt_zero(self) -> Self::Mask;
+    fn le_zero(self) -> Self::Mask;
+    fn all_false() -> Self::Mask;
+}
+
+impl EdgeMaskLane for f32 {
+    type Mask = bool;
+    #[inline(always)] fn gt_zero(self) -> bool { self > 0.0 }
+    #[inline(always)] fn ge_zero(self) -> bool { self >= 0.0 }
+    #[inline(always)] fn lt_zero(self) -> bool { self < 0.0 }
+    #[inline(always)] fn le_zero(self) -> bool { self <= 0.0 }
+    #[inline(always)] fn all_false() -> bool { false }
+}
+
+impl EdgeMaskLane for std::simd::f32x8 {
+    type Mask = std::simd::Mask<i32, 8>;
+    #[inline(always)]
+    fn gt_zero(self) -> Self::Mask {
+        use std::simd::cmp::SimdPartialOrd;
+        self.simd_gt(Self::splat(0.0))
+    }
+    #[inline(always)]
+    fn ge_zero(self) -> Self::Mask {
+        use std::simd::cmp::SimdPartialOrd;
+        self.simd_ge(Self::splat(0.0))
+    }
+    #[inline(always)]
+    fn lt_zero(self) -> Self::Mask {
+        use std::simd::cmp::SimdPartialOrd;
+        self.simd_lt(Self::splat(0.0))
+    }
+    #[inline(always)]
+    fn le_zero(self) -> Self::Mask {
+        use std::simd::cmp::SimdPartialOrd;
+        self.simd_le(Self::splat(0.0))
+    }
+    #[inline(always)]
+    fn all_false() -> Self::Mask {
+        Self::Mask::splat(false)
+    }
+}
+
 #[inline(always)]
-fn edges_inside(we0: f32, we1: f32, we2: f32, total_edge: f32, top_left: [bool; 3]) -> bool {
+fn edges_inside<T: EdgeMaskLane>(
+    we0: T,
+    we1: T,
+    we2: T,
+    total_edge: f32,
+    top_left: [bool; 3],
+) -> T::Mask {
     if total_edge > 0.0 {
-        let ok0 = if top_left[0] { we0 >= 0.0 } else { we0 > 0.0 };
-        let ok1 = if top_left[1] { we1 >= 0.0 } else { we1 > 0.0 };
-        let ok2 = if top_left[2] { we2 >= 0.0 } else { we2 > 0.0 };
-        ok0 && ok1 && ok2
+        let ok0 = if top_left[0] { we0.ge_zero() } else { we0.gt_zero() };
+        let ok1 = if top_left[1] { we1.ge_zero() } else { we1.gt_zero() };
+        let ok2 = if top_left[2] { we2.ge_zero() } else { we2.gt_zero() };
+        ok0 & ok1 & ok2
     } else if total_edge < 0.0 {
-        let ok0 = if top_left[0] { we0 <= 0.0 } else { we0 < 0.0 };
-        let ok1 = if top_left[1] { we1 <= 0.0 } else { we1 < 0.0 };
-        let ok2 = if top_left[2] { we2 <= 0.0 } else { we2 < 0.0 };
-        ok0 && ok1 && ok2
+        let ok0 = if top_left[0] { we0.le_zero() } else { we0.lt_zero() };
+        let ok1 = if top_left[1] { we1.le_zero() } else { we1.lt_zero() };
+        let ok2 = if top_left[2] { we2.le_zero() } else { we2.lt_zero() };
+        ok0 & ok1 & ok2
     } else {
-        false
+        T::all_false()
     }
 }
 
@@ -3016,7 +3068,6 @@ fn rasterize_stripe_simd(
     fs_main: atrium_spv_loader::FsMain,
 ) {
     use std::simd::f32x8;
-    use std::simd::cmp::SimdPartialOrd;
 
     let tile_y = task.stripe_y;
     let stripe_pixel_y = tile_y * TILE_SIZE;
@@ -3041,7 +3092,6 @@ fn rasterize_stripe_simd(
         if cfast_eligible(setup, draw) { Some(CFast::new(draw)) } else { None };
 
     let te = f32x8::splat(setup.total_edge);
-    let zero = f32x8::splat(0.0);
     let lane_idx = f32x8::from_array([0., 1., 2., 3., 4., 5., 6., 7.]);
 
     // Edge-function constant coefficients (computed once in f32 to
@@ -3074,20 +3124,7 @@ fn rasterize_stripe_simd(
                 - f32x8::splat(e1y) * (cx - f32x8::splat(c.0));
             let we2 = f32x8::splat(e2x) * (cy_v - f32x8::splat(a.1))
                 - f32x8::splat(e2y) * (cx - f32x8::splat(a.0));
-            let inside = if setup.total_edge > 0.0 {
-                let ok0 = if setup.top_left[0] { we0.simd_ge(zero) } else { we0.simd_gt(zero) };
-                let ok1 = if setup.top_left[1] { we1.simd_ge(zero) } else { we1.simd_gt(zero) };
-                let ok2 = if setup.top_left[2] { we2.simd_ge(zero) } else { we2.simd_gt(zero) };
-                ok0 & ok1 & ok2
-            } else if setup.total_edge < 0.0 {
-                let ok0 = if setup.top_left[0] { we0.simd_le(zero) } else { we0.simd_lt(zero) };
-                let ok1 = if setup.top_left[1] { we1.simd_le(zero) } else { we1.simd_lt(zero) };
-                let ok2 = if setup.top_left[2] { we2.simd_le(zero) } else { we2.simd_lt(zero) };
-                ok0 & ok1 & ok2
-            } else {
-                std::simd::Mask::splat(false)
-            };
-            let inside = inside.to_array();
+            let inside = edges_inside(we0, we1, we2, setup.total_edge, setup.top_left).to_array();
 
             // Const-fill fast write: skip the barycentric / oiw / depth
             // block entirely for the covered lanes.

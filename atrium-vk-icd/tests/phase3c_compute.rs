@@ -53,6 +53,10 @@ struct Phase3cDaemon {
 
 impl Phase3cDaemon {
     fn start(name: &str) -> Self {
+        Self::start_with_backend(name, None)
+    }
+
+    fn start_with_backend(name: &str, force_backend: Option<&str>) -> Self {
         let sock = tmp_socket(name);
         let _ = std::fs::remove_file(&sock);
         let cache_dir = TempDir::new().unwrap();
@@ -71,7 +75,10 @@ impl Phase3cDaemon {
             let _ = listener.accept_loop();
         });
         thread::sleep(Duration::from_millis(50));
-        let env = EnvLock::set(&sock);
+        let env = match force_backend {
+            Some(b) => EnvLock::set_with_force_backend(&sock, b),
+            None => EnvLock::set(&sock),
+        };
         Self {
             sock,
             _cache_dir: cache_dir,
@@ -623,4 +630,72 @@ fn vk_phase3c_atomics_cas_workgroup_and_subgroups_end_to_end() {
     }
     ctx.destroy_ssbo(ssbo_sg);
     ctx.destroy_pipeline_bundle(s_mod, s_dsl, s_pl, s_pipe);
+}
+
+#[test]
+fn vk_phase3c_num_workgroups_cranelift_and_bespoke() {
+    let _ = env_logger::builder().is_test(true).try_init();
+    let ls = [2u32, 2, 1];
+    let spv_3d = build_num_workgroups_3d_spv(ls);
+    let spv_1d = build_num_workgroups_spv(4);
+
+    for backend in ["cranelift", "bespoke"] {
+        let _daemon = Phase3cDaemon::start_with_backend(&format!("p3c_nwg_{backend}"), Some(backend));
+        let ctx = VkCtx::new();
+
+        // 1. 3D multi-workgroup dispatch [3, 2, 4] with local_size = [2, 2, 1].
+        let grid = [3u32, 2, 4];
+        let total_inv = (grid[0] * ls[0] * grid[1] * ls[1] * grid[2] * ls[2]) as usize;
+        let sentinel = 0xCAFE_F00Du32;
+        let init_words = vec![sentinel; total_inv * 6 + GUARD_WORDS];
+        let init_bytes: Vec<u8> = init_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let (m3, d3, p3, pipe3) = ctx.create_compute_pipeline(&spv_3d, 1);
+        let ssbo3 = ctx.alloc_ssbo(&init_bytes);
+        ctx.dispatch_ssbos(pipe3, d3, p3, &[&ssbo3], grid);
+        let out3 = bytes_to_words(&ctx.read_ssbo(&ssbo3, init_bytes.len()));
+        for gz in 0..(grid[2] * ls[2]) {
+            for gy in 0..(grid[1] * ls[1]) {
+                for gx in 0..(grid[0] * ls[0]) {
+                    let lin = ((gz * (grid[1] * ls[1]) + gy) * (grid[0] * ls[0]) + gx) as usize;
+                    let base = lin * 6;
+                    assert_eq!(
+                        &out3[base..base + 3],
+                        &grid,
+                        "{backend}: NumWorkgroups mismatch at ({gx},{gy},{gz})"
+                    );
+                    assert_eq!(out3[base + 3], gx / ls[0], "{backend}: wg.x");
+                    assert_eq!(out3[base + 4], gy / ls[1], "{backend}: wg.y");
+                    assert_eq!(out3[base + 5], gz / ls[2], "{backend}: wg.z");
+                }
+            }
+        }
+        assert!(
+            out3[total_inv * 6..].iter().all(|&w| w == sentinel),
+            "{backend}: trailing guard sentinel overwritten"
+        );
+        ctx.destroy_ssbo(ssbo3);
+        ctx.destroy_pipeline_bundle(m3, d3, p3, pipe3);
+
+        // 2. 1D workload builder dispatch [5, 1, 1] with local_size = 4.
+        let grid_1d = [5u32, 1, 1];
+        let inv_1d = 20usize;
+        let init1_words = vec![sentinel; inv_1d * 5 + GUARD_WORDS];
+        let init1_bytes: Vec<u8> = init1_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let (m1, d1, p1, pipe1) = ctx.create_compute_pipeline(&spv_1d, 1);
+        let ssbo1 = ctx.alloc_ssbo(&init1_bytes);
+        ctx.dispatch_ssbos(pipe1, d1, p1, &[&ssbo1], grid_1d);
+        let out1 = bytes_to_words(&ctx.read_ssbo(&ssbo1, init1_bytes.len()));
+        for gx in 0..inv_1d {
+            let base = gx * 5;
+            assert_eq!(&out1[base..base + 3], &grid_1d, "{backend}: 1d nwg at {gx}");
+            assert_eq!(out1[base + 3], (gx / 4) as u32, "{backend}: 1d wg.x at {gx}");
+            assert_eq!(out1[base + 4], 0, "{backend}: 1d wg.y at {gx}");
+        }
+        assert!(
+            out1[inv_1d * 5..].iter().all(|&w| w == sentinel),
+            "{backend}: 1d trailing guard sentinel overwritten"
+        );
+        ctx.destroy_ssbo(ssbo1);
+        ctx.destroy_pipeline_bundle(m1, d1, p1, pipe1);
+    }
 }

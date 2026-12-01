@@ -517,6 +517,37 @@ impl<'a> Emit<'a> {
                 self.a.call(rax).map_err(enc)?;
             }
             M::CallHelper { table, fn_off, args, ret } => self.call_helper(*table, *fn_off, args, *ret)?,
+            M::LoadNumWorkgroups { table, dst } => {
+                let mut fallback = self.a.create_label();
+                let mut done = self.a.create_label();
+                let t = self.g64(*table)?;
+                self.a.test(t, t).map_err(enc)?;
+                self.a.je(fallback).map_err(enc)?;
+                self.a
+                    .mov(r11, qword_ptr(t + crate::vcode::SSBO_NUM_WORKGROUPS_OFFSET))
+                    .map_err(enc)?;
+                self.a.test(r11, r11).map_err(enc)?;
+                self.a.je(fallback).map_err(enc)?;
+                self.a.lea(rdi, qword_ptr(rsp + self.helper)).map_err(enc)?;
+                self.a.call(r11).map_err(enc)?;
+                for (lane, &d) in dst.iter().enumerate() {
+                    self.a
+                        .mov(eax, dword_ptr(rsp + (self.helper + 4 * lane as i32)))
+                        .map_err(enc)?;
+                    self.g_fin(d, eax)?;
+                }
+                self.a.jmp(done).map_err(enc)?;
+                self.a.set_label(&mut fallback).map_err(enc)?;
+                for &d in dst.iter() {
+                    match self.loc(d) {
+                        Loc::Reg(PReg::G(r)) => self.a.mov(G32[r as usize], 1).map_err(enc)?,
+                        Loc::Slot(s) => self.a.mov(self.slot_d(s), 1).map_err(enc)?,
+                        Loc::Reg(PReg::X(_)) => unreachable!(),
+                    }
+                }
+                self.a.set_label(&mut done).map_err(enc)?;
+                self.a.nop().map_err(enc)?;
+            }
             M::AtomicStore { addr, s } => {
                 let m = self.mem(*addr)?;
                 g2!(self.a, mov, eax, self.g(*s))?;

@@ -3093,11 +3093,26 @@ impl Tier2Backend {
         }
         // ABI v5: always a table of `{ base, size }` per binding;
         // the shader bounds-checks every access against `size`.
+        // The 16-byte prefix holds `{ sink, atrium_num_workgroups }`
+        // at offsets -16 and -8 from `out_ptr` so compute shaders
+        // reading `gl_NumWorkGroups` can call `atrium_num_workgroups`
+        // without external relocations.
         let descs: Vec<atrium_spv_runtime::SsboDesc> = per_binding.iter_mut()
             .map(|buf| atrium_spv_runtime::SsboDesc::of(buf))
             .collect();
-        let ssbo_table = atrium_spv_runtime::SsboTable::new(&descs);
-        let out_ptr: *mut u8 = ssbo_table.as_ptr();
+        let mut ssbo_sink = Box::new([0u64; atrium_spv_runtime::SSBO_SINK_BYTES / 8]);
+        let mut ssbo_words: Vec<u64> = Vec::with_capacity(2 + 2 * descs.len());
+        ssbo_words.push(ssbo_sink.as_mut_ptr() as u64);
+        ssbo_words.push(atrium_spv_runtime::atrium_num_workgroups as *const () as usize as u64);
+        for d in &descs {
+            ssbo_words.push(d.base);
+            ssbo_words.push(d.size);
+        }
+        // SAFETY: `ssbo_words` starts with the 2 header words (`sink`,
+        // `atrium_num_workgroups`), so `.add(2)` points to entry 0 and
+        // `ssbo_words` + `ssbo_sink` outlive the dispatch scope below.
+        let out_ptr: *mut u8 = unsafe { ssbo_words.as_ptr().add(2) as *mut u8 };
+        let _retain_ssbo_table = (&ssbo_words, &ssbo_sink);
 
         // Workgroup-parallel dispatch.  Workgroups are
         // independent by Vulkan semantics (no cross-workgroup

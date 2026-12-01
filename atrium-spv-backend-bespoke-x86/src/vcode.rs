@@ -32,6 +32,9 @@ pub(crate) const IMG_TABLE_DESC_BASE: i32 = 72;
 pub(crate) const SSBO_DESC_BYTES: u32 = 16;
 /// Offset of the sink address from the SSBO table pointer; pinned too.
 pub(crate) const SSBO_SINK_OFFSET: i32 = -16;
+/// Offset of the `atrium_num_workgroups` helper pointer from the SSBO table
+/// pointer (second 64-bit word of the 16-byte `SsboTable` header); pinned too.
+pub(crate) const SSBO_NUM_WORKGROUPS_OFFSET: i32 = -8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct VReg(pub u32);
@@ -260,6 +263,10 @@ pub(crate) enum MInst {
     /// xmm0-7. `ret` takes eax or xmm0 by its class. Clobbers every
     /// caller-saved register.
     CallHelper { table: VReg, fn_off: i32, args: Vec<CArg>, ret: Option<VReg> },
+    /// Load `gl_NumWorkGroups` `[gx, gy, gz]` by calling
+    /// `atrium_num_workgroups(out)` via `[table + SSBO_NUM_WORKGROUPS_OFFSET]`
+    /// when `table` and that slot are both non-null, else `[1, 1, 1]`.
+    LoadNumWorkgroups { table: VReg, dst: [VReg; 3] },
     /// d = old *addr; *addr = op(old, v), atomically.
     AtomicRmw { op: AtomicOp, d: VReg, addr: Addr, v: VReg },
     /// d = old *addr; if old == expected { *addr = desired }, atomically.
@@ -344,7 +351,7 @@ impl MInst {
             Mark(_) | Label(_) | Entry { .. } | StackArg { .. } | XConst { .. } | GConst { .. }
             | Jmp(_) | Ret => {}
             PMov { s, .. } => out.push(*s),
-            Call { table, .. } => out.push(*table),
+            Call { table, .. } | LoadNumWorkgroups { table, .. } => out.push(*table),
             CallHelper { table, args, .. } => {
                 out.push(*table);
                 for a in args {
@@ -442,6 +449,7 @@ impl MInst {
         match self {
             Entry { defs } => out.extend(defs.iter().copied()),
             CallHelper { ret, .. } => out.extend(ret.iter().copied()),
+            LoadNumWorkgroups { dst, .. } => out.extend(dst.iter().copied()),
             StackArg { d, .. }
             | PtrAdd { d, .. }
             | PScale { d, .. }
@@ -491,7 +499,10 @@ impl MInst {
     }
 
     pub fn is_call(&self) -> bool {
-        matches!(self, MInst::Call { .. } | MInst::CallHelper { .. })
+        matches!(
+            self,
+            MInst::Call { .. } | MInst::CallHelper { .. } | MInst::LoadNumWorkgroups { .. }
+        )
     }
 
     /// Has side effects beyond its result (kept by DCE).
@@ -1493,6 +1504,13 @@ impl<'f> Lower<'f> {
                     }
                     (ShaderStage::Compute, BuiltinKind::WorkgroupId) => {
                         (0..3).map(|i| self.arg(Arg::CsWg(i))).collect()
+                    }
+                    (ShaderStage::Compute, BuiltinKind::NumWorkgroups) => {
+                        let table = self.arg(Arg::CsOut);
+                        let dst = [self.vreg(Class::G), self.vreg(Class::G), self.vreg(Class::G)];
+                        self.helper_bytes = self.helper_bytes.max(16);
+                        self.code.push(M::LoadNumWorkgroups { table, dst });
+                        dst.to_vec()
                     }
                     (ShaderStage::Compute, BuiltinKind::LocalInvocationId) => {
                         (0..3).map(|i| self.arg(Arg::CsLid(i))).collect()

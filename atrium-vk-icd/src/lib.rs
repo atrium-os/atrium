@@ -6519,8 +6519,9 @@ pub unsafe extern "C" fn vkDestroyFence(
     }
 }
 
+#[doc(hidden)]
 #[inline]
-fn linear_to_srgb_u8(v: f32) -> u8 {
+pub fn linear_to_srgb_u8(v: f32) -> u8 {
     let c = v.clamp(0.0, 1.0);
     let s = if c <= 0.003_130_8 {
         c * 12.92

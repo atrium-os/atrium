@@ -57,6 +57,12 @@ const IMG_TABLE_BARRIER_OFFSET_I32: i32 =
 const IMG_TABLE_DESC_BASE_I32: i32 =
     atrium_spv_runtime::IMG_TABLE_DESC_BASE as i32;
 
+/// Byte offset from the SSBO descriptor-table pointer (`params[2]`)
+/// of the `atrium_num_workgroups(out: *mut u32)` helper pointer slot
+/// (second 64-bit word of the 16-byte `SsboTable` header).
+const SSBO_NUM_WORKGROUPS_OFFSET_I32: i32 =
+    atrium_spv_runtime::SSBO_SINK_OFFSET + 8;
+
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
     AbiParam, Function as ClifFunction, InstBuilder, MemFlags, Signature,
@@ -1602,6 +1608,68 @@ impl FnTranslator {
                         self.vectors.insert(result.id, vec![
                             self.params[3], self.params[4], self.params[5],
                         ]);
+                    }
+                    (ShaderStage::Compute, BK::NumWorkgroups) => {
+                        // Call `atrium_num_workgroups(out: *mut u32)` via the
+                        // second word of the SSBO descriptor-table header
+                        // (`[params[2] - 8]`) so the flat-blob path stays
+                        // relocation-free.  When `params[2]` is null or the
+                        // slot is 0 (plain `SsboTable::new`), fall back to
+                        // `[1, 1, 1]`.
+                        let out_table = self.params[2];
+                        let ptr_ty = builder.func.dfg.value_type(out_table);
+                        let check_fn_block = builder.create_block();
+                        let call_block = builder.create_block();
+                        builder.append_block_param(call_block, ptr_ty);
+                        let fallback_block = builder.create_block();
+                        let merge_block = builder.create_block();
+                        for _ in 0..3 {
+                            builder.append_block_param(merge_block, clif_types::I32);
+                        }
+
+                        let zero_ptr = builder.ins().iconst(ptr_ty, 0);
+                        let has_table = builder.ins().icmp(
+                            IntCC::NotEqual, out_table, zero_ptr);
+                        builder.ins().brif(
+                            has_table, check_fn_block, &[], fallback_block, &[]);
+
+                        builder.switch_to_block(check_fn_block);
+                        let fn_ptr = builder.ins().load(
+                            ptr_ty, MemFlags::new(), out_table,
+                            SSBO_NUM_WORKGROUPS_OFFSET_I32);
+                        let zero_fn = builder.ins().iconst(ptr_ty, 0);
+                        let has_fn = builder.ins().icmp(
+                            IntCC::NotEqual, fn_ptr, zero_fn);
+                        builder.ins().brif(
+                            has_fn, call_block, &[fn_ptr.into()],
+                            fallback_block, &[]);
+
+                        builder.switch_to_block(call_block);
+                        let callee = builder.block_params(call_block)[0];
+                        let slot = builder.create_sized_stack_slot(
+                            StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 4));
+                        let out_ptr = builder.ins().stack_addr(ptr_ty, slot, 0);
+                        let mut call_sig = Signature::new(CallConv::SystemV);
+                        call_sig.params.push(AbiParam::new(ptr_ty));
+                        let sig_ref = builder.import_signature(call_sig);
+                        builder.ins().call_indirect(sig_ref, callee, &[out_ptr]);
+                        let x = builder.ins().load(
+                            clif_types::I32, MemFlags::new(), out_ptr, 0);
+                        let y = builder.ins().load(
+                            clif_types::I32, MemFlags::new(), out_ptr, 4);
+                        let z = builder.ins().load(
+                            clif_types::I32, MemFlags::new(), out_ptr, 8);
+                        builder.ins().jump(
+                            merge_block, &[x.into(), y.into(), z.into()]);
+
+                        builder.switch_to_block(fallback_block);
+                        let one = builder.ins().iconst(clif_types::I32, 1);
+                        builder.ins().jump(
+                            merge_block, &[one.into(), one.into(), one.into()]);
+
+                        builder.switch_to_block(merge_block);
+                        let lanes = builder.block_params(merge_block).to_vec();
+                        self.vectors.insert(result.id, lanes);
                     }
                     (ShaderStage::Compute, BK::LocalInvocationId) => {
                         // Vec3<uint> from params[6..9].
@@ -3560,5 +3628,100 @@ fn exported_symbol_name(func: &atrium_spv_ir::Function) -> String {
         ShaderStage::Vertex   => "atrium_vs_main".to_string(),
         ShaderStage::Fragment => "atrium_fs_main".to_string(),
         ShaderStage::Compute  => "atrium_cs_main".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use atrium_spv_ir::{
+        Block, BlockId, BlockKind, BuiltinKind, EntryPoint, Function, Inst, Value, VecElement,
+    };
+
+    fn num_workgroups_ir(stage: ShaderStage) -> Module {
+        let mut insts = Vec::new();
+        let nwg = Value { id: ValueId(1), ty: Type::Vec3(VecElement::U32) };
+        insts.push(Inst {
+            op: Op::LoadBuiltin(BuiltinKind::NumWorkgroups),
+            result: Some(nwg.clone()),
+            source_spirv_offset: 0,
+        });
+        for idx in 0..3u32 {
+            let lane = Value { id: ValueId(2 + idx), ty: Type::U32 };
+            insts.push(Inst {
+                op: Op::VectorExtract { vector: nwg.clone(), index: idx },
+                result: Some(lane.clone()),
+                source_spirv_offset: 0,
+            });
+            if stage == ShaderStage::Compute {
+                let ptr = Value {
+                    id: ValueId(10 + idx),
+                    ty: Type::Pointer(StorageClass::StorageBuffer, Box::new(Type::U32)),
+                };
+                insts.push(Inst {
+                    op: Op::AccessChain {
+                        base: Value {
+                            id: ValueId(100),
+                            ty: Type::Pointer(StorageClass::StorageBuffer, Box::new(Type::U32)),
+                        },
+                        byte_offset: idx * 4,
+                    },
+                    result: Some(ptr.clone()),
+                    source_spirv_offset: 0,
+                });
+                insts.push(Inst {
+                    op: Op::Store { ptr, value: lane },
+                    result: None,
+                    source_spirv_offset: 0,
+                });
+            }
+        }
+        insts.push(Inst { op: Op::Return, result: None, source_spirv_offset: 0 });
+        let entry_block = BlockId(0);
+        let mut blocks = HashMap::new();
+        blocks.insert(entry_block, Block { id: entry_block, kind: BlockKind::Linear, insts });
+        let mut ssbo_bindings = HashMap::new();
+        if stage == ShaderStage::Compute {
+            ssbo_bindings.insert(100, (0, 0));
+        }
+        Module {
+            functions: vec![Function {
+                name: "main".to_string(),
+                stage,
+                params: Vec::new(),
+                return_type: Type::Void,
+                entry_block,
+                blocks,
+                local_size: None,
+                ssbo_bindings,
+                workgroup_size: 0,
+                workgroup_var_offset: HashMap::new(),
+                output_varying_byte_offset: HashMap::new(),
+                input_varying_byte_offset: HashMap::new(),
+                frag_depth_output: None,
+                varying_output_bytes: 0,
+                scratch_bytes: 0,
+            }],
+            entry_points: vec![EntryPoint { stage, function_index: 0, name: "main".to_string() }],
+            uniforms: Vec::new(),
+            push_constants_size: 0,
+            vertex_inputs: Vec::new(),
+            varyings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn num_workgroups_compiles_blob_and_rejects_non_compute() {
+        let cs = num_workgroups_ir(ShaderStage::Compute);
+        for target in [Target::Aarch64FreeBSD, Target::X86_64FreeBSD] {
+            let out = compile_blob(&cs, target).expect("compute compile_blob");
+            assert!(!out.blob.is_empty());
+        }
+        for stage in [ShaderStage::Vertex, ShaderStage::Fragment] {
+            let m = num_workgroups_ir(stage);
+            for target in [Target::Aarch64FreeBSD, Target::X86_64FreeBSD] {
+                assert!(matches!(compile(&m, target), Err(BackendError::Unsupported(_))));
+            }
+        }
     }
 }

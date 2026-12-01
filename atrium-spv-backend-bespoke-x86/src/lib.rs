@@ -282,5 +282,104 @@ mod tests {
         assert_eq!(crate::vcode::IMG_TABLE_DESC_BASE as usize, atrium_spv_runtime::IMG_TABLE_DESC_BASE);
         assert_eq!(crate::vcode::SSBO_DESC_BYTES as usize, atrium_spv_runtime::SSBO_DESC_BYTES);
         assert_eq!(crate::vcode::SSBO_SINK_OFFSET, atrium_spv_runtime::SSBO_SINK_OFFSET);
+        assert_eq!(
+            crate::vcode::SSBO_NUM_WORKGROUPS_OFFSET,
+            atrium_spv_runtime::SSBO_SINK_OFFSET + 8
+        );
+    }
+
+    #[test]
+    fn num_workgroups_compiles_blob_and_rejects_non_compute() {
+        use std::collections::HashMap;
+        use atrium_spv_ir::{
+            Block, BlockId, BlockKind, BuiltinKind, EntryPoint, Function, Inst, Module, Op,
+            ShaderStage, StorageClass, Type, Value, ValueId, VecElement,
+        };
+        let make = |stage: ShaderStage| {
+            let mut insts = Vec::new();
+            let nwg = Value { id: ValueId(1), ty: Type::Vec3(VecElement::U32) };
+            insts.push(Inst {
+                op: Op::LoadBuiltin(BuiltinKind::NumWorkgroups),
+                result: Some(nwg.clone()),
+                source_spirv_offset: 0,
+            });
+            for idx in 0..3u32 {
+                let lane = Value { id: ValueId(2 + idx), ty: Type::U32 };
+                insts.push(Inst {
+                    op: Op::VectorExtract { vector: nwg.clone(), index: idx },
+                    result: Some(lane.clone()),
+                    source_spirv_offset: 0,
+                });
+                if stage == ShaderStage::Compute {
+                    let ptr = Value {
+                        id: ValueId(10 + idx),
+                        ty: Type::Pointer(StorageClass::StorageBuffer, Box::new(Type::U32)),
+                    };
+                    insts.push(Inst {
+                        op: Op::AccessChain {
+                            base: Value {
+                                id: ValueId(100),
+                                ty: Type::Pointer(StorageClass::StorageBuffer, Box::new(Type::U32)),
+                            },
+                            byte_offset: idx * 4,
+                        },
+                        result: Some(ptr.clone()),
+                        source_spirv_offset: 0,
+                    });
+                    insts.push(Inst {
+                        op: Op::Store { ptr, value: lane },
+                        result: None,
+                        source_spirv_offset: 0,
+                    });
+                }
+            }
+            insts.push(Inst { op: Op::Return, result: None, source_spirv_offset: 0 });
+            let entry_block = BlockId(0);
+            let mut blocks = HashMap::new();
+            blocks.insert(entry_block, Block { id: entry_block, kind: BlockKind::Linear, insts });
+            let mut ssbo_bindings = HashMap::new();
+            if stage == ShaderStage::Compute {
+                ssbo_bindings.insert(100, (0, 0));
+            }
+            Module {
+                functions: vec![Function {
+                    name: "main".to_string(),
+                    stage,
+                    params: Vec::new(),
+                    return_type: Type::Void,
+                    entry_block,
+                    blocks,
+                    local_size: None,
+                    ssbo_bindings,
+                    workgroup_size: 0,
+                    workgroup_var_offset: HashMap::new(),
+                    output_varying_byte_offset: HashMap::new(),
+                    input_varying_byte_offset: HashMap::new(),
+                    frag_depth_output: None,
+                    varying_output_bytes: 0,
+                    scratch_bytes: 0,
+                }],
+                entry_points: vec![EntryPoint { stage, function_index: 0, name: "main".to_string() }],
+                uniforms: Vec::new(),
+                push_constants_size: 0,
+                vertex_inputs: Vec::new(),
+                varyings: Vec::new(),
+            }
+        };
+
+        let cs = make(ShaderStage::Compute);
+        for target in [super::Target::X86_64FreeBSD, super::Target::X86_64Linux] {
+            let out = super::compile_blob(&cs, target).expect("compute compile_blob");
+            assert!(!out.blob.is_empty());
+        }
+        for stage in [ShaderStage::Vertex, ShaderStage::Fragment] {
+            let m = make(stage);
+            for target in [super::Target::X86_64FreeBSD, super::Target::X86_64Linux] {
+                assert!(matches!(
+                    super::compile(&m, target),
+                    Err(super::BackendError::Unsupported(_))
+                ));
+            }
+        }
     }
 }

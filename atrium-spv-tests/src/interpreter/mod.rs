@@ -133,6 +133,15 @@ pub struct VertexOutputs {
     pub positions: Vec<[f32; 4]>,
 }
 
+/// Per-invocation execution context for `ExecutionModel::GLCompute`.
+struct ComputeExecCtx<'a> {
+    num_workgroups: [u32; 3],
+    workgroup_id: [u32; 3],
+    local_id: [u32; 3],
+    local_size: [u32; 3],
+    ssbos: &'a mut [Vec<u8>],
+}
+
 /// Interpreter errors.
 #[derive(Debug)]
 pub enum InterpError {
@@ -186,6 +195,15 @@ pub struct Interpreter {
     /// Entry point declared with ExecutionModel::Vertex.
     /// `run_vertex` dispatches off this id.
     vertex_entry: Option<Word>,
+    /// Entry point declared with ExecutionModel::GLCompute.
+    /// `run_compute` dispatches off this id.
+    compute_entry: Option<Word>,
+    /// `OpExecutionMode LocalSize` for the compute entry point.
+    compute_local_size: [u32; 3],
+    /// Variable id -> `BuiltIn` decoration for stage inputs.
+    var_builtin: HashMap<Word, rspirv::spirv::BuiltIn>,
+    /// Type id -> byte stride from `OpDecorate ArrayStride`.
+    array_strides: HashMap<Word, u32>,
 }
 
 /// Information about a SPIR-V type.
@@ -234,6 +252,10 @@ enum TypeInfo {
     /// type it wraps; carries the dim through for
     /// validation.
     SampledImage { dim: Dim },
+    /// `OpTypeRuntimeArray element_type_id`.
+    RuntimeArray { element: Word },
+    /// `OpTypeArray element_type_id length_id`.
+    Array { element: Word },
     /// Anything else, kept for diagnostic when we error.
     Other(Op),
 }
@@ -281,6 +303,10 @@ impl Interpreter {
             var_binding: HashMap::new(),
             fragment_entry: None,
             vertex_entry: None,
+            compute_entry: None,
+            compute_local_size: [1, 1, 1],
+            var_builtin: HashMap::new(),
+            array_strides: HashMap::new(),
         };
         interp.index()?;
         Ok(interp)
@@ -331,6 +357,55 @@ impl Interpreter {
         Ok(VertexOutputs { positions })
     }
 
+    /// Execute the `GLCompute` entry point across `num_workgroups = [gx, gy, gz]`
+    /// and its declared `LocalSize`, mutating `storage_buffers` (indexed by
+    /// binding) in place.
+    pub fn run_compute(
+        &self,
+        num_workgroups: [u32; 3],
+        storage_buffers: &mut [Vec<u8>],
+    ) -> Result<(), InterpError> {
+        let entry = self.compute_entry
+            .ok_or(InterpError::NoEntryPoint("GLCompute"))?;
+        let [gx_n, gy_n, gz_n] = num_workgroups;
+        let [lx_n, ly_n, lz_n] = self.compute_local_size;
+        let total = (gx_n as u64) * (gy_n as u64) * (gz_n as u64)
+            * (lx_n as u64) * (ly_n as u64) * (lz_n as u64);
+        if total > 1 << 20 {
+            return Err(InterpError::UnsupportedControlFlow(format!(
+                "compute grid {num_workgroups:?} * {:?} exceeds interpreter cap",
+                self.compute_local_size
+            )));
+        }
+        let empty_inputs = ShaderInputs::default();
+        for gz in 0..gz_n {
+            for gy in 0..gy_n {
+                for gx in 0..gx_n {
+                    for lz in 0..lz_n {
+                        for ly in 0..ly_n {
+                            for lx in 0..lx_n {
+                                let mut ctx = ComputeExecCtx {
+                                    num_workgroups,
+                                    workgroup_id: [gx, gy, gz],
+                                    local_id: [lx, ly, lz],
+                                    local_size: self.compute_local_size,
+                                    ssbos: storage_buffers,
+                                };
+                                self.eval_compute_invocation(entry, &empty_inputs, &mut ctx)?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Declared `OpExecutionMode LocalSize` for the compute entry point.
+    pub fn compute_local_size(&self) -> [u32; 3] {
+        self.compute_local_size
+    }
+
     /// Build the type / constant / variable / entry-point
     /// indices from `self.module`. Called once at `new()`.
     fn index(&mut self) -> Result<(), InterpError> {
@@ -349,7 +424,25 @@ impl Interpreter {
                         self.fragment_entry = id,
                     rspirv::spirv::ExecutionModel::Vertex =>
                         self.vertex_entry = id,
+                    rspirv::spirv::ExecutionModel::GLCompute =>
+                        self.compute_entry = id,
                     _ => {}
+                }
+            }
+        }
+        if let Some(cs_id) = self.compute_entry {
+            for em in &self.module.execution_modes {
+                if em.class.opcode != Op::ExecutionMode { continue; }
+                let Ok(target) = op_id(&em.operands, 0) else { continue };
+                if target != cs_id { continue; }
+                if let Some(Operand::ExecutionMode(rspirv::spirv::ExecutionMode::LocalSize)) = em.operands.get(1) {
+                    if let (Ok(x), Ok(y), Ok(z)) = (
+                        op_lit(&em.operands, 2),
+                        op_lit(&em.operands, 3),
+                        op_lit(&em.operands, 4),
+                    ) {
+                        self.compute_local_size = [x.max(1), y.max(1), z.max(1)];
+                    }
                 }
             }
         }
@@ -378,12 +471,16 @@ impl Interpreter {
                 _ => continue,
             };
             let lit = match inst.operands.get(2) {
-                Some(Operand::LiteralBit32(v)) => *v,
-                _ => continue,
+                Some(Operand::LiteralBit32(v)) => Some(*v),
+                _ => None,
             };
-            match kind {
-                Decoration::DescriptorSet => { sets.insert(target, lit); }
-                Decoration::Binding       => { bindings.insert(target, lit); }
+            match (kind, lit, inst.operands.get(2)) {
+                (Decoration::DescriptorSet, Some(v), _) => { sets.insert(target, v); }
+                (Decoration::Binding, Some(v), _)       => { bindings.insert(target, v); }
+                (Decoration::ArrayStride, Some(v), _)   => { self.array_strides.insert(target, v); }
+                (Decoration::BuiltIn, _, Some(Operand::BuiltIn(bi))) => {
+                    self.var_builtin.insert(target, *bi);
+                }
                 _ => {}
             }
         }
@@ -488,6 +585,14 @@ impl Interpreter {
                     _ => return Err(InterpError::BadType(result_id)),
                 };
                 self.types.insert(result_id, TypeInfo::SampledImage { dim });
+            }
+            Op::TypeRuntimeArray => {
+                let element = op_id(&inst.operands, 0)?;
+                self.types.insert(result_id, TypeInfo::RuntimeArray { element });
+            }
+            Op::TypeArray => {
+                let element = op_id(&inst.operands, 0)?;
+                self.types.insert(result_id, TypeInfo::Array { element });
             }
             Op::Constant => {
                 let ty = inst.result_type.ok_or(InterpError::BadConstant(result_id))?;
@@ -638,7 +743,7 @@ impl Interpreter {
             for (i, inst) in block.instructions.iter().enumerate() {
                 if i < phi_count { continue; }
                 if i == last_idx { break; }
-                self.eval_inst(inst, &mut values, &mut storage, inputs, inv_idx, is_vertex)?;
+                self.eval_inst(inst, &mut values, &mut storage, inputs, inv_idx, is_vertex, None)?;
             }
             let term = block.instructions.last().ok_or_else(||
                 InterpError::UnsupportedControlFlow(
@@ -780,7 +885,7 @@ impl Interpreter {
             for (i, inst) in block.instructions.iter().enumerate() {
                 if i < phi_count { continue; }
                 if i == last_idx { break; }
-                self.eval_inst(inst, &mut values, &mut storage, inputs, inv_idx, is_vertex)?;
+                self.eval_inst(inst, &mut values, &mut storage, inputs, inv_idx, is_vertex, None)?;
             }
             let term = block.instructions.last().ok_or_else(||
                 InterpError::UnsupportedControlFlow(
@@ -836,6 +941,91 @@ impl Interpreter {
             "vertex shader didn't store a 4-lane vec to any output".into()))
     }
 
+    fn eval_compute_invocation(
+        &self,
+        entry: Word,
+        inputs: &ShaderInputs,
+        compute_ctx: &mut ComputeExecCtx<'_>,
+    ) -> Result<(), InterpError> {
+        let func = self.module.functions.iter()
+            .find(|f| f.def.as_ref().and_then(|d| d.result_id) == Some(entry))
+            .ok_or(InterpError::NoEntryPoint("GLCompute (function body missing)"))?;
+
+        let mut values: HashMap<Word, ConstantValue> = HashMap::new();
+        let mut storage: HashMap<Word, ConstantValue> = HashMap::new();
+        let mut current_idx: usize = 0;
+        let mut prev_label: Option<Word> = None;
+        let mut hops: u32 = 0;
+        const MAX_HOPS: u32 = 4096;
+        loop {
+            if hops >= MAX_HOPS {
+                return Err(InterpError::UnsupportedControlFlow(format!(
+                    "compute exceeded {MAX_HOPS} block-hops")));
+            }
+            hops += 1;
+            let block = func.blocks.get(current_idx).ok_or_else(||
+                InterpError::UnsupportedControlFlow(format!(
+                    "block index {current_idx} out of range")))?;
+            let current_label = block.label.as_ref().and_then(|l| l.result_id);
+            let mut phi_count = 0;
+            for inst in &block.instructions {
+                if inst.class.opcode != Op::Phi { break; }
+                let result_id = inst.result_id.ok_or_else(|| InterpError::BadConstant(0))?;
+                let mut chosen: Option<ConstantValue> = None;
+                let mut j = 0;
+                while j + 1 < inst.operands.len() {
+                    let val_id = op_id(&inst.operands, j)?;
+                    let parent = op_id(&inst.operands, j + 1)?;
+                    if Some(parent) == prev_label {
+                        chosen = Some(self.lookup_value(val_id, &values)?);
+                        break;
+                    }
+                    j += 2;
+                }
+                let chosen = chosen.ok_or_else(||
+                    InterpError::UnsupportedControlFlow(format!(
+                        "OpPhi in block {current_label:?} has no arm matching {prev_label:?}")))?;
+                values.insert(result_id, chosen);
+                phi_count += 1;
+            }
+            let last_idx = block.instructions.len().saturating_sub(1);
+            for (i, inst) in block.instructions.iter().enumerate() {
+                if i < phi_count { continue; }
+                if i == last_idx { break; }
+                self.eval_inst(inst, &mut values, &mut storage, inputs, 0, false, Some(compute_ctx))?;
+            }
+            let term = block.instructions.last().ok_or_else(||
+                InterpError::UnsupportedControlFlow("empty block".into()))?;
+            match term.class.opcode {
+                Op::Return => break,
+                Op::Branch => {
+                    let target = op_id(&term.operands, 0)?;
+                    prev_label = current_label;
+                    current_idx = self.find_block_index(func, target)?;
+                }
+                Op::BranchConditional => {
+                    let cond_id = op_id(&term.operands, 0)?;
+                    let t_label = op_id(&term.operands, 1)?;
+                    let f_label = op_id(&term.operands, 2)?;
+                    let cond = self.lookup_value(cond_id, &values)?;
+                    let taken = match cond {
+                        ConstantValue::Bool(b) => b,
+                        ConstantValue::Int(n) => n != 0,
+                        other => return Err(InterpError::UnsupportedOpcode(
+                            format!("BranchConditional cond: {other:?}"))),
+                    };
+                    let target = if taken { t_label } else { f_label };
+                    prev_label = current_label;
+                    current_idx = self.find_block_index(func, target)?;
+                }
+                other => return Err(InterpError::UnsupportedControlFlow(
+                    format!("unsupported terminator {other:?} in compute"))),
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn eval_inst(
         &self,
         inst: &Instruction,
@@ -844,6 +1034,7 @@ impl Interpreter {
         inputs: &ShaderInputs,
         inv_idx: usize,
         is_vertex: bool,
+        mut compute_ctx: Option<&mut ComputeExecCtx<'_>>,
     ) -> Result<(), InterpError> {
         match inst.class.opcode {
             Op::Store => {
@@ -851,6 +1042,20 @@ impl Interpreter {
                 let ptr = op_id(&inst.operands, 0)?;
                 let value_id = op_id(&inst.operands, 1)?;
                 let v = self.lookup_value(value_id, values)?;
+                if let (Some(ctx), Some(ConstantValue::Ptr { var_id, byte_offset })) =
+                    (compute_ctx.as_deref_mut(), values.get(&ptr))
+                {
+                    if let Some((StorageClass::StorageBuffer, _)) = self.variables.get(var_id) {
+                        let (_, binding) = self.var_binding.get(var_id).copied()
+                            .ok_or_else(|| InterpError::UnsupportedOpcode(
+                                format!("StorageBuffer var {var_id} missing DescriptorSet/Binding")))?;
+                        let buf = ctx.ssbos.get_mut(binding as usize)
+                            .ok_or_else(|| InterpError::UnsupportedOpcode(
+                                format!("StorageBuffer binding {binding} out of range")))?;
+                        write_value_at(buf, *byte_offset, &v)?;
+                        return Ok(());
+                    }
+                }
                 storage.insert(ptr, v);
                 Ok(())
             }
@@ -1093,24 +1298,39 @@ impl Interpreter {
                         _ => return Err(InterpError::ParseFailed(
                             "AccessChain index expected IdRef".to_string())),
                     };
-                    let idx_val: u32 = match self.constants.get(&idx_id) {
-                        Some(ConstantValue::Int(v)) => *v as u32,
+                    let idx_val: u32 = match self.lookup_value(idx_id, values) {
+                        Ok(ConstantValue::Int(v)) => v as u32,
                         _ => return Err(InterpError::UnsupportedOpcode(format!(
-                            "AccessChain index id {idx_id} is not a known integer constant",
+                            "AccessChain index id {idx_id} is not a known integer",
                         ))),
                     };
-                    let layout = self.struct_layouts.get(&current_type)
-                        .ok_or_else(|| InterpError::UnsupportedOpcode(format!(
-                            "AccessChain step through non-struct type id {current_type} \
-                             not supported",
-                        )))?;
-                    let (mem_off, mem_ty) = layout.get(idx_val as usize)
-                        .copied()
-                        .ok_or_else(|| InterpError::UnsupportedOpcode(format!(
-                            "AccessChain index {idx_val} out of range",
-                        )))?;
-                    byte_offset = byte_offset.saturating_add(mem_off);
-                    current_type = mem_ty;
+                    match self.types.get(&current_type).cloned() {
+                        Some(TypeInfo::RuntimeArray { element })
+                        | Some(TypeInfo::Array { element }) => {
+                            let stride = self.array_strides.get(&current_type).copied()
+                                .unwrap_or(4);
+                            byte_offset = byte_offset.saturating_add(idx_val.saturating_mul(stride));
+                            current_type = element;
+                        }
+                        Some(TypeInfo::Vector { element, .. }) => {
+                            byte_offset = byte_offset.saturating_add(idx_val.saturating_mul(4));
+                            current_type = element;
+                        }
+                        _ => {
+                            let layout = self.struct_layouts.get(&current_type)
+                                .ok_or_else(|| InterpError::UnsupportedOpcode(format!(
+                                    "AccessChain step through non-struct type id {current_type} \
+                                     not supported",
+                                )))?;
+                            let (mem_off, mem_ty) = layout.get(idx_val as usize)
+                                .copied()
+                                .ok_or_else(|| InterpError::UnsupportedOpcode(format!(
+                                    "AccessChain index {idx_val} out of range",
+                                )))?;
+                            byte_offset = byte_offset.saturating_add(mem_off);
+                            current_type = mem_ty;
+                        }
+                    }
                 }
                 values.insert(result_id, ConstantValue::Ptr {
                     var_id: base_id, byte_offset,
@@ -1156,9 +1376,51 @@ impl Interpreter {
                         ConstantValue::Texture { set, binding });
                     return Ok(());
                 }
+                if let Some(ctx) = compute_ctx.as_deref() {
+                    if storage_class == StorageClass::Input {
+                        if let Some(bi) = self.var_builtin.get(&var_id).copied() {
+                            let val = eval_compute_builtin(bi, ctx, off, &result_ty)?;
+                            values.insert(result_id, val);
+                            return Ok(());
+                        }
+                    }
+                    if storage_class == StorageClass::StorageBuffer {
+                        let (_, binding) = self.var_binding.get(&var_id).copied()
+                            .ok_or_else(|| InterpError::UnsupportedOpcode(
+                                format!("StorageBuffer var {var_id} missing DescriptorSet/Binding")))?;
+                        let buf = ctx.ssbos.get(binding as usize)
+                            .ok_or_else(|| InterpError::UnsupportedOpcode(
+                                format!("StorageBuffer binding {binding} out of range")))?;
+                        let val = self.load_from_slice(buf, off, result_type_id)?;
+                        values.insert(result_id, val);
+                        return Ok(());
+                    }
+                }
                 let value = self.load_from_storage(
                     storage_class, off, result_type_id, inputs, inv_idx, is_vertex)?;
                 values.insert(result_id, value);
+                Ok(())
+            }
+            Op::Bitcast => {
+                let result_id = inst.result_id.ok_or(InterpError::BadConstant(0))?;
+                let result_type_id = inst.result_type.ok_or(InterpError::BadType(0))?;
+                let src_id = op_id(&inst.operands, 0)?;
+                let src = self.lookup_value(src_id, values)?;
+                let dst_ty = self.types.get(&result_type_id).ok_or(InterpError::BadType(result_type_id))?;
+                let bits: u32 = match src {
+                    ConstantValue::Int(n) => n as u32,
+                    ConstantValue::F32(f) => f.to_bits(),
+                    other => return Err(InterpError::UnsupportedOpcode(format!("Bitcast src: {other:?}"))),
+                };
+                let out = match dst_ty {
+                    TypeInfo::Int { width: 32, signed } => {
+                        let v = if *signed { (bits as i32) as i64 } else { bits as i64 };
+                        ConstantValue::Int(v)
+                    }
+                    TypeInfo::Float { width: 32 } => ConstantValue::F32(f32::from_bits(bits)),
+                    other => return Err(InterpError::UnsupportedOpcode(format!("Bitcast dst: {other:?}"))),
+                };
+                values.insert(result_id, out);
                 Ok(())
             }
             // OpDot: sum of element-wise products.
@@ -1705,6 +1967,15 @@ impl Interpreter {
                 "Load from storage class {other:?} not supported",
             ))),
         };
+        self.load_from_slice(buf, byte_offset, type_id)
+    }
+
+    fn load_from_slice(
+        &self,
+        buf: &[u8],
+        byte_offset: u32,
+        type_id: Word,
+    ) -> Result<ConstantValue, InterpError> {
         let info = self.types.get(&type_id)
             .ok_or(InterpError::BadType(type_id))?
             .clone();
@@ -1731,20 +2002,11 @@ impl Interpreter {
                 let mut lanes = Vec::with_capacity(count as usize);
                 for i in 0..count {
                     let off = byte_offset.saturating_add(i * elem_size);
-                    let v = self.load_from_storage(
-                        storage_class, off, element, inputs, inv_idx, is_vertex)?;
-                    lanes.push(v);
+                    lanes.push(self.load_from_slice(buf, off, element)?);
                 }
                 Ok(ConstantValue::Vec(lanes))
             }
             TypeInfo::Matrix { column, count } => {
-                // SPIR-V's matrix stride defaults to the
-                // column type's natural size (16 bytes for
-                // a vec4). v1 assumes the canonical layout —
-                // 4 columns of vec4<f32> = 64 bytes total.
-                // Each column loaded recursively as a
-                // Vector → ConstantValue::Vec; the matrix
-                // ends up as a Vec-of-Vecs.
                 let col_info = self.types.get(&column)
                     .ok_or(InterpError::BadType(column))?
                     .clone();
@@ -1756,9 +2018,7 @@ impl Interpreter {
                 let mut columns = Vec::with_capacity(count as usize);
                 for i in 0..count {
                     let off = byte_offset.saturating_add(i * col_stride);
-                    let c = self.load_from_storage(
-                        storage_class, off, column, inputs, inv_idx, is_vertex)?;
-                    columns.push(c);
+                    columns.push(self.load_from_slice(buf, off, column)?);
                 }
                 Ok(ConstantValue::Vec(columns))
             }
@@ -2051,6 +2311,75 @@ fn read_u32_at(buf: &[u8], byte_offset: u32) -> Result<u32, InterpError> {
 
 fn read_f32_at(buf: &[u8], byte_offset: u32) -> Result<f32, InterpError> {
     Ok(f32::from_bits(read_u32_at(buf, byte_offset)?))
+}
+
+fn write_u32_at(buf: &mut [u8], byte_offset: u32, word: u32) -> Result<(), InterpError> {
+    let lo = byte_offset as usize;
+    let hi = lo.checked_add(4).ok_or_else(|| InterpError::UnsupportedOpcode(
+        "Store offset overflow".into()))?;
+    if hi > buf.len() {
+        return Err(InterpError::UnsupportedOpcode(format!(
+            "Store out of bounds: offset {lo}+4 > buf len {}", buf.len())));
+    }
+    buf[lo..hi].copy_from_slice(&word.to_le_bytes());
+    Ok(())
+}
+
+fn write_value_at(buf: &mut [u8], byte_offset: u32, v: &ConstantValue) -> Result<(), InterpError> {
+    match v {
+        ConstantValue::Int(n) => write_u32_at(buf, byte_offset, *n as u32),
+        ConstantValue::F32(f) => write_u32_at(buf, byte_offset, f.to_bits()),
+        ConstantValue::Bool(b) => write_u32_at(buf, byte_offset, u32::from(*b)),
+        ConstantValue::Vec(lanes) => {
+            for (i, lane) in lanes.iter().enumerate() {
+                write_value_at(buf, byte_offset.saturating_add((i as u32) * 4), lane)?;
+            }
+            Ok(())
+        }
+        other => Err(InterpError::UnsupportedOpcode(format!("Store of {other:?} to StorageBuffer"))),
+    }
+}
+
+fn eval_compute_builtin(
+    bi: rspirv::spirv::BuiltIn,
+    ctx: &ComputeExecCtx<'_>,
+    byte_offset: u32,
+    result_ty: &Option<TypeInfo>,
+) -> Result<ConstantValue, InterpError> {
+    use rspirv::spirv::BuiltIn;
+    let uvec3 = |a: [u32; 3]| {
+        ConstantValue::Vec(vec![
+            ConstantValue::Int(a[0] as i64),
+            ConstantValue::Int(a[1] as i64),
+            ConstantValue::Int(a[2] as i64),
+        ])
+    };
+    let val = match bi {
+        BuiltIn::NumWorkgroups => uvec3(ctx.num_workgroups),
+        BuiltIn::WorkgroupId => uvec3(ctx.workgroup_id),
+        BuiltIn::LocalInvocationId => uvec3(ctx.local_id),
+        BuiltIn::WorkgroupSize => uvec3(ctx.local_size),
+        BuiltIn::GlobalInvocationId => uvec3([
+            ctx.workgroup_id[0] * ctx.local_size[0] + ctx.local_id[0],
+            ctx.workgroup_id[1] * ctx.local_size[1] + ctx.local_id[1],
+            ctx.workgroup_id[2] * ctx.local_size[2] + ctx.local_id[2],
+        ]),
+        BuiltIn::LocalInvocationIndex => {
+            let idx = ctx.local_id[2] * (ctx.local_size[0] * ctx.local_size[1])
+                + ctx.local_id[1] * ctx.local_size[0]
+                + ctx.local_id[0];
+            return Ok(ConstantValue::Int(idx as i64));
+        }
+        other => return Err(InterpError::UnsupportedOpcode(format!("compute BuiltIn::{other:?}"))),
+    };
+    if matches!(result_ty, Some(TypeInfo::Int { .. })) {
+        let lane = (byte_offset / 4) as usize;
+        if let ConstantValue::Vec(lanes) = &val {
+            return lanes.get(lane).cloned().ok_or_else(|| InterpError::UnsupportedOpcode(
+                format!("BuiltIn::{bi:?} component {lane} out of range")));
+        }
+    }
+    Ok(val)
 }
 
 fn constant_to_rgba(v: &ConstantValue) -> Result<RgbaF32, InterpError> {

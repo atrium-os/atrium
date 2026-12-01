@@ -53,6 +53,12 @@ const IMG_TABLE_BARRIER_OFFSET_U16: u16 =
 /// `u16` for the same reason as the barrier offset above.
 const IMG_TABLE_DESC_BASE_U16: u16 =
     atrium_spv_runtime::IMG_TABLE_DESC_BASE as u16;
+
+/// Byte offset from the SSBO descriptor-table pointer (`X2`) of the
+/// `atrium_num_workgroups(out: *mut u32)` helper pointer slot (second
+/// 64-bit word of the 16-byte `SsboTable` header).
+const SSBO_NUM_WORKGROUPS_OFFSET_I16: i16 =
+    (atrium_spv_runtime::SSBO_SINK_OFFSET + 8) as i16;
 use thiserror::Error;
 
 /// What went wrong compiling a module.
@@ -373,6 +379,10 @@ fn emit_function(
     // repeat loads alias the same registers. (Also a fast-path
     // win: no recompute.)
     let mut builtin_lane_cache: HashMap<u8, Vec<Value>> = HashMap::new();
+    // Synthetic W-reg lane ValueIds (from NumWorkgroups) whose W-regs may be
+    // reclaimed in `dead_vecs` once their top vector dies and no alias remains.
+    let mut reclaimable_int_lanes: std::collections::HashSet<ValueId> =
+        std::collections::HashSet::new();
     // NEON-packed vec4 values: the whole vector in one
     // Q-register, driven with `.4s` ops. A vec4 ValueId is
     // in *either* `vectors` (per-lane) or `packed`, never
@@ -1852,6 +1862,21 @@ fn emit_function(
                                 owners.remove(&vreg.0);
                                 free_pool.push(vreg.0);
                                 scalars.remove(&lane.id);
+                            }
+                        }
+                    }
+                    if reclaimable_int_lanes.contains(&lane.id) {
+                        if let Some(&wreg) = ints.get(&lane.id) {
+                            if int_pool.owners.get(&wreg.0) == Some(&lane.id) {
+                                let still_referenced = vectors.values()
+                                    .any(|ls| ls.iter().any(|v| v.id == lane.id));
+                                let lane_alive = last_use.get(&lane.id)
+                                    .is_some_and(|&lu| lu >= i);
+                                if !(still_referenced || lane_alive) {
+                                    int_pool.free(wreg);
+                                    ints.remove(&lane.id);
+                                    reclaimable_int_lanes.remove(&lane.id);
+                                }
                             }
                         }
                     }
@@ -3464,8 +3489,10 @@ fn emit_function(
                 };
                 if bk_key != 255 {
                     if let Some(lanes) = builtin_lane_cache.get(&bk_key) {
-                        vectors.insert(result.id, lanes.clone());
-                        continue;
+                        if lanes.iter().all(|l| ints.contains_key(&l.id)) {
+                            vectors.insert(result.id, lanes.clone());
+                            continue;
+                        }
                     }
                 }
                 let run_compute_match = if let Some(src) = vs_fs_int {
@@ -3535,6 +3562,128 @@ fn emit_function(
                         let lz = load_lane_from_w(
                             &mut a, &mut ints, &mut int_pool, &mut next_synth_id, 5)?;
                         vectors.insert(result.id, vec![lx, ly, lz]);
+                    }
+                    BK::NumWorkgroups => {
+                        // Call `atrium_num_workgroups(out: *mut u32)` via
+                        // `[X2, #-8]` (the second word of `SsboTable` header)
+                        // so flat blobs stay relocation-free; fall back to
+                        // `[1, 1, 1]` when `X2 == 0` or `[X2, #-8] == 0`.
+                        let mut live_vregs: Vec<u8> = owners.keys().copied().collect();
+                        live_vregs.sort();
+                        let mut live_iregs: Vec<u8> = int_pool.owners.keys()
+                            .copied().filter(|&n| (13..=17).contains(&n)).collect();
+                        live_iregs.sort();
+
+                        let mut lanes = Vec::with_capacity(3);
+                        let mut dst_w = [asm::Wreg(0); 3];
+                        for lane_w in &mut dst_w {
+                            let synth = ValueId(next_synth_id);
+                            next_synth_id += 1;
+                            let w = int_pool.alloc(synth)?;
+                            ints.insert(synth, w);
+                            reclaimable_int_lanes.insert(synth);
+                            *lane_w = w;
+                            lanes.push(Value { id: synth, ty: Type::U32 });
+                        }
+
+                        let sp = asm::Xreg(31);
+                        let x0 = asm::Xreg(0);
+                        let x1 = asm::Xreg(1);
+                        let x2 = asm::Xreg(2);
+                        let x3 = asm::Xreg(3);
+                        let x4 = asm::Xreg(4);
+                        let x5 = asm::Xreg(5);
+                        let x6 = asm::Xreg(6);
+                        let x7 = asm::Xreg(7);
+                        let x8 = asm::Xreg(8);
+                        let x9 = asm::Xreg(9);
+                        let lr = asm::Xreg(30);
+
+                        let cbz_x2_off = a.len();
+                        a.emit(asm::cbz_x(x2, 0));
+                        a.emit(asm::ldur_x(x9, x2, SSBO_NUM_WORKGROUPS_OFFSET_I16));
+                        let cbz_fn_off = a.len();
+                        a.emit(asm::cbz_x(x9, 0));
+
+                        let n_v = live_vregs.len() as u16;
+                        let n_i = live_iregs.len() as u16;
+                        // [0..16] out[3] buffer, [16..96] LR + X0..X8,
+                        // [96..] live V-regs (16 B each), then live caller-saved W-regs (4 B each).
+                        let vregs_base: u16 = 96;
+                        let iregs_base: u16 = vregs_base + n_v * 16;
+                        let raw = iregs_base + n_i * 4;
+                        let frame_bytes: u16 = (raw + 15) & !15;
+
+                        a.emit(asm::sub_imm_x(sp, sp, frame_bytes));
+                        a.emit(asm::str_x_offset(lr, sp, 16));
+                        a.emit(asm::str_x_offset(x0, sp, 24));
+                        a.emit(asm::str_x_offset(x1, sp, 32));
+                        a.emit(asm::str_x_offset(x2, sp, 40));
+                        a.emit(asm::str_x_offset(x3, sp, 48));
+                        a.emit(asm::str_x_offset(x4, sp, 56));
+                        a.emit(asm::str_x_offset(x5, sp, 64));
+                        a.emit(asm::str_x_offset(x6, sp, 72));
+                        a.emit(asm::str_x_offset(x7, sp, 80));
+                        a.emit(asm::str_x_offset(x8, sp, 88));
+                        for (idx, n) in live_vregs.iter().enumerate() {
+                            a.emit(asm::str_q_offset(
+                                asm::Vreg(*n), sp, vregs_base + (idx as u16) * 16));
+                        }
+                        for (idx, n) in live_iregs.iter().enumerate() {
+                            a.emit(asm::str_w_offset(
+                                asm::Wreg(*n), sp, iregs_base + (idx as u16) * 4));
+                        }
+                        a.emit(asm::add_imm_x(x0, sp, 0));
+                        a.emit(asm::blr_x(x9));
+                        for (idx, n) in live_vregs.iter().enumerate() {
+                            a.emit(asm::ldr_q_offset(
+                                asm::Vreg(*n), sp, vregs_base + (idx as u16) * 16));
+                        }
+                        for (idx, n) in live_iregs.iter().enumerate() {
+                            a.emit(asm::ldr_w_offset(
+                                asm::Wreg(*n), sp, iregs_base + (idx as u16) * 4));
+                        }
+                        a.emit(asm::ldr_x_offset(x8, sp, 88));
+                        a.emit(asm::ldr_x_offset(x7, sp, 80));
+                        a.emit(asm::ldr_x_offset(x6, sp, 72));
+                        a.emit(asm::ldr_x_offset(x5, sp, 64));
+                        a.emit(asm::ldr_x_offset(x4, sp, 56));
+                        a.emit(asm::ldr_x_offset(x3, sp, 48));
+                        a.emit(asm::ldr_x_offset(x2, sp, 40));
+                        a.emit(asm::ldr_x_offset(x1, sp, 32));
+                        a.emit(asm::ldr_x_offset(x0, sp, 24));
+                        a.emit(asm::ldr_x_offset(lr, sp, 16));
+                        for (idx, &w) in dst_w.iter().enumerate() {
+                            a.emit(asm::ldr_w_offset(w, sp, (idx as u16) * 4));
+                        }
+                        a.emit(asm::add_imm_x(sp, sp, frame_bytes));
+                        for &(base_reg, binding) in &ssbo_base_reloads {
+                            a.emit(asm::ldr_x_offset(
+                                base_reg, x2, (binding * 16) as u16));
+                        }
+                        let b_done_off = a.len();
+                        a.emit(asm::b(0));
+
+                        let fallback_off = a.len();
+                        for &w in &dst_w {
+                            a.emit(asm::movz_w(w, 1, 0));
+                        }
+                        let done_off = a.len();
+
+                        a.patch(
+                            cbz_x2_off,
+                            asm::cbz_x(x2, ((fallback_off - cbz_x2_off) / 4) as i32),
+                        );
+                        a.patch(
+                            cbz_fn_off,
+                            asm::cbz_x(x9, ((fallback_off - cbz_fn_off) / 4) as i32),
+                        );
+                        a.patch(
+                            b_done_off,
+                            asm::b(((done_off - b_done_off) / 4) as i32),
+                        );
+
+                        vectors.insert(result.id, lanes);
                     }
                     BK::LocalInvocationId => {
                         let lx = load_lane_from_w(
@@ -7588,4 +7737,97 @@ fn emit_fragment_span_thunk(
     a.patch(bl_off, asm::bl(bl_rel));
 
     Some(a.into_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use atrium_spv_ir::{Block, BlockKind, BuiltinKind, EntryPoint, Inst, VecElement};
+
+    fn num_workgroups_ir(stage: ShaderStage) -> Module {
+        let mut insts = Vec::new();
+        let nwg = Value { id: ValueId(1), ty: Type::Vec3(VecElement::U32) };
+        insts.push(Inst {
+            op: Op::LoadBuiltin(BuiltinKind::NumWorkgroups),
+            result: Some(nwg.clone()),
+            source_spirv_offset: 0,
+        });
+        for idx in 0..3u32 {
+            let lane = Value { id: ValueId(2 + idx), ty: Type::U32 };
+            insts.push(Inst {
+                op: Op::VectorExtract { vector: nwg.clone(), index: idx },
+                result: Some(lane.clone()),
+                source_spirv_offset: 0,
+            });
+            if stage == ShaderStage::Compute {
+                let ptr = Value {
+                    id: ValueId(10 + idx),
+                    ty: Type::Pointer(StorageClass::StorageBuffer, Box::new(Type::U32)),
+                };
+                insts.push(Inst {
+                    op: Op::AccessChain {
+                        base: Value {
+                            id: ValueId(100),
+                            ty: Type::Pointer(StorageClass::StorageBuffer, Box::new(Type::U32)),
+                        },
+                        byte_offset: idx * 4,
+                    },
+                    result: Some(ptr.clone()),
+                    source_spirv_offset: 0,
+                });
+                insts.push(Inst {
+                    op: Op::Store { ptr, value: lane },
+                    result: None,
+                    source_spirv_offset: 0,
+                });
+            }
+        }
+        insts.push(Inst { op: Op::Return, result: None, source_spirv_offset: 0 });
+        let entry_block = BlockId(0);
+        let mut blocks = HashMap::new();
+        blocks.insert(entry_block, Block { id: entry_block, kind: BlockKind::Linear, insts });
+        let mut ssbo_bindings = HashMap::new();
+        if stage == ShaderStage::Compute {
+            ssbo_bindings.insert(100, (0, 0));
+        }
+        Module {
+            functions: vec![Function {
+                name: "main".to_string(),
+                stage,
+                params: Vec::new(),
+                return_type: Type::Void,
+                entry_block,
+                blocks,
+                local_size: None,
+                ssbo_bindings,
+                workgroup_size: 0,
+                workgroup_var_offset: HashMap::new(),
+                output_varying_byte_offset: HashMap::new(),
+                input_varying_byte_offset: HashMap::new(),
+                frag_depth_output: None,
+                varying_output_bytes: 0,
+                scratch_bytes: 0,
+            }],
+            entry_points: vec![EntryPoint { stage, function_index: 0, name: "main".to_string() }],
+            uniforms: Vec::new(),
+            push_constants_size: 0,
+            vertex_inputs: Vec::new(),
+            varyings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn num_workgroups_compiles_blob_and_rejects_non_compute() {
+        let cs = num_workgroups_ir(ShaderStage::Compute);
+        for target in [Target::Aarch64FreeBSD, Target::Aarch64Darwin] {
+            let out = compile_blob(&cs, target).expect("compute compile_blob");
+            assert!(!out.blob.is_empty());
+        }
+        for stage in [ShaderStage::Vertex, ShaderStage::Fragment] {
+            let m = num_workgroups_ir(stage);
+            for target in [Target::Aarch64FreeBSD, Target::Aarch64Darwin] {
+                assert!(matches!(compile(&m, target), Err(BackendError::Unsupported(_))));
+            }
+        }
+    }
 }

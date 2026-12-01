@@ -21,16 +21,23 @@ use atrium_spv_frontend::translate;
 use std::path::PathBuf;
 use std::process::Command;
 
-/// Locate the just-built atrium-spv-compile binary alongside
-/// this test's deps/ dir.
+/// Locate the just-built atrium-spv-compile binary via
+/// `ATRIUM_SPV_COMPILE`, sibling exe, or `CARGO_MANIFEST_DIR/../atrium-spv-compile`.
 fn locate_spv_compile() -> PathBuf {
-    let here = std::env::current_exe().expect("current_exe");
-    let mut p = here;
-    p.pop(); p.pop(); p.pop(); p.pop(); p.pop();
-    p.push("atrium-spv-compile");
-    p.push("target");
-    p.push("debug");
-    p.push("atrium-spv-compile");
+    if let Some(env_path) = std::env::var_os("ATRIUM_SPV_COMPILE") {
+        let p = PathBuf::from(env_path);
+        if p.exists() {
+            return p;
+        }
+    }
+    if let Ok(here) = std::env::current_exe() {
+        let sibling = here.with_file_name("atrium-spv-compile");
+        if sibling.exists() {
+            return sibling;
+        }
+    }
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../atrium-spv-compile/target/debug/atrium-spv-compile");
     assert!(p.exists(), "atrium-spv-compile not at {}", p.display());
     p
 }
