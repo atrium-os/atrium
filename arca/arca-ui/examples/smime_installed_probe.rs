@@ -117,7 +117,11 @@ fn drive(wm_path: &str, inject: &str, uid: u32) {
 
 #[cfg(feature = "legacy-smime-integration")]
 fn drive_legacy(wm_path: &str, inject: &str, uid: u32, action: &str) {
-    let (x, y, profile) = match action {
+    let y_offset = std::env::var("SMIME_PROBE_Y_OFFSET")
+        .ok()
+        .and_then(|v| v.parse::<i32>().ok())
+        .unwrap_or(0);
+    let (x, base_y, profile) = match action {
         "approve" | "cancel" => (80, 222, None),
         "missing-key" => (80, 222, Some(action)),
         "unsupported" => (380, 222, Some(action)),
@@ -125,6 +129,7 @@ fn drive_legacy(wm_path: &str, inject: &str, uid: u32, action: &str) {
         "forget" | "cancel-forget" => (380, 258, None),
         _ => panic!("unknown legacy sheet action"),
     };
+    let y = base_y + y_offset;
     let mut wm = Connection::connect(wm_path).unwrap();
     let (sheet, selection_elapsed) = settings_sheet(&mut wm, inject, uid, x, y);
     sleep(Duration::from_secs(2));

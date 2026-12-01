@@ -22,7 +22,7 @@ pub const MAX_SEAT_FILE_BYTES: usize = 256;
 const MAX_USERNAME_BYTES: usize = 64;
 
 /// Authoritative seat status for a specific user (`owner`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SeatState {
     /// `owner` holds the active seat and the seat is unlocked.
     ActiveUnlocked,

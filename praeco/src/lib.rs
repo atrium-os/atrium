@@ -206,6 +206,10 @@ pub mod proto {
         /// shelf, jailed): the person it is for. Only that person's
         /// notifications (and system services') follow.
         Person { user: String },
+        /// Authoritative seat/lock state for the subscribed person, streamed
+        /// by `praecod` so jailed shelves without direct Ostiarius socket
+        /// access track lock/switch transitions and fail closed.
+        Seat(crate::seat::SeatState),
     }
 
     /// `Notification::user` of a post from a system service (praecod's
@@ -712,15 +716,47 @@ pub mod server {
                     };
                     reply(&mut conn, op::SUBSCRIBE, status::OK, 0)?;
                     // From here this connection only streams.
+                    let seat_owner = person.clone().or_else(|| {
+                        reminders.and_then(|mb| mb.binding(uid).map(|b| b.owner))
+                    });
                     if let Some(user) = person {
                         send_ev(&mut conn, &Event::Person { user })?;
                     }
+                    let mut last_seat = match (reminders, seat_owner.as_deref()) {
+                        (Some(mb), Some(owner)) => {
+                            let st = mb.seat_state(owner);
+                            send_ev(&mut conn, &Event::Seat(st))?;
+                            Some(st)
+                        }
+                        _ => None,
+                    };
                     for n in history {
                         send_ev(&mut conn, &Event::Posted(n))?;
                     }
+                    let poll = if reminders.is_some() && seat_owner.is_some() {
+                        Duration::from_millis(250)
+                    } else {
+                        Duration::from_secs(30)
+                    };
                     loop {
-                        match rx.recv_timeout(Duration::from_secs(30)) {
-                            Ok(ev) => send_ev(&mut conn, &ev)?,
+                        if let (Some(mb), Some(owner)) = (reminders, seat_owner.as_deref()) {
+                            let st = mb.seat_state(owner);
+                            if last_seat != Some(st) {
+                                send_ev(&mut conn, &Event::Seat(st))?;
+                                last_seat = Some(st);
+                            }
+                        }
+                        match rx.recv_timeout(poll) {
+                            Ok(ev) => {
+                                if let (Some(mb), Some(owner)) = (reminders, seat_owner.as_deref()) {
+                                    let st = mb.seat_state(owner);
+                                    if last_seat != Some(st) {
+                                        send_ev(&mut conn, &Event::Seat(st))?;
+                                        last_seat = Some(st);
+                                    }
+                                }
+                                send_ev(&mut conn, &ev)?;
+                            }
                             Err(mpsc::RecvTimeoutError::Timeout) => continue,
                             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
                         }

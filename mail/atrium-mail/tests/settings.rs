@@ -423,3 +423,47 @@ fn lost_microsoft_sheet_releases_ticket_and_retries_existing_account() {
     assert_eq!(accounts[0].1.incoming_item, cfg.incoming_item);
     assert_eq!(accounts[0].1.outgoing_item, cfg.outgoing_item);
 }
+
+#[cfg(feature = "legacy-smime-integration")]
+#[test]
+fn legacy_smime_button_positions() {
+    use atrium_mail::at_rest::AppData;
+    use atrium_mail::settings::SmimeAsk;
+    use pergola::geom::Point;
+
+    let mut mids = Vec::new();
+    for (label, at_rest, persona) in [
+        ("sealed-work", AppData::Sealed, Some("work")),
+        ("plain-personal", AppData::Plain, None),
+        ("plain-work", AppData::Plain, Some("work")),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Rc::new(Engine::new(
+            Store::open(dir.path()).unwrap(),
+            Parser { program: "/nonexistent".into() },
+        ));
+        let dirty = Arc::new(AtomicBool::new(true));
+        let mut s = Settings::new(engine, dirty.clone(), dir.path().join("no-arcad.sock"));
+        s.at_rest = at_rest;
+        *s.persona.borrow_mut() = persona.map(str::to_string);
+        s.persona_known.set(true);
+        let mut app = App::new_with_flag(SettingsView::new(s.clone(), (1040.0, 720.0)), dirty);
+        app.tick();
+        let mut ys = Vec::new();
+        for y in (100..=500).step_by(1) {
+            let pt = Point::new(80.0, y as f32);
+            app.handle_event(Event::PointerDown { at: pt });
+            app.handle_event(Event::PointerUp { at: pt });
+            if s.take_smime_ask() == Some(SmimeAsk::Provision) {
+                ys.push(y);
+            }
+        }
+        let mid = (ys[0] + ys[ys.len() - 1]) / 2;
+        mids.push((label, mid));
+    }
+    let sealed_mid = mids[0].1;
+    let personal_delta = mids[1].1 - sealed_mid;
+    let work_delta = mids[2].1 - sealed_mid;
+    assert_eq!(personal_delta, 24, "plain personal S/MIME y delta");
+    assert_eq!(work_delta, 65, "plain work S/MIME y delta");
+}

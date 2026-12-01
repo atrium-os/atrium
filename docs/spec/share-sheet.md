@@ -240,7 +240,7 @@ may spend `SHARE`) and injected clicks:
 
 Not done yet:
 
-- Notification actions are a separate path: built 2026-11-18, tabula.md §5.5.
+- Notification actions are a separate path: built 2026-11-18, tabula.md §5.5; end-to-end jailed `org.atrium.forum-shelf` (`notification-shelf = true`, seat propagation via `praecod` `op::SUBSCRIBE` without `ostiarius`) + Mail `Reply` window focus check verified on 2026-12-01 (`scripts/mail-notify-reply-vm-check.sh`, 15/15 checks passed, see `docs/spec/mail.md`).
 
 ## 7. Across personas
 

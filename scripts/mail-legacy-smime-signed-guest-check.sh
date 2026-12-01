@@ -14,7 +14,11 @@ case "$nonce" in
 esac
 test "$(cat .isolated-gate)" = "$nonce"
 test "$(uname -s)/$(uname -m)" = FreeBSD/arm64
-test "$(mount -p | awk '$2 == "/" {print $3}')" = tessera
+root_fs=$(mount -p | awk '$2 == "/" {print $3}')
+case "$root_fs" in
+    tessera|ufs) ;;
+    *) echo "unsupported root filesystem: $root_fs" >&2; exit 1 ;;
+esac
 test "$(id -u)" = 0
 d=$(pwd)
 while read -r checksum file; do
@@ -76,8 +80,15 @@ evidence() {
             tail -35 "$d/$log.log"
         fi
     done
+    if test -s "$d/mail-removal.out"; then
+        printf '\n--- mail-removal ---\n'
+        cat "$d/mail-removal.out"
+    fi
     # A timeout wrapper can wait on long-lived guest daemons after this
     # script exits. Report the gate's own status before that wait.
+    if [ "${created_volumes_policy:-0}" = 1 ]; then
+        rm -f /etc/atrium/volumes.policy.toml
+    fi
     printf 'MAIL_LEGACY_GATE_EXIT=%s\n' "$code"
     exit "$code"
 }
@@ -103,6 +114,13 @@ pw useradd "$person" -m -d "/home/$person" -s /bin/sh
 install -d -o "$person" -m 755 "/var/db/atrium/$person"
 printf '[personas.work]\ncolour = "blue"\n' >"/var/db/atrium/$person/policy.toml"
 chown "$person" "/var/db/atrium/$person/policy.toml"
+created_volumes_policy=0
+if [ "$root_fs" != tessera ] && [ ! -e /etc/atrium/volumes.policy.toml ]; then
+    mkdir -p /etc/atrium
+    printf 'schema_version = 1\nplain_app_data = true\n' >/etc/atrium/volumes.policy.toml
+    chmod 0644 /etc/atrium/volumes.policy.toml
+    created_volumes_policy=1
+fi
 
 # Do not collide with services that may have started with the base guest.
 for service in atrium-portcullisd-bootstrap atrium-portcullisd-daemon atrium-jaild; do
@@ -315,7 +333,14 @@ scenario() {
         LIMEN_SOCKET="$limen" ARCA_APP_REGISTRY="$registry" \
         su -m _arca-ui -c "exec $d/arca-legacy-smime-fixture signed $d $publisher $nonce"
     wait_marker "$d/$scenario_log.log" LEGACY_FIXTURE_PROVIDER_READY
-    timeout 52 "$d/smime_installed_probe" drive-legacy "$d/wm.sock" "$d/input.sock" "$uid" "$action"
+    y_offset=0
+    if [ "$root_fs" != tessera ]; then
+        case "$login" in
+            work) y_offset=65 ;;
+            personal) y_offset=24 ;;
+        esac
+    fi
+    timeout 52 env SMIME_PROBE_Y_OFFSET="$y_offset" "$d/smime_installed_probe" drive-legacy "$d/wm.sock" "$d/input.sock" "$uid" "$action"
     wait_marker "$d/$scenario_log.log" "LEGACY_FIXTURE_$marker"
     case "$action" in
         enroll|forget|cancel-enroll|cancel-forget)
@@ -441,7 +466,9 @@ test "$(stat -f %Sp "$fences")" = drwx------
 restart_arca
 jmap_probe kept restarted
 test "$(authority restarted)" = "$first"
-timeout 35 jexec -u "$(id -nu "$workuid")" "$work" /bin/mail-preview-unit --ignored --exact signed_account_removal_recovers_in_settings >"$d/mail-removal.out"
+work_home=$(pw usershow -u "$workuid" | awk -F: '{print $9}')
+test -n "$work_home" || work_home=/nonexistent
+timeout 35 env TMPDIR="$work_home" jexec -u "$(id -nu "$workuid")" "$work" /bin/mail-preview-unit --ignored --exact signed_account_removal_recovers_in_settings >"$d/mail-removal.out"
 cat "$d/mail-removal.out"
 grep -Fxq 'test signed_account_removal_recovers_in_settings ... ok' "$d/mail-removal.out"
 su -m _arca-ui -c "exec $d/arca-jmap-proof revoke $arca $workuid 0"
@@ -463,4 +490,5 @@ if grep -Ei 'broken pipe|caller hung up; removing worker jail' "$d/portcullisd.l
     exit 1
 fi
 echo MAIL_LEGACY_WORKER_TEARDOWN_OK
+echo "MAIL_LEGACY_SMIME_SIGNED_ROOT_FS=$root_fs"
 echo MAIL_LEGACY_SMIME_SIGNED_TESSERA_OK

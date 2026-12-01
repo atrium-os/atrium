@@ -1153,9 +1153,7 @@ The host checks cover the peer UID, wrong echo, unavailable socket,
 reopened Mail index, interrupted credential cleanup and replay after
 re-enrollment. The signed guest script runs the Settings confirmation with
 Arca unavailable and reopens Mail's store under the signed Work UID to
-finish with the real daemon. Mail, arcad and their tests passed the arm64 FreeBSD cross-check. This new
-guest case awaits a VM run. Logs are in
-`~/atrium-vm/evidence/mail/removal-2026-11-28/`.
+finish with the real daemon. Mail, arcad and their tests passed the arm64 FreeBSD cross-check. On 2026-12-01, the full signed guest gate (`scripts/mail-legacy-smime-signed-guest-check.sh`) passed (`GATE_EXIT=0`, `MAIL_LEGACY_SMIME_SIGNED_TESSERA_OK`) on a disposable FreeBSD 16.0-CURRENT `arm64` HVF Vaahana VM (`ATRIUM-NODEBUG`, `RACCT=1`, `SYSFIL=0`, `ufs` root with `volumes.policy.toml` `plain_app_data = true`): all 6 staged guest unit suites (`32 + 3 + 5 + 1 + 2 + 1 = 44 passed`), jailed `arcad` (`jid=1`), 10 Work (`uid=50000`) + 7 Personal (`uid=50001`) S/MIME UI scenarios (with `SMIME_PROBE_Y_OFFSET=65`/`24` for plain-storage Settings layout), `arca-jmap-proof` across `arcad` restarts and revocation (`authority 968b092dadbff004` -> `6e658f5ebb29a1ac`), and `signed_account_removal_recovers_in_settings` inside the Work jail (`0.66s`, `TMPDIR` resolved to the jailed app UID's home `/nonexistent`). Logs were saved in `~/atrium-vm/evidence/mail/removal-2026-11-28/` and the 2026-12-01 gate evidence archive.
 
 ##### Failure observability review
 

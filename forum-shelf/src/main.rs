@@ -21,6 +21,7 @@ mod desktop {
     enum ShelfInput {
         Event(Event),
         Reminder(Notification),
+        Disconnected,
     }
 
     /// Subscribe and forward events until the connection ends; then retry.
@@ -34,6 +35,7 @@ mod desktop {
                         if m.flags & flag::IS_RESPONSE != 0 {
                             if m.payload.first() != Some(&status::OK) {
                                 eprintln!("forum-shelf: praecod refused the subscription");
+                                let _ = tx.send(ShelfInput::Disconnected);
                                 return;
                             }
                             continue;
@@ -47,6 +49,9 @@ mod desktop {
                         }
                     }
                 }
+            }
+            if tx.send(ShelfInput::Disconnected).is_err() {
+                return;
             }
             std::thread::sleep(Duration::from_secs(2));
         }
@@ -139,7 +144,9 @@ mod desktop {
                 "/var/run/atrium/fresco-activation.sock".into()
             }
         });
+        let seat_override = std::env::var_os("SHELF_SEAT").is_some_and(|v| !v.is_empty());
         let seat_path = praeco::seat::path_from_env("SHELF_SEAT");
+        let mut praeco_seat: Option<praeco::seat::SeatState> = None;
         let quiet_path = praeco::quiet::path_from_env("SHELF_QUIET_POLICY");
         let praeco_path = path.clone();
         let user = portcullis_peer::current_username().unwrap_or_default();
@@ -195,7 +202,14 @@ mod desktop {
                 _ => {}
             }
             let mut s = shelf.get_cloned();
-            let mut changed = s.refresh_seat(&seat_path);
+            let use_local_seat = seat_override || seat_path.exists();
+            let mut changed = if use_local_seat {
+                s.refresh_seat(&seat_path)
+            } else {
+                s.set_seat_state(
+                    praeco_seat.unwrap_or(praeco::seat::SeatState::Unavailable),
+                )
+            };
             changed |= s.refresh_quiet(quiet_path.as_deref(), LocalClock::now_local());
             while let Ok(input) = rx.try_recv() {
                 match input {
@@ -204,10 +218,25 @@ mod desktop {
                     }
                     ShelfInput::Event(Event::Withdrawn { id }) => s.withdrawn(id, now()),
                     // praecod names the person a jailed shelf is for (its own
-                    // uid's user is the app's, not the person's).
+                    // uid's user is the app's, not the person's) and streams
+                    // authoritative seat state when Ostiarius isn't mounted.
                     ShelfInput::Event(Event::Person { user }) => {
                         s.user = user;
-                        s.refresh_seat(&seat_path);
+                        if use_local_seat {
+                            s.refresh_seat(&seat_path);
+                        }
+                    }
+                    ShelfInput::Event(Event::Seat(st)) => {
+                        praeco_seat = Some(st);
+                        if !use_local_seat {
+                            s.set_seat_state(st);
+                        }
+                    }
+                    ShelfInput::Disconnected => {
+                        praeco_seat = Some(praeco::seat::SeatState::Unavailable);
+                        if !use_local_seat {
+                            s.set_seat_state(praeco::seat::SeatState::Unavailable);
+                        }
                     }
                     ShelfInput::Reminder(n) => {
                         let id = n.id;

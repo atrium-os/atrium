@@ -494,3 +494,81 @@ fn shelf_and_praeco_snooze_enforce_unlocked_seat_bounds_quiet_wake_and_persona_i
     assert_eq!(work_shelf.silent_review_for_persona(Some("work")).len(), 1);
     assert!(work_shelf.silent_review_for_persona(None).is_empty());
 }
+
+#[cfg(any(target_os = "freebsd", target_os = "linux"))]
+#[test]
+fn mail_reply_action_button_hit_region() {
+    use forum_shelf::ShelfView;
+    use pergola::geom::Point;
+    use pergola::reactive::Mutable;
+    use pergola::{App, Event};
+    use praeco::proto::{urgency, Action, Notification};
+
+    let mut s = Shelf::new("alice");
+    s.set_seat_state(SeatState::ActiveUnlocked);
+    s.posted(
+        Notification {
+            id: 42,
+            app: "org.atrium.mail".into(),
+            user: "alice".into(),
+            urgency: urgency::NORMAL,
+            title: "Project Lunch".into(),
+            body: "From Priya\nAre we still on for lunch today?".into(),
+            at_ms: 1_000,
+            actions: vec![
+                Action {
+                    id: "archive.42".into(),
+                    label: "Archive".into(),
+                },
+                Action {
+                    id: "read.42".into(),
+                    label: "Mark read".into(),
+                },
+                Action {
+                    id: "reply.42".into(),
+                    label: "Reply".into(),
+                },
+            ],
+            uid: 65010,
+            persona: None,
+        },
+        0.0,
+    );
+    let dirty = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let acted = Mutable::with_dirty(None, dirty.clone());
+    let view = ShelfView {
+        w: Mutable::new(fresco_protocol::NOTIFICATION_BAND_W as f32),
+        shelf: Mutable::new(s),
+        dismissed: Mutable::with_dirty(None, dirty.clone()),
+        acted: acted.clone(),
+        snoozed: Mutable::with_dirty(None, dirty.clone()),
+    };
+    let mut app = App::new_with_flag(view, dirty);
+    app.tick();
+    let mut xs = Vec::new();
+    let mut ys = Vec::new();
+    for y in (60..=220).step_by(2) {
+        for x in (10..=(fresco_protocol::NOTIFICATION_BAND_W as i32 - 10)).step_by(2) {
+            let pt = Point::new(x as f32, y as f32);
+            app.handle_event(Event::PointerDown { at: pt });
+            app.handle_event(Event::PointerUp { at: pt });
+            if let Some(p) = acted.get_cloned() {
+                acted.set(None);
+                if p.action == "reply.42" {
+                    xs.push(x);
+                    ys.push(y);
+                }
+            }
+        }
+    }
+    assert!(!xs.is_empty(), "Mail Reply button not hit in ShelfView");
+    let mid_x = (xs.iter().copied().min().unwrap() + xs.iter().copied().max().unwrap()) / 2;
+    let mid_y = (ys.iter().copied().min().unwrap() + ys.iter().copied().max().unwrap()) / 2;
+    eprintln!(
+        "SHELF_MAIL_REPLY_RECT x={}..={} y={}..={} mid=({mid_x},{mid_y})",
+        xs.iter().copied().min().unwrap(),
+        xs.iter().copied().max().unwrap(),
+        ys.iter().copied().min().unwrap(),
+        ys.iter().copied().max().unwrap(),
+    );
+}

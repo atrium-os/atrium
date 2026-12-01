@@ -673,3 +673,51 @@ fn reminders_wire_snooze_enforces_unlocked_seat_bounds_single_use_and_persona_is
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn jailed_subscriber_receives_authoritative_seat_transitions() {
+    const JAILED_SHELF: u32 = 2041;
+    let (dir, reg, seat, _quiet) = temp_reminder_env("seat_stream");
+    let lock = praeco::seat::locked_path(&seat);
+    std::fs::write(&reg, format!("{JAILED_SHELF} alice org.atrium.forum-shelf\n")).unwrap();
+
+    let s = Shared::new(
+        Box::new(|uid| {
+            (uid == JAILED_SHELF).then(|| ("alice".into(), "org.atrium.forum-shelf".into()))
+        }),
+        vec![JAILED_SHELF],
+    );
+    let mailbox = std::sync::Arc::new(praeco::reminders::Mailbox::with_policy(
+        reg.to_str().unwrap().to_owned(),
+        seat.clone(),
+        None,
+    ));
+
+    // Missing active-session starts fail-closed with Unavailable.
+    let mut shelf = reminder_conn(&s, &mailbox, JAILED_SHELF);
+    assert_eq!(rpc(&mut shelf, op::SUBSCRIBE, &[]).0, status::OK);
+    assert_eq!(any_event(&mut shelf), Event::Person { user: "alice".into() });
+    assert_eq!(
+        any_event(&mut shelf),
+        Event::Seat(praeco::seat::SeatState::Unavailable)
+    );
+
+    // Active unlocked -> ActiveLocked -> ActiveUnlocked.
+    std::fs::write(&seat, "alice\n").unwrap();
+    assert_eq!(
+        any_event(&mut shelf),
+        Event::Seat(praeco::seat::SeatState::ActiveUnlocked)
+    );
+    std::fs::write(&lock, "alice\n").unwrap();
+    assert_eq!(
+        any_event(&mut shelf),
+        Event::Seat(praeco::seat::SeatState::ActiveLocked)
+    );
+    std::fs::remove_file(&lock).unwrap();
+    assert_eq!(
+        any_event(&mut shelf),
+        Event::Seat(praeco::seat::SeatState::ActiveUnlocked)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
