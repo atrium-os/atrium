@@ -32,6 +32,7 @@ pub mod opc;
 pub mod pptx;
 pub mod report;
 pub mod rtf;
+pub mod vsdx;
 pub mod mail_merge;
 pub mod sealed;
 #[cfg(feature = "read")]

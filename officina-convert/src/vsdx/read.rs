@@ -1,0 +1,3309 @@
+//! Hardened `[MS-VSDX]` reader (`.vsdx`, `.vssx`, `.vstx`, `.vsdm`, `.vssm`, `.vstm`).
+//!
+//! Runs exclusively under `feature = "read"` inside the sandboxed
+//! `officina-convert` worker. Enforces every hostile-input ceiling in
+//! `docs/spec/officina-diagram.md` §4.3 before allocation, uses
+//! `quick_xml::NsReader` accepting both Visio 2012 (`2012/main`) and baseline
+//! 2011 (`2011/1/core`) namespaces via local names, refuses all XML DTDs,
+//! validates every OPC relationship target against path traversal, normalizes
+//! TIFF media to PNG via `raster.rs`, and preserves untouched formulas,
+//! unmodeled XML bags, and inert OPC parts (`.vsdm` VBA, OLE embeddings,
+//! external data) with structured fidelity reporting.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+
+use officina_diagram::model::*;
+use officina_diagram::shapesheet::{parse_nurbs_formula, parse_polyline_formula};
+use officina_diagram::units::{Unit, PT_PER_IN};
+use quick_xml::events::{BytesStart, Event};
+use quick_xml::name::ResolveResult;
+use quick_xml::NsReader;
+
+use super::*;
+use crate::opc::{self, ContentTypes, OpcError, Rel};
+use crate::raster;
+use crate::report::{Kind, Report};
+use crate::xml;
+use crate::zip::{Archive, ZipError};
+
+/// Maximum uncompressed byte size of a single XML part inside a Visio package.
+pub const MAX_XML_BYTES: u64 = 64 << 20;
+/// Maximum total decoded text bytes inside a single XML part.
+const MAX_PART_TEXT: usize = 64 << 20;
+/// Maximum palette / face-name entries accepted from `document.xml`.
+const MAX_PALETTE: usize = 4_096;
+/// Maximum attributes accepted on a single XML element.
+const MAX_ATTRS: usize = 256;
+
+#[derive(Debug)]
+pub enum VsdxError {
+    Zip(ZipError),
+    Xml(String),
+    Bad(String),
+    Limit(String),
+}
+
+impl fmt::Display for VsdxError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            VsdxError::Zip(e) => write!(f, "{e}"),
+            VsdxError::Xml(e) => write!(f, "damaged Visio XML: {e}"),
+            VsdxError::Bad(e) => write!(f, "not a Visio package this can read: {e}"),
+            VsdxError::Limit(e) => write!(f, "Visio limit exceeded: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for VsdxError {}
+
+impl From<ZipError> for VsdxError {
+    fn from(e: ZipError) -> Self {
+        VsdxError::Zip(e)
+    }
+}
+
+impl From<OpcError> for VsdxError {
+    fn from(e: OpcError) -> Self {
+        match e {
+            OpcError::Zip(z) => VsdxError::Zip(z),
+            OpcError::Xml(s) => VsdxError::Xml(s),
+            OpcError::Bad(s) => VsdxError::Bad(s),
+        }
+    }
+}
+
+/// Statistics and structured fidelity report returned alongside a read diagram or stencil.
+#[derive(Debug, Default)]
+pub struct Loaded {
+    pub report: Report,
+    pub kind: Option<VsdxKind>,
+    pub pages: u64,
+    pub shapes: u64,
+    pub masters: u64,
+    pub media: u64,
+}
+
+// ── Namespace-aware bounded XML tree (`quick_xml::NsReader`) ─────────────────
+
+#[derive(Debug, Clone)]
+struct NsAttr {
+    local: String,
+    raw: String,
+    val: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct NsEl {
+    local: String,
+    ns: Option<String>,
+    attrs: Vec<NsAttr>,
+    kids: Vec<NsNode>,
+}
+
+#[derive(Debug, Clone)]
+enum NsNode {
+    El(NsEl),
+    Text(String),
+}
+
+impl NsEl {
+    fn attr(&self, local_name: &str) -> Option<&str> {
+        self.attrs
+            .iter()
+            .find(|a| a.local == local_name)
+            .map(|a| a.val.as_str())
+    }
+
+    fn rel_id(&self) -> Option<&str> {
+        self.attrs
+            .iter()
+            .find(|a| a.raw == "r:id" || a.local == "id")
+            .map(|a| a.val.as_str())
+    }
+
+    fn els(&self) -> impl Iterator<Item = &NsEl> {
+        self.kids.iter().filter_map(|n| match n {
+            NsNode::El(e) => Some(e),
+            NsNode::Text(_) => None,
+        })
+    }
+
+    fn child(&self, local_name: &str) -> Option<&NsEl> {
+        self.els().find(|e| e.local == local_name)
+    }
+
+    fn children<'a>(&'a self, local_name: &'a str) -> impl Iterator<Item = &'a NsEl> + 'a {
+        self.els().filter(move |e| e.local == local_name)
+    }
+
+    fn text(&self) -> String {
+        let mut s = String::new();
+        self.text_into(&mut s, MAX_TEXT_PER_SHAPE);
+        s
+    }
+
+    fn text_into(&self, s: &mut String, cap: usize) {
+        for k in &self.kids {
+            if s.len() >= cap {
+                break;
+            }
+            match k {
+                NsNode::Text(t) => push_bounded(s, t, cap),
+                NsNode::El(e) => e.text_into(s, cap),
+            }
+        }
+    }
+}
+
+fn push_bounded(out: &mut String, s: &str, cap: usize) {
+    if out.len() >= cap {
+        return;
+    }
+    let avail = cap - out.len();
+    if s.len() <= avail {
+        out.push_str(s);
+    } else {
+        let mut end = avail;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.push_str(&s[..end]);
+    }
+}
+
+fn truncate_str(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+fn parse_ns_start(e: &BytesStart<'_>, ns: ResolveResult<'_>, part: &str) -> Result<NsEl, VsdxError> {
+    let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+    let ns_str = match ns {
+        ResolveResult::Bound(b) => Some(String::from_utf8_lossy(b.as_ref()).into_owned()),
+        ResolveResult::Unbound => None,
+        ResolveResult::Unknown(_) => None,
+    };
+    let mut attrs = Vec::new();
+    for a in e.attributes() {
+        let a = a.map_err(|err| VsdxError::Xml(format!("{part}: {err}")))?;
+        if attrs.len() >= MAX_ATTRS {
+            return Err(VsdxError::Limit(format!("{part}: too many attributes on <{local}>")));
+        }
+        let raw = String::from_utf8_lossy(a.key.as_ref()).into_owned();
+        let a_local = String::from_utf8_lossy(a.key.local_name().as_ref()).into_owned();
+        let val = a
+            .unescape_value()
+            .map_err(|err| VsdxError::Xml(format!("{part}: {err}")))?
+            .into_owned();
+        attrs.push(NsAttr { local: a_local, raw, val });
+    }
+    Ok(NsEl { local, ns: ns_str, attrs, kids: Vec::new() })
+}
+
+fn parse_xml_part(data: &[u8], part: &str) -> Result<NsEl, VsdxError> {
+    let mut r = NsReader::from_reader(data);
+    r.config_mut().trim_text(false);
+    let mut stack: Vec<NsEl> = vec![NsEl { local: "#document".into(), ..Default::default() }];
+    let mut count = 0usize;
+    let mut text_bytes = 0usize;
+    let mut buf = Vec::new();
+
+    loop {
+        let (ns, ev) = r
+            .read_resolved_event_into(&mut buf)
+            .map_err(|e| VsdxError::Xml(format!("{part}: {e}")))?;
+        match ev {
+            Event::DocType(_) => {
+                return Err(VsdxError::Xml(format!("{part}: DOCTYPE is not permitted")));
+            }
+            Event::Start(e) => {
+                count += 1;
+                if count > xml::MAX_ELEMENTS || stack.len() > xml::MAX_DEPTH {
+                    return Err(VsdxError::Limit(format!("{part}: XML exceeds element/depth limit")));
+                }
+                stack.push(parse_ns_start(&e, ns, part)?);
+            }
+            Event::Empty(e) => {
+                count += 1;
+                if count > xml::MAX_ELEMENTS {
+                    return Err(VsdxError::Limit(format!("{part}: XML exceeds element limit")));
+                }
+                let el = parse_ns_start(&e, ns, part)?;
+                let parent = stack
+                    .last_mut()
+                    .ok_or_else(|| VsdxError::Xml(format!("{part}: malformed XML stack")))?;
+                parent.kids.push(NsNode::El(el));
+            }
+            Event::End(_) => {
+                if stack.len() < 2 {
+                    return Err(VsdxError::Xml(format!("{part}: unbalanced end tag")));
+                }
+                let el = stack
+                    .pop()
+                    .ok_or_else(|| VsdxError::Xml(format!("{part}: unbalanced end tag")))?;
+                let parent = stack
+                    .last_mut()
+                    .ok_or_else(|| VsdxError::Xml(format!("{part}: unbalanced end tag")))?;
+                parent.kids.push(NsNode::El(el));
+            }
+            Event::Text(t) => {
+                let s = t
+                    .unescape()
+                    .map_err(|e| VsdxError::Xml(format!("{part}: {e}")))?;
+                text_bytes = text_bytes.saturating_add(s.len());
+                if text_bytes > MAX_PART_TEXT {
+                    return Err(VsdxError::Limit(format!("{part}: XML text exceeds limit")));
+                }
+                if stack.len() > 1 {
+                    if let Some(parent) = stack.last_mut() {
+                        parent.kids.push(NsNode::Text(s.into_owned()));
+                    }
+                }
+            }
+            Event::CData(t) => {
+                let raw = t.into_inner();
+                text_bytes = text_bytes.saturating_add(raw.len());
+                if text_bytes > MAX_PART_TEXT {
+                    return Err(VsdxError::Limit(format!("{part}: XML CDATA exceeds limit")));
+                }
+                if stack.len() > 1 {
+                    if let Some(parent) = stack.last_mut() {
+                        parent.kids.push(NsNode::Text(String::from_utf8_lossy(&raw).into_owned()));
+                    }
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    if stack.len() != 1 {
+        return Err(VsdxError::Xml(format!("{part}: unclosed XML element")));
+    }
+    let doc = stack
+        .pop()
+        .ok_or_else(|| VsdxError::Xml(format!("{part}: empty XML")))?;
+    doc.kids
+        .into_iter()
+        .find_map(|n| match n {
+            NsNode::El(e) => Some(e),
+            NsNode::Text(_) => None,
+        })
+        .ok_or_else(|| VsdxError::Xml(format!("{part}: no root element")))
+}
+
+fn read_xml_part(z: &Archive, name: &str) -> Result<Option<NsEl>, VsdxError> {
+    let Some(entry) = z.find(name) else {
+        return Ok(None);
+    };
+    if entry.size > MAX_XML_BYTES {
+        return Err(VsdxError::Limit(format!(
+            "{name} exceeds {} MiB XML limit",
+            MAX_XML_BYTES >> 20
+        )));
+    }
+    let bytes = z.read(entry)?;
+    parse_xml_part(&bytes, name).map(Some)
+}
+
+/// Strictly resolves an internal OPC target relative to `part`, rejecting
+/// path traversal (`..` escaping above package root), backslashes, or control chars.
+fn resolve_target_strict(part: &str, target: &str) -> Result<String, VsdxError> {
+    if target.is_empty() || target.len() > opc::MAX_PART_PATH {
+        return Err(VsdxError::Bad("invalid OPC relationship target length".into()));
+    }
+    if target.chars().any(|c| c.is_control() || c == '\\') {
+        return Err(VsdxError::Bad("invalid characters in OPC relationship target".into()));
+    }
+    let mut parts: Vec<&str> = if target.starts_with('/') {
+        Vec::new()
+    } else {
+        let dir = part.rsplit_once('/').map_or("", |(d, _)| d);
+        dir.split('/').filter(|s| !s.is_empty()).collect()
+    };
+    for seg in target.split('/') {
+        match seg {
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(VsdxError::Bad(format!(
+                        "OPC path traversal in relationship target: {target}"
+                    )));
+                }
+            }
+            "." | "" => {}
+            s => parts.push(s),
+        }
+    }
+    let resolved = parts.join("/");
+    if !opc::path_ok(&resolved) {
+        return Err(VsdxError::Bad(format!("invalid resolved OPC path: {resolved}")));
+    }
+    Ok(resolved)
+}
+
+/// Reads `.rels` for `part` enforcing `MAX_OPC_XML_BYTES`, `MAX_RELS`, DTD refusal,
+/// and strict path-traversal rejection on every internal target.
+fn read_rels_strict(z: &Archive, part: &str) -> Result<Vec<Rel>, VsdxError> {
+    let rpath = opc::rels_path(part);
+    let Some(entry) = z.find(&rpath) else {
+        return Ok(Vec::new());
+    };
+    if entry.size > opc::MAX_OPC_XML_BYTES {
+        return Err(VsdxError::Limit(format!(
+            "{rpath} exceeds {} MiB limit",
+            opc::MAX_OPC_XML_BYTES >> 20
+        )));
+    }
+    let data = z.read(entry)?;
+    let root = parse_xml_part(&data, &rpath)?;
+    let mut out = Vec::new();
+    for el in root.children("Relationship") {
+        if out.len() >= opc::MAX_RELS {
+            return Err(VsdxError::Limit(format!(
+                "{rpath}: exceeds {} relationships",
+                opc::MAX_RELS
+            )));
+        }
+        let (Some(id), Some(raw_target)) = (el.attr("Id"), el.attr("Target")) else {
+            continue;
+        };
+        let kind = el.attr("Type").unwrap_or("").to_string();
+        let external = el
+            .attr("TargetMode")
+            .is_some_and(|m| m.eq_ignore_ascii_case("External"));
+        let target = if external {
+            raw_target.to_string()
+        } else {
+            resolve_target_strict(part, raw_target)?
+        };
+        out.push(Rel { id: id.to_string(), kind, target, external });
+    }
+    Ok(out)
+}
+
+fn check_visio_ns(el: &NsEl, part: &str) -> Result<(), VsdxError> {
+    if let Some(ns) = &el.ns {
+        if ns != NS_VISIO_2012 && ns != NS_VISIO_2011 {
+            return Err(VsdxError::Bad(format!(
+                "{part}: unexpected XML namespace {ns}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+// ── Public entry points ──────────────────────────────────────────────────────
+
+/// Reads a `.vsdx`, `.vstx`, `.vsdm`, or `.vstm` Visio OPC package into a [`Diagram`].
+pub fn read(data: &[u8]) -> Result<(Diagram, Loaded), VsdxError> {
+    let z = Archive::open(data)?;
+    let mut ctx = ReaderCtx::new(&z)?;
+    ctx.parse_all()?;
+    Ok((ctx.doc, ctx.loaded))
+}
+
+/// Reads a `.vssx` or `.vssm` Visio stencil package into a [`Stencil`].
+pub fn read_stencil(data: &[u8]) -> Result<(Stencil, Loaded), VsdxError> {
+    let (doc, loaded) = read(data)?;
+    let stencil = Stencil {
+        name: doc.title,
+        theme: doc.theme,
+        masters: doc.masters,
+        media: doc.media,
+    };
+    Ok((stencil, loaded))
+}
+
+// ── Package reader state ─────────────────────────────────────────────────────
+
+struct ReaderCtx<'a> {
+    z: &'a Archive<'a>,
+    ct: ContentTypes,
+    doc: Diagram,
+    loaded: Loaded,
+    face_by_id: HashMap<u32, String>,
+    media_by_path: HashMap<String, MediaId>,
+    media_total_bytes: usize,
+    opaque_xml_total_bytes: usize,
+    consumed_parts: HashSet<String>,
+    consumed_rels: HashSet<String>,
+}
+
+impl<'a> ReaderCtx<'a> {
+    fn new(z: &'a Archive<'a>) -> Result<Self, VsdxError> {
+        let ct = opc::read_content_types(z)?;
+        let mut doc = Diagram::new();
+        doc.pages.clear();
+        doc.next_id = 1;
+        Ok(ReaderCtx {
+            z,
+            ct,
+            doc,
+            loaded: Loaded::default(),
+            face_by_id: HashMap::new(),
+            media_by_path: HashMap::new(),
+            media_total_bytes: 0,
+            opaque_xml_total_bytes: 0,
+            consumed_parts: HashSet::new(),
+            consumed_rels: HashSet::new(),
+        })
+    }
+
+    fn mark_consumed(&mut self, part: &str) {
+        self.consumed_parts.insert(part.to_ascii_lowercase());
+    }
+
+    fn mark_rels_consumed(&mut self, part: &str) {
+        self.consumed_rels.insert(opc::rels_path(part).to_ascii_lowercase());
+    }
+
+    fn parse_all(&mut self) -> Result<(), VsdxError> {
+        self.mark_consumed("[Content_Types].xml");
+        self.mark_rels_consumed("");
+        let root_rels = read_rels_strict(self.z, "")?;
+
+        // Core properties (`docProps/core.xml`) for document title.
+        if let Some(core_rel) = root_rels
+            .iter()
+            .find(|r| !r.external && r.short_kind().eq_ignore_ascii_case("core-properties"))
+        {
+            if let Some(core) = read_xml_part(self.z, &core_rel.target)? {
+                self.mark_consumed(&core_rel.target);
+                if let Some(t) = core.child("title") {
+                    let title = t.text().trim().to_string();
+                    if !title.is_empty() {
+                        self.doc.title = truncate_str(&title, MAX_NAME_BYTES);
+                    }
+                }
+            }
+        }
+
+        // Main document part (`visio/document.xml`).
+        let doc_path = root_rels
+            .iter()
+            .find(|r| {
+                !r.external
+                    && (r.kind == REL_DOCUMENT
+                        || r.short_kind().eq_ignore_ascii_case("document")
+                        || r.short_kind().eq_ignore_ascii_case("officeDocument"))
+            })
+            .map(|r| r.target.clone())
+            .unwrap_or_else(|| "visio/document.xml".to_string());
+
+        let doc_ct = self.ct.media_type(&doc_path).unwrap_or(CT_DRAWING).to_string();
+        self.loaded.kind = Some(VsdxKind::from_content_type(&doc_ct));
+
+        let doc_root = read_xml_part(self.z, &doc_path)?
+            .ok_or_else(|| VsdxError::Bad(format!("missing main Visio document part: {doc_path}")))?;
+        check_visio_ns(&doc_root, &doc_path)?;
+        self.mark_consumed(&doc_path);
+        self.mark_rels_consumed(&doc_path);
+
+        let doc_rels = read_rels_strict(self.z, &doc_path)?;
+
+        // Parse document.xml internals.
+        self.parse_document_xml(&doc_root)?;
+
+        // Parse theme (`visio/theme/themeN.xml`).
+        if let Some(theme_rel) = doc_rels
+            .iter()
+            .find(|r| !r.external && r.short_kind().eq_ignore_ascii_case("theme"))
+        {
+            if let Some(theme_el) = read_xml_part(self.z, &theme_rel.target)? {
+                self.mark_consumed(&theme_rel.target);
+                parse_theme(&theme_el, &mut self.doc.theme);
+            }
+        }
+
+        // Parse masters (`visio/masters/masters.xml` + `masterN.xml`).
+        if let Some(masters_rel) = doc_rels
+            .iter()
+            .find(|r| !r.external && r.short_kind().eq_ignore_ascii_case("masters"))
+        {
+            self.parse_masters(&masters_rel.target)?;
+        }
+
+        // Parse pages (`visio/pages/pages.xml` + `pageN.xml`).
+        if let Some(pages_rel) = doc_rels
+            .iter()
+            .find(|r| !r.external && r.short_kind().eq_ignore_ascii_case("pages"))
+        {
+            self.parse_pages(&pages_rel.target)?;
+        }
+
+        // Validate `visio/comments.xml` if linked (DTD refusal + well-formedness check);
+        // keep it in opaque parts for lossless round-trip and record a fidelity note.
+        if let Some(comments_rel) = doc_rels
+            .iter()
+            .find(|r| !r.external && r.short_kind().eq_ignore_ascii_case("comments"))
+        {
+            if let Some(comments_el) = read_xml_part(self.z, &comments_rel.target)? {
+                check_visio_ns(&comments_el, &comments_rel.target)?;
+                self.loaded
+                    .report
+                    .note(Kind::Approximate, "comments (preserved verbatim for .vsdx round-trip)");
+            }
+        }
+
+        // Collect all remaining inert OPC parts (VBA, OLE embeddings, external data, windows.xml, unknown parts).
+        self.collect_inert_parts()?;
+
+        // Update `next_id` strictly above all observed IDs.
+        let mut max_id = 1u32;
+        for p in &self.doc.pages {
+            max_id = max_id.max(p.id);
+            for s in &p.shapes {
+                max_id = max_id.max(s.id);
+            }
+        }
+        for m in &self.doc.masters {
+            max_id = max_id.max(m.id);
+        }
+        for media in &self.doc.media {
+            max_id = max_id.max(media.id);
+        }
+        self.doc.next_id = max_id.saturating_add(1);
+
+        self.loaded.pages = self.doc.pages.len() as u64;
+        self.loaded.masters = self.doc.masters.len() as u64;
+        self.loaded.media = self.doc.media.len() as u64;
+        Ok(())
+    }
+
+    fn parse_document_xml(&mut self, root: &NsEl) -> Result<(), VsdxError> {
+        // `<Colors>`
+        if let Some(colors) = root.child("Colors") {
+            let mut entries: Vec<(usize, u32)> = Vec::new();
+            for ce in colors.children("ColorEntry") {
+                if entries.len() >= MAX_PALETTE {
+                    return Err(VsdxError::Limit("Colors palette exceeds limit".into()));
+                }
+                let Some(ix) = ce.attr("IX").and_then(|s| s.parse::<usize>().ok()) else {
+                    continue;
+                };
+                if ix >= MAX_PALETTE {
+                    continue;
+                }
+                if let Some(rgb) = ce.attr("RGB").and_then(parse_hex_rgb) {
+                    entries.push((ix, rgb));
+                }
+            }
+            if !entries.is_empty() {
+                let max_ix = entries.iter().map(|(ix, _)| *ix).max().unwrap_or(0);
+                if self.doc.palette.len() <= max_ix {
+                    self.doc.palette.resize(max_ix + 1, 0x000000);
+                }
+                for (ix, rgb) in entries {
+                    if let Some(slot) = self.doc.palette.get_mut(ix) {
+                        *slot = rgb;
+                    }
+                }
+            }
+        }
+
+        // `<FaceNames>`
+        if let Some(faces) = root.child("FaceNames") {
+            self.doc.face_names.clear();
+            for f in faces.children("FaceName") {
+                if self.doc.face_names.len() >= MAX_PALETTE {
+                    return Err(VsdxError::Limit("FaceNames exceeds limit".into()));
+                }
+                let id = f.attr("ID").and_then(|s| s.parse::<u32>().ok());
+                let name = f
+                    .attr("Name")
+                    .or_else(|| f.attr("NameU"))
+                    .unwrap_or("")
+                    .trim();
+                if name.is_empty() {
+                    continue;
+                }
+                let name = truncate_str(name, MAX_NAME_BYTES);
+                if let Some(id) = id {
+                    self.face_by_id.insert(id, name.clone());
+                }
+                self.doc.face_names.push(name);
+            }
+        }
+
+        // `<StyleSheets>`
+        if let Some(sheets) = root.child("StyleSheets") {
+            for ss_el in sheets.children("StyleSheet") {
+                if self.doc.style_sheets.len() >= MAX_STYLESHEETS {
+                    return Err(VsdxError::Limit("exceeds MAX_STYLESHEETS".into()));
+                }
+                let ss = self.parse_stylesheet(ss_el)?;
+                self.doc.style_sheets.push(ss);
+            }
+            self.guard_stylesheet_cycles();
+        }
+
+        // `<DocumentSheet>`
+        if let Some(ds) = root.child("DocumentSheet") {
+            for cell_el in ds.children("Cell") {
+                if self.doc.doc_cells.len() >= MAX_OPAQUE_CELLS_PER_SHAPE {
+                    self.loaded
+                        .report
+                        .note(Kind::Dropped, "DocumentSheet cells beyond limit");
+                    break;
+                }
+                if let Some((name, cell)) = parse_cell(cell_el, &mut self.loaded.report)? {
+                    self.doc.doc_cells.insert(name, cell);
+                }
+            }
+        }
+
+        // `<DocumentSettings>` defaults preserved in doc_cells if present
+        if let Some(settings) = root.child("DocumentSettings") {
+            for attr in &settings.attrs {
+                if self.doc.doc_cells.len() >= MAX_OPAQUE_CELLS_PER_SHAPE {
+                    self.loaded
+                        .report
+                        .note(Kind::Dropped, "DocumentSettings attributes beyond limit");
+                    break;
+                }
+                let key = format!("DocumentSettings.{}", truncate_str(&attr.local, 128));
+                self.doc
+                    .doc_cells
+                    .entry(key)
+                    .or_insert_with(|| Cell::str(truncate_str(&attr.val, MAX_NAME_BYTES)));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn parse_stylesheet(&mut self, el: &NsEl) -> Result<StyleSheet, VsdxError> {
+        let id = el.attr("ID").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+        let name = truncate_str(
+            el.attr("Name").or_else(|| el.attr("NameU")).unwrap_or(""),
+            MAX_NAME_BYTES,
+        );
+        let line_style = el.attr("LineStyle").and_then(|s| s.parse::<u32>().ok());
+        let fill_style = el.attr("FillStyle").and_then(|s| s.parse::<u32>().ok());
+        let text_style = el.attr("TextStyle").and_then(|s| s.parse::<u32>().ok());
+
+        let mut cells = BTreeMap::new();
+        for cell_el in el.children("Cell") {
+            if cells.len() >= MAX_OPAQUE_CELLS_PER_SHAPE {
+                self.loaded
+                    .report
+                    .note(Kind::Dropped, "StyleSheet cells beyond limit");
+                break;
+            }
+            if let Some((k, c)) = parse_cell(cell_el, &mut self.loaded.report)? {
+                cells.insert(k, c);
+            }
+        }
+        let mut style = ShapeStyle {
+            line_style,
+            fill_style,
+            text_style,
+            ..Default::default()
+        };
+        apply_style_cells(&cells, &mut style);
+        if let Some(grad_sec) = el.children("Section").find(|s| s.attr("N") == Some("FillGradient")) {
+            apply_fill_gradient_section(grad_sec, &cells, &mut style, &mut self.loaded.report)?;
+        }
+
+        Ok(StyleSheet { id, name, line_style, fill_style, text_style, style, cells })
+    }
+
+    /// Detects and breaks cycles / excessive inheritance depth (`> MAX_INHERIT_DEPTH`)
+    /// independently across the three StyleSheet channels (`LineStyle`, `FillStyle`, `TextStyle`).
+    fn guard_stylesheet_cycles(&mut self) {
+        let by_id: HashMap<StyleId, (Option<StyleId>, Option<StyleId>, Option<StyleId>)> = self
+            .doc
+            .style_sheets
+            .iter()
+            .map(|ss| (ss.id, (ss.line_style, ss.fill_style, ss.text_style)))
+            .collect();
+
+        let mut bad_line = Vec::new();
+        let mut bad_fill = Vec::new();
+        let mut bad_text = Vec::new();
+
+        for ss in &self.doc.style_sheets {
+            for channel in 0..3 {
+                let mut cur = match channel {
+                    0 => ss.line_style,
+                    1 => ss.fill_style,
+                    _ => ss.text_style,
+                };
+                let mut seen = HashSet::new();
+                seen.insert(ss.id);
+                let mut steps = 0usize;
+                while let Some(next_id) = cur {
+                    steps += 1;
+                    if !seen.insert(next_id) || steps > MAX_INHERIT_DEPTH {
+                        match channel {
+                            0 => bad_line.push(ss.id),
+                            1 => bad_fill.push(ss.id),
+                            _ => bad_text.push(ss.id),
+                        }
+                        break;
+                    }
+                    cur = by_id.get(&next_id).and_then(|t| match channel {
+                        0 => t.0,
+                        1 => t.1,
+                        _ => t.2,
+                    });
+                }
+            }
+        }
+
+        for ss in &mut self.doc.style_sheets {
+            if bad_line.contains(&ss.id) {
+                ss.line_style = None;
+                ss.style.line_style = None;
+                self.loaded
+                    .report
+                    .note_at(Kind::Approximate, "cyclic or deep StyleSheet LineStyle chain broken", || {
+                        format!("StyleSheet {}", ss.id)
+                    });
+            }
+            if bad_fill.contains(&ss.id) {
+                ss.fill_style = None;
+                ss.style.fill_style = None;
+                self.loaded
+                    .report
+                    .note_at(Kind::Approximate, "cyclic or deep StyleSheet FillStyle chain broken", || {
+                        format!("StyleSheet {}", ss.id)
+                    });
+            }
+            if bad_text.contains(&ss.id) {
+                ss.text_style = None;
+                ss.style.text_style = None;
+                self.loaded
+                    .report
+                    .note_at(Kind::Approximate, "cyclic or deep StyleSheet TextStyle chain broken", || {
+                        format!("StyleSheet {}", ss.id)
+                    });
+            }
+        }
+    }
+
+    fn parse_masters(&mut self, masters_path: &str) -> Result<(), VsdxError> {
+        let Some(root) = read_xml_part(self.z, masters_path)? else {
+            return Ok(());
+        };
+        check_visio_ns(&root, masters_path)?;
+        self.mark_consumed(masters_path);
+        self.mark_rels_consumed(masters_path);
+
+        let m_rels = read_rels_strict(self.z, masters_path)?;
+        let rel_map: HashMap<&str, &Rel> = m_rels.iter().map(|r| (r.id.as_str(), r)).collect();
+
+        for child in root.els() {
+            match child.local.as_str() {
+                "Master" => {
+                    if self.doc.masters.len() >= MAX_MASTERS {
+                        return Err(VsdxError::Limit("exceeds MAX_MASTERS".into()));
+                    }
+                    let id = child.attr("ID").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                    let name = truncate_str(
+                        child.attr("Name").or_else(|| child.attr("NameU")).unwrap_or(""),
+                        MAX_NAME_BYTES,
+                    );
+                    let prompt = truncate_str(child.attr("Prompt").unwrap_or(""), MAX_NAME_BYTES);
+                    let unique_id = truncate_str(child.attr("UniqueID").unwrap_or(""), MAX_NAME_BYTES);
+                    let master_type = match child.attr("MasterType").unwrap_or("1") {
+                        "2" | "DataGraphic" => MasterType::DataGraphic,
+                        "3" | "Theme" => MasterType::Theme,
+                        _ => MasterType::Normal,
+                    };
+
+                    let mut shapes = Vec::new();
+                    let mut root_shapes = Vec::new();
+                    let mut used_ids = HashSet::new();
+
+                    if let Some(rel_el) = child.child("Rel") {
+                        if let Some(rid) = rel_el.rel_id() {
+                            if let Some(rel) = rel_map.get(rid) {
+                                if !rel.external {
+                                    if let Some(mc_el) = read_xml_part(self.z, &rel.target)? {
+                                        check_visio_ns(&mc_el, &rel.target)?;
+                                        self.mark_consumed(&rel.target);
+                                        self.mark_rels_consumed(&rel.target);
+                                        let part_rels = read_rels_strict(self.z, &rel.target)?;
+                                        if let Some(shapes_el) = mc_el.child("Shapes") {
+                                            let mut shape_count = 0usize;
+                                            for sh_el in shapes_el.children("Shape") {
+                                                let sid = self.parse_shape_tree(
+                                                    sh_el,
+                                                    &part_rels,
+                                                    &mut shapes,
+                                                    &mut used_ids,
+                                                    &mut shape_count,
+                                                    MAX_MASTERS,
+                                                    0,
+                                                    None,
+                                                )?;
+                                                root_shapes.push(sid);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    shapes.sort_by_key(|s| s.id);
+                    self.doc.masters.push(Master {
+                        id,
+                        name,
+                        prompt,
+                        unique_id,
+                        master_type,
+                        shapes,
+                        root_shapes,
+                        icon_png: None,
+                    });
+                }
+                "MasterShortcut" => {
+                    let name = child.attr("Name").or_else(|| child.attr("NameU")).unwrap_or("shortcut");
+                    self.loaded.report.note_at(
+                        Kind::Approximate,
+                        "MasterShortcut referencing external stencil",
+                        || name.to_string(),
+                    );
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_pages(&mut self, pages_path: &str) -> Result<(), VsdxError> {
+        let Some(root) = read_xml_part(self.z, pages_path)? else {
+            return Ok(());
+        };
+        check_visio_ns(&root, pages_path)?;
+        self.mark_consumed(pages_path);
+        self.mark_rels_consumed(pages_path);
+
+        let p_rels = read_rels_strict(self.z, pages_path)?;
+        let rel_map: HashMap<&str, &Rel> = p_rels.iter().map(|r| (r.id.as_str(), r)).collect();
+
+        for page_el in root.children("Page") {
+            if self.doc.pages.len() >= MAX_PAGES {
+                return Err(VsdxError::Limit("exceeds MAX_PAGES".into()));
+            }
+            let id = page_el.attr("ID").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+            let name = truncate_str(
+                page_el.attr("Name").or_else(|| page_el.attr("NameU")).unwrap_or("Page"),
+                MAX_NAME_BYTES,
+            );
+            let mut page = Page::new(id, name);
+            page.is_background = matches!(page_el.attr("Background"), Some("1") | Some("true") | Some("True"));
+            page.back_page = page_el.attr("BackPage").and_then(|s| s.parse::<u32>().ok());
+
+            if let Some(ps_el) = page_el.child("PageSheet") {
+                self.parse_page_sheet(ps_el, &mut page)?;
+            }
+
+            if let Some(rel_el) = page_el.child("Rel") {
+                if let Some(rid) = rel_el.rel_id() {
+                    if let Some(rel) = rel_map.get(rid) {
+                        if !rel.external {
+                            self.parse_page_contents(&rel.target, &mut page)?;
+                        }
+                    }
+                }
+            }
+
+            page.shapes.sort_by_key(|s| s.id);
+            self.loaded.shapes = self.loaded.shapes.saturating_add(page.shapes.len() as u64);
+            self.doc.pages.push(page);
+        }
+
+        self.guard_backpage_cycles();
+        Ok(())
+    }
+
+    fn guard_backpage_cycles(&mut self) {
+        let by_id: HashMap<PageId, Option<PageId>> =
+            self.doc.pages.iter().map(|p| (p.id, p.back_page)).collect();
+        let mut to_clear = Vec::new();
+
+        for p in &self.doc.pages {
+            let mut cur = p.back_page;
+            let mut seen = HashSet::new();
+            seen.insert(p.id);
+            let mut steps = 0usize;
+            while let Some(bp) = cur {
+                steps += 1;
+                if !seen.insert(bp) || steps > MAX_INHERIT_DEPTH {
+                    to_clear.push(p.id);
+                    break;
+                }
+                cur = by_id.get(&bp).copied().flatten();
+            }
+        }
+
+        for p in &mut self.doc.pages {
+            if to_clear.contains(&p.id) {
+                p.back_page = None;
+                self.loaded
+                    .report
+                    .note_at(Kind::Approximate, "cyclic or deep BackPage chain broken", || {
+                        format!("Page {} ({})", p.id, p.name)
+                    });
+            }
+        }
+    }
+
+    fn parse_page_sheet(&mut self, el: &NsEl, page: &mut Page) -> Result<(), VsdxError> {
+        for cell_el in el.children("Cell") {
+            if page.cells.len() >= MAX_OPAQUE_CELLS_PER_SHAPE {
+                self.loaded
+                    .report
+                    .note(Kind::Dropped, "PageSheet cells beyond limit");
+                break;
+            }
+            let Some((name, cell)) = parse_cell(cell_el, &mut self.loaded.report)? else {
+                continue;
+            };
+            match name.as_str() {
+                "PageWidth" => {
+                    if let Some(v) = cell.val.as_f64().filter(|v| *v > 0.0) {
+                        page.width_in = v;
+                        if cell.unit != Unit::Num {
+                            page.unit = cell.unit;
+                        }
+                    }
+                }
+                "PageHeight" => {
+                    if let Some(v) = cell.val.as_f64().filter(|v| *v > 0.0) {
+                        page.height_in = v;
+                    }
+                }
+                "PageScale" => {
+                    if let Some(v) = cell.val.as_f64().filter(|v| *v > 0.0) {
+                        page.page_scale = v;
+                    }
+                }
+                "DrawingScale" => {
+                    if let Some(v) = cell.val.as_f64().filter(|v| *v > 0.0) {
+                        page.drawing_scale = v;
+                    }
+                }
+                "XGridSpacing" => {
+                    if let Some(v) = cell.val.as_f64().filter(|v| *v > 0.0) {
+                        page.grid_spacing_in = v;
+                    }
+                }
+                "RouteStyle" | "PageRouteStyle" => {
+                    if let Some(v) = cell.val.as_f64() {
+                        page.routing.route_style = v.round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+                "ConLineRouteExt" => {
+                    if let Some(v) = cell.val.as_f64() {
+                        page.routing.route_ext = v.round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+                "LineJumpCode" => {
+                    if let Some(v) = cell.val.as_f64() {
+                        page.routing.line_jump_code = v.round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+                "LineJumpStyle" => {
+                    if let Some(v) = cell.val.as_f64() {
+                        page.routing.line_jump_style = v.round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+                "LineJumpFactorX" => {
+                    if let Some(v) = cell.val.as_f64() {
+                        page.routing.line_jump_factor_x = v;
+                    }
+                }
+                "LineJumpFactorY" => {
+                    if let Some(v) = cell.val.as_f64() {
+                        page.routing.line_jump_factor_y = v;
+                    }
+                }
+                "AvenueSizeX" => {
+                    if let Some(v) = cell.val.as_f64().filter(|v| *v >= 0.0) {
+                        page.routing.avenue_size_x = v;
+                    }
+                }
+                "AvenueSizeY" => {
+                    if let Some(v) = cell.val.as_f64().filter(|v| *v >= 0.0) {
+                        page.routing.avenue_size_y = v;
+                    }
+                }
+                "AutoSize" | "PageAutoSize" => {
+                    page.auto_expand = cell.val.as_bool();
+                }
+                _ => {}
+            }
+            page.cells.insert(name, cell);
+        }
+
+        let mut page_opaque_bytes = 0usize;
+        for sec_el in el.children("Section") {
+            let sec_name = sec_el.attr("N").unwrap_or("");
+            if sec_name == "Layer" {
+                for row_el in sec_el.children("Row") {
+                    if page.layers.len() >= MAX_LAYERS {
+                        return Err(VsdxError::Limit("exceeds MAX_LAYERS".into()));
+                    }
+                    let id = row_el
+                        .attr("IX")
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(page.layers.len() as u32);
+                    let mut layer = Layer { id, ..Default::default() };
+                    for c_el in row_el.children("Cell") {
+                        let Some((cn, c)) = parse_cell(c_el, &mut self.loaded.report)? else {
+                            continue;
+                        };
+                        match cn.as_str() {
+                            "Name" => {
+                                layer.name = truncate_str(&cell_as_string(&c), MAX_NAME_BYTES);
+                            }
+                            "Color" => {
+                                let raw = cell_as_string(&c);
+                                // 255 in Visio means "no layer color override".
+                                if raw.trim() == "255" {
+                                    layer.color = None;
+                                } else if let Some(rgb) = parse_hex_rgb(&raw) {
+                                    layer.color = Some(rgb);
+                                } else if let Some(idx) = raw.trim().parse::<usize>().ok() {
+                                    layer.color = self.doc.palette.get(idx).copied();
+                                }
+                            }
+                            "Visible" => layer.visible = c.val.as_bool(),
+                            "Print" => layer.print = c.val.as_bool(),
+                            "Active" => layer.active = c.val.as_bool(),
+                            "Lock" => layer.lock = c.val.as_bool(),
+                            "Snap" => layer.snap = c.val.as_bool(),
+                            "Glue" => layer.glue = c.val.as_bool(),
+                            _ => {}
+                        }
+                    }
+                    page.layers.push(layer);
+                }
+            } else if page.opaque_sections.len() < 128 {
+                if let Some(sec) = self.parse_opaque_section(sec_el, &mut page_opaque_bytes)? {
+                    page.opaque_sections.push(sec);
+                }
+            } else {
+                self.loaded
+                    .report
+                    .note(Kind::Dropped, "PageSheet opaque sections beyond limit");
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_page_contents(&mut self, page_path: &str, page: &mut Page) -> Result<(), VsdxError> {
+        let Some(root) = read_xml_part(self.z, page_path)? else {
+            return Ok(());
+        };
+        check_visio_ns(&root, page_path)?;
+        self.mark_consumed(page_path);
+        self.mark_rels_consumed(page_path);
+
+        let part_rels = read_rels_strict(self.z, page_path)?;
+
+        let mut used_ids = HashSet::new();
+        let mut shape_count = 0usize;
+        if let Some(shapes_el) = root.child("Shapes") {
+            for sh_el in shapes_el.children("Shape") {
+                let sid = self.parse_shape_tree(
+                    sh_el,
+                    &part_rels,
+                    &mut page.shapes,
+                    &mut used_ids,
+                    &mut shape_count,
+                    MAX_SHAPES_PER_PAGE,
+                    0,
+                    None,
+                )?;
+                page.top_level.push(sid);
+            }
+        }
+
+        if let Some(connects_el) = root.child("Connects") {
+            for c_el in connects_el.children("Connect") {
+                if page.connects.len() >= MAX_CONNECTS {
+                    return Err(VsdxError::Limit("exceeds MAX_CONNECTS".into()));
+                }
+                let Some(from_sheet) = c_el.attr("FromSheet").and_then(|s| s.parse::<u32>().ok()) else {
+                    continue;
+                };
+                let Some(to_sheet) = c_el.attr("ToSheet").and_then(|s| s.parse::<u32>().ok()) else {
+                    continue;
+                };
+                let from_cell = truncate_str(c_el.attr("FromCell").unwrap_or(""), MAX_NAME_BYTES);
+                let to_cell = truncate_str(c_el.attr("ToCell").unwrap_or(""), MAX_NAME_BYTES);
+                let from_part = c_el.attr("FromPart").and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+                let to_part = c_el.attr("ToPart").and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+                page.connects.push(Connect {
+                    from_sheet,
+                    from_cell,
+                    from_part,
+                    to_sheet,
+                    to_cell,
+                    to_part,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn parse_shape_tree(
+        &mut self,
+        el: &NsEl,
+        part_rels: &[Rel],
+        out_shapes: &mut Vec<Shape>,
+        used_ids: &mut HashSet<ShapeId>,
+        shape_count: &mut usize,
+        max_shapes: usize,
+        depth: usize,
+        inherited_master: Option<MasterId>,
+    ) -> Result<ShapeId, VsdxError> {
+        if depth > MAX_GROUP_DEPTH {
+            return Err(VsdxError::Limit("exceeds MAX_GROUP_DEPTH".into()));
+        }
+        *shape_count += 1;
+        if *shape_count > max_shapes {
+            return Err(VsdxError::Limit("exceeds shape count limit".into()));
+        }
+
+        let raw_id = el
+            .attr("ID")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(*shape_count as u32);
+        // Ensure unique ShapeId per page/master (native.rs requires sorted unique ShapeIds).
+        // Use wrapping_add(1) skipping 0 so duplicate u32::MAX IDs never infinite-loop.
+        let id = if used_ids.insert(raw_id) {
+            raw_id
+        } else {
+            let mut next = raw_id.wrapping_add(1);
+            if next == 0 {
+                next = 1;
+            }
+            while !used_ids.insert(next) {
+                next = next.wrapping_add(1);
+                if next == 0 {
+                    next = 1;
+                }
+            }
+            next
+        };
+
+        let name = truncate_str(
+            el.attr("Name")
+                .or_else(|| el.attr("NameU"))
+                .unwrap_or(&format!("Shape.{id}")),
+            MAX_NAME_BYTES,
+        );
+        let master_id = el.attr("Master").and_then(|s| s.parse::<u32>().ok());
+        let master_shape_id = el.attr("MasterShape").and_then(|s| s.parse::<u32>().ok());
+        let enclosing_master = master_id.or(inherited_master);
+
+        let kind = match el.attr("Type").unwrap_or("Shape") {
+            "Group" => ShapeKind::Group,
+            "Guide" => ShapeKind::Guide,
+            "Foreign" => ShapeKind::Foreign { media: None },
+            _ => ShapeKind::Shape,
+        };
+
+        let mut shape = Shape {
+            id,
+            name,
+            master_id,
+            master_shape_id,
+            kind,
+            is_1d: false,
+            xform: Xform2D::default(),
+            line_1d: None,
+            geoms: Vec::new(),
+            style: ShapeStyle {
+                line_style: el.attr("LineStyle").and_then(|s| s.parse::<u32>().ok()),
+                fill_style: el.attr("FillStyle").and_then(|s| s.parse::<u32>().ok()),
+                text_style: el.attr("TextStyle").and_then(|s| s.parse::<u32>().ok()),
+                ..Default::default()
+            },
+            text: ShapeText::default(),
+            connection_points: Vec::new(),
+            controls: Vec::new(),
+            layer_members: Vec::new(),
+            properties: Vec::new(),
+            hyperlinks: Vec::new(),
+            structure: Structure::default(),
+            data_graphic: None,
+            children: Vec::new(),
+            cells: BTreeMap::new(),
+            opaque_cells: BTreeMap::new(),
+            opaque_sections: Vec::new(),
+        };
+
+        // Inherit base xform & 1D defaults from the referenced master shape when available.
+        if let Some(m_id) = enclosing_master {
+            if let Some(m) = self.doc.master(m_id) {
+                let target = match master_shape_id {
+                    Some(msid) => m.find_shape(msid),
+                    None => m.root_shape(),
+                };
+                if let Some(ms) = target {
+                    shape.xform = ms.xform;
+                    shape.is_1d = ms.is_1d;
+                    shape.line_1d = ms.line_1d;
+                }
+            }
+        }
+
+        // Direct `<Cell>` children (single-row ShapeSheet sections).
+        let mut shape_opaque_bytes = 0usize;
+        let mut has_1d_cell = false;
+        let mut line1d = shape.line_1d.unwrap_or_default();
+        let mut txt_xf: Option<TextTransform> = None;
+
+        for cell_el in el.children("Cell") {
+            let Some((cname, cell)) = parse_cell(cell_el, &mut self.loaded.report)? else {
+                continue;
+            };
+            if is_modeled_direct_cell(&cname) {
+                apply_direct_cell(
+                    &cname,
+                    &cell,
+                    &mut shape,
+                    &mut line1d,
+                    &mut has_1d_cell,
+                    &mut txt_xf,
+                );
+                if shape.cells.len() < MAX_OPAQUE_CELLS_PER_SHAPE {
+                    shape.cells.insert(cname, cell);
+                } else {
+                    self.loaded
+                        .report
+                        .note(Kind::Dropped, "ShapeSheet cells beyond per-shape limit");
+                }
+            } else {
+                // Unmodeled direct cell -> bounded per-shape opaque bag.
+                let cost = estimate_cell_wire_bytes(&cname, &cell);
+                if shape.opaque_cells.len() >= MAX_OPAQUE_CELLS_PER_SHAPE
+                    || shape_opaque_bytes.saturating_add(cost) > MAX_OPAQUE_BYTES_PER_SHAPE
+                    || self.opaque_xml_total_bytes.saturating_add(cost) > MAX_OPAQUE_XML_TOTAL
+                {
+                    self.loaded
+                        .report
+                        .note(Kind::Dropped, "unmodeled ShapeSheet cells exceeding opaque XML budget");
+                } else {
+                    shape_opaque_bytes += cost;
+                    self.opaque_xml_total_bytes += cost;
+                    shape.opaque_cells.insert(cname, cell);
+                }
+            }
+        }
+
+        if has_1d_cell {
+            shape.is_1d = true;
+            shape.line_1d = Some(line1d);
+        } else if shape.line_1d.is_some() {
+            // Preserve local routing/jump overrides applied to a master-inherited 1D shape.
+            shape.line_1d = Some(line1d);
+        }
+        if let Some(tx) = txt_xf {
+            if tx.is_finite() {
+                shape.text.xform = Some(tx);
+            }
+        }
+        apply_style_cells(&shape.cells, &mut shape.style);
+
+        // Multi-row `<Section>` children.
+        for sec_el in el.children("Section") {
+            let sec_name = sec_el.attr("N").unwrap_or("");
+            match sec_name {
+                "Geometry" => {
+                    if shape.geoms.len() >= MAX_GEOM_SECTIONS {
+                        return Err(VsdxError::Limit("exceeds MAX_GEOM_SECTIONS".into()));
+                    }
+                    let gs = self.parse_geom_section(sec_el, shape.geoms.len() as u32)?;
+                    shape.geoms.push(gs);
+                }
+                "FillGradient" => {
+                    apply_fill_gradient_section(sec_el, &shape.cells, &mut shape.style, &mut self.loaded.report)?;
+                }
+                "Character" => {
+                    self.parse_character_section(sec_el, &mut shape.text.char_styles)?;
+                }
+                "Paragraph" => {
+                    parse_paragraph_section(sec_el, &mut shape.text.para_styles, &mut self.loaded.report)?;
+                }
+                "Tabs" => {
+                    parse_tabs_section(sec_el, &mut shape.text.tabs, &mut self.loaded.report)?;
+                }
+                "Field" => {
+                    parse_field_section(sec_el, &mut shape.text.fields, &mut self.loaded.report)?;
+                }
+                "Connection" => {
+                    parse_connection_section(sec_el, &mut shape.connection_points, &mut self.loaded.report)?;
+                }
+                "Control" => {
+                    parse_control_section(sec_el, &mut shape.controls, &mut self.loaded.report)?;
+                }
+                "Property" => {
+                    parse_property_section(sec_el, &mut shape.properties, &mut self.loaded.report)?;
+                }
+                "Hyperlink" => {
+                    parse_hyperlink_section(sec_el, &mut shape.hyperlinks, &mut self.loaded.report)?;
+                }
+                "User" => {
+                    parse_user_section(sec_el, &mut shape, &mut self.loaded.report)?;
+                }
+                _ => {
+                    if shape.opaque_sections.len() >= 128 {
+                        self.loaded
+                            .report
+                            .note(Kind::Dropped, "unmodeled ShapeSheet sections beyond 128 limit");
+                    } else if let Some(sec) = self.parse_opaque_section(sec_el, &mut shape_opaque_bytes)? {
+                        shape.opaque_sections.push(sec);
+                    }
+                }
+            }
+        }
+
+        // `<ForeignData>` media attachment.
+        if let Some(fd_el) = el.child("ForeignData") {
+            if let Some(rel_el) = fd_el.child("Rel") {
+                if let Some(rid) = rel_el.rel_id() {
+                    if let Some(rel) = part_rels.iter().find(|r| r.id == rid && !r.external) {
+                        if let Some(mid) = self.load_media(&rel.target)? {
+                            shape.kind = ShapeKind::Foreign { media: Some(mid) };
+                        }
+                    }
+                }
+            }
+        }
+
+        // `<Text>` mixed content (`<cp>`, `<pp>`, `<tp>`, `<fld>`).
+        if let Some(text_el) = el.child("Text") {
+            parse_text_element(text_el, &mut shape.text)?;
+        }
+
+        // Nested child `<Shapes>` (Group).
+        if let Some(children_el) = el.child("Shapes") {
+            for child_el in children_el.children("Shape") {
+                let cid = self.parse_shape_tree(
+                    child_el,
+                    part_rels,
+                    out_shapes,
+                    used_ids,
+                    shape_count,
+                    max_shapes,
+                    depth + 1,
+                    enclosing_master,
+                )?;
+                shape.children.push(cid);
+            }
+        }
+
+        out_shapes.push(shape);
+        Ok(id)
+    }
+
+    fn parse_geom_section(&mut self, el: &NsEl, default_ix: u32) -> Result<GeomSection, VsdxError> {
+        let ix = el
+            .attr("IX")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(default_ix);
+        let del = matches!(el.attr("Del"), Some("1") | Some("true"));
+        let mut gs = GeomSection { ix, del, ..Default::default() };
+
+        for c_el in el.children("Cell") {
+            let Some((name, c)) = parse_cell(c_el, &mut self.loaded.report)? else {
+                continue;
+            };
+            match name.as_str() {
+                "NoFill" => gs.no_fill = c.val.as_bool(),
+                "NoLine" => gs.no_line = c.val.as_bool(),
+                "NoShow" => gs.no_show = c.val.as_bool(),
+                "NoSnap" => gs.no_snap = c.val.as_bool(),
+                "NoQuickDrag" => gs.no_quick_drag = c.val.as_bool(),
+                _ => {}
+            }
+        }
+
+        let mut in_spline = false;
+        for row_el in el.children("Row") {
+            if gs.rows.len() >= MAX_GEOM_ROWS {
+                return Err(VsdxError::Limit("exceeds MAX_GEOM_ROWS".into()));
+            }
+            if matches!(row_el.attr("Del"), Some("1") | Some("true")) {
+                continue;
+            }
+            let row_type = row_el.attr("T").unwrap_or("");
+            let mut cells: HashMap<String, Cell> = HashMap::new();
+            for c_el in row_el.children("Cell") {
+                if let Some((n, c)) = parse_cell(c_el, &mut self.loaded.report)? {
+                    cells.insert(n, c);
+                }
+            }
+            let get_f = |k: &str| -> Result<f64, VsdxError> {
+                match cells.get(k) {
+                    Some(c) => c
+                        .val
+                        .as_f64()
+                        .ok_or_else(|| VsdxError::Bad(format!("non-numeric/non-finite geometry cell {k}"))),
+                    None => Ok(0.0),
+                }
+            };
+
+            let row = match row_type {
+                "MoveTo" => {
+                    in_spline = false;
+                    GeomRow::MoveTo { x: get_f("X")?, y: get_f("Y")? }
+                }
+                "LineTo" => {
+                    in_spline = false;
+                    GeomRow::LineTo { x: get_f("X")?, y: get_f("Y")? }
+                }
+                "RelMoveTo" => {
+                    in_spline = false;
+                    GeomRow::RelMoveTo { x: get_f("X")?, y: get_f("Y")? }
+                }
+                "RelLineTo" => {
+                    in_spline = false;
+                    GeomRow::RelLineTo { x: get_f("X")?, y: get_f("Y")? }
+                }
+                "ArcTo" => {
+                    in_spline = false;
+                    GeomRow::ArcTo { x: get_f("X")?, y: get_f("Y")?, a: get_f("A")? }
+                }
+                "EllipticalArcTo" => {
+                    in_spline = false;
+                    GeomRow::EllipticalArcTo {
+                        x: get_f("X")?,
+                        y: get_f("Y")?,
+                        a: get_f("A")?,
+                        b: get_f("B")?,
+                        c: get_f("C")?,
+                        d: get_f("D")?,
+                    }
+                }
+                "RelEllipticalArcTo" => {
+                    in_spline = false;
+                    GeomRow::RelEllipticalArcTo {
+                        x: get_f("X")?,
+                        y: get_f("Y")?,
+                        a: get_f("A")?,
+                        b: get_f("B")?,
+                        c: get_f("C")?,
+                        d: get_f("D")?,
+                    }
+                }
+                "Ellipse" => {
+                    in_spline = false;
+                    GeomRow::Ellipse {
+                        x: get_f("X")?,
+                        y: get_f("Y")?,
+                        a: get_f("A")?,
+                        b: get_f("B")?,
+                        c: get_f("C")?,
+                        d: get_f("D")?,
+                    }
+                }
+                "RelCubBezTo" => {
+                    in_spline = false;
+                    GeomRow::RelCubBezTo {
+                        x: get_f("X")?,
+                        y: get_f("Y")?,
+                        a: get_f("A")?,
+                        b: get_f("B")?,
+                        c: get_f("C")?,
+                        d: get_f("D")?,
+                    }
+                }
+                "RelQuadBezTo" => {
+                    in_spline = false;
+                    GeomRow::RelQuadBezTo {
+                        x: get_f("X")?,
+                        y: get_f("Y")?,
+                        a: get_f("A")?,
+                        b: get_f("B")?,
+                    }
+                }
+                "PolylineTo" => {
+                    in_spline = false;
+                    let x = get_f("X")?;
+                    let y = get_f("Y")?;
+                    // Mandatory F-attribute parsing on cell A (§5.2, §5.3).
+                    let f = cells
+                        .get("A")
+                        .and_then(|c| c.formula.as_deref())
+                        .ok_or_else(|| VsdxError::Bad("PolylineTo missing POLYLINE(...) formula on cell A".into()))?;
+                    let (x_rel, y_rel, pts) = parse_polyline_formula(f)
+                        .ok_or_else(|| VsdxError::Bad("malformed POLYLINE(...) formula".into()))?;
+                    GeomRow::PolylineTo { x, y, x_rel, y_rel, pts }
+                }
+                "NURBSTo" => {
+                    in_spline = false;
+                    let x = get_f("X")?;
+                    let y = get_f("Y")?;
+                    let a_cell = get_f("A")?;
+                    let b = get_f("B")?;
+                    let c = get_f("C")?;
+                    let d = get_f("D")?;
+                    if b <= 0.0 || d <= 0.0 {
+                        return Err(VsdxError::Bad("NURBSTo weight must be positive".into()));
+                    }
+                    // Mandatory F-attribute parsing on cell E (§5.2, §5.3).
+                    let f = cells
+                        .get("E")
+                        .and_then(|c| c.formula.as_deref())
+                        .ok_or_else(|| VsdxError::Bad("NURBSTo missing NURBS(...) formula on cell E".into()))?;
+                    let (knot_last, degree, x_rel, y_rel, pts) = parse_nurbs_formula(f)
+                        .ok_or_else(|| VsdxError::Bad("malformed NURBS(...) formula or degree out of 1..=25".into()))?;
+                    let a = if a_cell == 0.0 && knot_last != 0.0 { knot_last } else { a_cell };
+                    // Verify non-decreasing knot vector across implicit start, interior, implicit end.
+                    let mut prev_k = c;
+                    for p in &pts {
+                        if p.knot < prev_k {
+                            return Err(VsdxError::Bad("NURBSTo knot vector is not non-decreasing".into()));
+                        }
+                        prev_k = p.knot;
+                    }
+                    if a < prev_k {
+                        return Err(VsdxError::Bad("NURBSTo final knot precedes interior knot".into()));
+                    }
+                    GeomRow::NurbsTo { x, y, a, b, c, d, degree, x_rel, y_rel, pts }
+                }
+                "SplineStart" => {
+                    let deg_f = get_f("D")?;
+                    if !(1.0..=25.0).contains(&deg_f) {
+                        return Err(VsdxError::Bad("SplineStart degree out of 1..=25".into()));
+                    }
+                    in_spline = true;
+                    GeomRow::SplineStart {
+                        x: get_f("X")?,
+                        y: get_f("Y")?,
+                        a: get_f("A")?,
+                        b: get_f("B")?,
+                        c: get_f("C")?,
+                        d: deg_f.round() as u8,
+                    }
+                }
+                "SplineKnot" => {
+                    if !in_spline {
+                        self.loaded
+                            .report
+                            .note(Kind::Approximate, "orphan SplineKnot row without SplineStart ignored");
+                        continue;
+                    }
+                    GeomRow::SplineKnot { x: get_f("X")?, y: get_f("Y")?, a: get_f("A")? }
+                }
+                "InfiniteLine" => {
+                    in_spline = false;
+                    GeomRow::InfiniteLine {
+                        x: get_f("X")?,
+                        y: get_f("Y")?,
+                        a: get_f("A")?,
+                        b: get_f("B")?,
+                    }
+                }
+                other => {
+                    self.loaded
+                        .report
+                        .note_at(Kind::Approximate, "unrecognized Geometry row type", || other.to_string());
+                    continue;
+                }
+            };
+            gs.rows.push(row);
+        }
+        Ok(gs)
+    }
+
+    fn parse_character_section(&mut self, el: &NsEl, out: &mut Vec<CharStyle>) -> Result<(), VsdxError> {
+        for row_el in el.children("Row") {
+            if out.len() >= MAX_PROPS_PER_SHAPE {
+                self.loaded
+                    .report
+                    .note(Kind::Dropped, "Character style rows beyond limit");
+                break;
+            }
+            let ix = row_el
+                .attr("IX")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(out.len() as u32);
+            let mut cs = CharStyle { ix, ..Default::default() };
+            for c_el in row_el.children("Cell") {
+                let Some((n, c)) = parse_cell(c_el, &mut self.loaded.report)? else {
+                    continue;
+                };
+                match n.as_str() {
+                    "Font" => {
+                        if let Some(fid) = c.val.as_f64() {
+                            let id = fid.round().max(0.0) as u32;
+                            if let Some(fname) = self.face_by_id.get(&id) {
+                                cs.font = fname.clone();
+                            }
+                        } else if let Some(s) = c.val.as_str() {
+                            if !s.is_empty() {
+                                cs.font = truncate_str(s, MAX_NAME_BYTES);
+                            }
+                        }
+                    }
+                    "Size" => {
+                        if let Some(v) = c.val.as_f64().filter(|v| *v > 0.0) {
+                            cs.size_pt = (v.clamp(0.0, 1_000.0) * PT_PER_IN).clamp(1.0, 1_000.0);
+                        }
+                    }
+                    "Color" => {
+                        if let Some(col) = parse_color_cell(&c) {
+                            cs.color = col;
+                        }
+                    }
+                    "Style" => {
+                        if let Some(v) = c.val.as_f64() {
+                            let bits = v.round().max(0.0) as u32;
+                            cs.bold = (bits & 1) != 0;
+                            cs.italic = (bits & 2) != 0;
+                            cs.underline = (bits & 4) != 0;
+                        }
+                    }
+                    "Strikethru" => cs.strike = c.val.as_bool(),
+                    _ => {}
+                }
+            }
+            out.push(cs);
+        }
+        Ok(())
+    }
+
+    fn parse_opaque_section(
+        &mut self,
+        el: &NsEl,
+        shape_bytes: &mut usize,
+    ) -> Result<Option<OpaqueSection>, VsdxError> {
+        let name = truncate_str(el.attr("N").unwrap_or(""), MAX_NAME_BYTES);
+        let ix = el.attr("IX").and_then(|s| s.parse::<u32>().ok());
+        let mut sec_cost = 32usize.saturating_add(name.len());
+        if shape_bytes.saturating_add(sec_cost) > MAX_OPAQUE_BYTES_PER_SHAPE
+            || self.opaque_xml_total_bytes.saturating_add(sec_cost) > MAX_OPAQUE_XML_TOTAL
+        {
+            self.loaded
+                .report
+                .note(Kind::Dropped, "unmodeled ShapeSheet section exceeding opaque XML budget");
+            return Ok(None);
+        }
+        let mut rows = Vec::new();
+        for row_el in el.children("Row") {
+            if rows.len() >= MAX_OPAQUE_CELLS_PER_SHAPE {
+                self.loaded
+                    .report
+                    .note(Kind::Dropped, "unmodeled section rows beyond opaque limit");
+                break;
+            }
+            let r_ix = row_el.attr("IX").and_then(|s| s.parse::<u32>().ok());
+            let r_name = row_el.attr("N").map(|s| truncate_str(s, MAX_NAME_BYTES));
+            let r_type = row_el.attr("T").map(|s| truncate_str(s, MAX_NAME_BYTES));
+            let del = matches!(row_el.attr("Del"), Some("1") | Some("true"));
+            let mut row_cost = 24usize
+                .saturating_add(r_name.as_ref().map_or(0, String::len))
+                .saturating_add(r_type.as_ref().map_or(0, String::len));
+            // Enforce per-shape and document opaque budgets on every row (even cell-less rows).
+            if shape_bytes.saturating_add(sec_cost).saturating_add(row_cost) > MAX_OPAQUE_BYTES_PER_SHAPE
+                || self.opaque_xml_total_bytes.saturating_add(sec_cost).saturating_add(row_cost)
+                    > MAX_OPAQUE_XML_TOTAL
+            {
+                self.loaded
+                    .report
+                    .note(Kind::Dropped, "unmodeled ShapeSheet XML exceeding opaque budget");
+                return Ok(None);
+            }
+            let mut cells = BTreeMap::new();
+            for c_el in row_el.children("Cell") {
+                if cells.len() >= MAX_OPAQUE_CELLS_PER_SHAPE {
+                    self.loaded
+                        .report
+                        .note(Kind::Dropped, "unmodeled row cells beyond opaque limit");
+                    break;
+                }
+                let Some((cn, c)) = parse_cell(c_el, &mut self.loaded.report)? else {
+                    continue;
+                };
+                let c_cost = estimate_cell_wire_bytes(&cn, &c);
+                if shape_bytes
+                    .saturating_add(sec_cost)
+                    .saturating_add(row_cost)
+                    .saturating_add(c_cost)
+                    > MAX_OPAQUE_BYTES_PER_SHAPE
+                    || self
+                        .opaque_xml_total_bytes
+                        .saturating_add(sec_cost)
+                        .saturating_add(row_cost)
+                        .saturating_add(c_cost)
+                        > MAX_OPAQUE_XML_TOTAL
+                {
+                    self.loaded
+                        .report
+                        .note(Kind::Dropped, "unmodeled ShapeSheet XML exceeding opaque budget");
+                    return Ok(None);
+                }
+                row_cost = row_cost.saturating_add(c_cost);
+                cells.insert(cn, c);
+            }
+            sec_cost = sec_cost.saturating_add(row_cost);
+            rows.push(OpaqueRow { ix: r_ix, name: r_name, row_type: r_type, del, cells });
+        }
+        *shape_bytes = shape_bytes.saturating_add(sec_cost);
+        self.opaque_xml_total_bytes = self.opaque_xml_total_bytes.saturating_add(sec_cost);
+        Ok(Some(OpaqueSection { name, ix, rows }))
+    }
+
+    fn load_media(&mut self, path: &str) -> Result<Option<MediaId>, VsdxError> {
+        let lower = path.to_ascii_lowercase();
+        if let Some(&id) = self.media_by_path.get(&lower) {
+            return Ok(Some(id));
+        }
+        let Some(entry) = self.z.find(path) else {
+            self.loaded
+                .report
+                .note_at(Kind::Dropped, "missing referenced media part", || path.to_string());
+            return Ok(None);
+        };
+        if entry.size > MAX_MEDIA_BYTES as u64 {
+            self.loaded.report.note_at(
+                Kind::Dropped,
+                "embedded media exceeds 16 MiB limit",
+                || path.to_string(),
+            );
+            return Ok(None);
+        }
+        if self.doc.media.len() >= MAX_MEDIA_ITEMS {
+            self.loaded
+                .report
+                .note(Kind::Dropped, "embedded media exceeds MAX_MEDIA_ITEMS");
+            return Ok(None);
+        }
+        let raw = self.z.read(entry)?;
+        self.mark_consumed(path);
+
+        let Some((bytes, w, h)) = raster::normalize(raw) else {
+            self.loaded.report.note_at(
+                Kind::Dropped,
+                "unsupported or oversized embedded image",
+                || path.to_string(),
+            );
+            return Ok(None);
+        };
+        if bytes.len() > MAX_MEDIA_BYTES
+            || self.media_total_bytes.saturating_add(bytes.len()) > MAX_MEDIA_TOTAL
+        {
+            self.loaded.report.note_at(
+                Kind::Dropped,
+                "embedded media exceeds total media budget",
+                || path.to_string(),
+            );
+            return Ok(None);
+        }
+        let mime = truncate_str(sniff_mime(&bytes, self.ct.media_type(path)), MAX_NAME_BYTES);
+        self.media_total_bytes += bytes.len();
+        let id = (self.doc.media.len() as u32) + 1;
+        self.doc.media.push(MediaItem {
+            id,
+            mime,
+            bytes,
+            natural_w: w,
+            natural_h: h,
+        });
+        self.media_by_path.insert(lower, id);
+        Ok(Some(id))
+    }
+
+    fn collect_inert_parts(&mut self) -> Result<(), VsdxError> {
+        let mut opaque_total = 0usize;
+        for entry in &self.z.entries {
+            if entry.name.ends_with('/') {
+                continue;
+            }
+            let lower = entry.name.to_ascii_lowercase();
+            if self.consumed_parts.contains(&lower) || self.consumed_rels.contains(&lower) {
+                continue;
+            }
+            if !opc::path_ok(&entry.name) {
+                self.loaded.report.note_at(
+                    Kind::Dropped,
+                    "OPC part with invalid/traversal path dropped",
+                    || entry.name.clone(),
+                );
+                continue;
+            }
+
+            let ct = truncate_str(
+                self.ct
+                    .media_type(&entry.name)
+                    .unwrap_or("application/octet-stream"),
+                MAX_NAME_BYTES,
+            );
+
+            // Classify inert active content for structured reporting (§3, §4.3).
+            if is_vba_part(&entry.name, &ct) {
+                self.loaded.report.note_at(
+                    Kind::Inert,
+                    "VBA macros (kept inert for .vsdm round-trip; never executed)",
+                    || entry.name.clone(),
+                );
+            } else if lower.starts_with("visio/embeddings/") {
+                self.loaded.report.note_at(
+                    Kind::Inert,
+                    "embedded OLE objects (kept inert; never activated)",
+                    || entry.name.clone(),
+                );
+            } else if lower.starts_with("visio/data/") {
+                self.loaded.report.note_at(
+                    Kind::Inert,
+                    "external data connections (kept inert; cached values remain editable)",
+                    || entry.name.clone(),
+                );
+            }
+
+            if entry.size > MAX_OPAQUE_PART_BYTES as u64 {
+                self.loaded.report.note_at(
+                    Kind::Dropped,
+                    "inert OPC part exceeds 64 MiB per-part limit",
+                    || entry.name.clone(),
+                );
+                continue;
+            }
+            let size_usize = entry.size as usize;
+            if opaque_total.saturating_add(size_usize) > MAX_OPAQUE_TOTAL_BYTES {
+                self.loaded.report.note_at(
+                    Kind::Dropped,
+                    "inert OPC parts exceed 256 MiB total budget",
+                    || entry.name.clone(),
+                );
+                continue;
+            }
+            let data = self.z.read(entry)?;
+            opaque_total = opaque_total.saturating_add(data.len());
+            self.doc.opaque_parts.push(OpaquePart {
+                path: entry.name.clone(),
+                content_type: ct,
+                data,
+            });
+        }
+        Ok(())
+    }
+}
+
+// ── Cell, Style, Section & Text helpers ──────────────────────────────────────
+
+fn parse_cell(el: &NsEl, rep: &mut Report) -> Result<Option<(String, Cell)>, VsdxError> {
+    let Some(raw_name) = el.attr("N") else {
+        return Ok(None);
+    };
+    let name = truncate_str(raw_name, MAX_NAME_BYTES);
+    let unit = el
+        .attr("U")
+        .and_then(Unit::parse)
+        .unwrap_or(Unit::Num);
+    let formula = match el.attr("F") {
+        Some(f) => {
+            if f.len() > MAX_FORMULA_BYTES {
+                return Err(VsdxError::Limit(format!(
+                    "formula on cell {name} exceeds {MAX_FORMULA_BYTES} bytes"
+                )));
+            }
+            Some(f.to_string())
+        }
+        None => None,
+    };
+    let err = el.attr("E").map(|s| truncate_str(s, MAX_NAME_BYTES));
+    let del = matches!(el.attr("Del"), Some("1") | Some("true"));
+
+    let val = match el.attr("V") {
+        None | Some("") => CellVal::Empty,
+        Some(v) => parse_cell_val(v, unit, &name, rep)?,
+    };
+
+    Ok(Some((name, Cell { val, unit, formula, del, err })))
+}
+
+fn parse_cell_val(raw: &str, unit: Unit, name: &str, rep: &mut Report) -> Result<CellVal, VsdxError> {
+    let trimmed = raw.trim();
+    // Always reject explicit non-finite IEEE tokens in numeric contexts.
+    if unit != Unit::Str && is_non_finite_token(trimmed) {
+        return Err(VsdxError::Bad(format!("non-finite value '{trimmed}' on cell {name}")));
+    }
+    if unit == Unit::Str {
+        if raw.len() > MAX_FORMULA_BYTES {
+            rep.note_at(Kind::Dropped, "cell string value truncated to 4096-byte wire limit", || {
+                name.to_string()
+            });
+        }
+        return Ok(CellVal::Str(truncate_str(raw, MAX_FORMULA_BYTES)));
+    }
+    if unit == Unit::Bool {
+        if matches!(trimmed, "0" | "false" | "FALSE" | "False") {
+            return Ok(CellVal::Bool(false));
+        }
+        if matches!(trimmed, "1" | "true" | "TRUE" | "True") {
+            return Ok(CellVal::Bool(true));
+        }
+    }
+    if let Ok(n) = trimmed.parse::<f64>() {
+        if !n.is_finite() {
+            return Err(VsdxError::Bad(format!("non-finite numeric value on cell {name}")));
+        }
+        return Ok(CellVal::Num(n));
+    }
+    if raw.len() > MAX_FORMULA_BYTES {
+        rep.note_at(Kind::Dropped, "cell string value truncated to 4096-byte wire limit", || {
+            name.to_string()
+        });
+    }
+    Ok(CellVal::Str(truncate_str(raw, MAX_FORMULA_BYTES)))
+}
+
+fn is_non_finite_token(s: &str) -> bool {
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "nan" | "+nan" | "-nan" | "inf" | "+inf" | "-inf" | "infinity" | "+infinity" | "-infinity"
+    )
+}
+
+fn cell_as_string(c: &Cell) -> String {
+    match &c.val {
+        CellVal::Empty => String::new(),
+        CellVal::Str(s) => s.clone(),
+        CellVal::Num(v) => format!("{v}"),
+        CellVal::Bool(b) => if *b { "1" } else { "0" }.into(),
+    }
+}
+
+fn estimate_cell_wire_bytes(name: &str, c: &Cell) -> usize {
+    let vlen = match &c.val {
+        CellVal::Empty => 1,
+        CellVal::Num(_) => 9,
+        CellVal::Bool(_) => 2,
+        CellVal::Str(s) => 4 + s.len(),
+    };
+    let flen = c.formula.as_ref().map_or(1, |f| 4 + f.len());
+    let elen = c.err.as_ref().map_or(1, |e| 4 + e.len());
+    16usize
+        .saturating_add(name.len())
+        .saturating_add(vlen)
+        .saturating_add(flen)
+        .saturating_add(elen)
+}
+
+fn is_modeled_direct_cell(name: &str) -> bool {
+    matches!(
+        name,
+        "PinX"
+            | "PinY"
+            | "LocPinX"
+            | "LocPinY"
+            | "Width"
+            | "Height"
+            | "Angle"
+            | "FlipX"
+            | "FlipY"
+            | "BeginX"
+            | "BeginY"
+            | "EndX"
+            | "EndY"
+            | "ObjType"
+            | "ShapeRouteStyle"
+            | "ConLineRouteExt"
+            | "LineJumpCode"
+            | "ShapeSplit"
+            | "ShapeSplittable"
+            | "TxtPinX"
+            | "TxtPinY"
+            | "TxtLocPinX"
+            | "TxtLocPinY"
+            | "TxtWidth"
+            | "TxtHeight"
+            | "TxtAngle"
+            | "FillForegnd"
+            | "FillBkgnd"
+            | "FillPattern"
+            | "FillForegndTrans"
+            | "FillBkgndTrans"
+            | "FillGradientEnabled"
+            | "FillGradientDir"
+            | "FillGradientAngle"
+            | "ShdwForegnd"
+            | "ShdwBkgnd"
+            | "ShdwPattern"
+            | "ShdwOffsetX"
+            | "ShdwOffsetY"
+            | "LineColor"
+            | "LineWeight"
+            | "LinePattern"
+            | "LineCap"
+            | "LineColorTrans"
+            | "Rounding"
+            | "BeginArrow"
+            | "EndArrow"
+            | "BeginArrowSize"
+            | "EndArrowSize"
+            | "TextBkgnd"
+            | "TextBkgndTrans"
+            | "VerticalAlign"
+            | "LeftMargin"
+            | "TopMargin"
+            | "RightMargin"
+            | "BottomMargin"
+            | "LayerMember"
+            | "Relationships"
+            | "DataGraphic"
+            | "ImgOffsetX"
+            | "ImgOffsetY"
+            | "ImgWidth"
+            | "ImgHeight"
+            | "LockMoveX"
+            | "LockMoveY"
+            | "LockWidth"
+            | "LockHeight"
+            | "LockRotate"
+            | "LockDelete"
+            | "LockTextEdit"
+            | "GlueType"
+            | "WalkPreference"
+            | "BegTrigger"
+            | "EndTrigger"
+            | "QuickStyleLineColor"
+            | "QuickStyleFillColor"
+            | "QuickStyleFontColor"
+    )
+}
+
+fn apply_direct_cell(
+    name: &str,
+    cell: &Cell,
+    shape: &mut Shape,
+    line1d: &mut Line1D,
+    has_1d: &mut bool,
+    txt_xf: &mut Option<TextTransform>,
+) {
+    let default_txt = TextTransform {
+        pin_x: shape.xform.width * 0.5,
+        pin_y: shape.xform.height * 0.5,
+        loc_pin_x: shape.xform.width * 0.5,
+        loc_pin_y: shape.xform.height * 0.5,
+        width: shape.xform.width,
+        height: shape.xform.height,
+        angle: 0.0,
+    };
+
+    match name {
+        "PinX" => if let Some(v) = cell.val.as_f64() { shape.xform.pin_x = v; },
+        "PinY" => if let Some(v) = cell.val.as_f64() { shape.xform.pin_y = v; },
+        "LocPinX" => if let Some(v) = cell.val.as_f64() { shape.xform.loc_pin_x = v; },
+        "LocPinY" => if let Some(v) = cell.val.as_f64() { shape.xform.loc_pin_y = v; },
+        "Width" => if let Some(v) = cell.val.as_f64() { shape.xform.width = v; },
+        "Height" => if let Some(v) = cell.val.as_f64() { shape.xform.height = v; },
+        "Angle" => if let Some(v) = cell.val.as_f64() { shape.xform.angle = v; },
+        "FlipX" => if !matches!(cell.val, CellVal::Empty) { shape.xform.flip_x = cell.val.as_bool(); },
+        "FlipY" => if !matches!(cell.val, CellVal::Empty) { shape.xform.flip_y = cell.val.as_bool(); },
+        "BeginX" => if let Some(v) = cell.val.as_f64() { line1d.begin_x = v; *has_1d = true; },
+        "BeginY" => if let Some(v) = cell.val.as_f64() { line1d.begin_y = v; *has_1d = true; },
+        "EndX" => if let Some(v) = cell.val.as_f64() { line1d.end_x = v; *has_1d = true; },
+        "EndY" => if let Some(v) = cell.val.as_f64() { line1d.end_y = v; *has_1d = true; },
+        "ObjType" => if let Some(v) = cell.val.as_f64() { line1d.obj_type = v.round().clamp(0.0, 255.0) as u8; },
+        "ShapeRouteStyle" => if let Some(v) = cell.val.as_f64() { line1d.route_style = v.round().clamp(0.0, 255.0) as u8; },
+        "ConLineRouteExt" => if let Some(v) = cell.val.as_f64() { line1d.route_ext = v.round().clamp(0.0, 255.0) as u8; },
+        "LineJumpCode" => if let Some(v) = cell.val.as_f64() { line1d.line_jump_code = Some(v.round().clamp(0.0, 255.0) as u8); },
+        "ShapeSplit" => if !matches!(cell.val, CellVal::Empty) { line1d.shape_split = cell.val.as_bool(); },
+        "ShapeSplittable" => if !matches!(cell.val, CellVal::Empty) { line1d.shape_splittable = cell.val.as_bool(); },
+        "TxtPinX" => if let Some(v) = cell.val.as_f64() { txt_xf.get_or_insert(default_txt).pin_x = v; },
+        "TxtPinY" => if let Some(v) = cell.val.as_f64() { txt_xf.get_or_insert(default_txt).pin_y = v; },
+        "TxtLocPinX" => if let Some(v) = cell.val.as_f64() { txt_xf.get_or_insert(default_txt).loc_pin_x = v; },
+        "TxtLocPinY" => if let Some(v) = cell.val.as_f64() { txt_xf.get_or_insert(default_txt).loc_pin_y = v; },
+        "TxtWidth" => if let Some(v) = cell.val.as_f64() { txt_xf.get_or_insert(default_txt).width = v; },
+        "TxtHeight" => if let Some(v) = cell.val.as_f64() { txt_xf.get_or_insert(default_txt).height = v; },
+        "TxtAngle" => if let Some(v) = cell.val.as_f64() { txt_xf.get_or_insert(default_txt).angle = v; },
+        "LayerMember" => {
+            let s = cell_as_string(cell);
+            shape.layer_members.clear();
+            for tok in s.split(';') {
+                if let Ok(lid) = tok.trim().parse::<u32>() {
+                    if shape.layer_members.len() < MAX_LAYERS && !shape.layer_members.contains(&lid) {
+                        shape.layer_members.push(lid);
+                    }
+                }
+            }
+        }
+        "Relationships" => {
+            let s = truncate_str(&cell_as_string(cell), MAX_FORMULA_BYTES);
+            if !s.is_empty() {
+                shape.structure.relationships = Some(s.clone());
+                extract_relationship_refs(&s, &mut shape.structure);
+            }
+        }
+        "DataGraphic" => {
+            if let Some(v) = cell.val.as_f64() {
+                let mid = v.round().max(0.0) as u32;
+                if mid > 0 {
+                    shape.data_graphic = Some(DataGraphic { master_id: Some(mid), rules: Vec::new() });
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_relationship_refs(rel: &str, structure: &mut Structure) {
+    // Parse `Sheet.N!` references inside Visio `SUM(DEPENDSON(..., Sheet.N!SheetRef()))` formulas.
+    let mut rest = rel;
+    while let Some(pos) = rest.find("Sheet.") {
+        let after = &rest[pos + 6..];
+        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(sid) = digits.parse::<u32>() {
+            if !structure.members.contains(&sid) && structure.members.len() < MAX_SHAPES_PER_PAGE {
+                structure.members.push(sid);
+            }
+            if let StructureKind::Callout { target } = &mut structure.kind {
+                if target.is_none() {
+                    *target = Some(sid);
+                }
+            }
+        }
+        rest = after;
+    }
+}
+
+fn apply_style_cells(cells: &BTreeMap<String, Cell>, style: &mut ShapeStyle) {
+    // Fill
+    let fill_pat = cells.get("FillPattern").and_then(|c| c.val.as_f64()).map(|v| v.round() as i32);
+    let fill_fg = cells.get("FillForegnd").and_then(parse_color_cell);
+    let fill_bg = cells.get("FillBkgnd").and_then(parse_color_cell);
+    let fill_trans = cells.get("FillForegndTrans").and_then(|c| c.val.as_f64());
+
+    if fill_pat.is_some() || fill_fg.is_some() {
+        let mut fg = fill_fg.unwrap_or(Color::rgb(0xFF, 0xFF, 0xFF));
+        if let (Color::Rgba(c), Some(t)) = (fg, fill_trans) {
+            let a = ((1.0 - t.clamp(0.0, 1.0)) * 255.0).round() as u8;
+            fg = Color::Rgba((c & 0xFFFF_FF00) | a as u32);
+        }
+        style.fill = Some(match fill_pat.unwrap_or(1) {
+            0 => Fill::None,
+            1 => Fill::Solid(fg),
+            2 => Fill::Hatch { pattern: HatchPattern::Horizontal, fg, bg: fill_bg, spacing_in: 0.125 },
+            3 => Fill::Hatch { pattern: HatchPattern::Vertical, fg, bg: fill_bg, spacing_in: 0.125 },
+            4 => Fill::Hatch { pattern: HatchPattern::Diag45, fg, bg: fill_bg, spacing_in: 0.125 },
+            5 => Fill::Hatch { pattern: HatchPattern::Diag135, fg, bg: fill_bg, spacing_in: 0.125 },
+            6 => Fill::Hatch { pattern: HatchPattern::Cross, fg, bg: fill_bg, spacing_in: 0.125 },
+            7 => Fill::Hatch { pattern: HatchPattern::CrossDiag, fg, bg: fill_bg, spacing_in: 0.125 },
+            _ => Fill::Solid(fg),
+        });
+    }
+
+    // Stroke
+    let has_stroke = [
+        "LineColor",
+        "LineWeight",
+        "LinePattern",
+        "LineCap",
+        "Rounding",
+        "BeginArrow",
+        "EndArrow",
+        "BeginArrowSize",
+        "EndArrowSize",
+    ]
+    .iter()
+    .any(|k| cells.contains_key(*k));
+
+    if has_stroke {
+        let mut st = style.stroke.clone().unwrap_or_default();
+        if let Some(mut c) = cells.get("LineColor").and_then(parse_color_cell) {
+            if let (Color::Rgba(rgba), Some(t)) = (c, cells.get("LineColorTrans").and_then(|c| c.val.as_f64())) {
+                let a = ((1.0 - t.clamp(0.0, 1.0)) * 255.0).round() as u8;
+                c = Color::Rgba((rgba & 0xFFFF_FF00) | a as u32);
+            }
+            st.color = Some(c);
+        }
+        if let Some(pat) = cells.get("LinePattern").and_then(|c| c.val.as_f64()).map(|v| v.round() as i32) {
+            match pat {
+                0 => st.color = None,
+                1 => st.dash = DashPattern::Solid,
+                2 | 10 => st.dash = DashPattern::Dash,
+                3 | 23 => st.dash = DashPattern::Dot,
+                4 | 11 => st.dash = DashPattern::DashDot,
+                5 | 12 => st.dash = DashPattern::DashDotDot,
+                9 | 16 => st.dash = DashPattern::LongDash,
+                _ => st.dash = DashPattern::Dash,
+            }
+        }
+        if let Some(w_in) = cells.get("LineWeight").and_then(|c| c.val.as_f64()) {
+            st.width_pt = w_in.clamp(0.0, 10_000.0) * PT_PER_IN;
+        }
+        if let Some(cap) = cells.get("LineCap").and_then(|c| c.val.as_f64()).map(|v| v.round() as i32) {
+            st.cap = match cap {
+                0 => LineCap::Round,
+                1 => LineCap::Square,
+                _ => LineCap::Butt,
+            };
+        }
+        if let Some(r) = cells.get("Rounding").and_then(|c| c.val.as_f64()) {
+            st.rounding_in = r.max(0.0);
+        }
+        if let Some(a) = cells.get("BeginArrow").and_then(|c| c.val.as_f64()) {
+            st.begin_arrow = a.round().clamp(0.0, 45.0) as u8;
+        }
+        if let Some(a) = cells.get("EndArrow").and_then(|c| c.val.as_f64()) {
+            st.end_arrow = a.round().clamp(0.0, 45.0) as u8;
+        }
+        if let Some(a) = cells.get("BeginArrowSize").and_then(|c| c.val.as_f64()) {
+            st.begin_arrow_size = a.round().clamp(0.0, 6.0) as u8;
+        }
+        if let Some(a) = cells.get("EndArrowSize").and_then(|c| c.val.as_f64()) {
+            st.end_arrow_size = a.round().clamp(0.0, 6.0) as u8;
+        }
+        style.stroke = Some(st);
+    }
+
+    // Shadow
+    if let Some(pat) = cells.get("ShdwPattern").and_then(|c| c.val.as_f64()).map(|v| v.round() as i32) {
+        if pat > 0 {
+            let color = cells
+                .get("ShdwForegnd")
+                .and_then(parse_color_cell)
+                .unwrap_or(Color::rgba_zero_alpha_fallback());
+            let offset_x_in = cells.get("ShdwOffsetX").and_then(|c| c.val.as_f64()).unwrap_or(0.05);
+            let offset_y_in = cells.get("ShdwOffsetY").and_then(|c| c.val.as_f64()).unwrap_or(-0.05);
+            style.shadow = Some(Shadow { color, offset_x_in, offset_y_in, blur_pt: 2.0, opacity: 0.35 });
+        }
+    }
+
+    // Text block formatting ([MS-VSDX]: TextBkgnd = 0 is transparent, 1.. = palette index + 1)
+    if let Some(tb_cell) = cells.get("TextBkgnd") {
+        style.text_bkgnd = parse_text_bkgnd(tb_cell);
+    }
+    if ["LeftMargin", "TopMargin", "RightMargin", "BottomMargin"]
+        .iter()
+        .any(|k| cells.contains_key(*k))
+    {
+        let mut m = style.text_margin_in.unwrap_or([0.0556; 4]);
+        if let Some(v) = cells.get("LeftMargin").and_then(|c| c.val.as_f64()) { m[0] = v; }
+        if let Some(v) = cells.get("TopMargin").and_then(|c| c.val.as_f64()) { m[1] = v; }
+        if let Some(v) = cells.get("RightMargin").and_then(|c| c.val.as_f64()) { m[2] = v; }
+        if let Some(v) = cells.get("BottomMargin").and_then(|c| c.val.as_f64()) { m[3] = v; }
+        style.text_margin_in = Some(m);
+    }
+    if let Some(va) = cells.get("VerticalAlign").and_then(|c| c.val.as_f64()) {
+        style.v_align = VAlign::from_u8(va.round().clamp(0.0, 2.0) as u8);
+    }
+}
+
+trait ColorFallback {
+    fn rgba_zero_alpha_fallback() -> Self;
+}
+impl ColorFallback for Color {
+    fn rgba_zero_alpha_fallback() -> Self {
+        Color::Rgba(rgba(0, 0, 0, 0x60))
+    }
+}
+
+fn apply_fill_gradient_section(
+    sec_el: &NsEl,
+    cells: &BTreeMap<String, Cell>,
+    style: &mut ShapeStyle,
+    rep: &mut Report,
+) -> Result<(), VsdxError> {
+    let enabled = cells
+        .get("FillGradientEnabled")
+        .is_none_or(|c| c.val.as_bool());
+    if !enabled {
+        return Ok(());
+    }
+    let mut stops = Vec::new();
+    for row_el in sec_el.children("Row") {
+        if stops.len() >= 64 {
+            rep.note(Kind::Dropped, "FillGradient stops beyond 64 limit");
+            break;
+        }
+        let mut col = Color::rgb(0xFF, 0xFF, 0xFF);
+        let mut pos = 0.0f32;
+        let mut trans = 0.0f64;
+        for c_el in row_el.children("Cell") {
+            let Some((n, c)) = parse_cell(c_el, rep)? else {
+                continue;
+            };
+            match n.as_str() {
+                "GradientStopColor" => {
+                    if let Some(parsed) = parse_color_cell(&c) {
+                        col = parsed;
+                    }
+                }
+                "GradientStopPosition" => {
+                    if let Some(v) = c.val.as_f64() {
+                        pos = v.clamp(0.0, 1.0) as f32;
+                    }
+                }
+                "GradientStopColorTrans" => {
+                    if let Some(v) = c.val.as_f64() {
+                        trans = v.clamp(0.0, 1.0);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Color::Rgba(rgba_v) = col {
+            if trans > 0.0 {
+                let a = ((1.0 - trans) * 255.0).round() as u8;
+                col = Color::Rgba((rgba_v & 0xFFFF_FF00) | a as u32);
+            }
+        }
+        stops.push(GradientStop { pos, color: col });
+    }
+    if stops.len() >= 2 {
+        let dir = cells
+            .get("FillGradientDir")
+            .and_then(|c| c.val.as_f64())
+            .map(|v| v.round() as i32)
+            .unwrap_or(0);
+        if dir >= 4 {
+            style.fill = Some(Fill::Radial { stops, cx: 0.5, cy: 0.5, radius: 0.5 });
+        } else {
+            let angle_rad = cells
+                .get("FillGradientAngle")
+                .and_then(|c| c.val.as_f64())
+                .unwrap_or(0.0);
+            let deg = angle_rad.to_degrees();
+            let angle_deg = if deg.is_finite() { deg.rem_euclid(360.0) } else { 0.0 };
+            style.fill = Some(Fill::Linear { stops, angle_deg });
+        }
+    }
+    Ok(())
+}
+
+fn parse_paragraph_section(el: &NsEl, out: &mut Vec<ParaStyle>, rep: &mut Report) -> Result<(), VsdxError> {
+    for row_el in el.children("Row") {
+        if out.len() >= MAX_PROPS_PER_SHAPE {
+            rep.note(Kind::Dropped, "Paragraph style rows beyond limit");
+            break;
+        }
+        let ix = row_el
+            .attr("IX")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(out.len() as u32);
+        let mut ps = ParaStyle { ix, ..Default::default() };
+        for c_el in row_el.children("Cell") {
+            let Some((n, c)) = parse_cell(c_el, rep)? else {
+                continue;
+            };
+            match n.as_str() {
+                "HorzAlign" => {
+                    if let Some(v) = c.val.as_f64() {
+                        if let Some(h) = HAlign::from_u8(v.round().clamp(0.0, 3.0) as u8) {
+                            ps.align = h;
+                        }
+                    }
+                }
+                "IndFirst" => if let Some(v) = c.val.as_f64() { ps.indent_first_in = v; },
+                "IndLeft" => if let Some(v) = c.val.as_f64() { ps.indent_left_in = v; },
+                "IndRight" => if let Some(v) = c.val.as_f64() { ps.indent_right_in = v; },
+                "SpBefore" => if let Some(v) = c.val.as_f64() { ps.space_before_pt = v.clamp(0.0, 10_000.0) * PT_PER_IN; },
+                "SpAfter" => if let Some(v) = c.val.as_f64() { ps.space_after_pt = v.clamp(0.0, 10_000.0) * PT_PER_IN; },
+                "SpLine" => if let Some(v) = c.val.as_f64() { ps.line_spacing = v.abs().clamp(0.5, 10.0); },
+                _ => {}
+            }
+        }
+        out.push(ps);
+    }
+    Ok(())
+}
+
+fn parse_tabs_section(el: &NsEl, out: &mut Vec<TabStop>, rep: &mut Report) -> Result<(), VsdxError> {
+    for row_el in el.children("Row") {
+        let mut pos_by_idx: BTreeMap<u32, f64> = BTreeMap::new();
+        let mut align_by_idx: BTreeMap<u32, HAlign> = BTreeMap::new();
+        for c_el in row_el.children("Cell") {
+            let Some((n, c)) = parse_cell(c_el, rep)? else {
+                continue;
+            };
+            if let Some(idx_s) = n.strip_prefix("Position") {
+                if let (Ok(idx), Some(v)) = (idx_s.parse::<u32>(), c.val.as_f64()) {
+                    pos_by_idx.insert(idx, v);
+                }
+            } else if let Some(idx_s) = n.strip_prefix("Alignment") {
+                if let (Ok(idx), Some(v)) = (idx_s.parse::<u32>(), c.val.as_f64()) {
+                    if let Some(a) = HAlign::from_u8(v.round().clamp(0.0, 3.0) as u8) {
+                        align_by_idx.insert(idx, a);
+                    }
+                }
+            }
+        }
+        for (idx, pos_in) in pos_by_idx {
+            if out.len() >= 64 {
+                rep.note(Kind::Dropped, "Tab stops beyond 64 limit");
+                break;
+            }
+            let align = align_by_idx.get(&idx).copied().unwrap_or(HAlign::Left);
+            out.push(TabStop { pos_in, align });
+        }
+    }
+    Ok(())
+}
+
+fn parse_field_section(el: &NsEl, out: &mut Vec<TextField>, rep: &mut Report) -> Result<(), VsdxError> {
+    for row_el in el.children("Row") {
+        if out.len() >= MAX_FIELDS_PER_SHAPE {
+            return Err(VsdxError::Limit("exceeds MAX_FIELDS_PER_SHAPE".into()));
+        }
+        let ix = row_el
+            .attr("IX")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(out.len() as u32);
+        let mut formula = String::new();
+        let mut format = String::new();
+        let mut cached = String::new();
+        for c_el in row_el.children("Cell") {
+            let Some((n, c)) = parse_cell(c_el, rep)? else {
+                continue;
+            };
+            match n.as_str() {
+                "Value" => {
+                    cached = truncate_str(&cell_as_string(&c), MAX_NAME_BYTES);
+                    if let Some(f) = c.formula {
+                        formula = f;
+                    }
+                }
+                "Format" => format = truncate_str(&cell_as_string(&c), MAX_NAME_BYTES),
+                _ => {}
+            }
+        }
+        out.push(TextField { ix, formula, format, cached });
+    }
+    Ok(())
+}
+
+fn parse_connection_section(el: &NsEl, out: &mut Vec<ConnectionPoint>, rep: &mut Report) -> Result<(), VsdxError> {
+    for row_el in el.children("Row") {
+        if out.len() >= MAX_PROPS_PER_SHAPE {
+            return Err(VsdxError::Limit("Connection points exceed limit".into()));
+        }
+        // In [MS-VSDX], Connection Row has IX OR N (mutually exclusive).
+        let name = row_el.attr("N").map(|s| truncate_str(s, MAX_NAME_BYTES));
+        let ix = if name.is_some() {
+            None
+        } else {
+            row_el
+                .attr("IX")
+                .and_then(|s| s.parse::<u32>().ok())
+                .or(Some(out.len() as u32))
+        };
+        let del = matches!(row_el.attr("Del"), Some("1") | Some("true"));
+        let mut cp = ConnectionPoint {
+            ix,
+            name,
+            x: 0.0,
+            y: 0.0,
+            dir_x: 0.0,
+            dir_y: 0.0,
+            kind: 2,
+            del,
+        };
+        for c_el in row_el.children("Cell") {
+            let Some((n, c)) = parse_cell(c_el, rep)? else {
+                continue;
+            };
+            match n.as_str() {
+                "X" => if let Some(v) = c.val.as_f64() { cp.x = v; },
+                "Y" => if let Some(v) = c.val.as_f64() { cp.y = v; },
+                "DirX" => if let Some(v) = c.val.as_f64() { cp.dir_x = v; },
+                "DirY" => if let Some(v) = c.val.as_f64() { cp.dir_y = v; },
+                "Type" => if let Some(v) = c.val.as_f64() { cp.kind = v.round().clamp(0.0, 2.0) as u8; },
+                _ => {}
+            }
+        }
+        out.push(cp);
+    }
+    Ok(())
+}
+
+fn parse_control_section(el: &NsEl, out: &mut Vec<ControlHandle>, rep: &mut Report) -> Result<(), VsdxError> {
+    for row_el in el.children("Row") {
+        if out.len() >= 256 {
+            return Err(VsdxError::Limit("Controls exceed 256 limit".into()));
+        }
+        let name = truncate_str(
+            row_el.attr("N").unwrap_or(&format!("Row_{}", out.len() + 1)),
+            MAX_NAME_BYTES,
+        );
+        let mut ch = ControlHandle { name, x: 0.0, y: 0.0, x_dyn: 0.0, y_dyn: 0.0, prompt: String::new() };
+        for c_el in row_el.children("Cell") {
+            let Some((n, c)) = parse_cell(c_el, rep)? else {
+                continue;
+            };
+            match n.as_str() {
+                "X" => if let Some(v) = c.val.as_f64() { ch.x = v; },
+                "Y" => if let Some(v) = c.val.as_f64() { ch.y = v; },
+                "XDyn" => if let Some(v) = c.val.as_f64() { ch.x_dyn = v; },
+                "YDyn" => if let Some(v) = c.val.as_f64() { ch.y_dyn = v; },
+                "Prompt" => ch.prompt = truncate_str(&cell_as_string(&c), MAX_NAME_BYTES),
+                _ => {}
+            }
+        }
+        out.push(ch);
+    }
+    Ok(())
+}
+
+fn parse_property_section(el: &NsEl, out: &mut Vec<ShapeProperty>, rep: &mut Report) -> Result<(), VsdxError> {
+    for row_el in el.children("Row") {
+        if out.len() >= MAX_PROPS_PER_SHAPE {
+            return Err(VsdxError::Limit("exceeds MAX_PROPS_PER_SHAPE".into()));
+        }
+        if matches!(row_el.attr("Del"), Some("1") | Some("true")) {
+            continue;
+        }
+        let name = truncate_str(
+            row_el.attr("N").unwrap_or(&format!("Row_{}", out.len() + 1)),
+            MAX_NAME_BYTES,
+        );
+        let mut prop = ShapeProperty { name, ..Default::default() };
+        for c_el in row_el.children("Cell") {
+            let Some((n, c)) = parse_cell(c_el, rep)? else {
+                continue;
+            };
+            match n.as_str() {
+                "Label" => prop.label = truncate_str(&cell_as_string(&c), MAX_NAME_BYTES),
+                "Prompt" => prop.prompt = truncate_str(&cell_as_string(&c), MAX_NAME_BYTES),
+                "Type" => {
+                    if let Some(v) = c.val.as_f64() {
+                        if let Some(pt) = PropType::from_u8(v.round().clamp(0.0, 7.0) as u8) {
+                            prop.prop_type = pt;
+                        }
+                    }
+                }
+                "Format" => prop.format = truncate_str(&cell_as_string(&c), MAX_NAME_BYTES),
+                "Value" => prop.value = truncate_str(&cell_as_string(&c), MAX_NAME_BYTES),
+                "SortKey" => prop.sort_key = truncate_str(&cell_as_string(&c), MAX_NAME_BYTES),
+                "Invisible" => prop.invisible = c.val.as_bool(),
+                "Ask" => prop.ask = c.val.as_bool(),
+                _ => {}
+            }
+        }
+        out.push(prop);
+    }
+    Ok(())
+}
+
+fn parse_hyperlink_section(el: &NsEl, out: &mut Vec<Hyperlink>, rep: &mut Report) -> Result<(), VsdxError> {
+    for row_el in el.children("Row") {
+        if out.len() >= 256 {
+            return Err(VsdxError::Limit("Hyperlinks exceed 256 limit".into()));
+        }
+        if matches!(row_el.attr("Del"), Some("1") | Some("true")) {
+            continue;
+        }
+        let name = truncate_str(
+            row_el.attr("N").unwrap_or(&format!("Row_{}", out.len() + 1)),
+            MAX_NAME_BYTES,
+        );
+        let mut link = Hyperlink { name, ..Default::default() };
+        for c_el in row_el.children("Cell") {
+            let Some((n, c)) = parse_cell(c_el, rep)? else {
+                continue;
+            };
+            match n.as_str() {
+                "Description" => link.description = truncate_str(&cell_as_string(&c), MAX_NAME_BYTES),
+                "Address" => link.address = truncate_str(&cell_as_string(&c), MAX_NAME_BYTES),
+                "SubAddress" => link.sub_address = truncate_str(&cell_as_string(&c), MAX_NAME_BYTES),
+                "NewWindow" => link.new_window = c.val.as_bool(),
+                _ => {}
+            }
+        }
+        out.push(link);
+    }
+    Ok(())
+}
+
+fn parse_user_section(el: &NsEl, shape: &mut Shape, rep: &mut Report) -> Result<(), VsdxError> {
+    let mut user_rows: BTreeMap<String, Cell> = BTreeMap::new();
+    for row_el in el.children("Row") {
+        if user_rows.len() >= MAX_PROPS_PER_SHAPE {
+            return Err(VsdxError::Limit("User rows exceed MAX_PROPS_PER_SHAPE".into()));
+        }
+        if matches!(row_el.attr("Del"), Some("1") | Some("true")) {
+            continue;
+        }
+        let Some(rname) = row_el.attr("N") else {
+            continue;
+        };
+        let rname = truncate_str(rname, MAX_NAME_BYTES);
+        for c_el in row_el.children("Cell") {
+            let Some((cn, c)) = parse_cell(c_el, rep)? else {
+                continue;
+            };
+            if cn == "Value" {
+                user_rows.insert(rname.clone(), c);
+            }
+        }
+    }
+
+    if let Some(st) = user_rows.get("msvStructureType").map(cell_as_string) {
+        match st.trim() {
+            "Container" => {
+                let margin_in = user_rows
+                    .get("msvSDContainerMargin")
+                    .and_then(|c| c.val.as_f64())
+                    .unwrap_or(0.25);
+                let lock_membership = user_rows
+                    .get("msvSDContainerLocked")
+                    .is_some_and(|c| c.val.as_bool());
+                shape.structure.kind = StructureKind::Container { margin_in, lock_membership };
+            }
+            "List" => {
+                let dir = user_rows
+                    .get("msvSDListDirection")
+                    .and_then(|c| c.val.as_f64())
+                    .map(|v| v.round() as i32)
+                    .unwrap_or(0);
+                let spacing_in = user_rows
+                    .get("msvSDListSpacing")
+                    .and_then(|c| c.val.as_f64())
+                    .unwrap_or(0.125);
+                shape.structure.kind = StructureKind::List { horizontal: dir == 0 || dir == 1, spacing_in };
+            }
+            "Swimlane" => {
+                let dir = user_rows
+                    .get("msvSDListDirection")
+                    .and_then(|c| c.val.as_f64())
+                    .map(|v| v.round() as i32)
+                    .unwrap_or(0);
+                let header_in = user_rows
+                    .get("msvSDHeadingHeight")
+                    .and_then(|c| c.val.as_f64())
+                    .unwrap_or(0.5);
+                shape.structure.kind = StructureKind::Swimlane { horizontal: dir == 0 || dir == 1, header_in };
+            }
+            "Callout" => {
+                let target = shape.structure.members.first().copied();
+                shape.structure.kind = StructureKind::Callout { target };
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(dg_cell) = user_rows.get("visDGMaster") {
+        if let Some(v) = dg_cell.val.as_f64() {
+            let mid = v.round().max(0.0) as u32;
+            if mid > 0 {
+                shape.data_graphic = Some(DataGraphic { master_id: Some(mid), rules: Vec::new() });
+            }
+        }
+    }
+
+    for (k, c) in user_rows {
+        let key = format!("User.{k}");
+        if shape.cells.len() < MAX_OPAQUE_CELLS_PER_SHAPE {
+            shape.cells.insert(key, c);
+        } else {
+            rep.note(Kind::Dropped, "User cells beyond per-shape limit");
+        }
+    }
+    Ok(())
+}
+
+fn parse_text_element(el: &NsEl, text: &mut ShapeText) -> Result<(), VsdxError> {
+    const MAX_TEXT_RUNS: usize = 65_536;
+    let mut cur_cp = 0u32;
+    let mut cur_pp = 0u32;
+    let mut total_bytes = 0usize;
+
+    for node in &el.kids {
+        match node {
+            NsNode::Text(t) => {
+                if t.is_empty() {
+                    continue;
+                }
+                if text.runs.len() >= MAX_TEXT_RUNS {
+                    return Err(VsdxError::Limit("text runs exceed 65536 limit".into()));
+                }
+                total_bytes = total_bytes.saturating_add(t.len());
+                if total_bytes > MAX_TEXT_PER_SHAPE {
+                    return Err(VsdxError::Limit("exceeds MAX_TEXT_PER_SHAPE".into()));
+                }
+                text.runs.push(TextRun {
+                    text: t.clone(),
+                    char_ix: cur_cp,
+                    para_ix: cur_pp,
+                    field_ix: None,
+                });
+            }
+            NsNode::El(child) => match child.local.as_str() {
+                "cp" => {
+                    if let Some(ix) = child.attr("IX").and_then(|s| s.parse::<u32>().ok()) {
+                        cur_cp = ix;
+                    }
+                }
+                "pp" => {
+                    if let Some(ix) = child.attr("IX").and_then(|s| s.parse::<u32>().ok()) {
+                        cur_pp = ix;
+                    }
+                }
+                "tp" => {
+                    // Tab paragraph marker: accepted without breaking run ordering.
+                }
+                "fld" => {
+                    if text.runs.len() >= MAX_TEXT_RUNS {
+                        return Err(VsdxError::Limit("text runs exceed 65536 limit".into()));
+                    }
+                    let fix = child.attr("IX").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                    let ftext = child.text();
+                    total_bytes = total_bytes.saturating_add(ftext.len());
+                    if total_bytes > MAX_TEXT_PER_SHAPE {
+                        return Err(VsdxError::Limit("exceeds MAX_TEXT_PER_SHAPE".into()));
+                    }
+                    text.runs.push(TextRun {
+                        text: ftext,
+                        char_ix: cur_cp,
+                        para_ix: cur_pp,
+                        field_ix: Some(fix),
+                    });
+                }
+                _ => {}
+            },
+        }
+    }
+    Ok(())
+}
+
+fn parse_theme(root: &NsEl, theme: &mut Theme) {
+    if let Some(name) = root.attr("name") {
+        if !name.is_empty() {
+            theme.name = truncate_str(name, MAX_NAME_BYTES);
+        }
+    }
+    let Some(elems) = root.child("themeElements") else {
+        return;
+    };
+    if let Some(clr) = elems.child("clrScheme") {
+        const SLOTS: [&str; 12] = [
+            "dk1", "lt1", "dk2", "lt2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hlink",
+            "folHlink",
+        ];
+        for (i, slot) in SLOTS.iter().enumerate() {
+            if let Some(s_el) = clr.child(slot) {
+                let hex = s_el
+                    .child("srgbClr")
+                    .and_then(|c| c.attr("val"))
+                    .or_else(|| s_el.child("sysClr").and_then(|c| c.attr("lastClr")));
+                if let Some(rgb) = hex.and_then(parse_hex_rgb) {
+                    theme.colors[i] = rgb;
+                }
+            }
+        }
+    }
+    if let Some(fs) = elems.child("fontScheme") {
+        if let Some(tf) = fs
+            .child("majorFont")
+            .and_then(|m| m.child("latin"))
+            .and_then(|l| l.attr("typeface"))
+        {
+            if !tf.is_empty() {
+                theme.major_font = truncate_str(tf, MAX_NAME_BYTES);
+            }
+        }
+        if let Some(tf) = fs
+            .child("minorFont")
+            .and_then(|m| m.child("latin"))
+            .and_then(|l| l.attr("typeface"))
+        {
+            if !tf.is_empty() {
+                theme.minor_font = truncate_str(tf, MAX_NAME_BYTES);
+            }
+        }
+    }
+}
+
+fn parse_hex_rgb(s: &str) -> Option<u32> {
+    let s = s.trim().trim_start_matches('#');
+    if !s.is_ascii() {
+        return None;
+    }
+    if s.len() == 6 {
+        u32::from_str_radix(s, 16).ok()
+    } else if s.len() == 8 {
+        s.get(2..).and_then(|hex| u32::from_str_radix(hex, 16).ok())
+    } else {
+        None
+    }
+}
+
+/// Parses `[MS-VSDX]` `TextBkgnd`: `0` = transparent (`None`), `1..` = palette index `n - 1`,
+/// or explicit `#RRGGBB` / `RGB(...)` / `THEMEVAL(...)`.
+fn parse_text_bkgnd(cell: &Cell) -> Option<Color> {
+    match &cell.val {
+        CellVal::Num(n) if n.is_finite() => {
+            let idx = n.round();
+            if idx <= 0.0 {
+                None
+            } else if idx <= (u16::MAX as f64) + 1.0 {
+                Some(Color::PaletteIndex((idx as u32 - 1) as u16))
+            } else {
+                None
+            }
+        }
+        CellVal::Str(s) => {
+            let t = s.trim();
+            if let Ok(n) = t.parse::<u32>() {
+                return (n > 0 && n <= (u16::MAX as u32) + 1)
+                    .then(|| Color::PaletteIndex((n - 1) as u16));
+            }
+            parse_color_cell(cell)
+        }
+        _ => None,
+    }
+}
+
+fn parse_color_cell(cell: &Cell) -> Option<Color> {
+    match &cell.val {
+        CellVal::Num(n) if n.is_finite() && *n >= 0.0 && *n <= u16::MAX as f64 => {
+            Some(Color::PaletteIndex(n.round() as u16))
+        }
+        CellVal::Str(s) => {
+            let t = s.trim();
+            if let Some(rgb) = parse_hex_rgb(t) {
+                return Some(Color::Rgba((rgb << 8) | 0xFF));
+            }
+            if let Ok(idx) = t.parse::<u16>() {
+                return Some(Color::PaletteIndex(idx));
+            }
+            if let Some(inner) = strip_fn(t, "RGB") {
+                let parts: Vec<u8> = inner
+                    .split(',')
+                    .filter_map(|p| p.trim().parse::<u8>().ok())
+                    .collect();
+                if parts.len() == 3 {
+                    return Some(Color::rgb(parts[0], parts[1], parts[2]));
+                }
+            }
+            if let Some(inner) = strip_fn(t, "THEMEVAL") {
+                let last = inner.rsplit(',').next().and_then(|p| p.trim().parse::<u8>().ok());
+                if let Some(slot) = last {
+                    return Some(Color::ThemeSlot { slot: slot.min(11), tint: 0, shade: 0, alpha: 0xFF });
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn strip_fn<'a>(s: &'a str, name: &str) -> Option<&'a str> {
+    let open = s.find('(')?;
+    if s[..open].trim().eq_ignore_ascii_case(name) && s.ends_with(')') {
+        Some(&s[open + 1..s.len() - 1])
+    } else {
+        None
+    }
+}
+
+fn sniff_mime<'a>(bytes: &[u8], fallback: Option<&'a str>) -> &'a str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "image/gif"
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        "image/webp"
+    } else if bytes.starts_with(b"BM") {
+        "image/bmp"
+    } else if raster::is_svg(bytes) {
+        "image/svg+xml"
+    } else {
+        fallback.unwrap_or("application/octet-stream")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vsdx::write::{write, write_kind, write_stencil};
+    use crate::zip::ZipWriter;
+    use officina_diagram::native::{read_diagram, read_stencil as read_native_stencil, write_diagram, write_stencil as write_native_stencil};
+
+    #[test]
+    fn round_trip_vsdx_preserves_formulas_geometry_layers_connects_text_and_props() {
+        let mut doc = Diagram::new();
+        doc.title = "Architecture Diagram".into();
+        doc.theme.name = "CustomTheme".into();
+        doc.theme.colors[4] = 0x112233;
+        doc.theme.major_font = "Inter".into();
+        doc.style_sheets.push(StyleSheet {
+            id: 1,
+            name: "BaseStyle".into(),
+            line_style: None,
+            fill_style: None,
+            text_style: None,
+            style: ShapeStyle {
+                fill: Some(Fill::Solid(Color::rgb(0xEE, 0xF2, 0xFF))),
+                stroke: Some(Stroke { width_pt: 1.5, ..Default::default() }),
+                ..Default::default()
+            },
+            cells: BTreeMap::new(),
+        });
+
+        // Master with a group + child subshape.
+        let mut m_group = Shape::new_rect(1, 0.0, 0.0, 2.0, 1.0);
+        m_group.kind = ShapeKind::Group;
+        m_group.children = vec![2];
+        let m_child = Shape::new_rect(2, 0.1, 0.1, 1.8, 0.8);
+        doc.masters.push(Master {
+            id: 10,
+            name: "ServerNode".into(),
+            prompt: "App Server".into(),
+            unique_id: "{00000000-0000-0000-0000-000000000010}".into(),
+            master_type: MasterType::Normal,
+            shapes: vec![m_group, m_child],
+            root_shapes: vec![1],
+            icon_png: None,
+        });
+
+        // Background page + Foreground page.
+        let mut bg = Page::new(2, "TitleBlock");
+        bg.is_background = true;
+        bg.add_shape(Shape::new_rect(100, 0.5, 0.5, 10.0, 7.5));
+
+        let mut page = Page::new(1, "System");
+        page.width_in = 14.0;
+        page.height_in = 10.0;
+        page.back_page = Some(2);
+        page.layers.push(Layer { id: 0, name: "Nodes".into(), color: Some(0x2563EB), ..Default::default() });
+        page.layers.push(Layer { id: 1, name: "Links".into(), visible: true, lock: true, ..Default::default() });
+
+        let mut s1 = Shape::new_rect(1, 1.0, 5.0, 2.0, 1.2);
+        s1.name = "Gateway".into();
+        s1.master_id = Some(10);
+        s1.style.fill_style = Some(1);
+        s1.layer_members = vec![0];
+        s1.cells.insert("Width".into(), Cell::formula(2.0, Unit::In, "GUARD(2 in)"));
+        s1.cells.insert("User.customTag".into(), Cell::str("edge-tier"));
+        s1.opaque_cells.insert("CustomOpaqueCell".into(), Cell::str("preserve-me"));
+        s1.opaque_sections.push(OpaqueSection {
+            name: "CustomSec".into(),
+            ix: None,
+            rows: vec![OpaqueRow {
+                ix: Some(0),
+                name: None,
+                row_type: None,
+                del: false,
+                cells: BTreeMap::from([("Foo".into(), Cell::str("Bar"))]),
+            }],
+        });
+        s1.properties.push(ShapeProperty {
+            name: "Owner".into(),
+            label: "Team Owner".into(),
+            prop_type: PropType::String,
+            value: "Platform".into(),
+            ..Default::default()
+        });
+        s1.hyperlinks.push(Hyperlink {
+            name: "Docs".into(),
+            description: "Runbook".into(),
+            address: "https://example.org/runbook".into(),
+            new_window: true,
+            ..Default::default()
+        });
+        s1.text = ShapeText {
+            runs: vec![
+                TextRun { text: "API ".into(), char_ix: 0, para_ix: 0, field_ix: None },
+                TextRun { text: "Gateway".into(), char_ix: 1, para_ix: 0, field_ix: None },
+                TextRun { text: "1".into(), char_ix: 1, para_ix: 0, field_ix: Some(0) },
+            ],
+            char_styles: vec![
+                CharStyle { ix: 0, font: "Inter".into(), size_pt: 12.0, bold: true, ..Default::default() },
+                CharStyle { ix: 1, font: "Inter".into(), size_pt: 10.0, italic: true, ..Default::default() },
+            ],
+            para_styles: vec![ParaStyle { ix: 0, align: HAlign::Center, ..Default::default() }],
+            tabs: vec![TabStop { pos_in: 1.0, align: HAlign::Left }],
+            fields: vec![TextField { ix: 0, formula: "PAGENUMBER()".into(), format: "".into(), cached: "1".into() }],
+            xform: Some(TextTransform { pin_x: 1.0, pin_y: 0.6, loc_pin_x: 1.0, loc_pin_y: 0.6, width: 2.0, height: 1.2, angle: 0.0 }),
+        };
+        // Add NURBS + Polyline + Arc + Ellipse geometry section.
+        s1.geoms.push(GeomSection {
+            ix: 1,
+            no_fill: true,
+            rows: vec![
+                GeomRow::MoveTo { x: 0.0, y: 0.0 },
+                GeomRow::ArcTo { x: 1.0, y: 0.0, a: 0.25 },
+                GeomRow::PolylineTo { x: 2.0, y: 0.0, x_rel: true, y_rel: true, pts: vec![(0.5, 0.25), (0.75, 0.5)] },
+                GeomRow::NurbsTo {
+                    x: 2.0,
+                    y: 1.0,
+                    a: 1.0,
+                    b: 1.0,
+                    c: 0.0,
+                    d: 1.0,
+                    degree: 3,
+                    x_rel: false,
+                    y_rel: false,
+                    pts: vec![
+                        NurbsPoint { x: 1.5, y: 0.5, knot: 0.3, weight: 1.0 },
+                        NurbsPoint { x: 1.8, y: 0.8, knot: 0.6, weight: 1.0 },
+                    ],
+                },
+                GeomRow::InfiniteLine { x: 0.0, y: 0.0, a: 1.0, b: 1.0 },
+            ],
+            ..Default::default()
+        });
+
+        let s2 = Shape::new_rect(2, 6.0, 5.0, 2.0, 1.2);
+        let mut conn = Shape::new_connector(3, 3.0, 5.6, 6.0, 5.6);
+        conn.layer_members = vec![1];
+        page.add_shape(s1);
+        page.add_shape(s2);
+        page.add_shape(conn);
+        page.connects.push(Connect {
+            from_sheet: 3,
+            from_cell: "BeginX".into(),
+            from_part: FROM_PART_BEGIN,
+            to_sheet: 1,
+            to_cell: "Connections.X1".into(),
+            to_part: TO_PART_CONNECTION_BASE + 1,
+        });
+        page.connects.push(Connect {
+            from_sheet: 3,
+            from_cell: "EndX".into(),
+            from_part: FROM_PART_END,
+            to_sheet: 2,
+            to_cell: "PinX".into(),
+            to_part: TO_PART_WHOLE_SHAPE,
+        });
+
+        doc.pages = vec![page, bg];
+
+        let vsdx_bytes = write(&doc, Vec::new()).expect("write vsdx");
+        let (rt, loaded) = read(&vsdx_bytes).expect("read vsdx");
+        assert_eq!(rt.title, "Architecture Diagram");
+        assert_eq!(rt.theme.colors[4], 0x112233);
+        assert_eq!(rt.pages.len(), 2);
+        assert_eq!(rt.masters.len(), 1);
+        assert_eq!(loaded.pages, 2);
+
+        let p1 = rt.page(1).expect("page 1");
+        assert_eq!(p1.back_page, Some(2));
+        assert_eq!(p1.layers.len(), 2);
+        assert_eq!(p1.connects.len(), 2);
+        let sh1 = p1.shape(1).expect("shape 1");
+        assert_eq!(sh1.cells.get("Width").and_then(|c| c.formula.as_deref()), Some("GUARD(2 in)"));
+        assert_eq!(sh1.opaque_cells.get("CustomOpaqueCell").and_then(|c| c.val.as_str()), Some("preserve-me"));
+        assert_eq!(sh1.opaque_sections.len(), 1);
+        assert_eq!(sh1.properties.len(), 1);
+        assert_eq!(sh1.properties[0].value, "Platform");
+        assert_eq!(sh1.hyperlinks.len(), 1);
+        assert_eq!(sh1.text.plain_string(), "API Gateway1");
+        assert_eq!(sh1.geoms.len(), 2);
+        assert!(matches!(sh1.geoms[1].rows[2], GeomRow::PolylineTo { .. }));
+        assert!(matches!(sh1.geoms[1].rows[3], GeomRow::NurbsTo { degree: 3, .. }));
+
+        // Verify .odiagram native serialization succeeds on the converted doc.
+        let native_bytes = write_diagram(&rt, None).expect("write .odiagram");
+        let native_rt = read_diagram(&native_bytes).expect("read .odiagram");
+        assert_eq!(native_rt.pages.len(), 2);
+    }
+
+    #[test]
+    fn vsdm_preserves_inert_vba_byte_for_byte_and_reports_inert() {
+        let mut doc = Diagram::new();
+        let vba_payload = b"FAKE-VBA-PROJECT-BINARY-0123456789ABCDEF".to_vec();
+        doc.opaque_parts.push(OpaquePart {
+            path: "visio/vbaProject.bin".into(),
+            content_type: CT_VBA.into(),
+            data: vba_payload.clone(),
+        });
+        doc.opaque_parts.push(OpaquePart {
+            path: "visio/embeddings/oleObject1.bin".into(),
+            content_type: "application/vnd.openxmlformats-officedocument.oleObject".into(),
+            data: b"OLE-BYTES".to_vec(),
+        });
+        doc.opaque_parts.push(OpaquePart {
+            path: "visio/data/connections.xml".into(),
+            content_type: "application/vnd.ms-visio.connections+xml".into(),
+            data: b"<DataConnections/>".to_vec(),
+        });
+
+        let vsdm_bytes = write_kind(&doc, VsdxKind::Vsdm, Vec::new()).expect("write vsdm");
+        let (rt, loaded) = read(&vsdm_bytes).expect("read vsdm");
+        assert_eq!(loaded.kind, Some(VsdxKind::Vsdm));
+        let vba = rt
+            .opaque_parts
+            .iter()
+            .find(|p| p.path == "visio/vbaProject.bin")
+            .expect("vba preserved");
+        assert_eq!(vba.data, vba_payload);
+        let lines = loaded.report.lines();
+        assert!(lines.iter().any(|l| l.starts_with("inert\t") && l.contains("VBA")));
+        assert!(lines.iter().any(|l| l.starts_with("inert\t") && l.contains("OLE")));
+        assert!(lines.iter().any(|l| l.starts_with("inert\t") && l.contains("data")));
+
+        // Saving as plain .vsdx strips VBA while keeping non-VBA inert parts.
+        let vsdx_bytes = write_kind(&rt, VsdxKind::Vsdx, Vec::new()).expect("write vsdx");
+        let (plain, _) = read(&vsdx_bytes).expect("read plain vsdx");
+        assert!(!plain.opaque_parts.iter().any(|p| p.path.ends_with("vbaProject.bin")));
+        assert!(plain.opaque_parts.iter().any(|p| p.path == "visio/embeddings/oleObject1.bin"));
+    }
+
+    #[test]
+    fn vssx_stencil_round_trip() {
+        let mut stencil = Stencil {
+            name: "Network Pack".into(),
+            theme: Theme::default(),
+            masters: vec![Master {
+                id: 1,
+                name: "Router".into(),
+                prompt: "Core Router".into(),
+                unique_id: "{1}".into(),
+                master_type: MasterType::Normal,
+                shapes: vec![Shape::new_rect(1, 0.0, 0.0, 1.0, 1.0)],
+                root_shapes: vec![1],
+                icon_png: None,
+            }],
+            media: Vec::new(),
+        };
+        let bytes = write_stencil(&stencil, Vec::new()).expect("write vssx");
+        let (rt, loaded) = read_stencil(&bytes).expect("read vssx");
+        assert_eq!(loaded.kind, Some(VsdxKind::Vssx));
+        assert_eq!(rt.name, "Network Pack");
+        assert_eq!(rt.masters.len(), 1);
+        assert_eq!(rt.masters[0].name, "Router");
+
+        let ost = write_native_stencil(&rt).expect("write .ostencil");
+        let ost_rt = read_native_stencil(&ost).expect("read .ostencil");
+        assert_eq!(ost_rt.masters.len(), 1);
+        stencil.masters.clear();
+    }
+
+    #[test]
+    fn accepts_visio_2011_core_namespace_and_normalizes_tiff() {
+        // Minimal 2x1 RGB TIFF.
+        let tiff = {
+            let mut b = b"II*\0".to_vec();
+            b.extend(8u32.to_le_bytes());
+            let entries: [(u16, u16, u32, u32); 9] = [
+                (256, 3, 1, 2), (257, 3, 1, 1), (258, 3, 1, 8), (259, 3, 1, 1),
+                (262, 3, 1, 2), (273, 4, 1, 0), (277, 3, 1, 3), (278, 3, 1, 1), (279, 4, 1, 6),
+            ];
+            let data_at = 8 + 2 + entries.len() as u32 * 12 + 4;
+            b.extend((entries.len() as u16).to_le_bytes());
+            for (tag, ty, n, v) in entries {
+                b.extend(tag.to_le_bytes());
+                b.extend(ty.to_le_bytes());
+                b.extend(n.to_le_bytes());
+                let v = if tag == 273 { data_at } else { v };
+                if ty == 3 {
+                    b.extend((v as u16).to_le_bytes());
+                    b.extend([0, 0]);
+                } else {
+                    b.extend(v.to_le_bytes());
+                }
+            }
+            b.extend(0u32.to_le_bytes());
+            b.extend([255, 0, 0, 0, 255, 0]);
+            b
+        };
+
+        let mut zw = ZipWriter::new(Vec::new());
+        zw.add(
+            "[Content_Types].xml",
+            br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="tif" ContentType="image/tiff"/></Types>"#,
+        ).unwrap();
+        zw.add(
+            "_rels/.rels",
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/document" Target="visio/document.xml"/></Relationships>"#,
+        ).unwrap();
+        zw.add(
+            "visio/document.xml",
+            br#"<?xml version="1.0"?><VisioDocument xmlns="http://schemas.microsoft.com/office/visio/2011/1/core"/>"#,
+        ).unwrap();
+        zw.add(
+            "visio/_rels/document.xml.rels",
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/pages" Target="pages/pages.xml"/></Relationships>"#,
+        ).unwrap();
+        zw.add(
+            "visio/pages/pages.xml",
+            br#"<?xml version="1.0"?><Pages xmlns="http://schemas.microsoft.com/office/visio/2011/1/core" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><Page ID="1" Name="P1"><PageSheet><Cell N="PageWidth" V="8.5"/><Cell N="PageHeight" V="11"/></PageSheet><Rel r:id="rId1"/></Page></Pages>"#,
+        ).unwrap();
+        zw.add(
+            "visio/pages/_rels/pages.xml.rels",
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/page" Target="page1.xml"/></Relationships>"#,
+        ).unwrap();
+        zw.add(
+            "visio/pages/page1.xml",
+            br#"<?xml version="1.0"?><PageContents xmlns="http://schemas.microsoft.com/office/visio/2011/1/core" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><Shapes><Shape ID="1" Type="Foreign"><Cell N="PinX" V="2"/><Cell N="PinY" V="2"/><Cell N="Width" V="1"/><Cell N="Height" V="1"/><ForeignData><Rel r:id="rId1"/></ForeignData></Shape></Shapes></PageContents>"#,
+        ).unwrap();
+        zw.add(
+            "visio/pages/_rels/page1.xml.rels",
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/img1.tif"/></Relationships>"#,
+        ).unwrap();
+        zw.add("visio/media/img1.tif", &tiff).unwrap();
+        let bytes = zw.finish().unwrap();
+
+        let (doc, _) = read(&bytes).expect("read 2011 core + tiff");
+        assert_eq!(doc.media.len(), 1);
+        assert_eq!(doc.media[0].mime, "image/png");
+        assert!(doc.media[0].bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!((doc.media[0].natural_w, doc.media[0].natural_h), (2, 1));
+    }
+
+    #[test]
+    fn refuses_dtd_path_traversal_nan_and_breaks_cycles() {
+        // 1. Path traversal in _rels/.rels
+        let mut zw = ZipWriter::new(Vec::new());
+        zw.add(
+            "_rels/.rels",
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/document" Target="../../etc/passwd"/></Relationships>"#,
+        ).unwrap();
+        let b = zw.finish().unwrap();
+        assert!(read(&b).is_err());
+
+        // 2. DTD in document.xml
+        let mut zw = ZipWriter::new(Vec::new());
+        zw.add(
+            "_rels/.rels",
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/document" Target="visio/document.xml"/></Relationships>"#,
+        ).unwrap();
+        zw.add(
+            "visio/document.xml",
+            br#"<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a "b">]><VisioDocument xmlns="http://schemas.microsoft.com/office/visio/2012/main"/>"#,
+        ).unwrap();
+        let b = zw.finish().unwrap();
+        assert!(matches!(read(&b), Err(VsdxError::Xml(_))));
+
+        // 3. Cyclic StyleSheets & cyclic BackPages broken cleanly with Report notes.
+        let mut zw = ZipWriter::new(Vec::new());
+        zw.add(
+            "_rels/.rels",
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/document" Target="visio/document.xml"/></Relationships>"#,
+        ).unwrap();
+        zw.add(
+            "visio/document.xml",
+            br#"<?xml version="1.0"?><VisioDocument xmlns="http://schemas.microsoft.com/office/visio/2012/main"><StyleSheets><StyleSheet ID="1" LineStyle="2" FillStyle="2" TextStyle="2"/><StyleSheet ID="2" LineStyle="1" FillStyle="1" TextStyle="1"/></StyleSheets></VisioDocument>"#,
+        ).unwrap();
+        zw.add(
+            "visio/_rels/document.xml.rels",
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/pages" Target="pages/pages.xml"/></Relationships>"#,
+        ).unwrap();
+        zw.add(
+            "visio/pages/pages.xml",
+            br#"<?xml version="1.0"?><Pages xmlns="http://schemas.microsoft.com/office/visio/2012/main"><Page ID="1" Name="A" Background="1" BackPage="2"/><Page ID="2" Name="B" Background="1" BackPage="1"/></Pages>"#,
+        ).unwrap();
+        let b = zw.finish().unwrap();
+        let (doc, loaded) = read(&b).expect("cycles broken cleanly");
+        assert!(doc.style_sheets.iter().all(|s| s.line_style.is_none()));
+        assert!(doc.pages.iter().all(|p| p.back_page.is_none()));
+        let lines = loaded.report.lines();
+        assert!(lines.iter().any(|l| l.contains("StyleSheet")));
+        assert!(lines.iter().any(|l| l.contains("BackPage")));
+    }
+}

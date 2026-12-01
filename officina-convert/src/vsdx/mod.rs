@@ -1,0 +1,117 @@
+//! `[MS-VSDX]` Visio OPC packages (`.vsdx`, `.vssx`, `.vstx`, `.vsdm`, `.vssm`, `.vstm`)
+//! in and out (docs/spec/officina-diagram.md §4.3, §5.1–§5.3, §9 D3).
+//!
+//! `read` compiles only under `feature = "read"` (inside the sandboxed
+//! `officina-convert` worker). `write` compiles unconditionally with zero XML
+//! or image parsers so `atrium-diagram` can link `officina-convert` with
+//! `default-features = false`.
+
+#[cfg(feature = "read")]
+pub mod read;
+pub mod write;
+
+#[cfg(feature = "read")]
+pub use read::{read, read_stencil, Loaded, VsdxError};
+pub use write::{write, write_kind, write_stencil, write_stencil_kind};
+
+/// Visio 2013+ main XML namespace (`[MS-VSDX]`).
+pub const NS_VISIO_2012: &str = "http://schemas.microsoft.com/office/visio/2012/main";
+/// Baseline `[MS-VSDX]` 2011 core XML namespace.
+pub const NS_VISIO_2011: &str = "http://schemas.microsoft.com/office/visio/2011/1/core";
+/// OOXML relationships attribute namespace (`xmlns:r`).
+pub const NS_REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+/// OPC package relationships namespace.
+pub const NS_PKG_REL: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+/// OPC content types namespace.
+pub const NS_CT: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
+/// DrawingML namespace (theme part).
+pub const NS_DRAWINGML: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+
+pub const REL_DOCUMENT: &str = "http://schemas.microsoft.com/visio/2010/relationships/document";
+pub const REL_PAGES: &str = "http://schemas.microsoft.com/visio/2010/relationships/pages";
+pub const REL_PAGE: &str = "http://schemas.microsoft.com/visio/2010/relationships/page";
+pub const REL_MASTERS: &str = "http://schemas.microsoft.com/visio/2010/relationships/masters";
+pub const REL_MASTER: &str = "http://schemas.microsoft.com/visio/2010/relationships/master";
+pub const REL_WINDOWS: &str = "http://schemas.microsoft.com/visio/2010/relationships/windows";
+pub const REL_COMMENTS: &str = "http://schemas.microsoft.com/visio/2010/relationships/comments";
+pub const REL_CONNECTIONS: &str = "http://schemas.microsoft.com/visio/2010/relationships/connections";
+pub const REL_RECORDSETS: &str = "http://schemas.microsoft.com/visio/2010/relationships/recordsets";
+pub const REL_THEME: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme";
+pub const REL_IMAGE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
+pub const REL_CORE_PROPS: &str = "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties";
+pub const REL_VBA: &str = "http://schemas.microsoft.com/office/2006/relationships/vbaProject";
+
+pub const CT_DRAWING: &str = "application/vnd.ms-visio.drawing.main+xml";
+pub const CT_STENCIL: &str = "application/vnd.ms-visio.stencil.main+xml";
+pub const CT_TEMPLATE: &str = "application/vnd.ms-visio.template.main+xml";
+pub const CT_DRAWING_MACRO: &str = "application/vnd.ms-visio.drawing.macroEnabled.main+xml";
+pub const CT_STENCIL_MACRO: &str = "application/vnd.ms-visio.stencil.macroEnabled.main+xml";
+pub const CT_TEMPLATE_MACRO: &str = "application/vnd.ms-visio.template.macroEnabled.main+xml";
+pub const CT_PAGES: &str = "application/vnd.ms-visio.pages+xml";
+pub const CT_PAGE: &str = "application/vnd.ms-visio.page+xml";
+pub const CT_MASTERS: &str = "application/vnd.ms-visio.masters+xml";
+pub const CT_MASTER: &str = "application/vnd.ms-visio.master+xml";
+pub const CT_WINDOWS: &str = "application/vnd.ms-visio.windows+xml";
+pub const CT_COMMENTS: &str = "application/vnd.ms-visio.comments+xml";
+pub const CT_THEME: &str = "application/vnd.openxmlformats-officedocument.theme+xml";
+pub const CT_CORE_PROPS: &str = "application/vnd.openxmlformats-package.core-properties+xml";
+pub const CT_VBA: &str = "application/vnd.ms-office.vbaProject";
+
+/// Visio OPC package variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VsdxKind {
+    Vsdx,
+    Vssx,
+    Vstx,
+    Vsdm,
+    Vssm,
+    Vstm,
+}
+
+impl VsdxKind {
+    pub const fn main_content_type(self) -> &'static str {
+        match self {
+            Self::Vsdx => CT_DRAWING,
+            Self::Vssx => CT_STENCIL,
+            Self::Vstx => CT_TEMPLATE,
+            Self::Vsdm => CT_DRAWING_MACRO,
+            Self::Vssm => CT_STENCIL_MACRO,
+            Self::Vstm => CT_TEMPLATE_MACRO,
+        }
+    }
+
+    pub const fn is_macro_enabled(self) -> bool {
+        matches!(self, Self::Vsdm | Self::Vssm | Self::Vstm)
+    }
+
+    pub const fn is_stencil(self) -> bool {
+        matches!(self, Self::Vssx | Self::Vssm)
+    }
+
+    pub fn from_content_type(ct: &str) -> Self {
+        let lower = ct.to_ascii_lowercase();
+        if lower.contains("stencil.macroenabled") {
+            Self::Vssm
+        } else if lower.contains("stencil") {
+            Self::Vssx
+        } else if lower.contains("template.macroenabled") {
+            Self::Vstm
+        } else if lower.contains("template") {
+            Self::Vstx
+        } else if lower.contains("macroenabled") {
+            Self::Vsdm
+        } else {
+            Self::Vsdx
+        }
+    }
+}
+
+/// Returns `true` if `path` or `content_type` belongs to an inert VBA project or signature.
+pub(crate) fn is_vba_part(path: &str, content_type: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    let ct = content_type.to_ascii_lowercase();
+    p.ends_with("vbaproject.bin")
+        || p.contains("vbaprojectsignature")
+        || p.ends_with("vbaproject.bin.rels")
+        || ct.contains("vbaproject")
+}
