@@ -973,6 +973,12 @@ impl Tier2Backend {
             .insert(pipeline_id.raw(), shader_id);
     }
 
+    /// Whether `pipeline_id` currently has a bound Tier-2 fragment shader.
+    pub fn has_pipeline_shader(&self, pipeline_id: ResourceId) -> bool {
+        self.pipeline_shaders.lock().unwrap()
+            .contains_key(&pipeline_id.raw())
+    }
+
     /// Associate a pipeline ResourceId with its Tier-2 vertex
     /// shader. The frame-walker uses both the VS + FS bindings
     /// when dispatching a `Draw` against `fill_image_triangle`.

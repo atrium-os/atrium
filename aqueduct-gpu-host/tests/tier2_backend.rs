@@ -11,6 +11,20 @@ use atrium_spv_loader::LoaderConfig;
 use tempfile::TempDir;
 
 fn locate_compile_binary() -> PathBuf {
+    if let Some(p) = std::env::var_os("ATRIUM_SPV_COMPILE") {
+        let p = PathBuf::from(p);
+        assert!(p.exists(),
+            "ATRIUM_SPV_COMPILE binary not found at {}", p.display());
+        return p;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("atrium-spv-compile");
+            if sibling.exists() {
+                return sibling;
+            }
+        }
+    }
     // Sibling crate's own target dir, found from this crate's
     // manifest dir (robust to cargo's build-dir layout).
     let mut p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -196,7 +210,7 @@ fn tier2_backend_submit_frame_no_bound_pipeline_leaves_image_unchanged() {
 #[test]
 fn session_pipeline_create_auto_binds_tier2_shader() {
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use aqueduct::Connection;
     use aqueduct_gpu::ClientKind;
@@ -214,15 +228,15 @@ fn session_pipeline_create_auto_binds_tier2_shader() {
     let backend = Arc::new(Tier2Backend::new(registry.clone()));
     let backend_dyn: Arc<dyn Backend> = backend.clone();
 
-    let sock = std::env::temp_dir().join(format!(
-        "atrium-tier2-session-{}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&sock);
+    let sock_dir = TempDir::new().unwrap();
+    let sock = sock_dir.path().join("tier2-session.sock");
 
+    // Listener::bind synchronously binds and listens on the Unix socket before
+    // spawning accept_loop, so connect below is immediately valid.
     let listener = Listener::bind(&sock, backend_dyn)
         .unwrap()
         .with_tier2_registry(registry.clone());
     let server_thread = thread::spawn(move || { let _ = listener.accept_loop(); });
-    thread::sleep(Duration::from_millis(50));
 
     // Build a fragment shader the registry can compile.
     let spirv = build_constant_color_spirv([0.9, 0.1, 0.4, 1.0]);
@@ -252,15 +266,21 @@ fn session_pipeline_create_auto_binds_tier2_shader() {
         vec![],
     ).unwrap();
 
-    // Give the daemon a beat to process.
+    // Wait deterministically (bounded poll) for the session thread to finish
+    // processing OP_GPU_PIPELINE_CREATE and bind the Tier-2 shader.
     drop(client);
-    thread::sleep(Duration::from_millis(50));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !backend.has_pipeline_shader(pipeline_id) {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for session pipeline_create auto-bind of {pipeline_id:?}",
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
 
-    // The backend's pipeline_shaders map should now hold
-    // the binding. We don't expose it directly; instead
-    // confirm by directly calling submit_frame in this
-    // thread on the same backend handle and verifying
-    // pixel output.
+    // The backend's pipeline_shaders map now holds the binding;
+    // confirm by calling submit_frame in this thread on the same
+    // backend handle and verifying pixel output.
     let image_id = aqueduct_gpu::ids::ResourceId::new(
         aqueduct_gpu::ids::IdNamespace::IcdRuntime, 0xA002);
     backend.image_created(image_id, 4, 4);

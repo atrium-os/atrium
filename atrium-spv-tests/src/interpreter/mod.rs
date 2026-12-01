@@ -636,10 +636,14 @@ impl Interpreter {
         let info = self.types.get(&ty)
             .ok_or(InterpError::BadType(ty))?;
         match info {
-            TypeInfo::Int { width, signed: _ } => {
+            TypeInfo::Int { width, signed } => {
                 let lo = op_lit(operands, 0)?;
                 let value = if *width <= 32 {
-                    lo as i64
+                    if *signed {
+                        (lo as i32) as i64
+                    } else {
+                        lo as i64
+                    }
                 } else if *width == 64 {
                     let hi = op_lit(operands, 1)?;
                     ((hi as i64) << 32) | (lo as i64 & 0xffff_ffff)
@@ -1070,34 +1074,42 @@ impl Interpreter {
             // Op{Branch,BranchConditional}.
             Op::SelectionMerge | Op::LoopMerge => Ok(()),
             // ── Float arithmetic ──────────────────────────
-            // Integer arithmetic.
-            Op::IAdd => self.eval_binop_int(inst, values, |a, b| a.wrapping_add(b)),
-            Op::ISub => self.eval_binop_int(inst, values, |a, b| a.wrapping_sub(b)),
-            Op::IMul => self.eval_binop_int(inst, values, |a, b| a.wrapping_mul(b)),
-            Op::SDiv => self.eval_binop_int(inst, values, |a, b|
-                if b == 0 { 0 } else { a.wrapping_div(b) }),
-            Op::UDiv => self.eval_binop_int(inst, values, |a, b|
-                if b == 0 { 0 } else { (a as u64).wrapping_div(b as u64) as i64 }),
-            Op::SMod => self.eval_binop_int(inst, values, |a, b|
-                if b == 0 { 0 } else { a.wrapping_rem(b) }),
-            Op::UMod => self.eval_binop_int(inst, values, |a, b|
-                if b == 0 { 0 } else { (a as u64).wrapping_rem(b as u64) as i64 }),
-            Op::SNegate => self.eval_unop_int(inst, values, |a| a.wrapping_neg()),
+            // Integer arithmetic (32-bit SPIR-V semantics).
+            Op::IAdd => self.eval_binop_int(inst, values, |a, b| (a as i32).wrapping_add(b as i32) as i64),
+            Op::ISub => self.eval_binop_int(inst, values, |a, b| (a as i32).wrapping_sub(b as i32) as i64),
+            Op::IMul => self.eval_binop_int(inst, values, |a, b| (a as i32).wrapping_mul(b as i32) as i64),
+            Op::SDiv => self.eval_binop_int(inst, values, |a, b| {
+                let (a, b) = (a as i32, b as i32);
+                if b == 0 { 0 } else { a.wrapping_div(b) as i64 }
+            }),
+            Op::UDiv => self.eval_binop_int(inst, values, |a, b| {
+                let (a, b) = (a as u32, b as u32);
+                if b == 0 { 0 } else { a.wrapping_div(b) as i64 }
+            }),
+            // SPIR-V OpSMod: floored remainder (non-zero result takes the sign of the divisor `b`).
+            Op::SMod => self.eval_binop_int(inst, values, |a, b| {
+                smod_i32(a as i32, b as i32) as i64
+            }),
+            // SPIR-V OpSRem: truncated remainder (non-zero result takes the sign of the dividend `a`).
+            Op::SRem => self.eval_binop_int(inst, values, |a, b| {
+                srem_i32(a as i32, b as i32) as i64
+            }),
+            Op::UMod => self.eval_binop_int(inst, values, |a, b| {
+                let (a, b) = (a as u32, b as u32);
+                if b == 0 { 0 } else { a.wrapping_rem(b) as i64 }
+            }),
+            Op::SNegate => self.eval_unop_int(inst, values, |a| (a as i32).wrapping_neg() as i64),
             // Integer comparisons → Bool.
-            Op::IEqual => self.eval_icmp(inst, values, |a, b| a == b),
-            Op::INotEqual => self.eval_icmp(inst, values, |a, b| a != b),
-            Op::SLessThan => self.eval_icmp(inst, values, |a, b| a < b),
-            Op::SLessThanEqual => self.eval_icmp(inst, values, |a, b| a <= b),
-            Op::SGreaterThan => self.eval_icmp(inst, values, |a, b| a > b),
-            Op::SGreaterThanEqual => self.eval_icmp(inst, values, |a, b| a >= b),
-            Op::ULessThan => self.eval_icmp(inst, values, |a, b|
-                (a as u64) <  (b as u64)),
-            Op::ULessThanEqual => self.eval_icmp(inst, values, |a, b|
-                (a as u64) <= (b as u64)),
-            Op::UGreaterThan => self.eval_icmp(inst, values, |a, b|
-                (a as u64) >  (b as u64)),
-            Op::UGreaterThanEqual => self.eval_icmp(inst, values, |a, b|
-                (a as u64) >= (b as u64)),
+            Op::IEqual => self.eval_icmp(inst, values, |a, b| (a as u32) == (b as u32)),
+            Op::INotEqual => self.eval_icmp(inst, values, |a, b| (a as u32) != (b as u32)),
+            Op::SLessThan => self.eval_icmp(inst, values, |a, b| (a as i32) < (b as i32)),
+            Op::SLessThanEqual => self.eval_icmp(inst, values, |a, b| (a as i32) <= (b as i32)),
+            Op::SGreaterThan => self.eval_icmp(inst, values, |a, b| (a as i32) > (b as i32)),
+            Op::SGreaterThanEqual => self.eval_icmp(inst, values, |a, b| (a as i32) >= (b as i32)),
+            Op::ULessThan => self.eval_icmp(inst, values, |a, b| (a as u32) < (b as u32)),
+            Op::ULessThanEqual => self.eval_icmp(inst, values, |a, b| (a as u32) <= (b as u32)),
+            Op::UGreaterThan => self.eval_icmp(inst, values, |a, b| (a as u32) > (b as u32)),
+            Op::UGreaterThanEqual => self.eval_icmp(inst, values, |a, b| (a as u32) >= (b as u32)),
             // Bitwise + shifts (i32-width SPIR-V semantics:
             // shift amount mod 32).
             Op::BitwiseAnd => self.eval_binop_int(inst, values, |a, b| a & b),
@@ -1812,6 +1824,19 @@ impl Interpreter {
     /// of same. For Vec operands, walks lanes element-by-
     /// element. Mixed-shape (one scalar, one vec) is
     /// rejected — SPIR-V doesn't allow that anyway.
+    fn normalize_int(&self, result_type: Option<Word>, val: i64) -> i64 {
+        if let Some(ty_id) = result_type {
+            if let Some(TypeInfo::Int { width: 32, signed }) = self.types.get(&ty_id) {
+                return if *signed {
+                    (val as i32) as i64
+                } else {
+                    (val as u32) as i64
+                };
+            }
+        }
+        val
+    }
+
     /// Evaluate a scalar integer binary op. Both operands
     /// must be ConstantValue::Int; result is Int.
     fn eval_binop_int(
@@ -1832,7 +1857,8 @@ impl Interpreter {
                 "int binop on non-int: {lhs:?}, {rhs:?}",
             ))),
         };
-        values.insert(result_id, ConstantValue::Int(op(la, lb)));
+        let out = self.normalize_int(inst.result_type, op(la, lb));
+        values.insert(result_id, ConstantValue::Int(out));
         Ok(())
     }
 
@@ -1852,7 +1878,8 @@ impl Interpreter {
             other => return Err(InterpError::UnsupportedOpcode(format!(
                 "int unop on non-int: {other:?}"))),
         };
-        values.insert(result_id, ConstantValue::Int(op(a)));
+        let out = self.normalize_int(inst.result_type, op(a));
+        values.insert(result_id, ConstantValue::Int(out));
         Ok(())
     }
 
@@ -2408,5 +2435,27 @@ fn constant_to_rgba(v: &ConstantValue) -> Result<RgbaF32, InterpError> {
         other => Err(InterpError::UnsupportedOutput(
             format!("output is not vec4: {other:?}"),
         )),
+    }
+}
+
+/// SPIR-V `OpSMod`: floored signed remainder (non-zero result takes the sign of `b`).
+fn smod_i32(a: i32, b: i32) -> i32 {
+    if b == 0 {
+        return 0;
+    }
+    let r = a.wrapping_rem(b);
+    if r != 0 && ((r < 0) != (b < 0)) {
+        r.wrapping_add(b)
+    } else {
+        r
+    }
+}
+
+/// SPIR-V `OpSRem`: truncated signed remainder (non-zero result takes the sign of `a`).
+fn srem_i32(a: i32, b: i32) -> i32 {
+    if b == 0 {
+        0
+    } else {
+        a.wrapping_rem(b)
     }
 }
