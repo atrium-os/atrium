@@ -121,6 +121,7 @@ impl Backend for Rdna4Backend {
             Pipeline {
                 code: slot,
                 access: kernel.access,
+                num_workgroups: kernel.num_workgroups,
             },
         );
         Ok(())

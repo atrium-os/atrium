@@ -103,6 +103,8 @@ const VK_INCOMPLETE: VkResult = 5;
 /// as an irrecoverable mismatch between caller + ICD state).
 /// Arc 125.
 const VK_ERROR_DEVICE_LOST: VkResult = -4;
+/// `VK_TIMEOUT` — returned by `vkWaitForFences` when a wait expires before signal.
+const VK_TIMEOUT: VkResult = 2;
 /// `VK_ERROR_EXTENSION_NOT_PRESENT` (-7) — returned by `vkCreateDevice`
 /// when a caller requests a device extension not advertised by the
 /// negotiated backend.
@@ -4847,7 +4849,10 @@ unsafe fn flush_host_buffers_to_daemon(dev: &AtriumDevice, only_memory: Option<u
     let mut synced = Vec::with_capacity(copies.len());
     for copy in copies {
         let Some(c) = client.as_mut() else { return false };
-        if c.write_buffer(copy.id, copy.offset, copy.bytes).is_err() { return false; }
+        if let Err(e) = c.write_buffer(copy.id, copy.offset, copy.bytes) {
+            eprintln!("atrium-vk-icd: write_buffer({:?}, off={}) failed: {e}", copy.id, copy.offset);
+            return false;
+        }
         synced.push((copy.buf_handle, copy.generation, copy.id, copy.offset, copy.end, copy.digest));
     }
     if !synced.is_empty() {
@@ -6261,16 +6266,18 @@ pub unsafe extern "C" fn vkCmdBeginRenderPass(
     // (non-depth formats) and depth (VkFormat 124..=130) so
     // multiple colour attachments are bound as MRT targets
     // rather than mis-assumed as colour[0] + depth[1].
-    let resolve_full = |view: u64| -> Option<(u64, aqueduct_gpu::ids::ResourceId, bool)> {
+    let resolve_full = |view: u64| -> Option<(u64, aqueduct_gpu::ids::ResourceId, bool, bool)> {
         let img = dev.image_views.lock().ok()
             .and_then(|v| v.get(&view).copied())?;
         let images = dev.images.lock().ok()?;
         let entry = images.get(&img)?;
         let id = entry.image_id?;
         let is_depth = (124..=130).contains(&entry.format);
-        Some((img, id, is_depth))
+        let is_srgb = matches!(entry.format, 43 | 50);
+        Some((img, id, is_depth, is_srgb))
     };
     let mut color_ids: Vec<aqueduct_gpu::ids::ResourceId> = Vec::new();
+    let mut color_srgb = false;
     let mut depth_image_id: Option<aqueduct_gpu::ids::ResourceId> = None;
     for &view in &attachments {
         if let Ok(views) = dev.image_views.lock() {
@@ -6281,8 +6288,11 @@ pub unsafe extern "C" fn vkCmdBeginRenderPass(
             }
         }
         match resolve_full(view) {
-            Some((_, id, true))  => { if depth_image_id.is_none() { depth_image_id = Some(id); } }
-            Some((_, id, false)) => color_ids.push(id),
+            Some((_, id, true, _))  => { if depth_image_id.is_none() { depth_image_id = Some(id); } }
+            Some((_, id, false, srgb)) => {
+                if color_ids.is_empty() { color_srgb = srgb; }
+                color_ids.push(id);
+            }
             None => {}
         }
     }
@@ -6299,8 +6309,9 @@ pub unsafe extern "C" fn vkCmdBeginRenderPass(
     }
     let color_image_id = color_ids.first().copied();
 
-    // Clear color: read 4 f32, quantize to RGBA8.  Clear
-    // values are laid out per attachment in the same order:
+    // Clear color: read 4 f32, quantize to RGBA8 (sRGB-encoding RGB when
+    // attachment 0 uses an sRGB format such as R8G8B8A8_SRGB / B8G8R8A8_SRGB).
+    // Clear values are laid out per attachment in the same order:
     // pClearValues[0] is the colour clear, pClearValues[1] is
     // the depth clear (VkClearValue.depthStencil.depth at
     // offset 0 of the 16-byte union).
@@ -6311,12 +6322,7 @@ pub unsafe extern "C" fn vkCmdBeginRenderPass(
         let g = std::ptr::read_unaligned(p_clears.add(4) as *const f32);
         let bl = std::ptr::read_unaligned(p_clears.add(8) as *const f32);
         let a = std::ptr::read_unaligned(p_clears.add(12) as *const f32);
-        clear_rgba8 = [
-            (r.clamp(0.0, 1.0) * 255.0) as u8,
-            (g.clamp(0.0, 1.0) * 255.0) as u8,
-            (bl.clamp(0.0, 1.0) * 255.0) as u8,
-            (a.clamp(0.0, 1.0) * 255.0) as u8,
-        ];
+        clear_rgba8 = encode_clear_rgba8(r, g, bl, a, color_srgb);
         if clear_count > 1 {
             depth_clear = std::ptr::read_unaligned(p_clears.add(16) as *const f32);
         }
@@ -6435,20 +6441,15 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
                 residency::push_unique_bounded(&mut cb.referenced_images, img_handle);
             }
         }
-        let image_id = img.and_then(|i| {
+        let (image_id, is_srgb) = img.and_then(|i| {
             dev.images.lock().ok()
-                .and_then(|m| m.get(&i).and_then(|x| x.image_id))
-        });
+                .and_then(|m| m.get(&i).map(|x| (x.image_id, matches!(x.format, 43 | 50))))
+        }).unwrap_or((None, false));
         let r  = std::ptr::read_unaligned(att.add(52) as *const f32);
         let g  = std::ptr::read_unaligned(att.add(56) as *const f32);
         let bl = std::ptr::read_unaligned(att.add(60) as *const f32);
         let a  = std::ptr::read_unaligned(att.add(64) as *const f32);
-        let clear = [
-            (r.clamp(0.0, 1.0)  * 255.0) as u8,
-            (g.clamp(0.0, 1.0)  * 255.0) as u8,
-            (bl.clamp(0.0, 1.0) * 255.0) as u8,
-            (a.clamp(0.0, 1.0)  * 255.0) as u8,
-        ];
+        let clear = encode_clear_rgba8(r, g, bl, a, is_srgb);
         (image_id, clear, load_op == 0)
     } else {
         (None, [0u8, 0, 0, 255], false)
@@ -6518,21 +6519,75 @@ pub unsafe extern "C" fn vkDestroyFence(
     }
 }
 
-/// `vkWaitForFences` — vkQueueSubmit is synchronous from the
-/// ICD's POV today, so all fences are always-signaled. Mark them
-/// signaled + return success. wait_all and timeout are ignored.
+#[inline]
+fn linear_to_srgb_u8(v: f32) -> u8 {
+    let c = v.clamp(0.0, 1.0);
+    let s = if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0 + 0.5) as u8
+}
+
+#[inline]
+fn encode_clear_rgba8(r: f32, g: f32, b: f32, a: f32, srgb: bool) -> [u8; 4] {
+    let ch = |v: f32| -> u8 {
+        if srgb {
+            linear_to_srgb_u8(v)
+        } else {
+            (v.clamp(0.0, 1.0) * 255.0) as u8
+        }
+    };
+    [ch(r), ch(g), ch(b), (a.clamp(0.0, 1.0) * 255.0) as u8]
+}
+
+unsafe fn sync_device_queue(dev: &AtriumDevice, timeout_ns: u64) -> VkResult {
+    if dev.instance.is_null()
+        || dev.fence == aqueduct_gpu::ids::ResourceId(0)
+        || dev.timeline.get() == 0
+    {
+        return VK_SUCCESS;
+    }
+    let inst = &*(dev.instance as *const AtriumInstance);
+    if inst.checked_compute {
+        return VK_SUCCESS;
+    }
+    let Some(client_mu) = inst.client.as_ref() else {
+        return VK_SUCCESS;
+    };
+    let Ok(mut c) = client_mu.lock() else {
+        eprintln!("atrium-vk-icd: sync_device_queue client lock poisoned");
+        return VK_ERROR_DEVICE_LOST;
+    };
+    match c.wait_fence(dev.fence, timeout_ns) {
+        Ok(true) => VK_SUCCESS,
+        Ok(false) => VK_TIMEOUT,
+        Err(e) => {
+            eprintln!("atrium-vk-icd: wait_fence failed: {e}");
+            VK_ERROR_DEVICE_LOST
+        }
+    }
+}
+
+/// `vkWaitForFences` — synchronize pending daemon work for non-checked
+/// queues, then mark the requested fences signaled on success.
 #[no_mangle]
 pub unsafe extern "C" fn vkWaitForFences(
     device:       VkDevice,
     fence_count:  u32,
     p_fences:     *const u64,
     _wait_all:    u32, /* VkBool32 */
-    _timeout_ns:  u64,
+    timeout_ns:   u64,
 ) -> VkResult {
     if device.is_null() || p_fences.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     let dev = &*(device as *const AtriumDevice);
+    let rc = sync_device_queue(dev, timeout_ns);
+    if rc != VK_SUCCESS {
+        return rc;
+    }
     if let Ok(mut f) = dev.fences.lock() {
         for i in 0..fence_count {
             let h = *p_fences.offset(i as isize);
@@ -7222,21 +7277,29 @@ pub unsafe extern "C" fn vkCmdPipelineBarrier2(
 /// `vkDeviceWaitIdle` — every prior vkQueueSubmit was synchronous
 /// from the ICD's POV (submit_frame returns when the daemon has
 /// queued the work; the host endpoint serializes), so this is a
-/// success no-op. Future async submit grows this into a real
-/// queue-drain.
+/// `vkDeviceWaitIdle` — synchronize pending work on the device queue.
 #[no_mangle]
 pub unsafe extern "C" fn vkDeviceWaitIdle(
-    _device: VkDevice,
+    device: VkDevice,
 ) -> VkResult {
+    if !device.is_null() {
+        return sync_device_queue(&*(device as *const AtriumDevice), u64::MAX);
+    }
     VK_SUCCESS
 }
 
-/// `vkQueueWaitIdle` — same shape as vkDeviceWaitIdle (single
-/// queue today).
+/// `vkQueueWaitIdle` — wait for the single queue's owning device to finish
+/// any pending fire-and-forget submissions.
 #[no_mangle]
 pub unsafe extern "C" fn vkQueueWaitIdle(
-    _queue: VkQueue,
+    queue: VkQueue,
 ) -> VkResult {
+    if !queue.is_null() {
+        let q = &*(queue as *const AtriumQueue);
+        if !q._device.is_null() {
+            return sync_device_queue(&*(q._device as *const AtriumDevice), u64::MAX);
+        }
+    }
     VK_SUCCESS
 }
 
@@ -7878,9 +7941,10 @@ pub unsafe extern "C" fn vkCmdCopyImageToBuffer(
     body.extend_from_slice(&src_image_layout.to_le_bytes());
     body.extend_from_slice(&region_count.to_le_bytes());
     if !p_regions.is_null() {
+        const _: () = assert!(std::mem::size_of::<ash::vk::BufferImageCopy>() == 56);
         let rb = p_regions as *const u8;
         for i in 0..region_count {
-            body.extend_from_slice(std::slice::from_raw_parts(rb.add(64 * i as usize), 56));
+            body.extend_from_slice(std::slice::from_raw_parts(rb.add(56 * i as usize), 56));
         }
     }
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::CopyImgToBuf, &body);
@@ -9523,8 +9587,14 @@ pub unsafe extern "C" fn vkInvalidateMappedMemoryRanges(
     for t in &tasks {
         match client.read_buffer(t.buffer_id, t.buf_offset, t.size) {
             Ok(bytes) => pulled.push((t.memory, t.buffer_handle, t.mem_offset, bytes)),
-            Err(_) if client.checked_compute() => return VK_ERROR_DEVICE_LOST,
-            Err(_) => {}
+            Err(e) if client.checked_compute() => {
+                eprintln!("atrium-vk-icd: read_buffer failed: {e}");
+                return VK_ERROR_DEVICE_LOST;
+            }
+            Err(e) => {
+                eprintln!("atrium-vk-icd: read_buffer({:?}, off={}, sz={}) failed: {e}",
+                    t.buffer_id, t.buf_offset, t.size);
+            }
         }
     }
     drop(client);
@@ -9687,8 +9757,9 @@ pub unsafe extern "C" fn vkQueueSubmit(
             let Ok(mut c) = client_mu.lock() else { return VK_ERROR_DEVICE_LOST; };
             dev.timeline.set(dev.timeline.get() + 1);
             let timeline = dev.timeline.get();
-            if c.submit_frame(dev.fence, snapshot, timeline).is_err() && inst.checked_compute {
-                return VK_ERROR_DEVICE_LOST;
+            if let Err(e) = c.submit_frame(dev.fence, snapshot, timeline) {
+                eprintln!("atrium-vk-icd: submit_frame failed: {e}");
+                if inst.checked_compute { return VK_ERROR_DEVICE_LOST; }
             }
             drop(c);
             mark_cmdbuf_written_buffers_dirty(dev, cb);
@@ -9785,8 +9856,9 @@ pub unsafe extern "C" fn vkQueueSubmit2(
             let Ok(mut c) = client_mu.lock() else { return VK_ERROR_DEVICE_LOST; };
             dev.timeline.set(dev.timeline.get() + 1);
             let timeline = dev.timeline.get();
-            if c.submit_frame(dev.fence, snapshot, timeline).is_err() && inst.checked_compute {
-                return VK_ERROR_DEVICE_LOST;
+            if let Err(e) = c.submit_frame(dev.fence, snapshot, timeline) {
+                eprintln!("atrium-vk-icd: submit_frame failed: {e}");
+                if inst.checked_compute { return VK_ERROR_DEVICE_LOST; }
             }
             drop(c);
             mark_cmdbuf_written_buffers_dirty(dev, cb);

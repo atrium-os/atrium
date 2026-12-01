@@ -60,6 +60,9 @@ struct OwnedDraw {
     /// Primary colour attachment is BGRA-order: store the FS's RGBA
     /// output with R/B swapped (matches the clear path + sampler).
     swap_rb: bool,
+    /// Primary colour attachment is an sRGB format: blend in linear RGB
+    /// and sRGB-encode RGB bytes on write.
+    srgb_target: bool,
     fs_main: atrium_spv_loader::FsMain,
     /// P2.3: batched span fragment entry, when the backend emitted
     /// one for this shader (`None` keeps the per-pixel path).
@@ -96,6 +99,7 @@ impl OwnedDraw {
             uses_derivatives: self.uses_derivatives,
             sample_count: self.sample_count,
             swap_rb: self.swap_rb,
+            srgb_target: self.srgb_target,
             fs_const_color: self.fs_const_color,
             fs_blend_lut: self.fs_blend_lut.as_deref(),
             fs_texblit: self.fs_texblit,
@@ -640,6 +644,24 @@ fn vk_format_to_tex_format(vk_format: u32) -> atrium_spv_runtime::TexFormat {
 fn is_bgra_tex_format(tex_format: u32) -> bool {
     use atrium_spv_runtime::TexFormat as T;
     tex_format == T::Bgra8Unorm as u32 || tex_format == T::Bgra8Srgb as u32
+}
+
+/// Convert a clear colour byte quadruple from RGBA wire order to the
+/// target attachment's storage byte order (swapping R/B for BGRA targets).
+fn clear_bytes_for_format(tex_format: u32, rgba: [u8; 4]) -> [u8; 4] {
+    if is_bgra_tex_format(tex_format) {
+        [rgba[2], rgba[1], rgba[0], rgba[3]]
+    } else {
+        rgba
+    }
+}
+
+/// True when a stored `tex_format` is an sRGB colour format
+/// (`VK_FORMAT_R8G8B8A8_SRGB` / `VK_FORMAT_B8G8R8A8_SRGB`), so linear shader
+/// outputs are sRGB-encoded on store and blended in linear RGB.
+fn is_srgb_tex_format(tex_format: u32) -> bool {
+    use atrium_spv_runtime::TexFormat as T;
+    tex_format == T::Rgba8Srgb as u32 || tex_format == T::Bgra8Srgb as u32
 }
 
 /// Bytes per texel for a colour `VkFormat`'s native storage:
@@ -1340,7 +1362,7 @@ impl Tier2Backend {
                             if let Some(img) = self.images.lock().unwrap()
                                 .get_mut(&(target_id.raw() as u64))
                             {
-                                fill_rgba8(&mut img.pixels, rgba);
+                                fill_rgba8(&mut img.pixels, clear_bytes_for_format(img.tex_format, rgba));
                             }
                         } else {
                             state.clear_color = None;
@@ -1383,6 +1405,17 @@ impl Tier2Backend {
                     Err(e) => log::warn!("malformed BindIndexBuf: {e}"),
                 },
                 FrameOp::BindDescriptors => {
+                    // Replace set-0 bindings when descriptor set 0 is bound so
+                    // an earlier draw's sampler/UBO/SSBO bindings never leak
+                    // into a subsequent draw (e.g. texture -> path).
+                    let set_index = if body.len() >= 4 {
+                        u32::from_le_bytes(body[0..4].try_into().unwrap())
+                    } else { 0 };
+                    if set_index == 0 {
+                        state.bound_textures.clear();
+                        state.bound_uniforms.clear();
+                        state.bound_storage_buffers.clear();
+                    }
                     // Graphics-side: stash COMBINED_IMAGE_SAMPLER
                     // and UNIFORM_BUFFER bindings.  dispatch_draw
                     // consults each to build the uniforms-buffer
@@ -1660,7 +1693,7 @@ impl Tier2Backend {
                             let mut images = self.images.lock().unwrap();
                             for &eid in &ids {
                                 if let Some(img) = images.get_mut(&(eid as u64)) {
-                                    fill_rgba8(&mut img.pixels, rgba);
+                                    fill_rgba8(&mut img.pixels, clear_bytes_for_format(img.tex_format, rgba));
                                 }
                             }
                         }
@@ -1879,10 +1912,10 @@ impl Tier2Backend {
         // Primary colour attachment R/B order: a BGRA target needs
         // the FS's RGBA output swapped on store (matches the clear
         // path + sampler).  Looked up once per draw.
-        let swap_rb = self.images.lock().ok()
+        let (swap_rb, srgb_target) = self.images.lock().ok()
             .and_then(|m| m.get(&(target_id.raw() as u64))
-                .map(|i| is_bgra_tex_format(i.tex_format)))
-            .unwrap_or(false);
+                .map(|i| (is_bgra_tex_format(i.tex_format), is_srgb_tex_format(i.tex_format))))
+            .unwrap_or((false, false));
         // Rasterizer-discard short-circuit.  Pipeline static
         // wins by default; the cmdbuf can override via
         // `vkCmdSetRasterizerDiscardEnable`.  When discard is
@@ -2196,6 +2229,20 @@ impl Tier2Backend {
         // here so `mip_descs` raw pointers survive the
         // per-triangle loop.  Index = position in `td`.
         let mip_desc_arrays: Vec<Vec<atrium_spv_runtime::TexDesc>>;
+        let vs_uniforms_buf: Vec<u8> = if !state.bound_uniforms.is_empty() {
+            let lowest_binding = state.bound_uniforms.keys().min().copied().unwrap_or(0);
+            let buffer_id = state.bound_uniforms[&lowest_binding];
+            let ubo_bytes = self.buffers.lock().unwrap()
+                .get(&buffer_id).map(|b| b.bytes.clone())
+                .unwrap_or_default();
+            if ubo_bytes.is_empty() {
+                log::warn!("Draw target={target_id}: UBO buffer {buffer_id} \
+                            not registered or empty; binding {lowest_binding}");
+            }
+            ubo_bytes
+        } else {
+            Vec::new()
+        };
         let uniforms_buf: Vec<u8>;
         if !state.bound_textures.is_empty() {
             // Sort the snapshot by binding so per-binding
@@ -2296,37 +2343,11 @@ impl Tier2Backend {
                 }
             }
             uniforms_buf = buf;
-        } else if !state.bound_uniforms.is_empty() {
-            // UBO-only path: copy the lowest-numbered binding's
-            // buffer bytes into the uniforms scratch.  The
-            // backend resolves StorageClass::Uniform to
-            // params[1] (= scratch ptr); OpAccessChain through
-            // the Block adds member offsets within the data.
-            // Restricted to one UBO + no textures in v1 -- the
-            // two share the prefix of the same scratch and a
-            // proper layout discipline (UBO data lives after
-            // the per-binding descriptor table) is its own arc.
-            tex_descs = Vec::new();
-            sampler_descs = Vec::new();
-            let lowest_binding = state.bound_uniforms.keys().min().copied().unwrap_or(0);
-            let buffer_id = state.bound_uniforms[&lowest_binding];
-            let ubo_bytes = self.buffers.lock().unwrap()
-                .get(&buffer_id).map(|b| b.bytes.clone())
-                .unwrap_or_default();
-            if ubo_bytes.is_empty() {
-                log::warn!("Draw target={target_id}: UBO buffer {buffer_id} \
-                            not registered or empty; binding {lowest_binding}");
-            }
-            uniforms_buf = ubo_bytes;
-            mip_desc_arrays = Vec::new();
         } else if fs_derivatives {
-            // No textures + no UBO, but the FS calls
-            // `atrium_deriv` (loaded from uniforms + offset 72).
-            // The backend dereferences a helper pointer there, so
-            // we must hand it a buffer with the helper table even
-            // though there are no descriptors.  `descriptor_table_
-            // buffer(0)` is sized to UNIFORMS_DESC_BASE (>= 80),
-            // and `write_helper_pointers` fills bytes 0..80.
+            // No textures, and the FS calls `atrium_deriv` (loaded
+            // from uniforms + offset 72).  Even when a UBO is bound
+            // for the VS (`vs_uniforms_buf` already holds those bytes),
+            // the FS requires the 80-byte helper table at `uniforms`.
             tex_descs = Vec::new();
             sampler_descs = Vec::new();
             mip_desc_arrays = Vec::new();
@@ -2347,6 +2368,13 @@ impl Tier2Backend {
                 );
             }
             uniforms_buf = buf;
+        } else if !state.bound_uniforms.is_empty() {
+            // UBO-only path: reuse the UBO bytes snapshotted into
+            // `vs_uniforms_buf` for the FS as well.
+            tex_descs = Vec::new();
+            sampler_descs = Vec::new();
+            uniforms_buf = vs_uniforms_buf.clone();
+            mip_desc_arrays = Vec::new();
         } else {
             tex_descs = Vec::new();
             sampler_descs = Vec::new();
@@ -2456,6 +2484,7 @@ impl Tier2Backend {
                 depth_write,
                 depth_compare_op: eff_depth_cmp,
                 instance_index,
+                srgb_target,
             };
             let db_ref: Option<&mut [f32]> = if !depth_enabled {
                 None
@@ -2490,6 +2519,7 @@ impl Tier2Backend {
                 depth_write,
                 depth_compare_op: eff_depth_cmp,
                 instance_index,
+                srgb_target,
             };
             let db_ref: Option<&mut [f32]> = if !depth_enabled {
                 None
@@ -2545,6 +2575,7 @@ impl Tier2Backend {
                 blend_extra: &state.blend_extra,
                 varying_f32_count,
                 uniforms: &uniforms_buf,
+                vs_uniforms: &vs_uniforms_buf,
                 viewport: dt_viewport,
                 scissor: dt_scissor,
                 cull_mode: state.cull_mode_override.unwrap_or(raster.cull_mode),
@@ -2562,6 +2593,8 @@ impl Tier2Backend {
                 instance_index,
                 primitive_id: t as u32,
                 fs_writes_depth,
+                swap_rb,
+                srgb_target,
                 vs_storage_table: vs_ssbo_table.as_ref()
                     .map_or(0, |t| t.as_ptr() as usize),
                 ..Default::default()
@@ -2596,7 +2629,7 @@ impl Tier2Backend {
             let fs_blend_lut = fs_const_color.filter(|_| raster.blend.enable)
                 .and_then(|cc| {
                     let src = if swap_rb { [cc[2], cc[1], cc[0], cc[3]] } else { cc };
-                    build_blend_lut(&raster.blend, src)
+                    build_blend_lut(&raster.blend, src, srgb_target)
                 });
             // Merge const-fill axis-aligned quads into single rect setups
             // (single coverage, no per-triangle dispatch).  Gated to const +
@@ -2632,6 +2665,7 @@ impl Tier2Backend {
                 uses_derivatives: fs_derivatives,
                 sample_count,
                 swap_rb,
+                srgb_target,
                 fs_main,
                 fs_const_color,
                 fs_blend_lut,
@@ -3050,8 +3084,10 @@ impl Tier2Backend {
             for (binding, bytes) in stash.drain() {
                 let i = binding as usize;
                 if let Some(buf) = per_binding.get_mut(i) {
-                    let n = bytes.len().min(buf.len());
-                    buf[..n].copy_from_slice(&bytes[..n]);
+                    if bytes.len() > buf.len() {
+                        buf.resize(bytes.len(), 0);
+                    }
+                    buf[..bytes.len()].copy_from_slice(&bytes);
                 }
             }
         }
@@ -3113,6 +3149,7 @@ impl Tier2Backend {
                     let out_ptr = out_addr as *mut u8;
                     let uni_ptr = uni_addr as *const u8;
                     let pc_ptr  = pc_addr  as *const u8;
+                    atrium_spv_runtime::set_thread_num_workgroups([gx_n, gy_n, gz_n]);
                     // This thread's private workgroup scratch.
                     let mut wg_buf: Vec<u8> = vec![0u8; wg_bytes];
                     for widx in lo..hi {
@@ -3189,6 +3226,8 @@ impl Tier2Backend {
                                             let barrier = barrier.clone();
                                             ws.spawn(move || {
                                                 atrium_spv_runtime::set_thread_barrier(barrier);
+                                                atrium_spv_runtime::set_thread_num_workgroups(
+                                                    [gx_n, gy_n, gz_n]);
                                                 // SAFETY: same as the
                                                 // serial arm above;
                                                 // additionally, the
@@ -3215,6 +3254,7 @@ impl Tier2Backend {
                                                         wg_a as *mut u8,
                                                     );
                                                 }
+                                                atrium_spv_runtime::clear_thread_num_workgroups();
                                                 atrium_spv_runtime::clear_thread_barrier();
                                             });
                                         }
@@ -3223,6 +3263,7 @@ impl Tier2Backend {
                             });
                         }
                     }
+                    atrium_spv_runtime::clear_thread_num_workgroups();
                 });
             }
         });
@@ -3652,10 +3693,10 @@ impl Tier2Backend {
         }
         if cmd.index_count == 0 { return; }
         // Primary colour attachment R/B order (see dispatch_draw).
-        let swap_rb = self.images.lock().ok()
+        let (swap_rb, srgb_target) = self.images.lock().ok()
             .and_then(|m| m.get(&(target_id.raw() as u64))
-                .map(|i| is_bgra_tex_format(i.tex_format)))
-            .unwrap_or(false);
+                .map(|i| (is_bgra_tex_format(i.tex_format), is_srgb_tex_format(i.tex_format))))
+            .unwrap_or((false, false));
         // Rasterizer-discard short-circuit (same shape as
         // dispatch_draw -- see comment there).
         let pipeline_discard = state.raster
@@ -3988,6 +4029,8 @@ impl Tier2Backend {
                 instance_index,
                 primitive_id: prim_idx as u32,
                 fs_writes_depth,
+                swap_rb,
+                srgb_target,
                 ..Default::default()
             };
             match self.registry.build_triangle_setups(
@@ -4015,7 +4058,7 @@ impl Tier2Backend {
             let fs_blend_lut = fs_const_color.filter(|_| raster.blend.enable)
                 .and_then(|cc| {
                     let src = if swap_rb { [cc[2], cc[1], cc[0], cc[3]] } else { cc };
-                    build_blend_lut(&raster.blend, src)
+                    build_blend_lut(&raster.blend, src, srgb_target)
                 });
             if fs_const_color.is_some() && sample_count == 1
                 && state.extra_color_targets.is_empty()
@@ -4035,6 +4078,7 @@ impl Tier2Backend {
                 uses_derivatives: false,
                 sample_count,
                 swap_rb,
+                srgb_target,
                 fs_main,
                 fs_const_color,
                 fs_blend_lut,

@@ -102,6 +102,17 @@ impl Kernel {
         self.bin.abi.push
     }
 
+    /// True if the compute kernel reads `gl_NumWorkGroups`.
+    pub fn uses_num_workgroups(&self) -> bool {
+        self.bin.abi.num_workgroups
+    }
+
+    /// First user SGPR carrying `(num_workgroups.x, .y, .z)` when the kernel
+    /// reads `gl_NumWorkGroups`, matching [`atrium_rdna4_compiler::Abi::num_workgroups_sgpr`].
+    pub fn num_workgroups_sgpr(&self) -> Option<u8> {
+        self.bin.abi.num_workgroups_sgpr()
+    }
+
     /// Workgroup size.
     pub fn local_size(&self) -> [u32; 3] {
         self.bin.local_size
@@ -143,6 +154,10 @@ impl Kernel {
             let va = push_va.ok_or_else(|| Error::Binding("kernel reads push constants but no push block address was given".into()))?;
             user.extend([va as u32, (va >> 32) as u32]);
         }
+        if self.bin.abi.num_workgroups {
+            user.extend(groups);
+        }
+        debug_assert_eq!(user.len(), usize::from(self.bin.abi.user_sgprs()));
         Ok(Dispatch {
             shader_va: code_va,
             vgprs: self.bin.vgprs,

@@ -8,6 +8,7 @@ pub(super) const MAX_FRAME: u32 = 64 << 10;
 pub(super) struct Pipeline {
     pub code: u32,
     pub access: Access,
+    pub num_workgroups: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Access {
@@ -93,10 +94,14 @@ pub(super) fn plan(
             }
             FrameOp::BindDescriptors => target = Some(descriptor(data, &buffer)?),
             FrameOp::Dispatch => {
-                if data != [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0] {
-                    return Err("native dispatch requires one workgroup".into());
+                let [gx, gy, gz] = words(data)?;
+                if gx == 0 || gy == 0 || gz == 0 {
+                    return Err("native dispatch workgroup count must be non-zero".into());
                 }
                 let p = pipeline.ok_or("missing native compute pipeline")?;
+                if !p.num_workgroups && [gx, gy, gz] != [1, 1, 1] {
+                    return Err("native dispatch requires one workgroup".into());
+                }
                 let window = target.ok_or("missing native storage descriptor")?;
                 let Access::Store(end_byte) = p.access else {
                     return Err("expected complete retained frame".into());
@@ -108,10 +113,15 @@ pub(super) fn plan(
                 if records.len() >= limits::MAX_DISPATCHES * 3 * OP_RECORD {
                     return Err("too many native dispatches".into());
                 }
-                let sgprs = [2, va as u32, (va >> 32) as u32];
+                let va_lo = va as u32;
+                let va_hi = (va >> 32) as u32;
                 records.extend(record(op::BIND_CODE, &[p.code]));
-                records.extend(record(op::USER_SGPRS, &sgprs));
-                records.extend(record(op::DISPATCH, &[1, 1, 1, 0, 0, 0]));
+                if p.num_workgroups {
+                    records.extend(record(op::USER_SGPRS, &[5, va_lo, va_hi, gx, gy, gz]));
+                } else {
+                    records.extend(record(op::USER_SGPRS, &[2, va_lo, va_hi]));
+                }
+                records.extend(record(op::DISPATCH, &[gx, gy, gz, 0, 0, 0]));
             }
             _ => return Err(format!("unsupported native frame operation {cmd:?}")),
         }

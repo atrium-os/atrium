@@ -457,9 +457,14 @@ impl Tier2Registry {
         let fs_main = fs_loaded.entry_points.fs_main
             .ok_or(Tier2ExecError::NotAFragmentShader)?;
 
-        let uni_ptr = if draw.uniforms.is_empty() {
+        let vs_uni_slice = if draw.vs_uniforms.is_empty() {
+            draw.uniforms
+        } else {
+            draw.vs_uniforms
+        };
+        let uni_ptr = if vs_uni_slice.is_empty() {
             std::ptr::null()
-        } else { draw.uniforms.as_ptr() };
+        } else { vs_uni_slice.as_ptr() };
         let pc_ptr = if draw.push_constants.is_empty() {
             std::ptr::null()
         } else { draw.push_constants.as_ptr() };
@@ -630,13 +635,14 @@ impl Tier2Registry {
                 Some(v) => (v.x, v.y, v.width, v.height),
                 None    => (0.0,  0.0,  fw,        fh),
             };
+            let snap_subpixel = |v: f32| (v * 256.0).round() * (1.0 / 256.0);
             let screen: [(f32, f32); 3] = [
-                (vp_x + (ndc[0][0] + 1.0) * 0.5 * vp_w,
-                 vp_y + (ndc[0][1] + 1.0) * 0.5 * vp_h),
-                (vp_x + (ndc[1][0] + 1.0) * 0.5 * vp_w,
-                 vp_y + (ndc[1][1] + 1.0) * 0.5 * vp_h),
-                (vp_x + (ndc[2][0] + 1.0) * 0.5 * vp_w,
-                 vp_y + (ndc[2][1] + 1.0) * 0.5 * vp_h),
+                (snap_subpixel(vp_x + (ndc[0][0] + 1.0) * 0.5 * vp_w),
+                 snap_subpixel(vp_y + (ndc[0][1] + 1.0) * 0.5 * vp_h)),
+                (snap_subpixel(vp_x + (ndc[1][0] + 1.0) * 0.5 * vp_w),
+                 snap_subpixel(vp_y + (ndc[1][1] + 1.0) * 0.5 * vp_h)),
+                (snap_subpixel(vp_x + (ndc[2][0] + 1.0) * 0.5 * vp_w),
+                 snap_subpixel(vp_y + (ndc[2][1] + 1.0) * 0.5 * vp_h)),
             ];
 
             // Step 4: attr/w per varying lane.
@@ -772,6 +778,11 @@ impl Tier2Registry {
                 draw_idx: 0,
                 rect: None,
                 rect_uv: None,
+                top_left: [
+                    is_top_left_edge(b, c, total_edge > 0.0),
+                    is_top_left_edge(c, a, total_edge > 0.0),
+                    is_top_left_edge(a, b, total_edge > 0.0),
+                ],
             };
 
             setups.push(setup);
@@ -1134,17 +1145,17 @@ impl Tier2Registry {
             let abs = &draw.blend_state;
             let am = abs.write_mask;
             let dst = [
-                pixels[idx]     as f32 / 255.0,
-                pixels[idx + 1] as f32 / 255.0,
-                pixels[idx + 2] as f32 / 255.0,
+                decode_dst_channel(pixels[idx],     0, draw.srgb_target),
+                decode_dst_channel(pixels[idx + 1], 1, draw.srgb_target),
+                decode_dst_channel(pixels[idx + 2], 2, draw.srgb_target),
                 pixels[idx + 3] as f32 / 255.0,
             ];
             let final_color = if abs.enable {
                 apply_blend(abs, out_color, dst)
             } else { out_color };
-            if am.r { pixels[idx]     = f32_to_u8(final_color[0]); }
-            if am.g { pixels[idx + 1] = f32_to_u8(final_color[1]); }
-            if am.b { pixels[idx + 2] = f32_to_u8(final_color[2]); }
+            if am.r { pixels[idx]     = encode_dst_channel(final_color[0], 0, draw.srgb_target); }
+            if am.g { pixels[idx + 1] = encode_dst_channel(final_color[1], 1, draw.srgb_target); }
+            if am.b { pixels[idx + 2] = encode_dst_channel(final_color[2], 2, draw.srgb_target); }
             if am.a { pixels[idx + 3] = f32_to_u8(final_color[3]); }
         }
         Ok(())
@@ -1329,17 +1340,17 @@ impl Tier2Registry {
                 let abs = &draw.blend_state;
                 let am = abs.write_mask;
                 let dst = [
-                    pixels[idx]     as f32 / 255.0,
-                    pixels[idx + 1] as f32 / 255.0,
-                    pixels[idx + 2] as f32 / 255.0,
+                    decode_dst_channel(pixels[idx],     0, draw.srgb_target),
+                    decode_dst_channel(pixels[idx + 1], 1, draw.srgb_target),
+                    decode_dst_channel(pixels[idx + 2], 2, draw.srgb_target),
                     pixels[idx + 3] as f32 / 255.0,
                 ];
                 let final_color = if abs.enable {
                     apply_blend(abs, out_color, dst)
                 } else { out_color };
-                if am.r { pixels[idx]     = f32_to_u8(final_color[0]); }
-                if am.g { pixels[idx + 1] = f32_to_u8(final_color[1]); }
-                if am.b { pixels[idx + 2] = f32_to_u8(final_color[2]); }
+                if am.r { pixels[idx]     = encode_dst_channel(final_color[0], 0, draw.srgb_target); }
+                if am.g { pixels[idx + 1] = encode_dst_channel(final_color[1], 1, draw.srgb_target); }
+                if am.b { pixels[idx + 2] = encode_dst_channel(final_color[2], 2, draw.srgb_target); }
                 if am.a { pixels[idx + 3] = f32_to_u8(final_color[3]); }
             }
         }
@@ -1375,6 +1386,9 @@ pub struct DrawPoints<'a> {
     pub depth_compare_op: CompareOp,
     /// `gl_InstanceIndex` value for the VS.
     pub instance_index: u32,
+    /// When `true`, attachment 0 uses an sRGB colour format: decode dst RGB
+    /// to linear before blending and encode final RGB back to sRGB on store.
+    pub srgb_target: bool,
 }
 
 /// Compute the depth-bias offset for one triangle per
@@ -1520,6 +1534,29 @@ fn edge_fn(a: (f32, f32), b: (f32, f32), p: (f32, f32)) -> f32 {
     (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0)
 }
 
+#[inline(always)]
+fn is_top_left_edge(p: (f32, f32), q: (f32, f32), ccw: bool) -> bool {
+    let (p, q) = if ccw { (p, q) } else { (q, p) };
+    (p.1 == q.1 && q.0 > p.0) || q.1 < p.1
+}
+
+#[inline(always)]
+fn edges_inside(we0: f32, we1: f32, we2: f32, total_edge: f32, top_left: [bool; 3]) -> bool {
+    if total_edge > 0.0 {
+        let ok0 = if top_left[0] { we0 >= 0.0 } else { we0 > 0.0 };
+        let ok1 = if top_left[1] { we1 >= 0.0 } else { we1 > 0.0 };
+        let ok2 = if top_left[2] { we2 >= 0.0 } else { we2 > 0.0 };
+        ok0 && ok1 && ok2
+    } else if total_edge < 0.0 {
+        let ok0 = if top_left[0] { we0 <= 0.0 } else { we0 < 0.0 };
+        let ok1 = if top_left[1] { we1 <= 0.0 } else { we1 < 0.0 };
+        let ok2 = if top_left[2] { we2 <= 0.0 } else { we2 < 0.0 };
+        ok0 && ok1 && ok2
+    } else {
+        false
+    }
+}
+
 /// Read-only per-triangle setup shared across all
 /// parallel stripe tasks (R.7).  All fields are Send +
 /// Sync.
@@ -1616,6 +1653,11 @@ pub(crate) struct TriangleSetup {
     /// `(x0,y0)` and `(x1,y1)` corners.  UV is axis-aligned + affine over
     /// the rect, so per-pixel UV needs no barycentric / perspective work.
     pub(crate) rect_uv: Option<[f32; 4]>,
+    /// Vulkan top-left tie-breaker flags for edges (b->c, c->a, a->b): when
+    /// `true`, an edge value of `0.0` counts as inside; when `false`, `0.0`
+    /// is outside so shared diagonals and right/bottom edges are not double-
+    /// or over-drawn.
+    pub(crate) top_left: [bool; 3],
 }
 
 /// One stripe's mutable working set for R.7's per-stripe
@@ -1754,6 +1796,7 @@ struct CFast<'a> {
     opaque_u8: Option<[u8; 4]>,
     lut: Option<&'a [[u8; 256]; 4]>,
     blend: BlendState,
+    srgb: bool,
 }
 
 impl<'a> CFast<'a> {
@@ -1761,11 +1804,14 @@ impl<'a> CFast<'a> {
         let cc = draw.fs_const_color.unwrap();
         let src = if draw.swap_rb { [cc[2], cc[1], cc[0], cc[3]] } else { cc };
         let opaque_u8 = if !draw.blend_state.enable {
-            Some([f32_to_u8(src[0]), f32_to_u8(src[1]),
-                  f32_to_u8(src[2]), f32_to_u8(src[3])])
+            Some([encode_dst_channel(src[0], 0, draw.srgb_target),
+                  encode_dst_channel(src[1], 1, draw.srgb_target),
+                  encode_dst_channel(src[2], 2, draw.srgb_target),
+                  f32_to_u8(src[3])])
         } else { None };
         CFast { src, wm: draw.blend_state.write_mask, opaque_u8,
-                lut: draw.fs_blend_lut, blend: draw.blend_state }
+                lut: draw.fs_blend_lut, blend: draw.blend_state,
+                srgb: draw.srgb_target }
     }
 
     /// Fill a contiguous run of `count` covered pixels from byte offset
@@ -1868,15 +1914,15 @@ impl<'a> CFast<'a> {
             return;
         }
         let dst = [
-            pixels[idx]     as f32 / 255.0,
-            pixels[idx + 1] as f32 / 255.0,
-            pixels[idx + 2] as f32 / 255.0,
+            decode_dst_channel(pixels[idx],     0, self.srgb),
+            decode_dst_channel(pixels[idx + 1], 1, self.srgb),
+            decode_dst_channel(pixels[idx + 2], 2, self.srgb),
             pixels[idx + 3] as f32 / 255.0,
         ];
         let fin = apply_blend(&self.blend, self.src, dst);
-        if am.r { pixels[idx]     = f32_to_u8(fin[0]); }
-        if am.g { pixels[idx + 1] = f32_to_u8(fin[1]); }
-        if am.b { pixels[idx + 2] = f32_to_u8(fin[2]); }
+        if am.r { pixels[idx]     = encode_dst_channel(fin[0], 0, self.srgb); }
+        if am.g { pixels[idx + 1] = encode_dst_channel(fin[1], 1, self.srgb); }
+        if am.b { pixels[idx + 2] = encode_dst_channel(fin[2], 2, self.srgb); }
         if am.a { pixels[idx + 3] = f32_to_u8(fin[3]); }
     }
 }
@@ -2155,15 +2201,15 @@ fn rasterize_textured_rect(
             let idx = (row + px as usize) * 4;
             if idx + 4 > pixels.len() { continue; }
             let dst = [
-                pixels[idx]     as f32 / 255.0,
-                pixels[idx + 1] as f32 / 255.0,
-                pixels[idx + 2] as f32 / 255.0,
+                decode_dst_channel(pixels[idx],     0, draw.srgb_target),
+                decode_dst_channel(pixels[idx + 1], 1, draw.srgb_target),
+                decode_dst_channel(pixels[idx + 2], 2, draw.srgb_target),
                 pixels[idx + 3] as f32 / 255.0,
             ];
             let fin = if bs.enable { apply_blend(bs, src, dst) } else { src };
-            if wm.r { pixels[idx]     = f32_to_u8(fin[0]); }
-            if wm.g { pixels[idx + 1] = f32_to_u8(fin[1]); }
-            if wm.b { pixels[idx + 2] = f32_to_u8(fin[2]); }
+            if wm.r { pixels[idx]     = encode_dst_channel(fin[0], 0, draw.srgb_target); }
+            if wm.g { pixels[idx + 1] = encode_dst_channel(fin[1], 1, draw.srgb_target); }
+            if wm.b { pixels[idx + 2] = encode_dst_channel(fin[2], 2, draw.srgb_target); }
             if wm.a { pixels[idx + 3] = f32_to_u8(fin[3]); }
         }
     }
@@ -2188,8 +2234,7 @@ fn cfast_fill_row(cf: &CFast<'_>, pixels: &mut [u8], setup: &TriangleSetup,
         let we0 = edge_fn(b, c, (cx, cy));
         let we1 = edge_fn(c, a, (cx, cy));
         let we2 = edge_fn(a, b, (cx, cy));
-        (we0 >= 0.0 && we1 >= 0.0 && we2 >= 0.0)
-            || (we0 <= 0.0 && we1 <= 0.0 && we2 <= 0.0)
+        edges_inside(we0, we1, we2, setup.total_edge, setup.top_left)
     };
     let mut xl = t_min_x;
     while xl <= t_max_x && !inside(xl) { xl += 1; }
@@ -2449,9 +2494,7 @@ fn rasterize_stripe(
                 let we0 = edge_fn(b, c, (cx, cy));
                 let we1 = edge_fn(c, a, (cx, cy));
                 let we2 = edge_fn(a, b, (cx, cy));
-                let inside_pos = we0 >= 0.0 && we1 >= 0.0 && we2 >= 0.0;
-                let inside_neg = we0 <= 0.0 && we1 <= 0.0 && we2 <= 0.0;
-                let center_inside = inside_pos || inside_neg;
+                let center_inside = edges_inside(we0, we1, we2, setup.total_edge, setup.top_left);
                 if setup.total_edge == 0.0 { continue; }
 
                 // MSAA coverage: with sample_count > 1, test N
@@ -2477,8 +2520,7 @@ fn rasterize_stripe(
                         let s0 = edge_fn(b, c, (sx, sy));
                         let s1 = edge_fn(c, a, (sx, sy));
                         let s2 = edge_fn(a, b, (sx, sy));
-                        let inside = (s0 >= 0.0 && s1 >= 0.0 && s2 >= 0.0)
-                            || (s0 <= 0.0 && s1 <= 0.0 && s2 <= 0.0);
+                        let inside = edges_inside(s0, s1, s2, setup.total_edge, setup.top_left);
                         if inside { covered += 1; }
                     }
                     if covered == 0 { continue; }
@@ -2814,10 +2856,11 @@ fn rasterize_stripe(
                         draw.blend_extra.get(slot - 1).unwrap_or(&draw.blend_state)
                     };
                     let am = abs.write_mask;
+                    let slot_srgb = slot == 0 && draw.srgb_target;
                     let dst = [
-                        target[idx]     as f32 / 255.0,
-                        target[idx + 1] as f32 / 255.0,
-                        target[idx + 2] as f32 / 255.0,
+                        decode_dst_channel(target[idx],     0, slot_srgb),
+                        decode_dst_channel(target[idx + 1], 1, slot_srgb),
+                        decode_dst_channel(target[idx + 2], 2, slot_srgb),
                         target[idx + 3] as f32 / 255.0,
                     ];
                     let mut final_color = if abs.enable {
@@ -2834,9 +2877,9 @@ fn rasterize_stripe(
                                 + final_color[ch] * coverage;
                         }
                     }
-                    if am.r { target[idx]     = f32_to_u8(final_color[0]); }
-                    if am.g { target[idx + 1] = f32_to_u8(final_color[1]); }
-                    if am.b { target[idx + 2] = f32_to_u8(final_color[2]); }
+                    if am.r { target[idx]     = encode_dst_channel(final_color[0], 0, slot_srgb); }
+                    if am.g { target[idx + 1] = encode_dst_channel(final_color[1], 1, slot_srgb); }
+                    if am.b { target[idx + 2] = encode_dst_channel(final_color[2], 2, slot_srgb); }
                     if am.a { target[idx + 3] = f32_to_u8(final_color[3]); }
                 }
             }
@@ -2897,8 +2940,7 @@ fn rasterize_stripe_span(
                 let we0 = edge_fn(b, c, (cx, cy));
                 let we1 = edge_fn(c, a, (cx, cy));
                 let we2 = edge_fn(a, b, (cx, cy));
-                let inside = (we0 >= 0.0 && we1 >= 0.0 && we2 >= 0.0)
-                          || (we0 <= 0.0 && we1 <= 0.0 && we2 <= 0.0);
+                let inside = edges_inside(we0, we1, we2, setup.total_edge, setup.top_left);
                 if !inside { continue; }
                 let b0 = we0 / setup.total_edge;
                 let b1 = we1 / setup.total_edge;
@@ -2948,9 +2990,9 @@ fn rasterize_stripe_span(
                 if idx + 4 > task.pixels.len() { continue; }
                 // R/B channel indices for a BGRA attachment.
                 let (ci0, ci2) = if draw.swap_rb { (2, 0) } else { (0, 2) };
-                if wm.r { task.pixels[idx]     = f32_to_u8(out_color[lane * 4 + ci0]); }
-                if wm.g { task.pixels[idx + 1] = f32_to_u8(out_color[lane * 4 + 1]); }
-                if wm.b { task.pixels[idx + 2] = f32_to_u8(out_color[lane * 4 + ci2]); }
+                if wm.r { task.pixels[idx]     = encode_dst_channel(out_color[lane * 4 + ci0], 0, draw.srgb_target); }
+                if wm.g { task.pixels[idx + 1] = encode_dst_channel(out_color[lane * 4 + 1],   1, draw.srgb_target); }
+                if wm.b { task.pixels[idx + 2] = encode_dst_channel(out_color[lane * 4 + ci2], 2, draw.srgb_target); }
                 if wm.a { task.pixels[idx + 3] = f32_to_u8(out_color[lane * 4 + 3]); }
             }
         }
@@ -3032,8 +3074,19 @@ fn rasterize_stripe_simd(
                 - f32x8::splat(e1y) * (cx - f32x8::splat(c.0));
             let we2 = f32x8::splat(e2x) * (cy_v - f32x8::splat(a.1))
                 - f32x8::splat(e2y) * (cx - f32x8::splat(a.0));
-            let inside = (we0.simd_ge(zero) & we1.simd_ge(zero) & we2.simd_ge(zero))
-                | (we0.simd_le(zero) & we1.simd_le(zero) & we2.simd_le(zero));
+            let inside = if setup.total_edge > 0.0 {
+                let ok0 = if setup.top_left[0] { we0.simd_ge(zero) } else { we0.simd_gt(zero) };
+                let ok1 = if setup.top_left[1] { we1.simd_ge(zero) } else { we1.simd_gt(zero) };
+                let ok2 = if setup.top_left[2] { we2.simd_ge(zero) } else { we2.simd_gt(zero) };
+                ok0 & ok1 & ok2
+            } else if setup.total_edge < 0.0 {
+                let ok0 = if setup.top_left[0] { we0.simd_le(zero) } else { we0.simd_lt(zero) };
+                let ok1 = if setup.top_left[1] { we1.simd_le(zero) } else { we1.simd_lt(zero) };
+                let ok2 = if setup.top_left[2] { we2.simd_le(zero) } else { we2.simd_lt(zero) };
+                ok0 & ok1 & ok2
+            } else {
+                std::simd::Mask::splat(false)
+            };
             let inside = inside.to_array();
 
             // Const-fill fast write: skip the barycentric / oiw / depth
@@ -3142,16 +3195,16 @@ fn rasterize_stripe_simd(
                 let bs = &draw.blend_state;
                 let fin = if bs.enable {
                     let dst = [
-                        task.pixels[idx]     as f32 / 255.0,
-                        task.pixels[idx + 1] as f32 / 255.0,
-                        task.pixels[idx + 2] as f32 / 255.0,
+                        decode_dst_channel(task.pixels[idx],     0, draw.srgb_target),
+                        decode_dst_channel(task.pixels[idx + 1], 1, draw.srgb_target),
+                        decode_dst_channel(task.pixels[idx + 2], 2, draw.srgb_target),
                         task.pixels[idx + 3] as f32 / 255.0,
                     ];
                     apply_blend(bs, src, dst)
                 } else { src };
-                if wm.r { task.pixels[idx]     = f32_to_u8(fin[0]); }
-                if wm.g { task.pixels[idx + 1] = f32_to_u8(fin[1]); }
-                if wm.b { task.pixels[idx + 2] = f32_to_u8(fin[2]); }
+                if wm.r { task.pixels[idx]     = encode_dst_channel(fin[0], 0, draw.srgb_target); }
+                if wm.g { task.pixels[idx + 1] = encode_dst_channel(fin[1], 1, draw.srgb_target); }
+                if wm.b { task.pixels[idx + 2] = encode_dst_channel(fin[2], 2, draw.srgb_target); }
                 if wm.a { task.pixels[idx + 3] = f32_to_u8(fin[3]); }
             }
         }
@@ -3471,6 +3524,15 @@ pub struct DrawTriangle<'a> {
     /// TexDesc*/SamplerDesc* from `uniforms` at `UNIFORMS_DESC_BASE +
     /// binding*16`.
     pub fs_texblit: Option<u32>,
+
+    /// Separate UBO bytes for the vertex stage when both UBO and combined
+    /// image sampler descriptors are bound simultaneously.  Empty falls back
+    /// to `uniforms` for backwards compatibility with UBO-only draws.
+    pub vs_uniforms: &'a [u8],
+
+    /// When `true`, attachment 0 uses an sRGB colour format: decode dst RGB
+    /// to linear before blending and encode final RGB back to sRGB on store.
+    pub srgb_target: bool,
 }
 
 /// Per-face stencil state passed to `fill_image_triangle`.
@@ -3562,6 +3624,8 @@ impl Default for DrawTriangle<'_> {
             fs_const_color: None,
             fs_blend_lut: None,
             fs_texblit: None,
+            vs_uniforms: &[],
+            srgb_target: false,
         }
     }
 }
@@ -3902,16 +3966,56 @@ fn blend_affine(state: &BlendState, src: [f32; 4]) -> Option<([f32; 4], [f32; 4]
 /// the EXACT scalar op chain (`d/255` → `A + B*dst` → `*255 + 0.5` → u8)
 /// so a table lookup is bit-identical to the float blend.  Built once
 /// per draw (see `DrawTriangle::fs_blend_lut`).
-pub(crate) fn build_blend_lut(state: &BlendState, src: [f32; 4]) -> Option<Box<[[u8; 256]; 4]>> {
+pub(crate) fn build_blend_lut(
+    state: &BlendState,
+    src: [f32; 4],
+    srgb: bool,
+) -> Option<Box<[[u8; 256]; 4]>> {
     let (a, b) = blend_affine(state, src)?;
     let mut lut = Box::new([[0u8; 256]; 4]);
     for ch in 0..4 {
         for d in 0..256usize {
-            let dst = d as f32 / 255.0;
-            lut[ch][d] = f32_to_u8(a[ch] + b[ch] * dst);
+            let dst = decode_dst_channel(d as u8, ch, srgb);
+            lut[ch][d] = encode_dst_channel(a[ch] + b[ch] * dst, ch, srgb);
         }
     }
     Some(lut)
+}
+
+#[inline]
+fn srgb_u8_to_linear(b: u8) -> f32 {
+    static LUT: std::sync::LazyLock<[f32; 256]> = std::sync::LazyLock::new(|| {
+        std::array::from_fn(|i| {
+            let c = i as f32 / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        })
+    });
+    LUT[b as usize]
+}
+
+#[inline]
+fn linear_to_srgb_u8(v: f32) -> u8 {
+    let c = v.clamp(0.0, 1.0);
+    let s = if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0 + 0.5) as u8
+}
+
+#[inline(always)]
+fn decode_dst_channel(b: u8, ch: usize, srgb: bool) -> f32 {
+    if srgb && ch < 3 { srgb_u8_to_linear(b) } else { b as f32 / 255.0 }
+}
+
+#[inline(always)]
+fn encode_dst_channel(v: f32, ch: usize, srgb: bool) -> u8 {
+    if srgb && ch < 3 { linear_to_srgb_u8(v) } else { f32_to_u8(v) }
 }
 
 /// Saturating float-to-u8 conversion matching the standard
@@ -3971,4 +4075,27 @@ pub enum Tier2ExecError {
         /// Caller-supplied length.
         got: usize,
     },
+}
+
+#[cfg(test)]
+mod srgb_tests {
+    use super::*;
+
+    #[test]
+    fn srgb_blend_lut_differs_from_linear_and_matches_gamma_over() {
+        let state = BlendState::alpha_over();
+        let src = [0.5_f32, 0.25, 0.0, 0.5];
+        let srgb_lut = build_blend_lut(&state, src, true).expect("srgb lut");
+        let unorm_lut = build_blend_lut(&state, src, false).expect("unorm lut");
+
+        // On black destination (byte 0): sRGB encodes 0.25 -> 137 whereas linear encodes 64.
+        assert_eq!(srgb_lut[0][0], 137);
+        assert_eq!(unorm_lut[0][0], 64);
+
+        // Alpha channel is always linear (no gamma transfer on alpha).
+        assert_eq!(srgb_lut[3][0], unorm_lut[3][0]);
+
+        // Blending src=0.5 alpha=0.5 over sRGB ~0.5 linear (byte 188) yields ~0.5 linear -> 188.
+        assert!((187..=189).contains(&srgb_lut[0][188]), "got {}", srgb_lut[0][188]);
+    }
 }

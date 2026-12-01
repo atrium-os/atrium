@@ -50,6 +50,24 @@ pub struct GlyphRunBatch {
     pub glyphs: Vec<GlyphInstance>,
 }
 
+/// Per-run queue progress counters captured from a single
+/// [`HeadlessRenderer::render_to_buffer_with_progress`] execution.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RenderProgress {
+    /// Queue submissions completed (`vkQueueSubmit` + fence wait).
+    pub submissions: u32,
+    /// Compute dispatches executed across active pipelines.
+    pub compute_dispatches: u32,
+    /// Instanced graphics draws executed across active pipelines.
+    pub draw_calls: u32,
+    /// Total compute work-items submitted.
+    pub compute_nodes: u32,
+    /// Total instances drawn across all graphics pipelines.
+    pub drawn_instances: u32,
+    /// Total instances emitted by the compute pipelines as read back from counters.
+    pub counter_instances: u32,
+}
+
 /// Op-ids for atrium-core's bundled ops. Hardcoded for now; per the
 /// spec §3.4 closed registry, these are pinned. Mirrors the constants
 /// in `fresco-protocol::scene_ops::*`.
@@ -502,6 +520,14 @@ impl HeadlessRenderer {
     /// + cmd_copy_image_to_buffer, replacing the windowed path's
     /// acquire/present.
     pub fn render_to_buffer(&mut self) -> Result<()> {
+        let _ = self.render_to_buffer_with_progress()?;
+        Ok(())
+    }
+
+    /// Render one frame into the off-screen image, copy pixels into the
+    /// readback buffer, and return per-run queue progress counters.
+    pub fn render_to_buffer_with_progress(&mut self) -> Result<RenderProgress> {
+        let mut progress = RenderProgress::default();
         unsafe {
             /* Advance the command-buffer ring. If this slot has been
              * submitted before, wait on its fence — by the time the
@@ -707,6 +733,8 @@ impl HeadlessRenderer {
                         0, &[plan.compute_set], &[]);
                     let groups = (plan.n + 63) / 64;
                     self.device.cmd_dispatch(self.cmd_buffer, groups, 1, 1);
+                    progress.compute_dispatches += 1;
+                    progress.compute_nodes += plan.n;
                 }
 
                 let post = [
@@ -775,6 +803,8 @@ impl HeadlessRenderer {
                     plan.render_layout,
                     0, &[plan.render_set], &[]);
                 self.device.cmd_draw(self.cmd_buffer, 4, plan.draw_instances, 0, 0);
+                progress.draw_calls += 1;
+                progress.drawn_instances += plan.draw_instances;
             }
             self.device.cmd_end_render_pass(self.cmd_buffer);
 
@@ -816,6 +846,7 @@ impl HeadlessRenderer {
             atrium_trace::begin("guest.compute.wait_fence");
             self.device.wait_for_fences(&[self.fence], true, u64::MAX)?;
             atrium_trace::end("guest.compute.wait_fence");
+            progress.submissions = 1;
 
             /* Counter readback (verification logging — same as windowed). */
             if let Some(frame) = self.op_frames.get(&OP_ID_RECT) {
@@ -825,8 +856,13 @@ impl HeadlessRenderer {
                     self.last_logged_count = n;
                 }
             }
+            for op_id in [OP_ID_RECT, OP_ID_TEXTURE, OP_ID_PATH] {
+                if let Some(frame) = self.op_frames.get(&op_id) {
+                    progress.counter_instances += frame.read_counter();
+                }
+            }
         }
-        Ok(())
+        Ok(progress)
     }
 
     /// Width × height of the off-screen render target.

@@ -103,6 +103,7 @@ impl Backend for Reference {
             Pipeline {
                 code,
                 access: kernel.access,
+                num_workgroups: kernel.num_workgroups,
             },
         );
         s.programs.push((header, gir, machine.to_vec()));

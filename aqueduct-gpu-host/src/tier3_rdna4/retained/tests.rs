@@ -21,6 +21,7 @@ pub(in crate::tier3_rdna4) fn pipelines() -> HashMap<ResourceId, Pipeline> {
                 Pipeline {
                     code: id - 10,
                     access: Access::Retained(stage),
+                    num_workgroups: false,
                 },
             )
         })
@@ -144,6 +145,7 @@ fn checked_window_work_and_pass_order_precede_submit() {
         Pipeline {
             code: 99,
             access: Access::Store(4),
+            num_workgroups: false,
         },
     );
     assert!(plan(&encode(&mixed), &p, |_| Some(Address {

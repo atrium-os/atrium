@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 pub(super) struct Kernel {
     pub code: Vec<u8>,
     pub access: Access,
+    pub num_workgroups: bool,
 }
 
 // Keep the frontend input finite and acyclic. The post-optimization GIR
@@ -39,8 +40,11 @@ fn check_input(bytes: &[u8]) -> Result<(), String> {
     let mut pointed_types = HashMap::new();
     let mut constants = HashMap::new();
     let mut addresses = HashSet::new();
+    let mut nwg_loads = HashSet::new();
+    let mut nwg_scalars = HashSet::new();
     let mut ssbo = None;
-    let mut interface = None;
+    let mut nwg_var = None;
+    let mut interface: Vec<u32> = Vec::new();
     for inst in module.all_inst_iter() {
         if let Some(id) = inst.result_id {
             if id == 0 || id >= bound || !ids.insert(id) {
@@ -59,6 +63,9 @@ fn check_input(bytes: &[u8]) -> Result<(), String> {
         let kind = inst.class.opcode;
         let valid = match kind {
             Spv::TypeInt => matches!(operands, [LiteralBit32(32), LiteralBit32(0 | 1)]),
+            Spv::TypeVector => {
+                matches!(operands, [IdRef(t), LiteralBit32(3)] if types.get(t) == Some(&Spv::TypeInt))
+            }
             Spv::TypeVoid => operands.is_empty(),
             Spv::TypeFunction => {
                 matches!(operands, [IdRef(t)] if types.get(t) == Some(&Spv::TypeVoid))
@@ -69,10 +76,15 @@ fn check_input(bytes: &[u8]) -> Result<(), String> {
             Spv::TypeStruct => {
                 matches!(operands, [IdRef(t)] if types.get(t) == Some(&Spv::TypeRuntimeArray))
             }
-            Spv::TypePointer => {
-                matches!(operands, [rspirv::dr::Operand::StorageClass(StorageClass::StorageBuffer), IdRef(t)]
-                if matches!(types.get(t), Some(Spv::TypeInt | Spv::TypeStruct)))
-            }
+            Spv::TypePointer => match operands {
+                [rspirv::dr::Operand::StorageClass(StorageClass::StorageBuffer), IdRef(t)] => {
+                    matches!(types.get(t), Some(Spv::TypeInt | Spv::TypeStruct))
+                }
+                [rspirv::dr::Operand::StorageClass(StorageClass::Input), IdRef(t)] => {
+                    types.get(t) == Some(&Spv::TypeVector)
+                }
+                _ => false,
+            },
             Spv::Decorate => matches!(
                 operands,
                 [IdRef(_), Decoration(rspirv::spirv::Decoration::Block)]
@@ -88,6 +100,11 @@ fn check_input(bytes: &[u8]) -> Result<(), String> {
                                 | rspirv::spirv::Decoration::Binding
                         ),
                         LiteralBit32(0)
+                    ]
+                    | [
+                        IdRef(_),
+                        Decoration(rspirv::spirv::Decoration::BuiltIn),
+                        BuiltIn(spirv::BuiltIn::NumWorkgroups)
                     ]
             ),
             Spv::MemberDecorate => matches!(
@@ -116,8 +133,37 @@ fn check_input(bytes: &[u8]) -> Result<(), String> {
                     false
                 }
             }
+            Spv::Load => {
+                if let [IdRef(ptr)] = operands {
+                    let valid = Some(*ptr) == nwg_var
+                        && inst.result_type.and_then(|t| types.get(&t)) == Some(&Spv::TypeVector);
+                    if valid {
+                        nwg_loads.insert(inst.result_id.ok_or("missing load result")?);
+                    }
+                    valid
+                } else {
+                    false
+                }
+            }
+            Spv::CompositeExtract => {
+                if let [IdRef(vec_id), LiteralBit32(0 | 1 | 2)] = operands {
+                    let valid = nwg_loads.contains(vec_id)
+                        && inst.result_type.and_then(|t| types.get(&t)) == Some(&Spv::TypeInt);
+                    if valid {
+                        nwg_scalars.insert(inst.result_id.ok_or("missing extract result")?);
+                    }
+                    valid
+                } else {
+                    false
+                }
+            }
             Spv::Store => {
-                matches!(operands, [IdRef(ptr), IdRef(value)] if addresses.contains(ptr) && constants.contains_key(value))
+                matches!(
+                    operands,
+                    [IdRef(ptr), IdRef(value)]
+                        if addresses.contains(ptr)
+                            && (constants.contains_key(value) || nwg_scalars.contains(value))
+                )
             }
             Spv::Constant => {
                 if let [LiteralBit32(bits)] = operands {
@@ -136,11 +182,22 @@ fn check_input(bytes: &[u8]) -> Result<(), String> {
                 ]
             ),
             Spv::EntryPoint => {
-                if let [ExecutionModel(spirv::ExecutionModel::GLCompute), IdRef(entry), LiteralString(name), IdRef(buffer)] =
+                if let [ExecutionModel(spirv::ExecutionModel::GLCompute), IdRef(entry), LiteralString(name), rest @ ..] =
                     operands
                 {
-                    interface = Some(*buffer);
-                    *entry == function && name == "main"
+                    if *entry == function && name == "main" && !rest.is_empty() && rest.len() <= 2 {
+                        let mut ok = true;
+                        for op in rest {
+                            if let IdRef(id) = op {
+                                interface.push(*id);
+                            } else {
+                                ok = false;
+                            }
+                        }
+                        ok
+                    } else {
+                        false
+                    }
                 } else {
                     false
                 }
@@ -148,19 +205,23 @@ fn check_input(bytes: &[u8]) -> Result<(), String> {
             Spv::ExecutionMode => {
                 matches!(operands,[IdRef(entry), ExecutionMode(spirv::ExecutionMode::LocalSize), LiteralBit32(1), LiteralBit32(1), LiteralBit32(1)] if *entry == function)
             }
-            Spv::Variable => {
-                let valid = ssbo.is_none()
-                    && matches!(
-                        operands,
-                        [rspirv::dr::Operand::StorageClass(
-                            StorageClass::StorageBuffer
-                        )]
-                    )
-                    && inst.result_type.and_then(|t| pointed_types.get(&t))
-                        == Some(&Spv::TypeStruct);
-                ssbo = inst.result_id;
-                valid && ssbo == interface
-            }
+            Spv::Variable => match operands {
+                [rspirv::dr::Operand::StorageClass(StorageClass::StorageBuffer)] => {
+                    let valid = ssbo.is_none()
+                        && inst.result_type.and_then(|t| pointed_types.get(&t))
+                            == Some(&Spv::TypeStruct);
+                    ssbo = inst.result_id;
+                    valid && ssbo.is_some_and(|id| interface.contains(&id))
+                }
+                [rspirv::dr::Operand::StorageClass(StorageClass::Input)] => {
+                    let valid = nwg_var.is_none()
+                        && inst.result_type.and_then(|t| pointed_types.get(&t))
+                            == Some(&Spv::TypeVector);
+                    nwg_var = inst.result_id;
+                    valid && nwg_var.is_some_and(|id| interface.contains(&id))
+                }
+                _ => false,
+            },
             Spv::Function => {
                 matches!(operands,[FunctionControl(control), IdRef(signature)] if control.is_empty() && types.get(signature)==Some(&Spv::TypeFunction))
                     && inst.result_type.and_then(|t| types.get(&t)) == Some(&Spv::TypeVoid)
@@ -177,6 +238,7 @@ fn check_input(bytes: &[u8]) -> Result<(), String> {
             kind,
             Spv::TypeVoid
                 | Spv::TypeInt
+                | Spv::TypeVector
                 | Spv::TypeFunction
                 | Spv::TypeRuntimeArray
                 | Spv::TypeStruct
@@ -228,14 +290,17 @@ pub(super) fn compile(bytes: &[u8], state: &Tier2ComputeStateBlob) -> Result<Ker
         None => Access::Store(store_footprint(&shader)?),
     };
     let binary = atrium_rdna4_compiler::compile(&shader).map_err(|e| format!("RDNA4: {e:?}"))?;
-    if binary.abi.user_sgprs() != 2 || (retained.is_none() && binary.scratch_dwords != 0) {
+    let expected_user_sgprs = 2 + 3 * u8::from(binary.abi.num_workgroups);
+    if binary.abi.user_sgprs() != expected_user_sgprs
+        || (retained.is_none() && binary.scratch_dwords != 0)
+    {
         return Err("unsupported native dispatch ABI".into());
     }
     let machine: Vec<u8> = binary.code.into_iter().flat_map(u32::to_le_bytes).collect();
     let header = CodeHeader {
         code_bytes: u32::try_from(machine.len()).map_err(|_| "native shader too large")?,
         vgprs: binary.vgprs,
-        user_sgprs: 2,
+        user_sgprs: u32::from(binary.abi.user_sgprs()),
         lds_bytes: 0,
         scratch_dwords: binary.scratch_dwords,
         threads: binary.local_size,
@@ -244,11 +309,14 @@ pub(super) fn compile(bytes: &[u8], state: &Tier2ComputeStateBlob) -> Result<Ker
     Ok(Kernel {
         code: header.encode(&machine),
         access,
+        num_workgroups: binary.abi.num_workgroups,
     })
 }
 
 fn store_footprint(shader: &atrium_gir::Function) -> Result<u64, String> {
     let mut constants = HashMap::new();
+    let mut nwg_vectors = HashSet::new();
+    let mut nwg_scalars = HashSet::new();
     let mut end_byte = 0;
     for node in &shader.body {
         let Node::Inst(inst) = node else {
@@ -258,8 +326,14 @@ fn store_footprint(shader: &atrium_gir::Function) -> Result<u64, String> {
             (Some(id), Op::Const(value)) if shader.ty(id) == Ty::I32 => {
                 constants.insert(id, *value);
             }
+            (Some(id), Op::Builtin(atrium_gir::Builtin::NumWorkgroups)) => {
+                nwg_vectors.insert(id);
+            }
+            (Some(id), Op::Extract(vec_id, 0..=2)) if nwg_vectors.contains(vec_id) => {
+                nwg_scalars.insert(id);
+            }
             (None, Op::Store(Space::Buffer { set: 0, binding: 0 }, offset, value))
-                if constants.contains_key(value) =>
+                if constants.contains_key(value) || nwg_scalars.contains(value) =>
             {
                 let offset = *constants
                     .get(offset)

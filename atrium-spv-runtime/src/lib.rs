@@ -588,6 +588,66 @@ pub fn clear_thread_barrier() {
     THREAD_BARRIER.with(|cell| *cell.borrow_mut() = None);
 }
 
+thread_local! {
+    /// Per-OS-thread compute dispatch grid dimensions `(gx, gy, gz)` for
+    /// shaders that query `gl_NumWorkGroups` at runtime.  Defaults to
+    /// `[1, 1, 1]`.  `Tier2Backend::dispatch_compute` sets this before each
+    /// worker thread runs `cs_main` and resets it afterwards.
+    static THREAD_NUM_WORKGROUPS:
+        std::cell::Cell<[u32; 3]>
+        = const { std::cell::Cell::new([1, 1, 1]) };
+}
+
+/// Set the per-thread `gl_NumWorkGroups` dimensions before running a compute
+/// workgroup on the current OS thread.
+pub fn set_thread_num_workgroups(groups: [u32; 3]) {
+    THREAD_NUM_WORKGROUPS.with(|cell| cell.set(groups));
+}
+
+/// Reset the per-thread `gl_NumWorkGroups` dimensions back to `[1, 1, 1]`.
+pub fn clear_thread_num_workgroups() {
+    THREAD_NUM_WORKGROUPS.with(|cell| cell.set([1, 1, 1]));
+}
+
+/// Read the active thread's `(gx, gy, gz)` compute workgroup count.
+pub fn thread_num_workgroups() -> [u32; 3] {
+    THREAD_NUM_WORKGROUPS.with(|cell| cell.get())
+}
+
+/// Write the active thread's `(gx, gy, gz)` workgroup count into `out[0..3]`.
+///
+/// # Safety
+/// If `out` is non-null, it must point to 3 writable `u32` elements.
+#[no_mangle]
+pub unsafe extern "C" fn atrium_num_workgroups(out: *mut u32) {
+    if out.is_null() {
+        return;
+    }
+    let dims = THREAD_NUM_WORKGROUPS.with(|cell| cell.get());
+    // SAFETY: caller guarantees `out` has room for 3 `u32` lanes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(dims.as_ptr(), out, 3);
+    }
+}
+
+/// Return `gl_NumWorkGroups.x` for the calling compute worker thread.
+#[no_mangle]
+pub extern "C" fn atrium_num_workgroups_x() -> u32 {
+    THREAD_NUM_WORKGROUPS.with(|cell| cell.get()[0])
+}
+
+/// Return `gl_NumWorkGroups.y` for the calling compute worker thread.
+#[no_mangle]
+pub extern "C" fn atrium_num_workgroups_y() -> u32 {
+    THREAD_NUM_WORKGROUPS.with(|cell| cell.get()[1])
+}
+
+/// Return `gl_NumWorkGroups.z` for the calling compute worker thread.
+#[no_mangle]
+pub extern "C" fn atrium_num_workgroups_z() -> u32 {
+    THREAD_NUM_WORKGROUPS.with(|cell| cell.get()[2])
+}
+
 /// Write an `ImageDesc*` at binding slot `slot`.
 ///
 /// # Safety
@@ -785,8 +845,17 @@ pub unsafe extern "C" fn atrium_deriv(value: f32, site: u32, axis: u32) -> f32 {
             }
             2 => {
                 let rec = q.recorded.get(&site).copied().unwrap_or([0.0; 4]);
-                let ddx = rec[1] - rec[0];
-                let ddy = rec[2] - rec[0];
+                let lane = q.lane.min(3);
+                let ddx = if lane & 2 == 0 {
+                    rec[1] - rec[0]
+                } else {
+                    rec[3] - rec[2]
+                };
+                let ddy = if lane & 1 == 0 {
+                    rec[2] - rec[0]
+                } else {
+                    rec[3] - rec[1]
+                };
                 match axis {
                     0 => ddx,
                     1 => ddy,
@@ -2925,5 +2994,51 @@ compare_enable: 0, compare_op: 0,
             &tex, &samp, 0.0, 0.0, -1.0, 0.0, rgba.as_mut_ptr()); }
         assert!((rgba[0] - 80.0 / 255.0).abs() < 1.0 / 256.0,
             "-Z mip 0 -> 80/255, got {}", rgba[0]);
+    }
+
+    #[test]
+    fn thread_num_workgroups_roundtrip_and_clear() {
+        clear_thread_num_workgroups();
+        assert_eq!(thread_num_workgroups(), [1, 1, 1]);
+        set_thread_num_workgroups([9, 4, 2]);
+        assert_eq!(atrium_num_workgroups_x(), 9);
+        assert_eq!(atrium_num_workgroups_y(), 4);
+        assert_eq!(atrium_num_workgroups_z(), 2);
+        let mut out = [0u32; 3];
+        // SAFETY: `out` is a stack array of 3 initialized `u32` values.
+        unsafe { atrium_num_workgroups(out.as_mut_ptr()); }
+        assert_eq!(out, [9, 4, 2]);
+        clear_thread_num_workgroups();
+        assert_eq!(thread_num_workgroups(), [1, 1, 1]);
+    }
+
+    #[test]
+    fn atrium_deriv_uses_per_row_and_col_quad_differences() {
+        // Non-linear quad values: f(0,0)=0, f(1,0)=1, f(0,1)=2, f(1,1)=6.
+        let vals = [0.0f32, 1.0, 2.0, 6.0];
+        quad_probe_begin();
+        for (lane, &v) in vals.iter().enumerate() {
+            quad_set_lane(lane);
+            // SAFETY: thread-local quad state only, no pointers dereferenced.
+            unsafe { atrium_deriv(v, 7, 2); }
+        }
+        quad_final_begin();
+        quad_set_lane(2); // bottom-left: ddx = 6 - 2 = 4, ddy = 2 - 0 = 2
+        // SAFETY: thread-local quad state only.
+        let (dx2, dy2, fw2) = unsafe {
+            (atrium_deriv(0.0, 7, 0), atrium_deriv(0.0, 7, 1), atrium_deriv(0.0, 7, 2))
+        };
+        assert_eq!(dx2, 4.0);
+        assert_eq!(dy2, 2.0);
+        assert_eq!(fw2, 6.0);
+        quad_set_lane(3); // bottom-right: ddx = 6 - 2 = 4, ddy = 6 - 1 = 5
+        // SAFETY: thread-local quad state only.
+        let (dx3, dy3, fw3) = unsafe {
+            (atrium_deriv(0.0, 7, 0), atrium_deriv(0.0, 7, 1), atrium_deriv(0.0, 7, 2))
+        };
+        assert_eq!(dx3, 4.0);
+        assert_eq!(dy3, 5.0);
+        assert_eq!(fw3, 9.0);
+        quad_end();
     }
 }

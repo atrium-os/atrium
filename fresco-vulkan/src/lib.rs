@@ -28,7 +28,7 @@ mod frame;
 mod reflect;
 
 pub use renderer::{Renderer, TextureBatch};
-pub use headless::{HeadlessRenderer, GlyphRunBatch};
+pub use headless::{HeadlessRenderer, GlyphRunBatch, RenderProgress};
 pub use pipeline::{OpKind, OpPipelines};
 pub use resource::{Resource, Texture, UploadRequest};
 pub use frame::{GlyphInstance, GlyphRunNode, PathNode, SceneNode, TextureNode};
