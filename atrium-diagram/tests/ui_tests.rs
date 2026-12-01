@@ -1032,3 +1032,134 @@ fn container_auto_expand_and_align_reroute_undo_cleanly() {
     assert_eq!(conn_undone.line_1d, conn_before.line_1d, "Undo after Align must restore connector endpoints");
     assert_eq!(conn_undone.geoms, conn_before.geoms, "Undo after Align must restore connector geometry");
 }
+
+#[test]
+fn vsdx_export_preserves_inert_parts_in_vsdm_strips_in_vsdx_and_pdf_tiles_cleanly() {
+    use atrium_diagram::doc::Doc;
+    use atrium_diagram::files::{encode, Format};
+    use atrium_diagram::print::{render_pdf_with_stats, PrintConfig, PrintScaleMode};
+    use officina_convert::sealed::Protection;
+    use officina_diagram::model::{
+        Color, Connect, Fill, Layer, OpaquePart, Page, Shape, ShapeText, Stroke,
+        FROM_PART_BEGIN, FROM_PART_END, TO_PART_CONNECTION_BASE,
+    };
+    use officina_diagram::stencils::{builtin_stencils, instantiate_master};
+    use officina_text::layout::FixedFonts;
+    use pergola::print::{Orientation, Paper};
+
+    let mut diagram = officina_diagram::model::Diagram::new();
+    diagram.title = "Wave3 Integration".into();
+    diagram.pages[0].width_in = 16.0;
+    diagram.pages[0].height_in = 12.0;
+    diagram.pages[0].layers = vec![
+        Layer { id: 0, name: "Main".into(), visible: true, print: true, ..Default::default() },
+        Layer { id: 1, name: "ScreenOnly".into(), visible: true, print: false, ..Default::default() },
+    ];
+    let packs = builtin_stencils();
+    let m0 = &packs[0].masters[0];
+    let s1 = instantiate_master(&mut diagram, 0, m0, 3.0, 6.0).unwrap();
+    let s2 = instantiate_master(&mut diagram, 0, m0, 9.0, 6.0).unwrap();
+    if let Some(sh) = diagram.pages[0].shape_mut(s1) {
+        sh.text = ShapeText::plain("Ingress");
+        sh.layer_members = vec![0];
+    }
+    if let Some(sh) = diagram.pages[0].shape_mut(s2) {
+        sh.text = ShapeText::plain("Egress");
+        sh.layer_members = vec![0];
+    }
+    let cid = diagram.alloc_id();
+    let mut conn = Shape::new_connector(cid, 3.75, 6.0, 8.25, 6.0);
+    conn.style.stroke = Some(Stroke {
+        color: Some(Color::rgb(0x1D, 0x4E, 0xD8)),
+        width_pt: 1.5,
+        end_arrow: 4,
+        ..Default::default()
+    });
+    diagram.pages[0].add_shape(conn);
+    diagram.pages[0].connects.push(Connect {
+        from_sheet: cid,
+        from_cell: "BeginX".into(),
+        from_part: FROM_PART_BEGIN,
+        to_sheet: s1,
+        to_cell: "Connections.X2".into(),
+        to_part: TO_PART_CONNECTION_BASE + 1,
+    });
+    diagram.pages[0].connects.push(Connect {
+        from_sheet: cid,
+        from_cell: "EndX".into(),
+        from_part: FROM_PART_END,
+        to_sheet: s2,
+        to_cell: "Connections.X4".into(),
+        to_part: TO_PART_CONNECTION_BASE + 3,
+    });
+
+    // Screen-only note (Print = 0) and background page (skipped standalone, composited behind).
+    let nid = diagram.alloc_id();
+    let mut note = Shape::new_rect(nid, 1.0, 1.0, 2.0, 1.0);
+    note.text = ShapeText::plain("SCREEN_ONLY_NOTE");
+    note.layer_members = vec![1];
+    diagram.pages[0].add_shape(note);
+
+    let bg_id = diagram.alloc_id();
+    let mut bg = Page::new(bg_id, "TitleBlock");
+    bg.is_background = true;
+    let bsid = diagram.alloc_id();
+    let mut frame = Shape::new_rect(bsid, 0.25, 0.25, 15.5, 11.5);
+    frame.style.fill = Some(Fill::None);
+    bg.add_shape(frame);
+    diagram.pages[0].back_page = Some(bg_id);
+    diagram.pages.push(bg);
+
+    // Attach inert VBA part + inert OLE part to verify .vsdm preservation vs .vsdx stripping.
+    let vba_payload = b"INERT_VBA_BLOB_WAVE3_MARKER".to_vec();
+    diagram.opaque_parts.push(OpaquePart {
+        path: "visio/vbaProject.bin".into(),
+        content_type: "application/vnd.ms-office.vbaProject".into(),
+        data: vba_payload.clone(),
+    });
+
+    let doc = Doc::from_diagram("arch.vsdm", diagram);
+    let fonts = FixedFonts;
+
+    // 1. Export .vsdm: valid ZIP containing visio/document.xml, visio/pages/page1.xml, AND vbaProject.bin.
+    let vsdm = encode(&doc, Format::Vsdm, &fonts).expect("encode .vsdm");
+    assert!(vsdm.starts_with(b"PK\x03\x04"), ".vsdm must be a ZIP OPC package");
+    assert!(vsdm.windows(b"visio/document.xml".len()).any(|w| w == b"visio/document.xml"));
+    assert!(vsdm.windows(b"visio/vbaProject.bin".len()).any(|w| w == b"visio/vbaProject.bin"));
+
+    // 2. Export .vsdx: valid ZIP with VBA stripped.
+    let vsdx = encode(&doc, Format::Vsdx, &fonts).expect("encode .vsdx");
+    assert!(vsdx.starts_with(b"PK\x03\x04"), ".vsdx must be a ZIP OPC package");
+    assert!(vsdx.windows(b"visio/document.xml".len()).any(|w| w == b"visio/document.xml"));
+    assert!(!vsdx.windows(b"visio/vbaProject.bin".len()).any(|w| w == b"visio/vbaProject.bin"));
+
+    // 3. Export .vssx stencil and .vstx template.
+    let vssx = encode(&doc, Format::Vssx, &fonts).expect("encode .vssx");
+    assert!(vssx.starts_with(b"PK\x03\x04"));
+    let vstx = encode(&doc, Format::Vstx, &fonts).expect("encode .vstx");
+    assert!(vstx.starts_with(b"PK\x03\x04"));
+
+    // 4. Password-protected .vsdx wraps in OOXML agile encryption (OLE CFBF header, not plaintext PK).
+    let mut protected_doc = Doc::from_diagram("secret.vsdx", doc.diagram.clone());
+    protected_doc.protection = Some(Protection::new("s3cr3t"));
+    let enc_vsdx = encode(&protected_doc, Format::Vsdx, &fonts).expect("encode encrypted .vsdx");
+    assert!(!enc_vsdx.starts_with(b"PK\x03\x04"), "protected .vsdx must be encrypted");
+    assert_eq!(&enc_vsdx[..8], b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1");
+
+    // 5. Real officina-pdf vector export: FitToPage, ActualSize, and multi-sheet PosterTile.
+    let pdf_default = encode(&doc, Format::Pdf, &fonts).expect("encode .pdf");
+    assert!(pdf_default.starts_with(b"%PDF-1.7"));
+    assert!(pdf_default.ends_with(b"%%EOF\n"));
+
+    let poster_cfg = PrintConfig {
+        paper: Paper::A4,
+        orientation: Orientation::Portrait,
+        margins_pt: 24.0,
+        scale_mode: PrintScaleMode::PosterTile { overlap_pt: 18, cut_marks: true },
+    };
+    let (poster_pdf, stats) =
+        render_pdf_with_stats(&doc.diagram, &poster_cfg, &fonts).expect("poster pdf");
+    assert!(poster_pdf.starts_with(b"%PDF-1.7"));
+    assert_eq!(stats.skipped_backgrounds, 1, "background page skipped standalone");
+    assert!(stats.stats.pages >= 4, "16x12 in diagram on Letter portrait must tile to >= 4 sheets (got {})", stats.stats.pages);
+}

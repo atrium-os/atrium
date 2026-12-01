@@ -7,10 +7,11 @@
 //! actual 100% scale, fit-to-page, and multi-page poster tiling) on a background
 //! thread for `pergola::print::Printing` with live `Step::Relayout`.
 
+use std::collections::HashMap;
 use std::sync::mpsc;
 
-use officina_diagram::model::Diagram;
-use officina_pdf::diagram::{DiagramPdfOptions, ScaleMode};
+use officina_diagram::model::{Diagram, MediaId};
+use officina_pdf::diagram::{DiagramPdfOptions, DiagramPrinted, MediaPayload, ScaleMode};
 use officina_pdf::FontFiles;
 use officina_text::layout::{FixedFonts, Fonts, PinnedFonts};
 use pergola::print::{Orientation, Paper};
@@ -67,12 +68,22 @@ impl FontFiles for NoFontFiles {
 }
 
 /// Renders all foreground pages of `diagram` to PDF 1.7 bytes via
-/// `officina_pdf::diagram::export`.
+/// `officina_pdf::diagram::export_with_media`, supplying pre-decoded RGBA8 pixels
+/// for embedded media items without linking an in-process image decoder.
 pub fn render_pdf(
     diagram: &Diagram,
     cfg: &PrintConfig,
     fonts: &dyn Fonts,
 ) -> Result<Vec<u8>, String> {
+    render_pdf_with_stats(diagram, cfg, fonts).map(|(bytes, _)| bytes)
+}
+
+/// Renders `diagram` to PDF 1.7 bytes and returns the `DiagramPrinted` summary.
+pub fn render_pdf_with_stats(
+    diagram: &Diagram,
+    cfg: &PrintConfig,
+    fonts: &dyn Fonts,
+) -> Result<(Vec<u8>, DiagramPrinted), String> {
     let (sheet_w, sheet_h) = cfg.sheet_size_pt();
     let margin = cfg.margins_pt.clamp(0.0, (sheet_w.min(sheet_h) * 0.25).max(0.0));
     let scale = match cfg.scale_mode {
@@ -102,26 +113,44 @@ pub fn render_pdf(
         page_indices: None,
     };
 
+    let mut decoded: HashMap<MediaId, crate::decode::Pixels> = HashMap::new();
+    for item in &diagram.media {
+        let tw = if item.natural_w > 0 { item.natural_w } else { 1024 };
+        let th = if item.natural_h > 0 { item.natural_h } else { 1024 };
+        if let Some(px) = crate::decode::decode_picture(&item.bytes, tw, th) {
+            decoded.insert(item.id, px);
+        }
+    }
+    let media_lookup = |mid: MediaId| {
+        decoded.get(&mid).map(|p| MediaPayload::Rgba {
+            width: p.width,
+            height: p.height,
+            pixels: p.rgba.as_slice(),
+        })
+    };
+
     let mut progress = |_, _| {};
     let res = match PinnedFonts::new() {
-        Ok(pinned) => officina_pdf::diagram::export(
+        Ok(pinned) => officina_pdf::diagram::export_with_media(
             diagram,
             &opts,
             &pinned,
             &pinned,
+            media_lookup,
             Vec::new(),
             &mut progress,
         ),
-        Err(_) => officina_pdf::diagram::export(
+        Err(_) => officina_pdf::diagram::export_with_media(
             diagram,
             &opts,
             fonts,
             &NoFontFiles,
+            media_lookup,
             Vec::new(),
             &mut progress,
         ),
     };
-    res.map(|(bytes, _)| bytes).map_err(|e| e.to_string())
+    res.map_err(|e| e.to_string())
 }
 
 /// Spawns a background thread to generate PDF bytes for `pergola::print::Printing`.

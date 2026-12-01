@@ -9,10 +9,11 @@ use std::sync::mpsc;
 use officina_convert::crypt::CryptError;
 use officina_convert::launch::ConvertError;
 use officina_convert::sealed::{self, Protection};
+use officina_convert::vsdx::{self, VsdxKind};
 use officina_diagram::draw::DrawOptions;
 use officina_diagram::model::{Diagram, Page, Stencil};
 use officina_diagram::{native, png, stencils, svg};
-use officina_text::layout::Fonts;
+use officina_text::layout::{Fonts, PinnedFonts};
 
 use crate::doc::Doc;
 use crate::print::{self, PrintConfig};
@@ -286,30 +287,78 @@ pub fn encode(doc: &Doc, format: Format, fonts: &dyn Fonts) -> io::Result<Vec<u8
                     decoded.insert(item.id, px);
                 }
             }
-            png::render_page_png(
-                &doc.diagram,
-                doc.page_idx,
-                fonts,
-                &opts,
-                150.0,
-                |_| None,
-                |mid| {
-                    decoded
-                        .get(&mid)
-                        .map(|p| (p.width, p.height, p.rgba.as_slice()))
-                },
-            )
+            match PinnedFonts::new() {
+                Ok(pinned) => png::render_page_png(
+                    &doc.diagram,
+                    doc.page_idx,
+                    &pinned,
+                    &opts,
+                    150.0,
+                    |face| Some(pinned.face_bytes(face)),
+                    |mid| {
+                        decoded
+                            .get(&mid)
+                            .map(|p| (p.width, p.height, p.rgba.as_slice()))
+                    },
+                ),
+                Err(_) => png::render_page_png(
+                    &doc.diagram,
+                    doc.page_idx,
+                    fonts,
+                    &opts,
+                    150.0,
+                    |_| None,
+                    |mid| {
+                        decoded
+                            .get(&mid)
+                            .map(|p| (p.width, p.height, p.rgba.as_slice()))
+                    },
+                ),
+            }
             .map_err(io::Error::other)
         }
         Format::Pdf => print::render_pdf(&doc.diagram, &PrintConfig::default(), fonts)
             .map_err(io::Error::other),
-        Format::Vsdx | Format::Vssx | Format::Vstx | Format::Vsdm | Format::Vssm | Format::Vstm => {
-            // Wave 3 wire hook: wire `officina_convert::vsdx::write` (+ `launch::protect` if protected)
-            // once `vsdx-converter` lands in `officina-convert`.
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "Visio .vsdx/.vssx/.vsdm export wires in Wave 3 (use .odiagram, .svg, .png, or .pdf for now)",
-            ))
+        Format::Vsdx | Format::Vstx | Format::Vsdm | Format::Vstm => {
+            let kind = match format {
+                Format::Vsdx => VsdxKind::Vsdx,
+                Format::Vstx => VsdxKind::Vstx,
+                Format::Vsdm => VsdxKind::Vsdm,
+                Format::Vstm => VsdxKind::Vstm,
+                _ => VsdxKind::Vsdx,
+            };
+            let raw = vsdx::write_kind(&doc.diagram, kind, Vec::new())?;
+            match &doc.protection {
+                Some(p) => officina_convert::launch::protect("vsdx", &raw, &p.password)
+                    .map_err(|e| io::Error::other(e.to_string())),
+                None => Ok(raw),
+            }
+        }
+        Format::Vssx | Format::Vssm => {
+            let raw = if format == Format::Vssm && !doc.diagram.opaque_parts.is_empty() {
+                // Preserve inert VBA / opaque OPC parts byte-for-byte in macro-enabled stencils.
+                let mut stencil_doc = doc.diagram.clone();
+                stencil_doc.pages.clear();
+                vsdx::write_kind(&stencil_doc, VsdxKind::Vssm, Vec::new())?
+            } else {
+                let kind = if format == Format::Vssm {
+                    VsdxKind::Vssm
+                } else {
+                    VsdxKind::Vssx
+                };
+                let st = Stencil {
+                    name: stem_of(&doc.name).to_string(),
+                    theme: doc.diagram.theme.clone(),
+                    masters: doc.diagram.masters.clone(),
+                    media: doc.diagram.media.clone(),
+                };
+                vsdx::write_stencil_kind(&st, kind, Vec::new())?
+            };
+            match &doc.protection {
+                Some(p) => officina_convert::launch::protect("vsdx", &raw, &p.password)
+                    .map_err(|e| io::Error::other(e.to_string())),
+                None => Ok(raw),
+            }
         }
         Format::Odg => {
             // Wave 3 wire hook: wire `officina_convert::odg::write` (+ `launch::protect` if protected)
