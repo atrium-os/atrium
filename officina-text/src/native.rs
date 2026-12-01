@@ -32,8 +32,9 @@ use officina_core::container::{ContainerError, ContainerReader, ContainerWriter,
 use officina_core::wire::{Reader, WireError, Writer};
 
 use crate::math::{AccentKind, Equation, MathNode, MathRunKind, MAX_EQUATION_DEPTH, MAX_EQUATION_NODES, MAX_MATH_GROUP_ITEMS, MAX_MATH_TEXT, MAX_MATRIX_COLS, MAX_MATRIX_ROWS};
+use crate::diagram::{DiagramData, MAX_DIAGRAMS, MAX_DIAGRAM_BYTES};
 use crate::docprops::{clean_alt, merge_field_name_ok, DocProps, EditRestriction, PasswordVerifier, RestrictionMode, MAX_ALT_TEXT, MAX_MERGE_FIELD, MAX_PROP};
-use crate::model::{BibSource, BibStyle, IndexEntry, ParaFmtChange, SourceId, SourceKind, MAX_BIB_FIELD, MAX_BIB_SOURCES, MAX_BIB_TAG, MAX_BIB_YEAR, MAX_INDEX_TEXT, NoteNumFormat, NoteOptions, NoteRestart, NoteSeparator, NoteSettings, Bookmark, bookmark_name_ok, MAX_BOOKMARKS, MAX_BOOKMARK_NAME, TocOptions, TocStyle, CellBorders, CellLook, CellPad, RowLook, VAlign, TableBorders, TableLook, TableStyle, RegionLook, MAX_TABLES, MAX_TABLE_STYLES, MAX_CELL_PAD, MAX_TWIPS_TABLE, MAX_CELLS, Border, BorderStyle, ParaBorders, DropCap, DROP_CAP_LINES, MAX_BORDER_WIDTH, MAX_BORDER_SPACE, ListDef, ListLevel, NumFormat, MAX_LEVEL_TEXT, MAX_LIST_START, MAX_LIST_DEFS, LineNumbering, LineRestart, Settings, PageBorders, Watermark, MAX_WATERMARK_TEXT, Caps, MAX_SPACING, SCALE_RANGE, EFFECTS, Float, Wrap, Rel, HAlign, MAX_FLOAT_OFFSET, Section, SectionStart, MAX_COLUMNS, Comment, Field, CommentId, DelId, DelPiece, Deletion, FmtChange, RevId, Revision, MAX_DELETIONS, MAX_DELETION_TEXT, MAX_CONFLICTS, ConflictId, TabStop, TabAlign, Leader, MAX_TABS, MAX_REVISIONS, MAX_COMMENTS, MAX_COMMENT_TEXT, Note, NoteId, NoteKind, VertAlign, MAX_NOTES, MAX_NOTE_PARAS, MAX_MARGIN_PARAS, Align, AttrId, CellRef, HeaderFooter, ImageData, ObjectRef, MAX_OBJECT_TWIPS, ListKind, ListRef, MAX_LIST_LEVEL, Block, CharAttrs, LineSpacing, PageSetup, Para, ParaProps, Style, StyleKind, StyleSheet, TextDoc, MAX_STYLES};
+use crate::model::{BibSource, BibStyle, DiagramRef, IndexEntry, ParaFmtChange, SourceId, SourceKind, MAX_BIB_FIELD, MAX_BIB_SOURCES, MAX_BIB_TAG, MAX_BIB_YEAR, MAX_INDEX_TEXT, NoteNumFormat, NoteOptions, NoteRestart, NoteSeparator, NoteSettings, Bookmark, bookmark_name_ok, MAX_BOOKMARKS, MAX_BOOKMARK_NAME, TocOptions, TocStyle, CellBorders, CellLook, CellPad, RowLook, VAlign, TableBorders, TableLook, TableStyle, RegionLook, MAX_TABLES, MAX_TABLE_STYLES, MAX_CELL_PAD, MAX_TWIPS_TABLE, MAX_CELLS, Border, BorderStyle, ParaBorders, DropCap, DROP_CAP_LINES, MAX_BORDER_WIDTH, MAX_BORDER_SPACE, ListDef, ListLevel, NumFormat, MAX_LEVEL_TEXT, MAX_LIST_START, MAX_LIST_DEFS, LineNumbering, LineRestart, Settings, PageBorders, Watermark, MAX_WATERMARK_TEXT, Caps, MAX_SPACING, SCALE_RANGE, EFFECTS, Float, Wrap, Rel, HAlign, MAX_FLOAT_OFFSET, Section, SectionStart, MAX_COLUMNS, Comment, Field, CommentId, DelId, DelPiece, Deletion, FmtChange, RevId, Revision, MAX_DELETIONS, MAX_DELETION_TEXT, MAX_CONFLICTS, ConflictId, TabStop, TabAlign, Leader, MAX_TABS, MAX_REVISIONS, MAX_COMMENTS, MAX_COMMENT_TEXT, Note, NoteId, NoteKind, VertAlign, MAX_NOTES, MAX_NOTE_PARAS, MAX_MARGIN_PARAS, Align, AttrId, CellRef, HeaderFooter, ImageData, ObjectRef, MAX_OBJECT_TWIPS, ListKind, ListRef, MAX_LIST_LEVEL, Block, CharAttrs, LineSpacing, PageSetup, Para, ParaProps, Style, StyleKind, StyleSheet, TextDoc, MAX_STYLES};
 use crate::ops::{Fragment, TextOp};
 use crate::paginate::Checkpoint;
 
@@ -63,6 +64,8 @@ pub const BOOKMARKS: u16 = 18;
 pub const SOURCES: u16 = 19;
 /// Document properties, Mark as Final, and Restrict Editing lock.
 pub const PROPERTIES: u16 = 20;
+/// Embedded `.odiagram` vector diagram payloads.
+pub const DIAGRAM: u16 = 21;
 
 /// Largest picture side recorded, pixels.
 pub const MAX_IMAGE_PX: u64 = 1 << 16;
@@ -118,7 +121,8 @@ pub fn encode_attrs(w: &mut Writer, a: &CharAttrs) {
     }
     // Bit 15: a second mask follows (tracked deletions and formatting).
     let float = a.object.and_then(|o| o.float);
-    let ext = a.deleted.is_some() as u16 | (a.fmt.is_some() as u16) << 1 | (a.conflict.is_some() as u16) << 2 | (a.field.is_some() as u16) << 3 | (float.is_some() as u16) << 4 | (a.object.is_some_and(|o| o.shape) as u16) << 5 | (a.lang_ea.is_some() as u16) << 6 | ((look_mask(a) != 0) as u16) << 7 | (a.sequence.is_some() as u16) << 8 | (a.index_entry.is_some() as u16) << 9 | (a.equation.is_some() as u16) << 10 | ((a.object.is_some() && a.alt.is_some()) as u16) << 11 | (a.merge_field.is_some() as u16) << 12;
+    let has_media = a.object.is_some() || a.diagram.is_some();
+    let ext = a.deleted.is_some() as u16 | (a.fmt.is_some() as u16) << 1 | (a.conflict.is_some() as u16) << 2 | (a.field.is_some() as u16) << 3 | (float.is_some() as u16) << 4 | (a.object.is_some_and(|o| o.shape) as u16) << 5 | (a.lang_ea.is_some() as u16) << 6 | ((look_mask(a) != 0) as u16) << 7 | (a.sequence.is_some() as u16) << 8 | (a.index_entry.is_some() as u16) << 9 | (a.equation.is_some() as u16) << 10 | ((has_media && a.alt.is_some()) as u16) << 11 | (a.merge_field.is_some() as u16) << 12 | (a.diagram.is_some() as u16) << 13;
     if ext != 0 {
         m |= 1 << 15;
     }
@@ -233,13 +237,31 @@ pub fn encode_attrs(w: &mut Writer, a: &CharAttrs) {
     if let Some(eq) = &a.equation {
         encode_equation(w, eq);
     }
-    if a.object.is_some() {
+    if has_media {
         if let Some(alt) = &a.alt {
             w.str(&clean_alt(alt));
         }
     }
     if let Some(mf) = &a.merge_field {
         w.str(&mf[..mf.floor_char_boundary(MAX_MERGE_FIELD)]);
+    }
+    if let Some(d) = &a.diagram {
+        w.var(d.id as u64);
+        w.var(d.width as u64);
+        w.var(d.height as u64);
+        match d.float {
+            None => w.u8(0),
+            Some(f) => {
+                w.u8(1);
+                w.u8(f.wrap as u8);
+                w.u8(f.h_rel as u8);
+                w.u8(f.h_align as u8);
+                w.ivar(f.x as i64);
+                w.u8(f.v_rel as u8);
+                w.ivar(f.y as i64);
+                w.ivar(f.gap as i64);
+            }
+        }
     }
 }
 
@@ -251,7 +273,7 @@ fn look_mask(a: &CharAttrs) -> u8 {
 pub fn decode_attrs(r: &mut Reader) -> Result<CharAttrs, WireError> {
     let m = r.u16()?;
     let ext = if m >> 15 != 0 { r.u16()? } else { 0 };
-    if ext >> 13 != 0 || (m >> 15 != 0 && ext == 0) || (ext >> 4 & 3 != 0 && m & (1 << 10) == 0) || (ext & (1 << 11) != 0 && m & (1 << 10) == 0) {
+    if ext >> 14 != 0 || (m >> 15 != 0 && ext == 0) || (ext >> 4 & 3 != 0 && m & (1 << 10) == 0) || (ext & (1 << 11) != 0 && m & (1 << 10) == 0 && ext & (1 << 13) == 0) {
         return Err(WireError::Invalid("attribute mask"));
     }
     let on = |i: u32| m & (1 << i) != 0;
@@ -483,6 +505,54 @@ pub fn decode_attrs(r: &mut Reader) -> Result<CharAttrs, WireError> {
             return Err(WireError::Invalid("merge field"));
         }
         a.merge_field = Some(Arc::from(mf.trim()));
+    }
+    if ext & (1 << 13) != 0 {
+        if a.object.is_some() || a.note.is_some() || a.field.is_some() || a.sequence.is_some() || a.index_entry.is_some() || a.equation.is_some() || a.merge_field.is_some() {
+            return Err(WireError::Invalid("conflicting inline marker"));
+        }
+        let id = r.len("diagram", MAX_DIAGRAMS as u64 - 1)? as u32;
+        let (w, h) = (r.var()?, r.var()?);
+        let side = 1..=MAX_OBJECT_TWIPS as u64;
+        if !side.contains(&w) || !side.contains(&h) {
+            return Err(WireError::Invalid("diagram frame"));
+        }
+        let float = match r.u8()? {
+            0 => None,
+            1 => {
+                let wrap = match r.u8()? {
+                    0 => Wrap::Square,
+                    1 => Wrap::TopBottom,
+                    2 => Wrap::Behind,
+                    3 => Wrap::InFront,
+                    _ => return Err(WireError::Invalid("wrap")),
+                };
+                let rel = |v: u8| match v {
+                    0 => Ok(Rel::Text),
+                    1 => Ok(Rel::Margin),
+                    2 => Ok(Rel::Page),
+                    _ => Err(WireError::Invalid("float position")),
+                };
+                let h_rel = rel(r.u8()?)?;
+                let h_align = match r.u8()? {
+                    0 => HAlign::Start,
+                    1 => HAlign::Center,
+                    2 => HAlign::End,
+                    3 => HAlign::Offset,
+                    _ => return Err(WireError::Invalid("float position")),
+                };
+                let off = |v: i64| if (-(MAX_FLOAT_OFFSET as i64)..=MAX_FLOAT_OFFSET as i64).contains(&v) { Ok(v as i32) } else { Err(WireError::Invalid("float offset")) };
+                let x = off(r.ivar()?)?;
+                let v_rel = rel(r.u8()?)?;
+                let y = off(r.ivar()?)?;
+                let gap = r.ivar()?;
+                if !(0..=2880).contains(&gap) {
+                    return Err(WireError::Invalid("float gap"));
+                }
+                Some(Float { wrap, h_rel, h_align, x, v_rel, y, gap: gap as i32 })
+            }
+            _ => return Err(WireError::Invalid("diagram float")),
+        };
+        a.diagram = Some(DiagramRef { id, width: w as u32, height: h as u32, float });
     }
     Ok(a)
 }
@@ -2546,6 +2616,18 @@ pub fn encode_op(op: &TextOp) -> Vec<u8> {
                 }
             }
         }
+        TextOp::SetDiagram { id, diagram } => {
+            w.u8(26);
+            w.var(*id as u64);
+            match diagram {
+                None => w.u8(0),
+                Some(d) => {
+                    w.u8(1);
+                    w.var(d.page_index() as u64);
+                    w.bytes(d.bytes());
+                }
+            }
+        }
         TextOp::SetNote { id, note } => {
             w.u8(9);
             w.var(*id as u64);
@@ -2826,6 +2908,20 @@ pub fn decode_op(b: &[u8], attrs: usize, styles: usize) -> Result<TextOp, WireEr
             TextOp::SetSource { id, source }
         }
         25 => TextOp::SetProperties { props: decode_doc_props(&mut r)? },
+        26 => {
+            let id = r.len("diagram", MAX_DIAGRAMS as u64 - 1)? as u32;
+            let diagram = match r.u8()? {
+                0 => None,
+                1 => {
+                    let page_index = r.len("diagram page", u32::MAX as u64)? as u32;
+                    let bytes = r.bytes("diagram bytes", MAX_DIAGRAM_BYTES)?;
+                    let data = DiagramData::new(bytes.to_vec(), page_index).map_err(|_| WireError::Invalid("diagram payload"))?;
+                    Some(data)
+                }
+                _ => return Err(WireError::Invalid("diagram")),
+            };
+            TextOp::SetDiagram { id, diagram }
+        }
         _ => return Err(WireError::Invalid("op")),
     };
     if !r.is_empty() {
@@ -2884,6 +2980,13 @@ pub fn save<W: Write>(doc: &TextDoc, checkpoints: &[Checkpoint], out: W) -> io::
         w.var(i as u64);
         encode_shape(&mut w, sh);
         c.add(SHAPE, &w.into_bytes())?;
+    }
+    for (i, dg) in doc.diagrams.iter() {
+        let mut w = Writer::new();
+        w.var(i as u64);
+        w.var(dg.page_index() as u64);
+        w.bytes(dg.bytes());
+        c.add(DIAGRAM, &w.into_bytes())?;
     }
 
     let mut w = Writer::new();
@@ -3408,8 +3511,8 @@ pub fn load(data: &[u8]) -> Result<Loaded, LoadError> {
             if !ids.insert(p.id) || p.id >= watermark {
                 return Err(LoadError::Bad("block id"));
             }
-            // A shape holds no shapes.
-            if p.runs.iter().any(|&(_, a)| doc.attrs.get(a).object.is_some_and(|o| o.shape)) {
+            // A shape holds no shapes or diagrams.
+            if p.runs.iter().any(|&(_, a)| doc.attrs.get(a).object.is_some_and(|o| o.shape) || doc.attrs.get(a).diagram.is_some()) {
                 return Err(LoadError::Bad("shape in a shape"));
             }
         }
@@ -3418,9 +3521,30 @@ pub fn load(data: &[u8]) -> Result<Loaded, LoadError> {
         }
         doc.shapes.set(id, Some(sh));
     }
+    for (i, e) in c.entries().iter().enumerate() {
+        if e.kind != DIAGRAM {
+            continue;
+        }
+        let mut r = Reader::new(c.chunk(i)?);
+        let id = r.len("diagram", MAX_DIAGRAMS as u64 - 1)? as u32;
+        let page_index = r.len("diagram page", u32::MAX as u64)? as u32;
+        let bytes = r.bytes("diagram bytes", MAX_DIAGRAM_BYTES)?;
+        if !r.is_empty() {
+            return Err(LoadError::Bad("trailing bytes in DIAGRAM chunk"));
+        }
+        let data = DiagramData::new(bytes.to_vec(), page_index).map_err(|_| LoadError::Bad("invalid diagram payload"))?;
+        if doc.diagrams.get(id).is_some() {
+            return Err(LoadError::Bad("diagram listed twice"));
+        }
+        doc.diagrams.set(id, Some(data));
+    }
     for i in 1..doc.attrs.len() {
-        if doc.attrs.get(i as AttrId).object.is_some_and(|o| o.shape && doc.shapes.get(o.image).is_none()) {
+        let at = doc.attrs.get(i as AttrId);
+        if at.object.is_some_and(|o| o.shape && doc.shapes.get(o.image).is_none()) {
             return Err(LoadError::Bad("shape reference"));
+        }
+        if at.diagram.is_some_and(|d| doc.diagrams.get(d.id).is_none()) {
+            return Err(LoadError::Bad("diagram reference"));
         }
     }
     doc.raise_watermark(watermark);

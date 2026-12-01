@@ -260,7 +260,7 @@ pub fn reset_placeholder(shape: &Shape) -> Option<Shape> {
                 t.levels.clear();
             }
         }
-        ShapeKind::Picture { line, .. } => {
+        ShapeKind::Picture { line, .. } | ShapeKind::Diagram { line, .. } => {
             *line = None;
         }
         ShapeKind::Video { .. } | ShapeKind::Group { .. } => {}

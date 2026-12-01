@@ -326,6 +326,12 @@ fn put_shape(w: &mut Writer, s: &Shape) {
                 put_shape(w, c);
             }
         }
+        ShapeKind::Diagram { diagram, line } => {
+            w.u8(4);
+            w.var(diagram.page_index() as u64);
+            w.bytes(diagram.bytes());
+            put_opt(w, line, put_stroke);
+        }
     }
 }
 
@@ -677,6 +683,13 @@ fn shape(r: &mut Reader, depth: usize, count: &mut usize) -> Result<Shape, WireE
                 shapes.push(shape(r, depth + 1, count)?);
             }
             ShapeKind::Group { child, shapes }
+        }
+        4 => {
+            let page_index = u32v(r, "diagram page")?;
+            let bytes = r.bytes("diagram bytes", MAX_DIAGRAM_BYTES)?;
+            let line = opt(r, stroke)?;
+            let diagram = EmbeddedDiagram::new(bytes.to_vec(), page_index).map_err(|_| bad("embedded diagram"))?;
+            ShapeKind::Diagram { diagram, line }
         }
         _ => return Err(bad("shape kind")),
     };

@@ -244,7 +244,7 @@ pub fn resolve(deck: &Deck, owner: Owner, shape: &Shape) -> Resolved {
         _ => None,
     };
     let line_of = |s: &Shape| match &s.kind {
-        ShapeKind::Geom { line, .. } | ShapeKind::Picture { line, .. } => line.clone(),
+        ShapeKind::Geom { line, .. } | ShapeKind::Picture { line, .. } | ShapeKind::Diagram { line, .. } => line.clone(),
         _ => None,
     };
     let geom = all.iter().find_map(|s| geom_of(s)).unwrap_or_else(|| Geom::preset("rect"));

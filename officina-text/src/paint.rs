@@ -70,6 +70,26 @@ pub enum Item {
     Shape { shape: u32, x: i64, y: i64, w: i64, h: i64 },
 }
 
+/// Paints embedded `.odiagram` `id` into `(x, y, w, h)` (layout units, Y-down).
+/// Uses the installed [`crate::diagram::DiagramRenderer`] when present, or a
+/// clean framed vector placeholder otherwise.
+#[allow(clippy::too_many_arguments)]
+pub fn diagram_items(out: &mut Vec<Item>, doc: &TextDoc, fonts: &dyn Fonts, id: u32, x: i64, y: i64, w: i64, h: i64) {
+    let Some(dd) = doc.diagrams.get(id) else {
+        crate::diagram::paint_placeholder(out, x, y, w, h);
+        return;
+    };
+    if let Some(renderer) = crate::diagram::renderer() {
+        let before = out.len();
+        renderer.paint(dd.bytes(), dd.page_index(), x, y, w, h, fonts, out);
+        if out.len() == before {
+            crate::diagram::paint_placeholder(out, x, y, w, h);
+        }
+    } else {
+        crate::diagram::paint_placeholder(out, x, y, w, h);
+    }
+}
+
 /// The items for shape `id` in the frame `x`, `y`, `w`, `h`: its outlines,
 /// then its text (upright: a turned shape's text keeps its place), then
 /// its group's shapes.
@@ -386,9 +406,13 @@ pub fn paint_page(doc: &TextDoc, pages: &[Page], i: usize, col_w: i64, cache: &m
         }
     }
 
-    // Floating pictures behind the text first; the rest go over it.
+    // Floating pictures, shapes and diagrams behind the text first; the rest go over it.
     let float = |out: &mut Vec<Item>, f: &crate::paginate::PlacedFloat| {
-        out.push(object_item(&f.object, mx + f.x, my + f.y, f.w, f.h));
+        if f.diagram {
+            diagram_items(out, doc, fonts, f.object.image, mx + f.x, my + f.y, f.w, f.h);
+        } else {
+            out.push(object_item(&f.object, mx + f.x, my + f.y, f.w, f.h));
+        }
     };
     for f in page.floats.iter().filter(|f| f.wrap() == Wrap::Behind) {
         float(&mut out, f);
@@ -475,6 +499,7 @@ pub fn paint_page(doc: &TextDoc, pages: &[Page], i: usize, col_w: i64, cache: &m
             f.strike = false;
             f.link = None;
             f.object = None;
+            f.diagram = None;
             f.note = None;
             f.vert = crate::model::VertAlign::Super;
             let shift = vert_shift(&mut f);
@@ -759,7 +784,13 @@ fn line(out: &mut Vec<Item>, doc: &TextDoc, fonts: &dyn Fonts, l: &ParaLayout, l
                     out.push(Item::Link { x: left + pen, y: baseline - h, w: g.adv, h, uri: u.to_string() });
                 }
             } else if f.deleted.is_none() && f.conflict.is_none() && !f.hidden {
-                if let Some(eq_b) = f.equation.as_ref().and_then(|_| l.equations.get(g.id as usize)) {
+                if let Some(d) = f.diagram.as_ref().filter(|d| d.float.is_none()) {
+                    let h = object_height(&d.as_object_ref(), g.adv);
+                    diagram_items(out, doc, fonts, d.id, left + pen, baseline - h, g.adv, h);
+                    if let Some(u) = &f.link {
+                        out.push(Item::Link { x: left + pen, y: baseline - h, w: g.adv, h, uri: u.to_string() });
+                    }
+                } else if let Some(eq_b) = f.equation.as_ref().and_then(|_| l.equations.get(g.id as usize)) {
                     if let (Some(rev), Some(b)) = (f.rev.or(f.fmt.map(|m| m.rev)), block) {
                         out.push(Item::Change { x: left + pen, y: top, w: g.adv, h: lh, block: b, start: g.cluster, end: g.cluster + OBJECT_CHAR.len_utf8() as u32, rev });
                     }
@@ -973,6 +1004,7 @@ pub fn list_label_format(l: &ParaLayout) -> CharFormat {
     f.strike = false;
     f.link = None;
     f.object = None;
+    f.diagram = None;
     f.equation = None;
     f
 }

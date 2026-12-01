@@ -624,4 +624,89 @@ mod tests {
         assert!(cropped.data().rgba[1] >= 32, "expected quarter-down G >= 32, got {}", cropped.data().rgba[1]);
         assert!(extreme.data().width >= 1 && extreme.data().height >= 1);
     }
+
+    #[test]
+    fn embedded_diagram_renders_to_pergola_nodes_and_pdfs() {
+        use officina_diagram::model::{
+            rgb as drgb, Color as DColor, Connect, Diagram, Fill as DFill, Shape as DShape,
+            ShapeText, Stroke as DStroke, FROM_PART_BEGIN, FROM_PART_END, TO_PART_WHOLE_SHAPE,
+        };
+        use officina_diagram::native::write_diagram;
+        use officina_diagram::routing::reroute_connected;
+        use officina_core::history::Op;
+        use officina_slides::draw::{draw_slide, Notes};
+        use officina_slides::model::{Rect, Shape, Slide};
+        use officina_slides::ops::DeckOp;
+        use officina_text::layout::PinnedFonts;
+
+        let mut diag = Diagram::new();
+        let a_id = diag.alloc_id();
+        let b_id = diag.alloc_id();
+        let c_id = diag.alloc_id();
+        let mut a = DShape::new_rect(a_id, 1.5, 4.0, 2.0, 1.0);
+        a.style.fill = Some(DFill::Solid(DColor::Rgba(drgb(0x2B, 0x57, 0x9A))));
+        a.text = ShapeText::plain("Start");
+        let mut b = DShape::new_rect(b_id, 5.5, 4.0, 2.0, 1.0);
+        b.style.fill = Some(DFill::Solid(DColor::Rgba(drgb(0x10, 0x7C, 0x10))));
+        b.text = ShapeText::plain("Finish");
+        let mut conn = DShape::new_connector(c_id, 2.5, 4.0, 4.5, 4.0);
+        let mut cst = conn.style.stroke.unwrap_or_else(DStroke::default);
+        cst.end_arrow = 4;
+        cst.width_pt = 2.0;
+        conn.style.stroke = Some(cst);
+        let pg = &mut diag.pages[0];
+        pg.add_shape(a);
+        pg.add_shape(b);
+        pg.add_shape(conn);
+        pg.connects.push(Connect {
+            from_sheet: c_id,
+            from_cell: "BeginX".into(),
+            from_part: FROM_PART_BEGIN,
+            to_sheet: a_id,
+            to_cell: "PinX".into(),
+            to_part: TO_PART_WHOLE_SHAPE,
+        });
+        pg.connects.push(Connect {
+            from_sheet: c_id,
+            from_cell: "EndX".into(),
+            from_part: FROM_PART_END,
+            to_sheet: b_id,
+            to_cell: "PinX".into(),
+            to_part: TO_PART_WHOLE_SHAPE,
+        });
+        let _ = reroute_connected(pg, &[a_id, b_id]);
+        let odiagram = write_diagram(&diag, None).unwrap();
+
+        let mut deck = Deck::new();
+        let layout = deck.layouts[0].id;
+        let sid = deck.new_id();
+        DeckOp::InsertSlide { at: 0, slide: Box::new(Slide::new(sid, layout)) }.apply(&mut deck);
+        let id = deck.new_id();
+        let sh = Shape::diagram(id, Rect::new(914_400, 914_400, 7_315_200, 4_572_000), odiagram.clone(), 0).unwrap();
+        deck.slide_mut(0).unwrap().shapes.push(sh);
+
+        let fonts = PinnedFonts::new().unwrap();
+        let items = draw_slide(&mut deck, 0, &fonts, &mut Notes::default()).unwrap();
+        let mut scene = Vec::new();
+        let place = Place { k: 960.0 / deck.size.0 as f64, x: 0.0, y: 0.0 };
+        nodes(&deck, 0xD601, &items, place, 1.0, &mut scene);
+        let fill_nodes = scene.iter().filter(|n| matches!(n, Node::Fill(_))).count();
+        assert!(fill_nodes >= 5, "expected Pergola vector fills for embedded diagram, got {fill_nodes}");
+
+        // Verify Slides PDF export handles the embedded diagram cleanly.
+        let (pdf_bytes, printed) = officina_pdf::slides::print(&mut deck, None, "Diagram Deck").unwrap();
+        assert!(pdf_bytes.starts_with(b"%PDF"));
+        assert_eq!(printed.stats.pages, 1);
+        assert_eq!(printed.damaged, 0);
+
+        // Verify Slides::insert_diagram rejects corrupt bytes cleanly.
+        let app = crate::app::Slides::new(
+            crate::doc::Doc::new("deck.oslides"),
+            pergola::Mutable::new(crate::app::Ui::default()),
+            pergola::Mutable::new(0),
+            (960.0, 540.0),
+        );
+        assert!(app.insert_diagram(odiagram, 0).is_ok());
+        assert!(app.insert_diagram(b"bad bytes".to_vec(), 0).is_err());
+    }
 }

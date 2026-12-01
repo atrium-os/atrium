@@ -1508,6 +1508,7 @@ fn scaled_fmt(fmt: &CharFormat, num: u32, den: u32) -> CharFormat {
     f.size = ((f.size as u32 * num / den).max(6)) as u16;
     f.vert = crate::model::VertAlign::Baseline;
     f.object = None;
+    f.diagram = None;
     f.note = None;
     f.field = None;
     f.sequence = None;
@@ -1529,6 +1530,7 @@ fn shape_text_box(fonts: &dyn Fonts, fmt: &CharFormat, text: &str, italic: bool)
     f.italic = italic;
     f.vert = crate::model::VertAlign::Baseline;
     f.object = None;
+    f.diagram = None;
     f.note = None;
     f.field = None;
     f.sequence = None;

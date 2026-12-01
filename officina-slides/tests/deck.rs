@@ -599,3 +599,119 @@ fn round3_theme_scheme_bullets_default_style_chrome_and_prev_from_end() {
     d.slide_mut(1).unwrap().hidden = true;
     assert_eq!(sh.prev(&mut d), Go::Back { slide: 0, done: 1 });
 }
+
+#[test]
+fn embedded_diagram_round_trips_draws_vectors_and_rejects_malformed() {
+    use officina_diagram::model::{
+        rgb as drgb, Color as DColor, Connect, Diagram, Fill as DFill, GradientStop as DStop,
+        Shape as DShape, ShapeText, Stroke as DStroke, FROM_PART_BEGIN, FROM_PART_END,
+        TO_PART_WHOLE_SHAPE,
+    };
+    use officina_diagram::native::write_diagram;
+    use officina_diagram::routing::reroute_connected;
+
+    // Build a multi-shape glued diagram with arrowheads, gradient fill, and text.
+    let mut diag = Diagram::new();
+    let a_id = diag.alloc_id();
+    let b_id = diag.alloc_id();
+    let c_id = diag.alloc_id();
+    let mut a = DShape::new_rect(a_id, 1.5, 4.0, 2.0, 1.0);
+    a.style.fill = Some(DFill::Solid(DColor::Rgba(drgb(0x44, 0x72, 0xC4))));
+    a.text = ShapeText::plain("Ingest");
+    let mut b = DShape::new_rect(b_id, 5.5, 4.0, 2.0, 1.0);
+    b.style.fill = Some(DFill::Linear {
+        angle_deg: 45.0,
+        stops: vec![
+            DStop { pos: 0.0, color: DColor::Rgba(drgb(0x70, 0xAD, 0x47)) },
+            DStop { pos: 1.0, color: DColor::Rgba(drgb(0x38, 0x76, 0x1D)) },
+        ],
+    });
+    b.text = ShapeText::plain("Storage");
+    let mut conn = DShape::new_connector(c_id, 2.5, 4.0, 4.5, 4.0);
+    let mut cst = conn.style.stroke.unwrap_or_else(DStroke::default);
+    cst.end_arrow = 4; // stealth arrowhead
+    cst.width_pt = 2.0;
+    conn.style.stroke = Some(cst);
+    conn.text = ShapeText::plain("Write");
+    let pg = &mut diag.pages[0];
+    pg.add_shape(a);
+    pg.add_shape(b);
+    pg.add_shape(conn);
+    pg.connects.push(Connect {
+        from_sheet: c_id,
+        from_cell: "BeginX".into(),
+        from_part: FROM_PART_BEGIN,
+        to_sheet: a_id,
+        to_cell: "PinX".into(),
+        to_part: TO_PART_WHOLE_SHAPE,
+    });
+    pg.connects.push(Connect {
+        from_sheet: c_id,
+        from_cell: "EndX".into(),
+        from_part: FROM_PART_END,
+        to_sheet: b_id,
+        to_cell: "PinX".into(),
+        to_part: TO_PART_WHOLE_SHAPE,
+    });
+    let _ = reroute_connected(pg, &[a_id, b_id]);
+    let odiagram = write_diagram(&diag, None).unwrap();
+
+    // Embed into a Slide, save and reload .oslides, and verify full vector display list.
+    let mut deck = Deck::new();
+    let layout = deck.layouts[0].id;
+    let sid = deck.new_id();
+    DeckOp::InsertSlide { at: 0, slide: Box::new(Slide::new(sid, layout)) }.apply(&mut deck);
+    let sh_id = deck.new_id();
+    let dshape = Shape::diagram(sh_id, Rect::new(914_400, 914_400, 7_315_200, 4_572_000), odiagram.clone(), 0).unwrap();
+    DeckOp::InsertShape {
+        target: Target::Slide(sid),
+        group: None,
+        at: 0,
+        shape: Box::new(dshape.clone()),
+    }
+    .apply(&mut deck);
+
+    let saved = native::save_to_vec(&deck);
+    let mut reloaded = native::load(Arc::new(saved)).unwrap();
+    let rslide = reloaded.slide(0).unwrap();
+    assert!(matches!(
+        &rslide.shapes[0].kind,
+        ShapeKind::Diagram { diagram, .. } if diagram.page_index() == 0 && diagram.bytes() == odiagram.as_slice()
+    ));
+
+    let items = draw_slide(&mut reloaded, 0, &FixedFonts, &mut Notes::default()).unwrap();
+    // Expect background + 2 boxes + connector shaft + filled arrowhead >= 5 Path items,
+    // plus linear gradient Paint and Text items for "Ingest" / "Storage".
+    let path_count = items.iter().filter(|it| matches!(it, DrawItem::Path { .. })).count();
+    let has_gradient = items.iter().any(|it| {
+        matches!(it, DrawItem::Path { fill: Some(officina_slides::draw::Paint::Linear { .. }), .. })
+    });
+    let all_text = texts(&items);
+    assert!(path_count >= 5, "expected vector paths from embedded diagram, got {path_count}");
+    assert!(has_gradient, "expected linear gradient lowered from embedded diagram");
+    assert!(all_text.iter().any(|t| t.contains("Ingest")), "missing 'Ingest' in {all_text:?}");
+    assert!(all_text.iter().any(|t| t.contains("Storage")), "missing 'Storage' in {all_text:?}");
+
+    // Op journal record round-trip for ShapeKind::Diagram.
+    let op = DeckOp::InsertShape {
+        target: Target::Slide(sid),
+        group: None,
+        at: 0,
+        shape: Box::new(dshape.clone()),
+    };
+    let rec = native::encode_record(&reloaded, &op);
+    let decoded = native::decode_record(&mut reloaded, &rec).unwrap();
+    assert!(matches!(
+        decoded,
+        DeckOp::InsertShape { target: Target::Slide(id), shape, .. }
+            if id == sid && shape.as_ref() == &dshape
+    ));
+
+    // Malformed .odiagram payloads fail cleanly without panic.
+    assert!(EmbeddedDiagram::new(Vec::new(), 0).is_err());
+    assert!(EmbeddedDiagram::new(b"not-an-odiagram".to_vec(), 0).is_err());
+    assert!(EmbeddedDiagram::new(odiagram.clone(), 5).is_err());
+    let mut bad_crc = odiagram;
+    bad_crc[24] ^= 0xFF;
+    assert!(EmbeddedDiagram::new(bad_crc, 0).is_err());
+}

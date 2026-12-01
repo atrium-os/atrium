@@ -44,6 +44,8 @@ pub enum TextOp {
     /// A drawn shape put in, changed or taken out (its anchor run is the
     /// text's; this is its outline, look and text).
     SetShape { id: u32, shape: Option<crate::model::ShapeData> },
+    /// An embedded `.odiagram` diagram put in, changed or taken out.
+    SetDiagram { id: u32, diagram: Option<crate::diagram::DiagramData> },
     /// Sets comment `id` (None takes it out of the store).
     SetComment { id: crate::model::CommentId, comment: Option<crate::model::Comment> },
     /// Sets revision `id` (None takes it out).
@@ -174,7 +176,7 @@ impl TextOp {
             // Every page may change (the paginator resets on a new geometry).
             TextOp::SetPage { .. } | TextOp::SetMargins { .. } | TextOp::SetList { .. } | TextOp::SetSettings { .. } | TextOp::SetTable { .. } | TextOp::SetTableStyle { .. } => Edit { first: 0, last: 0, delta: 0 },
             // Noted by `apply`, from the anchor.
-            TextOp::SetNote { .. } | TextOp::SetShape { .. } | TextOp::SetStyle { .. } | TextOp::SetSource { .. } => return None,
+            TextOp::SetNote { .. } | TextOp::SetShape { .. } | TextOp::SetDiagram { .. } | TextOp::SetStyle { .. } | TextOp::SetSource { .. } => return None,
             // Ids move; nothing looks different.
             TextOp::PlaceStyle { .. } => return None,
             // Comments and bookmarks change no layout; the editor redraws on every action.
@@ -204,6 +206,16 @@ impl Op<TextDoc> for TextOp {
             if !matches!(inv, TextOp::Nop) {
                 // Its anchor's page is painted again.
                 if let Some(at) = d.shape_anchor(id) {
+                    d.note(crate::model::Edit { first: at, last: at + 1, delta: 0 });
+                }
+            }
+            return inv;
+        }
+        if let TextOp::SetDiagram { id, .. } = &self {
+            let id = *id;
+            let inv = self.apply_inner(d);
+            if !matches!(inv, TextOp::Nop) {
+                if let Some(at) = d.diagram_anchor(id) {
                     d.note(crate::model::Edit { first: at, last: at + 1, delta: 0 });
                 }
             }
@@ -402,7 +414,7 @@ impl TextOp {
                     // Its paragraphs' runs and styles must be the document's,
                     // with no objects in them (no shape in a shape).
                     let paras = sd.all_paras();
-                    let bad = |p: &crate::model::Para| p.style as usize >= d.styles.styles.len() || p.runs.iter().any(|r| r.1 as usize >= d.attrs.len() || !boundary(&p.text, r.0) || d.attrs.get(r.1).object.is_some());
+                    let bad = |p: &crate::model::Para| p.style as usize >= d.styles.styles.len() || p.runs.iter().any(|r| r.1 as usize >= d.attrs.len() || !boundary(&p.text, r.0) || d.attrs.get(r.1).object.is_some() || d.attrs.get(r.1).diagram.is_some());
                     if paras.len() > crate::model::MAX_SHAPE_PARAS * 4 || paras.iter().any(|p| bad(p)) || !sd.fits() {
                         return TextOp::Nop;
                     }
@@ -412,6 +424,13 @@ impl TextOp {
                 }
                 let old = d.shapes.set(id, shape);
                 TextOp::SetShape { id, shape: old }
+            }
+            TextOp::SetDiagram { id, diagram } => {
+                if id as usize >= crate::diagram::MAX_DIAGRAMS {
+                    return TextOp::Nop;
+                }
+                let old = d.diagrams.set(id, diagram);
+                TextOp::SetDiagram { id, diagram: old }
             }
             TextOp::SetComment { id, comment } => {
                 if id as usize >= crate::model::MAX_COMMENTS || comment.as_ref().is_some_and(|c| c.text.len() > crate::model::MAX_COMMENT_TEXT || c.parent == Some(id)) {
@@ -660,6 +679,7 @@ impl TextDoc {
         let paras = self.note_paras(text);
         let mut a = self.attrs.get(base).clone();
         a.object = None;
+        a.diagram = None;
         a.note = Some(id);
         let anchor = self.attrs.intern(a);
         vec![
@@ -779,7 +799,7 @@ impl TextDoc {
                 (None, Some(last)) => {
                     let a = last.attr_at(last.text.len() as u32);
                     let x = self.attrs.get(a);
-                    let a = if x.object.is_some() || x.note.is_some() || x.field.is_some() || x.sequence.is_some() || x.equation.is_some() { plain } else { a };
+                    let a = if x.object.is_some() || x.diagram.is_some() || x.note.is_some() || x.field.is_some() || x.sequence.is_some() || x.equation.is_some() { plain } else { a };
                     let mut p = Para::new(self.new_id(), &t, last.style);
                     p.props = last.props.clone();
                     p.runs = vec![(0, a)];
@@ -821,7 +841,7 @@ impl TextDoc {
             let attrs = &self.attrs;
             let ok = |a: crate::model::AttrId| {
                 let x = attrs.get(a);
-                x.object.is_none() && x.note.is_none() && x.field.is_none() && x.deleted.is_none()
+                x.object.is_none() && x.diagram.is_none() && x.note.is_none() && x.field.is_none() && x.deleted.is_none()
             };
             let p = match (old.get(i), old.last()) {
                 (Some(o), _) => {

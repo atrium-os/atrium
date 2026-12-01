@@ -14,6 +14,12 @@ path = "src/lib.rs"
 officina-core = { path = "../officina-core" }
 officina-text = { path = "../officina-text" }
 officina-shapes = { path = "../officina-shapes" }
+officina-diagram = { path = "../officina-diagram", default-features = false }
+
+# navigator-fonts vendors a one-line fix to pathfinder_simd (see its
+# vendor/README.md); standalone crates depending on officina-text repeat it.
+[patch.crates-io]
+pathfinder_simd = { path = "../navigator-fonts/vendor/pathfinder_simd" }
 
 [profile.release]
 debug = 1

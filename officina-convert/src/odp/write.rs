@@ -652,6 +652,7 @@ impl W<'_> {
                 let st = a.style("graphic", "gr", r#"<style:graphic-properties draw:fill="none" draw:stroke="none"/>"#);
                 let _ = write!(out, r#"<draw:frame draw:style-name="{st}"{common}{}><draw:plugin xlink:href="{path}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad" draw:mime-type="application/vnd.sun.star.media"/>{poster}{desc}</draw:frame>"#, position(b, deg));
             }
+            ShapeKind::Diagram { .. } => {}
             ShapeKind::Geom { text, .. } => {
                 let has_text = text.as_ref().is_some_and(|t| !t.text().trim().is_empty());
                 // Placeholders: frames of their class (page-level date,

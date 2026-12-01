@@ -492,6 +492,8 @@ fn main() {
     if cfg!(not(feature = "local-pictures")) {
         officina_convert::pictures::install();
     }
+    // Embedded `.odiagram` vector diagrams render in-process (Officina D3 / Diagram D6).
+    let _ = officina_pdf::install_diagram_renderer();
 
     let root = state_root();
     let _ = fs::create_dir_all(&root);

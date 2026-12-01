@@ -131,7 +131,7 @@ fn count_shapes(shapes: &[Shape], c: &mut Counts, text: &mut String, depth: usiz
                 c.groups += 1;
                 count_shapes(shapes, c, text, depth + 1);
             }
-            ShapeKind::Geom { .. } => {}
+            ShapeKind::Geom { .. } | ShapeKind::Diagram { .. } => {}
         }
     }
 }

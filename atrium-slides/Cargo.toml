@@ -60,6 +60,7 @@ png = "0.17"
 navigator-image = { path = "../navigator-image", features = ["office"] }
 # Tests make foreign sample files with the readers' crate.
 officina-convert = { path = "../officina-convert", features = ["read"] }
+officina-diagram = { path = "../officina-diagram", default-features = false }
 
 # Decodes pictures in its own process: `--features local-decode`.
 [[example]]

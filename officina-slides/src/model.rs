@@ -398,6 +398,85 @@ pub struct Placeholder {
     pub idx: u32,
 }
 
+/// Maximum byte length of one embedded `.odiagram` payload inside a slide shape
+/// (matches `native::MEDIA_PIECE` so every `SLIDE` chunk stays inside container limits).
+pub const MAX_DIAGRAM_BYTES: u64 = 16 << 20;
+
+/// An in-process embedded `.odiagram` vector diagram (`DocKind::Diagram = 4`)
+/// stored inside [`ShapeKind::Diagram`] (Officina D3 / Diagram D6).
+///
+/// Raw `.odiagram` bytes are validated against every `officina-diagram` ceiling
+/// on construction and load (`LazyDiagram::open` + `load_page`), while the full
+/// decoded [`officina_diagram::Diagram`] is cached lazily on first draw.
+#[derive(Clone)]
+pub struct EmbeddedDiagram {
+    bytes: Arc<[u8]>,
+    page_index: u32,
+    cached: Arc<std::sync::OnceLock<Option<Arc<officina_diagram::Diagram>>>>,
+}
+
+impl std::fmt::Debug for EmbeddedDiagram {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmbeddedDiagram")
+            .field("bytes_len", &self.bytes.len())
+            .field("page_index", &self.page_index)
+            .finish()
+    }
+}
+
+impl PartialEq for EmbeddedDiagram {
+    fn eq(&self, other: &Self) -> bool {
+        self.page_index == other.page_index && self.bytes == other.bytes
+    }
+}
+
+impl Eq for EmbeddedDiagram {}
+
+impl EmbeddedDiagram {
+    /// Validates `bytes` as a bounded `.odiagram` container containing
+    /// `page_index`, enforcing every `officina-diagram` limit before storing.
+    pub fn new(
+        bytes: impl Into<Arc<[u8]>>,
+        page_index: u32,
+    ) -> Result<Self, officina_diagram::native::NativeError> {
+        let bytes: Arc<[u8]> = bytes.into();
+        if bytes.is_empty() {
+            return Err(officina_diagram::native::NativeError::Invalid("empty diagram"));
+        }
+        if bytes.len() as u64 > MAX_DIAGRAM_BYTES {
+            return Err(officina_diagram::native::NativeError::Limit("embedded diagram bytes"));
+        }
+        let mut lazy = officina_diagram::native::LazyDiagram::open(bytes.to_vec())?;
+        let idx = page_index as usize;
+        if idx >= lazy.page_count() {
+            return Err(officina_diagram::native::NativeError::Invalid("diagram page index out of bounds"));
+        }
+        let _ = lazy.load_page(idx)?;
+        Ok(Self {
+            bytes,
+            page_index,
+            cached: Arc::new(std::sync::OnceLock::new()),
+        })
+    }
+
+    /// Raw validated `.odiagram` bytes.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// 0-based page index displayed in the slide shape.
+    pub fn page_index(&self) -> u32 {
+        self.page_index
+    }
+
+    /// Lazily decodes and caches the full [`officina_diagram::Diagram`] on first draw.
+    pub fn diagram(&self) -> Option<&officina_diagram::Diagram> {
+        self.cached
+            .get_or_init(|| officina_diagram::native::read_diagram(&self.bytes).ok().map(Arc::new))
+            .as_deref()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ShapeKind {
     /// A drawn outline, with or without text. `None`s take the placeholder's.
@@ -408,6 +487,8 @@ pub enum ShapeKind {
     Video { media: MediaId, poster: Option<MediaId> },
     /// Shapes whose own coordinates `child` map onto the group's frame.
     Group { child: Rect, shapes: Vec<Shape> },
+    /// An in-process embedded `.odiagram` vector diagram (Officina D3 / Diagram D6).
+    Diagram { diagram: EmbeddedDiagram, line: Option<Stroke> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -435,6 +516,17 @@ impl Shape {
     /// A rectangle with `fill`.
     pub fn rect(id: ShapeId, frame: Rect, fill: Fill) -> Shape {
         Shape::new(id, frame, ShapeKind::Geom { geom: Some(Geom::preset("rect")), fill: Some(fill), line: Some(Stroke::none()), text: None })
+    }
+
+    /// An embedded `.odiagram` vector diagram shape, validated before construction.
+    pub fn diagram(
+        id: ShapeId,
+        frame: Rect,
+        bytes: impl Into<Arc<[u8]>>,
+        page_index: u32,
+    ) -> Result<Shape, officina_diagram::native::NativeError> {
+        let diagram = EmbeddedDiagram::new(bytes, page_index)?;
+        Ok(Shape::new(id, frame, ShapeKind::Diagram { diagram, line: None }))
     }
 
     /// A placeholder holding `text`, everything else from its layout.

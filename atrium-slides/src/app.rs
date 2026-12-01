@@ -925,6 +925,40 @@ impl Slides {
         self.changed();
         Ok(())
     }
+
+    /// Embeds a validated `.odiagram` vector diagram on the current slide as an
+    /// undoable, in-process [`ShapeKind::Diagram`] (Officina D3 / Diagram D6).
+    pub fn insert_diagram(&self, bytes: impl Into<Arc<[u8]>>, page_index: u32) -> Result<ShapeId, String> {
+        let embedded = officina_slides::model::EmbeddedDiagram::new(bytes, page_index)
+            .map_err(|e| format!("That isn't a valid diagram Slides can embed: {e}"))?;
+        let (pw_emu, ph_emu) = embedded
+            .diagram()
+            .and_then(|d| d.pages.get(page_index as usize))
+            .map(|p| {
+                let u = officina_slides::EMU_PER_INCH as f64;
+                ((p.width_in.max(0.5) * u).max(1.0), (p.height_in.max(0.5) * u).max(1.0))
+            })
+            .unwrap_or((8.5 * officina_slides::EMU_PER_INCH as f64, 11.0 * officina_slides::EMU_PER_INCH as f64));
+        let mut d = self.doc.borrow_mut();
+        let Some(sid) = d.current_id() else { return Err("No slide.".into()) };
+        let cur = d.current;
+        let (sw, sh) = d.deck.size;
+        let k = ((sw as f64 * 0.8) / pw_emu).min((sh as f64 * 0.8) / ph_emu);
+        let (w, h) = ((pw_emu * k).round().max(1.0) as i64, (ph_emu * k).round().max(1.0) as i64);
+        let id = d.deck.new_id();
+        let mut s = Shape::new(
+            id,
+            Rect::new((sw - w) / 2, (sh - h) / 2, w, h),
+            ShapeKind::Diagram { diagram: embedded, line: None },
+        );
+        s.name = format!("Diagram {id}").into();
+        let at = d.deck.slide(cur).map_or(0, |s| s.shapes.len());
+        d.run("Insert Diagram", vec![DeckOp::InsertShape { target: Target::Slide(sid), group: None, at, shape: Box::new(s) }]);
+        drop(d);
+        self.sel.borrow_mut().shape = Some(id);
+        self.changed();
+        Ok(id)
+    }
 }
 
 #[allow(non_snake_case)]

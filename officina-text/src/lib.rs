@@ -16,6 +16,7 @@
 pub mod accessibility;
 pub mod bidi;
 pub mod compare;
+pub mod diagram;
 pub mod docprops;
 pub mod fields;
 pub mod find;

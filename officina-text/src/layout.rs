@@ -563,11 +563,12 @@ pub fn layout_wrapped(doc: &TextDoc, p: &Para, width: i64, fonts: &dyn Fonts, ba
         let cased: std::borrow::Cow<str> = if f.caps == Caps::Normal { text.into() } else { capitals(text).into() };
         let text: &str = &cased;
         // Tabs: four spaces' width for now (tab stops come with the ruler).
-        let mut g = match (&f.object, f.note) {
+        let mut g = match (&f.object, f.diagram, f.note) {
             // A tombstone (tracked deletion), hidden text, and XE index marks take no room.
             _ if f.deleted.is_some() || f.conflict.is_some() || f.hidden || f.index_entry.is_some() => text.char_indices().map(|(i, _)| Glyph { face: OBJECT_FACE, id: 0, adv: 0, dx: 0, dy: 0, cluster: i as u32, fmt: 0 }).collect(),
-            (Some(o), _) => shape_with_objects(fonts, text, &f, o, full.max(LU)),
-            (None, None) if f.equation.is_some() => {
+            (Some(o), _, _) => shape_with_objects(fonts, text, &f, o, full.max(LU)),
+            (None, Some(d), _) => shape_with_objects(fonts, text, &f, &d.as_object_ref(), full.max(LU)),
+            (None, None, None) if f.equation.is_some() => {
                 let eq = f.equation.as_ref().expect("checked");
                 let mut out = Vec::new();
                 let mut from = 0;
@@ -597,10 +598,10 @@ pub fn layout_wrapped(doc: &TextDoc, p: &Para, width: i64, fonts: &dyn Fonts, ba
                 }
                 out
             }
-            (None, Some(n)) => shape_with_label(fonts, text, &f, |_| doc.note_label(n)),
-            (None, None) if f.sequence.is_some() => shape_with_label(fonts, text, &f, |off| doc.caption_number(p.id, s + off)),
-            (None, None) if f.merge_field.is_some() => shape_with_label(fonts, text, &f, |_| doc.merge_field_text(f.merge_field.as_deref().unwrap_or_default())),
-            (None, None) => match f.field {
+            (None, None, Some(n)) => shape_with_label(fonts, text, &f, |_| doc.note_label(n)),
+            (None, None, None) if f.sequence.is_some() => shape_with_label(fonts, text, &f, |off| doc.caption_number(p.id, s + off)),
+            (None, None, None) if f.merge_field.is_some() => shape_with_label(fonts, text, &f, |_| doc.merge_field_text(f.merge_field.as_deref().unwrap_or_default())),
+            (None, None, None) => match f.field {
                 Some(x) => shape_with_label(fonts, text, &f, |_| doc.field_text(x)),
                 None if f.caps == Caps::Small => {
                     // Typed lower-case letters as capitals at four fifths the size.
@@ -888,6 +889,12 @@ pub fn layout_wrapped(doc: &TextDoc, p: &Para, width: i64, fonts: &dyn Fonts, ba
             for g in glyphs[g0..gi].iter().filter(|g| g.face == OBJECT_FACE) {
                 if let Some(o) = formats[g.fmt as usize].object.as_ref().filter(|o| o.float.is_none()) {
                     let h = object_height(o, g.adv);
+                    if h > asc {
+                        nat += h - asc;
+                        asc = h;
+                    }
+                } else if let Some(d) = formats[g.fmt as usize].diagram.as_ref().filter(|d| d.float.is_none()) {
+                    let h = object_height(&d.as_object_ref(), g.adv);
                     if h > asc {
                         nat += h - asc;
                         asc = h;

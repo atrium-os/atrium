@@ -390,6 +390,16 @@ name = "officina-core"
 version = "0.1.0"
 
 [[package]]
+name = "officina-diagram"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide 0.8.9",
+ "officina-core",
+ "officina-shapes",
+ "officina-text",
+]
+
+[[package]]
 name = "officina-pict"
 version = "0.1.0"
 
@@ -402,6 +412,7 @@ name = "officina-slides"
 version = "0.1.0"
 dependencies = [
  "officina-core",
+ "officina-diagram",
  "officina-shapes",
  "officina-text",
 ]
@@ -459,8 +470,6 @@ dependencies = [
 [[package]]
 name = "pathfinder_simd"
 version = "0.5.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4500030c302e4af1d423f36f3b958d1aecb6c04184356ed5a833bf6b60435777"
 dependencies = [
  "rustc_version",
 ]

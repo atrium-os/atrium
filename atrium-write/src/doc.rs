@@ -362,12 +362,90 @@ impl Doc {
     }
 
     pub fn from_text_doc(d: TextDoc, name: &str) -> Self {
+        let _ = officina_pdf::install_diagram_renderer();
         let mut e = Editor::new(d, fonts());
         e.history.limit = UNDO_LIMIT;
         // Tracked edits are made as the comment author, dated from this session.
         e.author = crate::app::comment_author().0.into();
         e.now = crate::app::comment_date().into();
         Self { ed: Rc::new(RefCell::new(e)), name: name.into(), dirty: false, status: String::new(), autosave: None, protection: None, from_template: false }
+    }
+
+    /// Embeds a validated `.odiagram` vector diagram at the current caret
+    /// position as a single undoable, journaled action (in-process, Officina D3).
+    pub fn insert_diagram(
+        &mut self,
+        bytes: impl Into<std::sync::Arc<[u8]>>,
+        page_index: u32,
+        width_twips: u32,
+        height_twips: u32,
+        float: Option<officina_text::model::Float>,
+    ) -> Result<u32, officina_text::diagram::DiagramError> {
+        let _ = officina_pdf::install_diagram_renderer();
+        if width_twips == 0
+            || width_twips > officina_text::model::MAX_OBJECT_TWIPS
+            || height_twips == 0
+            || height_twips > officina_text::model::MAX_OBJECT_TWIPS
+        {
+            return Err(officina_text::diagram::DiagramError::Invalid(
+                "diagram dimensions out of bounds".into(),
+            ));
+        }
+        let data = officina_text::diagram::DiagramData::new(bytes, page_index)?;
+        let (id, block, at, attr_id, attrs_to_add) = {
+            let e = self.ed.borrow();
+            let id = e.doc.diagrams.next_id();
+            if id as usize >= officina_text::diagram::MAX_DIAGRAMS {
+                return Err(officina_text::diagram::DiagramError::TooLarge);
+            }
+            let pos = e.caret;
+            let mut a = e
+                .doc
+                .para(pos.block)
+                .map(|p| e.doc.attrs.get(p.attr_at(pos.at)).clone())
+                .unwrap_or_default();
+            a.object = None;
+            a.note = None;
+            a.field = None;
+            a.sequence = None;
+            a.index_entry = None;
+            a.equation = None;
+            a.merge_field = None;
+            a.deleted = None;
+            a.conflict = None;
+            a.diagram = Some(officina_text::model::DiagramRef {
+                id,
+                width: width_twips,
+                height: height_twips,
+                float,
+            });
+            let existing = (0..e.doc.attrs.len())
+                .find(|&i| e.doc.attrs.get(i as officina_text::model::AttrId) == &a);
+            match existing {
+                Some(idx) => (id, pos.block as u32, pos.at, idx as officina_text::model::AttrId, Vec::new()),
+                None => (
+                    id,
+                    pos.block as u32,
+                    pos.at,
+                    e.doc.attrs.len() as officina_text::model::AttrId,
+                    vec![a],
+                ),
+            }
+        };
+        let ops = vec![
+            officina_text::ops::TextOp::SetDiagram { id, diagram: Some(data) },
+            officina_text::ops::TextOp::Splice {
+                block,
+                at,
+                del: 0,
+                ins: officina_text::ops::Fragment {
+                    text: officina_text::model::OBJECT_CHAR.to_string(),
+                    runs: vec![(0, attr_id)],
+                },
+            },
+        ];
+        self.apply_ops("Insert Diagram", ops, attrs_to_add, Vec::new());
+        Ok(id)
     }
 
     /// A native file.
@@ -751,5 +829,109 @@ mod tests {
         assert_eq!(d.plain_text(), "naïve\ncafé\n");
         let d = Doc::from_text("b.txt", b"caf\xe9 \x93quoted\x94").unwrap();
         assert_eq!(d.plain_text(), "café “quoted”\n");
+    }
+
+    #[test]
+    fn embedded_diagram_round_trips_paints_vectors_and_rejects_malformed() {
+        use officina_diagram::model::{
+            rgb, Color, Connect, Diagram, Fill, Shape, ShapeText, Stroke, FROM_PART_BEGIN,
+            FROM_PART_END, TO_PART_WHOLE_SHAPE,
+        };
+        use officina_diagram::native::write_diagram;
+        use officina_diagram::routing::reroute_connected;
+        use officina_text::layout::{LayoutCache, PinnedFonts};
+        use officina_text::lists::Numbering;
+        use officina_text::paginate::Paginator;
+        use officina_text::paint::{paint_page, Item};
+
+        // Build a multi-shape glued diagram with arrowheads and text labels.
+        let mut diag = Diagram::new();
+        let a_id = diag.alloc_id();
+        let b_id = diag.alloc_id();
+        let c_id = diag.alloc_id();
+        let mut a = Shape::new_rect(a_id, 1.5, 4.0, 2.0, 1.0);
+        a.style.fill = Some(Fill::Solid(Color::Rgba(rgb(0x44, 0x72, 0xC4))));
+        a.text = ShapeText::plain("Client");
+        let mut b = Shape::new_rect(b_id, 5.5, 4.0, 2.0, 1.0);
+        b.style.fill = Some(Fill::Solid(Color::Rgba(rgb(0x70, 0xAD, 0x47))));
+        b.text = ShapeText::plain("Service");
+        let mut conn = Shape::new_connector(c_id, 2.5, 4.0, 4.5, 4.0);
+        let mut cst = conn.style.stroke.unwrap_or_else(Stroke::default);
+        cst.end_arrow = 4; // stealth arrowhead
+        cst.width_pt = 2.0;
+        conn.style.stroke = Some(cst);
+        conn.text = ShapeText::plain("RPC");
+        let page = &mut diag.pages[0];
+        page.add_shape(a);
+        page.add_shape(b);
+        page.add_shape(conn);
+        page.connects.push(Connect {
+            from_sheet: c_id,
+            from_cell: "BeginX".into(),
+            from_part: FROM_PART_BEGIN,
+            to_sheet: a_id,
+            to_cell: "PinX".into(),
+            to_part: TO_PART_WHOLE_SHAPE,
+        });
+        page.connects.push(Connect {
+            from_sheet: c_id,
+            from_cell: "EndX".into(),
+            from_part: FROM_PART_END,
+            to_sheet: b_id,
+            to_cell: "PinX".into(),
+            to_part: TO_PART_WHOLE_SHAPE,
+        });
+        let _ = reroute_connected(page, &[a_id, b_id]);
+        let odiagram = write_diagram(&diag, None).unwrap();
+
+        // Embed in Write Doc, verify .owrite round-trip, vector paint items, and PDF export.
+        let mut wdoc = Doc::new("arch.owrite");
+        let did = wdoc.insert_diagram(odiagram.clone(), 0, 5760, 3600, None).unwrap();
+        assert_eq!(did, 0);
+        let saved = wdoc.native_bytes();
+        let reloaded = Doc::from_native("arch.owrite", &saved).unwrap();
+        let tdoc = reloaded.ed.borrow().doc.clone();
+        assert_eq!(tdoc.diagrams.get(did).unwrap().bytes(), odiagram.as_slice());
+
+        let fonts = PinnedFonts::new().unwrap();
+        let mut cache = LayoutCache::default();
+        let mut pager = Paginator::new(&tdoc);
+        while !pager.run(&tdoc, &mut cache, &fonts, 16) {}
+        let pages = pager.pages();
+        let numbering = Numbering::build(&tdoc);
+        let items = paint_page(&tdoc, pages, 0, pager.width(), &mut cache, &fonts, &numbering, "1");
+        let path_count = items.iter().filter(|it| matches!(it, Item::Path { .. })).count();
+        let glyph_text: String = items
+            .iter()
+            .filter_map(|it| match it {
+                Item::Glyphs(r) => Some(r.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        // Expect >= 4 paths (two boxes, connector shaft, filled arrowhead).
+        assert!(path_count >= 4, "expected vector diagram paths, got {path_count}");
+        assert!(glyph_text.contains("Client"), "missing diagram label 'Client' in {glyph_text:?}");
+        assert!(glyph_text.contains("Service"), "missing diagram label 'Service' in {glyph_text:?}");
+
+        // Export to PDF cleanly via officina-pdf.
+        let (pdf_bytes, stats) = officina_pdf::export(
+            &tdoc,
+            &fonts,
+            &fonts,
+            &officina_pdf::Info { title: "Arch".into() },
+            Vec::new(),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert!(pdf_bytes.starts_with(b"%PDF"));
+        assert_eq!(stats.pages, 1);
+
+        // Malformed .odiagram payloads fail cleanly without panic.
+        assert!(wdoc.insert_diagram(Vec::new(), 0, 1440, 1440, None).is_err());
+        assert!(wdoc.insert_diagram(b"garbage bytes".to_vec(), 0, 1440, 1440, None).is_err());
+        assert!(wdoc.insert_diagram(odiagram.clone(), 9, 1440, 1440, None).is_err());
+        let mut corrupted = odiagram;
+        corrupted[24] ^= 0xFF;
+        assert!(wdoc.insert_diagram(corrupted, 0, 1440, 1440, None).is_err());
     }
 }

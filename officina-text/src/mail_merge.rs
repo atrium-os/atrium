@@ -215,6 +215,7 @@ impl TextDoc {
         }
         let mut attrs = self.attrs.get(base).clone();
         attrs.object = None;
+        attrs.diagram = None;
         attrs.note = None;
         attrs.field = None;
         attrs.sequence = None;

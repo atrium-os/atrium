@@ -410,6 +410,213 @@ fn shape(deck: &Deck, ctx: &DrawCtx<'_>, owner: Owner, s: &Shape, base: &Xform, 
                 }
             }
         }
+        ShapeKind::Diagram { diagram, .. } => {
+            draw_embedded_diagram(diagram, &xf, w, h, s.id, fonts, out);
+            if let Some(line) = stroke(ctx.theme, &r.line) {
+                out.push(DrawItem::Path { xf, w, h, paths: geom::paths(&Geom::preset("rect"), f.w, f.h).0, fill: None, stroke: Some(line) });
+            }
+        }
+    }
+}
+
+fn scale_rgba_alpha(rgba: u32, opacity: f32) -> u32 {
+    let a = ((rgba & 0xFF) as f32 * opacity.clamp(0.0, 1.0)).round().clamp(0.0, 255.0) as u32;
+    (rgba & 0xFFFF_FF00) | a
+}
+
+fn diagram_dash(dash: &officina_diagram::model::DashPattern) -> Dash {
+    use officina_diagram::model::DashPattern;
+    match dash {
+        DashPattern::Solid => Dash::Solid,
+        DashPattern::Dot => Dash::Dot,
+        DashPattern::Dash => Dash::Dash,
+        DashPattern::DashDot | DashPattern::DashDotDot => Dash::DashDot,
+        DashPattern::LongDash => Dash::LongDash,
+        DashPattern::Custom(v, _) => {
+            if v.is_empty() {
+                Dash::Solid
+            } else {
+                Dash::Dash
+            }
+        }
+    }
+}
+
+/// Lowers an embedded `.odiagram` page directly into `officina-slides` vector
+/// [`DrawItem`]s mapped into the shape's `(0..w, 0..h)` EMU frame via `xf`.
+/// Screen rendering, thumbnails, presenter, and `officina-pdf/src/slides.rs`
+/// all consume this display list automatically.
+fn draw_embedded_diagram(
+    embedded: &EmbeddedDiagram,
+    xf: &Xform,
+    w: f64,
+    h: f64,
+    shape_id: ShapeId,
+    fonts: &dyn Fonts,
+    out: &mut Vec<DrawItem>,
+) {
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let Some(doc) = embedded.diagram() else {
+        return;
+    };
+    let idx = embedded.page_index() as usize;
+    let Some(page) = doc.pages.get(idx) else {
+        return;
+    };
+    let pg_w_pt = (page.width_in * officina_diagram::units::PT_PER_IN).max(1.0);
+    let pg_h_pt = (page.height_in * officina_diagram::units::PT_PER_IN).max(1.0);
+    let u = crate::EMU_PER_PT as f64;
+    let box_w = pg_w_pt * u;
+    let box_h = pg_h_pt * u;
+    let scale = (w / box_w).min(h / box_h);
+    if !scale.is_finite() || scale <= 0.0 {
+        return;
+    }
+    let ox = (w - box_w * scale) / 2.0;
+    let oy = (h - box_h * scale) / 2.0;
+    let item_xf = mul(xf, &[scale, 0.0, 0.0, scale, ox, oy]);
+    let path_w = box_w.round().max(1.0) as i64;
+    let path_h = box_h.round().max(1.0) as i64;
+    let pt_to_emu = |px: f64, py: f64| -> (i64, i64) {
+        ((px * u).round() as i64, (py * u).round() as i64)
+    };
+
+    let opts = officina_diagram::draw::DrawOptions {
+        for_print: false,
+        include_background: true,
+        page_fill: None,
+    };
+    let items = officina_diagram::draw::draw_page(doc, idx, fonts, &opts);
+    let mut opacity_stack: Vec<f32> = Vec::new();
+    let eff_opacity = |stack: &[f32]| -> f32 {
+        stack.iter().copied().fold(1.0f32, |acc, v| acc * v.clamp(0.0, 1.0))
+    };
+
+    for item in items {
+        match item {
+            officina_diagram::draw::DrawItem::PushGroup { opacity, .. } => {
+                opacity_stack.push(opacity.clamp(0.0, 1.0));
+            }
+            officina_diagram::draw::DrawItem::PopGroup => {
+                let _ = opacity_stack.pop();
+            }
+            officina_diagram::draw::DrawItem::Path { steps, fill, stroke, .. } => {
+                use officina_diagram::draw::DrawPaint;
+                use officina_diagram::geom::PathStep;
+                let op = eff_opacity(&opacity_stack);
+                let cmds: Vec<PathCmd> = steps
+                    .iter()
+                    .map(|s| match *s {
+                        PathStep::MoveTo(px, py) => {
+                            let (ex, ey) = pt_to_emu(px, py);
+                            PathCmd::Move(ex, ey)
+                        }
+                        PathStep::LineTo(px, py) => {
+                            let (ex, ey) = pt_to_emu(px, py);
+                            PathCmd::Line(ex, ey)
+                        }
+                        PathStep::CubicTo(x1, y1, x2, y2, x3, y3) => {
+                            let (a, b) = pt_to_emu(x1, y1);
+                            let (c, d) = pt_to_emu(x2, y2);
+                            let (e, f) = pt_to_emu(x3, y3);
+                            PathCmd::Cubic(a, b, c, d, e, f)
+                        }
+                        PathStep::Close => PathCmd::Close,
+                    })
+                    .collect();
+                if cmds.is_empty() {
+                    continue;
+                }
+                let slide_fill = fill.map(|p| match p {
+                    DrawPaint::Solid(c) => Paint::Solid(scale_rgba_alpha(c, op)),
+                    DrawPaint::Linear { stops, from, to } => Paint::Linear {
+                        stops: stops.into_iter().map(|(t, c)| (t, scale_rgba_alpha(c, op))).collect(),
+                        from: (from.0 * u, from.1 * u),
+                        to: (to.0 * u, to.1 * u),
+                    },
+                    DrawPaint::Radial { stops, center, radius } => Paint::Radial {
+                        stops: stops.into_iter().map(|(t, c)| (t, scale_rgba_alpha(c, op))).collect(),
+                        center: (center.0 * u, center.1 * u),
+                        radius: radius * u,
+                    },
+                });
+                let slide_stroke = stroke.filter(|st| st.width_pt > 0.0).map(|st| StrokePaint {
+                    color: scale_rgba_alpha(st.color, op),
+                    width: (st.width_pt * u).max(0.0),
+                    dash: diagram_dash(&st.dash),
+                    head: Arrow::None,
+                    tail: Arrow::None,
+                });
+                if slide_fill.is_some() || slide_stroke.is_some() {
+                    let path = Path {
+                        w: path_w,
+                        h: path_h,
+                        cmds,
+                        filled: slide_fill.is_some(),
+                        stroked: slide_stroke.is_some(),
+                    };
+                    out.push(DrawItem::Path {
+                        xf: item_xf,
+                        w: box_w,
+                        h: box_h,
+                        paths: vec![path],
+                        fill: slide_fill,
+                        stroke: slide_stroke,
+                    });
+                }
+            }
+            officina_diagram::draw::DrawItem::Text { xf: txf, items, .. } => {
+                if items.is_empty() {
+                    continue;
+                }
+                // `txf` maps diagram layout units to diagram points; scale to EMU then compose.
+                let text_xf = mul(
+                    &item_xf,
+                    &[txf[0] * u, txf[1] * u, txf[2] * u, txf[3] * u, txf[4] * u, txf[5] * u],
+                );
+                out.push(DrawItem::Text { xf: text_xf, shape: shape_id, items });
+            }
+            officina_diagram::draw::DrawItem::Image { xf: ixf, w_pt, h_pt, .. } => {
+                let corner = |ux: f64, uy: f64| {
+                    let px = ixf[0] * ux + ixf[2] * uy + ixf[4];
+                    let py = ixf[1] * ux + ixf[3] * uy + ixf[5];
+                    pt_to_emu(px, py)
+                };
+                let c0 = corner(0.0, 0.0);
+                let c1 = corner(w_pt, 0.0);
+                let c2 = corner(w_pt, h_pt);
+                let c3 = corner(0.0, h_pt);
+                let path = Path {
+                    w: path_w,
+                    h: path_h,
+                    cmds: vec![
+                        PathCmd::Move(c0.0, c0.1),
+                        PathCmd::Line(c1.0, c1.1),
+                        PathCmd::Line(c2.0, c2.1),
+                        PathCmd::Line(c3.0, c3.1),
+                        PathCmd::Close,
+                    ],
+                    filled: true,
+                    stroked: true,
+                };
+                out.push(DrawItem::Path {
+                    xf: item_xf,
+                    w: box_w,
+                    h: box_h,
+                    paths: vec![path],
+                    fill: Some(Paint::Solid(0xE8EC_F0FF)),
+                    stroke: Some(StrokePaint {
+                        color: 0x9AA5_B1FF,
+                        width: 0.75 * u,
+                        dash: Dash::Solid,
+                        head: Arrow::None,
+                        tail: Arrow::None,
+                    }),
+                });
+            }
+        }
     }
 }
 

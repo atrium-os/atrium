@@ -804,6 +804,7 @@ name = "officina-slides"
 version = "0.1.0"
 dependencies = [
  "officina-core",
+ "officina-diagram",
  "officina-shapes",
  "officina-text",
 ]

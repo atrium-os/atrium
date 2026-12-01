@@ -576,6 +576,7 @@ impl W<'_> {
                 self.shapes(shapes, rels, s);
                 s.push_str("</p:grpSp>");
             }
+            ShapeKind::Diagram { .. } => {}
         }
     }
 

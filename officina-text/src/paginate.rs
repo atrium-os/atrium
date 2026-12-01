@@ -71,6 +71,8 @@ pub struct PlacedFloat {
     pub w: i64,
     pub h: i64,
     pub object: ObjectRef,
+    /// When `true`, `object.image` indexes [`TextDoc::diagrams`].
+    pub diagram: bool,
 }
 
 impl PlacedFloat {
@@ -869,11 +871,19 @@ impl Paginator {
         }
         for (s, e, a) in p.spans() {
             let at = doc.attrs.get(a);
-            let Some((o, fl)) = at.object.and_then(|o| o.float.map(|fl| (o, fl))).filter(|_| at.deleted.is_none()) else { continue };
+            if at.deleted.is_some() {
+                continue;
+            }
+            let placed_spec = if let Some((o, fl)) = at.object.and_then(|o| o.float.map(|fl| (o, fl))) {
+                Some((o, fl, false))
+            } else {
+                at.diagram.and_then(|d| d.float.map(|fl| (d.as_object_ref(), fl, true)))
+            };
+            let Some((o, fl, diagram)) = placed_spec else { continue };
             for (i, ch) in p.text[s as usize..e as usize].char_indices() {
                 if ch == OBJECT_CHAR {
                     let (fx, fy, fw, fh) = self.float_frame(&o, &fl, x, w, top);
-                    f.floats.push(PlacedFloat { block: b, at: s + i as u32, x: fx, y: fy, w: fw, h: fh, object: o });
+                    f.floats.push(PlacedFloat { block: b, at: s + i as u32, x: fx, y: fy, w: fw, h: fh, object: o, diagram });
                 }
             }
         }

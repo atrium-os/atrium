@@ -186,8 +186,256 @@ pub fn export<W: Write>(doc: &TextDoc, fonts: &dyn Fonts, files: &dyn FontFiles,
     export_with(doc, fonts, files, &opts, out, progress)
 }
 
+/// Installs the process-wide in-process `.odiagram` renderer for
+/// `officina-text` (`atrium-write` and Write PDF export, Officina D3 / Diagram D6).
+///
+/// Safe to call multiple times; only the first installation takes effect.
+pub fn install_diagram_renderer() -> bool {
+    officina_text::diagram::install(Box::new(WriteDiagramRenderer))
+}
+
+struct WriteDiagramRenderer;
+
+fn blend_rgba_over_white(rgba: u32, opacity: f32) -> u32 {
+    let r = ((rgba >> 24) & 0xFF) as f32;
+    let g = ((rgba >> 16) & 0xFF) as f32;
+    let b = ((rgba >> 8) & 0xFF) as f32;
+    let a = (((rgba & 0xFF) as f32) / 255.0 * opacity.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    let mix = |c: f32| (c * a + 255.0 * (1.0 - a)).round().clamp(0.0, 255.0) as u32;
+    (mix(r) << 16) | (mix(g) << 8) | mix(b)
+}
+
+fn diag_dash_to_text(dash: &officina_diagram::model::DashPattern) -> officina_text::model::Dash {
+    use officina_diagram::model::DashPattern;
+    use officina_text::model::Dash;
+    match dash {
+        DashPattern::Solid => Dash::Solid,
+        DashPattern::Dot => Dash::Dot,
+        DashPattern::Dash => Dash::Dash,
+        DashPattern::DashDot | DashPattern::DashDotDot => Dash::DashDot,
+        DashPattern::LongDash => Dash::LongDash,
+        DashPattern::Custom(v, _) => {
+            if v.is_empty() {
+                Dash::Solid
+            } else {
+                Dash::Dash
+            }
+        }
+    }
+}
+
+fn diag_paint_rgb(paint: &officina_diagram::draw::DrawPaint, opacity: f32) -> Option<u32> {
+    use officina_diagram::draw::DrawPaint;
+    match paint {
+        DrawPaint::Solid(c) => {
+            let eff_a = ((*c & 0xFF) as f32 / 255.0) * opacity.clamp(0.0, 1.0);
+            (eff_a > 1e-4).then(|| blend_rgba_over_white(*c, opacity))
+        }
+        DrawPaint::Linear { stops, .. } | DrawPaint::Radial { stops, .. } => {
+            let mid = stops.get(stops.len() / 2).or_else(|| stops.first())?;
+            let eff_a = ((mid.1 & 0xFF) as f32 / 255.0) * opacity.clamp(0.0, 1.0);
+            (eff_a > 1e-4).then(|| blend_rgba_over_white(mid.1, opacity))
+        }
+    }
+}
+
+impl officina_text::diagram::DiagramRenderer for WriteDiagramRenderer {
+    fn validate(&self, bytes: &[u8], page_index: u32) -> Result<(), String> {
+        let mut lazy = officina_diagram::native::LazyDiagram::open(bytes.to_vec())
+            .map_err(|e| e.to_string())?;
+        let idx = page_index as usize;
+        if idx >= lazy.page_count() {
+            return Err(format!("diagram page index {page_index} out of bounds"));
+        }
+        let _ = lazy.load_page(idx).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn paint(
+        &self,
+        bytes: &[u8],
+        page_index: u32,
+        x: i64,
+        y: i64,
+        w: i64,
+        h: i64,
+        fonts: &dyn Fonts,
+        out: &mut Vec<Item>,
+    ) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let Ok(doc) = officina_diagram::native::read_diagram(bytes) else {
+            return;
+        };
+        let idx = page_index as usize;
+        let Some(page) = doc.pages.get(idx) else {
+            return;
+        };
+        let pg_w_pt = (page.width_in * officina_diagram::units::PT_PER_IN).max(1.0);
+        let pg_h_pt = (page.height_in * officina_diagram::units::PT_PER_IN).max(1.0);
+        let scale = (w as f64 / pg_w_pt).min(h as f64 / pg_h_pt);
+        if !scale.is_finite() || scale <= 0.0 {
+            return;
+        }
+        let ox = x as f64 + (w as f64 - pg_w_pt * scale) / 2.0;
+        let oy = y as f64 + (h as f64 - pg_h_pt * scale) / 2.0;
+        let to_lu = |px: f64, py: f64| -> (i64, i64) {
+            ((ox + px * scale).round() as i64, (oy + py * scale).round() as i64)
+        };
+
+        let opts = officina_diagram::draw::DrawOptions {
+            for_print: false,
+            include_background: true,
+            page_fill: None,
+        };
+        let items = officina_diagram::draw::draw_page(&doc, idx, fonts, &opts);
+        let mut opacity_stack: Vec<f32> = Vec::new();
+        let eff_opacity = |stack: &[f32]| -> f32 {
+            stack.iter().copied().fold(1.0f32, |acc, v| acc * v.clamp(0.0, 1.0))
+        };
+
+        for item in items {
+            match item {
+                officina_diagram::draw::DrawItem::PushGroup { opacity, .. } => {
+                    opacity_stack.push(opacity.clamp(0.0, 1.0));
+                }
+                officina_diagram::draw::DrawItem::PopGroup => {
+                    let _ = opacity_stack.pop();
+                }
+                officina_diagram::draw::DrawItem::Path { steps, fill, stroke, .. } => {
+                    use officina_diagram::geom::PathStep;
+                    use officina_text::model::PathCmd;
+                    let op = eff_opacity(&opacity_stack);
+                    let cmds: Vec<PathCmd> = steps
+                        .iter()
+                        .map(|s| match *s {
+                            PathStep::MoveTo(px, py) => {
+                                let (lx, ly) = to_lu(px, py);
+                                PathCmd::Move(lx, ly)
+                            }
+                            PathStep::LineTo(px, py) => {
+                                let (lx, ly) = to_lu(px, py);
+                                PathCmd::Line(lx, ly)
+                            }
+                            PathStep::CubicTo(x1, y1, x2, y2, x3, y3) => {
+                                let (a, b) = to_lu(x1, y1);
+                                let (c, d) = to_lu(x2, y2);
+                                let (e, f) = to_lu(x3, y3);
+                                PathCmd::Cubic(a, b, c, d, e, f)
+                            }
+                            PathStep::Close => PathCmd::Close,
+                        })
+                        .collect();
+                    if cmds.is_empty() {
+                        continue;
+                    }
+                    let fill_rgb = fill.as_ref().and_then(|p| diag_paint_rgb(p, op));
+                    let line_spec = stroke.as_ref().and_then(|st| {
+                        let eff_a = ((st.color & 0xFF) as f32 / 255.0) * op;
+                        if eff_a <= 1e-4 || st.width_pt <= 0.0 {
+                            return None;
+                        }
+                        let lw = (st.width_pt * scale).round().max((LU / 2) as f64) as i64;
+                        Some((blend_rgba_over_white(st.color, op), lw, diag_dash_to_text(&st.dash)))
+                    });
+                    if fill_rgb.is_some() || line_spec.is_some() {
+                        out.push(Item::Path { cmds, fill: fill_rgb, line: line_spec });
+                    }
+                }
+                officina_diagram::draw::DrawItem::Text { xf, items: text_items, .. } => {
+                    // `xf` maps diagram `officina_text` layout units into diagram page points.
+                    let m = [
+                        xf[0] * scale,
+                        xf[1] * scale,
+                        xf[2] * scale,
+                        xf[3] * scale,
+                        ox + xf[4] * scale,
+                        oy + xf[5] * scale,
+                    ];
+                    let s = (m[0] * m[0] + m[1] * m[1]).sqrt();
+                    if !s.is_finite() || s <= 1e-6 {
+                        continue;
+                    }
+                    let det = m[0] * m[3] - m[1] * m[2];
+                    let turned = det > 0.0 && (m[1].abs() > 1e-6 || m[0] < 0.0);
+                    let turn = turned.then_some([m[0] / s, m[1] / s, m[2] / s, m[3] / s]);
+                    let map_pt = |lx: i64, ly: i64| -> (i64, i64) {
+                        let (fx, fy) = (lx as f64, ly as f64);
+                        (
+                            (m[0] * fx + m[2] * fy + m[4]).round() as i64,
+                            (m[1] * fx + m[3] * fy + m[5]).round() as i64,
+                        )
+                    };
+                    for ti in text_items {
+                        match ti {
+                            Item::Glyphs(mut run) => {
+                                let (nx, ny) = map_pt(run.x, run.y);
+                                run.x = nx;
+                                run.y = ny;
+                                run.size = ((run.size as f64) * s).round().max(1.0) as i64;
+                                for g in &mut run.glyphs {
+                                    g.x = ((g.x as f64) * s).round() as i64;
+                                    g.dy = ((g.dy as f64) * s).round() as i64;
+                                }
+                                run.turn = turn;
+                                out.push(Item::Glyphs(run));
+                            }
+                            Item::Rect { x: rx, y: ry, w: rw, h: rh, color } => {
+                                use officina_text::model::PathCmd;
+                                let c0 = map_pt(rx, ry);
+                                let c1 = map_pt(rx + rw, ry);
+                                let c2 = map_pt(rx + rw, ry + rh);
+                                let c3 = map_pt(rx, ry + rh);
+                                out.push(Item::Path {
+                                    cmds: vec![
+                                        PathCmd::Move(c0.0, c0.1),
+                                        PathCmd::Line(c1.0, c1.1),
+                                        PathCmd::Line(c2.0, c2.1),
+                                        PathCmd::Line(c3.0, c3.1),
+                                        PathCmd::Close,
+                                    ],
+                                    fill: Some(color),
+                                    line: None,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                officina_diagram::draw::DrawItem::Image { xf, w_pt, h_pt, .. } => {
+                    use officina_text::model::{Dash, PathCmd};
+                    let corner = |ux: f64, uy: f64| {
+                        let px = xf[0] * ux + xf[2] * uy + xf[4];
+                        let py = xf[1] * ux + xf[3] * uy + xf[5];
+                        to_lu(px, py)
+                    };
+                    let c0 = corner(0.0, 0.0);
+                    let c1 = corner(w_pt, 0.0);
+                    let c2 = corner(w_pt, h_pt);
+                    let c3 = corner(0.0, h_pt);
+                    out.push(Item::Path {
+                        cmds: vec![
+                            PathCmd::Move(c0.0, c0.1),
+                            PathCmd::Line(c1.0, c1.1),
+                            PathCmd::Line(c2.0, c2.1),
+                            PathCmd::Line(c3.0, c3.1),
+                            PathCmd::Close,
+                        ],
+                        fill: Some(0xE8ECF0),
+                        line: Some((0x9AA5B1, (LU / 2).max(1), Dash::Solid)),
+                    });
+                }
+            }
+        }
+    }
+}
+
 /// Writes `doc` as PDF with full [`ExportOptions`] (bookmarks, Tagged PDF, PDF/A-2b, page range).
 pub fn export_with<W: Write>(doc: &TextDoc, fonts: &dyn Fonts, files: &dyn FontFiles, opts: &ExportOptions, out: W, progress: &mut dyn FnMut(usize, usize)) -> io::Result<(W, Stats)> {
+    if !doc.diagrams.is_empty() {
+        let _ = install_diagram_renderer();
+    }
     // Pagination first: `{pages}` needs the count.
     let mut cache = LayoutCache::default();
     let mut pager = Paginator::new(doc);
@@ -582,5 +830,82 @@ mod tests {
         };
         let (_sub_bytes, sub_stats) = export_with(&d, &fonts, &fonts, &opts_sub, Vec::new(), &mut |_, _| {}).unwrap();
         assert_eq!(sub_stats.pages, 2);
+    }
+
+    #[test]
+    fn write_embedded_diagram_exports_vectors_and_text_to_pdf() {
+        use officina_diagram::model::{
+            rgb as drgb, Color as DColor, Connect, Diagram, Fill as DFill, Shape as DShape,
+            ShapeText, Stroke as DStroke, FROM_PART_BEGIN, FROM_PART_END, TO_PART_WHOLE_SHAPE,
+        };
+        use officina_diagram::native::write_diagram;
+        use officina_diagram::routing::reroute_connected;
+        use officina_text::model::{CharAttrs, Float, Wrap, OBJECT_CHAR};
+
+        let mut diag = Diagram::new();
+        let a_id = diag.alloc_id();
+        let b_id = diag.alloc_id();
+        let c_id = diag.alloc_id();
+        let mut a = DShape::new_rect(a_id, 1.5, 4.0, 2.0, 1.0);
+        a.style.fill = Some(DFill::Solid(DColor::Rgba(drgb(0x2B, 0x57, 0x9A))));
+        a.text = ShapeText::plain("NodeA");
+        let mut b = DShape::new_rect(b_id, 5.5, 4.0, 2.0, 1.0);
+        b.style.fill = Some(DFill::Solid(DColor::Rgba(drgb(0xD8, 0x3B, 0x01))));
+        b.text = ShapeText::plain("NodeB");
+        let mut conn = DShape::new_connector(c_id, 2.5, 4.0, 4.5, 4.0);
+        let mut cst = conn.style.stroke.unwrap_or_else(DStroke::default);
+        cst.end_arrow = 4;
+        cst.width_pt = 1.5;
+        conn.style.stroke = Some(cst);
+        let pg = &mut diag.pages[0];
+        pg.add_shape(a);
+        pg.add_shape(b);
+        pg.add_shape(conn);
+        pg.connects.push(Connect {
+            from_sheet: c_id,
+            from_cell: "BeginX".into(),
+            from_part: FROM_PART_BEGIN,
+            to_sheet: a_id,
+            to_cell: "PinX".into(),
+            to_part: TO_PART_WHOLE_SHAPE,
+        });
+        pg.connects.push(Connect {
+            from_sheet: c_id,
+            from_cell: "EndX".into(),
+            from_part: FROM_PART_END,
+            to_sheet: b_id,
+            to_cell: "PinX".into(),
+            to_part: TO_PART_WHOLE_SHAPE,
+        });
+        let _ = reroute_connected(pg, &[a_id, b_id]);
+        let odiagram = write_diagram(&diag, None).unwrap();
+
+        let mut d = TextDoc::new();
+        let inline_ref = d.embed_diagram(odiagram.clone(), 0, 5760, 2880, None).unwrap();
+        let float_ref = d
+            .embed_diagram(
+                odiagram,
+                0,
+                2880,
+                1440,
+                Some(Float { wrap: Wrap::Square, ..Float::default() }),
+            )
+            .unwrap();
+        let a1 = d.attrs.intern(CharAttrs { diagram: Some(inline_ref), ..Default::default() });
+        let a2 = d.attrs.intern(CharAttrs { diagram: Some(float_ref), ..Default::default() });
+        d.push_para(&format!("Diagram: {OBJECT_CHAR}"), 0, vec![(0, 0), (9, a1)]);
+        d.push_para(&format!("{OBJECT_CHAR} Floating diagram paragraph."), 0, vec![(0, a2), (3, 0)]);
+
+        let fonts = PinnedFonts::new().unwrap();
+        let (pdf_bytes, stats) = export(&d, &fonts, &fonts, &Info { title: "Diagram PDF".into() }, Vec::new(), &mut |_, _| {}).unwrap();
+        assert!(pdf_bytes.starts_with(b"%PDF"));
+        assert_eq!(stats.pages, 1);
+        assert!(stats.fonts >= 1);
+        let fdoc = folium_doc::Doc::open(
+            Box::new(folium_syntax::source::Bytes(std::sync::Arc::from(pdf_bytes))),
+            b"",
+        )
+        .unwrap();
+        assert_eq!(fdoc.page_count(), 1);
     }
 }

@@ -130,10 +130,16 @@ pub fn audit(doc: &TextDoc) -> Vec<AccessibilityIssue> {
             if attr.deleted.is_some() || attr.conflict.is_some() {
                 continue;
             }
-            if attr.object.is_some() && p.text[s as usize..e as usize].contains(OBJECT_CHAR) {
+            if (attr.object.is_some() || attr.diagram.is_some()) && p.text[s as usize..e as usize].contains(OBJECT_CHAR) {
                 let empty_alt = attr.alt.as_ref().is_none_or(|t| t.trim().is_empty());
                 if empty_alt {
-                    let what = if attr.object.is_some_and(|o| o.shape) { "Shape" } else { "Image" };
+                    let what = if attr.diagram.is_some() {
+                        "Diagram"
+                    } else if attr.object.is_some_and(|o| o.shape) {
+                        "Shape"
+                    } else {
+                        "Image"
+                    };
                     issues.push(AccessibilityIssue {
                         kind: IssueKind::MissingAltText,
                         severity: Severity::Warning,
@@ -244,7 +250,7 @@ impl TextDoc {
             return Vec::new();
         };
         let mut attrs = self.attrs.get(a).clone();
-        if attrs.object.is_none() {
+        if attrs.object.is_none() && attrs.diagram.is_none() {
             return Vec::new();
         }
         let cleaned = clean_alt(alt);

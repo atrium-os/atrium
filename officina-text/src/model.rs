@@ -64,6 +64,8 @@ pub struct CharAttrs {
     pub index_entry: Option<IndexEntry>,
     /// An equation anchored on this U+FFFC character.
     pub equation: Option<Arc<crate::math::Equation>>,
+    /// An embedded `.odiagram` diagram anchored on this U+FFFC character.
+    pub diagram: Option<DiagramRef>,
     /// The language of East Asian text (BCP 47, "ja-JP", "zh-TW"): which
     /// forms a Han character takes (Word's `w:lang w:eastAsia`).
     pub lang_ea: Option<Arc<str>>,
@@ -883,6 +885,29 @@ pub struct ObjectRef {
     pub shape: bool,
 }
 
+/// An embedded `.odiagram` vector diagram: an index in [`TextDoc::diagrams`]
+/// and the frame it is drawn in, in twips. Supports both inline and floating
+/// placement, matching [`ObjectRef`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DiagramRef {
+    /// Index in [`TextDoc::diagrams`].
+    pub id: u32,
+    /// Frame width in twips (`1..=MAX_OBJECT_TWIPS`).
+    pub width: u32,
+    /// Frame height in twips (`1..=MAX_OBJECT_TWIPS`).
+    pub height: u32,
+    /// Optional floating placement & text wrap around the diagram.
+    pub float: Option<Float>,
+}
+
+impl DiagramRef {
+    /// Projects this diagram frame's geometry into an [`ObjectRef`] for shared
+    /// inline/float layout sizing.
+    pub fn as_object_ref(self) -> ObjectRef {
+        ObjectRef { image: self.id, width: self.width, height: self.height, float: self.float, shape: false }
+    }
+}
+
 pub use officina_shapes::{Geom, Path as ShapePath, PathCmd};
 
 /// Whether `name` is a preset outline we draw.
@@ -1153,6 +1178,7 @@ impl CharAttrs {
             sequence: self.sequence.or(under.sequence),
             index_entry: self.index_entry.clone().or_else(|| under.index_entry.clone()),
             equation: self.equation.clone().or_else(|| under.equation.clone()),
+            diagram: self.diagram.or(under.diagram),
             lang_ea: self.lang_ea.clone().or_else(|| under.lang_ea.clone()),
             caps: self.caps.or(under.caps),
             hidden: self.hidden.or(under.hidden),
@@ -1195,6 +1221,8 @@ pub struct CharFormat {
     pub index_entry: Option<IndexEntry>,
     /// An equation anchored at this U+FFFC character.
     pub equation: Option<Arc<crate::math::Equation>>,
+    /// An embedded `.odiagram` diagram anchored at this U+FFFC character.
+    pub diagram: Option<DiagramRef>,
     /// See [`CharAttrs::lang_ea`].
     pub lang_ea: Option<Arc<str>>,
     pub caps: Caps,
@@ -1211,7 +1239,7 @@ pub struct CharFormat {
 
 impl Default for CharFormat {
     fn default() -> Self {
-        CharFormat { bold: false, italic: false, underline: false, strike: false, size: 22, color: 0x000000, highlight: None, family: "IBM Plex Sans".into(), link: None, object: None, vert: VertAlign::Baseline, note: None, comments: None, rev: None, deleted: None, fmt: None, conflict: None, field: None, sequence: None, index_entry: None, equation: None, lang_ea: None, caps: Caps::Normal, hidden: false, dstrike: false, spacing: 0, scale: 100, effects: 0, alt: None, merge_field: None }
+        CharFormat { bold: false, italic: false, underline: false, strike: false, size: 22, color: 0x000000, highlight: None, family: "IBM Plex Sans".into(), link: None, object: None, vert: VertAlign::Baseline, note: None, comments: None, rev: None, deleted: None, fmt: None, conflict: None, field: None, sequence: None, index_entry: None, equation: None, diagram: None, lang_ea: None, caps: Caps::Normal, hidden: false, dstrike: false, spacing: 0, scale: 100, effects: 0, alt: None, merge_field: None }
     }
 }
 
@@ -1291,6 +1319,9 @@ impl CharFormat {
         }
         if a.equation.is_some() {
             self.equation = a.equation.clone();
+        }
+        if a.diagram.is_some() {
+            self.diagram = a.diagram;
         }
         if a.field.is_some() {
             self.field = a.field;
@@ -2429,7 +2460,7 @@ impl Para {
         let delta = new_end as i64 - old_end as i64;
         let mid = {
             let a = self.attr_at((pre as u32).saturating_sub(1));
-            if attrs.get(a).object.is_some() || attrs.get(a).note.is_some() || attrs.get(a).field.is_some() || attrs.get(a).sequence.is_some() || attrs.get(a).equation.is_some() || attrs.get(a).merge_field.is_some() { plain } else { a }
+            if attrs.get(a).object.is_some() || attrs.get(a).diagram.is_some() || attrs.get(a).note.is_some() || attrs.get(a).field.is_some() || attrs.get(a).sequence.is_some() || attrs.get(a).equation.is_some() || attrs.get(a).merge_field.is_some() { plain } else { a }
         };
         let mut runs = Vec::with_capacity(self.runs.len() + 2);
         for &(at, a) in &self.runs {
@@ -2687,6 +2718,8 @@ pub struct TextDoc {
     pub images: Images,
     /// The drawn shapes placed in the text (as pictures are).
     pub shapes: Store<ShapeData>,
+    /// Embedded `.odiagram` vector diagrams placed in the text.
+    pub diagrams: Store<crate::diagram::DiagramData>,
     /// Footnotes and endnotes, anchored in the text.
     pub notes: Notes,
     /// Comments on ranges of the text.
@@ -2756,7 +2789,7 @@ impl Default for TextDoc {
 impl TextDoc {
     /// One empty Normal paragraph.
     pub fn new() -> TextDoc {
-        let mut d = TextDoc { blocks: BlockTree::default(), attrs: AttrTable::default(), styles: StyleSheet::default(), page: PageSetup::default(), header: None, footer: None, first_page: None, even_pages: None, images: Images::default(), shapes: Store::new(MAX_SHAPES), notes: Notes::default(), comments: Comments::default(), revisions: Store::new(MAX_REVISIONS), deletions: Store::new(MAX_DELETIONS), conflicts: Store::new(MAX_CONFLICTS), tracking: false, settings: Settings::default(), tables: Default::default(), bookmarks: Default::default(), sources: Store::new(MAX_BIB_SOURCES), field_values: HashMap::new(), sequence_values: HashMap::new(), page_note_numbers: HashMap::new(), props: crate::docprops::DocProps::default(), merge_preview: None, next_id: 1, changes: None };
+        let mut d = TextDoc { blocks: BlockTree::default(), attrs: AttrTable::default(), styles: StyleSheet::default(), page: PageSetup::default(), header: None, footer: None, first_page: None, even_pages: None, images: Images::default(), shapes: Store::new(MAX_SHAPES), diagrams: Store::new(crate::diagram::MAX_DIAGRAMS), notes: Notes::default(), comments: Comments::default(), revisions: Store::new(MAX_REVISIONS), deletions: Store::new(MAX_DELETIONS), conflicts: Store::new(MAX_CONFLICTS), tracking: false, settings: Settings::default(), tables: Default::default(), bookmarks: Default::default(), sources: Store::new(MAX_BIB_SOURCES), field_values: HashMap::new(), sequence_values: HashMap::new(), page_note_numbers: HashMap::new(), props: crate::docprops::DocProps::default(), merge_preview: None, next_id: 1, changes: None };
         let id = d.new_id();
         d.blocks.insert(0, Block::Para(Para::new(id, "", 0)));
         d
@@ -3394,6 +3427,31 @@ impl TextDoc {
     /// The block whose text places shape `id`.
     pub fn shape_anchor(&self, id: u32) -> Option<usize> {
         self.blocks.iter().position(|b| b.as_para().is_some_and(|p| p.text.contains(OBJECT_CHAR) && p.runs.iter().any(|r| self.attrs.get(r.1).object.is_some_and(|o| o.shape && o.image == id))))
+    }
+
+    /// The block whose text places embedded diagram `id`.
+    pub fn diagram_anchor(&self, id: u32) -> Option<usize> {
+        self.blocks.iter().position(|b| b.as_para().is_some_and(|p| p.text.contains(OBJECT_CHAR) && p.runs.iter().any(|r| self.attrs.get(r.1).diagram.is_some_and(|d| d.id == id))))
+    }
+
+    /// Validates an `.odiagram` payload and stores it in [`TextDoc::diagrams`],
+    /// returning a [`DiagramRef`] ready to intern into [`CharAttrs::diagram`].
+    pub fn embed_diagram(
+        &mut self,
+        bytes: impl Into<Arc<[u8]>>,
+        page_index: u32,
+        width_twips: u32,
+        height_twips: u32,
+        float: Option<Float>,
+    ) -> Result<DiagramRef, crate::diagram::DiagramError> {
+        if width_twips == 0 || width_twips > MAX_OBJECT_TWIPS || height_twips == 0 || height_twips > MAX_OBJECT_TWIPS {
+            return Err(crate::diagram::DiagramError::Invalid("diagram dimensions out of bounds".into()));
+        }
+        let data = crate::diagram::DiagramData::new(bytes, page_index)?;
+        let Some(id) = self.diagrams.add(data) else {
+            return Err(crate::diagram::DiagramError::TooLarge);
+        };
+        Ok(DiagramRef { id, width: width_twips, height: height_twips, float })
     }
 
     pub fn anchor_of(&self, id: NoteId) -> Option<(usize, u32)> {
