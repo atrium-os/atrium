@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use officina_slides::draw::{self, DrawItem, Notes};
 use officina_slides::model::*;
-use officina_slides::ops::{new_slide, DeckOp, Target};
+use officina_slides::ops::{duplicate_slide, new_slide, reset_placeholder, set_slide_layout, DeckOp, Target};
 use officina_slides::resolve::{self, Owner};
 use officina_text::layout::{FixedFonts, Fonts, PinnedFonts};
 use pergola::event::{Event, Key, KeyEventKind};
@@ -36,6 +36,7 @@ use crate::render::{self, Place};
 pub const PICKER_SLOT: u64 = 1;
 pub const TOOLBAR_H: f32 = 48.0;
 pub const STATUS_H: f32 = 26.0;
+pub const NOTES_H: f32 = 96.0;
 pub const STRIP_W: f32 = 196.0;
 /// The slide strip's thumbnail width and the room each takes.
 pub const THUMB_W: f32 = 148.0;
@@ -68,6 +69,14 @@ pub enum Cmd {
     NewSlide(usize),
     DuplicateSlide,
     DeleteSlide,
+    MoveSlideUp,
+    MoveSlideDown,
+    ToggleHideSlide,
+    SetLayout(usize),
+    ToggleHideLayoutShapes,
+    ResetPlaceholders,
+    ToggleNotes,
+    SetNotes,
     TextBox,
     /// A shape of preset `i` of [`SHAPES`].
     Shape(usize),
@@ -75,9 +84,19 @@ pub enum Cmd {
     DeleteShape,
     BringForward,
     SendBackward,
+    BringToFront,
+    SendToBack,
     /// Align the selection: left, centre, right, top, middle, bottom (to the
     /// slide for one shape, to their box for several).
     Align(u8),
+    /// Distribute 3+ shapes evenly: horizontally (`true`) or vertically (`false`).
+    Distribute(bool),
+    /// Rotate selected shapes by `delta` 60,000ths of a degree.
+    Rotate(i32),
+    /// Flip selected shapes horizontally (`true`) or vertically (`false`).
+    Flip(bool),
+    /// Set crop `[l, t, r, b]` (1/100,000ths) on selected pictures (`[0; 4]` resets).
+    Crop([i32; 4]),
     Group,
     Ungroup,
     SelectAll,
@@ -90,15 +109,24 @@ pub enum Cmd {
 }
 
 /// The Arrange menu: (label, command).
-pub const ARRANGE: [(&str, Cmd); 12] = [
+pub const ARRANGE: [(&str, Cmd); 21] = [
     ("Bring Forward", Cmd::BringForward),
     ("Send Backward", Cmd::SendBackward),
+    ("Bring to Front", Cmd::BringToFront),
+    ("Send to Back", Cmd::SendToBack),
     ("Align Left", Cmd::Align(0)),
     ("Align Center", Cmd::Align(1)),
     ("Align Right", Cmd::Align(2)),
     ("Align Top", Cmd::Align(3)),
     ("Align Middle", Cmd::Align(4)),
     ("Align Bottom", Cmd::Align(5)),
+    ("Distribute Horizontally", Cmd::Distribute(true)),
+    ("Distribute Vertically", Cmd::Distribute(false)),
+    ("Rotate 90° CW", Cmd::Rotate(5_400_000)),
+    ("Rotate 90° CCW", Cmd::Rotate(-5_400_000)),
+    ("Flip Horizontal", Cmd::Flip(true)),
+    ("Flip Vertical", Cmd::Flip(false)),
+    ("Reset Crop", Cmd::Crop([0; 4])),
     ("Group", Cmd::Group),
     ("Ungroup", Cmd::Ungroup),
     ("Select All", Cmd::SelectAll),
@@ -179,6 +207,8 @@ pub struct Slides {
     new_menu: Mutable<MenuState>,
     print_menu: Mutable<MenuState>,
     print_hidden: Mutable<bool>,
+    notes_open: Mutable<bool>,
+    notes_text: Mutable<TextEdit>,
     shape_menu: Mutable<MenuState>,
     arrange_menu: Mutable<MenuState>,
     /// Device px per point.
@@ -233,6 +263,8 @@ impl Slides {
             new_menu: Mutable::new(MenuState::default()),
             print_menu: Mutable::new(MenuState::default()),
             print_hidden: Mutable::new(false),
+            notes_open: Mutable::new(false),
+            notes_text: Mutable::new(TextEdit::new("")),
             shape_menu: Mutable::new(MenuState::default()),
             arrange_menu: Mutable::new(MenuState::default()),
             scale: Rc::new(Cell::new(1.0)),
@@ -241,6 +273,20 @@ impl Slides {
 
     pub fn include_hidden_in_print(&self) -> bool {
         self.print_hidden.get()
+    }
+
+    pub fn notes_open(&self) -> bool {
+        self.notes_open.get()
+    }
+
+    fn sync_notes(&self) {
+        if !self.notes_open.get() {
+            return;
+        }
+        let mut d = self.doc.borrow_mut();
+        let cur = d.current;
+        let text = d.deck.slide(cur).ok().and_then(|s| s.notes.as_ref().map(|n| n.text())).unwrap_or_default();
+        self.notes_text.set(TextEdit::new(&text));
     }
 
     pub fn changed(&self) {
@@ -254,6 +300,8 @@ impl Slides {
         self.lists.borrow_mut().map.clear();
         self.strip_first.set(0);
         self.print_hidden.set(false);
+        self.notes_open.set(false);
+        self.notes_text.set(TextEdit::new(""));
         self.deck_key.set(self.deck_key.get() + 1);
         self.changed();
         old
@@ -264,10 +312,15 @@ impl Slides {
         PRect::new(STRIP_W, TOOLBAR_H, (w - STRIP_W).max(80.0), (h - TOOLBAR_H - STATUS_H).max(80.0))
     }
 
+    fn canvas_rect_for(&self, w: f32, h: f32) -> PRect {
+        let notes = if self.notes_open.get() { NOTES_H } else { 0.0 };
+        PRect::new(STRIP_W, TOOLBAR_H, (w - STRIP_W).max(80.0), (h - TOOLBAR_H - STATUS_H - notes).max(80.0))
+    }
+
     /// The slide's place in the canvas: fitted with a margin, centred.
     pub fn slide_place(&self, deck: &Deck) -> Place {
         let (w, h) = self.size.get();
-        let c = Self::canvas_rect(w, h);
+        let c = self.canvas_rect_for(w, h);
         let (sw, sh) = (deck.size.0 as f64, deck.size.1 as f64);
         let k = ((c.w() as f64 - 2.0 * MARGIN as f64) / sw).min((c.h() as f64 - 2.0 * MARGIN as f64) / sh).max(1e-7);
         Place { k, x: c.x() as f64 + (c.w() as f64 - sw * k) / 2.0, y: c.y() as f64 + (c.h() as f64 - sh * k) / 2.0 }
@@ -342,6 +395,7 @@ impl Slides {
         } else if i >= first + per {
             self.strip_first.set(i + 1 - per);
         }
+        self.sync_notes();
         self.changed();
     }
 
@@ -425,6 +479,10 @@ impl Slides {
                 }
                 let n = d.deck.slide_count();
                 d.current = d.current.min(n.saturating_sub(1));
+                drop(d);
+                self.sync_notes();
+                self.changed();
+                return true;
             }
             Cmd::NewSlide(i) => {
                 let Some(l) = d.deck.layouts.get(i).map(|l| l.id) else { return true };
@@ -435,20 +493,7 @@ impl Slides {
                 return true;
             }
             Cmd::DuplicateSlide => {
-                let Ok(s) = d.deck.slide(cur) else { return true };
-                let mut s = s.clone();
-                s.id = d.deck.new_id();
-                let mut next = || d.deck.new_id();
-                fn renumber(v: &mut [Shape], next: &mut dyn FnMut() -> u32) {
-                    for x in v {
-                        x.id = next();
-                        if let ShapeKind::Group { shapes, .. } = &mut x.kind {
-                            renumber(shapes, next);
-                        }
-                    }
-                }
-                renumber(&mut s.shapes, &mut next);
-                s.builds.clear();
+                let Some(s) = duplicate_slide(&mut d.deck, cur) else { return true };
                 d.run("Duplicate Slide", vec![DeckOp::InsertSlide { at: cur + 1, slide: Box::new(s) }]);
                 drop(d);
                 self.go(cur + 1);
@@ -463,6 +508,77 @@ impl Slides {
                     drop(d);
                     self.go(cur.min(n - 1));
                     return true;
+                }
+            }
+            Cmd::MoveSlideUp | Cmd::MoveSlideDown => {
+                let n = d.deck.slide_count();
+                let to = if c == Cmd::MoveSlideUp {
+                    if cur == 0 {
+                        return true;
+                    }
+                    cur - 1
+                } else {
+                    if cur + 1 >= n {
+                        return true;
+                    }
+                    cur + 1
+                };
+                let label = if c == Cmd::MoveSlideUp { "Move Slide Up" } else { "Move Slide Down" };
+                d.run(label, vec![DeckOp::MoveSlide { id: sid, to }]);
+                drop(d);
+                self.go(to);
+                return true;
+            }
+            Cmd::ToggleHideSlide => {
+                let Ok(s) = d.deck.slide(cur) else { return true };
+                let mut p = s.props();
+                p.hidden = !p.hidden;
+                let label = if p.hidden { "Hide Slide" } else { "Show Slide" };
+                d.run(label, vec![DeckOp::SetSlide { id: sid, props: Box::new(p) }]);
+            }
+            Cmd::SetLayout(i) => {
+                let Some(new_layout) = d.deck.layouts.get(i).map(|l| l.id) else { return true };
+                if let Some(ops) = set_slide_layout(&mut d.deck, cur, new_layout) {
+                    d.run("Change Layout", ops);
+                    *self.sel.borrow_mut() = Sel::default();
+                }
+            }
+            Cmd::ToggleHideLayoutShapes => {
+                let Ok(s) = d.deck.slide(cur) else { return true };
+                let mut p = s.props();
+                p.hide_layout_shapes = !p.hide_layout_shapes;
+                let label = if p.hide_layout_shapes { "Hide Layout Shapes" } else { "Show Layout Shapes" };
+                d.run(label, vec![DeckOp::SetSlide { id: sid, props: Box::new(p) }]);
+            }
+            Cmd::ResetPlaceholders => {
+                let Ok(s) = d.deck.slide(cur) else { return true };
+                let targets: Vec<Shape> = if chosen.is_empty() {
+                    s.shapes.clone()
+                } else {
+                    s.shapes.iter().filter(|x| chosen.contains(&x.id)).cloned().collect()
+                };
+                let ops: Vec<DeckOp> = targets.iter()
+                    .filter_map(reset_placeholder)
+                    .map(|sh| DeckOp::SetShape { target: Target::Slide(sid), shape: Box::new(sh) })
+                    .collect();
+                d.run("Reset Placeholders", ops);
+            }
+            Cmd::ToggleNotes => {
+                let open = !self.notes_open.get();
+                self.notes_open.set(open);
+                if open {
+                    let text = d.deck.slide(cur).ok().and_then(|s| s.notes.as_ref().map(|n| n.text())).unwrap_or_default();
+                    self.notes_text.set(TextEdit::new(&text));
+                }
+            }
+            Cmd::SetNotes => {
+                let Ok(s) = d.deck.slide(cur) else { return true };
+                let text = self.notes_text.get_cloned().text().to_string();
+                let cur_text = s.notes.as_ref().map(|n| n.text()).unwrap_or_default();
+                if text != cur_text {
+                    let mut p = s.props();
+                    p.notes = if text.is_empty() { None } else { Some(TextBody::plain(&text)) };
+                    d.run("Edit Speaker Notes", vec![DeckOp::SetSlide { id: sid, props: Box::new(p) }]);
                 }
             }
             Cmd::TextBox | Cmd::Shape(_) => {
@@ -532,6 +648,82 @@ impl Slides {
                 }
                 d.run("Align", ops);
             }
+            Cmd::Distribute(horiz) => {
+                let Ok(s) = d.deck.slide(cur) else { return true };
+                let s = s.clone();
+                let owner = Owner::Slide(s.layout);
+                let shapes: Vec<Shape> = chosen.iter().filter_map(|&id| s.shapes.iter().find(|x| x.id == id).cloned()).collect();
+                if shapes.len() < 3 {
+                    d.status = "Select three or more shapes to distribute them.".into();
+                } else {
+                    let frames: Vec<Rect> = shapes.iter().map(|x| resolve::resolve(&d.deck, owner, x).frame).collect();
+                    let next = distributed(&frames, horiz);
+                    let mut ops = Vec::new();
+                    for (mut x, (f, n)) in shapes.into_iter().zip(frames.into_iter().zip(next)) {
+                        if n != f {
+                            x.frame = Some(n);
+                            ops.push(DeckOp::SetShape { target: Target::Slide(sid), shape: Box::new(x) });
+                        }
+                    }
+                    d.run(if horiz { "Distribute Horizontally" } else { "Distribute Vertically" }, ops);
+                }
+            }
+            Cmd::Rotate(delta) => {
+                let Ok(s) = d.deck.slide(cur) else { return true };
+                let s = s.clone();
+                let owner = Owner::Slide(s.layout);
+                let mut ops = Vec::new();
+                for &id in &chosen {
+                    let Some(mut x) = s.shapes.iter().find(|x| x.id == id).cloned() else { continue };
+                    let r = resolve::resolve(&d.deck, owner, &x);
+                    if x.frame.is_none() {
+                        x.frame = Some(r.frame);
+                    }
+                    x.rot = (r.rot + delta).rem_euclid(21_600_000);
+                    x.flip_h = r.flip_h;
+                    x.flip_v = r.flip_v;
+                    ops.push(DeckOp::SetShape { target: Target::Slide(sid), shape: Box::new(x) });
+                }
+                d.run("Rotate", ops);
+            }
+            Cmd::Flip(horiz) => {
+                let Ok(s) = d.deck.slide(cur) else { return true };
+                let s = s.clone();
+                let owner = Owner::Slide(s.layout);
+                let mut ops = Vec::new();
+                for &id in &chosen {
+                    let Some(mut x) = s.shapes.iter().find(|x| x.id == id).cloned() else { continue };
+                    let r = resolve::resolve(&d.deck, owner, &x);
+                    if x.frame.is_none() {
+                        x.frame = Some(r.frame);
+                    }
+                    x.rot = r.rot;
+                    x.flip_h = if horiz { !r.flip_h } else { r.flip_h };
+                    x.flip_v = if horiz { r.flip_v } else { !r.flip_v };
+                    ops.push(DeckOp::SetShape { target: Target::Slide(sid), shape: Box::new(x) });
+                }
+                d.run(if horiz { "Flip Horizontal" } else { "Flip Vertical" }, ops);
+            }
+            Cmd::Crop(crop) => {
+                let l = crop[0].clamp(0, 99_000);
+                let t = crop[1].clamp(0, 99_000);
+                let r = crop[2].clamp(0, 99_000 - l);
+                let b = crop[3].clamp(0, 99_000 - t);
+                let clamped = [l, t, r, b];
+                let Ok(s) = d.deck.slide(cur) else { return true };
+                let s = s.clone();
+                let mut ops = Vec::new();
+                for &id in &chosen {
+                    let Some(mut x) = s.shapes.iter().find(|x| x.id == id).cloned() else { continue };
+                    if let ShapeKind::Picture { crop: ref mut cur_crop, .. } = x.kind {
+                        if *cur_crop != clamped {
+                            *cur_crop = clamped;
+                            ops.push(DeckOp::SetShape { target: Target::Slide(sid), shape: Box::new(x) });
+                        }
+                    }
+                }
+                d.run(if clamped == [0; 4] { "Reset Crop" } else { "Crop Picture" }, ops);
+            }
             Cmd::Group => {
                 let Ok(s) = d.deck.slide(cur) else { return true };
                 let s = s.clone();
@@ -542,8 +734,12 @@ impl Slides {
                     d.status = "Select two or more shapes to group them.".into();
                 } else {
                     for (_, m) in &mut members {
-                        // Placeholders keep their place once in a group.
-                        m.frame = Some(resolve::resolve(&d.deck, owner, m).frame);
+                        // Placeholders keep their geometry once in a group.
+                        let r = resolve::resolve(&d.deck, owner, m);
+                        m.frame = Some(r.frame);
+                        m.rot = r.rot;
+                        m.flip_h = r.flip_h;
+                        m.flip_v = r.flip_v;
                     }
                     let frames: Vec<Rect> = members.iter().map(|(_, m)| m.frame.unwrap_or_default()).collect();
                     let b = union(&frames).unwrap_or_default();
@@ -568,16 +764,23 @@ impl Slides {
                 for &id in &chosen {
                     let Some(at) = s.shapes.iter().position(|x| x.id == id) else { continue };
                     let g = &s.shapes[at];
-                    let ShapeKind::Group { shapes: kids, .. } = &g.kind else { continue };
+                    let ShapeKind::Group { child, shapes: kids } = &g.kind else { continue };
+                    let gf = resolve::resolve(&d.deck, owner, g).frame;
+                    let sx = if child.w != 0 { gf.w as f64 / child.w as f64 } else { 1.0 };
+                    let sy = if child.h != 0 { gf.h as f64 / child.h as f64 } else { 1.0 };
                     let m = draw::group_xform(&d.deck, owner, g);
                     ops.push(DeckOp::RemoveShape { target: Target::Slide(sid), id });
                     for (k, kid) in kids.iter().enumerate() {
                         let mut kid = kid.clone();
-                        let f = resolve::resolve(&d.deck, owner, &kid).frame;
-                        let (x0, y0) = draw::apply(&m, f.x as f64, f.y as f64);
-                        let (x1, y1) = draw::apply(&m, (f.x + f.w) as f64, (f.y + f.h) as f64);
-                        kid.frame = Some(Rect::new(x0.min(x1).round() as i64, y0.min(y1).round() as i64, (x1 - x0).abs().round() as i64, (y1 - y0).abs().round() as i64));
-                        kid.rot = (kid.rot + g.rot).rem_euclid(21_600_000);
+                        let r = resolve::resolve(&d.deck, owner, &kid);
+                        let f = r.frame;
+                        let (cx, cy) = draw::apply(&m, f.x as f64 + f.w as f64 / 2.0, f.y as f64 + f.h as f64 / 2.0);
+                        let nw = (f.w as f64 * sx).abs().round() as i64;
+                        let nh = (f.h as f64 * sy).abs().round() as i64;
+                        kid.frame = Some(Rect::new((cx - nw as f64 / 2.0).round() as i64, (cy - nh as f64 / 2.0).round() as i64, nw, nh));
+                        kid.rot = (r.rot + g.rot).rem_euclid(21_600_000);
+                        kid.flip_h = r.flip_h ^ g.flip_h;
+                        kid.flip_v = r.flip_v ^ g.flip_v;
                         freed.push(kid.id);
                         ops.push(DeckOp::InsertShape { target: Target::Slide(sid), group: None, at: at + k, shape: Box::new(kid) });
                     }
@@ -592,12 +795,63 @@ impl Slides {
                     sel.more = freed.into_iter().skip(1).collect();
                 }
             }
-            Cmd::BringForward | Cmd::SendBackward => {
-                let Some(id) = shape else { return true };
+            Cmd::BringForward | Cmd::SendBackward | Cmd::BringToFront | Cmd::SendToBack => {
                 let Ok(s) = d.deck.slide(cur) else { return true };
-                let Some((_, at)) = locate(&s.shapes, id) else { return true };
-                let to = if c == Cmd::BringForward { at + 1 } else { at.saturating_sub(1) };
-                d.run(if c == Cmd::BringForward { "Bring Forward" } else { "Send Backward" }, vec![DeckOp::MoveShape { target: Target::Slide(sid), id, to }]);
+                let n = s.shapes.len();
+                let mut pos: Vec<(usize, ShapeId)> = s.shapes.iter().enumerate().filter(|(_, x)| chosen.contains(&x.id)).map(|(i, x)| (i, x.id)).collect();
+                if pos.is_empty() {
+                    if let Some(id) = shape {
+                        if let Some((Some(group), at)) = locate(&s.shapes, id) {
+                            let glen = find(&s.shapes, group).and_then(|g| if let ShapeKind::Group { shapes, .. } = &g.kind { Some(shapes.len()) } else { None }).unwrap_or(0);
+                            let to = match c {
+                                Cmd::BringForward if at + 1 < glen => Some(at + 1),
+                                Cmd::SendBackward if at > 0 => Some(at - 1),
+                                Cmd::BringToFront if at + 1 < glen => Some(glen - 1),
+                                Cmd::SendToBack if at > 0 => Some(0),
+                                _ => None,
+                            };
+                            if let Some(to) = to {
+                                d.run("Reorder Shape", vec![DeckOp::MoveShape { target: Target::Slide(sid), id, to }]);
+                            }
+                        }
+                    }
+                    return true;
+                }
+                let (label, ops) = match c {
+                    Cmd::BringForward => {
+                        if pos.last().is_some_and(|(i, _)| *i + 1 < n) {
+                            pos.reverse();
+                            ("Bring Forward", pos.into_iter().map(|(i, id)| DeckOp::MoveShape { target: Target::Slide(sid), id, to: i + 1 }).collect())
+                        } else {
+                            ("Bring Forward", Vec::new())
+                        }
+                    }
+                    Cmd::SendBackward => {
+                        if pos.first().is_some_and(|(i, _)| *i > 0) {
+                            ("Send Backward", pos.into_iter().map(|(i, id)| DeckOp::MoveShape { target: Target::Slide(sid), id, to: i - 1 }).collect())
+                        } else {
+                            ("Send Backward", Vec::new())
+                        }
+                    }
+                    Cmd::BringToFront => {
+                        let tail_start = n - pos.len();
+                        if pos.iter().enumerate().any(|(k, (i, _))| *i != tail_start + k) {
+                            ("Bring to Front", pos.into_iter().map(|(_, id)| DeckOp::MoveShape { target: Target::Slide(sid), id, to: n - 1 }).collect())
+                        } else {
+                            ("Bring to Front", Vec::new())
+                        }
+                    }
+                    Cmd::SendToBack => {
+                        if pos.iter().enumerate().any(|(k, (i, _))| *i != k) {
+                            pos.reverse();
+                            ("Send to Back", pos.into_iter().map(|(_, id)| DeckOp::MoveShape { target: Target::Slide(sid), id, to: 0 }).collect())
+                        } else {
+                            ("Send to Back", Vec::new())
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                d.run(label, ops);
             }
             Cmd::Open | Cmd::Save | Cmd::SaveAs | Cmd::Print(_) | Cmd::Picture | Cmd::Present(_) | Cmd::Rehearse | Cmd::Reduce | Cmd::PasswordOpen | Cmd::PasswordDone | Cmd::PasswordClose | Cmd::CloseSave | Cmd::CloseDiscard | Cmd::CloseCancel => return false,
         }
@@ -763,6 +1017,39 @@ pub fn aligned(r: Rect, to: Rect, how: u8) -> Rect {
         _ => n.y = to.y + to.h - r.h,
     }
     n
+}
+
+/// Distributes 3+ `frames` evenly with equal gaps horizontally or vertically.
+pub fn distributed(frames: &[Rect], horiz: bool) -> Vec<Rect> {
+    if frames.len() < 3 {
+        return frames.to_vec();
+    }
+    let mut order: Vec<usize> = (0..frames.len()).collect();
+    order.sort_by_key(|&i| {
+        let r = frames[i];
+        if horiz { r.x * 2 + r.w } else { r.y * 2 + r.h }
+    });
+    let first = frames[order[0]];
+    let last = frames[order[order.len() - 1]];
+    let start = if horiz { first.x } else { first.y };
+    let end = if horiz { last.x + last.w } else { last.y + last.h };
+    let sum_len: i64 = order.iter().map(|&i| if horiz { frames[i].w } else { frames[i].h }).sum();
+    let gaps = (order.len() - 1) as f64;
+    let gap = (end - start - sum_len) as f64 / gaps;
+    let mut out = frames.to_vec();
+    let mut cursor = start as f64 + (if horiz { first.w } else { first.h }) as f64 + gap;
+    for &idx in &order[1..order.len() - 1] {
+        let mut r = out[idx];
+        if horiz {
+            r.x = cursor.round() as i64;
+            cursor += r.w as f64 + gap;
+        } else {
+            r.y = cursor.round() as i64;
+            cursor += r.h as f64 + gap;
+        }
+        out[idx] = r;
+    }
+    out
 }
 
 impl Slides {
@@ -1023,6 +1310,17 @@ impl Slides {
                 "g" if m.shift && self.sel.borrow().edit.is_none() => return self.run_cmd(Cmd::Ungroup),
                 "g" if self.sel.borrow().edit.is_none() => return self.run_cmd(Cmd::Group),
                 "a" if self.sel.borrow().edit.is_none() => return self.run_cmd(Cmd::SelectAll),
+                "]" if self.sel.borrow().edit.is_none() => return self.run_cmd(if m.shift { Cmd::BringToFront } else { Cmd::BringForward }),
+                "}" if self.sel.borrow().edit.is_none() => return self.run_cmd(Cmd::BringToFront),
+                "[" if self.sel.borrow().edit.is_none() => return self.run_cmd(if m.shift { Cmd::SendToBack } else { Cmd::SendBackward }),
+                "{" if self.sel.borrow().edit.is_none() => return self.run_cmd(Cmd::SendToBack),
+                _ => {}
+            }
+        }
+        if cmd && m.shift && self.sel.borrow().edit.is_none() {
+            match key {
+                Key::Up => return self.run_cmd(Cmd::MoveSlideUp),
+                Key::Down => return self.run_cmd(Cmd::MoveSlideDown),
                 _ => {}
             }
         }
@@ -1233,8 +1531,14 @@ impl View for Slides {
         {
             let layouts: Vec<String> = self.doc.borrow().deck.layouts.iter().map(|l| l.name.to_string()).collect();
             let mut items: Vec<MenuItem> = layouts.iter().map(MenuItem::new).collect();
-            items.push(MenuItem::new("Duplicate Slide"));
+            items.push(MenuItem::new("Duplicate Slide").separated());
             items.push(MenuItem::new("Delete Slide"));
+            items.push(MenuItem::new("Move Slide Up"));
+            items.push(MenuItem::new("Move Slide Down"));
+            items.push(MenuItem::new("Hide / Show Slide"));
+            items.push(MenuItem::new("Toggle Layout Shapes"));
+            items.push(MenuItem::new("Reset Placeholders"));
+            items.push(MenuItem::new("Speaker Notes").checked(self.notes_open.get()).separated());
             items.push(MenuItem::new("Rehearse Show"));
             items.push(MenuItem::new("Reduce File Size…"));
             items.push(MenuItem::new("Password…"));
@@ -1245,8 +1549,14 @@ impl View for Slides {
                     _ if i < n => Cmd::NewSlide(i),
                     0 => Cmd::DuplicateSlide,
                     1 => Cmd::DeleteSlide,
-                    2 => Cmd::Rehearse,
-                    3 => Cmd::Reduce,
+                    2 => Cmd::MoveSlideUp,
+                    3 => Cmd::MoveSlideDown,
+                    4 => Cmd::ToggleHideSlide,
+                    5 => Cmd::ToggleHideLayoutShapes,
+                    6 => Cmd::ResetPlaceholders,
+                    7 => Cmd::ToggleNotes,
+                    8 => Cmd::Rehearse,
+                    9 => Cmd::Reduce,
                     _ => Cmd::PasswordOpen,
                 };
                 cmds.lock().unwrap().push(c);
@@ -1284,6 +1594,17 @@ impl View for Slides {
 
         self.strip(ctx, h, n, cur);
         self.canvas(ctx, w, h);
+
+        if self.notes_open.get() {
+            let ny = h - STATUS_H - NOTES_H;
+            ctx.add(Node::Rect { rect: PRect::new(STRIP_W, ny, (w - STRIP_W).max(80.0), NOTES_H), fill: t.bg_surface(), radius: 0.0 });
+            ctx.add(Node::Rect { rect: PRect::new(STRIP_W, ny, (w - STRIP_W).max(80.0), 1.0), fill: t.border_default(), radius: 0.0 });
+            ctx.add(Node::Text { rect: PRect::new(STRIP_W + 12.0, ny + 8.0, 120.0, 18.0), content: "Speaker Notes".into(), style: text_style(type_size::XS, Weight::Semibold, t.text_secondary()) });
+            let fw = (w - STRIP_W - 108.0).max(120.0);
+            let cmds = self.cmds.clone();
+            TextField::new(self.notes_text.clone()).placeholder("Click to add speaker notes").at(STRIP_W + 12.0, ny + 30.0).width(fw).on_submit(move |_| cmds.lock().unwrap().push(Cmd::SetNotes)).render(ctx);
+            Button::secondary("Apply").at(w - 84.0, ny + 30.0).width(72.0).on_click(self.cmd(Cmd::SetNotes)).render(ctx);
+        }
 
         // Status line.
         let sy = h - STATUS_H;
@@ -1384,7 +1705,7 @@ impl Slides {
 
     fn canvas(&self, ctx: &mut Ctx, w: f32, h: f32) {
         let t = ctx.theme;
-        let c = Self::canvas_rect(w, h);
+        let c = self.canvas_rect_for(w, h);
         let body = ctx.push(Node::vstack(c, 0.0));
         ctx.set_flex(body, FlexStyle { free: true, ..FlexStyle::default() });
         ctx.add(Node::Rect { rect: c, fill: t.bg_canvas(), radius: 0.0 });
@@ -1708,6 +2029,161 @@ mod tests {
         let mut d = s.doc.borrow_mut();
         let sl = d.deck.slide(1).unwrap();
         assert_eq!((sl.shapes[0].frame.unwrap(), sl.shapes[1].frame.unwrap()), (a, b));
+    }
+
+    #[test]
+    fn distribute_rotate_flip_zorder_crop_and_rotated_ungroup() {
+        let ui = Mutable::new(Ui::default());
+        let s = Slides::new(Doc::new("t"), ui, Mutable::new(0), (1200.0, 800.0));
+        let blank = s.doc.borrow().deck.layouts.iter().position(|l| &*l.kind == "blank").unwrap();
+        s.run_cmd(Cmd::NewSlide(blank));
+        // Insert 3 shapes at x = 0, 200_000, 2_000_000 (width 200_000 each).
+        let (sid, id1, id2, id3, pic_id) = {
+            let mut d = s.doc.borrow_mut();
+            let sid = d.current_id().unwrap();
+            let id1 = d.deck.new_id();
+            let id2 = d.deck.new_id();
+            let id3 = d.deck.new_id();
+            let pic_id = d.deck.new_id();
+            let ops = vec![
+                DeckOp::InsertShape { target: Target::Slide(sid), group: None, at: 0, shape: Box::new(Shape::rect(id1, Rect::new(0, 100_000, 200_000, 100_000), Fill::Solid(officina_slides::model::Color::rgb(0x112233)))) },
+                DeckOp::InsertShape { target: Target::Slide(sid), group: None, at: 1, shape: Box::new(Shape::rect(id2, Rect::new(200_000, 100_000, 200_000, 100_000), Fill::Solid(officina_slides::model::Color::rgb(0x445566)))) },
+                DeckOp::InsertShape { target: Target::Slide(sid), group: None, at: 2, shape: Box::new(Shape::rect(id3, Rect::new(2_000_000, 100_000, 200_000, 100_000), Fill::Solid(officina_slides::model::Color::rgb(0x778899)))) },
+                DeckOp::InsertShape { target: Target::Slide(sid), group: None, at: 3, shape: Box::new(Shape::new(pic_id, Rect::new(0, 500_000, 400_000, 300_000), ShapeKind::Picture { media: 1, crop: [0; 4], line: None })) },
+            ];
+            d.run("Setup", ops);
+            (sid, id1, id2, id3, pic_id)
+        };
+        let _ = sid;
+
+        // Distribute horizontally: middle box (id2) moves to x = 1_000_000 (equal gap 800_000).
+        *s.sel.borrow_mut() = Sel { shape: Some(id1), more: vec![id2, id3], ..Sel::default() };
+        s.run_cmd(Cmd::Distribute(true));
+        {
+            let mut d = s.doc.borrow_mut();
+            let sl = d.deck.slide(1).unwrap();
+            assert_eq!(sl.shapes.iter().find(|x| x.id == id2).unwrap().frame.unwrap().x, 1_000_000);
+        }
+
+        // Rotate 90 CW + Flip Horizontal on id1, then undo both.
+        *s.sel.borrow_mut() = Sel { shape: Some(id1), ..Sel::default() };
+        s.run_cmd(Cmd::Rotate(5_400_000));
+        s.run_cmd(Cmd::Flip(true));
+        {
+            let mut d = s.doc.borrow_mut();
+            let sh = d.deck.slide(1).unwrap().shapes.iter().find(|x| x.id == id1).unwrap();
+            assert_eq!((sh.rot, sh.flip_h, sh.flip_v), (5_400_000, true, false));
+        }
+
+        // Z-order: BringToFront on [id1, id2] preserves order id1 before id2 at end; boundary BringForward on pic_id no-ops without adding undo step.
+        *s.sel.borrow_mut() = Sel { shape: Some(pic_id), ..Sel::default() };
+        let gen_before = s.doc.borrow().generation;
+        s.run_cmd(Cmd::BringForward);
+        assert_eq!(s.doc.borrow().generation, gen_before, "topmost shape BringForward must be a no-op");
+
+        *s.sel.borrow_mut() = Sel { shape: Some(id1), more: vec![id2], ..Sel::default() };
+        s.run_cmd(Cmd::BringToFront);
+        {
+            let mut d = s.doc.borrow_mut();
+            let order: Vec<ShapeId> = d.deck.slide(1).unwrap().shapes.iter().map(|x| x.id).collect();
+            assert_eq!(order, [id3, pic_id, id1, id2]);
+        }
+
+        // Picture crop & reset.
+        *s.sel.borrow_mut() = Sel { shape: Some(pic_id), ..Sel::default() };
+        s.run_cmd(Cmd::Crop([25_000, 10_000, 25_000, 10_000]));
+        {
+            let mut d = s.doc.borrow_mut();
+            let sh = d.deck.slide(1).unwrap().shapes.iter().find(|x| x.id == pic_id).unwrap();
+            assert!(matches!(sh.kind, ShapeKind::Picture { crop: [25_000, 10_000, 25_000, 10_000], .. }));
+        }
+        s.run_cmd(Cmd::Crop([0; 4]));
+        assert!(matches!(s.doc.borrow_mut().deck.slide(1).unwrap().shapes.iter().find(|x| x.id == pic_id).unwrap().kind, ShapeKind::Picture { crop: [0, 0, 0, 0], .. }));
+
+        // Group wide shape + rect, rotate group 90 CW, then ungroup: child dimensions preserved (not swapped) and rot inherited!
+        *s.sel.borrow_mut() = Sel { shape: Some(id1), more: vec![id3], ..Sel::default() };
+        s.run_cmd(Cmd::Group);
+        let gid = s.sel.borrow().shape.unwrap();
+        s.run_cmd(Cmd::Rotate(5_400_000));
+        s.run_cmd(Cmd::Ungroup);
+        {
+            let mut d = s.doc.borrow_mut();
+            let sl = d.deck.slide(1).unwrap();
+            let u1 = sl.shapes.iter().find(|x| x.id == id1).unwrap();
+            assert_eq!(u1.frame.unwrap().w, 200_000);
+            assert_eq!(u1.frame.unwrap().h, 100_000);
+            assert_eq!(u1.rot, 10_800_000);
+            assert!(u1.flip_h);
+            let _ = gid;
+        }
+    }
+
+    #[test]
+    fn slide_reorder_hide_layout_notes_and_placeholders_undo_cleanly() {
+        let ui = Mutable::new(Ui::default());
+        let s = Slides::new(Doc::new("t"), ui, Mutable::new(0), (1200.0, 800.0));
+        let obj = s.doc.borrow().deck.layouts.iter().position(|l| &*l.kind == "obj").unwrap();
+        s.run_cmd(Cmd::NewSlide(obj));
+        let slide2_id = s.doc.borrow().current_id().unwrap();
+        // Add build to slide 2's shape and duplicate it -> builds preserved.
+        let body_id = s.doc.borrow_mut().deck.slide(1).unwrap().shapes[0].id;
+        {
+            let mut d = s.doc.borrow_mut();
+            let mut props = d.deck.slide(1).unwrap().props();
+            props.builds.push(Build { shape: body_id, effect: Effect::Fade, trigger: Trigger::OnClick, ms: 300, delay_ms: 0, by_paragraph: false });
+            d.run("Add Build", vec![DeckOp::SetSlide { id: slide2_id, props: Box::new(props) }]);
+        }
+        s.run_cmd(Cmd::DuplicateSlide);
+        assert_eq!(s.doc.borrow().deck.slide_count(), 3);
+        assert_eq!(s.doc.borrow().current, 2);
+        assert_eq!(s.doc.borrow_mut().deck.slide(2).unwrap().builds.len(), 1);
+        assert_ne!(s.doc.borrow_mut().deck.slide(2).unwrap().builds[0].shape, body_id);
+
+        // MoveSlideUp / MoveSlideDown
+        let dup_id = s.doc.borrow().current_id().unwrap();
+        s.run_cmd(Cmd::MoveSlideUp);
+        assert_eq!(s.doc.borrow().current, 1);
+        assert_eq!(s.doc.borrow().current_id(), Some(dup_id));
+        s.run_cmd(Cmd::Undo);
+        assert_eq!(s.doc.borrow().deck.slide_index(dup_id), Some(2));
+
+        // Hide slide, hide layout shapes, notes
+        s.run_cmd(Cmd::ToggleHideSlide);
+        s.run_cmd(Cmd::ToggleHideLayoutShapes);
+        s.run_cmd(Cmd::ToggleNotes);
+        assert!(s.notes_open());
+        s.notes_text.set(TextEdit::new("Point one"));
+        s.run_cmd(Cmd::SetNotes);
+        {
+            let mut d = s.doc.borrow_mut();
+            let cur = d.current;
+            let sl = d.deck.slide(cur).unwrap();
+            assert!(sl.hidden);
+            assert!(sl.hide_layout_shapes);
+            assert_eq!(sl.notes.as_ref().unwrap().text(), "Point one");
+        }
+        s.run_cmd(Cmd::Undo);
+        let cur = s.doc.borrow().current;
+        assert_eq!(s.doc.borrow_mut().deck.slide(cur).unwrap().notes, None);
+
+        // SetLayout + ResetPlaceholders undo cleanly.
+        let title_idx = s.doc.borrow().deck.layouts.iter().position(|l| &*l.kind == "title").unwrap_or(0);
+        s.run_cmd(Cmd::SetLayout(title_idx));
+        let title_lid = s.doc.borrow().deck.layouts[title_idx].id;
+        assert_eq!(s.doc.borrow_mut().deck.slide(cur).unwrap().layout, title_lid);
+        {
+            let mut d = s.doc.borrow_mut();
+            let sid = d.current_id().unwrap();
+            let mut ph = d.deck.slide(cur).unwrap().shapes[0].clone();
+            ph.frame = Some(Rect::new(100, 100, 500, 500));
+            ph.rot = 900_000;
+            d.run("Override PH", vec![DeckOp::SetShape { target: Target::Slide(sid), shape: Box::new(ph) }]);
+        }
+        s.run_cmd(Cmd::ResetPlaceholders);
+        assert_eq!(s.doc.borrow_mut().deck.slide(cur).unwrap().shapes[0].frame, None);
+        assert_eq!(s.doc.borrow_mut().deck.slide(cur).unwrap().shapes[0].rot, 0);
+        s.run_cmd(Cmd::Undo);
+        assert_eq!(s.doc.borrow_mut().deck.slide(cur).unwrap().shapes[0].frame, Some(Rect::new(100, 100, 500, 500)));
     }
 }
 

@@ -225,7 +225,7 @@ fn shapes(deck: &Deck, owner: Owner, list: &[Shape], base: &Xform, with_ph: bool
 fn shape(deck: &Deck, owner: Owner, s: &Shape, base: &Xform, slide_no: &str, fonts: &dyn Fonts, out: &mut Vec<DrawItem>, notes: &mut Notes) {
     let r = resolve::resolve(deck, owner, s);
     let f = r.frame;
-    let xf = mul(base, &shape_xform(f, s.rot, s.flip_h, s.flip_v));
+    let xf = mul(base, &shape_xform(f, r.rot, r.flip_h, r.flip_v));
     let (w, h) = (f.w as f64, f.h as f64);
     match &s.kind {
         ShapeKind::Geom { text, .. } => {
@@ -244,7 +244,7 @@ fn shape(deck: &Deck, owner: Owner, s: &Shape, base: &Xform, slide_no: &str, fon
             }
             if let Some(t) = text {
                 // Text turns with its shape but isn't mirrored.
-                let txf = mul(base, &shape_xform(f, s.rot, false, false));
+                let txf = mul(base, &shape_xform(f, r.rot, false, false));
                 frame_text(deck, &r, t, s.id, &txf, slide_no, fonts, out, notes);
             }
         }
@@ -444,7 +444,7 @@ pub struct FrameGeom {
 pub fn frame_geometry(deck: &Deck, owner: Owner, shape: &Shape, base: &Xform, fonts: &dyn Fonts) -> Option<FrameGeom> {
     let body = shape.text()?;
     let r = resolve::resolve(deck, owner, shape);
-    let txf = mul(base, &shape_xform(r.frame, shape.rot, false, false));
+    let txf = mul(base, &shape_xform(r.frame, r.rot, false, false));
     Some(frame_geom(deck, r, body, &txf, None, fonts))
 }
 
@@ -611,10 +611,11 @@ fn replace_keep_runs(p: &mut Para, from: &str, to: &str) {
 /// The map from a group's child coordinates onto its parent's.
 pub fn group_xform(deck: &Deck, owner: Owner, g: &Shape) -> Xform {
     let ShapeKind::Group { child, .. } = &g.kind else { return IDENTITY };
-    let f = resolve::resolve(deck, owner, g).frame;
+    let r = resolve::resolve(deck, owner, g);
+    let f = r.frame;
     let sx = if child.w > 0 { f.w as f64 / child.w as f64 } else { 1.0 };
     let sy = if child.h > 0 { f.h as f64 / child.h as f64 } else { 1.0 };
-    mul(&shape_xform(f, g.rot, g.flip_h, g.flip_v), &[sx, 0.0, 0.0, sy, -(child.x as f64) * sx, -(child.y as f64) * sy])
+    mul(&shape_xform(f, r.rot, r.flip_h, r.flip_v), &[sx, 0.0, 0.0, sy, -(child.x as f64) * sx, -(child.y as f64) * sy])
 }
 
 /// The map from the coordinates shape `id` sits in (the slide's, or its
@@ -641,6 +642,7 @@ pub fn parent_xform(deck: &Deck, owner: Owner, shapes: &[Shape], id: ShapeId) ->
 pub fn shape_box(deck: &Deck, owner: Owner, shapes: &[Shape], id: ShapeId) -> Option<(Xform, f64, f64)> {
     let s = find(shapes, id)?;
     let base = parent_xform(deck, owner, shapes, id)?;
-    let f = resolve::resolve(deck, owner, s).frame;
-    Some((mul(&base, &shape_xform(f, s.rot, s.flip_h, s.flip_v)), f.w as f64, f.h as f64))
+    let r = resolve::resolve(deck, owner, s);
+    let f = r.frame;
+    Some((mul(&base, &shape_xform(f, r.rot, r.flip_h, r.flip_v)), f.w as f64, f.h as f64))
 }

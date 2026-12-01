@@ -336,3 +336,69 @@ fn oversized_xml_and_table_limits_are_bounded() {
     let msg = err.to_string();
     assert!(msg.contains("XML limit"), "unexpected error: {msg}");
 }
+
+#[test]
+fn slides_round2_fidelity_and_bounds() {
+    use officina_convert::{odp, ppt, pptx};
+    use officina_slides::model::*;
+    use officina_slides::ops::new_slide;
+
+    // 1. ODP exports inherited placeholder rot and flip_h from layout (would export rot=0 before fix).
+    let mut deck = Deck::new();
+    let lid = deck.layout_of_kind("obj").unwrap().id;
+    let body = deck.layouts.iter_mut().find(|l| l.id == lid).unwrap().shapes.iter_mut().find(|s| s.ph.is_some_and(|p| p.kind == PhKind::Body)).unwrap();
+    body.rot = 5_400_000;
+    body.flip_h = true;
+    let mut sl = new_slide(&mut deck, lid);
+    if let Some(b) = sl.shapes.iter_mut().find(|s| s.ph.is_some_and(|p| p.kind == PhKind::Body)) {
+        if let Some(t) = b.text_mut() {
+            *t = TextBody::plain("Rotated placeholder");
+        }
+    }
+    sl.notes = Some(TextBody::plain("Notes via idx1"));
+    deck.push_slide(sl);
+    let odp_bytes = odp::write(&mut deck, Vec::new()).unwrap();
+    let (mut odp_back, _) = odp::read(&odp_bytes).unwrap();
+    let back_body = odp_back.slide(0).unwrap().shapes.iter().find(|s| s.text().is_some_and(|t| t.text().contains("Rotated placeholder"))).unwrap();
+    assert_eq!(back_body.rot, 5_400_000, "inherited layout rotation must export to ODP");
+    assert!(back_body.flip_h, "inherited layout flip_h must export to ODP");
+
+    // 2. PPTX custom geometry path count bound + a:ea font fallback + notes idx=1 without type.
+    let base_pptx = pptx::write(&mut deck, Vec::new()).unwrap();
+    let pa = officina_convert::zip::Archive::open(&base_pptx).unwrap();
+    let s1 = pa.find("ppt/slides/slide1.xml").unwrap();
+    let mut sxml = String::from_utf8(pa.read(s1).unwrap()).unwrap();
+    let mut extra_paths = String::new();
+    for _ in 0..1050 {
+        extra_paths.push_str(r#"<a:path w="100" h="100"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="100" y="100"/></a:lnTo><a:close/></a:path>"#);
+    }
+    let cust_sp = format!(
+        r#"<p:sp><p:nvSpPr><p:cNvPr id="90" name="ManyPaths"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="100000" cy="100000"/></a:xfrm><a:custGeom><a:pathLst>{extra_paths}</a:pathLst></a:custGeom></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr><a:ea typeface="Noto Sans CJK JP"/></a:rPr><a:t>CJK</a:t></a:r></a:p></p:txBody></p:sp>"#
+    );
+    sxml = sxml.replacen("</p:spTree>", &format!("{cust_sp}</p:spTree>"), 1);
+    let mut zw = officina_convert::zip::ZipWriter::new(Vec::new());
+    for e in &pa.entries {
+        let data = if e.name == "ppt/slides/slide1.xml" {
+            sxml.as_bytes().to_vec()
+        } else if e.name.starts_with("ppt/notesSlides/notesSlide") {
+            let nxml = String::from_utf8(pa.read(e).unwrap()).unwrap().replace(r#"type="body""#, "");
+            nxml.into_bytes()
+        } else {
+            pa.read(e).unwrap()
+        };
+        zw.add(&e.name, &data).unwrap();
+    }
+    let (mut p_back, p_loaded) = pptx::read(&zw.finish().unwrap()).unwrap();
+    assert!(p_loaded.report.lines().iter().any(|l| l.contains("custom geometry paths past the limit")), "{:?}", p_loaded.report.lines());
+    let cust = p_back.slide(0).unwrap().shapes.iter().find(|s| s.name.as_ref() == "ManyPaths").unwrap();
+    let ShapeKind::Geom { geom: Some(Geom::Custom(paths)), text: Some(tb), .. } = &cust.kind else { panic!("expected custom geom") };
+    assert_eq!(paths.len(), 1024);
+    assert_eq!(tb.doc.attrs.get(tb.doc.para(0).unwrap().runs[0].1).family.as_deref(), Some("Noto Sans CJK JP"));
+    assert_eq!(p_back.slide(0).unwrap().notes.as_ref().map(|n| n.text()).as_deref(), Some("Notes via idx1"));
+
+    // 3. ppt::text truncated payloads never panic or read out of bounds.
+    let mut bad = vec![0u8; 8];
+    bad[0..4].copy_from_slice(&(1u32 << 24).to_le_bytes());
+    assert!(ppt::text::style9(&bad[..5]).is_empty());
+    assert!(ppt::text::master_style(&[1], 5).is_empty());
+}

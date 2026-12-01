@@ -334,6 +334,7 @@ struct Reader<'a> {
     loaded: Loaded,
     media: HashMap<String, Option<MediaId>>,
     shapes: usize,
+    tree_shapes: usize,
     on_slide: bool,
 }
 
@@ -916,6 +917,11 @@ impl<'a> Reader<'a> {
             self.rep.note(Kind::Dropped, "groups nested too deep");
             return None;
         }
+        self.tree_shapes += 1;
+        if self.tree_shapes > MAX_SHAPES {
+            self.rep.note(Kind::Dropped, "shapes past the slide's limit");
+            return None;
+        }
         self.shapes += 1;
         if self.shapes > MAX_SHAPES * 16 {
             self.rep.note(Kind::Dropped, "shapes past the deck's limit");
@@ -1316,8 +1322,11 @@ impl<'a> Reader<'a> {
     fn builds(&mut self, page: &El, ids: &HashMap<String, ShapeId>) -> Vec<Build> {
         let mut out = Vec::new();
         let Some(root) = page.children("anim:par").find(|p| p.attr("presentation:node-type") == Some("timing-root")) else { return out };
-        fn walk<'e>(e: &'e El, d: usize, out: &mut Vec<&'e El>, interactive: &mut bool) {
+        fn walk<'e>(e: &'e El, d: usize, out: &mut Vec<&'e El>, interactive: &mut bool, truncated: &mut bool) {
             if d > 16 || out.len() >= 4096 {
+                if out.len() >= 4096 {
+                    *truncated = true;
+                }
                 return;
             }
             for k in e.els() {
@@ -1328,16 +1337,21 @@ impl<'a> Reader<'a> {
                 if k.attr("presentation:preset-class").is_some() {
                     out.push(k);
                     if out.len() >= 4096 {
+                        *truncated = true;
                         return;
                     }
                 } else {
-                    walk(k, d + 1, out, interactive);
+                    walk(k, d + 1, out, interactive, truncated);
                 }
             }
         }
         let mut nodes = Vec::new();
         let mut interactive = false;
-        walk(root, 0, &mut nodes, &mut interactive);
+        let mut truncated = false;
+        walk(root, 0, &mut nodes, &mut interactive, &mut truncated);
+        if truncated {
+            self.rep.note(Kind::Dropped, "builds past the limit");
+        }
         if interactive {
             self.rep.note(Kind::Dropped, "builds started by clicking a shape");
         }
@@ -1432,7 +1446,7 @@ struct TextCtx<'a> {
 pub(crate) fn odf_geom(eg: &El, w: i64, h: i64, rep: &mut Report) -> Geom {
     let frame = Rect::new(0, 0, w, h);
     let ty = eg.attr("draw:type").unwrap_or("");
-    let mods: Vec<i64> = eg.attr("draw:modifiers").unwrap_or("").split([' ', ',']).filter(|s| !s.is_empty()).filter_map(|s| s.parse::<f64>().ok()).filter(|v| v.is_finite()).map(|v| v.round().clamp(-1e9, 1e9) as i64).collect();
+    let mods: Vec<i64> = eg.attr("draw:modifiers").unwrap_or("").split([' ', ',']).filter(|s| !s.is_empty()).take(64).filter_map(|s| s.parse::<f64>().ok()).filter(|v| v.is_finite()).map(|v| v.round().clamp(-1e9, 1e9) as i64).collect();
     let logw = frame.w as f64 / 360.0;
     let logh = frame.h as f64 / 360.0;
     if let Some(p) = ty.strip_prefix("ooxml-").filter(|p| *p != "non-primitive" && !p.is_empty()) {
@@ -1483,7 +1497,7 @@ pub fn read(data: &[u8]) -> Result<(Deck, Loaded), OdpError> {
     }
     st.font_decls(content.child("office:font-face-decls"));
     st.add(content.child("office:automatic-styles"));
-    let mut r = Reader { archive: &archive, st, deck: Deck::empty(), rep: Report::default(), loaded: Loaded::default(), media: HashMap::new(), shapes: 0, on_slide: false };
+    let mut r = Reader { archive: &archive, st, deck: Deck::empty(), rep: Report::default(), loaded: Loaded::default(), media: HashMap::new(), shapes: 0, tree_shapes: 0, on_slide: false };
 
     // Masters, one layout each.
     let mut layout_of: HashMap<String, LayoutId> = HashMap::new();
@@ -1509,6 +1523,7 @@ pub fn read(data: &[u8]) -> Result<(Deck, Loaded), OdpError> {
         let bgs = r.st.chain("presentation", Some(&format!("{sname}-background")));
         let background = r.fill(&dp, "style:drawing-page-properties").filter(|f| *f != Fill::None).or_else(|| r.fill(&bgs, "style:graphic-properties")).unwrap_or(Fill::Solid(Color::rgb(0xFF_FFFF)));
         let mut ids = HashMap::new();
+        r.tree_shapes = 0;
         let shapes = r.tree(mp, 0, &mut ids);
         let title_style: ListStyle = r.level_style(&format!("{sname}-title"), 0).into_iter().collect();
         let mut body_style: ListStyle = Vec::new();
@@ -1551,6 +1566,7 @@ pub fn read(data: &[u8]) -> Result<(Deck, Loaded), OdpError> {
         let own: Vec<&El> = dp.iter().copied().filter(|e| e.name == "style:style").collect();
         slide.background = r.fill(&own, "style:drawing-page-properties").filter(|f| *f != Fill::None);
         let mut ids = HashMap::new();
+        r.tree_shapes = 0;
         slide.shapes = r.tree(page, 0, &mut ids);
         let dpp = |k: &str| get(&dp, "style:drawing-page-properties", k);
         slide.hidden = dpp("presentation:visibility") == Some("hidden") || page.attr("presentation:visibility") == Some("hidden");
@@ -1558,7 +1574,7 @@ pub fn read(data: &[u8]) -> Result<(Deck, Loaded), OdpError> {
         slide.transition = r.transition(&dp);
         slide.builds = r.builds(page, &ids);
         if let Some(n) = page.child("presentation:notes") {
-            if let Some(frame) = n.children("draw:frame").find(|f| f.attr("presentation:class") == Some("notes")) {
+            if let Some(frame) = n.children("draw:frame").find(|f| f.attr("presentation:class") == Some("notes")).or_else(|| n.children("draw:frame").find(|f| f.child("draw:text-box").is_some())) {
                 if let Some(tb) = frame.child("draw:text-box") {
                     let chain = r.shape_chain(frame);
                     let t = r.body(tb, &chain, false, None);

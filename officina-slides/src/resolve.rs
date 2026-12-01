@@ -106,18 +106,34 @@ pub enum Owner {
     Master,
 }
 
-/// The layout placeholder a slide placeholder takes from: the same index
-/// (when not 0), else the first of the same kind.
+/// The layout placeholder a slide placeholder takes from: prefers matching
+/// both `idx` and kind family (when `idx != 0`), then matching `idx`, then
+/// exact kind, then kind family.
 pub fn layout_ph(layout: &Layout, ph: Placeholder) -> Option<&Shape> {
+    let same_idx_fam = |s: &&Shape| s.ph.is_some_and(|p| ph.idx != 0 && p.idx == ph.idx && p.kind.family() == ph.kind.family());
     let same_idx = |s: &&Shape| s.ph.is_some_and(|p| ph.idx != 0 && p.idx == ph.idx);
+    let exact_kind = |s: &&Shape| s.ph.is_some_and(|p| p.kind == ph.kind);
     let same_kind = |s: &&Shape| s.ph.is_some_and(|p| p.kind.family() == ph.kind.family());
-    layout.shapes.iter().find(same_idx).or_else(|| layout.shapes.iter().find(same_kind))
+    layout
+        .shapes
+        .iter()
+        .find(same_idx_fam)
+        .or_else(|| layout.shapes.iter().find(same_idx))
+        .or_else(|| layout.shapes.iter().find(exact_kind))
+        .or_else(|| layout.shapes.iter().find(same_kind))
 }
 
-/// The master placeholder a layout placeholder takes from: the same kind.
+/// The master placeholder a layout placeholder takes from: prefers exact kind
+/// (with matching `idx` if non-zero), then kind family (with matching `idx`).
 pub fn master_ph(master: &Master, ph: Placeholder) -> Option<&Shape> {
     let fam = ph.kind.family();
-    master.shapes.iter().find(|s| s.ph.is_some_and(|p| p.kind.family() == fam))
+    master
+        .shapes
+        .iter()
+        .find(|s| s.ph.is_some_and(|p| ph.idx != 0 && p.kind == ph.kind && p.idx == ph.idx))
+        .or_else(|| master.shapes.iter().find(|s| s.ph.is_some_and(|p| p.kind == ph.kind)))
+        .or_else(|| master.shapes.iter().find(|s| s.ph.is_some_and(|p| ph.idx != 0 && p.kind.family() == fam && p.idx == ph.idx)))
+        .or_else(|| master.shapes.iter().find(|s| s.ph.is_some_and(|p| p.kind.family() == fam)))
 }
 
 /// The chain of shapes a shape inherits from, nearest first (not the shape itself).
@@ -184,6 +200,9 @@ pub fn list_over(top: &ListStyle, under: &ListStyle) -> ListStyle {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Resolved {
     pub frame: Rect,
+    pub rot: i32,
+    pub flip_h: bool,
+    pub flip_v: bool,
     pub geom: Geom,
     pub fill: Fill,
     pub line: Stroke,
@@ -202,7 +221,15 @@ pub const INSET: [Emu; 4] = [91_440, 45_720, 91_440, 45_720];
 pub fn resolve(deck: &Deck, owner: Owner, shape: &Shape) -> Resolved {
     let chain = chain(deck, owner, shape);
     let all: Vec<&Shape> = std::iter::once(shape).chain(chain.iter().copied()).collect();
-    let frame = all.iter().find_map(|s| s.frame).unwrap_or_default();
+    let frame_owner = all.iter().copied().find(|s| s.frame.is_some());
+    let frame = frame_owner.and_then(|s| s.frame).unwrap_or_default();
+    let (rot, flip_h, flip_v) = if shape.frame.is_some() || (shape.rot != 0 || shape.flip_h || shape.flip_v) {
+        (shape.rot, shape.flip_h, shape.flip_v)
+    } else if let Some(fo) = frame_owner {
+        (fo.rot, fo.flip_h, fo.flip_v)
+    } else {
+        (0, false, false)
+    };
     let geom_of = |s: &Shape| match &s.kind {
         ShapeKind::Geom { geom, .. } => geom.clone(),
         _ => None,
@@ -241,7 +268,7 @@ pub fn resolve(deck: &Deck, owner: Owner, shape: &Shape) -> Resolved {
         levels = list_over(&t.levels, &levels);
     }
     levels.resize(MAX_LEVELS, LevelStyle::default());
-    Resolved { frame, geom, fill, line, inset, anchor, autofit, wrap, levels }
+    Resolved { frame, rot, flip_h, flip_v, geom, fill, line, inset, anchor, autofit, wrap, levels }
 }
 
 /// The font a family names: `+mj-lt` and `+mn-lt` are the theme's.

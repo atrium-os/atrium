@@ -164,6 +164,7 @@ struct Reader<'a> {
     /// Theme line widths (`lnStyleLst`), for style references.
     line_widths: Vec<Emu>,
     shapes: usize,
+    tree_shapes: usize,
     /// Reading slides (not masters or layouts): some notes are only worth
     /// making for what a slide shows.
     on_slide: bool,
@@ -427,6 +428,10 @@ impl<'a> Reader<'a> {
         }
         let mut out = Vec::new();
         for p in c.child("a:pathLst")?.children("a:path") {
+            if out.len() >= 1024 {
+                self.rep.note(Kind::Dropped, "custom geometry paths past the limit");
+                break;
+            }
             let (w, h) = (num(p, "w").unwrap_or(0).max(0), num(p, "h").unwrap_or(0).max(0));
             let mut path = Path { w, h, cmds: Vec::new(), filled: p.attr("fill") != Some("none"), stroked: p.attr("stroke") != Some("0") && p.attr("stroke") != Some("false") };
             let mut odd = false;
@@ -445,6 +450,10 @@ impl<'a> Reader<'a> {
             };
             let mut cur = (0i64, 0i64);
             for cmd in p.els() {
+                if path.cmds.len() >= 20_000 {
+                    self.rep.note(Kind::Dropped, "custom geometry path commands past the limit");
+                    break;
+                }
                 let pts: Vec<(i64, i64)> = cmd.children("a:pt").map(|pt| (v(pt, "x", w), v(pt, "y", h))).collect();
                 match cmd.name.as_str() {
                     "a:moveTo" if !pts.is_empty() => {
@@ -529,6 +538,10 @@ impl<'a> Reader<'a> {
         let mut doc = TextDoc::new();
         doc.blocks.remove(0);
         for p in tx.children("a:p") {
+            if doc.blocks.len() >= 100_000 {
+                self.rep.note(Kind::Dropped, "paragraphs past the limit");
+                break;
+            }
             self.para(ctx, p, &mut doc, &mut t.bullets);
         }
         if doc.blocks.len() == 0 {
@@ -661,10 +674,14 @@ impl<'a> Reader<'a> {
             Some(other) => self.rep.note_at(Kind::Approximate, "unsupported text capitalization", || other.to_string()),
             None => {}
         }
-        if let Some(l) = r.child("a:latin").and_then(|l| l.attr("typeface")) {
-            if !l.is_empty() {
-                a.family = Some(l.into());
-            }
+        if let Some(l) = r
+            .child("a:latin")
+            .or_else(|| r.child("a:ea"))
+            .or_else(|| r.child("a:cs"))
+            .and_then(|l| l.attr("typeface"))
+            .filter(|t| !t.is_empty())
+        {
+            a.family = Some(l.into());
         }
         let mut color = None;
         if let Some(f) = r.child("a:solidFill") {
@@ -854,6 +871,11 @@ impl<'a> Reader<'a> {
     fn shape(&mut self, ctx: &mut Ctx, e: &El, depth: usize) -> Option<Shape> {
         if depth > MAX_DEPTH - 1 {
             self.rep.note(Kind::Dropped, "groups nested too deep");
+            return None;
+        }
+        self.tree_shapes += 1;
+        if self.tree_shapes > MAX_SHAPES {
+            self.rep.note(Kind::Dropped, "shapes past the slide's limit");
             return None;
         }
         self.shapes += 1;
@@ -1143,7 +1165,7 @@ pub(crate) struct Look {
 }
 
 pub(crate) fn drawing_look(archive: &Archive, rels: &Rels, sp_pr: Option<&El>, style: Option<&El>, line_widths: &[Emu], rep: &mut Report) -> Look {
-    let mut r = Reader { archive, deck: Deck::empty(), rep: std::mem::take(rep), loaded: Loaded::default(), media: HashMap::new(), line_widths: line_widths.to_vec(), shapes: 0, on_slide: true };
+    let mut r = Reader { archive, deck: Deck::empty(), rep: std::mem::take(rep), loaded: Loaded::default(), media: HashMap::new(), line_widths: line_widths.to_vec(), shapes: 0, tree_shapes: 0, on_slide: true };
     let map = ClrMap::standard();
     let mut ctx = Ctx { rels, map: &map, ph_color: None, ids: HashMap::new() };
     let (sfill, sline, font, fc, lc) = r.style_refs(&ctx, style);
@@ -1475,7 +1497,7 @@ pub fn read(data: &[u8]) -> Result<(Deck, Loaded), PptxError> {
         return Err(PptxError::Bad(format!("the main part is {}", pres.name)));
     }
     let prels = rels(&archive, &pres_name)?;
-    let mut r = Reader { archive: &archive, deck: Deck::empty(), rep: Report::default(), loaded: Loaded::default(), media: HashMap::new(), line_widths: Vec::new(), shapes: 0, on_slide: false };
+    let mut r = Reader { archive: &archive, deck: Deck::empty(), rep: Report::default(), loaded: Loaded::default(), media: HashMap::new(), line_widths: Vec::new(), shapes: 0, tree_shapes: 0, on_slide: false };
     if let Some(sz) = pres.child("p:sldSz") {
         let (w, h) = (num(sz, "cx").unwrap_or(12_192_000), num(sz, "cy").unwrap_or(6_858_000));
         r.deck.size = (w.clamp(EMU_MIN_SIDE, EMU_MAX_SIDE), h.clamp(EMU_MIN_SIDE, EMU_MAX_SIDE));
@@ -1508,6 +1530,7 @@ pub fn read(data: &[u8]) -> Result<(Deck, Loaded), PptxError> {
         let c_sld = m.child("p:cSld");
         let mut ctx = Ctx { rels: &mrels, map: &map, ph_color: None, ids: HashMap::new() };
         let background = c_sld.and_then(|c| r.background(&ctx, c)).unwrap_or(Fill::Solid(Color::theme(map.slot("bg1").unwrap_or(Slot::Lt1))));
+        r.tree_shapes = 0;
         let shapes = c_sld.and_then(|c| c.child("p:spTree")).map(|t| r.tree(&mut ctx, t, 0)).unwrap_or_default();
         let styles = m.child("p:txStyles");
         let ls = |r: &mut Reader, name: &str| styles.and_then(|s| s.child(name)).map(|l| r.list_style(&ctx, l)).unwrap_or_default();
@@ -1530,6 +1553,7 @@ pub fn read(data: &[u8]) -> Result<(Deck, Loaded), PptxError> {
             let c_sld = l.child("p:cSld");
             let mut ctx = Ctx { rels: &lrels, map: &lmap, ph_color: None, ids: HashMap::new() };
             let background = c_sld.and_then(|c| r.background(&ctx, c));
+            r.tree_shapes = 0;
             let shapes = c_sld.and_then(|c| c.child("p:spTree")).map(|t| r.tree(&mut ctx, t, 0)).unwrap_or_default();
             let name = c_sld.and_then(|c| c.attr("name")).unwrap_or("Layout").into();
             let kind = l.attr("type").unwrap_or("").into();
@@ -1577,6 +1601,7 @@ pub fn read(data: &[u8]) -> Result<(Deck, Loaded), PptxError> {
         let c_sld = s.child("p:cSld");
         let mut ctx = Ctx { rels: &srels, map: &map, ph_color: None, ids: HashMap::new() };
         slide.background = c_sld.and_then(|c| r.background(&ctx, c));
+        r.tree_shapes = 0;
         slide.shapes = c_sld.and_then(|c| c.child("p:spTree")).map(|t| r.tree(&mut ctx, t, 0)).unwrap_or_default();
         slide.hidden = s.attr("show") == Some("0");
         slide.hide_layout_shapes = s.attr("showMasterSp") == Some("0");
@@ -1585,12 +1610,16 @@ pub fn read(data: &[u8]) -> Result<(Deck, Loaded), PptxError> {
         if let Some(t) = s.child("p:timing") {
             slide.builds = builds(&mut r.rep, t, &ctx.ids);
         }
-        // Notes: the body placeholder's text.
+        // Notes: the body placeholder's text (or idx=1 when type is omitted).
         if let Some(np) = srels.values().find(|(k, _, _)| k == "notesSlide").map(|t| t.1.clone()) {
             if let Some(n) = part(&archive, &np)? {
                 let nrels = rels(&archive, &np)?;
                 let nctx = Ctx { rels: &nrels, map: &map, ph_color: None, ids: HashMap::new() };
-                let body = n.find("p:spTree").and_then(|t| t.children("p:sp").find(|sp| sp.find("p:ph").is_some_and(|p| p.attr("type") == Some("body"))));
+                let body = n.find("p:spTree").and_then(|t| {
+                    t.children("p:sp").find(|sp| {
+                        sp.find("p:ph").is_some_and(|p| p.attr("type") == Some("body") || (p.attr("type").is_none() && p.attr("idx") == Some("1")))
+                    })
+                });
                 if let Some(tx) = body.and_then(|b| b.child("p:txBody")) {
                     let t = r.body(&nctx, tx);
                     if !t.text().trim().is_empty() {

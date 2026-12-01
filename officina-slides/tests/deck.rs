@@ -431,3 +431,64 @@ fn truncated_backing_chunk_fails_cleanly() {
     b.truncate(b.len().saturating_sub(24));
     assert!(native::load(Arc::new(b)).is_err());
 }
+
+#[test]
+fn placeholder_inherits_rotation_flip_and_ops_work() {
+    use officina_slides::ops::{duplicate_slide, reset_placeholder, set_slide_layout};
+    use officina_slides::resolve::{self, Owner};
+
+    let mut d = Deck::new();
+    let obj_lid = d.layout_of_kind("obj").unwrap().id;
+    let two_lid = d.layout_of_kind("twoObj").map_or(d.layouts[0].id, |l| l.id);
+
+    // Give the layout body placeholder non-zero rotation and flip_h, and master body color/rotation fallback.
+    if let Some(body) = d.layouts.iter_mut().find(|l| l.id == obj_lid).and_then(|l| l.shapes.iter_mut().find(|s| s.ph.is_some_and(|p| p.kind == PhKind::Body))) {
+        body.rot = 5_400_000;
+        body.flip_h = true;
+    }
+
+    let mut s = new_slide(&mut d, obj_lid);
+    let body_id = s.shapes.iter().find(|sh| sh.ph.is_some_and(|p| p.kind == PhKind::Body)).unwrap().id;
+    // Slide placeholder with frame=None inherits layout rot & flip_h.
+    let res = resolve::resolve(&d, Owner::Slide(obj_lid), s.shapes.iter().find(|sh| sh.id == body_id).unwrap());
+    assert_eq!(res.rot, 5_400_000);
+    assert!(res.flip_h);
+    assert!(!res.flip_v);
+
+    // Build attached to body_id + slide text override + frame override.
+    s.builds.push(Build { shape: body_id, effect: Effect::Fade, trigger: Trigger::OnClick, ms: 300, delay_ms: 0, by_paragraph: false });
+    if let Some(sh) = s.shapes.iter_mut().find(|sh| sh.id == body_id) {
+        sh.frame = Some(Rect::new(100, 100, 200, 200));
+        sh.rot = 1_200_000;
+        if let Some(t) = sh.text_mut() {
+            *t = TextBody::plain("Keep text");
+        }
+    }
+    d.push_slide(s);
+
+    // duplicate_slide remaps builds to the new duplicated shape id instead of dropping them.
+    let dup = duplicate_slide(&mut d, 0).unwrap();
+    let dup_body = dup.shapes.iter().find(|sh| sh.ph.is_some_and(|p| p.kind == PhKind::Body)).unwrap().id;
+    assert_ne!(dup_body, body_id);
+    assert_eq!(dup.builds.len(), 1);
+    assert_eq!(dup.builds[0].shape, dup_body);
+
+    // reset_placeholder clears frame/rot overrides while keeping text.
+    let overridden = d.slide(0).unwrap().shapes.iter().find(|sh| sh.id == body_id).unwrap();
+    let reset = reset_placeholder(overridden).unwrap();
+    assert_eq!(reset.frame, None);
+    assert_eq!(reset.rot, 0);
+    assert_eq!(reset.text().unwrap().text(), "Keep text");
+    let res_after = resolve::resolve(&d, Owner::Slide(obj_lid), &reset);
+    assert_eq!(res_after.rot, 5_400_000);
+
+    // set_slide_layout switches layout and inserts missing non-footer placeholders.
+    if two_lid != obj_lid {
+        let ops = set_slide_layout(&mut d, 0, two_lid).unwrap();
+        assert!(!ops.is_empty());
+        for op in ops {
+            op.apply(&mut d);
+        }
+        assert_eq!(d.slide(0).unwrap().layout, two_lid);
+    }
+}

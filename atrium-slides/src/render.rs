@@ -307,7 +307,7 @@ pub fn nodes(deck: &Deck, deck_key: u64, items: &[DrawItem], at: Place, scale: f
                 for p in paths {
                     if p.filled {
                         if let Some(DPaint::Picture(media)) = fill {
-                            picture_box(deck, deck_key, *media, &m, *w, *h, scale, out);
+                            picture_box(deck, deck_key, *media, &m, *w, *h, [0; 4], scale, out);
                         }
                     }
                     let shape_fill = if p.filled {
@@ -343,11 +343,11 @@ pub fn nodes(deck: &Deck, deck_key: u64, items: &[DrawItem], at: Place, scale: f
                     out.extend(sh.fills().into_iter().map(|f| Node::Fill(Arc::new(f))));
                 }
             }
-            DrawItem::Picture { xf, w, h, media, .. } => picture_box(deck, deck_key, *media, &draw::mul(&base, xf), *w, *h, scale, out),
+            DrawItem::Picture { xf, w, h, media, crop } => picture_box(deck, deck_key, *media, &draw::mul(&base, xf), *w, *h, *crop, scale, out),
             DrawItem::Video { xf, w, h, poster, .. } => {
                 let m = draw::mul(&base, xf);
                 match poster {
-                    Some(p) => picture_box(deck, deck_key, *p, &m, *w, *h, scale, out),
+                    Some(p) => picture_box(deck, deck_key, *p, &m, *w, *h, [0; 4], scale, out),
                     None => {
                         let r = bounds(&m, *w, *h);
                         out.push(Node::Rect { rect: r, fill: Color::rgba(0.0, 0.0, 0.0, 1.0), radius: 0.0 });
@@ -404,11 +404,66 @@ pub fn bounds(m: &Xform, w: f64, h: f64) -> Rect {
     Rect::new(x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32)
 }
 
+thread_local! {
+    static CROP_CACHE: RefCell<HashMap<(u32, [i32; 4]), Image>> = RefCell::new(HashMap::new());
+}
+
+fn clamp_crop(crop: [i32; 4]) -> [i32; 4] {
+    let l = crop[0].clamp(0, 99_000);
+    let t = crop[1].clamp(0, 99_000);
+    let r = crop[2].clamp(0, 99_000 - l);
+    let b = crop[3].clamp(0, 99_000 - t);
+    [l, t, r, b]
+}
+
+fn crop_image(img: Image, crop: [i32; 4]) -> Image {
+    let crop = clamp_crop(crop);
+    if crop == [0; 4] {
+        return img;
+    }
+    let key = (img.data().id, crop);
+    if let Some(cached) = CROP_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return cached;
+    }
+    let d = img.data();
+    let (w, h) = (d.width, d.height);
+    if w == 0 || h == 0 {
+        return img;
+    }
+    let x0 = ((w as u64 * crop[0] as u64) / 100_000) as u32;
+    let y0 = ((h as u64 * crop[1] as u64) / 100_000) as u32;
+    let x1 = w.saturating_sub(((w as u64 * crop[2] as u64) / 100_000) as u32).max(x0.saturating_add(1)).min(w);
+    let y1 = h.saturating_sub(((h as u64 * crop[3] as u64) / 100_000) as u32).max(y0.saturating_add(1)).min(h);
+    let (cw, ch) = (x1 - x0, y1 - y0);
+    let mut rgba = Vec::with_capacity((cw as usize) * (ch as usize) * 4);
+    let stride = (w as usize) * 4;
+    let row_bytes = (cw as usize) * 4;
+    let start_col = (x0 as usize) * 4;
+    for y in y0..y1 {
+        let row_start = (y as usize) * stride + start_col;
+        rgba.extend_from_slice(&d.rgba[row_start..row_start + row_bytes]);
+    }
+    let out = Image::new(cw, ch, rgba).with_density(d.density);
+    CROP_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() >= 64 {
+            c.clear();
+        }
+        c.insert(key, out.clone());
+    });
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
-fn picture_box(deck: &Deck, deck_key: u64, media: MediaId, m: &Xform, w: f64, h: f64, scale: f64, out: &mut Vec<Node>) {
+fn picture_box(deck: &Deck, deck_key: u64, media: MediaId, m: &Xform, w: f64, h: f64, crop: [i32; 4], scale: f64, out: &mut Vec<Node>) {
     let r = bounds(m, w, h);
-    match picture(deck, deck_key, media, r.w() as f64 * scale, r.h() as f64 * scale) {
-        Some(image) => out.push(Node::Image { rect: r, image }),
+    let c = clamp_crop(crop);
+    let vw = (100_000 - c[0] - c[2]).max(1_000) as f64 / 100_000.0;
+    let vh = (100_000 - c[1] - c[3]).max(1_000) as f64 / 100_000.0;
+    let req_w = (r.w() as f64 * scale / vw).min(4096.0);
+    let req_h = (r.h() as f64 * scale / vh).min(4096.0);
+    match picture(deck, deck_key, media, req_w, req_h) {
+        Some(image) => out.push(Node::Image { rect: r, image: crop_image(image, c) }),
         None => out.push(Node::Rect { rect: r, fill: Color::rgba(0.85, 0.86, 0.88, 1.0), radius: 0.0 }),
     }
 }
@@ -524,5 +579,49 @@ mod tests {
         nodes(&deck, key, &[item], Place { k: 1.0, x: 0.0, y: 0.0 }, 1.0, &mut out);
         assert_eq!(out.len(), 1);
         assert!(matches!(out[0], Node::Image { .. }));
+    }
+
+    #[test]
+    fn picture_crop_slices_visible_region_and_clamps_bounds() {
+        let mut deck = Deck::new();
+        // 128x128 where left half (x < 64) has R<64 and right half (x >= 64) has R>=64.
+        let m = deck.add_media("image/png", &png(128, 128, 255));
+        let key = 0x7e59;
+        let item_full = DrawItem::Picture {
+            xf: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            w: 128.0,
+            h: 128.0,
+            media: m,
+            crop: [0; 4],
+        };
+        let item_crop = DrawItem::Picture {
+            xf: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            w: 128.0,
+            h: 128.0,
+            media: m,
+            crop: [50_000, 25_000, 0, 25_000],
+        };
+        let item_extreme = DrawItem::Picture {
+            xf: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            w: 128.0,
+            h: 128.0,
+            media: m,
+            crop: [120_000, -5_000, 80_000, 80_000],
+        };
+        let mut out_full = Vec::new();
+        let mut out_crop = Vec::new();
+        let mut out_extreme = Vec::new();
+        nodes(&deck, key, &[item_full], Place { k: 1.0, x: 0.0, y: 0.0 }, 1.0, &mut out_full);
+        nodes(&deck, key, &[item_crop], Place { k: 1.0, x: 0.0, y: 0.0 }, 1.0, &mut out_crop);
+        nodes(&deck, key, &[item_extreme], Place { k: 1.0, x: 0.0, y: 0.0 }, 1.0, &mut out_extreme);
+        let Node::Image { image: full, .. } = &out_full[0] else { panic!("expected image") };
+        let Node::Image { image: cropped, .. } = &out_crop[0] else { panic!("expected cropped image") };
+        let Node::Image { image: extreme, .. } = &out_extreme[0] else { panic!("expected extreme cropped image") };
+        assert_eq!(cropped.data().width, full.data().width / 2);
+        assert_eq!(cropped.data().height, full.data().height / 2);
+        // Top-left pixel of cropped (left=50%, top=25%) comes from right half, not (0, 0).
+        assert!(cropped.data().rgba[0] >= 64, "expected right-half R >= 64, got {}", cropped.data().rgba[0]);
+        assert!(cropped.data().rgba[1] >= 32, "expected quarter-down G >= 32, got {}", cropped.data().rgba[1]);
+        assert!(extreme.data().width >= 1 && extreme.data().height >= 1);
     }
 }

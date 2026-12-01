@@ -240,6 +240,10 @@ pub enum Act {
     /// The screen black (or white): toggles.
     Black,
     White,
+    /// Pause or resume the presenter elapsed timer.
+    ToggleTimer,
+    /// Reset the presenter elapsed timer to 0:00.
+    ResetTimer,
     Exit,
 }
 
@@ -252,6 +256,8 @@ pub fn act_of_key(hid: u16) -> Option<Act> {
         0x29 => Act::Exit,
         0x05 | 0x37 => Act::Black,
         0x1A | 0x36 => Act::White,
+        0x17 => Act::ToggleTimer,
+        0x15 => Act::ResetTimer,
         0x4A => Act::First,
         0x4D => Act::Last,
         0x1E..=0x26 => Act::Digit((hid - 0x1E + 1) as u8),
@@ -356,6 +362,8 @@ pub struct Stage {
     pub presenter: (f32, f32),
     pub scale: f64,
     pub started: Instant,
+    pub paused: bool,
+    pub elapsed_base: Duration,
     /// A slide number being typed.
     pub typed: String,
     pub acts: Arc<Mutex<Vec<Act>>>,
@@ -383,9 +391,37 @@ impl Stage {
             presenter: (0.0, 0.0),
             scale: 1.0,
             started: Instant::now(),
+            paused: false,
+            elapsed_base: Duration::ZERO,
             typed: String::new(),
             acts: Arc::new(Mutex::new(Vec::new())),
             render_cache: RefCell::new(RenderCache::default()),
+        }
+    }
+
+    pub fn timer_elapsed(&self) -> Duration {
+        if self.paused {
+            self.elapsed_base
+        } else {
+            self.elapsed_base + self.started.elapsed()
+        }
+    }
+
+    pub fn next_cue(&mut self) -> String {
+        let cur = self.show.slide;
+        let auto = self.ready(cur).transition.and_then(|t| t.after_ms);
+        let auto_tag = auto.map(|ms| format!(" · Auto {:.1}s", ms as f64 / 1000.0)).unwrap_or_default();
+        if self.ended {
+            return "Next: End of show".into();
+        }
+        let steps = self.steps_of(cur);
+        if self.show.done < steps {
+            return format!("Next: Build {} of {steps}{auto_tag}", self.show.done + 1);
+        }
+        let n = self.deck.slide_count();
+        match self.next_slide() {
+            Some(ni) => format!("Next: Slide {} of {n}{auto_tag}", ni + 1),
+            None => format!("Next: End of show{auto_tag}"),
         }
     }
 
@@ -668,11 +704,27 @@ impl View for Presenter {
         let pad = 16.0;
         let n = st.deck.slide_count();
         let cur = st.show.slide;
-        // Top line: where, how long, what time.
-        let at = if st.ended { "End of the show".to_string() } else { format!("Slide {} of {n}", cur + 1) };
+        // Top line: where, build step/blank cue, how long, what time.
+        let steps = st.steps_of(cur);
+        let mut at = if st.ended {
+            "End of the show".to_string()
+        } else if steps > 1 {
+            format!("Slide {} of {n} · Step {}/{steps}", cur + 1, st.show.done.min(steps))
+        } else {
+            format!("Slide {} of {n}", cur + 1)
+        };
+        if let Some(b) = st.blank {
+            let tag = if b == BLACK { " · Black screen" } else { " · White screen" };
+            at.push_str(tag);
+        }
         let at = if st.typed.is_empty() { at } else { format!("{at} · go to {}", st.typed) };
         ctx.add(Node::Text { rect: Rect::new(pad, 12.0, w * 0.4, 26.0), content: at, style: text(18.0, Weight::Semibold, fg) });
-        ctx.add(Node::Text { rect: Rect::new(w * 0.42, 12.0, 160.0, 26.0), content: elapsed(st.started.elapsed()), style: text(18.0, Weight::Semibold, fg) });
+        let time_str = if st.paused {
+            format!("{} (Paused)", elapsed(st.timer_elapsed()))
+        } else {
+            elapsed(st.timer_elapsed())
+        };
+        ctx.add(Node::Text { rect: Rect::new(w * 0.42, 12.0, 220.0, 26.0), content: time_str, style: text(18.0, Weight::Semibold, fg) });
         ctx.add(Node::Text { rect: Rect::new(w - pad - 80.0, 12.0, 80.0, 26.0), content: clock(), style: text(18.0, Weight::Regular, dim) });
 
         let top = 48.0;
@@ -692,8 +744,9 @@ impl View for Presenter {
         // Next.
         let rx = 2.0 * pad + cw;
         let rw = (w - rx - pad).max(40.0);
+        let next_label = st.next_cue();
         ctx.key(0x5052_0001);
-        ctx.add(Node::Text { rect: Rect::new(rx, top, rw, 20.0), content: "Next".into(), style: text(13.0, Weight::Semibold, dim) });
+        ctx.add(Node::Text { rect: Rect::new(rx, top, rw, 20.0), content: next_label, style: text(13.0, Weight::Semibold, dim) });
         let nh = rw * st.deck.size.1 as f32 / st.deck.size.0.max(1) as f32;
         let next_box = Rect::new(rx, top + 24.0, rw, nh.min(body_h * 0.5));
         let next_view = st.next_view();
@@ -766,8 +819,20 @@ impl View for Presenter {
 
         // Buttons.
         let acts = st.acts.clone();
+        let timer_label = if st.paused { "Resume Timer" } else { "Pause Timer" };
         let mut x = pad;
-        for (bidx, (label, a, bw)) in [("Previous", Act::Prev, 104.0), ("Next", Act::Next, 88.0), ("Black Screen", Act::Black, 124.0), ("End Show", Act::Exit, 104.0)].into_iter().enumerate() {
+        for (bidx, (label, a, bw)) in [
+            ("Previous", Act::Prev, 100.0),
+            ("Next", Act::Next, 84.0),
+            ("Black Screen", Act::Black, 114.0),
+            ("White Screen", Act::White, 114.0),
+            (timer_label, Act::ToggleTimer, 118.0),
+            ("Reset Timer", Act::ResetTimer, 104.0),
+            ("End Show", Act::Exit, 96.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let acts = acts.clone();
             ctx.key((5 << 48) + bidx as u64);
             Button::secondary(label).at(x, buttons_y).width(bw).on_click(move || acts.lock().unwrap().push(a)).render(ctx);
@@ -955,8 +1020,12 @@ pub fn present(deck: Deck, deck_key: u64, fonts: Rc<dyn Fonts>, start: usize, em
             press_at = press_every.map(|d| now + d);
         }
         if run.auto.is_some_and(|t| now >= t) {
-            run.auto = None;
-            acts.push(Act::Next);
+            let st = stage.borrow();
+            if st.blank.is_none() && !st.paused {
+                drop(st);
+                run.auto = None;
+                acts.push(Act::Next);
+            }
         }
         for a in acts {
             let ended = stage.borrow().ended;
@@ -1070,11 +1139,11 @@ impl Running {
     /// What an action does to the show.
     fn act(&mut self, a: Act) -> Go {
         let mut st = self.stage.borrow_mut();
-        if st.blank.is_some() && !matches!(a, Act::Black | Act::White | Act::Digit(_)) {
+        if st.blank.is_some() && !matches!(a, Act::Black | Act::White | Act::Digit(_) | Act::ToggleTimer | Act::ResetTimer) {
             st.blank = None;
             return Go::Stay;
         }
-        let Stage { show, deck, typed, blank, .. } = &mut *st;
+        let Stage { show, deck, typed, blank, started, paused, elapsed_base, .. } = &mut *st;
         match a {
             Act::Next => show.next(deck),
             Act::Prev => show.prev(deck),
@@ -1098,6 +1167,21 @@ impl Running {
             Act::White => {
                 let white = Color::rgba(1.0, 1.0, 1.0, 1.0);
                 *blank = if *blank == Some(white) { None } else { Some(white) };
+                Go::Stay
+            }
+            Act::ToggleTimer => {
+                if *paused {
+                    *started = Instant::now();
+                    *paused = false;
+                } else {
+                    *elapsed_base += started.elapsed();
+                    *paused = true;
+                }
+                Go::Stay
+            }
+            Act::ResetTimer => {
+                *elapsed_base = Duration::ZERO;
+                *started = Instant::now();
                 Go::Stay
             }
             Act::Exit => Go::Stay,
@@ -1448,5 +1532,51 @@ mod tests {
         pres.invalidate();
         let _ = pres.tick();
         assert_eq!(pres.tree().len(), first_pres_nodes);
+    }
+
+    #[test]
+    fn presenter_cues_timer_controls_and_blank_pause() {
+        use officina_slides::model::*;
+        use officina_slides::ops::new_slide;
+        use officina_text::layout::FixedFonts;
+
+        let mut deck = Deck::new();
+        let lay = deck.layout_of_kind("obj").or_else(|| deck.layout_of_kind("title")).map(|l| l.id).unwrap();
+        let mut s0 = new_slide(&mut deck, lay);
+        let id1 = deck.new_id();
+        s0.shapes.push(Shape::rect(id1, Rect::new(100_000, 100_000, 200_000, 200_000), Fill::Solid(Color::rgb(0x112233))));
+        s0.builds.push(Build { shape: id1, effect: Effect::Appear, trigger: Trigger::OnClick, ms: 100, delay_ms: 0, by_paragraph: false });
+        s0.transition = Some(Transition { kind: TransitionKind::Fade, ms: 400, on_click: true, after_ms: Some(2500) });
+        let s1 = new_slide(&mut deck, lay);
+        deck.push_slide(s0);
+        deck.push_slide(s1);
+
+        let stage = Rc::new(RefCell::new(Stage::new(deck, 0xcafe2, Rc::new(FixedFonts))));
+        {
+            let mut st = stage.borrow_mut();
+            st.audience = (1280.0, 720.0);
+            st.presenter = (1280.0, 720.0);
+            st.visible = Some(0);
+            st.top = Some(0);
+            st.resident = vec![0, 1];
+            st.done.insert(0, 0);
+            st.prepare();
+            assert_eq!(st.next_cue(), "Next: Build 1 of 2 · Auto 2.5s");
+            st.show.done = 2;
+            assert_eq!(st.next_cue(), "Next: Slide 2 of 2 · Auto 2.5s");
+            st.paused = true;
+            st.elapsed_base = Duration::from_secs(75);
+            st.blank = Some(pergola::Color::rgba(1.0, 1.0, 1.0, 1.0));
+        }
+        assert_eq!(act_of_key(0x17), Some(Act::ToggleTimer));
+        assert_eq!(act_of_key(0x15), Some(Act::ResetTimer));
+
+        let mut pres = App::new(Presenter(stage.clone()));
+        let _ = pres.tick();
+        let texts: Vec<String> = pres.tree().iter().filter_map(|(_, n)| if let Node::Text { content, .. } = n { Some(content.clone()) } else { None }).collect();
+        assert!(texts.iter().any(|t| t.contains("White screen")), "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("1:15 (Paused)")), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "Next: Slide 2 of 2 · Auto 2.5s"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "Resume Timer"), "{texts:?}");
     }
 }

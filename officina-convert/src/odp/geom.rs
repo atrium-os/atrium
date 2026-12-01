@@ -363,8 +363,8 @@ pub fn enhanced(eg: &crate::xml::El, logw: f64, logh: f64) -> Option<Vec<Path>> 
         vb = [0.0, 0.0, logw, logh];
     }
     let mut calc = Calc {
-        eqs: eg.children("draw:equation").filter_map(|e| Some((e.attr("draw:name")?, e.attr("draw:formula")?))).collect(),
-        mods: eg.attr("draw:modifiers").unwrap_or("").split([' ', ',']).filter(|s| !s.is_empty()).map(|s| s.parse().unwrap_or(0.0)).collect(),
+        eqs: eg.children("draw:equation").filter_map(|e| Some((e.attr("draw:name")?, e.attr("draw:formula")?))).take(1024).collect(),
+        mods: eg.attr("draw:modifiers").unwrap_or("").split([' ', ',']).filter(|s| !s.is_empty()).take(64).map(|s| s.parse().unwrap_or(0.0)).collect(),
         memo: HashMap::new(),
         depth: 0,
         vb,
@@ -373,10 +373,8 @@ pub fn enhanced(eg: &crate::xml::El, logw: f64, logh: f64) -> Option<Vec<Path>> 
     };
     // Tokens: command letters and parameters.
     let mut toks: Vec<&str> = Vec::new();
-    for t in path.split([' ', ',', '\n', '\t']) {
-        if !t.is_empty() {
-            toks.push(t);
-        }
+    for t in path.split([' ', ',', '\n', '\t']).filter(|t| !t.is_empty()).take(MAX_CMDS * 8) {
+        toks.push(t);
     }
     let mut pen = Pen::new();
     let mut i = 0;

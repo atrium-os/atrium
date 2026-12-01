@@ -276,10 +276,16 @@ pub fn style9(b: &[u8]) -> Vec<Option<(u16, i16)>> {
         let m = u32_at(b, p);
         p += 4;
         if m & 1 << 23 != 0 {
+            if p + 2 > b.len() {
+                break;
+            }
             p += 2;
         }
         let mut has = false;
         if m & 1 << 24 != 0 {
+            if p + 2 > b.len() {
+                break;
+            }
             has = u16_at(b, p) != 0;
             p += 2;
         }
@@ -298,6 +304,9 @@ pub fn style9(b: &[u8]) -> Vec<Option<(u16, i16)>> {
         let m = u32_at(b, p);
         p += 4;
         if m & 1 << 26 != 0 {
+            if p + 4 > b.len() {
+                break;
+            }
             p += 4;
         }
         // TextSIException.
@@ -308,12 +317,21 @@ pub fn style9(b: &[u8]) -> Vec<Option<(u16, i16)>> {
         p += 4;
         for (bit, n) in [(0, 2), (1, 2), (2, 2), (5, 4), (6, 2)] {
             if m & 1 << bit != 0 {
+                if p + n > b.len() {
+                    return out;
+                }
                 p += n;
             }
         }
         if m & 1 << 9 != 0 {
+            if p + 4 > b.len() {
+                break;
+            }
             let n = u32_at(b, p) as usize;
             p = p.saturating_add(4).saturating_add(n.min(1 << 16) * 4);
+            if p > b.len() {
+                break;
+            }
         }
         out.push(if has || num.is_some() { Some(num.unwrap_or((3, 1))) } else { None });
     }
@@ -324,10 +342,16 @@ pub fn style9(b: &[u8]) -> Vec<Option<(u16, i16)>> {
 /// paragraph and character properties.
 pub fn master_style(b: &[u8], inst: u16) -> Vec<(Pf, Cf)> {
     let mut out = Vec::new();
+    if b.len() < 2 {
+        return out;
+    }
     let n = u16_at(b, 0) as usize;
     let mut p = 2;
     for _ in 0..n.min(9) {
         if inst >= 5 {
+            if p + 2 > b.len() {
+                break;
+            }
             p += 2;
         }
         let Some((f, used)) = pf(b, p) else { break };

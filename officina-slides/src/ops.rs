@@ -207,3 +207,102 @@ pub fn new_slide(deck: &mut Deck, layout: LayoutId) -> Slide {
     }
     s
 }
+
+/// Duplicates slide `idx` with fresh slide and shape ids, remapping any builds
+/// onto the new shape ids.
+pub fn duplicate_slide(deck: &mut Deck, idx: usize) -> Option<Slide> {
+    let mut s = deck.slide(idx).ok()?.clone();
+    s.id = deck.new_id();
+    let mut id_map = std::collections::HashMap::new();
+    fn renumber(v: &mut [Shape], map: &mut std::collections::HashMap<ShapeId, ShapeId>, next: &mut dyn FnMut() -> u32) {
+        for x in v {
+            let old = x.id;
+            let new = next();
+            x.id = new;
+            map.insert(old, new);
+            if let ShapeKind::Group { shapes, .. } = &mut x.kind {
+                renumber(shapes, map, next);
+            }
+        }
+    }
+    renumber(&mut s.shapes, &mut id_map, &mut || deck.new_id());
+    s.builds.retain_mut(|b| match id_map.get(&b.shape) {
+        Some(&new_id) => {
+            b.shape = new_id;
+            true
+        }
+        None => false,
+    });
+    Some(s)
+}
+
+/// Clears slide-level overrides on a placeholder shape so it inherits geometry,
+/// frame, transform, fill, line, and frame text settings from its layout and
+/// master again while keeping its text content. Returns `None` if it is not a
+/// placeholder or already has no overrides.
+pub fn reset_placeholder(shape: &Shape) -> Option<Shape> {
+    shape.ph?;
+    let mut out = shape.clone();
+    out.frame = None;
+    out.rot = 0;
+    out.flip_h = false;
+    out.flip_v = false;
+    match &mut out.kind {
+        ShapeKind::Geom { geom, fill, line, text } => {
+            *geom = None;
+            *fill = None;
+            *line = None;
+            if let Some(t) = text {
+                t.inset = None;
+                t.anchor = None;
+                t.autofit = None;
+                t.wrap = None;
+                t.levels.clear();
+            }
+        }
+        ShapeKind::Picture { line, .. } => {
+            *line = None;
+        }
+        ShapeKind::Video { .. } | ShapeKind::Group { .. } => {}
+    }
+    (&out != shape).then_some(out)
+}
+
+/// Ops to switch slide `idx` to `new_layout`, preserving existing shapes and
+/// adding any missing non-footer layout placeholders.
+pub fn set_slide_layout(deck: &mut Deck, idx: usize, new_layout: LayoutId) -> Option<Vec<DeckOp>> {
+    if deck.layout(new_layout).is_none() {
+        return None;
+    }
+    let slide = deck.slide(idx).ok()?.clone();
+    if slide.layout == new_layout {
+        return Some(Vec::new());
+    }
+    let mut props = slide.props();
+    props.layout = new_layout;
+    let mut ops = vec![DeckOp::SetSlide { id: slide.id, props: Box::new(props) }];
+    let phs: Vec<Placeholder> = deck
+        .layout(new_layout)
+        .map(|l| {
+            l.shapes
+                .iter()
+                .filter_map(|x| x.ph)
+                .filter(|p| !matches!(p.kind, PhKind::Date | PhKind::Footer | PhKind::SlideNum | PhKind::Header))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut at = slide.shapes.len();
+    for p in phs {
+        let already = slide.shapes.iter().any(|s| {
+            s.ph.is_some_and(|sp| (p.idx != 0 && sp.idx == p.idx) || sp.kind.family() == p.kind.family())
+        });
+        if !already {
+            let sid = deck.new_id();
+            let mut sh = Shape::placeholder(sid, p.kind, p.idx, "");
+            sh.name = format!("{} {sid}", p.kind.name()).into();
+            ops.push(DeckOp::InsertShape { target: Target::Slide(slide.id), group: None, at, shape: Box::new(sh) });
+            at += 1;
+        }
+    }
+    Some(ops)
+}

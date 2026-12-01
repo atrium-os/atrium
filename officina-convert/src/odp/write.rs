@@ -568,6 +568,15 @@ impl W<'_> {
         }
     }
 
+    fn mirror_attr(flip_h: bool, flip_v: bool) -> &'static str {
+        match (flip_h, flip_v) {
+            (true, true) => r#" style:mirror="horizontal vertical""#,
+            (true, false) => r#" style:mirror="horizontal""#,
+            (false, true) => r#" style:mirror="vertical""#,
+            (false, false) => "",
+        }
+    }
+
     fn ph_class(k: PhKind, has_text: bool) -> Option<&'static str> {
         Some(match k {
             PhKind::Title | PhKind::CtrTitle => "title",
@@ -599,7 +608,7 @@ impl W<'_> {
             return;
         }
         let r = resolve::resolve(self.deck, owner, sh);
-        let (b, deg) = placed(r.frame, sh.rot, stack);
+        let (b, deg) = placed(r.frame, r.rot, stack);
         let name = if sh.name.is_empty() { String::new() } else { format!(r#" draw:name="{}""#, esc(&sh.name)) };
         let id = format!(r#" draw:id="id{0}" xml:id="id{0}""#, sh.id);
         let hidden = if sh.hidden { r#" draw:display="none""# } else { "" };
@@ -608,7 +617,7 @@ impl W<'_> {
         match &sh.kind {
             ShapeKind::Group { child, shapes } => {
                 let _ = write!(out, "<draw:g{name}{id}{hidden}>{desc}");
-                stack.push(GroupXf { frame: r.frame, child: *child, rot: sh.rot });
+                stack.push(GroupXf { frame: r.frame, child: *child, rot: r.rot });
                 for k in shapes {
                     self.shape(owner, k, stack, a, layer, on_page, out);
                 }
@@ -622,12 +631,8 @@ impl W<'_> {
                     Some(l) => self.stroke(l),
                     None => r#" draw:stroke="none""#.into(),
                 });
-                if sh.flip_h || sh.flip_v {
-                    let _ = write!(g, r#" style:mirror="{}""#, match (sh.flip_h, sh.flip_v) {
-                        (true, true) => "horizontal vertical",
-                        (true, false) => "horizontal",
-                        _ => "vertical",
-                    });
+                if r.flip_h || r.flip_v {
+                    g.push_str(Self::mirror_attr(r.flip_h, r.flip_v));
                 }
                 let st = a.style("graphic", "gr", &format!("<style:graphic-properties{g}/>"));
                 let _ = write!(out, r#"<draw:frame draw:style-name="{st}"{common}{}><draw:image xlink:href="{path}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/>{desc}</draw:frame>"#, position(b, deg));
@@ -647,9 +652,10 @@ impl W<'_> {
                     return;
                 }
                 if let Some(class) = class {
-                    let mut g = self.fill(&page_gradient(&r.fill, sh.rot));
+                    let mut g = self.fill(&page_gradient(&r.fill, r.rot));
                     g.push_str(&self.stroke(&r.line));
                     g.push_str(&Self::frame_props(&r));
+                    g.push_str(Self::mirror_attr(r.flip_h, r.flip_v));
                     let st = a.style("presentation", "pr", &format!("<style:graphic-properties{g}/>"));
                     let mut body = String::new();
                     if let Some(t) = text {
@@ -663,10 +669,10 @@ impl W<'_> {
                 if is_line {
                     let [x, y, w, h] = b;
                     let (mut x1, mut y1, mut x2, mut y2) = (x, y, x + w, y + h);
-                    if sh.flip_h {
+                    if r.flip_h {
                         std::mem::swap(&mut x1, &mut x2);
                     }
-                    if sh.flip_v {
+                    if r.flip_v {
                         std::mem::swap(&mut y1, &mut y2);
                     }
                     if deg.abs() > 1e-6 {
@@ -684,7 +690,7 @@ impl W<'_> {
                     let _ = write!(out, r#"<{tag} draw:style-name="{st}"{common}{ty} svg:x1="{}" svg:y1="{}" svg:x2="{}" svg:y2="{}">{desc}<text:p/></{tag}>"#, cm(x1), cm(y1), cm(x2), cm(y2));
                     return;
                 }
-                let mut g = self.fill(&page_gradient(&r.fill, sh.rot));
+                let mut g = self.fill(&page_gradient(&r.fill, r.rot));
                 g.push_str(&self.stroke(&r.line));
                 g.push_str(&Self::frame_props(&r));
                 let st = a.style("graphic", "gr", &format!("<style:graphic-properties{g}/>"));
@@ -692,7 +698,7 @@ impl W<'_> {
                 if let Some(t) = text {
                     self.text(t, &r.levels, a, &mut body);
                 }
-                let mirror = format!("{}{}", if sh.flip_h { r#" draw:mirror-horizontal="true""# } else { "" }, if sh.flip_v { r#" draw:mirror-vertical="true""# } else { "" });
+                let mirror = format!("{}{}", if r.flip_h { r#" draw:mirror-horizontal="true""# } else { "" }, if r.flip_v { r#" draw:mirror-vertical="true""# } else { "" });
                 let _ = write!(out, r#"<draw:custom-shape draw:style-name="{st}"{common}{}>{desc}{body}<draw:enhanced-geometry{mirror} {}/></draw:custom-shape>"#, position(b, deg), geometry(&r.geom, b[2], b[3], false));
             }
         }
