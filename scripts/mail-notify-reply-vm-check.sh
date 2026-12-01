@@ -18,10 +18,10 @@
 set -eu
 
 d=${1:-/root/mail-notify-stage}
-work=/tmp/mail-notify-reply-work
 
 . "$d/lib/gate.sh"
 gate_begin mail-notify-reply 15
+work=$(mktemp -d "${TMPDIR:-/tmp}/mail-notify-reply-work.XXXXXX") || gate_abort "mktemp failed"
 
 test "$(uname -s)/$(uname -m)" = FreeBSD/arm64 || gate_abort "expected FreeBSD/arm64"
 test "$(id -u)" = 0 || gate_abort "must run as root"
@@ -100,10 +100,6 @@ if [ "$root_fs" != tessera ] && [ ! -e /etc/atrium/volumes.policy.toml ]; then
     chmod 0644 /etc/atrium/volumes.policy.toml
     created_volumes_policy=1
 fi
-
-rm -rf "$work"
-mkdir -p "$work"
-chmod 0755 "$work"
 
 for sdir in fresco fresco-wm forum-ctl forum-status display-settings fresco-activation \
             notify portcullis arca arca-courier limen ostiarius; do
@@ -278,6 +274,8 @@ chmod 0666 /atrium/sockets/notify/notify.sock
 daemon -f -o "$work/courier.log" "$d/notify_reply_fixture" courier \
     /atrium/sockets/arca-courier/courierd.sock "$work/trigger"
 wait_socket /atrium/sockets/arca-courier/courierd.sock || gate_abort "courierd.sock missing"
+chown "$MU:$MU" /atrium/sockets/arca-courier/courierd.sock
+chmod 0600 /atrium/sockets/arca-courier/courierd.sock
 
 # Start jailed forum-shelf.
 daemon -f -o "$work/shelf.log" su -m "$person" -c "$d/portcullis launch --no-prompt org.atrium.forum-shelf"

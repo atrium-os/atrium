@@ -421,13 +421,13 @@ impl W<'_> {
             *n = 0;
         };
         let mut rest = s;
-        while !rest.is_empty() {
+        'outer: while !rest.is_empty() {
             if let Some(r) = rest.strip_prefix("‹#›") {
                 flush(&mut spaces, out, first);
                 out.push_str("<text:page-number>&lt;number&gt;</text:page-number>");
                 first = false;
                 rest = r;
-                continue;
+                continue 'outer;
             }
             for (tok, tag) in [("‹footer›", "presentation:footer"), ("‹date›", "presentation:date-time"), ("‹header›", "presentation:header")] {
                 if let Some(r) = rest.strip_prefix(tok) {
@@ -435,7 +435,7 @@ impl W<'_> {
                     let _ = write!(out, "<{tag}/>");
                     first = false;
                     rest = r;
-                    continue;
+                    continue 'outer;
                 }
             }
             let Some(c) = rest.chars().next() else { break };

@@ -537,3 +537,59 @@ fn slides_round3_inheritance_and_bounds() {
     let (ppt_deck, _) = ppt::read(&ppt_bytes, None).unwrap();
     assert!(ppt_deck.slide_count() >= 1);
 }
+
+#[test]
+fn odp_adjacent_and_repeated_chrome_tokens() {
+    use officina_slides::ops::new_slide;
+
+    let mut deck = Deck::new();
+    let lay_id = deck.layouts[0].id;
+    let mut slide = new_slide(&mut deck, lay_id);
+
+    let samples = [
+        ("‹footer›‹date›", "<presentation:footer/><presentation:date-time/>"),
+        ("‹date›‹footer›", "<presentation:date-time/><presentation:footer/>"),
+        ("‹#›‹header›", "<text:page-number>&lt;number&gt;</text:page-number><presentation:header/>"),
+        ("‹footer›‹#›", "<presentation:footer/><text:page-number>&lt;number&gt;</text:page-number>"),
+        ("‹footer›‹footer›", "<presentation:footer/><presentation:footer/>"),
+        (
+            "A‹date›‹#›‹header›‹footer›B",
+            "A<presentation:date-time/><text:page-number>&lt;number&gt;</text:page-number><presentation:header/><presentation:footer/>B",
+        ),
+    ];
+
+    for (i, (text, _)) in samples.iter().enumerate() {
+        let id = deck.new_id();
+        let shape = Shape::new(
+            id,
+            Rect::new(100_000, 100_000 + (i as i64) * 400_000, 4_000_000, 300_000),
+            ShapeKind::Geom {
+                geom: Some(Geom::preset("rect")),
+                fill: None,
+                line: None,
+                text: Some(TextBody::plain(text)),
+            },
+        );
+        slide.shapes.push(shape);
+    }
+    deck.push_slide(slide);
+
+    let obytes = odp::write(&mut deck, Vec::new()).unwrap();
+    let oa = officina_convert::zip::Archive::open(&obytes).unwrap();
+    let content = String::from_utf8(oa.read_name("content.xml").unwrap().unwrap()).unwrap();
+    for (text, expected_xml) in &samples {
+        assert!(
+            content.contains(expected_xml),
+            "expected '{expected_xml}' in content.xml for '{text}'; content={content}"
+        );
+    }
+
+    let (mut back, _) = odp::read(&obytes).unwrap();
+    let back_slide = back.slide(0).unwrap();
+    for (text, _) in &samples {
+        assert!(
+            back_slide.shapes.iter().any(|s| s.text().is_some_and(|t| t.text() == *text)),
+            "round-trip missing exact text '{text}'"
+        );
+    }
+}

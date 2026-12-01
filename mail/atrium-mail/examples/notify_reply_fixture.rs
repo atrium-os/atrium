@@ -405,7 +405,7 @@ fn cmd_courier(sock_path: &Path, trigger: PathBuf) {
     }
     let _ = std::fs::remove_file(sock_path);
     let listener = UnixListener::bind(sock_path).expect("bind courierd sock");
-    std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o666)).expect("chmod sock");
+    std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o600)).expect("chmod sock");
     eprintln!("notify_reply_fixture: courier listening on {}", sock_path.display());
 
     for stream in listener.incoming() {
@@ -440,10 +440,9 @@ fn cmd_courier(sock_path: &Path, trigger: PathBuf) {
     }
 }
 
-fn cmd_probe(args: &[String]) {
-    match args.first().map(String::as_str) {
-        Some("list") => {
-            let wm_sock = &args[1];
+fn cmd_probe(args: &[String]) -> Result<(), String> {
+    match args {
+        [sub, wm_sock] if sub == "list" => {
             let mut client = fresco_client::Connection::connect(wm_sock).expect("connect wm sock");
             let reply = client.wm_enumerate_all().expect("wm_enumerate_all");
             for s in reply.surfaces {
@@ -459,13 +458,17 @@ fn cmd_probe(args: &[String]) {
                     s.rect.h
                 );
             }
+            Ok(())
         }
-        Some("click") => {
-            let wm_sock = &args[1];
-            let inject_sock = &args[2];
-            let shelf_uid: u32 = args[3].parse().expect("shelf_uid");
-            let dx: i32 = args[4].parse().expect("dx");
-            let dy: i32 = args[5].parse().expect("dy");
+        [sub, ..] if sub == "list" => {
+            Err("usage: notify_reply_fixture probe list <wm-sock>".into())
+        }
+        [sub, wm_sock, inject_sock, shelf_uid, dx, dy] if sub == "click" => {
+            let shelf_uid: u32 = shelf_uid
+                .parse()
+                .map_err(|e| format!("invalid shelf_uid '{shelf_uid}': {e}"))?;
+            let dx: i32 = dx.parse().map_err(|e| format!("invalid dx '{dx}': {e}"))?;
+            let dy: i32 = dy.parse().map_err(|e| format!("invalid dy '{dy}': {e}"))?;
             let mut client = fresco_client::Connection::connect(wm_sock).expect("connect wm sock");
             let reply = client.wm_enumerate_all().expect("wm_enumerate_all");
             let shelf = reply
@@ -480,18 +483,45 @@ fn cmd_probe(args: &[String]) {
             writeln!(inj, "BTN 1 1").expect("BTN down");
             writeln!(inj, "BTN 1 0").expect("BTN up");
             inj.flush().expect("flush");
-            println!("NOTIFY_FIXTURE_CLICKED {px},{py} shelf_rect={},{},{},{}", shelf.rect.x, shelf.rect.y, shelf.rect.w, shelf.rect.h);
+            println!(
+                "NOTIFY_FIXTURE_CLICKED {px},{py} shelf_rect={},{},{},{}",
+                shelf.rect.x, shelf.rect.y, shelf.rect.w, shelf.rect.h
+            );
+            Ok(())
         }
-        _ => panic!("usage: probe <list|click> ..."),
+        [sub, ..] if sub == "click" => Err(
+            "usage: notify_reply_fixture probe click <wm-sock> <inject-sock> <shelf-uid> <dx> <dy>"
+                .into(),
+        ),
+        _ => Err("usage: notify_reply_fixture probe <list|click> ...".into()),
+    }
+}
+
+fn dispatch(args: &[String]) -> Result<(), String> {
+    match args {
+        [_, sub, store_dir, parse_jail] if sub == "seed" => {
+            cmd_seed(Path::new(store_dir), PathBuf::from(parse_jail));
+            Ok(())
+        }
+        [_, sub, ..] if sub == "seed" => {
+            Err("usage: notify_reply_fixture seed <store-dir> <mail-parse-jail>".into())
+        }
+        [_, sub, sock_path, trigger] if sub == "courier" => {
+            cmd_courier(Path::new(sock_path), PathBuf::from(trigger));
+            Ok(())
+        }
+        [_, sub, ..] if sub == "courier" => {
+            Err("usage: notify_reply_fixture courier <courierd-sock> <trigger-file>".into())
+        }
+        [_, sub, rest @ ..] if sub == "probe" => cmd_probe(rest),
+        _ => Err("usage: notify_reply_fixture <seed|courier|probe> ...".into()),
     }
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    match args.get(1).map(String::as_str) {
-        Some("seed") => cmd_seed(Path::new(&args[2]), PathBuf::from(&args[3])),
-        Some("courier") => cmd_courier(Path::new(&args[2]), PathBuf::from(&args[3])),
-        Some("probe") => cmd_probe(&args[2..]),
-        _ => panic!("usage: notify_reply_fixture <seed|courier|probe> ..."),
+    if let Err(err) = dispatch(&args) {
+        eprintln!("notify_reply_fixture: {err}");
+        std::process::exit(2);
     }
 }

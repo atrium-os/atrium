@@ -301,7 +301,7 @@ fn translate_op_constant(
 ///
 /// Supported sub-opcodes (the set glslang typically emits for
 /// arithmetic on spec constants):
-///   IAdd, ISub, IMul, SDiv, UDiv, SMod, UMod, SNegate
+///   IAdd, ISub, IMul, SDiv, UDiv, SRem, SMod, UMod, SNegate
 ///   BitwiseAnd, BitwiseOr, BitwiseXor
 ///   ShiftLeftLogical, ShiftRightLogical, ShiftRightArithmetic
 ///   IEqual, INotEqual,
@@ -330,17 +330,18 @@ fn translate_spec_constant_op(
                 128 => SpvOp::IAdd,
                 130 => SpvOp::ISub,
                 132 => SpvOp::IMul,
-                134 => SpvOp::SDiv,
-                133 => SpvOp::UDiv,
-                139 => SpvOp::SMod,
+                134 => SpvOp::UDiv,
+                135 => SpvOp::SDiv,
                 137 => SpvOp::UMod,
+                138 => SpvOp::SRem,
+                139 => SpvOp::SMod,
                 126 => SpvOp::SNegate,
                 199 => SpvOp::BitwiseAnd,
                 197 => SpvOp::BitwiseOr,
                 198 => SpvOp::BitwiseXor,
                 196 => SpvOp::ShiftLeftLogical,
-                195 => SpvOp::ShiftRightLogical,
-                194 => SpvOp::ShiftRightArithmetic,
+                194 => SpvOp::ShiftRightLogical,
+                195 => SpvOp::ShiftRightArithmetic,
                 170 => SpvOp::IEqual,
                 171 => SpvOp::INotEqual,
                 177 => SpvOp::SLessThan,
@@ -434,14 +435,36 @@ fn translate_spec_constant_op(
         SpvOp::IAdd => bin_int(&|a, b| (a as i32).wrapping_add(b as i32) as i64)?,
         SpvOp::ISub => bin_int(&|a, b| (a as i32).wrapping_sub(b as i32) as i64)?,
         SpvOp::IMul => bin_int(&|a, b| (a as i32).wrapping_mul(b as i32) as i64)?,
-        SpvOp::SDiv => bin_int(&|a, b|
-            if b == 0 { 0 } else { (a as i32).wrapping_div(b as i32) as i64 })?,
-        SpvOp::UDiv => bin_int(&|a, b|
-            if b == 0 { 0 } else { ((a as u32) / (b as u32)) as i64 })?,
-        SpvOp::SMod => bin_int(&|a, b|
-            if b == 0 { 0 } else { (a as i32).wrapping_rem(b as i32) as i64 })?,
-        SpvOp::UMod => bin_int(&|a, b|
-            if b == 0 { 0 } else { ((a as u32) % (b as u32)) as i64 })?,
+        SpvOp::SDiv => bin_int(&|a, b| {
+            let (a, b) = (a as i32, b as i32);
+            if b == 0 { 0 } else { a.wrapping_div(b) as i64 }
+        })?,
+        SpvOp::UDiv => bin_int(&|a, b| {
+            let (a, b) = (a as u32, b as u32);
+            if b == 0 { 0 } else { (a / b) as i64 }
+        })?,
+        SpvOp::SRem => bin_int(&|a, b| {
+            let (a, b) = (a as i32, b as i32);
+            if b == 0 { 0 } else { a.wrapping_rem(b) as i64 }
+        })?,
+        SpvOp::SMod => bin_int(&|a, b| {
+            let (a, b) = (a as i32, b as i32);
+            if b == 0 {
+                0
+            } else {
+                let r = a.wrapping_rem(b);
+                let m = if r != 0 && ((r < 0) != (b < 0)) {
+                    r.wrapping_add(b)
+                } else {
+                    r
+                };
+                m as i64
+            }
+        })?,
+        SpvOp::UMod => bin_int(&|a, b| {
+            let (a, b) = (a as u32, b as u32);
+            if b == 0 { 0 } else { (a % b) as i64 }
+        })?,
         SpvOp::SNegate => {
             let a = load_i64(operand_ids[0])?;
             wrap((a as i32).wrapping_neg() as i64, kind)
@@ -580,5 +603,128 @@ mod tests {
             }
             other => panic!("expected ConstInt, got {other:?}"),
         }
+    }
+
+    fn eval_spec_binop(sub_op: SpvOp, signed: bool, a: u32, b_val: u32) -> i64 {
+        let mut b = Builder::new();
+        b.set_version(1, 3);
+        b.memory_model(
+            rspirv::spirv::AddressingModel::Logical,
+            rspirv::spirv::MemoryModel::GLSL450,
+        );
+        let ty = b.type_int(32, u32::from(signed));
+        let sa = b.spec_constant_bit32(ty, a);
+        let sb = b.spec_constant_bit32(ty, b_val);
+        let res = b.spec_constant_op(ty, sub_op);
+        let last = b.module_mut().types_global_values.last_mut().unwrap();
+        last.operands.push(Operand::IdRef(sa));
+        last.operands.push(Operand::IdRef(sb));
+        let module = b.module();
+        let types = TypeContext::build(&module).expect("types");
+        let ctx = ConstantContext::build(&module, &types).expect("constants");
+        match &ctx.get(res).expect("resolved").kind {
+            ConstantKind::Scalar(Op::ConstInt { value, .. }) => *value,
+            other => panic!("expected ConstInt, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn spec_constant_op_smod_srem_and_unsigned() {
+        // SMod: floored signed remainder (non-zero result takes sign of divisor).
+        let smod_cases = [
+            (7, 3, 1),
+            (-7, 3, 2),
+            (7, -3, -2),
+            (-7, -3, -1),
+            (-6, 3, 0),
+            (6, -3, 0),
+            (7, 0, 0),
+            (i32::MIN, -1, 0),
+            (i32::MIN, 3, 1),
+            (i32::MAX, i32::MIN, -1),
+            (i32::MIN, i32::MIN, 0),
+            (5, i32::MIN, -2_147_483_643),
+        ];
+        for (a, b, expected) in smod_cases {
+            assert_eq!(
+                eval_spec_binop(SpvOp::SMod, true, a as u32, b as u32),
+                expected as i64,
+                "SMod({a}, {b})"
+            );
+        }
+
+        // SRem: truncated signed remainder (non-zero result takes sign of dividend).
+        let srem_cases = [
+            (7, 3, 1),
+            (-7, 3, -1),
+            (7, -3, 1),
+            (-7, -3, -1),
+            (7, 0, 0),
+            (i32::MIN, -1, 0),
+            (i32::MIN, 3, -2),
+        ];
+        for (a, b, expected) in srem_cases {
+            assert_eq!(
+                eval_spec_binop(SpvOp::SRem, true, a as u32, b as u32),
+                expected as i64,
+                "SRem({a}, {b})"
+            );
+        }
+
+        // SDiv, UDiv, UMod including 0 and i32::MIN / -1.
+        assert_eq!(eval_spec_binop(SpvOp::SDiv, true, (-7i32) as u32, 3), -2);
+        assert_eq!(eval_spec_binop(SpvOp::SDiv, true, i32::MIN as u32, (-1i32) as u32), i32::MIN as i64);
+        assert_eq!(eval_spec_binop(SpvOp::SDiv, true, 7, 0), 0);
+
+        assert_eq!(eval_spec_binop(SpvOp::UDiv, false, u32::MAX, 2), (u32::MAX / 2) as i64);
+        assert_eq!(eval_spec_binop(SpvOp::UDiv, false, 7, 0), 0);
+        assert_eq!(eval_spec_binop(SpvOp::UMod, false, u32::MAX, 10), (u32::MAX % 10) as i64);
+        assert_eq!(eval_spec_binop(SpvOp::UMod, false, 7, 0), 0);
+    }
+
+    #[test]
+    fn spec_constant_op_literal_bit32_fallback_opcodes() {
+        let mut b = Builder::new();
+        b.set_version(1, 3);
+        b.memory_model(
+            rspirv::spirv::AddressingModel::Logical,
+            rspirv::spirv::MemoryModel::GLSL450,
+        );
+        let i32_ty = b.type_int(32, 1);
+        let u32_ty = b.type_int(32, 0);
+        let s_neg7 = b.spec_constant_bit32(i32_ty, (-7i32) as u32);
+        let s_3 = b.spec_constant_bit32(i32_ty, 3u32);
+        let u_max = b.spec_constant_bit32(u32_ty, 0x8000_0008u32);
+        let u_2 = b.spec_constant_bit32(u32_ty, 2u32);
+
+        let push_lit_op = |b: &mut Builder, ty: Word, lit: u32, lhs: Word, rhs: Word| -> Word {
+            let id = b.spec_constant_op(ty, SpvOp::IAdd);
+            let inst = b.module_mut().types_global_values.last_mut().unwrap();
+            inst.operands[0] = Operand::LiteralBit32(lit);
+            inst.operands.push(Operand::IdRef(lhs));
+            inst.operands.push(Operand::IdRef(rhs));
+            id
+        };
+
+        let udiv = push_lit_op(&mut b, u32_ty, 134, u_max, u_2);
+        let sdiv = push_lit_op(&mut b, i32_ty, 135, s_neg7, s_3);
+        let srem = push_lit_op(&mut b, i32_ty, 138, s_neg7, s_3);
+        let smod = push_lit_op(&mut b, i32_ty, 139, s_neg7, s_3);
+        let srl = push_lit_op(&mut b, u32_ty, 194, u_max, u_2);
+        let sra = push_lit_op(&mut b, i32_ty, 195, s_neg7, u_2);
+
+        let module = b.module();
+        let types = TypeContext::build(&module).expect("types");
+        let ctx = ConstantContext::build(&module, &types).expect("constants");
+        let get_val = |id| match &ctx.get(id).unwrap().kind {
+            ConstantKind::Scalar(Op::ConstInt { value, .. }) => *value,
+            other => panic!("expected ConstInt, got {other:?}"),
+        };
+        assert_eq!(get_val(udiv), (0x8000_0008u32 / 2) as i64);
+        assert_eq!(get_val(sdiv), -2);
+        assert_eq!(get_val(srem), -1);
+        assert_eq!(get_val(smod), 2);
+        assert_eq!(get_val(srl), (0x8000_0008u32 >> 2) as i64);
+        assert_eq!(get_val(sra), (-7i32 >> 2) as i64);
     }
 }

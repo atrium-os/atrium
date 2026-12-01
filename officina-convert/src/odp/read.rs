@@ -911,7 +911,17 @@ impl<'a> Reader<'a> {
         fn any(e: &El, d: usize) -> bool {
             d < 256 && e.kids.iter().any(|k| match k {
                 Node::Text(t) => !t.trim().is_empty(),
-                Node::El(c) => matches!(c.name.as_str(), "text:s" | "text:tab" | "text:page-number") || any(c, d + 1),
+                Node::El(c) => {
+                    matches!(
+                        c.name.as_str(),
+                        "text:s"
+                            | "text:tab"
+                            | "text:page-number"
+                            | "presentation:footer"
+                            | "presentation:date-time"
+                            | "presentation:header"
+                    ) || any(c, d + 1)
+                }
             })
         }
         e.els().any(|k| matches!(k.name.as_str(), "text:p" | "text:h" | "text:list") && any(k, 0))
