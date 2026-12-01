@@ -21,7 +21,9 @@
 //! - `ARCA_TPM_PATH` (default `/dev/tpm0`, FreeBSD only): TPM 2.0 device node.
 //! - `ARCA_TPM_SWTPM`: `swtpm` endpoint (`unix:/path` or `tcp:host:port`,
 //!   or `none`), overriding `ARCA_TPM_PATH`.
-//! - `ARCA_BOOT_POLICY`: optional signed boot PCR policy file (`ATRMBPL1`).
+//! - `ARCA_BOOT_POLICY`: optional signed boot PCR policy file (`ATRMBPL1` or `ATRMBPL2`).
+//! - `ARCA_BOOT_MANIFEST`: optional signed Atrium boot manifest file (companion `<path>.sig` or `ARCA_BOOT_MANIFEST_SIG`).
+//! - `ARCA_ROOT_TOML`: Opifex `root.toml` holding `"boot"` keys (default `/etc/atrium/opifex/root.toml`).
 //! - `ARCA_ALLOW_UNSIGNED=1`: development only; serves apps launched without
 //!   a verified publisher. Logged loudly.
 //!
@@ -87,12 +89,52 @@ fn main() -> ExitCode {
             // the NV monotonic rollback counter. Falls back to Tier N only when
             // no TPM is present and no TPM-enrolled store exists.
             s.set_tpm_config(arcad::tpm::TpmConfig::from_env());
+            let has_boot_manifest = std::env::var("ARCA_BOOT_MANIFEST")
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty());
             if let Ok(bp_path) = std::env::var("ARCA_BOOT_POLICY") {
                 let trimmed = bp_path.trim();
                 if !trimmed.is_empty() {
-                    match arcad::tpm::BootPolicyConfig::load_file(std::path::Path::new(trimmed)) {
-                        Ok(bp) => s.set_boot_policy(bp),
-                        Err(e) => eprintln!("arcad: ARCA_BOOT_POLICY ({trimmed}): {e:?}"),
+                    match arcad::tpm::BootPolicyConfig::load_any_file(std::path::Path::new(trimmed)) {
+                        Ok((_cfg, Some(v2))) => {
+                            if !has_boot_manifest {
+                                eprintln!("arcad: ARCA_BOOT_POLICY ({trimmed}) is ATRMBPL2 (release-bound) but ARCA_BOOT_MANIFEST is unset; refusing");
+                                s.fail_boot_config();
+                            } else {
+                                s.set_boot_policy_v2(v2);
+                            }
+                        }
+                        Ok((cfg, None)) => s.set_boot_policy(cfg),
+                        Err(e) => {
+                            eprintln!("arcad: ARCA_BOOT_POLICY ({trimmed}): {e:?}");
+                            s.fail_boot_config();
+                        }
+                    }
+                }
+            }
+            if let Ok(bm_path) = std::env::var("ARCA_BOOT_MANIFEST") {
+                let trimmed = bm_path.trim();
+                if !trimmed.is_empty() {
+                    let sig_path = std::env::var("ARCA_BOOT_MANIFEST_SIG")
+                        .ok()
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or_else(|| format!("{trimmed}.sig"));
+                    let root_path = std::env::var("ARCA_ROOT_TOML")
+                        .ok()
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or_else(|| "/etc/atrium/opifex/root.toml".into());
+                    match arcad::tpm::BootTrustConfig::load_files(
+                        std::path::Path::new(&root_path),
+                        std::path::Path::new(trimmed),
+                        std::path::Path::new(&sig_path),
+                    ) {
+                        Ok(bt) => s.set_boot_trust(bt),
+                        Err(e) => {
+                            eprintln!("arcad: ARCA_BOOT_MANIFEST ({trimmed}): {e:?}");
+                            s.fail_boot_config();
+                        }
                     }
                 }
             }

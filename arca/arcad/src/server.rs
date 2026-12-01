@@ -66,6 +66,12 @@ pub struct State {
     tpm_config: crate::tpm::TpmConfig,
     /// Optional external signed boot PCR policy (`PolicyAuthorize`).
     boot_policy: Option<crate::tpm::BootPolicyConfig>,
+    /// Optional P5 release-bound `BootPolicy` (`ATRMBPL2`).
+    boot_policy_v2: Option<atrium_tpm::BootPolicy>,
+    /// Optional `root.toml` + signed boot manifest trust anchor for P5.
+    boot_trust: Option<crate::tpm::BootTrustConfig>,
+    /// Latched if loading configured boot policy/manifest files failed (fail closed).
+    boot_config_failed: bool,
     /// Active TPM runtime (pinned primary key + NV rollback counter).
     tpm: Option<crate::tpm::TpmRuntime>,
     /// Latched when an enrolled TPM store or pinned key fails validation.
@@ -195,6 +201,9 @@ impl State {
             group_keys: HashMap::new(),
             tpm_config: crate::tpm::TpmConfig::Disabled,
             boot_policy: None,
+            boot_policy_v2: None,
+            boot_trust: None,
+            boot_config_failed: false,
             tpm: None,
             tpm_failed: false,
         })
@@ -208,6 +217,23 @@ impl State {
     /// Supply an external signed boot PCR policy for `PolicyAuthorize`.
     pub fn set_boot_policy(&mut self, policy: crate::tpm::BootPolicyConfig) {
         self.boot_policy = Some(policy);
+        self.boot_policy_v2 = None;
+    }
+
+    /// Supply a P5 `BootPolicy` (`ATRMBPL2`) for `PolicyAuthorize`.
+    pub fn set_boot_policy_v2(&mut self, policy: atrium_tpm::BootPolicy) {
+        self.boot_policy = Some(crate::tpm::BootPolicyConfig::from_boot_policy(&policy));
+        self.boot_policy_v2 = Some(policy);
+    }
+
+    /// Supply `root.toml` + signed boot manifest for P5 `PolicyAuthorize` enforcement.
+    pub fn set_boot_trust(&mut self, trust: crate::tpm::BootTrustConfig) {
+        self.boot_trust = Some(trust);
+    }
+
+    /// Latch a boot policy/manifest configuration load error so `open_machine` fails closed.
+    pub fn fail_boot_config(&mut self) {
+        self.boot_config_failed = true;
     }
 
     /// Whether a TPM runtime is active for this `State`.
@@ -860,6 +886,9 @@ impl State {
     /// store exists.
     pub fn open_machine(&mut self) -> Result<(), Error> {
         use std::io::Read;
+        if self.boot_config_failed {
+            return Err(Error::Unsealed);
+        }
         let dir = self.dir.join("machine");
         let key_path = self.dir.join("machine.key");
         let mac_tpm_path = self.dir.join("machine.tpm");
@@ -872,8 +901,15 @@ impl State {
             let was_enrolled_machine = mac_tpm_path.exists();
             let raw = if was_enrolled_machine {
                 let policy = self.boot_policy.clone();
+                let policy_v2 = self.boot_policy_v2.clone();
+                let trust = self.boot_trust.clone();
                 let rt = self.tpm.as_mut().ok_or(Error::Unsealed)?;
-                let key = rt.unseal_machine_key(&self.dir, policy.as_ref())?;
+                let key = rt.unseal_machine_key_with_trust(
+                    &self.dir,
+                    policy.as_ref(),
+                    policy_v2.as_ref(),
+                    trust.as_ref(),
+                )?;
                 if key_path.exists() {
                     let _ = crate::tpm::shred_and_remove(&key_path);
                 }
@@ -889,8 +925,16 @@ impl State {
                 }
                 let arr: [u8; 32] = key.as_ref().try_into().map_err(|_| Error::Corrupt("machine.key length"))?;
                 let policy = self.boot_policy.clone();
+                let policy_v2 = self.boot_policy_v2.clone();
+                let trust = self.boot_trust.clone();
                 let rt = self.tpm.as_mut().ok_or(Error::Unsealed)?;
-                rt.seal_machine_key(&self.dir, &arr, policy.as_ref())?;
+                rt.seal_machine_key_with_trust(
+                    &self.dir,
+                    &arr,
+                    policy.as_ref(),
+                    policy_v2.as_ref(),
+                    trust.as_ref(),
+                )?;
                 crate::tpm::shred_and_remove(&key_path)?;
                 eprintln!(
                     "arcad: migrated machine store key to TPM (PolicyAuthorize); removed {}",
@@ -910,8 +954,16 @@ impl State {
                 }
                 let arr: [u8; 32] = key.as_ref().try_into().map_err(|_| Error::Corrupt("machine key length"))?;
                 let policy = self.boot_policy.clone();
+                let policy_v2 = self.boot_policy_v2.clone();
+                let trust = self.boot_trust.clone();
                 let rt = self.tpm.as_mut().ok_or(Error::Unsealed)?;
-                rt.seal_machine_key(&self.dir, &arr, policy.as_ref())?;
+                rt.seal_machine_key_with_trust(
+                    &self.dir,
+                    &arr,
+                    policy.as_ref(),
+                    policy_v2.as_ref(),
+                    trust.as_ref(),
+                )?;
                 key
             };
 

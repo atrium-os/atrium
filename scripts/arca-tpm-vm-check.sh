@@ -35,7 +35,7 @@ os.execvp("sh", ["sh", sys.argv[1], *sys.argv[3:]])
 PY
 fi
 
-gate_begin arca-tpm-vm-check 19
+gate_begin arca-tpm-vm-check 24
 
 VAAHANA_BIN="${VAAHANA_BIN:-$HOME/src/vaahana/target/release/vaahana}"
 [ -x "$VAAHANA_BIN" ] || VAAHANA_BIN="$HOME/girivs82/vaahana/target/release/vaahana"
@@ -75,7 +75,7 @@ PY
 ok "prerequisites (amd64, base=$BASE_RAW, ssh_port=$VM_SSH_PORT)"
 
 # Check 2: Cross-build x86_64-unknown-freebsd arcad and arca-probe on the host.
-if (cd "$ROOT/arca/arcad" && cargo build -q --release --target x86_64-unknown-freebsd --bin arcad --bin arca-probe); then
+if (cd "$ROOT/arca/arcad" && cargo build --locked -q --release --target x86_64-unknown-freebsd --bin arcad --bin arca-probe); then
     ok "cross-build x86_64-unknown-freebsd arcad and arca-probe"
 else
     gate_abort "x86_64-unknown-freebsd cross-build failed"
@@ -295,25 +295,37 @@ echo "RULESET32_END"
 echo "$RULES32" | grep -q "path tpm0 unhide"
 echo "$RULES32" | grep -qE "path tpm0 (user (_arca|65020) mode 600|mode 0?600 user (_arca|65020))"
 
-mkdir -p /tmp/arca-devfs-test
-umount /tmp/arca-devfs-test 2>/dev/null || true
-mount -t devfs devfs /tmp/arca-devfs-test
-devfs -m /tmp/arca-devfs-test rule -s 32 applyset
-TPM_MODE="$(stat -f '%Lp:%u' /tmp/arca-devfs-test/tpm0)"
+GUEST_TMP="$(mktemp -d /tmp/arca-tpm-gate.XXXXXX)"
+chmod 711 "$GUEST_TMP"
+DEVFS_DIR="$GUEST_TMP/devfs"
+P5_DIR="$GUEST_TMP/p5"
+SNAP_DIR="$GUEST_TMP/snap"
+LOG_DIR="$GUEST_TMP/logs"
+RUN_DIR_GUEST="$GUEST_TMP/run"
+mkdir -p "$DEVFS_DIR" "$P5_DIR" "$SNAP_DIR" "$LOG_DIR" "$RUN_DIR_GUEST"
+chown _arca:_arca "$P5_DIR" "$LOG_DIR" "$RUN_DIR_GUEST"
+chmod 700 "$P5_DIR" "$SNAP_DIR" "$LOG_DIR" "$RUN_DIR_GUEST"
+
+umount "$DEVFS_DIR" 2>/dev/null || true
+mount -t devfs devfs "$DEVFS_DIR"
+devfs -m "$DEVFS_DIR" rule -s 32 applyset
+TPM_MODE="$(stat -f '%Lp:%u' "$DEVFS_DIR/tpm0")"
 echo "DEVFS_TPM0=$TPM_MODE"
 [ "$TPM_MODE" = "600:65020" ]
 echo "GATE_DEVFS=ok"
 
 # Prepare isolated arcad state & socket dirs owned by _arca (65020).
 STATE_DIR=/var/db/arca-tpm-gate
-SOCK_DIR=/tmp/arca-tpm-gate-sock
-rm -rf "$STATE_DIR" "$SOCK_DIR"
-mkdir -p "$STATE_DIR" "$SOCK_DIR"
-chown _arca:_arca "$STATE_DIR" "$SOCK_DIR"
-chmod 700 "$STATE_DIR"
+STATE_DIR_P5=/var/db/arca-tpm-gate-p5
+SOCK_DIR="$GUEST_TMP/sock"
+rm -rf "$STATE_DIR" "$STATE_DIR_P5" "$SOCK_DIR"
+mkdir -p "$STATE_DIR" "$STATE_DIR_P5" "$SOCK_DIR"
+chown _arca:_arca "$STATE_DIR" "$STATE_DIR_P5" "$SOCK_DIR"
+chmod 700 "$STATE_DIR" "$STATE_DIR_P5"
 chmod 755 "$SOCK_DIR"
 SOCK="$SOCK_DIR/arcad.sock"
-REG=/tmp/arca-tpm-gate-registry
+REG="$GUEST_TMP/registry"
+PID_FILE="$RUN_DIR_GUEST/arcad.pid"
 PUB_BROKER="1111111111111111111111111111111111111111111111111111111111111111"
 PUB_WORK="2222222222222222222222222222222222222222222222222222222222222222"
 printf '50807 alice org.atrium.navigator %s\n50808 alice org.example.workapp %s persona=work\n' "$PUB_BROKER" "$PUB_WORK" > "$REG"
@@ -321,8 +333,10 @@ printf '50807 alice org.atrium.navigator %s\n50808 alice org.example.workapp %s 
 start_arcad() {
     tpm_path="$1"
     log_file="$2"
+    state_d="${3:-$STATE_DIR}"
+    extra_env="${4:-}"
     rm -f "$SOCK"
-    su -m _arca -c "ARCA_DIR='$STATE_DIR' ARCA_SOCKET='$SOCK' ARCA_APP_REGISTRY='$REG' ARCA_SIGILLUM_SOCKET=none ARCA_VESTIBULUM_UID=50093 ARCA_SERVICES='vinculumd=50804,sigillumd=50805,atrium-volumes=50806' ARCA_WEB_BROKER='org.atrium.navigator $PUB_BROKER' ARCA_TPM_PATH='$tpm_path' /usr/local/bin/atrium-arcad-test >'$log_file' 2>&1 & echo \$! > /tmp/arcad-tpm-gate.pid"
+    su -m _arca -c "ARCA_DIR='$state_d' ARCA_SOCKET='$SOCK' ARCA_APP_REGISTRY='$REG' ARCA_SIGILLUM_SOCKET=none ARCA_VESTIBULUM_UID=50093 ARCA_SERVICES='vinculumd=50804,sigillumd=50805,atrium-volumes=50806' ARCA_WEB_BROKER='org.atrium.navigator $PUB_BROKER' ARCA_TPM_PATH='$tpm_path' $extra_env /usr/local/bin/atrium-arcad-test >'$log_file' 2>&1 & echo \$! > '$PID_FILE'"
     i=0
     while [ "$i" -lt 40 ] && [ ! -S "$SOCK" ]; do
         sleep 0.25
@@ -332,8 +346,8 @@ start_arcad() {
 }
 
 stop_arcad() {
-    if [ -f /tmp/arcad-tpm-gate.pid ]; then
-        apid="$(cat /tmp/arcad-tpm-gate.pid)"
+    if [ -f "$PID_FILE" ]; then
+        apid="$(cat "$PID_FILE")"
         kill "$apid" 2>/dev/null || true
         j=0
         while [ "$j" -lt 40 ] && kill -0 "$apid" 2>/dev/null; do
@@ -341,20 +355,20 @@ stop_arcad() {
             j=$((j + 1))
         done
         kill -KILL "$apid" 2>/dev/null || true
-        rm -f /tmp/arcad-tpm-gate.pid
+        rm -f "$PID_FILE"
     fi
     rm -f "$SOCK"
 }
 
 cleanup_guest() {
     stop_arcad || true
-    umount /tmp/arca-devfs-test 2>/dev/null || true
-    rm -rf /tmp/arca-devfs-test "$STATE_DIR" "$SOCK_DIR" "$REG" /tmp/tpm_pcr_extend /tmp/tpm_pcr_extend.c
+    umount "$DEVFS_DIR" 2>/dev/null || true
+    rm -rf "$GUEST_TMP" "$STATE_DIR" "$STATE_DIR_P5"
 }
 trap cleanup_guest EXIT
 
 # 3. Tier N boot first (ARCA_TPM_PATH=none) -> creates machine.key and stores bond-tier-n.
-start_arcad none /tmp/arcad-tier-n.log
+start_arcad none "$LOG_DIR/arcad-tier-n.log"
 test -f "$STATE_DIR/machine.key"
 test ! -e "$STATE_DIR/machine.tpm"
 BID1="$(su -m arcabt -c "/usr/local/bin/arca-probe-test '$SOCK' store-bond bond-tier-n-01" | sed -n 's/^status=0 body=//p')"
@@ -362,9 +376,9 @@ BID1="$(su -m arcabt -c "/usr/local/bin/arca-probe-test '$SOCK' store-bond bond-
 stop_arcad
 echo "GATE_TIER_N_SEED=ok"
 
-# 4. First TPM boot using ruleset-32 /tmp/arca-devfs-test/tpm0 as _arca:
+# 4. First TPM boot using ruleset-32 tpm0 as _arca:
 # migrates machine.key -> machine.tpm + tpm.pin (0600), removes machine.key, releases BID1, stores BID2.
-start_arcad /tmp/arca-devfs-test/tpm0 /tmp/arcad-tpm-migrate.log
+start_arcad "$DEVFS_DIR/tpm0" "$LOG_DIR/arcad-tpm-migrate.log"
 test ! -e "$STATE_DIR/machine.key"
 test -f "$STATE_DIR/machine.tpm"
 test -f "$STATE_DIR/tpm.pin"
@@ -416,14 +430,14 @@ su -m _ostiarius -c "/usr/local/bin/arca-probe-test '$SOCK' lock alice" >/dev/nu
 RECOV="$(su -m _ostiarius -c "/usr/local/bin/arca-probe-test '$SOCK' recover alice '$REC_HEX' vm-passcode-rec")"
 echo "RECOV=$RECOV"
 [ "$RECOV" = "recovered" ]
-cp -p "$STATE_DIR/users/alice/header" /tmp/alice.header.snap
+cp -p "$STATE_DIR/users/alice/header" "$SNAP_DIR/alice.header.snap"
 su -m _ostiarius -c "/usr/local/bin/arca-probe-test '$SOCK' lock alice" >/dev/null
 stop_arcad
 echo "GATE_P3_REWRAP=ok"
 echo "GATE_MIGRATE=ok"
 
 # 5. Restart arcad with /dev/tpm0 (via ruleset-32 node): unseals PolicyAuthorize machine.tpm and releases BID1+BID2.
-start_arcad /tmp/arca-devfs-test/tpm0 /tmp/arcad-tpm-reopen.log
+start_arcad "$DEVFS_DIR/tpm0" "$LOG_DIR/arcad-tpm-reopen.log"
 REL1_REOPEN="$(su -m arcabt -c "/usr/local/bin/arca-probe-test '$SOCK' release '$BID1'")"
 REL2_REOPEN="$(su -m arcabt -c "/usr/local/bin/arca-probe-test '$SOCK' release '$BID2'")"
 EXP2="status=0 body=$(printf '10000000'; printf 'bond-tpm-seal-02' | od -An -tx1 | tr -d ' \n')"
@@ -501,9 +515,9 @@ stop_arcad
 echo "GATE_P4_CRYPTO_ERASE=ok"
 
 # 6. NV rollback check: restore old alice header snapshot and verify unlock is refused.
-cp -p /tmp/alice.header.snap "$STATE_DIR/users/alice/header"
+cp -p "$SNAP_DIR/alice.header.snap" "$STATE_DIR/users/alice/header"
 chown _arca:_arca "$STATE_DIR/users/alice/header"
-start_arcad /tmp/arca-devfs-test/tpm0 /tmp/arcad-tpm-rollback.log
+start_arcad "$DEVFS_DIR/tpm0" "$LOG_DIR/arcad-tpm-rollback.log"
 UNL_RB="$(su -m _ostiarius -c "/usr/local/bin/arca-probe-test '$SOCK' unlock-tpm alice vm-passcode-rec '$REC_HEX'")"
 echo "UNL_RB=$UNL_RB"
 case "$UNL_RB" in
@@ -511,67 +525,96 @@ case "$UNL_RB" in
     *) echo "unexpected rollback unlock result: $UNL_RB"; exit 1 ;;
 esac
 stop_arcad
-rm -f /tmp/alice.header.snap
+rm -f "$SNAP_DIR/alice.header.snap"
 echo "GATE_ROLLBACK=ok"
 
-# 7. Extend PCR 9 on /dev/tpm0 (while arcad is stopped so /dev/tpm0 has 1 opener).
-cat > /tmp/tpm_pcr_extend.c <<'EOF'
-#include <errno.h>
-#include <fcntl.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <string.h>
-#include <unistd.h>
+# 7. P5A: Boot manifest + root.toml "boot" role + PCR 4/9 PolicyAuthorize end-to-end.
+P5_OUT="$(/usr/local/bin/arca-probe-test - boot-p5-prepare "$P5_DIR" /dev/tpm0 16.0-CURRENT-atrium-p5 /boot/kernel/kernel)"
+echo "$P5_OUT"
+PCR9_DIGEST="$(printf '%s\n' "$P5_OUT" | sed -n 's/^PCR9_DIGEST=//p')"
+[ "${#PCR9_DIGEST}" -eq 64 ]
+chown _arca:_arca "$P5_DIR"/*
+chmod 600 "$P5_DIR"/*
+/usr/local/bin/arca-probe-test - pcr-extend /dev/tpm0 9 "$PCR9_DIGEST"
 
-int main(void) {
-    uint8_t cmd[65] = {
-        0x80, 0x02,             /* TPM_ST_SESSIONS */
-        0x00, 0x00, 0x00, 65,   /* commandSize = 65 */
-        0x00, 0x00, 0x01, 0x82, /* TPM_CC_PCR_Extend */
-        0x00, 0x00, 0x00, 0x09, /* PCR 9 */
-        0x00, 0x00, 0x00, 0x09, /* authSize = 9 */
-        0x40, 0x00, 0x00, 0x09, /* TPM_RS_PW */
-        0x00, 0x00,             /* empty nonce */
-        0x01,                   /* continueSession */
-        0x00, 0x00,             /* empty hmac */
-        0x00, 0x00, 0x00, 0x01, /* count = 1 */
-        0x00, 0x0b,             /* TPM_ALG_SHA256 */
-    };
-    memset(cmd + 33, 0xAB, 32);
-    uint8_t rsp[256];
-    int fd = open("/dev/tpm0", O_RDWR);
-    if (fd < 0) {
-        fprintf(stderr, "open(/dev/tpm0): %s\n", strerror(errno));
-        return 1;
-    }
-    if (write(fd, cmd, sizeof(cmd)) != (ssize_t)sizeof(cmd)) {
-        fprintf(stderr, "write(/dev/tpm0): %s\n", strerror(errno));
-        close(fd);
-        return 1;
-    }
-    ssize_t n = read(fd, rsp, sizeof(rsp));
-    close(fd);
-    if (n < 10) {
-        fprintf(stderr, "short read: %zd\n", n);
-        return 1;
-    }
-    uint32_t rc = ((uint32_t)rsp[6] << 24) | ((uint32_t)rsp[7] << 16) |
-                  ((uint32_t)rsp[8] << 8) | (uint32_t)rsp[9];
-    printf("pcr_extend rc=0x%08x\n", rc);
-    return rc == 0 ? 0 : 2;
-}
-EOF
-cc -O2 -Wall -Wextra -Werror -o /tmp/tpm_pcr_extend /tmp/tpm_pcr_extend.c
-/tmp/tpm_pcr_extend
+P5_ENV="ARCA_ROOT_TOML='$P5_DIR/root.toml' ARCA_BOOT_MANIFEST='$P5_DIR/boot.manifest' ARCA_BOOT_MANIFEST_SIG='$P5_DIR/boot.manifest.sig' ARCA_BOOT_POLICY='$P5_DIR/boot.policy'"
+start_arcad "$DEVFS_DIR/tpm0" "$LOG_DIR/arcad-p5-seal.log" "$STATE_DIR_P5" "$P5_ENV"
+test -f "$STATE_DIR_P5/machine.tpm"
+BID_P5="$(su -m arcabt -c "/usr/local/bin/arca-probe-test '$SOCK' store-bond bond-p5-boot-01" | sed -n 's/^status=0 body=//p')"
+[ "${#BID_P5}" -eq 32 ]
+stop_arcad
+echo "GATE_P5_BOOT_SEAL=ok"
+
+start_arcad "$DEVFS_DIR/tpm0" "$LOG_DIR/arcad-p5-reopen.log" "$STATE_DIR_P5" "$P5_ENV"
+REL_P5="$(su -m arcabt -c "/usr/local/bin/arca-probe-test '$SOCK' release '$BID_P5'")"
+echo "REL_P5=$REL_P5"
+EXP_P5="status=0 body=$(printf '0f000000'; printf 'bond-p5-boot-01' | od -An -tx1 | tr -d ' \n')"
+[ "$REL_P5" = "$EXP_P5" ]
+stop_arcad
+echo "GATE_P5_BOOT_REOPEN=ok"
+
+# P5A negative: boot manifest signed by platform key (wrong role) fails closed.
+P5_BAD_ROLE="ARCA_ROOT_TOML='$P5_DIR/root.toml' ARCA_BOOT_MANIFEST='$P5_DIR/boot.manifest' ARCA_BOOT_MANIFEST_SIG='$P5_DIR/boot.manifest.bad_role.sig' ARCA_BOOT_POLICY='$P5_DIR/boot.policy'"
+start_arcad "$DEVFS_DIR/tpm0" "$LOG_DIR/arcad-p5-bad-role.log" "$STATE_DIR_P5" "$P5_BAD_ROLE"
+REL_BAD_ROLE="$(su -m arcabt -c "/usr/local/bin/arca-probe-test '$SOCK' release '$BID_P5'")"
+echo "REL_BAD_ROLE=$REL_BAD_ROLE"
+[ "$REL_BAD_ROLE" = "status=2 body=" ]
+stop_arcad
+cat "$LOG_DIR/arcad-p5-bad-role.log"
+grep -q "not signed by a trusted boot key" "$LOG_DIR/arcad-p5-bad-role.log"
+echo "GATE_P5_BAD_ROLE_REFUSED=ok"
+
+# P5A negative: boot manifest carrying forbidden tunable (boot_single) fails closed.
+P5_BAD_TUN="ARCA_ROOT_TOML='$P5_DIR/root.toml' ARCA_BOOT_MANIFEST='$P5_DIR/boot.manifest.bad_tunable' ARCA_BOOT_MANIFEST_SIG='$P5_DIR/boot.manifest.bad_tunable.sig' ARCA_BOOT_POLICY='$P5_DIR/boot.policy'"
+start_arcad "$DEVFS_DIR/tpm0" "$LOG_DIR/arcad-p5-bad-tunable.log" "$STATE_DIR_P5" "$P5_BAD_TUN"
+REL_BAD_TUN="$(su -m arcabt -c "/usr/local/bin/arca-probe-test '$SOCK' release '$BID_P5'")"
+echo "REL_BAD_TUN=$REL_BAD_TUN"
+[ "$REL_BAD_TUN" = "status=2 body=" ]
+stop_arcad
+cat "$LOG_DIR/arcad-p5-bad-tunable.log"
+grep -q "invalid or forbidden tunable" "$LOG_DIR/arcad-p5-bad-tunable.log"
+echo "GATE_P5_BAD_TUNABLE_REFUSED=ok"
+
+# P5A negative: boot policy signed by platform key (wrong role) fails closed.
+P5_BAD_POL="ARCA_ROOT_TOML='$P5_DIR/root.toml' ARCA_BOOT_MANIFEST='$P5_DIR/boot.manifest' ARCA_BOOT_MANIFEST_SIG='$P5_DIR/boot.manifest.sig' ARCA_BOOT_POLICY='$P5_DIR/boot.policy.bad_role'"
+start_arcad "$DEVFS_DIR/tpm0" "$LOG_DIR/arcad-p5-bad-policy.log" "$STATE_DIR_P5" "$P5_BAD_POL"
+REL_BAD_POL="$(su -m arcabt -c "/usr/local/bin/arca-probe-test '$SOCK' release '$BID_P5'")"
+echo "REL_BAD_POL=$REL_BAD_POL"
+[ "$REL_BAD_POL" = "status=2 body=" ]
+stop_arcad
+cat "$LOG_DIR/arcad-p5-bad-policy.log"
+grep -q "boot policy key is not an authorized boot key" "$LOG_DIR/arcad-p5-bad-policy.log"
+echo "GATE_P5_BAD_POLICY_REFUSED=ok"
+
+# 8. Extend PCR 9 on /dev/tpm0 (simulating an altered kernel/manifest).
+/usr/local/bin/arca-probe-test - pcr-extend /dev/tpm0 9 abababababababababababababababababababababababababababababababab
 echo "GATE_PCR_EXTEND=ok"
 
-# 8. Restart arcad after PCR 9 change: machine store MUST fail closed (LOCKED).
-start_arcad /tmp/arca-devfs-test/tpm0 /tmp/arcad-tpm-pcr-fail.log
+# 9. Restart arcad after PCR 9 change: both P2 and P5 machine stores MUST fail closed (LOCKED),
+# including P5 without ARCA_BOOT_MANIFEST to prove the TPM-sealed blob's PolicyPCR rejects directly.
+start_arcad "$DEVFS_DIR/tpm0" "$LOG_DIR/arcad-tpm-pcr-fail.log"
 REL_FAIL="$(su -m arcabt -c "/usr/local/bin/arca-probe-test '$SOCK' release '$BID1'")"
 echo "REL_FAIL=$REL_FAIL"
 [ "$REL_FAIL" = "status=2 body=" ]
 test -f "$STATE_DIR/machine.tpm"
-cat /tmp/arcad-tpm-pcr-fail.log
+cat "$LOG_DIR/arcad-tpm-pcr-fail.log"
+grep -q "TPM command refused: TPM_RC(0x000001c4" "$LOG_DIR/arcad-tpm-pcr-fail.log"
+stop_arcad
+
+start_arcad "$DEVFS_DIR/tpm0" "$LOG_DIR/arcad-p5-pcr-fail.log" "$STATE_DIR_P5" "$P5_ENV"
+REL_P5_FAIL="$(su -m arcabt -c "/usr/local/bin/arca-probe-test '$SOCK' release '$BID_P5'")"
+echo "REL_P5_FAIL=$REL_P5_FAIL"
+[ "$REL_P5_FAIL" = "status=2 body=" ]
+cat "$LOG_DIR/arcad-p5-pcr-fail.log"
+grep -q "live PCR 9 does not match signed Atrium boot manifest" "$LOG_DIR/arcad-p5-pcr-fail.log"
+stop_arcad
+
+start_arcad "$DEVFS_DIR/tpm0" "$LOG_DIR/arcad-p5-tpm-pcr-fail.log" "$STATE_DIR_P5"
+REL_P5_TPM_FAIL="$(su -m arcabt -c "/usr/local/bin/arca-probe-test '$SOCK' release '$BID_P5'")"
+echo "REL_P5_TPM_FAIL=$REL_P5_TPM_FAIL"
+[ "$REL_P5_TPM_FAIL" = "status=2 body=" ]
+cat "$LOG_DIR/arcad-p5-tpm-pcr-fail.log"
+grep -q "TPM command refused: TPM_RC(0x000001c4" "$LOG_DIR/arcad-p5-tpm-pcr-fail.log"
 echo "GATE_PCR_FAIL_CLOSED=ok"
 GUEST_SCRIPT
 then
@@ -587,6 +630,11 @@ then
         "GATE_P4_PASSKEY=ok" \
         "GATE_P4_CRYPTO_ERASE=ok" \
         "GATE_ROLLBACK=ok" \
+        "GATE_P5_BOOT_SEAL=ok" \
+        "GATE_P5_BOOT_REOPEN=ok" \
+        "GATE_P5_BAD_ROLE_REFUSED=ok" \
+        "GATE_P5_BAD_TUNABLE_REFUSED=ok" \
+        "GATE_P5_BAD_POLICY_REFUSED=ok" \
         "GATE_PCR_EXTEND=ok" \
         "GATE_PCR_FAIL_CLOSED=ok"
     do

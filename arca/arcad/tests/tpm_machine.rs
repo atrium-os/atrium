@@ -473,3 +473,186 @@ fn nv_rollback_counter_increments_and_rejects_rolled_back_stores() {
     }
     std::fs::write(&machine_hdr_path, &machine_hdr_c3).unwrap();
 }
+
+#[test]
+fn p5_boot_manifest_policy_authorize_and_refusals() {
+    use arcad::tpm::BootTrustConfig;
+    use atrium_tpm::boot::{
+        pcr_selection, verifying_key_to_pem, BootFile, BootManifest, BootPolicy,
+        DEFAULT_BOOT_POLICY_REF,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let tpm = SwtpmInstance::start();
+
+    let sk_root = SigningKey::from_slice(&[0x11u8; 32]).unwrap();
+    let sk_cat = SigningKey::from_slice(&[0x22u8; 32]).unwrap();
+    let sk_plat = SigningKey::from_slice(&[0x33u8; 32]).unwrap();
+    let sk_boot = SigningKey::from_slice(&[0x44u8; 32]).unwrap();
+
+    let pem_root = verifying_key_to_pem(sk_root.verifying_key()).unwrap();
+    let pem_cat = verifying_key_to_pem(sk_cat.verifying_key()).unwrap();
+    let pem_plat = verifying_key_to_pem(sk_plat.verifying_key()).unwrap();
+    let pem_boot = verifying_key_to_pem(sk_boot.verifying_key()).unwrap();
+
+    let root_toml = format!(
+        "schema = \"atrium-catalog-root/1\"\nname = \"Atrium\"\nversion = 1\nexpires = 2000000000\nthreshold = 1\n\
+         \n[[key]]\npem = \"\"\"\n{pem_root}\"\"\"\nroles = [\"root\"]\n\
+         \n[[key]]\npem = \"\"\"\n{pem_cat}\"\"\"\nroles = [\"catalog\"]\n\
+         \n[[key]]\npem = \"\"\"\n{pem_plat}\"\"\"\nroles = [\"platform\"]\nprefixes = [\"org.atrium.\"]\nkinds = [\"app\"]\n\
+         \n[[key]]\npem = \"\"\"\n{pem_boot}\"\"\"\nroles = [\"boot\"]\n"
+    );
+
+    let manifest = BootManifest::new(
+        "16.0-CURRENT-atrium-p5",
+        vec![
+            BootFile { path: "/boot/kernel/kernel".into(), sha256: [0x12u8; 32] },
+            BootFile { path: "/boot/kernel/tessera_fs.ko".into(), sha256: [0x34u8; 32] },
+        ],
+        vec!["autoboot_delay".into(), "console".into()],
+    )
+    .unwrap();
+    let signed_manifest = manifest.sign(&sk_boot).unwrap();
+
+    // Simulate loader measuring PCR 4 (loader.efi), PCR 7 (SB state), and PCR 9 (manifest).
+    tpm.extend_pcr(4, &[0xA4u8; 32]);
+    tpm.extend_pcr(7, &[0xA7u8; 32]);
+    tpm.extend_pcr(9, &manifest.pcr9_digest());
+
+    let (pcr4, pcr7) = {
+        let transport = SwtpmTransport::connect_unix(&tpm.sock_path).unwrap();
+        let mut client = TpmClient::new(transport);
+        let res = client.pcr_read(&pcr_selection(true).unwrap()).unwrap();
+        let p4: [u8; 32] = res.digests[0].as_slice().try_into().unwrap();
+        let p7: [u8; 32] = res.digests[1].as_slice().try_into().unwrap();
+        (p4, p7)
+    };
+
+    let policy = BootPolicy::sign_for_manifest(
+        &sk_boot,
+        &manifest,
+        &pcr4,
+        Some(&pcr7),
+        DEFAULT_BOOT_POLICY_REF,
+    )
+    .unwrap();
+    let trust = BootTrustConfig {
+        root_toml: root_toml.clone(),
+        manifest_text: signed_manifest.raw.clone(),
+        manifest_sig: signed_manifest.sig_line(),
+    };
+
+    // 1. First boot seals machine.tpm under boot-role PolicyAuthorize and stores a bond.
+    let id1 = {
+        let mut s = new_state(dir.path(), TpmConfig::Swtpm(tpm.spec()));
+        s.set_boot_trust(trust.clone());
+        s.set_boot_policy_v2(policy.clone());
+        s.open_machine().unwrap();
+        let (st, id) = store_bond(&mut s, "bt-p5", b"p5-boot-secret");
+        assert_eq!(st, status::OK);
+        id
+    };
+
+    // 2. Subsequent boot with verified boot manifest + policy reopens cleanly.
+    {
+        let mut s = new_state(dir.path(), TpmConfig::Swtpm(tpm.spec()));
+        s.set_boot_trust(trust.clone());
+        s.set_boot_policy_v2(policy.clone());
+        s.open_machine().unwrap();
+        assert_eq!(
+            release_bond(&mut s, &id1),
+            (status::OK, [&14u32.to_le_bytes()[..], b"p5-boot-secret"].concat())
+        );
+    }
+
+    // 3. BootTrustConfig without BootPolicy must fail closed.
+    {
+        let mut s = new_state(dir.path(), TpmConfig::Swtpm(tpm.spec()));
+        s.set_boot_trust(trust.clone());
+        assert!(s.open_machine().is_err());
+        assert_eq!(release_bond(&mut s, &id1).0, status::LOCKED);
+    }
+
+    // 4. Boot manifest signed by a platform key (wrong role!) must fail closed.
+    {
+        let bad_manifest = manifest.sign(&sk_plat).unwrap();
+        let mut s = new_state(dir.path(), TpmConfig::Swtpm(tpm.spec()));
+        let bad_sig = bad_manifest.sig_line();
+        s.set_boot_trust(BootTrustConfig {
+            root_toml: root_toml.clone(),
+            manifest_text: bad_manifest.raw,
+            manifest_sig: bad_sig,
+        });
+        s.set_boot_policy_v2(policy.clone());
+        assert!(s.open_machine().is_err());
+        assert_eq!(release_bond(&mut s, &id1).0, status::LOCKED);
+    }
+
+    // 5. Boot policy signed by a platform key (wrong role!) must fail closed.
+    {
+        let bad_policy = BootPolicy::sign_for_manifest(
+            &sk_plat,
+            &manifest,
+            &pcr4,
+            Some(&pcr7),
+            DEFAULT_BOOT_POLICY_REF,
+        )
+        .unwrap();
+        let mut s = new_state(dir.path(), TpmConfig::Swtpm(tpm.spec()));
+        s.set_boot_trust(trust.clone());
+        s.set_boot_policy_v2(bad_policy);
+        assert!(s.open_machine().is_err());
+        assert_eq!(release_bond(&mut s, &id1).0, status::LOCKED);
+    }
+
+    // 6. Boot config load failure latch must fail closed.
+    {
+        let mut s = new_state(dir.path(), TpmConfig::Swtpm(tpm.spec()));
+        s.fail_boot_config();
+        assert!(s.open_machine().is_err());
+        assert_eq!(release_bond(&mut s, &id1).0, status::LOCKED);
+    }
+
+    // 7. Altered kernel / PCR 9 extension causes software pre-check AND TPM PolicyPCR to fail closed.
+    tpm.extend_pcr(9, &[0xDEu8; 32]);
+    {
+        let mut s = new_state(dir.path(), TpmConfig::Swtpm(tpm.spec()));
+        s.set_boot_trust(trust);
+        s.set_boot_policy_v2(policy.clone());
+        assert!(s.open_machine().is_err());
+        assert_eq!(release_bond(&mut s, &id1).0, status::LOCKED);
+    }
+    // 8. Without BootTrustConfig (exercising the TPM-sealed machine.tpm PolicyPCR directly),
+    // the TPM hardware/swtpm itself refuses unseal (`TPM_RC_VALUE` / `Error::Unsealed`).
+    {
+        let mut s = new_state(dir.path(), TpmConfig::Swtpm(tpm.spec()));
+        s.set_boot_policy_v2(policy);
+        let err = s.open_machine().unwrap_err();
+        assert!(matches!(err, arca_store::Error::Unsealed), "expected TPM PolicyPCR Unsealed, got {err:?}");
+        assert_eq!(release_bond(&mut s, &id1).0, status::LOCKED);
+    }
+    // Also verify forbidden tunables and relative paths are refused at BootManifest::new.
+    for bad_t in [
+        "boot_single",
+        "kern.securelevel",
+        "loader_conf_files",
+        "loader_conf_dirs",
+        "local_loader_conf_files",
+        "nextboot_enable",
+        "nextboot_conf",
+        "module_blacklist",
+    ] {
+        assert!(BootManifest::new(
+            "16.0-CURRENT-atrium-p5",
+            vec![BootFile { path: "/boot/kernel/kernel".into(), sha256: [0x12u8; 32] }],
+            vec![bad_t.into()],
+        )
+        .is_err());
+    }
+    assert!(BootManifest::new(
+        "16.0-CURRENT-atrium-p5",
+        vec![BootFile { path: "kernel".into(), sha256: [0x12u8; 32] }],
+        vec![],
+    )
+    .is_err());
+}

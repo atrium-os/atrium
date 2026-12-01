@@ -361,3 +361,214 @@ fn retired_platform_key() {
     let bad = text.replacen("roles = [\"catalog\"]\n", "roles = [\"catalog\"]\nuntil = 1\n", 1);
     assert!(Root::parse(&bad).unwrap_err().contains("only a platform key"));
 }
+
+#[test]
+fn boot_role_is_strictly_scoped_and_unknown_roles_fail_closed() {
+    let w = world("bootrole");
+    let boot = key(40);
+    let base = root_text(&[&w.roots[0], &w.roots[1], &w.roots[2]], &w.cat, &w.plat, 1);
+
+    // Valid boot key parses and appears only via boot_keys / with_role("boot").
+    let valid = format!("{base}\n[[key]]\npem = \"\"\"{}\"\"\"\nroles = [\"boot\"]\n", boot.pk);
+    let root = Root::parse(&valid).unwrap();
+    assert_eq!(root.boot_keys().count(), 1);
+    assert_eq!(root.with_role("platform").count(), 1);
+    assert_eq!(root.with_role("catalog").count(), 1);
+    assert_eq!(root.with_role("root").count(), 3);
+
+    // Unknown roles, empty roles, mixed boot roles, and package scopes on boot keys fail closed.
+    let unknown = format!("{base}\n[[key]]\npem = \"\"\"{}\"\"\"\nroles = [\"debugger\"]\n", boot.pk);
+    assert!(Root::parse(&unknown).unwrap_err().contains("unknown role"));
+    let empty_roles = format!("{base}\n[[key]]\npem = \"\"\"{}\"\"\"\nroles = []\n", boot.pk);
+    assert!(Root::parse(&empty_roles).unwrap_err().contains("at least one role"));
+    let mixed = format!("{base}\n[[key]]\npem = \"\"\"{}\"\"\"\nroles = [\"boot\", \"platform\"]\n", boot.pk);
+    assert!(Root::parse(&mixed).unwrap_err().contains("no other role"));
+    let scoped = format!("{base}\n[[key]]\npem = \"\"\"{}\"\"\"\nroles = [\"boot\"]\nprefixes = [\"org.atrium.\"]\n", boot.pk);
+    assert!(Root::parse(&scoped).unwrap_err().contains("package publishing scopes"));
+    let retired = format!("{base}\n[[key]]\npem = \"\"\"{}\"\"\"\nroles = [\"boot\"]\nuntil = 1\n", boot.pk);
+    assert!(Root::parse(&retired).unwrap_err().contains("only a platform key"));
+
+    // A boot key NEVER authorizes app bundles, catalog heads, root rotations, or yanks.
+    fs::write(w.dir.join("cat").join(ROOT), &valid).unwrap();
+    let log = Log::open(&w.dir.join("cat"));
+    assert!(log.append(&[release(&w, "org.atrium.a", "1", &boot)]).unwrap_err().contains("not a publishing key"));
+    assert!(log.sign_head(&boot.sk, NOW, 14).unwrap_err().contains("catalog key"));
+    assert_eq!(root.count_signers(&valid, &sign_root(&valid, &boot.sk, &boot.pk).unwrap()), 0);
+    // Even if a boot key signs a yank for a release, it is rejected.
+    log.append(&[release(&w, "org.atrium.a", "1", &w.plat)]).unwrap();
+    let y = yank_entry("org.atrium.a", "1", "bad", &boot.sk, &boot.pk, NOW).unwrap();
+    assert!(log.append(&[y]).unwrap_err().contains("not signed by a publishing key"));
+}
+
+#[test]
+fn boot_manifest_canonical_digest_verification_and_refusals() {
+    use boot::{BootFile, BootManifest, SignedBootManifest};
+
+    let w = world("bootmanifest");
+    let boot_k = key(41);
+    let base = root_text(&[&w.roots[0], &w.roots[1], &w.roots[2]], &w.cat, &w.plat, 1);
+    let root_with_boot = format!("{base}\n[[key]]\npem = \"\"\"{}\"\"\"\nroles = [\"boot\"]\n", boot_k.pk);
+    let root = Root::parse(&root_with_boot).unwrap();
+
+    let kern_hash: Hash = [0x11u8; 32];
+    let tess_hash: Hash = [0x22u8; 32];
+    let manifest = BootManifest::new(
+        "16.0-CURRENT-atrium-r1",
+        vec![
+            BootFile { path: "/boot/kernel/tessera_fs.ko".into(), sha256: tess_hash },
+            BootFile { path: "/boot/kernel/kernel".into(), sha256: kern_hash },
+        ],
+        vec!["console".into(), "autoboot_delay".into()],
+    )
+    .unwrap();
+
+    // Canonical text is sorted and round-trips strictly.
+    let raw = manifest.canonical_text();
+    assert_eq!(BootManifest::parse(&raw).unwrap(), manifest);
+    assert!(raw.find("/boot/kernel/kernel").unwrap() < raw.find("/boot/kernel/tessera_fs.ko").unwrap());
+    assert!(raw.find("allow-tunable autoboot_delay").unwrap() < raw.find("allow-tunable console").unwrap());
+
+    // Expected PCR 9 matches SHA256(0^32 || SHA256(raw)).
+    let d: [u8; 32] = Sha256::digest(raw.as_bytes()).into();
+    assert_eq!(manifest.pcr9_digest(), d);
+    let mut h = Sha256::new();
+    h.update([0u8; 32]);
+    h.update(d);
+    let expected: [u8; 32] = h.finalize().into();
+    assert_eq!(manifest.expected_pcr9(), expected);
+
+    // Sign with boot key -> verifies; non-boot keys (platform, catalog, root) & missing sig fail closed.
+    let signed = manifest.sign(&boot_k.sk, &boot_k.pk).unwrap();
+    assert_eq!(
+        SignedBootManifest::parse_and_verify(&signed.raw, &signed.sig_line(), &root).unwrap().manifest,
+        manifest
+    );
+    assert!(SignedBootManifest::parse_and_verify(&signed.raw, "", &root).is_err());
+
+    for non_boot in [&w.plat, &w.cat, &w.roots[0]] {
+        let bad = manifest.sign(&non_boot.sk, &non_boot.pk).unwrap();
+        assert!(SignedBootManifest::parse_and_verify(&bad.raw, &bad.sig_line(), &root)
+            .unwrap_err()
+            .contains("boot role"));
+    }
+
+    // Tampered manifest bytes fail closed.
+    let tampered = signed.raw.replace("r1", "r2");
+    assert!(SignedBootManifest::parse_and_verify(&tampered, &signed.sig_line(), &root).is_err());
+
+    // File checks refuse unlisted modules and altered digests.
+    assert!(manifest.check_file("/boot/kernel/kernel", &kern_hash).is_ok());
+    assert!(manifest.check_file("/boot/kernel/kernel", &[0x99u8; 32]).is_err());
+    assert!(manifest.check_file("/boot/kernel/evil.ko", &tess_hash).is_err());
+
+    // Tunable allowlist allows listed safe tunables and refuses boot_single, kern.securelevel, and unlisted tunables.
+    assert!(manifest.check_tunable("console", "efi").is_ok());
+    assert!(manifest.check_tunable("boot_single", "YES").is_err());
+    assert!(manifest.check_tunable("kern.securelevel", "-1").is_err());
+    assert!(manifest.check_tunable("unlisted.sysctl", "1").is_err());
+
+    // Manifest construction & parsing reject forbidden tunables directly.
+    for bad_tunable in [
+        "boot_single",
+        "kern.securelevel",
+        "evil_load",
+        "init_path",
+        "module_path",
+        "loader_conf_files",
+        "loader_conf_dirs",
+        "local_loader_conf_files",
+        "nextboot_enable",
+        "nextboot_conf",
+        "module_blacklist",
+    ] {
+        assert!(BootManifest::new(
+            "16.0-CURRENT-atrium-r1",
+            vec![BootFile { path: "/boot/kernel/kernel".into(), sha256: kern_hash }],
+            vec![bad_tunable.into()],
+        )
+        .is_err());
+        let forged = format!("atrium-boot-manifest/1\nrelease r1\nfile /boot/kernel/kernel {}\nallow-tunable {bad_tunable}\n", hex(&kern_hash));
+        assert!(BootManifest::parse(&forged).is_err());
+    }
+
+    // Relative kernel/module paths are rejected (must be absolute /boot/...).
+    assert!(BootManifest::new(
+        "16.0-CURRENT-atrium-r1",
+        vec![BootFile { path: "kernel".into(), sha256: kern_hash }],
+        vec![],
+    )
+    .is_err());
+}
+
+/// Shared golden vectors cross-checked byte-for-byte with `arca/atrium-tpm/tests/unit_tests.rs`:
+/// a `root-new --boot`-shaped `root.toml` including a `toml::to_string`-encoded retired platform key,
+/// canonical manifest text, RFC 6979 signature line, `pcr9_digest`, and `expected_pcr9`.
+#[test]
+fn boot_golden_vectors_match_atrium_tpm() {
+    use boot::{BootFile, BootManifest, SignedBootManifest};
+
+    let (r1, r2, cat, plat_new, plat_old, boot_k) = (
+        key(0x11), key(0x12), key(0x21), key(0x31), key(0x32), key(0x41),
+    );
+
+    #[derive(serde::Serialize)]
+    struct RetiredKey { key: Vec<Key> }
+    let retired_toml = toml::to_string(&RetiredKey {
+        key: vec![Key {
+            pem: plat_old.pk.clone(),
+            roles: vec!["platform".into()],
+            prefixes: vec!["org.atrium.".into()],
+            kinds: vec!["app".into()],
+            devices: false,
+            until: Some(2),
+        }],
+    })
+    .unwrap();
+
+    let root_toml = format!(
+        "schema = \"{ROOT_SCHEMA}\"\nname = \"Atrium\"\nversion = 2\nexpires = 2000000000\nthreshold = 1\n\
+         \n[[key]]\npem = \"\"\"{}\"\"\"\nroles = [\"root\"]\n\
+         \n[[key]]\npem = \"\"\"{}\"\"\"\nroles = [\"root\"]\n\
+         \n[[key]]\npem = \"\"\"{}\"\"\"\nroles = [\"catalog\"]\n\
+         \n[[key]]\npem = \"\"\"{}\"\"\"\nroles = [\"platform\"]\nprefixes = [\"org.atrium.\"]\nkinds = [\"app\", \"layer\"]\ndevices = true\n\
+         \n[[key]]\npem = \"\"\"{}\"\"\"\nroles = [\"boot\"]\n\
+         \n{retired_toml}",
+        r1.pk, r2.pk, cat.pk, plat_new.pk, boot_k.pk
+    );
+    let root = Root::parse(&root_toml).unwrap();
+    assert_eq!(root.boot_keys().count(), 1);
+    assert_eq!(key_id(&boot_k.pk).unwrap(), "1153e76a39728a27817efaaa441342d55ccc86296fe1a437b6437c1f0d1a4bdb");
+
+    let m = BootManifest::new(
+        "16.0-CURRENT-atrium-golden",
+        vec![
+            BootFile { path: "/boot/kernel/kernel".into(), sha256: [0xA1u8; 32] },
+            BootFile { path: "/boot/kernel/tessera_fs.ko".into(), sha256: [0xB2u8; 32] },
+        ],
+        vec!["autoboot_delay".into(), "console".into()],
+    )
+    .unwrap();
+    assert_eq!(
+        m.canonical_text(),
+        "atrium-boot-manifest/1\n\
+         release 16.0-CURRENT-atrium-golden\n\
+         file /boot/kernel/kernel a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\n\
+         file /boot/kernel/tessera_fs.ko b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2\n\
+         allow-tunable autoboot_delay\n\
+         allow-tunable console\n"
+    );
+    assert_eq!(
+        hex(&m.pcr9_digest()),
+        "6e5acc704ca95a0532aa7ad17cf4213ed7799729c0352f47c12d9ba1d101c2ce"
+    );
+    assert_eq!(
+        hex(&m.expected_pcr9()),
+        "107895f992cd9fc757f6c729f3da7ea8f2cbe99593060f4dfd9388d1ee1ccb6e"
+    );
+    let signed = m.sign(&boot_k.sk, &boot_k.pk).unwrap();
+    assert_eq!(
+        signed.sig_line(),
+        "1153e76a39728a27817efaaa441342d55ccc86296fe1a437b6437c1f0d1a4bdb MEQCIANcsK9mLSPMV0yOpm9SqLOOqYE9PMbLNwXQ9QqkUzdkAiBj71FLpjS5QIQKkOlhgwwCzgFX66txBEPxWRnnU1Au+g==\n"
+    );
+    SignedBootManifest::parse_and_verify(&signed.raw, &signed.sig_line(), &root).unwrap();
+}

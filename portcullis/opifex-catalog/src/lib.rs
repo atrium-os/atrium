@@ -25,6 +25,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub mod boot;
 pub mod driver;
 pub mod font;
 pub mod runtime;
@@ -108,7 +109,7 @@ pub fn tree_hash(leaves: &[Hash]) -> Hash {
 #[serde(deny_unknown_fields)]
 pub struct Key {
     pub pem: String,
-    /// `root`, `catalog`, `platform`.
+    /// `root`, `catalog`, `platform`, `boot`.
     pub roles: Vec<String>,
     /// App id prefixes this key may publish (`org.atrium.`).
     #[serde(default)]
@@ -168,13 +169,28 @@ impl Root {
             if !ids.insert(key_id(&k.pem)?) {
                 return Err(format!("{ROOT}: a key listed twice"));
             }
+            if k.roles.is_empty() {
+                return Err(format!("{ROOT}: a key must have at least one role"));
+            }
+            let mut role_set = HashSet::new();
             for role in &k.roles {
-                if !["root", "catalog", "platform"].contains(&role.as_str()) {
+                if !["root", "catalog", "platform", "boot"].contains(&role.as_str()) {
                     return Err(format!("{ROOT}: unknown role {role:?}"));
+                }
+                if !role_set.insert(role.as_str()) {
+                    return Err(format!("{ROOT}: duplicate role {role:?}"));
                 }
             }
             if k.roles.iter().any(|x| x == "root") && k.roles.len() > 1 {
                 return Err(format!("{ROOT}: a root key has no other role (it stays offline)"));
+            }
+            if k.roles.iter().any(|x| x == "boot") && k.roles.len() > 1 {
+                return Err(format!("{ROOT}: a boot key has no other role (it is strictly scoped to boot manifests and policies)"));
+            }
+            if k.roles.iter().any(|x| x == "boot")
+                && (!k.prefixes.is_empty() || !k.kinds.is_empty() || k.devices)
+            {
+                return Err(format!("{ROOT}: a boot key cannot carry package publishing scopes (prefixes, kinds, or devices)"));
             }
             for kind in &k.kinds {
                 if !KINDS.contains(&kind.as_str()) {
@@ -193,6 +209,10 @@ impl Root {
 
     pub fn with_role<'a>(&'a self, role: &'a str) -> impl Iterator<Item = &'a Key> + 'a {
         self.keys.iter().filter(move |k| k.roles.iter().any(|r| r == role))
+    }
+
+    pub fn boot_keys(&self) -> impl Iterator<Item = &Key> {
+        self.with_role("boot")
     }
 
     pub fn key(&self, id: &str) -> Option<&Key> {

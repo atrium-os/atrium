@@ -659,3 +659,120 @@ fn swtpm_p256_sign_context_save_load_and_get_random() {
     client.flush_context(reloaded).unwrap();
     client.flush_context(srk.handle).unwrap();
 }
+
+#[test]
+fn swtpm_boot_manifest_offline_pcr_policy_authorize_matches_tpm() {
+    use atrium_tpm::boot::{
+        compute_offline_policy_pcr_digest, compute_pcr_composite_digest, pcr_selection, BootFile,
+        BootManifest, BootPolicy, DEFAULT_BOOT_POLICY_REF,
+    };
+    use atrium_tpm::crypto::policy_authorize_ahash;
+    use atrium_tpm::wire::{build_command, parse_response, AuthCmd, Writer as WireWriter};
+    use atrium_tpm::TpmTransport;
+
+    let tpm = SwtpmInstance::start();
+    let mut client = tpm.client();
+
+    let sk_boot = SigningKey::from_slice(&[0x61u8; 32]).unwrap();
+    let manifest = BootManifest::new(
+        "16.0-CURRENT-atrium-p5",
+        vec![
+            BootFile { path: "/boot/kernel/kernel".into(), sha256: [0x12u8; 32] },
+            BootFile { path: "/boot/kernel/tessera_fs.ko".into(), sha256: [0x34u8; 32] },
+        ],
+        vec!["console".into()],
+    )
+    .unwrap();
+
+    // Extend PCR 4 (loader) and PCR 7 (secure boot) on swtpm, then PCR 9 with manifest.pcr9_digest().
+    let extend = |c: &mut TpmClient<SwtpmTransport>, pcr: u32, d: &[u8; 32]| {
+        let mut w = WireWriter::new();
+        w.u32(1).unwrap();
+        w.u16(TPM_ALG_SHA256).unwrap();
+        w.raw(d).unwrap();
+        let cmd = build_command(0x0000_0182, &[pcr], &[AuthCmd::password(&[])], w.as_slice()).unwrap();
+        let raw = c.transport_mut().transmit(&cmd).unwrap();
+        parse_response(&raw, 0).unwrap();
+    };
+    extend(&mut client, 4, &[0xA4u8; 32]);
+    extend(&mut client, 7, &[0xA7u8; 32]);
+    extend(&mut client, 9, &manifest.pcr9_digest());
+
+    let pcr_read = client.pcr_read(&pcr_selection(true).unwrap()).unwrap();
+    assert_eq!(pcr_read.digests.len(), 3);
+    let pcr4: [u8; 32] = pcr_read.digests[0].as_slice().try_into().unwrap();
+    let pcr7: [u8; 32] = pcr_read.digests[1].as_slice().try_into().unwrap();
+    let pcr9: [u8; 32] = pcr_read.digests[2].as_slice().try_into().unwrap();
+    assert_eq!(pcr9, manifest.expected_pcr9());
+
+    // Offline PolicyPCR digest MUST match TPM2_StartAuthSession(TRIAL)+PolicyPCR+PolicyGetDigest byte-for-byte!
+    for include_pcr7 in [false, true] {
+        let pcrs = pcr_selection(include_pcr7).unwrap();
+        let tpm_digest = client.compute_policy_pcr_digest(&[], &pcrs).unwrap();
+        let composite = compute_pcr_composite_digest(&pcr4, include_pcr7.then_some(&pcr7), &pcr9);
+        let offline = compute_offline_policy_pcr_digest(&pcrs, &composite).unwrap();
+        assert_eq!(tpm_digest.as_slice(), &offline[..], "offline PolicyPCR mismatch (pcr7={include_pcr7})");
+    }
+
+    // Seal a secret to BootPolicy(PCR 4,7,9) and verify PolicyAuthorize unseal succeeds.
+    let policy = BootPolicy::sign_for_manifest(
+        &sk_boot,
+        &manifest,
+        &pcr4,
+        Some(&pcr7),
+        DEFAULT_BOOT_POLICY_REF,
+    )
+    .unwrap();
+    let ext_pub = TpmtPublic::external_p256_verify(policy.boot_pubkey.clone());
+    let auth_policy = client
+        .compute_policy_authorize_digest(&ext_pub, &policy.policy_ref)
+        .unwrap();
+
+    let srk = client
+        .create_primary(TPM_RH_OWNER, &[], &TpmtPublic::srk_p256(), Auth::empty_password())
+        .unwrap();
+    let secret = b"machine-key-bound-to-boot-manifest";
+    let created = client
+        .create(
+            srk.handle,
+            &srk.name,
+            &[],
+            secret,
+            &TpmtPublic::sealed_data(auth_policy, false, true, true),
+            Auth::empty_password(),
+        )
+        .unwrap();
+    let (item_handle, item_name) = client
+        .load(srk.handle, &srk.name, &created.out_private, &created.out_public, Auth::empty_password())
+        .unwrap();
+    let (ext_handle, ext_name) = client.load_external_public(&ext_pub, TPM_RH_OWNER).unwrap();
+
+    let a_hash = policy_authorize_ahash(&policy.approved_policy, &policy.policy_ref);
+    let ticket = client.verify_signature(ext_handle, &a_hash, &policy.signature).unwrap();
+
+    let mut sess = client
+        .start_auth_session(Some((srk.handle, &srk.out_public)), None, TPM_SE_POLICY, true)
+        .unwrap();
+    client.policy_pcr(sess.handle(), &[], &policy.pcrs).unwrap();
+    client
+        .policy_authorize(sess.handle(), &policy.approved_policy, &policy.policy_ref, &ext_name, &ticket)
+        .unwrap();
+    let out = client
+        .unseal(
+            item_handle,
+            &item_name,
+            Auth::Session {
+                session: &mut sess,
+                auth_value: &[],
+                decrypt_cmd: false,
+                encrypt_resp: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(out.as_slice(), secret);
+
+    client.flush_context(sess.handle()).unwrap();
+    client.flush_context(ext_handle).unwrap();
+    client.flush_context(item_handle).unwrap();
+    client.flush_context(srk.handle).unwrap();
+}

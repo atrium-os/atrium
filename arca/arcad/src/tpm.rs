@@ -12,9 +12,14 @@ use arca_store::codec::{Reader as StoreReader, Writer as StoreWriter};
 use arca_store::model::{caps, valid_persona};
 use arca_store::secret::LockedBuf;
 use arca_store::{Error, RootKey};
+use atrium_tpm::boot::{
+    compute_offline_policy_pcr_digest, compute_pcr_composite_digest, parse_root_toml_boot_keys,
+    validate_boot_pcr_selection, BootManifest, BootPolicy, SignedBootManifest,
+    MAX_BOOT_MANIFEST_BYTES, MAX_BOOT_POLICY_BYTES, MAX_ROOT_TOML_BYTES, MAX_SIG_LINE_BYTES,
+};
 use atrium_tpm::crypto::{
-    nv_public_name, pad_p256_coord, policy_authorize_ahash, sign_prehash_p256,
-    verifying_key_to_point,
+    ct_eq, nv_public_name, pad_p256_coord, policy_authorize_ahash, sign_prehash_p256,
+    verifying_key_to_point, verify_prehash_p256,
 };
 use atrium_tpm::transport::{DevTpm, SwtpmSpec, SwtpmTransport, TpmTransport, TransportKind};
 use atrium_tpm::wire::{
@@ -200,8 +205,71 @@ impl BootPolicyConfig {
     }
 
     pub fn load_file(path: &Path) -> Result<Self, Error> {
-        let bytes = read_capped(path, TPM_FILE_CAP)?;
-        Self::from_bytes(&bytes)
+        let (cfg, _) = Self::load_any_file(path)?;
+        Ok(cfg)
+    }
+
+    pub fn from_boot_policy(p: &BootPolicy) -> Self {
+        Self {
+            boot_pubkey: p.boot_pubkey.clone(),
+            policy_ref: p.policy_ref.clone(),
+            pcrs: p.pcrs.clone(),
+            approved_policy: p.approved_policy.clone(),
+            signature: p.signature.clone(),
+        }
+    }
+
+    /// Load either `ATRMBPL1` (`BootPolicyConfig`) or `ATRMBPL2` (`atrium_tpm::BootPolicy`).
+    pub fn load_any_file(path: &Path) -> Result<(Self, Option<BootPolicy>), Error> {
+        let bytes = read_capped(path, MAX_BOOT_POLICY_BYTES)?;
+        if bytes.starts_with(atrium_tpm::boot::BOOT_POLICY_V2_MAGIC) {
+            let p = BootPolicy::decode(&bytes).map_err(map_tpm_err)?;
+            Ok((Self::from_boot_policy(&p), Some(p)))
+        } else {
+            Ok((Self::from_bytes(&bytes)?, None))
+        }
+    }
+}
+
+/// Trusted `root.toml` + signed boot manifest inputs for P5 `PolicyAuthorize` enforcement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BootTrustConfig {
+    pub root_toml: String,
+    pub manifest_text: String,
+    pub manifest_sig: String,
+}
+
+impl BootTrustConfig {
+    pub fn load_files(
+        root_toml_path: &Path,
+        manifest_path: &Path,
+        sig_path: &Path,
+    ) -> Result<Self, Error> {
+        let root_bytes = read_capped(root_toml_path, MAX_ROOT_TOML_BYTES)?;
+        let manifest_bytes = read_capped(manifest_path, MAX_BOOT_MANIFEST_BYTES)?;
+        let sig_bytes = read_capped(sig_path, MAX_SIG_LINE_BYTES)?;
+        let root_toml =
+            String::from_utf8(root_bytes).map_err(|_| Error::Corrupt("root.toml utf8"))?;
+        let manifest_text =
+            String::from_utf8(manifest_bytes).map_err(|_| Error::Corrupt("boot.manifest utf8"))?;
+        let manifest_sig =
+            String::from_utf8(sig_bytes).map_err(|_| Error::Corrupt("boot.manifest.sig utf8"))?;
+        Ok(Self {
+            root_toml,
+            manifest_text,
+            manifest_sig,
+        })
+    }
+
+    pub fn verify_manifest(&self) -> Result<(Vec<p256::ecdsa::VerifyingKey>, BootManifest), Error> {
+        let keys = parse_root_toml_boot_keys(&self.root_toml).map_err(map_tpm_err)?;
+        let signed = SignedBootManifest::parse_and_verify(
+            &self.manifest_text,
+            &self.manifest_sig,
+            &keys,
+        )
+        .map_err(map_tpm_err)?;
+        Ok((keys, signed.manifest))
     }
 }
 
@@ -1131,6 +1199,81 @@ impl TpmRuntime {
         res
     }
 
+    /// Verify that `trust` (`root.toml` `"boot"` keys + signed `BootManifest`), `policy`
+    /// (`BootPolicyConfig` / `BootPolicy`), and live TPM PCRs 4/(7)/9 match before sealing
+    /// or unsealing the machine store key (`tpm-boot.md` §5.2).
+    pub fn verify_boot_trust_and_policy(
+        &mut self,
+        trust: &BootTrustConfig,
+        policy: Option<&BootPolicyConfig>,
+        policy_v2: Option<&BootPolicy>,
+    ) -> Result<BootPolicyConfig, Error> {
+        let (boot_keys, manifest) = trust.verify_manifest()?;
+        let pol = policy.ok_or(Error::Unsealed)?;
+        let include_pcr7 = validate_boot_pcr_selection(&pol.pcrs).map_err(map_tpm_err)?;
+
+        let authorized_key = boot_keys.iter().any(|vk| {
+            verifying_key_to_point(vk)
+                .map(|pt| pt == pol.boot_pubkey)
+                .unwrap_or(false)
+        });
+        if !authorized_key {
+            eprintln!("arcad: boot policy key is not an authorized boot key in root.toml");
+            return Err(Error::Unsealed);
+        }
+
+        let a_hash = policy_authorize_ahash(&pol.approved_policy, &pol.policy_ref);
+        verify_prehash_p256(&pol.boot_pubkey, &a_hash, &pol.signature).map_err(map_tpm_err)?;
+
+        let pcr_read = self.client.pcr_read(&pol.pcrs).map_err(map_tpm_err)?;
+        if pcr_read.selections != pol.pcrs {
+            return Err(Error::Corrupt("tpm pcr_read selection mismatch"));
+        }
+        let expected_count = if include_pcr7 { 3 } else { 2 };
+        if pcr_read.digests.len() != expected_count {
+            return Err(Error::Corrupt("tpm pcr_read digest count"));
+        }
+        let pcr4: [u8; 32] = pcr_read.digests[0]
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::Corrupt("tpm pcr4 length"))?;
+        let pcr7: Option<[u8; 32]> = if include_pcr7 {
+            Some(
+                pcr_read.digests[1]
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Error::Corrupt("tpm pcr7 length"))?,
+            )
+        } else {
+            None
+        };
+        let pcr9: [u8; 32] = pcr_read.digests[expected_count - 1]
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::Corrupt("tpm pcr9 length"))?;
+
+        let expected_pcr9 = manifest.expected_pcr9();
+        if !ct_eq(&pcr9, &expected_pcr9) {
+            eprintln!("arcad: live PCR 9 does not match signed Atrium boot manifest");
+            return Err(Error::Unsealed);
+        }
+
+        if let Some(p2) = policy_v2 {
+            p2.verify_for_manifest(&manifest, &boot_keys, &pcr4, pcr7.as_ref())
+                .map_err(map_tpm_err)?;
+        }
+
+        let composite = compute_pcr_composite_digest(&pcr4, pcr7.as_ref(), &expected_pcr9);
+        let expected_approved =
+            compute_offline_policy_pcr_digest(&pol.pcrs, &composite).map_err(map_tpm_err)?;
+        if !ct_eq(&pol.approved_policy, &expected_approved) {
+            eprintln!("arcad: boot policy approved_policy does not match live PCRs 4/(7)/9");
+            return Err(Error::Unsealed);
+        }
+
+        Ok(pol.clone())
+    }
+
     /// Seal the 32-byte machine store root key under `PolicyAuthorize` + signed PCR policy
     /// and persist `<dir>/machine.tpm` (`0600`, `O_EXCL`).
     pub fn seal_machine_key(
@@ -1139,9 +1282,25 @@ impl TpmRuntime {
         key: &[u8; 32],
         external_policy: Option<&BootPolicyConfig>,
     ) -> Result<(), Error> {
-        let policy = match external_policy {
-            Some(p) => p.clone(),
-            None => generate_ephemeral_signed_policy(&mut self.client)?,
+        self.seal_machine_key_with_trust(dir, key, external_policy, None, None)
+    }
+
+    /// Seal the 32-byte machine store root key, enforcing `boot_trust` when supplied.
+    pub fn seal_machine_key_with_trust(
+        &mut self,
+        dir: &Path,
+        key: &[u8; 32],
+        external_policy: Option<&BootPolicyConfig>,
+        policy_v2: Option<&BootPolicy>,
+        boot_trust: Option<&BootTrustConfig>,
+    ) -> Result<(), Error> {
+        let policy = if let Some(trust) = boot_trust {
+            self.verify_boot_trust_and_policy(trust, external_policy, policy_v2)?
+        } else {
+            match external_policy {
+                Some(p) => p.clone(),
+                None => generate_ephemeral_signed_policy(&mut self.client)?,
+            }
         };
         let ext_pub = TpmtPublic::external_p256_verify(policy.boot_pubkey.clone());
         let seal_policy = self
@@ -1181,9 +1340,26 @@ impl TpmRuntime {
         dir: &Path,
         override_policy: Option<&BootPolicyConfig>,
     ) -> Result<LockedBuf, Error> {
+        self.unseal_machine_key_with_trust(dir, override_policy, None, None)
+    }
+
+    /// Unseal the 32-byte machine store root key, enforcing `boot_trust` when supplied.
+    pub fn unseal_machine_key_with_trust(
+        &mut self,
+        dir: &Path,
+        override_policy: Option<&BootPolicyConfig>,
+        policy_v2: Option<&BootPolicy>,
+        boot_trust: Option<&BootTrustConfig>,
+    ) -> Result<LockedBuf, Error> {
+        let verified_policy = if let Some(trust) = boot_trust {
+            Some(self.verify_boot_trust_and_policy(trust, override_policy, policy_v2)?)
+        } else {
+            None
+        };
         let mac_path = dir.join("machine.tpm");
         let mut blob = SealedMachineBlob::read_from(&mac_path)?;
-        let active_policy = match override_policy {
+        let effective_override = verified_policy.as_ref().or(override_policy);
+        let active_policy = match effective_override {
             Some(ov) => {
                 if ov.boot_pubkey != blob.policy.boot_pubkey
                     || ov.policy_ref != blob.policy.policy_ref
@@ -1278,7 +1454,7 @@ impl TpmRuntime {
         let _ = self.client.flush_context(srk.handle);
 
         let key = unsealed_res?;
-        if override_policy.is_some() && active_policy != blob.policy {
+        if effective_override.is_some() && active_policy != blob.policy {
             blob.policy = active_policy;
             blob.write_replace_to(&mac_path)?;
         }

@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! opifex catalog root-new <cat> --name <n> --root <key> --root <key> --root <key> [--threshold 2]
-//!                            --catalog <key> [--platform <key>] [--years 5] [--next yes [--retire-at <entry>]]
+//!                            --catalog <key> [--platform <key>] [--boot <key>] [--years 5] [--next yes [--retire-at <entry>]]
 //! opifex catalog root-sign <cat> --key <root key> [--pub <root.pub.pem>]
 //! opifex catalog add <cat> <pkg-dir> --arch <a> --archive <file> --url <https://…> [--url …]
 //! opifex catalog yank <cat> <id> <version> --reason <text> --key <pem> [--pub <pem>]
@@ -308,6 +308,10 @@ fn root_new(cat: &Path, flags: &Flags) -> Result<(), String> {
     if let Some(pem) = &platform {
         text += &format!("\n[[key]]\npem = \"\"\"{pem}\"\"\"\nroles = [\"platform\"]\nprefixes = [\"org.atrium.\"]\nkinds = [{}]\ndevices = true\n",
                          kinds.join(", "));
+    }
+    let boots = flags.get("boot").cloned().unwrap_or_default();
+    for b in &boots {
+        text += &format!("\n[[key]]\npem = \"\"\"{}\"\"\"\nroles = [\"boot\"]\n", public_of(b)?);
     }
     // A platform key is never dropped: the one being replaced stays, retired
     // at the log's current size (or --retire-at, for a key that was stolen

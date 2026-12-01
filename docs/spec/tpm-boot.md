@@ -211,13 +211,19 @@ signed manifest, so they don't change it.
   policies ship with the base image for now and move with base updates when those are
   designed.
 
-### 5.3 Loader work
+### 5.3 Loader work (split P5A / P5B)
 
-- Bring FreeBSD main's `stand/efi/libefi/tpm.c` into the fork, then add the manifest
-  measurement to PCR 9. Atrium's Tessera loader (`atrium-tessera/loader/tessera.c`) reads
-  files through the same `file_load` path, so it is measured the same way.
+- **P5A (userspace/policy — as built):**
+  - `portcullis/opifex-catalog` (`src/lib.rs`, `src/boot.rs`) and `portcullis/opifex/src/catalog.rs`:
+    - Added the `"boot"` key role in `root.toml` (`Root::parse` / `Root::boot_keys`, `opifex catalog root-new --boot <key>`). `"boot"` keys stay offline/single-role, cannot carry package-publishing scopes (`prefixes`, `kinds`, `devices`, `until`), and never authorize app bundles, catalog heads, root rotations, yanks, or advisories. Unknown or empty roles fail closed.
+    - Added canonical `BootManifest` (`atrium-boot-manifest/1`, LF-terminated, sorted bounded `file /boot/... <sha256_hex>` kernel+kmod list up to 128 entries, sorted bounded `allow-tunable <name>` allowlist up to 32 entries) and `SignedBootManifest` (`<key_id> <base64_der_sig>` verified against a `"boot"` key in `root.toml`). `BootManifest` construction, parsing, and `check_tunable` require absolute `/boot/...` paths and explicitly refuse `boot_single`, `kern.securelevel`, loader-indirection variables (`loader_conf_files`, `loader_conf_dirs`, `local_loader_conf_files`, `nextboot_enable`, `nextboot_conf`, `module_blacklist`), module-preload suffixes (`*_load`, `*_name`, `*_type`, `*_flags`, `*_before`, `*_after`, `*_error`), kernel/init/debugger overrides, and any unlisted module or tunable.
+  - `arca/atrium-tpm` (`src/boot.rs`) and `arca/arcad` (`src/tpm.rs`, `src/server.rs`, `src/bin/arcad.rs`):
+    - Implemented matching canonical `BootManifest` / `SignedBootManifest`, strict `root.toml` `"boot"` key parsing (`parse_root_toml_boot_keys`), offline `PolicyPCR` `approvedPolicy` computation (`compute_pcr_composite_digest` + `compute_offline_policy_pcr_digest`, verified byte-for-byte against `swtpm` `TPM_SE_TRIAL` for `[4, 9]` and `[4, 7, 9]`), and `BootPolicy` (`ATRMBPL2`) signing/verification.
+    - `arcad` accepts `ARCA_BOOT_MANIFEST` (companion `.sig` or `ARCA_BOOT_MANIFEST_SIG`), `ARCA_ROOT_TOML` (default `/etc/atrium/opifex/root.toml`), and `ARCA_BOOT_POLICY` (`ATRMBPL1` or `ATRMBPL2`; `ATRMBPL2` without `ARCA_BOOT_MANIFEST` is refused). When boot trust is configured, `open_machine()` fails closed unless `root.toml` `"boot"` keys, manifest signature, `pcr_read` selection/PCR 9 (`SHA256(0^32 || pcr9_digest)`), and `PolicyAuthorize` PCR `4/(7)/9` digest all verify. (`arca-probe boot-p5-prepare` is a test-only VM-gate fixture generator with hardcoded test keys; never use in production.)
+- **P5B (remaining — `freebsd-src` C loader patch, not yet checked out locally):**
+  - Port FreeBSD main's `stand/efi/libefi/tpm.c` (`EFI_TCG2_PROTOCOL` measurement) into `freebsd-src`, measure the canonical `atrium-boot-manifest/1` file once into PCR 9 (`HashLogExtendEvent`), verify `boot.manifest.sig` against the embedded/pinned `"boot"` key, check every loaded kernel and `.ko` through `file_load` (including `atrium-tessera/loader/tessera.c`) against `BootManifest::files`, and enforce `BootManifest::allowed_tunables` in the loader environment (discarding/refusing `boot_single`, `kern.securelevel`, and unlisted tunables/modules).
 - Cost at boot: a few TCG2 calls, well under fast-boot.md's budget. To be measured in B0's
-  harness.
+  harness once P5B lands.
 
 ## 6. Secure boot
 
@@ -283,7 +289,7 @@ holds on real hardware.
 | **P2** | arcad owns `/dev/tpm0` (dispensatord rule, pinned devfs ruleset); machine store key sealed (§4.3, policy signed by a test boot key), `machine.key` migrated | `arca-vm-test.sh` machine store section passes with TPM=1, and fails closed after a changed PCR |
 | **P3** | user root key mix (§4.2), recovery key required, passcode change, NV counter (§4.4) | unlock, wrong-passcode lockout, rollback refusal and TPM-loss recovery gates in the VM |
 | **P4** | device-bound keys (§4.5): DBSC and device-bound passkeys | rest of Arca A4 |
-| **P5** | loader: FreeBSD main's measurement, boot manifest in PCR 9, tunable allowlist; `boot` key role | PCRs match the signed policy in the VM; a changed kernel won't open the machine store |
+| **P5** | **P5A (userspace/policy, as built):** `boot` key role, signed boot manifest, PCR 4/(7)/9 `PolicyAuthorize` in `opifex-catalog`/`atrium-tpm`/`arcad`<br>**P5B (remaining, `freebsd-src`):** `stand/efi/libefi/tpm.c` measurement, boot manifest check & PCR 9 extend, tunable allowlist in loader | P5A: host + `arca-tpm-vm-check.sh` pass<br>P5B: PCRs match the signed policy in the VM from cold boot; a changed kernel won't open the machine store |
 | **P6** | secure boot: uefisign with PKCS#11, verified loader, enrolment in Curia | tier T in the secure-boot OVMF VM; then on the R9700 box with Ubuntu still booting |
 | **P7** | system disk encryption: its own spec (tessera-encryption.md §11) | — |
 

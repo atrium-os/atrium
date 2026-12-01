@@ -364,6 +364,137 @@ fn main() -> ExitCode {
             println!("longest={longest} op={at:#x}");
             return ExitCode::SUCCESS;
         }
+        "pcr-extend" => {
+            use atrium_tpm::wire::{build_command, parse_response, AuthCmd, Writer as WireWriter, TPM_ALG_SHA256};
+            use atrium_tpm::TpmTransport;
+            let tpm_spec = arg(3);
+            let pcr: u32 = arg(4).parse().expect("pcr index");
+            let digest: [u8; 32] = unhex(arg(5)).try_into().expect("32-byte digest hex");
+            let cfg = if tpm_spec.starts_with("unix:") || tpm_spec.starts_with("tcp:") {
+                arcad::tpm::TpmConfig::Swtpm(tpm_spec.into())
+            } else {
+                arcad::tpm::TpmConfig::Device(tpm_spec.into())
+            };
+            let mut client = arcad::tpm::connect_transport(&cfg)
+                .expect("connect transport")
+                .expect("tpm present");
+            let mut w = WireWriter::new();
+            w.u32(1).unwrap();
+            w.u16(TPM_ALG_SHA256).unwrap();
+            w.raw(&digest).unwrap();
+            let cmd = build_command(0x0000_0182, &[pcr], &[AuthCmd::password(&[])], w.as_slice()).unwrap();
+            let raw = client.transport_mut().transmit(&cmd).expect("PCR_Extend transmit");
+            parse_response(&raw, 0).expect("PCR_Extend response");
+            println!("extended pcr={pcr}");
+            return ExitCode::SUCCESS;
+        }
+        // TEST-ONLY helper for VM gates: uses hardcoded deterministic test keys (`[0x11..0x44; 32]`).
+        // Never use these keys or generated `root.toml` in production.
+        "boot-p5-prepare" => {
+            use atrium_tpm::boot::{
+                hex_encode, pcr_selection, verifying_key_id_hex, verifying_key_to_pem, BootFile,
+                BootManifest, BootPolicy, b64_encode, DEFAULT_BOOT_POLICY_REF,
+            };
+            use p256::ecdsa::signature::Signer;
+            use p256::ecdsa::{Signature, SigningKey};
+            use sha2::{Digest, Sha256};
+            use std::path::Path;
+
+            let out_dir = Path::new(arg(3));
+            let tpm_spec = arg(4);
+            let release = arg(5);
+            let kernel_path = Path::new(arg(6));
+            let kernel_bytes = std::fs::read(kernel_path).expect("read kernel fixture");
+            let kernel_sha: [u8; 32] = Sha256::digest(&kernel_bytes).into();
+
+            let sk_root = SigningKey::from_slice(&[0x11u8; 32]).unwrap();
+            let sk_cat = SigningKey::from_slice(&[0x22u8; 32]).unwrap();
+            let sk_plat = SigningKey::from_slice(&[0x33u8; 32]).unwrap();
+            let sk_boot = SigningKey::from_slice(&[0x44u8; 32]).unwrap();
+
+            let pem_root = verifying_key_to_pem(sk_root.verifying_key()).unwrap();
+            let pem_cat = verifying_key_to_pem(sk_cat.verifying_key()).unwrap();
+            let pem_plat = verifying_key_to_pem(sk_plat.verifying_key()).unwrap();
+            let pem_boot = verifying_key_to_pem(sk_boot.verifying_key()).unwrap();
+
+            let root_toml = format!(
+                "schema = \"atrium-catalog-root/1\"\nname = \"Atrium\"\nversion = 1\nexpires = 2000000000\nthreshold = 1\n\
+                 \n[[key]]\npem = \"\"\"\n{pem_root}\"\"\"\nroles = [\"root\"]\n\
+                 \n[[key]]\npem = \"\"\"\n{pem_cat}\"\"\"\nroles = [\"catalog\"]\n\
+                 \n[[key]]\npem = \"\"\"\n{pem_plat}\"\"\"\nroles = [\"platform\"]\nprefixes = [\"org.atrium.\"]\nkinds = [\"app\"]\n\
+                 \n[[key]]\npem = \"\"\"\n{pem_boot}\"\"\"\nroles = [\"boot\"]\n"
+            );
+            std::fs::write(out_dir.join("root.toml"), &root_toml).expect("write root.toml");
+
+            let manifest = BootManifest::new(
+                release,
+                vec![BootFile {
+                    path: "/boot/kernel/kernel".into(),
+                    sha256: kernel_sha,
+                }],
+                vec!["autoboot_delay".into(), "console".into()],
+            )
+            .expect("BootManifest::new");
+            let signed = manifest.sign(&sk_boot).expect("manifest.sign");
+            std::fs::write(out_dir.join("boot.manifest"), &signed.raw).expect("write boot.manifest");
+            std::fs::write(out_dir.join("boot.manifest.sig"), signed.sig_line())
+                .expect("write boot.manifest.sig");
+
+            let bad_role_signed = manifest.sign(&sk_plat).expect("bad role sign");
+            std::fs::write(out_dir.join("boot.manifest.bad_role.sig"), bad_role_signed.sig_line())
+                .expect("write bad_role.sig");
+
+            let bad_tunable_raw = format!(
+                "atrium-boot-manifest/1\nrelease {release}\nfile /boot/kernel/kernel {}\nallow-tunable boot_single\n",
+                hex_encode(&kernel_sha)
+            );
+            let bad_tunable_sig: Signature = sk_boot.sign(bad_tunable_raw.as_bytes());
+            let bad_tunable_sig_line = format!(
+                "{} {}\n",
+                verifying_key_id_hex(sk_boot.verifying_key()).unwrap(),
+                b64_encode(bad_tunable_sig.to_der().as_bytes())
+            );
+            std::fs::write(out_dir.join("boot.manifest.bad_tunable"), &bad_tunable_raw)
+                .expect("write bad_tunable");
+            std::fs::write(out_dir.join("boot.manifest.bad_tunable.sig"), &bad_tunable_sig_line)
+                .expect("write bad_tunable.sig");
+
+            let cfg = if tpm_spec.starts_with("unix:") || tpm_spec.starts_with("tcp:") {
+                arcad::tpm::TpmConfig::Swtpm(tpm_spec.into())
+            } else {
+                arcad::tpm::TpmConfig::Device(tpm_spec.into())
+            };
+            let mut client = arcad::tpm::connect_transport(&cfg)
+                .expect("connect transport")
+                .expect("tpm present");
+            let pcr_read = client.pcr_read(&pcr_selection(false).unwrap()).expect("pcr_read");
+            let pcr4: [u8; 32] = pcr_read.digests[0].as_slice().try_into().expect("pcr4");
+
+            let policy = BootPolicy::sign_for_manifest(
+                &sk_boot,
+                &manifest,
+                &pcr4,
+                None,
+                DEFAULT_BOOT_POLICY_REF,
+            )
+            .expect("BootPolicy::sign_for_manifest");
+            std::fs::write(out_dir.join("boot.policy"), policy.encode().unwrap())
+                .expect("write boot.policy");
+
+            let bad_policy = BootPolicy::sign_for_manifest(
+                &sk_plat,
+                &manifest,
+                &pcr4,
+                None,
+                DEFAULT_BOOT_POLICY_REF,
+            )
+            .expect("bad BootPolicy");
+            std::fs::write(out_dir.join("boot.policy.bad_role"), bad_policy.encode().unwrap())
+                .expect("write boot.policy.bad_role");
+
+            println!("PCR9_DIGEST={}", hex_encode(&manifest.pcr9_digest()));
+            return ExitCode::SUCCESS;
+        }
         c => {
             eprintln!("unknown command {c}");
             return ExitCode::from(2);

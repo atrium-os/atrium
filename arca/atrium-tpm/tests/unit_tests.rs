@@ -268,3 +268,183 @@ fn hostile_response_parser_bounds() {
         let _ = TpmContext::decode(&mut r3);
     }
 }
+
+#[test]
+fn boot_manifest_root_toml_and_offline_policy_checks() {
+    use atrium_tpm::boot::{
+        parse_root_toml_boot_keys, verifying_key_to_pem, BootFile, BootManifest, BootPolicy,
+        SignedBootManifest, DEFAULT_BOOT_POLICY_REF,
+    };
+    use p256::ecdsa::SigningKey;
+
+    let sk_root = SigningKey::from_slice(&[0x11u8; 32]).unwrap();
+    let sk_cat = SigningKey::from_slice(&[0x22u8; 32]).unwrap();
+    let sk_plat = SigningKey::from_slice(&[0x33u8; 32]).unwrap();
+    let sk_boot = SigningKey::from_slice(&[0x44u8; 32]).unwrap();
+    let sk_rogue = SigningKey::from_slice(&[0x55u8; 32]).unwrap();
+
+    let pem_root = verifying_key_to_pem(sk_root.verifying_key()).unwrap();
+    let pem_cat = verifying_key_to_pem(sk_cat.verifying_key()).unwrap();
+    let pem_plat = verifying_key_to_pem(sk_plat.verifying_key()).unwrap();
+    let pem_boot = verifying_key_to_pem(sk_boot.verifying_key()).unwrap();
+
+    let root_toml = format!(
+        "schema = \"atrium-catalog-root/1\"\nname = \"Atrium\"\nversion = 1\nexpires = 2000000000\nthreshold = 1\n\
+         \n[[key]]\npem = \"\"\"\n{pem_root}\"\"\"\nroles = [\"root\"]\n\
+         \n[[key]]\npem = \"\"\"\n{pem_cat}\"\"\"\nroles = [\"catalog\"]\n\
+         \n[[key]]\npem = \"\"\"\n{pem_plat}\"\"\"\nroles = [\"platform\"]\nprefixes = [\"org.atrium.\"]\nkinds = [\"app\"]\n\
+         \n[[key]]\npem = \"\"\"\n{pem_boot}\"\"\"\nroles = [\"boot\"]\n"
+    );
+
+    let boot_keys = parse_root_toml_boot_keys(&root_toml).unwrap();
+    assert_eq!(boot_keys.len(), 1);
+    assert_eq!(boot_keys[0], *sk_boot.verifying_key());
+
+    // Mixed/scoped/unknown roles in root.toml must fail closed.
+    let bad_mixed = root_toml.replace("roles = [\"boot\"]", "roles = [\"boot\", \"platform\"]");
+    assert!(parse_root_toml_boot_keys(&bad_mixed).is_err());
+    let bad_scoped = root_toml.replace("roles = [\"boot\"]", "roles = [\"boot\"]\nprefixes = [\"org.atrium.\"]");
+    assert!(parse_root_toml_boot_keys(&bad_scoped).is_err());
+    let bad_unknown = root_toml.replace("roles = [\"boot\"]", "roles = [\"unknown\"]");
+    assert!(parse_root_toml_boot_keys(&bad_unknown).is_err());
+
+    let manifest = BootManifest::new(
+        "16.0-CURRENT-atrium-p5",
+        vec![
+            BootFile { path: "/boot/kernel/kernel".into(), sha256: [0xAAu8; 32] },
+            BootFile { path: "/boot/kernel/tessera_fs.ko".into(), sha256: [0xBBu8; 32] },
+        ],
+        vec!["console".into(), "autoboot_delay".into()],
+    )
+    .unwrap();
+    let signed = manifest.sign(&sk_boot).unwrap();
+    let parsed = SignedBootManifest::parse_and_verify_root_toml(&signed.raw, &signed.sig_line(), &root_toml).unwrap();
+    assert_eq!(parsed.manifest, manifest);
+
+    // Non-boot keys (platform, catalog, root, rogue) must fail verification.
+    for non_boot in [&sk_plat, &sk_cat, &sk_root, &sk_rogue] {
+        let bad_sig = manifest.sign(non_boot).unwrap();
+        assert!(SignedBootManifest::parse_and_verify_root_toml(&bad_sig.raw, &bad_sig.sig_line(), &root_toml).is_err());
+    }
+
+    // Tunable & module checks (including L2 loader-indirection refusals & L3 /boot/ prefix).
+    assert!(manifest.check_tunable("console", "efi").is_ok());
+    for bad_t in [
+        "boot_single",
+        "kern.securelevel",
+        "evil_load",
+        "loader_conf_files",
+        "loader_conf_dirs",
+        "local_loader_conf_files",
+        "nextboot_enable",
+        "nextboot_conf",
+        "module_blacklist",
+        "hw.unlisted",
+    ] {
+        assert!(manifest.check_tunable(bad_t, "1").is_err(), "{bad_t} must be refused");
+    }
+    assert!(BootManifest::new(
+        "16.0-CURRENT-atrium-p5",
+        vec![BootFile { path: "kernel".into(), sha256: [0xAAu8; 32] }],
+        vec![],
+    )
+    .is_err());
+    assert!(manifest.check_file("/boot/kernel/kernel", &[0xAAu8; 32]).is_ok());
+    assert!(manifest.check_file("/boot/kernel/kernel", &[0xCCu8; 32]).is_err());
+    assert!(manifest.check_file("/boot/kernel/unlisted.ko", &[0xBBu8; 32]).is_err());
+
+    // Duplicate header fields and duplicate [[key]] fields in root.toml must fail closed (M3).
+    let dup_hdr = format!("{root_toml}\nthreshold = 1\n");
+    assert!(parse_root_toml_boot_keys(&dup_hdr).is_err());
+    let dup_blk = root_toml.replacen("roles = [\"boot\"]", "roles = [\"boot\"]\nroles = [\"boot\"]", 1);
+    assert!(parse_root_toml_boot_keys(&dup_blk).is_err());
+
+    // Offline BootPolicy roundtrip and verification (both without and with PCR 7).
+    let pcr4 = [0x44u8; 32];
+    let pcr7 = [0x77u8; 32];
+    for opt_pcr7 in [None, Some(&pcr7)] {
+        let pol = BootPolicy::sign_for_manifest(&sk_boot, &manifest, &pcr4, opt_pcr7, DEFAULT_BOOT_POLICY_REF).unwrap();
+        let enc = pol.encode().unwrap();
+        let dec = BootPolicy::decode(&enc).unwrap();
+        assert_eq!(pol, dec);
+        dec.verify_for_manifest(&manifest, &boot_keys, &pcr4, opt_pcr7).unwrap();
+        // Wrong PCR 4, wrong PCR 7 presence, or rogue signer fails.
+        assert!(dec.verify_for_manifest(&manifest, &boot_keys, &[0x01u8; 32], opt_pcr7).is_err());
+        let bad_pol = BootPolicy::sign_for_manifest(&sk_plat, &manifest, &pcr4, opt_pcr7, DEFAULT_BOOT_POLICY_REF).unwrap();
+        assert!(bad_pol.verify_for_manifest(&manifest, &boot_keys, &pcr4, opt_pcr7).is_err());
+    }
+}
+
+/// Shared golden vectors cross-checked byte-for-byte with `portcullis/opifex-catalog/src/tests.rs`.
+#[test]
+fn boot_golden_vectors_match_opifex_catalog() {
+    use atrium_tpm::boot::{
+        hex_encode, parse_root_toml_boot_keys, verifying_key_id_hex, verifying_key_to_pem,
+        BootFile, BootManifest, SignedBootManifest,
+    };
+    use p256::ecdsa::SigningKey;
+
+    let sk_r1 = SigningKey::from_slice(&[0x11u8; 32]).unwrap();
+    let sk_r2 = SigningKey::from_slice(&[0x12u8; 32]).unwrap();
+    let sk_cat = SigningKey::from_slice(&[0x21u8; 32]).unwrap();
+    let sk_plat_new = SigningKey::from_slice(&[0x31u8; 32]).unwrap();
+    let sk_plat_old = SigningKey::from_slice(&[0x32u8; 32]).unwrap();
+    let sk_boot = SigningKey::from_slice(&[0x41u8; 32]).unwrap();
+
+    let pem_r1 = verifying_key_to_pem(sk_r1.verifying_key()).unwrap();
+    let pem_r2 = verifying_key_to_pem(sk_r2.verifying_key()).unwrap();
+    let pem_cat = verifying_key_to_pem(sk_cat.verifying_key()).unwrap();
+    let pem_plat_new = verifying_key_to_pem(sk_plat_new.verifying_key()).unwrap();
+    let pem_plat_old_escaped = verifying_key_to_pem(sk_plat_old.verifying_key())
+        .unwrap()
+        .replace('\n', "\\n");
+    let pem_boot = verifying_key_to_pem(sk_boot.verifying_key()).unwrap();
+
+    // Matches `opifex catalog root-new --boot` + `toml::to_string(&RetiredKey)` block.
+    let root_toml = format!(
+        "schema = \"atrium-catalog-root/1\"\nname = \"Atrium\"\nversion = 2\nexpires = 2000000000\nthreshold = 1\n\
+         \n[[key]]\npem = \"\"\"{pem_r1}\"\"\"\nroles = [\"root\"]\n\
+         \n[[key]]\npem = \"\"\"{pem_r2}\"\"\"\nroles = [\"root\"]\n\
+         \n[[key]]\npem = \"\"\"{pem_cat}\"\"\"\nroles = [\"catalog\"]\n\
+         \n[[key]]\npem = \"\"\"{pem_plat_new}\"\"\"\nroles = [\"platform\"]\nprefixes = [\"org.atrium.\"]\nkinds = [\"app\", \"layer\"]\ndevices = true\n\
+         \n[[key]]\npem = \"\"\"{pem_boot}\"\"\"\nroles = [\"boot\"]\n\
+         \n[[key]]\npem = \"{pem_plat_old_escaped}\"\nroles = [\"platform\"]\nprefixes = [\"org.atrium.\"]\nkinds = [\"app\"]\nuntil = 2\n"
+    );
+    let keys = parse_root_toml_boot_keys(&root_toml).unwrap();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(verifying_key_id_hex(&keys[0]).unwrap(), verifying_key_id_hex(sk_boot.verifying_key()).unwrap());
+
+    let m = BootManifest::new(
+        "16.0-CURRENT-atrium-golden",
+        vec![
+            BootFile { path: "/boot/kernel/kernel".into(), sha256: [0xA1u8; 32] },
+            BootFile { path: "/boot/kernel/tessera_fs.ko".into(), sha256: [0xB2u8; 32] },
+        ],
+        vec!["autoboot_delay".into(), "console".into()],
+    )
+    .unwrap();
+    let signed = m.sign(&sk_boot).unwrap();
+    let parsed = SignedBootManifest::parse_and_verify_root_toml(&signed.raw, &signed.sig_line(), &root_toml).unwrap();
+    assert_eq!(parsed.manifest, m);
+    assert_eq!(
+        signed.raw,
+        "atrium-boot-manifest/1\n\
+         release 16.0-CURRENT-atrium-golden\n\
+         file /boot/kernel/kernel a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\n\
+         file /boot/kernel/tessera_fs.ko b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2\n\
+         allow-tunable autoboot_delay\n\
+         allow-tunable console\n"
+    );
+    assert_eq!(
+        hex_encode(&m.pcr9_digest()),
+        "6e5acc704ca95a0532aa7ad17cf4213ed7799729c0352f47c12d9ba1d101c2ce"
+    );
+    assert_eq!(
+        hex_encode(&m.expected_pcr9()),
+        "107895f992cd9fc757f6c729f3da7ea8f2cbe99593060f4dfd9388d1ee1ccb6e"
+    );
+    assert_eq!(
+        signed.sig_line(),
+        "1153e76a39728a27817efaaa441342d55ccc86296fe1a437b6437c1f0d1a4bdb MEQCIANcsK9mLSPMV0yOpm9SqLOOqYE9PMbLNwXQ9QqkUzdkAiBj71FLpjS5QIQKkOlhgwwCzgFX66txBEPxWRnnU1Au+g==\n"
+    );
+}
