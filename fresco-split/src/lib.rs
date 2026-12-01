@@ -39,6 +39,8 @@ pub const SCALE_MAX: u32 = 4000;
 pub const TEXT_SIZES: [u32; 7] = [850, 1000, 1150, 1300, 1500, 1750, 2000];
 /// Most windows one renderer may have open.
 pub const MAX_WINDOWS: u32 = 64;
+/// Bitmask of known Fenestra scene-stream features (`FEATURE_MESH_VIEW = 1`).
+pub const KNOWN_STREAM_FEATURES: u32 = 1;
 
 /// Window roles, as the WM places them (mirrors `fresco_protocol::WmRole`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -260,8 +262,9 @@ pub enum Msg {
     /// on, two fds carry the stream slots of `bytes` each.
     Remote { on: bool, bytes: u32 },
     /// Broker: write the difference from `base` (what a viewer holds;
-    /// `None`: nothing) of `window`'s scene stream.
-    StreamWant { window: u32, ticket: u32, base: Option<(u64, u64)> },
+    /// `None`: nothing) of `window`'s scene stream, with negotiated
+    /// stream `features`.
+    StreamWant { window: u32, ticket: u32, base: Option<(u64, u64)>, features: u32 },
     /// Broker: stream slot `slot` is free again.
     StreamDone { slot: u32 },
     /// Renderer → broker (with 1 BO fd via `SCM_RIGHTS`): import a completed
@@ -829,10 +832,11 @@ impl Msg {
                 r.version(*now);
                 r
             }
-            Msg::StreamWant { window, ticket, base } => {
+            Msg::StreamWant { window, ticket, base, features } => {
                 let mut r = Rec::new(STREAM_WANT, *window);
                 r.put(2, *ticket);
                 r.version(*base);
+                r.put(8, *features);
                 r
             }
             Msg::Remote { on, bytes } => {
@@ -985,6 +989,8 @@ impl Msg {
                 52
             } else if k == OUTPUT_IMPORT {
                 40
+            } else if k == STREAM_WANT {
+                36
             } else if matches!(k, KEY | BUTTON | DRAG_BEGIN | DROP | EMBED_TOKEN | POPUP_PLACE | POPUP_CLAIM | POPUP_HOSTED) {
                 48
             } else {
@@ -1137,7 +1143,13 @@ impl Msg {
             STREAM_CHANGED => Msg::StreamChanged { window },
             STREAM_DATA => Msg::StreamData { window, ticket: r.get(2), slot: slot(r.get(3))?, len: r.get(4) },
             STREAM_END => Msg::StreamEnd { window, ticket: r.get(2), now: r.get_version()? },
-            STREAM_WANT => Msg::StreamWant { window, ticket: r.get(2), base: r.get_version()? },
+            STREAM_WANT => {
+                let features = r.get(8);
+                if features & !KNOWN_STREAM_FEATURES != 0 {
+                    return Err(Refused("unknown stream features"));
+                }
+                Msg::StreamWant { window, ticket: r.get(2), base: r.get_version()?, features }
+            }
             REMOTE => Msg::Remote { on: flag(r.get(2))?, bytes: r.get(3) },
             STREAM_DONE => Msg::StreamDone { slot: slot(r.get(2))? },
             VIDEO_DONE => Msg::VideoDone { window, layer: r.get(2), slot: slot(r.get(3))? },

@@ -33,6 +33,10 @@ pub const OUTPUT_SCALE: std::ops::RangeInclusive<u32> = 500..=4000;
 pub const MAX_VIEWER: usize = 64;
 /// The longest address text (`Viewer`, `Peer`): an IP address.
 pub const MAX_ADDR: usize = 45;
+/// Scene-stream feature bit enabling retained 3D meshes.
+pub const FEATURE_MESH_VIEW: u32 = 1;
+/// Bitmask of all known stream features that `Want` may request.
+pub const KNOWN_FEATURES: u32 = FEATURE_MESH_VIEW;
 
 /// Whether `s` may be a viewer's key name: printable ASCII, not empty, at
 /// most [`MAX_VIEWER`] bytes.
@@ -77,8 +81,9 @@ pub enum Rec {
     /// fenestrad → frescod: a remote session started (stream every
     /// window) or the last one ended.
     Session { on: bool },
-    /// fenestrad → frescod: `window`'s difference from `base`.
-    Want { window: u32, ticket: u32, base: Option<Version> },
+    /// fenestrad → frescod: `window`'s difference from `base`, with
+    /// negotiated stream `features`.
+    Want { window: u32, ticket: u32, base: Option<Version>, features: u32 },
     /// frescod → fenestrad.
     Changed { window: u32 },
     Data { window: u32, ticket: u32, bytes: Vec<u8> },
@@ -182,6 +187,7 @@ struct Head {
     a: u64,
     b: u64,
     len: u32,
+    tail: u32,
 }
 
 impl Head {
@@ -194,13 +200,14 @@ impl Head {
         h[16..24].copy_from_slice(&self.a.to_le_bytes());
         h[24..32].copy_from_slice(&self.b.to_le_bytes());
         h[32..36].copy_from_slice(&self.len.to_le_bytes());
+        h[36..40].copy_from_slice(&self.tail.to_le_bytes());
         h
     }
 
     fn parse(h: &[u8; HEADER]) -> Head {
         let w = |i: usize| u32::from_le_bytes([h[i], h[i + 1], h[i + 2], h[i + 3]]);
         let d = |i: usize| u64::from(w(i)) | u64::from(w(i + 4)) << 32;
-        Head { kind: w(0), window: w(4), ticket: w(8), flag: w(12), a: d(16), b: d(24), len: w(32) }
+        Head { kind: w(0), window: w(4), ticket: w(8), flag: w(12), a: d(16), b: d(24), len: w(32), tail: w(36) }
     }
 }
 
@@ -217,19 +224,19 @@ impl Rec {
         use kind::*;
         let mut payload = Vec::new();
         let h = match self {
-            Rec::Session { on } => Head { kind: SESSION, window: 0, ticket: 0, flag: *on as u32, a: 0, b: 0, len: 0 },
-            Rec::Want { window, ticket, base } => {
+            Rec::Session { on } => Head { kind: SESSION, window: 0, ticket: 0, flag: *on as u32, a: 0, b: 0, len: 0, tail: 0 },
+            Rec::Want { window, ticket, base, features } => {
                 let (flag, a, b) = version(*base);
-                Head { kind: WANT, window: *window, ticket: *ticket, flag, a, b, len: 0 }
+                Head { kind: WANT, window: *window, ticket: *ticket, flag, a, b, len: 0, tail: *features }
             }
-            Rec::Changed { window } => Head { kind: CHANGED, window: *window, ticket: 0, flag: 0, a: 0, b: 0, len: 0 },
+            Rec::Changed { window } => Head { kind: CHANGED, window: *window, ticket: 0, flag: 0, a: 0, b: 0, len: 0, tail: 0 },
             Rec::Data { window, ticket, bytes } => {
                 payload.extend_from_slice(bytes);
-                Head { kind: DATA, window: *window, ticket: *ticket, flag: 0, a: 0, b: 0, len: bytes.len() as u32 }
+                Head { kind: DATA, window: *window, ticket: *ticket, flag: 0, a: 0, b: 0, len: bytes.len() as u32, tail: 0 }
             }
             Rec::End { window, ticket, now } => {
                 let (flag, a, b) = version(*now);
-                Head { kind: END, window: *window, ticket: *ticket, flag, a, b, len: 0 }
+                Head { kind: END, window: *window, ticket: *ticket, flag, a, b, len: 0, tail: 0 }
             }
             Rec::Input(i) => {
                 let (sub, flag, a, b) = match *i {
@@ -245,10 +252,10 @@ impl Rec {
                     Input::MotionIn { window, .. } | Input::Focus { window } | Input::Resize { window, .. } => window,
                     _ => 0,
                 };
-                Head { kind: INPUT, window, ticket: sub, flag, a, b, len: 0 }
+                Head { kind: INPUT, window, ticket: sub, flag, a, b, len: 0, tail: 0 }
             }
             Rec::Output { width, height, scale_milli } => {
-                Head { kind: OUTPUT, window: 0, ticket: 0, flag: 0, a: u64::from(*width) | u64::from(*height) << 32, b: u64::from(*scale_milli), len: 0 }
+                Head { kind: OUTPUT, window: 0, ticket: 0, flag: 0, a: u64::from(*width) | u64::from(*height) << 32, b: u64::from(*scale_milli), len: 0, tail: 0 }
             }
             Rec::Layout { screen, desktop, windows } => {
                 for p in windows {
@@ -260,21 +267,21 @@ impl Rec {
                     payload.extend_from_slice(&p.parent.to_le_bytes());
                     payload.extend_from_slice(&u32::from(p.kind).to_le_bytes());
                 }
-                Head { kind: LAYOUT, window: 0, ticket: 0, flag: *desktop as u32, a: u64::from(screen.0), b: u64::from(screen.1), len: payload.len() as u32 }
+                Head { kind: LAYOUT, window: 0, ticket: 0, flag: *desktop as u32, a: u64::from(screen.0), b: u64::from(screen.1), len: payload.len() as u32, tail: 0 }
             }
             Rec::Chrome(c) => {
                 payload = c.encode();
-                Head { kind: CHROME, window: 0, ticket: 0, flag: 0, a: 0, b: 0, len: payload.len() as u32 }
+                Head { kind: CHROME, window: 0, ticket: 0, flag: 0, a: 0, b: 0, len: payload.len() as u32, tail: 0 }
             }
-            Rec::Disconnect => Head { kind: DISCONNECT, window: 0, ticket: 0, flag: 0, a: 0, b: 0, len: 0 },
+            Rec::Disconnect => Head { kind: DISCONNECT, window: 0, ticket: 0, flag: 0, a: 0, b: 0, len: 0, tail: 0 },
             Rec::Viewer { viewers, addr, key } => {
                 payload.extend_from_slice(addr.as_bytes());
                 payload.extend_from_slice(key.as_bytes());
-                Head { kind: VIEWER, window: 0, ticket: 0, flag: 0, a: u64::from(*viewers), b: addr.len() as u64, len: payload.len() as u32 }
+                Head { kind: VIEWER, window: 0, ticket: 0, flag: 0, a: u64::from(*viewers), b: addr.len() as u64, len: payload.len() as u32, tail: 0 }
             }
             Rec::Peer { addr } => {
                 payload.extend_from_slice(addr.as_bytes());
-                Head { kind: PEER, window: 0, ticket: 0, flag: 0, a: 0, b: 0, len: payload.len() as u32 }
+                Head { kind: PEER, window: 0, ticket: 0, flag: 0, a: 0, b: 0, len: payload.len() as u32, tail: 0 }
             }
         };
         let mut out = h.bytes().to_vec();
@@ -309,10 +316,10 @@ impl Rec {
         if payload.len() != len {
             return Err(Refused("payload length"));
         }
-        if header[36..40] != [0; 4] {
+        let h = Head::parse(header);
+        if h.kind != kind::WANT && h.tail != 0 {
             return Err(Refused("reserved bytes not zero"));
         }
-        let h = Head::parse(header);
         let flag = |f: u32| match f {
             0 => Ok(false),
             1 => Ok(true),
@@ -330,7 +337,12 @@ impl Rec {
                 unused(h.window == 0 && h.ticket == 0 && h.a == 0 && h.b == 0)?;
                 Rec::Session { on: flag(h.flag)? }
             }
-            WANT => Rec::Want { window: window(h.window)?, ticket: h.ticket, base: ver(&h)? },
+            WANT => {
+                if h.tail & !KNOWN_FEATURES != 0 {
+                    return Err(Refused("unknown stream features"));
+                }
+                Rec::Want { window: window(h.window)?, ticket: h.ticket, base: ver(&h)?, features: h.tail }
+            }
             CHANGED => {
                 unused(h.ticket == 0 && h.flag == 0 && h.a == 0 && h.b == 0)?;
                 Rec::Changed { window: window(h.window)? }

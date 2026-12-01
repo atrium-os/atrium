@@ -90,6 +90,12 @@ impl Ack {
     }
 }
 
+/// Scene-stream feature bit enabling retained 3D meshes (`ATRIUM_CORE_MESH`,
+/// `ATRIUM_CORE_MESH_VIEW`) and the extended `BEGIN` feature word.
+pub const FEATURE_MESH_VIEW: u32 = 1;
+/// Features supported by this host/viewer implementation.
+pub const HOST_FEATURES: u32 = FEATURE_MESH_VIEW;
+
 /// Most windows a resume may name.
 pub const MAX_RESUME: usize = 64;
 
@@ -126,6 +132,10 @@ pub enum Control {
     /// have (§4.1): its window or screen. Sent on connect and when it
     /// changes.
     Output { width: u32, height: u32, scale_milli: u32 },
+    /// Explicit feature capability negotiation inside the authenticated
+    /// session (`tag 13 | features u32 LE`). Sent by a capable viewer before
+    /// `Resume`, and echoed by the host masked to `viewer & host`.
+    Capabilities { features: u32 },
 }
 
 /// A viewer's input event (§9).
@@ -207,6 +217,10 @@ impl Control {
                 b.extend_from_slice(&width.to_le_bytes());
                 b.extend_from_slice(&height.to_le_bytes());
                 b.extend_from_slice(&scale_milli.to_le_bytes());
+            }
+            Control::Capabilities { features } => {
+                b.push(13);
+                b.extend_from_slice(&features.to_le_bytes());
             }
             Control::Chrome(c) => {
                 b.push(8);
@@ -350,6 +364,7 @@ impl Control {
                 }
                 Ok(Control::Output { width, height, scale_milli })
             }
+            Some(13) if b.len() == 5 => Ok(Control::Capabilities { features: u32_at(1)? }),
             Some(8) => fenestra_link::chrome::Chrome::decode(&b[1..]).map(Control::Chrome).map_err(|_| bad()),
             _ => Err(bad()),
         }

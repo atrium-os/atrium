@@ -1,11 +1,11 @@
-use fenestra_link::{read, Input, Placed, Rec, HEADER, MAX_DATA, MAX_LAYOUT};
+use fenestra_link::{read, Input, Placed, Rec, FEATURE_MESH_VIEW, HEADER, MAX_DATA, MAX_LAYOUT};
 
 fn samples() -> Vec<Rec> {
     vec![
         Rec::Session { on: true },
         Rec::Session { on: false },
-        Rec::Want { window: 3, ticket: 7, base: Some((0xfeed_0000_0000_0001, 99)) },
-        Rec::Want { window: 3, ticket: 8, base: None },
+        Rec::Want { window: 3, ticket: 7, base: Some((0xfeed_0000_0000_0001, 99)), features: FEATURE_MESH_VIEW },
+        Rec::Want { window: 3, ticket: 8, base: None, features: 0 },
         Rec::Changed { window: 65535 },
         Rec::Data { window: 1, ticket: 7, bytes: vec![1, 2, 3] },
         Rec::End { window: 1, ticket: 7, now: Some((5, 6)) },
@@ -76,10 +76,11 @@ fn hostile_records_are_refused() {
             b
         },
         {
-            let mut b = Rec::Want { window: 1, ticket: 0, base: None }.encode();
+            let mut b = Rec::Want { window: 1, ticket: 0, base: None, features: 0 }.encode();
             b[16] = 1;
             b
         },
+        Rec::Want { window: 1, ticket: 0, base: None, features: 2 }.encode(),
         {
             let mut b = Rec::Session { on: true }.encode();
             b[12] = 2;

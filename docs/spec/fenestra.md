@@ -1919,52 +1919,104 @@ Each view draws a double-sided, single-colour union. Depth-tested materials,
 lighting and textures remain future work.
 
 The window owns the nodes and charges them against its usual sender budget.
-Geometry is limited to 256 finite XYZ positions and 128 index triples. A window
-accepts up to 32 views. The decoder checks both counts and all indices before
-allocating geometry. The Fenestra writer sends the geometry in the initial node
-record. An acknowledged camera change sends only the view record. Mesh frames
-extend `BEGIN` with a required feature word so older readers refuse the frame.
-Current 2D windows keep their existing framing. Mixed-version capability
-negotiation, pixel fallback, and a bridge from the CAS mesh/camera constructors
-are still open. Existing applications must explicitly adopt the new window ops.
+Geometry is limited to 256 finite XYZ positions and 128 index triples
+(`MAX_MESH_WIRE = 3460`). A window accepts up to 32 views
+(`MAX_MESH_VIEW_WIRE = 101`). `MeshParams::from_wire`, `MeshViewParams::from_wire`,
+`fresco-scene-server` (`handle_scene_node_set` via `decode_prefix`), and
+`fresco-render-core` (`Reader::take`) check wire lengths, counts, finiteness,
+and indices before allocating geometry or view payloads. The Fenestra writer
+sends geometry in the initial node record; an acknowledged camera change sends
+only the view record.
 
-**Gate.** On an arm64 Mac, the test opens a session between the real Fenestra
-host and viewer over authenticated QUIC on UDP loopback. Both use the software
-reference renderer. A test app displays a red, notched plate with 81 vertices
-and 96 triangles at three measured depths. Each synthetic arrow press goes from
-the viewer input queue through its QUIC control stream to the host input
+**Explicit capability negotiation (as-built).** `FEATURE_MESH_VIEW = 1`
+(`HOST_FEATURES = 1`) is negotiated per session before scene streaming begins:
+
+1. **Viewer <-> session (`fenestra-wire`)**: `Control::Capabilities { features: u32 }`
+   (tag `13`, exact 5-byte frame) is exchanged prior to `Control::Resume`. The
+   session computes `viewer_features & host_features`. A non-capable viewer
+   (`fenestra-view --no-mesh` sending `0x0`) receives `0x0`; a legacy viewer
+   omitting tag `13` defaults to `0x0` without receiving tag `13`.
+2. **Session -> host -> renderer (`fenestra-link`, `fenestrad`, `frescod`, `fresco-split`)**:
+   `Rec::Want` carries `features` in bytes `36..40` (validated against
+   `KNOWN_FEATURES`; `[0; 4]` reserved enforced on all other record kinds),
+   and `Broker::want` forwards it over `Msg::StreamWant` (word 8, validated
+   against `KNOWN_STREAM_FEATURES = 1`) to `Remote::want`.
+3. **Stream emission & refusal (`fresco-render-core`)**: `Writer::diff_for`
+   tracks per-node 2D vs. mesh versions and omits `ATRIUM_CORE_MESH` /
+   `ATRIUM_CORE_MESH_VIEW` ops and mesh frames when `(peer_features &
+   FEATURE_MESH_VIEW) == 0`, keeping non-capable/legacy peers cleanly on 2D
+   (zero bytes emitted on camera-only changes). Mesh frames extend `BEGIN` with
+   `FEATURE_MESH_VIEW`; `Reader::with_features` rejects unnegotiated mesh
+   `BEGIN` flags or smuggled/malformed mesh ops before buffering.
+
+Existing 2D windows keep their existing framing. Pixel fallback and a bridge
+from CAS mesh/camera constructors remain separate follow-up work; existing
+applications must explicitly adopt the new window ops.
+
+**Host loopback gate.** On an arm64 Mac, `retained_mesh` opens a session
+between the real Fenestra host and viewer over authenticated QUIC on UDP
+loopback. Both use the software reference renderer. A test app displays a red,
+notched plate with 81 vertices and 96 triangles. Each synthetic arrow press goes
+from the viewer input queue through its QUIC control stream to the host input
 callback, which updates the app's camera. The viewer reads the change on its
-window stream and rasters at 192×128. At each pose, the test compares all 24,576
-pixels to the host raster **and** an independent analytic coverage mask. The
-near edge moves 24 pixels, the notch 16, and the far edge 12.
+window stream and rasters at 192×128, comparing all 24,576 pixels against the
+host raster and an independent analytic coverage mask (near edge moves 24 px,
+notch 16 px, far edge 12 px).
 
-Three release processes each delivered one whole frame plus 30 camera updates,
-with all inputs accepted. The initial scene used 898 application bytes and
-every update used 123. This counts window-stream records, including compression
-and framing, and excludes the control stream and network overhead. Initial and
-moved BGRA8 raster SHA-256 values were
-`0a3425cd5d3efbe85528e4f19d4d23175914f4257c73b6c961b4bd56e8513077` and
-`240e2bdb63535c2b2aa8619303a0d304b9fd19ed785a6670e0f934088f2490b2`.
+Host test verification after capability negotiation landed:
 
-| Loopback latency (ms) | Trial 1 median / p95 | Trial 2 median / p95 | Trial 3 median / p95 |
-|---|---:|---:|---:|
-| Viewer input enqueue to matching viewer raster | 1.197 / 1.634 | 1.096 / 1.120 | 1.120 / 1.172 |
-| Host scene publication to the same raster | 1.119 / 1.537 | 1.028 / 1.051 | 1.043 / 1.091 |
+- `fresco-protocol`: `25 passed; 0 failed` (mesh/view bounds, finite coordinates,
+  index checks before allocation).
+- `fresco-scene-server`: `119 passed; 0 failed; 2 ignored` (including
+  `mesh_and_view_ops_enforce_bounds_before_accepting`).
+- `fresco-render-core`: `31 passed; 0 failed` (`18` lib + `7` `stream` + `6`
+  `stream_fuzz`, including
+  `non_capable_peer_stays_2d_and_smuggled_or_malformed_mesh_ops_are_refused`,
+  `placed_leaf_replaced_with_mesh_resource_replays`).
+- `fenestra-wire` (`10 passed`), `fenestra-link` (`3` lib + `4` records),
+  `fresco-split` (`12 passed` `protocol`), `fenestrad` (`4 passed`), `fresco-3d`
+  (`14 passed`: `4` lib + `3` gate app + `7` renderer), `fenestra-session` builds clean.
+- `fenestra-view --offline --release --no-default-features --test retained_mesh`:
+  `4 passed; 0 failed` (`retains_mesh_and_moves_camera_over_quic`,
+  `non_capable_viewer_stays_cleanly_on_2d_over_quic`,
+  `legacy_viewer_without_capabilities_message_stays_on_2d`,
+  `unnegotiated_mesh_or_malformed_frames_from_host_are_refused_over_quic`):
+  - Initial pose: `898` scene bytes, SHA-256
+    `0a3425cd5d3efbe85528e4f19d4d23175914f4257c73b6c961b4bd56e8513077`.
+  - Camera update (`n=30`): `min=123 max=123` scene bytes, SHA-256
+    `240e2bdb63535c2b2aa8619303a0d304b9fd19ed785a6670e0f934088f2490b2`; host
+    median/p95 latencies `0.980 / 1.054 ms` (input enqueue to viewer raster) and
+    `0.903 / 0.974 ms` (host publish to viewer raster).
 
-Both timers end after software rasterization, the pixel copy and frame hash.
-This was a headless single-window run in one process. Physical input devices,
-panel scanout, an external network, renderer jails and GPU rendering are
-outside its timing boundary. A viewer-local camera would take a different path.
-Next, verify the same poses through a jailed application and a remote viewer
-with explicit support negotiation before enabling an application by default.
+**Jailed guest + remote viewer gate (`scripts/fenestra-3d-vm.sh`).** Verified
+**15 ok, 0 failed** in a disposable FreeBSD 16 `arm64` HVF Vaahana VM
+(`VM_SSH_PORT=2253`) with `fenestra-3d-gate-app` (`org.example.fenestra3d`)
+confined in a `portcullisd`/`atrium-jaild` jail (`jid=1`), split `fresco-renderer`
+jailed as `_fresco-render`, `fenestrad` running as `_fenestra`, and
+`atrium-fenestra-session` confined per session in its `jaild` vnet jail
+(`system-fenestra-60500`, `uid=60500`) connected over authenticated QUIC:
 
-Run from the repository root. The optional environment variable also saves both
-poses as PNGs.
+1. **Non-capable peer (`--no-mesh`)**: negotiated `features 0x0`, `50` scene
+   bytes, `1` frame, `0` errors, and `0`/`24,576` non-transparent pixels.
+2. **Capable initial pose**: negotiated `features 0x1`, `1` frame, `0` errors,
+   `898` scene bytes, SHA-256
+   `0a3425cd5d3efbe85528e4f19d4d23175914f4257c73b6c961b4bd56e8513077`,
+   `24,576/24,576` pixel match to host `screen.png` and analytic mask.
+3. **Capable moved pose (`FOCUS` + `KEY 79 1`)**: negotiated `features 0x1`, `2`
+   frames, `0` errors, `1021` scene bytes (`898 + 123`), `wholes 1`, `inputs 3`,
+   `dropped 0`, moved SHA-256
+   `240e2bdb63535c2b2aa8619303a0d304b9fd19ed785a6670e0f934088f2490b2`,
+   `24,576/24,576` pixel match to host `screen.png` and analytic mask, and clean
+   teardown of `system-fenestra-60500` after grace (`3 s`).
+
+Run from the repository root:
 
 ```sh
 FENESTRA_MESH_EVIDENCE="$PWD/scratch/fenestra-retained-mesh" \
-  cargo test --manifest-path fenestra-view/Cargo.toml --locked --release \
+  cargo test --manifest-path fenestra-view/Cargo.toml --offline --release \
   --no-default-features --test retained_mesh -- --nocapture
+
+sh scripts/fenestra-3d-vm.sh
 ```
 
 ## 20. Sources

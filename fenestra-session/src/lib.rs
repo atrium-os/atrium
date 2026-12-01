@@ -16,7 +16,7 @@
 //! the renderers (§3.2).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -43,13 +43,20 @@ pub struct HostScene {
     /// Bumped by every draw that changed something.
     pub generation: u64,
     epoch_base: u64,
+    /// Feature bits this host supports (`fresco_render_core::stream::HOST_FEATURES` by default).
+    pub features: u32,
 }
 
 impl HostScene {
     /// `epoch_base` makes the writers' epochs unique to this host process
     /// (a viewer holding another process's versions is sent wholes).
     pub fn new(fe: EnvelopeFrontend, epoch_base: u64) -> HostScene {
-        HostScene { fe, scene: SceneState::default(), windows: BTreeMap::new(), generation: 0, epoch_base }
+        Self::with_features(fe, epoch_base, fresco_render_core::stream::HOST_FEATURES)
+    }
+
+    /// Construct a host scene restricted to `features` (use `0` for a 2D-only host).
+    pub fn with_features(fe: EnvelopeFrontend, epoch_base: u64, features: u32) -> HostScene {
+        HostScene { fe, scene: SceneState::default(), windows: BTreeMap::new(), generation: 0, epoch_base, features }
     }
 
     /// After the frontend's frame: apply its uploads, note what changed in
@@ -85,11 +92,12 @@ impl HostScene {
         raster(&self.fe, &self.scene, win, *size)
     }
 
-    /// One window's records for a viewer holding `held` (None: nothing).
-    fn diff(&self, win: u32, held: Option<(u64, u64)>, out: &mut Vec<u8>) -> Option<(u64, u64)> {
+    /// One window's records for a viewer holding `held` (None: nothing) and
+    /// negotiated `features`.
+    fn diff(&self, win: u32, held: Option<(u64, u64)>, features: u32, out: &mut Vec<u8>) -> Option<(u64, u64)> {
         let (w, _) = self.windows.get(&win)?;
         let st = self.fe.window_state(win)?;
-        w.diff(st, &self.scene, held, out);
+        w.diff_for(st, &self.scene, held, features & self.features, out);
         Some((w.epoch(), w.version()))
     }
 }
@@ -101,12 +109,16 @@ pub use fresco_render_core::record::raster;
 /// is made in its renderer jail and relayed, so this side never parses a
 /// scene record (§3.2).
 pub trait Source: Send + Sync + 'static {
+    /// Stream feature bits this host source supports.
+    fn features(&self) -> u32 {
+        0
+    }
     /// The windows there are now.
     fn windows(&self) -> Result<Vec<u32>, WireError>;
     /// The records that bring a viewer holding `base` (None: nothing) to
-    /// the window's current version, and that version; None if the window
-    /// went. Empty records: the viewer is current.
-    fn diff(&self, win: u32, base: Option<(u64, u64)>) -> impl std::future::Future<Output = Result<Option<(Vec<u8>, (u64, u64))>, WireError>> + Send;
+    /// the window's current version under negotiated `features`, and that
+    /// version; None if the window went. Empty records: the viewer is current.
+    fn diff(&self, win: u32, base: Option<(u64, u64)>, features: u32) -> impl std::future::Future<Output = Result<Option<(Vec<u8>, (u64, u64))>, WireError>> + Send;
     /// Whole-desktop sessions: the layout and a number that moves when it
     /// does. None: the viewer gets no layout (each window stands alone).
     fn layout(&self) -> Option<(u64, scene::Control)> {
@@ -126,14 +138,18 @@ pub trait Source: Send + Sync + 'static {
 }
 
 impl Source for Mutex<HostScene> {
+    fn features(&self) -> u32 {
+        self.lock().map_or(0, |h| h.features)
+    }
+
     fn windows(&self) -> Result<Vec<u32>, WireError> {
         Ok(self.lock().map_err(|_| WireError::Protocol("host lock"))?.windows().into_iter().map(|(w, _)| w).collect())
     }
 
-    async fn diff(&self, win: u32, base: Option<(u64, u64)>) -> Result<Option<(Vec<u8>, (u64, u64))>, WireError> {
+    async fn diff(&self, win: u32, base: Option<(u64, u64)>, features: u32) -> Result<Option<(Vec<u8>, (u64, u64))>, WireError> {
         let h = self.lock().map_err(|_| WireError::Protocol("host lock"))?;
         let mut bytes = Vec::new();
-        Ok(h.diff(win, base, &mut bytes).map(|now| (bytes, now)))
+        Ok(h.diff(win, base, features, &mut bytes).map(|now| (bytes, now)))
     }
 }
 
@@ -151,6 +167,8 @@ pub struct ViewerStats {
     /// Input events passed on, and dropped past the budget.
     pub inputs: AtomicU64,
     pub inputs_dropped: AtomicU64,
+    /// Stream feature bits negotiated for this viewer connection.
+    pub negotiated_features: AtomicU32,
 }
 
 struct Out {
@@ -171,16 +189,29 @@ pub async fn serve<S: Source>(
     mut wake: tokio::sync::watch::Receiver<u64>,
     stats: Arc<ViewerStats>,
 ) -> Result<(), WireError> {
-    let resume = match tokio::time::timeout(RESUME_TIMEOUT, hc.control.recv()).await {
-        Ok(Ok(Msg::App(b))) => match Control::decode(&b)? {
-            Control::Resume(r) => r,
-            _ => return Err(WireError::Protocol("expected resume")),
-        },
-        Ok(Ok(_)) => return Err(WireError::Protocol("expected resume")),
-        Ok(Err(e)) => return Err(e),
-        Err(_) => return Err(WireError::Timeout),
-    };
+    let (viewer_caps, resume) = tokio::time::timeout(RESUME_TIMEOUT, async {
+        let mut caps: Option<u32> = None;
+        loop {
+            match hc.control.recv().await? {
+                Msg::App(b) => match Control::decode(&b)? {
+                    Control::Capabilities { features } if caps.is_none() => {
+                        caps = Some(features);
+                    }
+                    Control::Resume(r) => return Ok((caps, r)),
+                    _ => return Err(WireError::Protocol("expected resume")),
+                },
+                _ => return Err(WireError::Protocol("expected resume")),
+            }
+        }
+    })
+    .await
+    .map_err(|_| WireError::Timeout)??;
+    let negotiated = viewer_caps.unwrap_or(0) & host.features();
+    stats.negotiated_features.store(negotiated, Ordering::Relaxed);
     let (mut control, mut control_in) = hc.control.split();
+    if viewer_caps.is_some() {
+        control.send(&Msg::App(Control::Capabilities { features: negotiated }.encode())).await?;
+    }
     let (ended_tx, mut ended) = tokio::sync::oneshot::channel::<Result<(), WireError>>();
     {
         let (host, stats) = (host.clone(), stats.clone());
@@ -250,7 +281,7 @@ pub async fn serve<S: Source>(
             } else {
                 outs.get(&win).map_or_else(|| held.get(&win).copied(), |o| o.sent)
             };
-            let Some((bytes, now)) = host.diff(win, base).await? else { continue };
+            let Some((bytes, now)) = host.diff(win, base, negotiated).await? else { continue };
             if bytes.is_empty() {
                 continue;
             }

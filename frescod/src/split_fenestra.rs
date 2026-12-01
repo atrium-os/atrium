@@ -180,8 +180,8 @@ impl Broker {
                 // fenestra-link checked it: an IP address, a printable name.
                 Rec::Viewer { viewers, addr, key } => crate::viewed::set_viewer(viewers, &addr, &key),
                 Rec::Peer { .. } => return "refused a Peer (a session's record)".into(),
-                Rec::Want { window, ticket, base } => {
-                    if let Err(e) = self.want(window, ticket, base) { return e; }
+                Rec::Want { window, ticket, base, features } => {
+                    if let Err(e) = self.want(window, ticket, base, features) { return e; }
                 }
                 Rec::Output { width, height, scale_milli } => {
                     let mut f = self.fen.lock().unwrap();
@@ -330,7 +330,7 @@ impl Broker {
         self.fen.lock().unwrap().on
     }
 
-    fn want(&self, global: u32, ticket: u32, base: Option<(u64, u64)>) -> Result<(), String> {
+    fn want(&self, global: u32, ticket: u32, base: Option<(u64, u64)>, features: u32) -> Result<(), String> {
         let route = Route { global, ticket };
         let session = {
             let mut f = self.fen.lock().unwrap();
@@ -355,7 +355,7 @@ impl Broker {
                 && st.session.as_ref().is_some_and(|s| Arc::ptr_eq(s, &session)) {
                 match st.tickets.start(local, route) {
                     Ok(Some(id)) => {
-                        if r.tell(&Msg::StreamWant { window: local, ticket: id, base }, &[]).is_ok() { return Ok(()); }
+                        if r.tell(&Msg::StreamWant { window: local, ticket: id, base, features }, &[]).is_ok() { return Ok(()); }
                         st.tickets.finish(id, local)?;
                     }
                     Ok(None) => {}

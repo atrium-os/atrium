@@ -222,6 +222,13 @@ fn scene_framing_round_trips_and_refuses() {
     assert!(Control::decode(&Control::Input(Input::Focus { window: 0 }).encode()).is_err());
     assert!(Control::decode(&Control::Input(Input::Resize { window: 4, width: 63, height: 600 }).encode()).is_err(), "too small");
     assert!(Control::decode(&Control::Input(Input::Resize { window: 4, width: 900, height: 9000 }).encode()).is_err(), "too large");
+
+    // Capability negotiation message: exact 5-byte framing.
+    let caps = Control::Capabilities { features: fenestra_wire::scene::FEATURE_MESH_VIEW };
+    assert_eq!(Control::decode(&caps.encode()).unwrap(), caps);
+    assert_eq!(Control::decode(&Control::Capabilities { features: 0 }.encode()).unwrap(), Control::Capabilities { features: 0 });
+    assert!(Control::decode(&[13, 1, 0, 0]).is_err());
+    assert!(Control::decode(&[13, 1, 0, 0, 0, 0]).is_err());
 }
 
 #[test]

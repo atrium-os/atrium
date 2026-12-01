@@ -71,7 +71,7 @@ fn destroy_reuse_reconnect_failed_send_and_reap_complete_original_wants() {
         u32::from(global)
     };
     let request = |global, wire| {
-        b.want(global, wire, None).unwrap();
+        b.want(global, wire, None, 0).unwrap();
         let Msg::StreamWant { ticket, .. } = recv(&peer) else {
             panic!("missing renderer Want")
         };
@@ -149,7 +149,7 @@ fn destroy_reuse_reconnect_failed_send_and_reap_complete_original_wants() {
     );
 
     peer.shutdown();
-    b.want(parent, 64, None).unwrap();
+    b.want(parent, 64, None, 0).unwrap();
     end(parent, 64, None);
     // Pause a new Want between link admission and renderer registration,
     // then reap before either thread can acquire the renderer stream.
@@ -157,7 +157,7 @@ fn destroy_reuse_reconnect_failed_send_and_reap_complete_original_wants() {
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     let want = {
         let b = b.clone();
-        std::thread::spawn(move || b.want(parent, 65, None))
+        std::thread::spawn(move || b.want(parent, 65, None, 0))
     };
     while !b.fen.lock().unwrap().pending.contains_key(&65) {
         assert!(std::time::Instant::now() < deadline);

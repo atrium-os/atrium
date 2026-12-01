@@ -37,7 +37,7 @@ pub struct Remote {
     slots: Option<[Shm; 2]>,
     busy: [bool; 2],
     writers: HashMap<u32, Writer>,
-    wants: VecDeque<(u32, u32, Option<Version>)>,
+    wants: VecDeque<(u32, u32, Option<Version>, u32)>,
     out: Option<Out>,
     /// Makes each writer's epoch unique to this process.
     epoch_base: u64,
@@ -75,14 +75,14 @@ impl Remote {
         self.epoch_base = fresh_u64();
     }
 
-    pub fn want(&mut self, window: u32, ticket: u32, base: Option<Version>) -> Result<(), &'static str> {
+    pub fn want(&mut self, window: u32, ticket: u32, base: Option<Version>, features: u32) -> Result<(), &'static str> {
         if !self.on() {
             return Err("STREAM_WANT with no remote session");
         }
         if self.wants.len() >= MAX_WANTS {
             return Err("too many STREAM_WANTs outstanding");
         }
-        self.wants.push_back((window, ticket, base));
+        self.wants.push_back((window, ticket, base, features));
         Ok(())
     }
 
@@ -115,11 +115,11 @@ impl Remote {
         }
         loop {
             if self.out.is_none() {
-                let Some((window, ticket, base)) = self.wants.pop_front() else { return };
+                let Some((window, ticket, base, features)) = self.wants.pop_front() else { return };
                 let mut bytes = Vec::new();
                 let now = match (self.writers.get(&window), fe.window_state(window)) {
                     (Some(w), Some(st)) => {
-                        w.diff(st, scene, base, &mut bytes);
+                        w.diff_for(st, scene, base, features, &mut bytes);
                         Some((w.epoch(), w.version()))
                     }
                     _ => None,

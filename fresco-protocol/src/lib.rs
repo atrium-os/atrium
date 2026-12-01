@@ -45,6 +45,12 @@ pub fn decode<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> Result<T, CodecErro
     postcard::from_bytes(bytes).map_err(CodecError::Decode)
 }
 
+/// Decode one postcard value from the front of `bytes`, returning it and the
+/// unconsumed trailing slice without allocating beyond the value itself.
+pub fn decode_prefix<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> Result<(T, &'de [u8]), CodecError> {
+    postcard::take_from_bytes(bytes).map_err(CodecError::Decode)
+}
+
 // ── Control opcodes (envelope `op` field within CLASS_DISPLAY) ────────
 
 /// Control opcodes — host shim handles directly. Bundles cannot define

@@ -1100,8 +1100,8 @@ fn from_broker(
                 };
                 state.lock().unwrap().remote.set(slots);
             }
-            Msg::StreamWant { ticket, base, .. } => {
-                if let Err(e) = state.lock().unwrap().remote.want(local, ticket, base) {
+            Msg::StreamWant { ticket, base, features, .. } => {
+                if let Err(e) = state.lock().unwrap().remote.want(local, ticket, base, features) {
                     return log::warn!("fresco-renderer: {e}");
                 }
             }

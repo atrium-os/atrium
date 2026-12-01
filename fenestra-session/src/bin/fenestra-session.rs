@@ -186,8 +186,9 @@ async fn run(link: std::os::unix::net::UnixStream, mut how: MintBy, bind: String
                         let stats = Arc::new(ViewerStats::default());
                         let r = serve(hc, src, wake, stats.clone()).await;
                         eprintln!(
-                            "fenestra-session: viewer {conn} gone ({}): frames {} wholes {} bytes {} acks {} resumed {} resent {} inputs {} dropped {}",
+                            "fenestra-session: viewer {conn} gone ({}): features {:#x} frames {} wholes {} bytes {} acks {} resumed {} resent {} inputs {} dropped {}",
                             r.err().map_or("closed".to_string(), |e| e.to_string()),
+                            stats.negotiated_features.load(std::sync::atomic::Ordering::Relaxed),
                             stats.frames.load(std::sync::atomic::Ordering::Relaxed),
                             stats.wholes.load(std::sync::atomic::Ordering::Relaxed),
                             stats.bytes.load(std::sync::atomic::Ordering::Relaxed),

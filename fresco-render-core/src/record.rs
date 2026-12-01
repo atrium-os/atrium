@@ -348,7 +348,7 @@ pub fn replay(events: &[Event], viewers: usize, drop_acks: f64, seed: u64) -> Re
                             continue;
                         }
                         let mut out = Vec::new();
-                        let d = s.writer.diff(st, &scene, v.host_has, &mut out);
+                        let d = s.writer.diff_for(st, &scene, v.host_has, v.reader.supported_features(), &mut out);
                         if !out.is_empty() {
                             rep.frames_sent += 1;
                             rep.whole_sent += usize::from(d.whole);

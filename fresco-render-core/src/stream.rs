@@ -83,9 +83,13 @@ pub const MAX_GONE: usize = 4096;
 const SLOT_VERSIONS: usize = 64;
 
 const BEGIN_LEN: usize = 32;
-// Old readers require exactly BEGIN_LEN and refuse a mesh frame before
-// applying it. Plain 2D frames retain their original encoding.
-const FEATURE_MESH_VIEW: u32 = 1;
+/// Scene-stream feature bit enabling retained 3D meshes (`ATRIUM_CORE_MESH`,
+/// `ATRIUM_CORE_MESH_VIEW`) and the extended `BEGIN` feature word.
+pub const FEATURE_MESH_VIEW: u32 = 1;
+/// Features supported by this host/viewer implementation.
+pub const HOST_FEATURES: u32 = FEATURE_MESH_VIEW;
+/// Bitmask of all defined stream feature bits.
+pub const KNOWN_FEATURES: u32 = FEATURE_MESH_VIEW;
 
 /// The ops a stream may carry. Nothing else reaches the viewer's frontend:
 /// no window management, text, video, display or input ops.
@@ -240,6 +244,10 @@ fn hash_ops(ops: &[(u32, Vec<u8>)]) -> u64 {
     h.finish()
 }
 
+fn is_mesh_node(st: &WindowSceneState, id: u32) -> bool {
+    st.mesh_nodes.contains_key(&id) || st.mesh_views.contains_key(&id)
+}
+
 struct SlotRec {
     changed: u64,
     /// `(version, upload generation)`, oldest first.
@@ -250,15 +258,18 @@ struct SlotRec {
 pub struct Writer {
     epoch: u64,
     version: u64,
-    /// Node id to (hash of its canonical ops, version it last changed).
-    nodes: HashMap<u32, (u64, u64)>,
-    gone: HashMap<u32, u64>,
+    /// Node id to `(hash of canonical ops, version last changed,
+    /// version last changed for non-mesh peers, currently a mesh/view node)`.
+    nodes: HashMap<u32, (u64, u64, u64, bool)>,
+    /// Removed node id to `(version removed, whether a 2D-only peer may hold it)`.
+    gone: HashMap<u32, (u64, bool)>,
     slots: HashMap<u32, SlotRec>,
     slots_gone: HashMap<u32, u64>,
     /// A viewer acknowledged before this is sent a whole state (removals
     /// before it are forgotten).
     horizon: u64,
     size: (u32, u32),
+    size_ver: u64,
 }
 
 /// What [`Writer::diff`] sent.
@@ -285,6 +296,7 @@ impl Writer {
             slots_gone: HashMap::new(),
             horizon: 0,
             size: (0, 0),
+            size_ver: 0,
         }
     }
 
@@ -302,19 +314,30 @@ impl Writer {
     /// did (the version then went up by one).
     pub fn update(&mut self, st: &WindowSceneState, scene: &SceneState, size: (u32, u32)) -> bool {
         let v = self.version + 1;
-        let mut changed = size != self.size;
-        self.size = size;
+        let size_moved = size != self.size;
+        let mut changed = size_moved;
+        if size_moved {
+            self.size = size;
+            self.size_ver = v;
+        }
         let ids = all_nodes(st);
         for &id in &ids {
+            let is_mesh = is_mesh_node(st, id);
             let h = hash_ops(&node_ops(st, id));
             match self.nodes.get_mut(&id) {
                 Some(e) if e.0 == h => {}
                 Some(e) => {
-                    *e = (h, v);
+                    if !is_mesh || !e.3 {
+                        e.2 = v;
+                    }
+                    e.0 = h;
+                    e.1 = v;
+                    e.3 = is_mesh;
                     changed = true;
                 }
                 None => {
-                    self.nodes.insert(id, (h, v));
+                    let non_mesh_ver = if is_mesh { 0 } else { v };
+                    self.nodes.insert(id, (h, v, non_mesh_ver, is_mesh));
                     self.gone.remove(&id);
                     changed = true;
                 }
@@ -322,10 +345,10 @@ impl Writer {
         }
         let before = self.nodes.len();
         let gone = &mut self.gone;
-        self.nodes.retain(|id, _| {
+        self.nodes.retain(|id, e| {
             let keep = ids.contains(id);
             if !keep {
-                gone.insert(*id, v);
+                gone.insert(*id, (v, e.2 > 0));
             }
             keep
         });
@@ -365,22 +388,41 @@ impl Writer {
 
     /// Forget the oldest removals past [`MAX_GONE`].
     fn prune(&mut self) {
-        for map in [&mut self.gone, &mut self.slots_gone] {
-            if map.len() <= MAX_GONE {
-                continue;
-            }
-            let mut vs: Vec<u64> = map.values().copied().collect();
+        if self.gone.len() > MAX_GONE {
+            let mut vs: Vec<u64> = self.gone.values().map(|&(v, _)| v).collect();
             vs.sort_unstable();
             let cut = vs[vs.len() - MAX_GONE];
-            map.retain(|_, v| *v > cut);
+            self.gone.retain(|_, (v, _)| *v > cut);
+            self.horizon = self.horizon.max(cut);
+        }
+        if self.slots_gone.len() > MAX_GONE {
+            let mut vs: Vec<u64> = self.slots_gone.values().copied().collect();
+            vs.sort_unstable();
+            let cut = vs[vs.len() - MAX_GONE];
+            self.slots_gone.retain(|_, v| *v > cut);
             self.horizon = self.horizon.max(cut);
         }
     }
 
     /// The records that bring a viewer holding `acked` (of this writer's
-    /// epoch; `None` for nothing) to the current version, appended to
-    /// `out`. Nothing is written when the viewer is current.
+    /// epoch; `None` for nothing) to the current version, without optional
+    /// feature extensions (2D-only baseline).
     pub fn diff(&self, st: &WindowSceneState, scene: &SceneState, acked: Option<(u64, u64)>, out: &mut Vec<u8>) -> DiffStats {
+        self.diff_for(st, scene, acked, 0, out)
+    }
+
+    /// The records that bring a viewer holding `acked` (of this writer's
+    /// epoch; `None` for nothing) with negotiated `peer_features` to the
+    /// current version, appended to `out`. Retained-3D mesh frames are emitted
+    /// only when `peer_features & FEATURE_MESH_VIEW != 0`.
+    pub fn diff_for(
+        &self,
+        st: &WindowSceneState,
+        scene: &SceneState,
+        acked: Option<(u64, u64)>,
+        peer_features: u32,
+        out: &mut Vec<u8>,
+    ) -> DiffStats {
         let start = out.len();
         let mut stats = DiffStats::default();
         let a = match acked {
@@ -390,15 +432,26 @@ impl Writer {
         if a == Some(self.version) {
             return stats;
         }
+        let mesh_ok = (peer_features & FEATURE_MESH_VIEW) != 0;
         stats.whole = a.is_none();
         let after = |ver: u64| a.is_none_or(|a| ver > a);
+        if !mesh_ok && a.is_some() {
+            let any_2d = after(self.size_ver)
+                || self.slots.values().any(|r| after(r.changed))
+                || self.slots_gone.values().any(|&v| after(v))
+                || self.gone.values().any(|&(v, had_2d)| had_2d && after(v))
+                || self.nodes.values().any(|e| after(e.2));
+            if !any_2d {
+                return DiffStats::default();
+            }
+        }
         let mut begin = [0u8; BEGIN_LEN];
         begin[0..8].copy_from_slice(&self.epoch.to_le_bytes());
         begin[8..16].copy_from_slice(&a.unwrap_or(0).to_le_bytes());
         begin[16..24].copy_from_slice(&self.version.to_le_bytes());
         begin[24..28].copy_from_slice(&self.size.0.to_le_bytes());
         begin[28..32].copy_from_slice(&self.size.1.to_le_bytes());
-        if st.mesh_nodes.is_empty() && st.mesh_views.is_empty() {
+        if !mesh_ok || (st.mesh_nodes.is_empty() && st.mesh_views.is_empty()) {
             record(out, tag::BEGIN, &[&begin]);
         } else {
             record(out, tag::BEGIN, &[&begin, &FEATURE_MESH_VIEW.to_le_bytes()]);
@@ -466,14 +519,32 @@ impl Writer {
             }
         };
         if a.is_some() {
-            let mut gone: Vec<u32> = self.gone.iter().filter(|(_, v)| after(**v)).map(|(id, _)| *id).collect();
+            let mut gone: Vec<u32> = self
+                .gone
+                .iter()
+                .filter(|(_, (v, had_2d))| after(*v) && (mesh_ok || *had_2d))
+                .map(|(id, _)| *id)
+                .collect();
             gone.sort_unstable();
             for id in gone {
                 clear(out, id);
                 stats.clears += 1;
             }
         }
-        let mut changed: Vec<u32> = self.nodes.iter().filter(|(_, e)| after(e.1)).map(|(id, _)| *id).collect();
+        let mut changed: Vec<u32> = self
+            .nodes
+            .iter()
+            .filter(|(id, e)| {
+                if mesh_ok {
+                    after(e.1)
+                } else if a.is_none() {
+                    !is_mesh_node(st, **id)
+                } else {
+                    after(e.2)
+                }
+            })
+            .map(|(id, _)| *id)
+            .collect();
         changed.sort_unstable();
         let (mut groups, leaves): (Vec<u32>, Vec<u32>) = changed.into_iter().partition(|id| st.group_nodes.contains_key(id));
         if a.is_some() {
@@ -509,6 +580,9 @@ impl Writer {
         // Leaves, then their places (a place names a group set above).
         let mut places = Vec::new();
         for &id in &leaves {
+            if !mesh_ok && is_mesh_node(st, id) {
+                continue;
+            }
             for (op_id, params) in node_ops(st, id) {
                 if op_id == scene_ops::ATRIUM_CORE_PLACE {
                     places.push((id, params));
@@ -582,6 +656,7 @@ struct Begin {
     base: u64,
     version: u64,
     size: (u32, u32),
+    features: u32,
 }
 
 /// What a reader has done, for gates and the viewer's status.
@@ -597,6 +672,7 @@ pub struct Reader {
     /// The local window the stream draws in, owned by `client`.
     window: u16,
     client: u8,
+    supported_features: u32,
     buf: Vec<u8>,
     frame: Option<Begin>,
     pending: Vec<(u8, Vec<u8>)>,
@@ -611,11 +687,18 @@ pub struct Reader {
 
 impl Reader {
     /// A reader for the local `window`, which `client` owns in the
-    /// frontend it will be given.
+    /// frontend it will be given, supporting all [`HOST_FEATURES`].
     pub fn new(window: u16, client: u8) -> Reader {
+        Self::with_features(window, client, HOST_FEATURES)
+    }
+
+    /// A reader for `window` restricted to `supported_features` (use `0` for
+    /// a 2D-only / legacy peer).
+    pub fn with_features(window: u16, client: u8, supported_features: u32) -> Reader {
         Reader {
             window,
             client,
+            supported_features,
             buf: Vec::new(),
             frame: None,
             pending: Vec::new(),
@@ -625,6 +708,14 @@ impl Reader {
             size: (0, 0),
             stats: ReaderStats::default(),
         }
+    }
+
+    pub fn supported_features(&self) -> u32 {
+        self.supported_features
+    }
+
+    pub fn set_supported_features(&mut self, supported_features: u32) {
+        self.supported_features = supported_features;
     }
 
     /// The stream started again (a new connection): bytes of a record cut
@@ -691,9 +782,6 @@ impl Reader {
                 if self.frame.is_some() {
                     return Err(StreamError::Framing("BEGIN inside a frame"));
                 }
-                if body.len() != BEGIN_LEN && body.get(BEGIN_LEN..) != Some(&FEATURE_MESH_VIEW.to_le_bytes()) {
-                    return Err(StreamError::Framing("BEGIN of the wrong length"));
-                }
                 let u64_at = |i: usize| {
                     let mut b = [0u8; 8];
                     b.copy_from_slice(&body[i..i + 8]);
@@ -704,7 +792,21 @@ impl Reader {
                     b.copy_from_slice(&body[i..i + 4]);
                     u32::from_le_bytes(b)
                 };
-                let b = Begin { epoch: u64_at(0), base: u64_at(8), version: u64_at(16), size: (u32_at(24), u32_at(28)) };
+                let features = match body.len() {
+                    BEGIN_LEN => 0,
+                    n if n == BEGIN_LEN + 4 => {
+                        let f = u32_at(BEGIN_LEN);
+                        if f == 0 {
+                            return Err(StreamError::Framing("BEGIN of the wrong length"));
+                        }
+                        f
+                    }
+                    _ => return Err(StreamError::Framing("BEGIN of the wrong length")),
+                };
+                if features & !self.supported_features != 0 {
+                    return Err(StreamError::Framing("unsupported stream features"));
+                }
+                let b = Begin { epoch: u64_at(0), base: u64_at(8), version: u64_at(16), size: (u32_at(24), u32_at(28)), features };
                 if b.size.0 > MAX_DIM || b.size.1 > MAX_DIM {
                     return Err(StreamError::Framing("window larger than a stream may declare"));
                 }
@@ -790,6 +892,45 @@ impl Reader {
             };
             if !STREAM_OPS.contains(&op) {
                 return Err(StreamError::Op(op));
+            }
+            if op == control::OP_SCENE_NODE_SET {
+                let Ok((_, rest)) = fresco_protocol::decode_prefix::<u32>(&body[2..]) else {
+                    return Err(StreamError::Framing("malformed SCENE_NODE_SET"));
+                };
+                let Ok((op_id, rest)) = fresco_protocol::decode_prefix::<u32>(rest) else {
+                    return Err(StreamError::Framing("malformed SCENE_NODE_SET"));
+                };
+                let Ok((params_len, params_bytes)) = fresco_protocol::decode_prefix::<usize>(rest) else {
+                    return Err(StreamError::Framing("malformed SCENE_NODE_SET"));
+                };
+                if params_bytes.len() != params_len {
+                    return Err(StreamError::Framing("malformed SCENE_NODE_SET"));
+                }
+                match op_id {
+                    scene_ops::ATRIUM_CORE_MESH => {
+                        if self.frame.is_none_or(|b| (b.features & FEATURE_MESH_VIEW) == 0) {
+                            return Err(StreamError::Framing("mesh op without negotiated mesh feature"));
+                        }
+                        if params_len > fresco_protocol::mesh::MAX_MESH_WIRE {
+                            return Err(StreamError::TooBig);
+                        }
+                        if fresco_protocol::mesh::MeshParams::from_wire(params_bytes).is_none() {
+                            return Err(StreamError::Framing("malformed mesh op"));
+                        }
+                    }
+                    scene_ops::ATRIUM_CORE_MESH_VIEW => {
+                        if self.frame.is_none_or(|b| (b.features & FEATURE_MESH_VIEW) == 0) {
+                            return Err(StreamError::Framing("mesh view op without negotiated mesh feature"));
+                        }
+                        if params_len > fresco_protocol::mesh::MAX_MESH_VIEW_WIRE {
+                            return Err(StreamError::TooBig);
+                        }
+                        if fresco_protocol::mesh::MeshViewParams::from_wire(params_bytes).is_none() {
+                            return Err(StreamError::Framing("malformed mesh view op"));
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         self.pending_bytes += body.len();

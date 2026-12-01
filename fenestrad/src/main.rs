@@ -274,7 +274,7 @@ impl Relay {
                         }
                     }
                 }
-                Rec::Want { window, ticket, base } => {
+                Rec::Want { window, ticket, base, features } => {
                     if s.wants >= MAX_WANTS {
                         return "too many wants outstanding".into();
                     }
@@ -286,7 +286,7 @@ impl Relay {
                     let ours = t.next;
                     t.tickets.insert(ours, (id, ticket));
                     drop(t);
-                    if let Err(e) = self.to_frescod(&Rec::Want { window, ticket: ours, base }) {
+                    if let Err(e) = self.to_frescod(&Rec::Want { window, ticket: ours, base, features }) {
                         die(format!("frescod: {e}"));
                     }
                 }

@@ -1331,45 +1331,66 @@ impl EnvelopeFrontend {
         -> Result<Vec<Outbound>, DispatchError>
     {
         let win_id = self.check_routable(msg)?;
-        let p: SceneNodeSetPayload = decode(&msg.payload)
+        // Bound mesh and mesh-view payloads before postcard allocates `params`.
+        let (node_id, rest) = fresco_protocol::decode_prefix::<u32>(&msg.payload)
             .map_err(|_| DispatchError::BadPayload)?;
+        let (op_id, rest) = fresco_protocol::decode_prefix::<u32>(rest)
+            .map_err(|_| DispatchError::BadPayload)?;
+        let (params_len, params_bytes) = fresco_protocol::decode_prefix::<usize>(rest)
+            .map_err(|_| DispatchError::BadPayload)?;
+        if params_bytes.len() != params_len {
+            return Err(DispatchError::BadPayload);
+        }
+        match op_id {
+            scene_ops::ATRIUM_CORE_MESH
+                if params_len > fresco_protocol::mesh::MAX_MESH_WIRE =>
+            {
+                return Err(DispatchError::BadPayload);
+            }
+            scene_ops::ATRIUM_CORE_MESH_VIEW
+                if params_len > fresco_protocol::mesh::MAX_MESH_VIEW_WIRE =>
+            {
+                return Err(DispatchError::BadPayload);
+            }
+            _ => {}
+        }
         let writer = self.current_client;
         /* A node that would pass the client's budget is not applied
          * (crate::budget). FILL_TRANSFORM, GLYPH_TURN and PLACE change a node that is
          * there already and add nothing that grows. */
         // Retained geometry is scoped to an app-owned window.
-        if win_id == 0 && matches!(p.op_id, scene_ops::ATRIUM_CORE_MESH | scene_ops::ATRIUM_CORE_MESH_VIEW) {
+        if win_id == 0 && matches!(op_id, scene_ops::ATRIUM_CORE_MESH | scene_ops::ATRIUM_CORE_MESH_VIEW) {
             return Err(DispatchError::Forbidden);
         }
-        let charged = !matches!(p.op_id, scene_ops::ATRIUM_CORE_FILL_TRANSFORM | scene_ops::ATRIUM_CORE_PLACE | scene_ops::ATRIUM_TEXT_GLYPH_TURN);
-        let bytes = crate::budget::node_bytes(p.params.len());
+        let charged = !matches!(op_id, scene_ops::ATRIUM_CORE_FILL_TRANSFORM | scene_ops::ATRIUM_CORE_PLACE | scene_ops::ATRIUM_TEXT_GLYPH_TURN);
+        let bytes = crate::budget::node_bytes(params_len);
         if charged {
-            if let Err(refusal) = self.admit_node(writer, win_id, p.node_id, bytes) {
+            if let Err(refusal) = self.admit_node(writer, win_id, node_id, bytes) {
                 return Ok(refusal);
             }
         }
         let s = self.ensure_window_state(win_id);
-        match p.op_id {
+        match op_id {
             scene_ops::ATRIUM_CORE_RECT => {
-                let inner: RectParams = decode(&p.params)
+                let inner: RectParams = decode(params_bytes)
                     .map_err(|_| DispatchError::BadPayload)?;
-                s.leaf_replaces(p.node_id);
-                s.rect_nodes.insert(p.node_id, inner);
+                s.leaf_replaces(node_id);
+                s.rect_nodes.insert(node_id, inner);
             }
             scene_ops::ATRIUM_CORE_TEXTURE => {
-                let inner: TextureParams = decode(&p.params)
+                let inner: TextureParams = decode(params_bytes)
                     .map_err(|_| DispatchError::BadPayload)?;
-                s.leaf_replaces(p.node_id);
-                s.texture_nodes.insert(p.node_id, inner);
+                s.leaf_replaces(node_id);
+                s.texture_nodes.insert(node_id, inner);
             }
             scene_ops::ATRIUM_CORE_PATH => {
-                let inner: PathParams = decode(&p.params)
+                let inner: PathParams = decode(params_bytes)
                     .map_err(|_| DispatchError::BadPayload)?;
-                s.leaf_replaces(p.node_id);
-                s.path_nodes.insert(p.node_id, inner);
+                s.leaf_replaces(node_id);
+                s.path_nodes.insert(node_id, inner);
             }
             scene_ops::ATRIUM_TEXT_GLYPH_RUN => {
-                let mut inner: GlyphRunParams = decode(&p.params)
+                let mut inner: GlyphRunParams = decode(params_bytes)
                     .map_err(|_| DispatchError::BadPayload)?;
                 // A client's colour glyphs (emoji in app-shaped text) are
                 // on its atlas's colour twin, which this window must have
@@ -1380,74 +1401,75 @@ impl EnvelopeFrontend {
                         g.atlas_u &= !fresco_protocol::GLYPH_COLOR;
                     }
                 }
-                s.leaf_replaces(p.node_id);
-                s.glyph_run_nodes.insert(p.node_id, inner);
+                s.leaf_replaces(node_id);
+                s.glyph_run_nodes.insert(node_id, inner);
             }
             scene_ops::ATRIUM_CORE_FILL => {
-                let inner: FillParams = decode(&p.params)
+                let inner: FillParams = decode(params_bytes)
                     .map_err(|_| DispatchError::BadPayload)?;
                 inner.validate().map_err(|e| {
-                    log::debug!("SCENE_NODE_SET fill {}: {e}", p.node_id);
+                    log::debug!("SCENE_NODE_SET fill {}: {e}", node_id);
                     DispatchError::BadPayload
                 })?;
-                s.leaf_replaces(p.node_id);
-                s.fill_nodes.insert(p.node_id, inner);
+                s.leaf_replaces(node_id);
+                s.fill_nodes.insert(node_id, inner);
             }
             scene_ops::ATRIUM_CORE_MESH => {
-                let mesh = fresco_protocol::mesh::MeshParams::from_wire(&p.params)
+                let mesh = fresco_protocol::mesh::MeshParams::from_wire(params_bytes)
                     .ok_or(DispatchError::BadPayload)?;
-                s.leaf_replaces(p.node_id);
+                s.leaf_replaces(node_id);
                 // Geometry is a resource, so a replaced drawable loses its placement.
-                s.placements.remove(&p.node_id);
-                s.mesh_nodes.insert(p.node_id, mesh);
+                s.placements.remove(&node_id);
+                s.mesh_nodes.insert(node_id, mesh);
             }
             scene_ops::ATRIUM_CORE_MESH_VIEW => {
-                let view: fresco_protocol::mesh::MeshViewParams = decode(&p.params)
-                    .map_err(|_| DispatchError::BadPayload)?;
-                if !view.valid() || (s.mesh_views.len() >= fresco_protocol::mesh::MAX_VIEWS
-                    && !s.mesh_views.contains_key(&p.node_id)) {
+                let view = fresco_protocol::mesh::MeshViewParams::from_wire(params_bytes)
+                    .ok_or(DispatchError::BadPayload)?;
+                if s.mesh_views.len() >= fresco_protocol::mesh::MAX_VIEWS
+                    && !s.mesh_views.contains_key(&node_id)
+                {
                     return Err(DispatchError::BadPayload);
                 }
-                s.leaf_replaces(p.node_id);
-                s.mesh_views.insert(p.node_id, view);
+                s.leaf_replaces(node_id);
+                s.mesh_views.insert(node_id, view);
             }
             scene_ops::ATRIUM_CORE_FILL_TRANSFORM => {
-                let t: FillTransformParams = decode(&p.params)
+                let t: FillTransformParams = decode(params_bytes)
                     .map_err(|_| DispatchError::BadPayload)?;
                 t.validate().map_err(|_| DispatchError::BadPayload)?;
                 /* Only an existing fill changes; geometry is kept. */
-                let f = s.fill_nodes.get_mut(&p.node_id).ok_or(DispatchError::BadPayload)?;
+                let f = s.fill_nodes.get_mut(&node_id).ok_or(DispatchError::BadPayload)?;
                 f.transform = t.transform;
                 f.opacity = t.opacity;
                 f.clip = t.clip;
             }
             scene_ops::ATRIUM_TEXT_GLYPH_TURN => {
-                let t: fresco_protocol::GlyphTurnParams = decode(&p.params)
+                let t: fresco_protocol::GlyphTurnParams = decode(params_bytes)
                     .map_err(|_| DispatchError::BadPayload)?;
                 t.validate().map_err(|_| DispatchError::BadPayload)?;
                 /* Only an existing glyph run turns. */
-                if !s.glyph_run_nodes.contains_key(&p.node_id) {
+                if !s.glyph_run_nodes.contains_key(&node_id) {
                     return Err(DispatchError::BadPayload);
                 }
                 if t.turn == fresco_protocol::GlyphTurnParams::UPRIGHT {
-                    s.glyph_turns.remove(&p.node_id);
+                    s.glyph_turns.remove(&node_id);
                 } else {
-                    s.glyph_turns.insert(p.node_id, t.turn);
+                    s.glyph_turns.insert(node_id, t.turn);
                 }
             }
             scene_ops::ATRIUM_CORE_GROUP => {
-                let g: fresco_protocol::GroupParams = decode(&p.params)
+                let g: fresco_protocol::GroupParams = decode(params_bytes)
                     .map_err(|_| DispatchError::BadPayload)?;
-                s.set_group(p.node_id, g, writer).map_err(|e| {
-                    log::debug!("SCENE_NODE_SET group {}: {e:?}", p.node_id);
+                s.set_group(node_id, g, writer).map_err(|e| {
+                    log::debug!("SCENE_NODE_SET group {}: {e:?}", node_id);
                     DispatchError::BadPayload
                 })?;
             }
             scene_ops::ATRIUM_CORE_PLACE => {
-                let pl: fresco_protocol::PlaceParams = decode(&p.params)
+                let pl: fresco_protocol::PlaceParams = decode(params_bytes)
                     .map_err(|_| DispatchError::BadPayload)?;
-                s.place(p.node_id, pl, writer).map_err(|e| {
-                    log::debug!("SCENE_NODE_SET place {}: {e:?}", p.node_id);
+                s.place(node_id, pl, writer).map_err(|e| {
+                    log::debug!("SCENE_NODE_SET place {}: {e:?}", node_id);
                     DispatchError::BadPayload
                 })?;
             }
@@ -1462,11 +1484,11 @@ impl EnvelopeFrontend {
         }
         /* GROUP and PLACE check the writer of the nodes they touch
          * before recording one (command::groups). */
-        if !matches!(p.op_id, scene_ops::ATRIUM_CORE_GROUP | scene_ops::ATRIUM_CORE_PLACE) {
-            s.node_writers.insert(p.node_id, writer);
+        if !matches!(op_id, scene_ops::ATRIUM_CORE_GROUP | scene_ops::ATRIUM_CORE_PLACE) {
+            s.node_writers.insert(node_id, writer);
         }
         if charged {
-            s.node_ledger.charge(p.node_id, writer, bytes);
+            s.node_ledger.charge(node_id, writer, bytes);
         }
         Ok(Vec::new())
     }
@@ -3250,6 +3272,74 @@ mod tests {
             Err(DispatchError::NotOwner) => {}
             other => panic!("expected NotOwner, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn mesh_and_view_ops_enforce_bounds_before_accepting() {
+        use fresco_protocol::mesh::{MeshParams, MeshViewParams, MAX_MESH_VIEW_WIRE, MAX_MESH_WIRE, MAX_VIEWS};
+        let mut f = fixture();
+        let create = WindowCreatePayload {
+            width: 192, height: 128, title: "".into(),
+            hints: WindowHints::default(),
+            parent_window_id: 0,
+        };
+        let out = f.dispatch(&msg(control::OP_WINDOW_CREATE, 0, encode(&create).unwrap()), 1).expect("create");
+        let win: u16 = decode::<u32>(&out[0].payload).unwrap() as u16;
+
+        // Oversized mesh params declared on wire (even if truncated or padded).
+        let bad_mesh = encode(&SceneNodeSetPayload {
+            node_id: 1,
+            op_id: scene_ops::ATRIUM_CORE_MESH,
+            params: vec![0u8; MAX_MESH_WIRE + 1],
+        }).unwrap();
+        assert!(matches!(f.dispatch(&msg(control::OP_SCENE_NODE_SET, win, bad_mesh), 1), Err(DispatchError::BadPayload)));
+
+        // Oversized mesh view params declared on wire.
+        let bad_view = encode(&SceneNodeSetPayload {
+            node_id: 2,
+            op_id: scene_ops::ATRIUM_CORE_MESH_VIEW,
+            params: vec![0u8; MAX_MESH_VIEW_WIRE + 1],
+        }).unwrap();
+        assert!(matches!(f.dispatch(&msg(control::OP_SCENE_NODE_SET, win, bad_view), 1), Err(DispatchError::BadPayload)));
+
+        // Valid mesh + view with trailing byte in SceneNodeSetPayload must be rejected.
+        let valid_mesh = MeshParams {
+            positions: vec![[0., 0., 1.], [1., 0., 1.], [0., 1., 1.]],
+            triangles: vec![[0, 1, 2]],
+        };
+        let mut with_trailing = encode(&SceneNodeSetPayload {
+            node_id: 1,
+            op_id: scene_ops::ATRIUM_CORE_MESH,
+            params: encode(&valid_mesh).unwrap(),
+        }).unwrap();
+        with_trailing.push(0xAA);
+        assert!(matches!(f.dispatch(&msg(control::OP_SCENE_NODE_SET, win, with_trailing), 1), Err(DispatchError::BadPayload)));
+        assert!(f.window_state(u32::from(win)).map_or(true, |s| s.mesh_nodes.is_empty()));
+
+        // Valid mesh accepted; up to MAX_VIEWS views accepted; MAX_VIEWS + 1 refused.
+        f.dispatch(&msg(control::OP_SCENE_NODE_SET, win, encode(&SceneNodeSetPayload {
+            node_id: 1,
+            op_id: scene_ops::ATRIUM_CORE_MESH,
+            params: encode(&valid_mesh).unwrap(),
+        }).unwrap()), 1).unwrap();
+        let view = MeshViewParams {
+            mesh: 1,
+            clip_from_mesh: [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]],
+            viewport: [0., 0., 192., 128.],
+            color: [1., 0., 0., 1.],
+        };
+        for id in 10..10 + MAX_VIEWS as u32 {
+            f.dispatch(&msg(control::OP_SCENE_NODE_SET, win, encode(&SceneNodeSetPayload {
+                node_id: id,
+                op_id: scene_ops::ATRIUM_CORE_MESH_VIEW,
+                params: encode(&view).unwrap(),
+            }).unwrap()), 1).unwrap();
+        }
+        assert!(matches!(f.dispatch(&msg(control::OP_SCENE_NODE_SET, win, encode(&SceneNodeSetPayload {
+            node_id: 999,
+            op_id: scene_ops::ATRIUM_CORE_MESH_VIEW,
+            params: encode(&view).unwrap(),
+        }).unwrap()), 1), Err(DispatchError::BadPayload)));
     }
 }
 

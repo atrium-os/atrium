@@ -76,8 +76,8 @@ fn samples() -> Vec<Msg> {
         Msg::StreamData { window: 3, ticket: 9, slot: 1, len: 4 << 20 },
         Msg::StreamEnd { window: 3, ticket: 9, now: Some((0xdead_beef_0123_4567, 42)) },
         Msg::StreamEnd { window: 3, ticket: 10, now: None },
-        Msg::StreamWant { window: 3, ticket: 11, base: Some((1, u64::MAX)) },
-        Msg::StreamWant { window: 3, ticket: 12, base: None },
+        Msg::StreamWant { window: 3, ticket: 11, base: Some((1, u64::MAX)), features: 1 },
+        Msg::StreamWant { window: 3, ticket: 12, base: None, features: 0 },
         Msg::Remote { on: true, bytes: 4 << 20 },
         Msg::Remote { on: false, bytes: 0 },
         Msg::StreamDone { slot: 1 },
@@ -133,9 +133,10 @@ fn output_import_and_retire_records_are_bounded() {
 fn stream_records_are_bounded() {
     // A version word without its flag, a third slot, a global record
     // naming a window: each refused.
-    let mut b = Msg::StreamWant { window: 3, ticket: 1, base: None }.encode();
+    let mut b = Msg::StreamWant { window: 3, ticket: 1, base: None, features: 0 }.encode();
     b[16] = 1;
     assert!(Msg::decode(&b).is_err());
+    assert!(Msg::decode(&Msg::StreamWant { window: 3, ticket: 1, base: None, features: 2 }.encode()).is_err());
     let mut b = Msg::StreamData { window: 3, ticket: 1, slot: 0, len: 1 }.encode();
     b[12] = 2;
     assert!(Msg::decode(&b).is_err());
@@ -143,7 +144,7 @@ fn stream_records_are_bounded() {
     b[4] = 1;
     assert!(Msg::decode(&b).is_err());
     assert!(Msg::StreamEnd { window: 1, ticket: 0, now: None }.from_renderer());
-    assert!(!Msg::StreamWant { window: 1, ticket: 0, base: None }.from_renderer());
+    assert!(!Msg::StreamWant { window: 1, ticket: 0, base: None, features: 0 }.from_renderer());
 }
 
 #[test]

@@ -84,6 +84,10 @@ struct MeshApp {
 }
 
 impl Source for MeshApp {
+    fn features(&self) -> u32 {
+        fresco_render_core::stream::FEATURE_MESH_VIEW
+    }
+
     fn windows(&self) -> Result<Vec<u32>, WireError> {
         self.host.windows()
     }
@@ -92,8 +96,9 @@ impl Source for MeshApp {
         &self,
         win: u32,
         base: Option<(u64, u64)>,
+        features: u32,
     ) -> Result<Option<(Vec<u8>, (u64, u64))>, WireError> {
-        self.host.diff(win, base).await
+        self.host.diff(win, base, features).await
     }
 
     fn input(&self, event: Input) {
@@ -236,7 +241,13 @@ async fn run() {
             assert_eq!(local.generation, generation);
             let state = local.fe.window_state(u32::from(win)).unwrap();
             assert!(writer.update(state, &local.scene, (WIDTH, HEIGHT)));
-            let diff = writer.diff(state, &local.scene, held, &mut Vec::new());
+            let diff = writer.diff_for(
+                state,
+                &local.scene,
+                held,
+                fresco_render_core::stream::FEATURE_MESH_VIEW,
+                &mut Vec::new(),
+            );
             assert_eq!(diff.whole, frame == 0);
             assert_eq!(diff.nodes, if frame == 0 { 2 } else { 1 });
             assert_eq!(diff.blobs + diff.regions, 0);
@@ -295,10 +306,248 @@ async fn run() {
         update_sizes.iter().min().unwrap(),
         update_sizes.iter().max().unwrap()
     );
+    assert_eq!(
+        views.negotiated_features(),
+        fresco_render_core::stream::FEATURE_MESH_VIEW
+    );
+    assert_eq!(
+        stats.negotiated_features.load(Ordering::Acquire),
+        fresco_render_core::stream::FEATURE_MESH_VIEW
+    );
     assert_eq!(stats.inputs.load(Ordering::Acquire), 30);
     assert_eq!(stats.inputs_dropped.load(Ordering::Acquire), 0);
     assert_eq!(stats.wholes.load(Ordering::Acquire), 1);
     assert_eq!(views.errors.load(Ordering::Acquire), 0);
     client.abort();
     service.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_capable_viewer_stays_cleanly_on_2d_over_quic() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let host_key = SessionKey::generate().unwrap();
+        let viewer_key = SessionKey::generate().unwrap();
+        let secret = fenestra_wire::mint::fresh_secret().unwrap();
+        let host = Host::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            &host_key,
+            viewer_key.public(),
+            secret.clone(),
+        )
+        .unwrap();
+        let viewer = Viewer::new(&viewer_key, host_key.public()).unwrap();
+        let addr = host.local_addr().unwrap();
+        let (accepted, connected) = tokio::join!(host.accept(), viewer.connect(addr, &secret));
+        let (fe, win) = record::viewer_window(WIDTH, HEIGHT);
+        let views = Arc::new(Views::with_features(0));
+        let stats = Arc::new(ViewerStats::default());
+        let (wake, rx) = tokio::sync::watch::channel(0);
+        let source = Arc::new(MeshApp {
+            host: Mutex::new(HostScene::new(fe, 456)),
+            window: win,
+            wake,
+            published: Mutex::new(None),
+        });
+        {
+            let mut local = source.host.lock().unwrap();
+            let rect = fresco_protocol::RectParams {
+                x: 4., y: 4., w: 16., h: 16., r: 0., g: 0., b: 1., a: 1., radius: 0.,
+            };
+            set(&mut local, win, 99, scene_ops::ATRIUM_CORE_RECT, encode(&rect).unwrap());
+            set(&mut local, win, MESH, scene_ops::ATRIUM_CORE_MESH, encode(&geometry()).unwrap());
+            set(&mut local, win, CAMERA, scene_ops::ATRIUM_CORE_MESH_VIEW, encode(&camera(0.0)).unwrap());
+            assert!(local.draw());
+            source.wake.send(local.generation).unwrap();
+        }
+        let service = tokio::spawn(fenestra_session::serve(
+            accepted.unwrap().unwrap(),
+            source.clone(),
+            rx,
+            stats.clone(),
+        ));
+        let (_input, inputs) = tokio::sync::mpsc::channel(1);
+        let client = tokio::spawn(fenestra_view::run(
+            connected.unwrap(),
+            views.clone(),
+            Arc::new(tokio::sync::Mutex::new(inputs)),
+        ));
+        while views.frames.load(Ordering::Acquire) < 1 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(views.negotiated_features(), 0);
+        assert_eq!(stats.negotiated_features.load(Ordering::Acquire), 0);
+        assert_eq!(views.errors.load(Ordering::Acquire), 0);
+        let v = views.windows.lock().unwrap().get(&u32::from(win)).unwrap().clone();
+        let bytes_after_initial = views.bytes.load(Ordering::Acquire);
+        {
+            let g = v.lock().unwrap();
+            let st = g.fe.window_state(u32::from(g.reader.window())).unwrap();
+            assert!(st.rect_nodes.contains_key(&99));
+            assert!(st.mesh_nodes.is_empty() && st.mesh_views.is_empty());
+            let (_, _, px, _) = g.raster().unwrap();
+            assert_eq!(px[5 * WIDTH as usize + 5], 0xff00_00ff);
+            assert_eq!(px[60 * WIDTH as usize + 60], 0x0000_0000);
+        }
+        // Moving the 3D camera on the host emits 0 bytes to the 2D-only peer.
+        {
+            let mut local = source.host.lock().unwrap();
+            set(&mut local, win, CAMERA, scene_ops::ATRIUM_CORE_MESH_VIEW, encode(&camera(0.5)).unwrap());
+            assert!(local.draw());
+            source.wake.send(local.generation).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(views.bytes.load(Ordering::Acquire), bytes_after_initial);
+        assert_eq!(views.errors.load(Ordering::Acquire), 0);
+        client.abort();
+        service.abort();
+    })
+    .await
+    .expect("non_capable_viewer_stays_cleanly_on_2d_over_quic");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_viewer_without_capabilities_message_stays_on_2d() {
+    use fenestra_wire::{frame::Msg, scene::{Control, WindowHeader, WINDOW_HEADER_LEN}};
+    use fresco_render_core::{pack::SceneState, stream::{Ack, Reader}};
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let host_key = SessionKey::generate().unwrap();
+        let viewer_key = SessionKey::generate().unwrap();
+        let secret = fenestra_wire::mint::fresh_secret().unwrap();
+        let host = Host::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            &host_key,
+            viewer_key.public(),
+            secret.clone(),
+        )
+        .unwrap();
+        let viewer = Viewer::new(&viewer_key, host_key.public()).unwrap();
+        let addr = host.local_addr().unwrap();
+        let (accepted, connected) = tokio::join!(host.accept(), viewer.connect(addr, &secret));
+        let (fe, win) = record::viewer_window(WIDTH, HEIGHT);
+        let (wake, rx) = tokio::sync::watch::channel(0);
+        let mut hs = HostScene::new(fe, 789);
+        let rect = fresco_protocol::RectParams {
+            x: 1., y: 1., w: 8., h: 8., r: 0., g: 1., b: 0., a: 1., radius: 0.,
+        };
+        set(&mut hs, win, 10, scene_ops::ATRIUM_CORE_RECT, encode(&rect).unwrap());
+        set(&mut hs, win, MESH, scene_ops::ATRIUM_CORE_MESH, encode(&geometry()).unwrap());
+        set(&mut hs, win, CAMERA, scene_ops::ATRIUM_CORE_MESH_VIEW, encode(&camera(0.0)).unwrap());
+        assert!(hs.draw());
+        wake.send(hs.generation).unwrap();
+        let source = Arc::new(Mutex::new(hs));
+        let stats = Arc::new(ViewerStats::default());
+        let service = tokio::spawn(fenestra_session::serve(
+            accepted.unwrap().unwrap(),
+            source,
+            rx,
+            stats.clone(),
+        ));
+        let mut vc = connected.unwrap();
+        // Legacy peer sends Resume directly (no Capabilities frame).
+        vc.control.send(&Msg::App(Control::Resume(Vec::new()).encode())).await.unwrap();
+        let mut uni = vc.conn.accept_uni().await.unwrap();
+        let mut hdr = [0u8; WINDOW_HEADER_LEN];
+        uni.read_exact(&mut hdr).await.unwrap();
+        let _h = WindowHeader::decode(&hdr).unwrap();
+        let (mut vfe, vwin) = record::viewer_window(WIDTH, HEIGHT);
+        let mut vscene = SceneState::default();
+        let mut reader = Reader::with_features(vwin, record::VIEW_CLIENT, 0);
+        loop {
+            let chunk = uni.read_chunk(4096, true).await.unwrap().unwrap();
+            match reader.feed(&mut vfe, &mut vscene, &chunk.bytes).unwrap() {
+                Ack::None => {}
+                Ack::Holds(_, _) => break,
+                Ack::Whole => panic!("unexpected Whole"),
+            }
+        }
+        assert_eq!(stats.negotiated_features.load(Ordering::Acquire), 0);
+        let st = vfe.window_state(u32::from(vwin)).unwrap();
+        assert!(st.rect_nodes.contains_key(&10));
+        assert!(st.mesh_nodes.is_empty() && st.mesh_views.is_empty());
+        // Host must not send Control::Capabilities to a legacy peer that never advertised it.
+        assert!(tokio::time::timeout(Duration::from_millis(50), vc.control.recv()).await.is_err());
+        service.abort();
+    })
+    .await
+    .expect("legacy_viewer_without_capabilities_message_stays_on_2d");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unnegotiated_mesh_or_malformed_frames_from_host_are_refused_over_quic() {
+    use fenestra_wire::{frame::Msg, scene::{Control, WindowHeader}};
+    tokio::time::timeout(Duration::from_secs(20), async {
+        for case in ["unnegotiated_mesh", "oversized_mesh"] {
+            let host_key = SessionKey::generate().unwrap();
+            let viewer_key = SessionKey::generate().unwrap();
+            let secret = fenestra_wire::mint::fresh_secret().unwrap();
+            let host = Host::bind(
+                "127.0.0.1:0".parse().unwrap(),
+                &host_key,
+                viewer_key.public(),
+                secret.clone(),
+            )
+            .unwrap();
+            let viewer = Viewer::new(&viewer_key, host_key.public()).unwrap();
+            let addr = host.local_addr().unwrap();
+            let (accepted, connected) = tokio::join!(host.accept(), viewer.connect(addr, &secret));
+            let mut hc = accepted.unwrap().unwrap();
+            let vc = connected.unwrap();
+            let views = Arc::new(Views::default());
+            let (_input, inputs) = tokio::sync::mpsc::channel(1);
+            let client = tokio::spawn(fenestra_view::run(
+                vc,
+                views.clone(),
+                Arc::new(tokio::sync::Mutex::new(inputs)),
+            ));
+
+            // Receive viewer's Capabilities + Resume.
+            let Msg::App(b) = hc.control.recv().await.unwrap() else { panic!() };
+            assert!(matches!(Control::decode(&b).unwrap(), Control::Capabilities { .. }));
+            let Msg::App(b) = hc.control.recv().await.unwrap() else { panic!() };
+            assert!(matches!(Control::decode(&b).unwrap(), Control::Resume(_)));
+
+            // Host negotiates 0 for unnegotiated_mesh, or FEATURE_MESH_VIEW for oversized_mesh.
+            let caps = if case == "unnegotiated_mesh" {
+                0
+            } else {
+                fresco_render_core::stream::FEATURE_MESH_VIEW
+            };
+            hc.control
+                .send(&Msg::App(Control::Capabilities { features: caps }.encode()))
+                .await
+                .unwrap();
+
+            let mut uni = hc.conn.open_uni().await.unwrap();
+            uni.write_all(&WindowHeader { window: 1, epoch: 1 }.encode()).await.unwrap();
+            let mut stream = Vec::new();
+            let mut begin = [0u8; 32];
+            begin[0..8].copy_from_slice(&1u64.to_le_bytes());
+            begin[16..24].copy_from_slice(&1u64.to_le_bytes());
+            begin[24..28].copy_from_slice(&WIDTH.to_le_bytes());
+            begin[28..32].copy_from_slice(&HEIGHT.to_le_bytes());
+            stream.extend_from_slice(&37u32.to_le_bytes());
+            stream.push(1); // BEGIN
+            stream.extend_from_slice(&begin);
+            stream.extend_from_slice(&fresco_render_core::stream::FEATURE_MESH_VIEW.to_le_bytes());
+            if case == "oversized_mesh" {
+                let payload = encode(&SceneNodeSetPayload {
+                    node_id: MESH,
+                    op_id: scene_ops::ATRIUM_CORE_MESH,
+                    params: vec![0u8; fresco_protocol::mesh::MAX_MESH_WIRE + 1],
+                })
+                .unwrap();
+                let mut op_body = control::OP_SCENE_NODE_SET.to_le_bytes().to_vec();
+                op_body.extend_from_slice(&payload);
+                stream.extend_from_slice(&((1 + op_body.len()) as u32).to_le_bytes());
+                stream.push(2); // OP
+                stream.extend_from_slice(&op_body);
+            }
+            uni.write_all(&stream).await.unwrap();
+            let _ = client.await;
+            assert!(views.errors.load(Ordering::Acquire) >= 1, "case {case} was not refused");
+            assert_eq!(views.frames.load(Ordering::Acquire), 0, "case {case} applied a frame");
+        }
+    })
+    .await
+    .expect("unnegotiated_mesh_or_malformed_frames_from_host_are_refused_over_quic");
 }

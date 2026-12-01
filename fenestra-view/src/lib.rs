@@ -9,7 +9,7 @@
 //! runs in the renderer jail.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -76,7 +76,6 @@ impl View {
 
 /// What the viewer holds, by the host's window id; it outlives
 /// connections.
-#[derive(Default)]
 pub struct Views {
     pub windows: Mutex<BTreeMap<u32, Arc<Mutex<View>>>>,
     pub bytes: AtomicU64,
@@ -99,9 +98,46 @@ pub struct Views {
     output: Mutex<Option<(u32, u32, u32)>>,
     output_moved: tokio::sync::Notify,
     chrome_drawn: Mutex<ChromeDrawn>,
+    /// Scene-stream feature mask advertised by this viewer.
+    supported_features: AtomicU32,
+    /// Feature mask negotiated with the host on the active/latest connection.
+    negotiated_features: AtomicU32,
+}
+
+impl Default for Views {
+    fn default() -> Self {
+        Self::with_features(stream::HOST_FEATURES)
+    }
 }
 
 impl Views {
+    /// Construct a `Views` advertising only `features` (e.g. `0` for a
+    /// non-mesh / 2D-only peer).
+    pub fn with_features(features: u32) -> Self {
+        Self {
+            windows: Mutex::new(BTreeMap::new()),
+            bytes: AtomicU64::new(0),
+            frames: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+            layout: Mutex::new(None),
+            desktop_mode: AtomicBool::new(false),
+            layout_gen: AtomicU64::new(0),
+            chrome: Mutex::new(None),
+            output: Mutex::new(None),
+            output_moved: tokio::sync::Notify::new(),
+            chrome_drawn: Mutex::new(ChromeDrawn::default()),
+            supported_features: AtomicU32::new(features),
+            negotiated_features: AtomicU32::new(0),
+        }
+    }
+
+    pub fn supported_features(&self) -> u32 {
+        self.supported_features.load(Ordering::Relaxed)
+    }
+
+    pub fn negotiated_features(&self) -> u32 {
+        self.negotiated_features.load(Ordering::Relaxed)
+    }
     /// Ask for the host's remote output to be `width` x `height` device
     /// pixels at `scale_milli`, each brought into what the wire takes.
     pub fn set_output(&self, width: u32, height: u32, scale_milli: u32) {
@@ -174,10 +210,14 @@ impl Views {
 /// side of the protocol end the connection (the host is not trusted).
 pub async fn run(hc: HostConn, views: Arc<Views>, input: Inputs) -> Result<(), WireError> {
     let (mut control, mut control_in) = hc.control.split();
+    let supported = views.supported_features();
+    views.negotiated_features.store(0, Ordering::Relaxed);
+    control.send(&Msg::App(Control::Capabilities { features: supported }.encode())).await?;
     control.send(&Msg::App(Control::Resume(views.resume()).encode())).await?;
     if let Some(o) = views.output() {
         control.send(&Msg::App(o.encode())).await?;
     }
+    let (caps_tx, caps_rx) = tokio::sync::watch::channel::<Option<u32>>(if supported == 0 { Some(0) } else { None });
     // The person's input, to the host on the control stream. What came
     // while no connection was up is dropped, never replayed (§8.6): it was
     // meant for a screen the person could not see.
@@ -209,19 +249,44 @@ pub async fn run(hc: HostConn, views: Arc<Views>, input: Inputs) -> Result<(), W
         let views = views.clone();
         let conn_c = conn.clone();
         async move {
+            let mut caps_seen = false;
             loop {
                 match control_in.recv().await {
                     Ok(Msg::App(b)) => match Control::decode(&b)? {
+                        Control::Capabilities { features } => {
+                            if caps_seen {
+                                return Err(WireError::Protocol("duplicate capabilities"));
+                            }
+                            caps_seen = true;
+                            let negotiated = features & supported;
+                            views.negotiated_features.store(negotiated, Ordering::Relaxed);
+                            let _ = caps_tx.send(Some(negotiated));
+                        }
                         Control::Closed(w) => {
+                            if !caps_seen {
+                                caps_seen = true;
+                                views.negotiated_features.store(0, Ordering::Relaxed);
+                                let _ = caps_tx.send(Some(0));
+                            }
                             views.windows.lock().unwrap_or_else(|e| e.into_inner()).remove(&w);
                         }
                         Control::Layout { screen, desktop, windows } => {
+                            if !caps_seen {
+                                caps_seen = true;
+                                views.negotiated_features.store(0, Ordering::Relaxed);
+                                let _ = caps_tx.send(Some(0));
+                            }
                             let mut l = views.layout.lock().unwrap_or_else(|e| e.into_inner());
                             views.desktop_mode.store(desktop, Ordering::Relaxed);
                             *l = Some((screen, windows));
                             views.layout_gen.fetch_add(1, Ordering::Relaxed);
                         }
                         Control::Chrome(c) => {
+                            if !caps_seen {
+                                caps_seen = true;
+                                views.negotiated_features.store(0, Ordering::Relaxed);
+                                let _ = caps_tx.send(Some(0));
+                            }
                             *views.chrome.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
                         }
                         Control::Resume(_) | Control::Input(_) | Control::Output { .. } => return Err(WireError::Protocol("a viewer's message from the host")),
@@ -241,10 +306,10 @@ pub async fn run(hc: HostConn, views: Arc<Views>, input: Inputs) -> Result<(), W
                 Err(quinn::ConnectionError::ApplicationClosed(_)) | Err(quinn::ConnectionError::LocallyClosed) => return Ok::<(), WireError>(()),
                 Err(e) => return Err(WireError::Quic(e.to_string())),
             };
-            let (views, conn) = (views.clone(), conn.clone());
+            let (views, conn, caps_rx) = (views.clone(), conn.clone(), caps_rx.clone());
             let views_e = views.clone();
             tokio::spawn(async move {
-                if let Err(e) = window_stream(recv, views, conn.clone()).await {
+                if let Err(e) = window_stream(recv, views, conn.clone(), caps_rx).await {
                     eprintln!("fenestra-view: window stream: {e}");
                     views_e.errors.fetch_add(1, Ordering::Relaxed);
                     if conn.close_reason().is_none() {
@@ -261,13 +326,25 @@ pub async fn run(hc: HostConn, views: Arc<Views>, input: Inputs) -> Result<(), W
     }
 }
 
-async fn window_stream(mut recv: quinn::RecvStream, views: Arc<Views>, conn: quinn::Connection) -> Result<(), WireError> {
+async fn window_stream(
+    mut recv: quinn::RecvStream,
+    views: Arc<Views>,
+    conn: quinn::Connection,
+    mut caps_rx: tokio::sync::watch::Receiver<Option<u32>>,
+) -> Result<(), WireError> {
     let mut head = [0u8; WINDOW_HEADER_LEN];
     tokio::time::timeout(Duration::from_secs(10), recv.read_exact(&mut head))
         .await
         .map_err(|_| WireError::Timeout)?
         .map_err(|e| WireError::Quic(e.to_string()))?;
     let h = WindowHeader::decode(&head)?;
+    let initial_caps = *caps_rx.borrow();
+    let negotiated = if let Some(c) = initial_caps {
+        c
+    } else {
+        let _ = tokio::time::timeout(Duration::from_millis(500), caps_rx.wait_for(|v| v.is_some())).await;
+        (*caps_rx.borrow()).unwrap_or(0)
+    };
     let view = {
         let mut w = views.windows.lock().unwrap_or_else(|e| e.into_inner());
         if !w.contains_key(&h.window) && w.len() >= MAX_WINDOWS {
@@ -275,7 +352,11 @@ async fn window_stream(mut recv: quinn::RecvStream, views: Arc<Views>, conn: qui
         }
         w.entry(h.window).or_insert_with(|| Arc::new(Mutex::new(View::new()))).clone()
     };
-    view.lock().unwrap_or_else(|e| e.into_inner()).reader.new_stream();
+    {
+        let mut v = view.lock().unwrap_or_else(|e| e.into_inner());
+        v.reader.new_stream();
+        v.reader.set_supported_features(negotiated);
+    }
     loop {
         let chunk = match recv.read_chunk(CHUNK, true).await {
             Ok(Some(c)) => c,
@@ -335,7 +416,8 @@ pub fn snapshot(views: &Views, dir: &std::path::Path) -> std::io::Result<String>
         write_png(&dir.join("desktop.png"), desk.0, desk.1, &desk.2)?;
     }
     report += &format!(
-        "bytes {}\nframes {}\nerrors {}\n",
+        "features {:#x}\nbytes {}\nframes {}\nerrors {}\n",
+        views.negotiated_features(),
         views.bytes.load(Ordering::Relaxed),
         views.frames.load(Ordering::Relaxed),
         views.errors.load(Ordering::Relaxed)

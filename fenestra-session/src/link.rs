@@ -180,12 +180,16 @@ impl LinkSource {
 }
 
 impl Source for LinkSource {
+    fn features(&self) -> u32 {
+        fresco_render_core::stream::HOST_FEATURES
+    }
+
     fn windows(&self) -> Result<Vec<u32>, WireError> {
         let st = self.state.lock().map_err(|_| WireError::Protocol("link lock"))?;
         Ok(st.windows.iter().map(|p| p.0).collect())
     }
 
-    async fn diff(&self, win: u32, base: Option<(u64, u64)>) -> Answer {
+    async fn diff(&self, win: u32, base: Option<(u64, u64)>, features: u32) -> Answer {
         let (tx, rx) = oneshot::channel();
         let ticket = {
             let mut st = self.state.lock().map_err(|_| WireError::Protocol("link lock"))?;
@@ -203,7 +207,10 @@ impl Source for LinkSource {
             st.pending.insert(t, Pending { window: win, bytes: Vec::new(), done: tx });
             t
         };
-        self.out.send(Rec::Want { window: win, ticket, base }).await.map_err(|_| WireError::Protocol("the link ended"))?;
+        self.out
+            .send(Rec::Want { window: win, ticket, base, features: features & fenestra_link::KNOWN_FEATURES })
+            .await
+            .map_err(|_| WireError::Protocol("the link ended"))?;
         rx.await.map_err(|_| WireError::Protocol("the link ended"))?
     }
 

@@ -178,13 +178,33 @@ fn placed_leaf_replaced_with_mesh_resource_replays() {
     host.dispatch(&msg(op, win, b), CLIENT).unwrap();
     let state = host.window_state(u32::from(win)).unwrap();
     assert!(writer.update(state, &scene, (W, H)));
+
+    // A non-capable (2D-only) peer does not receive mesh frames and cleanly clears the old 2D rect.
+    let mut non_cap = viewer();
+    non_cap.reader.set_supported_features(0);
+    assert_eq!(non_cap.reader.feed(&mut non_cap.fe, &mut non_cap.scene, &bytes), Ok(Ack::Holds(1, 1)));
+    let mut first_2d = Vec::new();
+    writer.diff_for(state, &scene, non_cap.reader.held(), 0, &mut first_2d);
+    assert_eq!(first_2d[..4], 33_u32.to_le_bytes());
+    assert_eq!(non_cap.reader.feed(&mut non_cap.fe, &mut non_cap.scene, &first_2d), Ok(Ack::Holds(1, 2)));
+    let non_cap_state = non_cap.fe.window_state(u32::from(non_cap.reader.window())).unwrap();
+    assert!(!non_cap_state.rect_nodes.contains_key(&5));
+    assert!(!non_cap_state.mesh_nodes.contains_key(&5));
+
+    // A capable peer receives the extended BEGIN and mesh op.
     bytes.clear();
-    writer.diff(state, &scene, v.reader.held(), &mut bytes);
+    writer.diff_for(state, &scene, v.reader.held(), fresco_render_core::stream::FEATURE_MESH_VIEW, &mut bytes);
     assert_eq!(bytes[..4], 37_u32.to_le_bytes()); // Mesh scenes require the feature word.
     assert_eq!(v.reader.feed(&mut v.fe, &mut v.scene, &bytes).unwrap(), Ack::Holds(1, 2));
     let state = v.fe.window_state(u32::from(v.reader.window())).unwrap();
     assert!(state.mesh_nodes.contains_key(&5));
     assert!(!state.placements.contains_key(&5));
+
+    // A non-capable reader fed a mesh frame refuses it before applying ops.
+    let mut legacy = viewer();
+    legacy.reader.set_supported_features(0);
+    assert!(legacy.reader.feed(&mut legacy.fe, &mut legacy.scene, &bytes).is_err());
+
     bytes[37] = 0xff; // An unsupported feature is refused before applying ops.
     let mut other = viewer();
     assert!(other.reader.feed(&mut other.fe, &mut other.scene, &bytes).is_err());
@@ -271,4 +291,109 @@ fn recorded_sessions_replay_equal() {
     // A torn last record is dropped, not an error.
     let torn = record::read(&buf[..buf.len() - 3]).unwrap();
     assert_eq!(torn.len(), events.len() - 1);
+}
+
+#[test]
+fn non_capable_peer_stays_2d_and_smuggled_or_malformed_mesh_ops_are_refused() {
+    use fresco_render_core::stream::{tag, StreamError, FEATURE_MESH_VIEW};
+    let mut host = frontend();
+    let scene = SceneState::default();
+    let win = window(&mut host);
+    let mut writer = Writer::new(7);
+
+    // Window has both a 2D rect and a 3D mesh + view.
+    let rect = RectParams { x: 2., y: 2., w: 12., h: 10., r: 0., g: 0., b: 1., a: 1., radius: 0. };
+    let mesh = mesh::MeshParams {
+        positions: vec![[-1., -1., 1.], [1., -1., 1.], [0., 1., 1.]],
+        triangles: vec![[0, 1, 2]],
+    };
+    let view = |x: f32| mesh::MeshViewParams {
+        mesh: 2,
+        clip_from_mesh: [[1., 0., 0., x], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]],
+        viewport: [0., 0., W as f32, H as f32],
+        color: [1., 0., 0., 1.],
+    };
+    for (op, b) in [
+        set(1, scene_ops::ATRIUM_CORE_RECT, encode(&rect).unwrap()),
+        set(2, scene_ops::ATRIUM_CORE_MESH, encode(&mesh).unwrap()),
+        set(3, scene_ops::ATRIUM_CORE_MESH_VIEW, encode(&view(0.0)).unwrap()),
+    ] {
+        host.dispatch(&msg(op, win, b), CLIENT).unwrap();
+    }
+    let st = host.window_state(u32::from(win)).unwrap();
+    assert!(writer.update(st, &scene, (W, H)));
+
+    // 2D-only peer: gets only the 2D rect with 32-byte BEGIN.
+    let mut v2d = viewer();
+    v2d.reader.set_supported_features(0);
+    let mut out2d = Vec::new();
+    let stats2d = writer.diff_for(st, &scene, None, 0, &mut out2d);
+    assert_eq!(out2d[..4], 33_u32.to_le_bytes());
+    assert_eq!(stats2d.nodes, 1);
+    assert_eq!(v2d.reader.feed(&mut v2d.fe, &mut v2d.scene, &out2d), Ok(Ack::Holds(7, 1)));
+    let st2d = v2d.fe.window_state(u32::from(v2d.reader.window())).unwrap();
+    assert!(st2d.rect_nodes.contains_key(&1));
+    assert!(st2d.mesh_nodes.is_empty() && st2d.mesh_views.is_empty());
+
+    // Capable peer: gets both 2D and 3D with FEATURE_MESH_VIEW.
+    let mut v3d = viewer();
+    let mut out3d = Vec::new();
+    let stats3d = writer.diff_for(st, &scene, None, FEATURE_MESH_VIEW, &mut out3d);
+    assert_eq!(out3d[..4], 37_u32.to_le_bytes());
+    assert_eq!(stats3d.nodes, 3);
+    assert_eq!(v3d.reader.feed(&mut v3d.fe, &mut v3d.scene, &out3d), Ok(Ack::Holds(7, 1)));
+    assert_eq!(packed(&v3d.fe, &v3d.scene, v3d.reader.window()), packed(&host, &scene, win));
+
+    // Camera-only move: capable peer gets update; 2D-only peer gets 0 bytes.
+    let (op, b) = set(3, scene_ops::ATRIUM_CORE_MESH_VIEW, encode(&view(0.25)).unwrap());
+    host.dispatch(&msg(op, win, b), CLIENT).unwrap();
+    let st = host.window_state(u32::from(win)).unwrap();
+    assert!(writer.update(st, &scene, (W, H)));
+
+    let mut upd2d = Vec::new();
+    let s2 = writer.diff_for(st, &scene, Some((7, 1)), 0, &mut upd2d);
+    assert!(upd2d.is_empty() && s2.bytes == 0);
+
+    let mut upd3d = Vec::new();
+    let s3 = writer.diff_for(st, &scene, Some((7, 1)), FEATURE_MESH_VIEW, &mut upd3d);
+    assert!(!upd3d.is_empty() && s3.nodes == 1);
+    assert_eq!(v3d.reader.feed(&mut v3d.fe, &mut v3d.scene, &upd3d), Ok(Ack::Holds(7, 2)));
+    assert_eq!(packed(&v3d.fe, &v3d.scene, v3d.reader.window()), packed(&host, &scene, win));
+
+    // Smuggled mesh op inside a 2D BEGIN (32 bytes, features = 0) must be refused.
+    let mut smuggled = Vec::new();
+    let mut begin2d = [0u8; 32];
+    begin2d[0..8].copy_from_slice(&9u64.to_le_bytes());
+    begin2d[16..24].copy_from_slice(&1u64.to_le_bytes());
+    begin2d[24..28].copy_from_slice(&W.to_le_bytes());
+    begin2d[28..32].copy_from_slice(&H.to_le_bytes());
+    smuggled.extend_from_slice(&33u32.to_le_bytes());
+    smuggled.push(tag::BEGIN);
+    smuggled.extend_from_slice(&begin2d);
+    let (_, mesh_payload) = set(1, scene_ops::ATRIUM_CORE_MESH, encode(&mesh).unwrap());
+    let mut op_body = control::OP_SCENE_NODE_SET.to_le_bytes().to_vec();
+    op_body.extend_from_slice(&mesh_payload);
+    smuggled.extend_from_slice(&((1 + op_body.len()) as u32).to_le_bytes());
+    smuggled.push(tag::OP);
+    smuggled.extend_from_slice(&op_body);
+    let mut cap = viewer();
+    assert_eq!(
+        cap.reader.feed(&mut cap.fe, &mut cap.scene, &smuggled),
+        Err(StreamError::Framing("mesh op without negotiated mesh feature"))
+    );
+
+    // Oversized mesh payload inside a mesh-featured stream must be refused as TooBig before allocation.
+    let mut too_big = Vec::new();
+    too_big.extend_from_slice(&37u32.to_le_bytes());
+    too_big.push(tag::BEGIN);
+    too_big.extend_from_slice(&begin2d);
+    too_big.extend_from_slice(&FEATURE_MESH_VIEW.to_le_bytes());
+    let (_, huge_payload) = set(1, scene_ops::ATRIUM_CORE_MESH, vec![0u8; mesh::MAX_MESH_WIRE + 1]);
+    let mut op_body = control::OP_SCENE_NODE_SET.to_le_bytes().to_vec();
+    op_body.extend_from_slice(&huge_payload);
+    too_big.extend_from_slice(&((1 + op_body.len()) as u32).to_le_bytes());
+    too_big.push(tag::OP);
+    too_big.extend_from_slice(&op_body);
+    let mut cap2 = viewer();
+    assert_eq!(cap2.reader.feed(&mut cap2.fe, &mut cap2.scene, &too_big), Err(StreamError::TooBig));
 }

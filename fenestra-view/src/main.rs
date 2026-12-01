@@ -49,6 +49,7 @@ fn main() {
         colour_command(&args[2..]);
     }
     let headless = args.iter().any(|a| a == "--headless");
+    let no_mesh = args.iter().any(|a| a == "--no-mesh");
     let ssh = arg(&args, "--ssh");
     let take_over = args.iter().any(|a| a == "--take-over");
     let dir: Option<PathBuf> = arg(&args, "--mint-dir").map(PathBuf::from);
@@ -78,7 +79,11 @@ fn main() {
     }
     let connect: Option<std::net::SocketAddr> = arg(&args, "--connect").map(|a| a.parse().unwrap_or_else(|_| die("--connect ADDR:PORT")));
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap_or_else(|e| die(e));
-    let views = Arc::new(Views::default());
+    let views = Arc::new(if no_mesh {
+        Views::with_features(0)
+    } else {
+        Views::default()
+    });
     // `--output WxH[@SCALE]`: the remote output a headless viewer asks for
     // (SCALE like 1.5); the windowed viewer asks for its window's.
     if let Some(o) = arg(&args, "--output") {
