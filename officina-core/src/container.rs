@@ -32,6 +32,8 @@ pub enum DocKind {
     Sheets = 1,
     Write = 2,
     Slides = 3,
+    Diagram = 4,
+    Stencil = 5,
 }
 
 impl DocKind {
@@ -40,6 +42,8 @@ impl DocKind {
             1 => Some(DocKind::Sheets),
             2 => Some(DocKind::Write),
             3 => Some(DocKind::Slides),
+            4 => Some(DocKind::Diagram),
+            5 => Some(DocKind::Stencil),
             _ => None,
         }
     }
@@ -282,6 +286,24 @@ mod tests {
         assert_eq!(r.chunk(0).unwrap(), b"first");
         assert_eq!(r.chunk(1).unwrap(), b"");
         assert_eq!(r.chunk(2).unwrap().len(), 5000);
+    }
+
+    #[test]
+    fn diagram_and_stencil_kinds_round_trip() {
+        for (kind, tag) in [(DocKind::Diagram, [4u8, 0]), (DocKind::Stencil, [5u8, 0])] {
+            let mut w = ContainerWriter::new(Vec::new(), kind).unwrap();
+            w.add(1, b"meta").unwrap();
+            let bytes = w.finish().unwrap();
+            assert_eq!(&bytes[0..8], MAGIC);
+            assert_eq!(&bytes[10..12], &tag);
+            let r = ContainerReader::open(&bytes, Limits::default()).unwrap();
+            assert_eq!(r.kind, kind);
+            assert_eq!(r.chunk(0).unwrap(), b"meta");
+        }
+        // Unknown kind fails cleanly.
+        let mut bad = sample();
+        bad[10] = 99;
+        assert!(matches!(ContainerReader::open(&bad, Limits::default()), Err(ContainerError::Kind(99))));
     }
 
     #[test]

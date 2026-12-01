@@ -30,31 +30,12 @@ pub const MAIN_MACRO: &str = "application/vnd.ms-excel.sheet.macroEnabled.main+x
 /// `[Content_Types].xml`: part name (no leading `/`) → media type, and
 /// extension → media type.
 fn content_types(z: &Archive) -> Result<(HashMap<String, String>, HashMap<String, String>), XlsxError> {
-    let (mut over, mut def) = (HashMap::new(), HashMap::new());
-    let Some(data) = z.read_name("[Content_Types].xml")? else { return Ok((over, def)) };
-    let mut r = xml(&data);
-    let mut buf = Vec::new();
-    loop {
-        match r.read_event_into(&mut buf)? {
-            Event::Start(e) | Event::Empty(e) => match e.local_name().as_ref() {
-                b"Override" => {
-                    if let (Some(p), Some(t)) = (attr(&e, b"PartName")?, attr(&e, b"ContentType")?) {
-                        over.insert(p.trim_start_matches('/').to_ascii_lowercase(), t);
-                    }
-                }
-                b"Default" => {
-                    if let (Some(x), Some(t)) = (attr(&e, b"Extension")?, attr(&e, b"ContentType")?) {
-                        def.insert(x.to_ascii_lowercase(), t);
-                    }
-                }
-                _ => {}
-            },
-            Event::Eof => break,
-            _ => {}
-        }
-        buf.clear();
-    }
-    Ok((over, def))
+    let ct = crate::opc::read_content_types(z).map_err(|e| match e {
+        crate::opc::OpcError::Zip(z) => XlsxError::Zip(z),
+        crate::opc::OpcError::Xml(s) => XlsxError::Xml(s),
+        crate::opc::OpcError::Bad(s) => XlsxError::Bad(s),
+    })?;
+    Ok((ct.overrides, ct.defaults))
 }
 
 #[cfg(feature = "read")]

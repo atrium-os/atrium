@@ -185,6 +185,14 @@ pub struct FrescoSurface {
     /// What each placed node was last sent as, to send again when
     /// [`Edges::settle`] finds it drawn elsewhere.
     sent: std::collections::HashMap<u32, (Node, Option<NodeId>, u32)>,
+    /// Last-sent `Node::Fill` payload and parent group per node id, so a
+    /// transform/opacity/clip-only update emits `ATRIUM_CORE_FILL_TRANSFORM`
+    /// instead of re-uploading path geometry.
+    fills: std::collections::HashMap<u32, (Option<u32>, std::sync::Arc<fresco_protocol::FillParams>)>,
+    /// Parent group per scene group id (`Stack`, `Scroll`, and `Scroll`'s
+    /// `CONTENT_BIT` child), independent of `edges` so nested subtree clears
+    /// always evict every descendant fill.
+    group_parents: std::collections::HashMap<u32, Option<u32>>,
     /// The other windows' slot and scroll state (pop-ups,
     /// [`FrescoSurface::select`]): slots are per window.
     others: std::collections::HashMap<u32, WindowState>,
@@ -204,6 +212,8 @@ struct WindowState {
     images: std::collections::HashSet<u32>,
     edges: Edges,
     sent: std::collections::HashMap<u32, (Node, Option<NodeId>, u32)>,
+    fills: std::collections::HashMap<u32, (Option<u32>, std::sync::Arc<fresco_protocol::FillParams>)>,
+    group_parents: std::collections::HashMap<u32, Option<u32>>,
 }
 
 /// Image texture slots: this bit plus the image's id.
@@ -559,6 +569,8 @@ impl FrescoSurface {
             atlas: crate::glyphs::Atlas::new(), atlas_gen: 0, atlas_seen: None, atlas_slot: next_atlas_slot(), color_gen: 0, color_seen: None, images: Default::default(),
             edges: Default::default(),
             sent: Default::default(),
+            fills: Default::default(),
+            group_parents: Default::default(),
             others: Default::default(),
             origins: Default::default(),
             anims: Vec::new(),
@@ -602,6 +614,8 @@ impl FrescoSurface {
             images: std::mem::take(&mut self.images),
             edges: std::mem::take(&mut self.edges),
             sent: std::mem::take(&mut self.sent),
+            fills: std::mem::take(&mut self.fills),
+            group_parents: std::mem::take(&mut self.group_parents),
         };
         self.others.insert(self.window_id, mine);
         let w = self.others.remove(&window).unwrap_or_default();
@@ -611,6 +625,8 @@ impl FrescoSurface {
         self.images = w.images;
         self.edges = w.edges;
         self.sent = w.sent;
+        self.fills = w.fills;
+        self.group_parents = w.group_parents;
         self.window_id = window;
         self.conn.set_default_window(window as u16);
     }
@@ -736,6 +752,34 @@ impl FrescoSurface {
         }
     }
 
+    /// Evict `root` and every descendant group/fill beneath it from our
+    /// fill-transform cache, independent of `self.edges`.
+    fn forget_fill_subtree(&mut self, root: u32) {
+        self.fills.remove(&root);
+        if !self.group_parents.contains_key(&root) {
+            return;
+        }
+        let mut gone = std::collections::HashSet::new();
+        gone.insert(root);
+        loop {
+            let before = gone.len();
+            for (&gid, parent) in &self.group_parents {
+                if let Some(p) = parent {
+                    if gone.contains(p) {
+                        gone.insert(gid);
+                    }
+                }
+            }
+            if gone.len() == before {
+                break;
+            }
+        }
+        self.group_parents.retain(|gid, _| !gone.contains(gid));
+        self.fills.retain(|fid, (parent, _)| {
+            !gone.contains(fid) && parent.is_none_or(|p| !gone.contains(&p))
+        });
+    }
+
     fn rect_params(&mut self, id: u32, node: &Node, group: Option<NodeId>, order: u32, rect: crate::geom::Rect, fill: crate::Color, radius: f32) -> fresco_protocol::RectParams {
         let k = self.scale;
         let (x, y, w, h) = self.place_rect(id, node, group, order, rect);
@@ -808,6 +852,8 @@ impl FrescoSurface {
         // whole-pixel step (fresco-scene-groups.md §4).
         content.transform[4] = (-offset_x * zoom * s * k).round();
         content.transform[5] = (-offset * zoom * s * k).round();
+        self.group_parents.insert(id.0, group.map(|g| g.0));
+        self.group_parents.insert(id.0 | crate::node::CONTENT_BIT, Some(id.0));
         self.conn.scene_group(id.0 | crate::node::CONTENT_BIT, content)
     }
 }
@@ -831,6 +877,12 @@ impl Surface for FrescoSurface {
         // moves (the Navigator's prompt answers lost their labels so).
         if !matches!(node, Node::Rect { .. } | Node::Image { .. }) {
             self.unplace(id.0);
+        }
+        if !matches!(node, Node::Stack { .. } | Node::Scroll { .. }) && self.group_parents.contains_key(&id.0) {
+            self.forget_fill_subtree(id.0);
+        }
+        if !matches!(node, Node::Fill(_)) {
+            self.fills.remove(&id.0);
         }
         match node {
             Node::Rect { rect, fill, radius } => {
@@ -891,7 +943,26 @@ impl Surface for FrescoSurface {
             }
             Node::Fill(p) => {
                 let q = crate::node::fill_to(p, crate::geom::Point::new(0.0, 0.0), k);
-                self.conn.scene_node_fill(id.0, &q)?;
+                let transform_only = self.fills.get(&id.0).is_some_and(|(_, prev)| {
+                    std::sync::Arc::ptr_eq(prev, p)
+                        || (prev.rule == p.rule
+                            && prev.paint == p.paint
+                            && prev.verbs == p.verbs
+                            && prev.points == p.points)
+                });
+                if transform_only {
+                    self.conn.scene_node_fill_transform(
+                        id.0,
+                        fresco_protocol::FillTransformParams {
+                            transform: q.transform,
+                            opacity: q.opacity,
+                            clip: q.clip,
+                        },
+                    )?;
+                } else {
+                    self.conn.scene_node_fill(id.0, &q)?;
+                }
+                self.fills.insert(id.0, (group.map(|g| g.0), p.clone()));
             }
             Node::Image { rect, image } => {
                 // The pixels made for the size it is drawn at, at this
@@ -919,12 +990,18 @@ impl Surface for FrescoSurface {
     }
 
     fn set_group(&mut self, id: NodeId, stack: &Node, group: Option<NodeId>, order: u32) -> io::Result<()> {
+        self.fills.remove(&id.0);
         if let Node::Scroll { .. } = stack {
             return self.set_scroll(id, stack, group, order);
+        }
+        let content_id = id.0 | crate::node::CONTENT_BIT;
+        if self.group_parents.contains_key(&content_id) {
+            self.forget_fill_subtree(content_id);
         }
         let Node::Stack { rect, fill, radius, opacity, isolate, alpha_mask, clip, .. } = stack else {
             return self.set_node(id, stack, group, order);
         };
+        self.group_parents.insert(id.0, group.map(|g| g.0));
         let k = self.scale;
         let mut g = fresco_protocol::GroupParams {
             parent: group.map(|g| g.0),
@@ -962,9 +1039,10 @@ impl Surface for FrescoSurface {
     fn clear_node(&mut self, id: NodeId) -> io::Result<()> {
         self.scrolls.remove(&id.0);
         self.origins.remove(&(self.window_id, id.0));
-        for gone in self.edges.forget(id.0) {
-            self.sent.remove(&gone);
+        for g in self.edges.forget(id.0) {
+            self.sent.remove(&g);
         }
+        self.forget_fill_subtree(id.0);
         self.conn.scene_node_clear(id.0)
     }
 
@@ -1231,6 +1309,157 @@ mod tests {
         assert_eq!(gone, vec![1, 2, 3]);
         assert!(e.placed.is_empty() && e.members.values().all(|m| m.is_empty()));
         assert!(e.settle().is_empty());
+    }
+
+    #[test]
+    fn fill_transform_only_change_emits_fill_transform_op() {
+        use super::Surface;
+        use crate::geom::{Axis, Rect};
+        use crate::node::{Node, NodeId};
+        use fresco_protocol::{control, fill_verb, scene_ops, FillPaint, FillParams, FillTransformParams, SceneNodeSetPayload};
+        use std::sync::Arc;
+
+        let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut s = super::FrescoSurface::new(fresco_client::Connection::wrap(a).unwrap(), 0);
+        s.scale = 2.0;
+        let mut peer = aqueduct::Connection::wrap(b).unwrap();
+
+        let drain_ops = |peer: &mut aqueduct::Connection| -> Vec<(u32, u32, Vec<u8>)> {
+            let mut out = Vec::new();
+            loop {
+                let m = peer.recv_message().unwrap();
+                match m.op {
+                    control::OP_SCENE_FRAME_END => break,
+                    control::OP_SCENE_NODE_SET => {
+                        let p: SceneNodeSetPayload = postcard::from_bytes(&m.payload).unwrap();
+                        if p.op_id == scene_ops::ATRIUM_CORE_FILL || p.op_id == scene_ops::ATRIUM_CORE_FILL_TRANSFORM {
+                            out.push((p.node_id, p.op_id, p.params));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out
+        };
+
+        let make_fill = |tx: f32, opacity: f32, clip: Option<[f32; 4]>, r: f32| -> Node {
+            Node::Fill(Arc::new(FillParams {
+                rule: 0,
+                transform: [1.0, 0.0, 0.0, 1.0, tx, 5.0],
+                paint: FillPaint::Solid { r, g: 0.2, b: 0.3, a: 1.0 },
+                opacity,
+                clip,
+                verbs: vec![fill_verb::MOVE, fill_verb::LINE, fill_verb::LINE, fill_verb::CLOSE],
+                points: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]],
+            }))
+        };
+
+        // 1. Initial fill uploads full geometry via ATRIUM_CORE_FILL.
+        s.begin_frame().unwrap();
+        s.set_node(NodeId(10), &make_fill(4.0, 1.0, None, 0.5), None, 1).unwrap();
+        s.end_frame().unwrap();
+        let ops = drain_ops(&mut peer);
+        assert_eq!(ops.len(), 1);
+        assert_eq!((ops[0].0, ops[0].1), (10, scene_ops::ATRIUM_CORE_FILL));
+
+        // 2. Changing only transform/opacity/clip emits ATRIUM_CORE_FILL_TRANSFORM (scaled by 2.0).
+        s.begin_frame().unwrap();
+        s.set_node(NodeId(10), &make_fill(25.0, 0.5, Some([1.0, 2.0, 30.0, 40.0]), 0.5), None, 1).unwrap();
+        s.end_frame().unwrap();
+        let ops = drain_ops(&mut peer);
+        assert_eq!(ops.len(), 1);
+        assert_eq!((ops[0].0, ops[0].1), (10, scene_ops::ATRIUM_CORE_FILL_TRANSFORM));
+        let xf: FillTransformParams = postcard::from_bytes(&ops[0].2).unwrap();
+        assert_eq!(xf.transform, [2.0, 0.0, 0.0, 2.0, 50.0, 10.0]);
+        assert_eq!(xf.opacity, 0.5);
+        assert_eq!(xf.clip, Some([2.0, 4.0, 60.0, 80.0]));
+
+        // 3. Changing paint falls back to full ATRIUM_CORE_FILL.
+        s.begin_frame().unwrap();
+        s.set_node(NodeId(10), &make_fill(25.0, 0.5, Some([1.0, 2.0, 30.0, 40.0]), 0.9), None, 1).unwrap();
+        s.end_frame().unwrap();
+        let ops = drain_ops(&mut peer);
+        assert_eq!(ops.len(), 1);
+        assert_eq!((ops[0].0, ops[0].1), (10, scene_ops::ATRIUM_CORE_FILL));
+
+        // 4. Clearing a parent Stack forgets child fills so re-creating emits ATRIUM_CORE_FILL.
+        s.begin_frame().unwrap();
+        s.set_group(NodeId(20), &Node::stack(Axis::Vertical, Rect::new(0.0, 0.0, 100.0, 100.0), 0.0), None, 2).unwrap();
+        s.set_node(NodeId(21), &make_fill(0.0, 1.0, None, 0.5), Some(NodeId(20)), 1).unwrap();
+        s.end_frame().unwrap();
+        let ops = drain_ops(&mut peer);
+        assert_eq!((ops[0].0, ops[0].1), (21, scene_ops::ATRIUM_CORE_FILL));
+
+        s.begin_frame().unwrap();
+        s.clear_node(NodeId(20)).unwrap();
+        s.set_group(NodeId(20), &Node::stack(Axis::Vertical, Rect::new(0.0, 0.0, 100.0, 100.0), 0.0), None, 2).unwrap();
+        s.set_node(NodeId(21), &make_fill(10.0, 1.0, None, 0.5), Some(NodeId(20)), 1).unwrap();
+        s.end_frame().unwrap();
+        let ops = drain_ops(&mut peer);
+        assert_eq!((ops[0].0, ops[0].1), (21, scene_ops::ATRIUM_CORE_FILL));
+
+        // 5. Clearing Scroll -> Stack -> Fill evicts nested fills under CONTENT_BIT.
+        let scroll = Node::Scroll {
+            rect: Rect::new(0.0, 0.0, 200.0, 200.0),
+            offset: 0.0,
+            offset_x: 0.0,
+            zoom: 1.0,
+            stretch: 1.0,
+            backdrop: None,
+            content_h: 400.0,
+            content_w: 400.0,
+        };
+        let content_grp = NodeId(30 | crate::node::CONTENT_BIT);
+        s.begin_frame().unwrap();
+        s.set_group(NodeId(30), &scroll, None, 3).unwrap();
+        s.set_group(NodeId(31), &Node::stack(Axis::Vertical, Rect::new(0.0, 0.0, 100.0, 100.0), 0.0), Some(content_grp), 1).unwrap();
+        s.set_node(NodeId(32), &make_fill(0.0, 1.0, None, 0.5), Some(NodeId(31)), 1).unwrap();
+        s.end_frame().unwrap();
+        let ops = drain_ops(&mut peer);
+        assert_eq!((ops[0].0, ops[0].1), (32, scene_ops::ATRIUM_CORE_FILL));
+
+        s.begin_frame().unwrap();
+        s.clear_node(NodeId(30)).unwrap();
+        s.set_group(NodeId(30), &scroll, None, 3).unwrap();
+        s.set_group(NodeId(31), &Node::stack(Axis::Vertical, Rect::new(0.0, 0.0, 100.0, 100.0), 0.0), Some(content_grp), 1).unwrap();
+        s.set_node(NodeId(32), &make_fill(5.0, 1.0, None, 0.5), Some(NodeId(31)), 1).unwrap();
+        s.end_frame().unwrap();
+        let ops = drain_ops(&mut peer);
+        assert_eq!((ops[0].0, ops[0].1), (32, scene_ops::ATRIUM_CORE_FILL));
+
+        // 6. Clearing outer Stack -> inner Stack -> Fill after set_window_size (edges reset) still evicts grandchild fill.
+        s.begin_frame().unwrap();
+        s.set_group(NodeId(40), &Node::stack(Axis::Vertical, Rect::new(0.0, 0.0, 100.0, 100.0), 0.0), None, 4).unwrap();
+        s.set_group(NodeId(41), &Node::stack(Axis::Vertical, Rect::new(0.0, 0.0, 50.0, 50.0), 0.0), Some(NodeId(40)), 1).unwrap();
+        s.set_node(NodeId(42), &make_fill(0.0, 1.0, None, 0.5), Some(NodeId(41)), 1).unwrap();
+        s.end_frame().unwrap();
+        let ops = drain_ops(&mut peer);
+        assert_eq!((ops[0].0, ops[0].1), (42, scene_ops::ATRIUM_CORE_FILL));
+
+        s.set_window_size(640.0, 480.0);
+        s.begin_frame().unwrap();
+        s.clear_node(NodeId(40)).unwrap();
+        s.set_group(NodeId(40), &Node::stack(Axis::Vertical, Rect::new(0.0, 0.0, 100.0, 100.0), 0.0), None, 4).unwrap();
+        s.set_group(NodeId(41), &Node::stack(Axis::Vertical, Rect::new(0.0, 0.0, 50.0, 50.0), 0.0), Some(NodeId(40)), 1).unwrap();
+        s.set_node(NodeId(42), &make_fill(8.0, 1.0, None, 0.5), Some(NodeId(41)), 1).unwrap();
+        s.end_frame().unwrap();
+        let ops = drain_ops(&mut peer);
+        assert_eq!((ops[0].0, ops[0].1), (42, scene_ops::ATRIUM_CORE_FILL));
+
+        // 7. Overwriting a Stack group id with a leaf node evicts its descendant fills.
+        s.begin_frame().unwrap();
+        s.set_group(NodeId(50), &Node::stack(Axis::Vertical, Rect::new(0.0, 0.0, 100.0, 100.0), 0.0), None, 5).unwrap();
+        s.set_node(NodeId(51), &make_fill(0.0, 1.0, None, 0.5), Some(NodeId(50)), 1).unwrap();
+        s.end_frame().unwrap();
+        let ops = drain_ops(&mut peer);
+        assert_eq!((ops[0].0, ops[0].1), (51, scene_ops::ATRIUM_CORE_FILL));
+
+        s.begin_frame().unwrap();
+        s.set_node(NodeId(50), &Node::Rect { rect: Rect::new(0.0, 0.0, 10.0, 10.0), fill: crate::Color::rgba(1.0, 0.0, 0.0, 1.0), radius: 0.0 }, None, 5).unwrap();
+        s.set_node(NodeId(51), &make_fill(3.0, 1.0, None, 0.5), None, 6).unwrap();
+        s.end_frame().unwrap();
+        let ops = drain_ops(&mut peer);
+        assert_eq!((ops[0].0, ops[0].1), (51, scene_ops::ATRIUM_CORE_FILL));
     }
 
 }

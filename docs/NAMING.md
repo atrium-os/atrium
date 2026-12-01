@@ -51,7 +51,7 @@ Canonical vocabulary for the Atrium platform. Every component in this table has 
 | **Printing** *(accepted 2026-11-17)* | **Prelum** | a press; in Neo-Latin the printing press (*sub prelo*, "in the press") | driverless printing: `prelumd` (queues and saved printers, parses nothing), per-job `prelum-render` (Folium → rewritten PDF or PWG Raster/URF, no network), per-printer `prelum-ipp` (IPP/IPPS to one pinned address), `prelum-browse` (mDNS, only while looking), `prelum-usb` (IPP over USB), `prelum-sheet` (the `print` Limen role). See `docs/spec/printing.md` |
 | **Name resolver** | **Nomenclator** | the Roman servant who whispered names to his master | resolves `atrium-doc://` / `atrium-app://` names through publisher manifests to content hashes |
 | **IDE (reference dev environment)** | **Artifex** | skilled artisan / maker — "one who makes," paired with Opifex (the maker of packages) | reference Insula IDE — native Pergola app, Limen-extension model, LSP/DAP host, Stoa-embedded terminal; flagship demonstrator of the no-Electron pitch (§10.9 of insula spec) |
-| **Office suite engine** *(accepted 2026-11-14)* | **Officina** | workshop | shared crates (document core, rich text, grid and formulas, drawing, converters, PDF) behind the plain-named apps `atrium-write`, `atrium-sheets`, `atrium-slides`. See `docs/spec/officina.md` |
+| **Office suite engine** *(accepted 2026-11-14)* | **Officina** | workshop | shared crates (document core, rich text, grid and formulas, drawing, diagramming, converters, PDF) behind the plain-named apps `atrium-write`, `atrium-sheets`, `atrium-slides`, `atrium-diagram`. See `docs/spec/officina.md` and `docs/spec/officina-diagram.md` |
 
 ## Foundation apps
 

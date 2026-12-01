@@ -12,7 +12,7 @@ Let us scope it out first."
 foundation apps do ([NAMING.md](../NAMING.md)): `atrium-write` (word processor),
 `atrium-sheets` (spreadsheet) and `atrium-slides` (presentations).
 
-Related specs: [pergola.md](pergola.md) (§10 ScrollView, DocumentView and bands, §11
+Related specs: [officina-diagram.md](officina-diagram.md) (`atrium-diagram` / `officina-diagram`), [pergola.md](pergola.md) (§10 ScrollView, DocumentView and bands, §11
 Canvas, §12 layout), [limen.md](limen.md), [scrinium.md](scrinium.md),
 [tabula.md](tabula.md), [arca.md](arca.md), [sigillum.md](sigillum.md),
 [nuntius.md](nuntius.md), [resolution-independence.md](resolution-independence.md),
@@ -6236,9 +6236,10 @@ Shankar agreed to all of them as recommended, 2026-11-14.
 
 ## 18. Not in scope
 
-Databases (an Access / Base equivalent), diagramming beyond slide shapes (a Visio
-equivalent), desktop publishing, mail, note taking (they can use `RichTextEditor`), and
-real-time collaboration (D6). Each could reuse Officina's crates later.
+Databases (an Access / Base equivalent), desktop publishing, mail, note taking (they can
+use `RichTextEditor`), and real-time collaboration (D6). Each could reuse Officina's crates
+later. Visio-equivalent vector diagramming (`atrium-diagram` / `officina-diagram`) now has
+its own accepted spec at [officina-diagram.md](officina-diagram.md).
 
 ## Appendix: Sheets workstream log
 

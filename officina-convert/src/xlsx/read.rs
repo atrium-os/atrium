@@ -96,25 +96,6 @@ pub(crate) fn xml(data: &[u8]) -> Reader<&[u8]> {
     r
 }
 
-/// `xl/workbook.xml` → `xl/worksheets/sheet1.xml`.
-fn resolve(base: &str, target: &str) -> String {
-    if let Some(t) = target.strip_prefix('/') {
-        return t.to_string();
-    }
-    let mut parts: Vec<&str> = base.split('/').collect();
-    parts.pop();
-    for seg in target.split('/') {
-        match seg {
-            ".." => {
-                parts.pop();
-            }
-            "." | "" => {}
-            s => parts.push(s),
-        }
-    }
-    parts.join("/")
-}
-
 /// A part's relationships: id → (type, resolved target).
 pub(crate) fn rels(z: &Archive, part: &str) -> Result<HashMap<String, (String, String)>, XlsxError> {
     read_rels(z, part, None)
@@ -129,26 +110,17 @@ pub(crate) fn external_rels(z: &Archive, part: &str) -> Result<HashMap<String, (
 }
 
 fn read_rels(z: &Archive, part: &str, external_only: Option<bool>) -> Result<HashMap<String, (String, String)>, XlsxError> {
-    let (dir, file) = part.rsplit_once('/').unwrap_or(("", part));
-    let path = if dir.is_empty() { format!("_rels/{file}.rels") } else { format!("{dir}/_rels/{file}.rels") };
-    let mut out = HashMap::new();
-    let Some(data) = z.read_name(&path)? else { return Ok(out) };
-    let mut r = xml(&data);
-    let mut buf = Vec::new();
-    loop {
-        match r.read_event_into(&mut buf)? {
-            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == b"Relationship" => {
-                let (Some(id), Some(target)) = (attr(&e, b"Id")?, attr(&e, b"Target")?) else { continue };
-                let ty = attr(&e, b"Type")?.unwrap_or_default();
-                let external = attr(&e, b"TargetMode")?.is_some_and(|m| m == "External");
-                if external_only.is_some_and(|want| want != external) { continue; }
-                let t = if external { target } else { resolve(part, &target) };
-                out.insert(id, (ty, t));
-            }
-            Event::Eof => break,
-            _ => {}
+    let list = crate::opc::read_rels(z, part).map_err(|e| match e {
+        crate::opc::OpcError::Zip(z) => XlsxError::Zip(z),
+        crate::opc::OpcError::Xml(s) => XlsxError::Xml(s),
+        crate::opc::OpcError::Bad(s) => XlsxError::Bad(s),
+    })?;
+    let mut out = HashMap::with_capacity(list.len());
+    for r in list {
+        if external_only.is_some_and(|want| want != r.external) {
+            continue;
         }
-        buf.clear();
+        out.insert(r.id, (r.kind, r.target));
     }
     Ok(out)
 }
@@ -2171,10 +2143,10 @@ mod tests {
 
     #[test]
     fn paths() {
-        assert_eq!(resolve("xl/workbook.xml", "worksheets/sheet1.xml"), "xl/worksheets/sheet1.xml");
-        assert_eq!(resolve("xl/worksheets/sheet1.xml", "../drawings/d.xml"), "xl/drawings/d.xml");
-        assert_eq!(resolve("", "xl/workbook.xml"), "xl/workbook.xml");
-        assert_eq!(resolve("xl/workbook.xml", "/xl/s.xml"), "xl/s.xml");
+        assert_eq!(crate::opc::resolve_target("xl/workbook.xml", "worksheets/sheet1.xml"), "xl/worksheets/sheet1.xml");
+        assert_eq!(crate::opc::resolve_target("xl/worksheets/sheet1.xml", "../drawings/d.xml"), "xl/drawings/d.xml");
+        assert_eq!(crate::opc::resolve_target("", "xl/workbook.xml"), "xl/workbook.xml");
+        assert_eq!(crate::opc::resolve_target("xl/workbook.xml", "/xl/s.xml"), "xl/s.xml");
     }
 }
 

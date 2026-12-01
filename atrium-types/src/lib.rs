@@ -116,14 +116,23 @@ pub static TYPES: &[Type] = &[
     // Documents.
     // The sealed envelope is shared across Officina formats and only confirms the suffix.
     t!("application/vnd.atrium.osheet", "Sheets workbook", Spreadsheet, ["osheet"], [Bytes(&[(0, b"OFFICINA"), (10, b"\x01\x00")])], [Bytes(&[(0, b"OFFICINA-SEALED\0\x01\0\0\0")])]),
+    t!("application/vnd.atrium.odiagram", "Diagram", Document, ["odiagram"], [Bytes(&[(0, b"OFFICINA"), (10, b"\x04\x00")])], [Bytes(&[(0, b"OFFICINA-SEALED\0\x01\0\0\0")])]),
+    t!("application/vnd.atrium.ostencil", "Diagram stencil", Document, ["ostencil"], [Bytes(&[(0, b"OFFICINA"), (10, b"\x05\x00")])], [Bytes(&[(0, b"OFFICINA-SEALED\0\x01\0\0\0")])]),
     t!("application/pdf", "PDF document", Document, ["pdf"], [Bytes(&[(0, b"%PDF-")])], []),
     t!("application/vnd.oasis.opendocument.text", "OpenDocument text", Document, ["odt"], [Bytes(&[(0, b"PK\x03\x04"), (30, b"mimetypeapplication/vnd.oasis.opendocument.text")])], [Bytes(ZIP)]),
     t!("application/vnd.oasis.opendocument.spreadsheet", "OpenDocument spreadsheet", Spreadsheet, ["ods"], [Bytes(&[(0, b"PK\x03\x04"), (30, b"mimetypeapplication/vnd.oasis.opendocument.spreadsheet")])], [Bytes(ZIP)]),
     t!("application/vnd.oasis.opendocument.presentation", "OpenDocument presentation", Presentation, ["odp"], [Bytes(&[(0, b"PK\x03\x04"), (30, b"mimetypeapplication/vnd.oasis.opendocument.presentation")])], [Bytes(ZIP)]),
+    t!("application/vnd.oasis.opendocument.graphics", "OpenDocument drawing", Document, ["odg"], [Bytes(&[(0, b"PK\x03\x04"), (30, b"mimetypeapplication/vnd.oasis.opendocument.graphics")])], [Bytes(ZIP)]),
     t!("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "Word document", Document, ["docx"], [], [Bytes(ZIP)]),
     t!("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "Excel spreadsheet", Spreadsheet, ["xlsx"], [], [Bytes(ZIP)]),
     t!("application/vnd.ms-excel.sheet.macroenabled.12", "Excel macro-enabled spreadsheet", Spreadsheet, ["xlsm"], [], [Bytes(ZIP)]),
     t!("application/vnd.openxmlformats-officedocument.presentationml.presentation", "PowerPoint presentation", Presentation, ["pptx"], [], [Bytes(ZIP)]),
+    t!("application/vnd.ms-visio.drawing.main+xml", "Visio drawing", Document, ["vsdx"], [], [Bytes(ZIP)]),
+    t!("application/vnd.ms-visio.stencil.main+xml", "Visio stencil", Document, ["vssx"], [], [Bytes(ZIP)]),
+    t!("application/vnd.ms-visio.template.main+xml", "Visio template", Document, ["vstx"], [], [Bytes(ZIP)]),
+    t!("application/vnd.ms-visio.drawing.macroenabled.main+xml", "Visio macro-enabled drawing", Document, ["vsdm"], [], [Bytes(ZIP)]),
+    t!("application/vnd.ms-visio.stencil.macroenabled.main+xml", "Visio macro-enabled stencil", Document, ["vssm"], [], [Bytes(ZIP)]),
+    t!("application/vnd.ms-visio.template.macroenabled.main+xml", "Visio macro-enabled template", Document, ["vstm"], [], [Bytes(ZIP)]),
     t!("application/msword", "Word 97 document", Document, ["doc"], [], [Bytes(&[(0, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")])]),
     t!("application/vnd.ms-excel", "Excel 97 spreadsheet", Spreadsheet, ["xls"], [], [Bytes(&[(0, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")])]),
     t!("application/rtf", "Rich text", Document, ["rtf"], [TextStarts(&["{\\rtf"])], []),
@@ -392,6 +401,43 @@ mod tests {
         assert!(detect("book.osheet", &sealed[..16]).known().is_none());
         assert!(detect("book.osheet", b"OFFICINA-SEALED\0\x02\0\0\0").known().is_none());
         assert!(!matches!(detect("book.osheet", b"OFFICINA\0\0\x02\0\0\0\0\0"), Detected::Known(_)));
+    }
+
+    #[test]
+    fn diagram_formats_and_magic_checks() {
+        // Native .odiagram (DocKind::Diagram = 4) and .ostencil (DocKind::Stencil = 5).
+        assert_eq!(mime(detect("arch.odiagram", b"OFFICINA\0\0\x04\0\0\0\0\0")), "application/vnd.atrium.odiagram");
+        assert_eq!(mime(detect("unnamed", b"OFFICINA\0\0\x04\0\0\0\0\0")), "application/vnd.atrium.odiagram");
+        assert_eq!(mime(detect("flow.ostencil", b"OFFICINA\0\0\x05\0\0\0\0\0")), "application/vnd.atrium.ostencil");
+        assert_eq!(mime(detect("unnamed", b"OFFICINA\0\0\x05\0\0\0\0\0")), "application/vnd.atrium.ostencil");
+        let sealed = b"OFFICINA-SEALED\0\x01\0\0\0";
+        assert_eq!(mime(detect("arch.odiagram", sealed)), "application/vnd.atrium.odiagram");
+        assert_eq!(mime(detect("flow.ostencil", sealed)), "application/vnd.atrium.ostencil");
+        // Mismatched Officina kinds must not validate as each other.
+        assert!(!matches!(detect("arch.odiagram", b"OFFICINA\0\0\x01\0\0\0\0\0"), Detected::Known(_)));
+        assert!(!matches!(detect("flow.ostencil", b"OFFICINA\0\0\x04\0\0\0\0\0"), Detected::Known(_)));
+
+        // OpenDocument Graphics (.odg): mark by bytes alone and ZIP confirm.
+        let mut odg = b"PK\x03\x04".to_vec();
+        odg.resize(30, 0);
+        odg.extend_from_slice(b"mimetypeapplication/vnd.oasis.opendocument.graphics");
+        assert_eq!(mime(detect("drawing", &odg)), "application/vnd.oasis.opendocument.graphics");
+        assert_eq!(mime(detect("drawing.odg", b"PK\x03\x04\x14\0")), "application/vnd.oasis.opendocument.graphics");
+        assert!(!matches!(detect("drawing.odg", b"not a zip"), Detected::Known(_)));
+
+        // All 6 Visio OPC types confirmed by ZIP header, rejected on non-ZIP bytes.
+        for (name, want) in [
+            ("net.vsdx", "application/vnd.ms-visio.drawing.main+xml"),
+            ("net.vssx", "application/vnd.ms-visio.stencil.main+xml"),
+            ("net.vstx", "application/vnd.ms-visio.template.main+xml"),
+            ("net.vsdm", "application/vnd.ms-visio.drawing.macroenabled.main+xml"),
+            ("net.vssm", "application/vnd.ms-visio.stencil.macroenabled.main+xml"),
+            ("net.vstm", "application/vnd.ms-visio.template.macroenabled.main+xml"),
+        ] {
+            assert_eq!(mime(detect(name, b"PK\x03\x04\x14\0")), want, "{name}");
+            assert!(!matches!(detect(name, b"plain text"), Detected::Known(_)), "{name}");
+            assert_eq!(by_mime(want).map(|t| t.family), Some(Family::Document), "{want}");
+        }
     }
 
     #[test]

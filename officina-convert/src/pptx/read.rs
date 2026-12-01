@@ -71,33 +71,20 @@ fn part(a: &Archive, name: &str) -> Result<Option<El>, PptxError> {
 
 /// A part's relationships: id → (type's last segment, target, external).
 pub(crate) fn rels(a: &Archive, part: &str) -> Result<Rels, PptxError> {
-    let (dir, file) = part.rsplit_once('/').unwrap_or(("", part));
-    let name = if dir.is_empty() { format!("_rels/{file}.rels") } else { format!("{dir}/_rels/{file}.rels") };
-    let mut out = HashMap::new();
-    if let Some(r) = self::part(a, &name)? {
-        for e in r.children("Relationship") {
-            let (Some(id), Some(t), Some(target)) = (e.attr("Id"), e.attr("Type"), e.attr("Target")) else { continue };
-            let kind = t.rsplit('/').next().unwrap_or("").to_string();
-            let external = e.attr("TargetMode") == Some("External");
-            let target = if external || target.starts_with('/') { target.trim_start_matches('/').to_string() } else { resolve_path(dir, target) };
-            out.insert(id.to_string(), (kind, target, external));
+    let list = crate::opc::read_rels(a, part).map_err(|e| match e {
+        crate::opc::OpcError::Zip(z) => PptxError::Zip(z),
+        crate::opc::OpcError::Xml(s) => PptxError::Xml(s),
+        crate::opc::OpcError::Bad(s) => PptxError::Bad(s),
+    })?;
+    let mut out = HashMap::with_capacity(list.len());
+    for r in list {
+        if r.kind.is_empty() {
+            continue;
         }
+        let kind = r.short_kind().to_string();
+        out.insert(r.id, (kind, r.target, r.external));
     }
     Ok(out)
-}
-
-fn resolve_path(dir: &str, target: &str) -> String {
-    let mut parts: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
-    for seg in target.split('/') {
-        match seg {
-            ".." => {
-                parts.pop();
-            }
-            "." | "" => {}
-            s => parts.push(s),
-        }
-    }
-    parts.join("/")
 }
 
 /// A child by local name, in PresentationML (`p:`) or a diagram drawing

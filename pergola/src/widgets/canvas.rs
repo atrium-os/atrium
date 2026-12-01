@@ -111,7 +111,7 @@ impl Canvas {
                 ctx.on_drag(page, move |phase, p: Point| {
                     let st = state.get();
                     let z = (st.zoom.settled * st.zoom.stretch()).max(0.01) as f32;
-                    let at = Point::new((p.x - o.x) / z, (p.y - o.y) / z + st.physics.y as f32);
+                    let at = Point::new((p.x - o.x) / z + st.physics_x.y as f32, (p.y - o.y) / z + st.physics.y as f32);
                     cb(CanvasEvent { phase, at, hit: Canvas::hit(&items, at) });
                 });
             }
@@ -213,5 +213,48 @@ mod tests {
         assert_eq!(log[1].phase, DragPhase::Move);
         assert!(log.iter().any(|e| e.hit == Some(3)), "the 2 px connector is hit on its line");
         assert_eq!(log.last().unwrap().hit, None, "beside the line: nothing");
+    }
+
+    #[test]
+    fn horizontal_scroll_offset_hits_scrolled_shape() {
+        struct WideBoard {
+            state: Mutable<ScrollState>,
+            items: Mutable<Rc<Vec<Item>>>,
+            log: Rc<RefCell<Vec<CanvasEvent>>>,
+        }
+        impl View for WideBoard {
+            #[cfg_attr(debug_assertions, track_caller)]
+            fn render(&self, ctx: &mut Ctx) {
+                ctx.widget_site();
+                let log = self.log.clone();
+                Canvas::new(self.state.clone(), Rect::new(0.0, 0.0, 400.0, 300.0), Size::new(1200.0, 2000.0), self.items.get_cloned())
+                    .on_pointer(move |e| log.borrow_mut().push(e))
+                    .emit(ctx);
+            }
+        }
+
+        let d = Arc::new(AtomicBool::new(true));
+        let state = Mutable::with_dirty(ScrollState::default(), d.clone());
+        let far_box = Item::new(
+            7,
+            Shape::new(PathData::rect(Rect::new(650.0, 40.0, 100.0, 60.0)))
+                .fill(Paint::Solid(Color::rgba(0.2, 0.5, 0.8, 1.0))),
+        );
+        let items = Mutable::with_dirty(Rc::new(vec![far_box]), d.clone());
+        let log = Rc::new(RefCell::new(vec![]));
+        let mut app = App::new_with_flag(WideBoard { state: state.clone(), items, log: log.clone() }, d);
+        app.tick();
+
+        // Scroll 500 px right and 10 px down: viewport (200, 60) maps to canvas (700, 70).
+        let mut st = state.get();
+        st.physics_x.y = 500.0;
+        st.physics.y = 10.0;
+        state.set(st);
+        app.tick();
+
+        app.handle_event(Event::PointerDown { at: Point::new(200.0, 60.0) });
+        app.handle_event(Event::PointerUp { at: Point::new(200.0, 60.0) });
+        let log = log.borrow();
+        assert_eq!(log[0], CanvasEvent { phase: DragPhase::Start, at: Point::new(700.0, 70.0), hit: Some(7) });
     }
 }

@@ -5,6 +5,8 @@
 
 use folium_syntax::write::{num, write_name, write_string};
 
+use crate::{Cap, Join};
+
 /// A part of a `TJ` array.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TjPart {
@@ -21,6 +23,12 @@ pub enum Op {
     Restore,
     Transform([f64; 6]),
     LineWidth(f64),
+    /// Line cap style (`J`): 0 butt, 1 round, 2 projecting square.
+    LineCap(Cap),
+    /// Line join style (`j`): 0 miter, 1 round, 2 bevel.
+    LineJoin(Join),
+    /// Miter limit (`M`, PDF 1.7 §8.4.3.5: clamped to `>= 1.0`, non-finite falls back to `10.0`).
+    MiterLimit(f64),
     /// The dash pattern and its phase (`d`; empty: solid).
     Dash(Vec<f64>, f64),
     FillRgb([f64; 3]),
@@ -91,6 +99,27 @@ impl Op {
             Op::LineWidth(w) => {
                 nums(out, &[*w]);
                 out.extend(b"w");
+            }
+            Op::LineCap(cap) => {
+                let code = match cap {
+                    Cap::Butt => b"0 J",
+                    Cap::Round => b"1 J",
+                    Cap::Square => b"2 J",
+                };
+                out.extend(code);
+            }
+            Op::LineJoin(join) => {
+                let code = match join {
+                    Join::Miter => b"0 j",
+                    Join::Round => b"1 j",
+                    Join::Bevel => b"2 j",
+                };
+                out.extend(code);
+            }
+            Op::MiterLimit(m) => {
+                let clamped = if m.is_finite() { m.max(1.0) } else { 10.0 };
+                nums(out, &[clamped]);
+                out.extend(b"M");
             }
             Op::FillRgb(c) => {
                 nums(out, c);
@@ -205,6 +234,27 @@ mod tests {
         assert_eq!(
             String::from_utf8(s).unwrap(),
             "1 0.5 0 rg\n10 20 30.5 40 re\nf\nBT\n/F1 12 Tf\n3 Tr\n1 0 0 1 72 700 Tm\n[<00030004>-12.5<0005>]TJ\nET\nq\n100 0 0 50 10 10 cm\n/Im#201 Do\nQ\n"
+        );
+    }
+
+    #[test]
+    fn spells_stroke_cap_join_and_miter_limit() {
+        let s = write_ops(&[
+            Op::LineCap(Cap::Butt),
+            Op::LineCap(Cap::Round),
+            Op::LineCap(Cap::Square),
+            Op::LineJoin(Join::Miter),
+            Op::LineJoin(Join::Round),
+            Op::LineJoin(Join::Bevel),
+            Op::MiterLimit(4.5),
+            Op::MiterLimit(0.25),
+            Op::MiterLimit(-3.0),
+            Op::MiterLimit(f64::NAN),
+            Op::MiterLimit(f64::INFINITY),
+        ]);
+        assert_eq!(
+            String::from_utf8(s).unwrap(),
+            "0 J\n1 J\n2 J\n0 j\n1 j\n2 j\n4.5 M\n1 M\n1 M\n10 M\n10 M\n"
         );
     }
 }

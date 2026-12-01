@@ -28,6 +28,7 @@ pub mod raster;
 pub mod odfcrypt;
 pub mod odp;
 pub mod ods;
+pub mod opc;
 pub mod pptx;
 pub mod report;
 pub mod rtf;
