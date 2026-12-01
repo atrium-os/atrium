@@ -17,11 +17,42 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use officina_convert::launch;
+use officina_convert::odg;
+use officina_convert::svg;
 use officina_convert::vsdx::{self, VsdxKind};
-use officina_convert::zip::ZipWriter;
+use officina_convert::zip::{Archive, ZipWriter};
+use officina_diagram::draw::DrawOptions;
 use officina_diagram::model::*;
 use officina_diagram::native::{read_diagram, read_stencil, write_diagram, write_stencil};
+use officina_diagram::svg::write_page_svg;
 use officina_diagram::units::Unit;
+use officina_text::layout::{Fonts, Glyph};
+use officina_text::model::CharFormat;
+
+struct StubFonts;
+
+impl Fonts for StubFonts {
+    fn shape(&self, text: &str, f: &CharFormat) -> Vec<Glyph> {
+        let adv = (officina_text::layout::size_lu(f) * 6 / 10).max(1);
+        text.char_indices()
+            .map(|(i, _)| Glyph {
+                face: 0,
+                id: 1,
+                adv,
+                dx: 0,
+                dy: 0,
+                cluster: i as u32,
+                fmt: 0,
+            })
+            .collect()
+    }
+
+    fn metrics(&self, f: &CharFormat) -> (i64, i64, i64) {
+        let sz = officina_text::layout::size_lu(f).max(1);
+        (sz * 8 / 10, sz * 2 / 10, sz * 12 / 10)
+    }
+}
 
 const MAX_FILE_BYTES: u64 = 128 << 20;
 const CASE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -978,6 +1009,406 @@ fn run_adversarial_suite(r: &mut Runner) {
         let _ = doc;
         Ok(())
     });
+
+    // 22. ODG 1.3 round-trip fidelity + ODF encryption (`launch::protect`/`unprotect`)
+    r.run("odg-roundtrip-fidelity-and-odf-encryption", || {
+        let orig = build_rich_diagram();
+        let odg_bytes = odg::write(&orig, Vec::new()).map_err(|e| e.to_string())?;
+
+        // ODF 1.3 §3.3: mimetype must be the first ZIP entry, stored uncompressed.
+        let arch = Archive::open(&odg_bytes).map_err(|e| e.to_string())?;
+        if arch.entries.first().map(|e| e.name.as_str()) != Some("mimetype") {
+            return Err("ODG first ZIP entry is not 'mimetype'".into());
+        }
+        let mt = arch.read(&arch.entries[0]).map_err(|e| e.to_string())?;
+        if mt != odg::MIME_ODG.as_bytes() {
+            return Err("ODG mimetype mismatch".into());
+        }
+
+        // Read back, verify core structure, and double round-trip through `.odiagram`.
+        let (rt, loaded) = odg::read(&odg_bytes).map_err(|e| e.to_string())?;
+        if loaded.pages < 2 || loaded.shapes < 4 {
+            return Err(format!("ODG round-trip lost pages/shapes: {} / {}", loaded.pages, loaded.shapes));
+        }
+        let fg = rt.pages.iter().find(|p| !p.is_background).ok_or("missing foreground page")?;
+        if fg.connects.len() != 2 {
+            return Err(format!("ODG expected 2 connects, got {}", fg.connects.len()));
+        }
+        if fg.back_page.is_none() {
+            return Err("ODG master-page background link lost".into());
+        }
+        if !fg.shapes.iter().any(|s| s.kind == ShapeKind::Group) {
+            return Err("ODG group shape lost".into());
+        }
+        if rt.media.is_empty() {
+            return Err("ODG embedded Picture lost".into());
+        }
+
+        let native = write_diagram(&rt, None).map_err(|e| e.to_string())?;
+        let rt_native = read_diagram(&native).map_err(|e| e.to_string())?;
+        let odg_bytes2 = odg::write(&rt_native, Vec::new()).map_err(|e| e.to_string())?;
+        let (rt2, _) = odg::read(&odg_bytes2).map_err(|e| e.to_string())?;
+        if rt2.pages.is_empty() {
+            return Err("ODG double round-trip produced 0 pages".into());
+        }
+
+        // Verify `launch::protect("odg", ...)` / `launch::unprotect("odg", ...)` uses ODF encryption.
+        let enc = launch::protect("odg", &odg_bytes, "atrium-pass").map_err(|e| e.to_string())?;
+        if launch::unprotect("odg", enc.clone(), None).is_ok() {
+            return Err("encrypted ODG opened without password".into());
+        }
+        let dec = launch::unprotect("odg", enc, Some("atrium-pass"))?;
+        let (dec_doc, _) = odg::read(&dec).map_err(|e| e.to_string())?;
+        if dec_doc.title != orig.title {
+            return Err("decrypted ODG title mismatch".into());
+        }
+        Ok(())
+    });
+
+    // 23. ODG adversarial: corrupt/truncated ZIP, DTD/XXE, NaN/Inf, deep groups, oversized text/layers, traversal picture, cyclic styles
+    r.run("odg-adversarial-corrupt-dtd-nan-limits", || {
+        // Corrupt / garbage / truncated sweep.
+        if odg::read(b"NOT_A_ZIP").is_ok() {
+            return Err("garbage bytes accepted by odg::read".into());
+        }
+        let valid = odg::write(&build_rich_diagram(), Vec::new()).map_err(|e| e.to_string())?;
+        for cut in (0..valid.len()).step_by(23) {
+            let _ = odg::read(&valid[..cut]);
+        }
+
+        // DTD / XXE in content.xml and styles.xml refused.
+        let dtd = r#"<?xml version="1.0"?><!DOCTYPE office:document-content [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>"#;
+        let dtd_odg = minimal_pkg(&[
+            ("mimetype", odg::MIME_ODG.as_bytes()),
+            ("content.xml", format!("{dtd}<office:document-content/>").as_bytes()),
+        ]);
+        if odg::read(&dtd_odg).is_ok() {
+            return Err("ODG content.xml DTD was accepted".into());
+        }
+        let dtd_styles = minimal_pkg(&[
+            ("mimetype", odg::MIME_ODG.as_bytes()),
+            ("styles.xml", format!("{dtd}<office:document-styles/>").as_bytes()),
+            ("content.xml", br#"<?xml version="1.0"?><office:document-content><office:body><office:drawing><draw:page/></office:drawing></office:body></office:document-content>"#),
+        ]);
+        if odg::read(&dtd_styles).is_ok() {
+            return Err("ODG styles.xml DTD was accepted".into());
+        }
+
+        // NaN / Inf / huge coords refused.
+        for bad in ["NaNcm", "Infcm", "-Infcm", "1e308cm"] {
+            let content = format!(
+                r#"<?xml version="1.0"?><office:document-content><office:body><office:drawing><draw:page><draw:rect svg:x="{bad}" svg:y="1cm" svg:width="2cm" svg:height="2cm"/></draw:page></office:drawing></office:body></office:document-content>"#
+            );
+            let pkg = minimal_pkg(&[("content.xml", content.as_bytes())]);
+            if odg::read(&pkg).is_ok() {
+                return Err(format!("ODG non-finite/huge coord '{bad}' was accepted"));
+            }
+        }
+
+        // Deep <draw:g> nesting (>32) refused.
+        let mut deep_g = String::from(r#"<?xml version="1.0"?><office:document-content><office:body><office:drawing><draw:page>"#);
+        for _ in 0..40 {
+            deep_g.push_str("<draw:g>");
+        }
+        deep_g.push_str(r#"<draw:rect svg:x="1cm" svg:y="1cm" svg:width="1cm" svg:height="1cm"/>"#);
+        for _ in 0..40 {
+            deep_g.push_str("</draw:g>");
+        }
+        deep_g.push_str("</draw:page></office:drawing></office:body></office:document-content>");
+        if odg::read(&minimal_pkg(&[("content.xml", deep_g.as_bytes())])).is_ok() {
+            return Err("ODG 40-deep nested <draw:g> was accepted".into());
+        }
+
+        // Oversized layer count (>256) refused.
+        let mut many_layers = String::from(r#"<?xml version="1.0"?><office:document-styles><office:master-styles><draw:layer-set>"#);
+        for i in 0..300 {
+            many_layers.push_str(&format!(r#"<draw:layer draw:name="L{i}"/>"#));
+        }
+        many_layers.push_str("</draw:layer-set></office:master-styles></office:document-styles>");
+        let min_content = br#"<?xml version="1.0"?><office:document-content><office:body><office:drawing><draw:page/></office:drawing></office:body></office:document-content>"#;
+        if odg::read(&minimal_pkg(&[("styles.xml", many_layers.as_bytes()), ("content.xml", min_content)])).is_ok() {
+            return Err("ODG >256 layers was accepted".into());
+        }
+
+        // Path traversal picture href & cyclic style inheritance handled safely with Report notes.
+        let cyc_styles = br#"<?xml version="1.0"?><office:document-styles><office:styles><style:style style:name="S1" style:family="graphic" style:parent-style-name="S2"/><style:style style:name="S2" style:family="graphic" style:parent-style-name="S1"/></office:styles></office:document-styles>"#;
+        let trav_content = br#"<?xml version="1.0"?><office:document-content><office:body><office:drawing><draw:page><draw:frame draw:style-name="S1" svg:x="1cm" svg:y="1cm" svg:width="2cm" svg:height="2cm"><draw:image xlink:href="../../etc/passwd"/></draw:frame></draw:page></office:drawing></office:body></office:document-content>"#;
+        let (doc_safe, loaded_safe) = odg::read(&minimal_pkg(&[("styles.xml", cyc_styles), ("content.xml", trav_content)])).map_err(|e| e.to_string())?;
+        if !doc_safe.media.is_empty() {
+            return Err("path traversal picture leaked into media".into());
+        }
+        let lines = loaded_safe.report.lines();
+        if !lines.iter().any(|l| l.starts_with("dropped\t")) || !lines.iter().any(|l| l.starts_with("approximate\t")) {
+            return Err("missing Report notes for traversal picture and cyclic style".into());
+        }
+        Ok(())
+    });
+
+    // 24. SVG round-trip (`officina_diagram::svg::write_page_svg` -> `svg::read` -> `.odiagram`)
+    r.run("svg-roundtrip-from-diagram-writer", || {
+        let mut doc = Diagram::new();
+        doc.title = "SVG Roundtrip".into();
+        let mut page = Page::new(1, "Canvas");
+        page.width_in = 10.0;
+        page.height_in = 6.0;
+
+        let mut s1 = Shape::new_rect(1, 1.0, 3.0, 2.5, 1.5);
+        s1.style.fill = Some(Fill::Linear {
+            stops: vec![
+                GradientStop { pos: 0.0, color: Color::rgb(0x25, 0x63, 0xEB) },
+                GradientStop { pos: 1.0, color: Color::rgb(0x60, 0xA5, 0xFA) },
+            ],
+            angle_deg: 45.0,
+        });
+        s1.style.stroke = Some(Stroke {
+            color: Some(Color::rgb(0x11, 0x18, 0x27)),
+            width_pt: 2.0,
+            dash: DashPattern::Dash,
+            cap: LineCap::Round,
+            join: LineJoin::Round,
+            ..Default::default()
+        });
+        s1.text = ShapeText::plain("Node Alpha");
+
+        let mut s2 = Shape::new_rect(2, 5.5, 3.0, 2.0, 1.5);
+        s2.geoms = vec![GeomSection::unit_ellipse(2.0, 1.5)];
+        s2.style.fill = Some(Fill::Radial {
+            stops: vec![
+                GradientStop { pos: 0.0, color: Color::rgb(0xFF, 0xFF, 0xFF) },
+                GradientStop { pos: 1.0, color: Color::rgb(0x16, 0xA3, 0x4A) },
+            ],
+            cx: 0.5,
+            cy: 0.5,
+            radius: 0.5,
+        });
+        s2.style.opacity = Some(0.75);
+        s2.text = ShapeText::plain("Node Beta");
+
+        let conn = Shape::new_connector(3, 3.5, 3.75, 5.5, 3.75);
+        page.add_shape(s1);
+        page.add_shape(s2);
+        page.add_shape(conn);
+        doc.pages = vec![page];
+
+        let svg_str = write_page_svg(&doc, 0, &StubFonts, &DrawOptions::default());
+        let (rt, loaded) = svg::read(svg_str.as_bytes()).map_err(|e| e.to_string())?;
+        if (rt.pages[0].width_in - 10.0).abs() > 0.05 || (rt.pages[0].height_in - 6.0).abs() > 0.05 {
+            return Err(format!("SVG page size drifted: {} x {}", rt.pages[0].width_in, rt.pages[0].height_in));
+        }
+        if loaded.shapes < 5 {
+            return Err(format!("SVG round-trip expected >= 5 shapes, got {}", loaded.shapes));
+        }
+        let all_text: String = rt.pages[0].shapes.iter().map(|s| s.text.plain_string()).collect();
+        if !all_text.contains("Node Alpha") || !all_text.contains("Node Beta") {
+            return Err(format!("SVG text lost in round-trip: {all_text:?}"));
+        }
+        let has_linear = rt.pages[0].shapes.iter().any(|s| matches!(s.style.fill, Some(Fill::Linear { .. })));
+        let has_radial = rt.pages[0].shapes.iter().any(|s| matches!(s.style.fill, Some(Fill::Radial { .. })));
+        if !has_linear || !has_radial {
+            return Err("SVG linear/radial gradients not preserved in round-trip".into());
+        }
+        // Native `.odiagram` round-trip must succeed cleanly.
+        let native = write_diagram(&rt, None).map_err(|e| e.to_string())?;
+        let _ = read_diagram(&native).map_err(|e| e.to_string())?;
+        Ok(())
+    });
+
+    // 25. SVG adversarial: <use> billion-laughs, cycles, depth>16, DTD, <script>/<foreignObject>/external href, NaN/huge coords, truncations
+    r.run("svg-adversarial-billion-laughs-dtd-active-nan", || {
+        // 1) SVG <use> billion laughs (10^6 exponential expansion > 10_000 cap).
+        let mut bomb = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs><g id="u0"><rect width="1" height="1"/></g>"#);
+        for lv in 1..=6 {
+            bomb.push_str(&format!(r#"<g id="u{lv}">"#));
+            for _ in 0..10 {
+                bomb.push_str(&format!(r##"<use href="#u{}"/>"##, lv - 1));
+            }
+            bomb.push_str("</g>");
+        }
+        bomb.push_str(r##"</defs><use href="#u6"/></svg>"##);
+        if svg::read(bomb.as_bytes()).is_ok() {
+            return Err("SVG <use> billion-laughs was accepted".into());
+        }
+
+        // 2) Cyclic <use> and >16-deep <use> chain refused.
+        let cyc = br##"<svg xmlns="http://www.w3.org/2000/svg"><defs><g id="a"><use href="#b"/></g><g id="b"><use href="#a"/></g></defs><use href="#a"/></svg>"##;
+        if svg::read(cyc).is_ok() {
+            return Err("cyclic SVG <use> was accepted".into());
+        }
+        let mut deep = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg"><defs><g id="d0"><rect width="1" height="1"/></g>"#);
+        for lv in 1..=20 {
+            deep.push_str(&format!(r##"<g id="d{lv}"><use href="#d{}"/></g>"##, lv - 1));
+        }
+        deep.push_str(r##"</defs><use href="#d20"/></svg>"##);
+        if svg::read(deep.as_bytes()).is_ok() {
+            return Err("20-deep <use> chain (>16) was accepted".into());
+        }
+
+        // 3) XML DTD / XXE refused.
+        let dtd = br#"<?xml version="1.0"?><!DOCTYPE svg [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><svg xmlns="http://www.w3.org/2000/svg">&xxe;</svg>"#;
+        if svg::read(dtd).is_ok() {
+            return Err("SVG DTD was accepted".into());
+        }
+
+        // 4) <script>, <foreignObject>, <filter>, on* handlers, and external href/xlink:href stripped & reported.
+        let active = br##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="200" height="100" onload="evil()">
+            <script>fetch("https://evil.example")</script>
+            <foreignObject x="0" y="0" width="100" height="100"><body xmlns="http://www.w3.org/1999/xhtml">hi</body></foreignObject>
+            <defs><filter id="blur"><feGaussianBlur stdDeviation="4"/></filter></defs>
+            <use xlink:href="https://evil.example/payload.svg#x"/>
+            <image href="file:///etc/passwd" width="50" height="50"/>
+            <rect x="10" y="10" width="50" height="30" fill="url(https://evil.example/g.svg#g)" stroke="#000" filter="url(#blur)" onclick="evil()"/>
+            <rect x="70" y="10" width="50" height="30" fill="#2563eb"/>
+        </svg>"##;
+        let (safe_doc, safe_loaded) = svg::read(active).map_err(|e| e.to_string())?;
+        if safe_doc.pages[0].shapes.len() != 2 {
+            return Err(format!("expected 2 safe rects, got {}", safe_doc.pages[0].shapes.len()));
+        }
+        let lines = safe_loaded.report.lines();
+        for needle in ["<script>", "<foreignObject>", "<filter>", "external", "event handler"] {
+            if !lines.iter().any(|l| l.contains(needle)) {
+                return Err(format!("missing Report note mentioning '{needle}'"));
+            }
+        }
+        // Must serialize cleanly to `.odiagram`.
+        let native = write_diagram(&safe_doc, None).map_err(|e| e.to_string())?;
+        let _ = read_diagram(&native).map_err(|e| e.to_string())?;
+
+        // 5) NaN / Inf / huge coordinates / negative dimensions refused.
+        let bad_svgs = [
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect x="NaN" y="0" width="10" height="10"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect x="Infinity" y="0" width="10" height="10"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><path d="M0 0 L1e308 0"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><path d="M0 0 L1e20 0"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><circle cx="10" cy="10" r="-5"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 NaN 100"/>"#,
+        ];
+        for (i, s) in bad_svgs.iter().enumerate() {
+            if svg::read(s.as_bytes()).is_ok() {
+                return Err(format!("hostile SVG case {i} was accepted"));
+            }
+        }
+
+        // 6) Truncation sweep (0 panics).
+        let sample = write_page_svg(&build_rich_diagram(), 0, &StubFonts, &DrawOptions::default());
+        let sb = sample.as_bytes();
+        for cut in (0..sb.len()).step_by(29) {
+            let _ = svg::read(&sb[..cut]);
+        }
+        Ok(())
+    });
+
+    // 26. Security-verifier regressions (Must-fix #1–#4, Should-fix #5–#6, Minor #7)
+    r.run("odg-svg-security-regressions-must-fix-1-to-6", || {
+        // Must-fix #1: oversized mimetype (> 1024 bytes) refused before inflation.
+        let big_mt = "A".repeat(4096);
+        let min_content = br#"<?xml version="1.0"?><office:document-content><office:body><office:drawing><draw:page/></office:drawing></office:body></office:document-content>"#;
+        let bad_mt_odg = minimal_pkg(&[("mimetype", big_mt.as_bytes()), ("content.xml", min_content)]);
+        if odg::read(&bad_mt_odg).is_ok() {
+            return Err("ODG with >1024-byte mimetype was accepted".into());
+        }
+
+        // Must-fix #2: corrupt/unrecognized TIFF dropped (never stored raw in doc.media).
+        let bad_tiff_content = br#"<?xml version="1.0"?><office:document-content><office:body><office:drawing><draw:page><draw:frame svg:x="1cm" svg:y="1cm" svg:width="2cm" svg:height="2cm"><draw:image xlink:href="Pictures/bad.tif"/></draw:frame></draw:page></office:drawing></office:body></office:document-content>"#;
+        let bad_tiff_odg = minimal_pkg(&[
+            ("mimetype", odg::MIME_ODG.as_bytes()),
+            ("content.xml", bad_tiff_content),
+            ("Pictures/bad.tif", b"II*\0NOT_A_VALID_TIFF"),
+        ]);
+        let (doc_bt, loaded_bt) = odg::read(&bad_tiff_odg).map_err(|e| e.to_string())?;
+        if !doc_bt.media.is_empty() {
+            return Err("invalid TIFF was stored raw in doc.media instead of dropped".into());
+        }
+        if !loaded_bt.report.lines().iter().any(|l| l.starts_with("dropped\t")) {
+            return Err("missing Kind::Dropped report for invalid TIFF".into());
+        }
+
+        // Must-fix #3: subnormal viewBox + stroke-dasharray="0 5" refused (no Inf/NaN).
+        let sub_svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 1e-320 1e-320"><rect width="1" height="1" stroke="black" stroke-dasharray="0 5"/></svg>"#;
+        if svg::read(sub_svg).is_ok() {
+            return Err("subnormal SVG viewBox was accepted".into());
+        }
+        let sub_odg = minimal_pkg(&[(
+            "content.xml",
+            br#"<?xml version="1.0"?><office:document-content><office:body><office:drawing><draw:page><draw:path svg:x="1cm" svg:y="1cm" svg:width="2cm" svg:height="2cm" svg:viewBox="0 0 1e-320 1e-320" svg:d="M0 0 L1 1"/></draw:page></office:drawing></office:body></office:document-content>"#,
+        )]);
+        if odg::read(&sub_odg).is_ok() {
+            return Err("subnormal ODG viewBox was accepted".into());
+        }
+
+        // Must-fix #4a: >4,096 distinct <tspan> styles in SVG + external <a> inside <text> -> clean .odiagram round-trip.
+        let mut many_tspans = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="100"><text x="10" y="20"><a href="https://evil.example">link</a>"#);
+        for i in 0..4_200 {
+            many_tspans.push_str(&format!(r##"<tspan fill="#{:06x}">x</tspan>"##, i & 0xFF_FFFF));
+        }
+        many_tspans.push_str("</text></svg>");
+        let (doc_ts, loaded_ts) = svg::read(many_tspans.as_bytes()).map_err(|e| e.to_string())?;
+        if !loaded_ts.report.lines().iter().any(|l| l.starts_with("inert\t") && l.contains("<a>")) {
+            return Err("missing Kind::Inert for external <a> inside <text>".into());
+        }
+        let native_ts = write_diagram(&doc_ts, None).map_err(|e| format!("write_diagram svg tspans: {e}"))?;
+        let _ = read_diagram(&native_ts).map_err(|e| format!("read_diagram svg tspans: {e}"))?;
+
+        // Must-fix #4b: >4,096 <text:p> with distinct styles in ODG -> clean .odiagram round-trip.
+        let mut many_p_styles = String::from(r#"<?xml version="1.0"?><office:document-styles><office:styles>"#);
+        let mut many_p_content = String::from(r#"<?xml version="1.0"?><office:document-content><office:body><office:drawing><draw:page><draw:rect svg:x="1cm" svg:y="1cm" svg:width="5cm" svg:height="5cm">"#);
+        for i in 0..4_200 {
+            many_p_styles.push_str(&format!(r##"<style:style style:name="P{i}" style:family="paragraph"><style:paragraph-properties fo:margin-top="{:.3}pt"/><style:text-properties fo:color="#{:06x}"/></style:style>"##, (i as f64) * 0.01, i & 0xFF_FFFF));
+            many_p_content.push_str(&format!(r#"<text:p text:style-name="P{i}">a</text:p>"#));
+        }
+        many_p_styles.push_str("</office:styles></office:document-styles>");
+        many_p_content.push_str("</draw:rect></draw:page></office:drawing></office:body></office:document-content>");
+        let (doc_mp, _) = odg::read(&minimal_pkg(&[
+            ("styles.xml", many_p_styles.as_bytes()),
+            ("content.xml", many_p_content.as_bytes()),
+        ])).map_err(|e| e.to_string())?;
+        let native_mp = write_diagram(&doc_mp, None).map_err(|e| format!("write_diagram odg >4096 paras: {e}"))?;
+        let _ = read_diagram(&native_mp).map_err(|e| format!("read_diagram odg >4096 paras: {e}"))?;
+
+        // Must-fix #4c: >256 KiB via <text:tab/> in ODG refused.
+        let mut many_tabs = String::from(r#"<?xml version="1.0"?><office:document-content><office:body><office:drawing><draw:page><draw:rect svg:x="1cm" svg:y="1cm" svg:width="5cm" svg:height="5cm"><text:p>"#);
+        for _ in 0..70_000 {
+            many_tabs.push_str("<text:tab/>");
+        }
+        many_tabs.push_str("</text:p></draw:rect></draw:page></office:drawing></office:body></office:document-content>");
+        if odg::read(&minimal_pkg(&[("content.xml", many_tabs.as_bytes())])).is_ok() {
+            return Err("ODG with 70,000 <text:tab/> runs was accepted".into());
+        }
+
+        // Should-fix #5 & Minor #7: uppercase URL(...) paint/marker refused with Kind::Inert, and <script> counted once.
+        let css_url_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+            <script>x()</script>
+            <rect width="20" height="20" fill="URL(https://evil.example/g.svg#g) red" stroke="URL(https://evil.example/s.svg#s)" marker-end="URL(https://evil.example/m.svg#m)"/>
+        </svg>"##;
+        let (_, loaded_u) = svg::read(css_url_svg).map_err(|e| e.to_string())?;
+        let u_lines = loaded_u.report.lines();
+        if !u_lines.iter().any(|l| l.starts_with("inert\t1\t") && l.contains("<script>")) {
+            return Err(format!("expected <script> counted exactly once, got: {u_lines:?}"));
+        }
+        if !u_lines.iter().any(|l| l.starts_with("inert\t") && l.contains("paint server")) {
+            return Err("missing Kind::Inert for uppercase URL(...) paint server".into());
+        }
+        if !u_lines.iter().any(|l| l.starts_with("inert\t") && l.contains("marker URL")) {
+            return Err("missing Kind::Inert for uppercase URL(...) marker".into());
+        }
+
+        // Should-fix #6: u32::MAX glue point does not wrap to 99, and unbounded rotate sum is rejected.
+        let gp_odg = minimal_pkg(&[(
+            "content.xml",
+            br#"<?xml version="1.0"?><office:document-content><office:body><office:drawing><draw:page><draw:rect draw:id="r1" svg:x="1cm" svg:y="1cm" svg:width="2cm" svg:height="2cm"/><draw:connector svg:x1="1cm" svg:y1="1cm" svg:x2="5cm" svg:y2="5cm" draw:start-shape="r1" draw:start-glue-point="4294967295"/></draw:page></office:drawing></office:body></office:document-content>"#,
+        )]);
+        let (doc_gp, _) = odg::read(&gp_odg).map_err(|e| e.to_string())?;
+        if doc_gp.pages[0].connects.first().map(|c| c.to_part) != Some(TO_PART_WHOLE_SHAPE) {
+            return Err(format!("u32::MAX glue point wrapped: {:?}", doc_gp.pages[0].connects));
+        }
+        let rot_odg = minimal_pkg(&[(
+            "content.xml",
+            br#"<?xml version="1.0"?><office:document-content><office:body><office:drawing><draw:page><draw:rect svg:width="2cm" svg:height="2cm" draw:transform="rotate(9000000) rotate(9000000)"/></draw:page></office:drawing></office:body></office:document-content>"#,
+        )]);
+        if odg::read(&rot_odg).is_ok() {
+            return Err("out-of-range ODG rotate sum was accepted".into());
+        }
+        Ok(())
+    });
 }
 
 fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
@@ -1002,7 +1433,7 @@ fn collect_visio_files(dir: &Path, out: &mut Vec<PathBuf>) {
             collect_visio_files(&p, out);
         } else if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
             let ext = ext.to_ascii_lowercase();
-            if matches!(ext.as_str(), "vsdx" | "vssx" | "vstx" | "vsdm" | "vssm" | "vstm") {
+            if matches!(ext.as_str(), "vsdx" | "vssx" | "vstx" | "vsdm" | "vssm" | "vstm" | "odg" | "svg") {
                 out.push(p);
             }
         }
@@ -1047,6 +1478,14 @@ fn main() {
                     let (st, _) = vsdx::read_stencil(&bytes).map_err(|e| e.to_string())?;
                     let rt_bytes = vsdx::write_stencil(&st, Vec::new()).map_err(|e| e.to_string())?;
                     let _ = vsdx::read_stencil(&rt_bytes).map_err(|e| e.to_string())?;
+                } else if ext == "odg" {
+                    let (doc, _) = odg::read(&bytes).map_err(|e| e.to_string())?;
+                    let rt_bytes = odg::write(&doc, Vec::new()).map_err(|e| e.to_string())?;
+                    let _ = odg::read(&rt_bytes).map_err(|e| e.to_string())?;
+                } else if ext == "svg" {
+                    let (doc, _) = svg::read(&bytes).map_err(|e| e.to_string())?;
+                    let native = write_diagram(&doc, None).map_err(|e| e.to_string())?;
+                    let _ = read_diagram(&native).map_err(|e| e.to_string())?;
                 } else {
                     let (doc, loaded) = vsdx::read(&bytes).map_err(|e| e.to_string())?;
                     let kind = loaded.kind.unwrap_or(VsdxKind::Vsdx);

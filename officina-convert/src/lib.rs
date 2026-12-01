@@ -26,12 +26,14 @@ pub mod pictures;
 #[cfg(feature = "read")]
 pub mod raster;
 pub mod odfcrypt;
+pub mod odg;
 pub mod odp;
 pub mod ods;
 pub mod opc;
 pub mod pptx;
 pub mod report;
 pub mod rtf;
+pub mod svg;
 pub mod vsdx;
 pub mod mail_merge;
 pub mod sealed;

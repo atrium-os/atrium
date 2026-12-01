@@ -153,12 +153,12 @@ fn finish(mut stdin: impl Write + Send, mut stdout: impl Read, mut err: impl Rea
     })
 }
 
-/// A file in `kind` (docx, xlsx, xlsm, pptx, odt, ods, odp), as written,
-/// protected with `password`: Agile encryption for OOXML, AES-256-CBC
-/// parts for ODF.
+/// A file in `kind` (docx, xlsx, xlsm, pptx, vsdx, odt, ods, odp, odg), as
+/// written, protected with `password`: Agile encryption for OOXML/OPC,
+/// AES-256-CBC parts for ODF.
 pub fn protect(kind: &str, file: &[u8], password: &str) -> Result<Vec<u8>, crate::crypt::CryptError> {
     match kind {
-        "odt" | "ods" | "odp" => crate::odfcrypt::encrypt(file, password),
+        "odt" | "ods" | "odp" | "odg" => crate::odfcrypt::encrypt(file, password),
         _ => Ok(crate::crypt::encrypt(file, password)),
     }
 }
@@ -169,11 +169,12 @@ pub fn protect(kind: &str, file: &[u8], password: &str) -> Result<Vec<u8>, crate
 /// it has sandboxed itself. The error is the stderr line's text.
 pub fn unprotect(kind: &str, input: Vec<u8>, password: Option<&str>) -> Result<Vec<u8>, String> {
     use crate::crypt::CryptError;
-    if matches!(kind, "xls" | "doc" | "ppt") {
-        // The binary formats encrypt in their own way: their readers decrypt.
+    if matches!(kind, "xls" | "doc" | "ppt" | "svg") {
+        // The binary formats encrypt in their own way (their readers decrypt),
+        // and SVG is plain XML with no container encryption.
         return Ok(input);
     }
-    let odf = matches!(kind, "odt" | "ods" | "odp");
+    let odf = matches!(kind, "odt" | "ods" | "odp" | "odg");
     let locked = if odf { crate::odfcrypt::is_encrypted_odf(&input) } else { crate::crypt::is_encrypted_ooxml(&input) };
     if !locked {
         return Ok(input);
@@ -184,4 +185,37 @@ pub fn unprotect(kind: &str, input: Vec<u8>, password: Option<&str>) -> Result<V
         CryptError::WrongPassword => WRONG_PASSWORD.into(),
         e => e.to_string(),
     })
+}
+
+#[cfg(all(test, feature = "read"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn odg_uses_odf_encryption_and_svg_skips_probe() {
+        let doc = officina_diagram::model::Diagram::new();
+        let plain_odg = crate::odg::write(&doc, Vec::new()).unwrap();
+        let enc_odg = protect("odg", &plain_odg, "secret").unwrap();
+        assert!(crate::odfcrypt::is_encrypted_odf(&enc_odg));
+        assert_eq!(unprotect("odg", enc_odg.clone(), None).unwrap_err(), NEEDS_PASSWORD);
+        assert_eq!(unprotect("odg", enc_odg.clone(), Some("wrong")).unwrap_err(), WRONG_PASSWORD);
+        let dec_odg = unprotect("odg", enc_odg, Some("secret")).unwrap();
+        let (rt, _) = crate::odg::read(&dec_odg).unwrap();
+        assert_eq!(rt.pages.len(), 1);
+
+        let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"/>".to_vec();
+        assert_eq!(unprotect("svg", svg.clone(), None).unwrap(), svg);
+    }
+
+    #[test]
+    fn vsdx_variants_protect_and_unprotect() {
+        let doc = officina_diagram::model::Diagram::new();
+        let plain = crate::vsdx::write(&doc, Vec::new()).unwrap();
+        for kind in ["vsdx", "vstx", "vsdm", "vstm"] {
+            let enc = protect(kind, &plain, "pw").unwrap();
+            assert_eq!(unprotect(kind, enc.clone(), None).unwrap_err(), NEEDS_PASSWORD);
+            let dec = unprotect(kind, enc, Some("pw")).unwrap();
+            assert_eq!(dec, plain);
+        }
+    }
 }
