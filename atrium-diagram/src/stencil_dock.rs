@@ -1,0 +1,555 @@
+//! Collapsible left **Stencil & Page/Layer Dock**
+//! (`docs/spec/officina-diagram.md` §5.5, §5.6, §6.4).
+//!
+//! Ships all 7 clean-room built-in stencil packs (Basic Shapes, Flowchart, UML,
+//! Network & Cloud, Org Chart, ER / Database, BPMN / Swimlanes) alongside custom
+//! `.ostencil`/`.vssx` packs, layer visibility/lock/print/active toggles, and
+//! page tabs with add/rename/reorder/background-page assignment.
+
+use officina_diagram::model::{Layer, Master, Page, ShapeId, Stencil};
+use officina_diagram::ops::DiagramOp;
+use officina_diagram::stencils;
+use pergola::geom::Rect;
+use pergola::node::{Node, TextStyle};
+use pergola::reactive::Mutable;
+use pergola::text_edit::TextEdit;
+use pergola::theme::{font, type_size, Weight};
+use pergola::view::{Ctx, View};
+use pergola::widgets::{Button, TextField};
+
+use crate::doc::Doc;
+
+pub const DOCK_W: f32 = 220.0;
+pub const TABS_H: f32 = 30.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DockTab {
+    #[default]
+    Stencils,
+    Layers,
+}
+
+/// Actions emitted by the stencil dock, layer list, or page tabs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DockAction {
+    SwitchTab(DockTab),
+    SelectPack(usize),
+    PlaceMaster { pack_idx: usize, master_idx: usize },
+    LoadCustomStencil,
+    AddLayer,
+    ToggleLayerVisible(u32),
+    ToggleLayerLock(u32),
+    ToggleLayerPrint(u32),
+    ToggleLayerActive(u32),
+    SelectPage(usize),
+    AddPage,
+    RenamePage(usize),
+    MovePageLeft(usize),
+    MovePageRight(usize),
+    TogglePageBackground(usize),
+    AssignBackPage(usize),
+}
+
+/// Returns all 7 clean-room built-in stencil packs from `officina-diagram`.
+pub fn all_builtin_stencils() -> Vec<Stencil> {
+    stencils::builtin_stencils()
+}
+
+/// Instantiates `master` on the active page centered at `(pin_x, pin_y)` via
+/// a single atomic undoable `Doc::run` transaction.
+pub fn place_master(
+    doc: &mut Doc,
+    master: &Master,
+    pin_x: f64,
+    pin_y: f64,
+) -> Option<ShapeId> {
+    let page_id = doc.current_page_id()?;
+    let root = master.root_shape()?.clone();
+    let mut next_id = doc.diagram.next_id.max(1);
+    let mut ops = Vec::new();
+
+    // Match existing document master strictly by `unique_id` when present so
+    // stencil-local numeric `master.id`s never collide with `doc.diagram.next_id`.
+    let existing_mid = if !master.unique_id.is_empty() {
+        doc.diagram
+            .masters
+            .iter()
+            .find(|m| m.unique_id == master.unique_id)
+            .map(|m| m.id)
+    } else {
+        doc.diagram
+            .masters
+            .iter()
+            .find(|m| m.unique_id.is_empty() && m.id == master.id && m.name == master.name)
+            .map(|m| m.id)
+    };
+
+    let master_id = if let Some(mid) = existing_mid {
+        mid
+    } else {
+        let mid = next_id;
+        next_id = next_id.saturating_add(1);
+        let mut cloned = master.clone();
+        cloned.id = mid;
+        ops.push(DiagramOp::AddMaster {
+            index: doc.diagram.masters.len(),
+            master: Box::new(cloned),
+        });
+        mid
+    };
+
+    let active_layers: Vec<u32> = doc
+        .current_page()
+        .map(|p| p.layers.iter().filter(|l| l.active).map(|l| l.id).collect())
+        .unwrap_or_default();
+
+    let sid = next_id;
+    next_id = next_id.saturating_add(1);
+    let mut inst = root.clone();
+    inst.id = sid;
+    inst.master_id = Some(master_id);
+    inst.master_shape_id = Some(root.id);
+    inst.xform.pin_x = pin_x;
+    inst.xform.pin_y = pin_y;
+    inst.children.clear();
+    if !active_layers.is_empty() {
+        inst.layer_members = active_layers;
+    }
+
+    let z_index = doc.current_page().map_or(0, |p| p.top_level.len());
+    let mut shape_ops = Vec::new();
+    shape_ops.push(DiagramOp::InsertShape {
+        page_id,
+        shape: Box::new(inst),
+        parent: None,
+        z_index,
+    });
+    // Recursively clone grouped master descendants with freshly allocated IDs.
+    clone_master_children(
+        master,
+        &root.children,
+        page_id,
+        sid,
+        master_id,
+        &mut next_id,
+        &mut shape_ops,
+        0,
+    );
+
+    ops.push(DiagramOp::SetNextId { next_id });
+    ops.extend(shape_ops);
+    doc.run(&format!("Place {}", master.name), ops);
+    Some(sid)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clone_master_children(
+    master: &Master,
+    child_ids: &[ShapeId],
+    page_id: u32,
+    parent_id: ShapeId,
+    master_id: u32,
+    next_id: &mut u32,
+    ops: &mut Vec<DiagramOp>,
+    depth: usize,
+) {
+    if depth >= officina_diagram::model::MAX_GROUP_DEPTH {
+        return;
+    }
+    for (ci, &orig_cid) in child_ids.iter().enumerate() {
+        let Some(orig_child) = master.find_shape(orig_cid) else {
+            continue;
+        };
+        let new_cid = *next_id;
+        *next_id = next_id.saturating_add(1);
+        let mut cloned = orig_child.clone();
+        cloned.id = new_cid;
+        cloned.master_id = Some(master_id);
+        cloned.master_shape_id = Some(orig_child.id);
+        cloned.children.clear();
+        ops.push(DiagramOp::InsertShape {
+            page_id,
+            shape: Box::new(cloned),
+            parent: Some(parent_id),
+            z_index: ci,
+        });
+        if !orig_child.children.is_empty() {
+            clone_master_children(
+                master,
+                &orig_child.children,
+                page_id,
+                new_cid,
+                master_id,
+                next_id,
+                ops,
+                depth + 1,
+            );
+        }
+    }
+}
+
+/// Adds a new page to `doc` as an undoable transaction and switches to it.
+pub fn add_page(doc: &mut Doc) -> usize {
+    let idx = doc.diagram.pages.len();
+    let pid = doc.diagram.next_id.max(1);
+    let name = format!("Page-{}", idx + 1);
+    let page = Page::new(pid, name);
+    doc.run(
+        "Add Page",
+        vec![
+            DiagramOp::SetNextId {
+                next_id: pid.saturating_add(1),
+            },
+            DiagramOp::AddPage {
+                index: idx,
+                page: Box::new(page),
+            },
+        ],
+    );
+    doc.select_page(idx);
+    idx
+}
+
+/// Adds a new layer to the active page via an undoable `DiagramOp::SetLayer`.
+pub fn add_layer(doc: &mut Doc, name: impl Into<String>) -> Option<u32> {
+    let page = doc.current_page()?;
+    let page_id = page.id;
+    let next_lid = page.layers.iter().map(|l| l.id).max().map_or(0, |m| m + 1);
+    let layer = Layer {
+        id: next_lid,
+        name: name.into(),
+        ..Default::default()
+    };
+    doc.run("Add Layer", vec![DiagramOp::SetLayer { page_id, layer }]);
+    Some(next_lid)
+}
+
+/// Renders the collapsible left Stencil & Layer Dock.
+#[allow(clippy::too_many_arguments)]
+pub fn render_dock(
+    ctx: &mut Ctx,
+    rect: Rect,
+    tab: DockTab,
+    packs: &[Stencil],
+    active_pack: usize,
+    search: Mutable<TextEdit>,
+    page: Option<&Page>,
+    emit: impl Fn(DockAction) + Clone + Send + Sync + 'static,
+) {
+    let t = ctx.theme;
+    ctx.add(Node::Rect {
+        rect,
+        fill: t.bg_surface(),
+        radius: 0.0,
+    });
+    // Right border divider.
+    ctx.add(Node::Path {
+        p0: (rect.x() + rect.w() - 1.0, rect.y()),
+        p1: (rect.x() + rect.w() - 1.0, rect.y() + rect.h()),
+        width: 1.0,
+        color: t.border_default(),
+    });
+
+    let pad = 8.0;
+    let inner_w = (rect.w() - pad * 2.0).max(40.0);
+    let half_w = (inner_w - 4.0) * 0.5;
+    let mut y = rect.y() + pad;
+
+    // Tab switcher: Stencils | Layers.
+    let e_st = emit.clone();
+    let st_btn = if tab == DockTab::Stencils {
+        Button::primary("Stencils")
+    } else {
+        Button::secondary("Stencils")
+    };
+    st_btn
+        .at(rect.x() + pad, y)
+        .width(half_w)
+        .on_click(move || e_st(DockAction::SwitchTab(DockTab::Stencils)))
+        .render(ctx);
+
+    let e_ly = emit.clone();
+    let ly_btn = if tab == DockTab::Layers {
+        Button::primary("Layers")
+    } else {
+        Button::secondary("Layers")
+    };
+    ly_btn
+        .at(rect.x() + pad + half_w + 4.0, y)
+        .width(half_w)
+        .on_click(move || e_ly(DockAction::SwitchTab(DockTab::Layers)))
+        .render(ctx);
+    y += 36.0;
+
+    match tab {
+        DockTab::Stencils => {
+            let query = search.get_cloned().text().to_ascii_lowercase();
+            TextField::new(search)
+                .placeholder("Search stencils...")
+                .at(rect.x() + pad, y)
+                .width(inner_w)
+                .render(ctx);
+            y += 38.0;
+
+            let header_style = TextStyle {
+                family: font::SANS.into(),
+                size: type_size::XS,
+                weight: Weight::Semibold,
+                color: t.text_secondary(),
+            };
+
+            if query.trim().is_empty() {
+                // Pack selector pills.
+                for (pi, pack) in packs.iter().enumerate() {
+                    if y + 24.0 > rect.y() + rect.h() - 140.0 {
+                        break;
+                    }
+                    let e = emit.clone();
+                    let btn = if pi == active_pack {
+                        Button::primary(&pack.name)
+                    } else {
+                        Button::ghost(&pack.name)
+                    };
+                    btn.at(rect.x() + pad, y)
+                        .width(inner_w)
+                        .on_click(move || e(DockAction::SelectPack(pi)))
+                        .render(ctx);
+                    y += 28.0;
+                }
+                y += 4.0;
+                ctx.add(Node::Text {
+                    rect: Rect::new(rect.x() + pad, y, inner_w, 16.0),
+                    content: "Shapes (click to place)".into(),
+                    style: header_style,
+                });
+                y += 18.0;
+                if let Some(pack) = packs.get(active_pack) {
+                    for (mi, m) in pack.masters.iter().enumerate() {
+                        if y + 28.0 > rect.y() + rect.h() - 40.0 {
+                            break;
+                        }
+                        let e = emit.clone();
+                        Button::secondary(&m.name)
+                            .at(rect.x() + pad, y)
+                            .width(inner_w)
+                            .on_click(move || {
+                                e(DockAction::PlaceMaster {
+                                    pack_idx: active_pack,
+                                    master_idx: mi,
+                                })
+                            })
+                            .render(ctx);
+                        y += 30.0;
+                    }
+                }
+            } else {
+                // Filtered search across all packs.
+                ctx.add(Node::Text {
+                    rect: Rect::new(rect.x() + pad, y, inner_w, 16.0),
+                    content: "Matching Shapes".into(),
+                    style: header_style,
+                });
+                y += 18.0;
+                for (pi, pack) in packs.iter().enumerate() {
+                    for (mi, m) in pack.masters.iter().enumerate() {
+                        if !m.name.to_ascii_lowercase().contains(query.trim()) {
+                            continue;
+                        }
+                        if y + 28.0 > rect.y() + rect.h() - 40.0 {
+                            break;
+                        }
+                        let e = emit.clone();
+                        Button::secondary(format!("{} ({})", m.name, pack.name))
+                            .at(rect.x() + pad, y)
+                            .width(inner_w)
+                            .on_click(move || {
+                                e(DockAction::PlaceMaster {
+                                    pack_idx: pi,
+                                    master_idx: mi,
+                                })
+                            })
+                            .render(ctx);
+                        y += 30.0;
+                    }
+                }
+            }
+
+            // Bottom custom stencil loader button.
+            let e_load = emit;
+            Button::secondary("+ Load .vssx / .ostencil")
+                .at(rect.x() + pad, (rect.y() + rect.h() - 36.0).max(y))
+                .width(inner_w)
+                .on_click(move || e_load(DockAction::LoadCustomStencil))
+                .render(ctx);
+        }
+        DockTab::Layers => {
+            let e_add = emit.clone();
+            Button::secondary("+ Add Layer")
+                .at(rect.x() + pad, y)
+                .width(inner_w)
+                .on_click(move || e_add(DockAction::AddLayer))
+                .render(ctx);
+            y += 36.0;
+
+            let lbl_style = TextStyle {
+                family: font::SANS.into(),
+                size: type_size::SM,
+                weight: Weight::Medium,
+                color: t.text_primary(),
+            };
+            if let Some(p) = page {
+                if p.layers.is_empty() {
+                    ctx.add(Node::Text {
+                        rect: Rect::new(rect.x() + pad, y, inner_w, 18.0),
+                        content: "No layers (all shapes visible)".into(),
+                        style: TextStyle {
+                            color: t.text_secondary(),
+                            ..lbl_style.clone()
+                        },
+                    });
+                }
+                for layer in &p.layers {
+                    if y + 52.0 > rect.y() + rect.h() {
+                        break;
+                    }
+                    ctx.add(Node::Text {
+                        rect: Rect::new(rect.x() + pad, y, inner_w, 18.0),
+                        content: layer.name.clone(),
+                        style: lbl_style.clone(),
+                    });
+                    y += 20.0;
+                    let lid = layer.id;
+                    let bw = ((inner_w - 12.0) / 4.0).max(36.0);
+                    let mut bx = rect.x() + pad;
+
+                    let e1 = emit.clone();
+                    (if layer.visible {
+                        Button::primary("V")
+                    } else {
+                        Button::secondary("V")
+                    })
+                    .tooltip("Toggle visibility")
+                    .at(bx, y)
+                    .width(bw)
+                    .on_click(move || e1(DockAction::ToggleLayerVisible(lid)))
+                    .render(ctx);
+                    bx += bw + 4.0;
+
+                    let e2 = emit.clone();
+                    (if layer.lock {
+                        Button::destructive("L")
+                    } else {
+                        Button::secondary("L")
+                    })
+                    .tooltip("Toggle lock")
+                    .at(bx, y)
+                    .width(bw)
+                    .on_click(move || e2(DockAction::ToggleLayerLock(lid)))
+                    .render(ctx);
+                    bx += bw + 4.0;
+
+                    let e3 = emit.clone();
+                    (if layer.print {
+                        Button::primary("P")
+                    } else {
+                        Button::secondary("P")
+                    })
+                    .tooltip("Toggle print")
+                    .at(bx, y)
+                    .width(bw)
+                    .on_click(move || e3(DockAction::ToggleLayerPrint(lid)))
+                    .render(ctx);
+                    bx += bw + 4.0;
+
+                    let e4 = emit.clone();
+                    (if layer.active {
+                        Button::primary("A")
+                    } else {
+                        Button::secondary("A")
+                    })
+                    .tooltip("Toggle active layer")
+                    .at(bx, y)
+                    .width(bw)
+                    .on_click(move || e4(DockAction::ToggleLayerActive(lid)))
+                    .render(ctx);
+
+                    y += 36.0;
+                }
+            }
+        }
+    }
+}
+
+/// Renders the bottom Page Tabs strip (select, + New Page, background flag, assign BackPage).
+pub fn render_page_tabs(
+    ctx: &mut Ctx,
+    rect: Rect,
+    pages: &[Page],
+    active_idx: usize,
+    emit: impl Fn(DockAction) + Clone + Send + Sync + 'static,
+) {
+    let t = ctx.theme;
+    ctx.add(Node::Rect {
+        rect,
+        fill: t.bg_surface(),
+        radius: 0.0,
+    });
+    ctx.add(Node::Path {
+        p0: (rect.x(), rect.y()),
+        p1: (rect.x() + rect.w(), rect.y()),
+        width: 1.0,
+        color: t.border_default(),
+    });
+
+    let mut x = rect.x() + 6.0;
+    let y = rect.y() + 2.0;
+    for (i, p) in pages.iter().enumerate() {
+        let label = if p.is_background {
+            format!("BG: {}", p.name)
+        } else {
+            p.name.clone()
+        };
+        let w = (label.len() as f32 * 7.5 + 24.0).clamp(68.0, 150.0);
+        if x + w > rect.x() + rect.w() - 180.0 {
+            break;
+        }
+        let e = emit.clone();
+        let btn = if i == active_idx {
+            Button::primary(label)
+        } else {
+            Button::secondary(label)
+        };
+        btn.at(x, y)
+            .width(w)
+            .on_click(move || e(DockAction::SelectPage(i)))
+            .render(ctx);
+        x += w + 4.0;
+    }
+
+    let e_add = emit.clone();
+    Button::ghost("+ Page")
+        .at(x, y)
+        .width(64.0)
+        .on_click(move || e_add(DockAction::AddPage))
+        .render(ctx);
+    x += 68.0;
+
+    if x + 92.0 < rect.x() + rect.w() {
+        let e_bg = emit.clone();
+        Button::ghost("BG Toggle")
+            .at(x, y)
+            .width(86.0)
+            .on_click(move || e_bg(DockAction::TogglePageBackground(active_idx)))
+            .render(ctx);
+        x += 90.0;
+    }
+
+    if x + 90.0 < rect.x() + rect.w() {
+        let e_assign = emit;
+        Button::ghost("Link BG")
+            .at(x, y)
+            .width(74.0)
+            .on_click(move || e_assign(DockAction::AssignBackPage(active_idx)))
+            .render(ctx);
+    }
+}

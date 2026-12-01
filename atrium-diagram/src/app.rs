@@ -1,0 +1,1621 @@
+//! Top-level Pergola `DiagramApp` view, toolbar, keyboard shortcuts,
+//! alignment/distribution/group/z-order actions, Import Notes banner, and
+//! Monstrator hyperlink dispatch (`docs/spec/officina-diagram.md` §6.4, §7.2).
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use officina_diagram::draw::{draw_page, DrawOptions};
+use officina_diagram::model::{ShapeId, Stencil};
+use officina_diagram::ops::{
+    duplicate_selection_ops, group_shapes_ops, reorder_op, ungroup_shape_ops, DiagramOp,
+    ZOrderAction,
+};
+use officina_diagram::routing::{LineRouteExt, RouteStyle};
+use officina_text::layout::{FixedFonts, Fonts, PinnedFonts};
+use pergola::event::{Event, Key, Modifiers};
+use pergola::geom::{Point, Rect};
+use pergola::interaction::ScrollKind;
+use pergola::node::{Node, TextStyle};
+use pergola::reactive::Mutable;
+use pergola::text_edit::TextEdit;
+use pergola::theme::{font, radius, type_size, Weight};
+use pergola::view::{Ctx, View};
+use pergola::widgets::{Button, TextField};
+
+use crate::canvas::{CanvasOutcome, CanvasState, QuickShapeKind, Tool};
+use crate::clipboard;
+use crate::doc::Doc;
+use crate::frame::FrameEdit;
+use crate::inspector::{self, InspectorAction, INSPECTOR_W};
+use crate::palette::{self, PaletteState};
+use crate::render::{
+    render_display_list, render_overlays, render_rulers, render_snap_grid, RenderStats, RULER_SIZE,
+};
+use crate::stencil_dock::{self, DockAction, DockTab, DOCK_W, TABS_H};
+
+pub const PICKER_SLOT: u64 = 1;
+pub const TOOLBAR_H: f32 = 44.0;
+pub const BANNER_H: f32 = 28.0;
+pub const STATUS_H: f32 = 24.0;
+
+static NEXT_DOC_KEY: AtomicU64 = AtomicU64::new(1);
+
+/// Commands queued from UI controls, keyboard shortcuts, or the Command Palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cmd {
+    // I/O commands handled by the binary event loop.
+    Open,
+    Save,
+    SaveAs,
+    ExportSvg,
+    ExportPng,
+    ExportPdf,
+    Print,
+    LoadStencil,
+    InsertPicture,
+    PasswordDone,
+    PasswordClose,
+    CloseSave,
+    CloseDiscard,
+    CloseCancel,
+
+    // In-process editing & view commands handled directly by `DiagramApp`.
+    Undo,
+    Redo,
+    Copy,
+    Cut,
+    Paste,
+    Duplicate,
+    DeleteSelected,
+    SelectAll,
+    ToolSelect,
+    ToolConnectorOrtho,
+    ToolConnectorStraight,
+    ToolConnectorCurved,
+    ToolText,
+    ToolPan,
+    InsertRect,
+    InsertRoundRect,
+    InsertEllipse,
+    InsertDiamond,
+    Group,
+    Ungroup,
+    BringToFront,
+    SendToBack,
+    BringForward,
+    SendBackward,
+    AlignLeft,
+    AlignCenter,
+    AlignRight,
+    AlignTop,
+    AlignMiddle,
+    AlignBottom,
+    DistributeH,
+    DistributeV,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    ZoomFit,
+    ToggleGrid,
+    ToggleDock,
+    ToggleInspector,
+    TogglePalette,
+    AddPage,
+    DismissNotes,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Ui {
+    pub asking: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PasswordBar {
+    pub open: bool,
+    pub prompt: String,
+    pub setting: bool,
+}
+
+enum UiAction {
+    Cmd(Cmd),
+    Dock(DockAction),
+    Inspector(InspectorAction),
+    ClosePalette,
+}
+
+/// Pergola `View` for Atrium Diagram.
+#[derive(Clone)]
+pub struct DiagramApp {
+    pub doc: Rc<RefCell<Doc>>,
+    pub canvas: Rc<RefCell<CanvasState>>,
+    pub ui: Mutable<Ui>,
+    pub rev: Mutable<u64>,
+    pub dirty_flag: Arc<AtomicBool>,
+    io_cmds: Arc<Mutex<Vec<Cmd>>>,
+    ui_actions: Arc<Mutex<Vec<UiAction>>>,
+    pub size: Rc<Cell<(f32, f32)>>,
+    pub scale: Rc<Cell<f64>>,
+    pub dock_open: Rc<Cell<bool>>,
+    pub inspector_open: Rc<Cell<bool>>,
+    pub dock_tab: Rc<Cell<DockTab>>,
+    pub active_pack: Rc<Cell<usize>>,
+    pub shapesheet_open: Rc<Cell<bool>>,
+    pub notes_dismissed: Rc<Cell<bool>>,
+    pub stencils: Rc<RefCell<Vec<Stencil>>>,
+    pub stencil_search: Mutable<TextEdit>,
+    pub palette: Rc<RefCell<PaletteState>>,
+    pub password: Mutable<PasswordBar>,
+    pub password_text: Mutable<TextEdit>,
+    pub closing: Mutable<bool>,
+    pub last_stats: Rc<Cell<RenderStats>>,
+    fonts: Rc<dyn Fonts>,
+    doc_key: Rc<Cell<u64>>,
+    last_mods: Rc<Cell<Modifiers>>,
+}
+
+impl DiagramApp {
+    pub fn new(
+        doc: Doc,
+        dirty: Arc<AtomicBool>,
+        size: (f32, f32),
+    ) -> Self {
+        let fonts: Rc<dyn Fonts> = match PinnedFonts::new() {
+            Ok(f) => Rc::new(f),
+            Err(_) => Rc::new(FixedFonts),
+        };
+        let mut packs = stencil_dock::all_builtin_stencils();
+        packs.extend(crate::doc::load_custom_stencils());
+
+        let mut canvas = CanvasState::default();
+        let canvas_rect = compute_canvas_viewport(size, true, true, !doc.notes.is_empty());
+        canvas.camera.viewport = canvas_rect;
+        if let Some(p) = doc.current_page() {
+            canvas.camera.fit_page(p.width_in, p.height_in);
+        }
+
+        let ui = Mutable::with_dirty(Ui::default(), dirty.clone());
+        let rev = Mutable::with_dirty(0u64, dirty.clone());
+        let stencil_search = Mutable::with_dirty(TextEdit::new(""), dirty.clone());
+        let palette_query = Mutable::with_dirty(TextEdit::new(""), dirty.clone());
+        let password = Mutable::with_dirty(PasswordBar::default(), dirty.clone());
+        let password_text = Mutable::with_dirty(TextEdit::new(""), dirty.clone());
+        let closing = Mutable::with_dirty(false, dirty.clone());
+
+        DiagramApp {
+            doc: Rc::new(RefCell::new(doc)),
+            canvas: Rc::new(RefCell::new(canvas)),
+            ui,
+            rev,
+            dirty_flag: dirty,
+            io_cmds: Arc::new(Mutex::new(Vec::new())),
+            ui_actions: Arc::new(Mutex::new(Vec::new())),
+            size: Rc::new(Cell::new(size)),
+            scale: Rc::new(Cell::new(1.0)),
+            dock_open: Rc::new(Cell::new(true)),
+            inspector_open: Rc::new(Cell::new(true)),
+            dock_tab: Rc::new(Cell::new(DockTab::Stencils)),
+            active_pack: Rc::new(Cell::new(0)),
+            shapesheet_open: Rc::new(Cell::new(false)),
+            notes_dismissed: Rc::new(Cell::new(false)),
+            stencils: Rc::new(RefCell::new(packs)),
+            stencil_search,
+            palette: Rc::new(RefCell::new(PaletteState::new(palette_query))),
+            password,
+            password_text,
+            closing,
+            last_stats: Rc::new(Cell::new(RenderStats::default())),
+            fonts,
+            doc_key: Rc::new(Cell::new(NEXT_DOC_KEY.fetch_add(1, Ordering::Relaxed))),
+            last_mods: Rc::new(Cell::new(Modifiers::default())),
+        }
+    }
+
+    pub fn fonts(&self) -> &dyn Fonts {
+        self.fonts.as_ref()
+    }
+
+    pub fn doc_key(&self) -> u64 {
+        self.doc_key.get()
+    }
+
+    pub fn changed(&self) {
+        self.rev.set(self.rev.get().wrapping_add(1));
+        self.dirty_flag.store(true, Ordering::Release);
+    }
+
+    /// Replaces the open document (e.g. after File -> Open or recovery) and returns the old one.
+    pub fn replace(&self, next: Doc) -> Doc {
+        let old_key = self.doc_key.get();
+        crate::decode::clear_doc_cache(old_key);
+        self.doc_key.set(NEXT_DOC_KEY.fetch_add(1, Ordering::Relaxed));
+        self.notes_dismissed.set(false);
+        let old = std::mem::replace(&mut *self.doc.borrow_mut(), next);
+        {
+            let mut cv = self.canvas.borrow_mut();
+            cv.selected.clear();
+            cv.editing_group = None;
+            cv.text_edit = None;
+            if let Some(p) = self.doc.borrow().current_page() {
+                cv.camera.fit_page(p.width_in, p.height_in);
+            }
+        }
+        self.changed();
+        old
+    }
+
+    /// Adds a loaded custom stencil pack to the dock and persists it in persona storage.
+    pub fn add_custom_stencil(&self, stencil: Stencil) {
+        let name = stencil.name.clone();
+        let _ = crate::doc::save_custom_stencil(&stencil);
+        let idx = {
+            let mut st = self.stencils.borrow_mut();
+            st.push(stencil);
+            st.len().saturating_sub(1)
+        };
+        self.active_pack.set(idx);
+        self.dock_tab.set(DockTab::Stencils);
+        self.doc.borrow_mut().status = format!("Loaded stencil “{name}”.");
+        self.changed();
+    }
+
+    /// Pops pending I/O commands queued for the desktop binary event loop.
+    pub fn take_cmds(&self) -> Vec<Cmd> {
+        let mut guard = self.io_cmds.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+    }
+
+    pub fn ask_password(&self, prompt: &str, setting: bool) {
+        self.password.set(PasswordBar {
+            open: true,
+            prompt: prompt.into(),
+            setting,
+        });
+        self.password_text.set(TextEdit::new(""));
+        self.changed();
+    }
+
+    pub fn take_password(&self) -> (PasswordBar, String) {
+        let bar = self.password.get_cloned();
+        let text = self.password_text.get_cloned().text().to_string();
+        self.password.set(PasswordBar::default());
+        self.password_text.set(TextEdit::new(""));
+        self.changed();
+        (bar, text)
+    }
+
+    /// Drains any button/widget actions queued since the previous render pass.
+    pub fn drain_actions(&self) {
+        let actions: Vec<UiAction> = {
+            let mut g = self.ui_actions.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *g)
+        };
+        for act in actions {
+            match act {
+                UiAction::Cmd(c) => self.run_cmd(c),
+                UiAction::Dock(da) => self.run_dock_action(da),
+                UiAction::Inspector(ia) => self.run_inspector_action(ia),
+                UiAction::ClosePalette => {
+                    self.palette.borrow_mut().close();
+                    self.changed();
+                }
+            }
+        }
+    }
+
+    /// Executes a command immediately (or queues it for the binary loop if I/O).
+    pub fn run_cmd(&self, cmd: Cmd) {
+        match cmd {
+            Cmd::Open
+            | Cmd::Save
+            | Cmd::SaveAs
+            | Cmd::ExportSvg
+            | Cmd::ExportPng
+            | Cmd::ExportPdf
+            | Cmd::Print
+            | Cmd::LoadStencil
+            | Cmd::InsertPicture
+            | Cmd::PasswordDone
+            | Cmd::PasswordClose
+            | Cmd::CloseSave
+            | Cmd::CloseDiscard => {
+                self.io_cmds
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(cmd);
+                self.changed();
+            }
+            Cmd::CloseCancel => {
+                self.closing.set(false);
+                self.changed();
+            }
+            Cmd::Undo => {
+                if self.doc.borrow_mut().undo() {
+                    self.canvas.borrow_mut().selected.clear();
+                    self.changed();
+                }
+            }
+            Cmd::Redo => {
+                if self.doc.borrow_mut().redo() {
+                    self.changed();
+                }
+            }
+            Cmd::Copy => {
+                let sel = self.canvas.borrow().selected.clone();
+                let mut doc = self.doc.borrow_mut();
+                if let Err(msg) = clipboard::copy_selected(&mut doc, &sel, self.fonts.as_ref()) {
+                    doc.status = msg;
+                }
+                drop(doc);
+                self.changed();
+            }
+            Cmd::Cut => {
+                let sel = self.canvas.borrow().selected.clone();
+                let copied = {
+                    let mut doc = self.doc.borrow_mut();
+                    match clipboard::copy_selected(&mut doc, &sel, self.fonts.as_ref()) {
+                        Ok(()) => true,
+                        Err(msg) => {
+                            doc.status = msg;
+                            false
+                        }
+                    }
+                };
+                if copied {
+                    self.delete_selected();
+                }
+                self.changed();
+            }
+            Cmd::Paste => {
+                let pasted = clipboard::paste_into(&mut self.doc.borrow_mut(), (0.25, -0.25));
+                match pasted {
+                    Ok(ids) => {
+                        self.canvas.borrow_mut().selected = ids;
+                    }
+                    Err(msg) => {
+                        self.doc.borrow_mut().status = msg;
+                    }
+                }
+                self.changed();
+            }
+            Cmd::Duplicate => {
+                let sel = self.canvas.borrow().selected.clone();
+                let mut doc = self.doc.borrow_mut();
+                if let Some(pid) = doc.current_page_id() {
+                    if let Some((new_ids, ops)) =
+                        duplicate_selection_ops(&doc.diagram, pid, &sel, (0.35, -0.35))
+                    {
+                        doc.run("Duplicate", ops);
+                        drop(doc);
+                        self.canvas.borrow_mut().selected = new_ids;
+                        self.changed();
+                    }
+                }
+            }
+            Cmd::DeleteSelected => {
+                self.delete_selected();
+                self.changed();
+            }
+            Cmd::SelectAll => {
+                let ids: Vec<ShapeId> = self
+                    .doc
+                    .borrow()
+                    .current_page()
+                    .map(|p| {
+                        p.top_level
+                            .iter()
+                            .copied()
+                            .filter(|&id| {
+                                p.shape(id).is_some_and(|s| {
+                                    let (vis, _, _, _, locked, _) =
+                                        p.effective_layer_state(&s.layer_members);
+                                    vis && !locked
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.canvas.borrow_mut().selected = ids;
+                self.changed();
+            }
+            Cmd::ToolSelect => {
+                self.canvas.borrow_mut().tool = Tool::Select;
+                self.changed();
+            }
+            Cmd::ToolConnectorOrtho => {
+                self.canvas.borrow_mut().tool = Tool::Connector {
+                    style: RouteStyle::RightAngle,
+                    ext: LineRouteExt::Straight,
+                };
+                self.changed();
+            }
+            Cmd::ToolConnectorStraight => {
+                self.canvas.borrow_mut().tool = Tool::Connector {
+                    style: RouteStyle::Straight,
+                    ext: LineRouteExt::Straight,
+                };
+                self.changed();
+            }
+            Cmd::ToolConnectorCurved => {
+                self.canvas.borrow_mut().tool = Tool::Connector {
+                    style: RouteStyle::RightAngle,
+                    ext: LineRouteExt::Curved,
+                };
+                self.changed();
+            }
+            Cmd::ToolText => {
+                self.canvas.borrow_mut().tool = Tool::Text;
+                self.changed();
+            }
+            Cmd::ToolPan => {
+                self.canvas.borrow_mut().tool = Tool::Pan;
+                self.changed();
+            }
+            Cmd::InsertRect => self.insert_centered_shape(QuickShapeKind::Rectangle),
+            Cmd::InsertRoundRect => self.insert_centered_shape(QuickShapeKind::RoundedRect),
+            Cmd::InsertEllipse => self.insert_centered_shape(QuickShapeKind::Ellipse),
+            Cmd::InsertDiamond => self.insert_centered_shape(QuickShapeKind::Diamond),
+            Cmd::Group => {
+                let sel = self.canvas.borrow().selected.clone();
+                let mut doc = self.doc.borrow_mut();
+                if let Some(pid) = doc.current_page_id() {
+                    if let Some((gid, ops)) = group_shapes_ops(&mut doc.diagram, pid, &sel) {
+                        doc.run("Group", ops);
+                        drop(doc);
+                        self.canvas.borrow_mut().selected = vec![gid];
+                        self.changed();
+                    }
+                }
+            }
+            Cmd::Ungroup => {
+                let sel = self.canvas.borrow().selected.clone();
+                if let Some(&gid) = sel.first() {
+                    let mut doc = self.doc.borrow_mut();
+                    if let Some(pid) = doc.current_page_id() {
+                        let children = doc
+                            .current_page()
+                            .and_then(|p| p.shape(gid))
+                            .map(|s| s.children.clone())
+                            .unwrap_or_default();
+                        if let Some(ops) = ungroup_shape_ops(&doc.diagram, pid, gid) {
+                            doc.run("Ungroup", ops);
+                            drop(doc);
+                            let mut cv = self.canvas.borrow_mut();
+                            cv.editing_group = None;
+                            cv.selected = children;
+                            self.changed();
+                        }
+                    }
+                }
+            }
+            Cmd::BringToFront => self.apply_zorder(ZOrderAction::BringToFront),
+            Cmd::SendToBack => self.apply_zorder(ZOrderAction::SendToBack),
+            Cmd::BringForward => self.apply_zorder(ZOrderAction::BringForward),
+            Cmd::SendBackward => self.apply_zorder(ZOrderAction::SendBackward),
+            Cmd::AlignLeft => self.align_selected(0),
+            Cmd::AlignCenter => self.align_selected(1),
+            Cmd::AlignRight => self.align_selected(2),
+            Cmd::AlignTop => self.align_selected(3),
+            Cmd::AlignMiddle => self.align_selected(4),
+            Cmd::AlignBottom => self.align_selected(5),
+            Cmd::DistributeH => self.distribute_selected(true),
+            Cmd::DistributeV => self.distribute_selected(false),
+            Cmd::ZoomIn => self.zoom_factor(1.25),
+            Cmd::ZoomOut => self.zoom_factor(0.8),
+            Cmd::ZoomReset => self.set_zoom(1.0),
+            Cmd::ZoomFit => {
+                if let Some(p) = self.doc.borrow().current_page() {
+                    self.canvas.borrow_mut().camera.fit_page(p.width_in, p.height_in);
+                }
+                self.changed();
+            }
+            Cmd::ToggleGrid => {
+                let mut cv = self.canvas.borrow_mut();
+                cv.show_grid = !cv.show_grid;
+                drop(cv);
+                self.changed();
+            }
+            Cmd::ToggleDock => {
+                self.dock_open.set(!self.dock_open.get());
+                self.changed();
+            }
+            Cmd::ToggleInspector => {
+                self.inspector_open.set(!self.inspector_open.get());
+                self.changed();
+            }
+            Cmd::TogglePalette => {
+                let mut pal = self.palette.borrow_mut();
+                if pal.open {
+                    pal.close();
+                } else {
+                    pal.open();
+                }
+                drop(pal);
+                self.changed();
+            }
+            Cmd::AddPage => {
+                stencil_dock::add_page(&mut self.doc.borrow_mut());
+                self.canvas.borrow_mut().selected.clear();
+                self.changed();
+            }
+            Cmd::DismissNotes => {
+                self.notes_dismissed.set(true);
+                self.changed();
+            }
+        }
+    }
+
+    pub fn set_zoom(&self, z: f64) {
+        let mut cv = self.canvas.borrow_mut();
+        let vp = cv.camera.viewport;
+        let center = Point::new(vp.x() + vp.w() * 0.5, vp.y() + vp.h() * 0.5);
+        cv.camera.zoom_at(z, center);
+        drop(cv);
+        self.changed();
+    }
+
+    fn zoom_factor(&self, mult: f64) {
+        let cur = self.canvas.borrow().camera.zoom;
+        self.set_zoom(cur * mult);
+    }
+
+    fn insert_centered_shape(&self, kind: QuickShapeKind) {
+        let center_in = {
+            let doc = self.doc.borrow();
+            let h = doc.current_page().map_or(8.5, |p| p.height_in);
+            let cv = self.canvas.borrow();
+            let vp = cv.camera.viewport;
+            cv.camera
+                .screen_to_in(h, Point::new(vp.x() + vp.w() * 0.5, vp.y() + vp.h() * 0.5))
+        };
+        if let Some(sid) =
+            crate::canvas::insert_quick_shape(&mut self.doc.borrow_mut(), kind, center_in)
+        {
+            self.canvas.borrow_mut().selected = vec![sid];
+            self.changed();
+        }
+    }
+
+    fn delete_selected(&self) {
+        let sel = self.canvas.borrow().selected.clone();
+        if sel.is_empty() {
+            return;
+        }
+        let mut doc = self.doc.borrow_mut();
+        let Some(page_id) = doc.current_page_id() else {
+            return;
+        };
+        let mut ops = Vec::new();
+        if let Some(page) = doc.current_page() {
+            // Remove connects referencing deleted shapes in reverse index order.
+            let mut conn_indices: Vec<usize> = page
+                .connects
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| sel.contains(&c.from_sheet) || sel.contains(&c.to_sheet))
+                .map(|(i, _)| i)
+                .collect();
+            conn_indices.sort_unstable();
+            for idx in conn_indices.into_iter().rev() {
+                ops.push(DiagramOp::RemoveConnect { page_id, index: idx });
+            }
+        }
+        for sid in sel {
+            ops.push(DiagramOp::RemoveShape {
+                page_id,
+                shape_id: sid,
+            });
+        }
+        doc.run("Delete", ops);
+        drop(doc);
+        self.canvas.borrow_mut().selected.clear();
+    }
+
+    fn apply_zorder(&self, action: ZOrderAction) {
+        let sel = self.canvas.borrow().selected.clone();
+        let Some(&sid) = sel.first() else { return };
+        let mut doc = self.doc.borrow_mut();
+        let Some(pid) = doc.current_page_id() else { return };
+        if let Some(op) = reorder_op(&doc.diagram, pid, sid, action) {
+            doc.run("Reorder", vec![op]);
+            drop(doc);
+            self.changed();
+        }
+    }
+
+    fn align_selected(&self, mode: u8) {
+        let sel = self.canvas.borrow().selected.clone();
+        if sel.len() < 2 {
+            return;
+        }
+        let mut doc = self.doc.borrow_mut();
+        let Some(page_id) = doc.current_page_id() else { return };
+        let Some(page) = doc.current_page().cloned() else { return };
+        let mut boxes = Vec::new();
+        for &sid in &sel {
+            if let Some(sh) = page.shape(sid) {
+                let x0 = sh.xform.pin_x - sh.xform.loc_pin_x;
+                let y0 = sh.xform.pin_y - sh.xform.loc_pin_y;
+                boxes.push((sid, sh.xform, x0, y0, x0 + sh.xform.width, y0 + sh.xform.height));
+            }
+        }
+        if boxes.len() < 2 {
+            return;
+        }
+        let min_x = boxes.iter().map(|b| b.2).fold(f64::INFINITY, f64::min);
+        let min_y = boxes.iter().map(|b| b.3).fold(f64::INFINITY, f64::min);
+        let max_x = boxes.iter().map(|b| b.4).fold(f64::NEG_INFINITY, f64::max);
+        let max_y = boxes.iter().map(|b| b.5).fold(f64::NEG_INFINITY, f64::max);
+        let mid_x = (min_x + max_x) * 0.5;
+        let mid_y = (min_y + max_y) * 0.5;
+
+        let mut ops = Vec::new();
+        for (sid, mut xf, _, _, _, _) in boxes {
+            match mode {
+                0 => xf.pin_x = min_x + xf.loc_pin_x,
+                1 => xf.pin_x = mid_x,
+                2 => xf.pin_x = max_x - (xf.width - xf.loc_pin_x),
+                3 => xf.pin_y = max_y - (xf.height - xf.loc_pin_y),
+                4 => xf.pin_y = mid_y,
+                5 => xf.pin_y = min_y + xf.loc_pin_y,
+                _ => {}
+            }
+            ops.push(DiagramOp::SetShapeXform {
+                page_id,
+                shape_id: sid,
+                xform: xf,
+            });
+        }
+        doc.run_with_reroute("Align", ops, &sel);
+        drop(doc);
+        self.changed();
+    }
+
+    fn distribute_selected(&self, horizontal: bool) {
+        let sel = self.canvas.borrow().selected.clone();
+        if sel.len() < 3 {
+            return;
+        }
+        let mut doc = self.doc.borrow_mut();
+        let Some(page_id) = doc.current_page_id() else { return };
+        let Some(page) = doc.current_page().cloned() else { return };
+        let mut items: Vec<(ShapeId, officina_diagram::model::Xform2D)> = sel
+            .iter()
+            .filter_map(|&sid| page.shape(sid).map(|s| (sid, s.xform)))
+            .collect();
+        if items.len() < 3 {
+            return;
+        }
+        items.sort_by(|a, b| {
+            let ka = if horizontal { a.1.pin_x } else { a.1.pin_y };
+            let kb = if horizontal { b.1.pin_x } else { b.1.pin_y };
+            ka.total_cmp(&kb)
+        });
+        let first = if horizontal {
+            items[0].1.pin_x
+        } else {
+            items[0].1.pin_y
+        };
+        let last = if horizontal {
+            items[items.len() - 1].1.pin_x
+        } else {
+            items[items.len() - 1].1.pin_y
+        };
+        let step = (last - first) / (items.len() - 1) as f64;
+        let mut ops = Vec::new();
+        for (i, (sid, mut xf)) in items.into_iter().enumerate() {
+            let target = first + step * i as f64;
+            if horizontal {
+                xf.pin_x = target;
+            } else {
+                xf.pin_y = target;
+            }
+            ops.push(DiagramOp::SetShapeXform {
+                page_id,
+                shape_id: sid,
+                xform: xf,
+            });
+        }
+        doc.run_with_reroute("Distribute", ops, &sel);
+        drop(doc);
+        self.changed();
+    }
+
+    pub fn run_dock_action(&self, action: DockAction) {
+        match action {
+            DockAction::SwitchTab(tab) => {
+                self.dock_tab.set(tab);
+            }
+            DockAction::SelectPack(idx) => {
+                self.active_pack.set(idx);
+            }
+            DockAction::PlaceMaster {
+                pack_idx,
+                master_idx,
+            } => {
+                let master = self
+                    .stencils
+                    .borrow()
+                    .get(pack_idx)
+                    .and_then(|p| p.masters.get(master_idx))
+                    .cloned();
+                if let Some(m) = master {
+                    let (cx, cy) = {
+                        let doc = self.doc.borrow();
+                        let page = doc.current_page();
+                        let w = page.map_or(11.0, |p| p.width_in);
+                        let h = page.map_or(8.5, |p| p.height_in);
+                        let offset = (page.map_or(0, |p| p.shapes.len()) % 6) as f64 * 0.35;
+                        ((w * 0.5 + offset).min(w - 1.0), (h * 0.5 - offset).max(1.0))
+                    };
+                    if let Some(sid) = stencil_dock::place_master(&mut self.doc.borrow_mut(), &m, cx, cy) {
+                        self.canvas.borrow_mut().selected = vec![sid];
+                    }
+                }
+            }
+            DockAction::LoadCustomStencil => {
+                self.run_cmd(Cmd::LoadStencil);
+                return;
+            }
+            DockAction::AddLayer => {
+                let count = self
+                    .doc
+                    .borrow()
+                    .current_page()
+                    .map_or(0, |p| p.layers.len());
+                let _ = stencil_dock::add_layer(&mut self.doc.borrow_mut(), format!("Layer {}", count + 1));
+            }
+            DockAction::ToggleLayerVisible(lid)
+            | DockAction::ToggleLayerLock(lid)
+            | DockAction::ToggleLayerPrint(lid)
+            | DockAction::ToggleLayerActive(lid) => {
+                let mut doc = self.doc.borrow_mut();
+                if let Some(page) = doc.current_page().cloned() {
+                    if let Some(mut layer) = page.layers.iter().find(|l| l.id == lid).cloned() {
+                        match action {
+                            DockAction::ToggleLayerVisible(_) => layer.visible = !layer.visible,
+                            DockAction::ToggleLayerLock(_) => layer.lock = !layer.lock,
+                            DockAction::ToggleLayerPrint(_) => layer.print = !layer.print,
+                            DockAction::ToggleLayerActive(_) => layer.active = !layer.active,
+                            _ => {}
+                        }
+                        doc.run(
+                            "Toggle Layer",
+                            vec![DiagramOp::SetLayer {
+                                page_id: page.id,
+                                layer,
+                            }],
+                        );
+                    }
+                }
+            }
+            DockAction::SelectPage(idx) => {
+                self.doc.borrow_mut().select_page(idx);
+                let mut cv = self.canvas.borrow_mut();
+                cv.selected.clear();
+                cv.editing_group = None;
+                cv.text_edit = None;
+                if let Some(p) = self.doc.borrow().current_page() {
+                    cv.camera.fit_page(p.width_in, p.height_in);
+                }
+            }
+            DockAction::AddPage => {
+                stencil_dock::add_page(&mut self.doc.borrow_mut());
+                self.canvas.borrow_mut().selected.clear();
+            }
+            DockAction::RenamePage(idx) => {
+                let mut doc = self.doc.borrow_mut();
+                if let Some(p) = doc.diagram.pages.get(idx).cloned() {
+                    let new_name = format!("{} (Renamed)", p.name);
+                    doc.run(
+                        "Rename Page",
+                        vec![DiagramOp::SetPageMeta {
+                            page_id: p.id,
+                            name: new_name,
+                            width_in: p.width_in,
+                            height_in: p.height_in,
+                            is_background: p.is_background,
+                            back_page: p.back_page,
+                            auto_expand: p.auto_expand,
+                            grid_spacing_in: p.grid_spacing_in,
+                            routing: p.routing,
+                        }],
+                    );
+                }
+            }
+            DockAction::MovePageLeft(idx) => {
+                let mut doc = self.doc.borrow_mut();
+                if idx > 0 && idx < doc.diagram.pages.len() {
+                    let moved = doc.diagram.pages[idx].clone();
+                    doc.run(
+                        "Reorder Page",
+                        vec![
+                            DiagramOp::RemovePage { index: idx },
+                            DiagramOp::AddPage {
+                                index: idx - 1,
+                                page: Box::new(moved),
+                            },
+                        ],
+                    );
+                    doc.select_page(idx - 1);
+                }
+            }
+            DockAction::MovePageRight(idx) => {
+                let mut doc = self.doc.borrow_mut();
+                if idx + 1 < doc.diagram.pages.len() {
+                    let moved = doc.diagram.pages[idx].clone();
+                    doc.run(
+                        "Reorder Page",
+                        vec![
+                            DiagramOp::RemovePage { index: idx },
+                            DiagramOp::AddPage {
+                                index: idx + 1,
+                                page: Box::new(moved),
+                            },
+                        ],
+                    );
+                    doc.select_page(idx + 1);
+                }
+            }
+            DockAction::TogglePageBackground(idx) => {
+                let mut doc = self.doc.borrow_mut();
+                if let Some(p) = doc.diagram.pages.get(idx).cloned() {
+                    doc.run(
+                        "Toggle Background Page",
+                        vec![DiagramOp::SetPageMeta {
+                            page_id: p.id,
+                            name: p.name,
+                            width_in: p.width_in,
+                            height_in: p.height_in,
+                            is_background: !p.is_background,
+                            back_page: p.back_page,
+                            auto_expand: p.auto_expand,
+                            grid_spacing_in: p.grid_spacing_in,
+                            routing: p.routing,
+                        }],
+                    );
+                }
+            }
+            DockAction::AssignBackPage(idx) => {
+                let mut doc = self.doc.borrow_mut();
+                let bg_id = doc
+                    .diagram
+                    .pages
+                    .iter()
+                    .find(|p| p.is_background)
+                    .map(|p| p.id);
+                if let Some(p) = doc.diagram.pages.get(idx).cloned() {
+                    if !p.is_background {
+                        let next_bg = if p.back_page == bg_id { None } else { bg_id };
+                        doc.run(
+                            "Assign Background Page",
+                            vec![DiagramOp::SetPageMeta {
+                                page_id: p.id,
+                                name: p.name,
+                                width_in: p.width_in,
+                                height_in: p.height_in,
+                                is_background: p.is_background,
+                                back_page: next_bg,
+                                auto_expand: p.auto_expand,
+                                grid_spacing_in: p.grid_spacing_in,
+                                routing: p.routing,
+                            }],
+                        );
+                    }
+                }
+            }
+        }
+        self.changed();
+    }
+
+    pub fn run_inspector_action(&self, action: InspectorAction) {
+        let sel = self.canvas.borrow().selected.clone();
+        let mut ss = self.shapesheet_open.get();
+        let changed = inspector::apply_action(&mut self.doc.borrow_mut(), &sel, action, &mut ss);
+        self.shapesheet_open.set(ss);
+        if changed {
+            self.changed();
+        }
+    }
+
+    /// Opens a shape hyperlink via Monstrator spending the click's Fresco activation token.
+    fn open_uri(&self, url: &str) {
+        let Some(token) = pergola::clipboard::current_activation() else {
+            self.doc.borrow_mut().status =
+                "Hyperlink requires a direct user press (no activation token).".into();
+            self.changed();
+            return;
+        };
+        let url_owned = url.to_string();
+        let sock = monstrator::socket();
+        let res = monstrator::open_link(&sock, &url_owned, token, std::time::Duration::from_secs(5));
+        self.doc.borrow_mut().status = match res {
+            Ok(Ok(())) => format!("Opened link “{url_owned}”."),
+            Ok(Err(why)) => format!("Link declined: {why}."),
+            Err(e) => format!("Couldn't open link “{url_owned}”: {e}."),
+        };
+        self.changed();
+    }
+
+    /// Dispatches keyboard events for palette, inline text editing, and canvas shortcuts.
+    fn handle_key_event(&self, ev: &Event) {
+        let Event::Key {
+            kind,
+            key,
+            modifiers,
+            chars,
+        } = ev
+        else {
+            return;
+        };
+        self.last_mods.set(*modifiers);
+        if !kind.pressed() {
+            return;
+        }
+        let cmd = modifiers.ctrl || modifiers.meta;
+
+        // 1. Command Palette shortcut (`Cmd+K` / `Ctrl+K`) always toggles palette.
+        if cmd && *key == Key::Char && chars.eq_ignore_ascii_case("k") {
+            self.run_cmd(Cmd::TogglePalette);
+            return;
+        }
+
+        // 2. If Command Palette is open, route keys there first.
+        if self.palette.borrow().open {
+            if let Some(choice) = self.palette.borrow_mut().handle_key(ev) {
+                if let Some(c) = choice {
+                    self.run_cmd(c);
+                } else {
+                    self.changed();
+                }
+                return;
+            }
+        }
+
+        // 3. If inline text editor is active, route keys to `FrameEdit`.
+        let has_edit = self.canvas.borrow().text_edit.is_some();
+        if has_edit {
+            let outcome = {
+                let mut cv = self.canvas.borrow_mut();
+                let mut doc = self.doc.borrow_mut();
+                cv.text_edit
+                    .as_mut()
+                    .map(|ed| ed.handle_key(&mut doc, ev))
+            };
+            match outcome {
+                Some(Ok(true)) => {
+                    self.changed();
+                    return;
+                }
+                Some(Err(commit)) => {
+                    let edit = self.canvas.borrow_mut().text_edit.take();
+                    if let Some(ed) = edit {
+                        if commit {
+                            ed.finish(&mut self.doc.borrow_mut());
+                        } else {
+                            ed.cancel(&mut self.doc.borrow_mut());
+                        }
+                    }
+                    self.changed();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // 4. Global diagram shortcuts.
+        match key {
+            Key::Escape => {
+                if self.canvas.borrow_mut().cancel_active(&mut self.doc.borrow_mut()) {
+                    self.changed();
+                }
+            }
+            Key::Delete | Key::Backspace => {
+                self.run_cmd(Cmd::DeleteSelected);
+            }
+            Key::Enter => {
+                let sel = self.canvas.borrow().selected.clone();
+                if sel.len() == 1 {
+                    let sid = sel[0];
+                    let is_group = self
+                        .doc
+                        .borrow()
+                        .current_page()
+                        .and_then(|p| p.shape(sid))
+                        .is_some_and(|s| s.kind == officina_diagram::model::ShapeKind::Group);
+                    if is_group {
+                        let mut cv = self.canvas.borrow_mut();
+                        cv.editing_group = Some(sid);
+                        cv.selected.clear();
+                        drop(cv);
+                        self.changed();
+                    } else if let Some(pid) = self.doc.borrow().current_page_id() {
+                        let ed = FrameEdit::begin(&self.doc.borrow(), pid, sid);
+                        self.canvas.borrow_mut().text_edit = Some(ed);
+                        self.changed();
+                    }
+                }
+            }
+            Key::Char if cmd => match chars.to_ascii_lowercase().as_str() {
+                "z" if modifiers.shift => self.run_cmd(Cmd::Redo),
+                "z" => self.run_cmd(Cmd::Undo),
+                "y" => self.run_cmd(Cmd::Redo),
+                "c" => self.run_cmd(Cmd::Copy),
+                "x" => self.run_cmd(Cmd::Cut),
+                "v" => self.run_cmd(Cmd::Paste),
+                "d" => self.run_cmd(Cmd::Duplicate),
+                "a" => self.run_cmd(Cmd::SelectAll),
+                "g" if modifiers.shift => self.run_cmd(Cmd::Ungroup),
+                "g" => self.run_cmd(Cmd::Group),
+                "s" if modifiers.shift => self.run_cmd(Cmd::SaveAs),
+                "s" => self.run_cmd(Cmd::Save),
+                "o" => self.run_cmd(Cmd::Open),
+                "p" => self.run_cmd(Cmd::Print),
+                "0" => self.run_cmd(Cmd::ZoomFit),
+                "1" => self.run_cmd(Cmd::ZoomReset),
+                "+" | "=" => self.run_cmd(Cmd::ZoomIn),
+                "-" => self.run_cmd(Cmd::ZoomOut),
+                _ => {}
+            },
+            Key::Char if !cmd => match chars.to_ascii_lowercase().as_str() {
+                "v" => self.run_cmd(Cmd::ToolSelect),
+                "c" => self.run_cmd(Cmd::ToolConnectorOrtho),
+                "t" => self.run_cmd(Cmd::ToolText),
+                "h" => self.run_cmd(Cmd::ToolPan),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+
+fn compute_canvas_viewport(
+    size: (f32, f32),
+    dock_open: bool,
+    inspector_open: bool,
+    show_banner: bool,
+) -> Rect {
+    let (w, h) = size;
+    let left = if dock_open { DOCK_W } else { 0.0 };
+    let right = if inspector_open { INSPECTOR_W } else { 0.0 };
+    let top = TOOLBAR_H + if show_banner { BANNER_H } else { 0.0 };
+    let bottom = TABS_H + STATUS_H;
+    Rect::new(
+        left + RULER_SIZE,
+        top + RULER_SIZE,
+        (w - left - right - RULER_SIZE).max(64.0),
+        (h - top - bottom - RULER_SIZE).max(64.0),
+    )
+}
+
+impl View for DiagramApp {
+    fn render(&self, ctx: &mut Ctx) {
+        // Execute any queued button/menu actions before building the new frame.
+        self.drain_actions();
+
+        let _ = self.rev.get();
+        let ui = self.ui.get();
+        let (win_w, win_h) = self.size.get();
+        let t = ctx.theme;
+
+        let dock_open = self.dock_open.get();
+        let inspector_open = self.inspector_open.get();
+        let has_notes = {
+            let d = self.doc.borrow();
+            !d.notes.is_empty() && !self.notes_dismissed.get()
+        };
+
+        // 1. Root background.
+        ctx.add(Node::Rect {
+            rect: Rect::new(0.0, 0.0, win_w, win_h),
+            fill: t.bg_canvas(),
+            radius: 0.0,
+        });
+
+        // 2. Top Toolbar (Officina D13).
+        ctx.add(Node::Rect {
+            rect: Rect::new(0.0, 0.0, win_w, TOOLBAR_H),
+            fill: t.bg_surface(),
+            radius: 0.0,
+        });
+        ctx.add(Node::Path {
+            p0: (0.0, TOOLBAR_H - 1.0),
+            p1: (win_w, TOOLBAR_H - 1.0),
+            width: 1.0,
+            color: t.border_default(),
+        });
+
+        let active_tool = self.canvas.borrow().tool;
+        let toolbar_items: &[(&str, f32, Cmd, bool)] = &[
+            ("Open", 54.0, Cmd::Open, false),
+            ("Save", 54.0, Cmd::Save, false),
+            ("Undo", 54.0, Cmd::Undo, false),
+            ("Redo", 54.0, Cmd::Redo, false),
+            ("Select", 58.0, Cmd::ToolSelect, active_tool == Tool::Select),
+            (
+                "Conn",
+                54.0,
+                Cmd::ToolConnectorOrtho,
+                matches!(active_tool, Tool::Connector { .. }),
+            ),
+            ("Rect", 50.0, Cmd::InsertRect, false),
+            ("Text", 50.0, Cmd::ToolText, active_tool == Tool::Text),
+            ("Group", 58.0, Cmd::Group, false),
+            ("Align", 56.0, Cmd::AlignLeft, false),
+            ("Front", 54.0, Cmd::BringToFront, false),
+            ("-", 28.0, Cmd::ZoomOut, false),
+            ("+", 28.0, Cmd::ZoomIn, false),
+            ("Fit", 40.0, Cmd::ZoomFit, false),
+            ("SVG", 46.0, Cmd::ExportSvg, false),
+            ("Print", 54.0, Cmd::Print, false),
+            ("Cmd+K", 64.0, Cmd::TogglePalette, false),
+        ];
+
+        let mut tx = 8.0;
+        for &(label, w, cmd, active) in toolbar_items {
+            if tx + w > win_w - 8.0 {
+                break;
+            }
+            let actions = self.ui_actions.clone();
+            let dirty = self.dirty_flag.clone();
+            let btn = if active {
+                Button::primary(label)
+            } else {
+                Button::secondary(label)
+            };
+            btn.at(tx, 6.0)
+                .width(w)
+                .on_click(move || {
+                    actions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(UiAction::Cmd(cmd));
+                    dirty.store(true, Ordering::Release);
+                })
+                .render(ctx);
+            tx += w + 4.0;
+        }
+
+        // 3. Import Notes / Inert Macros Banner.
+        let mut content_top = TOOLBAR_H;
+        if has_notes {
+            let banner = Rect::new(0.0, content_top, win_w, BANNER_H);
+            ctx.add(Node::Rect {
+                rect: banner,
+                fill: crate::render::rgb(0xFEF3C7),
+                radius: 0.0,
+            });
+            let note_text = {
+                let d = self.doc.borrow();
+                if d.notes.len() == 1 {
+                    format!("Import Note: {}", d.notes[0])
+                } else {
+                    format!("Import Notes ({}): {}", d.notes.len(), d.notes[0])
+                }
+            };
+            ctx.add(Node::Text {
+                rect: Rect::new(10.0, content_top + 6.0, (win_w - 90.0).max(80.0), 18.0),
+                content: note_text,
+                style: TextStyle {
+                    family: font::SANS.into(),
+                    size: type_size::SM,
+                    weight: Weight::Medium,
+                    color: crate::render::rgb(0x92400E),
+                },
+            });
+            let actions = self.ui_actions.clone();
+            let dirty = self.dirty_flag.clone();
+            Button::ghost("Dismiss")
+                .at((win_w - 76.0).max(10.0), content_top + 2.0)
+                .width(68.0)
+                .on_click(move || {
+                    actions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(UiAction::Cmd(Cmd::DismissNotes));
+                    dirty.store(true, Ordering::Release);
+                })
+                .render(ctx);
+            content_top += BANNER_H;
+        }
+
+        let content_h = (win_h - content_top - TABS_H - STATUS_H).max(80.0);
+        let left_w = if dock_open { DOCK_W } else { 0.0 };
+        let right_w = if inspector_open { INSPECTOR_W } else { 0.0 };
+
+        // 4. Collapsible left Stencil & Layer Dock.
+        if dock_open {
+            let dock_rect = Rect::new(0.0, content_top, DOCK_W, content_h);
+            let packs = self.stencils.borrow();
+            let doc_ref = self.doc.borrow();
+            let actions = self.ui_actions.clone();
+            let dirty = self.dirty_flag.clone();
+            stencil_dock::render_dock(
+                ctx,
+                dock_rect,
+                self.dock_tab.get(),
+                &packs,
+                self.active_pack.get(),
+                self.stencil_search.clone(),
+                doc_ref.current_page(),
+                move |da| {
+                    actions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(UiAction::Dock(da));
+                    dirty.store(true, Ordering::Release);
+                },
+            );
+        }
+
+        // 5. Center Canvas Area (Rulers + Vector Viewport).
+        let canvas_outer = Rect::new(
+            left_w,
+            content_top,
+            (win_w - left_w - right_w).max(80.0),
+            content_h,
+        );
+        let viewport = Rect::new(
+            canvas_outer.x() + RULER_SIZE,
+            canvas_outer.y() + RULER_SIZE,
+            (canvas_outer.w() - RULER_SIZE).max(48.0),
+            (canvas_outer.h() - RULER_SIZE).max(48.0),
+        );
+        {
+            self.canvas.borrow_mut().camera.viewport = viewport;
+        }
+
+        // Canvas backdrop (drawn underneath page content).
+        ctx.add(Node::Rect {
+            rect: viewport,
+            fill: crate::render::rgb(0xE5E7EB),
+            radius: 0.0,
+        });
+
+        // Render page display list, adaptive batched snap grid, overlays, and rulers.
+        {
+            let doc_ref = self.doc.borrow();
+            let cv = self.canvas.borrow();
+            let cam = cv.camera;
+            let draw_opts = DrawOptions::default();
+            let items = draw_page(&doc_ref.diagram, doc_ref.page_idx, self.fonts.as_ref(), &draw_opts);
+            let mut stats =
+                render_display_list(ctx, &doc_ref.diagram, self.doc_key.get(), &items, &cam);
+            if let Some(page) = doc_ref.current_page() {
+                if cv.show_grid {
+                    render_snap_grid(ctx, page, &cam, &mut stats);
+                }
+                let caret_screen = cv.text_edit.as_ref().and_then(|ed| ed.caret_screen(page, &cam));
+                let ov = cv.overlay_state(caret_screen);
+                render_overlays(ctx, page, &cam, &ov);
+                render_rulers(ctx, page, &cam, canvas_outer);
+            }
+            self.last_stats.set(stats);
+        }
+
+        // Transparent interactive hit-catcher above canvas content with a stable key so
+        // focus/drag survive scene changes and pointer events always reach the canvas.
+        ctx.key(0xD1A6_0001);
+        let canvas_node = ctx.add(Node::Rect {
+            rect: viewport,
+            fill: pergola::Color::TRANSPARENT,
+            radius: 0.0,
+        });
+        ctx.focusable(canvas_node);
+        if !self.palette.borrow().open && !self.password.get_cloned().open && !ui.asking {
+            ctx.autofocus(canvas_node);
+        }
+        {
+            let app_drag = self.clone();
+            ctx.on_drag_local(canvas_node, move |phase, local_pt| {
+                let pt = Point::new(local_pt.x + viewport.x(), local_pt.y + viewport.y());
+                let mods = app_drag.last_mods.get();
+                let outcome = app_drag
+                    .canvas
+                    .borrow_mut()
+                    .on_drag(&mut app_drag.doc.borrow_mut(), phase, pt, mods);
+                match outcome {
+                    CanvasOutcome::OpenUri(url) => app_drag.open_uri(&url),
+                    CanvasOutcome::Changed => app_drag.changed(),
+                    CanvasOutcome::None => {}
+                }
+            });
+            let app_ptr = self.clone();
+            ctx.on_pointer_local(canvas_node, move |opt| {
+                let abs = opt.map(|p| Point::new(p.x + viewport.x(), p.y + viewport.y()));
+                app_ptr.canvas.borrow_mut().on_hover(&app_ptr.doc.borrow(), abs);
+            });
+            let app_scroll = self.clone();
+            ctx.on_scroll(canvas_node, move |si| {
+                match si.kind {
+                    ScrollKind::Wheel {
+                        at,
+                        dx,
+                        dy,
+                        modifiers,
+                        ..
+                    } => {
+                        let mut cv = app_scroll.canvas.borrow_mut();
+                        if modifiers.ctrl || modifiers.meta {
+                            let pivot = at.unwrap_or_else(|| {
+                                Point::new(
+                                    cv.camera.viewport.x() + cv.camera.viewport.w() * 0.5,
+                                    cv.camera.viewport.y() + cv.camera.viewport.h() * 0.5,
+                                )
+                            });
+                            let factor = if dy < 0.0 { 1.15 } else { 1.0 / 1.15 };
+                            let next = cv.camera.zoom * factor;
+                            cv.camera.zoom_at(next, pivot);
+                        } else {
+                            cv.camera.origin_x -= dx as f64;
+                            cv.camera.origin_y -= dy as f64;
+                        }
+                        drop(cv);
+                        app_scroll.changed();
+                    }
+                    ScrollKind::Magnify { at, scale, .. } => {
+                        let mut cv = app_scroll.canvas.borrow_mut();
+                        let next = cv.camera.zoom * scale as f64;
+                        cv.camera.zoom_at(next, at);
+                        drop(cv);
+                        app_scroll.changed();
+                    }
+                    _ => {}
+                }
+            });
+            let app_key = self.clone();
+            ctx.on_key(canvas_node, move |ev| {
+                app_key.handle_key_event(ev);
+            });
+        }
+
+        // 6. Right-hand Contextual Inspector Panel.
+        if inspector_open {
+            let insp_rect = Rect::new(win_w - INSPECTOR_W, content_top, INSPECTOR_W, content_h);
+            let doc_ref = self.doc.borrow();
+            let sel = self.canvas.borrow().selected.clone();
+            let actions = self.ui_actions.clone();
+            let dirty = self.dirty_flag.clone();
+            inspector::render_inspector(
+                ctx,
+                insp_rect,
+                doc_ref.current_page(),
+                &sel,
+                self.shapesheet_open.get(),
+                move |ia| {
+                    actions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(UiAction::Inspector(ia));
+                    dirty.store(true, Ordering::Release);
+                },
+            );
+        }
+
+        // 7. Bottom Page Tabs bar.
+        let tabs_rect = Rect::new(0.0, win_h - STATUS_H - TABS_H, win_w, TABS_H);
+        {
+            let doc_ref = self.doc.borrow();
+            let actions = self.ui_actions.clone();
+            let dirty = self.dirty_flag.clone();
+            stencil_dock::render_page_tabs(
+                ctx,
+                tabs_rect,
+                &doc_ref.diagram.pages,
+                doc_ref.page_idx,
+                move |da| {
+                    actions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(UiAction::Dock(da));
+                    dirty.store(true, Ordering::Release);
+                },
+            );
+        }
+
+        // 8. Bottom Status Bar.
+        let status_rect = Rect::new(0.0, win_h - STATUS_H, win_w, STATUS_H);
+        ctx.add(Node::Rect {
+            rect: status_rect,
+            fill: t.bg_surface(),
+            radius: 0.0,
+        });
+        ctx.add(Node::Path {
+            p0: (0.0, status_rect.y()),
+            p1: (win_w, status_rect.y()),
+            width: 1.0,
+            color: t.border_default(),
+        });
+        let status_line = {
+            let d = self.doc.borrow();
+            let cv = self.canvas.borrow();
+            let pct = (cv.camera.zoom * 100.0).round() as i32;
+            let dirty_mark = if d.dirty { "*" } else { "" };
+            format!(
+                "{dirty_mark}{} | {pct}% | Cursor ({:.2} in, {:.2} in) | Notes: {} | {}",
+                d.name,
+                cv.cursor_in.0,
+                cv.cursor_in.1,
+                d.notes.len(),
+                d.status
+            )
+        };
+        ctx.add(Node::Text {
+            rect: Rect::new(10.0, status_rect.y() + 5.0, (win_w - 20.0).max(80.0), 16.0),
+            content: status_line,
+            style: TextStyle {
+                family: font::SANS.into(),
+                size: type_size::XS,
+                weight: Weight::Regular,
+                color: t.text_secondary(),
+            },
+        });
+
+        // 9. Command Palette Overlay (`Cmd+K` / `Ctrl+K`).
+        {
+            let pal = self.palette.borrow().clone();
+            if pal.open {
+                let a_pick = self.ui_actions.clone();
+                let d_pick = self.dirty_flag.clone();
+                let a_close = self.ui_actions.clone();
+                let d_close = self.dirty_flag.clone();
+                palette::render_palette(
+                    ctx,
+                    win_w,
+                    win_h,
+                    &pal,
+                    move |c| {
+                        let mut g = a_pick.lock().unwrap_or_else(|e| e.into_inner());
+                        g.push(UiAction::ClosePalette);
+                        g.push(UiAction::Cmd(c));
+                        d_pick.store(true, Ordering::Release);
+                    },
+                    move || {
+                        a_close
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(UiAction::ClosePalette);
+                        d_close.store(true, Ordering::Release);
+                    },
+                );
+            }
+        }
+
+        // 10. Password Bar Overlay.
+        let pw_bar = self.password.get_cloned();
+        if pw_bar.open {
+            let pw_state = self.password_text.clone();
+            let a_ok = self.ui_actions.clone();
+            let d_ok = self.dirty_flag.clone();
+            let a_cancel = self.ui_actions.clone();
+            let d_cancel = self.dirty_flag.clone();
+            ctx.overlay(move |ctx| {
+                let box_r = Rect::new(((win_w - 380.0) * 0.5).max(16.0), 64.0, 380.0, 108.0);
+                ctx.add(Node::Rect {
+                    rect: box_r,
+                    fill: t.bg_elevated(),
+                    radius: radius::MD,
+                });
+                ctx.add(Node::Text {
+                    rect: Rect::new(box_r.x() + 12.0, box_r.y() + 10.0, 356.0, 18.0),
+                    content: pw_bar.prompt.clone(),
+                    style: TextStyle {
+                        family: font::SANS.into(),
+                        size: type_size::SM,
+                        weight: Weight::Medium,
+                        color: t.text_primary(),
+                    },
+                });
+                let a_sub = a_ok.clone();
+                let d_sub = d_ok.clone();
+                TextField::new(pw_state)
+                    .placeholder("Password")
+                    .autofocus(true)
+                    .at(box_r.x() + 12.0, box_r.y() + 34.0)
+                    .width(356.0)
+                    .on_submit(move |_| {
+                        a_sub
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(UiAction::Cmd(Cmd::PasswordDone));
+                        d_sub.store(true, Ordering::Release);
+                    })
+                    .render(ctx);
+                Button::primary("Unlock")
+                    .at(box_r.x() + 200.0, box_r.y() + 72.0)
+                    .width(80.0)
+                    .on_click(move || {
+                        a_ok.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(UiAction::Cmd(Cmd::PasswordDone));
+                        d_ok.store(true, Ordering::Release);
+                    })
+                    .render(ctx);
+                Button::secondary("Cancel")
+                    .at(box_r.x() + 288.0, box_r.y() + 72.0)
+                    .width(80.0)
+                    .on_click(move || {
+                        a_cancel
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(UiAction::Cmd(Cmd::PasswordClose));
+                        d_cancel.store(true, Ordering::Release);
+                    })
+                    .render(ctx);
+            });
+        }
+
+        // 11. Unsaved-changes close prompt.
+        if self.closing.get() {
+            let a1 = self.ui_actions.clone();
+            let d1 = self.dirty_flag.clone();
+            let a2 = self.ui_actions.clone();
+            let d2 = self.dirty_flag.clone();
+            let a3 = self.ui_actions.clone();
+            let d3 = self.dirty_flag.clone();
+            ctx.overlay(move |ctx| {
+                let box_r = Rect::new(((win_w - 360.0) * 0.5).max(16.0), 80.0, 360.0, 96.0);
+                ctx.add(Node::Rect {
+                    rect: box_r,
+                    fill: t.bg_elevated(),
+                    radius: radius::MD,
+                });
+                ctx.add(Node::Text {
+                    rect: Rect::new(box_r.x() + 14.0, box_r.y() + 14.0, 332.0, 20.0),
+                    content: "Save changes before closing?".into(),
+                    style: TextStyle {
+                        family: font::SANS.into(),
+                        size: type_size::MD,
+                        weight: Weight::Medium,
+                        color: t.text_primary(),
+                    },
+                });
+                Button::primary("Save")
+                    .at(box_r.x() + 14.0, box_r.y() + 52.0)
+                    .width(96.0)
+                    .on_click(move || {
+                        a1.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(UiAction::Cmd(Cmd::CloseSave));
+                        d1.store(true, Ordering::Release);
+                    })
+                    .render(ctx);
+                Button::destructive("Don't Save")
+                    .at(box_r.x() + 120.0, box_r.y() + 52.0)
+                    .width(104.0)
+                    .on_click(move || {
+                        a2.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(UiAction::Cmd(Cmd::CloseDiscard));
+                        d2.store(true, Ordering::Release);
+                    })
+                    .render(ctx);
+                Button::secondary("Cancel")
+                    .at(box_r.x() + 234.0, box_r.y() + 52.0)
+                    .width(110.0)
+                    .on_click(move || {
+                        a3.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(UiAction::Cmd(Cmd::CloseCancel));
+                        d3.store(true, Ordering::Release);
+                    })
+                    .render(ctx);
+            });
+        }
+
+        // 12. Limen Picker / Print Sheet embed slot when active.
+        if ui.asking {
+            let slot_r = Rect::new(0.0, 0.0, win_w, win_h);
+            ctx.overlay(move |ctx| {
+                let id = ctx.add(Node::Rect {
+                    rect: slot_r,
+                    fill: pergola::Color::rgba(0.0, 0.0, 0.0, 0.15),
+                    radius: 0.0,
+                });
+                ctx.slot(id, PICKER_SLOT);
+            });
+        }
+    }
+}

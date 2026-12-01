@@ -1,0 +1,347 @@
+//! Inline rich text editing on shapes and connectors
+//! (`docs/spec/officina-diagram.md` §5.6, §6.4).
+//!
+//! Mutates the active shape's [`ShapeText`] live for immediate visual feedback,
+//! then commits a single undoable [`DiagramOp::SetShapeText`] when editing ends.
+
+use officina_diagram::geom::apply;
+use officina_diagram::model::{
+    CharStyle, Page, PageId, ParaStyle, ShapeId, ShapeText, TextRun,
+};
+use officina_diagram::ops::DiagramOp;
+use pergola::event::{Event, Key, KeyEventKind};
+use pergola::geom::Point;
+
+use crate::doc::Doc;
+use crate::render::{composed_shape_xform, Camera};
+
+/// Active inline text editor on a single shape or connector.
+#[derive(Debug, Clone)]
+pub struct FrameEdit {
+    pub page_id: PageId,
+    pub shape_id: ShapeId,
+    pub original: ShapeText,
+    pub text: String,
+    pub caret: usize,
+    pub anchor: usize,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+}
+
+impl FrameEdit {
+    /// Starts editing `shape_id` on `page_id`, placing the caret at the end of its text.
+    pub fn begin(doc: &Doc, page_id: PageId, shape_id: ShapeId) -> Self {
+        let original = doc
+            .diagram
+            .page(page_id)
+            .and_then(|p| p.shape(shape_id))
+            .map(|s| s.text.clone())
+            .unwrap_or_default();
+        let text = original.plain_string();
+        let end = text.len();
+        let cs = original.char_styles.first().cloned().unwrap_or_default();
+        FrameEdit {
+            page_id,
+            shape_id,
+            original,
+            text,
+            caret: end,
+            anchor: end,
+            bold: cs.bold,
+            italic: cs.italic,
+            underline: cs.underline,
+        }
+    }
+
+    /// Commits changes as a single undoable `DiagramOp::SetShapeText` (or no-ops if unchanged).
+    pub fn finish(self, doc: &mut Doc) -> bool {
+        let new_text = self.build_shape_text();
+        if new_text == self.original {
+            return false;
+        }
+        // Restore original momentarily so `doc.run` records the exact inverse.
+        if let Some(sh) = doc
+            .diagram
+            .page_mut(self.page_id)
+            .and_then(|p| p.shape_mut(self.shape_id))
+        {
+            sh.text = self.original;
+        }
+        doc.run(
+            "Edit Text",
+            vec![DiagramOp::SetShapeText {
+                page_id: self.page_id,
+                shape_id: self.shape_id,
+                text: Box::new(new_text),
+            }],
+        );
+        true
+    }
+
+    /// Cancels inline editing, restoring the original `ShapeText` without touching history.
+    pub fn cancel(self, doc: &mut Doc) {
+        if let Some(sh) = doc
+            .diagram
+            .page_mut(self.page_id)
+            .and_then(|p| p.shape_mut(self.shape_id))
+        {
+            sh.text = self.original;
+        }
+        doc.generation = doc.generation.saturating_add(1);
+    }
+
+    pub fn selection(&self) -> (usize, usize) {
+        if self.caret <= self.anchor {
+            (self.caret, self.anchor)
+        } else {
+            (self.anchor, self.caret)
+        }
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.caret != self.anchor
+    }
+
+    pub fn insert_str(&mut self, doc: &mut Doc, s: &str) {
+        self.delete_selected_range();
+        let at = self.caret.min(self.text.len());
+        self.text.insert_str(at, s);
+        self.caret = at + s.len();
+        self.anchor = self.caret;
+        self.sync_live(doc);
+    }
+
+    pub fn backspace(&mut self, doc: &mut Doc) {
+        if self.has_selection() {
+            self.delete_selected_range();
+            self.sync_live(doc);
+            return;
+        }
+        if self.caret == 0 {
+            return;
+        }
+        let prev = prev_char_boundary(&self.text, self.caret);
+        self.text.drain(prev..self.caret);
+        self.caret = prev;
+        self.anchor = prev;
+        self.sync_live(doc);
+    }
+
+    pub fn delete_forward(&mut self, doc: &mut Doc) {
+        if self.has_selection() {
+            self.delete_selected_range();
+            self.sync_live(doc);
+            return;
+        }
+        if self.caret >= self.text.len() {
+            return;
+        }
+        let next = next_char_boundary(&self.text, self.caret);
+        self.text.drain(self.caret..next);
+        self.anchor = self.caret;
+        self.sync_live(doc);
+    }
+
+    pub fn toggle_bold(&mut self, doc: &mut Doc) {
+        self.bold = !self.bold;
+        self.sync_live(doc);
+    }
+
+    pub fn toggle_italic(&mut self, doc: &mut Doc) {
+        self.italic = !self.italic;
+        self.sync_live(doc);
+    }
+
+    pub fn toggle_underline(&mut self, doc: &mut Doc) {
+        self.underline = !self.underline;
+        self.sync_live(doc);
+    }
+
+    /// Handles a keyboard event while inline editing is active.
+    /// Returns `Ok(true)` if consumed, `Ok(false)` if not handled, or `Err(true)` to commit / `Err(false)` to cancel.
+    pub fn handle_key(&mut self, doc: &mut Doc, ev: &Event) -> Result<bool, bool> {
+        let Event::Key {
+            kind,
+            key,
+            modifiers,
+            chars,
+        } = ev
+        else {
+            return Ok(false);
+        };
+        if !kind.pressed() {
+            return Ok(false);
+        }
+        let cmd = modifiers.ctrl || modifiers.meta;
+        match key {
+            Key::Escape => return Err(false),
+            Key::Enter if modifiers.shift => {
+                self.insert_str(doc, "\n");
+                return Ok(true);
+            }
+            Key::Enter => return Err(true),
+            Key::Backspace => {
+                self.backspace(doc);
+                return Ok(true);
+            }
+            Key::Delete => {
+                self.delete_forward(doc);
+                return Ok(true);
+            }
+            Key::Left => {
+                self.caret = prev_char_boundary(&self.text, self.caret);
+                if !modifiers.shift {
+                    self.anchor = self.caret;
+                }
+                return Ok(true);
+            }
+            Key::Right => {
+                self.caret = next_char_boundary(&self.text, self.caret);
+                if !modifiers.shift {
+                    self.anchor = self.caret;
+                }
+                return Ok(true);
+            }
+            Key::Home => {
+                self.caret = 0;
+                if !modifiers.shift {
+                    self.anchor = 0;
+                }
+                return Ok(true);
+            }
+            Key::End => {
+                self.caret = self.text.len();
+                if !modifiers.shift {
+                    self.anchor = self.caret;
+                }
+                return Ok(true);
+            }
+            Key::Char if cmd => {
+                match chars.to_ascii_lowercase().as_str() {
+                    "b" => {
+                        self.toggle_bold(doc);
+                        return Ok(true);
+                    }
+                    "i" => {
+                        self.toggle_italic(doc);
+                        return Ok(true);
+                    }
+                    "u" => {
+                        self.toggle_underline(doc);
+                        return Ok(true);
+                    }
+                    "a" => {
+                        self.anchor = 0;
+                        self.caret = self.text.len();
+                        return Ok(true);
+                    }
+                    _ => return Ok(false),
+                }
+            }
+            Key::Char => {
+                let clean: String = chars.chars().filter(|c| !c.is_control()).collect();
+                if !clean.is_empty() {
+                    self.insert_str(doc, &clean);
+                    return Ok(true);
+                }
+            }
+            _ => {}
+        }
+        if *kind == KeyEventKind::Down {
+            Ok(false)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Approximate screen-space caret position and line height for rendering the caret overlay.
+    pub fn caret_screen(&self, page: &Page, cam: &Camera) -> Option<(Point, f32)> {
+        let sh = page.shape(self.shape_id)?;
+        let xf = composed_shape_xform(page, self.shape_id);
+        let center_in = apply(&xf, sh.xform.width * 0.5, sh.xform.height * 0.5);
+        let sp = cam.in_to_screen(page.height_in, center_in.0, center_in.1);
+        let h = (14.0 * cam.zoom as f32).clamp(10.0, 64.0);
+        let prefix = &self.text[..self.caret.min(self.text.len())];
+        let line_len = prefix.rsplit('\n').next().map_or(0, |l| l.chars().count());
+        let total_len = self
+            .text
+            .rsplit('\n')
+            .next()
+            .map_or(0, |l| l.chars().count());
+        let char_w = h * 0.52;
+        let x_off = (line_len as f32 - total_len as f32 * 0.5) * char_w;
+        Some((Point::new(sp.x + x_off, sp.y - h * 0.5), h))
+    }
+
+    fn delete_selected_range(&mut self) {
+        let (a, b) = self.selection();
+        if a < b && b <= self.text.len() {
+            self.text.drain(a..b);
+            self.caret = a;
+            self.anchor = a;
+        }
+    }
+
+    fn build_shape_text(&self) -> ShapeText {
+        let mut cs = self
+            .original
+            .char_styles
+            .first()
+            .cloned()
+            .unwrap_or_else(CharStyle::default);
+        cs.ix = 0;
+        cs.bold = self.bold;
+        cs.italic = self.italic;
+        cs.underline = self.underline;
+
+        let ps = self
+            .original
+            .para_styles
+            .first()
+            .cloned()
+            .unwrap_or_else(ParaStyle::default);
+
+        let runs = if self.text.is_empty() {
+            Vec::new()
+        } else {
+            vec![TextRun {
+                text: self.text.clone(),
+                char_ix: 0,
+                para_ix: 0,
+                field_ix: None,
+            }]
+        };
+
+        ShapeText {
+            runs,
+            char_styles: vec![cs],
+            para_styles: vec![ps],
+            tabs: self.original.tabs.clone(),
+            fields: self.original.fields.clone(),
+            xform: self.original.xform,
+        }
+    }
+
+    fn sync_live(&self, doc: &mut Doc) {
+        let updated = self.build_shape_text();
+        if let Some(sh) = doc
+            .diagram
+            .page_mut(self.page_id)
+            .and_then(|p| p.shape_mut(self.shape_id))
+        {
+            sh.text = updated;
+        }
+        doc.generation = doc.generation.saturating_add(1);
+    }
+}
+
+fn prev_char_boundary(s: &str, idx: usize) -> usize {
+    let i = idx.min(s.len());
+    s[..i].char_indices().next_back().map_or(0, |(pos, _)| pos)
+}
+
+fn next_char_boundary(s: &str, idx: usize) -> usize {
+    let i = idx.min(s.len());
+    s[i..].chars().next().map_or(i, |c| i + c.len_utf8())
+}

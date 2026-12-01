@@ -63,3 +63,40 @@ fn sheets_and_slides_convert_in_a_worker_and_read_no_folders() {
     let m = load("atrium-sheets/atrium.toml");
     assert!(m.opens.iter().any(|o| o.mode == OpenMode::View && o.types.iter().any(|t| t == "application/vnd.ms-excel")));
 }
+
+#[test]
+fn diagram_converts_in_a_worker_and_views_templates() {
+    let m = load("atrium-diagram/atrium.toml");
+    assert_eq!(m.app.id, "org.atrium.diagram");
+    assert_eq!(m.app.icon.as_deref(), Some("flow-arrow"));
+    assert_eq!(m.capabilities.removable_files, None);
+    assert_eq!(m.capabilities.network.as_ref().map(|n| n.mode()), Some(portcullis_toml::NetworkCap::None));
+    assert_eq!(m.capabilities.clipboard, Some(true));
+    assert_eq!(m.capabilities.open_uri, Some(true));
+    assert_eq!(m.capabilities.embeds.as_deref(), Some(&["picker".to_string(), "print".to_string()][..]));
+    assert!(m.workers.iter().any(|w| w.name == "convert" && w.entry == "bin/officina-convert"));
+
+    for edit_mime in [
+        "application/vnd.atrium.odiagram",
+        "application/vnd.atrium.ostencil",
+        "application/vnd.ms-visio.drawing.main+xml",
+        "application/vnd.ms-visio.stencil.main+xml",
+        "application/vnd.ms-visio.drawing.macroenabled.main+xml",
+        "application/vnd.ms-visio.stencil.macroenabled.main+xml",
+        "application/vnd.oasis.opendocument.graphics",
+    ] {
+        assert!(
+            m.opens.iter().any(|o| o.mode == OpenMode::Edit && o.types.iter().any(|t| t == edit_mime)),
+            "expected edit MIME {edit_mime}"
+        );
+    }
+    for view_mime in [
+        "application/vnd.ms-visio.template.main+xml",
+        "application/vnd.ms-visio.template.macroenabled.main+xml",
+    ] {
+        assert!(
+            m.opens.iter().any(|o| o.mode == OpenMode::View && o.types.iter().any(|t| t == view_mime)),
+            "expected view MIME {view_mime}"
+        );
+    }
+}

@@ -1,0 +1,1091 @@
+//! Vector canvas tool state, hit-testing, `LivePreview` drag/resize/rotate,
+//! smart alignment/distribution guides, live connector routing, and in-group
+//! editing (`docs/spec/officina-diagram.md` §5.4, §5.7, §6.4).
+
+use std::time::Instant;
+
+use officina_diagram::containers;
+use officina_diagram::geom::{apply, hit_test_page, shape_to_parent};
+use officina_diagram::model::{
+    Connect, GeomRow, GeomSection, Shape, ShapeId, ShapeKind, ShapeText, Xform2D, FROM_PART_BEGIN,
+    FROM_PART_END, TO_PART_CONNECTION_BASE, TO_PART_WHOLE_SHAPE,
+};
+use officina_diagram::ops::DiagramOp;
+use officina_diagram::routing::{LineRouteExt, RouteOptions, RouteStyle};
+use pergola::event::Modifiers;
+use pergola::geom::{Point, Rect};
+use pergola::interaction::DragPhase;
+
+use crate::doc::Doc;
+use crate::frame::FrameEdit;
+use crate::render::{
+    composed_shape_xform, resize_handle_centers, rotate_handle_center, selection_screen_aabb,
+    shape_screen_aabb, Camera, OverlayState, SmartGuide,
+};
+
+/// Active canvas tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Tool {
+    #[default]
+    Select,
+    Connector {
+        style: RouteStyle,
+        ext: LineRouteExt,
+    },
+    QuickShape(QuickShapeKind),
+    Text,
+    Pan,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickShapeKind {
+    Rectangle,
+    RoundedRect,
+    Ellipse,
+    Diamond,
+}
+
+/// Active interactive drag gesture.
+#[derive(Debug, Clone)]
+enum DragMode {
+    Move {
+        start_in: (f64, f64),
+        orig_pins: Vec<(ShapeId, f64, f64)>,
+        moved: bool,
+    },
+    Resize {
+        handle: usize,
+        shape_id: ShapeId,
+        orig_xform: Xform2D,
+        start_in: (f64, f64),
+    },
+    Rotate {
+        shape_id: ShapeId,
+        center_in: (f64, f64),
+        start_angle: f64,
+        orig_angle: f64,
+    },
+    Control {
+        shape_id: ShapeId,
+        ctrl_idx: usize,
+        orig_xy: (f64, f64),
+    },
+    Marquee {
+        start: Point,
+        cur: Point,
+    },
+    Pan {
+        start: Point,
+        orig_origin: (f64, f64),
+    },
+    Connector {
+        start_in: (f64, f64),
+        cur_in: (f64, f64),
+        start_glue: Option<(ShapeId, i32)>,
+        end_glue: Option<(ShapeId, i32)>,
+        style: RouteStyle,
+        ext: LineRouteExt,
+        preview_pts: Vec<(f64, f64)>,
+    },
+}
+
+/// Outcome of a canvas interaction that the top-level app should act on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CanvasOutcome {
+    None,
+    Changed,
+    OpenUri(String),
+}
+
+/// Mutable state of the vector canvas.
+pub struct CanvasState {
+    pub camera: Camera,
+    pub tool: Tool,
+    pub selected: Vec<ShapeId>,
+    pub editing_group: Option<ShapeId>,
+    pub text_edit: Option<FrameEdit>,
+    pub show_grid: bool,
+    pub snap_to_grid: bool,
+    pub cursor_in: (f64, f64),
+    pub hover_port: Option<(ShapeId, usize)>,
+    pub smart_guides: Vec<SmartGuide>,
+    drag: Option<DragMode>,
+    last_press: Option<(Instant, Point, Option<ShapeId>)>,
+}
+
+impl Default for CanvasState {
+    fn default() -> Self {
+        CanvasState {
+            camera: Camera::default(),
+            tool: Tool::Select,
+            selected: Vec::new(),
+            editing_group: None,
+            text_edit: None,
+            show_grid: true,
+            snap_to_grid: true,
+            cursor_in: (0.0, 0.0),
+            hover_port: None,
+            smart_guides: Vec::new(),
+            drag: None,
+            last_press: None,
+        }
+    }
+}
+
+impl CanvasState {
+    pub fn overlay_state(&self, caret_screen: Option<(Point, f32)>) -> OverlayState {
+        let marquee = match &self.drag {
+            Some(DragMode::Marquee { start, cur }) => Some((*start, *cur)),
+            _ => None,
+        };
+        let live_connector_pts = match &self.drag {
+            Some(DragMode::Connector { preview_pts, .. }) => preview_pts.clone(),
+            _ => Vec::new(),
+        };
+        OverlayState {
+            selected: self.selected.clone(),
+            editing_group: self.editing_group,
+            show_ports: matches!(self.tool, Tool::Connector { .. })
+                || matches!(self.drag, Some(DragMode::Connector { .. })),
+            hover_port: self.hover_port,
+            smart_guides: self.smart_guides.clone(),
+            marquee,
+            live_connector_pts,
+            show_grid: self.show_grid,
+            editing_text_shape: self.text_edit.as_ref().map(|e| e.shape_id),
+            caret_screen,
+        }
+    }
+
+    /// Cancels an active drag preview or inline edit on `Escape` without disturbing redo.
+    pub fn cancel_active(&mut self, doc: &mut Doc) -> bool {
+        self.last_press = None;
+        if let Some(drag) = self.drag.take() {
+            self.smart_guides.clear();
+            match drag {
+                DragMode::Move { .. } | DragMode::Resize { .. } | DragMode::Rotate { .. } => {
+                    doc.cancel_preview();
+                }
+                DragMode::Control {
+                    shape_id,
+                    ctrl_idx,
+                    orig_xy,
+                } => {
+                    if let Some(page) = doc.current_page_mut() {
+                        if let Some(sh) = page.shape_mut(shape_id) {
+                            if let Some(c) = sh.controls.get_mut(ctrl_idx) {
+                                c.x = orig_xy.0;
+                                c.y = orig_xy.1;
+                            }
+                        }
+                    }
+                    doc.generation = doc.generation.saturating_add(1);
+                }
+                DragMode::Marquee { .. } | DragMode::Pan { .. } | DragMode::Connector { .. } => {}
+            }
+            return true;
+        }
+        if let Some(edit) = self.text_edit.take() {
+            edit.cancel(doc);
+            return true;
+        }
+        if self.editing_group.take().is_some() {
+            self.selected.clear();
+            return true;
+        }
+        if self.tool != Tool::Select {
+            self.tool = Tool::Select;
+            return true;
+        }
+        false
+    }
+
+    pub fn on_hover(&mut self, doc: &Doc, pt: Option<Point>) {
+        let Some(p) = pt else {
+            self.hover_port = None;
+            return;
+        };
+        let Some(page) = doc.current_page() else {
+            return;
+        };
+        self.cursor_in = self.camera.screen_to_in(page.height_in, p);
+        if matches!(self.tool, Tool::Connector { .. }) {
+            self.hover_port = hit_port(page, &self.camera, p, 12.0).map(|(sid, idx, _)| (sid, idx));
+        } else {
+            self.hover_port = None;
+        }
+    }
+
+    /// Handles pointer drag (`Start` / `Move` / `End`) on the vector canvas.
+    pub fn on_drag(
+        &mut self,
+        doc: &mut Doc,
+        phase: DragPhase,
+        pt: Point,
+        mods: Modifiers,
+    ) -> CanvasOutcome {
+        let Some(page_h_in) = doc.current_page().map(|p| p.height_in) else {
+            return CanvasOutcome::None;
+        };
+        self.cursor_in = self.camera.screen_to_in(page_h_in, pt);
+
+        match phase {
+            DragPhase::Start => self.drag_start(doc, pt, mods),
+            DragPhase::Move => self.drag_move(doc, pt, mods),
+            DragPhase::End => self.drag_end(doc, pt),
+        }
+    }
+
+    fn drag_start(&mut self, doc: &mut Doc, pt: Point, mods: Modifiers) -> CanvasOutcome {
+        // Commit any open inline text editor on canvas click outside it.
+        if let Some(edit) = self.text_edit.take() {
+            edit.finish(doc);
+        }
+
+        let Some(page_h_in) = doc.current_page().map(|p| p.height_in) else {
+            return CanvasOutcome::None;
+        };
+        let pt_in = self.camera.screen_to_in(page_h_in, pt);
+
+        // 1. Pan tool.
+        if self.tool == Tool::Pan {
+            self.drag = Some(DragMode::Pan {
+                start: pt,
+                orig_origin: (self.camera.origin_x, self.camera.origin_y),
+            });
+            return CanvasOutcome::Changed;
+        }
+
+        // 2. QuickShape or Text creation click.
+        if let Tool::QuickShape(kind) = self.tool {
+            let sid = insert_quick_shape(doc, kind, pt_in);
+            if let Some(id) = sid {
+                self.selected = vec![id];
+                self.tool = Tool::Select;
+                return CanvasOutcome::Changed;
+            }
+        }
+        if self.tool == Tool::Text {
+            let sid = insert_text_shape(doc, pt_in);
+            if let Some(id) = sid {
+                self.selected = vec![id];
+                self.tool = Tool::Select;
+                if let Some(pid) = doc.current_page_id() {
+                    self.text_edit = Some(FrameEdit::begin(doc, pid, id));
+                }
+                return CanvasOutcome::Changed;
+            }
+        }
+
+        let Some(page) = doc.current_page() else {
+            return CanvasOutcome::None;
+        };
+
+        // 3. Connector tool: snap start to port or shape body (dynamic glue).
+        if let Tool::Connector { style, ext } = self.tool {
+            let (start_in, start_glue) = snap_connector_endpoint(page, &self.camera, pt, pt_in);
+            self.drag = Some(DragMode::Connector {
+                start_in,
+                cur_in: start_in,
+                start_glue,
+                end_glue: None,
+                style,
+                ext,
+                preview_pts: vec![start_in, start_in],
+            });
+            return CanvasOutcome::Changed;
+        }
+
+        // 4. Select tool: highest priority = active selection handles (rotate, 8 resize, yellow control).
+        if !self.selected.is_empty() {
+            if let Some(sel_rect) = selection_screen_aabb(page, &self.selected, &self.camera) {
+                if self.selected.len() == 1 {
+                    let sid = self.selected[0];
+                    // Rotate handle check.
+                    let rot_c = rotate_handle_center(sel_rect);
+                    if (pt.x - rot_c.x).hypot(pt.y - rot_c.y) <= 9.0 {
+                        if let Some(sh) = page.shape(sid) {
+                            let xf = composed_shape_xform(page, sid);
+                            let center_in = apply(&xf, sh.xform.loc_pin_x, sh.xform.loc_pin_y);
+                            let start_angle = (pt_in.1 - center_in.1).atan2(pt_in.0 - center_in.0);
+                            let orig_angle = sh.xform.angle;
+                            doc.begin_preview(&[sid]);
+                            self.drag = Some(DragMode::Rotate {
+                                shape_id: sid,
+                                center_in,
+                                start_angle,
+                                orig_angle,
+                            });
+                            return CanvasOutcome::Changed;
+                        }
+                    }
+                    // Yellow control handle check.
+                    if let Some(sh) = page.shape(sid) {
+                        let xf = shape_to_parent(&sh.xform);
+                        for (ci, ctrl) in sh.controls.iter().enumerate() {
+                            let (cx, cy) = apply(&xf, ctrl.x, ctrl.y);
+                            let sp = self.camera.in_to_screen(page_h_in, cx, cy);
+                            if (pt.x - sp.x).hypot(pt.y - sp.y) <= 8.0 {
+                                self.drag = Some(DragMode::Control {
+                                    shape_id: sid,
+                                    ctrl_idx: ci,
+                                    orig_xy: (ctrl.x, ctrl.y),
+                                });
+                                return CanvasOutcome::Changed;
+                            }
+                        }
+                    }
+                    // 8 resize handles check.
+                    let handles = resize_handle_centers(sel_rect);
+                    for (hi, hc) in handles.iter().enumerate() {
+                        if (pt.x - hc.x).abs() <= 7.0 && (pt.y - hc.y).abs() <= 7.0 {
+                            if let Some(sh) = page.shape(sid) {
+                                let orig_xform = sh.xform;
+                                doc.begin_preview(&[sid]);
+                                self.drag = Some(DragMode::Resize {
+                                    handle: hi,
+                                    shape_id: sid,
+                                    orig_xform,
+                                    start_in: pt_in,
+                                });
+                                return CanvasOutcome::Changed;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Hit-test shapes (respecting in-group editing, layers, NoFill, 1D hit slop).
+        let hit_id = if let Some(gid) = self.editing_group {
+            hit_group_child(page, gid, &self.camera, pt)
+        } else {
+            hit_test_page(page, pt_in.0, pt_in.1, self.camera.px_per_in()).map(|h| h.shape_id)
+        };
+
+        // Check double-click for inline text edit or in-group editing.
+        let now = Instant::now();
+        let is_double = self.last_press.is_some_and(|(t, p, prev_id)| {
+            now.duration_since(t).as_millis() <= 450
+                && (p.x - pt.x).hypot(p.y - pt.y) <= 6.0
+                && prev_id == hit_id
+        });
+        self.last_press = Some((now, pt, hit_id));
+
+        let Some(sid) = hit_id else {
+            if !mods.shift {
+                self.selected.clear();
+                self.editing_group = None;
+            }
+            self.drag = Some(DragMode::Marquee { start: pt, cur: pt });
+            return CanvasOutcome::Changed;
+        };
+
+        // Ctrl+Click or Cmd+Click on a shape with a hyperlink opens via Monstrator.
+        if (mods.ctrl || mods.meta) && !mods.shift {
+            if let Some(url) = page
+                .shape(sid)
+                .and_then(|s| s.hyperlinks.first())
+                .map(|h| h.address.clone())
+                .filter(|u| !u.is_empty())
+            {
+                return CanvasOutcome::OpenUri(url);
+            }
+        }
+
+        // Skip locked shapes.
+        if let Some(sh) = page.shape(sid) {
+            let (_, _, _, _, locked, _) = page.effective_layer_state(&sh.layer_members);
+            if locked {
+                return CanvasOutcome::None;
+            }
+        }
+
+        if is_double {
+            let is_group = page.shape(sid).is_some_and(|s| s.kind == ShapeKind::Group);
+            if is_group && self.editing_group != Some(sid) {
+                self.editing_group = Some(sid);
+                self.selected.clear();
+                return CanvasOutcome::Changed;
+            } else if let Some(pid) = doc.current_page_id() {
+                self.selected = vec![sid];
+                self.text_edit = Some(FrameEdit::begin(doc, pid, sid));
+                return CanvasOutcome::Changed;
+            }
+        }
+
+        if mods.shift {
+            if let Some(pos) = self.selected.iter().position(|&id| id == sid) {
+                self.selected.remove(pos);
+            } else {
+                self.selected.push(sid);
+            }
+        } else if !self.selected.contains(&sid) {
+            self.selected = vec![sid];
+        }
+
+        // Start LivePreview move drag on all selected unlocked shapes.
+        let mut orig_pins = Vec::new();
+        for &id in &self.selected {
+            if let Some(sh) = page.shape(id) {
+                let (_, _, _, _, locked, _) = page.effective_layer_state(&sh.layer_members);
+                if !locked {
+                    orig_pins.push((id, sh.xform.pin_x, sh.xform.pin_y));
+                }
+            }
+        }
+        if !orig_pins.is_empty() {
+            let ids: Vec<ShapeId> = orig_pins.iter().map(|&(id, _, _)| id).collect();
+            doc.begin_preview(&ids);
+            self.drag = Some(DragMode::Move {
+                start_in: pt_in,
+                orig_pins,
+                moved: false,
+            });
+        }
+        CanvasOutcome::Changed
+    }
+
+    fn drag_move(&mut self, doc: &mut Doc, pt: Point, mods: Modifiers) -> CanvasOutcome {
+        let Some(page_h_in) = doc.current_page().map(|p| p.height_in) else {
+            return CanvasOutcome::None;
+        };
+        let pt_in = self.camera.screen_to_in(page_h_in, pt);
+        let grid_step = doc
+            .current_page()
+            .map_or(0.25, |p| p.grid_spacing_in.max(0.0625));
+        let snap_grid = self.snap_to_grid && !mods.alt;
+
+        let Some(drag) = self.drag.as_mut() else {
+            return CanvasOutcome::None;
+        };
+
+        match drag {
+            DragMode::Pan { start, orig_origin } => {
+                self.camera.origin_x = orig_origin.0 + (pt.x - start.x) as f64;
+                self.camera.origin_y = orig_origin.1 + (pt.y - start.y) as f64;
+                CanvasOutcome::Changed
+            }
+            DragMode::Marquee { cur, .. } => {
+                *cur = pt;
+                CanvasOutcome::Changed
+            }
+            DragMode::Move {
+                start_in,
+                orig_pins,
+                moved,
+            } => {
+                let mut dx = pt_in.0 - start_in.0;
+                let mut dy = pt_in.1 - start_in.1;
+                if dx.hypot(dy) < 1e-4 {
+                    return CanvasOutcome::None;
+                }
+                *moved = true;
+                self.last_press = None;
+
+                // Smart alignment snap against non-selected shapes on the page.
+                let mut guides = Vec::new();
+                if let (Some(&(lead_id, ox, oy)), Some(page)) = (orig_pins.first(), doc.current_page()) {
+                    let tol_in = 6.0 / self.camera.px_per_in().max(1.0);
+                    let mut best_dx: Option<(f64, SmartGuide)> = None;
+                    let mut best_dy: Option<(f64, SmartGuide)> = None;
+                    let cand_x = ox + dx;
+                    let cand_y = oy + dy;
+                    let moving_ids: Vec<ShapeId> = orig_pins.iter().map(|&(id, _, _)| id).collect();
+                    for &other_id in &page.top_level {
+                        if moving_ids.contains(&other_id) {
+                            continue;
+                        }
+                        let Some(o) = page.shape(other_id) else { continue };
+                        if o.is_1d {
+                            continue;
+                        }
+                        let d_cx = o.xform.pin_x - cand_x;
+                        if d_cx.abs() <= tol_in && best_dx.as_ref().is_none_or(|(b, _)| d_cx.abs() < b.abs()) {
+                            best_dx = Some((
+                                d_cx,
+                                SmartGuide {
+                                    vertical: true,
+                                    pos_in: o.xform.pin_x,
+                                    span_start_in: cand_y.min(o.xform.pin_y) - 0.5,
+                                    span_end_in: cand_y.max(o.xform.pin_y) + 0.5,
+                                },
+                            ));
+                        }
+                        let d_cy = o.xform.pin_y - cand_y;
+                        if d_cy.abs() <= tol_in && best_dy.as_ref().is_none_or(|(b, _)| d_cy.abs() < b.abs()) {
+                            best_dy = Some((
+                                d_cy,
+                                SmartGuide {
+                                    vertical: false,
+                                    pos_in: o.xform.pin_y,
+                                    span_start_in: cand_x.min(o.xform.pin_x) - 0.5,
+                                    span_end_in: cand_x.max(o.xform.pin_x) + 0.5,
+                                },
+                            ));
+                        }
+                    }
+                    let _ = lead_id;
+                    if let Some((snap_dx, g)) = best_dx {
+                        dx += snap_dx;
+                        guides.push(g);
+                    } else if snap_grid {
+                        let nx = ((ox + dx) / grid_step).round() * grid_step;
+                        dx = nx - ox;
+                    }
+                    if let Some((snap_dy, g)) = best_dy {
+                        dy += snap_dy;
+                        guides.push(g);
+                    } else if snap_grid {
+                        let ny = ((oy + dy) / grid_step).round() * grid_step;
+                        dy = ny - oy;
+                    }
+                }
+                self.smart_guides = guides;
+
+                let mut moved_ids = Vec::with_capacity(orig_pins.len());
+                if let Some(page) = doc.current_page_mut() {
+                    for &(sid, ox, oy) in orig_pins.iter() {
+                        if let Some(sh) = page.shape_mut(sid) {
+                            let step_dx = (ox + dx) - sh.xform.pin_x;
+                            let step_dy = (oy + dy) - sh.xform.pin_y;
+                            sh.xform.pin_x = ox + dx;
+                            sh.xform.pin_y = oy + dy;
+                            if let Some(l) = sh.line_1d.as_mut() {
+                                l.begin_x += step_dx;
+                                l.begin_y += step_dy;
+                                l.end_x += step_dx;
+                                l.end_y += step_dy;
+                            }
+                            moved_ids.push(sid);
+                        }
+                    }
+                    // Auto-expand any containing Container shape.
+                    let container_ids: Vec<(ShapeId, f64)> = page
+                        .shapes
+                        .iter()
+                        .filter_map(|s| match s.structure.kind {
+                            officina_diagram::model::StructureKind::Container { margin_in, .. }
+                                if s.structure.members.iter().any(|m| moved_ids.contains(m)) =>
+                            {
+                                Some((s.id, margin_in))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    for (cid, margin) in container_ids {
+                        containers::update_container_bounds(page, cid, margin);
+                    }
+                }
+                doc.update_preview_reroute(&moved_ids);
+                CanvasOutcome::Changed
+            }
+            DragMode::Resize {
+                handle,
+                shape_id,
+                orig_xform,
+                start_in,
+            } => {
+                let sid = *shape_id;
+                let h = *handle;
+                let orig = *orig_xform;
+                let mut dx = pt_in.0 - start_in.0;
+                let mut dy = pt_in.1 - start_in.1;
+                if snap_grid {
+                    dx = (dx / grid_step).round() * grid_step;
+                    dy = (dy / grid_step).round() * grid_step;
+                }
+                let mut nx = orig;
+                let min_s = 0.15;
+                // Handle order clockwise from top-left: 0=NW, 1=N, 2=NE, 3=E, 4=SE, 5=S, 6=SW, 7=W.
+                let mut dw = 0.0;
+                let mut dh = 0.0;
+                let mut shift_x = 0.0;
+                let mut shift_y = 0.0;
+                match h {
+                    0 => { dw = -dx; dh = dy; shift_x = dx * 0.5; shift_y = dy * 0.5; }
+                    1 => { dh = dy; shift_y = dy * 0.5; }
+                    2 => { dw = dx; dh = dy; shift_x = dx * 0.5; shift_y = dy * 0.5; }
+                    3 => { dw = dx; shift_x = dx * 0.5; }
+                    4 => { dw = dx; dh = -dy; shift_x = dx * 0.5; shift_y = dy * 0.5; }
+                    5 => { dh = -dy; shift_y = dy * 0.5; }
+                    6 => { dw = -dx; dh = -dy; shift_x = dx * 0.5; shift_y = dy * 0.5; }
+                    7 => { dw = -dx; shift_x = dx * 0.5; }
+                    _ => {}
+                }
+                let mut new_w = (orig.width + dw).max(min_s);
+                let mut new_h = (orig.height + dh).max(min_s);
+                if mods.shift && orig.height > 1e-6 {
+                    let aspect = orig.width / orig.height;
+                    if dw.abs() >= dh.abs() {
+                        new_h = (new_w / aspect).max(min_s);
+                    } else {
+                        new_w = (new_h * aspect).max(min_s);
+                    }
+                }
+                nx.width = new_w;
+                nx.height = new_h;
+                nx.loc_pin_x = new_w * 0.5;
+                nx.loc_pin_y = new_h * 0.5;
+                nx.pin_x = orig.pin_x + shift_x;
+                nx.pin_y = orig.pin_y + shift_y;
+                if let Some(page) = doc.current_page_mut() {
+                    if let Some(sh) = page.shape_mut(sid) {
+                        sh.xform = nx;
+                    }
+                }
+                doc.update_preview_reroute(&[sid]);
+                CanvasOutcome::Changed
+            }
+            DragMode::Rotate {
+                shape_id,
+                center_in,
+                start_angle,
+                orig_angle,
+            } => {
+                let sid = *shape_id;
+                let cur_angle = (pt_in.1 - center_in.1).atan2(pt_in.0 - center_in.0);
+                let mut angle = *orig_angle + (cur_angle - *start_angle);
+                if mods.shift {
+                    let step = 15.0_f64.to_radians();
+                    angle = (angle / step).round() * step;
+                }
+                if let Some(page) = doc.current_page_mut() {
+                    if let Some(sh) = page.shape_mut(sid) {
+                        sh.xform.angle = angle;
+                    }
+                }
+                doc.update_preview_reroute(&[sid]);
+                CanvasOutcome::Changed
+            }
+            DragMode::Control {
+                shape_id,
+                ctrl_idx,
+                ..
+            } => {
+                let sid = *shape_id;
+                let ci = *ctrl_idx;
+                if let Some(page) = doc.current_page_mut() {
+                    if let Some(sh) = page.shape_mut(sid) {
+                        let lx = (pt_in.0 - (sh.xform.pin_x - sh.xform.loc_pin_x)).clamp(0.0, sh.xform.width);
+                        let ly = (pt_in.1 - (sh.xform.pin_y - sh.xform.loc_pin_y)).clamp(0.0, sh.xform.height);
+                        if let Some(c) = sh.controls.get_mut(ci) {
+                            c.x = lx;
+                            c.y = ly;
+                        }
+                    }
+                }
+                doc.generation = doc.generation.saturating_add(1);
+                CanvasOutcome::Changed
+            }
+            DragMode::Connector {
+                start_in,
+                cur_in,
+                end_glue,
+                style,
+                preview_pts,
+                ..
+            } => {
+                let (snapped, glue) = match doc.current_page() {
+                    Some(page) => snap_connector_endpoint(page, &self.camera, pt, pt_in),
+                    None => (pt_in, None),
+                };
+                *cur_in = snapped;
+                *end_glue = glue;
+                self.hover_port = doc
+                    .current_page()
+                    .and_then(|p| hit_port(p, &self.camera, pt, 12.0))
+                    .map(|(sid, idx, _)| (sid, idx));
+                *preview_pts = compute_preview_polyline(*start_in, snapped, *style);
+                CanvasOutcome::Changed
+            }
+        }
+    }
+
+    fn drag_end(&mut self, doc: &mut Doc, pt: Point) -> CanvasOutcome {
+        self.smart_guides.clear();
+        let Some(drag) = self.drag.take() else {
+            return CanvasOutcome::None;
+        };
+        match drag {
+            DragMode::Pan { .. } => CanvasOutcome::Changed,
+            DragMode::Marquee { start, cur } => {
+                let rx = start.x.min(cur.x);
+                let ry = start.y.min(cur.y);
+                let rw = (start.x - cur.x).abs();
+                let rh = (start.y - cur.y).abs();
+                if rw >= 4.0 && rh >= 4.0 {
+                    let mrect = Rect::new(rx, ry, rw, rh);
+                    if let Some(page) = doc.current_page() {
+                        let mut picked = Vec::new();
+                        for &sid in &page.top_level {
+                            let Some(sh) = page.shape(sid) else { continue };
+                            let (vis, _, _, _, locked, _) = page.effective_layer_state(&sh.layer_members);
+                            if !vis || locked {
+                                continue;
+                            }
+                            if let Some(sb) = shape_screen_aabb(page, sid, &self.camera) {
+                                if rects_intersect(mrect, sb) {
+                                    picked.push(sid);
+                                }
+                            }
+                        }
+                        self.selected = picked;
+                    }
+                }
+                let _ = pt;
+                CanvasOutcome::Changed
+            }
+            DragMode::Move { moved, .. } => {
+                if moved {
+                    doc.commit_preview("Move");
+                } else {
+                    doc.cancel_preview();
+                }
+                CanvasOutcome::Changed
+            }
+            DragMode::Resize { .. } => {
+                doc.commit_preview("Resize");
+                CanvasOutcome::Changed
+            }
+            DragMode::Rotate { .. } => {
+                doc.commit_preview("Rotate");
+                CanvasOutcome::Changed
+            }
+            DragMode::Control {
+                shape_id,
+                ctrl_idx,
+                orig_xy,
+            } => {
+                if let Some(page_id) = doc.current_page_id() {
+                    if let Some(cur_shape) = doc.current_page().and_then(|p| p.shape(shape_id)).cloned() {
+                        let changed = cur_shape
+                            .controls
+                            .get(ctrl_idx)
+                            .is_some_and(|c| (c.x - orig_xy.0).abs() > 1e-6 || (c.y - orig_xy.1).abs() > 1e-6);
+                        if changed {
+                            // Restore orig briefly so `doc.run` records the exact inverse.
+                            if let Some(sh) = doc.current_page_mut().and_then(|p| p.shape_mut(shape_id)) {
+                                if let Some(c) = sh.controls.get_mut(ctrl_idx) {
+                                    c.x = orig_xy.0;
+                                    c.y = orig_xy.1;
+                                }
+                            }
+                            doc.run(
+                                "Adjust Control",
+                                vec![DiagramOp::SetShape {
+                                    page_id,
+                                    shape: Box::new(cur_shape),
+                                }],
+                            );
+                        }
+                    }
+                }
+                CanvasOutcome::Changed
+            }
+            DragMode::Connector {
+                start_in,
+                cur_in,
+                start_glue,
+                end_glue,
+                style,
+                ext,
+                ..
+            } => {
+                if (cur_in.0 - start_in.0).hypot(cur_in.1 - start_in.1) >= 0.05
+                    || (start_glue.is_some() && end_glue.is_some())
+                {
+                    if let Some(cid) =
+                        create_connector(doc, start_in, cur_in, start_glue, end_glue, style, ext)
+                    {
+                        self.selected = vec![cid];
+                    }
+                }
+                self.hover_port = None;
+                CanvasOutcome::Changed
+            }
+        }
+    }
+}
+
+/// Inserts a quick shape centered at `pt_in` as an undoable transaction.
+pub fn insert_quick_shape(doc: &mut Doc, kind: QuickShapeKind, pt_in: (f64, f64)) -> Option<ShapeId> {
+    let page_id = doc.current_page_id()?;
+    let sid = doc.diagram.next_id.max(1);
+    let w = 1.5;
+    let h = 1.0;
+    let mut s = Shape::new_rect(sid, pt_in.0 - w * 0.5, pt_in.1 - h * 0.5, w, h);
+    match kind {
+        QuickShapeKind::Rectangle => {
+            s.name = format!("Rectangle.{sid}");
+        }
+        QuickShapeKind::RoundedRect => {
+            s.name = format!("RoundedRect.{sid}");
+            s.geoms = vec![GeomSection {
+                ix: 0,
+                rows: vec![GeomRow::Preset {
+                    name: "roundRect".into(),
+                    adj: vec![("adj".into(), 16_667)],
+                }],
+                ..Default::default()
+            }];
+        }
+        QuickShapeKind::Ellipse => {
+            s.name = format!("Ellipse.{sid}");
+            s.geoms = vec![GeomSection::unit_ellipse(w, h)];
+        }
+        QuickShapeKind::Diamond => {
+            s.name = format!("Diamond.{sid}");
+            s.geoms = vec![GeomSection {
+                ix: 0,
+                rows: vec![
+                    GeomRow::RelMoveTo { x: 0.5, y: 0.0 },
+                    GeomRow::RelLineTo { x: 1.0, y: 0.5 },
+                    GeomRow::RelLineTo { x: 0.5, y: 1.0 },
+                    GeomRow::RelLineTo { x: 0.0, y: 0.5 },
+                    GeomRow::RelLineTo { x: 0.5, y: 0.0 },
+                ],
+                ..Default::default()
+            }];
+        }
+    }
+    let z = doc.current_page().map_or(0, |p| p.top_level.len());
+    doc.run(
+        "Insert Shape",
+        vec![
+            DiagramOp::SetNextId {
+                next_id: sid.saturating_add(1),
+            },
+            DiagramOp::InsertShape {
+                page_id,
+                shape: Box::new(s),
+                parent: None,
+                z_index: z,
+            },
+        ],
+    );
+    Some(sid)
+}
+
+/// Inserts a text block at `pt_in` as an undoable transaction.
+pub fn insert_text_shape(doc: &mut Doc, pt_in: (f64, f64)) -> Option<ShapeId> {
+    let page_id = doc.current_page_id()?;
+    let sid = doc.diagram.next_id.max(1);
+    let mut s = Shape::new_rect(sid, pt_in.0 - 0.9, pt_in.1 - 0.3, 1.8, 0.6);
+    s.name = format!("Text.{sid}");
+    s.style.fill = Some(officina_diagram::model::Fill::None);
+    s.style.stroke = Some(officina_diagram::model::Stroke::none());
+    s.text = ShapeText::plain("Text");
+    let z = doc.current_page().map_or(0, |p| p.top_level.len());
+    doc.run(
+        "Insert Text",
+        vec![
+            DiagramOp::SetNextId {
+                next_id: sid.saturating_add(1),
+            },
+            DiagramOp::InsertShape {
+                page_id,
+                shape: Box::new(s),
+                parent: None,
+                z_index: z,
+            },
+        ],
+    );
+    Some(sid)
+}
+
+/// Creates a routed 1D connector between `start_in` and `end_in` with optional
+/// static/dynamic glue `<Connect>` entries, committed as a single undoable transaction.
+pub fn create_connector(
+    doc: &mut Doc,
+    start_in: (f64, f64),
+    end_in: (f64, f64),
+    start_glue: Option<(ShapeId, i32)>,
+    end_glue: Option<(ShapeId, i32)>,
+    style: RouteStyle,
+    ext: LineRouteExt,
+) -> Option<ShapeId> {
+    let page_id = doc.current_page_id()?;
+    let cid = doc.diagram.next_id.max(1);
+    let mut conn = Shape::new_connector(cid, start_in.0, start_in.1, end_in.0, end_in.1);
+    if let Some(l) = conn.line_1d.as_mut() {
+        l.route_style = style as u8;
+        l.route_ext = ext as u8;
+    }
+    let pts = compute_preview_polyline(start_in, end_in, style);
+    let p0 = pts.first().copied().unwrap_or(start_in);
+    let rows: Vec<GeomRow> = pts
+        .iter()
+        .enumerate()
+        .map(|(i, &(x, y))| {
+            if i == 0 {
+                GeomRow::MoveTo {
+                    x: x - p0.0,
+                    y: y - p0.1,
+                }
+            } else {
+                GeomRow::LineTo {
+                    x: x - p0.0,
+                    y: y - p0.1,
+                }
+            }
+        })
+        .collect();
+    conn.xform.pin_x = p0.0;
+    conn.xform.pin_y = p0.1;
+    conn.xform.loc_pin_x = 0.0;
+    conn.xform.loc_pin_y = 0.0;
+    conn.xform.angle = 0.0;
+    conn.geoms = vec![GeomSection {
+        ix: 0,
+        no_fill: true,
+        rows,
+        ..Default::default()
+    }];
+
+    let z = doc.current_page().map_or(0, |p| p.top_level.len());
+    let mut conn_idx = doc.current_page().map_or(0, |p| p.connects.len());
+    let mut ops = vec![
+        DiagramOp::SetNextId {
+            next_id: cid.saturating_add(1),
+        },
+        DiagramOp::InsertShape {
+            page_id,
+            shape: Box::new(conn),
+            parent: None,
+            z_index: z,
+        },
+    ];
+    if let Some((to_sheet, to_part)) = start_glue {
+        ops.push(DiagramOp::InsertConnect {
+            page_id,
+            index: conn_idx,
+            connect: Connect {
+                from_sheet: cid,
+                from_cell: "BeginX".into(),
+                from_part: FROM_PART_BEGIN,
+                to_sheet,
+                to_cell: if to_part >= TO_PART_CONNECTION_BASE {
+                    format!("Connections.X{}", to_part - TO_PART_CONNECTION_BASE + 1)
+                } else {
+                    "PinX".into()
+                },
+                to_part,
+            },
+        });
+        conn_idx += 1;
+    }
+    if let Some((to_sheet, to_part)) = end_glue {
+        ops.push(DiagramOp::InsertConnect {
+            page_id,
+            index: conn_idx,
+            connect: Connect {
+                from_sheet: cid,
+                from_cell: "EndX".into(),
+                from_part: FROM_PART_END,
+                to_sheet,
+                to_cell: if to_part >= TO_PART_CONNECTION_BASE {
+                    format!("Connections.X{}", to_part - TO_PART_CONNECTION_BASE + 1)
+                } else {
+                    "PinX".into()
+                },
+                to_part,
+            },
+        });
+    }
+    doc.run_with_reroute("Add Connector", ops, &[cid]);
+    Some(cid)
+}
+
+fn hit_port(
+    page: &officina_diagram::model::Page,
+    cam: &Camera,
+    pt: Point,
+    radius_px: f32,
+) -> Option<(ShapeId, usize, (f64, f64))> {
+    for &sid in page.top_level.iter().rev() {
+        let Some(sh) = page.shape(sid) else { continue };
+        if sh.is_1d {
+            continue;
+        }
+        let (vis, _, _, glue, _, _) = page.effective_layer_state(&sh.layer_members);
+        if !vis || !glue {
+            continue;
+        }
+        let xf = shape_to_parent(&sh.xform);
+        for (idx, cp) in sh.connection_points.iter().enumerate() {
+            if cp.del {
+                continue;
+            }
+            let (px_in, py_in) = apply(&xf, cp.x, cp.y);
+            let sp = cam.in_to_screen(page.height_in, px_in, py_in);
+            if (pt.x - sp.x).hypot(pt.y - sp.y) <= radius_px {
+                return Some((sid, idx, (px_in, py_in)));
+            }
+        }
+    }
+    None
+}
+
+fn snap_connector_endpoint(
+    page: &officina_diagram::model::Page,
+    cam: &Camera,
+    pt: Point,
+    pt_in: (f64, f64),
+) -> ((f64, f64), Option<(ShapeId, i32)>) {
+    if let Some((sid, idx, pos)) = hit_port(page, cam, pt, 12.0) {
+        return (pos, Some((sid, TO_PART_CONNECTION_BASE + idx as i32)));
+    }
+    if let Some(hit) = hit_test_page(page, pt_in.0, pt_in.1, cam.px_per_in()) {
+        if let Some(sh) = page.shape(hit.shape_id) {
+            if !sh.is_1d {
+                let xf = shape_to_parent(&sh.xform);
+                let center = apply(&xf, sh.xform.width * 0.5, sh.xform.height * 0.5);
+                return (center, Some((sh.id, TO_PART_WHOLE_SHAPE)));
+            }
+        }
+    }
+    (pt_in, None)
+}
+
+fn hit_group_child(
+    page: &officina_diagram::model::Page,
+    gid: ShapeId,
+    cam: &Camera,
+    pt: Point,
+) -> Option<ShapeId> {
+    let group = page.shape(gid)?;
+    for &cid in group.children.iter().rev() {
+        if let Some(r) = shape_screen_aabb(page, cid, cam) {
+            if r.contains(pt) {
+                return Some(cid);
+            }
+        }
+    }
+    None
+}
+
+fn compute_preview_polyline(start: (f64, f64), end: (f64, f64), style: RouteStyle) -> Vec<(f64, f64)> {
+    match style {
+        RouteStyle::Straight => vec![start, end],
+        _ => {
+            let _ = RouteOptions::default();
+            if (start.0 - end.0).abs() < 1e-4 || (start.1 - end.1).abs() < 1e-4 {
+                vec![start, end]
+            } else if (end.0 - start.0).abs() >= (end.1 - start.1).abs() {
+                let mx = (start.0 + end.0) * 0.5;
+                vec![start, (mx, start.1), (mx, end.1), end]
+            } else {
+                let my = (start.1 + end.1) * 0.5;
+                vec![start, (start.0, my), (end.0, my), end]
+            }
+        }
+    }
+}
+
+fn rects_intersect(a: Rect, b: Rect) -> bool {
+    a.x() < b.x() + b.w()
+        && a.x() + a.w() > b.x()
+        && a.y() < b.y() + b.h()
+        && a.y() + a.h() > b.y()
+}

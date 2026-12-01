@@ -1,0 +1,51 @@
+[package]
+name = "atrium-diagram"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "atrium-diagram, Atrium's native vector diagramming app (docs/spec/officina-diagram.md): officina-diagram engine on a Pergola f64-camera canvas, stencil dock, layer/page manager, contextual inspector, command palette, Scrinium Save As, Tabula multi-format clipboard, Prelum printing, and autosave crash recovery."
+
+[lib]
+name = "atrium_diagram"
+path = "src/lib.rs"
+
+[[bin]]
+name = "atrium-diagram"
+path = "src/bin/atrium_diagram.rs"
+
+[features]
+default = []
+# Local in-process picture decoding for tests and benchmarks only (never shipped).
+local-decode = ["dep:navigator-image"]
+
+[dependencies]
+atrium-open = { path = "../atrium-open" }
+officina-core = { path = "../officina-core" }
+officina-diagram = { path = "../officina-diagram", features = ["png"] }
+officina-text = { path = "../officina-text" }
+# Writers, sealed encryption, picture worker and convert launcher; readers run in the convert worker jail.
+officina-convert = { path = "../officina-convert", default-features = false }
+# Printing: diagram PDF export (no in-process picture decoder).
+officina-pdf = { path = "../officina-pdf", default-features = false }
+# Pictures decode in the convert worker (officina_convert::pictures); `local-decode` is for tests/benchmarks.
+navigator-image = { path = "../navigator-image", features = ["office"], optional = true }
+pergola = { path = "../pergola" }
+pergola-document = { path = "../pergola-document", default-features = false }
+fresco-protocol = { path = "../fresco-protocol" }
+fresco-client = { path = "../fresco-client" }
+limen = { path = "../limen" }
+monstrator = { path = "../monstrator" }
+
+# navigator-fonts vendors a one-line fix to pathfinder_simd (see its
+# vendor/README.md); standalone crates depending on officina-text repeat it.
+[patch.crates-io]
+pathfinder_simd = { path = "../navigator-fonts/vendor/pathfinder_simd" }
+
+[profile.release]
+strip = true
+
+[profile.profiling]
+inherits = "release"
+debug = 1
+strip = false
