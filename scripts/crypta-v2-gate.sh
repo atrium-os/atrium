@@ -18,6 +18,18 @@
 # `crw` in Work, `crp` in Personal.
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+if [ -n "${ARCH:-}" ] && [ -z "${CRYPTA_GATE_TARGET:-}" ]; then
+    case "$ARCH" in
+        arm64|aarch64) CRYPTA_GATE_TARGET=aarch64-unknown-freebsd ;;
+        amd64|x86_64) CRYPTA_GATE_TARGET=x86_64-unknown-freebsd ;;
+        *) echo "error: ARCH must be aarch64 or amd64" >&2; exit 2 ;;
+    esac
+    export CRYPTA_GATE_TARGET
+fi
+if [ -z "${LAN_LOG:-}" ] && [ "${CRYPTA_GATE_TARGET:-}" = "aarch64-unknown-freebsd" ]; then
+    LAN_LOG="${VMDIR:-$HOME/atrium-vm}/lan.log"
+    export LAN_LOG
+fi
 CRYPTA_GATE_LIB=1 . "$ROOT/scripts/crypta-v1-gate.sh"
 JC="env ATRIUM_NET_SOCK=$G/net.sock /usr/local/bin/atrium-portcullisd-jclient /var/run/atrium/jaild.sock"
 PERSON=crgate
@@ -65,8 +77,30 @@ mkjail() { # $1 name, $2 persona, $3 mac
 
 case "${1:-}" in
 run)
-    CROSS_RUSTFLAGS=$(set -- env; ARCH=amd64 . "$ROOT/scripts/cloud-vm.sh" >/dev/null; printf %s "$CROSS_RUSTFLAGS")
-    (cd "$ROOT/portcullis" && RUSTFLAGS="$CROSS_RUSTFLAGS" cargo build -q --release --target $T -p portcullisd --bin atrium-portcullisd-jclient)
+    case "$T" in
+        x86_64-*) _vmarch=amd64 ;;
+        aarch64-*) _vmarch=aarch64 ;;
+        *) echo "error: unsupported target $T" >&2; exit 2 ;;
+    esac
+    if [ "${CRYPTA_GATE_CONFIGURED_TOOLCHAIN:-0}" != 1 ]; then
+        CROSS_RUSTFLAGS=$(set -- env; ARCH=$_vmarch . "$ROOT/scripts/cloud-vm.sh" >/dev/null; printf %s "$CROSS_RUSTFLAGS")
+        CROSS_SYSROOT=$(set -- env; ARCH=$_vmarch . "$ROOT/scripts/cloud-vm.sh" >/dev/null; printf %s "$SYSROOT")
+        _tsuf=$(printf %s "$T" | tr - _)
+        if ! env | grep -q "^CC_$_tsuf="; then
+            _llvm=/opt/homebrew/opt/llvm/bin
+            if [ -x "$_llvm/clang" ] && [ -x "$_llvm/llvm-ar" ]; then
+                export "CC_$_tsuf=$_llvm/clang" "AR_$_tsuf=$_llvm/llvm-ar"
+            else
+                export "CC_$_tsuf=$(command -v clang)" "AR_$_tsuf=$(command -v llvm-ar || command -v ar)"
+            fi
+            export "CFLAGS_$_tsuf=--target=$T --sysroot=$CROSS_SYSROOT"
+        fi
+        export RUSTFLAGS="$CROSS_RUSTFLAGS"
+        export CRYPTA_GATE_CONFIGURED_TOOLCHAIN=1
+    fi
+    export TESSERA_CORE_LIB="${TESSERA_CORE_LIB:-$ROOT/atrium-tessera/core}"
+    mkdir -p "$(dirname "$LAN_LOG")"
+    (cd "$ROOT/portcullis" && cargo build -q --release --target $T -p portcullisd --bin atrium-portcullisd-jclient)
     EXTRA="$ROOT/portcullis/target/$T/release/atrium-portcullisd-jclient"
     setup
     trap 'jails_down; cleanup; kill $LANPID 2>/dev/null || true' EXIT
