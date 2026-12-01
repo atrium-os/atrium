@@ -113,6 +113,9 @@ fn map_err(e: Error) -> Reply {
         Error::BadInput(_) | Error::BadRecipient => status::MALFORMED,
         Error::WrongRootKey => status::WRONG_ROOT,
         Error::Exists => status::EXISTS,
+        Error::TpmLockout => status::TPM_LOCKOUT,
+        Error::RecoveryRequired => status::RECOVERY_REQUIRED,
+        Error::TpmFirmwareUntrusted => status::TPM_FIRMWARE_UNTRUSTED,
         Error::Io(_) | Error::Corrupt(_) | Error::Unsealed | Error::Rollback => status::INTERNAL,
     })
 }
@@ -287,6 +290,88 @@ impl State {
         Ok(())
     }
 
+    fn is_user_tpm_enrolled(&self, user: &str) -> bool {
+        if user == MACHINE_USER {
+            return false;
+        }
+        self.user_dir(user).join("user.tpm").exists()
+            || self.stores.get(user).is_some_and(|s| s.is_tpm_enrolled())
+    }
+
+    /// Ensure `persona` has a TPM-sealed wrapping secret installed on a TPM-enrolled
+    /// user store before adding groups to it (`tpm-boot.md` §4.5).
+    fn ensure_persona_secret(&mut self, user: &str, persona: &str) -> Result<(), Error> {
+        if user == MACHINE_USER || !self.is_user_tpm_enrolled(user) {
+            return Ok(());
+        }
+        if self.stores.get(user).is_some_and(|s| s.has_persona_secret(persona)) {
+            return Ok(());
+        }
+        let user_dir = self.user_dir(user);
+        let rec_pub = self.stores.get(user).and_then(|s| s.recovery_pubkey());
+        let unlocked = self
+            .stores
+            .get(user)
+            .is_some_and(|s| s.state() == LockState::Unlocked);
+        if !unlocked {
+            return Ok(());
+        }
+        if !self.ensure_tpm()? {
+            return Err(Error::Unsealed);
+        }
+        let rt = self.tpm.as_mut().ok_or(Error::Unsealed)?;
+        let (secret, blob) = rt.prepare_persona_secret(persona, None)?;
+        crate::tpm::TpmRuntime::write_persona_secret(
+            &user_dir,
+            user,
+            &blob,
+            rec_pub.as_ref(),
+            &secret,
+        )?;
+        if let Some(store) = self.stores.get_mut(user) {
+            store.rotate_persona_secret(persona, secret)?;
+        }
+        Ok(())
+    }
+
+    /// Rotate `persona`'s TPM wrapping secret by re-creating its sealed object,
+    /// re-wrapping any surviving groups, and bumping the NV rollback counter
+    /// (`tpm-boot.md` §4.5, `tessera-encryption.md` §9).
+    fn rotate_persona_wrapping_secret(&mut self, user: &str, persona: &str) -> Result<(), Error> {
+        if user == MACHINE_USER {
+            return Err(Error::Denied);
+        }
+        if !self.is_user_tpm_enrolled(user) {
+            return Ok(());
+        }
+        let Some(state) = self.stores.get(user).map(|s| s.state()) else {
+            return Err(Error::Locked);
+        };
+        if state != LockState::Unlocked {
+            return Err(Error::Locked);
+        }
+        if !self.ensure_tpm()? {
+            return Err(Error::Unsealed);
+        }
+        let user_dir = self.user_dir(user);
+        let rec_pub = self.stores.get(user).and_then(|s| s.recovery_pubkey());
+        let (secret, blob) = {
+            let rt = self.tpm.as_mut().ok_or(Error::Unsealed)?;
+            rt.prepare_persona_secret(persona, None)?
+        };
+        let store = self.stores.get_mut(user).ok_or(Error::Locked)?;
+        store.rotate_persona_secret(persona, LockedBuf::from_slice(secret.as_ref())?)?;
+        crate::tpm::TpmRuntime::write_persona_secret(
+            &user_dir,
+            user,
+            &blob,
+            rec_pub.as_ref(),
+            &secret,
+        )?;
+        self.bump_rollback_counter()?;
+        Ok(())
+    }
+
     fn mail_begin(&mut self, user: &str, publisher: &[u8; 32], app: &str, body: &[u8], renewing: bool) -> Reply {
         let (ids, body) = if renewing {
             let Some((ids, address)) = body.split_first_chunk::<32>() else { return malformed() };
@@ -442,6 +527,9 @@ impl State {
             Label::WebBroker { user, .. } if op == broker_op::W_ACCOUNTS => self.broker_accounts(user, body),
             Label::WebBroker { user, .. } if op == broker_op::W_SCRIPT_COOKIES => self.broker_script_cookies(user, body),
             Label::WebBroker { user, .. } if op == broker_op::W_SCRIPT_SET_COOKIE => self.broker_script_set_cookie(user, body),
+            Label::WebBroker { user, .. } if matches!(op, broker_op::W_DBSC_CREATE | broker_op::W_DBSC_SIGN | broker_op::W_DBSC_PUBKEY | broker_op::W_DBSC_DELETE) => {
+                self.broker_dbsc(user, op, body, &mut item)
+            }
             Label::WebBroker { user, publisher, app_id } => match Recipient::app(*publisher, app_id) {
                 Ok(me) => self.app_op(user, &me, op, body, &mut item),
                 Err(_) => reply(status::UNKNOWN_PEER),
@@ -456,12 +544,9 @@ impl State {
             Label::TrustedUi => self.ui_op(op, body, &mut item),
             Label::Courier(c) => self.courier_op(c, op, body, &mut item),
             Label::Service(name) if name == crate::passkey::SIGILLUM && (0x90..=0x92).contains(&op) => {
-                match crate::passkey::handle(&mut self.stores, PERSONA, op, body, &mut item) {
-                    Ok(b) => ok(b),
-                    Err(e) => map_err(e),
-                }
+                self.passkey_op(op, body, &mut item)
             }
-            Label::Service(name) if (0xB0..=0xBA).contains(&op) => self.volume_op(name, op, body, &mut item),
+            Label::Service(name) if (0xB0..=0xBB).contains(&op) => self.volume_op(name, op, body, &mut item),
             Label::Service(name) if name == crate::ssh::SERVICE && (0xC0..=0xC9).contains(&op) => self.ssh_op(op, body, &mut item),
             Label::Service(name) => self.service_op(name, op, body, &mut item),
             Label::PrintWorker if op == op::TAKE_PRINT_PIN => self.take_print_pin(body),
@@ -517,6 +602,16 @@ impl State {
         }
         let verified = std::mem::take(&mut self.verified);
         let uv = || verified.then(arca_store::UserVerified::vouched_by_vestibulum);
+        if !self.stores.contains_key(user) {
+            return reply(status::LOCKED);
+        }
+        if matches!(op, op::MINT | op::STORE) {
+            tri!(self.ensure_persona_secret(user, PERSONA));
+        } else if matches!(op, op::STORE_FOR | op::KEEP_FOR) {
+            if let Recipient::App { publisher, app_id } = me {
+                tri!(self.ensure_persona_secret(user, &app_persona(publisher, app_id)));
+            }
+        }
         let Some(store) = self.stores.get_mut(user) else { return reply(status::LOCKED) };
         let who = Access { persona: PERSONA, recipient: me };
         let mut r = Reader::new(body);
@@ -929,7 +1024,7 @@ impl State {
             return reply(status::DENIED);
         }
         // A removed persona's items go whether or not there is a keyring.
-        if self.keyring.is_none() && op != volume_op::PERSONA_DESTROY {
+        if self.keyring.is_none() && !matches!(op, volume_op::PERSONA_DESTROY | volume_op::PERSONA_ROTATE) {
             return reply(status::UNSUPPORTED);
         }
         let mut r = Reader::new(body);
@@ -1006,6 +1101,10 @@ impl State {
                 if getrandom::getrandom(&mut value.as_mut()[..32]).is_err() {
                     return reply(status::INTERNAL);
                 }
+                if let Err(r) = self.volume_store(&user, &persona, false) {
+                    return r;
+                }
+                tri!(self.ensure_persona_secret(&user, &persona));
                 let store = match self.volume_store(&user, &persona, false) {
                     Ok(s) => s,
                     Err(r) => return r,
@@ -1107,7 +1206,11 @@ impl State {
                     return reply(status::NEEDS_VERIFICATION);
                 }
                 tri!(store.delete(&m.id, &Access { persona: &persona, recipient: &me }));
-                tri!(self.bump_rollback_counter());
+                if user != MACHINE_USER && self.stores.get(&user).is_some_and(|s| s.state() == LockState::Unlocked) {
+                    tri!(self.rotate_persona_wrapping_secret(&user, &persona));
+                } else {
+                    tri!(self.bump_rollback_counter());
+                }
                 match self.keyring.as_mut().unwrap().drop_key(&key_id) {
                     Ok(()) => ok(Vec::new()),
                     Err(e) if e == libc::ENOENT => ok(Vec::new()),
@@ -1132,7 +1235,11 @@ impl State {
                     return reply(status::DENIED);
                 }
                 tri!(store.delete(&m.id, &Access { persona: &persona, recipient: &me }));
-                tri!(self.bump_rollback_counter());
+                if user != MACHINE_USER && self.stores.get(&user).is_some_and(|s| s.state() == LockState::Unlocked) {
+                    tri!(self.rotate_persona_wrapping_secret(&user, &persona));
+                } else {
+                    tri!(self.bump_rollback_counter());
+                }
                 if let Some(ids) = self.group_keys.get_mut(&user) {
                     ids.retain(|k| k != &key_id);
                 }
@@ -1194,10 +1301,26 @@ impl State {
                     Err(r) => return r,
                 };
                 let n = tri!(store.forget_persona(&persona));
-                if n > 0 {
+                if self.is_user_tpm_enrolled(&user) {
+                    tri!(self.rotate_persona_wrapping_secret(&user, &persona));
+                } else if n > 0 {
                     tri!(self.bump_rollback_counter());
                 }
                 ok((n as u32).to_le_bytes().to_vec())
+            }
+            volume_op::PERSONA_ROTATE => {
+                field!(r.end());
+                if user == MACHINE_USER || !valid_user(&user) || !arca_store::model::valid_persona(&persona) {
+                    return reply(status::DENIED);
+                }
+                if let Err(r) = self.volume_store(&user, &persona, false) {
+                    return r;
+                }
+                if !self.is_user_tpm_enrolled(&user) {
+                    return reply(status::UNSUPPORTED);
+                }
+                tri!(self.rotate_persona_wrapping_secret(&user, &persona));
+                ok(Vec::new())
             }
             volume_op::VK_OLDER => {
                 let key_id = field!(r.array::<16>());
@@ -1638,9 +1761,25 @@ impl State {
         };
         match op {
             op::V_CREATE => {
-                let k = match root(&mut r) {
+                let a = match root(&mut r) {
                     Ok(k) => k,
                     Err(e) => return e,
+                };
+                let recovery = if r.remaining() > 0 {
+                    match root(&mut r) {
+                        Ok(k) => Some(k),
+                        Err(e) => return e,
+                    }
+                } else {
+                    None
+                };
+                let fido2 = if r.remaining() > 0 {
+                    match r.bytes(64) {
+                        Ok(f) => Some(f.to_vec()),
+                        Err(_) => return malformed(),
+                    }
+                } else {
+                    None
                 };
                 if r.end().is_err() {
                     return malformed();
@@ -1648,39 +1787,148 @@ impl State {
                 if self.stores.contains_key(&user) || self.user_dir(&user).join("header").exists() {
                     return reply(status::EXISTS);
                 }
-                let nv_counter = tri!(self.read_tpm_counter());
-                let mut s = tri!(Store::create(&self.user_dir(&user), &user, &k));
-                if let Some(c) = nv_counter {
-                    tri!(s.set_rollback_counter(c));
+                let has_tpm = tri!(self.ensure_tpm());
+                let user_dir = self.user_dir(&user);
+                if has_tpm {
+                    let Some(rec) = recovery else {
+                        return reply(status::RECOVERY_REQUIRED);
+                    };
+                    if rec.as_bytes() == [0u8; 32] || rec.as_bytes() == a.as_bytes() {
+                        return malformed();
+                    }
+                    let auth = crate::tpm::derive_user_tpm_auth(&a);
+                    let (tpm_s, user_blob) = {
+                        let rt = self.tpm.as_mut().ok_or(Error::Unsealed);
+                        tri!(tri!(rt).prepare_user_secret(&auth))
+                    };
+                    let final_root = tri!(crate::tpm::derive_user_root(&a, &tpm_s, fido2.as_deref()));
+                    let rec_pub = tri!(crate::tpm::recovery_pubkey(&rec));
+                    let nv_counter = tri!(self.read_tpm_counter());
+                    let mut s = tri!(Store::create_with_options(
+                        &user_dir,
+                        &user,
+                        &final_root,
+                        Some(&rec),
+                        true,
+                        Some(rec_pub),
+                    ));
+                    if let Err(e) = crate::tpm::TpmRuntime::write_user_secret(&user_dir, &user_blob, false) {
+                        let _ = std::fs::remove_dir_all(&user_dir);
+                        return map_err(e);
+                    }
+                    if let Some(c) = nv_counter {
+                        tri!(s.set_rollback_counter(c));
+                    }
+                    self.stores.insert(user, s);
+                    ok(Vec::new())
+                } else {
+                    let rec_pub = recovery
+                        .as_ref()
+                        .and_then(|rec| crate::tpm::recovery_pubkey(rec).ok());
+                    let mut s = tri!(Store::create_with_options(
+                        &user_dir,
+                        &user,
+                        &a,
+                        recovery.as_ref(),
+                        false,
+                        rec_pub,
+                    ));
+                    if let Some(c) = tri!(self.read_tpm_counter()) {
+                        tri!(s.set_rollback_counter(c));
+                    }
+                    self.stores.insert(user, s);
+                    ok(Vec::new())
                 }
-                self.stores.insert(user, s);
-                ok(Vec::new())
             }
             op::V_UNLOCK => {
-                let k = match root(&mut r) {
+                let a = match root(&mut r) {
                     Ok(k) => k,
                     Err(e) => return e,
+                };
+                let fido2 = if r.remaining() > 0 {
+                    match r.bytes(64) {
+                        Ok(f) => Some(f.to_vec()),
+                        Err(_) => return malformed(),
+                    }
+                } else {
+                    None
                 };
                 if r.end().is_err() {
                     return malformed();
                 }
-                let nv_counter = tri!(self.read_tpm_counter());
-                if !self.stores.contains_key(&user) {
-                    if !self.user_dir(&user).join("header").exists() {
-                        return reply(status::NO_STORE);
-                    }
-                    let mut s = tri!(Store::open(&self.user_dir(&user), &user));
-                    if let Some(c) = nv_counter {
-                        tri!(s.check_rollback(c));
-                    }
-                    tri!(s.unlock(&k));
-                    self.stores.insert(user.clone(), s);
+                let user_dir = self.user_dir(&user);
+                if !self.stores.contains_key(&user) && !user_dir.join("header").exists() {
+                    return reply(status::NO_STORE);
+                }
+                let mut opened = if !self.stores.contains_key(&user) {
+                    Some(tri!(Store::open(&user_dir, &user)))
                 } else {
-                    let s = self.stores.get_mut(&user).unwrap();
-                    if let Some(c) = nv_counter {
-                        tri!(s.check_rollback(c));
+                    None
+                };
+                let user_tpm_exists = user_dir.join("user.tpm").exists();
+                let store_tpm_enrolled = opened
+                    .as_ref()
+                    .unwrap_or_else(|| self.stores.get(&user).unwrap())
+                    .is_tpm_enrolled();
+                let is_tpm_store = user_tpm_exists || store_tpm_enrolled;
+
+                if is_tpm_store {
+                    if !tri!(self.ensure_tpm()) {
+                        return reply(status::INTERNAL);
                     }
-                    tri!(s.unlock(&k));
+                    if !user_tpm_exists {
+                        return reply(status::INTERNAL);
+                    }
+                    let nv_counter = tri!(self.read_tpm_counter());
+                    {
+                        let s_ref = opened
+                            .as_ref()
+                            .unwrap_or_else(|| self.stores.get(&user).unwrap());
+                        if let Some(c) = nv_counter {
+                            tri!(s_ref.check_rollback(c));
+                        }
+                    }
+                    let auth = crate::tpm::derive_user_tpm_auth(&a);
+                    let tpm_s = {
+                        let rt = self.tpm.as_mut().unwrap();
+                        match rt.unseal_user_secret(&user_dir, &auth) {
+                            Ok(s) => s,
+                            Err(crate::tpm::UserUnsealError::WrongPasscode) => {
+                                return reply(status::WRONG_ROOT);
+                            }
+                            Err(crate::tpm::UserUnsealError::Lockout) => {
+                                return reply(status::TPM_LOCKOUT);
+                            }
+                            Err(crate::tpm::UserUnsealError::Other(e)) => return map_err(e),
+                        }
+                    };
+                    let final_root = tri!(crate::tpm::derive_user_root(&a, &tpm_s, fido2.as_deref()));
+                    let persona_secrets = {
+                        let rt = self.tpm.as_mut().unwrap();
+                        tri!(rt.unseal_all_persona_secrets(&user_dir))
+                    };
+                    if let Some(mut s) = opened {
+                        tri!(s.unlock_with_personas(&final_root, &persona_secrets));
+                        self.stores.insert(user.clone(), s);
+                    } else {
+                        let s = self.stores.get_mut(&user).unwrap();
+                        tri!(s.unlock_with_personas(&final_root, &persona_secrets));
+                    }
+                } else {
+                    let nv_counter = tri!(self.read_tpm_counter());
+                    if let Some(mut s) = opened.take() {
+                        if let Some(c) = nv_counter {
+                            tri!(s.check_rollback(c));
+                        }
+                        tri!(s.unlock(&a));
+                        self.stores.insert(user.clone(), s);
+                    } else {
+                        let s = self.stores.get_mut(&user).unwrap();
+                        if let Some(c) = nv_counter {
+                            tri!(s.check_rollback(c));
+                        }
+                        tri!(s.unlock(&a));
+                    }
                 }
                 ok(Vec::new())
             }
@@ -1722,15 +1970,145 @@ impl State {
                 ok(Vec::new())
             }
             op::V_REWRAP => {
-                let (old, new) = match (root(&mut r), root(&mut r)) {
+                let (old_a, new_a) = match (root(&mut r), root(&mut r)) {
                     (Ok(a), Ok(b)) => (a, b),
                     _ => return malformed(),
                 };
                 if r.end().is_err() {
                     return malformed();
                 }
-                let Some(s) = self.stores.get_mut(&user) else { return reply(status::LOCKED) };
-                tri!(s.rewrap_root(&old, &new));
+                let Some(state) = self.stores.get(&user).map(|s| s.state()) else {
+                    return reply(status::LOCKED);
+                };
+                if state != LockState::Unlocked {
+                    return reply(status::LOCKED);
+                }
+                let user_dir = self.user_dir(&user);
+                if self.is_user_tpm_enrolled(&user) {
+                    if !tri!(self.ensure_tpm()) {
+                        return reply(status::INTERNAL);
+                    }
+                    let old_auth = crate::tpm::derive_user_tpm_auth(&old_a);
+                    let old_s = {
+                        let rt = self.tpm.as_mut().unwrap();
+                        match rt.unseal_user_secret(&user_dir, &old_auth) {
+                            Ok(s) => s,
+                            Err(crate::tpm::UserUnsealError::WrongPasscode) => {
+                                return reply(status::WRONG_ROOT);
+                            }
+                            Err(crate::tpm::UserUnsealError::Lockout) => {
+                                return reply(status::TPM_LOCKOUT);
+                            }
+                            Err(crate::tpm::UserUnsealError::Other(e)) => return map_err(e),
+                        }
+                    };
+                    let old_root = tri!(crate::tpm::derive_user_root(&old_a, &old_s, None));
+                    tri!(self.stores.get(&user).unwrap().verify_root(&old_root));
+
+                    let new_auth = crate::tpm::derive_user_tpm_auth(&new_a);
+                    let (new_s, new_blob) = {
+                        let rt = self.tpm.as_mut().unwrap();
+                        tri!(rt.prepare_user_secret(&new_auth))
+                    };
+                    let new_root = tri!(crate::tpm::derive_user_root(&new_a, &new_s, None));
+                    tri!(self.stores.get_mut(&user).unwrap().rewrap_root(&old_root, &new_root));
+                    tri!(crate::tpm::TpmRuntime::write_user_secret(&user_dir, &new_blob, true));
+                    tri!(self.bump_rollback_counter());
+                } else {
+                    let s = self.stores.get_mut(&user).unwrap();
+                    tri!(s.rewrap_root(&old_a, &new_a));
+                }
+                ok(Vec::new())
+            }
+            op::V_RECOVER => {
+                let (rec, new_a) = match (root(&mut r), root(&mut r)) {
+                    (Ok(a), Ok(b)) => (a, b),
+                    _ => return malformed(),
+                };
+                if r.end().is_err() {
+                    return malformed();
+                }
+                let user_dir = self.user_dir(&user);
+                if !user_dir.join("header").exists() {
+                    return reply(status::NO_STORE);
+                }
+                let mut s = tri!(Store::open(&user_dir, &user));
+                // Verify recovery key BEFORE touching any TPM pin or user.tpm.
+                tri!(s.verify_recovery(&rec));
+
+                let was_tpm_store = s.is_tpm_enrolled() || user_dir.join("user.tpm").exists();
+                let mut reenrolled = false;
+                if self.tpm.as_mut().is_none_or(|rt| rt.read_nv_counter().is_err()) {
+                    match crate::tpm::connect_transport(&self.tpm_config) {
+                        Ok(Some(client)) => {
+                            let (rt, re) = tri!(crate::tpm::TpmRuntime::open_or_reenroll_after_recovery(client, &self.dir));
+                            self.tpm_failed = false;
+                            self.tpm = Some(rt);
+                            reenrolled = re;
+                        }
+                        Ok(None) => {
+                            if was_tpm_store {
+                                return reply(status::INTERNAL);
+                            }
+                        }
+                        Err(e) => return map_err(e),
+                    }
+                }
+
+                if let Some(rt) = self.tpm.as_mut() {
+                    let rec_pub = tri!(crate::tpm::recovery_pubkey(&rec));
+                    let persona_secrets = tri!(rt.recover_persona_secrets(
+                        &user_dir,
+                        &user,
+                        &rec,
+                        Some(&rec_pub),
+                    ));
+                    let new_auth = crate::tpm::derive_user_tpm_auth(&new_a);
+                    let (new_s, new_blob) = tri!(rt.prepare_user_secret(&new_auth));
+                    let new_root = tri!(crate::tpm::derive_user_root(&new_a, &new_s, None));
+                    let nv_counter = rt.read_nv_counter().map_err(|e| e);
+                    let nv_counter = tri!(nv_counter);
+                    if !reenrolled {
+                        tri!(s.check_rollback(nv_counter));
+                    }
+                    tri!(s.recover_root_with_personas(
+                        &rec,
+                        &new_root,
+                        true,
+                        Some(rec_pub),
+                        &persona_secrets,
+                    ));
+                    if reenrolled || s.rollback_counter() < nv_counter {
+                        tri!(s.reset_rollback_counter(nv_counter));
+                    }
+                    tri!(crate::tpm::TpmRuntime::write_user_secret(&user_dir, &new_blob, true));
+                    self.stores.insert(user.clone(), s);
+                    tri!(self.bump_rollback_counter());
+                } else {
+                    tri!(s.recover_root_with_personas(
+                        &rec,
+                        &new_a,
+                        false,
+                        None,
+                        &HashMap::new(),
+                    ));
+                    self.stores.insert(user.clone(), s);
+                }
+                ok(Vec::new())
+            }
+            op::V_ROTATE_PERSONA => {
+                let Ok(persona) = r.str(caps::PERSONA) else { return malformed() };
+                if r.end().is_err() || !arca_store::model::valid_persona(persona) {
+                    return malformed();
+                }
+                let persona = persona.to_string();
+                if !self.stores.get(&user).is_some_and(|s| s.state() == LockState::Unlocked) {
+                    return reply(status::LOCKED);
+                }
+                if !self.is_user_tpm_enrolled(&user) {
+                    return reply(status::UNSUPPORTED);
+                }
+                tri!(self.rotate_persona_wrapping_secret(&user, &persona));
                 ok(Vec::new())
             }
             op::V_STATE => {
@@ -1863,7 +2241,11 @@ impl State {
         {
             return malformed();
         }
-        let Some(store) = self.stores.get_mut(user).filter(|s| s.state() == LockState::Unlocked) else {
+        if !self.stores.get(user).is_some_and(|s| s.state() == LockState::Unlocked) {
+            return reply(status::LOCKED);
+        }
+        tri!(self.ensure_persona_secret(user, persona));
+        let Some(store) = self.stores.get_mut(user) else {
             return reply(status::LOCKED);
         };
         let access = Access { persona, recipient: &recipient };
@@ -1971,7 +2353,11 @@ impl State {
         if pin.is_some_and(|p| p.is_empty() || !p.iter().all(u8::is_ascii_digit)) {
             return malformed();
         }
-        let Some(store) = self.stores.get_mut(user).filter(|s| s.state() == LockState::Unlocked) else {
+        if !self.stores.get(user).is_some_and(|s| s.state() == LockState::Unlocked) {
+            return reply(status::LOCKED);
+        }
+        tri!(self.ensure_persona_secret(user, persona));
+        let Some(store) = self.stores.get_mut(user) else {
             return reply(status::LOCKED);
         };
         let access = Access { persona, recipient: &recipient };
@@ -2441,6 +2827,10 @@ impl State {
             return Ok(None);
         }
         let who = Access { persona, recipient: &rec };
+        if !self.stores.contains_key(user) {
+            return Err(reply(status::LOCKED));
+        }
+        tri_r!(self.ensure_persona_secret(user, persona));
         let Some(store) = self.stores.get_mut(user) else { return Err(reply(status::LOCKED)) };
         let mut sc = sc;
         let mut cookies: Vec<(ItemId, Option<crate::cookie::Attrs>, String)> = tri_r!(store.list(&who))
@@ -2518,9 +2908,15 @@ impl State {
                 Recipient::Endpoint { scheme: Scheme::Https, host, .. } if persona == broker_op::WEB_PERSONA && under(host) => broker_op::ACCOUNT_PASSWORD,
                 _ => continue,
             };
-            let want = if kind == broker_op::ACCOUNT_PASSKEY { Kind::P256 } else { Kind::Password };
+            let want = |k: Kind| {
+                if kind == broker_op::ACCOUNT_PASSKEY {
+                    matches!(k, Kind::P256 | Kind::DeviceBoundP256)
+                } else {
+                    k == Kind::Password
+                }
+            };
             for m in tri!(store.list(&Access { persona: &persona, recipient: &rec })) {
-                if m.kind == want && !found.iter().any(|(k, a)| *k == kind && *a == m.account) {
+                if want(m.kind) && !found.iter().any(|(k, a)| *k == kind && *a == m.account) {
                     found.push((kind, m.account));
                 }
             }
@@ -2534,6 +2930,237 @@ impl State {
             w.str(a);
         }
         ok(w.buf)
+    }
+
+    /// Sigillum's passkey ops (`sigillum_op`), supporting both software and TPM-resident device-bound P-256 keys.
+    fn passkey_op(&mut self, op: u16, body: &[u8], item: &mut Option<ItemId>) -> Reply {
+        if op == crate::proto::sigillum_op::P_CREATE {
+            let mut r = Reader::new(body);
+            if let Ok(user) = r.str(caps::USER) {
+                if valid_user(user) && self.stores.contains_key(user) {
+                    let user = user.to_string();
+                    tri!(self.ensure_persona_secret(&user, PERSONA));
+                }
+            }
+        }
+        if matches!(
+            op,
+            crate::proto::sigillum_op::P_CREATE | crate::proto::sigillum_op::P_ASSERT
+        ) && self.tpm.is_none()
+            && self.tpm_config != crate::tpm::TpmConfig::Disabled
+        {
+            if let Err(e) = self.ensure_tpm() {
+                if op == crate::proto::sigillum_op::P_ASSERT || self.tpm_failed {
+                    return map_err(e);
+                }
+            }
+        }
+        match crate::passkey::handle_with_tpm(
+            &mut self.stores,
+            PERSONA,
+            op,
+            body,
+            item,
+            self.tpm.as_mut(),
+        ) {
+            Ok(b) => ok(b),
+            Err(e) => map_err(e),
+        }
+    }
+
+    /// Device-Bound Session Credentials (`broker_op::W_DBSC_*`, `tpm-boot.md` §4.5).
+    fn broker_dbsc(&mut self, user: &str, op: u16, body: &[u8], item: &mut Option<ItemId>) -> Reply {
+        use p256::ecdsa::signature::hazmat::PrehashSigner;
+        use sha2::Digest;
+
+        let mut r = Reader::new(body);
+        let Ok(ep) = crate::proto::read_endpoint(&mut r) else {
+            return malformed();
+        };
+        let Ok(partition) = r.str(caps::HOST) else {
+            return malformed();
+        };
+        let partition = partition.to_string();
+        let Recipient::Endpoint { host, port, .. } = ep else {
+            return malformed();
+        };
+        let Ok(rec) = Recipient::endpoint(Scheme::Https, &host, port, Some(&partition)) else {
+            return malformed();
+        };
+        let who = Access {
+            persona: broker_op::WEB_PERSONA,
+            recipient: &rec,
+        };
+
+        match op {
+            broker_op::W_DBSC_CREATE => {
+                let Ok(session_id) = r.str(caps::ACCOUNT) else {
+                    return malformed();
+                };
+                if r.end().is_err() || session_id.is_empty() {
+                    return malformed();
+                }
+                let session_id = session_id.to_string();
+                if !self
+                    .stores
+                    .get(user)
+                    .is_some_and(|s| s.state() == LockState::Unlocked)
+                {
+                    return reply(status::LOCKED);
+                }
+                tri!(self.ensure_persona_secret(user, broker_op::WEB_PERSONA));
+                let has_tpm = tri!(self.ensure_tpm());
+                let (value_bytes, sec1) = if has_tpm {
+                    let rt = self.tpm.as_mut().unwrap();
+                    let key = tri!(rt.create_p256_signing_key());
+                    let sec1 = tri!(key.public_sec1()).to_vec();
+                    let blob = tri!(key.encode());
+                    (LockedBuf::from_slice(&blob).map_err(Error::Io), sec1)
+                } else {
+                    if self.is_user_tpm_enrolled(user) {
+                        return reply(status::INTERNAL);
+                    }
+                    let (scalar, sk) = loop {
+                        let s = tri!(LockedBuf::random(32).map_err(Error::Io));
+                        if let Ok(k) = p256::ecdsa::SigningKey::from_slice(s.as_ref()) {
+                            break (s, k);
+                        }
+                    };
+                    let sec1 = sk
+                        .verifying_key()
+                        .to_encoded_point(false)
+                        .as_bytes()
+                        .to_vec();
+                    (Ok(scalar), sec1)
+                };
+                let value = tri!(value_bytes);
+                let store = self.stores.get_mut(user).unwrap();
+                let m = tri!(store.add(NewItem {
+                    persona: broker_op::WEB_PERSONA,
+                    recipient: rec,
+                    class: Class::AfterFirstUnlock,
+                    kind: Kind::DbscKey,
+                    provenance: Provenance::ArcaGenerated,
+                    account: &session_id,
+                    scope: b"",
+                    value: value.as_ref(),
+                }));
+                drop(value);
+                *item = Some(m.id);
+                let mut w = Writer::new();
+                w.raw(&m.id.0);
+                w.raw(&sec1);
+                ok(w.buf)
+            }
+            broker_op::W_DBSC_SIGN => {
+                let Ok(id_raw) = r.array::<16>() else {
+                    return malformed();
+                };
+                let Ok(challenge) = r.bytes(MAX_SIGN_MSG) else {
+                    return malformed();
+                };
+                if r.end().is_err() {
+                    return malformed();
+                }
+                let id = ItemId(id_raw);
+                *item = Some(id);
+                let Some(store) = self.stores.get(user) else {
+                    return reply(status::LOCKED);
+                };
+                if store.state() == LockState::Sealed {
+                    return reply(status::LOCKED);
+                }
+                let (m, val) = tri!(store.release(&id, &who, None));
+                if m.kind != Kind::DbscKey {
+                    return reply(status::DENIED);
+                }
+                let digest: [u8; 32] = sha2::Sha256::digest(challenge).into();
+                if crate::tpm::SealedP256Key::is_tpm_blob(val.as_ref()) {
+                    let key = tri!(crate::tpm::SealedP256Key::decode(val.as_ref()));
+                    drop(val);
+                    if !tri!(self.ensure_tpm()) {
+                        return reply(status::INTERNAL);
+                    }
+                    let rt = self.tpm.as_mut().unwrap();
+                    let sig_der = tri!(rt.sign_p256(&key, &digest));
+                    ok(sig_der)
+                } else {
+                    if self.is_user_tpm_enrolled(user) {
+                        return reply(status::INTERNAL);
+                    }
+                    let Ok(sk) = p256::ecdsa::SigningKey::from_slice(val.as_ref()) else {
+                        return reply(status::INTERNAL);
+                    };
+                    drop(val);
+                    let Ok(sig) = PrehashSigner::<p256::ecdsa::Signature>::sign_prehash(&sk, &digest)
+                    else {
+                        return reply(status::INTERNAL);
+                    };
+                    ok(sig.to_der().as_bytes().to_vec())
+                }
+            }
+            broker_op::W_DBSC_PUBKEY => {
+                let Ok(id_raw) = r.array::<16>() else {
+                    return malformed();
+                };
+                if r.end().is_err() {
+                    return malformed();
+                }
+                let id = ItemId(id_raw);
+                *item = Some(id);
+                let Some(store) = self.stores.get(user) else {
+                    return reply(status::LOCKED);
+                };
+                if store.state() == LockState::Sealed {
+                    return reply(status::LOCKED);
+                }
+                let (m, val) = tri!(store.release(&id, &who, None));
+                if m.kind != Kind::DbscKey {
+                    return reply(status::DENIED);
+                }
+                if crate::tpm::SealedP256Key::is_tpm_blob(val.as_ref()) {
+                    let key = tri!(crate::tpm::SealedP256Key::decode(val.as_ref()));
+                    let sec1 = tri!(key.public_sec1());
+                    ok(sec1.to_vec())
+                } else {
+                    if self.is_user_tpm_enrolled(user) {
+                        return reply(status::INTERNAL);
+                    }
+                    let Ok(sk) = p256::ecdsa::SigningKey::from_slice(val.as_ref()) else {
+                        return reply(status::INTERNAL);
+                    };
+                    ok(sk
+                        .verifying_key()
+                        .to_encoded_point(false)
+                        .as_bytes()
+                        .to_vec())
+                }
+            }
+            broker_op::W_DBSC_DELETE => {
+                let Ok(id_raw) = r.array::<16>() else {
+                    return malformed();
+                };
+                if r.end().is_err() {
+                    return malformed();
+                }
+                let id = ItemId(id_raw);
+                *item = Some(id);
+                let Some(store) = self.stores.get_mut(user) else {
+                    return reply(status::LOCKED);
+                };
+                if store.state() == LockState::Sealed {
+                    return reply(status::LOCKED);
+                }
+                let m = tri!(store.meta(&id, &who));
+                if m.kind != Kind::DbscKey {
+                    return reply(status::DENIED);
+                }
+                tri!(store.delete(&id, &who));
+                tri!(self.bump_rollback_counter());
+                ok(Vec::new())
+            }
+            _ => reply(status::DENIED),
+        }
     }
 
     /// The ticket a web courier names for this request, checked against
@@ -2602,7 +3229,7 @@ impl State {
         let Ok(ticket) = r.array::<16>() else { return malformed() };
         let expected = Recipient::endpoint(Scheme::Https, MICROSOFT.token_host, 443, Some(&mail_partition(&ticket)));
         if c.persona != "web" || expected.ok().as_ref() != Some(&c.endpoint) { return reply(status::DENIED); }
-        let Some(store) = self.stores.get_mut(&c.user).filter(|s| s.state() == LockState::Unlocked) else { return reply(status::LOCKED) };
+        if !self.stores.get(&c.user).is_some_and(|s| s.state() == LockState::Unlocked) { return reply(status::LOCKED); }
         if op == courier_op::MAIL_CODE {
             let Ok(url) = r.str(8192) else { return malformed() };
             if r.end().is_err() { return malformed(); }
@@ -2617,6 +3244,7 @@ impl State {
         let Some(client) = self.mail_sign_ins.registration.clone() else { return reply(status::DENIED) };
         let Some(publisher) = self.mail_sign_ins.mail_publisher else { return reply(status::DENIED) };
         let Some((account, renewal)) = self.mail_sign_ins.exchanging_account(&c.user, &ticket) else { return reply(status::DENIED) };
+        let account = account.to_string();
         let persona = app_persona(&publisher, "org.atrium.mail");
         let head = format!("oauth1 microsoft {client} ");
         let mut grant = tri!(LockedBuf::zeroed(head.len() + token.len()).map_err(Error::Io));
@@ -2624,8 +3252,12 @@ impl State {
         grant.as_mut()[head.len()..].copy_from_slice(token);
         let imap = tri!(Recipient::endpoint(Scheme::Imaps, MICROSOFT.imap.0, MICROSOFT.imap.1, None));
         let smtp = tri!(Recipient::endpoint(Scheme::Submission, MICROSOFT.smtp.0, MICROSOFT.smtp.1, None));
+        if renewal.is_none() {
+            tri!(self.ensure_persona_secret(&c.user, &persona));
+        }
+        let Some(store) = self.stores.get_mut(&c.user).filter(|s| s.state() == LockState::Unlocked) else { return reply(status::LOCKED) };
         if let Some((ids, expected_version)) = renewal {
-            let (owner, version) = tri!(mail_refresh::renewal_owner(store, &persona, account, &ids));
+            let (owner, version) = tri!(mail_refresh::renewal_owner(store, &persona, &account, &ids));
             if version != expected_version { return reply(status::DENIED); }
             tri!(store.update(&owner, &Access { persona: &persona, recipient: &imap }, grant.as_ref(), None));
             self.mail_leases.retain(|_, lease| !lease.uses(&c.user, owner));
@@ -2633,7 +3265,7 @@ impl State {
             return ok(vec![]);
         }
         let mut add = |recipient, value: &[u8], scope: &[u8]| store.add(NewItem { persona: &persona, recipient, class: Class::AfterFirstUnlock,
-            kind: Kind::OAuthToken, provenance: Provenance::AppMinted, account, scope, value });
+            kind: Kind::OAuthToken, provenance: Provenance::AppMinted, account: &account, scope, value });
         let incoming = tri!(add(imap.clone(), grant.as_ref(), mail_refresh::OWNER)).id;
         let outgoing = match add(smtp, &mail_refresh::link(incoming), b"") {
             Ok(meta) => meta.id,
@@ -2986,6 +3618,7 @@ impl State {
                     return malformed();
                 }
                 let Some(e) = self.handles.take(&h, user, PERSONA, me) else { return reply(status::DENIED) };
+                tri!(self.ensure_persona_secret(user, PERSONA));
                 let store = self.stores.get_mut(user).expect("checked above");
                 if store.state() != LockState::Unlocked {
                     return reply(status::LOCKED);
@@ -3028,6 +3661,7 @@ impl State {
                 if account.is_empty() {
                     return malformed();
                 }
+                tri!(self.ensure_persona_secret(user, PERSONA));
                 let store = self.stores.get_mut(user).expect("checked above");
                 let seed = tri!(LockedBuf::random(32).map_err(Error::Io));
                 let pk = signing_key(&seed).verifying_key().to_bytes();
@@ -3104,6 +3738,12 @@ impl State {
         }
         let me = Recipient::Service(SERVICE.into());
         let who = Access { persona: &persona, recipient: &me };
+        if !self.stores.get(&user).is_some_and(|s| s.state() == LockState::Unlocked) {
+            return reply(status::LOCKED);
+        }
+        if matches!(op, ssh_op::SA_MINT | ssh_op::SA_TOKEN_ADD) {
+            tri!(self.ensure_persona_secret(&user, &persona));
+        }
         let Some(store) = self.stores.get_mut(&user).filter(|s| s.state() == LockState::Unlocked) else {
             return reply(status::LOCKED);
         };

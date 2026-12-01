@@ -354,3 +354,160 @@ fn rollback_counter_persists_and_rejects_tampered_or_rolled_back_header() {
     assert!(matches!(s_v1.check_rollback(1), Err(Error::Rollback)));
     s_v1.unlock(&root(1)).unwrap();
 }
+
+#[test]
+fn tpm_enrolled_store_requires_recovery_key_and_recovers_master() {
+    let d = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        Store::create_with_options(d.path(), "alice", &root(1), None, true, None),
+        Err(Error::RecoveryRequired)
+    ));
+    let rec = root(9);
+    let rec_pub = [0x44u8; 32];
+    let mut s = Store::create_with_options(d.path(), "alice", &root(1), Some(&rec), true, Some(rec_pub)).unwrap();
+    assert!(s.has_recovery());
+    assert!(s.is_tpm_enrolled());
+    assert_eq!(s.recovery_pubkey(), Some(rec_pub));
+    let m = add(&mut s, &mail(), Class::WhileUnlocked, b"secret-before-tpm-loss");
+    drop(s);
+
+    let mut s = Store::open(d.path(), "alice").unwrap();
+    assert!(s.has_recovery());
+    assert!(s.is_tpm_enrolled());
+    assert!(matches!(s.verify_recovery(&root(2)), Err(Error::WrongRootKey)));
+    s.verify_recovery(&rec).unwrap();
+    assert!(matches!(
+        s.recover_root_with_personas(&root(2), &root(3), true, None, &std::collections::HashMap::new()),
+        Err(Error::WrongRootKey)
+    ));
+    s.recover_root_with_personas(&rec, &root(3), true, None, &std::collections::HashMap::new())
+        .unwrap();
+    assert_eq!(s.release(&m.id, &who(&mail()), None).unwrap().1.as_ref(), b"secret-before-tpm-loss");
+    drop(s);
+
+    let mut s = Store::open(d.path(), "alice").unwrap();
+    assert!(matches!(s.unlock(&root(1)), Err(Error::WrongRootKey)));
+    s.unlock(&root(3)).unwrap();
+    assert_eq!(s.release(&m.id, &who(&mail()), None).unwrap().1.as_ref(), b"secret-before-tpm-loss");
+}
+
+#[test]
+fn persona_wrapping_secret_rotation_invalidates_old_group_blobs() {
+    use std::collections::HashMap;
+    let d = tempfile::tempdir().unwrap();
+    let rec = root(9);
+    let mut s = Store::create_with_options(d.path(), "alice", &root(1), Some(&rec), true, None).unwrap();
+    let sec1 = secret::LockedBuf::from_slice(&[0x11u8; 32]).unwrap();
+    s.rotate_persona_secret("main", sec1).unwrap();
+    let m = add(&mut s, &mail(), Class::WhileUnlocked, b"kept-across-rotation");
+    let g_path = fs::read_dir(d.path().join("groups")).unwrap().next().unwrap().unwrap().path();
+    let old_group_bytes = fs::read(&g_path).unwrap();
+
+    // Rotate persona wrapping secret to sec2: surviving item remains readable under sec2.
+    let sec2 = secret::LockedBuf::from_slice(&[0x22u8; 32]).unwrap();
+    s.rotate_persona_secret("main", sec2).unwrap();
+    assert_eq!(s.release(&m.id, &who(&mail()), None).unwrap().1.as_ref(), b"kept-across-rotation");
+    drop(s);
+
+    // Reopen with sec2 works.
+    let mut map2 = HashMap::new();
+    map2.insert("main".to_string(), secret::LockedBuf::from_slice(&[0x22u8; 32]).unwrap());
+    let mut s = Store::open(d.path(), "alice").unwrap();
+    s.unlock_with_personas(&root(1), &map2).unwrap();
+    assert_eq!(s.release(&m.id, &who(&mail()), None).unwrap().1.as_ref(), b"kept-across-rotation");
+    drop(s);
+
+    // Restoring old group file (wrapped with sec1) MUST fail to decrypt under sec2 or no secret.
+    fs::write(&g_path, &old_group_bytes).unwrap();
+    let mut s = Store::open(d.path(), "alice").unwrap();
+    assert!(matches!(s.unlock_with_personas(&root(1), &map2), Err(Error::Unsealed)));
+    assert!(matches!(s.unlock(&root(1)), Err(Error::Unsealed)));
+}
+
+#[test]
+fn device_bound_kinds_have_key_shape() {
+    assert_eq!(Kind::DbscKey.shape(), Shape::Key);
+    assert_eq!(Kind::DeviceBoundP256.shape(), Shape::Key);
+}
+
+#[test]
+fn failed_load_groups_restores_lock_state_and_secrets() {
+    let d = tempfile::tempdir().unwrap();
+    let rec = root(88);
+    let mut s = Store::create_with_options(d.path(), "alice", &root(1), Some(&rec), true, Some([0x33; 32])).unwrap();
+    let mut map1 = std::collections::HashMap::new();
+    map1.insert("main".to_string(), secret::LockedBuf::from_slice(&[0x11u8; 32]).unwrap());
+    s.rotate_persona_secret("main", secret::LockedBuf::from_slice(&[0x11u8; 32]).unwrap()).unwrap();
+
+    let wu = s
+        .add(NewItem {
+            persona: "main",
+            recipient: mail(),
+            class: Class::WhileUnlocked,
+            kind: Kind::Password,
+            provenance: Provenance::UserTyped,
+            account: "wu@example.com",
+            scope: b"",
+            value: b"while-unlocked-secret",
+        })
+        .unwrap();
+    let afu = s
+        .add(NewItem {
+            persona: "main",
+            recipient: mail(),
+            class: Class::AfterFirstUnlock,
+            kind: Kind::OAuthToken,
+            provenance: Provenance::AppMinted,
+            account: "afu@example.com",
+            scope: b"",
+            value: b"after-first-unlock-secret",
+        })
+        .unwrap();
+    s.lock();
+    assert_eq!(s.state(), LockState::Locked);
+
+    // Unlocking without the required persona secret fails in load_groups() and MUST leave the store Locked.
+    assert!(matches!(s.unlock(&root(1)), Err(Error::Unsealed)));
+    assert_eq!(s.state(), LockState::Locked);
+    // WhileUnlocked items must stay inaccessible and writes must fail with Error::Locked, while AfterFirstUnlock items remain intact.
+    assert!(s.release(&wu.id, &who(&mail()), None).is_err());
+    assert!(matches!(
+        s.add(NewItem {
+            persona: "main",
+            recipient: mail(),
+            class: Class::WhileUnlocked,
+            kind: Kind::Password,
+            provenance: Provenance::UserTyped,
+            account: "blocked@example.com",
+            scope: b"",
+            value: b"nope",
+        }),
+        Err(Error::Locked)
+    ));
+    assert_eq!(
+        s.release(&afu.id, &who(&mail()), None).unwrap().1.as_ref(),
+        b"after-first-unlock-secret"
+    );
+
+    // Recovering without the required persona secret also fails in load_groups() without leaving the store Unlocked.
+    assert!(matches!(
+        s.recover_root_with_personas(&rec, &root(2), true, Some([0x33; 32]), &std::collections::HashMap::new()),
+        Err(Error::Unsealed)
+    ));
+    assert_eq!(s.state(), LockState::Locked);
+    assert!(s.release(&wu.id, &who(&mail()), None).is_err());
+
+    // On a freshly opened Sealed store, a failed unlock_with_personas leaves the store Sealed.
+    let mut s_sealed = Store::open(d.path(), "alice").unwrap();
+    assert_eq!(s_sealed.state(), LockState::Sealed);
+    assert!(matches!(s_sealed.unlock(&root(2)), Err(Error::Unsealed)));
+    assert_eq!(s_sealed.state(), LockState::Sealed);
+
+    // Now providing the right persona secret unlocks cleanly with the new root.
+    s_sealed.unlock_with_personas(&root(2), &map1).unwrap();
+    assert_eq!(s_sealed.state(), LockState::Unlocked);
+    assert_eq!(
+        s_sealed.release(&wu.id, &who(&mail()), None).unwrap().1.as_ref(),
+        b"while-unlocked-secret"
+    );
+}

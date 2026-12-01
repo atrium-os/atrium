@@ -1,9 +1,12 @@
 #!/bin/sh
-# arca-tpm-vm-check.sh: disposable ARCH=amd64 TPM=1 Vaahana VM gate for Arca P2
-# (`docs/spec/tpm-boot.md` §4, §8 P2):
+# arca-tpm-vm-check.sh: disposable ARCH=amd64 TPM=1 Vaahana VM gate for Arca P2+P3+P4
+# (`docs/spec/tpm-boot.md` §4, §8 P2-P4):
 #   - devfs ruleset [atrium_arca=32] unhides /dev/tpm0 mode 0600 user 65020 (_arca)
 #   - arcad migrates Tier N machine.key -> PolicyAuthorize-sealed machine.tpm + tpm.pin (0600)
 #   - machine store persists across arcad restarts via /dev/tpm0
+#   - P3: user store requires recovery key, binds root to TPM user.tpm (ARCAHDR3),
+#         refuses wrong passcode, supports rewrap passcode change + recovery key recover
+#   - P4: DBSC + BE=0 device-bound passkeys execute TPM2_Sign, persona secret rotation/destroy
 #   - NV monotonic rollback counter rejects a rolled-back store header
 #   - changed PCR 9 causes arcad to fail closed (machine store LOCKED)
 #
@@ -32,7 +35,7 @@ os.execvp("sh", ["sh", sys.argv[1], *sys.argv[3:]])
 PY
 fi
 
-gate_begin arca-tpm-vm-check 14
+gate_begin arca-tpm-vm-check 19
 
 VAAHANA_BIN="${VAAHANA_BIN:-$HOME/src/vaahana/target/release/vaahana}"
 [ -x "$VAAHANA_BIN" ] || VAAHANA_BIN="$HOME/girivs82/vaahana/target/release/vaahana"
@@ -265,10 +268,14 @@ GUEST_OUT="$RUN_DIR/guest-gate.txt"
 if VSSH_CONNECT_TIMEOUT=30 "$ROOT/scripts/vssh" 'sh -s' >"$GUEST_OUT" 2>&1 <<'GUEST_SCRIPT'
 set -eu
 
-# 1. Users + dirs for _arca (65020), _ostiarius (50093), and a test service arcabt (50804).
+# 1. Users + dirs for _arca (65020), _ostiarius (50093), and test services/peers.
 pw usershow _arca >/dev/null 2>&1 || pw useradd _arca -u 65020 -d /nonexistent -s /usr/sbin/nologin
 pw usershow _ostiarius >/dev/null 2>&1 || pw useradd _ostiarius -u 50093 -d /nonexistent -s /usr/sbin/nologin
 pw usershow arcabt >/dev/null 2>&1 || pw useradd arcabt -u 50804 -d /nonexistent -s /usr/sbin/nologin
+pw usershow arcasig >/dev/null 2>&1 || pw useradd arcasig -u 50805 -d /nonexistent -s /usr/sbin/nologin
+pw usershow arcavol >/dev/null 2>&1 || pw useradd arcavol -u 50806 -d /nonexistent -s /usr/sbin/nologin
+pw usershow arcabroker >/dev/null 2>&1 || pw useradd arcabroker -u 50807 -d /nonexistent -s /usr/sbin/nologin
+pw usershow arcawork >/dev/null 2>&1 || pw useradd arcawork -u 50808 -d /nonexistent -s /usr/sbin/nologin
 
 mkdir -p /usr/local/bin
 install -m 755 /root/arca-tpm-test/arcad /usr/local/bin/atrium-arcad-test
@@ -307,13 +314,15 @@ chmod 700 "$STATE_DIR"
 chmod 755 "$SOCK_DIR"
 SOCK="$SOCK_DIR/arcad.sock"
 REG=/tmp/arca-tpm-gate-registry
-: > "$REG"
+PUB_BROKER="1111111111111111111111111111111111111111111111111111111111111111"
+PUB_WORK="2222222222222222222222222222222222222222222222222222222222222222"
+printf '50807 alice org.atrium.navigator %s\n50808 alice org.example.workapp %s persona=work\n' "$PUB_BROKER" "$PUB_WORK" > "$REG"
 
 start_arcad() {
     tpm_path="$1"
     log_file="$2"
     rm -f "$SOCK"
-    su -m _arca -c "ARCA_DIR='$STATE_DIR' ARCA_SOCKET='$SOCK' ARCA_APP_REGISTRY='$REG' ARCA_SIGILLUM_SOCKET=none ARCA_VESTIBULUM_UID=50093 ARCA_SERVICES='vinculumd=50804' ARCA_TPM_PATH='$tpm_path' /usr/local/bin/atrium-arcad-test >'$log_file' 2>&1 & echo \$! > /tmp/arcad-tpm-gate.pid"
+    su -m _arca -c "ARCA_DIR='$STATE_DIR' ARCA_SOCKET='$SOCK' ARCA_APP_REGISTRY='$REG' ARCA_SIGILLUM_SOCKET=none ARCA_VESTIBULUM_UID=50093 ARCA_SERVICES='vinculumd=50804,sigillumd=50805,atrium-volumes=50806' ARCA_WEB_BROKER='org.atrium.navigator $PUB_BROKER' ARCA_TPM_PATH='$tpm_path' /usr/local/bin/atrium-arcad-test >'$log_file' 2>&1 & echo \$! > /tmp/arcad-tpm-gate.pid"
     i=0
     while [ "$i" -lt 40 ] && [ ! -S "$SOCK" ]; do
         sleep 0.25
@@ -367,14 +376,50 @@ EXP1="status=0 body=$(printf '0e000000'; printf 'bond-tier-n-01' | od -An -tx1 |
 [ "$REL1" = "$EXP1" ]
 BID2="$(su -m arcabt -c "/usr/local/bin/arca-probe-test '$SOCK' store-bond bond-tpm-seal-02" | sed -n 's/^status=0 body=//p')"
 [ "${#BID2}" -eq 32 ]
-# Unlock user alice and snapshot her header before locking (NV counter bump).
-UNL1="$(su -m _ostiarius -c "/usr/local/bin/arca-probe-test '$SOCK' unlock alice vm-passcode")"
+# P3.1: TPM-enrolled user store MUST refuse creation without recovery key (status 15 = RECOVERY_REQUIRED).
+REC_HEX="a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+UNL_NOREC="$(su -m _ostiarius -c "/usr/local/bin/arca-probe-test '$SOCK' unlock alice vm-passcode")"
+echo "UNL_NOREC=$UNL_NOREC"
+[ "$UNL_NOREC" = "error Refused(15)" ]
+# Create user alice with recovery key -> user.tpm (0600) + ARCAHDR3 header.
+UNL1="$(su -m _ostiarius -c "/usr/local/bin/arca-probe-test '$SOCK' unlock-tpm alice vm-passcode '$REC_HEX'")"
 echo "UNL1=$UNL1"
-cp -p "$STATE_DIR/users/alice/header" /tmp/alice.header.snap
+[ "$UNL1" = "unlocked Created" ]
+test -f "$STATE_DIR/users/alice/user.tpm"
+[ "$(stat -f '%Lp' "$STATE_DIR/users/alice/user.tpm")" = "600" ]
+dd if="$STATE_DIR/users/alice/header" bs=8 count=1 2>/dev/null | grep -qx 'ARCAHDR3'
 LCK1="$(su -m _ostiarius -c "/usr/local/bin/arca-probe-test '$SOCK' lock alice")"
 echo "LCK1=$LCK1"
 [ "$LCK1" = "status=0 body=" ]
+# Wrong passcode surfaces WRONG_ROOT (9) cleanly.
+UNL_BAD="$(su -m _ostiarius -c "/usr/local/bin/arca-probe-test '$SOCK' unlock-tpm alice wrong-pass '$REC_HEX'")"
+echo "UNL_BAD=$UNL_BAD"
+[ "$UNL_BAD" = "error Refused(9)" ]
+UNL1B="$(su -m _ostiarius -c "/usr/local/bin/arca-probe-test '$SOCK' unlock-tpm alice vm-passcode '$REC_HEX'")"
+echo "UNL1B=$UNL1B"
+[ "$UNL1B" = "unlocked Existing" ]
+echo "GATE_P3_RECOVERY_REQ=ok"
+
+# P3.2: Passcode change (rewrap) invalidates old passcode, recovery key recover resets passcode.
+RWR="$(su -m _ostiarius -c "/usr/local/bin/arca-probe-test '$SOCK' rewrap alice vm-passcode vm-passcode-v2")"
+echo "RWR=$RWR"
+[ "$RWR" = "rewrapped" ]
+su -m _ostiarius -c "/usr/local/bin/arca-probe-test '$SOCK' lock alice" >/dev/null
+UNL_OLD="$(su -m _ostiarius -c "/usr/local/bin/arca-probe-test '$SOCK' unlock-tpm alice vm-passcode '$REC_HEX'")"
+echo "UNL_OLD=$UNL_OLD"
+[ "$UNL_OLD" = "error Refused(9)" ]
+UNL_V2="$(su -m _ostiarius -c "/usr/local/bin/arca-probe-test '$SOCK' unlock-tpm alice vm-passcode-v2 '$REC_HEX'")"
+echo "UNL_V2=$UNL_V2"
+[ "$UNL_V2" = "unlocked Existing" ]
+su -m _ostiarius -c "/usr/local/bin/arca-probe-test '$SOCK' lock alice" >/dev/null
+# Recover with recovery key sets passcode to vm-passcode-rec and unlocks.
+RECOV="$(su -m _ostiarius -c "/usr/local/bin/arca-probe-test '$SOCK' recover alice '$REC_HEX' vm-passcode-rec")"
+echo "RECOV=$RECOV"
+[ "$RECOV" = "recovered" ]
+cp -p "$STATE_DIR/users/alice/header" /tmp/alice.header.snap
+su -m _ostiarius -c "/usr/local/bin/arca-probe-test '$SOCK' lock alice" >/dev/null
 stop_arcad
+echo "GATE_P3_REWRAP=ok"
 echo "GATE_MIGRATE=ok"
 
 # 5. Restart arcad with /dev/tpm0 (via ruleset-32 node): unseals PolicyAuthorize machine.tpm and releases BID1+BID2.
@@ -384,18 +429,82 @@ REL2_REOPEN="$(su -m arcabt -c "/usr/local/bin/arca-probe-test '$SOCK' release '
 EXP2="status=0 body=$(printf '10000000'; printf 'bond-tpm-seal-02' | od -An -tx1 | tr -d ' \n')"
 [ "$REL1_REOPEN" = "$EXP1" ]
 [ "$REL2_REOPEN" = "$EXP2" ]
-# Re-unlock alice with current header succeeds.
-UNL2="$(su -m _ostiarius -c "/usr/local/bin/arca-probe-test '$SOCK' unlock alice vm-passcode")"
+UNL2="$(su -m _ostiarius -c "/usr/local/bin/arca-probe-test '$SOCK' unlock-tpm alice vm-passcode-rec '$REC_HEX'")"
 echo "UNL2=$UNL2"
-case "$UNL2" in unlocked*) ;; *) exit 1 ;; esac
-stop_arcad
+[ "$UNL2" = "unlocked Existing" ]
 echo "GATE_REOPEN=ok"
+
+# P4.1: TPM-resident DBSC P-256 create / pubkey / sign / delete via web broker uid 50807.
+DBSC_CR="$(su -m arcabroker -c "/usr/local/bin/arca-probe-test '$SOCK' dbsc-create auth.example.com:443 def sess1")"
+echo "DBSC_CR=$DBSC_CR"
+DBSC_HEX="$(printf '%s' "$DBSC_CR" | sed -n 's/^status=0 body=//p')"
+[ "${#DBSC_HEX}" -eq 162 ]
+DBSC_ID="$(printf '%s' "$DBSC_HEX" | cut -c1-32)"
+DBSC_PK="$(printf '%s' "$DBSC_HEX" | cut -c33-162)"
+DBSC_PK2="$(su -m arcabroker -c "/usr/local/bin/arca-probe-test '$SOCK' dbsc-pubkey auth.example.com:443 def '$DBSC_ID'" | sed -n 's/^status=0 body=//p')"
+[ "$DBSC_PK" = "$DBSC_PK2" ]
+DBSC_SIG="$(su -m arcabroker -c "/usr/local/bin/arca-probe-test '$SOCK' dbsc-sign auth.example.com:443 def '$DBSC_ID' 6368616c6c656e6765" | sed -n 's/^status=0 body=//p')"
+[ -n "$DBSC_SIG" ]
+DBSC_DEL="$(su -m arcabroker -c "/usr/local/bin/arca-probe-test '$SOCK' dbsc-delete auth.example.com:443 def '$DBSC_ID'")"
+[ "$DBSC_DEL" = "status=0 body=" ]
+DBSC_GONE="$(su -m arcabroker -c "/usr/local/bin/arca-probe-test '$SOCK' dbsc-sign auth.example.com:443 def '$DBSC_ID' 6368616c6c656e6765")"
+[ "$DBSC_GONE" != "status=0 body=" ]
+# Keep one active DBSC key so web persona has the only persona .tpm blob before P4.3 rotation check.
+DBSC_CR2="$(su -m arcabroker -c "/usr/local/bin/arca-probe-test '$SOCK' dbsc-create auth.example.com:443 def sess2" | sed -n 's/^status=0 body=//p')"
+DBSC_ID2="$(printf '%s' "$DBSC_CR2" | cut -c1-32)"
+echo "GATE_P4_DBSC=ok"
+
+# P4.3a: Persona wrapping-secret rotation on "web" while it is the sole .tpm file.
+WEB_TPM_FILE="$(find "$STATE_DIR/users/alice/personas" -name '*.tpm' | head -n1)"
+test -n "$WEB_TPM_FILE"
+WEB_SHA1="$(sha256 -q "$WEB_TPM_FILE")"
+ROT_RES="$(su -m _ostiarius -c "/usr/local/bin/arca-probe-test '$SOCK' rotate-persona alice web")"
+echo "ROT_RES=$ROT_RES"
+[ "$ROT_RES" = "rotated" ]
+WEB_SHA2="$(sha256 -q "$WEB_TPM_FILE")"
+[ "$WEB_SHA1" != "$WEB_SHA2" ]
+# DBSC key in web persona still signs cleanly after rotation!
+DBSC_SIG2="$(su -m arcabroker -c "/usr/local/bin/arca-probe-test '$SOCK' dbsc-sign auth.example.com:443 def '$DBSC_ID2' 616263" | sed -n 's/^status=0 body=//p')"
+[ -n "$DBSC_SIG2" ]
+
+# P4.2: Device-bound passkey (sigillumd uid 50805) with BE=0 + TPM2_Sign.
+PK_CR="$(su -m arcasig -c "/usr/local/bin/arca-probe-test '$SOCK' passkey-create-hw alice bank.example.com 01020304 alice@bank AliceHW")"
+echo "PK_CR=$PK_CR"
+PK_HEX="$(printf '%s' "$PK_CR" | sed -n 's/^status=0 body=//p')"
+[ -n "$PK_HEX" ]
+PK_ID="$(printf '%s' "$PK_HEX" | cut -c1-32)"
+PK_AS="$(su -m arcasig -c "/usr/local/bin/arca-probe-test '$SOCK' passkey-assert alice bank.example.com '$PK_ID' aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")"
+PK_AS_HEX="$(printf '%s' "$PK_AS" | sed -n 's/^status=0 body=//p')"
+[ -n "$PK_AS_HEX" ]
+FLAGS_HEX="$(printf '%s' "$PK_AS_HEX" | cut -c73-74)"
+[ "$((0x$FLAGS_HEX & 8))" -eq 0 ]
+echo "GATE_P4_PASSKEY=ok"
+
+# P4.3b: Store an item in workapp's persona (uid 50808), then destroy its persona via atrium-volumes (uid 50806).
+WRK_PERSONA="$(/usr/local/bin/arca-probe-test - persona "$PUB_WORK" org.example.workapp)"
+WRK_ST="$(su -m arcawork -c "/usr/local/bin/arca-probe-test '$SOCK' store-for vpn.example.com:443 work-secret")"
+case "$WRK_ST" in status=0\ body=*) ;; *) echo "work store-for failed: $WRK_ST"; exit 1 ;; esac
+DES_RES="$(su -m arcavol -c "/usr/local/bin/arca-probe-test '$SOCK' persona-destroy alice '$WRK_PERSONA'")"
+echo "DES_RES=$DES_RES"
+[ "$DES_RES" = "status=0 body=01000000" ]
+WRK_AFTER="$(su -m arcawork -c "/usr/local/bin/arca-probe-test '$SOCK' list-for vpn.example.com:443")"
+[ "$WRK_AFTER" = "status=0 body=00000000" ]
+# Old v2 passcode rejected (WRONG_ROOT=9, attempt #3 on maxAuthFail=3), triggering TPM DA lockout (14).
+su -m _ostiarius -c "/usr/local/bin/arca-probe-test '$SOCK' lock alice" >/dev/null
+UNL_V2_AFTER="$(su -m _ostiarius -c "/usr/local/bin/arca-probe-test '$SOCK' unlock-tpm alice vm-passcode-v2 '$REC_HEX'")"
+echo "UNL_V2_AFTER=$UNL_V2_AFTER"
+[ "$UNL_V2_AFTER" = "error Refused(9)" ]
+UNL_DA="$(su -m _ostiarius -c "/usr/local/bin/arca-probe-test '$SOCK' unlock-tpm alice vm-passcode-rec '$REC_HEX'")"
+echo "UNL_DA=$UNL_DA"
+[ "$UNL_DA" = "error Refused(14)" ]
+stop_arcad
+echo "GATE_P4_CRYPTO_ERASE=ok"
 
 # 6. NV rollback check: restore old alice header snapshot and verify unlock is refused.
 cp -p /tmp/alice.header.snap "$STATE_DIR/users/alice/header"
 chown _arca:_arca "$STATE_DIR/users/alice/header"
 start_arcad /tmp/arca-devfs-test/tpm0 /tmp/arcad-tpm-rollback.log
-UNL_RB="$(su -m _ostiarius -c "/usr/local/bin/arca-probe-test '$SOCK' unlock alice vm-passcode")"
+UNL_RB="$(su -m _ostiarius -c "/usr/local/bin/arca-probe-test '$SOCK' unlock-tpm alice vm-passcode-rec '$REC_HEX'")"
 echo "UNL_RB=$UNL_RB"
 case "$UNL_RB" in
     error\ Refused*) ;;
@@ -470,8 +579,13 @@ then
     for marker in \
         "GATE_DEVFS=ok" \
         "GATE_TIER_N_SEED=ok" \
+        "GATE_P3_RECOVERY_REQ=ok" \
+        "GATE_P3_REWRAP=ok" \
         "GATE_MIGRATE=ok" \
         "GATE_REOPEN=ok" \
+        "GATE_P4_DBSC=ok" \
+        "GATE_P4_PASSKEY=ok" \
+        "GATE_P4_CRYPTO_ERASE=ok" \
         "GATE_ROLLBACK=ok" \
         "GATE_PCR_EXTEND=ok" \
         "GATE_PCR_FAIL_CLOSED=ok"

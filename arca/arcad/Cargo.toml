@@ -34,6 +34,7 @@ x25519-dalek    = { version = "2", features = ["static_secrets", "zeroize"] }
 zeroize         = "1"
 sigillum-proto  = { path = "../../sigillum/sigillum-proto" }
 p256            = { version = "0.13", features = ["ecdsa"] }
+hkdf            = "0.12"
 libc            = "0.2"
 getrandom       = { version = "0.2", features = ["std"] }
 sha2            = "0.10"

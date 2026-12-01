@@ -40,7 +40,7 @@ use std::process::ExitCode;
 
 use arca_store::codec::Writer;
 use arcad::client::VestibulumLink;
-use arcad::proto::{self, op, share_op, volume_op};
+use arcad::proto::{self, broker_op, op, share_op, sigillum_op, volume_op};
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -89,6 +89,44 @@ fn main() -> ExitCode {
         "unlock" => {
             match VestibulumLink::new(sock).unlock(arg(3), arg(4).as_bytes()) {
                 Ok(u) => println!("unlocked {u:?}"),
+                Err(e) => println!("error {e:?}"),
+            }
+            return ExitCode::SUCCESS;
+        }
+        "unlock-tpm" => {
+            let rec: [u8; 32] = unhex(arg(5)).try_into().unwrap_or_else(|_| panic!("need 32-byte recovery hex"));
+            match VestibulumLink::new(sock).unlock_or_create_with_recovery(arg(3), arg(4).as_bytes(), &rec) {
+                Ok(u) => println!("unlocked {u:?}"),
+                Err(e) => println!("error {e:?}"),
+            }
+            return ExitCode::SUCCESS;
+        }
+        "create-tpm" => {
+            let rec: [u8; 32] = unhex(arg(5)).try_into().unwrap_or_else(|_| panic!("need 32-byte recovery hex"));
+            match VestibulumLink::new(sock).create_with_recovery(arg(3), arg(4).as_bytes(), &rec) {
+                Ok(()) => println!("created"),
+                Err(e) => println!("error {e:?}"),
+            }
+            return ExitCode::SUCCESS;
+        }
+        "rewrap" => {
+            match VestibulumLink::new(sock).rewrap(arg(3), arg(4).as_bytes(), arg(5).as_bytes()) {
+                Ok(()) => println!("rewrapped"),
+                Err(e) => println!("error {e:?}"),
+            }
+            return ExitCode::SUCCESS;
+        }
+        "recover" => {
+            let rec: [u8; 32] = unhex(arg(4)).try_into().unwrap_or_else(|_| panic!("need 32-byte recovery hex"));
+            match VestibulumLink::new(sock).recover(arg(3), &rec, arg(5).as_bytes()) {
+                Ok(()) => println!("recovered"),
+                Err(e) => println!("error {e:?}"),
+            }
+            return ExitCode::SUCCESS;
+        }
+        "rotate-persona" => {
+            match VestibulumLink::new(sock).rotate_persona(arg(3), arg(4)) {
+                Ok(()) => println!("rotated"),
                 Err(e) => println!("error {e:?}"),
             }
             return ExitCode::SUCCESS;
@@ -242,6 +280,56 @@ fn main() -> ExitCode {
             w.str(arg(4));
             w.raw(&unhex(arg(5)));
             call(sock, if arg(2) == "vk-record" { volume_op::VK_RECORD } else { volume_op::VK_FORGET }, &w.buf)
+        }
+        "persona-destroy" | "persona-rotate" => {
+            w.str(arg(3));
+            w.str(arg(4));
+            call(sock, if arg(2) == "persona-destroy" { volume_op::PERSONA_DESTROY } else { volume_op::PERSONA_ROTATE }, &w.buf)
+        }
+        "passkey-create-hw" => {
+            w.str(arg(3));
+            w.str(arg(4));
+            w.bytes(&unhex(arg(5)));
+            w.str(arg(6));
+            w.str(arg(7));
+            w.u8(1); // user verified
+            w.u8(1); // device_bound
+            call(sock, sigillum_op::P_CREATE, &w.buf)
+        }
+        "passkey-assert" => {
+            w.str(arg(3));
+            w.str(arg(4));
+            w.raw(&unhex(arg(5))); // 16-byte credential id
+            w.u8(1);               // user verified
+            w.raw(&unhex(arg(6))); // 32-byte client_data_hash
+            call(sock, sigillum_op::P_ASSERT, &w.buf)
+        }
+        "passkey-list" => {
+            w.str(arg(3));
+            w.str(arg(4));
+            call(sock, sigillum_op::P_LIST, &w.buf)
+        }
+        "dbsc-create" => {
+            let (h, port) = host_port(arg(3));
+            proto::write_endpoint(&mut w, h, port);
+            w.str(arg(4));
+            w.str(arg(5));
+            call(sock, broker_op::W_DBSC_CREATE, &w.buf)
+        }
+        "dbsc-sign" => {
+            let (h, port) = host_port(arg(3));
+            proto::write_endpoint(&mut w, h, port);
+            w.str(arg(4));
+            w.raw(&unhex(arg(5)));
+            w.bytes(&unhex(arg(6)));
+            call(sock, broker_op::W_DBSC_SIGN, &w.buf)
+        }
+        "dbsc-pubkey" | "dbsc-delete" => {
+            let (h, port) = host_port(arg(3));
+            proto::write_endpoint(&mut w, h, port);
+            w.str(arg(4));
+            w.raw(&unhex(arg(5)));
+            call(sock, if arg(2) == "dbsc-pubkey" { broker_op::W_DBSC_PUBKEY } else { broker_op::W_DBSC_DELETE }, &w.buf)
         }
         // Every op but VK_FORGET and VK_MINT (whose reply is a key id) with
         // each body shape that names the key: prints the longest reply body

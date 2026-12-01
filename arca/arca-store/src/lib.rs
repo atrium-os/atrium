@@ -39,6 +39,12 @@ pub enum Error {
     Full,
     /// The store header's rollback counter is older than the TPM NV counter.
     Rollback,
+    /// TPM dictionary-attack lockout is active (`TPM_RC_LOCKOUT`).
+    TpmLockout,
+    /// A TPM-enrolled store requires a Vestibulum recovery key.
+    RecoveryRequired,
+    /// TPM firmware has a known key-generation/signing advisory (`tpm-boot.md` §4.6).
+    TpmFirmwareUntrusted,
 }
 
 impl From<std::io::Error> for Error {

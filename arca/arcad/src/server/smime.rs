@@ -56,6 +56,17 @@ impl State {
         else {
             return reply(status::UNSUPPORTED);
         };
+        if !self
+            .stores
+            .get(user)
+            .is_some_and(|s| s.state() == LockState::Unlocked)
+        {
+            return reply(status::LOCKED);
+        }
+        if !native::AVAILABLE {
+            return reply(status::UNSUPPORTED);
+        }
+        tri!(self.ensure_persona_secret(user, persona));
         let Some(store) = self
             .stores
             .get_mut(user)
@@ -63,9 +74,6 @@ impl State {
         else {
             return reply(status::LOCKED);
         };
-        if !native::AVAILABLE {
-            return reply(status::UNSUPPORTED);
-        }
         let key = tri!(native::Key::parse(der));
         tri!(key.check_private());
         let fingerprint = tri!(key.fingerprint());

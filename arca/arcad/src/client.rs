@@ -56,9 +56,7 @@ impl VestibulumLink {
         w.buf
     }
 
-    /// Derive the root key for `user` from `passcode` (which the caller has
-    /// just verified) and unlock their store, creating it at first login.
-    pub fn unlock(&self, user: &str, passcode: &[u8]) -> Result<Unlocked, ClientError> {
+    pub fn kdf_params(&self, user: &str) -> Result<([u8; arca_store::root::SALT_LEN], KdfParams), ClientError> {
         let (st, b) = self.call(op::V_KDF, &Self::user_body(user))?;
         if st != status::OK {
             return Err(ClientError::Refused(st));
@@ -70,22 +68,120 @@ impl VestibulumLink {
             r.end()?;
             Ok::<_, arca_store::Error>((salt, k))
         })();
-        let (salt, k) = parsed.map_err(|_| ClientError::Refused(status::MALFORMED))?;
-        let root = RootKey::derive(passcode, &salt, k).map_err(|_| ClientError::Derive)?;
-        let body = |root: &RootKey| -> Result<arca_store::secret::LockedBuf, ClientError> {
-            let ub = Self::user_body(user);
-            let mut b = arca_store::secret::LockedBuf::zeroed(ub.len() + 32)?;
-            b.as_mut()[..ub.len()].copy_from_slice(&ub);
-            b.as_mut()[ub.len()..].copy_from_slice(root.as_bytes());
-            Ok(b)
-        };
-        let req = body(&root)?;
+        parsed.map_err(|_| ClientError::Refused(status::MALFORMED))
+    }
+
+    fn derive_user_auth(&self, user: &str, passcode: &[u8]) -> Result<RootKey, ClientError> {
+        let (salt, k) = self.kdf_params(user)?;
+        RootKey::derive(passcode, &salt, k).map_err(|_| ClientError::Derive)
+    }
+
+    fn user_key_body(user: &str, key: &[u8], extra: Option<&[u8]>) -> Result<arca_store::secret::LockedBuf, ClientError> {
+        let ub = Self::user_body(user);
+        let extra_len = extra.map_or(0, <[u8]>::len);
+        let mut b = arca_store::secret::LockedBuf::zeroed(ub.len() + key.len() + extra_len)?;
+        b.as_mut()[..ub.len()].copy_from_slice(&ub);
+        b.as_mut()[ub.len()..ub.len() + key.len()].copy_from_slice(key);
+        if let Some(ex) = extra {
+            b.as_mut()[ub.len() + key.len()..].copy_from_slice(ex);
+        }
+        Ok(b)
+    }
+
+    /// Derive the root key for `user` from `passcode` (which the caller has
+    /// just verified) and unlock their store, creating it at first login.
+    pub fn unlock(&self, user: &str, passcode: &[u8]) -> Result<Unlocked, ClientError> {
+        let root = self.derive_user_auth(user, passcode)?;
+        let req = Self::user_key_body(user, root.as_bytes(), None)?;
         match self.call(op::V_UNLOCK, req.as_ref())?.0 {
             status::OK => Ok(Unlocked::Existing),
             status::NO_STORE => match self.call(op::V_CREATE, req.as_ref())?.0 {
                 status::OK => Ok(Unlocked::Created),
                 st => Err(ClientError::Refused(st)),
             },
+            st => Err(ClientError::Refused(st)),
+        }
+    }
+
+    /// Create a user store with a required 32-byte Vestibulum recovery key
+    /// (`tpm-boot.md` §4.2 / §4.4). Required on TPM-enrolled machines.
+    pub fn create_with_recovery(
+        &self,
+        user: &str,
+        passcode: &[u8],
+        recovery_key: &[u8; 32],
+    ) -> Result<(), ClientError> {
+        let root = self.derive_user_auth(user, passcode)?;
+        let req = Self::user_key_body(user, root.as_bytes(), Some(recovery_key))?;
+        match self.call(op::V_CREATE, req.as_ref())?.0 {
+            status::OK => Ok(()),
+            st => Err(ClientError::Refused(st)),
+        }
+    }
+
+    /// Unlock `user`'s store, or create it with `recovery_key` if `NO_STORE`.
+    pub fn unlock_or_create_with_recovery(
+        &self,
+        user: &str,
+        passcode: &[u8],
+        recovery_key: &[u8; 32],
+    ) -> Result<Unlocked, ClientError> {
+        let root = self.derive_user_auth(user, passcode)?;
+        let unlock_req = Self::user_key_body(user, root.as_bytes(), None)?;
+        match self.call(op::V_UNLOCK, unlock_req.as_ref())?.0 {
+            status::OK => Ok(Unlocked::Existing),
+            status::NO_STORE => {
+                let create_req = Self::user_key_body(user, root.as_bytes(), Some(recovery_key))?;
+                match self.call(op::V_CREATE, create_req.as_ref())?.0 {
+                    status::OK => Ok(Unlocked::Created),
+                    st => Err(ClientError::Refused(st)),
+                }
+            }
+            st => Err(ClientError::Refused(st)),
+        }
+    }
+
+    /// Change `user`'s passcode (`V_REWRAP`), unsealing the old TPM user object
+    /// and re-sealing under the new passcode-derived auth.
+    pub fn rewrap(
+        &self,
+        user: &str,
+        old_passcode: &[u8],
+        new_passcode: &[u8],
+    ) -> Result<(), ClientError> {
+        let (salt, k) = self.kdf_params(user)?;
+        let old_root = RootKey::derive(old_passcode, &salt, k).map_err(|_| ClientError::Derive)?;
+        let new_root = RootKey::derive(new_passcode, &salt, k).map_err(|_| ClientError::Derive)?;
+        let req = Self::user_key_body(user, old_root.as_bytes(), Some(new_root.as_bytes()))?;
+        match self.call(op::V_REWRAP, req.as_ref())?.0 {
+            status::OK => Ok(()),
+            st => Err(ClientError::Refused(st)),
+        }
+    }
+
+    /// Recover `user`'s store using the 32-byte Vestibulum recovery key and set
+    /// a new passcode (`V_RECOVER`). Re-enrolls TPM state if the TPM changed.
+    pub fn recover(
+        &self,
+        user: &str,
+        recovery_key: &[u8; 32],
+        new_passcode: &[u8],
+    ) -> Result<(), ClientError> {
+        let new_root = self.derive_user_auth(user, new_passcode)?;
+        let req = Self::user_key_body(user, recovery_key, Some(new_root.as_bytes()))?;
+        match self.call(op::V_RECOVER, req.as_ref())?.0 {
+            status::OK => Ok(()),
+            st => Err(ClientError::Refused(st)),
+        }
+    }
+
+    /// Rotate `persona`'s TPM wrapping secret for crypto-erase (`V_ROTATE_PERSONA`).
+    pub fn rotate_persona(&self, user: &str, persona: &str) -> Result<(), ClientError> {
+        let mut w = Writer::new();
+        w.str(user);
+        w.str(persona);
+        match self.call(op::V_ROTATE_PERSONA, &w.buf)?.0 {
+            status::OK => Ok(()),
             st => Err(ClientError::Refused(st)),
         }
     }

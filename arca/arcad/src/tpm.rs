@@ -1,15 +1,20 @@
-//! TPM 2.0 sealing, primary-key pinning, and NV rollback counter integration for `arcad` (`docs/spec/tpm-boot.md` §4, §8 P2).
+//! TPM 2.0 sealing, primary-key pinning, NV rollback counter, user root mix,
+//! device-bound P-256 keys, and persona wrapping-secret rotation for `arcad`
+//! (`docs/spec/tpm-boot.md` §4, §8 P2–P4).
 
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use arca_store::codec::{Reader as StoreReader, Writer as StoreWriter};
+use arca_store::model::{caps, valid_persona};
 use arca_store::secret::LockedBuf;
-use arca_store::Error;
+use arca_store::{Error, RootKey};
 use atrium_tpm::crypto::{
-    nv_public_name, policy_authorize_ahash, sign_prehash_p256, verifying_key_to_point,
+    nv_public_name, pad_p256_coord, policy_authorize_ahash, sign_prehash_p256,
+    verifying_key_to_point,
 };
 use atrium_tpm::transport::{DevTpm, SwtpmSpec, SwtpmTransport, TpmTransport, TransportKind};
 use atrium_tpm::wire::{
@@ -18,14 +23,25 @@ use atrium_tpm::wire::{
     Writer as TpmWriter, MAX_DIGEST_SIZE, MAX_TPM2B_SIZE, TPMA_NV_WRITTEN, TPM_ALG_SHA256,
     TPM_CAP_HANDLES, TPM_RH_OWNER, TPM_SE_HMAC, TPM_SE_POLICY,
 };
-use atrium_tpm::{Auth, PrimaryKeyPin, TpmClient, TpmError};
-use p256::ecdsa::SigningKey;
+use atrium_tpm::{
+    probe_client, Auth, FirmwareAdvisory, LockoutInfo, PrimaryKeyPin, TpmClient, TpmError,
+};
+use chacha20poly1305::aead::{AeadInPlace, KeyInit};
+use chacha20poly1305::{Tag, XChaCha20Poly1305, XNonce};
+use hkdf::Hkdf;
+use p256::ecdsa::{Signature, SigningKey};
+use sha2::{Digest, Sha256};
+use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
 use zeroize::Zeroizing;
 
 pub const DEFAULT_TPM_PATH: &str = "/dev/tpm0";
 pub const DEFAULT_POLICY_REF: &[u8] = b"atrium-boot-v1";
 const TPM_PIN_MAGIC: &[u8; 8] = b"ARCATPM1";
 const MACHINE_TPM_MAGIC: &[u8; 8] = b"ARCAMAC1";
+const USER_TPM_MAGIC: &[u8; 8] = b"ARCAUSR1";
+const PERSONA_TPM_MAGIC: &[u8; 8] = b"ARCAPRS1";
+const PERSONA_REC_MAGIC: &[u8; 8] = b"ARCAREC1";
+const SEALED_P256_MAGIC: &[u8; 8] = b"ATRMKEY1";
 const BOOT_POLICY_MAGIC: &[u8; 8] = b"ATRMBPL1";
 const TPM_FILE_CAP: usize = 16 * 1024;
 const NV_OWNER_MIN: u32 = 0x0180_0000;
@@ -200,6 +216,21 @@ pub struct TpmRuntime {
     client: TpmClient<ArcaTransport>,
     pin: PrimaryKeyPin,
     nv_index: u32,
+    firmware_advisory: Option<FirmwareAdvisory>,
+}
+
+/// Errors returned when unsealing a DA-protected user root secret.
+#[derive(Debug)]
+pub enum UserUnsealError {
+    WrongPasscode,
+    Lockout,
+    Other(Error),
+}
+
+impl From<Error> for UserUnsealError {
+    fn from(e: Error) -> Self {
+        UserUnsealError::Other(e)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -213,6 +244,179 @@ struct SealedMachineBlob {
     out_private: Vec<u8>,
     out_public: TpmtPublic,
     policy: BootPolicyConfig,
+}
+
+/// TPM-sealed user secret (`<user_dir>/user.tpm`, `tpm-boot.md` §4.2).
+#[derive(Clone, Debug)]
+pub struct SealedUserBlob {
+    out_private: Vec<u8>,
+    out_public: TpmtPublic,
+}
+
+/// TPM-sealed per-persona wrapping secret (`<user_dir>/personas/<stem>.tpm`, `tpm-boot.md` §4.5).
+#[derive(Clone, Debug)]
+pub struct SealedPersonaBlob {
+    persona: String,
+    out_private: Vec<u8>,
+    out_public: TpmtPublic,
+}
+
+/// TPM-resident device-bound P-256 signing key (`tpm-boot.md` §4.5).
+#[derive(Clone, Debug)]
+pub struct SealedP256Key {
+    pub out_private: Vec<u8>,
+    pub out_public: TpmtPublic,
+}
+
+pub fn is_tpm_lockout(rc: u32) -> bool {
+    (rc & 0x0FFF) == 0x0921
+}
+
+pub fn is_tpm_auth_fail(rc: u32) -> bool {
+    (rc & 0x0080) != 0 && matches!(rc & 0x007F, 0x0E | 0x22)
+}
+
+/// Derive the TPM sealed object `authValue` from `a = Argon2id(passcode, salt)` (`tpm-boot.md` §4.2).
+pub fn derive_user_tpm_auth(a: &RootKey) -> Zeroizing<[u8; 32]> {
+    let hk = Hkdf::<Sha256>::new(None, a.as_bytes());
+    let mut out = Zeroizing::new([0u8; 32]);
+    hk.expand(b"atrium tpm auth", out.as_mut())
+        .expect("32-byte HKDF output");
+    out
+}
+
+/// Derive the final 32-byte user root key `HKDF(a || s [|| fido2], "atrium user root")` (`tpm-boot.md` §4.2).
+pub fn derive_user_root(
+    a: &RootKey,
+    s: &[u8; 32],
+    fido2: Option<&[u8]>,
+) -> Result<RootKey, Error> {
+    let mut ikm = LockedBuf::zeroed(32 + 32 + fido2.map_or(0, |f| f.len()))?;
+    ikm.as_mut()[..32].copy_from_slice(a.as_bytes());
+    ikm.as_mut()[32..64].copy_from_slice(s);
+    if let Some(f) = fido2 {
+        ikm.as_mut()[64..].copy_from_slice(f);
+    }
+    let hk = Hkdf::<Sha256>::new(None, ikm.as_ref());
+    let mut out = LockedBuf::zeroed(32)?;
+    hk.expand(b"atrium user root", out.as_mut())
+        .map_err(|_| Error::Corrupt("hkdf"))?;
+    RootKey::from_bytes(out.as_ref())
+}
+
+/// Derive the X25519 recovery public key from Vestibulum's 32-byte recovery key.
+pub fn recovery_pubkey(recovery: &RootKey) -> Result<[u8; 32], Error> {
+    let arr: [u8; 32] = recovery
+        .as_bytes()
+        .try_into()
+        .map_err(|_| Error::BadInput("recovery key length"))?;
+    let sk = X25519Secret::from(arr);
+    Ok(X25519Public::from(&sk).to_bytes())
+}
+
+/// Collision-free hex stem for `<user_dir>/personas/<stem>.tpm`.
+pub fn persona_file_stem(persona: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(b"atrium persona file\0");
+    h.update(persona.as_bytes());
+    let digest: [u8; 32] = h.finalize().into();
+    digest[..16].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn persona_rec_aad(user: &str, persona: &str) -> Vec<u8> {
+    let mut w = StoreWriter::new();
+    w.str("atrium/v1/persona-rec");
+    w.str(user);
+    w.str(persona);
+    w.buf
+}
+
+fn persona_rec_key(shared: &[u8; 32]) -> Result<LockedBuf, Error> {
+    let hk = Hkdf::<Sha256>::new(None, shared);
+    let mut k = LockedBuf::zeroed(32)?;
+    hk.expand(b"atrium persona rec key", k.as_mut())
+        .map_err(|_| Error::Corrupt("hkdf"))?;
+    Ok(k)
+}
+
+fn seal_persona_recovery(
+    user: &str,
+    persona: &str,
+    rec_pub: &[u8; 32],
+    secret: &[u8],
+) -> Result<Vec<u8>, Error> {
+    if secret.len() != 32 {
+        return Err(Error::BadInput("persona secret length"));
+    }
+    let mut eph_bytes = Zeroizing::new([0u8; 32]);
+    getrandom::getrandom(&mut *eph_bytes).map_err(io::Error::other)?;
+    let eph_sk = X25519Secret::from(*eph_bytes);
+    let eph_pk = X25519Public::from(&eph_sk).to_bytes();
+    let shared = eph_sk.diffie_hellman(&X25519Public::from(*rec_pub));
+    let key = persona_rec_key(shared.as_bytes())?;
+
+    let mut nonce = [0u8; 24];
+    getrandom::getrandom(&mut nonce).map_err(io::Error::other)?;
+    let mut buf = LockedBuf::from_slice(secret)?;
+    let cipher = XChaCha20Poly1305::new_from_slice(key.as_ref())
+        .map_err(|_| Error::Corrupt("key length"))?;
+    let tag = cipher
+        .encrypt_in_place_detached(
+            XNonce::from_slice(&nonce),
+            &persona_rec_aad(user, persona),
+            buf.as_mut(),
+        )
+        .map_err(|_| Error::Corrupt("seal"))?;
+
+    let mut w = StoreWriter::new();
+    w.raw(PERSONA_REC_MAGIC);
+    w.str(persona);
+    w.raw(&eph_pk);
+    w.raw(&nonce);
+    w.raw(buf.as_ref());
+    w.raw(&tag);
+    Ok(w.buf)
+}
+
+fn open_persona_recovery(
+    user: &str,
+    recovery: &RootKey,
+    bytes: &[u8],
+) -> Result<(String, LockedBuf), Error> {
+    let mut r = StoreReader::new(bytes);
+    if r.raw(8)? != PERSONA_REC_MAGIC {
+        return Err(Error::Corrupt("persona.rec magic"));
+    }
+    let persona = r.str(caps::PERSONA)?.to_string();
+    if !valid_persona(&persona) {
+        return Err(Error::Corrupt("persona.rec name"));
+    }
+    let eph_pk = r.array::<32>()?;
+    let nonce = r.array::<24>()?;
+    let ct = r.array::<32>()?;
+    let tag = r.array::<16>()?;
+    r.end()?;
+
+    let rec_arr: [u8; 32] = recovery
+        .as_bytes()
+        .try_into()
+        .map_err(|_| Error::BadInput("recovery key length"))?;
+    let rec_sk = X25519Secret::from(rec_arr);
+    let shared = rec_sk.diffie_hellman(&X25519Public::from(eph_pk));
+    let key = persona_rec_key(shared.as_bytes())?;
+
+    let mut buf = LockedBuf::from_slice(&ct)?;
+    let cipher = XChaCha20Poly1305::new_from_slice(key.as_ref())
+        .map_err(|_| Error::Corrupt("key length"))?;
+    cipher
+        .decrypt_in_place_detached(
+            XNonce::from_slice(&nonce),
+            &persona_rec_aad(user, &persona),
+            buf.as_mut(),
+            Tag::from_slice(&tag),
+        )
+        .map_err(|_| Error::WrongRootKey)?;
+    Ok((persona, buf))
 }
 
 fn map_tpm_err(e: TpmError) -> Error {
@@ -348,14 +552,24 @@ impl TpmEnrollment {
         })
     }
 
-    fn write_new_to(&self, path: &Path) -> Result<(), Error> {
+    fn encode(&self) -> Result<Vec<u8>, Error> {
         let pub_body = self.pin.public.encode_body().map_err(map_tpm_err)?;
         let mut w = StoreWriter::new();
         w.raw(TPM_PIN_MAGIC);
         w.bytes(&self.pin.name);
         w.bytes(&pub_body);
         w.u32(self.nv_index);
-        create_new_private_atomic(path, &w.buf)
+        Ok(w.buf)
+    }
+
+    fn write_new_to(&self, path: &Path) -> Result<(), Error> {
+        let buf = self.encode()?;
+        create_new_private_atomic(path, &buf)
+    }
+
+    fn write_replace_to(&self, path: &Path) -> Result<(), Error> {
+        let buf = self.encode()?;
+        write_private_atomic(path, &buf)
     }
 }
 
@@ -432,9 +646,149 @@ impl SealedMachineBlob {
     }
 }
 
+impl SealedUserBlob {
+    fn read_from(path: &Path) -> Result<Self, Error> {
+        let bytes = read_capped(path, TPM_FILE_CAP)?;
+        let mut r = StoreReader::new(&bytes);
+        if r.raw(8)? != USER_TPM_MAGIC {
+            return Err(Error::Corrupt("user.tpm magic"));
+        }
+        let out_private = r.bytes(MAX_TPM2B_SIZE)?.to_vec();
+        let pub_raw = r.bytes(MAX_TPM2B_SIZE)?;
+        let mut tr = TpmReader::new(pub_raw);
+        let out_public = TpmtPublic::decode_body(&mut tr).map_err(map_tpm_err)?;
+        tr.end().map_err(map_tpm_err)?;
+        r.end()?;
+        Ok(Self {
+            out_private,
+            out_public,
+        })
+    }
+
+    fn encode(&self) -> Result<Vec<u8>, Error> {
+        let pub_body = self.out_public.encode_body().map_err(map_tpm_err)?;
+        let mut w = StoreWriter::new();
+        w.raw(USER_TPM_MAGIC);
+        w.bytes(&self.out_private);
+        w.bytes(&pub_body);
+        Ok(w.buf)
+    }
+
+    fn write_new_to(&self, path: &Path) -> Result<(), Error> {
+        let buf = self.encode()?;
+        create_new_private_atomic(path, &buf)
+    }
+
+    fn write_replace_to(&self, path: &Path) -> Result<(), Error> {
+        let buf = self.encode()?;
+        write_private_atomic(path, &buf)
+    }
+}
+
+impl SealedPersonaBlob {
+    fn read_from(path: &Path) -> Result<Self, Error> {
+        let bytes = read_capped(path, TPM_FILE_CAP)?;
+        let mut r = StoreReader::new(&bytes);
+        if r.raw(8)? != PERSONA_TPM_MAGIC {
+            return Err(Error::Corrupt("persona.tpm magic"));
+        }
+        let persona = r.str(caps::PERSONA)?.to_string();
+        if !valid_persona(&persona) {
+            return Err(Error::Corrupt("persona.tpm name"));
+        }
+        let out_private = r.bytes(MAX_TPM2B_SIZE)?.to_vec();
+        let pub_raw = r.bytes(MAX_TPM2B_SIZE)?;
+        let mut tr = TpmReader::new(pub_raw);
+        let out_public = TpmtPublic::decode_body(&mut tr).map_err(map_tpm_err)?;
+        tr.end().map_err(map_tpm_err)?;
+        r.end()?;
+        Ok(Self {
+            persona,
+            out_private,
+            out_public,
+        })
+    }
+
+    fn encode(&self) -> Result<Vec<u8>, Error> {
+        let pub_body = self.out_public.encode_body().map_err(map_tpm_err)?;
+        let mut w = StoreWriter::new();
+        w.raw(PERSONA_TPM_MAGIC);
+        w.str(&self.persona);
+        w.bytes(&self.out_private);
+        w.bytes(&pub_body);
+        Ok(w.buf)
+    }
+
+    fn write_replace_to(&self, path: &Path) -> Result<(), Error> {
+        let buf = self.encode()?;
+        write_private_atomic(path, &buf)
+    }
+}
+
+impl SealedP256Key {
+    pub fn is_tpm_blob(bytes: &[u8]) -> bool {
+        bytes.starts_with(SEALED_P256_MAGIC)
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        let pub_body = self.out_public.encode_body().map_err(map_tpm_err)?;
+        let mut w = StoreWriter::new();
+        w.raw(SEALED_P256_MAGIC);
+        w.bytes(&self.out_private);
+        w.bytes(&pub_body);
+        Ok(w.buf)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let mut r = StoreReader::new(bytes);
+        if r.raw(8)? != SEALED_P256_MAGIC {
+            return Err(Error::Corrupt("tpm p256 key magic"));
+        }
+        let out_private = r.bytes(MAX_TPM2B_SIZE)?.to_vec();
+        let pub_raw = r.bytes(MAX_TPM2B_SIZE)?;
+        let mut tr = TpmReader::new(pub_raw);
+        let out_public = TpmtPublic::decode_body(&mut tr).map_err(map_tpm_err)?;
+        tr.end().map_err(map_tpm_err)?;
+        r.end()?;
+        Ok(Self {
+            out_private,
+            out_public,
+        })
+    }
+
+    pub fn public_point(&self) -> Result<TpmsEccPoint, Error> {
+        self.out_public
+            .ecc_point()
+            .cloned()
+            .ok_or(Error::Corrupt("tpm p256 missing ecc point"))
+    }
+
+    pub fn public_sec1(&self) -> Result<[u8; 65], Error> {
+        let pt = self.public_point()?;
+        let x = pad_p256_coord(&pt.x).map_err(map_tpm_err)?;
+        let y = pad_p256_coord(&pt.y).map_err(map_tpm_err)?;
+        let mut out = [0u8; 65];
+        out[0] = 0x04;
+        out[1..33].copy_from_slice(&x);
+        out[33..65].copy_from_slice(&y);
+        Ok(out)
+    }
+}
+
 /// Check whether `dir` already contains TPM enrollment state.
 pub fn has_enrolled_state(dir: &Path) -> bool {
-    dir.join("tpm.pin").exists() || dir.join("machine.tpm").exists()
+    if dir.join("tpm.pin").exists() || dir.join("machine.tpm").exists() {
+        return true;
+    }
+    let users_dir = dir.join("users");
+    if let Ok(entries) = fs::read_dir(users_dir) {
+        for entry in entries.flatten() {
+            if entry.path().join("user.tpm").exists() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Try connecting to the configured TPM transport.
@@ -519,6 +873,14 @@ impl TpmRuntime {
         let pin_path = dir.join("tpm.pin");
         let mac_tpm_path = dir.join("machine.tpm");
 
+        let probe = probe_client(&mut client).map_err(map_tpm_err)?;
+        if let Some(ref adv) = probe.firmware_advisory {
+            eprintln!(
+                "arcad: TPM firmware advisory {} ({}; sealing={}, signing={})",
+                adv.id, adv.summary, adv.allow_sealing, adv.allow_device_bound_signing
+            );
+        }
+
         let srk = client
             .create_primary(
                 TPM_RH_OWNER,
@@ -550,10 +912,76 @@ impl TpmRuntime {
             client,
             pin: enrollment.pin,
             nv_index: enrollment.nv_index,
+            firmware_advisory: probe.firmware_advisory,
         };
         // Sanity-verify that the NV counter is readable over a pinned salted session.
         let _ = rt.read_nv_counter()?;
         Ok(rt)
+    }
+
+    /// Re-enroll a replacement or cleared TPM after recovery-key authentication (`tpm-boot.md` §4.2).
+    ///
+    /// If the existing `tpm.pin` matches the current TPM and its NV index is readable,
+    /// preserves the existing enrollment; otherwise creates a fresh pin + NV counter index.
+    pub fn open_or_reenroll_after_recovery(
+        mut client: TpmClient<ArcaTransport>,
+        dir: &Path,
+    ) -> Result<(Self, bool), Error> {
+        let pin_path = dir.join("tpm.pin");
+        let probe = probe_client(&mut client).map_err(map_tpm_err)?;
+        let srk = client
+            .create_primary(
+                TPM_RH_OWNER,
+                &[],
+                &TpmtPublic::srk_p256(),
+                Auth::empty_password(),
+            )
+            .map_err(map_tpm_err)?;
+
+        let existing = if pin_path.exists() {
+            TpmEnrollment::read_from(&pin_path)
+                .ok()
+                .filter(|en| en.pin.verify(&srk).is_ok())
+        } else {
+            None
+        };
+
+        if let Some(en) = existing {
+            let _ = client.flush_context(srk.handle);
+            let mut rt = Self {
+                client,
+                pin: en.pin,
+                nv_index: en.nv_index,
+                firmware_advisory: probe.firmware_advisory.clone(),
+            };
+            if rt.read_nv_counter().is_ok() {
+                return Ok((rt, false));
+            }
+            // Same SRK (e.g. NV index cleared/missing) -> re-define NV counter.
+            let nv_index = define_and_init_nv_counter(&mut rt.client)?;
+            let updated = TpmEnrollment {
+                pin: rt.pin.clone(),
+                nv_index,
+            };
+            updated.write_replace_to(&pin_path)?;
+            rt.nv_index = nv_index;
+            let _ = rt.read_nv_counter()?;
+            return Ok((rt, true));
+        }
+
+        let pin = PrimaryKeyPin::from_created(&srk);
+        let _ = client.flush_context(srk.handle);
+        let nv_index = define_and_init_nv_counter(&mut client)?;
+        let enrollment = TpmEnrollment { pin, nv_index };
+        enrollment.write_replace_to(&pin_path)?;
+        let mut rt = Self {
+            client,
+            pin: enrollment.pin,
+            nv_index: enrollment.nv_index,
+            firmware_advisory: probe.firmware_advisory,
+        };
+        let _ = rt.read_nv_counter()?;
+        Ok((rt, true))
     }
 
     pub fn nv_index(&self) -> u32 {
@@ -562,6 +990,28 @@ impl TpmRuntime {
 
     pub fn pin(&self) -> &PrimaryKeyPin {
         &self.pin
+    }
+
+    pub fn firmware_advisory(&self) -> Option<&FirmwareAdvisory> {
+        self.firmware_advisory.as_ref()
+    }
+
+    /// Whether device-bound P-256 signing key creation/use is permitted (`tpm-boot.md` §4.6).
+    pub fn allows_device_bound_signing(&self) -> bool {
+        self.firmware_advisory
+            .as_ref()
+            .is_none_or(|adv| adv.allow_device_bound_signing)
+    }
+
+    /// Override the probed firmware advisory (for testing known-bad firmware refusal).
+    pub fn set_firmware_advisory_override(&mut self, adv: Option<FirmwareAdvisory>) {
+        self.firmware_advisory = adv;
+    }
+
+    /// Query live TPM dictionary-attack lockout state (`tpm-boot.md` §4.2, §4.6).
+    pub fn lockout_info(&mut self) -> Result<LockoutInfo, Error> {
+        let rep = probe_client(&mut self.client).map_err(map_tpm_err)?;
+        Ok(rep.lockout)
     }
 
     pub fn get_random_32(&mut self) -> Result<[u8; 32], Error> {
@@ -840,6 +1290,433 @@ impl TpmRuntime {
         self.client
             .compute_policy_pcr_digest(&[], pcrs)
             .map_err(map_tpm_err)
+    }
+
+    /// Generate a fresh 32-byte random secret mixed from OS CSPRNG and TPM `GetRandom`.
+    fn mixed_random_32(&mut self) -> Result<Zeroizing<[u8; 32]>, Error> {
+        let mut s = Zeroizing::new([0u8; 32]);
+        getrandom::getrandom(&mut *s).map_err(io::Error::other)?;
+        let tpm_rnd = self.get_random_32()?;
+        for (dst, src) in s.iter_mut().zip(tpm_rnd.iter()) {
+            *dst ^= *src;
+        }
+        Ok(s)
+    }
+
+    /// Create a DA-protected, authValue-only TPM sealed object for a user root secret (`tpm-boot.md` §4.2).
+    ///
+    /// Uses a salted AES-128-CFB HMAC session (`decrypt_cmd = true`) so neither `auth_value`
+    /// nor `s` crosses the TPM bus in the clear, and sets `no_da = false` and empty `auth_policy`
+    /// (no PCRs, so OS updates never lock out the passcode).
+    pub fn prepare_user_secret(
+        &mut self,
+        auth_value: &[u8; 32],
+    ) -> Result<(Zeroizing<[u8; 32]>, SealedUserBlob), Error> {
+        let s = self.mixed_random_32()?;
+        let srk = self.create_verified_srk()?;
+        let res = (|| {
+            let mut sess = self
+                .client
+                .start_auth_session(Some((srk.handle, &self.pin.public)), None, TPM_SE_HMAC, true)
+                .map_err(map_tpm_err)?;
+            let tmpl = TpmtPublic::sealed_data(Vec::new(), true, false, false);
+            let created = self
+                .client
+                .create(
+                    srk.handle,
+                    &srk.name,
+                    auth_value,
+                    s.as_ref(),
+                    &tmpl,
+                    Auth::Session {
+                        session: &mut sess,
+                        auth_value: &[],
+                        decrypt_cmd: true,
+                        encrypt_resp: false,
+                    },
+                )
+                .map_err(map_tpm_err);
+            let _ = self.client.flush_context(sess.handle());
+            created
+        })();
+        let _ = self.client.flush_context(srk.handle);
+        let created = res?;
+        Ok((
+            s,
+            SealedUserBlob {
+                out_private: created.out_private,
+                out_public: created.out_public,
+            },
+        ))
+    }
+
+    /// Persist a [`SealedUserBlob`] to `<user_dir>/user.tpm` (`0600`).
+    pub fn write_user_secret(
+        user_dir: &Path,
+        blob: &SealedUserBlob,
+        overwrite: bool,
+    ) -> Result<(), Error> {
+        let path = user_dir.join("user.tpm");
+        if overwrite {
+            blob.write_replace_to(&path)
+        } else {
+            blob.write_new_to(&path)
+        }
+    }
+
+    /// Unseal the user's 32-byte TPM secret `s` from `<user_dir>/user.tpm` using `auth_value`
+    /// over a salted AES-128-CFB HMAC session (`tpm-boot.md` §4.2).
+    pub fn unseal_user_secret(
+        &mut self,
+        user_dir: &Path,
+        auth_value: &[u8; 32],
+    ) -> Result<Zeroizing<[u8; 32]>, UserUnsealError> {
+        let blob = SealedUserBlob::read_from(&user_dir.join("user.tpm"))?;
+        let srk = self.create_verified_srk()?;
+        let res = (|| {
+            let (item_handle, item_name) = match self.client.load(
+                srk.handle,
+                &srk.name,
+                &blob.out_private,
+                &blob.out_public,
+                Auth::empty_password(),
+            ) {
+                Ok(v) => v,
+                Err(TpmError::TpmRc(rc)) if is_tpm_lockout(rc) => {
+                    return Err(UserUnsealError::Lockout);
+                }
+                Err(e) => return Err(UserUnsealError::Other(map_tpm_err(e))),
+            };
+
+            let item_res = (|| {
+                let mut sess = self
+                    .client
+                    .start_auth_session(
+                        Some((srk.handle, &self.pin.public)),
+                        None,
+                        TPM_SE_HMAC,
+                        true,
+                    )
+                    .map_err(|e| UserUnsealError::Other(map_tpm_err(e)))?;
+                let unseal_res = self.client.unseal(
+                    item_handle,
+                    &item_name,
+                    Auth::Session {
+                        session: &mut sess,
+                        auth_value,
+                        decrypt_cmd: false,
+                        encrypt_resp: true,
+                    },
+                );
+                let _ = self.client.flush_context(sess.handle());
+                match unseal_res {
+                    Ok(sens) => {
+                        let arr: [u8; 32] = sens
+                            .as_slice()
+                            .try_into()
+                            .map_err(|_| UserUnsealError::Other(Error::Corrupt("user secret len")))?;
+                        Ok(Zeroizing::new(arr))
+                    }
+                    Err(TpmError::TpmRc(rc)) if is_tpm_lockout(rc) => Err(UserUnsealError::Lockout),
+                    Err(TpmError::TpmRc(rc)) if is_tpm_auth_fail(rc) => {
+                        Err(UserUnsealError::WrongPasscode)
+                    }
+                    Err(e) => Err(UserUnsealError::Other(map_tpm_err(e))),
+                }
+            })();
+            let _ = self.client.flush_context(item_handle);
+            item_res
+        })();
+        let _ = self.client.flush_context(srk.handle);
+        res
+    }
+
+    /// Create a TPM-sealed per-persona wrapping secret in memory (`tpm-boot.md` §4.5).
+    pub fn prepare_persona_secret(
+        &mut self,
+        persona: &str,
+        preset: Option<[u8; 32]>,
+    ) -> Result<(LockedBuf, SealedPersonaBlob), Error> {
+        if !valid_persona(persona) {
+            return Err(Error::BadInput("persona"));
+        }
+        let secret_arr = match preset {
+            Some(v) => Zeroizing::new(v),
+            None => self.mixed_random_32()?,
+        };
+        let secret = LockedBuf::from_slice(secret_arr.as_ref())?;
+        let srk = self.create_verified_srk()?;
+        let res = (|| {
+            let mut sess = self
+                .client
+                .start_auth_session(Some((srk.handle, &self.pin.public)), None, TPM_SE_HMAC, true)
+                .map_err(map_tpm_err)?;
+            let tmpl = TpmtPublic::sealed_data(Vec::new(), true, false, true);
+            let created = self
+                .client
+                .create(
+                    srk.handle,
+                    &srk.name,
+                    &[],
+                    secret.as_ref(),
+                    &tmpl,
+                    Auth::Session {
+                        session: &mut sess,
+                        auth_value: &[],
+                        decrypt_cmd: true,
+                        encrypt_resp: false,
+                    },
+                )
+                .map_err(map_tpm_err);
+            let _ = self.client.flush_context(sess.handle());
+            created
+        })();
+        let _ = self.client.flush_context(srk.handle);
+        let created = res?;
+        Ok((
+            secret,
+            SealedPersonaBlob {
+                persona: persona.to_string(),
+                out_private: created.out_private,
+                out_public: created.out_public,
+            },
+        ))
+    }
+
+    /// Persist a persona's TPM sealed object (and optional recovery backup) to `<user_dir>/personas/`.
+    pub fn write_persona_secret(
+        user_dir: &Path,
+        user: &str,
+        blob: &SealedPersonaBlob,
+        rec_pub: Option<&[u8; 32]>,
+        secret: &LockedBuf,
+    ) -> Result<(), Error> {
+        let dir = user_dir.join("personas");
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+        let stem = persona_file_stem(&blob.persona);
+        blob.write_replace_to(&dir.join(format!("{stem}.tpm")))?;
+        if let Some(pk) = rec_pub {
+            let rec_bytes = seal_persona_recovery(user, &blob.persona, pk, secret.as_ref())?;
+            write_private_atomic(&dir.join(format!("{stem}.rec")), &rec_bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Unseal all active persona wrapping secrets from `<user_dir>/personas/*.tpm`.
+    pub fn unseal_all_persona_secrets(
+        &mut self,
+        user_dir: &Path,
+    ) -> Result<HashMap<String, LockedBuf>, Error> {
+        let dir = user_dir.join("personas");
+        let mut out = HashMap::new();
+        let entries = match fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(Error::Io(e)),
+        };
+
+        let mut blobs = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else { continue };
+            let Some(stem) = name_str.strip_suffix(".tpm") else {
+                continue;
+            };
+            let blob = SealedPersonaBlob::read_from(&entry.path())?;
+            if persona_file_stem(&blob.persona) != stem {
+                return Err(Error::Corrupt("persona.tpm stem mismatch"));
+            }
+            blobs.push(blob);
+        }
+        if blobs.is_empty() {
+            return Ok(out);
+        }
+
+        let srk = self.create_verified_srk()?;
+        let res = (|| -> Result<(), Error> {
+            for blob in blobs {
+                let (item_handle, item_name) = self
+                    .client
+                    .load(
+                        srk.handle,
+                        &srk.name,
+                        &blob.out_private,
+                        &blob.out_public,
+                        Auth::empty_password(),
+                    )
+                    .map_err(map_tpm_err)?;
+                let item_res = (|| -> Result<(), Error> {
+                    let mut sess = self
+                        .client
+                        .start_auth_session(
+                            Some((srk.handle, &self.pin.public)),
+                            None,
+                            TPM_SE_HMAC,
+                            true,
+                        )
+                        .map_err(map_tpm_err)?;
+                    let sensitive = self.client.unseal(
+                        item_handle,
+                        &item_name,
+                        Auth::Session {
+                            session: &mut sess,
+                            auth_value: &[],
+                            decrypt_cmd: false,
+                            encrypt_resp: true,
+                        },
+                    );
+                    let _ = self.client.flush_context(sess.handle());
+                    let sensitive = sensitive.map_err(map_tpm_err)?;
+                    if sensitive.as_slice().len() != 32 {
+                        return Err(Error::Corrupt("persona secret length"));
+                    }
+                    let buf = LockedBuf::from_slice(sensitive.as_slice())?;
+                    out.insert(blob.persona, buf);
+                    Ok(())
+                })();
+                let _ = self.client.flush_context(item_handle);
+                item_res?;
+            }
+            Ok(())
+        })();
+        let _ = self.client.flush_context(srk.handle);
+        res?;
+        Ok(out)
+    }
+
+    /// Recover all persona wrapping secrets from `<user_dir>/personas/*.rec` using `recovery`
+    /// and re-seal them into `<stem>.tpm` on the active TPM (`tpm-boot.md` §4.2, §4.5).
+    pub fn recover_persona_secrets(
+        &mut self,
+        user_dir: &Path,
+        user: &str,
+        recovery: &RootKey,
+        rec_pub: Option<&[u8; 32]>,
+    ) -> Result<HashMap<String, LockedBuf>, Error> {
+        let dir = user_dir.join("personas");
+        let mut out = HashMap::new();
+        let entries = match fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(Error::Io(e)),
+        };
+
+        let mut recovered = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else { continue };
+            let Some(stem) = name_str.strip_suffix(".rec") else {
+                continue;
+            };
+            let bytes = read_capped(&entry.path(), TPM_FILE_CAP)?;
+            let (persona, secret) = open_persona_recovery(user, recovery, &bytes)?;
+            if persona_file_stem(&persona) != stem {
+                return Err(Error::Corrupt("persona.rec stem mismatch"));
+            }
+            recovered.push((persona, secret));
+        }
+
+        for (persona, secret) in recovered {
+            let arr: [u8; 32] = secret
+                .as_ref()
+                .try_into()
+                .map_err(|_| Error::Corrupt("persona secret length"))?;
+            let (sec_buf, blob) = self.prepare_persona_secret(&persona, Some(arr))?;
+            Self::write_persona_secret(user_dir, user, &blob, rec_pub, &sec_buf)?;
+            out.insert(persona, sec_buf);
+        }
+        Ok(out)
+    }
+
+    /// Create a TPM-resident P-256 signing key under the pinned SRK (`tpm-boot.md` §4.5).
+    ///
+    /// Refuses with [`Error::TpmFirmwareUntrusted`] on known-bad TPM firmware (§4.6).
+    pub fn create_p256_signing_key(&mut self) -> Result<SealedP256Key, Error> {
+        if !self.allows_device_bound_signing() {
+            return Err(Error::TpmFirmwareUntrusted);
+        }
+        let srk = self.create_verified_srk()?;
+        let tmpl = TpmtPublic::signing_p256(Vec::new(), true);
+        let created = self
+            .client
+            .create(
+                srk.handle,
+                &srk.name,
+                &[],
+                &[],
+                &tmpl,
+                Auth::empty_password(),
+            )
+            .map_err(map_tpm_err);
+        let _ = self.client.flush_context(srk.handle);
+        let created = created?;
+        Ok(SealedP256Key {
+            out_private: created.out_private,
+            out_public: created.out_public,
+        })
+    }
+
+    /// Sign a 32-byte SHA-256 `digest` inside the TPM with a [`SealedP256Key`], returning DER ECDSA.
+    ///
+    /// Refuses with [`Error::TpmFirmwareUntrusted`] on known-bad TPM firmware (§4.6).
+    pub fn sign_p256(&mut self, key: &SealedP256Key, digest: &[u8; 32]) -> Result<Vec<u8>, Error> {
+        if !self.allows_device_bound_signing() {
+            return Err(Error::TpmFirmwareUntrusted);
+        }
+        let srk = self.create_verified_srk()?;
+        let res = (|| {
+            let (key_handle, key_name) = self
+                .client
+                .load(
+                    srk.handle,
+                    &srk.name,
+                    &key.out_private,
+                    &key.out_public,
+                    Auth::empty_password(),
+                )
+                .map_err(map_tpm_err)?;
+            let sign_res = (|| {
+                let mut sess = self
+                    .client
+                    .start_auth_session(
+                        Some((srk.handle, &self.pin.public)),
+                        None,
+                        TPM_SE_HMAC,
+                        true,
+                    )
+                    .map_err(map_tpm_err)?;
+                let sig = self
+                    .client
+                    .sign(
+                        key_handle,
+                        &key_name,
+                        digest,
+                        Auth::Session {
+                            session: &mut sess,
+                            auth_value: &[],
+                            decrypt_cmd: true,
+                            encrypt_resp: false,
+                        },
+                    )
+                    .map_err(map_tpm_err);
+                let _ = self.client.flush_context(sess.handle());
+                sig
+            })();
+            let _ = self.client.flush_context(key_handle);
+            sign_res
+        })();
+        let _ = self.client.flush_context(srk.handle);
+        let sig = res?;
+
+        let r = pad_p256_coord(&sig.r).map_err(map_tpm_err)?;
+        let s = pad_p256_coord(&sig.s).map_err(map_tpm_err)?;
+        let mut rs = [0u8; 64];
+        rs[..32].copy_from_slice(&r);
+        rs[32..64].copy_from_slice(&s);
+        let ecdsa = Signature::from_slice(&rs).map_err(|_| Error::Corrupt("tpm ecdsa sig"))?;
+        Ok(ecdsa.to_der().as_bytes().to_vec())
     }
 
     /// Borrow the underlying TPM client (for diagnostics / tests).

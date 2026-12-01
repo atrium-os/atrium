@@ -320,7 +320,7 @@ fn swapped_primary_key_fails_closed() {
         let mut s = new_state(dir.path(), TpmConfig::Swtpm(tpm_a.spec()));
         s.open_machine().unwrap();
         let (_, id) = store_bond(&mut s, "bt-pin", b"pinned-secret");
-        let r = s.handle(&Label::Vestibulum, op::V_CREATE, &body(|w| { w.str("alice"); w.raw(&[1; 32]); }));
+        let r = s.handle(&Label::Vestibulum, op::V_CREATE, &body(|w| { w.str("alice"); w.raw(&[1; 32]); w.raw(&[0xA1; 32]); }));
         assert_eq!(r.status, status::OK);
         id
     };
@@ -383,7 +383,7 @@ fn nv_rollback_counter_increments_and_rejects_rolled_back_stores() {
 
     // Create user alice and verify both headers start at c1.
     assert_eq!(
-        s.handle(&Label::Vestibulum, op::V_CREATE, &body(|w| { w.str("alice"); w.raw(&[2; 32]); })).status,
+        s.handle(&Label::Vestibulum, op::V_CREATE, &body(|w| { w.str("alice"); w.raw(&[2; 32]); w.raw(&[0xA2; 32]); })).status,
         status::OK
     );
     assert_eq!(Store::open(&dir.path().join("machine"), MACHINE_USER).unwrap().rollback_counter(), c1);

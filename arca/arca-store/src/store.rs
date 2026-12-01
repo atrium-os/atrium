@@ -53,11 +53,13 @@ use crate::Error;
 
 const HEADER_MAGIC: &[u8; 8] = b"ARCAHDR1";
 const HEADER_MAGIC_V2: &[u8; 8] = b"ARCAHDR2";
+const HEADER_MAGIC_V3: &[u8; 8] = b"ARCAHDR3";
 const GROUP_MAGIC: &[u8; 8] = b"ARCAGRP1";
 const KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 24;
 const TAG_LEN: usize = 16;
 const ROLLBACK_SEALED_LEN: usize = NONCE_LEN + 8 + TAG_LEN;
+const RECOVERY_SEALED_LEN: usize = NONCE_LEN + KEY_LEN + TAG_LEN;
 /// Cap on any one sealed blob read from disk.
 const SEALED_CAP: usize = NONCE_LEN + TAG_LEN + caps::VALUE + caps::ACCOUNT + caps::SCOPE + 64;
 /// Cap on one group file: its own header plus its items.
@@ -120,6 +122,27 @@ fn aad_rollback(user: &str, counter: u64) -> Vec<u8> {
     w.str(user);
     w.u64(counter);
     w.buf
+}
+
+fn aad_recovery(user: &str) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.str("arca/v1/recovery");
+    w.str(user);
+    w.buf
+}
+
+fn effective_class_key(ck: &LockedBuf, p_sec: Option<&LockedBuf>) -> Result<LockedBuf, Error> {
+    let Some(ps) = p_sec else {
+        return Ok(LockedBuf::from_slice(ck.as_ref())?);
+    };
+    if ps.len() != KEY_LEN || ck.len() != KEY_LEN {
+        return Err(Error::Corrupt("key length"));
+    }
+    let mut out = LockedBuf::zeroed(KEY_LEN)?;
+    for ((dst, &a), &b) in out.as_mut().iter_mut().zip(ck.as_ref()).zip(ps.as_ref()) {
+        *dst = a ^ b;
+    }
+    Ok(out)
 }
 
 fn aad_group(user: &str, gid: &[u8; 16], class: Class) -> Vec<u8> {
@@ -241,6 +264,14 @@ pub struct Store {
     rollback_counter: u64,
     /// AEAD-authenticated `rollback_counter` sealed under the `AfterFirstUnlock` key.
     hdr_rollback: Vec<u8>,
+    /// Whether this store was enrolled with a TPM user secret (`tpm-boot.md` §4.2).
+    tpm_enrolled: bool,
+    /// Master key wrapped independently under Vestibulum's recovery key (`vestibulum.md` §6.1).
+    hdr_recovery: Vec<u8>,
+    /// Optional X25519 recovery public key for wrapping per-persona TPM secrets.
+    rec_pub: Option<[u8; 32]>,
+    /// Per-persona wrapping secrets (`tpm-boot.md` §4.5, `tessera-encryption.md` §9).
+    persona_secrets: HashMap<String, LockedBuf>,
     master: Option<LockedBuf>,
     afu: Option<LockedBuf>,
     wu: Option<LockedBuf>,
@@ -253,8 +284,24 @@ impl Store {
 
     /// Make a new store for `user` under `root`. Refuses if one exists.
     pub fn create(dir: &Path, user: &str, root: &RootKey) -> Result<Store, Error> {
+        Self::create_with_options(dir, user, root, None, false, None)
+    }
+
+    /// Make a new store for `user` under `root` with optional Vestibulum recovery
+    /// key wrapping and TPM enrollment flag (`tpm-boot.md` §4.2).
+    pub fn create_with_options(
+        dir: &Path,
+        user: &str,
+        root: &RootKey,
+        recovery: Option<&RootKey>,
+        tpm_enrolled: bool,
+        rec_pub: Option<[u8; 32]>,
+    ) -> Result<Store, Error> {
         if !valid_user(user) {
             return Err(Error::BadInput("user"));
+        }
+        if tpm_enrolled && recovery.is_none() {
+            return Err(Error::RecoveryRequired);
         }
         if dir.join("header").exists() {
             return Err(Error::Exists);
@@ -262,6 +309,10 @@ impl Store {
         fs::DirBuilder::new().recursive(true).mode(0o700).create(dir.join("groups"))?;
         let master = LockedBuf::random(KEY_LEN)?;
         let hdr_master = seal(&root.0, &aad_master(user), master.as_ref())?;
+        let hdr_recovery = match recovery {
+            Some(rec) => seal(&rec.0, &aad_recovery(user), master.as_ref())?,
+            None => Vec::new(),
+        };
         let mut hdr_class = Vec::new();
         let mut afu_init: Option<LockedBuf> = None;
         for c in Class::ALL {
@@ -281,6 +332,10 @@ impl Store {
             hdr_class,
             rollback_counter: 0,
             hdr_rollback,
+            tpm_enrolled,
+            hdr_recovery,
+            rec_pub,
+            persona_secrets: HashMap::new(),
             master: None,
             afu: None,
             wu: None,
@@ -297,10 +352,12 @@ impl Store {
         let bytes = read_capped(&dir.join("header"), 4096)?;
         let mut r = Reader::new(&bytes);
         let magic = r.raw(8)?;
-        let is_v2 = if magic == HEADER_MAGIC_V2 {
-            true
+        let version = if magic == HEADER_MAGIC_V3 {
+            3u8
+        } else if magic == HEADER_MAGIC_V2 {
+            2u8
         } else if magic == HEADER_MAGIC {
-            false
+            1u8
         } else {
             return Err(Error::Corrupt("header magic"));
         };
@@ -321,7 +378,7 @@ impl Store {
             }
             hdr_class.push((c, r.bytes(NONCE_LEN + KEY_LEN + TAG_LEN)?.to_vec()));
         }
-        let (rollback_counter, hdr_rollback) = if is_v2 {
+        let (rollback_counter, hdr_rollback) = if version >= 2 {
             let c = r.u64()?;
             let sealed = r.bytes(ROLLBACK_SEALED_LEN)?.to_vec();
             if sealed.len() != ROLLBACK_SEALED_LEN {
@@ -331,6 +388,26 @@ impl Store {
         } else {
             (0, Vec::new())
         };
+        let (tpm_enrolled, hdr_recovery, rec_pub) = if version >= 3 {
+            let tpm_flag = r.u8()?;
+            let tpm_enrolled = match tpm_flag {
+                0 => false,
+                1 => true,
+                _ => return Err(Error::Corrupt("tpm flag")),
+            };
+            let hdr_recovery = r.bytes(RECOVERY_SEALED_LEN)?.to_vec();
+            if !hdr_recovery.is_empty() && hdr_recovery.len() != RECOVERY_SEALED_LEN {
+                return Err(Error::Corrupt("recovery tag length"));
+            }
+            let rec_pub = match r.u8()? {
+                0 => None,
+                1 => Some(r.array::<32>()?),
+                _ => return Err(Error::Corrupt("rec_pub flag")),
+            };
+            (tpm_enrolled, hdr_recovery, rec_pub)
+        } else {
+            (false, Vec::new(), None)
+        };
         r.end()?;
         Ok(Store {
             dir: dir.into(),
@@ -339,6 +416,10 @@ impl Store {
             hdr_class,
             rollback_counter,
             hdr_rollback,
+            tpm_enrolled,
+            hdr_recovery,
+            rec_pub,
+            persona_secrets: HashMap::new(),
             master: None,
             afu: None,
             wu: None,
@@ -349,7 +430,9 @@ impl Store {
 
     fn write_header(&self) -> Result<(), Error> {
         let mut w = Writer::new();
-        if self.hdr_rollback.is_empty() {
+        if self.tpm_enrolled || !self.hdr_recovery.is_empty() || self.rec_pub.is_some() {
+            w.raw(HEADER_MAGIC_V3);
+        } else if self.hdr_rollback.is_empty() {
             w.raw(HEADER_MAGIC);
         } else {
             w.raw(HEADER_MAGIC_V2);
@@ -361,11 +444,58 @@ impl Store {
             w.u8(*c as u8);
             w.bytes(s);
         }
-        if !self.hdr_rollback.is_empty() {
+        if self.tpm_enrolled || !self.hdr_recovery.is_empty() || self.rec_pub.is_some() || !self.hdr_rollback.is_empty() {
             w.u64(self.rollback_counter);
             w.bytes(&self.hdr_rollback);
         }
+        if self.tpm_enrolled || !self.hdr_recovery.is_empty() || self.rec_pub.is_some() {
+            w.u8(u8::from(self.tpm_enrolled));
+            w.bytes(&self.hdr_recovery);
+            match self.rec_pub {
+                None => w.u8(0),
+                Some(pk) => {
+                    w.u8(1);
+                    w.raw(&pk);
+                }
+            }
+        }
         write_atomic(&self.dir.join("header"), &w.buf)
+    }
+
+    /// Whether this store has a Vestibulum recovery-wrapped master key backup.
+    pub fn has_recovery(&self) -> bool {
+        !self.hdr_recovery.is_empty()
+    }
+
+    /// Whether this store was enrolled with a TPM user secret.
+    pub fn is_tpm_enrolled(&self) -> bool {
+        self.tpm_enrolled
+    }
+
+    /// Optional X25519 recovery public key for persona wrapping-secret recovery.
+    pub fn recovery_pubkey(&self) -> Option<[u8; 32]> {
+        self.rec_pub
+    }
+
+    /// Verify that `root` unwraps the master key without mutating store state.
+    pub fn verify_root(&self, root: &RootKey) -> Result<(), Error> {
+        open(&root.0, &aad_master(&self.user), &self.hdr_master).map(|_| ()).map_err(|e| match e {
+            Error::Unsealed => Error::WrongRootKey,
+            e => e,
+        })
+    }
+
+    /// Verify that `recovery` unwraps the recovery-backed master key without mutating store state.
+    pub fn verify_recovery(&self, recovery: &RootKey) -> Result<(), Error> {
+        if self.hdr_recovery.is_empty() {
+            return Err(Error::RecoveryRequired);
+        }
+        open(&recovery.0, &aad_recovery(&self.user), &self.hdr_recovery)
+            .map(|_| ())
+            .map_err(|e| match e {
+                Error::Unsealed => Error::WrongRootKey,
+                e => e,
+            })
     }
 
     /// Monotonic rollback counter recorded in this store's header.
@@ -402,6 +532,27 @@ impl Store {
         Ok(())
     }
 
+    /// Re-anchor the rollback counter to `counter` after TPM-loss recovery and
+    /// re-enrolment on a replacement TPM (`tpm-boot.md` §4.2, §4.4).
+    ///
+    /// Requires the store to be `Unlocked` (having authenticated via recovery).
+    pub fn reset_rollback_counter(&mut self, counter: u64) -> Result<(), Error> {
+        if self.master.is_none() {
+            return Err(Error::Locked);
+        }
+        let afu = self.afu.as_ref().ok_or(Error::Locked)?;
+        let sealed = seal(afu, &aad_rollback(&self.user, counter), &counter.to_le_bytes())?;
+        let prev_counter = self.rollback_counter;
+        let prev_hdr = std::mem::replace(&mut self.hdr_rollback, sealed);
+        self.rollback_counter = counter;
+        if let Err(e) = self.write_header() {
+            self.rollback_counter = prev_counter;
+            self.hdr_rollback = prev_hdr;
+            return Err(e);
+        }
+        Ok(())
+    }
+
     fn sealed_class(&self, c: Class) -> &[u8] {
         &self.hdr_class.iter().find(|(k, _)| *k == c).expect("all classes present").1
     }
@@ -409,6 +560,58 @@ impl Store {
     /// Unlock with the root key. A wrong key is `WrongRootKey` and changes
     /// nothing.
     pub fn unlock(&mut self, root: &RootKey) -> Result<(), Error> {
+        self.unlock_with_personas(root, &HashMap::new())
+    }
+
+    fn clone_persona_secrets(
+        persona_secrets: &HashMap<String, LockedBuf>,
+    ) -> Result<HashMap<String, LockedBuf>, Error> {
+        let mut cloned = HashMap::with_capacity(persona_secrets.len());
+        for (p, sec) in persona_secrets {
+            if sec.len() != KEY_LEN {
+                return Err(Error::BadInput("persona secret length"));
+            }
+            cloned.insert(p.clone(), LockedBuf::from_slice(sec.as_ref())?);
+        }
+        Ok(cloned)
+    }
+
+    fn install_unlocked_keys(
+        &mut self,
+        master: LockedBuf,
+        afu: LockedBuf,
+        wu: LockedBuf,
+        persona_secrets: HashMap<String, LockedBuf>,
+    ) -> Result<(), Error> {
+        let prev_master = self.master.take();
+        let prev_afu = self.afu.take();
+        let prev_wu = self.wu.take();
+        let prev_secrets = std::mem::take(&mut self.persona_secrets);
+        let prev_groups = std::mem::take(&mut self.groups);
+        let prev_by_item = std::mem::take(&mut self.by_item);
+
+        self.persona_secrets = persona_secrets;
+        self.master = Some(master);
+        self.afu = Some(afu);
+        self.wu = Some(wu);
+        if let Err(e) = self.load_groups() {
+            self.master = prev_master;
+            self.afu = prev_afu;
+            self.wu = prev_wu;
+            self.persona_secrets = prev_secrets;
+            self.groups = prev_groups;
+            self.by_item = prev_by_item;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Unlock with the root key and per-persona TPM wrapping secrets (`tpm-boot.md` §4.5).
+    pub fn unlock_with_personas(
+        &mut self,
+        root: &RootKey,
+        persona_secrets: &HashMap<String, LockedBuf>,
+    ) -> Result<(), Error> {
         let master = open(&root.0, &aad_master(&self.user), &self.hdr_master).map_err(|e| match e {
             Error::Unsealed => Error::WrongRootKey,
             e => e,
@@ -421,10 +624,51 @@ impl Store {
                 return Err(Error::Unsealed);
             }
         }
-        self.master = Some(master);
-        self.afu = Some(afu);
-        self.wu = Some(wu);
-        self.load_groups()
+        let cloned_secrets = Self::clone_persona_secrets(persona_secrets)?;
+        self.install_unlocked_keys(master, afu, wu, cloned_secrets)
+    }
+
+    /// Recover access via Vestibulum's recovery key after TPM loss or forgotten passcode,
+    /// rewrapping `hdr_master` under `new_root` and unlocking with `persona_secrets`.
+    pub fn recover_root_with_personas(
+        &mut self,
+        recovery: &RootKey,
+        new_root: &RootKey,
+        tpm_enrolled: bool,
+        rec_pub: Option<[u8; 32]>,
+        persona_secrets: &HashMap<String, LockedBuf>,
+    ) -> Result<(), Error> {
+        if self.hdr_recovery.is_empty() {
+            return Err(Error::RecoveryRequired);
+        }
+        let master = open(&recovery.0, &aad_recovery(&self.user), &self.hdr_recovery).map_err(|e| match e {
+            Error::Unsealed => Error::WrongRootKey,
+            e => e,
+        })?;
+        let afu = open(&master, &aad_class(&self.user, Class::AfterFirstUnlock), self.sealed_class(Class::AfterFirstUnlock))?;
+        let wu = open(&master, &aad_class(&self.user, Class::WhileUnlocked), self.sealed_class(Class::WhileUnlocked))?;
+        if !self.hdr_rollback.is_empty() {
+            let rb = open(&afu, &aad_rollback(&self.user, self.rollback_counter), &self.hdr_rollback)?;
+            if rb.as_ref() != self.rollback_counter.to_le_bytes() {
+                return Err(Error::Unsealed);
+            }
+        }
+        let cloned_secrets = Self::clone_persona_secrets(persona_secrets)?;
+        let prev_master = self.hdr_master.clone();
+        let prev_enrolled = self.tpm_enrolled;
+        let prev_pub = self.rec_pub;
+        self.hdr_master = seal(&new_root.0, &aad_master(&self.user), master.as_ref())?;
+        self.tpm_enrolled = tpm_enrolled;
+        if rec_pub.is_some() {
+            self.rec_pub = rec_pub;
+        }
+        if let Err(e) = self.write_header() {
+            self.hdr_master = prev_master;
+            self.tpm_enrolled = prev_enrolled;
+            self.rec_pub = prev_pub;
+            return Err(e);
+        }
+        self.install_unlocked_keys(master, afu, wu, cloned_secrets)
     }
 
     /// Lock: evict the master and while-unlocked keys, and forget the
@@ -436,6 +680,8 @@ impl Store {
         self.groups.retain(|_, g| g.class == Class::AfterFirstUnlock);
         let groups = &self.groups;
         self.by_item.retain(|_, gid| groups.contains_key(gid));
+        self.persona_secrets
+            .retain(|p, _| self.groups.values().any(|g| &g.persona == p));
     }
 
     pub fn state(&self) -> LockState {
@@ -452,6 +698,55 @@ impl Store {
         let master = open(&old.0, &aad_master(&self.user), &self.hdr_master).map_err(|_| Error::WrongRootKey)?;
         self.hdr_master = seal(&new.0, &aad_master(&self.user), master.as_ref())?;
         self.write_header()
+    }
+
+    /// Whether a per-persona wrapping secret is loaded for `persona`.
+    pub fn has_persona_secret(&self, persona: &str) -> bool {
+        self.persona_secrets.contains_key(persona)
+    }
+
+    /// Install or replace `persona`'s wrapping secret (re-wrapping any existing
+    /// groups of `persona` in memory and on disk).
+    pub fn rotate_persona_secret(&mut self, persona: &str, new_secret: LockedBuf) -> Result<(), Error> {
+        if !valid_persona(persona) {
+            return Err(Error::BadInput("persona"));
+        }
+        if new_secret.len() != KEY_LEN {
+            return Err(Error::BadInput("persona secret length"));
+        }
+        if self.master.is_none() {
+            return Err(Error::Locked);
+        }
+        let gids: Vec<[u8; 16]> = self
+            .groups
+            .iter()
+            .filter(|(_, g)| g.persona == persona)
+            .map(|(k, _)| *k)
+            .collect();
+        let old_secret = self.persona_secrets.get(persona);
+        let mut updates: Vec<([u8; 16], Vec<u8>)> = Vec::with_capacity(gids.len());
+        for gid in &gids {
+            let g = &self.groups[gid];
+            let ck = self.class_key_for_meta(g.class)?;
+            let old_wrap = effective_class_key(ck.key(), old_secret)?;
+            let plain = open(&old_wrap, &aad_group(&self.user, gid, g.class), &g.sealed_hdr)?;
+            let new_wrap = effective_class_key(ck.key(), Some(&new_secret))?;
+            let new_hdr = seal(&new_wrap, &aad_group(&self.user, gid, g.class), plain.as_ref())?;
+            updates.push((*gid, new_hdr));
+        }
+        let mut prev_hdrs: Vec<([u8; 16], Vec<u8>)> = Vec::with_capacity(updates.len());
+        for (gid, new_hdr) in updates {
+            let old_hdr = std::mem::replace(&mut self.groups.get_mut(&gid).unwrap().sealed_hdr, new_hdr);
+            prev_hdrs.push((gid, old_hdr));
+            if let Err(e) = self.write_group(&gid) {
+                for (pgid, phdr) in prev_hdrs {
+                    self.groups.get_mut(&pgid).unwrap().sealed_hdr = phdr;
+                }
+                return Err(e);
+            }
+        }
+        self.persona_secrets.insert(persona.to_string(), new_secret);
+        Ok(())
     }
 
     // ── keys ─────────────────────────────────────────────────────────────
@@ -482,7 +777,8 @@ impl Store {
     }
 
     fn data_key(&self, gid: &[u8; 16], g: &Group, ck: &LockedBuf) -> Result<LockedBuf, Error> {
-        let plain = open(ck, &aad_group(&self.user, gid, g.class), &g.sealed_hdr)?;
+        let wrap = effective_class_key(ck, self.persona_secrets.get(&g.persona))?;
+        let plain = open(&wrap, &aad_group(&self.user, gid, g.class), &g.sealed_hdr)?;
         let mut r = Reader::new(plain.as_ref());
         let _persona = r.str(caps::PERSONA)?;
         let _recipient = Recipient::decode(&mut r)?;
@@ -537,7 +833,30 @@ impl Store {
             Err(Error::Locked) => return Ok((gid, None)),
             Err(e) => return Err(e),
         };
-        let plain = open(ck.key(), &aad_group(&self.user, &gid, class), &sealed_hdr)?;
+        let aad = aad_group(&self.user, &gid, class);
+        let mut decrypted: Option<LockedBuf> = None;
+        for (p_name, p_sec) in &self.persona_secrets {
+            let wrap = effective_class_key(ck.key(), Some(p_sec))?;
+            if let Ok(plain) = open(&wrap, &aad, &sealed_hdr) {
+                let mut hr = Reader::new(plain.as_ref());
+                if hr.str(caps::PERSONA).ok() == Some(p_name.as_str()) {
+                    decrypted = Some(plain);
+                    break;
+                }
+            }
+        }
+        let plain = match decrypted {
+            Some(p) => p,
+            None => {
+                let p = open(ck.key(), &aad, &sealed_hdr)?;
+                let mut hr = Reader::new(p.as_ref());
+                let persona = hr.str(caps::PERSONA)?;
+                if self.persona_secrets.contains_key(persona) {
+                    return Err(Error::Unsealed);
+                }
+                p
+            }
+        };
         let mut hr = Reader::new(plain.as_ref());
         let persona = hr.str(caps::PERSONA)?.to_string();
         let recipient = Recipient::decode(&mut hr)?;
@@ -594,7 +913,8 @@ impl Store {
         plain.as_mut()[..w.buf.len()].copy_from_slice(&w.buf);
         plain.as_mut()[w.buf.len()..].copy_from_slice(dk.as_ref());
         let ck = self.class_key_for_meta(class)?;
-        let sealed_hdr = seal(ck.key(), &aad_group(&self.user, &gid, class), plain.as_ref())?;
+        let wrap = effective_class_key(ck.key(), self.persona_secrets.get(persona))?;
+        let sealed_hdr = seal(&wrap, &aad_group(&self.user, &gid, class), plain.as_ref())?;
         drop(ck);
         self.groups.insert(
             gid,
@@ -955,6 +1275,7 @@ impl Store {
             fs::remove_file(self.dir.join("groups").join(hex16(gid)))?;
         }
         File::open(self.dir.join("groups"))?.sync_all()?;
+        self.persona_secrets.remove(persona);
         Ok(n)
     }
 

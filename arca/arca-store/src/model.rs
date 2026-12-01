@@ -100,6 +100,10 @@ pub enum Kind {
     SmimeRsaKey = 0x106,
     /// Dedicated legacy receive-only RSA key.
     SmimeLegacyRsaKey = 0x107,
+    /// Device-bound session credential (DBSC) P-256 signing key (`tpm-boot.md` §4.5).
+    DbscKey = 0x108,
+    /// Device-bound WebAuthn passkey (P-256, non-exportable, TPM-resident when TPM present).
+    DeviceBoundP256 = 0x109,
 }
 
 impl Kind {
@@ -124,6 +128,8 @@ impl Kind {
             0x105 => TlsClientKey,
             0x106 => SmimeRsaKey,
             0x107 => SmimeLegacyRsaKey,
+            0x108 => DbscKey,
+            0x109 => DeviceBoundP256,
             _ => return Err(Error::Corrupt("unknown kind")),
         })
     }

@@ -124,7 +124,8 @@ pub mod op {
     /// (tessera-encryption.md §7.4); only `VK_ADOPT` redeems it.
     pub const HOLD_FOR_RECOVERY: u8 = 2;
 
-    /// `str user | root[32]` → nothing. First login: make the user's store.
+    /// `str user | root[32] [| recovery[32]]` → nothing. First login: make
+    /// the user's store. On TPM-enrolled machines `recovery[32]` is required.
     pub const V_CREATE: u16 = 0x40;
     /// `str user | root[32]` → nothing.
     pub const V_UNLOCK: u16 = 0x41;
@@ -138,6 +139,12 @@ pub mod op {
     /// Vestibulum derives this user's root key without a TPM. Made on first
     /// ask. Not secret, but only Vestibulum may ask (it tells who has a store).
     pub const V_KDF: u16 = 0x45;
+    /// `str user | recovery[32] | new_a[32]` → nothing. Recover access using
+    /// Vestibulum's recovery key and re-enroll on the current TPM (`tpm-boot.md` §4.2).
+    pub const V_RECOVER: u16 = 0x46;
+    /// `str user | str persona` → nothing. Rotate a persona's TPM wrapping
+    /// secret (`tpm-boot.md` §4.5).
+    pub const V_ROTATE_PERSONA: u16 = 0x47;
 
     /// The user, in Arca's trusted UI, grants an app-held item to its app:
     /// `str user | publisher[32] | str app_id | id[16]` → nothing.
@@ -254,6 +261,17 @@ pub mod broker_op {
     pub const W_HANDLE_FOR: u16 = 0x76;
     /// Signed web broker: handle[16] → the PKCE authorization URL once.
     pub const W_MAIL_SIGN_IN: u16 = 0x77;
+    /// DBSC (`tpm-boot.md` §4.5): `endpoint | str partition | str session_id`
+    /// → `id[16] | pubkey_sec1[65]`. Creates a device-bound P-256 signing key
+    /// (TPM-resident when TPM present; refused on known-bad firmware).
+    pub const W_DBSC_CREATE: u16 = 0x78;
+    /// DBSC: `endpoint | str partition | id[16] | bytes challenge` →
+    /// `bytes signature_der` (ECDSA over SHA-256(challenge), signed inside TPM).
+    pub const W_DBSC_SIGN: u16 = 0x79;
+    /// DBSC: `endpoint | str partition | id[16]` → `pubkey_sec1[65]`.
+    pub const W_DBSC_PUBKEY: u16 = 0x7A;
+    /// DBSC: `endpoint | str partition | id[16]` → nothing.
+    pub const W_DBSC_DELETE: u16 = 0x7B;
     pub const ACCOUNT_PASSKEY: u8 = 1;
     pub const ACCOUNT_PASSWORD: u8 = 2;
     pub const ACCOUNTS_MAX: usize = 16;
@@ -284,9 +302,10 @@ pub mod broker_op {
 /// after its `VERIFY_USER` succeeded.
 pub mod sigillum_op {
     /// `str user | str rp_id | bytes user_handle (1..=64) | str name | str
-    /// display_name | u8 uv` → `id[16] | bytes auth_data` (with the
-    /// attested credential data). A passkey for the same RP and user
-    /// handle is replaced, as platform authenticators do.
+    /// display_name | u8 uv [| u8 device_bound]` → `id[16] | bytes auth_data`
+    /// (with the attested credential data). A passkey for the same RP and user
+    /// handle is replaced, as platform authenticators do. When `device_bound == 1`,
+    /// creates a TPM-resident P-256 key (`BE = 0`, refused on known-bad firmware).
     pub const P_CREATE: u16 = 0x90;
     /// `str user | str rp_id | id[16] | u8 uv | client_data_hash[32]` →
     /// `bytes auth_data | bytes signature (DER) | bytes user_handle`.
@@ -406,6 +425,10 @@ pub mod volume_op {
     /// item of the persona, of every recipient and class, goes with its
     /// group's data key. portcullisd had Sigillum verify the removal.
     pub const PERSONA_DESTROY: u16 = 0xBA;
+    /// `owner` (user | persona) → nothing: rotate a persona's TPM wrapping
+    /// secret (`tpm-boot.md` §4.5, `tessera-encryption.md` §9). Only
+    /// `atrium-volumes` or `dispensatord`, user store unlocked.
+    pub const PERSONA_ROTATE: u16 = 0xBB;
     pub const SLOT_LEN: usize = crate::recovery::SLOT_LEN;
     pub const CODE_MAX: usize = 64;
     /// Longest label.
@@ -590,6 +613,12 @@ pub mod status {
     pub const UNSUPPORTED: u8 = 12;
     /// Vestibulum only: this user has no store yet (V_CREATE it).
     pub const NO_STORE: u8 = 13;
+    /// TPM dictionary-attack lockout is active (`TPM_RC_LOCKOUT`).
+    pub const TPM_LOCKOUT: u8 = 14;
+    /// A TPM-enrolled user store requires a Vestibulum recovery key.
+    pub const RECOVERY_REQUIRED: u8 = 15;
+    /// TPM firmware advisory refuses device-bound signing keys (§4.6).
+    pub const TPM_FIRMWARE_UNTRUSTED: u8 = 16;
 }
 
 /// Read one frame into locked memory. `Ok(None)` at a clean end of stream.
