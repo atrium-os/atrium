@@ -1146,7 +1146,26 @@ fn vsdx_export_preserves_inert_parts_in_vsdm_strips_in_vsdx_and_pdf_tiles_cleanl
     assert!(!enc_vsdx.starts_with(b"PK\x03\x04"), "protected .vsdx must be encrypted");
     assert_eq!(&enc_vsdx[..8], b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1");
 
-    // 5. Real officina-pdf vector export: FitToPage, ActualSize, and multi-sheet PosterTile.
+    // 5. Export .odg (uncompressed ODF 1.3 mimetype + content.xml) and password-protected .odg (ODF encryption).
+    let odg = encode(&doc, Format::Odg, &fonts).expect("encode .odg");
+    assert!(odg.starts_with(b"PK\x03\x04"), ".odg must be a ZIP package");
+    assert!(
+        odg.windows(b"application/vnd.oasis.opendocument.graphics".len())
+            .any(|w| w == b"application/vnd.oasis.opendocument.graphics"),
+        ".odg must store uncompressed ODF graphics mimetype"
+    );
+    assert!(odg.windows(b"content.xml".len()).any(|w| w == b"content.xml"));
+
+    let mut protected_odg_doc = Doc::from_diagram("secret.odg", doc.diagram.clone());
+    protected_odg_doc.protection = Some(Protection::new("odf-s3cr3t"));
+    let enc_odg = encode(&protected_odg_doc, Format::Odg, &fonts).expect("encode encrypted .odg");
+    assert!(enc_odg.starts_with(b"PK\x03\x04"), "protected .odg remains an ODF encrypted ZIP");
+    assert!(
+        !enc_odg.windows(b"Ingress".len()).any(|w| w == b"Ingress"),
+        "protected .odg must encrypt content.xml (no plaintext shape text)"
+    );
+
+    // 6. Real officina-pdf vector export: FitToPage, ActualSize, and multi-sheet PosterTile.
     let pdf_default = encode(&doc, Format::Pdf, &fonts).expect("encode .pdf");
     assert!(pdf_default.starts_with(b"%PDF-1.7"));
     assert!(pdf_default.ends_with(b"%%EOF\n"));

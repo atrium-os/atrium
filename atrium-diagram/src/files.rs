@@ -8,6 +8,7 @@ use std::sync::mpsc;
 
 use officina_convert::crypt::CryptError;
 use officina_convert::launch::ConvertError;
+use officina_convert::odg;
 use officina_convert::sealed::{self, Protection};
 use officina_convert::vsdx::{self, VsdxKind};
 use officina_diagram::draw::DrawOptions;
@@ -361,12 +362,12 @@ pub fn encode(doc: &Doc, format: Format, fonts: &dyn Fonts) -> io::Result<Vec<u8
             }
         }
         Format::Odg => {
-            // Wave 3 wire hook: wire `officina_convert::odg::write` (+ `launch::protect` if protected)
-            // once `odg-svg-converter` lands in `officina-convert`.
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "OpenDocument .odg export wires in Wave 3 (use .odiagram, .svg, .png, or .pdf for now)",
-            ))
+            let raw = odg::write(&doc.diagram, Vec::new())?;
+            match &doc.protection {
+                Some(p) => officina_convert::launch::protect("odg", &raw, &p.password)
+                    .map_err(|e| io::Error::other(e.to_string())),
+                None => Ok(raw),
+            }
         }
         Format::Other => doc.stored_native(),
     }

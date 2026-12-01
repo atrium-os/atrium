@@ -285,7 +285,7 @@ impl officina_text::diagram::DiagramRenderer for WriteDiagramRenderer {
         };
 
         let opts = officina_diagram::draw::DrawOptions {
-            for_print: false,
+            for_print: true,
             include_background: true,
             page_fill: None,
         };
