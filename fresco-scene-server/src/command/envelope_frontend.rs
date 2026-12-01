@@ -36,7 +36,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use aqueduct::{Message, MessageKind};
+use aqueduct::Message;
 use fresco_protocol::{
     control, decode, encode, scene_ops,
     SceneNodeClearPayload,
@@ -47,8 +47,8 @@ use fresco_protocol::{
     WindowRequestClosePayload, WindowPresentPayload, WindowFocusParentPayload,
     WindowPresentDamagePayload, DamageRect,
     FontOpenPayload, FontOpenResponse, FontClosePayload, TextRunInstallPayload,
-    TextMeasurePayload, TextMeasureResponse, DisplayInfoResponse,
-    WmSurfaceInfo, WmEnumerateReply, WmRole, WmRect,
+    TextMeasurePayload, TextMeasureResponse,
+    WmSurfaceInfo, WmEnumerateReply, WmRect,
     WmDeclareLayoutPayload, WmSetRenderingPayload,
 };
 use aqueduct::envelope::flag;
@@ -2286,6 +2286,7 @@ fn anchor_to_device(a: [f32; 4], scale_milli: u32) -> [f32; 4] {
 
 #[cfg(test)]
 mod tests {
+    use aqueduct::MessageKind;
     use super::*;
     use fresco_protocol::*;
 

@@ -404,7 +404,15 @@ fn cmd_courier(sock_path: &Path, trigger: PathBuf) {
         let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755));
     }
     let _ = std::fs::remove_file(sock_path);
-    let listener = UnixListener::bind(sock_path).expect("bind courierd sock");
+    // SAFETY: Process-wide umask change restricts the newly bound socket inode
+    // to 0o600 atomically before restore; `cmd_courier` is single-threaded here.
+    let old_umask = unsafe { libc::umask(0o177) };
+    let bind_res = UnixListener::bind(sock_path);
+    // SAFETY: Restores the caller's original umask immediately after bind(2).
+    unsafe {
+        libc::umask(old_umask);
+    }
+    let listener = bind_res.expect("bind courierd sock");
     std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o600)).expect("chmod sock");
     eprintln!("notify_reply_fixture: courier listening on {}", sock_path.display());
 

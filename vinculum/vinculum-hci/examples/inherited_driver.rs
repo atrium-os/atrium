@@ -37,8 +37,15 @@ fn main() {
     let exec_args = &rest[3..];
 
     let _ = std::fs::remove_file(sock_path);
-    let listener = UnixListener::bind(sock_path)
-        .unwrap_or_else(|e| die(&format!("bind {sock_path}: {e}")));
+    // SAFETY: Create the socket node 0o600 (root-only) atomically at bind(2)
+    // before setting group ownership and opening group permissions to 0o660.
+    let old_umask = unsafe { libc::umask(0o177) };
+    let bind_res = UnixListener::bind(sock_path);
+    // SAFETY: Restores the process umask immediately after bind(2).
+    unsafe {
+        libc::umask(old_umask);
+    }
+    let listener = bind_res.unwrap_or_else(|e| die(&format!("bind {sock_path}: {e}")));
     let c_path = CString::new(Path::new(sock_path).as_os_str().as_bytes())
         .unwrap_or_else(|_| die("NUL in socket path"));
     // SAFETY: `c_path` is a valid NUL-terminated string; uid 0 owns the root-published socket.

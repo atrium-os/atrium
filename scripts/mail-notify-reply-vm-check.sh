@@ -48,7 +48,13 @@ cleanup() {
         rm -f /etc/atrium/volumes.policy.toml
     fi
 }
-trap cleanup EXIT
+on_exit() {
+    cleanup
+    case "${work:-}" in
+        */mail-notify-reply-work.*) rm -rf "$work" ;;
+    esac
+}
+trap on_exit EXIT
 
 ensure_user() {
     id "$1" >/dev/null 2>&1 || pw useradd "$1" -u "$2" -d /nonexistent -s /usr/sbin/nologin

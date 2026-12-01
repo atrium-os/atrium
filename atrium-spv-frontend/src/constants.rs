@@ -466,7 +466,12 @@ fn translate_spec_constant_op(
             if b == 0 { 0 } else { (a % b) as i64 }
         })?,
         SpvOp::SNegate => {
-            let a = load_i64(operand_ids[0])?;
+            let Some(&op0) = operand_ids.first() else {
+                return Err(FrontendError::Malformed(
+                    "SpecConstantOp SNegate needs ≥1 operand, got 0".into(),
+                ));
+            };
+            let a = load_i64(op0)?;
             wrap((a as i32).wrapping_neg() as i64, kind)
         }
         SpvOp::BitwiseAnd => bin_int(&|a, b| (a as u32 & b as u32) as i64)?,
@@ -493,7 +498,12 @@ fn translate_spec_constant_op(
         SpvOp::LogicalEqual    => cmp(&|a, b| (a != 0) == (b != 0))?,
         SpvOp::LogicalNotEqual => cmp(&|a, b| (a != 0) != (b != 0))?,
         SpvOp::LogicalNot => {
-            let a = load_i64(operand_ids[0])?;
+            let Some(&op0) = operand_ids.first() else {
+                return Err(FrontendError::Malformed(
+                    "SpecConstantOp LogicalNot needs ≥1 operand, got 0".into(),
+                ));
+            };
+            let a = load_i64(op0)?;
             wrap(if a == 0 { 1 } else { 0 }, IntKind::I32)
         }
         SpvOp::Select => {
@@ -726,5 +736,28 @@ mod tests {
         assert_eq!(get_val(smod), 2);
         assert_eq!(get_val(srl), (0x8000_0008u32 >> 2) as i64);
         assert_eq!(get_val(sra), (-7i32 >> 2) as i64);
+    }
+
+    #[test]
+    fn spec_constant_op_unary_missing_operand_errors() {
+        for sub_op in [SpvOp::SNegate, SpvOp::LogicalNot] {
+            let mut b = Builder::new();
+            b.set_version(1, 3);
+            b.memory_model(
+                rspirv::spirv::AddressingModel::Logical,
+                rspirv::spirv::MemoryModel::GLSL450,
+            );
+            let i32_ty = b.type_int(32, 1);
+            b.spec_constant_op(i32_ty, sub_op);
+            let module = b.module();
+            let types = TypeContext::build(&module).expect("types");
+            let err = ConstantContext::build(&module, &types)
+                .err()
+                .expect("expected Malformed error on 0-operand unary SpecConstantOp");
+            assert!(
+                matches!(err, FrontendError::Malformed(_)),
+                "expected FrontendError::Malformed for {sub_op:?}, got {err:?}"
+            );
+        }
     }
 }
