@@ -424,7 +424,8 @@ LS=/atrium/sockets/limen/limend.sock
 # Navigator instance's).
 NS="/atrium/sockets/navigator/[0-9]*.sock"
 g "mkdir -p /atrium/sockets/fresco /atrium/sockets/fresco-activation /atrium/sockets/fresco-chrome /atrium/sockets/limen /atrium/sockets/navigator \
-      /atrium/sockets/navigator-page /atrium/sockets/arca /atrium/sockets/arca-courier /atrium/sockets/opifex
+      /atrium/sockets/navigator-page /atrium/sockets/arca /atrium/sockets/arca-courier /atrium/sockets/opifex \
+      /atrium/sockets/audio /atrium/sockets/sigillum
    chown _frescod /atrium/sockets/fresco /atrium/sockets/fresco-activation /atrium/sockets/fresco-chrome; chown _limen /atrium/sockets/limen
    rm -f /atrium/sockets/navigator/*.sock /atrium/sockets/navigator-page/*.sock
    # Bound by the Navigator's per-app uid, which portcullisd allocates at its
@@ -495,10 +496,17 @@ NAVTEST=$(g "id -u navtest" | tr -d '\r')
 g "grep -q \"^$NUID navtest org.atrium.navigator\" /var/run/atrium/app-registry" && ok "the launch registry names it (navtest, org.atrium.navigator)" || bad "registry: $(g "grep -a navigator /var/run/atrium/app-registry")"
 NM=$(g "mount -p | awk '{print \$2}' | grep -E \"/jails/[^/]*navigator[^/.]*/\" | grep -v -e '/dev\$' -e '/tmp\$' | sed 's#.*/atrium/sockets/#sockets/#' | sort | tr '\n' ' '" | tr -d '\r')
 echo "  navigator jail mounts: $NM"
-for d in navigator navigator-page fresco-chrome fresco-activation limen portcullis arca arca-courier opifex; do
+for d in navigator navigator-page fresco fresco-chrome fresco-activation limen portcullis arca arca-courier sigillum monstrator opifex clipboard audio opens; do
     echo "$NM" | grep -q "sockets/$d " || bad "no $d socket directory in the Navigator's jail"
 done
-echo "$NM" | grep -qE 'sockets/(fresco|forum|clipboard|audio)( |$)' && bad "the Navigator's jail has a socket it was not given" || ok "the Navigator's jail has its broker's sockets and no others"
+extra=
+for m in $NM; do
+    case "$m" in
+        sockets/arca|sockets/arca-courier|sockets/audio|sockets/clipboard|sockets/fresco|sockets/fresco-activation|sockets/fresco-chrome|sockets/limen|sockets/monstrator|sockets/navigator|sockets/navigator-page|sockets/opens|sockets/opifex|sockets/portcullis|sockets/sigillum) ;;
+        sockets/*) extra="$extra $m" ;;
+    esac
+done
+[ -n "$extra" ] && bad "the Navigator's jail has a socket it was not given:$extra" || ok "the Navigator's jail has its bundle's sockets and no others"
 # The jail has no ifconfig; its interfaces, as the host sees its vnet.
 VN=$(g "jls -j $NJID vnet 2>&1" | tr -d '\r')
 case "$VN" in new|1) ok "no network: a network stack of its own with nothing in it (vnet $VN)" ;; *) bad "the Navigator's jail is on the host's network stack (vnet '$VN')" ;; esac

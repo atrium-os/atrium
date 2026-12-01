@@ -939,6 +939,7 @@ impl Live {
                 Event::Handed { url, ok, why } => {
                     let note = if ok { format!("handed {url} on") } else { format!("{url} not handed on: {}", why.unwrap_or_default()) };
                     eprintln!("navigator-ui: {note}");
+                    s.more_open = false;
                     s.last_note = Some(note)
                 }
                 Event::Incoming { url, from } => {

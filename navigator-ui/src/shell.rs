@@ -2073,16 +2073,24 @@ impl Shell {
     /// A press on a More row, with frescod's token for the press (Share
     /// and Open with spend it).
     pub fn press_more(&mut self, row: MoreRow, press: Option<navigator_control::Press>, now: f64) {
-        self.more_open = false;
+        // Keep the More menu up until the answer for OpenWith/Share: the
+        // press was in its popup window, and frescod spends it only while
+        // that window still has focus (navigator-ui.md §2.4 / §15.1).
+        if !matches!(row, MoreRow::OpenWith | MoreRow::Share) {
+            self.more_open = false;
+        }
         match row {
             MoreRow::Reading => self.toggle_reading(),
             MoreRow::Share => {
-                self.share(press);
+                if !self.share_with_popups(press, true) {
+                    self.more_open = false;
+                }
             }
             MoreRow::OpenWith => {
                 if self.open_with(press) {
                     self.last_note = Some("open with: asked Monstrator".into());
                 } else {
+                    self.more_open = false;
                     self.last_note = Some("open with: no page shown".into());
                 }
             }
@@ -2102,8 +2110,17 @@ impl Shell {
     /// Share: the page shown, through the system's share sheet, which
     /// spends the press. One sheet at a time; needs a page and a press.
     pub fn share(&mut self, press: Option<navigator_control::Press>) -> bool {
+        self.share_with_popups(press, false)
+    }
+
+    fn share_with_popups(&mut self, press: Option<navigator_control::Press>, keep_more: bool) -> bool {
+        let was_more = self.more_open;
         self.close_popups();
+        if keep_more {
+            self.more_open = was_more;
+        }
         let (Some(press), Some(LivePage::Shown(url)), false) = (press, self.live.as_ref(), self.sharing) else {
+            self.more_open = false;
             self.last_note = Some("share: nothing to share now".into());
             return false;
         };
@@ -2117,6 +2134,7 @@ impl Shell {
     /// The share ended (shared, closed, or failed: `note` says which).
     pub fn shared(&mut self, note: String) {
         self.sharing = false;
+        self.more_open = false;
         self.last_note = Some(note);
     }
 
@@ -3985,12 +4003,32 @@ mod tests {
         assert!(!s.share(Some([3; 16])), "one sheet at a time");
         s.shared("share: shared".into());
         assert!(!s.sharing);
-        // From More, as a narrow window has it.
+        // From More, as a narrow window has it: stays up until share ends so the press keeps focus.
         s.toggle_more();
         assert!(s.more_open);
         s.press_more(MoreRow::Share, Some([4; 16]), 0.0);
-        assert!(!s.more_open && s.sharing);
+        assert!(s.more_open && s.sharing);
         assert!(matches!(s.outbox.pop(), Some(Out::Share { press: [4, ..], .. })));
+        s.shared("share: shared".into());
+        assert!(!s.more_open && !s.sharing);
+    }
+
+    #[test]
+    fn more_open_stays_up_for_open_with_until_handed() {
+        let mut s = shell();
+        s.toggle_more();
+        assert!(s.more_open);
+        s.press_more(MoreRow::OpenWith, Some([5; 16]), 0.0);
+        assert!(!s.more_open, "no live page shown closes the menu");
+        assert!(s.outbox.is_empty());
+
+        let url = s.store.trail().page().unwrap().url.clone();
+        s.live = Some(LivePage::Shown(url.clone()));
+        s.toggle_more();
+        assert!(s.more_open);
+        s.press_more(MoreRow::OpenWith, Some([6; 16]), 0.0);
+        assert!(s.more_open, "up until Monstrator answers, so the press keeps focus");
+        assert_eq!(s.outbox.pop(), Some(Out::Hand { url, how: navigator_control::Hand::With, press: [6; 16] }));
     }
 
     #[test]
