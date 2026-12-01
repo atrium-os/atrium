@@ -999,18 +999,55 @@ impl<'a> Reader<'a> {
             return None;
         }
         if sh.name == "v:group" {
-            // A group: its first shape, as big as the group.
-            self.rep.note(Kind::Approximate, "grouped VML shapes (the first kept)");
             let style = vml_style(sh.attr("style").unwrap_or(""));
-            let kid = sh.els().find(|e| SHAPES[..6].contains(&e.name.as_str()))?;
-            return self.vml_shape(kid, &style, field);
+            let has_img = sh.els().any(|e| e.child("v:imagedata").is_some());
+            let has_shape = sh.els().any(|e| SHAPES[..6].contains(&e.name.as_str()) && e.child("v:imagedata").is_none());
+            if has_img && !has_shape {
+                self.rep.note(Kind::Approximate, "grouped VML shapes (the first kept)");
+                let kid = sh.els().find(|e| SHAPES[..6].contains(&e.name.as_str()))?;
+                return self.vml_shape(kid, &style, field);
+            }
+            let len = |k: &str| style.get(k).and_then(|v| vml_len(v));
+            let side = |v: Option<i64>| v.unwrap_or(0).clamp(1, MAX_OBJECT_TWIPS as i64) as u32;
+            let (w, h) = (side(len("width")), side(len("height")));
+            let sized = len("width").is_some() && len("height").is_some();
+            if self.in_shape || field.in_margin || !sized {
+                if sh.find("w:txbxContent").is_some() {
+                    let mut b = Vec::new();
+                    all_of(sh, "w:txbxContent", &mut b, 0);
+                    self.rep.note(Kind::Approximate, "text boxes (their text kept after the paragraph)");
+                    self.boxes.extend(b.into_iter().cloned());
+                } else {
+                    self.rep.note(Kind::Dropped, if sized { "VML shapes in headers, footers and shapes" } else { "VML shapes without a size" });
+                }
+                return None;
+            }
+            if self.doc.shapes.next_id() as usize >= officina_text::model::MAX_SHAPES {
+                self.rep.note(Kind::Dropped, "shapes past the limit");
+                return None;
+            }
+            let mut texts = Vec::new();
+            let mut budget = officina_text::model::MAX_GROUP_SHAPES.saturating_sub(1);
+            let sd = self.vml_group(sh, w, h, 0, &mut Vec::new(), &mut texts, &mut budget);
+            if sd.kids.is_empty() {
+                return None;
+            }
+            let Some(id) = self.doc.shapes.add(sd) else {
+                self.rep.note(Kind::Dropped, "shapes past the limit");
+                return None;
+            };
+            for (path, e, f) in texts {
+                self.shape_text.push((id, path, e, f));
+            }
+            let float = if style.get("position").is_some_and(|p| p == "absolute") && !self.in_note { Some(self.vml_float(sh, &style, h)) } else { None };
+            return Some(ObjectRef { image: id, width: w, height: h, float, shape: true });
         }
         let style = vml_style(sh.attr("style").unwrap_or(""));
         self.vml_shape(sh, &style, field)
     }
 
     fn vml_shape(&mut self, sh: &El, style: &HashMap<String, String>, field: &FieldState) -> Option<ObjectRef> {
-        use officina_text::model::{Dash, Geom, ShapeData, ShapeLine, TextAnchor, DEFAULT_INSET, MAX_SHAPES};
+        use officina_text::model::MAX_SHAPES;
         let len = |k: &str| style.get(k).and_then(|v| vml_len(v));
         let side = |v: Option<i64>| v.unwrap_or(0).clamp(1, MAX_OBJECT_TWIPS as i64) as u32;
         let (mut w, mut h) = (side(len("width")), side(len("height")));
@@ -1053,6 +1090,16 @@ impl<'a> Reader<'a> {
             self.rep.note(Kind::Dropped, "shapes past the limit");
             return None;
         }
+        let (sd, txbx) = self.vml_shape_data(sh, style);
+        let id = self.doc.shapes.add(sd)?;
+        if let Some(t) = txbx {
+            self.shape_text.push((id, Vec::new(), t, None));
+        }
+        Some(ObjectRef { image: id, width: w, height: h, float, shape: true })
+    }
+
+    fn vml_shape_data(&mut self, sh: &El, style: &HashMap<String, String>) -> (officina_text::model::ShapeData, Option<El>) {
+        use officina_text::model::{Dash, Geom, ShapeData, ShapeLine, TextAnchor, DEFAULT_INSET};
         let spt = sh.attr("o:spt").and_then(|v| v.parse::<u32>().ok()).or_else(|| sh.attr("type").and_then(|t| t.rsplit("_t").next()).and_then(|n| n.parse().ok()));
         let textbox = sh.child("v:textbox");
         let geom = match sh.name.as_str() {
@@ -1124,27 +1171,111 @@ impl<'a> Reader<'a> {
             }
         }
         // WordArt: its string as the shape's text, centred.
-        let mut word_art = None;
         if let Some(tp) = sh.child("v:textpath") {
             self.rep.note(Kind::Approximate, "WordArt drawn as plain text");
-            word_art = tp.attr("string").map(|s| s.chars().take(1000).collect::<String>());
-        }
-        let txbx = textbox.and_then(|t| t.find("w:txbxContent")).cloned();
-        let id = self.doc.shapes.add(sd)?;
-        if let Some(t) = txbx {
-            self.shape_text.push((id, Vec::new(), t, None));
-        }
-        if let Some(text) = word_art {
-            if let Some(s) = self.doc.shapes.get(id) {
-                let mut s = (**s).clone();
+            if let Some(text) = tp.attr("string").map(|s| s.chars().take(1000).collect::<String>()) {
                 let mut p = officina_text::model::Para::new(self.doc.new_id(), &text, 0);
                 p.props.align = Some(Align::Center);
-                s.paras = vec![p];
-                s.anchor = TextAnchor::Middle;
-                self.doc.shapes.set(id, Some(s));
+                sd.paras = vec![p];
+                sd.anchor = TextAnchor::Middle;
             }
         }
-        Some(ObjectRef { image: id, width: w, height: h, float, shape: true })
+        let txbx = textbox.and_then(|t| t.find("w:txbxContent")).cloned();
+        (sd, txbx)
+    }
+
+    fn vml_group(&mut self, g: &El, w_tw: u32, h_tw: u32, depth: usize, path: &mut Vec<usize>, texts: &mut Vec<(Vec<usize>, El, Option<u32>)>, budget: &mut usize) -> officina_text::model::ShapeData {
+        use officina_text::model::{Geom, ShapeData, ShapeKid, MAX_GROUP_DEPTH};
+        const SHAPES: [&str; 6] = ["v:shape", "v:rect", "v:roundrect", "v:oval", "v:line", "v:image"];
+        let mut sd = ShapeData::new(Geom::preset("rect"));
+        let pair_f = |s: Option<&str>, def: (f64, f64)| -> (f64, f64) {
+            let Some(v) = s else { return def };
+            let mut it = v.split(',').map(|x| x.trim().parse::<f64>().ok().filter(|n| n.is_finite()));
+            match (it.next().flatten(), it.next().flatten()) {
+                (Some(a), Some(b)) => (a, b),
+                _ => def,
+            }
+        };
+        let (ox, oy) = pair_f(g.attr("coordorigin"), (0.0, 0.0));
+        let (cw, ch) = pair_f(g.attr("coordsize"), (1000.0, 1000.0));
+        let (cw, ch) = (if cw.abs() < 1e-6 { 1000.0 } else { cw }, if ch.abs() < 1e-6 { 1000.0 } else { ch });
+        let coord = |ks: &HashMap<String, String>, key: &str, axis_tw: u32, axis_coord: f64| -> Option<f64> {
+            let raw = ks.get(key)?.trim();
+            if raw.find(|c: char| c.is_ascii_alphabetic() || c == '%').is_some() {
+                let tw = vml_len(raw)? as f64;
+                Some(tw * axis_coord / (axis_tw.max(1) as f64))
+            } else {
+                raw.parse::<f64>().ok().filter(|n| n.is_finite())
+            }
+        };
+        let frac = |v: f64, o: f64, e: f64| ((v - o) * 100_000.0 / e).round().clamp(-100_000_000.0, 100_000_000.0) as i32;
+        for k in g.els() {
+            if *budget == 0 {
+                self.rep.note(Kind::Dropped, "shapes past the limit");
+                break;
+            }
+            if k.name == "v:group" {
+                if depth + 1 >= MAX_GROUP_DEPTH {
+                    self.rep.note(Kind::Dropped, "shapes past the limit");
+                    continue;
+                }
+                *budget -= 1;
+                let ks = vml_style(k.attr("style").unwrap_or(""));
+                let lx = coord(&ks, "left", w_tw, cw).unwrap_or(ox);
+                let ty = coord(&ks, "top", h_tw, ch).unwrap_or(oy);
+                let kw = coord(&ks, "width", w_tw, cw).unwrap_or(cw).max(1.0);
+                let kh = coord(&ks, "height", h_tw, ch).unwrap_or(ch).max(1.0);
+                let sub_w_tw = ((kw.abs() / cw.abs()) * w_tw as f64).round().clamp(1.0, MAX_OBJECT_TWIPS as f64) as u32;
+                let sub_h_tw = ((kh.abs() / ch.abs()) * h_tw as f64).round().clamp(1.0, MAX_OBJECT_TWIPS as f64) as u32;
+                path.push(sd.kids.len());
+                let kd = self.vml_group(k, sub_w_tw, sub_h_tw, depth + 1, path, texts, budget);
+                path.pop();
+                sd.kids.push(ShapeKid { x: frac(lx, ox, cw), y: frac(ty, oy, ch), w: frac(kw, 0.0, cw).max(0), h: frac(kh, 0.0, ch).max(0), shape: kd });
+                continue;
+            }
+            if !SHAPES.contains(&k.name.as_str()) {
+                continue;
+            }
+            if k.child("v:imagedata").is_some() {
+                self.rep.note(Kind::Dropped, "pictures and objects in groups of shapes");
+                continue;
+            }
+            let ks = vml_style(k.attr("style").unwrap_or(""));
+            let (mut lx, mut ty, mut kw, mut kh) = (
+                coord(&ks, "left", w_tw, cw).unwrap_or(ox),
+                coord(&ks, "top", h_tw, ch).unwrap_or(oy),
+                coord(&ks, "width", w_tw, cw).unwrap_or(0.0),
+                coord(&ks, "height", h_tw, ch).unwrap_or(0.0),
+            );
+            if k.name == "v:line" {
+                let pt = |attr: &str| -> (f64, f64) {
+                    let v = k.attr(attr).unwrap_or("0,0");
+                    let mut it = v.split(',').map(|x| x.trim());
+                    let parse = |s: Option<&str>, tw: u32, c: f64| s.and_then(|s| {
+                        if s.find(|ch: char| ch.is_ascii_alphabetic() || ch == '%').is_some() {
+                            vml_len(s).map(|t| t as f64 * c / tw.max(1) as f64)
+                        } else {
+                            s.parse::<f64>().ok().filter(|n| n.is_finite())
+                        }
+                    }).unwrap_or(0.0);
+                    (parse(it.next(), w_tw, cw), parse(it.next(), h_tw, ch))
+                };
+                let (a, b) = (pt("from"), pt("to"));
+                lx = a.0.min(b.0);
+                ty = a.1.min(b.1);
+                kw = (b.0 - a.0).abs();
+                kh = (b.1 - a.1).abs();
+            }
+            *budget -= 1;
+            let (kd, txbx) = self.vml_shape_data(k, &ks);
+            path.push(sd.kids.len());
+            if let Some(t) = txbx {
+                texts.push((path.clone(), t, None));
+            }
+            path.pop();
+            sd.kids.push(ShapeKid { x: frac(lx, ox, cw), y: frac(ty, oy, ch), w: frac(kw, 0.0, cw).max(0), h: frac(kh, 0.0, ch).max(0), shape: kd });
+        }
+        sd
     }
 
     /// Where a VML shape with `position:absolute` floats.
@@ -2767,7 +2898,13 @@ impl FieldState {
         self.stack.iter().all(|f| match f.stage {
             Stage::Outside => true,
             Stage::Instr => false,
-            Stage::Result => !(self.in_margin && page_field(&f.instr).is_some()) && !(self.live_ref(&f.instr)) && !(self.live_sequences() && (citation_field(&f.instr).is_some() || xe_field(&f.instr).is_some())) && (f.sequence.is_none() || !self.live_sequences()),
+            Stage::Result => {
+                !(self.in_margin && page_field(&f.instr).is_some())
+                    && !(self.live_ref(&f.instr))
+                    && !(self.live_sequences() && (citation_field(&f.instr).is_some() || xe_field(&f.instr).is_some()))
+                    && (f.sequence.is_none() || !self.live_sequences())
+                    && !(!self.in_shape && merge_field(&f.instr).is_some())
+            }
         })
     }
     /// A reference this reader makes a field of (not in margins or notes).

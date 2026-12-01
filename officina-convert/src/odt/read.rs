@@ -29,7 +29,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use officina_text::fields;
-use officina_text::model::{BibSource, BibStyle, IndexEntry, SourceId, SourceKind, MAX_BIB_SOURCES, Bookmark, is_user_bookmark, MAX_BOOKMARKS, CaptionKind, CellBorders, CellLook, CellPad, RowLook, VAlign, TableBorders, TableLook, MAX_CELL_PAD, Border, BorderStyle, ParaBorders, PageBorders, MAX_BORDER_SPACE, DropCap, DROP_CAP_LINES, ListDef, ListLevel, NumFormat, LineNumbering, LineRestart, MAX_LIST_START, Caps, MAX_SPACING, SCALE_RANGE, EFFECT_OUTLINE, EFFECT_SHADOW, EFFECT_EMBOSS, EFFECT_ENGRAVE, Float, HAlign, Rel, Wrap, MAX_FLOAT_OFFSET, Section, SectionStart, MAX_COLUMNS, BlockId, Field, Leader, TabAlign, TabStop, MAX_TABS, DelPiece, Deletion, FmtChange, RevId, Revision, Align, Block, CellRef, CharAttrs, Comment, CommentId, MAX_COMMENT_TEXT, HeaderFooter, Margins, ImageData, LineSpacing, ListKind, ListRef, Note, NoteId, NoteKind, NoteNumFormat, NoteOptions, NoteRestart, NoteSeparator, NoteSettings, MAX_NOTES, ObjectRef, ParaProps, Style, StyleId, StyleKind, TextDoc, VertAlign, MAX_LIST_LEVEL, MAX_NOTE_PARAS, MAX_MARGIN_PARAS, MAX_OBJECT_TWIPS, MAX_STYLES, OBJECT_CHAR};
+use officina_text::model::{BibSource, BibStyle, IndexEntry, ParaFmtChange, SourceId, SourceKind, MAX_BIB_SOURCES, Bookmark, is_user_bookmark, MAX_BOOKMARKS, CaptionKind, CellBorders, CellLook, CellPad, RowLook, VAlign, TableBorders, TableLook, MAX_CELL_PAD, Border, BorderStyle, ParaBorders, PageBorders, MAX_BORDER_SPACE, DropCap, DROP_CAP_LINES, ListDef, ListLevel, NumFormat, LineNumbering, LineRestart, MAX_LIST_START, Caps, MAX_SPACING, SCALE_RANGE, EFFECT_OUTLINE, EFFECT_SHADOW, EFFECT_EMBOSS, EFFECT_ENGRAVE, Float, HAlign, Rel, Wrap, MAX_FLOAT_OFFSET, Section, SectionStart, MAX_COLUMNS, BlockId, Field, Leader, TabAlign, TabStop, MAX_TABS, DelPiece, Deletion, FmtChange, RevId, Revision, Align, Block, CellRef, CharAttrs, Comment, CommentId, MAX_COMMENT_TEXT, HeaderFooter, Margins, ImageData, LineSpacing, ListKind, ListRef, Note, NoteId, NoteKind, NoteNumFormat, NoteOptions, NoteRestart, NoteSeparator, NoteSettings, MAX_NOTES, ObjectRef, ParaProps, Style, StyleId, StyleKind, TextDoc, VertAlign, MAX_LIST_LEVEL, MAX_NOTE_PARAS, MAX_MARGIN_PARAS, MAX_OBJECT_TWIPS, MAX_STYLES, OBJECT_CHAR};
 
 use crate::report::{Kind, Report};
 use crate::xml::{self, El, Node};
@@ -721,6 +721,7 @@ struct Region {
     /// A deletion's content; a format change's old style name.
     el: Option<El>,
     old_style: Option<String>,
+    old_para_style: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -851,6 +852,7 @@ struct Para {
     ins: Option<RevId>,
     fmt: Option<(RevId, CharAttrs)>,
     olds: Vec<CharAttrs>,
+    para_fmt: Option<Arc<ParaFmtChange>>,
 }
 
 impl Para {
@@ -1848,7 +1850,8 @@ impl<'a> Reader<'a> {
                 author = "Unknown".into();
             }
             let old_style = k.attr("officina:old-style").map(str::to_string);
-            self.regions.insert(id.to_string(), Region { kind, author, date: text_of("dc:date"), el: (kind == RegionKind::Delete).then(|| k.clone()), old_style });
+            let old_para_style = k.attr("officina:old-para-style").map(str::to_string);
+            self.regions.insert(id.to_string(), Region { kind, author, date: text_of("dc:date"), el: (kind == RegionKind::Delete).then(|| k.clone()), old_style, old_para_style });
         }
     }
 
@@ -1857,7 +1860,7 @@ impl<'a> Reader<'a> {
     fn change_mark(&mut self, x: &El, p: &mut Para, a: &CharAttrs) {
         let Some(id) = x.attr("text:change-id") else { return };
         let Some(reg) = self.regions.get(id) else { return };
-        let (kind, author, date) = (reg.kind, reg.author.clone(), reg.date.clone());
+        let (kind, author, date, old_para_style) = (reg.kind, reg.author.clone(), reg.date.clone(), reg.old_para_style.clone());
         let Some(rev) = self.rev_for(&author, &date) else { return };
         match (x.name.as_str(), kind) {
             ("text:change-start", RegionKind::Insert) => {
@@ -1878,6 +1881,14 @@ impl<'a> Reader<'a> {
                 p.fmt = Some((rev, old));
             }
             ("text:change-end", RegionKind::Format) => p.fmt = None,
+            ("text:change", RegionKind::Format) => {
+                if let Some(old_name) = old_para_style.filter(|_| p.para_fmt.is_none()) {
+                    let (old_style, mut old_props, _) = self.para_style((!old_name.is_empty()).then_some(old_name.as_str()));
+                    old_props.fmt = None;
+                    old_props.rev = None;
+                    p.para_fmt = Some(Arc::new(ParaFmtChange { rev, style: old_style, props: Box::new(old_props) }));
+                }
+            }
             ("text:change", RegionKind::Delete) => {
                 let Some(el) = self.regions.get(id).and_then(|r| r.el.clone()) else { return };
                 let pieces = self.deleted_pieces(&el);
@@ -2115,6 +2126,9 @@ impl<'a> Reader<'a> {
         let mut runs: Vec<(u32, u32)> = p.runs.into_iter().map(|(at, a)| (at, self.doc.attrs.intern(a))).collect();
         if runs.is_empty() {
             runs.push((0, self.doc.attrs.intern(chars)));
+        }
+        if p.para_fmt.is_some() {
+            props.fmt = p.para_fmt;
         }
         let k = self.doc.push_para(&p.text, style, runs);
         self.doc.blocks.update(k, |b| {

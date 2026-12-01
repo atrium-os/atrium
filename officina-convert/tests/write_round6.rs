@@ -102,6 +102,7 @@ fn docx_dotx_odt_rtf_round6_roundtrip() {
     let bp0 = back_docx.para(0).unwrap();
     assert_eq!(bp0.props.align, Some(Align::Center));
     assert!(bp0.props.fmt.is_some());
+    assert_eq!(bp0.text, "Dear \u{FFFC}, see \u{FFFC}.\u{FFFC}");
     let mf_found = bp0.spans().any(|(_, _, a)| back_docx.attrs.get(a).merge_field.as_deref() == Some("CustomerName"));
     assert!(mf_found, "MERGEFIELD lost in DOCX roundtrip");
     let alt_found = bp0.spans().any(|(_, _, a)| back_docx.attrs.get(a).alt.as_deref() == Some("Company Logo"));
@@ -125,6 +126,8 @@ fn docx_dotx_odt_rtf_round6_roundtrip() {
     assert!(back_odt.props.marked_final);
     assert_eq!(back_odt.props.protection.as_ref().unwrap().mode, RestrictionMode::TrackedChangesOnly);
     let op0 = back_odt.para(0).unwrap();
+    assert_eq!(op0.props.align, Some(Align::Center));
+    assert!(op0.props.fmt.is_some());
     assert!(op0.spans().any(|(_, _, a)| back_odt.attrs.get(a).merge_field.as_deref() == Some("CustomerName")));
     assert!(op0.spans().any(|(_, _, a)| back_odt.attrs.get(a).alt.as_deref() == Some("Company Logo")));
 
@@ -158,4 +161,57 @@ fn workbook_and_csv_mail_merge_sources() {
     let csv_src = mail_merge::load_merge_source_bytes("csv", b"Name,City\nAda,London\n", "ada.csv", None).unwrap();
     assert_eq!(csv_src.headers, vec!["Name", "City"]);
     assert_eq!(csv_src.rows, vec![vec!["Ada", "London"]]);
+}
+
+#[test]
+fn tracked_note_insertions_round_trip_through_odt() {
+    let mut d = TextDoc::new();
+    d.blocks.remove(0);
+    let (rev, ops) = d.add_revision_ops(Revision {
+        set: 1,
+        author: "User2".into(),
+        date: "2026-11-30T15:32:00Z".into(),
+        name: "".into(),
+    });
+    for op in ops {
+        op.apply(&mut d);
+    }
+    let fn_pid = d.new_id();
+    let fn_id = d.notes.add(Note {
+        kind: NoteKind::Foot,
+        paras: vec![Para::new(fn_pid, "Foot body", 0)],
+    }).unwrap();
+    let en_pid = d.new_id();
+    let en_id = d.notes.add(Note {
+        kind: NoteKind::End,
+        paras: vec![Para::new(en_pid, "End body", 0)],
+    }).unwrap();
+    let a_fn = d.attrs.intern(CharAttrs { rev: Some(rev), note: Some(fn_id), ..Default::default() });
+    let a_en = d.attrs.intern(CharAttrs { rev: Some(rev), note: Some(en_id), ..Default::default() });
+    d.push_para(&format!("Text{OBJECT_CHAR}"), 0, vec![(0, 0), (4, a_fn)]);
+    d.push_para(&format!("text{OBJECT_CHAR}"), 0, vec![(0, 0), (4, a_en)]);
+
+    let odt_bytes = odt::write(&d, Vec::new()).unwrap();
+    let (back, _) = odt::read(&odt_bytes).unwrap();
+    assert_eq!(back.edits().len(), 2, "edits={:?}", back.edits());
+}
+
+#[test]
+fn doc_auto_hyphenation_from_dop() {
+    let base_doc = officina_convert::doc::sample::document(None);
+    let cfb = officina_convert::cfb::Cfb::open(&base_doc).unwrap();
+    let mut word = cfb.stream("WordDocument").unwrap();
+    let mut table = cfb.stream("0Table").unwrap();
+    // Append a 12-byte DOP with fAutoHyphen (byte 5 bit 0x10) set and point fibRgFcLcb97[31] to it.
+    let dop_at = table.len() as u32;
+    let mut dop = vec![0u8; 12];
+    dop[5] = 0x10;
+    table.extend_from_slice(&dop);
+    // fibRgFcLcb97 starts after base(32) + fibRgW(2+28) + fibRgLw(2+88) + cslw(2) = 154 bytes.
+    let fc_dop = 154 + 31 * 8;
+    word[fc_dop..fc_dop + 4].copy_from_slice(&dop_at.to_le_bytes());
+    word[fc_dop + 4..fc_dop + 8].copy_from_slice(&(dop.len() as u32).to_le_bytes());
+    let doc_bytes = officina_convert::cfb::write(&[("WordDocument", &word), ("0Table", &table)]);
+    let (loaded, _) = officina_convert::doc::read(&doc_bytes, None).unwrap();
+    assert!(loaded.settings.hyphenate);
 }

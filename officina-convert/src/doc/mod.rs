@@ -1341,9 +1341,20 @@ fn translate(data: &[u8], password: Option<&str>, rep: &mut Report) -> Result<Ve
         parts.push(("word/numbering.xml".into(), numbering_xml(&lsts, &lfos).into_bytes()));
         rels.push_str(r#"<Relationship Id="rIdNumbering" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>"#);
     }
-    // Settings: whether changes are tracked (the DOP's fRevMarking).
-    if fib.part(fc::DOP, &table).get(5).is_some_and(|b| b & 0x80 != 0) {
-        parts.push(("word/settings.xml".into(), format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings {NS}><w:trackRevisions/></w:settings>"#).into_bytes()));
+    // Settings: tracked changes (DOP fRevMarking) and automatic hyphenation (DOP fAutoHyphen).
+    let dop = fib.part(fc::DOP, &table);
+    let rev_marking = dop.get(5).is_some_and(|b| b & 0x80 != 0);
+    let auto_hyphen = dop.get(5).is_some_and(|b| b & 0x10 != 0);
+    if rev_marking || auto_hyphen {
+        let mut settings = format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings {NS}>"#);
+        if rev_marking {
+            settings.push_str("<w:trackRevisions/>");
+        }
+        if auto_hyphen {
+            settings.push_str("<w:autoHyphenation/>");
+        }
+        settings.push_str("</w:settings>");
+        parts.push(("word/settings.xml".into(), settings.into_bytes()));
         rels.push_str(r#"<Relationship Id="rIdSettings" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/>"#);
     }
     parts.extend(std::mem::take(&mut d.media));

@@ -402,6 +402,8 @@ struct Out<'a> {
     frames: u32,
     /// Writing a note's text (notes don't nest).
     in_note: u32,
+    /// Writing a shape's text (shapes do not carry tracked changes).
+    in_shape: bool,
     /// Comment markers by block: (byte, end?, comment id), in order; a reply
     /// goes out after the comment it answers, with no end.
     marks: HashMap<usize, Vec<(u32, bool, CommentId)>>,
@@ -590,12 +592,14 @@ impl Out<'_> {
         let st = self.shape_style(&g);
         let mut body = String::new();
         self.in_note += 1;
+        let was_shape = std::mem::replace(&mut self.in_shape, true);
         for p in &sd.paras {
             let mut q = p.clone();
             q.props.list = None;
             q.props.cell = None;
             self.para_of(&q, &mut body);
         }
+        self.in_shape = was_shape;
         self.in_note -= 1;
         let deg = sd.rot as f64 / 60_000.0;
         let is_line = matches!(&sd.geom, Geom::Preset { name, .. } if &**name == "line" || &**name == "straightConnector1");
@@ -852,6 +856,17 @@ impl Out<'_> {
         if self.in_note == 0 && self.cur.is_some() && self.targets.contains(&p.id) {
             let _ = write!(out, r#"<text:bookmark text:name="{}"/>"#, ref_name(p.id));
         }
+        if !self.in_shape && ((self.in_note == 0 && self.cur.is_some()) || self.in_note == 1) {
+            if let Some(pf) = &p.props.fmt {
+                let mut old_props = para_key(&pf.props, false, false);
+                old_props.fmt = None;
+                old_props.rev = None;
+                old_props.section = None;
+                let old_name = self.para_style(pf.style, &old_props, None);
+                let id = self.region("format-change", pf.rev, &format!(r#" officina:old-para-style="{}""#, esc(&old_name)), "");
+                let _ = write!(out, r#"<text:change text:change-id="{id}"/>"#);
+            }
+        }
         let marks = if self.in_note == 0 { self.cur.and_then(|b| self.marks.get(&b)).cloned().unwrap_or_default() } else { Vec::new() };
         let bms = if self.in_note == 0 && self.cur.is_some() { doc.bookmarks_on(p.id, p.text.len(), &p.text) } else { Vec::new() };
         let mut m = 0;
@@ -989,6 +1004,7 @@ impl Out<'_> {
                             let label = self.doc.note_label(id);
                             let _ = write!(inner, r#"<text:note text:id="{pre}{}" text:note-class="{class}"><text:note-citation>{}</text:note-citation><text:note-body>"#, id + 1, esc(&label));
                             self.in_note += 1;
+                            let saved_ins = self.ins_open.take();
                             for q in &note.paras {
                                 let mut q = q.clone();
                                 q.props.list = None;
@@ -996,6 +1012,7 @@ impl Out<'_> {
                                 self.para_of(&q, &mut inner);
                             }
                             self.close_ins(&mut inner);
+                            self.ins_open = saved_ins;
                             self.in_note -= 1;
                             inner += "</text:note-body></text:note>";
                         }
@@ -1327,7 +1344,7 @@ pub fn write<W: io::Write>(doc: &TextDoc, out: W) -> io::Result<W> {
         return write(&doc.without_conflicts(), out);
     }
     let named: Vec<(String, String)> = doc.styles.styles.iter().enumerate().map(|(i, s)| style_name(&s.name, i)).collect();
-    let mut o = Out { sequences: [false; 3], doc, prefix: "", names: named.iter().map(|n| n.0.clone()).collect(), fonts: vec![doc.styles.default_char.family.to_string()], auto: String::new(), para_styles: HashMap::new(), text_styles: HashMap::new(), list_styles: HashMap::new(), lists_seen: Vec::new(), media: Vec::new(), objects: Vec::new(), next_obj: 1, image_names: HashMap::new(), tables: 0, frames: 0, in_note: 0, marks: HashMap::new(), cur: None, regions: String::new(), nchange: 0, ins_open: None, pending_end: None, targets: std::collections::HashSet::new(), graphic_styles: HashMap::new(), shape_styles: 0, common: String::new(), common_names: std::collections::HashSet::new(), pages: Vec::new(), page_changes: std::collections::HashSet::new(), sides: std::collections::HashSet::new() };
+    let mut o = Out { sequences: [false; 3], doc, prefix: "", names: named.iter().map(|n| n.0.clone()).collect(), fonts: vec![doc.styles.default_char.family.to_string()], auto: String::new(), para_styles: HashMap::new(), text_styles: HashMap::new(), list_styles: HashMap::new(), lists_seen: Vec::new(), media: Vec::new(), objects: Vec::new(), next_obj: 1, image_names: HashMap::new(), tables: 0, frames: 0, in_note: 0, in_shape: false, marks: HashMap::new(), cur: None, regions: String::new(), nchange: 0, ins_open: None, pending_end: None, targets: std::collections::HashSet::new(), graphic_styles: HashMap::new(), shape_styles: 0, common: String::new(), common_names: std::collections::HashSet::new(), pages: Vec::new(), page_changes: std::collections::HashSet::new(), sides: std::collections::HashSet::new() };
     let mut last_page = None;
     for k in 0..doc.blocks.len() {
         if let Some(x) = doc.para(k).filter(|p| p.props.cell.is_none()).and_then(|p| p.props.section) {
@@ -1619,7 +1636,7 @@ pub fn write<W: io::Write>(doc: &TextDoc, out: W) -> io::Result<W> {
             // Its own paragraphs: their automatic styles and pictures go
             // with the master page.
             let prefix = ["MH", "MHL", "MHF", "MF", "MFL", "MFF"][i * 3 + k];
-            let mut ho = Out { sequences: [false; 3], prefix, auto: String::new(), para_styles: HashMap::new(), text_styles: HashMap::new(), list_styles: HashMap::new(), lists_seen: Vec::new(), media: Vec::new(), objects: Vec::new(), next_obj: o.next_obj, image_names: HashMap::new(), marks: HashMap::new(), cur: None, regions: String::new(), nchange: o.nchange, ins_open: None, pending_end: None, targets: std::collections::HashSet::new(), graphic_styles: HashMap::new(), shape_styles: 0, common: String::new(), common_names: std::mem::take(&mut o.common_names), pages: Vec::new(), page_changes: std::collections::HashSet::new(), sides: std::collections::HashSet::new(), in_note: 1, names: o.names.clone(), fonts: o.fonts.clone(), tables: 0, frames: 0, doc };
+            let mut ho = Out { sequences: [false; 3], prefix, auto: String::new(), para_styles: HashMap::new(), text_styles: HashMap::new(), list_styles: HashMap::new(), lists_seen: Vec::new(), media: Vec::new(), objects: Vec::new(), next_obj: o.next_obj, image_names: HashMap::new(), marks: HashMap::new(), cur: None, regions: String::new(), nchange: o.nchange, ins_open: None, pending_end: None, targets: std::collections::HashSet::new(), graphic_styles: HashMap::new(), shape_styles: 0, common: String::new(), common_names: std::mem::take(&mut o.common_names), pages: Vec::new(), page_changes: std::collections::HashSet::new(), sides: std::collections::HashSet::new(), in_note: 1, in_shape: false, names: o.names.clone(), fonts: o.fonts.clone(), tables: 0, frames: 0, doc };
             let mut x = String::new();
             for p in &hf.paras {
                 let mut q = p.clone();

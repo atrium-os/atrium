@@ -139,3 +139,50 @@ fn page_colour_borders_and_watermarks() {
     let r = odt::read(&odt::write(&d, Vec::new()).unwrap()).unwrap().0;
     assert_eq!((r.settings.page_borders, r.page), (d.settings.page_borders, d.page));
 }
+
+#[test]
+fn vml_group_shapes_keep_all_children() {
+    let body = r##"<w:p><w:r><w:pict><v:group style="position:absolute;margin-left:36pt;margin-top:18pt;width:200pt;height:100pt" coordorigin="0,0" coordsize="2000,1000"><v:rect style="left:0;top:0;width:800;height:400" fillcolor="#ff0000"/><v:oval style="left:1000;top:500;width:900;height:450" fillcolor="#00ff00"/><v:shape style="left:100;top:600;width:600;height:300" o:spt="202" fillcolor="#ffffcc"><v:textbox><w:txbxContent><w:p><w:r><w:t>Third kid</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></v:group></w:pict></w:r><w:r><w:t>Grouped</w:t></w:r></w:p>"##;
+    let (d, _) = docx::read(&docx_of(body)).unwrap();
+    let p0 = d.para(0).unwrap();
+    let obj = d.attrs.get(p0.attr_at(0)).object.expect("group object");
+    assert!(obj.shape);
+    assert_eq!((obj.width, obj.height), (4000, 2000));
+    let grp = d.shapes.get(obj.image).expect("group shape");
+    assert_eq!(grp.kids.len(), 3);
+    assert_eq!(grp.kids[0].shape.fill, Some(0xFF0000));
+    assert_eq!(grp.kids[1].shape.fill, Some(0x00FF00));
+    assert_eq!(grp.kids[2].shape.paras.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), vec!["Third kid"]);
+    // Round-trip through DOCX and ODT keeps all 3 grouped children.
+    let dx = docx::read(&docx::write(&d, Vec::new()).unwrap()).unwrap().0;
+    let dx_id = dx.attrs.get(dx.para(0).unwrap().attr_at(0)).object.unwrap().image;
+    assert_eq!(dx.shapes.get(dx_id).unwrap().kids.len(), 3);
+    let od = odt::read(&odt::write(&d, Vec::new()).unwrap()).unwrap().0;
+    let od_id = od.attrs.get(od.para(0).unwrap().attr_at(0)).object.unwrap().image;
+    assert_eq!(od.shapes.get(od_id).unwrap().kids.len(), 3);
+}
+
+#[test]
+fn vml_nested_groups_above_budget_are_bounded_and_noted() {
+    fn count_nodes(s: &officina_text::model::ShapeData) -> usize {
+        1 + s.kids.iter().map(|k| count_nodes(&k.shape)).sum::<usize>()
+    }
+    let mut inner = String::new();
+    for _ in 0..1050 {
+        inner.push_str(r#"<v:group style="left:0;top:0;width:10;height:10"><v:rect style="left:0;top:0;width:5;height:5"/></v:group>"#);
+    }
+    let body = format!(
+        r##"<w:p><w:r><w:pict><v:group style="width:200pt;height:100pt" coordorigin="0,0" coordsize="2000,1000">{inner}</v:group></w:pict></w:r></w:p>"##
+    );
+    let (d, loaded) = docx::read(&docx_of(&body)).unwrap();
+    let p0 = d.para(0).unwrap();
+    let obj = d.attrs.get(p0.attr_at(0)).object.expect("bounded group kept");
+    let grp = d.shapes.get(obj.image).expect("shape present");
+    assert!(grp.fits());
+    assert!(count_nodes(grp) <= officina_text::model::MAX_GROUP_SHAPES);
+    assert!(
+        loaded.report.lines().iter().any(|l| l.contains("shapes past the limit")),
+        "expected fidelity note: {:?}",
+        loaded.report.lines()
+    );
+}
