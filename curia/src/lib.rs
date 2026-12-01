@@ -8,6 +8,7 @@ pub mod devices;
 pub mod display;
 pub mod network;
 pub mod printers;
+pub mod secure_boot;
 pub mod sound;
 pub mod view;
 pub mod vpn;

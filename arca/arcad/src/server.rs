@@ -16,7 +16,7 @@ use ed25519_dalek::{Signer, SigningKey};
 
 use crate::courier::{app_persona, CourierLabel};
 use crate::label::Label;
-use crate::proto::{broker_op, courier_op, op, share_op, ssh_op, status, volume_op, MAX_SIGN_MSG};
+use crate::proto::{broker_op, courier_op, op, sb_op, share_op, ssh_op, status, volume_op, MAX_SIGN_MSG};
 use crate::share::ShareLabel;
 
 /// Storage partition for existing generic app operations. S/MIME uses
@@ -574,6 +574,9 @@ impl State {
             }
             Label::Service(name) if (0xB0..=0xBB).contains(&op) => self.volume_op(name, op, body, &mut item),
             Label::Service(name) if name == crate::ssh::SERVICE && (0xC0..=0xC9).contains(&op) => self.ssh_op(op, body, &mut item),
+            Label::Service(name) if name == sb_op::SERVICE && (0xD0..=0xD3).contains(&op) => {
+                self.secure_boot_op(op, body, &mut item)
+            }
             Label::Service(name) => self.service_op(name, op, body, &mut item),
             Label::PrintWorker if op == op::TAKE_PRINT_PIN => self.take_print_pin(body),
             Label::PrintWorker if op == op::TAKE_PRINT_LOGIN => self.take_print_login(body),
@@ -1789,6 +1792,275 @@ impl State {
                 *item = Some(id);
                 tri!(store.delete(&id, &who));
                 ok(Vec::new())
+            }
+            _ => reply(status::DENIED),
+        }
+    }
+
+    // ── Secure Boot machine Platform Key (`PK`, `tpm-boot.md` §6.3) ──────
+
+    fn find_machine_pk(store: &Store, who: &Access<'_>) -> Result<Option<arca_store::ItemMeta>, Error> {
+        let items = store.list(who)?;
+        let mut found: Option<arca_store::ItemMeta> = None;
+        for m in items {
+            if m.kind == Kind::P256 && m.account == sb_op::PK_ACCOUNT {
+                if found.is_some() {
+                    return Err(Error::Corrupt("multiple machine PK entries"));
+                }
+                found = Some(m);
+            }
+        }
+        Ok(found)
+    }
+
+    fn load_machine_pk(
+        store: &mut Store,
+        who: &Access<'_>,
+        item: &mut Option<ItemId>,
+    ) -> Result<(ItemId, p256::ecdsa::SigningKey, Vec<u8>, [u8; 32]), Reply> {
+        use atrium_tpm::secureboot::parse_and_validate_x509_der;
+        use zeroize::Zeroizing;
+
+        let Some(meta) = Self::find_machine_pk(store, who).map_err(map_err)? else {
+            return Err(reply(status::NO_STORE));
+        };
+        *item = Some(meta.id);
+        let (m, secret) = store.release(&meta.id, who, None).map_err(map_err)?;
+        let secret_z = Zeroizing::new(secret.as_ref().to_vec());
+        drop(secret);
+        let Ok(sk) = p256::ecdsa::SigningKey::from_slice(&secret_z) else {
+            return Err(reply(status::INTERNAL));
+        };
+        let Ok(parsed_cert) = parse_and_validate_x509_der(&m.scope) else {
+            return Err(reply(status::INTERNAL));
+        };
+        let Ok(cert_vk) = parsed_cert.verifying_key_p256() else {
+            return Err(reply(status::INTERNAL));
+        };
+        if cert_vk != *sk.verifying_key() {
+            return Err(reply(status::INTERNAL));
+        }
+        Ok((m.id, sk, m.scope, parsed_cert.sha256))
+    }
+
+    fn secure_boot_op(&mut self, op: u16, body: &[u8], item: &mut Option<ItemId>) -> Reply {
+        use atrium_tpm::crypto::sha256;
+        use atrium_tpm::secureboot::{
+            build_signed_auth_var_for_update, generate_p256_cert_der,
+            parse_and_validate_x509_der, EfiTime, MicrosoftCaPolicy, SecureBootVarKind,
+        };
+
+        if self.boot_config_failed || self.tpm_failed || self.machine.is_none() {
+            return reply(status::LOCKED);
+        }
+        let Ok(me) = Recipient::service(sb_op::SERVICE) else {
+            return reply(status::UNKNOWN_PEER);
+        };
+        let who = Access { persona: MACHINE_PERSONA, recipient: &me };
+        let mut r = Reader::new(body);
+        macro_rules! field {
+            ($e:expr) => {
+                match $e {
+                    Ok(v) => v,
+                    Err(_) => return malformed(),
+                }
+            };
+        }
+
+        match op {
+            sb_op::SB_PK_MINT => {
+                let replace = field!(r.u8());
+                let common_name = field!(r.str(64));
+                field!(r.end());
+                if !matches!(replace, 0 | 1) || common_name.is_empty() {
+                    return malformed();
+                }
+
+                let existing = {
+                    let Some(store) = self.machine.as_ref() else { return reply(status::LOCKED) };
+                    tri!(Self::find_machine_pk(store, &who))
+                };
+                if existing.is_some() && replace == 0 {
+                    return reply(status::EXISTS);
+                }
+
+                let mut tpm_mix = [0u8; 32];
+                if let Some(rt) = self.tpm.as_mut() {
+                    if let Ok(rnd) = rt.get_random_32() {
+                        tpm_mix = rnd;
+                    }
+                }
+                let (seed, sk) = loop {
+                    let mut s = tri!(LockedBuf::random(32).map_err(Error::Io));
+                    for (dst, src) in s.as_mut().iter_mut().zip(tpm_mix.iter()) {
+                        *dst ^= *src;
+                    }
+                    if let Ok(k) = p256::ecdsa::SigningKey::from_slice(s.as_ref()) {
+                        break (s, k);
+                    }
+                };
+                let mut serial = [0u8; 16];
+                if getrandom::getrandom(&mut serial).is_err() {
+                    return reply(status::INTERNAL);
+                }
+                serial[0] &= 0x7F;
+                if serial.iter().all(|&b| b == 0) {
+                    serial[15] = 1;
+                }
+                let Ok(cert_der) = generate_p256_cert_der(
+                    &sk,
+                    common_name,
+                    &serial,
+                    true,
+                    "260101000000Z",
+                    "460101000000Z",
+                ) else {
+                    return malformed();
+                };
+                if cert_der.len() > sb_op::PK_CERT_MAX {
+                    return reply(status::INTERNAL);
+                }
+                let pk_sec1 = sk.verifying_key().to_encoded_point(false).as_bytes().to_vec();
+                drop(sk);
+                let cert_sha = sha256(&cert_der);
+
+                let m = {
+                    let Some(store) = self.machine.as_mut() else { return reply(status::LOCKED) };
+                    if let Some(prev) = existing {
+                        tri!(store.delete(&prev.id, &who));
+                    }
+                    tri!(store.add(NewItem {
+                        persona: MACHINE_PERSONA,
+                        recipient: me.clone(),
+                        class: Class::AfterFirstUnlock,
+                        kind: Kind::P256,
+                        provenance: Provenance::ArcaGenerated,
+                        account: sb_op::PK_ACCOUNT,
+                        scope: &cert_der,
+                        value: seed.as_ref(),
+                    }))
+                };
+                drop(seed);
+                *item = Some(m.id);
+                tri!(self.bump_rollback_counter());
+
+                let mut w = Writer::new();
+                w.raw(&m.id.0);
+                w.raw(&pk_sec1);
+                w.raw(&cert_sha);
+                w.bytes(&cert_der);
+                ok(w.buf)
+            }
+            sb_op::SB_PK_ARCHIVE => {
+                let replace = field!(r.u8());
+                let scalar = field!(r.array::<32>());
+                let cert_der = field!(r.bytes(sb_op::PK_CERT_MAX));
+                field!(r.end());
+                if !matches!(replace, 0 | 1) {
+                    return malformed();
+                }
+
+                let scalar_buf = tri!(LockedBuf::from_slice(&scalar).map_err(Error::Io));
+                let Ok(sk) = p256::ecdsa::SigningKey::from_slice(scalar_buf.as_ref()) else {
+                    return malformed();
+                };
+                let Ok(parsed_cert) = parse_and_validate_x509_der(cert_der) else {
+                    return malformed();
+                };
+                let Ok(cert_vk) = parsed_cert.verifying_key_p256() else {
+                    return malformed();
+                };
+                if cert_vk != *sk.verifying_key() || parsed_cert.verify_self_signed_p256().is_err() {
+                    return malformed();
+                }
+
+                let existing = {
+                    let Some(store) = self.machine.as_ref() else { return reply(status::LOCKED) };
+                    tri!(Self::find_machine_pk(store, &who))
+                };
+                if existing.is_some() && replace == 0 {
+                    return reply(status::EXISTS);
+                }
+
+                let pk_sec1 = sk.verifying_key().to_encoded_point(false).as_bytes().to_vec();
+                drop(sk);
+
+                let m = {
+                    let Some(store) = self.machine.as_mut() else { return reply(status::LOCKED) };
+                    if let Some(prev) = existing {
+                        tri!(store.delete(&prev.id, &who));
+                    }
+                    tri!(store.add(NewItem {
+                        persona: MACHINE_PERSONA,
+                        recipient: me.clone(),
+                        class: Class::AfterFirstUnlock,
+                        kind: Kind::P256,
+                        provenance: Provenance::UserTyped,
+                        account: sb_op::PK_ACCOUNT,
+                        scope: cert_der,
+                        value: scalar_buf.as_ref(),
+                    }))
+                };
+                drop(scalar_buf);
+                *item = Some(m.id);
+                tri!(self.bump_rollback_counter());
+
+                let mut w = Writer::new();
+                w.raw(&m.id.0);
+                w.raw(&pk_sec1);
+                w.raw(&parsed_cert.sha256);
+                ok(w.buf)
+            }
+            sb_op::SB_PK_INFO => {
+                field!(r.end());
+                let Some(store) = self.machine.as_mut() else { return reply(status::LOCKED) };
+                let (id, sk, cert_der, cert_sha) = match Self::load_machine_pk(store, &who, item) {
+                    Ok(v) => v,
+                    Err(rep) => return rep,
+                };
+                let pk_sec1 = sk.verifying_key().to_encoded_point(false).as_bytes().to_vec();
+                drop(sk);
+
+                let mut w = Writer::new();
+                w.raw(&id.0);
+                w.raw(&pk_sec1);
+                w.raw(&cert_sha);
+                w.bytes(&cert_der);
+                ok(w.buf)
+            }
+            sb_op::SB_PK_SIGN_AUTH => {
+                let var_kind_u8 = field!(r.u8());
+                let ts_raw = field!(r.array::<16>());
+                let payload_esl = field!(r.bytes(48 * 1024));
+                field!(r.end());
+
+                let var_kind = match var_kind_u8 {
+                    1 => SecureBootVarKind::Pk,
+                    2 => SecureBootVarKind::Kek,
+                    3 => SecureBootVarKind::Db,
+                    _ => return malformed(),
+                };
+                let Ok(ts) = EfiTime::from_bytes(&ts_raw) else {
+                    return malformed();
+                };
+
+                let Some(store) = self.machine.as_mut() else { return reply(status::LOCKED) };
+                let (_, sk, cert_der, _) = match Self::load_machine_pk(store, &who, item) {
+                    Ok(v) => v,
+                    Err(rep) => return rep,
+                };
+
+                match build_signed_auth_var_for_update(
+                    var_kind,
+                    ts,
+                    payload_esl,
+                    &sk,
+                    &cert_der,
+                    &MicrosoftCaPolicy::Pinned2011And2023,
+                ) {
+                    Ok(auth_var) => ok(auth_var),
+                    Err(_) => reply(status::DENIED),
+                }
             }
             _ => reply(status::DENIED),
         }

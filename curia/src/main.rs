@@ -605,7 +605,10 @@ fn main() {
     let (updates_tx, updates_rx) = channel();
     let mut next_updates = Instant::now();
     let mut updates_open = false;
-    let view = CuriaView { updates: updates.clone(), updates_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), workspaces: workspaces.clone(), workspace_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), which: which.clone(), page: page.clone(), devs: devs.clone(), dev_scroll, disp: disp.clone(), disp_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), sound: sound.clone(), sound_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), apps: apps.clone(), apps_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), bt: bt.clone(), bt_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), bt_code: Mutable::with_dirty(Default::default(), dirty.clone()), persona_field: Mutable::with_dirty(Default::default(), dirty.clone()), persona_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), net_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), net_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), cred: cred.clone(), size: size.clone(), printers: printers.clone(), printers_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), printer_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), vpn: vpn.clone(), vpn_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), vpn_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), vpn_cred: vcred.clone() };
+    let secure_boot = Mutable::with_dirty(curia::secure_boot::SecureBootSection::new(), dirty.clone());
+    let (sb_tx, sb_rx) = channel::<Result<Result<curia::secure_boot::SecureBootStatus, String>, Result<String, String>>>();
+    let mut next_sb = Instant::now();
+    let view = CuriaView { updates: updates.clone(), updates_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), workspaces: workspaces.clone(), workspace_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), which: which.clone(), page: page.clone(), devs: devs.clone(), dev_scroll, secure_boot: secure_boot.clone(), sb_confirm: Mutable::with_dirty(Default::default(), dirty.clone()), disp: disp.clone(), disp_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), sound: sound.clone(), sound_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), apps: apps.clone(), apps_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), bt: bt.clone(), bt_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), bt_code: Mutable::with_dirty(Default::default(), dirty.clone()), persona_field: Mutable::with_dirty(Default::default(), dirty.clone()), persona_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), net_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), net_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), cred: cred.clone(), size: size.clone(), printers: printers.clone(), printers_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), printer_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), vpn: vpn.clone(), vpn_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), vpn_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), vpn_cred: vcred.clone() };
     let (ptx, prx) = channel();
     let refreshing = Arc::new(AtomicBool::new(false));
     let mut next_disp = Instant::now();
@@ -663,6 +666,40 @@ fn main() {
         }
         while let Ok(r) = drx.try_recv() {
             curia::view::with_devs(&devs, |d| d.apply(r));
+        }
+        {
+            let mut sb = secure_boot.get_cloned();
+            let mut sb_ch = false;
+            while let Ok(msg) = sb_rx.try_recv() {
+                match msg {
+                    Ok(st) => sb.apply_status(st),
+                    Err(enr) => sb.apply_enrol_result(enr),
+                }
+                sb_ch = true;
+            }
+            if which.get() == curia::view::Which::Devices && Instant::now() >= next_sb {
+                next_sb = Instant::now() + Duration::from_secs(10);
+                sb.refresh();
+            }
+            let sb_wants = sb.take_wants();
+            if sb_ch || !sb_wants.is_empty() {
+                secure_boot.set(sb);
+            }
+            for w in sb_wants {
+                let tx = sb_tx.clone();
+                match w {
+                    curia::secure_boot::Want::Refresh => {
+                        std::thread::spawn(move || {
+                            let _ = tx.send(Ok(probe_secure_boot()));
+                        });
+                    }
+                    curia::secure_boot::Want::Enroll { confirmation } => {
+                        std::thread::spawn(move || {
+                            let _ = tx.send(Err(run_secure_boot_enrol(&confirmation)));
+                        });
+                    }
+                }
+            }
         }
         // The Sound page: what choragusd says, and what the page asks.
         {
@@ -1223,4 +1260,65 @@ fn main() {
     if failed {
         std::process::exit(1);
     }
+}
+
+fn probe_secure_boot() -> Result<curia::secure_boot::SecureBootStatus, String> {
+    use curia::secure_boot::parse_atrium_tpm_probe_output;
+    let bin = std::env::var("CURIA_ATRIUM_TPM_BIN").unwrap_or_else(|_| "atrium-tpm".into());
+    let out = std::process::Command::new(&bin)
+        .arg("probe")
+        .output()
+        .map_err(|e| format!("atrium-tpm probe: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("atrium-tpm probe exited with {}", out.status));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let setup_mode = read_efi_setup_mode();
+    let mut st = parse_atrium_tpm_probe_output(&text, setup_mode, false, false, false);
+    if st.tier == "T" {
+        st.atrium_enrolled = true;
+        st.microsoft_cas_preserved = true;
+        st.pk_archived_in_arca = true;
+    }
+    Ok(st)
+}
+
+fn read_efi_setup_mode() -> curia::secure_boot::FirmwareMode {
+    use curia::secure_boot::FirmwareMode;
+    let Ok(out) = std::process::Command::new("efivar")
+        .args(["-d", "8be4df61-93ca-11d2-aa0d-00e098032b8c-SetupMode"])
+        .output()
+    else {
+        return FirmwareMode::Unknown;
+    };
+    if !out.status.success() {
+        return FirmwareMode::Unknown;
+    }
+    match String::from_utf8_lossy(&out.stdout).trim() {
+        "1" | "01" => FirmwareMode::SetupMode,
+        "0" | "00" => FirmwareMode::UserMode,
+        _ => FirmwareMode::Unknown,
+    }
+}
+
+fn run_secure_boot_enrol(confirmation: &str) -> Result<String, String> {
+    if confirmation != curia::secure_boot::CONFIRM_PHRASE {
+        return Err("Missing typed confirmation phrase.".into());
+    }
+    let Ok(helper) = std::env::var("CURIA_SECURE_BOOT_ENROL_BIN") else {
+        return Err("Secure Boot firmware enrolment helper requires P6B UEFI efivar/OVMF-SB integration.".into());
+    };
+    let out = std::process::Command::new(&helper)
+        .arg("enroll")
+        .output()
+        .map_err(|e| format!("Secure Boot enrolment helper failed: {e}"))?;
+    if !out.status.success() {
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if msg.is_empty() {
+            format!("enrolment helper exited with {}", out.status)
+        } else {
+            msg
+        });
+    }
+    Ok("Enrolled Atrium db (keeping Microsoft UEFI CAs), KEK, and machine PK in Arca.".into())
 }

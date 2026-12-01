@@ -5,6 +5,7 @@ pub mod client;
 pub mod crypto;
 pub mod error;
 pub mod probe;
+pub mod secureboot;
 pub mod transport;
 pub mod wire;
 
@@ -19,6 +20,15 @@ pub use error::{Result, TpmError};
 pub use probe::{
     check_firmware_advisory, probe_client, probe_system, FirmwareAdvisory, HardwareTier,
     LockoutInfo, ProbeReport, SecureBootState, TpmInterface,
+};
+pub use secureboot::{
+    build_db_esl, build_setup_mode_bundles, build_signed_auth_var_for_update,
+    build_signed_auth_var_in_setup_mode, encode_esl_lists, generate_p256_cert_der,
+    inspect_and_verify_auth_var, parse_and_validate_x509_der, parse_esl_lists,
+    pe_authenticode_sha256, sign_pe_image_p256, validate_db_esl, verify_pe_image_against_db,
+    verify_pe_image_p256, AuthVarInspection, CertPublicKeyKind, DbInspection, EfiGuid,
+    EfiSignatureData, EfiSignatureList, EfiTime, MicrosoftCaPolicy, ParsedX509Cert,
+    PeVerification, SecureBootVarKind, SetupMode, SetupModeBundle,
 };
 pub use transport::{DevTpm, SwtpmSpec, SwtpmTransport, TpmTransport, TransportKind};
 pub use wire::{

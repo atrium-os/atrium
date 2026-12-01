@@ -486,6 +486,35 @@ pub mod ssh_op {
     pub const COMMENT_MAX: usize = 256;
 }
 
+/// Secure Boot machine Platform Key (`PK`) ops (0xD0.., `tpm-boot.md` §6.3):
+/// only the `ARCA_SERVICES` entry named [`sb_op::SERVICE`]. The PK private
+/// scalar is stored in the machine store (`Kind::P256`, `Shape::Key`), sealed
+/// under `machine.tpm` / `machine.key`, never released, and refused (`LOCKED`)
+/// whenever P5 boot trust or TPM unsealing fails.
+pub mod sb_op {
+    /// Service name in `ARCA_SERVICES` permitted to archive/use the machine PK.
+    pub const SERVICE: &str = "atrium-secureboot";
+    /// Account name for the single machine Platform Key entry in the machine store.
+    pub const PK_ACCOUNT: &str = "atrium-platform-key";
+    /// Maximum X.509 DER certificate size stored with the PK (`<= caps::SCOPE`).
+    pub const PK_CERT_MAX: usize = 4096;
+    /// Mint a fresh P-256 PK + self-signed X.509 DER cert inside `arcad` and
+    /// archive it in the machine store:
+    /// `u8 replace (0|1) | str common_name` → `id[16] | pubkey_sec1[65] | cert_sha256[32] | bytes cert_der`.
+    pub const SB_PK_MINT: u16 = 0xD0;
+    /// Archive an explicit P-256 PK scalar + matching self-signed X.509 DER cert:
+    /// `u8 replace (0|1) | scalar[32] | bytes cert_der` → `id[16] | pubkey_sec1[65] | cert_sha256[32]`.
+    pub const SB_PK_ARCHIVE: u16 = 0xD1;
+    /// Retrieve archived PK public metadata (never the private key):
+    /// empty → `id[16] | pubkey_sec1[65] | cert_sha256[32] | bytes cert_der`.
+    pub const SB_PK_INFO: u16 = 0xD2;
+    /// Sign a Secure Boot `EFI_SIGNATURE_LIST` payload into an
+    /// `EFI_VARIABLE_AUTHENTICATION_2` bundle using the archived PK:
+    /// `u8 var_kind (1=PK, 2=KEK, 3=db) | timestamp[16] | bytes payload_esl` →
+    /// `bytes auth_var_bundle`.
+    pub const SB_PK_SIGN_AUTH: u16 = 0xD3;
+}
+
 /// Courier ops (0x80..): only a courier's uid, for its own endpoint.
 pub mod courier_op {
     /// After TLS is up: `u8 n | n × (u8 source | ref[16])` → `n × bytes

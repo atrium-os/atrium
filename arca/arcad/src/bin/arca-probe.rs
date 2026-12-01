@@ -40,7 +40,7 @@ use std::process::ExitCode;
 
 use arca_store::codec::Writer;
 use arcad::client::VestibulumLink;
-use arcad::proto::{self, broker_op, op, share_op, sigillum_op, volume_op};
+use arcad::proto::{self, broker_op, op, sb_op, share_op, sigillum_op, volume_op};
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -493,6 +493,150 @@ fn main() -> ExitCode {
                 .expect("write boot.policy.bad_role");
 
             println!("PCR9_DIGEST={}", hex_encode(&manifest.pcr9_digest()));
+            return ExitCode::SUCCESS;
+        }
+        "sb-pk-mint" => {
+            let replace: u8 = arg(3).parse().unwrap_or(0);
+            w.u8(replace);
+            w.str(arg(4));
+            call(sock, sb_op::SB_PK_MINT, &w.buf)
+        }
+        "sb-pk-info" => call(sock, sb_op::SB_PK_INFO, &[]),
+        "sb-pk-info-cert" => {
+            let (st, b) = call(sock, sb_op::SB_PK_INFO, &[]);
+            if st == 0 {
+                let mut r = arca_store::codec::Reader::new(&b);
+                let id = r.array::<16>().expect("id");
+                let _pk = r.array::<65>().expect("pk");
+                let sha = r.array::<32>().expect("sha");
+                let cert = r.bytes(sb_op::PK_CERT_MAX).expect("cert");
+                std::fs::write(arg(3), cert).expect("write pk cert");
+                println!("status=0 id={} sha256={}", hex(&id), hex(&sha));
+            } else {
+                println!("status={st} body=");
+            }
+            return ExitCode::SUCCESS;
+        }
+        "sb-pk-sign" => {
+            use atrium_tpm::secureboot::{EfiTime, SecureBootVarKind};
+            let kind = match SecureBootVarKind::from_name(arg(3)) {
+                Ok(SecureBootVarKind::Pk) => 1u8,
+                Ok(SecureBootVarKind::Kek) => 2u8,
+                Ok(SecureBootVarKind::Db) => 3u8,
+                Err(_) => {
+                    eprintln!("bad SecureBoot var kind");
+                    return ExitCode::from(2);
+                }
+            };
+            let esl = std::fs::read(arg(4)).expect("read esl");
+            let ts = EfiTime::new(2026, 12, 1, 10, 0, 0).unwrap().to_bytes().unwrap();
+            w.u8(kind);
+            w.raw(&ts);
+            w.bytes(&esl);
+            let (st, b) = call(sock, sb_op::SB_PK_SIGN_AUTH, &w.buf);
+            if st == 0 && !arg(5).is_empty() {
+                std::fs::write(arg(5), &b).expect("write auth var");
+            }
+            (st, b)
+        }
+        // TEST-ONLY fixture generator for P6A VM gate (`scripts/arca-tpm-vm-check.sh`).
+        "sb-p6-prepare" => {
+            use atrium_tpm::crypto::sha256;
+            use atrium_tpm::secureboot::{
+                build_setup_mode_bundles, encode_esl_lists, generate_p256_cert_der,
+                sign_pe_image_p256, validate_db_esl, EfiSignatureList, EfiTime, MicrosoftCaPolicy,
+                SetupMode, ATRIUM_SIGNATURE_OWNER_GUID,
+            };
+            use p256::ecdsa::SigningKey;
+            use std::path::Path;
+
+            let out_dir = Path::new(arg(3));
+            let sk_boot = SigningKey::from_slice(&[0x44u8; 32]).unwrap();
+            let sk_kek = SigningKey::from_slice(&[0x45u8; 32]).unwrap();
+            let sk_pk = SigningKey::from_slice(&[0x46u8; 32]).unwrap();
+
+            let boot_cert = generate_p256_cert_der(&sk_boot, "Atrium Boot Test", &[1], false, "260101000000Z", "360101000000Z").unwrap();
+            let kek_cert = generate_p256_cert_der(&sk_kek, "Atrium KEK Test", &[2], true, "260101000000Z", "360101000000Z").unwrap();
+            let pk_cert = generate_p256_cert_der(&sk_pk, "Atrium PK Test", &[3], true, "260101000000Z", "360101000000Z").unwrap();
+
+            std::fs::write(out_dir.join("boot.cer"), &boot_cert).expect("write boot.cer");
+            std::fs::write(out_dir.join("kek.cer"), &kek_cert).expect("write kek.cer");
+            std::fs::write(out_dir.join("pk.cer"), &pk_cert).expect("write pk.cer");
+
+            let kek_esl = encode_esl_lists(&[
+                EfiSignatureList::new_x509(ATRIUM_SIGNATURE_OWNER_GUID, &kek_cert).unwrap(),
+            ])
+            .unwrap();
+            std::fs::write(out_dir.join("kek.esl"), &kek_esl).expect("write kek.esl");
+
+            let atrium_only_db = encode_esl_lists(&[
+                EfiSignatureList::new_x509(ATRIUM_SIGNATURE_OWNER_GUID, &boot_cert).unwrap(),
+            ])
+            .unwrap();
+            std::fs::write(out_dir.join("db.atrium_only.esl"), &atrium_only_db)
+                .expect("write db.atrium_only.esl");
+
+            // Synthetic MS CA bundle + SetupMode=1 verification.
+            let sk_u11 = SigningKey::from_slice(&[0x61u8; 32]).unwrap();
+            let sk_u23 = SigningKey::from_slice(&[0x62u8; 32]).unwrap();
+            let sk_w23 = SigningKey::from_slice(&[0x63u8; 32]).unwrap();
+            let c_u11 = generate_p256_cert_der(&sk_u11, "MS UEFI CA 2011 Test", &[0x11], true, "200101000000Z", "350101000000Z").unwrap();
+            let c_u23 = generate_p256_cert_der(&sk_u23, "MS UEFI CA 2023 Test", &[0x23], true, "230101000000Z", "380101000000Z").unwrap();
+            let c_w23 = generate_p256_cert_der(&sk_w23, "Windows UEFI CA 2023 Test", &[0x24], true, "230101000000Z", "380101000000Z").unwrap();
+            let syn_policy = MicrosoftCaPolicy::CustomFingerprints {
+                uefi_ca_2011: sha256(&c_u11),
+                uefi_ca_2023: sha256(&c_u23),
+                windows_cas: vec![sha256(&c_w23)],
+            };
+            let ts = EfiTime::new(2026, 12, 1, 10, 0, 0).unwrap();
+            let bundle = build_setup_mode_bundles(
+                SetupMode::Setup,
+                ts,
+                &sk_pk,
+                &pk_cert,
+                &sk_kek,
+                &kek_cert,
+                &boot_cert,
+                &[&c_u11, &c_u23, &c_w23],
+                &syn_policy,
+            )
+            .expect("build_setup_mode_bundles");
+            validate_db_esl(&bundle.db_esl, Some(&sha256(&boot_cert)), &syn_policy)
+                .expect("validate_db_esl");
+            std::fs::write(out_dir.join("db.synthetic_ms.esl"), &bundle.db_esl)
+                .expect("write db.synthetic_ms.esl");
+            std::fs::write(out_dir.join("pk.auth"), &bundle.pk_auth_var).expect("write pk.auth");
+            std::fs::write(out_dir.join("kek.auth"), &bundle.kek_auth_var).expect("write kek.auth");
+            std::fs::write(out_dir.join("db.auth"), &bundle.db_auth_var).expect("write db.auth");
+
+            // Minimal PE32+ EFI image signed with boot key + tampered copy.
+            let pe_off = 0x80usize;
+            let coff_off = pe_off + 4;
+            let opt_off = coff_off + 20;
+            let size_of_opt = 112 + 16 * 8;
+            let sec_off = opt_off + size_of_opt;
+            let mut pe = vec![0u8; 0x300];
+            pe[0..2].copy_from_slice(b"MZ");
+            pe[0x3C..0x40].copy_from_slice(&(pe_off as u32).to_le_bytes());
+            pe[pe_off..coff_off].copy_from_slice(b"PE\0\0");
+            pe[coff_off..coff_off + 2].copy_from_slice(&0x8664u16.to_le_bytes());
+            pe[coff_off + 2..coff_off + 4].copy_from_slice(&1u16.to_le_bytes());
+            pe[coff_off + 16..coff_off + 18].copy_from_slice(&(size_of_opt as u16).to_le_bytes());
+            pe[opt_off..opt_off + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
+            pe[opt_off + 60..opt_off + 64].copy_from_slice(&0x200u32.to_le_bytes());
+            pe[opt_off + 108..opt_off + 112].copy_from_slice(&16u32.to_le_bytes());
+            pe[sec_off..sec_off + 6].copy_from_slice(b".text\0");
+            pe[sec_off + 16..sec_off + 20].copy_from_slice(&0x100u32.to_le_bytes());
+            pe[sec_off + 20..sec_off + 24].copy_from_slice(&0x200u32.to_le_bytes());
+            pe[0x200..0x300].fill(0x90);
+            let signed_pe = sign_pe_image_p256(&pe, &sk_boot, &boot_cert).expect("sign PE");
+            let mut tampered_pe = signed_pe.clone();
+            tampered_pe[0x210] ^= 0x01;
+            std::fs::write(out_dir.join("loader.efi"), &signed_pe).expect("write loader.efi");
+            std::fs::write(out_dir.join("loader.efi.tampered"), &tampered_pe)
+                .expect("write loader.efi.tampered");
+
+            println!("SB_P6_PREPARE=ok");
             return ExitCode::SUCCESS;
         }
         c => {

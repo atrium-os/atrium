@@ -246,6 +246,8 @@ signed manifest, so they don't change it.
 - Executables after boot are already covered differently: system services and apps come
   as signed bundles checked by Opifex and portcullisd. `mac_veriexec` for base binaries is
   left out of this spec.
+- **P6A (userspace/tooling — as built):** `atrium-tpm` (`src/secureboot.rs`, CLI `sb-inspect-esl` / `sb-inspect-auth` / `sb-pe-digest` / `sb-pe-verify`) implements pure-Rust PE/COFF Authenticode SHA-256 (`pe_authenticode_sha256` with strict bounds/overflow checks on DOS/PE/COFF/OptionalHeader/DataDirectory/SectionTable) and P-256 CMS signature embedding/verification (`sign_pe_image_p256` / `verify_pe_image_p256`) so image verification runs without GPL `sbsigntools`.
+- **P6B (remaining — `freebsd-src` / hardware):** add PKCS#11 (`libykcs11`) support to `uefisign(8)` in `freebsd-src`, build the loader with `LOADER_EFI_SECUREBOOT`/`LOADER_VERIEXEC`, and verify in an OVMF-SB VM + real hardware.
 
 ### 6.3 Enrolling our keys
 
@@ -258,6 +260,11 @@ signed manifest, so they don't change it.
   dual boot keeps working.
 - The machine's platform key goes into its Arca machine store. Changing secure boot keys
   later needs it.
+- **P6A (userspace/Arca/Curia — as built):**
+  - `atrium-tpm` (`src/secureboot.rs`) implements bounded canonical `EFI_SIGNATURE_LIST` construction/parsing, strict X.509 DER structural validation, `SetupMode == 1` gating, and `EFI_VARIABLE_AUTHENTICATION_2` bundle generation/inspection for `db`, `KEK`, and `PK`. `MicrosoftCaPolicy::Pinned2011And2023` pins Microsoft Corporation UEFI CA 2011 (`48e99b99…`), Microsoft UEFI CA 2023 (`f6124e34…`), and Windows CAs (`e8e95f07…` / `076f1fea…`), failing closed if any required Microsoft CA is absent.
+  - `arcad` (`sb_op::SB_PK_MINT` / `SB_PK_ARCHIVE` / `SB_PK_INFO` / `SB_PK_SIGN_AUTH`, `ARCA_SERVICES` `atrium-secureboot`) stores the machine Platform Key (`PK`) as `Kind::P256` (`Shape::Key`) inside the machine store (never unsealed in `/tmp` or `/var/db`, never released by `RELEASE`, and refusing access with `LOCKED` whenever P5 boot trust or `machine.tpm` fails).
+  - `curia` (`src/secure_boot.rs`, rendered on the Devices page) displays Secure Boot/TPM tier status, explains clearing `PK` in firmware when `SetupMode == 0`, and requires `SetupMode == 1` plus the exact typed phrase `"ENROLL ATRIUM SECURE BOOT"` before dispatching enrolment.
+- **P6B (remaining — `freebsd-src` / OVMF-SB / hardware):** live `efivar`/UEFI `SetVariable` write path against a Secure Boot-enabled OVMF VM (`OVMF_CODE.secboot.fd`) and the R9700 bare-metal box.
 
 ### 6.4 The shim route (not now)
 
@@ -290,7 +297,7 @@ holds on real hardware.
 | **P3** | user root key mix (§4.2), recovery key required, passcode change, NV counter (§4.4) | unlock, wrong-passcode lockout, rollback refusal and TPM-loss recovery gates in the VM |
 | **P4** | device-bound keys (§4.5): DBSC and device-bound passkeys | rest of Arca A4 |
 | **P5** | **P5A (userspace/policy, as built):** `boot` key role, signed boot manifest, PCR 4/(7)/9 `PolicyAuthorize` in `opifex-catalog`/`atrium-tpm`/`arcad`<br>**P5B (remaining, `freebsd-src`):** `stand/efi/libefi/tpm.c` measurement, boot manifest check & PCR 9 extend, tunable allowlist in loader | P5A: host + `arca-tpm-vm-check.sh` pass<br>P5B: PCRs match the signed policy in the VM from cold boot; a changed kernel won't open the machine store |
-| **P6** | secure boot: uefisign with PKCS#11, verified loader, enrolment in Curia | tier T in the secure-boot OVMF VM; then on the R9700 box with Ubuntu still booting |
+| **P6** | **P6A (userspace/Arca/Curia, as built):** `EFI_SIGNATURE_LIST` & `EFI_VARIABLE_AUTHENTICATION_2` bundles (`db`/`KEK`/`PK`), Microsoft UEFI CA (2011 & 2023) + Windows CA preservation, PE Authenticode SHA-256 + P-256 verification, fail-closed `arcad` machine `PK` storage (`Kind::P256`), Curia status & typed confirmation<br>**P6B (remaining, `freebsd-src`/hardware):** `uefisign` PKCS#11 C patch, `LOADER_EFI_SECUREBOOT`/`LOADER_VERIEXEC` loader, live OVMF-SB & hardware enrolment | P6A: host tests + `arca-tpm-vm-check.sh` pass<br>P6B: tier T in the secure-boot OVMF VM; then on the R9700 box with Ubuntu still booting |
 | **P7** | system disk encryption: its own spec (tessera-encryption.md §11) | — |
 
 ## 9. Not in this spec

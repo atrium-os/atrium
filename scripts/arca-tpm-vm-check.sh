@@ -35,7 +35,7 @@ os.execvp("sh", ["sh", sys.argv[1], *sys.argv[3:]])
 PY
 fi
 
-gate_begin arca-tpm-vm-check 24
+gate_begin arca-tpm-vm-check 28
 
 VAAHANA_BIN="${VAAHANA_BIN:-$HOME/src/vaahana/target/release/vaahana}"
 [ -x "$VAAHANA_BIN" ] || VAAHANA_BIN="$HOME/girivs82/vaahana/target/release/vaahana"
@@ -74,16 +74,18 @@ PY
 
 ok "prerequisites (amd64, base=$BASE_RAW, ssh_port=$VM_SSH_PORT)"
 
-# Check 2: Cross-build x86_64-unknown-freebsd arcad and arca-probe on the host.
-if (cd "$ROOT/arca/arcad" && cargo build --locked -q --release --target x86_64-unknown-freebsd --bin arcad --bin arca-probe); then
-    ok "cross-build x86_64-unknown-freebsd arcad and arca-probe"
+# Check 2: Cross-build x86_64-unknown-freebsd arcad, arca-probe, and atrium-tpm on the host.
+if (cd "$ROOT/arca/arcad" && cargo build --locked -q --release --target x86_64-unknown-freebsd --bin arcad --bin arca-probe) \
+    && (cd "$ROOT/arca/atrium-tpm" && cargo build --locked -q --release --target x86_64-unknown-freebsd --bin atrium-tpm); then
+    ok "cross-build x86_64-unknown-freebsd arcad, arca-probe, and atrium-tpm"
 else
     gate_abort "x86_64-unknown-freebsd cross-build failed"
 fi
 
 ARCAD_BIN="$ROOT/arca/arcad/target/x86_64-unknown-freebsd/release/arcad"
 PROBE_BIN="$ROOT/arca/arcad/target/x86_64-unknown-freebsd/release/arca-probe"
-[ -x "$ARCAD_BIN" ] && [ -x "$PROBE_BIN" ] || gate_abort "missing cross-built binaries"
+ATRIUM_TPM_BIN="$ROOT/arca/atrium-tpm/target/x86_64-unknown-freebsd/release/atrium-tpm"
+[ -x "$ARCAD_BIN" ] && [ -x "$PROBE_BIN" ] && [ -x "$ATRIUM_TPM_BIN" ] || gate_abort "missing cross-built binaries"
 
 mkdir -p "$HOME/atrium-vm" "$EVIDENCE_DIR"
 RUN_DIR="$(mktemp -d "$HOME/atrium-vm/arca-tpm-gate.XXXXXX")" || gate_abort "mktemp failed"
@@ -247,7 +249,7 @@ put() { scp $SSHOPT -P "$VM_SSH_PORT" -q "$1" "root@localhost:$2"; }
 
 g "mkdir -p /root/arca-tpm-test" >/dev/null 2>&1 || gate_abort "failed to create guest staging dir"
 stage_ok=1
-for f in "$ARCAD_BIN" "$PROBE_BIN" "$ROOT/etc/atrium.devfs.rules"; do
+for f in "$ARCAD_BIN" "$PROBE_BIN" "$ATRIUM_TPM_BIN" "$ROOT/etc/atrium.devfs.rules"; do
     bn="$(basename "$f")"
     put "$f" "/root/arca-tpm-test/$bn" || { stage_ok=0; break; }
     lh="$(shasum -a 256 "$f" | awk '{print $1}')"
@@ -258,7 +260,7 @@ for f in "$ARCAD_BIN" "$PROBE_BIN" "$ROOT/etc/atrium.devfs.rules"; do
     fi
 done
 if [ "$stage_ok" -eq 1 ]; then
-    ok "staged arcad, arca-probe, atrium.devfs.rules with verified SHA-256"
+    ok "staged arcad, arca-probe, atrium-tpm, atrium.devfs.rules with verified SHA-256"
 else
     gate_abort "binary staging or SHA-256 check failed"
 fi
@@ -276,10 +278,12 @@ pw usershow arcasig >/dev/null 2>&1 || pw useradd arcasig -u 50805 -d /nonexiste
 pw usershow arcavol >/dev/null 2>&1 || pw useradd arcavol -u 50806 -d /nonexistent -s /usr/sbin/nologin
 pw usershow arcabroker >/dev/null 2>&1 || pw useradd arcabroker -u 50807 -d /nonexistent -s /usr/sbin/nologin
 pw usershow arcawork >/dev/null 2>&1 || pw useradd arcawork -u 50808 -d /nonexistent -s /usr/sbin/nologin
+pw usershow arcasb >/dev/null 2>&1 || pw useradd arcasb -u 50809 -d /nonexistent -s /usr/sbin/nologin
 
 mkdir -p /usr/local/bin
 install -m 755 /root/arca-tpm-test/arcad /usr/local/bin/atrium-arcad-test
 install -m 755 /root/arca-tpm-test/arca-probe /usr/local/bin/arca-probe-test
+install -m 755 /root/arca-tpm-test/atrium-tpm /usr/local/bin/atrium-tpm-test
 
 # 2. Load etc/atrium.devfs.rules and verify [atrium_arca=32] unhides tpm0 mode 0600 user 65020.
 mkdir -p /usr/local/etc/atrium
@@ -299,12 +303,16 @@ GUEST_TMP="$(mktemp -d /tmp/arca-tpm-gate.XXXXXX)"
 chmod 711 "$GUEST_TMP"
 DEVFS_DIR="$GUEST_TMP/devfs"
 P5_DIR="$GUEST_TMP/p5"
+P6_DIR="$GUEST_TMP/p6"
+P6_SB_DIR="$GUEST_TMP/p6/sb"
 SNAP_DIR="$GUEST_TMP/snap"
 LOG_DIR="$GUEST_TMP/logs"
 RUN_DIR_GUEST="$GUEST_TMP/run"
-mkdir -p "$DEVFS_DIR" "$P5_DIR" "$SNAP_DIR" "$LOG_DIR" "$RUN_DIR_GUEST"
+mkdir -p "$DEVFS_DIR" "$P5_DIR" "$P6_DIR" "$P6_SB_DIR" "$SNAP_DIR" "$LOG_DIR" "$RUN_DIR_GUEST"
 chown _arca:_arca "$P5_DIR" "$LOG_DIR" "$RUN_DIR_GUEST"
-chmod 700 "$P5_DIR" "$SNAP_DIR" "$LOG_DIR" "$RUN_DIR_GUEST"
+chown arcasb:_arca "$P6_SB_DIR"
+chmod 755 "$P6_DIR"
+chmod 700 "$P5_DIR" "$P6_SB_DIR" "$SNAP_DIR" "$LOG_DIR" "$RUN_DIR_GUEST"
 
 umount "$DEVFS_DIR" 2>/dev/null || true
 mount -t devfs devfs "$DEVFS_DIR"
@@ -336,7 +344,7 @@ start_arcad() {
     state_d="${3:-$STATE_DIR}"
     extra_env="${4:-}"
     rm -f "$SOCK"
-    su -m _arca -c "ARCA_DIR='$state_d' ARCA_SOCKET='$SOCK' ARCA_APP_REGISTRY='$REG' ARCA_SIGILLUM_SOCKET=none ARCA_VESTIBULUM_UID=50093 ARCA_SERVICES='vinculumd=50804,sigillumd=50805,atrium-volumes=50806' ARCA_WEB_BROKER='org.atrium.navigator $PUB_BROKER' ARCA_TPM_PATH='$tpm_path' $extra_env /usr/local/bin/atrium-arcad-test >'$log_file' 2>&1 & echo \$! > '$PID_FILE'"
+    su -m _arca -c "ARCA_DIR='$state_d' ARCA_SOCKET='$SOCK' ARCA_APP_REGISTRY='$REG' ARCA_SIGILLUM_SOCKET=none ARCA_VESTIBULUM_UID=50093 ARCA_SERVICES='vinculumd=50804,sigillumd=50805,atrium-volumes=50806,atrium-secureboot=50809' ARCA_WEB_BROKER='org.atrium.navigator $PUB_BROKER' ARCA_TPM_PATH='$tpm_path' $extra_env /usr/local/bin/atrium-arcad-test >'$log_file' 2>&1 & echo \$! > '$PID_FILE'"
     i=0
     while [ "$i" -lt 40 ] && [ ! -S "$SOCK" ]; do
         sleep 0.25
@@ -586,6 +594,66 @@ cat "$LOG_DIR/arcad-p5-bad-policy.log"
 grep -q "boot policy key is not an authorized boot key" "$LOG_DIR/arcad-p5-bad-policy.log"
 echo "GATE_P5_BAD_POLICY_REFUSED=ok"
 
+# 7b. P6A: Secure Boot variable bundles, Microsoft CA preservation refusal/pass, PE Authenticode,
+# and fail-closed machine Platform Key (PK) archival/signing in arcad machine store.
+P6_PREP="$(/usr/local/bin/arca-probe-test - sb-p6-prepare "$P6_DIR")"
+echo "$P6_PREP"
+[ "$P6_PREP" = "SB_P6_PREPARE=ok" ]
+
+# Production sb-inspect-esl MUST fail closed on Atrium-only db missing Microsoft CAs.
+if /usr/local/bin/atrium-tpm-test sb-inspect-esl "$P6_DIR/db.atrium_only.esl" >"$LOG_DIR/p6-bad-db.log" 2>&1; then
+    echo "ERROR: sb-inspect-esl accepted Atrium-only db without Microsoft CAs"
+    exit 1
+fi
+grep -q "Microsoft" "$LOG_DIR/p6-bad-db.log"
+/usr/local/bin/atrium-tpm-test sb-inspect-auth PK "$P6_DIR/pk.auth"
+/usr/local/bin/atrium-tpm-test sb-inspect-auth KEK "$P6_DIR/kek.auth" "$P6_DIR/pk.cer"
+echo "GATE_P6_SB_BUNDLES_MS_CA=ok"
+
+PE_DIG="$(/usr/local/bin/atrium-tpm-test sb-pe-digest "$P6_DIR/loader.efi")"
+echo "PE_DIG=$PE_DIG"
+[ "${#PE_DIG}" -eq 64 ]
+/usr/local/bin/atrium-tpm-test sb-pe-verify "$P6_DIR/loader.efi" "$P6_DIR/boot.cer"
+if /usr/local/bin/atrium-tpm-test sb-pe-verify "$P6_DIR/loader.efi.tampered" "$P6_DIR/boot.cer" >/dev/null 2>&1; then
+    echo "ERROR: sb-pe-verify accepted tampered PE image"
+    exit 1
+fi
+if /usr/local/bin/atrium-tpm-test sb-pe-verify "$P6_DIR/loader.efi" "$P6_DIR/kek.cer" >/dev/null 2>&1; then
+    echo "ERROR: sb-pe-verify accepted wrong signing certificate"
+    exit 1
+fi
+echo "GATE_P6_PE_AUTHENTICODE=ok"
+
+# Machine PK archival, persistence across restart, Shape::Key non-releasability, and PK signing.
+start_arcad "$DEVFS_DIR/tpm0" "$LOG_DIR/arcad-p6-pk-mint.log" "$STATE_DIR_P5" "$P5_ENV"
+PK_UNAUTH="$(su -m arcabt -c "/usr/local/bin/arca-probe-test '$SOCK' sb-pk-mint 0 Unauthorized")"
+[ "$PK_UNAUTH" = "status=1 body=" ]
+PK_MINT="$(su -m arcasb -c "/usr/local/bin/arca-probe-test '$SOCK' sb-pk-mint 0 'Atrium VM PK'")"
+echo "PK_MINT_STATUS=$(printf '%s' "$PK_MINT" | cut -d' ' -f1)"
+PK_MINT_HEX="$(printf '%s' "$PK_MINT" | sed -n 's/^status=0 body=//p')"
+[ -n "$PK_MINT_HEX" ]
+PK_ID="$(printf '%s' "$PK_MINT_HEX" | cut -c1-32)"
+PK_REL="$(su -m arcasb -c "/usr/local/bin/arca-probe-test '$SOCK' release '$PK_ID'")"
+echo "PK_REL=$PK_REL"
+[ "$PK_REL" = "status=11 body=" ]
+stop_arcad
+
+# Reopen arcad with P5 trust -> PK reloads from machine.tpm-sealed machine store and signs KEK.
+start_arcad "$DEVFS_DIR/tpm0" "$LOG_DIR/arcad-p6-pk-reload.log" "$STATE_DIR_P5" "$P5_ENV"
+PK_INFO="$(su -m arcasb -c "/usr/local/bin/arca-probe-test '$SOCK' sb-pk-info-cert '$P6_SB_DIR/archived-pk.cer'")"
+echo "PK_INFO=$PK_INFO"
+printf '%s\n' "$PK_INFO" | grep -q "^status=0 id=$PK_ID "
+PK_SIGN_KEK="$(su -m arcasb -c "/usr/local/bin/arca-probe-test '$SOCK' sb-pk-sign KEK '$P6_DIR/kek.esl' '$P6_SB_DIR/pk-signed-kek.auth'")"
+case "$PK_SIGN_KEK" in status=0\ body=*) ;; *) echo "sb-pk-sign KEK failed: $PK_SIGN_KEK"; exit 1 ;; esac
+/usr/local/bin/atrium-tpm-test sb-inspect-auth KEK "$P6_SB_DIR/pk-signed-kek.auth" "$P6_SB_DIR/archived-pk.cer"
+# Signing Atrium-only db missing Microsoft CAs MUST fail closed.
+PK_SIGN_BAD_DB="$(su -m arcasb -c "/usr/local/bin/arca-probe-test '$SOCK' sb-pk-sign db '$P6_DIR/db.atrium_only.esl'")"
+echo "PK_SIGN_BAD_DB=$PK_SIGN_BAD_DB"
+[ "$PK_SIGN_BAD_DB" = "status=1 body=" ]
+test ! -e "$STATE_DIR_P5/machine.key"
+stop_arcad
+echo "GATE_P6_MACHINE_PK_SEAL=ok"
+
 # 8. Extend PCR 9 on /dev/tpm0 (simulating an altered kernel/manifest).
 /usr/local/bin/arca-probe-test - pcr-extend /dev/tpm0 9 abababababababababababababababababababababababababababababababab
 echo "GATE_PCR_EXTEND=ok"
@@ -613,9 +681,16 @@ start_arcad "$DEVFS_DIR/tpm0" "$LOG_DIR/arcad-p5-tpm-pcr-fail.log" "$STATE_DIR_P
 REL_P5_TPM_FAIL="$(su -m arcabt -c "/usr/local/bin/arca-probe-test '$SOCK' release '$BID_P5'")"
 echo "REL_P5_TPM_FAIL=$REL_P5_TPM_FAIL"
 [ "$REL_P5_TPM_FAIL" = "status=2 body=" ]
+PK_FAIL_INFO="$(su -m arcasb -c "/usr/local/bin/arca-probe-test '$SOCK' sb-pk-info")"
+echo "PK_FAIL_INFO=$PK_FAIL_INFO"
+[ "$PK_FAIL_INFO" = "status=2 body=" ]
+PK_FAIL_SIGN="$(su -m arcasb -c "/usr/local/bin/arca-probe-test '$SOCK' sb-pk-sign KEK '$P6_DIR/kek.esl'")"
+echo "PK_FAIL_SIGN=$PK_FAIL_SIGN"
+[ "$PK_FAIL_SIGN" = "status=2 body=" ]
 cat "$LOG_DIR/arcad-p5-tpm-pcr-fail.log"
 grep -q "TPM command refused: TPM_RC(0x000001c4" "$LOG_DIR/arcad-p5-tpm-pcr-fail.log"
 echo "GATE_PCR_FAIL_CLOSED=ok"
+echo "GATE_P6_PK_FAIL_CLOSED=ok"
 GUEST_SCRIPT
 then
     sed 's/^/    /' "$GUEST_OUT"
@@ -635,8 +710,12 @@ then
         "GATE_P5_BAD_ROLE_REFUSED=ok" \
         "GATE_P5_BAD_TUNABLE_REFUSED=ok" \
         "GATE_P5_BAD_POLICY_REFUSED=ok" \
+        "GATE_P6_SB_BUNDLES_MS_CA=ok" \
+        "GATE_P6_PE_AUTHENTICODE=ok" \
+        "GATE_P6_MACHINE_PK_SEAL=ok" \
         "GATE_PCR_EXTEND=ok" \
-        "GATE_PCR_FAIL_CLOSED=ok"
+        "GATE_PCR_FAIL_CLOSED=ok" \
+        "GATE_P6_PK_FAIL_CLOSED=ok"
     do
         if grep -qx "$marker" "$GUEST_OUT"; then
             ok "guest $marker"

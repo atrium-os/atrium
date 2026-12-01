@@ -656,3 +656,196 @@ fn p5_boot_manifest_policy_authorize_and_refusals() {
     )
     .is_err());
 }
+
+#[test]
+fn p6a_machine_pk_archival_signing_and_p5_fail_closed() {
+    use arca_store::codec::Reader as StoreReader;
+    use arcad::proto::sb_op;
+    use atrium_tpm::boot::{verifying_key_to_pem, BootFile, BootManifest, BootPolicy, DEFAULT_BOOT_POLICY_REF};
+    use atrium_tpm::secureboot::{
+        encode_esl_lists, generate_p256_cert_der, inspect_and_verify_auth_var, EfiSignatureList,
+        EfiTime, MicrosoftCaPolicy, SecureBootVarKind, ATRIUM_SIGNATURE_OWNER_GUID,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let tpm = SwtpmInstance::start();
+
+    let sk_root = SigningKey::from_slice(&[0x11u8; 32]).unwrap();
+    let sk_cat = SigningKey::from_slice(&[0x22u8; 32]).unwrap();
+    let sk_boot = SigningKey::from_slice(&[0x44u8; 32]).unwrap();
+    let root_toml = format!(
+        "schema = \"atrium-catalog-root/1\"\nname = \"Atrium\"\nversion = 1\nexpires = 2000000000\nthreshold = 1\n\
+         \n[[key]]\npem = \"\"\"\n{}\"\"\"\nroles = [\"root\"]\n\
+         \n[[key]]\npem = \"\"\"\n{}\"\"\"\nroles = [\"catalog\"]\n\
+         \n[[key]]\npem = \"\"\"\n{}\"\"\"\nroles = [\"boot\"]\n",
+        verifying_key_to_pem(sk_root.verifying_key()).unwrap(),
+        verifying_key_to_pem(sk_cat.verifying_key()).unwrap(),
+        verifying_key_to_pem(sk_boot.verifying_key()).unwrap(),
+    );
+    let manifest = BootManifest::new(
+        "16.0-CURRENT-atrium-p6",
+        vec![BootFile { path: "/boot/kernel/kernel".into(), sha256: [0x55u8; 32] }],
+        vec!["autoboot_delay".into()],
+    )
+    .unwrap();
+    let signed_manifest = manifest.sign(&sk_boot).unwrap();
+    tpm.extend_pcr(9, &manifest.pcr9_digest());
+
+    let pcr_read = {
+        let transport = SwtpmTransport::connect_unix(&tpm.sock_path).unwrap();
+        let mut client = TpmClient::new(transport);
+        client.pcr_read(&atrium_tpm::boot::pcr_selection(false).unwrap()).unwrap()
+    };
+    let pcr4: [u8; 32] = pcr_read.digests[0].as_slice().try_into().unwrap();
+    let policy = BootPolicy::sign_for_manifest(&sk_boot, &manifest, &pcr4, None, DEFAULT_BOOT_POLICY_REF).unwrap();
+    let trust = arcad::tpm::BootTrustConfig {
+        root_toml,
+        manifest_text: signed_manifest.raw.clone(),
+        manifest_sig: signed_manifest.sig_line(),
+    };
+
+    let sb_label = Label::Service(sb_op::SERVICE.into());
+    let wrong_svc = Label::Service("vinculumd".into());
+    let wrong_app = Label::App {
+        user: "alice".into(),
+        publisher: [0x11u8; 32],
+        app_id: "org.example.app".into(),
+        persona: Some("main".into()),
+    };
+
+    // 1. Mint machine PK inside arcad (TPM + P5 trust active).
+    let (pk_id, pk_cert_der) = {
+        let mut s = new_state(dir.path(), TpmConfig::Swtpm(tpm.spec()));
+        s.set_boot_trust(trust.clone());
+        s.set_boot_policy_v2(policy.clone());
+        s.open_machine().unwrap();
+        assert!(!dir.path().join("machine.key").exists());
+
+        // Unauthorized callers MUST get DENIED.
+        let r_bad_svc = s.handle(&wrong_svc, sb_op::SB_PK_MINT, &body(|w| { w.u8(0); w.str("Bad"); }));
+        assert_eq!(r_bad_svc.status, status::DENIED);
+        let r_bad_app = s.handle(&wrong_app, sb_op::SB_PK_INFO, &[]);
+        assert_eq!(r_bad_app.status, status::DENIED);
+
+        // Mint PK.
+        let r_mint = s.handle(&sb_label, sb_op::SB_PK_MINT, &body(|w| {
+            w.u8(0);
+            w.str("Atrium Machine PK");
+        }));
+        assert_eq!(r_mint.status, status::OK);
+        let mut rd = StoreReader::new(r_mint.body.bytes());
+        let id = rd.array::<16>().unwrap();
+        let _pk = rd.array::<65>().unwrap();
+        let _sha = rd.array::<32>().unwrap();
+        let cert = rd.bytes(sb_op::PK_CERT_MAX).unwrap().to_vec();
+        rd.end().unwrap();
+
+        // Duplicate mint without replace=1 MUST return EXISTS.
+        let r_dup = s.handle(&sb_label, sb_op::SB_PK_MINT, &body(|w| {
+            w.u8(0);
+            w.str("Dup PK");
+        }));
+        assert_eq!(r_dup.status, status::EXISTS);
+
+        // op::RELEASE on PK ItemId MUST be refused (Shape::Key -> NOT_RELEASABLE).
+        let r_rel = s.handle(&sb_label, op::RELEASE, &id);
+        assert_eq!(r_rel.status, status::NOT_RELEASABLE);
+
+        (id, cert)
+    };
+
+    // 2. Restart arcad: PK info persists and signs KEK auth var, while Atrium-only db is refused.
+    let sk_kek = SigningKey::from_slice(&[0x77u8; 32]).unwrap();
+    let kek_cert = generate_p256_cert_der(&sk_kek, "Atrium KEK", &[1], true, "260101000000Z", "360101000000Z").unwrap();
+    let kek_esl = encode_esl_lists(&[
+        EfiSignatureList::new_x509(ATRIUM_SIGNATURE_OWNER_GUID, &kek_cert).unwrap(),
+    ])
+    .unwrap();
+    let atrium_only_db = encode_esl_lists(&[
+        EfiSignatureList::new_x509(ATRIUM_SIGNATURE_OWNER_GUID, &kek_cert).unwrap(),
+    ])
+    .unwrap();
+    let ts = EfiTime::new(2026, 12, 1, 10, 0, 0).unwrap().to_bytes().unwrap();
+
+    {
+        let mut s = new_state(dir.path(), TpmConfig::Swtpm(tpm.spec()));
+        s.set_boot_trust(trust.clone());
+        s.set_boot_policy_v2(policy.clone());
+        s.open_machine().unwrap();
+
+        let r_info = s.handle(&sb_label, sb_op::SB_PK_INFO, &[]);
+        assert_eq!(r_info.status, status::OK);
+        let mut rd = StoreReader::new(r_info.body.bytes());
+        assert_eq!(rd.array::<16>().unwrap(), pk_id);
+        let _ = rd.array::<65>().unwrap();
+        let _ = rd.array::<32>().unwrap();
+        assert_eq!(rd.bytes(sb_op::PK_CERT_MAX).unwrap(), pk_cert_der.as_slice());
+
+        let r_sign_kek = s.handle(&sb_label, sb_op::SB_PK_SIGN_AUTH, &body(|w| {
+            w.u8(2); // KEK
+            w.raw(&ts);
+            w.bytes(&kek_esl);
+        }));
+        assert_eq!(r_sign_kek.status, status::OK);
+        inspect_and_verify_auth_var(
+            SecureBootVarKind::Kek,
+            r_sign_kek.body.bytes(),
+            &[&pk_cert_der],
+            &MicrosoftCaPolicy::Pinned2011And2023,
+        )
+        .expect("PK-signed KEK bundle must verify");
+
+        // Signing an Atrium-only db ESL missing Microsoft CAs MUST fail closed.
+        let r_sign_bad_db = s.handle(&sb_label, sb_op::SB_PK_SIGN_AUTH, &body(|w| {
+            w.u8(3); // db
+            w.raw(&ts);
+            w.bytes(&atrium_only_db);
+        }));
+        assert_eq!(r_sign_bad_db.status, status::DENIED);
+    }
+
+    // 3. Explicit archive with replace=1 validates scalar vs cert and rejects mismatched cert.
+    let sk_pk2 = SigningKey::from_slice(&[0x88u8; 32]).unwrap();
+    let pk2_cert = generate_p256_cert_der(&sk_pk2, "Atrium Machine PK v2", &[2], true, "260101000000Z", "460101000000Z").unwrap();
+    {
+        let mut s = new_state(dir.path(), TpmConfig::Swtpm(tpm.spec()));
+        s.set_boot_trust(trust.clone());
+        s.set_boot_policy_v2(policy.clone());
+        s.open_machine().unwrap();
+
+        // Mismatched scalar & cert refused.
+        let r_bad_arch = s.handle(&sb_label, sb_op::SB_PK_ARCHIVE, &body(|w| {
+            w.u8(1);
+            w.raw(&[0x89u8; 32]);
+            w.bytes(&pk2_cert);
+        }));
+        assert_eq!(r_bad_arch.status, status::MALFORMED);
+
+        let scalar_bytes: [u8; 32] = sk_pk2.to_bytes().into();
+        let r_arch = s.handle(&sb_label, sb_op::SB_PK_ARCHIVE, &body(|w| {
+            w.u8(1);
+            w.raw(&scalar_bytes);
+            w.bytes(&pk2_cert);
+        }));
+        assert_eq!(r_arch.status, status::OK);
+    }
+
+    // 4. Tampered PCR 9 / failed P5 boot trust refuses all PK ops with status::LOCKED.
+    tpm.extend_pcr(9, &[0xBBu8; 32]);
+    {
+        let mut s = new_state(dir.path(), TpmConfig::Swtpm(tpm.spec()));
+        s.set_boot_trust(trust);
+        s.set_boot_policy_v2(policy);
+        assert!(s.open_machine().is_err());
+
+        assert_eq!(s.handle(&sb_label, sb_op::SB_PK_INFO, &[]).status, status::LOCKED);
+        assert_eq!(
+            s.handle(&sb_label, sb_op::SB_PK_SIGN_AUTH, &body(|w| { w.u8(2); w.raw(&ts); w.bytes(&kek_esl); })).status,
+            status::LOCKED
+        );
+        assert_eq!(
+            s.handle(&sb_label, sb_op::SB_PK_MINT, &body(|w| { w.u8(1); w.str("Locked"); })).status,
+            status::LOCKED
+        );
+    }
+}
