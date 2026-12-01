@@ -18,6 +18,7 @@ pub use folium_font::subset as font;
 use std::io::{self, Write};
 
 mod out;
+pub mod diagram;
 pub mod sheet;
 pub mod slides;
 

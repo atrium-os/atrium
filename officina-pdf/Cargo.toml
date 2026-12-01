@@ -15,6 +15,8 @@ officina-draw = { path = "../officina-draw" }
 officina-text = { path = "../officina-text" }
 # Decks drawn as display lists (printing from Slides).
 officina-slides = { path = "../officina-slides" }
+# Diagrams drawn as display lists (printing and PDF export from Diagram).
+officina-diagram = { path = "../officina-diagram", default-features = false }
 # The in-process decoder, used only when the app installed none
 # (officina_text::picture): Write installs its worker's and builds without it.
 navigator-image = { path = "../navigator-image", features = ["office"], optional = true }
@@ -29,6 +31,11 @@ unicode-segmentation = "1"
 
 [profile.release]
 debug = 1
+
+# navigator-fonts vendors a one-line fix to pathfinder_simd (see its
+# vendor/README.md); standalone crates depending on officina-text repeat it.
+[patch.crates-io]
+pathfinder_simd = { path = "../navigator-fonts/vendor/pathfinder_simd" }
 
 [dev-dependencies]
 png = "0.17"

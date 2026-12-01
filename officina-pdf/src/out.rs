@@ -129,6 +129,22 @@ impl<W: Write> Pdf<W> {
         }).map(|picture| picture.map(|(name, _)| name))
     }
 
+    /// Pre-decoded straight RGBA8 pixels `(w, h, pixels)` embedded once under
+    /// `key` as a deflated RGB Image XObject (+ Gray SMask when translucent),
+    /// without invoking any image decoder (safe with `default-features = false`).
+    pub fn rgba_picture<'a>(
+        &mut self,
+        page: &mut Page,
+        key: u64,
+        rgba: impl FnOnce() -> Option<(u32, u32, &'a [u8])>,
+    ) -> io::Result<Option<String>> {
+        self.register_picture(page, key, |out| match rgba() {
+            Some((w, h, pixels)) if w > 0 && h > 0 => write_pixels(out, w, h, pixels, [0, 0, w, h]),
+            _ => Ok(None),
+        })
+        .map(|picture| picture.map(|(name, _)| name))
+    }
+
     /// Embed just the pixels intersecting the source crop. Keep fractional
     /// edges for the caller's clip so subpixel crops preserve placement.
     pub fn cropped_picture(&mut self, page: &mut Page, key: u64, bytes: &[u8], crop: [i32; 4]) -> io::Result<Option<(String, [f64; 4])>> {
@@ -824,12 +840,28 @@ fn image_head(w: u32, h: u32, cs: &str) -> Dict {
 
 fn write_pixels<W: Write>(o: &mut Writer<W>, source_w: u32, source_h: u32, rgba: &[u8], region: [u32; 4]) -> io::Result<Option<PictureObject>> {
     let [x, y, w, h] = region;
-    let stride = source_w as usize * 4;
-    if w == 0 || h == 0 || rgba.len() / stride < source_h as usize {
+    if source_w == 0 || source_h == 0 || w == 0 || h == 0 {
         return Ok(None);
     }
-    let count = w as usize * h as usize;
-    let mut rgb = Vec::with_capacity(count * 3);
+    if x.checked_add(w).is_none_or(|r| r > source_w) || y.checked_add(h).is_none_or(|b| b > source_h) {
+        return Ok(None);
+    }
+    let Some(stride) = (source_w as usize).checked_mul(4) else {
+        return Ok(None);
+    };
+    let Some(expected) = stride.checked_mul(source_h as usize) else {
+        return Ok(None);
+    };
+    if rgba.len() < expected {
+        return Ok(None);
+    }
+    let Some(count) = (w as usize).checked_mul(h as usize) else {
+        return Ok(None);
+    };
+    let Some(rgb_len) = count.checked_mul(3) else {
+        return Ok(None);
+    };
+    let mut rgb = Vec::with_capacity(rgb_len);
     let mut alpha = Vec::with_capacity(count);
     let start = x as usize * 4;
     let end = start + w as usize * 4;
