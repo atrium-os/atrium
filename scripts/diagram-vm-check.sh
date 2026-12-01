@@ -607,22 +607,30 @@ try:
             ("guest_adversarial_svg_use_bomb", "svg", "evil-use-bomb.svg", False),
         ]
         for idx, (label, kind, src, must_fail) in enumerate(adv_cases):
+            # Inspect raw `.err` tab-delimited fields inside the guest before serial TTY OXTABS expands `\t`.
             cmd = (
                 f"/root/diagram-gate/officina-convert {kind} "
                 f"< /root/diagram-gate/fixtures/{src} > {RUN_DIR}/{label}.out 2> {RUN_DIR}/{label}.err; "
-                f"echo ADV_RC=$?; head -n 5 {RUN_DIR}/{label}.err"
+                f"rc=$?; "
+                f"err_ok=$(awk -F'\\t' '$1==\"error\" && NF>=2 {{c++}} END {{print c+0}}' {RUN_DIR}/{label}.err 2>/dev/null || echo 0); "
+                f"note_ok=$(awk -F'\\t' '$1==\"note\" && NF>=2 {{c++}} END {{print c+0}}' {RUN_DIR}/{label}.err 2>/dev/null || echo 0); "
+                f"done_ok=$(grep -c '^done$' {RUN_DIR}/{label}.err 2>/dev/null || true); "
+                f"echo ADV_RC=$rc ERR_LINE=$err_ok NOTE_LINE=$note_ok DONE_LINE=$done_ok; head -n 5 {RUN_DIR}/{label}.err"
             )
             out = send_cmd(proc, reader, cmd, f"A{idx}", 60)
             with open(os.path.join(EVIDENCE_DIR, f"{label}.log"), "w") as lf:
                 lf.write(out)
-            m = re.search(r"ADV_RC=(\d+)", out)
+            m = re.search(r"ADV_RC=(\d+) ERR_LINE=(\d+) NOTE_LINE=(\d+) DONE_LINE=(\d+)", out)
             rc = int(m.group(1)) if m else -1
+            err_lines = int(m.group(2)) if m else 0
+            note_lines = int(m.group(3)) if m else 0
+            done_lines = int(m.group(4)) if m else 0
             if must_fail:
-                ok_adv = rc == 1 and "error\t" in out
-                rows.append((label, 0 if ok_adv else 1, f"rc={rc} refused cleanly"))
+                ok_adv = rc == 1 and err_lines >= 1
+                rows.append((label, 0 if ok_adv else 1, f"rc={rc} err_lines={err_lines} refused cleanly"))
             else:
-                ok_adv = (rc == 1 and "error\t" in out) or (rc == 0 and "note\t" in out and "done" in out)
-                rows.append((label, 0 if ok_adv else 1, f"rc={rc} bounded without silent drop"))
+                ok_adv = (rc == 1 and err_lines >= 1) or (rc == 0 and note_lines >= 1 and done_lines >= 1)
+                rows.append((label, 0 if ok_adv else 1, f"rc={rc} err_lines={err_lines} note_lines={note_lines} bounded without silent drop"))
 
         # 9-11: Cross-compiled FreeBSD arm64 officina-diagram test binaries.
         test_suites = [
