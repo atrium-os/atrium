@@ -26,7 +26,7 @@ pub mod text;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use officina_slides::model::Deck;
+use officina_slides::model::{Deck, CHROME_DATE, CHROME_FOOTER, CHROME_HEADER, CHROME_SLIDE_NUM};
 
 use crate::doc::props::esc_s;
 use crate::pptx::Loaded;
@@ -290,7 +290,7 @@ fn freeform(o: &Opts) -> Option<String> {
             }
             1 => {
                 for _ in 0..count.max(1) {
-                    let Some(q) = pts.get(p..p + 3) else { break };
+                    let Some(q) = pts.get(p..p.saturating_add(3)) else { break };
                     if !moved {
                         break;
                     }
@@ -640,7 +640,12 @@ impl<'a> Tr<'a> {
         let plens: Vec<usize> = pruns.iter().map(|r| r.0).collect();
         let clens: Vec<usize> = cruns.iter().map(|r| r.0).collect();
         let mut start = 0;
+        let mut pcount = 0usize;
         loop {
+            pcount += 1;
+            if pcount > 100_000 {
+                break;
+            }
             let end = (start..n).find(|&i| t.text[i] == 0x0D).unwrap_or(n);
             let (lvl, pf) = pruns.get(lookup(&plens, start)).map(|r| (r.1, r.2.clone())).unwrap_or_default();
             out.push_str("<a:p>");
@@ -1052,8 +1057,60 @@ fn tree_start() -> &'static str {
     r#"<p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>"#
 }
 
-/// The PresentationML package for a `.ppt`: (part name, bytes).
-fn translate(data: &[u8], password: Option<&str>, rep: &mut Report) -> Result<Vec<(String, Vec<u8>)>, PptError> {
+#[derive(Default, Clone)]
+struct HfData {
+    show: u8,
+    hide: u8,
+    date: Option<String>,
+    header: Option<String>,
+    footer: Option<String>,
+}
+
+fn read_hf(hf: Rec) -> HfData {
+    let mut out = HfData::default();
+    if let Some(atom) = hf.child(0x0FDA) {
+        let flags = u16_at(atom.body, 2);
+        for (mask, bit) in [(0x01, CHROME_DATE), (0x08, CHROME_SLIDE_NUM), (0x10, CHROME_HEADER), (0x20, CHROME_FOOTER)] {
+            if flags & mask != 0 {
+                out.show |= bit;
+            } else {
+                out.hide |= bit;
+            }
+        }
+    }
+    for k in hf.kids().filter(|k| k.ty == ty::CSTRING) {
+        let t = String::from_utf16_lossy(&k.body.chunks_exact(2).take(4096).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>());
+        if t.is_empty() {
+            continue;
+        }
+        match k.inst {
+            0 => out.date = Some(t),
+            1 => out.header = Some(t),
+            2 => out.footer = Some(t),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn hf_xml(hf: Option<&HfData>) -> String {
+    let Some(hf) = hf else { return String::new() };
+    if hf.show == 0 && hf.hide == 0 {
+        return String::new();
+    }
+    let mut attrs = String::new();
+    for (attr, bit) in [("dt", CHROME_DATE), ("ftr", CHROME_FOOTER), ("sldNum", CHROME_SLIDE_NUM), ("hdr", CHROME_HEADER)] {
+        if (hf.hide & bit) != 0 {
+            let _ = write!(attrs, r#" {attr}="0""#);
+        } else if (hf.show & bit) != 0 {
+            let _ = write!(attrs, r#" {attr}="1""#);
+        }
+    }
+    if attrs.is_empty() { String::new() } else { format!("<p:hf{attrs}/>") }
+}
+
+/// The PresentationML package for a `.ppt`: (part name, bytes) and per-slide chrome text.
+fn translate(data: &[u8], password: Option<&str>, rep: &mut Report) -> Result<(Vec<(String, Vec<u8>)>, Vec<HfData>), PptError> {
     if !crate::cfb::is_cfb(data) {
         let head = String::from_utf8_lossy(&data[..data.len().min(512)]).to_ascii_lowercase();
         return Err(PptError::Bad(if head.contains("<html") || head.contains("<?xml") { "this .ppt is really an HTML or XML file, which isn't supported".into() } else { "not a PowerPoint 97–2003 presentation".into() }));
@@ -1093,7 +1150,7 @@ fn translate(data: &[u8], password: Option<&str>, rep: &mut Report) -> Result<Ve
     if let Some(l) = doc.child(ty::EX_OBJ_LIST) {
         for h in l.kids().filter(|k| k.ty == ty::EX_HYPERLINK).take(1 << 14) {
             let Some(id) = h.child(ty::EX_HYPERLINK_ATOM).map(|a| u32_at(a.body, 0)) else { continue };
-            let target = h.kids().find(|k| k.ty == ty::CSTRING && k.inst == 1).map(|k| String::from_utf16_lossy(&k.body.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()));
+            let target = h.kids().find(|k| k.ty == ty::CSTRING && k.inst == 1).map(|k| String::from_utf16_lossy(&k.body.chunks_exact(2).take(8192).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()));
             if let Some(t) = target.filter(|t| !t.is_empty() && t.len() < 8192) {
                 tr.links.insert(id, t);
             }
@@ -1124,6 +1181,8 @@ fn translate(data: &[u8], password: Option<&str>, rep: &mut Report) -> Result<Ve
             lists[i].push((a, texts(rs.into_iter())));
         }
     }
+    let doc_hf = doc.kids().find(|k| k.ty == ty::HEADERS_FOOTERS && k.inst == 3).map(read_hf);
+    let mut slide_hf: Vec<HfData> = Vec::new();
     let default_scheme = [0xFFFFFF, 0x000000, 0x808080, 0x000000, 0xBBE0E3, 0x333399, 0x009999, 0x99CC00];
     let mut parts: Vec<(String, Vec<u8>)> = Vec::new();
     // Masters: main masters become a master and a layout each; title
@@ -1185,10 +1244,11 @@ fn translate(data: &[u8], password: Option<&str>, rep: &mut Report) -> Result<Ve
         }
         master_sizes.push(body_sizes);
         let x = format!(
-            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sldMaster {NS}><p:cSld>{}{}{tree}</p:spTree></p:cSld><p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/><p:sldLayoutIdLst><p:sldLayoutId id="{}" r:id="rId1"/></p:sldLayoutIdLst><p:txStyles>{styles}</p:txStyles></p:sldMaster>"#,
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sldMaster {NS}><p:cSld>{}{}{tree}</p:spTree></p:cSld><p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/><p:sldLayoutIdLst><p:sldLayoutId id="{}" r:id="rId1"/></p:sldLayoutIdLst><p:txStyles>{styles}</p:txStyles>{}</p:sldMaster>"#,
             bg_xml(bg),
             tree_start(),
-            2147483648u64 + n as u64
+            2147483648u64 + n as u64,
+            hf_xml(doc_hf.as_ref()),
         );
         parts.push((format!("ppt/slideMasters/slideMaster{n}.xml"), x.into_bytes()));
         parts.push((format!("ppt/slideMasters/_rels/slideMaster{n}.xml.rels"), rels_xml(&ctx.rels)));
@@ -1261,13 +1321,17 @@ fn translate(data: &[u8], password: Option<&str>, rep: &mut Report) -> Result<Ve
         }
         let follow_bg = atom.is_some_and(|x| u16_at(x.body, 20) & 0x4 != 0);
         let bg = if follow_bg { None } else { background(&tr, s.child(ty::PP_DRAWING), &ctx) };
+        let show_master = if atom.is_some_and(|x| u16_at(x.body, 20) & 0x1 == 0) { r#" showMasterSp="0""# } else { "" };
+        let shf = s.child(ty::HEADERS_FOOTERS).map(read_hf).or_else(|| doc_hf.clone());
+        let hf_tag = hf_xml(shf.as_ref());
+        slide_hf.push(shf.unwrap_or_default());
         let info = s.child(ty::SLIDE_SHOW_SLIDE_INFO).map(|i| i.body);
         let hidden = info.is_some_and(|b| u16_at(b, 10) & 0x4 != 0);
         let show = if hidden { r#" show="0""# } else { "" };
         let trans = info.and_then(|b| anim::transition(b, &mut tr.rep)).map(|t| crate::pptx::write::transition(&t)).unwrap_or_default();
         let mut anims = std::mem::take(&mut tr.anims);
         let timing = anim::timing(s, &tr.spids, &mut anims, &mut tr.rep);
-        let x = format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sld {NS}{show}><p:cSld>{}{}{tree}</p:spTree></p:cSld>{trans}{timing}</p:sld>"#, bg_xml(bg), tree_start());
+        let x = format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sld {NS}{show}{show_master}><p:cSld>{}{}{tree}</p:spTree></p:cSld>{hf_tag}{trans}{timing}</p:sld>"#, bg_xml(bg), tree_start());
         // Notes.
         if let Some(nt) = atom.and_then(|x| notes.get(&u32_at(x.body, 16))) {
             let mut nctx = Ctx { scheme, outline: Vec::new(), rels: Vec::new(), notes: true, sizes: Vec::new() };
@@ -1292,20 +1356,33 @@ fn translate(data: &[u8], password: Option<&str>, rep: &mut Report) -> Result<Ve
     parts.push(("_rels/.rels".into(), rels_xml(&[format!(r#"<Relationship Id="rId1" Type="{REL}/officeDocument" Target="ppt/presentation.xml"/>"#)])));
     parts.extend(std::mem::take(&mut tr.media));
     rep.merge(std::mem::take(&mut tr.rep));
-    Ok(parts)
+    Ok((parts, slide_hf))
 }
 
 /// Reads a `.ppt` (with `password` when it is protected) into a deck.
 pub fn read(data: &[u8], password: Option<&str>) -> Result<(Deck, Loaded), PptError> {
     let mut rep = Report::default();
-    let parts = translate(data, password, &mut rep)?;
+    let (parts, slide_hf) = translate(data, password, &mut rep)?;
     let mut z = crate::zip::ZipWriter::new(Vec::new());
     for (n, b) in &parts {
         z.add_stored(n, b).map_err(|e| PptError::Bad(e.to_string()))?;
     }
     drop(parts);
     let pkg = z.finish().map_err(|e| PptError::Bad(e.to_string()))?;
-    let (deck, mut loaded) = crate::pptx::read(&pkg).map_err(|e| PptError::Bad(e.to_string()))?;
+    let (mut deck, mut loaded) = crate::pptx::read(&pkg).map_err(|e| PptError::Bad(e.to_string()))?;
+    for (i, hf) in slide_hf.into_iter().enumerate() {
+        if let Ok(slide) = deck.slide_mut(i) {
+            if let Some(f) = hf.footer {
+                slide.footer_text = Some(f.into());
+            }
+            if let Some(d) = hf.date {
+                slide.date_text = Some(d.into());
+            }
+            if let Some(h) = hf.header {
+                slide.header_text = Some(h.into());
+            }
+        }
+    }
     rep.merge(std::mem::take(&mut loaded.report));
     loaded.report = rep;
     Ok((deck, loaded))
@@ -1314,5 +1391,5 @@ pub fn read(data: &[u8], password: Option<&str>) -> Result<(Deck, Loaded), PptEr
 /// The PresentationML parts a `.ppt` turns into (for tools and tests).
 #[doc(hidden)]
 pub fn to_pptx_parts(data: &[u8], password: Option<&str>) -> Result<Vec<(String, Vec<u8>)>, PptError> {
-    translate(data, password, &mut Report::default())
+    Ok(translate(data, password, &mut Report::default())?.0)
 }

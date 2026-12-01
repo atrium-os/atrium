@@ -429,6 +429,15 @@ impl W<'_> {
                 rest = r;
                 continue;
             }
+            for (tok, tag) in [("‹footer›", "presentation:footer"), ("‹date›", "presentation:date-time"), ("‹header›", "presentation:header")] {
+                if let Some(r) = rest.strip_prefix(tok) {
+                    flush(&mut spaces, out, first);
+                    let _ = write!(out, "<{tag}/>");
+                    first = false;
+                    rest = r;
+                    continue;
+                }
+            }
             let Some(c) = rest.chars().next() else { break };
             rest = &rest[c.len_utf8()..];
             match c {
@@ -880,8 +889,15 @@ pub fn write<O: Write>(deck: &mut Deck, out: O) -> io::Result<O> {
         let name = format!("Layout{}", i + 1);
         pres_styles.push_str(&master_styles(&mut w, &name, m));
         let bg = l.background.clone().unwrap_or_else(|| m.background.clone());
+        let bg_vis = bg != Fill::None;
         let bgx = w.fill(&bg);
-        let dp = ma.style("drawing-page", "dp", &format!(r#"<style:drawing-page-properties{bgx} presentation:background-visible="true" presentation:background-objects-visible="true"/>"#));
+        let mut mdpp_extra = String::new();
+        for (attr, bit) in [("presentation:display-date-time", CHROME_DATE), ("presentation:display-footer", CHROME_FOOTER), ("presentation:display-page-number", CHROME_SLIDE_NUM), ("presentation:display-header", CHROME_HEADER)] {
+            if (l.hide_chrome & bit) != 0 {
+                let _ = write!(mdpp_extra, r#" {attr}="false""#);
+            }
+        }
+        let dp = ma.style("drawing-page", "dp", &format!(r#"<style:drawing-page-properties{bgx} presentation:background-visible="{bg_vis}" presentation:background-objects-visible="{}"{mdpp_extra}/>"#, !l.hide_master_shapes));
         let display = if l.name.is_empty() { name.clone() } else { format!("{} - {}", m.name, l.name) };
         let _ = write!(masters_xml, r#"<style:master-page style:name="{name}" style:display-name="{}" style:page-layout-name="PM1" draw:style-name="{dp}">"#, esc(&display));
         let mut stack = Vec::new();
@@ -905,14 +921,28 @@ pub fn write<O: Write>(deck: &mut Deck, out: O) -> io::Result<O> {
 
     // Slides.
     let mut ca = Auto::new("");
+    let mut decls = String::new();
+    let mut decl_idx = 0usize;
     let mut pages = String::new();
     for i in 0..deck.slide_count() {
         let Some(s) = deck.slide_if_loaded(i) else { continue };
         let mut dpp = String::new();
+        let mut bg_vis = true;
         if let Some(bg) = &s.background {
-            dpp.push_str(&w.fill(bg));
+            if *bg == Fill::None {
+                bg_vis = false;
+            } else {
+                dpp.push_str(&w.fill(bg));
+            }
         }
-        let _ = write!(dpp, r#" presentation:background-visible="true" presentation:background-objects-visible="{}""#, !s.hide_layout_shapes);
+        let _ = write!(dpp, r#" presentation:background-visible="{bg_vis}" presentation:background-objects-visible="{}""#, !s.hide_layout_shapes);
+        for (attr, bit) in [("presentation:display-date-time", CHROME_DATE), ("presentation:display-footer", CHROME_FOOTER), ("presentation:display-page-number", CHROME_SLIDE_NUM), ("presentation:display-header", CHROME_HEADER)] {
+            if (s.chrome_hide & bit) != 0 {
+                let _ = write!(dpp, r#" {attr}="false""#);
+            } else if (s.chrome_show & bit) != 0 {
+                let _ = write!(dpp, r#" {attr}="true""#);
+            }
+        }
         if s.hidden {
             dpp.push_str(r#" presentation:visibility="hidden""#);
         }
@@ -921,7 +951,16 @@ pub fn write<O: Write>(deck: &mut Deck, out: O) -> io::Result<O> {
         }
         let dp = ca.style("drawing-page", "dp", &format!("<style:drawing-page-properties{dpp}/>"));
         let mp = page_of.get(&s.layout).cloned().or_else(|| page_of.values().next().cloned()).unwrap_or_else(|| "Layout1".into());
-        let _ = write!(pages, r#"<draw:page draw:name="page{}" draw:style-name="{dp}" draw:master-page-name="{mp}">"#, i + 1);
+        let mut use_attrs = String::new();
+        for (val, tag, attr) in [(&s.footer_text, "presentation:footer-decl", "presentation:use-footer-name"), (&s.date_text, "presentation:date-time-decl", "presentation:use-date-time-name"), (&s.header_text, "presentation:header-decl", "presentation:use-header-name")] {
+            if let Some(txt) = val {
+                decl_idx += 1;
+                let dname = format!("decl{decl_idx}");
+                let _ = write!(decls, r#"<{tag} presentation:name="{dname}">{}</{tag}>"#, esc(txt));
+                let _ = write!(use_attrs, r#" {attr}="{dname}""#);
+            }
+        }
+        let _ = write!(pages, r#"<draw:page draw:name="page{}" draw:style-name="{dp}" draw:master-page-name="{mp}"{use_attrs}>"#, i + 1);
         let mut stack = Vec::new();
         for sh in &s.shapes {
             w.shape(Owner::Slide(s.layout), sh, &mut stack, &mut ca, "layout", true, &mut pages);
@@ -937,7 +976,7 @@ pub fn write<O: Write>(deck: &mut Deck, out: O) -> io::Result<O> {
     }
 
     let fonts: String = w.fonts.iter().map(|f| format!(r#"<style:font-face style:name="{0}" svg:font-family="'{0}'"/>"#, esc(f))).collect();
-    let content = format!(r#"{HEAD}<office:document-content {NS}><office:font-face-decls>{fonts}</office:font-face-decls><office:automatic-styles>{}</office:automatic-styles><office:body><office:presentation>{pages}</office:presentation></office:body></office:document-content>"#, ca.xml);
+    let content = format!(r#"{HEAD}<office:document-content {NS}><office:font-face-decls>{fonts}</office:font-face-decls><office:automatic-styles>{}</office:automatic-styles><office:body><office:presentation>{decls}{pages}</office:presentation></office:body></office:document-content>"#, ca.xml);
     let styles = format!(
         r#"{HEAD}<office:document-styles {NS}><office:font-face-decls>{fonts}</office:font-face-decls><office:styles><style:default-style style:family="graphic"><style:graphic-properties draw:shadow="hidden"/><style:text-properties fo:font-size="18pt"/></style:default-style>{}{pres_styles}</office:styles><office:automatic-styles>{pl}{}</office:automatic-styles><office:master-styles>{masters_xml}</office:master-styles></office:document-styles>"#,
         w.common, ma.xml

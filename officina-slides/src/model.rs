@@ -78,6 +78,22 @@ impl Slot {
     }
 }
 
+/// Remaps the 12 semantic theme slots (`bg1`/`tx1`/`bg2`/`tx2`/accents/links)
+/// to target slots in a [`Theme`]'s palette (OOXML `p:clrMap` / `p:clrMapOvr`).
+pub type ColorMap = [Slot; 12];
+
+/// The identity colour mapping (`dk1`→`dk1`, `lt1`→`lt1`, ...).
+pub const DEFAULT_COLOR_MAP: ColorMap = Slot::ALL;
+
+/// Returns `theme` with its palette re-indexed through `map`.
+pub fn apply_color_map(theme: &Theme, map: &ColorMap) -> Theme {
+    let mut colors = theme.colors;
+    for (i, &target) in map.iter().enumerate() {
+        colors[i] = theme.colors[target as usize];
+    }
+    Theme { name: theme.name.clone(), colors, major: theme.major.clone(), minor: theme.minor.clone() }
+}
+
 /// A colour change, as OOXML's (values in thousandths of a percent: 100000
 /// is 100 %).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -209,6 +225,21 @@ pub enum Bullet {
     Number { scheme: Arc<str>, start: u32 },
 }
 
+impl Bullet {
+    /// Merges `self` over `under`, inheriting unset character bullet options.
+    pub fn over(&self, under: &Bullet) -> Bullet {
+        match (self, under) {
+            (Bullet::Char { ch, font, color, size_pct }, Bullet::Char { font: uf, color: uc, size_pct: us, .. }) => Bullet::Char {
+                ch: *ch,
+                font: font.clone().or_else(|| uf.clone()),
+                color: color.clone().or_else(|| uc.clone()),
+                size_pct: size_pct.or(*us),
+            },
+            _ => self.clone(),
+        }
+    }
+}
+
 /// One outline level's text style.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct LevelStyle {
@@ -335,7 +366,24 @@ impl PhKind {
             k => k,
         }
     }
+    /// Chrome bit (`CHROME_*`) for slide-furniture placeholders, or `0`.
+    pub const fn chrome_bit(self) -> u8 {
+        match self {
+            PhKind::Date => CHROME_DATE,
+            PhKind::Footer => CHROME_FOOTER,
+            PhKind::SlideNum => CHROME_SLIDE_NUM,
+            PhKind::Header => CHROME_HEADER,
+            _ => 0,
+        }
+    }
 }
+
+/// Bitmask flags for date, footer, slide-number and header chrome visibility.
+pub const CHROME_DATE: u8 = 1 << 0;
+pub const CHROME_FOOTER: u8 = 1 << 1;
+pub const CHROME_SLIDE_NUM: u8 = 1 << 2;
+pub const CHROME_HEADER: u8 = 1 << 3;
+pub const CHROME_ALL: u8 = CHROME_DATE | CHROME_FOOTER | CHROME_SLIDE_NUM | CHROME_HEADER;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TextRole {
@@ -577,11 +625,21 @@ pub struct Slide {
     pub hidden: bool,
     /// Layout shapes (not placeholders) left off this slide.
     pub hide_layout_shapes: bool,
+    /// Optional slide-level override of the master/layout theme slot mapping (`p:clrMapOvr`).
+    pub color_map: Option<ColorMap>,
+    /// Chrome placeholders (`CHROME_*`) explicitly shown on this slide.
+    pub chrome_show: u8,
+    /// Chrome placeholders (`CHROME_*`) explicitly hidden on this slide.
+    pub chrome_hide: u8,
+    /// Per-slide chrome auto-text substituted for `‹footer›`, `‹date›`, `‹header›`.
+    pub footer_text: Option<Arc<str>>,
+    pub date_text: Option<Arc<str>>,
+    pub header_text: Option<Arc<str>>,
 }
 
 impl Slide {
     pub fn new(id: SlideId, layout: LayoutId) -> Slide {
-        Slide { id, layout, background: None, shapes: Vec::new(), notes: None, transition: None, builds: Vec::new(), hidden: false, hide_layout_shapes: false }
+        Slide { id, layout, background: None, shapes: Vec::new(), notes: None, transition: None, builds: Vec::new(), hidden: false, hide_layout_shapes: false, color_map: None, chrome_show: 0, chrome_hide: 0, footer_text: None, date_text: None, header_text: None }
     }
 }
 
@@ -595,11 +653,31 @@ pub struct SlideProps {
     pub builds: Vec<Build>,
     pub hidden: bool,
     pub hide_layout_shapes: bool,
+    pub color_map: Option<ColorMap>,
+    pub chrome_show: u8,
+    pub chrome_hide: u8,
+    pub footer_text: Option<Arc<str>>,
+    pub date_text: Option<Arc<str>>,
+    pub header_text: Option<Arc<str>>,
 }
 
 impl Slide {
     pub fn props(&self) -> SlideProps {
-        SlideProps { layout: self.layout, background: self.background.clone(), notes: self.notes.clone(), transition: self.transition, builds: self.builds.clone(), hidden: self.hidden, hide_layout_shapes: self.hide_layout_shapes }
+        SlideProps {
+            layout: self.layout,
+            background: self.background.clone(),
+            notes: self.notes.clone(),
+            transition: self.transition,
+            builds: self.builds.clone(),
+            hidden: self.hidden,
+            hide_layout_shapes: self.hide_layout_shapes,
+            color_map: self.color_map,
+            chrome_show: self.chrome_show,
+            chrome_hide: self.chrome_hide,
+            footer_text: self.footer_text.clone(),
+            date_text: self.date_text.clone(),
+            header_text: self.header_text.clone(),
+        }
     }
     pub fn set_props(&mut self, p: SlideProps) {
         self.layout = p.layout;
@@ -609,6 +687,12 @@ impl Slide {
         self.builds = p.builds;
         self.hidden = p.hidden;
         self.hide_layout_shapes = p.hide_layout_shapes;
+        self.color_map = p.color_map;
+        self.chrome_show = p.chrome_show;
+        self.chrome_hide = p.chrome_hide;
+        self.footer_text = p.footer_text;
+        self.date_text = p.date_text;
+        self.header_text = p.header_text;
     }
 }
 
@@ -624,6 +708,10 @@ pub struct Layout {
     pub shapes: Vec<Shape>,
     /// Master shapes (not placeholders) left off slides of this layout.
     pub hide_master_shapes: bool,
+    /// Optional layout-level theme slot mapping.
+    pub color_map: Option<ColorMap>,
+    /// Chrome placeholders (`CHROME_*`) hidden by this layout unless shown on a slide.
+    pub hide_chrome: u8,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -635,6 +723,10 @@ pub struct Master {
     pub title_style: ListStyle,
     pub body_style: ListStyle,
     pub other_style: ListStyle,
+    /// Optional per-master theme when a deck carries multiple slide masters.
+    pub theme: Option<Theme>,
+    /// Optional theme slot mapping (`p:clrMap`).
+    pub color_map: Option<ColorMap>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -710,6 +802,8 @@ pub struct Deck {
     /// Slide width and height.
     pub size: (Emu, Emu),
     pub theme: Theme,
+    /// Presentation-wide default text style (`p:defaultTextStyle`).
+    pub default_style: ListStyle,
     pub masters: Vec<Master>,
     pub layouts: Vec<Layout>,
     pub(crate) slides: Vec<SlideSlot>,
@@ -760,14 +854,14 @@ impl std::fmt::Display for Damaged {
 impl Deck {
     /// An empty deck: 16:9, the Office theme, one master with the usual layouts.
     pub fn new() -> Deck {
-        let mut d = Deck { size: (12_192_000, 6_858_000), theme: Theme::default(), masters: Vec::new(), layouts: Vec::new(), slides: Vec::new(), media: HashMap::new(), by_hash: HashMap::new(), next_id: 1, backing: None, clean: HashMap::new(), previews: HashMap::new() };
+        let mut d = Deck { size: (12_192_000, 6_858_000), theme: Theme::default(), default_style: Vec::new(), masters: Vec::new(), layouts: Vec::new(), slides: Vec::new(), media: HashMap::new(), by_hash: HashMap::new(), next_id: 1, backing: None, clean: HashMap::new(), previews: HashMap::new() };
         crate::resolve::default_master(&mut d);
         d
     }
 
     /// A deck with nothing in it (for readers to fill).
     pub fn empty() -> Deck {
-        Deck { size: (12_192_000, 6_858_000), theme: Theme::default(), masters: Vec::new(), layouts: Vec::new(), slides: Vec::new(), media: HashMap::new(), by_hash: HashMap::new(), next_id: 1, backing: None, clean: HashMap::new(), previews: HashMap::new() }
+        Deck { size: (12_192_000, 6_858_000), theme: Theme::default(), default_style: Vec::new(), masters: Vec::new(), layouts: Vec::new(), slides: Vec::new(), media: HashMap::new(), by_hash: HashMap::new(), next_id: 1, backing: None, clean: HashMap::new(), previews: HashMap::new() }
     }
 
     /// A fresh id for a slide, master, layout or shape (never reused while

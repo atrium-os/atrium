@@ -492,3 +492,110 @@ fn placeholder_inherits_rotation_flip_and_ops_work() {
         assert_eq!(d.slide(0).unwrap().layout, two_lid);
     }
 }
+
+#[test]
+fn round3_theme_scheme_bullets_default_style_chrome_and_prev_from_end() {
+    use officina_slides::show::{Go, Show};
+    use officina_text::model::{ListKind, ListRef};
+
+    let mut d = Deck::new();
+    // 1. Presentation-wide default_style applies to non-placeholder shapes.
+    d.default_style = vec![LevelStyle { chars: officina_text::model::CharAttrs { size: Some(50), ..Default::default() }, ..Default::default() }];
+    let lid = d.layouts[0].id;
+    let mut non_ph = Shape::rect(d.new_id(), Rect::new(100_000, 100_000, 500_000, 500_000), Fill::None);
+    non_ph.kind = ShapeKind::Geom { geom: Some(Geom::preset("rect")), fill: Some(Fill::None), line: Some(Stroke::none()), text: Some(TextBody::plain("Plain")) };
+    let mut sl = new_slide(&mut d, lid);
+    sl.shapes.push(non_ph.clone());
+    let resolved_non_ph = officina_slides::resolve::resolve(&d, officina_slides::resolve::Owner::Slide(lid), &non_ph);
+    assert_eq!(resolved_non_ph.levels[0].chars.size, Some(50));
+
+    // 2. Second master with its own Theme + swapped ColorMap (`bg1` <-> `tx1`).
+    let mut m2 = d.masters[0].clone();
+    m2.id = d.new_id();
+    m2.theme = Some(Theme { name: "DarkRed".into(), colors: [0x112233, 0xAABBCC, 0x223344, 0xDDEEFF, 0xCC0000, 0, 0, 0, 0, 0, 0, 0], major: "Georgia".into(), minor: "Verdana".into() });
+    let mut cmap = DEFAULT_COLOR_MAP;
+    cmap[Slot::Lt1 as usize] = Slot::Dk1;
+    cmap[Slot::Dk1 as usize] = Slot::Lt1;
+    m2.color_map = Some(cmap);
+    // Swapped bg1->Dk1 (0x112233) on master m2; set body bullet defaults for bullet inheritance test.
+    m2.body_style[0].bullet = Some(Bullet::Char { ch: '•', font: Some("Arial".into()), color: Some(Color::theme(Slot::Accent1)), size_pct: Some(75_000) });
+    d.masters.push(m2);
+    let m2_id = d.masters[1].id;
+    let mut l2 = d.layouts.iter().find(|l| l.kind.as_ref() == "obj").unwrap().clone();
+    l2.id = d.new_id();
+    l2.master = m2_id;
+    d.layouts.push(l2);
+    let l2_id = d.layouts.last().unwrap().id;
+
+    // 3. Partial Bullet::Char override keeps parent's color/font/size_pct.
+    let mut s_m2 = new_slide(&mut d, l2_id);
+    if let Some(b) = s_m2.shapes.iter_mut().find(|x| x.ph.is_some_and(|p| p.kind == PhKind::Body)) {
+        let tb = b.text_mut().unwrap();
+        set_plain(&mut tb.doc, "Inherited bullet");
+        tb.bullets.push(Bullet::Char { ch: '▪', font: None, color: None, size_pct: None });
+        tb.doc.blocks.update(0, |blk| {
+            blk.as_para_mut().unwrap().props.list = Some(Some(ListRef { id: 1, kind: ListKind::Bullet, level: 0 }));
+        });
+    }
+    // Enable slide number, footer and explicit date chrome placeholders from layout/master.
+    s_m2.chrome_show = CHROME_SLIDE_NUM | CHROME_FOOTER | CHROME_DATE;
+    s_m2.footer_text = Some("Atrium Footer".into());
+    s_m2.date_text = Some("2026-12-01".into());
+    d.push_slide(sl); // index 0 (visible)
+    d.push_slide(s_m2); // index 1 (on m2)
+    let mut hidden_last = new_slide(&mut d, l2_id);
+    hidden_last.hidden = true;
+    d.push_slide(hidden_last); // index 2 (hidden)
+
+    // Draw slide 1: m2 background (`Slot::Lt1` remapped via cmap -> `Dk1` = 0x112233FF), bullet color (`Accent1` = 0xCC0000FF), and chrome auto-text.
+    let items = draw_slide(&mut d, 1, &FixedFonts, &mut Notes::default()).unwrap();
+    match &items[0] {
+        DrawItem::Path { fill: Some(officina_slides::draw::Paint::Solid(c)), .. } => assert_eq!(*c, 0x112233FF),
+        x => panic!("expected m2 mapped background, got {x:?}"),
+    }
+    let body_text_colors: Vec<u32> = items.iter().filter_map(|it| match it {
+        DrawItem::Text { items, .. } => items.iter().find_map(|x| match x {
+            officina_text::paint::Item::Glyphs(r) if r.text.starts_with('▪') => Some(r.color),
+            _ => None,
+        }),
+        _ => None,
+    }).collect();
+    assert_eq!(body_text_colors, vec![0xCC0000]);
+    let all_t = texts(&items);
+    assert!(all_t.iter().any(|t| t.contains('2')), "slide number: {all_t:?}");
+    assert!(all_t.iter().any(|t| t.contains("Atrium Footer")), "footer: {all_t:?}");
+    assert!(all_t.iter().any(|t| t.contains("2026-12-01")), "date: {all_t:?}");
+
+    // Slide-level color_map override back to DEFAULT_COLOR_MAP restores lt1 = 0xAABBCC.
+    let sid1 = d.slide(1).unwrap().id;
+    let mut p = d.slide(1).unwrap().props();
+    p.color_map = Some(DEFAULT_COLOR_MAP);
+    let op = DeckOp::SetSlide { id: sid1, props: Box::new(p) };
+    let rec = native::encode_record(&d, &op);
+    let back_op = native::decode_record(&mut d, &rec).unwrap();
+    assert!(matches!(&back_op, DeckOp::SetSlide { id, props } if *id == sid1 && props.color_map == Some(DEFAULT_COLOR_MAP)));
+    back_op.apply(&mut d);
+    let items_ovr = draw_slide(&mut d, 1, &FixedFonts, &mut Notes::default()).unwrap();
+    match &items_ovr[0] {
+        DrawItem::Path { fill: Some(officina_slides::draw::Paint::Solid(c)), .. } => assert_eq!(*c, 0xAABBCCFF),
+        x => panic!("expected slide color_map override, got {x:?}"),
+    }
+
+    // Native save/load round-trips default_style, per-master theme/color_map, and slide chrome fields.
+    let saved = native::save_to_vec(&d);
+    let mut loaded = native::load(Arc::new(saved)).unwrap();
+    assert_eq!(loaded.default_style, d.default_style);
+    assert_eq!(loaded.masters[1].theme, d.masters[1].theme);
+    assert_eq!(loaded.masters[1].color_map, d.masters[1].color_map);
+    let ls1 = loaded.slide(1).unwrap();
+    assert_eq!(ls1.color_map, Some(DEFAULT_COLOR_MAP));
+    assert_eq!(ls1.chrome_show, CHROME_SLIDE_NUM | CHROME_FOOTER | CHROME_DATE);
+    assert_eq!(ls1.footer_text.as_deref(), Some("Atrium Footer"));
+
+    // Show::prev from ended skips hidden slides if current slide was hidden since ending.
+    let mut sh = Show::new(&d);
+    sh.start(&mut d, 1);
+    assert_eq!(sh.next(&mut d), Go::End);
+    d.slide_mut(1).unwrap().hidden = true;
+    assert_eq!(sh.prev(&mut d), Go::Back { slide: 0, done: 1 });
+}

@@ -408,7 +408,7 @@ impl W<'_> {
             match &p.props.list {
                 Some(None) => bul.push_str("<a:buNone/>"),
                 Some(Some(r)) => {
-                    if let Some(b) = t.bullets.get(r.id as usize - 1) {
+                    if let Some(b) = r.id.checked_sub(1).and_then(|i| t.bullets.get(i as usize)) {
                         Self::bullet(b, &mut bul);
                     }
                 }
@@ -753,6 +753,46 @@ fn theme_xml(t: &Theme) -> String {
 
 const CLR_MAP: &str = r#"bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink""#;
 
+fn clr_map_attrs(map: &ColorMap) -> String {
+    format!(
+        "bg1=\"{}\" tx1=\"{}\" bg2=\"{}\" tx2=\"{}\" accent1=\"{}\" accent2=\"{}\" accent3=\"{}\" accent4=\"{}\" accent5=\"{}\" accent6=\"{}\" hlink=\"{}\" folHlink=\"{}\"",
+        map[Slot::Lt1 as usize].name(),
+        map[Slot::Dk1 as usize].name(),
+        map[Slot::Lt2 as usize].name(),
+        map[Slot::Dk2 as usize].name(),
+        map[Slot::Accent1 as usize].name(),
+        map[Slot::Accent2 as usize].name(),
+        map[Slot::Accent3 as usize].name(),
+        map[Slot::Accent4 as usize].name(),
+        map[Slot::Accent5 as usize].name(),
+        map[Slot::Accent6 as usize].name(),
+        map[Slot::Hlink as usize].name(),
+        map[Slot::FolHlink as usize].name(),
+    )
+}
+
+fn clr_map_ovr_xml(map: Option<&ColorMap>) -> String {
+    match map {
+        Some(m) => format!("<p:clrMapOvr><a:overrideClrMapping {}/></p:clrMapOvr>", clr_map_attrs(m)),
+        None => "<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>".to_string(),
+    }
+}
+
+fn hf_xml(show: u8, hide: u8) -> String {
+    if show == 0 && hide == 0 {
+        return String::new();
+    }
+    let mut attrs = String::new();
+    for (attr, bit) in [("dt", CHROME_DATE), ("ftr", CHROME_FOOTER), ("sldNum", CHROME_SLIDE_NUM), ("hdr", CHROME_HEADER)] {
+        if (hide & bit) != 0 {
+            let _ = write!(attrs, " {attr}=\"0\"");
+        } else if (show & bit) != 0 {
+            let _ = write!(attrs, " {attr}=\"1\"");
+        }
+    }
+    if attrs.is_empty() { String::new() } else { format!("<p:hf{attrs}/>") }
+}
+
 /// Writes `deck` as a `.pptx`.
 pub fn write<O: Write>(deck: &mut Deck, out: O) -> io::Result<O> {
     deck.load_all().map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.0))?;
@@ -769,6 +809,7 @@ pub fn write<O: Write>(deck: &mut Deck, out: O) -> io::Result<O> {
     let mut layout_part: HashMap<LayoutId, String> = HashMap::new();
     let mut master_list = String::new();
     let mut lcount = 0;
+    let mut extra_theme_n = 2usize;
     for (mi, m) in masters.iter().enumerate() {
         let mname = format!("ppt/slideMasters/slideMaster{}.xml", mi + 1);
         let mut mrels = Rels::default();
@@ -788,17 +829,30 @@ pub fn write<O: Write>(deck: &mut Deck, out: O) -> io::Result<O> {
             let mut s = format!("{HEAD}<p:sldLayout {NS}{}{} preserve=\"1\"><p:cSld name=\"{}\">", if valid_kind { format!(" type=\"{}\"", l.kind) } else { String::new() }, if l.hide_master_shapes { " showMasterSp=\"0\"" } else { "" }, esc(&l.name));
             w.background(l.background.as_ref(), &mut lrels, &mut s);
             w.tree(&l.shapes, &mut lrels, &mut s);
-            s.push_str("</p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>");
+            s.push_str("</p:cSld>");
+            s.push_str(&clr_map_ovr_xml(l.color_map.as_ref()));
+            s.push_str(&hf_xml(0, l.hide_chrome));
+            s.push_str("</p:sldLayout>");
             parts.push((lname.clone(), s));
             parts.push((format!("ppt/slideLayouts/_rels/slideLayout{lcount}.xml.rels"), lrels.xml()));
             overrides.push((format!("/{lname}"), format!("{CT}.slideLayout+xml")));
             layout_part.insert(l.id, format!("../slideLayouts/slideLayout{lcount}.xml"));
         }
-        mrels.add("theme", "../theme/theme1.xml");
+        let theme_path = if let Some(mt) = &m.theme {
+            extra_theme_n += 1;
+            let tp = format!("ppt/theme/theme{extra_theme_n}.xml");
+            parts.push((tp.clone(), theme_xml(mt)));
+            overrides.push((format!("/{tp}"), "application/vnd.openxmlformats-officedocument.theme+xml".into()));
+            format!("../theme/theme{extra_theme_n}.xml")
+        } else {
+            "../theme/theme1.xml".into()
+        };
+        mrels.add("theme", &theme_path);
         let mut s = format!("{HEAD}<p:sldMaster {NS}><p:cSld name=\"{}\">", esc(&m.name));
         w.background(Some(&m.background), &mut mrels, &mut s);
         w.tree(&m.shapes, &mut mrels, &mut s);
-        let _ = write!(s, "</p:cSld><p:clrMap {CLR_MAP}/><p:sldLayoutIdLst>{lids}</p:sldLayoutIdLst><p:txStyles>");
+        let cmap = m.color_map.unwrap_or(DEFAULT_COLOR_MAP);
+        let _ = write!(s, "</p:cSld><p:clrMap {}/><p:sldLayoutIdLst>{lids}</p:sldLayoutIdLst><p:txStyles>", clr_map_attrs(&cmap));
         for (tag, st) in [("p:titleStyle", &m.title_style), ("p:bodyStyle", &m.body_style), ("p:otherStyle", &m.other_style)] {
             let _ = write!(s, "<{tag}>");
             W::levels(st, &mut mrels, &mut s);
@@ -824,7 +878,9 @@ pub fn write<O: Write>(deck: &mut Deck, out: O) -> io::Result<O> {
         let mut s = format!("{HEAD}<p:sld {NS}{}{}><p:cSld>", if slide.hidden { " show=\"0\"" } else { "" }, if slide.hide_layout_shapes { " showMasterSp=\"0\"" } else { "" });
         w.background(slide.background.as_ref(), &mut srels, &mut s);
         w.tree(&slide.shapes, &mut srels, &mut s);
-        s.push_str("</p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>");
+        s.push_str("</p:cSld>");
+        s.push_str(&clr_map_ovr_xml(slide.color_map.as_ref()));
+        s.push_str(&hf_xml(slide.chrome_show, slide.chrome_hide));
         if let Some(t) = &slide.transition {
             s.push_str(&transition(t));
         }
@@ -879,9 +935,12 @@ pub fn write<O: Write>(deck: &mut Deck, out: O) -> io::Result<O> {
         overrides.push((format!("/ppt/{file}"), format!("{CT}.{}+xml", if kind == "tableStyles" { "tableStyles" } else { kind })));
     }
     let (cx, cy) = w.deck.size;
-    // Text in shapes that aren't placeholders: the first master's other style.
+    // Text in shapes that aren't placeholders: deck's default_style or first master's other style.
     let mut dts = String::new();
-    if let Some(m) = w.deck.masters.first() {
+    if !w.deck.default_style.is_empty() {
+        let def = w.deck.default_style.clone();
+        W::levels(&def, &mut prels, &mut dts);
+    } else if let Some(m) = w.deck.masters.first() {
         let other = m.other_style.clone();
         W::levels(&other, &mut prels, &mut dts);
     }

@@ -74,6 +74,10 @@ pub enum Cmd {
     ToggleHideSlide,
     SetLayout(usize),
     ToggleHideLayoutShapes,
+    ToggleSlideNumber,
+    ToggleFooter,
+    ToggleDate,
+    ApplyChromeToAll,
     ResetPlaceholders,
     ToggleNotes,
     SetNotes,
@@ -549,6 +553,47 @@ impl Slides {
                 p.hide_layout_shapes = !p.hide_layout_shapes;
                 let label = if p.hide_layout_shapes { "Hide Layout Shapes" } else { "Show Layout Shapes" };
                 d.run(label, vec![DeckOp::SetSlide { id: sid, props: Box::new(p) }]);
+            }
+            Cmd::ToggleSlideNumber | Cmd::ToggleFooter | Cmd::ToggleDate => {
+                let Ok(s) = d.deck.slide(cur) else { return true };
+                let (bit, show_lbl, hide_lbl) = match c {
+                    Cmd::ToggleSlideNumber => (CHROME_SLIDE_NUM, "Show Slide Number", "Hide Slide Number"),
+                    Cmd::ToggleFooter => (CHROME_FOOTER, "Show Footer", "Hide Footer"),
+                    Cmd::ToggleDate => (CHROME_DATE, "Show Date", "Hide Date"),
+                    _ => unreachable!(),
+                };
+                let mut p = s.props();
+                let was_on = (p.chrome_show & bit) != 0 && (p.chrome_hide & bit) == 0;
+                if was_on {
+                    p.chrome_show &= !bit;
+                    p.chrome_hide |= bit;
+                    d.run(hide_lbl, vec![DeckOp::SetSlide { id: sid, props: Box::new(p) }]);
+                } else {
+                    p.chrome_show |= bit;
+                    p.chrome_hide &= !bit;
+                    if c == Cmd::ToggleFooter && p.footer_text.is_none() {
+                        p.footer_text = Some("Footer".into());
+                    }
+                    d.run(show_lbl, vec![DeckOp::SetSlide { id: sid, props: Box::new(p) }]);
+                }
+            }
+            Cmd::ApplyChromeToAll => {
+                let Ok(cur_s) = d.deck.slide(cur).map(|s| s.props()) else { return true };
+                let ids: Vec<SlideId> = d.deck.slide_ids().collect();
+                let mut ops = Vec::new();
+                for (idx, id) in ids.into_iter().enumerate() {
+                    let Ok(sl) = d.deck.slide(idx) else { continue };
+                    let mut p = sl.props();
+                    p.chrome_show = cur_s.chrome_show;
+                    p.chrome_hide = cur_s.chrome_hide;
+                    p.footer_text = cur_s.footer_text.clone();
+                    p.date_text = cur_s.date_text.clone();
+                    p.header_text = cur_s.header_text.clone();
+                    ops.push(DeckOp::SetSlide { id, props: Box::new(p) });
+                }
+                if !ops.is_empty() {
+                    d.run("Apply Footer & Slide Numbers to All", ops);
+                }
             }
             Cmd::ResetPlaceholders => {
                 let Ok(s) = d.deck.slide(cur) else { return true };
@@ -1529,7 +1574,13 @@ impl View for Slides {
             x += 68.0;
         }
         {
-            let layouts: Vec<String> = self.doc.borrow().deck.layouts.iter().map(|l| l.name.to_string()).collect();
+            let (layouts, cshow, chide) = {
+                let mut d = self.doc.borrow_mut();
+                let cur = d.current;
+                let (cs, ch) = d.deck.slide(cur).map_or((0, 0), |s| (s.chrome_show, s.chrome_hide));
+                (d.deck.layouts.iter().map(|l| l.name.to_string()).collect::<Vec<_>>(), cs, ch)
+            };
+            let is_on = |b: u8| (cshow & b) != 0 && (chide & b) == 0;
             let mut items: Vec<MenuItem> = layouts.iter().map(MenuItem::new).collect();
             items.push(MenuItem::new("Duplicate Slide").separated());
             items.push(MenuItem::new("Delete Slide"));
@@ -1542,6 +1593,10 @@ impl View for Slides {
             items.push(MenuItem::new("Rehearse Show"));
             items.push(MenuItem::new("Reduce File Size…"));
             items.push(MenuItem::new("Password…"));
+            items.push(MenuItem::new("Slide Number").checked(is_on(CHROME_SLIDE_NUM)).separated());
+            items.push(MenuItem::new("Footer").checked(is_on(CHROME_FOOTER)));
+            items.push(MenuItem::new("Date").checked(is_on(CHROME_DATE)));
+            items.push(MenuItem::new("Apply to All Slides"));
             let n = layouts.len();
             let cmds = self.cmds.clone();
             MenuButton::new("Slide", self.new_menu.clone(), items, move |i| {
@@ -1557,7 +1612,11 @@ impl View for Slides {
                     7 => Cmd::ToggleNotes,
                     8 => Cmd::Rehearse,
                     9 => Cmd::Reduce,
-                    _ => Cmd::PasswordOpen,
+                    10 => Cmd::PasswordOpen,
+                    11 => Cmd::ToggleSlideNumber,
+                    12 => Cmd::ToggleFooter,
+                    13 => Cmd::ToggleDate,
+                    _ => Cmd::ApplyChromeToAll,
                 };
                 cmds.lock().unwrap().push(c);
             })
@@ -2184,6 +2243,43 @@ mod tests {
         assert_eq!(s.doc.borrow_mut().deck.slide(cur).unwrap().shapes[0].rot, 0);
         s.run_cmd(Cmd::Undo);
         assert_eq!(s.doc.borrow_mut().deck.slide(cur).unwrap().shapes[0].frame, Some(Rect::new(100, 100, 500, 500)));
+    }
+
+    #[test]
+    fn slide_chrome_footer_date_number_toggle_and_apply_all_undo_cleanly() {
+        let ui = Mutable::new(Ui::default());
+        let s = Slides::new(Doc::new("t"), ui, Mutable::new(0), (1200.0, 800.0));
+        s.run_cmd(Cmd::NewSlide(1));
+        assert_eq!(s.doc.borrow().deck.slide_count(), 2);
+
+        s.run_cmd(Cmd::ToggleSlideNumber);
+        s.run_cmd(Cmd::ToggleFooter);
+        s.run_cmd(Cmd::ToggleDate);
+        {
+            let mut d = s.doc.borrow_mut();
+            let cur = d.current;
+            let sl = d.deck.slide(cur).unwrap();
+            assert_eq!(sl.chrome_show & (CHROME_SLIDE_NUM | CHROME_FOOTER | CHROME_DATE), CHROME_SLIDE_NUM | CHROME_FOOTER | CHROME_DATE);
+            assert_eq!(sl.footer_text.as_deref(), Some("Footer"));
+        }
+
+        // Apply to all slides -> slide 0 receives them and draws slide number "1" & "Footer"; undo reverts all.
+        s.run_cmd(Cmd::ApplyChromeToAll);
+        {
+            let mut d = s.doc.borrow_mut();
+            let items = draw::draw_slide(&mut d.deck, 0, &FixedFonts, &mut Notes::default()).unwrap();
+            let ts: Vec<String> = items.iter().filter_map(|it| match it {
+                DrawItem::Text { items, .. } => Some(items.iter().filter_map(|x| match x {
+                    officina_text::paint::Item::Glyphs(r) => Some(r.text.as_str()),
+                    _ => None,
+                }).collect::<String>()),
+                _ => None,
+            }).collect();
+            assert!(ts.iter().any(|t| t == "1"), "slide 0 number: {ts:?}");
+            assert!(ts.iter().any(|t| t == "Footer"), "slide 0 footer: {ts:?}");
+        }
+        s.run_cmd(Cmd::Undo);
+        assert_eq!(s.doc.borrow_mut().deck.slide(0).unwrap().chrome_show, 0);
     }
 }
 

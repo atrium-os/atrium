@@ -139,19 +139,52 @@ impl ClrMap {
         }
         m
     }
-    fn slot(&self, name: &str) -> Option<Slot> {
-        self.0.get(name).copied().or_else(|| Slot::from_name(name))
+    fn to_color_map(&self) -> ColorMap {
+        let mut out = DEFAULT_COLOR_MAP;
+        for (i, slot) in Slot::ALL.iter().enumerate() {
+            let key = match slot {
+                Slot::Dk1 => "tx1",
+                Slot::Lt1 => "bg1",
+                Slot::Dk2 => "tx2",
+                Slot::Lt2 => "bg2",
+                _ => slot.name(),
+            };
+            if let Some(&target) = self.0.get(key) {
+                out[i] = target;
+            }
+        }
+        out
     }
+    fn opt_color_map(&self) -> Option<ColorMap> {
+        let m = self.to_color_map();
+        (m != DEFAULT_COLOR_MAP).then_some(m)
+    }
+}
+
+/// Parsed theme palette + formatting lists (`fillStyleLst`, `bgFillStyleLst`, `lnStyleLst`).
+#[derive(Clone, Default)]
+struct ThemeAssets {
+    line_widths: Vec<Emu>,
+    fill_styles: Vec<El>,
+    bg_fill_styles: Vec<El>,
 }
 
 /// What a shape tree is read for.
 struct Ctx<'a> {
     rels: &'a Rels,
+    theme: &'a Theme,
     map: &'a ClrMap,
+    assets: &'a ThemeAssets,
     /// Colours named by the shape's style references (`phClr`).
     ph_color: Option<Color>,
     /// File shape ids to ours, for builds.
     ids: HashMap<u32, ShapeId>,
+}
+
+impl<'a> Ctx<'a> {
+    fn resolved_theme(&self) -> Theme {
+        apply_color_map(self.theme, &self.map.to_color_map())
+    }
 }
 
 struct Reader<'a> {
@@ -161,8 +194,6 @@ struct Reader<'a> {
     loaded: Loaded,
     /// Media read so far, by part name.
     media: HashMap<String, Option<MediaId>>,
-    /// Theme line widths (`lnStyleLst`), for style references.
-    line_widths: Vec<Emu>,
     shapes: usize,
     tree_shapes: usize,
     /// Reading slides (not masters or layouts): some notes are only worth
@@ -266,7 +297,7 @@ impl<'a> Reader<'a> {
                         base.mods.extend(mods(c));
                         return Some(base);
                     }
-                    ColorBase::Theme(ctx.map.slot(v)?)
+                    ColorBase::Theme(Slot::from_name(v)?)
                 }
                 "a:prstClr" => ColorBase::Rgb(preset_color(c.attr("val").unwrap_or(""))),
                 "a:scrgbClr" => {
@@ -289,62 +320,68 @@ impl<'a> Reader<'a> {
     }
 
     fn fill(&mut self, ctx: &Ctx, sp_pr: &El) -> Option<Fill> {
+        let rot = sp_pr.child("a:xfrm").and_then(|x| num(x, "rot")).unwrap_or(0);
         for f in sp_pr.els() {
-            return Some(match f.name.as_str() {
-                "a:noFill" => Fill::None,
-                "a:solidFill" => Fill::Solid(self.color(ctx, f)?),
-                "a:gradFill" => {
-                    let mut stops = Vec::new();
-                    if let Some(l) = f.child("a:gsLst") {
-                        for g in l.children("a:gs") {
-                            if stops.len() >= MAX_STOPS {
-                                self.rep.note(Kind::Approximate, "gradients trimmed to 64 stops");
-                                break;
-                            }
-                            if let Some(c) = self.color(ctx, g) {
-                                stops.push(GradientStop { pos: num(g, "pos").unwrap_or(0).clamp(0, 100_000) as u32, color: c });
-                            }
-                        }
-                    }
-                    stops.sort_by_key(|s| s.pos);
-                    if stops.is_empty() {
-                        return None;
-                    }
-                    let radial = f.child("a:path").is_some();
-                    if f.child("a:path").is_some_and(|p| p.attr("path") != Some("circle")) {
-                        self.rep.note(Kind::Approximate, "rectangular and shape gradients drawn as radial");
-                    }
-                    let mut angle = f.child("a:lin").and_then(|l| num(l, "ang")).unwrap_or(0).rem_euclid(21_600_000);
-                    // A gradient that stays put on the page while the shape
-                    // turns: ours turns with the shape.
-                    if matches!(f.attr("rotWithShape"), Some("0") | Some("false")) {
-                        let rot = sp_pr.child("a:xfrm").and_then(|x| num(x, "rot")).unwrap_or(0);
-                        angle = (angle - rot).rem_euclid(21_600_000);
-                    }
-                    Fill::Gradient { stops, angle: angle as i32, radial }
-                }
-                "a:blipFill" => {
-                    let rid = f.child("a:blip").and_then(|b| b.attr("r:embed")).map(str::to_string);
-                    match rid.and_then(|r| self.media(ctx.rels, &r)) {
-                        Some(m) => Fill::Picture(m),
-                        None => Fill::None,
-                    }
-                }
-                "a:pattFill" => {
-                    self.rep.note(Kind::Approximate, "pattern fills drawn in their foreground colour");
-                    match f.child("a:fgClr").and_then(|c| self.color(ctx, c)) {
-                        Some(c) => Fill::Solid(c),
-                        None => Fill::None,
-                    }
-                }
-                "a:grpFill" => {
-                    self.rep.note(Kind::Approximate, "group fills");
-                    Fill::None
-                }
-                _ => continue,
-            });
+            if let Some(fill) = self.fill_el(ctx, f, rot) {
+                return Some(fill);
+            }
         }
         None
+    }
+
+    fn fill_el(&mut self, ctx: &Ctx, f: &El, rot: i64) -> Option<Fill> {
+        Some(match f.name.as_str() {
+            "a:noFill" => Fill::None,
+            "a:solidFill" => Fill::Solid(self.color(ctx, f)?),
+            "a:gradFill" => {
+                let mut stops = Vec::new();
+                if let Some(l) = f.child("a:gsLst") {
+                    for g in l.children("a:gs") {
+                        if stops.len() >= MAX_STOPS {
+                            self.rep.note(Kind::Approximate, "gradients trimmed to 64 stops");
+                            break;
+                        }
+                        if let Some(c) = self.color(ctx, g) {
+                            stops.push(GradientStop { pos: num(g, "pos").unwrap_or(0).clamp(0, 100_000) as u32, color: c });
+                        }
+                    }
+                }
+                stops.sort_by_key(|s| s.pos);
+                if stops.is_empty() {
+                    return None;
+                }
+                let radial = f.child("a:path").is_some();
+                if f.child("a:path").is_some_and(|p| p.attr("path") != Some("circle")) {
+                    self.rep.note(Kind::Approximate, "rectangular and shape gradients drawn as radial");
+                }
+                let mut angle = f.child("a:lin").and_then(|l| num(l, "ang")).unwrap_or(0).rem_euclid(21_600_000);
+                // A gradient that stays put on the page while the shape
+                // turns: ours turns with the shape.
+                if matches!(f.attr("rotWithShape"), Some("0") | Some("false")) {
+                    angle = (angle - rot).rem_euclid(21_600_000);
+                }
+                Fill::Gradient { stops, angle: angle as i32, radial }
+            }
+            "a:blipFill" => {
+                let rid = f.child("a:blip").and_then(|b| b.attr("r:embed")).map(str::to_string);
+                match rid.and_then(|r| self.media(ctx.rels, &r)) {
+                    Some(m) => Fill::Picture(m),
+                    None => Fill::None,
+                }
+            }
+            "a:pattFill" => {
+                self.rep.note(Kind::Approximate, "pattern fills drawn in their foreground colour");
+                match f.child("a:fgClr").and_then(|c| self.color(ctx, c)) {
+                    Some(c) => Fill::Solid(c),
+                    None => Fill::None,
+                }
+            }
+            "a:grpFill" => {
+                self.rep.note(Kind::Approximate, "group fills");
+                Fill::None
+            }
+            _ => return None,
+        })
     }
 
     fn line(&mut self, ctx: &Ctx, ln: &El) -> Stroke {
@@ -409,7 +446,7 @@ impl<'a> Reader<'a> {
             let name = p.attr("prst").unwrap_or("rect");
             let mut adj = Vec::new();
             if let Some(av) = p.child("a:avLst") {
-                for g in av.children("a:gd") {
+                for g in av.children("a:gd").take(16) {
                     let (Some(n), Some(f)) = (g.attr("name"), g.attr("fmla")) else { continue };
                     if let Some(v) = f.strip_prefix("val ").and_then(|v| v.trim().parse::<i64>().ok()) {
                         adj.push((Arc::<str>::from(n), v));
@@ -552,13 +589,22 @@ impl<'a> Reader<'a> {
     }
 
     fn list_style(&mut self, ctx: &Ctx, l: &El) -> ListStyle {
+        let def = l.child("a:defPPr").map(|e| self.level(ctx, e));
         let mut out: ListStyle = Vec::new();
         for i in 0..MAX_LEVELS {
-            let Some(e) = l.child(&format!("a:lvl{}pPr", i + 1)) else { continue };
-            while out.len() < i {
-                out.push(LevelStyle::default());
+            let lvl = l.child(&format!("a:lvl{}pPr", i + 1)).map(|e| self.level(ctx, e));
+            let merged = match (lvl, &def) {
+                (Some(s), Some(d)) => Some(officina_slides::resolve::level_over(&s, d)),
+                (Some(s), None) => Some(s),
+                (None, Some(d)) => Some(d.clone()),
+                (None, None) => None,
+            };
+            if let Some(m) = merged {
+                while out.len() < i {
+                    out.push(def.clone().unwrap_or_default());
+                }
+                out.push(m);
             }
-            out.push(self.level(ctx, e));
         }
         out
     }
@@ -624,11 +670,19 @@ impl<'a> Reader<'a> {
         if e.child("a:buNone").is_some() {
             return Some(Bullet::None);
         }
+        let font = if e.child("a:buFontTx").is_some() {
+            None
+        } else {
+            e.child("a:buFont").and_then(|f| f.attr("typeface")).filter(|t| !t.is_empty()).map(Arc::<str>::from)
+        };
+        let color = if e.child("a:buClrTx").is_some() { None } else { e.child("a:buClr").and_then(|c| self.color(ctx, c)) };
+        let size_pct = if e.child("a:buSzTx").is_some() {
+            None
+        } else {
+            e.child("a:buSzPct").and_then(|s| num(s, "val")).map(|v| v.clamp(25_000, 400_000) as u32)
+        };
         if let Some(c) = e.child("a:buChar") {
             let ch = c.attr("char").and_then(|s| s.chars().next()).unwrap_or('•');
-            let font = e.child("a:buFont").and_then(|f| f.attr("typeface")).map(Arc::<str>::from);
-            let color = e.child("a:buClr").and_then(|c| self.color(ctx, c));
-            let size_pct = e.child("a:buSzPct").and_then(|s| num(s, "val")).map(|v| v.clamp(25_000, 400_000) as u32);
             return Some(Bullet::Char { ch, font, color, size_pct });
         }
         if let Some(n) = e.child("a:buAutoNum") {
@@ -690,8 +744,9 @@ impl<'a> Reader<'a> {
             self.rep.note(Kind::Approximate, "gradient text drawn in its first colour");
             color = f.child("a:gsLst").and_then(|l| l.child("a:gs")).and_then(|g| self.color(ctx, g));
         }
+        let eff_theme = ctx.resolved_theme();
         if let Some(h) = r.child("a:highlight").and_then(|h| self.color(ctx, h)) {
-            a.highlight = Some(officina_slides::resolve::color(&self.deck.theme, &h) >> 8);
+            a.highlight = Some(officina_slides::resolve::color(&eff_theme, &h) >> 8);
         }
         if let Some(h) = r.child("a:hlinkClick").and_then(|h| h.attr("r:id")) {
             if let Some((_, target, true)) = ctx.rels.get(h) {
@@ -708,26 +763,47 @@ impl<'a> Reader<'a> {
     }
 
     fn para(&mut self, ctx: &Ctx, p: &El, doc: &mut TextDoc, bullets: &mut Vec<Bullet>) {
+        const MAX_PARA_BYTES: usize = 1 << 20;
         let ppr = p.child("a:pPr");
         let lvl = ppr.and_then(|e| num(e, "lvl")).unwrap_or(0).clamp(0, MAX_LEVELS as i64 - 1) as u16;
+        let eff_theme = ctx.resolved_theme();
         let mut text = String::new();
         let mut runs: Vec<(u32, AttrId)> = Vec::new();
+        let mut capped = false;
         let mut push = |doc: &mut TextDoc, text: &mut String, s: &str, a: CharAttrs| {
-            if s.is_empty() {
+            if s.is_empty() || runs.len() >= 100_000 {
+                return;
+            }
+            let avail = MAX_PARA_BYTES.saturating_sub(text.len());
+            if avail == 0 {
+                capped = true;
+                return;
+            }
+            let slice = if s.len() > avail {
+                capped = true;
+                let mut end = avail;
+                while !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                &s[..end]
+            } else {
+                s
+            };
+            if slice.is_empty() {
                 return;
             }
             let id = doc.attrs.intern(a);
             if runs.last().map(|r| r.1) != Some(id) {
                 runs.push((text.len() as u32, id));
             }
-            text.push_str(s);
+            text.push_str(slice);
         };
         for k in p.els() {
             match k.name.as_str() {
                 "a:r" => {
                     let (mut a, c) = k.child("a:rPr").map(|r| self.chars(ctx, r)).unwrap_or_default();
                     if let Some(c) = c {
-                        a.color = Some(officina_slides::resolve::color(&self.deck.theme, &c) >> 8);
+                        a.color = Some(officina_slides::resolve::color(&eff_theme, &c) >> 8);
                     }
                     let t = k.child("a:t").map(|t| t.text()).unwrap_or_default();
                     let t: String = t.chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c }).collect();
@@ -740,7 +816,7 @@ impl<'a> Reader<'a> {
                 "a:fld" => {
                     let (mut a, c) = k.child("a:rPr").map(|r| self.chars(ctx, r)).unwrap_or_default();
                     if let Some(c) = c {
-                        a.color = Some(officina_slides::resolve::color(&self.deck.theme, &c) >> 8);
+                        a.color = Some(officina_slides::resolve::color(&eff_theme, &c) >> 8);
                     }
                     let t = if k.attr("type") == Some("slidenum") { "‹#›".to_string() } else { k.child("a:t").map(|t| t.text()).unwrap_or_default() };
                     if self.on_slide && k.attr("type").is_some_and(|t| t.starts_with("datetime")) {
@@ -753,6 +829,9 @@ impl<'a> Reader<'a> {
                 }
                 _ => {}
             }
+        }
+        if capped {
+            self.rep.note(Kind::Dropped, "paragraph text past the limit");
         }
         if runs.is_empty() || runs[0].0 != 0 {
             // An empty paragraph keeps its end mark's size.
@@ -809,42 +888,70 @@ impl<'a> Reader<'a> {
         let name = c.and_then(|c| c.attr("name")).unwrap_or("").into();
         let descr = c.and_then(|c| c.attr("descr")).unwrap_or("").into();
         let hidden = c.is_some_and(|c| on(c, "hidden"));
-        let fid = c.and_then(|c| num(c, "id")).map(|v| v as u32);
+        let fid = c.and_then(|c| num(c, "id")).and_then(|v| u32::try_from(v).ok());
         let ph = nv.child("p:nvPr").and_then(|n| n.child("p:ph")).map(|p| Placeholder { kind: PhKind::from_name(p.attr("type").unwrap_or("obj")).unwrap_or(PhKind::Obj), idx: num(p, "idx").unwrap_or(0).clamp(0, u32::MAX as i64) as u32 });
         (name, descr, hidden, fid, ph)
     }
 
-    /// What a `p:style` gives: its fill, line and text colour, and the
+    /// Resolves a theme `a:fillStyleLst` / `a:bgFillStyleLst` entry with `phClr`.
+    fn theme_fill(&mut self, ctx: &Ctx, list: &[El], idx: usize, ph_color: Option<Color>) -> Option<Fill> {
+        let style_el = list.get(idx)?;
+        let saved = ph_color.as_ref().cloned();
+        let sub_ctx = Ctx { rels: ctx.rels, theme: ctx.theme, map: ctx.map, assets: ctx.assets, ph_color: saved, ids: HashMap::new() };
+        self.fill_el(&sub_ctx, style_el, 0)
+    }
+
+    /// What a `p:style` gives: its fill, line, font colour & family, and the
     /// colours its fill and line references name (`phClr` in what the
     /// shape sets for itself).
     #[allow(clippy::type_complexity)]
-    fn style_refs(&mut self, ctx: &Ctx, st: Option<&El>) -> (Option<Fill>, Option<Stroke>, Option<Color>, Option<Color>, Option<Color>) {
-        let Some(st) = st else { return (None, None, None, None, None) };
+    fn style_refs(&mut self, ctx: &Ctx, st: Option<&El>) -> (Option<Fill>, Option<Stroke>, Option<Color>, Option<Arc<str>>, Option<Color>, Option<Color>) {
+        let Some(st) = st else { return (None, None, None, None, None, None) };
         let mut fill = None;
         let mut line = None;
         let fc = st.child("a:fillRef").and_then(|f| self.color(ctx, f));
         if let Some(f) = st.child("a:fillRef") {
             let i = num(f, "idx").unwrap_or(0);
-            if i > 1 {
-                self.rep.note(Kind::Approximate, "theme fill styles drawn as solid colours");
-            }
             if i > 0 {
-                fill = fc.clone().map(Fill::Solid);
+                let resolved = usize::try_from(i)
+                    .ok()
+                    .and_then(|idx| {
+                        if idx >= 1001 {
+                            self.theme_fill(ctx, &ctx.assets.bg_fill_styles, idx - 1001, fc.clone())
+                        } else {
+                            self.theme_fill(ctx, &ctx.assets.fill_styles, idx - 1, fc.clone())
+                        }
+                    });
+                fill = resolved.or_else(|| {
+                    if i > 1 {
+                        self.rep.note(Kind::Approximate, "theme fill styles drawn as solid colours");
+                    }
+                    fc.clone().map(Fill::Solid)
+                });
             }
         }
         let lc = st.child("a:lnRef").and_then(|l| self.color(ctx, l));
         if let Some(l) = st.child("a:lnRef") {
             let i = num(l, "idx").unwrap_or(0);
             if i > 0 {
-                let w = self.line_widths.get(i as usize - 1).copied().unwrap_or(12_700 * i);
+                let w = usize::try_from(i - 1)
+                    .ok()
+                    .and_then(|idx| ctx.assets.line_widths.get(idx).copied())
+                    .unwrap_or_else(|| i.saturating_mul(12_700).clamp(0, 20 * 914_400));
                 line = lc.clone().map(|c| Stroke::solid(c, w));
             }
         }
-        let font = st.child("a:fontRef").and_then(|f| self.color(ctx, f));
+        let fref = st.child("a:fontRef");
+        let font = fref.and_then(|f| self.color(ctx, f));
+        let font_family = fref.and_then(|f| match f.attr("idx") {
+            Some("major") => Some("+mj-lt".into()),
+            Some("minor") => Some("+mn-lt".into()),
+            _ => None,
+        });
         if st.child("a:effectRef").is_some_and(|e| num(e, "idx").unwrap_or(0) > 0) {
             self.rep.note(Kind::Approximate, "shadows and glow left off");
         }
-        (fill, line, font, fc, lc)
+        (fill, line, font, font_family, fc, lc)
     }
 
     /// The shapes of a shape tree (`p:spTree` or a group's).
@@ -907,7 +1014,7 @@ impl<'a> Reader<'a> {
         }
         shape.kind = match local(&e.name) {
             "sp" | "cxnSp" => {
-                let (sfill, sline, sfont, fc, lc) = self.style_refs(ctx, kid(e, "style"));
+                let (sfill, sline, sfont, sfont_family, fc, lc) = self.style_refs(ctx, kid(e, "style"));
                 let saved = ctx.ph_color.take();
                 let geom = sp_pr.and_then(|s| self.geom(s));
                 ctx.ph_color = fc;
@@ -928,13 +1035,20 @@ impl<'a> Reader<'a> {
                 ctx.ph_color = sfont.clone();
                 let mut text = kid(e, "txBody").map(|t| self.body(ctx, t));
                 ctx.ph_color = saved;
-                if let (Some(t), Some(c)) = (&mut text, sfont) {
-                    // The style's text colour, under the frame's own levels.
-                    for i in 0..MAX_LEVELS {
-                        if t.levels.len() <= i {
-                            t.levels.push(LevelStyle::default());
+                if let Some(t) = &mut text {
+                    if sfont.is_some() || sfont_family.is_some() {
+                        // The style's text colour and font family, under the frame's own levels.
+                        for i in 0..MAX_LEVELS {
+                            if t.levels.len() <= i {
+                                t.levels.push(LevelStyle::default());
+                            }
+                            if let Some(c) = &sfont {
+                                t.levels[i].color.get_or_insert_with(|| c.clone());
+                            }
+                            if let Some(f) = &sfont_family {
+                                t.levels[i].chars.family.get_or_insert_with(|| f.clone());
+                            }
                         }
-                        t.levels[i].color.get_or_insert(c.clone());
                     }
                 }
                 ShapeKind::Geom { geom, fill, line, text }
@@ -1036,7 +1150,7 @@ impl<'a> Reader<'a> {
             if let Some(d) = part(self.archive, &dp).ok().flatten() {
                 if let Some(tree) = d.find("dsp:spTree") {
                     let drels = rels(self.archive, &dp).unwrap_or_default();
-                    let mut dctx = Ctx { rels: &drels, map: ctx.map, ph_color: None, ids: HashMap::new() };
+                    let mut dctx = Ctx { rels: &drels, theme: ctx.theme, map: ctx.map, assets: ctx.assets, ph_color: None, ids: HashMap::new() };
                     let kids = self.tree(&mut dctx, tree, depth + 1);
                     if kids.is_empty() {
                         // An empty drawing: fall back to the data model's text.
@@ -1096,8 +1210,16 @@ impl<'a> Reader<'a> {
         }
         let heights: Vec<i64> = rows.iter().map(|r| num(r, "h").unwrap_or(0).clamp(0, EMU_MAX_SIDE)).collect();
         for (ri, tr) in rows.iter().enumerate() {
+            if cells.len() >= MAX_SHAPES {
+                self.rep.note(Kind::Dropped, "table cells past the limit");
+                break;
+            }
             let mut x = 0i64;
             for (ci, tc) in tr.children("a:tc").take(cols.len().max(256)).enumerate() {
+                if cells.len() >= MAX_SHAPES {
+                    self.rep.note(Kind::Dropped, "table cells past the limit");
+                    break;
+                }
                 let w0 = cols.get(ci).copied().unwrap_or(0);
                 if on(tc, "hMerge") || on(tc, "vMerge") {
                     x = x.saturating_add(w0);
@@ -1124,11 +1246,11 @@ impl<'a> Reader<'a> {
                 let mut s = Shape::new(id, Rect::new(x, y, w, h), ShapeKind::Geom { geom: Some(Geom::preset("rect")), fill: Some(fill), line: Some(line.unwrap_or_else(|| Stroke::solid(Color::theme(Slot::Dk1).with(ColorMod::Tint(40_000)), 6_350))), text: Some(text) });
                 s.name = format!("Cell {} {}", ri + 1, ci + 1).into();
                 cells.push(s);
-                x += w0;
+                x = x.saturating_add(w0);
             }
-            y += heights.get(ri).copied().unwrap_or(0);
+            y = y.saturating_add(heights.get(ri).copied().unwrap_or(0));
         }
-        let total_w: i64 = cols.iter().sum();
+        let total_w: i64 = cols.iter().fold(0i64, |a, &b| a.saturating_add(b));
         g.kind = ShapeKind::Group { child: Rect::new(0, 0, total_w.max(1), y.max(1)), shapes: cells };
         // The frame keeps the table's own size (rows grow with their text).
         g.frame = Some(Rect::new(frame.x, frame.y, total_w.max(1), y.max(frame.h).max(1)));
@@ -1145,10 +1267,24 @@ impl<'a> Reader<'a> {
             return self.fill(ctx, pr);
         }
         if let Some(r) = bg.child("p:bgRef") {
-            if num(r, "idx").unwrap_or(0) > 1001 {
+            let ph_color = self.color(ctx, r);
+            let i = num(r, "idx").unwrap_or(0);
+            if let Ok(idx) = usize::try_from(i) {
+                let resolved = if idx >= 1001 {
+                    self.theme_fill(ctx, &ctx.assets.bg_fill_styles, idx - 1001, ph_color.clone())
+                } else if idx >= 1 {
+                    self.theme_fill(ctx, &ctx.assets.fill_styles, idx - 1, ph_color.clone())
+                } else {
+                    None
+                };
+                if resolved.is_some() {
+                    return resolved;
+                }
+            }
+            if i > 1001 {
                 self.rep.note(Kind::Approximate, "theme background styles drawn as solid colours");
             }
-            return self.color(ctx, r).map(Fill::Solid);
+            return ph_color.map(Fill::Solid);
         }
         None
     }
@@ -1165,10 +1301,12 @@ pub(crate) struct Look {
 }
 
 pub(crate) fn drawing_look(archive: &Archive, rels: &Rels, sp_pr: Option<&El>, style: Option<&El>, line_widths: &[Emu], rep: &mut Report) -> Look {
-    let mut r = Reader { archive, deck: Deck::empty(), rep: std::mem::take(rep), loaded: Loaded::default(), media: HashMap::new(), line_widths: line_widths.to_vec(), shapes: 0, tree_shapes: 0, on_slide: true };
+    let mut r = Reader { archive, deck: Deck::empty(), rep: std::mem::take(rep), loaded: Loaded::default(), media: HashMap::new(), shapes: 0, tree_shapes: 0, on_slide: true };
     let map = ClrMap::standard();
-    let mut ctx = Ctx { rels, map: &map, ph_color: None, ids: HashMap::new() };
-    let (sfill, sline, font, fc, lc) = r.style_refs(&ctx, style);
+    let default_theme = Theme::default();
+    let assets = ThemeAssets { line_widths: line_widths.to_vec(), ..Default::default() };
+    let mut ctx = Ctx { rels, theme: &default_theme, map: &map, assets: &assets, ph_color: None, ids: HashMap::new() };
+    let (sfill, sline, font, _, fc, lc) = r.style_refs(&ctx, style);
     let geom = sp_pr.and_then(|s| r.geom(s));
     ctx.ph_color = fc;
     let fill = sp_pr.and_then(|s| r.fill(&ctx, s)).or(sfill);
@@ -1246,7 +1384,7 @@ fn guided_geom(c: &El) -> officina_slides::presets::Def {
     use officina_slides::presets::{Builder, Cmd};
     let mut b = Builder::new();
     for (list, adj) in [("a:avLst", true), ("a:gdLst", false)] {
-        for g in c.child(list).into_iter().flat_map(|l| l.children("a:gd")) {
+        for g in c.child(list).into_iter().flat_map(|l| l.children("a:gd")).take(256) {
             let (Some(n), Some(f)) = (g.attr("name"), g.attr("fmla")) else { continue };
             if adj {
                 b.adj(n, f);
@@ -1255,12 +1393,12 @@ fn guided_geom(c: &El) -> officina_slides::presets::Def {
             }
         }
     }
-    for p in c.child("a:pathLst").into_iter().flat_map(|l| l.children("a:path")) {
+    for p in c.child("a:pathLst").into_iter().flat_map(|l| l.children("a:path")).take(1024) {
         let size = |a: &str| p.attr(a).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0);
         let stroked = !matches!(p.attr("stroke"), Some("0") | Some("false"));
         b.path(size("w"), size("h"), p.attr("fill") != Some("none"), stroked);
-        for cmd in p.els() {
-            let pts: Vec<_> = cmd.children("a:pt").map(|pt| (b.arg(pt.attr("x").unwrap_or("0")), b.arg(pt.attr("y").unwrap_or("0")))).collect();
+        for cmd in p.els().take(10_000) {
+            let pts: Vec<_> = cmd.children("a:pt").take(8).map(|pt| (b.arg(pt.attr("x").unwrap_or("0")), b.arg(pt.attr("y").unwrap_or("0")))).collect();
             let c = match (cmd.name.as_str(), &pts[..]) {
                 ("a:moveTo", [p, ..]) => Cmd::Move(p.0, p.1),
                 ("a:lnTo", [p, ..]) => Cmd::Line(p.0, p.1),
@@ -1302,7 +1440,7 @@ fn arc(out: &mut Vec<PathCmd>, cur: (i64, i64), wr: f64, hr: f64, st: f64, sw: f
     end
 }
 
-fn theme(t: &El, line_widths: &mut Vec<Emu>) -> Theme {
+fn theme_with_assets(t: &El) -> (Theme, ThemeAssets) {
     let mut th = Theme::default();
     if let Some(n) = t.attr("name") {
         th.name = n.into();
@@ -1331,16 +1469,33 @@ fn theme(t: &El, line_widths: &mut Vec<Emu>) -> Theme {
         }
     }
     if let Some(fs) = t.find("a:fontScheme") {
-        if let Some(f) = fs.child("a:majorFont").and_then(|m| m.child("a:latin")).and_then(|l| l.attr("typeface")) {
+        fn pick_font(group: Option<&El>) -> Option<&str> {
+            let g = group?;
+            ["a:latin", "a:ea", "a:cs"].iter().find_map(|tag| g.child(tag).and_then(|l| l.attr("typeface")).filter(|f| !f.is_empty()))
+        }
+        if let Some(f) = pick_font(fs.child("a:majorFont")) {
             th.major = f.into();
         }
-        if let Some(f) = fs.child("a:minorFont").and_then(|m| m.child("a:latin")).and_then(|l| l.attr("typeface")) {
+        if let Some(f) = pick_font(fs.child("a:minorFont")) {
             th.minor = f.into();
         }
     }
+    let mut assets = ThemeAssets::default();
     if let Some(ls) = t.find("a:lnStyleLst") {
-        *line_widths = ls.children("a:ln").map(|l| num(l, "w").unwrap_or(9_525).clamp(0, 914_400)).collect();
+        assets.line_widths = ls.children("a:ln").take(64).map(|l| num(l, "w").unwrap_or(9_525).clamp(0, 914_400)).collect();
     }
+    if let Some(fs) = t.find("a:fillStyleLst") {
+        assets.fill_styles = fs.els().take(64).cloned().collect();
+    }
+    if let Some(bs) = t.find("a:bgFillStyleLst") {
+        assets.bg_fill_styles = bs.els().take(64).cloned().collect();
+    }
+    (th, assets)
+}
+
+fn theme(t: &El, line_widths: &mut Vec<Emu>) -> Theme {
+    let (th, assets) = theme_with_assets(t);
+    *line_widths = assets.line_widths;
     th
 }
 
@@ -1487,6 +1642,20 @@ fn builds(rep: &mut Report, timing: &El, ids: &HashMap<u32, ShapeId>) -> Vec<Bui
     out
 }
 
+fn hf_flags(e: Option<&El>) -> (u8, u8) {
+    let Some(hf) = e else { return (0, 0) };
+    let mut show = 0u8;
+    let mut hide = 0u8;
+    for (attr, bit) in [("dt", CHROME_DATE), ("ftr", CHROME_FOOTER), ("sldNum", CHROME_SLIDE_NUM), ("hdr", CHROME_HEADER)] {
+        match hf.attr(attr) {
+            Some("1") | Some("true") => show |= bit,
+            Some("0") | Some("false") => hide |= bit,
+            _ => {}
+        }
+    }
+    (show, hide)
+}
+
 /// Reads a `.pptx`.
 pub fn read(data: &[u8]) -> Result<(Deck, Loaded), PptxError> {
     let archive = Archive::open(data)?;
@@ -1497,15 +1666,22 @@ pub fn read(data: &[u8]) -> Result<(Deck, Loaded), PptxError> {
         return Err(PptxError::Bad(format!("the main part is {}", pres.name)));
     }
     let prels = rels(&archive, &pres_name)?;
-    let mut r = Reader { archive: &archive, deck: Deck::empty(), rep: Report::default(), loaded: Loaded::default(), media: HashMap::new(), line_widths: Vec::new(), shapes: 0, tree_shapes: 0, on_slide: false };
+    let mut r = Reader { archive: &archive, deck: Deck::empty(), rep: Report::default(), loaded: Loaded::default(), media: HashMap::new(), shapes: 0, tree_shapes: 0, on_slide: false };
     if let Some(sz) = pres.child("p:sldSz") {
         let (w, h) = (num(sz, "cx").unwrap_or(12_192_000), num(sz, "cy").unwrap_or(6_858_000));
         r.deck.size = (w.clamp(EMU_MIN_SIDE, EMU_MAX_SIDE), h.clamp(EMU_MIN_SIDE, EMU_MAX_SIDE));
     }
 
     // Masters and their layouts.
-    let mut layout_ids: HashMap<String, (LayoutId, ClrMap)> = HashMap::new();
+    struct LayoutCtx {
+        id: LayoutId,
+        map: ClrMap,
+        theme: Theme,
+        assets: ThemeAssets,
+    }
+    let mut layout_ids: HashMap<String, LayoutCtx> = HashMap::new();
     let mut first_theme = true;
+    let mut deck_assets = ThemeAssets::default();
     let master_parts: Vec<String> = pres.child("p:sldMasterIdLst").map(|l| l.children("p:sldMasterId").filter_map(|m| m.attr("r:id")).filter_map(|id| prels.get(id).map(|t| t.1.clone())).take(MAX_MASTERS + 1).collect()).unwrap_or_default();
     if master_parts.len() > MAX_MASTERS {
         r.rep.note(Kind::Dropped, "masters past the limit");
@@ -1513,30 +1689,35 @@ pub fn read(data: &[u8]) -> Result<(Deck, Loaded), PptxError> {
     for mp in master_parts.iter().take(MAX_MASTERS) {
         let Some(m) = part(&archive, mp)? else { continue };
         let mrels = rels(&archive, mp)?;
+        let mut own_theme: Option<Theme> = None;
+        let mut m_assets = deck_assets.clone();
         if let Some(tp) = mrels.values().find(|(k, _, _)| k == "theme").map(|t| t.1.clone()) {
             if let Some(t) = part(&archive, &tp)? {
+                let (th, assets) = theme_with_assets(&t);
+                m_assets = assets;
                 if first_theme {
-                    let mut lw = Vec::new();
-                    r.deck.theme = theme(&t, &mut lw);
-                    r.line_widths = lw;
+                    r.deck.theme = th;
+                    deck_assets = m_assets.clone();
                     first_theme = false;
-                } else {
-                    r.rep.note(Kind::Approximate, "masters with themes of their own use the first master's theme");
+                } else if th != r.deck.theme {
+                    own_theme = Some(th);
                 }
             }
         }
+        let m_theme = own_theme.clone().unwrap_or_else(|| r.deck.theme.clone());
         let map = m.child("p:clrMap").map(ClrMap::read).unwrap_or_else(ClrMap::standard);
         let mid = r.deck.new_id();
         let c_sld = m.child("p:cSld");
-        let mut ctx = Ctx { rels: &mrels, map: &map, ph_color: None, ids: HashMap::new() };
-        let background = c_sld.and_then(|c| r.background(&ctx, c)).unwrap_or(Fill::Solid(Color::theme(map.slot("bg1").unwrap_or(Slot::Lt1))));
+        let mut ctx = Ctx { rels: &mrels, theme: &m_theme, map: &map, assets: &m_assets, ph_color: None, ids: HashMap::new() };
+        let background = c_sld.and_then(|c| r.background(&ctx, c)).unwrap_or(Fill::Solid(Color::theme(Slot::Lt1)));
         r.tree_shapes = 0;
         let shapes = c_sld.and_then(|c| c.child("p:spTree")).map(|t| r.tree(&mut ctx, t, 0)).unwrap_or_default();
         let styles = m.child("p:txStyles");
         let ls = |r: &mut Reader, name: &str| styles.and_then(|s| s.child(name)).map(|l| r.list_style(&ctx, l)).unwrap_or_default();
         let (title_style, body_style, other_style) = (ls(&mut r, "p:titleStyle"), ls(&mut r, "p:bodyStyle"), ls(&mut r, "p:otherStyle"));
         let name = c_sld.and_then(|c| c.attr("name")).unwrap_or("Master").into();
-        r.deck.masters.push(Master { id: mid, name, background, shapes, title_style, body_style, other_style });
+        let (_, m_hide_chrome) = hf_flags(m.child("p:hf"));
+        r.deck.masters.push(Master { id: mid, name, background, shapes, title_style, body_style, other_style, theme: own_theme, color_map: map.opt_color_map() });
         let lparts: Vec<String> = m.child("p:sldLayoutIdLst").map(|l| l.children("p:sldLayoutId").filter_map(|x| x.attr("r:id")).filter_map(|id| mrels.get(id).map(|t| t.1.clone())).take(MAX_LAYOUTS + 1).collect()).unwrap_or_default();
         for lp in lparts {
             if r.deck.layouts.len() >= MAX_LAYOUTS {
@@ -1545,20 +1726,20 @@ pub fn read(data: &[u8]) -> Result<(Deck, Loaded), PptxError> {
             }
             let Some(l) = part(&archive, &lp)? else { continue };
             let lrels = rels(&archive, &lp)?;
-            let lmap = match l.child("p:clrMapOvr").and_then(|o| o.child("a:overrideClrMapping")) {
-                Some(o) => ClrMap::read(o),
-                None => map.clone(),
-            };
+            let l_ovr = l.child("p:clrMapOvr").and_then(|o| o.child("a:overrideClrMapping")).map(ClrMap::read);
+            let lmap = l_ovr.clone().unwrap_or_else(|| map.clone());
             let lid = r.deck.new_id();
             let c_sld = l.child("p:cSld");
-            let mut ctx = Ctx { rels: &lrels, map: &lmap, ph_color: None, ids: HashMap::new() };
+            let mut ctx = Ctx { rels: &lrels, theme: &m_theme, map: &lmap, assets: &m_assets, ph_color: None, ids: HashMap::new() };
             let background = c_sld.and_then(|c| r.background(&ctx, c));
             r.tree_shapes = 0;
             let shapes = c_sld.and_then(|c| c.child("p:spTree")).map(|t| r.tree(&mut ctx, t, 0)).unwrap_or_default();
             let name = c_sld.and_then(|c| c.attr("name")).unwrap_or("Layout").into();
             let kind = l.attr("type").unwrap_or("").into();
-            r.deck.layouts.push(Layout { id: lid, master: mid, name, kind, background, shapes, hide_master_shapes: l.attr("showMasterSp") == Some("0") });
-            layout_ids.insert(lp, (lid, lmap));
+            let (l_show, l_hide) = hf_flags(l.child("p:hf"));
+            let hide_chrome = (m_hide_chrome & !l_show) | l_hide;
+            r.deck.layouts.push(Layout { id: lid, master: mid, name, kind, background, shapes, hide_master_shapes: l.attr("showMasterSp") == Some("0"), color_map: l_ovr.map(|c| c.to_color_map()), hide_chrome });
+            layout_ids.insert(lp, LayoutCtx { id: lid, map: lmap, theme: m_theme.clone(), assets: m_assets.clone() });
         }
     }
     if r.deck.masters.is_empty() || r.deck.layouts.is_empty() {
@@ -1574,6 +1755,26 @@ pub fn read(data: &[u8]) -> Result<(Deck, Loaded), PptxError> {
             r.deck.new_id();
         }
     }
+    if let Some(dts) = pres.child("p:defaultTextStyle") {
+        let def_map = r.deck.masters.first().and_then(|m| m.color_map);
+        let cmap = def_map.map(|cm| {
+            let mut h = HashMap::new();
+            for (i, s) in cm.iter().enumerate() {
+                let k = match Slot::ALL[i] {
+                    Slot::Dk1 => "tx1",
+                    Slot::Lt1 => "bg1",
+                    Slot::Dk2 => "tx2",
+                    Slot::Lt2 => "bg2",
+                    x => x.name(),
+                };
+                h.insert(k.to_string(), *s);
+            }
+            ClrMap(h)
+        }).unwrap_or_else(ClrMap::standard);
+        let dctx_theme = r.deck.theme.clone();
+        let dctx = Ctx { rels: &prels, theme: &dctx_theme, map: &cmap, assets: &deck_assets, ph_color: None, ids: HashMap::new() };
+        r.deck.default_style = r.list_style(&dctx, dts);
+    }
 
     // Slides.
     r.on_slide = true;
@@ -1588,23 +1789,26 @@ pub fn read(data: &[u8]) -> Result<(Deck, Loaded), PptxError> {
             continue;
         };
         let srels = rels(&archive, &sp)?;
-        let (layout, lmap) = match srels.values().find(|(k, _, _)| k == "slideLayout").and_then(|t| layout_ids.get(&t.1)) {
-            Some((id, m)) => (*id, m.clone()),
-            None => (r.deck.layouts[0].id, ClrMap::standard()),
+        let (layout, lmap, stheme, sassets) = match srels.values().find(|(k, _, _)| k == "slideLayout").and_then(|t| layout_ids.get(&t.1)) {
+            Some(lc) => (lc.id, lc.map.clone(), lc.theme.clone(), lc.assets.clone()),
+            None => (r.deck.layouts[0].id, ClrMap::standard(), r.deck.theme.clone(), deck_assets.clone()),
         };
-        let map = match s.child("p:clrMapOvr").and_then(|o| o.child("a:overrideClrMapping")) {
-            Some(o) => ClrMap::read(o),
-            None => lmap,
-        };
+        let s_ovr = s.child("p:clrMapOvr").and_then(|o| o.child("a:overrideClrMapping")).map(ClrMap::read);
+        let map = s_ovr.clone().unwrap_or(lmap);
         let id = r.deck.new_id();
         let mut slide = Slide::new(id, layout);
+        slide.color_map = s_ovr.map(|c| c.to_color_map());
         let c_sld = s.child("p:cSld");
-        let mut ctx = Ctx { rels: &srels, map: &map, ph_color: None, ids: HashMap::new() };
+        let mut ctx = Ctx { rels: &srels, theme: &stheme, map: &map, assets: &sassets, ph_color: None, ids: HashMap::new() };
         slide.background = c_sld.and_then(|c| r.background(&ctx, c));
         r.tree_shapes = 0;
         slide.shapes = c_sld.and_then(|c| c.child("p:spTree")).map(|t| r.tree(&mut ctx, t, 0)).unwrap_or_default();
         slide.hidden = s.attr("show") == Some("0");
         slide.hide_layout_shapes = s.attr("showMasterSp") == Some("0");
+        let (hf_show, hf_hide) = hf_flags(s.child("p:hf"));
+        let slide_chrome: u8 = slide.shapes.iter().filter_map(|sh| sh.ph).fold(0, |a, p| a | p.kind.chrome_bit());
+        slide.chrome_show = hf_show;
+        slide.chrome_hide = hf_hide | ((CHROME_ALL & !slide_chrome) & !hf_show);
         let tr = s.child("p:transition").or_else(|| s.child("mc:AlternateContent").and_then(|a| a.child("mc:Fallback").or_else(|| a.child("mc:Choice"))).and_then(|f| f.child("p:transition")));
         slide.transition = tr.and_then(|t| transition(&mut r.rep, t));
         if let Some(t) = s.child("p:timing") {
@@ -1614,7 +1818,7 @@ pub fn read(data: &[u8]) -> Result<(Deck, Loaded), PptxError> {
         if let Some(np) = srels.values().find(|(k, _, _)| k == "notesSlide").map(|t| t.1.clone()) {
             if let Some(n) = part(&archive, &np)? {
                 let nrels = rels(&archive, &np)?;
-                let nctx = Ctx { rels: &nrels, map: &map, ph_color: None, ids: HashMap::new() };
+                let nctx = Ctx { rels: &nrels, theme: &stheme, map: &map, assets: &sassets, ph_color: None, ids: HashMap::new() };
                 let body = n.find("p:spTree").and_then(|t| {
                     t.children("p:sp").find(|sp| {
                         sp.find("p:ph").is_some_and(|p| p.attr("type") == Some("body") || (p.attr("type").is_none() && p.attr("idx") == Some("1")))

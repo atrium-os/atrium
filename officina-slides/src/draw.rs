@@ -122,6 +122,101 @@ fn stroke(theme: &Theme, s: &Stroke) -> Option<StrokePaint> {
     Some(StrokePaint { color: color(theme, c), width: s.width.max(0) as f64, dash: s.dash, head: s.head, tail: s.tail })
 }
 
+fn today_ymd() -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+struct AutoText {
+    slide_no: String,
+    date: Option<String>,
+    footer: Option<String>,
+    header: Option<String>,
+    is_slide: bool,
+}
+
+impl AutoText {
+    fn for_slide(slide: &Slide, index: usize) -> AutoText {
+        AutoText {
+            slide_no: (index + 1).to_string(),
+            date: Some(slide.date_text.as_deref().map(str::to_string).unwrap_or_else(today_ymd)),
+            footer: slide.footer_text.as_deref().map(str::to_string),
+            header: slide.header_text.as_deref().map(str::to_string),
+            is_slide: true,
+        }
+    }
+    fn for_layout() -> AutoText {
+        AutoText { slide_no: "‹#›".into(), date: None, footer: None, header: None, is_slide: false }
+    }
+    fn token(kind: PhKind) -> Option<&'static str> {
+        match kind {
+            PhKind::SlideNum => Some("‹#›"),
+            PhKind::Date => Some("‹date›"),
+            PhKind::Footer => Some("‹footer›"),
+            PhKind::Header => Some("‹header›"),
+            _ => None,
+        }
+    }
+    fn apply(&self, doc: &mut TextDoc) {
+        if !self.is_slide {
+            return;
+        }
+        let pairs: [(&str, &str); 4] = [
+            ("‹#›", &self.slide_no),
+            ("‹date›", self.date.as_deref().unwrap_or("")),
+            ("‹footer›", self.footer.as_deref().unwrap_or("")),
+            ("‹header›", self.header.as_deref().unwrap_or("")),
+        ];
+        for i in 0..doc.blocks.len() {
+            for &(pat, val) in &pairs {
+                if pat != val && doc.para(i).is_some_and(|p| p.text.contains(pat)) {
+                    doc.blocks.update(i, |b| {
+                        if let Some(p) = b.as_para_mut() {
+                            replace_keep_runs(p, pat, val);
+                        }
+                    });
+                }
+            }
+        }
+    }
+}
+
+struct DrawCtx<'a> {
+    theme: &'a Theme,
+    slide: Option<&'a Slide>,
+    layout: Option<&'a Layout>,
+    auto: &'a AutoText,
+}
+
+fn chrome_mask(list: &[Shape]) -> u8 {
+    list.iter().filter_map(|s| s.ph).fold(0u8, |acc, p| acc | p.kind.chrome_bit())
+}
+
+fn chrome_visible(slide: Option<&Slide>, layout: Option<&Layout>, bit: u8) -> bool {
+    let Some(s) = slide else { return true };
+    if (s.chrome_hide & bit) != 0 {
+        return false;
+    }
+    if (s.chrome_show & bit) != 0 {
+        return true;
+    }
+    !layout.is_some_and(|l| (l.hide_chrome & bit) != 0)
+}
+
+fn non_empty_body(t: &TextBody) -> bool {
+    t.doc.blocks.iter().filter_map(|b| b.as_para()).any(|p| !p.text.is_empty())
+}
+
 /// Slide `i`'s display list.
 pub fn draw_slide(deck: &mut Deck, i: usize, fonts: &dyn Fonts, notes: &mut Notes) -> Result<Vec<DrawItem>, Damaged> {
     deck.load_slide(i)?;
@@ -129,19 +224,23 @@ pub fn draw_slide(deck: &mut Deck, i: usize, fonts: &dyn Fonts, notes: &mut Note
     let slide = deck.slide_if_loaded(i).ok_or_else(|| Damaged(format!("slide {i}")))?;
     let layout = deck.layout(slide.layout);
     let master = layout.and_then(|l| deck.master(l.master));
+    let theme = resolve::effective_theme(deck, master, layout, Some(slide));
+    let auto = AutoText::for_slide(slide, i);
+    let ctx = DrawCtx { theme: &theme, slide: Some(slide), layout, auto: &auto };
     let mut out = Vec::new();
     let bg = slide.background.as_ref().or(layout.and_then(|l| l.background.as_ref())).or(master.map(|m| &m.background));
-    background(deck, bg, &mut out);
-    let n = (i + 1).to_string();
+    background(deck, &theme, bg, &mut out);
+    let slide_chrome = chrome_mask(&slide.shapes);
+    let layout_chrome = layout.map_or(0, |l| chrome_mask(&l.shapes));
     if !slide.hide_layout_shapes {
         if let (Some(m), Some(l)) = (master, layout) {
             if !l.hide_master_shapes {
-                shapes(deck, Owner::Master, &m.shapes, &IDENTITY, false, &n, fonts, &mut out, notes);
+                shapes(deck, &ctx, Owner::Master, &m.shapes, &IDENTITY, false, slide_chrome | layout_chrome, fonts, &mut out, notes);
             }
-            shapes(deck, Owner::Layout(m.id), &l.shapes, &IDENTITY, false, &n, fonts, &mut out, notes);
+            shapes(deck, &ctx, Owner::Layout(m.id), &l.shapes, &IDENTITY, false, slide_chrome, fonts, &mut out, notes);
         }
     }
-    shapes(deck, Owner::Slide(slide.layout), &slide.shapes, &IDENTITY, true, &n, fonts, &mut out, notes);
+    shapes(deck, &ctx, Owner::Slide(slide.layout), &slide.shapes, &IDENTITY, true, 0, fonts, &mut out, notes);
     Ok(out)
 }
 
@@ -162,16 +261,20 @@ pub fn draw_slide_parts(deck: &mut Deck, i: usize, apart: &[ShapeId], fonts: &dy
     let slide = deck.slide_if_loaded(i).ok_or_else(|| Damaged(format!("slide {i}")))?;
     let layout = deck.layout(slide.layout);
     let master = layout.and_then(|l| deck.master(l.master));
+    let theme = resolve::effective_theme(deck, master, layout, Some(slide));
+    let auto = AutoText::for_slide(slide, i);
+    let ctx = DrawCtx { theme: &theme, slide: Some(slide), layout, auto: &auto };
     let mut base = Vec::new();
     let bg = slide.background.as_ref().or(layout.and_then(|l| l.background.as_ref())).or(master.map(|m| &m.background));
-    background(deck, bg, &mut base);
-    let n = (i + 1).to_string();
+    background(deck, &theme, bg, &mut base);
+    let slide_chrome = chrome_mask(&slide.shapes);
+    let layout_chrome = layout.map_or(0, |l| chrome_mask(&l.shapes));
     if !slide.hide_layout_shapes {
         if let (Some(m), Some(l)) = (master, layout) {
             if !l.hide_master_shapes {
-                shapes(deck, Owner::Master, &m.shapes, &IDENTITY, false, &n, fonts, &mut base, notes);
+                shapes(deck, &ctx, Owner::Master, &m.shapes, &IDENTITY, false, slide_chrome | layout_chrome, fonts, &mut base, notes);
             }
-            shapes(deck, Owner::Layout(m.id), &l.shapes, &IDENTITY, false, &n, fonts, &mut base, notes);
+            shapes(deck, &ctx, Owner::Layout(m.id), &l.shapes, &IDENTITY, false, slide_chrome, fonts, &mut base, notes);
         }
     }
     let mut parts = vec![Part { shape: None, items: base }];
@@ -179,12 +282,18 @@ pub fn draw_slide_parts(deck: &mut Deck, i: usize, apart: &[ShapeId], fonts: &dy
         if s.hidden {
             continue;
         }
+        if let Some(ph) = s.ph {
+            let bit = ph.kind.chrome_bit();
+            if bit != 0 && !chrome_visible(ctx.slide, ctx.layout, bit) {
+                continue;
+            }
+        }
         let own = apart.contains(&s.id);
         if own || parts.last().is_some_and(|p| p.shape.is_some()) {
             parts.push(Part { shape: own.then_some(s.id), items: Vec::new() });
         }
         let last = parts.last_mut().expect("a part");
-        shape(deck, Owner::Slide(slide.layout), s, &IDENTITY, &n, fonts, &mut last.items, notes);
+        shape(deck, &ctx, Owner::Slide(slide.layout), s, &IDENTITY, fonts, &mut last.items, notes);
     }
     parts.retain(|p| p.shape.is_some() || !p.items.is_empty());
     Ok(parts)
@@ -195,34 +304,49 @@ pub fn draw_layout(deck: &Deck, id: LayoutId, fonts: &dyn Fonts, notes: &mut Not
     let mut out = Vec::new();
     let Some(l) = deck.layout(id) else { return out };
     let m = deck.master(l.master);
-    background(deck, l.background.as_ref().or(m.map(|m| &m.background)), &mut out);
+    let theme = resolve::effective_theme(deck, m, Some(l), None);
+    let auto = AutoText::for_layout();
+    let ctx = DrawCtx { theme: &theme, slide: None, layout: Some(l), auto: &auto };
+    background(deck, &theme, l.background.as_ref().or(m.map(|m| &m.background)), &mut out);
+    let layout_chrome = chrome_mask(&l.shapes);
     if let (Some(m), false) = (m, l.hide_master_shapes) {
-        shapes(deck, Owner::Master, &m.shapes, &IDENTITY, false, "‹#›", fonts, &mut out, notes);
+        shapes(deck, &ctx, Owner::Master, &m.shapes, &IDENTITY, false, layout_chrome, fonts, &mut out, notes);
     }
-    shapes(deck, Owner::Layout(l.master), &l.shapes, &IDENTITY, true, "‹#›", fonts, &mut out, notes);
+    shapes(deck, &ctx, Owner::Layout(l.master), &l.shapes, &IDENTITY, true, 0, fonts, &mut out, notes);
     out
 }
 
-fn background(deck: &Deck, bg: Option<&Fill>, out: &mut Vec<DrawItem>) {
+fn background(deck: &Deck, theme: &Theme, bg: Option<&Fill>, out: &mut Vec<DrawItem>) {
     let (w, h) = (deck.size.0 as f64, deck.size.1 as f64);
-    let fill = bg.and_then(|f| paint(&deck.theme, f, w, h)).unwrap_or(Paint::Solid(0xFFFF_FFFF));
+    let fill = bg.and_then(|f| paint(theme, f, w, h)).unwrap_or(Paint::Solid(0xFFFF_FFFF));
     out.push(DrawItem::Path { xf: IDENTITY, w, h, paths: geom::paths(&Geom::preset("rect"), w as i64, h as i64).0, fill: Some(fill), stroke: None });
 }
 
-/// Draws `list`; placeholders only when `with_ph` (a slide's own, or a
-/// layout being edited), since a layout's placeholders are prompts.
+/// Draws `list`; regular placeholders only when `with_ph` (a slide's own, or a
+/// layout being edited), since a layout's non-chrome placeholders are prompts;
+/// visible chrome placeholders draw unless overridden by `overridden_chrome`.
 #[allow(clippy::too_many_arguments)]
-fn shapes(deck: &Deck, owner: Owner, list: &[Shape], base: &Xform, with_ph: bool, slide_no: &str, fonts: &dyn Fonts, out: &mut Vec<DrawItem>, notes: &mut Notes) {
+fn shapes(deck: &Deck, ctx: &DrawCtx<'_>, owner: Owner, list: &[Shape], base: &Xform, with_ph: bool, overridden_chrome: u8, fonts: &dyn Fonts, out: &mut Vec<DrawItem>, notes: &mut Notes) {
     for s in list {
-        if s.hidden || (!with_ph && s.ph.is_some()) {
+        if s.hidden {
             continue;
         }
-        shape(deck, owner, s, base, slide_no, fonts, out, notes);
+        if let Some(ph) = s.ph {
+            let bit = ph.kind.chrome_bit();
+            if bit == 0 {
+                if !with_ph {
+                    continue;
+                }
+            } else if (!with_ph && (overridden_chrome & bit) != 0) || !chrome_visible(ctx.slide, ctx.layout, bit) {
+                continue;
+            }
+        }
+        shape(deck, ctx, owner, s, base, fonts, out, notes);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn shape(deck: &Deck, owner: Owner, s: &Shape, base: &Xform, slide_no: &str, fonts: &dyn Fonts, out: &mut Vec<DrawItem>, notes: &mut Notes) {
+fn shape(deck: &Deck, ctx: &DrawCtx<'_>, owner: Owner, s: &Shape, base: &Xform, fonts: &dyn Fonts, out: &mut Vec<DrawItem>, notes: &mut Notes) {
     let r = resolve::resolve(deck, owner, s);
     let f = r.frame;
     let xf = mul(base, &shape_xform(f, r.rot, r.flip_h, r.flip_v));
@@ -237,20 +361,41 @@ fn shape(deck: &Deck, owner: Owner, s: &Shape, base: &Xform, slide_no: &str, fon
                     }
                 }
             }
-            let fill = paint(&deck.theme, &r.fill, w, h);
-            let line = stroke(&deck.theme, &r.line);
+            let fill = paint(ctx.theme, &r.fill, w, h);
+            let line = stroke(ctx.theme, &r.line);
             if fill.is_some() || line.is_some() {
                 out.push(DrawItem::Path { xf, w, h, paths, fill, stroke: line });
             }
-            if let Some(t) = text {
+            let chrome_bit = s.ph.map_or(0, |p| p.kind.chrome_bit());
+            let fallback_body;
+            let body_ref = if chrome_bit != 0 && ctx.auto.is_slide && !text.as_ref().is_some_and(non_empty_body) {
+                let chain_body = resolve::chain(deck, owner, s).into_iter().filter_map(|c| c.text()).find(|t| non_empty_body(t));
+                if let Some(cb) = chain_body {
+                    Some(cb)
+                } else if ctx.slide.is_some_and(|sl| (sl.chrome_show & chrome_bit) != 0) {
+                    if let Some(tok) = AutoText::token(s.ph.expect("chrome ph").kind) {
+                        let mut b = text.clone().unwrap_or_else(|| TextBody::plain(""));
+                        crate::model::set_plain(&mut b.doc, tok);
+                        fallback_body = b;
+                        Some(&fallback_body)
+                    } else {
+                        text.as_ref()
+                    }
+                } else {
+                    text.as_ref()
+                }
+            } else {
+                text.as_ref()
+            };
+            if let Some(t) = body_ref {
                 // Text turns with its shape but isn't mirrored.
                 let txf = mul(base, &shape_xform(f, r.rot, false, false));
-                frame_text(deck, &r, t, s.id, &txf, slide_no, fonts, out, notes);
+                frame_text(ctx.theme, &r, t, s.id, &txf, ctx.auto, fonts, out, notes);
             }
         }
         ShapeKind::Picture { media, crop, .. } => {
             out.push(DrawItem::Picture { xf, w, h, media: *media, crop: *crop });
-            if let Some(line) = stroke(&deck.theme, &r.line) {
+            if let Some(line) = stroke(ctx.theme, &r.line) {
                 out.push(DrawItem::Path { xf, w, h, paths: geom::paths(&Geom::preset("rect"), f.w, f.h).0, fill: None, stroke: Some(line) });
             }
         }
@@ -261,7 +406,7 @@ fn shape(deck: &Deck, owner: Owner, s: &Shape, base: &Xform, slide_no: &str, fon
             let inner = mul(&xf, &[sx, 0.0, 0.0, sy, -(child.x as f64) * sx, -(child.y as f64) * sy]);
             for k in kids {
                 if !k.hidden {
-                    shape(deck, owner, k, &inner, slide_no, fonts, out, notes);
+                    shape(deck, ctx, owner, k, &inner, fonts, out, notes);
                 }
             }
         }
@@ -444,26 +589,19 @@ pub struct FrameGeom {
 pub fn frame_geometry(deck: &Deck, owner: Owner, shape: &Shape, base: &Xform, fonts: &dyn Fonts) -> Option<FrameGeom> {
     let body = shape.text()?;
     let r = resolve::resolve(deck, owner, shape);
+    let theme = resolve::theme_for_owner(deck, owner);
     let txf = mul(base, &shape_xform(r.frame, r.rot, false, false));
-    Some(frame_geom(deck, r, body, &txf, None, fonts))
+    Some(frame_geom(&theme, r, body, &txf, None, fonts))
 }
 
-fn frame_geom(deck: &Deck, r: Resolved, body: &TextBody, txf: &Xform, slide_no: Option<&str>, fonts: &dyn Fonts) -> FrameGeom {
+fn frame_geom(theme: &Theme, r: Resolved, body: &TextBody, txf: &Xform, auto: Option<&AutoText>, fonts: &dyn Fonts) -> FrameGeom {
     let scale = match r.autofit {
         Autofit::Shrink { scale, .. } => scale.clamp(1_000, 100_000),
         _ => 100_000,
     };
-    let mut doc = styled_doc(&deck.theme, &r.levels, &body.bullets, &body.doc, scale);
-    if let Some(n) = slide_no {
-        for i in 0..doc.blocks.len() {
-            if doc.para(i).is_some_and(|p| p.text.contains("‹#›")) {
-                doc.blocks.update(i, |b| {
-                    if let Some(p) = b.as_para_mut() {
-                        replace_keep_runs(p, "‹#›", n);
-                    }
-                });
-            }
-        }
+    let mut doc = styled_doc(theme, &r.levels, &body.bullets, &body.doc, scale);
+    if let Some(auto) = auto {
+        auto.apply(&mut doc);
     }
     let [l, t, rt, b] = r.inset;
     let width_emu = (r.frame.w - l - rt).max(0);
@@ -472,7 +610,7 @@ fn frame_geom(deck: &Deck, r: Resolved, body: &TextBody, txf: &Xform, slide_no: 
     let mut labels = Vec::new();
     let mut counters = [0; MAX_LEVELS];
     let fl = layout_frame_with(doc, width, fonts, |doc, para, layout| {
-        let label = paragraph_label(&deck.theme, &r.levels, body, para, layout, &mut counters);
+        let label = paragraph_label(theme, &r.levels, body, para, layout, &mut counters);
         if let Some((text, format)) = &label {
             reserve_label_gap(doc, para, layout, width, fonts, text, format);
         }
@@ -490,8 +628,8 @@ fn frame_geom(deck: &Deck, r: Resolved, body: &TextBody, txf: &Xform, slide_no: 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn frame_text(deck: &Deck, r: &Resolved, body: &TextBody, id: ShapeId, xf: &Xform, slide_no: &str, fonts: &dyn Fonts, out: &mut Vec<DrawItem>, notes: &mut Notes) {
-    let g = frame_geom(deck, r.clone(), body, xf, Some(slide_no), fonts);
+fn frame_text(theme: &Theme, r: &Resolved, body: &TextBody, id: ShapeId, xf: &Xform, auto: &AutoText, fonts: &dyn Fonts, out: &mut Vec<DrawItem>, notes: &mut Notes) {
+    let g = frame_geom(theme, r.clone(), body, xf, Some(auto), fonts);
     let fl = &g.layout;
     let [_, top_inset, _, bottom_inset] = g.resolved.inset;
     if notes.verify_text && fl.doc.blocks.iter().any(|b| b.as_para().is_some_and(|p| !p.text.is_empty()))
@@ -533,13 +671,17 @@ fn paragraph_label(
     let lvl = (p.style as usize).min(MAX_LEVELS - 1);
     // styled_doc reserves list 1 for the inherited level style.
     let bullet = match &p.props.list {
-        Some(Some(list)) if list.id > 1 => body.bullets.get(list.id as usize - 2),
-        Some(Some(_)) => levels[lvl].bullet.as_ref(),
+        Some(Some(list)) if list.id > 1 => match (body.bullets.get(list.id as usize - 2), &levels[lvl].bullet) {
+            (Some(b), Some(under)) => Some(b.over(under)),
+            (Some(b), None) => Some(b.clone()),
+            (None, _) => None,
+        },
+        Some(Some(_)) => levels[lvl].bullet.clone(),
         _ => None,
     };
     let bullet = bullet?;
     let mut format = list_label_format(layout);
-    let text = match bullet {
+    let text = match &bullet {
         Bullet::Char { ch, font, color: c, size_pct } => {
             counters.fill(0);
             if let Some(family) = font {

@@ -27,9 +27,10 @@ use std::time::{Duration, Instant};
 
 use fresco_protocol::DisplayOutput;
 use officina_slides::draw::{self, DrawItem, Notes, Part};
-use officina_slides::model::{Build, Deck, Dir, Effect, MediaId, ShapeId, Transition, TransitionKind};
+use officina_slides::model::{Build, Deck, Dir, Effect, MediaId, ShapeId, TextBody, Transition, TransitionKind};
 use officina_slides::show::{self, Go, Planned, Show};
 use officina_text::layout::Fonts;
+use officina_text::model::{ListKind, Para};
 use pergola::anim::{curve, Offset, Track, Value};
 use pergola::embed::{EmbedId, Embeds};
 use pergola::geom::Rect;
@@ -182,6 +183,11 @@ pub fn build_tracks(builds: &[Build], step: &[Planned], delay: u32, layer: impl 
         let at = delay.saturating_add(p.start_ms).min(MAX_MS);
         let d = ms(b.ms);
         let r = bounds(b.shape).unwrap_or(Rect::new(0.0, 0.0, stage.0, stage.1));
+        let exit = matches!(b.effect, Effect::Disappear | Effect::FadeOut);
+        if at > 0 {
+            let hold = if exit { 1.0 } else { 0.0 };
+            t.push(Track::new(node, at, Value::Opacity { from: hold, to: hold }).curve(curve::STEP));
+        }
         let mut add = |tr: Track| t.push(tr.delay(at));
         match b.effect {
             Effect::Appear => add(Track::new(node, 1, Value::Opacity { from: 0.0, to: 1.0 }).curve(curve::STEP)),
@@ -189,6 +195,9 @@ pub fn build_tracks(builds: &[Build], step: &[Planned], delay: u32, layer: impl 
             Effect::Fade => add(Track::new(node, d, Value::Opacity { from: 0.0, to: 1.0 })),
             Effect::FadeOut => add(Track::new(node, d, Value::Opacity { from: 1.0, to: 0.0 })),
             Effect::FlyIn(from) => {
+                if at > 0 {
+                    add(Track::new(node, 1, Value::Opacity { from: 0.0, to: 1.0 }).curve(curve::STEP));
+                }
                 // From just past the stage's edge on that side.
                 let o = match from {
                     Dir::Left => Offset::by(-(r.x() + r.w()), 0.0),
@@ -199,6 +208,9 @@ pub fn build_tracks(builds: &[Build], step: &[Planned], delay: u32, layer: impl 
                 add(Track::new(node, d, Value::Offset { from: o, to: Offset::NONE }).curve(curve::EASE_OUT));
             }
             Effect::Wipe(from) => {
+                if at > 0 {
+                    add(Track::new(node, 1, Value::Opacity { from: 0.0, to: 1.0 }).curve(curve::STEP));
+                }
                 let c = match from {
                     Dir::Left => Rect::new(r.x(), r.y(), 0.0, r.h()),
                     Dir::Right => Rect::new(r.x() + r.w(), r.y(), 0.0, r.h()),
@@ -236,6 +248,8 @@ pub enum Act {
     Last,
     /// A digit typed (a slide number, ended by Enter).
     Digit(u8),
+    /// Clears a partially typed slide number without leaving the current slide.
+    ClearTyped,
     Enter,
     /// The screen black (or white): toggles.
     Black,
@@ -244,6 +258,14 @@ pub enum Act {
     ToggleTimer,
     /// Reset the presenter elapsed timer to 0:00.
     ResetTimer,
+    /// Toggle the multi-column slide overview grid (`G`).
+    ToggleGrid,
+    /// Scroll presenter speaker notes vertically (signed wheel delta px).
+    ScrollNotes(i32),
+    /// Adjust presenter speaker notes font size (`delta` pt).
+    NotesFont(i8),
+    /// Scroll presenter slide overview grid vertically (signed wheel delta px).
+    ScrollGrid(i32),
     Exit,
 }
 
@@ -258,6 +280,7 @@ pub fn act_of_key(hid: u16) -> Option<Act> {
         0x1A | 0x36 => Act::White,
         0x17 => Act::ToggleTimer,
         0x15 => Act::ResetTimer,
+        0x0A => Act::ToggleGrid,
         0x4A => Act::First,
         0x4D => Act::Last,
         0x1E..=0x26 => Act::Digit((hid - 0x1E + 1) as u8),
@@ -276,6 +299,7 @@ pub struct Ready {
     pub builds: Vec<Build>,
     pub steps: Vec<Vec<Planned>>,
     pub notes: String,
+    pub notes_body: Option<TextBody>,
     pub hidden: bool,
     pub transition: Option<Transition>,
 }
@@ -309,7 +333,20 @@ struct RenderCache {
     epoch: u64,
     audience: HashMap<(usize, usize), CachedAudiencePart>,
     thumbs: HashMap<(u64, usize), CachedThumb>,
-    notes: HashMap<(usize, u32, u32, u32), Vec<(f32, String)>>,
+    notes: HashMap<(usize, u32, u32), CachedNotes>,
+}
+
+#[derive(Clone)]
+struct NoteRun {
+    rect: Rect,
+    text: String,
+    style: TextStyle,
+    underline: bool,
+}
+
+struct CachedNotes {
+    runs: Vec<NoteRun>,
+    total_h: f32,
 }
 
 struct CachedAudiencePart {
@@ -366,6 +403,12 @@ pub struct Stage {
     pub elapsed_base: Duration,
     /// A slide number being typed.
     pub typed: String,
+    /// Speaker notes vertical scroll offset (px) and base font size (pt).
+    pub notes_scroll: f32,
+    pub notes_font: f32,
+    /// Whether the presenter shows the multi-column slide overview grid (`G`).
+    pub show_grid: bool,
+    pub grid_scroll: f32,
     pub acts: Arc<Mutex<Vec<Act>>>,
     render_cache: RefCell<RenderCache>,
 }
@@ -394,6 +437,10 @@ impl Stage {
             paused: false,
             elapsed_base: Duration::ZERO,
             typed: String::new(),
+            notes_scroll: 0.0,
+            notes_font: 17.0,
+            show_grid: false,
+            grid_scroll: 0.0,
             acts: Arc::new(Mutex::new(Vec::new())),
             render_cache: RefCell::new(RenderCache::default()),
         }
@@ -408,17 +455,17 @@ impl Stage {
     }
 
     pub fn next_cue(&mut self) -> String {
+        let n = self.deck.slide_count();
+        if n == 0 || self.ended {
+            return "Next: End of show".into();
+        }
         let cur = self.show.slide;
         let auto = self.ready(cur).transition.and_then(|t| t.after_ms);
         let auto_tag = auto.map(|ms| format!(" · Auto {:.1}s", ms as f64 / 1000.0)).unwrap_or_default();
-        if self.ended {
-            return "Next: End of show".into();
-        }
         let steps = self.steps_of(cur);
         if self.show.done < steps {
             return format!("Next: Build {} of {steps}{auto_tag}", self.show.done + 1);
         }
-        let n = self.deck.slide_count();
         match self.next_slide() {
             Some(ni) => format!("Next: Slide {} of {n}{auto_tag}", ni + 1),
             None => format!("Next: End of show{auto_tag}"),
@@ -430,14 +477,14 @@ impl Stage {
         if let Some(r) = self.ready.get(&i) {
             return r.clone();
         }
-        let (builds, notes, hidden, transition) = match self.deck.slide(i) {
-            Ok(s) => (s.builds.clone(), s.notes.as_ref().map(|n| n.text()).unwrap_or_default(), s.hidden, s.transition),
-            Err(_) => (Vec::new(), String::new(), false, None),
+        let (builds, notes, notes_body, hidden, transition) = match self.deck.slide(i) {
+            Ok(s) => (s.builds.clone(), s.notes.as_ref().map(|n| n.text()).unwrap_or_default(), s.notes.clone(), s.hidden, s.transition),
+            Err(_) => (Vec::new(), String::new(), None, false, None),
         };
         let moved = show::moved(&builds);
         let parts = draw::draw_slide_parts(&mut self.deck, i, &moved, &*self.fonts, &mut Notes::default()).unwrap_or_default();
         let steps = show::steps(&builds);
-        let r = Rc::new(Ready { parts, builds, steps, notes, hidden, transition });
+        let r = Rc::new(Ready { parts, builds, steps, notes, notes_body, hidden, transition });
         if self.ready.len() > 48 {
             let keep: Vec<usize> = self.wanted();
             self.ready.retain(|k, _| keep.contains(k));
@@ -463,7 +510,12 @@ impl Stage {
     fn wanted(&self) -> Vec<usize> {
         let mut v = self.resident.clone();
         if self.presenter.0 > 0.0 {
-            v.extend(self.sorter());
+            if self.show_grid {
+                let n = self.deck.slide_count().min(128);
+                v.extend(0..n);
+            } else {
+                v.extend(self.sorter());
+            }
         }
         v
     }
@@ -481,7 +533,7 @@ impl Stage {
     /// What the next press shows: (slide, steps played then), or `None` at
     /// the end.
     pub fn next_view(&mut self) -> Option<(usize, usize)> {
-        if self.ended {
+        if self.ended || self.deck.slide_count() == 0 {
             return None;
         }
         let cur = self.show.slide;
@@ -507,7 +559,7 @@ impl Stage {
         let slide = self.deck.slide(i).ok()?.clone();
         let (m, w, h) = draw::shape_box(&self.deck, officina_slides::resolve::Owner::Slide(slide.layout), &slide.shapes, shape)?;
         let r = render::bounds(&draw::mul(&place.xform(), &m), w, h);
-        Some(Rect::new(r.x() - stage.x(), r.y() - stage.y(), r.w(), r.h()))
+        Some(Rect::new(r.x() - stage.x(), r.y() - stage.y(), r.w().max(1.0), r.h().max(1.0)))
     }
 
     /// The tracks for step `step` of slide `i`, `delay` ms in.
@@ -690,6 +742,145 @@ fn thumb(ctx: &mut Ctx, st: &Stage, role: u64, i: usize, done: usize, r: Rect) {
     ctx.pop();
 }
 
+fn legible_note_color(rgb: u32, fg: Color) -> Color {
+    let r = ((rgb >> 16) & 0xFF) as f32 / 255.0;
+    let g = ((rgb >> 8) & 0xFF) as f32 / 255.0;
+    let b = (rgb & 0xFF) as f32 / 255.0;
+    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if lum < 0.25 { fg } else { Color::rgba(r, g, b, 1.0) }
+}
+
+fn layout_notes(body: Option<&TextBody>, plain: &str, rw: f32, base_size: f32, fg: Color, dim: Color) -> CachedNotes {
+    let mut runs = Vec::new();
+    let max_w = (rw - 12.0).max(40.0);
+    let base_style = text(base_size, Weight::Regular, fg);
+    let lh = pergola::text::line_height(&base_style).max(16.0);
+    let mut dy = 0.0f32;
+    let mut counters = [0u32; 9];
+
+    let push_wrapped_para = |runs: &mut Vec<NoteRun>, dy: &mut f32, indent: f32, prefix: Option<String>, segments: Vec<(String, TextStyle, bool)>| {
+        let avail = (max_w - indent).max(40.0);
+        let mut cx = indent;
+        if let Some(pref) = prefix {
+            let pstyle = text(base_size, Weight::Semibold, dim);
+            let pw = pergola::text::measure(&pref, &pstyle).w.min(avail * 0.4);
+            runs.push(NoteRun { rect: Rect::new(indent, *dy, pw.max(8.0), lh), text: pref, style: pstyle, underline: false });
+            cx += pw;
+        }
+        let content_start_x = cx;
+        let mut line_has_text = false;
+        for (seg_text, st, ul) in segments {
+            let seg_lh = pergola::text::line_height(&st).max(lh);
+            for (wi, piece) in seg_text.split_inclusive(' ').enumerate() {
+                if piece.is_empty() {
+                    continue;
+                }
+                let trimmed = if !line_has_text && wi > 0 { piece.trim_start() } else { piece };
+                let w = pergola::text::measure(trimmed, &st).w;
+                if line_has_text && cx + w > indent + avail {
+                    *dy += seg_lh;
+                    cx = if indent + 14.0 <= indent + avail * 0.5 { content_start_x } else { indent };
+                    line_has_text = false;
+                }
+                let word = if !line_has_text { trimmed.trim_start() } else { trimmed };
+                if word.is_empty() {
+                    continue;
+                }
+                let ww = pergola::text::measure(word, &st).w;
+                let append = runs.last_mut().filter(|prev| {
+                    prev.rect.y() == *dy && prev.style == st && prev.underline == ul && (prev.rect.x() + prev.rect.w() - cx).abs() < 0.5
+                });
+                if let Some(prev) = append {
+                    prev.text.push_str(word);
+                    prev.rect = Rect::new(prev.rect.x(), prev.rect.y(), prev.rect.w() + ww, seg_lh);
+                } else {
+                    runs.push(NoteRun { rect: Rect::new(cx, *dy, ww.max(1.0), seg_lh), text: word.to_string(), style: st.clone(), underline: ul });
+                }
+                cx += ww;
+                line_has_text = true;
+            }
+        }
+        *dy += lh + 6.0;
+    };
+
+    if let Some(body) = body {
+        let mut any = false;
+        let nb = body.doc.blocks.len();
+        for bi in 0..nb {
+            let Some(p) = body.doc.para(bi) else { continue };
+            if p.text.is_empty() && nb == 1 {
+                continue;
+            }
+            any = true;
+            let lvl = (p.style as usize).min(8);
+            let prefix = match &p.props.list {
+                Some(Some(r)) => match r.kind {
+                    ListKind::Numbered => {
+                        counters[lvl] += 1;
+                        counters[lvl + 1..].fill(0);
+                        Some(format!("{}. ", counters[lvl]))
+                    }
+                    ListKind::Bullet => {
+                        counters.fill(0);
+                        Some("• ".to_string())
+                    }
+                },
+                _ => {
+                    counters.fill(0);
+                    None
+                }
+            };
+            let indent = (lvl as f32).min(4.0) * 14.0;
+            let segs = para_note_segments(&body.doc, p, base_size, fg);
+            push_wrapped_para(&mut runs, &mut dy, indent, prefix, segs);
+        }
+        if !any {
+            push_wrapped_para(&mut runs, &mut dy, 0.0, None, vec![("No notes.".into(), text(base_size, Weight::Regular, dim), false)]);
+        }
+    } else if plain.trim().is_empty() {
+        push_wrapped_para(&mut runs, &mut dy, 0.0, None, vec![("No notes.".into(), text(base_size, Weight::Regular, dim), false)]);
+    } else {
+        for para in plain.split('\n') {
+            push_wrapped_para(&mut runs, &mut dy, 0.0, None, vec![(para.to_string(), base_style.clone(), false)]);
+        }
+    }
+
+    CachedNotes { runs, total_h: (dy - 6.0).max(lh) }
+}
+
+fn para_note_segments(doc: &officina_text::model::TextDoc, p: &Para, base_size: f32, fg: Color) -> Vec<(String, TextStyle, bool)> {
+    if p.text.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let len = p.text.len();
+    for i in 0..p.runs.len().max(1) {
+        let (start, attr_id) = p.runs.get(i).copied().unwrap_or((0, 0));
+        let mut s = (start as usize).min(len);
+        while s > 0 && !p.text.is_char_boundary(s) {
+            s -= 1;
+        }
+        let mut e = p.runs.get(i + 1).map_or(len, |r| (r.0 as usize).min(len));
+        while e < len && !p.text.is_char_boundary(e) {
+            e += 1;
+        }
+        if s >= e {
+            continue;
+        }
+        let attr = doc.attrs.get(attr_id);
+        let weight = if attr.bold == Some(true) { Weight::Bold } else { Weight::Regular };
+        let family = if attr.italic == Some(true) { "IBMPlexSans-Italic" } else { font::SANS };
+        let size = attr.size.map_or(base_size, |hp| (base_size * (hp as f32 / 24.0).clamp(0.85, 1.5)).clamp(11.0, 36.0));
+        let color = attr.color.map_or(fg, |c| legible_note_color(c, fg));
+        let ul = attr.underline == Some(true);
+        out.push((p.text[s..e].to_string(), TextStyle { family: family.into(), size, weight, color }, ul));
+    }
+    if out.is_empty() {
+        out.push((p.text.clone(), text(base_size, Weight::Regular, fg), false));
+    }
+    out
+}
+
 impl View for Presenter {
     fn render(&self, ctx: &mut Ctx) {
         let mut st = self.0.borrow_mut();
@@ -705,8 +896,10 @@ impl View for Presenter {
         let n = st.deck.slide_count();
         let cur = st.show.slide;
         // Top line: where, build step/blank cue, how long, what time.
-        let steps = st.steps_of(cur);
-        let mut at = if st.ended {
+        let steps = if n > 0 { st.steps_of(cur) } else { 0 };
+        let mut at = if n == 0 {
+            "Empty deck".to_string()
+        } else if st.ended {
             "End of the show".to_string()
         } else if steps > 1 {
             format!("Slide {} of {n} · Step {}/{steps}", cur + 1, st.show.done.min(steps))
@@ -719,6 +912,12 @@ impl View for Presenter {
         }
         let at = if st.typed.is_empty() { at } else { format!("{at} · go to {}", st.typed) };
         ctx.add(Node::Text { rect: Rect::new(pad, 12.0, w * 0.4, 26.0), content: at, style: text(18.0, Weight::Semibold, fg) });
+        let acts = st.acts.clone();
+        if !st.typed.is_empty() {
+            let a = acts.clone();
+            ctx.key(0x5052_0008);
+            Button::secondary("Clear").at((w * 0.42 - 64.0).max(pad + 180.0), 10.0).width(56.0).on_click(move || a.lock().unwrap().push(Act::ClearTyped)).render(ctx);
+        }
         let time_str = if st.paused {
             format!("{} (Paused)", elapsed(st.timer_elapsed()))
         } else {
@@ -729,106 +928,175 @@ impl View for Presenter {
 
         let top = 48.0;
         let sorter_h = SORT_W * 0.5625 + 34.0;
-        let buttons_y = h - sorter_h - 52.0;
+        let buttons_y = if st.show_grid { h - 52.0 } else { h - sorter_h - 52.0 };
         let body_h = (buttons_y - top - pad).max(40.0);
-        let cw = ((w - 3.0 * pad) * 0.62).max(40.0);
-        // The slide as the audience sees it.
-        let done = st.show.done;
-        let (cur_box, _) = fit(st.deck.size, Rect::new(pad, top, cw, body_h));
-        if st.ended {
-            ctx.key(1 << 48);
-            ctx.add(Node::Rect { rect: cur_box, fill: BLACK, radius: 0.0 });
+
+        if st.show_grid {
+            let grid_rect = Rect::new(pad, top, (w - 2.0 * pad).max(40.0), body_h);
+            let cols = ((grid_rect.w() / 196.0).floor() as usize).max(2);
+            let gap = 14.0;
+            let tw = ((grid_rect.w() - gap * (cols as f32 + 1.0)) / cols as f32).max(80.0);
+            let th = tw * st.deck.size.1 as f32 / st.deck.size.0.max(1) as f32;
+            let cell_h = th + 28.0;
+            let rows = n.div_ceil(cols).max(1);
+            let total_h = rows as f32 * (cell_h + gap);
+            let max_scroll = (total_h - body_h).max(0.0);
+            st.grid_scroll = st.grid_scroll.clamp(0.0, max_scroll);
+            let scroll = st.grid_scroll;
+
+            ctx.key(0x5052_0010);
+            let grid_layer = ctx.push(Node::layer(grid_rect, 1.0, true));
+            free(ctx, grid_layer);
+            let grid_hit = ctx.add(Node::Rect { rect: grid_rect, fill: Color::TRANSPARENT, radius: 0.0 });
+            let g_acts = acts.clone();
+            ctx.on_scroll(grid_hit, move |inp| {
+                if let pergola::interaction::ScrollKind::Wheel { dy, .. } = inp.kind {
+                    g_acts.lock().unwrap().push(Act::ScrollGrid(dy.round() as i32));
+                }
+            });
+            for i in 0..n {
+                let row = i / cols;
+                let col = i % cols;
+                let x = grid_rect.x() + gap + col as f32 * (tw + gap);
+                let y = grid_rect.y() + gap + row as f32 * (cell_h + gap) - scroll;
+                if y + cell_h < grid_rect.y() || y > grid_rect.y() + grid_rect.h() {
+                    continue;
+                }
+                let r = Rect::new(x, y, tw, th);
+                ctx.key(20_000 + i as u64);
+                let border = if i == cur { accent } else { Color::rgba(1.0, 1.0, 1.0, 0.22) };
+                let bw = if i == cur { 3.0 } else { 1.0 };
+                let hit = ctx.add(Node::Rect { rect: Rect::new(r.x() - bw, r.y() - bw, r.w() + 2.0 * bw, r.h() + 2.0 * bw), fill: border, radius: 3.0 });
+                let a = acts.clone();
+                ctx.on_click(hit, move || a.lock().unwrap().push(Act::GoTo(i)));
+                let steps = st.ready.get(&i).map_or(1, |r| r.steps.len());
+                thumb(ctx, &st, 4, i, steps, r);
+                let hidden = st.ready.get(&i).is_some_and(|r| r.hidden);
+                if hidden {
+                    ctx.key((8 << 48) | i as u64);
+                    ctx.add(Node::Rect { rect: r, fill: Color::rgba(0.0, 0.0, 0.0, 0.55), radius: 0.0 });
+                }
+                let label = if hidden { format!("{} (hidden)", i + 1) } else { (i + 1).to_string() };
+                ctx.key((9 << 48) | i as u64);
+                ctx.add(Node::Text { rect: Rect::new(x, y + th + 6.0, tw, 18.0), content: label, style: text(13.0, Weight::Regular, dim) });
+            }
+            if max_scroll > 0.0 {
+                let bar_h = (grid_rect.h() * (grid_rect.h() / total_h)).clamp(20.0, grid_rect.h());
+                let bar_y = grid_rect.y() + (scroll / max_scroll) * (grid_rect.h() - bar_h);
+                ctx.add(Node::Rect { rect: Rect::new(grid_rect.x() + grid_rect.w() - 6.0, bar_y, 4.0, bar_h), fill: Color::rgba(1.0, 1.0, 1.0, 0.35), radius: 2.0 });
+            }
+            ctx.pop();
         } else {
-            thumb(ctx, &st, 1, cur, done, cur_box);
-        }
-        // Next.
-        let rx = 2.0 * pad + cw;
-        let rw = (w - rx - pad).max(40.0);
-        let next_label = st.next_cue();
-        ctx.key(0x5052_0001);
-        ctx.add(Node::Text { rect: Rect::new(rx, top, rw, 20.0), content: next_label, style: text(13.0, Weight::Semibold, dim) });
-        let nh = rw * st.deck.size.1 as f32 / st.deck.size.0.max(1) as f32;
-        let next_box = Rect::new(rx, top + 24.0, rw, nh.min(body_h * 0.5));
-        let next_view = st.next_view();
-        match next_view {
-            Some((i, d)) => {
-                let (b, _) = fit(st.deck.size, next_box);
-                thumb(ctx, &st, 2, i, d, b);
-            }
-            None => {
-                ctx.key(2 << 48);
-                let g = ctx.push(Node::layer(next_box, 1.0, true));
-                free(ctx, g);
-                ctx.add(Node::Rect { rect: next_box, fill: BLACK, radius: 0.0 });
-                ctx.add(Node::Text { rect: Rect::new(rx + 12.0, next_box.y() + 12.0, rw - 24.0, 20.0), content: "End of the show".into(), style: text(14.0, Weight::Regular, dim) });
-                ctx.pop();
-            }
-        }
-        // Notes: isolated in a keyed layer and cached per (slide, wrap width, height, line height)
-        // so variable note line counts never shift Buttons or Sorter siblings or re-wrap per paint.
-        let ny = next_box.y() + next_box.h() + pad;
-        ctx.key(0x5052_0002);
-        ctx.add(Node::Text { rect: Rect::new(rx, ny, rw, 20.0), content: "Notes".into(), style: text(13.0, Weight::Semibold, dim) });
-        let style = text(17.0, Weight::Regular, fg);
-        let lh = pergola::text::line_height(&style);
-        let bottom = top + body_h;
-        let notes_top = ny + 24.0;
-        let notes_h = (bottom - notes_top).max(0.0);
-        ctx.key(4 << 48);
-        let nb = ctx.push(Node::layer(Rect::new(rx, notes_top, rw, notes_h), 1.0, false));
-        free(ctx, nb);
-        {
-            let mut cache = st.render_cache.borrow_mut();
-            let key = (cur, rw.to_bits(), lh.to_bits(), notes_h.to_bits());
-            if !cache.notes.contains_key(&key) && st.ready.contains_key(&cur) {
-                let notes_text = st.ready.get(&cur).map(|r| r.notes.as_str()).unwrap_or("");
-                let raw = if notes_text.trim().is_empty() { "No notes." } else { notes_text };
-                let mut wrapped = Vec::new();
-                let mut dy = 0.0f32;
-                'notes: for para in raw.split('\n') {
-                    for line in pergola::text::lines(para, &style, rw) {
-                        if dy + lh > notes_h {
-                            break 'notes;
-                        }
-                        wrapped.push((dy, line));
-                        dy += lh;
-                    }
-                    dy += 6.0;
-                }
-                if cache.notes.len() > 64 {
-                    cache.notes.retain(|&(s, ..), _| s == cur);
-                }
-                cache.notes.insert(key, wrapped);
-            }
-            if let Some(lines) = cache.notes.get(&key) {
-                for (dy, line) in lines {
-                    ctx.add(Node::Text { rect: Rect::new(rx, notes_top + *dy, rw, lh), content: line.clone(), style: style.clone() });
-                }
+            let cw = ((w - 3.0 * pad) * 0.62).max(40.0);
+            // The slide as the audience sees it.
+            let done = st.show.done;
+            let (cur_box, _) = fit(st.deck.size, Rect::new(pad, top, cw, body_h));
+            if st.ended || n == 0 {
+                ctx.key(1 << 48);
+                ctx.add(Node::Rect { rect: cur_box, fill: BLACK, radius: 0.0 });
             } else {
-                let mut dy = 0.0f32;
-                for line in pergola::text::lines("No notes.", &style, rw) {
-                    if dy + lh > notes_h {
-                        break;
-                    }
-                    ctx.add(Node::Text { rect: Rect::new(rx, notes_top + dy, rw, lh), content: line, style: style.clone() });
-                    dy += lh;
+                thumb(ctx, &st, 1, cur, done, cur_box);
+            }
+            // Next.
+            let rx = 2.0 * pad + cw;
+            let rw = (w - rx - pad).max(40.0);
+            let next_label = st.next_cue();
+            ctx.key(0x5052_0001);
+            ctx.add(Node::Text { rect: Rect::new(rx, top, rw, 20.0), content: next_label, style: text(13.0, Weight::Semibold, dim) });
+            let nh = rw * st.deck.size.1 as f32 / st.deck.size.0.max(1) as f32;
+            let next_box = Rect::new(rx, top + 24.0, rw, nh.min(body_h * 0.48));
+            let next_view = st.next_view();
+            match next_view {
+                Some((i, d)) => {
+                    let (b, _) = fit(st.deck.size, next_box);
+                    thumb(ctx, &st, 2, i, d, b);
+                }
+                None => {
+                    ctx.key(2 << 48);
+                    let g = ctx.push(Node::layer(next_box, 1.0, true));
+                    free(ctx, g);
+                    ctx.add(Node::Rect { rect: next_box, fill: BLACK, radius: 0.0 });
+                    ctx.add(Node::Text { rect: Rect::new(rx + 12.0, next_box.y() + 12.0, rw - 24.0, 20.0), content: "End of the show".into(), style: text(14.0, Weight::Regular, dim) });
+                    ctx.pop();
                 }
             }
+            // Notes: formatted & scrollable inside a clipped layer, cached per (slide, width, font_size).
+            let ny = next_box.y() + next_box.h() + pad;
+            ctx.key(0x5052_0002);
+            ctx.add(Node::Text { rect: Rect::new(rx, ny, (rw - 80.0).max(40.0), 20.0), content: format!("Notes ({}pt)", st.notes_font.round() as u32), style: text(13.0, Weight::Semibold, dim) });
+            {
+                let a_dec = acts.clone();
+                ctx.key(0x5052_0004);
+                Button::secondary("A-").at(rx + rw - 72.0, ny - 4.0).width(34.0).on_click(move || a_dec.lock().unwrap().push(Act::NotesFont(-2))).render(ctx);
+                let a_inc = acts.clone();
+                ctx.key(0x5052_0005);
+                Button::secondary("A+").at(rx + rw - 34.0, ny - 4.0).width(34.0).on_click(move || a_inc.lock().unwrap().push(Act::NotesFont(2))).render(ctx);
+            }
+            let bottom = top + body_h;
+            let notes_top = ny + 26.0;
+            let notes_h = (bottom - notes_top).max(20.0);
+            let font_sz = st.notes_font.clamp(12.0, 32.0);
+            let (runs, total_h) = {
+                let mut cache = st.render_cache.borrow_mut();
+                let key = (cur, rw.to_bits(), font_sz.to_bits());
+                if !cache.notes.contains_key(&key) {
+                    let (nb, nt) = st.ready.get(&cur).map_or((None, ""), |r| (r.notes_body.as_ref(), r.notes.as_str()));
+                    let laid = layout_notes(nb, nt, rw, font_sz, fg, dim);
+                    if cache.notes.len() > 64 {
+                        cache.notes.retain(|&(s, ..), _| s == cur);
+                    }
+                    cache.notes.insert(key, laid);
+                }
+                let entry = &cache.notes[&key];
+                (entry.runs.clone(), entry.total_h)
+            };
+            let max_scroll = (total_h - notes_h).max(0.0);
+            st.notes_scroll = st.notes_scroll.clamp(0.0, max_scroll);
+            let scroll = st.notes_scroll;
+
+            let notes_rect = Rect::new(rx, notes_top, rw, notes_h);
+            ctx.key(4 << 48);
+            let nb = ctx.push(Node::layer(notes_rect, 1.0, true));
+            free(ctx, nb);
+            let hit = ctx.add(Node::Rect { rect: notes_rect, fill: Color::TRANSPARENT, radius: 0.0 });
+            let n_acts = acts.clone();
+            ctx.on_scroll(hit, move |inp| {
+                if let pergola::interaction::ScrollKind::Wheel { dy, .. } = inp.kind {
+                    n_acts.lock().unwrap().push(Act::ScrollNotes(dy.round() as i32));
+                }
+            });
+            for nr in &runs {
+                let y = notes_top + nr.rect.y() - scroll;
+                if y + nr.rect.h() < notes_top || y > notes_top + notes_h {
+                    continue;
+                }
+                let r = Rect::new(rx + nr.rect.x(), y, nr.rect.w(), nr.rect.h());
+                ctx.add(Node::Text { rect: r, content: nr.text.clone(), style: nr.style.clone() });
+                if nr.underline {
+                    ctx.add(Node::Rect { rect: Rect::new(r.x(), y + nr.rect.h() - 3.0, r.w(), 1.0), fill: nr.style.color, radius: 0.0 });
+                }
+            }
+            if max_scroll > 0.0 {
+                let bar_h = (notes_h * (notes_h / total_h)).clamp(16.0, notes_h);
+                let bar_y = notes_top + (scroll / max_scroll) * (notes_h - bar_h);
+                ctx.add(Node::Rect { rect: Rect::new(rx + rw - 5.0, bar_y, 3.0, bar_h), fill: Color::rgba(1.0, 1.0, 1.0, 0.35), radius: 1.5 });
+            }
+            ctx.pop();
         }
-        ctx.pop();
 
         // Buttons.
-        let acts = st.acts.clone();
         let timer_label = if st.paused { "Resume Timer" } else { "Pause Timer" };
+        let grid_label = if st.show_grid { "Stage View" } else { "All Slides" };
         let mut x = pad;
         for (bidx, (label, a, bw)) in [
-            ("Previous", Act::Prev, 100.0),
-            ("Next", Act::Next, 84.0),
-            ("Black Screen", Act::Black, 114.0),
-            ("White Screen", Act::White, 114.0),
-            (timer_label, Act::ToggleTimer, 118.0),
-            ("Reset Timer", Act::ResetTimer, 104.0),
-            ("End Show", Act::Exit, 96.0),
+            ("Previous", Act::Prev, 94.0),
+            ("Next", Act::Next, 78.0),
+            ("Black Screen", Act::Black, 108.0),
+            ("White Screen", Act::White, 108.0),
+            (timer_label, Act::ToggleTimer, 114.0),
+            ("Reset Timer", Act::ResetTimer, 100.0),
+            (grid_label, Act::ToggleGrid, 96.0),
+            ("End Show", Act::Exit, 92.0),
         ]
         .into_iter()
         .enumerate()
@@ -840,35 +1108,39 @@ impl View for Presenter {
         }
 
         // The sorter: click a slide to show it.
-        let sy = h - sorter_h;
-        ctx.key(0x5052_0003);
-        ctx.add(Node::Rect { rect: Rect::new(0.0, sy - 8.0, w, 1.0), fill: Color::rgba(1.0, 1.0, 1.0, 0.12), radius: 0.0 });
-        let th = SORT_W * st.deck.size.1 as f32 / st.deck.size.0.max(1) as f32;
-        let range = st.sorter();
-        for (k, i) in range.clone().enumerate() {
-            let x = pad + k as f32 * SORT_ROOM;
-            let r = Rect::new(x, sy + 4.0, SORT_W, th);
-            ctx.key(1000 + i as u64);
-            let border = if i == cur { accent } else { Color::rgba(1.0, 1.0, 1.0, 0.18) };
-            let bw = if i == cur { 3.0 } else { 1.0 };
-            let hit = ctx.add(Node::Rect { rect: Rect::new(r.x() - bw, r.y() - bw, r.w() + 2.0 * bw, r.h() + 2.0 * bw), fill: border, radius: 2.0 });
-            let acts = acts.clone();
-            ctx.on_click(hit, move || acts.lock().unwrap().push(Act::GoTo(i)));
-            let steps = st.ready.get(&i).map_or(1, |r| r.steps.len());
-            thumb(ctx, &st, 3, i, steps, r);
-            let hidden = st.ready.get(&i).is_some_and(|r| r.hidden);
-            if hidden {
-                ctx.key((7 << 48) | i as u64);
-                ctx.add(Node::Rect { rect: r, fill: Color::rgba(0.0, 0.0, 0.0, 0.55), radius: 0.0 });
+        if !st.show_grid {
+            let sy = h - sorter_h;
+            ctx.key(0x5052_0003);
+            ctx.add(Node::Rect { rect: Rect::new(0.0, sy - 8.0, w, 1.0), fill: Color::rgba(1.0, 1.0, 1.0, 0.12), radius: 0.0 });
+            let th = SORT_W * st.deck.size.1 as f32 / st.deck.size.0.max(1) as f32;
+            let range = st.sorter();
+            for (k, i) in range.clone().enumerate() {
+                let x = pad + k as f32 * SORT_ROOM;
+                let r = Rect::new(x, sy + 4.0, SORT_W, th);
+                ctx.key(1000 + i as u64);
+                let border = if i == cur { accent } else { Color::rgba(1.0, 1.0, 1.0, 0.18) };
+                let bw = if i == cur { 3.0 } else { 1.0 };
+                let hit = ctx.add(Node::Rect { rect: Rect::new(r.x() - bw, r.y() - bw, r.w() + 2.0 * bw, r.h() + 2.0 * bw), fill: border, radius: 2.0 });
+                let acts = acts.clone();
+                ctx.on_click(hit, move || acts.lock().unwrap().push(Act::GoTo(i)));
+                let steps = st.ready.get(&i).map_or(1, |r| r.steps.len());
+                thumb(ctx, &st, 3, i, steps, r);
+                let hidden = st.ready.get(&i).is_some_and(|r| r.hidden);
+                if hidden {
+                    ctx.key((7 << 48) | i as u64);
+                    ctx.add(Node::Rect { rect: r, fill: Color::rgba(0.0, 0.0, 0.0, 0.55), radius: 0.0 });
+                }
+                let label = if hidden { format!("{} (hidden)", i + 1) } else { (i + 1).to_string() };
+                ctx.key((6 << 48) | i as u64);
+                ctx.add(Node::Text { rect: Rect::new(x, sy + th + 8.0, SORT_W, 16.0), content: label, style: text(12.0, Weight::Regular, dim) });
             }
-            let label = if hidden { format!("{} (hidden)", i + 1) } else { (i + 1).to_string() };
-            ctx.key((6 << 48) | i as u64);
-            ctx.add(Node::Text { rect: Rect::new(x, sy + th + 8.0, SORT_W, 16.0), content: label, style: text(12.0, Weight::Regular, dim) });
-        }
-        {
+            let next_idx = if st.render_cache.borrow().thumbs.len() > 64 {
+                st.next_view().map(|(i, _)| i)
+            } else {
+                None
+            };
             let mut cache = st.render_cache.borrow_mut();
             if cache.thumbs.len() > 64 {
-                let next_idx = next_view.map(|(i, _)| i);
                 cache.thumbs.retain(|&(role, i), _| match role {
                     1 => i == cur,
                     2 => Some(i) == next_idx,
@@ -981,13 +1253,13 @@ pub fn present(deck: Deck, deck_key: u64, fonts: Rc<dyn Fonts>, start: usize, em
         st.scale = aud.win.scale() as f64;
         st.presenter = pres.as_ref().map_or((0.0, 0.0), |p| (p.win.width, p.win.height));
     }
-    let mut run = Running { stage: stage.clone(), handle: 0, live: None, pres_dirty: false, resident_dirty: false, deferred_since: None, report: Report::default(), auto: None, settle: None, players: Vec::new(), embeds, log: std::env::var_os("ATRIUM_SLIDES_ANIM_LOG").is_some() };
+    let mut run = Running { stage: stage.clone(), handle: 0, live: None, pres_dirty: false, resident_dirty: false, deferred_since: None, report: Report::default(), auto: None, auto_left: None, settle: None, players: Vec::new(), embeds, log: std::env::var_os("ATRIUM_SLIDES_ANIM_LOG").is_some() };
     let go = {
         let mut st = stage.borrow_mut();
         let Stage { show, deck, .. } = &mut *st;
         show.start(deck, start)
     };
-    run.apply(go, &mut aud, pres.as_mut())?;
+    run.apply(go, true, &mut aud, pres.as_mut())?;
     let mut press_at = press_every.map(|d| Instant::now() + d);
     let mut second = Instant::now();
     'show: loop {
@@ -1032,8 +1304,8 @@ pub fn present(deck: Deck, deck_key: u64, fonts: Rc<dyn Fonts>, start: usize, em
             if a == Act::Exit || (ended && matches!(a, Act::Next | Act::Enter)) {
                 break 'show;
             }
-            let go = run.act(a);
-            run.apply(go, &mut aud, pres.as_mut())?;
+            let (go, aud_needed) = run.act(a);
+            run.apply(go, aud_needed, &mut aud, pres.as_mut())?;
         }
         if run.settle.is_some_and(|t| now >= t) {
             run.settle = None;
@@ -1095,6 +1367,8 @@ struct Running {
     report: Report,
     /// When the slide moves on by itself (its transition's `after_ms`).
     auto: Option<Instant>,
+    /// Remaining auto-advance time frozen while timer is paused or screen is blanked.
+    auto_left: Option<Duration>,
     /// When the slide shown has arrived (its videos start).
     settle: Option<Instant>,
     players: Vec<Playing>,
@@ -1136,30 +1410,66 @@ impl Running {
         }
     }
 
-    /// What an action does to the show.
-    fn act(&mut self, a: Act) -> Go {
-        let mut st = self.stage.borrow_mut();
-        if st.blank.is_some() && !matches!(a, Act::Black | Act::White | Act::Digit(_) | Act::ToggleTimer | Act::ResetTimer) {
-            st.blank = None;
-            return Go::Stay;
+    fn sync_auto_pause(&mut self, hold: bool) {
+        if hold {
+            if let Some(t) = self.auto.take() {
+                self.auto_left = Some(t.saturating_duration_since(Instant::now()));
+            }
+        } else if let Some(rem) = self.auto_left.take() {
+            self.auto = Some(Instant::now() + rem);
         }
-        let Stage { show, deck, typed, blank, started, paused, elapsed_base, .. } = &mut *st;
-        match a {
-            Act::Next => show.next(deck),
-            Act::Prev => show.prev(deck),
-            Act::GoTo(i) => show.go_to(deck, i),
-            Act::First => show.go_to(deck, 0),
-            Act::Last => show.go_to(deck, deck.slide_count().saturating_sub(1)),
+    }
+
+    /// What an action does to the show, and whether the audience window needs repainting.
+    fn act(&mut self, a: Act) -> (Go, bool) {
+        let mut st = self.stage.borrow_mut();
+        if st.blank.is_some() && !matches!(a, Act::Black | Act::White | Act::Digit(_) | Act::ClearTyped | Act::ToggleTimer | Act::ResetTimer | Act::ToggleGrid | Act::ScrollNotes(_) | Act::NotesFont(_) | Act::ScrollGrid(_)) {
+            st.blank = None;
+            let hold = st.paused;
+            drop(st);
+            self.sync_auto_pause(hold);
+            return (Go::Stay, true);
+        }
+        let blank_before = st.blank.is_some();
+        let Stage { show, deck, typed, blank, started, paused, elapsed_base, notes_scroll, notes_font, show_grid, grid_scroll, .. } = &mut *st;
+        let go = match a {
+            Act::Next => {
+                *show_grid = false;
+                show.next(deck)
+            }
+            Act::Prev => {
+                *show_grid = false;
+                show.prev(deck)
+            }
+            Act::GoTo(i) => {
+                *show_grid = false;
+                show.go_to(deck, i)
+            }
+            Act::First => {
+                *show_grid = false;
+                show.go_to(deck, 0)
+            }
+            Act::Last => {
+                *show_grid = false;
+                show.go_to(deck, deck.slide_count().saturating_sub(1))
+            }
             Act::Digit(d) => {
                 if typed.len() < 6 {
                     typed.push((b'0' + d) as char);
                 }
                 Go::Stay
             }
-            Act::Enter => match std::mem::take(typed).parse::<usize>() {
-                Ok(n) if n >= 1 => show.go_to(deck, n - 1),
-                _ => show.next(deck),
-            },
+            Act::ClearTyped => {
+                typed.clear();
+                Go::Stay
+            }
+            Act::Enter => {
+                *show_grid = false;
+                match std::mem::take(typed).parse::<usize>() {
+                    Ok(n) if n >= 1 => show.go_to(deck, n - 1),
+                    _ => show.next(deck),
+                }
+            }
             Act::Black => {
                 *blank = if *blank == Some(BLACK) { None } else { Some(BLACK) };
                 Go::Stay
@@ -1184,8 +1494,32 @@ impl Running {
                 *started = Instant::now();
                 Go::Stay
             }
+            Act::ToggleGrid => {
+                *show_grid = !*show_grid;
+                Go::Stay
+            }
+            Act::ScrollNotes(dy) => {
+                *notes_scroll = (*notes_scroll + dy as f32).max(0.0);
+                Go::Stay
+            }
+            Act::NotesFont(d) => {
+                *notes_font = (*notes_font + d as f32).clamp(12.0, 32.0);
+                Go::Stay
+            }
+            Act::ScrollGrid(dy) => {
+                *grid_scroll = (*grid_scroll + dy as f32).max(0.0);
+                Go::Stay
+            }
             Act::Exit => Go::Stay,
+        };
+        let blank_changed = blank_before != st.blank.is_some();
+        let hold = st.paused || st.blank.is_some();
+        drop(st);
+        if matches!(go, Go::Stay) {
+            self.sync_auto_pause(hold);
         }
+        let aud_needed = !matches!(go, Go::Stay) || blank_changed;
+        (go, aud_needed)
     }
 
     fn cancel(&mut self, aud: &mut Pane<Audience>) {
@@ -1207,10 +1541,11 @@ impl Running {
     }
 
     /// Shows what `go` says, animated where it moves on.
-    fn apply(&mut self, go: Go, aud: &mut Pane<Audience>, pres: Option<&mut Pane<Presenter>>) -> io::Result<()> {
+    fn apply(&mut self, go: Go, aud_needed: bool, aud: &mut Pane<Audience>, pres: Option<&mut Pane<Presenter>>) -> io::Result<()> {
         let leaving = matches!(go, Go::Slide { .. } | Go::Back { .. } | Go::End);
         if leaving {
             self.stop_videos();
+            self.stage.borrow_mut().notes_scroll = 0.0;
         }
         let mut ran = 0;
         match go {
@@ -1221,6 +1556,7 @@ impl Running {
                 let mut st = self.stage.borrow_mut();
                 st.ended = true;
                 self.auto = None;
+                self.auto_left = None;
             }
             Go::Step { slide, step } => {
                 self.cancel(aud);
@@ -1246,6 +1582,7 @@ impl Running {
             Go::Slide { from, to, transition } => {
                 self.cancel(aud);
                 self.resident_dirty = false;
+                let from = from.filter(|&f| f != to);
                 // First ensure the new slide's layers exist unseen (at `done == 0`),
                 // unless already staged in `resident`/`ids` with matching z-order,
                 // or no transition or step-0 build will run.
@@ -1256,7 +1593,7 @@ impl Running {
                     let had_to = st.resident.contains(&to) && st.ids.contains_key(&(to, None)) && st.done.get(&to) == Some(&0);
                     st.ended = false;
                     let step0_has_builds = !st.ready(to).steps.first().is_none_or(|v| v.is_empty());
-                    let has_transition = from.is_some() && transition.is_some_and(|t| t.kind != TransitionKind::Cut);
+                    let has_transition = from.is_some() && transition.is_some_and(|t| t.kind != TransitionKind::Cut && t.ms > 0);
                     st.done.insert(to, 0);
                     if !st.resident.contains(&to) {
                         st.resident.push(to);
@@ -1276,7 +1613,7 @@ impl Running {
                     let new = st.ids.get(&(to, None)).copied();
                     let old = from.and_then(|f| st.ids.get(&(f, None)).copied());
                     let (tr_ms, mut tracks) = match (transition, new) {
-                        (Some(t), Some(n)) if from.is_some() => (t.ms.min(MAX_MS), transition_tracks(t.kind, t.ms, old, n, stage)),
+                        (Some(t), Some(n)) if from.is_some() && t.ms > 0 => (t.ms.min(MAX_MS), transition_tracks(t.kind, t.ms, old, n, stage)),
                         _ => (0, Vec::new()),
                     };
                     let tr_ms = if tracks.is_empty() { 0 } else { tr_ms };
@@ -1300,17 +1637,25 @@ impl Running {
         }
         // A slide whose transition says so moves on by itself.
         if matches!(go, Go::Slide { .. } | Go::Step { .. }) {
-            let mut st = self.stage.borrow_mut();
-            let cur = st.show.slide;
-            let after = st.ready(cur).transition.and_then(|t| t.after_ms);
-            self.auto = after.map(|a| Instant::now() + Duration::from_millis(ran as u64 + a as u64));
+            let hold = {
+                let mut st = self.stage.borrow_mut();
+                let cur = st.show.slide;
+                let after = st.ready(cur).transition.and_then(|t| t.after_ms);
+                self.auto = after.map(|a| Instant::now() + Duration::from_millis(ran as u64 + a as u64));
+                self.auto_left = None;
+                st.paused || st.blank.is_some()
+            };
+            self.sync_auto_pause(hold);
         } else if matches!(go, Go::Back { .. }) {
             self.auto = None;
+            self.auto_left = None;
         }
         if self.live.is_none() {
             self.stage.borrow_mut().prepare();
         }
-        aud.paint()?;
+        if aud_needed {
+            aud.paint()?;
+        }
         if let Some(p) = pres {
             if self.live.is_some() {
                 self.pres_dirty = true;
@@ -1437,14 +1782,28 @@ mod tests {
         let layer = |s: ShapeId| Some(NodeId(100 + s));
         let bounds = |_s: ShapeId| Some(Rect::new(100.0, 50.0, 200.0, 80.0));
         let t = build_tracks(&builds, &steps[1], 250, layer, bounds, (1280.0, 720.0));
-        assert_eq!(t.len(), 4);
-        assert_eq!((t[0].node, t[0].delay_ms), (NodeId(101), 250));
-        assert_eq!(t[0].value, Value::Offset { from: Offset::by(-300.0, 0.0), to: Offset::NONE });
-        assert_eq!(t[1].delay_ms, 350);
-        assert_eq!(t[1].value, Value::Clip { from: Rect::new(100.0, 50.0, 200.0, 0.0), to: Rect::new(100.0, 50.0, 200.0, 80.0) });
-        assert_eq!((t[2].delay_ms, t[2].curve), (250 + 400, curve::STEP));
-        assert_eq!(t[3].value, Value::Opacity { from: 1.0, to: 0.0 });
+        // Delayed builds include a 0..at hold track (plus step reveal for FlyIn/Wipe).
+        assert_eq!(t.len(), 10);
+        // FlyIn (shape 1, at=250): hold Opacity 0->0 over 250ms, reveal Opacity 0->1 at 250, Offset at 250.
+        assert_eq!((t[0].node, t[0].delay_ms, t[0].duration_ms), (NodeId(101), 0, 250));
+        assert_eq!(t[0].value, Value::Opacity { from: 0.0, to: 0.0 });
+        assert_eq!((t[1].node, t[1].delay_ms, t[1].curve), (NodeId(101), 250, curve::STEP));
+        assert_eq!((t[2].node, t[2].delay_ms), (NodeId(101), 250));
+        assert_eq!(t[2].value, Value::Offset { from: Offset::by(-300.0, 0.0), to: Offset::NONE });
+        // Wipe (shape 2, at=350): hold Opacity 0->0 over 350ms, reveal Opacity 0->1 at 350, Clip at 350.
+        assert_eq!((t[3].node, t[3].duration_ms), (NodeId(102), 350));
+        assert_eq!(t[5].delay_ms, 350);
+        assert_eq!(t[5].value, Value::Clip { from: Rect::new(100.0, 50.0, 200.0, 0.0), to: Rect::new(100.0, 50.0, 200.0, 80.0) });
+        // Appear (shape 3, at=650): hold Opacity 0->0 over 650ms, then STEP Opacity 0->1 at 650.
+        assert_eq!((t[6].node, t[6].duration_ms), (NodeId(103), 650));
+        assert_eq!((t[7].delay_ms, t[7].curve), (250 + 400, curve::STEP));
+        // FadeOut (shape 4, at=650): hold Opacity 1->1 over 650ms, then FadeOut 1->0 at 650.
+        assert_eq!(t[8].value, Value::Opacity { from: 1.0, to: 1.0 });
+        assert_eq!(t[9].value, Value::Opacity { from: 1.0, to: 0.0 });
         assert_eq!(tracks_ms(&t), 650 + 200);
+        // Zero delay emits no hold tracks.
+        let t0 = build_tracks(&builds, &steps[0], 0, layer, bounds, (1280.0, 720.0));
+        assert!(t0.is_empty());
     }
 
     #[test]
@@ -1578,5 +1937,86 @@ mod tests {
         assert!(texts.iter().any(|t| t.contains("1:15 (Paused)")), "{texts:?}");
         assert!(texts.iter().any(|t| t == "Next: Slide 2 of 2 · Auto 2.5s"), "{texts:?}");
         assert!(texts.iter().any(|t| t == "Resume Timer"), "{texts:?}");
+    }
+
+    #[test]
+    fn round3_notes_scroll_formatting_grid_and_edge_cases() {
+        use officina_slides::model::*;
+        use officina_slides::ops::new_slide;
+        use officina_text::layout::FixedFonts;
+        use officina_text::model::{CharAttrs, ListKind, ListRef};
+
+        let mut deck = Deck::new();
+        let lay = deck.layout_of_kind("obj").or_else(|| deck.layout_of_kind("title")).map(|l| l.id).unwrap();
+        let mut s0 = new_slide(&mut deck, lay);
+        let line_id = deck.new_id();
+        s0.shapes.push(Shape::new(line_id, Rect::new(100_000, 100_000, 500_000, 0), ShapeKind::Geom { geom: Some(Geom::preset("line")), fill: Some(Fill::None), line: Some(Stroke::solid(Color::rgb(0xFF0000), 12_700)), text: None }));
+        let mut rich_notes = TextBody::plain("Bold heading\nFirst bullet\nSecond numbered");
+        rich_notes.doc.attrs.intern(CharAttrs { bold: Some(true), underline: Some(true), italic: Some(true), ..Default::default() });
+        let attr_bold = rich_notes.doc.attrs.intern(CharAttrs { bold: Some(true), underline: Some(true), italic: Some(true), ..Default::default() });
+        rich_notes.doc.blocks.update(0, |b| {
+            b.as_para_mut().unwrap().runs = vec![(0, attr_bold)];
+        });
+        rich_notes.doc.blocks.update(1, |b| {
+            b.as_para_mut().unwrap().props.list = Some(Some(ListRef { id: 1, kind: ListKind::Bullet, level: 0 }));
+        });
+        rich_notes.doc.blocks.update(2, |b| {
+            b.as_para_mut().unwrap().props.list = Some(Some(ListRef { id: 2, kind: ListKind::Numbered, level: 0 }));
+        });
+        for extra in 0..20 {
+            rich_notes.doc.push_para(&format!("Long speaker notes line {extra} with enough words to overflow notes pane."), 0, vec![]);
+        }
+        s0.notes = Some(rich_notes);
+        deck.push_slide(s0);
+        let s1 = new_slide(&mut deck, lay);
+        deck.push_slide(s1);
+
+        let stage = Rc::new(RefCell::new(Stage::new(deck, 0x51de3, Rc::new(FixedFonts))));
+        {
+            let mut st = stage.borrow_mut();
+            st.audience = (1280.0, 720.0);
+            st.presenter = (1280.0, 720.0);
+            st.visible = Some(0);
+            st.top = Some(0);
+            st.resident = vec![0, 1];
+            st.done.insert(0, 1);
+            st.prepare();
+            // Zero-height line shape_bounds clamps height >= 1.0 instead of 0.
+            let lb = st.shape_bounds(0, line_id).unwrap();
+            assert!(lb.h() >= 1.0 && lb.w() > 1.0, "{lb:?}");
+        }
+
+        let mut pres = App::new(Presenter(stage.clone()));
+        let _ = pres.tick();
+        let bold_found = pres.tree().iter().any(|(_, n)| matches!(n, Node::Text { content, style, .. } if content.contains("Bold") && style.weight == Weight::Bold && style.family == "IBMPlexSans-Italic"));
+        assert!(bold_found, "notes formatting (bold + italic) must render");
+        let bullet_found = pres.tree().iter().any(|(_, n)| matches!(n, Node::Text { content, .. } if content.contains("• ") || content.contains("1. ")));
+        assert!(bullet_found, "notes list prefixes must render");
+
+        // Scroll notes down and verify wrapped cache is reused cleanly.
+        {
+            let mut st = stage.borrow_mut();
+            st.notes_scroll = 120.0;
+            st.notes_font = 22.0;
+        }
+        pres.invalidate();
+        let _ = pres.tick();
+        assert!(pres.tree().iter().any(|(_, n)| matches!(n, Node::Text { content, .. } if content == "Notes (22pt)")));
+
+        // Toggle Slide Overview Grid with G (0x0A) and verify all slide numbers appear.
+        assert_eq!(act_of_key(0x0A), Some(Act::ToggleGrid));
+        stage.borrow_mut().show_grid = true;
+        pres.invalidate();
+        let _ = pres.tick();
+        let grid_texts: Vec<String> = pres.tree().iter().filter_map(|(_, n)| if let Node::Text { content, .. } = n { Some(content.clone()) } else { None }).collect();
+        assert!(grid_texts.iter().any(|t| t == "Stage View"));
+        assert!(grid_texts.iter().any(|t| t == "1") && grid_texts.iter().any(|t| t == "2"));
+
+        // Empty deck guard never panics in next_cue or Presenter::render.
+        let empty = Rc::new(RefCell::new(Stage::new(Deck::empty(), 0xbad0, Rc::new(FixedFonts))));
+        empty.borrow_mut().presenter = (800.0, 600.0);
+        assert_eq!(empty.borrow_mut().next_cue(), "Next: End of show");
+        let mut epres = App::new(Presenter(empty));
+        let _ = epres.tick();
     }
 }

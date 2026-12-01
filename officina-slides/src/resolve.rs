@@ -180,7 +180,12 @@ pub fn level_over(top: &LevelStyle, under: &LevelStyle) -> LevelStyle {
         // A direct `chars.color` on top beats a theme colour under it.
         color: if top.color.is_some() || top.chars.color.is_some() { top.color.clone() } else { under.color.clone() },
         para: para_over(&top.para, &under.para),
-        bullet: top.bullet.clone().or_else(|| under.bullet.clone()),
+        bullet: match (&top.bullet, &under.bullet) {
+            (Some(t), Some(u)) => Some(t.over(u)),
+            (Some(t), None) => Some(t.clone()),
+            (None, Some(u)) => Some(u.clone()),
+            (None, None) => None,
+        },
     }
 }
 
@@ -258,17 +263,49 @@ pub fn resolve(deck: &Deck, owner: Owner, shape: &Shape) -> Resolved {
         Owner::Layout(m) => deck.master(m),
         Owner::Master => deck.masters.first(),
     };
-    let mut levels: ListStyle = match (master, role) {
-        (Some(m), TextRole::Title) => m.title_style.clone(),
-        (Some(m), TextRole::Body) => m.body_style.clone(),
-        (Some(m), TextRole::Other) => m.other_style.clone(),
-        (None, _) => Vec::new(),
+    let mut levels: ListStyle = if shape.ph.is_none() && !deck.default_style.is_empty() {
+        deck.default_style.clone()
+    } else {
+        match (master, role) {
+            (Some(m), TextRole::Title) => m.title_style.clone(),
+            (Some(m), TextRole::Body) => m.body_style.clone(),
+            (Some(m), TextRole::Other) => m.other_style.clone(),
+            (None, _) => Vec::new(),
+        }
     };
     for t in texts.iter().rev() {
         levels = list_over(&t.levels, &levels);
     }
     levels.resize(MAX_LEVELS, LevelStyle::default());
     Resolved { frame, rot, flip_h, flip_v, geom, fill, line, inset, anchor, autofit, wrap, levels }
+}
+
+/// The effective theme for `owner` (and optional `slide`), applying per-master
+/// theme overrides and slide/layout/master `ColorMap` slot remapping.
+pub fn effective_theme(deck: &Deck, master: Option<&Master>, layout: Option<&Layout>, slide: Option<&Slide>) -> Theme {
+    let base = master.and_then(|m| m.theme.as_ref()).unwrap_or(&deck.theme);
+    let map = slide
+        .and_then(|s| s.color_map.as_ref())
+        .or_else(|| layout.and_then(|l| l.color_map.as_ref()))
+        .or_else(|| master.and_then(|m| m.color_map.as_ref()));
+    match map {
+        Some(m) => apply_color_map(base, m),
+        None => base.clone(),
+    }
+}
+
+/// Resolves the effective theme given only `owner`.
+pub fn theme_for_owner(deck: &Deck, owner: Owner) -> Theme {
+    let layout = match owner {
+        Owner::Slide(l) => deck.layout(l),
+        _ => None,
+    };
+    let master = match owner {
+        Owner::Slide(_) => layout.and_then(|l| deck.master(l.master)),
+        Owner::Layout(m) => deck.master(m),
+        Owner::Master => deck.masters.first(),
+    };
+    effective_theme(deck, master, layout, None)
 }
 
 /// The font a family names: `+mj-lt` and `+mn-lt` are the theme's.
@@ -332,14 +369,14 @@ pub fn default_master(deck: &mut Deck) {
         ph(deck, PhKind::Footer, 3, r(4_038_600, 6_356_350, 4_114_800, 365_125), small(Align::Center), Some(Anchor::Middle)),
         ph(deck, PhKind::SlideNum, 4, r(8_610_600, 6_356_350, 2_743_200, 365_125), small(Align::End), Some(Anchor::Middle)),
     ];
-    deck.masters.push(Master { id: mid, name: "Office Theme".into(), background: Fill::Solid(Color::theme(Slot::Lt1)), shapes, title_style: vec![title_lvl], body_style: body, other_style: other });
+    deck.masters.push(Master { id: mid, name: "Office Theme".into(), background: Fill::Solid(Color::theme(Slot::Lt1)), shapes, title_style: vec![title_lvl], body_style: body, other_style: other, theme: None, color_map: None });
 
     let centered = |size: u16| vec![LevelStyle { chars: CharAttrs { size: Some(size * 2), ..Default::default() }, color: None, para: ParaProps { align: Some(Align::Center), indent_start: Some(0), first_line: Some(0), ..Default::default() }, bullet: Some(Bullet::None) }];
     let footers = |deck: &mut Deck| vec![ph(deck, PhKind::Date, 10, r(838_200, 6_356_350, 2_743_200, 365_125), Vec::new(), None), ph(deck, PhKind::Footer, 11, r(4_038_600, 6_356_350, 4_114_800, 365_125), Vec::new(), None), ph(deck, PhKind::SlideNum, 12, r(8_610_600, 6_356_350, 2_743_200, 365_125), Vec::new(), None)];
     let add = |deck: &mut Deck, name: &str, kind: &str, mut shapes: Vec<Shape>| {
         shapes.extend(footers(deck));
         let id = deck.new_id();
-        deck.layouts.push(Layout { id, master: mid, name: name.into(), kind: kind.into(), background: None, shapes, hide_master_shapes: false });
+        deck.layouts.push(Layout { id, master: mid, name: name.into(), kind: kind.into(), background: None, shapes, hide_master_shapes: false, color_map: None, hide_chrome: 0 });
     };
     let s = vec![ph(deck, PhKind::CtrTitle, 0, r(1_524_000, 1_122_363, 9_144_000, 2_387_600), centered(60), Some(Anchor::Bottom)), ph(deck, PhKind::SubTitle, 1, r(1_524_000, 3_602_038, 9_144_000, 1_655_762), centered(24), None)];
     add(deck, "Title Slide", "title", s);

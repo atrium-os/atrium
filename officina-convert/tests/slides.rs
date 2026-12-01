@@ -402,3 +402,138 @@ fn slides_round2_fidelity_and_bounds() {
     assert!(ppt::text::style9(&bad[..5]).is_empty());
     assert!(ppt::text::master_style(&[1], 5).is_empty());
 }
+
+#[test]
+fn slides_round3_inheritance_and_bounds() {
+    use officina_convert::{odp, ppt, pptx};
+    use officina_slides::model::*;
+    use officina_slides::ops::new_slide;
+
+    // 1. Round-trip color_map, per-master theme, default_style, and chrome across PPTX & ODP.
+    let mut deck = Deck::new();
+    deck.default_style = vec![LevelStyle { chars: officina_text::model::CharAttrs { size: Some(44), ..Default::default() }, ..Default::default() }];
+    let mut cmap = DEFAULT_COLOR_MAP;
+    cmap[Slot::Lt1 as usize] = Slot::Dk1;
+    cmap[Slot::Dk1 as usize] = Slot::Lt1;
+    deck.masters[0].color_map = Some(cmap);
+
+    let mut m2 = deck.masters[0].clone();
+    m2.id = deck.new_id();
+    m2.theme = Some(Theme { name: "AltTheme".into(), colors: [0x101010, 0xFAFAFA, 0x333333, 0xEEEEEE, 0x00AA44, 0, 0, 0, 0, 0, 0, 0], major: "Georgia".into(), minor: "Helvetica".into() });
+    deck.masters.push(m2);
+    let m2_id = deck.masters[1].id;
+    let mut l2 = deck.layouts[0].clone();
+    l2.id = deck.new_id();
+    l2.master = m2_id;
+    deck.layouts.push(l2);
+
+    let l0_id = deck.layouts[0].id;
+    let l2_id = deck.layouts.last().unwrap().id;
+
+    let mut s1 = new_slide(&mut deck, l0_id);
+    s1.chrome_show = CHROME_SLIDE_NUM | CHROME_FOOTER;
+    s1.chrome_hide = CHROME_DATE;
+    s1.footer_text = Some("Deck Footer".into());
+    s1.date_text = Some("2026-12-01".into());
+    s1.color_map = Some(DEFAULT_COLOR_MAP);
+    deck.push_slide(s1);
+
+    let mut s2 = new_slide(&mut deck, l2_id);
+    s2.background = Some(Fill::None);
+    deck.push_slide(s2);
+
+    let pbytes = pptx::write(&mut deck, Vec::new()).unwrap();
+    let (mut pback, _) = pptx::read(&pbytes).unwrap();
+    assert_eq!(pback.masters.len(), 2);
+    assert_eq!(pback.masters[0].color_map, Some(cmap));
+    assert_eq!(pback.masters[1].theme.as_ref().map(|t| t.colors[4]), Some(0x00AA44));
+    assert_eq!(pback.default_style.first().and_then(|l| l.chars.size), Some(44));
+    assert_eq!(pback.slide(0).unwrap().color_map, Some(DEFAULT_COLOR_MAP));
+    assert_eq!(pback.slide(0).unwrap().chrome_show, CHROME_SLIDE_NUM | CHROME_FOOTER);
+    assert_eq!(pback.slide(0).unwrap().chrome_hide & (CHROME_DATE | CHROME_HEADER), CHROME_DATE | CHROME_HEADER);
+
+    let obytes = odp::write(&mut deck, Vec::new()).unwrap();
+    let (mut oback, _) = odp::read(&obytes).unwrap();
+    assert_eq!(oback.slide(0).unwrap().chrome_show, CHROME_SLIDE_NUM | CHROME_FOOTER);
+    assert_eq!(oback.slide(0).unwrap().chrome_hide & CHROME_DATE, CHROME_DATE);
+    assert_eq!(oback.slide(0).unwrap().footer_text.as_deref(), Some("Deck Footer"));
+    assert_eq!(oback.slide(1).unwrap().background, Some(Fill::None));
+
+    // 2. PPTX theme bgRef/fillRef, fontRef idx="major", defPPr, and adversarial bounds.
+    let pa = officina_convert::zip::Archive::open(&pbytes).unwrap();
+    let s1_xml = String::from_utf8(pa.read_name("ppt/slides/slide1.xml").unwrap().unwrap()).unwrap();
+    let mut extras = String::new();
+    let mut many_gd = String::new();
+    for i in 0..24 {
+        let _ = std::fmt::Write::write_fmt(&mut many_gd, format_args!(r#"<a:gd name="adj{i}" fmla="val {}"/>"#, 1000 * i));
+    }
+    extras.push_str(&format!(
+        r#"<p:sp><p:nvSpPr><p:cNvPr id="99999999999" name="StyledBox"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="100000" cy="100000"/></a:xfrm><a:prstGeom prst="roundRect"><a:avLst>{many_gd}</a:avLst></a:prstGeom></p:spPr><p:style><a:lnRef idx="999999999999"><a:schemeClr val="accent1"/></a:lnRef><a:fillRef idx="2"><a:schemeClr val="accent1"/></a:fillRef><a:fontRef idx="major"><a:schemeClr val="lt1"/></a:fontRef></p:style><p:txBody><a:bodyPr/><a:lstStyle><a:defPPr marL="127000"><a:defRPr sz="2200"/></a:defPPr><a:lvl1pPr><a:buChar char="›"/></a:lvl1pPr></a:lstStyle><a:p><a:r><a:t>Major Styled</a:t></a:r></a:p></p:txBody></p:sp>"#
+    ));
+    let patched_s1 = s1_xml
+        .replace("<p:bg>", "<p:removedBg/>")
+        .replacen("<p:spTree>", "<p:bg><p:bgRef idx=\"1003\"><a:schemeClr val=\"bg1\"/></p:bgRef></p:bg><p:spTree>", 1)
+        .replacen("</p:spTree>", &format!("{extras}</p:spTree>"), 1);
+    let mut zw = officina_convert::zip::ZipWriter::new(Vec::new());
+    for e in &pa.entries {
+        let data = if e.name == "ppt/slides/slide1.xml" { patched_s1.as_bytes().to_vec() } else { pa.read(e).unwrap() };
+        zw.add(&e.name, &data).unwrap();
+    }
+    let (mut pt_back, _) = pptx::read(&zw.finish().unwrap()).unwrap();
+    let slide0 = pt_back.slide(0).unwrap();
+    assert!(matches!(slide0.background, Some(Fill::Gradient { .. })), "bgRef idx=1003 should resolve theme gradient: {:?}", slide0.background);
+    let styled = slide0.shapes.iter().find(|s| s.name.as_ref() == "StyledBox").unwrap();
+    match &styled.kind {
+        ShapeKind::Geom { geom: Some(Geom::Preset { adj, .. }), fill: Some(Fill::Gradient { .. }), text: Some(t), .. } => {
+            assert_eq!(adj.len(), 16, "avLst bounded to MAX_MODS=16");
+            assert_eq!(t.levels[0].chars.family.as_deref(), Some("+mj-lt"));
+            assert_eq!(t.levels[0].chars.size, Some(44), "defPPr defRPr sz inherited into lvl1pPr");
+        }
+        other => panic!("expected StyledBox gradient + major font + bounded adj, got {other:?}"),
+    }
+
+    // 3. ODP hostile deep text:section recursion + non-contiguous outline levels + >16 modifiers bound.
+    let oa = officina_convert::zip::Archive::open(&obytes).unwrap();
+    let content = String::from_utf8(oa.read_name("content.xml").unwrap().unwrap()).unwrap();
+    let styles = String::from_utf8(oa.read_name("styles.xml").unwrap().unwrap()).unwrap();
+    let mut deep_sec = String::new();
+    for _ in 0..80 {
+        deep_sec.push_str("<text:section>");
+    }
+    deep_sec.push_str("<text:p>TooDeep</text:p>");
+    for _ in 0..80 {
+        deep_sec.push_str("</text:section>");
+    }
+    let mod_str = (0..30).map(|i| i.to_string()).collect::<Vec<_>>().join(" ");
+    let bad_shape = format!(r#"<draw:custom-shape svg:x="1cm" svg:y="1cm" svg:width="5cm" svg:height="3cm"><draw:enhanced-geometry draw:type="ooxml-rect" draw:modifiers="{mod_str}"/><draw:text-box>{deep_sec}</draw:text-box></draw:custom-shape>"#);
+    let patched_content = content.replacen("</draw:page>", &format!("{bad_shape}</draw:page>"), 1);
+    let patched_styles = styles.replace("-outline2\"", "-outline_skip\"");
+    let mut ozw = officina_convert::zip::ZipWriter::new(Vec::new());
+    for e in &oa.entries {
+        let data = if e.name == "content.xml" {
+            patched_content.as_bytes().to_vec()
+        } else if e.name == "styles.xml" {
+            patched_styles.as_bytes().to_vec()
+        } else {
+            oa.read(e).unwrap()
+        };
+        if e.name == "mimetype" {
+            ozw.add_stored(&e.name, &data).unwrap();
+        } else {
+            ozw.add(&e.name, &data).unwrap();
+        }
+    }
+    let (mut o_adv, _) = odp::read(&ozw.finish().unwrap()).unwrap();
+    if let Some(last_s) = o_adv.slide(0).unwrap().shapes.last() {
+        if let ShapeKind::Geom { geom: Some(Geom::Preset { adj, .. }), text: Some(t), .. } = &last_s.kind {
+            assert_eq!(adj.len(), 16, "odp modifiers bounded to 16");
+            assert!(!t.text().contains("TooDeep"), "recursion > 64 clipped cleanly");
+        }
+    }
+    assert!(o_adv.masters[0].body_style.len() >= 3, "non-contiguous outline3 still read after missing outline2");
+
+    // 4. Built-in PPT sample still translates cleanly.
+    let ppt_bytes = ppt::sample::deck(None);
+    let (ppt_deck, _) = ppt::read(&ppt_bytes, None).unwrap();
+    assert!(ppt_deck.slide_count() >= 1);
+}

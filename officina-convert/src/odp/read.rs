@@ -478,7 +478,7 @@ impl<'a> Reader<'a> {
         });
         let angle = angle.filter(|v| v.is_finite()).unwrap_or(0.0);
         // Many-colour gradients (LibreOffice 7.6): stops from the start.
-        let mut stops: Vec<(f64, u32)> = e.children("loext:gradient-stop").filter_map(|s| Some((s.attr("svg:offset")?.parse::<f64>().ok()?.clamp(0.0, 1.0), rgb(s.attr("loext:color-value"))?))).collect();
+        let mut stops: Vec<(f64, u32)> = e.children("loext:gradient-stop").take(64).filter_map(|s| Some((s.attr("svg:offset")?.parse::<f64>().ok()?.clamp(0.0, 1.0), rgb(s.attr("loext:color-value"))?))).collect();
         if stops.len() < 2 {
             stops = vec![(0.0, a), (1.0, b)];
         }
@@ -670,7 +670,7 @@ impl<'a> Reader<'a> {
         let outline = chain.iter().find_map(|s| s.attr("style:name").and_then(|n| n.strip_suffix("-outline1")).map(str::to_string));
         let tstyle = self.st.chain("paragraph", text_style);
         let ctx = TextCtx { chain: chain.to_vec(), text_style: tstyle, outline, fallback: embedded_list(chain), ph };
-        self.text_kids(e, &ctx, &mut doc, &mut bullets);
+        self.text_kids(e, &ctx, &mut doc, &mut bullets, 0);
         if doc.blocks.len() == 0 {
             doc.push_para("", 0, vec![]);
         }
@@ -679,18 +679,24 @@ impl<'a> Reader<'a> {
         t
     }
 
-    fn text_kids(&mut self, e: &'a El, ctx: &TextCtx<'a>, doc: &mut TextDoc, bullets: &mut Vec<Bullet>) {
+    fn text_kids(&mut self, e: &'a El, ctx: &TextCtx<'a>, doc: &mut TextDoc, bullets: &mut Vec<Bullet>, depth: usize) {
+        if depth >= 64 || doc.blocks.len() >= 100_000 {
+            return;
+        }
         for k in e.els() {
             match k.name.as_str() {
                 "text:p" | "text:h" => self.paragraph(k, ctx, 0, if ctx.ph { Some(None) } else { None }, doc, bullets),
-                "text:list" => self.list(k, ctx, 0, None, doc, bullets),
-                "text:section" => self.text_kids(k, ctx, doc, bullets),
+                "text:list" => self.list(k, ctx, 0, None, doc, bullets, depth + 1),
+                "text:section" => self.text_kids(k, ctx, doc, bullets, depth + 1),
                 _ => {}
             }
         }
     }
 
-    fn list(&mut self, l: &'a El, ctx: &TextCtx<'a>, level: usize, inherited: Option<&'a El>, doc: &mut TextDoc, bullets: &mut Vec<Bullet>) {
+    fn list(&mut self, l: &'a El, ctx: &TextCtx<'a>, level: usize, inherited: Option<&'a El>, doc: &mut TextDoc, bullets: &mut Vec<Bullet>, depth: usize) {
+        if depth >= 64 || doc.blocks.len() >= 100_000 {
+            return;
+        }
         let own = l.attr("text:style-name").and_then(|n| self.st.lists.get(n).copied());
         let style = own.or(inherited).or(ctx.fallback);
         let level = level.min(MAX_LEVELS - 1);
@@ -710,7 +716,7 @@ impl<'a> Reader<'a> {
                     }
                     "text:list" => {
                         if doc.blocks.len() < 100_000 {
-                            self.list(c, ctx, level + 1, ls, doc, bullets);
+                            self.list(c, ctx, level + 1, ls, doc, bullets, depth + 1);
                         }
                     }
                     _ => {}
@@ -820,7 +826,19 @@ impl<'a> Reader<'a> {
                         }
                         self.inline(c, a, doc, r, depth + 1);
                     }
-                    "presentation:header" | "presentation:footer" | "presentation:date-time" | "text:note" | "office:annotation" | "office:annotation-end" | "text:bookmark" | "text:bookmark-start" | "text:bookmark-end" | "text:soft-page-break" | "draw:frame" | "draw:custom-shape" => {}
+                    "presentation:footer" => {
+                        r.raw(doc, "‹footer›", a);
+                        r.space = false;
+                    }
+                    "presentation:date-time" => {
+                        r.raw(doc, "‹date›", a);
+                        r.space = false;
+                    }
+                    "presentation:header" => {
+                        r.raw(doc, "‹header›", a);
+                        r.space = false;
+                    }
+                    "text:note" | "office:annotation" | "office:annotation-end" | "text:bookmark" | "text:bookmark-start" | "text:bookmark-end" | "text:soft-page-break" | "draw:frame" | "draw:custom-shape" => {}
                     _ => self.inline(c, a, doc, r, depth + 1),
                 },
             }
@@ -1177,7 +1195,7 @@ impl<'a> Reader<'a> {
         if trimmed {
             self.rep.note(Kind::Approximate, "large tables trimmed to the limit");
         }
-        let ncols = cols.len().max(rows.iter().map(|r| r.els().filter(|c| c.name.starts_with("table:")).count()).max().unwrap_or(1)).max(1);
+        let ncols = cols.len().max(rows.iter().map(|r| r.els().filter(|c| c.name.starts_with("table:")).count()).max().unwrap_or(1)).clamp(1, 256);
         cols.resize(ncols, 0);
         if cols.contains(&0) {
             let known: i64 = cols.iter().sum();
@@ -1199,26 +1217,37 @@ impl<'a> Reader<'a> {
         let mut cells = Vec::new();
         let mut y = 0i64;
         for (ri, tr) in rows.iter().enumerate() {
+            if cells.len() >= MAX_SHAPES {
+                self.rep.note(Kind::Dropped, "table cells past the limit");
+                break;
+            }
             let mut ci = 0usize;
             let mut x = 0i64;
             for tc in tr.els() {
+                if cells.len() >= MAX_SHAPES {
+                    self.rep.note(Kind::Dropped, "table cells past the limit");
+                    break;
+                }
                 let rep = tc.attr("table:number-columns-repeated").and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).clamp(1, 64);
                 match tc.name.as_str() {
                     "table:covered-table-cell" => {
                         for _ in 0..rep {
-                            x += cols.get(ci).copied().unwrap_or(0);
+                            if ci >= cols.len() {
+                                break;
+                            }
+                            x = x.saturating_add(cols.get(ci).copied().unwrap_or(0));
                             ci += 1;
                         }
                     }
                     "table:table-cell" => {
                         for _ in 0..rep {
-                            if ci >= cols.len() {
+                            if ci >= cols.len() || cells.len() >= MAX_SHAPES {
                                 break;
                             }
                             let span = tc.attr("table:number-columns-spanned").and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).clamp(1, 256);
                             let rspan = tc.attr("table:number-rows-spanned").and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).clamp(1, 1000);
-                            let w: i64 = (ci..ci + span).map(|i| cols.get(i).copied().unwrap_or(0)).sum();
-                            let h: i64 = (ri..ri + rspan).map(|i| heights.get(i).copied().unwrap_or(0)).sum();
+                            let w: i64 = (ci..ci + span).fold(0i64, |acc, i| acc.saturating_add(cols.get(i).copied().unwrap_or(0)));
+                            let h: i64 = (ri..ri + rspan).fold(0i64, |acc, i| acc.saturating_add(heights.get(i).copied().unwrap_or(0)));
                             let chain = self.st.chain("table-cell", tc.attr("table:style-name"));
                             let fill = self.fill(&chain, "style:graphic-properties").or_else(|| rgb(get(&chain, "style:table-cell-properties", "fo:background-color")).map(|c| Fill::Solid(Color::rgb(c)))).unwrap_or(Fill::None);
                             let mut text = self.body(tc, &chain, false, None);
@@ -1229,16 +1258,16 @@ impl<'a> Reader<'a> {
                             let mut s = Shape::new(id, Rect::new(x, y, w, h), ShapeKind::Geom { geom: Some(Geom::preset("rect")), fill: Some(fill), line: Some(Stroke::solid(Color::rgb(0x40_40_40), 6_350)), text: Some(text) });
                             s.name = format!("Cell {} {}", ri + 1, ci + 1).into();
                             cells.push(s);
-                            x += cols.get(ci).copied().unwrap_or(0);
+                            x = x.saturating_add(cols.get(ci).copied().unwrap_or(0));
                             ci += 1;
                         }
                     }
                     _ => {}
                 }
             }
-            y += heights.get(ri).copied().unwrap_or(0);
+            y = y.saturating_add(heights.get(ri).copied().unwrap_or(0));
         }
-        let total_w: i64 = cols.iter().sum();
+        let total_w: i64 = cols.iter().fold(0i64, |a, &b| a.saturating_add(b));
         let h = y.max(frame.h).max(1);
         g.kind = ShapeKind::Group { child: Rect::new(0, 0, total_w.max(1), h), shapes: cells };
         g.frame = Some(Rect::new(frame.x, frame.y, total_w.max(1), h));
@@ -1446,7 +1475,7 @@ struct TextCtx<'a> {
 pub(crate) fn odf_geom(eg: &El, w: i64, h: i64, rep: &mut Report) -> Geom {
     let frame = Rect::new(0, 0, w, h);
     let ty = eg.attr("draw:type").unwrap_or("");
-    let mods: Vec<i64> = eg.attr("draw:modifiers").unwrap_or("").split([' ', ',']).filter(|s| !s.is_empty()).take(64).filter_map(|s| s.parse::<f64>().ok()).filter(|v| v.is_finite()).map(|v| v.round().clamp(-1e9, 1e9) as i64).collect();
+    let mods: Vec<i64> = eg.attr("draw:modifiers").unwrap_or("").split([' ', ',']).filter(|s| !s.is_empty()).take(16).filter_map(|s| s.parse::<f64>().ok()).filter(|v| v.is_finite()).map(|v| v.round().clamp(-1e9, 1e9) as i64).collect();
     let logw = frame.w as f64 / 360.0;
     let logh = frame.h as f64 / 360.0;
     if let Some(p) = ty.strip_prefix("ooxml-").filter(|p| *p != "non-primitive" && !p.is_empty()) {
@@ -1521,22 +1550,36 @@ pub fn read(data: &[u8]) -> Result<(Deck, Loaded), OdpError> {
         let mid = r.deck.new_id();
         let dp = r.st.chain("drawing-page", mp.attr("draw:style-name"));
         let bgs = r.st.chain("presentation", Some(&format!("{sname}-background")));
-        let background = r.fill(&dp, "style:drawing-page-properties").filter(|f| *f != Fill::None).or_else(|| r.fill(&bgs, "style:graphic-properties")).unwrap_or(Fill::Solid(Color::rgb(0xFF_FFFF)));
+        let mdpp = |k: &str| get(&dp, "style:drawing-page-properties", k);
+        let background = if mdpp("presentation:background-visible") == Some("false") {
+            Fill::None
+        } else {
+            r.fill(&dp, "style:drawing-page-properties").filter(|f| *f != Fill::None).or_else(|| r.fill(&bgs, "style:graphic-properties")).unwrap_or(Fill::Solid(Color::rgb(0xFF_FFFF)))
+        };
         let mut ids = HashMap::new();
         r.tree_shapes = 0;
         let shapes = r.tree(mp, 0, &mut ids);
         let title_style: ListStyle = r.level_style(&format!("{sname}-title"), 0).into_iter().collect();
         let mut body_style: ListStyle = Vec::new();
         for i in 0..MAX_LEVELS {
-            match r.level_style(&format!("{sname}-outline{}", i + 1), i) {
-                Some(l) => body_style.push(l),
-                None => break,
+            if let Some(l) = r.level_style(&format!("{sname}-outline{}", i + 1), i) {
+                while body_style.len() < i {
+                    body_style.push(LevelStyle::default());
+                }
+                body_style.push(l);
             }
         }
+        let mut hide_chrome = 0u8;
+        for (attr, bit) in [("presentation:display-date-time", CHROME_DATE), ("presentation:display-footer", CHROME_FOOTER), ("presentation:display-page-number", CHROME_SLIDE_NUM), ("presentation:display-header", CHROME_HEADER)] {
+            if mdpp(attr) == Some("false") {
+                hide_chrome |= bit;
+            }
+        }
+        let hide_master_shapes = mdpp("presentation:background-objects-visible") == Some("false");
         let name: Arc<str> = mp.attr("style:display-name").map(str::to_string).unwrap_or_else(|| sname.replace("_20_", " ")).into();
-        r.deck.masters.push(Master { id: mid, name: name.clone(), background, shapes, title_style, body_style, other_style: Vec::new() });
+        r.deck.masters.push(Master { id: mid, name: name.clone(), background, shapes, title_style, body_style, other_style: Vec::new(), theme: None, color_map: None });
         let lid = r.deck.new_id();
-        r.deck.layouts.push(Layout { id: lid, master: mid, name, kind: "".into(), background: None, shapes: Vec::new(), hide_master_shapes: false });
+        r.deck.layouts.push(Layout { id: lid, master: mid, name, kind: "".into(), background: None, shapes: Vec::new(), hide_master_shapes, color_map: None, hide_chrome });
         layout_of.insert(sname.to_string(), lid);
     }
     if r.deck.masters.is_empty() {
@@ -1551,6 +1594,17 @@ pub fn read(data: &[u8]) -> Result<(Deck, Loaded), OdpError> {
         }
     }
 
+    // Header/footer/date declarations in `<office:presentation>`.
+    let decls = |tag: &str| -> HashMap<String, Arc<str>> {
+        pres.children(tag)
+            .filter_map(|e| Some((e.attr("presentation:name")?.to_string(), e.text().into())))
+            .take(1024)
+            .collect()
+    };
+    let footer_decls = decls("presentation:footer-decl");
+    let date_decls = decls("presentation:date-time-decl");
+    let header_decls = decls("presentation:header-decl");
+
     // Slides.
     r.on_slide = true;
     for page in pres.children("draw:page") {
@@ -1562,15 +1616,35 @@ pub fn read(data: &[u8]) -> Result<(Deck, Loaded), OdpError> {
         let id = r.deck.new_id();
         let mut slide = Slide::new(id, layout);
         let dp = r.st.chain("drawing-page", page.attr("draw:style-name"));
-        // A page's own fill ("none" there means the master's).
+        let dpp = |k: &str| get(&dp, "style:drawing-page-properties", k);
+        // A page's own fill ("none" there means the master's), unless background-visible="false".
         let own: Vec<&El> = dp.iter().copied().filter(|e| e.name == "style:style").collect();
-        slide.background = r.fill(&own, "style:drawing-page-properties").filter(|f| *f != Fill::None);
+        slide.background = if dpp("presentation:background-visible") == Some("false") {
+            Some(Fill::None)
+        } else {
+            r.fill(&own, "style:drawing-page-properties").filter(|f| *f != Fill::None)
+        };
         let mut ids = HashMap::new();
         r.tree_shapes = 0;
         slide.shapes = r.tree(page, 0, &mut ids);
-        let dpp = |k: &str| get(&dp, "style:drawing-page-properties", k);
         slide.hidden = dpp("presentation:visibility") == Some("hidden") || page.attr("presentation:visibility") == Some("hidden");
         slide.hide_layout_shapes = dpp("presentation:background-objects-visible") == Some("false");
+        for (attr, bit) in [("presentation:display-date-time", CHROME_DATE), ("presentation:display-footer", CHROME_FOOTER), ("presentation:display-page-number", CHROME_SLIDE_NUM), ("presentation:display-header", CHROME_HEADER)] {
+            match dpp(attr) {
+                Some("false") => slide.chrome_hide |= bit,
+                Some("true") => slide.chrome_show |= bit,
+                _ => {}
+            }
+        }
+        if let Some(n) = page.attr("presentation:use-footer-name").and_then(|k| footer_decls.get(k)) {
+            slide.footer_text = Some(n.clone());
+        }
+        if let Some(n) = page.attr("presentation:use-date-time-name").and_then(|k| date_decls.get(k)) {
+            slide.date_text = Some(n.clone());
+        }
+        if let Some(n) = page.attr("presentation:use-header-name").and_then(|k| header_decls.get(k)) {
+            slide.header_text = Some(n.clone());
+        }
         slide.transition = r.transition(&dp);
         slide.builds = r.builds(page, &ids);
         if let Some(n) = page.child("presentation:notes") {

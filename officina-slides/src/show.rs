@@ -175,7 +175,16 @@ impl Show {
     /// steps played.
     pub fn prev(&mut self, deck: &mut Deck) -> Go {
         if self.ended {
+            let n = deck.slide_count();
+            if n == 0 {
+                return Go::Stay;
+            }
+            let Some(to) = Self::shown_from(deck, self.slide.min(n - 1), true).or_else(|| Self::shown_from(deck, 0, false)) else {
+                return Go::Stay;
+            };
             self.ended = false;
+            self.slide = to;
+            self.done = builds_of(deck, to).map(|b| steps(&b).len()).unwrap_or(1);
             return Go::Back { slide: self.slide, done: self.done };
         }
         if self.done > 1 {

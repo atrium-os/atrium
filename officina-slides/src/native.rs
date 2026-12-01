@@ -391,10 +391,44 @@ fn put_props(w: &mut Writer, p: &SlideProps) {
     w.u8(p.hidden as u8 | (p.hide_layout_shapes as u8) << 1);
 }
 
+fn put_color_map(w: &mut Writer, m: &ColorMap) {
+    for &s in m {
+        w.u8(s as u8);
+    }
+}
+
+fn has_slide_ext(p: &SlideProps) -> bool {
+    p.color_map.is_some() || p.chrome_show != 0 || p.chrome_hide != 0 || p.footer_text.is_some() || p.date_text.is_some() || p.header_text.is_some()
+}
+
+fn put_slide_ext(w: &mut Writer, p: &SlideProps) {
+    if !has_slide_ext(p) {
+        return;
+    }
+    put_opt(w, &p.color_map, put_color_map);
+    w.u8(p.chrome_show);
+    w.u8(p.chrome_hide);
+    put_opt(w, &p.footer_text, |w, s| w.str(s));
+    put_opt(w, &p.date_text, |w, s| w.str(s));
+    put_opt(w, &p.header_text, |w, s| w.str(s));
+}
+
+fn put_master_ext(w: &mut Writer, m: &Master) {
+    put_opt(w, &m.theme, put_theme);
+    put_opt(w, &m.color_map, put_color_map);
+}
+
+fn put_layout_ext(w: &mut Writer, l: &Layout) {
+    put_opt(w, &l.color_map, put_color_map);
+    w.u8(l.hide_chrome);
+}
+
 pub fn put_slide(w: &mut Writer, s: &Slide) {
     w.var(s.id as u64);
-    put_props(w, &s.props());
+    let p = s.props();
+    put_props(w, &p);
     put_shapes(w, &s.shapes);
+    put_slide_ext(w, &p);
 }
 
 fn put_theme(w: &mut Writer, t: &Theme) {
@@ -697,6 +731,27 @@ fn build(r: &mut Reader) -> Result<Build, WireError> {
     Ok(Build { shape, effect, trigger, ms: r.len("duration", 600_000)? as u32, delay_ms: r.len("delay", 600_000)? as u32, by_paragraph: r.u8()? != 0 })
 }
 
+fn color_map(r: &mut Reader) -> Result<ColorMap, WireError> {
+    let mut map = DEFAULT_COLOR_MAP;
+    for slot in &mut map {
+        *slot = Slot::from_u8(r.u8()?).ok_or(bad("color map"))?;
+    }
+    Ok(map)
+}
+
+fn read_slide_ext(r: &mut Reader, p: &mut SlideProps) -> Result<(), WireError> {
+    if r.is_empty() {
+        return Ok(());
+    }
+    p.color_map = opt(r, color_map)?;
+    p.chrome_show = r.u8()?;
+    p.chrome_hide = r.u8()?;
+    p.footer_text = opt(r, |r| Ok(r.str("footer", MAX_STR)?.into()))?;
+    p.date_text = opt(r, |r| Ok(r.str("date", MAX_STR)?.into()))?;
+    p.header_text = opt(r, |r| Ok(r.str("header", MAX_STR)?.into()))?;
+    Ok(())
+}
+
 fn props(r: &mut Reader) -> Result<SlideProps, WireError> {
     let layout = u32v(r, "layout")?;
     let background = opt(r, fill)?;
@@ -708,15 +763,16 @@ fn props(r: &mut Reader) -> Result<SlideProps, WireError> {
         builds.push(build(r)?);
     }
     let f = r.u8()?;
-    Ok(SlideProps { layout, background, notes, transition, builds, hidden: f & 1 != 0, hide_layout_shapes: f & 2 != 0 })
+    Ok(SlideProps { layout, background, notes, transition, builds, hidden: f & 1 != 0, hide_layout_shapes: f & 2 != 0, color_map: None, chrome_show: 0, chrome_hide: 0, footer_text: None, date_text: None, header_text: None })
 }
 
 pub fn slide(r: &mut Reader) -> Result<Slide, WireError> {
     let id = u32v(r, "slide id")?;
-    let p = props(r)?;
+    let mut p = props(r)?;
     let mut s = Slide::new(id, p.layout);
-    s.set_props(p);
     s.shapes = shapes(r)?;
+    read_slide_ext(r, &mut p)?;
+    s.set_props(p);
     Ok(s)
 }
 
@@ -730,11 +786,11 @@ fn theme(r: &mut Reader) -> Result<Theme, WireError> {
 }
 
 fn master(r: &mut Reader) -> Result<Master, WireError> {
-    Ok(Master { id: u32v(r, "master id")?, name: r.str("name", MAX_STR)?.into(), background: fill(r)?, shapes: shapes(r)?, title_style: levels(r)?, body_style: levels(r)?, other_style: levels(r)? })
+    Ok(Master { id: u32v(r, "master id")?, name: r.str("name", MAX_STR)?.into(), background: fill(r)?, shapes: shapes(r)?, title_style: levels(r)?, body_style: levels(r)?, other_style: levels(r)?, theme: None, color_map: None })
 }
 
 fn layout(r: &mut Reader) -> Result<Layout, WireError> {
-    Ok(Layout { id: u32v(r, "layout id")?, master: u32v(r, "master")?, name: r.str("name", MAX_STR)?.into(), kind: r.str("kind", 64)?.into(), background: opt(r, fill)?, shapes: shapes(r)?, hide_master_shapes: r.u8()? != 0 })
+    Ok(Layout { id: u32v(r, "layout id")?, master: u32v(r, "master")?, name: r.str("name", MAX_STR)?.into(), kind: r.str("kind", 64)?.into(), background: opt(r, fill)?, shapes: shapes(r)?, hide_master_shapes: r.u8()? != 0, color_map: None, hide_chrome: 0 })
 }
 
 fn done(r: &Reader) -> Result<(), WireError> {
@@ -846,6 +902,16 @@ pub fn save<W: Write>(deck: &Deck, out: W) -> io::Result<W> {
     for l in &deck.layouts {
         put_layout(&mut w, l);
     }
+    if deck.masters.iter().any(|m| m.theme.is_some() || m.color_map.is_some())
+        || deck.layouts.iter().any(|l| l.color_map.is_some() || l.hide_chrome != 0)
+    {
+        for m in &deck.masters {
+            put_master_ext(&mut w, m);
+        }
+        for l in &deck.layouts {
+            put_layout_ext(&mut w, l);
+        }
+    }
     c.add(MASTERS, &w.into_bytes())?;
     let mut w = Writer::new();
     w.ivar(deck.size.0);
@@ -867,6 +933,9 @@ pub fn save<W: Write>(deck: &Deck, out: W) -> io::Result<W> {
         for p in pieces {
             w.var(*p as u64);
         }
+    }
+    if !deck.default_style.is_empty() {
+        put_levels(&mut w, &deck.default_style);
     }
     c.add(DECK, &w.into_bytes())?;
     c.finish()
@@ -959,6 +1028,9 @@ pub fn load(data: Arc<dyn AsRef<[u8]> + Send + Sync>) -> Result<Deck, Damaged> {
         deck.by_hash.entry(hash).or_insert(id);
         deck.media.insert(id, MediaItem { mime, hash, len, bytes: MediaBytes::InFile(chunks) });
     }
+    if !r.is_empty() {
+        deck.default_style = levels(&mut r)?;
+    }
     done(&r)?;
     let mk = one(MASTERS, "masters")?;
     let mut r = Reader::new(c.chunk(mk)?);
@@ -969,6 +1041,16 @@ pub fn load(data: Arc<dyn AsRef<[u8]> + Send + Sync>) -> Result<Deck, Damaged> {
     let n = r.count("layouts", MAX_LAYOUTS as u64, 8)?;
     for _ in 0..n {
         deck.layouts.push(layout(&mut r)?);
+    }
+    if !r.is_empty() {
+        for m in &mut deck.masters {
+            m.theme = opt(&mut r, theme)?;
+            m.color_map = opt(&mut r, color_map)?;
+        }
+        for l in &mut deck.layouts {
+            l.color_map = opt(&mut r, color_map)?;
+            l.hide_chrome = r.u8()?;
+        }
     }
     done(&r)?;
     // Previews: optional, and a damaged table only costs the previews.
@@ -1076,6 +1158,7 @@ pub fn encode_record(deck: &Deck, op: &DeckOp) -> Vec<u8> {
             w.u8(4);
             w.var(*id as u64);
             put_props(&mut w, props);
+            put_slide_ext(&mut w, props);
         }
         DeckOp::InsertShape { target, group, at, shape } => {
             w.u8(5);
@@ -1121,13 +1204,23 @@ pub fn encode_record(deck: &Deck, op: &DeckOp) -> Vec<u8> {
             w.u8(12);
             w.var(*id as u64);
             w.var(*at as u64);
-            put_opt(&mut w, master, |w, m| put_master(w, m));
+            put_opt(&mut w, master, |w, m| {
+                put_master(w, m);
+                if m.theme.is_some() || m.color_map.is_some() {
+                    put_master_ext(w, m);
+                }
+            });
         }
         DeckOp::PutLayout { id, at, layout } => {
             w.u8(13);
             w.var(*id as u64);
             w.var(*at as u64);
-            put_opt(&mut w, layout, |w, l| put_layout(w, l));
+            put_opt(&mut w, layout, |w, l| {
+                put_layout(w, l);
+                if l.color_map.is_some() || l.hide_chrome != 0 {
+                    put_layout_ext(w, l);
+                }
+            });
         }
     }
     w.into_bytes()
@@ -1156,7 +1249,12 @@ pub fn decode_record(deck: &mut Deck, b: &[u8]) -> Result<DeckOp, Damaged> {
         1 => DeckOp::InsertSlide { at: r.len("index", MAX_SLIDES as u64)?, slide: Box::new(slide(&mut r)?) },
         2 => DeckOp::RemoveSlide { id: u32v(&mut r, "slide")? },
         3 => DeckOp::MoveSlide { id: u32v(&mut r, "slide")?, to: r.len("index", MAX_SLIDES as u64)? },
-        4 => DeckOp::SetSlide { id: u32v(&mut r, "slide")?, props: Box::new(props(&mut r)?) },
+        4 => {
+            let id = u32v(&mut r, "slide")?;
+            let mut p = props(&mut r)?;
+            read_slide_ext(&mut r, &mut p)?;
+            DeckOp::SetSlide { id, props: Box::new(p) }
+        }
         5 => {
             let target = target(&mut r)?;
             let group = opt(&mut r, |r| u32v(r, "group"))?;
@@ -1175,8 +1273,32 @@ pub fn decode_record(deck: &mut Deck, b: &[u8]) -> Result<DeckOp, Damaged> {
         }
         10 => DeckOp::SetTheme(Box::new(theme(&mut r)?)),
         11 => DeckOp::SetSize(r.ivar()?, r.ivar()?),
-        12 => DeckOp::PutMaster { id: u32v(&mut r, "master")?, at: r.len("index", MAX_MASTERS as u64)?, master: opt(&mut r, master)?.map(Box::new) },
-        13 => DeckOp::PutLayout { id: u32v(&mut r, "layout")?, at: r.len("index", MAX_LAYOUTS as u64)?, layout: opt(&mut r, layout)?.map(Box::new) },
+        12 => DeckOp::PutMaster {
+            id: u32v(&mut r, "master")?,
+            at: r.len("index", MAX_MASTERS as u64)?,
+            master: opt(&mut r, |r| {
+                let mut m = master(r)?;
+                if !r.is_empty() {
+                    m.theme = opt(r, theme)?;
+                    m.color_map = opt(r, color_map)?;
+                }
+                Ok(m)
+            })?
+            .map(Box::new),
+        },
+        13 => DeckOp::PutLayout {
+            id: u32v(&mut r, "layout")?,
+            at: r.len("index", MAX_LAYOUTS as u64)?,
+            layout: opt(&mut r, |r| {
+                let mut l = layout(r)?;
+                if !r.is_empty() {
+                    l.color_map = opt(r, color_map)?;
+                    l.hide_chrome = r.u8()?;
+                }
+                Ok(l)
+            })?
+            .map(Box::new),
+        },
         _ => return Err(Damaged("journal record".into())),
     };
     done(&r)?;
