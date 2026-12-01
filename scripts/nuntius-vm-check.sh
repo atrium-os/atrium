@@ -27,7 +27,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VMDIR="${VMDIR:-$HOME/atrium-vm}"
 VSSH="$ROOT/scripts/vssh"
 KEY="$HOME/.ssh/fresco_bsd_ed25519"
-SCP="scp -i $KEY -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -P 2222"
+SCP="scp -i $KEY -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -P ${VM_SSH_PORT:-2222}"
 TARGET=aarch64-unknown-freebsd
 FIX="$VMDIR/fetchfix"
 PUB=1.2.3.100
@@ -43,7 +43,7 @@ FAILS=0
 check() { # check <label> <ok 0/1> <detail>
     if [ "$2" = 0 ]; then printf 'PASS %-66s %s\n' "$1" "$3"; else printf 'FAIL %-66s %s\n' "$1" "$3"; FAILS=$((FAILS+1)); fi
 }
-cleanup() { [ -n "${SRVPID:-}" ] && kill "$SRVPID" 2>/dev/null; }
+cleanup() { [ -n "${SRVPID:-}" ] && kill "$SRVPID" 2>/dev/null || true; }
 trap cleanup EXIT INT TERM
 
 # ---- fixture (as navigator-fetch-vm-check.sh) ------------------------------
@@ -96,10 +96,11 @@ VAAHANA_EXTRA="--net-cidr 1.2.3.0/24,host=1.2.3.2 --guestfwd $PUB:80:127.0.0.1:1
 if [ -f "$VMDIR/vaahana.pid" ] && kill -0 "$(cat "$VMDIR/vaahana.pid" 2>/dev/null || true)" 2>/dev/null; then
     vargs=$(ps -o args= -p "$(cat "$VMDIR/vaahana.pid")" 2>/dev/null || true)
     printf '%s\n' "$vargs" | grep -q -- "--guestfwd $PUB:80:127.0.0.1:18080" \
+        && printf '%s\n' "$vargs" | grep -q -- "--guestfwd $PUB:443:127.0.0.1:18443" \
         || die "the VM is running WITHOUT the fixture network; run: sh scripts/cloud-vm.sh down"
 fi
 VAAHANA_EXTRA="$VAAHANA_EXTRA" sh "$ROOT/scripts/cloud-vm.sh" up || die "boot"
-"$VSSH" "pfctl -s info | grep -q 'Status: Enabled'" || die "pf not enabled in the guest"
+export VSSH_CONNECT_TIMEOUT="${VSSH_CONNECT_TIMEOUT:-30}"
 # Every fetcher is started with a required memory limit: without racct the
 # one-shot is refused, and the app sees only its channel close.
 [ "$("$VSSH" "sysctl -n kern.racct.enable" | tr -d '\r')" = 1 ] \
@@ -109,13 +110,15 @@ VAAHANA_EXTRA="$VAAHANA_EXTRA" sh "$ROOT/scripts/cloud-vm.sh" up || die "boot"
 STAGE=cross-build
 say "$STAGE  (portcullis workspace, nuntiusd, nuntius-probe)"
 set -- env; . "$ROOT/scripts/cloud-vm.sh"
-S="$VMDIR/sysroot"
-export CC_aarch64_unknown_freebsd=clang AR_aarch64_unknown_freebsd=llvm-ar
+S="${SYSROOT:-$VMDIR/sysroot}"
+AR_X=$(command -v llvm-ar || ls /opt/homebrew/opt/llvm/bin/llvm-ar /usr/local/opt/llvm/bin/llvm-ar 2>/dev/null | head -1)
+export CC_aarch64_unknown_freebsd=clang AR_aarch64_unknown_freebsd="${AR_X:-llvm-ar}"
 export CFLAGS_aarch64_unknown_freebsd="--target=aarch64-unknown-freebsd --sysroot=$S"
 # ★ The whole workspace first: deploy-portcullis.sh builds only MISSING
 # binaries, and would otherwise deploy a stale portcullisd.
 (cd "$ROOT/portcullis" && TESSERA_CORE_LIB="$ROOT/atrium-tessera/core" RUSTFLAGS="$CROSS_RUSTFLAGS" \
-    cargo build --quiet --release --target $TARGET) || die "portcullis cross-build"
+    cargo build --quiet --release --target $TARGET \
+    -p jaild -p atrium-volumes -p portcullisd -p portcullis-cli -p opifex) || die "portcullis cross-build"
 (cd "$ROOT/navigator-fetch" && RUSTFLAGS="$CROSS_RUSTFLAGS" cargo build --quiet --release \
     --target $TARGET -Z build-std=std,panic_abort --bin nuntiusd) || die "nuntiusd cross-build"
 (cd "$ROOT/nuntius" && RUSTFLAGS="$CROSS_RUSTFLAGS" cargo build --quiet --release \
@@ -126,7 +129,41 @@ NP="$ROOT/nuntius/target/$TARGET/release/examples/nuntius-probe"
 # ---- deploy ---------------------------------------------------------------
 STAGE=deploy
 say "$STAGE  (portcullis stack, sha256 checked in the guest)"
-sh "$ROOT/scripts/deploy-portcullis.sh" 2>&1 | grep -v -e '^warning' -e '^ *|' -e '^ \+= ' | tail -3
+deploy_portcullis() {
+    if [ "${VM_SSH_PORT:-2222}" = 2222 ]; then
+        sh "$ROOT/scripts/deploy-portcullis.sh"
+        return
+    fi
+    _real_ssh=$(command -v ssh); _real_scp=$(command -v scp)
+    _dpwrap=$(mktemp -d "${TMPDIR:-/tmp}/dpwrap.XXXXXX") || return 1
+    cat > "$_dpwrap/ssh" <<EOF
+#!/bin/sh
+prev=
+for a do
+    shift
+    if [ "\$prev" = -p ] && [ "\$a" = 2222 ]; then set -- "\$@" "${VM_SSH_PORT}"; prev=
+    else set -- "\$@" "\$a"; prev=\$a; fi
+done
+exec "$_real_ssh" "\$@"
+EOF
+    cat > "$_dpwrap/scp" <<EOF
+#!/bin/sh
+prev=
+for a do
+    shift
+    if [ "\$prev" = -P ] && [ "\$a" = 2222 ]; then set -- "\$@" "${VM_SSH_PORT}"; prev=
+    else set -- "\$@" "\$a"; prev=\$a; fi
+done
+exec "$_real_scp" "\$@"
+EOF
+    chmod +x "$_dpwrap/ssh" "$_dpwrap/scp"
+    PATH="$_dpwrap:$PATH" sh "$ROOT/scripts/deploy-portcullis.sh"
+    _dprc=$?
+    rm -rf "$_dpwrap"
+    return "$_dprc"
+}
+deploy_portcullis 2>&1 | grep -v -e '^warning' -e '^ *|' -e '^ \+= ' | tail -3
+"$VSSH" "pfctl -s info | grep -q 'Status: Enabled'" || die "pf not enabled in the guest"
 T="$ROOT/portcullis/target/$TARGET/release"
 for b in portcullisd portcullis opifex; do
     h=$(sha256sum "$T/$b" | cut -d' ' -f1); g=$("$VSSH" "sha256 -q /usr/local/bin/$b" | tr -d '\r')

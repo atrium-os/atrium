@@ -22,7 +22,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VMDIR="${VMDIR:-$HOME/atrium-vm}"
 VSSH="$ROOT/scripts/vssh"
 KEY="$HOME/.ssh/fresco_bsd_ed25519"
-SCP="scp -i $KEY -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -P 2222"
+SCP="scp -i $KEY -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -P ${VM_SSH_PORT:-2222}"
 TARGET=aarch64-unknown-freebsd
 FIX="$VMDIR/fetchfix"
 APP=org.atrium.navigator.fetcher
@@ -40,8 +40,8 @@ check() { # check <label> <ok 0/1> <detail>
 }
 
 cleanup() {
-    [ -n "${SRVPID:-}" ] && kill "$SRVPID" 2>/dev/null
-    "$VSSH" "pkill -f 'nc -l 127.0.0.1 80' >/dev/null 2>&1; pkill -f 'portcullisd --socket $PSOCK'; for j in \$(jls name | grep navigator-fetcher); do jail -r \$j; done" >/dev/null 2>&1
+    [ -n "${SRVPID:-}" ] && kill "$SRVPID" 2>/dev/null || true
+    "$VSSH" "pkill -f 'fetchcheck-nc-loop' >/dev/null 2>&1; pkill -f 'nc -l 127.0.0.1 80' >/dev/null 2>&1; pkill -f 'portcullisd --socket $PSOCK' >/dev/null 2>&1; for j in \$(jls name 2>/dev/null | grep navigator-fetcher); do jail -r \$j; done" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT INT TERM
 
@@ -104,9 +104,11 @@ VAAHANA_EXTRA="--net-cidr 1.2.3.0/24,host=1.2.3.2 --guestfwd $PUB:80:127.0.0.1:1
 if [ -f "$VMDIR/vaahana.pid" ] && kill -0 "$(cat "$VMDIR/vaahana.pid" 2>/dev/null || true)" 2>/dev/null; then
     vargs=$(ps -o args= -p "$(cat "$VMDIR/vaahana.pid")" 2>/dev/null || true)
     printf '%s\n' "$vargs" | grep -q -- "--guestfwd $PUB:80:127.0.0.1:18080" \
+        && printf '%s\n' "$vargs" | grep -q -- "--guestfwd $PUB:443:127.0.0.1:18443" \
         || die "the VM is running WITHOUT the fixture network; run: sh scripts/cloud-vm.sh down"
 fi
 VAAHANA_EXTRA="$VAAHANA_EXTRA" sh "$ROOT/scripts/cloud-vm.sh" up || die "boot"
+export VSSH_CONNECT_TIMEOUT="${VSSH_CONNECT_TIMEOUT:-30}"
 GIP=$("$VSSH" "ifconfig vtnet0 inet | awk '/inet /{print \$2}'" | tr -d '\r')
 echo "  guest vtnet0 $GIP"
 # pf's NAT names the egress interface; DHCP changed nothing about it, but the
@@ -118,8 +120,9 @@ STAGE="cross-build"
 say "$STAGE"
 # dash passes no arguments to `.`: the sourced script reads OUR "$1".
 set -- env; . "$ROOT/scripts/cloud-vm.sh"
-S="$VMDIR/sysroot"
-export CC_aarch64_unknown_freebsd=clang AR_aarch64_unknown_freebsd=llvm-ar
+S="${SYSROOT:-$VMDIR/sysroot}"
+AR_X=$(command -v llvm-ar || ls /opt/homebrew/opt/llvm/bin/llvm-ar /usr/local/opt/llvm/bin/llvm-ar 2>/dev/null | head -1)
+export CC_aarch64_unknown_freebsd=clang AR_aarch64_unknown_freebsd="${AR_X:-llvm-ar}"
 export CFLAGS_aarch64_unknown_freebsd="--target=aarch64-unknown-freebsd --sysroot=$S"
 (cd "$ROOT/navigator-fetch" && RUSTFLAGS="$CROSS_RUSTFLAGS" cargo build --quiet --release \
     --target $TARGET -Z build-std=std,panic_abort --bin navigator-fetchd) || die "fetchd cross-build"
@@ -153,8 +156,8 @@ echo "  ok"
 # ---- 1. the library's tests, on FreeBSD ------------------------------------
 STAGE="unit tests on FreeBSD"
 say "$STAGE"
-OUT=$("$VSSH" "cd /root/fetchcheck && ./fetch-tests --test-threads=4 2>&1 | tail -3")
-echo "$OUT" | sed 's/^/  /'
+OUT=$("$VSSH" "cd /root/fetchcheck && ./fetch-tests --test-threads=4 2>&1")
+echo "$OUT" | grep -E '^(failures:|    |thread |test result:)' | tail -30 | sed 's/^/  /'
 echo "$OUT" | grep -q 'test result: ok' ; check "navigator-fetch lib tests on FreeBSD" $? "$(echo "$OUT" | grep 'test result' | cut -c1-60)"
 
 # ---- 2. unjailed, capability mode, as navtest ------------------------------
@@ -163,7 +166,7 @@ say "$STAGE  (cap_enter + casper, uid navtest, fixture trust)"
 "$VSSH" "cp /root/fetchcheck/navigator-fetchd /root/fetchcheck/trust.pem /home/navtest/ && chown navtest /home/navtest/navigator-fetchd /home/navtest/trust.pem"
 # A canned listener on the guest's loopback: the control that a refused
 # private address had something there to reach.
-"$VSSH" "(while :; do printf 'HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nlocal\n' | nc -l 127.0.0.1 80 >/dev/null; done) >/dev/null 2>&1 &" >/dev/null
+"$VSSH" "daemon -f sh -c 'while :; do printf \"HTTP/1.1 200 OK\\r\\nContent-Length: 6\\r\\nConnection: close\\r\\n\\r\\nlocal\\n\" | nc -l 127.0.0.1 80 >/dev/null 2>&1 || sleep 1; done' fetchcheck-nc-loop </dev/null >/dev/null 2>&1" >/dev/null
 sleep 1
 fetch() { # fetch <args> -- urls...   (one fetchd = one conversion)
     a="$1"; shift
@@ -194,6 +197,13 @@ echo "$G" | grep -q '^M1 GATE: PASS'; check "M1 gate (unjailed, capability mode)
 # ---- 4. inside its jail -------------------------------------------------------
 STAGE="jail"
 say "$STAGE  (signed bundle $APP, network=full, system grant, daemon lane as navtest)"
+if "$VSSH" "test -x $PB/opifex -a -x $PB/portcullis -a -x $PB/portcullisd" >/dev/null 2>&1; then
+    :
+elif "$VSSH" "test -x /usr/local/bin/opifex -a -x /usr/local/bin/portcullis -a -x /usr/local/bin/portcullisd" >/dev/null 2>&1; then
+    PB=/usr/local/bin
+else
+    die "missing portcullis/portcullisd/opifex in $PB or /usr/local/bin"
+fi
 "$VSSH" "set -e
     test -f /root/e2e-key.pem || openssl ecparam -name prime256v1 -genkey -noout -out /root/e2e-key.pem
     openssl ec -in /root/e2e-key.pem -pubout -out /root/e2e-pub.pem 2>/dev/null
@@ -208,7 +218,7 @@ say "$STAGE  (signed bundle $APP, network=full, system grant, daemon lane as nav
     $PB/opifex install /root/fetcher-bundle
     $PB/portcullis policy grant --system $APP
     pkill -f 'portcullisd --socket $PSOCK' || true; rm -f $PSOCK
-    $PB/portcullisd --socket $PSOCK > /root/fetchcheck/pd.log 2>&1 &
+    daemon -f -o /root/fetchcheck/pd.log $PB/portcullisd --socket $PSOCK </dev/null
     sleep 2; pgrep -f 'portcullisd --socket $PSOCK' >/dev/null
     cp $PB/portcullis /home/navtest/portcullis && chown navtest /home/navtest/portcullis" > "$FIX/install.log" 2>&1 \
     || die "install fetcher bundle: $(tail -3 "$FIX/install.log")"

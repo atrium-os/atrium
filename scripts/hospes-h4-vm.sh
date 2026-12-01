@@ -27,7 +27,7 @@ case "$ARCH" in
     aarch64|arm64) ARCH=aarch64; T=aarch64-unknown-freebsd; A=aarch64; KT=arm64; DEBARCH=arm64; VMDIR="${VMDIR:-$HOME/atrium-vm}" ;;
     *) ARCH=amd64; T=x86_64-unknown-freebsd; A=x86_64; KT=amd64; DEBARCH=amd64; VMDIR="${VMDIR:-$HOME/atrium-vm-amd64}" ;;
 esac
-S="$VMDIR/sysroot"
+S="${SYSROOT:-$VMDIR/sysroot}"
 TU=$(echo "$T" | tr - _)
 V="$ROOT/scripts/vssh"
 PUB=1.2.3.100
@@ -102,7 +102,7 @@ EOF
 pkill -f "$FIX/relay.py" 2>/dev/null || true
 python3 -I "$FIX/relay.py" "$FIX" "https://$PROXY/no_auth" > "$FIX/relay.log" 2>&1 &
 RELAY=$!
-trap 'kill $RELAY 2>/dev/null' EXIT INT TERM
+trap '[ -n "${RELAY:-}" ] && kill "$RELAY" 2>/dev/null || true' EXIT INT TERM
 sleep 1
 kill -0 "$RELAY" 2>/dev/null || die "relay: $(cat "$FIX/relay.log")"
 
@@ -123,6 +123,7 @@ if [ -f "$VMDIR/vaahana.pid" ] && kill -0 "$(cat "$VMDIR/vaahana.pid" 2>/dev/nul
 fi
 VAAHANA_EXTRA="--net-cidr 1.2.3.0/24,host=1.2.3.2 --guestfwd $PUB:443:127.0.0.1:18445" \
     ARCH=$ARCH sh "$ROOT/scripts/cloud-vm.sh" up >&2 || die "boot"
+export VSSH_CONNECT_TIMEOUT="${VSSH_CONNECT_TIMEOUT:-30}"
 if [ "$("$V" 'sysctl -n kern.bootfile' | tr -d '\r')" != /boot/kernel.atrium/kernel ]; then
     ARCH=$ARCH sh "$ROOT/scripts/hospes-k1-vm.sh" kernel >&2 || die "fork kernel"
 fi
@@ -135,15 +136,50 @@ sh "$ROOT/scripts/hospes-build.sh" cdm "$T" >/dev/null || die "hospes-cdm cross-
 (cd "$ROOT/atrium-player" && env PKG_CONFIG_ALLOW_CROSS=1 PKG_CONFIG_SYSROOT_DIR="$S" PKG_CONFIG_LIBDIR="$S/usr/local/libdata/pkgconfig" \
     "CC_$TU=clang --target=$T --sysroot=$S" "CFLAGS_$TU=-I$S/usr/local/include" RUSTFLAGS="$X -C link-arg=-L$S/usr/local/lib" \
     cargo build --release --target "$T" -p atrium-player -p atrium-player-decode --bins --example atrium-player-bundle-launch >&2) || die "player cross-build (disk full?)"
-export "CC_$TU=clang" "AR_$TU=llvm-ar" "CFLAGS_$TU=--target=$T --sysroot=$S"
+AR_X=$(command -v llvm-ar || ls /opt/homebrew/opt/llvm/bin/llvm-ar /usr/local/opt/llvm/bin/llvm-ar 2>/dev/null | head -1)
+export "CC_$TU=clang" "AR_$TU=${AR_X:-llvm-ar}" "CFLAGS_$TU=--target=$T --sysroot=$S"
 (cd "$ROOT/navigator-fetch" && RUSTFLAGS="$X" cargo build --quiet --release --target "$T" -Z build-std=std,panic_abort --bin nuntiusd >&2) || die "nuntiusd cross-build"
 (cd "$ROOT/nuntius" && RUSTFLAGS="$X" cargo build --quiet --release --target "$T" -Z build-std=std,panic_abort --example fetcher-standin >&2) || die "fetcher-standin cross-build"
 
 if [ "${JAILED:-0}" = 1 ]; then
     # The Portcullis stack (portcullisd, jaild, opifex) as the system runs it.
     (cd "$ROOT/portcullis" && TESSERA_CORE_LIB="$ROOT/atrium-tessera/core" RUSTFLAGS="$X" \
-        cargo build --quiet --release --target "$T") >&2 || die "portcullis cross-build"
-    TARGET=$T sh "$ROOT/scripts/deploy-portcullis.sh" 2>&1 | grep -v -e '^warning' -e '^ *|' -e '^ \+= ' | tail -2 >&2
+        cargo build --quiet --release --target "$T" \
+        -p jaild -p atrium-volumes -p portcullisd -p portcullis-cli -p opifex) >&2 || die "portcullis cross-build"
+    deploy_portcullis() {
+        if [ "${VM_SSH_PORT:-2222}" = 2222 ]; then
+            CROSS_RUSTFLAGS="$X" TARGET=$T sh "$ROOT/scripts/deploy-portcullis.sh"
+            return
+        fi
+        _real_ssh=$(command -v ssh); _real_scp=$(command -v scp)
+        _dpwrap=$(mktemp -d "${TMPDIR:-/tmp}/dpwrap.XXXXXX") || return 1
+        cat > "$_dpwrap/ssh" <<EOF
+#!/bin/sh
+prev=
+for a do
+    shift
+    if [ "\$prev" = -p ] && [ "\$a" = 2222 ]; then set -- "\$@" "${VM_SSH_PORT}"; prev=
+    else set -- "\$@" "\$a"; prev=\$a; fi
+done
+exec "$_real_ssh" "\$@"
+EOF
+        cat > "$_dpwrap/scp" <<EOF
+#!/bin/sh
+prev=
+for a do
+    shift
+    if [ "\$prev" = -P ] && [ "\$a" = 2222 ]; then set -- "\$@" "${VM_SSH_PORT}"; prev=
+    else set -- "\$@" "\$a"; prev=\$a; fi
+done
+exec "$_real_scp" "\$@"
+EOF
+        chmod +x "$_dpwrap/ssh" "$_dpwrap/scp"
+        PATH="$_dpwrap:$PATH" CROSS_RUSTFLAGS="$X" TARGET=$T sh "$ROOT/scripts/deploy-portcullis.sh"
+        _dprc=$?
+        rm -rf "$_dpwrap"
+        return "$_dprc"
+    }
+    deploy_portcullis 2>&1 | grep -v -e '^warning' -e '^ *|' -e '^ \+= ' | tail -2 >&2
 fi
 
 # ---- copy and run -------------------------------------------------------------------

@@ -86,16 +86,52 @@ echo "=== cross-build"
 # llvm-ar is Homebrew's on the Mac, where it isn't on PATH.
 AR_X=$(command -v llvm-ar || ls /opt/homebrew/opt/llvm/bin/llvm-ar /usr/local/opt/llvm/bin/llvm-ar 2>/dev/null | head -1)
 export CC_aarch64_unknown_freebsd=clang AR_aarch64_unknown_freebsd="${AR_X:-llvm-ar}"
-export CFLAGS_aarch64_unknown_freebsd="--target=aarch64-unknown-freebsd --sysroot=$VMDIR/sysroot"
+export CFLAGS_aarch64_unknown_freebsd="--target=aarch64-unknown-freebsd --sysroot=${SYSROOT:-$VMDIR/sysroot}"
+export CC_x86_64_unknown_freebsd=clang AR_x86_64_unknown_freebsd="${AR_X:-llvm-ar}"
+export CFLAGS_x86_64_unknown_freebsd="--target=x86_64-unknown-freebsd --sysroot=${SYSROOT:-$VMDIR/sysroot}"
 (cd "$ROOT/portcullis" && TESSERA_CORE_LIB="$ROOT/atrium-tessera/core" RUSTFLAGS="$CROSS_RUSTFLAGS" \
-    cargo build -q --release --target "$TARGET") || die "portcullis cross-build"
+    cargo build -q --release --target "$TARGET" \
+    -p jaild -p atrium-volumes -p portcullisd -p portcullis-cli -p opifex) || die "portcullis cross-build"
 (cd "$ROOT/navigator-fetch" && RUSTFLAGS="$CROSS_RUSTFLAGS" cargo build -q --release \
     --target "$TARGET" -Z build-std=std,panic_abort --bin nuntiusd) || die "nuntiusd cross-build"
 T="$ROOT/portcullis/target/$TARGET/release"
 ND="$ROOT/navigator-fetch/target/$TARGET/release/nuntiusd"
 
 echo "=== deploy"
-sh "$ROOT/scripts/deploy-portcullis.sh" 2>&1 | grep -v -e '^warning' -e '^ *|' -e '^ \+= ' | tail -3
+deploy_portcullis() {
+    if [ "${VM_SSH_PORT:-2222}" = 2222 ]; then
+        sh "$ROOT/scripts/deploy-portcullis.sh"
+        return
+    fi
+    _real_ssh=$(command -v ssh); _real_scp=$(command -v scp)
+    _dpwrap=$(mktemp -d "${TMPDIR:-/tmp}/dpwrap.XXXXXX") || return 1
+    cat > "$_dpwrap/ssh" <<EOF
+#!/bin/sh
+prev=
+for a do
+    shift
+    if [ "\$prev" = -p ] && [ "\$a" = 2222 ]; then set -- "\$@" "${VM_SSH_PORT}"; prev=
+    else set -- "\$@" "\$a"; prev=\$a; fi
+done
+exec "$_real_ssh" "\$@"
+EOF
+    cat > "$_dpwrap/scp" <<EOF
+#!/bin/sh
+prev=
+for a do
+    shift
+    if [ "\$prev" = -P ] && [ "\$a" = 2222 ]; then set -- "\$@" "${VM_SSH_PORT}"; prev=
+    else set -- "\$@" "\$a"; prev=\$a; fi
+done
+exec "$_real_scp" "\$@"
+EOF
+    chmod +x "$_dpwrap/ssh" "$_dpwrap/scp"
+    PATH="$_dpwrap:$PATH" sh "$ROOT/scripts/deploy-portcullis.sh"
+    _dprc=$?
+    rm -rf "$_dpwrap"
+    return "$_dprc"
+}
+deploy_portcullis 2>&1 | grep -v -e '^warning' -e '^ *|' -e '^ \+= ' | tail -3
 for b in portcullisd portcullis opifex; do
     h=$(sha256sum "$T/$b" 2>/dev/null || shasum -a 256 "$T/$b"); h=${h%% *}
     [ "$h" = "$(V "sha256 -q /usr/local/bin/$b" | tr -d '\r')" ] || die "/usr/local/bin/$b is not the build just made"
@@ -107,7 +143,7 @@ ID=org.atrium.c4hello
 ARCHN=$( [ "$ARCH" = amd64 ] && echo amd64 || echo aarch64 )
 V "pkill -x opifexd; rm -rf $B /var/db/atrium/opifex /var/lib/atrium/opifex /var/lib/atrium/apps/$ID; mkdir -p $B"
 for f in "$T/opifexd" "$T/opifex-check" "$T/opifex-fetch" "$ND" "$FIX/ca.pem" "$ROOT/scripts/nuntius-bundle.sh" "$ROOT/scripts/opifex-fetch-bundle.sh"; do
-    scp -q $K -P 2222 "$f" root@localhost:$B/ || die "copy $f"
+    scp -q $K -P "${VM_SSH_PORT:-2222}" "$f" root@localhost:$B/ || die "copy $f"
 done
 V 'sh -s' <<EOS || die "setup"
 set -e
@@ -169,8 +205,8 @@ ok "portcullisd, Nuntius (trusting the fixture CA), the fetcher bundle, opifexd"
 # serve <dir in the guest>: what the "web" serves as /catalog/, plus the archives.
 serve() {
     rm -rf "$FIX/web/catalog"
-    scp -q -r $K -P 2222 "root@localhost:$B/$1" "$FIX/web/catalog" || die "copy the catalog"
-    for v in 1.0 1.1; do V "test -f $B/$v.insula" && scp -q $K -P 2222 "root@localhost:$B/$v.insula" "$FIX/web/" ; done
+    scp -q -r $K -P "${VM_SSH_PORT:-2222}" "root@localhost:$B/$1" "$FIX/web/catalog" || die "copy the catalog"
+    for v in 1.0 1.1; do V "test -f $B/$v.insula" && scp -q $K -P "${VM_SSH_PORT:-2222}" "root@localhost:$B/$v.insula" "$FIX/web/" ; done
     true
 }
 Q() { V "cd $B && OPIFEX_SOCKET=$B/opifex.sock opifex $* 2>&1"; }

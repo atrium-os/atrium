@@ -47,9 +47,9 @@ WAIT="${WAIT:-120}"
 GAP="${GAP:-20}"
 KEY="$HOME/.ssh/fresco_bsd_ed25519"
 SSHOPT="-i $KEY -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
-g() { ssh $SSHOPT -o ConnectTimeout=30 -p 2222 root@localhost "$@"; }
-put() { scp $SSHOPT -P 2222 -q "$1" "root@localhost:$2"; }
-get() { scp $SSHOPT -P 2222 -q "root@localhost:$1" "$2"; }
+g() { ssh $SSHOPT -o ConnectTimeout=30 -p "${VM_SSH_PORT:-2222}" root@localhost "$@"; }
+put() { scp $SSHOPT -P "${VM_SSH_PORT:-2222}" -q "$1" "root@localhost:$2"; }
+get() { scp $SSHOPT -P "${VM_SSH_PORT:-2222}" -q "root@localhost:$1" "$2"; }
 FIX="$VMDIR/navfix"
 PUB=1.2.3.100
 SITES="atlas.example old-atlas.example"
@@ -138,6 +138,7 @@ VAAHANA_EXTRA="--net-cidr 1.2.3.0/24,host=1.2.3.2 --guestfwd $PUB:80:127.0.0.1:1
 if [ -f "$VMDIR/vaahana.pid" ] && kill -0 "$(cat "$VMDIR/vaahana.pid" 2>/dev/null || true)" 2>/dev/null; then
     vargs=$(ps -o args= -p "$(cat "$VMDIR/vaahana.pid")" 2>/dev/null || true)
     printf '%s\n' "$vargs" | grep -q -- "--guestfwd $PUB:80:127.0.0.1:18081" \
+        && printf '%s\n' "$vargs" | grep -q -- "--guestfwd $PUB:443:127.0.0.1:18444" \
         || die "the VM is running without this fixture network: sh scripts/cloud-vm.sh down"
 fi
 if [ "$PORTAL_LAN" = 1 ]; then
@@ -187,7 +188,8 @@ if [ "${BUILD:-1}" = 1 ]; then
     # The whole portcullis workspace: deploy-portcullis.sh deploys only
     # missing binaries, and would otherwise leave a stale portcullisd.
     (cd "$ROOT/portcullis" && TESSERA_CORE_LIB="$ROOT/atrium-tessera/core" RUSTFLAGS="$CROSS_RUSTFLAGS" \
-        cargo build -q --release --target "$TARGET") || die "portcullis cross-build"
+        cargo build -q --release --target "$TARGET" \
+        -p jaild -p atrium-volumes -p portcullisd -p portcullis-cli -p opifex) || die "portcullis cross-build"
     # atrium-net's network-portal socket, a stand-in (the sign-in window).
     (cd "$ROOT/portcullis" && TESSERA_CORE_LIB="$ROOT/atrium-tessera/core" RUSTFLAGS="$CROSS_RUSTFLAGS" \
         cargo build -q --release --target "$TARGET" -p portcullisd --example portal_standin) || die "portal_standin"
@@ -213,7 +215,40 @@ NETCONF=$S/pstand
 [ "$PORTAL_LAN" = 1 ] && NETCONF=/tmp/atrium-net/sockets
 # The portcullisd this script started last time holds its binary (ETXTBSY).
 g "pkill -x portcullisd; sleep 1; true"
-sh "$ROOT/scripts/deploy-portcullis.sh" 2>&1 | grep -v -e '^warning' -e '^ *|' -e '^ \+= ' | tail -2
+deploy_portcullis() {
+    if [ "${VM_SSH_PORT:-2222}" = 2222 ]; then
+        sh "$ROOT/scripts/deploy-portcullis.sh"
+        return
+    fi
+    _real_ssh=$(command -v ssh); _real_scp=$(command -v scp)
+    _dpwrap=$(mktemp -d "${TMPDIR:-/tmp}/dpwrap.XXXXXX") || return 1
+    cat > "$_dpwrap/ssh" <<EOF
+#!/bin/sh
+prev=
+for a do
+    shift
+    if [ "\$prev" = -p ] && [ "\$a" = 2222 ]; then set -- "\$@" "${VM_SSH_PORT}"; prev=
+    else set -- "\$@" "\$a"; prev=\$a; fi
+done
+exec "$_real_ssh" "\$@"
+EOF
+    cat > "$_dpwrap/scp" <<EOF
+#!/bin/sh
+prev=
+for a do
+    shift
+    if [ "\$prev" = -P ] && [ "\$a" = 2222 ]; then set -- "\$@" "${VM_SSH_PORT}"; prev=
+    else set -- "\$@" "\$a"; prev=\$a; fi
+done
+exec "$_real_scp" "\$@"
+EOF
+    chmod +x "$_dpwrap/ssh" "$_dpwrap/scp"
+    PATH="$_dpwrap:$PATH" sh "$ROOT/scripts/deploy-portcullis.sh"
+    _dprc=$?
+    rm -rf "$_dpwrap"
+    return "$_dprc"
+}
+deploy_portcullis 2>&1 | grep -v -e '^warning' -e '^ *|' -e '^ \+= ' | tail -2
 for b in portcullisd portcullis opifex; do
     [ "$(sha256sum "$ROOT/portcullis/target/$R/$b" | cut -d' ' -f1)" = "$(g "sha256 -q /usr/local/bin/$b" | tr -d '\r')" ] \
         || die "/usr/local/bin/$b is not the build just made"
