@@ -143,6 +143,11 @@ mod desktop {
         let quiet_path = praeco::quiet::path_from_env("SHELF_QUIET_POLICY");
         let praeco_path = path.clone();
         let user = portcullis_peer::current_username().unwrap_or_default();
+        let persona_filter = match std::env::var("SHELF_PERSONA").ok().as_deref() {
+            Some("personal") => Some(None),
+            Some(p) if portcullis_peer::valid_person_persona(p) => Some(Some(p.to_owned())),
+            _ => None,
+        };
         let (tx, rx) = mpsc::channel();
         let listen_path = path.clone();
         let listen_tx = tx.clone();
@@ -159,7 +164,10 @@ mod desktop {
         };
         let mut window = Window::open(&desc)?;
         let dirty = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let mut initial = Shelf::new(user);
+        let mut initial = match persona_filter {
+            Some(p) => Shelf::for_persona(user, p),
+            None => Shelf::new(user),
+        };
         initial.refresh_seat(&seat_path);
         initial.refresh_quiet(quiet_path.as_deref(), LocalClock::now_local());
         let shelf = Mutable::with_dirty(initial, dirty.clone());
@@ -202,7 +210,9 @@ mod desktop {
                         s.refresh_seat(&seat_path);
                     }
                     ShelfInput::Reminder(n) => {
-                        let _ = s.posted_reminder(n, now());
+                        let id = n.id;
+                        let outcome = s.posted_reminder(n, now());
+                        eprintln!("forum-shelf: reminder {id} -> {outcome:?}");
                     }
                 }
                 changed = true;
@@ -224,19 +234,35 @@ mod desktop {
                 snoozed.set(None);
                 // Snooze is strictly refused while locked or off the active seat.
                 if s.seat_state.is_unlocked() {
-                    if let forum_shelf::SnoozeOutcome::Snoozed { .. } =
-                        s.snooze_reminder(req.id, req.duration_secs, now())
-                    {
+                    let outcome = s.snooze_reminder(req.id, req.duration_secs, now());
+                    eprintln!("forum-shelf: snooze {} -> {outcome:?}", req.id);
+                    if let forum_shelf::SnoozeOutcome::Snoozed { .. } = outcome {
                         let praeco = praeco_path.clone();
                         std::thread::spawn(move || {
-                            let _ = praeco::reminders::snooze(
+                            match praeco::reminders::snooze(
                                 Path::new(&praeco),
                                 req.id,
                                 req.duration_secs,
-                            );
+                            ) {
+                                Ok(status::OK) => {
+                                    eprintln!("forum-shelf: snooze {} forwarded to praecod", req.id);
+                                }
+                                Ok(st) => {
+                                    eprintln!(
+                                        "forum-shelf: praecod refused snooze {} (status {st})",
+                                        req.id
+                                    );
+                                }
+                                Err(e) => eprintln!("forum-shelf: snooze {}: {e}", req.id),
+                            }
                         });
                         changed = true;
                     }
+                } else {
+                    eprintln!(
+                        "forum-shelf: snooze {} refused locally (seat {:?})",
+                        req.id, s.seat_state
+                    );
                 }
             }
             if let Some(id) = dismissed.get_cloned() {

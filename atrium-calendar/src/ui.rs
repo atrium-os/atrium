@@ -557,6 +557,9 @@ impl View for Planner {
                     Action::ReminderPage(Some(page + 1)),
                 );
             }
+            Label::new(self.status.get_cloned())
+                .at(18., 530.)
+                .render(ctx);
             return;
         }
         self.button(ctx, 531., 5., 150., "Import .ics…", Action::PickImport);
@@ -838,7 +841,7 @@ pub fn run() -> io::Result<()> {
         usize,
         Option<atrium_calendar::store::meeting_changes::ChangeDetail>,
     );
-    let (review_tx, review_rx) = mpsc::sync_channel(1);
+    let (review_tx, review_rx) = mpsc::sync_channel(4);
     let (changes_tx, changes_rx) = mpsc::channel::<(Option<Uuid>, Result<ReviewPoll, String>)>();
     let (poll_changes, requests) = mpsc::sync_channel(1);
     let path = socket.clone();
@@ -982,7 +985,7 @@ pub fn run() -> io::Result<()> {
                 .import
                 .set(Some(result.unwrap_or_else(Screen::Problem)));
         }
-        if let Ok(review) = review_rx.try_recv() {
+        while let Ok(review) = review_rx.try_recv() {
             if planner.reminder_review.get_cloned() != review {
                 planner.reminder_review.set(review);
             }
@@ -1307,6 +1310,9 @@ pub fn run() -> io::Result<()> {
                         form.results = None;
                         planner.search.set(Some(form));
                     }
+                    planner.status.set(e);
+                }
+                Err(e) if matches!(action, Action::SnoozeReminder { .. }) => {
                     planner.status.set(e);
                 }
                 Err(e) => {

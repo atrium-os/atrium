@@ -417,9 +417,14 @@ impl Planner {
             );
             return;
         }
-        if whole && edit.kind == Kind::Weekly {
-            if let Some(page) = self.data.get_cloned() {
-                let series_enabled = page.series_reminder_enabled(edit.id);
+        let series_id = match edit.kind {
+            Kind::Weekly => Some(edit.id),
+            Kind::Occurrence { series, .. } => Some(series),
+            _ => None,
+        };
+        if whole {
+            if let (Some(series_id), Some(page)) = (series_id, self.data.get_cloned()) {
+                let series_enabled = page.series_reminder_enabled(series_id);
                 self.button(
                     ctx,
                     345.,
@@ -432,7 +437,7 @@ impl Planner {
                     },
                     Action::SetSeriesReminder {
                         revision: edit.revision,
-                        id: edit.id,
+                        id: series_id,
                         from_date: edit.shown,
                         enabled: !series_enabled,
                     },

@@ -167,23 +167,29 @@ case "${2-}" in
         # checked by the installed parse worker in Mail's jail (no window).
         root=$(jls -j "$mail_jail" path)
         uid=$(stat -f %u "$mail_folder/index.redb")
-        fixture=/tmp/rsvp-weekly-move
-        rm -rf "$root$fixture"
-        install -d -o "$uid" -g "$uid" "$root$fixture"
+        install -d -m 1777 "$root/tmp"
+        fixture_dir=$(mktemp -d "$root/tmp/rsvp-weekly-move.XXXXXX")
+        chown "$uid:$uid" "$fixture_dir"
+        fixture=${fixture_dir#"$root"}
         install -m 0555 invitation_probe "$root/bin/invitation-probe"
         jexec -u "$(id -nu "$uid")" "$mail_jail" /bin/invitation-probe weekly-move "$fixture" /bin/mail-parse-jail
         exit 0 ;;
     response-window|range-window|group-window|skip-window|occurrence-window|response-deliver|response-result)
         root=$(jls -j "$mail_jail" path)
         uid=$(stat -f %u "$mail_folder/index.redb")
-        fixture=/tmp/rsvp-fixture
         case "$2" in
             response-window|range-window|group-window|skip-window|occurrence-window)
                 case "$2" in skip-window) mode=during-weekly-skip ;; group-window) mode=during-group-cancellation ;; occurrence-window) mode=during-occurrence ;; range-window) mode=during-range-cancellation ;; *) mode=during-confirmation ;; esac
-                install -d -o "$uid" -g "$uid" "$root$fixture"
+                install -d -m 1777 "$root/tmp"
+                fixture_dir=$(mktemp -d "$root/tmp/rsvp-fixture.XXXXXX")
+                chown "$uid:$uid" "$fixture_dir"
+                fixture=${fixture_dir#"$root"}
+                printf '%s\n' "$fixture" >"$D/current-rsvp-fixture"
                 install -m 0555 invitation_probe "$root/bin/invitation-probe"
                 daemon -f -o "$D/response-probe.log" jexec -u "$(id -nu "$uid")" "$mail_jail" /bin/invitation-probe "$mode" "$fixture" /bin/mail-parse-jail ;;
-            response-deliver) touch "$root$fixture/deliver" ;;
+            response-deliver)
+                fixture=$(cat "$D/current-rsvp-fixture")
+                touch "$root$fixture/deliver" ;;
             response-result)
                 for i in $(jot 30); do
                     if grep -q 'PASS live confirmation' response-probe.log; then cat response-probe.log; exit 0; fi
@@ -218,7 +224,7 @@ install -m 0644 jaild.policy.toml /etc/atrium/jaild.policy.toml
 service atrium-jaild restart
 pw useradd "$person" -m -d "$home" -s /bin/sh
 sh calendar-bundle.sh ./atrium-calendar ./fastid ./atrium.toml /root/of-key.pem
-mkdir -p /atrium/sockets/portcullis /atrium/sockets/fresco /atrium/sockets/notify
+mkdir -p /atrium/sockets/portcullis /atrium/sockets/fresco /atrium/sockets/notify /atrium/sockets/limen
 for socket in "$psock" "$fsock"; do
     if sockstat -ul | grep -Fq "$socket"; then echo "socket in use: $socket" >&2; exit 1; fi
     [ ! -S "$socket" ] || unlink "$socket"
