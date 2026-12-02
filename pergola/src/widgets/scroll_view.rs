@@ -380,7 +380,7 @@ pub(crate) fn anchors(tree: &crate::node::NodeTree, ids: impl Iterator<Item = No
             if h <= 0.0 || y + h <= top {
                 continue;
             }
-            let text = para || matches!(node, Node::Text { .. } | Node::Glyphs { .. } | Node::Image { .. });
+            let text = para || matches!(node, Node::Text { .. } | Node::Glyphs { .. } | Node::Image { .. } | Node::ImageXf { .. });
             let better = match best {
                 None => true,
                 Some((bt, by, _)) => (text && !bt) || (text == bt && y < by),

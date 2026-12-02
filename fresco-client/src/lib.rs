@@ -37,7 +37,7 @@ use fresco_protocol::{
     TextureDesc, TextureFormat,
     SceneFrameBeginPayload, SceneFrameEndPayload,
     SceneNodeSetPayload, SceneNodeClearPayload,
-    RectParams, TextureParams, PathParams, GlyphRunParams,
+    RectParams, TextureParams, TextureXfParams, PathParams, GlyphRunParams,
     WindowCreatePayload, WindowDestroyPayload, WindowSetTitlePayload,
     WindowSetHintsPayload, WindowRequestClosePayload, WindowPresentPayload,
     WindowPresentDamagePayload, WindowHints,
@@ -537,6 +537,14 @@ impl Connection {
         -> io::Result<()>
     {
         self.scene_node_set(node_id, scene_ops::ATRIUM_CORE_TEXTURE, &params)
+    }
+
+    /// Convenience: install a transformed texture node (atrium-core TEXTURE_XF op:
+    /// 2×3 affine transform, UV sub-rect, opacity, and optional clip).
+    pub fn scene_node_texture_xf(&mut self, node_id: u32, params: TextureXfParams)
+        -> io::Result<()>
+    {
+        self.scene_node_set(node_id, scene_ops::ATRIUM_CORE_TEXTURE_XF, &params)
     }
 
     /// Convenience: install a path node (atrium-core PATH op — rotated

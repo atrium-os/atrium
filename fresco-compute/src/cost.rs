@@ -27,7 +27,7 @@ pub const FAR_OVER: u64 = 1 << 31;
 pub fn weight(kind: u32) -> u64 {
     match kind {
         KIND_FILL | crate::KIND_PUSH_MASK => 4,
-        KIND_TEXTURE | KIND_PUSH | KIND_POP => 2,
+        KIND_TEXTURE | crate::KIND_TEXTURE_XF | KIND_PUSH | KIND_POP => 2,
         _ => 1,
     }
 }

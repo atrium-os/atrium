@@ -619,7 +619,7 @@ fn build(
                 )
                 .ok()
         }
-        Node::Rect { .. } | Node::Path { .. } | Node::Glyphs { .. } | Node::Fill(_) | Node::Image { .. } => {
+        Node::Rect { .. } | Node::Path { .. } | Node::Glyphs { .. } | Node::Fill(_) | Node::Image { .. } | Node::ImageXf { .. } => {
             let r = node.rect();
             style.size = Size { width: dim(r.size.w), height: dim(r.size.h) };
             taffy.new_leaf(style).ok()

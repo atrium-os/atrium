@@ -182,6 +182,8 @@ fn node_ops(st: &WindowSceneState, id: u32) -> Vec<(u32, Vec<u8>)> {
         ops.push((scene_ops::ATRIUM_CORE_RECT, enc(encode(p))));
     } else if let Some(p) = st.texture_nodes.get(&id) {
         ops.push((scene_ops::ATRIUM_CORE_TEXTURE, enc(encode(p))));
+    } else if let Some(p) = st.texture_xf_nodes.get(&id) {
+        ops.push((scene_ops::ATRIUM_CORE_TEXTURE_XF, enc(encode(p))));
     } else if let Some(p) = st.path_nodes.get(&id) {
         ops.push((scene_ops::ATRIUM_CORE_PATH, enc(encode(p))));
     } else if let Some(p) = st.glyph_run_nodes.get(&id) {
@@ -208,6 +210,7 @@ fn all_nodes(st: &WindowSceneState) -> HashSet<u32> {
     let mut ids = HashSet::new();
     ids.extend(st.rect_nodes.keys());
     ids.extend(st.texture_nodes.keys());
+    ids.extend(st.texture_xf_nodes.keys());
     ids.extend(st.path_nodes.keys());
     ids.extend(st.glyph_run_nodes.keys());
     ids.extend(st.fill_nodes.keys());
@@ -223,6 +226,7 @@ fn all_nodes(st: &WindowSceneState) -> HashSet<u32> {
 fn window_slots(st: &WindowSceneState, scene: &SceneState) -> HashSet<u32> {
     let mut s: HashSet<u32> = st.slot_table.keys().copied().collect();
     s.extend(st.texture_nodes.values().map(|t| t.slot_id));
+    s.extend(st.texture_xf_nodes.values().map(|t| t.slot_id));
     for r in st.glyph_run_nodes.values() {
         s.insert(r.atlas_slot_id);
         s.insert(fresco_protocol::color_atlas_slot(r.atlas_slot_id));

@@ -111,6 +111,9 @@ impl Surface for LogSurface {
             Node::Image { rect, image } => println!(
                 "  set  id={:>3}  {at:<8} Image ({:>4.0},{:>4.0} {:>4.0}×{:>4.0}) {image:?}", id.0, rect.x(), rect.y(), rect.w(), rect.h(),
             ),
+            Node::ImageXf { image, w, h, uv_rect, opacity, .. } => println!(
+                "  set  id={:>3}  {at:<8} ImageXf ({:>4.0}×{:>4.0}) uv={uv_rect:?} op={opacity:.2} {image:?}", id.0, w, h,
+            ),
             Node::Glyphs { origin, face, size, glyphs, .. } => println!(
                 "  set  id={:>3}  {at:<8} Glyphs ({:>4.0},{:>4.0}) {face:?} {size:.1}px ×{}",
                 id.0, origin.x, origin.y, glyphs.len(),
@@ -976,6 +979,30 @@ impl Surface for FrescoSurface {
                 let (x, y, w, h) = self.place_rect(id.0, node, group, order, *rect);
                 self.conn.scene_node_texture(id.0, fresco_protocol::TextureParams { x, y, w, h, slot_id: slot })?;
             }
+            Node::ImageXf { image, transform, w, h, uv_rect, opacity, clip } => {
+                let sx = transform[0].hypot(transform[1]);
+                let sy = transform[2].hypot(transform[3]);
+                let d = image.pick_for(crate::geom::Size::new(*w * sx, *h * sy), k).data();
+                let slot = IMAGE_SLOT_BIT | d.id;
+                let [a, b, c, dd, e, f] = *transform;
+                let params = fresco_protocol::TextureXfParams {
+                    slot_id: slot,
+                    transform: [a, b, c, dd, e * k, f * k],
+                    w: *w * k,
+                    h: *h * k,
+                    uv_rect: *uv_rect,
+                    opacity: *opacity,
+                    clip: clip.map(|[x0, y0, x1, y1]| [x0 * k, y0 * k, x1 * k, y1 * k]),
+                };
+                if params.validate().is_err() {
+                    return self.conn.scene_node_clear(id.0);
+                }
+                if self.images.insert(d.id) {
+                    let hash = self.conn.upload_blob(&d.rgba)?;
+                    self.conn.slot_set_texture(slot, hash, d.width, d.height, fresco_protocol::TextureFormat::Rgba8UnormSrgb)?;
+                }
+                self.conn.scene_node_texture_xf(id.0, params)?;
+            }
             Node::Glyphs { origin, face, size, color, glyphs, turn } => {
                 let params = self.glyph_run(*origin, face, *size, *color, glyphs)?;
                 self.conn.scene_node_glyph_run(id.0, params)?;
@@ -1462,4 +1489,129 @@ mod tests {
         assert_eq!((ops[0].0, ops[0].1), (51, scene_ops::ATRIUM_CORE_FILL));
     }
 
+    #[test]
+    fn image_xf_emits_wire_op_dedups_slot_and_diffs() {
+        use std::os::unix::net::UnixStream;
+        use fresco_protocol::{control, scene_ops, SceneNodeClearPayload, SceneNodeSetPayload, TextureXfParams};
+        use super::{commit, FrescoSurface, IMAGE_SLOT_BIT};
+        use crate::geom::Rect;
+        use crate::node::{diff, Image, Node, NodeTree};
+
+        let (a, b) = UnixStream::pair().unwrap();
+        let conn = fresco_client::Connection::wrap(a).unwrap();
+        let mut s = FrescoSurface::new(conn, 1);
+        s.scale = 2.0;
+
+        // Run peer on a thread so aqueduct's synchronous CAS UPLOAD_ACK replies while commit() runs.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let peer_thread = std::thread::spawn(move || {
+            let mut peer = aqueduct::Connection::wrap(b).unwrap();
+            for _ in 0..3 {
+                let mut slot_sets = 0usize;
+                let mut xf_sets: Vec<(u32, TextureXfParams)> = Vec::new();
+                let mut clears: Vec<u32> = Vec::new();
+                loop {
+                    let m = peer.recv_message().unwrap();
+                    match m.op {
+                        control::OP_SCENE_FRAME_END => break,
+                        control::OP_SLOT_SET => slot_sets += 1,
+                        control::OP_SCENE_NODE_SET => {
+                            let p: SceneNodeSetPayload = postcard::from_bytes(&m.payload).unwrap();
+                            if p.op_id == scene_ops::ATRIUM_CORE_TEXTURE_XF {
+                                let xf: TextureXfParams = postcard::from_bytes(&p.params).unwrap();
+                                xf_sets.push((p.node_id, xf));
+                            }
+                        }
+                        control::OP_SCENE_NODE_CLEAR => {
+                            let p: SceneNodeClearPayload = postcard::from_bytes(&m.payload).unwrap();
+                            clears.push(p.node_id);
+                        }
+                        _ => {}
+                    }
+                }
+                tx.send((slot_sets, xf_sets, clears)).unwrap();
+            }
+        });
+
+        let img = Image::new(2, 2, vec![255u8; 2 * 2 * 4]);
+        let node1 = Node::ImageXf {
+            image: img.clone(),
+            transform: [0.0, 1.0, -1.0, 0.0, 40.0, 10.0],
+            w: 20.0,
+            h: 10.0,
+            uv_rect: [0.25, 0.25, 0.75, 0.75],
+            opacity: 0.5,
+            clip: Some([5.0, 6.0, 50.0, 40.0]),
+        };
+
+        // 1. Initial emission uploads slot once and scales w/h/translation/clip by 2.0 while keeping linear 2×2 unitless.
+        let mut t1 = NodeTree::new();
+        let id1 = t1.insert(None, node1.clone());
+        let deltas1 = diff(&NodeTree::new(), &t1);
+        commit(&mut s, &deltas1).unwrap();
+        let (slot_sets, xf_sets, clears) = rx.recv().unwrap();
+        assert_eq!(slot_sets, 1);
+        assert!(clears.is_empty());
+        assert_eq!(xf_sets.len(), 1);
+        let (nid, p) = xf_sets[0];
+        assert_eq!(nid, id1.0);
+        assert_eq!(p.slot_id, IMAGE_SLOT_BIT | img.data().id);
+        assert_eq!(p.transform, [0.0, 1.0, -1.0, 0.0, 80.0, 20.0]);
+        assert_eq!((p.w, p.h), (40.0, 20.0));
+        assert_eq!(p.uv_rect, [0.25, 0.25, 0.75, 0.75]);
+        assert_eq!(p.opacity, 0.5);
+        assert_eq!(p.clip, Some([10.0, 12.0, 100.0, 80.0]));
+
+        // 2. Identical tree emits zero deltas.
+        assert!(diff(&t1, &t1).is_empty());
+
+        // 3. Updating opacity re-emits ATRIUM_CORE_TEXTURE_XF without re-uploading the slot.
+        let mut t2 = NodeTree::new();
+        let node2 = Node::ImageXf {
+            image: img.clone(),
+            transform: [0.0, 1.0, -1.0, 0.0, 40.0, 10.0],
+            w: 20.0,
+            h: 10.0,
+            uv_rect: [0.25, 0.25, 0.75, 0.75],
+            opacity: 0.75,
+            clip: Some([5.0, 6.0, 50.0, 40.0]),
+        };
+        let id2 = t2.insert(None, node2);
+        assert_eq!(id2, id1);
+        let deltas2 = diff(&t1, &t2);
+        assert_eq!(deltas2.len(), 1);
+        commit(&mut s, &deltas2).unwrap();
+        let (slot_sets, xf_sets, clears) = rx.recv().unwrap();
+        assert_eq!(slot_sets, 0);
+        assert!(clears.is_empty());
+        assert_eq!(xf_sets.len(), 1);
+        assert_eq!(xf_sets[0].1.opacity, 0.75);
+
+        // 4. Invalid (singular) ImageXf clears the node cleanly instead of sending invalid wire params.
+        let mut t3 = NodeTree::new();
+        let bad = Node::ImageXf {
+            image: img.clone(),
+            transform: [0.0; 6],
+            w: 20.0,
+            h: 10.0,
+            uv_rect: [0.25, 0.25, 0.75, 0.75],
+            opacity: 0.5,
+            clip: Some([5.0, 6.0, 50.0, 40.0]),
+        };
+        let _ = t3.insert(None, bad);
+        commit(&mut s, &diff(&t2, &t3)).unwrap();
+        let (slot_sets, xf_sets, clears) = rx.recv().unwrap();
+        assert_eq!(slot_sets, 0);
+        assert!(xf_sets.is_empty());
+        assert_eq!(clears, vec![id1.0]);
+        peer_thread.join().unwrap();
+
+        // 5. Bounds, mapped(), and to_group() behave consistently on Node::ImageXf.
+        assert_eq!(node1.rect(), Rect::new(30.0, 10.0, 10.0, 20.0));
+        let mapped = node1.mapped(2.0, 3.0, 4.0).expect("mapped");
+        let Node::ImageXf { transform: mt, w: mw, h: mh, clip: mc, .. } = mapped else { panic!("expected ImageXf") };
+        assert_eq!(mt, [0.0, 1.0, -1.0, 0.0, 83.0, 24.0]);
+        assert_eq!((mw, mh), (40.0, 20.0));
+        assert_eq!(mc, Some([13.0, 16.0, 103.0, 84.0]));
+    }
 }

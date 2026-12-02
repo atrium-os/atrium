@@ -339,7 +339,7 @@ pub fn replay(events: &[Event], viewers: usize, drop_acks: f64, seed: u64) -> Re
                         views: (0..viewers).map(|_| new_view(size.0, size.1)).collect(),
                     });
                     s.writer.update(st, &scene, size);
-                    let leaves = st.rect_nodes.len() + st.texture_nodes.len() + st.path_nodes.len() + st.glyph_run_nodes.len() + st.fill_nodes.len();
+                    let leaves = st.rect_nodes.len() + st.texture_nodes.len() + st.texture_xf_nodes.len() + st.path_nodes.len() + st.glyph_run_nodes.len() + st.fill_nodes.len();
                     rep.max_nodes = rep.max_nodes.max(leaves + st.group_nodes.len());
                     rep.max_glyph_runs = rep.max_glyph_runs.max(st.glyph_run_nodes.len());
                     let want = packed(&host, &scene, win, size);

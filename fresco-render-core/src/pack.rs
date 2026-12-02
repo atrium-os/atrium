@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use fresco_protocol::{PathParams, RectParams, TextureParams};
+use fresco_protocol::{PathParams, RectParams, TextureParams, TextureXfParams};
 use fresco_scene_server::command::envelope_frontend::EnvelopeFrontend;
 use fresco_vulkan::{
     GlyphInstance, GlyphRunBatch, GlyphRunNode, PathNode, SceneNode, TextureBatch, TextureNode, UploadRequest,
@@ -28,17 +28,20 @@ pub struct WindowFrame {
     pub rects: Vec<SceneNode>,
     pub paths: Vec<PathNode>,
     pub batches: Vec<TextureBatch>,
+    /// Transformed textured quads (`ATRIUM_CORE_TEXTURE_XF`).
+    pub texture_xfs: Vec<TextureXfParams>,
     pub glyph_batches: Vec<GlyphRunBatch>,
     /// Filled paths, in node id order (drawn after `paths`).
     pub fills: Vec<fresco_compute::fill::Fill>,
     /// The node id of each of `fills`, for reporting drops.
     pub fill_ids: Vec<u32>,
-    /// The node ids of `rects`, `paths`, each batch's nodes and each glyph
-    /// batch's runs, for reporting drops (empty when there are none to
-    /// report, as for the chrome).
+    /// The node ids of `rects`, `paths`, each batch's nodes, `texture_xfs`,
+    /// and each glyph batch's runs, for reporting drops (empty when there are
+    /// none to report, as for the chrome).
     pub rect_ids: Vec<u32>,
     pub path_ids: Vec<u32>,
     pub quad_ids: Vec<Vec<u32>>,
+    pub texture_xf_ids: Vec<u32>,
     pub run_ids: Vec<Vec<u32>>,
     /// The window uses groups (fresco-scene-groups.md): draw these, in this
     /// order, instead of by kind. Indices are into the vectors above, and
@@ -455,13 +458,27 @@ impl SceneState {
         };
         // The frame's batch of each of the scene's (a batch whose slot is
         // gone is left out).
-        let (mut quad_of, mut run_of) = (Vec::new(), Vec::new());
+        let (mut quad_of, mut xf_of, mut run_of) = (Vec::new(), Vec::new(), Vec::new());
         for (i, b) in f.batches.iter().enumerate() {
             let Some(texture) = tex_index(b.slot_id, &mut scene) else { continue };
             quad_of.push(i);
             scene.texture_batches.push(fc::TextureBatch {
                 texture,
                 quads: b.nodes.iter().map(|n| n.model).collect(),
+            });
+        }
+        let mut texture_xfs = Vec::with_capacity(f.texture_xfs.len());
+        for (i, p) in f.texture_xfs.iter().enumerate() {
+            let Some(texture) = tex_index(p.slot_id, &mut scene) else { continue };
+            xf_of.push(i);
+            texture_xfs.push(fc::TextureXf {
+                texture,
+                transform: p.transform,
+                w: p.w,
+                h: p.h,
+                uv_rect: p.uv_rect,
+                opacity: p.opacity,
+                clip: p.clip,
             });
         }
         for (i, b) in f.glyph_batches.iter().enumerate() {
@@ -483,7 +500,7 @@ impl SceneState {
         }
         let (mut frame, drops) = {
             let mut cache = self.fills.lock().unwrap_or_else(|e| e.into_inner());
-            fc::Frame::pack_cached(&scene, width, height, width, Some(&mut cache))
+            fc::Frame::pack_cached_with_texture_xfs(&scene, &texture_xfs, width, height, width, Some(&mut cache))
         };
         // Window 0 is the screen's background; every other window's
         // surface is transparent where the window draws nothing.
@@ -496,6 +513,7 @@ impl SceneState {
                 fc::Node::Path(i) => f.path_ids.get(i).copied(),
                 fc::Node::Fill(i) => f.fill_ids.get(i).copied(),
                 fc::Node::Quad(b, q) => f.quad_ids.get(*quad_of.get(b)?)?.get(q).copied(),
+                fc::Node::TextureXf(i) => f.texture_xf_ids.get(*xf_of.get(i)?).copied(),
                 fc::Node::Run(b, r) => f.run_ids.get(*run_of.get(b)?)?.get(r).copied(),
                 fc::Node::PushMask(i) => f.fill_ids.get(i).copied(),
                 fc::Node::Push(_) | fc::Node::Pop => None,
@@ -596,6 +614,12 @@ fn window_frame_as(fe: &EnvelopeFrontend, id: u32, pos: (f32, f32), size: (f32, 
         w.batches.push(TextureBatch { slot_id, nodes });
         w.quad_ids.push(ids);
     }
+    let mut tex_xf_ids: Vec<&u32> = state.texture_xf_nodes.keys().collect();
+    tex_xf_ids.sort_unstable();
+    for id in tex_xf_ids {
+        w.texture_xf_ids.push(*id);
+        w.texture_xfs.push(state.texture_xf_nodes[id]);
+    }
     /* glyph_run nodes grouped by atlas slot. Each batch's `glyphs`
      * vector concatenates all runs in slot, with each node's
      * meta[1] (glyph_offset) pointing at this batch's slice. */
@@ -688,6 +712,12 @@ impl SceneState {
                         h.write(raw(batch.nodes.get(q..q + 1).unwrap_or(&[])));
                     }
                 }
+                Node::TextureXf(i) => {
+                    if let Some(p) = f.texture_xfs.get(i) {
+                        (p.slot_id, self.gens.get(&p.slot_id)).hash(h);
+                        hash_ser(h, p);
+                    }
+                }
                 Node::Run(b, r) => {
                     if let Some(batch) = f.glyph_batches.get(b) {
                         (batch.atlas_slot_id, self.gens.get(&batch.atlas_slot_id)).hash(h);
@@ -722,6 +752,10 @@ impl SceneState {
                 for b in &f.batches {
                     (b.slot_id, self.gens.get(&b.slot_id)).hash(&mut h);
                     h.write(raw(&b.nodes));
+                }
+                for p in &f.texture_xfs {
+                    (p.slot_id, self.gens.get(&p.slot_id)).hash(&mut h);
+                    hash_ser(&mut h, p);
                 }
                 for b in &f.glyph_batches {
                     (b.atlas_slot_id, self.gens.get(&b.atlas_slot_id)).hash(&mut h);
@@ -810,10 +844,15 @@ impl SceneState {
         // Only the batches these items draw: a texture packed is copied and
         // hashed whole, so a sprite or the window under one would otherwise
         // pay for every image and glyph atlas of the window.
-        let (mut quads, mut runs) = (vec![false; f.batches.len()], vec![false; f.glyph_batches.len()]);
+        let (mut quads, mut xfs, mut runs) = (
+            vec![false; f.batches.len()],
+            vec![false; f.texture_xfs.len()],
+            vec![false; f.glyph_batches.len()],
+        );
         for o in order {
             match o.item {
                 fc::Node::Quad(b, _) if b < quads.len() => quads[b] = true,
+                fc::Node::TextureXf(i) if i < xfs.len() => xfs[i] = true,
                 fc::Node::Run(b, _) if b < runs.len() => runs[b] = true,
                 _ => {}
             }
@@ -827,6 +866,26 @@ impl SceneState {
             tex_remap.push(tex_index(b.slot_id, &mut scene).map(|texture| {
                 scene.texture_batches.push(fc::TextureBatch { texture, quads: b.nodes.iter().map(|n| n.model).collect() });
                 scene.texture_batches.len() - 1
+            }));
+        }
+        let mut packed_xfs = Vec::new();
+        let mut xf_remap = Vec::with_capacity(f.texture_xfs.len());
+        for (p, used) in f.texture_xfs.iter().zip(&xfs) {
+            if !used {
+                xf_remap.push(None);
+                continue;
+            }
+            xf_remap.push(tex_index(p.slot_id, &mut scene).map(|texture| {
+                packed_xfs.push(fc::TextureXf {
+                    texture,
+                    transform: p.transform,
+                    w: p.w,
+                    h: p.h,
+                    uv_rect: p.uv_rect,
+                    opacity: p.opacity,
+                    clip: p.clip,
+                });
+                packed_xfs.len() - 1
             }));
         }
         let mut glyph_remap = Vec::with_capacity(f.glyph_batches.len());
@@ -862,6 +921,10 @@ impl SceneState {
                     Some(b) => fc::Node::Quad(b, q),
                     None => continue,
                 },
+                fc::Node::TextureXf(i) => match xf_remap.get(i).copied().flatten() {
+                    Some(i) => fc::Node::TextureXf(i),
+                    None => continue,
+                },
                 fc::Node::Run(b, r) => match glyph_remap.get(b).copied().flatten() {
                     Some(b) => fc::Node::Run(b, r),
                     None => continue,
@@ -873,7 +936,7 @@ impl SceneState {
         }
         let (mut frame, drops) = {
             let mut cache = self.fills.lock().unwrap_or_else(|e| e.into_inner());
-            fc::Frame::pack_ordered(&scene, &placed, width, height, width, Some(&mut cache))
+            fc::Frame::pack_ordered_with_texture_xfs(&scene, &packed_xfs, &placed, width, height, width, Some(&mut cache))
         };
         if f.id != 0 {
             frame.header.clear = fc::TRANSPARENT;
@@ -976,6 +1039,19 @@ fn grouped_frame_but(
             n.model = [x.x(qx), x.y(qy), x.len(qw), x.len(qh)];
             w.batches.push(TextureBatch { slot_id: p.slot_id, nodes: vec![n] });
             Item::Quad(w.batches.len() - 1, 0)
+        } else if let Some(p) = state.texture_xf_nodes.get(&id) {
+            let t = p.transform;
+            w.texture_xfs.push(TextureXfParams {
+                slot_id: p.slot_id,
+                transform: [t[0], t[1], t[2], t[3], x.x(t[4]), x.y(t[5])],
+                w: x.len(p.w),
+                h: x.len(p.h),
+                uv_rect: p.uv_rect,
+                opacity: (p.opacity * op).clamp(0.0, 1.0),
+                clip: meet(p.clip.map(|c| x.rect(c)), clip),
+            });
+            w.texture_xf_ids.push(id);
+            Item::TextureXf(w.texture_xfs.len() - 1)
         } else if let Some(p) = state.glyph_run_nodes.get(&id) {
             // Glyphs are atlas bitmaps at the size they were shaped: a run
             // moves with its group but does not scale (§3 step 1); its own
@@ -1014,6 +1090,7 @@ fn grouped_frame_but(
     for id in sorted(state.path_nodes.keys().filter(|i| unplaced(i)).collect()) { emit(w, &mut order, id, Xf::ID, 1.0, None); }
     for id in sorted(state.fill_nodes.keys().chain(state.mesh_views.keys()).filter(|i| unplaced(i)).collect()) { emit(w, &mut order, id, Xf::ID, 1.0, None); }
     for id in sorted(state.texture_nodes.keys().filter(|i| unplaced(i)).collect()) { emit(w, &mut order, id, Xf::ID, 1.0, None); }
+    for id in sorted(state.texture_xf_nodes.keys().filter(|i| unplaced(i)).collect()) { emit(w, &mut order, id, Xf::ID, 1.0, None); }
     for id in sorted(state.glyph_run_nodes.keys().filter(|i| unplaced(i)).collect()) { emit(w, &mut order, id, Xf::ID, 1.0, None); }
 
     // The tree. Children of each parent (None = root), by (order, id).
@@ -1375,6 +1452,9 @@ fn viewport(
                 } else if let Some(p) = state.texture_nodes.get(&k) {
                     hash_ser(&mut h, p);
                     slots.push(p.slot_id);
+                } else if let Some(p) = state.texture_xf_nodes.get(&k) {
+                    hash_ser(&mut h, p);
+                    slots.push(p.slot_id);
                 } else if let Some(p) = state.glyph_run_nodes.get(&k) {
                     hash_ser(&mut h, p);
                     hash_ser(&mut h, &state.glyph_turns.get(&k));
@@ -1432,6 +1512,19 @@ fn item_box(w: &WindowFrame, item: fresco_compute::Node) -> Option<[f32; 4]> {
         Node::Quad(b, q) => {
             let [x, y, qw, qh] = w.batches.get(b)?.nodes.get(q)?.model;
             [x, y, x + qw, y + qh]
+        }
+        Node::TextureXf(i) => {
+            let p = w.texture_xfs.get(i)?;
+            let [a, b, c, d, e, f] = p.transform;
+            let mut bx = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+            for (cx, cy) in [(0.0f32, 0.0f32), (p.w, 0.0), (0.0, p.h), (p.w, p.h)] {
+                let (px, py) = (a * cx + c * cy + e, b * cx + d * cy + f);
+                bx = [bx[0].min(px), bx[1].min(py), bx[2].max(px), bx[3].max(py)];
+            }
+            match p.clip {
+                Some(cl) => [bx[0].max(cl[0]), bx[1].max(cl[1]), bx[2].min(cl[2]), bx[3].min(cl[3])],
+                None => bx,
+            }
         }
         Node::Run(b, r) => {
             let batch = w.glyph_batches.get(b)?;
@@ -2139,5 +2232,66 @@ mod group_tests {
         let d = grouped(&s);
         assert_ne!(c.scrolls[0].hash, a.scrolls[0].hash);
         assert_eq!(c.scrolls[0].hash, d.scrolls[0].hash);
+    }
+
+    #[test]
+    fn texture_xf_packs_with_group_transform_clip_and_opacity() {
+        let mut st = SceneState::default();
+        // 2×2 RGBA8 white texture on slot 9.
+        st.slots.insert(9, fresco_compute::Texture {
+            width: 2,
+            height: 2,
+            format: fresco_compute::TexFormat::Rgba8Srgb,
+            data: vec![255u8; 2 * 2 * 4],
+        });
+        st.gens.insert(9, 1);
+
+        // Non-isolated group with scale 2, translation (10, 8), clip [12, 10, 28, 24), opacity 0.5.
+        let mut s = WindowSceneState::new();
+        s.set_group(1, GroupParams {
+            parent: None,
+            order: 0,
+            transform: [2.0, 0.0, 0.0, 2.0, 10.0, 8.0],
+            clip: Some([12.0, 10.0, 28.0, 24.0]),
+            opacity: 0.5,
+            flags: 0,
+        }, 1).unwrap();
+        let xf = TextureXfParams {
+            slot_id: 9,
+            transform: [1.0, 0.0, 0.0, 1.0, 2.0, 3.0],
+            w: 10.0,
+            h: 8.0,
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            opacity: 0.5,
+            clip: Some([1.0, 2.0, 12.0, 10.0]),
+        };
+        s.texture_xf_nodes.insert(2, xf);
+        s.node_writers.insert(2, 1);
+        place(&mut s, 2, Some(1), 0);
+
+        let w = grouped(&s);
+        assert_eq!(w.texture_xfs.len(), 1);
+        let packed_xf = w.texture_xfs[0];
+        // Transformed quad: e = 10 + 2*2 = 14, f = 8 + 2*3 = 14, w = 20, h = 16.
+        assert_eq!(packed_xf.transform, [1.0, 0.0, 0.0, 1.0, 14.0, 14.0]);
+        assert_eq!((packed_xf.w, packed_xf.h), (20.0, 16.0));
+        // Non-isolated group opacity multiplies node opacity: 0.5 * 0.5 = 0.25.
+        assert!((packed_xf.opacity - 0.25).abs() < 1e-6);
+        // Node clip [1, 2, 12, 10] mapped by group -> [12, 12, 34, 28], met with group clip [12, 10, 28, 24] -> [12, 12, 28, 24].
+        assert_eq!(packed_xf.clip, Some([12.0, 12.0, 28.0, 24.0]));
+        assert_eq!(item_box(&w, fresco_compute::Node::TextureXf(0)), Some([14.0, 14.0, 28.0, 24.0]));
+
+        // Rendered pixels match a rect at [14, 14, 28, 24) with white alpha 0.25.
+        let frame = st.pack(&w, W, W);
+        let got = fresco_compute::reference::render(&frame);
+        let mut s_ref = WindowSceneState::new();
+        rect(&mut s_ref, 10, 14.0, 14.0, 14.0, 10.0, [1.0, 1.0, 1.0, 0.25]);
+        let want = fresco_compute::reference::render(&st.pack(&flat(&s_ref), W, W));
+        assert_eq!(got, want);
+
+        // Re-uploading the slot changes window_key.
+        let k0 = st.window_key(&w);
+        st.gens.insert(9, 2);
+        assert_ne!(st.window_key(&w), k0);
     }
 }

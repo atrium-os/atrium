@@ -93,6 +93,12 @@ pub const KIND_PUSH_MASK: u32 = 8;
 /// top-left texel in the atlas. Drawn bilinear over the glyph's own texels,
 /// on its box grown by half a texel (raster.comp `glyph_xf`).
 pub const KIND_GLYPH_XF: u32 = 7;
+/// A textured quad under a 2x3 affine transform, UV sub-rect, opacity, and
+/// optional clip ([`TextureXf`]): `p0` is `[e, f, w, h]`, `p1` is `uv_rect`
+/// `[u0, v0, u1, v1]`, `p2` is the inverse of the 2x2 linear transform, `p3`
+/// is the transformed 4-corner AABB intersected with clip, and `meta` is
+/// `[KIND_TEXTURE_XF, tex_index, opacity.to_bits(), 0]`.
+pub const KIND_TEXTURE_XF: u32 = 9;
 /// How many layers the raster kernel keeps open at once (raster.comp's
 /// `SAVE_LAYER` registers); pack draws isolated groups nested deeper with
 /// multiplied alpha instead.
@@ -167,6 +173,99 @@ pub struct TextureBatch {
     pub quads: Vec<[f32; 4]>,
 }
 
+/// A textured quad under a 2x3 affine transform, UV sub-rect, straight-alpha
+/// opacity, and optional target-pixel clip ([`KIND_TEXTURE_XF`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextureXf {
+    /// Index into [`Scene::textures`].
+    pub texture: usize,
+    /// `[a, b, c, d, e, f]` mapping `(lx, ly) ∈ [0, w] × [0, h]` to
+    /// `(a*lx + c*ly + e, b*lx + d*ly + f)` in target pixels.
+    pub transform: [f32; 6],
+    pub w: f32,
+    pub h: f32,
+    /// Normalised `[u0, v0, u1, v1]` in `[0.0, 1.0]`, `u0 <= u1`, `v0 <= v1`.
+    pub uv_rect: [f32; 4],
+    /// Straight-alpha opacity multiplier in `[0.0, 1.0]`.
+    pub opacity: f32,
+    /// Optional target-pixel clip `[x0, y0, x1, y1)`.
+    pub clip: Option<[f32; 4]>,
+}
+
+/// Bound on [`TextureXf`] window-space dimensions and translation after group
+/// composition (`GroupParams` max scale 64 × wire `FILL_MAX_COORD` 32768).
+pub const TEXTURE_XF_MAX_COORD: f32 = 64.0 * 32768.0;
+
+/// Whether `xf` has valid, finite, invertible parameters for [`pack_texture_xf`].
+pub fn texture_xf_ok(xf: &TextureXf) -> bool {
+    let t = &xf.transform;
+    if !t.iter().all(|v| v.is_finite())
+        || !xf.w.is_finite()
+        || !xf.h.is_finite()
+        || !xf.uv_rect.iter().all(|v| v.is_finite())
+        || !xf.opacity.is_finite()
+        || xf.clip.is_some_and(|c| !c.iter().all(|v| v.is_finite()))
+    {
+        return false;
+    }
+    if !(xf.w > 0.0 && xf.w <= TEXTURE_XF_MAX_COORD && xf.h > 0.0 && xf.h <= TEXTURE_XF_MAX_COORD) {
+        return false;
+    }
+    if t[..4].iter().any(|v| v.abs() > TURN_MAX)
+        || t[4].abs() > TEXTURE_XF_MAX_COORD
+        || t[5].abs() > TEXTURE_XF_MAX_COORD
+    {
+        return false;
+    }
+    let det = f64::from(t[0]) * f64::from(t[3]) - f64::from(t[1]) * f64::from(t[2]);
+    if !det.is_finite() || det.abs() < f64::from(TURN_MIN_DET) {
+        return false;
+    }
+    let [u0, v0, u1, v1] = xf.uv_rect;
+    if u0 < 0.0 || v0 < 0.0 || u1 > 1.0 || v1 > 1.0 || u0 > u1 || v0 > v1 {
+        return false;
+    }
+    (0.0..=1.0).contains(&xf.opacity)
+}
+
+/// Pack one [`TextureXf`] into a [`KIND_TEXTURE_XF`] kernel [`Op`].
+/// Invalid, singular, zero-opacity, or wholly-clipped inputs pack to an
+/// empty-box op that bins to zero tiles and draws nothing.
+pub fn pack_texture_xf(xf: &TextureXf) -> Op {
+    let empty = Op { meta: [KIND_TEXTURE_XF, xf.texture as u32, 0, 0], ..Default::default() };
+    if !texture_xf_ok(xf) || xf.opacity == 0.0 {
+        return empty;
+    }
+    let [a, b, c, d, e, f] = xf.transform;
+    let det = f64::from(a) * f64::from(d) - f64::from(b) * f64::from(c);
+    let inv = [
+        (f64::from(d) / det) as f32,
+        (-f64::from(c) / det) as f32,
+        (-f64::from(b) / det) as f32,
+        (f64::from(a) / det) as f32,
+    ];
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for (cx, cy) in [(0.0f32, 0.0f32), (xf.w, 0.0), (0.0, xf.h), (xf.w, xf.h)] {
+        let px = a * cx + c * cy + e;
+        let py = b * cx + d * cy + f;
+        x0 = x0.min(px);
+        y0 = y0.min(py);
+        x1 = x1.max(px);
+        y1 = y1.max(py);
+    }
+    let op = Op {
+        p0: [e, f, xf.w, xf.h],
+        p1: xf.uv_rect,
+        p2: inv,
+        p3: bbox(x0, y0, x1, y1),
+        meta: [KIND_TEXTURE_XF, xf.texture as u32, xf.opacity.to_bits(), 0],
+    };
+    match xf.clip {
+        Some(clip) => clip_op(&op, Some(clip)).unwrap_or(empty),
+        None => op,
+    }
+}
+
 /// One glyph of a run: `fresco_vulkan::GlyphInstance`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Glyph {
@@ -221,6 +320,10 @@ pub enum Node {
     Fill(usize),
     /// Batch and quad of [`Scene::texture_batches`].
     Quad(usize, usize),
+    /// Index into the `texture_xfs` slice passed to
+    /// [`Frame::pack_cached_with_texture_xfs`] /
+    /// [`Frame::pack_ordered_with_texture_xfs`].
+    TextureXf(usize),
     /// Batch and run of [`Scene::glyph_batches`].
     Run(usize, usize),
     /// In [`Frame::pack_ordered`]'s order only: start an isolated group
@@ -337,7 +440,7 @@ fn bbox(x0: f32, y0: f32, x1: f32, y1: f32) -> [f32; 4] {
 /// within [`MAX_OPS`]: drop the ops off the target, then every node from
 /// the one holding op `MAX_OPS` on, whole, reporting those as `OP_BUDGET`.
 /// Frames within the cap never come here, so they pack as before.
-fn budget(scene: &Scene, fill_nodes: &[usize], ops: &mut Vec<Op>, width: u32, height: u32, dropped: &mut Vec<(Node, u8)>) {
+fn budget(scene: &Scene, texture_xfs: &[TextureXf], fill_nodes: &[usize], ops: &mut Vec<Op>, width: u32, height: u32, dropped: &mut Vec<(Node, u8)>) {
     // The node of each op, in pack order.
     let mut owner = Vec::with_capacity(ops.len());
     owner.extend((0..scene.rects.len()).map(Node::Rect));
@@ -346,6 +449,7 @@ fn budget(scene: &Scene, fill_nodes: &[usize], ops: &mut Vec<Op>, width: u32, he
     for (b, t) in scene.texture_batches.iter().enumerate() {
         owner.extend((0..t.quads.len()).map(|q| Node::Quad(b, q)));
     }
+    owner.extend((0..texture_xfs.len()).map(Node::TextureXf));
     for (b, g) in scene.glyph_batches.iter().enumerate() {
         for (r, run) in g.runs.iter().enumerate() {
             owner.extend(std::iter::repeat_n(Node::Run(b, r), run.glyphs.len()));
@@ -426,6 +530,8 @@ struct KindOps {
     fills: Vec<Option<Op>>,
     /// Per texture batch, per quad.
     quads: Vec<Vec<Op>>,
+    /// Per [`TextureXf`].
+    texture_xfs: Vec<Op>,
     /// Per glyph batch, per run, per glyph.
     runs: Vec<Vec<Vec<Op>>>,
 }
@@ -433,6 +539,7 @@ struct KindOps {
 #[allow(clippy::type_complexity)]
 fn kind_ops(
     scene: &Scene,
+    texture_xfs: &[TextureXf],
     width: u32,
     height: u32,
     mut cache: Option<&mut fill::FillCache>,
@@ -547,6 +654,7 @@ fn kind_ops(
             }
         }).collect()
     }).collect();
+    let texture_xf_ops = texture_xfs.iter().map(pack_texture_xf).collect();
     let runs = scene.glyph_batches.iter().map(|b| {
         let t = &scene.textures[b.atlas];
         let (aw, ah) = (t.width as f32, t.height as f32);
@@ -570,7 +678,7 @@ fn kind_ops(
             }).collect()
         }).collect()
     }).collect();
-    (KindOps { rects, paths, fills, quads, runs }, tex, texels, dropped)
+    (KindOps { rects, paths, fills, quads, texture_xfs: texture_xf_ops, runs }, tex, texels, dropped)
 }
 
 /// The ops of a run under turn `m` ([`KIND_GLYPH_XF`], one per glyph);
@@ -660,17 +768,31 @@ impl Frame {
         pitch: u32,
         cache: Option<&mut fill::FillCache>,
     ) -> (Frame, Vec<(Node, u8)>) {
+        Self::pack_cached_with_texture_xfs(scene, &[], width, height, pitch, cache)
+    }
+
+    /// [`Frame::pack_cached`], also packing `texture_xfs` (`KIND_TEXTURE_XF`)
+    /// after `scene.texture_batches` and before `scene.glyph_batches`.
+    pub fn pack_cached_with_texture_xfs(
+        scene: &Scene,
+        texture_xfs: &[TextureXf],
+        width: u32,
+        height: u32,
+        pitch: u32,
+        cache: Option<&mut fill::FillCache>,
+    ) -> (Frame, Vec<(Node, u8)>) {
         assert!(pitch >= width);
-        let (k, tex, texels, mut dropped) = kind_ops(scene, width, height, cache);
+        let (k, tex, texels, mut dropped) = kind_ops(scene, texture_xfs, width, height, cache);
         let fill_nodes: Vec<usize> = (0..k.fills.len()).filter(|&i| k.fills[i].is_some()).collect();
-        // Draw order by kind: rects, paths, fills, textures, glyphs.
+        // Draw order by kind: rects, paths, fills, textures, texture_xfs, glyphs.
         let mut ops = k.rects;
         ops.extend(k.paths);
         ops.extend(k.fills.into_iter().flatten());
         ops.extend(k.quads.into_iter().flatten());
+        ops.extend(k.texture_xfs);
         ops.extend(k.runs.into_iter().flatten().flatten());
         if ops.len() > MAX_OPS as usize {
-            budget(scene, &fill_nodes, &mut ops, width, height, &mut dropped);
+            budget(scene, texture_xfs, &fill_nodes, &mut ops, width, height, &mut dropped);
         }
         (finish(ops, tex, texels, scene.textures.len(), width, height, pitch), dropped)
     }
@@ -693,8 +815,22 @@ impl Frame {
         pitch: u32,
         cache: Option<&mut fill::FillCache>,
     ) -> (Frame, Vec<(Node, u8)>) {
+        Self::pack_ordered_with_texture_xfs(scene, &[], order, width, height, pitch, cache)
+    }
+
+    /// [`Frame::pack_ordered`], also supplying `texture_xfs` referenced by
+    /// [`Node::TextureXf`] entries in `order`.
+    pub fn pack_ordered_with_texture_xfs(
+        scene: &Scene,
+        texture_xfs: &[TextureXf],
+        order: &[Placed],
+        width: u32,
+        height: u32,
+        pitch: u32,
+        cache: Option<&mut fill::FillCache>,
+    ) -> (Frame, Vec<(Node, u8)>) {
         assert!(pitch >= width);
-        let (k, tex, texels, fill_drops) = kind_ops(scene, width, height, cache);
+        let (k, tex, texels, fill_drops) = kind_ops(scene, texture_xfs, width, height, cache);
         // Fills not drawn are reported in paint order, once each.
         let mut dropped = Vec::new();
         let mut owned: Vec<(Op, Node)> = Vec::new();
@@ -757,6 +893,7 @@ impl Frame {
                     }
                 },
                 Node::Quad(b, q) => k.quads.get(b).and_then(|v| v.get(q..=q)).unwrap_or(&[]),
+                Node::TextureXf(i) => k.texture_xfs.get(i..=i).unwrap_or(&[]),
                 Node::Run(b, r) => k.runs.get(b).and_then(|v| v.get(r)).map(|v| v.as_slice()).unwrap_or(&[]),
                 Node::Push(_) | Node::PushMask(_) | Node::Pop => unreachable!(),
             };

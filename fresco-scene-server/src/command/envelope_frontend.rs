@@ -41,7 +41,7 @@ use fresco_protocol::{
     control, decode, encode, scene_ops,
     SceneNodeClearPayload,
     SlotSetPayload, SlotClearPayload, SlotUpdateRegionPayload, SlotKind, TextureFormat,
-    RectParams, TextureParams, PathParams, GlyphRunParams, FillParams, FillTransformParams,
+    RectParams, TextureParams, TextureXfParams, PathParams, GlyphRunParams, FillParams, FillTransformParams,
     WindowCreatePayload, WindowDestroyPayload,
     WindowSetTitlePayload, WindowSetHintsPayload,
     WindowRequestClosePayload, WindowPresentPayload, WindowFocusParentPayload,
@@ -73,6 +73,7 @@ use crate::window::Compositor;
 pub struct WindowSceneState {
     pub rect_nodes:      HashMap<u32, RectParams>,
     pub texture_nodes:   HashMap<u32, TextureParams>,
+    pub texture_xf_nodes: HashMap<u32, TextureXfParams>,
     pub path_nodes:      HashMap<u32, PathParams>,
     pub glyph_run_nodes: HashMap<u32, GlyphRunParams>,
     pub fill_nodes:      HashMap<u32, FillParams>,
@@ -1383,6 +1384,16 @@ impl EnvelopeFrontend {
                 s.leaf_replaces(node_id);
                 s.texture_nodes.insert(node_id, inner);
             }
+            scene_ops::ATRIUM_CORE_TEXTURE_XF => {
+                let inner: TextureXfParams = decode(params_bytes)
+                    .map_err(|_| DispatchError::BadPayload)?;
+                inner.validate().map_err(|e| {
+                    log::debug!("SCENE_NODE_SET texture_xf {}: {e}", node_id);
+                    DispatchError::BadPayload
+                })?;
+                s.leaf_replaces(node_id);
+                s.texture_xf_nodes.insert(node_id, inner);
+            }
             scene_ops::ATRIUM_CORE_PATH => {
                 let inner: PathParams = decode(params_bytes)
                     .map_err(|_| DispatchError::BadPayload)?;
@@ -2604,6 +2615,56 @@ mod tests {
         set(&mut f, 4, scene_ops::ATRIUM_TEXT_GLYPH_TURN, encode(&quarter).unwrap()).expect("turn");
         f.dispatch(&msg(control::OP_SCENE_NODE_CLEAR, 0, encode(&SceneNodeClearPayload { node_id: 4 }).unwrap()), 1).expect("clear");
         assert!(f.window_state(0).unwrap().glyph_turns.is_empty());
+    }
+
+    #[test]
+    fn texture_xf_node_validates_places_replaces_and_evicts() {
+        use fresco_protocol::{GroupParams, PlaceParams};
+        let mut f = fixture();
+        let set = |f: &mut EnvelopeFrontend, node_id: u32, op_id: u32, params: Vec<u8>| {
+            let outer = SceneNodeSetPayload { node_id, op_id, params };
+            f.dispatch(&msg(control::OP_SCENE_NODE_SET, 0, encode(&outer).unwrap()), 1)
+        };
+        let valid = TextureXfParams {
+            slot_id: 42,
+            transform: [0.0, 1.0, -1.0, 0.0, 80.0, 20.0],
+            w: 32.0,
+            h: 16.0,
+            uv_rect: [0.25, 0.25, 0.75, 0.75],
+            opacity: 0.5,
+            clip: Some([0.0, 0.0, 100.0, 100.0]),
+        };
+
+        // Hostile / invalid payloads refused without inserting state or charging ledger.
+        for bad in [
+            TextureXfParams { transform: [0.0; 6], ..valid },
+            TextureXfParams { w: 0.0, ..valid },
+            TextureXfParams { uv_rect: [0.8, 0.0, 0.2, 1.0], ..valid },
+            TextureXfParams { opacity: 1.5, ..valid },
+            TextureXfParams { transform: [f32::NAN, 0.0, 0.0, 1.0, 0.0, 0.0], ..valid },
+        ] {
+            assert!(set(&mut f, 10, scene_ops::ATRIUM_CORE_TEXTURE_XF, encode(&bad).unwrap()).is_err());
+        }
+        assert!(f.window_state(0).unwrap().texture_xf_nodes.is_empty());
+
+        // Valid insert, group placement, and ledger charge.
+        let g = GroupParams { parent: None, order: 0, transform: GroupParams::IDENTITY, clip: None, opacity: 0.5, flags: 0 };
+        set(&mut f, 1, scene_ops::ATRIUM_CORE_GROUP, encode(&g).unwrap()).expect("group");
+        set(&mut f, 10, scene_ops::ATRIUM_CORE_TEXTURE_XF, encode(&valid).unwrap()).expect("tex_xf");
+        assert_eq!(f.window_state(0).unwrap().texture_xf_nodes.get(&10), Some(&valid));
+        set(&mut f, 10, scene_ops::ATRIUM_CORE_PLACE, encode(&PlaceParams { parent: Some(1), order: 2 }).unwrap()).expect("place");
+        assert_eq!(f.window_state(0).unwrap().placements.get(&10), Some(&PlaceParams { parent: Some(1), order: 2 }));
+
+        // Replacing node 10 with a Rect evicts its texture_xf entry.
+        let rect = RectParams { x: 0.0, y: 0.0, w: 10.0, h: 10.0, r: 1.0, g: 0.0, b: 0.0, a: 1.0, radius: 0.0 };
+        set(&mut f, 10, scene_ops::ATRIUM_CORE_RECT, encode(&rect).unwrap()).expect("rect replace");
+        assert!(!f.window_state(0).unwrap().texture_xf_nodes.contains_key(&10));
+
+        // Re-insert at node 11 and verify disconnect (`forget_client_writes`) cleans it up.
+        set(&mut f, 11, scene_ops::ATRIUM_CORE_TEXTURE_XF, encode(&valid).unwrap()).expect("tex_xf 11");
+        assert!(f.window_state(0).unwrap().texture_xf_nodes.contains_key(&11));
+        f.forget_client_writes(1);
+        assert!(f.window_state(0).unwrap().texture_xf_nodes.is_empty());
     }
 
     #[test]

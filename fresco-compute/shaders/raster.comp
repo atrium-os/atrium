@@ -285,6 +285,55 @@ vec4 glyph_xf(vec4 p0, vec4 p1, vec4 p2, uvec4 meta, vec2 pc) {
     return vec4(p1.rgb, p1.a * cov);
 }
 
+// A textured quad under a 2x3 affine transform, UV sub-rect and opacity
+// (KIND_TEXTURE_XF): map pixel centre back to local [0, w) x [0, h) via the
+// inverse 2x2 in p2, map into uv_rect = p1, and bilinearly sample clamped to
+// the sub-rect's own texels so cropped regions never bleed from neighbours.
+vec4 texture_xf(vec4 p0, vec4 p1, vec4 p2, uvec4 meta, vec2 pc) {
+    vec2 d = pc - p0.xy;
+    float lx = p2.x * d.x + p2.y * d.y;
+    float ly = p2.z * d.x + p2.w * d.y;
+    if (!(lx >= 0.0 && lx < p0.z && ly >= 0.0 && ly < p0.w)) {
+        return vec4(0.0);
+    }
+    uint ti = meta.y;
+    if (ti >= F.tex_count) {
+        return vec4(0.0);
+    }
+    uvec4 t = uvec4(texw[ti * 4u], texw[ti * 4u + 1u], texw[ti * 4u + 2u], texw[ti * 4u + 3u]);
+    if (t.y == 0u || t.z == 0u || t.y > MAX_TEX_DIM || t.z > MAX_TEX_DIM) {
+        return vec4(0.0);
+    }
+    float u0 = clamp_(p1.x, 0.0, 1.0);
+    float v0 = clamp_(p1.y, 0.0, 1.0);
+    float u1 = clamp_(p1.z, u0, 1.0);
+    float v1 = clamp_(p1.w, v0, 1.0);
+    vec2 q = vec2(lx / p0.z, ly / p0.w);
+    vec2 uv = vec2(u0 + q.x * (u1 - u0), v0 + q.y * (v1 - v0));
+    float fw = float(t.y);
+    float fh = float(t.z);
+    int max_x = int(t.y) - 1;
+    int max_y = int(t.z) - 1;
+    int x0 = int(clamp_(floor(u0 * fw), 0.0, float(max_x)));
+    int y0 = int(clamp_(floor(v0 * fh), 0.0, float(max_y)));
+    int x1 = int(clamp_(-floor(-(u1 * fw)) - 1.0, float(x0), float(max_x)));
+    int y1 = int(clamp_(-floor(-(v1 * fh)) - 1.0, float(y0), float(max_y)));
+    vec2 tc = uv * vec2(fw, fh) - 0.5;
+    vec2 fl = floor(tc);
+    vec2 f = tc - fl;
+    int x = int(clamp_(fl.x, -1.0, fw));
+    int y = int(clamp_(fl.y, -1.0, fh));
+    int cx0 = clamp(x, x0, x1);
+    int cx1 = clamp(x + 1, x0, x1);
+    int cy0 = clamp(y, y0, y1);
+    int cy1 = clamp(y + 1, y0, y1);
+    vec4 a = mix_(texel(t, cx0, cy0), texel(t, cx1, cy0), f.x);
+    vec4 b = mix_(texel(t, cx0, cy1), texel(t, cx1, cy1), f.x);
+    vec4 c = mix_(a, b, f.y);
+    float opacity = clamp_(uintBitsToFloat(meta.z), 0.0, 1.0);
+    return vec4(c.rgb, c.a * opacity);
+}
+
 vec4 shade(uint oi, vec2 pc) {
     uint base = oi * OP_VEC4S;
     vec4 p0 = opv[base];
@@ -314,6 +363,9 @@ vec4 shade(uint oi, vec2 pc) {
     }
     if (kind == KIND_GLYPH_XF) {
         return glyph_xf(p0, p1, p2, meta, pc);
+    }
+    if (kind == KIND_TEXTURE_XF) {
+        return texture_xf(p0, p1, p2, meta, pc);
     }
     if (!inside(p0, pc)) {
         return vec4(0.0);

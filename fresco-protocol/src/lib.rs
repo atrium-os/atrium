@@ -2115,6 +2115,10 @@ pub mod scene_ops {
     pub const ATRIUM_CORE_MESH: u32 = 0x1008;
     /// One solid-colour projection of a retained mesh (mesh::MeshViewParams).
     pub const ATRIUM_CORE_MESH_VIEW: u32 = 0x1009;
+    // 0x100A..=0x100D are used by fresco-3d (SURFACE, ENVIRONMENT, CAMERA, INSTANCE).
+    /// A textured quad under a 2×3 affine transform, UV sub-rect, opacity, and
+    /// optional clip ([`super::TextureXfParams`]).
+    pub const ATRIUM_CORE_TEXTURE_XF: u32 = 0x100E;
 
     // atrium-text (0x2000..=0x2FFF). M6.1 ships atlas-based glyph runs;
     // 0x2002..=0x2FFF reserved for future text ops (color-emoji glyph
@@ -2166,6 +2170,99 @@ pub struct TextureParams {
     pub w: f32,
     pub h: f32,
     pub slot_id: u32,
+}
+
+/// Params for `scene_ops::ATRIUM_CORE_TEXTURE_XF`: a textured quad under a 2×3
+/// affine transform, normalised UV sub-rectangle, straight-alpha opacity, and
+/// optional clip rectangle.
+///
+/// Coordinate convention (matching [`FillParams::transform`]):
+/// `transform = [a, b, c, d, e, f]` maps local quad coordinates
+/// `(lx, ly) ∈ [0, w] × [0, h]` into target/group pixels (y down):
+/// `x' = a * lx + c * ly + e`, `y' = b * lx + d * ly + f`.
+///
+/// Normalised quad coordinates `(lx / w, ly / h) ∈ [0, 1] × [0, 1]` sample
+/// `uv_rect = [u0, v0, u1, v1]` bilinearly, clamped to the sub-rect's texels.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TextureXfParams {
+    pub slot_id: u32,
+    /// `[a, b, c, d, e, f]`: `x' = a * lx + c * ly + e`, `y' = b * lx + d * ly + f`.
+    pub transform: [f32; 6],
+    /// Local quad width in pixels (`(0, Self::MAX_COORD]`).
+    pub w: f32,
+    /// Local quad height in pixels (`(0, Self::MAX_COORD]`).
+    pub h: f32,
+    /// Normalised UV sub-rectangle `[u0, v0, u1, v1]` in `[0.0, 1.0]`,
+    /// `u0 <= u1`, `v0 <= v1`.
+    pub uv_rect: [f32; 4],
+    /// Straight-alpha opacity multiplier in `[0.0, 1.0]`.
+    pub opacity: f32,
+    /// Optional clip rectangle `[x0, y0, x1, y1)` in target/group pixels.
+    pub clip: Option<[f32; 4]>,
+}
+
+impl TextureXfParams {
+    pub const IDENTITY: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    pub const FULL_UV: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+    /// Bound on linear 2×2 transform entries `[a, b, c, d]`.
+    pub const MAX_LINEAR: f32 = GlyphTurnParams::MAX;
+    /// Smallest `|det(a, b, c, d)|` accepted (the 2×2 transform must be invertible).
+    pub const MIN_DET: f32 = GlyphTurnParams::MIN_DET;
+    /// Bound on quad dimensions, translation, and clip coordinates.
+    pub const MAX_COORD: f32 = FILL_MAX_COORD;
+
+    /// Axis-aligned full-texture quad at `(x, y)` of size `w × h`, fully opaque.
+    pub fn rect(slot_id: u32, x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self {
+            slot_id,
+            transform: [1.0, 0.0, 0.0, 1.0, x, y],
+            w,
+            h,
+            uv_rect: Self::FULL_UV,
+            opacity: 1.0,
+            clip: None,
+        }
+    }
+
+    /// Strict wire validation before admitting a `TEXTURE_XF` node.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let t = &self.transform;
+        if !finite(t)
+            || !self.w.is_finite()
+            || !self.h.is_finite()
+            || !finite(&self.uv_rect)
+            || !self.opacity.is_finite()
+            || self.clip.is_some_and(|c| !finite(&c))
+        {
+            return Err("texture_xf parameter not finite");
+        }
+        if !(self.w > 0.0 && self.w <= Self::MAX_COORD && self.h > 0.0 && self.h <= Self::MAX_COORD) {
+            return Err("texture_xf dimensions out of range");
+        }
+        if t[..4].iter().any(|v| v.abs() > Self::MAX_LINEAR) {
+            return Err("texture_xf linear transform past its bound");
+        }
+        if t[4].abs() > Self::MAX_COORD || t[5].abs() > Self::MAX_COORD {
+            return Err("texture_xf translation past coordinate bound");
+        }
+        let det = f64::from(t[0]) * f64::from(t[3]) - f64::from(t[1]) * f64::from(t[2]);
+        if !det.is_finite() || det.abs() < f64::from(Self::MIN_DET) {
+            return Err("texture_xf transform not invertible");
+        }
+        let [u0, v0, u1, v1] = self.uv_rect;
+        if u0 < 0.0 || v0 < 0.0 || u1 > 1.0 || v1 > 1.0 || u0 > u1 || v0 > v1 {
+            return Err("texture_xf uv_rect invalid");
+        }
+        if !(0.0..=1.0).contains(&self.opacity) {
+            return Err("texture_xf opacity outside 0..=1");
+        }
+        if let Some(c) = self.clip {
+            if c.iter().any(|v| v.abs() > Self::MAX_COORD) {
+                return Err("texture_xf clip past coordinate bound");
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Params for `scene_ops::ATRIUM_CORE_PATH` (rotated quad).
@@ -3111,6 +3208,109 @@ mod tests {
         assert!(scene_ops::ATRIUM_CORE_RECT >= 0x1000);
         assert!(scene_ops::ATRIUM_CORE_RECT  <= 0x1FFF);
         assert!(scene_ops::ATRIUM_CORE_GLYPH <= 0x1FFF);
+        assert!(scene_ops::ATRIUM_CORE_TEXTURE_XF >= 0x1000);
+        assert!(scene_ops::ATRIUM_CORE_TEXTURE_XF <= 0x1FFF);
+        let core_ops = [
+            scene_ops::ATRIUM_CORE_RECT,
+            scene_ops::ATRIUM_CORE_TEXTURE,
+            scene_ops::ATRIUM_CORE_PATH,
+            scene_ops::ATRIUM_CORE_GLYPH,
+            scene_ops::ATRIUM_CORE_FILL,
+            scene_ops::ATRIUM_CORE_FILL_TRANSFORM,
+            scene_ops::ATRIUM_CORE_GROUP,
+            scene_ops::ATRIUM_CORE_PLACE,
+            scene_ops::ATRIUM_CORE_MESH,
+            scene_ops::ATRIUM_CORE_MESH_VIEW,
+            scene_ops::ATRIUM_CORE_TEXTURE_XF,
+        ];
+        let mut sorted = core_ops.to_vec();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), core_ops.len(), "duplicate core scene op-id detected");
+    }
+
+    #[test]
+    fn roundtrip_and_validate_texture_xf_params() {
+        let base = TextureXfParams {
+            slot_id: 77,
+            transform: [0.0, 1.0, -1.0, 0.0, 120.0, 40.0],
+            w: 64.0,
+            h: 32.0,
+            uv_rect: [0.25, 0.25, 0.75, 0.75],
+            opacity: 0.5,
+            clip: Some([10.0, 20.0, 200.0, 180.0]),
+        };
+        assert!(base.validate().is_ok());
+        let bytes = encode(&base).expect("encode texture_xf");
+        let back: TextureXfParams = decode(&bytes).expect("decode texture_xf");
+        assert_eq!(back, base);
+
+        // Horizontal flip (negative det, |det| == 1) and degenerate equal UV edge are valid.
+        let mut flipped = TextureXfParams::rect(5, 10.0, 20.0, 40.0, 30.0);
+        flipped.transform = [-1.0, 0.0, 0.0, 1.0, 50.0, 20.0];
+        flipped.uv_rect = [0.5, 0.0, 0.5, 1.0];
+        assert!(flipped.validate().is_ok());
+
+        // Non-finite values rejected.
+        for bad in [
+            TextureXfParams { w: f32::NAN, ..base },
+            TextureXfParams { h: f32::INFINITY, ..base },
+            TextureXfParams { transform: [f32::NAN, 0.0, 0.0, 1.0, 0.0, 0.0], ..base },
+            TextureXfParams { transform: [1.0, 0.0, 0.0, 1.0, f32::NEG_INFINITY, 0.0], ..base },
+            TextureXfParams { uv_rect: [0.0, f32::NAN, 1.0, 1.0], ..base },
+            TextureXfParams { opacity: f32::NAN, ..base },
+            TextureXfParams { clip: Some([0.0, 0.0, f32::INFINITY, 10.0]), ..base },
+        ] {
+            assert!(bad.validate().is_err(), "expected non-finite rejection for {bad:?}");
+        }
+
+        // Invalid dimensions rejected.
+        for bad in [
+            TextureXfParams { w: 0.0, ..base },
+            TextureXfParams { w: -1.0, ..base },
+            TextureXfParams { h: 0.0, ..base },
+            TextureXfParams { h: -5.0, ..base },
+            TextureXfParams { w: TextureXfParams::MAX_COORD + 1.0, ..base },
+            TextureXfParams { h: TextureXfParams::MAX_COORD + 1.0, ..base },
+        ] {
+            assert!(bad.validate().is_err(), "expected dim rejection for {bad:?}");
+        }
+
+        // Singular, near-singular, or out-of-bounds transform rejected.
+        for t in [
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [1.0, 2.0, 2.0, 4.0, 0.0, 0.0],
+            [1.0 / 128.0, 0.0, 0.0, 1.0 / 128.0, 0.0, 0.0], // det = 1/16384 < 1/4096
+            [TextureXfParams::MAX_LINEAR + 0.5, 0.0, 0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 1.0, TextureXfParams::MAX_COORD + 1.0, 0.0],
+            [1.0, 0.0, 0.0, 1.0, 0.0, -(TextureXfParams::MAX_COORD + 1.0)],
+        ] {
+            let bad = TextureXfParams { transform: t, ..base };
+            assert!(bad.validate().is_err(), "expected transform rejection for {t:?}");
+        }
+
+        // Invalid uv_rect rejected (out of 0..=1 or inverted).
+        for uv in [
+            [-0.01, 0.0, 1.0, 1.0],
+            [0.0, -0.01, 1.0, 1.0],
+            [0.0, 0.0, 1.01, 1.0],
+            [0.0, 0.0, 1.0, 1.01],
+            [0.6, 0.0, 0.4, 1.0],
+            [0.0, 0.8, 1.0, 0.2],
+        ] {
+            let bad = TextureXfParams { uv_rect: uv, ..base };
+            assert!(bad.validate().is_err(), "expected uv_rect rejection for {uv:?}");
+        }
+
+        // Invalid opacity rejected.
+        for op in [-0.001, 1.001, -1.0, 2.0] {
+            let bad = TextureXfParams { opacity: op, ..base };
+            assert!(bad.validate().is_err(), "expected opacity rejection for {op}");
+        }
+
+        // Out-of-bounds clip rejected.
+        let bad_clip = TextureXfParams { clip: Some([0.0, 0.0, TextureXfParams::MAX_COORD + 1.0, 10.0]), ..base };
+        assert!(bad_clip.validate().is_err());
     }
 
     /// Control ops don't collide with each other.

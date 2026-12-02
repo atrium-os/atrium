@@ -6,7 +6,7 @@ use crate::{Frame, Op, KIND_PATH, KIND_RECT, KIND_TEXTURE, TILE};
 /// Branch counters (feature `coverage`): what a corpus actually exercised.
 pub mod coverage {
     /// The branches counted, by index.
-    pub const NAMES: [&str; 35] = [
+    pub const NAMES: [&str; 37] = [
         "bin: empty bbox",
         "bin: bbox clipped to the target",
         "bin: bbox inside the target",
@@ -42,6 +42,8 @@ pub mod coverage {
         "turned glyph",
         "colour glyph",
         "turned colour glyph",
+        "texture_xf: outside its box",
+        "texture_xf",
     ];
     #[cfg(feature = "coverage")]
     static HITS: [std::sync::atomic::AtomicU64; NAMES.len()] =
@@ -315,6 +317,54 @@ fn glyph_xf(f: &Frame, o: &Op, pc: [f32; 2]) -> [f32; 4] {
     [o.p1[0], o.p1[1], o.p1[2], o.p1[3] * cov]
 }
 
+/// raster.comp's `texture_xf`: a textured quad under a 2x3 affine, UV sub-rect,
+/// and straight-alpha opacity ([`crate::KIND_TEXTURE_XF`]).
+fn texture_xf(f: &Frame, o: &Op, pc: [f32; 2]) -> [f32; 4] {
+    let (p0, p1, p2) = (o.p0, o.p1, o.p2);
+    let d = [pc[0] - p0[0], pc[1] - p0[1]];
+    let lx = p2[0] * d[0] + p2[1] * d[1];
+    let ly = p2[2] * d[0] + p2[3] * d[1];
+    if !(lx >= 0.0 && lx < p0[2] && ly >= 0.0 && ly < p0[3]) {
+        hit(35);
+        return [0.0; 4];
+    }
+    let ti = o.meta[1];
+    if ti >= f.header.tex_count {
+        hit(11);
+        return [0.0; 4];
+    }
+    let t = f.tex[ti as usize];
+    if t[1] == 0 || t[2] == 0 || t[1] > crate::MAX_TEX_DIM || t[2] > crate::MAX_TEX_DIM {
+        hit(12);
+        return [0.0; 4];
+    }
+    hit(36);
+    let u0 = clamp_(p1[0], 0.0, 1.0);
+    let v0 = clamp_(p1[1], 0.0, 1.0);
+    let u1 = clamp_(p1[2], u0, 1.0);
+    let v1 = clamp_(p1[3], v0, 1.0);
+    let q = [lx / p0[2], ly / p0[3]];
+    let uv = [u0 + q[0] * (u1 - u0), v0 + q[1] * (v1 - v0)];
+    let (fw, fh) = (t[1] as f32, t[2] as f32);
+    let (max_x, max_y) = (t[1] as i32 - 1, t[2] as i32 - 1);
+    let x0 = clamp_((u0 * fw).floor(), 0.0, max_x as f32) as i32;
+    let y0 = clamp_((v0 * fh).floor(), 0.0, max_y as f32) as i32;
+    let x1 = clamp_(-(-(u1 * fw)).floor() - 1.0, x0 as f32, max_x as f32) as i32;
+    let y1 = clamp_(-(-(v1 * fh)).floor() - 1.0, y0 as f32, max_y as f32) as i32;
+    let tc = [uv[0] * fw - 0.5, uv[1] * fh - 0.5];
+    let fl = [tc[0].floor(), tc[1].floor()];
+    let fr = [tc[0] - fl[0], tc[1] - fl[1]];
+    let x = clamp_(fl[0], -1.0, fw) as i32;
+    let y = clamp_(fl[1], -1.0, fh) as i32;
+    let (cx0, cx1) = (x.max(x0).min(x1), (x + 1).max(x0).min(x1));
+    let (cy0, cy1) = (y.max(y0).min(y1), (y + 1).max(y0).min(y1));
+    let a = mix4(texel(f, t, cx0, cy0), texel(f, t, cx1, cy0), fr[0]);
+    let b = mix4(texel(f, t, cx0, cy1), texel(f, t, cx1, cy1), fr[0]);
+    let c = mix4(a, b, fr[1]);
+    let opacity = clamp_(f32::from_bits(o.meta[2]), 0.0, 1.0);
+    [c[0], c[1], c[2], c[3] * opacity]
+}
+
 /// One op's straight-alpha colour at pixel centre `pc`.
 pub fn shade(f: &Frame, o: &Op, pc: [f32; 2]) -> [f32; 4] {
     // The op's whole-pixel box is also its clip: nothing is drawn outside
@@ -342,6 +392,9 @@ pub fn shade(f: &Frame, o: &Op, pc: [f32; 2]) -> [f32; 4] {
     }
     if kind == crate::KIND_GLYPH_XF {
         return glyph_xf(f, o, pc);
+    }
+    if kind == crate::KIND_TEXTURE_XF {
+        return texture_xf(f, o, pc);
     }
     if !inside(o.p0, pc) {
         hit(5);

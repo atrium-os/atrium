@@ -7,7 +7,7 @@
 //! buffer holds re-rasters only the tiles whose signature changed.
 //! [`rects`] groups the dirty tiles into a few rectangles to dispatch.
 
-use crate::{Frame, KIND_FILL, KIND_GLYPH, KIND_GLYPH_XF, KIND_TEXTURE, TILE};
+use crate::{Frame, KIND_FILL, KIND_GLYPH, KIND_GLYPH_XF, KIND_TEXTURE, KIND_TEXTURE_XF, TILE};
 
 const K: u64 = 0x9e37_79b9_7f4a_7c15;
 
@@ -86,7 +86,7 @@ pub fn tile_signatures(f: &Frame) -> Vec<u64> {
         } else {
             oh = hash_words(oh, &o.meta);
         }
-        if o.meta[0] == KIND_TEXTURE || o.meta[0] == KIND_GLYPH || o.meta[0] == KIND_GLYPH_XF {
+        if o.meta[0] == KIND_TEXTURE || o.meta[0] == KIND_TEXTURE_XF || o.meta[0] == KIND_GLYPH || o.meta[0] == KIND_GLYPH_XF {
             let slot = o.meta[1] as usize;
             if let Some(t) = f.tex.get(slot) {
                 // Normal glyphs only sample their UV box, with bilinear edge taps.

@@ -208,7 +208,7 @@ pub fn corrupt(r: &mut Rng, f: &mut Frame) {
     // Extra ops past the scene's, then rewrite some fields of any op.
     for _ in 0..r.below(4) {
         let mut o = f.ops[r.below(f.ops.len() as u32) as usize];
-        o.meta[0] = r.below(8);
+        o.meta[0] = r.below(10);
         f.ops.push(o);
     }
     // Layers (KIND_PUSH / KIND_POP): runs of PUSHes, deeper than the
@@ -229,7 +229,7 @@ pub fn corrupt(r: &mut Rng, f: &mut Frame) {
             continue;
         }
         match r.below(6) {
-            0 => o.meta[0] = if r.chance(70) { r.below(8) } else { r.word(8) },
+            0 => o.meta[0] = if r.chance(70) { r.below(10) } else { r.word(10) },
             1 => o.meta[1] = r.word(n_tex + 2),
             2 => {
                 let k = r.below(4) as usize;
@@ -238,6 +238,7 @@ pub fn corrupt(r: &mut Rng, f: &mut Frame) {
             3 => o.p0[r.below(4) as usize] = r.wild(-20.0, fw + 20.0),
             4 => o.p2[r.below(4) as usize] = r.wild(-2.0, 2.0),
             5 if o.meta[0] == KIND_GLYPH_XF => o.meta[2 + r.below(2) as usize] = r.word(70000),
+            5 if o.meta[0] == KIND_TEXTURE_XF => o.meta[2] = r.wild(-0.5, 1.5).to_bits(),
             _ => o.p1[r.below(4) as usize] = r.wild(-0.5, 1.5),
         }
     }

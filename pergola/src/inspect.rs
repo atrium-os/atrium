@@ -77,6 +77,7 @@ pub fn describe(node: &Node) -> (&'static str, String) {
         Node::Glyphs { size, color, glyphs, .. } => ("Glyphs", format!("{} glyphs {size}pt {}", glyphs.len(), hex(*color))),
         Node::Fill(_) => ("Shape", "a filled path".into()),
         Node::Image { image, .. } => { let d = image.data(); ("Image", format!("{}×{} px", d.width, d.height)) }
+        Node::ImageXf { image, opacity, .. } => { let d = image.data(); ("ImageXf", format!("{}×{} px op={opacity:.2}", d.width, d.height)) }
     }
 }
 
