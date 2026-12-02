@@ -169,9 +169,9 @@ pub fn protect(kind: &str, file: &[u8], password: &str) -> Result<Vec<u8>, crate
 /// it has sandboxed itself. The error is the stderr line's text.
 pub fn unprotect(kind: &str, input: Vec<u8>, password: Option<&str>) -> Result<Vec<u8>, String> {
     use crate::crypt::CryptError;
-    if matches!(kind, "xls" | "doc" | "ppt" | "svg" | "vdx" | "vsd" | "mmd" | "dot") {
+    if matches!(kind, "xls" | "doc" | "ppt" | "svg" | "vdx" | "vsd" | "mmd" | "dot" | "drawio") {
         // The binary formats encrypt in their own way (their readers decrypt),
-        // and SVG/VDX/VSD/MMD/DOT have no OOXML/ODF container encryption.
+        // and SVG/VDX/VSD/MMD/DOT/DRAWIO have no OOXML/ODF container encryption.
         return Ok(input);
     }
     let odf = matches!(kind, "odt" | "ods" | "odp" | "odg");
@@ -217,6 +217,9 @@ mod tests {
 
         let dot = b"digraph G { a -> b; }\n".to_vec();
         assert_eq!(unprotect("dot", dot.clone(), None).unwrap(), dot);
+
+        let drawio = b"<mxfile><diagram id=\"p1\" name=\"Page-1\"><mxGraphModel><root><mxCell id=\"0\"/><mxCell id=\"1\" parent=\"0\"/></root></mxGraphModel></diagram></mxfile>".to_vec();
+        assert_eq!(unprotect("drawio", drawio.clone(), None).unwrap(), drawio);
     }
 
     #[test]

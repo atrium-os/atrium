@@ -18,6 +18,7 @@ pub mod doc;
 pub mod ppt;
 pub mod docx;
 pub mod dot;
+pub mod drawio;
 pub mod html_clipboard;
 pub mod launch;
 mod lookxml;

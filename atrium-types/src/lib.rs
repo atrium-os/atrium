@@ -134,6 +134,7 @@ pub static TYPES: &[Type] = &[
     t!("application/vnd.ms-visio.stencil.macroenabled.main+xml", "Visio macro-enabled stencil", Document, ["vssm"], [], [Bytes(ZIP)]),
     t!("application/vnd.ms-visio.template.macroenabled.main+xml", "Visio macro-enabled template", Document, ["vstm"], [], [Bytes(ZIP)]),
     t!("application/vnd.visio.xml", "Visio XML drawing", Document, ["vdx"], [], [TextHas("<visiodocument")]),
+    t!("application/vnd.jgraph.mxfile", "draw.io diagram", Document, ["drawio"], [], [TextHas("<mxfile")]),
     t!("application/vnd.visio", "Visio binary drawing", Document, ["vsd"], [], [Bytes(&[(0, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")])]),
     t!("text/vnd.mermaid", "Mermaid diagram", Document, ["mmd"], [], [Text]),
     t!("text/vnd.graphviz", "Graphviz DOT diagram", Document, ["dot"], [], [Text]),
@@ -450,6 +451,15 @@ mod tests {
         assert!(!matches!(detect("legacy.vdx", b"<?xml version=\"1.0\"?><NotVisio/>"), Detected::Known(_)));
         assert!(!matches!(detect("legacy.vdx", b"PK\x03\x04\x14\0"), Detected::Known(_)));
         assert_eq!(by_mime("application/vnd.visio.xml").map(|t| t.family), Some(Family::Document));
+
+        // draw.io / diagrams.net (.drawio): confirmed by <mxfile in XML text, rejected otherwise.
+        let drawio_head = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<mxfile host=\"app.diagrams.net\"><diagram id=\"d1\" name=\"Page-1\"/></mxfile>";
+        assert_eq!(mime(detect("arch.drawio", drawio_head)), "application/vnd.jgraph.mxfile");
+        assert_eq!(mime(detect("ARCH.DRAWIO", b"<mxfile/>")), "application/vnd.jgraph.mxfile");
+        assert!(!matches!(detect("arch.drawio", b"<?xml version=\"1.0\"?><NotMxfile/>"), Detected::Known(_)));
+        assert!(!matches!(detect("arch.drawio", b"PK\x03\x04\x14\0"), Detected::Known(_)));
+        assert!(!matches!(detect("arch.drawio", b"\x00\x01\x02\x03"), Detected::Known(_)));
+        assert_eq!(by_mime("application/vnd.jgraph.mxfile").map(|t| t.family), Some(Family::Document));
 
         // Legacy binary Visio Drawing (.vsd): confirmed by OLE2 CFB header, rejected otherwise.
         let ole2_head = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1\x00\x00\x00\x00";
