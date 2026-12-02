@@ -457,7 +457,7 @@ impl Slides {
         (bar, text)
     }
 
-    fn run_cmd(&self, c: Cmd) -> bool {
+    pub(crate) fn run_cmd(&self, c: Cmd) -> bool {
         let mut d = self.doc.borrow_mut();
         let cur = d.current;
         let Some(sid) = d.current_id() else {
@@ -934,9 +934,10 @@ impl Slides {
         let (pw_emu, ph_emu) = embedded
             .diagram()
             .and_then(|d| d.pages.get(page_index as usize))
+            .filter(|p| p.width_in.is_finite() && p.height_in.is_finite() && p.width_in > 0.0 && p.height_in > 0.0)
             .map(|p| {
                 let u = officina_slides::EMU_PER_INCH as f64;
-                ((p.width_in.max(0.5) * u).max(1.0), (p.height_in.max(0.5) * u).max(1.0))
+                ((p.width_in.clamp(0.5, 100.0) * u).max(1.0), (p.height_in.clamp(0.5, 100.0) * u).max(1.0))
             })
             .unwrap_or((8.5 * officina_slides::EMU_PER_INCH as f64, 11.0 * officina_slides::EMU_PER_INCH as f64));
         let mut d = self.doc.borrow_mut();
@@ -955,10 +956,112 @@ impl Slides {
         let at = d.deck.slide(cur).map_or(0, |s| s.shapes.len());
         d.run("Insert Diagram", vec![DeckOp::InsertShape { target: Target::Slide(sid), group: None, at, shape: Box::new(s) }]);
         drop(d);
-        self.sel.borrow_mut().shape = Some(id);
+        let mut sel = self.sel.borrow_mut();
+        *sel = Sel::default();
+        sel.shape = Some(id);
+        drop(sel);
         self.changed();
         Ok(id)
     }
+
+    /// Pastes a Tabula clipboard payload onto the active slide, handling
+    /// `application/vnd.atrium.officina-diagram` live vectors before
+    /// `image/png` and `text/plain`.
+    pub fn paste_clipboard_payload(&self, mime: &str, bytes: &[u8]) -> Result<PasteOutcome, String> {
+        match mime {
+            crate::clipboard::MIME_DIAGRAM => {
+                let prep = crate::clipboard::prepare_diagram_bytes(bytes)?;
+                let id = self.insert_diagram(prep.bytes, 0)?;
+                Ok(PasteOutcome::Diagram(id))
+            }
+            crate::clipboard::MIME_PNG => {
+                if bytes.is_empty() || bytes.len() > crate::doc::MAX_MEDIA {
+                    return Err("Clipboard picture exceeds the size limit.".into());
+                }
+                self.insert_picture(crate::clipboard::MIME_PNG, bytes)?;
+                Ok(PasteOutcome::Picture)
+            }
+            crate::clipboard::MIME_TEXT => {
+                if bytes.len() > crate::clipboard::MAX_PASTE_TEXT_BYTES {
+                    return Err("Clipboard text exceeds the size limit.".into());
+                }
+                let raw = String::from_utf8_lossy(bytes);
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Ok(PasteOutcome::Empty);
+                }
+                let mut d = self.doc.borrow_mut();
+                let Some(sid) = d.current_id() else { return Err("No slide.".into()) };
+                let cur = d.current;
+                let (w, h) = d.deck.size;
+                let id = d.deck.new_id();
+                let mut s = Shape::new(
+                    id,
+                    Rect::new(w / 4, h * 2 / 5, w / 2, h / 8),
+                    ShapeKind::Geom {
+                        geom: Some(Geom::preset("rect")),
+                        fill: Some(Fill::None),
+                        line: Some(Stroke::none()),
+                        text: Some(TextBody::plain(trimmed)),
+                    },
+                );
+                s.name = format!("TextBox {id}").into();
+                if let Some(t) = s.text_mut() {
+                    t.autofit = Some(Autofit::Resize);
+                    t.levels = vec![LevelStyle {
+                        chars: officina_text::model::CharAttrs { size: Some(36), ..Default::default() },
+                        ..Default::default()
+                    }];
+                }
+                let at = d.deck.slide(cur).map_or(0, |s| s.shapes.len());
+                d.run(
+                    "Paste Text",
+                    vec![DeckOp::InsertShape { target: Target::Slide(sid), group: None, at, shape: Box::new(s) }],
+                );
+                drop(d);
+                let mut sel = self.sel.borrow_mut();
+                *sel = Sel::default();
+                sel.shape = Some(id);
+                drop(sel);
+                self.changed();
+                Ok(PasteOutcome::Text(id))
+            }
+            _ => Err(format!("Unsupported clipboard format: {mime}")),
+        }
+    }
+
+    /// Reads the Tabula clipboard preferring live vector `.odiagram`
+    /// (`application/vnd.atrium.officina-diagram`) before `image/png` and
+    /// `text/plain`, and pastes onto the active slide.
+    pub fn paste_from_clipboard(&self) -> Result<PasteOutcome, String> {
+        let got = match pergola::clipboard::paste_format(crate::clipboard::PASTE_ACCEPT) {
+            Ok(g) => g,
+            Err(e) => {
+                let msg = format!("Couldn't paste: {e:?}");
+                self.doc.borrow_mut().status = msg.clone();
+                self.changed();
+                return Err(msg);
+            }
+        };
+        let Some((mime, bytes)) = got else {
+            return Ok(PasteOutcome::Empty);
+        };
+        let res = self.paste_clipboard_payload(&mime, &bytes);
+        if let Err(ref err) = res {
+            self.doc.borrow_mut().status = err.clone();
+            self.changed();
+        }
+        res
+    }
+}
+
+/// Outcome of pasting from the Tabula clipboard onto a slide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasteOutcome {
+    Diagram(ShapeId),
+    Picture,
+    Text(ShapeId),
+    Empty,
 }
 
 #[allow(non_snake_case)]
@@ -1389,6 +1492,10 @@ impl Slides {
                 "g" if m.shift && self.sel.borrow().edit.is_none() => return self.run_cmd(Cmd::Ungroup),
                 "g" if self.sel.borrow().edit.is_none() => return self.run_cmd(Cmd::Group),
                 "a" if self.sel.borrow().edit.is_none() => return self.run_cmd(Cmd::SelectAll),
+                "v" if !m.alt && !m.shift && self.sel.borrow().edit.is_none() => {
+                    let _ = self.paste_from_clipboard();
+                    return true;
+                }
                 "]" if self.sel.borrow().edit.is_none() => return self.run_cmd(if m.shift { Cmd::BringToFront } else { Cmd::BringForward }),
                 "}" if self.sel.borrow().edit.is_none() => return self.run_cmd(Cmd::BringToFront),
                 "[" if self.sel.borrow().edit.is_none() => return self.run_cmd(if m.shift { Cmd::SendToBack } else { Cmd::SendBackward }),
@@ -1491,9 +1598,30 @@ impl Slides {
                         }
                     }
                 }
-                "v" => {
-                    if let Ok(Some(t)) = pergola::clipboard::paste_text() {
-                        e.insert(&mut d, &t, false);
+                "v" if !m.alt && !m.shift => {
+                    match pergola::clipboard::paste_format(crate::clipboard::PASTE_ACCEPT) {
+                        Ok(Some((mime, bytes))) if mime == crate::clipboard::MIME_TEXT => {
+                            if bytes.len() <= crate::clipboard::MAX_PASTE_TEXT_BYTES {
+                                let t = String::from_utf8_lossy(&bytes);
+                                e.insert(&mut d, &t, false);
+                            } else {
+                                d.status = "Clipboard text exceeds the size limit.".into();
+                            }
+                        }
+                        Ok(Some((mime, bytes))) => {
+                            d.break_typing();
+                            drop(sel);
+                            drop(d);
+                            if let Err(err) = self.paste_clipboard_payload(&mime, &bytes) {
+                                self.doc.borrow_mut().status = err;
+                                self.changed();
+                            }
+                            return true;
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            d.status = format!("Couldn't paste: {err:?}");
+                        }
                     }
                 }
                 _ => {

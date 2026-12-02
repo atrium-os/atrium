@@ -2086,12 +2086,81 @@ impl Write {
         Ok(())
     }
 
+    /// Pastes a Tabula clipboard payload into the document at the caret,
+    /// handling `application/vnd.atrium.officina-diagram` live vectors before
+    /// `image/png` and `text/plain`.
+    pub fn paste_clipboard_payload(&self, mime: &str, bytes: &[u8]) -> Result<PasteOutcome, String> {
+        if self.is_body_locked() {
+            return Err("Document is read-only.".into());
+        }
+        if self.doc.borrow().ed.borrow().reading {
+            return Err("Leave Read Mode to paste.".into());
+        }
+        match mime {
+            crate::clipboard::MIME_DIAGRAM => {
+                let id = self.doc.borrow_mut().paste_diagram_bytes(bytes)?;
+                self.changed();
+                Ok(PasteOutcome::Diagram(id))
+            }
+            crate::clipboard::MIME_PNG => {
+                if bytes.is_empty() || bytes.len() > officina_convert::pictures::MAX_INPUT {
+                    return Err("Clipboard picture exceeds the size limit.".into());
+                }
+                self.insert_picture(bytes.to_vec())?;
+                Ok(PasteOutcome::Picture)
+            }
+            crate::clipboard::MIME_TEXT => {
+                if bytes.len() > crate::clipboard::MAX_PASTE_TEXT_BYTES {
+                    return Err("Clipboard text exceeds the size limit.".into());
+                }
+                let text = String::from_utf8_lossy(bytes);
+                let inserted = self.doc.borrow().ed.borrow_mut().insert(&text);
+                self.sync();
+                Ok(if inserted { PasteOutcome::Text } else { PasteOutcome::Empty })
+            }
+            _ => Err(format!("Unsupported clipboard format: {mime}")),
+        }
+    }
+
+    /// Reads the Tabula clipboard preferring live vector `.odiagram`
+    /// (`application/vnd.atrium.officina-diagram`) before `image/png` and
+    /// `text/plain`, and pastes it at the caret.
+    pub fn paste_from_clipboard(&self) -> Result<PasteOutcome, String> {
+        let got = match pergola::clipboard::paste_format(crate::clipboard::PASTE_ACCEPT) {
+            Ok(g) => g,
+            Err(e) => {
+                let msg = format!("Couldn't paste: {e:?}");
+                self.doc.borrow_mut().status = msg.clone();
+                self.changed();
+                return Err(msg);
+            }
+        };
+        let Some((mime, bytes)) = got else {
+            return Ok(PasteOutcome::Empty);
+        };
+        let res = self.paste_clipboard_payload(&mime, &bytes);
+        if let Err(ref err) = res {
+            self.doc.borrow_mut().status = err.clone();
+            self.changed();
+        }
+        res
+    }
+
     /// Journals the editor's actions; marks the document edited.
     pub fn sync(&self) {
         if self.doc.borrow_mut().sync_log() {
             self.changed();
         }
     }
+}
+
+/// Outcome of pasting from the Tabula clipboard into Write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasteOutcome {
+    Diagram(u32),
+    Picture,
+    Text,
+    Empty,
 }
 
 /// 1234567 as "1,234,567".

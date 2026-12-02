@@ -7,6 +7,7 @@
 
 pub mod app;
 pub mod autocorrect;
+pub mod clipboard;
 pub mod doc;
 pub mod files;
 pub mod page_look;

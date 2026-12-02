@@ -24,6 +24,7 @@ officina-core = { path = "../officina-core" }
 officina-convert = { path = "../officina-convert", default-features = false }
 officina-text = { path = "../officina-text" }
 officina-slides = { path = "../officina-slides" }
+officina-diagram = { path = "../officina-diagram", default-features = false }
 # Printing: the deck as PDF; pictures through the installed decoder.
 officina-pdf = { path = "../officina-pdf", default-features = false }
 # Pictures are decoded in the convert worker (officina_convert::pictures);
@@ -60,7 +61,6 @@ png = "0.17"
 navigator-image = { path = "../navigator-image", features = ["office"] }
 # Tests make foreign sample files with the readers' crate.
 officina-convert = { path = "../officina-convert", features = ["read"] }
-officina-diagram = { path = "../officina-diagram", default-features = false }
 
 # Decodes pictures in its own process: `--features local-decode`.
 [[example]]

@@ -445,7 +445,31 @@ impl Doc {
             },
         ];
         self.apply_ops("Insert Diagram", ops, attrs_to_add, Vec::new());
+        let next = pergola_richtext::Pos::new(
+            block as usize,
+            at.saturating_add(officina_text::model::OBJECT_CHAR.len_utf8() as u32),
+        );
+        self.ed.borrow_mut().set_caret(next, false);
         Ok(id)
+    }
+
+    /// Validates, normalizes (cropping `atrium-diagram` selection slices to
+    /// their tight bounding box), sizes to the active page's printable area
+    /// preserving natural aspect ratio, and embeds a clipboard diagram payload
+    /// via [`Doc::insert_diagram`].
+    pub fn paste_diagram_bytes(&mut self, bytes: &[u8]) -> Result<u32, String> {
+        let prep = crate::clipboard::prepare_diagram_bytes(bytes)?;
+        let (content_w, content_h) = {
+            let e = self.ed.borrow();
+            let pg = e.section_page();
+            let w = (pg.width - pg.margin_start - pg.margin_end).max(1440) as u32;
+            let h = ((pg.height - pg.margin_top - pg.margin_bottom).max(1440) * 9 / 10) as u32;
+            (w, h)
+        };
+        let (w_twips, h_twips) =
+            crate::clipboard::fit_diagram_twips(prep.width_in, prep.height_in, content_w, content_h);
+        self.insert_diagram(prep.bytes, 0, w_twips, h_twips, None)
+            .map_err(|e| format!("Couldn't paste diagram: {e}"))
     }
 
     /// A native file.

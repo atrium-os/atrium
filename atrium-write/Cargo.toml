@@ -23,6 +23,7 @@ officina-core = { path = "../officina-core" }
 # Writers, protection and the launcher: the readers run in the convert worker.
 officina-convert = { path = "../officina-convert", default-features = false }
 officina-text = { path = "../officina-text" }
+officina-diagram = { path = "../officina-diagram", default-features = false }
 # Pictures come from the convert worker (officina_convert::pictures).
 officina-pdf = { path = "../officina-pdf", default-features = false }
 officina-spell = { path = "../officina-spell" }
@@ -53,5 +54,4 @@ strip = false
 [dev-dependencies]
 # Tests make foreign sample files with the readers' crate.
 officina-convert = { path = "../officina-convert", features = ["read"] }
-officina-diagram = { path = "../officina-diagram", default-features = false }
 png = "0.17"

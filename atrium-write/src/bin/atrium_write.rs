@@ -630,14 +630,16 @@ fn main() {
     // Closing waits on Save As (true), and Don't Save drops the changes.
     let mut close_after_save = false;
     let mut discard = false;
+    let mut tabula = pergola::clipboard::Tabula::default();
     'main: loop {
         let busy = asking.is_some() || printing.is_some() || print_pdf.is_some();
         let mut typed_delim: Option<char> = None;
         let stepped = win.step_with(&mut app, Some(Duration::from_millis(if busy { 20 } else { 250 })), |ev| match ev {
-            fresco_client::Event::Key { hid_usage, pressed: true, modifiers, repeat, .. } => {
+            fresco_client::Event::Key { hid_usage, pressed: true, modifiers, repeat, activation, .. } => {
                 let ctrl = modifiers & 0b0001_0001 != 0;
                 let shift = modifiers & 0b0010_0010 != 0;
                 let alt = modifiers & 0b0100_0100 != 0;
+                let meta = modifiers & 0b1000_1000 != 0;
                 if !repeat && ctrl && !alt && !shift && *hid_usage == 0x13 {
                     want_print = true;
                     return true;
@@ -680,6 +682,27 @@ fn main() {
                 }
                 if !run.write.allow_edit_key(*hid_usage, *modifiers) {
                     run.set_status("Document is read-only.");
+                    return true;
+                }
+                if !repeat
+                    && (ctrl || meta)
+                    && !alt
+                    && !shift
+                    && *hid_usage == 0x19
+                    && !run.write.has_any_text_bar_open()
+                    && !run.write.doc.borrow().ed.borrow().reading
+                    && *activation != [0u8; 16]
+                {
+                    use pergola::clipboard::Backend;
+                    match tabula.get(*activation, atrium_write::clipboard::PASTE_ACCEPT) {
+                        Ok(Some((mime, bytes))) => {
+                            if let Err(e) = run.write.paste_clipboard_payload(&mime, &bytes) {
+                                run.set_status(e);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => run.set_status(format!("Couldn't paste: {e:?}")),
+                    }
                     return true;
                 }
                 if !run.write.has_any_text_bar_open() {
