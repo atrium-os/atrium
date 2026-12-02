@@ -1350,8 +1350,9 @@ fn rect_steps_pt(x: f64, y: f64, w: f64, h: f64) -> Vec<PathStep> {
 }
 
 fn is_open_polyline(vp: &VecPath) -> bool {
-    !vp.steps.iter().any(|s| matches!(s, PathStep::Close | PathStep::CubicTo(..)))
-        && vp.steps.len() >= 2
+    vp.steps.len() >= 2
+        && matches!(vp.steps.first(), Some(PathStep::MoveTo(..)))
+        && vp.steps[1..].iter().all(|s| matches!(s, PathStep::LineTo(..)))
 }
 
 fn extract_polyline(vp: &VecPath) -> Option<Vec<(f64, f64)>> {

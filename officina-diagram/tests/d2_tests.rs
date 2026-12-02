@@ -660,12 +660,12 @@ fn containers_lists_swimlanes_callouts_and_data_graphics() {
     assert!(svg.contains("State: Healthy") && svg.contains("#bbf7d0") && svg.contains("#2563eb"));
 }
 
-// ── 6. All 7 Built-in Clean-Room Stencil Packs ───────────────────────────────
+// ── 6. All 9 Built-in Clean-Room Stencil Packs ───────────────────────────────
 
 #[test]
-fn seven_builtin_stencil_packs_valid_roundtrip_and_render() {
+fn nine_builtin_stencil_packs_valid_roundtrip_and_render() {
     let packs = builtin_stencils();
-    assert_eq!(packs.len(), 7);
+    assert_eq!(packs.len(), 9);
     let expected_min = [
         ("Basic Shapes", 12usize),
         ("Flowchart", 12),
@@ -674,6 +674,8 @@ fn seven_builtin_stencil_packs_valid_roundtrip_and_render() {
         ("Org Chart", 6),
         ("Entity-Relationship", 6),
         ("BPMN & Swimlanes", 12),
+        ("Floor Plan & Architecture", 10),
+        ("UI Wireframe & Mobile", 10),
     ];
     let mut seen_ids = std::collections::HashSet::new();
     let mut seen_uids = std::collections::HashSet::new();

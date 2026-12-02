@@ -1,7 +1,7 @@
 //! Built-in clean-room stencils and master instantiation
 //! (`docs/spec/officina-diagram.md` §5.5, D2).
 //!
-//! Ships 7 clean-room MIT/Apache-2.0 stencil packs:
+//! Ships 9 clean-room MIT/Apache-2.0 stencil packs:
 //! 1. `Basic Shapes`
 //! 2. `Flowchart`
 //! 3. `UML`
@@ -9,20 +9,23 @@
 //! 5. `Org Chart`
 //! 6. `Entity-Relationship`
 //! 7. `BPMN & Swimlanes`
+//! 8. `Floor Plan & Architecture`
+//! 9. `UI Wireframe & Mobile`
 
 use std::collections::HashSet;
 use std::f64::consts::TAU;
 
 use crate::containers::CELL_STRUCTURE_TYPE;
+use crate::dimension::{build_dimension_master_shape, sync_dimension_geometry, CELL_DIM_KIND, CELL_DIM_OFFSET};
 use crate::model::{
     default_box_ports, Cell, Color, ConnectionPoint, ControlHandle, DashPattern, Diagram, Fill,
-    GeomRow, GeomSection, Line1D, LineCap, LineJoin, Master, MasterType, PropType, Shape, ShapeId,
-    ShapeProperty, ShapeStyle, ShapeText, Stencil, Stroke, Structure, StructureKind, Theme,
-    MAX_GROUP_DEPTH,
+    GeomRow, GeomSection, HatchPattern, Line1D, LineCap, LineJoin, Master, MasterType, PropType,
+    Shape, ShapeId, ShapeProperty, ShapeStyle, ShapeText, Stencil, Stroke, Structure,
+    StructureKind, Theme, MAX_GROUP_DEPTH,
 };
 
-/// Canonical names of the 7 built-in stencil packs.
-pub const BUILTIN_STENCIL_NAMES: [&str; 7] = [
+/// Canonical names of the 9 built-in stencil packs.
+pub const BUILTIN_STENCIL_NAMES: [&str; 9] = [
     "Basic Shapes",
     "Flowchart",
     "UML",
@@ -30,9 +33,11 @@ pub const BUILTIN_STENCIL_NAMES: [&str; 7] = [
     "Org Chart",
     "Entity-Relationship",
     "BPMN & Swimlanes",
+    "Floor Plan & Architecture",
+    "UI Wireframe & Mobile",
 ];
 
-/// Returns all 7 clean-room built-in stencil packs shipped with Officina Diagram.
+/// Returns all 9 clean-room built-in stencil packs shipped with Officina Diagram.
 pub fn builtin_stencils() -> Vec<Stencil> {
     vec![
         basic_shapes_stencil(),
@@ -42,6 +47,8 @@ pub fn builtin_stencils() -> Vec<Stencil> {
         org_chart_stencil(),
         er_stencil(),
         bpmn_swimlanes_stencil(),
+        floor_plan_stencil(),
+        ui_wireframe_stencil(),
     ]
 }
 
@@ -1799,6 +1806,663 @@ fn bpmn_swimlanes_stencil() -> Stencil {
     }
 }
 
+// ── Pack 8: Floor Plan & Architecture (10 masters) ───────────────────────────
+
+fn floor_plan_stencil() -> Stencil {
+    let pack = "floorplan";
+    let k = 0.552_284_749_830_793_6;
+    let arch_stroke = || stroke_rgb(0x1E, 0x29, 0x3B, 1.0);
+    let furn_fill = || fill_rgb(0xF8, 0xFA, 0xFC);
+
+    // 1. Structural Wall Segment with architectural diagonal hatch.
+    let mut wall = build_master(MasterSpec {
+        id: 701,
+        pack,
+        name: "Wall Segment",
+        prompt: "Structural architectural wall segment",
+        w: 2.5,
+        h: 0.2,
+        fill: Fill::Hatch {
+            pattern: HatchPattern::Diag45,
+            fg: Color::rgb(0x47, 0x55, 0x69),
+            bg: Some(Color::rgb(0xE2, 0xE8, 0xF0)),
+            spacing_in: 0.1,
+        },
+        stroke: stroke_rgb(0x0F, 0x17, 0x2A, 1.5),
+        geoms: vec![GeomSection::unit_rect()],
+        label: "",
+    });
+    if let Some(s) = wall.shapes.first_mut() {
+        s.connection_points = vec![
+            ConnectionPoint { ix: Some(0), name: None, x: 0.0, y: 0.1, dir_x: -1.0, dir_y: 0.0, kind: 2, del: false },
+            ConnectionPoint { ix: Some(1), name: None, x: 2.5, y: 0.1, dir_x: 1.0, dir_y: 0.0, kind: 2, del: false },
+            ConnectionPoint { ix: Some(2), name: None, x: 1.25, y: 0.2, dir_x: 0.0, dir_y: 1.0, kind: 2, del: false },
+            ConnectionPoint { ix: Some(3), name: None, x: 1.25, y: 0.0, dir_x: 0.0, dir_y: -1.0, kind: 2, del: false },
+        ];
+    }
+
+    // 2. Single Door Swing (wall jambs + door leaf + 90° quarter-circle swing arc).
+    let single_door = build_master(MasterSpec {
+        id: 702,
+        pack,
+        name: "Single Door Swing",
+        prompt: "Single architectural hinged door with 90-degree swing arc",
+        w: 0.9,
+        h: 0.9,
+        fill: Fill::None,
+        stroke: arch_stroke(),
+        geoms: vec![
+            // Door leaf panel along left edge (hinge at bottom-left (0, 0.08)).
+            closed_sec(0, rel_rect(0.0, 0.08, 0.08, 1.0)),
+            // 90° quarter-circle swing arc + threshold jamb ticks.
+            detail_sec(
+                1,
+                vec![
+                    GeomRow::RelMoveTo { x: 0.04, y: 1.0 },
+                    GeomRow::RelCubBezTo {
+                        x: 1.0,
+                        y: 0.08,
+                        a: 0.04 + 0.96 * k,
+                        b: 1.0,
+                        c: 1.0,
+                        d: 0.08 + 0.92 * k,
+                    },
+                    GeomRow::RelMoveTo { x: 0.0, y: 0.0 },
+                    GeomRow::RelLineTo { x: 0.0, y: 0.14 },
+                    GeomRow::RelMoveTo { x: 1.0, y: 0.0 },
+                    GeomRow::RelLineTo { x: 1.0, y: 0.14 },
+                ],
+            ),
+        ],
+        label: "",
+    });
+
+    // 3. Double Door (twin opposing leaves + twin quarter-circle swing arcs).
+    let double_door = build_master(MasterSpec {
+        id: 703,
+        pack,
+        name: "Double Door",
+        prompt: "Double architectural hinged door with symmetric swing arcs",
+        w: 1.8,
+        h: 0.9,
+        fill: Fill::None,
+        stroke: arch_stroke(),
+        geoms: vec![
+            closed_sec(
+                0,
+                vec![
+                    // Left leaf
+                    GeomRow::RelMoveTo { x: 0.0, y: 0.08 },
+                    GeomRow::RelLineTo { x: 0.04, y: 0.08 },
+                    GeomRow::RelLineTo { x: 0.04, y: 1.0 },
+                    GeomRow::RelLineTo { x: 0.0, y: 1.0 },
+                    GeomRow::RelLineTo { x: 0.0, y: 0.08 },
+                    // Right leaf
+                    GeomRow::RelMoveTo { x: 0.96, y: 0.08 },
+                    GeomRow::RelLineTo { x: 1.0, y: 0.08 },
+                    GeomRow::RelLineTo { x: 1.0, y: 1.0 },
+                    GeomRow::RelLineTo { x: 0.96, y: 1.0 },
+                    GeomRow::RelLineTo { x: 0.96, y: 0.08 },
+                ],
+            ),
+            detail_sec(
+                1,
+                vec![
+                    // Left swing arc to center
+                    GeomRow::RelMoveTo { x: 0.02, y: 1.0 },
+                    GeomRow::RelCubBezTo {
+                        x: 0.5,
+                        y: 0.08,
+                        a: 0.02 + 0.48 * k,
+                        b: 1.0,
+                        c: 0.5,
+                        d: 0.08 + 0.92 * k,
+                    },
+                    // Right swing arc to center
+                    GeomRow::RelMoveTo { x: 0.98, y: 1.0 },
+                    GeomRow::RelCubBezTo {
+                        x: 0.5,
+                        y: 0.08,
+                        a: 0.98 - 0.48 * k,
+                        b: 1.0,
+                        c: 0.5,
+                        d: 0.08 + 0.92 * k,
+                    },
+                ],
+            ),
+        ],
+        label: "",
+    });
+
+    // 4. Window (architectural glazed wall opening).
+    let window = build_master(MasterSpec {
+        id: 704,
+        pack,
+        name: "Window",
+        prompt: "Architectural double-glazed window opening",
+        w: 1.4,
+        h: 0.22,
+        fill: fill_rgb(0xE0, 0xF2, 0xFE),
+        stroke: arch_stroke(),
+        geoms: vec![
+            GeomSection::unit_rect(),
+            detail_sec(
+                1,
+                vec![
+                    // Double glazing panes + end mullions
+                    GeomRow::RelMoveTo { x: 0.0, y: 0.36 },
+                    GeomRow::RelLineTo { x: 1.0, y: 0.36 },
+                    GeomRow::RelMoveTo { x: 0.0, y: 0.64 },
+                    GeomRow::RelLineTo { x: 1.0, y: 0.64 },
+                    GeomRow::RelMoveTo { x: 0.06, y: 0.0 },
+                    GeomRow::RelLineTo { x: 0.06, y: 1.0 },
+                    GeomRow::RelMoveTo { x: 0.94, y: 0.0 },
+                    GeomRow::RelLineTo { x: 0.94, y: 1.0 },
+                ],
+            ),
+        ],
+        label: "",
+    });
+
+    // 5. Office Desk (workstation surface with monitor & keyboard silhouette).
+    let desk = build_master(MasterSpec {
+        id: 705,
+        pack,
+        name: "Office Desk",
+        prompt: "Office workstation desk with monitor footprint",
+        w: 1.6,
+        h: 0.85,
+        fill: furn_fill(),
+        stroke: arch_stroke(),
+        geoms: vec![
+            closed_sec(0, rounded_rect_rows(0.03, 0.06)),
+            detail_sec(
+                1,
+                vec![
+                    // Monitor bar near back edge
+                    GeomRow::RelMoveTo { x: 0.30, y: 0.82 },
+                    GeomRow::RelLineTo { x: 0.70, y: 0.82 },
+                    GeomRow::RelLineTo { x: 0.70, y: 0.72 },
+                    GeomRow::RelLineTo { x: 0.30, y: 0.72 },
+                    GeomRow::RelLineTo { x: 0.30, y: 0.82 },
+                    // Keyboard outline
+                    GeomRow::RelMoveTo { x: 0.34, y: 0.34 },
+                    GeomRow::RelLineTo { x: 0.66, y: 0.34 },
+                    GeomRow::RelLineTo { x: 0.66, y: 0.18 },
+                    GeomRow::RelLineTo { x: 0.34, y: 0.18 },
+                    GeomRow::RelLineTo { x: 0.34, y: 0.34 },
+                ],
+            ),
+        ],
+        label: "Desk",
+    });
+
+    // 6. Conference Table (rounded meeting table with 6 chair seat ticks).
+    let conf_table = build_master(MasterSpec {
+        id: 706,
+        pack,
+        name: "Conference Table",
+        prompt: "Meeting room conference table with seating positions",
+        w: 2.6,
+        h: 1.2,
+        fill: furn_fill(),
+        stroke: arch_stroke(),
+        geoms: vec![
+            closed_sec(0, rounded_rect_rows(0.14, 0.28)),
+            detail_sec(
+                1,
+                vec![
+                    // Top 3 seating markers
+                    GeomRow::RelMoveTo { x: 0.22, y: 1.0 },
+                    GeomRow::RelLineTo { x: 0.34, y: 1.0 },
+                    GeomRow::RelMoveTo { x: 0.44, y: 1.0 },
+                    GeomRow::RelLineTo { x: 0.56, y: 1.0 },
+                    GeomRow::RelMoveTo { x: 0.66, y: 1.0 },
+                    GeomRow::RelLineTo { x: 0.78, y: 1.0 },
+                    // Center cable grommet rectangle
+                    GeomRow::RelMoveTo { x: 0.36, y: 0.44 },
+                    GeomRow::RelLineTo { x: 0.64, y: 0.44 },
+                    GeomRow::RelLineTo { x: 0.64, y: 0.56 },
+                    GeomRow::RelLineTo { x: 0.36, y: 0.56 },
+                    GeomRow::RelLineTo { x: 0.36, y: 0.44 },
+                ],
+            ),
+        ],
+        label: "Conference",
+    });
+
+    // 7. Chair (task chair plan view: seat cushion + curved backrest).
+    let chair = build_master(MasterSpec {
+        id: 707,
+        pack,
+        name: "Chair",
+        prompt: "Office task chair floor-plan footprint",
+        w: 0.6,
+        h: 0.6,
+        fill: furn_fill(),
+        stroke: arch_stroke(),
+        geoms: vec![
+            closed_sec(0, rounded_rect_rows(0.18, 0.18)),
+            detail_sec(
+                1,
+                vec![
+                    // Backrest band along top
+                    GeomRow::RelMoveTo { x: 0.14, y: 0.78 },
+                    GeomRow::RelCubBezTo { x: 0.86, y: 0.78, a: 0.32, b: 0.92, c: 0.68, d: 0.92 },
+                ],
+            ),
+        ],
+        label: "",
+    });
+
+    // 8. Server Rack Footprint (42U data-center cabinet plan view).
+    let mut rack = build_master(MasterSpec {
+        id: 708,
+        pack,
+        name: "Server Rack Footprint",
+        prompt: "42U data-center server cabinet floor-plan footprint",
+        w: 0.85,
+        h: 1.15,
+        fill: fill_rgb(0xF1, 0xF5, 0xF9),
+        stroke: stroke_rgb(0x0F, 0x17, 0x2A, 1.2),
+        geoms: vec![
+            GeomSection::unit_rect(),
+            detail_sec(
+                1,
+                vec![
+                    // Diagonal X footprint + front perforated door band
+                    GeomRow::RelMoveTo { x: 0.0, y: 0.12 },
+                    GeomRow::RelLineTo { x: 1.0, y: 0.12 },
+                    GeomRow::RelMoveTo { x: 0.0, y: 0.12 },
+                    GeomRow::RelLineTo { x: 1.0, y: 1.0 },
+                    GeomRow::RelMoveTo { x: 1.0, y: 0.12 },
+                    GeomRow::RelLineTo { x: 0.0, y: 1.0 },
+                ],
+            ),
+        ],
+        label: "Rack",
+    });
+    if let Some(s) = rack.shapes.first_mut() {
+        s.properties.push(ShapeProperty {
+            name: "RackUnits".into(),
+            label: "Rack Units".into(),
+            prop_type: PropType::String,
+            value: "42U".into(),
+            ..Default::default()
+        });
+    }
+
+    // 9. Staircase (architectural stair flight with treads and UP direction arrow).
+    let staircase = build_master(MasterSpec {
+        id: 709,
+        pack,
+        name: "Staircase",
+        prompt: "Architectural staircase flight with treads and direction arrow",
+        w: 2.2,
+        h: 1.0,
+        fill: fill_rgb(0xFF, 0xFF, 0xFF),
+        stroke: arch_stroke(),
+        geoms: vec![
+            GeomSection::unit_rect(),
+            detail_sec(
+                1,
+                vec![
+                    // 7 stair treads
+                    GeomRow::RelMoveTo { x: 0.125, y: 0.0 },
+                    GeomRow::RelLineTo { x: 0.125, y: 1.0 },
+                    GeomRow::RelMoveTo { x: 0.25, y: 0.0 },
+                    GeomRow::RelLineTo { x: 0.25, y: 1.0 },
+                    GeomRow::RelMoveTo { x: 0.375, y: 0.0 },
+                    GeomRow::RelLineTo { x: 0.375, y: 1.0 },
+                    GeomRow::RelMoveTo { x: 0.50, y: 0.0 },
+                    GeomRow::RelLineTo { x: 0.50, y: 1.0 },
+                    GeomRow::RelMoveTo { x: 0.625, y: 0.0 },
+                    GeomRow::RelLineTo { x: 0.625, y: 1.0 },
+                    GeomRow::RelMoveTo { x: 0.75, y: 0.0 },
+                    GeomRow::RelLineTo { x: 0.75, y: 1.0 },
+                    GeomRow::RelMoveTo { x: 0.875, y: 0.0 },
+                    GeomRow::RelLineTo { x: 0.875, y: 1.0 },
+                    // Center walk-line and arrow chevron
+                    GeomRow::RelMoveTo { x: 0.08, y: 0.5 },
+                    GeomRow::RelLineTo { x: 0.92, y: 0.5 },
+                    GeomRow::RelMoveTo { x: 0.82, y: 0.66 },
+                    GeomRow::RelLineTo { x: 0.92, y: 0.5 },
+                    GeomRow::RelLineTo { x: 0.82, y: 0.34 },
+                ],
+            ),
+        ],
+        label: "",
+    });
+
+    // 10. Live Dimension Line (genuine 1D dimension shape with live ShapeSheet `<fld>`).
+    let dim_shape = build_dimension_master_shape(1, 2.0, 0.35);
+    let dim_master = Master {
+        id: 710,
+        name: "Dimension Line".into(),
+        prompt: "Live architectural dimension line with scale-aware measurement".into(),
+        unique_id: format!("officina:builtin:{pack}:Dimension Line"),
+        master_type: MasterType::Normal,
+        shapes: vec![dim_shape],
+        root_shapes: vec![1],
+        icon_png: None,
+    };
+
+    Stencil {
+        name: "Floor Plan & Architecture".into(),
+        theme: Theme::default(),
+        masters: vec![
+            wall,
+            single_door,
+            double_door,
+            window,
+            desk,
+            conf_table,
+            chair,
+            rack,
+            staircase,
+            dim_master,
+        ],
+        media: Vec::new(),
+    }
+}
+
+// ── Pack 9: UI Wireframe & Mobile (10 masters) ───────────────────────────────
+
+fn ui_wireframe_stencil() -> Stencil {
+    let pack = "wireframe";
+    let ui_border = || stroke_rgb(0x47, 0x55, 0x69, 1.0);
+    let ui_surface = || fill_rgb(0xFF, 0xFF, 0xFF);
+
+    Stencil {
+        name: "UI Wireframe & Mobile".into(),
+        theme: Theme::default(),
+        masters: vec![
+            // 1. Browser Window
+            build_master(MasterSpec {
+                id: 801,
+                pack,
+                name: "Browser Window",
+                prompt: "Desktop web browser wireframe chrome",
+                w: 3.6,
+                h: 2.4,
+                fill: ui_surface(),
+                stroke: ui_border(),
+                geoms: vec![
+                    closed_sec(0, rounded_rect_rows(0.025, 0.038)),
+                    detail_sec(
+                        1,
+                        vec![
+                            // Top chrome bar divider
+                            GeomRow::RelMoveTo { x: 0.0, y: 0.86 },
+                            GeomRow::RelLineTo { x: 1.0, y: 0.86 },
+                            // Traffic-light window dots
+                            GeomRow::Ellipse { x: 0.16, y: 2.23, a: 0.20, b: 2.23, c: 0.16, d: 2.27 },
+                            GeomRow::Ellipse { x: 0.30, y: 2.23, a: 0.34, b: 2.23, c: 0.30, d: 2.27 },
+                            GeomRow::Ellipse { x: 0.44, y: 2.23, a: 0.48, b: 2.23, c: 0.44, d: 2.27 },
+                            // URL address bar box
+                            GeomRow::RelMoveTo { x: 0.18, y: 0.89 },
+                            GeomRow::RelLineTo { x: 0.88, y: 0.89 },
+                            GeomRow::RelLineTo { x: 0.88, y: 0.96 },
+                            GeomRow::RelLineTo { x: 0.18, y: 0.96 },
+                            GeomRow::RelLineTo { x: 0.18, y: 0.89 },
+                        ],
+                    ),
+                ],
+                label: "",
+            }),
+            // 2. Mobile Frame
+            build_master(MasterSpec {
+                id: 802,
+                pack,
+                name: "Mobile Frame",
+                prompt: "Smartphone device wireframe bezel",
+                w: 1.55,
+                h: 3.0,
+                fill: ui_surface(),
+                stroke: stroke_rgb(0x1E, 0x29, 0x3B, 1.4),
+                geoms: vec![
+                    closed_sec(0, rounded_rect_rows(0.12, 0.06)),
+                    detail_sec(
+                        1,
+                        vec![
+                            // Inner screen viewport
+                            GeomRow::RelMoveTo { x: 0.06, y: 0.08 },
+                            GeomRow::RelLineTo { x: 0.94, y: 0.08 },
+                            GeomRow::RelLineTo { x: 0.94, y: 0.91 },
+                            GeomRow::RelLineTo { x: 0.06, y: 0.91 },
+                            GeomRow::RelLineTo { x: 0.06, y: 0.08 },
+                            // Speaker notch pill
+                            GeomRow::RelMoveTo { x: 0.38, y: 0.95 },
+                            GeomRow::RelLineTo { x: 0.62, y: 0.95 },
+                            // Home indicator bar
+                            GeomRow::RelMoveTo { x: 0.34, y: 0.04 },
+                            GeomRow::RelLineTo { x: 0.66, y: 0.04 },
+                        ],
+                    ),
+                ],
+                label: "",
+            }),
+            // 3. Primary Button
+            build_master(MasterSpec {
+                id: 803,
+                pack,
+                name: "Primary Button",
+                prompt: "Primary call-to-action UI button",
+                w: 1.25,
+                h: 0.42,
+                fill: fill_rgb(0x25, 0x63, 0xEB),
+                stroke: stroke_rgb(0x1D, 0x4E, 0xD8, 1.0),
+                geoms: vec![closed_sec(0, rounded_rect_rows(0.10, 0.28))],
+                label: "Button",
+            }),
+            // 4. Text Input
+            build_master(MasterSpec {
+                id: 804,
+                pack,
+                name: "Text Input",
+                prompt: "Form text input field",
+                w: 2.1,
+                h: 0.42,
+                fill: ui_surface(),
+                stroke: stroke_rgb(0x94, 0xA3, 0xB8, 1.0),
+                geoms: vec![closed_sec(0, rounded_rect_rows(0.05, 0.22))],
+                label: "Enter text...",
+            }),
+            // 5. Modal Dialog
+            build_master(MasterSpec {
+                id: 805,
+                pack,
+                name: "Modal Dialog",
+                prompt: "Overlay modal dialog card",
+                w: 2.6,
+                h: 1.75,
+                fill: ui_surface(),
+                stroke: stroke_rgb(0x33, 0x41, 0x55, 1.1),
+                geoms: vec![
+                    closed_sec(0, rounded_rect_rows(0.04, 0.06)),
+                    detail_sec(
+                        1,
+                        vec![
+                            // Header separator
+                            GeomRow::RelMoveTo { x: 0.0, y: 0.78 },
+                            GeomRow::RelLineTo { x: 1.0, y: 0.78 },
+                            // Close 'x' icon top-right
+                            GeomRow::RelMoveTo { x: 0.90, y: 0.85 },
+                            GeomRow::RelLineTo { x: 0.95, y: 0.93 },
+                            GeomRow::RelMoveTo { x: 0.90, y: 0.93 },
+                            GeomRow::RelLineTo { x: 0.95, y: 0.85 },
+                            // Footer separator + confirm button outline
+                            GeomRow::RelMoveTo { x: 0.0, y: 0.24 },
+                            GeomRow::RelLineTo { x: 1.0, y: 0.24 },
+                            GeomRow::RelMoveTo { x: 0.68, y: 0.06 },
+                            GeomRow::RelLineTo { x: 0.94, y: 0.06 },
+                            GeomRow::RelLineTo { x: 0.94, y: 0.18 },
+                            GeomRow::RelLineTo { x: 0.68, y: 0.18 },
+                            GeomRow::RelLineTo { x: 0.68, y: 0.06 },
+                        ],
+                    ),
+                ],
+                label: "Modal Title",
+            }),
+            // 6. Content Card
+            build_master(MasterSpec {
+                id: 806,
+                pack,
+                name: "Content Card",
+                prompt: "Wireframe content card with media placeholder",
+                w: 1.9,
+                h: 2.1,
+                fill: ui_surface(),
+                stroke: ui_border(),
+                geoms: vec![
+                    closed_sec(0, rounded_rect_rows(0.05, 0.045)),
+                    detail_sec(
+                        1,
+                        vec![
+                            // Top image placeholder with diagonal X
+                            GeomRow::RelMoveTo { x: 0.0, y: 0.50 },
+                            GeomRow::RelLineTo { x: 1.0, y: 0.50 },
+                            GeomRow::RelMoveTo { x: 0.0, y: 0.50 },
+                            GeomRow::RelLineTo { x: 1.0, y: 1.0 },
+                            GeomRow::RelMoveTo { x: 1.0, y: 0.50 },
+                            GeomRow::RelLineTo { x: 0.0, y: 1.0 },
+                            // Skeleton text bars
+                            GeomRow::RelMoveTo { x: 0.10, y: 0.34 },
+                            GeomRow::RelLineTo { x: 0.72, y: 0.34 },
+                            GeomRow::RelMoveTo { x: 0.10, y: 0.22 },
+                            GeomRow::RelLineTo { x: 0.88, y: 0.22 },
+                            GeomRow::RelMoveTo { x: 0.10, y: 0.12 },
+                            GeomRow::RelLineTo { x: 0.60, y: 0.12 },
+                        ],
+                    ),
+                ],
+                label: "",
+            }),
+            // 7. Sidebar Nav
+            build_master(MasterSpec {
+                id: 807,
+                pack,
+                name: "Sidebar Nav",
+                prompt: "Vertical application navigation sidebar",
+                w: 1.15,
+                h: 2.6,
+                fill: fill_rgb(0xF8, 0xFA, 0xFC),
+                stroke: ui_border(),
+                geoms: vec![
+                    GeomSection::unit_rect(),
+                    detail_sec(
+                        1,
+                        vec![
+                            // Active item highlight box
+                            GeomRow::RelMoveTo { x: 0.10, y: 0.78 },
+                            GeomRow::RelLineTo { x: 0.90, y: 0.78 },
+                            GeomRow::RelLineTo { x: 0.90, y: 0.88 },
+                            GeomRow::RelLineTo { x: 0.10, y: 0.88 },
+                            GeomRow::RelLineTo { x: 0.10, y: 0.78 },
+                            // Menu item lines
+                            GeomRow::RelMoveTo { x: 0.16, y: 0.68 },
+                            GeomRow::RelLineTo { x: 0.78, y: 0.68 },
+                            GeomRow::RelMoveTo { x: 0.16, y: 0.56 },
+                            GeomRow::RelLineTo { x: 0.72, y: 0.56 },
+                            GeomRow::RelMoveTo { x: 0.16, y: 0.44 },
+                            GeomRow::RelLineTo { x: 0.80, y: 0.44 },
+                            GeomRow::RelMoveTo { x: 0.16, y: 0.32 },
+                            GeomRow::RelLineTo { x: 0.64, y: 0.32 },
+                        ],
+                    ),
+                ],
+                label: "",
+            }),
+            // 8. User Avatar
+            build_master(MasterSpec {
+                id: 808,
+                pack,
+                name: "User Avatar",
+                prompt: "Circular user profile avatar placeholder",
+                w: 0.65,
+                h: 0.65,
+                fill: fill_rgb(0xE2, 0xE8, 0xF0),
+                stroke: ui_border(),
+                geoms: vec![
+                    GeomSection::unit_ellipse(0.65, 0.65),
+                    detail_sec(
+                        1,
+                        vec![
+                            // Head circle
+                            GeomRow::Ellipse { x: 0.325, y: 0.42, a: 0.435, b: 0.42, c: 0.325, d: 0.53 },
+                            // Shoulders arc
+                            GeomRow::RelMoveTo { x: 0.20, y: 0.16 },
+                            GeomRow::RelCubBezTo { x: 0.80, y: 0.16, a: 0.28, b: 0.40, c: 0.72, d: 0.40 },
+                        ],
+                    ),
+                ],
+                label: "",
+            }),
+            // 9. Chart Widget
+            build_master(MasterSpec {
+                id: 809,
+                pack,
+                name: "Chart Widget",
+                prompt: "Dashboard analytics bar chart widget",
+                w: 2.2,
+                h: 1.45,
+                fill: ui_surface(),
+                stroke: ui_border(),
+                geoms: vec![
+                    closed_sec(0, rounded_rect_rows(0.04, 0.06)),
+                    detail_sec(
+                        1,
+                        vec![
+                            // Axes
+                            GeomRow::RelMoveTo { x: 0.12, y: 0.86 },
+                            GeomRow::RelLineTo { x: 0.12, y: 0.16 },
+                            GeomRow::RelLineTo { x: 0.90, y: 0.16 },
+                            // 4 ascending bar columns
+                            GeomRow::RelMoveTo { x: 0.20, y: 0.16 },
+                            GeomRow::RelLineTo { x: 0.20, y: 0.44 },
+                            GeomRow::RelLineTo { x: 0.30, y: 0.44 },
+                            GeomRow::RelLineTo { x: 0.30, y: 0.16 },
+                            GeomRow::RelMoveTo { x: 0.38, y: 0.16 },
+                            GeomRow::RelLineTo { x: 0.38, y: 0.64 },
+                            GeomRow::RelLineTo { x: 0.48, y: 0.64 },
+                            GeomRow::RelLineTo { x: 0.48, y: 0.16 },
+                            GeomRow::RelMoveTo { x: 0.56, y: 0.16 },
+                            GeomRow::RelLineTo { x: 0.56, y: 0.52 },
+                            GeomRow::RelLineTo { x: 0.66, y: 0.52 },
+                            GeomRow::RelLineTo { x: 0.66, y: 0.16 },
+                            GeomRow::RelMoveTo { x: 0.74, y: 0.16 },
+                            GeomRow::RelLineTo { x: 0.74, y: 0.80 },
+                            GeomRow::RelLineTo { x: 0.84, y: 0.80 },
+                            GeomRow::RelLineTo { x: 0.84, y: 0.16 },
+                        ],
+                    ),
+                ],
+                label: "",
+            }),
+            // 10. Toggle Switch
+            build_master(MasterSpec {
+                id: 810,
+                pack,
+                name: "Toggle Switch",
+                prompt: "On/off pill toggle switch control",
+                w: 0.68,
+                h: 0.36,
+                fill: fill_rgb(0x25, 0x63, 0xEB),
+                stroke: stroke_rgb(0x1D, 0x4E, 0xD8, 1.0),
+                geoms: vec![
+                    closed_sec(0, rounded_rect_rows(0.26, 0.50)),
+                    detail_sec(
+                        1,
+                        vec![GeomRow::Ellipse { x: 0.50, y: 0.18, a: 0.63, b: 0.18, c: 0.50, d: 0.31 }],
+                    ),
+                ],
+                label: "",
+            }),
+        ],
+        media: Vec::new(),
+    }
+}
+
 /// Ensures `master` is embedded in `doc.masters` and instantiates a new shape
 /// (or grouped shape subtree) on `doc.pages[page_idx]` centered at `(pin_x, pin_y)`.
 pub fn instantiate_master(
@@ -1833,12 +2497,25 @@ pub fn instantiate_master(
     let mut inst = clone_master_subtree(doc, master, &root, master_id, 0, &mut visited, &mut extra_children);
     inst.xform.pin_x = pin_x;
     inst.xform.pin_y = pin_y;
+    let is_dim = inst.cells.contains_key(CELL_DIM_KIND);
+    let dim_offset = if is_dim {
+        inst.cells
+            .get(CELL_DIM_OFFSET)
+            .and_then(|c| c.val.as_f64())
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.35)
+    } else {
+        0.0
+    };
     if let Some(l) = inst.line_1d.as_mut() {
         let hw = inst.xform.width * 0.5;
         l.begin_x = pin_x - hw;
-        l.begin_y = pin_y;
+        l.begin_y = pin_y - dim_offset;
         l.end_x = pin_x + hw;
-        l.end_y = pin_y;
+        l.end_y = pin_y - dim_offset;
+    }
+    if is_dim {
+        sync_dimension_geometry(&mut inst);
     }
     let sid = inst.id;
     let page = &mut doc.pages[page_idx];

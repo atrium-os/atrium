@@ -1598,6 +1598,22 @@ fn eval_call(
             ctx.doc.pages.get(ctx.display_page_idx).map(|p| p.name.clone()).unwrap_or_default(),
         ))),
         "DOCUMENTTITLE" | "DOCTITLE" | "DOCNAME" => Ok(EvalVal::Cell(CellVal::Str(ctx.doc.title.clone()))),
+        "DIMFORMAT" => {
+            let len_in = ev_num(0)?;
+            let unit_str = match args.get(1) {
+                Some(e) => eval_inner(ctx, e, fuel)?.to_string_val(),
+                None => String::new(),
+            };
+            let parsed = crate::dimension::DimensionUnit::parse(&unit_str)
+                .unwrap_or(crate::dimension::DimensionUnit::AutoPageScale);
+            let effective = match ctx.doc.pages.get(ctx.display_page_idx) {
+                Some(page) => parsed.resolve_for_unit(page.unit),
+                None => parsed,
+            };
+            Ok(EvalVal::Cell(CellVal::Str(
+                crate::dimension::format_dimension_length(len_in, effective),
+            )))
+        }
         _ => Err(FormulaError::Unsupported(name.to_string())),
     }
 }

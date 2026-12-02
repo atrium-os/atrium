@@ -3,8 +3,10 @@
 //! No UI toolkit, no XML parser, and no image decoder live in this crate.
 
 pub mod arrows;
+pub mod boolean;
 pub mod code_export;
 pub mod containers;
+pub mod dimension;
 pub mod draw;
 pub mod geom;
 pub mod journal;
@@ -13,6 +15,7 @@ pub mod layout;
 pub mod model;
 pub mod native;
 pub mod ops;
+pub mod path_edit;
 #[cfg(feature = "png")]
 pub mod png;
 pub mod routing;
