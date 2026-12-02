@@ -45,6 +45,7 @@ enum Asking {
     Commit,
     LoadStencil,
     InsertPicture,
+    ImportShapeDataCsv,
 }
 
 /// Persona-local autosave root (never `/var/db` or `/tmp`).
@@ -90,6 +91,7 @@ fn save_name(name: &str, format: Format) -> String {
         Format::Drawio => "drawio",
         Format::Mermaid => "mmd",
         Format::Dot => "dot",
+        Format::PlantUml => "puml",
         Format::Svg => "svg",
         Format::Pdf => "pdf",
         Format::Png => "png",
@@ -565,7 +567,9 @@ fn main() {
                 Cmd::ExportPdf => want_picker = Some(Asking::SaveAs(Format::Pdf)),
                 Cmd::ExportMermaid => want_picker = Some(Asking::SaveAs(Format::Mermaid)),
                 Cmd::ExportDot => want_picker = Some(Asking::SaveAs(Format::Dot)),
+                Cmd::ExportPlantUml => want_picker = Some(Asking::SaveAs(Format::PlantUml)),
                 Cmd::ExportDrawio => want_picker = Some(Asking::SaveAs(Format::Drawio)),
+                Cmd::ImportShapeDataCsv => want_picker = Some(Asking::ImportShapeDataCsv),
                 Cmd::ExportShapeDataCsv => want_picker = Some(Asking::SaveAs(Format::Csv)),
                 Cmd::ExportShapeDataJson => want_picker = Some(Asking::SaveAs(Format::Json)),
                 Cmd::LoadStencil => want_picker = Some(Asking::LoadStencil),
@@ -661,7 +665,8 @@ fn main() {
                             kind: Kind::File,
                             extensions: [
                                 "odiagram", "ostencil", "vsdx", "vssx", "vstx", "vsdm", "vssm",
-                                "vstm", "vsd", "vdx", "odg", "drawio", "mmd", "dot", "svg",
+                                "vstm", "vsd", "vdx", "odg", "drawio", "mmd", "dot", "puml",
+                                "plantuml", "svg",
                             ]
                             .map(String::from)
                             .to_vec(),
@@ -690,6 +695,15 @@ fn main() {
                             multiple: false,
                             write: false,
                             title: "Insert a picture".into(),
+                            name: String::new(),
+                            origin: String::new(),
+                        },
+                        Asking::ImportShapeDataCsv => Filter {
+                            kind: Kind::File,
+                            extensions: ["csv"].map(String::from).to_vec(),
+                            multiple: false,
+                            write: false,
+                            title: "Import Shape Data (CSV)".into(),
                             name: String::new(),
                             origin: String::new(),
                         },
@@ -881,6 +895,23 @@ fn main() {
                                         }
                                     }
                                     Err(err) => run.set_status(format!("Couldn't read image: {err}")),
+                                }
+                                finish = true;
+                            }
+                            (Some(ToParent::File { .. }), Some(fd))
+                                if asking == Some(Asking::ImportShapeDataCsv) =>
+                            {
+                                let mut f = File::from(fd);
+                                match read_all(&mut f, officina_convert::shape_data::MAX_CSV_BYTES as u64) {
+                                    Ok(bytes) => {
+                                        let res = run.diagram.doc.borrow_mut().import_shape_data_csv(&bytes);
+                                        if let Err(err) = res {
+                                            run.diagram.doc.borrow_mut().status =
+                                                format!("CSV import failed: {err}");
+                                        }
+                                        run.diagram.changed();
+                                    }
+                                    Err(err) => run.set_status(format!("Couldn't read CSV: {err}")),
                                 }
                                 finish = true;
                             }

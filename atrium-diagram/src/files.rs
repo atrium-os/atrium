@@ -13,7 +13,7 @@ use officina_convert::odg;
 use officina_convert::sealed::{self, Protection};
 use officina_convert::shape_data;
 use officina_convert::vsdx::{self, VsdxKind};
-use officina_diagram::code_export::{export_page_dot, export_page_mermaid};
+use officina_diagram::code_export::{export_page_dot, export_page_mermaid, export_plantuml};
 use officina_diagram::draw::DrawOptions;
 use officina_diagram::model::{Diagram, Page, Stencil};
 use officina_diagram::{native, png, stencils, svg};
@@ -39,6 +39,7 @@ pub enum Format {
     Drawio,
     Mermaid,
     Dot,
+    PlantUml,
     Svg,
     Pdf,
     Png,
@@ -78,6 +79,8 @@ pub fn format_of(name: &str) -> Format {
         Format::Mermaid
     } else if lower.ends_with(".dot") {
         Format::Dot
+    } else if lower.ends_with(".puml") || lower.ends_with(".plantuml") {
+        Format::PlantUml
     } else if lower.ends_with(".svg") {
         Format::Svg
     } else if lower.ends_with(".pdf") {
@@ -102,12 +105,12 @@ pub fn is_template(name: &str) -> bool {
     matches!(format_of(name), Format::Vstx | Format::Vstm)
 }
 
-/// Read-only import formats (`.vsd`, `.vdx`, `.mmd`, `.dot`) never overwrite in place;
+/// Read-only import formats (`.vsd`, `.vdx`, `.mmd`, `.dot`, `.puml`) never overwrite in place;
 /// ordinary Save prompts Save As.
 pub fn is_import_only(name: &str) -> bool {
     matches!(
         format_of(name),
-        Format::Vsd | Format::Vdx | Format::Mermaid | Format::Dot
+        Format::Vsd | Format::Vdx | Format::Mermaid | Format::Dot | Format::PlantUml
     )
 }
 
@@ -175,6 +178,7 @@ pub fn load_with(name: &str, data: &[u8], password: Option<&str>) -> Result<Doc,
         Format::Drawio => Some("drawio"),
         Format::Mermaid => Some("mmd"),
         Format::Dot => Some("dot"),
+        Format::PlantUml => Some("puml"),
         Format::Svg => Some("svg"),
         _ => None,
     };
@@ -410,6 +414,9 @@ pub fn encode(doc: &Doc, format: Format, fonts: &dyn Fonts) -> io::Result<Vec<u8
         Format::Drawio => drawio::write(&doc.diagram, Vec::new()),
         Format::Mermaid => Ok(export_page_mermaid(&doc.diagram, doc.page_idx).into_bytes()),
         Format::Dot => Ok(export_page_dot(&doc.diagram, doc.page_idx).into_bytes()),
+        Format::PlantUml => export_plantuml(&doc.diagram, doc.page_idx)
+            .map(String::into_bytes)
+            .map_err(io::Error::other),
         Format::Csv => Ok(shape_data::export_shape_data_csv(&doc.diagram).into_bytes()),
         Format::Json => Ok(shape_data::export_shape_data_json(&doc.diagram).into_bytes()),
         Format::Vsd | Format::Vdx | Format::Other => doc.stored_native(),

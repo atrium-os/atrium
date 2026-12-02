@@ -4475,3 +4475,255 @@ fn wave7_swimlanes_org_subordinate_and_shape_data_csv_json_export() {
         vec![Cmd::ExportShapeDataCsv, Cmd::ExportShapeDataJson]
     );
 }
+
+fn make_app_with(doc: Doc) -> (App<DiagramApp>, DiagramApp) {
+    let dirty = Arc::new(AtomicBool::new(true));
+    let view = DiagramApp::new(doc, dirty.clone(), (1280.0, 800.0));
+    let mut app = App::new_with_flag(view.clone(), dirty);
+    let _ = app.tick();
+    (app, view)
+}
+
+#[test]
+fn wave8_validation_panel_click_to_jump_and_autofix_undo_redo() {
+    use atrium_diagram::palette;
+    use officina_diagram::model::{Diagram, Page};
+
+    let mut d = Diagram::new();
+    d.pages[0].name = "Page-1".into();
+    let mut p1_shape = Shape::new_rect(1, 2.0, 2.0, 2.0, 1.0);
+    p1_shape.text = ShapeText::plain("Healthy");
+    d.pages[0].add_shape(p1_shape);
+
+    // Second page with an off-page shape (triggers SHAPE_OUT_OF_PAGE_BOUNDS with can_autofix).
+    let mut p2 = Page::new(2, "Page-2");
+    let mut oob = Shape::new_rect(20, 25.0, 18.0, 2.0, 1.0);
+    oob.text = ShapeText::plain("OffPageBox");
+    let orig_xform = oob.xform;
+    p2.add_shape(oob);
+    d.pages.push(p2);
+
+    let (mut app, view) = make_app_with(Doc::from_diagram("val.odiagram", d));
+    let _ = app.tick();
+
+    // Run Check Diagram from Command Palette / toolbar command.
+    assert!(palette::ENTRIES.iter().any(|e| e.cmd == Cmd::CheckDiagram));
+    view.run_cmd(Cmd::CheckDiagram);
+    let _ = app.tick();
+    assert!(view.validation_open.get());
+
+    let oob_idx = view
+        .validation_issues
+        .borrow()
+        .iter()
+        .position(|i| i.rule_id == "SHAPE_OUT_OF_PAGE_BOUNDS" && i.shape_id == Some(20))
+        .expect("off-page issue must be detected on page 2");
+    assert_eq!(view.doc.borrow().page_idx, 0);
+
+    // Click-to-jump switches to Page-2 and selects shape 20.
+    assert!(view.jump_to_validation_issue(oob_idx));
+    let _ = app.tick();
+    assert_eq!(view.doc.borrow().page_idx, 1);
+    assert_eq!(view.canvas.borrow().selected, vec![20]);
+
+    // Auto-Fix Off-Page clamps shape 20 inside bounds and clears the issue; Undo restores it!
+    view.run_cmd(Cmd::AutoFixOutOfBounds);
+    let _ = app.tick();
+    assert!(
+        !view
+            .validation_issues
+            .borrow()
+            .iter()
+            .any(|i| i.rule_id == "SHAPE_OUT_OF_PAGE_BOUNDS"),
+        "off-page issue cleared after auto-fix"
+    );
+    let fixed_xform = view.doc.borrow().diagram.pages[1].shape(20).unwrap().xform;
+    assert_ne!(fixed_xform, orig_xform);
+
+    view.run_cmd(Cmd::Undo);
+    let _ = app.tick();
+    assert_eq!(
+        view.doc.borrow().diagram.pages[1].shape(20).unwrap().xform,
+        orig_xform
+    );
+    view.run_cmd(Cmd::Redo);
+    let _ = app.tick();
+    assert_eq!(
+        view.doc.borrow().diagram.pages[1].shape(20).unwrap().xform,
+        fixed_xform
+    );
+}
+
+#[test]
+fn wave8_hyperlinks_inspector_and_ctrl_click_internal_page_jump() {
+    use atrium_diagram::inspector::InspectorAction;
+    use officina_diagram::model::{Diagram, Page};
+    use pergola::interaction::DragPhase;
+
+    let mut d = Diagram::new();
+    d.pages[0].name = "Home".into();
+    let mut s1 = Shape::new_rect(10, 2.0, 2.0, 2.5, 1.2);
+    s1.text = ShapeText::plain("Jump Box");
+    d.pages[0].add_shape(s1);
+    let p2 = Page::new(2, "Deep Dive");
+    d.pages.push(p2);
+
+    let (mut app, view) = make_app_with(Doc::from_diagram("links.odiagram", d));
+    let _ = app.tick();
+    view.canvas.borrow_mut().selected = vec![10];
+
+    // Hostile javascript: URL rejected cleanly via Inspector.
+    view.run_inspector_action(InspectorAction::CommitHyperlink {
+        target: "javascript:alert(1)".into(),
+    });
+    assert!(view.doc.borrow().current_page().unwrap().shape(10).unwrap().hyperlinks.is_empty());
+
+    // Set internal page link (case-insensitive) via Inspector, undo & redo.
+    view.run_inspector_action(InspectorAction::CommitHyperlink {
+        target: "deep dive".into(),
+    });
+    let _ = app.tick();
+    assert_eq!(
+        view.doc.borrow().current_page().unwrap().shape(10).unwrap().hyperlinks.len(),
+        1
+    );
+    view.run_cmd(Cmd::Undo);
+    assert!(view.doc.borrow().current_page().unwrap().shape(10).unwrap().hyperlinks.is_empty());
+    view.run_cmd(Cmd::Redo);
+    assert_eq!(
+        view.doc.borrow().current_page().unwrap().shape(10).unwrap().hyperlinks.len(),
+        1
+    );
+
+    // Inspector Jump button switches straight to Page 1 ("Deep Dive").
+    view.canvas.borrow_mut().selected = vec![10];
+    view.run_inspector_action(InspectorAction::JumpHyperlink);
+    assert_eq!(view.doc.borrow().page_idx, 1);
+
+    // Return to Page 0 and Ctrl+Click on shape 10 on the canvas -> jumps straight to Page 1!
+    view.doc.borrow_mut().select_page(0);
+    let _ = app.tick();
+    let click_pt = {
+        let cv = view.canvas.borrow();
+        let h_in = view.doc.borrow().current_page().unwrap().height_in;
+        cv.camera.pt_to_screen(3.25 * 72.0, (h_in - 2.6) * 72.0)
+    };
+    let mods = Modifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+    let outcome = view.canvas.borrow_mut().on_drag(
+        &mut view.doc.borrow_mut(),
+        DragPhase::Start,
+        click_pt,
+        mods,
+    );
+    assert_eq!(outcome, atrium_diagram::canvas::CanvasOutcome::JumpToPage(1));
+    assert!(view.jump_to_page(1));
+    assert_eq!(view.doc.borrow().page_idx, 1);
+
+    // Return to Page 0 and Clear hyperlink atomically.
+    view.doc.borrow_mut().select_page(0);
+    view.canvas.borrow_mut().selected = vec![10];
+    view.run_inspector_action(InspectorAction::ClearHyperlink);
+    assert!(view.doc.borrow().current_page().unwrap().shape(10).unwrap().hyperlinks.is_empty());
+}
+
+#[test]
+fn wave8_plantuml_export_and_csv_bulk_shape_data_import() {
+    use officina_diagram::model::{Diagram, TO_PART_WHOLE_SHAPE};
+
+    let mut d = Diagram::new();
+    d.pages[0].name = "Services".into();
+    let mut gw = Shape::new_rect(1, 1.0, 3.0, 2.0, 1.0);
+    gw.name = "API Component".into();
+    gw.text = ShapeText::plain("Gateway");
+    gw.properties.push(ShapeProperty {
+        name: "Owner".into(),
+        label: "Owner".into(),
+        prop_type: PropType::String,
+        value: "OldTeam".into(),
+        ..Default::default()
+    });
+    d.pages[0].add_shape(gw);
+
+    let mut db = Shape::new_rect(2, 5.0, 3.0, 2.0, 1.0);
+    db.name = "Database".into();
+    db.text = ShapeText::plain("LedgerDB");
+    d.pages[0].add_shape(db);
+
+    let mut conn = Shape::new_connector(3, 3.0, 3.5, 5.0, 3.5);
+    conn.text = ShapeText::plain("gRPC");
+    d.pages[0].add_shape(conn);
+    d.pages[0].connects.push(Connect {
+        from_sheet: 3,
+        from_cell: "BeginX".into(),
+        from_part: FROM_PART_BEGIN,
+        to_sheet: 1,
+        to_cell: "PinX".into(),
+        to_part: TO_PART_WHOLE_SHAPE,
+    });
+    d.pages[0].connects.push(Connect {
+        from_sheet: 3,
+        from_cell: "EndX".into(),
+        from_part: FROM_PART_END,
+        to_sheet: 2,
+        to_cell: "PinX".into(),
+        to_part: TO_PART_WHOLE_SHAPE,
+    });
+
+    let (_app, view) = make_app_with(Doc::from_diagram("svc.odiagram", d));
+
+    // 1. PlantUML format detection, import-only classification, and export.
+    assert_eq!(files::format_of("arch.puml"), Format::PlantUml);
+    assert_eq!(files::format_of("arch.plantuml"), Format::PlantUml);
+    assert!(files::is_import_only("arch.puml"));
+
+    let puml_bytes = files::encode(&view.doc.borrow(), Format::PlantUml, view.fonts()).unwrap();
+    let puml = String::from_utf8(puml_bytes).unwrap();
+    assert!(puml.starts_with("@startuml\n"), "{puml}");
+    assert!(puml.ends_with("@enduml\n"), "{puml}");
+    assert!(puml.contains("component \"Gateway\" as n1"), "{puml}");
+    assert!(puml.contains("database \"LedgerDB\" as n2"), "{puml}");
+    assert!(puml.contains("n1 --> n2 : gRPC"), "{puml}");
+
+    // 2. Bulk CSV Shape-Data import updates existing & inserts new properties with full Undo/Redo!
+    let csv = b"Page,ShapeID,ShapeName,Label,Layer,Owner,SLA\nServices,1,API Component,Gateway,,Platform,99.99%\nServices,2,Database,LedgerDB,,Storage,99.95%\n";
+    let stats = view.doc.borrow_mut().import_shape_data_csv(csv).unwrap();
+    assert_eq!(stats.shapes_matched, 2);
+    assert_eq!(stats.properties_updated, 1);
+    assert!(stats.properties_inserted >= 3);
+
+    {
+        let doc = view.doc.borrow();
+        let sh1 = doc.current_page().unwrap().shape(1).unwrap();
+        assert_eq!(
+            sh1.properties.iter().find(|p| p.name == "Owner").map(|p| p.value.as_str()),
+            Some("Platform")
+        );
+        assert_eq!(
+            sh1.properties.iter().find(|p| p.name == "SLA").map(|p| p.value.as_str()),
+            Some("99.99%")
+        );
+    }
+
+    // Undo restores "OldTeam" and removes inserted "SLA".
+    view.run_cmd(Cmd::Undo);
+    {
+        let doc = view.doc.borrow();
+        let sh1 = doc.current_page().unwrap().shape(1).unwrap();
+        assert_eq!(
+            sh1.properties.iter().find(|p| p.name == "Owner").map(|p| p.value.as_str()),
+            Some("OldTeam")
+        );
+        assert!(sh1.properties.iter().find(|p| p.name == "SLA").is_none());
+    }
+
+    // Command Palette queues ExportPlantUml & ImportShapeDataCsv I/O commands.
+    view.run_cmd(Cmd::ExportPlantUml);
+    view.run_cmd(Cmd::ImportShapeDataCsv);
+    assert_eq!(
+        view.take_cmds(),
+        vec![Cmd::ExportPlantUml, Cmd::ImportShapeDataCsv]
+    );
+}

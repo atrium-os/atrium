@@ -111,6 +111,7 @@ pub fn render_pdf_with_stats(
         for_print: true,
         page_fill: Some(officina_diagram::model::rgb(255, 255, 255)),
         page_indices: None,
+        include_comments: false,
     };
 
     // Verbatim pass-through for JPEG (`image/jpeg`) avoids unnecessary CPU decode so

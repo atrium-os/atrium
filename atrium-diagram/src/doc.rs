@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use officina_convert::crypt::CryptError;
 use officina_convert::sealed::{self, Protection, Sealer};
+use officina_convert::shape_data::{self, ShapeDataImportStats};
 use officina_core::history::History;
 use officina_core::journal::{self, JournalWriter};
 use officina_core::wire::{Reader, Writer};
@@ -25,6 +26,7 @@ use officina_diagram::containers::{
 use officina_diagram::dimension::{
     create_dimension_line_ops, sync_dimension_geometry, DimensionKind, DimensionUnit, CELL_DIM_KIND,
 };
+use officina_diagram::hyperlinks::{clear_shape_hyperlink_ops, set_shape_hyperlink_ops};
 use officina_diagram::journal::{decode_record, encode_record, JournalRecord};
 use officina_diagram::layout::{
     align_shapes_ops, auto_layout_ops, distribute_shapes_ops, fit_page_to_content_ops,
@@ -1240,6 +1242,93 @@ impl Doc {
         self.run("Delete Comment", ops);
         self.status = format!("Deleted review comment #{comment_id}.");
         Ok(true)
+    }
+
+    /// Sets or replaces the primary hyperlink on `shape_id` on the active page
+    /// as a single atomic undoable/journaled transaction.
+    pub fn set_shape_hyperlink(
+        &mut self,
+        shape_id: ShapeId,
+        address: String,
+        sub_address: String,
+        description: String,
+    ) -> Result<(), String> {
+        let ops = set_shape_hyperlink_ops(
+            &self.diagram,
+            self.page_idx,
+            shape_id,
+            address,
+            sub_address,
+            description,
+        )?;
+        self.run("Set Hyperlink", ops);
+        self.status = format!("Updated hyperlink on shape #{shape_id}.");
+        Ok(())
+    }
+
+    /// Clears all hyperlinks from `shape_id` on the active page as a single atomic
+    /// undoable/journaled transaction.
+    pub fn clear_shape_hyperlink(&mut self, shape_id: ShapeId) -> Result<bool, String> {
+        let ops = clear_shape_hyperlink_ops(&self.diagram, self.page_idx, shape_id)?;
+        if ops.is_empty() {
+            return Ok(false);
+        }
+        self.run("Clear Hyperlink", ops);
+        self.status = format!("Cleared hyperlink on shape #{shape_id}.");
+        Ok(true)
+    }
+
+    /// Clamps every off-page shape across all pages inside page margins in one
+    /// atomic undoable/journaled transaction. Returns the number of fix ops applied.
+    pub fn auto_fix_out_of_bounds(&mut self) -> usize {
+        let mut ops = Vec::new();
+        for page_idx in 0..self.diagram.pages.len() {
+            ops.extend(officina_diagram::validate::fix_out_of_bounds_ops(
+                &self.diagram,
+                page_idx,
+            ));
+        }
+        let count = ops.len();
+        if count > 0 {
+            self.run("Auto-Fix Off-Page", ops);
+            self.status = format!("Clamped off-page shapes inside page bounds ({count} updates).");
+        } else {
+            self.status = "No off-page shapes to auto-fix.".into();
+        }
+        count
+    }
+
+    /// Bulk-imports Shape Data from RFC 4180 CSV bytes (`--no-default-features`-safe)
+    /// into matching shapes across foreground pages as a single atomic undoable transaction.
+    pub fn import_shape_data_csv(&mut self, csv_bytes: &[u8]) -> Result<ShapeDataImportStats, String> {
+        let mut draft = self.diagram.clone();
+        let stats = shape_data::import_shape_data_csv(&mut draft, csv_bytes)?;
+
+        let mut ops = Vec::new();
+        for (pi, page) in draft.pages.iter().enumerate() {
+            let Some(orig_page) = self.diagram.pages.get(pi) else {
+                continue;
+            };
+            for shape in &page.shapes {
+                if orig_page.shape(shape.id) != Some(shape) {
+                    ops.push(DiagramOp::SetShape {
+                        page_id: page.id,
+                        shape: Box::new(shape.clone()),
+                    });
+                }
+            }
+        }
+        if !ops.is_empty() {
+            self.run("Import Shape Data (CSV)", ops);
+        }
+        self.status = format!(
+            "Imported Shape Data CSV: {} shape(s) updated ({} updated, {} added, {} unmatched).",
+            stats.shapes_matched,
+            stats.properties_updated,
+            stats.properties_inserted,
+            stats.unmatched_rows
+        );
+        Ok(stats)
     }
 
     /// Inserts a 3-lane Cross-Functional Flowchart Swimlane Pool on the active page

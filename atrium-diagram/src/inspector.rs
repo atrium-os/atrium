@@ -23,6 +23,7 @@ use officina_diagram::shapesheet;
 use officina_diagram::swimlanes::SwimlaneOrientation;
 use officina_diagram::themes::{builtin_themes, find_builtin_theme};
 use officina_diagram::units::Unit;
+use officina_diagram::validate::{Severity, ValidationIssue};
 use pergola::geom::Rect;
 use pergola::node::{Node, TextStyle};
 use pergola::reactive::Mutable;
@@ -66,6 +67,8 @@ pub struct InspectorState {
     pub cell_formula_edit: Mutable<TextEdit>,
     pub editing_comment: Option<u32>,
     pub comment_edit: Mutable<TextEdit>,
+    pub editing_hyperlink: Option<ShapeId>,
+    pub hyperlink_edit: Mutable<TextEdit>,
 }
 
 impl InspectorState {
@@ -76,7 +79,9 @@ impl InspectorState {
             editing_cell: None,
             cell_formula_edit: Mutable::with_dirty(TextEdit::new(""), dirty.clone()),
             editing_comment: None,
-            comment_edit: Mutable::with_dirty(TextEdit::new(""), dirty),
+            comment_edit: Mutable::with_dirty(TextEdit::new(""), dirty.clone()),
+            editing_hyperlink: None,
+            hyperlink_edit: Mutable::with_dirty(TextEdit::new(""), dirty),
         }
     }
 
@@ -84,12 +89,14 @@ impl InspectorState {
         self.editing_prop = None;
         self.editing_cell = None;
         self.editing_comment = None;
+        self.editing_hyperlink = None;
     }
 
     pub fn is_editing(&self) -> bool {
         self.editing_prop.is_some()
             || self.editing_cell.is_some()
             || self.editing_comment.is_some()
+            || self.editing_hyperlink.is_some()
     }
 }
 
@@ -156,6 +163,11 @@ pub enum InspectorAction {
     CancelEditComment,
     ToggleCommentResolved(u32),
     DeleteComment(u32),
+    BeginEditHyperlink,
+    CommitHyperlink { target: String },
+    CancelEditHyperlink,
+    ClearHyperlink,
+    JumpHyperlink,
 }
 
 /// Returns the next curated Visio arrowhead id in `0..=45` after `cur`.
@@ -735,6 +747,96 @@ pub fn apply_action(
                 }
             };
         }
+        InspectorAction::BeginEditHyperlink => {
+            let Some(&sid) = selected.first() else {
+                return false;
+            };
+            let current = doc
+                .current_page()
+                .and_then(|p| p.shape(sid))
+                .and_then(|s| s.hyperlinks.first())
+                .map(|h| {
+                    if !h.sub_address.is_empty() {
+                        h.sub_address.clone()
+                    } else {
+                        h.address.clone()
+                    }
+                })
+                .unwrap_or_default();
+            if let Some(st) = state {
+                st.clear_edits();
+                st.editing_hyperlink = Some(sid);
+                st.hyperlink_edit.set(TextEdit::new(&current));
+            }
+            return true;
+        }
+        InspectorAction::CommitHyperlink { target } => {
+            let Some(&sid) = selected.first() else {
+                return false;
+            };
+            let trimmed = target.trim();
+            if trimmed.is_empty() {
+                if let Some(st) = state {
+                    st.editing_hyperlink = None;
+                }
+                return match doc.clear_shape_hyperlink(sid) {
+                    Ok(changed) => changed,
+                    Err(e) => {
+                        doc.status = format!("Hyperlink error: {e}");
+                        true
+                    }
+                };
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            let (address, sub_address) = if lower.starts_with("https://")
+                || lower.starts_with("http://")
+                || lower.starts_with("mailto:")
+                || lower.contains(':')
+            {
+                (trimmed.to_string(), String::new())
+            } else {
+                (String::new(), trimmed.to_string())
+            };
+            let res = doc.set_shape_hyperlink(sid, address, sub_address, trimmed.to_string());
+            match res {
+                Ok(()) => {
+                    if let Some(st) = state {
+                        st.editing_hyperlink = None;
+                    }
+                    return true;
+                }
+                Err(e) => {
+                    doc.status = format!("Hyperlink rejected: {e}");
+                    return true;
+                }
+            }
+        }
+        InspectorAction::CancelEditHyperlink => {
+            if let Some(st) = state {
+                st.editing_hyperlink = None;
+            }
+            return true;
+        }
+        InspectorAction::ClearHyperlink => {
+            let Some(&sid) = selected.first() else {
+                return false;
+            };
+            if let Some(st) = state {
+                if st.editing_hyperlink == Some(sid) {
+                    st.editing_hyperlink = None;
+                }
+            }
+            return match doc.clear_shape_hyperlink(sid) {
+                Ok(changed) => changed,
+                Err(e) => {
+                    doc.status = format!("Hyperlink clear error: {e}");
+                    true
+                }
+            };
+        }
+        InspectorAction::JumpHyperlink => {
+            return false;
+        }
         _ => {}
     }
 
@@ -1076,7 +1178,12 @@ pub fn apply_action(
             | InspectorAction::CommitComment { .. }
             | InspectorAction::CancelEditComment
             | InspectorAction::ToggleCommentResolved(_)
-            | InspectorAction::DeleteComment(_) => {}
+            | InspectorAction::DeleteComment(_)
+            | InspectorAction::BeginEditHyperlink
+            | InspectorAction::CommitHyperlink { .. }
+            | InspectorAction::CancelEditHyperlink
+            | InspectorAction::ClearHyperlink
+            | InspectorAction::JumpHyperlink => {}
         }
     }
 
@@ -1948,6 +2055,91 @@ pub fn render_inspector(
         y += 32.0;
     }
 
+    // 5b. Interactive Hyperlink controls (Internal Page or safe https/http/mailto URL).
+    if y + 52.0 <= max_y {
+        ctx.add(Node::Text {
+            rect: Rect::new(x0, y, inner_w, 14.0),
+            content: "HYPERLINK".into(),
+            style: h_style.clone(),
+        });
+        y += 16.0;
+        if state.editing_hyperlink == Some(sid) {
+            let edit_mut = state.hyperlink_edit.clone();
+            let edit_ok = edit_mut.clone();
+            let e_sub = emit.clone();
+            let fw = (inner_w - 58.0).max(72.0);
+            TextField::new(edit_mut)
+                .placeholder("Page name or https://...")
+                .autofocus(true)
+                .at(x0, y)
+                .width(fw)
+                .on_submit(move |txt| {
+                    e_sub(InspectorAction::CommitHyperlink {
+                        target: txt.to_string(),
+                    })
+                })
+                .render(ctx);
+            let e_ok = emit.clone();
+            Button::primary("OK")
+                .at(x0 + fw + 3.0, y)
+                .width(30.0)
+                .on_click(move || {
+                    let txt = edit_ok.get_cloned().text().to_string();
+                    e_ok(InspectorAction::CommitHyperlink { target: txt });
+                })
+                .render(ctx);
+            let e_cx = emit.clone();
+            Button::ghost("x")
+                .at(x0 + fw + 36.0, y)
+                .width(22.0)
+                .on_click(move || e_cx(InspectorAction::CancelEditHyperlink))
+                .render(ctx);
+            y += 34.0;
+        } else {
+            let current_link = sh
+                .hyperlinks
+                .first()
+                .map(|h| {
+                    if !h.sub_address.is_empty() {
+                        format!("Page: {}", h.sub_address)
+                    } else if !h.address.is_empty() {
+                        h.address.clone()
+                    } else {
+                        "None".to_string()
+                    }
+                })
+                .unwrap_or_else(|| "None".to_string());
+            ctx.add(Node::Text {
+                rect: Rect::new(x0, y, inner_w, 16.0),
+                content: current_link,
+                style: val_style.clone(),
+            });
+            y += 18.0;
+            let bw3 = (inner_w - 8.0) / 3.0;
+            let e_ed = emit.clone();
+            Button::secondary("Set")
+                .tooltip("Set internal page or external URL hyperlink")
+                .at(x0, y)
+                .width(bw3)
+                .on_click(move || e_ed(InspectorAction::BeginEditHyperlink))
+                .render(ctx);
+            let e_jmp = emit.clone();
+            Button::secondary("Jump")
+                .tooltip("Follow hyperlink (or Ctrl/Cmd+Click shape)")
+                .at(x0 + bw3 + 4.0, y)
+                .width(bw3)
+                .on_click(move || e_jmp(InspectorAction::JumpHyperlink))
+                .render(ctx);
+            let e_clr = emit.clone();
+            Button::ghost("Clear")
+                .at(x0 + (bw3 + 4.0) * 2.0, y)
+                .width(bw3)
+                .on_click(move || e_clr(InspectorAction::ClearHyperlink))
+                .render(ctx);
+            y += 30.0;
+        }
+    }
+
     // 6. Collapsible ShapeSheet Inspector Drawer (formula F + evaluated value V + interactive formula edit).
     if y + 30.0 <= max_y {
         let e_ss = emit.clone();
@@ -2192,5 +2384,105 @@ pub fn render_comments_panel(
                 .render(ctx);
             y += 30.0;
         }
+    }
+}
+
+/// Renders the floating **Check Diagram / Validation** panel displaying issues
+/// from [`officina_diagram::validate::validate_diagram`], with click-to-jump
+/// navigation and one-click undoable `Auto-Fix Off-Page`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_validation_panel(
+    ctx: &mut Ctx,
+    rect: Rect,
+    issues: &[ValidationIssue],
+    on_recheck: impl Fn() + Clone + Send + Sync + 'static,
+    on_autofix: impl Fn() + Clone + Send + Sync + 'static,
+    on_jump: impl Fn(usize) + Clone + Send + Sync + 'static,
+    on_close: impl Fn() + Clone + Send + Sync + 'static,
+) {
+    let t = ctx.theme;
+    ctx.add(Node::Rect {
+        rect,
+        fill: t.border_default(),
+        radius: 6.0,
+    });
+    ctx.add(Node::Rect {
+        rect: Rect::new(rect.x() + 1.0, rect.y() + 1.0, rect.w() - 2.0, rect.h() - 2.0),
+        fill: t.bg_elevated(),
+        radius: 6.0,
+    });
+
+    let pad = 10.0;
+    let x0 = rect.x() + pad;
+    let inner_w = (rect.w() - pad * 2.0).max(100.0);
+    let max_y = rect.y() + rect.h() - 8.0;
+    let mut y = rect.y() + pad;
+
+    ctx.add(Node::Text {
+        rect: Rect::new(x0, y + 4.0, (inner_w - 92.0).max(60.0), 16.0),
+        content: format!("CHECK DIAGRAM ({})", issues.len()),
+        style: TextStyle {
+            family: font::SANS.into(),
+            size: type_size::XS,
+            weight: Weight::Semibold,
+            color: t.text_primary(),
+        },
+    });
+    Button::secondary("Check")
+        .at(x0 + inner_w - 86.0, y)
+        .width(56.0)
+        .on_click(move || on_recheck())
+        .render(ctx);
+    Button::ghost("x")
+        .at(x0 + inner_w - 26.0, y)
+        .width(26.0)
+        .on_click(move || on_close())
+        .render(ctx);
+    y += 32.0;
+
+    let has_autofix = issues.iter().any(|i| i.can_autofix);
+    if has_autofix && y + 32.0 <= max_y {
+        Button::primary("Auto-Fix Off-Page")
+            .at(x0, y)
+            .width(inner_w)
+            .on_click(move || on_autofix())
+            .render(ctx);
+        y += 32.0;
+    }
+
+    let meta_style = TextStyle {
+        family: font::SANS.into(),
+        size: type_size::XS,
+        weight: Weight::Regular,
+        color: t.text_secondary(),
+    };
+
+    if issues.is_empty() {
+        ctx.add(Node::Text {
+            rect: Rect::new(x0, y + 6.0, inner_w, 18.0),
+            content: "No validation issues found.".into(),
+            style: meta_style,
+        });
+        return;
+    }
+
+    for (idx, issue) in issues.iter().take(12).enumerate() {
+        if y + 32.0 > max_y {
+            break;
+        }
+        let tag = match issue.severity {
+            Severity::Error => "ERR",
+            Severity::Warning => "WARN",
+            Severity::Info => "INFO",
+        };
+        let label = format!("[{tag}] P{}: {}", issue.page_idx + 1, issue.message);
+        let jump = on_jump.clone();
+        Button::ghost(label)
+            .tooltip(issue.rule_id)
+            .at(x0, y)
+            .width(inner_w)
+            .on_click(move || jump(idx))
+            .render(ctx);
+        y += 30.0;
     }
 }

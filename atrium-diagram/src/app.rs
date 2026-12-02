@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use officina_diagram::boolean::BoolOp;
+use officina_diagram::hyperlinks::{resolve_hyperlink, HyperlinkTarget};
 use officina_diagram::layout::{
     AlignMode, DistributeAxis, LayoutAlgorithm, LayoutDir, LayoutOptions, MatchSizeMode,
 };
@@ -21,6 +22,7 @@ use officina_diagram::ops::{
 use officina_diagram::routing::{LineRouteExt, RouteStyle};
 use officina_diagram::swimlanes::SwimlaneOrientation;
 use officina_diagram::templates::{builtin_templates, instantiate_template};
+use officina_diagram::validate::{validate_diagram, RuleSet, ValidationIssue};
 use officina_text::layout::{FixedFonts, Fonts, PinnedFonts};
 use pergola::event::{Event, Key, Modifiers};
 use pergola::geom::{Point, Rect};
@@ -65,7 +67,9 @@ pub enum Cmd {
     ExportPdf,
     ExportMermaid,
     ExportDot,
+    ExportPlantUml,
     ExportDrawio,
+    ImportShapeDataCsv,
     ExportShapeDataCsv,
     ExportShapeDataJson,
     Print,
@@ -147,6 +151,8 @@ pub enum Cmd {
     AddOrgSubordinate,
     AddComment,
     ToggleComments,
+    CheckDiagram,
+    AutoFixOutOfBounds,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -198,6 +204,8 @@ enum UiAction {
     Dock(DockAction),
     Inspector(InspectorAction),
     Find(FindAction),
+    JumpToIssue(usize),
+    CloseValidation,
     ClosePalette,
 }
 
@@ -218,6 +226,8 @@ pub struct DiagramApp {
     pub minimap_open: Rc<Cell<bool>>,
     pub templates_open: Rc<Cell<bool>>,
     pub comments_open: Rc<Cell<bool>>,
+    pub validation_open: Rc<Cell<bool>>,
+    pub validation_issues: Rc<RefCell<Vec<ValidationIssue>>>,
     replaced_doc: Rc<RefCell<Option<Doc>>>,
     pub dock_tab: Rc<Cell<DockTab>>,
     pub active_pack: Rc<Cell<usize>>,
@@ -291,6 +301,8 @@ impl DiagramApp {
             minimap_open: Rc::new(Cell::new(true)),
             templates_open: Rc::new(Cell::new(false)),
             comments_open: Rc::new(Cell::new(false)),
+            validation_open: Rc::new(Cell::new(false)),
+            validation_issues: Rc::new(RefCell::new(Vec::new())),
             replaced_doc: Rc::new(RefCell::new(None)),
             dock_tab: Rc::new(Cell::new(DockTab::Stencils)),
             active_pack: Rc::new(Cell::new(0)),
@@ -414,6 +426,13 @@ impl DiagramApp {
                 UiAction::Dock(da) => self.run_dock_action(da),
                 UiAction::Inspector(ia) => self.run_inspector_action(ia),
                 UiAction::Find(fa) => self.run_find_action(fa),
+                UiAction::JumpToIssue(idx) => {
+                    let _ = self.jump_to_validation_issue(idx);
+                }
+                UiAction::CloseValidation => {
+                    self.validation_open.set(false);
+                    self.changed();
+                }
                 UiAction::ClosePalette => {
                     self.palette.borrow_mut().close();
                     self.changed();
@@ -433,7 +452,9 @@ impl DiagramApp {
             | Cmd::ExportPdf
             | Cmd::ExportMermaid
             | Cmd::ExportDot
+            | Cmd::ExportPlantUml
             | Cmd::ExportDrawio
+            | Cmd::ImportShapeDataCsv
             | Cmd::ExportShapeDataCsv
             | Cmd::ExportShapeDataJson
             | Cmd::Print
@@ -755,6 +776,12 @@ impl DiagramApp {
                     self.inspector_state.borrow_mut().editing_comment = None;
                 }
                 self.changed();
+            }
+            Cmd::CheckDiagram => {
+                self.check_diagram();
+            }
+            Cmd::AutoFixOutOfBounds => {
+                let _ = self.auto_fix_out_of_bounds();
             }
             Cmd::ZoomIn => self.zoom_factor(1.25),
             Cmd::ZoomOut => self.zoom_factor(0.8),
@@ -1351,6 +1378,10 @@ impl DiagramApp {
             self.run_boolean(op);
             return;
         }
+        if matches!(action, InspectorAction::JumpHyperlink) {
+            self.follow_selected_hyperlink();
+            return;
+        }
         let is_fit_page = matches!(action, InspectorAction::FitPageToContent);
         let sel = self.canvas.borrow().selected.clone();
         let mut ss = self.shapesheet_open.get();
@@ -1366,6 +1397,117 @@ impl DiagramApp {
                 }
             }
             self.changed();
+        }
+    }
+
+    /// Runs the Visio Diagram Validation Engine across all pages and opens the Validation panel.
+    pub fn check_diagram(&self) {
+        let issues = {
+            let mut doc = self.doc.borrow_mut();
+            let found = validate_diagram(&doc.diagram, RuleSet::All);
+            doc.status = if found.is_empty() {
+                "Diagram check passed: 0 issues.".into()
+            } else {
+                format!("Diagram check found {} issue(s).", found.len())
+            };
+            found
+        };
+        *self.validation_issues.borrow_mut() = issues;
+        self.validation_open.set(true);
+        self.changed();
+    }
+
+    /// Switches to the page of `validation_issues[idx]`, selects & centers its shape (if any),
+    /// and opens the Comments panel if it references a review comment.
+    pub fn jump_to_validation_issue(&self, idx: usize) -> bool {
+        let Some(issue) = self.validation_issues.borrow().get(idx).cloned() else {
+            return false;
+        };
+        let switched = self.jump_to_page(issue.page_idx);
+        if !switched && self.doc.borrow().page_idx != issue.page_idx {
+            return false;
+        }
+        if let Some(sid) = issue.shape_id {
+            let doc = self.doc.borrow();
+            let mut cv = self.canvas.borrow_mut();
+            cv.editing_group = None;
+            cv.text_edit = None;
+            cv.selected = vec![sid];
+            if let Some(page) = doc.current_page() {
+                if let Some((cx, cy)) = shape_center_in(page, sid) {
+                    cv.camera.center_on_in(page.height_in, cx, cy);
+                }
+            }
+        }
+        if issue.comment_id.is_some() {
+            self.comments_open.set(true);
+        }
+        self.changed();
+        true
+    }
+
+    /// Runs the atomic undoable off-page auto-fixer and refreshes the Validation panel issues.
+    pub fn auto_fix_out_of_bounds(&self) -> usize {
+        let count = self.doc.borrow_mut().auto_fix_out_of_bounds();
+        let refreshed = validate_diagram(&self.doc.borrow().diagram, RuleSet::All);
+        *self.validation_issues.borrow_mut() = refreshed;
+        self.changed();
+        count
+    }
+
+    /// Switches the active page to `page_idx`, clearing transient edits and fitting/refreshing view.
+    pub fn jump_to_page(&self, page_idx: usize) -> bool {
+        let page_name = {
+            let mut doc = self.doc.borrow_mut();
+            if page_idx >= doc.diagram.pages.len() {
+                return false;
+            }
+            if doc.page_idx != page_idx {
+                doc.select_page(page_idx);
+            }
+            let name = doc.diagram.pages[page_idx].name.clone();
+            doc.status = format!("Jumped to page “{name}”.");
+            name
+        };
+        let _ = page_name;
+        self.renaming_page.set(None);
+        self.inspector_state.borrow_mut().clear_edits();
+        let mut cv = self.canvas.borrow_mut();
+        cv.editing_group = None;
+        cv.text_edit = None;
+        cv.selected.clear();
+        drop(cv);
+        self.changed();
+        true
+    }
+
+    /// Follows the first valid resolved hyperlink on the currently selected shape.
+    pub fn follow_selected_hyperlink(&self) -> bool {
+        let target = {
+            let sel = self.canvas.borrow().selected.clone();
+            let Some(&sid) = sel.first() else {
+                return false;
+            };
+            let doc = self.doc.borrow();
+            let Some(shape) = doc.current_page().and_then(|p| p.shape(sid)) else {
+                return false;
+            };
+            shape
+                .hyperlinks
+                .iter()
+                .find_map(|h| resolve_hyperlink(&doc.diagram, h))
+        };
+        match target {
+            Some(HyperlinkTarget::InternalPage { page_idx, .. }) => self.jump_to_page(page_idx),
+            Some(HyperlinkTarget::ExternalUrl(url)) => {
+                self.open_uri(&url);
+                true
+            }
+            None => {
+                self.doc.borrow_mut().status = "No valid hyperlink on selected shape.".into();
+                self.changed();
+                false
+            }
         }
     }
 
@@ -1826,6 +1968,8 @@ impl DiagramApp {
                 } else if self.inspector_state.borrow().is_editing() {
                     self.inspector_state.borrow_mut().clear_edits();
                     self.changed();
+                } else if self.validation_open.replace(false) {
+                    self.changed();
                 } else if self.comments_open.replace(false) {
                     self.changed();
                 } else if self.canvas.borrow_mut().cancel_active(&mut self.doc.borrow_mut()) {
@@ -1991,39 +2135,40 @@ impl View for DiagramApp {
         let paint_active = self.format_painter_armed.get();
         let find_open = self.find.borrow().open;
         let toolbar_items: &[(&str, f32, Cmd, bool)] = &[
-            ("Open", 44.0, Cmd::Open, false),
-            ("Tmpl", 44.0, Cmd::ToggleTemplates, self.templates_open.get()),
-            ("Save", 44.0, Cmd::Save, false),
-            ("Undo", 44.0, Cmd::Undo, false),
-            ("Redo", 44.0, Cmd::Redo, false),
-            ("Select", 48.0, Cmd::ToolSelect, active_tool == Tool::Select),
+            ("Open", 42.0, Cmd::Open, false),
+            ("Tmpl", 42.0, Cmd::ToggleTemplates, self.templates_open.get()),
+            ("Save", 42.0, Cmd::Save, false),
+            ("Undo", 42.0, Cmd::Undo, false),
+            ("Redo", 42.0, Cmd::Redo, false),
+            ("Select", 46.0, Cmd::ToolSelect, active_tool == Tool::Select),
             (
                 "Conn",
-                44.0,
+                42.0,
                 Cmd::ToolConnectorOrtho,
                 matches!(active_tool, Tool::Connector { .. }),
             ),
-            ("Pen", 38.0, Cmd::ToolPen, active_tool == Tool::Pen),
-            ("Dim", 38.0, Cmd::ToolDimension, active_tool == Tool::Dimension),
-            ("Vert", 40.0, Cmd::ToggleVertexEdit, active_tool == Tool::VertexEdit),
-            ("Rect", 42.0, Cmd::InsertRect, false),
-            ("Text", 42.0, Cmd::ToolText, active_tool == Tool::Text),
-            ("Paint", 44.0, Cmd::FormatPainter, paint_active),
-            ("Group", 48.0, Cmd::Group, false),
-            ("Align", 44.0, Cmd::AlignLeft, false),
-            ("Layout", 48.0, Cmd::LayoutTopDown, false),
-            ("Tree", 40.0, Cmd::LayoutOrgTree, false),
-            ("Net", 36.0, Cmd::LayoutNetwork, false),
-            ("FitPg", 42.0, Cmd::FitPageToContent, false),
-            ("Front", 44.0, Cmd::BringToFront, false),
+            ("Pen", 36.0, Cmd::ToolPen, active_tool == Tool::Pen),
+            ("Dim", 36.0, Cmd::ToolDimension, active_tool == Tool::Dimension),
+            ("Vert", 38.0, Cmd::ToggleVertexEdit, active_tool == Tool::VertexEdit),
+            ("Rect", 40.0, Cmd::InsertRect, false),
+            ("Text", 40.0, Cmd::ToolText, active_tool == Tool::Text),
+            ("Paint", 42.0, Cmd::FormatPainter, paint_active),
+            ("Group", 46.0, Cmd::Group, false),
+            ("Align", 42.0, Cmd::AlignLeft, false),
+            ("Layout", 46.0, Cmd::LayoutTopDown, false),
+            ("Tree", 38.0, Cmd::LayoutOrgTree, false),
+            ("Net", 34.0, Cmd::LayoutNetwork, false),
+            ("FitPg", 40.0, Cmd::FitPageToContent, false),
+            ("Front", 42.0, Cmd::BringToFront, false),
             ("-", 24.0, Cmd::ZoomOut, false),
             ("+", 24.0, Cmd::ZoomIn, false),
             ("Fit", 34.0, Cmd::ZoomFit, false),
-            ("Find", 40.0, Cmd::ToggleFind, find_open),
-            ("Cmt", 38.0, Cmd::ToggleComments, self.comments_open.get()),
-            ("SVG", 38.0, Cmd::ExportSvg, false),
-            ("Print", 44.0, Cmd::Print, false),
-            ("Cmd+K", 54.0, Cmd::TogglePalette, false),
+            ("Find", 38.0, Cmd::ToggleFind, find_open),
+            ("Cmt", 36.0, Cmd::ToggleComments, self.comments_open.get()),
+            ("Chk", 36.0, Cmd::CheckDiagram, self.validation_open.get()),
+            ("SVG", 36.0, Cmd::ExportSvg, false),
+            ("Print", 42.0, Cmd::Print, false),
+            ("Cmd+K", 52.0, Cmd::TogglePalette, false),
         ];
 
         let mut tx = 8.0;
@@ -2048,7 +2193,7 @@ impl View for DiagramApp {
                     dirty.store(true, Ordering::Release);
                 })
                 .render(ctx);
-            tx += w + 4.0;
+            tx += w + 3.0;
         }
 
         // 3. Import Notes / Inert Macros Banner.
@@ -2252,6 +2397,9 @@ impl View for DiagramApp {
                     .on_drag(&mut app_drag.doc.borrow_mut(), phase, pt, mods);
                 match outcome {
                     CanvasOutcome::OpenUri(url) => app_drag.open_uri(&url),
+                    CanvasOutcome::JumpToPage(page_idx) => {
+                        let _ = app_drag.jump_to_page(page_idx);
+                    }
                     CanvasOutcome::Changed => app_drag.changed(),
                     CanvasOutcome::None if cleared_inline => app_drag.changed(),
                     CanvasOutcome::None => {}
@@ -2650,6 +2798,57 @@ impl View for DiagramApp {
                     },
                 );
             }
+        }
+
+        // 9b2. Check Diagram / Validation Panel overlay (when toggled open).
+        if self.validation_open.get() {
+            let panel_w = 320.0_f32.min((viewport.w() - 24.0).max(220.0));
+            let panel_h = (content_h - 24.0).clamp(160.0, 460.0);
+            let panel_x = (viewport.x() + 12.0).max(12.0);
+            let panel_y = content_top + 12.0;
+            let panel_r = Rect::new(panel_x, panel_y, panel_w, panel_h);
+            let issues = self.validation_issues.borrow().clone();
+            let a_chk = self.ui_actions.clone();
+            let d_chk = self.dirty_flag.clone();
+            let a_fix = self.ui_actions.clone();
+            let d_fix = self.dirty_flag.clone();
+            let a_jmp = self.ui_actions.clone();
+            let d_jmp = self.dirty_flag.clone();
+            let a_cls = self.ui_actions.clone();
+            let d_cls = self.dirty_flag.clone();
+            inspector::render_validation_panel(
+                ctx,
+                panel_r,
+                &issues,
+                move || {
+                    a_chk
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(UiAction::Cmd(Cmd::CheckDiagram));
+                    d_chk.store(true, Ordering::Release);
+                },
+                move || {
+                    a_fix
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(UiAction::Cmd(Cmd::AutoFixOutOfBounds));
+                    d_fix.store(true, Ordering::Release);
+                },
+                move |idx| {
+                    a_jmp
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(UiAction::JumpToIssue(idx));
+                    d_jmp.store(true, Ordering::Release);
+                },
+                move || {
+                    a_cls
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(UiAction::CloseValidation);
+                    d_cls.store(true, Ordering::Release);
+                },
+            );
         }
 
         // 9c. New-from-Template Gallery modal dialog (all 6 built-in templates).

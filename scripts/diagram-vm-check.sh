@@ -70,14 +70,14 @@ if [ ! -x "$LLVM_NM" ]; then
     LLVM_NM="$(command -v nm || true)"
 fi
 
-# 28 checks:
+# 30 checks:
 #   1 prereqs + 1 parser-in-core symbol check
-#   + 10 Capsicum converter round-trips (vsdx, vssx, vsdm, vdx, vsd, odg, drawio, svg, mmd, dot)
+#   + 11 Capsicum converter round-trips (vsdx, vssx, vsdm, vdx, vsd, odg, drawio, svg, mmd, dot, puml)
 #   + 3 adversarial converter checks (zipbomb, dtd, svg-use-bomb)
-#   + 9 FreeBSD guest officina-diagram test suites (unit, d1_tests, d2_tests, layout_tests, fields_and_code_tests, pro_vector_tests, wave6_engine_tests, wave7_tests, release scale_bench)
+#   + 10 FreeBSD guest officina-diagram test suites (unit, d1_tests, d2_tests, layout_tests, fields_and_code_tests, pro_vector_tests, wave6_engine_tests, wave7_tests, wave8_tests, release scale_bench)
 #   + 2 headless frescod + atrium-diagram smoke render & host PNG verification (>= 16 colors, incl. amber review comment pin)
 #   + 1 PSCI SYSTEM_OFF poweroff + 1 disposable clone cleanup
-gate_begin diagram-vm-check 28
+gate_begin diagram-vm-check 30
 
 [ -x "$VAAHANA_BIN" ] || gate_abort "VAAHANA_BIN missing or not executable: $VAAHANA_BIN"
 [ -f "$VAAHANA_UEFI" ] || gate_abort "VAAHANA_UEFI missing: $VAAHANA_UEFI"
@@ -98,7 +98,7 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
         || gate_abort "cross-build atrium-diagram ($RUST_TARGET)"
     (cd "$ROOT/frescod" && cargo build --offline --release --target "$RUST_TARGET" --bin frescod) \
         || gate_abort "cross-build frescod ($RUST_TARGET)"
-    (cd "$ROOT/officina-diagram" && cargo test --offline --no-run --features png --target "$RUST_TARGET" --lib --test d1_tests --test d2_tests --test layout_tests --test fields_and_code_tests --test pro_vector_tests --test wave6_engine_tests --test wave7_tests --message-format=json-render-diagnostics > "$EVIDENCE_DIR/officina-diagram-tests.json") \
+    (cd "$ROOT/officina-diagram" && cargo test --offline --no-run --features png --target "$RUST_TARGET" --lib --test d1_tests --test d2_tests --test layout_tests --test fields_and_code_tests --test pro_vector_tests --test wave6_engine_tests --test wave7_tests --test wave8_tests --message-format=json-render-diagnostics > "$EVIDENCE_DIR/officina-diagram-tests.json") \
         || gate_abort "cross-build officina-diagram tests ($RUST_TARGET)"
     (cd "$ROOT/officina-diagram" && cargo test --offline --release --no-run --features png --target "$RUST_TARGET" --test scale_bench --message-format=json-render-diagnostics > "$EVIDENCE_DIR/officina-diagram-scale-bench.json") \
         || gate_abort "cross-build officina-diagram release scale_bench ($RUST_TARGET)"
@@ -1063,6 +1063,22 @@ def make_svg_use_bomb():
     ).encode()
 
 
+def make_puml_bytes():
+    return (
+        "@startuml\n"
+        "!include</etc/passwd>\n"
+        "left to right direction\n"
+        "package \"Platform\" as plat {\n"
+        "  component \"API Gateway\" as gw\n"
+        "  database \"Tessera Store\" as db\n"
+        "}\n"
+        "actor \"Client\" as usr\n"
+        "usr --> gw : HTTPS\n"
+        "gw ..> db : CAS\n"
+        "@enduml\n"
+    ).encode()
+
+
 class SerialReader:
     def __init__(self, proc, logf):
         self.proc = proc
@@ -1128,6 +1144,7 @@ fields_code_bin = test_exes[("test", "fields_and_code_tests")]
 pro_vector_bin = test_exes[("test", "pro_vector_tests")]
 wave6_bin = test_exes[("test", "wave6_engine_tests")]
 wave7_bin = test_exes[("test", "wave7_tests")]
+wave8_bin = test_exes[("test", "wave8_tests")]
 scale_bin = scale_exes[("test", "scale_bench")]
 
 try:
@@ -1144,6 +1161,7 @@ try:
             ("officina_diagram_pro_vector", pro_vector_bin),
             ("officina_diagram_wave6", wave6_bin),
             ("officina_diagram_wave7", wave7_bin),
+            ("officina_diagram_wave8", wave8_bin),
             ("officina_diagram_scale_bench", scale_bin),
         ]
         with tarfile.open(STAGE_TAR, "w") as tf:
@@ -1165,6 +1183,7 @@ try:
                 "fixtures/sample.svg": make_svg_bytes(),
                 "fixtures/sample.mmd": make_mmd_bytes(),
                 "fixtures/sample.dot": make_dot_bytes(),
+                "fixtures/sample.puml": make_puml_bytes(),
                 "fixtures/evil-zipbomb.vsdx": make_zipbomb_vsdx(),
                 "fixtures/evil-dtd.vsdx": make_dtd_vsdx(),
                 "fixtures/evil-use-bomb.svg": make_svg_use_bomb(),
@@ -1237,20 +1256,21 @@ try:
             raise RuntimeError(f"stage extract failed: {st}")
         send_cmd(proc, reader, "if [ -d /root/diagram-gate/fonts ]; then cp /root/diagram-gate/fonts/*.ttf /usr/local/share/fonts/ibm-plex/ 2>/dev/null || true; fi", "FONTS", 30)
 
-        # 1-10: Capsicum-sandboxed officina-convert round-trips (including .vdx, binary .vsd, .drawio, Mermaid .mmd, Graphviz .dot).
+        # 1-11: Capsicum-sandboxed officina-convert round-trips (including .vdx, binary .vsd, .drawio, Mermaid .mmd, Graphviz .dot, PlantUML .puml).
         conv_cases = [
-            ("guest_convert_vsdx", "vsdx", "sample.vsdx", "out-vsdx.odiagram", "0400", "", False),
-            ("guest_convert_vssx", "vssx", "sample.vssx", "out-vssx.ostencil", "0500", "", False),
-            ("guest_convert_vsdm", "vsdm", "sample.vsdm", "out-vsdm.odiagram", "0400", "VM_GATE_INERT_VBA_PAYLOAD_0123456789", True),
-            ("guest_convert_vdx", "vdx", "sample.vdx", "out-vdx.odiagram", "0400", "", True),
-            ("guest_convert_vsd", "vsd", "sample.vsd", "out-vsd.odiagram", "0400", "", True),
-            ("guest_convert_odg", "odg", "sample.odg", "out-odg.odiagram", "0400", "", False),
-            ("guest_convert_drawio", "drawio", "sample.drawio", "out-drawio.odiagram", "0400", "", False),
-            ("guest_convert_svg", "svg", "sample.svg", "out-svg.odiagram", "0400", "", False),
-            ("guest_convert_mmd", "mmd", "sample.mmd", "out-mmd.odiagram", "0400", "", False),
-            ("guest_convert_dot", "dot", "sample.dot", "out-dot.odiagram", "0400", "", False),
+            ("guest_convert_vsdx", "vsdx", "sample.vsdx", "out-vsdx.odiagram", "0400", "", "", False),
+            ("guest_convert_vssx", "vssx", "sample.vssx", "out-vssx.ostencil", "0500", "", "", False),
+            ("guest_convert_vsdm", "vsdm", "sample.vsdm", "out-vsdm.odiagram", "0400", "VM_GATE_INERT_VBA_PAYLOAD_0123456789", "", True),
+            ("guest_convert_vdx", "vdx", "sample.vdx", "out-vdx.odiagram", "0400", "", "", True),
+            ("guest_convert_vsd", "vsd", "sample.vsd", "out-vsd.odiagram", "0400", "", "", True),
+            ("guest_convert_odg", "odg", "sample.odg", "out-odg.odiagram", "0400", "", "", False),
+            ("guest_convert_drawio", "drawio", "sample.drawio", "out-drawio.odiagram", "0400", "", "", False),
+            ("guest_convert_svg", "svg", "sample.svg", "out-svg.odiagram", "0400", "", "", False),
+            ("guest_convert_mmd", "mmd", "sample.mmd", "out-mmd.odiagram", "0400", "", "", False),
+            ("guest_convert_dot", "dot", "sample.dot", "out-dot.odiagram", "0400", "", "", False),
+            ("guest_convert_puml", "puml", "sample.puml", "out-puml.odiagram", "0400", "", "/etc/passwd", True),
         ]
-        for idx, (label, kind, src, dst, kind_hex, extra_grep, require_inert_note) in enumerate(conv_cases):
+        for idx, (label, kind, src, dst, kind_hex, extra_grep, forbid_grep, require_inert_note) in enumerate(conv_cases):
             cmd = (
                 f"/root/diagram-gate/officina-convert {kind} "
                 f"< /root/diagram-gate/fixtures/{src} > {RUN_DIR}/{dst} 2> {RUN_DIR}/{label}.err; "
@@ -1261,6 +1281,8 @@ try:
             )
             if extra_grep:
                 cmd += f"grep -qa '{extra_grep}' {RUN_DIR}/{dst} 2>/dev/null || extra_ok=0; "
+            if forbid_grep:
+                cmd += f"if grep -qa '{forbid_grep}' {RUN_DIR}/{dst} {RUN_DIR}/{label}.err 2>/dev/null; then extra_ok=0; fi; "
             if require_inert_note:
                 # Inspect raw `.err` tab-delimited `note\tinert` line inside the guest before serial TTY OXTABS.
                 cmd += f"awk -F'\\t' '$1==\"note\" && tolower($2)==\"inert\" {{c++}} END {{exit !(c>=1)}}' {RUN_DIR}/{label}.err 2>/dev/null || extra_ok=0; "
@@ -1318,6 +1340,13 @@ try:
             "all_six_builtin_templates_instantiate_roundtrip_and_render_svg",
             "templates_domain_specific_features_verified",
         }
+        expected_wave8_tests = {
+            "validation_flowchart_rules_cover_unconnected_orphan_decision_and_self_loop",
+            "validation_integrity_review_and_atomic_out_of_bounds_autofix",
+            "validation_scales_fast_on_2000_shapes_and_caps_at_max_issues",
+            "hyperlink_resolver_and_undoable_ops_round_trip",
+            "plantuml_export_emits_packages_typed_nodes_arrows_and_sanitizes_hostile_labels",
+        }
         test_suites = [
             ("guest_officina_diagram_unit", "officina_diagram_unit", ""),
             ("guest_officina_diagram_d1", "officina_diagram_d1", ""),
@@ -1327,6 +1356,7 @@ try:
             ("guest_officina_diagram_pro_vector", "officina_diagram_pro_vector", ""),
             ("guest_officina_diagram_wave6", "officina_diagram_wave6", ""),
             ("guest_officina_diagram_wave7", "officina_diagram_wave7", ""),
+            ("guest_officina_diagram_wave8", "officina_diagram_wave8", ""),
             ("guest_officina_diagram_scale_bench", "officina_diagram_scale_bench", "--nocapture"),
         ]
         for idx, (label, bin_name, extra_args) in enumerate(test_suites):
@@ -1351,6 +1381,14 @@ try:
                     summary = f"missing reconciled tests: {', '.join(missing)}"
                 else:
                     summary = f"{summary} ({len(expected_wave7_tests)}/{len(expected_wave7_tests)} reconciled)"
+            if label == "guest_officina_diagram_wave8" and rc == 0:
+                printed_ok = set(re.findall(r"test ([a-zA-Z0-9_:]+) \.\.\. ok", out))
+                missing = sorted(expected_wave8_tests - printed_ok)
+                if missing:
+                    rc = 1
+                    summary = f"missing reconciled tests: {', '.join(missing)}"
+                else:
+                    summary = f"{summary} ({len(expected_wave8_tests)}/{len(expected_wave8_tests)} reconciled)"
             rows.append((label, rc, summary))
 
         # 12: Headless frescod + atrium-diagram live smoke render on out-vsdx.odiagram.

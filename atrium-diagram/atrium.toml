@@ -36,7 +36,7 @@ types = [
 ]
 mode = "edit"
 
-# Templates, legacy Visio drawings (.vsd, .vdx), and diagram-as-code imports (.mmd, .dot)
+# Templates, legacy Visio drawings (.vsd, .vdx), and diagram-as-code imports (.mmd, .dot, .puml)
 # open in view/import mode: ordinary Save routes to Save As so originals are never overwritten.
 [[opens]]
 types = [
@@ -46,5 +46,6 @@ types = [
     "application/vnd.visio.xml",
     "text/vnd.mermaid",
     "text/vnd.graphviz",
+    "text/x-plantuml",
 ]
 mode = "view"

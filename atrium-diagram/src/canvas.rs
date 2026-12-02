@@ -138,6 +138,7 @@ pub enum CanvasOutcome {
     None,
     Changed,
     OpenUri(String),
+    JumpToPage(usize),
 }
 
 /// Mutable state of the vector canvas.
@@ -776,15 +777,25 @@ impl CanvasState {
             return CanvasOutcome::Changed;
         };
 
-        // Ctrl+Click or Cmd+Click on a shape with a hyperlink opens via Monstrator.
+        // Ctrl+Click or Cmd+Click on a shape with a valid hyperlink jumps internally
+        // to the target foreground page or opens safe external URLs via Monstrator.
         if (mods.ctrl || mods.meta) && !mods.shift {
-            if let Some(url) = page
-                .shape(sid)
-                .and_then(|s| s.hyperlinks.first())
-                .map(|h| h.address.clone())
-                .filter(|u| !u.is_empty())
-            {
-                return CanvasOutcome::OpenUri(url);
+            if let Some(sh) = page.shape(sid) {
+                for link in &sh.hyperlinks {
+                    if let Some(target) =
+                        officina_diagram::hyperlinks::resolve_hyperlink(&doc.diagram, link)
+                    {
+                        return match target {
+                            officina_diagram::hyperlinks::HyperlinkTarget::InternalPage {
+                                page_idx,
+                                ..
+                            } => CanvasOutcome::JumpToPage(page_idx),
+                            officina_diagram::hyperlinks::HyperlinkTarget::ExternalUrl(url) => {
+                                CanvasOutcome::OpenUri(url)
+                            }
+                        };
+                    }
+                }
             }
         }
 
