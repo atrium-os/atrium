@@ -15,6 +15,10 @@ use officina_core::history::History;
 use officina_core::journal::{self, JournalWriter};
 use officina_core::wire::{Reader, Writer};
 use officina_diagram::boolean::{boolean_shapes_ops, BoolOp, BooleanError};
+use officina_diagram::containers::{
+    attach_color_by_value_ops, attach_data_bar_ops, attach_icon_set_ops, attach_text_callout_ops,
+    clear_data_graphic_ops,
+};
 use officina_diagram::dimension::{
     create_dimension_line_ops, sync_dimension_geometry, DimensionKind, DimensionUnit, CELL_DIM_KIND,
 };
@@ -25,14 +29,24 @@ use officina_diagram::layout::{
     LayoutOptions, MatchSizeMode,
 };
 use officina_diagram::model::{
-    Diagram, Fill, Layer, LayerId, Page, PageId, ShapeId, Stencil, Stroke, MAX_LAYERS,
-    MAX_NAME_BYTES,
+    Color, DataGraphicRule, Diagram, Fill, Layer, LayerId, Page, PageId, PropType, ShapeId,
+    ShapeProperty, Stencil, Stroke, MAX_LAYERS, MAX_NAME_BYTES,
 };
 use officina_diagram::native;
 use officina_diagram::ops::{DiagramOp, LivePreview};
 use officina_diagram::path_edit::{fit_freehand_to_shape_ops, PathEditError};
 use officina_diagram::routing;
 use officina_diagram::shapesheet;
+use officina_diagram::themes::{apply_theme_ops, ThemePreset};
+
+/// One of the 4 live Visio Data Graphic rule types toggleable from the Inspector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataGraphicKind {
+    DataBar,
+    IconSet,
+    TextCallout,
+    ColorByValue,
+}
 
 pub const UNDO_LIMIT: usize = 1_000;
 
@@ -878,28 +892,39 @@ impl Doc {
         let Some(page_id) = self.current_page_id() else {
             return false;
         };
-        let mut all = shape_ids.to_vec();
+        let moved_set: std::collections::HashSet<ShapeId> = shape_ids.iter().copied().collect();
+        let mut seen: std::collections::HashSet<ShapeId> = moved_set.clone();
+        let mut all = Vec::with_capacity(shape_ids.len());
+        for &id in shape_ids {
+            all.push(id);
+        }
         if let Some(page) = self.diagram.page(page_id) {
             for c in &page.connects {
-                if shape_ids.contains(&c.to_sheet) || shape_ids.contains(&c.from_sheet) {
-                    if !all.contains(&c.from_sheet) {
+                if moved_set.contains(&c.to_sheet) || moved_set.contains(&c.from_sheet) {
+                    if seen.insert(c.from_sheet) {
                         all.push(c.from_sheet);
                     }
                 }
             }
             for sh in &page.shapes {
+                if sh.is_1d {
+                    if seen.insert(sh.id) {
+                        all.push(sh.id);
+                    }
+                    continue;
+                }
                 match sh.structure.kind {
                     officina_diagram::model::StructureKind::Container { .. }
-                        if sh.structure.members.iter().any(|m| shape_ids.contains(m)) =>
+                        if sh.structure.members.iter().any(|m| moved_set.contains(m)) =>
                     {
-                        if !all.contains(&sh.id) {
+                        if seen.insert(sh.id) {
                             all.push(sh.id);
                         }
                     }
                     officina_diagram::model::StructureKind::Callout { target: Some(tid) }
-                        if shape_ids.contains(&tid) =>
+                        if moved_set.contains(&tid) =>
                     {
-                        if !all.contains(&sh.id) {
+                        if seen.insert(sh.id) {
                             all.push(sh.id);
                         }
                     }
@@ -929,11 +954,280 @@ impl Doc {
         self.generation = self.generation.saturating_add(1);
     }
 
+    /// Applies a curated built-in [`ThemePreset`] across all pages (updating `doc.theme`,
+    /// recalculating `THEMEVAL`/`THEMEGUARD` cells, and syncing theme-driven styles)
+    /// as a single atomic undoable/journaled transaction.
+    pub fn apply_theme(&mut self, preset: &ThemePreset) -> bool {
+        let ops = apply_theme_ops(&self.diagram, preset);
+        if ops.is_empty() {
+            return false;
+        }
+        self.run(&format!("Theme: {}", preset.name), ops);
+        self.status = format!("Applied theme “{}”.", preset.name);
+        true
+    }
+
+    /// Runs `ops` placing a 2D shape (`placed_shape_id`) onto the active page and,
+    /// if the shape lands squarely on an existing 1D connector, automatically splits
+    /// that connector (`A -> B` -> `A -> placed_shape_id -> B`) inside the SAME
+    /// atomic undoable/journaled transaction. Returns the newly cloned connector ID
+    /// when a split occurred.
+    pub fn run_with_split_insert(
+        &mut self,
+        label: &str,
+        mut ops: Vec<DiagramOp>,
+        placed_shape_id: ShapeId,
+    ) -> Option<ShapeId> {
+        if ops.is_empty() {
+            return None;
+        }
+        let mut split_new_conn = None;
+        if let Some(page) = self.current_page().cloned() {
+            let mut sim = Diagram::new();
+            sim.next_id = self.safe_next_id();
+            sim.pages = vec![page];
+            for op in ops.clone() {
+                let _ = officina_core::history::Op::apply(op, &mut sim);
+            }
+            if let Some(conn_id) = routing::find_connector_at_shape(&sim.pages[0], placed_shape_id)
+            {
+                if let Ok((new_conn_id, split_ops)) =
+                    routing::split_connector_with_shape_ops(&sim, 0, conn_id, placed_shape_id)
+                {
+                    ops.extend(split_ops);
+                    split_new_conn = Some(new_conn_id);
+                }
+            }
+        }
+        self.run(label, ops);
+        if split_new_conn.is_some() {
+            self.status = "Split connector with inserted shape.".into();
+        }
+        split_new_conn
+    }
+
+    /// Attaches or toggles off one of the 4 live Data Graphics on `shape_id` (seeding
+    /// a sensible default `ShapeProperty` if none matches yet) as a single atomic
+    /// undoable/journaled transaction.
+    pub fn toggle_data_graphic(&mut self, shape_id: ShapeId, kind: DataGraphicKind) -> bool {
+        let Some(page) = self.current_page() else {
+            return false;
+        };
+        let page_id = page.id;
+        let Some(orig_shape) = page.shape(shape_id).cloned() else {
+            return false;
+        };
+        let (_, _, _, _, locked, _) = page.effective_layer_state(&orig_shape.layer_members);
+        if locked {
+            return false;
+        }
+
+        // Toggle off if this Data Graphic rule kind is already attached.
+        let already_has = orig_shape.data_graphic.as_ref().is_some_and(|dg| {
+            dg.rules.iter().any(|r| match (kind, r) {
+                (DataGraphicKind::DataBar, DataGraphicRule::DataBar { .. }) => true,
+                (DataGraphicKind::IconSet, DataGraphicRule::IconSet { .. }) => true,
+                (DataGraphicKind::TextCallout, DataGraphicRule::TextCallout { .. }) => true,
+                (DataGraphicKind::ColorByValue, DataGraphicRule::ColorByValue { .. }) => true,
+                _ => false,
+            })
+        });
+        if already_has {
+            let mut updated = orig_shape;
+            if let Some(dg) = updated.data_graphic.as_mut() {
+                dg.rules.retain(|r| !matches!(
+                    (kind, r),
+                    (DataGraphicKind::DataBar, DataGraphicRule::DataBar { .. })
+                        | (DataGraphicKind::IconSet, DataGraphicRule::IconSet { .. })
+                        | (DataGraphicKind::TextCallout, DataGraphicRule::TextCallout { .. })
+                        | (DataGraphicKind::ColorByValue, DataGraphicRule::ColorByValue { .. })
+                ));
+                if dg.rules.is_empty() && dg.master_id.is_none() {
+                    updated.data_graphic = None;
+                }
+            }
+            self.run(
+                "Toggle Data Graphic",
+                vec![DiagramOp::SetShape {
+                    page_id,
+                    shape: Box::new(updated),
+                }],
+            );
+            return true;
+        }
+
+        // Choose matching property or seed a sensible default property in the same atomic op.
+        let mut seeded_shape = orig_shape;
+        let (prop_name, prop_label, prop_val) = match kind {
+            DataGraphicKind::DataBar => pick_or_seed_numeric_prop(
+                &mut seeded_shape,
+                "Progress",
+                "Progress",
+                "75%",
+            ),
+            DataGraphicKind::IconSet => pick_or_seed_numeric_prop(
+                &mut seeded_shape,
+                "Health",
+                "Health",
+                "90",
+            ),
+            DataGraphicKind::TextCallout => pick_or_seed_text_prop(
+                &mut seeded_shape,
+                "Status",
+                "Status",
+                "Active",
+            ),
+            DataGraphicKind::ColorByValue => pick_or_seed_text_prop(
+                &mut seeded_shape,
+                "Status",
+                "Status",
+                "Healthy",
+            ),
+        };
+
+        let mut sim = Diagram::new();
+        sim.pages = vec![page.clone()];
+        if let Some(sh) = sim.pages[0].shape_mut(shape_id) {
+            *sh = seeded_shape;
+        }
+
+        let res = match kind {
+            DataGraphicKind::DataBar => attach_data_bar_ops(
+                &sim,
+                0,
+                shape_id,
+                prop_name,
+                0.0,
+                100.0,
+                Color::rgb(0x25, 0x63, 0xEB),
+            ),
+            DataGraphicKind::IconSet => {
+                attach_icon_set_ops(&sim, 0, shape_id, prop_name, vec![50.0, 80.0])
+            }
+            DataGraphicKind::TextCallout => {
+                let bounded_label = truncate_utf8(&prop_label, MAX_NAME_BYTES);
+                attach_text_callout_ops(&sim, 0, shape_id, prop_name, bounded_label)
+            }
+            DataGraphicKind::ColorByValue => {
+                let mut rules = Vec::new();
+                let trimmed = prop_val.trim();
+                if !trimmed.is_empty()
+                    && trimmed.len() <= MAX_NAME_BYTES
+                    && !trimmed.eq_ignore_ascii_case("Healthy")
+                    && !trimmed.eq_ignore_ascii_case("Active")
+                    && !trimmed.eq_ignore_ascii_case("Warning")
+                    && !trimmed.eq_ignore_ascii_case("Critical")
+                {
+                    rules.push((trimmed.to_string(), Color::rgb(0xDC, 0xFC, 0xE7)));
+                }
+                rules.extend([
+                    ("Healthy".into(), Color::rgb(0xDC, 0xFC, 0xE7)),
+                    ("Active".into(), Color::rgb(0xDB, 0xEA, 0xFE)),
+                    ("Warning".into(), Color::rgb(0xFE, 0xF3, 0xC7)),
+                    ("Critical".into(), Color::rgb(0xFE, 0xE2, 0xE2)),
+                    (">=80".into(), Color::rgb(0xDC, 0xFC, 0xE7)),
+                    ("50..80".into(), Color::rgb(0xFE, 0xF3, 0xC7)),
+                    ("<50".into(), Color::rgb(0xFE, 0xE2, 0xE2)),
+                ]);
+                attach_color_by_value_ops(&sim, 0, shape_id, prop_name, rules)
+            }
+        };
+
+        match res {
+            Ok(ops) if !ops.is_empty() => {
+                let label = match kind {
+                    DataGraphicKind::DataBar => "Attach Data Bar",
+                    DataGraphicKind::IconSet => "Attach Icon Set",
+                    DataGraphicKind::TextCallout => "Attach Text Callout",
+                    DataGraphicKind::ColorByValue => "Attach Color by Value",
+                };
+                self.run(label, ops);
+                self.status = format!("{label}.");
+                true
+            }
+            Ok(_) => false,
+            Err(e) => {
+                self.status = format!("Data Graphic error: {e}");
+                false
+            }
+        }
+    }
+
+    /// Clears all Data Graphic rules on `shape_id` as a single atomic undoable/journaled transaction.
+    pub fn clear_data_graphics(&mut self, shape_id: ShapeId) -> bool {
+        let Some(page) = self.current_page() else {
+            return false;
+        };
+        if let Some(sh) = page.shape(shape_id) {
+            if page.effective_layer_state(&sh.layer_members).4 {
+                return false;
+            }
+        }
+        match clear_data_graphic_ops(&self.diagram, self.page_idx, shape_id) {
+            Ok(ops) if !ops.is_empty() => {
+                self.run("Clear Data Graphics", ops);
+                self.status = "Cleared Data Graphics.".into();
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Commits the active `LivePreview` as ONE undoable transaction and journals it.
     pub fn commit_preview(&mut self, label: &str) -> bool {
+        self.commit_preview_with_split_insert(label, None)
+    }
+
+    /// Commits the active `LivePreview` and, if a single dropped 2D shape (`dropped_id`)
+    /// landed squarely on an existing 1D connector, automatically splits that connector
+    /// inside the SAME atomic undoable/journaled transaction so a single Undo restores
+    /// both the pre-drag position and the original unsplit connector.
+    pub fn commit_preview_with_split_insert(
+        &mut self,
+        label: &str,
+        dropped_id: Option<ShapeId>,
+    ) -> bool {
         let Some(prev) = self.preview.take() else {
             return false;
         };
+        if let Some(sid) = dropped_id {
+            let mut tmp_hist: History<DiagramOp> = History::new();
+            let fwd = prev.commit(&mut self.diagram, &mut tmp_hist, label);
+            if fwd.is_empty() {
+                return false;
+            }
+            let post_xform = self
+                .current_page()
+                .and_then(|p| p.shape(sid))
+                .map(|s| s.xform);
+            // Rewind to the exact pre-drag state so split detection tests the original
+            // un-detoured connector geometry and single Undo restores pre-drag state cleanly.
+            let _ = tmp_hist.undo(&mut self.diagram);
+            if let (Some(xf), Some(pre_page)) = (post_xform, self.current_page().cloned()) {
+                let mut sim = Diagram::new();
+                sim.next_id = self.safe_next_id();
+                sim.pages = vec![pre_page];
+                if let Some(sh) = sim.pages[0].shape_mut(sid) {
+                    sh.xform = xf;
+                }
+                if let Some(conn_id) = routing::find_connector_at_shape(&sim.pages[0], sid) {
+                    if let Ok((_, split_ops)) =
+                        routing::split_connector_with_shape_ops(&sim, 0, conn_id, sid)
+                    {
+                        let mut combined: Vec<DiagramOp> = fwd
+                            .into_iter()
+                            .filter(|op| !op_targets_shape(op, conn_id))
+                            .collect();
+                        combined.extend(split_ops);
+                        self.run(label, combined);
+                        self.status = "Split connector with dropped shape.".into();
+                        return true;
+                    }
+                }
+            }
+            self.run(label, fwd);
+            return true;
+        }
         let fwd = prev.commit(&mut self.diagram, &mut self.history, label);
         if fwd.is_empty() {
             return false;
@@ -1007,6 +1301,17 @@ impl Doc {
         Ok(())
     }
 
+    fn safe_next_id(&self) -> ShapeId {
+        let mut max_id = self.diagram.next_id;
+        for p in &self.diagram.pages {
+            max_id = max_id.max(p.id.saturating_add(1));
+            for s in &p.shapes {
+                max_id = max_id.max(s.id.saturating_add(1));
+            }
+        }
+        max_id
+    }
+
     fn clamp_page_idx(&mut self) {
         if self.diagram.pages.is_empty() {
             let pid = self.diagram.alloc_id();
@@ -1024,4 +1329,141 @@ impl Doc {
             }
         }
     }
+}
+
+fn op_targets_shape(op: &DiagramOp, shape_id: ShapeId) -> bool {
+    match op {
+        DiagramOp::SetShape { shape, .. } => shape.id == shape_id,
+        DiagramOp::SetShapeXform { shape_id: sid, .. }
+        | DiagramOp::SetShapeLine1D { shape_id: sid, .. } => *sid == shape_id,
+        _ => false,
+    }
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+fn unique_prop_name(
+    properties: &[ShapeProperty],
+    base: &str,
+) -> String {
+    if !properties.iter().any(|p| p.name.eq_ignore_ascii_case(base)) {
+        return base.to_string();
+    }
+    for n in 2..=64u32 {
+        let cand = format!("{base}{n}");
+        if !properties.iter().any(|p| p.name.eq_ignore_ascii_case(&cand)) {
+            return cand;
+        }
+    }
+    format!("{base}_dg")
+}
+
+fn prop_is_numeric(raw: &str) -> bool {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches(['$', '€', '£'])
+        .trim_end_matches('%')
+        .replace(',', "");
+    cleaned.parse::<f64>().ok().is_some_and(|v| v.is_finite())
+}
+
+fn pick_or_seed_numeric_prop(
+    shape: &mut officina_diagram::model::Shape,
+    default_name: &str,
+    default_label: &str,
+    default_val: &str,
+) -> (String, String, String) {
+    if let Some(p) = shape.properties.iter().find(|p| {
+        let name = p.name.trim();
+        !name.is_empty() && name.len() <= MAX_NAME_BYTES && prop_is_numeric(&p.value)
+    }) {
+        let lbl = if p.label.trim().is_empty() {
+            p.name.clone()
+        } else {
+            p.label.clone()
+        };
+        return (p.name.clone(), lbl, p.value.clone());
+    }
+    // Reuse an existing empty property with the same name instead of appending a duplicate.
+    if let Some(p) = shape
+        .properties
+        .iter_mut()
+        .find(|p| p.name.eq_ignore_ascii_case(default_name) && p.value.trim().is_empty())
+    {
+        p.value = default_val.into();
+        if p.label.trim().is_empty() {
+            p.label = default_label.into();
+        }
+        p.prop_type = PropType::Number;
+        return (p.name.clone(), p.label.clone(), p.value.clone());
+    }
+    // Avoid shadowing an existing non-numeric property with the same name.
+    let name = unique_prop_name(&shape.properties, default_name);
+    let label = if name == default_name {
+        default_label.to_string()
+    } else {
+        name.clone()
+    };
+    shape.properties.push(ShapeProperty {
+        name: name.clone(),
+        label: label.clone(),
+        prop_type: PropType::Number,
+        value: default_val.into(),
+        ..Default::default()
+    });
+    (name, label, default_val.into())
+}
+
+fn pick_or_seed_text_prop(
+    shape: &mut officina_diagram::model::Shape,
+    default_name: &str,
+    default_label: &str,
+    default_val: &str,
+) -> (String, String, String) {
+    if let Some(p) = shape.properties.iter().find(|p| {
+        let name = p.name.trim();
+        !name.is_empty() && name.len() <= MAX_NAME_BYTES && !p.value.trim().is_empty()
+    }) {
+        let lbl = if p.label.trim().is_empty() {
+            p.name.clone()
+        } else {
+            p.label.clone()
+        };
+        return (p.name.clone(), lbl, p.value.clone());
+    }
+    // Reuse an existing empty property with the same name instead of appending a duplicate.
+    if let Some(p) = shape
+        .properties
+        .iter_mut()
+        .find(|p| p.name.eq_ignore_ascii_case(default_name) && p.value.trim().is_empty())
+    {
+        p.value = default_val.into();
+        if p.label.trim().is_empty() {
+            p.label = default_label.into();
+        }
+        return (p.name.clone(), p.label.clone(), p.value.clone());
+    }
+    let name = unique_prop_name(&shape.properties, default_name);
+    let label = if name == default_name {
+        default_label.to_string()
+    } else {
+        name.clone()
+    };
+    shape.properties.push(ShapeProperty {
+        name: name.clone(),
+        label: label.clone(),
+        prop_type: PropType::String,
+        value: default_val.into(),
+        ..Default::default()
+    });
+    (name, label, default_val.into())
 }

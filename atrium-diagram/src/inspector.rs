@@ -14,12 +14,13 @@ use officina_diagram::layout::{
     AlignMode, DistributeAxis, LayoutAlgorithm, LayoutDir, LayoutOptions, MatchSizeMode,
 };
 use officina_diagram::model::{
-    Cell, Color, DashPattern, Diagram, Fill, GradientStop, HatchPattern, Page, PropType, Shape,
-    ShapeId, ShapeProperty,
+    Cell, Color, DashPattern, DataGraphicRule, Diagram, Fill, GradientStop, HatchPattern, Page,
+    PropType, Shape, ShapeId, ShapeProperty,
 };
 use officina_diagram::ops::DiagramOp;
 use officina_diagram::routing::{self, LineRouteExt, RouteStyle, MANUAL_WAYPOINTS_CELL};
 use officina_diagram::shapesheet;
+use officina_diagram::themes::{builtin_themes, find_builtin_theme};
 use officina_diagram::units::Unit;
 use pergola::geom::Rect;
 use pergola::node::{Node, TextStyle};
@@ -29,7 +30,7 @@ use pergola::theme::{font, type_size, Weight};
 use pergola::view::{Ctx, View};
 use pergola::widgets::{Button, TextField};
 
-use crate::doc::Doc;
+use crate::doc::{DataGraphicKind, Doc};
 
 pub const INSPECTOR_W: f32 = 272.0;
 
@@ -135,6 +136,9 @@ pub enum InspectorAction {
     MatchSize(MatchSizeMode),
     FitPageToContent,
     Boolean(BoolOp),
+    ApplyTheme(&'static str),
+    ToggleDataGraphic(DataGraphicKind),
+    ClearDataGraphics,
 }
 
 /// Returns the next curated Visio arrowhead id in `0..=45` after `cur`.
@@ -581,6 +585,24 @@ pub fn apply_action(
                 }
             };
         }
+        InspectorAction::ApplyTheme(theme_id) => {
+            if let Some(preset) = find_builtin_theme(theme_id) {
+                return doc.apply_theme(&preset);
+            }
+            return false;
+        }
+        InspectorAction::ToggleDataGraphic(kind) => {
+            if let Some(&sid) = selected.first() {
+                return doc.toggle_data_graphic(sid, *kind);
+            }
+            return false;
+        }
+        InspectorAction::ClearDataGraphics => {
+            if let Some(&sid) = selected.first() {
+                return doc.clear_data_graphics(sid);
+            }
+            return false;
+        }
         _ => {}
     }
 
@@ -910,7 +932,10 @@ pub fn apply_action(
             | InspectorAction::Distribute(_)
             | InspectorAction::MatchSize(_)
             | InspectorAction::FitPageToContent
-            | InspectorAction::Boolean(_) => {}
+            | InspectorAction::Boolean(_)
+            | InspectorAction::ApplyTheme(_)
+            | InspectorAction::ToggleDataGraphic(_)
+            | InspectorAction::ClearDataGraphics => {}
         }
     }
 
@@ -927,6 +952,7 @@ pub fn render_inspector(
     ctx: &mut Ctx,
     rect: Rect,
     page: Option<&Page>,
+    active_theme_name: &str,
     selected: &[ShapeId],
     shapesheet_open: bool,
     state: &InspectorState,
@@ -1006,6 +1032,49 @@ pub fn render_inspector(
         .on_click(move || e_jmp(InspectorAction::CycleLineJump))
         .render(ctx);
         y += 34.0;
+
+        if y + 114.0 <= max_y {
+            ctx.add(Node::Text {
+                rect: Rect::new(x0, y, inner_w, 14.0),
+                content: format!("THEME ({active_theme_name})"),
+                style: h_style.clone(),
+            });
+            y += 18.0;
+            let half = (inner_w - 4.0) * 0.5;
+            let presets = builtin_themes();
+            for (idx, preset) in presets.iter().enumerate() {
+                let col = (idx % 2) as f32;
+                let e = emit.clone();
+                let pid = preset.id;
+                let is_active = active_theme_name.eq_ignore_ascii_case(preset.name);
+                let short_lbl = match preset.id {
+                    "atrium-classic" => "Atrium Classic",
+                    "nordic-slate" => "Nordic Slate",
+                    "terracotta-warm" => "Terracotta",
+                    "blueprint-technical" => "Blueprint",
+                    "forest-editorial" => "Forest Edit.",
+                    "high-contrast-monochrome" => "High-Contrast",
+                    _ => preset.name,
+                };
+                let btn = if is_active {
+                    Button::primary(short_lbl)
+                } else {
+                    Button::secondary(short_lbl)
+                };
+                btn.tooltip(preset.name)
+                    .at(x0 + col * (half + 4.0), y)
+                    .width(half)
+                    .on_click(move || e(InspectorAction::ApplyTheme(pid)))
+                    .render(ctx);
+                if idx % 2 == 1 {
+                    y += 30.0;
+                }
+            }
+            if presets.len() % 2 == 1 {
+                y += 30.0;
+            }
+            y += 6.0;
+        }
 
         if y + 148.0 <= max_y {
             ctx.add(Node::Text {
@@ -1487,6 +1556,102 @@ pub fn render_inspector(
             y += 30.0;
         }
         y += 4.0;
+    }
+
+    // 4b. Live Data Graphics one-click attach/toggle + clear.
+    if y + 76.0 <= max_y {
+        let has_bar = sh.data_graphic.as_ref().is_some_and(|dg| {
+            dg.rules
+                .iter()
+                .any(|r| matches!(r, DataGraphicRule::DataBar { .. }))
+        });
+        let has_icon = sh.data_graphic.as_ref().is_some_and(|dg| {
+            dg.rules
+                .iter()
+                .any(|r| matches!(r, DataGraphicRule::IconSet { .. }))
+        });
+        let has_callout = sh.data_graphic.as_ref().is_some_and(|dg| {
+            dg.rules
+                .iter()
+                .any(|r| matches!(r, DataGraphicRule::TextCallout { .. }))
+        });
+        let has_cbv = sh.data_graphic.as_ref().is_some_and(|dg| {
+            dg.rules
+                .iter()
+                .any(|r| matches!(r, DataGraphicRule::ColorByValue { .. }))
+        });
+
+        ctx.add(Node::Text {
+            rect: Rect::new(x0, y, inner_w, 14.0),
+            content: "DATA GRAPHICS".into(),
+            style: h_style.clone(),
+        });
+        y += 16.0;
+
+        let e_bar = emit.clone();
+        (if has_bar {
+            Button::primary("Data Bar")
+        } else {
+            Button::secondary("Data Bar")
+        })
+        .at(x0, y)
+        .width(half)
+        .on_click(move || e_bar(InspectorAction::ToggleDataGraphic(DataGraphicKind::DataBar)))
+        .render(ctx);
+
+        let e_ico = emit.clone();
+        (if has_icon {
+            Button::primary("Icon Set")
+        } else {
+            Button::secondary("Icon Set")
+        })
+        .at(x0 + half + 4.0, y)
+        .width(half)
+        .on_click(move || e_ico(InspectorAction::ToggleDataGraphic(DataGraphicKind::IconSet)))
+        .render(ctx);
+        y += 30.0;
+
+        let bw3 = (inner_w - 8.0) / 3.0;
+        let e_tc = emit.clone();
+        (if has_callout {
+            Button::primary("Callout")
+        } else {
+            Button::secondary("Callout")
+        })
+        .tooltip("Toggle Text Callout pill badge")
+        .at(x0, y)
+        .width(bw3)
+        .on_click(move || {
+            e_tc(InspectorAction::ToggleDataGraphic(
+                DataGraphicKind::TextCallout,
+            ))
+        })
+        .render(ctx);
+
+        let e_cbv = emit.clone();
+        (if has_cbv {
+            Button::primary("ColorVal")
+        } else {
+            Button::secondary("ColorVal")
+        })
+        .tooltip("Toggle Color by Value fill rule")
+        .at(x0 + bw3 + 4.0, y)
+        .width(bw3)
+        .on_click(move || {
+            e_cbv(InspectorAction::ToggleDataGraphic(
+                DataGraphicKind::ColorByValue,
+            ))
+        })
+        .render(ctx);
+
+        let e_clr = emit.clone();
+        Button::ghost("Clear")
+            .tooltip("Clear all Data Graphics on shape")
+            .at(x0 + (bw3 + 4.0) * 2.0, y)
+            .width(bw3)
+            .on_click(move || e_clr(InspectorAction::ClearDataGraphics))
+            .render(ctx);
+        y += 34.0;
     }
 
     // 5. Shape Data (`Property`) CRUD with interactive Edit Value.

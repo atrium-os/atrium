@@ -1291,9 +1291,16 @@ impl CanvasState {
                 let _ = pt;
                 CanvasOutcome::Changed
             }
-            DragMode::Move { moved, .. } => {
+            DragMode::Move {
+                orig_pins, moved, ..
+            } => {
                 if moved {
-                    doc.commit_preview("Move");
+                    let dropped = if orig_pins.len() == 1 {
+                        Some(orig_pins[0].0)
+                    } else {
+                        None
+                    };
+                    doc.commit_preview_with_split_insert("Move", dropped);
                 } else {
                     doc.cancel_preview();
                 }
@@ -1578,7 +1585,7 @@ pub fn insert_quick_shape(doc: &mut Doc, kind: QuickShapeKind, pt_in: (f64, f64)
         }
     }
     let z = doc.current_page().map_or(0, |p| p.top_level.len());
-    doc.run(
+    let _ = doc.run_with_split_insert(
         "Insert Shape",
         vec![
             DiagramOp::SetNextId {
@@ -1591,6 +1598,7 @@ pub fn insert_quick_shape(doc: &mut Doc, kind: QuickShapeKind, pt_in: (f64, f64)
                 z_index: z,
             },
         ],
+        sid,
     );
     Some(sid)
 }

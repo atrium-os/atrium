@@ -3609,3 +3609,642 @@ fn wave5_drawio_format_export_and_dispatch() {
     assert!(xml.contains("Tessera Store"));
     assert!(xml.contains("edge=\"1\""));
 }
+
+#[test]
+fn wave6_theme_picker_command_palette_and_single_undo() {
+    use atrium_diagram::inspector::InspectorAction;
+    use atrium_diagram::palette::ENTRIES;
+    use officina_diagram::model::{Cell, CellVal, Color, Fill};
+    use officina_diagram::themes::builtin_themes;
+    use officina_diagram::units::Unit;
+
+    let accent1_color = |rgb: u32| -> Color {
+        Color::rgb(
+            ((rgb >> 16) & 0xFF) as u8,
+            ((rgb >> 8) & 0xFF) as u8,
+            (rgb & 0xFF) as u8,
+        )
+    };
+
+    let (view, mut app) = make_app();
+    let presets = builtin_themes();
+    assert_eq!(presets.len(), 6, "expected 6 curated Wave 6 built-in themes");
+
+    // All 6 theme commands must be registered in the Command Palette.
+    for cmd in [
+        Cmd::ThemeAtriumClassic,
+        Cmd::ThemeNordicSlate,
+        Cmd::ThemeTerracottaWarm,
+        Cmd::ThemeBlueprintTechnical,
+        Cmd::ThemeForestEditorial,
+        Cmd::ThemeHighContrastMono,
+    ] {
+        assert!(
+            ENTRIES.iter().any(|e| e.cmd == cmd),
+            "palette must include {cmd:?}"
+        );
+    }
+
+    // With no selection, Inspector renders PAGE PROPERTIES with the 6-preset THEME picker.
+    let texts = collect_text_nodes(app.tree());
+    assert!(
+        texts.iter().any(|t| t.starts_with("THEME (")),
+        "PAGE PROPERTIES must display THEME picker header"
+    );
+    for btn in [
+        "Atrium Classic",
+        "Nordic Slate",
+        "Terracotta",
+        "Blueprint",
+        "Forest Edit.",
+        "High-Contrast",
+    ] {
+        assert!(
+            texts.iter().any(|t| t == btn),
+            "THEME picker must display preset button '{btn}'"
+        );
+    }
+
+    // Add a shape whose FillForegnd uses THEMEVAL("Accent1").
+    let sid = {
+        let mut doc = view.doc.borrow_mut();
+        let pid = doc.current_page_id().unwrap();
+        let id = doc.diagram.alloc_id();
+        let mut sh = Shape::new_rect(id, 4.0, 4.0, 2.0, 1.0);
+        sh.cells.insert(
+            "FillForegnd".into(),
+            Cell {
+                val: CellVal::Str("#2563EB".into()),
+                unit: Unit::Str,
+                formula: Some("THEMEVAL(\"Accent1\")".into()),
+                del: false,
+                err: None,
+            },
+        );
+        doc.run(
+            "Add Themed Shape",
+            vec![DiagramOp::InsertShape {
+                page_id: pid,
+                shape: Box::new(sh),
+                parent: None,
+                z_index: 0,
+            }],
+        );
+        id
+    };
+    let _ = app.tick();
+
+    // Apply Nordic Slate via InspectorAction::ApplyTheme.
+    let nordic = presets.iter().find(|p| p.id == "nordic-slate").unwrap();
+    let edits_before = view.doc.borrow().edits;
+    let mut show_grid = true;
+    assert!(inspector::apply_action(
+        &mut view.doc.borrow_mut(),
+        &[],
+        InspectorAction::ApplyTheme(nordic.id),
+        &mut show_grid,
+        None,
+    ));
+    let _ = app.tick();
+    assert_eq!(view.doc.borrow().edits, edits_before + 1);
+    assert_eq!(view.doc.borrow().diagram.theme.name, "Nordic Slate");
+    let fill_after_nordic = view
+        .doc
+        .borrow()
+        .current_page()
+        .unwrap()
+        .shape(sid)
+        .unwrap()
+        .style
+        .fill
+        .clone();
+    assert_eq!(fill_after_nordic, Some(Fill::Solid(accent1_color(nordic.theme.colors[4]))));
+
+    // Apply Terracotta Warm via Command Palette Cmd.
+    let terracotta = presets.iter().find(|p| p.id == "terracotta-warm").unwrap();
+    view.run_cmd(Cmd::ThemeTerracottaWarm);
+    let _ = app.tick();
+    assert_eq!(view.doc.borrow().diagram.theme.name, "Terracotta Warm");
+    assert_eq!(
+        view.doc
+            .borrow()
+            .current_page()
+            .unwrap()
+            .shape(sid)
+            .unwrap()
+            .style
+            .fill,
+        Some(Fill::Solid(accent1_color(terracotta.theme.colors[4])))
+    );
+
+    // Apply High-Contrast Monochrome via Command Palette Cmd.
+    let mono = presets.iter().find(|p| p.id == "high-contrast-monochrome").unwrap();
+    view.run_cmd(Cmd::ThemeHighContrastMono);
+    let _ = app.tick();
+    assert_eq!(view.doc.borrow().diagram.theme.name, "High-Contrast Monochrome");
+    assert_eq!(
+        view.doc
+            .borrow()
+            .current_page()
+            .unwrap()
+            .shape(sid)
+            .unwrap()
+            .style
+            .fill,
+        Some(Fill::Solid(accent1_color(mono.theme.colors[4])))
+    );
+
+    // Single Undo restores Terracotta Warm and its exact shape fill.
+    view.run_cmd(Cmd::Undo);
+    let _ = app.tick();
+    assert_eq!(view.doc.borrow().diagram.theme.name, "Terracotta Warm");
+    assert_eq!(
+        view.doc
+            .borrow()
+            .current_page()
+            .unwrap()
+            .shape(sid)
+            .unwrap()
+            .style
+            .fill,
+        Some(Fill::Solid(accent1_color(terracotta.theme.colors[4])))
+    );
+
+    // Another Undo restores Nordic Slate.
+    view.run_cmd(Cmd::Undo);
+    let _ = app.tick();
+    assert_eq!(view.doc.borrow().diagram.theme.name, "Nordic Slate");
+    assert_eq!(
+        view.doc
+            .borrow()
+            .current_page()
+            .unwrap()
+            .shape(sid)
+            .unwrap()
+            .style
+            .fill,
+        Some(Fill::Solid(accent1_color(nordic.theme.colors[4])))
+    );
+}
+
+#[test]
+fn wave6_connector_split_insert_on_drop_and_single_undo() {
+    use officina_diagram::model::TO_PART_WHOLE_SHAPE;
+
+    let (view, mut app) = make_app();
+
+    // Build A (left), B (right), connector C glued A -> B, and unglued shape Mid below the connector.
+    let (id_a, id_b, id_c, id_mid) = {
+        let mut doc = view.doc.borrow_mut();
+        let pid = doc.current_page_id().unwrap();
+        let a_id = doc.diagram.alloc_id();
+        let b_id = doc.diagram.alloc_id();
+        let c_id = doc.diagram.alloc_id();
+        let mid_id = doc.diagram.alloc_id();
+
+        // Shape::new_rect takes bottom-left (x, y); center A at (2.0, 4.5), B at (8.0, 4.5), Mid at (5.0, 2.0).
+        let a = Shape::new_rect(a_id, 1.3, 4.05, 1.4, 0.9);
+        let b = Shape::new_rect(b_id, 7.3, 4.05, 1.4, 0.9);
+        let c = Shape::new_connector(c_id, 2.7, 4.5, 7.3, 4.5);
+        let mid = Shape::new_rect(mid_id, 4.3, 1.55, 1.4, 0.9);
+
+        doc.run(
+            "Seed Split Scenario",
+            vec![
+                DiagramOp::InsertShape { page_id: pid, shape: Box::new(a), parent: None, z_index: 0 },
+                DiagramOp::InsertShape { page_id: pid, shape: Box::new(b), parent: None, z_index: 1 },
+                DiagramOp::InsertShape { page_id: pid, shape: Box::new(c), parent: None, z_index: 2 },
+                DiagramOp::InsertShape { page_id: pid, shape: Box::new(mid), parent: None, z_index: 3 },
+                DiagramOp::InsertConnect {
+                    page_id: pid,
+                    index: 0,
+                    connect: Connect {
+                        from_sheet: c_id,
+                        from_cell: "BeginX".into(),
+                        from_part: FROM_PART_BEGIN,
+                        to_sheet: a_id,
+                        to_cell: "PinX".into(),
+                        to_part: TO_PART_WHOLE_SHAPE,
+                    },
+                },
+                DiagramOp::InsertConnect {
+                    page_id: pid,
+                    index: 1,
+                    connect: Connect {
+                        from_sheet: c_id,
+                        from_cell: "EndX".into(),
+                        from_part: FROM_PART_END,
+                        to_sheet: b_id,
+                        to_cell: "PinX".into(),
+                        to_part: TO_PART_WHOLE_SHAPE,
+                    },
+                },
+            ],
+        );
+        (a_id, b_id, c_id, mid_id)
+    };
+    let _ = app.tick();
+
+    // Drag Mid from (5.0, 2.0) straight up onto the connector C at (5.0, 4.5).
+    let (start_pt, drop_pt) = {
+        let doc = view.doc.borrow();
+        let page = doc.current_page().unwrap();
+        let cam = view.canvas.borrow().camera;
+        (
+            cam.in_to_screen(page.height_in, 5.0, 2.0),
+            cam.in_to_screen(page.height_in, 5.0, 4.5),
+        )
+    };
+
+    let edits_before = view.doc.borrow().edits;
+    app.handle_event(Event::PointerDown { at: start_pt });
+    let _ = app.tick();
+    app.handle_event(Event::PointerMove { at: drop_pt });
+    let _ = app.tick();
+    app.handle_event(Event::PointerUp { at: drop_pt });
+    let _ = app.tick();
+
+    assert_eq!(
+        view.doc.borrow().edits,
+        edits_before + 1,
+        "drag + connector split-insert must commit as ONE undoable transaction"
+    );
+    {
+        let doc = view.doc.borrow();
+        let page = doc.current_page().unwrap();
+        let conns: Vec<_> = page.shapes.iter().filter(|s| s.is_1d).collect();
+        assert_eq!(conns.len(), 2, "dropping Mid onto A->B must split into 2 connectors");
+
+        // Original connector C must now connect A -> Mid (ToPart = 3).
+        assert!(page.connects.iter().any(|c| {
+            c.from_sheet == id_c
+                && c.from_part == FROM_PART_BEGIN
+                && c.to_sheet == id_a
+                && c.to_part == TO_PART_WHOLE_SHAPE
+        }));
+        assert!(page.connects.iter().any(|c| {
+            c.from_sheet == id_c
+                && c.from_part == FROM_PART_END
+                && c.to_sheet == id_mid
+                && c.to_part == TO_PART_WHOLE_SHAPE
+        }));
+
+        // New cloned connector must connect Mid -> B (ToPart = 3).
+        let new_c_id = conns.iter().find(|s| s.id != id_c).unwrap().id;
+        assert!(page.connects.iter().any(|c| {
+            c.from_sheet == new_c_id
+                && c.from_part == FROM_PART_BEGIN
+                && c.to_sheet == id_mid
+                && c.to_part == TO_PART_WHOLE_SHAPE
+        }));
+        assert!(page.connects.iter().any(|c| {
+            c.from_sheet == new_c_id
+                && c.from_part == FROM_PART_END
+                && c.to_sheet == id_b
+                && c.to_part == TO_PART_WHOLE_SHAPE
+        }));
+    }
+
+    // Single Undo restores original unsplit A -> B connector AND Mid's original position.
+    view.run_cmd(Cmd::Undo);
+    let _ = app.tick();
+    {
+        let doc = view.doc.borrow();
+        let page = doc.current_page().unwrap();
+        let conns: Vec<_> = page.shapes.iter().filter(|s| s.is_1d).collect();
+        assert_eq!(conns.len(), 1, "single Undo must remove cloned connector");
+        assert_eq!(conns[0].id, id_c);
+        assert!(page.connects.iter().any(|c| {
+            c.from_sheet == id_c && c.from_part == FROM_PART_BEGIN && c.to_sheet == id_a
+        }));
+        assert!(page.connects.iter().any(|c| {
+            c.from_sheet == id_c && c.from_part == FROM_PART_END && c.to_sheet == id_b
+        }));
+        let mid_after = page.shape(id_mid).unwrap();
+        assert!((mid_after.xform.pin_y - 2.0).abs() < 1e-6);
+    }
+
+    // Also verify run_with_split_insert (used by stencil/quick-shape placement) splits atomically.
+    let placed_id = {
+        let mut doc = view.doc.borrow_mut();
+        let pid = doc.current_page_id().unwrap();
+        let sid = doc.diagram.alloc_id();
+        let sh = Shape::new_rect(sid, 4.4, 4.1, 1.2, 0.8);
+        let new_c = doc.run_with_split_insert(
+            "Place On Connector",
+            vec![DiagramOp::InsertShape {
+                page_id: pid,
+                shape: Box::new(sh),
+                parent: None,
+                z_index: 4,
+            }],
+            sid,
+        );
+        assert!(new_c.is_some(), "placing a 2D shape on connector must split it");
+        sid
+    };
+    assert_eq!(
+        view.doc
+            .borrow()
+            .current_page()
+            .unwrap()
+            .shapes
+            .iter()
+            .filter(|s| s.is_1d)
+            .count(),
+        2
+    );
+    view.run_cmd(Cmd::Undo);
+    let _ = app.tick();
+    {
+        let doc = view.doc.borrow();
+        let page = doc.current_page().unwrap();
+        assert!(page.shape(placed_id).is_none());
+        assert_eq!(page.shapes.iter().filter(|s| s.is_1d).count(), 1);
+    }
+}
+
+#[test]
+fn wave6_inspector_data_graphics_attach_toggle_clear_and_undo() {
+    use atrium_diagram::doc::DataGraphicKind;
+    use atrium_diagram::inspector::InspectorAction;
+    use officina_diagram::draw::{draw_page, DrawOptions};
+    use officina_diagram::model::DataGraphicRule;
+    use officina_text::layout::FixedFonts;
+
+    let (view, mut app) = make_app();
+    view.run_dock_action(DockAction::PlaceMaster {
+        pack_idx: 1,
+        master_idx: 0,
+    });
+    let _ = app.tick();
+
+    let sid = view.canvas.borrow().selected[0];
+    // Verify DATA GRAPHICS controls appear in the Inspector when a shape is selected.
+    let texts = collect_text_nodes(app.tree());
+    assert!(
+        texts.iter().any(|t| t == "DATA GRAPHICS"),
+        "Inspector must show DATA GRAPHICS section for selected shape"
+    );
+    for btn in ["Data Bar", "Icon Set", "Callout", "ColorVal", "Clear"] {
+        assert!(
+            texts.iter().any(|t| t == btn),
+            "DATA GRAPHICS section must show '{btn}' button"
+        );
+    }
+
+    let baseline_draw_items = {
+        let doc = view.doc.borrow();
+        draw_page(&doc.diagram, doc.page_idx, &FixedFonts, &DrawOptions::default()).len()
+    };
+
+    let mut show_grid = true;
+    // Attach all 4 Data Graphic kinds sequentially via InspectorAction.
+    for kind in [
+        DataGraphicKind::DataBar,
+        DataGraphicKind::IconSet,
+        DataGraphicKind::TextCallout,
+        DataGraphicKind::ColorByValue,
+    ] {
+        assert!(
+            inspector::apply_action(
+                &mut view.doc.borrow_mut(),
+                &[sid],
+                InspectorAction::ToggleDataGraphic(kind),
+                &mut show_grid,
+                None,
+            ),
+            "ToggleDataGraphic({kind:?}) must succeed"
+        );
+        let _ = app.tick();
+    }
+
+    {
+        let doc = view.doc.borrow();
+        let page = doc.current_page().unwrap();
+        let sh = page.shape(sid).unwrap();
+        assert!(!sh.properties.is_empty(), "default Shape Data properties must be seeded");
+        let dg = sh.data_graphic.as_ref().expect("data_graphic must be populated");
+        assert_eq!(dg.rules.len(), 4, "all 4 Data Graphic rules must be attached");
+        assert!(dg.rules.iter().any(|r| matches!(r, DataGraphicRule::DataBar { .. })));
+        assert!(dg.rules.iter().any(|r| matches!(r, DataGraphicRule::IconSet { .. })));
+        assert!(dg.rules.iter().any(|r| matches!(r, DataGraphicRule::TextCallout { .. })));
+        assert!(dg.rules.iter().any(|r| matches!(r, DataGraphicRule::ColorByValue { .. })));
+
+        let enriched_draw_items =
+            draw_page(&doc.diagram, doc.page_idx, &FixedFonts, &DrawOptions::default()).len();
+        assert!(
+            enriched_draw_items > baseline_draw_items,
+            "attached Data Graphics must emit live DrawItems"
+        );
+    }
+
+    // Toggling DataBar off removes only the DataBar rule.
+    assert!(inspector::apply_action(
+        &mut view.doc.borrow_mut(),
+        &[sid],
+        InspectorAction::ToggleDataGraphic(DataGraphicKind::DataBar),
+        &mut show_grid,
+        None,
+    ));
+    let _ = app.tick();
+    {
+        let doc = view.doc.borrow();
+        let dg = doc
+            .current_page()
+            .unwrap()
+            .shape(sid)
+            .unwrap()
+            .data_graphic
+            .as_ref()
+            .unwrap();
+        assert_eq!(dg.rules.len(), 3);
+        assert!(!dg.rules.iter().any(|r| matches!(r, DataGraphicRule::DataBar { .. })));
+    }
+
+    // Clear removes all Data Graphic rules atomically.
+    assert!(inspector::apply_action(
+        &mut view.doc.borrow_mut(),
+        &[sid],
+        InspectorAction::ClearDataGraphics,
+        &mut show_grid,
+        None,
+    ));
+    let _ = app.tick();
+    assert!(
+        view.doc
+            .borrow()
+            .current_page()
+            .unwrap()
+            .shape(sid)
+            .unwrap()
+            .data_graphic
+            .is_none()
+    );
+
+    // Single Undo restores the 3 rules; second Undo restores all 4 rules!
+    view.run_cmd(Cmd::Undo);
+    let _ = app.tick();
+    assert_eq!(
+        view.doc
+            .borrow()
+            .current_page()
+            .unwrap()
+            .shape(sid)
+            .unwrap()
+            .data_graphic
+            .as_ref()
+            .map(|d| d.rules.len()),
+        Some(3)
+    );
+    view.run_cmd(Cmd::Undo);
+    let _ = app.tick();
+    assert_eq!(
+        view.doc
+            .borrow()
+            .current_page()
+            .unwrap()
+            .shape(sid)
+            .unwrap()
+            .data_graphic
+            .as_ref()
+            .map(|d| d.rules.len()),
+        Some(4)
+    );
+
+    // Regression: (1) >256-byte property value & label must not break ColorByValue/TextCallout;
+    // (2) existing non-numeric "Progress = TBD" and empty "Status = ''" must not be shadowed or duplicated.
+    let (long_sid, collision_sid) = {
+        let mut doc = view.doc.borrow_mut();
+        let pid = doc.current_page_id().unwrap();
+        let id1 = doc.diagram.alloc_id();
+        let id2 = doc.diagram.alloc_id();
+
+        let mut s_long = Shape::new_rect(id1, 1.0, 1.0, 2.0, 1.0);
+        s_long.properties.push(ShapeProperty {
+            name: "Notes".into(),
+            label: "L".repeat(320),
+            prop_type: PropType::String,
+            value: "V".repeat(400),
+            ..Default::default()
+        });
+
+        let mut s_col = Shape::new_rect(id2, 4.0, 1.0, 2.0, 1.0);
+        s_col.properties.push(ShapeProperty {
+            name: "Progress".into(),
+            label: "Progress".into(),
+            prop_type: PropType::String,
+            value: "TBD".into(),
+            ..Default::default()
+        });
+        s_col.properties.push(ShapeProperty {
+            name: "Status".into(),
+            label: "Status".into(),
+            prop_type: PropType::String,
+            value: "".into(),
+            ..Default::default()
+        });
+
+        doc.run(
+            "Add DataGraphic Edge Shapes",
+            vec![
+                DiagramOp::InsertShape {
+                    page_id: pid,
+                    shape: Box::new(s_long),
+                    parent: None,
+                    z_index: 1,
+                },
+                DiagramOp::InsertShape {
+                    page_id: pid,
+                    shape: Box::new(s_col),
+                    parent: None,
+                    z_index: 2,
+                },
+            ],
+        );
+        (id1, id2)
+    };
+    assert!(inspector::apply_action(
+        &mut view.doc.borrow_mut(),
+        &[long_sid],
+        InspectorAction::ToggleDataGraphic(DataGraphicKind::ColorByValue),
+        &mut show_grid,
+        None,
+    ));
+    assert!(inspector::apply_action(
+        &mut view.doc.borrow_mut(),
+        &[long_sid],
+        InspectorAction::ToggleDataGraphic(DataGraphicKind::TextCallout),
+        &mut show_grid,
+        None,
+    ));
+    {
+        let doc = view.doc.borrow();
+        let sh = doc.current_page().unwrap().shape(long_sid).unwrap();
+        let dg = sh.data_graphic.as_ref().expect("long prop shape must have rules");
+        assert_eq!(dg.rules.len(), 2);
+    }
+
+    assert!(inspector::apply_action(
+        &mut view.doc.borrow_mut(),
+        &[collision_sid],
+        InspectorAction::ToggleDataGraphic(DataGraphicKind::DataBar),
+        &mut show_grid,
+        None,
+    ));
+    // Also test empty Status reuse on a fresh shape with ONLY Status=""
+    let empty_status_sid = {
+        let mut doc = view.doc.borrow_mut();
+        let pid = doc.current_page_id().unwrap();
+        let id3 = doc.diagram.alloc_id();
+        let mut s_empty = Shape::new_rect(id3, 7.0, 1.0, 2.0, 1.0);
+        s_empty.properties.push(ShapeProperty {
+            name: "Status".into(),
+            label: "".into(),
+            prop_type: PropType::String,
+            value: "".into(),
+            ..Default::default()
+        });
+        doc.run(
+            "Add Empty Status Shape",
+            vec![DiagramOp::InsertShape {
+                page_id: pid,
+                shape: Box::new(s_empty),
+                parent: None,
+                z_index: 3,
+            }],
+        );
+        id3
+    };
+    assert!(inspector::apply_action(
+        &mut view.doc.borrow_mut(),
+        &[empty_status_sid],
+        InspectorAction::ToggleDataGraphic(DataGraphicKind::TextCallout),
+        &mut show_grid,
+        None,
+    ));
+    {
+        let doc = view.doc.borrow();
+        let page = doc.current_page().unwrap();
+        let s_col = page.shape(collision_sid).unwrap();
+        // Original non-numeric Progress="TBD" is preserved, and DataBar binds to non-colliding Progress2.
+        assert_eq!(s_col.properties[0].name, "Progress");
+        assert_eq!(s_col.properties[0].value, "TBD");
+        let bar_prop = s_col
+            .data_graphic
+            .as_ref()
+            .and_then(|dg| dg.rules.iter().find_map(|r| match r {
+                DataGraphicRule::DataBar { prop, .. } => Some(prop.as_str()),
+                _ => None,
+            }))
+            .expect("DataBar rule present");
+        assert_ne!(bar_prop, "Progress", "seeded DataBar must not collide with non-numeric Progress");
+        assert!(s_col.properties.iter().any(|p| p.name == bar_prop && p.value == "75%"));
+
+        // Empty Status="" was updated in place without creating a duplicate Status property.
+        let s_empty = page.shape(empty_status_sid).unwrap();
+        assert_eq!(s_empty.properties.len(), 1, "empty Status prop must be reused in place");
+        assert_eq!(s_empty.properties[0].name, "Status");
+        assert_eq!(s_empty.properties[0].value, "Active");
+    }
+}

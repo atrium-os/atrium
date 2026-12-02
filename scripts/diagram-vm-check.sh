@@ -12,15 +12,17 @@
 #   2. Adversarial hostile inputs rejected cleanly (zip bomb, XML DTD, SVG
 #      <use> billion-laughs);
 #   3. Cross-compiled `officina-diagram` unit/D1/D2/layout_tests/fields_and_code_tests/
-#      pro_vector_tests + release `scale_bench` test binaries natively on FreeBSD 16 arm64;
+#      pro_vector_tests/wave6_engine_tests + release `scale_bench` test binaries natively on FreeBSD 16 arm64;
 #   4. Headless `frescod` + `atrium-diagram` live smoke render (1280x720) of a
-#      rich Wave 5 2-page architecture diagram (visible bottom Page Tabs +
-#      Status Bar + Canvas Mini-map, live <fld> Architectural Dimension Line
-#      above the Swimlane using DIMFORMAT(...), live <fld> background title block,
-#      QuickStyle theme-matrix shape resolved against theme1.xml, Swimlane
-#      container, linear gradients, orthogonal & curved connectors with
-#      arrowheads & line jump, rotated 20° semi-transparent embedded PNG badge
-#      via ATRIUM_CORE_TEXTURE_XF, Shape Data) + PNG evidence (>= 16 distinct colors);
+#      rich Wave 6 2-page architecture diagram (visible bottom Page Tabs +
+#      Status Bar + Canvas Mini-map, live Data Graphics: DataBar 82% on Atrium
+#      Ingress, green Check IconSet on Laminar Core, TextCallout pill on Tessera
+#      Store, live <fld> Architectural Dimension Line above the Swimlane using
+#      DIMFORMAT(...), live <fld> background title block, QuickStyle theme-matrix
+#      shape resolved against theme1.xml, Swimlane container, linear gradients,
+#      orthogonal & curved connectors with arrowheads & line jump, rotated 20°
+#      semi-transparent embedded PNG badge via ATRIUM_CORE_TEXTURE_XF, Shape Data)
+#      + PNG evidence (>= 16 distinct colors);
 #   5. Clean PSCI SYSTEM_OFF poweroff and `disposable-vm-cleanup.py` disk removal.
 #
 # Usage:
@@ -68,14 +70,14 @@ if [ ! -x "$LLVM_NM" ]; then
     LLVM_NM="$(command -v nm || true)"
 fi
 
-# 26 checks:
+# 27 checks:
 #   1 prereqs + 1 parser-in-core symbol check
 #   + 10 Capsicum converter round-trips (vsdx, vssx, vsdm, vdx, vsd, odg, drawio, svg, mmd, dot)
 #   + 3 adversarial converter checks (zipbomb, dtd, svg-use-bomb)
-#   + 7 FreeBSD guest officina-diagram test suites (unit, d1_tests, d2_tests, layout_tests, fields_and_code_tests, pro_vector_tests, release scale_bench)
+#   + 8 FreeBSD guest officina-diagram test suites (unit, d1_tests, d2_tests, layout_tests, fields_and_code_tests, pro_vector_tests, wave6_engine_tests, release scale_bench)
 #   + 2 headless frescod + atrium-diagram smoke render & host PNG verification (>= 16 colors)
 #   + 1 PSCI SYSTEM_OFF poweroff + 1 disposable clone cleanup
-gate_begin diagram-vm-check 26
+gate_begin diagram-vm-check 27
 
 [ -x "$VAAHANA_BIN" ] || gate_abort "VAAHANA_BIN missing or not executable: $VAAHANA_BIN"
 [ -f "$VAAHANA_UEFI" ] || gate_abort "VAAHANA_UEFI missing: $VAAHANA_UEFI"
@@ -96,7 +98,7 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
         || gate_abort "cross-build atrium-diagram ($RUST_TARGET)"
     (cd "$ROOT/frescod" && cargo build --offline --release --target "$RUST_TARGET" --bin frescod) \
         || gate_abort "cross-build frescod ($RUST_TARGET)"
-    (cd "$ROOT/officina-diagram" && cargo test --offline --no-run --features png --target "$RUST_TARGET" --lib --test d1_tests --test d2_tests --test layout_tests --test fields_and_code_tests --test pro_vector_tests --message-format=json-render-diagnostics > "$EVIDENCE_DIR/officina-diagram-tests.json") \
+    (cd "$ROOT/officina-diagram" && cargo test --offline --no-run --features png --target "$RUST_TARGET" --lib --test d1_tests --test d2_tests --test layout_tests --test fields_and_code_tests --test pro_vector_tests --test wave6_engine_tests --message-format=json-render-diagnostics > "$EVIDENCE_DIR/officina-diagram-tests.json") \
         || gate_abort "cross-build officina-diagram tests ($RUST_TARGET)"
     (cd "$ROOT/officina-diagram" && cargo test --offline --release --no-run --features png --target "$RUST_TARGET" --test scale_bench --message-format=json-render-diagnostics > "$EVIDENCE_DIR/officina-diagram-scale-bench.json") \
         || gate_abort "cross-build officina-diagram release scale_bench ($RUST_TARGET)"
@@ -381,7 +383,7 @@ def make_vsdx_bytes(kind="vsdx", include_vba=False):
                 f'<Section N="User"><Row N="msvStructureType"><Cell N="Value" V="Container" U="STR"/></Row></Section>'
                 f'<Section N="Property"><Row N="Domain"><Cell N="Label" V="Domain" U="STR"/><Cell N="Value" V="Atrium Core" U="STR"/></Row></Section>'
                 f"{rect_geom}</Shape>"
-                # Linear-gradient Ingress box with Shape Data properties.
+                # Linear-gradient Ingress box with Shape Data properties + live DataBar (82%).
                 f'<Shape ID="2" Name="Ingress" Type="Shape">'
                 f'<Cell N="PinX" V="2.4"/><Cell N="PinY" V="4.4"/><Cell N="Width" V="2.2"/><Cell N="Height" V="1.1"/>'
                 f'<Cell N="LocPinX" V="1.1"/><Cell N="LocPinY" V="0.55"/>'
@@ -392,12 +394,14 @@ def make_vsdx_bytes(kind="vsdx", include_vba=False):
                 f'<Row IX="1"><Cell N="GradientStopColor" V="#DBEAFE"/><Cell N="GradientStopPosition" V="0"/></Row>'
                 f'<Row IX="2"><Cell N="GradientStopColor" V="#2563EB"/><Cell N="GradientStopPosition" V="1"/></Row>'
                 f"</Section>"
+                f'<Section N="User"><Row N="AtriumDataGraphic"><Cell N="Value" V="v1;bar|Load|0|100|r:10b981ff" U="STR"/></Row></Section>'
                 f'<Section N="Property">'
                 f'<Row N="Tier"><Cell N="Label" V="Tier" U="STR"/><Cell N="Value" V="Edge" U="STR"/></Row>'
                 f'<Row N="Owner"><Cell N="Label" V="Owner" U="STR"/><Cell N="Value" V="Network" U="STR"/></Row>'
+                f'<Row N="Load"><Cell N="Label" V="Load" U="STR"/><Cell N="Value" V="82%" U="STR"/></Row>'
                 f"</Section>"
                 f"{rect_geom}<Text>Atrium Ingress</Text></Shape>"
-                # Linear-gradient Tessera Store box.
+                # Linear-gradient Tessera Store box with live TextCallout pill ("Tier: CAS").
                 f'<Shape ID="3" Name="TesseraStore" Type="Shape">'
                 f'<Cell N="PinX" V="8.6"/><Cell N="PinY" V="4.4"/><Cell N="Width" V="2.2"/><Cell N="Height" V="1.1"/>'
                 f'<Cell N="LocPinX" V="1.1"/><Cell N="LocPinY" V="0.55"/>'
@@ -408,13 +412,16 @@ def make_vsdx_bytes(kind="vsdx", include_vba=False):
                 f'<Row IX="1"><Cell N="GradientStopColor" V="#FEF3C7"/><Cell N="GradientStopPosition" V="0"/></Row>'
                 f'<Row IX="2"><Cell N="GradientStopColor" V="#D97706"/><Cell N="GradientStopPosition" V="1"/></Row>'
                 f"</Section>"
+                f'<Section N="User"><Row N="AtriumDataGraphic"><Cell N="Value" V="v1;txt|Tier|Tier" U="STR"/></Row></Section>'
                 f'<Section N="Property"><Row N="Tier"><Cell N="Label" V="Tier" U="STR"/><Cell N="Value" V="CAS" U="STR"/></Row></Section>'
                 f"{rect_geom}<Text>Tessera Store</Text></Shape>"
-                # Solid Emerald Laminar Core box.
+                # Solid Emerald Laminar Core box with live green Check IconSet badge (Health=96 >= 80).
                 f'<Shape ID="4" Name="LaminarCore" Type="Shape">'
                 f'<Cell N="PinX" V="5.5"/><Cell N="PinY" V="6.4"/><Cell N="Width" V="2.2"/><Cell N="Height" V="1.0"/>'
                 f'<Cell N="LocPinX" V="1.1"/><Cell N="LocPinY" V="0.5"/>'
                 f'<Cell N="FillForegnd" V="#16A34A"/><Cell N="LineColor" V="#14532D"/><Cell N="LineWeight" V="0.02"/>'
+                f'<Section N="User"><Row N="AtriumDataGraphic"><Cell N="Value" V="v1;ico|Health|50,80" U="STR"/></Row></Section>'
+                f'<Section N="Property"><Row N="Health"><Cell N="Label" V="Health" U="STR"/><Cell N="Value" V="96" U="STR"/></Row></Section>'
                 f"{rect_geom}<Text>Laminar Core</Text></Shape>"
                 # Solid Rose Portcullis Audit box.
                 f'<Shape ID="5" Name="PortcullisAudit" Type="Shape">'
@@ -1086,6 +1093,7 @@ d2_bin = test_exes[("test", "d2_tests")]
 layout_bin = test_exes[("test", "layout_tests")]
 fields_code_bin = test_exes[("test", "fields_and_code_tests")]
 pro_vector_bin = test_exes[("test", "pro_vector_tests")]
+wave6_bin = test_exes[("test", "wave6_engine_tests")]
 scale_bin = scale_exes[("test", "scale_bench")]
 
 try:
@@ -1100,6 +1108,7 @@ try:
             ("officina_diagram_layout", layout_bin),
             ("officina_diagram_fields_code", fields_code_bin),
             ("officina_diagram_pro_vector", pro_vector_bin),
+            ("officina_diagram_wave6", wave6_bin),
             ("officina_diagram_scale_bench", scale_bin),
         ]
         with tarfile.open(STAGE_TAR, "w") as tf:
@@ -1263,7 +1272,7 @@ try:
                 ok_adv = (rc == 1 and err_lines >= 1) or (rc == 0 and note_lines >= 1 and done_lines >= 1)
                 rows.append((label, 0 if ok_adv else 1, f"rc={rc} err_lines={err_lines} note_lines={note_lines} bounded without silent drop"))
 
-        # 14-20: Cross-compiled FreeBSD arm64 officina-diagram test binaries (incl. layout, fields_and_code, pro_vector, release scale_bench).
+        # 14-21: Cross-compiled FreeBSD arm64 officina-diagram test binaries (incl. layout, fields_and_code, pro_vector, wave6_engine, release scale_bench).
         test_suites = [
             ("guest_officina_diagram_unit", "officina_diagram_unit", ""),
             ("guest_officina_diagram_d1", "officina_diagram_d1", ""),
@@ -1271,6 +1280,7 @@ try:
             ("guest_officina_diagram_layout", "officina_diagram_layout", ""),
             ("guest_officina_diagram_fields_code", "officina_diagram_fields_code", ""),
             ("guest_officina_diagram_pro_vector", "officina_diagram_pro_vector", ""),
+            ("guest_officina_diagram_wave6", "officina_diagram_wave6", ""),
             ("guest_officina_diagram_scale_bench", "officina_diagram_scale_bench", "--nocapture"),
         ]
         for idx, (label, bin_name, extra_args) in enumerate(test_suites):

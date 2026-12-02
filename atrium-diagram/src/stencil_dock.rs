@@ -148,6 +148,7 @@ pub fn place_master(
         inst.layer_members = active_layers;
     }
 
+    let is_1d = inst.is_1d;
     let z_index = doc.current_page().map_or(0, |p| p.top_level.len());
     let mut shape_ops = Vec::new();
     shape_ops.push(DiagramOp::InsertShape {
@@ -170,7 +171,12 @@ pub fn place_master(
 
     ops.push(DiagramOp::SetNextId { next_id });
     ops.extend(shape_ops);
-    doc.run(&format!("Place {}", master.name), ops);
+    let label = format!("Place {}", master.name);
+    if is_1d {
+        doc.run(&label, ops);
+    } else {
+        let _ = doc.run_with_split_insert(&label, ops, sid);
+    }
     Some(sid)
 }
 

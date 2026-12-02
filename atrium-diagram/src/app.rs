@@ -124,6 +124,12 @@ pub enum Cmd {
     LayoutOrgTree,
     LayoutNetwork,
     FitPageToContent,
+    ThemeAtriumClassic,
+    ThemeNordicSlate,
+    ThemeTerracottaWarm,
+    ThemeBlueprintTechnical,
+    ThemeForestEditorial,
+    ThemeHighContrastMono,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -668,6 +674,12 @@ impl DiagramApp {
             }
             Cmd::LayoutNetwork => self.run_auto_layout(LayoutAlgorithm::Network),
             Cmd::FitPageToContent => self.fit_page_to_content(),
+            Cmd::ThemeAtriumClassic => self.apply_theme_by_name("atrium-classic"),
+            Cmd::ThemeNordicSlate => self.apply_theme_by_name("nordic-slate"),
+            Cmd::ThemeTerracottaWarm => self.apply_theme_by_name("terracotta-warm"),
+            Cmd::ThemeBlueprintTechnical => self.apply_theme_by_name("blueprint-technical"),
+            Cmd::ThemeForestEditorial => self.apply_theme_by_name("forest-editorial"),
+            Cmd::ThemeHighContrastMono => self.apply_theme_by_name("high-contrast-monochrome"),
             Cmd::ZoomIn => self.zoom_factor(1.25),
             Cmd::ZoomOut => self.zoom_factor(0.8),
             Cmd::ZoomReset => self.set_zoom(1.0),
@@ -919,6 +931,15 @@ impl DiagramApp {
                 self.canvas.borrow_mut().camera.fit_page(p.width_in, p.height_in);
             }
             self.changed();
+        }
+    }
+
+    /// Applies one of the 6 built-in themes by name or slug id atomically.
+    pub fn apply_theme_by_name(&self, name_or_id: &str) {
+        if let Some(preset) = officina_diagram::themes::find_builtin_theme(name_or_id) {
+            if self.doc.borrow_mut().apply_theme(&preset) {
+                self.changed();
+            }
         }
     }
 
@@ -2277,6 +2298,7 @@ impl View for DiagramApp {
                 ctx,
                 insp_rect,
                 doc_ref.current_page(),
+                &doc_ref.diagram.theme.name,
                 &sel,
                 self.shapesheet_open.get(),
                 &ist,
