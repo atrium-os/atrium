@@ -138,6 +138,7 @@ pub static TYPES: &[Type] = &[
     t!("application/vnd.visio", "Visio binary drawing", Document, ["vsd"], [], [Bytes(&[(0, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")])]),
     t!("text/vnd.mermaid", "Mermaid diagram", Document, ["mmd"], [], [Text]),
     t!("text/vnd.graphviz", "Graphviz DOT diagram", Document, ["dot"], [], [Text]),
+    t!("text/x-plantuml", "PlantUML diagram", Document, ["puml", "plantuml"], [], [Text]),
     t!("application/msword", "Word 97 document", Document, ["doc"], [], [Bytes(&[(0, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")])]),
     t!("application/vnd.ms-excel", "Excel 97 spreadsheet", Spreadsheet, ["xls"], [], [Bytes(&[(0, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")])]),
     t!("application/rtf", "Rich text", Document, ["rtf"], [TextStarts(&["{\\rtf"])], []),
@@ -484,8 +485,21 @@ mod tests {
         assert!(!matches!(detect("arch.dot", b"\xff\xfeinvalid"), Detected::Known(_)));
         assert!(!matches!(detect("arch.dot", b"\x89PNG\r\n\x1a\n"), Detected::Known(_)));
         assert_eq!(by_mime("text/vnd.graphviz").map(|t| t.family), Some(Family::Document));
-        // Plain text bytes without .mmd/.dot extension still detect as text/plain, not Mermaid/DOT.
+
+        // PlantUML (.puml / .plantuml): confirmed by valid UTF-8 text, rejected on binary/NUL/invalid UTF-8.
+        assert_eq!(mime(detect("arch.puml", b"@startuml\n[API] --> [DB]\n@enduml\n")), "text/x-plantuml");
+        assert_eq!(mime(detect("ARCH.PUML", b"Alice -> Bob: Hello\n")), "text/x-plantuml");
+        assert_eq!(mime(detect("flow.plantuml", b"@startuml\nactor User\n@enduml\n")), "text/x-plantuml");
+        assert_eq!(mime(detect("FLOW.PLANTUML", b"rectangle A\n")), "text/x-plantuml");
+        assert!(!matches!(detect("arch.puml", b"\x00\x01\x02\x03"), Detected::Known(_)));
+        assert!(!matches!(detect("arch.puml", b"@startuml\0\nA -> B\n@enduml"), Detected::Known(_)));
+        assert!(!matches!(detect("flow.plantuml", b"\xff\xfeinvalid"), Detected::Known(_)));
+        assert!(!matches!(detect("flow.plantuml", b"PK\x03\x04\x14\0"), Detected::Known(_)));
+        assert!(!matches!(detect("arch.puml", b"\x89PNG\r\n\x1a\n"), Detected::Known(_)));
+        assert_eq!(by_mime("text/x-plantuml").map(|t| t.family), Some(Family::Document));
+        // Plain text bytes without .mmd/.dot/.puml extension still detect as text/plain.
         assert_eq!(mime(detect("README", b"flowchart TD\n  A --> B\n")), "text/plain");
+        assert_eq!(mime(detect("README", b"@startuml\nA --> B\n@enduml\n")), "text/plain");
     }
 
     #[test]

@@ -33,6 +33,7 @@ pub mod odg;
 pub mod odp;
 pub mod ods;
 pub mod opc;
+pub mod plantuml;
 pub mod pptx;
 pub mod report;
 pub mod rtf;
