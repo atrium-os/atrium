@@ -44,6 +44,11 @@ pub enum DockAction {
     SelectPage(usize),
     AddPage,
     RenamePage(usize),
+    BeginRenamePage(usize),
+    RenamePageTo(usize, String),
+    CancelRenamePage,
+    DuplicatePage(usize),
+    DeletePage(usize),
     MovePageLeft(usize),
     MovePageRight(usize),
     TogglePageBackground(usize),
@@ -208,6 +213,107 @@ pub fn add_page(doc: &mut Doc) -> usize {
     );
     doc.select_page(idx);
     idx
+}
+
+/// Renames page `idx` to `new_name` via an undoable `DiagramOp::SetPageMeta`.
+pub fn rename_page(doc: &mut Doc, idx: usize, new_name: &str) -> bool {
+    let trimmed = new_name.trim();
+    if trimmed.is_empty() || trimmed.len() > officina_diagram::model::MAX_NAME_BYTES {
+        return false;
+    }
+    let Some(p) = doc.diagram.pages.get(idx).cloned() else {
+        return false;
+    };
+    if p.name == trimmed {
+        return false;
+    }
+    doc.run(
+        "Rename Page",
+        vec![DiagramOp::SetPageMeta {
+            page_id: p.id,
+            name: trimmed.to_string(),
+            width_in: p.width_in,
+            height_in: p.height_in,
+            is_background: p.is_background,
+            back_page: p.back_page,
+            auto_expand: p.auto_expand,
+            grid_spacing_in: p.grid_spacing_in,
+            routing: p.routing,
+        }],
+    );
+    true
+}
+
+/// Duplicates page `idx` immediately after it as a single undoable transaction and switches to it.
+pub fn duplicate_page(doc: &mut Doc, idx: usize) -> Option<usize> {
+    if doc.diagram.pages.len() >= officina_diagram::model::MAX_PAGES {
+        return None;
+    }
+    let orig = doc.diagram.pages.get(idx)?.clone();
+    let max_pid = doc.diagram.pages.iter().map(|p| p.id).max().unwrap_or(0);
+    let pid = doc.diagram.next_id.max(max_pid.saturating_add(1)).max(1);
+    let mut copy = orig;
+    copy.id = pid;
+    let raw_name = format!("{} Copy", copy.name);
+    copy.name = truncate_utf8(&raw_name, officina_diagram::model::MAX_NAME_BYTES);
+    let insert_at = idx.saturating_add(1);
+    doc.run(
+        "Duplicate Page",
+        vec![
+            DiagramOp::SetNextId {
+                next_id: pid.saturating_add(1),
+            },
+            DiagramOp::AddPage {
+                index: insert_at,
+                page: Box::new(copy),
+            },
+        ],
+    );
+    doc.select_page(insert_at);
+    Some(insert_at)
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+/// Deletes page `idx` as a single undoable transaction (refusing to delete the last remaining page).
+/// Clears any `back_page` links pointing to the deleted page in the same atomic transaction so
+/// Undo restores both the page and its background links cleanly.
+pub fn delete_page(doc: &mut Doc, idx: usize) -> bool {
+    if doc.diagram.pages.len() <= 1 || idx >= doc.diagram.pages.len() {
+        return false;
+    }
+    let del_id = doc.diagram.pages[idx].id;
+    let mut ops = Vec::new();
+    for p in &doc.diagram.pages {
+        if p.id != del_id && p.back_page == Some(del_id) {
+            ops.push(DiagramOp::SetPageMeta {
+                page_id: p.id,
+                name: p.name.clone(),
+                width_in: p.width_in,
+                height_in: p.height_in,
+                is_background: p.is_background,
+                back_page: None,
+                auto_expand: p.auto_expand,
+                grid_spacing_in: p.grid_spacing_in,
+                routing: p.routing,
+            });
+        }
+    }
+    ops.push(DiagramOp::RemovePage { index: idx });
+    doc.run("Delete Page", ops);
+    if doc.page_idx >= doc.diagram.pages.len() {
+        doc.page_idx = doc.diagram.pages.len().saturating_sub(1);
+    }
+    true
 }
 
 /// Adds a new layer to the active page via an undoable `DiagramOp::SetLayer`.
@@ -480,12 +586,14 @@ pub fn render_dock(
     }
 }
 
-/// Renders the bottom Page Tabs strip (select, + New Page, background flag, assign BackPage).
+/// Renders the bottom Page Tabs strip (clickable page tabs with `[BG]` badge,
+/// `+` New Page, Rename, Duplicate, Delete, Toggle Background, and Link BG).
 pub fn render_page_tabs(
     ctx: &mut Ctx,
     rect: Rect,
     pages: &[Page],
     active_idx: usize,
+    renaming: Option<(usize, Mutable<TextEdit>)>,
     emit: impl Fn(DockAction) + Clone + Send + Sync + 'static,
 ) {
     let t = ctx.theme;
@@ -503,14 +611,19 @@ pub fn render_page_tabs(
 
     let mut x = rect.x() + 6.0;
     let y = rect.y() + 2.0;
+
+    // Reserve right-side action cluster width so controls remain reachable.
+    let actions_reserve = if renaming.is_some() { 260.0 } else { 320.0 };
+    let tabs_limit = (rect.x() + rect.w() - actions_reserve).max(rect.x() + 140.0);
+
     for (i, p) in pages.iter().enumerate() {
         let label = if p.is_background {
-            format!("BG: {}", p.name)
+            format!("[BG] {}", p.name)
         } else {
             p.name.clone()
         };
-        let w = (label.len() as f32 * 7.5 + 24.0).clamp(68.0, 150.0);
-        if x + w > rect.x() + rect.w() - 180.0 {
+        let w = (label.len() as f32 * 7.2 + 22.0).clamp(64.0, 160.0);
+        if x + w > tabs_limit && i > 0 {
             break;
         }
         let e = emit.clone();
@@ -526,30 +639,113 @@ pub fn render_page_tabs(
         x += w + 4.0;
     }
 
+    // `+` New Page button right beside the page tabs.
     let e_add = emit.clone();
-    Button::ghost("+ Page")
+    Button::secondary("+")
+        .tooltip("New Page")
         .at(x, y)
-        .width(64.0)
+        .width(28.0)
         .on_click(move || e_add(DockAction::AddPage))
         .render(ctx);
-    x += 68.0;
+    x += 34.0;
 
-    if x + 92.0 < rect.x() + rect.w() {
-        let e_bg = emit.clone();
-        Button::ghost("BG Toggle")
+    if let Some((ren_idx, edit_state)) = renaming {
+        let field_w = (rect.x() + rect.w() - x - 116.0).clamp(80.0, 180.0);
+        let e_sub = emit.clone();
+        let edit_for_ok = edit_state.clone();
+        TextField::new(edit_state)
+            .placeholder("Page name...")
+            .autofocus(true)
             .at(x, y)
-            .width(86.0)
-            .on_click(move || e_bg(DockAction::TogglePageBackground(active_idx)))
+            .width(field_w)
+            .on_submit(move |txt| e_sub(DockAction::RenamePageTo(ren_idx, txt.to_string())))
             .render(ctx);
-        x += 90.0;
+        x += field_w + 4.0;
+
+        let e_ok = emit.clone();
+        Button::primary("Save")
+            .at(x, y)
+            .width(50.0)
+            .on_click(move || {
+                let txt = edit_for_ok.get_cloned().text().to_string();
+                e_ok(DockAction::RenamePageTo(ren_idx, txt));
+            })
+            .render(ctx);
+        x += 54.0;
+
+        let e_cancel = emit;
+        Button::ghost("Esc")
+            .at(x, y)
+            .width(44.0)
+            .on_click(move || e_cancel(DockAction::CancelRenamePage))
+            .render(ctx);
+        return;
     }
 
-    if x + 90.0 < rect.x() + rect.w() {
-        let e_assign = emit;
-        Button::ghost("Link BG")
+    let right_edge = rect.x() + rect.w() - 6.0;
+
+    if x + 58.0 <= right_edge {
+        let e_ren = emit.clone();
+        Button::ghost("Rename")
+            .tooltip("Rename active page")
             .at(x, y)
-            .width(74.0)
-            .on_click(move || e_assign(DockAction::AssignBackPage(active_idx)))
+            .width(58.0)
+            .on_click(move || e_ren(DockAction::BeginRenamePage(active_idx)))
             .render(ctx);
+        x += 62.0;
+    }
+
+    if x + 44.0 <= right_edge {
+        let e_dup = emit.clone();
+        Button::ghost("Dup")
+            .tooltip("Duplicate active page")
+            .at(x, y)
+            .width(44.0)
+            .on_click(move || e_dup(DockAction::DuplicatePage(active_idx)))
+            .render(ctx);
+        x += 48.0;
+    }
+
+    if pages.len() > 1 && x + 44.0 <= right_edge {
+        let e_del = emit.clone();
+        Button::ghost("Del")
+            .tooltip("Delete active page")
+            .at(x, y)
+            .width(44.0)
+            .on_click(move || e_del(DockAction::DeletePage(active_idx)))
+            .render(ctx);
+        x += 48.0;
+    }
+
+    let is_bg = pages.get(active_idx).is_some_and(|p| p.is_background);
+    if x + 56.0 <= right_edge {
+        let e_bg = emit.clone();
+        (if is_bg {
+            Button::primary("[BG]")
+        } else {
+            Button::ghost("BG")
+        })
+        .tooltip("Toggle Background Page")
+        .at(x, y)
+        .width(52.0)
+        .on_click(move || e_bg(DockAction::TogglePageBackground(active_idx)))
+        .render(ctx);
+        x += 56.0;
+    }
+
+    let has_bg = pages.iter().any(|p| p.is_background);
+    let has_linked_bg = pages.get(active_idx).is_some_and(|p| p.back_page.is_some());
+    if !is_bg && has_bg && x + 68.0 <= right_edge {
+        let e_assign = emit;
+        (if has_linked_bg {
+            Button::primary("Link BG")
+        } else {
+            Button::ghost("Link BG")
+        })
+        .tooltip("Link or unlink Background Page")
+        .at(x, y)
+        .width(66.0)
+        .on_click(move || e_assign(DockAction::AssignBackPage(active_idx)))
+        .render(ctx);
     }
 }

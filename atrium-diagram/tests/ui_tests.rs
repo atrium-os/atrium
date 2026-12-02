@@ -1289,3 +1289,742 @@ fn grid_paints_under_shapes_and_connector_renders_visibly_between_boxes() {
         "visible connector shaft & arrowhead must span [{x_begin:.1}..{x_end:.1}], got {dark_connector_spans:?}"
     );
 }
+
+fn collect_text_nodes(tree: &NodeTree) -> Vec<String> {
+    collect_all_node_ids(tree)
+        .into_iter()
+        .filter_map(|id| match tree.get(id) {
+            Some(Node::Text { content, .. }) => Some(content.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn bottom_page_tabs_add_switch_bg_badge_rename_duplicate_delete_and_undo() {
+    let (view, mut app) = make_app();
+    assert_eq!(view.doc.borrow().diagram.pages.len(), 1);
+
+    // 1. Add a second page and mark it as a background page -> `[BG]` badge appears in bottom tabs.
+    view.run_dock_action(DockAction::AddPage);
+    let _ = app.tick();
+    assert_eq!(view.doc.borrow().diagram.pages.len(), 2);
+    assert_eq!(view.doc.borrow().page_idx, 1);
+
+    view.run_dock_action(DockAction::TogglePageBackground(1));
+    let _ = app.tick();
+    assert!(view.doc.borrow().diagram.pages[1].is_background);
+    let texts = collect_text_nodes(app.tree());
+    assert!(
+        texts.iter().any(|t| t.contains("[BG] Page-2")),
+        "expected [BG] badge in page tabs, got: {texts:?}"
+    );
+
+    // 2. Switch back to Page-1, link the background page, rename, and duplicate.
+    view.run_dock_action(DockAction::SelectPage(0));
+    view.run_dock_action(DockAction::AssignBackPage(0));
+    let _ = app.tick();
+    let bg_id = view.doc.borrow().diagram.pages[1].id;
+    assert_eq!(view.doc.borrow().diagram.pages[0].back_page, Some(bg_id));
+
+    view.run_dock_action(DockAction::RenamePageTo(0, "Architecture".into()));
+    let _ = app.tick();
+    assert_eq!(view.doc.borrow().diagram.pages[0].name, "Architecture");
+
+    view.run_dock_action(DockAction::DuplicatePage(0));
+    let _ = app.tick();
+    assert_eq!(view.doc.borrow().diagram.pages.len(), 3);
+    assert_eq!(view.doc.borrow().diagram.pages[1].name, "Architecture Copy");
+
+    // 3. Delete the background page (now at index 2) -> clears Architecture's back_page link atomically.
+    view.run_dock_action(DockAction::DeletePage(2));
+    let _ = app.tick();
+    assert_eq!(view.doc.borrow().diagram.pages.len(), 2);
+    assert_eq!(view.doc.borrow().diagram.pages[0].back_page, None);
+
+    // 4. Single Undo restores BOTH the deleted background page AND the back_page link.
+    view.run_cmd(Cmd::Undo);
+    let _ = app.tick();
+    assert_eq!(view.doc.borrow().diagram.pages.len(), 3);
+    assert_eq!(view.doc.borrow().diagram.pages[0].back_page, Some(bg_id));
+
+    // 5. Status bar displays zoom %, Grid/Snap toggles, and Shapes/Sel counts.
+    view.run_cmd(Cmd::InsertRect);
+    view.set_zoom(1.0);
+    let _ = app.tick();
+    let status_texts = collect_text_nodes(app.tree());
+    assert!(status_texts.iter().any(|t| t == "100%"), "zoom readout missing");
+    assert!(status_texts.iter().any(|t| t == "Grid: On"), "grid toggle missing");
+    assert!(status_texts.iter().any(|t| t == "Snap: On"), "snap toggle missing");
+    assert!(
+        status_texts
+            .iter()
+            .any(|t| t.contains("Shapes: 1") && t.contains("Sel: 1")),
+        "shape/selection count missing in status bar: {status_texts:?}"
+    );
+
+    view.run_cmd(Cmd::ToggleGrid);
+    view.run_cmd(Cmd::ToggleSnap);
+    let _ = app.tick();
+    let toggled_texts = collect_text_nodes(app.tree());
+    assert!(toggled_texts.iter().any(|t| t == "Grid: Off"));
+    assert!(toggled_texts.iter().any(|t| t == "Snap: Off"));
+}
+
+#[test]
+fn inspector_interactive_edits_style_connector_shape_data_and_shapesheet() {
+    use atrium_diagram::inspector::InspectorAction;
+    use officina_diagram::model::{Color, DashPattern, Fill};
+    use officina_diagram::routing::{self, LineRouteExt, RouteStyle};
+
+    let (view, mut app) = make_app();
+    view.run_cmd(Cmd::InsertRect);
+    let _ = app.tick();
+    let sid = view.canvas.borrow().selected[0];
+
+    // 1. Style edits: fill swatch, gradient/hatch cycler, stroke color/width, dash, opacity, angle, flip.
+    view.run_inspector_action(InspectorAction::SetFill(Some((0xDB, 0xEA, 0xFE))));
+    let _ = app.tick();
+    assert_eq!(
+        view.doc.borrow().current_page().unwrap().shape(sid).unwrap().style.fill,
+        Some(Fill::Solid(Color::rgb(0xDB, 0xEA, 0xFE)))
+    );
+
+    view.run_inspector_action(InspectorAction::CycleFillStyle);
+    assert!(matches!(
+        view.doc.borrow().current_page().unwrap().shape(sid).unwrap().style.fill,
+        Some(Fill::Linear { .. })
+    ));
+    view.run_inspector_action(InspectorAction::CycleFillStyle);
+    assert!(matches!(
+        view.doc.borrow().current_page().unwrap().shape(sid).unwrap().style.fill,
+        Some(Fill::Radial { .. })
+    ));
+    view.run_inspector_action(InspectorAction::CycleFillStyle);
+    assert!(matches!(
+        view.doc.borrow().current_page().unwrap().shape(sid).unwrap().style.fill,
+        Some(Fill::Hatch { .. })
+    ));
+
+    view.run_inspector_action(InspectorAction::SetStrokeColor((0x25, 0x63, 0xEB)));
+    view.run_inspector_action(InspectorAction::AdjustStrokeWidth(1.5));
+    view.run_inspector_action(InspectorAction::CycleDash);
+    view.run_inspector_action(InspectorAction::AdjustOpacity(-0.20));
+    view.run_inspector_action(InspectorAction::NudgeGeom {
+        dx: 0.0,
+        dy: 0.0,
+        dw: 0.0,
+        dh: 0.0,
+        dangle_deg: -15.0,
+    });
+    view.run_inspector_action(InspectorAction::FlipX);
+    let _ = app.tick();
+    {
+        let doc = view.doc.borrow();
+        let sh = doc.current_page().unwrap().shape(sid).unwrap();
+        let st = sh.style.stroke.as_ref().unwrap();
+        assert_eq!(st.color, Some(Color::rgb(0x25, 0x63, 0xEB)));
+        assert!((st.width_pt - 2.25).abs() < 1e-6);
+        assert_eq!(st.dash, DashPattern::Dash);
+        assert!((sh.style.opacity.unwrap() - 0.80).abs() < 1e-4);
+        assert!((sh.xform.angle.to_degrees() + 15.0).abs() < 1e-4);
+        assert!(sh.xform.flip_x);
+    }
+
+    // 2. Shape Data CRUD: Add -> Edit Value -> Remove -> Undo restores!
+    view.run_inspector_action(InspectorAction::AddShapeProperty);
+    view.run_inspector_action(InspectorAction::BeginEditShapeProperty(0));
+    view.run_inspector_action(InspectorAction::CommitShapeProperty {
+        index: 0,
+        value: "Tier-1".into(),
+    });
+    let _ = app.tick();
+    assert_eq!(
+        view.doc.borrow().current_page().unwrap().shape(sid).unwrap().properties[0].value,
+        "Tier-1"
+    );
+    view.run_inspector_action(InspectorAction::DeleteShapeProperty(0));
+    assert!(view.doc.borrow().current_page().unwrap().shape(sid).unwrap().properties.is_empty());
+    view.run_cmd(Cmd::Undo);
+    assert_eq!(
+        view.doc.borrow().current_page().unwrap().shape(sid).unwrap().properties[0].value,
+        "Tier-1"
+    );
+
+    // 3. Collapsible ShapeSheet drawer: inspect key cells + interactive formula edit + recalc + Undo!
+    view.run_inspector_action(InspectorAction::ToggleShapeSheet);
+    let _ = app.tick();
+    assert!(view.shapesheet_open.get());
+    let rows = inspector::shapesheet_rows(
+        view.doc.borrow().current_page().unwrap().shape(sid).unwrap(),
+    );
+    for required in ["PinX", "PinY", "Width", "Height", "Angle", "TxtPinX"] {
+        assert!(
+            rows.iter().any(|r| r.name == required),
+            "ShapeSheet drawer missing {required}: {rows:?}"
+        );
+    }
+    let orig_w = view.doc.borrow().current_page().unwrap().shape(sid).unwrap().xform.width;
+    view.run_inspector_action(InspectorAction::CommitShapeSheetFormula {
+        cell_name: "Width".into(),
+        formula: "2.5".into(),
+    });
+    let _ = app.tick();
+    assert!(
+        (view.doc.borrow().current_page().unwrap().shape(sid).unwrap().xform.width - 2.5).abs()
+            < 1e-6
+    );
+    view.run_cmd(Cmd::Undo);
+    assert!(
+        (view.doc.borrow().current_page().unwrap().shape(sid).unwrap().xform.width - orig_w).abs()
+            < 1e-6,
+        "Undo after ShapeSheet Width formula edit must restore original width"
+    );
+
+    // 4. 1D Connector inspector: arrowheads, routing mode, line jump override, Clear Manual Waypoints.
+    let cid = {
+        let mut doc = view.doc.borrow_mut();
+        let pid = doc.current_page_id().unwrap();
+        let mut conn = Shape::new_connector(50, 1.0, 2.0, 6.0, 4.0);
+        routing::set_manual_waypoints(&mut conn, &[(3.5, 5.0)]);
+        doc.run(
+            "Add Conn",
+            vec![
+                DiagramOp::SetNextId { next_id: 60 },
+                DiagramOp::InsertShape {
+                    page_id: pid,
+                    shape: Box::new(conn),
+                    parent: None,
+                    z_index: 1,
+                },
+            ],
+        );
+        50
+    };
+    view.canvas.borrow_mut().selected = vec![cid];
+    let _ = app.tick();
+
+    view.run_inspector_action(InspectorAction::CycleBeginArrow);
+    view.run_inspector_action(InspectorAction::CycleEndArrow);
+    view.run_inspector_action(InspectorAction::SetRouteStyle(
+        RouteStyle::RightAngle,
+        LineRouteExt::Curved,
+    ));
+    view.run_inspector_action(InspectorAction::CycleLineJump);
+    view.run_inspector_action(InspectorAction::ClearManualWaypoints);
+    let _ = app.tick();
+    {
+        let doc = view.doc.borrow();
+        let conn = doc.current_page().unwrap().shape(cid).unwrap();
+        let st = conn.style.stroke.as_ref().unwrap();
+        assert!(st.begin_arrow > 0 && st.begin_arrow <= 45);
+        assert!(st.end_arrow > 0 && st.end_arrow <= 45);
+        let l = conn.line_1d.unwrap();
+        assert_eq!(l.route_ext, LineRouteExt::Curved as u8);
+        assert!(l.line_jump_code.is_some());
+        assert!(routing::manual_waypoints(conn).is_empty(), "ClearManualWaypoints must clear waypoints");
+    }
+    view.run_cmd(Cmd::Undo);
+    assert_eq!(
+        routing::manual_waypoints(view.doc.borrow().current_page().unwrap().shape(cid).unwrap()).len(),
+        1,
+        "Undo must restore cleared manual waypoints"
+    );
+}
+
+#[test]
+fn rotate_handle_drag_shift_15_snap_escape_cancel_and_commit() {
+    use atrium_diagram::render::{rotate_handle_center, selection_screen_aabb};
+
+    let (view, mut app) = make_app();
+    view.run_cmd(Cmd::InsertRect);
+    let _ = app.tick();
+    let sid = view.canvas.borrow().selected[0];
+
+    let (rot_pt, center_pt) = {
+        let doc = view.doc.borrow();
+        let page = doc.current_page().unwrap();
+        let cam = view.canvas.borrow().camera;
+        let sel_r = selection_screen_aabb(page, &[sid], &cam).unwrap();
+        let rc = rotate_handle_center(sel_r);
+        let sh = page.shape(sid).unwrap();
+        let c = cam.in_to_screen(page.height_in, sh.xform.pin_x, sh.xform.pin_y);
+        (rc, c)
+    };
+    let target_pt = Point::new(center_pt.x + 80.0, center_pt.y - 30.0);
+
+    // Hold Shift (15° snap), start drag on rotate handle, move without releasing.
+    let shift_mods = Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+    app.handle_event(key_down(Key::Char, "", shift_mods));
+    let edits_before = view.doc.borrow().edits;
+    app.handle_event(Event::PointerDown { at: rot_pt });
+    let _ = app.tick();
+    app.handle_event(Event::PointerMove { at: target_pt });
+    let _ = app.tick();
+
+    assert!(view.doc.borrow().has_preview());
+    assert_eq!(view.doc.borrow().edits, edits_before, "live rotate must not push history");
+    let live_deg = view
+        .doc
+        .borrow()
+        .current_page()
+        .unwrap()
+        .shape(sid)
+        .unwrap()
+        .xform
+        .angle
+        .to_degrees();
+    assert!(live_deg.abs() >= 14.9, "expected non-zero rotation, got {live_deg}");
+    assert!(
+        ((live_deg / 15.0).round() * 15.0 - live_deg).abs() < 1e-4,
+        "Shift rotate must snap to exact 15° increments, got {live_deg}"
+    );
+
+    // Escape cancels cleanly without pushing history or disturbing redo.
+    app.handle_event(key_down(Key::Escape, "", Modifiers::default()));
+    let _ = app.tick();
+    assert!(!view.doc.borrow().has_preview());
+    assert!(!view.doc.borrow().can_redo());
+    assert!(
+        view.doc.borrow().current_page().unwrap().shape(sid).unwrap().xform.angle.abs() < 1e-6,
+        "Escape must revert angle to 0"
+    );
+
+    // Drag again with Shift held and release PointerUp -> commits single undoable Transaction.
+    app.handle_event(key_down(Key::Char, "", shift_mods));
+    app.handle_event(Event::PointerDown { at: rot_pt });
+    let _ = app.tick();
+    app.handle_event(Event::PointerMove { at: target_pt });
+    let _ = app.tick();
+    app.handle_event(Event::PointerUp { at: target_pt });
+    let _ = app.tick();
+
+    assert_eq!(view.doc.borrow().edits, edits_before + 1);
+    let committed_deg = view
+        .doc
+        .borrow()
+        .current_page()
+        .unwrap()
+        .shape(sid)
+        .unwrap()
+        .xform
+        .angle
+        .to_degrees();
+    assert!(
+        committed_deg.abs() >= 14.9
+            && ((committed_deg / 15.0).round() * 15.0 - committed_deg).abs() < 1e-4,
+        "committed Shift-rotate must be snapped to 15°, got {committed_deg}"
+    );
+
+    // Single Undo restores 0°.
+    view.run_cmd(Cmd::Undo);
+    let _ = app.tick();
+    assert!(
+        view.doc.borrow().current_page().unwrap().shape(sid).unwrap().xform.angle.abs() < 1e-6
+    );
+}
+
+#[test]
+fn connector_waypoint_handle_drag_and_magnetic_port_glue_snap() {
+    use atrium_diagram::render::{connector_waypoint_handles, ConnectorHandleKind};
+    use officina_diagram::routing;
+
+    let (view, mut app) = make_app();
+    // Place 3 boxes (A, B, D) and a connector C glued from A's East port to B's West port.
+    let (cid, id_b, id_d) = {
+        let mut doc = view.doc.borrow_mut();
+        let pid = doc.current_page_id().unwrap();
+        let a = Shape::new_rect(10, 1.0, 3.0, 1.5, 1.0);
+        let b = Shape::new_rect(11, 5.5, 3.0, 1.5, 1.0);
+        let d = Shape::new_rect(12, 5.5, 5.5, 1.5, 1.0);
+        let mut c = Shape::new_connector(13, 2.5, 3.5, 5.5, 3.5);
+        c.geoms = vec![GeomSection {
+            ix: 0,
+            no_fill: true,
+            rows: vec![
+                GeomRow::MoveTo { x: 0.0, y: 0.0 },
+                GeomRow::LineTo { x: 3.0, y: 0.0 },
+            ],
+            ..Default::default()
+        }];
+        c.xform.pin_x = 2.5;
+        c.xform.pin_y = 3.5;
+        c.xform.loc_pin_x = 0.0;
+        c.xform.loc_pin_y = 0.0;
+        c.xform.angle = 0.0;
+        doc.run(
+            "Setup Waypoint Test",
+            vec![
+                DiagramOp::SetNextId { next_id: 20 },
+                DiagramOp::InsertShape { page_id: pid, shape: Box::new(a), parent: None, z_index: 0 },
+                DiagramOp::InsertShape { page_id: pid, shape: Box::new(b), parent: None, z_index: 1 },
+                DiagramOp::InsertShape { page_id: pid, shape: Box::new(d), parent: None, z_index: 2 },
+                DiagramOp::InsertShape { page_id: pid, shape: Box::new(c), parent: None, z_index: 3 },
+                DiagramOp::InsertConnect {
+                    page_id: pid,
+                    index: 0,
+                    connect: Connect {
+                        from_sheet: 13,
+                        from_cell: "BeginX".into(),
+                        from_part: FROM_PART_BEGIN,
+                        to_sheet: 10,
+                        to_cell: "Connections.X2".into(),
+                        to_part: TO_PART_CONNECTION_BASE + 1,
+                    },
+                },
+                DiagramOp::InsertConnect {
+                    page_id: pid,
+                    index: 1,
+                    connect: Connect {
+                        from_sheet: 13,
+                        from_cell: "EndX".into(),
+                        from_part: FROM_PART_END,
+                        to_sheet: 11,
+                        to_cell: "Connections.X4".into(),
+                        to_part: TO_PART_CONNECTION_BASE + 3,
+                    },
+                },
+            ],
+        );
+        (13, 11, 12)
+    };
+    view.canvas.borrow_mut().selected = vec![cid];
+    let _ = app.tick();
+
+    // 1. Drag mid-segment waypoint handle -> Escape cancels cleanly -> drag + PointerUp commits single undo!
+    let mid_handle = {
+        let doc = view.doc.borrow();
+        let page = doc.current_page().unwrap();
+        let cam = view.canvas.borrow().camera;
+        connector_waypoint_handles(page, cid, &cam)
+            .into_iter()
+            .find(|h| matches!(h.kind, ConnectorHandleKind::SegmentMidpoint(_)))
+            .expect("selected connector must expose a SegmentMidpoint handle")
+    };
+    let dragged_mid = Point::new(mid_handle.screen.x, mid_handle.screen.y - 60.0);
+
+    app.handle_event(Event::PointerDown { at: mid_handle.screen });
+    let _ = app.tick();
+    app.handle_event(Event::PointerMove { at: dragged_mid });
+    let _ = app.tick();
+    assert!(
+        !routing::manual_waypoints(view.doc.borrow().current_page().unwrap().shape(cid).unwrap())
+            .is_empty(),
+        "dragging mid-segment handle must create live manual waypoint"
+    );
+
+    app.handle_event(key_down(Key::Escape, "", Modifiers::default()));
+    let _ = app.tick();
+    assert!(
+        routing::manual_waypoints(view.doc.borrow().current_page().unwrap().shape(cid).unwrap())
+            .is_empty(),
+        "Escape must cancel manual waypoint drag cleanly"
+    );
+
+    app.handle_event(Event::PointerDown { at: mid_handle.screen });
+    let _ = app.tick();
+    app.handle_event(Event::PointerMove { at: dragged_mid });
+    let _ = app.tick();
+    app.handle_event(Event::PointerUp { at: dragged_mid });
+    let _ = app.tick();
+    assert_eq!(
+        routing::manual_waypoints(view.doc.borrow().current_page().unwrap().shape(cid).unwrap())
+            .len(),
+        1
+    );
+    view.run_cmd(Cmd::Undo);
+    let _ = app.tick();
+    assert!(
+        routing::manual_waypoints(view.doc.borrow().current_page().unwrap().shape(cid).unwrap())
+            .is_empty(),
+        "Undo must remove committed manual waypoint"
+    );
+
+    // 2. Drag connector End handle onto box D's West port -> magnetic port glow + atomic re-glue!
+    view.canvas.borrow_mut().selected = vec![cid];
+    let _ = app.tick();
+    let (end_handle, port_d_west) = {
+        let doc = view.doc.borrow();
+        let page = doc.current_page().unwrap();
+        let cam = view.canvas.borrow().camera;
+        let eh = connector_waypoint_handles(page, cid, &cam)
+            .into_iter()
+            .find(|h| matches!(h.kind, ConnectorHandleKind::End))
+            .expect("selected connector must expose End handle");
+        // Box D is at (5.5, 5.5, 1.5, 1.0) -> West port is (5.5, 6.0).
+        let pd = cam.in_to_screen(page.height_in, 5.5, 6.0);
+        (eh, pd)
+    };
+
+    app.handle_event(Event::PointerDown { at: end_handle.screen });
+    let _ = app.tick();
+    app.handle_event(Event::PointerMove { at: port_d_west });
+    let _ = app.tick();
+    assert_eq!(
+        view.canvas.borrow().hover_port.map(|(sid, _)| sid),
+        Some(id_d),
+        "dragging connector endpoint near target port must activate magnetic port glow"
+    );
+    app.handle_event(Event::PointerUp { at: port_d_west });
+    let _ = app.tick();
+
+    {
+        let doc = view.doc.borrow();
+        let page = doc.current_page().unwrap();
+        let end_conn = page
+            .connects
+            .iter()
+            .find(|c| c.from_sheet == cid && c.from_part == FROM_PART_END)
+            .expect("End connect must exist after re-glue");
+        assert_eq!(end_conn.to_sheet, id_d, "connector End must re-glue to box D");
+    }
+
+    // Single Undo restores glue back to box B!
+    view.run_cmd(Cmd::Undo);
+    let _ = app.tick();
+    {
+        let doc = view.doc.borrow();
+        let page = doc.current_page().unwrap();
+        let end_conn = page
+            .connects
+            .iter()
+            .find(|c| c.from_sheet == cid && c.from_part == FROM_PART_END)
+            .expect("End connect must exist after Undo");
+        assert_eq!(end_conn.to_sheet, id_b, "Undo must restore End glue back to box B");
+    }
+}
+
+#[test]
+fn in_group_edit_shows_dimmed_backdrop_and_breadcrumb_exits_on_escape() {
+    let (view, mut app) = make_app();
+    view.run_cmd(Cmd::InsertRect);
+    view.run_cmd(Cmd::InsertEllipse);
+    view.run_cmd(Cmd::SelectAll);
+    view.run_cmd(Cmd::Group);
+    let _ = app.tick();
+    let gid = view.canvas.borrow().selected[0];
+
+    // Press Enter on selected group to enter in-group editing mode.
+    app.handle_event(key_down(Key::Enter, "", Modifiers::default()));
+    let _ = app.tick();
+    assert_eq!(view.canvas.borrow().editing_group, Some(gid));
+
+    let texts = collect_text_nodes(app.tree());
+    assert!(
+        texts.iter().any(|t| t.contains("Exit Group (Esc)")),
+        "in-group edit breadcrumb bar must be rendered, got: {texts:?}"
+    );
+    let has_dim_rect = collect_all_node_ids(app.tree()).into_iter().any(|id| {
+        matches!(
+            app.tree().get(id),
+            Some(Node::Rect { fill, .. }) if (fill.a - 0.32).abs() < 0.05
+        )
+    });
+    assert!(has_dim_rect, "in-group editing must emit dimmed backdrop outside active group");
+
+    // Press Escape -> exits group edit mode cleanly.
+    app.handle_event(key_down(Key::Escape, "", Modifiers::default()));
+    let _ = app.tick();
+    assert_eq!(view.canvas.borrow().editing_group, None);
+}
+
+#[test]
+fn scale_2000_shapes_pan_zoom_stays_under_8000_ops_and_hits_display_cache() {
+    use officina_diagram::model::{Color, Diagram, Fill, Shape, ShapeText};
+
+    let mut diagram = Diagram::new();
+    diagram.pages[0].width_in = 100.0;
+    diagram.pages[0].height_in = 80.0;
+    let mut next_id = 1u32;
+
+    // Populate 2,000 shapes in a 50x40 grid across the 100x80 inch page.
+    for row in 0..40 {
+        for col in 0..50 {
+            let sid = next_id;
+            next_id += 1;
+            let x = 0.5 + col as f64 * 1.95;
+            let y = 0.5 + row as f64 * 1.95;
+            let mut s = Shape::new_rect(sid, x, y, 1.4, 1.0);
+            s.style.fill = Some(Fill::Solid(Color::rgb(
+                ((col * 5) % 255) as u8,
+                ((row * 6) % 255) as u8,
+                210,
+            )));
+            s.text = ShapeText::plain(format!("N{sid}"));
+            diagram.pages[0].add_shape(s);
+        }
+    }
+    diagram.next_id = next_id;
+    assert_eq!(diagram.pages[0].shapes.len(), 2_000);
+
+    let dirty = Arc::new(AtomicBool::new(true));
+    let view = DiagramApp::new(
+        Doc::from_diagram("scale_2000.odiagram", diagram),
+        dirty.clone(),
+        (1280.0, 800.0),
+    );
+    let mut app = App::new_with_flag(view.clone(), dirty);
+    let _ = app.tick();
+    assert_eq!(view.display_cache.borrow().misses, 1, "first frame builds display-list cache");
+
+    // Sweep 10%..=800% zoom + pan offsets, verifying cache reuse, < 8,000 resident ops,
+    // FILL_MAX_COORD bounds, and ISOLATE_DEPTH <= 3.
+    for (step, zoom) in [0.10, 0.25, 0.50, 1.0, 2.0, 4.0, 8.0].into_iter().enumerate() {
+        {
+            let mut cv = view.canvas.borrow_mut();
+            let vp = cv.camera.viewport;
+            cv.camera
+                .zoom_at(zoom, Point::new(vp.x() + vp.w() * 0.5, vp.y() + vp.h() * 0.5));
+            cv.camera.origin_x += (step as f64 - 3.0) * 120.0;
+            cv.camera.origin_y -= (step as f64 - 3.0) * 80.0;
+        }
+        view.changed();
+        let _ = app.tick();
+
+        assert!(
+            view.last_stats.get().cache_hit,
+            "zoom={zoom}: pure pan/zoom frame must hit display-list cache"
+        );
+
+        let all_ids = collect_all_node_ids(app.tree());
+        assert!(
+            all_ids.len() < 8_000,
+            "zoom={zoom}: total resident Fresco ops ({}) must stay strictly < 8,000",
+            all_ids.len()
+        );
+
+        let tree_iso_depth = max_isolate_depth_in_tree(app.tree());
+        assert!(
+            tree_iso_depth <= 3,
+            "zoom={zoom}: ISOLATE_DEPTH {tree_iso_depth} exceeded 3"
+        );
+
+        for id in all_ids {
+            if let Some(Node::Fill(fp)) = app.tree().get(id) {
+                fp.validate()
+                    .unwrap_or_else(|e| panic!("zoom={zoom}: FillParams validate failed: {e:?}"));
+                for &[x, y] in &fp.points {
+                    assert!(
+                        x.is_finite()
+                            && y.is_finite()
+                            && x.abs() <= FILL_MAX_COORD
+                            && y.abs() <= FILL_MAX_COORD,
+                        "zoom={zoom}: FillParams point ({x}, {y}) exceeded ±FILL_MAX_COORD"
+                    );
+                }
+            }
+        }
+    }
+
+    assert_eq!(
+        view.display_cache.borrow().misses,
+        1,
+        "display list must never rebuild across pure pan/zoom frames"
+    );
+    assert!(
+        view.display_cache.borrow().hits >= 7,
+        "expected >= 7 display-list cache hits"
+    );
+}
+
+#[test]
+fn jpeg_verbatim_pdf_passthrough_and_vdx_format_dispatch() {
+    use officina_diagram::model::{Diagram, Fill, Shape};
+    use officina_text::layout::FixedFonts;
+
+    assert_eq!(files::format_of("Legacy2003.VDX"), Format::Vdx);
+
+    // Minimal valid SOF0 JPEG header (1x1, 3-component YCbCr) recognized by `officina-pdf` `jpeg_info`.
+    let tiny_jpeg: Vec<u8> = vec![
+        0xFF, 0xD8, // SOI
+        0xFF, 0xC0, // SOF0
+        0x00, 0x11, // length = 17
+        0x08, // 8-bit precision
+        0x00, 0x01, // height = 1
+        0x00, 0x01, // width = 1
+        0x03, // 3 components
+        0x01, 0x11, 0x00,
+        0x02, 0x11, 0x00,
+        0x03, 0x11, 0x00,
+        0xFF, 0xD9, // EOI
+    ];
+
+    let mut diagram = Diagram::new();
+    let mid = diagram
+        .add_media("image/jpeg", tiny_jpeg.clone(), 1, 1)
+        .expect("add_media jpeg");
+    let mut sh = Shape::new_rect(1, 1.0, 1.0, 2.0, 2.0);
+    sh.style.fill = Some(Fill::Picture {
+        media: mid,
+        crop: [0.0; 4],
+    });
+    diagram.pages[0].add_shape(sh);
+
+    let pdf = print::render_pdf(&diagram, &PrintConfig::default(), &FixedFonts)
+        .expect("render PDF with verbatim JPEG");
+    assert!(pdf.starts_with(b"%PDF-1."));
+    assert!(
+        pdf.windows(b"/DCTDecode".len()).any(|w| w == b"/DCTDecode"),
+        "image/jpeg media must pass through verbatim via MediaPayload::Encoded -> /DCTDecode"
+    );
+    assert!(
+        pdf.windows(tiny_jpeg.len()).any(|w| w == tiny_jpeg.as_slice()),
+        "verbatim JPEG stream bytes must appear untouched in PDF output"
+    );
+}
+
+#[test]
+fn canvas_click_clears_inline_editors_redo_prunes_selection_and_empty_page_caches() {
+    use atrium_diagram::inspector::InspectorAction;
+
+    let (view, mut app) = make_app();
+
+    // 1. Empty page display-list cache hits cleanly across pure pan/zoom frames.
+    assert_eq!(view.display_cache.borrow().misses, 1);
+    view.set_zoom(1.5);
+    let _ = app.tick();
+    assert!(view.last_stats.get().cache_hit, "empty page must hit display-list cache");
+    assert_eq!(view.display_cache.borrow().misses, 1);
+
+    // 2. Canvas PointerDown clears hidden inspector inline editors & page rename so autofocus works.
+    view.run_cmd(Cmd::InsertRect);
+    let _ = app.tick();
+    view.run_inspector_action(InspectorAction::AddShapeProperty);
+    view.run_inspector_action(InspectorAction::BeginEditShapeProperty(0));
+    view.run_dock_action(DockAction::BeginRenamePage(0));
+    let _ = app.tick();
+    assert!(view.inspector_state.borrow().is_editing());
+    assert!(view.renaming_page.get().is_some());
+
+    let vp = view.canvas.borrow().camera.viewport;
+    let empty_pt = Point::new(vp.x() + 12.0, vp.y() + 12.0);
+    app.handle_event(Event::PointerDown { at: empty_pt });
+    app.handle_event(Event::PointerUp { at: empty_pt });
+    let _ = app.tick();
+    assert!(!view.inspector_state.borrow().is_editing(), "canvas click must clear inspector inline edit");
+    assert!(view.renaming_page.get().is_none(), "canvas click must clear inline page rename");
+
+    // 3. Cmd::Redo of Delete prunes deleted ShapeId from selection cleanly.
+    view.run_cmd(Cmd::SelectAll);
+    let sid = view.canvas.borrow().selected[0];
+    view.run_cmd(Cmd::DeleteSelected);
+    view.run_cmd(Cmd::Undo);
+    view.canvas.borrow_mut().selected = vec![sid];
+    view.run_cmd(Cmd::Redo);
+    assert!(
+        view.canvas.borrow().selected.is_empty(),
+        "Cmd::Redo after Delete must prune deleted ShapeId from selection"
+    );
+
+    // 4. duplicate_page caps long names to MAX_NAME_BYTES and never collides page IDs.
+    let long_name = "P".repeat(officina_diagram::model::MAX_NAME_BYTES);
+    view.run_dock_action(DockAction::RenamePageTo(0, long_name));
+    view.run_dock_action(DockAction::DuplicatePage(0));
+    let doc = view.doc.borrow();
+    assert_eq!(doc.diagram.pages.len(), 2);
+    assert_ne!(doc.diagram.pages[0].id, doc.diagram.pages[1].id);
+    assert!(doc.diagram.pages[1].name.len() <= officina_diagram::model::MAX_NAME_BYTES);
+}

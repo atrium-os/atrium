@@ -35,11 +35,12 @@ types = [
 ]
 mode = "edit"
 
-# Templates open as a new untitled diagram: ordinary Save routes to Save As so
-# the template file itself is never overwritten.
+# Templates and legacy Visio XML (.vdx) open in view/import mode: ordinary Save
+# routes to Save As so templates and read-only legacy drawings are never overwritten.
 [[opens]]
 types = [
     "application/vnd.ms-visio.template.main+xml",
     "application/vnd.ms-visio.template.macroenabled.main+xml",
+    "application/vnd.visio.xml",
 ]
 mode = "view"

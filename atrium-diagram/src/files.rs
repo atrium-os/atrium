@@ -30,6 +30,7 @@ pub enum Format {
     Vsdm,
     Vssm,
     Vstm,
+    Vdx,
     Odg,
     Svg,
     Pdf,
@@ -56,6 +57,8 @@ pub fn format_of(name: &str) -> Format {
         Format::Vssm
     } else if lower.ends_with(".vstm") {
         Format::Vstm
+    } else if lower.ends_with(".vdx") {
+        Format::Vdx
     } else if lower.ends_with(".odg") {
         Format::Odg
     } else if lower.ends_with(".svg") {
@@ -136,6 +139,7 @@ pub fn load_with(name: &str, data: &[u8], password: Option<&str>) -> Result<Doc,
         Format::Vsdm => Some("vsdm"),
         Format::Vssm => Some("vssm"),
         Format::Vstm => Some("vstm"),
+        Format::Vdx => Some("vdx"),
         Format::Odg => Some("odg"),
         Format::Svg => Some("svg"),
         _ => None,
@@ -369,7 +373,7 @@ pub fn encode(doc: &Doc, format: Format, fonts: &dyn Fonts) -> io::Result<Vec<u8
                 None => Ok(raw),
             }
         }
-        Format::Other => doc.stored_native(),
+        Format::Vdx | Format::Other => doc.stored_native(),
     }
 }
 

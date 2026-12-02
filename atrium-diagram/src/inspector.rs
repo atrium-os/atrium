@@ -1,35 +1,107 @@
 //! Right-hand contextual **Inspector Panel**
 //! (`docs/spec/officina-diagram.md` §5.3, §5.6, §6.4).
 //!
-//! Covers Style, Geometry/Transform, Connector/Routing, Layers, typed Shape Data
-//! (`Property`) CRUD, and an optional collapsible ShapeSheet cell viewer/editor
-//! drawer with live reactive recalculation.
+//! Covers Style (curated Fill swatches, None/Gradient/Hatch cycler, Stroke
+//! swatches, stroke width `-`/`+`, Dash cycler, Begin/End Visio 0..45 arrow
+//! cyclers, Opacity `-`/`+`), Geometry/Transform (`X`/`Y`/`W`/`H`/`Angle`
+//! `-15°`/`+15°`, FlipX/FlipY, Layers), 1D Connector Routing (`Orthogonal`/
+//! `Straight`/`Curved`, Line Jump override, Clear Manual Waypoints), typed
+//! Shape Data (`Property`) Add/Edit/Remove CRUD, and a collapsible ShapeSheet
+//! cell viewer/formula editor drawer with live reactive recalculation.
 
 use officina_diagram::model::{
-    Cell, Color, DashPattern, Fill, Page, PropType, ShapeId, ShapeProperty, Stroke,
+    Cell, Color, DashPattern, Diagram, Fill, GradientStop, HatchPattern, Page, PropType, Shape,
+    ShapeId, ShapeProperty,
 };
 use officina_diagram::ops::DiagramOp;
-use officina_diagram::routing::{LineRouteExt, RouteStyle};
+use officina_diagram::routing::{self, LineRouteExt, RouteStyle, MANUAL_WAYPOINTS_CELL};
 use officina_diagram::shapesheet;
 use officina_diagram::units::Unit;
 use pergola::geom::Rect;
 use pergola::node::{Node, TextStyle};
+use pergola::reactive::Mutable;
+use pergola::text_edit::TextEdit;
 use pergola::theme::{font, type_size, Weight};
 use pergola::view::{Ctx, View};
-use pergola::widgets::Button;
+use pergola::widgets::{Button, TextField};
 
 use crate::doc::Doc;
 
-pub const INSPECTOR_W: f32 = 248.0;
+pub const INSPECTOR_W: f32 = 272.0;
+
+/// Curated representative Visio arrowheads spanning `0..=45` (`0` = none).
+pub const CURATED_ARROWS: &[u8] = &[0, 1, 4, 5, 10, 13, 16, 22, 24, 27, 29, 39, 45];
+
+/// Curated Fill color swatches (`(label, RGB)`).
+pub const FILL_SWATCHES: &[(&str, (u8, u8, u8))] = &[
+    ("Wht", (0xFF, 0xFF, 0xFF)),
+    ("Blu", (0xDB, 0xEA, 0xFE)),
+    ("Grn", (0xDC, 0xFC, 0xE7)),
+    ("Amb", (0xFE, 0xF3, 0xC7)),
+    ("Ros", (0xFF, 0xE4, 0xE6)),
+    ("Vio", (0xED, 0xE9, 0xFE)),
+];
+
+/// Curated Stroke color swatches (`(label, RGB)`).
+pub const STROKE_SWATCHES: &[(&str, (u8, u8, u8))] = &[
+    ("Ink", (0x1F, 0x29, 0x37)),
+    ("Blu", (0x25, 0x63, 0xEB)),
+    ("Grn", (0x16, 0xA3, 0x4A)),
+    ("Amb", (0xD9, 0x77, 0x06)),
+    ("Red", (0xDC, 0x26, 0x26)),
+];
+
+/// Interactive inline-edit state owned by `DiagramApp` for the right-hand inspector.
+#[derive(Clone)]
+pub struct InspectorState {
+    pub editing_prop: Option<(ShapeId, usize)>,
+    pub prop_value_edit: Mutable<TextEdit>,
+    pub editing_cell: Option<(ShapeId, String)>,
+    pub cell_formula_edit: Mutable<TextEdit>,
+}
+
+impl InspectorState {
+    pub fn new(dirty: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        InspectorState {
+            editing_prop: None,
+            prop_value_edit: Mutable::with_dirty(TextEdit::new(""), dirty.clone()),
+            editing_cell: None,
+            cell_formula_edit: Mutable::with_dirty(TextEdit::new(""), dirty),
+        }
+    }
+
+    pub fn clear_edits(&mut self) {
+        self.editing_prop = None;
+        self.editing_cell = None;
+    }
+
+    pub fn is_editing(&self) -> bool {
+        self.editing_prop.is_some() || self.editing_cell.is_some()
+    }
+}
+
+/// One row displayed in the collapsible ShapeSheet inspector drawer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShapeSheetRow {
+    pub name: String,
+    pub value_text: String,
+    pub formula: String,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum InspectorAction {
     SetFill(Option<(u8, u8, u8)>),
+    CycleFillStyle,
     SetStrokeColor((u8, u8, u8)),
     SetStrokeWidth(f64),
+    AdjustStrokeWidth(f64),
     CycleDash,
+    CycleBeginArrow,
     CycleEndArrow,
+    SetBeginArrow(u8),
+    SetEndArrow(u8),
     SetOpacity(f32),
+    AdjustOpacity(f32),
     NudgeGeom {
         dx: f64,
         dy: f64,
@@ -41,18 +113,117 @@ pub enum InspectorAction {
     FlipY,
     SetRouteStyle(RouteStyle, LineRouteExt),
     CycleLineJump,
+    ClearManualWaypoints,
     ToggleShapeLayer(u32),
     AddShapeProperty,
+    BeginEditShapeProperty(usize),
+    CommitShapeProperty { index: usize, value: String },
+    CancelEditShapeProperty,
     DeleteShapeProperty(usize),
     ToggleShapeSheet,
+    BeginEditShapeSheetCell(String),
+    CommitShapeSheetFormula { cell_name: String, formula: String },
+    CancelEditShapeSheetCell,
+    AddUserCell,
+}
+
+/// Returns the next curated Visio arrowhead id in `0..=45` after `cur`.
+pub fn next_arrow(cur: u8) -> u8 {
+    match CURATED_ARROWS.iter().position(|&a| a == cur) {
+        Some(pos) => CURATED_ARROWS[(pos + 1) % CURATED_ARROWS.len()],
+        None => CURATED_ARROWS
+            .iter()
+            .copied()
+            .find(|&a| a > cur)
+            .unwrap_or(0),
+    }
+}
+
+/// Collects the ordered key ShapeSheet cells (`PinX`, `PinY`, `Width`, `Height`,
+/// `Angle`, `BeginX`, `EndX`, `TxtPinX`, plus custom `User.*`/`Prop.*` cells)
+/// with both their evaluated display value `V` and formula `F`.
+pub fn shapesheet_rows(sh: &Shape) -> Vec<ShapeSheetRow> {
+    let mut rows = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    let cell_formula = |name: &str| -> String {
+        sh.cells
+            .get(name)
+            .and_then(|c| c.formula.as_deref())
+            .unwrap_or("")
+            .to_string()
+    };
+
+    let push_builtin =
+        |rows: &mut Vec<ShapeSheetRow>,
+         seen: &mut std::collections::HashSet<String>,
+         name: &str,
+         val_text: String| {
+            seen.insert(name.to_ascii_lowercase());
+            rows.push(ShapeSheetRow {
+                name: name.to_string(),
+                value_text: val_text,
+                formula: cell_formula(name),
+            });
+        };
+
+    push_builtin(&mut rows, &mut seen, "PinX", format!("{:.3} in", sh.xform.pin_x));
+    push_builtin(&mut rows, &mut seen, "PinY", format!("{:.3} in", sh.xform.pin_y));
+    push_builtin(&mut rows, &mut seen, "Width", format!("{:.3} in", sh.xform.width));
+    push_builtin(&mut rows, &mut seen, "Height", format!("{:.3} in", sh.xform.height));
+    push_builtin(
+        &mut rows,
+        &mut seen,
+        "Angle",
+        format!("{:.1}°", sh.xform.angle.to_degrees()),
+    );
+    if let Some(l) = sh.line_1d {
+        push_builtin(&mut rows, &mut seen, "BeginX", format!("{:.3} in", l.begin_x));
+        push_builtin(&mut rows, &mut seen, "EndX", format!("{:.3} in", l.end_x));
+    }
+    let txt_pin_x = sh.text.xform.as_ref().map_or(sh.xform.width * 0.5, |tx| tx.pin_x);
+    push_builtin(
+        &mut rows,
+        &mut seen,
+        "TxtPinX",
+        format!("{:.3} in", txt_pin_x),
+    );
+
+    // Custom User.*, Prop.*, and any remaining explicit cells on the shape.
+    for (k, cell) in &sh.cells {
+        if cell.del || !seen.insert(k.to_ascii_lowercase()) {
+            continue;
+        }
+        let val_text = match &cell.val {
+            officina_diagram::model::CellVal::Empty => "—".to_string(),
+            officina_diagram::model::CellVal::Num(v) => format!("{v:.3}"),
+            officina_diagram::model::CellVal::Str(s) => s.clone(),
+            officina_diagram::model::CellVal::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
+        };
+        rows.push(ShapeSheetRow {
+            name: k.clone(),
+            value_text: val_text,
+            formula: cell.formula.clone().unwrap_or_default(),
+        });
+    }
+
+    // Surface Shape Data properties as `Prop.<name>` rows when not already present in `sh.cells`.
+    for prop in &sh.properties {
+        let key = format!("Prop.{}", prop.name);
+        if seen.insert(key.to_ascii_lowercase()) {
+            rows.push(ShapeSheetRow {
+                name: key,
+                value_text: prop.value.clone(),
+                formula: String::new(),
+            });
+        }
+    }
+
+    rows
 }
 
 /// Adds or updates a typed Shape Data (`Property`) row on `shape_id` via an undoable op.
-pub fn upsert_shape_property(
-    doc: &mut Doc,
-    shape_id: ShapeId,
-    prop: ShapeProperty,
-) -> bool {
+pub fn upsert_shape_property(doc: &mut Doc, shape_id: ShapeId, prop: ShapeProperty) -> bool {
     let Some(page_id) = doc.current_page_id() else {
         return false;
     };
@@ -64,6 +235,36 @@ pub fn upsert_shape_property(
     } else {
         shape.properties.push(prop);
     }
+    doc.run(
+        "Edit Shape Data",
+        vec![DiagramOp::SetShape {
+            page_id,
+            shape: Box::new(shape),
+        }],
+    );
+    true
+}
+
+/// Updates the value of Shape Data property at `index` on `shape_id` via an undoable op.
+pub fn update_shape_property_value(
+    doc: &mut Doc,
+    shape_id: ShapeId,
+    index: usize,
+    value: String,
+) -> bool {
+    let Some(page_id) = doc.current_page_id() else {
+        return false;
+    };
+    let Some(mut shape) = doc.current_page().and_then(|p| p.shape(shape_id)).cloned() else {
+        return false;
+    };
+    let Some(prop) = shape.properties.get_mut(index) else {
+        return false;
+    };
+    if prop.value == value {
+        return false;
+    }
+    prop.value = value;
     doc.run(
         "Edit Shape Data",
         vec![DiagramOp::SetShape {
@@ -96,7 +297,8 @@ pub fn remove_shape_property(doc: &mut Doc, shape_id: ShapeId, index: usize) -> 
     true
 }
 
-/// Sets a ShapeSheet cell formula on `shape_id` via an undoable `SetShapeCell` op
+/// Sets a ShapeSheet cell formula on `shape_id` via an atomic undoable transaction
+/// (capturing any evaluated `xform` / `line_1d` updates so Undo restores exact geometry)
 /// and runs reactive dirty recalculation on the page.
 pub fn set_shapesheet_formula(
     doc: &mut Doc,
@@ -104,25 +306,123 @@ pub fn set_shapesheet_formula(
     cell_name: &str,
     formula: &str,
 ) -> bool {
+    let trimmed_name = cell_name.trim();
+    let trimmed_formula = formula.trim();
+    if trimmed_name.is_empty()
+        || trimmed_name.len() > officina_diagram::model::MAX_NAME_BYTES
+        || trimmed_formula.len() > officina_diagram::model::MAX_FORMULA_BYTES
+    {
+        return false;
+    }
     let Some(page_id) = doc.current_page_id() else {
         return false;
     };
-    let cell = Cell::formula(0.0, Unit::In, formula);
-    doc.run(
-        "Edit ShapeSheet Cell",
-        vec![DiagramOp::SetShapeCell {
-            page_id,
-            shape_id,
-            name: cell_name.to_string(),
-            cell: Some(cell),
-        }],
-    );
+    let Some(page_clone) = doc.current_page().cloned() else {
+        return false;
+    };
+    let Some(orig_shape) = page_clone.shape(shape_id).cloned() else {
+        return false;
+    };
+
+    let unit = match trimmed_name.to_ascii_lowercase().as_str() {
+        "angle" | "txtangle" => Unit::Rad,
+        "flipx" | "flipy" => Unit::Bool,
+        _ => Unit::In,
+    };
+    let cell = Cell::formula(0.0, unit, trimmed_formula);
+
+    // Pre-simulate recalc on a single-page copy so any side-effect on `xform` or `line_1d`
+    // is recorded explicitly in the same undoable transaction (making Undo byte-exact).
+    let mut sim = Diagram::new();
+    sim.theme = doc.diagram.theme.clone();
+    sim.palette = doc.diagram.palette.clone();
+    sim.style_sheets = doc.diagram.style_sheets.clone();
+    sim.masters = doc.diagram.masters.clone();
+    sim.pages = vec![page_clone];
+    if let Some(sh) = sim.pages[0].shape_mut(shape_id) {
+        sh.cells.insert(trimmed_name.to_string(), cell.clone());
+    }
+    let _ = shapesheet::recalc_dirty(&mut sim, 0, &[(shape_id, trimmed_name.to_string())]);
+    let mut ops = vec![DiagramOp::SetShapeCell {
+        page_id,
+        shape_id,
+        name: trimmed_name.to_string(),
+        cell: Some(
+            sim.pages[0]
+                .shape(shape_id)
+                .and_then(|s| s.cells.get(trimmed_name))
+                .cloned()
+                .unwrap_or(cell),
+        ),
+    }];
+    if let Some(sim_sh) = sim.pages[0].shape(shape_id) {
+        if sim_sh.xform != orig_shape.xform {
+            ops.push(DiagramOp::SetShapeXform {
+                page_id,
+                shape_id,
+                xform: sim_sh.xform,
+            });
+        }
+        if sim_sh.line_1d != orig_shape.line_1d {
+            ops.push(DiagramOp::SetShapeLine1D {
+                page_id,
+                shape_id,
+                line_1d: sim_sh.line_1d,
+            });
+        }
+    }
+    doc.run_with_reroute("Edit ShapeSheet Cell", ops, &[shape_id]);
     let _ = shapesheet::recalc_dirty(
         &mut doc.diagram,
         doc.page_idx,
-        &[(shape_id, cell_name.to_string())],
+        &[(shape_id, trimmed_name.to_string())],
     );
     true
+}
+
+fn fill_base_color(fill: Option<&Fill>) -> Color {
+    match fill {
+        Some(Fill::Solid(c)) => *c,
+        Some(Fill::Linear { stops, .. }) | Some(Fill::Radial { stops, .. }) => {
+            stops.first().map_or(Color::rgb(0xDB, 0xEA, 0xFE), |s| s.color)
+        }
+        Some(Fill::Hatch { fg, .. }) => *fg,
+        _ => Color::rgb(0xDB, 0xEA, 0xFE),
+    }
+}
+
+fn fill_style_label(fill: Option<&Fill>) -> &'static str {
+    match fill {
+        Some(Fill::None) => "None",
+        Some(Fill::Linear { .. }) => "Linear",
+        Some(Fill::Radial { .. }) => "Radial",
+        Some(Fill::Hatch { .. }) => "Hatch",
+        Some(Fill::Picture { .. }) => "Picture",
+        Some(Fill::Solid(_)) | None => "Solid",
+    }
+}
+
+fn dash_label(dash: &DashPattern) -> &'static str {
+    match dash {
+        DashPattern::Solid => "Solid",
+        DashPattern::Dash => "Dash",
+        DashPattern::Dot => "Dot",
+        DashPattern::DashDot => "DashDot",
+        DashPattern::DashDotDot => "DDDot",
+        DashPattern::LongDash => "Long",
+        DashPattern::Custom(_, _) => "Custom",
+    }
+}
+
+fn jump_label(code: Option<u8>) -> &'static str {
+    match code {
+        None => "Page",
+        Some(0) => "Off",
+        Some(1) => "Horiz",
+        Some(2) => "Vert",
+        Some(3) => "Last",
+        Some(_) => "Auto",
+    }
 }
 
 /// Applies an [`InspectorAction`] to the currently selected shapes on the active page.
@@ -131,11 +431,119 @@ pub fn apply_action(
     selected: &[ShapeId],
     action: InspectorAction,
     shapesheet_open: &mut bool,
+    state: Option<&mut InspectorState>,
 ) -> bool {
-    if matches!(action, InspectorAction::ToggleShapeSheet) {
-        *shapesheet_open = !*shapesheet_open;
-        return true;
+    match &action {
+        InspectorAction::ToggleShapeSheet => {
+            *shapesheet_open = !*shapesheet_open;
+            return true;
+        }
+        InspectorAction::CancelEditShapeProperty => {
+            if let Some(st) = state {
+                st.editing_prop = None;
+            }
+            return true;
+        }
+        InspectorAction::CancelEditShapeSheetCell => {
+            if let Some(st) = state {
+                st.editing_cell = None;
+            }
+            return true;
+        }
+        InspectorAction::BeginEditShapeProperty(idx) => {
+            if let (Some(&sid), Some(st)) = (selected.first(), state) {
+                if let Some(val) = doc
+                    .current_page()
+                    .and_then(|p| p.shape(sid))
+                    .and_then(|s| s.properties.get(*idx))
+                    .map(|p| p.value.clone())
+                {
+                    st.editing_cell = None;
+                    st.editing_prop = Some((sid, *idx));
+                    st.prop_value_edit.set(TextEdit::new(&val));
+                    return true;
+                }
+            }
+            return false;
+        }
+        InspectorAction::CommitShapeProperty { index, value } => {
+            if let Some(st) = state {
+                st.editing_prop = None;
+            }
+            if let Some(&sid) = selected.first() {
+                return update_shape_property_value(doc, sid, *index, value.clone());
+            }
+            return false;
+        }
+        InspectorAction::BeginEditShapeSheetCell(name) => {
+            if let (Some(&sid), Some(st)) = (selected.first(), state) {
+                if let Some(sh) = doc.current_page().and_then(|p| p.shape(sid)) {
+                    let initial = sh
+                        .cells
+                        .get(name)
+                        .and_then(|c| c.formula.clone())
+                        .unwrap_or_else(|| match name.to_ascii_lowercase().as_str() {
+                            "pinx" => format!("{:.4}", sh.xform.pin_x),
+                            "piny" => format!("{:.4}", sh.xform.pin_y),
+                            "width" => format!("{:.4}", sh.xform.width),
+                            "height" => format!("{:.4}", sh.xform.height),
+                            "angle" => format!("{:.2} deg", sh.xform.angle.to_degrees()),
+                            "beginx" => format!("{:.4}", sh.line_1d.map_or(0.0, |l| l.begin_x)),
+                            "endx" => format!("{:.4}", sh.line_1d.map_or(0.0, |l| l.end_x)),
+                            "txtpinx" => format!(
+                                "{:.4}",
+                                sh.text.xform.as_ref().map_or(sh.xform.width * 0.5, |tx| tx.pin_x)
+                            ),
+                            _ => String::new(),
+                        });
+                    st.editing_prop = None;
+                    st.editing_cell = Some((sid, name.clone()));
+                    st.cell_formula_edit.set(TextEdit::new(&initial));
+                    *shapesheet_open = true;
+                    return true;
+                }
+            }
+            return false;
+        }
+        InspectorAction::CommitShapeSheetFormula { cell_name, formula } => {
+            if let Some(st) = state {
+                st.editing_cell = None;
+            }
+            if let Some(&sid) = selected.first() {
+                return set_shapesheet_formula(doc, sid, cell_name, formula);
+            }
+            return false;
+        }
+        InspectorAction::AddUserCell => {
+            if let Some(&sid) = selected.first() {
+                let next_idx = doc
+                    .current_page()
+                    .and_then(|p| p.shape(sid))
+                    .map(|s| {
+                        s.cells
+                            .keys()
+                            .filter(|k| k.starts_with("User."))
+                            .count()
+                            + 1
+                    })
+                    .unwrap_or(1);
+                let name = format!("User.Expr{next_idx}");
+                let ok = set_shapesheet_formula(doc, sid, &name, "Width * 2");
+                if ok {
+                    *shapesheet_open = true;
+                    if let Some(st) = state {
+                        st.editing_prop = None;
+                        st.editing_cell = Some((sid, name));
+                        st.cell_formula_edit.set(TextEdit::new("Width * 2"));
+                    }
+                }
+                return ok;
+            }
+            return false;
+        }
+        _ => {}
     }
+
     let Some(page_id) = doc.current_page_id() else {
         return false;
     };
@@ -184,9 +592,45 @@ pub fn apply_action(
                     style: Box::new(st),
                 });
             }
+            InspectorAction::CycleFillStyle => {
+                let mut st = sh.style.clone();
+                let base = fill_base_color(st.fill.as_ref());
+                let next_fill = match st.fill.as_ref() {
+                    Some(Fill::Solid(_)) | None => Fill::Linear {
+                        stops: vec![
+                            GradientStop { pos: 0.0, color: Color::rgb(0xFF, 0xFF, 0xFF) },
+                            GradientStop { pos: 1.0, color: base },
+                        ],
+                        angle_deg: 90.0,
+                    },
+                    Some(Fill::Linear { .. }) => Fill::Radial {
+                        stops: vec![
+                            GradientStop { pos: 0.0, color: Color::rgb(0xFF, 0xFF, 0xFF) },
+                            GradientStop { pos: 1.0, color: base },
+                        ],
+                        cx: 0.5,
+                        cy: 0.5,
+                        radius: 0.75,
+                    },
+                    Some(Fill::Radial { .. }) => Fill::Hatch {
+                        pattern: HatchPattern::Diag45,
+                        fg: Color::rgb(0x25, 0x63, 0xEB),
+                        bg: Some(base),
+                        spacing_in: 0.12,
+                    },
+                    Some(Fill::Hatch { .. }) => Fill::None,
+                    Some(Fill::None) | Some(Fill::Picture { .. }) => Fill::Solid(base),
+                };
+                st.fill = Some(next_fill);
+                ops.push(DiagramOp::SetShapeStyle {
+                    page_id,
+                    shape_id: sid,
+                    style: Box::new(st),
+                });
+            }
             InspectorAction::SetStrokeColor((r, g, b)) => {
                 let mut st = sh.style.clone();
-                let mut stroke = st.stroke.clone().unwrap_or_else(Stroke::default);
+                let mut stroke = st.stroke.clone().unwrap_or_default();
                 stroke.color = Some(Color::rgb(*r, *g, *b));
                 st.stroke = Some(stroke);
                 ops.push(DiagramOp::SetShapeStyle {
@@ -197,8 +641,19 @@ pub fn apply_action(
             }
             InspectorAction::SetStrokeWidth(w) => {
                 let mut st = sh.style.clone();
-                let mut stroke = st.stroke.clone().unwrap_or_else(Stroke::default);
-                stroke.width_pt = *w;
+                let mut stroke = st.stroke.clone().unwrap_or_default();
+                stroke.width_pt = w.clamp(0.25, 24.0);
+                st.stroke = Some(stroke);
+                ops.push(DiagramOp::SetShapeStyle {
+                    page_id,
+                    shape_id: sid,
+                    style: Box::new(st),
+                });
+            }
+            InspectorAction::AdjustStrokeWidth(delta) => {
+                let mut st = sh.style.clone();
+                let mut stroke = st.stroke.clone().unwrap_or_default();
+                stroke.width_pt = (stroke.width_pt + *delta).clamp(0.25, 24.0);
                 st.stroke = Some(stroke);
                 ops.push(DiagramOp::SetShapeStyle {
                     page_id,
@@ -208,11 +663,13 @@ pub fn apply_action(
             }
             InspectorAction::CycleDash => {
                 let mut st = sh.style.clone();
-                let mut stroke = st.stroke.clone().unwrap_or_else(Stroke::default);
+                let mut stroke = st.stroke.clone().unwrap_or_default();
                 stroke.dash = match stroke.dash {
                     DashPattern::Solid => DashPattern::Dash,
                     DashPattern::Dash => DashPattern::Dot,
                     DashPattern::Dot => DashPattern::DashDot,
+                    DashPattern::DashDot => DashPattern::DashDotDot,
+                    DashPattern::DashDotDot => DashPattern::LongDash,
                     _ => DashPattern::Solid,
                 };
                 st.stroke = Some(stroke);
@@ -222,16 +679,43 @@ pub fn apply_action(
                     style: Box::new(st),
                 });
             }
+            InspectorAction::CycleBeginArrow => {
+                let mut st = sh.style.clone();
+                let mut stroke = st.stroke.clone().unwrap_or_default();
+                stroke.begin_arrow = next_arrow(stroke.begin_arrow);
+                st.stroke = Some(stroke);
+                ops.push(DiagramOp::SetShapeStyle {
+                    page_id,
+                    shape_id: sid,
+                    style: Box::new(st),
+                });
+            }
             InspectorAction::CycleEndArrow => {
                 let mut st = sh.style.clone();
-                let mut stroke = st.stroke.clone().unwrap_or_else(Stroke::default);
-                stroke.end_arrow = match stroke.end_arrow {
-                    0 => 4,
-                    4 => 13,
-                    13 => 22,
-                    22 => 27,
-                    _ => 0,
-                };
+                let mut stroke = st.stroke.clone().unwrap_or_default();
+                stroke.end_arrow = next_arrow(stroke.end_arrow);
+                st.stroke = Some(stroke);
+                ops.push(DiagramOp::SetShapeStyle {
+                    page_id,
+                    shape_id: sid,
+                    style: Box::new(st),
+                });
+            }
+            InspectorAction::SetBeginArrow(id) => {
+                let mut st = sh.style.clone();
+                let mut stroke = st.stroke.clone().unwrap_or_default();
+                stroke.begin_arrow = (*id).min(45);
+                st.stroke = Some(stroke);
+                ops.push(DiagramOp::SetShapeStyle {
+                    page_id,
+                    shape_id: sid,
+                    style: Box::new(st),
+                });
+            }
+            InspectorAction::SetEndArrow(id) => {
+                let mut st = sh.style.clone();
+                let mut stroke = st.stroke.clone().unwrap_or_default();
+                stroke.end_arrow = (*id).min(45);
                 st.stroke = Some(stroke);
                 ops.push(DiagramOp::SetShapeStyle {
                     page_id,
@@ -242,6 +726,17 @@ pub fn apply_action(
             InspectorAction::SetOpacity(op) => {
                 let mut st = sh.style.clone();
                 st.opacity = Some(op.clamp(0.05, 1.0));
+                ops.push(DiagramOp::SetShapeStyle {
+                    page_id,
+                    shape_id: sid,
+                    style: Box::new(st),
+                });
+            }
+            InspectorAction::AdjustOpacity(delta) => {
+                let mut st = sh.style.clone();
+                let cur = st.opacity.unwrap_or(1.0);
+                let next = ((cur + *delta) * 20.0).round() / 20.0;
+                st.opacity = Some(next.clamp(0.05, 1.0));
                 ops.push(DiagramOp::SetShapeStyle {
                     page_id,
                     shape_id: sid,
@@ -300,11 +795,27 @@ pub fn apply_action(
             }
             InspectorAction::CycleLineJump => {
                 if let Some(mut l) = sh.line_1d {
-                    l.line_jump_code = Some((l.line_jump_code.unwrap_or(0) + 1) % 4);
+                    l.line_jump_code = match l.line_jump_code {
+                        None => Some(0),
+                        Some(0) => Some(1),
+                        Some(1) => Some(2),
+                        Some(2) => Some(3),
+                        Some(_) => None,
+                    };
                     ops.push(DiagramOp::SetShapeLine1D {
                         page_id,
                         shape_id: sid,
                         line_1d: Some(l),
+                    });
+                }
+            }
+            InspectorAction::ClearManualWaypoints => {
+                if sh.is_1d && !routing::manual_waypoints(sh).is_empty() {
+                    ops.push(DiagramOp::SetShapeCell {
+                        page_id,
+                        shape_id: sid,
+                        name: MANUAL_WAYPOINTS_CELL.to_string(),
+                        cell: None,
                     });
                 }
             }
@@ -346,7 +857,14 @@ pub fn apply_action(
                     });
                 }
             }
-            InspectorAction::ToggleShapeSheet => {}
+            InspectorAction::ToggleShapeSheet
+            | InspectorAction::BeginEditShapeProperty(_)
+            | InspectorAction::CommitShapeProperty { .. }
+            | InspectorAction::CancelEditShapeProperty
+            | InspectorAction::BeginEditShapeSheetCell(_)
+            | InspectorAction::CommitShapeSheetFormula { .. }
+            | InspectorAction::CancelEditShapeSheetCell
+            | InspectorAction::AddUserCell => {}
         }
     }
 
@@ -358,12 +876,14 @@ pub fn apply_action(
 }
 
 /// Renders the contextual right-hand Inspector panel.
+#[allow(clippy::too_many_arguments)]
 pub fn render_inspector(
     ctx: &mut Ctx,
     rect: Rect,
     page: Option<&Page>,
     selected: &[ShapeId],
     shapesheet_open: bool,
+    state: &InspectorState,
     emit: impl Fn(InspectorAction) + Clone + Send + Sync + 'static,
 ) {
     let t = ctx.theme;
@@ -380,8 +900,11 @@ pub fn render_inspector(
     });
 
     let pad = 10.0;
+    let x0 = rect.x() + pad;
     let inner_w = (rect.w() - pad * 2.0).max(60.0);
+    let max_y = rect.y() + rect.h() - 6.0;
     let mut y = rect.y() + pad;
+
     let h_style = TextStyle {
         family: font::SANS.into(),
         size: type_size::XS,
@@ -390,7 +913,7 @@ pub fn render_inspector(
     };
     let val_style = TextStyle {
         family: font::MONO.into(),
-        size: type_size::SM,
+        size: type_size::XS,
         weight: Weight::Regular,
         color: t.text_primary(),
     };
@@ -400,175 +923,362 @@ pub fn render_inspector(
 
     let Some(sh) = first_shape else {
         ctx.add(Node::Text {
-            rect: Rect::new(rect.x() + pad, y, inner_w, 16.0),
+            rect: Rect::new(x0, y, inner_w, 16.0),
             content: "PAGE PROPERTIES".into(),
-            style: h_style.clone(),
+            style: h_style,
         });
-        y += 22.0;
+        y += 20.0;
         ctx.add(Node::Text {
-            rect: Rect::new(rect.x() + pad, y, inner_w, 18.0),
+            rect: Rect::new(x0, y, inner_w, 16.0),
             content: format!("Name: {}", page.name),
             style: val_style.clone(),
         });
-        y += 20.0;
+        y += 18.0;
         ctx.add(Node::Text {
-            rect: Rect::new(rect.x() + pad, y, inner_w, 18.0),
+            rect: Rect::new(x0, y, inner_w, 16.0),
             content: format!("Size: {:.2} x {:.2} in", page.width_in, page.height_in),
             style: val_style.clone(),
         });
-        y += 20.0;
+        y += 18.0;
         ctx.add(Node::Text {
-            rect: Rect::new(rect.x() + pad, y, inner_w, 18.0),
-            content: format!("Grid: {:.2} in | Shapes: {}", page.grid_spacing_in, page.shapes.len()),
+            rect: Rect::new(x0, y, inner_w, 16.0),
+            content: format!(
+                "Grid: {:.2} in | Shapes: {}",
+                page.grid_spacing_in,
+                page.shapes.len()
+            ),
             style: val_style,
         });
-        y += 26.0;
+        y += 24.0;
         let e = emit;
-        Button::secondary(format!("Line Jumps: mode {}", page.routing.line_jump_code))
-            .at(rect.x() + pad, y)
-            .width(inner_w)
-            .on_click(move || e(InspectorAction::CycleLineJump))
-            .render(ctx);
+        Button::secondary(format!(
+            "Line Jumps: {}",
+            jump_label(Some(page.routing.line_jump_code))
+        ))
+        .at(x0, y)
+        .width(inner_w)
+        .on_click(move || e(InspectorAction::CycleLineJump))
+        .render(ctx);
         return;
     };
 
-    // 1. Geometry / Transform.
+    let sid = sh.id;
+
+    // 1. Style (Fill swatches + None/Gradient/Hatch, Stroke swatches + Width -/+ + Dash + Begin/End Arrows + Opacity -/+).
     ctx.add(Node::Text {
-        rect: Rect::new(rect.x() + pad, y, inner_w, 16.0),
-        content: format!("GEOMETRY — {}", sh.name),
+        rect: Rect::new(x0, y, inner_w, 14.0),
+        content: if selected.len() > 1 {
+            format!("STYLE ({} selected)", selected.len())
+        } else {
+            format!("STYLE — {}", sh.name)
+        },
         style: h_style.clone(),
     });
-    y += 18.0;
-    ctx.add(Node::Text {
-        rect: Rect::new(rect.x() + pad, y, inner_w, 18.0),
-        content: format!(
-            "X:{:.2} Y:{:.2} W:{:.2} H:{:.2}",
-            sh.xform.pin_x, sh.xform.pin_y, sh.xform.width, sh.xform.height
-        ),
-        style: val_style.clone(),
-    });
-    y += 18.0;
-    ctx.add(Node::Text {
-        rect: Rect::new(rect.x() + pad, y, inner_w, 18.0),
-        content: format!("Angle: {:.1}°", sh.xform.angle.to_degrees()),
-        style: val_style.clone(),
-    });
-    y += 22.0;
+    y += 16.0;
 
-    let qw = (inner_w - 8.0) / 3.0;
-    let e_rot = emit.clone();
-    Button::secondary("+15°")
-        .at(rect.x() + pad, y)
-        .width(qw)
-        .on_click(move || {
-            e_rot(InspectorAction::NudgeGeom {
-                dx: 0.0,
-                dy: 0.0,
-                dw: 0.0,
-                dh: 0.0,
-                dangle_deg: 15.0,
-            })
-        })
+    // Fill color swatches row.
+    let n_fill = FILL_SWATCHES.len() as f32;
+    let fsw = ((inner_w - 3.0 * (n_fill - 1.0)) / n_fill).max(32.0);
+    for (i, &(lbl, rgb_col)) in FILL_SWATCHES.iter().enumerate() {
+        let e = emit.clone();
+        Button::secondary(lbl)
+            .at(x0 + i as f32 * (fsw + 3.0), y)
+            .width(fsw)
+            .on_click(move || e(InspectorAction::SetFill(Some(rgb_col))))
+            .render(ctx);
+    }
+    y += 30.0;
+
+    // Fill style cycler + No Fill + Opacity (- / +).
+    let fill_lbl = format!("Fill: {}", fill_style_label(sh.style.fill.as_ref()));
+    let op_pct = (sh.style.opacity.unwrap_or(1.0) * 100.0).round() as i32;
+    let e_fs = emit.clone();
+    Button::secondary(fill_lbl)
+        .tooltip("Cycle Solid / Linear / Radial / Hatch / None")
+        .at(x0, y)
+        .width(96.0)
+        .on_click(move || e_fs(InspectorAction::CycleFillStyle))
         .render(ctx);
-    let e_fx = emit.clone();
-    Button::secondary("Flip X")
-        .at(rect.x() + pad + qw + 4.0, y)
+    let e_nf = emit.clone();
+    Button::ghost("None")
+        .at(x0 + 100.0, y)
+        .width(46.0)
+        .on_click(move || e_nf(InspectorAction::SetFill(None)))
+        .render(ctx);
+    let e_opm = emit.clone();
+    Button::secondary("-")
+        .tooltip("Decrease opacity")
+        .at(x0 + inner_w - 102.0, y)
+        .width(24.0)
+        .on_click(move || e_opm(InspectorAction::AdjustOpacity(-0.10)))
+        .render(ctx);
+    ctx.add(Node::Text {
+        rect: Rect::new(x0 + inner_w - 76.0, y + 6.0, 50.0, 14.0),
+        content: format!("{op_pct}%"),
+        style: val_style.clone(),
+    });
+    let e_opp = emit.clone();
+    Button::secondary("+")
+        .tooltip("Increase opacity")
+        .at(x0 + inner_w - 24.0, y)
+        .width(24.0)
+        .on_click(move || e_opp(InspectorAction::AdjustOpacity(0.10)))
+        .render(ctx);
+    y += 30.0;
+
+    // Stroke color swatches row.
+    let n_str = STROKE_SWATCHES.len() as f32;
+    let ssw = ((inner_w - 3.0 * (n_str - 1.0)) / n_str).max(36.0);
+    for (i, &(lbl, rgb_col)) in STROKE_SWATCHES.iter().enumerate() {
+        let e = emit.clone();
+        Button::secondary(lbl)
+            .tooltip("Stroke color")
+            .at(x0 + i as f32 * (ssw + 3.0), y)
+            .width(ssw)
+            .on_click(move || e(InspectorAction::SetStrokeColor(rgb_col)))
+            .render(ctx);
+    }
+    y += 30.0;
+
+    // Stroke width (- / +) + Dash cycler.
+    let cur_stroke = sh.style.stroke.as_ref();
+    let sw_pt = cur_stroke.map_or(0.75, |s| s.width_pt);
+    let dash_txt = cur_stroke.map_or("Solid", |s| dash_label(&s.dash));
+    let e_swm = emit.clone();
+    Button::secondary("-")
+        .tooltip("Thinner stroke")
+        .at(x0, y)
+        .width(26.0)
+        .on_click(move || e_swm(InspectorAction::AdjustStrokeWidth(-0.5)))
+        .render(ctx);
+    ctx.add(Node::Text {
+        rect: Rect::new(x0 + 30.0, y + 6.0, 54.0, 14.0),
+        content: format!("{sw_pt:.1}pt"),
+        style: val_style.clone(),
+    });
+    let e_swp = emit.clone();
+    Button::secondary("+")
+        .tooltip("Thicker stroke")
+        .at(x0 + 84.0, y)
+        .width(26.0)
+        .on_click(move || e_swp(InspectorAction::AdjustStrokeWidth(0.5)))
+        .render(ctx);
+    let e_dash = emit.clone();
+    Button::secondary(format!("Dash: {dash_txt}"))
+        .at(x0 + 114.0, y)
+        .width((inner_w - 114.0).max(60.0))
+        .on_click(move || e_dash(InspectorAction::CycleDash))
+        .render(ctx);
+    y += 30.0;
+
+    // BeginArrow / EndArrow cyclers (Visio 0..45).
+    let beg_arr = cur_stroke.map_or(0, |s| s.begin_arrow);
+    let end_arr = cur_stroke.map_or(0, |s| s.end_arrow);
+    let half = (inner_w - 4.0) * 0.5;
+    let e_ba = emit.clone();
+    Button::secondary(format!("BegArrow: {beg_arr}"))
+        .tooltip("Cycle Visio BeginArrow (0..45)")
+        .at(x0, y)
+        .width(half)
+        .on_click(move || e_ba(InspectorAction::CycleBeginArrow))
+        .render(ctx);
+    let e_ea = emit.clone();
+    Button::secondary(format!("EndArrow: {end_arr}"))
+        .tooltip("Cycle Visio EndArrow (0..45)")
+        .at(x0 + half + 4.0, y)
+        .width(half)
+        .on_click(move || e_ea(InspectorAction::CycleEndArrow))
+        .render(ctx);
+    y += 34.0;
+
+    // 2. Geometry / Transform (X, Y, W, H nudges, Angle -15°/+15°, FlipX / FlipY).
+    if y + 72.0 <= max_y {
+        ctx.add(Node::Text {
+            rect: Rect::new(x0, y, inner_w, 14.0),
+            content: format!(
+                "GEOM  X:{:.2} Y:{:.2} W:{:.2} H:{:.2} ({:.0}°)",
+                sh.xform.pin_x,
+                sh.xform.pin_y,
+                sh.xform.width,
+                sh.xform.height,
+                sh.xform.angle.to_degrees()
+            ),
+            style: h_style.clone(),
+        });
+        y += 16.0;
+
+        // Compact X/Y/W/H nudge controls.
+        let qw = (inner_w - 12.0) * 0.25;
+        let nudges: [(&str, f64, f64, f64, f64); 4] = [
+            ("X+", 0.25, 0.0, 0.0, 0.0),
+            ("Y+", 0.0, 0.25, 0.0, 0.0),
+            ("W+", 0.0, 0.0, 0.25, 0.0),
+            ("H+", 0.0, 0.0, 0.0, 0.25),
+        ];
+        for (i, &(lbl, dx, dy, dw, dh)) in nudges.iter().enumerate() {
+            let e = emit.clone();
+            Button::secondary(lbl)
+                .at(x0 + i as f32 * (qw + 4.0), y)
+                .width(qw)
+                .on_click(move || {
+                    e(InspectorAction::NudgeGeom {
+                        dx,
+                        dy,
+                        dw,
+                        dh,
+                        dangle_deg: 0.0,
+                    })
+                })
+                .render(ctx);
+        }
+        y += 30.0;
+
+        // Angle -15° / +15° / FlipX / FlipY.
+        let e_rm = emit.clone();
+        Button::secondary("-15°")
+            .at(x0, y)
+            .width(qw)
+            .on_click(move || {
+                e_rm(InspectorAction::NudgeGeom {
+                    dx: 0.0,
+                    dy: 0.0,
+                    dw: 0.0,
+                    dh: 0.0,
+                    dangle_deg: -15.0,
+                })
+            })
+            .render(ctx);
+        let e_rp = emit.clone();
+        Button::secondary("+15°")
+            .at(x0 + qw + 4.0, y)
+            .width(qw)
+            .on_click(move || {
+                e_rp(InspectorAction::NudgeGeom {
+                    dx: 0.0,
+                    dy: 0.0,
+                    dw: 0.0,
+                    dh: 0.0,
+                    dangle_deg: 15.0,
+                })
+            })
+            .render(ctx);
+        let e_fx = emit.clone();
+        (if sh.xform.flip_x {
+            Button::primary("FlipX")
+        } else {
+            Button::secondary("FlipX")
+        })
+        .at(x0 + (qw + 4.0) * 2.0, y)
         .width(qw)
         .on_click(move || e_fx(InspectorAction::FlipX))
         .render(ctx);
-    let e_fy = emit.clone();
-    Button::secondary("Flip Y")
-        .at(rect.x() + pad + (qw + 4.0) * 2.0, y)
+        let e_fy = emit.clone();
+        (if sh.xform.flip_y {
+            Button::primary("FlipY")
+        } else {
+            Button::secondary("FlipY")
+        })
+        .at(x0 + (qw + 4.0) * 3.0, y)
         .width(qw)
         .on_click(move || e_fy(InspectorAction::FlipY))
         .render(ctx);
-    y += 38.0;
-
-    // 2. Style (Fill swatches, Stroke width, Dash, Arrow, Opacity).
-    ctx.add(Node::Text {
-        rect: Rect::new(rect.x() + pad, y, inner_w, 16.0),
-        content: "STYLE".into(),
-        style: h_style.clone(),
-    });
-    y += 18.0;
-    let swatches: [(&str, Option<(u8, u8, u8)>); 5] = [
-        ("None", None),
-        ("Blue", Some((0xDB, 0xEA, 0xFE))),
-        ("Green", Some((0xDC, 0xFC, 0xE7))),
-        ("Amber", Some((0xFE, 0xF3, 0xC7))),
-        ("Rose", Some((0xFF, 0xE4, 0xE6))),
-    ];
-    let sw = ((inner_w - 16.0) / 5.0).max(32.0);
-    for (i, &(lbl, col)) in swatches.iter().enumerate() {
-        let e = emit.clone();
-        Button::secondary(lbl)
-            .at(rect.x() + pad + i as f32 * (sw + 4.0), y)
-            .width(sw)
-            .on_click(move || e(InspectorAction::SetFill(col)))
-            .render(ctx);
+        y += 34.0;
     }
-    y += 34.0;
 
-    let bw3 = (inner_w - 8.0) / 3.0;
-    let e_w = emit.clone();
-    Button::secondary("1.5pt")
-        .at(rect.x() + pad, y)
-        .width(bw3)
-        .on_click(move || e_w(InspectorAction::SetStrokeWidth(1.5)))
-        .render(ctx);
-    let e_d = emit.clone();
-    Button::secondary("Dash")
-        .at(rect.x() + pad + bw3 + 4.0, y)
-        .width(bw3)
-        .on_click(move || e_d(InspectorAction::CycleDash))
-        .render(ctx);
-    let e_a = emit.clone();
-    Button::secondary("Arrow")
-        .at(rect.x() + pad + (bw3 + 4.0) * 2.0, y)
-        .width(bw3)
-        .on_click(move || e_a(InspectorAction::CycleEndArrow))
-        .render(ctx);
-    y += 36.0;
-
-    // 3. Connector / Routing section if 1D.
-    if sh.is_1d {
+    // 3. Connector / Routing section when 1D connector is selected.
+    if sh.is_1d && y + 76.0 <= max_y {
         ctx.add(Node::Text {
-            rect: Rect::new(rect.x() + pad, y, inner_w, 16.0),
+            rect: Rect::new(x0, y, inner_w, 14.0),
             content: "CONNECTOR ROUTING".into(),
             style: h_style.clone(),
         });
-        y += 18.0;
+        y += 16.0;
+        let cur_line = sh.line_1d.unwrap_or_default();
+        let is_curved = cur_line.route_ext == LineRouteExt::Curved as u8;
+        let is_straight = !is_curved
+            && matches!(
+                RouteStyle::from_u8(cur_line.route_style),
+                RouteStyle::Straight | RouteStyle::CenterToCenter
+            );
+        let is_ortho = !is_curved && !is_straight;
+
+        let bw3 = (inner_w - 8.0) / 3.0;
         let e1 = emit.clone();
-        Button::secondary("Ortho")
-            .at(rect.x() + pad, y)
-            .width(bw3)
-            .on_click(move || e1(InspectorAction::SetRouteStyle(RouteStyle::RightAngle, LineRouteExt::Straight)))
-            .render(ctx);
+        (if is_ortho {
+            Button::primary("Ortho")
+        } else {
+            Button::secondary("Ortho")
+        })
+        .at(x0, y)
+        .width(bw3)
+        .on_click(move || {
+            e1(InspectorAction::SetRouteStyle(
+                RouteStyle::RightAngle,
+                LineRouteExt::Straight,
+            ))
+        })
+        .render(ctx);
         let e2 = emit.clone();
-        Button::secondary("Straight")
-            .at(rect.x() + pad + bw3 + 4.0, y)
-            .width(bw3)
-            .on_click(move || e2(InspectorAction::SetRouteStyle(RouteStyle::Straight, LineRouteExt::Straight)))
-            .render(ctx);
+        (if is_straight {
+            Button::primary("Straight")
+        } else {
+            Button::secondary("Straight")
+        })
+        .at(x0 + bw3 + 4.0, y)
+        .width(bw3)
+        .on_click(move || {
+            e2(InspectorAction::SetRouteStyle(
+                RouteStyle::Straight,
+                LineRouteExt::Straight,
+            ))
+        })
+        .render(ctx);
         let e3 = emit.clone();
-        Button::secondary("Curved")
-            .at(rect.x() + pad + (bw3 + 4.0) * 2.0, y)
-            .width(bw3)
-            .on_click(move || e3(InspectorAction::SetRouteStyle(RouteStyle::RightAngle, LineRouteExt::Curved)))
+        (if is_curved {
+            Button::primary("Curved")
+        } else {
+            Button::secondary("Curved")
+        })
+        .at(x0 + (bw3 + 4.0) * 2.0, y)
+        .width(bw3)
+        .on_click(move || {
+            e3(InspectorAction::SetRouteStyle(
+                RouteStyle::RightAngle,
+                LineRouteExt::Curved,
+            ))
+        })
+        .render(ctx);
+        y += 30.0;
+
+        let e_jmp = emit.clone();
+        Button::secondary(format!("Jump: {}", jump_label(cur_line.line_jump_code)))
+            .at(x0, y)
+            .width(half)
+            .on_click(move || e_jmp(InspectorAction::CycleLineJump))
             .render(ctx);
-        y += 36.0;
+        let wp_count = routing::manual_waypoints(sh).len();
+        let e_clr = emit.clone();
+        Button::secondary(format!("Clear WPs ({wp_count})"))
+            .tooltip("Clear manual connector waypoints")
+            .at(x0 + half + 4.0, y)
+            .width(half)
+            .on_click(move || e_clr(InspectorAction::ClearManualWaypoints))
+            .render(ctx);
+        y += 34.0;
     }
 
     // 4. Layers assignment.
-    if !page.layers.is_empty() && y + 48.0 < rect.y() + rect.h() {
+    if !page.layers.is_empty() && y + 46.0 <= max_y {
         ctx.add(Node::Text {
-            rect: Rect::new(rect.x() + pad, y, inner_w, 16.0),
+            rect: Rect::new(x0, y, inner_w, 14.0),
             content: "LAYERS".into(),
             style: h_style.clone(),
         });
-        y += 18.0;
+        y += 16.0;
+        let lw = (inner_w - 4.0) * 0.5;
+        let mut col_idx = 0usize;
         for layer in page.layers.iter().take(4) {
-            if y + 30.0 > rect.y() + rect.h() {
+            if y + 28.0 > max_y {
                 break;
             }
             let assigned = sh.layer_members.contains(&layer.id);
@@ -579,74 +1289,183 @@ pub fn render_inspector(
             } else {
                 Button::secondary(&layer.name)
             };
-            btn.at(rect.x() + pad, y)
-                .width(inner_w)
+            btn.at(x0 + (col_idx as f32) * (lw + 4.0), y)
+                .width(lw)
                 .on_click(move || e(InspectorAction::ToggleShapeLayer(lid)))
                 .render(ctx);
+            col_idx += 1;
+            if col_idx == 2 {
+                col_idx = 0;
+                y += 30.0;
+            }
+        }
+        if col_idx != 0 {
             y += 30.0;
         }
         y += 4.0;
     }
 
-    // 5. Shape Data (Property) CRUD.
-    if y + 48.0 < rect.y() + rect.h() {
+    // 5. Shape Data (`Property`) CRUD with interactive Edit Value.
+    if y + 46.0 <= max_y {
         ctx.add(Node::Text {
-            rect: Rect::new(rect.x() + pad, y, inner_w, 16.0),
+            rect: Rect::new(x0, y, inner_w, 14.0),
             content: format!("SHAPE DATA ({})", sh.properties.len()),
             style: h_style.clone(),
         });
-        y += 18.0;
+        y += 16.0;
         for (pi, prop) in sh.properties.iter().take(4).enumerate() {
-            if y + 24.0 > rect.y() + rect.h() - 40.0 {
+            if y + 28.0 > max_y - 34.0 {
                 break;
             }
-            ctx.add(Node::Text {
-                rect: Rect::new(rect.x() + pad, y + 4.0, inner_w - 34.0, 18.0),
-                content: format!("{}: {}", prop.label, prop.value),
-                style: val_style.clone(),
-            });
-            let e_del = emit.clone();
-            Button::ghost("x")
-                .at(rect.x() + pad + inner_w - 28.0, y)
-                .width(28.0)
-                .on_click(move || e_del(InspectorAction::DeleteShapeProperty(pi)))
-                .render(ctx);
-            y += 28.0;
+            if state.editing_prop == Some((sid, pi)) {
+                let edit_mut = state.prop_value_edit.clone();
+                let edit_ok = edit_mut.clone();
+                let e_sub = emit.clone();
+                let fw = (inner_w - 58.0).max(72.0);
+                TextField::new(edit_mut)
+                    .placeholder("Value...")
+                    .autofocus(true)
+                    .at(x0, y)
+                    .width(fw)
+                    .on_submit(move |txt| {
+                        e_sub(InspectorAction::CommitShapeProperty {
+                            index: pi,
+                            value: txt.to_string(),
+                        })
+                    })
+                    .render(ctx);
+                let e_ok = emit.clone();
+                Button::primary("OK")
+                    .at(x0 + fw + 3.0, y)
+                    .width(30.0)
+                    .on_click(move || {
+                        let txt = edit_ok.get_cloned().text().to_string();
+                        e_ok(InspectorAction::CommitShapeProperty {
+                            index: pi,
+                            value: txt,
+                        });
+                    })
+                    .render(ctx);
+                let e_cx = emit.clone();
+                Button::ghost("x")
+                    .at(x0 + fw + 36.0, y)
+                    .width(22.0)
+                    .on_click(move || e_cx(InspectorAction::CancelEditShapeProperty))
+                    .render(ctx);
+                y += 32.0;
+            } else {
+                ctx.add(Node::Text {
+                    rect: Rect::new(x0, y + 6.0, (inner_w - 70.0).max(40.0), 16.0),
+                    content: format!("{}: {}", prop.label, prop.value),
+                    style: val_style.clone(),
+                });
+                let e_ed = emit.clone();
+                Button::ghost("Edit")
+                    .at(x0 + inner_w - 66.0, y)
+                    .width(38.0)
+                    .on_click(move || e_ed(InspectorAction::BeginEditShapeProperty(pi)))
+                    .render(ctx);
+                let e_del = emit.clone();
+                Button::ghost("x")
+                    .at(x0 + inner_w - 24.0, y)
+                    .width(24.0)
+                    .on_click(move || e_del(InspectorAction::DeleteShapeProperty(pi)))
+                    .render(ctx);
+                y += 28.0;
+            }
         }
         let e_add = emit.clone();
         Button::secondary("+ Add Property")
-            .at(rect.x() + pad, y)
+            .at(x0, y)
             .width(inner_w)
             .on_click(move || e_add(InspectorAction::AddShapeProperty))
             .render(ctx);
-        y += 36.0;
+        y += 32.0;
     }
 
-    // 6. Optional ShapeSheet drawer.
-    if y + 32.0 < rect.y() + rect.h() {
-        let e_ss = emit;
+    // 6. Collapsible ShapeSheet Inspector Drawer (formula F + evaluated value V + interactive formula edit).
+    if y + 30.0 <= max_y {
+        let e_ss = emit.clone();
         Button::ghost(if shapesheet_open {
             "▾ ShapeSheet Cells"
         } else {
             "▸ ShapeSheet Cells"
         })
-        .at(rect.x() + pad, y)
-        .width(inner_w)
+        .at(x0, y)
+        .width(inner_w - 66.0)
         .on_click(move || e_ss(InspectorAction::ToggleShapeSheet))
         .render(ctx);
-        y += 32.0;
+        let e_uc = emit.clone();
+        Button::ghost("+ User")
+            .tooltip("Add custom User.* formula cell")
+            .at(x0 + inner_w - 62.0, y)
+            .width(62.0)
+            .on_click(move || e_uc(InspectorAction::AddUserCell))
+            .render(ctx);
+        y += 30.0;
+
         if shapesheet_open {
-            for (k, cell) in sh.cells.iter().take(6) {
-                if y + 18.0 > rect.y() + rect.h() {
+            // Inline formula editor bar when a cell is selected for editing.
+            if let Some((esid, ref cname)) = state.editing_cell {
+                if esid == sid && y + 32.0 <= max_y {
+                    let cn_sub = cname.clone();
+                    let cn_ok = cname.clone();
+                    let edit_mut = state.cell_formula_edit.clone();
+                    let edit_ok = edit_mut.clone();
+                    let fw = (inner_w - 62.0).max(70.0);
+                    let e_sub = emit.clone();
+                    TextField::new(edit_mut)
+                        .placeholder(format!("Formula for {cname}..."))
+                        .autofocus(true)
+                        .at(x0, y)
+                        .width(fw)
+                        .on_submit(move |txt| {
+                            e_sub(InspectorAction::CommitShapeSheetFormula {
+                                cell_name: cn_sub.clone(),
+                                formula: txt.to_string(),
+                            })
+                        })
+                        .render(ctx);
+                    let e_ok = emit.clone();
+                    Button::primary("Set")
+                        .at(x0 + fw + 3.0, y)
+                        .width(34.0)
+                        .on_click(move || {
+                            let txt = edit_ok.get_cloned().text().to_string();
+                            e_ok(InspectorAction::CommitShapeSheetFormula {
+                                cell_name: cn_ok.clone(),
+                                formula: txt,
+                            });
+                        })
+                        .render(ctx);
+                    let e_cx = emit.clone();
+                    Button::ghost("x")
+                        .at(x0 + fw + 40.0, y)
+                        .width(22.0)
+                        .on_click(move || e_cx(InspectorAction::CancelEditShapeSheetCell))
+                        .render(ctx);
+                    y += 32.0;
+                }
+            }
+
+            for row in shapesheet_rows(sh) {
+                if y + 24.0 > max_y {
                     break;
                 }
-                let f = cell.formula.as_deref().unwrap_or("");
-                ctx.add(Node::Text {
-                    rect: Rect::new(rect.x() + pad, y, inner_w, 16.0),
-                    content: format!("{k} = {:?} {f}", cell.val),
-                    style: val_style.clone(),
-                });
-                y += 18.0;
+                let display = if row.formula.is_empty() {
+                    format!("{} = {}", row.name, row.value_text)
+                } else {
+                    format!("{} = {}  [{}]", row.name, row.value_text, row.formula)
+                };
+                let cname = row.name.clone();
+                let e_edit = emit.clone();
+                Button::ghost(display)
+                    .tooltip("Click to edit ShapeSheet formula")
+                    .at(x0, y)
+                    .width(inner_w)
+                    .on_click(move || e_edit(InspectorAction::BeginEditShapeSheetCell(cname.clone())))
+                    .render(ctx);
+                y += 24.0;
             }
         }
     }

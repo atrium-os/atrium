@@ -7,7 +7,6 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use officina_diagram::draw::{draw_page, DrawOptions};
 use officina_diagram::model::{ShapeId, Stencil};
 use officina_diagram::ops::{
     duplicate_selection_ops, group_shapes_ops, reorder_op, ungroup_shape_ops, DiagramOp,
@@ -29,18 +28,18 @@ use crate::canvas::{CanvasOutcome, CanvasState, QuickShapeKind, Tool};
 use crate::clipboard;
 use crate::doc::Doc;
 use crate::frame::FrameEdit;
-use crate::inspector::{self, InspectorAction, INSPECTOR_W};
+use crate::inspector::{self, InspectorAction, InspectorState, INSPECTOR_W};
 use crate::palette::{self, PaletteState};
 use crate::render::{
-    render_display_list, render_overlays, render_page_paper, render_rulers, render_snap_grid,
-    RenderStats, RULER_SIZE,
+    render_display_list_cached, render_overlays, render_page_paper, render_rulers,
+    render_snap_grid, DisplayListCache, RenderStats, RULER_SIZE,
 };
 use crate::stencil_dock::{self, DockAction, DockTab, DOCK_W, TABS_H};
 
 pub const PICKER_SLOT: u64 = 1;
 pub const TOOLBAR_H: f32 = 44.0;
 pub const BANNER_H: f32 = 28.0;
-pub const STATUS_H: f32 = 24.0;
+pub const STATUS_H: f32 = 28.0;
 
 static NEXT_DOC_KEY: AtomicU64 = AtomicU64::new(1);
 
@@ -101,10 +100,14 @@ pub enum Cmd {
     ZoomReset,
     ZoomFit,
     ToggleGrid,
+    ToggleSnap,
     ToggleDock,
     ToggleInspector,
     TogglePalette,
     AddPage,
+    DuplicatePage,
+    DeletePage,
+    ExitGroupEdit,
     DismissNotes,
 }
 
@@ -144,6 +147,9 @@ pub struct DiagramApp {
     pub dock_tab: Rc<Cell<DockTab>>,
     pub active_pack: Rc<Cell<usize>>,
     pub shapesheet_open: Rc<Cell<bool>>,
+    pub inspector_state: Rc<RefCell<InspectorState>>,
+    pub renaming_page: Rc<Cell<Option<usize>>>,
+    pub page_rename_text: Mutable<TextEdit>,
     pub notes_dismissed: Rc<Cell<bool>>,
     pub stencils: Rc<RefCell<Vec<Stencil>>>,
     pub stencil_search: Mutable<TextEdit>,
@@ -151,6 +157,7 @@ pub struct DiagramApp {
     pub password: Mutable<PasswordBar>,
     pub password_text: Mutable<TextEdit>,
     pub closing: Mutable<bool>,
+    pub display_cache: Rc<RefCell<DisplayListCache>>,
     pub last_stats: Rc<Cell<RenderStats>>,
     fonts: Rc<dyn Fonts>,
     doc_key: Rc<Cell<u64>>,
@@ -183,6 +190,8 @@ impl DiagramApp {
         let palette_query = Mutable::with_dirty(TextEdit::new(""), dirty.clone());
         let password = Mutable::with_dirty(PasswordBar::default(), dirty.clone());
         let password_text = Mutable::with_dirty(TextEdit::new(""), dirty.clone());
+        let page_rename_text = Mutable::with_dirty(TextEdit::new(""), dirty.clone());
+        let inspector_state = InspectorState::new(dirty.clone());
         let closing = Mutable::with_dirty(false, dirty.clone());
 
         DiagramApp {
@@ -200,6 +209,9 @@ impl DiagramApp {
             dock_tab: Rc::new(Cell::new(DockTab::Stencils)),
             active_pack: Rc::new(Cell::new(0)),
             shapesheet_open: Rc::new(Cell::new(false)),
+            inspector_state: Rc::new(RefCell::new(inspector_state)),
+            renaming_page: Rc::new(Cell::new(None)),
+            page_rename_text,
             notes_dismissed: Rc::new(Cell::new(false)),
             stencils: Rc::new(RefCell::new(packs)),
             stencil_search,
@@ -207,6 +219,7 @@ impl DiagramApp {
             password,
             password_text,
             closing,
+            display_cache: Rc::new(RefCell::new(DisplayListCache::default())),
             last_stats: Rc::new(Cell::new(RenderStats::default())),
             fonts,
             doc_key: Rc::new(Cell::new(NEXT_DOC_KEY.fetch_add(1, Ordering::Relaxed))),
@@ -232,6 +245,9 @@ impl DiagramApp {
         let old_key = self.doc_key.get();
         crate::decode::clear_doc_cache(old_key);
         self.doc_key.set(NEXT_DOC_KEY.fetch_add(1, Ordering::Relaxed));
+        self.display_cache.borrow_mut().invalidate();
+        self.renaming_page.set(None);
+        self.inspector_state.borrow_mut().clear_edits();
         self.notes_dismissed.set(false);
         let old = std::mem::replace(&mut *self.doc.borrow_mut(), next);
         {
@@ -334,12 +350,13 @@ impl DiagramApp {
             }
             Cmd::Undo => {
                 if self.doc.borrow_mut().undo() {
-                    self.canvas.borrow_mut().selected.clear();
+                    self.prune_selection_after_history();
                     self.changed();
                 }
             }
             Cmd::Redo => {
                 if self.doc.borrow_mut().redo() {
+                    self.prune_selection_after_history();
                     self.changed();
                 }
             }
@@ -518,6 +535,12 @@ impl DiagramApp {
                 drop(cv);
                 self.changed();
             }
+            Cmd::ToggleSnap => {
+                let mut cv = self.canvas.borrow_mut();
+                cv.snap_to_grid = !cv.snap_to_grid;
+                drop(cv);
+                self.changed();
+            }
             Cmd::ToggleDock => {
                 self.dock_open.set(!self.dock_open.get());
                 self.changed();
@@ -539,6 +562,22 @@ impl DiagramApp {
             Cmd::AddPage => {
                 stencil_dock::add_page(&mut self.doc.borrow_mut());
                 self.canvas.borrow_mut().selected.clear();
+                self.renaming_page.set(None);
+                self.changed();
+            }
+            Cmd::DuplicatePage => {
+                let idx = self.doc.borrow().page_idx;
+                self.run_dock_action(DockAction::DuplicatePage(idx));
+            }
+            Cmd::DeletePage => {
+                let idx = self.doc.borrow().page_idx;
+                self.run_dock_action(DockAction::DeletePage(idx));
+            }
+            Cmd::ExitGroupEdit => {
+                let mut cv = self.canvas.borrow_mut();
+                cv.editing_group = None;
+                cv.selected.clear();
+                drop(cv);
                 self.changed();
             }
             Cmd::DismissNotes => {
@@ -546,6 +585,26 @@ impl DiagramApp {
                 self.changed();
             }
         }
+    }
+
+    fn prune_selection_after_history(&self) {
+        let doc = self.doc.borrow();
+        let mut cv = self.canvas.borrow_mut();
+        if let Some(p) = doc.current_page() {
+            cv.selected.retain(|id| p.shape(*id).is_some());
+            if let Some(gid) = cv.editing_group {
+                if p.shape(gid).is_none() {
+                    cv.editing_group = None;
+                }
+            }
+        } else {
+            cv.selected.clear();
+            cv.editing_group = None;
+        }
+        drop(cv);
+        drop(doc);
+        self.inspector_state.borrow_mut().clear_edits();
+        self.renaming_page.set(None);
     }
 
     pub fn set_zoom(&self, z: f64) {
@@ -794,6 +853,8 @@ impl DiagramApp {
             }
             DockAction::SelectPage(idx) => {
                 self.doc.borrow_mut().select_page(idx);
+                self.renaming_page.set(None);
+                self.inspector_state.borrow_mut().clear_edits();
                 let mut cv = self.canvas.borrow_mut();
                 cv.selected.clear();
                 cv.editing_group = None;
@@ -804,26 +865,61 @@ impl DiagramApp {
             }
             DockAction::AddPage => {
                 stencil_dock::add_page(&mut self.doc.borrow_mut());
+                self.renaming_page.set(None);
+                self.inspector_state.borrow_mut().clear_edits();
                 self.canvas.borrow_mut().selected.clear();
             }
             DockAction::RenamePage(idx) => {
-                let mut doc = self.doc.borrow_mut();
-                if let Some(p) = doc.diagram.pages.get(idx).cloned() {
-                    let new_name = format!("{} (Renamed)", p.name);
-                    doc.run(
-                        "Rename Page",
-                        vec![DiagramOp::SetPageMeta {
-                            page_id: p.id,
-                            name: new_name,
-                            width_in: p.width_in,
-                            height_in: p.height_in,
-                            is_background: p.is_background,
-                            back_page: p.back_page,
-                            auto_expand: p.auto_expand,
-                            grid_spacing_in: p.grid_spacing_in,
-                            routing: p.routing,
-                        }],
-                    );
+                let name = self
+                    .doc
+                    .borrow()
+                    .diagram
+                    .pages
+                    .get(idx)
+                    .map(|p| format!("{} (Renamed)", p.name));
+                if let Some(new_name) = name {
+                    let _ = stencil_dock::rename_page(&mut self.doc.borrow_mut(), idx, &new_name);
+                }
+            }
+            DockAction::BeginRenamePage(idx) => {
+                if let Some(name) = self
+                    .doc
+                    .borrow()
+                    .diagram
+                    .pages
+                    .get(idx)
+                    .map(|p| p.name.clone())
+                {
+                    self.page_rename_text.set(TextEdit::new(&name));
+                    self.renaming_page.set(Some(idx));
+                }
+            }
+            DockAction::RenamePageTo(idx, new_name) => {
+                self.renaming_page.set(None);
+                let _ = stencil_dock::rename_page(&mut self.doc.borrow_mut(), idx, &new_name);
+            }
+            DockAction::CancelRenamePage => {
+                self.renaming_page.set(None);
+            }
+            DockAction::DuplicatePage(idx) => {
+                self.renaming_page.set(None);
+                if stencil_dock::duplicate_page(&mut self.doc.borrow_mut(), idx).is_some() {
+                    let mut cv = self.canvas.borrow_mut();
+                    cv.selected.clear();
+                    cv.editing_group = None;
+                    cv.text_edit = None;
+                }
+            }
+            DockAction::DeletePage(idx) => {
+                self.renaming_page.set(None);
+                if stencil_dock::delete_page(&mut self.doc.borrow_mut(), idx) {
+                    let mut cv = self.canvas.borrow_mut();
+                    cv.selected.clear();
+                    cv.editing_group = None;
+                    cv.text_edit = None;
+                    if let Some(p) = self.doc.borrow().current_page() {
+                        cv.camera.fit_page(p.width_in, p.height_in);
+                    }
                 }
             }
             DockAction::MovePageLeft(idx) => {
@@ -914,7 +1010,10 @@ impl DiagramApp {
     pub fn run_inspector_action(&self, action: InspectorAction) {
         let sel = self.canvas.borrow().selected.clone();
         let mut ss = self.shapesheet_open.get();
-        let changed = inspector::apply_action(&mut self.doc.borrow_mut(), &sel, action, &mut ss);
+        let mut ist = self.inspector_state.borrow_mut();
+        let changed =
+            inspector::apply_action(&mut self.doc.borrow_mut(), &sel, action, &mut ss, Some(&mut ist));
+        drop(ist);
         self.shapesheet_open.set(ss);
         if changed {
             self.changed();
@@ -1009,7 +1108,12 @@ impl DiagramApp {
         // 4. Global diagram shortcuts.
         match key {
             Key::Escape => {
-                if self.canvas.borrow_mut().cancel_active(&mut self.doc.borrow_mut()) {
+                if self.renaming_page.take().is_some() {
+                    self.changed();
+                } else if self.inspector_state.borrow().is_editing() {
+                    self.inspector_state.borrow_mut().clear_edits();
+                    self.changed();
+                } else if self.canvas.borrow_mut().cancel_active(&mut self.doc.borrow_mut()) {
                     self.changed();
                 }
             }
@@ -1275,8 +1379,8 @@ impl View for DiagramApp {
             radius: 0.0,
         });
 
-        // Render in strict z-order: page paper -> snap grid -> diagram shapes/connectors -> overlays -> rulers.
-        {
+        // Render in strict z-order: page paper -> snap grid -> cached/culled diagram shapes -> overlays -> rulers.
+        let editing_group_info: Option<(String, String)> = {
             let doc_ref = self.doc.borrow();
             let cv = self.canvas.borrow();
             let cam = cv.camera;
@@ -1287,23 +1391,46 @@ impl View for DiagramApp {
                     render_snap_grid(ctx, page, &cam, &mut grid_stats);
                 }
             }
-            let draw_opts = DrawOptions {
-                page_fill: None,
-                ..DrawOptions::default()
-            };
-            let items = draw_page(&doc_ref.diagram, doc_ref.page_idx, self.fonts.as_ref(), &draw_opts);
-            let mut stats =
-                render_display_list(ctx, &doc_ref.diagram, self.doc_key.get(), &items, &cam);
+            let mut cache = self.display_cache.borrow_mut();
+            let (items, aabbs, cache_hit) = cache.get_or_build(
+                self.doc_key.get(),
+                &doc_ref.diagram,
+                doc_ref.page_idx,
+                doc_ref.generation,
+                self.fonts.as_ref(),
+            );
+            let mut stats = render_display_list_cached(
+                ctx,
+                &doc_ref.diagram,
+                self.doc_key.get(),
+                items,
+                aabbs,
+                &cam,
+            );
+            drop(cache);
+            stats.cache_hit = cache_hit;
             stats.grid_fills = grid_stats.grid_fills;
             stats.fills_emitted = stats.fills_emitted.saturating_add(grid_stats.fills_emitted);
+            stats.canvas_ops_emitted = stats
+                .canvas_ops_emitted
+                .saturating_add(grid_stats.fills_emitted);
+            let mut group_info = None;
             if let Some(page) = doc_ref.current_page() {
                 let caret_screen = cv.text_edit.as_ref().and_then(|ed| ed.caret_screen(page, &cam));
                 let ov = cv.overlay_state(caret_screen);
                 render_overlays(ctx, page, &cam, &ov);
                 render_rulers(ctx, page, &cam, canvas_outer);
+                if let Some(gid) = cv.editing_group {
+                    let gname = page
+                        .shape(gid)
+                        .map(|s| s.name.clone())
+                        .unwrap_or_else(|| format!("Group.{gid}"));
+                    group_info = Some((page.name.clone(), gname));
+                }
             }
             self.last_stats.set(stats);
-        }
+            group_info
+        };
 
         // Transparent interactive hit-catcher above canvas content with a stable key so
         // focus/drag survive scene changes and pointer events always reach the canvas.
@@ -1314,12 +1441,28 @@ impl View for DiagramApp {
             radius: 0.0,
         });
         ctx.focusable(canvas_node);
-        if !self.palette.borrow().open && !self.password.get_cloned().open && !ui.asking {
+        let modal_or_inline_editing = self.palette.borrow().open
+            || self.password.get_cloned().open
+            || ui.asking
+            || self.renaming_page.get().is_some()
+            || self.inspector_state.borrow().is_editing();
+        if !modal_or_inline_editing {
             ctx.autofocus(canvas_node);
         }
         {
             let app_drag = self.clone();
             ctx.on_drag_local(canvas_node, move |phase, local_pt| {
+                let mut cleared_inline = false;
+                if matches!(phase, pergola::interaction::DragPhase::Start) {
+                    if app_drag.renaming_page.take().is_some() {
+                        cleared_inline = true;
+                    }
+                    let mut ist = app_drag.inspector_state.borrow_mut();
+                    if ist.is_editing() {
+                        ist.clear_edits();
+                        cleared_inline = true;
+                    }
+                }
                 let pt = Point::new(local_pt.x + viewport.x(), local_pt.y + viewport.y());
                 let mods = app_drag.last_mods.get();
                 let outcome = app_drag
@@ -1329,6 +1472,7 @@ impl View for DiagramApp {
                 match outcome {
                     CanvasOutcome::OpenUri(url) => app_drag.open_uri(&url),
                     CanvasOutcome::Changed => app_drag.changed(),
+                    CanvasOutcome::None if cleared_inline => app_drag.changed(),
                     CanvasOutcome::None => {}
                 }
             });
@@ -1381,11 +1525,46 @@ impl View for DiagramApp {
             });
         }
 
+        // 5b. In-group editing breadcrumb bar (above canvas hit-catcher so Exit button is clickable).
+        if let Some((page_name, group_name)) = editing_group_info {
+            let bar_w = (viewport.w() - 24.0).min(380.0).max(180.0);
+            let bar_r = Rect::new(viewport.x() + 12.0, viewport.y() + 8.0, bar_w, 28.0);
+            ctx.add(Node::Rect {
+                rect: bar_r,
+                fill: t.bg_elevated(),
+                radius: radius::MD,
+            });
+            ctx.add(Node::Text {
+                rect: Rect::new(bar_r.x() + 10.0, bar_r.y() + 6.0, (bar_w - 118.0).max(60.0), 16.0),
+                content: format!("{page_name} > {group_name}"),
+                style: TextStyle {
+                    family: font::SANS.into(),
+                    size: type_size::XS,
+                    weight: Weight::Semibold,
+                    color: crate::render::rgb(0x7C3AED),
+                },
+            });
+            let actions = self.ui_actions.clone();
+            let dirty = self.dirty_flag.clone();
+            Button::secondary("Exit Group (Esc)")
+                .at(bar_r.x() + bar_w - 106.0, bar_r.y() + 2.0)
+                .width(102.0)
+                .on_click(move || {
+                    actions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(UiAction::Cmd(Cmd::ExitGroupEdit));
+                    dirty.store(true, Ordering::Release);
+                })
+                .render(ctx);
+        }
+
         // 6. Right-hand Contextual Inspector Panel.
         if inspector_open {
             let insp_rect = Rect::new(win_w - INSPECTOR_W, content_top, INSPECTOR_W, content_h);
             let doc_ref = self.doc.borrow();
             let sel = self.canvas.borrow().selected.clone();
+            let ist = self.inspector_state.borrow().clone();
             let actions = self.ui_actions.clone();
             let dirty = self.dirty_flag.clone();
             inspector::render_inspector(
@@ -1394,6 +1573,7 @@ impl View for DiagramApp {
                 doc_ref.current_page(),
                 &sel,
                 self.shapesheet_open.get(),
+                &ist,
                 move |ia| {
                     actions
                         .lock()
@@ -1410,11 +1590,16 @@ impl View for DiagramApp {
             let doc_ref = self.doc.borrow();
             let actions = self.ui_actions.clone();
             let dirty = self.dirty_flag.clone();
+            let renaming = self
+                .renaming_page
+                .get()
+                .map(|idx| (idx, self.page_rename_text.clone()));
             stencil_dock::render_page_tabs(
                 ctx,
                 tabs_rect,
                 &doc_ref.diagram.pages,
                 doc_ref.page_idx,
+                renaming,
                 move |da| {
                     actions
                         .lock()
@@ -1425,7 +1610,7 @@ impl View for DiagramApp {
             );
         }
 
-        // 8. Bottom Status Bar.
+        // 8. Bottom Status Bar (Zoom %, Grid/Snap toggles, Shape/Selection counts, Cursor, Status).
         let status_rect = Rect::new(0.0, win_h - STATUS_H, win_w, STATUS_H);
         ctx.add(Node::Rect {
             rect: status_rect,
@@ -1438,23 +1623,85 @@ impl View for DiagramApp {
             width: 1.0,
             color: t.border_default(),
         });
-        let status_line = {
+        let (zoom_pct, show_grid, snap_to_grid, status_summary) = {
             let d = self.doc.borrow();
             let cv = self.canvas.borrow();
             let pct = (cv.camera.zoom * 100.0).round() as i32;
             let dirty_mark = if d.dirty { "*" } else { "" };
-            format!(
-                "{dirty_mark}{} | {pct}% | Cursor ({:.2} in, {:.2} in) | Notes: {} | {}",
+            let shape_count = d.current_page().map_or(0, |p| p.shapes.len());
+            let sel_count = cv.selected.len();
+            let summary = format!(
+                "{dirty_mark}{} | Shapes: {shape_count} | Sel: {sel_count} | Cursor ({:.2} in, {:.2} in) | Notes: {} | {}",
                 d.name,
                 cv.cursor_in.0,
                 cv.cursor_in.1,
                 d.notes.len(),
                 d.status
-            )
+            );
+            (pct, cv.show_grid, cv.snap_to_grid, summary)
         };
+        let mut sx = 8.0;
+        let sy = status_rect.y() + 2.0;
+
+        // Zoom percentage readout button (resets to 100% on click).
+        let a_zr = self.ui_actions.clone();
+        let d_zr = self.dirty_flag.clone();
+        Button::secondary(format!("{zoom_pct}%"))
+            .tooltip("Zoom percentage (click to reset to 100%)")
+            .at(sx, sy)
+            .width(56.0)
+            .on_click(move || {
+                a_zr.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(UiAction::Cmd(Cmd::ZoomReset));
+                d_zr.store(true, Ordering::Release);
+            })
+            .render(ctx);
+        sx += 60.0;
+
+        // Grid toggle button.
+        let a_gr = self.ui_actions.clone();
+        let d_gr = self.dirty_flag.clone();
+        (if show_grid {
+            Button::primary("Grid: On")
+        } else {
+            Button::secondary("Grid: Off")
+        })
+        .tooltip("Toggle snap grid visibility")
+        .at(sx, sy)
+        .width(68.0)
+        .on_click(move || {
+            a_gr.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(UiAction::Cmd(Cmd::ToggleGrid));
+            d_gr.store(true, Ordering::Release);
+        })
+        .render(ctx);
+        sx += 72.0;
+
+        // Snap toggle button.
+        let a_sn = self.ui_actions.clone();
+        let d_sn = self.dirty_flag.clone();
+        (if snap_to_grid {
+            Button::primary("Snap: On")
+        } else {
+            Button::secondary("Snap: Off")
+        })
+        .tooltip("Toggle snap to grid")
+        .at(sx, sy)
+        .width(72.0)
+        .on_click(move || {
+            a_sn.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(UiAction::Cmd(Cmd::ToggleSnap));
+            d_sn.store(true, Ordering::Release);
+        })
+        .render(ctx);
+        sx += 80.0;
+
         ctx.add(Node::Text {
-            rect: Rect::new(10.0, status_rect.y() + 5.0, (win_w - 20.0).max(80.0), 16.0),
-            content: status_line,
+            rect: Rect::new(sx, status_rect.y() + 6.0, (win_w - sx - 10.0).max(80.0), 16.0),
+            content: status_summary,
             style: TextStyle {
                 family: font::SANS.into(),
                 size: type_size::XS,

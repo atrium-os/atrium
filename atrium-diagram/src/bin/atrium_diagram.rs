@@ -78,7 +78,7 @@ fn read_all(f: &mut File, max: u64) -> io::Result<Vec<u8>> {
 
 fn save_name(name: &str, format: Format) -> String {
     let ext = match format {
-        Format::Native | Format::Other => "odiagram",
+        Format::Native | Format::Vdx | Format::Other => "odiagram",
         Format::Stencil => "ostencil",
         Format::Vsdx => "vsdx",
         Format::Vssx => "vssx",
@@ -613,7 +613,7 @@ fn main() {
                             kind: Kind::File,
                             extensions: [
                                 "odiagram", "ostencil", "vsdx", "vssx", "vstx", "vsdm", "vssm",
-                                "vstm", "odg", "svg",
+                                "vstm", "vdx", "odg", "svg",
                             ]
                             .map(String::from)
                             .to_vec(),

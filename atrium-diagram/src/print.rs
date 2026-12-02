@@ -113,8 +113,17 @@ pub fn render_pdf_with_stats(
         page_indices: None,
     };
 
+    // Verbatim pass-through for JPEG (`image/jpeg`) avoids unnecessary CPU decode so
+    // `officina-pdf` embeds the original bytes directly with `/Filter /DCTDecode`.
+    let mut jpeg_raw: HashMap<MediaId, &[u8]> = HashMap::new();
     let mut decoded: HashMap<MediaId, crate::decode::Pixels> = HashMap::new();
     for item in &diagram.media {
+        if item.mime.eq_ignore_ascii_case("image/jpeg")
+            || item.mime.eq_ignore_ascii_case("image/jpg")
+        {
+            jpeg_raw.insert(item.id, item.bytes.as_slice());
+            continue;
+        }
         let tw = if item.natural_w > 0 { item.natural_w } else { 1024 };
         let th = if item.natural_h > 0 { item.natural_h } else { 1024 };
         if let Some(px) = crate::decode::decode_picture(&item.bytes, tw, th) {
@@ -122,6 +131,9 @@ pub fn render_pdf_with_stats(
         }
     }
     let media_lookup = |mid: MediaId| {
+        if let Some(&bytes) = jpeg_raw.get(&mid) {
+            return Some(MediaPayload::Encoded(bytes));
+        }
         decoded.get(&mid).map(|p| MediaPayload::Rgba {
             width: p.width,
             height: p.height,

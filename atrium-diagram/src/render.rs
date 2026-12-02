@@ -17,10 +17,12 @@
 use std::sync::Arc;
 
 use fresco_protocol::{FillPaint, FillParams, FILL_MAX_COORD};
-use officina_diagram::draw::{dash_lengths_pt, DrawItem, DrawPaint};
+use officina_diagram::draw::{dash_lengths_pt, draw_page, DrawItem, DrawOptions, DrawPaint};
 use officina_diagram::geom::{apply, mul, shape_to_parent, Affine2D, FillRule, PathStep};
-use officina_diagram::model::{Diagram, LineCap, LineJoin, Page, Rgba, ShapeId};
+use officina_diagram::model::{Diagram, GeomRow, LineCap, LineJoin, Page, Rgba, Shape, ShapeId};
+use officina_diagram::routing;
 use officina_diagram::units::PT_PER_IN;
+use officina_text::layout::Fonts;
 use officina_text::paint::Item as TextPaintItem;
 use pergola::geom::{Axis, Point, Rect};
 use pergola::glyphs::Glyph as PGlyph;
@@ -45,6 +47,9 @@ pub const TURN_MIN_DET: f32 = 1.0 / 4096.0;
 pub const TURN_MAX: f32 = 64.0;
 /// Ruler thickness in logical px.
 pub const RULER_SIZE: f32 = 22.0;
+/// Hard per-frame budget for canvas scene ops (leaves >= 1,000 ops headroom for UI
+/// chrome so total resident Fresco ops stay strictly `< 8,000`, spec §8).
+pub const MAX_CANVAS_OPS: usize = 7_000;
 
 /// Converts sRGB `0xRRGGBBAA` to Pergola linear [`Color`].
 pub fn rgba(c: Rgba) -> Color {
@@ -194,6 +199,155 @@ pub struct RenderStats {
     pub max_isolate_depth: u32,
     pub flattened_groups: usize,
     pub grid_fills: usize,
+    pub canvas_ops_emitted: usize,
+    pub cache_hit: bool,
+}
+
+/// Cached `DrawItem` display list + precomputed page-point AABBs for a single page.
+///
+/// Reused across pure pan/zoom frames (invalidated only on `doc_key`, `page_idx`,
+/// or `doc.generation` change) so 2,000-shape pan/zoom frames skip `draw_page`
+/// completely and viewport-cull in sub-millisecond time.
+#[derive(Default)]
+pub struct DisplayListCache {
+    pub valid: bool,
+    pub doc_key: u64,
+    pub page_idx: usize,
+    pub generation: u64,
+    pub items: Vec<DrawItem>,
+    pub item_aabbs: Vec<Option<[f64; 4]>>,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+impl DisplayListCache {
+    /// Returns cached `(items, item_aabbs)` and whether it was a cache hit, rebuilding
+    /// only when `(doc_key, page_idx, generation)` changed.
+    pub fn get_or_build(
+        &mut self,
+        doc_key: u64,
+        doc: &Diagram,
+        page_idx: usize,
+        generation: u64,
+        fonts: &dyn Fonts,
+    ) -> (&[DrawItem], &[Option<[f64; 4]>], bool) {
+        if self.valid
+            && self.doc_key == doc_key
+            && self.page_idx == page_idx
+            && self.generation == generation
+        {
+            self.hits = self.hits.saturating_add(1);
+            return (&self.items, &self.item_aabbs, true);
+        }
+        let draw_opts = DrawOptions {
+            page_fill: None,
+            ..DrawOptions::default()
+        };
+        self.items = draw_page(doc, page_idx, fonts, &draw_opts);
+        self.item_aabbs = self.items.iter().map(draw_item_aabb_pt).collect();
+        self.valid = true;
+        self.doc_key = doc_key;
+        self.page_idx = page_idx;
+        self.generation = generation;
+        self.misses = self.misses.saturating_add(1);
+        (&self.items, &self.item_aabbs, false)
+    }
+
+    pub fn invalidate(&mut self) {
+        self.valid = false;
+        self.generation = 0;
+        self.items.clear();
+        self.item_aabbs.clear();
+    }
+}
+
+fn draw_item_aabb_pt(item: &DrawItem) -> Option<[f64; 4]> {
+    match item {
+        DrawItem::Path { steps, stroke, .. } => {
+            let mut b = steps_aabb(steps)?;
+            let pad = stroke.as_ref().map_or(2.0, |s| s.width_pt * 2.0 + 2.0);
+            b[0] -= pad;
+            b[1] -= pad;
+            b[2] += pad;
+            b[3] += pad;
+            Some(b)
+        }
+        DrawItem::Image { xf, w_pt, h_pt, .. } => {
+            let mut x0 = f64::INFINITY;
+            let mut y0 = f64::INFINITY;
+            let mut x1 = f64::NEG_INFINITY;
+            let mut y1 = f64::NEG_INFINITY;
+            for (lx, ly) in [(0.0, 0.0), (*w_pt, 0.0), (*w_pt, *h_pt), (0.0, *h_pt)] {
+                let (px, py) = apply(xf, lx, ly);
+                if px.is_finite() && py.is_finite() {
+                    x0 = x0.min(px);
+                    y0 = y0.min(py);
+                    x1 = x1.max(px);
+                    y1 = y1.max(py);
+                }
+            }
+            (x0.is_finite() && x1.is_finite()).then_some([x0, y0, x1, y1])
+        }
+        DrawItem::Text { xf, items, .. } => {
+            let mut x0 = f64::INFINITY;
+            let mut y0 = f64::INFINITY;
+            let mut x1 = f64::NEG_INFINITY;
+            let mut y1 = f64::NEG_INFINITY;
+            let mut push = |lx: f64, ly: f64| {
+                let (px, py) = apply(xf, lx, ly);
+                if px.is_finite() && py.is_finite() {
+                    x0 = x0.min(px);
+                    y0 = y0.min(py);
+                    x1 = x1.max(px);
+                    y1 = y1.max(py);
+                }
+            };
+            for ti in items {
+                match ti {
+                    TextPaintItem::Glyphs(r) => {
+                        let rx = r.x as f64;
+                        let ry = r.y as f64;
+                        let sz = (r.size as f64).max(1.0);
+                        let max_dx = r
+                            .glyphs
+                            .iter()
+                            .map(|g| g.x as f64)
+                            .fold(0.0f64, f64::max)
+                            + sz * 2.0;
+                        push(rx, ry - sz * 1.2);
+                        push(rx + max_dx, ry + sz * 0.5);
+                    }
+                    TextPaintItem::Rect { x, y, w, h, .. } => {
+                        let (rx, ry, rw, rh) = (*x as f64, *y as f64, *w as f64, *h as f64);
+                        push(rx, ry);
+                        push(rx + rw, ry);
+                        push(rx + rw, ry + rh);
+                        push(rx, ry + rh);
+                    }
+                    _ => {}
+                }
+            }
+            (x0.is_finite() && x1.is_finite()).then_some([x0 - 16.0, y0 - 16.0, x1 + 16.0, y1 + 16.0])
+        }
+        DrawItem::PushGroup { .. } | DrawItem::PopGroup => None,
+    }
+}
+
+/// Interactive handle kind on a selected 1D connector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectorHandleKind {
+    Begin,
+    End,
+    ManualWaypoint(usize),
+    SegmentMidpoint(usize),
+}
+
+/// One draggable handle on a selected 1D connector.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConnectorHandle {
+    pub kind: ConnectorHandleKind,
+    pub page_in: (f64, f64),
+    pub screen: Point,
 }
 
 /// Smart guide line rendered during interactive dragging (`vertical == true` -> X line).
@@ -212,6 +366,7 @@ pub struct OverlayState {
     pub editing_group: Option<ShapeId>,
     pub show_ports: bool,
     pub hover_port: Option<(ShapeId, usize)>,
+    pub hover_dynamic_shape: Option<ShapeId>,
     pub smart_guides: Vec<SmartGuide>,
     pub marquee: Option<(Point, Point)>,
     pub live_connector_pts: Vec<(f64, f64)>,
@@ -221,12 +376,42 @@ pub struct OverlayState {
 }
 
 struct GroupFrame {
+    opacity: f32,
+    wants_stack: bool,
     emitted_stack: bool,
     prev_alpha: f32,
 }
 
+fn ensure_pending_groups(
+    ctx: &mut Ctx,
+    viewport: Rect,
+    group_stack: &mut [GroupFrame],
+    isolate_depth: &mut u32,
+    stats: &mut RenderStats,
+) {
+    for frame in group_stack.iter_mut() {
+        if frame.wants_stack && !frame.emitted_stack {
+            let mut stack = Node::stack(Axis::Vertical, viewport, 0.0);
+            if let Node::Stack {
+                opacity: ref mut st_op,
+                isolate: ref mut st_iso,
+                ..
+            } = stack
+            {
+                *st_op = frame.opacity;
+                *st_iso = true;
+            }
+            ctx.push(stack);
+            frame.emitted_stack = true;
+            *isolate_depth = isolate_depth.saturating_add(1);
+            stats.max_isolate_depth = stats.max_isolate_depth.max(*isolate_depth);
+            stats.canvas_ops_emitted = stats.canvas_ops_emitted.saturating_add(1);
+        }
+    }
+}
+
 /// Emits Pergola scene nodes for `items` into `ctx`, strictly enforcing all
-/// 6 Fresco rendering rules (§6.2).
+/// 6 Fresco rendering rules (§6.2) and the §8 `< 8,000` resident-op budget.
 pub fn render_display_list(
     ctx: &mut Ctx,
     doc: &Diagram,
@@ -234,9 +419,25 @@ pub fn render_display_list(
     items: &[DrawItem],
     cam: &Camera,
 ) -> RenderStats {
+    let aabbs: Vec<Option<[f64; 4]>> = items.iter().map(draw_item_aabb_pt).collect();
+    render_display_list_cached(ctx, doc, doc_key, items, &aabbs, cam)
+}
+
+/// Emits Pergola scene nodes for cached `(items, item_aabbs)`, culling off-screen
+/// primitives before emitting any `Node::Fill` / `Node::Glyphs` / `Node::Image` /
+/// `Node::Stack` and enforcing `MAX_CANVAS_OPS` (`< 8,000` total resident ops).
+pub fn render_display_list_cached(
+    ctx: &mut Ctx,
+    doc: &Diagram,
+    doc_key: u64,
+    items: &[DrawItem],
+    item_aabbs: &[Option<[f64; 4]>],
+    cam: &Camera,
+) -> RenderStats {
     let mut stats = RenderStats::default();
     let vis = cam.visible_pt_bounds(64.0);
     let base_xf = cam.pt_to_screen_xform();
+    let k = cam.px_per_pt();
     let clip_rect = [
         cam.viewport.x(),
         cam.viewport.y(),
@@ -246,35 +447,29 @@ pub fn render_display_list(
 
     let mut faces: Option<Option<&Faces>> = None;
     let mut isolate_depth: u32 = 0;
+    let mut planned_isolate_depth: u32 = 0;
     let mut eff_alpha: f32 = 1.0;
     let mut group_stack: Vec<GroupFrame> = Vec::new();
 
-    for item in items {
+    for (idx, item) in items.iter().enumerate() {
+        let pre_aabb = item_aabbs.get(idx).copied().flatten();
         match item {
             DrawItem::PushGroup { opacity, .. } => {
                 let op = opacity.clamp(0.0, 1.0);
-                if isolate_depth < MAX_SAFE_ISOLATE_DEPTH {
-                    let mut stack = Node::stack(Axis::Vertical, cam.viewport, 0.0);
-                    if let Node::Stack {
-                        opacity: ref mut st_op,
-                        isolate: ref mut st_iso,
-                        ..
-                    } = stack
-                    {
-                        *st_op = op;
-                        *st_iso = true;
-                    }
-                    ctx.push(stack);
-                    isolate_depth = isolate_depth.saturating_add(1);
-                    stats.max_isolate_depth = stats.max_isolate_depth.max(isolate_depth);
+                if planned_isolate_depth < MAX_SAFE_ISOLATE_DEPTH {
+                    planned_isolate_depth = planned_isolate_depth.saturating_add(1);
                     group_stack.push(GroupFrame {
-                        emitted_stack: true,
+                        opacity: op,
+                        wants_stack: true,
+                        emitted_stack: false,
                         prev_alpha: eff_alpha,
                     });
                 } else {
                     // Rule 3: Flatten excess group opacity into leaf alpha so
                     // isolated/mask depth NEVER reaches `ISOLATE_DEPTH = 4`.
                     group_stack.push(GroupFrame {
+                        opacity: op,
+                        wants_stack: false,
                         emitted_stack: false,
                         prev_alpha: eff_alpha,
                     });
@@ -284,6 +479,9 @@ pub fn render_display_list(
             }
             DrawItem::PopGroup => {
                 if let Some(frame) = group_stack.pop() {
+                    if frame.wants_stack {
+                        planned_isolate_depth = planned_isolate_depth.saturating_sub(1);
+                    }
                     if frame.emitted_stack {
                         ctx.pop();
                         isolate_depth = isolate_depth.saturating_sub(1);
@@ -298,16 +496,39 @@ pub fn render_display_list(
                 stroke,
                 ..
             } => {
-                let pad_pt = stroke.as_ref().map_or(2.0, |s| s.width_pt * 2.0 + 2.0);
-                let Some(bbox) = steps_aabb(steps) else {
+                if stats.canvas_ops_emitted >= MAX_CANVAS_OPS {
+                    stats.paths_culled = stats.paths_culled.saturating_add(1);
+                    continue;
+                }
+                let Some(padded_bbox) = pre_aabb.or_else(|| {
+                    let mut b = steps_aabb(steps)?;
+                    let pad = stroke.as_ref().map_or(2.0, |s| s.width_pt * 2.0 + 2.0);
+                    b[0] -= pad;
+                    b[1] -= pad;
+                    b[2] += pad;
+                    b[3] += pad;
+                    Some(b)
+                }) else {
                     continue;
                 };
                 // Spatial frustum culling (Rule 2): off-screen shapes emit zero Fresco nodes.
-                if bbox[2] + pad_pt < vis[0]
-                    || bbox[0] - pad_pt > vis[2]
-                    || bbox[3] + pad_pt < vis[1]
-                    || bbox[1] - pad_pt > vis[3]
+                if padded_bbox[2] < vis[0]
+                    || padded_bbox[0] > vis[2]
+                    || padded_bbox[3] < vis[1]
+                    || padded_bbox[1] > vis[3]
                 {
+                    stats.paths_culled = stats.paths_culled.saturating_add(1);
+                    continue;
+                }
+                let Some(bbox) = steps_aabb(steps) else {
+                    continue;
+                };
+                let span_x = bbox[2] - bbox[0];
+                let span_y = bbox[3] - bbox[1];
+                let screen_w = span_x * k;
+                let screen_h = span_y * k;
+                // Skip invisible sub-pixel specks when zoomed far out.
+                if screen_w < 0.75 && screen_h < 0.75 {
                     stats.paths_culled = stats.paths_culled.saturating_add(1);
                     continue;
                 }
@@ -315,8 +536,6 @@ pub fn render_display_list(
                 // Rule 2: keep `FillParams.points` in bounded local coordinates shifted
                 // to the path's own origin (or viewport-clipped if the path span exceeds
                 // `SAFE_LOCAL_COORD`), and carry the composed affine in `FillParams.transform`.
-                let span_x = bbox[2] - bbox[0];
-                let span_y = bbox[3] - bbox[1];
                 let (work_steps, origin_x, origin_y) =
                     if span_x > SAFE_LOCAL_COORD || span_y > SAFE_LOCAL_COORD {
                         stats.paths_clipped = stats.paths_clipped.saturating_add(1);
@@ -327,7 +546,8 @@ pub fn render_display_list(
                         (steps.clone(), bbox[0], bbox[1])
                     };
 
-                let local_bbox = steps_aabb(&work_steps).unwrap_or([origin_x, origin_y, origin_x, origin_y]);
+                let local_bbox =
+                    steps_aabb(&work_steps).unwrap_or([origin_x, origin_y, origin_x, origin_y]);
                 let local_max_span = (local_bbox[2] - origin_x)
                     .abs()
                     .max((local_bbox[3] - origin_y).abs())
@@ -365,7 +585,6 @@ pub fn render_display_list(
                 }
 
                 // Composed local-to-window affine (f64 -> f32) for `FillParams.transform`.
-                let k = cam.px_per_pt();
                 let s_eff = k / local_scale;
                 let tx = cam.origin_x + origin_x * k;
                 let ty = cam.origin_y + origin_y * k;
@@ -375,43 +594,69 @@ pub fn render_display_list(
                 if *fill_rule == FillRule::EvenOdd {
                     sh = sh.even_odd();
                 }
-                if let Some(fp) = fill {
+                let has_fill = if let Some(fp) = fill {
                     if let Some(p) = convert_paint(fp, origin_x, origin_y, local_scale) {
                         sh = sh.fill(p);
+                        true
+                    } else {
+                        false
                     }
-                }
+                } else {
+                    false
+                };
+                // When zoomed far out on dense diagrams (tiny filled boxes < 6 px, or nearing op cap),
+                // drop redundant hairline strokes on filled shapes to keep resident ops well under 8,000.
+                let drop_tiny_stroke = has_fill
+                    && (screen_w.max(screen_h) < 6.0
+                        || stats.canvas_ops_emitted + 2_000 >= MAX_CANVAS_OPS);
                 if let Some(st) = stroke {
-                    let min_local_w = (0.75 / s_eff.max(1e-6)).max(0.05);
-                    let w_local = (st.width_pt * local_scale).max(min_local_w) as f32;
-                    let mut pst = PStroke::new(Paint::Solid(rgba(st.color)), w_local);
-                    pst.cap = match st.cap {
-                        LineCap::Butt => Cap::Butt,
-                        LineCap::Round => Cap::Round,
-                        LineCap::Square => Cap::Square,
-                    };
-                    pst.join = match st.join {
-                        LineJoin::Miter => Join::Miter,
-                        LineJoin::Round => Join::Round,
-                        LineJoin::Bevel => Join::Bevel,
-                    };
-                    pst.miter_limit = st.miter_limit.clamp(1.0, 32.0) as f32;
-                    if let Some((lens, phase)) = dash_lengths_pt(&st.dash, st.width_pt) {
-                        let scaled: Vec<f32> = lens
-                            .into_iter()
-                            .map(|v| ((v * local_scale) as f32).max(0.1))
-                            .collect();
-                        if !scaled.is_empty() {
-                            pst.dash = Some((scaled, (phase * local_scale) as f32));
+                    if !drop_tiny_stroke {
+                        let min_local_w = (0.75 / s_eff.max(1e-6)).max(0.05);
+                        let w_local = (st.width_pt * local_scale).max(min_local_w) as f32;
+                        let mut pst = PStroke::new(Paint::Solid(rgba(st.color)), w_local);
+                        pst.cap = match st.cap {
+                            LineCap::Butt => Cap::Butt,
+                            LineCap::Round => Cap::Round,
+                            LineCap::Square => Cap::Square,
+                        };
+                        pst.join = match st.join {
+                            LineJoin::Miter => Join::Miter,
+                            LineJoin::Round => Join::Round,
+                            LineJoin::Bevel => Join::Bevel,
+                        };
+                        pst.miter_limit = st.miter_limit.clamp(1.0, 32.0) as f32;
+                        if let Some((lens, phase)) = dash_lengths_pt(&st.dash, st.width_pt) {
+                            let scaled: Vec<f32> = lens
+                                .into_iter()
+                                .map(|v| ((v * local_scale) as f32).max(0.1))
+                                .collect();
+                            if !scaled.is_empty() {
+                                pst.dash = Some((scaled, (phase * local_scale) as f32));
+                            }
                         }
+                        sh = sh.stroke(pst);
                     }
-                    sh = sh.stroke(pst);
                 }
 
-                for mut fp in sh.fills() {
+                let fills = sh.fills();
+                if !fills.is_empty() {
+                    ensure_pending_groups(
+                        ctx,
+                        cam.viewport,
+                        &mut group_stack,
+                        &mut isolate_depth,
+                        &mut stats,
+                    );
+                }
+                for mut fp in fills {
+                    if stats.canvas_ops_emitted >= MAX_CANVAS_OPS {
+                        break;
+                    }
                     fp.clip = Some(clip_rect);
                     if normalize_fill_bounds(&mut fp) && fp.validate().is_ok() {
                         ctx.add(Node::Fill(Arc::new(fp)));
                         stats.fills_emitted = stats.fills_emitted.saturating_add(1);
+                        stats.canvas_ops_emitted = stats.canvas_ops_emitted.saturating_add(1);
                     }
                 }
             }
@@ -423,6 +668,14 @@ pub fn render_display_list(
                 crop,
                 ..
             } => {
+                if stats.canvas_ops_emitted >= MAX_CANVAS_OPS {
+                    continue;
+                }
+                if let Some(b) = pre_aabb {
+                    if b[2] < vis[0] || b[0] > vis[2] || b[3] < vis[1] || b[1] > vis[3] {
+                        continue;
+                    }
+                }
                 // Rule 6: viewport-clipped rotated/cropped raster image capped at <= 4096x4096.
                 let screen_xf = mul(&base_xf, xf);
                 if let Some((dst_rect, img)) = crate::decode::render_image_clipped(
@@ -436,13 +689,29 @@ pub fn render_display_list(
                     cam.viewport,
                     eff_alpha,
                 ) {
+                    ensure_pending_groups(
+                        ctx,
+                        cam.viewport,
+                        &mut group_stack,
+                        &mut isolate_depth,
+                        &mut stats,
+                    );
                     ctx.add(Node::Image {
                         rect: dst_rect,
                         image: img,
                     });
+                    stats.canvas_ops_emitted = stats.canvas_ops_emitted.saturating_add(1);
                 }
             }
             DrawItem::Text { xf, items: titems, .. } => {
+                if stats.canvas_ops_emitted >= MAX_CANVAS_OPS {
+                    continue;
+                }
+                if let Some(b) = pre_aabb {
+                    if b[2] < vis[0] || b[0] > vis[2] || b[3] < vis[1] || b[1] > vis[3] {
+                        continue;
+                    }
+                }
                 // Rule 5: composed f64 text affine, skip sub-1px text, guard `TURN_MIN_DET`.
                 let m = mul(&base_xf, xf);
                 let s = m[0].hypot(m[1]);
@@ -471,10 +740,13 @@ pub fn render_display_list(
                 };
 
                 for ti in titems {
+                    if stats.canvas_ops_emitted >= MAX_CANVAS_OPS {
+                        break;
+                    }
                     match ti {
                         TextPaintItem::Glyphs(r) => {
                             let sz_px = (r.size as f64 * s) as f32;
-                            if !sz_px.is_finite() || sz_px < 1.0 {
+                            if !sz_px.is_finite() || sz_px < 1.5 {
                                 continue;
                             }
                             let (gx, gy) = apply(&m, r.x as f64, r.y as f64);
@@ -499,6 +771,13 @@ pub fn render_display_list(
                                 .collect();
                             let mut col = rgb(r.color);
                             col.a *= eff_alpha;
+                            ensure_pending_groups(
+                                ctx,
+                                cam.viewport,
+                                &mut group_stack,
+                                &mut isolate_depth,
+                                &mut stats,
+                            );
                             ctx.add(Node::Glyphs {
                                 origin: Point::new(gx as f32, gy as f32),
                                 face: face.clone(),
@@ -507,10 +786,18 @@ pub fn render_display_list(
                                 glyphs: Arc::from(run),
                                 turn,
                             });
+                            stats.canvas_ops_emitted = stats.canvas_ops_emitted.saturating_add(1);
                         }
                         TextPaintItem::Rect { x, y, w, h, color } => {
                             let mut col = rgb(*color);
                             col.a *= eff_alpha;
+                            ensure_pending_groups(
+                                ctx,
+                                cam.viewport,
+                                &mut group_stack,
+                                &mut isolate_depth,
+                                &mut stats,
+                            );
                             if turn.is_some() {
                                 let pts = [
                                     apply(&m, *x as f64, *y as f64),
@@ -531,10 +818,15 @@ pub fn render_display_list(
                                     .transform([1.0, 0.0, 0.0, 1.0, ox as f32, oy as f32])
                                     .fills()
                                 {
+                                    if stats.canvas_ops_emitted >= MAX_CANVAS_OPS {
+                                        break;
+                                    }
                                     fp.clip = Some(clip_rect);
                                     if normalize_fill_bounds(&mut fp) && fp.validate().is_ok() {
                                         ctx.add(Node::Fill(Arc::new(fp)));
                                         stats.fills_emitted = stats.fills_emitted.saturating_add(1);
+                                        stats.canvas_ops_emitted =
+                                            stats.canvas_ops_emitted.saturating_add(1);
                                     }
                                 }
                             } else {
@@ -549,6 +841,7 @@ pub fn render_display_list(
                                     fill: col,
                                     radius: 0.0,
                                 });
+                                stats.canvas_ops_emitted = stats.canvas_ops_emitted.saturating_add(1);
                             }
                         }
                         _ => {}
@@ -849,8 +1142,22 @@ pub fn render_overlays(
         });
     }
 
-    // 2. Connection-point port rings when drawing connectors.
+    // 2. Connection-point port rings & magnetic glow rings when drawing/reconnecting connectors.
     if ov.show_ports {
+        let mut glow_col = port_col;
+        glow_col.a = 0.28;
+        let mut hot_glow = guide_col;
+        hot_glow.a = 0.30;
+
+        // Magnetic dynamic-glue boundary glow when hovering a target shape body.
+        if let Some(dsid) = ov.hover_dynamic_shape {
+            if let Some(sb) = shape_screen_aabb(page, dsid, cam) {
+                let outer = Rect::new(sb.x() - 4.0, sb.y() - 4.0, sb.w() + 8.0, sb.h() + 8.0);
+                stroke_rect_lines(ctx, outer, 4.0, glow_col);
+                stroke_rect_lines(ctx, sb, 1.5, port_col);
+            }
+        }
+
         for &sid in &page.top_level {
             let Some(sh) = page.shape(sid) else { continue };
             if sh.is_1d {
@@ -863,7 +1170,26 @@ pub fn render_overlays(
                 }
                 let (px_in, py_in) = apply(&xf, cp.x, cp.y);
                 let sp = cam.in_to_screen(page.height_in, px_in, py_in);
+                if !cam.viewport.contains(sp) {
+                    continue;
+                }
                 let active = ov.hover_port == Some((sid, idx));
+                if active {
+                    // Magnetic outer glow ring.
+                    let gr = 11.0;
+                    ctx.add(Node::Rect {
+                        rect: Rect::new(sp.x - gr, sp.y - gr, gr * 2.0, gr * 2.0),
+                        fill: hot_glow,
+                        radius: gr,
+                    });
+                } else if ov.hover_dynamic_shape == Some(sid) {
+                    let gr = 7.5;
+                    ctx.add(Node::Rect {
+                        rect: Rect::new(sp.x - gr, sp.y - gr, gr * 2.0, gr * 2.0),
+                        fill: glow_col,
+                        radius: gr,
+                    });
+                }
                 let r = if active { 5.5 } else { 3.5 };
                 ctx.add(Node::Rect {
                     rect: Rect::new(sp.x - r, sp.y - r, r * 2.0, r * 2.0),
@@ -879,16 +1205,105 @@ pub fn render_overlays(
         }
     }
 
-    // 3. In-group editing border indicator.
+    // 3. In-group editing dimmed backdrop overlay outside the active group + crisp border.
     if let Some(gid) = ov.editing_group {
         if let Some(b) = shape_screen_aabb(page, gid, cam) {
+            let vp = cam.viewport;
+            let dim = Color::rgba(0.05, 0.07, 0.12, 0.32);
+            let vx0 = vp.x();
+            let vy0 = vp.y();
+            let vx1 = vp.x() + vp.w();
+            let vy1 = vp.y() + vp.h();
+            let gx0 = b.x().clamp(vx0, vx1);
+            let gy0 = b.y().clamp(vy0, vy1);
+            let gx1 = (b.x() + b.w()).clamp(vx0, vx1);
+            let gy1 = (b.y() + b.h()).clamp(vy0, vy1);
+
+            if gy0 > vy0 {
+                ctx.add(Node::Rect {
+                    rect: Rect::new(vx0, vy0, vx1 - vx0, gy0 - vy0),
+                    fill: dim,
+                    radius: 0.0,
+                });
+            }
+            if vy1 > gy1 {
+                ctx.add(Node::Rect {
+                    rect: Rect::new(vx0, gy1, vx1 - vx0, vy1 - gy1),
+                    fill: dim,
+                    radius: 0.0,
+                });
+            }
+            if gx0 > vx0 && gy1 > gy0 {
+                ctx.add(Node::Rect {
+                    rect: Rect::new(vx0, gy0, gx0 - vx0, gy1 - gy0),
+                    fill: dim,
+                    radius: 0.0,
+                });
+            }
+            if vx1 > gx1 && gy1 > gy0 {
+                ctx.add(Node::Rect {
+                    rect: Rect::new(gx1, gy0, vx1 - gx1, gy1 - gy0),
+                    fill: dim,
+                    radius: 0.0,
+                });
+            }
+
             let col = rgb(0x7C3AED);
-            stroke_rect_lines(ctx, b, 1.5, col);
+            stroke_rect_lines(ctx, b, 2.0, col);
         }
     }
 
-    // 4. Selection bounding box, 8 resize handles, rotate handle, and yellow control handles.
-    if let Some(sel_rect) = selection_screen_aabb(page, &ov.selected, cam) {
+    // 4. Selection overlays: connector waypoint/endpoint handles for single 1D connector,
+    //    or bounding box + 8 resize handles + rotate handle + yellow control handles for 2D shapes.
+    let single_1d = ov.selected.len() == 1
+        && page
+            .shape(ov.selected[0])
+            .is_some_and(|s| s.is_1d && s.line_1d.is_some());
+
+    if single_1d {
+        let cid = ov.selected[0];
+        for h in connector_waypoint_handles(page, cid, cam) {
+            let sp = h.screen;
+            match h.kind {
+                ConnectorHandleKind::Begin | ConnectorHandleKind::End => {
+                    ctx.add(Node::Rect {
+                        rect: Rect::new(sp.x - 5.5, sp.y - 5.5, 11.0, 11.0),
+                        fill: accent,
+                        radius: 5.5,
+                    });
+                    ctx.add(Node::Rect {
+                        rect: Rect::new(sp.x - 3.0, sp.y - 3.0, 6.0, 6.0),
+                        fill: white,
+                        radius: 3.0,
+                    });
+                }
+                ConnectorHandleKind::ManualWaypoint(_) => {
+                    ctx.add(Node::Rect {
+                        rect: Rect::new(sp.x - 5.0, sp.y - 5.0, 10.0, 10.0),
+                        fill: yellow_ctrl,
+                        radius: 2.0,
+                    });
+                    ctx.add(Node::Rect {
+                        rect: Rect::new(sp.x - 2.5, sp.y - 2.5, 5.0, 5.0),
+                        fill: white,
+                        radius: 1.0,
+                    });
+                }
+                ConnectorHandleKind::SegmentMidpoint(_) => {
+                    ctx.add(Node::Rect {
+                        rect: Rect::new(sp.x - 4.0, sp.y - 4.0, 8.0, 8.0),
+                        fill: port_col,
+                        radius: 4.0,
+                    });
+                    ctx.add(Node::Rect {
+                        rect: Rect::new(sp.x - 2.5, sp.y - 2.5, 5.0, 5.0),
+                        fill: white,
+                        radius: 2.5,
+                    });
+                }
+            }
+        }
+    } else if let Some(sel_rect) = selection_screen_aabb(page, &ov.selected, cam) {
         stroke_rect_lines(ctx, sel_rect, 1.5, accent);
         let handles = resize_handle_centers(sel_rect);
         for hc in handles {
@@ -1004,6 +1419,111 @@ pub fn resize_handle_centers(r: Rect) -> [Point; 8] {
 /// Center of the top rotate handle above `r`.
 pub fn rotate_handle_center(r: Rect) -> Point {
     Point::new(r.x() + r.w() * 0.5, r.y() - 22.0)
+}
+
+/// Extracts the page-space polyline vertices (in inches) of a 1D connector shape.
+pub fn connector_polyline_in(sh: &Shape) -> Vec<(f64, f64)> {
+    let mut pts = Vec::new();
+    let xf = shape_to_parent(&sh.xform);
+    if let Some(sec) = sh.geoms.first() {
+        for row in &sec.rows {
+            match *row {
+                GeomRow::MoveTo { x, y } | GeomRow::LineTo { x, y } => {
+                    let p = apply(&xf, x, y);
+                    if p.0.is_finite() && p.1.is_finite() {
+                        pts.push(p);
+                    }
+                }
+                GeomRow::RelMoveTo { x, y } | GeomRow::RelLineTo { x, y } => {
+                    let p = apply(&xf, x * sh.xform.width, y * sh.xform.height);
+                    if p.0.is_finite() && p.1.is_finite() {
+                        pts.push(p);
+                    }
+                }
+                GeomRow::RelCubBezTo { x, y, .. } => {
+                    let p = apply(&xf, x * sh.xform.width, y * sh.xform.height);
+                    if p.0.is_finite() && p.1.is_finite() {
+                        pts.push(p);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if pts.len() >= 2 {
+        return pts;
+    }
+    if let Some(l) = sh.line_1d {
+        return vec![(l.begin_x, l.begin_y), (l.end_x, l.end_y)];
+    }
+    pts
+}
+
+/// Computes the interactive endpoint, manual-waypoint, and mid-segment handles for
+/// a selected 1D connector in screen coordinates.
+pub fn connector_waypoint_handles(
+    page: &Page,
+    sid: ShapeId,
+    cam: &Camera,
+) -> Vec<ConnectorHandle> {
+    let Some(sh) = page.shape(sid) else {
+        return Vec::new();
+    };
+    if !sh.is_1d {
+        return Vec::new();
+    }
+    let poly = connector_polyline_in(sh);
+    if poly.len() < 2 {
+        return Vec::new();
+    }
+    let mut handles = Vec::new();
+    let p_begin = poly[0];
+    let p_end = poly[poly.len() - 1];
+    handles.push(ConnectorHandle {
+        kind: ConnectorHandleKind::Begin,
+        page_in: p_begin,
+        screen: cam.in_to_screen(page.height_in, p_begin.0, p_begin.1),
+    });
+    handles.push(ConnectorHandle {
+        kind: ConnectorHandleKind::End,
+        page_in: p_end,
+        screen: cam.in_to_screen(page.height_in, p_end.0, p_end.1),
+    });
+
+    let manual = routing::manual_waypoints(sh);
+    let mut manual_screens = Vec::with_capacity(manual.len());
+    for (wi, &wp) in manual.iter().enumerate() {
+        let sp = cam.in_to_screen(page.height_in, wp.0, wp.1);
+        manual_screens.push(sp);
+        handles.push(ConnectorHandle {
+            kind: ConnectorHandleKind::ManualWaypoint(wi),
+            page_in: wp,
+            screen: sp,
+        });
+    }
+
+    for (seg_idx, seg) in poly.windows(2).enumerate() {
+        let a = cam.in_to_screen(page.height_in, seg[0].0, seg[0].1);
+        let b = cam.in_to_screen(page.height_in, seg[1].0, seg[1].1);
+        if (b.x - a.x).hypot(b.y - a.y) < 18.0 {
+            continue;
+        }
+        let mid_in = ((seg[0].0 + seg[1].0) * 0.5, (seg[0].1 + seg[1].1) * 0.5);
+        let mid_sp = cam.in_to_screen(page.height_in, mid_in.0, mid_in.1);
+        if manual_screens
+            .iter()
+            .any(|ms| (ms.x - mid_sp.x).hypot(ms.y - mid_sp.y) < 10.0)
+        {
+            continue;
+        }
+        handles.push(ConnectorHandle {
+            kind: ConnectorHandleKind::SegmentMidpoint(seg_idx),
+            page_in: mid_in,
+            screen: mid_sp,
+        });
+    }
+
+    handles
 }
 
 /// Computes the screen-space AABB of shape `sid` (accounting for parent group transforms).

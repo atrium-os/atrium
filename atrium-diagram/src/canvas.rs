@@ -11,7 +11,7 @@ use officina_diagram::model::{
     FROM_PART_END, TO_PART_CONNECTION_BASE, TO_PART_WHOLE_SHAPE,
 };
 use officina_diagram::ops::DiagramOp;
-use officina_diagram::routing::{LineRouteExt, RouteOptions, RouteStyle};
+use officina_diagram::routing::{self, LineRouteExt, RouteOptions, RouteStyle};
 use pergola::event::Modifiers;
 use pergola::geom::{Point, Rect};
 use pergola::interaction::DragPhase;
@@ -19,8 +19,9 @@ use pergola::interaction::DragPhase;
 use crate::doc::Doc;
 use crate::frame::FrameEdit;
 use crate::render::{
-    composed_shape_xform, resize_handle_centers, rotate_handle_center, selection_screen_aabb,
-    shape_screen_aabb, Camera, OverlayState, SmartGuide,
+    composed_shape_xform, connector_waypoint_handles, resize_handle_centers, rotate_handle_center,
+    selection_screen_aabb, shape_screen_aabb, Camera, ConnectorHandleKind, OverlayState,
+    SmartGuide,
 };
 
 /// Active canvas tool.
@@ -64,11 +65,27 @@ enum DragMode {
         center_in: (f64, f64),
         start_angle: f64,
         orig_angle: f64,
+        rotated: bool,
     },
     Control {
         shape_id: ShapeId,
         ctrl_idx: usize,
         orig_xy: (f64, f64),
+    },
+    ConnectorWaypoint {
+        shape_id: ShapeId,
+        wp_idx: usize,
+        orig_waypoints: Vec<(f64, f64)>,
+        waypoints: Vec<(f64, f64)>,
+        moved: bool,
+    },
+    ConnectorEndpoint {
+        shape_id: ShapeId,
+        is_begin: bool,
+        orig_connects: Vec<Connect>,
+        cur_in: (f64, f64),
+        cur_glue: Option<(ShapeId, i32)>,
+        moved: bool,
     },
     Marquee {
         start: Point,
@@ -108,6 +125,7 @@ pub struct CanvasState {
     pub snap_to_grid: bool,
     pub cursor_in: (f64, f64),
     pub hover_port: Option<(ShapeId, usize)>,
+    pub hover_dynamic_shape: Option<ShapeId>,
     pub smart_guides: Vec<SmartGuide>,
     drag: Option<DragMode>,
     last_press: Option<(Instant, Point, Option<ShapeId>)>,
@@ -125,6 +143,7 @@ impl Default for CanvasState {
             snap_to_grid: true,
             cursor_in: (0.0, 0.0),
             hover_port: None,
+            hover_dynamic_shape: None,
             smart_guides: Vec::new(),
             drag: None,
             last_press: None,
@@ -146,8 +165,12 @@ impl CanvasState {
             selected: self.selected.clone(),
             editing_group: self.editing_group,
             show_ports: matches!(self.tool, Tool::Connector { .. })
-                || matches!(self.drag, Some(DragMode::Connector { .. })),
+                || matches!(
+                    self.drag,
+                    Some(DragMode::Connector { .. }) | Some(DragMode::ConnectorEndpoint { .. })
+                ),
             hover_port: self.hover_port,
+            hover_dynamic_shape: self.hover_dynamic_shape,
             smart_guides: self.smart_guides.clone(),
             marquee,
             live_connector_pts,
@@ -162,8 +185,28 @@ impl CanvasState {
         self.last_press = None;
         if let Some(drag) = self.drag.take() {
             self.smart_guides.clear();
+            self.hover_port = None;
+            self.hover_dynamic_shape = None;
             match drag {
-                DragMode::Move { .. } | DragMode::Resize { .. } | DragMode::Rotate { .. } => {
+                DragMode::Move { .. }
+                | DragMode::Resize { .. }
+                | DragMode::Rotate { .. } => {
+                    doc.cancel_preview();
+                }
+                DragMode::ConnectorWaypoint {
+                    shape_id,
+                    orig_waypoints,
+                    ..
+                } => {
+                    if let Some(sh) = doc.current_page_mut().and_then(|p| p.shape_mut(shape_id)) {
+                        routing::set_manual_waypoints(sh, &orig_waypoints);
+                    }
+                    doc.cancel_preview();
+                }
+                DragMode::ConnectorEndpoint { orig_connects, .. } => {
+                    if let Some(page) = doc.current_page_mut() {
+                        page.connects = orig_connects;
+                    }
                     doc.cancel_preview();
                 }
                 DragMode::Control {
@@ -203,16 +246,29 @@ impl CanvasState {
     pub fn on_hover(&mut self, doc: &Doc, pt: Option<Point>) {
         let Some(p) = pt else {
             self.hover_port = None;
+            self.hover_dynamic_shape = None;
             return;
         };
         let Some(page) = doc.current_page() else {
             return;
         };
         self.cursor_in = self.camera.screen_to_in(page.height_in, p);
-        if matches!(self.tool, Tool::Connector { .. }) {
-            self.hover_port = hit_port(page, &self.camera, p, 12.0).map(|(sid, idx, _)| (sid, idx));
+        let exclude = match self.drag {
+            Some(DragMode::ConnectorEndpoint { shape_id, .. }) => Some(shape_id),
+            _ => None,
+        };
+        if matches!(self.tool, Tool::Connector { .. })
+            || matches!(
+                self.drag,
+                Some(DragMode::Connector { .. }) | Some(DragMode::ConnectorEndpoint { .. })
+            )
+        {
+            let (hp, hd) = detect_magnetic_snap(page, &self.camera, p, self.cursor_in, exclude);
+            self.hover_port = hp;
+            self.hover_dynamic_shape = hd;
         } else {
             self.hover_port = None;
+            self.hover_dynamic_shape = None;
         }
     }
 
@@ -284,6 +340,9 @@ impl CanvasState {
         // 3. Connector tool: snap start to port or shape body (dynamic glue).
         if let Tool::Connector { style, ext } = self.tool {
             let (start_in, start_glue) = snap_connector_endpoint(page, &self.camera, pt, pt_in);
+            let (hp, hd) = detect_magnetic_snap(page, &self.camera, pt, pt_in, None);
+            self.hover_port = hp;
+            self.hover_dynamic_shape = hd;
             self.drag = Some(DragMode::Connector {
                 start_in,
                 cur_in: start_in,
@@ -296,11 +355,68 @@ impl CanvasState {
             return CanvasOutcome::Changed;
         }
 
-        // 4. Select tool: highest priority = active selection handles (rotate, 8 resize, yellow control).
+        // 4. Select tool: highest priority = active selection handles
+        //    (1D connector endpoint/waypoint handles, or 2D rotate / 8 resize / yellow control).
         if !self.selected.is_empty() {
-            if let Some(sel_rect) = selection_screen_aabb(page, &self.selected, &self.camera) {
-                if self.selected.len() == 1 {
-                    let sid = self.selected[0];
+            if self.selected.len() == 1 {
+                let sid = self.selected[0];
+                if page.shape(sid).is_some_and(|s| s.is_1d && s.line_1d.is_some()) {
+                    let handles = connector_waypoint_handles(page, sid, &self.camera);
+                    for h in handles {
+                        if (pt.x - h.screen.x).hypot(pt.y - h.screen.y) <= 9.0 {
+                            match h.kind {
+                                ConnectorHandleKind::Begin | ConnectorHandleKind::End => {
+                                    let is_begin = matches!(h.kind, ConnectorHandleKind::Begin);
+                                    let orig_connects = page.connects.clone();
+                                    doc.begin_preview(&[sid]);
+                                    self.drag = Some(DragMode::ConnectorEndpoint {
+                                        shape_id: sid,
+                                        is_begin,
+                                        orig_connects,
+                                        cur_in: h.page_in,
+                                        cur_glue: None,
+                                        moved: false,
+                                    });
+                                    return CanvasOutcome::Changed;
+                                }
+                                ConnectorHandleKind::ManualWaypoint(wi) => {
+                                    if let Some(sh) = page.shape(sid) {
+                                        let waypoints = routing::manual_waypoints(sh);
+                                        if wi < waypoints.len() {
+                                            let orig_waypoints = waypoints.clone();
+                                            doc.begin_preview(&[sid]);
+                                            self.drag = Some(DragMode::ConnectorWaypoint {
+                                                shape_id: sid,
+                                                wp_idx: wi,
+                                                orig_waypoints,
+                                                waypoints,
+                                                moved: false,
+                                            });
+                                            return CanvasOutcome::Changed;
+                                        }
+                                    }
+                                }
+                                ConnectorHandleKind::SegmentMidpoint(seg_idx) => {
+                                    if let Some(sh) = page.shape(sid) {
+                                        let orig_waypoints = routing::manual_waypoints(sh);
+                                        let mut waypoints = orig_waypoints.clone();
+                                        let insert_idx = seg_idx.min(waypoints.len());
+                                        waypoints.insert(insert_idx, h.page_in);
+                                        doc.begin_preview(&[sid]);
+                                        self.drag = Some(DragMode::ConnectorWaypoint {
+                                            shape_id: sid,
+                                            wp_idx: insert_idx,
+                                            orig_waypoints,
+                                            waypoints,
+                                            moved: false,
+                                        });
+                                        return CanvasOutcome::Changed;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(sel_rect) = selection_screen_aabb(page, &self.selected, &self.camera) {
                     // Rotate handle check.
                     let rot_c = rotate_handle_center(sel_rect);
                     if (pt.x - rot_c.x).hypot(pt.y - rot_c.y) <= 9.0 {
@@ -315,6 +431,7 @@ impl CanvasState {
                                 center_in,
                                 start_angle,
                                 orig_angle,
+                                rotated: false,
                             });
                             return CanvasOutcome::Changed;
                         }
@@ -642,6 +759,7 @@ impl CanvasState {
                 center_in,
                 start_angle,
                 orig_angle,
+                rotated,
             } => {
                 let sid = *shape_id;
                 let cur_angle = (pt_in.1 - center_in.1).atan2(pt_in.0 - center_in.0);
@@ -649,6 +767,9 @@ impl CanvasState {
                 if mods.shift {
                     let step = 15.0_f64.to_radians();
                     angle = (angle / step).round() * step;
+                }
+                if (angle - *orig_angle).abs() > 1e-5 {
+                    *rotated = true;
                 }
                 if let Some(page) = doc.current_page_mut() {
                     if let Some(sh) = page.shape_mut(sid) {
@@ -678,6 +799,84 @@ impl CanvasState {
                 doc.generation = doc.generation.saturating_add(1);
                 CanvasOutcome::Changed
             }
+            DragMode::ConnectorWaypoint {
+                shape_id,
+                wp_idx,
+                waypoints,
+                moved,
+                ..
+            } => {
+                let sid = *shape_id;
+                let wi = *wp_idx;
+                let nx = if snap_grid {
+                    (pt_in.0 / grid_step).round() * grid_step
+                } else {
+                    pt_in.0
+                };
+                let ny = if snap_grid {
+                    (pt_in.1 / grid_step).round() * grid_step
+                } else {
+                    pt_in.1
+                };
+                if let Some(slot) = waypoints.get_mut(wi) {
+                    *slot = (nx, ny);
+                }
+                *moved = true;
+                let wps_snapshot = waypoints.clone();
+                if let Some(page) = doc.current_page_mut() {
+                    if let Some(sh) = page.shape_mut(sid) {
+                        routing::set_manual_waypoints(sh, &wps_snapshot);
+                    }
+                }
+                doc.update_preview_reroute(&[sid]);
+                CanvasOutcome::Changed
+            }
+            DragMode::ConnectorEndpoint {
+                shape_id,
+                is_begin,
+                cur_in,
+                cur_glue,
+                moved,
+                ..
+            } => {
+                let sid = *shape_id;
+                let begin = *is_begin;
+                let (snapped, glue, hp, hd) = match doc.current_page() {
+                    Some(page) => {
+                        let (s, g) =
+                            snap_connector_endpoint_excluding(page, &self.camera, pt, pt_in, Some(sid));
+                        let (p, d) = detect_magnetic_snap(page, &self.camera, pt, pt_in, Some(sid));
+                        (s, g, p, d)
+                    }
+                    None => (pt_in, None, None, None),
+                };
+                *cur_in = snapped;
+                *cur_glue = glue;
+                *moved = true;
+                self.hover_port = hp;
+                self.hover_dynamic_shape = hd;
+                if let Some(page) = doc.current_page_mut() {
+                    let from_part = if begin { FROM_PART_BEGIN } else { FROM_PART_END };
+                    page.connects
+                        .retain(|c| !(c.from_sheet == sid && c.from_part == from_part));
+                    if let Some((to_sheet, to_part)) = glue {
+                        page.connects.push(make_connect(sid, begin, to_sheet, to_part));
+                    }
+                    if let Some(sh) = page.shape_mut(sid) {
+                        if let Some(l) = sh.line_1d.as_mut() {
+                            if begin {
+                                l.begin_x = snapped.0;
+                                l.begin_y = snapped.1;
+                            } else {
+                                l.end_x = snapped.0;
+                                l.end_y = snapped.1;
+                            }
+                        }
+                    }
+                }
+                doc.update_preview_reroute(&[sid]);
+                CanvasOutcome::Changed
+            }
             DragMode::Connector {
                 start_in,
                 cur_in,
@@ -686,16 +885,18 @@ impl CanvasState {
                 preview_pts,
                 ..
             } => {
-                let (snapped, glue) = match doc.current_page() {
-                    Some(page) => snap_connector_endpoint(page, &self.camera, pt, pt_in),
-                    None => (pt_in, None),
+                let (snapped, glue, hp, hd) = match doc.current_page() {
+                    Some(page) => {
+                        let (s, g) = snap_connector_endpoint(page, &self.camera, pt, pt_in);
+                        let (p, d) = detect_magnetic_snap(page, &self.camera, pt, pt_in, None);
+                        (s, g, p, d)
+                    }
+                    None => (pt_in, None, None, None),
                 };
                 *cur_in = snapped;
                 *end_glue = glue;
-                self.hover_port = doc
-                    .current_page()
-                    .and_then(|p| hit_port(p, &self.camera, pt, 12.0))
-                    .map(|(sid, idx, _)| (sid, idx));
+                self.hover_port = hp;
+                self.hover_dynamic_shape = hd;
                 *preview_pts = compute_preview_polyline(*start_in, snapped, *style);
                 CanvasOutcome::Changed
             }
@@ -748,8 +949,109 @@ impl CanvasState {
                 doc.commit_preview("Resize");
                 CanvasOutcome::Changed
             }
-            DragMode::Rotate { .. } => {
-                doc.commit_preview("Rotate");
+            DragMode::Rotate { rotated, .. } => {
+                if rotated {
+                    doc.commit_preview("Rotate");
+                } else {
+                    doc.cancel_preview();
+                }
+                CanvasOutcome::Changed
+            }
+            DragMode::ConnectorWaypoint {
+                shape_id,
+                orig_waypoints,
+                waypoints,
+                moved,
+                ..
+            } => {
+                // Restore pre-drag waypoints + geometry before committing atomically so
+                // Undo/Redo restores BOTH `User.AtriumManualWaypoints` AND routed geoms!
+                if let Some(sh) = doc.current_page_mut().and_then(|p| p.shape_mut(shape_id)) {
+                    routing::set_manual_waypoints(sh, &orig_waypoints);
+                }
+                doc.cancel_preview();
+                if moved {
+                    if let (Some(page_id), Some(mut cloned)) = (
+                        doc.current_page_id(),
+                        doc.current_page().and_then(|p| p.shape(shape_id)).cloned(),
+                    ) {
+                        routing::set_manual_waypoints(&mut cloned, &waypoints);
+                        let new_cell = cloned.cells.get(routing::MANUAL_WAYPOINTS_CELL).cloned();
+                        doc.run_with_reroute(
+                            "Move Waypoint",
+                            vec![DiagramOp::SetShapeCell {
+                                page_id,
+                                shape_id,
+                                name: routing::MANUAL_WAYPOINTS_CELL.to_string(),
+                                cell: new_cell,
+                            }],
+                            &[shape_id],
+                        );
+                    }
+                }
+                CanvasOutcome::Changed
+            }
+            DragMode::ConnectorEndpoint {
+                shape_id,
+                is_begin,
+                orig_connects,
+                cur_in,
+                cur_glue,
+                moved,
+            } => {
+                self.hover_port = None;
+                self.hover_dynamic_shape = None;
+                if let Some(page) = doc.current_page_mut() {
+                    page.connects = orig_connects;
+                }
+                doc.cancel_preview();
+                if moved {
+                    if let (Some(page_id), Some(page)) =
+                        (doc.current_page_id(), doc.current_page().cloned())
+                    {
+                        let from_part = if is_begin {
+                            FROM_PART_BEGIN
+                        } else {
+                            FROM_PART_END
+                        };
+                        let mut ops = Vec::new();
+                        // Remove existing connect(s) for this endpoint in reverse index order.
+                        let mut remove_idxs: Vec<usize> = page
+                            .connects
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, c)| c.from_sheet == shape_id && c.from_part == from_part)
+                            .map(|(i, _)| i)
+                            .collect();
+                        remove_idxs.sort_unstable();
+                        for idx in remove_idxs.iter().copied().rev() {
+                            ops.push(DiagramOp::RemoveConnect { page_id, index: idx });
+                        }
+                        if let Some((to_sheet, to_part)) = cur_glue {
+                            let new_idx = page.connects.len().saturating_sub(remove_idxs.len());
+                            ops.push(DiagramOp::InsertConnect {
+                                page_id,
+                                index: new_idx,
+                                connect: make_connect(shape_id, is_begin, to_sheet, to_part),
+                            });
+                        }
+                        if let Some(mut line) = page.shape(shape_id).and_then(|s| s.line_1d) {
+                            if is_begin {
+                                line.begin_x = cur_in.0;
+                                line.begin_y = cur_in.1;
+                            } else {
+                                line.end_x = cur_in.0;
+                                line.end_y = cur_in.1;
+                            }
+                            ops.push(DiagramOp::SetShapeLine1D {
+                                page_id,
+                                shape_id,
+                                line_1d: Some(line),
+                            });
+                        }
+                        doc.run_with_reroute("Reconnect", ops, &[shape_id]);
+                    }
+                }
                 CanvasOutcome::Changed
             }
             DragMode::Control {
@@ -802,6 +1104,7 @@ impl CanvasState {
                     }
                 }
                 self.hover_port = None;
+                self.hover_dynamic_shape = None;
                 CanvasOutcome::Changed
             }
         }
@@ -997,6 +1300,25 @@ pub fn create_connector(
     Some(cid)
 }
 
+fn make_connect(from_sheet: ShapeId, is_begin: bool, to_sheet: ShapeId, to_part: i32) -> Connect {
+    Connect {
+        from_sheet,
+        from_cell: if is_begin { "BeginX" } else { "EndX" }.into(),
+        from_part: if is_begin {
+            FROM_PART_BEGIN
+        } else {
+            FROM_PART_END
+        },
+        to_sheet,
+        to_cell: if to_part >= TO_PART_CONNECTION_BASE {
+            format!("Connections.X{}", to_part - TO_PART_CONNECTION_BASE + 1)
+        } else {
+            "PinX".into()
+        },
+        to_part,
+    }
+}
+
 fn hit_port(
     page: &officina_diagram::model::Page,
     cam: &Camera,
@@ -1027,21 +1349,65 @@ fn hit_port(
     None
 }
 
+fn detect_magnetic_snap(
+    page: &officina_diagram::model::Page,
+    cam: &Camera,
+    pt: Point,
+    pt_in: (f64, f64),
+    exclude_id: Option<ShapeId>,
+) -> (Option<(ShapeId, usize)>, Option<ShapeId>) {
+    if let Some((sid, idx, _)) = hit_port(page, cam, pt, 14.0) {
+        if exclude_id != Some(sid) {
+            return (Some((sid, idx)), None);
+        }
+    }
+    if let Some(hit) = hit_test_page(page, pt_in.0, pt_in.1, cam.px_per_in()) {
+        if exclude_id != Some(hit.shape_id) {
+            if let Some(sh) = page.shape(hit.shape_id) {
+                if !sh.is_1d {
+                    let (vis, _, _, glue, _, _) = page.effective_layer_state(&sh.layer_members);
+                    if vis && glue {
+                        return (None, Some(sh.id));
+                    }
+                }
+            }
+        }
+    }
+    (None, None)
+}
+
 fn snap_connector_endpoint(
     page: &officina_diagram::model::Page,
     cam: &Camera,
     pt: Point,
     pt_in: (f64, f64),
 ) -> ((f64, f64), Option<(ShapeId, i32)>) {
-    if let Some((sid, idx, pos)) = hit_port(page, cam, pt, 12.0) {
-        return (pos, Some((sid, TO_PART_CONNECTION_BASE + idx as i32)));
+    snap_connector_endpoint_excluding(page, cam, pt, pt_in, None)
+}
+
+fn snap_connector_endpoint_excluding(
+    page: &officina_diagram::model::Page,
+    cam: &Camera,
+    pt: Point,
+    pt_in: (f64, f64),
+    exclude_id: Option<ShapeId>,
+) -> ((f64, f64), Option<(ShapeId, i32)>) {
+    if let Some((sid, idx, pos)) = hit_port(page, cam, pt, 14.0) {
+        if exclude_id != Some(sid) {
+            return (pos, Some((sid, TO_PART_CONNECTION_BASE + idx as i32)));
+        }
     }
     if let Some(hit) = hit_test_page(page, pt_in.0, pt_in.1, cam.px_per_in()) {
-        if let Some(sh) = page.shape(hit.shape_id) {
-            if !sh.is_1d {
-                let xf = shape_to_parent(&sh.xform);
-                let center = apply(&xf, sh.xform.width * 0.5, sh.xform.height * 0.5);
-                return (center, Some((sh.id, TO_PART_WHOLE_SHAPE)));
+        if exclude_id != Some(hit.shape_id) {
+            if let Some(sh) = page.shape(hit.shape_id) {
+                if !sh.is_1d {
+                    let (vis, _, _, glue, _, _) = page.effective_layer_state(&sh.layer_members);
+                    if vis && glue {
+                        let xf = shape_to_parent(&sh.xform);
+                        let center = apply(&xf, sh.xform.width * 0.5, sh.xform.height * 0.5);
+                        return (center, Some((sh.id, TO_PART_WHOLE_SHAPE)));
+                    }
+                }
             }
         }
     }
