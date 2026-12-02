@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use atrium_diagram::app::{Cmd, DiagramApp, Ui, PICKER_SLOT};
 use atrium_diagram::doc::{self, Doc};
-use atrium_diagram::files::{self, format_of, is_template, stem_of, Format, Loading};
+use atrium_diagram::files::{self, format_of, is_import_only, is_template, stem_of, Format, Loading};
 use atrium_diagram::print::{self, PrintConfig};
 use limen::picker::{Filter, Kind, ToChild, ToParent};
 use limen::proto::ParentEvent;
@@ -78,7 +78,7 @@ fn read_all(f: &mut File, max: u64) -> io::Result<Vec<u8>> {
 
 fn save_name(name: &str, format: Format) -> String {
     let ext = match format {
-        Format::Native | Format::Vdx | Format::Other => "odiagram",
+        Format::Native | Format::Vsd | Format::Vdx | Format::Other => "odiagram",
         Format::Stencil => "ostencil",
         Format::Vsdx => "vsdx",
         Format::Vssx => "vssx",
@@ -135,7 +135,7 @@ impl Run {
     }
 
     fn show(&mut self, mut d: Doc, mut target: Option<Target>) {
-        if is_template(&d.name) {
+        if is_template(&d.name) || is_import_only(&d.name) {
             target = None;
         }
         if d.autosave().is_none() {
@@ -186,6 +186,7 @@ impl Run {
         match res {
             Ok(mut d) => {
                 let is_tmpl = is_template(&name);
+                let import_only = is_import_only(&name);
                 if read_only && !is_tmpl {
                     d.status = format!(
                         "{} Opened read-only: Save chooses a new file.",
@@ -193,8 +194,22 @@ impl Run {
                     )
                     .trim()
                     .to_string();
+                } else if import_only && !is_tmpl {
+                    d.status = format!(
+                        "{} Legacy Visio import: Save chooses a new file.",
+                        d.status
+                    )
+                    .trim()
+                    .to_string();
                 }
-                self.show(d, if read_only || is_tmpl { None } else { target });
+                self.show(
+                    d,
+                    if read_only || is_tmpl || import_only {
+                        None
+                    } else {
+                        target
+                    },
+                );
             }
             Err(e @ (ConvertError::NeedsPassword | ConvertError::WrongPassword)) => {
                 let again = e == ConvertError::WrongPassword;
@@ -357,7 +372,7 @@ fn main() {
         let _ = fs::create_dir_all(r);
     }
 
-    let mut win = match Window::open(&WindowDesc::new("Diagram", SizeSpec::Fixed(1280, 800))) {
+    let mut win = match Window::open(&WindowDesc::new("Diagram", SizeSpec::Fixed(1280, 720))) {
         Ok(w) => w,
         Err(e) => {
             eprintln!("atrium-diagram: frescod: {e}");
@@ -613,7 +628,7 @@ fn main() {
                             kind: Kind::File,
                             extensions: [
                                 "odiagram", "ostencil", "vsdx", "vssx", "vstx", "vsdm", "vssm",
-                                "vstm", "vdx", "odg", "svg",
+                                "vstm", "vsd", "vdx", "odg", "svg",
                             ]
                             .map(String::from)
                             .to_vec(),

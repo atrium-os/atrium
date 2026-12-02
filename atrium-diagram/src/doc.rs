@@ -15,6 +15,11 @@ use officina_core::history::History;
 use officina_core::journal::{self, JournalWriter};
 use officina_core::wire::{Reader, Writer};
 use officina_diagram::journal::{decode_record, encode_record, JournalRecord};
+use officina_diagram::layout::{
+    align_shapes_ops, auto_layout_ops, distribute_shapes_ops, fit_page_to_content_ops,
+    match_size_ops, AlignMode, DistributeAxis, LayoutAlgorithm, LayoutDir, LayoutError,
+    LayoutOptions, MatchSizeMode,
+};
 use officina_diagram::model::{Diagram, Page, PageId, ShapeId, Stencil};
 use officina_diagram::native;
 use officina_diagram::ops::{DiagramOp, LivePreview};
@@ -604,6 +609,74 @@ impl Doc {
             }
         }
         self.run(label, ops);
+    }
+
+    /// Runs automatic diagram layout on the active page as a single atomic undoable/journaled transaction.
+    pub fn auto_layout(
+        &mut self,
+        algo: LayoutAlgorithm,
+        opts: LayoutOptions,
+    ) -> Result<bool, LayoutError> {
+        let ops = auto_layout_ops(&self.diagram, self.page_idx, algo, opts)?;
+        if ops.is_empty() {
+            return Ok(false);
+        }
+        let label = match algo {
+            LayoutAlgorithm::Hierarchical(LayoutDir::TopToBottom) => "Layout: Top-Down",
+            LayoutAlgorithm::Hierarchical(LayoutDir::LeftToRight) => "Layout: Left-Right",
+            LayoutAlgorithm::Hierarchical(LayoutDir::BottomToTop) => "Layout: Bottom-Up",
+            LayoutAlgorithm::Hierarchical(LayoutDir::RightToLeft) => "Layout: Right-Left",
+            LayoutAlgorithm::Tree(_) => "Layout: Org Tree",
+            LayoutAlgorithm::Network => "Layout: Network",
+        };
+        self.run(label, ops);
+        self.status = format!("Applied {label}.");
+        Ok(true)
+    }
+
+    /// Aligns `ids` on the active page via `officina_diagram::layout::align_shapes_ops`
+    /// as a single atomic undoable/journaled transaction (including connector reroute).
+    pub fn align_shapes(&mut self, ids: &[ShapeId], mode: AlignMode) -> bool {
+        let ops = align_shapes_ops(&self.diagram, self.page_idx, ids, mode);
+        if ops.is_empty() {
+            return false;
+        }
+        self.run("Align Shapes", ops);
+        true
+    }
+
+    /// Distributes `ids` evenly on the active page via `officina_diagram::layout::distribute_shapes_ops`
+    /// as a single atomic undoable/journaled transaction (including connector reroute).
+    pub fn distribute_shapes(&mut self, ids: &[ShapeId], axis: DistributeAxis) -> bool {
+        let ops = distribute_shapes_ops(&self.diagram, self.page_idx, ids, axis);
+        if ops.is_empty() {
+            return false;
+        }
+        self.run("Distribute Shapes", ops);
+        true
+    }
+
+    /// Resizes `ids` to match the primary selected shape via `officina_diagram::layout::match_size_ops`
+    /// as a single atomic undoable/journaled transaction.
+    pub fn match_size(&mut self, ids: &[ShapeId], mode: MatchSizeMode) -> bool {
+        let ops = match_size_ops(&self.diagram, self.page_idx, ids, mode);
+        if ops.is_empty() {
+            return false;
+        }
+        self.run("Match Size", ops);
+        true
+    }
+
+    /// Shifts content and resizes the active page to fit all visible shapes with `margin_in`
+    /// as a single atomic undoable/journaled transaction.
+    pub fn fit_page_to_content(&mut self, margin_in: f64) -> bool {
+        let ops = fit_page_to_content_ops(&self.diagram, self.page_idx, margin_in);
+        if ops.is_empty() {
+            return false;
+        }
+        self.run("Fit Page to Content", ops);
+        self.status = "Fitted page to content.".into();
+        true
     }
 
     /// Starts a transient `LivePreview` over `shape_ids`, incident glued connectors,

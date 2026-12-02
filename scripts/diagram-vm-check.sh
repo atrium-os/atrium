@@ -6,15 +6,18 @@
 # binaries and fixtures onto a fresh APFS `cp -c` disposable clone via a
 # read-only VirtIO stage tar (never execve off a host share), verifies:
 #   1. Capsicum-sandboxed `officina-convert` on .vsdx, .vssx, .vsdm (inert VBA
-#      preserved), .vdx (inert <VBProjectData> reported), .odg, and .svg;
+#      preserved), .vdx (inert <VBProjectData> reported), .vsd v11 binary OLE2
+#      (LZSS-compressed + inert VBA storage reported), .odg, and .svg;
 #   2. Adversarial hostile inputs rejected cleanly (zip bomb, XML DTD, SVG
 #      <use> billion-laughs);
-#   3. Cross-compiled `officina-diagram` unit/D1/D2 + release `scale_bench`
-#      test binaries natively on FreeBSD 16 arm64;
-#   4. Headless `frescod` + `atrium-diagram` live smoke render of a rich Wave 2
-#      2-page architecture diagram (bottom Page Tabs, Swimlane container, linear
-#      gradients, orthogonal & curved connectors with arrowheads & line jump,
-#      Shape Data) + PNG evidence (>= 16 distinct colors);
+#   3. Cross-compiled `officina-diagram` unit/D1/D2/layout_tests + release
+#      `scale_bench` test binaries natively on FreeBSD 16 arm64;
+#   4. Headless `frescod` + `atrium-diagram` live smoke render (1280x720) of a
+#      rich Wave 3 2-page architecture diagram (visible bottom Page Tabs +
+#      Status Bar, Swimlane container, linear gradients, orthogonal & curved
+#      connectors with arrowheads & line jump, rotated 20° semi-transparent
+#      embedded PNG badge via ATRIUM_CORE_TEXTURE_XF, Shape Data) + PNG
+#      evidence (>= 16 distinct colors);
 #   5. Clean PSCI SYSTEM_OFF poweroff and `disposable-vm-cleanup.py` disk removal.
 #
 # Usage:
@@ -62,14 +65,14 @@ if [ ! -x "$LLVM_NM" ]; then
     LLVM_NM="$(command -v nm || true)"
 fi
 
-# 19 checks:
+# 21 checks:
 #   1 prereqs + 1 parser-in-core symbol check
-#   + 6 Capsicum converter round-trips (vsdx, vssx, vsdm, vdx, odg, svg)
+#   + 7 Capsicum converter round-trips (vsdx, vssx, vsdm, vdx, vsd, odg, svg)
 #   + 3 adversarial converter checks (zipbomb, dtd, svg-use-bomb)
-#   + 4 FreeBSD guest officina-diagram test suites (unit, d1_tests, d2_tests, release scale_bench)
+#   + 5 FreeBSD guest officina-diagram test suites (unit, d1_tests, d2_tests, layout_tests, release scale_bench)
 #   + 2 headless frescod + atrium-diagram smoke render & host PNG verification (>= 16 colors)
 #   + 1 PSCI SYSTEM_OFF poweroff + 1 disposable clone cleanup
-gate_begin diagram-vm-check 19
+gate_begin diagram-vm-check 21
 
 [ -x "$VAAHANA_BIN" ] || gate_abort "VAAHANA_BIN missing or not executable: $VAAHANA_BIN"
 [ -f "$VAAHANA_UEFI" ] || gate_abort "VAAHANA_UEFI missing: $VAAHANA_UEFI"
@@ -90,7 +93,7 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
         || gate_abort "cross-build atrium-diagram ($RUST_TARGET)"
     (cd "$ROOT/frescod" && cargo build --offline --release --target "$RUST_TARGET" --bin frescod) \
         || gate_abort "cross-build frescod ($RUST_TARGET)"
-    (cd "$ROOT/officina-diagram" && cargo test --offline --no-run --features png --target "$RUST_TARGET" --lib --test d1_tests --test d2_tests --message-format=json-render-diagnostics > "$EVIDENCE_DIR/officina-diagram-tests.json") \
+    (cd "$ROOT/officina-diagram" && cargo test --offline --no-run --features png --target "$RUST_TARGET" --lib --test d1_tests --test d2_tests --test layout_tests --message-format=json-render-diagnostics > "$EVIDENCE_DIR/officina-diagram-tests.json") \
         || gate_abort "cross-build officina-diagram tests ($RUST_TARGET)"
     (cd "$ROOT/officina-diagram" && cargo test --offline --release --no-run --features png --target "$RUST_TARGET" --test scale_bench --message-format=json-render-diagnostics > "$EVIDENCE_DIR/officina-diagram-scale-bench.json") \
         || gate_abort "cross-build officina-diagram release scale_bench ($RUST_TARGET)"
@@ -192,6 +195,37 @@ def load_test_artifacts(json_path):
     return exes
 
 
+def make_badge_png_bytes(w=96, h=48):
+    """Synthesizes an 8-bit RGBA PNG badge with semi-transparent interior + crisp border."""
+    def png_chunk(ctype, data):
+        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+    raw = bytearray()
+    for y in range(h):
+        raw.append(0)  # filter type 0 (None)
+        for x in range(w):
+            # Rounded-corner alpha mask with semi-transparent teal body + amber stripe.
+            dx = max(0, 8 - x, x - (w - 9))
+            dy = max(0, 8 - y, y - (h - 9))
+            dist2 = dx * dx + dy * dy
+            if dist2 > 64:
+                raw.extend((0, 0, 0, 0))
+            elif dist2 > 42 or x < 3 or x >= w - 3 or y < 3 or y >= h - 3:
+                raw.extend((15, 118, 110, 230))  # deep teal border (90% alpha)
+            elif 16 <= y <= 31 and 12 <= x <= w - 13:
+                raw.extend((245, 158, 11, 210))  # translucent amber emblem band
+            else:
+                raw.extend((20, 184, 166, 175))  # semi-transparent teal fill (~69% alpha)
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + png_chunk(b"IHDR", ihdr)
+        + png_chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+        + png_chunk(b"IEND", b"")
+    )
+
+
 def make_vsdx_bytes(kind="vsdx", include_vba=False):
     ns = "http://schemas.microsoft.com/office/visio/2012/main"
     ns_r = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -212,6 +246,7 @@ def make_vsdx_bytes(kind="vsdx", include_vba=False):
             )
         else:
             ct_extra += (
+                '<Default Extension="png" ContentType="image/png"/>'
                 '<Override PartName="/visio/pages/pages.xml" ContentType="application/vnd.ms-visio.pages+xml"/>'
                 '<Override PartName="/visio/pages/page1.xml" ContentType="application/vnd.ms-visio.page+xml"/>'
                 '<Override PartName="/visio/pages/page2.xml" ContentType="application/vnd.ms-visio.page+xml"/>'
@@ -310,7 +345,7 @@ def make_vsdx_bytes(kind="vsdx", include_vba=False):
             z.writestr(
                 "visio/pages/page1.xml",
                 f'<?xml version="1.0" encoding="UTF-8"?>'
-                f'<PageContents xmlns="{ns}"><Shapes>'
+                f'<PageContents xmlns="{ns}" xmlns:r="{ns_r}"><Shapes>'
                 # Swimlane / Container box enclosing the architecture flow.
                 f'<Shape ID="1" Name="PlatformSwimlane" Type="Shape">'
                 f'<Cell N="PinX" V="5.5"/><Cell N="PinY" V="4.4"/><Cell N="Width" V="9.4"/><Cell N="Height" V="6.2"/>'
@@ -390,8 +425,21 @@ def make_vsdx_bytes(kind="vsdx", include_vba=False):
                 f'<Row T="RelCubBezTo" IX="2"><Cell N="X" V="2.0"/><Cell N="Y" V="1.45"/>'
                 f'<Cell N="A" V="0.0"/><Cell N="B" V="1.2"/><Cell N="C" V="0.9"/><Cell N="D" V="1.45"/></Row>'
                 f"</Section></Shape>"
+                # Rotated (20°) + semi-transparent embedded PNG badge exercising ATRIUM_CORE_TEXTURE_XF (Node::ImageXf).
+                f'<Shape ID="9" Name="VerifiedBadge" Type="Foreign">'
+                f'<Cell N="PinX" V="8.6"/><Cell N="PinY" V="6.5"/><Cell N="Width" V="1.6"/><Cell N="Height" V="0.8"/>'
+                f'<Cell N="LocPinX" V="0.8"/><Cell N="LocPinY" V="0.4"/><Cell N="Angle" V="0.34906585"/>'
+                f'<ForeignData><Rel r:id="rId1"/></ForeignData></Shape>'
                 f"</Shapes></PageContents>",
             )
+            z.writestr(
+                "visio/pages/_rels/page1.xml.rels",
+                f'<?xml version="1.0" encoding="UTF-8"?>'
+                f'<Relationships xmlns="{ns_pr}">'
+                f'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image1.png"/>'
+                f"</Relationships>",
+            )
+            z.writestr("visio/media/image1.png", make_badge_png_bytes())
             z.writestr(
                 "visio/pages/page2.xml",
                 f'<?xml version="1.0" encoding="UTF-8"?>'
@@ -405,7 +453,7 @@ def make_vsdx_bytes(kind="vsdx", include_vba=False):
                 f'<Cell N="PinX" V="9.1"/><Cell N="PinY" V="0.65"/><Cell N="Width" V="3.0"/><Cell N="Height" V="0.55"/>'
                 f'<Cell N="LocPinX" V="1.5"/><Cell N="LocPinY" V="0.275"/>'
                 f'<Cell N="FillForegnd" V="#F8FAFC"/><Cell N="LineColor" V="#94A3B8"/><Cell N="LineWeight" V="0.014"/>'
-                f"{rect_geom}<Text>Atrium Wave 2</Text></Shape>"
+                f"{rect_geom}<Text>Atrium Wave 3</Text></Shape>"
                 f"</Shapes></PageContents>",
             )
         if include_vba:
@@ -447,6 +495,306 @@ def make_vdx_bytes():
         b"</Page>"
         b"</Pages>"
         b"</VisioDocument>\n"
+    )
+
+
+def vsd_compress_lzss(src):
+    """Clean-room Visio 4096-byte ring-buffer LZSS encoder matching officina-convert/src/vsd/read.rs."""
+    ring = bytearray(4096)
+    ring_pos = 0x0FEE
+    out = bytearray()
+    n = len(src)
+    i = 0
+    while i < n:
+        flag_idx = len(out)
+        out.append(0)
+        flags = 0
+        for bit in range(8):
+            if i >= n:
+                break
+            max_match = min(n - i, 18)
+            best_len = 0
+            best_addr = 0
+            if max_match >= 3:
+                lookback = min(i, 256)
+                for dist in range(1, lookback + 1):
+                    cand = (ring_pos - dist) & 0x0FFF
+                    mlen = 0
+                    a = cand
+                    while mlen < max_match and mlen < dist:
+                        if ring[a] != src[i + mlen]:
+                            break
+                        a = (a + 1) & 0x0FFF
+                        mlen += 1
+                    if mlen >= 3 and mlen > best_len:
+                        best_len = mlen
+                        best_addr = cand
+                        if best_len == max_match:
+                            break
+            if best_len >= 3:
+                out.append(best_addr & 0xFF)
+                out.append(((best_addr >> 4) & 0xF0) | ((best_len - 3) & 0x0F))
+                for _ in range(best_len):
+                    b = src[i]
+                    i += 1
+                    ring[ring_pos] = b
+                    ring_pos = (ring_pos + 1) & 0x0FFF
+            else:
+                flags |= 1 << bit
+                b = src[i]
+                i += 1
+                out.append(b)
+                ring[ring_pos] = b
+                ring_pos = (ring_pos + 1) & 0x0FFF
+        out[flag_idx] = flags
+    return bytes(out)
+
+
+def write_cfb_v3(top_streams, storage_name=None, storage_streams=None):
+    """Builds a minimal valid OLE2 CFB v3 container with top-level streams and an optional storage."""
+    SSZ = 512
+    PER = SSZ // 4
+    MINI_CUTOFF = 4096
+    ENDOFCHAIN = 0xFFFFFFFE
+    FREESECT = 0xFFFFFFFF
+    FATSECT = 0xFFFFFFFD
+    DIFSECT = 0xFFFFFFFC
+    NOSTREAM = 0xFFFFFFFF
+
+    # Collect all streams so mini/regular sector allocation is unified.
+    # Directory layout:
+    #   0: Root Entry (kind=5)
+    #   1..=len(top_entries): top-level streams + optional storage
+    #   remaining: child streams under optional storage
+    dir_items = []
+    for name, data in top_streams:
+        dir_items.append({"name": name, "kind": 2, "data": data, "top": True, "child": NOSTREAM})
+    storage_idx = None
+    child_indices = []
+    if storage_name is not None:
+        storage_idx = len(dir_items) + 1
+        dir_items.append({"name": storage_name, "kind": 1, "data": b"", "top": True, "child": NOSTREAM})
+        for cname, cdata in (storage_streams or []):
+            child_indices.append(len(dir_items) + 1)
+            dir_items.append({"name": cname, "kind": 2, "data": cdata, "top": False, "child": NOSTREAM})
+
+    mini = bytearray()
+    minifat = []
+    starts = [ENDOFCHAIN] * len(dir_items)
+    for idx, item in enumerate(dir_items):
+        d = item["data"]
+        if item["kind"] == 2 and 0 < len(d) < MINI_CUTOFF:
+            first = len(minifat)
+            n = (len(d) + 63) // 64
+            for k in range(n):
+                minifat.append(ENDOFCHAIN if k + 1 == n else first + k + 1)
+            mini.extend(d)
+            mini.extend(b"\0" * (n * 64 - len(d)))
+            starts[idx] = first
+
+    sectors = []
+    fat = []
+
+    def put_sectors(blob):
+        if not blob:
+            return ENDOFCHAIN
+        first = len(sectors)
+        n = (len(blob) + SSZ - 1) // SSZ
+        for k in range(n):
+            chunk = blob[k * SSZ : (k + 1) * SSZ]
+            sectors.append(chunk + b"\0" * (SSZ - len(chunk)))
+            fat.append(ENDOFCHAIN if k + 1 == n else first + k + 1)
+        return first
+
+    for idx, item in enumerate(dir_items):
+        d = item["data"]
+        if item["kind"] == 2 and len(d) >= MINI_CUTOFF:
+            starts[idx] = put_sectors(d)
+
+    mini_start = put_sectors(bytes(mini))
+    mf_bytes = b"".join(struct.pack("<I", v) for v in minifat)
+    minifat_start = put_sectors(mf_bytes)
+
+    def name_key(n):
+        return (len(n.encode("utf-16-le")) // 2, n.upper())
+
+    def build_bst(indices, links):
+        if not indices:
+            return NOSTREAM
+        m = len(indices) // 2
+        left = build_bst(indices[:m], links)
+        right = build_bst(indices[m + 1 :], links)
+        links[indices[m]] = (left, right)
+        return indices[m]
+
+    links = {i + 1: (NOSTREAM, NOSTREAM) for i in range(len(dir_items))}
+    top_ids = sorted(
+        [i + 1 for i, it in enumerate(dir_items) if it["top"]],
+        key=lambda did: name_key(dir_items[did - 1]["name"]),
+    )
+    root_child = build_bst(top_ids, links)
+    if storage_idx is not None and child_indices:
+        c_sorted = sorted(child_indices, key=lambda did: name_key(dir_items[did - 1]["name"]))
+        dir_items[storage_idx - 1]["child"] = build_bst(c_sorted, links)
+
+    total_entries = ((len(dir_items) + 1 + 3) // 4) * 4
+    dir_buf = bytearray(total_entries * 128)
+
+    def set_dir_entry(at, name, kind, left, right, child, start, size):
+        off = at * 128
+        u16 = name.encode("utf-16-le")[:62]
+        dir_buf[off : off + len(u16)] = u16
+        struct.pack_into("<H", dir_buf, off + 0x40, len(u16) + 2 if kind != 0 else 0)
+        dir_buf[off + 0x42] = kind
+        dir_buf[off + 0x43] = 1 if kind != 0 else 0
+        struct.pack_into("<III", dir_buf, off + 0x44, left, right, child)
+        struct.pack_into("<IQ", dir_buf, off + 0x74, start, size)
+
+    for k in range(len(dir_items) + 1, total_entries):
+        set_dir_entry(k, "", 0, NOSTREAM, NOSTREAM, NOSTREAM, 0, 0)
+
+    set_dir_entry(
+        0,
+        "Root Entry",
+        5,
+        NOSTREAM,
+        NOSTREAM,
+        root_child,
+        ENDOFCHAIN if not mini else mini_start,
+        len(mini),
+    )
+    for idx, item in enumerate(dir_items):
+        did = idx + 1
+        left, right = links[did]
+        st = starts[idx] if (item["kind"] == 2 and item["data"]) else (0 if item["kind"] == 1 else ENDOFCHAIN)
+        set_dir_entry(did, item["name"], item["kind"], left, right, item["child"], st, len(item["data"]))
+
+    dir_start = put_sectors(bytes(dir_buf))
+
+    nfat = 1
+    while True:
+        ndifat = max(0, (nfat - 109 + (PER - 2)) // (PER - 1)) if nfat > 109 else 0
+        if nfat * PER >= len(sectors) + nfat + ndifat:
+            break
+        nfat += 1
+
+    fat_first = len(sectors)
+    fat.extend([FATSECT] * nfat)
+    difat_first = fat_first + nfat
+    fat.extend([DIFSECT] * ndifat)
+    fat.extend([FREESECT] * (nfat * PER - len(fat)))
+    for k in range(nfat):
+        sectors.append(b"".join(struct.pack("<I", v) for v in fat[k * PER : (k + 1) * PER]))
+    for d in range(ndifat):
+        vals = [
+            fat_first + (109 + d * (PER - 1) + i) if (109 + d * (PER - 1) + i) < nfat else FREESECT
+            for i in range(PER - 1)
+        ]
+        vals.append(difat_first + d + 1 if d + 1 < ndifat else ENDOFCHAIN)
+        sectors.append(b"".join(struct.pack("<I", v) for v in vals))
+
+    hdr = bytearray(SSZ)
+    hdr[0:8] = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+    struct.pack_into("<HHHHH", hdr, 0x18, 0x3E, 3, 0xFFFE, 9, 6)
+    struct.pack_into("<II", hdr, 0x2C, nfat, dir_start)
+    struct.pack_into(
+        "<IIIII",
+        hdr,
+        0x38,
+        MINI_CUTOFF,
+        ENDOFCHAIN if not minifat else minifat_start,
+        (len(mf_bytes) + SSZ - 1) // SSZ,
+        difat_first if ndifat > 0 else ENDOFCHAIN,
+        ndifat,
+    )
+    for k in range(109):
+        struct.pack_into("<I", hdr, 0x4C + 4 * k, fat_first + k if k < nfat else FREESECT)
+
+    return bytes(hdr) + b"".join(sectors)
+
+
+def make_vsd_bytes():
+    """Synthesizes a valid OLE2 CFB Visio v11 binary .vsd with LZSS streams + inert VBA storage."""
+    NO_ID = 0xFFFFFFFF
+    PTR_FMT_COMPRESSED = 0x0002
+    PTR_FMT_CHUNK_STREAM = 0x0040
+    PTR_FMT_POINTER_LIST = 0x0050
+
+    def enc_str_v11(s):
+        b = s.encode("utf-16-le")
+        return struct.pack("<H", len(b)) + b
+
+    def make_chunk(ctype, cid, level, payload):
+        return struct.pack("<IIIIHB", ctype, cid, 0, len(payload), level, 0) + payload
+
+    def enc_ptr_v11(ptype, offset, length, fmt):
+        return struct.pack("<IIIIH", ptype, 0, offset, length, fmt)
+
+    # Colors stream (chunk 0x0016)
+    colors_payload = struct.pack("<I", 3) + bytes([0, 0, 0, 0, 255, 255, 255, 0, 0x25, 0x63, 0xEB, 0])
+    colors_stream = make_chunk(0x0016, 0, 1, colors_payload)
+
+    # FontNames stream (chunk 0x001E)
+    fonts_stream = make_chunk(0x001E, 1, 1, struct.pack("<HH", 1, 0) + enc_str_v11("IBM Plex Sans"))
+
+    # Page stream (chunk 0x0015 PAGE + 0x008C PAGE_PROPS + 0x004A SHAPE + XFORM/FILL/GEOM/TEXT)
+    page = bytearray()
+    page.extend(make_chunk(0x0015, 1, 1, struct.pack("<BI", 0, NO_ID) + enc_str_v11("VSD-Page-1")))
+    page.extend(make_chunk(0x008C, 0, 2, struct.pack("<dd", 11.0, 8.5)))
+    sh_hdr = struct.pack("<6I", NO_ID, NO_ID, NO_ID, NO_ID, NO_ID, NO_ID) + enc_str_v11("LegacyBinaryBox")
+    page.extend(make_chunk(0x004A, 1, 2, sh_hdr))
+    page.extend(make_chunk(0x0092, 0, 3, struct.pack("<7dBB", 4.0, 5.0, 2.5, 1.2, 1.25, 0.6, 0.0, 0, 0)))
+    page.extend(make_chunk(0x0086, 0, 3, bytes([0xFF, 0xDB, 0xEA, 0xFE, 0, 1, 0xFF, 0xFF, 0xFF, 0, 1])))
+    page.extend(make_chunk(0x006A, 0, 3, bytes([0])))
+    page.extend(make_chunk(0x00A5, 1, 4, struct.pack("<dd", 0.0, 0.0)))
+    page.extend(make_chunk(0x00A6, 2, 4, struct.pack("<dd", 2.5, 0.0)))
+    page.extend(make_chunk(0x00A6, 3, 4, struct.pack("<dd", 2.5, 1.2)))
+    page.extend(make_chunk(0x00A6, 4, 4, struct.pack("<dd", 0.0, 1.2)))
+    page.extend(make_chunk(0x00A6, 5, 4, struct.pack("<dd", 0.0, 0.0)))
+    txt_u16 = "Legacy VSD v11".encode("utf-16-le")
+    page.extend(make_chunk(0x0089, 0, 3, struct.pack("<II", len(txt_u16) // 2, 2) + txt_u16))
+
+    # Assemble VisioDocument v11 stream with LZSS-compressed sub-streams and trailer pointer list.
+    stream = bytearray(0x36)
+    stream[0:20] = b"Visio (TM) Drawing\r\n"
+    stream[0x1A] = 11
+
+    ptrs = []
+    for stype, raw in ((0x001C, colors_stream), (0x001E, fonts_stream), (0x0016, bytes(page))):
+        comp = vsd_compress_lzss(raw)
+        off = len(stream)
+        stream.extend(comp)
+        ptrs.append((stype, off, len(comp), PTR_FMT_CHUNK_STREAM | PTR_FMT_COMPRESSED))
+
+    trailer_raw = bytearray(struct.pack("<III", 4, len(ptrs), 0))
+    for stype, off, length, fmt in ptrs:
+        trailer_raw.extend(enc_ptr_v11(stype, off, length, fmt))
+    trailer_comp = vsd_compress_lzss(bytes(trailer_raw))
+    trailer_off = len(stream)
+    stream.extend(trailer_comp)
+
+    t_ptr = enc_ptr_v11(0x0014, trailer_off, len(trailer_comp), PTR_FMT_POINTER_LIST | PTR_FMT_COMPRESSED)
+    stream[0x24 : 0x24 + len(t_ptr)] = t_ptr
+    struct.pack_into("<I", stream, 0x1C, len(stream))
+
+    # Minimal SummaryInformation property set with title.
+    fmtid = bytes([
+        0xE0, 0x85, 0x9F, 0xF2, 0xF9, 0x4F, 0x68, 0x10,
+        0xAB, 0x91, 0x08, 0x00, 0x2B, 0x27, 0xB3, 0xD9,
+    ])
+    title_b = b"VM Gate Binary VSD v11\x00"
+    sec = struct.pack("<IIIIII", 24 + len(title_b), 1, 2, 16, 0x001E, len(title_b)) + title_b
+    summary = bytearray(48)
+    struct.pack_into("<HH", summary, 0, 0xFFFE, 0)
+    struct.pack_into("<I", summary, 24, 1)
+    summary[28:44] = fmtid
+    struct.pack_into("<I", summary, 44, 48)
+    summary.extend(sec)
+
+    return write_cfb_v3(
+        [("VisioDocument", bytes(stream)), ("\x05SummaryInformation", bytes(summary))],
+        storage_name="VBA",
+        storage_streams=[("_VBA_PROJECT", b"VM_GATE_VSD_INERT_VBA_PAYLOAD")],
     )
 
 
@@ -595,6 +943,7 @@ scale_exes = load_test_artifacts(SCALE_JSON)
 unit_bin = test_exes[("lib", "officina_diagram")]
 d1_bin = test_exes[("test", "d1_tests")]
 d2_bin = test_exes[("test", "d2_tests")]
+layout_bin = test_exes[("test", "layout_tests")]
 scale_bin = scale_exes[("test", "scale_bench")]
 
 try:
@@ -606,6 +955,7 @@ try:
             ("officina_diagram_unit", unit_bin),
             ("officina_diagram_d1", d1_bin),
             ("officina_diagram_d2", d2_bin),
+            ("officina_diagram_layout", layout_bin),
             ("officina_diagram_scale_bench", scale_bin),
         ]
         with tarfile.open(STAGE_TAR, "w") as tf:
@@ -621,6 +971,7 @@ try:
                 "fixtures/sample.vssx": make_vsdx_bytes("vssx", False),
                 "fixtures/sample.vsdm": make_vsdx_bytes("vsdm", True),
                 "fixtures/sample.vdx": make_vdx_bytes(),
+                "fixtures/sample.vsd": make_vsd_bytes(),
                 "fixtures/sample.odg": make_odg_bytes(),
                 "fixtures/sample.svg": make_svg_bytes(),
                 "fixtures/evil-zipbomb.vsdx": make_zipbomb_vsdx(),
@@ -695,12 +1046,13 @@ try:
             raise RuntimeError(f"stage extract failed: {st}")
         send_cmd(proc, reader, "if [ -d /root/diagram-gate/fonts ]; then cp /root/diagram-gate/fonts/*.ttf /usr/local/share/fonts/ibm-plex/ 2>/dev/null || true; fi", "FONTS", 30)
 
-        # 1-6: Capsicum-sandboxed officina-convert round-trips (including .vdx with inert <VBProjectData>).
+        # 1-7: Capsicum-sandboxed officina-convert round-trips (including .vdx and binary .vsd with inert VBA).
         conv_cases = [
             ("guest_convert_vsdx", "vsdx", "sample.vsdx", "out-vsdx.odiagram", "0400", "", False),
             ("guest_convert_vssx", "vssx", "sample.vssx", "out-vssx.ostencil", "0500", "", False),
             ("guest_convert_vsdm", "vsdm", "sample.vsdm", "out-vsdm.odiagram", "0400", "VM_GATE_INERT_VBA_PAYLOAD_0123456789", True),
             ("guest_convert_vdx", "vdx", "sample.vdx", "out-vdx.odiagram", "0400", "", True),
+            ("guest_convert_vsd", "vsd", "sample.vsd", "out-vsd.odiagram", "0400", "", True),
             ("guest_convert_odg", "odg", "sample.odg", "out-odg.odiagram", "0400", "", False),
             ("guest_convert_svg", "svg", "sample.svg", "out-svg.odiagram", "0400", "", False),
         ]
@@ -761,11 +1113,12 @@ try:
                 ok_adv = (rc == 1 and err_lines >= 1) or (rc == 0 and note_lines >= 1 and done_lines >= 1)
                 rows.append((label, 0 if ok_adv else 1, f"rc={rc} err_lines={err_lines} note_lines={note_lines} bounded without silent drop"))
 
-        # 10-13: Cross-compiled FreeBSD arm64 officina-diagram test binaries (including release scale_bench).
+        # 11-15: Cross-compiled FreeBSD arm64 officina-diagram test binaries (including layout_tests & release scale_bench).
         test_suites = [
             ("guest_officina_diagram_unit", "officina_diagram_unit", ""),
             ("guest_officina_diagram_d1", "officina_diagram_d1", ""),
             ("guest_officina_diagram_d2", "officina_diagram_d2", ""),
+            ("guest_officina_diagram_layout", "officina_diagram_layout", ""),
             ("guest_officina_diagram_scale_bench", "officina_diagram_scale_bench", "--nocapture"),
         ]
         for idx, (label, bin_name, extra_args) in enumerate(test_suites):
@@ -797,6 +1150,7 @@ try:
             f"if [ ! -S {RUN_DIR}/fresco.sock ]; then echo SMOKE=NO_FRESCOD; cat {RUN_DIR}/frescod.log; else "
             f"rm -f {RUN_DIR}/screen*.png; "
             f"env HOME={RUN_DIR} FRESCO_SOCKET={RUN_DIR}/fresco.sock "
+            f"OFFICINA_CONVERT=/root/diagram-gate/officina-convert "
             f"daemon -f -o {RUN_DIR}/app.log /root/diagram-gate/atrium-diagram {RUN_DIR}/out-vsdx.odiagram </dev/null; "
             "i=0; shot=''; "
             "while [ $i -lt 30 ]; do "

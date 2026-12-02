@@ -168,6 +168,11 @@ pub fn draw_page_in_viewport(
     // Visio bottom-left Y-up inches → page-space top-left Y-down points.
     let page_to_pt: Affine2D = [PT_PER_IN, 0.0, 0.0, -PT_PER_IN, 0.0, fg_h_pt];
 
+    // Global visit budgets shared across background chains and the foreground page so a
+    // 32-level doubling group DAG (`2^32` virtual paths) cannot hang any caller.
+    let mut remaining_visits = MAX_SHAPES_PER_PAGE;
+    let mut remaining_jump_visits = MAX_SHAPES_PER_PAGE;
+
     // Collect background page chain (cycle-guarded, deepest background first),
     // all aligned at the foreground page's bottom-left origin (0, 0).
     if opts.include_background {
@@ -187,11 +192,36 @@ pub fn draw_page_in_viewport(
             }
         }
         for bp in chain.into_iter().rev() {
-            draw_page_shapes(doc, bp, &page_to_pt, fonts, opts, vp, None, &mut out);
+            if remaining_visits == 0 {
+                break;
+            }
+            draw_page_shapes(
+                doc,
+                bp,
+                &page_to_pt,
+                fonts,
+                opts,
+                vp,
+                None,
+                &mut remaining_visits,
+                &mut remaining_jump_visits,
+                &mut out,
+            );
         }
     }
 
-    draw_page_shapes(doc, fg, &page_to_pt, fonts, opts, vp, index, &mut out);
+    draw_page_shapes(
+        doc,
+        fg,
+        &page_to_pt,
+        fonts,
+        opts,
+        vp,
+        index,
+        &mut remaining_visits,
+        &mut remaining_jump_visits,
+        &mut out,
+    );
     out
 }
 
@@ -204,9 +234,16 @@ fn draw_page_shapes(
     opts: &DrawOptions,
     viewport_in: Option<[f64; 4]>,
     index: Option<&PageSpatialIndex>,
+    remaining_visits: &mut usize,
+    remaining_jump_visits: &mut usize,
     out: &mut Vec<DrawItem>,
 ) {
-    let (jump_map, jump_opts) = compute_page_line_jumps(doc, page, opts, viewport_in, index);
+    if *remaining_visits == 0 {
+        return;
+    }
+    let (jump_map, jump_opts) =
+        compute_page_line_jumps(doc, page, opts, viewport_in, index, remaining_jump_visits);
+    let mut visited = HashSet::new();
     if let (Some(vp), Some(idx)) = (viewport_in, index) {
         let (mut vis_tl, vis_shapes) = idx.query_visible_for_draw(vp);
         let unresolved = idx.unresolved_inherited_top_levels();
@@ -216,6 +253,9 @@ fn draw_page_shapes(
             vis_tl.dedup();
         }
         for tl_order in vis_tl {
+            if *remaining_visits == 0 {
+                break;
+            }
             let Some(&sid) = page.top_level.get(tl_order as usize) else {
                 continue;
             };
@@ -235,6 +275,8 @@ fn draw_page_shapes(
                 if is_unresolved { None } else { Some(&vis_shapes) },
                 if is_unresolved { Some(vp) } else { None },
                 0,
+                remaining_visits,
+                &mut visited,
                 out,
             );
         }
@@ -242,6 +284,9 @@ fn draw_page_shapes(
     }
 
     for &sid in &page.top_level {
+        if *remaining_visits == 0 {
+            break;
+        }
         draw_shape(
             doc,
             page,
@@ -257,6 +302,8 @@ fn draw_page_shapes(
             None,
             viewport_in,
             0,
+            remaining_visits,
+            &mut visited,
             out,
         );
     }
@@ -268,13 +315,18 @@ fn compute_page_line_jumps(
     opts: &DrawOptions,
     viewport_in: Option<[f64; 4]>,
     index: Option<&PageSpatialIndex>,
+    remaining_visits: &mut usize,
 ) -> (HashMap<ShapeId, Vec<LineJump>>, JumpOptions) {
     let jump_opts = JumpOptions {
         code: JumpCode::from_u8(page.routing.line_jump_code),
         style: JumpStyle::from_u8(page.routing.line_jump_style),
         radius_in: (0.06 * page.routing.line_jump_factor_x.max(0.1)).clamp(0.02, 0.25),
     };
+    if *remaining_visits == 0 {
+        return (HashMap::new(), jump_opts);
+    }
 
+    let mut visited = HashSet::new();
     if let (Some(vp), Some(idx)) = (viewport_in, index) {
         let pad = jump_opts.radius_in;
         let expanded = [vp[0] - pad, vp[1] - pad, vp[2] + pad, vp[3] + pad];
@@ -301,6 +353,9 @@ fn compute_page_line_jumps(
         }
         let mut entries: Vec<(ShapeId, Vec<(f64, f64)>, ConnectorJumpMeta)> = Vec::new();
         for tl_order in vis_tl {
+            if *remaining_visits == 0 {
+                break;
+            }
             let Some(&sid) = page.top_level.get(tl_order as usize) else { continue };
             let is_unresolved = !unresolved.is_empty() && unresolved.binary_search(&tl_order).is_ok();
             collect_connector_polylines(
@@ -314,19 +369,28 @@ fn compute_page_line_jumps(
                 if is_unresolved { None } else { Some(&vis_1d) },
                 if is_unresolved { Some(expanded) } else { None },
                 0,
+                remaining_visits,
+                &mut visited,
                 &mut entries,
             );
         }
         return finish_line_jumps(entries, jump_opts);
     }
 
-    let any_override = page.shapes.iter().any(|s| {
-        s.is_1d
-            && s.line_1d
+    let mut has_1d = false;
+    let mut any_override = false;
+    for s in &page.shapes {
+        if s.is_1d {
+            has_1d = true;
+            if s.line_1d
                 .and_then(|l| l.line_jump_code)
                 .is_some_and(|c| c != 0)
-    });
-    if jump_opts.code == JumpCode::None && !any_override {
+            {
+                any_override = true;
+            }
+        }
+    }
+    if !has_1d || (jump_opts.code == JumpCode::None && !any_override) {
         return (HashMap::new(), jump_opts);
     }
 
@@ -336,6 +400,9 @@ fn compute_page_line_jumps(
     });
     let mut entries: Vec<(ShapeId, Vec<(f64, f64)>, ConnectorJumpMeta)> = Vec::new();
     for &sid in &page.top_level {
+        if *remaining_visits == 0 {
+            break;
+        }
         collect_connector_polylines(
             doc,
             page,
@@ -347,6 +414,8 @@ fn compute_page_line_jumps(
             None,
             expanded_vp,
             0,
+            remaining_visits,
+            &mut visited,
             &mut entries,
         );
     }
@@ -385,11 +454,14 @@ fn collect_connector_polylines(
     visible_filter: Option<&HashSet<ShapeId>>,
     raw_vp: Option<[f64; 4]>,
     depth: usize,
+    remaining_visits: &mut usize,
+    visited: &mut HashSet<ShapeId>,
     out: &mut Vec<(ShapeId, Vec<(f64, f64)>, ConnectorJumpMeta)>,
 ) {
-    if depth > MAX_GROUP_DEPTH {
+    if depth > MAX_GROUP_DEPTH || *remaining_visits == 0 || !visited.insert(sid) {
         return;
     }
+    *remaining_visits -= 1;
     let Some(shape) = page.shape(sid) else { return };
     if shape.kind == ShapeKind::Guide && opts.for_print {
         return;
@@ -461,6 +533,9 @@ fn collect_connector_polylines(
 
     if shape.kind == ShapeKind::Group {
         for &cid in &shape.children {
+            if *remaining_visits == 0 {
+                break;
+            }
             collect_connector_polylines(
                 doc,
                 page,
@@ -472,6 +547,8 @@ fn collect_connector_polylines(
                 visible_filter,
                 raw_vp,
                 depth + 1,
+                remaining_visits,
+                visited,
                 out,
             );
         }
@@ -494,11 +571,14 @@ fn draw_shape(
     visible_filter: Option<&HashSet<ShapeId>>,
     raw_vp: Option<[f64; 4]>,
     depth: usize,
+    remaining_visits: &mut usize,
+    visited: &mut HashSet<ShapeId>,
     out: &mut Vec<DrawItem>,
 ) {
-    if depth > MAX_GROUP_DEPTH {
+    if depth > MAX_GROUP_DEPTH || *remaining_visits == 0 || !visited.insert(sid) {
         return;
     }
+    *remaining_visits -= 1;
     let Some(shape) = page.shape(sid) else { return };
     if shape.kind == ShapeKind::Guide && opts.for_print {
         return;
@@ -520,6 +600,44 @@ fn draw_shape(
 
     let eff_master = shape.master_id.or(inherited_master);
     let m_visio = mul(parent_visio, &shape_to_parent(&shape.xform));
+
+    // Fast path for pure structural container groups (no own geometry, text, data graphic,
+    // master, or group opacity): avoids redundant style/geometry allocations during deep traversal.
+    if shape.kind == ShapeKind::Group
+        && shape.geoms.is_empty()
+        && shape.text.is_empty()
+        && shape.data_graphic.is_none()
+        && eff_master.is_none()
+        && shape.style.opacity.is_none()
+        && shape.style.fill_style.is_none()
+    {
+        for &cid in &shape.children {
+            if *remaining_visits == 0 {
+                break;
+            }
+            draw_shape(
+                doc,
+                page,
+                cid,
+                &m_visio,
+                page_to_pt,
+                eff_layers,
+                eff_master,
+                jump_map,
+                jump_opts,
+                fonts,
+                opts,
+                visible_filter,
+                raw_vp,
+                depth + 1,
+                remaining_visits,
+                visited,
+                out,
+            );
+        }
+        return;
+    }
+
     let own_visible = match (visible_filter, raw_vp) {
         (Some(vis), _) => vis.contains(&sid),
         (None, Some(vp)) => {
@@ -829,6 +947,9 @@ fn draw_shape(
     // 3. Group children in z-order.
     if shape.kind == ShapeKind::Group {
         for &cid in &shape.children {
+            if *remaining_visits == 0 {
+                break;
+            }
             draw_shape(
                 doc,
                 page,
@@ -844,6 +965,8 @@ fn draw_shape(
                 visible_filter,
                 raw_vp,
                 depth + 1,
+                remaining_visits,
+                visited,
                 out,
             );
         }
@@ -1221,5 +1344,61 @@ pub fn dash_lengths_pt(dash: &DashPattern, width_pt: f64) -> Option<(Vec<f64>, f
         DashPattern::DashDotDot => Some((vec![w * 4.0, w * 2.0, w, w * 2.0, w, w * 2.0], 0.0)),
         DashPattern::LongDash => Some((vec![w * 8.0, w * 3.0], 0.0)),
         DashPattern::Custom(v, phase) => (!v.is_empty()).then(|| (v.clone(), *phase)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use officina_text::layout::FixedFonts;
+    use std::time::{Duration, Instant};
+
+    fn build_doubling_group_dag_page(page_id: PageId, name: &str, levels: usize) -> Page {
+        let mut page = Page::new(page_id, name);
+        // Enable line jumps to exercise `collect_connector_polylines` budget too.
+        page.routing.line_jump_code = 1;
+        let leaf = Shape::new_rect(1, 1.0, 1.0, 1.0, 1.0);
+        page.shapes.push(leaf);
+        for lvl in 1..=levels {
+            let sid = (lvl + 1) as ShapeId;
+            let child_id = lvl as ShapeId;
+            let mut grp = Shape::new_rect(sid, 0.0, 0.0, 2.0, 2.0);
+            grp.kind = ShapeKind::Group;
+            grp.name = format!("G{lvl}");
+            grp.geoms.clear();
+            grp.children = vec![child_id, child_id];
+            page.shapes.push(grp);
+        }
+        page.top_level.push((levels + 1) as ShapeId);
+        page
+    }
+
+    #[test]
+    fn doubling_32_level_group_dag_terminates_under_budget() {
+        let mut doc = Diagram::new();
+        let mut bg = build_doubling_group_dag_page(2, "BgDag", MAX_GROUP_DEPTH);
+        bg.is_background = true;
+        let mut fg = build_doubling_group_dag_page(1, "FgDag", MAX_GROUP_DEPTH);
+        fg.back_page = Some(2);
+        doc.pages = vec![fg, bg];
+
+        let t0 = Instant::now();
+        let items = draw_page(&doc, 0, &FixedFonts, &DrawOptions::default());
+        let elapsed = t0.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "32-level doubling group DAG took {elapsed:?}, expected < 50 ms"
+        );
+        // Shared budget across background + foreground caps emitted items to <= MAX_SHAPES_PER_PAGE + page_fill.
+        assert!(
+            items.len() <= MAX_SHAPES_PER_PAGE + 2,
+            "emitted {} items, exceeding visit cap",
+            items.len()
+        );
+        assert!(
+            !items.is_empty(),
+            "expected at least page fill / bounded shapes to be emitted"
+        );
     }
 }

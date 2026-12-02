@@ -35,12 +35,13 @@ types = [
 ]
 mode = "edit"
 
-# Templates and legacy Visio XML (.vdx) open in view/import mode: ordinary Save
-# routes to Save As so templates and read-only legacy drawings are never overwritten.
+# Templates and legacy Visio drawings (.vsd, .vdx) open in view/import mode:
+# ordinary Save routes to Save As so templates and legacy drawings are never overwritten.
 [[opens]]
 types = [
     "application/vnd.ms-visio.template.main+xml",
     "application/vnd.ms-visio.template.macroenabled.main+xml",
+    "application/vnd.visio",
     "application/vnd.visio.xml",
 ]
 mode = "view"

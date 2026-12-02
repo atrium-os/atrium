@@ -7,6 +7,9 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use officina_diagram::layout::{
+    AlignMode, DistributeAxis, LayoutAlgorithm, LayoutDir, LayoutOptions, MatchSizeMode,
+};
 use officina_diagram::model::{ShapeId, Stencil};
 use officina_diagram::ops::{
     duplicate_selection_ops, group_shapes_ops, reorder_op, ungroup_shape_ops, DiagramOp,
@@ -95,6 +98,16 @@ pub enum Cmd {
     AlignBottom,
     DistributeH,
     DistributeV,
+    MatchWidth,
+    MatchHeight,
+    MatchSize,
+    LayoutTopDown,
+    LayoutLeftRight,
+    LayoutBottomUp,
+    LayoutRightLeft,
+    LayoutOrgTree,
+    LayoutNetwork,
+    FitPageToContent,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -512,14 +525,34 @@ impl DiagramApp {
             Cmd::SendToBack => self.apply_zorder(ZOrderAction::SendToBack),
             Cmd::BringForward => self.apply_zorder(ZOrderAction::BringForward),
             Cmd::SendBackward => self.apply_zorder(ZOrderAction::SendBackward),
-            Cmd::AlignLeft => self.align_selected(0),
-            Cmd::AlignCenter => self.align_selected(1),
-            Cmd::AlignRight => self.align_selected(2),
-            Cmd::AlignTop => self.align_selected(3),
-            Cmd::AlignMiddle => self.align_selected(4),
-            Cmd::AlignBottom => self.align_selected(5),
-            Cmd::DistributeH => self.distribute_selected(true),
-            Cmd::DistributeV => self.distribute_selected(false),
+            Cmd::AlignLeft => self.align_selected(AlignMode::Left),
+            Cmd::AlignCenter => self.align_selected(AlignMode::CenterX),
+            Cmd::AlignRight => self.align_selected(AlignMode::Right),
+            Cmd::AlignTop => self.align_selected(AlignMode::Top),
+            Cmd::AlignMiddle => self.align_selected(AlignMode::MiddleY),
+            Cmd::AlignBottom => self.align_selected(AlignMode::Bottom),
+            Cmd::DistributeH => self.distribute_selected(DistributeAxis::Horizontal),
+            Cmd::DistributeV => self.distribute_selected(DistributeAxis::Vertical),
+            Cmd::MatchWidth => self.match_selected_size(MatchSizeMode::Width),
+            Cmd::MatchHeight => self.match_selected_size(MatchSizeMode::Height),
+            Cmd::MatchSize => self.match_selected_size(MatchSizeMode::Both),
+            Cmd::LayoutTopDown => {
+                self.run_auto_layout(LayoutAlgorithm::Hierarchical(LayoutDir::TopToBottom))
+            }
+            Cmd::LayoutLeftRight => {
+                self.run_auto_layout(LayoutAlgorithm::Hierarchical(LayoutDir::LeftToRight))
+            }
+            Cmd::LayoutBottomUp => {
+                self.run_auto_layout(LayoutAlgorithm::Hierarchical(LayoutDir::BottomToTop))
+            }
+            Cmd::LayoutRightLeft => {
+                self.run_auto_layout(LayoutAlgorithm::Hierarchical(LayoutDir::RightToLeft))
+            }
+            Cmd::LayoutOrgTree => {
+                self.run_auto_layout(LayoutAlgorithm::Tree(LayoutDir::TopToBottom))
+            }
+            Cmd::LayoutNetwork => self.run_auto_layout(LayoutAlgorithm::Network),
+            Cmd::FitPageToContent => self.fit_page_to_content(),
             Cmd::ZoomIn => self.zoom_factor(1.25),
             Cmd::ZoomOut => self.zoom_factor(0.8),
             Cmd::ZoomReset => self.set_zoom(1.0),
@@ -685,102 +718,50 @@ impl DiagramApp {
         }
     }
 
-    fn align_selected(&self, mode: u8) {
+    fn align_selected(&self, mode: AlignMode) {
         let sel = self.canvas.borrow().selected.clone();
-        if sel.len() < 2 {
-            return;
+        if self.doc.borrow_mut().align_shapes(&sel, mode) {
+            self.changed();
         }
-        let mut doc = self.doc.borrow_mut();
-        let Some(page_id) = doc.current_page_id() else { return };
-        let Some(page) = doc.current_page().cloned() else { return };
-        let mut boxes = Vec::new();
-        for &sid in &sel {
-            if let Some(sh) = page.shape(sid) {
-                let x0 = sh.xform.pin_x - sh.xform.loc_pin_x;
-                let y0 = sh.xform.pin_y - sh.xform.loc_pin_y;
-                boxes.push((sid, sh.xform, x0, y0, x0 + sh.xform.width, y0 + sh.xform.height));
-            }
-        }
-        if boxes.len() < 2 {
-            return;
-        }
-        let min_x = boxes.iter().map(|b| b.2).fold(f64::INFINITY, f64::min);
-        let min_y = boxes.iter().map(|b| b.3).fold(f64::INFINITY, f64::min);
-        let max_x = boxes.iter().map(|b| b.4).fold(f64::NEG_INFINITY, f64::max);
-        let max_y = boxes.iter().map(|b| b.5).fold(f64::NEG_INFINITY, f64::max);
-        let mid_x = (min_x + max_x) * 0.5;
-        let mid_y = (min_y + max_y) * 0.5;
-
-        let mut ops = Vec::new();
-        for (sid, mut xf, _, _, _, _) in boxes {
-            match mode {
-                0 => xf.pin_x = min_x + xf.loc_pin_x,
-                1 => xf.pin_x = mid_x,
-                2 => xf.pin_x = max_x - (xf.width - xf.loc_pin_x),
-                3 => xf.pin_y = max_y - (xf.height - xf.loc_pin_y),
-                4 => xf.pin_y = mid_y,
-                5 => xf.pin_y = min_y + xf.loc_pin_y,
-                _ => {}
-            }
-            ops.push(DiagramOp::SetShapeXform {
-                page_id,
-                shape_id: sid,
-                xform: xf,
-            });
-        }
-        doc.run_with_reroute("Align", ops, &sel);
-        drop(doc);
-        self.changed();
     }
 
-    fn distribute_selected(&self, horizontal: bool) {
+    fn distribute_selected(&self, axis: DistributeAxis) {
         let sel = self.canvas.borrow().selected.clone();
-        if sel.len() < 3 {
-            return;
+        if self.doc.borrow_mut().distribute_shapes(&sel, axis) {
+            self.changed();
         }
-        let mut doc = self.doc.borrow_mut();
-        let Some(page_id) = doc.current_page_id() else { return };
-        let Some(page) = doc.current_page().cloned() else { return };
-        let mut items: Vec<(ShapeId, officina_diagram::model::Xform2D)> = sel
-            .iter()
-            .filter_map(|&sid| page.shape(sid).map(|s| (sid, s.xform)))
-            .collect();
-        if items.len() < 3 {
-            return;
+    }
+
+    fn match_selected_size(&self, mode: MatchSizeMode) {
+        let sel = self.canvas.borrow().selected.clone();
+        if self.doc.borrow_mut().match_size(&sel, mode) {
+            self.changed();
         }
-        items.sort_by(|a, b| {
-            let ka = if horizontal { a.1.pin_x } else { a.1.pin_y };
-            let kb = if horizontal { b.1.pin_x } else { b.1.pin_y };
-            ka.total_cmp(&kb)
-        });
-        let first = if horizontal {
-            items[0].1.pin_x
-        } else {
-            items[0].1.pin_y
-        };
-        let last = if horizontal {
-            items[items.len() - 1].1.pin_x
-        } else {
-            items[items.len() - 1].1.pin_y
-        };
-        let step = (last - first) / (items.len() - 1) as f64;
-        let mut ops = Vec::new();
-        for (i, (sid, mut xf)) in items.into_iter().enumerate() {
-            let target = first + step * i as f64;
-            if horizontal {
-                xf.pin_x = target;
-            } else {
-                xf.pin_y = target;
+    }
+
+    fn run_auto_layout(&self, algo: LayoutAlgorithm) {
+        let res = self
+            .doc
+            .borrow_mut()
+            .auto_layout(algo, LayoutOptions::default());
+        match res {
+            Ok(true) => self.changed(),
+            Ok(false) => {}
+            Err(e) => {
+                self.doc.borrow_mut().status = format!("Layout failed: {e}");
+                self.changed();
             }
-            ops.push(DiagramOp::SetShapeXform {
-                page_id,
-                shape_id: sid,
-                xform: xf,
-            });
         }
-        doc.run_with_reroute("Distribute", ops, &sel);
-        drop(doc);
-        self.changed();
+    }
+
+    fn fit_page_to_content(&self) {
+        let changed = self.doc.borrow_mut().fit_page_to_content(0.5);
+        if changed {
+            if let Some(p) = self.doc.borrow().current_page() {
+                self.canvas.borrow_mut().camera.fit_page(p.width_in, p.height_in);
+            }
+            self.changed();
+        }
     }
 
     pub fn run_dock_action(&self, action: DockAction) {
@@ -1008,6 +989,7 @@ impl DiagramApp {
     }
 
     pub fn run_inspector_action(&self, action: InspectorAction) {
+        let is_fit_page = matches!(action, InspectorAction::FitPageToContent);
         let sel = self.canvas.borrow().selected.clone();
         let mut ss = self.shapesheet_open.get();
         let mut ist = self.inspector_state.borrow_mut();
@@ -1016,6 +998,11 @@ impl DiagramApp {
         drop(ist);
         self.shapesheet_open.set(ss);
         if changed {
+            if is_fit_page {
+                if let Some(p) = self.doc.borrow().current_page() {
+                    self.canvas.borrow_mut().camera.fit_page(p.width_in, p.height_in);
+                }
+            }
             self.changed();
         }
     }
@@ -1249,6 +1236,10 @@ impl View for DiagramApp {
             ("Text", 50.0, Cmd::ToolText, active_tool == Tool::Text),
             ("Group", 58.0, Cmd::Group, false),
             ("Align", 56.0, Cmd::AlignLeft, false),
+            ("Layout", 58.0, Cmd::LayoutTopDown, false),
+            ("Tree", 46.0, Cmd::LayoutOrgTree, false),
+            ("Net", 42.0, Cmd::LayoutNetwork, false),
+            ("FitPg", 48.0, Cmd::FitPageToContent, false),
             ("Front", 54.0, Cmd::BringToFront, false),
             ("-", 28.0, Cmd::ZoomOut, false),
             ("+", 28.0, Cmd::ZoomIn, false),
@@ -1584,8 +1575,10 @@ impl View for DiagramApp {
             );
         }
 
-        // 7. Bottom Page Tabs bar.
-        let tabs_rect = Rect::new(0.0, win_h - STATUS_H - TABS_H, win_w, TABS_H);
+        // 7. Bottom Page Tabs bar (clamped so it stays visible at 1280x720 and smaller heights).
+        let status_y = (win_h - STATUS_H).max(content_top + 80.0).min((win_h - STATUS_H).max(0.0));
+        let tabs_y = (status_y - TABS_H).max(0.0);
+        let tabs_rect = Rect::new(0.0, tabs_y, win_w, TABS_H);
         {
             let doc_ref = self.doc.borrow();
             let actions = self.ui_actions.clone();
@@ -1611,7 +1604,7 @@ impl View for DiagramApp {
         }
 
         // 8. Bottom Status Bar (Zoom %, Grid/Snap toggles, Shape/Selection counts, Cursor, Status).
-        let status_rect = Rect::new(0.0, win_h - STATUS_H, win_w, STATUS_H);
+        let status_rect = Rect::new(0.0, status_y, win_w, STATUS_H);
         ctx.add(Node::Rect {
             rect: status_rect,
             fill: t.bg_surface(),

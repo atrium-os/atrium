@@ -30,20 +30,34 @@ pub fn cache_epoch() -> u64 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct CacheKey {
-    doc_key: u64,
-    media: MediaId,
-    /// Quantized screen transform, clipped tile offset relative to image origin,
-    /// source point dimensions, crop rect, and opacity.
-    w: u32,
-    h: u32,
-    clip_dx_q: i32,
-    clip_dy_q: i32,
-    w_pt_q: i32,
-    h_pt_q: i32,
-    xf_q: [i32; 4],
-    crop_q: [i32; 4],
-    alpha_q: u8,
+enum CacheKey {
+    /// Raw decoded RGBA8 texture cached once per `(doc_key, media)` for native `Node::ImageXf` / `Node::Image`.
+    Raw {
+        doc_key: u64,
+        media: MediaId,
+    },
+    /// Viewport-clipped CPU-resampled fallback tile for extreme out-of-range transforms.
+    Tile {
+        doc_key: u64,
+        media: MediaId,
+        w: u32,
+        h: u32,
+        clip_dx_q: i32,
+        clip_dy_q: i32,
+        w_pt_q: i32,
+        h_pt_q: i32,
+        xf_q: [i32; 4],
+        crop_q: [i32; 4],
+        alpha_q: u8,
+    },
+}
+
+impl CacheKey {
+    fn doc_key(&self) -> u64 {
+        match *self {
+            CacheKey::Raw { doc_key, .. } | CacheKey::Tile { doc_key, .. } => doc_key,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -94,7 +108,7 @@ impl RasterCache {
     fn clear_doc(&mut self, doc_key: u64) {
         let mut removed = 0usize;
         self.map.retain(|k, v| {
-            if k.doc_key == doc_key {
+            if k.doc_key() == doc_key {
                 removed = removed.saturating_add(v.1);
                 false
             } else {
@@ -179,6 +193,53 @@ pub fn sniff_picture_mime(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// Decodes and caches the raw RGBA8 [`Image`] for `(doc_key, media)` inside the
+/// shared 256 MiB LRU cache (bounded to `<= 4096×4096` px) without any CPU
+/// rotation or resampling. Reuses the same `Image` id across frames so Fresco
+/// uploads the texture blob once and transforms it via `ATRIUM_CORE_TEXTURE_XF`.
+pub fn decoded_image(doc: &Diagram, doc_key: u64, media: MediaId) -> Option<Image> {
+    let key = CacheKey::Raw { doc_key, media };
+    if let Some(cached) = CACHE.with(|c| c.borrow_mut().get(&key)) {
+        return cached;
+    }
+    let item = doc.media(media)?;
+    let (nat_w, nat_h) = if item.natural_w > 0 && item.natural_h > 0 {
+        (item.natural_w, item.natural_h)
+    } else {
+        natural_size(&item.bytes).unwrap_or((2_048, 2_048))
+    };
+    let max_side = nat_w.max(nat_h).max(1);
+    let (tw, th) = if max_side > MAX_RASTER_DIM {
+        let scale = MAX_RASTER_DIM as f64 / max_side as f64;
+        (
+            ((nat_w as f64 * scale).round() as u32).clamp(1, MAX_RASTER_DIM),
+            ((nat_h as f64 * scale).round() as u32).clamp(1, MAX_RASTER_DIM),
+        )
+    } else {
+        (nat_w.clamp(1, MAX_RASTER_DIM), nat_h.clamp(1, MAX_RASTER_DIM))
+    };
+
+    let decoded = decode_picture(&item.bytes, tw, th);
+    let img = decoded.and_then(|px| {
+        if px.width == 0
+            || px.height == 0
+            || px.width > MAX_RASTER_DIM
+            || px.height > MAX_RASTER_DIM
+        {
+            return None;
+        }
+        let expected = (px.width as usize)
+            .checked_mul(px.height as usize)
+            .and_then(|n| n.checked_mul(4))?;
+        if px.rgba.len() != expected {
+            return None;
+        }
+        Some(Image::new(px.width, px.height, px.rgba))
+    });
+    CACHE.with(|c| c.borrow_mut().put(key, img.clone()));
+    img
+}
+
 /// Resolves a viewport-clipped, optionally rotated/cropped RGBA8 `Image` for a
 /// `DrawItem::Image` (Rule 6: strictly bounded to `<= 4096x4096` px inside the
 /// 256 MiB LRU cache). Returns `(screen_rect, Image)`.
@@ -240,7 +301,7 @@ pub fn render_image_clipped(
     let eff_alpha = opacity.clamp(0.0, 1.0);
     let alpha_q = (eff_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
 
-    let key = CacheKey {
+    let key = CacheKey::Tile {
         doc_key,
         media,
         w: out_w,

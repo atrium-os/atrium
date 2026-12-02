@@ -30,6 +30,7 @@ pub enum Format {
     Vsdm,
     Vssm,
     Vstm,
+    Vsd,
     Vdx,
     Odg,
     Svg,
@@ -57,6 +58,8 @@ pub fn format_of(name: &str) -> Format {
         Format::Vssm
     } else if lower.ends_with(".vstm") {
         Format::Vstm
+    } else if lower.ends_with(".vsd") {
+        Format::Vsd
     } else if lower.ends_with(".vdx") {
         Format::Vdx
     } else if lower.ends_with(".odg") {
@@ -79,6 +82,12 @@ pub fn is_native(name: &str) -> bool {
 /// Templates open as a new untitled diagram so Save routes to Save As.
 pub fn is_template(name: &str) -> bool {
     matches!(format_of(name), Format::Vstx | Format::Vstm)
+}
+
+/// Legacy read-only import formats (`.vsd`, `.vdx`) never overwrite in place;
+/// ordinary Save prompts Save As.
+pub fn is_import_only(name: &str) -> bool {
+    matches!(format_of(name), Format::Vsd | Format::Vdx)
 }
 
 /// Returns the filename stem without its final extension.
@@ -139,6 +148,7 @@ pub fn load_with(name: &str, data: &[u8], password: Option<&str>) -> Result<Doc,
         Format::Vsdm => Some("vsdm"),
         Format::Vssm => Some("vssm"),
         Format::Vstm => Some("vstm"),
+        Format::Vsd => Some("vsd"),
         Format::Vdx => Some("vdx"),
         Format::Odg => Some("odg"),
         Format::Svg => Some("svg"),
@@ -373,7 +383,7 @@ pub fn encode(doc: &Doc, format: Format, fonts: &dyn Fonts) -> io::Result<Vec<u8
                 None => Ok(raw),
             }
         }
-        Format::Vdx | Format::Other => doc.stored_native(),
+        Format::Vsd | Format::Vdx | Format::Other => doc.stored_native(),
     }
 }
 

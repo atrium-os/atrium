@@ -9,6 +9,9 @@
 //! Shape Data (`Property`) Add/Edit/Remove CRUD, and a collapsible ShapeSheet
 //! cell viewer/formula editor drawer with live reactive recalculation.
 
+use officina_diagram::layout::{
+    AlignMode, DistributeAxis, LayoutAlgorithm, LayoutDir, LayoutOptions, MatchSizeMode,
+};
 use officina_diagram::model::{
     Cell, Color, DashPattern, Diagram, Fill, GradientStop, HatchPattern, Page, PropType, Shape,
     ShapeId, ShapeProperty,
@@ -125,6 +128,11 @@ pub enum InspectorAction {
     CommitShapeSheetFormula { cell_name: String, formula: String },
     CancelEditShapeSheetCell,
     AddUserCell,
+    AutoLayout(LayoutAlgorithm),
+    Align(AlignMode),
+    Distribute(DistributeAxis),
+    MatchSize(MatchSizeMode),
+    FitPageToContent,
 }
 
 /// Returns the next curated Visio arrowhead id in `0..=45` after `cur`.
@@ -541,6 +549,27 @@ pub fn apply_action(
             }
             return false;
         }
+        InspectorAction::AutoLayout(algo) => {
+            return match doc.auto_layout(*algo, LayoutOptions::default()) {
+                Ok(changed) => changed,
+                Err(e) => {
+                    doc.status = format!("Layout failed: {e}");
+                    true
+                }
+            };
+        }
+        InspectorAction::FitPageToContent => {
+            return doc.fit_page_to_content(0.5);
+        }
+        InspectorAction::Align(mode) => {
+            return doc.align_shapes(selected, *mode);
+        }
+        InspectorAction::Distribute(axis) => {
+            return doc.distribute_shapes(selected, *axis);
+        }
+        InspectorAction::MatchSize(mode) => {
+            return doc.match_size(selected, *mode);
+        }
         _ => {}
     }
 
@@ -864,7 +893,12 @@ pub fn apply_action(
             | InspectorAction::BeginEditShapeSheetCell(_)
             | InspectorAction::CommitShapeSheetFormula { .. }
             | InspectorAction::CancelEditShapeSheetCell
-            | InspectorAction::AddUserCell => {}
+            | InspectorAction::AddUserCell
+            | InspectorAction::AutoLayout(_)
+            | InspectorAction::Align(_)
+            | InspectorAction::Distribute(_)
+            | InspectorAction::MatchSize(_)
+            | InspectorAction::FitPageToContent => {}
         }
     }
 
@@ -925,7 +959,7 @@ pub fn render_inspector(
         ctx.add(Node::Text {
             rect: Rect::new(x0, y, inner_w, 16.0),
             content: "PAGE PROPERTIES".into(),
-            style: h_style,
+            style: h_style.clone(),
         });
         y += 20.0;
         ctx.add(Node::Text {
@@ -950,15 +984,52 @@ pub fn render_inspector(
             style: val_style,
         });
         y += 24.0;
-        let e = emit;
+        let e_jmp = emit.clone();
         Button::secondary(format!(
             "Line Jumps: {}",
             jump_label(Some(page.routing.line_jump_code))
         ))
         .at(x0, y)
         .width(inner_w)
-        .on_click(move || e(InspectorAction::CycleLineJump))
+        .on_click(move || e_jmp(InspectorAction::CycleLineJump))
         .render(ctx);
+        y += 34.0;
+
+        if y + 148.0 <= max_y {
+            ctx.add(Node::Text {
+                rect: Rect::new(x0, y, inner_w, 14.0),
+                content: "AUTO LAYOUT".into(),
+                style: h_style.clone(),
+            });
+            y += 18.0;
+            let half = (inner_w - 4.0) * 0.5;
+            let layout_btns: [(&str, LayoutAlgorithm); 6] = [
+                ("Top-Down", LayoutAlgorithm::Hierarchical(LayoutDir::TopToBottom)),
+                ("Left-Right", LayoutAlgorithm::Hierarchical(LayoutDir::LeftToRight)),
+                ("Bottom-Up", LayoutAlgorithm::Hierarchical(LayoutDir::BottomToTop)),
+                ("Right-Left", LayoutAlgorithm::Hierarchical(LayoutDir::RightToLeft)),
+                ("Org Tree", LayoutAlgorithm::Tree(LayoutDir::TopToBottom)),
+                ("Network", LayoutAlgorithm::Network),
+            ];
+            for (idx, &(lbl, algo)) in layout_btns.iter().enumerate() {
+                let col = (idx % 2) as f32;
+                let e = emit.clone();
+                Button::secondary(lbl)
+                    .at(x0 + col * (half + 4.0), y)
+                    .width(half)
+                    .on_click(move || e(InspectorAction::AutoLayout(algo)))
+                    .render(ctx);
+                if idx % 2 == 1 {
+                    y += 30.0;
+                }
+            }
+            let e_fit = emit;
+            Button::secondary("Fit Page to Content")
+                .at(x0, y)
+                .width(inner_w)
+                .on_click(move || e_fit(InspectorAction::FitPageToContent))
+                .render(ctx);
+        }
         return;
     };
 
@@ -1182,6 +1253,67 @@ pub fn render_inspector(
         .width(qw)
         .on_click(move || e_fy(InspectorAction::FlipY))
         .render(ctx);
+        y += 34.0;
+    }
+
+    // 2b. Arrange section (Align / Distribute / Match Size) when 2+ shapes are selected.
+    if selected.len() >= 2 && y + 106.0 <= max_y {
+        ctx.add(Node::Text {
+            rect: Rect::new(x0, y, inner_w, 14.0),
+            content: "ARRANGE".into(),
+            style: h_style.clone(),
+        });
+        y += 16.0;
+
+        let aw = (inner_w - 15.0) / 6.0;
+        let align_btns: [(&str, AlignMode); 6] = [
+            ("L", AlignMode::Left),
+            ("C", AlignMode::CenterX),
+            ("R", AlignMode::Right),
+            ("T", AlignMode::Top),
+            ("M", AlignMode::MiddleY),
+            ("B", AlignMode::Bottom),
+        ];
+        for (i, &(lbl, mode)) in align_btns.iter().enumerate() {
+            let e = emit.clone();
+            Button::secondary(lbl)
+                .at(x0 + i as f32 * (aw + 3.0), y)
+                .width(aw)
+                .on_click(move || e(InspectorAction::Align(mode)))
+                .render(ctx);
+        }
+        y += 30.0;
+
+        let e_dh = emit.clone();
+        Button::secondary("Dist H")
+            .tooltip("Distribute Horizontally")
+            .at(x0, y)
+            .width(half)
+            .on_click(move || e_dh(InspectorAction::Distribute(DistributeAxis::Horizontal)))
+            .render(ctx);
+        let e_dv = emit.clone();
+        Button::secondary("Dist V")
+            .tooltip("Distribute Vertically")
+            .at(x0 + half + 4.0, y)
+            .width(half)
+            .on_click(move || e_dv(InspectorAction::Distribute(DistributeAxis::Vertical)))
+            .render(ctx);
+        y += 30.0;
+
+        let mw = (inner_w - 8.0) / 3.0;
+        let match_btns: [(&str, MatchSizeMode); 3] = [
+            ("Match W", MatchSizeMode::Width),
+            ("Match H", MatchSizeMode::Height),
+            ("Match Sz", MatchSizeMode::Both),
+        ];
+        for (i, &(lbl, mode)) in match_btns.iter().enumerate() {
+            let e = emit.clone();
+            Button::secondary(lbl)
+                .at(x0 + i as f32 * (mw + 4.0), y)
+                .width(mw)
+                .on_click(move || e(InspectorAction::MatchSize(mode)))
+                .render(ctx);
+        }
         y += 34.0;
     }
 

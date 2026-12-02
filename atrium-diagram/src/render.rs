@@ -16,7 +16,7 @@
 
 use std::sync::Arc;
 
-use fresco_protocol::{FillPaint, FillParams, FILL_MAX_COORD};
+use fresco_protocol::{FillPaint, FillParams, TextureXfParams, FILL_MAX_COORD};
 use officina_diagram::draw::{dash_lengths_pt, draw_page, DrawItem, DrawOptions, DrawPaint};
 use officina_diagram::geom::{apply, mul, shape_to_parent, Affine2D, FillRule, PathStep};
 use officina_diagram::model::{Diagram, GeomRow, LineCap, LineJoin, Page, Rgba, Shape, ShapeId};
@@ -456,7 +456,13 @@ pub fn render_display_list_cached(
         match item {
             DrawItem::PushGroup { opacity, .. } => {
                 let op = opacity.clamp(0.0, 1.0);
-                if planned_isolate_depth < MAX_SAFE_ISOLATE_DEPTH {
+                // A single-image opacity group folds directly into `Node::ImageXf::opacity`
+                // without allocating an isolated offscreen render target.
+                let single_image_group = matches!(
+                    (items.get(idx + 1), items.get(idx + 2)),
+                    (Some(DrawItem::Image { .. }), Some(DrawItem::PopGroup))
+                );
+                if planned_isolate_depth < MAX_SAFE_ISOLATE_DEPTH && !single_image_group {
                     planned_isolate_depth = planned_isolate_depth.saturating_add(1);
                     group_stack.push(GroupFrame {
                         opacity: op,
@@ -474,7 +480,9 @@ pub fn render_display_list_cached(
                         prev_alpha: eff_alpha,
                     });
                     eff_alpha = (eff_alpha * op).clamp(0.0, 1.0);
-                    stats.flattened_groups = stats.flattened_groups.saturating_add(1);
+                    if !single_image_group {
+                        stats.flattened_groups = stats.flattened_groups.saturating_add(1);
+                    }
                 }
             }
             DrawItem::PopGroup => {
@@ -676,31 +684,79 @@ pub fn render_display_list_cached(
                         continue;
                     }
                 }
-                // Rule 6: viewport-clipped rotated/cropped raster image capped at <= 4096x4096.
+                // Rule 6 + Wave 3: emit native Fresco `ATRIUM_CORE_TEXTURE_XF` (`Node::ImageXf`)
+                // directly on the cached RGBA texture for rotated, flipped, UV-cropped,
+                // semi-transparent, or viewport-clipped images without CPU pixel resampling.
                 let screen_xf = mul(&base_xf, xf);
-                if let Some((dst_rect, img)) = crate::decode::render_image_clipped(
-                    doc,
-                    doc_key,
-                    *media,
-                    &screen_xf,
-                    *w_pt,
-                    *h_pt,
-                    *crop,
-                    cam.viewport,
-                    eff_alpha,
-                ) {
-                    ensure_pending_groups(
-                        ctx,
-                        cam.viewport,
-                        &mut group_stack,
-                        &mut isolate_depth,
-                        &mut stats,
-                    );
-                    ctx.add(Node::Image {
-                        rect: dst_rect,
-                        image: img,
-                    });
-                    stats.canvas_ops_emitted = stats.canvas_ops_emitted.saturating_add(1);
+                match plan_image_emit(&screen_xf, *w_pt, *h_pt, *crop, eff_alpha, clip_rect) {
+                    ImageEmitPlan::Skip => {}
+                    ImageEmitPlan::Plain(rect) => {
+                        if let Some(img) = crate::decode::decoded_image(doc, doc_key, *media) {
+                            ensure_pending_groups(
+                                ctx,
+                                cam.viewport,
+                                &mut group_stack,
+                                &mut isolate_depth,
+                                &mut stats,
+                            );
+                            ctx.add(Node::Image { rect, image: img });
+                            stats.canvas_ops_emitted = stats.canvas_ops_emitted.saturating_add(1);
+                        }
+                    }
+                    ImageEmitPlan::TextureXf {
+                        transform,
+                        w,
+                        h,
+                        uv_rect,
+                        opacity,
+                        clip,
+                    } => {
+                        if let Some(img) = crate::decode::decoded_image(doc, doc_key, *media) {
+                            ensure_pending_groups(
+                                ctx,
+                                cam.viewport,
+                                &mut group_stack,
+                                &mut isolate_depth,
+                                &mut stats,
+                            );
+                            ctx.add(Node::ImageXf {
+                                image: img,
+                                transform,
+                                w,
+                                h,
+                                uv_rect,
+                                opacity,
+                                clip,
+                            });
+                            stats.canvas_ops_emitted = stats.canvas_ops_emitted.saturating_add(1);
+                        }
+                    }
+                    ImageEmitPlan::FallbackClipped => {
+                        if let Some((dst_rect, img)) = crate::decode::render_image_clipped(
+                            doc,
+                            doc_key,
+                            *media,
+                            &screen_xf,
+                            *w_pt,
+                            *h_pt,
+                            *crop,
+                            cam.viewport,
+                            eff_alpha,
+                        ) {
+                            ensure_pending_groups(
+                                ctx,
+                                cam.viewport,
+                                &mut group_stack,
+                                &mut isolate_depth,
+                                &mut stats,
+                            );
+                            ctx.add(Node::Image {
+                                rect: dst_rect,
+                                image: img,
+                            });
+                            stats.canvas_ops_emitted = stats.canvas_ops_emitted.saturating_add(1);
+                        }
+                    }
                 }
             }
             DrawItem::Text { xf, items: titems, .. } => {
@@ -859,6 +915,170 @@ pub fn render_display_list_cached(
     }
 
     stats
+}
+
+enum ImageEmitPlan {
+    Skip,
+    Plain(Rect),
+    TextureXf {
+        transform: [f32; 6],
+        w: f32,
+        h: f32,
+        uv_rect: [f32; 4],
+        opacity: f32,
+        clip: Option<[f32; 4]>,
+    },
+    FallbackClipped,
+}
+
+fn plan_image_emit(
+    screen_xf: &Affine2D,
+    w_pt: f64,
+    h_pt: f64,
+    crop: [f64; 4],
+    eff_alpha: f32,
+    clip_rect: [f32; 4],
+) -> ImageEmitPlan {
+    if !(w_pt.is_finite()
+        && h_pt.is_finite()
+        && w_pt > 0.0
+        && h_pt > 0.0
+        && screen_xf.iter().all(|v| v.is_finite())
+        && eff_alpha.is_finite())
+    {
+        return ImageEmitPlan::Skip;
+    }
+
+    let opacity = eff_alpha.clamp(0.0, 1.0);
+    if opacity <= 0.0 {
+        return ImageEmitPlan::Skip;
+    }
+
+    let raw_det = screen_xf[0] * screen_xf[3] - screen_xf[1] * screen_xf[2];
+    let sx = screen_xf[0].hypot(screen_xf[1]);
+    let sy = screen_xf[2].hypot(screen_xf[3]);
+    if !(raw_det.is_finite() && sx.is_finite() && sy.is_finite() && sx > 1e-9 && sy > 1e-9) {
+        return ImageEmitPlan::Skip;
+    }
+    let unit_det = raw_det / (sx * sy);
+    if !unit_det.is_finite() || unit_det.abs() < f64::from(TextureXfParams::MIN_DET) {
+        return ImageEmitPlan::Skip;
+    }
+
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for (lx, ly) in [(0.0, 0.0), (w_pt, 0.0), (w_pt, h_pt), (0.0, h_pt)] {
+        let (x, y) = apply(screen_xf, lx, ly);
+        if !x.is_finite() || !y.is_finite() {
+            return ImageEmitPlan::Skip;
+        }
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+
+    let vx0 = f64::from(clip_rect[0]);
+    let vy0 = f64::from(clip_rect[1]);
+    let vx1 = f64::from(clip_rect[2]);
+    let vy1 = f64::from(clip_rect[3]);
+    if max_x <= vx0 || min_x >= vx1 || max_y <= vy0 || min_y >= vy1 {
+        return ImageEmitPlan::Skip;
+    }
+    if (max_x - min_x) < 0.5 && (max_y - min_y) < 0.5 {
+        return ImageEmitPlan::Skip;
+    }
+
+    let cl = if crop[0].is_finite() { crop[0].clamp(0.0, 0.99) } else { 0.0 };
+    let ct = if crop[1].is_finite() { crop[1].clamp(0.0, 0.99) } else { 0.0 };
+    let cr = if crop[2].is_finite() { crop[2].clamp(0.0, 0.99) } else { 0.0 };
+    let cb = if crop[3].is_finite() { crop[3].clamp(0.0, 0.99) } else { 0.0 };
+    let u1 = (1.0 - cr).max(cl + 1e-4).min(1.0);
+    let u0 = cl.min(u1);
+    let v1 = (1.0 - cb).max(ct + 1e-4).min(1.0);
+    let v0 = ct.min(v1);
+    let uv_rect = [u0 as f32, v0 as f32, u1 as f32, v1 as f32];
+
+    let has_crop = uv_rect[0] > 1e-5
+        || uv_rect[1] > 1e-5
+        || uv_rect[2] < 1.0 - 1e-5
+        || uv_rect[3] < 1.0 - 1e-5;
+    let is_axis_aligned_unflipped = screen_xf[1].abs() <= 1e-6
+        && screen_xf[2].abs() <= 1e-6
+        && screen_xf[0] > 0.0
+        && screen_xf[3] > 0.0;
+    let is_opaque = opacity >= 0.999;
+    let fully_in_viewport = min_x >= vx0 && min_y >= vy0 && max_x <= vx1 && max_y <= vy1;
+
+    if is_axis_aligned_unflipped && !has_crop && is_opaque && fully_in_viewport {
+        return ImageEmitPlan::Plain(Rect::new(
+            min_x as f32,
+            min_y as f32,
+            (max_x - min_x) as f32,
+            (max_y - min_y) as f32,
+        ));
+    }
+
+    let w_screen = w_pt * sx;
+    let h_screen = h_pt * sy;
+    // Factor out excess scale if local quad exceeds 8192 logical px (keeping 2x HiDPI under MAX_COORD).
+    let q = (w_screen.max(h_screen) / 8_192.0).max(1.0);
+    let transform = [
+        ((screen_xf[0] / sx) * q) as f32,
+        ((screen_xf[1] / sx) * q) as f32,
+        ((screen_xf[2] / sy) * q) as f32,
+        ((screen_xf[3] / sy) * q) as f32,
+        screen_xf[4] as f32,
+        screen_xf[5] as f32,
+    ];
+    let w = (w_screen / q) as f32;
+    let h = (h_screen / q) as f32;
+
+    let params_1x = TextureXfParams {
+        slot_id: 1,
+        transform,
+        w,
+        h,
+        uv_rect,
+        opacity,
+        clip: Some(clip_rect),
+    };
+    let params_2x = TextureXfParams {
+        slot_id: 1,
+        transform: [
+            transform[0],
+            transform[1],
+            transform[2],
+            transform[3],
+            transform[4] * 2.0,
+            transform[5] * 2.0,
+        ],
+        w: w * 2.0,
+        h: h * 2.0,
+        uv_rect,
+        opacity,
+        clip: Some([
+            clip_rect[0] * 2.0,
+            clip_rect[1] * 2.0,
+            clip_rect[2] * 2.0,
+            clip_rect[3] * 2.0,
+        ]),
+    };
+
+    if params_1x.validate().is_ok() && params_2x.validate().is_ok() {
+        ImageEmitPlan::TextureXf {
+            transform,
+            w,
+            h,
+            uv_rect,
+            opacity,
+            clip: Some(clip_rect),
+        }
+    } else {
+        ImageEmitPlan::FallbackClipped
+    }
 }
 
 /// Emits the white page paper rectangle clipped to `cam.viewport`, painted

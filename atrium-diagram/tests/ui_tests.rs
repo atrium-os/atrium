@@ -862,12 +862,8 @@ fn stencil_dock_has_exactly_seven_packs_and_places_distinct_masters_without_id_c
     }
 }
 
-#[test]
-fn clipped_raster_cache_updates_on_pan() {
-    use atrium_diagram::decode;
-    use officina_diagram::model::Diagram;
+fn ensure_test_picture_decoder() {
     use officina_text::picture::{Decoder, Pixels};
-    use pergola::geom::Rect;
 
     struct SplitColorDecoder;
     impl Decoder for SplitColorDecoder {
@@ -892,7 +888,16 @@ fn clipped_raster_cache_updates_on_pan() {
         }
     }
 
-    officina_text::picture::install(Box::new(SplitColorDecoder));
+    let _ = officina_text::picture::install(Box::new(SplitColorDecoder));
+}
+
+#[test]
+fn clipped_raster_cache_updates_on_pan() {
+    use atrium_diagram::decode;
+    use officina_diagram::model::Diagram;
+    use pergola::geom::Rect;
+
+    ensure_test_picture_decoder();
 
     let mut diagram = Diagram::new();
     let mid = diagram.add_media("image/png", vec![1, 2, 3, 4], 100, 20).unwrap();
@@ -2027,4 +2032,386 @@ fn canvas_click_clears_inline_editors_redo_prunes_selection_and_empty_page_cache
     assert_eq!(doc.diagram.pages.len(), 2);
     assert_ne!(doc.diagram.pages[0].id, doc.diagram.pages[1].id);
     assert!(doc.diagram.pages[1].name.len() <= officina_diagram::model::MAX_NAME_BYTES);
+}
+
+#[test]
+fn rotated_cropped_translucent_image_emits_native_image_xf_and_skips_singular() {
+    use atrium_diagram::render::{render_display_list, Camera};
+    use fresco_protocol::TextureXfParams;
+    use officina_diagram::draw::DrawItem;
+    use officina_diagram::model::{Diagram, Fill, Shape, ShapeKind};
+    use pergola::geom::Rect;
+    use pergola::node::NodeTree;
+
+    ensure_test_picture_decoder();
+
+    let mut diagram = Diagram::new();
+    let mid = diagram
+        .add_media("image/png", vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4], 100, 20)
+        .expect("add_media png");
+
+    // 1. Rotated (20°) + translucent Foreign embedded image shape -> single-image group folds
+    // opacity directly into `Node::ImageXf` with zero CPU pixel rotation.
+    let mut foreign = Shape::new_rect(10, 2.0, 4.0, 2.0, 1.0);
+    foreign.kind = ShapeKind::Foreign { media: Some(mid) };
+    foreign.geoms.clear();
+    foreign.xform.angle = 20.0_f64.to_radians();
+    foreign.style.opacity = Some(0.6);
+    diagram.pages[0].add_shape(foreign);
+
+    // 2. Rotated (25°) + UV-cropped Picture fill shape.
+    let mut cropped = Shape::new_rect(11, 5.5, 4.0, 2.0, 1.0);
+    cropped.xform.angle = 25.0_f64.to_radians();
+    cropped.style.fill = Some(Fill::Picture {
+        media: mid,
+        crop: [0.10, 0.20, 0.15, 0.05],
+    });
+    diagram.pages[0].add_shape(cropped);
+
+    let dirty = Arc::new(AtomicBool::new(true));
+    let view = DiagramApp::new(
+        Doc::from_diagram("image_xf.odiagram", diagram.clone()),
+        dirty.clone(),
+        (1280.0, 720.0),
+    );
+    let mut app = App::new_with_flag(view.clone(), dirty);
+    let _ = app.tick();
+
+    let xf_nodes: Vec<_> = collect_all_node_ids(app.tree())
+        .into_iter()
+        .filter_map(|id| match app.tree().get(id) {
+            Some(Node::ImageXf {
+                image,
+                transform,
+                w,
+                h,
+                uv_rect,
+                opacity,
+                clip,
+            }) => Some((
+                image.data().id,
+                image.data().width,
+                image.data().height,
+                *transform,
+                *w,
+                *h,
+                *uv_rect,
+                *opacity,
+                *clip,
+            )),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(
+        xf_nodes.len(),
+        2,
+        "expected 2 native Node::ImageXf nodes (rotated Foreign + rotated cropped Picture)"
+    );
+
+    let mut saw_translucent_foreign = false;
+    let mut saw_cropped_picture = false;
+    let first_img_id = xf_nodes[0].0;
+    for (img_id, iw, ih, transform, w, h, uv_rect, opacity, clip) in &xf_nodes {
+        assert_eq!((*iw, *ih), (100, 20), "raw RGBA texture must not be CPU-rotated");
+        assert_eq!(*img_id, first_img_id, "both shapes must reuse the same cached ImageId");
+        assert!(
+            transform[1].abs() > 0.1 && transform[2].abs() > 0.1,
+            "rotation must live in ImageXf affine transform, got {transform:?}"
+        );
+        let wire = TextureXfParams {
+            slot_id: 1,
+            transform: *transform,
+            w: *w,
+            h: *h,
+            uv_rect: *uv_rect,
+            opacity: *opacity,
+            clip: *clip,
+        };
+        wire.validate()
+            .unwrap_or_else(|e| panic!("ImageXf wire params must validate: {e}"));
+        if (*opacity - 0.6).abs() < 1e-3 && *uv_rect == [0.0, 0.0, 1.0, 1.0] {
+            saw_translucent_foreign = true;
+        }
+        if (uv_rect[0] - 0.10).abs() < 1e-3
+            && (uv_rect[1] - 0.20).abs() < 1e-3
+            && (uv_rect[2] - 0.85).abs() < 1e-3
+            && (uv_rect[3] - 0.95).abs() < 1e-3
+        {
+            saw_cropped_picture = true;
+        }
+    }
+    assert!(saw_translucent_foreign, "expected translucent rotated Foreign ImageXf");
+    assert!(saw_cropped_picture, "expected cropped rotated Picture ImageXf");
+
+    // Pan/zoom must reuse the exact same cached ImageId (no re-decode / re-upload).
+    view.set_zoom(1.5);
+    let _ = app.tick();
+    let zoomed_ids: Vec<u32> = collect_all_node_ids(app.tree())
+        .into_iter()
+        .filter_map(|id| match app.tree().get(id) {
+            Some(Node::ImageXf { image, .. }) => Some(image.data().id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(zoomed_ids, vec![first_img_id, first_img_id]);
+
+    // Singular transform (`det == 0`) must skip safely without emitting an invalid node or panicking.
+    let mut tree = NodeTree::new();
+    let mut interactions = pergola::interaction::Interactions::default();
+    let mut ctx = pergola::view::Ctx::new(&mut tree, &mut interactions, pergola::theme::Semantic::LIGHT);
+    let cam = Camera {
+        zoom: 1.0,
+        origin_x: 0.0,
+        origin_y: 0.0,
+        viewport: Rect::new(0.0, 0.0, 800.0, 600.0),
+    };
+    let singular_items = vec![DrawItem::Image {
+        shape_id: Some(99),
+        media: mid,
+        xf: [0.0, 0.0, 0.0, 0.0, 50.0, 50.0],
+        w_pt: 100.0,
+        h_pt: 20.0,
+        crop: [0.0; 4],
+    }];
+    let stats = render_display_list(&mut ctx, &diagram, 777, &singular_items, &cam);
+    assert_eq!(stats.canvas_ops_emitted, 0, "singular Image transform must be skipped safely");
+}
+
+#[test]
+fn auto_layout_arrange_match_size_fit_page_and_single_undo() {
+    use atrium_diagram::inspector::InspectorAction;
+    use atrium_diagram::palette::ENTRIES;
+    use officina_diagram::layout::{LayoutAlgorithm, LayoutDir, MatchSizeMode};
+    use officina_diagram::model::TO_PART_WHOLE_SHAPE;
+
+    // Verify all Wave 3 layout & arrange commands are exposed in the Command Palette.
+    for required in [
+        "Layout: Top-Down",
+        "Layout: Left-Right",
+        "Layout: Bottom-Up",
+        "Layout: Right-Left",
+        "Layout: Org Tree",
+        "Layout: Network",
+        "Distribute Horizontally",
+        "Distribute Vertically",
+        "Match Width",
+        "Match Height",
+        "Match Size",
+        "Fit Page to Content",
+    ] {
+        assert!(
+            ENTRIES.iter().any(|e| e.label == required),
+            "Command Palette missing entry {required:?}"
+        );
+    }
+
+    let (view, mut app) = make_app();
+    // Build a 3-node tree (Root -> Left, Root -> Right) stacked on top of each other initially.
+    {
+        let mut doc = view.doc.borrow_mut();
+        let pid = doc.current_page_id().unwrap();
+        let root = Shape::new_rect(10, 4.0, 4.0, 2.0, 1.0);
+        let left = Shape::new_rect(11, 4.0, 4.0, 1.2, 0.8);
+        let right = Shape::new_rect(12, 4.0, 4.0, 1.6, 1.4);
+        let c1 = Shape::new_connector(13, 5.0, 4.0, 4.6, 4.0);
+        let c2 = Shape::new_connector(14, 5.0, 4.0, 4.8, 4.0);
+        doc.run(
+            "Setup Graph",
+            vec![
+                DiagramOp::SetNextId { next_id: 20 },
+                DiagramOp::InsertShape { page_id: pid, shape: Box::new(root), parent: None, z_index: 0 },
+                DiagramOp::InsertShape { page_id: pid, shape: Box::new(left), parent: None, z_index: 1 },
+                DiagramOp::InsertShape { page_id: pid, shape: Box::new(right), parent: None, z_index: 2 },
+                DiagramOp::InsertShape { page_id: pid, shape: Box::new(c1), parent: None, z_index: 3 },
+                DiagramOp::InsertShape { page_id: pid, shape: Box::new(c2), parent: None, z_index: 4 },
+                DiagramOp::InsertConnect {
+                    page_id: pid,
+                    index: 0,
+                    connect: Connect {
+                        from_sheet: 13,
+                        from_cell: "BeginX".into(),
+                        from_part: FROM_PART_BEGIN,
+                        to_sheet: 10,
+                        to_cell: "PinX".into(),
+                        to_part: TO_PART_WHOLE_SHAPE,
+                    },
+                },
+                DiagramOp::InsertConnect {
+                    page_id: pid,
+                    index: 1,
+                    connect: Connect {
+                        from_sheet: 13,
+                        from_cell: "EndX".into(),
+                        from_part: FROM_PART_END,
+                        to_sheet: 11,
+                        to_cell: "PinX".into(),
+                        to_part: TO_PART_WHOLE_SHAPE,
+                    },
+                },
+                DiagramOp::InsertConnect {
+                    page_id: pid,
+                    index: 2,
+                    connect: Connect {
+                        from_sheet: 14,
+                        from_cell: "BeginX".into(),
+                        from_part: FROM_PART_BEGIN,
+                        to_sheet: 10,
+                        to_cell: "PinX".into(),
+                        to_part: TO_PART_WHOLE_SHAPE,
+                    },
+                },
+                DiagramOp::InsertConnect {
+                    page_id: pid,
+                    index: 3,
+                    connect: Connect {
+                        from_sheet: 14,
+                        from_cell: "EndX".into(),
+                        from_part: FROM_PART_END,
+                        to_sheet: 12,
+                        to_cell: "PinX".into(),
+                        to_part: TO_PART_WHOLE_SHAPE,
+                    },
+                },
+            ],
+        );
+    }
+
+    let snapshot_positions = || {
+        let d = view.doc.borrow();
+        let p = d.current_page().unwrap();
+        (
+            p.width_in,
+            p.height_in,
+            p.shape(10).unwrap().xform,
+            p.shape(11).unwrap().xform,
+            p.shape(12).unwrap().xform,
+        )
+    };
+    let before = snapshot_positions();
+
+    // 1. Hierarchical Top-Down layout -> root placed above children, single Undo restores exact state.
+    view.run_cmd(Cmd::LayoutTopDown);
+    let _ = app.tick();
+    let after_td = snapshot_positions();
+    assert!(
+        after_td.2.pin_y > after_td.3.pin_y && after_td.2.pin_y > after_td.4.pin_y,
+        "TopToBottom layout must place root above children (Y-up), got root={:?}, left={:?}, right={:?}",
+        after_td.2,
+        after_td.3,
+        after_td.4
+    );
+    view.run_cmd(Cmd::Undo);
+    assert_eq!(snapshot_positions(), before, "single Undo must revert TopToBottom layout");
+
+    // 2. Org Tree layout (via InspectorAction) -> root centered above children, single Undo restores.
+    view.run_inspector_action(InspectorAction::AutoLayout(LayoutAlgorithm::Tree(
+        LayoutDir::TopToBottom,
+    )));
+    let _ = app.tick();
+    let after_tree = snapshot_positions();
+    assert!(
+        after_tree.2.pin_y > after_tree.3.pin_y && after_tree.2.pin_y > after_tree.4.pin_y,
+        "Tree layout must place root above children"
+    );
+    assert!(
+        (after_tree.3.pin_x - after_tree.4.pin_x).abs() > 0.5,
+        "Tree layout must separate sibling children horizontally"
+    );
+    view.run_cmd(Cmd::Undo);
+    assert_eq!(snapshot_positions(), before, "single Undo must revert Tree layout");
+
+    // 3. Match Size (Both) -> shapes 11 & 12 adopt shape 10's 2.0x1.0 size, single Undo restores.
+    view.canvas.borrow_mut().selected = vec![10, 11, 12];
+    view.run_inspector_action(InspectorAction::MatchSize(MatchSizeMode::Both));
+    let after_match = snapshot_positions();
+    assert!((after_match.3.width - 2.0).abs() < 1e-6 && (after_match.3.height - 1.0).abs() < 1e-6);
+    assert!((after_match.4.width - 2.0).abs() < 1e-6 && (after_match.4.height - 1.0).abs() < 1e-6);
+    view.run_cmd(Cmd::Undo);
+    assert_eq!(snapshot_positions(), before, "single Undo must revert Match Size");
+
+    // 4. Layout Top-Down followed by Fit Page to Content -> page shrinks to content + 0.5 in margin, single Undo restores!
+    view.run_cmd(Cmd::LayoutTopDown);
+    let before_fit = snapshot_positions();
+    view.run_cmd(Cmd::FitPageToContent);
+    let after_fit = snapshot_positions();
+    assert!(
+        after_fit.0 < before_fit.0 || after_fit.1 < before_fit.1,
+        "Fit Page to Content must resize page to tightly fit content (before={}x{}, after={}x{})",
+        before_fit.0,
+        before_fit.1,
+        after_fit.0,
+        after_fit.1
+    );
+    view.run_cmd(Cmd::Undo);
+    assert_eq!(
+        snapshot_positions(),
+        before_fit,
+        "single Undo must restore pre-FitPageToContent page size and coordinates"
+    );
+}
+
+#[test]
+fn vsd_format_dispatch_and_1280x720_bottom_bars_fully_visible() {
+    use officina_diagram::model::{Diagram, Page};
+    use officina_text::layout::FixedFonts;
+
+    assert_eq!(files::format_of("Legacy2007.vsd"), Format::Vsd);
+    assert_eq!(files::format_of("ARCHIVE.VSD"), Format::Vsd);
+    assert!(files::is_import_only("Legacy2007.vsd"));
+    assert!(files::is_import_only("Legacy2003.vdx"));
+    assert!(!files::is_import_only("Modern.vsdx"));
+    assert!(!files::is_import_only("Native.odiagram"));
+
+    // Encoding Format::Vsd falls back safely to native `.odiagram` bytes (view/import-only format).
+    let doc = Doc::new("Legacy2007.vsd");
+    let encoded = files::encode(&doc, Format::Vsd, &FixedFonts).expect("encode Vsd fallback");
+    assert!(encoded.starts_with(b"OFFICINA"));
+
+    // Verify 1280x720 layout keeps both Page Tabs and Status Bar 100% visible inside y in 0..=720.
+    let mut diagram = Diagram::new();
+    diagram.pages[0].name = "Architecture".into();
+    let mut bg = Page::new(2, "TitleBlock");
+    bg.is_background = true;
+    diagram.pages.push(bg);
+    diagram.pages[0].back_page = Some(2);
+
+    let dirty = Arc::new(AtomicBool::new(true));
+    let view = DiagramApp::new(
+        Doc::from_diagram("wave3_1280x720.odiagram", diagram),
+        dirty.clone(),
+        (1280.0, 720.0),
+    );
+    let mut app = App::new_with_flag(view, dirty);
+    let _ = app.tick();
+
+    let mut saw_arch_tab = false;
+    let mut saw_bg_tab = false;
+    let mut saw_status_grid = false;
+    for id in collect_all_node_ids(app.tree()) {
+        if let Some(Node::Text { rect, content, .. }) = app.tree().get(id) {
+            if content == "Architecture" && rect.y() >= 650.0 {
+                assert!(
+                    rect.y() + rect.h() <= 720.0,
+                    "Architecture page tab cropped below 720px: {rect:?}"
+                );
+                saw_arch_tab = true;
+            } else if content.contains("TitleBlock") && rect.y() >= 650.0 {
+                assert!(
+                    rect.y() + rect.h() <= 720.0,
+                    "TitleBlock page tab cropped below 720px: {rect:?}"
+                );
+                saw_bg_tab = true;
+            } else if content.starts_with("Grid:") && rect.y() >= 680.0 {
+                assert!(
+                    rect.y() + rect.h() <= 720.0,
+                    "Status bar cropped below 720px: {rect:?}"
+                );
+                saw_status_grid = true;
+            }
+        }
+    }
+    assert!(saw_arch_tab, "expected Architecture page tab visible at 1280x720");
+    assert!(saw_bg_tab, "expected [BG] TitleBlock page tab visible at 1280x720");
+    assert!(saw_status_grid, "expected bottom status bar visible at 1280x720");
 }
