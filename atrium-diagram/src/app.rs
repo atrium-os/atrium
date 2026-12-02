@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex};
 use officina_diagram::layout::{
     AlignMode, DistributeAxis, LayoutAlgorithm, LayoutDir, LayoutOptions, MatchSizeMode,
 };
-use officina_diagram::model::{ShapeId, Stencil};
+use officina_diagram::model::{
+    CharStyle, Color as ModelColor, Fill, Shadow, ShapeId, Stencil, Stroke,
+};
 use officina_diagram::ops::{
     duplicate_selection_ops, group_shapes_ops, reorder_op, ungroup_shape_ops, DiagramOp,
     ZOrderAction,
@@ -30,12 +32,14 @@ use pergola::widgets::{Button, TextField};
 use crate::canvas::{CanvasOutcome, CanvasState, QuickShapeKind, Tool};
 use crate::clipboard;
 use crate::doc::Doc;
+use crate::find::{self, FindAction, FindMatch, FindState};
 use crate::frame::FrameEdit;
 use crate::inspector::{self, InspectorAction, InspectorState, INSPECTOR_W};
 use crate::palette::{self, PaletteState};
 use crate::render::{
-    render_display_list_cached, render_overlays, render_page_paper, render_rulers,
-    render_snap_grid, DisplayListCache, RenderStats, RULER_SIZE,
+    compute_minimap_layout, render_display_list_cached, render_minimap, render_overlays,
+    render_page_paper, render_rulers, render_snap_grid, shape_center_in, DisplayListCache,
+    RenderStats, RULER_SIZE,
 };
 use crate::stencil_dock::{self, DockAction, DockTab, DOCK_W, TABS_H};
 
@@ -56,6 +60,8 @@ pub enum Cmd {
     ExportSvg,
     ExportPng,
     ExportPdf,
+    ExportMermaid,
+    ExportDot,
     Print,
     LoadStencil,
     InsertPicture,
@@ -117,11 +123,29 @@ pub enum Cmd {
     ToggleDock,
     ToggleInspector,
     TogglePalette,
+    ToggleFind,
+    FindNext,
+    FindPrev,
+    CopyFormat,
+    PasteFormat,
+    FormatPainter,
+    ToggleMinimap,
     AddPage,
     DuplicatePage,
     DeletePage,
     ExitGroupEdit,
     DismissNotes,
+}
+
+/// Visual + base character style captured by Format Painter (`Cmd+Shift+C`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CopiedFormat {
+    pub fill: Option<Fill>,
+    pub stroke: Option<Stroke>,
+    pub shadow: Option<Shadow>,
+    pub opacity: Option<f32>,
+    pub text_bkgnd: Option<ModelColor>,
+    pub base_char_style: Option<CharStyle>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -140,6 +164,7 @@ enum UiAction {
     Cmd(Cmd),
     Dock(DockAction),
     Inspector(InspectorAction),
+    Find(FindAction),
     ClosePalette,
 }
 
@@ -157,10 +182,14 @@ pub struct DiagramApp {
     pub scale: Rc<Cell<f64>>,
     pub dock_open: Rc<Cell<bool>>,
     pub inspector_open: Rc<Cell<bool>>,
+    pub minimap_open: Rc<Cell<bool>>,
     pub dock_tab: Rc<Cell<DockTab>>,
     pub active_pack: Rc<Cell<usize>>,
     pub shapesheet_open: Rc<Cell<bool>>,
     pub inspector_state: Rc<RefCell<InspectorState>>,
+    pub find: Rc<RefCell<FindState>>,
+    pub copied_format: Rc<RefCell<Option<CopiedFormat>>>,
+    pub format_painter_armed: Rc<Cell<bool>>,
     pub renaming_page: Rc<Cell<Option<usize>>>,
     pub page_rename_text: Mutable<TextEdit>,
     pub notes_dismissed: Rc<Cell<bool>>,
@@ -205,6 +234,7 @@ impl DiagramApp {
         let password_text = Mutable::with_dirty(TextEdit::new(""), dirty.clone());
         let page_rename_text = Mutable::with_dirty(TextEdit::new(""), dirty.clone());
         let inspector_state = InspectorState::new(dirty.clone());
+        let find_state = FindState::new(dirty.clone());
         let closing = Mutable::with_dirty(false, dirty.clone());
 
         DiagramApp {
@@ -219,10 +249,14 @@ impl DiagramApp {
             scale: Rc::new(Cell::new(1.0)),
             dock_open: Rc::new(Cell::new(true)),
             inspector_open: Rc::new(Cell::new(true)),
+            minimap_open: Rc::new(Cell::new(true)),
             dock_tab: Rc::new(Cell::new(DockTab::Stencils)),
             active_pack: Rc::new(Cell::new(0)),
             shapesheet_open: Rc::new(Cell::new(false)),
             inspector_state: Rc::new(RefCell::new(inspector_state)),
+            find: Rc::new(RefCell::new(find_state)),
+            copied_format: Rc::new(RefCell::new(None)),
+            format_painter_armed: Rc::new(Cell::new(false)),
             renaming_page: Rc::new(Cell::new(None)),
             page_rename_text,
             notes_dismissed: Rc::new(Cell::new(false)),
@@ -261,6 +295,8 @@ impl DiagramApp {
         self.display_cache.borrow_mut().invalidate();
         self.renaming_page.set(None);
         self.inspector_state.borrow_mut().clear_edits();
+        self.find.borrow_mut().close();
+        self.format_painter_armed.set(false);
         self.notes_dismissed.set(false);
         let old = std::mem::replace(&mut *self.doc.borrow_mut(), next);
         {
@@ -327,6 +363,7 @@ impl DiagramApp {
                 UiAction::Cmd(c) => self.run_cmd(c),
                 UiAction::Dock(da) => self.run_dock_action(da),
                 UiAction::Inspector(ia) => self.run_inspector_action(ia),
+                UiAction::Find(fa) => self.run_find_action(fa),
                 UiAction::ClosePalette => {
                     self.palette.borrow_mut().close();
                     self.changed();
@@ -344,6 +381,8 @@ impl DiagramApp {
             | Cmd::ExportSvg
             | Cmd::ExportPng
             | Cmd::ExportPdf
+            | Cmd::ExportMermaid
+            | Cmd::ExportDot
             | Cmd::Print
             | Cmd::LoadStencil
             | Cmd::InsertPicture
@@ -590,6 +629,44 @@ impl DiagramApp {
                     pal.open();
                 }
                 drop(pal);
+                self.changed();
+            }
+            Cmd::ToggleFind => {
+                let is_open = self.find.borrow().open;
+                if is_open {
+                    self.find.borrow_mut().close();
+                } else {
+                    let mut f = self.find.borrow_mut();
+                    f.open();
+                    let doc = self.doc.borrow();
+                    f.force_refresh(&doc.diagram, doc.page_idx, doc.generation);
+                }
+                self.changed();
+            }
+            Cmd::FindNext => {
+                let _ = self.find_next();
+            }
+            Cmd::FindPrev => {
+                let _ = self.find_prev();
+            }
+            Cmd::CopyFormat => {
+                let _ = self.copy_format();
+            }
+            Cmd::PasteFormat => {
+                let _ = self.paste_format();
+            }
+            Cmd::FormatPainter => {
+                if self.format_painter_armed.get() && self.copied_format.borrow().is_some() {
+                    if self.paste_format() {
+                        self.format_painter_armed.set(false);
+                    }
+                } else if self.copy_format() {
+                    self.format_painter_armed.set(true);
+                }
+                self.changed();
+            }
+            Cmd::ToggleMinimap => {
+                self.minimap_open.set(!self.minimap_open.get());
                 self.changed();
             }
             Cmd::AddPage => {
@@ -1026,6 +1103,357 @@ impl DiagramApp {
         self.changed();
     }
 
+    /// Sets the Smart Find query string, opens the Find bar, refreshes matches, and focuses the first match.
+    pub fn set_find_query(&self, query: &str) {
+        let first = {
+            let mut f = self.find.borrow_mut();
+            f.open();
+            f.query.set(TextEdit::new(query));
+            f.active_idx = 0;
+            let doc = self.doc.borrow();
+            f.force_refresh(&doc.diagram, doc.page_idx, doc.generation);
+            f.active_match()
+        };
+        if let Some(m) = first {
+            self.focus_find_match(m);
+        } else {
+            self.changed();
+        }
+    }
+
+    /// Sets the Smart Find replacement text.
+    pub fn set_find_replacement(&self, replacement: &str) {
+        self.find.borrow().replacement.set(TextEdit::new(replacement));
+        self.changed();
+    }
+
+    /// Sets whether Smart Find searches all pages (`true`) or only the active page (`false`).
+    pub fn set_find_all_pages(&self, all_pages: bool) {
+        let mut f = self.find.borrow_mut();
+        f.all_pages = all_pages;
+        f.active_idx = 0;
+        let doc = self.doc.borrow();
+        f.force_refresh(&doc.diagram, doc.page_idx, doc.generation);
+        drop(doc);
+        drop(f);
+        self.changed();
+    }
+
+    /// Refreshes Smart Find matches against the current document state.
+    pub fn sync_find_matches(&self) {
+        let doc = self.doc.borrow();
+        self.find
+            .borrow_mut()
+            .sync_matches(&doc.diagram, doc.page_idx, doc.generation);
+    }
+
+    /// Advances to the next Smart Find match, switching pages if needed and centering the viewport.
+    pub fn find_next(&self) -> Option<FindMatch> {
+        let m = {
+            let mut f = self.find.borrow_mut();
+            let doc = self.doc.borrow();
+            f.sync_matches(&doc.diagram, doc.page_idx, doc.generation);
+            f.step_next()
+        };
+        if let Some(hit) = m {
+            self.focus_find_match(hit);
+        } else {
+            self.changed();
+        }
+        m
+    }
+
+    /// Steps to the previous Smart Find match, switching pages if needed and centering the viewport.
+    pub fn find_prev(&self) -> Option<FindMatch> {
+        let m = {
+            let mut f = self.find.borrow_mut();
+            let doc = self.doc.borrow();
+            f.sync_matches(&doc.diagram, doc.page_idx, doc.generation);
+            f.step_prev()
+        };
+        if let Some(hit) = m {
+            self.focus_find_match(hit);
+        } else {
+            self.changed();
+        }
+        m
+    }
+
+    /// Switches to `hit.page_idx` if needed, selects `hit.shape_id`, and centers the camera on it.
+    fn focus_find_match(&self, hit: FindMatch) {
+        let page_changed = {
+            let mut doc = self.doc.borrow_mut();
+            if doc.page_idx != hit.page_idx && hit.page_idx < doc.diagram.pages.len() {
+                doc.select_page(hit.page_idx);
+                true
+            } else {
+                false
+            }
+        };
+        if page_changed {
+            self.renaming_page.set(None);
+            self.inspector_state.borrow_mut().clear_edits();
+        }
+        let doc = self.doc.borrow();
+        let mut cv = self.canvas.borrow_mut();
+        cv.editing_group = None;
+        cv.text_edit = None;
+        cv.selected = vec![hit.shape_id];
+        if let Some(page) = doc.current_page() {
+            if let Some((cx, cy)) = shape_center_in(page, hit.shape_id) {
+                cv.camera.center_on_in(page.height_in, cx, cy);
+            }
+        }
+        drop(cv);
+        drop(doc);
+        self.changed();
+    }
+
+    /// Replaces the currently active Find match's shape text in a single atomic undoable transaction.
+    pub fn find_replace_current(&self) -> bool {
+        let (query, replacement, active) = {
+            let mut f = self.find.borrow_mut();
+            let doc = self.doc.borrow();
+            f.sync_matches(&doc.diagram, doc.page_idx, doc.generation);
+            (f.query_text(), f.replacement_text(), f.active_match())
+        };
+        let Some(hit) = active else {
+            return false;
+        };
+        if query.is_empty() {
+            return false;
+        }
+        let mut doc = self.doc.borrow_mut();
+        let updated = doc
+            .diagram
+            .page(hit.page_id)
+            .and_then(|p| p.shape(hit.shape_id))
+            .map(|sh| find::replace_in_shape_text(&sh.text, &query, &replacement));
+        match updated {
+            Some(Ok(Some(new_text))) => {
+                doc.run(
+                    "Replace",
+                    vec![DiagramOp::SetShapeText {
+                        page_id: hit.page_id,
+                        shape_id: hit.shape_id,
+                        text: Box::new(new_text),
+                    }],
+                );
+                doc.status = "Replaced 1 match.".into();
+                let page_idx = doc.page_idx;
+                let gen = doc.generation;
+                self.find.borrow_mut().force_refresh(&doc.diagram, page_idx, gen);
+                let next_hit = self.find.borrow().active_match();
+                drop(doc);
+                if let Some(nh) = next_hit {
+                    self.focus_find_match(nh);
+                } else {
+                    self.changed();
+                }
+                true
+            }
+            Some(Err(())) => {
+                doc.status = "Replacement skipped: text exceeds maximum shape text size.".into();
+                drop(doc);
+                self.changed();
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Replaces ALL matching shape text across the current Find scope in a SINGLE
+    /// atomic undoable/journaled `Doc` transaction.
+    pub fn find_replace_all(&self) -> usize {
+        let (query, replacement, matches) = {
+            let mut f = self.find.borrow_mut();
+            let doc = self.doc.borrow();
+            f.sync_matches(&doc.diagram, doc.page_idx, doc.generation);
+            (f.query_text(), f.replacement_text(), f.matches.clone())
+        };
+        if query.is_empty() || matches.is_empty() {
+            return 0;
+        }
+        let mut ops = Vec::new();
+        let mut skipped_limit = 0usize;
+        {
+            let doc = self.doc.borrow();
+            for m in &matches {
+                let Some(sh) = doc.diagram.page(m.page_id).and_then(|p| p.shape(m.shape_id)) else {
+                    continue;
+                };
+                match find::replace_in_shape_text(&sh.text, &query, &replacement) {
+                    Ok(Some(new_text)) => {
+                        ops.push(DiagramOp::SetShapeText {
+                            page_id: m.page_id,
+                            shape_id: m.shape_id,
+                            text: Box::new(new_text),
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(()) => {
+                        skipped_limit = skipped_limit.saturating_add(1);
+                    }
+                }
+            }
+        }
+        let count = ops.len();
+        if count > 0 {
+            let mut doc = self.doc.borrow_mut();
+            doc.run("Replace All", ops);
+            doc.status = if skipped_limit > 0 {
+                format!("Replaced text in {count} shape(s) ({skipped_limit} skipped over limit).")
+            } else {
+                format!("Replaced text in {count} shape(s).")
+            };
+            let page_idx = doc.page_idx;
+            let gen = doc.generation;
+            self.find.borrow_mut().force_refresh(&doc.diagram, page_idx, gen);
+            drop(doc);
+            self.changed();
+        } else if skipped_limit > 0 {
+            self.doc.borrow_mut().status =
+                "Replacement skipped: text exceeds maximum shape text size.".into();
+            self.changed();
+        }
+        count
+    }
+
+    pub fn run_find_action(&self, action: FindAction) {
+        match action {
+            FindAction::Next => {
+                let _ = self.find_next();
+            }
+            FindAction::Prev => {
+                let _ = self.find_prev();
+            }
+            FindAction::Replace => {
+                let _ = self.find_replace_current();
+            }
+            FindAction::ReplaceAll => {
+                let _ = self.find_replace_all();
+            }
+            FindAction::ToggleScope => {
+                let cur = self.find.borrow().all_pages;
+                self.set_find_all_pages(!cur);
+            }
+            FindAction::Close => {
+                self.find.borrow_mut().close();
+                self.changed();
+            }
+        }
+    }
+
+    /// Captures Fill, Stroke (incl. Dash & Begin/End Arrows), Shadow, Opacity,
+    /// text halo, and base Character style from the primary selected shape.
+    pub fn copy_format(&self) -> bool {
+        let sel = self.canvas.borrow().selected.clone();
+        let Some(&sid) = sel.first() else {
+            self.doc.borrow_mut().status = "Select a shape first to copy its style.".into();
+            self.changed();
+            return false;
+        };
+        let captured = {
+            let doc = self.doc.borrow();
+            doc.current_page().and_then(|p| p.shape(sid)).map(|sh| {
+                (
+                    sh.name.clone(),
+                    CopiedFormat {
+                        fill: sh.style.fill.clone(),
+                        stroke: sh.style.stroke.clone(),
+                        shadow: sh.style.shadow,
+                        opacity: sh.style.opacity,
+                        text_bkgnd: sh.style.text_bkgnd,
+                        base_char_style: sh.text.char_styles.first().cloned(),
+                    },
+                )
+            })
+        };
+        if let Some((name, fmt)) = captured {
+            *self.copied_format.borrow_mut() = Some(fmt);
+            self.doc.borrow_mut().status =
+                format!("Copied style from “{name}” (Ctrl+Shift+V to apply).");
+            self.changed();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Applies the captured Format Painter style to all unlocked selected shapes
+    /// in a single atomic undoable/journaled transaction.
+    pub fn paste_format(&self) -> bool {
+        let Some(fmt) = self.copied_format.borrow().clone() else {
+            self.doc.borrow_mut().status =
+                "No copied style yet — press Ctrl+Shift+C on a shape first.".into();
+            self.changed();
+            return false;
+        };
+        let sel = self.canvas.borrow().selected.clone();
+        if sel.is_empty() {
+            return false;
+        }
+        let mut doc = self.doc.borrow_mut();
+        let Some(page_id) = doc.current_page_id() else {
+            return false;
+        };
+        let mut ops = Vec::new();
+        let mut applied = 0usize;
+        if let Some(page) = doc.current_page() {
+            for &sid in &sel {
+                let Some(sh) = page.shape(sid) else {
+                    continue;
+                };
+                let (_, _, _, _, locked, _) = page.effective_layer_state(&sh.layer_members);
+                if locked {
+                    continue;
+                }
+                let mut next_style = sh.style.clone();
+                if !sh.is_1d {
+                    next_style.fill = fmt.fill.clone();
+                } else if matches!(fmt.fill, Some(Fill::None)) {
+                    next_style.fill = Some(Fill::None);
+                }
+                next_style.stroke = fmt.stroke.clone();
+                next_style.shadow = fmt.shadow;
+                next_style.opacity = fmt.opacity;
+                if fmt.text_bkgnd.is_some() {
+                    next_style.text_bkgnd = fmt.text_bkgnd;
+                }
+                ops.push(DiagramOp::SetShapeStyle {
+                    page_id,
+                    shape_id: sid,
+                    style: Box::new(next_style),
+                });
+                if let Some(ref base_cs) = fmt.base_char_style {
+                    let mut next_text = sh.text.clone();
+                    let mut cs = base_cs.clone();
+                    if let Some(existing) = next_text.char_styles.first_mut() {
+                        cs.ix = existing.ix;
+                        *existing = cs;
+                    } else {
+                        cs.ix = 0;
+                        next_text.char_styles.push(cs);
+                    }
+                    ops.push(DiagramOp::SetShapeText {
+                        page_id,
+                        shape_id: sid,
+                        text: Box::new(next_text),
+                    });
+                }
+                applied = applied.saturating_add(1);
+            }
+        }
+        if ops.is_empty() {
+            return false;
+        }
+        doc.run("Apply Format", ops);
+        doc.status = format!("Applied copied style to {applied} shape(s).");
+        drop(doc);
+        self.changed();
+        true
+    }
+
     /// Dispatches keyboard events for palette, inline text editing, and canvas shortcuts.
     fn handle_key_event(&self, ev: &Event) {
         let Event::Key {
@@ -1043,9 +1471,13 @@ impl DiagramApp {
         }
         let cmd = modifiers.ctrl || modifiers.meta;
 
-        // 1. Command Palette shortcut (`Cmd+K` / `Ctrl+K`) always toggles palette.
+        // 1. Command Palette (`Cmd+K`) and Smart Find & Replace (`Cmd+F`) always trigger cleanly.
         if cmd && *key == Key::Char && chars.eq_ignore_ascii_case("k") {
             self.run_cmd(Cmd::TogglePalette);
+            return;
+        }
+        if cmd && *key == Key::Char && chars.eq_ignore_ascii_case("f") {
+            self.run_cmd(Cmd::ToggleFind);
             return;
         }
 
@@ -1095,7 +1527,12 @@ impl DiagramApp {
         // 4. Global diagram shortcuts.
         match key {
             Key::Escape => {
-                if self.renaming_page.take().is_some() {
+                if self.find.borrow().open {
+                    self.find.borrow_mut().close();
+                    self.changed();
+                } else if self.format_painter_armed.replace(false) {
+                    self.changed();
+                } else if self.renaming_page.take().is_some() {
                     self.changed();
                 } else if self.inspector_state.borrow().is_editing() {
                     self.inspector_state.borrow_mut().clear_edits();
@@ -1134,8 +1571,10 @@ impl DiagramApp {
                 "z" if modifiers.shift => self.run_cmd(Cmd::Redo),
                 "z" => self.run_cmd(Cmd::Undo),
                 "y" => self.run_cmd(Cmd::Redo),
+                "c" if modifiers.shift => self.run_cmd(Cmd::CopyFormat),
                 "c" => self.run_cmd(Cmd::Copy),
                 "x" => self.run_cmd(Cmd::Cut),
+                "v" if modifiers.shift => self.run_cmd(Cmd::PasteFormat),
                 "v" => self.run_cmd(Cmd::Paste),
                 "d" => self.run_cmd(Cmd::Duplicate),
                 "a" => self.run_cmd(Cmd::SelectAll),
@@ -1156,6 +1595,7 @@ impl DiagramApp {
                 "c" => self.run_cmd(Cmd::ToolConnectorOrtho),
                 "t" => self.run_cmd(Cmd::ToolText),
                 "h" => self.run_cmd(Cmd::ToolPan),
+                "m" => self.run_cmd(Cmd::ToggleMinimap),
                 _ => {}
             },
             _ => {}
@@ -1186,6 +1626,10 @@ impl View for DiagramApp {
     fn render(&self, ctx: &mut Ctx) {
         // Execute any queued button/menu actions before building the new frame.
         self.drain_actions();
+
+        if self.find.borrow().open {
+            self.sync_find_matches();
+        }
 
         let _ = self.rev.get();
         let ui = self.ui.get();
@@ -1220,33 +1664,37 @@ impl View for DiagramApp {
         });
 
         let active_tool = self.canvas.borrow().tool;
+        let paint_active = self.format_painter_armed.get();
+        let find_open = self.find.borrow().open;
         let toolbar_items: &[(&str, f32, Cmd, bool)] = &[
-            ("Open", 54.0, Cmd::Open, false),
-            ("Save", 54.0, Cmd::Save, false),
-            ("Undo", 54.0, Cmd::Undo, false),
-            ("Redo", 54.0, Cmd::Redo, false),
-            ("Select", 58.0, Cmd::ToolSelect, active_tool == Tool::Select),
+            ("Open", 50.0, Cmd::Open, false),
+            ("Save", 50.0, Cmd::Save, false),
+            ("Undo", 50.0, Cmd::Undo, false),
+            ("Redo", 50.0, Cmd::Redo, false),
+            ("Select", 54.0, Cmd::ToolSelect, active_tool == Tool::Select),
             (
                 "Conn",
-                54.0,
+                50.0,
                 Cmd::ToolConnectorOrtho,
                 matches!(active_tool, Tool::Connector { .. }),
             ),
-            ("Rect", 50.0, Cmd::InsertRect, false),
-            ("Text", 50.0, Cmd::ToolText, active_tool == Tool::Text),
-            ("Group", 58.0, Cmd::Group, false),
-            ("Align", 56.0, Cmd::AlignLeft, false),
-            ("Layout", 58.0, Cmd::LayoutTopDown, false),
-            ("Tree", 46.0, Cmd::LayoutOrgTree, false),
-            ("Net", 42.0, Cmd::LayoutNetwork, false),
-            ("FitPg", 48.0, Cmd::FitPageToContent, false),
-            ("Front", 54.0, Cmd::BringToFront, false),
-            ("-", 28.0, Cmd::ZoomOut, false),
-            ("+", 28.0, Cmd::ZoomIn, false),
-            ("Fit", 40.0, Cmd::ZoomFit, false),
-            ("SVG", 46.0, Cmd::ExportSvg, false),
-            ("Print", 54.0, Cmd::Print, false),
-            ("Cmd+K", 64.0, Cmd::TogglePalette, false),
+            ("Rect", 46.0, Cmd::InsertRect, false),
+            ("Text", 46.0, Cmd::ToolText, active_tool == Tool::Text),
+            ("Paint", 48.0, Cmd::FormatPainter, paint_active),
+            ("Group", 54.0, Cmd::Group, false),
+            ("Align", 50.0, Cmd::AlignLeft, false),
+            ("Layout", 54.0, Cmd::LayoutTopDown, false),
+            ("Tree", 44.0, Cmd::LayoutOrgTree, false),
+            ("Net", 40.0, Cmd::LayoutNetwork, false),
+            ("FitPg", 46.0, Cmd::FitPageToContent, false),
+            ("Front", 50.0, Cmd::BringToFront, false),
+            ("-", 26.0, Cmd::ZoomOut, false),
+            ("+", 26.0, Cmd::ZoomIn, false),
+            ("Fit", 38.0, Cmd::ZoomFit, false),
+            ("Find", 44.0, Cmd::ToggleFind, find_open),
+            ("SVG", 44.0, Cmd::ExportSvg, false),
+            ("Print", 50.0, Cmd::Print, false),
+            ("Cmd+K", 60.0, Cmd::TogglePalette, false),
         ];
 
         let mut tx = 8.0;
@@ -1371,7 +1819,7 @@ impl View for DiagramApp {
         });
 
         // Render in strict z-order: page paper -> snap grid -> cached/culled diagram shapes -> overlays -> rulers.
-        let editing_group_info: Option<(String, String)> = {
+        let (editing_group_info, mut frame_stats) = {
             let doc_ref = self.doc.borrow();
             let cv = self.canvas.borrow();
             let cam = cv.camera;
@@ -1408,7 +1856,10 @@ impl View for DiagramApp {
             let mut group_info = None;
             if let Some(page) = doc_ref.current_page() {
                 let caret_screen = cv.text_edit.as_ref().and_then(|ed| ed.caret_screen(page, &cam));
-                let ov = cv.overlay_state(caret_screen);
+                let mut ov = cv.overlay_state(caret_screen);
+                let (fm, fa) = self.find.borrow().page_highlights(page.id);
+                ov.find_matches = fm;
+                ov.find_active = fa;
                 render_overlays(ctx, page, &cam, &ov);
                 render_rulers(ctx, page, &cam, canvas_outer);
                 if let Some(gid) = cv.editing_group {
@@ -1419,8 +1870,7 @@ impl View for DiagramApp {
                     group_info = Some((page.name.clone(), gname));
                 }
             }
-            self.last_stats.set(stats);
-            group_info
+            (group_info, stats)
         };
 
         // Transparent interactive hit-catcher above canvas content with a stable key so
@@ -1433,6 +1883,7 @@ impl View for DiagramApp {
         });
         ctx.focusable(canvas_node);
         let modal_or_inline_editing = self.palette.borrow().open
+            || self.find.borrow().open
             || self.password.get_cloned().open
             || ui.asking
             || self.renaming_page.get().is_some()
@@ -1470,7 +1921,10 @@ impl View for DiagramApp {
             let app_ptr = self.clone();
             ctx.on_pointer_local(canvas_node, move |opt| {
                 let abs = opt.map(|p| Point::new(p.x + viewport.x(), p.y + viewport.y()));
-                app_ptr.canvas.borrow_mut().on_hover(&app_ptr.doc.borrow(), abs);
+                let changed = app_ptr.canvas.borrow_mut().on_hover(&app_ptr.doc.borrow(), abs);
+                if changed {
+                    app_ptr.changed();
+                }
             });
             let app_scroll = self.clone();
             ctx.on_scroll(canvas_node, move |si| {
@@ -1548,6 +2002,73 @@ impl View for DiagramApp {
                     dirty.store(true, Ordering::Release);
                 })
                 .render(ctx);
+        }
+
+        // 5c. Canvas Mini-map / Overview Navigator (bottom-right of canvas viewport, < 120 ops).
+        if self.minimap_open.get() {
+            let mm_layout = {
+                let doc_ref = self.doc.borrow();
+                let cv = self.canvas.borrow();
+                doc_ref.current_page().and_then(|page| {
+                    let layout = compute_minimap_layout(viewport, page)?;
+                    let ops = render_minimap(
+                        ctx,
+                        &doc_ref.diagram,
+                        page,
+                        &cv.camera,
+                        &cv.selected,
+                        &layout,
+                    );
+                    frame_stats.minimap_ops_emitted = ops;
+                    Some(layout)
+                })
+            };
+            if let Some(layout) = mm_layout {
+                ctx.key(0xD1A6_0002);
+                let mm_node = ctx.add(Node::Rect {
+                    rect: layout.box_rect,
+                    fill: pergola::Color::TRANSPARENT,
+                    radius: 6.0,
+                });
+                let app_mm = self.clone();
+                ctx.on_drag_local(mm_node, move |phase, local_pt| {
+                    if matches!(
+                        phase,
+                        pergola::interaction::DragPhase::Start
+                            | pergola::interaction::DragPhase::Move
+                    ) {
+                        let abs = Point::new(
+                            local_pt.x + layout.box_rect.x(),
+                            local_pt.y + layout.box_rect.y(),
+                        );
+                        let (tx, ty) = layout.screen_to_in(abs);
+                        let page_h = app_mm
+                            .doc
+                            .borrow()
+                            .current_page()
+                            .map_or(layout.page_h_in, |p| p.height_in);
+                        app_mm.canvas.borrow_mut().camera.center_on_in(page_h, tx, ty);
+                        app_mm.changed();
+                    }
+                });
+            }
+        }
+        self.last_stats.set(frame_stats);
+
+        // 5d. Floating Smart Find & Replace bar (`Cmd+F` / `Ctrl+F`).
+        {
+            let fstate = self.find.borrow().clone();
+            if fstate.open {
+                let actions = self.ui_actions.clone();
+                let dirty = self.dirty_flag.clone();
+                find::render_find_bar(ctx, viewport, &fstate, move |fa| {
+                    actions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(UiAction::Find(fa));
+                    dirty.store(true, Ordering::Release);
+                });
+            }
         }
 
         // 6. Right-hand Contextual Inspector Panel.
@@ -1690,7 +2211,27 @@ impl View for DiagramApp {
             d_sn.store(true, Ordering::Release);
         })
         .render(ctx);
-        sx += 80.0;
+        sx += 76.0;
+
+        // Canvas Mini-map toggle button.
+        let a_mm = self.ui_actions.clone();
+        let d_mm = self.dirty_flag.clone();
+        (if self.minimap_open.get() {
+            Button::primary("Map: On")
+        } else {
+            Button::secondary("Map: Off")
+        })
+        .tooltip("Toggle Canvas Mini-map overview navigator (M)")
+        .at(sx, sy)
+        .width(68.0)
+        .on_click(move || {
+            a_mm.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(UiAction::Cmd(Cmd::ToggleMinimap));
+            d_mm.store(true, Ordering::Release);
+        })
+        .render(ctx);
+        sx += 76.0;
 
         ctx.add(Node::Text {
             rect: Rect::new(sx, status_rect.y() + 6.0, (win_w - sx - 10.0).max(80.0), 16.0),

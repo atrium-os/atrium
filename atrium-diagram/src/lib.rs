@@ -21,6 +21,7 @@ pub mod clipboard;
 pub mod decode;
 pub mod doc;
 pub mod files;
+pub mod find;
 pub mod frame;
 pub mod inspector;
 pub mod palette;

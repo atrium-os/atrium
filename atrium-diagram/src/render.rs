@@ -139,6 +139,20 @@ impl Camera {
         self.origin_y = self.viewport.y() as f64 + (self.viewport.h() as f64 - ph * k_eff) * 0.5;
     }
 
+    /// Centers `self.viewport` on page-inch coordinate `(x_in, y_in)` (Visio Y-up), keeping current zoom.
+    pub fn center_on_in(&mut self, page_h_in: f64, x_in: f64, y_in: f64) {
+        if !page_h_in.is_finite() || !x_in.is_finite() || !y_in.is_finite() {
+            return;
+        }
+        let k = self.px_per_pt();
+        let x_pt = x_in * PT_PER_IN;
+        let y_pt = (page_h_in - y_in) * PT_PER_IN;
+        let cx = self.viewport.x() as f64 + self.viewport.w() as f64 * 0.5;
+        let cy = self.viewport.y() as f64 + self.viewport.h() as f64 * 0.5;
+        self.origin_x = cx - x_pt * k;
+        self.origin_y = cy - y_pt * k;
+    }
+
     /// Maps page-space points `(x_pt, y_pt)` (top-left Y-down) to window logical pixels.
     #[inline]
     pub fn pt_to_screen(&self, x_pt: f64, y_pt: f64) -> Point {
@@ -200,6 +214,7 @@ pub struct RenderStats {
     pub flattened_groups: usize,
     pub grid_fills: usize,
     pub canvas_ops_emitted: usize,
+    pub minimap_ops_emitted: usize,
     pub cache_hit: bool,
 }
 
@@ -366,6 +381,7 @@ pub struct OverlayState {
     pub editing_group: Option<ShapeId>,
     pub show_ports: bool,
     pub hover_port: Option<(ShapeId, usize)>,
+    pub hover_shape: Option<ShapeId>,
     pub hover_dynamic_shape: Option<ShapeId>,
     pub smart_guides: Vec<SmartGuide>,
     pub marquee: Option<(Point, Point)>,
@@ -373,6 +389,8 @@ pub struct OverlayState {
     pub show_grid: bool,
     pub editing_text_shape: Option<ShapeId>,
     pub caret_screen: Option<(Point, f32)>,
+    pub find_matches: Vec<ShapeId>,
+    pub find_active: Option<ShapeId>,
 }
 
 struct GroupFrame {
@@ -1362,23 +1380,84 @@ pub fn render_overlays(
         });
     }
 
-    // 2. Connection-point port rings & magnetic glow rings when drawing/reconnecting connectors.
-    if ov.show_ports {
+    // 1b. Smart Find & Replace match highlights (bounded to visible viewport).
+    if !ov.find_matches.is_empty() {
+        let mut match_fill = rgb(0xF59E0B);
+        match_fill.a = 0.16;
+        let match_border = rgb(0xD97706);
+        let mut active_fill = rgb(0xEA580C);
+        active_fill.a = 0.22;
+        let active_border = rgb(0xEA580C);
+        for &sid in ov.find_matches.iter().take(256) {
+            let Some(sb) = shape_screen_aabb(page, sid, cam) else {
+                continue;
+            };
+            if sb.x() + sb.w() < cam.viewport.x()
+                || sb.x() > cam.viewport.x() + cam.viewport.w()
+                || sb.y() + sb.h() < cam.viewport.y()
+                || sb.y() > cam.viewport.y() + cam.viewport.h()
+            {
+                continue;
+            }
+            let is_active = ov.find_active == Some(sid);
+            let pad = if is_active { 4.0 } else { 2.5 };
+            let x0 = (sb.x() - pad).max(cam.viewport.x());
+            let y0 = (sb.y() - pad).max(cam.viewport.y());
+            let x1 = (sb.x() + sb.w() + pad).min(cam.viewport.x() + cam.viewport.w());
+            let y1 = (sb.y() + sb.h() + pad).min(cam.viewport.y() + cam.viewport.h());
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            let hl = Rect::new(x0, y0, x1 - x0, y1 - y0);
+            ctx.add(Node::Rect {
+                rect: hl,
+                fill: if is_active { active_fill } else { match_fill },
+                radius: 3.0,
+            });
+            stroke_rect_lines(
+                ctx,
+                hl,
+                if is_active { 2.5 } else { 1.5 },
+                if is_active { active_border } else { match_border },
+            );
+        }
+    }
+
+    // 2. Connection-point port rings & magnetic glow rings when drawing/reconnecting connectors,
+    //    or hovering a shape/port in Select mode for port-ring drag-to-connect.
+    if ov.show_ports || ov.hover_port.is_some() || ov.hover_shape.is_some() {
         let mut glow_col = port_col;
         glow_col.a = 0.28;
         let mut hot_glow = guide_col;
         hot_glow.a = 0.30;
 
         // Magnetic dynamic-glue boundary glow when hovering a target shape body.
-        if let Some(dsid) = ov.hover_dynamic_shape {
-            if let Some(sb) = shape_screen_aabb(page, dsid, cam) {
-                let outer = Rect::new(sb.x() - 4.0, sb.y() - 4.0, sb.w() + 8.0, sb.h() + 8.0);
-                stroke_rect_lines(ctx, outer, 4.0, glow_col);
-                stroke_rect_lines(ctx, sb, 1.5, port_col);
+        if ov.show_ports {
+            if let Some(dsid) = ov.hover_dynamic_shape {
+                if let Some(sb) = shape_screen_aabb(page, dsid, cam) {
+                    let outer = Rect::new(sb.x() - 4.0, sb.y() - 4.0, sb.w() + 8.0, sb.h() + 8.0);
+                    stroke_rect_lines(ctx, outer, 4.0, glow_col);
+                    stroke_rect_lines(ctx, sb, 1.5, port_col);
+                }
             }
         }
 
-        for &sid in &page.top_level {
+        let target_shapes: Vec<ShapeId> = if ov.show_ports {
+            page.top_level.clone()
+        } else {
+            let mut ids = Vec::new();
+            if let Some((psid, _)) = ov.hover_port {
+                ids.push(psid);
+            }
+            if let Some(hsid) = ov.hover_shape {
+                if !ids.contains(&hsid) {
+                    ids.push(hsid);
+                }
+            }
+            ids
+        };
+
+        for sid in target_shapes {
             let Some(sh) = page.shape(sid) else { continue };
             if sh.is_1d {
                 continue;
@@ -1805,6 +1884,304 @@ pub fn selection_screen_aabb(page: &Page, selected: &[ShapeId], cam: &Camera) ->
     } else {
         None
     }
+}
+
+/// Computes the visual center of `sid` in Visio page inches (bottom-left Y-up).
+pub fn shape_center_in(page: &Page, sid: ShapeId) -> Option<(f64, f64)> {
+    let sh = page.shape(sid)?;
+    if sh.is_1d {
+        let poly = connector_polyline_in(sh);
+        if !poly.is_empty() {
+            return Some(crate::frame::polyline_midpoint(&poly));
+        }
+        if let Some(l) = sh.line_1d {
+            return Some(((l.begin_x + l.end_x) * 0.5, (l.begin_y + l.end_y) * 0.5));
+        }
+    }
+    let xf = composed_shape_xform(page, sid);
+    let c = apply(&xf, sh.xform.width * 0.5, sh.xform.height * 0.5);
+    (c.0.is_finite() && c.1.is_finite()).then_some(c)
+}
+
+/// Hard cap on simplified shape rectangles emitted inside the Canvas Mini-map,
+/// keeping total mini-map scene ops strictly `< 120` even on 2,000+ shape diagrams.
+pub const MINIMAP_MAX_SHAPES: usize = 96;
+
+/// Computed screen geometry and coordinate mapping for the Canvas Mini-map overlay.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MinimapLayout {
+    pub box_rect: Rect,
+    pub paper_rect: Rect,
+    pub page_w_in: f64,
+    pub page_h_in: f64,
+    pub scale_px_per_in: f64,
+}
+
+impl MinimapLayout {
+    /// Maps a Visio page-inch coordinate `(x_in, y_in)` (bottom-left Y-up) to screen pixels
+    /// clamped inside `self.box_rect` (non-finite inputs map safely to `box_rect` origin).
+    pub fn in_to_screen(&self, x_in: f64, y_in: f64) -> Point {
+        if !x_in.is_finite() || !y_in.is_finite() {
+            return Point::new(self.box_rect.x(), self.box_rect.y());
+        }
+        let sx = self.paper_rect.x() as f64 + x_in * self.scale_px_per_in;
+        let sy = self.paper_rect.y() as f64 + (self.page_h_in - y_in) * self.scale_px_per_in;
+        let cx = if sx.is_finite() {
+            sx.clamp(
+                self.box_rect.x() as f64,
+                (self.box_rect.x() + self.box_rect.w()) as f64,
+            )
+        } else {
+            self.box_rect.x() as f64
+        };
+        let cy = if sy.is_finite() {
+            sy.clamp(
+                self.box_rect.y() as f64,
+                (self.box_rect.y() + self.box_rect.h()) as f64,
+            )
+        } else {
+            self.box_rect.y() as f64
+        };
+        Point::new(cx as f32, cy as f32)
+    }
+
+    /// Maps a screen pixel inside `self.box_rect` to Visio page inches `(x_in, y_in)`
+    /// clamped within `[0, page_w_in] x [0, page_h_in]`.
+    pub fn screen_to_in(&self, pt: Point) -> (f64, f64) {
+        let s = self.scale_px_per_in.max(1e-6);
+        let x_in = ((pt.x as f64 - self.paper_rect.x() as f64) / s).clamp(0.0, self.page_w_in);
+        let y_in =
+            (self.page_h_in - (pt.y as f64 - self.paper_rect.y() as f64) / s).clamp(0.0, self.page_h_in);
+        (x_in, y_in)
+    }
+}
+
+/// Computes the mini-map layout placed in the bottom-right corner of `viewport`.
+/// Returns `None` if the viewport is too small to host the overview cleanly.
+pub fn compute_minimap_layout(viewport: Rect, page: &Page) -> Option<MinimapLayout> {
+    if viewport.w() < 220.0 || viewport.h() < 160.0 {
+        return None;
+    }
+    let page_w_in = if page.width_in.is_finite() {
+        page.width_in.max(0.5)
+    } else {
+        11.0
+    };
+    let page_h_in = if page.height_in.is_finite() {
+        page.height_in.max(0.5)
+    } else {
+        8.5
+    };
+    let box_w = 168.0_f32.min((viewport.w() - 24.0).max(80.0));
+    let box_h = 116.0_f32.min((viewport.h() - 24.0).max(64.0));
+    let box_rect = Rect::new(
+        viewport.x() + viewport.w() - box_w - 12.0,
+        viewport.y() + viewport.h() - box_h - 12.0,
+        box_w,
+        box_h,
+    );
+    let pad = 8.0;
+    let inner_w = (box_w - pad * 2.0).max(16.0) as f64;
+    let inner_h = (box_h - pad * 2.0).max(16.0) as f64;
+    let scale = (inner_w / page_w_in).min(inner_h / page_h_in).max(1e-4);
+    let pw = (page_w_in * scale) as f32;
+    let ph = (page_h_in * scale) as f32;
+    let paper_rect = Rect::new(
+        box_rect.x() + (box_w - pw) * 0.5,
+        box_rect.y() + (box_h - ph) * 0.5,
+        pw,
+        ph,
+    );
+    Some(MinimapLayout {
+        box_rect,
+        paper_rect,
+        page_w_in,
+        page_h_in,
+        scale_px_per_in: scale,
+    })
+}
+
+/// Renders the Canvas Mini-map / Overview Navigator overlay in the bottom-right corner
+/// of `cam.viewport`, emitting strictly `< 120` lightweight primitives with all coordinates
+/// clamped inside `layout.box_rect` (far under `FILL_MAX_COORD`).
+pub fn render_minimap(
+    ctx: &mut Ctx,
+    doc: &Diagram,
+    page: &Page,
+    cam: &Camera,
+    selected: &[ShapeId],
+    layout: &MinimapLayout,
+) -> usize {
+    let t = ctx.theme;
+    let accent = t.accent_bg();
+    let mut ops = 0usize;
+
+    // 1. Mini-map container frame + background (2 ops).
+    ctx.add(Node::Rect {
+        rect: layout.box_rect,
+        fill: t.border_strong(),
+        radius: 6.0,
+    });
+    let inner_bg = Rect::new(
+        layout.box_rect.x() + 1.0,
+        layout.box_rect.y() + 1.0,
+        (layout.box_rect.w() - 2.0).max(1.0),
+        (layout.box_rect.h() - 2.0).max(1.0),
+    );
+    let mut panel_col = t.bg_elevated();
+    panel_col.a = 0.94;
+    ctx.add(Node::Rect {
+        rect: inner_bg,
+        fill: panel_col,
+        radius: 5.0,
+    });
+    ops += 2;
+
+    // 2. Page paper rectangle + border (5 ops).
+    ctx.add(Node::Rect {
+        rect: layout.paper_rect,
+        fill: Color::rgba(1.0, 1.0, 1.0, 1.0),
+        radius: 1.0,
+    });
+    stroke_rect_lines(ctx, layout.paper_rect, 1.0, t.border_default());
+    ops += 5;
+
+    // 3. Simplified colored rects for shapes (capped strictly to `MINIMAP_MAX_SHAPES = 96` ops).
+    let total = page.top_level.len();
+    let stride = if total > MINIMAP_MAX_SHAPES {
+        (total + MINIMAP_MAX_SHAPES - 1) / MINIMAP_MAX_SHAPES
+    } else {
+        1
+    };
+    let bx0 = layout.box_rect.x() + 2.0;
+    let by0 = layout.box_rect.y() + 2.0;
+    let bx1 = layout.box_rect.x() + layout.box_rect.w() - 2.0;
+    let by1 = layout.box_rect.y() + layout.box_rect.h() - 2.0;
+
+    let mut drawn_shapes = 0usize;
+    let mut idx = 0usize;
+    while idx < total && drawn_shapes < MINIMAP_MAX_SHAPES {
+        let sid = page.top_level[idx];
+        idx = idx.saturating_add(stride);
+        let Some(sh) = page.shape(sid) else { continue };
+        let (vis, _, _, _, _, _) = page.effective_layer_state(&sh.layer_members);
+        if !vis {
+            continue;
+        }
+        let (min_x, min_y, max_x, max_y) = if sh.is_1d {
+            let Some(l) = sh.line_1d else { continue };
+            if !l.is_finite() {
+                continue;
+            }
+            (
+                l.begin_x.min(l.end_x),
+                l.begin_y.min(l.end_y),
+                l.begin_x.max(l.end_x),
+                l.begin_y.max(l.end_y),
+            )
+        } else {
+            let xf = shape_to_parent(&sh.xform);
+            let mut x0 = f64::INFINITY;
+            let mut y0 = f64::INFINITY;
+            let mut x1 = f64::NEG_INFINITY;
+            let mut y1 = f64::NEG_INFINITY;
+            for (lx, ly) in [
+                (0.0, 0.0),
+                (sh.xform.width, 0.0),
+                (sh.xform.width, sh.xform.height),
+                (0.0, sh.xform.height),
+            ] {
+                let (gx, gy) = apply(&xf, lx, ly);
+                if gx.is_finite() && gy.is_finite() {
+                    x0 = x0.min(gx);
+                    y0 = y0.min(gy);
+                    x1 = x1.max(gx);
+                    y1 = y1.max(gy);
+                }
+            }
+            if !x0.is_finite() || !x1.is_finite() {
+                continue;
+            }
+            (x0, y0, x1, y1)
+        };
+        let p_tl = layout.in_to_screen(min_x, max_y);
+        let p_br = layout.in_to_screen(max_x, min_y);
+        let rx0 = p_tl.x.clamp(bx0, bx1);
+        let ry0 = p_tl.y.clamp(by0, by1);
+        let rx1 = p_br.x.clamp(bx0, bx1);
+        let ry1 = p_br.y.clamp(by0, by1);
+        let rw = (rx1 - rx0).max(2.0).min((bx1 - rx0).max(0.0));
+        let rh = (ry1 - ry0).max(2.0).min((by1 - ry0).max(0.0));
+        if rw <= 0.5 || rh <= 0.5 {
+            continue;
+        }
+        let col = if selected.contains(&sid) {
+            accent
+        } else if sh.is_1d {
+            rgb(0x64748B)
+        } else {
+            match &sh.style.fill {
+                Some(officina_diagram::model::Fill::Solid(c)) => {
+                    let resolved = c.resolve(&doc.theme, &doc.palette);
+                    // Avoid invisible white-on-white boxes on the white mini-map paper.
+                    if (resolved >> 8) == 0xFFFFFF {
+                        rgb(0xCBD5E1)
+                    } else {
+                        rgba(resolved)
+                    }
+                }
+                Some(officina_diagram::model::Fill::Linear { stops, .. })
+                | Some(officina_diagram::model::Fill::Radial { stops, .. }) => stops
+                    .first()
+                    .map(|s| rgba(s.color.resolve(&doc.theme, &doc.palette)))
+                    .unwrap_or_else(|| rgb(0x94A3B8)),
+                _ => rgb(0x94A3B8),
+            }
+        };
+        ctx.add(Node::Rect {
+            rect: Rect::new(rx0, ry0, rw, rh),
+            fill: col,
+            radius: 1.0,
+        });
+        drawn_shapes += 1;
+        ops += 1;
+    }
+
+    // 4. Live highlighted viewport rectangle (5 ops).
+    let (vx0_in, vy1_in) = cam.screen_to_in(
+        page.height_in,
+        Point::new(cam.viewport.x(), cam.viewport.y()),
+    );
+    let (vx1_in, vy0_in) = cam.screen_to_in(
+        page.height_in,
+        Point::new(
+            cam.viewport.x() + cam.viewport.w(),
+            cam.viewport.y() + cam.viewport.h(),
+        ),
+    );
+    let vp_tl = layout.in_to_screen(vx0_in.min(vx1_in), vy0_in.max(vy1_in));
+    let vp_br = layout.in_to_screen(vx0_in.max(vx1_in), vy0_in.min(vy1_in));
+    let vrx0 = vp_tl.x.clamp(bx0, bx1);
+    let vry0 = vp_tl.y.clamp(by0, by1);
+    let vrx1 = vp_br.x.clamp(bx0, bx1);
+    let vry1 = vp_br.y.clamp(by0, by1);
+    let vr = Rect::new(
+        vrx0,
+        vry0,
+        (vrx1 - vrx0).max(6.0).min((bx1 - vrx0).max(2.0)),
+        (vry1 - vry0).max(6.0).min((by1 - vry0).max(2.0)),
+    );
+    let mut vp_fill = accent;
+    vp_fill.a = 0.16;
+    ctx.add(Node::Rect {
+        rect: vr,
+        fill: vp_fill,
+        radius: 1.0,
+    });
+    stroke_rect_lines(ctx, vr, 1.5, accent);
+    ops += 5;
+
+    ops
 }
 
 /// Composes parent-group affines down to `sid` in Visio page inches.

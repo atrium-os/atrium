@@ -95,6 +95,8 @@ fn diagram_converts_in_a_worker_and_views_templates() {
         "application/vnd.ms-visio.template.macroenabled.main+xml",
         "application/vnd.visio",
         "application/vnd.visio.xml",
+        "text/vnd.mermaid",
+        "text/vnd.graphviz",
     ] {
         assert!(
             m.opens.iter().any(|o| o.mode == OpenMode::View && o.types.iter().any(|t| t == view_mime)),

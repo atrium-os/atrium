@@ -103,6 +103,7 @@ enum DragMode {
         style: RouteStyle,
         ext: LineRouteExt,
         preview_pts: Vec<(f64, f64)>,
+        from_select_port: Option<ShapeId>,
     },
 }
 
@@ -125,6 +126,7 @@ pub struct CanvasState {
     pub snap_to_grid: bool,
     pub cursor_in: (f64, f64),
     pub hover_port: Option<(ShapeId, usize)>,
+    pub hover_shape: Option<ShapeId>,
     pub hover_dynamic_shape: Option<ShapeId>,
     pub smart_guides: Vec<SmartGuide>,
     drag: Option<DragMode>,
@@ -143,6 +145,7 @@ impl Default for CanvasState {
             snap_to_grid: true,
             cursor_in: (0.0, 0.0),
             hover_port: None,
+            hover_shape: None,
             hover_dynamic_shape: None,
             smart_guides: Vec::new(),
             drag: None,
@@ -170,6 +173,7 @@ impl CanvasState {
                     Some(DragMode::Connector { .. }) | Some(DragMode::ConnectorEndpoint { .. })
                 ),
             hover_port: self.hover_port,
+            hover_shape: self.hover_shape,
             hover_dynamic_shape: self.hover_dynamic_shape,
             smart_guides: self.smart_guides.clone(),
             marquee,
@@ -177,7 +181,13 @@ impl CanvasState {
             show_grid: self.show_grid,
             editing_text_shape: self.text_edit.as_ref().map(|e| e.shape_id),
             caret_screen,
+            find_matches: Vec::new(),
+            find_active: None,
         }
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.drag.is_some()
     }
 
     /// Cancels an active drag preview or inline edit on `Escape` without disturbing redo.
@@ -186,6 +196,7 @@ impl CanvasState {
         if let Some(drag) = self.drag.take() {
             self.smart_guides.clear();
             self.hover_port = None;
+            self.hover_shape = None;
             self.hover_dynamic_shape = None;
             match drag {
                 DragMode::Move { .. }
@@ -243,14 +254,16 @@ impl CanvasState {
         false
     }
 
-    pub fn on_hover(&mut self, doc: &Doc, pt: Option<Point>) {
+    pub fn on_hover(&mut self, doc: &Doc, pt: Option<Point>) -> bool {
+        let prev = (self.hover_port, self.hover_shape, self.hover_dynamic_shape);
         let Some(p) = pt else {
             self.hover_port = None;
+            self.hover_shape = None;
             self.hover_dynamic_shape = None;
-            return;
+            return prev != (self.hover_port, self.hover_shape, self.hover_dynamic_shape);
         };
         let Some(page) = doc.current_page() else {
-            return;
+            return false;
         };
         self.cursor_in = self.camera.screen_to_in(page.height_in, p);
         let exclude = match self.drag {
@@ -265,11 +278,47 @@ impl CanvasState {
         {
             let (hp, hd) = detect_magnetic_snap(page, &self.camera, p, self.cursor_in, exclude);
             self.hover_port = hp;
+            self.hover_shape = hp.map(|(sid, _)| sid).or(hd);
             self.hover_dynamic_shape = hd;
+        } else if self.tool == Tool::Select && self.drag.is_none() && self.editing_group.is_none() {
+            // In Select mode, highlight connection-point port rings on hover so users can
+            // seamlessly drag-to-connect from any port ring without switching tools.
+            let single_selected = if self.selected.len() == 1 {
+                self.selected.first().copied()
+            } else {
+                None
+            };
+            let mut found_port = None;
+            if let Some((sid, idx, _)) = hit_port(page, &self.camera, p, 12.0) {
+                let on_selected_resize = single_selected == Some(sid)
+                    && selection_screen_aabb(page, &self.selected, &self.camera).is_some_and(|r| {
+                        resize_handle_centers(r)
+                            .iter()
+                            .any(|hc| (p.x - hc.x).abs() <= 7.0 && (p.y - hc.y).abs() <= 7.0)
+                    });
+                if !on_selected_resize {
+                    found_port = Some((sid, idx));
+                }
+            }
+            self.hover_port = found_port;
+            self.hover_dynamic_shape = None;
+            self.hover_shape = found_port.map(|(sid, _)| sid).or_else(|| {
+                hit_test_page(page, self.cursor_in.0, self.cursor_in.1, self.camera.px_per_in())
+                    .map(|h| h.shape_id)
+                    .filter(|&sid| {
+                        page.shape(sid).is_some_and(|sh| {
+                            !sh.is_1d
+                                && !sh.connection_points.is_empty()
+                                && page.effective_layer_state(&sh.layer_members).3
+                        })
+                    })
+            });
         } else {
             self.hover_port = None;
+            self.hover_shape = None;
             self.hover_dynamic_shape = None;
         }
+        prev != (self.hover_port, self.hover_shape, self.hover_dynamic_shape)
     }
 
     /// Handles pointer drag (`Start` / `Move` / `End`) on the vector canvas.
@@ -351,16 +400,36 @@ impl CanvasState {
                 style,
                 ext,
                 preview_pts: vec![start_in, start_in],
+                from_select_port: None,
             });
             return CanvasOutcome::Changed;
         }
 
         // 4. Select tool: highest priority = active selection handles
         //    (1D connector endpoint/waypoint handles, or 2D rotate / 8 resize / yellow control).
+        //    Double-clicking a selected 1D connector takes priority over its midpoint handle so
+        //    inline connector halo labeling always triggers cleanly.
+        let now = Instant::now();
         if !self.selected.is_empty() {
             if self.selected.len() == 1 {
                 let sid = self.selected[0];
                 if page.shape(sid).is_some_and(|s| s.is_1d && s.line_1d.is_some()) {
+                    let is_double_on_conn = self.last_press.is_some_and(|(t, p, prev_id)| {
+                        now.duration_since(t).as_millis() <= 450
+                            && (p.x - pt.x).hypot(p.y - pt.y) <= 6.0
+                            && prev_id == Some(sid)
+                    });
+                    let locked = page
+                        .shape(sid)
+                        .is_some_and(|s| page.effective_layer_state(&s.layer_members).4);
+                    if is_double_on_conn && !locked {
+                        if let Some(pid) = doc.current_page_id() {
+                            self.last_press = None;
+                            self.text_edit = Some(FrameEdit::begin(doc, pid, sid));
+                            return CanvasOutcome::Changed;
+                        }
+                    }
+
                     let handles = connector_waypoint_handles(page, sid, &self.camera);
                     for h in handles {
                         if (pt.x - h.screen.x).hypot(pt.y - h.screen.y) <= 9.0 {
@@ -402,6 +471,7 @@ impl CanvasState {
                                         let mut waypoints = orig_waypoints.clone();
                                         let insert_idx = seg_idx.min(waypoints.len());
                                         waypoints.insert(insert_idx, h.page_in);
+                                        self.last_press = Some((now, pt, Some(sid)));
                                         doc.begin_preview(&[sid]);
                                         self.drag = Some(DragMode::ConnectorWaypoint {
                                             shape_id: sid,
@@ -473,6 +543,34 @@ impl CanvasState {
             }
         }
 
+        // 4b. Select tool port-ring drag-to-connect: clicking/dragging any visible
+        //     connection-point port ring seamlessly begins a new 1D orthogonal connector
+        //     glued to that source port without leaving Select mode.
+        if self.editing_group.is_none() && !(mods.ctrl || mods.meta) {
+            if let Some((psid, pidx, pos)) = hit_port(page, &self.camera, pt, 10.0) {
+                let locked = page
+                    .shape(psid)
+                    .is_some_and(|s| page.effective_layer_state(&s.layer_members).4);
+                if !locked {
+                    let start_glue = Some((psid, TO_PART_CONNECTION_BASE + pidx as i32));
+                    self.hover_port = Some((psid, pidx));
+                    self.hover_shape = Some(psid);
+                    self.hover_dynamic_shape = None;
+                    self.drag = Some(DragMode::Connector {
+                        start_in: pos,
+                        cur_in: pos,
+                        start_glue,
+                        end_glue: None,
+                        style: RouteStyle::RightAngle,
+                        ext: LineRouteExt::Straight,
+                        preview_pts: vec![pos, pos],
+                        from_select_port: Some(psid),
+                    });
+                    return CanvasOutcome::Changed;
+                }
+            }
+        }
+
         // 5. Hit-test shapes (respecting in-group editing, layers, NoFill, 1D hit slop).
         let hit_id = if let Some(gid) = self.editing_group {
             hit_group_child(page, gid, &self.camera, pt)
@@ -481,7 +579,6 @@ impl CanvasState {
         };
 
         // Check double-click for inline text edit or in-group editing.
-        let now = Instant::now();
         let is_double = self.last_press.is_some_and(|(t, p, prev_id)| {
             now.duration_since(t).as_millis() <= 450
                 && (p.x - pt.x).hypot(p.y - pt.y) <= 6.0
@@ -822,6 +919,7 @@ impl CanvasState {
                     *slot = (nx, ny);
                 }
                 *moved = true;
+                self.last_press = None;
                 let wps_snapshot = waypoints.clone();
                 if let Some(page) = doc.current_page_mut() {
                     if let Some(sh) = page.shape_mut(sid) {
@@ -1092,18 +1190,25 @@ impl CanvasState {
                 end_glue,
                 style,
                 ext,
+                from_select_port,
                 ..
             } => {
-                if (cur_in.0 - start_in.0).hypot(cur_in.1 - start_in.1) >= 0.05
-                    || (start_glue.is_some() && end_glue.is_some())
-                {
+                let dragged_far = (cur_in.0 - start_in.0).hypot(cur_in.1 - start_in.1) >= 0.05;
+                let distinct_glue = start_glue.is_some()
+                    && end_glue.is_some()
+                    && start_glue != end_glue;
+                if dragged_far || distinct_glue {
                     if let Some(cid) =
                         create_connector(doc, start_in, cur_in, start_glue, end_glue, style, ext)
                     {
                         self.selected = vec![cid];
                     }
+                } else if let Some(src_sid) = from_select_port {
+                    // Clicking a port ring in Select mode without dragging falls back to selecting the shape.
+                    self.selected = vec![src_sid];
                 }
                 self.hover_port = None;
+                self.hover_shape = None;
                 self.hover_dynamic_shape = None;
                 CanvasOutcome::Changed
             }

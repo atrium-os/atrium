@@ -87,6 +87,8 @@ fn save_name(name: &str, format: Format) -> String {
         Format::Vssm => "vssm",
         Format::Vstm => "vstm",
         Format::Odg => "odg",
+        Format::Mermaid => "mmd",
+        Format::Dot => "dot",
         Format::Svg => "svg",
         Format::Pdf => "pdf",
         Format::Png => "png",
@@ -196,7 +198,7 @@ impl Run {
                     .to_string();
                 } else if import_only && !is_tmpl {
                     d.status = format!(
-                        "{} Legacy Visio import: Save chooses a new file.",
+                        "{} Import-only format: Save chooses a new file.",
                         d.status
                     )
                     .trim()
@@ -535,6 +537,8 @@ fn main() {
                 Cmd::ExportSvg => want_picker = Some(Asking::SaveAs(Format::Svg)),
                 Cmd::ExportPng => want_picker = Some(Asking::SaveAs(Format::Png)),
                 Cmd::ExportPdf => want_picker = Some(Asking::SaveAs(Format::Pdf)),
+                Cmd::ExportMermaid => want_picker = Some(Asking::SaveAs(Format::Mermaid)),
+                Cmd::ExportDot => want_picker = Some(Asking::SaveAs(Format::Dot)),
                 Cmd::LoadStencil => want_picker = Some(Asking::LoadStencil),
                 Cmd::InsertPicture => want_picker = Some(Asking::InsertPicture),
                 Cmd::Print => want_print = true,
@@ -628,7 +632,7 @@ fn main() {
                             kind: Kind::File,
                             extensions: [
                                 "odiagram", "ostencil", "vsdx", "vssx", "vstx", "vsdm", "vssm",
-                                "vstm", "vsd", "vdx", "odg", "svg",
+                                "vstm", "vsd", "vdx", "odg", "mmd", "dot", "svg",
                             ]
                             .map(String::from)
                             .to_vec(),

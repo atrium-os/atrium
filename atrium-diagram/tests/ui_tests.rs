@@ -2415,3 +2415,621 @@ fn vsd_format_dispatch_and_1280x720_bottom_bars_fully_visible() {
     assert!(saw_bg_tab, "expected [BG] TitleBlock page tab visible at 1280x720");
     assert!(saw_status_grid, "expected bottom status bar visible at 1280x720");
 }
+
+#[test]
+fn smart_find_replace_across_pages_text_shape_data_layers_and_single_undo() {
+    use atrium_diagram::find::MatchKind;
+    use officina_diagram::model::{Diagram, Page};
+
+    let mut diagram = Diagram::new();
+    diagram.pages[0].name = "Page-1".into();
+    diagram.pages[0].layers.push(Layer {
+        id: 7,
+        name: "Gateway Tier".into(),
+        ..Default::default()
+    });
+    let mut s1 = Shape::new_rect(10, 1.0, 6.0, 1.5, 1.0);
+    s1.text = ShapeText::plain("Primary Gateway");
+    let mut s2 = Shape::new_rect(11, 4.0, 4.0, 1.5, 1.0);
+    s2.text = ShapeText::plain("DB Node");
+    s2.properties.push(ShapeProperty {
+        name: "Role".into(),
+        label: "Role".into(),
+        prop_type: PropType::String,
+        value: "Gateway Proxy".into(),
+        ..Default::default()
+    });
+    let mut s3 = Shape::new_rect(12, 8.0, 2.0, 1.5, 1.0);
+    s3.text = ShapeText::plain("Cache");
+    s3.layer_members.push(7);
+    diagram.pages[0].add_shape(s1);
+    diagram.pages[0].add_shape(s2);
+    diagram.pages[0].add_shape(s3);
+
+    let mut p2 = Page::new(2, "Page-2");
+    let mut s4 = Shape::new_rect(20, 7.5, 6.5, 1.8, 1.0);
+    s4.text = ShapeText::plain("Backup GATEWAY");
+    p2.add_shape(s4);
+    diagram.pages.push(p2);
+    diagram.next_id = 30;
+
+    let dirty = Arc::new(AtomicBool::new(true));
+    let view = DiagramApp::new(Doc::from_diagram("find.odiagram", diagram), dirty.clone(), (1280.0, 800.0));
+    let mut app = App::new_with_flag(view.clone(), dirty);
+    let _ = app.tick();
+
+    // Cmd/Ctrl+F opens the Find & Replace bar.
+    app.handle_event(key_down(
+        Key::Char,
+        "f",
+        Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+    ));
+    let _ = app.tick();
+    assert!(view.find.borrow().open, "Ctrl+F must open Smart Find & Replace");
+
+    // Search active page: matches shape text (10), Shape Data value (11), and Layer name (12).
+    view.set_find_query("gateway");
+    let _ = app.tick();
+    {
+        let f = view.find.borrow();
+        assert_eq!(f.matches.len(), 3, "active page should match text + shape data + layer");
+        assert_eq!(f.matches[0].shape_id, 10);
+        assert_eq!(f.matches[0].kind, MatchKind::Text);
+        assert_eq!(f.matches[1].shape_id, 11);
+        assert_eq!(f.matches[1].kind, MatchKind::ShapeData);
+        assert_eq!(f.matches[2].shape_id, 12);
+        assert_eq!(f.matches[2].kind, MatchKind::Layer);
+    }
+
+    // Expand scope to All Pages -> picks up shape 20 on Page-2.
+    view.set_find_all_pages(true);
+    let _ = app.tick();
+    assert_eq!(view.find.borrow().matches.len(), 4);
+
+    // Zoom in so camera centering changes visibly between matches.
+    view.set_zoom(2.0);
+    let _ = app.tick();
+
+    // Navigate Next -> 11 -> 12 -> 20 (switches to Page-2 and centers viewport on shape 20).
+    let m1 = view.find_next().expect("match 2");
+    assert_eq!(m1.shape_id, 11);
+    let m2 = view.find_next().expect("match 3");
+    assert_eq!(m2.shape_id, 12);
+    let m3 = view.find_next().expect("match 4 on Page-2");
+    assert_eq!(m3.page_idx, 1);
+    assert_eq!(m3.shape_id, 20);
+    let _ = app.tick();
+    assert_eq!(view.doc.borrow().page_idx, 1, "Next Match must switch to Page-2");
+    assert_eq!(view.canvas.borrow().selected, vec![20]);
+    {
+        let cam = view.canvas.borrow().camera;
+        let doc = view.doc.borrow();
+        let page = doc.current_page().unwrap();
+        let center_pt = cam.in_to_screen(page.height_in, 7.5 + 0.9, 6.5 + 0.5);
+        let vp_cx = cam.viewport.x() + cam.viewport.w() * 0.5;
+        let vp_cy = cam.viewport.y() + cam.viewport.h() * 0.5;
+        assert!(
+            (center_pt.x - vp_cx).abs() < 2.0 && (center_pt.y - vp_cy).abs() < 2.0,
+            "viewport must auto-center onto active match: shape={center_pt:?} vp=({vp_cx},{vp_cy})"
+        );
+    }
+
+    // Prev Match returns to Page-1 shape 12.
+    let prev = view.find_prev().expect("prev match");
+    assert_eq!(prev.page_idx, 0);
+    assert_eq!(prev.shape_id, 12);
+    assert_eq!(view.doc.borrow().page_idx, 0);
+
+    // Replace All updates matching shape text across BOTH pages in ONE atomic undoable transaction.
+    view.set_find_replacement("Ingress");
+    let edits_before = view.doc.borrow().edits;
+    let replaced = view.find_replace_all();
+    let _ = app.tick();
+    assert_eq!(replaced, 2, "only shapes with matching text (10 & 20) should be replaced");
+    assert_eq!(
+        view.doc.borrow().edits,
+        edits_before + 1,
+        "Replace All must commit as a single atomic Doc transaction"
+    );
+    {
+        let doc = view.doc.borrow();
+        assert_eq!(doc.diagram.pages[0].shape(10).unwrap().text.plain_string(), "Primary Ingress");
+        assert_eq!(doc.diagram.pages[0].shape(11).unwrap().text.plain_string(), "DB Node");
+        assert_eq!(doc.diagram.pages[0].shape(12).unwrap().text.plain_string(), "Cache");
+        assert_eq!(doc.diagram.pages[1].shape(20).unwrap().text.plain_string(), "Backup Ingress");
+    }
+
+    // Single Undo restores BOTH pages cleanly.
+    view.run_cmd(Cmd::Undo);
+    let _ = app.tick();
+    {
+        let doc = view.doc.borrow();
+        assert_eq!(doc.diagram.pages[0].shape(10).unwrap().text.plain_string(), "Primary Gateway");
+        assert_eq!(doc.diagram.pages[1].shape(20).unwrap().text.plain_string(), "Backup GATEWAY");
+    }
+}
+
+#[test]
+fn double_click_1d_connector_edits_inline_label_with_white_halo_and_undoes() {
+    use atrium_diagram::frame::CONNECTOR_HALO_WHITE;
+
+    let (view, mut app) = make_app();
+    let cid = {
+        let mut doc = view.doc.borrow_mut();
+        let pid = doc.current_page_id().unwrap();
+        let mut c = Shape::new_connector(15, 2.0, 4.0, 6.0, 4.0);
+        c.geoms = vec![GeomSection {
+            ix: 0,
+            no_fill: true,
+            rows: vec![
+                GeomRow::MoveTo { x: 0.0, y: 0.0 },
+                GeomRow::LineTo { x: 4.0, y: 0.0 },
+            ],
+            ..Default::default()
+        }];
+        c.xform.pin_x = 2.0;
+        c.xform.pin_y = 4.0;
+        c.xform.loc_pin_x = 0.0;
+        c.xform.loc_pin_y = 0.0;
+        c.xform.angle = 0.0;
+        assert!(c.style.text_bkgnd.is_none());
+        doc.run(
+            "Add Connector",
+            vec![
+                DiagramOp::SetNextId { next_id: 20 },
+                DiagramOp::InsertShape {
+                    page_id: pid,
+                    shape: Box::new(c),
+                    parent: None,
+                    z_index: 0,
+                },
+            ],
+        );
+        15
+    };
+    let _ = app.tick();
+
+    let mid_screen = {
+        let doc = view.doc.borrow();
+        let page = doc.current_page().unwrap();
+        let cam = view.canvas.borrow().camera;
+        cam.in_to_screen(page.height_in, 4.0, 4.0)
+    };
+
+    // Double-click directly on the 1D connector's midpoint.
+    app.handle_event(Event::PointerDown { at: mid_screen });
+    app.handle_event(Event::PointerUp { at: mid_screen });
+    let _ = app.tick();
+    app.handle_event(Event::PointerDown { at: mid_screen });
+    app.handle_event(Event::PointerUp { at: mid_screen });
+    let _ = app.tick();
+
+    assert!(
+        view.canvas.borrow().text_edit.is_some(),
+        "double-clicking a 1D connector must open inline FrameEdit"
+    );
+
+    // Type text and verify Escape cancels both text and white halo without touching history.
+    let edits_before = view.doc.borrow().edits;
+    for ch in ["N", "o"] {
+        app.handle_event(key_down(Key::Char, ch, Modifiers::default()));
+    }
+    let _ = app.tick();
+    assert_eq!(
+        view.doc.borrow().current_page().unwrap().shape(cid).unwrap().style.text_bkgnd,
+        Some(CONNECTOR_HALO_WHITE),
+        "live connector typing must preview white halo background"
+    );
+    app.handle_event(key_down(Key::Escape, "", Modifiers::default()));
+    let _ = app.tick();
+    assert!(view.canvas.borrow().text_edit.is_none());
+    assert_eq!(view.doc.borrow().edits, edits_before);
+    {
+        let doc = view.doc.borrow();
+        let sh = doc.current_page().unwrap().shape(cid).unwrap();
+        assert_eq!(sh.text.plain_string(), "");
+        assert!(sh.style.text_bkgnd.is_none(), "Escape must restore original text_bkgnd");
+    }
+
+    // Double-click again on the (now already-selected!) 1D connector midpoint, type "gRPC", commit with Enter.
+    app.handle_event(Event::PointerDown { at: mid_screen });
+    app.handle_event(Event::PointerUp { at: mid_screen });
+    let _ = app.tick();
+    app.handle_event(Event::PointerDown { at: mid_screen });
+    app.handle_event(Event::PointerUp { at: mid_screen });
+    let _ = app.tick();
+    assert!(view.canvas.borrow().text_edit.is_some());
+
+    for ch in ["g", "R", "P", "C"] {
+        app.handle_event(key_down(Key::Char, ch, Modifiers::default()));
+    }
+    app.handle_event(key_down(Key::Enter, "", Modifiers::default()));
+    let _ = app.tick();
+
+    assert!(view.canvas.borrow().text_edit.is_none());
+    assert_eq!(view.doc.borrow().edits, edits_before + 1);
+    {
+        let doc = view.doc.borrow();
+        let sh = doc.current_page().unwrap().shape(cid).unwrap();
+        assert_eq!(sh.text.plain_string(), "gRPC");
+        assert_eq!(
+            sh.style.text_bkgnd,
+            Some(CONNECTOR_HALO_WHITE),
+            "committed 1D connector label must have white halo text_bkgnd"
+        );
+        assert!(sh.text.xform.is_some(), "connector label should get centered midpoint TextTransform");
+    }
+
+    // Single Undo restores both empty text and `text_bkgnd == None`.
+    view.run_cmd(Cmd::Undo);
+    let _ = app.tick();
+    {
+        let doc = view.doc.borrow();
+        let sh = doc.current_page().unwrap().shape(cid).unwrap();
+        assert_eq!(sh.text.plain_string(), "");
+        assert!(sh.style.text_bkgnd.is_none(), "single Undo must revert connector halo too");
+    }
+}
+
+#[test]
+fn port_ring_drag_to_connect_in_select_mode_glues_and_escape_cancels() {
+    use atrium_diagram::canvas::Tool;
+
+    let (view, mut app) = make_app();
+    let (id_a, id_b) = {
+        let mut doc = view.doc.borrow_mut();
+        let pid = doc.current_page_id().unwrap();
+        let a = Shape::new_rect(10, 1.5, 3.5, 1.5, 1.0);
+        let b = Shape::new_rect(11, 5.5, 3.5, 1.5, 1.0);
+        doc.run(
+            "Add Two Boxes",
+            vec![
+                DiagramOp::SetNextId { next_id: 20 },
+                DiagramOp::InsertShape { page_id: pid, shape: Box::new(a), parent: None, z_index: 0 },
+                DiagramOp::InsertShape { page_id: pid, shape: Box::new(b), parent: None, z_index: 1 },
+            ],
+        );
+        (10, 11)
+    };
+    assert_eq!(view.canvas.borrow().tool, Tool::Select);
+    let _ = app.tick();
+
+    let (port_a_east, port_b_west) = {
+        let doc = view.doc.borrow();
+        let page = doc.current_page().unwrap();
+        let cam = view.canvas.borrow().camera;
+        (
+            cam.in_to_screen(page.height_in, 3.0, 4.0),
+            cam.in_to_screen(page.height_in, 5.5, 4.0),
+        )
+    };
+
+    // Hover Box A's East port in Select mode -> port ring highlights!
+    app.handle_event(Event::PointerMove { at: port_a_east });
+    let _ = app.tick();
+    assert_eq!(
+        view.canvas.borrow().hover_port,
+        Some((id_a, 1)),
+        "hovering near Box A's East port in Select mode must light up hover_port"
+    );
+
+    // Drag from Box A's East port toward Box B, then press Escape -> cancels cleanly with 0 connectors!
+    let edits_before = view.doc.borrow().edits;
+    app.handle_event(Event::PointerDown { at: port_a_east });
+    let _ = app.tick();
+    app.handle_event(Event::PointerMove { at: port_b_west });
+    let _ = app.tick();
+    assert!(view.canvas.borrow().is_dragging());
+    app.handle_event(key_down(Key::Escape, "", Modifiers::default()));
+    let _ = app.tick();
+    assert!(!view.canvas.borrow().is_dragging());
+    assert_eq!(view.doc.borrow().edits, edits_before);
+    assert_eq!(
+        view.doc.borrow().current_page().unwrap().connects.len(),
+        0,
+        "Escape must cancel port-ring drag-to-connect without creating a connector"
+    );
+
+    // Drag from Box A's East port to Box B's West port in Select mode and release -> glued orthogonal connector!
+    assert_eq!(view.canvas.borrow().tool, Tool::Select);
+    app.handle_event(Event::PointerDown { at: port_a_east });
+    let _ = app.tick();
+    app.handle_event(Event::PointerMove { at: port_b_west });
+    let _ = app.tick();
+    app.handle_event(Event::PointerUp { at: port_b_west });
+    let _ = app.tick();
+
+    assert_eq!(view.doc.borrow().edits, edits_before + 1);
+    {
+        let doc = view.doc.borrow();
+        let page = doc.current_page().unwrap();
+        let conn = page.shapes.iter().find(|s| s.is_1d).expect("connector created");
+        assert_eq!(page.connects.len(), 2, "connector must glue to both A and B");
+        assert_eq!(page.connects[0].from_sheet, conn.id);
+        assert_eq!(page.connects[0].to_sheet, id_a);
+        assert_eq!(page.connects[1].from_sheet, conn.id);
+        assert_eq!(page.connects[1].to_sheet, id_b);
+    }
+
+    // Single Undo removes both the connector and its connects.
+    view.run_cmd(Cmd::Undo);
+    let _ = app.tick();
+    {
+        let doc = view.doc.borrow();
+        let page = doc.current_page().unwrap();
+        assert!(page.shapes.iter().all(|s| !s.is_1d));
+        assert!(page.connects.is_empty());
+    }
+}
+
+#[test]
+fn format_painter_copies_and_applies_full_style_in_single_undo() {
+    use officina_diagram::model::{CharStyle, Color as ModelColor, DashPattern, Fill, Shadow, Stroke};
+
+    let (view, mut app) = make_app();
+    let (id_src, id_dst1, id_dst2) = {
+        let mut doc = view.doc.borrow_mut();
+        let pid = doc.current_page_id().unwrap();
+        let mut src = Shape::new_rect(10, 1.0, 4.0, 1.5, 1.0);
+        src.style.fill = Some(Fill::Solid(ModelColor::rgb(0x25, 0x63, 0xEB)));
+        src.style.stroke = Some(Stroke {
+            color: Some(ModelColor::rgb(0xDC, 0x26, 0x26)),
+            width_pt: 2.5,
+            dash: DashPattern::DashDot,
+            begin_arrow: 13,
+            end_arrow: 4,
+            ..Default::default()
+        });
+        src.style.shadow = Some(Shadow {
+            color: ModelColor::rgb(0, 0, 0),
+            offset_x_in: 0.05,
+            offset_y_in: -0.05,
+            blur_pt: 4.0,
+            opacity: 0.3,
+        });
+        src.style.opacity = Some(0.75);
+        src.text = ShapeText::plain("Source");
+        src.text.char_styles[0] = CharStyle {
+            ix: 0,
+            font: "IBM Plex Sans".into(),
+            size_pt: 14.0,
+            color: ModelColor::rgb(0xFF, 0xFF, 0xFF),
+            bold: true,
+            italic: true,
+            underline: true,
+            strike: false,
+        };
+
+        let mut dst1 = Shape::new_rect(11, 4.0, 4.0, 1.5, 1.0);
+        dst1.text = ShapeText::plain("Target One");
+        let mut dst2 = Shape::new_rect(12, 7.0, 4.0, 1.5, 1.0);
+        dst2.text = ShapeText::plain("Target Two");
+
+        doc.run(
+            "Add Format Painter Shapes",
+            vec![
+                DiagramOp::SetNextId { next_id: 20 },
+                DiagramOp::InsertShape { page_id: pid, shape: Box::new(src), parent: None, z_index: 0 },
+                DiagramOp::InsertShape { page_id: pid, shape: Box::new(dst1), parent: None, z_index: 1 },
+                DiagramOp::InsertShape { page_id: pid, shape: Box::new(dst2), parent: None, z_index: 2 },
+            ],
+        );
+        (10, 11, 12)
+    };
+    let _ = app.tick();
+
+    // Copy style from Source with Ctrl+Shift+C.
+    view.canvas.borrow_mut().selected = vec![id_src];
+    let _ = app.tick();
+    app.handle_event(key_down(
+        Key::Char,
+        "c",
+        Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        },
+    ));
+    let _ = app.tick();
+    assert!(view.copied_format.borrow().is_some(), "Ctrl+Shift+C must capture CopiedFormat");
+
+    // Select both targets and apply with Ctrl+Shift+V.
+    let edits_before = view.doc.borrow().edits;
+    view.canvas.borrow_mut().selected = vec![id_dst1, id_dst2];
+    let _ = app.tick();
+    app.handle_event(key_down(
+        Key::Char,
+        "v",
+        Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        },
+    ));
+    let _ = app.tick();
+
+    assert_eq!(
+        view.doc.borrow().edits,
+        edits_before + 1,
+        "Format Painter apply must commit in one atomic undoable transaction"
+    );
+    {
+        let doc = view.doc.borrow();
+        let page = doc.current_page().unwrap();
+        for (id, expected_text) in [(id_dst1, "Target One"), (id_dst2, "Target Two")] {
+            let sh = page.shape(id).unwrap();
+            assert_eq!(sh.text.plain_string(), expected_text, "text content must be preserved");
+            assert_eq!(sh.style.fill, Some(Fill::Solid(ModelColor::rgb(0x25, 0x63, 0xEB))));
+            let st = sh.style.stroke.as_ref().unwrap();
+            assert_eq!(st.dash, DashPattern::DashDot);
+            assert_eq!(st.begin_arrow, 13);
+            assert_eq!(st.end_arrow, 4);
+            assert!(sh.style.shadow.is_some());
+            assert_eq!(sh.style.opacity, Some(0.75));
+            let cs = &sh.text.char_styles[0];
+            assert!(cs.bold && cs.italic && cs.underline);
+            assert!((cs.size_pt - 14.0).abs() < 1e-6);
+        }
+    }
+
+    // Single Undo restores both targets cleanly.
+    view.run_cmd(Cmd::Undo);
+    let _ = app.tick();
+    {
+        let doc = view.doc.borrow();
+        let page = doc.current_page().unwrap();
+        for id in [id_dst1, id_dst2] {
+            let sh = page.shape(id).unwrap();
+            assert_eq!(sh.style.opacity, None);
+            assert!(sh.style.shadow.is_none());
+            assert_eq!(sh.style.stroke.as_ref().unwrap().dash, DashPattern::Solid);
+            assert!(!sh.text.char_styles[0].bold);
+        }
+    }
+}
+
+#[test]
+fn minimap_toggle_click_to_pan_and_op_coord_budgets() {
+    use atrium_diagram::render::compute_minimap_layout;
+
+    let (view, mut app) = make_app();
+    // Populate 300 shapes (far exceeding MINIMAP_MAX_SHAPES = 96) to verify strict op cap.
+    {
+        let mut doc = view.doc.borrow_mut();
+        let pid = doc.current_page_id().unwrap();
+        let mut ops = Vec::with_capacity(301);
+        for i in 0..300u32 {
+            let col = (i % 20) as f64;
+            let row = (i / 20) as f64;
+            let s = Shape::new_rect(100 + i, 0.3 + col * 0.5, 0.3 + row * 0.5, 0.35, 0.3);
+            ops.push(DiagramOp::InsertShape {
+                page_id: pid,
+                shape: Box::new(s),
+                parent: None,
+                z_index: i as usize,
+            });
+        }
+        ops.push(DiagramOp::SetNextId { next_id: 500 });
+        doc.run("Populate 300 Shapes", ops);
+    }
+    let _ = app.tick();
+
+    assert!(view.minimap_open.get());
+    let stats_on = view.last_stats.get();
+    assert!(
+        stats_on.minimap_ops_emitted > 0 && stats_on.minimap_ops_emitted < 120,
+        "mini-map must emit >0 and strictly <120 lightweight ops (got {})",
+        stats_on.minimap_ops_emitted
+    );
+
+    // 'm' toggles Mini-map off and back on.
+    app.handle_event(key_down(Key::Char, "m", Modifiers::default()));
+    let _ = app.tick();
+    assert!(!view.minimap_open.get());
+    assert_eq!(view.last_stats.get().minimap_ops_emitted, 0);
+
+    app.handle_event(key_down(Key::Char, "m", Modifiers::default()));
+    let _ = app.tick();
+    assert!(view.minimap_open.get());
+    assert!(view.last_stats.get().minimap_ops_emitted < 120);
+
+    // Zoom in and click inside the mini-map near (9.2 in, 6.8 in) -> pans main camera center there!
+    view.set_zoom(2.5);
+    let _ = app.tick();
+
+    let (click_pt, target_in, old_center_in) = {
+        let doc = view.doc.borrow();
+        let page = doc.current_page().unwrap();
+        let cam = view.canvas.borrow().camera;
+        let layout = compute_minimap_layout(cam.viewport, page).expect("minimap layout");
+        let target = (9.2, 6.8);
+        let pt = layout.in_to_screen(target.0, target.1);
+        let vp_center = Point::new(
+            cam.viewport.x() + cam.viewport.w() * 0.5,
+            cam.viewport.y() + cam.viewport.h() * 0.5,
+        );
+        let old_c = cam.screen_to_in(page.height_in, vp_center);
+        (pt, target, old_c)
+    };
+
+    app.handle_event(Event::PointerDown { at: click_pt });
+    let _ = app.tick();
+    app.handle_event(Event::PointerUp { at: click_pt });
+    let _ = app.tick();
+
+    let new_center_in = {
+        let doc = view.doc.borrow();
+        let page = doc.current_page().unwrap();
+        let cam = view.canvas.borrow().camera;
+        let vp_center = Point::new(
+            cam.viewport.x() + cam.viewport.w() * 0.5,
+            cam.viewport.y() + cam.viewport.h() * 0.5,
+        );
+        cam.screen_to_in(page.height_in, vp_center)
+    };
+    assert!(
+        (new_center_in.0 - old_center_in.0).hypot(new_center_in.1 - old_center_in.1) > 1.0,
+        "clicking mini-map must pan camera: old={old_center_in:?} new={new_center_in:?}"
+    );
+    assert!(
+        (new_center_in.0 - target_in.0).abs() < 0.25 && (new_center_in.1 - target_in.1).abs() < 0.25,
+        "camera center should land on clicked mini-map target {target_in:?}, got {new_center_in:?}"
+    );
+
+    // Every emitted FillParams stays strictly within FILL_MAX_COORD.
+    for id in collect_all_node_ids(app.tree()) {
+        if let Some(Node::Fill(fp)) = app.tree().get(id) {
+            fp.validate().expect("FillParams valid");
+            for &[x, y] in &fp.points {
+                assert!(x.is_finite() && y.is_finite() && x.abs() <= FILL_MAX_COORD && y.abs() <= FILL_MAX_COORD);
+            }
+        }
+    }
+}
+
+#[test]
+fn mermaid_and_dot_format_dispatch_and_import_only_save_as() {
+    use officina_text::layout::FixedFonts;
+
+    assert_eq!(files::format_of("architecture.mmd"), Format::Mermaid);
+    assert_eq!(files::format_of("FLOW.MMD"), Format::Mermaid);
+    assert_eq!(files::format_of("graph.dot"), Format::Dot);
+    assert_eq!(files::format_of("TOPOLOGY.DOT"), Format::Dot);
+
+    assert!(files::is_import_only("architecture.mmd"));
+    assert!(files::is_import_only("graph.dot"));
+    assert!(!files::is_import_only("diagram.odiagram"));
+    assert!(!files::is_import_only("diagram.vsdx"));
+
+    // Explicit Mermaid and Graphviz DOT code export produces valid UTF-8 diagram source.
+    let mut doc = Doc::new("architecture.mmd");
+    let pid = doc.current_page_id().unwrap();
+    let mut s = Shape::new_rect(10, 1.0, 4.0, 1.5, 1.0);
+    s.text = ShapeText::plain("API Gateway");
+    doc.run(
+        "Add Box",
+        vec![DiagramOp::InsertShape {
+            page_id: pid,
+            shape: Box::new(s),
+            parent: None,
+            z_index: 0,
+        }],
+    );
+
+    let mmd = String::from_utf8(
+        files::encode(&doc, Format::Mermaid, &FixedFonts).expect("encode Mermaid"),
+    )
+    .expect("utf8 mmd");
+    assert!(mmd.starts_with("flowchart "), "expected Mermaid header, got: {mmd}");
+    assert!(mmd.contains("API Gateway"), "expected node label in Mermaid: {mmd}");
+
+    let dot = String::from_utf8(
+        files::encode(&doc, Format::Dot, &FixedFonts).expect("encode DOT"),
+    )
+    .expect("utf8 dot");
+    assert!(dot.starts_with("digraph "), "expected DOT header, got: {dot}");
+    assert!(dot.contains("API Gateway"), "expected node label in DOT: {dot}");
+}

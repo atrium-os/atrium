@@ -11,6 +11,7 @@ use officina_convert::launch::ConvertError;
 use officina_convert::odg;
 use officina_convert::sealed::{self, Protection};
 use officina_convert::vsdx::{self, VsdxKind};
+use officina_diagram::code_export::{export_page_dot, export_page_mermaid};
 use officina_diagram::draw::DrawOptions;
 use officina_diagram::model::{Diagram, Page, Stencil};
 use officina_diagram::{native, png, stencils, svg};
@@ -33,6 +34,8 @@ pub enum Format {
     Vsd,
     Vdx,
     Odg,
+    Mermaid,
+    Dot,
     Svg,
     Pdf,
     Png,
@@ -64,6 +67,10 @@ pub fn format_of(name: &str) -> Format {
         Format::Vdx
     } else if lower.ends_with(".odg") {
         Format::Odg
+    } else if lower.ends_with(".mmd") {
+        Format::Mermaid
+    } else if lower.ends_with(".dot") {
+        Format::Dot
     } else if lower.ends_with(".svg") {
         Format::Svg
     } else if lower.ends_with(".pdf") {
@@ -84,10 +91,13 @@ pub fn is_template(name: &str) -> bool {
     matches!(format_of(name), Format::Vstx | Format::Vstm)
 }
 
-/// Legacy read-only import formats (`.vsd`, `.vdx`) never overwrite in place;
+/// Read-only import formats (`.vsd`, `.vdx`, `.mmd`, `.dot`) never overwrite in place;
 /// ordinary Save prompts Save As.
 pub fn is_import_only(name: &str) -> bool {
-    matches!(format_of(name), Format::Vsd | Format::Vdx)
+    matches!(
+        format_of(name),
+        Format::Vsd | Format::Vdx | Format::Mermaid | Format::Dot
+    )
 }
 
 /// Returns the filename stem without its final extension.
@@ -151,6 +161,8 @@ pub fn load_with(name: &str, data: &[u8], password: Option<&str>) -> Result<Doc,
         Format::Vsd => Some("vsd"),
         Format::Vdx => Some("vdx"),
         Format::Odg => Some("odg"),
+        Format::Mermaid => Some("mmd"),
+        Format::Dot => Some("dot"),
         Format::Svg => Some("svg"),
         _ => None,
     };
@@ -383,6 +395,8 @@ pub fn encode(doc: &Doc, format: Format, fonts: &dyn Fonts) -> io::Result<Vec<u8
                 None => Ok(raw),
             }
         }
+        Format::Mermaid => Ok(export_page_mermaid(&doc.diagram, doc.page_idx).into_bytes()),
+        Format::Dot => Ok(export_page_dot(&doc.diagram, doc.page_idx).into_bytes()),
         Format::Vsd | Format::Vdx | Format::Other => doc.stored_native(),
     }
 }

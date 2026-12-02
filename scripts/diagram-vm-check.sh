@@ -7,17 +7,19 @@
 # read-only VirtIO stage tar (never execve off a host share), verifies:
 #   1. Capsicum-sandboxed `officina-convert` on .vsdx, .vssx, .vsdm (inert VBA
 #      preserved), .vdx (inert <VBProjectData> reported), .vsd v11 binary OLE2
-#      (LZSS-compressed + inert VBA storage reported), .odg, and .svg;
+#      (LZSS-compressed + inert VBA storage reported), .odg, .svg, .mmd
+#      (Mermaid), and .dot (Graphviz DOT);
 #   2. Adversarial hostile inputs rejected cleanly (zip bomb, XML DTD, SVG
 #      <use> billion-laughs);
-#   3. Cross-compiled `officina-diagram` unit/D1/D2/layout_tests + release
-#      `scale_bench` test binaries natively on FreeBSD 16 arm64;
+#   3. Cross-compiled `officina-diagram` unit/D1/D2/layout_tests/fields_and_code_tests
+#      + release `scale_bench` test binaries natively on FreeBSD 16 arm64;
 #   4. Headless `frescod` + `atrium-diagram` live smoke render (1280x720) of a
-#      rich Wave 3 2-page architecture diagram (visible bottom Page Tabs +
-#      Status Bar, Swimlane container, linear gradients, orthogonal & curved
-#      connectors with arrowheads & line jump, rotated 20° semi-transparent
-#      embedded PNG badge via ATRIUM_CORE_TEXTURE_XF, Shape Data) + PNG
-#      evidence (>= 16 distinct colors);
+#      rich Wave 4 2-page architecture diagram (visible bottom Page Tabs +
+#      Status Bar + Canvas Mini-map, live <fld> background title block,
+#      QuickStyle theme-matrix shape resolved against theme1.xml, Swimlane
+#      container, linear gradients, orthogonal & curved connectors with
+#      arrowheads & line jump, rotated 20° semi-transparent embedded PNG badge
+#      via ATRIUM_CORE_TEXTURE_XF, Shape Data) + PNG evidence (>= 16 distinct colors);
 #   5. Clean PSCI SYSTEM_OFF poweroff and `disposable-vm-cleanup.py` disk removal.
 #
 # Usage:
@@ -65,14 +67,14 @@ if [ ! -x "$LLVM_NM" ]; then
     LLVM_NM="$(command -v nm || true)"
 fi
 
-# 21 checks:
+# 24 checks:
 #   1 prereqs + 1 parser-in-core symbol check
-#   + 7 Capsicum converter round-trips (vsdx, vssx, vsdm, vdx, vsd, odg, svg)
+#   + 9 Capsicum converter round-trips (vsdx, vssx, vsdm, vdx, vsd, odg, svg, mmd, dot)
 #   + 3 adversarial converter checks (zipbomb, dtd, svg-use-bomb)
-#   + 5 FreeBSD guest officina-diagram test suites (unit, d1_tests, d2_tests, layout_tests, release scale_bench)
+#   + 6 FreeBSD guest officina-diagram test suites (unit, d1_tests, d2_tests, layout_tests, fields_and_code_tests, release scale_bench)
 #   + 2 headless frescod + atrium-diagram smoke render & host PNG verification (>= 16 colors)
 #   + 1 PSCI SYSTEM_OFF poweroff + 1 disposable clone cleanup
-gate_begin diagram-vm-check 21
+gate_begin diagram-vm-check 24
 
 [ -x "$VAAHANA_BIN" ] || gate_abort "VAAHANA_BIN missing or not executable: $VAAHANA_BIN"
 [ -f "$VAAHANA_UEFI" ] || gate_abort "VAAHANA_UEFI missing: $VAAHANA_UEFI"
@@ -93,7 +95,7 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
         || gate_abort "cross-build atrium-diagram ($RUST_TARGET)"
     (cd "$ROOT/frescod" && cargo build --offline --release --target "$RUST_TARGET" --bin frescod) \
         || gate_abort "cross-build frescod ($RUST_TARGET)"
-    (cd "$ROOT/officina-diagram" && cargo test --offline --no-run --features png --target "$RUST_TARGET" --lib --test d1_tests --test d2_tests --test layout_tests --message-format=json-render-diagnostics > "$EVIDENCE_DIR/officina-diagram-tests.json") \
+    (cd "$ROOT/officina-diagram" && cargo test --offline --no-run --features png --target "$RUST_TARGET" --lib --test d1_tests --test d2_tests --test layout_tests --test fields_and_code_tests --message-format=json-render-diagnostics > "$EVIDENCE_DIR/officina-diagram-tests.json") \
         || gate_abort "cross-build officina-diagram tests ($RUST_TARGET)"
     (cd "$ROOT/officina-diagram" && cargo test --offline --release --no-run --features png --target "$RUST_TARGET" --test scale_bench --message-format=json-render-diagnostics > "$EVIDENCE_DIR/officina-diagram-scale-bench.json") \
         || gate_abort "cross-build officina-diagram release scale_bench ($RUST_TARGET)"
@@ -247,6 +249,7 @@ def make_vsdx_bytes(kind="vsdx", include_vba=False):
         else:
             ct_extra += (
                 '<Default Extension="png" ContentType="image/png"/>'
+                '<Override PartName="/visio/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>'
                 '<Override PartName="/visio/pages/pages.xml" ContentType="application/vnd.ms-visio.pages+xml"/>'
                 '<Override PartName="/visio/pages/page1.xml" ContentType="application/vnd.ms-visio.page+xml"/>'
                 '<Override PartName="/visio/pages/page2.xml" ContentType="application/vnd.ms-visio.page+xml"/>'
@@ -311,6 +314,28 @@ def make_vsdx_bytes(kind="vsdx", include_vba=False):
         else:
             doc_rels.append(
                 '<Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/pages" Target="pages/pages.xml"/>'
+            )
+            doc_rels.append(
+                '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/>'
+            )
+            z.writestr(
+                "visio/theme/theme1.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="AtriumWave4">'
+                '<a:themeElements><a:clrScheme name="AtriumWave4">'
+                '<a:dk1><a:srgbClr val="111827"/></a:dk1>'
+                '<a:lt1><a:srgbClr val="FFFFFF"/></a:lt1>'
+                '<a:dk2><a:srgbClr val="334155"/></a:dk2>'
+                '<a:lt2><a:srgbClr val="F1F5F9"/></a:lt2>'
+                '<a:accent1><a:srgbClr val="2563EB"/></a:accent1>'
+                '<a:accent2><a:srgbClr val="EA580C"/></a:accent2>'
+                '<a:accent3><a:srgbClr val="16A34A"/></a:accent3>'
+                '<a:accent4><a:srgbClr val="D97706"/></a:accent4>'
+                '<a:accent5><a:srgbClr val="7C3AED"/></a:accent5>'
+                '<a:accent6><a:srgbClr val="0891B2"/></a:accent6>'
+                '<a:hlink><a:srgbClr val="1D4ED8"/></a:hlink>'
+                '<a:folHlink><a:srgbClr val="6D28D9"/></a:folHlink>'
+                "</a:clrScheme></a:themeElements></a:theme>",
             )
             z.writestr(
                 "visio/pages/pages.xml",
@@ -430,6 +455,18 @@ def make_vsdx_bytes(kind="vsdx", include_vba=False):
                 f'<Cell N="PinX" V="8.6"/><Cell N="PinY" V="6.5"/><Cell N="Width" V="1.6"/><Cell N="Height" V="0.8"/>'
                 f'<Cell N="LocPinX" V="0.8"/><Cell N="LocPinY" V="0.4"/><Cell N="Angle" V="0.34906585"/>'
                 f'<ForeignData><Rel r:id="rId1"/></ForeignData></Shape>'
+                # Visio QuickStyle theme-matrix shape resolved against visio/theme/theme1.xml (accent5 violet + tint/shade).
+                f'<Shape ID="10" Name="QuickStyleThemeBox" Type="Shape">'
+                f'<Cell N="PinX" V="2.4"/><Cell N="PinY" V="6.5"/><Cell N="Width" V="2.1"/><Cell N="Height" V="0.85"/>'
+                f'<Cell N="LocPinX" V="1.05"/><Cell N="LocPinY" V="0.425"/>'
+                f'<Cell N="QuickStyleFillColor" V="5"/><Cell N="QuickStyleFillMatrix" V="3"/>'
+                f'<Cell N="QuickStyleLineColor" V="5"/><Cell N="QuickStyleLineMatrix" V="3"/>'
+                f'<Cell N="QuickStyleFontColor" V="101"/>'
+                f'<Cell N="FillPattern" V="1"/>'
+                f'<Cell N="FillForegnd" V="0" F="THEMEGUARD(THEMEVAL(&quot;FillColor&quot;))"/>'
+                f'<Cell N="LineColor" V="0" F="THEMEGUARD(THEMEVAL(&quot;LineColor&quot;))"/>'
+                f'<Cell N="LineWeight" V="0.02"/>'
+                f"{rect_geom}<Text>QuickStyle Theme</Text></Shape>"
                 f"</Shapes></PageContents>",
             )
             z.writestr(
@@ -449,11 +486,17 @@ def make_vsdx_bytes(kind="vsdx", include_vba=False):
                 f'<Cell N="LocPinX" V="5.2"/><Cell N="LocPinY" V="3.95"/>'
                 f'<Cell N="FillPattern" V="0"/><Cell N="LineColor" V="#94A3B8"/><Cell N="LineWeight" V="0.014"/>'
                 f"{rect_geom}</Shape>"
+                # Live <fld> title block on [BG] TitleBlock (bottom-left so bottom-right Mini-map stays unobstructed; stale cached values prove live field evaluation!).
                 f'<Shape ID="101" Name="TitleBadge" Type="Shape">'
-                f'<Cell N="PinX" V="9.1"/><Cell N="PinY" V="0.65"/><Cell N="Width" V="3.0"/><Cell N="Height" V="0.55"/>'
-                f'<Cell N="LocPinX" V="1.5"/><Cell N="LocPinY" V="0.275"/>'
+                f'<Cell N="PinX" V="2.4"/><Cell N="PinY" V="0.65"/><Cell N="Width" V="3.4"/><Cell N="Height" V="0.55"/>'
+                f'<Cell N="LocPinX" V="1.7"/><Cell N="LocPinY" V="0.275"/>'
                 f'<Cell N="FillForegnd" V="#F8FAFC"/><Cell N="LineColor" V="#94A3B8"/><Cell N="LineWeight" V="0.014"/>'
-                f"{rect_geom}<Text>Atrium Wave 3</Text></Shape>"
+                f'<Section N="Field">'
+                f'<Row IX="0"><Cell N="Value" V="STALE" F="PAGENAME()" U="STR"/></Row>'
+                f'<Row IX="1"><Cell N="Value" V="0" F="PAGENUMBER()"/></Row>'
+                f'<Row IX="2"><Cell N="Value" V="0" F="NUMBEROFPAGES()"/></Row>'
+                f"</Section>"
+                f'{rect_geom}<Text><fld IX="0"/> — Page <fld IX="1"/>/<fld IX="2"/></Text></Shape>'
                 f"</Shapes></PageContents>",
             )
         if include_vba:
@@ -853,6 +896,32 @@ def make_svg_bytes():
     )
 
 
+def make_mmd_bytes():
+    return (
+        b"flowchart TD\n"
+        b"    subgraph Core[\"Atrium Core\"]\n"
+        b"        A[Ingress] -->|TLS| B{Portcullis}\n"
+        b"        B -->|Allow| C[(Tessera CAS)]\n"
+        b"    end\n"
+        b"    B -.->|Audit| D([Laminar])\n"
+    )
+
+
+def make_dot_bytes():
+    return (
+        b"digraph AtriumPipeline {\n"
+        b"    rankdir=LR;\n"
+        b"    subgraph cluster_edge {\n"
+        b"        label=\"Edge Tier\";\n"
+        b"        gw [label=\"Gateway\", shape=box, fillcolor=\"#dbeafe\"];\n"
+        b"        auth [label=\"Vestibulum\", shape=diamond];\n"
+        b"    }\n"
+        b"    store [label=\"Tessera\", shape=cylinder];\n"
+        b"    gw -> auth -> store [label=\"RPC\"];\n"
+        b"}\n"
+    )
+
+
 def make_zipbomb_vsdx():
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as z:
@@ -944,6 +1013,7 @@ unit_bin = test_exes[("lib", "officina_diagram")]
 d1_bin = test_exes[("test", "d1_tests")]
 d2_bin = test_exes[("test", "d2_tests")]
 layout_bin = test_exes[("test", "layout_tests")]
+fields_code_bin = test_exes[("test", "fields_and_code_tests")]
 scale_bin = scale_exes[("test", "scale_bench")]
 
 try:
@@ -956,6 +1026,7 @@ try:
             ("officina_diagram_d1", d1_bin),
             ("officina_diagram_d2", d2_bin),
             ("officina_diagram_layout", layout_bin),
+            ("officina_diagram_fields_code", fields_code_bin),
             ("officina_diagram_scale_bench", scale_bin),
         ]
         with tarfile.open(STAGE_TAR, "w") as tf:
@@ -974,6 +1045,8 @@ try:
                 "fixtures/sample.vsd": make_vsd_bytes(),
                 "fixtures/sample.odg": make_odg_bytes(),
                 "fixtures/sample.svg": make_svg_bytes(),
+                "fixtures/sample.mmd": make_mmd_bytes(),
+                "fixtures/sample.dot": make_dot_bytes(),
                 "fixtures/evil-zipbomb.vsdx": make_zipbomb_vsdx(),
                 "fixtures/evil-dtd.vsdx": make_dtd_vsdx(),
                 "fixtures/evil-use-bomb.svg": make_svg_use_bomb(),
@@ -1046,7 +1119,7 @@ try:
             raise RuntimeError(f"stage extract failed: {st}")
         send_cmd(proc, reader, "if [ -d /root/diagram-gate/fonts ]; then cp /root/diagram-gate/fonts/*.ttf /usr/local/share/fonts/ibm-plex/ 2>/dev/null || true; fi", "FONTS", 30)
 
-        # 1-7: Capsicum-sandboxed officina-convert round-trips (including .vdx and binary .vsd with inert VBA).
+        # 1-9: Capsicum-sandboxed officina-convert round-trips (including .vdx, binary .vsd, Mermaid .mmd, Graphviz .dot).
         conv_cases = [
             ("guest_convert_vsdx", "vsdx", "sample.vsdx", "out-vsdx.odiagram", "0400", "", False),
             ("guest_convert_vssx", "vssx", "sample.vssx", "out-vssx.ostencil", "0500", "", False),
@@ -1055,6 +1128,8 @@ try:
             ("guest_convert_vsd", "vsd", "sample.vsd", "out-vsd.odiagram", "0400", "", True),
             ("guest_convert_odg", "odg", "sample.odg", "out-odg.odiagram", "0400", "", False),
             ("guest_convert_svg", "svg", "sample.svg", "out-svg.odiagram", "0400", "", False),
+            ("guest_convert_mmd", "mmd", "sample.mmd", "out-mmd.odiagram", "0400", "", False),
+            ("guest_convert_dot", "dot", "sample.dot", "out-dot.odiagram", "0400", "", False),
         ]
         for idx, (label, kind, src, dst, kind_hex, extra_grep, require_inert_note) in enumerate(conv_cases):
             cmd = (
@@ -1113,12 +1188,13 @@ try:
                 ok_adv = (rc == 1 and err_lines >= 1) or (rc == 0 and note_lines >= 1 and done_lines >= 1)
                 rows.append((label, 0 if ok_adv else 1, f"rc={rc} err_lines={err_lines} note_lines={note_lines} bounded without silent drop"))
 
-        # 11-15: Cross-compiled FreeBSD arm64 officina-diagram test binaries (including layout_tests & release scale_bench).
+        # 13-18: Cross-compiled FreeBSD arm64 officina-diagram test binaries (incl. layout, fields_and_code, release scale_bench).
         test_suites = [
             ("guest_officina_diagram_unit", "officina_diagram_unit", ""),
             ("guest_officina_diagram_d1", "officina_diagram_d1", ""),
             ("guest_officina_diagram_d2", "officina_diagram_d2", ""),
             ("guest_officina_diagram_layout", "officina_diagram_layout", ""),
+            ("guest_officina_diagram_fields_code", "officina_diagram_fields_code", ""),
             ("guest_officina_diagram_scale_bench", "officina_diagram_scale_bench", "--nocapture"),
         ]
         for idx, (label, bin_name, extra_args) in enumerate(test_suites):
