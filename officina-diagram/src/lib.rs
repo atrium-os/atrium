@@ -3,6 +3,7 @@
 //! No UI toolkit, no XML parser, and no image decoder live in this crate.
 
 pub mod arrows;
+pub mod code_export;
 pub mod containers;
 pub mod draw;
 pub mod geom;

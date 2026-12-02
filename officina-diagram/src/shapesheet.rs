@@ -5,7 +5,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::f64::consts::PI;
 
+use crate::geom::{apply, invert, shape_to_parent, Affine2D, IDENTITY};
 use crate::model::*;
+use crate::routing::shape_page_affine;
 use crate::units::{self, Unit};
 
 // ── Mandatory `F`-attribute parsers for NURBSTo / PolylineTo (§5.2, §5.3) ───
@@ -710,7 +712,19 @@ pub fn collect_deps(expr: &Expr, self_id: ShapeId, out: &mut Vec<(ShapeId, Strin
             collect_deps(lhs, self_id, out);
             collect_deps(rhs, self_id, out);
         }
-        Expr::Call { args, .. } => {
+        Expr::Call { name, args } => {
+            if matches!(name.as_str(), "LOCTOPAR" | "PARTOLOC" | "LOCTOLOC" | "PARTOPAR") {
+                for arg_idx in [1usize, 2usize] {
+                    if let Some(Expr::CellRef(target, _)) = args.get(arg_idx) {
+                        let sid = target.unwrap_or(self_id);
+                        if sid != 0 && sid != u32::MAX {
+                            for xf_cell in ["PinX", "PinY", "LocPinX", "LocPinY", "Width", "Height", "Angle"] {
+                                out.push((sid, xf_cell.to_string()));
+                            }
+                        }
+                    }
+                }
+            }
             for a in args {
                 collect_deps(a, self_id, out);
             }
@@ -719,22 +733,66 @@ pub fn collect_deps(expr: &Expr, self_id: ShapeId, out: &mut Vec<(ShapeId, Strin
     }
 }
 
-/// Reads a named ShapeSheet cell (built-in transform/1D/page cells or explicit `shape.cells`).
-pub fn read_cell_val(doc: &Diagram, page_idx: usize, shape_id: ShapeId, name: &str) -> Option<CellVal> {
-    let page = doc.pages.get(page_idx)?;
-    if shape_id == 0 {
-        return match name.to_ascii_lowercase().as_str() {
-            "pagewidth" => Some(CellVal::Num(page.width_in)),
-            "pageheight" => Some(CellVal::Num(page.height_in)),
-            "pagescale" => Some(CellVal::Num(page.page_scale)),
-            "drawingscale" => Some(CellVal::Num(page.drawing_scale)),
-            _ => page.cells.get(name).map(|c| c.val.clone()),
-        };
+/// Returns the total count of foreground (`!is_background`) pages in `doc`.
+pub fn foreground_page_count(doc: &Diagram) -> usize {
+    doc.pages.iter().filter(|p| !p.is_background).count()
+}
+
+/// Returns the 1-based foreground page index for `doc.pages[page_idx]`.
+///
+/// Returns `0` when `page_idx` is out of bounds or refers to a background page directly.
+pub fn foreground_page_number(doc: &Diagram, page_idx: usize) -> usize {
+    let Some(page) = doc.pages.get(page_idx) else {
+        return 0;
+    };
+    if page.is_background {
+        return 0;
     }
-    if shape_id == u32::MAX {
-        return doc.doc_cells.get(name).map(|c| c.val.clone());
+    doc.pages[..=page_idx]
+        .iter()
+        .filter(|p| !p.is_background)
+        .count()
+}
+
+/// Looks up a Shape Data property on `shape` (and its master fallback) by `name` or `label`
+/// (case-insensitive).
+fn find_shape_property<'a>(doc: &'a Diagram, shape: &'a Shape, key: &str) -> Option<&'a ShapeProperty> {
+    if let Some(p) = shape
+        .properties
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(key))
+        .or_else(|| {
+            shape
+                .properties
+                .iter()
+                .find(|p| !p.label.is_empty() && p.label.eq_ignore_ascii_case(key))
+        })
+    {
+        return Some(p);
     }
-    let s = page.shape(shape_id)?;
+    let (_, master_shape) = resolve_master_shape(doc, shape, None);
+    master_shape.and_then(|ms| {
+        ms.properties
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(key))
+            .or_else(|| {
+                ms.properties
+                    .iter()
+                    .find(|p| !p.label.is_empty() && p.label.eq_ignore_ascii_case(key))
+            })
+    })
+}
+
+fn strip_ascii_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        s.get(prefix.len()..)
+    } else {
+        None
+    }
+}
+
+fn read_shape_cell_direct(doc: &Diagram, s: &Shape, name: &str) -> Option<CellVal> {
     // Prefer authoritative typed xform / line_1d / text.xform fields for built-in names
     // so SetShapeXform / SetShapeLine1D edits are never shadowed by stale cached s.cells.
     match name.to_ascii_lowercase().as_str() {
@@ -758,166 +816,510 @@ pub fn read_cell_val(doc: &Diagram, page_idx: usize, shape_id: ShapeId, name: &s
         "txtangle" => return s.text.xform.map(|t| CellVal::Num(t.angle)),
         _ => {}
     }
-    if let Some(c) = s.cells.get(name).or_else(|| s.cells.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v)) {
+    if let Some(c) = s
+        .cells
+        .get(name)
+        .or_else(|| s.cells.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v))
+    {
         if !c.del && !matches!(c.val, CellVal::Empty) {
             return Some(c.val.clone());
         }
     }
-    if let Some(pname) = name.strip_prefix("Prop.").or_else(|| name.strip_prefix("prop.")) {
-        if let Some(p) = s.properties.iter().find(|p| p.name.eq_ignore_ascii_case(pname)) {
+    if let Some(pname) = strip_ascii_prefix(name, "Prop.") {
+        if let Some(p) = find_shape_property(doc, s, pname) {
             return Some(if let Ok(n) = p.value.trim().parse::<f64>() {
-                if n.is_finite() { CellVal::Num(n) } else { CellVal::Str(p.value.clone()) }
+                if n.is_finite() {
+                    CellVal::Num(n)
+                } else {
+                    CellVal::Str(p.value.clone())
+                }
             } else {
                 CellVal::Str(p.value.clone())
             });
         }
     }
-    resolve_cell(doc, s, name, None).map(|c| c.val.clone())
+    if let Some(c) = resolve_cell(doc, s, name, None) {
+        if !matches!(c.val, CellVal::Empty) {
+            return Some(c.val.clone());
+        }
+    }
+    // Case-insensitive fallback on master shape cells (e.g. `User.foo` vs `User.Foo`).
+    let (_, master_shape) = resolve_master_shape(doc, s, None);
+    if let Some(mc) = master_shape.and_then(|ms| {
+        ms.cells
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v)
+    }) {
+        if !mc.del && !matches!(mc.val, CellVal::Empty) {
+            return Some(mc.val.clone());
+        }
+    }
+    None
+}
+
+/// Reads a named ShapeSheet cell (built-in transform/1D/page cells or explicit `shape.cells`).
+pub fn read_cell_val(doc: &Diagram, page_idx: usize, shape_id: ShapeId, name: &str) -> Option<CellVal> {
+    let page = doc.pages.get(page_idx)?;
+    if shape_id == 0 {
+        return match name.to_ascii_lowercase().as_str() {
+            "pagewidth" => Some(CellVal::Num(page.width_in)),
+            "pageheight" => Some(CellVal::Num(page.height_in)),
+            "pagescale" => Some(CellVal::Num(page.page_scale)),
+            "drawingscale" => Some(CellVal::Num(page.drawing_scale)),
+            "pagename" => Some(CellVal::Str(page.name.clone())),
+            "pagenumber" => Some(CellVal::Num(foreground_page_number(doc, page_idx) as f64)),
+            "numberofpages" | "pagecount" => Some(CellVal::Num(foreground_page_count(doc) as f64)),
+            _ => page
+                .cells
+                .get(name)
+                .or_else(|| page.cells.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v))
+                .map(|c| c.val.clone()),
+        };
+    }
+    if shape_id == u32::MAX {
+        return match name.to_ascii_lowercase().as_str() {
+            "title" | "documenttitle" | "doctitle" => Some(CellVal::Str(doc.title.clone())),
+            _ => doc
+                .doc_cells
+                .get(name)
+                .or_else(|| doc.doc_cells.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v))
+                .map(|c| c.val.clone()),
+        };
+    }
+    let s = page.shape(shape_id)?;
+    read_shape_cell_direct(doc, s, name)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum EvalVal {
+    Cell(CellVal),
+    Point(f64, f64),
+}
+
+impl EvalVal {
+    fn into_cell_val(self) -> Result<CellVal, FormulaError> {
+        match self {
+            EvalVal::Cell(v) => {
+                if v.is_finite() {
+                    Ok(v)
+                } else {
+                    Err(FormulaError::NonFinite)
+                }
+            }
+            EvalVal::Point(x, y) => {
+                if x.is_finite() && y.is_finite() {
+                    Ok(CellVal::Num(x))
+                } else {
+                    Err(FormulaError::NonFinite)
+                }
+            }
+        }
+    }
+
+    fn as_f64(&self) -> Option<f64> {
+        match self {
+            EvalVal::Cell(v) => v.as_f64(),
+            EvalVal::Point(x, _) => x.is_finite().then_some(*x),
+        }
+    }
+
+    fn as_bool(&self) -> bool {
+        match self {
+            EvalVal::Cell(v) => v.as_bool(),
+            EvalVal::Point(x, y) => x.is_finite() && y.is_finite() && (*x != 0.0 || *y != 0.0),
+        }
+    }
+
+    fn as_point(&self) -> Result<(f64, f64), FormulaError> {
+        match self {
+            EvalVal::Point(x, y) if x.is_finite() && y.is_finite() => Ok((*x, *y)),
+            EvalVal::Cell(v) => {
+                let x = v.as_f64().filter(|n| n.is_finite()).ok_or(FormulaError::NonFinite)?;
+                Ok((x, 0.0))
+            }
+            _ => Err(FormulaError::NonFinite),
+        }
+    }
+
+    fn to_string_val(&self) -> String {
+        match self {
+            EvalVal::Cell(v) => val_to_string(v),
+            EvalVal::Point(x, y) => format!("{x},{y}"),
+        }
+    }
+}
+
+struct EvalCtx<'a> {
+    doc: &'a Diagram,
+    shape_page_idx: usize,
+    display_page_idx: usize,
+    self_id: ShapeId,
+    self_shape: Option<&'a Shape>,
+}
+
+impl<'a> EvalCtx<'a> {
+    fn read_cell(&self, target: Option<u32>, name: &str) -> Option<CellVal> {
+        match target {
+            Some(0) => read_cell_val(self.doc, self.display_page_idx, 0, name),
+            Some(u32::MAX) => read_cell_val(self.doc, self.display_page_idx, u32::MAX, name),
+            Some(sid) => {
+                if sid == self.self_id {
+                    if let Some(s) = self.self_shape {
+                        return read_shape_cell_direct(self.doc, s, name);
+                    }
+                }
+                read_cell_val(self.doc, self.shape_page_idx, sid, name)
+            }
+            None => {
+                if let Some(s) = self.self_shape {
+                    if let Some(v) = read_shape_cell_direct(self.doc, s, name) {
+                        return Some(v);
+                    }
+                } else if let Some(v) = read_cell_val(self.doc, self.shape_page_idx, self.self_id, name) {
+                    return Some(v);
+                }
+                // Bare document/page field identifiers when not shadowed by a shape cell.
+                match name.to_ascii_lowercase().as_str() {
+                    "pagenumber" => Some(CellVal::Num(foreground_page_number(self.doc, self.display_page_idx) as f64)),
+                    "numberofpages" | "pagecount" => Some(CellVal::Num(foreground_page_count(self.doc) as f64)),
+                    "pagename" => self.doc.pages.get(self.display_page_idx).map(|p| CellVal::Str(p.name.clone())),
+                    "documenttitle" | "doctitle" => Some(CellVal::Str(self.doc.title.clone())),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    fn self_xform(&self) -> Option<Xform2D> {
+        if let Some(s) = self.self_shape {
+            return Some(s.xform);
+        }
+        self.doc
+            .pages
+            .get(self.shape_page_idx)
+            .and_then(|p| p.shape(self.self_id))
+            .map(|s| s.xform)
+    }
+
+    fn local_to_page(&self, sid: ShapeId) -> Option<Affine2D> {
+        if sid == 0 || sid == u32::MAX {
+            return Some(IDENTITY);
+        }
+        if let Some(page) = self.doc.pages.get(self.shape_page_idx) {
+            if let Some(m) = shape_page_affine(page, sid) {
+                return Some(m);
+            }
+        }
+        if sid == self.self_id {
+            return self.self_shape.map(|s| shape_to_parent(&s.xform));
+        }
+        None
+    }
+
+    fn parent_to_page(&self, sid: ShapeId) -> Affine2D {
+        if sid == 0 || sid == u32::MAX {
+            return IDENTITY;
+        }
+        let Some(page) = self.doc.pages.get(self.shape_page_idx) else {
+            return IDENTITY;
+        };
+        if page.top_level.contains(&sid) {
+            return IDENTITY;
+        }
+        let parent = page
+            .shapes
+            .iter()
+            .find(|g| g.kind == ShapeKind::Group && g.children.contains(&sid));
+        match parent {
+            Some(p) => shape_page_affine(page, p.id).unwrap_or(IDENTITY),
+            None => IDENTITY,
+        }
+    }
 }
 
 /// Evaluates `expr` for `self_id` on `page_idx`.
 pub fn eval_expr(doc: &Diagram, page_idx: usize, self_id: ShapeId, expr: &Expr) -> Result<CellVal, FormulaError> {
     let mut fuel = 4_096usize;
-    eval_inner(doc, page_idx, self_id, expr, &mut fuel)
+    let ctx = EvalCtx {
+        doc,
+        shape_page_idx: page_idx,
+        display_page_idx: page_idx,
+        self_id,
+        self_shape: None,
+    };
+    eval_inner(&ctx, expr, &mut fuel)?.into_cell_val()
 }
 
-fn eval_inner(doc: &Diagram, page_idx: usize, self_id: ShapeId, expr: &Expr, fuel: &mut usize) -> Result<CellVal, FormulaError> {
+fn eval_inner(ctx: &EvalCtx<'_>, expr: &Expr, fuel: &mut usize) -> Result<EvalVal, FormulaError> {
     if *fuel == 0 {
         return Err(FormulaError::BudgetExceeded);
     }
     *fuel -= 1;
-    let num = |v: CellVal| -> Result<f64, FormulaError> {
+    let num = |v: &EvalVal| -> Result<f64, FormulaError> {
         v.as_f64().filter(|x| x.is_finite()).ok_or(FormulaError::NonFinite)
     };
     match expr {
         Expr::Num(v) => {
-            if v.is_finite() { Ok(CellVal::Num(*v)) } else { Err(FormulaError::NonFinite) }
+            if v.is_finite() {
+                Ok(EvalVal::Cell(CellVal::Num(*v)))
+            } else {
+                Err(FormulaError::NonFinite)
+            }
         }
-        Expr::Str(s) => Ok(CellVal::Str(s.clone())),
-        Expr::Bool(b) => Ok(CellVal::Bool(*b)),
+        Expr::Str(s) => Ok(EvalVal::Cell(CellVal::Str(s.clone()))),
+        Expr::Bool(b) => Ok(EvalVal::Cell(CellVal::Bool(*b))),
         Expr::CellRef(target, name) => {
-            let sid = target.unwrap_or(self_id);
-            Ok(read_cell_val(doc, page_idx, sid, name).unwrap_or(CellVal::Num(0.0)))
+            let val = ctx.read_cell(*target, name).unwrap_or(CellVal::Num(0.0));
+            if !val.is_finite() {
+                return Err(FormulaError::NonFinite);
+            }
+            Ok(EvalVal::Cell(val))
         }
         Expr::Unary { op, expr } => {
-            let v = eval_inner(doc, page_idx, self_id, expr, fuel)?;
+            let v = eval_inner(ctx, expr, fuel)?;
             match op {
-                UnaryOp::Neg => Ok(CellVal::Num(-num(v)?)),
-                UnaryOp::Pos => Ok(CellVal::Num(num(v)?)),
-                UnaryOp::Not => Ok(CellVal::Bool(!v.as_bool())),
+                UnaryOp::Neg => finite_eval(-num(&v)?),
+                UnaryOp::Pos => finite_eval(num(&v)?),
+                UnaryOp::Not => Ok(EvalVal::Cell(CellVal::Bool(!v.as_bool()))),
             }
         }
         Expr::Binary { op, lhs, rhs } => {
-            let l = eval_inner(doc, page_idx, self_id, lhs, fuel)?;
-            let r = eval_inner(doc, page_idx, self_id, rhs, fuel)?;
+            let l = eval_inner(ctx, lhs, fuel)?;
+            let r = eval_inner(ctx, rhs, fuel)?;
             match op {
                 BinOp::Concat => {
-                    let s1 = val_to_string(&l);
-                    let s2 = val_to_string(&r);
+                    let s1 = l.to_string_val();
+                    let s2 = r.to_string_val();
                     if s1.len().saturating_add(s2.len()) > MAX_FORMULA_BYTES {
                         return Err(FormulaError::TooLong);
                     }
-                    Ok(CellVal::Str(format!("{s1}{s2}")))
+                    Ok(EvalVal::Cell(CellVal::Str(format!("{s1}{s2}"))))
                 }
-                BinOp::Eq => Ok(CellVal::Bool(vals_equal(&l, &r))),
-                BinOp::Ne => Ok(CellVal::Bool(!vals_equal(&l, &r))),
-                BinOp::Lt => Ok(CellVal::Bool(num(l)? < num(r)?)),
-                BinOp::Le => Ok(CellVal::Bool(num(l)? <= num(r)?)),
-                BinOp::Gt => Ok(CellVal::Bool(num(l)? > num(r)?)),
-                BinOp::Ge => Ok(CellVal::Bool(num(l)? >= num(r)?)),
-                BinOp::Add => finite_cell(num(l)? + num(r)?),
-                BinOp::Sub => finite_cell(num(l)? - num(r)?),
-                BinOp::Mul => finite_cell(num(l)? * num(r)?),
+                BinOp::Eq => Ok(EvalVal::Cell(CellVal::Bool(eval_vals_equal(&l, &r)))),
+                BinOp::Ne => Ok(EvalVal::Cell(CellVal::Bool(!eval_vals_equal(&l, &r)))),
+                BinOp::Lt => Ok(EvalVal::Cell(CellVal::Bool(num(&l)? < num(&r)?))),
+                BinOp::Le => Ok(EvalVal::Cell(CellVal::Bool(num(&l)? <= num(&r)?))),
+                BinOp::Gt => Ok(EvalVal::Cell(CellVal::Bool(num(&l)? > num(&r)?))),
+                BinOp::Ge => Ok(EvalVal::Cell(CellVal::Bool(num(&l)? >= num(&r)?))),
+                BinOp::Add => finite_eval(num(&l)? + num(&r)?),
+                BinOp::Sub => finite_eval(num(&l)? - num(&r)?),
+                BinOp::Mul => finite_eval(num(&l)? * num(&r)?),
                 BinOp::Div => {
-                    let d = num(r)?;
+                    let d = num(&r)?;
                     if d == 0.0 {
                         Err(FormulaError::NonFinite)
                     } else {
-                        finite_cell(num(l)? / d)
+                        finite_eval(num(&l)? / d)
                     }
                 }
-                BinOp::Pow => finite_cell(num(l)?.powf(num(r)?)),
+                BinOp::Pow => finite_eval(num(&l)?.powf(num(&r)?)),
             }
         }
-        Expr::Call { name, args } => eval_call(doc, page_idx, self_id, name, args, fuel),
+        Expr::Call { name, args } => eval_call(ctx, name, args, fuel),
     }
 }
 
-fn finite_cell(v: f64) -> Result<CellVal, FormulaError> {
-    if v.is_finite() { Ok(CellVal::Num(v)) } else { Err(FormulaError::NonFinite) }
+fn finite_eval(v: f64) -> Result<EvalVal, FormulaError> {
+    if v.is_finite() {
+        Ok(EvalVal::Cell(CellVal::Num(v)))
+    } else {
+        Err(FormulaError::NonFinite)
+    }
+}
+
+fn finite_point(x: f64, y: f64) -> Result<EvalVal, FormulaError> {
+    if x.is_finite() && y.is_finite() {
+        Ok(EvalVal::Point(x, y))
+    } else {
+        Err(FormulaError::NonFinite)
+    }
 }
 
 fn val_to_string(v: &CellVal) -> String {
     match v {
         CellVal::Str(s) => s.clone(),
-        CellVal::Num(n) => format!("{n}"),
+        CellVal::Num(n) => format_number_clean(*n),
         CellVal::Bool(b) => if *b { "TRUE".into() } else { "FALSE".into() },
         CellVal::Empty => String::new(),
     }
 }
 
-fn vals_equal(a: &CellVal, b: &CellVal) -> bool {
-    match (a.as_f64(), b.as_f64()) {
-        (Some(x), Some(y)) => (x - y).abs() < 1e-12,
-        _ => val_to_string(a) == val_to_string(b),
+fn eval_vals_equal(a: &EvalVal, b: &EvalVal) -> bool {
+    match (a, b) {
+        (EvalVal::Point(x1, y1), EvalVal::Point(x2, y2)) => {
+            (x1 - x2).abs() < 1e-12 && (y1 - y2).abs() < 1e-12
+        }
+        _ => match (a.as_f64(), b.as_f64()) {
+            (Some(x), Some(y)) => (x - y).abs() < 1e-12,
+            _ => a.to_string_val() == b.to_string_val(),
+        },
+    }
+}
+
+fn extract_sheet_ref(ctx: &EvalCtx<'_>, expr: &Expr, fuel: &mut usize) -> Result<ShapeId, FormulaError> {
+    if *fuel == 0 {
+        return Err(FormulaError::BudgetExceeded);
+    }
+    if let Expr::CellRef(target, _) = expr {
+        *fuel -= 1;
+        return Ok(target.unwrap_or(ctx.self_id));
+    }
+    let val = eval_inner(ctx, expr, fuel)?;
+    if let Some(n) = val.as_f64() {
+        if n >= 0.0 && n <= u32::MAX as f64 {
+            return Ok(n.round() as u32);
+        }
+    }
+    Ok(ctx.self_id)
+}
+
+/// Resolves a Visio `THEMEVAL` key against `theme`.
+fn resolve_theme_val(theme: &Theme, key: &str, second_num: Option<f64>) -> Option<CellVal> {
+    let lower = key.trim().to_ascii_lowercase();
+    let slot = match lower.as_str() {
+        "fillcolor" | "fillcolor2" | "fillforegnd" | "quickstylefillcolor" => Some(4),
+        "linecolor" | "linecolor2" | "quickstylelinecolor" | "connectorcolor" => Some(2),
+        "fontcolor" | "textcolor" | "quickstylefontcolor" => Some(0),
+        "backgroundcolor" | "bgcolor" | "bkgndcolor" | "fillbkgnd" => Some(1),
+        "shadowcolor" | "quickstyleshadowcolor" => Some(0),
+        "darkcolor1" | "dark1" | "dk1" => Some(0),
+        "lightcolor1" | "light1" | "lt1" => Some(1),
+        "darkcolor2" | "dark2" | "dk2" => Some(2),
+        "lightcolor2" | "light2" | "lt2" => Some(3),
+        "accentcolor1" | "accent1" => Some(4),
+        "accentcolor2" | "accent2" => Some(5),
+        "accentcolor3" | "accent3" => Some(6),
+        "accentcolor4" | "accent4" => Some(7),
+        "accentcolor5" | "accent5" => Some(8),
+        "accentcolor6" | "accent6" => Some(9),
+        "hyperlink" | "hyperlinkcolor" | "hlink" => Some(10),
+        "followedhyperlink" | "followedhyperlinkcolor" | "folhlink" => Some(11),
+        "accentcolor" => {
+            if let Some(n) = second_num {
+                if n.is_finite() && n >= 0.0 {
+                    Some((n.round() as usize).min(11))
+                } else {
+                    Some(4)
+                }
+            } else {
+                Some(4)
+            }
+        }
+        "majorfont" | "headingfont" => return Some(CellVal::Str(theme.major_font.clone())),
+        "minorfont" | "bodyfont" | "font" => return Some(CellVal::Str(theme.minor_font.clone())),
+        "themename" => return Some(CellVal::Str(theme.name.clone())),
+        other => other.parse::<usize>().ok().filter(|&n| n < theme.colors.len()),
+    };
+    slot.and_then(|idx| theme.colors.get(idx).map(|&rgb24| CellVal::Num((rgb24 & 0x00FF_FFFF) as f64)))
+}
+
+/// Converts Visio `HSL(hue, sat, lum)` (`hue` in `0..255`, `sat`/`lum` in `0..240`) to packed `0xRRGGBB`.
+fn visio_hsl_to_rgb24(h_in: f64, s_in: f64, l_in: f64) -> u32 {
+    let h = (h_in / 255.0).rem_euclid(1.0);
+    let s = (s_in / 240.0).clamp(0.0, 1.0);
+    let l = (l_in / 240.0).clamp(0.0, 1.0);
+    let hue2rgb = |p: f64, q: f64, mut t: f64| -> f64 {
+        if t < 0.0 {
+            t += 1.0;
+        }
+        if t > 1.0 {
+            t -= 1.0;
+        }
+        if t < 1.0 / 6.0 {
+            return p + (q - p) * 6.0 * t;
+        }
+        if t < 0.5 {
+            return q;
+        }
+        if t < 2.0 / 3.0 {
+            return p + (q - p) * (2.0 / 3.0 - t) * 6.0;
+        }
+        p
+    };
+    let (r, g, b) = if s == 0.0 {
+        (l, l, l)
+    } else {
+        let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
+        let p = 2.0 * l - q;
+        (
+            hue2rgb(p, q, h + 1.0 / 3.0),
+            hue2rgb(p, q, h),
+            hue2rgb(p, q, h - 1.0 / 3.0),
+        )
+    };
+    let rb = (r * 255.0).round().clamp(0.0, 255.0) as u32;
+    let gb = (g * 255.0).round().clamp(0.0, 255.0) as u32;
+    let bb = (b * 255.0).round().clamp(0.0, 255.0) as u32;
+    (rb << 16) | (gb << 8) | bb
+}
+
+fn normalize_tint_shade_amt(v: f64) -> f64 {
+    if v <= 1.0 {
+        v.clamp(0.0, 1.0)
+    } else if v <= 100.0 {
+        (v / 100.0).clamp(0.0, 1.0)
+    } else {
+        (v / 240.0).clamp(0.0, 1.0)
     }
 }
 
 fn eval_call(
-    doc: &Diagram,
-    page_idx: usize,
-    self_id: ShapeId,
+    ctx: &EvalCtx<'_>,
     name: &str,
     args: &[Expr],
     fuel: &mut usize,
-) -> Result<CellVal, FormulaError> {
+) -> Result<EvalVal, FormulaError> {
     let mut ev_num = |i: usize| -> Result<f64, FormulaError> {
         let e = args.get(i).ok_or_else(|| FormulaError::Syntax(format!("{name}: missing arg {i}")))?;
-        eval_inner(doc, page_idx, self_id, e, fuel)?.as_f64().filter(|v| v.is_finite()).ok_or(FormulaError::NonFinite)
+        eval_inner(ctx, e, fuel)?
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .ok_or(FormulaError::NonFinite)
     };
     match name {
         "GUARD" | "THEMEGUARD" => {
-            let e = args.first().ok_or_else(|| FormulaError::Syntax("GUARD requires 1 arg".into()))?;
-            eval_inner(doc, page_idx, self_id, e, fuel)
+            let e = args.first().ok_or_else(|| FormulaError::Syntax(format!("{name} requires 1 arg")))?;
+            eval_inner(ctx, e, fuel)
         }
         "SETATREF" => {
-            // SETATREF(ref [, setExpr [, ignoreEval]]) -> evaluates ref (or setExpr if present).
+            // SETATREF(ref [, setExpr [, ignoreEval]]) -> evaluates ref.
             let e = args.first().ok_or_else(|| FormulaError::Syntax("SETATREF requires 1+ args".into()))?;
-            eval_inner(doc, page_idx, self_id, e, fuel)
+            eval_inner(ctx, e, fuel)
         }
         "SETATREFEXPR" => {
             if let Some(e) = args.first() {
-                eval_inner(doc, page_idx, self_id, e, fuel)
+                eval_inner(ctx, e, fuel)
             } else {
-                Ok(CellVal::Num(0.0))
+                Ok(EvalVal::Cell(CellVal::Num(0.0)))
             }
         }
         "IF" => {
             if args.len() < 3 {
                 return Err(FormulaError::Syntax("IF requires 3 args".into()));
             }
-            let cond = eval_inner(doc, page_idx, self_id, &args[0], fuel)?.as_bool();
-            eval_inner(doc, page_idx, self_id, if cond { &args[1] } else { &args[2] }, fuel)
+            let cond = eval_inner(ctx, &args[0], fuel)?.as_bool();
+            eval_inner(ctx, if cond { &args[1] } else { &args[2] }, fuel)
         }
         "AND" => {
             for a in args {
-                if !eval_inner(doc, page_idx, self_id, a, fuel)?.as_bool() {
-                    return Ok(CellVal::Bool(false));
+                if !eval_inner(ctx, a, fuel)?.as_bool() {
+                    return Ok(EvalVal::Cell(CellVal::Bool(false)));
                 }
             }
-            Ok(CellVal::Bool(true))
+            Ok(EvalVal::Cell(CellVal::Bool(true)))
         }
         "OR" => {
             for a in args {
-                if eval_inner(doc, page_idx, self_id, a, fuel)?.as_bool() {
-                    return Ok(CellVal::Bool(true));
+                if eval_inner(ctx, a, fuel)?.as_bool() {
+                    return Ok(EvalVal::Cell(CellVal::Bool(true)));
                 }
             }
-            Ok(CellVal::Bool(false))
+            Ok(EvalVal::Cell(CellVal::Bool(false)))
         }
         "NOT" => {
             let e = args.first().ok_or_else(|| FormulaError::Syntax("NOT requires 1 arg".into()))?;
-            Ok(CellVal::Bool(!eval_inner(doc, page_idx, self_id, e, fuel)?.as_bool()))
+            Ok(EvalVal::Cell(CellVal::Bool(!eval_inner(ctx, e, fuel)?.as_bool())))
         }
         "MIN" => {
             if args.is_empty() {
@@ -927,7 +1329,7 @@ fn eval_call(
             for i in 1..args.len() {
                 best = best.min(ev_num(i)?);
             }
-            finite_cell(best)
+            finite_eval(best)
         }
         "MAX" => {
             if args.is_empty() {
@@ -937,80 +1339,612 @@ fn eval_call(
             for i in 1..args.len() {
                 best = best.max(ev_num(i)?);
             }
-            finite_cell(best)
+            finite_eval(best)
         }
-        "ABS" => finite_cell(ev_num(0)?.abs()),
+        "ABS" => finite_eval(ev_num(0)?.abs()),
         "SIGN" => {
             let x = ev_num(0)?;
-            finite_cell(if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 })
+            finite_eval(if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 })
         }
         "SQRT" => {
             let x = ev_num(0)?;
-            if x < 0.0 { Err(FormulaError::NonFinite) } else { finite_cell(x.sqrt()) }
+            if x < 0.0 { Err(FormulaError::NonFinite) } else { finite_eval(x.sqrt()) }
         }
-        "POW" => finite_cell(ev_num(0)?.powf(ev_num(1)?)),
-        "PI" => Ok(CellVal::Num(PI)),
-        "SIN" => finite_cell(ev_num(0)?.sin()),
-        "COS" => finite_cell(ev_num(0)?.cos()),
-        "TAN" => finite_cell(ev_num(0)?.tan()),
-        "ASIN" => finite_cell(ev_num(0)?.asin()),
-        "ACOS" => finite_cell(ev_num(0)?.acos()),
-        "ATAN2" => finite_cell(ev_num(0)?.atan2(ev_num(1)?)),
-        "RAD" => finite_cell(ev_num(0)? * (PI / 180.0)),
-        "DEG" => finite_cell(ev_num(0)? * (180.0 / PI)),
-        "INT" => finite_cell(ev_num(0)?.floor()),
-        "FLOOR" => finite_cell(ev_num(0)?.floor()),
-        "CEILING" | "CEIL" => finite_cell(ev_num(0)?.ceil()),
+        "POW" => finite_eval(ev_num(0)?.powf(ev_num(1)?)),
+        "PI" => Ok(EvalVal::Cell(CellVal::Num(PI))),
+        "SIN" => finite_eval(ev_num(0)?.sin()),
+        "COS" => finite_eval(ev_num(0)?.cos()),
+        "TAN" => finite_eval(ev_num(0)?.tan()),
+        "ASIN" => finite_eval(ev_num(0)?.asin()),
+        "ACOS" => finite_eval(ev_num(0)?.acos()),
+        "ATAN2" => finite_eval(ev_num(0)?.atan2(ev_num(1)?)),
+        "RAD" => finite_eval(ev_num(0)? * (PI / 180.0)),
+        "DEG" => finite_eval(ev_num(0)? * (180.0 / PI)),
+        "INT" | "FLOOR" => finite_eval(ev_num(0)?.floor()),
+        "CEILING" | "CEIL" => finite_eval(ev_num(0)?.ceil()),
         "ROUND" => {
             let x = ev_num(0)?;
             let digits = if args.len() >= 2 { ev_num(1)?.round() as i32 } else { 0 };
             let factor = 10f64.powi(digits.clamp(-12, 12));
-            finite_cell((x * factor).round() / factor)
+            finite_eval((x * factor).round() / factor)
         }
         "MODULUS" => {
             let a = ev_num(0)?;
             let b = ev_num(1)?;
-            if b == 0.0 { Err(FormulaError::NonFinite) } else { finite_cell(a.rem_euclid(b)) }
+            if b == 0.0 { Err(FormulaError::NonFinite) } else { finite_eval(a.rem_euclid(b)) }
         }
         "BOUND" => {
             let v = ev_num(0)?;
             let lo = ev_num(2)?;
             let hi = ev_num(3)?;
-            finite_cell(v.clamp(lo.min(hi), lo.max(hi)))
+            finite_eval(v.clamp(lo.min(hi), lo.max(hi)))
         }
         "THEMEVAL" => {
-            // THEMEVAL("FillColor", default) -> return theme fallback or arg1.
-            if let Some(default_arg) = args.get(1) {
-                eval_inner(doc, page_idx, self_id, default_arg, fuel)
-            } else {
-                Ok(CellVal::Num(0.0))
+            if args.is_empty() {
+                return Ok(EvalVal::Cell(CellVal::Num((ctx.doc.theme.colors[4] & 0x00FF_FFFF) as f64)));
+            }
+            let first = eval_inner(ctx, &args[0], fuel)?;
+            match first {
+                EvalVal::Cell(CellVal::Str(ref key)) => {
+                    let second_num = if key.trim().eq_ignore_ascii_case("accentcolor") {
+                        match args.get(1) {
+                            Some(e) => eval_inner(ctx, e, fuel)?.as_f64(),
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(resolved) = resolve_theme_val(&ctx.doc.theme, key, second_num) {
+                        return Ok(EvalVal::Cell(resolved));
+                    }
+                    if let Some(default_arg) = args.get(1) {
+                        eval_inner(ctx, default_arg, fuel)
+                    } else {
+                        Ok(EvalVal::Cell(CellVal::Num(0.0)))
+                    }
+                }
+                other => {
+                    if let Some(slot_f) = other.as_f64() {
+                        if slot_f >= 0.0 && (slot_f.round() as usize) < ctx.doc.theme.colors.len() {
+                            let rgb24 = ctx.doc.theme.colors[slot_f.round() as usize] & 0x00FF_FFFF;
+                            return Ok(EvalVal::Cell(CellVal::Num(rgb24 as f64)));
+                        }
+                    }
+                    if let Some(default_arg) = args.get(1) {
+                        eval_inner(ctx, default_arg, fuel)
+                    } else {
+                        Ok(EvalVal::Cell(CellVal::Num(0.0)))
+                    }
+                }
             }
         }
         "RGB" => {
             let r = ev_num(0)?.round().clamp(0.0, 255.0) as u32;
             let g = ev_num(1)?.round().clamp(0.0, 255.0) as u32;
             let b = ev_num(2)?.round().clamp(0.0, 255.0) as u32;
-            Ok(CellVal::Num(((r << 16) | (g << 8) | b) as f64))
+            Ok(EvalVal::Cell(CellVal::Num(((r << 16) | (g << 8) | b) as f64)))
         }
-        "PAR" => {
-            // PAR(PNT(x, y)) passes through local point.
-            if let Some(a0) = args.first() {
-                eval_inner(doc, page_idx, self_id, a0, fuel)
-            } else {
-                Ok(CellVal::Num(0.0))
+        "HSL" => {
+            let h = ev_num(0)?;
+            let s = ev_num(1)?;
+            let l = ev_num(2)?;
+            Ok(EvalVal::Cell(CellVal::Num(visio_hsl_to_rgb24(h, s, l) as f64)))
+        }
+        "TINT" | "MSOTINT" => {
+            let base = ev_num(0)?.round().clamp(0.0, 0x00FF_FFFF as f64) as u32;
+            let amt = normalize_tint_shade_amt(ev_num(1)?);
+            let r = ((base >> 16) & 0xFF) as f64;
+            let g = ((base >> 8) & 0xFF) as f64;
+            let b = (base & 0xFF) as f64;
+            let nr = (r + (255.0 - r) * amt).round().clamp(0.0, 255.0) as u32;
+            let ng = (g + (255.0 - g) * amt).round().clamp(0.0, 255.0) as u32;
+            let nb = (b + (255.0 - b) * amt).round().clamp(0.0, 255.0) as u32;
+            Ok(EvalVal::Cell(CellVal::Num(((nr << 16) | (ng << 8) | nb) as f64)))
+        }
+        "SHADE" | "MSOSHADE" => {
+            let base = ev_num(0)?.round().clamp(0.0, 0x00FF_FFFF as f64) as u32;
+            let amt = normalize_tint_shade_amt(ev_num(1)?);
+            let s = 1.0 - amt;
+            let r = (((base >> 16) & 0xFF) as f64 * s).round().clamp(0.0, 255.0) as u32;
+            let g = (((base >> 8) & 0xFF) as f64 * s).round().clamp(0.0, 255.0) as u32;
+            let b = ((base & 0xFF) as f64 * s).round().clamp(0.0, 255.0) as u32;
+            Ok(EvalVal::Cell(CellVal::Num(((r << 16) | (g << 8) | b) as f64)))
+        }
+        "PNT" => {
+            let x = ev_num(0)?;
+            let y = ev_num(1)?;
+            finite_point(x, y)
+        }
+        "PNTX" => {
+            let e = args.first().ok_or_else(|| FormulaError::Syntax("PNTX requires 1 arg".into()))?;
+            let v = eval_inner(ctx, e, fuel)?;
+            match v {
+                EvalVal::Point(x, _) => finite_eval(x),
+                other => finite_eval(other.as_f64().ok_or(FormulaError::NonFinite)?),
             }
         }
-        "PNT" | "PNTX" => finite_cell(ev_num(0)?),
-        "PNTY" => finite_cell(ev_num(if args.len() > 1 { 1 } else { 0 })?),
-        "STRSAME" => {
-            let a = val_to_string(&eval_inner(doc, page_idx, self_id, args.first().ok_or_else(|| FormulaError::Syntax("STRSAME".into()))?, fuel)?);
-            let b = val_to_string(&eval_inner(doc, page_idx, self_id, args.get(1).ok_or_else(|| FormulaError::Syntax("STRSAME".into()))?, fuel)?);
-            let ci = args.get(2).map(|e| eval_inner(doc, page_idx, self_id, e, fuel).map(|v| v.as_bool())).transpose()?.unwrap_or(false);
-            Ok(CellVal::Bool(if ci { a.eq_ignore_ascii_case(&b) } else { a == b }))
+        "PNTY" => {
+            if args.len() >= 2 {
+                return finite_eval(ev_num(1)?);
+            }
+            let e = args.first().ok_or_else(|| FormulaError::Syntax("PNTY requires 1 arg".into()))?;
+            let v = eval_inner(ctx, e, fuel)?;
+            match v {
+                EvalVal::Point(_, y) => finite_eval(y),
+                other => finite_eval(other.as_f64().ok_or(FormulaError::NonFinite)?),
+            }
         }
-        "PAGENUMBER" => Ok(CellVal::Num((page_idx + 1) as f64)),
-        "PAGECOUNT" => Ok(CellVal::Num(doc.pages.len() as f64)),
+        "PAR" => {
+            let (lx, ly) = if args.len() >= 2 {
+                (ev_num(0)?, ev_num(1)?)
+            } else {
+                let e = args.first().ok_or_else(|| FormulaError::Syntax("PAR requires 1 arg".into()))?;
+                eval_inner(ctx, e, fuel)?.as_point()?
+            };
+            let m = ctx.self_xform().map(|xf| shape_to_parent(&xf)).unwrap_or(IDENTITY);
+            let (px, py) = apply(&m, lx, ly);
+            finite_point(px, py)
+        }
+        "LOC" => {
+            let (px, py) = if args.len() >= 2 {
+                (ev_num(0)?, ev_num(1)?)
+            } else {
+                let e = args.first().ok_or_else(|| FormulaError::Syntax("LOC requires 1 arg".into()))?;
+                eval_inner(ctx, e, fuel)?.as_point()?
+            };
+            let m = ctx.self_xform().map(|xf| shape_to_parent(&xf)).unwrap_or(IDENTITY);
+            let inv = invert(&m).ok_or(FormulaError::NonFinite)?;
+            let (lx, ly) = apply(&inv, px, py);
+            finite_point(lx, ly)
+        }
+        "LOCTOPAR" => {
+            let e0 = args.first().ok_or_else(|| FormulaError::Syntax("LOCTOPAR requires 1+ args".into()))?;
+            let (x, y) = eval_inner(ctx, e0, fuel)?.as_point()?;
+            let src_id = match args.get(1) {
+                Some(e) => extract_sheet_ref(ctx, e, fuel)?,
+                None => ctx.self_id,
+            };
+            let dst_id = match args.get(2) {
+                Some(e) => extract_sheet_ref(ctx, e, fuel)?,
+                None => ctx.self_id,
+            };
+            let m_src = ctx.local_to_page(src_id).unwrap_or(IDENTITY);
+            let m_dst_par = ctx.parent_to_page(dst_id);
+            let m_dst_par_inv = invert(&m_dst_par).ok_or(FormulaError::NonFinite)?;
+            let (pg_x, pg_y) = apply(&m_src, x, y);
+            let (ox, oy) = apply(&m_dst_par_inv, pg_x, pg_y);
+            finite_point(ox, oy)
+        }
+        "PARTOLOC" => {
+            let e0 = args.first().ok_or_else(|| FormulaError::Syntax("PARTOLOC requires 1+ args".into()))?;
+            let (x, y) = eval_inner(ctx, e0, fuel)?.as_point()?;
+            let src_id = match args.get(1) {
+                Some(e) => extract_sheet_ref(ctx, e, fuel)?,
+                None => ctx.self_id,
+            };
+            let dst_id = match args.get(2) {
+                Some(e) => extract_sheet_ref(ctx, e, fuel)?,
+                None => ctx.self_id,
+            };
+            let m_src_par = ctx.parent_to_page(src_id);
+            let m_dst = ctx.local_to_page(dst_id).unwrap_or(IDENTITY);
+            let m_dst_inv = invert(&m_dst).ok_or(FormulaError::NonFinite)?;
+            let (pg_x, pg_y) = apply(&m_src_par, x, y);
+            let (ox, oy) = apply(&m_dst_inv, pg_x, pg_y);
+            finite_point(ox, oy)
+        }
+        "LOCTOLOC" => {
+            let e0 = args.first().ok_or_else(|| FormulaError::Syntax("LOCTOLOC requires 1+ args".into()))?;
+            let (x, y) = eval_inner(ctx, e0, fuel)?.as_point()?;
+            let src_id = match args.get(1) {
+                Some(e) => extract_sheet_ref(ctx, e, fuel)?,
+                None => ctx.self_id,
+            };
+            let dst_id = match args.get(2) {
+                Some(e) => extract_sheet_ref(ctx, e, fuel)?,
+                None => ctx.self_id,
+            };
+            let m_src = ctx.local_to_page(src_id).unwrap_or(IDENTITY);
+            let m_dst = ctx.local_to_page(dst_id).unwrap_or(IDENTITY);
+            let m_dst_inv = invert(&m_dst).ok_or(FormulaError::NonFinite)?;
+            let (pg_x, pg_y) = apply(&m_src, x, y);
+            let (ox, oy) = apply(&m_dst_inv, pg_x, pg_y);
+            finite_point(ox, oy)
+        }
+        "PARTOPAR" => {
+            let e0 = args.first().ok_or_else(|| FormulaError::Syntax("PARTOPAR requires 1+ args".into()))?;
+            let (x, y) = eval_inner(ctx, e0, fuel)?.as_point()?;
+            let src_id = match args.get(1) {
+                Some(e) => extract_sheet_ref(ctx, e, fuel)?,
+                None => ctx.self_id,
+            };
+            let dst_id = match args.get(2) {
+                Some(e) => extract_sheet_ref(ctx, e, fuel)?,
+                None => ctx.self_id,
+            };
+            let m_src_par = ctx.parent_to_page(src_id);
+            let m_dst_par = ctx.parent_to_page(dst_id);
+            let m_dst_par_inv = invert(&m_dst_par).ok_or(FormulaError::NonFinite)?;
+            let (pg_x, pg_y) = apply(&m_src_par, x, y);
+            let (ox, oy) = apply(&m_dst_par_inv, pg_x, pg_y);
+            finite_point(ox, oy)
+        }
+        "STRSAME" => {
+            let a = eval_inner(ctx, args.first().ok_or_else(|| FormulaError::Syntax("STRSAME".into()))?, fuel)?.to_string_val();
+            let b = eval_inner(ctx, args.get(1).ok_or_else(|| FormulaError::Syntax("STRSAME".into()))?, fuel)?.to_string_val();
+            let ci = args
+                .get(2)
+                .map(|e| eval_inner(ctx, e, fuel).map(|v| v.as_bool()))
+                .transpose()?
+                .unwrap_or(false);
+            Ok(EvalVal::Cell(CellVal::Bool(if ci { a.eq_ignore_ascii_case(&b) } else { a == b })))
+        }
+        "FORMAT" => {
+            let e0 = args.first().ok_or_else(|| FormulaError::Syntax("FORMAT requires 1+ args".into()))?;
+            let val = eval_inner(ctx, e0, fuel)?.into_cell_val()?;
+            let fmt = match args.get(1) {
+                Some(e) => eval_inner(ctx, e, fuel)?.to_string_val(),
+                None => String::new(),
+            };
+            let formatted = format_cell_val(&val, &fmt);
+            if formatted.len() > MAX_FORMULA_BYTES {
+                return Err(FormulaError::TooLong);
+            }
+            Ok(EvalVal::Cell(CellVal::Str(formatted)))
+        }
+        "PAGENUMBER" => Ok(EvalVal::Cell(CellVal::Num(foreground_page_number(ctx.doc, ctx.display_page_idx) as f64))),
+        "PAGECOUNT" | "NUMBEROFPAGES" => Ok(EvalVal::Cell(CellVal::Num(foreground_page_count(ctx.doc) as f64))),
+        "PAGENAME" => Ok(EvalVal::Cell(CellVal::Str(
+            ctx.doc.pages.get(ctx.display_page_idx).map(|p| p.name.clone()).unwrap_or_default(),
+        ))),
+        "DOCUMENTTITLE" | "DOCTITLE" | "DOCNAME" => Ok(EvalVal::Cell(CellVal::Str(ctx.doc.title.clone()))),
         _ => Err(FormulaError::Unsupported(name.to_string())),
+    }
+}
+
+// ── Live Dynamic Text Field (`<fld>`) Evaluation ─────────────────────────────
+
+fn format_number_clean(v: f64) -> String {
+    if !v.is_finite() {
+        return String::new();
+    }
+    let v = if v.abs() < 1e-12 { 0.0 } else { v };
+    if (v - v.round()).abs() < 1e-9 && v.abs() < 1e15 {
+        return format!("{}", v.round() as i64);
+    }
+    let s = format!("{v:.6}");
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    if trimmed == "-0" {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn format_cell_val(val: &CellVal, format: &str) -> String {
+    match val {
+        CellVal::Str(s) => s.clone(),
+        CellVal::Bool(b) => if *b { "TRUE".into() } else { "FALSE".into() },
+        CellVal::Empty => String::new(),
+        CellVal::Num(v) => {
+            if !v.is_finite() {
+                return String::new();
+            }
+            let fmt = format.trim();
+            if fmt.is_empty() {
+                return format_number_clean(*v);
+            }
+            // Support common numeric format patterns such as `"0"`, `"0.00"`, `"0.0 in"`, `"0%"`.
+            if let Some(dot_pos) = fmt.find('.') {
+                let after = &fmt[dot_pos + 1..];
+                let raw_decimals = after.bytes().take_while(|&b| b == b'0' || b == b'#').count();
+                let decimals = raw_decimals.min(8);
+                let suffix = after.get(raw_decimals..).unwrap_or("");
+                let scaled = if suffix.starts_with('%') { *v * 100.0 } else { *v };
+                if !scaled.is_finite() {
+                    return String::new();
+                }
+                let clean = if scaled.abs() < 1e-12 { 0.0 } else { scaled };
+                format!("{clean:.decimals$}{suffix}")
+            } else if fmt.starts_with('0') || fmt.starts_with('#') {
+                let digits = fmt.bytes().take_while(|&b| b == b'0' || b == b'#').count();
+                let suffix = fmt.get(digits..).unwrap_or("");
+                let scaled = if suffix.starts_with('%') { *v * 100.0 } else { *v };
+                if !scaled.is_finite() {
+                    return String::new();
+                }
+                let clean = if scaled.abs() < 1e-12 { 0.0 } else { scaled };
+                if clean.abs() < 1e15 {
+                    format!("{}{suffix}", clean.round() as i64)
+                } else {
+                    format!("{clean:.0}{suffix}")
+                }
+            } else {
+                format_number_clean(*v)
+            }
+        }
+    }
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Evaluates a single `<fld>` formula for `shape` living on `shape_page_idx` while rendered
+/// in the context of `display_page_idx` (e.g., a foreground page referencing a background
+/// title block). Returns `None` when unresolvable so callers fall back to `TextField::cached`.
+pub fn resolve_field_value(
+    doc: &Diagram,
+    shape_page_idx: usize,
+    display_page_idx: usize,
+    shape: &Shape,
+    formula: &str,
+    format: &str,
+) -> Option<String> {
+    let trimmed = formula.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_FORMULA_BYTES {
+        return None;
+    }
+
+    // Fast path for canonical Visio `<fld>` identifiers (including `Prop.<Label with spaces>`).
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "pagenumber" | "pagenumber()" => {
+            let n = foreground_page_number(doc, display_page_idx);
+            if n == 0 {
+                return None;
+            }
+            return Some(format_cell_val(&CellVal::Num(n as f64), format));
+        }
+        "numberofpages" | "numberofpages()" | "pagecount" | "pagecount()" => {
+            let n = foreground_page_count(doc);
+            if n == 0 {
+                return None;
+            }
+            return Some(format_cell_val(&CellVal::Num(n as f64), format));
+        }
+        "pagename" | "pagename()" => {
+            let page = doc.pages.get(display_page_idx)?;
+            return Some(page.name.clone());
+        }
+        "documenttitle" | "documenttitle()" | "doctitle" | "doctitle()" | "docname" | "docname()" => {
+            return Some(doc.title.clone());
+        }
+        "width" => {
+            return shape
+                .xform
+                .width
+                .is_finite()
+                .then(|| format_cell_val(&CellVal::Num(shape.xform.width), format));
+        }
+        "height" => {
+            return shape
+                .xform
+                .height
+                .is_finite()
+                .then(|| format_cell_val(&CellVal::Num(shape.xform.height), format));
+        }
+        "pinx" => {
+            return shape
+                .xform
+                .pin_x
+                .is_finite()
+                .then(|| format_cell_val(&CellVal::Num(shape.xform.pin_x), format));
+        }
+        "piny" => {
+            return shape
+                .xform
+                .pin_y
+                .is_finite()
+                .then(|| format_cell_val(&CellVal::Num(shape.xform.pin_y), format));
+        }
+        _ => {}
+    }
+
+    if let Some(prop_key) = strip_ascii_prefix(trimmed, "Prop.") {
+        let key = prop_key.trim();
+        if let Some(prop) = find_shape_property(doc, shape, key) {
+            if !format.trim().is_empty() {
+                if let Ok(n) = prop.value.trim().parse::<f64>() {
+                    if n.is_finite() {
+                        return Some(format_cell_val(&CellVal::Num(n), format));
+                    }
+                }
+            }
+            return Some(prop.value.clone());
+        }
+        // Only fall through to expression parsing if it contains formula operators/parens;
+        // a bare unresolvable `Prop.<Missing>` returns `None` so callers keep `field.cached`.
+        if !key.bytes().any(|b| {
+            matches!(
+                b,
+                b'+' | b'-' | b'*' | b'/' | b'^' | b'&' | b'(' | b')' | b'=' | b'<' | b'>' | b',' | b'"'
+            )
+        }) {
+            return None;
+        }
+    }
+
+    if let Some(user_key) = strip_ascii_prefix(trimmed, "User.") {
+        let key = user_key.trim();
+        let full_key = format!("User.{key}");
+        if let Some(val) = read_shape_cell_direct(doc, shape, &full_key) {
+            if !matches!(val, CellVal::Empty) && val.is_finite() {
+                return Some(format_cell_val(&val, format));
+            }
+        }
+        if !key.bytes().any(|b| {
+            matches!(
+                b,
+                b'+' | b'-' | b'*' | b'/' | b'^' | b'&' | b'(' | b')' | b'=' | b'<' | b'>' | b',' | b'"'
+            )
+        }) {
+            return None;
+        }
+    }
+
+    // General ShapeSheet expression evaluation with strict unresolvable-ref guard.
+    let expr = parse_formula(trimmed).ok()?;
+    let ctx = EvalCtx {
+        doc,
+        shape_page_idx,
+        display_page_idx,
+        self_id: shape.id,
+        self_shape: Some(shape),
+    };
+    if let Expr::CellRef(target, ref name) = expr {
+        let val = ctx.read_cell(target, name)?;
+        if matches!(val, CellVal::Empty) || !val.is_finite() {
+            return None;
+        }
+        return Some(format_cell_val(&val, format));
+    }
+    let mut fuel = 4_096usize;
+    let val = eval_inner(&ctx, &expr, &mut fuel).ok()?.into_cell_val().ok()?;
+    if matches!(val, CellVal::Empty) || !val.is_finite() {
+        return None;
+    }
+    Some(format_cell_val(&val, format))
+}
+
+/// Evaluates all live `<fld>` text fields on `shape` in the context of `doc.pages[page_idx]`,
+/// returning a bounded [`ShapeText`] (`plain_string().len() <= MAX_TEXT_PER_SHAPE`).
+///
+/// Unresolvable fields cleanly fall back to their cached text; invalid field indices or
+/// multi-byte UTF-8 boundaries never panic.
+pub fn resolve_shape_fields(doc: &Diagram, page_idx: usize, shape: &Shape) -> ShapeText {
+    resolve_shape_fields_in_context(doc, page_idx, page_idx, shape)
+}
+
+/// Like [`resolve_shape_fields`], separating the page that owns `shape` (`shape_page_idx`,
+/// e.g. a background page) from the foreground page being displayed (`display_page_idx`)
+/// so title blocks on background pages resolve the foreground page's number and name.
+pub fn resolve_shape_fields_in_context(
+    doc: &Diagram,
+    shape_page_idx: usize,
+    display_page_idx: usize,
+    shape: &Shape,
+) -> ShapeText {
+    let mut out = shape.text.clone();
+    let mut resolved_by_ix: HashMap<u32, String> = HashMap::new();
+
+    for (idx, field) in out.fields.iter_mut().enumerate() {
+        if idx >= MAX_FIELDS_PER_SHAPE {
+            break;
+        }
+        if let Some(val) = resolve_field_value(
+            doc,
+            shape_page_idx,
+            display_page_idx,
+            shape,
+            &field.formula,
+            &field.format,
+        ) {
+            let clipped = truncate_utf8_bytes(&val, MAX_TEXT_PER_SHAPE);
+            field.cached = clipped.to_string();
+        } else if field.cached.len() > MAX_TEXT_PER_SHAPE {
+            field.cached = truncate_utf8_bytes(&field.cached, MAX_TEXT_PER_SHAPE).to_string();
+        }
+        resolved_by_ix.entry(field.ix).or_insert_with(|| field.cached.clone());
+    }
+
+    // Replace field spans cleanly while strictly enforcing `MAX_TEXT_PER_SHAPE` across all runs.
+    let mut remaining = MAX_TEXT_PER_SHAPE;
+    for run in &mut out.runs {
+        let (resolved_full, is_resolved_field) = match run.field_ix {
+            Some(fix) => match resolved_by_ix.get(&fix) {
+                Some(v) => (v.as_str(), true),
+                None => (run.text.as_str(), false),
+            },
+            None => (run.text.as_str(), false),
+        };
+        let clipped = truncate_utf8_bytes(resolved_full, remaining);
+        let was_clipped = clipped.len() < resolved_full.len();
+        remaining = remaining.saturating_sub(clipped.len());
+        run.text = clipped.to_string();
+        if was_clipped || (run.field_ix.is_some() && !is_resolved_field) {
+            // Detach `field_ix` on truncated or unresolved/out-of-budget field runs so
+            // `ShapeText::plain_string()` and `draw.rs` cannot pull in untruncated
+            // `out.fields[MAX_FIELDS_PER_SHAPE..]` cached strings past `MAX_TEXT_PER_SHAPE`.
+            run.field_ix = None;
+        }
+    }
+    out
+}
+
+/// Refreshes cached `<fld>` values on every shape on `doc.pages[page_idx]` in-place while
+/// preserving field formulas, formats, and `run.field_ix` links for round-trip fidelity.
+fn refresh_page_fields(doc: &mut Diagram, page_idx: usize) {
+    let Some(page) = doc.pages.get(page_idx) else {
+        return;
+    };
+    let shape_ids: Vec<ShapeId> = page
+        .shapes
+        .iter()
+        .filter(|s| !s.text.fields.is_empty())
+        .map(|s| s.id)
+        .collect();
+    if shape_ids.is_empty() {
+        return;
+    }
+
+    let mut updates: Vec<(ShapeId, Vec<(u32, String)>)> = Vec::with_capacity(shape_ids.len());
+    for sid in shape_ids {
+        let Some(shape) = doc.pages.get(page_idx).and_then(|p| p.shape(sid)) else {
+            continue;
+        };
+        let mut field_vals = Vec::new();
+        for (idx, field) in shape.text.fields.iter().enumerate() {
+            if idx >= MAX_FIELDS_PER_SHAPE {
+                break;
+            }
+            if let Some(val) = resolve_field_value(
+                doc,
+                page_idx,
+                page_idx,
+                shape,
+                &field.formula,
+                &field.format,
+            ) {
+                let clipped = truncate_utf8_bytes(&val, MAX_TEXT_PER_SHAPE).to_string();
+                field_vals.push((field.ix, clipped));
+            }
+        }
+        if !field_vals.is_empty() {
+            updates.push((sid, field_vals));
+        }
+    }
+
+    if let Some(page) = doc.pages.get_mut(page_idx) {
+        for (sid, field_vals) in updates {
+            let Some(shape) = page.shape_mut(sid) else {
+                continue;
+            };
+            let mut by_ix: HashMap<u32, String> = HashMap::with_capacity(field_vals.len());
+            for (ix, val) in field_vals {
+                if let Some(f) = shape.text.fields.iter_mut().find(|f| f.ix == ix) {
+                    f.cached = val.clone();
+                }
+                by_ix.insert(ix, val);
+            }
+            let mut remaining = MAX_TEXT_PER_SHAPE;
+            for run in &mut shape.text.runs {
+                if let Some(fix) = run.field_ix {
+                    if let Some(val) = by_ix.get(&fix) {
+                        let clipped = truncate_utf8_bytes(val, remaining);
+                        run.text = clipped.to_string();
+                    }
+                }
+                remaining = remaining.saturating_sub(run.text.len());
+            }
+        }
     }
 }
 
@@ -1188,6 +2122,7 @@ fn recalc_internal(doc: &mut Diagram, page_idx: usize, seeds: Option<&[(ShapeId,
             }
         }
     }
+    refresh_page_fields(doc, page_idx);
     stats
 }
 

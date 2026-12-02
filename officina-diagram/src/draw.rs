@@ -25,7 +25,9 @@ use crate::jumps::{
     JumpStyle, LineJump,
 };
 use crate::model::*;
-use crate::shapesheet::{resolve_geoms, resolve_style, ResolvedStyle};
+use crate::shapesheet::{
+    resolve_geoms, resolve_shape_fields_in_context, resolve_style, ResolvedStyle,
+};
 pub use crate::spatial::PageSpatialIndex;
 use crate::spatial::{
     aabbs_intersect, compute_shape_aabbs_resolved, max_linear_scale, normalize_rect,
@@ -184,20 +186,22 @@ pub fn draw_page_in_viewport(
             if chain.len() >= MAX_INHERIT_DEPTH || !seen.insert(bid) {
                 break;
             }
-            if let Some(bp) = doc.page(bid) {
-                chain.push(bp);
+            if let Some((bp_idx, bp)) = doc.pages.iter().enumerate().find(|(_, p)| p.id == bid) {
+                chain.push((bp_idx, bp));
                 cur = bp.back_page;
             } else {
                 break;
             }
         }
-        for bp in chain.into_iter().rev() {
+        for (bp_idx, bp) in chain.into_iter().rev() {
             if remaining_visits == 0 {
                 break;
             }
             draw_page_shapes(
                 doc,
                 bp,
+                bp_idx,
+                page_idx,
                 &page_to_pt,
                 fonts,
                 opts,
@@ -213,6 +217,8 @@ pub fn draw_page_in_viewport(
     draw_page_shapes(
         doc,
         fg,
+        page_idx,
+        page_idx,
         &page_to_pt,
         fonts,
         opts,
@@ -229,6 +235,8 @@ pub fn draw_page_in_viewport(
 fn draw_page_shapes(
     doc: &Diagram,
     page: &Page,
+    shape_page_idx: usize,
+    display_page_idx: usize,
     page_to_pt: &Affine2D,
     fonts: &dyn Fonts,
     opts: &DrawOptions,
@@ -263,6 +271,8 @@ fn draw_page_shapes(
             draw_shape(
                 doc,
                 page,
+                shape_page_idx,
+                display_page_idx,
                 sid,
                 &IDENTITY,
                 page_to_pt,
@@ -290,6 +300,8 @@ fn draw_page_shapes(
         draw_shape(
             doc,
             page,
+            shape_page_idx,
+            display_page_idx,
             sid,
             &IDENTITY,
             page_to_pt,
@@ -559,6 +571,8 @@ fn collect_connector_polylines(
 fn draw_shape(
     doc: &Diagram,
     page: &Page,
+    shape_page_idx: usize,
+    display_page_idx: usize,
     sid: ShapeId,
     parent_visio: &Affine2D,
     page_to_pt: &Affine2D,
@@ -618,6 +632,8 @@ fn draw_shape(
             draw_shape(
                 doc,
                 page,
+                shape_page_idx,
+                display_page_idx,
                 cid,
                 &m_visio,
                 page_to_pt,
@@ -953,6 +969,8 @@ fn draw_shape(
             draw_shape(
                 doc,
                 page,
+                shape_page_idx,
+                display_page_idx,
                 cid,
                 &m_visio,
                 page_to_pt,
@@ -972,9 +990,19 @@ fn draw_shape(
         }
     }
 
-    // 4. Shape text block (un-mirrored M_text, shaped via officina-text).
+    // 4. Shape text block (un-mirrored M_text, live `<fld>` evaluation, shaped via officina-text).
     if own_visible && !shape.text.is_empty() {
-        emit_shape_text(doc, shape, &style, &m_visio, page_to_pt, fonts, out);
+        emit_shape_text(
+            doc,
+            shape_page_idx,
+            display_page_idx,
+            shape,
+            &style,
+            &m_visio,
+            page_to_pt,
+            fonts,
+            out,
+        );
     }
 
     // 5. Data Graphic visual overlays (`TextCallout`, `DataBar`, `IconSet`).
@@ -1039,8 +1067,11 @@ fn emit_arrows(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_shape_text(
     doc: &Diagram,
+    shape_page_idx: usize,
+    display_page_idx: usize,
     shape: &Shape,
     style: &ResolvedStyle,
     m_shape_visio: &Affine2D,
@@ -1048,20 +1079,29 @@ fn emit_shape_text(
     fonts: &dyn Fonts,
     out: &mut Vec<DrawItem>,
 ) {
-    let txt_w_in = shape
-        .text
+    let shape_text: Cow<'_, ShapeText> = if shape.text.fields.is_empty() {
+        Cow::Borrowed(&shape.text)
+    } else {
+        Cow::Owned(resolve_shape_fields_in_context(
+            doc,
+            shape_page_idx,
+            display_page_idx,
+            shape,
+        ))
+    };
+
+    let txt_w_in = shape_text
         .xform
         .map_or(shape.xform.width, |t| t.width)
         .abs()
         .max(0.25);
-    let txt_h_in = shape
-        .text
+    let txt_h_in = shape_text
         .xform
         .map_or(shape.xform.height, |t| t.height)
         .abs()
         .max(0.15);
 
-    let m_txt_raw = match shape.text.xform.as_ref() {
+    let m_txt_raw = match shape_text.xform.as_ref() {
         Some(t) => text_to_parent(m_shape_visio, t),
         None => *m_shape_visio,
     };
@@ -1100,12 +1140,11 @@ fn emit_shape_text(
     let mut paragraphs: Vec<(String, Vec<(u32, u32)>, u32)> = Vec::new();
     let mut cur_text = String::new();
     let mut cur_runs: Vec<(u32, u32)> = Vec::new();
-    let mut cur_para_ix = shape.text.runs.first().map_or(0, |r| r.para_ix);
+    let mut cur_para_ix = shape_text.runs.first().map_or(0, |r| r.para_ix);
 
-    for run in &shape.text.runs {
+    for run in &shape_text.runs {
         let chunk = if let Some(fix) = run.field_ix {
-            shape
-                .text
+            shape_text
                 .fields
                 .iter()
                 .find(|f| f.ix == fix)
@@ -1114,8 +1153,7 @@ fn emit_shape_text(
         } else {
             run.text.as_str()
         };
-        let cs = shape
-            .text
+        let cs = shape_text
             .char_styles
             .iter()
             .find(|c| c.ix == run.char_ix)
@@ -1153,8 +1191,7 @@ fn emit_shape_text(
 
     for (text, runs, para_ix) in paragraphs {
         let bi = tdoc.push_para(&text, 0, runs);
-        let ps = shape
-            .text
+        let ps = shape_text
             .para_styles
             .iter()
             .find(|p| p.ix == para_ix)
@@ -1228,7 +1265,7 @@ fn emit_shape_text(
         shape_id: shape.id,
         xf: text_xf,
         items,
-        plain_text: shape.text.plain_string(),
+        plain_text: shape_text.plain_string(),
     });
 }
 
