@@ -1157,10 +1157,16 @@ impl Page {
     }
 
     pub fn shape(&self, id: ShapeId) -> Option<&Shape> {
+        if let Ok(pos) = self.shapes.binary_search_by_key(&id, |s| s.id) {
+            return self.shapes.get(pos);
+        }
         self.shapes.iter().find(|s| s.id == id)
     }
 
     pub fn shape_mut(&mut self, id: ShapeId) -> Option<&mut Shape> {
+        if let Ok(pos) = self.shapes.binary_search_by_key(&id, |s| s.id) {
+            return self.shapes.get_mut(pos);
+        }
         self.shapes.iter_mut().find(|s| s.id == id)
     }
 

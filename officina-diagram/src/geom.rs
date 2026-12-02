@@ -1049,13 +1049,17 @@ pub struct HitResult {
     pub hit_stroke: bool,
 }
 
+pub use crate::spatial::{
+    build_page_index, build_page_index_for_doc, hit_test_page_indexed, PageSpatialIndex,
+};
+
 /// Hit-tests foreground shapes on `page` in reverse z-order (§6.4):
 /// skips hidden/locked layers and background pages, applies inverse composed
 /// affines (skipping singular matrices), applies screen-space hit slop
 /// `max(stroke_w / 2, 5 px / (zoom * 96))` for connectors/thin strokes, and
 /// tests `NoFill` closed shapes on their stroked perimeter only.
 pub fn hit_test_page(page: &Page, px: f64, py: f64, px_per_in: f64) -> Option<HitResult> {
-    if page.is_background || !px.is_finite() || !py.is_finite() || px_per_in <= 0.0 {
+    if page.is_background || !px.is_finite() || !py.is_finite() || !px_per_in.is_finite() || px_per_in <= 0.0 {
         return None;
     }
     let slop_in = 5.0 / px_per_in;
@@ -1095,12 +1099,24 @@ fn hit_test_shape(
             }
         }
     }
-    let inv = invert(&m)?;
+    hit_test_shape_local(s, &m, px, py, slop_in)
+}
+
+/// Exact geometry/fill/stroke hit-test of a single shape `s` with composed page affine `m`.
+/// Shared between brute-force [`hit_test_page`] and O(log N) [`hit_test_page_indexed`].
+pub(crate) fn hit_test_shape_local(
+    s: &Shape,
+    m: &Affine2D,
+    px: f64,
+    py: f64,
+    slop_in: f64,
+) -> Option<HitResult> {
+    let inv = invert(m)?;
     let (lx, ly) = apply(&inv, px, py);
     let paths = lower_shape_geoms(&s.geoms, s.xform.width, s.xform.height);
     if paths.is_empty() && matches!(s.kind, ShapeKind::Foreign { .. }) {
         if lx >= 0.0 && lx <= s.xform.width && ly >= 0.0 && ly <= s.xform.height {
-            return Some(HitResult { shape_id: sid, hit_stroke: false });
+            return Some(HitResult { shape_id: s.id, hit_stroke: false });
         }
         return None;
     }
@@ -1110,12 +1126,12 @@ fn hit_test_shape(
     for vp in &paths {
         let rings = flatten_rings(vp, 0.01);
         if vp.filled && has_fill && point_in_rings(&rings, lx, ly, vp.fill_rule) {
-            return Some(HitResult { shape_id: sid, hit_stroke: false });
+            return Some(HitResult { shape_id: s.id, hit_stroke: false });
         }
         if vp.stroked {
             let closed = vp.steps.iter().any(|st| matches!(st, PathStep::Close));
             if dist_to_rings(&rings, lx, ly, closed) <= tol {
-                return Some(HitResult { shape_id: sid, hit_stroke: true });
+                return Some(HitResult { shape_id: s.id, hit_stroke: true });
             }
         }
     }

@@ -6,6 +6,7 @@
 //! PNG rasterizer (`png.rs`) all render from this same display list so on-screen
 //! editing and exports match pixel-for-pixel.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -25,6 +26,10 @@ use crate::jumps::{
 };
 use crate::model::*;
 use crate::shapesheet::{resolve_geoms, resolve_style, ResolvedStyle};
+pub use crate::spatial::PageSpatialIndex;
+use crate::spatial::{
+    aabbs_intersect, compute_shape_aabbs_resolved, max_linear_scale, normalize_rect,
+};
 use crate::units::PT_PER_IN;
 
 /// Options controlling display-list generation.
@@ -116,6 +121,25 @@ pub fn draw_page(
     fonts: &dyn Fonts,
     opts: &DrawOptions,
 ) -> Vec<DrawItem> {
+    draw_page_in_viewport(doc, page_idx, fonts, opts, None, None)
+}
+
+/// Lowers `doc.pages[page_idx]` into a display list in page-space points (top-left Y-down),
+/// optionally culling shapes and connectors outside `viewport_in = Some([min_x, min_y, max_x, max_y])`
+/// (in Visio page-space inches, bottom-left Y-up).
+///
+/// When `index` is supplied alongside `viewport_in`, foreground visibility and line-jump
+/// culling run in O(log N + k) via the prebuilt [`PageSpatialIndex`] instead of scanning
+/// all N shapes on the page. Background pages (when `opts.include_background` is `true`)
+/// and connectors crossing the viewport remain accurate.
+pub fn draw_page_in_viewport(
+    doc: &Diagram,
+    page_idx: usize,
+    fonts: &dyn Fonts,
+    opts: &DrawOptions,
+    viewport_in: Option<[f64; 4]>,
+    index: Option<&PageSpatialIndex>,
+) -> Vec<DrawItem> {
     let Some(fg) = doc.pages.get(page_idx) else {
         return Vec::new();
     };
@@ -132,6 +156,14 @@ pub fn draw_page(
             stroke: None,
         });
     }
+
+    let vp = match viewport_in {
+        Some(raw) => match normalize_rect(raw) {
+            Some(norm) => Some(norm),
+            None => return out,
+        },
+        None => None,
+    };
 
     // Visio bottom-left Y-up inches → page-space top-left Y-down points.
     let page_to_pt: Affine2D = [PT_PER_IN, 0.0, 0.0, -PT_PER_IN, 0.0, fg_h_pt];
@@ -155,23 +187,60 @@ pub fn draw_page(
             }
         }
         for bp in chain.into_iter().rev() {
-            draw_page_shapes(doc, bp, &page_to_pt, fonts, opts, &mut out);
+            draw_page_shapes(doc, bp, &page_to_pt, fonts, opts, vp, None, &mut out);
         }
     }
 
-    draw_page_shapes(doc, fg, &page_to_pt, fonts, opts, &mut out);
+    draw_page_shapes(doc, fg, &page_to_pt, fonts, opts, vp, index, &mut out);
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_page_shapes(
     doc: &Diagram,
     page: &Page,
     page_to_pt: &Affine2D,
     fonts: &dyn Fonts,
     opts: &DrawOptions,
+    viewport_in: Option<[f64; 4]>,
+    index: Option<&PageSpatialIndex>,
     out: &mut Vec<DrawItem>,
 ) {
-    let (jump_map, jump_opts) = compute_page_line_jumps(doc, page, opts);
+    let (jump_map, jump_opts) = compute_page_line_jumps(doc, page, opts, viewport_in, index);
+    if let (Some(vp), Some(idx)) = (viewport_in, index) {
+        let (mut vis_tl, vis_shapes) = idx.query_visible_for_draw(vp);
+        let unresolved = idx.unresolved_inherited_top_levels();
+        if !unresolved.is_empty() {
+            vis_tl.extend_from_slice(unresolved);
+            vis_tl.sort_unstable();
+            vis_tl.dedup();
+        }
+        for tl_order in vis_tl {
+            let Some(&sid) = page.top_level.get(tl_order as usize) else {
+                continue;
+            };
+            let is_unresolved = !unresolved.is_empty() && unresolved.binary_search(&tl_order).is_ok();
+            draw_shape(
+                doc,
+                page,
+                sid,
+                &IDENTITY,
+                page_to_pt,
+                &[],
+                None,
+                &jump_map,
+                &jump_opts,
+                fonts,
+                opts,
+                if is_unresolved { None } else { Some(&vis_shapes) },
+                if is_unresolved { Some(vp) } else { None },
+                0,
+                out,
+            );
+        }
+        return;
+    }
+
     for &sid in &page.top_level {
         draw_shape(
             doc,
@@ -185,6 +254,8 @@ fn draw_page_shapes(
             &jump_opts,
             fonts,
             opts,
+            None,
+            viewport_in,
             0,
             out,
         );
@@ -195,12 +266,60 @@ fn compute_page_line_jumps(
     doc: &Diagram,
     page: &Page,
     opts: &DrawOptions,
+    viewport_in: Option<[f64; 4]>,
+    index: Option<&PageSpatialIndex>,
 ) -> (HashMap<ShapeId, Vec<LineJump>>, JumpOptions) {
     let jump_opts = JumpOptions {
         code: JumpCode::from_u8(page.routing.line_jump_code),
         style: JumpStyle::from_u8(page.routing.line_jump_style),
         radius_in: (0.06 * page.routing.line_jump_factor_x.max(0.1)).clamp(0.02, 0.25),
     };
+
+    if let (Some(vp), Some(idx)) = (viewport_in, index) {
+        let pad = jump_opts.radius_in;
+        let expanded = [vp[0] - pad, vp[1] - pad, vp[2] + pad, vp[3] + pad];
+        let (mut vis_tl, vis_1d) = idx.query_visible_1d_top_level(expanded);
+        let unresolved = idx.unresolved_inherited_top_levels();
+        if !unresolved.is_empty() {
+            vis_tl.extend_from_slice(unresolved);
+            vis_tl.sort_unstable();
+            vis_tl.dedup();
+        }
+        if vis_1d.len() + unresolved.len() < 2 {
+            return (HashMap::new(), jump_opts);
+        }
+        let any_override = jump_opts.code != JumpCode::None
+            || !unresolved.is_empty()
+            || vis_1d.iter().any(|&sid| {
+                page.shape(sid)
+                    .and_then(|s| s.line_1d)
+                    .and_then(|l| l.line_jump_code)
+                    .is_some_and(|c| c != 0)
+            });
+        if !any_override {
+            return (HashMap::new(), jump_opts);
+        }
+        let mut entries: Vec<(ShapeId, Vec<(f64, f64)>, ConnectorJumpMeta)> = Vec::new();
+        for tl_order in vis_tl {
+            let Some(&sid) = page.top_level.get(tl_order as usize) else { continue };
+            let is_unresolved = !unresolved.is_empty() && unresolved.binary_search(&tl_order).is_ok();
+            collect_connector_polylines(
+                doc,
+                page,
+                sid,
+                &IDENTITY,
+                &[],
+                None,
+                opts,
+                if is_unresolved { None } else { Some(&vis_1d) },
+                if is_unresolved { Some(expanded) } else { None },
+                0,
+                &mut entries,
+            );
+        }
+        return finish_line_jumps(entries, jump_opts);
+    }
+
     let any_override = page.shapes.iter().any(|s| {
         s.is_1d
             && s.line_1d
@@ -211,14 +330,36 @@ fn compute_page_line_jumps(
         return (HashMap::new(), jump_opts);
     }
 
+    let expanded_vp = viewport_in.map(|vp| {
+        let pad = jump_opts.radius_in;
+        [vp[0] - pad, vp[1] - pad, vp[2] + pad, vp[3] + pad]
+    });
     let mut entries: Vec<(ShapeId, Vec<(f64, f64)>, ConnectorJumpMeta)> = Vec::new();
     for &sid in &page.top_level {
-        collect_connector_polylines(doc, page, sid, &IDENTITY, &[], None, opts, 0, &mut entries);
+        collect_connector_polylines(
+            doc,
+            page,
+            sid,
+            &IDENTITY,
+            &[],
+            None,
+            opts,
+            None,
+            expanded_vp,
+            0,
+            &mut entries,
+        );
     }
+    finish_line_jumps(entries, jump_opts)
+}
+
+fn finish_line_jumps(
+    entries: Vec<(ShapeId, Vec<(f64, f64)>, ConnectorJumpMeta)>,
+    jump_opts: JumpOptions,
+) -> (HashMap<ShapeId, Vec<LineJump>>, JumpOptions) {
     if entries.len() < 2 {
         return (HashMap::new(), jump_opts);
     }
-
     let poly_refs: Vec<&[(f64, f64)]> = entries.iter().map(|e| e.1.as_slice()).collect();
     let metas: Vec<ConnectorJumpMeta> = entries.iter().map(|e| e.2).collect();
     let jumps = find_line_jumps_with_meta(&poly_refs, &metas, &jump_opts);
@@ -241,6 +382,8 @@ fn collect_connector_polylines(
     inherited_layers: &[LayerId],
     inherited_master: Option<MasterId>,
     opts: &DrawOptions,
+    visible_filter: Option<&HashSet<ShapeId>>,
+    raw_vp: Option<[f64; 4]>,
     depth: usize,
     out: &mut Vec<(ShapeId, Vec<(f64, f64)>, ConnectorJumpMeta)>,
 ) {
@@ -250,6 +393,14 @@ fn collect_connector_polylines(
     let Some(shape) = page.shape(sid) else { return };
     if shape.kind == ShapeKind::Guide && opts.for_print {
         return;
+    }
+    if !shape.is_1d && shape.kind != ShapeKind::Group {
+        return;
+    }
+    if let Some(vis) = visible_filter {
+        if shape.kind != ShapeKind::Group && !vis.contains(&sid) {
+            return;
+        }
     }
     let eff_layers = if shape.layer_members.is_empty() {
         inherited_layers
@@ -268,8 +419,23 @@ fn collect_connector_polylines(
     let eff_master = shape.master_id.or(inherited_master);
     let m_visio = mul(parent_visio, &shape_to_parent(&shape.xform));
 
-    if shape.is_1d {
-        let geoms = resolve_geoms(doc, shape, eff_master);
+    let own_visible = match (visible_filter, raw_vp) {
+        (Some(vis), _) => vis.contains(&sid),
+        (None, Some(vp)) => {
+            let (bb, _, unb) = compute_shape_aabbs_resolved(
+                Some(doc),
+                eff_master,
+                shape,
+                &m_visio,
+                max_linear_scale(&m_visio),
+            );
+            unb || aabbs_intersect(bb, vp)
+        }
+        (None, None) => true,
+    };
+
+    if shape.is_1d && own_visible {
+        let geoms = resolve_geoms_cow(doc, shape, eff_master);
         let local_paths = lower_shape_geoms(&geoms, shape.xform.width, shape.xform.height);
         if let Some(vp) = local_paths.iter().find(|p| p.stroked && is_open_polyline(p)) {
             if let Some(local_poly) = extract_polyline(vp) {
@@ -303,6 +469,8 @@ fn collect_connector_polylines(
                 eff_layers,
                 eff_master,
                 opts,
+                visible_filter,
+                raw_vp,
                 depth + 1,
                 out,
             );
@@ -323,6 +491,8 @@ fn draw_shape(
     jump_opts: &JumpOptions,
     fonts: &dyn Fonts,
     opts: &DrawOptions,
+    visible_filter: Option<&HashSet<ShapeId>>,
+    raw_vp: Option<[f64; 4]>,
     depth: usize,
     out: &mut Vec<DrawItem>,
 ) {
@@ -349,195 +519,253 @@ fn draw_shape(
     }
 
     let eff_master = shape.master_id.or(inherited_master);
+    let m_visio = mul(parent_visio, &shape_to_parent(&shape.xform));
+    let own_visible = match (visible_filter, raw_vp) {
+        (Some(vis), _) => vis.contains(&sid),
+        (None, Some(vp)) => {
+            let (bb, _, unb) = compute_shape_aabbs_resolved(
+                Some(doc),
+                eff_master,
+                shape,
+                &m_visio,
+                max_linear_scale(&m_visio),
+            );
+            unb || aabbs_intersect(bb, vp)
+        }
+        (None, None) => true,
+    };
+    if !own_visible && shape.kind != ShapeKind::Group {
+        return;
+    }
+
     let mut style = resolve_style(doc, shape, eff_master);
     let opacity = style.opacity.clamp(0.0, 1.0);
     let pushed_group = opacity < 0.999;
+    let group_start_len = out.len();
     if pushed_group {
         out.push(DrawItem::PushGroup { shape_id: Some(sid), opacity });
     }
 
-    let m_visio = mul(parent_visio, &shape_to_parent(&shape.xform));
     let m_pt = mul(page_to_pt, &m_visio);
 
-    // Evaluate Data Graphics rules (`ColorByValue` overrides fill; overlays emitted after shape).
-    let dg_lowered = lower_data_graphic(doc, shape, &m_pt, fonts);
-    if let Some(fill_col) = dg_lowered.fill_override {
-        style.fill = Fill::Solid(fill_col);
-    }
-
-    // 1. Foreign embedded image shape.
-    if let ShapeKind::Foreign { media: Some(media) } = shape.kind {
-        let w_pt = shape.xform.width.max(0.0) * PT_PER_IN;
-        let h_pt = shape.xform.height.max(0.0) * PT_PER_IN;
-        if w_pt > 0.0 && h_pt > 0.0 {
-            // Map image box (0..w_pt, 0..h_pt) Y-down into shape local inches (0..w, h..0) Y-up.
-            let local_to_in: Affine2D = [
-                1.0 / PT_PER_IN,
-                0.0,
-                0.0,
-                -1.0 / PT_PER_IN,
-                0.0,
-                shape.xform.height,
-            ];
-            out.push(DrawItem::Image {
-                shape_id: Some(sid),
-                media,
-                xf: mul(&m_pt, &local_to_in),
-                w_pt,
-                h_pt,
-                crop: [0.0; 4],
-            });
+    let dg_lowered = if own_visible {
+        let dg = lower_data_graphic(doc, shape, &m_pt, fonts);
+        if let Some(fill_col) = dg.fill_override {
+            style.fill = Fill::Solid(fill_col);
         }
-    }
-
-    // 2. Shape geometry paths, hatches, shadows, line jumps, and arrowheads.
-    let geoms = resolve_geoms(doc, shape, eff_master);
-    let local_paths = lower_shape_geoms(&geoms, shape.xform.width, shape.xform.height);
-    let layer_rgba = layer_color.map(|rgb24| (rgb24 << 8) | 0xFF);
-    let shape_jumps = jump_map.get(&sid).map(|v| v.as_slice()).unwrap_or(&[]);
-
-    let resolved_stroke = {
-        let st = &style.stroke;
-        if st.width_pt > 0.0 {
-            layer_rgba
-                .or_else(|| st.color.map(|c| c.resolve(&doc.theme, &doc.palette)))
-                .map(|col| {
-                    (
-                        DrawStroke {
-                            color: col,
-                            width_pt: st.width_pt,
-                            cap: st.cap,
-                            join: st.join,
-                            miter_limit: st.miter_limit.max(1.0),
-                            dash: st.dash.clone(),
-                        },
-                        st,
-                    )
-                })
-        } else {
-            None
-        }
+        dg
+    } else {
+        crate::containers::DataGraphicLowered::default()
     };
 
-    // Optional drop shadow behind filled/stroked paths.
-    if let Some(sh) = style.shadow {
-        let sh_col = with_alpha(sh.color.resolve(&doc.theme, &doc.palette), sh.opacity);
-        let shift: Affine2D = [1.0, 0.0, 0.0, 1.0, sh.offset_x_in * PT_PER_IN, -sh.offset_y_in * PT_PER_IN];
-        let sh_xf = mul(&shift, &m_pt);
-        for vp in &local_paths {
-            if vp.filled && !matches!(style.fill, Fill::None) {
-                out.push(DrawItem::Path {
+    if own_visible {
+        // 1. Foreign embedded image shape.
+        if let ShapeKind::Foreign { media: Some(media) } = shape.kind {
+            let w_pt = shape.xform.width.max(0.0) * PT_PER_IN;
+            let h_pt = shape.xform.height.max(0.0) * PT_PER_IN;
+            if w_pt > 0.0 && h_pt > 0.0 {
+                // Map image box (0..w_pt, 0..h_pt) Y-down into shape local inches (0..w, h..0) Y-up.
+                let local_to_in: Affine2D = [
+                    1.0 / PT_PER_IN,
+                    0.0,
+                    0.0,
+                    -1.0 / PT_PER_IN,
+                    0.0,
+                    shape.xform.height,
+                ];
+                out.push(DrawItem::Image {
                     shape_id: Some(sid),
-                    steps: transform_steps(&vp.steps, &sh_xf),
-                    fill_rule: vp.fill_rule,
-                    fill: Some(DrawPaint::Solid(sh_col)),
-                    stroke: None,
+                    media,
+                    xf: mul(&m_pt, &local_to_in),
+                    w_pt,
+                    h_pt,
+                    crop: [0.0; 4],
                 });
             }
         }
-    }
 
-    let mut applied_jumps_once = false;
-    for vp in &local_paths {
-        // Handle picture fill inside shape bounding box.
-        if vp.filled {
-            if let Fill::Picture { media, crop } = style.fill {
-                let w_pt = shape.xform.width.max(0.0) * PT_PER_IN;
-                let h_pt = shape.xform.height.max(0.0) * PT_PER_IN;
-                if w_pt > 0.0 && h_pt > 0.0 {
-                    let local_to_in: Affine2D = [
-                        1.0 / PT_PER_IN,
-                        0.0,
-                        0.0,
-                        -1.0 / PT_PER_IN,
-                        0.0,
-                        shape.xform.height,
-                    ];
-                    out.push(DrawItem::Image {
+        // 2. Shape geometry paths, hatches, shadows, line jumps, and arrowheads.
+        let geoms = resolve_geoms_cow(doc, shape, eff_master);
+        let local_paths = lower_shape_geoms(&geoms, shape.xform.width, shape.xform.height);
+        let layer_rgba = layer_color.map(|rgb24| (rgb24 << 8) | 0xFF);
+        let shape_jumps = jump_map.get(&sid).map(|v| v.as_slice()).unwrap_or(&[]);
+
+        let resolved_stroke = {
+            let st = &style.stroke;
+            if st.width_pt > 0.0 {
+                layer_rgba
+                    .or_else(|| st.color.map(|c| c.resolve(&doc.theme, &doc.palette)))
+                    .map(|col| {
+                        (
+                            DrawStroke {
+                                color: col,
+                                width_pt: st.width_pt,
+                                cap: st.cap,
+                                join: st.join,
+                                miter_limit: st.miter_limit.max(1.0),
+                                dash: st.dash.clone(),
+                            },
+                            st,
+                        )
+                    })
+            } else {
+                None
+            }
+        };
+
+        // Optional drop shadow behind filled/stroked paths.
+        if let Some(sh) = style.shadow {
+            let sh_col = with_alpha(sh.color.resolve(&doc.theme, &doc.palette), sh.opacity);
+            let shift: Affine2D = [1.0, 0.0, 0.0, 1.0, sh.offset_x_in * PT_PER_IN, -sh.offset_y_in * PT_PER_IN];
+            let sh_xf = mul(&shift, &m_pt);
+            for vp in &local_paths {
+                if vp.filled && !matches!(style.fill, Fill::None) {
+                    out.push(DrawItem::Path {
                         shape_id: Some(sid),
-                        media,
-                        xf: mul(&m_pt, &local_to_in),
-                        w_pt,
-                        h_pt,
-                        crop,
+                        steps: transform_steps(&vp.steps, &sh_xf),
+                        fill_rule: vp.fill_rule,
+                        fill: Some(DrawPaint::Solid(sh_col)),
+                        stroke: None,
                     });
                 }
             }
         }
 
-        // Fill paint (or hatch background).
-        let fill_paint = if vp.filled {
-            resolve_draw_paint(
-                doc,
-                &style.fill,
-                layer_rgba,
-                shape.xform.width,
-                shape.xform.height,
-                &m_pt,
-            )
-        } else {
-            None
-        };
+        let mut applied_jumps_once = false;
+        for vp in &local_paths {
+            // Handle picture fill inside shape bounding box.
+            if vp.filled {
+                if let Fill::Picture { media, crop } = style.fill {
+                    let w_pt = shape.xform.width.max(0.0) * PT_PER_IN;
+                    let h_pt = shape.xform.height.max(0.0) * PT_PER_IN;
+                    if w_pt > 0.0 && h_pt > 0.0 {
+                        let local_to_in: Affine2D = [
+                            1.0 / PT_PER_IN,
+                            0.0,
+                            0.0,
+                            -1.0 / PT_PER_IN,
+                            0.0,
+                            shape.xform.height,
+                        ];
+                        out.push(DrawItem::Image {
+                            shape_id: Some(sid),
+                            media,
+                            xf: mul(&m_pt, &local_to_in),
+                            w_pt,
+                            h_pt,
+                            crop,
+                        });
+                    }
+                }
+            }
 
-        // Handle arrowheads (on open polylines AND curved cubic paths) + line jumps.
-        let mut emitted_special_stroke = false;
-        if vp.stroked {
-            if let Some((ref dstroke, raw_stroke)) = resolved_stroke {
-                let has_arrows = raw_stroke.begin_arrow > 0 || raw_stroke.end_arrow > 0;
-                let has_jumps = !shape_jumps.is_empty() && !applied_jumps_once && is_open_polyline(vp);
+            // Fill paint (or hatch background).
+            let fill_paint = if vp.filled {
+                resolve_draw_paint(
+                    doc,
+                    &style.fill,
+                    layer_rgba,
+                    shape.xform.width,
+                    shape.xform.height,
+                    &m_pt,
+                )
+            } else {
+                None
+            };
 
-                if is_open_polyline(vp) && (has_arrows || has_jumps) {
-                    if let Some(poly) = extract_polyline(vp) {
-                        if poly.len() >= 2 {
+            // Handle arrowheads (on open polylines AND curved cubic paths) + line jumps.
+            let mut emitted_special_stroke = false;
+            if vp.stroked {
+                if let Some((ref dstroke, raw_stroke)) = resolved_stroke {
+                    let has_arrows = raw_stroke.begin_arrow > 0 || raw_stroke.end_arrow > 0;
+                    let has_jumps = !shape_jumps.is_empty() && !applied_jumps_once && is_open_polyline(vp);
+
+                    if is_open_polyline(vp) && (has_arrows || has_jumps) {
+                        if let Some(poly) = extract_polyline(vp) {
+                            if poly.len() >= 2 {
+                                let sw_in = (raw_stroke.width_pt / PT_PER_IN).max(1.0 / 72.0);
+                                let begin_dir = (poly[0].0 - poly[1].0, poly[0].1 - poly[1].1);
+                                let n = poly.len();
+                                let end_dir = (poly[n - 1].0 - poly[n - 2].0, poly[n - 1].1 - poly[n - 2].1);
+                                let b_arrow = build_arrow(
+                                    raw_stroke.begin_arrow,
+                                    raw_stroke.begin_arrow_size,
+                                    poly[0],
+                                    begin_dir,
+                                    sw_in,
+                                );
+                                let e_arrow = build_arrow(
+                                    raw_stroke.end_arrow,
+                                    raw_stroke.end_arrow_size,
+                                    poly[n - 1],
+                                    end_dir,
+                                    sw_in,
+                                );
+                                let t_start = b_arrow.as_ref().map_or(0.0, |a| a.trim_in);
+                                let t_end = e_arrow.as_ref().map_or(0.0, |a| a.trim_in);
+                                let trimmed = trim_polyline(&poly, t_start, t_end);
+                                if trimmed.len() >= 2 {
+                                    let shaft_steps_pt = if has_jumps {
+                                        applied_jumps_once = true;
+                                        let page_trimmed: Vec<(f64, f64)> = trimmed
+                                            .iter()
+                                            .map(|&(x, y)| apply(&m_visio, x, y))
+                                            .collect();
+                                        let jumped_page = apply_jumps_to_polyline(
+                                            &page_trimmed,
+                                            shape_jumps,
+                                            jump_opts.style,
+                                            jump_opts.radius_in,
+                                        );
+                                        transform_steps(&jumped_page, page_to_pt)
+                                    } else {
+                                        let mut shaft = Vec::with_capacity(trimmed.len());
+                                        for (i, &(x, y)) in trimmed.iter().enumerate() {
+                                            if i == 0 {
+                                                shaft.push(PathStep::MoveTo(x, y));
+                                            } else {
+                                                shaft.push(PathStep::LineTo(x, y));
+                                            }
+                                        }
+                                        transform_steps(&shaft, &m_pt)
+                                    };
+                                    out.push(DrawItem::Path {
+                                        shape_id: Some(sid),
+                                        steps: shaft_steps_pt,
+                                        fill_rule: vp.fill_rule,
+                                        fill: fill_paint.clone(),
+                                        stroke: Some(dstroke.clone()),
+                                    });
+                                }
+                                emit_arrows(sid, b_arrow, e_arrow, dstroke, &m_pt, out);
+                                emitted_special_stroke = true;
+                            }
+                        }
+                    } else if has_arrows {
+                        // Curved open connector paths (MoveTo + CubicTo/LineTo).
+                        if let Some((s_tip, s_dir, e_tip, e_dir)) = open_path_endpoints(&vp.steps) {
                             let sw_in = (raw_stroke.width_pt / PT_PER_IN).max(1.0 / 72.0);
-                            let begin_dir = (poly[0].0 - poly[1].0, poly[0].1 - poly[1].1);
-                            let n = poly.len();
-                            let end_dir = (poly[n - 1].0 - poly[n - 2].0, poly[n - 1].1 - poly[n - 2].1);
                             let b_arrow = build_arrow(
                                 raw_stroke.begin_arrow,
                                 raw_stroke.begin_arrow_size,
-                                poly[0],
-                                begin_dir,
+                                s_tip,
+                                s_dir,
                                 sw_in,
                             );
                             let e_arrow = build_arrow(
                                 raw_stroke.end_arrow,
                                 raw_stroke.end_arrow_size,
-                                poly[n - 1],
-                                end_dir,
+                                e_tip,
+                                e_dir,
                                 sw_in,
                             );
                             let t_start = b_arrow.as_ref().map_or(0.0, |a| a.trim_in);
                             let t_end = e_arrow.as_ref().map_or(0.0, |a| a.trim_in);
-                            let trimmed = trim_polyline(&poly, t_start, t_end);
-                            if trimmed.len() >= 2 {
-                                let shaft_steps_pt = if has_jumps {
-                                    applied_jumps_once = true;
-                                    let page_trimmed: Vec<(f64, f64)> = trimmed
-                                        .iter()
-                                        .map(|&(x, y)| apply(&m_visio, x, y))
-                                        .collect();
-                                    let jumped_page = apply_jumps_to_polyline(
-                                        &page_trimmed,
-                                        shape_jumps,
-                                        jump_opts.style,
-                                        jump_opts.radius_in,
-                                    );
-                                    transform_steps(&jumped_page, page_to_pt)
-                                } else {
-                                    let mut shaft = Vec::with_capacity(trimmed.len());
-                                    for (i, &(x, y)) in trimmed.iter().enumerate() {
-                                        if i == 0 {
-                                            shaft.push(PathStep::MoveTo(x, y));
-                                        } else {
-                                            shaft.push(PathStep::LineTo(x, y));
-                                        }
-                                    }
-                                    transform_steps(&shaft, &m_pt)
-                                };
+                            let trimmed_steps = trim_open_steps(&vp.steps, t_start, t_end);
+                            if trimmed_steps.len() >= 2 {
                                 out.push(DrawItem::Path {
                                     shape_id: Some(sid),
-                                    steps: shaft_steps_pt,
+                                    steps: transform_steps(&trimmed_steps, &m_pt),
                                     fill_rule: vp.fill_rule,
                                     fill: fill_paint.clone(),
                                     stroke: Some(dstroke.clone()),
@@ -547,85 +775,52 @@ fn draw_shape(
                             emitted_special_stroke = true;
                         }
                     }
-                } else if has_arrows {
-                    // Curved open connector paths (MoveTo + CubicTo/LineTo).
-                    if let Some((s_tip, s_dir, e_tip, e_dir)) = open_path_endpoints(&vp.steps) {
-                        let sw_in = (raw_stroke.width_pt / PT_PER_IN).max(1.0 / 72.0);
-                        let b_arrow = build_arrow(
-                            raw_stroke.begin_arrow,
-                            raw_stroke.begin_arrow_size,
-                            s_tip,
-                            s_dir,
-                            sw_in,
-                        );
-                        let e_arrow = build_arrow(
-                            raw_stroke.end_arrow,
-                            raw_stroke.end_arrow_size,
-                            e_tip,
-                            e_dir,
-                            sw_in,
-                        );
-                        let t_start = b_arrow.as_ref().map_or(0.0, |a| a.trim_in);
-                        let t_end = e_arrow.as_ref().map_or(0.0, |a| a.trim_in);
-                        let trimmed_steps = trim_open_steps(&vp.steps, t_start, t_end);
-                        if trimmed_steps.len() >= 2 {
-                            out.push(DrawItem::Path {
-                                shape_id: Some(sid),
-                                steps: transform_steps(&trimmed_steps, &m_pt),
-                                fill_rule: vp.fill_rule,
-                                fill: fill_paint.clone(),
-                                stroke: Some(dstroke.clone()),
-                            });
-                        }
-                        emit_arrows(sid, b_arrow, e_arrow, dstroke, &m_pt, out);
-                        emitted_special_stroke = true;
-                    }
                 }
             }
-        }
 
-        if !emitted_special_stroke {
-            let stroke_opt = if vp.stroked {
-                resolved_stroke.as_ref().map(|(ds, _)| ds.clone())
-            } else {
-                None
-            };
-            if fill_paint.is_some() || stroke_opt.is_some() {
-                out.push(DrawItem::Path {
-                    shape_id: Some(sid),
-                    steps: transform_steps(&vp.steps, &m_pt),
-                    fill_rule: vp.fill_rule,
-                    fill: fill_paint,
-                    stroke: stroke_opt,
-                });
-            }
-        }
-
-        // Analytical hatch fill strokes clipped to shape interior (§6.2 Rule 3).
-        if vp.filled {
-            if let Fill::Hatch { pattern, fg, spacing_in, .. } = style.fill {
-                let segs = clip_hatch_to_path(vp, pattern, spacing_in.max(0.02), 2_048);
-                if !segs.is_empty() {
-                    let mut steps = Vec::with_capacity(segs.len() * 2);
-                    for (p0, p1) in segs {
-                        steps.push(PathStep::MoveTo(p0.0, p0.1));
-                        steps.push(PathStep::LineTo(p1.0, p1.1));
-                    }
-                    let fg_col = layer_rgba.unwrap_or_else(|| fg.resolve(&doc.theme, &doc.palette));
+            if !emitted_special_stroke {
+                let stroke_opt = if vp.stroked {
+                    resolved_stroke.as_ref().map(|(ds, _)| ds.clone())
+                } else {
+                    None
+                };
+                if fill_paint.is_some() || stroke_opt.is_some() {
                     out.push(DrawItem::Path {
                         shape_id: Some(sid),
-                        steps: transform_steps(&steps, &m_pt),
-                        fill_rule: FillRule::EvenOdd,
-                        fill: None,
-                        stroke: Some(DrawStroke {
-                            color: fg_col,
-                            width_pt: 0.75,
-                            cap: LineCap::Butt,
-                            join: LineJoin::Miter,
-                            miter_limit: 4.0,
-                            dash: DashPattern::Solid,
-                        }),
+                        steps: transform_steps(&vp.steps, &m_pt),
+                        fill_rule: vp.fill_rule,
+                        fill: fill_paint,
+                        stroke: stroke_opt,
                     });
+                }
+            }
+
+            // Analytical hatch fill strokes clipped to shape interior (§6.2 Rule 3).
+            if vp.filled {
+                if let Fill::Hatch { pattern, fg, spacing_in, .. } = style.fill {
+                    let segs = clip_hatch_to_path(vp, pattern, spacing_in.max(0.02), 2_048);
+                    if !segs.is_empty() {
+                        let mut steps = Vec::with_capacity(segs.len() * 2);
+                        for (p0, p1) in segs {
+                            steps.push(PathStep::MoveTo(p0.0, p0.1));
+                            steps.push(PathStep::LineTo(p1.0, p1.1));
+                        }
+                        let fg_col = layer_rgba.unwrap_or_else(|| fg.resolve(&doc.theme, &doc.palette));
+                        out.push(DrawItem::Path {
+                            shape_id: Some(sid),
+                            steps: transform_steps(&steps, &m_pt),
+                            fill_rule: FillRule::EvenOdd,
+                            fill: None,
+                            stroke: Some(DrawStroke {
+                                color: fg_col,
+                                width_pt: 0.75,
+                                cap: LineCap::Butt,
+                                join: LineJoin::Miter,
+                                miter_limit: 4.0,
+                                dash: DashPattern::Solid,
+                            }),
+                        });
+                    }
                 }
             }
         }
@@ -646,6 +841,8 @@ fn draw_shape(
                 jump_opts,
                 fonts,
                 opts,
+                visible_filter,
+                raw_vp,
                 depth + 1,
                 out,
             );
@@ -653,17 +850,36 @@ fn draw_shape(
     }
 
     // 4. Shape text block (un-mirrored M_text, shaped via officina-text).
-    if !shape.text.is_empty() {
+    if own_visible && !shape.text.is_empty() {
         emit_shape_text(doc, shape, &style, &m_visio, page_to_pt, fonts, out);
     }
 
     // 5. Data Graphic visual overlays (`TextCallout`, `DataBar`, `IconSet`).
-    if !dg_lowered.overlays.is_empty() {
+    if own_visible && !dg_lowered.overlays.is_empty() {
         out.extend(dg_lowered.overlays);
     }
 
     if pushed_group {
-        out.push(DrawItem::PopGroup);
+        if out.len() == group_start_len + 1 {
+            out.pop();
+        } else {
+            out.push(DrawItem::PopGroup);
+        }
+    }
+}
+
+fn resolve_geoms_cow<'a>(
+    doc: &Diagram,
+    shape: &'a Shape,
+    eff_master: Option<MasterId>,
+) -> Cow<'a, [GeomSection]> {
+    if eff_master.is_none()
+        && shape.geoms.iter().all(|g| !g.del)
+        && shape.geoms.windows(2).all(|w| w[0].ix < w[1].ix)
+    {
+        Cow::Borrowed(&shape.geoms)
+    } else {
+        Cow::Owned(resolve_geoms(doc, shape, eff_master))
     }
 }
 

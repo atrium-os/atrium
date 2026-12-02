@@ -12,7 +12,7 @@
 //!   (`reroute_connected` / `reroute_affected`).
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use crate::geom::{apply, invert, mul, shape_to_parent, transformed_box_aabb, Affine2D, PathStep, IDENTITY};
 use crate::model::{
@@ -466,7 +466,16 @@ struct Obstacle {
 }
 
 fn collect_page_obstacles(page: &Page) -> Vec<Obstacle> {
-    let mut out = Vec::new();
+    let mut parent_of: HashMap<ShapeId, ShapeId> = HashMap::new();
+    for s in &page.shapes {
+        if s.kind == ShapeKind::Group {
+            for &cid in &s.children {
+                parent_of.entry(cid).or_insert(s.id);
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(page.shapes.len());
     for s in &page.shapes {
         if s.is_1d || s.kind == ShapeKind::Guide {
             continue;
@@ -488,10 +497,34 @@ fn collect_page_obstacles(page: &Page) -> Vec<Obstacle> {
         if s.kind == ShapeKind::Group && !s.children.is_empty() {
             continue;
         }
-        if let Some(aabb) = shape_page_aabb(page, s.id) {
-            if (aabb[2] - aabb[0]) > 1e-4 && (aabb[3] - aabb[1]) > 1e-4 {
-                out.push(Obstacle { id: s.id, aabb });
+        let xf = if parent_of.is_empty() || !parent_of.contains_key(&s.id) {
+            shape_to_parent(&s.xform)
+        } else {
+            let mut chain = vec![shape_to_parent(&s.xform)];
+            let mut cur = s.id;
+            let mut seen = HashSet::new();
+            seen.insert(cur);
+            for _ in 0..MAX_GROUP_DEPTH {
+                let Some(&pid) = parent_of.get(&cur) else { break };
+                if !seen.insert(pid) {
+                    break;
+                }
+                if let Some(p) = page.shape(pid) {
+                    chain.push(shape_to_parent(&p.xform));
+                    cur = pid;
+                } else {
+                    break;
+                }
             }
+            let mut acc = IDENTITY;
+            for m in chain.into_iter().rev() {
+                acc = mul(&acc, &m);
+            }
+            acc
+        };
+        let aabb = transformed_box_aabb(&xf, s.xform.width, s.xform.height);
+        if aabb.iter().all(|v| v.is_finite()) && (aabb[2] - aabb[0]) > 1e-4 && (aabb[3] - aabb[1]) > 1e-4 {
+            out.push(Obstacle { id: s.id, aabb });
         }
     }
     out

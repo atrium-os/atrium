@@ -15,6 +15,7 @@ pub mod ops;
 pub mod png;
 pub mod routing;
 pub mod shapesheet;
+pub mod spatial;
 pub mod stencils;
 pub mod svg;
 pub mod units;

@@ -43,6 +43,8 @@ pub enum Op {
     FillEvenOdd,
     Stroke,
     Clip,
+    /// Intersect the clipping path with the current path using the even-odd rule (`W* n`).
+    ClipEvenOdd,
     EndPath,
     XObject(String),
     /// A named graphics state from the resources (`gs`): opacity.
@@ -154,6 +156,7 @@ impl Op {
             Op::FillEvenOdd => out.extend(b"f*"),
             Op::Stroke => out.extend(b"S"),
             Op::Clip => out.extend(b"W n"),
+            Op::ClipEvenOdd => out.extend(b"W* n"),
             Op::EndPath => out.extend(b"n"),
             Op::XObject(n) => {
                 write_name(out, n.as_bytes());
@@ -255,6 +258,20 @@ mod tests {
         assert_eq!(
             String::from_utf8(s).unwrap(),
             "0 J\n1 J\n2 J\n0 j\n1 j\n2 j\n4.5 M\n1 M\n1 M\n10 M\n10 M\n"
+        );
+    }
+
+    #[test]
+    fn spells_clip_nonzero_and_evenodd() {
+        let s = write_ops(&[
+            Op::Rect(0.0, 0.0, 100.0, 100.0),
+            Op::Clip,
+            Op::Rect(10.0, 10.0, 80.0, 80.0),
+            Op::ClipEvenOdd,
+        ]);
+        assert_eq!(
+            String::from_utf8(s).unwrap(),
+            "0 0 100 100 re\nW n\n10 10 80 80 re\nW* n\n"
         );
     }
 }

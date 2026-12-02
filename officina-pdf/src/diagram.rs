@@ -642,7 +642,10 @@ fn emit_path_fill(
             }
             page.c.push(Op::Save);
             page.c.extend(geo.iter().cloned());
-            page.c.push(Op::Clip);
+            page.c.push(match fill_rule {
+                FillRule::NonZero => Op::Clip,
+                FillRule::EvenOdd => Op::ClipEvenOdd,
+            });
             emit_linear_gradient(page, stops, *from, *to, aabb, group_opacity);
             page.c.push(Op::Restore);
         }
@@ -656,7 +659,10 @@ fn emit_path_fill(
             }
             page.c.push(Op::Save);
             page.c.extend(geo.iter().cloned());
-            page.c.push(Op::Clip);
+            page.c.push(match fill_rule {
+                FillRule::NonZero => Op::Clip,
+                FillRule::EvenOdd => Op::ClipEvenOdd,
+            });
             emit_radial_gradient(page, stops, *center, *radius, aabb, group_opacity);
             page.c.push(Op::Restore);
         }
@@ -1676,5 +1682,84 @@ mod tests {
         assert_eq!(streams.len(), 2);
         assert!((streams[0].0.0 - 792.0).abs() < 1e-3 && (streams[0].0.1 - 612.0).abs() < 1e-3);
         assert!((streams[1].0.0 - 612.0).abs() < 1e-3 && (streams[1].0.1 - 792.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn evenodd_gradient_clip_preserves_hollow_center() {
+        let fonts = PinnedFonts::new().unwrap();
+        let mut d = Diagram::new();
+        d.pages[0].width_in = 6.0;
+        d.pages[0].height_in = 3.0;
+
+        let make_donut = |id: u32, x: f64, y: f64| {
+            let mut s = Shape::new_rect(id, x, y, 2.0, 2.0);
+            // Outer square + inner square in the SAME winding order:
+            // NonZero clip would fill the hole; EvenOdd (`W* n`) preserves the hollow center!
+            s.geoms = vec![GeomSection {
+                ix: 0,
+                rows: vec![
+                    GeomRow::RelMoveTo { x: 0.0, y: 0.0 },
+                    GeomRow::RelLineTo { x: 1.0, y: 0.0 },
+                    GeomRow::RelLineTo { x: 1.0, y: 1.0 },
+                    GeomRow::RelLineTo { x: 0.0, y: 1.0 },
+                    GeomRow::RelLineTo { x: 0.0, y: 0.0 },
+                    GeomRow::RelMoveTo { x: 0.25, y: 0.25 },
+                    GeomRow::RelLineTo { x: 0.75, y: 0.25 },
+                    GeomRow::RelLineTo { x: 0.75, y: 0.75 },
+                    GeomRow::RelLineTo { x: 0.25, y: 0.75 },
+                    GeomRow::RelLineTo { x: 0.25, y: 0.25 },
+                ],
+                ..Default::default()
+            }];
+            s.style.stroke = Some(Stroke::none());
+            s
+        };
+
+        // Donut 1: Linear gradient (red -> blue) clipped with EvenOdd (`W* n`).
+        let mut lin_donut = make_donut(10, 0.5, 0.5);
+        lin_donut.style.fill = Some(Fill::Linear {
+            stops: vec![
+                GradientStop { pos: 0.0, color: Color::rgb(0xEE, 0x11, 0x11) },
+                GradientStop { pos: 1.0, color: Color::rgb(0x11, 0x22, 0xEE) },
+            ],
+            angle_deg: 0.0,
+        });
+        d.pages[0].add_shape(lin_donut);
+
+        // Donut 2: Radial gradient (green center -> purple edge) clipped with EvenOdd (`W* n`).
+        let mut rad_donut = make_donut(11, 3.5, 0.5);
+        rad_donut.style.fill = Some(Fill::Radial {
+            stops: vec![
+                GradientStop { pos: 0.0, color: Color::rgb(0x11, 0xDD, 0x22) },
+                GradientStop { pos: 1.0, color: Color::rgb(0x88, 0x11, 0xCC) },
+            ],
+            cx: 0.5,
+            cy: 0.5,
+            radius: 0.6,
+        });
+        d.pages[0].add_shape(rad_donut);
+
+        let (pdf, _) = export(&d, &DiagramPdfOptions::default(), &fonts, &fonts, Vec::new(), &mut |_, _| {}).unwrap();
+        let streams = page_streams(&pdf);
+        let ops = &streams[0].1;
+        let eo_clips = ops.matches("W* n\n").count();
+        assert!(eo_clips >= 2, "expected at least 2 EvenOdd clips (`W* n`), got {eo_clips}:\n{ops}");
+
+        // Render via folium-content + folium-render (asserts dl.skipped.is_empty()).
+        let rendered = render_pdf(&pdf);
+
+        // Donut 1 sits at x = 0.5..2.5 in (36..180 pt), y = 0.5..2.5 in (36..180 pt).
+        // Center (108, 108) must remain pure white (hollow); left/right ring bands show red & blue.
+        assert_eq!(px(&rendered[0], 108, 108), [255, 255, 255], "linear gradient donut hole stays white");
+        let lin_left = px(&rendered[0], 50, 108);
+        let lin_right = px(&rendered[0], 166, 108);
+        assert!(lin_left[0] > 180 && lin_left[2] < 80, "linear donut left ring is red: {lin_left:?}");
+        assert!(lin_right[2] > 180 && lin_right[0] < 80, "linear donut right ring is blue: {lin_right:?}");
+
+        // Donut 2 sits at x = 3.5..5.5 in (252..396 pt), y = 0.5..2.5 in (36..180 pt).
+        // Center (324, 108) must remain pure white (hollow); ring pixel (270, 108) is painted.
+        assert_eq!(px(&rendered[0], 324, 108), [255, 255, 255], "radial gradient donut hole stays white");
+        let rad_ring = px(&rendered[0], 270, 108);
+        assert!(rad_ring != [255, 255, 255], "radial donut ring is painted: {rad_ring:?}");
     }
 }
