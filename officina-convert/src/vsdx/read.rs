@@ -34,6 +34,8 @@ use crate::zip::{Archive, ZipError};
 pub const MAX_XML_BYTES: u64 = 64 << 20;
 /// Maximum uncompressed byte size of a DrawingML theme part (`visio/theme/themeN.xml`).
 pub const MAX_THEME_BYTES: u64 = 4 << 20;
+/// Maximum uncompressed byte size of `visio/comments.xml`.
+pub const MAX_COMMENTS_BYTES: u64 = 8 << 20;
 /// Maximum total decoded text bytes inside a single XML part.
 const MAX_PART_TEXT: usize = 64 << 20;
 /// Maximum palette / face-name entries accepted from `document.xml`.
@@ -409,6 +411,31 @@ fn check_visio_ns(el: &NsEl, part: &str) -> Result<(), VsdxError> {
     Ok(())
 }
 
+fn parse_comment_coord(
+    el: &NsEl,
+    primary: &str,
+    fallback: &str,
+    part: &str,
+) -> Result<f64, VsdxError> {
+    let Some(raw) = el
+        .attr(primary)
+        .or_else(|| el.attr(fallback))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(0.0);
+    };
+    let val = raw.parse::<f64>().map_err(|_| {
+        VsdxError::Bad(format!("{part}: invalid comment coordinate {primary}={raw:?}"))
+    })?;
+    if !val.is_finite() {
+        return Err(VsdxError::Bad(format!(
+            "{part}: non-finite comment coordinate {primary}={raw:?}"
+        )));
+    }
+    Ok(val)
+}
+
 // ── Public entry points ──────────────────────────────────────────────────────
 
 /// Reads a `.vsdx`, `.vstx`, `.vsdm`, or `.vstm` Visio OPC package into a [`Diagram`].
@@ -549,18 +576,13 @@ impl<'a> ReaderCtx<'a> {
             self.parse_pages(&pages_rel.target)?;
         }
 
-        // Validate `visio/comments.xml` if linked (DTD refusal + well-formedness check);
-        // keep it in opaque parts for lossless round-trip and record a fidelity note.
+        // Parse `[MS-VSDX]` review comments (`visio/comments.xml`) losslessly into
+        // `Diagram::{comment_authors, comments}` with DTD refusal and strict ceilings.
         if let Some(comments_rel) = doc_rels
             .iter()
-            .find(|r| !r.external && r.short_kind().eq_ignore_ascii_case("comments"))
+            .find(|r| !r.external && (r.kind == REL_COMMENTS || r.short_kind().eq_ignore_ascii_case("comments")))
         {
-            if let Some(comments_el) = read_xml_part(self.z, &comments_rel.target)? {
-                check_visio_ns(&comments_el, &comments_rel.target)?;
-                self.loaded
-                    .report
-                    .note(Kind::Approximate, "comments (preserved verbatim for .vsdx round-trip)");
-            }
+            self.parse_comments(&comments_rel.target)?;
         }
 
         // Collect all remaining inert OPC parts (VBA, OLE embeddings, external data, windows.xml, unknown parts).
@@ -580,11 +602,155 @@ impl<'a> ReaderCtx<'a> {
         for media in &self.doc.media {
             max_id = max_id.max(media.id);
         }
+        for a in &self.doc.comment_authors {
+            max_id = max_id.max(a.id);
+        }
+        for c in &self.doc.comments {
+            max_id = max_id.max(c.id);
+        }
         self.doc.next_id = max_id.saturating_add(1);
 
         self.loaded.pages = self.doc.pages.len() as u64;
         self.loaded.masters = self.doc.masters.len() as u64;
         self.loaded.media = self.doc.media.len() as u64;
+        Ok(())
+    }
+
+    fn parse_comments(&mut self, part_path: &str) -> Result<(), VsdxError> {
+        let Some(root) = read_xml_part_bounded(self.z, part_path, MAX_COMMENTS_BYTES)? else {
+            return Ok(());
+        };
+        check_visio_ns(&root, part_path)?;
+        self.mark_consumed(part_path);
+
+        let mut seen_authors: HashSet<u32> = HashSet::new();
+        for authors_el in root.children("Authors") {
+            for ae in authors_el.children("AuthorEntry") {
+                if self.doc.comment_authors.len() >= MAX_COMMENT_AUTHORS {
+                    return Err(VsdxError::Limit(format!(
+                        "{part_path}: exceeds MAX_COMMENT_AUTHORS ({MAX_COMMENT_AUTHORS})"
+                    )));
+                }
+                let Some(id) = ae.attr("ID").and_then(|s| s.trim().parse::<u32>().ok()) else {
+                    continue;
+                };
+                if !seen_authors.insert(id) {
+                    continue;
+                }
+                let name = truncate_str(ae.attr("Name").unwrap_or(""), MAX_NAME_BYTES);
+                let initials = truncate_str(ae.attr("Initials").unwrap_or(""), MAX_NAME_BYTES);
+                self.doc
+                    .comment_authors
+                    .push(CommentAuthor { id, name, initials });
+            }
+        }
+
+        let max_total_comments = MAX_PAGES.saturating_mul(MAX_COMMENTS_PER_PAGE);
+        let default_page_id = self.doc.pages.first().map(|p| p.id).unwrap_or(1);
+        let mut per_page_count: HashMap<PageId, usize> = HashMap::new();
+        let mut seen_comment_ids: HashSet<u32> = HashSet::new();
+        let mut next_comment_id: u32 = 1;
+
+        let entries = root
+            .children("CommentList")
+            .flat_map(|cl| cl.children("CommentEntry"))
+            .chain(root.children("CommentEntry"));
+
+        for ce in entries {
+            if self.doc.comments.len() >= max_total_comments {
+                return Err(VsdxError::Limit(format!(
+                    "{part_path}: exceeds total comments limit ({max_total_comments})"
+                )));
+            }
+
+            let page_id = match ce.attr("PageID").map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => raw.parse::<PageId>().map_err(|_| {
+                    VsdxError::Bad(format!("{part_path}: invalid comment PageID {raw:?}"))
+                })?,
+                None => default_page_id,
+            };
+
+            let cnt = per_page_count.entry(page_id).or_insert(0);
+            if *cnt >= MAX_COMMENTS_PER_PAGE {
+                return Err(VsdxError::Limit(format!(
+                    "{part_path}: page {page_id} exceeds MAX_COMMENTS_PER_PAGE ({MAX_COMMENTS_PER_PAGE})"
+                )));
+            }
+            *cnt += 1;
+
+            let shape_id = match ce.attr("ShapeID").map(str::trim).filter(|s| !s.is_empty()) {
+                None => None,
+                Some(raw) => {
+                    let sid = raw.parse::<ShapeId>().map_err(|_| {
+                        VsdxError::Bad(format!("{part_path}: invalid comment ShapeID {raw:?}"))
+                    })?;
+                    (sid > 0).then_some(sid)
+                }
+            };
+
+            let author_id = match ce.attr("AuthorID").map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => raw.parse::<u32>().map_err(|_| {
+                    VsdxError::Bad(format!("{part_path}: invalid comment AuthorID {raw:?}"))
+                })?,
+                None => 0,
+            };
+            if !seen_authors.contains(&author_id) {
+                self.loaded
+                    .report
+                    .note(Kind::Approximate, "comment references unknown author ID");
+            }
+
+            let x_in = parse_comment_coord(ce, "X", "PinX", part_path)?;
+            let y_in = parse_comment_coord(ce, "Y", "PinY", part_path)?;
+
+            let text = ce.text();
+            if text.len() > MAX_COMMENT_BYTES {
+                return Err(VsdxError::Limit(format!(
+                    "{part_path}: comment text exceeds MAX_COMMENT_BYTES ({MAX_COMMENT_BYTES})"
+                )));
+            }
+
+            let date_raw = ce
+                .attr("CreateDate")
+                .or_else(|| ce.attr("EditDate"))
+                .or_else(|| ce.attr("Date"))
+                .unwrap_or("");
+            let date_iso = truncate_str(date_raw.trim(), MAX_NAME_BYTES);
+
+            let resolved = ce
+                .attr("Done")
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+
+            let id = match ce
+                .attr("ID")
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .filter(|&cid| cid > 0 && !seen_comment_ids.contains(&cid))
+            {
+                Some(cid) => cid,
+                None => {
+                    while seen_comment_ids.contains(&next_comment_id) {
+                        next_comment_id = next_comment_id.saturating_add(1);
+                    }
+                    let allocated = next_comment_id;
+                    next_comment_id = next_comment_id.saturating_add(1);
+                    allocated
+                }
+            };
+            seen_comment_ids.insert(id);
+
+            self.doc.comments.push(CommentEntry {
+                id,
+                page_id,
+                shape_id,
+                author_id,
+                x_in,
+                y_in,
+                date_iso,
+                text,
+                resolved,
+            });
+        }
+
         Ok(())
     }
 

@@ -42,6 +42,7 @@ pub mod vsd;
 pub mod vsdx;
 pub mod mail_merge;
 pub mod sealed;
+pub mod shape_data;
 #[cfg(feature = "read")]
 mod sheet_protection;
 #[cfg(feature = "read")]

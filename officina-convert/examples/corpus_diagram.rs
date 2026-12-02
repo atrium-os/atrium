@@ -23,14 +23,19 @@ use officina_convert::drawio;
 use officina_convert::launch;
 use officina_convert::mermaid;
 use officina_convert::odg;
+use officina_convert::shape_data::{
+    self, CsvOptions, MAX_CSV_BYTES, MAX_CSV_COLS, MAX_CSV_ROWS, MAX_EXPORT_BYTES,
+};
 use officina_convert::svg;
 use officina_convert::vdx;
 use officina_convert::vsd;
 use officina_convert::vsdx::{self, VsdxKind};
 use officina_convert::zip::{Archive, ZipWriter};
 use officina_core::history::Op;
+use officina_diagram::containers::lower_data_graphic;
 use officina_diagram::dimension::{create_dimension_line_ops, DimensionKind, DimensionUnit};
 use officina_diagram::draw::{draw_page, DrawOptions};
+use officina_diagram::geom::IDENTITY;
 use officina_diagram::model::*;
 use officina_diagram::native::{read_diagram, read_stencil, write_diagram, write_stencil};
 use officina_diagram::routing::{manual_waypoints, route_connector, RouteOptions};
@@ -5073,6 +5078,612 @@ fn run_adversarial_suite(r: &mut Runner) {
                 "#2 nested leaf coords drifted after vsdx->drawio: ({}, {})",
                 d_leaf.xform.pin_x, d_leaf.xform.pin_y
             ));
+        }
+        Ok(())
+    });
+
+    // 86. Shape-Data CSV & JSON export: RFC 4180 quoting, deterministic sorted property union,
+    //     formula-injection neutralization (`=`, `+`, `-`, `@`, `\t`, `\r` -> leading `'`),
+    //     background page exclusion, reserved column disambiguation, and RFC 8259 JSON validity.
+    r.run("shape-data-csv-json-export-formula-neutralization", || {
+        let mut doc = Diagram::new();
+        doc.title = "Ops \"Q4\"\nAudit\\Report".into();
+        doc.pages[0].name = "Services".into();
+        doc.pages[0].layers.push(Layer { id: 1, name: "Network".into(), ..Default::default() });
+        doc.pages[0].layers.push(Layer { id: 2, name: "Edge".into(), ..Default::default() });
+
+        let mut s1 = Shape::new_rect(10, 1.0, 1.0, 2.0, 1.0);
+        s1.name = "Ingress".into();
+        s1.text = ShapeText::plain("API \"Core\", Node\nLine2");
+        s1.layer_members = vec![1, 2];
+        s1.properties = vec![
+            ShapeProperty { name: "Formula".into(), label: "Formula".into(), value: "=CMD|' /C calc'!A0".into(), ..Default::default() },
+            ShapeProperty { name: "Plus".into(), label: "Plus".into(), value: "+SUM(A1:A2)".into(), ..Default::default() },
+            ShapeProperty { name: "Minus".into(), label: "Minus".into(), value: "-2+3".into(), ..Default::default() },
+            ShapeProperty { name: "At".into(), label: "At".into(), value: "@IMPORTXML(\"http://x\",\"//a\")".into(), ..Default::default() },
+            ShapeProperty { name: "Tab".into(), label: "Tab".into(), value: "\t=1+1".into(), ..Default::default() },
+            ShapeProperty { name: "Cr".into(), label: "Cr".into(), value: "\r=2+2".into(), ..Default::default() },
+            ShapeProperty { name: "Label".into(), label: "Label".into(), value: "CustomPropLabel".into(), ..Default::default() },
+            ShapeProperty { name: "Load".into(), label: "CPU Load".into(), prop_type: PropType::Number, value: "74.5".into(), ..Default::default() },
+            ShapeProperty { name: "Healthy".into(), label: "Healthy".into(), prop_type: PropType::Boolean, value: "true".into(), ..Default::default() },
+            ShapeProperty { name: "Cost".into(), label: "Monthly Cost".into(), prop_type: PropType::Currency, value: "420.5".into(), ..Default::default() },
+        ];
+        doc.pages[0].add_shape(s1);
+
+        // Second foreground page with a shape carrying control chars in a property.
+        let mut p2 = Page::new(2, "Storage");
+        let mut s2 = Shape::new_rect(20, 2.0, 2.0, 2.0, 1.0);
+        s2.name = "Vault".into();
+        s2.text = ShapeText::plain("Tessera\x07CAS");
+        s2.properties = vec![
+            ShapeProperty { name: "Tier".into(), label: "Tier".into(), value: "Gold".into(), ..Default::default() },
+        ];
+        p2.add_shape(s2);
+        doc.pages.push(p2);
+
+        // Background page must be excluded from Shape-Data reports.
+        let mut bg = Page::new(3, "TitleBG");
+        bg.is_background = true;
+        let mut bgs = Shape::new_rect(99, 0.0, 0.0, 1.0, 1.0);
+        bgs.properties = vec![ShapeProperty { name: "BgOnly".into(), label: "BgOnly".into(), value: "Secret".into(), ..Default::default() }];
+        bg.add_shape(bgs);
+        doc.pages.push(bg);
+
+        let csv = shape_data::export_shape_data_csv(&doc);
+        if csv.len() > MAX_EXPORT_BYTES {
+            return Err("CSV export exceeded MAX_EXPORT_BYTES".into());
+        }
+        let header = csv.lines().next().ok_or("missing CSV header")?;
+        let want_header = "Page,ShapeID,ShapeName,Label,Layer,At,Cost,Cr,Formula,Healthy,Prop.Label,Load,Minus,Plus,Tab,Tier";
+        if header != want_header {
+            return Err(format!("CSV header mismatch:\n  got:  {header}\n  want: {want_header}"));
+        }
+        for needle in [
+            "'=CMD|' /C calc'!A0",
+            "'+SUM(A1:A2)",
+            "'-2+3",
+            "\"'@IMPORTXML(\"\"http://x\"\",\"\"//a\"\")\"",
+            "'\t=1+1",
+            "\"'\r=2+2\"",
+            "\"API \"\"Core\"\", Node\nLine2\"",
+            "Network; Edge",
+        ] {
+            if !csv.contains(needle) {
+                return Err(format!("CSV missing expected neutralized/escaped token {needle:?}"));
+            }
+        }
+        if csv.contains("TitleBG") || csv.contains("BgOnly") {
+            return Err("CSV leaked background page into foreground Shape-Data report".into());
+        }
+
+        // Configurable neutralization off must emit raw `=CMD|...`.
+        let raw_csv = shape_data::export_shape_data_csv_with(&doc, CsvOptions { neutralize_formulas: false });
+        if !raw_csv.contains(",=CMD|' /C calc'!A0,") || raw_csv.contains("'=CMD") {
+            return Err("CsvOptions { neutralize_formulas: false } did not disable neutralization".into());
+        }
+
+        // JSON export: parse with serde_json to verify strict RFC 8259 validity & typed records.
+        let json_str = shape_data::export_shape_data_json(&doc);
+        if json_str.len() > MAX_EXPORT_BYTES {
+            return Err("JSON export exceeded MAX_EXPORT_BYTES".into());
+        }
+        let v: serde_json::Value = serde_json::from_str(&json_str)
+            .map_err(|e| format!("export_shape_data_json emitted invalid JSON: {e}"))?;
+        if v["title"].as_str() != Some("Ops \"Q4\"\nAudit\\Report") {
+            return Err(format!("JSON title round-trip mismatch: {:?}", v["title"]));
+        }
+        if v["truncated"].as_bool() != Some(false) {
+            return Err("JSON unexpectedly marked truncated".into());
+        }
+        let pages = v["pages"].as_array().ok_or("JSON missing pages array")?;
+        if pages.len() != 2 {
+            return Err(format!("JSON expected 2 foreground pages, got {}", pages.len()));
+        }
+        let props = pages[0]["shapes"][0]["properties"]
+            .as_array()
+            .ok_or("JSON missing properties")?;
+        let load_prop = props
+            .iter()
+            .find(|p| p["name"].as_str() == Some("Load"))
+            .ok_or("JSON missing Load property")?;
+        if load_prop["type"].as_str() != Some("number") || load_prop["numeric"].as_f64() != Some(74.5) {
+            return Err(format!("JSON numeric property mismatch: {load_prop:?}"));
+        }
+        let healthy_prop = props
+            .iter()
+            .find(|p| p["name"].as_str() == Some("Healthy"))
+            .ok_or("JSON missing Healthy property")?;
+        if healthy_prop["type"].as_str() != Some("boolean") || healthy_prop["boolean"].as_bool() != Some(true) {
+            return Err(format!("JSON boolean property mismatch: {healthy_prop:?}"));
+        }
+        if pages[1]["shapes"][0]["label"].as_str() != Some("Tessera\x07CAS") {
+            return Err("JSON control-char escaping failed on label".into());
+        }
+        Ok(())
+    });
+
+    // 87. Bulk CSV Shape-Data import/refresh: matches by `(Page, ShapeID)`, `ShapeName`, and `Label`,
+    //     updates/inserts properties, triggers `recalc_page` so live `<fld>` fields, ShapeSheet formulas,
+    //     and all 4 Data Graphic rules (`ColorByValue`, `DataBar`, `IconSet`, `TextCallout`) refresh immediately.
+    r.run("shape-data-bulk-csv-import-live-fields-and-data-graphics", || {
+        let mut doc = Diagram::new();
+        doc.pages[0].name = "Prod".into();
+
+        // Shape 10: matched by (Page, ShapeID); has live <fld>, dependent formula cell, and all 4 Data Graphic rules.
+        let mut s10 = Shape::new_rect(10, 1.0, 1.0, 3.0, 1.5);
+        s10.name = "Gateway".into();
+        s10.properties = vec![
+            ShapeProperty { name: "Status".into(), label: "Status".into(), value: "Down".into(), ..Default::default() },
+            ShapeProperty { name: "Load".into(), label: "Load".into(), prop_type: PropType::Number, value: "10".into(), ..Default::default() },
+        ];
+        s10.cells.insert("User.DoubleLoad".into(), Cell::formula(0.0, Unit::Num, "Prop.Load * 2"));
+        s10.text = ShapeText {
+            runs: vec![
+                TextRun { text: "GW [".into(), char_ix: 0, para_ix: 0, field_ix: None },
+                TextRun { text: String::new(), char_ix: 0, para_ix: 0, field_ix: Some(0) },
+                TextRun { text: " / ".into(), char_ix: 0, para_ix: 0, field_ix: None },
+                TextRun { text: String::new(), char_ix: 0, para_ix: 0, field_ix: Some(1) },
+                TextRun { text: "%]".into(), char_ix: 0, para_ix: 0, field_ix: None },
+            ],
+            fields: vec![
+                TextField { ix: 0, formula: "Prop.Status".into(), format: String::new(), cached: "Down".into() },
+                TextField { ix: 1, formula: "Prop.Load".into(), format: String::new(), cached: "10".into() },
+            ],
+            ..Default::default()
+        };
+        s10.data_graphic = Some(DataGraphic {
+            master_id: None,
+            rules: vec![
+                DataGraphicRule::ColorByValue {
+                    prop: "Status".into(),
+                    rules: vec![
+                        ("Down".into(), Color::rgb(0xDC, 0x26, 0x26)),
+                        ("Healthy".into(), Color::rgb(0x16, 0xA3, 0x4A)),
+                    ],
+                },
+                DataGraphicRule::DataBar { prop: "Load".into(), min: 0.0, max: 100.0, color: Color::rgb(0x25, 0x63, 0xEB) },
+                DataGraphicRule::IconSet { prop: "Load".into(), thresholds: vec![30.0, 70.0] },
+                DataGraphicRule::TextCallout { prop: "Tier".into(), label: "Tier".into() },
+            ],
+        });
+        doc.pages[0].add_shape(s10);
+
+        // Shape 11: matched by ShapeName (blank ShapeID in CSV).
+        let mut s11 = Shape::new_rect(11, 5.0, 1.0, 2.0, 1.0);
+        s11.name = "AuthNode".into();
+        s11.text = ShapeText::plain("Auth");
+        doc.pages[0].add_shape(s11);
+
+        // Shape 12: matched by Label (blank ShapeID and ShapeName in CSV).
+        let mut s12 = Shape::new_rect(12, 8.0, 1.0, 2.0, 1.0);
+        s12.name = "Shape.12".into();
+        s12.text = ShapeText::plain("Billing DB");
+        doc.pages[0].add_shape(s12);
+
+        // UTF-8 BOM + quoted RFC 4180 fields + unmatched row.
+        let csv = "\u{FEFF}Page,ShapeID,ShapeName,Label,Status,Load,Tier\r\n\
+                   Prod,10,,,Healthy,92,\"Gold, \"\"Primary\"\"\"\r\n\
+                   Prod,,AuthNode,,Degraded,55,\r\n\
+                   Prod,,,Billing DB,Healthy,18,Silver\r\n\
+                   Prod,999,,,Ghost,0,None\r\n";
+        let st = shape_data::import_shape_data_csv(&mut doc, csv.as_bytes())?;
+        if st.rows_read != 4 || st.shapes_matched != 3 || st.unmatched_rows != 1 || st.pages_recalculated != 1 {
+            return Err(format!("unexpected import stats: {st:?}"));
+        }
+
+        let u10 = doc.pages[0].shape(10).ok_or("missing shape 10")?;
+        if u10.text.plain_string() != "GW [Healthy / 92%]" {
+            return Err(format!("live <fld> did not refresh: {:?}", u10.text.plain_string()));
+        }
+        if u10.cells.get("User.DoubleLoad").and_then(|c| c.val.as_f64()) != Some(184.0) {
+            return Err(format!("dependent ShapeSheet formula did not recalc: {:?}", u10.cells.get("User.DoubleLoad")));
+        }
+        let tier10 = u10.properties.iter().find(|p| p.name == "Tier").map(|p| p.value.as_str());
+        if tier10 != Some("Gold, \"Primary\"") {
+            return Err(format!("quoted CSV property mismatch: {tier10:?}"));
+        }
+        let dg = lower_data_graphic(&doc, u10, &IDENTITY, &StubFonts);
+        let want_green = Color::rgb(0x16, 0xA3, 0x4A);
+        if dg.fill_override != Some(want_green) {
+            return Err(format!("ColorByValue did not refresh to Healthy green: {:?}", dg.fill_override));
+        }
+        if dg.overlays.is_empty() {
+            return Err("DataBar/IconSet/TextCallout overlays missing after bulk CSV refresh".into());
+        }
+        // Verify sparse CSV did NOT insert an empty `Tier` property on Shape 11.
+        let u11 = doc.pages[0].shape(11).ok_or("missing shape 11")?;
+        if u11.properties.iter().any(|p| p.name == "Tier") {
+            return Err("sparse empty CSV cell polluted Shape 11 with empty Tier property".into());
+        }
+        let u12 = doc.pages[0].shape(12).ok_or("missing shape 12")?;
+        if u12.properties.iter().find(|p| p.name == "Tier").map(|p| p.value.as_str()) != Some("Silver") {
+            return Err("Label-matched Shape 12 did not receive Tier=Silver".into());
+        }
+        // Render page to confirm zero panics after refresh.
+        let _ = draw_page(&doc, 0, &StubFonts, &DrawOptions::default());
+        Ok(())
+    });
+
+    // 88. Adversarial CSV bombs: > 8 MiB, invalid UTF-8, unclosed quotes, stray quote chars,
+    //     > 50,000 rows, > 256 cols, huge cell (> MAX_FORMULA_BYTES), huge header (> MAX_NAME_BYTES),
+    //     and missing key columns all fail closed without panic.
+    r.run("shape-data-adversarial-csv-bombs", || {
+        let mut doc = Diagram::new();
+        doc.pages[0].add_shape(Shape::new_rect(1, 0.0, 0.0, 1.0, 1.0));
+
+        // 1. > MAX_CSV_BYTES (8 MiB + 1)
+        let big = vec![b'a'; MAX_CSV_BYTES + 1];
+        if shape_data::import_shape_data_csv(&mut doc, &big).is_ok() {
+            return Err("> 8 MiB CSV was accepted".into());
+        }
+        // 2. Invalid UTF-8
+        if shape_data::import_shape_data_csv(&mut doc, b"ShapeID,Status\n1,\xFF\xFE\n").is_ok() {
+            return Err("invalid UTF-8 CSV was accepted".into());
+        }
+        // 3. Unclosed quoted field
+        if shape_data::import_shape_data_csv(&mut doc, b"ShapeID,Status\n1,\"unterminated").is_ok() {
+            return Err("unclosed quote CSV was accepted".into());
+        }
+        // 4. Garbage after closing quote
+        if shape_data::import_shape_data_csv(&mut doc, b"ShapeID,Status\n1,\"ok\"trailing\n").is_ok() {
+            return Err("garbage after closing quote CSV was accepted".into());
+        }
+        // 5. Quote inside unquoted field
+        if shape_data::import_shape_data_csv(&mut doc, b"ShapeID,Status\n1,bad\"quote\n").is_ok() {
+            return Err("quote in unquoted CSV field was accepted".into());
+        }
+        // 6. > MAX_CSV_ROWS (50,001 rows)
+        let mut rows_bomb = String::from("ShapeID,Status\n");
+        for _ in 0..=MAX_CSV_ROWS {
+            rows_bomb.push_str("1,ok\n");
+        }
+        if shape_data::import_shape_data_csv(&mut doc, rows_bomb.as_bytes()).is_ok() {
+            return Err("> 50,000 rows CSV was accepted".into());
+        }
+        // 7. > MAX_CSV_COLS (257 cols)
+        let cols_bomb = (0..=MAX_CSV_COLS).map(|i| format!("C{i}")).collect::<Vec<_>>().join(",");
+        if shape_data::import_shape_data_csv(&mut doc, cols_bomb.as_bytes()).is_ok() {
+            return Err("> 256 columns CSV was accepted".into());
+        }
+        // 8. Huge cell (> MAX_FORMULA_BYTES)
+        let mut cell_bomb = String::from("ShapeID,Status\n1,");
+        cell_bomb.push_str(&"X".repeat(MAX_FORMULA_BYTES + 1));
+        if shape_data::import_shape_data_csv(&mut doc, cell_bomb.as_bytes()).is_ok() {
+            return Err("huge cell (> MAX_FORMULA_BYTES) CSV was accepted".into());
+        }
+        // 9. Huge header (> MAX_NAME_BYTES)
+        let mut hdr_bomb = String::from("ShapeID,");
+        hdr_bomb.push_str(&"H".repeat(MAX_NAME_BYTES + 1));
+        hdr_bomb.push_str("\n1,ok\n");
+        if shape_data::import_shape_data_csv(&mut doc, hdr_bomb.as_bytes()).is_ok() {
+            return Err("huge header (> MAX_NAME_BYTES) CSV was accepted".into());
+        }
+        // 10. Empty / missing key columns
+        if shape_data::import_shape_data_csv(&mut doc, b"").is_ok()
+            || shape_data::import_shape_data_csv(&mut doc, b"Status,Owner\nOK,Alice\n").is_ok()
+        {
+            return Err("empty or keyless CSV was accepted".into());
+        }
+        Ok(())
+    });
+
+    // 89. Lossless `[MS-VSDX]` `visio/comments.xml` round-trip (`Diagram` -> `.vsdx` -> `Diagram` -> `.odiagram` -> `.vsdx`):
+    //     verifies `<Authors>`, `<AuthorEntry>`, `<CommentList>`, `<CommentEntry>`, `visio/_rels/document.xml.rels`,
+    //     `[Content_Types].xml`, XML escaping, page-level & shape-anchored comments, resolved flag, and no opaque duplication.
+    r.run("vsdx-lossless-comments-xml-roundtrip", || {
+        let mut doc = Diagram::new();
+        doc.pages[0].name = "Architecture".into();
+        doc.pages[0].add_shape(Shape::new_rect(10, 1.0, 2.0, 2.5, 1.0));
+        let mut p2 = Page::new(2, "Deployment");
+        p2.add_shape(Shape::new_rect(20, 3.0, 3.0, 2.0, 1.0));
+        doc.pages.push(p2);
+
+        doc.comment_authors = vec![
+            CommentAuthor { id: 1, name: "Alice & Bob <Review>".into(), initials: "A&B".into() },
+            CommentAuthor { id: 2, name: "Charlie \"Ops\"".into(), initials: "CO".into() },
+        ];
+        doc.comments = vec![
+            CommentEntry {
+                id: 101,
+                page_id: 1,
+                shape_id: Some(10),
+                author_id: 1,
+                x_in: 2.25,
+                y_in: 3.75,
+                date_iso: "2026-12-02T14:30:00Z".into(),
+                text: "Verify TLS <1.3> & \"HSTS\"\nLine 2".into(),
+                resolved: false,
+            },
+            CommentEntry {
+                id: 102,
+                page_id: 1,
+                shape_id: None,
+                author_id: 2,
+                x_in: 6.5,
+                y_in: 7.125,
+                date_iso: "2026-12-02T15:00:00Z".into(),
+                text: "Page-level signoff complete".into(),
+                resolved: true,
+            },
+            CommentEntry {
+                id: 103,
+                page_id: 2,
+                shape_id: Some(20),
+                author_id: 2,
+                x_in: 4.0,
+                y_in: 3.5,
+                date_iso: "2026-12-02T16:15:00Z".into(),
+                text: "Pin replica count".into(),
+                resolved: false,
+            },
+        ];
+
+        let vsdx_bytes = vsdx::write(&doc, Vec::new()).map_err(|e| format!("vsdx::write: {e}"))?;
+
+        // Inspect emitted OPC parts directly.
+        let z = Archive::open(&vsdx_bytes).map_err(|e| format!("open zip: {e}"))?;
+        let c_entry = z.find("visio/comments.xml").ok_or("missing visio/comments.xml in ZIP")?;
+        let c_raw = z.read(c_entry).map_err(|e| e.to_string())?;
+        let c_xml = std::str::from_utf8(&c_raw).map_err(|_| "comments.xml not UTF-8")?;
+        if !c_xml.contains("<Authors>") || !c_xml.contains("<AuthorEntry") || !c_xml.contains("<CommentEntry") {
+            return Err("comments.xml missing expected <Authors>/<AuthorEntry>/<CommentEntry> elements".into());
+        }
+        let rels_entry = z.find("visio/_rels/document.xml.rels").ok_or("missing document.xml.rels")?;
+        let rels_raw = z.read(rels_entry).map_err(|e| e.to_string())?;
+        let rels_xml = std::str::from_utf8(&rels_raw).map_err(|_| "document.xml.rels not UTF-8")?;
+        if !rels_xml.contains(vsdx::REL_COMMENTS) || !rels_xml.contains("comments.xml") {
+            return Err("document.xml.rels missing REL_COMMENTS relationship".into());
+        }
+        let ct_entry = z.find("[Content_Types].xml").ok_or("missing [Content_Types].xml")?;
+        let ct_raw = z.read(ct_entry).map_err(|e| e.to_string())?;
+        let ct_xml = std::str::from_utf8(&ct_raw).map_err(|_| "[Content_Types].xml not UTF-8")?;
+        if !ct_xml.contains(vsdx::CT_COMMENTS) {
+            return Err("[Content_Types].xml missing CT_COMMENTS override".into());
+        }
+
+        // First round-trip: VSDX -> Diagram.
+        let (rt, _) = vsdx::read(&vsdx_bytes).map_err(|e| format!("vsdx::read: {e}"))?;
+        if rt.opaque_parts.iter().any(|p| p.path.eq_ignore_ascii_case("visio/comments.xml")) {
+            return Err("visio/comments.xml was duplicated into opaque_parts".into());
+        }
+        if rt.comment_authors != doc.comment_authors {
+            return Err(format!("comment_authors mismatch:\n  got:  {:?}\n  want: {:?}", rt.comment_authors, doc.comment_authors));
+        }
+        if rt.comments != doc.comments {
+            return Err(format!("comments mismatch:\n  got:  {:?}\n  want: {:?}", rt.comments, doc.comments));
+        }
+        if rt.next_id <= 103 {
+            return Err(format!("next_id {} did not advance past max comment id 103", rt.next_id));
+        }
+
+        // Double round-trip through native `.odiagram` -> `.vsdx` -> `read`.
+        let native = write_diagram(&rt, None).map_err(|e| format!("write_diagram: {e}"))?;
+        let rt_native = read_diagram(&native).map_err(|e| format!("read_diagram: {e}"))?;
+        let vsdx2 = vsdx::write(&rt_native, Vec::new()).map_err(|e| format!("vsdx::write 2: {e}"))?;
+        let (rt2, _) = vsdx::read(&vsdx2).map_err(|e| format!("vsdx::read 2: {e}"))?;
+        if rt2.comment_authors != doc.comment_authors || rt2.comments != doc.comments {
+            return Err("comments lost fidelity across .vsdx -> .odiagram -> .vsdx double round-trip".into());
+        }
+        Ok(())
+    });
+
+    // 90. Adversarial `visio/comments.xml`: DTD/XXE refused, oversized > MAX_COMMENTS_BYTES refused,
+    //     NaN/Inf/garbage pin coords refused, oversized comment text (> MAX_COMMENT_BYTES) refused,
+    //     > MAX_COMMENTS_PER_PAGE refused, and > MAX_COMMENT_AUTHORS refused.
+    r.run("vsdx-adversarial-comments-xml-dtd-oversized-nan-limits", || {
+        let wrap_comments = |comments_xml: &[u8]| -> Vec<u8> {
+            let doc_xml = br#"<?xml version="1.0"?><VisioDocument xmlns="http://schemas.microsoft.com/office/visio/2012/main"/>"#;
+            let pages_xml = br#"<?xml version="1.0"?><Pages xmlns="http://schemas.microsoft.com/office/visio/2012/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><Page ID="1" Name="P1"><Rel r:id="rId1"/></Page></Pages>"#;
+            let page_xml = br#"<?xml version="1.0"?><PageContents xmlns="http://schemas.microsoft.com/office/visio/2012/main"/>"#;
+            minimal_pkg(&[
+                (
+                    "[Content_Types].xml",
+                    br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/visio/document.xml" ContentType="application/vnd.ms-visio.drawing.main+xml"/><Override PartName="/visio/comments.xml" ContentType="application/vnd.ms-visio.comments+xml"/></Types>"#,
+                ),
+                (
+                    "_rels/.rels",
+                    br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/document" Target="visio/document.xml"/></Relationships>"#,
+                ),
+                ("visio/document.xml", doc_xml),
+                (
+                    "visio/_rels/document.xml.rels",
+                    br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/pages" Target="pages/pages.xml"/><Relationship Id="rId2" Type="http://schemas.microsoft.com/visio/2010/relationships/comments" Target="comments.xml"/></Relationships>"#,
+                ),
+                ("visio/pages/pages.xml", pages_xml),
+                (
+                    "visio/pages/_rels/pages.xml.rels",
+                    br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/page" Target="page1.xml"/></Relationships>"#,
+                ),
+                ("visio/pages/page1.xml", page_xml),
+                ("visio/comments.xml", comments_xml),
+            ])
+        };
+
+        // 1. DTD / XXE bomb in comments.xml
+        let dtd = br#"<?xml version="1.0"?><!DOCTYPE Comments [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><Comments xmlns="http://schemas.microsoft.com/office/visio/2012/main"><CommentList><CommentEntry AuthorID="1" PageID="1" X="1" Y="1">&xxe;</CommentEntry></CommentList></Comments>"#;
+        if vsdx::read(&wrap_comments(dtd)).is_ok() {
+            return Err("DTD in visio/comments.xml was accepted".into());
+        }
+
+        // 2. Oversized visio/comments.xml (> MAX_COMMENTS_BYTES = 8 MiB) via central-directory size
+        let tiny_valid = br#"<?xml version="1.0"?><Comments xmlns="http://schemas.microsoft.com/office/visio/2012/main"/>"#;
+        let oversized = patch_zip_uncompressed_size(
+            wrap_comments(tiny_valid),
+            "visio/comments.xml",
+            (vsdx::read::MAX_COMMENTS_BYTES as u32) + 1024,
+        );
+        if vsdx::read(&oversized).is_ok() {
+            return Err("oversized visio/comments.xml (> 8 MiB) was accepted".into());
+        }
+
+        // 3. NaN, Inf, -Inf, and garbage pin coordinates
+        for bad_xy in [
+            r#"X="NaN" Y="1""#,
+            r#"X="1" Y="inf""#,
+            r#"X="-Infinity" Y="1""#,
+            r#"X="1e500" Y="1""#,
+            r#"X="notanumber" Y="1""#,
+        ] {
+            let xml = format!(
+                r#"<?xml version="1.0"?><Comments xmlns="http://schemas.microsoft.com/office/visio/2012/main"><Authors><AuthorEntry ID="1" Name="A" Initials="A"/></Authors><CommentList><CommentEntry AuthorID="1" PageID="1" {bad_xy}>hi</CommentEntry></CommentList></Comments>"#
+            );
+            if vsdx::read(&wrap_comments(xml.as_bytes())).is_ok() {
+                return Err(format!("bad comment coordinates ({bad_xy}) were accepted"));
+            }
+        }
+
+        // 4. Oversized comment text (> MAX_COMMENT_BYTES)
+        let big_text = "A".repeat(MAX_COMMENT_BYTES + 1);
+        let big_xml = format!(
+            r#"<?xml version="1.0"?><Comments xmlns="http://schemas.microsoft.com/office/visio/2012/main"><Authors><AuthorEntry ID="1" Name="A" Initials="A"/></Authors><CommentList><CommentEntry AuthorID="1" PageID="1" X="1" Y="1">{big_text}</CommentEntry></CommentList></Comments>"#
+        );
+        if vsdx::read(&wrap_comments(big_xml.as_bytes())).is_ok() {
+            return Err("comment text > MAX_COMMENT_BYTES was accepted".into());
+        }
+
+        // 5. > MAX_COMMENTS_PER_PAGE entries on one page
+        let mut many_xml = String::from(
+            r#"<?xml version="1.0"?><Comments xmlns="http://schemas.microsoft.com/office/visio/2012/main"><Authors><AuthorEntry ID="1" Name="A" Initials="A"/></Authors><CommentList>"#,
+        );
+        for i in 0..=MAX_COMMENTS_PER_PAGE {
+            many_xml.push_str(&format!(
+                r#"<CommentEntry ID="{}" AuthorID="1" PageID="1" X="1" Y="1">c{i}</CommentEntry>"#,
+                i + 1
+            ));
+        }
+        many_xml.push_str("</CommentList></Comments>");
+        if vsdx::read(&wrap_comments(many_xml.as_bytes())).is_ok() {
+            return Err("> MAX_COMMENTS_PER_PAGE comments were accepted".into());
+        }
+
+        // 6. > MAX_COMMENT_AUTHORS authors
+        let mut auth_xml = String::from(
+            r#"<?xml version="1.0"?><Comments xmlns="http://schemas.microsoft.com/office/visio/2012/main"><Authors>"#,
+        );
+        for i in 0..=MAX_COMMENT_AUTHORS {
+            auth_xml.push_str(&format!(r#"<AuthorEntry ID="{}" Name="U{i}" Initials="U"/>"#, i + 1));
+        }
+        auth_xml.push_str("</Authors></Comments>");
+        if vsdx::read(&wrap_comments(auth_xml.as_bytes())).is_ok() {
+            return Err("> MAX_COMMENT_AUTHORS authors were accepted".into());
+        }
+        Ok(())
+    });
+
+    // 91. Resilient `visio/comments.xml` edge cases: unknown AuthorID produces structured
+    //     `Kind::Approximate` fidelity note without panic, flat `<CommentEntry>` under `<Comments>`
+    //     (Visio 2011 namespace), `PinX`/`PinY` + `EditDate` fallbacks, `ShapeID="0"` -> `None`,
+    //     and missing/duplicate `ID` auto-allocation survive `.odiagram` + `draw_page`.
+    r.run("vsdx-adversarial-comments-unknown-author-and-flat-entries", || {
+        let doc_xml = br#"<?xml version="1.0"?><VisioDocument xmlns="http://schemas.microsoft.com/office/visio/2011/1/core"/>"#;
+        let pages_xml = br#"<?xml version="1.0"?><Pages xmlns="http://schemas.microsoft.com/office/visio/2011/1/core" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><Page ID="1" Name="P1"><Rel r:id="rId1"/></Page></Pages>"#;
+        let page_xml = br#"<?xml version="1.0"?><PageContents xmlns="http://schemas.microsoft.com/office/visio/2011/1/core"/>"#;
+        let comments_xml = br#"<?xml version="1.0"?><Comments xmlns="http://schemas.microsoft.com/office/visio/2011/1/core">
+            <Authors><AuthorEntry ID="1" Name="Known" Initials="KN"/></Authors>
+            <CommentEntry AuthorID="99999" PageID="1" ShapeID="0" EditDate="2026-12-01T00:00:00Z" Done="true" PinX="1.5" PinY="2.5">Ghost author note</CommentEntry>
+            <CommentEntry ID="1" AuthorID="1" PageID="1" X="3.0" Y="4.0">Known author note</CommentEntry>
+        </Comments>"#;
+        let pkg = minimal_pkg(&[
+            (
+                "[Content_Types].xml",
+                br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/visio/document.xml" ContentType="application/vnd.ms-visio.drawing.main+xml"/><Override PartName="/visio/comments.xml" ContentType="application/vnd.ms-visio.comments+xml"/></Types>"#,
+            ),
+            (
+                "_rels/.rels",
+                br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/document" Target="visio/document.xml"/></Relationships>"#,
+            ),
+            ("visio/document.xml", doc_xml),
+            (
+                "visio/_rels/document.xml.rels",
+                br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/pages" Target="pages/pages.xml"/><Relationship Id="rId2" Type="http://schemas.microsoft.com/visio/2010/relationships/comments" Target="comments.xml"/></Relationships>"#,
+            ),
+            ("visio/pages/pages.xml", pages_xml),
+            (
+                "visio/pages/_rels/pages.xml.rels",
+                br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/page" Target="page1.xml"/></Relationships>"#,
+            ),
+            ("visio/pages/page1.xml", page_xml),
+            ("visio/comments.xml", comments_xml),
+        ]);
+
+        let (doc, loaded) = vsdx::read(&pkg).map_err(|e| format!("vsdx::read: {e}"))?;
+        if doc.comments.len() != 2 {
+            return Err(format!("expected 2 comments, got {}", doc.comments.len()));
+        }
+        let c0 = &doc.comments[0];
+        if c0.author_id != 99999 || c0.shape_id.is_some() || !c0.resolved || c0.date_iso != "2026-12-01T00:00:00Z" || (c0.x_in - 1.5).abs() > 1e-9 || (c0.y_in - 2.5).abs() > 1e-9 {
+            return Err(format!("unexpected first comment: {c0:?}"));
+        }
+        if c0.id == doc.comments[1].id {
+            return Err("duplicate comment IDs were not disambiguated".into());
+        }
+        if !loaded.report.lines().iter().any(|l| l.starts_with("approximate\t") && l.contains("unknown author")) {
+            return Err(format!("missing Kind::Approximate note for unknown author ID: {:?}", loaded.report.lines()));
+        }
+        let native = write_diagram(&doc, None).map_err(|e| format!("write_diagram: {e}"))?;
+        let rt = read_diagram(&native).map_err(|e| format!("read_diagram: {e}"))?;
+        let _ = draw_page(&rt, 0, &StubFonts, &DrawOptions::default());
+        Ok(())
+    });
+
+    // 92. Verifier-w7 regressions: multi-byte UTF-8 CSV headers (`ééé`, `日本語`, `Prop.Status`),
+    //     blank-line flood bounded by MAX_CSV_ROWS, and mixed-case opaque `visio/Comments.xml`
+    //     alongside structured comments never emits a dangling duplicate `REL_COMMENTS`.
+    r.run("verifier-w7-regressions-utf8-csv-and-mixed-case-comments", || {
+        let mut doc = Diagram::new();
+        doc.pages[0].add_shape(Shape::new_rect(1, 0.0, 0.0, 2.0, 1.0));
+
+        // 1. Multi-byte UTF-8 headers where byte index 5 falls mid-codepoint.
+        let utf8_csv = "ShapeID,ééé,日本語,Prop.Status\r\n1,café,テスト,Healthy\r\n";
+        let st = shape_data::import_shape_data_csv(&mut doc, utf8_csv.as_bytes())?;
+        if st.shapes_matched != 1 || st.properties_inserted != 3 {
+            return Err(format!("UTF-8 header import stats mismatch: {st:?}"));
+        }
+        let s1 = doc.pages[0].shape(1).ok_or("missing shape 1")?;
+        if s1.properties.iter().find(|p| p.name == "ééé").map(|p| p.value.as_str()) != Some("café")
+            || s1.properties.iter().find(|p| p.name == "日本語").map(|p| p.value.as_str()) != Some("テスト")
+            || s1.properties.iter().find(|p| p.name == "Status").map(|p| p.value.as_str()) != Some("Healthy")
+        {
+            return Err(format!("UTF-8 CSV properties mismatch: {:?}", s1.properties));
+        }
+
+        // 2. Blank-line flood (> MAX_CSV_ROWS empty newlines) rejected cleanly.
+        let mut blank_flood = String::from("ShapeID,Status\n");
+        blank_flood.push_str(&"\n".repeat(MAX_CSV_ROWS + 5));
+        if shape_data::import_shape_data_csv(&mut doc, blank_flood.as_bytes()).is_ok() {
+            return Err("blank-line flood > MAX_CSV_ROWS was accepted".into());
+        }
+
+        // 3. Mixed-case opaque `visio/Comments.xml` + structured `doc.comments` emits exactly ONE REL_COMMENTS.
+        doc.comment_authors.push(CommentAuthor { id: 1, name: "Alice".into(), initials: "AL".into() });
+        doc.comments.push(CommentEntry {
+            id: 1,
+            page_id: 1,
+            shape_id: Some(1),
+            author_id: 1,
+            x_in: 1.0,
+            y_in: 0.5,
+            date_iso: "2026-12-02T12:00:00Z".into(),
+            text: "Structured comment wins".into(),
+            resolved: false,
+        });
+        doc.opaque_parts.push(OpaquePart {
+            path: "visio/Comments.xml".into(),
+            content_type: vsdx::CT_COMMENTS.into(),
+            data: b"<Comments/>".to_vec(),
+        });
+        let vsdx_bytes = vsdx::write(&doc, Vec::new()).map_err(|e| format!("vsdx::write: {e}"))?;
+        let z = Archive::open(&vsdx_bytes).map_err(|e| format!("open zip: {e}"))?;
+        let rels_entry = z.find("visio/_rels/document.xml.rels").ok_or("missing document.xml.rels")?;
+        let rels_raw = z.read(rels_entry).map_err(|e| e.to_string())?;
+        let rels_xml = std::str::from_utf8(&rels_raw).map_err(|_| "rels not UTF-8")?;
+        let rel_count = rels_xml.matches(vsdx::REL_COMMENTS).count();
+        if rel_count != 1 || rels_xml.contains("Comments.xml") {
+            return Err(format!("mixed-case opaque Comments.xml leaked dangling/duplicate REL_COMMENTS ({rel_count}): {rels_xml}"));
+        }
+        let (rt, _) = vsdx::read(&vsdx_bytes).map_err(|e| format!("vsdx::read: {e}"))?;
+        if rt.comments.len() != 1 || rt.comments[0].text != "Structured comment wins" {
+            return Err(format!("structured comment lost on round-trip: {:?}", rt.comments));
         }
         Ok(())
     });

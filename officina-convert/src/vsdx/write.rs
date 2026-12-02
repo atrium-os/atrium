@@ -53,6 +53,8 @@ pub fn write_stencil_kind<W: Write>(stencil: &Stencil, kind: VsdxKind, out: W) -
         opaque_parts: Vec::new(),
         doc_cells: BTreeMap::new(),
         next_id: 1,
+        comment_authors: Vec::new(),
+        comments: Vec::new(),
     };
     let mut w = PkgWriter::new(&doc, kind);
     w.emit_diagram(out)
@@ -242,9 +244,21 @@ impl<'d> PkgWriter<'d> {
             self.emit_pages(&mut zw)?;
         }
 
+        // Review comments (`visio/comments.xml`) when structured authors or comments exist.
+        if !self.doc.comment_authors.is_empty() || !self.doc.comments.is_empty() {
+            let comments_xml = self.build_comments_xml();
+            self.add_part(&mut zw, "visio/comments.xml", comments_xml.as_bytes())?;
+            self.overrides
+                .push(("/visio/comments.xml".into(), CT_COMMENTS.into()));
+            doc_rels.add(REL_COMMENTS, "comments.xml");
+        }
+
         // Wire document-level relationships for preserved inert parts.
         for part in &opaque_to_emit {
             let lower = part.path.to_ascii_lowercase();
+            if self.written_paths.contains(&lower) {
+                continue;
+            }
             if let Some(rel_target) = part.path.strip_prefix("visio/") {
                 if lower.ends_with("vbaproject.bin") || part.content_type.eq_ignore_ascii_case(CT_VBA) {
                     doc_rels.add(REL_VBA, rel_target);
@@ -381,6 +395,68 @@ impl<'d> PkgWriter<'d> {
         }
         s.push_str("</DocumentSheet>");
         s.push_str("</VisioDocument>");
+        s
+    }
+
+    fn build_comments_xml(&self) -> String {
+        let mut s = format!(
+            "{XML_HEAD}<Comments xmlns=\"{NS_VISIO_2012}\" xml:space=\"preserve\">"
+        );
+        if !self.doc.comment_authors.is_empty() {
+            s.push_str("<Authors>");
+            for a in self.doc.comment_authors.iter().take(MAX_COMMENT_AUTHORS) {
+                let name = truncate_utf8(&a.name, MAX_NAME_BYTES);
+                let initials = truncate_utf8(&a.initials, MAX_NAME_BYTES);
+                let _ = write!(
+                    s,
+                    "<AuthorEntry ID=\"{}\" Name=\"{}\" Initials=\"{}\"/>",
+                    a.id,
+                    esc(name),
+                    esc(initials),
+                );
+            }
+            s.push_str("</Authors>");
+        }
+        if !self.doc.comments.is_empty() {
+            s.push_str("<CommentList>");
+            let max_total = MAX_PAGES.saturating_mul(MAX_COMMENTS_PER_PAGE);
+            let mut total_emitted = 0usize;
+            let mut per_page: HashMap<PageId, usize> = HashMap::new();
+            for c in &self.doc.comments {
+                if total_emitted >= max_total {
+                    break;
+                }
+                let cnt = per_page.entry(c.page_id).or_insert(0);
+                if *cnt >= MAX_COMMENTS_PER_PAGE {
+                    continue;
+                }
+                *cnt += 1;
+                total_emitted += 1;
+                let x = if c.x_in.is_finite() { c.x_in } else { 0.0 };
+                let y = if c.y_in.is_finite() { c.y_in } else { 0.0 };
+                let _ = write!(
+                    s,
+                    "<CommentEntry ID=\"{}\" AuthorID=\"{}\" PageID=\"{}\"",
+                    c.id, c.author_id, c.page_id,
+                );
+                if let Some(sid) = c.shape_id {
+                    let _ = write!(s, " ShapeID=\"{sid}\"");
+                }
+                if !c.date_iso.is_empty() {
+                    let date = truncate_utf8(&c.date_iso, MAX_NAME_BYTES);
+                    let _ = write!(s, " CreateDate=\"{}\"", esc(date));
+                }
+                let done = if c.resolved { 1 } else { 0 };
+                let text = truncate_utf8(&c.text, MAX_COMMENT_BYTES);
+                let _ = write!(
+                    s,
+                    " Done=\"{done}\" X=\"{x}\" Y=\"{y}\">{}</CommentEntry>",
+                    esc(text),
+                );
+            }
+            s.push_str("</CommentList>");
+        }
+        s.push_str("</Comments>");
         s
     }
 
@@ -1916,4 +1992,15 @@ fn mime_of_ext(ext: &str) -> &'static str {
         "wmf" => "image/x-wmf",
         _ => "application/octet-stream",
     }
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
