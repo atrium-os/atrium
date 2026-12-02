@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use officina_diagram::boolean::BoolOp;
 use officina_diagram::layout::{
     AlignMode, DistributeAxis, LayoutAlgorithm, LayoutDir, LayoutOptions, MatchSizeMode,
 };
@@ -62,6 +63,7 @@ pub enum Cmd {
     ExportPdf,
     ExportMermaid,
     ExportDot,
+    ExportDrawio,
     Print,
     LoadStencil,
     InsertPicture,
@@ -86,6 +88,14 @@ pub enum Cmd {
     ToolConnectorCurved,
     ToolText,
     ToolPan,
+    ToolPen,
+    ToggleVertexEdit,
+    ToolDimension,
+    BoolUnion,
+    BoolSubtract,
+    BoolIntersect,
+    BoolExclude,
+    BoolFragment,
     InsertRect,
     InsertRoundRect,
     InsertEllipse,
@@ -192,6 +202,8 @@ pub struct DiagramApp {
     pub format_painter_armed: Rc<Cell<bool>>,
     pub renaming_page: Rc<Cell<Option<usize>>>,
     pub page_rename_text: Mutable<TextEdit>,
+    pub renaming_layer: Rc<Cell<Option<u32>>>,
+    pub layer_rename_text: Mutable<TextEdit>,
     pub notes_dismissed: Rc<Cell<bool>>,
     pub stencils: Rc<RefCell<Vec<Stencil>>>,
     pub stencil_search: Mutable<TextEdit>,
@@ -233,6 +245,7 @@ impl DiagramApp {
         let password = Mutable::with_dirty(PasswordBar::default(), dirty.clone());
         let password_text = Mutable::with_dirty(TextEdit::new(""), dirty.clone());
         let page_rename_text = Mutable::with_dirty(TextEdit::new(""), dirty.clone());
+        let layer_rename_text = Mutable::with_dirty(TextEdit::new(""), dirty.clone());
         let inspector_state = InspectorState::new(dirty.clone());
         let find_state = FindState::new(dirty.clone());
         let closing = Mutable::with_dirty(false, dirty.clone());
@@ -259,6 +272,8 @@ impl DiagramApp {
             format_painter_armed: Rc::new(Cell::new(false)),
             renaming_page: Rc::new(Cell::new(None)),
             page_rename_text,
+            renaming_layer: Rc::new(Cell::new(None)),
+            layer_rename_text,
             notes_dismissed: Rc::new(Cell::new(false)),
             stencils: Rc::new(RefCell::new(packs)),
             stencil_search,
@@ -294,6 +309,7 @@ impl DiagramApp {
         self.doc_key.set(NEXT_DOC_KEY.fetch_add(1, Ordering::Relaxed));
         self.display_cache.borrow_mut().invalidate();
         self.renaming_page.set(None);
+        self.renaming_layer.set(None);
         self.inspector_state.borrow_mut().clear_edits();
         self.find.borrow_mut().close();
         self.format_painter_armed.set(false);
@@ -304,6 +320,10 @@ impl DiagramApp {
             cv.selected.clear();
             cv.editing_group = None;
             cv.text_edit = None;
+            cv.active_vertex = None;
+            if cv.tool == Tool::VertexEdit {
+                cv.tool = Tool::Select;
+            }
             if let Some(p) = self.doc.borrow().current_page() {
                 cv.camera.fit_page(p.width_in, p.height_in);
             }
@@ -383,6 +403,7 @@ impl DiagramApp {
             | Cmd::ExportPdf
             | Cmd::ExportMermaid
             | Cmd::ExportDot
+            | Cmd::ExportDrawio
             | Cmd::Print
             | Cmd::LoadStencil
             | Cmd::InsertPicture
@@ -491,38 +512,93 @@ impl DiagramApp {
                 self.changed();
             }
             Cmd::ToolSelect => {
-                self.canvas.borrow_mut().tool = Tool::Select;
+                let mut cv = self.canvas.borrow_mut();
+                cv.tool = Tool::Select;
+                cv.active_vertex = None;
+                drop(cv);
                 self.changed();
             }
             Cmd::ToolConnectorOrtho => {
-                self.canvas.borrow_mut().tool = Tool::Connector {
+                let mut cv = self.canvas.borrow_mut();
+                cv.tool = Tool::Connector {
                     style: RouteStyle::RightAngle,
                     ext: LineRouteExt::Straight,
                 };
+                cv.active_vertex = None;
+                drop(cv);
                 self.changed();
             }
             Cmd::ToolConnectorStraight => {
-                self.canvas.borrow_mut().tool = Tool::Connector {
+                let mut cv = self.canvas.borrow_mut();
+                cv.tool = Tool::Connector {
                     style: RouteStyle::Straight,
                     ext: LineRouteExt::Straight,
                 };
+                cv.active_vertex = None;
+                drop(cv);
                 self.changed();
             }
             Cmd::ToolConnectorCurved => {
-                self.canvas.borrow_mut().tool = Tool::Connector {
+                let mut cv = self.canvas.borrow_mut();
+                cv.tool = Tool::Connector {
                     style: RouteStyle::RightAngle,
                     ext: LineRouteExt::Curved,
                 };
+                cv.active_vertex = None;
+                drop(cv);
                 self.changed();
             }
             Cmd::ToolText => {
-                self.canvas.borrow_mut().tool = Tool::Text;
+                let mut cv = self.canvas.borrow_mut();
+                cv.tool = Tool::Text;
+                cv.active_vertex = None;
+                drop(cv);
                 self.changed();
             }
             Cmd::ToolPan => {
-                self.canvas.borrow_mut().tool = Tool::Pan;
+                let mut cv = self.canvas.borrow_mut();
+                cv.tool = Tool::Pan;
+                cv.active_vertex = None;
+                drop(cv);
                 self.changed();
             }
+            Cmd::ToolPen => {
+                let mut cv = self.canvas.borrow_mut();
+                cv.tool = Tool::Pen;
+                cv.active_vertex = None;
+                drop(cv);
+                self.changed();
+            }
+            Cmd::ToggleVertexEdit => {
+                let mut cv = self.canvas.borrow_mut();
+                if cv.tool == Tool::VertexEdit {
+                    cv.tool = Tool::Select;
+                    cv.active_vertex = None;
+                } else if cv.selected.len() == 1 {
+                    cv.tool = Tool::VertexEdit;
+                    cv.active_vertex = None;
+                } else {
+                    drop(cv);
+                    self.doc.borrow_mut().status =
+                        "Select a single shape to edit vertices.".into();
+                    self.changed();
+                    return;
+                }
+                drop(cv);
+                self.changed();
+            }
+            Cmd::ToolDimension => {
+                let mut cv = self.canvas.borrow_mut();
+                cv.tool = Tool::Dimension;
+                cv.active_vertex = None;
+                drop(cv);
+                self.changed();
+            }
+            Cmd::BoolUnion => self.run_boolean(BoolOp::Union),
+            Cmd::BoolSubtract => self.run_boolean(BoolOp::Subtract),
+            Cmd::BoolIntersect => self.run_boolean(BoolOp::Intersect),
+            Cmd::BoolExclude => self.run_boolean(BoolOp::Exclude),
+            Cmd::BoolFragment => self.run_boolean(BoolOp::Fragment),
             Cmd::InsertRect => self.insert_centered_shape(QuickShapeKind::Rectangle),
             Cmd::InsertRoundRect => self.insert_centered_shape(QuickShapeKind::RoundedRect),
             Cmd::InsertEllipse => self.insert_centered_shape(QuickShapeKind::Ellipse),
@@ -711,10 +787,15 @@ impl DiagramApp {
             cv.selected.clear();
             cv.editing_group = None;
         }
+        cv.active_vertex = None;
+        if cv.tool == Tool::VertexEdit && cv.selected.len() != 1 {
+            cv.tool = Tool::Select;
+        }
         drop(cv);
         drop(doc);
         self.inspector_state.borrow_mut().clear_edits();
         self.renaming_page.set(None);
+        self.renaming_layer.set(None);
     }
 
     pub fn set_zoom(&self, z: f64) {
@@ -841,6 +922,29 @@ impl DiagramApp {
         }
     }
 
+    /// Runs a 2D planar Boolean operation (`Union`, `Subtract`, `Intersect`, `Exclude`,
+    /// or `Fragment`) on the current selection and selects the resulting shape(s).
+    pub fn run_boolean(&self, op: BoolOp) {
+        let sel = self.canvas.borrow().selected.clone();
+        let res = self.doc.borrow_mut().boolean_shapes(&sel, op);
+        match res {
+            Ok(new_ids) => {
+                let mut cv = self.canvas.borrow_mut();
+                cv.selected = new_ids;
+                cv.active_vertex = None;
+                if cv.tool == Tool::VertexEdit {
+                    cv.tool = Tool::Select;
+                }
+                drop(cv);
+                self.changed();
+            }
+            Err(e) => {
+                self.doc.borrow_mut().status = format!("Boolean op failed: {e}");
+                self.changed();
+            }
+        }
+    }
+
     pub fn run_dock_action(&self, action: DockAction) {
         match action {
             DockAction::SwitchTab(tab) => {
@@ -885,6 +989,34 @@ impl DiagramApp {
                     .map_or(0, |p| p.layers.len());
                 let _ = stencil_dock::add_layer(&mut self.doc.borrow_mut(), format!("Layer {}", count + 1));
             }
+            DockAction::BeginRenameLayer(lid) => {
+                if let Some(name) = self
+                    .doc
+                    .borrow()
+                    .current_page()
+                    .and_then(|p| p.layers.iter().find(|l| l.id == lid))
+                    .map(|l| l.name.clone())
+                {
+                    self.layer_rename_text.set(TextEdit::new(&name));
+                    self.renaming_layer.set(Some(lid));
+                }
+            }
+            DockAction::RenameLayerTo(lid, new_name) => {
+                self.renaming_layer.set(None);
+                let _ = stencil_dock::rename_layer(&mut self.doc.borrow_mut(), lid, &new_name);
+            }
+            DockAction::CancelRenameLayer => {
+                self.renaming_layer.set(None);
+            }
+            DockAction::DeleteLayer(lid) => {
+                if self.renaming_layer.get() == Some(lid) {
+                    self.renaming_layer.set(None);
+                }
+                let _ = stencil_dock::delete_layer(&mut self.doc.borrow_mut(), lid);
+            }
+            DockAction::ToggleLayerColor(lid) => {
+                let _ = stencil_dock::toggle_layer_color(&mut self.doc.borrow_mut(), lid);
+            }
             DockAction::ToggleLayerVisible(lid)
             | DockAction::ToggleLayerLock(lid)
             | DockAction::ToggleLayerPrint(lid)
@@ -912,11 +1044,16 @@ impl DiagramApp {
             DockAction::SelectPage(idx) => {
                 self.doc.borrow_mut().select_page(idx);
                 self.renaming_page.set(None);
+                self.renaming_layer.set(None);
                 self.inspector_state.borrow_mut().clear_edits();
                 let mut cv = self.canvas.borrow_mut();
                 cv.selected.clear();
                 cv.editing_group = None;
                 cv.text_edit = None;
+                cv.active_vertex = None;
+                if cv.tool == Tool::VertexEdit {
+                    cv.tool = Tool::Select;
+                }
                 if let Some(p) = self.doc.borrow().current_page() {
                     cv.camera.fit_page(p.width_in, p.height_in);
                 }
@@ -924,8 +1061,14 @@ impl DiagramApp {
             DockAction::AddPage => {
                 stencil_dock::add_page(&mut self.doc.borrow_mut());
                 self.renaming_page.set(None);
+                self.renaming_layer.set(None);
                 self.inspector_state.borrow_mut().clear_edits();
-                self.canvas.borrow_mut().selected.clear();
+                let mut cv = self.canvas.borrow_mut();
+                cv.selected.clear();
+                cv.active_vertex = None;
+                if cv.tool == Tool::VertexEdit {
+                    cv.tool = Tool::Select;
+                }
             }
             DockAction::RenamePage(idx) => {
                 let name = self
@@ -1066,6 +1209,10 @@ impl DiagramApp {
     }
 
     pub fn run_inspector_action(&self, action: InspectorAction) {
+        if let InspectorAction::Boolean(op) = action {
+            self.run_boolean(op);
+            return;
+        }
         let is_fit_page = matches!(action, InspectorAction::FitPageToContent);
         let sel = self.canvas.borrow().selected.clone();
         let mut ss = self.shapesheet_open.get();
@@ -1534,6 +1681,8 @@ impl DiagramApp {
                     self.changed();
                 } else if self.renaming_page.take().is_some() {
                     self.changed();
+                } else if self.renaming_layer.take().is_some() {
+                    self.changed();
                 } else if self.inspector_state.borrow().is_editing() {
                     self.inspector_state.borrow_mut().clear_edits();
                     self.changed();
@@ -1542,7 +1691,26 @@ impl DiagramApp {
                 }
             }
             Key::Delete | Key::Backspace => {
-                self.run_cmd(Cmd::DeleteSelected);
+                let in_vertex_with_active = {
+                    let cv = self.canvas.borrow();
+                    cv.tool == Tool::VertexEdit && cv.active_vertex.is_some()
+                };
+                if in_vertex_with_active {
+                    let res = self
+                        .canvas
+                        .borrow_mut()
+                        .delete_active_vertex(&mut self.doc.borrow_mut());
+                    match res {
+                        Ok(true) => self.changed(),
+                        Ok(false) => {}
+                        Err(msg) => {
+                            self.doc.borrow_mut().status = format!("Cannot delete vertex: {msg}");
+                            self.changed();
+                        }
+                    }
+                } else {
+                    self.run_cmd(Cmd::DeleteSelected);
+                }
             }
             Key::Enter => {
                 let sel = self.canvas.borrow().selected.clone();
@@ -1591,8 +1759,22 @@ impl DiagramApp {
                 _ => {}
             },
             Key::Char if !cmd => match chars.to_ascii_lowercase().as_str() {
-                "v" => self.run_cmd(Cmd::ToolSelect),
+                "v" => {
+                    let (tool, sel_len) = {
+                        let cv = self.canvas.borrow();
+                        (cv.tool, cv.selected.len())
+                    };
+                    if tool == Tool::VertexEdit {
+                        self.run_cmd(Cmd::ToolSelect);
+                    } else if tool == Tool::Select && sel_len == 1 {
+                        self.run_cmd(Cmd::ToggleVertexEdit);
+                    } else {
+                        self.run_cmd(Cmd::ToolSelect);
+                    }
+                }
                 "c" => self.run_cmd(Cmd::ToolConnectorOrtho),
+                "p" => self.run_cmd(Cmd::ToolPen),
+                "d" => self.run_cmd(Cmd::ToolDimension),
                 "t" => self.run_cmd(Cmd::ToolText),
                 "h" => self.run_cmd(Cmd::ToolPan),
                 "m" => self.run_cmd(Cmd::ToggleMinimap),
@@ -1667,34 +1849,37 @@ impl View for DiagramApp {
         let paint_active = self.format_painter_armed.get();
         let find_open = self.find.borrow().open;
         let toolbar_items: &[(&str, f32, Cmd, bool)] = &[
-            ("Open", 50.0, Cmd::Open, false),
-            ("Save", 50.0, Cmd::Save, false),
-            ("Undo", 50.0, Cmd::Undo, false),
-            ("Redo", 50.0, Cmd::Redo, false),
-            ("Select", 54.0, Cmd::ToolSelect, active_tool == Tool::Select),
+            ("Open", 44.0, Cmd::Open, false),
+            ("Save", 44.0, Cmd::Save, false),
+            ("Undo", 44.0, Cmd::Undo, false),
+            ("Redo", 44.0, Cmd::Redo, false),
+            ("Select", 48.0, Cmd::ToolSelect, active_tool == Tool::Select),
             (
                 "Conn",
-                50.0,
+                44.0,
                 Cmd::ToolConnectorOrtho,
                 matches!(active_tool, Tool::Connector { .. }),
             ),
-            ("Rect", 46.0, Cmd::InsertRect, false),
-            ("Text", 46.0, Cmd::ToolText, active_tool == Tool::Text),
-            ("Paint", 48.0, Cmd::FormatPainter, paint_active),
-            ("Group", 54.0, Cmd::Group, false),
-            ("Align", 50.0, Cmd::AlignLeft, false),
-            ("Layout", 54.0, Cmd::LayoutTopDown, false),
-            ("Tree", 44.0, Cmd::LayoutOrgTree, false),
-            ("Net", 40.0, Cmd::LayoutNetwork, false),
-            ("FitPg", 46.0, Cmd::FitPageToContent, false),
-            ("Front", 50.0, Cmd::BringToFront, false),
-            ("-", 26.0, Cmd::ZoomOut, false),
-            ("+", 26.0, Cmd::ZoomIn, false),
-            ("Fit", 38.0, Cmd::ZoomFit, false),
-            ("Find", 44.0, Cmd::ToggleFind, find_open),
-            ("SVG", 44.0, Cmd::ExportSvg, false),
-            ("Print", 50.0, Cmd::Print, false),
-            ("Cmd+K", 60.0, Cmd::TogglePalette, false),
+            ("Pen", 38.0, Cmd::ToolPen, active_tool == Tool::Pen),
+            ("Dim", 38.0, Cmd::ToolDimension, active_tool == Tool::Dimension),
+            ("Vert", 40.0, Cmd::ToggleVertexEdit, active_tool == Tool::VertexEdit),
+            ("Rect", 42.0, Cmd::InsertRect, false),
+            ("Text", 42.0, Cmd::ToolText, active_tool == Tool::Text),
+            ("Paint", 44.0, Cmd::FormatPainter, paint_active),
+            ("Group", 48.0, Cmd::Group, false),
+            ("Align", 44.0, Cmd::AlignLeft, false),
+            ("Layout", 48.0, Cmd::LayoutTopDown, false),
+            ("Tree", 40.0, Cmd::LayoutOrgTree, false),
+            ("Net", 36.0, Cmd::LayoutNetwork, false),
+            ("FitPg", 42.0, Cmd::FitPageToContent, false),
+            ("Front", 44.0, Cmd::BringToFront, false),
+            ("-", 24.0, Cmd::ZoomOut, false),
+            ("+", 24.0, Cmd::ZoomIn, false),
+            ("Fit", 34.0, Cmd::ZoomFit, false),
+            ("Find", 40.0, Cmd::ToggleFind, find_open),
+            ("SVG", 38.0, Cmd::ExportSvg, false),
+            ("Print", 44.0, Cmd::Print, false),
+            ("Cmd+K", 54.0, Cmd::TogglePalette, false),
         ];
 
         let mut tx = 8.0;
@@ -1776,6 +1961,10 @@ impl View for DiagramApp {
             let doc_ref = self.doc.borrow();
             let actions = self.ui_actions.clone();
             let dirty = self.dirty_flag.clone();
+            let renaming_layer = self
+                .renaming_layer
+                .get()
+                .map(|lid| (lid, self.layer_rename_text.clone()));
             stencil_dock::render_dock(
                 ctx,
                 dock_rect,
@@ -1784,6 +1973,7 @@ impl View for DiagramApp {
                 self.active_pack.get(),
                 self.stencil_search.clone(),
                 doc_ref.current_page(),
+                renaming_layer,
                 move |da| {
                     actions
                         .lock()
@@ -1887,6 +2077,7 @@ impl View for DiagramApp {
             || self.password.get_cloned().open
             || ui.asking
             || self.renaming_page.get().is_some()
+            || self.renaming_layer.get().is_some()
             || self.inspector_state.borrow().is_editing();
         if !modal_or_inline_editing {
             ctx.autofocus(canvas_node);
@@ -1897,6 +2088,9 @@ impl View for DiagramApp {
                 let mut cleared_inline = false;
                 if matches!(phase, pergola::interaction::DragPhase::Start) {
                     if app_drag.renaming_page.take().is_some() {
+                        cleared_inline = true;
+                    }
+                    if app_drag.renaming_layer.take().is_some() {
                         cleared_inline = true;
                     }
                     let mut ist = app_drag.inspector_state.borrow_mut();

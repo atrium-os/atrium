@@ -7,15 +7,16 @@
 # read-only VirtIO stage tar (never execve off a host share), verifies:
 #   1. Capsicum-sandboxed `officina-convert` on .vsdx, .vssx, .vsdm (inert VBA
 #      preserved), .vdx (inert <VBProjectData> reported), .vsd v11 binary OLE2
-#      (LZSS-compressed + inert VBA storage reported), .odg, .svg, .mmd
-#      (Mermaid), and .dot (Graphviz DOT);
+#      (LZSS-compressed + inert VBA storage reported), .odg, .drawio
+#      (compressed multi-page mxfile), .svg, .mmd (Mermaid), and .dot (Graphviz DOT);
 #   2. Adversarial hostile inputs rejected cleanly (zip bomb, XML DTD, SVG
 #      <use> billion-laughs);
-#   3. Cross-compiled `officina-diagram` unit/D1/D2/layout_tests/fields_and_code_tests
-#      + release `scale_bench` test binaries natively on FreeBSD 16 arm64;
+#   3. Cross-compiled `officina-diagram` unit/D1/D2/layout_tests/fields_and_code_tests/
+#      pro_vector_tests + release `scale_bench` test binaries natively on FreeBSD 16 arm64;
 #   4. Headless `frescod` + `atrium-diagram` live smoke render (1280x720) of a
-#      rich Wave 4 2-page architecture diagram (visible bottom Page Tabs +
-#      Status Bar + Canvas Mini-map, live <fld> background title block,
+#      rich Wave 5 2-page architecture diagram (visible bottom Page Tabs +
+#      Status Bar + Canvas Mini-map, live <fld> Architectural Dimension Line
+#      above the Swimlane using DIMFORMAT(...), live <fld> background title block,
 #      QuickStyle theme-matrix shape resolved against theme1.xml, Swimlane
 #      container, linear gradients, orthogonal & curved connectors with
 #      arrowheads & line jump, rotated 20° semi-transparent embedded PNG badge
@@ -67,14 +68,14 @@ if [ ! -x "$LLVM_NM" ]; then
     LLVM_NM="$(command -v nm || true)"
 fi
 
-# 24 checks:
+# 26 checks:
 #   1 prereqs + 1 parser-in-core symbol check
-#   + 9 Capsicum converter round-trips (vsdx, vssx, vsdm, vdx, vsd, odg, svg, mmd, dot)
+#   + 10 Capsicum converter round-trips (vsdx, vssx, vsdm, vdx, vsd, odg, drawio, svg, mmd, dot)
 #   + 3 adversarial converter checks (zipbomb, dtd, svg-use-bomb)
-#   + 6 FreeBSD guest officina-diagram test suites (unit, d1_tests, d2_tests, layout_tests, fields_and_code_tests, release scale_bench)
+#   + 7 FreeBSD guest officina-diagram test suites (unit, d1_tests, d2_tests, layout_tests, fields_and_code_tests, pro_vector_tests, release scale_bench)
 #   + 2 headless frescod + atrium-diagram smoke render & host PNG verification (>= 16 colors)
 #   + 1 PSCI SYSTEM_OFF poweroff + 1 disposable clone cleanup
-gate_begin diagram-vm-check 24
+gate_begin diagram-vm-check 26
 
 [ -x "$VAAHANA_BIN" ] || gate_abort "VAAHANA_BIN missing or not executable: $VAAHANA_BIN"
 [ -f "$VAAHANA_UEFI" ] || gate_abort "VAAHANA_UEFI missing: $VAAHANA_UEFI"
@@ -95,7 +96,7 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
         || gate_abort "cross-build atrium-diagram ($RUST_TARGET)"
     (cd "$ROOT/frescod" && cargo build --offline --release --target "$RUST_TARGET" --bin frescod) \
         || gate_abort "cross-build frescod ($RUST_TARGET)"
-    (cd "$ROOT/officina-diagram" && cargo test --offline --no-run --features png --target "$RUST_TARGET" --lib --test d1_tests --test d2_tests --test layout_tests --test fields_and_code_tests --message-format=json-render-diagnostics > "$EVIDENCE_DIR/officina-diagram-tests.json") \
+    (cd "$ROOT/officina-diagram" && cargo test --offline --no-run --features png --target "$RUST_TARGET" --lib --test d1_tests --test d2_tests --test layout_tests --test fields_and_code_tests --test pro_vector_tests --message-format=json-render-diagnostics > "$EVIDENCE_DIR/officina-diagram-tests.json") \
         || gate_abort "cross-build officina-diagram tests ($RUST_TARGET)"
     (cd "$ROOT/officina-diagram" && cargo test --offline --release --no-run --features png --target "$RUST_TARGET" --test scale_bench --message-format=json-render-diagnostics > "$EVIDENCE_DIR/officina-diagram-scale-bench.json") \
         || gate_abort "cross-build officina-diagram release scale_bench ($RUST_TARGET)"
@@ -149,6 +150,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import urllib.parse
 import zipfile
 import zlib
 
@@ -467,6 +469,36 @@ def make_vsdx_bytes(kind="vsdx", include_vba=False):
                 f'<Cell N="LineColor" V="0" F="THEMEGUARD(THEMEVAL(&quot;LineColor&quot;))"/>'
                 f'<Cell N="LineWeight" V="0.02"/>'
                 f"{rect_geom}<Text>QuickStyle Theme</Text></Shape>"
+                # Wave 5 live Architectural Dimension Line above PlatformSwimlane (7.50 in live DIMFORMAT <fld> + double arrows + extension ticks).
+                f'<Shape ID="11" Name="SwimlaneWidthDim" Type="Shape">'
+                f'<Cell N="PinX" V="5.5"/><Cell N="PinY" V="7.85"/><Cell N="Width" V="7.5"/><Cell N="Height" V="0"/>'
+                f'<Cell N="LocPinX" V="3.75"/><Cell N="LocPinY" V="0"/><Cell N="Angle" V="0"/>'
+                f'<Cell N="BeginX" V="1.75"/><Cell N="BeginY" V="7.55"/><Cell N="EndX" V="9.25"/><Cell N="EndY" V="7.55"/>'
+                f'<Cell N="ObjType" V="0"/><Cell N="ShapeRouteStyle" V="2"/><Cell N="ConLineRouteExt" V="1"/>'
+                f'<Cell N="BeginArrow" V="4"/><Cell N="EndArrow" V="4"/><Cell N="BeginArrowSize" V="2"/><Cell N="EndArrowSize" V="2"/>'
+                f'<Cell N="LineColor" V="#0F172A"/><Cell N="LineWeight" V="0.015"/>'
+                f'<Cell N="TextBkgnd" V="#FFFFFF"/>'
+                f'<Cell N="TxtPinX" V="3.75"/><Cell N="TxtPinY" V="0"/><Cell N="TxtLocPinX" V="0.6"/><Cell N="TxtLocPinY" V="0.11"/>'
+                f'<Cell N="TxtWidth" V="1.2"/><Cell N="TxtHeight" V="0.22"/>'
+                f'<Section N="User">'
+                f'<Row N="DimKind"><Cell N="Value" V="Horizontal" U="STR"/></Row>'
+                f'<Row N="DimUnit"><Cell N="Value" V="Inches" U="STR"/></Row>'
+                f'<Row N="DimOffset"><Cell N="Value" V="0.3"/></Row>'
+                f"</Section>"
+                f'<Section N="Field">'
+                f'<Row IX="0"><Cell N="Value" V="STALE" F="DIMFORMAT(ABS(EndX-BeginX)*(IF(ThePage!DrawingScale&gt;0,ThePage!DrawingScale,1)/IF(ThePage!PageScale&gt;0,ThePage!PageScale,1)),User.DimUnit)" U="STR"/></Row>'
+                f"</Section>"
+                f'<Section N="Geometry" IX="0"><Cell N="NoFill" V="1"/>'
+                f'<Row T="MoveTo" IX="1"><Cell N="X" V="0"/><Cell N="Y" V="0"/></Row>'
+                f'<Row T="LineTo" IX="2"><Cell N="X" V="7.5"/><Cell N="Y" V="0"/></Row>'
+                f"</Section>"
+                f'<Section N="Geometry" IX="1"><Cell N="NoFill" V="1"/>'
+                f'<Row T="MoveTo" IX="1"><Cell N="X" V="0"/><Cell N="Y" V="-0.27"/></Row>'
+                f'<Row T="LineTo" IX="2"><Cell N="X" V="0"/><Cell N="Y" V="0.08"/></Row>'
+                f'<Row T="MoveTo" IX="3"><Cell N="X" V="7.5"/><Cell N="Y" V="-0.27"/></Row>'
+                f'<Row T="LineTo" IX="4"><Cell N="X" V="7.5"/><Cell N="Y" V="0.08"/></Row>'
+                f"</Section>"
+                f'<Text><fld IX="0"/></Text></Shape>'
                 f"</Shapes></PageContents>",
             )
             z.writestr(
@@ -884,6 +916,45 @@ def make_odg_bytes():
     return buf.getvalue()
 
 
+def make_drawio_bytes():
+    """Synthesizes a valid compressed (base64 + raw-deflate + URL-encoded) multi-page .drawio mxfile."""
+    def compress_model(model_xml):
+        quoted = urllib.parse.quote(model_xml, safe="").encode("utf-8")
+        comp = zlib.compressobj(level=9, method=zlib.DEFLATED, wbits=-15)
+        raw = comp.compress(quoted) + comp.flush()
+        return base64.b64encode(raw).decode("ascii")
+
+    page1_xml = (
+        '<mxGraphModel dx="1000" dy="600" grid="1" gridSize="10" page="1" pageScale="1" pageWidth="1056" pageHeight="816">'
+        "<root>"
+        '<mxCell id="0"/>'
+        '<mxCell id="1" parent="0"/>'
+        '<mxCell id="2" value="Atrium Ingress" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dbeafe;strokeColor=#2563eb;" vertex="1" parent="1">'
+        '<mxGeometry x="96" y="144" width="168" height="72" as="geometry"/></mxCell>'
+        '<mxCell id="3" value="Portcullis Policy" style="rhombus;whiteSpace=wrap;html=1;fillColor=#fef3c7;strokeColor=#d97706;" vertex="1" parent="1">'
+        '<mxGeometry x="384" y="132" width="144" height="96" as="geometry"/></mxCell>'
+        '<mxCell id="4" value="TLS" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;strokeColor=#1e293b;" edge="1" parent="1" source="2" target="3">'
+        '<mxGeometry relative="1" as="geometry"/></mxCell>'
+        "</root></mxGraphModel>"
+    )
+    page2_xml = (
+        '<mxGraphModel dx="1000" dy="600" grid="1" gridSize="10" page="1" pageScale="1" pageWidth="1056" pageHeight="816">'
+        "<root>"
+        '<mxCell id="0"/>'
+        '<mxCell id="1" parent="0"/>'
+        '<mxCell id="10" value="Tessera CAS" style="shape=cylinder3;whiteSpace=wrap;html=1;fillColor=#dcfce7;strokeColor=#16a34a;" vertex="1" parent="1">'
+        '<mxGeometry x="192" y="144" width="120" height="120" as="geometry"/></mxCell>'
+        "</root></mxGraphModel>"
+    )
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<mxfile host="Atrium VM Gate" compressed="true">\n'
+        f'  <diagram id="page-1" name="Topology">{compress_model(page1_xml)}</diagram>\n'
+        f'  <diagram id="page-2" name="Storage">{compress_model(page2_xml)}</diagram>\n'
+        "</mxfile>\n"
+    ).encode("utf-8")
+
+
 def make_svg_bytes():
     return (
         b'<?xml version="1.0" encoding="UTF-8"?>'
@@ -1014,6 +1085,7 @@ d1_bin = test_exes[("test", "d1_tests")]
 d2_bin = test_exes[("test", "d2_tests")]
 layout_bin = test_exes[("test", "layout_tests")]
 fields_code_bin = test_exes[("test", "fields_and_code_tests")]
+pro_vector_bin = test_exes[("test", "pro_vector_tests")]
 scale_bin = scale_exes[("test", "scale_bench")]
 
 try:
@@ -1027,6 +1099,7 @@ try:
             ("officina_diagram_d2", d2_bin),
             ("officina_diagram_layout", layout_bin),
             ("officina_diagram_fields_code", fields_code_bin),
+            ("officina_diagram_pro_vector", pro_vector_bin),
             ("officina_diagram_scale_bench", scale_bin),
         ]
         with tarfile.open(STAGE_TAR, "w") as tf:
@@ -1044,6 +1117,7 @@ try:
                 "fixtures/sample.vdx": make_vdx_bytes(),
                 "fixtures/sample.vsd": make_vsd_bytes(),
                 "fixtures/sample.odg": make_odg_bytes(),
+                "fixtures/sample.drawio": make_drawio_bytes(),
                 "fixtures/sample.svg": make_svg_bytes(),
                 "fixtures/sample.mmd": make_mmd_bytes(),
                 "fixtures/sample.dot": make_dot_bytes(),
@@ -1119,7 +1193,7 @@ try:
             raise RuntimeError(f"stage extract failed: {st}")
         send_cmd(proc, reader, "if [ -d /root/diagram-gate/fonts ]; then cp /root/diagram-gate/fonts/*.ttf /usr/local/share/fonts/ibm-plex/ 2>/dev/null || true; fi", "FONTS", 30)
 
-        # 1-9: Capsicum-sandboxed officina-convert round-trips (including .vdx, binary .vsd, Mermaid .mmd, Graphviz .dot).
+        # 1-10: Capsicum-sandboxed officina-convert round-trips (including .vdx, binary .vsd, .drawio, Mermaid .mmd, Graphviz .dot).
         conv_cases = [
             ("guest_convert_vsdx", "vsdx", "sample.vsdx", "out-vsdx.odiagram", "0400", "", False),
             ("guest_convert_vssx", "vssx", "sample.vssx", "out-vssx.ostencil", "0500", "", False),
@@ -1127,6 +1201,7 @@ try:
             ("guest_convert_vdx", "vdx", "sample.vdx", "out-vdx.odiagram", "0400", "", True),
             ("guest_convert_vsd", "vsd", "sample.vsd", "out-vsd.odiagram", "0400", "", True),
             ("guest_convert_odg", "odg", "sample.odg", "out-odg.odiagram", "0400", "", False),
+            ("guest_convert_drawio", "drawio", "sample.drawio", "out-drawio.odiagram", "0400", "", False),
             ("guest_convert_svg", "svg", "sample.svg", "out-svg.odiagram", "0400", "", False),
             ("guest_convert_mmd", "mmd", "sample.mmd", "out-mmd.odiagram", "0400", "", False),
             ("guest_convert_dot", "dot", "sample.dot", "out-dot.odiagram", "0400", "", False),
@@ -1188,13 +1263,14 @@ try:
                 ok_adv = (rc == 1 and err_lines >= 1) or (rc == 0 and note_lines >= 1 and done_lines >= 1)
                 rows.append((label, 0 if ok_adv else 1, f"rc={rc} err_lines={err_lines} note_lines={note_lines} bounded without silent drop"))
 
-        # 13-18: Cross-compiled FreeBSD arm64 officina-diagram test binaries (incl. layout, fields_and_code, release scale_bench).
+        # 14-20: Cross-compiled FreeBSD arm64 officina-diagram test binaries (incl. layout, fields_and_code, pro_vector, release scale_bench).
         test_suites = [
             ("guest_officina_diagram_unit", "officina_diagram_unit", ""),
             ("guest_officina_diagram_d1", "officina_diagram_d1", ""),
             ("guest_officina_diagram_d2", "officina_diagram_d2", ""),
             ("guest_officina_diagram_layout", "officina_diagram_layout", ""),
             ("guest_officina_diagram_fields_code", "officina_diagram_fields_code", ""),
+            ("guest_officina_diagram_pro_vector", "officina_diagram_pro_vector", ""),
             ("guest_officina_diagram_scale_bench", "officina_diagram_scale_bench", "--nocapture"),
         ]
         for idx, (label, bin_name, extra_args) in enumerate(test_suites):

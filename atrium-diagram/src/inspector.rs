@@ -9,6 +9,7 @@
 //! Shape Data (`Property`) Add/Edit/Remove CRUD, and a collapsible ShapeSheet
 //! cell viewer/formula editor drawer with live reactive recalculation.
 
+use officina_diagram::boolean::BoolOp;
 use officina_diagram::layout::{
     AlignMode, DistributeAxis, LayoutAlgorithm, LayoutDir, LayoutOptions, MatchSizeMode,
 };
@@ -133,6 +134,7 @@ pub enum InspectorAction {
     Distribute(DistributeAxis),
     MatchSize(MatchSizeMode),
     FitPageToContent,
+    Boolean(BoolOp),
 }
 
 /// Returns the next curated Visio arrowhead id in `0..=45` after `cur`.
@@ -570,6 +572,15 @@ pub fn apply_action(
         InspectorAction::MatchSize(mode) => {
             return doc.match_size(selected, *mode);
         }
+        InspectorAction::Boolean(op) => {
+            return match doc.boolean_shapes(selected, *op) {
+                Ok(_) => true,
+                Err(e) => {
+                    doc.status = format!("Boolean op failed: {e}");
+                    true
+                }
+            };
+        }
         _ => {}
     }
 
@@ -898,7 +909,8 @@ pub fn apply_action(
             | InspectorAction::Align(_)
             | InspectorAction::Distribute(_)
             | InspectorAction::MatchSize(_)
-            | InspectorAction::FitPageToContent => {}
+            | InspectorAction::FitPageToContent
+            | InspectorAction::Boolean(_) => {}
         }
     }
 
@@ -1314,6 +1326,46 @@ pub fn render_inspector(
                 .on_click(move || e(InspectorAction::MatchSize(mode)))
                 .render(ctx);
         }
+        y += 34.0;
+    }
+
+    // 2c. 2D Boolean Operations section when 2+ shapes are selected.
+    if selected.len() >= 2 && y + 76.0 <= max_y {
+        ctx.add(Node::Text {
+            rect: Rect::new(x0, y, inner_w, 14.0),
+            content: "BOOLEAN OPS".into(),
+            style: h_style.clone(),
+        });
+        y += 16.0;
+
+        let bw3 = (inner_w - 8.0) / 3.0;
+        let row1: [(&str, BoolOp); 3] = [
+            ("Union", BoolOp::Union),
+            ("Subtract", BoolOp::Subtract),
+            ("Intersect", BoolOp::Intersect),
+        ];
+        for (i, &(lbl, op)) in row1.iter().enumerate() {
+            let e = emit.clone();
+            Button::secondary(lbl)
+                .at(x0 + i as f32 * (bw3 + 4.0), y)
+                .width(bw3)
+                .on_click(move || e(InspectorAction::Boolean(op)))
+                .render(ctx);
+        }
+        y += 30.0;
+
+        let e_ex = emit.clone();
+        Button::secondary("Exclude")
+            .at(x0, y)
+            .width(half)
+            .on_click(move || e_ex(InspectorAction::Boolean(BoolOp::Exclude)))
+            .render(ctx);
+        let e_fr = emit.clone();
+        Button::secondary("Fragment")
+            .at(x0 + half + 4.0, y)
+            .width(half)
+            .on_click(move || e_fr(InspectorAction::Boolean(BoolOp::Fragment)))
+            .render(ctx);
         y += 34.0;
     }
 

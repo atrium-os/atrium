@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 
 use officina_convert::crypt::CryptError;
+use officina_convert::drawio;
 use officina_convert::launch::ConvertError;
 use officina_convert::odg;
 use officina_convert::sealed::{self, Protection};
@@ -34,6 +35,7 @@ pub enum Format {
     Vsd,
     Vdx,
     Odg,
+    Drawio,
     Mermaid,
     Dot,
     Svg,
@@ -67,6 +69,8 @@ pub fn format_of(name: &str) -> Format {
         Format::Vdx
     } else if lower.ends_with(".odg") {
         Format::Odg
+    } else if lower.ends_with(".drawio") {
+        Format::Drawio
     } else if lower.ends_with(".mmd") {
         Format::Mermaid
     } else if lower.ends_with(".dot") {
@@ -161,6 +165,7 @@ pub fn load_with(name: &str, data: &[u8], password: Option<&str>) -> Result<Doc,
         Format::Vsd => Some("vsd"),
         Format::Vdx => Some("vdx"),
         Format::Odg => Some("odg"),
+        Format::Drawio => Some("drawio"),
         Format::Mermaid => Some("mmd"),
         Format::Dot => Some("dot"),
         Format::Svg => Some("svg"),
@@ -395,6 +400,7 @@ pub fn encode(doc: &Doc, format: Format, fonts: &dyn Fonts) -> io::Result<Vec<u8
                 None => Ok(raw),
             }
         }
+        Format::Drawio => drawio::write(&doc.diagram, Vec::new()),
         Format::Mermaid => Ok(export_page_mermaid(&doc.diagram, doc.page_idx).into_bytes()),
         Format::Dot => Ok(export_page_dot(&doc.diagram, doc.page_idx).into_bytes()),
         Format::Vsd | Format::Vdx | Format::Other => doc.stored_native(),

@@ -87,6 +87,7 @@ fn save_name(name: &str, format: Format) -> String {
         Format::Vssm => "vssm",
         Format::Vstm => "vstm",
         Format::Odg => "odg",
+        Format::Drawio => "drawio",
         Format::Mermaid => "mmd",
         Format::Dot => "dot",
         Format::Svg => "svg",
@@ -263,7 +264,7 @@ impl Run {
 
     fn published(&mut self, name: String, commit: [u8; 16], format: Format, edits: u64) {
         let mut d = self.diagram.doc.borrow_mut();
-        if matches!(format, Format::Native | Format::Vsdx | Format::Odg) {
+        if matches!(format, Format::Native | Format::Vsdx | Format::Odg | Format::Drawio) {
             d.name = name.clone();
             if d.edits == edits {
                 let _ = d.saved();
@@ -539,6 +540,7 @@ fn main() {
                 Cmd::ExportPdf => want_picker = Some(Asking::SaveAs(Format::Pdf)),
                 Cmd::ExportMermaid => want_picker = Some(Asking::SaveAs(Format::Mermaid)),
                 Cmd::ExportDot => want_picker = Some(Asking::SaveAs(Format::Dot)),
+                Cmd::ExportDrawio => want_picker = Some(Asking::SaveAs(Format::Drawio)),
                 Cmd::LoadStencil => want_picker = Some(Asking::LoadStencil),
                 Cmd::InsertPicture => want_picker = Some(Asking::InsertPicture),
                 Cmd::Print => want_print = true,
@@ -632,7 +634,7 @@ fn main() {
                             kind: Kind::File,
                             extensions: [
                                 "odiagram", "ostencil", "vsdx", "vssx", "vstx", "vsdm", "vssm",
-                                "vstm", "vsd", "vdx", "odg", "mmd", "dot", "svg",
+                                "vstm", "vsd", "vdx", "odg", "drawio", "mmd", "dot", "svg",
                             ]
                             .map(String::from)
                             .to_vec(),

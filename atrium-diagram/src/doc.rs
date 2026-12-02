@@ -14,15 +14,23 @@ use officina_convert::sealed::{self, Protection, Sealer};
 use officina_core::history::History;
 use officina_core::journal::{self, JournalWriter};
 use officina_core::wire::{Reader, Writer};
+use officina_diagram::boolean::{boolean_shapes_ops, BoolOp, BooleanError};
+use officina_diagram::dimension::{
+    create_dimension_line_ops, sync_dimension_geometry, DimensionKind, DimensionUnit, CELL_DIM_KIND,
+};
 use officina_diagram::journal::{decode_record, encode_record, JournalRecord};
 use officina_diagram::layout::{
     align_shapes_ops, auto_layout_ops, distribute_shapes_ops, fit_page_to_content_ops,
     match_size_ops, AlignMode, DistributeAxis, LayoutAlgorithm, LayoutDir, LayoutError,
     LayoutOptions, MatchSizeMode,
 };
-use officina_diagram::model::{Diagram, Page, PageId, ShapeId, Stencil};
+use officina_diagram::model::{
+    Diagram, Fill, Layer, LayerId, Page, PageId, ShapeId, Stencil, Stroke, MAX_LAYERS,
+    MAX_NAME_BYTES,
+};
 use officina_diagram::native;
 use officina_diagram::ops::{DiagramOp, LivePreview};
+use officina_diagram::path_edit::{fit_freehand_to_shape_ops, PathEditError};
 use officina_diagram::routing;
 use officina_diagram::shapesheet;
 
@@ -589,7 +597,15 @@ impl Doc {
                     let _ = officina_core::history::Op::apply(op, &mut sim);
                 }
                 let before_reroute = sim.pages[0].shapes.clone();
-                if routing::reroute_affected(&mut sim.pages[0], moved) > 0 {
+                let rerouted = routing::reroute_affected(&mut sim.pages[0], moved);
+                let mut dim_synced = false;
+                for sh in &mut sim.pages[0].shapes {
+                    if sh.cells.contains_key(CELL_DIM_KIND) {
+                        sync_dimension_geometry(sh);
+                        dim_synced = true;
+                    }
+                }
+                if rerouted > 0 || dim_synced {
                     for sh in &sim.pages[0].shapes {
                         if !sh.is_1d {
                             continue;
@@ -679,6 +695,181 @@ impl Doc {
         true
     }
 
+    /// Runs a 2D planar Boolean operation (`Union`, `Subtract`, `Intersect`, `Exclude`,
+    /// or `Fragment`) on `shape_ids` on the active page as a single atomic undoable/journaled
+    /// transaction, returning the newly inserted result shape ID(s).
+    pub fn boolean_shapes(
+        &mut self,
+        shape_ids: &[ShapeId],
+        op: BoolOp,
+    ) -> Result<Vec<ShapeId>, BooleanError> {
+        let ops = boolean_shapes_ops(&self.diagram, self.page_idx, shape_ids, op)?;
+        let new_ids: Vec<ShapeId> = ops
+            .iter()
+            .filter_map(|o| match o {
+                DiagramOp::InsertShape { shape, .. } => Some(shape.id),
+                _ => None,
+            })
+            .collect();
+        let label = match op {
+            BoolOp::Union => "Boolean: Union",
+            BoolOp::Subtract => "Boolean: Subtract",
+            BoolOp::Intersect => "Boolean: Intersect",
+            BoolOp::Exclude => "Boolean: Exclude",
+            BoolOp::Fragment => "Boolean: Fragment",
+        };
+        self.run(label, ops);
+        self.status = format!("Applied {label} ({} shape(s)).", new_ids.len());
+        Ok(new_ids)
+    }
+
+    /// Fits a freehand pointer stroke (`pts_in` in page inches) into a smooth cubic Bézier
+    /// vector shape as a single atomic undoable/journaled transaction.
+    pub fn fit_freehand_shape(
+        &mut self,
+        pts_in: &[(f64, f64)],
+        closed: bool,
+        stroke: Stroke,
+        fill: Fill,
+    ) -> Result<ShapeId, PathEditError> {
+        let (sid, ops) =
+            fit_freehand_to_shape_ops(&self.diagram, self.page_idx, pts_in, closed, stroke, fill)?;
+        self.run("Freehand Pen", ops);
+        self.status = "Added freehand Bézier path.".into();
+        Ok(sid)
+    }
+
+    /// Creates a live scaled 1D architectural dimension line between `p0_in` and `p1_in`
+    /// as a single atomic undoable/journaled transaction.
+    pub fn create_dimension_line(
+        &mut self,
+        p0_in: (f64, f64),
+        p1_in: (f64, f64),
+        offset_in: f64,
+        kind: DimensionKind,
+        unit: DimensionUnit,
+    ) -> Result<ShapeId, String> {
+        let (sid, ops) = create_dimension_line_ops(
+            &self.diagram,
+            self.page_idx,
+            p0_in,
+            p1_in,
+            offset_in,
+            kind,
+            unit,
+        )?;
+        self.run("Dimension Line", ops);
+        self.status = "Added architectural dimension line.".into();
+        Ok(sid)
+    }
+
+    /// Adds a new layer to the active page via an undoable `DiagramOp::SetLayer`.
+    pub fn add_layer(&mut self, name: impl Into<String>) -> Option<LayerId> {
+        let page = self.current_page()?;
+        if page.layers.len() >= MAX_LAYERS {
+            return None;
+        }
+        let page_id = page.id;
+        let next_lid = page.layers.iter().map(|l| l.id).max().map_or(0, |m| m + 1);
+        let raw_name = name.into();
+        let trimmed = raw_name.trim();
+        let final_name = if trimmed.is_empty() {
+            format!("Layer {}", page.layers.len() + 1)
+        } else if trimmed.len() <= MAX_NAME_BYTES {
+            trimmed.to_string()
+        } else {
+            let mut end = MAX_NAME_BYTES;
+            while end > 0 && !trimmed.is_char_boundary(end) {
+                end -= 1;
+            }
+            trimmed[..end].to_string()
+        };
+        let layer = Layer {
+            id: next_lid,
+            name: final_name,
+            ..Default::default()
+        };
+        self.run("Add Layer", vec![DiagramOp::SetLayer { page_id, layer }]);
+        Some(next_lid)
+    }
+
+    /// Renames layer `layer_id` on the active page via an undoable `DiagramOp::SetLayer`.
+    pub fn rename_layer(&mut self, layer_id: LayerId, new_name: &str) -> bool {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_NAME_BYTES {
+            return false;
+        }
+        let Some(page) = self.current_page() else {
+            return false;
+        };
+        let page_id = page.id;
+        let Some(mut layer) = page.layers.iter().find(|l| l.id == layer_id).cloned() else {
+            return false;
+        };
+        if layer.name == trimmed {
+            return false;
+        }
+        layer.name = trimmed.to_string();
+        self.run("Rename Layer", vec![DiagramOp::SetLayer { page_id, layer }]);
+        true
+    }
+
+    /// Deletes layer `layer_id` on the active page AND removes it from all shapes'
+    /// `layer_members` in a single atomic undoable/journaled transaction.
+    pub fn delete_layer(&mut self, layer_id: LayerId) -> bool {
+        let Some(page) = self.current_page() else {
+            return false;
+        };
+        if !page.layers.iter().any(|l| l.id == layer_id) {
+            return false;
+        }
+        let page_id = page.id;
+        let mut ops = Vec::new();
+        for sh in &page.shapes {
+            if sh.layer_members.contains(&layer_id) {
+                let remaining: Vec<LayerId> = sh
+                    .layer_members
+                    .iter()
+                    .copied()
+                    .filter(|&id| id != layer_id)
+                    .collect();
+                ops.push(DiagramOp::SetShapeLayerMembers {
+                    page_id,
+                    shape_id: sh.id,
+                    layers: remaining,
+                });
+            }
+        }
+        ops.push(DiagramOp::RemoveLayer { page_id, layer_id });
+        self.run("Delete Layer", ops);
+        true
+    }
+
+    /// Toggles / cycles a layer's 24-bit RGB color override (`None` -> Blue -> Red ->
+    /// Green -> Amber -> Violet -> `None`) as an undoable/journaled transaction.
+    pub fn toggle_layer_color_override(&mut self, layer_id: LayerId) -> bool {
+        const PALETTE: &[u32] = &[0x2563EB, 0xDC2626, 0x16A34A, 0xD97706, 0x7C3AED];
+        let Some(page) = self.current_page() else {
+            return false;
+        };
+        let page_id = page.id;
+        let Some(mut layer) = page.layers.iter().find(|l| l.id == layer_id).cloned() else {
+            return false;
+        };
+        layer.color = match layer.color {
+            None => Some(PALETTE[(layer_id as usize) % PALETTE.len()]),
+            Some(cur) => match PALETTE.iter().position(|&c| c == cur) {
+                Some(idx) if idx + 1 < PALETTE.len() => Some(PALETTE[idx + 1]),
+                _ => None,
+            },
+        };
+        self.run(
+            "Toggle Layer Color",
+            vec![DiagramOp::SetLayer { page_id, layer }],
+        );
+        true
+    }
+
     /// Starts a transient `LivePreview` over `shape_ids`, incident glued connectors,
     /// enclosing `Container` shapes, and anchored `Callout` shapes so `Escape` and
     /// `Undo` restore every mutated shape cleanly.
@@ -728,6 +919,11 @@ impl Doc {
     pub fn update_preview_reroute(&mut self, moved: &[ShapeId]) {
         if let Some(page) = self.diagram.pages.get_mut(self.page_idx) {
             let _ = routing::reroute_affected(page, moved);
+            for sh in &mut page.shapes {
+                if sh.cells.contains_key(CELL_DIM_KIND) {
+                    sync_dimension_geometry(sh);
+                }
+            }
         }
         let _ = shapesheet::recalc_page(&mut self.diagram, self.page_idx);
         self.generation = self.generation.saturating_add(1);

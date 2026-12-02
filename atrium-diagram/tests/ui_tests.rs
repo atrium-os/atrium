@@ -82,7 +82,7 @@ fn max_isolate_depth_in_tree(tree: &NodeTree) -> u32 {
 #[test]
 fn place_shapes_from_stencil_dock_and_undo() {
     let (view, mut app) = make_app();
-    assert!(view.stencils.borrow().len() >= 7, "all 7 clean-room built-in stencil packs present");
+    assert!(view.stencils.borrow().len() >= 9, "all 9 clean-room built-in stencil packs present");
 
     // Place a Flowchart master from the stencil dock.
     view.run_dock_action(DockAction::PlaceMaster {
@@ -832,9 +832,11 @@ fn save_reopen_sealed_autosave_recovery_and_svg_png_pdf_exports() {
 }
 
 #[test]
-fn stencil_dock_has_exactly_seven_packs_and_places_distinct_masters_without_id_collision() {
+fn stencil_dock_has_exactly_nine_packs_and_places_distinct_masters_without_id_collision() {
     let packs = stencil_dock::all_builtin_stencils();
-    assert_eq!(packs.len(), 7, "expected exactly 7 clean-room built-in stencil packs");
+    assert_eq!(packs.len(), 9, "expected exactly 9 clean-room built-in stencil packs");
+    assert_eq!(packs[7].name, "Floor Plan & Architecture");
+    assert_eq!(packs[8].name, "UI Wireframe & Mobile");
 
     let (view, mut app) = make_app();
     let mut placed_ids = Vec::new();
@@ -847,19 +849,55 @@ fn stencil_dock_has_exactly_seven_packs_and_places_distinct_masters_without_id_c
         placed_ids.push(view.canvas.borrow().selected[0]);
     }
 
-    let doc = view.doc.borrow();
-    let page = doc.current_page().unwrap();
-    assert_eq!(doc.diagram.masters.len(), 4, "all 4 distinct masters must be embedded without ID collision");
-    for (mi, &sid) in placed_ids.iter().enumerate() {
-        let sh = page.shape(sid).unwrap();
-        let mid = sh.master_id.unwrap();
-        let embedded = doc.diagram.master(mid).unwrap();
-        assert_eq!(
-            embedded.unique_id, packs[0].masters[mi].unique_id,
-            "shape {sid} must bind to master {} ({}), not collide with another master",
-            mi, packs[0].masters[mi].name
+    {
+        let doc = view.doc.borrow();
+        let page = doc.current_page().unwrap();
+        assert_eq!(doc.diagram.masters.len(), 4, "all 4 distinct masters must be embedded without ID collision");
+        for (mi, &sid) in placed_ids.iter().enumerate() {
+            let sh = page.shape(sid).unwrap();
+            let mid = sh.master_id.unwrap();
+            let embedded = doc.diagram.master(mid).unwrap();
+            assert_eq!(
+                embedded.unique_id, packs[0].masters[mi].unique_id,
+                "shape {sid} must bind to master {} ({}), not collide with another master",
+                mi, packs[0].masters[mi].name
+            );
+        }
+    }
+
+    // Verify all 9 packs instantiate cleanly (including Floor Plan Dimension Line & UI Wireframe).
+    for (pi, pack) in packs.iter().enumerate() {
+        assert!(!pack.masters.is_empty(), "pack {} must have masters", pack.name);
+        view.run_dock_action(DockAction::SelectPack(pi));
+        view.run_dock_action(DockAction::PlaceMaster {
+            pack_idx: pi,
+            master_idx: 0,
+        });
+        let _ = app.tick();
+        let sid = view.canvas.borrow().selected[0];
+        assert!(
+            view.doc.borrow().current_page().unwrap().shape(sid).is_some(),
+            "master from pack {} must instantiate cleanly",
+            pack.name
         );
     }
+
+    // Specifically instantiate Floor Plan's Dimension Line master and verify valid live 1D line_1d.
+    let dim_idx = packs[7]
+        .masters
+        .iter()
+        .position(|m| m.name == "Dimension Line")
+        .expect("Dimension Line master in Floor Plan pack");
+    view.run_dock_action(DockAction::PlaceMaster {
+        pack_idx: 7,
+        master_idx: dim_idx,
+    });
+    let _ = app.tick();
+    let dim_sid = view.canvas.borrow().selected[0];
+    let doc = view.doc.borrow();
+    let dim_sh = doc.current_page().unwrap().shape(dim_sid).unwrap();
+    assert!(dim_sh.is_1d && dim_sh.line_1d.is_some());
+    assert_eq!(dim_sh.geoms.len(), 2, "Dimension Line master keeps main bar + extension ticks");
 }
 
 fn ensure_test_picture_decoder() {
@@ -3032,4 +3070,542 @@ fn mermaid_and_dot_format_dispatch_and_import_only_save_as() {
     .expect("utf8 dot");
     assert!(dot.starts_with("digraph "), "expected DOT header, got: {dot}");
     assert!(dot.contains("API Gateway"), "expected node label in DOT: {dot}");
+}
+
+// ── Wave 5 Pro Vector Tools, Layer CRUD, and .drawio Tests ───────────────────
+
+#[test]
+fn wave5_boolean_ops_union_subtract_fragment_and_single_undo() {
+    use atrium_diagram::inspector::InspectorAction;
+    use atrium_diagram::palette::ENTRIES;
+    use officina_diagram::boolean::{extract_shape_rings_page, polygon_area, BoolOp};
+
+    let (view, mut app) = make_app();
+    // Place two overlapping 3x3 rectangles:
+    // A = [1..4] x [1..4] (area 9), B = [2.5..5.5] x [2..5] (area 9), overlap = 3.
+    {
+        let mut doc = view.doc.borrow_mut();
+        let pid = doc.current_page_id().unwrap();
+        let a = Shape::new_rect(10, 1.0, 1.0, 3.0, 3.0);
+        let b = Shape::new_rect(11, 2.5, 2.0, 3.0, 3.0);
+        doc.run(
+            "Add Overlapping Rects",
+            vec![
+                DiagramOp::SetNextId { next_id: 20 },
+                DiagramOp::InsertShape { page_id: pid, shape: Box::new(a), parent: None, z_index: 0 },
+                DiagramOp::InsertShape { page_id: pid, shape: Box::new(b), parent: None, z_index: 1 },
+            ],
+        );
+    }
+    view.canvas.borrow_mut().selected = vec![10, 11];
+    let _ = app.tick();
+
+    // Inspector surfaces Boolean ops when 2+ shapes are selected, and Palette exposes all 5.
+    let texts = collect_text_nodes(app.tree());
+    assert!(
+        texts.iter().any(|t| t == "BOOLEAN OPS") && texts.iter().any(|t| t == "Union"),
+        "expected BOOLEAN OPS controls in Inspector when 2 shapes selected"
+    );
+    for lbl in [
+        "Boolean: Union",
+        "Boolean: Subtract",
+        "Boolean: Intersect",
+        "Boolean: Exclude",
+        "Boolean: Fragment",
+    ] {
+        assert!(
+            ENTRIES.iter().any(|e| e.label == lbl),
+            "Command Palette missing {lbl}"
+        );
+    }
+
+    // 1. Union via Cmd::BoolUnion -> 1 shape (area = 15.0) + single Undo restores A & B.
+    let edits_before = view.doc.borrow().edits;
+    view.run_cmd(Cmd::BoolUnion);
+    let _ = app.tick();
+    assert_eq!(view.doc.borrow().edits, edits_before + 1);
+    assert_eq!(view.canvas.borrow().selected.len(), 1);
+    {
+        let doc = view.doc.borrow();
+        let page = doc.current_page().unwrap();
+        assert_eq!(page.top_level.len(), 1);
+        let rid = view.canvas.borrow().selected[0];
+        let (rings, _) = extract_shape_rings_page(&doc.diagram, page, rid).unwrap();
+        assert!((polygon_area(&rings) - 15.0).abs() < 1e-4);
+    }
+    view.run_cmd(Cmd::Undo);
+    let _ = app.tick();
+    assert_eq!(view.doc.borrow().current_page().unwrap().top_level.len(), 2);
+
+    // 2. Subtract via InspectorAction::Boolean -> 1 shape (area = 6.0) + single Undo restores A & B.
+    view.canvas.borrow_mut().selected = vec![10, 11];
+    view.run_inspector_action(InspectorAction::Boolean(BoolOp::Subtract));
+    let _ = app.tick();
+    assert_eq!(view.canvas.borrow().selected.len(), 1);
+    {
+        let doc = view.doc.borrow();
+        let page = doc.current_page().unwrap();
+        assert_eq!(page.top_level.len(), 1);
+        let rid = view.canvas.borrow().selected[0];
+        let (rings, _) = extract_shape_rings_page(&doc.diagram, page, rid).unwrap();
+        assert!((polygon_area(&rings) - 6.0).abs() < 1e-4);
+    }
+    view.run_cmd(Cmd::Undo);
+    let _ = app.tick();
+    assert_eq!(view.doc.borrow().current_page().unwrap().top_level.len(), 2);
+
+    // 3. Fragment via Cmd::BoolFragment -> 3 non-overlapping fragments (total area = 15.0) + single Undo!
+    view.canvas.borrow_mut().selected = vec![10, 11];
+    view.run_cmd(Cmd::BoolFragment);
+    let _ = app.tick();
+    assert_eq!(view.canvas.borrow().selected.len(), 3);
+    {
+        let doc = view.doc.borrow();
+        let page = doc.current_page().unwrap();
+        assert_eq!(page.top_level.len(), 3);
+        let total_area: f64 = view
+            .canvas
+            .borrow()
+            .selected
+            .iter()
+            .map(|&rid| {
+                let (rings, _) = extract_shape_rings_page(&doc.diagram, page, rid).unwrap();
+                polygon_area(&rings)
+            })
+            .sum();
+        assert!((total_area - 15.0).abs() < 1e-4);
+    }
+    view.run_cmd(Cmd::Undo);
+    let _ = app.tick();
+    {
+        let doc = view.doc.borrow();
+        let page = doc.current_page().unwrap();
+        assert_eq!(page.top_level.len(), 2);
+        assert!(page.shape(10).is_some() && page.shape(11).is_some());
+    }
+}
+
+#[test]
+fn wave5_freehand_pen_tool_drag_bezier_escape_cancel_and_undo() {
+    use atrium_diagram::canvas::Tool;
+
+    let (view, mut app) = make_app();
+
+    // Activate Pen tool with 'p' key.
+    app.handle_event(key_down(Key::Char, "p", Modifiers::default()));
+    let _ = app.tick();
+    assert_eq!(view.canvas.borrow().tool, Tool::Pen);
+
+    let pts_screen: Vec<Point> = {
+        let doc = view.doc.borrow();
+        let page = doc.current_page().unwrap();
+        let cam = view.canvas.borrow().camera;
+        (0..=16)
+            .map(|i| {
+                let t = i as f64 / 16.0;
+                let x = 2.0 + t * 4.0;
+                let y = 4.0 + (t * std::f64::consts::TAU).sin() * 0.85;
+                cam.in_to_screen(page.height_in, x, y)
+            })
+            .collect()
+    };
+
+    // 1. Drag halfway then press Escape -> cancels cleanly with 0 shapes and 0 history edits!
+    let edits_before = view.doc.borrow().edits;
+    app.handle_event(Event::PointerDown { at: pts_screen[0] });
+    for &p in &pts_screen[1..8] {
+        app.handle_event(Event::PointerMove { at: p });
+    }
+    let _ = app.tick();
+    assert!(view.canvas.borrow().is_dragging());
+    assert!(view.canvas.borrow().overlay_state(None).live_freehand_pts.len() >= 5);
+
+    app.handle_event(key_down(Key::Escape, "", Modifiers::default()));
+    let _ = app.tick();
+    assert!(!view.canvas.borrow().is_dragging());
+    assert_eq!(view.doc.borrow().edits, edits_before);
+    assert_eq!(view.doc.borrow().current_page().unwrap().shapes.len(), 0);
+    assert!(!view.doc.borrow().can_redo());
+
+    // 2. Drag full S-curve and release PointerUp -> fits smooth cubic Bézier shape in 1 undoable op!
+    assert_eq!(view.canvas.borrow().tool, Tool::Pen);
+    app.handle_event(Event::PointerDown { at: pts_screen[0] });
+    for &p in &pts_screen[1..] {
+        app.handle_event(Event::PointerMove { at: p });
+    }
+    app.handle_event(Event::PointerUp { at: *pts_screen.last().unwrap() });
+    let _ = app.tick();
+
+    assert_eq!(view.doc.borrow().edits, edits_before + 1);
+    assert_eq!(view.canvas.borrow().selected.len(), 1);
+    let sid = view.canvas.borrow().selected[0];
+    {
+        let doc = view.doc.borrow();
+        let sh = doc.current_page().unwrap().shape(sid).unwrap();
+        assert!(!sh.geoms.is_empty());
+        let has_cubic = sh.geoms[0]
+            .rows
+            .iter()
+            .any(|r| matches!(r, GeomRow::RelCubBezTo { .. }));
+        assert!(
+            has_cubic,
+            "smooth S-curve freehand drag should fit RelCubBezTo segments, got: {:?}",
+            sh.geoms[0].rows
+        );
+    }
+
+    // 3. Single Undo removes the freehand shape cleanly.
+    view.run_cmd(Cmd::Undo);
+    let _ = app.tick();
+    assert_eq!(view.doc.borrow().current_page().unwrap().shapes.len(), 0);
+}
+
+#[test]
+fn wave5_vertex_edit_mode_drag_escape_delete_vertex_and_undo() {
+    use atrium_diagram::canvas::Tool;
+    use officina_diagram::path_edit::{extract_editable_vertices, HandleKind};
+
+    let (view, mut app) = make_app();
+    // Insert a 5-vertex closed pentagon so we can test drag, Escape cancel, commit, and Delete vertex!
+    let sid = {
+        let mut doc = view.doc.borrow_mut();
+        let pid = doc.current_page_id().unwrap();
+        let mut s = Shape::new_rect(10, 2.0, 2.0, 3.0, 3.0);
+        s.geoms = vec![GeomSection {
+            ix: 0,
+            no_fill: false,
+            rows: vec![
+                GeomRow::MoveTo { x: 0.0, y: 0.0 },
+                GeomRow::LineTo { x: 3.0, y: 0.0 },
+                GeomRow::LineTo { x: 3.0, y: 2.0 },
+                GeomRow::LineTo { x: 1.5, y: 3.0 },
+                GeomRow::LineTo { x: 0.0, y: 2.0 },
+                GeomRow::LineTo { x: 0.0, y: 0.0 },
+            ],
+            ..Default::default()
+        }];
+        doc.run(
+            "Add Pentagon",
+            vec![
+                DiagramOp::SetNextId { next_id: 20 },
+                DiagramOp::InsertShape {
+                    page_id: pid,
+                    shape: Box::new(s),
+                    parent: None,
+                    z_index: 0,
+                },
+            ],
+        );
+        10
+    };
+    view.canvas.borrow_mut().selected = vec![sid];
+    view.canvas.borrow_mut().snap_to_grid = false;
+    let _ = app.tick();
+
+    // Press 'v' while shape is selected in Select mode -> toggles into Tool::VertexEdit!
+    app.handle_event(key_down(Key::Char, "v", Modifiers::default()));
+    let _ = app.tick();
+    assert_eq!(view.canvas.borrow().tool, Tool::VertexEdit);
+
+    // Pick vertex at row_ix = 3 (apex at page (3.5, 5.0)).
+    let (v_orig_pos, v_screen, target_screen) = {
+        let doc = view.doc.borrow();
+        let page = doc.current_page().unwrap();
+        let verts = extract_editable_vertices(page, sid);
+        let apex = verts
+            .iter()
+            .find(|v| v.row_ix == 3 && v.handle == HandleKind::Anchor)
+            .expect("apex vertex");
+        let cam = view.canvas.borrow().camera;
+        let sp = cam.in_to_screen(page.height_in, apex.page_pos.0, apex.page_pos.1);
+        let dst = Point::new(sp.x + 60.0, sp.y - 40.0);
+        (apex.page_pos, sp, dst)
+    };
+
+    // 1. Live drag + Escape cancels cleanly without pushing history!
+    let edits_before = view.doc.borrow().edits;
+    app.handle_event(Event::PointerDown { at: v_screen });
+    app.handle_event(Event::PointerMove { at: target_screen });
+    let _ = app.tick();
+    assert!(view.doc.borrow().has_preview());
+    assert_eq!(view.doc.borrow().edits, edits_before);
+
+    app.handle_event(key_down(Key::Escape, "", Modifiers::default()));
+    let _ = app.tick();
+    assert!(!view.doc.borrow().has_preview());
+    assert!(!view.doc.borrow().can_redo());
+    {
+        let doc = view.doc.borrow();
+        let verts = extract_editable_vertices(doc.current_page().unwrap(), sid);
+        let apex = verts.iter().find(|v| v.row_ix == 3).unwrap();
+        assert!((apex.page_pos.0 - v_orig_pos.0).abs() < 1e-6);
+        assert!((apex.page_pos.1 - v_orig_pos.1).abs() < 1e-6);
+    }
+
+    // 2. Drag + PointerUp commits single undoable op moving the vertex!
+    app.handle_event(Event::PointerDown { at: v_screen });
+    app.handle_event(Event::PointerMove { at: target_screen });
+    app.handle_event(Event::PointerUp { at: target_screen });
+    let _ = app.tick();
+    assert_eq!(view.doc.borrow().edits, edits_before + 1);
+    assert_eq!(view.canvas.borrow().active_vertex, Some((0, 3, HandleKind::Anchor)));
+    {
+        let doc = view.doc.borrow();
+        let verts = extract_editable_vertices(doc.current_page().unwrap(), sid);
+        let apex = verts.iter().find(|v| v.row_ix == 3).unwrap();
+        assert!(
+            (apex.page_pos.0 - v_orig_pos.0).hypot(apex.page_pos.1 - v_orig_pos.1) > 0.4,
+            "vertex must move after PointerUp"
+        );
+    }
+
+    // 3. Delete key removes the active vertex (6 rows -> 5 rows) without deleting the shape!
+    app.handle_event(key_down(Key::Delete, "", Modifiers::default()));
+    let _ = app.tick();
+    assert_eq!(
+        view.doc.borrow().current_page().unwrap().shape(sid).unwrap().geoms[0].rows.len(),
+        5
+    );
+
+    // 4. Undo twice restores deleted vertex AND original vertex coordinates!
+    view.run_cmd(Cmd::Undo);
+    let _ = app.tick();
+    assert_eq!(
+        view.doc.borrow().current_page().unwrap().shape(sid).unwrap().geoms[0].rows.len(),
+        6
+    );
+    view.run_cmd(Cmd::Undo);
+    let _ = app.tick();
+    {
+        let doc = view.doc.borrow();
+        let verts = extract_editable_vertices(doc.current_page().unwrap(), sid);
+        let apex = verts.iter().find(|v| v.row_ix == 3).unwrap();
+        assert!((apex.page_pos.0 - v_orig_pos.0).abs() < 1e-6);
+        assert!((apex.page_pos.1 - v_orig_pos.1).abs() < 1e-6);
+    }
+
+    // Press 'v' again toggles back out of VertexEdit to Select.
+    app.handle_event(key_down(Key::Char, "v", Modifiers::default()));
+    let _ = app.tick();
+    assert_eq!(view.canvas.borrow().tool, Tool::Select);
+}
+
+#[test]
+fn wave5_dimension_tool_drag_live_readout_endpoint_drag_and_scale() {
+    use atrium_diagram::canvas::Tool;
+    use atrium_diagram::render::{connector_waypoint_handles, ConnectorHandleKind};
+    use officina_diagram::shapesheet::{recalc_page, resolve_shape_fields};
+    use officina_diagram::units::Unit;
+
+    let (view, mut app) = make_app();
+    view.canvas.borrow_mut().snap_to_grid = false;
+
+    // Activate Dimension tool via 'd' key.
+    app.handle_event(key_down(Key::Char, "d", Modifiers::default()));
+    let _ = app.tick();
+    assert_eq!(view.canvas.borrow().tool, Tool::Dimension);
+
+    let (p0_screen, p1_screen, p2_screen) = {
+        let doc = view.doc.borrow();
+        let page = doc.current_page().unwrap();
+        let cam = view.canvas.borrow().camera;
+        (
+            cam.in_to_screen(page.height_in, 2.0, 4.0),
+            cam.in_to_screen(page.height_in, 6.0, 4.0),
+            cam.in_to_screen(page.height_in, 8.0, 4.0),
+        )
+    };
+
+    // Drag from (2, 4) to (6, 4) -> creates live 4.00 in architectural dimension line!
+    app.handle_event(Event::PointerDown { at: p0_screen });
+    app.handle_event(Event::PointerMove { at: p1_screen });
+    let _ = app.tick();
+    assert!(view.canvas.borrow().overlay_state(None).live_dimension.is_some());
+    app.handle_event(Event::PointerUp { at: p1_screen });
+    let _ = app.tick();
+
+    assert_eq!(view.canvas.borrow().selected.len(), 1);
+    let dim_id = view.canvas.borrow().selected[0];
+    {
+        let doc = view.doc.borrow();
+        let page = doc.current_page().unwrap();
+        let sh = page.shape(dim_id).unwrap();
+        assert!(sh.is_1d);
+        assert_eq!(sh.geoms.len(), 2, "dimension shape must have main bar + extension ticks");
+        let st = sh.style.stroke.as_ref().unwrap();
+        assert_eq!(st.begin_arrow, 4);
+        assert_eq!(st.end_arrow, 4);
+        let readout = resolve_shape_fields(&doc.diagram, doc.page_idx, sh).plain_string();
+        assert_eq!(readout, "4.00 in");
+    }
+
+    // Switch back to Select ('v') and drag the End handle from x=6.0 to x=8.0 -> live readout updates to 6.00 in!
+    app.handle_event(key_down(Key::Char, "v", Modifiers::default()));
+    let _ = app.tick();
+    assert_eq!(view.canvas.borrow().tool, Tool::Select);
+
+    let end_handle_screen = {
+        let doc = view.doc.borrow();
+        let page = doc.current_page().unwrap();
+        let cam = view.canvas.borrow().camera;
+        connector_waypoint_handles(page, dim_id, &cam)
+            .into_iter()
+            .find(|h| h.kind == ConnectorHandleKind::End)
+            .expect("dimension End handle")
+            .screen
+    };
+
+    app.handle_event(Event::PointerDown { at: end_handle_screen });
+    app.handle_event(Event::PointerMove { at: p2_screen });
+    app.handle_event(Event::PointerUp { at: p2_screen });
+    let _ = app.tick();
+
+    {
+        let doc = view.doc.borrow();
+        let sh = doc.current_page().unwrap().shape(dim_id).unwrap();
+        assert_eq!(sh.geoms.len(), 2, "endpoint drag must preserve extension ticks");
+        let readout = resolve_shape_fields(&doc.diagram, doc.page_idx, sh).plain_string();
+        assert_eq!(readout, "6.00 in");
+    }
+
+    // Change page DrawingScale to 1 in = 1 ft (`drawing_scale = 12.0`, `unit = Unit::Ft`) -> updates to `6' 0"`!
+    {
+        let mut doc = view.doc.borrow_mut();
+        let idx = doc.page_idx;
+        doc.diagram.pages[idx].drawing_scale = 12.0;
+        doc.diagram.pages[idx].page_scale = 1.0;
+        doc.diagram.pages[idx].unit = Unit::Ft;
+        let _ = recalc_page(&mut doc.diagram, idx);
+    }
+    {
+        let doc = view.doc.borrow();
+        let sh = doc.current_page().unwrap().shape(dim_id).unwrap();
+        assert_eq!(sh.text.plain_string(), "6' 0\"");
+    }
+
+    // Single Undo reverts the endpoint drag cleanly (6' 0" -> 4' 0").
+    view.run_cmd(Cmd::Undo);
+    let _ = app.tick();
+    {
+        let doc = view.doc.borrow();
+        let sh = doc.current_page().unwrap().shape(dim_id).unwrap();
+        assert_eq!(sh.text.plain_string(), "4' 0\"");
+    }
+}
+
+#[test]
+fn wave5_layer_crud_add_rename_toggle_color_delete_and_undo() {
+    use atrium_diagram::stencil_dock::DockTab;
+
+    let (view, mut app) = make_app();
+    view.run_dock_action(DockAction::SwitchTab(DockTab::Layers));
+    view.run_dock_action(DockAction::AddLayer);
+    let _ = app.tick();
+
+    let lid = view.doc.borrow().current_page().unwrap().layers[0].id;
+    assert_eq!(view.doc.borrow().current_page().unwrap().layers[0].name, "Layer 1");
+
+    // Rename layer via BeginRenameLayer + RenameLayerTo.
+    view.run_dock_action(DockAction::BeginRenameLayer(lid));
+    assert_eq!(view.renaming_layer.get(), Some(lid));
+    view.run_dock_action(DockAction::RenameLayerTo(lid, "Dimensions".into()));
+    let _ = app.tick();
+    assert_eq!(view.renaming_layer.get(), None);
+    assert_eq!(view.doc.borrow().current_page().unwrap().layers[0].name, "Dimensions");
+
+    // Assign a shape to the layer and toggle Visible / Lock / Print / Color-Override.
+    view.run_cmd(Cmd::InsertRect);
+    let sid = view.canvas.borrow().selected[0];
+    {
+        let mut doc = view.doc.borrow_mut();
+        let pid = doc.current_page_id().unwrap();
+        doc.run(
+            "Assign Layer",
+            vec![DiagramOp::SetShapeLayerMembers {
+                page_id: pid,
+                shape_id: sid,
+                layers: vec![lid],
+            }],
+        );
+    }
+
+    view.run_dock_action(DockAction::ToggleLayerPrint(lid));
+    view.run_dock_action(DockAction::ToggleLayerLock(lid));
+    view.run_dock_action(DockAction::ToggleLayerColor(lid));
+    let _ = app.tick();
+    {
+        let doc = view.doc.borrow();
+        let layer = &doc.current_page().unwrap().layers[0];
+        assert!(!layer.print);
+        assert!(layer.lock);
+        assert!(layer.color.is_some(), "ToggleLayerColor must enable 24-bit color override");
+    }
+    let texts = collect_text_nodes(app.tree());
+    assert!(
+        texts.iter().any(|t| t == "Dimensions"),
+        "Layers tab must render renamed layer name"
+    );
+
+    // Delete layer atomically removes the layer AND strips it from shape.layer_members.
+    let edits_before = view.doc.borrow().edits;
+    view.run_dock_action(DockAction::DeleteLayer(lid));
+    let _ = app.tick();
+    assert_eq!(view.doc.borrow().edits, edits_before + 1);
+    {
+        let doc = view.doc.borrow();
+        let page = doc.current_page().unwrap();
+        assert!(page.layers.is_empty(), "layer must be removed");
+        assert!(
+            page.shape(sid).unwrap().layer_members.is_empty(),
+            "deleting layer must strip shape memberships atomically"
+        );
+    }
+
+    // Single Undo restores BOTH the layer (with name/flags/color) AND the shape's membership!
+    view.run_cmd(Cmd::Undo);
+    let _ = app.tick();
+    {
+        let doc = view.doc.borrow();
+        let page = doc.current_page().unwrap();
+        assert_eq!(page.layers.len(), 1);
+        assert_eq!(page.layers[0].name, "Dimensions");
+        assert!(page.layers[0].color.is_some());
+        assert_eq!(page.shape(sid).unwrap().layer_members, vec![lid]);
+    }
+}
+
+#[test]
+fn wave5_drawio_format_export_and_dispatch() {
+    use atrium_diagram::palette::ENTRIES;
+    use officina_text::layout::FixedFonts;
+
+    assert_eq!(files::format_of("topology.drawio"), Format::Drawio);
+    assert_eq!(files::format_of("ARCH.DRAWIO"), Format::Drawio);
+    assert!(!files::is_import_only("topology.drawio"), ".drawio supports Save in-place");
+    assert!(!files::is_template("topology.drawio"));
+    assert!(ENTRIES.iter().any(|e| e.cmd == Cmd::ExportDrawio));
+
+    let mut doc = Doc::new("topology.drawio");
+    let pid = doc.current_page_id().unwrap();
+    let mut s1 = Shape::new_rect(10, 1.0, 4.0, 2.0, 1.0);
+    s1.text = ShapeText::plain("Atrium Ingress");
+    let mut s2 = Shape::new_rect(11, 5.0, 4.0, 2.0, 1.0);
+    s2.text = ShapeText::plain("Tessera Store");
+    let conn = Shape::new_connector(12, 3.0, 4.5, 5.0, 4.5);
+    doc.run(
+        "Build Drawio Diagram",
+        vec![
+            DiagramOp::SetNextId { next_id: 20 },
+            DiagramOp::InsertShape { page_id: pid, shape: Box::new(s1), parent: None, z_index: 0 },
+            DiagramOp::InsertShape { page_id: pid, shape: Box::new(s2), parent: None, z_index: 1 },
+            DiagramOp::InsertShape { page_id: pid, shape: Box::new(conn), parent: None, z_index: 2 },
+        ],
+    );
+
+    let xml_bytes = files::encode(&doc, Format::Drawio, &FixedFonts).expect("encode .drawio");
+    let xml = String::from_utf8(xml_bytes).expect("utf8 drawio xml");
+    assert!(xml.contains("<mxfile host=\"Atrium Officina Diagram\">"));
+    assert!(xml.contains("Atrium Ingress"));
+    assert!(xml.contains("Tessera Store"));
+    assert!(xml.contains("edge=\"1\""));
 }

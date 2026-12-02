@@ -4,13 +4,19 @@
 
 use std::time::Instant;
 
+use officina_core::history::Op;
 use officina_diagram::containers;
+use officina_diagram::dimension::{DimensionKind, DimensionUnit};
 use officina_diagram::geom::{apply, hit_test_page, shape_to_parent};
 use officina_diagram::model::{
-    Connect, GeomRow, GeomSection, Shape, ShapeId, ShapeKind, ShapeText, Xform2D, FROM_PART_BEGIN,
-    FROM_PART_END, TO_PART_CONNECTION_BASE, TO_PART_WHOLE_SHAPE,
+    Color, Connect, Fill, GeomRow, GeomSection, Shape, ShapeId, ShapeKind, ShapeText, Stroke,
+    Xform2D, FROM_PART_BEGIN, FROM_PART_END, TO_PART_CONNECTION_BASE, TO_PART_WHOLE_SHAPE,
 };
 use officina_diagram::ops::DiagramOp;
+use officina_diagram::path_edit::{
+    delete_vertex_ops, extract_editable_vertices, insert_vertex_ops, move_vertex_ops, HandleKind,
+    MAX_FREEHAND_POINTS,
+};
 use officina_diagram::routing::{self, LineRouteExt, RouteOptions, RouteStyle};
 use pergola::event::Modifiers;
 use pergola::geom::{Point, Rect};
@@ -36,6 +42,9 @@ pub enum Tool {
     QuickShape(QuickShapeKind),
     Text,
     Pan,
+    Pen,
+    VertexEdit,
+    Dimension,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +114,22 @@ enum DragMode {
         preview_pts: Vec<(f64, f64)>,
         from_select_port: Option<ShapeId>,
     },
+    Freehand {
+        pts: Vec<(f64, f64)>,
+    },
+    Vertex {
+        shape_id: ShapeId,
+        sec_ix: u32,
+        row_ix: usize,
+        handle: HandleKind,
+        moved: bool,
+    },
+    Dimension {
+        start_in: (f64, f64),
+        cur_in: (f64, f64),
+        kind: DimensionKind,
+        offset_in: f64,
+    },
 }
 
 /// Outcome of a canvas interaction that the top-level app should act on.
@@ -129,6 +154,7 @@ pub struct CanvasState {
     pub hover_shape: Option<ShapeId>,
     pub hover_dynamic_shape: Option<ShapeId>,
     pub smart_guides: Vec<SmartGuide>,
+    pub active_vertex: Option<(u32, usize, HandleKind)>,
     drag: Option<DragMode>,
     last_press: Option<(Instant, Point, Option<ShapeId>)>,
 }
@@ -148,6 +174,7 @@ impl Default for CanvasState {
             hover_shape: None,
             hover_dynamic_shape: None,
             smart_guides: Vec::new(),
+            active_vertex: None,
             drag: None,
             last_press: None,
         }
@@ -164,6 +191,24 @@ impl CanvasState {
             Some(DragMode::Connector { preview_pts, .. }) => preview_pts.clone(),
             _ => Vec::new(),
         };
+        let live_freehand_pts = match &self.drag {
+            Some(DragMode::Freehand { pts }) => pts.clone(),
+            _ => Vec::new(),
+        };
+        let live_dimension = match &self.drag {
+            Some(DragMode::Dimension {
+                start_in,
+                cur_in,
+                kind,
+                ..
+            }) => Some((*start_in, *cur_in, *kind)),
+            _ => None,
+        };
+        let vertex_edit_shape = if self.tool == Tool::VertexEdit && self.selected.len() == 1 {
+            self.selected.first().copied()
+        } else {
+            None
+        };
         OverlayState {
             selected: self.selected.clone(),
             editing_group: self.editing_group,
@@ -178,12 +223,37 @@ impl CanvasState {
             smart_guides: self.smart_guides.clone(),
             marquee,
             live_connector_pts,
+            live_freehand_pts,
+            live_dimension,
+            vertex_edit_shape,
+            active_vertex: self.active_vertex,
             show_grid: self.show_grid,
             editing_text_shape: self.text_edit.as_ref().map(|e| e.shape_id),
             caret_screen,
             find_matches: Vec::new(),
             find_active: None,
         }
+    }
+
+    /// Deletes the currently active vertex anchor while in `Tool::VertexEdit`.
+    /// Returns `Ok(true)` if deleted, `Ok(false)` if not in vertex-edit or no active vertex,
+    /// or `Err(msg)` if `officina_diagram::path_edit::delete_vertex_ops` refused (e.g. minimum vertices).
+    pub fn delete_active_vertex(&mut self, doc: &mut Doc) -> Result<bool, String> {
+        if self.tool != Tool::VertexEdit || self.selected.len() != 1 {
+            return Ok(false);
+        }
+        let Some((sec_ix, row_ix, handle)) = self.active_vertex else {
+            return Ok(false);
+        };
+        if handle != HandleKind::Anchor {
+            return Err("select a vertex anchor (diamond) to delete".into());
+        }
+        let sid = self.selected[0];
+        let ops = delete_vertex_ops(&doc.diagram, doc.page_idx, sid, sec_ix, row_ix)
+            .map_err(|e| e.to_string())?;
+        doc.run("Delete Vertex", ops);
+        self.active_vertex = None;
+        Ok(true)
     }
 
     pub fn is_dragging(&self) -> bool {
@@ -201,7 +271,8 @@ impl CanvasState {
             match drag {
                 DragMode::Move { .. }
                 | DragMode::Resize { .. }
-                | DragMode::Rotate { .. } => {
+                | DragMode::Rotate { .. }
+                | DragMode::Vertex { .. } => {
                     doc.cancel_preview();
                 }
                 DragMode::ConnectorWaypoint {
@@ -235,7 +306,11 @@ impl CanvasState {
                     }
                     doc.generation = doc.generation.saturating_add(1);
                 }
-                DragMode::Marquee { .. } | DragMode::Pan { .. } | DragMode::Connector { .. } => {}
+                DragMode::Marquee { .. }
+                | DragMode::Pan { .. }
+                | DragMode::Connector { .. }
+                | DragMode::Freehand { .. }
+                | DragMode::Dimension { .. } => {}
             }
             return true;
         }
@@ -249,6 +324,7 @@ impl CanvasState {
         }
         if self.tool != Tool::Select {
             self.tool = Tool::Select;
+            self.active_vertex = None;
             return true;
         }
         false
@@ -385,6 +461,111 @@ impl CanvasState {
         let Some(page) = doc.current_page() else {
             return CanvasOutcome::None;
         };
+
+        // 2b. Freehand Pen tool: start recording raw page-inch drag stroke.
+        if self.tool == Tool::Pen {
+            self.active_vertex = None;
+            self.drag = Some(DragMode::Freehand { pts: vec![pt_in] });
+            return CanvasOutcome::Changed;
+        }
+
+        // 2c. Live Architectural Dimension Line tool: drag between two measured points.
+        if self.tool == Tool::Dimension {
+            self.active_vertex = None;
+            let grid_step = page.grid_spacing_in.max(0.0625);
+            let snap_grid = self.snap_to_grid && !mods.alt;
+            let start_in = if let Some((_, _, pos)) = hit_port(page, &self.camera, pt, 12.0) {
+                pos
+            } else if snap_grid {
+                (
+                    (pt_in.0 / grid_step).round() * grid_step,
+                    (pt_in.1 / grid_step).round() * grid_step,
+                )
+            } else {
+                pt_in
+            };
+            self.drag = Some(DragMode::Dimension {
+                start_in,
+                cur_in: start_in,
+                kind: DimensionKind::Horizontal,
+                offset_in: 0.35,
+            });
+            return CanvasOutcome::Changed;
+        }
+
+        // 2d. Interactive Vertex / Point-Edit mode on the selected shape.
+        if self.tool == Tool::VertexEdit {
+            if self.selected.len() == 1 {
+                let sid = self.selected[0];
+                let locked = page
+                    .shape(sid)
+                    .is_some_and(|s| page.effective_layer_state(&s.layer_members).4);
+                if !locked {
+                    let verts = extract_editable_vertices(page, sid);
+                    let mut best: Option<(f32, officina_diagram::path_edit::PathVertex)> = None;
+                    for v in &verts {
+                        let sp = self.camera.in_to_screen(page.height_in, v.page_pos.0, v.page_pos.1);
+                        let d = (pt.x - sp.x).hypot(pt.y - sp.y);
+                        if d <= 10.0 {
+                            // Slight tie-break preference for Bézier control handles if stacked on an anchor.
+                            let score = if v.is_control() { d - 0.5 } else { d };
+                            if best.as_ref().is_none_or(|(bd, _)| score < *bd) {
+                                best = Some((score, *v));
+                            }
+                        }
+                    }
+                    if let Some((_, v)) = best {
+                        self.active_vertex = Some((v.sec_ix, v.row_ix, v.handle));
+                        doc.begin_preview(&[sid]);
+                        self.drag = Some(DragMode::Vertex {
+                            shape_id: sid,
+                            sec_ix: v.sec_ix,
+                            row_ix: v.row_ix,
+                            handle: v.handle,
+                            moved: false,
+                        });
+                        return CanvasOutcome::Changed;
+                    }
+                    // Shift+Click near an edge segment inserts a new vertex cleanly.
+                    if mods.shift {
+                        if let Some((sec_ix, after_row_ix)) =
+                            hit_vertex_edge(&verts, page.height_in, &self.camera, pt, 10.0)
+                        {
+                            if let Ok(ops) = insert_vertex_ops(
+                                &doc.diagram,
+                                doc.page_idx,
+                                sid,
+                                sec_ix,
+                                after_row_ix,
+                                pt_in,
+                            ) {
+                                doc.run("Insert Vertex", ops);
+                                self.active_vertex =
+                                    Some((sec_ix, after_row_ix + 1, HandleKind::Anchor));
+                                return CanvasOutcome::Changed;
+                            }
+                        }
+                    }
+                }
+            }
+            // Clicking another shape switches the vertex-edit target; clicking empty space exits VertexEdit.
+            let hit_id =
+                hit_test_page(page, pt_in.0, pt_in.1, self.camera.px_per_in()).map(|h| h.shape_id);
+            if let Some(next_sid) = hit_id {
+                let locked = page
+                    .shape(next_sid)
+                    .is_some_and(|s| page.effective_layer_state(&s.layer_members).4);
+                if !locked {
+                    self.selected = vec![next_sid];
+                    self.active_vertex = None;
+                    return CanvasOutcome::Changed;
+                }
+            } else {
+                self.tool = Tool::Select;
+                self.active_vertex = None;
+                return CanvasOutcome::Changed;
+            }
+        }
 
         // 3. Connector tool: snap start to port or shape body (dynamic glue).
         if let Tool::Connector { style, ext } = self.tool {
@@ -998,6 +1179,81 @@ impl CanvasState {
                 *preview_pts = compute_preview_polyline(*start_in, snapped, *style);
                 CanvasOutcome::Changed
             }
+            DragMode::Freehand { pts } => {
+                if pts.len() < MAX_FREEHAND_POINTS
+                    && pts
+                        .last()
+                        .is_none_or(|prev| (pt_in.0 - prev.0).hypot(pt_in.1 - prev.1) >= 0.015)
+                {
+                    pts.push(pt_in);
+                }
+                CanvasOutcome::Changed
+            }
+            DragMode::Vertex {
+                shape_id,
+                sec_ix,
+                row_ix,
+                handle,
+                moved,
+            } => {
+                let sid = *shape_id;
+                let target_in = if snap_grid && *handle == HandleKind::Anchor {
+                    (
+                        (pt_in.0 / grid_step).round() * grid_step,
+                        (pt_in.1 / grid_step).round() * grid_step,
+                    )
+                } else {
+                    pt_in
+                };
+                if let Ok(ops) = move_vertex_ops(
+                    &doc.diagram,
+                    doc.page_idx,
+                    sid,
+                    *sec_ix,
+                    *row_ix,
+                    *handle,
+                    target_in,
+                ) {
+                    for op in ops {
+                        let _ = Op::apply(op, &mut doc.diagram);
+                    }
+                    *moved = true;
+                    doc.update_preview_reroute(&[sid]);
+                }
+                CanvasOutcome::Changed
+            }
+            DragMode::Dimension {
+                start_in,
+                cur_in,
+                kind,
+                ..
+            } => {
+                let target_in = if let Some(pos) = doc
+                    .current_page()
+                    .and_then(|p| hit_port(p, &self.camera, pt, 12.0))
+                    .map(|(_, _, pos)| pos)
+                {
+                    pos
+                } else if snap_grid {
+                    (
+                        (pt_in.0 / grid_step).round() * grid_step,
+                        (pt_in.1 / grid_step).round() * grid_step,
+                    )
+                } else {
+                    pt_in
+                };
+                *cur_in = target_in;
+                let dx = (target_in.0 - start_in.0).abs();
+                let dy = (target_in.1 - start_in.1).abs();
+                *kind = if dx >= 0.05 && dy <= dx * 0.15 {
+                    DimensionKind::Horizontal
+                } else if dy >= 0.05 && dx <= dy * 0.15 {
+                    DimensionKind::Vertical
+                } else {
+                    DimensionKind::Aligned
+                };
+                CanvasOutcome::Changed
+            }
         }
     }
 
@@ -1210,6 +1466,70 @@ impl CanvasState {
                 self.hover_port = None;
                 self.hover_shape = None;
                 self.hover_dynamic_shape = None;
+                CanvasOutcome::Changed
+            }
+            DragMode::Freehand { mut pts } => {
+                if let Some(page_h_in) = doc.current_page().map(|p| p.height_in) {
+                    let end_in = self.camera.screen_to_in(page_h_in, pt);
+                    if pts.len() < MAX_FREEHAND_POINTS
+                        && pts
+                            .last()
+                            .is_none_or(|prev| (end_in.0 - prev.0).hypot(end_in.1 - prev.1) > 1e-4)
+                    {
+                        pts.push(end_in);
+                    }
+                }
+                let closed = should_close_freehand(&pts);
+                let stroke = Stroke {
+                    color: Some(Color::rgb(0x1E, 0x29, 0x3B)),
+                    width_pt: 1.5,
+                    ..Default::default()
+                };
+                let fill = if closed {
+                    Fill::Solid(Color::rgb(0xDB, 0xEA, 0xFE))
+                } else {
+                    Fill::None
+                };
+                match doc.fit_freehand_shape(&pts, closed, stroke, fill) {
+                    Ok(sid) => {
+                        self.selected = vec![sid];
+                    }
+                    Err(e) => {
+                        doc.status = format!("Freehand stroke skipped: {e}");
+                    }
+                }
+                CanvasOutcome::Changed
+            }
+            DragMode::Vertex { moved, .. } => {
+                if moved {
+                    doc.commit_preview("Move Vertex");
+                } else {
+                    doc.cancel_preview();
+                }
+                CanvasOutcome::Changed
+            }
+            DragMode::Dimension {
+                start_in,
+                cur_in,
+                kind,
+                offset_in,
+            } => {
+                if (cur_in.0 - start_in.0).hypot(cur_in.1 - start_in.1) >= 0.05 {
+                    match doc.create_dimension_line(
+                        start_in,
+                        cur_in,
+                        offset_in,
+                        kind,
+                        DimensionUnit::AutoPageScale,
+                    ) {
+                        Ok(sid) => {
+                            self.selected = vec![sid];
+                        }
+                        Err(e) => {
+                            doc.status = format!("Dimension line failed: {e}");
+                        }
+                    }
+                }
                 CanvasOutcome::Changed
             }
         }
@@ -1552,6 +1872,71 @@ fn compute_preview_polyline(start: (f64, f64), end: (f64, f64), style: RouteStyl
             }
         }
     }
+}
+
+fn should_close_freehand(pts: &[(f64, f64)]) -> bool {
+    if pts.len() < 6 {
+        return false;
+    }
+    let Some(&first) = pts.first() else {
+        return false;
+    };
+    let Some(&last) = pts.last() else {
+        return false;
+    };
+    if (last.0 - first.0).hypot(last.1 - first.1) > 0.25 {
+        return false;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &(x, y) in pts {
+        if x.is_finite() && y.is_finite() {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+    }
+    (max_x - min_x).hypot(max_y - min_y) >= 0.35
+}
+
+fn hit_vertex_edge(
+    verts: &[officina_diagram::path_edit::PathVertex],
+    page_h_in: f64,
+    cam: &Camera,
+    pt: Point,
+    tol_px: f32,
+) -> Option<(u32, usize)> {
+    let anchors: Vec<&officina_diagram::path_edit::PathVertex> = verts
+        .iter()
+        .filter(|v| v.handle == HandleKind::Anchor)
+        .collect();
+    let mut best: Option<(f32, u32, usize)> = None;
+    for pair in anchors.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        if a.sec_ix != b.sec_ix {
+            continue;
+        }
+        let sa = cam.in_to_screen(page_h_in, a.page_pos.0, a.page_pos.1);
+        let sb = cam.in_to_screen(page_h_in, b.page_pos.0, b.page_pos.1);
+        let dx = sb.x - sa.x;
+        let dy = sb.y - sa.y;
+        let len2 = dx * dx + dy * dy;
+        if len2 < 1.0 {
+            continue;
+        }
+        let t = (((pt.x - sa.x) * dx + (pt.y - sa.y) * dy) / len2).clamp(0.0, 1.0);
+        let qx = sa.x + t * dx;
+        let qy = sa.y + t * dy;
+        let d = (pt.x - qx).hypot(pt.y - qy);
+        if d <= tol_px && best.is_none_or(|(bd, _, _)| d < bd) {
+            best = Some((d, a.sec_ix, a.row_ix));
+        }
+    }
+    best.map(|(_, sec_ix, row_ix)| (sec_ix, row_ix))
 }
 
 fn rects_intersect(a: Rect, b: Rect) -> bool {

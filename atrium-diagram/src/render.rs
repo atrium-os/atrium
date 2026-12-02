@@ -17,9 +17,14 @@
 use std::sync::Arc;
 
 use fresco_protocol::{FillPaint, FillParams, TextureXfParams, FILL_MAX_COORD};
+use officina_diagram::dimension::{
+    format_dimension_length_for_page, measured_page_distance, page_scale_ratio, DimensionKind,
+    DimensionUnit, CELL_DIM_KIND,
+};
 use officina_diagram::draw::{dash_lengths_pt, draw_page, DrawItem, DrawOptions, DrawPaint};
 use officina_diagram::geom::{apply, mul, shape_to_parent, Affine2D, FillRule, PathStep};
 use officina_diagram::model::{Diagram, GeomRow, LineCap, LineJoin, Page, Rgba, Shape, ShapeId};
+use officina_diagram::path_edit::{extract_editable_vertices, HandleKind};
 use officina_diagram::routing;
 use officina_diagram::units::PT_PER_IN;
 use officina_text::layout::Fonts;
@@ -386,6 +391,10 @@ pub struct OverlayState {
     pub smart_guides: Vec<SmartGuide>,
     pub marquee: Option<(Point, Point)>,
     pub live_connector_pts: Vec<(f64, f64)>,
+    pub live_freehand_pts: Vec<(f64, f64)>,
+    pub live_dimension: Option<((f64, f64), (f64, f64), DimensionKind)>,
+    pub vertex_edit_shape: Option<ShapeId>,
+    pub active_vertex: Option<(u32, usize, HandleKind)>,
     pub show_grid: bool,
     pub editing_text_shape: Option<ShapeId>,
     pub caret_screen: Option<(Point, f32)>,
@@ -1552,14 +1561,118 @@ pub fn render_overlays(
         }
     }
 
-    // 4. Selection overlays: connector waypoint/endpoint handles for single 1D connector,
-    //    or bounding box + 8 resize handles + rotate handle + yellow control handles for 2D shapes.
-    let single_1d = ov.selected.len() == 1
+    // 4. Selection overlays: vertex-edit diamonds & Bézier handle circles, connector
+    //    waypoint/endpoint handles for single 1D connector, or bounding box + 8 resize
+    //    handles + rotate handle + yellow control handles for 2D shapes.
+    let single_1d = ov.vertex_edit_shape.is_none()
+        && ov.selected.len() == 1
         && page
             .shape(ov.selected[0])
             .is_some_and(|s| s.is_1d && s.line_1d.is_some());
 
-    if single_1d {
+    if let Some(vsid) = ov.vertex_edit_shape {
+        if let Some(sel_rect) = shape_screen_aabb(page, vsid, cam) {
+            let mut faint = rgb(0x7C3AED);
+            faint.a = 0.45;
+            stroke_rect_lines(ctx, sel_rect, 1.0, faint);
+        }
+        let verts = extract_editable_vertices(page, vsid);
+        let vert_stroke = rgb(0x7C3AED);
+        let ctrl_col = rgb(0x0EA5E9);
+        let arm_col = rgb(0x94A3B8);
+        let clip_rect = [
+            cam.viewport.x(),
+            cam.viewport.y(),
+            cam.viewport.x() + cam.viewport.w(),
+            cam.viewport.y() + cam.viewport.h(),
+        ];
+
+        // First draw Bézier tangent arms connecting Ctrl1/Ctrl2 handles to their anchors.
+        for v in &verts {
+            if !v.is_control() {
+                continue;
+            }
+            let anchor_opt = match v.handle {
+                HandleKind::Ctrl1 => verts
+                    .iter()
+                    .rev()
+                    .find(|a| {
+                        a.sec_ix == v.sec_ix
+                            && a.handle == HandleKind::Anchor
+                            && a.row_ix < v.row_ix
+                    })
+                    .or_else(|| {
+                        verts.iter().find(|a| {
+                            a.sec_ix == v.sec_ix
+                                && a.handle == HandleKind::Anchor
+                                && a.row_ix == v.row_ix
+                        })
+                    }),
+                HandleKind::Ctrl2 => verts.iter().find(|a| {
+                    a.sec_ix == v.sec_ix
+                        && a.handle == HandleKind::Anchor
+                        && a.row_ix == v.row_ix
+                }),
+                HandleKind::Anchor => None,
+            };
+            if let Some(anchor) = anchor_opt {
+                let p0 = cam.in_to_screen(page.height_in, anchor.page_pos.0, anchor.page_pos.1);
+                let p1 = cam.in_to_screen(page.height_in, v.page_pos.0, v.page_pos.1);
+                ctx.add(Node::Path {
+                    p0: (p0.x, p0.y),
+                    p1: (p1.x, p1.y),
+                    width: 1.0,
+                    color: arm_col,
+                });
+            }
+        }
+
+        // Draw draggable anchor diamonds and Bézier handle circles (capped for Fresco budget).
+        for v in verts.iter().take(256) {
+            let sp = cam.in_to_screen(page.height_in, v.page_pos.0, v.page_pos.1);
+            if !cam.viewport.contains(sp) {
+                continue;
+            }
+            let is_active = ov.active_vertex == Some((v.sec_ix, v.row_ix, v.handle));
+            match v.handle {
+                HandleKind::Anchor => {
+                    let r = if is_active { 6.0_f32 } else { 4.8_f32 };
+                    let dp = PathData::new()
+                        .move_to(0.0, -r)
+                        .line_to(r, 0.0)
+                        .line_to(0.0, r)
+                        .line_to(-r, 0.0)
+                        .close();
+                    let fill_c = if is_active { vert_stroke } else { white };
+                    let stroke_c = if is_active { white } else { vert_stroke };
+                    let sh = PShape::new(dp)
+                        .fill(Paint::Solid(fill_c))
+                        .stroke(PStroke::new(Paint::Solid(stroke_c), 1.5))
+                        .transform([1.0, 0.0, 0.0, 1.0, sp.x, sp.y]);
+                    for mut fp in sh.fills() {
+                        fp.clip = Some(clip_rect);
+                        if normalize_fill_bounds(&mut fp) && fp.validate().is_ok() {
+                            ctx.add(Node::Fill(Arc::new(fp)));
+                        }
+                    }
+                }
+                HandleKind::Ctrl1 | HandleKind::Ctrl2 => {
+                    let r = if is_active { 5.0_f32 } else { 4.0_f32 };
+                    ctx.add(Node::Rect {
+                        rect: Rect::new(sp.x - r, sp.y - r, r * 2.0, r * 2.0),
+                        fill: if is_active { yellow_ctrl } else { ctrl_col },
+                        radius: r,
+                    });
+                    let ir = (r - 1.75).max(1.0);
+                    ctx.add(Node::Rect {
+                        rect: Rect::new(sp.x - ir, sp.y - ir, ir * 2.0, ir * 2.0),
+                        fill: white,
+                        radius: ir,
+                    });
+                }
+            }
+        }
+    } else if single_1d {
         let cid = ov.selected[0];
         for h in connector_waypoint_handles(page, cid, cam) {
             let sp = h.screen;
@@ -1668,6 +1781,82 @@ pub fn render_overlays(
         }
     }
 
+    // 5b. Live freehand Pen tool stroke polyline preview (bounded to <= 512 segments).
+    if ov.live_freehand_pts.len() >= 2 {
+        let pen_col = rgb(0x4F46E5);
+        let n = ov.live_freehand_pts.len();
+        let stride = if n > 512 { (n + 511) / 512 } else { 1 };
+        let mut prev = ov.live_freehand_pts[0];
+        let mut idx = stride;
+        while idx < n {
+            let cur = ov.live_freehand_pts[idx];
+            let p0 = cam.in_to_screen(page.height_in, prev.0, prev.1);
+            let p1 = cam.in_to_screen(page.height_in, cur.0, cur.1);
+            ctx.add(Node::Path {
+                p0: (p0.x, p0.y),
+                p1: (p1.x, p1.y),
+                width: 2.0,
+                color: pen_col,
+            });
+            prev = cur;
+            idx = idx.saturating_add(stride);
+        }
+        if let Some(&last) = ov.live_freehand_pts.last() {
+            if (last.0 - prev.0).hypot(last.1 - prev.1) > 1e-6 {
+                let p0 = cam.in_to_screen(page.height_in, prev.0, prev.1);
+                let p1 = cam.in_to_screen(page.height_in, last.0, last.1);
+                ctx.add(Node::Path {
+                    p0: (p0.x, p0.y),
+                    p1: (p1.x, p1.y),
+                    width: 2.0,
+                    color: pen_col,
+                });
+            }
+        }
+    }
+
+    // 5c. Live architectural Dimension Line drag preview + scaled readout.
+    if let Some((p0_in, p1_in, kind)) = ov.live_dimension {
+        let s0 = cam.in_to_screen(page.height_in, p0_in.0, p0_in.1);
+        let s1 = cam.in_to_screen(page.height_in, p1_in.0, p1_in.1);
+        ctx.add(Node::Path {
+            p0: (s0.x, s0.y),
+            p1: (s1.x, s1.y),
+            width: 1.5,
+            color: accent,
+        });
+        for sp in [s0, s1] {
+            ctx.add(Node::Rect {
+                rect: Rect::new(sp.x - 3.5, sp.y - 3.5, 7.0, 7.0),
+                fill: accent,
+                radius: 3.5,
+            });
+        }
+        let phys = measured_page_distance(p0_in, p1_in, kind);
+        let real_len = phys * page_scale_ratio(page);
+        let label = format_dimension_length_for_page(real_len, DimensionUnit::AutoPageScale, page);
+        if !label.is_empty() {
+            let mx = (s0.x + s1.x) * 0.5;
+            let my = (s0.y + s1.y) * 0.5 - 14.0;
+            let bw = (label.len() as f32 * 6.8 + 12.0).clamp(48.0, 140.0);
+            ctx.add(Node::Rect {
+                rect: Rect::new(mx - bw * 0.5, my - 9.0, bw, 18.0),
+                fill: white,
+                radius: 3.0,
+            });
+            ctx.add(Node::Text {
+                rect: Rect::new(mx - bw * 0.5 + 4.0, my - 7.0, bw - 8.0, 14.0),
+                content: label,
+                style: TextStyle {
+                    family: font::MONO.into(),
+                    size: 10.0,
+                    weight: Weight::Semibold,
+                    color: rgb(0x0F172A),
+                },
+            });
+        }
+    }
+
     // 6. Rubber-band marquee selection box.
     if let Some((a, b)) = ov.marquee {
         let rx = a.x.min(b.x);
@@ -1770,6 +1959,23 @@ pub fn connector_waypoint_handles(
     };
     if !sh.is_1d {
         return Vec::new();
+    }
+    // Live architectural dimension lines expose exact measured Begin/End anchors (no midpoint waypoints).
+    if sh.cells.contains_key(CELL_DIM_KIND) {
+        if let Some(l) = sh.line_1d {
+            return vec![
+                ConnectorHandle {
+                    kind: ConnectorHandleKind::Begin,
+                    page_in: (l.begin_x, l.begin_y),
+                    screen: cam.in_to_screen(page.height_in, l.begin_x, l.begin_y),
+                },
+                ConnectorHandle {
+                    kind: ConnectorHandleKind::End,
+                    page_in: (l.end_x, l.end_y),
+                    screen: cam.in_to_screen(page.height_in, l.end_x, l.end_y),
+                },
+            ];
+        }
     }
     let poly = connector_polyline_in(sh);
     if poly.len() < 2 {

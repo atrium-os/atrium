@@ -1,12 +1,14 @@
 //! Collapsible left **Stencil & Page/Layer Dock**
 //! (`docs/spec/officina-diagram.md` §5.5, §5.6, §6.4).
 //!
-//! Ships all 7 clean-room built-in stencil packs (Basic Shapes, Flowchart, UML,
-//! Network & Cloud, Org Chart, ER / Database, BPMN / Swimlanes) alongside custom
-//! `.ostencil`/`.vssx` packs, layer visibility/lock/print/active toggles, and
-//! page tabs with add/rename/reorder/background-page assignment.
+//! Ships all 9 clean-room built-in stencil packs (Basic Shapes, Flowchart, UML,
+//! Network & Cloud, Org Chart, Entity-Relationship, BPMN & Swimlanes, Floor Plan
+//! & Architecture, UI Wireframe & Mobile) alongside custom `.ostencil`/`.vssx`
+//! packs, full Layer CRUD (add, rename, delete, visible/lock/print/active/color
+//! override), and page tabs with add/rename/reorder/background-page assignment.
 
-use officina_diagram::model::{Layer, Master, Page, ShapeId, Stencil};
+use officina_diagram::dimension::{sync_dimension_geometry, CELL_DIM_KIND, CELL_DIM_OFFSET};
+use officina_diagram::model::{Master, Page, ShapeId, Stencil};
 use officina_diagram::ops::DiagramOp;
 use officina_diagram::stencils;
 use pergola::geom::Rect;
@@ -37,10 +39,15 @@ pub enum DockAction {
     PlaceMaster { pack_idx: usize, master_idx: usize },
     LoadCustomStencil,
     AddLayer,
+    BeginRenameLayer(u32),
+    RenameLayerTo(u32, String),
+    CancelRenameLayer,
+    DeleteLayer(u32),
     ToggleLayerVisible(u32),
     ToggleLayerLock(u32),
     ToggleLayerPrint(u32),
     ToggleLayerActive(u32),
+    ToggleLayerColor(u32),
     SelectPage(usize),
     AddPage,
     RenamePage(usize),
@@ -55,7 +62,7 @@ pub enum DockAction {
     AssignBackPage(usize),
 }
 
-/// Returns all 7 clean-room built-in stencil packs from `officina-diagram`.
+/// Returns all 9 clean-room built-in stencil packs from `officina-diagram`.
 pub fn all_builtin_stencils() -> Vec<Stencil> {
     stencils::builtin_stencils()
 }
@@ -116,6 +123,26 @@ pub fn place_master(
     inst.master_shape_id = Some(root.id);
     inst.xform.pin_x = pin_x;
     inst.xform.pin_y = pin_y;
+    let is_dim = inst.cells.contains_key(CELL_DIM_KIND);
+    let dim_offset = if is_dim {
+        inst.cells
+            .get(CELL_DIM_OFFSET)
+            .and_then(|c| c.val.as_f64())
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.35)
+    } else {
+        0.0
+    };
+    if let Some(l) = inst.line_1d.as_mut() {
+        let hw = inst.xform.width * 0.5;
+        l.begin_x = pin_x - hw;
+        l.begin_y = pin_y - dim_offset;
+        l.end_x = pin_x + hw;
+        l.end_y = pin_y - dim_offset;
+    }
+    if is_dim {
+        sync_dimension_geometry(&mut inst);
+    }
     inst.children.clear();
     if !active_layers.is_empty() {
         inst.layer_members = active_layers;
@@ -318,16 +345,22 @@ pub fn delete_page(doc: &mut Doc, idx: usize) -> bool {
 
 /// Adds a new layer to the active page via an undoable `DiagramOp::SetLayer`.
 pub fn add_layer(doc: &mut Doc, name: impl Into<String>) -> Option<u32> {
-    let page = doc.current_page()?;
-    let page_id = page.id;
-    let next_lid = page.layers.iter().map(|l| l.id).max().map_or(0, |m| m + 1);
-    let layer = Layer {
-        id: next_lid,
-        name: name.into(),
-        ..Default::default()
-    };
-    doc.run("Add Layer", vec![DiagramOp::SetLayer { page_id, layer }]);
-    Some(next_lid)
+    doc.add_layer(name)
+}
+
+/// Renames layer `layer_id` on the active page via an undoable `DiagramOp::SetLayer`.
+pub fn rename_layer(doc: &mut Doc, layer_id: u32, new_name: &str) -> bool {
+    doc.rename_layer(layer_id, new_name)
+}
+
+/// Deletes layer `layer_id` on the active page atomically (stripping memberships too).
+pub fn delete_layer(doc: &mut Doc, layer_id: u32) -> bool {
+    doc.delete_layer(layer_id)
+}
+
+/// Toggles / cycles a layer's color override via an undoable `DiagramOp::SetLayer`.
+pub fn toggle_layer_color(doc: &mut Doc, layer_id: u32) -> bool {
+    doc.toggle_layer_color_override(layer_id)
 }
 
 /// Renders the collapsible left Stencil & Layer Dock.
@@ -340,6 +373,7 @@ pub fn render_dock(
     active_pack: usize,
     search: Mutable<TextEdit>,
     page: Option<&Page>,
+    renaming_layer: Option<(u32, Mutable<TextEdit>)>,
     emit: impl Fn(DockAction) + Clone + Send + Sync + 'static,
 ) {
     let t = ctx.theme;
@@ -515,17 +549,66 @@ pub fn render_dock(
                     });
                 }
                 for layer in &p.layers {
-                    if y + 52.0 > rect.y() + rect.h() {
+                    if y + 60.0 > rect.y() + rect.h() {
                         break;
                     }
-                    ctx.add(Node::Text {
-                        rect: Rect::new(rect.x() + pad, y, inner_w, 18.0),
-                        content: layer.name.clone(),
-                        style: lbl_style.clone(),
-                    });
-                    y += 20.0;
                     let lid = layer.id;
-                    let bw = ((inner_w - 12.0) / 4.0).max(36.0);
+                    if let Some((ren_lid, ref edit_state)) = renaming_layer {
+                        if ren_lid == lid {
+                            let fw = (inner_w - 58.0).max(72.0);
+                            let e_sub = emit.clone();
+                            let edit_ok = edit_state.clone();
+                            TextField::new(edit_state.clone())
+                                .placeholder("Layer name...")
+                                .autofocus(true)
+                                .at(rect.x() + pad, y)
+                                .width(fw)
+                                .on_submit(move |txt| {
+                                    e_sub(DockAction::RenameLayerTo(lid, txt.to_string()))
+                                })
+                                .render(ctx);
+                            let e_ok = emit.clone();
+                            Button::primary("OK")
+                                .at(rect.x() + pad + fw + 3.0, y)
+                                .width(30.0)
+                                .on_click(move || {
+                                    let txt = edit_ok.get_cloned().text().to_string();
+                                    e_ok(DockAction::RenameLayerTo(lid, txt));
+                                })
+                                .render(ctx);
+                            let e_cx = emit.clone();
+                            Button::ghost("x")
+                                .at(rect.x() + pad + fw + 36.0, y)
+                                .width(22.0)
+                                .on_click(move || e_cx(DockAction::CancelRenameLayer))
+                                .render(ctx);
+                            y += 32.0;
+                        } else {
+                            render_layer_header_row(
+                                ctx,
+                                rect.x() + pad,
+                                y,
+                                inner_w,
+                                layer,
+                                &lbl_style,
+                                &emit,
+                            );
+                            y += 26.0;
+                        }
+                    } else {
+                        render_layer_header_row(
+                            ctx,
+                            rect.x() + pad,
+                            y,
+                            inner_w,
+                            layer,
+                            &lbl_style,
+                            &emit,
+                        );
+                        y += 26.0;
+                    }
+
+                    let bw = ((inner_w - 16.0) / 5.0).max(32.0);
                     let mut bx = rect.x() + pad;
 
                     let e1 = emit.clone();
@@ -578,12 +661,67 @@ pub fn render_dock(
                     .width(bw)
                     .on_click(move || e4(DockAction::ToggleLayerActive(lid)))
                     .render(ctx);
+                    bx += bw + 4.0;
 
-                    y += 36.0;
+                    let e5 = emit.clone();
+                    (if layer.color.is_some() {
+                        Button::primary("C")
+                    } else {
+                        Button::secondary("C")
+                    })
+                    .tooltip("Toggle / cycle layer color override")
+                    .at(bx, y)
+                    .width(bw)
+                    .on_click(move || e5(DockAction::ToggleLayerColor(lid)))
+                    .render(ctx);
+
+                    y += 34.0;
                 }
             }
         }
     }
+}
+
+fn render_layer_header_row(
+    ctx: &mut Ctx,
+    x0: f32,
+    y: f32,
+    inner_w: f32,
+    layer: &officina_diagram::model::Layer,
+    lbl_style: &TextStyle,
+    emit: &(impl Fn(DockAction) + Clone + Send + Sync + 'static),
+) {
+    let lid = layer.id;
+    let mut name_x = x0;
+    let mut name_w = (inner_w - 64.0).max(40.0);
+    if let Some(rgb24) = layer.color {
+        ctx.add(Node::Rect {
+            rect: Rect::new(x0, y + 6.0, 10.0, 10.0),
+            fill: crate::render::rgb(rgb24),
+            radius: 2.0,
+        });
+        name_x += 14.0;
+        name_w = (name_w - 14.0).max(28.0);
+    }
+    ctx.add(Node::Text {
+        rect: Rect::new(name_x, y + 4.0, name_w, 16.0),
+        content: layer.name.clone(),
+        style: lbl_style.clone(),
+    });
+    let e_ren = emit.clone();
+    Button::ghost("Ren")
+        .tooltip("Rename layer")
+        .at(x0 + inner_w - 60.0, y)
+        .width(34.0)
+        .on_click(move || e_ren(DockAction::BeginRenameLayer(lid)))
+        .render(ctx);
+    let e_del = emit.clone();
+    Button::ghost("x")
+        .tooltip("Delete layer")
+        .at(x0 + inner_w - 24.0, y)
+        .width(24.0)
+        .on_click(move || e_del(DockAction::DeleteLayer(lid)))
+        .render(ctx);
 }
 
 /// Renders the bottom Page Tabs strip (clickable page tabs with `[BG]` badge,

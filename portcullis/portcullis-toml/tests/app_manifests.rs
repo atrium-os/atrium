@@ -84,6 +84,7 @@ fn diagram_converts_in_a_worker_and_views_templates() {
         "application/vnd.ms-visio.drawing.macroenabled.main+xml",
         "application/vnd.ms-visio.stencil.macroenabled.main+xml",
         "application/vnd.oasis.opendocument.graphics",
+        "application/vnd.jgraph.mxfile",
     ] {
         assert!(
             m.opens.iter().any(|o| o.mode == OpenMode::Edit && o.types.iter().any(|t| t == edit_mime)),
