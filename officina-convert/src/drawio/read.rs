@@ -11,7 +11,6 @@
 //! in amortized O(N) time.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fmt;
 
 use officina_diagram::model::*;
 use officina_diagram::routing::set_manual_waypoints;
@@ -19,6 +18,7 @@ use officina_diagram::units::{Unit, PT_PER_IN};
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::NsReader;
 
+pub use super::DrawioError;
 use super::*;
 use crate::report::{Kind, Report};
 use crate::xml;
@@ -44,25 +44,6 @@ const DEFAULT_PAGE_H_PX: f64 = 1100.0;
 
 /// Default draw.io grid size in CSS pixels.
 const DEFAULT_GRID_PX: f64 = 10.0;
-
-#[derive(Debug)]
-pub enum DrawioError {
-    Xml(String),
-    Bad(String),
-    Limit(String),
-}
-
-impl fmt::Display for DrawioError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            DrawioError::Xml(e) => write!(f, "damaged draw.io XML: {e}"),
-            DrawioError::Bad(e) => write!(f, "not a draw.io diagram this can read: {e}"),
-            DrawioError::Limit(e) => write!(f, "draw.io limit exceeded: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for DrawioError {}
 
 /// Import statistics and structured fidelity report returned alongside a read diagram.
 #[derive(Debug, Default)]
@@ -1737,11 +1718,19 @@ fn parse_graph_model(
             if style.is_container() {
                 let start_size_px = style.f64_opt("startSize").unwrap_or(23.0).clamp(0.0, 2000.0);
                 let members = container_members.remove(&sid).unwrap_or_default();
-                sh.structure = Structure {
-                    kind: StructureKind::Container {
+                let kind = if style.is_swimlane() && style.flag("horizontal") == Some(false) {
+                    StructureKind::Swimlane {
+                        horizontal: false,
+                        header_in: (start_size_px / PX_PER_IN).clamp(0.15, 4.0),
+                    }
+                } else {
+                    StructureKind::Container {
                         margin_in: 0.15,
                         lock_membership: false,
-                    },
+                    }
+                };
+                sh.structure = Structure {
+                    kind,
                     members,
                     relationships: None,
                 };

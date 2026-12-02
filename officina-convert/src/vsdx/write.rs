@@ -219,14 +219,16 @@ impl<'d> PkgWriter<'d> {
         self.add_part(&mut zw, "docProps/core.xml", core_xml.as_bytes())?;
         self.overrides.push(("/docProps/core.xml".into(), CT_CORE_PROPS.into()));
 
-        // Theme (`visio/theme/theme1.xml`).
-        let theme_xml = build_theme_xml(&self.doc.theme);
-        self.add_part(&mut zw, "visio/theme/theme1.xml", theme_xml.as_bytes())?;
-        self.overrides.push(("/visio/theme/theme1.xml".into(), CT_THEME.into()));
-
         // Document relationships (`visio/_rels/document.xml.rels`).
         let mut doc_rels = RelsBuilder::default();
-        doc_rels.add(REL_THEME, "theme/theme1.xml");
+
+        // Theme (`visio/theme/theme1.xml`) whenever the document carries palette colors or fonts.
+        if has_theme_content(&self.doc.theme) {
+            let theme_xml = build_theme_xml(&self.doc.theme);
+            self.add_part(&mut zw, "visio/theme/theme1.xml", theme_xml.as_bytes())?;
+            self.overrides.push(("/visio/theme/theme1.xml".into(), CT_THEME.into()));
+            doc_rels.add(REL_THEME, "theme/theme1.xml");
+        }
 
         // Masters (`visio/masters/masters.xml` + `masterN.xml`).
         if !self.doc.masters.is_empty() {
@@ -418,6 +420,7 @@ impl<'d> PkgWriter<'d> {
             );
             if !m.shapes.is_empty() {
                 body.push_str("<Shapes>");
+                let member_rels = collect_member_relationships(&m.shapes);
                 let roots: Vec<ShapeId> = if m.root_shapes.is_empty() {
                     m.shapes.iter().map(|sh| sh.id).collect()
                 } else {
@@ -425,7 +428,7 @@ impl<'d> PkgWriter<'d> {
                 };
                 for rid_s in roots {
                     if let Some(sh) = m.find_shape(rid_s) {
-                        self.emit_shape(sh, &m.shapes, &mut m_rels, &mut body, 0);
+                        self.emit_shape(sh, &m.shapes, &member_rels, &mut m_rels, &mut body, 0);
                     }
                 }
                 body.push_str("</Shapes>");
@@ -471,6 +474,7 @@ impl<'d> PkgWriter<'d> {
             );
             if !p.shapes.is_empty() {
                 body.push_str("<Shapes>");
+                let member_rels = collect_member_relationships(&p.shapes);
                 let roots: Vec<ShapeId> = if p.top_level.is_empty() {
                     p.shapes.iter().map(|sh| sh.id).collect()
                 } else {
@@ -478,7 +482,7 @@ impl<'d> PkgWriter<'d> {
                 };
                 for sid in roots {
                     if let Some(sh) = p.shape(sid) {
-                        self.emit_shape(sh, &p.shapes, &mut p_rels, &mut body, 0);
+                        self.emit_shape(sh, &p.shapes, &member_rels, &mut p_rels, &mut body, 0);
                     }
                 }
                 body.push_str("</Shapes>");
@@ -569,7 +573,15 @@ impl<'d> PkgWriter<'d> {
         out.push_str("</PageSheet>");
     }
 
-    fn emit_shape(&mut self, s: &Shape, pool: &[Shape], rels: &mut RelsBuilder, out: &mut String, depth: usize) {
+    fn emit_shape(
+        &mut self,
+        s: &Shape,
+        pool: &[Shape],
+        member_rels: &HashMap<ShapeId, String>,
+        rels: &mut RelsBuilder,
+        out: &mut String,
+        depth: usize,
+    ) {
         if depth > MAX_GROUP_DEPTH {
             return;
         }
@@ -663,6 +675,9 @@ impl<'d> PkgWriter<'d> {
         if let Some(rel) = &s.structure.relationships {
             emitted.insert("Relationships");
             emit_str_cell("Relationships", rel, out);
+        } else if let Some(rel) = synthesize_shape_relationship(s, member_rels) {
+            emitted.insert("Relationships");
+            emit_str_cell("Relationships", &rel, out);
         }
         if let Some(dg) = &s.data_graphic {
             if let Some(mid) = dg.master_id {
@@ -701,7 +716,7 @@ impl<'d> PkgWriter<'d> {
         self.emit_control_section(&s.controls, out);
         self.emit_property_section(&s.properties, out);
         self.emit_hyperlink_section(&s.hyperlinks, out);
-        self.emit_user_section(&s.structure, &user_extra, out);
+        self.emit_user_section(&s.structure, s.data_graphic.as_ref(), &user_extra, out);
 
         for sec in &s.opaque_sections {
             emit_opaque_section(sec, out);
@@ -726,7 +741,7 @@ impl<'d> PkgWriter<'d> {
             out.push_str("<Shapes>");
             for &cid in &s.children {
                 if let Some(child) = pool.iter().find(|c| c.id == cid) {
-                    self.emit_shape(child, pool, rels, out, depth + 1);
+                    self.emit_shape(child, pool, member_rels, rels, out, depth + 1);
                 }
             }
             out.push_str("</Shapes>");
@@ -752,9 +767,8 @@ impl<'d> PkgWriter<'d> {
                     emitted.insert("FillPattern");
                     emitted.insert("FillForegnd");
                     emit_num_with_preserved("FillPattern", 1.0, Unit::Num, cells.get("FillPattern"), out);
-                    emit_color_cell("FillForegnd", *c, cells.get("FillForegnd"), out);
-                    if let Color::Rgba(rgba) = *c {
-                        let a = (rgba & 0xFF) as f64 / 255.0;
+                    self.emit_color_cell("FillForegnd", *c, cells.get("FillForegnd"), out);
+                    if let Some(a) = color_alpha_frac(*c) {
                         if a < 0.999 {
                             emitted.insert("FillForegndTrans");
                             emit_num_with_preserved("FillForegndTrans", 1.0 - a, Unit::Pct, cells.get("FillForegndTrans"), out);
@@ -797,10 +811,10 @@ impl<'d> PkgWriter<'d> {
                         HatchPattern::CrossDiag => 7.0,
                     };
                     emit_num_with_preserved("FillPattern", pat_id, Unit::Num, cells.get("FillPattern"), out);
-                    emit_color_cell("FillForegnd", *fg, cells.get("FillForegnd"), out);
+                    self.emit_color_cell("FillForegnd", *fg, cells.get("FillForegnd"), out);
                     if let Some(b) = bg {
                         emitted.insert("FillBkgnd");
-                        emit_color_cell("FillBkgnd", *b, cells.get("FillBkgnd"), out);
+                        self.emit_color_cell("FillBkgnd", *b, cells.get("FillBkgnd"), out);
                     }
                 }
                 Fill::Picture { .. } => {
@@ -816,9 +830,8 @@ impl<'d> PkgWriter<'d> {
             emitted.insert("LineCap");
             if let Some(c) = st.color {
                 emitted.insert("LineColor");
-                emit_color_cell("LineColor", c, cells.get("LineColor"), out);
-                if let Color::Rgba(rgba) = c {
-                    let a = (rgba & 0xFF) as f64 / 255.0;
+                self.emit_color_cell("LineColor", c, cells.get("LineColor"), out);
+                if let Some(a) = color_alpha_frac(c) {
                     if a < 0.999 {
                         emitted.insert("LineColorTrans");
                         emit_num_with_preserved("LineColorTrans", 1.0 - a, Unit::Pct, cells.get("LineColorTrans"), out);
@@ -885,7 +898,7 @@ impl<'d> PkgWriter<'d> {
             emitted.insert("ShdwOffsetX");
             emitted.insert("ShdwOffsetY");
             emit_num_with_preserved("ShdwPattern", 1.0, Unit::Num, cells.get("ShdwPattern"), out);
-            emit_color_cell("ShdwForegnd", sh.color, cells.get("ShdwForegnd"), out);
+            self.emit_color_cell("ShdwForegnd", sh.color, cells.get("ShdwForegnd"), out);
             emit_num_with_preserved("ShdwOffsetX", sh.offset_x_in, Unit::In, cells.get("ShdwOffsetX"), out);
             emit_num_with_preserved("ShdwOffsetY", sh.offset_y_in, Unit::In, cells.get("ShdwOffsetY"), out);
         }
@@ -907,7 +920,7 @@ impl<'d> PkgWriter<'d> {
                     }
                     out.push_str("/>");
                 }
-                other => emit_color_cell("TextBkgnd", other, cells.get("TextBkgnd"), out),
+                other => self.emit_color_cell("TextBkgnd", other, cells.get("TextBkgnd"), out),
             }
         }
         if let Some(m) = style.text_margin_in {
@@ -934,10 +947,9 @@ impl<'d> PkgWriter<'d> {
         out.push_str("<Section N=\"FillGradient\">");
         for (ix, st) in stops.iter().enumerate() {
             let _ = write!(out, "<Row IX=\"{ix}\">");
-            emit_color_cell("GradientStopColor", st.color, None, out);
+            self.emit_color_cell("GradientStopColor", st.color, None, out);
             let _ = write!(out, "<Cell N=\"GradientStopPosition\" V=\"{}\"/>", fmt_f64(st.pos as f64));
-            if let Color::Rgba(rgba) = st.color {
-                let a = (rgba & 0xFF) as f64 / 255.0;
+            if let Some(a) = color_alpha_frac(st.color) {
                 if a < 0.999 {
                     let _ = write!(out, "<Cell N=\"GradientStopColorTrans\" V=\"{}\"/>", fmt_f64(1.0 - a));
                 }
@@ -1263,7 +1275,7 @@ impl<'d> PkgWriter<'d> {
             let _ = write!(out, "<Row IX=\"{}\">", cs.ix);
             let _ = write!(out, "<Cell N=\"Font\" V=\"{}\"/>", self.face_id(&cs.font));
             let _ = write!(out, "<Cell N=\"Size\" V=\"{}\" U=\"PT\"/>", fmt_f64(cs.size_pt / PT_PER_IN));
-            emit_color_cell("Color", cs.color, None, out);
+            self.emit_color_cell("Color", cs.color, None, out);
             let mut bits = 0u32;
             if cs.bold {
                 bits |= 1;
@@ -1326,7 +1338,7 @@ impl<'d> PkgWriter<'d> {
         out.push_str("<Section N=\"Field\">");
         for f in fields {
             let _ = write!(out, "<Row IX=\"{}\">", f.ix);
-            let _ = write!(out, "<Cell N=\"Value\" V=\"{}\"", esc(&f.cached));
+            let _ = write!(out, "<Cell N=\"Value\" V=\"{}\" U=\"STR\"", esc(&f.cached));
             if !f.formula.is_empty() {
                 let _ = write!(out, " F=\"{}\"", esc(&f.formula));
             }
@@ -1432,8 +1444,15 @@ impl<'d> PkgWriter<'d> {
             return;
         }
         out.push_str("<Section N=\"Hyperlink\">");
-        for h in links {
-            let _ = write!(out, "<Row N=\"{}\">", esc(&h.name));
+        for (idx, h) in links.iter().enumerate() {
+            let fallback;
+            let row_name = if h.name.trim().is_empty() {
+                fallback = format!("Row_{}", idx + 1);
+                fallback.as_str()
+            } else {
+                h.name.as_str()
+            };
+            let _ = write!(out, "<Row N=\"{}\">", esc(row_name));
             if !h.description.is_empty() {
                 emit_str_cell("Description", &h.description, out);
             }
@@ -1449,9 +1468,19 @@ impl<'d> PkgWriter<'d> {
         out.push_str("</Section>");
     }
 
-    fn emit_user_section(&self, structure: &Structure, extra: &[(&str, &Cell)], out: &mut String) {
+    fn emit_user_section(
+        &self,
+        structure: &Structure,
+        data_graphic: Option<&DataGraphic>,
+        extra: &[(&str, &Cell)],
+        out: &mut String,
+    ) {
         let has_struct = !matches!(structure.kind, StructureKind::None);
-        if !has_struct && extra.is_empty() {
+        let dg_encoded = data_graphic
+            .filter(|dg| !dg.rules.is_empty())
+            .map(encode_atrium_data_graphic)
+            .filter(|s| !s.is_empty());
+        if !has_struct && dg_encoded.is_none() && extra.is_empty() {
             return;
         }
         let mut emitted: HashSet<&str> = HashSet::new();
@@ -1511,6 +1540,14 @@ impl<'d> PkgWriter<'d> {
                 out.push_str("<Row N=\"msvStructureType\"><Cell N=\"Value\" V=\"Callout\" U=\"STR\"/></Row>");
             }
         }
+        if let Some(ref encoded) = dg_encoded {
+            emitted.insert(USER_ATRIUM_DATA_GRAPHIC);
+            let _ = write!(
+                out,
+                "<Row N=\"{USER_ATRIUM_DATA_GRAPHIC}\"><Cell N=\"Value\" V=\"{}\" U=\"STR\"/></Row>",
+                esc(encoded)
+            );
+        }
         for &(name, cell) in extra {
             if !emitted.contains(name) {
                 let _ = write!(out, "<Row N=\"{}\">", esc(name));
@@ -1519,6 +1556,33 @@ impl<'d> PkgWriter<'d> {
             }
         }
         out.push_str("</Section>");
+    }
+
+    fn emit_color_cell(&self, name: &str, color: Color, preserved: Option<&Cell>, out: &mut String) {
+        let val_str = match color {
+            Color::Rgba(c) => format!("#{:06X}", (c >> 8) & 0xFF_FFFF),
+            Color::PaletteIndex(idx) => idx.to_string(),
+            Color::ThemeSlot { .. } => {
+                let resolved = color.resolve(&self.doc.theme, &self.doc.palette);
+                format!("#{:06X}", (resolved >> 8) & 0xFF_FFFF)
+            }
+        };
+        let _ = write!(out, "<Cell N=\"{}\" V=\"{}\"", esc(name), esc(&val_str));
+        if let Some(f) = preserved.and_then(|c| c.formula.as_deref()) {
+            let _ = write!(out, " F=\"{}\"", esc(f));
+        } else if let Color::ThemeSlot { slot, tint, shade, .. } = color {
+            let mut expr = format!("THEMEVAL(\"AccentColor\",{slot})");
+            if tint > 0 {
+                let frac = 1.0 - (tint.clamp(0, 100_000) as f64 / 100_000.0);
+                expr = format!("TINT({expr},{})", fmt_f64(frac));
+            }
+            if shade > 0 {
+                let frac = 1.0 - (shade.clamp(0, 100_000) as f64 / 100_000.0);
+                expr = format!("SHADE({expr},{})", fmt_f64(frac));
+            }
+            let _ = write!(out, " F=\"{}\"", esc(&expr));
+        }
+        out.push_str("/>");
     }
 }
 
@@ -1536,7 +1600,16 @@ fn emit_shape_text(text: &ShapeText, out: &mut String) {
             cur_cp = Some(r.char_ix);
         }
         if let Some(fix) = r.field_ix {
-            let _ = write!(out, "<fld IX=\"{fix}\">{}</fld>", esc(&r.text));
+            let display = if !r.text.is_empty() {
+                r.text.as_str()
+            } else {
+                text.fields
+                    .iter()
+                    .find(|f| f.ix == fix)
+                    .map(|f| f.cached.as_str())
+                    .unwrap_or("")
+            };
+            let _ = write!(out, "<fld IX=\"{fix}\">{}</fld>", esc(display));
         } else {
             out.push_str(&esc(&r.text));
         }
@@ -1630,21 +1703,149 @@ fn emit_bool_cell(name: &str, v: bool, out: &mut String) {
     let _ = write!(out, "<Cell N=\"{}\" V=\"{}\"/>", esc(name), u8::from(v));
 }
 
-fn emit_color_cell(name: &str, color: Color, preserved: Option<&Cell>, out: &mut String) {
-    let val_str = match color {
-        Color::Rgba(c) => format!("#{:06X}", (c >> 8) & 0xFF_FFFF),
-        Color::PaletteIndex(idx) => idx.to_string(),
-        Color::ThemeSlot { slot, .. } => format!("THEMEVAL(\"AccentColor\",{slot})"),
-    };
-    let _ = write!(out, "<Cell N=\"{}\" V=\"{}\"", esc(name), esc(&val_str));
-    if let Some(c) = preserved {
-        if let Some(f) = &c.formula {
-            let _ = write!(out, " F=\"{}\"", esc(f));
-        }
-    } else if let Color::ThemeSlot { slot, .. } = color {
-        let _ = write!(out, " F=\"THEMEVAL(&quot;AccentColor&quot;,{slot})\"");
+fn color_alpha_frac(color: Color) -> Option<f64> {
+    match color {
+        Color::Rgba(rgba) => Some((rgba & 0xFF) as f64 / 255.0),
+        Color::ThemeSlot { alpha, .. } => Some(alpha as f64 / 255.0),
+        Color::PaletteIndex(_) => None,
     }
-    out.push_str("/>");
+}
+
+fn has_theme_content(theme: &Theme) -> bool {
+    !theme.name.trim().is_empty()
+        || !theme.major_font.trim().is_empty()
+        || !theme.minor_font.trim().is_empty()
+        || theme.colors.iter().any(|&c| c != 0)
+}
+
+/// Pre-computes Visio-canonical member -> container `DEPENDSON` formulas for every
+/// member listed in any `Container` (`1`), `List` (`4`), or `Swimlane` (`4`) on a page.
+fn collect_member_relationships(pool: &[Shape]) -> HashMap<ShapeId, String> {
+    let mut map: HashMap<ShapeId, String> = HashMap::new();
+    for container in pool {
+        let role = match container.structure.kind {
+            StructureKind::Container { .. } => 1,
+            StructureKind::List { .. } | StructureKind::Swimlane { .. } => 4,
+            StructureKind::None | StructureKind::Callout { .. } => continue,
+        };
+        for &mid in &container.structure.members {
+            if mid != container.id {
+                map.entry(mid).or_insert_with(|| {
+                    format!("SUM(DEPENDSON({role},Sheet.{}!SheetRef()))", container.id)
+                });
+            }
+        }
+    }
+    map
+}
+
+fn synthesize_shape_relationship(
+    shape: &Shape,
+    member_rels: &HashMap<ShapeId, String>,
+) -> Option<String> {
+    if let StructureKind::Callout { target: Some(tid) } = shape.structure.kind {
+        if tid != shape.id {
+            return Some(format!("SUM(DEPENDSON(2,Sheet.{tid}!SheetRef()))"));
+        }
+    }
+    member_rels.get(&shape.id).cloned()
+}
+
+/// Percent-encodes a token for `User.AtriumDataGraphic` (`%`, `;`, `|`, `,`, `=`, `:`,
+/// and ASCII control bytes `< 0x20` are encoded as `%XX`) so arbitrary UTF-8 strings
+/// round-trip losslessly with zero external parser dependencies.
+fn push_dg_token(out: &mut String, raw: &str) {
+    for ch in raw.chars() {
+        if (ch as u32) < 0x20 || matches!(ch, '%' | ';' | '|' | ',' | '=' | ':') {
+            let _ = write!(out, "%{:02X}", ch as u32);
+        } else {
+            out.push(ch);
+        }
+    }
+}
+
+fn push_dg_color(out: &mut String, color: Color) {
+    match color {
+        Color::Rgba(v) => {
+            let _ = write!(out, "r:{v:08X}");
+        }
+        Color::ThemeSlot { slot, tint, shade, alpha } => {
+            let _ = write!(out, "t:{slot}:{tint}:{shade}:{alpha}");
+        }
+        Color::PaletteIndex(idx) => {
+            let _ = write!(out, "p:{idx}");
+        }
+    }
+}
+
+/// Encodes `dg.rules` into a compact, zero-dependency `User.AtriumDataGraphic` value
+/// strictly bounded to [`MAX_FORMULA_BYTES`] (`4096` bytes) for lossless `.vsdx` round-trip.
+fn encode_atrium_data_graphic(dg: &DataGraphic) -> String {
+    if dg.rules.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("v1");
+    let mut written = 0usize;
+    for rule in dg.rules.iter().take(128) {
+        let mut rec = String::new();
+        match rule {
+            DataGraphicRule::ColorByValue { prop, rules } => {
+                rec.push_str("cbv|");
+                push_dg_token(&mut rec, prop);
+                rec.push('|');
+                for (idx, (val, col)) in rules.iter().take(128).enumerate() {
+                    if idx > 0 {
+                        rec.push(',');
+                    }
+                    push_dg_token(&mut rec, val);
+                    rec.push('=');
+                    push_dg_color(&mut rec, *col);
+                }
+            }
+            DataGraphicRule::TextCallout { prop, label } => {
+                rec.push_str("txt|");
+                push_dg_token(&mut rec, prop);
+                rec.push('|');
+                push_dg_token(&mut rec, label);
+            }
+            DataGraphicRule::DataBar { prop, min, max, color } => {
+                if !min.is_finite() || !max.is_finite() {
+                    continue;
+                }
+                rec.push_str("bar|");
+                push_dg_token(&mut rec, prop);
+                let _ = write!(rec, "|{}|{}|", fmt_f64(*min), fmt_f64(*max));
+                push_dg_color(&mut rec, *color);
+            }
+            DataGraphicRule::IconSet { prop, thresholds } => {
+                rec.push_str("ico|");
+                push_dg_token(&mut rec, prop);
+                rec.push('|');
+                let mut first = true;
+                for &t in thresholds.iter().take(64) {
+                    if !t.is_finite() {
+                        continue;
+                    }
+                    if !first {
+                        rec.push(',');
+                    }
+                    first = false;
+                    rec.push_str(&fmt_f64(t));
+                }
+            }
+        }
+        if out.len().saturating_add(1).saturating_add(rec.len()) > MAX_FORMULA_BYTES {
+            break;
+        }
+        out.push(';');
+        out.push_str(&rec);
+        written += 1;
+    }
+    if written == 0 {
+        String::new()
+    } else {
+        out
+    }
 }
 
 fn fmt_f64(v: f64) -> String {
@@ -1662,10 +1863,15 @@ fn build_theme_xml(theme: &Theme) -> String {
         "dk1", "lt1", "dk2", "lt2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hlink",
         "folHlink",
     ];
+    let theme_name = if theme.name.trim().is_empty() {
+        "Atrium"
+    } else {
+        theme.name.as_str()
+    };
     let mut s = format!(
         "{XML_HEAD}<a:theme xmlns:a=\"{NS_DRAWINGML}\" name=\"{}\"><a:themeElements><a:clrScheme name=\"{}\">",
-        esc(&theme.name),
-        esc(&theme.name)
+        esc(theme_name),
+        esc(theme_name)
     );
     for (slot, &rgb) in SLOTS.iter().zip(theme.colors.iter()) {
         let _ = write!(s, "<a:{slot}><a:srgbClr val=\"{:06X}\"/></a:{slot}>", rgb & 0xFF_FFFF);
@@ -1673,11 +1879,11 @@ fn build_theme_xml(theme: &Theme) -> String {
     let _ = write!(
         s,
         "</a:clrScheme><a:fontScheme name=\"{}\">\
-         <a:majorFont><a:latin typeface=\"{}\"/></a:majorFont>\
-         <a:minorFont><a:latin typeface=\"{}\"/></a:minorFont>\
+         <a:majorFont><a:latin typeface=\"{}\"/><a:ea typeface=\"\"/><a:cs typeface=\"\"/></a:majorFont>\
+         <a:minorFont><a:latin typeface=\"{}\"/><a:ea typeface=\"\"/><a:cs typeface=\"\"/></a:minorFont>\
          </a:fontScheme><a:fmtScheme name=\"Atrium\"><a:fillStyleLst/><a:lnStyleLst/><a:effectStyleLst/><a:bgFillStyleLst/></a:fmtScheme>\
          </a:themeElements></a:theme>",
-        esc(&theme.name),
+        esc(theme_name),
         esc(&theme.major_font),
         esc(&theme.minor_font)
     );

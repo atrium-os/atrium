@@ -13,6 +13,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
+use officina_diagram::containers::{
+    parse_depends_on_refs, DEPENDSON_CALLOUT_TARGET, DEPENDSON_CONTAINED_BY, DEPENDSON_LIST_MEMBER,
+};
 use officina_diagram::model::*;
 use officina_diagram::shapesheet::{parse_nurbs_formula, parse_polyline_formula};
 use officina_diagram::units::{Unit, PT_PER_IN};
@@ -29,6 +32,8 @@ use crate::zip::{Archive, ZipError};
 
 /// Maximum uncompressed byte size of a single XML part inside a Visio package.
 pub const MAX_XML_BYTES: u64 = 64 << 20;
+/// Maximum uncompressed byte size of a DrawingML theme part (`visio/theme/themeN.xml`).
+pub const MAX_THEME_BYTES: u64 = 4 << 20;
 /// Maximum total decoded text bytes inside a single XML part.
 const MAX_PART_TEXT: usize = 64 << 20;
 /// Maximum palette / face-name entries accepted from `document.xml`.
@@ -301,13 +306,17 @@ fn parse_xml_part(data: &[u8], part: &str) -> Result<NsEl, VsdxError> {
 }
 
 fn read_xml_part(z: &Archive, name: &str) -> Result<Option<NsEl>, VsdxError> {
+    read_xml_part_bounded(z, name, MAX_XML_BYTES)
+}
+
+fn read_xml_part_bounded(z: &Archive, name: &str, max_bytes: u64) -> Result<Option<NsEl>, VsdxError> {
     let Some(entry) = z.find(name) else {
         return Ok(None);
     };
-    if entry.size > MAX_XML_BYTES {
+    if entry.size > max_bytes {
         return Err(VsdxError::Limit(format!(
             "{name} exceeds {} MiB XML limit",
-            MAX_XML_BYTES >> 20
+            max_bytes >> 20
         )));
     }
     let bytes = z.read(entry)?;
@@ -515,7 +524,7 @@ impl<'a> ReaderCtx<'a> {
             .iter()
             .find(|r| !r.external && (r.kind == REL_THEME || r.short_kind().eq_ignore_ascii_case("theme")))
         {
-            if let Some(theme_el) = read_xml_part(self.z, &theme_rel.target)? {
+            if let Some(theme_el) = read_xml_part_bounded(self.z, &theme_rel.target, MAX_THEME_BYTES)? {
                 self.mark_consumed(&theme_rel.target);
                 parse_theme(&theme_el, &mut self.doc.theme);
             }
@@ -929,6 +938,7 @@ impl<'a> ReaderCtx<'a> {
             }
 
             page.shapes.sort_by_key(|s| s.id);
+            resolve_structure_relationships(&mut page);
             infer_connects_from_formulas(&mut page);
             self.loaded.shapes = self.loaded.shapes.saturating_add(page.shapes.len() as u64);
             self.doc.pages.push(page);
@@ -2253,15 +2263,15 @@ fn apply_direct_cell(
         "Relationships" => {
             let s = truncate_str(&cell_as_string(cell), MAX_FORMULA_BYTES);
             if !s.is_empty() {
-                shape.structure.relationships = Some(s.clone());
-                extract_relationship_refs(&s, &mut shape.structure);
+                shape.structure.relationships = Some(s);
             }
         }
         "DataGraphic" => {
             if let Some(v) = cell.val.as_f64() {
                 let mid = v.round().max(0.0) as u32;
                 if mid > 0 {
-                    shape.data_graphic = Some(DataGraphic { master_id: Some(mid), rules: Vec::new() });
+                    let dg = shape.data_graphic.get_or_insert_with(DataGraphic::default);
+                    dg.master_id = Some(mid);
                 }
             }
         }
@@ -2269,23 +2279,103 @@ fn apply_direct_cell(
     }
 }
 
-fn extract_relationship_refs(rel: &str, structure: &mut Structure) {
-    // Parse `Sheet.N!` references inside Visio `SUM(DEPENDSON(..., Sheet.N!SheetRef()))` formulas.
-    let mut rest = rel;
-    while let Some(pos) = rest.find("Sheet.") {
-        let after = &rest[pos + 6..];
-        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if let Ok(sid) = digits.parse::<u32>() {
-            if !structure.members.contains(&sid) && structure.members.len() < MAX_SHAPES_PER_PAGE {
-                structure.members.push(sid);
-            }
-            if let StructureKind::Callout { target } = &mut structure.kind {
-                if target.is_none() {
-                    *target = Some(sid);
+fn is_container_kind(kind: &StructureKind) -> bool {
+    matches!(
+        kind,
+        StructureKind::Container { .. }
+            | StructureKind::List { .. }
+            | StructureKind::Swimlane { .. }
+    )
+}
+
+/// Returns `true` if `candidate` already has `node` as an ancestor in `structure.members`
+/// (prevents cyclic container hierarchies on hostile or bidirectional `Relationships`).
+fn container_would_cycle(page: &Page, container_id: ShapeId, member_id: ShapeId) -> bool {
+    if container_id == member_id {
+        return true;
+    }
+    let mut stack = vec![member_id];
+    let mut seen = HashSet::new();
+    seen.insert(member_id);
+    while let Some(cur) = stack.pop() {
+        if seen.len() > MAX_GROUP_DEPTH * 8 {
+            return true;
+        }
+        if let Some(s) = page.shape(cur) {
+            for &child in &s.structure.members {
+                if child == container_id {
+                    return true;
+                }
+                if seen.insert(child) {
+                    stack.push(child);
                 }
             }
         }
-        rest = after;
+    }
+    false
+}
+
+/// Resolves Visio `[MS-VSDX]` `Relationships` (`SUM(DEPENDSON(role, Sheet.N!SheetRef()))`)
+/// across `page`:
+/// - `DEPENDSON(1|4, Sheet.<container>)` on a member adds the member to `<container>.structure.members`
+///   (matching `officina_diagram::containers::sync_structure_from_cells` and `drawio/write.rs`),
+/// - `DEPENDSON(2, Sheet.<target>)` on a callout sets `Callout { target: Some(<target>) }`,
+/// - Legacy container-side `Relationships` pointing to a non-container leaf falls back cleanly.
+fn resolve_structure_relationships(page: &mut Page) {
+    let mut edges: Vec<(ShapeId, i32, ShapeId)> = Vec::new();
+    for s in &page.shapes {
+        let rel = s
+            .structure
+            .relationships
+            .as_deref()
+            .or_else(|| s.cells.get("Relationships").and_then(|c| c.formula.as_deref()))
+            .or_else(|| s.cells.get("Relationships").and_then(|c| c.val.as_str()));
+        let Some(rel_str) = rel else {
+            continue;
+        };
+        for (code, target_id) in parse_depends_on_refs(rel_str) {
+            if target_id != s.id {
+                edges.push((s.id, code, target_id));
+            }
+        }
+    }
+
+    for (src_id, code, target_id) in edges {
+        let src_kind = page.shape(src_id).map(|s| s.structure.kind.clone());
+        let tgt_kind = page.shape(target_id).map(|s| s.structure.kind.clone());
+        let (Some(src_k), Some(tgt_k)) = (src_kind, tgt_kind) else {
+            continue;
+        };
+
+        if code == DEPENDSON_CALLOUT_TARGET || matches!(src_k, StructureKind::Callout { .. }) {
+            if let Some(src) = page.shape_mut(src_id) {
+                if matches!(src.structure.kind, StructureKind::Callout { .. } | StructureKind::None) {
+                    src.structure.kind = StructureKind::Callout { target: Some(target_id) };
+                }
+            }
+        } else if code == DEPENDSON_CONTAINED_BY || code == DEPENDSON_LIST_MEMBER {
+            if is_container_kind(&tgt_k) {
+                // Canonical Visio `[MS-VSDX]`: member -> container.
+                if !container_would_cycle(page, target_id, src_id) {
+                    if let Some(container) = page.shape_mut(target_id) {
+                        if !container.structure.members.contains(&src_id)
+                            && container.structure.members.len() < MAX_SHAPES_PER_PAGE
+                        {
+                            container.structure.members.push(src_id);
+                        }
+                    }
+                }
+            } else if is_container_kind(&src_k) && !container_would_cycle(page, src_id, target_id) {
+                // Legacy fallback: container-side `Relationships` pointing at a non-container leaf.
+                if let Some(container) = page.shape_mut(src_id) {
+                    if !container.structure.members.contains(&target_id)
+                        && container.structure.members.len() < MAX_SHAPES_PER_PAGE
+                    {
+                        container.structure.members.push(target_id);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2602,6 +2692,9 @@ fn parse_field_section(el: &NsEl, out: &mut Vec<TextField>, rep: &mut Report) ->
         if out.len() >= MAX_FIELDS_PER_SHAPE {
             return Err(VsdxError::Limit("exceeds MAX_FIELDS_PER_SHAPE".into()));
         }
+        if matches!(row_el.attr("Del"), Some("1") | Some("true")) {
+            continue;
+        }
         let ix = row_el
             .attr("IX")
             .and_then(|s| s.parse::<u32>().ok())
@@ -2615,7 +2708,7 @@ fn parse_field_section(el: &NsEl, out: &mut Vec<TextField>, rep: &mut Report) ->
             };
             match n.as_str() {
                 "Value" => {
-                    cached = truncate_str(&cell_as_string(&c), MAX_NAME_BYTES);
+                    cached = truncate_str(&cell_as_string(&c), MAX_FORMULA_BYTES);
                     if let Some(f) = c.formula {
                         formula = f;
                     }
@@ -2626,7 +2719,106 @@ fn parse_field_section(el: &NsEl, out: &mut Vec<TextField>, rep: &mut Report) ->
         }
         out.push(TextField { ix, formula, format, cached });
     }
+    guard_cyclic_field_formulas(out, rep);
     Ok(())
+}
+
+/// Extracts all intra-shape field index references (`Fields.Value[N]`, `Field.Value[N]`,
+/// `Fields[N]`, `Field[N]`, `Field.N`) from a Visio `<Section N="Field">` formula.
+fn extract_field_refs(formula: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    let bytes = formula.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i + 5 < len && out.len() < MAX_FIELDS_PER_SHAPE {
+        if bytes[i..i + 5].eq_ignore_ascii_case(b"Field") {
+            let mut j = i + 5;
+            if j < len && bytes[j].eq_ignore_ascii_case(&b's') {
+                j += 1;
+            }
+            // Optional `.Value` / `.Format` member before `[N]` or `.N`
+            if j < len && bytes[j] == b'.' {
+                j += 1;
+                while j < len && bytes[j].is_ascii_alphabetic() {
+                    j += 1;
+                }
+            }
+            if j < len && (bytes[j] == b'[' || bytes[j] == b'.') {
+                let open = bytes[j];
+                j += 1;
+                let d_start = j;
+                while j < len && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                let ok_close = if open == b'[' {
+                    j < len && bytes[j] == b']'
+                } else {
+                    true
+                };
+                if j > d_start && ok_close {
+                    if let Ok(ix) = formula[d_start..j].parse::<u32>() {
+                        if !out.contains(&ix) {
+                            out.push(ix);
+                        }
+                    }
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Detects and breaks direct or indirect cycles among `<Section N="Field">` formulas
+/// on a single shape, clearing the cyclic `formula` while preserving `cached` text.
+fn guard_cyclic_field_formulas(fields: &mut [TextField], rep: &mut Report) {
+    if fields.is_empty() {
+        return;
+    }
+    let deps_by_ix: HashMap<u32, Vec<u32>> = fields
+        .iter()
+        .map(|f| (f.ix, extract_field_refs(&f.formula)))
+        .collect();
+    let mut cyclic_ixs: HashSet<u32> = HashSet::new();
+
+    for f in fields.iter() {
+        if f.formula.is_empty() {
+            continue;
+        }
+        // Bounded DFS from `f.ix` to detect whether `f.ix` reaches itself or exceeds depth.
+        let mut stack: Vec<(u32, usize)> = Vec::new();
+        let mut seen: HashSet<u32> = HashSet::new();
+        if let Some(first_deps) = deps_by_ix.get(&f.ix) {
+            for &d in first_deps {
+                stack.push((d, 1));
+            }
+        }
+        while let Some((cur, depth)) = stack.pop() {
+            if cur == f.ix || depth > MAX_FORMULA_DEPTH {
+                cyclic_ixs.insert(f.ix);
+                break;
+            }
+            if !seen.insert(cur) {
+                continue;
+            }
+            if let Some(nexts) = deps_by_ix.get(&cur) {
+                for &n in nexts {
+                    stack.push((n, depth + 1));
+                }
+            }
+        }
+    }
+
+    if !cyclic_ixs.is_empty() {
+        for f in fields.iter_mut() {
+            if cyclic_ixs.contains(&f.ix) {
+                f.formula.clear();
+            }
+        }
+        rep.note(Kind::Approximate, "cyclic Field formula broken");
+    }
 }
 
 fn parse_connection_section(el: &NsEl, out: &mut Vec<ConnectionPoint>, rep: &mut Report) -> Result<(), VsdxError> {
@@ -2733,7 +2925,7 @@ fn parse_property_section(el: &NsEl, out: &mut Vec<ShapeProperty>, rep: &mut Rep
                     }
                 }
                 "Format" => prop.format = truncate_str(&cell_as_string(&c), MAX_NAME_BYTES),
-                "Value" => prop.value = truncate_str(&cell_as_string(&c), MAX_NAME_BYTES),
+                "Value" => prop.value = truncate_str(&cell_as_string(&c), MAX_FORMULA_BYTES),
                 "SortKey" => prop.sort_key = truncate_str(&cell_as_string(&c), MAX_NAME_BYTES),
                 "Invisible" => prop.invisible = c.val.as_bool(),
                 "Ask" => prop.ask = c.val.as_bool(),
@@ -2743,6 +2935,21 @@ fn parse_property_section(el: &NsEl, out: &mut Vec<ShapeProperty>, rep: &mut Rep
         out.push(prop);
     }
     Ok(())
+}
+
+fn is_safe_visio_hyperlink(uri: &str) -> bool {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let compact: String = trimmed
+        .chars()
+        .filter(|c| !c.is_ascii_control() && !c.is_ascii_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    !(compact.starts_with("javascript:")
+        || compact.starts_with("vbscript:")
+        || compact.starts_with("data:"))
 }
 
 fn parse_hyperlink_section(el: &NsEl, out: &mut Vec<Hyperlink>, rep: &mut Report) -> Result<(), VsdxError> {
@@ -2764,11 +2971,24 @@ fn parse_hyperlink_section(el: &NsEl, out: &mut Vec<Hyperlink>, rep: &mut Report
             };
             match n.as_str() {
                 "Description" => link.description = truncate_str(&cell_as_string(&c), MAX_NAME_BYTES),
-                "Address" => link.address = truncate_str(&cell_as_string(&c), MAX_NAME_BYTES),
+                "Address" => {
+                    let raw = cell_as_string(&c);
+                    if raw.len() > MAX_FORMULA_BYTES {
+                        rep.note(
+                            Kind::Dropped,
+                            "oversized Visio hyperlink address truncated to MAX_FORMULA_BYTES",
+                        );
+                    }
+                    link.address = truncate_str(&raw, MAX_FORMULA_BYTES);
+                }
                 "SubAddress" => link.sub_address = truncate_str(&cell_as_string(&c), MAX_NAME_BYTES),
                 "NewWindow" => link.new_window = c.val.as_bool(),
                 _ => {}
             }
+        }
+        if !is_safe_visio_hyperlink(&link.address) {
+            rep.note(Kind::Inert, "unsafe hyperlink scheme removed from Visio shape");
+            continue;
         }
         out.push(link);
     }
@@ -2846,8 +3066,16 @@ fn parse_user_section(el: &NsEl, shape: &mut Shape, rep: &mut Report) -> Result<
         if let Some(v) = dg_cell.val.as_f64() {
             let mid = v.round().max(0.0) as u32;
             if mid > 0 {
-                shape.data_graphic = Some(DataGraphic { master_id: Some(mid), rules: Vec::new() });
+                let dg = shape.data_graphic.get_or_insert_with(DataGraphic::default);
+                dg.master_id = Some(mid);
             }
+        }
+    }
+
+    if let Some(dg_cell) = user_rows.remove(USER_ATRIUM_DATA_GRAPHIC) {
+        let raw = cell_as_string(&dg_cell);
+        if !raw.trim().is_empty() {
+            parse_atrium_data_graphic(&raw, &mut shape.data_graphic, rep);
         }
     }
 
@@ -2860,6 +3088,183 @@ fn parse_user_section(el: &NsEl, shape: &mut Shape, rep: &mut Report) -> Result<
         }
     }
     Ok(())
+}
+
+fn hex_nibble_dg(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_dg_token(raw: &str, max_bytes: usize) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len().min(MAX_FORMULA_BYTES));
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_nibble_dg(bytes[i + 1])?;
+            let lo = hex_nibble_dg(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    let s = String::from_utf8(out).ok()?;
+    Some(truncate_str(&s, max_bytes))
+}
+
+fn decode_dg_color(raw: &str) -> Option<Color> {
+    let mut parts = raw.trim().split(':');
+    let tag = parts.next()?;
+    match tag {
+        "r" => {
+            let hex = parts.next()?;
+            if parts.next().is_some() || hex.len() != 8 || !hex.is_ascii() {
+                return None;
+            }
+            let v = u32::from_str_radix(hex, 16).ok()?;
+            Some(Color::Rgba(v))
+        }
+        "t" => {
+            let slot = parts.next()?.parse::<u8>().ok()?;
+            let tint = parts.next()?.parse::<i32>().ok()?;
+            let shade = parts.next()?.parse::<i32>().ok()?;
+            let alpha = parts.next()?.parse::<u8>().ok()?;
+            if parts.next().is_some() || slot >= 12 {
+                return None;
+            }
+            Some(Color::ThemeSlot { slot, tint, shade, alpha })
+        }
+        "p" => {
+            let idx = parts.next()?.parse::<u16>().ok()?;
+            if parts.next().is_some() {
+                return None;
+            }
+            Some(Color::PaletteIndex(idx))
+        }
+        _ => None,
+    }
+}
+
+/// Strictly bounded parser for `User.AtriumDataGraphic` (`v1;<rule>;...`).
+/// Rejects malformed headers, non-finite numbers, invalid colors, invalid UTF-8 escapes,
+/// and excessive rule/entry counts with `Kind::Dropped` without ever panicking.
+fn parse_atrium_data_graphic(raw: &str, target: &mut Option<DataGraphic>, rep: &mut Report) {
+    const MAX_DG_RULES: usize = 128;
+    const MAX_DG_CBV_ENTRIES: usize = 128;
+    const MAX_DG_THRESHOLDS: usize = 64;
+
+    if raw.len() > MAX_FORMULA_BYTES {
+        rep.note(Kind::Dropped, "oversized User.AtriumDataGraphic ignored");
+        return;
+    }
+    let mut records = raw.split(';');
+    let Some(header) = records.next() else {
+        return;
+    };
+    if header.trim() != "v1" {
+        rep.note(Kind::Dropped, "malformed User.AtriumDataGraphic header ignored");
+        return;
+    }
+
+    let mut rules: Vec<DataGraphicRule> = Vec::new();
+    let mut malformed = 0u64;
+    let mut overflowed = false;
+
+    for rec in records {
+        if rec.is_empty() {
+            continue;
+        }
+        if rules.len() >= MAX_DG_RULES {
+            overflowed = true;
+            break;
+        }
+        let fields: Vec<&str> = rec.split('|').collect();
+        let parsed = match fields.as_slice() {
+            ["cbv", prop_raw, entries_raw] => {
+                decode_dg_token(prop_raw, MAX_NAME_BYTES).and_then(|prop| {
+                    let mut pairs = Vec::new();
+                    if !entries_raw.is_empty() {
+                        for entry in entries_raw.split(',') {
+                            if pairs.len() >= MAX_DG_CBV_ENTRIES {
+                                overflowed = true;
+                                break;
+                            }
+                            let (k_raw, c_raw) = entry.split_once('=')?;
+                            let k = decode_dg_token(k_raw, MAX_NAME_BYTES)?;
+                            let col = decode_dg_color(c_raw)?;
+                            pairs.push((k, col));
+                        }
+                    }
+                    Some(DataGraphicRule::ColorByValue { prop, rules: pairs })
+                })
+            }
+            ["txt", prop_raw, label_raw] => {
+                decode_dg_token(prop_raw, MAX_NAME_BYTES).and_then(|prop| {
+                    let label = decode_dg_token(label_raw, MAX_NAME_BYTES)?;
+                    Some(DataGraphicRule::TextCallout { prop, label })
+                })
+            }
+            ["bar", prop_raw, min_raw, max_raw, col_raw] => {
+                decode_dg_token(prop_raw, MAX_NAME_BYTES).and_then(|prop| {
+                    let min = min_raw.trim().parse::<f64>().ok().filter(|v| v.is_finite())?;
+                    let max = max_raw.trim().parse::<f64>().ok().filter(|v| v.is_finite())?;
+                    let color = decode_dg_color(col_raw)?;
+                    Some(DataGraphicRule::DataBar { prop, min, max, color })
+                })
+            }
+            ["ico", prop_raw, thresh_raw] => {
+                decode_dg_token(prop_raw, MAX_NAME_BYTES).and_then(|prop| {
+                    let mut thresholds = Vec::new();
+                    if !thresh_raw.is_empty() {
+                        for tok in thresh_raw.split(',') {
+                            if thresholds.len() >= MAX_DG_THRESHOLDS {
+                                overflowed = true;
+                                break;
+                            }
+                            let v = tok.trim().parse::<f64>().ok().filter(|v| v.is_finite())?;
+                            thresholds.push(v);
+                        }
+                    }
+                    Some(DataGraphicRule::IconSet { prop, thresholds })
+                })
+            }
+            _ => None,
+        };
+
+        if let Some(rule) = parsed {
+            rules.push(rule);
+        } else {
+            malformed += 1;
+        }
+    }
+
+    if malformed > 0 {
+        rep.note_n(
+            Kind::Dropped,
+            "malformed User.AtriumDataGraphic rule dropped",
+            malformed,
+        );
+    }
+    if overflowed {
+        rep.note(
+            Kind::Dropped,
+            "User.AtriumDataGraphic rules truncated to wire limit",
+        );
+    }
+    if !rules.is_empty() {
+        let dg = target.get_or_insert_with(DataGraphic::default);
+        dg.rules = rules;
+    }
 }
 
 fn parse_text_element(el: &NsEl, text: &mut ShapeText) -> Result<(), VsdxError> {

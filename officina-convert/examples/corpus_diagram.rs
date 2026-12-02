@@ -28,10 +28,13 @@ use officina_convert::vdx;
 use officina_convert::vsd;
 use officina_convert::vsdx::{self, VsdxKind};
 use officina_convert::zip::{Archive, ZipWriter};
+use officina_core::history::Op;
+use officina_diagram::dimension::{create_dimension_line_ops, DimensionKind, DimensionUnit};
 use officina_diagram::draw::{draw_page, DrawOptions};
 use officina_diagram::model::*;
 use officina_diagram::native::{read_diagram, read_stencil, write_diagram, write_stencil};
 use officina_diagram::routing::{manual_waypoints, route_connector, RouteOptions};
+use officina_diagram::shapesheet::{recalc_page, resolve_shape_fields};
 use officina_diagram::svg::write_page_svg;
 use officina_diagram::units::Unit;
 use officina_text::layout::{Fonts, Glyph};
@@ -4035,6 +4038,1110 @@ fn run_adversarial_suite(r: &mut Runner) {
         }
         Ok(())
     });
+
+    // 75. Full 10-hop cross-format pipeline:
+    //     Mermaid .mmd -> .odiagram -> .vsdx -> .odiagram -> .drawio (compressed)
+    //     -> .odiagram -> .odg -> .odiagram -> .svg -> .odiagram
+    r.run("cross-format-pipeline-mmd-odiagram-vsdx-drawio-odg-svg", || {
+        let mmd = br#"flowchart LR
+            subgraph Core["Core Pipeline"]
+                A[Ingest API] --> B{Validate}
+                B -->|ok| C[(Storage DB)]
+                B -->|err| D([Dead Letter])
+            end
+            C --> E[Analytics]
+        "#;
+        let expected_labels = ["Ingest API", "Validate", "Storage DB", "Dead Letter", "Analytics"];
+
+        // Hop 1: Mermaid .mmd -> Diagram
+        let (d1, m_loaded) = mermaid::read(mmd).map_err(|e| format!("hop1 mmd: {e}"))?;
+        assert_diagram_finite(&d1, "hop1-mmd")?;
+        if d1.pages.is_empty() || m_loaded.nodes < 5 {
+            return Err(format!("hop1 mmd pages={} nodes={}", d1.pages.len(), m_loaded.nodes));
+        }
+        assert_contains_labels(&d1, &expected_labels, "hop1-mmd")?;
+
+        // Hop 2: -> .odiagram
+        let od1 = write_diagram(&d1, None).map_err(|e| format!("hop2 write_diagram: {e}"))?;
+        let d2 = read_diagram(&od1).map_err(|e| format!("hop2 read_diagram: {e}"))?;
+        assert_diagram_finite(&d2, "hop2-odiagram")?;
+        assert_contains_labels(&d2, &expected_labels, "hop2-odiagram")?;
+
+        // Hop 3: -> .vsdx
+        let vsdx_bytes = vsdx::write(&d2, Vec::new()).map_err(|e| format!("hop3 vsdx::write: {e}"))?;
+        let (d3, _) = vsdx::read(&vsdx_bytes).map_err(|e| format!("hop3 vsdx::read: {e}"))?;
+        assert_diagram_finite(&d3, "hop3-vsdx")?;
+        if d3.pages.len() != d2.pages.len() || d3.pages[0].shapes.len() != d2.pages[0].shapes.len() {
+            return Err(format!(
+                "hop3 vsdx shape count drift: {} vs {}",
+                d3.pages[0].shapes.len(),
+                d2.pages[0].shapes.len()
+            ));
+        }
+        assert_contains_labels(&d3, &expected_labels, "hop3-vsdx")?;
+
+        // Hop 4: -> .odiagram
+        let od2 = write_diagram(&d3, None).map_err(|e| format!("hop4 write_diagram: {e}"))?;
+        let d4 = read_diagram(&od2).map_err(|e| format!("hop4 read_diagram: {e}"))?;
+        assert_diagram_finite(&d4, "hop4-odiagram")?;
+
+        // Hop 5: -> .drawio (compressed)
+        let drawio_bytes =
+            drawio::write_compressed(&d4).map_err(|e| format!("hop5 drawio::write_compressed: {e}"))?;
+        let drawio_str = std::str::from_utf8(&drawio_bytes).map_err(|_| "hop5 drawio not UTF-8")?;
+        if !drawio_str.contains("compressed=\"true\"") || drawio_str.contains("<mxGraphModel") {
+            return Err("hop5 drawio was not compressed".into());
+        }
+        let (d5, _) = drawio::read(&drawio_bytes).map_err(|e| format!("hop5 drawio::read: {e}"))?;
+        assert_diagram_finite(&d5, "hop5-drawio-compressed")?;
+        if d5.pages.len() != d4.pages.len() || d5.pages[0].shapes.is_empty() {
+            return Err("hop5 drawio lost pages/shapes".into());
+        }
+        assert_contains_labels(&d5, &expected_labels, "hop5-drawio-compressed")?;
+
+        // Hop 6: -> .odiagram
+        let od3 = write_diagram(&d5, None).map_err(|e| format!("hop6 write_diagram: {e}"))?;
+        let d6 = read_diagram(&od3).map_err(|e| format!("hop6 read_diagram: {e}"))?;
+        assert_diagram_finite(&d6, "hop6-odiagram")?;
+
+        // Hop 7: -> .odg
+        let odg_bytes = odg::write(&d6, Vec::new()).map_err(|e| format!("hop7 odg::write: {e}"))?;
+        let (d7, _) = odg::read(&odg_bytes).map_err(|e| format!("hop7 odg::read: {e}"))?;
+        assert_diagram_finite(&d7, "hop7-odg")?;
+        if d7.pages.len() != d6.pages.len() || d7.pages[0].shapes.is_empty() {
+            return Err("hop7 odg lost pages/shapes".into());
+        }
+        assert_contains_labels(&d7, &expected_labels, "hop7-odg")?;
+
+        // Hop 8: -> .odiagram
+        let od4 = write_diagram(&d7, None).map_err(|e| format!("hop8 write_diagram: {e}"))?;
+        let d8 = read_diagram(&od4).map_err(|e| format!("hop8 read_diagram: {e}"))?;
+        assert_diagram_finite(&d8, "hop8-odiagram")?;
+
+        // Hop 9: -> .svg -> svg::read
+        let svg_str = write_page_svg(&d8, 0, &StubFonts, &DrawOptions::default());
+        let (d9, _) = svg::read(svg_str.as_bytes()).map_err(|e| format!("hop9 svg::read: {e}"))?;
+        assert_diagram_finite(&d9, "hop9-svg")?;
+        if d9.pages.is_empty() || d9.pages[0].shapes.is_empty() {
+            return Err("hop9 svg produced empty page/shapes".into());
+        }
+        assert_contains_labels(&d9, &expected_labels, "hop9-svg")?;
+
+        // Hop 10: -> final .odiagram + display list verification
+        let od5 = write_diagram(&d9, None).map_err(|e| format!("hop10 write_diagram: {e}"))?;
+        let d10 = read_diagram(&od5).map_err(|e| format!("hop10 read_diagram: {e}"))?;
+        assert_diagram_finite(&d10, "hop10-odiagram")?;
+        let items = draw_page(&d10, 0, &StubFonts, &DrawOptions::default());
+        if items.is_empty() {
+            return Err("hop10 draw_page produced empty display list".into());
+        }
+        Ok(())
+    });
+
+    // 76. Lossless .vsdx Theme (visio/theme/theme1.xml), [Content_Types], rels, and ThemeSlot colors
+    r.run("vsdx-lossless-theme-and-theme-slots-roundtrip", || {
+        let mut doc = Diagram::new();
+        doc.title = "Theme Symmetry".into();
+        doc.theme = Theme {
+            name: "Nordic Slate".into(),
+            colors: [
+                0x111827, 0xF9FAFB, 0x334155, 0xE2E8F0,
+                0x0EA5E9, 0xF97316, 0x10B981, 0xEAB308,
+                0x8B5CF6, 0xEC4899, 0x0284C7, 0x6D28D9,
+            ],
+            major_font: "Space Grotesk".into(),
+            minor_font: "JetBrains Mono".into(),
+        };
+        let mut s1 = Shape::new_rect(1, 1.0, 5.0, 2.0, 1.0);
+        s1.style.fill = Some(Fill::Solid(Color::ThemeSlot { slot: 4, tint: 0, shade: 0, alpha: 255 }));
+        s1.style.stroke = Some(Stroke {
+            color: Some(Color::ThemeSlot { slot: 5, tint: 0, shade: 20_000, alpha: 204 }),
+            width_pt: 1.5,
+            ..Default::default()
+        });
+        doc.pages[0].add_shape(s1);
+
+        let vsdx_bytes = vsdx::write(&doc, Vec::new()).map_err(|e| e.to_string())?;
+        // Verify raw OPC package parts directly.
+        let z = Archive::open(&vsdx_bytes).map_err(|e| format!("open zip: {e}"))?;
+        let theme_entry = z.find("visio/theme/theme1.xml").ok_or("missing visio/theme/theme1.xml")?;
+        let theme_raw = z.read(theme_entry).map_err(|e| format!("read theme1.xml: {e}"))?;
+        let theme_xml = std::str::from_utf8(&theme_raw).map_err(|_| "theme1.xml not UTF-8")?;
+        if !theme_xml.contains("Nordic Slate")
+            || !theme_xml.contains("0EA5E9")
+            || !theme_xml.contains("Space Grotesk")
+            || !theme_xml.contains("JetBrains Mono")
+        {
+            return Err("theme1.xml missing expected clrScheme/fontScheme entries".into());
+        }
+        let ct_entry = z.find("[Content_Types].xml").ok_or("missing [Content_Types].xml")?;
+        let ct_raw = z.read(ct_entry).map_err(|e| e.to_string())?;
+        let ct_xml = std::str::from_utf8(&ct_raw).map_err(|_| "CT not UTF-8")?;
+        if !ct_xml.contains("/visio/theme/theme1.xml") || !ct_xml.contains(vsdx::CT_THEME) {
+            return Err("[Content_Types].xml missing theme1.xml override".into());
+        }
+        let rels_entry = z
+            .find("visio/_rels/document.xml.rels")
+            .ok_or("missing document.xml.rels")?;
+        let rels_raw = z.read(rels_entry).map_err(|e| e.to_string())?;
+        let rels_xml = std::str::from_utf8(&rels_raw).map_err(|_| "rels not UTF-8")?;
+        if !rels_xml.contains(vsdx::REL_THEME) || !rels_xml.contains("theme/theme1.xml") {
+            return Err("document.xml.rels missing theme relationship".into());
+        }
+
+        // Read back and double round-trip through .odiagram -> .vsdx -> read.
+        let (rt1, _) = vsdx::read(&vsdx_bytes).map_err(|e| e.to_string())?;
+        if rt1.theme != doc.theme {
+            return Err(format!("theme mismatch after vsdx round-trip: {:?} vs {:?}", rt1.theme, doc.theme));
+        }
+        let r_s1 = rt1.pages[0].shape(1).ok_or("missing shape 1")?;
+        let expected_fill = Color::ThemeSlot { slot: 4, tint: 0, shade: 0, alpha: 255 }.resolve(&doc.theme, &doc.palette);
+        match &r_s1.style.fill {
+            Some(Fill::Solid(c)) if c.resolve(&rt1.theme, &rt1.palette) == expected_fill => {}
+            other => return Err(format!("ThemeSlot fill did not resolve cleanly: {other:?}")),
+        }
+        let od = write_diagram(&rt1, None).map_err(|e| e.to_string())?;
+        let rt_od = read_diagram(&od).map_err(|e| e.to_string())?;
+        let vsdx2 = vsdx::write(&rt_od, Vec::new()).map_err(|e| e.to_string())?;
+        let (rt2, _) = vsdx::read(&vsdx2).map_err(|e| e.to_string())?;
+        if rt2.theme != doc.theme {
+            return Err("theme drifted on double round-trip".into());
+        }
+        Ok(())
+    });
+
+    // 77. Lossless .vsdx live <Section N="Field">/<fld> & Architectural Dimension Lines
+    r.run("vsdx-lossless-live-fields-and-dimension-lines", || {
+        let mut doc = Diagram::new();
+        doc.title = "Floor Plan Spec".into();
+        doc.pages[0].name = "Level 1".into();
+        doc.pages[0].page_scale = 1.0;
+        doc.pages[0].drawing_scale = 100.0;
+        doc.pages[0].unit = Unit::M;
+
+        let mut p2 = Page::new(2, "Level 2");
+        p2.page_scale = 1.0;
+        p2.drawing_scale = 100.0;
+        p2.unit = Unit::M;
+        doc.pages.push(p2);
+        doc.next_id = 10;
+
+        // Live multi-field title block shape (PageName, PageNumber, NumberOfPages, Prop.Rev, trailing-zero numeric cached).
+        let mut tb = Shape::new_rect(1, 0.5, 0.5, 4.0, 1.0);
+        tb.properties.push(ShapeProperty {
+            name: "Rev".into(),
+            label: "Revision".into(),
+            value: "R3.0".into(),
+            ..Default::default()
+        });
+        tb.text = ShapeText {
+            runs: vec![
+                TextRun { text: "Sheet: ".into(), char_ix: 0, para_ix: 0, field_ix: None },
+                TextRun { text: "Level 1".into(), char_ix: 0, para_ix: 0, field_ix: Some(0) },
+                TextRun { text: " (".into(), char_ix: 0, para_ix: 0, field_ix: None },
+                TextRun { text: "1".into(), char_ix: 0, para_ix: 0, field_ix: Some(1) },
+                TextRun { text: "/".into(), char_ix: 0, para_ix: 0, field_ix: None },
+                TextRun { text: "2".into(), char_ix: 0, para_ix: 0, field_ix: Some(2) },
+                TextRun { text: ") Rev ".into(), char_ix: 0, para_ix: 0, field_ix: None },
+                TextRun { text: "R3.0".into(), char_ix: 0, para_ix: 0, field_ix: Some(3) },
+                TextRun { text: " Scale ".into(), char_ix: 0, para_ix: 0, field_ix: None },
+                TextRun { text: "4.50".into(), char_ix: 0, para_ix: 0, field_ix: Some(4) },
+            ],
+            char_styles: vec![CharStyle::default()],
+            para_styles: vec![ParaStyle::default()],
+            tabs: Vec::new(),
+            fields: vec![
+                TextField { ix: 0, formula: "PAGENAME()".into(), format: "".into(), cached: "Level 1".into() },
+                TextField { ix: 1, formula: "PAGENUMBER()".into(), format: "0".into(), cached: "1".into() },
+                TextField { ix: 2, formula: "NUMBEROFPAGES()".into(), format: "0".into(), cached: "2".into() },
+                TextField { ix: 3, formula: "Prop.Rev".into(), format: "".into(), cached: "R3.0".into() },
+                TextField { ix: 4, formula: "".into(), format: "0.00".into(), cached: "4.50".into() },
+            ],
+            xform: None,
+        };
+        doc.pages[0].add_shape(tb);
+
+        // Create genuine Horizontal (Meters), Vertical (FeetInches), and Aligned (Millimeters) Dimension Lines.
+        let (dh_id, ops_h) = create_dimension_line_ops(
+            &doc,
+            0,
+            (1.0, 2.0),
+            (5.0, 2.0),
+            0.45,
+            DimensionKind::Horizontal,
+            DimensionUnit::Meters,
+        )?;
+        for op in ops_h {
+            let _ = op.apply(&mut doc);
+        }
+        let (dv_id, ops_v) = create_dimension_line_ops(
+            &doc,
+            0,
+            (6.0, 2.0),
+            (6.0, 4.5),
+            0.35,
+            DimensionKind::Vertical,
+            DimensionUnit::FeetInches,
+        )?;
+        for op in ops_v {
+            let _ = op.apply(&mut doc);
+        }
+        let (da_id, ops_a) = create_dimension_line_ops(
+            &doc,
+            0,
+            (1.0, 5.0),
+            (4.0, 9.0),
+            0.30,
+            DimensionKind::Aligned,
+            DimensionUnit::Millimeters,
+        )?;
+        for op in ops_a {
+            let _ = op.apply(&mut doc);
+        }
+
+        let vsdx_bytes = vsdx::write(&doc, Vec::new()).map_err(|e| e.to_string())?;
+        let z = Archive::open(&vsdx_bytes).map_err(|e| e.to_string())?;
+        let p1_entry = z.find("visio/pages/page1.xml").ok_or("missing page1.xml")?;
+        let p1_raw = z.read(p1_entry).map_err(|e| e.to_string())?;
+        let p1_xml = std::str::from_utf8(&p1_raw).map_err(|_| "page1.xml not UTF-8")?;
+        if !p1_xml.contains("<Section N=\"Field\">")
+            || !p1_xml.contains("<fld IX=\"0\">")
+            || !p1_xml.contains("DIMFORMAT(")
+            || !p1_xml.contains("N=\"DimUnit\"")
+        {
+            return Err("page1.xml missing Field / fld / DIMFORMAT / DimUnit elements".into());
+        }
+
+        let (mut rt, _) = vsdx::read(&vsdx_bytes).map_err(|e| e.to_string())?;
+        assert_diagram_finite(&rt, "vsdx-fields-dims")?;
+
+        let r_tb = rt.pages[0].shape(1).ok_or("missing tb")?;
+        if r_tb.text.fields.len() != 5 {
+            return Err(format!("expected 5 fields, got {}", r_tb.text.fields.len()));
+        }
+        if r_tb.text.fields[4].cached != "4.50" || r_tb.text.fields[4].format != "0.00" {
+            return Err(format!("trailing zero or format lost on field 4: {:?}", r_tb.text.fields[4]));
+        }
+        if r_tb.text.plain_string() != "Sheet: Level 1 (1/2) Rev R3.0 Scale 4.50" {
+            return Err(format!("multi-field plain_string mismatch: {:?}", r_tb.text.plain_string()));
+        }
+
+        for (did, expected_unit, expected_kind) in [
+            (dh_id, "Meters", "Horizontal"),
+            (dv_id, "FeetInches", "Vertical"),
+            (da_id, "Millimeters", "Aligned"),
+        ] {
+            let ds = rt.pages[0].shape(did).ok_or("missing dimension shape")?;
+            if !ds.is_1d || ds.geoms.len() != 2 {
+                return Err(format!("dimension {did} lost 1D/extension ticks: is_1d={} geoms={}", ds.is_1d, ds.geoms.len()));
+            }
+            if ds.cells.get("User.DimUnit").and_then(|c| c.val.as_str()) != Some(expected_unit) {
+                return Err(format!("dimension {did} lost User.DimUnit={expected_unit}"));
+            }
+            if ds.cells.get("User.DimKind").and_then(|c| c.val.as_str()) != Some(expected_kind) {
+                return Err(format!("dimension {did} lost User.DimKind={expected_kind}"));
+            }
+            let fld = ds.text.fields.first().ok_or("dimension missing TextField")?;
+            if !fld.formula.starts_with("DIMFORMAT(") {
+                return Err(format!("dimension {did} lost DIMFORMAT formula: {}", fld.formula));
+            }
+        }
+
+        // Verify live recalculation STILL works after .vsdx round-trip: stretch horizontal dim from 4 in -> 10 in (at 100x = 1000 in = 25.40 m)!
+        if let Some(ds) = rt.pages[0].shape_mut(dh_id) {
+            if let Some(l) = ds.line_1d.as_mut() {
+                l.end_x = 11.0;
+            }
+        }
+        let resolved = resolve_shape_fields(
+            &rt,
+            0,
+            rt.pages[0].shape(dh_id).ok_or("missing dh_id")?,
+        );
+        if resolved.plain_string() != "25.40 m" {
+            return Err(format!("live DIMFORMAT recalc after vsdx round-trip mismatch: {:?}", resolved.plain_string()));
+        }
+        Ok(())
+    });
+
+    // 78. Lossless .vsdx Connection Points + Static Glue + Hyperlinks + Auto-Synthesized Structure Relationships
+    r.run("vsdx-lossless-connections-static-glue-hyperlinks-structure", || {
+        let mut doc = Diagram::new();
+        let long_url = format!("https://docs.atrium.example/spec/{}", "x".repeat(2400));
+
+        let mut lane = Shape::new_rect(1, 0.5, 4.0, 6.0, 3.0);
+        lane.structure = Structure {
+            kind: StructureKind::Swimlane { horizontal: false, header_in: 0.45 },
+            members: vec![2, 3],
+            relationships: None, // must be auto-synthesized on write!
+        };
+
+        let mut a = Shape::new_rect(2, 1.0, 4.5, 2.0, 1.2);
+        a.connection_points = vec![
+            ConnectionPoint { ix: Some(0), name: None, x: 2.0, y: 0.6, dir_x: 1.0, dir_y: 0.0, kind: 1, del: false },
+            ConnectionPoint { ix: None, name: Some("PortTop".into()), x: 1.0, y: 1.2, dir_x: 0.0, dir_y: 1.0, kind: 2, del: false },
+            ConnectionPoint { ix: Some(2), name: None, x: 0.0, y: 0.6, dir_x: -1.0, dir_y: 0.0, kind: 0, del: true },
+        ];
+        a.hyperlinks = vec![
+            Hyperlink {
+                name: "PrimarySpec".into(),
+                description: "Full Long URL".into(),
+                address: long_url.clone(),
+                sub_address: "Section4".into(),
+                new_window: true,
+            },
+            Hyperlink {
+                name: "".into(),
+                description: "Fallback Row Name".into(),
+                address: "https://example.org/alt".into(),
+                sub_address: "".into(),
+                new_window: false,
+            },
+        ];
+
+        let mut b = Shape::new_rect(3, 4.2, 4.5, 2.0, 1.2);
+        b.connection_points = vec![
+            ConnectionPoint { ix: None, name: Some("PortIn".into()), x: 0.0, y: 0.6, dir_x: -1.0, dir_y: 0.0, kind: 0, del: false },
+        ];
+
+        let mut callout = Shape::new_rect(4, 1.0, 2.0, 2.0, 0.8);
+        callout.structure = Structure {
+            kind: StructureKind::Callout { target: Some(2) },
+            members: Vec::new(),
+            relationships: None,
+        };
+
+        let conn = Shape::new_connector(5, 3.0, 5.1, 4.2, 5.1);
+
+        doc.pages[0].add_shape(lane);
+        doc.pages[0].add_shape(a);
+        doc.pages[0].add_shape(b);
+        doc.pages[0].add_shape(callout);
+        doc.pages[0].add_shape(conn);
+        doc.pages[0].connects.push(Connect {
+            from_sheet: 5,
+            from_cell: "BeginX".into(),
+            from_part: FROM_PART_BEGIN,
+            to_sheet: 2,
+            to_cell: "Connections.X0".into(),
+            to_part: TO_PART_CONNECTION_BASE,
+        });
+        doc.pages[0].connects.push(Connect {
+            from_sheet: 5,
+            from_cell: "EndX".into(),
+            from_part: FROM_PART_END,
+            to_sheet: 3,
+            to_cell: "Connections.PortIn.X".into(),
+            to_part: TO_PART_CONNECTION_BASE,
+        });
+
+        let vsdx_bytes = vsdx::write(&doc, Vec::new()).map_err(|e| e.to_string())?;
+        let (rt, _) = vsdx::read(&vsdx_bytes).map_err(|e| e.to_string())?;
+        let od = write_diagram(&rt, None).map_err(|e| e.to_string())?;
+        let rt2 = read_diagram(&od).map_err(|e| e.to_string())?;
+
+        let r_lane = rt2.pages[0].shape(1).ok_or("missing lane")?;
+        match r_lane.structure.kind {
+            StructureKind::Swimlane { horizontal: false, header_in } if (header_in - 0.45).abs() < 1e-6 => {}
+            ref other => return Err(format!("swimlane kind mismatch: {other:?}")),
+        }
+        if r_lane.structure.members != vec![2, 3] {
+            return Err(format!("swimlane members lost: {:?}", r_lane.structure.members));
+        }
+        let r_a = rt2.pages[0].shape(2).ok_or("missing shape a")?;
+        if r_a.connection_points.len() != 3
+            || r_a.connection_points[0].ix != Some(0)
+            || r_a.connection_points[1].name.as_deref() != Some("PortTop")
+            || !r_a.connection_points[2].del
+        {
+            return Err(format!("connection points mismatch: {:?}", r_a.connection_points));
+        }
+        if r_a.hyperlinks.len() != 2
+            || r_a.hyperlinks[0].address != long_url
+            || r_a.hyperlinks[0].sub_address != "Section4"
+            || !r_a.hyperlinks[0].new_window
+            || r_a.hyperlinks[1].name != "Row_2"
+        {
+            return Err(format!("hyperlinks mismatch: {:?}", r_a.hyperlinks));
+        }
+        let r_co = rt2.pages[0].shape(4).ok_or("missing callout")?;
+        if r_co.structure.kind != (StructureKind::Callout { target: Some(2) }) {
+            return Err(format!("callout target lost: {:?}", r_co.structure.kind));
+        }
+        if rt2.pages[0].connects.len() != 2
+            || !rt2.pages[0].connects[0].is_static()
+            || rt2.pages[0].connects[1].to_cell != "Connections.PortIn.X"
+        {
+            return Err(format!("static glue connects lost: {:?}", rt2.pages[0].connects));
+        }
+        Ok(())
+    });
+
+    // 79. Lossless .vsdx DataGraphics (all 4 rule types + UTF-8/delimiter escaping + master_id)
+    r.run("vsdx-lossless-data-graphics-all-4-rule-types", || {
+        let mut doc = Diagram::new();
+        let mut s = Shape::new_rect(1, 1.0, 4.0, 2.5, 1.4);
+        s.text = ShapeText::plain("Cluster Node");
+        s.properties.push(ShapeProperty { name: "Status".into(), value: "OK;Primary|A=1".into(), ..Default::default() });
+        s.properties.push(ShapeProperty { name: "CPU".into(), value: "72.5".into(), prop_type: PropType::Number, ..Default::default() });
+        s.properties.push(ShapeProperty { name: "Latency".into(), value: "42".into(), prop_type: PropType::Number, ..Default::default() });
+
+        let dg = DataGraphic {
+            master_id: Some(20),
+            rules: vec![
+                DataGraphicRule::ColorByValue {
+                    prop: "Status".into(),
+                    rules: vec![
+                        ("OK;Primary|A=1".into(), Color::Rgba(rgba(0x16, 0xA3, 0x4A, 0xFF))),
+                        ("Warn:Café%50".into(), Color::ThemeSlot { slot: 5, tint: 25_000, shade: 0, alpha: 240 }),
+                        ("Off,Down".into(), Color::PaletteIndex(2)),
+                    ],
+                },
+                DataGraphicRule::TextCallout {
+                    prop: "Status".into(),
+                    label: "State (100% | live)".into(),
+                },
+                DataGraphicRule::DataBar {
+                    prop: "CPU".into(),
+                    min: 0.0,
+                    max: 100.0,
+                    color: Color::Rgba(rgba(0x25, 0x63, 0xEB, 0xEE)),
+                },
+                DataGraphicRule::IconSet {
+                    prop: "Latency".into(),
+                    thresholds: vec![10.0, 50.0, 120.5],
+                },
+            ],
+        };
+        s.data_graphic = Some(dg.clone());
+        doc.pages[0].add_shape(s);
+
+        let vsdx_bytes = vsdx::write(&doc, Vec::new()).map_err(|e| e.to_string())?;
+        let z = Archive::open(&vsdx_bytes).map_err(|e| e.to_string())?;
+        let p1_entry = z.find("visio/pages/page1.xml").ok_or("missing page1.xml")?;
+        let p1_raw = z.read(p1_entry).map_err(|e| e.to_string())?;
+        let p1_xml = std::str::from_utf8(&p1_raw).map_err(|_| "page1.xml not UTF-8")?;
+        if !p1_xml.contains("N=\"AtriumDataGraphic\"") || !p1_xml.contains("N=\"DataGraphic\" V=\"20\"") {
+            return Err("page1.xml missing User.AtriumDataGraphic or DataGraphic cell".into());
+        }
+
+        let (rt, _) = vsdx::read(&vsdx_bytes).map_err(|e| e.to_string())?;
+        let r_s = rt.pages[0].shape(1).ok_or("missing shape 1")?;
+        if r_s.data_graphic.as_ref() != Some(&dg) {
+            return Err(format!("DataGraphic round-trip mismatch:\n got: {:?}\nwant: {:?}", r_s.data_graphic, Some(&dg)));
+        }
+        // Native round-trip + draw_page lowering.
+        let od = write_diagram(&rt, None).map_err(|e| e.to_string())?;
+        let rt_od = read_diagram(&od).map_err(|e| e.to_string())?;
+        if rt_od.pages[0].shape(1).and_then(|x| x.data_graphic.as_ref()) != Some(&dg) {
+            return Err("DataGraphic drifted through .odiagram".into());
+        }
+        let items = draw_page(&rt_od, 0, &StubFonts, &DrawOptions::default());
+        if items.is_empty() {
+            return Err("draw_page on DataGraphic shape produced empty display list".into());
+        }
+        Ok(())
+    });
+
+    // 80. Compressed .drawio round-trip: multi-page + nested swimlanes + <UserObject> hyperlinks +
+    //     Shape Data + curved/orthogonal connectors + live Dimension Line readouts
+    r.run("drawio-compressed-multipage-swimlanes-hyperlinks-dimensions", || {
+        let mut doc = Diagram::new();
+        doc.pages.clear();
+
+        // Page 1: Nested vertical swimlane + horizontal container + hyperlinked vertices/edges + live Dimension Line.
+        let mut p1 = Page::new(1, "Architecture & Plan");
+        p1.width_in = 12.0;
+        p1.height_in = 8.0;
+        p1.page_scale = 1.0;
+        p1.drawing_scale = 100.0;
+        p1.unit = Unit::M;
+
+        let mut pool = Shape::new_rect(10, 0.5, 2.0, 6.5, 5.0);
+        pool.text = ShapeText::plain("Backend Pool");
+        pool.structure = Structure {
+            kind: StructureKind::Swimlane { horizontal: false, header_in: 0.4 },
+            members: vec![11],
+            relationships: None,
+        };
+
+        let mut sub_lane = Shape::new_rect(11, 1.2, 2.5, 5.4, 4.0);
+        sub_lane.text = ShapeText::plain("API Tier");
+        sub_lane.structure = Structure {
+            kind: StructureKind::Container { margin_in: 0.2, lock_membership: false },
+            members: vec![12, 13],
+            relationships: None,
+        };
+
+        let mut svc_a = Shape::new_rect(12, 1.6, 4.5, 1.8, 1.0);
+        svc_a.text = ShapeText::plain("Auth Service");
+        svc_a.properties.push(ShapeProperty { name: "Owner".into(), value: "Security".into(), ..Default::default() });
+        svc_a.hyperlinks.push(Hyperlink {
+            name: "Runbook".into(),
+            address: "https://wiki.atrium.example/auth".into(),
+            new_window: true,
+            ..Default::default()
+        });
+
+        let mut svc_b = Shape::new_rect(13, 4.4, 4.5, 1.8, 1.0);
+        svc_b.text = ShapeText::plain("Token Store");
+        svc_b.geoms = vec![GeomSection {
+            ix: 0,
+            rows: vec![GeomRow::Preset { name: "can".into(), adj: Vec::new() }],
+            ..Default::default()
+        }];
+
+        // Orthogonal connector with hyperlink + Shape Data + label.
+        let mut edge1 = Shape::new_connector(14, 3.4, 5.0, 4.4, 5.0);
+        if let Some(l) = edge1.line_1d.as_mut() {
+            l.route_style = 1;
+            l.route_ext = 1;
+        }
+        edge1.text = ShapeText::plain("gRPC");
+        edge1.hyperlinks.push(Hyperlink {
+            name: "Proto".into(),
+            address: "https://wiki.atrium.example/grpc".into(),
+            ..Default::default()
+        });
+        edge1.properties.push(ShapeProperty { name: "Protocol".into(), value: "TLS1.3".into(), ..Default::default() });
+
+        p1.add_shape(pool);
+        p1.add_shape(sub_lane);
+        p1.add_shape(svc_a);
+        p1.add_shape(svc_b);
+        p1.add_shape(edge1);
+        p1.connects.push(Connect {
+            from_sheet: 14,
+            from_cell: "BeginX".into(),
+            from_part: FROM_PART_BEGIN,
+            to_sheet: 12,
+            to_cell: "PinX".into(),
+            to_part: TO_PART_WHOLE_SHAPE,
+        });
+        p1.connects.push(Connect {
+            from_sheet: 14,
+            from_cell: "EndX".into(),
+            from_part: FROM_PART_END,
+            to_sheet: 13,
+            to_cell: "PinX".into(),
+            to_part: TO_PART_WHOLE_SHAPE,
+        });
+
+        // Page 2: Curved connector.
+        let mut p2 = Page::new(2, "Curved Flows");
+        p2.width_in = 10.0;
+        p2.height_in = 7.0;
+        let mut n1 = Shape::new_rect(20, 1.0, 3.0, 2.0, 1.0);
+        n1.text = ShapeText::plain("Producer");
+        let mut n2 = Shape::new_rect(21, 6.0, 3.0, 2.0, 1.0);
+        n2.text = ShapeText::plain("Consumer");
+        let mut c2 = Shape::new_connector(22, 3.0, 3.5, 6.0, 3.5);
+        if let Some(l) = c2.line_1d.as_mut() {
+            l.route_style = 1;
+            l.route_ext = 2; // curved
+        }
+        c2.text = ShapeText::plain("events");
+        p2.add_shape(n1);
+        p2.add_shape(n2);
+        p2.add_shape(c2);
+        p2.connects.push(Connect {
+            from_sheet: 22,
+            from_cell: "BeginX".into(),
+            from_part: FROM_PART_BEGIN,
+            to_sheet: 20,
+            to_cell: "PinX".into(),
+            to_part: TO_PART_WHOLE_SHAPE,
+        });
+        p2.connects.push(Connect {
+            from_sheet: 22,
+            from_cell: "EndX".into(),
+            from_part: FROM_PART_END,
+            to_sheet: 21,
+            to_cell: "PinX".into(),
+            to_part: TO_PART_WHOLE_SHAPE,
+        });
+
+        doc.pages.push(p1);
+        doc.pages.push(p2);
+        doc.next_id = 30;
+
+        // Add live Dimension Line on page 1, then move EndX so cached text is stale and MUST resolve live on write!
+        let (dim_id, dim_ops) = create_dimension_line_ops(
+            &doc,
+            0,
+            (1.0, 1.2),
+            (3.0, 1.2),
+            0.3,
+            DimensionKind::Horizontal,
+            DimensionUnit::Meters,
+        )?;
+        for op in dim_ops {
+            let _ = op.apply(&mut doc);
+        }
+        if let Some(ds) = doc.pages[0].shape_mut(dim_id) {
+            if let Some(l) = ds.line_1d.as_mut() {
+                l.end_x = 5.0; // 4.0 in * 100x scale = 400 in = 10.16 m (stale cached was 5.08 m)
+            }
+        }
+
+        let uncomp = drawio::write(&doc, Vec::new()).map_err(|e| format!("drawio::write: {e}"))?;
+        let comp = drawio::write_compressed(&doc).map_err(|e| format!("drawio::write_compressed: {e}"))?;
+        if comp.len() >= uncomp.len() {
+            return Err(format!("compressed drawio ({}) not smaller than uncompressed ({})", comp.len(), uncomp.len()));
+        }
+
+        for (label, bytes) in [("uncompressed", &uncomp), ("compressed", &comp)] {
+            let (rt, loaded) = drawio::read(bytes).map_err(|e| format!("{label} read: {e}"))?;
+            assert_diagram_finite(&rt, label)?;
+            if rt.pages.len() != 2 || loaded.pages != 2 {
+                return Err(format!("{label}: expected 2 pages, got {}", rt.pages.len()));
+            }
+            let rp1 = &rt.pages[0];
+            let r_pool = rp1.shapes.iter().find(|s| s.text.plain_string() == "Backend Pool").ok_or("missing Backend Pool")?;
+            if !matches!(r_pool.structure.kind, StructureKind::Swimlane { horizontal: false, .. }) || r_pool.structure.members.len() != 1 {
+                return Err(format!("{label}: vertical swimlane hierarchy lost: {:?}", r_pool.structure));
+            }
+            let r_sub = rp1.shapes.iter().find(|s| s.text.plain_string() == "API Tier").ok_or("missing API Tier")?;
+            if !matches!(r_sub.structure.kind, StructureKind::Container { .. }) || r_sub.structure.members.len() != 2 {
+                return Err(format!("{label}: nested container hierarchy lost: {:?}", r_sub.structure));
+            }
+            let r_auth = rp1.shapes.iter().find(|s| s.text.plain_string() == "Auth Service").ok_or("missing Auth Service")?;
+            if (r_auth.xform.pin_x - 2.5).abs() > 0.02 || (r_auth.xform.pin_y - 5.0).abs() > 0.02 {
+                return Err(format!("{label}: doubly-nested child coordinates drifted: ({}, {})", r_auth.xform.pin_x, r_auth.xform.pin_y));
+            }
+            if r_auth.hyperlinks.first().map(|h| h.address.as_str()) != Some("https://wiki.atrium.example/auth")
+                || r_auth.properties.first().map(|p| (p.name.as_str(), p.value.as_str())) != Some(("Owner", "Security"))
+            {
+                return Err(format!("{label}: vertex UserObject hyperlink/props lost"));
+            }
+            let r_edge = rp1.shapes.iter().find(|s| s.is_1d && s.text.plain_string() == "gRPC").ok_or("missing gRPC edge")?;
+            if r_edge.hyperlinks.first().map(|h| h.address.as_str()) != Some("https://wiki.atrium.example/grpc")
+                || r_edge.properties.first().map(|p| (p.name.as_str(), p.value.as_str())) != Some(("Protocol", "TLS1.3"))
+            {
+                return Err(format!("{label}: edge UserObject hyperlink/props lost"));
+            }
+            let r_dim = rp1
+                .shapes
+                .iter()
+                .find(|s| s.is_1d && s.text.plain_string() == "10.16 m")
+                .ok_or_else(|| format!("{label}: live dimension line readout '10.16 m' missing"))?;
+            let dst = r_dim.style.stroke.as_ref().ok_or("missing dim stroke")?;
+            if dst.begin_arrow != 4 || dst.end_arrow != 4 || r_dim.style.text_bkgnd.is_none() {
+                return Err(format!("{label}: dimension line arrows/halo lost"));
+            }
+            let r_c2 = rt.pages[1].shapes.iter().find(|s| s.is_1d).ok_or("missing page 2 curved edge")?;
+            if r_c2.line_1d.map(|l| l.route_ext) != Some(2) || r_c2.text.plain_string() != "events" {
+                return Err(format!("{label}: page 2 curved edge lost"));
+            }
+        }
+        Ok(())
+    });
+
+    // 81. Adversarial .vsdx: oversized theme1.xml (> MAX_THEME_BYTES = 4 MiB) & DTD in theme1.xml refused
+    r.run("vsdx-adversarial-oversized-theme-xml-refused", || {
+        let doc_xml = br#"<?xml version="1.0"?><VisioDocument xmlns="http://schemas.microsoft.com/office/visio/2012/main"/>"#;
+        let doc_rels = br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/></Relationships>"#;
+
+        // Genuine 128 KiB incompressible XML comment inside theme1.xml, with central-directory size patched to 5 MiB
+        // (ratio ~40x < 1000x so ZIP accepts the header, and vsdx::read refuses theme1.xml before inflating!).
+        let mut x: u32 = 0xCAFE_BABEu32;
+        let mut rand_ascii = String::with_capacity(131_072);
+        for _ in 0..131_072 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            rand_ascii.push((b'A' + (x % 26) as u8) as char);
+        }
+        let theme_body = format!(
+            r#"<?xml version="1.0"?><a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Big"><!--{rand_ascii}--></a:theme>"#
+        );
+        let base = minimal_pkg(&[
+            ("[Content_Types].xml", br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#),
+            ("_rels/.rels", br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/document" Target="visio/document.xml"/></Relationships>"#),
+            ("visio/document.xml", doc_xml),
+            ("visio/_rels/document.xml.rels", doc_rels),
+            ("visio/theme/theme1.xml", theme_body.as_bytes()),
+        ]);
+        let oversized = patch_zip_uncompressed_size(base, "visio/theme/theme1.xml", 5 << 20);
+        if !matches!(vsdx::read(&oversized), Err(vsdx::VsdxError::Limit(_))) {
+            return Err("oversized 5 MiB theme1.xml was not refused with VsdxError::Limit".into());
+        }
+
+        // DTD/XXE inside theme1.xml must be refused with VsdxError::Xml.
+        let dtd_theme = br#"<?xml version="1.0"?><!DOCTYPE theme [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"/>"#;
+        let dtd_pkg = minimal_pkg(&[
+            ("[Content_Types].xml", br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#),
+            ("_rels/.rels", br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/document" Target="visio/document.xml"/></Relationships>"#),
+            ("visio/document.xml", doc_xml),
+            ("visio/_rels/document.xml.rels", doc_rels),
+            ("visio/theme/theme1.xml", dtd_theme),
+        ]);
+        if !matches!(vsdx::read(&dtd_pkg), Err(vsdx::VsdxError::Xml(_))) {
+            return Err("DTD in theme1.xml was not refused with VsdxError::Xml".into());
+        }
+        Ok(())
+    });
+
+    // 82. Adversarial .vsdx: cyclic Field formulas & cyclic User cells referenced by Fields
+    r.run("vsdx-adversarial-cyclic-field-formulas-bounded", || {
+        let doc_xml = r#"<?xml version="1.0"?><VisioDocument xmlns="http://schemas.microsoft.com/office/visio/2012/main"/>"#;
+        let page_xml = r#"<PageContents xmlns="http://schemas.microsoft.com/office/visio/2012/main"><Shapes>
+            <Shape ID="1" Type="Shape">
+                <Cell N="PinX" V="2"/><Cell N="PinY" V="2"/><Cell N="Width" V="2"/><Cell N="Height" V="1"/>
+                <Section N="User">
+                    <Row N="LoopA"><Cell N="Value" V="1" F="User.LoopB+1"/></Row>
+                    <Row N="LoopB"><Cell N="Value" V="2" F="User.LoopA+1"/></Row>
+                </Section>
+                <Section N="Field">
+                    <Row IX="0"><Cell N="Value" V="self-cached" U="STR" F="Fields.Value[0]"/></Row>
+                    <Row IX="1"><Cell N="Value" V="mut-a" U="STR" F="Field.Value[2]"/></Row>
+                    <Row IX="2"><Cell N="Value" V="mut-b" U="STR" F="Field.Value[1]"/></Row>
+                    <Row IX="3"><Cell N="Value" V="user-loop" U="STR" F="User.LoopA"/></Row>
+                </Section>
+                <Text><fld IX="0">self-cached</fld> <fld IX="1">mut-a</fld> <fld IX="2">mut-b</fld> <fld IX="3">user-loop</fld></Text>
+            </Shape>
+        </Shapes></PageContents>"#;
+        let pkg = wrap_single_page(doc_xml, page_xml, None);
+        let (mut doc, loaded) = vsdx::read(&pkg).map_err(|e| format!("cyclic field read err: {e}"))?;
+        if !loaded.report.lines().iter().any(|l| l.starts_with("approximate\t") && l.contains("cyclic Field")) {
+            return Err(format!("expected Kind::Approximate cyclic Field note, got {:?}", loaded.report.lines()));
+        }
+        let sh = doc.pages[0].shape(1).ok_or("missing shape 1")?;
+        if !sh.text.fields[0].formula.is_empty()
+            || !sh.text.fields[1].formula.is_empty()
+            || !sh.text.fields[2].formula.is_empty()
+        {
+            return Err("cyclic Field formulas were not cleared".into());
+        }
+        if sh.text.fields[0].cached != "self-cached" {
+            return Err("cached text lost when breaking cyclic field".into());
+        }
+        // Recalc + field resolution + draw_page + native write must all terminate cleanly with zero panics/NaNs!
+        let stats = recalc_page(&mut doc, 0);
+        if stats.cycles == 0 {
+            return Err("expected recalc_page to detect cyclic User.LoopA/LoopB".into());
+        }
+        let resolved = resolve_shape_fields(&doc, 0, doc.pages[0].shape(1).ok_or("missing shape 1")?);
+        if !resolved.plain_string().contains("self-cached") {
+            return Err(format!("resolved cyclic field lost cached text: {:?}", resolved.plain_string()));
+        }
+        assert_diagram_finite(&doc, "cyclic-fields")?;
+        let _ = draw_page(&doc, 0, &StubFonts, &DrawOptions::default());
+        let od = write_diagram(&doc, None).map_err(|e| format!("write_diagram: {e}"))?;
+        let _ = read_diagram(&od).map_err(|e| format!("read_diagram: {e}"))?;
+        Ok(())
+    });
+
+    // 83. Adversarial .vsdx: malformed User.AtriumDataGraphic, huge Hyperlink address (>4096 B), unsafe scheme
+    r.run("vsdx-adversarial-malformed-datagraphic-and-huge-hyperlink", || {
+        let doc_xml = r#"<?xml version="1.0"?><VisioDocument xmlns="http://schemas.microsoft.com/office/visio/2012/main"/>"#;
+        let huge_addr = format!("https://example.org/{}", "a".repeat(12_000));
+        let page_xml = format!(
+            r#"<PageContents xmlns="http://schemas.microsoft.com/office/visio/2012/main"><Shapes>
+                <Shape ID="1" Type="Shape">
+                    <Cell N="PinX" V="2"/><Cell N="PinY" V="2"/><Cell N="Width" V="2"/><Cell N="Height" V="1"/>
+                    <Section N="User">
+                        <Row N="AtriumDataGraphic"><Cell N="Value" V="v1;txt|Owner|Lead;bar|CPU|NaN|100|r:FF0000FF;bar|Mem|0|Inf|r:00FF00FF;ico|Lat|1,NaN;cbv|S|ok=t:99:0:0:255;txt|BadPct|%ZZ;txt|BadUtf8|%FF%FE;unknown|x|y" U="STR"/></Row>
+                    </Section>
+                    <Section N="Hyperlink">
+                        <Row N="Huge"><Cell N="Address" V="{huge_addr}" U="STR"/><Cell N="Description" V="TooBig" U="STR"/></Row>
+                        <Row N="Evil"><Cell N="Address" V="javascript:alert(1)" U="STR"/></Row>
+                    </Section>
+                </Shape>
+                <Shape ID="2" Type="Shape">
+                    <Cell N="PinX" V="5"/><Cell N="PinY" V="2"/><Cell N="Width" V="1"/><Cell N="Height" V="1"/>
+                    <Section N="User">
+                        <Row N="AtriumDataGraphic"><Cell N="Value" V="v99;txt|A|B" U="STR"/></Row>
+                    </Section>
+                </Shape>
+            </Shapes></PageContents>"#
+        );
+        let pkg = wrap_single_page(doc_xml, &page_xml, None);
+        let (doc, loaded) = vsdx::read(&pkg).map_err(|e| format!("adversarial dg/hl read err: {e}"))?;
+        assert_diagram_finite(&doc, "adv-dg-hl")?;
+
+        let s1 = doc.pages[0].shape(1).ok_or("missing shape 1")?;
+        let dg1 = s1.data_graphic.as_ref().ok_or("valid rule in mixed DataGraphic lost")?;
+        if dg1.rules.len() != 1
+            || dg1.rules[0] != (DataGraphicRule::TextCallout { prop: "Owner".into(), label: "Lead".into() })
+        {
+            return Err(format!("expected exactly 1 valid TextCallout rule, got {:?}", dg1.rules));
+        }
+        let s2 = doc.pages[0].shape(2).ok_or("missing shape 2")?;
+        if s2.data_graphic.is_some() {
+            return Err("bad-header v99 AtriumDataGraphic should be ignored".into());
+        }
+        if s1.hyperlinks.len() != 1 {
+            return Err(format!("expected 1 safe hyperlink (evil dropped), got {}", s1.hyperlinks.len()));
+        }
+        if s1.hyperlinks[0].address.len() != MAX_FORMULA_BYTES {
+            return Err(format!(
+                "huge hyperlink address expected {} bytes, got {}",
+                MAX_FORMULA_BYTES,
+                s1.hyperlinks[0].address.len()
+            ));
+        }
+        let lines = loaded.report.lines();
+        if !lines.iter().any(|l| l.starts_with("dropped\t") && l.contains("AtriumDataGraphic")) {
+            return Err(format!("missing Kind::Dropped for malformed AtriumDataGraphic: {lines:?}"));
+        }
+        if !lines.iter().any(|l| l.starts_with("dropped\t") && l.contains("4096")) {
+            return Err(format!("missing Kind::Dropped for oversized Hyperlink address: {lines:?}"));
+        }
+        if !lines.iter().any(|l| l.starts_with("inert\t") && l.contains("hyperlink")) {
+            return Err(format!("missing Kind::Inert for javascript: hyperlink: {lines:?}"));
+        }
+        // Native .odiagram round-trip must succeed cleanly on the capped document.
+        let od = write_diagram(&doc, None).map_err(|e| format!("write_diagram: {e}"))?;
+        let _ = read_diagram(&od).map_err(|e| format!("read_diagram: {e}"))?;
+        Ok(())
+    });
+
+    // 84. Adversarial compressed .drawio edge cases: empty doc, >MAX_PAGES, URL-safe/unpadded/wrapped base64, truncation sweep
+    r.run("drawio-adversarial-compressed-edge-cases-and-truncation", || {
+        // Empty Diagram (0 pages) -> valid 1-page compressed mxfile.
+        let mut empty = Diagram::new();
+        empty.pages.clear();
+        let empty_comp = drawio::write_compressed(&empty).map_err(|e| format!("empty write_compressed: {e}"))?;
+        let (rt_empty, _) = drawio::read(&empty_comp).map_err(|e| format!("empty read: {e}"))?;
+        if rt_empty.pages.len() != 1 {
+            return Err(format!("expected 1 blank page from empty compressed drawio, got {}", rt_empty.pages.len()));
+        }
+
+        // > MAX_PAGES refused cleanly by write_compressed.
+        let mut too_many = Diagram::new();
+        too_many.pages.clear();
+        for i in 1..=(MAX_PAGES as u32 + 1) {
+            too_many.pages.push(Page::new(i, format!("P{i}")));
+        }
+        if !matches!(drawio::write_compressed(&too_many), Err(drawio::DrawioError::Limit(_))) {
+            return Err("write_compressed accepted > MAX_PAGES".into());
+        }
+
+        // Multi-byte UTF-8 + XML special chars + URL-safe base64 (`-`/`_`) + whitespace-wrapped unpadded base64.
+        let mut utf8_doc = Diagram::new();
+        let mut u = Shape::new_rect(1, 1.0, 2.0, 2.0, 1.0);
+        u.text = ShapeText::plain("Café 🚀 日本語 & <tag> \"q\" 'a'");
+        utf8_doc.pages[0].add_shape(u);
+        let comp = drawio::write_compressed(&utf8_doc).map_err(|e| e.to_string())?;
+        let comp_str = std::str::from_utf8(&comp).map_err(|_| "not UTF-8")?;
+        // Convert base64 payload inside <diagram> to URL-safe unpadded + line-wrapped to exercise decoder edge cases.
+        let start = comp_str.find("<diagram ").and_then(|i| comp_str[i..].find('>').map(|j| i + j + 1)).ok_or("missing diagram open")?;
+        let end = comp_str.find("</diagram>").ok_or("missing diagram close")?;
+        let raw_b64 = &comp_str[start..end];
+        let mut mangled_b64 = String::new();
+        for (idx, ch) in raw_b64.trim_end_matches('=').chars().enumerate() {
+            if idx > 0 && idx % 19 == 0 {
+                mangled_b64.push_str("\n  ");
+            }
+            match ch {
+                '+' => mangled_b64.push('-'),
+                '/' => mangled_b64.push('_'),
+                c => mangled_b64.push(c),
+            }
+        }
+        let mangled_xml = format!("{}{mangled_b64}{}", &comp_str[..start], &comp_str[end..]);
+        let (rt_u, _) = drawio::read(mangled_xml.as_bytes()).map_err(|e| format!("mangled b64 read: {e}"))?;
+        if rt_u.pages[0].shapes[0].text.plain_string() != "Café 🚀 日本語 & <tag> \"q\" 'a'" {
+            return Err(format!("UTF-8 compressed mismatch: {:?}", rt_u.pages[0].shapes[0].text.plain_string()));
+        }
+
+        // Byte-level truncation sweep across a rich multi-page compressed .drawio: 0 panics.
+        let rich_comp = drawio::write_compressed(&build_rich_diagram()).map_err(|e| e.to_string())?;
+        for cut in (0..rich_comp.len()).step_by(13) {
+            let _ = drawio::read(&rich_comp[..cut]);
+        }
+        Ok(())
+    });
+
+    // 85. Verifier-w6 regressions #1-#3:
+    //     (#1) <Section N="User"> AtriumDataGraphic BEFORE <Cell N="DataGraphic"/> preserves both master_id & rules,
+    //     (#2) Nested Swimlane -> Container -> Leaf .vsdx -> Diagram -> .drawio (compressed) has zero parent cycles
+    //          and emits Visio-canonical member->container DEPENDSON(1|4, ...) on members,
+    //     (#3) Color::ThemeSlot with preserved Cell { formula: None } still emits THEMEVAL formula.
+    r.run("verifier-w6-regressions-1-to-3", || {
+        // #1: <Section N="User"> before <Cell N="DataGraphic"/> in raw VSDX XML.
+        let doc_xml = r#"<?xml version="1.0"?><VisioDocument xmlns="http://schemas.microsoft.com/office/visio/2012/main"/>"#;
+        let page_xml = r#"<PageContents xmlns="http://schemas.microsoft.com/office/visio/2012/main"><Shapes>
+            <Shape ID="1" Type="Shape">
+                <Section N="User">
+                    <Row N="AtriumDataGraphic"><Cell N="Value" V="v1;txt|Status|Healthy" U="STR"/></Row>
+                </Section>
+                <Cell N="PinX" V="2"/><Cell N="PinY" V="2"/><Cell N="Width" V="2"/><Cell N="Height" V="1"/>
+                <Cell N="DataGraphic" V="20"/>
+            </Shape>
+        </Shapes></PageContents>"#;
+        let pkg = wrap_single_page(doc_xml, page_xml, None);
+        let (dg_doc, _) = vsdx::read(&pkg).map_err(|e| format!("#1 vsdx::read: {e}"))?;
+        let dg = dg_doc.pages[0]
+            .shape(1)
+            .and_then(|s| s.data_graphic.as_ref())
+            .ok_or("#1 missing data_graphic")?;
+        if dg.master_id != Some(20)
+            || dg.rules != vec![DataGraphicRule::TextCallout { prop: "Status".into(), label: "Healthy".into() }]
+        {
+            return Err(format!("#1 DataGraphic cell overwrote rules or lost master_id: {dg:?}"));
+        }
+
+        // #2: Nested Swimlane Pool (10) -> Container (11) -> Leaf (12): .vsdx -> Diagram -> .drawio (compressed).
+        let mut doc = Diagram::new();
+        doc.pages[0].width_in = 12.0;
+        doc.pages[0].height_in = 8.0;
+
+        let mut pool = Shape::new_rect(10, 0.5, 1.5, 8.0, 5.5);
+        pool.text = ShapeText::plain("Outer Pool");
+        pool.structure = Structure {
+            kind: StructureKind::Swimlane { horizontal: false, header_in: 0.45 },
+            members: vec![11],
+            relationships: None,
+        };
+
+        let mut inner = Shape::new_rect(11, 1.5, 2.0, 6.0, 4.0);
+        inner.text = ShapeText::plain("Inner Container");
+        inner.structure = Structure {
+            kind: StructureKind::Container { margin_in: 0.25, lock_membership: false },
+            members: vec![12],
+            relationships: None,
+        };
+
+        let mut leaf = Shape::new_rect(12, 2.5, 3.0, 2.0, 1.0);
+        leaf.text = ShapeText::plain("Nested Leaf");
+
+        // #3: Color::ThemeSlot with preserved FillForegnd Cell whose formula is None.
+        leaf.style.fill = Some(Fill::Solid(Color::ThemeSlot { slot: 4, tint: 0, shade: 0, alpha: 255 }));
+        leaf.cells.insert("FillForegnd".into(), Cell::str("#2563EB"));
+
+        doc.pages[0].add_shape(pool);
+        doc.pages[0].add_shape(inner);
+        doc.pages[0].add_shape(leaf);
+
+        let vsdx_bytes = vsdx::write(&doc, Vec::new()).map_err(|e| format!("#2/#3 vsdx::write: {e}"))?;
+        let z = Archive::open(&vsdx_bytes).map_err(|e| format!("open zip: {e}"))?;
+        let p1_entry = z.find("visio/pages/page1.xml").ok_or("missing page1.xml")?;
+        let p1_raw = z.read(p1_entry).map_err(|e| e.to_string())?;
+        let p1_xml = std::str::from_utf8(&p1_raw).map_err(|_| "page1.xml not UTF-8")?;
+
+        // Verify #3: FillForegnd emitted THEMEVAL formula even when preserved cell had formula: None.
+        if !p1_xml.contains("F=\"THEMEVAL(&quot;AccentColor&quot;,4)\"") {
+            return Err("#3 emit_color_cell skipped THEMEVAL formula when preserved cell had formula: None".into());
+        }
+        // Verify #2: Pool 10 does NOT reference Sheet.11; Container 11 references Sheet.10; Leaf 12 references Sheet.11.
+        if p1_xml.contains("DEPENDSON(4,Sheet.11!SheetRef())") || p1_xml.contains("DEPENDSON(1,Sheet.12!SheetRef())") {
+            return Err("#2 container emitted inverted container->member DEPENDSON".into());
+        }
+        if !p1_xml.contains("DEPENDSON(4,Sheet.10!SheetRef())") || !p1_xml.contains("DEPENDSON(1,Sheet.11!SheetRef())") {
+            return Err("#2 member shapes missing canonical member->container DEPENDSON".into());
+        }
+
+        let (mut rt_vsdx, _) = vsdx::read(&vsdx_bytes).map_err(|e| format!("#2 vsdx::read: {e}"))?;
+        let vp = &rt_vsdx.pages[0];
+        if vp.shape(10).map(|s| s.structure.members.clone()) != Some(vec![11])
+            || vp.shape(11).map(|s| s.structure.members.clone()) != Some(vec![12])
+            || vp.shape(12).map(|s| s.structure.members.clone()) != Some(Vec::new())
+        {
+            return Err(format!(
+                "#2 vsdx::read nested structure mismatch: 10={:?} 11={:?} 12={:?}",
+                vp.shape(10).map(|s| &s.structure),
+                vp.shape(11).map(|s| &s.structure),
+                vp.shape(12).map(|s| &s.structure),
+            ));
+        }
+
+        // Running containers::sync_structure_from_cells must also remain cycle-free!
+        officina_diagram::containers::sync_structure_from_cells(&mut rt_vsdx.pages[0]);
+        if rt_vsdx.pages[0].shape(10).map(|s| s.structure.members.clone()) != Some(vec![11])
+            || rt_vsdx.pages[0].shape(11).map(|s| s.structure.members.clone()) != Some(vec![12])
+        {
+            return Err("#2 sync_structure_from_cells corrupted nested container hierarchy".into());
+        }
+
+        // Now export to compressed .drawio and read back — must preserve Pool -> Inner -> Leaf with exact coords & zero cycles!
+        let comp_drawio = drawio::write_compressed(&rt_vsdx).map_err(|e| format!("#2 drawio::write_compressed: {e}"))?;
+        let (rt_drawio, _) = drawio::read(&comp_drawio).map_err(|e| format!("#2 drawio::read: {e}"))?;
+        let dp = &rt_drawio.pages[0];
+        let d_pool = dp.shapes.iter().find(|s| s.text.plain_string() == "Outer Pool").ok_or("missing Outer Pool")?;
+        let d_inner = dp.shapes.iter().find(|s| s.text.plain_string() == "Inner Container").ok_or("missing Inner Container")?;
+        let d_leaf = dp.shapes.iter().find(|s| s.text.plain_string() == "Nested Leaf").ok_or("missing Nested Leaf")?;
+        if d_pool.structure.members != vec![d_inner.id] || d_inner.structure.members != vec![d_leaf.id] {
+            return Err(format!(
+                "#2 drawio round-trip lost nested hierarchy: pool={:?} inner={:?}",
+                d_pool.structure.members, d_inner.structure.members
+            ));
+        }
+        if (d_leaf.xform.pin_x - 3.5).abs() > 0.02 || (d_leaf.xform.pin_y - 3.5).abs() > 0.02 {
+            return Err(format!(
+                "#2 nested leaf coords drifted after vsdx->drawio: ({}, {})",
+                d_leaf.xform.pin_x, d_leaf.xform.pin_y
+            ));
+        }
+        Ok(())
+    });
+}
+
+fn assert_diagram_finite(doc: &Diagram, stage: &str) -> Result<(), String> {
+    for p in &doc.pages {
+        if !p.width_in.is_finite()
+            || !p.height_in.is_finite()
+            || !p.page_scale.is_finite()
+            || !p.drawing_scale.is_finite()
+            || !p.grid_spacing_in.is_finite()
+        {
+            return Err(format!("{stage}: non-finite page metric on page {}", p.id));
+        }
+        for s in &p.shapes {
+            if !s.xform.is_finite() {
+                return Err(format!("{stage}: non-finite xform on shape {}", s.id));
+            }
+            if let Some(l) = &s.line_1d {
+                if !l.is_finite() {
+                    return Err(format!("{stage}: non-finite line_1d on shape {}", s.id));
+                }
+            }
+            if let Some(tx) = &s.text.xform {
+                if !tx.is_finite() {
+                    return Err(format!("{stage}: non-finite text.xform on shape {}", s.id));
+                }
+            }
+            for cp in &s.connection_points {
+                if !cp.x.is_finite() || !cp.y.is_finite() || !cp.dir_x.is_finite() || !cp.dir_y.is_finite() {
+                    return Err(format!("{stage}: non-finite connection point on shape {}", s.id));
+                }
+            }
+            if let Some(dg) = &s.data_graphic {
+                for r in &dg.rules {
+                    match r {
+                        DataGraphicRule::DataBar { min, max, .. } if !min.is_finite() || !max.is_finite() => {
+                            return Err(format!("{stage}: non-finite DataBar on shape {}", s.id));
+                        }
+                        DataGraphicRule::IconSet { thresholds, .. } if thresholds.iter().any(|t| !t.is_finite()) => {
+                            return Err(format!("{stage}: non-finite IconSet on shape {}", s.id));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for (_, c) in &s.cells {
+                if !c.val.is_finite() {
+                    return Err(format!("{stage}: non-finite cell on shape {}", s.id));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn assert_contains_labels(doc: &Diagram, expected: &[&str], stage: &str) -> Result<(), String> {
+    let all_text: Vec<String> = doc
+        .pages
+        .iter()
+        .flat_map(|p| p.shapes.iter().map(|s| s.text.plain_string()))
+        .collect();
+    for &needle in expected {
+        if !all_text.iter().any(|t| t.contains(needle)) {
+            return Err(format!("{stage}: missing expected label '{needle}' in {all_text:?}"));
+        }
+    }
+    Ok(())
 }
 
 fn drawio_compress_payload(xml: &str, url_encode: bool) -> String {

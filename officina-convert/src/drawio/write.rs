@@ -10,10 +10,11 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{self, Write};
 
+use officina_diagram::containers::{parse_depends_on_refs, DEPENDSON_CONTAINED_BY, DEPENDSON_LIST_MEMBER};
 use officina_diagram::geom::{apply, shape_to_parent};
 use officina_diagram::model::*;
 use officina_diagram::routing::{manual_waypoints, shape_page_affine};
-use officina_diagram::shapesheet::{resolve_geoms, resolve_style};
+use officina_diagram::shapesheet::{resolve_geoms, resolve_shape_fields, resolve_style};
 use officina_diagram::units::PT_PER_IN;
 
 use super::*;
@@ -517,6 +518,24 @@ fn connector_interior_waypoints(shape: &Shape) -> Vec<(f64, f64)> {
     }
 }
 
+/// Resolves live `<fld>` fields (such as `PageNumber`, `PageName`, `Prop.*`, and
+/// `DIMFORMAT(...)` architectural dimension readouts) into plain text for draw.io labels.
+fn resolved_shape_plain_text(doc: &Diagram, page_idx: usize, shape: &Shape) -> String {
+    if !shape.text.fields.is_empty() && doc.pages.get(page_idx).is_some() {
+        resolve_shape_fields(doc, page_idx, shape).plain_string()
+    } else {
+        shape.text.plain_string()
+    }
+}
+
+fn first_nonempty_link(shape: &Shape) -> Option<&str> {
+    shape
+        .hyperlinks
+        .iter()
+        .map(|h| h.address.trim())
+        .find(|a| !a.is_empty())
+}
+
 fn emit_object_open(
     buf: &mut String,
     cell_id: &str,
@@ -524,11 +543,8 @@ fn emit_object_open(
     shape: &Shape,
 ) {
     let _ = write!(buf, "<UserObject id=\"{}\" label=\"{}\"", esc(cell_id), esc(html_label));
-    if let Some(link) = shape.hyperlinks.first() {
-        let addr = link.address.trim();
-        if !addr.is_empty() {
-            let _ = write!(buf, " link=\"{}\"", esc(addr));
-        }
+    if let Some(addr) = first_nonempty_link(shape) {
+        let _ = write!(buf, " link=\"{}\"", esc(addr));
     }
     let mut used = HashSet::new();
     for prop in &shape.properties {
@@ -538,7 +554,7 @@ fn emit_object_open(
     buf.push('>');
 }
 
-fn emit_page(doc: &Diagram, page: &Page, page_idx: usize, buf: &mut String) {
+fn emit_graph_model(doc: &Diagram, page: &Page, page_idx: usize, buf: &mut String) {
     let page_w_in = if page.width_in.is_finite() && page.width_in > 0.0 {
         page.width_in
     } else {
@@ -563,21 +579,9 @@ fn emit_page(doc: &Diagram, page: &Page, page_idx: usize, buf: &mut String) {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("#ffffff");
 
-    let page_name = if page.name.trim().is_empty() {
-        format!("Page-{}", page_idx + 1)
-    } else {
-        page.name.clone()
-    };
-
     let _ = write!(
         buf,
-        "  <diagram id=\"page-{}\" name=\"{}\">\n",
-        page_idx + 1,
-        esc(&page_name)
-    );
-    let _ = write!(
-        buf,
-        "    <mxGraphModel dx=\"1000\" dy=\"600\" grid=\"1\" gridSize=\"{}\" guides=\"1\" tooltips=\"1\" connect=\"1\" arrows=\"1\" fold=\"1\" page=\"1\" pageScale=\"1\" pageWidth=\"{}\" pageHeight=\"{}\" background=\"{}\">\n",
+        "<mxGraphModel dx=\"1000\" dy=\"600\" grid=\"1\" gridSize=\"{}\" guides=\"1\" tooltips=\"1\" connect=\"1\" arrows=\"1\" fold=\"1\" page=\"1\" pageScale=\"1\" pageWidth=\"{}\" pageHeight=\"{}\" background=\"{}\">\n",
         fmt_num(grid_px),
         fmt_num(page_w_px),
         fmt_num(page_h_px),
@@ -637,6 +641,31 @@ fn emit_page(doc: &Diagram, page: &Page, page_idx: usize, buf: &mut String) {
             for &cid in &sh.children {
                 if cid != sh.id && shape_map.contains_key(&cid) {
                     parent_of.entry(cid).or_insert(sh.id);
+                }
+            }
+        }
+    }
+    // Also honor Visio `DEPENDSON(1|4, Sheet.<container>!SheetRef())` on member shapes.
+    for sh in &page.shapes {
+        if sh.is_1d || parent_of.contains_key(&sh.id) {
+            continue;
+        }
+        if let Some(rel) = sh.structure.relationships.as_deref() {
+            for (code, target_id) in parse_depends_on_refs(rel) {
+                if (code == DEPENDSON_CONTAINED_BY || code == DEPENDSON_LIST_MEMBER)
+                    && target_id != sh.id
+                    && shape_map.get(&target_id).is_some_and(|c| {
+                        !c.is_1d
+                            && matches!(
+                                c.structure.kind,
+                                StructureKind::Container { .. }
+                                    | StructureKind::Swimlane { .. }
+                                    | StructureKind::List { .. }
+                            )
+                    })
+                {
+                    parent_of.entry(sh.id).or_insert(target_id);
+                    break;
                 }
             }
         }
@@ -759,9 +788,9 @@ fn emit_page(doc: &Diagram, page: &Page, page_idx: usize, buf: &mut String) {
         };
 
         let style = build_vertex_style(doc, sh);
-        let plain = sh.text.plain_string();
+        let plain = resolved_shape_plain_text(doc, page_idx, sh);
         let html_label = encode_html_label(&plain);
-        let has_wrapper = !sh.properties.is_empty() || !sh.hyperlinks.is_empty();
+        let has_wrapper = !sh.properties.is_empty() || first_nonempty_link(sh).is_some();
 
         buf.push_str("        ");
         if has_wrapper {
@@ -825,9 +854,9 @@ fn emit_page(doc: &Diagram, page: &Page, page_idx: usize, buf: &mut String) {
 
         let (src_opt, dst_opt) = edge_glue.get(&sid).copied().unwrap_or((None, None));
         let style = build_edge_style(doc, page, sh);
-        let plain = sh.text.plain_string();
+        let plain = resolved_shape_plain_text(doc, page_idx, sh);
         let html_label = encode_html_label(&plain);
-        let has_wrapper = !sh.properties.is_empty() || !sh.hyperlinks.is_empty();
+        let has_wrapper = !sh.properties.is_empty() || first_nonempty_link(sh).is_some();
         let emit_child_label = !plain.is_empty();
 
         buf.push_str("        ");
@@ -919,8 +948,102 @@ fn emit_page(doc: &Diagram, page: &Page, page_idx: usize, buf: &mut String) {
     }
 
     buf.push_str("      </root>\n");
-    buf.push_str("    </mxGraphModel>\n");
-    buf.push_str("  </diagram>\n");
+    buf.push_str("    </mxGraphModel>");
+}
+
+fn page_tab_name(page: &Page, page_idx: usize) -> String {
+    if page.name.trim().is_empty() {
+        format!("Page-{}", page_idx + 1)
+    } else {
+        page.name.clone()
+    }
+}
+
+fn emit_page(doc: &Diagram, page: &Page, page_idx: usize, buf: &mut String) {
+    let page_name = page_tab_name(page, page_idx);
+    let _ = write!(
+        buf,
+        "  <diagram id=\"page-{}\" name=\"{}\">\n    ",
+        page_idx + 1,
+        esc(&page_name)
+    );
+    emit_graph_model(doc, page, page_idx, buf);
+    buf.push_str("\n  </diagram>\n");
+}
+
+/// JavaScript `encodeURIComponent`-compatible percent encoding for compressed draw.io payloads.
+fn percent_encode_uri_component(input: &str) -> Vec<u8> {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = Vec::with_capacity(input.len().saturating_mul(2));
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')')
+        {
+            out.push(b);
+        } else {
+            out.push(b'%');
+            out.push(HEX[(b >> 4) as usize]);
+            out.push(HEX[(b & 0x0F) as usize]);
+        }
+    }
+    out
+}
+
+/// Standard RFC 4648 base64 encoder with `=` padding (zero external dependencies).
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn emit_page_compressed(
+    doc: &Diagram,
+    page: &Page,
+    page_idx: usize,
+    buf: &mut String,
+) -> Result<(), DrawioError> {
+    let mut model_xml = String::with_capacity(2048);
+    emit_graph_model(doc, page, page_idx, &mut model_xml);
+    if model_xml.len() > MAX_DRAWIO_MODEL_BYTES {
+        return Err(DrawioError::Limit(
+            "serialized <mxGraphModel> exceeds MAX_DRAWIO_MODEL_BYTES".into(),
+        ));
+    }
+    let uri_encoded = percent_encode_uri_component(&model_xml);
+    if uri_encoded.len() > MAX_DRAWIO_MODEL_BYTES {
+        return Err(DrawioError::Limit(
+            "percent-encoded <mxGraphModel> exceeds MAX_DRAWIO_MODEL_BYTES".into(),
+        ));
+    }
+    let deflated = miniz_oxide::deflate::compress_to_vec(&uri_encoded, 6);
+    let b64 = encode_base64(&deflated);
+    let page_name = page_tab_name(page, page_idx);
+    let _ = write!(
+        buf,
+        "  <diagram id=\"page-{}\" name=\"{}\">{}</diagram>\n",
+        page_idx + 1,
+        esc(&page_name),
+        b64
+    );
+    Ok(())
 }
 
 /// Serializes `doc` into a clean, uncompressed draw.io `.drawio` (`<mxfile>`) XML stream.
@@ -941,4 +1064,29 @@ pub fn write<W: Write>(doc: &Diagram, mut out: W) -> io::Result<W> {
     buf.push_str("</mxfile>\n");
     out.write_all(buf.as_bytes())?;
     Ok(out)
+}
+
+/// Serializes `doc` into standard compact draw.io `.drawio` (`<mxfile compressed="true">`)
+/// where each `<diagram>` payload is `base64(raw_deflate(encodeURIComponent(<mxGraphModel>)))`.
+///
+/// Compiles unconditionally even under `--no-default-features` (zero XML/image parsers).
+pub fn write_compressed(doc: &Diagram) -> Result<Vec<u8>, DrawioError> {
+    if doc.pages.len() > MAX_PAGES {
+        return Err(DrawioError::Limit("draw.io pages exceed MAX_PAGES".into()));
+    }
+    let mut buf = String::with_capacity(2048);
+    buf.push_str(XML_HEAD);
+    buf.push_str("<mxfile host=\"Atrium Officina Diagram\" compressed=\"true\">\n");
+
+    if doc.pages.is_empty() {
+        let blank = Page::new(1, "Page-1");
+        emit_page_compressed(doc, &blank, 0, &mut buf)?;
+    } else {
+        for (idx, page) in doc.pages.iter().enumerate() {
+            emit_page_compressed(doc, page, idx, &mut buf)?;
+        }
+    }
+
+    buf.push_str("</mxfile>\n");
+    Ok(buf.into_bytes())
 }

@@ -57,6 +57,11 @@ pub const CT_THEME: &str = "application/vnd.openxmlformats-officedocument.theme+
 pub const CT_CORE_PROPS: &str = "application/vnd.openxmlformats-package.core-properties+xml";
 pub const CT_VBA: &str = "application/vnd.ms-office.vbaProject";
 
+/// ShapeSheet `User.*` cell preserving Atrium's structured `DataGraphic` rules across `.vsdx` round-trips.
+pub const CELL_ATRIUM_DATA_GRAPHIC: &str = "User.AtriumDataGraphic";
+/// Row name inside `<Section N="User">` for structured `DataGraphic` rules.
+pub(crate) const USER_ATRIUM_DATA_GRAPHIC: &str = "AtriumDataGraphic";
+
 /// Visio OPC package variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VsdxKind {

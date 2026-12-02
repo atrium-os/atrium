@@ -6,13 +6,35 @@
 //! or image parsers so `atrium-diagram` can link `officina-convert` with
 //! `default-features = false`.
 
+use std::fmt;
+
 #[cfg(feature = "read")]
 pub mod read;
 pub mod write;
 
 #[cfg(feature = "read")]
-pub use read::{read, DrawioError, Loaded};
-pub use write::write;
+pub use read::{read, Loaded};
+pub use write::{write, write_compressed};
+
+/// Error returned by `.drawio` reading or bounded compressed writing.
+#[derive(Debug)]
+pub enum DrawioError {
+    Xml(String),
+    Bad(String),
+    Limit(String),
+}
+
+impl fmt::Display for DrawioError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DrawioError::Xml(e) => write!(f, "damaged draw.io XML: {e}"),
+            DrawioError::Bad(e) => write!(f, "not a draw.io diagram this can read: {e}"),
+            DrawioError::Limit(e) => write!(f, "draw.io limit exceeded: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for DrawioError {}
 
 /// Canonical draw.io / diagrams.net MIME type.
 pub const MIME_DRAWIO: &str = "application/vnd.jgraph.mxfile";
@@ -173,6 +195,21 @@ mod tests {
         assert!(xml.contains("Hello &amp;amp; &amp;lt;World&amp;gt;"));
     }
 
+    #[test]
+    fn writer_compressed_emits_compact_mxfile() {
+        let mut doc = Diagram::new();
+        let mut p = Page::new(1, "Tab 1");
+        let mut s = Shape::new_rect(1, 1.0, 2.0, 2.0, 1.0);
+        s.text = ShapeText::plain("Compressed <Hello> & World");
+        p.add_shape(s);
+        doc.pages = vec![p];
+        let bytes = write_compressed(&doc).unwrap();
+        let xml = std::str::from_utf8(&bytes).unwrap();
+        assert!(xml.contains("compressed=\"true\""));
+        assert!(xml.contains("name=\"Tab 1\""));
+        assert!(!xml.contains("<mxGraphModel"));
+    }
+
     #[cfg(feature = "read")]
     #[test]
     fn read_write_minimal_round_trip() {
@@ -187,5 +224,11 @@ mod tests {
         assert_eq!(loaded.pages, 1);
         assert_eq!(loaded.shapes, 1);
         assert_eq!(rt.pages[0].shapes[0].text.plain_string(), "Hello & <World>\nLine 2");
+
+        let cbytes = write_compressed(&doc).unwrap();
+        let (crt, cloaded) = read(&cbytes).unwrap();
+        assert_eq!(cloaded.pages, 1);
+        assert_eq!(cloaded.shapes, 1);
+        assert_eq!(crt.pages[0].shapes[0].text.plain_string(), "Hello & <World>\nLine 2");
     }
 }
