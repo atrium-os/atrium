@@ -33,6 +33,7 @@
 //! | 37 | GRID_COLORS | sheets' gridline colours other than automatic: count; per sheet, its index and 0xRRGGBB |
 //! | 38 | CUSTOM_VIEWS | Custom Views: count; each name, sheet, cursor, zoom, its filter state, column widths and hidden widths ([`crate::views`]) |
 //! | 39 | LOOK | theme (name, twelve colours, heading and body fonts), custom table styles, shapes and text boxes, Camera pictures ([`crate::look`]) |
+//! | 40 | DIAGRAM | one embedded `.odiagram` vector diagram: anchor, page index, optional alt text, validated `.odiagram` container bytes ([`crate::diagram`]) |
 //! | 7 | NAMES | defined names: scope (a sheet, or 0xFFFF for the workbook), name, A1 text as if in A1 |
 //!
 //! Formula results are stored, so a load does no recalculation except for volatile
@@ -80,6 +81,7 @@ pub const PROPERTIES: u16 = 36;
 pub const GRID_COLORS: u16 = 37;
 pub const CUSTOM_VIEWS: u16 = 38;
 pub const LOOK: u16 = 39;
+pub const DIAGRAM: u16 = 40;
 pub const COLUMN: u16 = 3;
 pub const FORMULAS: u16 = 4;
 pub const STYLES: u16 = 5;
@@ -410,6 +412,11 @@ pub fn save<W: Write>(wb: &Workbook, out: W) -> io::Result<W> {
         let mut w = Writer::new();
         picture.encode(&mut w);
         c.add(PICTURE, &w.into_bytes())?;
+    }
+    for diagram in wb.diagrams() {
+        let mut w = Writer::new();
+        diagram.encode(&mut w);
+        c.add(DIAGRAM, &w.into_bytes())?;
     }
     if let Some(m) = &wb.macros {
         let mut w = Writer::new();
@@ -867,6 +874,18 @@ pub fn load_within(data: &[u8], budget: u64) -> Result<Workbook, LoadError> {
         picture_room -= picture.bytes.len();
         done(&r)?;
         wb.add_picture(picture).map_err(LoadError::Bad)?;
+    }
+
+    let mut diagram_room = crate::diagram::MAX_DIAGRAM_TOTAL.min(usize::try_from(budget).unwrap_or(usize::MAX));
+    for (index, i) in of(DIAGRAM).enumerate() {
+        if index >= crate::diagram::MAX_DIAGRAMS {
+            return Err(LoadError::Bad("too many diagrams"));
+        }
+        let mut r = Reader::new(c.chunk(i)?);
+        let diagram = crate::diagram::EmbeddedDiagram::decode(&mut r, diagram_room)?;
+        diagram_room = diagram_room.saturating_sub(diagram.data.bytes().len());
+        done(&r)?;
+        wb.add_diagram(diagram).map_err(LoadError::Bad)?;
     }
 
     // Conditional formats.

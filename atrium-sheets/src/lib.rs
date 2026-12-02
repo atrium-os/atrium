@@ -5,10 +5,11 @@
 
 pub mod app;
 pub mod bench;
-mod clipboard;
+pub mod clipboard;
 mod comment;
 pub mod condfmt;
 pub mod data;
+pub mod diagram_render;
 pub mod doc;
 pub mod files;
 pub mod fnhelp;

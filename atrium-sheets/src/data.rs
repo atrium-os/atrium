@@ -1385,6 +1385,12 @@ pub fn duplicate_sheet(d: &mut Doc) -> Result<u16, String> {
         pictures.extend(more);
         ops.push(GridOp::Pictures(pictures));
     }
+    let mut diagrams = d.wb.diagrams().to_vec();
+    let more: Vec<_> = diagrams.iter().filter(|dg| dg.anchor.sheet == s).map(|dg| { let mut dg = dg.clone(); dg.anchor.sheet = t; dg }).collect();
+    if !more.is_empty() {
+        diagrams.extend(more);
+        ops.push(GridOp::Diagrams(diagrams));
+    }
     // Tables, each under a fresh name (table names are workbook-wide).
     let mut tables = d.wb.tables().to_vec();
     let mut more = Vec::new();

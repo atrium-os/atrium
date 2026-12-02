@@ -215,6 +215,20 @@ pub fn snapshot_with_comments(doc: &Rc<RefCell<Doc>>, include_comments: bool) ->
                 drawings.push(Drawing { bounds, content: DrawingContent::Chart(prims) });
             }
         }
+        for diagram in d.wb.diagrams().iter().filter(|dg| dg.anchor.sheet == d.sheet) {
+            let [x, y, w, h] = bounds(diagram.anchor);
+            let (w, h) = (w.min(8000.0), h.min(8000.0));
+            let bounds = [x, y, w, h];
+            if include(bounds) {
+                drawings.push(Drawing {
+                    bounds,
+                    content: DrawingContent::Diagram {
+                        bytes: diagram.data.bytes_arc(),
+                        page_index: diagram.data.page_index(),
+                    },
+                });
+            }
+        }
         let body = area.map(|[r0, c0, r1, c1]| [r0 - top, c0 - left, r1 - top, c1 - left]);
         let [_, _, bottom, right] = area.unwrap_or([0, 0, bottom.max(object_rows), right.max(object_cols)]);
         let bottom = repeat_rows.map_or(bottom, |b| bottom.max(b.1));

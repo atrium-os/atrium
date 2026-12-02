@@ -3075,6 +3075,15 @@ impl Sheets {
                     d.run(label, vec![officina_grid::ops::GridOp::Look(Box::new(look))]);
                 }
             }
+            GridAction::PlaceFloat { key, .. } if key & crate::source::KEY_DIAGRAM != 0 => {
+                let mut all = d.wb.diagrams().to_vec();
+                let i = (key & 0xFFFF_FFFF) as usize;
+                if let (Some(dg), Some(an)) = (all.get_mut(i), anchor) {
+                    let moved = dg.anchor.from.0 != an.from.0 || dg.anchor.from.1 != an.from.1;
+                    dg.anchor = an;
+                    d.run(if moved { "Move Diagram" } else { "Size Diagram" }, vec![officina_grid::ops::GridOp::Diagrams(all)]);
+                }
+            }
             GridAction::PlaceFloat { key, .. } => {
                 let mut all = d.wb.charts().to_vec();
                 if let (Some(c), Some(an)) = (all.get_mut(key as usize), anchor) {
@@ -3092,6 +3101,15 @@ impl Sheets {
                 if let Some(name) = gone {
                     d.run(if shape { "Delete Shape" } else { "Delete Picture" }, vec![officina_grid::ops::GridOp::Look(Box::new(look))]);
                     d.status = format!("{name} deleted.");
+                }
+            }
+            GridAction::DeleteFloat(key) if key & crate::source::KEY_DIAGRAM != 0 => {
+                let mut all = d.wb.diagrams().to_vec();
+                let i = (key & 0xFFFF_FFFF) as usize;
+                if i < all.len() {
+                    all.remove(i);
+                    d.run("Delete Diagram", vec![officina_grid::ops::GridOp::Diagrams(all)]);
+                    d.status = "Diagram deleted.".into();
                 }
             }
             GridAction::DeleteFloat(key) => {

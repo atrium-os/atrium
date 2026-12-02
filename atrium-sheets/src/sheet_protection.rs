@@ -108,6 +108,13 @@ fn allows_op(wb: &Workbook, op: &GridOp) -> bool {
                 .pictures()
                 .iter()
                 .filter(|p| !open_to(wb, p.anchor.sheet, "objects"))),
+        GridOp::Diagrams(diagrams) => diagrams
+            .iter()
+            .filter(|d| !open_to(wb, d.anchor.sheet, "objects"))
+            .eq(wb
+                .diagrams()
+                .iter()
+                .filter(|d| !open_to(wb, d.anchor.sheet, "objects"))),
         GridOp::CondFormats(formats) => wb.decode_cond_formats(formats).is_ok_and(|formats| {
             formats.iter().filter(|f| wb.sheet_protected(f.sheet)).eq(wb
                 .cond_formats()

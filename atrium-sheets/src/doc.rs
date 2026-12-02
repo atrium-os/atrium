@@ -644,6 +644,7 @@ impl Doc {
     }
 
     pub fn from_workbook(wb: Workbook, name: &str) -> Self {
+        crate::diagram_render::ensure_validator_installed();
         Self { wb, history: { let mut h = History::new(); h.limit = UNDO_LIMIT; h }, name: name.into(), dirty: false, sheet: 0, autosave: None, status: String::new(), csv_sep: b',', notes: Vec::new(), protection: None, recalc_budget: None, calculation_view: Vec::new(), memory_budget: MAKE_LIMIT, warned: None, circling: false, show_formulas: false, border_pen: (officina_grid::style::Line::Thin, None), clip: None, html_paste: None, sizing: None, view_top: (0, 0), grown_rows: Default::default(), edits: 0, last_fill: None, show_comments: false, arrows: Vec::new(), found: Vec::new(), allowances: Vec::new(), spelling: None, autocorrect: crate::autocorrect::AutoCorrect::load(), accessibility: None }
     }
 
@@ -660,9 +661,79 @@ impl Doc {
 
     /// A native file.
     pub fn from_native(name: &str, data: &[u8]) -> Result<Self, native::LoadError> {
+        crate::diagram_render::ensure_validator_installed();
         let mut wb = native::load_within(data, default_memory_budget())?;
         wb.recalc();
         Ok(Self::from_workbook(wb, name))
+    }
+
+    /// Embeds a validated `.odiagram` vector diagram anchored at `(row, col)` on
+    /// the current sheet with natural size `(width_in, height_in)` inches
+    /// (preserving aspect ratio, capped cleanly to a comfortable sheet box) via
+    /// an undoable `GridOp::Diagrams` action.
+    pub fn insert_diagram(
+        &mut self,
+        bytes: impl Into<std::sync::Arc<[u8]>>,
+        page_index: u32,
+        row: u32,
+        col: u32,
+        width_in: f64,
+        height_in: f64,
+        alt: Option<std::sync::Arc<str>>,
+    ) -> Result<usize, String> {
+        use officina_grid::addr::{MAX_COLS, MAX_ROWS};
+        use officina_grid::charts::Anchor;
+        use officina_grid::diagram::{DiagramData, EmbeddedDiagram};
+
+        crate::diagram_render::ensure_validator_installed();
+        let data = DiagramData::new(bytes, page_index).map_err(|e| e.to_string())?;
+
+        // Convert physical inches to 96-dpi sheet pixels, preserving natural aspect
+        // ratio and capping comfortably to 768 x 540 px (~8 x 5.625 in) on paste.
+        let w_in = if width_in.is_finite() && width_in > 0.0 { width_in.clamp(0.5, 100.0) } else { 4.0 };
+        let h_in = if height_in.is_finite() && height_in > 0.0 { height_in.clamp(0.5, 100.0) } else { 3.0 };
+        let nat_w_px = (w_in * 96.0).max(48.0);
+        let nat_h_px = (h_in * 96.0).max(36.0);
+        let scale = (768.0 / nat_w_px).min(540.0 / nat_h_px).min(1.0);
+        let box_w_px = (nat_w_px * scale).clamp(48.0, 768.0);
+        let box_h_px = (nat_h_px * scale).clamp(36.0, 540.0);
+
+        let r0 = row.min(MAX_ROWS - 1);
+        let c0 = col.min(MAX_COLS - 1);
+        let sh = self.wb.sheet(self.sheet);
+        let cs = sh.view_col_sizes();
+        let rs = sh.view_row_sizes();
+        let x0 = cs.offset(c0);
+        let y0 = rs.offset(r0);
+        let x1 = x0 + box_w_px;
+        let y1 = y0 + box_h_px;
+        let c1 = cs.index_at(x1).min(MAX_COLS - 1);
+        let r1 = rs.index_at(y1).min(MAX_ROWS - 1);
+        let dx1_pt = ((x1 - cs.offset(c1)).max(0.0) * 72.0 / 96.0).min(1e6) as f32;
+        let dy1_pt = ((y1 - rs.offset(r1)).max(0.0) * 72.0 / 96.0).min(1e6) as f32;
+
+        let anchor = Anchor {
+            sheet: self.sheet,
+            from: (r0, c0, 0.0, 0.0),
+            to: (r1, c1, dx1_pt, dy1_pt),
+        };
+        let candidate = EmbeddedDiagram { anchor, data, alt };
+        self.wb.validate_diagram(&candidate).map_err(|e| e.to_string())?;
+        let mut diagrams = self.wb.diagrams().to_vec();
+        let idx = diagrams.len();
+        diagrams.push(candidate);
+        if !self.run_action("Insert Diagram", vec![GridOp::Diagrams(diagrams)]) {
+            let msg = if self.status.is_empty() {
+                "Could not insert diagram.".into()
+            } else {
+                self.status.clone()
+            };
+            return Err(msg);
+        }
+        if self.wb.diagrams().len() != idx + 1 {
+            return Err("Could not insert diagram.".into());
+        }
+        Ok(idx)
     }
 
     /// Starts the autosave journal in `dir`.

@@ -457,6 +457,17 @@ pub(crate) fn shift_with_ids(
         ops.push(GridOp::Pictures(pictures));
     }
 
+    let diagrams: Vec<_> = wb.diagrams().iter().cloned().map(|mut diagram| {
+        if diagram.anchor.sheet == sheet {
+            diagram.anchor.from = pin(diagram.anchor.from);
+            diagram.anchor.to = pin(diagram.anchor.to);
+        }
+        diagram
+    }).collect();
+    if diagrams != wb.diagrams() {
+        ops.push(GridOp::Diagrams(diagrams));
+    }
+
     // Shapes and Camera pictures: where they sit, and what a camera shows.
     let mut look = wb.workbook_look().clone();
     for shape in look.shapes.iter_mut().filter(|x| x.anchor.sheet == sheet) {

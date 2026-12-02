@@ -24,6 +24,8 @@ pub struct SheetSource {
     pub doc: Rc<RefCell<Doc>>,
     /// Charts as drawn, by chart: (sheet, size, data version, nodes).
     charts: RefCell<Vec<Option<(ChartKey, Rc<Vec<pergola::Node>>)>>>,
+    /// Embedded `.odiagram` floats as drawn, keyed by (sheet, w, h, edits, page, dark).
+    diagrams: RefCell<Vec<Option<(DiagramKey, Rc<Vec<pergola::Node>>)>>>,
     /// Slicer and timeline buttons, by (pivot, slicer): (the pivot's hash, buttons).
     slicers: RefCell<std::collections::HashMap<(usize, usize), (u64, Rc<Vec<crate::pivottools::Button>>)>>,
     /// Row sizes with hidden rows zero high, while the sheet hides any, keyed by what
@@ -38,6 +40,7 @@ pub struct SheetSource {
 type ViewKey = (u16, u64, usize, usize, usize, usize, usize, usize, usize, u64);
 type ColViewKey = (u16, u64, usize, usize, usize, u64);
 type ChartKey = (u16, u32, u32, u64, bool, u64);
+type DiagramKey = (u16, u32, u32, u64, u32, bool);
 
 impl SheetSource {
     /// The sheet on screen's zoom (1: 100 %): rows, columns and cell text
@@ -48,7 +51,7 @@ impl SheetSource {
     }
 
     pub fn new(doc: Rc<RefCell<Doc>>) -> Self {
-        Self { doc, view: RefCell::new(None), col_view: RefCell::new(None), charts: RefCell::new(Vec::new()), slicers: RefCell::new(std::collections::HashMap::new()), note_at: std::cell::Cell::new(None) }
+        Self { doc, view: RefCell::new(None), col_view: RefCell::new(None), charts: RefCell::new(Vec::new()), diagrams: RefCell::new(Vec::new()), slicers: RefCell::new(std::collections::HashMap::new()), note_at: std::cell::Cell::new(None) }
     }
 
     /// `f` over the sheet's row sizes as laid out (hidden rows zero high).
@@ -443,6 +446,8 @@ pub const KEY_SLICER: u64 = 1 << 55;
 pub const KEY_SHAPE: u64 = 1 << 54;
 /// A Camera picture's float: its index in the workbook's cameras.
 pub const KEY_CAMERA: u64 = 1 << 53;
+/// An embedded `.odiagram` vector diagram's float: its index in the workbook's diagrams.
+pub const KEY_DIAGRAM: u64 = 1 << 52;
 pub const SLICER_CLEAR: u32 = u32::MAX - 1;
 const SLICER_FRAME: u32 = u32::MAX;
 
@@ -513,6 +518,52 @@ impl SheetSource {
             }
             let nodes = shape_nodes(s, at[2] as f32, at[3] as f32, z);
             out.push(pergola::widgets::GridFloat { key: KEY_SHAPE | i as u64, at, nodes: Rc::new(nodes), movable: true, pressable: false });
+        }
+        out
+    }
+
+    /// Embedded `.odiagram` vector diagrams on the current sheet intersecting `view`.
+    fn diagram_floats(&self, view: [f64; 4], theme: &pergola::theme::Semantic) -> Vec<pergola::widgets::GridFloat> {
+        let d = self.doc.borrow();
+        let diagrams = d.wb.diagrams();
+        if diagrams.is_empty() {
+            return Vec::new();
+        }
+        let dark = theme.mode == pergola::theme::Mode::Dark;
+        let mut cache = self.diagrams.borrow_mut();
+        cache.resize(diagrams.len(), None);
+        let mut out = Vec::new();
+        for (i, diag) in diagrams.iter().enumerate() {
+            if diag.anchor.sheet != d.sheet {
+                continue;
+            }
+            let at = self.anchor_px(&diag.anchor);
+            let [x0, y0, w, h] = at;
+            if w < 4.0 || h < 4.0 || x0 > view[0] + view[2] || y0 > view[1] + view[3] || x0 + w < view[0] || y0 + h < view[1] {
+                continue;
+            }
+            let key = (d.sheet, w as u32, h as u32, d.edits, diag.data.page_index(), dark);
+            let nodes = match &cache[i] {
+                Some((k, n)) if *k == key => n.clone(),
+                _ => {
+                    let n = Rc::new(crate::diagram_render::diagram_nodes(
+                        diag.data.bytes(),
+                        diag.data.page_index(),
+                        w as f32,
+                        h as f32,
+                        theme,
+                    ));
+                    cache[i] = Some((key, n.clone()));
+                    n
+                }
+            };
+            out.push(pergola::widgets::GridFloat {
+                key: KEY_DIAGRAM | i as u64,
+                at,
+                nodes,
+                movable: true,
+                pressable: false,
+            });
         }
         out
     }
@@ -1386,6 +1437,7 @@ impl GridSource for SheetSource {
         out.extend(self.invalid_rings(view));
         out.extend(self.slicer_floats(view, theme));
         out.extend(self.object_floats(view, theme));
+        out.extend(self.diagram_floats(view, theme));
         let d = self.doc.borrow();
         let charts = d.wb.charts();
         if charts.is_empty() {

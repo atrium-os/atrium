@@ -24,12 +24,15 @@ portcullis-ipc = { path = "../portcullis/portcullis-ipc" }
 officina-core = { path = "../officina-core" }
 officina-grid = { path = "../officina-grid" }
 officina-shapes = { path = "../officina-shapes" }
+officina-text = { path = "../officina-text" }
+officina-diagram = { path = "../officina-diagram", default-features = false }
 # Writers, protection and the launcher: the readers run in the convert worker.
 officina-convert = { path = "../officina-convert", default-features = false }
 officina-draw = { path = "../officina-draw" }
 # Printing: the sheet as PDF (no in-process picture decoder).
 officina-pdf = { path = "../officina-pdf", default-features = false }
 pergola = { path = "../pergola" }
+pergola-document = { path = "../pergola-document", default-features = false }
 # Which bundled face a cell's font name draws in.
 atrium-fonts = { path = "../atrium-fonts" }
 # Spelling (F7), with its built-in English dictionary.
@@ -45,6 +48,11 @@ uuid = { version = "1", features = ["v4"] }
 [profile.release]
 # What ships in the bundle: no debug info, symbols stripped.
 strip = true
+
+# navigator-fonts vendors a one-line fix to pathfinder_simd (see its
+# vendor/README.md); a dependent crate must repeat the patch.
+[patch.crates-io]
+pathfinder_simd = { path = "../navigator-fonts/vendor/pathfinder_simd" }
 
 # `--profile profiling`: release code with line tables, for perf and the
 # stall probes.

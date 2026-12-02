@@ -125,6 +125,10 @@ pub fn delete_sheet_op(wb: &Workbook, s: u16) -> Option<GridOp> {
     if pictures.len() != wb.pictures().len() {
         ops.push(GridOp::Pictures(pictures));
     }
+    let diagrams: Vec<_> = wb.diagrams().iter().filter(|d| d.anchor.sheet != s).cloned().collect();
+    if diagrams.len() != wb.diagrams().len() {
+        ops.push(GridOp::Diagrams(diagrams));
+    }
     let mut look = wb.workbook_look().clone();
     look.shapes.retain(|x| x.anchor.sheet != s);
     look.cameras.retain(|x| x.anchor.sheet != s && x.source.sheet != s);

@@ -55,6 +55,8 @@ pub enum GridOp {
     Charts(Vec<crate::charts::Chart>),
     /// The workbook's embedded pictures, swapped in whole.
     Pictures(Vec<crate::charts::Picture>),
+    /// The workbook's embedded `.odiagram` vector diagrams, swapped in whole.
+    Diagrams(Vec<crate::diagram::EmbeddedDiagram>),
     /// The workbook's pivot tables with where their output is, swapped in whole
     /// (their cells change by the `Replace`s beside it).
     Pivots(Vec<(crate::pivot::Pivot, Option<Rect>)>),
@@ -265,6 +267,14 @@ impl GridOp {
                 w.var(pictures.len() as u64);
                 for picture in pictures {
                     picture.encode(&mut w);
+                }
+                return w.into_bytes();
+            }
+            GridOp::Diagrams(diagrams) => {
+                w.u8(41);
+                w.var(diagrams.len() as u64);
+                for diagram in diagrams {
+                    diagram.encode(&mut w);
                 }
                 return w.into_bytes();
             }
@@ -582,6 +592,21 @@ impl GridOp {
                 return Err(WireError::Invalid("trailing bytes"));
             }
             return Ok(GridOp::Pictures(pictures));
+        }
+        if kind == 41 {
+            use crate::diagram::{EmbeddedDiagram, MAX_DIAGRAMS, MAX_DIAGRAM_TOTAL};
+            let count = r.count("diagrams", MAX_DIAGRAMS as u64, 56)?;
+            let mut diagrams = Vec::with_capacity(count);
+            let mut room = MAX_DIAGRAM_TOTAL;
+            for _ in 0..count {
+                let diagram = EmbeddedDiagram::decode(&mut r, room)?;
+                room = room.saturating_sub(diagram.data.bytes().len());
+                diagrams.push(diagram);
+            }
+            if !r.is_empty() {
+                return Err(WireError::Invalid("trailing bytes"));
+            }
+            return Ok(GridOp::Diagrams(diagrams));
         }
         if kind == 7 {
             let n = r.count("pivot tables", crate::pivot::MAX_PIVOTS as u64, 8)?;
@@ -955,6 +980,7 @@ impl Op<Workbook> for GridOp {
             GridOp::Tables(ts) => GridOp::Tables(wb.replace_tables(ts)),
             GridOp::Charts(cs) => GridOp::Charts(wb.replace_charts(cs)),
             GridOp::Pictures(pictures) => GridOp::Pictures(wb.replace_pictures(pictures)),
+            GridOp::Diagrams(diagrams) => GridOp::Diagrams(wb.replace_diagrams(diagrams)),
             GridOp::Pivots(ps) => GridOp::Pivots(wb.replace_pivots(ps)),
             GridOp::Validations(b) => {
                 let old = wb.encode_validations(wb.validations());

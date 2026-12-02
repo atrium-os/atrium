@@ -270,6 +270,7 @@ pub struct Workbook {
     /// Structured tables; change them with [`Workbook::add_table`] so formulas re-bind.
     pub(crate) tables: Vec<crate::tables::Table>,
     pub(crate) pictures: Vec<crate::charts::Picture>,
+    pub(crate) diagrams: Vec<crate::diagram::EmbeddedDiagram>,
     pub(crate) charts: Vec<crate::charts::Chart>,
     /// The file's macros, kept inert ([`crate::macros`]).
     pub(crate) macros: Option<crate::macros::Macros>,
@@ -335,6 +336,7 @@ impl Workbook {
             tables: Vec::new(),
             charts: Vec::new(),
             pictures: Vec::new(),
+            diagrams: Vec::new(),
             macros: None,
             groups: Vec::new(),
             free_groups: Vec::new(),
@@ -391,6 +393,7 @@ impl Workbook {
         }
         n += self.strings.bytes();
         n += self.pictures.iter().map(|p| (p.bytes.len() + p.link.as_ref().map_or(0, |link| link.len())) as u64).sum::<u64>();
+        n += self.diagrams.iter().map(|d| (d.data.bytes().len() + d.alt.as_ref().map_or(0, |alt| alt.len())) as u64).sum::<u64>();
         for (_, g) in self.groups() {
             n += 256 + (g.r1 - g.r0) as u64 * 8;
         }
@@ -446,7 +449,7 @@ impl Workbook {
         let s = self.sheets.len().checked_sub(1).filter(|&s| s > 0)? as u16;
         let sh = &self.sheets[s as usize];
         let bare = sh.protection.is_none() && sh.cols.iter().all(|c| c.count() == 0) && sh.fidx.iter().all(|f| f.is_empty()) && sh.filter.is_none() && sh.tab_color.is_none() && !sh.sheet_hidden && sh.merges.is_empty() && sh.comments.is_empty() && sh.links.is_empty() && sh.outlines.iter().all(|axis| axis.groups().is_empty()) && sh.scenarios.is_empty() && sh.sparklines.is_empty() && sh.watches.is_empty() && sh.edit_ranges.is_empty() && sh.ignored.is_empty() && sh.freeze == (0, 0);
-        let on_it = self.tables().iter().any(|t| t.rect.sheet == s) || self.charts().iter().any(|c| c.anchor.sheet == s) || self.pictures().iter().any(|p| p.anchor.sheet == s) || self.cond_formats().iter().any(|f| f.sheet == s) || self.validations.iter().any(|v| v.sheet == s) || self.pivots.iter().any(|p| p.dest.sheet == s || p.source.sheet == s || p.slicers.iter().any(|sl| sl.anchor.sheet == s));
+        let on_it = self.tables().iter().any(|t| t.rect.sheet == s) || self.charts().iter().any(|c| c.anchor.sheet == s) || self.pictures().iter().any(|p| p.anchor.sheet == s) || self.diagrams().iter().any(|d| d.anchor.sheet == s) || self.cond_formats().iter().any(|f| f.sheet == s) || self.validations.iter().any(|v| v.sheet == s) || self.pivots.iter().any(|p| p.dest.sheet == s || p.source.sheet == s || p.slicers.iter().any(|sl| sl.anchor.sheet == s));
         if !bare || on_it {
             return None;
         }
@@ -1254,6 +1257,9 @@ impl Workbook {
         self.replace_charts(cs);
         for picture in &mut self.pictures {
             picture.anchor.sheet = m(picture.anchor.sheet);
+        }
+        for diagram in &mut self.diagrams {
+            diagram.anchor.sheet = m(diagram.anchor.sheet);
         }
         for shape in &mut self.look.shapes {
             shape.anchor.sheet = m(shape.anchor.sheet);

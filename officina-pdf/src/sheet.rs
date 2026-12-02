@@ -274,6 +274,8 @@ pub struct Drawing {
 pub enum DrawingContent {
     Chart(Vec<officina_draw::chart::Prim>),
     Picture { bytes: std::sync::Arc<[u8]>, crop: [i32; 4], rotation: i32 },
+    /// Embedded `.odiagram` vector diagram (`page_index` is 0-based).
+    Diagram { bytes: std::sync::Arc<[u8]>, page_index: u32 },
 }
 
 impl Drawing {
@@ -675,5 +677,178 @@ mod tests {
         assert_eq!(bands(&[], 25.0), vec![]);
         assert_eq!(bands(&[0.0, 0.0, 50.0, 0.0], 25.0), vec![(0, 3)]);
         assert!(bands(&[0.0, 0.0], 25.0).is_empty());
+    }
+
+    #[test]
+    fn sheet_embedded_diagram_prints_vectors_and_text_to_pdf() {
+        use officina_diagram::model::{
+            rgb as drgb, Color as DColor, Connect, Diagram, Fill as DFill, Shape as DShape,
+            ShapeText, Stroke as DStroke, FROM_PART_BEGIN, FROM_PART_END, TO_PART_WHOLE_SHAPE,
+        };
+        use officina_diagram::native::write_diagram;
+        use officina_diagram::routing::reroute_connected;
+
+        let mut diag = Diagram::new();
+        diag.title = "Sheet Diagram".into();
+        diag.pages[0].width_in = 6.0;
+        diag.pages[0].height_in = 3.0;
+        let a_id = diag.alloc_id();
+        let b_id = diag.alloc_id();
+        let c_id = diag.alloc_id();
+
+        let mut a = DShape::new_rect(a_id, 1.5, 1.5, 1.8, 0.9);
+        a.style.fill = Some(DFill::Solid(DColor::Rgba(drgb(0x2B, 0x57, 0x9A))));
+        a.text = ShapeText::plain("Ledger");
+
+        let mut b = DShape::new_rect(b_id, 4.5, 1.5, 1.8, 0.9);
+        b.style.fill = Some(DFill::Solid(DColor::Rgba(drgb(0x2E, 0x7D, 0x32))));
+        b.text = ShapeText::plain("Summary");
+
+        let mut conn = DShape::new_connector(c_id, 2.4, 1.5, 3.6, 1.5);
+        let mut cst = conn.style.stroke.unwrap_or_else(DStroke::default);
+        cst.end_arrow = 4;
+        cst.width_pt = 2.0;
+        conn.style.stroke = Some(cst);
+        conn.text = ShapeText::plain("ETL");
+
+        let pg = &mut diag.pages[0];
+        pg.add_shape(a);
+        pg.add_shape(b);
+        pg.add_shape(conn);
+        pg.connects.push(Connect {
+            from_sheet: c_id,
+            from_cell: "BeginX".into(),
+            from_part: FROM_PART_BEGIN,
+            to_sheet: a_id,
+            to_cell: "PinX".into(),
+            to_part: TO_PART_WHOLE_SHAPE,
+        });
+        pg.connects.push(Connect {
+            from_sheet: c_id,
+            from_cell: "EndX".into(),
+            from_part: FROM_PART_END,
+            to_sheet: b_id,
+            to_cell: "PinX".into(),
+            to_part: TO_PART_WHOLE_SHAPE,
+        });
+        let _ = reroute_connected(pg, &[a_id, b_id]);
+        let odiagram: Arc<[u8]> = write_diagram(&diag, None).unwrap().into();
+
+        let get = |_r: u32, _c: u32| -> Option<Cell> { None };
+        let sheet = Sheet {
+            name: "Sheet1",
+            cols: vec![64.0; 8],
+            rows: vec![20.0; 12],
+            cell: &get,
+            gridlines: false,
+            merges: Vec::new(),
+            across: Vec::new(),
+            title_rows: (0, 0),
+            title_cols: (0, 0),
+        };
+        let drawings = vec![Drawing {
+            bounds: [10.0, 10.0, 360.0, 180.0],
+            content: DrawingContent::Diagram { bytes: odiagram, page_index: 0 },
+        }];
+        let pdf_bytes = print_drawings(&sheet, &drawings, &Setup::paper(612.0, 792.0), "Sheet Diagram PDF").unwrap();
+        assert!(pdf_bytes.starts_with(b"%PDF"));
+
+        // Verify Prelum's Folium renderer parses and draws non-white blue & green pixels from the diagram.
+        use folium_content::{interpret, Shared};
+        use folium_doc::Doc as PdfDoc;
+        use folium_render::{Renderer, View};
+        use folium_syntax::source::Bytes as SyntaxBytes;
+
+        let doc = PdfDoc::open(Box::new(SyntaxBytes(Arc::from(pdf_bytes))), b"").unwrap();
+        assert_eq!(doc.page_count(), 1);
+        let pg = doc.page(0).unwrap();
+        let contents = doc.contents(&pg).unwrap();
+        let crop = folium_content::Rect::new(pg.crop_box.x0, pg.crop_box.y0, pg.crop_box.x1, pg.crop_box.y1);
+        let shared = Shared::new();
+        let dl = interpret(&doc.syntax, &shared, &contents, &pg.resources, Some(crop), &|| false).unwrap();
+        assert!(dl.skipped.is_empty(), "Folium skipped operators: {:?}", dl.skipped);
+        let view = View { crop, rotate: 0, scale: 1.0 };
+        let (vw, vh) = view.size();
+        let (pm, _) = Renderer::new().render(&doc.syntax, &dl, &view, (0, 0, vw.ceil() as u32, vh.ceil() as u32), &|| false);
+        let mut blue_px = 0usize;
+        let mut green_px = 0usize;
+        for px in pm.data().chunks_exact(4) {
+            if px[2] > 120 && px[2] > px[0].saturating_add(40) && px[2] > px[1].saturating_add(20) {
+                blue_px += 1;
+            }
+            if px[1] > 100 && px[1] > px[0].saturating_add(30) && px[1] > px[2].saturating_add(30) {
+                green_px += 1;
+            }
+        }
+        assert!(blue_px > 100, "expected blue Ledger box pixels in rendered PDF, got {blue_px}");
+        assert!(green_px > 100, "expected green Summary box pixels in rendered PDF, got {green_px}");
+
+        // Corrupt bytes never panic and still yield a valid PDF with placeholder.
+        let bad = vec![Drawing {
+            bounds: [10.0, 10.0, 120.0, 80.0],
+            content: DrawingContent::Diagram { bytes: Arc::from(&b"not-odiagram"[..]), page_index: 0 },
+        }];
+        let fallback_pdf = print_drawings(&sheet, &bad, &Setup::paper(612.0, 792.0), "Corrupt Fallback").unwrap();
+        assert!(fallback_pdf.starts_with(b"%PDF"));
+    }
+
+    #[test]
+    fn sheet_embedded_diagram_dag_bomb_renders_placeholder_promptly() {
+        use officina_diagram::model::{Diagram, Page as DiagPage, Shape as DShape, ShapeKind};
+        use officina_diagram::native::write_diagram;
+
+        let make_bomb_page = |id: u32, name: &str, is_bg: bool| {
+            let mut p = DiagPage::new(id, name);
+            p.is_background = is_bg;
+            let depth = 32u32;
+            for i in 1..=depth {
+                let mut g = DShape::new_rect(i, 2.0, 2.0, 1.0, 1.0);
+                if i < depth {
+                    g.kind = ShapeKind::Group;
+                    g.children = vec![i + 1, i + 1];
+                }
+                p.shapes.push(g);
+            }
+            p.top_level = vec![1];
+            p
+        };
+
+        // 1) Direct foreground 2^32 group-DAG bomb.
+        let mut fg_bomb = Diagram::new();
+        fg_bomb.pages = vec![make_bomb_page(1, "Bomb", false)];
+        let fg_bytes: Arc<[u8]> = write_diagram(&fg_bomb, None).unwrap().into();
+
+        // 2) Empty foreground page referencing a 2^32 group-DAG background page.
+        let mut bg_bomb = Diagram::new();
+        let mut fg = DiagPage::new(1, "Front");
+        fg.back_page = Some(2);
+        let bg = make_bomb_page(2, "BackBomb", true);
+        bg_bomb.pages = vec![fg, bg];
+        let bg_bytes: Arc<[u8]> = write_diagram(&bg_bomb, None).unwrap().into();
+
+        let get = |_r: u32, _c: u32| -> Option<Cell> { None };
+        let sheet = Sheet {
+            name: "Sheet1",
+            cols: vec![64.0; 6],
+            rows: vec![20.0; 8],
+            cell: &get,
+            gridlines: false,
+            merges: Vec::new(),
+            across: Vec::new(),
+            title_rows: (0, 0),
+            title_cols: (0, 0),
+        };
+        let drawings = vec![
+            Drawing {
+                bounds: [10.0, 10.0, 140.0, 90.0],
+                content: DrawingContent::Diagram { bytes: fg_bytes, page_index: 0 },
+            },
+            Drawing {
+                bounds: [160.0, 10.0, 140.0, 90.0],
+                content: DrawingContent::Diagram { bytes: bg_bytes, page_index: 0 },
+            },
+        ];
+        let pdf_bytes = print_drawings(&sheet, &drawings, &Setup::paper(612.0, 792.0), "DAG Bomb Fallback").unwrap();
+        assert!(pdf_bytes.starts_with(b"%PDF"));
     }
 }

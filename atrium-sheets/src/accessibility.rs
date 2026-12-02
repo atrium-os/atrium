@@ -18,20 +18,24 @@ const MIN_CONTRAST: f64 = 4.5;
 
 // ---------- Alt Text ----------
 
-/// A chart or a picture.
+/// A chart, picture, or embedded diagram.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Float {
     Chart(usize),
     Picture(usize),
+    Diagram(usize),
 }
 
 /// What Alt Text describes at `cursor`: a chart over the cell, else a
-/// picture over it, else a chart drawn from the cell.
+/// diagram or picture over it, else a chart drawn from the cell.
 fn float_at(d: &Doc, cursor: (u32, u32)) -> Option<Float> {
     let (row, col) = cursor;
     let over = |a: &officina_grid::charts::Anchor| a.sheet == d.sheet && (a.from.0..=a.to.0).contains(&row) && (a.from.1..=a.to.1).contains(&col);
     if let Some(i) = d.wb.charts().iter().rposition(|c| over(&c.anchor)) {
         return Some(Float::Chart(i));
+    }
+    if let Some(i) = d.wb.diagrams().iter().rposition(|dg| over(&dg.anchor)) {
+        return Some(Float::Diagram(i));
     }
     if let Some(i) = d.wb.pictures().iter().rposition(|p| over(&p.anchor)) {
         return Some(Float::Picture(i));
@@ -44,20 +48,21 @@ pub fn can_describe(d: &Doc, cursor: (u32, u32)) -> bool {
     float_at(d, cursor).is_some()
 }
 
-/// The Alt Text bar's text: the chart's or picture's alt text now.
+/// The Alt Text bar's text: the chart's, diagram's, or picture's alt text now.
 pub fn alt_start(d: &Doc, cursor: (u32, u32)) -> String {
     let alt = match float_at(d, cursor) {
         Some(Float::Chart(i)) => d.wb.charts()[i].alt.clone(),
+        Some(Float::Diagram(i)) => d.wb.diagrams()[i].alt.clone(),
         Some(Float::Picture(i)) => d.wb.pictures()[i].alt.clone(),
         None => None,
     };
     alt.map(|a| a.replace('\n', " ")).unwrap_or_default()
 }
 
-/// Alt Text…: describes the chart or picture at the cursor (`none` clears
+/// Alt Text…: describes the chart, diagram, or picture at the cursor (`none` clears
 /// it). One step.
 pub fn set_alt(d: &mut Doc, cursor: (u32, u32), typed: &str) -> Result<String, String> {
-    let at = float_at(d, cursor).ok_or("Put the cursor on a chart or picture, or on a chart's data, to describe it.")?;
+    let at = float_at(d, cursor).ok_or("Put the cursor on a chart, diagram, or picture, or on a chart's data, to describe it.")?;
     let t = typed.trim();
     let alt = if t.is_empty() || t.eq_ignore_ascii_case("none") { None } else { clean_alt(t) };
     let (what, op) = match at {
@@ -68,6 +73,14 @@ pub fn set_alt(d: &mut Doc, cursor: (u32, u32), typed: &str) -> Result<String, S
             }
             charts[i].alt = alt.clone();
             ("chart", GridOp::Charts(charts))
+        }
+        Float::Diagram(i) => {
+            let mut diagrams = d.wb.diagrams().to_vec();
+            if diagrams[i].alt == alt {
+                return Ok("The alt text is already so.".into());
+            }
+            diagrams[i].alt = alt.clone();
+            ("diagram", GridOp::Diagrams(diagrams))
         }
         Float::Picture(i) => {
             let mut pictures = d.wb.pictures().to_vec();
