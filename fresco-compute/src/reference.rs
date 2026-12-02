@@ -317,14 +317,27 @@ fn glyph_xf(f: &Frame, o: &Op, pc: [f32; 2]) -> [f32; 4] {
     [o.p1[0], o.p1[1], o.p1[2], o.p1[3] * cov]
 }
 
+fn premul(c: [f32; 4]) -> [f32; 4] {
+    [c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3]]
+}
+
 /// raster.comp's `texture_xf`: a textured quad under a 2x3 affine, UV sub-rect,
-/// and straight-alpha opacity ([`crate::KIND_TEXTURE_XF`]).
+/// analytic 1-pixel edge anti-aliasing, premultiplied bilinear filtering, and
+/// straight-alpha opacity ([`crate::KIND_TEXTURE_XF`]).
 fn texture_xf(f: &Frame, o: &Op, pc: [f32; 2]) -> [f32; 4] {
     let (p0, p1, p2) = (o.p0, o.p1, o.p2);
     let d = [pc[0] - p0[0], pc[1] - p0[1]];
     let lx = p2[0] * d[0] + p2[1] * d[1];
     let ly = p2[2] * d[0] + p2[3] * d[1];
-    if !(lx >= 0.0 && lx < p0[2] && ly >= 0.0 && ly < p0[3]) {
+    let sx = (p2[0] * p2[0] + p2[1] * p2[1]).sqrt();
+    let sy = (p2[2] * p2[2] + p2[3] * p2[3]).sqrt();
+    if !(sx > 0.0 && sy > 0.0) {
+        hit(35);
+        return [0.0; 4];
+    }
+    let dx_px = min_(lx, p0[2] - lx) / sx;
+    let dy_px = min_(ly, p0[3] - ly) / sy;
+    if !(dx_px > -0.5 && dy_px > -0.5) {
         hit(35);
         return [0.0; 4];
     }
@@ -339,11 +352,12 @@ fn texture_xf(f: &Frame, o: &Op, pc: [f32; 2]) -> [f32; 4] {
         return [0.0; 4];
     }
     hit(36);
+    let edge_cov = clamp_(dx_px + 0.5, 0.0, 1.0) * clamp_(dy_px + 0.5, 0.0, 1.0);
     let u0 = clamp_(p1[0], 0.0, 1.0);
     let v0 = clamp_(p1[1], 0.0, 1.0);
     let u1 = clamp_(p1[2], u0, 1.0);
     let v1 = clamp_(p1[3], v0, 1.0);
-    let q = [lx / p0[2], ly / p0[3]];
+    let q = [clamp_(lx / p0[2], 0.0, 1.0), clamp_(ly / p0[3], 0.0, 1.0)];
     let uv = [u0 + q[0] * (u1 - u0), v0 + q[1] * (v1 - v0)];
     let (fw, fh) = (t[1] as f32, t[2] as f32);
     let (max_x, max_y) = (t[1] as i32 - 1, t[2] as i32 - 1);
@@ -358,11 +372,14 @@ fn texture_xf(f: &Frame, o: &Op, pc: [f32; 2]) -> [f32; 4] {
     let y = clamp_(fl[1], -1.0, fh) as i32;
     let (cx0, cx1) = (x.max(x0).min(x1), (x + 1).max(x0).min(x1));
     let (cy0, cy1) = (y.max(y0).min(y1), (y + 1).max(y0).min(y1));
-    let a = mix4(texel(f, t, cx0, cy0), texel(f, t, cx1, cy0), fr[0]);
-    let b = mix4(texel(f, t, cx0, cy1), texel(f, t, cx1, cy1), fr[0]);
+    let a = mix4(premul(texel(f, t, cx0, cy0)), premul(texel(f, t, cx1, cy0)), fr[0]);
+    let b = mix4(premul(texel(f, t, cx0, cy1)), premul(texel(f, t, cx1, cy1)), fr[0]);
     let c = mix4(a, b, fr[1]);
+    if c[3] <= 0.0 {
+        return [0.0; 4];
+    }
     let opacity = clamp_(f32::from_bits(o.meta[2]), 0.0, 1.0);
-    [c[0], c[1], c[2], c[3] * opacity]
+    [c[0] / c[3], c[1] / c[3], c[2] / c[3], c[3] * opacity * edge_cov]
 }
 
 /// One op's straight-alpha colour at pixel centre `pc`.

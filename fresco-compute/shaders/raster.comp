@@ -285,15 +285,28 @@ vec4 glyph_xf(vec4 p0, vec4 p1, vec4 p2, uvec4 meta, vec2 pc) {
     return vec4(p1.rgb, p1.a * cov);
 }
 
-// A textured quad under a 2x3 affine transform, UV sub-rect and opacity
+// A textured quad under a 2x3 affine transform, UV sub-rect, analytic
+// 1-pixel edge anti-aliasing, premultiplied bilinear filtering, and opacity
 // (KIND_TEXTURE_XF): map pixel centre back to local [0, w) x [0, h) via the
-// inverse 2x2 in p2, map into uv_rect = p1, and bilinearly sample clamped to
-// the sub-rect's own texels so cropped regions never bleed from neighbours.
+// inverse 2x2 in p2, compute screen-space 1 px edge coverage, map into
+// uv_rect = p1, and premultiplied-bilinear sample clamped to the sub-rect's
+// own texels so cropped regions never bleed from neighbours.
+vec4 premul(vec4 c) {
+    return vec4(c.rgb * c.a, c.a);
+}
+
 vec4 texture_xf(vec4 p0, vec4 p1, vec4 p2, uvec4 meta, vec2 pc) {
     vec2 d = pc - p0.xy;
     float lx = p2.x * d.x + p2.y * d.y;
     float ly = p2.z * d.x + p2.w * d.y;
-    if (!(lx >= 0.0 && lx < p0.z && ly >= 0.0 && ly < p0.w)) {
+    float sx = sqrt(p2.x * p2.x + p2.y * p2.y);
+    float sy = sqrt(p2.z * p2.z + p2.w * p2.w);
+    if (!(sx > 0.0 && sy > 0.0)) {
+        return vec4(0.0);
+    }
+    float dx_px = min_(lx, p0.z - lx) / sx;
+    float dy_px = min_(ly, p0.w - ly) / sy;
+    if (!(dx_px > -0.5 && dy_px > -0.5)) {
         return vec4(0.0);
     }
     uint ti = meta.y;
@@ -304,11 +317,12 @@ vec4 texture_xf(vec4 p0, vec4 p1, vec4 p2, uvec4 meta, vec2 pc) {
     if (t.y == 0u || t.z == 0u || t.y > MAX_TEX_DIM || t.z > MAX_TEX_DIM) {
         return vec4(0.0);
     }
+    float edge_cov = clamp_(dx_px + 0.5, 0.0, 1.0) * clamp_(dy_px + 0.5, 0.0, 1.0);
     float u0 = clamp_(p1.x, 0.0, 1.0);
     float v0 = clamp_(p1.y, 0.0, 1.0);
     float u1 = clamp_(p1.z, u0, 1.0);
     float v1 = clamp_(p1.w, v0, 1.0);
-    vec2 q = vec2(lx / p0.z, ly / p0.w);
+    vec2 q = vec2(clamp_(lx / p0.z, 0.0, 1.0), clamp_(ly / p0.w, 0.0, 1.0));
     vec2 uv = vec2(u0 + q.x * (u1 - u0), v0 + q.y * (v1 - v0));
     float fw = float(t.y);
     float fh = float(t.z);
@@ -327,11 +341,14 @@ vec4 texture_xf(vec4 p0, vec4 p1, vec4 p2, uvec4 meta, vec2 pc) {
     int cx1 = clamp(x + 1, x0, x1);
     int cy0 = clamp(y, y0, y1);
     int cy1 = clamp(y + 1, y0, y1);
-    vec4 a = mix_(texel(t, cx0, cy0), texel(t, cx1, cy0), f.x);
-    vec4 b = mix_(texel(t, cx0, cy1), texel(t, cx1, cy1), f.x);
+    vec4 a = mix_(premul(texel(t, cx0, cy0)), premul(texel(t, cx1, cy0)), f.x);
+    vec4 b = mix_(premul(texel(t, cx0, cy1)), premul(texel(t, cx1, cy1)), f.x);
     vec4 c = mix_(a, b, f.y);
+    if (c.a <= 0.0) {
+        return vec4(0.0);
+    }
     float opacity = clamp_(uintBitsToFloat(meta.z), 0.0, 1.0);
-    return vec4(c.rgb, c.a * opacity);
+    return vec4(c.rgb / c.a, c.a * opacity * edge_cov);
 }
 
 vec4 shade(uint oi, vec2 pc) {

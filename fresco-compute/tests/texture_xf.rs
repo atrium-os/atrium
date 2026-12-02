@@ -29,6 +29,23 @@ fn quadrant_tex() -> Texture {
     Texture { width: 4, height: 4, format: TexFormat::Rgba8Srgb, data }
 }
 
+/// Opaque varied 8×6 RGBA8 texture (matches `KIND_TEXTURE` straight-alpha sampling bit-for-bit).
+fn opaque_pattern_tex() -> Texture {
+    let data: Vec<u8> = (0..(8 * 6) as u32)
+        .flat_map(|i| {
+            let x = i % 8;
+            let y = i / 8;
+            [
+                ((x * 31 + 17) % 256) as u8,
+                ((y * 41 + 29) % 256) as u8,
+                (((x * 13 + y * 23) * 7) % 256) as u8,
+                255,
+            ]
+        })
+        .collect();
+    Texture { width: 8, height: 6, format: TexFormat::Rgba8Srgb, data }
+}
+
 /// Varied 8×6 RGBA8 texture with both opaque and translucent pixels.
 fn pattern_tex() -> Texture {
     let data: Vec<u8> = (0..(8 * 6) as u32)
@@ -56,15 +73,15 @@ fn at(img: &[u32], x: u32, y: u32) -> u32 {
     img[(y * W + x) as usize]
 }
 
-/// (a) Identity `TEXTURE_XF` matches `KIND_TEXTURE` pixel-for-pixel.
+/// (a) Integer-aligned identity `TEXTURE_XF` on an opaque texture matches `KIND_TEXTURE` pixel-for-pixel.
 #[test]
 fn identity_matches_texture_pixel_for_pixel() {
     for (x, y, w, h) in [
         (8.0, 6.0, 16.0, 12.0),
-        (10.25, 7.5, 19.0, 13.0),
+        (10.0, 7.0, 19.0, 13.0),
         (-3.0, 38.0, 15.0, 14.0),
     ] {
-        let tex = pattern_tex();
+        let tex = opaque_pattern_tex();
         let plain_scene = Scene {
             textures: vec![tex.clone()],
             texture_batches: vec![TextureBatch { texture: 0, quads: vec![[x, y, w, h]] }],
@@ -166,23 +183,31 @@ fn rotation_90_45_and_horizontal_flip() {
             clip: None,
         }],
     );
-    let mut drawn = 0usize;
+    let mut drawn_strict_inside = 0usize;
+    let mut aa_boundary = 0usize;
     for y in 0..H {
         for x in 0..W {
             let dx = x as f32 + 0.5 - cx;
             let dy = y as f32 + 0.5 - cy;
             let lx = c * dx + s * dy;
             let ly = -s * dx + c * dy;
-            let inside = lx >= 0.0 && lx < rw && ly >= 0.0 && ly < rh;
-            if inside {
-                assert_ne!(at(&rot45, x, y), clear, "45 deg missing pixel at ({x},{y})");
-                drawn += 1;
+            let dx_px = lx.min(rw - lx);
+            let dy_px = ly.min(rh - ly);
+            if dx_px >= 0.5 && dy_px >= 0.5 {
+                assert_ne!(at(&rot45, x, y), clear, "45 deg missing interior pixel at ({x},{y})");
+                drawn_strict_inside += 1;
+            } else if dx_px <= -0.5 || dy_px <= -0.5 {
+                assert_eq!(at(&rot45, x, y), clear, "45 deg stray outside pixel at ({x},{y})");
             } else {
-                assert_eq!(at(&rot45, x, y), clear, "45 deg stray pixel at ({x},{y})");
+                // Smooth 1 px AA fringe in (-0.5, 0.5)
+                if at(&rot45, x, y) != clear {
+                    aa_boundary += 1;
+                }
             }
         }
     }
-    assert!((180..=205).contains(&drawn), "unexpected 45 deg pixel count {drawn}");
+    assert!((145..=195).contains(&drawn_strict_inside), "unexpected 45 deg strict interior count {drawn_strict_inside}");
+    assert!(aa_boundary > 0, "expected anti-aliased boundary pixels at 45 deg");
 }
 
 /// (c) UV sub-rect crop `[0.25, 0.25, 0.75, 0.75]` clamps to the inner 2×2
@@ -341,9 +366,102 @@ fn tier2_spirv_matches_reference_bit_for_bit() {
         TextureXf { texture: 1, transform: [c45, s45, -s45, c45, 44.0, 12.0], w: 18.0, h: 12.0, uv_rect: [0.0, 0.0, 1.0, 1.0], opacity: 0.75, clip: Some([34.0, 14.0, 56.0, 34.0]) },
         // Horizontal flip
         TextureXf { texture: 0, transform: [-1.0, 0.0, 0.0, 1.0, 26.0, 26.0], w: 16.0, h: 16.0, uv_rect: [0.0, 0.0, 1.0, 1.0], opacity: 0.8, clip: None },
+        // 20° rotated quad with transparent-to-teal border (exercises AA + premul)
+        TextureXf {
+            texture: 1,
+            transform: [
+                20.0f32.to_radians().cos(),
+                20.0f32.to_radians().sin(),
+                -20.0f32.to_radians().sin(),
+                20.0f32.to_radians().cos(),
+                8.0,
+                30.0,
+            ],
+            w: 18.0,
+            h: 10.0,
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            opacity: 0.9,
+            clip: None,
+        },
     ];
     let (frame, _) = Frame::pack_cached_with_texture_xfs(&scene, &xfs, W, H, W, None);
     let mut got = vec![0u32; frame.target_words()];
     t2.render(&frame, &mut got).unwrap();
     assert_eq!(got, reference::render(&frame));
+}
+
+/// (g) 20°-rotated edges produce smooth intermediate anti-aliased pixels (no binary
+/// stair-steps) and premultiplied filtering avoids dark fringes at transparent borders.
+#[test]
+fn rotated_edge_is_antialiased_and_premul_avoids_dark_halo() {
+    let white_bg = Rect { position: [0.0, 0.0], size: [W as f32, H as f32], color: [1.0, 1.0, 1.0, 1.0], radius: 0.0 };
+    let solid = Texture {
+        width: 2,
+        height: 2,
+        format: TexFormat::Rgba8Srgb,
+        data: [15u8, 118, 110, 255].repeat(4),
+    };
+    let (s, c) = 20.0f32.to_radians().sin_cos();
+    let xf = TextureXf {
+        texture: 0,
+        transform: [c, s, -s, c, 18.0, 10.0],
+        w: 24.0,
+        h: 14.0,
+        uv_rect: [0.0, 0.0, 1.0, 1.0],
+        opacity: 1.0,
+        clip: None,
+    };
+    let scene = Scene { rects: vec![white_bg], textures: vec![solid], ..Default::default() };
+    let (frame, _) = Frame::pack_cached_with_texture_xfs(&scene, &[xf], W, H, W, None);
+    let img = reference::render(&frame);
+
+    // Distinct green channel values between pure white (255) and interior dark teal (~118):
+    let mut mid_tones = std::collections::BTreeSet::new();
+    for &px in &img {
+        let g = (px >> 8) & 0xFF;
+        if (120..253).contains(&g) {
+            mid_tones.insert(g);
+        }
+    }
+    assert!(
+        mid_tones.len() >= 5,
+        "expected smooth AA edge ramp with >=5 intermediate green levels, got {:?}",
+        mid_tones
+    );
+
+    // Transparent (0, 0, 0, 0) adjacent to bright cyan (20, 220, 200, 255) on white bg:
+    // premultiplied filtering must never drop green/blue below the foreground cyan hue.
+    let mut edge_tex_data = Vec::with_capacity(4 * 4 * 4);
+    for y in 0..4 {
+        for x in 0..4 {
+            if x == 0 || y == 0 || x == 3 || y == 3 {
+                edge_tex_data.extend_from_slice(&[0, 0, 0, 0]);
+            } else {
+                edge_tex_data.extend_from_slice(&[20, 220, 200, 255]);
+            }
+        }
+    }
+    let edge_tex = Texture { width: 4, height: 4, format: TexFormat::Rgba8Srgb, data: edge_tex_data };
+    let edge_scene = Scene { rects: vec![white_bg], textures: vec![edge_tex], ..Default::default() };
+    let (edge_frame, _) = Frame::pack_cached_with_texture_xfs(
+        &edge_scene,
+        &[TextureXf {
+            texture: 0,
+            transform: [c, s, -s, c, 20.0, 12.0],
+            w: 16.0,
+            h: 16.0,
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            opacity: 1.0,
+            clip: None,
+        }],
+        W,
+        H,
+        W,
+        None,
+    );
+    let edge_img = reference::render(&edge_frame);
+    for &px in &edge_img {
+        let g = (px >> 8) & 0xFF;
+        assert!(g >= 216, "dark premul halo detected at border pixel: {px:#010x} (g={g})");
+    }
 }

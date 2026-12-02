@@ -244,8 +244,17 @@ pub fn pack_texture_xf(xf: &TextureXf) -> Op {
         (-f64::from(b) / det) as f32,
         (f64::from(a) / det) as f32,
     ];
+    let aligned = (b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0);
+    let (pad_x, pad_y) = if aligned {
+        (0.0, 0.0)
+    } else {
+        (
+            0.5 * (inv[0] * inv[0] + inv[1] * inv[1]).sqrt(),
+            0.5 * (inv[2] * inv[2] + inv[3] * inv[3]).sqrt(),
+        )
+    };
     let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
-    for (cx, cy) in [(0.0f32, 0.0f32), (xf.w, 0.0), (0.0, xf.h), (xf.w, xf.h)] {
+    for (cx, cy) in [(-pad_x, -pad_y), (xf.w + pad_x, -pad_y), (-pad_x, xf.h + pad_y), (xf.w + pad_x, xf.h + pad_y)] {
         let px = a * cx + c * cy + e;
         let py = b * cx + d * cy + f;
         x0 = x0.min(px);

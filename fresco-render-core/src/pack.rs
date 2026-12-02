@@ -1516,8 +1516,24 @@ fn item_box(w: &WindowFrame, item: fresco_compute::Node) -> Option<[f32; 4]> {
         Node::TextureXf(i) => {
             let p = w.texture_xfs.get(i)?;
             let [a, b, c, d, e, f] = p.transform;
+            let aligned = (b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0);
+            let det = f64::from(a) * f64::from(d) - f64::from(b) * f64::from(c);
+            let (pad_x, pad_y) = if aligned || !det.is_finite() || det.abs() < f64::from(fresco_compute::TURN_MIN_DET) {
+                (0.0, 0.0)
+            } else {
+                let inv = [
+                    (f64::from(d) / det) as f32,
+                    (-f64::from(c) / det) as f32,
+                    (-f64::from(b) / det) as f32,
+                    (f64::from(a) / det) as f32,
+                ];
+                (
+                    0.5 * (inv[0] * inv[0] + inv[1] * inv[1]).sqrt(),
+                    0.5 * (inv[2] * inv[2] + inv[3] * inv[3]).sqrt(),
+                )
+            };
             let mut bx = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
-            for (cx, cy) in [(0.0f32, 0.0f32), (p.w, 0.0), (0.0, p.h), (p.w, p.h)] {
+            for (cx, cy) in [(-pad_x, -pad_y), (p.w + pad_x, -pad_y), (-pad_x, p.h + pad_y), (p.w + pad_x, p.h + pad_y)] {
                 let (px, py) = (a * cx + c * cy + e, b * cx + d * cy + f);
                 bx = [bx[0].min(px), bx[1].min(py), bx[2].max(px), bx[3].max(py)];
             }

@@ -142,6 +142,7 @@ import base64
 import fcntl
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -201,28 +202,47 @@ def load_test_artifacts(json_path):
     return exes
 
 
-def make_badge_png_bytes(w=96, h=48):
-    """Synthesizes an 8-bit RGBA PNG badge with semi-transparent interior + crisp border."""
+def make_badge_png_bytes(w=192, h=96):
+    """Synthesizes an 8-bit 2x HiDPI RGBA PNG badge with anti-aliased outer/inner rounded-rect SDF."""
     def png_chunk(ctype, data):
         crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
         return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
 
+    hx = w * 0.5
+    hy = h * 0.5
+    r_rad = 16.0
+    bw = 6.0
+    rb, gb, bb, ab = 15.0, 118.0, 110.0, 230.0
     raw = bytearray()
     for y in range(h):
         raw.append(0)  # filter type 0 (None)
         for x in range(w):
-            # Rounded-corner alpha mask with semi-transparent teal body + amber stripe.
-            dx = max(0, 8 - x, x - (w - 9))
-            dy = max(0, 8 - y, y - (h - 9))
-            dist2 = dx * dx + dy * dy
-            if dist2 > 64:
+            # Rounded-rect SDF with smooth 1-texel outer & inner border anti-aliasing.
+            qx = abs(x + 0.5 - hx) - (hx - r_rad)
+            qy = abs(y + 0.5 - hy) - (hy - r_rad)
+            sd = math.hypot(max(qx, 0.0), max(qy, 0.0)) + min(max(qx, qy), 0.0) - r_rad
+            outer_cov = max(0.0, min(1.0, 0.5 - sd))
+            if outer_cov <= 0.0:
                 raw.extend((0, 0, 0, 0))
-            elif dist2 > 42 or x < 3 or x >= w - 3 or y < 3 or y >= h - 3:
-                raw.extend((15, 118, 110, 230))  # deep teal border (90% alpha)
-            elif 16 <= y <= 31 and 12 <= x <= w - 13:
-                raw.extend((245, 158, 11, 210))  # translucent amber emblem band
+                continue
+            border_t = max(0.0, min(1.0, sd + bw + 0.5))
+            if 32 <= y <= 63 and 24 <= x <= w - 25:
+                ri, gi, bi, ai = 245.0, 158.0, 11.0, 210.0  # translucent amber emblem band
             else:
-                raw.extend((20, 184, 166, 175))  # semi-transparent teal fill (~69% alpha)
+                ri, gi, bi, ai = 20.0, 184.0, 166.0, 175.0  # semi-transparent teal fill (~69% alpha)
+            a_mix = ai * (1.0 - border_t) + ab * border_t
+            if a_mix > 0.0:
+                r_mix = (ri * ai * (1.0 - border_t) + rb * ab * border_t) / a_mix
+                g_mix = (gi * ai * (1.0 - border_t) + gb * ab * border_t) / a_mix
+                b_mix = (bi * ai * (1.0 - border_t) + bb * ab * border_t) / a_mix
+            else:
+                r_mix = g_mix = b_mix = 0.0
+            raw.extend((
+                int(round(r_mix)),
+                int(round(g_mix)),
+                int(round(b_mix)),
+                int(round(a_mix * outer_cov)),
+            ))
     ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
     return (
         b"\x89PNG\r\n\x1a\n"
