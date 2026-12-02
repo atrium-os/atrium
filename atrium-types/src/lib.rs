@@ -135,6 +135,8 @@ pub static TYPES: &[Type] = &[
     t!("application/vnd.ms-visio.template.macroenabled.main+xml", "Visio macro-enabled template", Document, ["vstm"], [], [Bytes(ZIP)]),
     t!("application/vnd.visio.xml", "Visio XML drawing", Document, ["vdx"], [], [TextHas("<visiodocument")]),
     t!("application/vnd.visio", "Visio binary drawing", Document, ["vsd"], [], [Bytes(&[(0, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")])]),
+    t!("text/vnd.mermaid", "Mermaid diagram", Document, ["mmd"], [], [Text]),
+    t!("text/vnd.graphviz", "Graphviz DOT diagram", Document, ["dot"], [], [Text]),
     t!("application/msword", "Word 97 document", Document, ["doc"], [], [Bytes(&[(0, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")])]),
     t!("application/vnd.ms-excel", "Excel 97 spreadsheet", Spreadsheet, ["xls"], [], [Bytes(&[(0, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")])]),
     t!("application/rtf", "Rich text", Document, ["rtf"], [TextStarts(&["{\\rtf"])], []),
@@ -457,6 +459,23 @@ mod tests {
         assert!(!matches!(detect("legacy.vsd", b"Visio (TM) Drawing\r\n"), Detected::Known(_)));
         assert!(by_bytes(ole2_head).is_none());
         assert_eq!(by_mime("application/vnd.visio").map(|t| t.family), Some(Family::Document));
+
+        // Mermaid (.mmd) and Graphviz DOT (.dot): confirmed by valid UTF-8 text, rejected on binary/invalid UTF-8.
+        assert_eq!(mime(detect("flow.mmd", b"flowchart TD\n  A[Start] --> B[End]\n")), "text/vnd.mermaid");
+        assert_eq!(mime(detect("FLOW.MMD", b"sequenceDiagram\n  Alice->>Bob: Hi\n")), "text/vnd.mermaid");
+        assert!(!matches!(detect("flow.mmd", b"\x00\x01\x02\x03"), Detected::Known(_)));
+        assert!(!matches!(detect("flow.mmd", b"\xff\xfeinvalid"), Detected::Known(_)));
+        assert!(!matches!(detect("flow.mmd", b"PK\x03\x04\x14\0"), Detected::Known(_)));
+        assert_eq!(by_mime("text/vnd.mermaid").map(|t| t.family), Some(Family::Document));
+
+        assert_eq!(mime(detect("arch.dot", b"digraph G {\n  a -> b;\n}\n")), "text/vnd.graphviz");
+        assert_eq!(mime(detect("ARCH.DOT", b"graph G { a -- b; }\n")), "text/vnd.graphviz");
+        assert!(!matches!(detect("arch.dot", b"\x00\x01\x02\x03"), Detected::Known(_)));
+        assert!(!matches!(detect("arch.dot", b"\xff\xfeinvalid"), Detected::Known(_)));
+        assert!(!matches!(detect("arch.dot", b"\x89PNG\r\n\x1a\n"), Detected::Known(_)));
+        assert_eq!(by_mime("text/vnd.graphviz").map(|t| t.family), Some(Family::Document));
+        // Plain text bytes without .mmd/.dot extension still detect as text/plain, not Mermaid/DOT.
+        assert_eq!(mime(detect("README", b"flowchart TD\n  A --> B\n")), "text/plain");
     }
 
     #[test]

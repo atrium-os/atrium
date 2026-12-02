@@ -169,9 +169,9 @@ pub fn protect(kind: &str, file: &[u8], password: &str) -> Result<Vec<u8>, crate
 /// it has sandboxed itself. The error is the stderr line's text.
 pub fn unprotect(kind: &str, input: Vec<u8>, password: Option<&str>) -> Result<Vec<u8>, String> {
     use crate::crypt::CryptError;
-    if matches!(kind, "xls" | "doc" | "ppt" | "svg" | "vdx" | "vsd") {
+    if matches!(kind, "xls" | "doc" | "ppt" | "svg" | "vdx" | "vsd" | "mmd" | "dot") {
         // The binary formats encrypt in their own way (their readers decrypt),
-        // and SVG/VDX/VSD have no OOXML/ODF container encryption.
+        // and SVG/VDX/VSD/MMD/DOT have no OOXML/ODF container encryption.
         return Ok(input);
     }
     let odf = matches!(kind, "odt" | "ods" | "odp" | "odg");
@@ -211,6 +211,12 @@ mod tests {
 
         let vsd = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1visio".to_vec();
         assert_eq!(unprotect("vsd", vsd.clone(), None).unwrap(), vsd);
+
+        let mmd = b"flowchart TD\n  A --> B\n".to_vec();
+        assert_eq!(unprotect("mmd", mmd.clone(), None).unwrap(), mmd);
+
+        let dot = b"digraph G { a -> b; }\n".to_vec();
+        assert_eq!(unprotect("dot", dot.clone(), None).unwrap(), dot);
     }
 
     #[test]

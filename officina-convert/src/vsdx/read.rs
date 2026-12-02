@@ -1462,6 +1462,18 @@ impl<'a> ReaderCtx<'a> {
         if let Some(text_el) = el.child("Text") {
             parse_text_element(text_el, &mut shape.text)?;
         }
+        // When a shape carries text and `QuickStyleFontColor` without an explicit `<Section N="Character">`,
+        // synthesize a default CharStyle with the resolved QuickStyle font color while keeping raw cells intact.
+        if shape.text.char_styles.is_empty() && !shape.text.is_empty() {
+            if let Some(slot) = quick_style_slot(&shape.cells, ColorRole::Font) {
+                let rgb = self.doc.theme.colors.get(slot).copied().unwrap_or(0x000000);
+                let mut cs = CharStyle { ix: 0, color: Color::Rgba((rgb << 8) | 0xFF), ..Default::default() };
+                if !self.doc.theme.minor_font.is_empty() {
+                    cs.font = self.doc.theme.minor_font.clone();
+                }
+                shape.text.char_styles.push(cs);
+            }
+        }
 
         // Nested child `<Shapes>` (Group).
         if let Some(children_el) = el.child("Shapes") {
@@ -1718,6 +1730,10 @@ impl<'a> ReaderCtx<'a> {
             if !self.doc.theme.minor_font.is_empty() {
                 cs.font = self.doc.theme.minor_font.clone();
             }
+            if let Some(slot) = quick_font {
+                let rgb = self.doc.theme.colors.get(slot).copied().unwrap_or(0x000000);
+                cs.color = Color::Rgba((rgb << 8) | 0xFF);
+            }
             for c_el in row_el.children("Cell") {
                 let Some((n, c)) = parse_cell(c_el, &mut self.loaded.report)? else {
                     continue;
@@ -1743,9 +1759,13 @@ impl<'a> ReaderCtx<'a> {
                         }
                     }
                     "Color" => {
-                        if let Some(col) =
-                            parse_color_cell_with_theme(&c, ColorRole::Font, &self.doc.theme, quick_font)
-                        {
+                        if let Some(col) = resolve_role_color_with_quickstyle(
+                            Some(&c),
+                            ColorRole::Font,
+                            &self.doc.theme,
+                            quick_font,
+                            None,
+                        ) {
                             cs.color = col;
                         }
                     }
@@ -2122,6 +2142,7 @@ fn is_modeled_direct_cell(name: &str) -> bool {
             | "FillGradientDir"
             | "FillGradientAngle"
             | "ShdwForegnd"
+            | "ShdwForegndTrans"
             | "ShdwBkgnd"
             | "ShdwPattern"
             | "ShdwOffsetX"
@@ -2164,6 +2185,12 @@ fn is_modeled_direct_cell(name: &str) -> bool {
             | "QuickStyleLineColor"
             | "QuickStyleFillColor"
             | "QuickStyleFontColor"
+            | "QuickStyleShadowColor"
+            | "QuickStyleFillMatrix"
+            | "QuickStyleLineMatrix"
+            | "QuickStyleFontMatrix"
+            | "QuickStyleEffectsMatrix"
+            | "QuickStyleVariation"
     )
 }
 
@@ -2265,12 +2292,19 @@ fn extract_relationship_refs(rel: &str, structure: &mut Structure) {
 pub(crate) fn apply_style_cells(cells: &BTreeMap<String, Cell>, theme: &Theme, style: &mut ShapeStyle) {
     let quick_fill = quick_style_slot(cells, ColorRole::Fill);
     let quick_line = quick_style_slot(cells, ColorRole::Line);
+    let quick_shadow = quick_style_slot(cells, ColorRole::Shadow);
+    let quick_fill_matrix = quick_style_matrix(cells, ColorRole::Fill);
+    let quick_line_matrix = quick_style_matrix(cells, ColorRole::Line);
 
     // Fill
     let fill_pat = cells.get("FillPattern").and_then(|c| c.val.as_f64()).map(|v| v.round() as i32);
-    let fill_fg = cells
-        .get("FillForegnd")
-        .and_then(|c| parse_color_cell_with_theme(c, ColorRole::Fill, theme, quick_fill));
+    let fill_fg = resolve_role_color_with_quickstyle(
+        cells.get("FillForegnd"),
+        ColorRole::Fill,
+        theme,
+        quick_fill,
+        quick_fill_matrix,
+    );
     let fill_bg = cells
         .get("FillBkgnd")
         .and_then(|c| parse_color_cell_with_theme(c, ColorRole::Background, theme, None));
@@ -2306,16 +2340,21 @@ pub(crate) fn apply_style_cells(cells: &BTreeMap<String, Cell>, theme: &Theme, s
         "EndArrow",
         "BeginArrowSize",
         "EndArrowSize",
+        "QuickStyleLineColor",
     ]
     .iter()
-    .any(|k| cells.contains_key(*k));
+    .any(|k| cells.contains_key(*k))
+        || quick_line_matrix.is_some_and(|m| m > 0);
 
     if has_stroke {
         let mut st = style.stroke.clone().unwrap_or_default();
-        if let Some(mut c) = cells
-            .get("LineColor")
-            .and_then(|cell| parse_color_cell_with_theme(cell, ColorRole::Line, theme, quick_line))
-        {
+        if let Some(mut c) = resolve_role_color_with_quickstyle(
+            cells.get("LineColor"),
+            ColorRole::Line,
+            theme,
+            quick_line,
+            quick_line_matrix,
+        ) {
             if let (Color::Rgba(rgba), Some(t)) = (c, cells.get("LineColorTrans").and_then(|c| c.val.as_f64())) {
                 let a = ((1.0 - t.clamp(0.0, 1.0)) * 255.0).round() as u8;
                 c = Color::Rgba((rgba & 0xFFFF_FF00) | a as u32);
@@ -2365,10 +2404,18 @@ pub(crate) fn apply_style_cells(cells: &BTreeMap<String, Cell>, theme: &Theme, s
     // Shadow
     if let Some(pat) = cells.get("ShdwPattern").and_then(|c| c.val.as_f64()).map(|v| v.round() as i32) {
         if pat > 0 {
-            let color = cells
-                .get("ShdwForegnd")
-                .and_then(|c| parse_color_cell_with_theme(c, ColorRole::Shadow, theme, None))
-                .unwrap_or(Color::rgba_zero_alpha_fallback());
+            let mut color = resolve_role_color_with_quickstyle(
+                cells.get("ShdwForegnd"),
+                ColorRole::Shadow,
+                theme,
+                quick_shadow,
+                None,
+            )
+            .unwrap_or(Color::rgba_zero_alpha_fallback());
+            if let (Color::Rgba(c), Some(t)) = (color, cells.get("ShdwForegndTrans").and_then(|c| c.val.as_f64())) {
+                let a = ((1.0 - t.clamp(0.0, 1.0)) * 255.0).round() as u8;
+                color = Color::Rgba((c & 0xFFFF_FF00) | a as u32);
+            }
             let offset_x_in = cells.get("ShdwOffsetX").and_then(|c| c.val.as_f64()).unwrap_or(0.05);
             let offset_y_in = cells.get("ShdwOffsetY").and_then(|c| c.val.as_f64()).unwrap_or(-0.05);
             style.shadow = Some(Shadow { color, offset_x_in, offset_y_in, blur_pt: 2.0, opacity: 0.35 });
@@ -3016,18 +3063,135 @@ pub(crate) fn quick_style_slot(cells: &BTreeMap<String, Cell>, role: ColorRole) 
         ColorRole::Fill => "QuickStyleFillColor",
         ColorRole::Line => "QuickStyleLineColor",
         ColorRole::Font => "QuickStyleFontColor",
-        _ => return None,
+        ColorRole::Shadow => "QuickStyleShadowColor",
+        ColorRole::Background => return None,
     };
-    let n = cells.get(key)?.val.as_f64()?.round() as i32;
+    let v = cells.get(key)?.val.as_f64()?;
+    if !v.is_finite() || !(-1000.0..=1000.0).contains(&v) {
+        return None;
+    }
+    quick_style_index_to_slot(v.round() as i32)
+}
+
+fn quick_style_index_to_slot(n: i32) -> Option<usize> {
     match n {
-        1..=6 => Some((n + 3) as usize),         // Accent1..Accent6 -> slots 4..=9
-        100 => Some(4),                          // Theme primary accent1
-        101 => Some(0),                          // dk1
-        102 => Some(1),                          // lt1
-        103 => Some(2),                          // dk2
-        104 => Some(3),                          // lt2
+        0 => Some(0),                              // Theme dark1 (dk1)
+        1..=6 => Some((n + 3) as usize),           // Accent1..Accent6 -> slots 4..=9
+        7 => Some(1),                              // Theme light1 (lt1 / background)
+        100 => Some(4),                            // Theme variant primary -> accent1
+        101 => Some(0),                            // Variant dk1
+        102 => Some(1),                            // Variant lt1
+        103 => Some(2),                            // Variant dk2
+        104 => Some(3),                            // Variant lt2
+        105 => Some(5),                            // Variant accent2
+        106 => Some(6),                            // Variant accent3
         200..=205 => Some((n - 200 + 4) as usize), // Accent1..Accent6
         _ => None,
+    }
+}
+
+fn quick_style_matrix(cells: &BTreeMap<String, Cell>, role: ColorRole) -> Option<i32> {
+    let key = match role {
+        ColorRole::Fill => "QuickStyleFillMatrix",
+        ColorRole::Line => "QuickStyleLineMatrix",
+        ColorRole::Font => "QuickStyleFontMatrix",
+        _ => return None,
+    };
+    let v = cells.get(key)?.val.as_f64()?;
+    if !v.is_finite() || !(0.0..=1000.0).contains(&v) {
+        return None;
+    }
+    let m = v.round() as i32;
+    matches!(m, 1..=6 | 100..=103).then_some(m)
+}
+
+/// Applies Visio 2013+ QuickStyle fill/line matrix luminance (tint/shade) adjustments
+/// to a theme-resolved RGBA color.
+fn apply_quick_style_matrix_mod(col: Color, role: ColorRole, matrix: Option<i32>) -> Color {
+    let Some(m) = matrix else {
+        return col;
+    };
+    match role {
+        ColorRole::Fill => match m {
+            0 | 1 | 100 => col,
+            2 => apply_tint_rgba(col, 0.25),
+            3 => apply_tint_rgba(col, 0.60),
+            4 => apply_tint_rgba(col, 0.85),
+            5 => apply_shade_rgba(col, 0.25),
+            6 => apply_shade_rgba(col, 0.50),
+            101 => apply_tint_rgba(col, 0.40),
+            102 => apply_tint_rgba(col, 0.75),
+            103 => apply_shade_rgba(col, 0.30),
+            _ => col,
+        },
+        ColorRole::Line => match m {
+            0 | 1 | 100 => col,
+            2 => apply_shade_rgba(col, 0.15),
+            3 => apply_shade_rgba(col, 0.30),
+            4 => apply_shade_rgba(col, 0.45),
+            5 => apply_tint_rgba(col, 0.25),
+            6 => apply_tint_rgba(col, 0.55),
+            101 => apply_shade_rgba(col, 0.20),
+            102 => apply_shade_rgba(col, 0.40),
+            103 => apply_tint_rgba(col, 0.35),
+            _ => col,
+        },
+        _ => col,
+    }
+}
+
+fn is_cell_inherited_formula(cell: &Cell) -> bool {
+    cell.formula
+        .as_deref()
+        .is_some_and(|f| f.trim().eq_ignore_ascii_case("Inh"))
+}
+
+fn formula_has_explicit_lum_mod(cell: &Cell) -> bool {
+    cell.formula.as_deref().is_some_and(|f| {
+        let u = f.to_ascii_uppercase();
+        u.contains("TINT(")
+            || u.contains("SHADE(")
+            || u.contains("MSOTINT(")
+            || u.contains("MSOSHADE(")
+    })
+}
+
+fn resolve_role_color_with_quickstyle(
+    cell: Option<&Cell>,
+    role: ColorRole,
+    theme: &Theme,
+    quick_slot: Option<usize>,
+    matrix: Option<i32>,
+) -> Option<Color> {
+    match cell {
+        Some(c) => {
+            let is_theme_fn = c.formula.as_deref().is_some_and(has_theme_color_fn);
+            let is_inh = is_cell_inherited_formula(c);
+            if is_theme_fn {
+                let mut col = parse_color_cell_with_theme(c, role, theme, quick_slot)?;
+                if !formula_has_explicit_lum_mod(c) {
+                    col = apply_quick_style_matrix_mod(col, role, matrix);
+                }
+                Some(col)
+            } else if is_inh && (quick_slot.is_some() || matrix.is_some_and(|m| m > 0)) {
+                let slot = default_role_slot(role, quick_slot);
+                let rgb = theme.colors.get(slot).copied().unwrap_or(0x000000);
+                let base = Color::Rgba((rgb << 8) | 0xFF);
+                Some(apply_quick_style_matrix_mod(base, role, matrix))
+            } else {
+                parse_color_cell_with_theme(c, role, theme, quick_slot)
+            }
+        }
+        None => {
+            if quick_slot.is_some() || matrix.is_some_and(|m| m > 0) {
+                let slot = default_role_slot(role, quick_slot);
+                let rgb = theme.colors.get(slot).copied().unwrap_or(0x000000);
+                let base = Color::Rgba((rgb << 8) | 0xFF);
+                Some(apply_quick_style_matrix_mod(base, role, matrix))
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -3247,7 +3411,7 @@ fn default_role_slot(role: ColorRole, quick_slot: Option<usize>) -> usize {
         ColorRole::Line => quick_slot.unwrap_or(2),
         ColorRole::Font => quick_slot.unwrap_or(0),
         ColorRole::Background => 1,
-        ColorRole::Shadow => 0,
+        ColorRole::Shadow => quick_slot.unwrap_or(0),
     }
 }
 
@@ -3263,7 +3427,7 @@ fn theme_key_to_slot(
         "linecolor" | "linecolor2" => Some(quick_slot.unwrap_or(2)),
         "fontcolor" | "textcolor" => Some(quick_slot.unwrap_or(0)),
         "backgroundcolor" | "bgcolor" | "fillbkgnd" => Some(1),
-        "shadowcolor" => Some(0),
+        "shadowcolor" => Some(quick_slot.unwrap_or(0)),
         "accentcolor1" | "accent1" => Some(4),
         "accentcolor2" | "accent2" => Some(5),
         "accentcolor3" | "accent3" => Some(6),
@@ -4321,6 +4485,120 @@ mod tests {
         assert_eq!(
             rt_conn.cells.get("EndTrigger").and_then(|c| c.formula.as_deref()),
             Some("_XFTRIGGER(Sheet.2!EventXFMod)")
+        );
+    }
+
+    #[test]
+    fn vsdx_quickstyle_theme_matrix_resolves_indices_variants_and_preserves_cells() {
+        let mut zw = ZipWriter::new(Vec::new());
+        zw.add(
+            "_rels/.rels",
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/document" Target="visio/document.xml"/></Relationships>"#,
+        ).unwrap();
+        zw.add(
+            "visio/document.xml",
+            br#"<?xml version="1.0"?><VisioDocument xmlns="http://schemas.microsoft.com/office/visio/2012/main"/>"#,
+        ).unwrap();
+        zw.add(
+            "visio/_rels/document.xml.rels",
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/><Relationship Id="rId2" Type="http://schemas.microsoft.com/visio/2010/relationships/pages" Target="pages/pages.xml"/></Relationships>"#,
+        ).unwrap();
+        // Custom DrawingML clrScheme:
+        // dk1=102030, lt1=F0F2F4, dk2=203040, lt2=D0D4D8,
+        // accent1=2060C0, accent2=C04020, accent3=20A060, accent4=C08000, accent5=8040C0, accent6=0080A0
+        zw.add(
+            "visio/theme/theme1.xml",
+            br#"<?xml version="1.0"?><a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="MatrixTheme"><a:themeElements><a:clrScheme name="MatrixTheme"><a:dk1><a:srgbClr val="102030"/></a:dk1><a:lt1><a:srgbClr val="F0F2F4"/></a:lt1><a:dk2><a:srgbClr val="203040"/></a:dk2><a:lt2><a:srgbClr val="D0D4D8"/></a:lt2><a:accent1><a:srgbClr val="2060C0"/></a:accent1><a:accent2><a:srgbClr val="C04020"/></a:accent2><a:accent3><a:srgbClr val="20A060"/></a:accent3><a:accent4><a:srgbClr val="C08000"/></a:accent4><a:accent5><a:srgbClr val="8040C0"/></a:accent5><a:accent6><a:srgbClr val="0080A0"/></a:accent6><a:hlink><a:srgbClr val="0000FF"/></a:hlink><a:folHlink><a:srgbClr val="800080"/></a:folHlink></a:clrScheme></a:themeElements></a:theme>"#,
+        ).unwrap();
+        zw.add(
+            "visio/pages/pages.xml",
+            br#"<?xml version="1.0"?><Pages xmlns="http://schemas.microsoft.com/office/visio/2012/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><Page ID="1" Name="P1"><Rel r:id="rId1"/></Page></Pages>"#,
+        ).unwrap();
+        zw.add(
+            "visio/pages/_rels/pages.xml.rels",
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/page" Target="page1.xml"/></Relationships>"#,
+        ).unwrap();
+        zw.add(
+            "visio/pages/page1.xml",
+            br##"<?xml version="1.0"?><PageContents xmlns="http://schemas.microsoft.com/office/visio/2012/main"><Shapes>
+                <Shape ID="1" Name="MatrixTinted">
+                    <Cell N="QuickStyleFillColor" V="2"/>
+                    <Cell N="QuickStyleFillMatrix" V="3"/>
+                    <Cell N="QuickStyleLineColor" V="1"/>
+                    <Cell N="QuickStyleLineMatrix" V="3"/>
+                    <Cell N="QuickStyleFontColor" V="101"/>
+                    <Cell N="QuickStyleShadowColor" V="103"/>
+                    <Cell N="FillPattern" V="1"/>
+                    <Cell N="FillForegnd" V="0" F="THEMEGUARD(THEMEVAL(&quot;FillColor&quot;))"/>
+                    <Cell N="LineColor" V="0" F="THEMEGUARD(THEMEVAL(&quot;LineColor&quot;))"/>
+                    <Cell N="ShdwPattern" V="1"/>
+                    <Cell N="ShdwForegnd" V="0" F="THEMEVAL(&quot;ShadowColor&quot;)"/>
+                    <Text>Matrix</Text>
+                </Shape>
+                <Shape ID="2" Name="QuickStyleInherited">
+                    <Cell N="QuickStyleFillColor" V="106"/>
+                    <Cell N="QuickStyleFillMatrix" V="5"/>
+                    <Cell N="QuickStyleLineColor" V="0"/>
+                    <Cell N="QuickStyleFontColor" V="7"/>
+                    <Cell N="FillForegnd" V="#000000" F="Inh"/>
+                    <Section N="Character"><Row IX="0"><Cell N="Color" V="0" F="Inh"/></Row></Section>
+                    <Text>Inherited</Text>
+                </Shape>
+                <Shape ID="3" Name="ExplicitOverridesQuickStyle">
+                    <Cell N="QuickStyleFillColor" V="2"/>
+                    <Cell N="QuickStyleFillMatrix" V="4"/>
+                    <Cell N="FillPattern" V="1"/>
+                    <Cell N="FillForegnd" V="#112233"/>
+                    <Cell N="LineColor" V="#445566"/>
+                </Shape>
+            </Shapes></PageContents>"##,
+        ).unwrap();
+        let bytes = zw.finish().unwrap();
+
+        let (doc, _) = read(&bytes).expect("read quickstyle vsdx");
+        // Shape 1:
+        // QuickStyleFillColor=2 -> accent2 (0xC04020), QuickStyleFillMatrix=3 -> tint 0.60:
+        // r = 192 + (255-192)*0.6 = 229.8 -> 230 (0xE6)
+        // g = 64 + (255-64)*0.6 = 178.6 -> 179 (0xB3)
+        // b = 32 + (255-32)*0.6 = 165.8 -> 166 (0xA6)
+        let s1 = doc.pages[0].shape(1).expect("shape 1");
+        assert_eq!(s1.style.fill, Some(Fill::Solid(Color::rgb(230, 179, 166))));
+        // QuickStyleLineColor=1 -> accent1 (0x2060C0), QuickStyleLineMatrix=3 -> shade 0.30 (factor 0.70):
+        // r = 32*0.7=22, g = 96*0.7=67, b = 192*0.7=134
+        assert_eq!(s1.style.stroke.as_ref().and_then(|s| s.color), Some(Color::rgb(22, 67, 134)));
+        // QuickStyleFontColor=101 -> dk1 (0x102030)
+        assert_eq!(s1.text.char_styles[0].color, Color::rgb(0x10, 0x20, 0x30));
+        // QuickStyleShadowColor=103 -> dk2 (0x203040)
+        assert_eq!(s1.style.shadow.map(|sh| sh.color), Some(Color::rgb(0x20, 0x30, 0x40)));
+        // Raw QuickStyle cells preserved verbatim!
+        assert_eq!(s1.cells.get("QuickStyleFillMatrix").and_then(|c| c.val.as_f64()), Some(3.0));
+        assert_eq!(s1.cells.get("QuickStyleShadowColor").and_then(|c| c.val.as_f64()), Some(103.0));
+
+        // Shape 2:
+        // QuickStyleFillColor=106 -> accent3 (0x20A060), QuickStyleFillMatrix=5 -> shade 0.25 (factor 0.75):
+        // r = 32*0.75=24, g = 160*0.75=120, b = 96*0.75=72
+        let s2 = doc.pages[0].shape(2).expect("shape 2");
+        assert_eq!(s2.style.fill, Some(Fill::Solid(Color::rgb(24, 120, 72))));
+        // QuickStyleLineColor=0 -> dk1 (0x102030)
+        assert_eq!(s2.style.stroke.as_ref().and_then(|s| s.color), Some(Color::rgb(0x10, 0x20, 0x30)));
+        // QuickStyleFontColor=7 -> lt1 (0xF0F2F4)
+        assert_eq!(s2.text.char_styles[0].color, Color::rgb(0xF0, 0xF2, 0xF4));
+
+        // Shape 3: explicit RGB overrides QuickStyle.
+        let s3 = doc.pages[0].shape(3).expect("shape 3");
+        assert_eq!(s3.style.fill, Some(Fill::Solid(Color::rgb(0x11, 0x22, 0x33))));
+        assert_eq!(s3.style.stroke.as_ref().and_then(|s| s.color), Some(Color::rgb(0x44, 0x55, 0x66)));
+
+        // Round-trip .vsdx preserves raw QuickStyle cells and THEMEGUARD formulas verbatim!
+        let rt_bytes = write(&doc, Vec::new()).expect("write rt vsdx");
+        let (rt, _) = read(&rt_bytes).expect("read rt vsdx");
+        let rt_s1 = rt.pages[0].shape(1).expect("rt shape 1");
+        assert_eq!(rt_s1.cells.get("QuickStyleFillColor").and_then(|c| c.val.as_f64()), Some(2.0));
+        assert_eq!(rt_s1.cells.get("QuickStyleFillMatrix").and_then(|c| c.val.as_f64()), Some(3.0));
+        assert_eq!(rt_s1.cells.get("QuickStyleLineMatrix").and_then(|c| c.val.as_f64()), Some(3.0));
+        assert_eq!(
+            rt_s1.cells.get("FillForegnd").and_then(|c| c.formula.as_deref()),
+            Some("THEMEGUARD(THEMEVAL(\"FillColor\"))")
         );
     }
 }
