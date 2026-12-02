@@ -34,6 +34,7 @@ pub mod pptx;
 pub mod report;
 pub mod rtf;
 pub mod svg;
+pub mod vdx;
 pub mod vsdx;
 pub mod mail_merge;
 pub mod sealed;

@@ -156,7 +156,7 @@ impl NsEl {
     }
 }
 
-fn push_bounded(out: &mut String, s: &str, cap: usize) {
+pub(crate) fn push_bounded(out: &mut String, s: &str, cap: usize) {
     if out.len() >= cap {
         return;
     }
@@ -172,7 +172,7 @@ fn push_bounded(out: &mut String, s: &str, cap: usize) {
     }
 }
 
-fn truncate_str(s: &str, max_bytes: usize) -> String {
+pub(crate) fn truncate_str(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
     }
@@ -509,19 +509,20 @@ impl<'a> ReaderCtx<'a> {
 
         let doc_rels = read_rels_strict(self.z, &doc_path)?;
 
-        // Parse document.xml internals.
-        self.parse_document_xml(&doc_root)?;
-
-        // Parse theme (`visio/theme/themeN.xml`).
+        // Parse theme (`visio/theme/themeN.xml`) BEFORE document.xml StyleSheets/Masters/Pages
+        // so THEMEVAL / THEMEGUARD color and font references resolve against the true DrawingML palette.
         if let Some(theme_rel) = doc_rels
             .iter()
-            .find(|r| !r.external && r.short_kind().eq_ignore_ascii_case("theme"))
+            .find(|r| !r.external && (r.kind == REL_THEME || r.short_kind().eq_ignore_ascii_case("theme")))
         {
             if let Some(theme_el) = read_xml_part(self.z, &theme_rel.target)? {
                 self.mark_consumed(&theme_rel.target);
                 parse_theme(&theme_el, &mut self.doc.theme);
             }
         }
+
+        // Parse document.xml internals (Colors, FaceNames, StyleSheets, DocumentSheet, DocumentSettings).
+        self.parse_document_xml(&doc_root)?;
 
         // Parse masters (`visio/masters/masters.xml` + `masterN.xml`).
         if let Some(masters_rel) = doc_rels
@@ -708,9 +709,15 @@ impl<'a> ReaderCtx<'a> {
             text_style,
             ..Default::default()
         };
-        apply_style_cells(&cells, &mut style);
+        apply_style_cells(&cells, &self.doc.theme, &mut style);
         if let Some(grad_sec) = el.children("Section").find(|s| s.attr("N") == Some("FillGradient")) {
-            apply_fill_gradient_section(grad_sec, &cells, &mut style, &mut self.loaded.report)?;
+            apply_fill_gradient_section(
+                grad_sec,
+                &cells,
+                &self.doc.theme,
+                &mut style,
+                &mut self.loaded.report,
+            )?;
         }
 
         Ok(StyleSheet { id, name, line_style, fill_style, text_style, style, cells })
@@ -823,6 +830,7 @@ impl<'a> ReaderCtx<'a> {
                     let mut shapes = Vec::new();
                     let mut root_shapes = Vec::new();
                     let mut used_ids = HashSet::new();
+                    let mut next_fallback_id = 1u32;
 
                     if let Some(rel_el) = child.child("Rel") {
                         if let Some(rid) = rel_el.rel_id() {
@@ -841,6 +849,7 @@ impl<'a> ReaderCtx<'a> {
                                                     &part_rels,
                                                     &mut shapes,
                                                     &mut used_ids,
+                                                    &mut next_fallback_id,
                                                     &mut shape_count,
                                                     MAX_MASTERS,
                                                     0,
@@ -920,6 +929,7 @@ impl<'a> ReaderCtx<'a> {
             }
 
             page.shapes.sort_by_key(|s| s.id);
+            infer_connects_from_formulas(&mut page);
             self.loaded.shapes = self.loaded.shapes.saturating_add(page.shapes.len() as u64);
             self.doc.pages.push(page);
         }
@@ -1115,6 +1125,7 @@ impl<'a> ReaderCtx<'a> {
         let part_rels = read_rels_strict(self.z, page_path)?;
 
         let mut used_ids = HashSet::new();
+        let mut next_fallback_id = 1u32;
         let mut shape_count = 0usize;
         if let Some(shapes_el) = root.child("Shapes") {
             for sh_el in shapes_el.children("Shape") {
@@ -1123,6 +1134,7 @@ impl<'a> ReaderCtx<'a> {
                     &part_rels,
                     &mut page.shapes,
                     &mut used_ids,
+                    &mut next_fallback_id,
                     &mut shape_count,
                     MAX_SHAPES_PER_PAGE,
                     0,
@@ -1167,6 +1179,7 @@ impl<'a> ReaderCtx<'a> {
         part_rels: &[Rel],
         out_shapes: &mut Vec<Shape>,
         used_ids: &mut HashSet<ShapeId>,
+        next_fallback_id: &mut u32,
         shape_count: &mut usize,
         max_shapes: usize,
         depth: usize,
@@ -1184,23 +1197,9 @@ impl<'a> ReaderCtx<'a> {
             .attr("ID")
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(*shape_count as u32);
-        // Ensure unique ShapeId per page/master (native.rs requires sorted unique ShapeIds).
-        // Use wrapping_add(1) skipping 0 so duplicate u32::MAX IDs never infinite-loop.
-        let id = if used_ids.insert(raw_id) {
-            raw_id
-        } else {
-            let mut next = raw_id.wrapping_add(1);
-            if next == 0 {
-                next = 1;
-            }
-            while !used_ids.insert(next) {
-                next = next.wrapping_add(1);
-                if next == 0 {
-                    next = 1;
-                }
-            }
-            next
-        };
+        // Ensure unique ShapeId per page/master in amortized O(N) via monotonic cursor
+        // (native.rs requires sorted unique ShapeIds; skips 0 and wraps past u32::MAX).
+        let id = alloc_unique_shape_id(raw_id, used_ids, next_fallback_id);
 
         let name = truncate_str(
             el.attr("Name")
@@ -1368,7 +1367,7 @@ impl<'a> ReaderCtx<'a> {
                 shape.text.xform = Some(tx);
             }
         }
-        apply_style_cells(&shape.cells, &mut shape.style);
+        apply_style_cells(&shape.cells, &self.doc.theme, &mut shape.style);
 
         // Multi-row `<Section>` children.
         for sec_el in el.children("Section") {
@@ -1382,10 +1381,16 @@ impl<'a> ReaderCtx<'a> {
                     shape.geoms.push(gs);
                 }
                 "FillGradient" => {
-                    apply_fill_gradient_section(sec_el, &shape.cells, &mut shape.style, &mut self.loaded.report)?;
+                    apply_fill_gradient_section(
+                        sec_el,
+                        &shape.cells,
+                        &self.doc.theme,
+                        &mut shape.style,
+                        &mut self.loaded.report,
+                    )?;
                 }
                 "Character" => {
-                    self.parse_character_section(sec_el, &mut shape.text.char_styles)?;
+                    self.parse_character_section(sec_el, &shape.cells, &mut shape.text.char_styles)?;
                 }
                 "Paragraph" => {
                     parse_paragraph_section(sec_el, &mut shape.text.para_styles, &mut self.loaded.report)?;
@@ -1422,6 +1427,10 @@ impl<'a> ReaderCtx<'a> {
                 }
             }
         }
+
+        // Convert 1D connector `<Section N="Control">` waypoint handles into manual waypoints
+        // without clobbering explicit `User.AtriumManualWaypoints` or untouched `F`/`U` cells.
+        apply_control_waypoints(&mut shape, &mut self.loaded.report);
 
         // Synthesize implicit straight 1D line geometry when a standalone 1D connector omits `<Section N="Geometry">`.
         if has_1d_cell && shape.geoms.is_empty() && enclosing_master.is_none() && shape.xform.width > 1e-9 {
@@ -1462,6 +1471,7 @@ impl<'a> ReaderCtx<'a> {
                     part_rels,
                     out_shapes,
                     used_ids,
+                    next_fallback_id,
                     shape_count,
                     max_shapes,
                     depth + 1,
@@ -1686,7 +1696,13 @@ impl<'a> ReaderCtx<'a> {
         Ok(gs)
     }
 
-    fn parse_character_section(&mut self, el: &NsEl, out: &mut Vec<CharStyle>) -> Result<(), VsdxError> {
+    fn parse_character_section(
+        &mut self,
+        el: &NsEl,
+        shape_cells: &BTreeMap<String, Cell>,
+        out: &mut Vec<CharStyle>,
+    ) -> Result<(), VsdxError> {
+        let quick_font = quick_style_slot(shape_cells, ColorRole::Font);
         for row_el in el.children("Row") {
             if out.len() >= MAX_PROPS_PER_SHAPE {
                 self.loaded
@@ -1699,13 +1715,18 @@ impl<'a> ReaderCtx<'a> {
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(out.len() as u32);
             let mut cs = CharStyle { ix, ..Default::default() };
+            if !self.doc.theme.minor_font.is_empty() {
+                cs.font = self.doc.theme.minor_font.clone();
+            }
             for c_el in row_el.children("Cell") {
                 let Some((n, c)) = parse_cell(c_el, &mut self.loaded.report)? else {
                     continue;
                 };
                 match n.as_str() {
                     "Font" => {
-                        if let Some(fid) = c.val.as_f64() {
+                        if let Some(theme_font) = resolve_theme_font(&c, &self.doc.theme) {
+                            cs.font = theme_font;
+                        } else if let Some(fid) = c.val.as_f64() {
                             let id = fid.round().max(0.0) as u32;
                             if let Some(fname) = self.face_by_id.get(&id) {
                                 cs.font = fname.clone();
@@ -1722,7 +1743,9 @@ impl<'a> ReaderCtx<'a> {
                         }
                     }
                     "Color" => {
-                        if let Some(col) = parse_color_cell(&c) {
+                        if let Some(col) =
+                            parse_color_cell_with_theme(&c, ColorRole::Font, &self.doc.theme, quick_font)
+                        {
                             cs.color = col;
                         }
                     }
@@ -2029,14 +2052,14 @@ fn parse_cell_val(raw: &str, unit: Unit, name: &str, rep: &mut Report) -> Result
     Ok(CellVal::Str(truncate_str(raw, MAX_FORMULA_BYTES)))
 }
 
-fn is_non_finite_token(s: &str) -> bool {
+pub(crate) fn is_non_finite_token(s: &str) -> bool {
     matches!(
         s.to_ascii_lowercase().as_str(),
         "nan" | "+nan" | "-nan" | "inf" | "+inf" | "-inf" | "infinity" | "+infinity" | "-infinity"
     )
 }
 
-fn cell_as_string(c: &Cell) -> String {
+pub(crate) fn cell_as_string(c: &Cell) -> String {
     match &c.val {
         CellVal::Empty => String::new(),
         CellVal::Str(s) => s.clone(),
@@ -2045,7 +2068,7 @@ fn cell_as_string(c: &Cell) -> String {
     }
 }
 
-fn estimate_cell_wire_bytes(name: &str, c: &Cell) -> usize {
+pub(crate) fn estimate_cell_wire_bytes(name: &str, c: &Cell) -> usize {
     let vlen = match &c.val {
         CellVal::Empty => 1,
         CellVal::Num(_) => 9,
@@ -2239,11 +2262,18 @@ fn extract_relationship_refs(rel: &str, structure: &mut Structure) {
     }
 }
 
-fn apply_style_cells(cells: &BTreeMap<String, Cell>, style: &mut ShapeStyle) {
+pub(crate) fn apply_style_cells(cells: &BTreeMap<String, Cell>, theme: &Theme, style: &mut ShapeStyle) {
+    let quick_fill = quick_style_slot(cells, ColorRole::Fill);
+    let quick_line = quick_style_slot(cells, ColorRole::Line);
+
     // Fill
     let fill_pat = cells.get("FillPattern").and_then(|c| c.val.as_f64()).map(|v| v.round() as i32);
-    let fill_fg = cells.get("FillForegnd").and_then(parse_color_cell);
-    let fill_bg = cells.get("FillBkgnd").and_then(parse_color_cell);
+    let fill_fg = cells
+        .get("FillForegnd")
+        .and_then(|c| parse_color_cell_with_theme(c, ColorRole::Fill, theme, quick_fill));
+    let fill_bg = cells
+        .get("FillBkgnd")
+        .and_then(|c| parse_color_cell_with_theme(c, ColorRole::Background, theme, None));
     let fill_trans = cells.get("FillForegndTrans").and_then(|c| c.val.as_f64());
 
     if fill_pat.is_some() || fill_fg.is_some() {
@@ -2282,7 +2312,10 @@ fn apply_style_cells(cells: &BTreeMap<String, Cell>, style: &mut ShapeStyle) {
 
     if has_stroke {
         let mut st = style.stroke.clone().unwrap_or_default();
-        if let Some(mut c) = cells.get("LineColor").and_then(parse_color_cell) {
+        if let Some(mut c) = cells
+            .get("LineColor")
+            .and_then(|cell| parse_color_cell_with_theme(cell, ColorRole::Line, theme, quick_line))
+        {
             if let (Color::Rgba(rgba), Some(t)) = (c, cells.get("LineColorTrans").and_then(|c| c.val.as_f64())) {
                 let a = ((1.0 - t.clamp(0.0, 1.0)) * 255.0).round() as u8;
                 c = Color::Rgba((rgba & 0xFFFF_FF00) | a as u32);
@@ -2334,7 +2367,7 @@ fn apply_style_cells(cells: &BTreeMap<String, Cell>, style: &mut ShapeStyle) {
         if pat > 0 {
             let color = cells
                 .get("ShdwForegnd")
-                .and_then(parse_color_cell)
+                .and_then(|c| parse_color_cell_with_theme(c, ColorRole::Shadow, theme, None))
                 .unwrap_or(Color::rgba_zero_alpha_fallback());
             let offset_x_in = cells.get("ShdwOffsetX").and_then(|c| c.val.as_f64()).unwrap_or(0.05);
             let offset_y_in = cells.get("ShdwOffsetY").and_then(|c| c.val.as_f64()).unwrap_or(-0.05);
@@ -2344,7 +2377,7 @@ fn apply_style_cells(cells: &BTreeMap<String, Cell>, style: &mut ShapeStyle) {
 
     // Text block formatting ([MS-VSDX]: TextBkgnd = 0 is transparent, 1.. = palette index + 1)
     if let Some(tb_cell) = cells.get("TextBkgnd") {
-        style.text_bkgnd = parse_text_bkgnd(tb_cell);
+        style.text_bkgnd = parse_text_bkgnd(tb_cell, theme);
     }
     if ["LeftMargin", "TopMargin", "RightMargin", "BottomMargin"]
         .iter()
@@ -2374,9 +2407,11 @@ impl ColorFallback for Color {
 fn apply_fill_gradient_section(
     sec_el: &NsEl,
     cells: &BTreeMap<String, Cell>,
+    theme: &Theme,
     style: &mut ShapeStyle,
     rep: &mut Report,
 ) -> Result<(), VsdxError> {
+    let quick_fill = quick_style_slot(cells, ColorRole::Fill);
     let enabled = cells
         .get("FillGradientEnabled")
         .is_none_or(|c| c.val.as_bool());
@@ -2398,7 +2433,9 @@ fn apply_fill_gradient_section(
             };
             match n.as_str() {
                 "GradientStopColor" => {
-                    if let Some(parsed) = parse_color_cell(&c) {
+                    if let Some(parsed) =
+                        parse_color_cell_with_theme(&c, ColorRole::Fill, theme, quick_fill)
+                    {
                         col = parsed;
                     }
                 }
@@ -2594,10 +2631,14 @@ fn parse_control_section(el: &NsEl, out: &mut Vec<ControlHandle>, rep: &mut Repo
         if out.len() >= 256 {
             return Err(VsdxError::Limit("Controls exceed 256 limit".into()));
         }
-        let name = truncate_str(
-            row_el.attr("N").unwrap_or(&format!("Row_{}", out.len() + 1)),
-            MAX_NAME_BYTES,
-        );
+        if matches!(row_el.attr("Del"), Some("1") | Some("true")) {
+            continue;
+        }
+        let fallback_name = match row_el.attr("IX") {
+            Some(ix) => format!("Row_{ix}"),
+            None => format!("Row_{}", out.len() + 1),
+        };
+        let name = truncate_str(row_el.attr("N").unwrap_or(&fallback_name), MAX_NAME_BYTES);
         let mut ch = ControlHandle { name, x: 0.0, y: 0.0, x_dyn: 0.0, y_dyn: 0.0, prompt: String::new() };
         for c_el in row_el.children("Cell") {
             let Some((n, c)) = parse_cell(c_el, rep)? else {
@@ -2608,7 +2649,7 @@ fn parse_control_section(el: &NsEl, out: &mut Vec<ControlHandle>, rep: &mut Repo
                 "Y" => if let Some(v) = c.val.as_f64() { ch.y = v; },
                 "XDyn" => if let Some(v) = c.val.as_f64() { ch.x_dyn = v; },
                 "YDyn" => if let Some(v) = c.val.as_f64() { ch.y_dyn = v; },
-                "Prompt" => ch.prompt = truncate_str(&cell_as_string(&c), MAX_NAME_BYTES),
+                "Prompt" | "Tip" => ch.prompt = truncate_str(&cell_as_string(&c), MAX_NAME_BYTES),
                 _ => {}
             }
         }
@@ -2699,7 +2740,7 @@ fn parse_user_section(el: &NsEl, shape: &mut Shape, rep: &mut Report) -> Result<
         let Some(rname) = row_el.attr("N") else {
             continue;
         };
-        let rname = truncate_str(rname, MAX_NAME_BYTES);
+        let rname = truncate_str(rname, MAX_NAME_BYTES.saturating_sub(5));
         for c_el in row_el.children("Cell") {
             let Some((cn, c)) = parse_cell(c_el, rep)? else {
                 continue;
@@ -2764,7 +2805,7 @@ fn parse_user_section(el: &NsEl, shape: &mut Shape, rep: &mut Report) -> Result<
     }
 
     for (k, c) in user_rows {
-        let key = format!("User.{k}");
+        let key = truncate_str(&format!("User.{k}"), MAX_NAME_BYTES);
         if shape.cells.len() < MAX_OPAQUE_CELLS_PER_SHAPE {
             shape.cells.insert(key, c);
         } else {
@@ -2778,7 +2819,7 @@ fn parse_text_element(el: &NsEl, text: &mut ShapeText) -> Result<(), VsdxError> 
     const MAX_TEXT_RUNS: usize = 65_536;
     let mut cur_cp = 0u32;
     let mut cur_pp = 0u32;
-    let mut total_bytes = 0usize;
+    let mut total_bytes: usize = text.runs.iter().map(|r| r.text.len()).sum();
 
     for node in &el.kids {
         match node {
@@ -2848,45 +2889,176 @@ fn parse_theme(root: &NsEl, theme: &mut Theme) {
         return;
     };
     if let Some(clr) = elems.child("clrScheme") {
+        if theme.name.is_empty() || theme.name == "Atrium" {
+            if let Some(cname) = clr.attr("name") {
+                if !cname.is_empty() {
+                    theme.name = truncate_str(cname, MAX_NAME_BYTES);
+                }
+            }
+        }
         const SLOTS: [&str; 12] = [
             "dk1", "lt1", "dk2", "lt2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hlink",
             "folHlink",
         ];
         for (i, slot) in SLOTS.iter().enumerate() {
             if let Some(s_el) = clr.child(slot) {
-                let hex = s_el
-                    .child("srgbClr")
-                    .and_then(|c| c.attr("val"))
-                    .or_else(|| s_el.child("sysClr").and_then(|c| c.attr("lastClr")));
-                if let Some(rgb) = hex.and_then(parse_hex_rgb) {
+                let (base_rgb, mod_el) = if let Some(srgb) = s_el.child("srgbClr") {
+                    (srgb.attr("val").and_then(parse_hex_rgb), Some(srgb))
+                } else if let Some(sys) = s_el.child("sysClr") {
+                    let rgb = sys
+                        .attr("lastClr")
+                        .and_then(parse_hex_rgb)
+                        .or_else(|| sys.attr("val").and_then(sys_clr_fallback));
+                    (rgb, Some(sys))
+                } else {
+                    (None, None)
+                };
+                if let Some(mut rgb) = base_rgb {
+                    if let Some(mel) = mod_el {
+                        rgb = apply_dml_color_mods(rgb, mel);
+                    }
                     theme.colors[i] = rgb;
                 }
             }
         }
     }
     if let Some(fs) = elems.child("fontScheme") {
-        if let Some(tf) = fs
-            .child("majorFont")
-            .and_then(|m| m.child("latin"))
-            .and_then(|l| l.attr("typeface"))
-        {
-            if !tf.is_empty() {
-                theme.major_font = truncate_str(tf, MAX_NAME_BYTES);
-            }
+        if let Some(tf) = extract_theme_typeface(fs.child("majorFont")) {
+            theme.major_font = truncate_str(tf, MAX_NAME_BYTES);
         }
-        if let Some(tf) = fs
-            .child("minorFont")
-            .and_then(|m| m.child("latin"))
-            .and_then(|l| l.attr("typeface"))
-        {
-            if !tf.is_empty() {
-                theme.minor_font = truncate_str(tf, MAX_NAME_BYTES);
-            }
+        if let Some(tf) = extract_theme_typeface(fs.child("minorFont")) {
+            theme.minor_font = truncate_str(tf, MAX_NAME_BYTES);
         }
     }
 }
 
-fn parse_hex_rgb(s: &str) -> Option<u32> {
+fn sys_clr_fallback(val: &str) -> Option<u32> {
+    match val {
+        "windowText" | "btnText" | "captionText" | "menuText" | "infoText" => Some(0x000000),
+        "window" | "highlightText" | "btnHighlight" => Some(0xFFFFFF),
+        "btnFace" | "menu" => Some(0xF0F0F0),
+        "highlight" => Some(0x0078D7),
+        "grayText" | "btnShadow" => Some(0x808080),
+        _ => None,
+    }
+}
+
+fn apply_dml_color_mods(rgb: u32, el: &NsEl) -> u32 {
+    let mut r = ((rgb >> 16) & 0xFF) as f64;
+    let mut g = ((rgb >> 8) & 0xFF) as f64;
+    let mut b = (rgb & 0xFF) as f64;
+    for child in el.els() {
+        let Some(v) = child.attr("val").and_then(|s| s.trim().parse::<f64>().ok()) else {
+            continue;
+        };
+        if !v.is_finite() {
+            continue;
+        }
+        let f = (v / 100_000.0).clamp(-2.0, 2.0);
+        match child.local.as_str() {
+            "tint" => {
+                let t = f.clamp(0.0, 1.0);
+                r = r * t + 255.0 * (1.0 - t);
+                g = g * t + 255.0 * (1.0 - t);
+                b = b * t + 255.0 * (1.0 - t);
+            }
+            "shade" => {
+                let s = f.clamp(0.0, 1.0);
+                r *= s;
+                g *= s;
+                b *= s;
+            }
+            "lumMod" => {
+                let m = f.clamp(0.0, 2.0);
+                r *= m;
+                g *= m;
+                b *= m;
+            }
+            "lumOff" => {
+                let off = f * 255.0;
+                r += off;
+                g += off;
+                b += off;
+            }
+            _ => {}
+        }
+    }
+    let rr = r.round().clamp(0.0, 255.0) as u32;
+    let gg = g.round().clamp(0.0, 255.0) as u32;
+    let bb = b.round().clamp(0.0, 255.0) as u32;
+    (rr << 16) | (gg << 8) | bb
+}
+
+fn extract_theme_typeface(font_el: Option<&NsEl>) -> Option<&str> {
+    let el = font_el?;
+    for tag in ["latin", "ea", "cs"] {
+        if let Some(tf) = el.child(tag).and_then(|c| c.attr("typeface")) {
+            let trimmed = tf.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('+') {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ColorRole {
+    Fill,
+    Line,
+    Font,
+    Background,
+    Shadow,
+}
+
+pub(crate) fn quick_style_slot(cells: &BTreeMap<String, Cell>, role: ColorRole) -> Option<usize> {
+    let key = match role {
+        ColorRole::Fill => "QuickStyleFillColor",
+        ColorRole::Line => "QuickStyleLineColor",
+        ColorRole::Font => "QuickStyleFontColor",
+        _ => return None,
+    };
+    let n = cells.get(key)?.val.as_f64()?.round() as i32;
+    match n {
+        1..=6 => Some((n + 3) as usize),         // Accent1..Accent6 -> slots 4..=9
+        100 => Some(4),                          // Theme primary accent1
+        101 => Some(0),                          // dk1
+        102 => Some(1),                          // lt1
+        103 => Some(2),                          // dk2
+        104 => Some(3),                          // lt2
+        200..=205 => Some((n - 200 + 4) as usize), // Accent1..Accent6
+        _ => None,
+    }
+}
+
+pub(crate) fn resolve_theme_font(cell: &Cell, theme: &Theme) -> Option<String> {
+    let check = |s: &str| -> Option<String> {
+        let upper = s.to_ascii_uppercase();
+        if !upper.contains("THEMEVAL") && !upper.contains("THEMEGUARD") {
+            return None;
+        }
+        if upper.contains("MAJORFONT") || upper.contains("HEADING") {
+            (!theme.major_font.is_empty()).then(|| theme.major_font.clone())
+        } else if upper.contains("FONT") {
+            (!theme.minor_font.is_empty()).then(|| theme.minor_font.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(f) = cell.formula.as_deref() {
+        if let Some(font) = check(f) {
+            return Some(font);
+        }
+    }
+    if let Some(v) = cell.val.as_str() {
+        if let Some(font) = check(v) {
+            return Some(font);
+        }
+    }
+    None
+}
+
+pub(crate) fn parse_hex_rgb(s: &str) -> Option<u32> {
     let s = s.trim().trim_start_matches('#');
     if !s.is_ascii() {
         return None;
@@ -2901,8 +3073,15 @@ fn parse_hex_rgb(s: &str) -> Option<u32> {
 }
 
 /// Parses `[MS-VSDX]` `TextBkgnd`: `0` = transparent (`None`), `1..` = palette index `n - 1`,
-/// or explicit `#RRGGBB` / `RGB(...)` / `THEMEVAL(...)`.
-fn parse_text_bkgnd(cell: &Cell) -> Option<Color> {
+/// or explicit `#RRGGBB` / `RGB(...)` / `THEMEVAL(...)` / `THEMEGUARD(...)`.
+pub(crate) fn parse_text_bkgnd(cell: &Cell, theme: &Theme) -> Option<Color> {
+    if let Some(f) = cell.formula.as_deref() {
+        if has_theme_color_fn(f) {
+            if let Some(col) = eval_color_expr(f, ColorRole::Background, theme, None, 0) {
+                return Some(col);
+            }
+        }
+    }
     match &cell.val {
         CellVal::Num(n) if n.is_finite() => {
             let idx = n.round();
@@ -2920,13 +3099,32 @@ fn parse_text_bkgnd(cell: &Cell) -> Option<Color> {
                 return (n > 0 && n <= (u16::MAX as u32) + 1)
                     .then(|| Color::PaletteIndex((n - 1) as u16));
             }
-            parse_color_cell(cell)
+            parse_color_cell_with_theme(cell, ColorRole::Background, theme, None)
         }
         _ => None,
     }
 }
 
-fn parse_color_cell(cell: &Cell) -> Option<Color> {
+fn has_theme_color_fn(s: &str) -> bool {
+    let u = s.to_ascii_uppercase();
+    u.contains("THEMEVAL") || u.contains("THEMEGUARD")
+}
+
+pub(crate) fn parse_color_cell_with_theme(
+    cell: &Cell,
+    role: ColorRole,
+    theme: &Theme,
+    quick_slot: Option<usize>,
+) -> Option<Color> {
+    // Resolve `THEMEVAL(...)` / `THEMEGUARD(...)` formulas against the parsed DrawingML theme
+    // so theme-styled shapes receive their true RGB palette color instead of fallback black/white.
+    if let Some(f) = cell.formula.as_deref() {
+        if has_theme_color_fn(f) {
+            if let Some(col) = eval_color_expr(f, role, theme, quick_slot, 0) {
+                return Some(col);
+            }
+        }
+    }
     match &cell.val {
         CellVal::Num(n) if n.is_finite() && *n >= 0.0 && *n <= u16::MAX as f64 => {
             Some(Color::PaletteIndex(n.round() as u16))
@@ -2939,25 +3137,249 @@ fn parse_color_cell(cell: &Cell) -> Option<Color> {
             if let Ok(idx) = t.parse::<u16>() {
                 return Some(Color::PaletteIndex(idx));
             }
-            if let Some(inner) = strip_fn(t, "RGB") {
-                let parts: Vec<u8> = inner
-                    .split(',')
-                    .filter_map(|p| p.trim().parse::<u8>().ok())
-                    .collect();
-                if parts.len() == 3 {
-                    return Some(Color::rgb(parts[0], parts[1], parts[2]));
-                }
-            }
-            if let Some(inner) = strip_fn(t, "THEMEVAL") {
-                let last = inner.rsplit(',').next().and_then(|p| p.trim().parse::<u8>().ok());
-                if let Some(slot) = last {
-                    return Some(Color::ThemeSlot { slot: slot.min(11), tint: 0, shade: 0, alpha: 0xFF });
-                }
-            }
-            None
+            eval_color_expr(t, role, theme, quick_slot, 0)
         }
         _ => None,
     }
+}
+
+fn eval_color_expr(
+    raw: &str,
+    role: ColorRole,
+    theme: &Theme,
+    quick_slot: Option<usize>,
+    depth: usize,
+) -> Option<Color> {
+    if depth > 16 {
+        return None;
+    }
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(rgb) = parse_hex_rgb(t) {
+        return Some(Color::Rgba((rgb << 8) | 0xFF));
+    }
+    if let Some(inner) = strip_fn(t, "THEMEGUARD").or_else(|| strip_fn(t, "GUARD")) {
+        return eval_color_expr(inner, role, theme, quick_slot, depth + 1);
+    }
+    if let Some(inner) = strip_fn(t, "THEMEVAL") {
+        let args = split_top_args(inner);
+        let key = args
+            .first()
+            .map(|a| a.trim().trim_matches('"').trim_matches('\''))
+            .unwrap_or("");
+        let slot = if key.is_empty() {
+            Some(default_role_slot(role, quick_slot))
+        } else {
+            theme_key_to_slot(key, role, quick_slot, args.get(1).copied())
+        };
+        if let Some(s) = slot {
+            let rgb = theme.colors.get(s).copied().unwrap_or(0x000000);
+            return Some(Color::Rgba((rgb << 8) | 0xFF));
+        }
+        if let Some(fallback_arg) = args.get(1) {
+            if let Some(col) = eval_color_expr(fallback_arg, role, theme, quick_slot, depth + 1) {
+                return Some(col);
+            }
+            if let Ok(s) = fallback_arg.trim().parse::<usize>() {
+                if s < theme.colors.len() {
+                    return Some(Color::Rgba((theme.colors[s] << 8) | 0xFF));
+                }
+            }
+        }
+        return None;
+    }
+    if let Some(inner) = strip_fn(t, "TINT").or_else(|| strip_fn(t, "MSOTINT")) {
+        let args = split_top_args(inner);
+        if args.len() >= 2 {
+            let base = eval_color_expr(args[0], role, theme, quick_slot, depth + 1)?;
+            let amt = parse_tint_shade_amount(args[1])?;
+            return Some(apply_tint_rgba(base, amt));
+        }
+    }
+    if let Some(inner) = strip_fn(t, "SHADE").or_else(|| strip_fn(t, "MSOSHADE")) {
+        let args = split_top_args(inner);
+        if args.len() >= 2 {
+            let base = eval_color_expr(args[0], role, theme, quick_slot, depth + 1)?;
+            let amt = parse_tint_shade_amount(args[1])?;
+            return Some(apply_shade_rgba(base, amt));
+        }
+    }
+    if let Some(inner) = strip_fn(t, "RGB") {
+        let parts: Vec<u8> = split_top_args(inner)
+            .into_iter()
+            .filter_map(|p| p.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.round().clamp(0.0, 255.0) as u8)
+            .collect();
+        if parts.len() == 3 {
+            return Some(Color::rgb(parts[0], parts[1], parts[2]));
+        }
+    }
+    if let Some(inner) = strip_fn(t, "RGBA") {
+        let parts: Vec<u8> = split_top_args(inner)
+            .into_iter()
+            .filter_map(|p| p.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.round().clamp(0.0, 255.0) as u8)
+            .collect();
+        if parts.len() == 4 {
+            return Some(Color::Rgba(rgba(parts[0], parts[1], parts[2], parts[3])));
+        }
+    }
+    if let Some(inner) = strip_fn(t, "HSL") {
+        let parts: Vec<f64> = split_top_args(inner)
+            .into_iter()
+            .filter_map(|p| p.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .collect();
+        if parts.len() == 3 {
+            return Some(visio_hsl_to_rgb(parts[0], parts[1], parts[2]));
+        }
+    }
+    None
+}
+
+fn default_role_slot(role: ColorRole, quick_slot: Option<usize>) -> usize {
+    match role {
+        ColorRole::Fill => quick_slot.unwrap_or(4),
+        ColorRole::Line => quick_slot.unwrap_or(2),
+        ColorRole::Font => quick_slot.unwrap_or(0),
+        ColorRole::Background => 1,
+        ColorRole::Shadow => 0,
+    }
+}
+
+fn theme_key_to_slot(
+    key: &str,
+    role: ColorRole,
+    quick_slot: Option<usize>,
+    second_arg: Option<&str>,
+) -> Option<usize> {
+    let lower = key.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "fillcolor" | "fillcolor2" | "fillforegnd" => Some(quick_slot.unwrap_or(4)),
+        "linecolor" | "linecolor2" => Some(quick_slot.unwrap_or(2)),
+        "fontcolor" | "textcolor" => Some(quick_slot.unwrap_or(0)),
+        "backgroundcolor" | "bgcolor" | "fillbkgnd" => Some(1),
+        "shadowcolor" => Some(0),
+        "accentcolor1" | "accent1" => Some(4),
+        "accentcolor2" | "accent2" => Some(5),
+        "accentcolor3" | "accent3" => Some(6),
+        "accentcolor4" | "accent4" => Some(7),
+        "accentcolor5" | "accent5" => Some(8),
+        "accentcolor6" | "accent6" => Some(9),
+        "darkcolor1" | "dark1" | "dk1" => Some(0),
+        "lightcolor1" | "light1" | "lt1" => Some(1),
+        "darkcolor2" | "dark2" | "dk2" => Some(2),
+        "lightcolor2" | "light2" | "lt2" => Some(3),
+        "hyperlink" | "hlink" => Some(10),
+        "followedhyperlink" | "folhlink" => Some(11),
+        "accentcolor" => {
+            if let Some(arg) = second_arg.and_then(|a| a.trim().parse::<usize>().ok()) {
+                Some(arg.min(11))
+            } else {
+                Some(default_role_slot(role, quick_slot))
+            }
+        }
+        other => other.parse::<usize>().ok().filter(|&n| n < 12),
+    }
+}
+
+fn parse_tint_shade_amount(s: &str) -> Option<f64> {
+    let trimmed = s.trim().trim_end_matches('%');
+    let v = trimmed.parse::<f64>().ok()?;
+    if !v.is_finite() || v < 0.0 {
+        return None;
+    }
+    Some(if v <= 1.0 && !s.contains('%') {
+        v
+    } else if v <= 100.0 {
+        v / 100.0
+    } else {
+        (v / 240.0).clamp(0.0, 1.0)
+    })
+}
+
+fn apply_tint_rgba(col: Color, frac: f64) -> Color {
+    let Color::Rgba(v) = col else { return col };
+    let r = ((v >> 24) & 0xFF) as f64;
+    let g = ((v >> 16) & 0xFF) as f64;
+    let b = ((v >> 8) & 0xFF) as f64;
+    let a = (v & 0xFF) as u8;
+    let t = frac.clamp(0.0, 1.0);
+    Color::Rgba(rgba(
+        (r + (255.0 - r) * t).round().clamp(0.0, 255.0) as u8,
+        (g + (255.0 - g) * t).round().clamp(0.0, 255.0) as u8,
+        (b + (255.0 - b) * t).round().clamp(0.0, 255.0) as u8,
+        a,
+    ))
+}
+
+fn apply_shade_rgba(col: Color, frac: f64) -> Color {
+    let Color::Rgba(v) = col else { return col };
+    let r = ((v >> 24) & 0xFF) as f64;
+    let g = ((v >> 16) & 0xFF) as f64;
+    let b = ((v >> 8) & 0xFF) as f64;
+    let a = (v & 0xFF) as u8;
+    let s = 1.0 - frac.clamp(0.0, 1.0);
+    Color::Rgba(rgba(
+        (r * s).round().clamp(0.0, 255.0) as u8,
+        (g * s).round().clamp(0.0, 255.0) as u8,
+        (b * s).round().clamp(0.0, 255.0) as u8,
+        a,
+    ))
+}
+
+fn visio_hsl_to_rgb(h: f64, s: f64, l: f64) -> Color {
+    let h = (h / 255.0).rem_euclid(1.0);
+    let s = (s / 240.0).clamp(0.0, 1.0);
+    let l = (l / 240.0).clamp(0.0, 1.0);
+    let hue2rgb = |p: f64, q: f64, mut t: f64| {
+        if t < 0.0 { t += 1.0; }
+        if t > 1.0 { t -= 1.0; }
+        if t < 1.0 / 6.0 { return p + (q - p) * 6.0 * t; }
+        if t < 0.5 { return q; }
+        if t < 2.0 / 3.0 { return p + (q - p) * (2.0 / 3.0 - t) * 6.0; }
+        p
+    };
+    let (r, g, b) = if s == 0.0 {
+        (l, l, l)
+    } else {
+        let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
+        let p = 2.0 * l - q;
+        (hue2rgb(p, q, h + 1.0 / 3.0), hue2rgb(p, q, h), hue2rgb(p, q, h - 1.0 / 3.0))
+    };
+    Color::rgb(
+        (r * 255.0).round().clamp(0.0, 255.0) as u8,
+        (g * 255.0).round().clamp(0.0, 255.0) as u8,
+        (b * 255.0).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+fn split_top_args(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut start = 0usize;
+    for (i, b) in s.bytes().enumerate() {
+        match b {
+            b'"' => in_str = !in_str,
+            b'(' if !in_str => depth += 1,
+            b')' if !in_str => depth = depth.saturating_sub(1),
+            b',' if !in_str && depth == 0 => {
+                out.push(s[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() || !out.is_empty() {
+        out.push(tail);
+    }
+    out
 }
 
 fn strip_fn<'a>(s: &'a str, name: &str) -> Option<&'a str> {
@@ -2969,7 +3391,303 @@ fn strip_fn<'a>(s: &'a str, name: &str) -> Option<&'a str> {
     }
 }
 
-fn sniff_mime<'a>(bytes: &[u8], fallback: Option<&'a str>) -> &'a str {
+/// Allocates a unique `ShapeId` in amortized O(1) using a monotonic fallback cursor
+/// so pathological inputs with tens of thousands of duplicate `ID="1"` shapes never
+/// degrade into O(N^2) probing.
+pub(crate) fn alloc_unique_shape_id(
+    raw_id: ShapeId,
+    used_ids: &mut HashSet<ShapeId>,
+    next_fallback_id: &mut u32,
+) -> ShapeId {
+    if used_ids.insert(raw_id) {
+        return raw_id;
+    }
+    if *next_fallback_id == 0 {
+        *next_fallback_id = 1;
+    }
+    while !used_ids.insert(*next_fallback_id) {
+        *next_fallback_id = next_fallback_id.wrapping_add(1);
+        if *next_fallback_id == 0 {
+            *next_fallback_id = 1;
+        }
+    }
+    let allocated = *next_fallback_id;
+    *next_fallback_id = next_fallback_id.wrapping_add(1);
+    if *next_fallback_id == 0 {
+        *next_fallback_id = 1;
+    }
+    allocated
+}
+
+/// Converts Visio 1D connector `<Section N="Control">` waypoint handles into page-space
+/// manual waypoints (`User.AtriumManualWaypoints`), skipping `TextPosition` handles and
+/// preserving untouched ShapeSheet cells and `shape.controls`.
+///
+/// Enforces `MAX_OPAQUE_CELLS_PER_SHAPE` and `MAX_FORMULA_BYTES` wire caps so hostile
+/// extreme coordinates or full cell maps never produce unwritable `.odiagram` cells.
+pub(crate) fn apply_control_waypoints(shape: &mut Shape, rep: &mut Report) {
+    const MAX_WAYPOINT_ABS_IN: f64 = 1e9;
+    if !shape.is_1d || shape.controls.is_empty() {
+        return;
+    }
+    if shape.cells.contains_key(officina_diagram::routing::MANUAL_WAYPOINTS_CELL) {
+        return;
+    }
+    if shape.cells.len() >= MAX_OPAQUE_CELLS_PER_SHAPE {
+        rep.note(
+            Kind::Dropped,
+            "Control waypoints omitted (shape cell limit reached)",
+        );
+        return;
+    }
+    let Some(line) = shape.line_1d else {
+        return;
+    };
+    let xf = officina_diagram::geom::shape_to_parent(&shape.xform);
+    let mut waypoints = Vec::new();
+    let mut formatted_bytes = 0usize;
+    for ch in &shape.controls {
+        if ch.name.eq_ignore_ascii_case("TextPosition") {
+            continue;
+        }
+        let (lx, ly) = if ch.x == 0.0 && ch.y == 0.0 && (ch.x_dyn != 0.0 || ch.y_dyn != 0.0) {
+            (ch.x_dyn, ch.y_dyn)
+        } else {
+            (ch.x, ch.y)
+        };
+        let (px, py) = officina_diagram::geom::apply(&xf, lx, ly);
+        if !px.is_finite()
+            || !py.is_finite()
+            || px.abs() > MAX_WAYPOINT_ABS_IN
+            || py.abs() > MAX_WAYPOINT_ABS_IN
+        {
+            continue;
+        }
+        let near_begin = (px - line.begin_x).hypot(py - line.begin_y) < 1e-5;
+        let near_end = (px - line.end_x).hypot(py - line.end_y) < 1e-5;
+        if !near_begin && !near_end && waypoints.len() < 64 {
+            let entry_len = format!("{px:.6},{py:.6}").len();
+            let sep = usize::from(!waypoints.is_empty());
+            if formatted_bytes.saturating_add(sep).saturating_add(entry_len) > MAX_FORMULA_BYTES {
+                rep.note(
+                    Kind::Dropped,
+                    "Control waypoints truncated to 4096-byte wire limit",
+                );
+                break;
+            }
+            formatted_bytes = formatted_bytes.saturating_add(sep).saturating_add(entry_len);
+            waypoints.push((px, py));
+        }
+    }
+    if !waypoints.is_empty() {
+        officina_diagram::routing::set_manual_waypoints(shape, &waypoints);
+    }
+}
+
+/// Synthesizes missing `<Connect>` entries on `page` from Visio 1D connector formulas
+/// (`_WALKGLUE`, `PAR(PNT(...))`, `BEGTRIGGER`, `ENDTRIGGER`, `_XFTRIGGER`) without
+/// modifying any shape's original `F`/`U` cell attributes.
+///
+/// Assumes `page.shapes` is sorted by `Shape::id`.
+pub(crate) fn infer_connects_from_formulas(page: &mut Page) {
+    let mut existing: HashSet<(ShapeId, i32)> = page
+        .connects
+        .iter()
+        .map(|c| (c.from_sheet, c.from_part))
+        .collect();
+    let mut added: Vec<Connect> = Vec::new();
+
+    for shape in &page.shapes {
+        if !shape.is_1d {
+            continue;
+        }
+        if page.connects.len().saturating_add(added.len()) >= MAX_CONNECTS {
+            break;
+        }
+        for &(from_part, x_cell, y_cell, trig_cell) in &[
+            (FROM_PART_BEGIN, "BeginX", "BeginY", "BegTrigger"),
+            (FROM_PART_END, "EndX", "EndY", "EndTrigger"),
+        ] {
+            if page.connects.len().saturating_add(added.len()) >= MAX_CONNECTS {
+                break;
+            }
+            if existing.contains(&(shape.id, from_part)) {
+                continue;
+            }
+            let x_f = shape.cells.get(x_cell).and_then(|c| c.formula.as_deref());
+            let y_f = shape.cells.get(y_cell).and_then(|c| c.formula.as_deref());
+            let t_f = shape.cells.get(trig_cell).and_then(|c| c.formula.as_deref());
+
+            let inferred = infer_endpoint_connect(page, shape.id, from_part, x_cell, x_f, y_f, t_f);
+            if let Some(conn) = inferred {
+                existing.insert((shape.id, from_part));
+                added.push(conn);
+            }
+        }
+    }
+    page.connects.extend(added);
+}
+
+fn infer_endpoint_connect(
+    page: &Page,
+    from_sheet: ShapeId,
+    from_part: i32,
+    from_cell: &str,
+    x_f: Option<&str>,
+    y_f: Option<&str>,
+    trig_f: Option<&str>,
+) -> Option<Connect> {
+    // 1. Direct `PAR(PNT(Sheet.N!Connections.X1,...))` or `Sheet.N!Connections...` on BeginX/EndX (or BeginY/EndY).
+    for formula in [x_f, y_f].into_iter().flatten() {
+        if let Some((to_sheet, cell_ref)) = parse_sheet_cell_ref(formula) {
+            let Ok(idx) = page.shapes.binary_search_by_key(&to_sheet, |s| s.id) else {
+                continue;
+            };
+            let target = &page.shapes[idx];
+            if let Some((to_cell, to_part)) = classify_target_cell_ref(target, cell_ref) {
+                return Some(Connect {
+                    from_sheet,
+                    from_cell: from_cell.into(),
+                    from_part,
+                    to_sheet,
+                    to_cell,
+                    to_part,
+                });
+            }
+        }
+    }
+
+    // 2. Dynamic glue via `_WALKGLUE(...)` and/or `BegTrigger`/`EndTrigger` (`_XFTRIGGER(Sheet.N!EventXFMod)` / `BEGTRIGGER(Sheet.N!...)`).
+    let has_walkglue = [x_f, y_f]
+        .into_iter()
+        .flatten()
+        .any(|f| {
+            let u = f.to_ascii_uppercase();
+            u.contains("_WALKGLUE") || u.contains("BEGTRIGGER") || u.contains("ENDTRIGGER")
+        });
+    if let Some(tf) = trig_f {
+        if let Some((to_sheet, cell_ref)) = parse_sheet_cell_ref(tf) {
+            if let Ok(idx) = page.shapes.binary_search_by_key(&to_sheet, |s| s.id) {
+                let target = &page.shapes[idx];
+                let (to_cell, to_part) = classify_target_cell_ref(target, cell_ref)
+                    .unwrap_or_else(|| ("PinX".into(), TO_PART_WHOLE_SHAPE));
+                return Some(Connect {
+                    from_sheet,
+                    from_cell: from_cell.into(),
+                    from_part,
+                    to_sheet,
+                    to_cell,
+                    to_part,
+                });
+            }
+        }
+    }
+    if has_walkglue {
+        for formula in [x_f, y_f].into_iter().flatten() {
+            if let Some((to_sheet, _)) = parse_sheet_cell_ref(formula) {
+                if page.shapes.binary_search_by_key(&to_sheet, |s| s.id).is_ok() {
+                    return Some(Connect {
+                        from_sheet,
+                        from_cell: from_cell.into(),
+                        from_part,
+                        to_sheet,
+                        to_cell: "PinX".into(),
+                        to_part: TO_PART_WHOLE_SHAPE,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extracts the first `Sheet.<id>!<cell_ref>` reference from a Visio formula string.
+fn parse_sheet_cell_ref(formula: &str) -> Option<(ShapeId, &str)> {
+    let bytes = formula.as_bytes();
+    let mut i = 0usize;
+    while i + 6 < bytes.len() {
+        if bytes[i..i + 6].eq_ignore_ascii_case(b"Sheet.") {
+            let start = i + 6;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > start && end < bytes.len() && bytes[end] == b'!' {
+                if let Ok(sid) = formula[start..end].parse::<u32>() {
+                    let c_start = end + 1;
+                    let mut c_end = c_start;
+                    while c_end < bytes.len() {
+                        let b = bytes[c_end];
+                        if b.is_ascii_alphanumeric() || b == b'_' || b == b'.' {
+                            c_end += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if c_end > c_start {
+                        return Some((sid, &formula[c_start..c_end]));
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn classify_target_cell_ref(target: &Shape, cell_ref: &str) -> Option<(String, i32)> {
+    let lower = cell_ref.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("connections.") {
+        // Indexed connection point: `Connections.X1` / `Connections.Y1` / `Connections.X0`
+        if let Some(num_s) = rest.strip_prefix('x').or_else(|| rest.strip_prefix('y')) {
+            if let Ok(n) = num_s.parse::<u32>() {
+                // Match target shape's actual connection point IX (handles both 0-based and 1-based Visio indices).
+                let idx = if target.connection_points.iter().any(|cp| !cp.del && cp.ix == Some(n)) {
+                    n
+                } else if n >= 1
+                    && target
+                        .connection_points
+                        .iter()
+                        .any(|cp| !cp.del && cp.ix == Some(n - 1))
+                {
+                    n - 1
+                } else {
+                    n.saturating_sub(1)
+                };
+                let to_part = TO_PART_CONNECTION_BASE.saturating_add(idx.min(i32::MAX as u32) as i32);
+                return Some((truncate_str(cell_ref, MAX_NAME_BYTES), to_part));
+            }
+        }
+        // Named connection point: `Connections.<name>.X` or `Connections.<name>`
+        let raw_rest = cell_ref.get("Connections.".len()..).unwrap_or("");
+        let cp_name = raw_rest
+            .strip_suffix(".X")
+            .or_else(|| raw_rest.strip_suffix(".Y"))
+            .or_else(|| raw_rest.strip_suffix(".x"))
+            .or_else(|| raw_rest.strip_suffix(".y"))
+            .unwrap_or(raw_rest);
+        if let Some((pos, cp)) = target
+            .connection_points
+            .iter()
+            .enumerate()
+            .find(|(_, cp)| !cp.del && cp.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(cp_name)))
+        {
+            let idx = cp.ix.unwrap_or(pos as u32);
+            let to_part = TO_PART_CONNECTION_BASE.saturating_add(idx.min(i32::MAX as u32) as i32);
+            return Some((truncate_str(cell_ref, MAX_NAME_BYTES), to_part));
+        }
+        return Some((truncate_str(cell_ref, MAX_NAME_BYTES), TO_PART_WHOLE_SHAPE));
+    }
+    if matches!(
+        lower.as_str(),
+        "pinx" | "piny" | "eventxfmod" | "width" | "height" | "alignleft" | "alignright" | "aligntop" | "alignbottom"
+    ) {
+        return Some(("PinX".into(), TO_PART_WHOLE_SHAPE));
+    }
+    None
+}
+
+pub(crate) fn sniff_mime<'a>(bytes: &[u8], fallback: Option<&'a str>) -> &'a str {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         "image/png"
     } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
@@ -3453,5 +4171,156 @@ mod tests {
         });
         assert!(has_shaft, "shape 3 connector shaft must span from box A right edge (x=4.1 in)");
         assert!(has_arrow, "shape 3 connector arrowhead must reach box B left edge (x=6.4 in)");
+    }
+
+    #[test]
+    fn vsdx_drawingml_theme_resolves_themeval_themeguard_and_fonts() {
+        let mut zw = ZipWriter::new(Vec::new());
+        zw.add(
+            "_rels/.rels",
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/document" Target="visio/document.xml"/></Relationships>"#,
+        ).unwrap();
+        zw.add(
+            "visio/document.xml",
+            br#"<?xml version="1.0"?><VisioDocument xmlns="http://schemas.microsoft.com/office/visio/2012/main"><StyleSheets><StyleSheet ID="1" Name="ThemedStyle"><Cell N="FillForegnd" V="0" F="THEMEGUARD(THEMEVAL(&quot;AccentColor2&quot;))"/><Cell N="LineColor" V="0" F="THEMEVAL(&quot;LineColor&quot;,0)"/></StyleSheet></StyleSheets></VisioDocument>"#,
+        ).unwrap();
+        zw.add(
+            "visio/_rels/document.xml.rels",
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/><Relationship Id="rId2" Type="http://schemas.microsoft.com/visio/2010/relationships/pages" Target="pages/pages.xml"/></Relationships>"#,
+        ).unwrap();
+        zw.add(
+            "visio/theme/theme1.xml",
+            br#"<?xml version="1.0"?><a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="CustomPalette"><a:themeElements><a:clrScheme name="CustomPalette"><a:dk1><a:srgbClr val="112233"/></a:dk1><a:lt1><a:srgbClr val="FAFBFD"/></a:lt1><a:dk2><a:srgbClr val="334455"/></a:dk2><a:lt2><a:srgbClr val="E5E7EB"/></a:lt2><a:accent1><a:srgbClr val="1D4ED8"/></a:accent1><a:accent2><a:srgbClr val="DC2626"/></a:accent2><a:accent3><a:srgbClr val="059669"/></a:accent3><a:accent4><a:srgbClr val="D97706"/></a:accent4><a:accent5><a:srgbClr val="7C3AED"/></a:accent5><a:accent6><a:srgbClr val="0891B2"/></a:accent6><a:hlink><a:srgbClr val="2563EB"/></a:hlink><a:folHlink><a:srgbClr val="9333EA"/></a:folHlink></a:clrScheme><a:fontScheme name="CustomFonts"><a:majorFont><a:latin typeface="Space Grotesk"/></a:majorFont><a:minorFont><a:latin typeface="IBM Plex Sans"/></a:minorFont></a:fontScheme></a:themeElements></a:theme>"#,
+        ).unwrap();
+        zw.add(
+            "visio/pages/pages.xml",
+            br#"<?xml version="1.0"?><Pages xmlns="http://schemas.microsoft.com/office/visio/2012/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><Page ID="1" Name="P1"><Rel r:id="rId1"/></Page></Pages>"#,
+        ).unwrap();
+        zw.add(
+            "visio/pages/_rels/pages.xml.rels",
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/page" Target="page1.xml"/></Relationships>"#,
+        ).unwrap();
+        zw.add(
+            "visio/pages/page1.xml",
+            br##"<?xml version="1.0"?><PageContents xmlns="http://schemas.microsoft.com/office/visio/2012/main"><Shapes>
+                <Shape ID="1" Name="FillLineFont">
+                    <Cell N="FillPattern" V="1"/>
+                    <Cell N="FillForegnd" V="0" F="THEMEGUARD(THEMEVAL(&quot;FillColor&quot;,0))"/>
+                    <Cell N="FillBkgnd" V="1" F="THEMEVAL(&quot;BackgroundColor&quot;)"/>
+                    <Cell N="LineColor" V="0" F="THEMEVAL(&quot;LineColor&quot;,0)"/>
+                    <Section N="Character"><Row IX="0"><Cell N="Font" V="0" F="THEMEVAL(&quot;MajorFont&quot;)"/><Cell N="Color" V="0" F="THEMEGUARD(THEMEVAL(&quot;FontColor&quot;))"/></Row></Section>
+                    <Text>Themed</Text>
+                </Shape>
+                <Shape ID="2" Name="Accent4Shape">
+                    <Cell N="FillPattern" V="1"/>
+                    <Cell N="FillForegnd" V="#000000" F="THEMEVAL(&quot;AccentColor4&quot;)"/>
+                    <Cell N="LineColor" V="#000000" F="THEMEGUARD(THEMEVAL(&quot;AccentColor6&quot;))"/>
+                </Shape>
+            </Shapes></PageContents>"##,
+        ).unwrap();
+        let bytes = zw.finish().unwrap();
+
+        let (doc, _) = read(&bytes).expect("read themed vsdx");
+        assert_eq!(doc.theme.name, "CustomPalette");
+        assert_eq!(doc.theme.major_font, "Space Grotesk");
+        assert_eq!(doc.theme.minor_font, "IBM Plex Sans");
+        // StyleSheet parsed AFTER theme must also resolve AccentColor2 -> 0xDC2626.
+        let ss1 = doc.style_sheet(1).expect("ss 1");
+        assert_eq!(ss1.style.fill, Some(Fill::Solid(Color::rgb(0xDC, 0x26, 0x26))));
+        assert_eq!(ss1.style.stroke.as_ref().and_then(|s| s.color), Some(Color::rgb(0x33, 0x44, 0x55)));
+
+        let s1 = doc.pages[0].shape(1).expect("shape 1");
+        assert_eq!(s1.style.fill, Some(Fill::Solid(Color::rgb(0x1D, 0x4E, 0xD8))));
+        assert_eq!(s1.style.stroke.as_ref().and_then(|s| s.color), Some(Color::rgb(0x33, 0x44, 0x55)));
+        assert_eq!(s1.text.char_styles[0].color, Color::rgb(0x11, 0x22, 0x33));
+        assert_eq!(s1.text.char_styles[0].font, "Space Grotesk");
+        // Original formula preserved verbatim on cell.
+        assert_eq!(
+            s1.cells.get("FillForegnd").and_then(|c| c.formula.as_deref()),
+            Some("THEMEGUARD(THEMEVAL(\"FillColor\",0))")
+        );
+
+        let s2 = doc.pages[0].shape(2).expect("shape 2");
+        assert_eq!(s2.style.fill, Some(Fill::Solid(Color::rgb(0xD9, 0x77, 0x06))));
+        assert_eq!(s2.style.stroke.as_ref().and_then(|s| s.color), Some(Color::rgb(0x08, 0x91, 0xB2)));
+    }
+
+    #[test]
+    fn vsdx_connector_walkglue_par_pnt_and_control_waypoints() {
+        let mut zw = ZipWriter::new(Vec::new());
+        zw.add(
+            "_rels/.rels",
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/document" Target="visio/document.xml"/></Relationships>"#,
+        ).unwrap();
+        zw.add(
+            "visio/document.xml",
+            br#"<?xml version="1.0"?><VisioDocument xmlns="http://schemas.microsoft.com/office/visio/2012/main"/>"#,
+        ).unwrap();
+        zw.add(
+            "visio/_rels/document.xml.rels",
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/pages" Target="pages/pages.xml"/></Relationships>"#,
+        ).unwrap();
+        zw.add(
+            "visio/pages/pages.xml",
+            br#"<?xml version="1.0"?><Pages xmlns="http://schemas.microsoft.com/office/visio/2012/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><Page ID="1" Name="P1"><Rel r:id="rId1"/></Page></Pages>"#,
+        ).unwrap();
+        zw.add(
+            "visio/pages/_rels/pages.xml.rels",
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/page" Target="page1.xml"/></Relationships>"#,
+        ).unwrap();
+        zw.add(
+            "visio/pages/page1.xml",
+            br#"<?xml version="1.0"?><PageContents xmlns="http://schemas.microsoft.com/office/visio/2012/main"><Shapes>
+                <Shape ID="1" Name="A"><Cell N="PinX" V="2"/><Cell N="PinY" V="5"/><Cell N="Width" V="2"/><Cell N="Height" V="1"/>
+                    <Section N="Connection"><Row IX="0"><Cell N="X" V="2"/><Cell N="Y" V="0.5"/></Row></Section>
+                </Shape>
+                <Shape ID="2" Name="B"><Cell N="PinX" V="8"/><Cell N="PinY" V="5"/><Cell N="Width" V="2"/><Cell N="Height" V="1"/></Shape>
+                <Shape ID="3" Name="DynConn">
+                    <Cell N="BeginX" V="3" U="IN" F="PAR(PNT(Sheet.1!Connections.X1,Sheet.1!Connections.Y1))"/>
+                    <Cell N="BeginY" V="5" U="IN" F="PAR(PNT(Sheet.1!Connections.X1,Sheet.1!Connections.Y1))"/>
+                    <Cell N="EndX" V="7" U="IN" F="_WALKGLUE(EndTrigger,BegTrigger,WalkPreference)"/>
+                    <Cell N="EndY" V="5" U="IN" F="_WALKGLUE(EndTrigger,BegTrigger,WalkPreference)"/>
+                    <Cell N="EndTrigger" V="2" F="_XFTRIGGER(Sheet.2!EventXFMod)"/>
+                    <Cell N="ObjType" V="2"/>
+                    <Section N="Control">
+                        <Row N="TextPosition"><Cell N="X" V="2"/><Cell N="Y" V="0.2"/></Row>
+                        <Row N="Waypoint1"><Cell N="X" V="2.0"/><Cell N="Y" V="1.5"/></Row>
+                    </Section>
+                </Shape>
+            </Shapes></PageContents>"#,
+        ).unwrap();
+        let bytes = zw.finish().unwrap();
+
+        let (doc, _) = read(&bytes).expect("read connector formulas");
+        let p = &doc.pages[0];
+        // Both static PAR(PNT(...)) Begin connect and dynamic _WALKGLUE+EndTrigger End connect inferred!
+        let begin_c = p.connects.iter().find(|c| c.from_sheet == 3 && c.from_part == FROM_PART_BEGIN).expect("begin connect");
+        assert_eq!(begin_c.to_sheet, 1);
+        assert_eq!(begin_c.to_part, TO_PART_CONNECTION_BASE); // IX=0 on shape 1
+        let end_c = p.connects.iter().find(|c| c.from_sheet == 3 && c.from_part == FROM_PART_END).expect("end connect");
+        assert_eq!(end_c.to_sheet, 2);
+        assert_eq!(end_c.to_part, TO_PART_WHOLE_SHAPE);
+
+        let conn = p.shape(3).expect("connector 3");
+        // Waypoint1 (local (2.0, 1.5) from Begin=(3,5), horizontal len=4 -> page (5.0, 6.5)) captured; TextPosition skipped.
+        let wps = officina_diagram::routing::manual_waypoints(conn);
+        assert_eq!(wps.len(), 1);
+        assert!((wps[0].0 - 5.0).abs() < 1e-4 && (wps[0].1 - 6.5).abs() < 1e-4, "wps={wps:?}");
+        // Untouched F/U preserved on round-trip!
+        let rt_bytes = write(&doc, Vec::new()).expect("write vsdx");
+        let (rt, _) = read(&rt_bytes).expect("read rt vsdx");
+        let rt_conn = rt.pages[0].shape(3).expect("rt conn 3");
+        assert_eq!(
+            rt_conn.cells.get("BeginX").and_then(|c| c.formula.as_deref()),
+            Some("PAR(PNT(Sheet.1!Connections.X1,Sheet.1!Connections.Y1))")
+        );
+        assert_eq!(
+            rt_conn.cells.get("EndX").and_then(|c| c.formula.as_deref()),
+            Some("_WALKGLUE(EndTrigger,BegTrigger,WalkPreference)")
+        );
+        assert_eq!(
+            rt_conn.cells.get("EndTrigger").and_then(|c| c.formula.as_deref()),
+            Some("_XFTRIGGER(Sheet.2!EventXFMod)")
+        );
     }
 }

@@ -133,6 +133,7 @@ pub static TYPES: &[Type] = &[
     t!("application/vnd.ms-visio.drawing.macroenabled.main+xml", "Visio macro-enabled drawing", Document, ["vsdm"], [], [Bytes(ZIP)]),
     t!("application/vnd.ms-visio.stencil.macroenabled.main+xml", "Visio macro-enabled stencil", Document, ["vssm"], [], [Bytes(ZIP)]),
     t!("application/vnd.ms-visio.template.macroenabled.main+xml", "Visio macro-enabled template", Document, ["vstm"], [], [Bytes(ZIP)]),
+    t!("application/vnd.visio.xml", "Visio XML drawing", Document, ["vdx"], [], [TextHas("<visiodocument")]),
     t!("application/msword", "Word 97 document", Document, ["doc"], [], [Bytes(&[(0, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")])]),
     t!("application/vnd.ms-excel", "Excel 97 spreadsheet", Spreadsheet, ["xls"], [], [Bytes(&[(0, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")])]),
     t!("application/rtf", "Rich text", Document, ["rtf"], [TextStarts(&["{\\rtf"])], []),
@@ -438,6 +439,14 @@ mod tests {
             assert!(!matches!(detect(name, b"plain text"), Detected::Known(_)), "{name}");
             assert_eq!(by_mime(want).map(|t| t.family), Some(Family::Document), "{want}");
         }
+
+        // Visio 2003-2010 XML Drawing (.vdx): confirmed by <VisioDocument in XML text, rejected otherwise.
+        let vdx_head = b"<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<VisioDocument xmlns=\"http://schemas.microsoft.com/visio/2003/core\">";
+        assert_eq!(mime(detect("legacy.vdx", vdx_head)), "application/vnd.visio.xml");
+        assert_eq!(mime(detect("legacy.VDX", b"<VisioDocument/>")), "application/vnd.visio.xml");
+        assert!(!matches!(detect("legacy.vdx", b"<?xml version=\"1.0\"?><NotVisio/>"), Detected::Known(_)));
+        assert!(!matches!(detect("legacy.vdx", b"PK\x03\x04\x14\0"), Detected::Known(_)));
+        assert_eq!(by_mime("application/vnd.visio.xml").map(|t| t.family), Some(Family::Document));
     }
 
     #[test]
