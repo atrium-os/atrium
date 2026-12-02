@@ -14,9 +14,9 @@ use crate::model::*;
 use crate::native::{
     read_bool, read_cell, read_connect, read_f64, read_layer, read_line1d, read_master,
     read_opt_u32, read_page, read_page_routing, read_shape, read_shape_style, read_shape_text,
-    read_xform, write_bool, write_cell, write_connect, write_layer, write_line1d, write_master,
-    write_opt_u32, write_page, write_page_routing, write_shape, write_shape_style,
-    write_shape_text, write_xform,
+    read_theme, read_xform, write_bool, write_cell, write_connect, write_layer, write_line1d,
+    write_master, write_opt_u32, write_page, write_page_routing, write_shape, write_shape_style,
+    write_shape_text, write_theme, write_xform,
 };
 use crate::ops::DiagramOp;
 
@@ -288,6 +288,10 @@ pub fn encode_op(w: &mut Writer, op: &DiagramOp) {
             w.u8(20);
             w.u32(*next_id);
         }
+        DiagramOp::SetTheme { theme } => {
+            w.u8(21);
+            write_theme(w, theme);
+        }
     }
 }
 
@@ -386,6 +390,7 @@ pub fn decode_op(r: &mut Reader<'_>) -> Result<DiagramOp, WireError> {
         }),
         19 => Ok(DiagramOp::RemoveMaster { index: r.len("master_idx", MAX_MASTERS as u64)? }),
         20 => Ok(DiagramOp::SetNextId { next_id: r.u32()? }),
+        21 => Ok(DiagramOp::SetTheme { theme: read_theme(r)? }),
         _ => Err(WireError::Invalid("diagram_op")),
     }
 }

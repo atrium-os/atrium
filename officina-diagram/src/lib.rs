@@ -23,6 +23,7 @@ pub mod shapesheet;
 pub mod spatial;
 pub mod stencils;
 pub mod svg;
+pub mod themes;
 pub mod units;
 
 pub use model::{Diagram, Page, Shape, Stencil};

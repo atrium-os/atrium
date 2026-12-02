@@ -572,7 +572,7 @@ fn read_color(r: &mut Reader<'_>) -> Result<Color, WireError> {
     }
 }
 
-fn write_theme(w: &mut Writer, t: &Theme) {
+pub(crate) fn write_theme(w: &mut Writer, t: &Theme) {
     w.str(&t.name);
     for c in t.colors {
         w.u32(c);
@@ -581,7 +581,7 @@ fn write_theme(w: &mut Writer, t: &Theme) {
     w.str(&t.minor_font);
 }
 
-fn read_theme(r: &mut Reader<'_>) -> Result<Theme, WireError> {
+pub(crate) fn read_theme(r: &mut Reader<'_>) -> Result<Theme, WireError> {
     let name = r.str("theme.name", MAX_NAME_BYTES as u64)?.into();
     let mut colors = [0u32; 12];
     for c in &mut colors {

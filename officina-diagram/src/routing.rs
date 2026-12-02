@@ -16,10 +16,12 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use crate::geom::{apply, invert, mul, shape_to_parent, transformed_box_aabb, Affine2D, PathStep, IDENTITY};
 use crate::model::{
-    Cell, Connect, GeomRow, GeomSection, Page, Shape, ShapeId, ShapeKind, StructureKind,
-    FROM_PART_BEGIN, FROM_PART_END, MAX_GROUP_DEPTH, MAX_REROUTES_PER_FRAME,
-    MAX_ROUTE_EXPANSIONS, MAX_ROUTE_GRID, TO_PART_CONNECTION_BASE, TO_PART_WHOLE_SHAPE,
+    Cell, Connect, Diagram, GeomRow, GeomSection, Page, Shape, ShapeId, ShapeKind, ShapeText,
+    StructureKind, FROM_PART_BEGIN, FROM_PART_END, MAX_CONNECTS, MAX_GROUP_DEPTH,
+    MAX_REROUTES_PER_FRAME, MAX_ROUTE_EXPANSIONS, MAX_ROUTE_GRID, MAX_SHAPES_PER_PAGE,
+    TO_PART_CONNECTION_BASE, TO_PART_WHOLE_SHAPE,
 };
+use crate::ops::DiagramOp;
 
 /// ShapeSheet `User.*` cell storing optional manual interior waypoints (`"x1,y1;x2,y2;..."`).
 pub const MANUAL_WAYPOINTS_CELL: &str = "User.AtriumManualWaypoints";
@@ -1775,6 +1777,13 @@ fn connector_current_aabb(s: &Shape) -> Option<[f64; 4]> {
                     x1 = x1.max(px);
                     y1 = y1.max(py);
                 }
+                GeomRow::RelMoveTo { x, y } | GeomRow::RelLineTo { x, y } => {
+                    let (px, py) = apply(&xf, x * s.xform.width, y * s.xform.height);
+                    x0 = x0.min(px);
+                    y0 = y0.min(py);
+                    x1 = x1.max(px);
+                    y1 = y1.max(py);
+                }
                 GeomRow::RelCubBezTo { x, y, a, b, c, d } => {
                     for (lx, ly) in [(a * s.xform.width, b * s.xform.height), (c * s.xform.width, d * s.xform.height), (x * s.xform.width, y * s.xform.height)] {
                         let (px, py) = apply(&xf, lx, ly);
@@ -1808,4 +1817,482 @@ fn extract_connector_page_polyline(s: &Shape) -> Option<Vec<(f64, f64)>> {
         }
     }
     (out.len() >= 2).then_some(out)
+}
+
+// ── Visio Connector Split-Insert ─────────────────────────────────────────────
+
+/// Maximum connector segments inspected per connector during split-insert detection.
+const MAX_SPLIT_SEGMENTS: usize = 1_024;
+
+/// Detects whether a 2D shape (`shape_id`) has landed squarely on top of an existing
+/// splittable 1D connector segment on `page`, returning the closest matching connector's
+/// [`ShapeId`].
+///
+/// Excludes connectors already glued to `shape_id` (or its group relatives), hidden or
+/// locked connectors, non-splittable connectors (`shape_splittable == false`), and
+/// dimension lines.
+pub fn find_connector_at_shape(page: &Page, shape_id: ShapeId) -> Option<ShapeId> {
+    let shape = page.shape(shape_id)?;
+    if shape.is_1d || shape.kind == ShapeKind::Guide {
+        return None;
+    }
+    if matches!(
+        shape.structure.kind,
+        StructureKind::Container { .. }
+            | StructureKind::List { .. }
+            | StructureKind::Swimlane { .. }
+            | StructureKind::Callout { .. }
+    ) {
+        return None;
+    }
+    let aabb = shape_page_aabb(page, shape_id)?;
+    let w = aabb[2] - aabb[0];
+    let h = aabb[3] - aabb[1];
+    if !w.is_finite() || !h.is_finite() || w <= 1e-4 || h <= 1e-4 {
+        return None;
+    }
+    let center = ((aabb[0] + aabb[2]) * 0.5, (aabb[1] + aabb[3]) * 0.5);
+    // Slightly inset the hit box so a connector merely grazing an outside corner does not split.
+    let eps_x = (w * 0.05).min(0.02);
+    let eps_y = (h * 0.05).min(0.02);
+    let inner_aabb = [aabb[0] + eps_x, aabb[1] + eps_y, aabb[2] - eps_x, aabb[3] - eps_y];
+
+    let related = related_ids(page, Some(shape_id));
+    let mut glued_to_shape: HashSet<ShapeId> = HashSet::new();
+    for c in &page.connects {
+        if related.contains(&c.to_sheet) {
+            glued_to_shape.insert(c.from_sheet);
+        }
+    }
+
+    let top_level_set: HashSet<ShapeId> = page.top_level.iter().copied().collect();
+    let mut best: Option<(f64, ShapeId)> = None;
+    for s in page.shapes.iter().take(MAX_SHAPES_PER_PAGE) {
+        if !s.is_1d
+            || s.id == shape_id
+            || !top_level_set.contains(&s.id)
+            || glued_to_shape.contains(&s.id)
+        {
+            continue;
+        }
+        let Some(line) = s.line_1d else { continue };
+        if !line.is_finite() || !line.shape_splittable {
+            continue;
+        }
+        if s.cells.contains_key(crate::dimension::CELL_DIM_KIND) {
+            continue;
+        }
+        let (visible, _, _, _, locked, _) = page.effective_layer_state(&s.layer_members);
+        if !visible || locked || connector_has_lock_cells(s) {
+            continue;
+        }
+        if let Some(cb) = connector_current_aabb(s) {
+            if !aabbs_overlap(cb, aabb) {
+                continue;
+            }
+        }
+        let segs = extract_connector_segments(page, s);
+        let mut min_dist = f64::INFINITY;
+        let mut hit = false;
+        for (p0, p1) in segs {
+            if segment_intersects_aabb(p0, p1, inner_aabb) {
+                hit = true;
+                let d = point_to_segment_dist(center, p0, p1);
+                if d < min_dist {
+                    min_dist = d;
+                }
+            }
+        }
+        if hit && min_dist.is_finite() {
+            let better = match best {
+                None => true,
+                Some((bd, bid)) => {
+                    min_dist < bd - 1e-6 || ((min_dist - bd).abs() <= 1e-6 && s.id < bid)
+                }
+            };
+            if better {
+                best = Some((min_dist, s.id));
+            }
+        }
+    }
+    best.map(|(_, cid)| cid)
+}
+
+/// Splits an existing 1D connector `conn_id` (`A -> B`) by inserting a 2D shape `shape_id`
+/// in the middle: rewires `conn_id` into `A -> shape_id` and inserts a cloned connector
+/// `new_conn_id` (`shape_id -> B`) preserving style, arrowheads, routing mode, layer
+/// membership, and dynamic glue (`ToPart = 3`), rerouting both halves cleanly around
+/// obstacles in a single atomic undoable `Vec<DiagramOp>`.
+///
+/// Rejects invalid pages/shapes, non-1D connectors, 1D/guide targets, non-splittable or
+/// locked connectors, dimension lines, page limits, and splitting a connector onto its own
+/// source or target shape.
+pub fn split_connector_with_shape_ops(
+    doc: &Diagram,
+    page_idx: usize,
+    conn_id: ShapeId,
+    shape_id: ShapeId,
+) -> Result<(ShapeId, Vec<DiagramOp>), String> {
+    let page = doc
+        .pages
+        .get(page_idx)
+        .ok_or_else(|| format!("page index {page_idx} out of range"))?;
+    if conn_id == shape_id {
+        return Err("cannot split connector onto itself".into());
+    }
+    let conn = page
+        .shape(conn_id)
+        .ok_or_else(|| format!("connector {conn_id} not found on page"))?;
+    let target = page
+        .shape(shape_id)
+        .ok_or_else(|| format!("shape {shape_id} not found on page"))?;
+
+    if !conn.is_1d {
+        return Err(format!("shape {conn_id} is not a 1D connector"));
+    }
+    if !page.top_level.contains(&conn_id) {
+        return Err(format!("connector {conn_id} is inside a group and cannot be split"));
+    }
+    let Some(line) = conn.line_1d else {
+        return Err(format!("connector {conn_id} has no Line1D geometry"));
+    };
+    if !line.is_finite() {
+        return Err(format!("connector {conn_id} has non-finite endpoints"));
+    }
+    if !line.shape_splittable {
+        return Err(format!("connector {conn_id} is marked non-splittable"));
+    }
+    if conn.cells.contains_key(crate::dimension::CELL_DIM_KIND) {
+        return Err(format!("dimension line {conn_id} cannot be split"));
+    }
+    let (_, _, _, _, conn_locked, _) = page.effective_layer_state(&conn.layer_members);
+    if conn_locked || connector_has_lock_cells(conn) {
+        return Err(format!("connector {conn_id} is locked"));
+    }
+    if target.is_1d || target.kind == ShapeKind::Guide {
+        return Err(format!("split target {shape_id} must be a 2D shape"));
+    }
+    if page.shapes.len() >= MAX_SHAPES_PER_PAGE {
+        return Err("page reached MAX_SHAPES_PER_PAGE".into());
+    }
+    if page.connects.len().saturating_add(2) > MAX_CONNECTS {
+        return Err("page reached MAX_CONNECTS".into());
+    }
+
+    let Some(target_aabb) = shape_page_aabb(page, shape_id) else {
+        return Err(format!("split target {shape_id} has invalid transform"));
+    };
+    let target_center = (
+        (target_aabb[0] + target_aabb[2]) * 0.5,
+        (target_aabb[1] + target_aabb[3]) * 0.5,
+    );
+    if !target_center.0.is_finite() || !target_center.1.is_finite() {
+        return Err(format!("split target {shape_id} has non-finite center"));
+    }
+
+    // Reject splitting a connector onto its own source or target (including group relatives).
+    let related = related_ids(page, Some(shape_id));
+    let mut old_end_indices: Vec<usize> = Vec::new();
+    let mut orig_end_conn: Option<Connect> = None;
+    for (idx, c) in page.connects.iter().enumerate() {
+        if c.from_sheet != conn_id {
+            continue;
+        }
+        if related.contains(&c.to_sheet) {
+            return Err(format!(
+                "cannot split connector {conn_id} onto already-connected shape {shape_id}"
+            ));
+        }
+        if c.from_part == FROM_PART_END {
+            old_end_indices.push(idx);
+            if orig_end_conn.is_none() {
+                orig_end_conn = Some(c.clone());
+            }
+        }
+    }
+
+    let max_existing = doc
+        .pages
+        .iter()
+        .flat_map(|p| p.shapes.iter())
+        .map(|s| s.id)
+        .max()
+        .unwrap_or(0);
+    let next_after_max = max_existing
+        .checked_add(1)
+        .ok_or_else(|| "shape ID space exhausted".to_string())?;
+    let new_conn_id = doc.next_id.max(next_after_max).max(1);
+    if page.shape(new_conn_id).is_some() {
+        return Err(format!("allocated connector ID {new_conn_id} collides with existing shape"));
+    }
+    let new_next_id = new_conn_id.saturating_add(1);
+
+    // Clone the original connector preserving style, arrows, routing mode, layer, and master refs.
+    let mut cloned_conn = conn.clone();
+    cloned_conn.id = new_conn_id;
+    cloned_conn.name = format!("Connector.{new_conn_id}");
+    cloned_conn.text = ShapeText::default();
+    clear_manual_waypoints(&mut cloned_conn);
+    remove_cells_ci(&mut cloned_conn.cells, &["BeginX", "BeginY"]);
+    if let Some(l) = cloned_conn.line_1d.as_mut() {
+        l.begin_x = target_center.0;
+        l.begin_y = target_center.1;
+        l.end_x = line.end_x;
+        l.end_y = line.end_y;
+    }
+
+    // Prepare the new glue records (`ToPart = 3` dynamic glue onto `shape_id`).
+    let first_end_conn = Connect {
+        from_sheet: conn_id,
+        from_cell: "EndX".into(),
+        from_part: FROM_PART_END,
+        to_sheet: shape_id,
+        to_cell: "PinX".into(),
+        to_part: TO_PART_WHOLE_SHAPE,
+    };
+    let second_begin_conn = Connect {
+        from_sheet: new_conn_id,
+        from_cell: "BeginX".into(),
+        from_part: FROM_PART_BEGIN,
+        to_sheet: shape_id,
+        to_cell: "PinX".into(),
+        to_part: TO_PART_WHOLE_SHAPE,
+    };
+    let second_end_conn = orig_end_conn.map(|mut ec| {
+        ec.from_sheet = new_conn_id;
+        ec
+    });
+
+    // Simulate rewiring + rerouting both halves on a scratch clone of `page`.
+    let mut sim_page = page.clone();
+    if let Some(first_mut) = sim_page.shape_mut(conn_id) {
+        clear_manual_waypoints(first_mut);
+        remove_cells_ci(&mut first_mut.cells, &["EndX", "EndY"]);
+        if let Some(l) = first_mut.line_1d.as_mut() {
+            l.end_x = target_center.0;
+            l.end_y = target_center.1;
+        }
+    }
+    sim_page.add_shape(cloned_conn);
+    for &idx in old_end_indices.iter().rev() {
+        if idx < sim_page.connects.len() {
+            sim_page.connects.remove(idx);
+        }
+    }
+    sim_page.connects.push(first_end_conn.clone());
+    sim_page.connects.push(second_begin_conn.clone());
+    if let Some(ref ec) = second_end_conn {
+        sim_page.connects.push(ec.clone());
+    }
+
+    let _ = reroute_connector_batch(&mut sim_page, &[conn_id, new_conn_id]);
+
+    let routed_first = sim_page
+        .shape(conn_id)
+        .cloned()
+        .ok_or_else(|| format!("connector {conn_id} disappeared during routing"))?;
+    let routed_second = sim_page
+        .shape(new_conn_id)
+        .cloned()
+        .ok_or_else(|| format!("cloned connector {new_conn_id} disappeared during routing"))?;
+
+    let z_index = page
+        .top_level
+        .iter()
+        .position(|&id| id == conn_id)
+        .map_or(page.top_level.len(), |pos| pos + 1);
+
+    let mut ops = Vec::with_capacity(6 + old_end_indices.len());
+    ops.push(DiagramOp::SetNextId {
+        next_id: new_next_id,
+    });
+    ops.push(DiagramOp::SetShape {
+        page_id: page.id,
+        shape: Box::new(routed_first),
+    });
+    ops.push(DiagramOp::InsertShape {
+        page_id: page.id,
+        shape: Box::new(routed_second),
+        parent: None,
+        z_index,
+    });
+    for &idx in old_end_indices.iter().rev() {
+        ops.push(DiagramOp::RemoveConnect {
+            page_id: page.id,
+            index: idx,
+        });
+    }
+    let mut ins_idx = page.connects.len().saturating_sub(old_end_indices.len());
+    ops.push(DiagramOp::InsertConnect {
+        page_id: page.id,
+        index: ins_idx,
+        connect: first_end_conn,
+    });
+    ins_idx += 1;
+    ops.push(DiagramOp::InsertConnect {
+        page_id: page.id,
+        index: ins_idx,
+        connect: second_begin_conn,
+    });
+    ins_idx += 1;
+    if let Some(ec) = second_end_conn {
+        ops.push(DiagramOp::InsertConnect {
+            page_id: page.id,
+            index: ins_idx,
+            connect: ec,
+        });
+    }
+
+    Ok((new_conn_id, ops))
+}
+
+fn remove_cells_ci(cells: &mut std::collections::BTreeMap<String, Cell>, names: &[&str]) {
+    cells.retain(|k, _| !names.iter().any(|n| k.eq_ignore_ascii_case(n)));
+}
+
+fn connector_has_lock_cells(s: &Shape) -> bool {
+    for key in ["LockDelete", "LockBegin", "LockEnd"] {
+        if let Some(c) = s.cells.get(key) {
+            if !c.del && c.val.as_bool() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn extract_connector_segments(page: &Page, s: &Shape) -> Vec<((f64, f64), (f64, f64))> {
+    let mut segs = Vec::new();
+    let xf = shape_page_affine(page, s.id).unwrap_or_else(|| shape_to_parent(&s.xform));
+    if let Some(sec) = s.geoms.first() {
+        let mut pen: Option<(f64, f64)> = None;
+        for row in &sec.rows {
+            if segs.len() >= MAX_SPLIT_SEGMENTS {
+                break;
+            }
+            match *row {
+                GeomRow::MoveTo { x, y } if x.is_finite() && y.is_finite() => {
+                    pen = Some(apply(&xf, x, y));
+                }
+                GeomRow::LineTo { x, y } if x.is_finite() && y.is_finite() => {
+                    let p1 = apply(&xf, x, y);
+                    if let Some(p0) = pen {
+                        if p0.0.is_finite() && p0.1.is_finite() && p1.0.is_finite() && p1.1.is_finite() {
+                            segs.push((p0, p1));
+                        }
+                    }
+                    pen = Some(p1);
+                }
+                GeomRow::RelMoveTo { x, y } if x.is_finite() && y.is_finite() => {
+                    pen = Some(apply(&xf, x * s.xform.width, y * s.xform.height));
+                }
+                GeomRow::RelLineTo { x, y } if x.is_finite() && y.is_finite() => {
+                    let p1 = apply(&xf, x * s.xform.width, y * s.xform.height);
+                    if let Some(p0) = pen {
+                        if p0.0.is_finite() && p0.1.is_finite() && p1.0.is_finite() && p1.1.is_finite() {
+                            segs.push((p0, p1));
+                        }
+                    }
+                    pen = Some(p1);
+                }
+                GeomRow::RelCubBezTo { x, y, a, b, c, d }
+                    if x.is_finite()
+                        && y.is_finite()
+                        && a.is_finite()
+                        && b.is_finite()
+                        && c.is_finite()
+                        && d.is_finite() =>
+                {
+                    let c1 = apply(&xf, a * s.xform.width, b * s.xform.height);
+                    let c2 = apply(&xf, c * s.xform.width, d * s.xform.height);
+                    let p3 = apply(&xf, x * s.xform.width, y * s.xform.height);
+                    if let Some(p0) = pen {
+                        let steps = 16usize;
+                        let mut prev = p0;
+                        for k in 1..=steps {
+                            if segs.len() >= MAX_SPLIT_SEGMENTS {
+                                break;
+                            }
+                            let t = (k as f64) / (steps as f64);
+                            let mt = 1.0 - t;
+                            let px = mt * mt * mt * p0.0
+                                + 3.0 * mt * mt * t * c1.0
+                                + 3.0 * mt * t * t * c2.0
+                                + t * t * t * p3.0;
+                            let py = mt * mt * mt * p0.1
+                                + 3.0 * mt * mt * t * c1.1
+                                + 3.0 * mt * t * t * c2.1
+                                + t * t * t * p3.1;
+                            if px.is_finite() && py.is_finite() {
+                                segs.push((prev, (px, py)));
+                                prev = (px, py);
+                            }
+                        }
+                    }
+                    pen = Some(p3);
+                }
+                _ => {}
+            }
+        }
+    }
+    if segs.is_empty() {
+        if let Some(l) = s.line_1d {
+            if l.is_finite() {
+                segs.push(((l.begin_x, l.begin_y), (l.end_x, l.end_y)));
+            }
+        }
+    }
+    segs
+}
+
+/// Exact Liang-Barsky segment-vs-AABB intersection test.
+fn segment_intersects_aabb(p0: (f64, f64), p1: (f64, f64), aabb: [f64; 4]) -> bool {
+    let dx = p1.0 - p0.0;
+    let dy = p1.1 - p0.1;
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+    let checks = [
+        (-dx, p0.0 - aabb[0]),
+        (dx, aabb[2] - p0.0),
+        (-dy, p0.1 - aabb[1]),
+        (dy, aabb[3] - p0.1),
+    ];
+    for (p, q) in checks {
+        if p.abs() < 1e-12 {
+            if q < 0.0 {
+                return false;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return false;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return false;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    t0 <= t1
+}
+
+fn point_to_segment_dist(pt: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let len_sq = dx * dx + dy * dy;
+    if len_sq <= 1e-12 {
+        return (pt.0 - a.0).hypot(pt.1 - a.1);
+    }
+    let t = (((pt.0 - a.0) * dx + (pt.1 - a.1) * dy) / len_sq).clamp(0.0, 1.0);
+    let proj_x = a.0 + t * dx;
+    let proj_y = a.1 + t * dy;
+    (pt.0 - proj_x).hypot(pt.1 - proj_y)
 }

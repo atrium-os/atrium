@@ -107,6 +107,9 @@ pub enum DiagramOp {
     SetNextId {
         next_id: u32,
     },
+    SetTheme {
+        theme: Theme,
+    },
 }
 
 impl Op<Diagram> for DiagramOp {
@@ -331,6 +334,10 @@ impl Op<Diagram> for DiagramOp {
             DiagramOp::SetNextId { next_id } => {
                 let prev = std::mem::replace(&mut doc.next_id, next_id);
                 DiagramOp::SetNextId { next_id: prev }
+            }
+            DiagramOp::SetTheme { theme } => {
+                let prev = std::mem::replace(&mut doc.theme, theme);
+                DiagramOp::SetTheme { theme: prev }
             }
         }
     }

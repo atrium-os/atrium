@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::f64::consts::PI;
 use std::sync::Arc;
 
 use officina_text::layout::{layout_para, Fonts};
@@ -10,11 +11,13 @@ use officina_text::model::{Align, CharAttrs, LineSpacing, ParaProps, TextDoc};
 use officina_text::paint::paint_para;
 
 use crate::draw::{DrawItem, DrawPaint, DrawStroke};
-use crate::geom::{apply, invert, mul, Affine2D, FillRule, PathStep};
+use crate::geom::{apply, det, invert, mul, Affine2D, FillRule, PathStep};
 use crate::model::{
-    rgb, Cell, CellVal, Color, ControlHandle, DataGraphicRule, DashPattern, Diagram, GeomRow,
-    GeomSection, LineCap, LineJoin, Page, Shape, ShapeId, StructureKind, MAX_GROUP_DEPTH,
+    rgb, Cell, CellVal, Color, ControlHandle, DataGraphic, DataGraphicRule, DashPattern, Diagram,
+    GeomRow, GeomSection, LineCap, LineJoin, Page, Shape, ShapeId, StructureKind,
+    MAX_GROUP_DEPTH, MAX_NAME_BYTES,
 };
+use crate::ops::DiagramOp;
 use crate::routing::{shape_page_aabb, shape_page_affine};
 use crate::units::PT_PER_IN;
 
@@ -897,6 +900,32 @@ fn nearest_point_on_aabb_border(pt: (f64, f64), aabb: [f64; 4]) -> (f64, f64) {
 
 // ── Data Graphics Lowering (ColorByValue, TextCallout, DataBar, IconSet) ─────
 
+/// Hard coordinate magnitude ceiling for Data Graphic overlay geometry and transforms.
+pub const MAX_COORD: f64 = 1e9;
+/// Maximum number of Data Graphic rules evaluated or attached on a single shape.
+pub const MAX_DATA_GRAPHIC_RULES: usize = 64;
+/// Maximum number of category/threshold entries inside one `ColorByValue` rule.
+const MAX_COLOR_RULES: usize = 256;
+/// Maximum UTF-8 character count rendered inside a single `TextCallout` pill badge.
+const MAX_CALLOUT_CHARS: usize = 96;
+
+/// Built-in clean-room vector badge icons rendered by [`DataGraphicRule::IconSet`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DataGraphicIcon {
+    /// Green circular badge with crisp white check mark.
+    Check,
+    /// Amber upward triangle badge with crisp white exclamation mark.
+    Warn,
+    /// Red circular badge with crisp white X mark.
+    Error,
+    /// Gold 5-point vector star badge.
+    Star,
+    /// Emerald upward trend arrow badge.
+    ArrowUp,
+    /// Crimson downward trend arrow badge.
+    ArrowDown,
+}
+
 /// Result of evaluating a shape's [`crate::model::DataGraphic`] rules against its Shape Data.
 #[derive(Debug, Clone, Default)]
 pub struct DataGraphicLowered {
@@ -906,8 +935,91 @@ pub struct DataGraphicLowered {
     pub overlays: Vec<DrawItem>,
 }
 
+/// Resolves which [`DataGraphicIcon`] should render for a live property value `raw`
+/// and optional numeric `thresholds`.
+///
+/// Supports explicit status/trend keywords (`"check"`, `"warn"`, `"error"`, `"star"`,
+/// `"arrowup"`/`"up"`, `"arrowdown"`/`"down"`) as well as numeric threshold tiers:
+/// - `<= 2` thresholds: `Error` / `Warn` / `Check`
+/// - `3` thresholds: `Error` / `Warn` / `Check` / `Star`
+/// - `>= 4` thresholds: `Error` / `ArrowDown` / `Warn` / `ArrowUp` / `Star`
+pub fn select_icon_for_value(raw: &str, thresholds: &[f64]) -> Option<DataGraphicIcon> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "check" | "ok" | "pass" | "passed" | "green" | "healthy" | "done" | "complete" => {
+            return Some(DataGraphicIcon::Check);
+        }
+        "warn" | "warning" | "caution" | "amber" | "yellow" | "degraded" | "medium" => {
+            return Some(DataGraphicIcon::Warn);
+        }
+        "error" | "err" | "fail" | "failed" | "critical" | "red" | "blocked" | "alert" => {
+            return Some(DataGraphicIcon::Error);
+        }
+        "star" | "gold" | "favorite" | "featured" | "top" | "excellent" | "vip" => {
+            return Some(DataGraphicIcon::Star);
+        }
+        "arrowup" | "arrow_up" | "arrow-up" | "up" | "rising" | "increase" | "gain" | "positive" => {
+            return Some(DataGraphicIcon::ArrowUp);
+        }
+        "arrowdown" | "arrow_down" | "arrow-down" | "down" | "falling" | "decrease" | "drop" | "negative" => {
+            return Some(DataGraphicIcon::ArrowDown);
+        }
+        _ => {}
+    }
+
+    let v = parse_numeric_prop(trimmed)?;
+    let mut sorted: Vec<f64> = thresholds
+        .iter()
+        .copied()
+        .filter(|t| t.is_finite() && t.abs() <= MAX_COORD)
+        .take(64)
+        .collect();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let level = sorted.iter().filter(|&&th| v >= th).count();
+
+    Some(match sorted.len() {
+        0 => {
+            if v > 0.0 {
+                DataGraphicIcon::Check
+            } else if v < 0.0 {
+                DataGraphicIcon::Error
+            } else {
+                DataGraphicIcon::Warn
+            }
+        }
+        1 | 2 => {
+            let max_level = sorted.len();
+            if level == 0 {
+                DataGraphicIcon::Error
+            } else if level >= max_level {
+                DataGraphicIcon::Check
+            } else {
+                DataGraphicIcon::Warn
+            }
+        }
+        3 => match level {
+            0 => DataGraphicIcon::Error,
+            1 => DataGraphicIcon::Warn,
+            2 => DataGraphicIcon::Check,
+            _ => DataGraphicIcon::Star,
+        },
+        _ => match level {
+            0 => DataGraphicIcon::Error,
+            1 => DataGraphicIcon::ArrowDown,
+            2 => DataGraphicIcon::Warn,
+            3 => DataGraphicIcon::ArrowUp,
+            _ => DataGraphicIcon::Star,
+        },
+    })
+}
+
 /// Evaluates `shape.data_graphic` rules against `shape.properties` (and `Prop.*` cells)
 /// and lowers `ColorByValue`, `TextCallout`, `DataBar`, and `IconSet` into [`DrawItem`]s.
+///
+/// All emitted coordinates are validated to be finite and within `[-MAX_COORD, MAX_COORD]`.
 pub fn lower_data_graphic(
     doc: &Diagram,
     shape: &Shape,
@@ -918,197 +1030,657 @@ pub fn lower_data_graphic(
     let Some(dg) = shape.data_graphic.as_ref() else {
         return out;
     };
-    let w = shape.xform.width.max(0.25);
-    let h = shape.xform.height.max(0.2);
+    if !m_pt.iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD)
+        || !shape.xform.width.is_finite()
+        || !shape.xform.height.is_finite()
+        || shape.xform.width.abs() > MAX_COORD
+        || shape.xform.height.abs() > MAX_COORD
+    {
+        return out;
+    }
+    let w = shape.xform.width.abs().clamp(0.25, MAX_COORD);
+    let h = shape.xform.height.abs().clamp(0.2, MAX_COORD);
 
     let mut callout_slot = 0usize;
     let mut bar_slot = 0usize;
     let mut icon_slot = 0usize;
 
-    for rule in &dg.rules {
+    for rule in dg.rules.iter().take(MAX_DATA_GRAPHIC_RULES) {
         match rule {
             DataGraphicRule::ColorByValue { prop, rules } => {
                 if let Some(val) = lookup_shape_prop(shape, prop) {
-                    let val_trim = val.trim();
-                    let val_num = parse_numeric_prop(val_trim);
-                    for (expected, col) in rules {
-                        let exp_trim = expected.trim();
-                        let matched = val_trim.eq_ignore_ascii_case(exp_trim)
-                            || match (val_num, parse_numeric_prop(exp_trim)) {
-                                (Some(a), Some(b)) => (a - b).abs() < 1e-9,
-                                _ => false,
-                            };
-                        if matched {
-                            out.fill_override = Some(*col);
-                            break;
-                        }
+                    if let Some(col) = evaluate_color_by_value(val.as_ref(), rules) {
+                        out.fill_override = Some(col);
                     }
                 }
             }
             DataGraphicRule::TextCallout { prop, label } => {
                 let Some(val) = lookup_shape_prop(shape, prop) else { continue };
-                let text = if label.is_empty() {
-                    val.trim().to_string()
+                let val_trim = val.trim();
+                let label_trim = label.trim();
+                if val_trim.is_empty() && label_trim.is_empty() {
+                    continue;
+                }
+                let raw_text = if label_trim.is_empty() {
+                    val_trim.to_string()
                 } else {
-                    format!("{}: {}", label.trim(), val.trim())
+                    format!("{label_trim}: {val_trim}")
                 };
+                let text = truncate_chars(&raw_text, MAX_CALLOUT_CHARS);
                 if text.is_empty() {
                     continue;
                 }
                 let badge_h = 0.22;
-                let badge_w = ((text.chars().count() as f64) * 0.068 + 0.16).clamp(0.45, w.max(1.8));
+                let badge_w =
+                    ((text.chars().count() as f64) * 0.068 + 0.18).clamp(0.48, w.max(1.8));
                 let x0 = (w - badge_w).max(0.0);
+                // Strictly above the shape top edge (`y >= h + 0.04` in Visio Y-up) so
+                // callout pill badges never overlap interior shape text.
                 let y0 = h + 0.04 + (callout_slot as f64) * (badge_h + 0.04);
                 callout_slot += 1;
 
-                // Badge background rounded-ish rect.
-                let steps = local_rect_steps(x0, y0, badge_w, badge_h, m_pt);
-                out.overlays.push(DrawItem::Path {
-                    shape_id: Some(shape.id),
-                    steps,
-                    fill_rule: FillRule::NonZero,
-                    fill: Some(DrawPaint::Solid(rgb(0xFF, 0xFB, 0xEB))),
-                    stroke: Some(DrawStroke {
-                        color: rgb(0xD9, 0x77, 0x06),
-                        width_pt: 0.75,
-                        cap: LineCap::Butt,
-                        join: LineJoin::Round,
-                        miter_limit: 4.0,
-                        dash: DashPattern::Solid,
-                    }),
-                });
+                // Crisp pill-badge background.
+                let pill_r = (badge_h * 0.48).min(badge_w * 0.45);
+                let steps = local_rounded_rect_steps(x0, y0, badge_w, badge_h, pill_r, m_pt);
+                push_checked_overlay(
+                    &mut out.overlays,
+                    DrawItem::Path {
+                        shape_id: Some(shape.id),
+                        steps,
+                        fill_rule: FillRule::NonZero,
+                        fill: Some(DrawPaint::Solid(rgb(0xFF, 0xFB, 0xEB))),
+                        stroke: Some(DrawStroke {
+                            color: rgb(0xD9, 0x77, 0x06),
+                            width_pt: 0.75,
+                            cap: LineCap::Round,
+                            join: LineJoin::Round,
+                            miter_limit: 4.0,
+                            dash: DashPattern::Solid,
+                        }),
+                    },
+                );
 
-                if let Some(txt_item) =
-                    build_badge_text(shape.id, &text, x0 + 0.04, y0, badge_w - 0.08, badge_h, 7.5, rgb(0x1F, 0x29, 0x37), m_pt, fonts)
-                {
-                    out.overlays.push(txt_item);
+                if let Some(txt_item) = build_badge_text(
+                    shape.id,
+                    &text,
+                    x0 + 0.06,
+                    y0,
+                    (badge_w - 0.12).max(0.1),
+                    badge_h,
+                    7.5,
+                    rgb(0x1F, 0x29, 0x37),
+                    m_pt,
+                    fonts,
+                ) {
+                    push_checked_overlay(&mut out.overlays, txt_item);
                 }
             }
             DataGraphicRule::DataBar { prop, min, max, color } => {
-                let Some(raw) = lookup_shape_prop(shape, prop) else { continue };
-                let Some(v) = parse_numeric_prop(raw.as_ref()) else { continue };
-                let span = max - min;
-                if !span.is_finite() || span.abs() < 1e-12 {
+                if !min.is_finite()
+                    || !max.is_finite()
+                    || min.abs() > MAX_COORD
+                    || max.abs() > MAX_COORD
+                {
                     continue;
                 }
+                let span = max - min;
+                if !span.is_finite() || span <= 1e-12 {
+                    continue;
+                }
+                let Some(raw) = lookup_shape_prop(shape, prop) else { continue };
+                let Some(v) = parse_numeric_prop(raw.as_ref()) else { continue };
                 let frac = ((v - min) / span).clamp(0.0, 1.0);
-                let pad_x = 0.08_f64.min(w * 0.1);
-                let bar_w = (w - 2.0 * pad_x).max(0.1);
-                let bar_h = 0.10_f64.min(h * 0.22).max(0.05);
-                let y0 = 0.06 + (bar_slot as f64) * (bar_h + 0.04);
+                let pct = (frac * 100.0).round().clamp(0.0, 100.0) as i64;
+                let readout = format!("{pct}%");
+
+                let pad_x = 0.06_f64.min(w * 0.08);
+                let avail_w = (w - 2.0 * pad_x).max(0.12);
+                let bar_h = 0.11_f64.min(h * 0.22).max(0.055);
+                let y0 = 0.05 + (bar_slot as f64) * (bar_h + 0.05);
                 bar_slot += 1;
 
-                // Track background.
-                out.overlays.push(DrawItem::Path {
-                    shape_id: Some(shape.id),
-                    steps: local_rect_steps(pad_x, y0, bar_w, bar_h, m_pt),
-                    fill_rule: FillRule::NonZero,
-                    fill: Some(DrawPaint::Solid(rgb(0xE5, 0xE7, 0xEB))),
-                    stroke: Some(DrawStroke {
-                        color: rgb(0x9C, 0xA3, 0xAF),
-                        width_pt: 0.5,
-                        cap: LineCap::Butt,
-                        join: LineJoin::Miter,
-                        miter_limit: 4.0,
-                        dash: DashPattern::Solid,
-                    }),
-                });
+                let (track_w, readout_box) = if avail_w >= 0.55 {
+                    let rw = 0.34_f64.min(avail_w * 0.36);
+                    let gap = 0.04;
+                    let tw = (avail_w - rw - gap).max(0.15);
+                    (tw, Some((pad_x + tw + gap, y0 - 0.025, rw, (bar_h + 0.05).max(0.14))))
+                } else {
+                    (avail_w, None)
+                };
 
-                // Filled value bar.
-                let fill_w = bar_w * frac;
+                let pill_r = (bar_h * 0.45).min(track_w * 0.45);
+                // Track background.
+                push_checked_overlay(
+                    &mut out.overlays,
+                    DrawItem::Path {
+                        shape_id: Some(shape.id),
+                        steps: local_rounded_rect_steps(pad_x, y0, track_w, bar_h, pill_r, m_pt),
+                        fill_rule: FillRule::NonZero,
+                        fill: Some(DrawPaint::Solid(rgb(0xE5, 0xE7, 0xEB))),
+                        stroke: Some(DrawStroke {
+                            color: rgb(0x9C, 0xA3, 0xAF),
+                            width_pt: 0.5,
+                            cap: LineCap::Round,
+                            join: LineJoin::Round,
+                            miter_limit: 4.0,
+                            dash: DashPattern::Solid,
+                        }),
+                    },
+                );
+
+                // Filled bounded percentage bar.
+                let fill_w = track_w * frac;
                 if fill_w > 1e-4 {
                     let col = color.resolve(&doc.theme, &doc.palette);
-                    out.overlays.push(DrawItem::Path {
-                        shape_id: Some(shape.id),
-                        steps: local_rect_steps(pad_x, y0, fill_w, bar_h, m_pt),
-                        fill_rule: FillRule::NonZero,
-                        fill: Some(DrawPaint::Solid(col)),
-                        stroke: None,
-                    });
+                    let fill_r = pill_r.min(fill_w * 0.48);
+                    push_checked_overlay(
+                        &mut out.overlays,
+                        DrawItem::Path {
+                            shape_id: Some(shape.id),
+                            steps: local_rounded_rect_steps(pad_x, y0, fill_w, bar_h, fill_r, m_pt),
+                            fill_rule: FillRule::NonZero,
+                            fill: Some(DrawPaint::Solid(col)),
+                            stroke: None,
+                        },
+                    );
+                }
+
+                // Crisp numeric percentage readout anchored beside the bar.
+                if let Some((rx, ry, rw, rh)) = readout_box {
+                    if let Some(txt_item) = build_badge_text(
+                        shape.id,
+                        &readout,
+                        rx,
+                        ry,
+                        rw,
+                        rh,
+                        6.5,
+                        rgb(0x1F, 0x29, 0x37),
+                        m_pt,
+                        fonts,
+                    ) {
+                        push_checked_overlay(&mut out.overlays, txt_item);
+                    }
                 }
             }
             DataGraphicRule::IconSet { prop, thresholds } => {
                 let Some(raw) = lookup_shape_prop(shape, prop) else { continue };
-                let Some(v) = parse_numeric_prop(raw.as_ref()) else { continue };
-                let mut sorted: Vec<f64> = thresholds.iter().copied().filter(|t| t.is_finite()).collect();
-                sorted.sort_by(|a, b| a.total_cmp(b));
-                let level = sorted.iter().filter(|&&th| v >= th).count();
-                let max_level = sorted.len().max(1);
-
-                let badge_col = if level == 0 {
-                    rgb(0xDC, 0x26, 0x26) // Red
-                } else if level >= max_level {
-                    rgb(0x16, 0xA3, 0x4A) // Green
-                } else {
-                    rgb(0xD9, 0x77, 0x06) // Amber
+                let Some(icon) = select_icon_for_value(raw.as_ref(), thresholds) else {
+                    continue;
                 };
-
                 let r = 0.095_f64.min(w.min(h) * 0.25).max(0.05);
                 let cx = r + 0.04 + (icon_slot as f64) * (2.0 * r + 0.05);
                 let cy = h - r - 0.04;
                 icon_slot += 1;
 
-                // Circular status badge.
-                let circ = local_circle_steps(cx, cy, r, m_pt);
-                out.overlays.push(DrawItem::Path {
-                    shape_id: Some(shape.id),
-                    steps: circ,
-                    fill_rule: FillRule::NonZero,
-                    fill: Some(DrawPaint::Solid(badge_col)),
-                    stroke: Some(DrawStroke {
-                        color: rgb(0xFF, 0xFF, 0xFF),
-                        width_pt: 0.75,
-                        cap: LineCap::Round,
-                        join: LineJoin::Round,
-                        miter_limit: 4.0,
-                        dash: DashPattern::Solid,
-                    }),
-                });
-
-                // Inner crisp status glyph (check / ! / X).
-                let glyph_steps = if level >= max_level {
-                    // Check mark.
-                    vec![
-                        apply_step(m_pt, PathStep::MoveTo(cx - r * 0.45, cy - r * 0.05)),
-                        apply_step(m_pt, PathStep::LineTo(cx - r * 0.12, cy - r * 0.38)),
-                        apply_step(m_pt, PathStep::LineTo(cx + r * 0.48, cy + r * 0.35)),
-                    ]
-                } else if level == 0 {
-                    // X mark.
-                    vec![
-                        apply_step(m_pt, PathStep::MoveTo(cx - r * 0.38, cy - r * 0.38)),
-                        apply_step(m_pt, PathStep::LineTo(cx + r * 0.38, cy + r * 0.38)),
-                        apply_step(m_pt, PathStep::MoveTo(cx - r * 0.38, cy + r * 0.38)),
-                        apply_step(m_pt, PathStep::LineTo(cx + r * 0.38, cy - r * 0.38)),
-                    ]
-                } else {
-                    // Exclamation mark.
-                    vec![
-                        apply_step(m_pt, PathStep::MoveTo(cx, cy + r * 0.45)),
-                        apply_step(m_pt, PathStep::LineTo(cx, cy - r * 0.08)),
-                        apply_step(m_pt, PathStep::MoveTo(cx, cy - r * 0.32)),
-                        apply_step(m_pt, PathStep::LineTo(cx, cy - r * 0.44)),
-                    ]
-                };
-                out.overlays.push(DrawItem::Path {
-                    shape_id: Some(shape.id),
-                    steps: glyph_steps,
-                    fill_rule: FillRule::EvenOdd,
-                    fill: None,
-                    stroke: Some(DrawStroke {
-                        color: rgb(0xFF, 0xFF, 0xFF),
-                        width_pt: 1.1,
-                        cap: LineCap::Round,
-                        join: LineJoin::Round,
-                        miter_limit: 4.0,
-                        dash: DashPattern::Solid,
-                    }),
-                });
+                for item in lower_icon_badge(shape.id, icon, cx, cy, r, m_pt) {
+                    push_checked_overlay(&mut out.overlays, item);
+                }
             }
         }
     }
 
     out
+}
+
+/// Lowers one clean-room vector [`DataGraphicIcon`] badge centered at local `(cx, cy)`
+/// with radius `r` (in shape-local inches) transformed by `m_pt`.
+pub fn lower_icon_badge(
+    shape_id: ShapeId,
+    icon: DataGraphicIcon,
+    cx: f64,
+    cy: f64,
+    r: f64,
+    m_pt: &Affine2D,
+) -> Vec<DrawItem> {
+    if !m_pt.iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD)
+        || !cx.is_finite()
+        || !cy.is_finite()
+        || !r.is_finite()
+        || r <= 0.0
+        || cx.abs() > MAX_COORD
+        || cy.abs() > MAX_COORD
+        || r > MAX_COORD
+    {
+        return Vec::new();
+    }
+    let mut items = Vec::with_capacity(2);
+    let white_stroke = |width_pt: f64| DrawStroke {
+        color: rgb(0xFF, 0xFF, 0xFF),
+        width_pt,
+        cap: LineCap::Round,
+        join: LineJoin::Round,
+        miter_limit: 4.0,
+        dash: DashPattern::Solid,
+    };
+
+    match icon {
+        DataGraphicIcon::Check => {
+            items.push(DrawItem::Path {
+                shape_id: Some(shape_id),
+                steps: local_circle_steps(cx, cy, r, m_pt),
+                fill_rule: FillRule::NonZero,
+                fill: Some(DrawPaint::Solid(rgb(0x16, 0xA3, 0x4A))),
+                stroke: Some(white_stroke(0.75)),
+            });
+            let glyph = vec![
+                apply_step(m_pt, PathStep::MoveTo(cx - r * 0.45, cy - r * 0.05)),
+                apply_step(m_pt, PathStep::LineTo(cx - r * 0.12, cy - r * 0.38)),
+                apply_step(m_pt, PathStep::LineTo(cx + r * 0.48, cy + r * 0.35)),
+            ];
+            items.push(DrawItem::Path {
+                shape_id: Some(shape_id),
+                steps: glyph,
+                fill_rule: FillRule::EvenOdd,
+                fill: None,
+                stroke: Some(white_stroke(1.15)),
+            });
+        }
+        DataGraphicIcon::Warn => {
+            // Crisp amber upward warning triangle + white `!` glyph.
+            let tri = vec![
+                apply_step(m_pt, PathStep::MoveTo(cx, cy + r * 1.05)),
+                apply_step(m_pt, PathStep::LineTo(cx - r * 1.04, cy - r * 0.80)),
+                apply_step(m_pt, PathStep::LineTo(cx + r * 1.04, cy - r * 0.80)),
+                PathStep::Close,
+            ];
+            items.push(DrawItem::Path {
+                shape_id: Some(shape_id),
+                steps: tri,
+                fill_rule: FillRule::NonZero,
+                fill: Some(DrawPaint::Solid(rgb(0xD9, 0x77, 0x06))),
+                stroke: Some(white_stroke(0.75)),
+            });
+            let excl = vec![
+                apply_step(m_pt, PathStep::MoveTo(cx, cy + r * 0.42)),
+                apply_step(m_pt, PathStep::LineTo(cx, cy - r * 0.14)),
+                apply_step(m_pt, PathStep::MoveTo(cx, cy - r * 0.40)),
+                apply_step(m_pt, PathStep::LineTo(cx, cy - r * 0.50)),
+            ];
+            items.push(DrawItem::Path {
+                shape_id: Some(shape_id),
+                steps: excl,
+                fill_rule: FillRule::EvenOdd,
+                fill: None,
+                stroke: Some(white_stroke(1.15)),
+            });
+        }
+        DataGraphicIcon::Error => {
+            items.push(DrawItem::Path {
+                shape_id: Some(shape_id),
+                steps: local_circle_steps(cx, cy, r, m_pt),
+                fill_rule: FillRule::NonZero,
+                fill: Some(DrawPaint::Solid(rgb(0xDC, 0x26, 0x26))),
+                stroke: Some(white_stroke(0.75)),
+            });
+            let cross = vec![
+                apply_step(m_pt, PathStep::MoveTo(cx - r * 0.38, cy - r * 0.38)),
+                apply_step(m_pt, PathStep::LineTo(cx + r * 0.38, cy + r * 0.38)),
+                apply_step(m_pt, PathStep::MoveTo(cx - r * 0.38, cy + r * 0.38)),
+                apply_step(m_pt, PathStep::LineTo(cx + r * 0.38, cy - r * 0.38)),
+            ];
+            items.push(DrawItem::Path {
+                shape_id: Some(shape_id),
+                steps: cross,
+                fill_rule: FillRule::EvenOdd,
+                fill: None,
+                stroke: Some(white_stroke(1.15)),
+            });
+        }
+        DataGraphicIcon::Star => {
+            // Crisp gold 5-point vector star polygon.
+            let outer_r = r * 1.12;
+            let inner_r = r * 0.48;
+            let mut steps = Vec::with_capacity(11);
+            for i in 0..10 {
+                let ang = PI * 0.5 + (i as f64) * (PI / 5.0);
+                let rad = if i % 2 == 0 { outer_r } else { inner_r };
+                let px = cx + rad * ang.cos();
+                let py = cy + rad * ang.sin();
+                let st = if i == 0 {
+                    PathStep::MoveTo(px, py)
+                } else {
+                    PathStep::LineTo(px, py)
+                };
+                steps.push(apply_step(m_pt, st));
+            }
+            steps.push(PathStep::Close);
+            items.push(DrawItem::Path {
+                shape_id: Some(shape_id),
+                steps,
+                fill_rule: FillRule::NonZero,
+                fill: Some(DrawPaint::Solid(rgb(0xEA, 0xB3, 0x08))),
+                stroke: Some(DrawStroke {
+                    color: rgb(0xA1, 0x62, 0x07),
+                    width_pt: 0.75,
+                    cap: LineCap::Round,
+                    join: LineJoin::Round,
+                    miter_limit: 4.0,
+                    dash: DashPattern::Solid,
+                }),
+            });
+        }
+        DataGraphicIcon::ArrowUp => {
+            items.push(DrawItem::Path {
+                shape_id: Some(shape_id),
+                steps: local_circle_steps(cx, cy, r, m_pt),
+                fill_rule: FillRule::NonZero,
+                fill: Some(DrawPaint::Solid(rgb(0x16, 0xA3, 0x4A))),
+                stroke: Some(white_stroke(0.75)),
+            });
+            let arrow = vec![
+                apply_step(m_pt, PathStep::MoveTo(cx, cy - r * 0.44)),
+                apply_step(m_pt, PathStep::LineTo(cx, cy + r * 0.44)),
+                apply_step(m_pt, PathStep::MoveTo(cx - r * 0.36, cy + r * 0.10)),
+                apply_step(m_pt, PathStep::LineTo(cx, cy + r * 0.46)),
+                apply_step(m_pt, PathStep::LineTo(cx + r * 0.36, cy + r * 0.10)),
+            ];
+            items.push(DrawItem::Path {
+                shape_id: Some(shape_id),
+                steps: arrow,
+                fill_rule: FillRule::EvenOdd,
+                fill: None,
+                stroke: Some(white_stroke(1.15)),
+            });
+        }
+        DataGraphicIcon::ArrowDown => {
+            items.push(DrawItem::Path {
+                shape_id: Some(shape_id),
+                steps: local_circle_steps(cx, cy, r, m_pt),
+                fill_rule: FillRule::NonZero,
+                fill: Some(DrawPaint::Solid(rgb(0xDC, 0x26, 0x26))),
+                stroke: Some(white_stroke(0.75)),
+            });
+            let arrow = vec![
+                apply_step(m_pt, PathStep::MoveTo(cx, cy + r * 0.44)),
+                apply_step(m_pt, PathStep::LineTo(cx, cy - r * 0.44)),
+                apply_step(m_pt, PathStep::MoveTo(cx - r * 0.36, cy - r * 0.10)),
+                apply_step(m_pt, PathStep::LineTo(cx, cy - r * 0.46)),
+                apply_step(m_pt, PathStep::LineTo(cx + r * 0.36, cy - r * 0.10)),
+            ];
+            items.push(DrawItem::Path {
+                shape_id: Some(shape_id),
+                steps: arrow,
+                fill_rule: FillRule::EvenOdd,
+                fill: None,
+                stroke: Some(white_stroke(1.15)),
+            });
+        }
+    }
+    let mut checked = Vec::with_capacity(items.len());
+    for item in items {
+        push_checked_overlay(&mut checked, item);
+    }
+    checked
+}
+
+// ── Atomic Undoable Data Graphic Builder Helpers ─────────────────────────────
+
+/// Attaches a [`DataGraphicRule::DataBar`] overlay rule to `shape_id` on `doc.pages[page_idx]`.
+pub fn attach_data_bar_ops(
+    doc: &Diagram,
+    page_idx: usize,
+    shape_id: ShapeId,
+    prop: impl Into<String>,
+    min: f64,
+    max: f64,
+    color: Color,
+) -> Result<Vec<DiagramOp>, String> {
+    let prop = prop.into();
+    validate_prop_name(&prop)?;
+    if !min.is_finite()
+        || !max.is_finite()
+        || min.abs() > MAX_COORD
+        || max.abs() > MAX_COORD
+        || !(max > min)
+    {
+        return Err("data bar bounds must be finite, within MAX_COORD, and satisfy max > min".into());
+    }
+    attach_data_graphic_rule_ops(
+        doc,
+        page_idx,
+        shape_id,
+        DataGraphicRule::DataBar { prop, min, max, color },
+    )
+}
+
+/// Attaches a [`DataGraphicRule::IconSet`] overlay rule to `shape_id` on `doc.pages[page_idx]`.
+pub fn attach_icon_set_ops(
+    doc: &Diagram,
+    page_idx: usize,
+    shape_id: ShapeId,
+    prop: impl Into<String>,
+    thresholds: Vec<f64>,
+) -> Result<Vec<DiagramOp>, String> {
+    let prop = prop.into();
+    validate_prop_name(&prop)?;
+    if thresholds.len() > MAX_DATA_GRAPHIC_RULES {
+        return Err("too many icon set thresholds".into());
+    }
+    if thresholds.iter().any(|t| !t.is_finite() || t.abs() > MAX_COORD) {
+        return Err("icon set thresholds must be finite and within MAX_COORD".into());
+    }
+    attach_data_graphic_rule_ops(
+        doc,
+        page_idx,
+        shape_id,
+        DataGraphicRule::IconSet { prop, thresholds },
+    )
+}
+
+/// Attaches a [`DataGraphicRule::TextCallout`] pill-badge rule to `shape_id` on `doc.pages[page_idx]`.
+pub fn attach_text_callout_ops(
+    doc: &Diagram,
+    page_idx: usize,
+    shape_id: ShapeId,
+    prop: impl Into<String>,
+    label: impl Into<String>,
+) -> Result<Vec<DiagramOp>, String> {
+    let prop = prop.into();
+    let label = label.into();
+    validate_prop_name(&prop)?;
+    if label.len() > MAX_NAME_BYTES {
+        return Err("text callout label exceeds MAX_NAME_BYTES".into());
+    }
+    attach_data_graphic_rule_ops(
+        doc,
+        page_idx,
+        shape_id,
+        DataGraphicRule::TextCallout { prop, label },
+    )
+}
+
+/// Attaches a [`DataGraphicRule::ColorByValue`] rule to `shape_id` on `doc.pages[page_idx]`.
+pub fn attach_color_by_value_ops(
+    doc: &Diagram,
+    page_idx: usize,
+    shape_id: ShapeId,
+    prop: impl Into<String>,
+    rules: Vec<(String, Color)>,
+) -> Result<Vec<DiagramOp>, String> {
+    let prop = prop.into();
+    validate_prop_name(&prop)?;
+    if rules.is_empty() {
+        return Err("color-by-value requires at least one rule".into());
+    }
+    if rules.len() > MAX_COLOR_RULES {
+        return Err("too many color-by-value entries".into());
+    }
+    if rules.iter().any(|(k, _)| k.len() > MAX_NAME_BYTES) {
+        return Err("color-by-value rule key exceeds MAX_NAME_BYTES".into());
+    }
+    attach_data_graphic_rule_ops(
+        doc,
+        page_idx,
+        shape_id,
+        DataGraphicRule::ColorByValue { prop, rules },
+    )
+}
+
+/// Clears all Data Graphic rules from `shape_id` on `doc.pages[page_idx]` as an atomic undoable op.
+pub fn clear_data_graphic_ops(
+    doc: &Diagram,
+    page_idx: usize,
+    shape_id: ShapeId,
+) -> Result<Vec<DiagramOp>, String> {
+    let page = doc
+        .pages
+        .get(page_idx)
+        .ok_or_else(|| format!("page index {page_idx} out of range"))?;
+    let shape = page
+        .shape(shape_id)
+        .ok_or_else(|| format!("shape {shape_id} not found on page"))?;
+    if shape.data_graphic.is_none() {
+        return Ok(Vec::new());
+    }
+    let mut updated = shape.clone();
+    updated.data_graphic = None;
+    Ok(vec![DiagramOp::SetShape {
+        page_id: page.id,
+        shape: Box::new(updated),
+    }])
+}
+
+fn validate_prop_name(prop: &str) -> Result<(), String> {
+    if prop.len() > MAX_NAME_BYTES || prop.trim().is_empty() {
+        return Err("property name must be non-empty and within MAX_NAME_BYTES".into());
+    }
+    Ok(())
+}
+
+fn attach_data_graphic_rule_ops(
+    doc: &Diagram,
+    page_idx: usize,
+    shape_id: ShapeId,
+    rule: DataGraphicRule,
+) -> Result<Vec<DiagramOp>, String> {
+    let page = doc
+        .pages
+        .get(page_idx)
+        .ok_or_else(|| format!("page index {page_idx} out of range"))?;
+    let shape = page
+        .shape(shape_id)
+        .ok_or_else(|| format!("shape {shape_id} not found on page"))?;
+    let mut updated = shape.clone();
+    let dg = updated.data_graphic.get_or_insert_with(DataGraphic::default);
+    if dg.rules.len() >= MAX_DATA_GRAPHIC_RULES {
+        return Err("shape reached MAX_DATA_GRAPHIC_RULES".into());
+    }
+    dg.rules.push(rule);
+    Ok(vec![DiagramOp::SetShape {
+        page_id: page.id,
+        shape: Box::new(updated),
+    }])
+}
+
+fn evaluate_color_by_value(raw_val: &str, rules: &[(String, Color)]) -> Option<Color> {
+    let val_trim = raw_val.trim();
+    let val_num = parse_numeric_prop(val_trim);
+    let mut wildcard_fallback: Option<Color> = None;
+
+    for (expected, col) in rules.iter().take(MAX_COLOR_RULES) {
+        let exp = expected.trim();
+        if exp == "*" || exp.eq_ignore_ascii_case("default") {
+            if wildcard_fallback.is_none() {
+                wildcard_fallback = Some(*col);
+            }
+            continue;
+        }
+        if val_trim.eq_ignore_ascii_case(exp) {
+            return Some(*col);
+        }
+        if let Some(v) = val_num {
+            if let Some(rhs) = exp.strip_prefix(">=").and_then(parse_numeric_prop) {
+                if v >= rhs {
+                    return Some(*col);
+                }
+                continue;
+            }
+            if let Some(rhs) = exp.strip_prefix("<=").and_then(parse_numeric_prop) {
+                if v <= rhs {
+                    return Some(*col);
+                }
+                continue;
+            }
+            if let Some(rhs) = exp.strip_prefix('>').and_then(parse_numeric_prop) {
+                if v > rhs {
+                    return Some(*col);
+                }
+                continue;
+            }
+            if let Some(rhs) = exp.strip_prefix('<').and_then(parse_numeric_prop) {
+                if v < rhs {
+                    return Some(*col);
+                }
+                continue;
+            }
+            if let Some(rhs) = exp
+                .strip_prefix("==")
+                .or_else(|| exp.strip_prefix('='))
+                .and_then(parse_numeric_prop)
+            {
+                if (v - rhs).abs() < 1e-9 {
+                    return Some(*col);
+                }
+                continue;
+            }
+            if let Some((lo_s, hi_s)) = exp.split_once("..=") {
+                if let (Some(lo), Some(hi)) = (parse_numeric_prop(lo_s), parse_numeric_prop(hi_s)) {
+                    if lo <= hi && v >= lo && v <= hi {
+                        return Some(*col);
+                    }
+                    continue;
+                }
+            }
+            if let Some((lo_s, hi_s)) = exp.split_once("..") {
+                if let (Some(lo), Some(hi)) = (parse_numeric_prop(lo_s), parse_numeric_prop(hi_s)) {
+                    if lo <= hi && v >= lo && v < hi {
+                        return Some(*col);
+                    }
+                    continue;
+                }
+            }
+            if let Some(exact) = parse_numeric_prop(exp) {
+                if (v - exact).abs() < 1e-9 {
+                    return Some(*col);
+                }
+            }
+        }
+    }
+    wildcard_fallback
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i >= max_chars {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn steps_within_bounds(steps: &[PathStep]) -> bool {
+    let ok = |v: f64| v.is_finite() && v.abs() <= MAX_COORD;
+    steps.iter().all(|&st| match st {
+        PathStep::MoveTo(x, y) | PathStep::LineTo(x, y) => ok(x) && ok(y),
+        PathStep::CubicTo(x1, y1, x2, y2, x3, y3) => {
+            ok(x1) && ok(y1) && ok(x2) && ok(y2) && ok(x3) && ok(y3)
+        }
+        PathStep::Close => true,
+    })
+}
+
+fn push_checked_overlay(out: &mut Vec<DrawItem>, item: DrawItem) {
+    let valid = match &item {
+        DrawItem::Path { steps, .. } => !steps.is_empty() && steps_within_bounds(steps),
+        DrawItem::Text { xf, .. } => xf.iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD),
+        _ => true,
+    };
+    if valid {
+        out.push(item);
+    }
 }
 
 fn lookup_shape_prop<'a>(shape: &'a Shape, prop_name: &str) -> Option<Cow<'a, str>> {
@@ -1140,7 +1712,41 @@ fn parse_numeric_prop(raw: &str) -> Option<f64> {
         .trim_start_matches(['$', '€', '£'])
         .trim_end_matches('%')
         .replace(',', "");
-    cleaned.parse::<f64>().ok().filter(|v| v.is_finite())
+    cleaned
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && v.abs() <= MAX_COORD)
+}
+
+fn local_rounded_rect_steps(
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    radius: f64,
+    m_pt: &Affine2D,
+) -> Vec<PathStep> {
+    let r = radius.clamp(0.0, (w * 0.5).min(h * 0.5));
+    if r <= 1e-5 {
+        return local_rect_steps(x, y, w, h, m_pt);
+    }
+    const K: f64 = 0.552_284_749_830_793_6;
+    let k = K * r;
+    let x1 = x + w;
+    let y1 = y + h;
+    let steps = [
+        PathStep::MoveTo(x + r, y),
+        PathStep::LineTo(x1 - r, y),
+        PathStep::CubicTo(x1 - r + k, y, x1, y + r - k, x1, y + r),
+        PathStep::LineTo(x1, y1 - r),
+        PathStep::CubicTo(x1, y1 - r + k, x1 - r + k, y1, x1 - r, y1),
+        PathStep::LineTo(x + r, y1),
+        PathStep::CubicTo(x + r - k, y1, x, y1 - r + k, x, y1 - r),
+        PathStep::LineTo(x, y + r),
+        PathStep::CubicTo(x, y + r - k, x + r - k, y, x + r, y),
+        PathStep::Close,
+    ];
+    steps.into_iter().map(|s| apply_step(m_pt, s)).collect()
 }
 
 fn local_rect_steps(x: f64, y: f64, w: f64, h: f64, m_pt: &Affine2D) -> Vec<PathStep> {
@@ -1235,7 +1841,16 @@ fn build_badge_text(
     }
     let lu_to_in = 1.0 / (PT_PER_IN * officina_text::LU as f64);
     let lu_to_local: Affine2D = [lu_to_in, 0.0, 0.0, -lu_to_in, x_in, y_in + h_in];
-    let text_xf = mul(m_pt, &lu_to_local);
+    let mut text_xf = mul(m_pt, &lu_to_local);
+    // Keep badge text un-mirrored even on flipped parent shapes (`flip_x ^ flip_y`).
+    if det(&text_xf) < 0.0 {
+        let w_lu = width_lu as f64;
+        let unmirror: Affine2D = [-1.0, 0.0, 0.0, 1.0, w_lu, 0.0];
+        text_xf = mul(&text_xf, &unmirror);
+    }
+    if !text_xf.iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD) {
+        return None;
+    }
     Some(DrawItem::Text {
         shape_id,
         xf: text_xf,
