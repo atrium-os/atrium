@@ -10,6 +10,7 @@ pub mod containers;
 pub mod dimension;
 pub mod draw;
 pub mod geom;
+pub mod hyperlinks;
 pub mod journal;
 pub mod jumps;
 pub mod layout;
@@ -28,5 +29,14 @@ pub mod swimlanes;
 pub mod templates;
 pub mod themes;
 pub mod units;
+pub mod validate;
 
+pub use hyperlinks::{
+    clear_shape_hyperlink_ops, is_safe_external_url, resolve_hyperlink, set_shape_hyperlink_ops,
+    HyperlinkTarget, MAX_HYPERLINK_BYTES,
+};
 pub use model::{CommentAuthor, CommentEntry, Diagram, Page, Shape, Stencil};
+pub use validate::{
+    fix_out_of_bounds_ops, validate_diagram, validate_page, RuleSet, Severity, ValidationIssue,
+    MAX_VALIDATION_ISSUES,
+};

@@ -1,9 +1,10 @@
-//! Clean-room Diagrams-as-Code serializers for Mermaid (`flowchart`) and Graphviz (`digraph`).
+//! Clean-room Diagrams-as-Code serializers for Mermaid (`flowchart`), Graphviz
+//! (`digraph`), and PlantUML (`@startuml`..`@enduml`).
 //!
 //! Exports a [`Diagram`] page deterministically to bounded, properly escaped UTF-8
-//! Mermaid or Graphviz DOT source, preserving:
-//! - Containers, Swimlanes, and Lists as nested subgraphs (`subgraph sg_<id>` / `subgraph cluster_<id>`),
-//! - Shape geometry and master hints (`rect`, `rounded`, `diamond`, `cylinder`, `circle`, `hexagon`),
+//! Mermaid, Graphviz DOT, or PlantUML source, preserving:
+//! - Containers, Swimlanes, and Lists as nested subgraphs/packages (`subgraph sg_<id>`, `subgraph cluster_<id>`, `package "..." as pkg_<id>`),
+//! - Shape geometry and master hints (`rect`, `rounded`, `diamond`, `cylinder`, `circle`, `hexagon`, plus PlantUML `component`/`database`/`actor`/`diamond`/`rectangle`),
 //! - Live `<fld>` text resolution via [`crate::shapesheet::resolve_shape_fields`],
 //! - Glued 1D connectors with arrow direction, dash style, line weight, colour, and labels,
 //! - Solid and gradient-start fills plus stroke colours.
@@ -102,6 +103,12 @@ pub fn export_page_dot_with_options(
     export_page_dot_bounded(doc, page_idx, opts, MAX_CODE_EXPORT_BYTES)
 }
 
+/// Exports `doc.pages[page_idx]` as a clean, deterministic PlantUML `@startuml`..`@enduml`
+/// string bounded to [`MAX_CODE_EXPORT_BYTES`].
+pub fn export_plantuml(doc: &Diagram, page_idx: usize) -> Result<String, String> {
+    export_plantuml_bounded(doc, page_idx, MAX_CODE_EXPORT_BYTES)
+}
+
 // ── Bounded UTF-8 output buffer ──────────────────────────────────────────────
 
 struct BoundedWriter {
@@ -148,10 +155,20 @@ enum NodeShapeKind {
     Hexagon,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlantUmlNodeKind {
+    Rectangle,
+    Component,
+    Database,
+    Actor,
+    Diamond,
+}
+
 #[derive(Debug, Clone)]
 struct ExportNode {
     label: String,
     kind: NodeShapeKind,
+    puml_kind: PlantUmlNodeKind,
     fill_rgb: Option<u32>,
     stroke_rgb: Option<u32>,
 }
@@ -477,11 +494,13 @@ fn extract_page_graph(doc: &Diagram, page_idx: usize) -> Option<PageGraph> {
             shape_to_target.insert(sid, sid);
         } else {
             let kind = classify_node_shape(doc, s);
+            let puml_kind = classify_plantuml_kind(doc, s, kind);
             nodes.insert(
                 sid,
                 ExportNode {
                     label,
                     kind,
+                    puml_kind,
                     fill_rgb,
                     stroke_rgb,
                 },
@@ -1086,6 +1105,288 @@ fn emit_dot_item(
             attrs.push(format!("color=\"{}\"", format_hex_rgb(stroke)));
         }
         let _ = w.push_str(&format!("{indent}n{id} [{}];\n", attrs.join(", ")));
+    }
+}
+
+// ── PlantUML serializer ──────────────────────────────────────────────────────
+
+fn classify_plantuml_kind(doc: &Diagram, shape: &Shape, kind: NodeShapeKind) -> PlantUmlNodeKind {
+    let master_name = shape
+        .master_id
+        .and_then(|mid| doc.master(mid))
+        .map(|m| m.name.as_str())
+        .unwrap_or("");
+    for candidate in [master_name, shape.name.as_str()] {
+        let lower = candidate.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            continue;
+        }
+        if lower.contains("actor") || lower.contains("person") || lower.contains("user") {
+            return PlantUmlNodeKind::Actor;
+        }
+        if lower.contains("database") || lower.contains("cylinder") || lower.contains("storage") {
+            return PlantUmlNodeKind::Database;
+        }
+        if lower.contains("api gateway")
+            || lower.contains("component")
+            || lower.contains("service")
+            || lower.contains("module")
+            || lower.contains("api")
+        {
+            return PlantUmlNodeKind::Component;
+        }
+        if lower.contains("decision") || lower.contains("diamond") || lower.contains("gateway") {
+            return PlantUmlNodeKind::Diamond;
+        }
+    }
+    match kind {
+        NodeShapeKind::Diamond => PlantUmlNodeKind::Diamond,
+        NodeShapeKind::Cylinder => PlantUmlNodeKind::Database,
+        _ => PlantUmlNodeKind::Rectangle,
+    }
+}
+
+/// Case-insensitively neutralizes embedded PlantUML terminator/preprocessor tokens
+/// (`@enduml`, `@startuml`, `!include`, `!pragma`, `!define`) inside label strings.
+fn neutralize_plantuml_directives(input: String) -> String {
+    const TOKENS: [&str; 5] = ["@enduml", "@startuml", "!include", "!pragma", "!define"];
+    let mut cur = input;
+    for tok in TOKENS {
+        let mut out = String::with_capacity(cur.len());
+        let mut pos = 0usize;
+        while pos < cur.len() {
+            let rem = &cur[pos..];
+            if rem.len() >= tok.len()
+                && rem.is_char_boundary(tok.len())
+                && rem[..tok.len()].eq_ignore_ascii_case(tok)
+            {
+                // Split the leading sigil (`@` or `!`) from the keyword with a space.
+                out.push_str(&rem[..1]);
+                out.push(' ');
+                out.push_str(&rem[1..tok.len()]);
+                pos += tok.len();
+            } else if let Some(ch) = rem.chars().next() {
+                out.push(ch);
+                pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        cur = out;
+    }
+    cur
+}
+
+/// Sanitizes a PlantUML double-quoted label (`"..."`), collapsing raw newlines to `\\n`,
+/// neutralizing quotes, backslashes, control characters, and directive tokens.
+fn escape_plantuml_quoted(raw: &str) -> String {
+    let clipped = clip_utf8(raw, MAX_LABEL_BYTES);
+    let mut out = String::with_capacity(clipped.len());
+    let mut chars = clipped.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push_str("\\n");
+            }
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push(' '),
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    neutralize_plantuml_directives(out).replace("/'", "/ '")
+}
+
+/// Sanitizes a single-line PlantUML edge label (`a --> b : label`).
+fn escape_plantuml_edge_label(raw: &str) -> String {
+    let clipped = clip_utf8(raw, MAX_LABEL_BYTES);
+    let mut out = String::with_capacity(clipped.len());
+    let mut chars = clipped.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push_str("\\n");
+            }
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    neutralize_plantuml_directives(out).replace("/'", "/ '")
+}
+
+fn export_plantuml_bounded(
+    doc: &Diagram,
+    page_idx: usize,
+    max_bytes: usize,
+) -> Result<String, String> {
+    if page_idx >= doc.pages.len() {
+        return Err(format!("page index {page_idx} out of bounds"));
+    }
+    let Some(graph) = extract_page_graph(doc, page_idx) else {
+        return Err(format!("page index {page_idx} out of bounds"));
+    };
+
+    const HEADER: &str = "@startuml\n";
+    const FOOTER: &str = "@enduml\n";
+    if max_bytes < HEADER.len() + FOOTER.len() {
+        return Err(format!(
+            "PlantUML output limit {max_bytes} too small for header/footer"
+        ));
+    }
+
+    // Reserve footer bytes so even truncated output always closes cleanly with `@enduml\n`.
+    let body_limit = max_bytes - FOOTER.len();
+    let mut w = BoundedWriter::new(body_limit);
+    let _ = w.push_str(HEADER);
+
+    let mut emitted_nodes: BTreeSet<ShapeId> = BTreeSet::new();
+    let mut emitted_containers: BTreeSet<ShapeId> = BTreeSet::new();
+
+    for &root_id in &graph.roots {
+        if w.truncated {
+            break;
+        }
+        emit_plantuml_item(
+            &graph,
+            root_id,
+            0,
+            &mut emitted_nodes,
+            &mut emitted_containers,
+            &mut w,
+        );
+    }
+
+    for edge in &graph.edges {
+        if w.truncated {
+            break;
+        }
+        let src_ref = plantuml_endpoint_ref(&graph, edge.src, &emitted_nodes, &emitted_containers);
+        let dst_ref = plantuml_endpoint_ref(&graph, edge.dst, &emitted_nodes, &emitted_containers);
+        let (Some(src_name), Some(dst_name)) = (src_ref, dst_ref) else {
+            continue;
+        };
+
+        let arrow = if edge.has_begin && edge.has_end {
+            if edge.is_dashed { "<..>" } else { "<-->" }
+        } else if !edge.has_begin && !edge.has_end {
+            if edge.is_dashed { ".." } else { "--" }
+        } else if edge.has_begin && !edge.has_end {
+            if edge.is_dashed { "<.." } else { "<--" }
+        } else if edge.is_dashed {
+            "..>"
+        } else {
+            "-->"
+        };
+
+        let line = if edge.label.is_empty() {
+            format!("{src_name} {arrow} {dst_name}\n")
+        } else {
+            let esc = escape_plantuml_edge_label(&edge.label);
+            format!("{src_name} {arrow} {dst_name} : {esc}\n")
+        };
+        w.push_str(&line);
+    }
+
+    let mut out = w.finish();
+    out.push_str(FOOTER);
+    Ok(out)
+}
+
+fn plantuml_endpoint_ref(
+    graph: &PageGraph,
+    id: ShapeId,
+    emitted_nodes: &BTreeSet<ShapeId>,
+    emitted_containers: &BTreeSet<ShapeId>,
+) -> Option<String> {
+    if emitted_nodes.contains(&id) && graph.nodes.contains_key(&id) {
+        Some(format!("n{id}"))
+    } else if emitted_containers.contains(&id) && graph.containers.contains_key(&id) {
+        Some(format!("pkg_{id}"))
+    } else {
+        None
+    }
+}
+
+fn emit_plantuml_item(
+    graph: &PageGraph,
+    id: ShapeId,
+    indent_level: usize,
+    emitted_nodes: &mut BTreeSet<ShapeId>,
+    emitted_containers: &mut BTreeSet<ShapeId>,
+    w: &mut BoundedWriter,
+) {
+    if w.truncated || indent_level > MAX_GROUP_DEPTH + 1 {
+        return;
+    }
+    let indent = "    ".repeat(indent_level);
+    if let Some(c) = graph.containers.get(&id) {
+        if !emitted_containers.insert(id) {
+            return;
+        }
+        let title = escape_plantuml_quoted(&c.title);
+        let close = format!("{indent}}}\n");
+        let open = format!("{indent}package \"{title}\" as pkg_{id} {{\n");
+        // Ensure we have room for at least the opening and closing lines of the package.
+        if w.buf.len().saturating_add(open.len()).saturating_add(close.len()) > w.limit {
+            w.truncated = true;
+            return;
+        }
+        if !w.push_str(&open) {
+            return;
+        }
+        // Temporarily reserve `close.len()` while emitting children so the package always closes cleanly.
+        let saved_limit = w.limit;
+        w.limit = saved_limit.saturating_sub(close.len());
+        for &child_id in &c.children {
+            if w.truncated {
+                break;
+            }
+            emit_plantuml_item(
+                graph,
+                child_id,
+                indent_level + 1,
+                emitted_nodes,
+                emitted_containers,
+                w,
+            );
+        }
+        let was_truncated = w.truncated;
+        w.limit = saved_limit;
+        w.truncated = false;
+        let _ = w.push_str(&close);
+        if was_truncated {
+            w.truncated = true;
+        }
+        return;
+    }
+    if let Some(node) = graph.nodes.get(&id) {
+        if !emitted_nodes.insert(id) {
+            return;
+        }
+        let kw = match node.puml_kind {
+            PlantUmlNodeKind::Rectangle => "rectangle",
+            PlantUmlNodeKind::Component => "component",
+            PlantUmlNodeKind::Database => "database",
+            PlantUmlNodeKind::Actor => "actor",
+            PlantUmlNodeKind::Diamond => "diamond",
+        };
+        let label = escape_plantuml_quoted(&node.label);
+        let color_suffix = node
+            .fill_rgb
+            .map(|rgb| format!(" {}", format_hex_rgb(rgb)))
+            .unwrap_or_default();
+        let line = format!("{indent}{kw} \"{label}\" as n{id}{color_suffix}\n");
+        let _ = w.push_str(&line);
     }
 }
 

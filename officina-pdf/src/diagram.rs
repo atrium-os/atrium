@@ -22,18 +22,27 @@
 //!   Image XObjects supporting caller-supplied RGBA8 buffers without linking
 //!   any image decoder when `default-features = false`.
 
+use std::collections::{BTreeSet, HashMap};
 use std::io::{self, Write};
 
 use folium_content::ops::Op;
 use folium_content::{Cap, Join};
+use folium_syntax::write::{array, dict, int, name, nums, reference, text_string};
+use folium_syntax::{Object, Ref};
+use officina_diagram::comments::{comment_anchor_in, find_author, page_comments};
 use officina_diagram::draw::{dash_lengths_pt, draw_page, DrawItem, DrawOptions, DrawPaint, DrawStroke};
 use officina_diagram::geom::{apply, mul, Affine2D, FillRule, PathStep};
-use officina_diagram::model::{Diagram, LineCap, LineJoin, MediaId, Rgba};
+use officina_diagram::hyperlinks::{resolve_hyperlink, HyperlinkTarget};
+use officina_diagram::model::{
+    Diagram, LineCap, LineJoin, MediaId, Page as DiagramPage, Rgba, ShapeId, ShapeKind,
+    MAX_COMMENTS_PER_PAGE, MAX_COMMENT_BYTES, MAX_GROUP_DEPTH, MAX_NAME_BYTES, MAX_SHAPES_PER_PAGE,
+};
+use officina_diagram::routing::shape_page_aabb;
 use officina_diagram::units::PT_PER_IN;
 use officina_text::layout::{Fonts, PinnedFonts};
 use officina_text::LU;
 
-use crate::out::{Page, Pdf};
+use crate::out::{FinishMeta, OutlineEntry, Page, Pdf};
 use crate::{FontFiles, Stats};
 
 /// Maximum number of poster tiles emitted for a single diagram page.
@@ -55,6 +64,15 @@ const MAX_DIAGRAM_PT: f64 = 1_000_000.0;
 
 /// Maximum nested `PushGroup` stack depth tracked during PDF emission.
 const MAX_GROUP_STACK: usize = 64;
+
+/// Hard ceiling on link annotations emitted per PDF page.
+const MAX_LINK_ANNOTS_PER_PAGE: usize = 4_096;
+
+/// Maximum hyperlinks emitted for a single shape.
+const MAX_HYPERLINKS_PER_SHAPE: usize = 16;
+
+/// Sticky note icon width/height in PDF points for `/Annot /Subtype /Text`.
+const COMMENT_NOTE_SIZE_PT: f64 = 18.0;
 
 /// Scaling and sheet-layout mode for diagram PDF export.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -100,6 +118,9 @@ pub struct DiagramPdfOptions {
     pub page_fill: Option<Rgba>,
     /// Optional 0-based page indices into `doc.pages` to export (`None` = all eligible).
     pub page_indices: Option<Vec<usize>>,
+    /// Emit review comments as PDF `/Annot /Subtype /Text` sticky notes. Defaults
+    /// to `false` so standard print/PDF exports remain comment-free.
+    pub include_comments: bool,
 }
 
 impl Default for DiagramPdfOptions {
@@ -111,7 +132,16 @@ impl Default for DiagramPdfOptions {
             for_print: true,
             page_fill: Some(officina_diagram::model::rgb(255, 255, 255)),
             page_indices: None,
+            include_comments: false,
         }
+    }
+}
+
+impl DiagramPdfOptions {
+    /// Builder helper toggling PDF `/Annot /Subtype /Text` review comment sticky notes.
+    pub fn with_comments(mut self, include_comments: bool) -> Self {
+        self.include_comments = include_comments;
+        self
     }
 }
 
@@ -204,24 +234,42 @@ where
         }
     }
 
+    // Pre-reserve the first PDF page object reference for each exported diagram
+    // page so internal `/Dest` links work in both forward and backward directions.
+    let mut page_first_ref: HashMap<usize, Ref> = HashMap::with_capacity(pages_to_export.len());
+    for &page_idx in &pages_to_export {
+        page_first_ref.entry(page_idx).or_insert_with(|| pdf.reserve_page());
+    }
+
     let draw_opts = DrawOptions {
         for_print: opts.for_print,
         include_background: true,
         page_fill: opts.page_fill,
     };
 
+    let mut outlines: Vec<OutlineEntry> = Vec::with_capacity(pages_to_export.len());
+    let mut claimed_page_refs: BTreeSet<usize> = BTreeSet::new();
     let total = pages_to_export.len();
     for (done, &page_idx) in pages_to_export.iter().enumerate() {
         let dpage = &doc.pages[page_idx];
         let dw = sanitize_diagram_pt(dpage.width_in * PT_PER_IN, 11.0 * PT_PER_IN);
         let dh = sanitize_diagram_pt(dpage.height_in * PT_PER_IN, 8.5 * PT_PER_IN);
         let items = draw_page(doc, page_idx, fonts, &draw_opts);
+        let first_pdf_page_idx = pdf.stats.pages;
+        // Claim each pre-reserved page object Ref at most once so duplicate
+        // entries in `opts.page_indices` never emit duplicate indirect object IDs.
+        let first_ref = if claimed_page_refs.insert(page_idx) {
+            page_first_ref.get(&page_idx).copied()
+        } else {
+            None
+        };
 
-        match opts.scale {
+        let first_page_h = match opts.scale {
             ScaleMode::ActualSize => {
                 let pw = dw.clamp(1.0, MAX_MEDIA_PT);
                 let ph = dh.clamp(1.0, MAX_MEDIA_PT);
                 let base: Affine2D = [1.0, 0.0, 0.0, -1.0, 0.0, ph];
+                let clip = [0.0, 0.0, pw, ph];
                 let mut page = Page::default();
                 emit_clipped_scene(
                     &mut pdf,
@@ -230,12 +278,29 @@ where
                     &items,
                     &base,
                     1.0,
-                    [0.0, 0.0, pw, ph],
+                    clip,
                     None,
                     files,
                     &media_lookup,
                 )?;
-                pdf.end_page(page, pw, ph)?;
+                emit_page_annotations(
+                    &mut page,
+                    doc,
+                    dpage,
+                    dh,
+                    &base,
+                    clip,
+                    None,
+                    pw,
+                    ph,
+                    opts,
+                    &page_first_ref,
+                );
+                match first_ref {
+                    Some(r) => pdf.end_page_with_ref(r, page, pw, ph)?,
+                    None => pdf.end_page(page, pw, ph)?,
+                }
+                ph
             }
             ScaleMode::FitToPage { paper_w_pt, paper_h_pt, margin_pt } => {
                 let pw = sanitize_paper_pt(paper_w_pt, 612.0);
@@ -255,6 +320,7 @@ where
                 let oy_bottom = margin + (avail_h - scaled_h) * 0.5;
                 let oy_top = oy_bottom + scaled_h;
                 let base: Affine2D = [scale, 0.0, 0.0, -scale, ox, oy_top];
+                let clip = [ox, oy_bottom, scaled_w, scaled_h];
                 let mut page = Page::default();
                 emit_clipped_scene(
                     &mut pdf,
@@ -263,12 +329,29 @@ where
                     &items,
                     &base,
                     scale,
-                    [ox, oy_bottom, scaled_w, scaled_h],
+                    clip,
                     None,
                     files,
                     &media_lookup,
                 )?;
-                pdf.end_page(page, pw, ph)?;
+                emit_page_annotations(
+                    &mut page,
+                    doc,
+                    dpage,
+                    dh,
+                    &base,
+                    clip,
+                    None,
+                    pw,
+                    ph,
+                    opts,
+                    &page_first_ref,
+                );
+                match first_ref {
+                    Some(r) => pdf.end_page_with_ref(r, page, pw, ph)?,
+                    None => pdf.end_page(page, pw, ph)?,
+                }
+                ph
             }
             ScaleMode::PosterTile {
                 paper_w_pt,
@@ -298,6 +381,7 @@ where
                         let dst_bottom = dst_top - vis_h;
                         let base: Affine2D = [1.0, 0.0, 0.0, -1.0, margin - src_x, dst_top + src_y];
                         let cull = [src_x, src_y, src_x + vis_w, src_y + vis_h];
+                        let clip = [margin, dst_bottom, vis_w, vis_h];
                         let mut page = Page::default();
                         emit_clipped_scene(
                             &mut pdf,
@@ -306,11 +390,24 @@ where
                             &items,
                             &base,
                             1.0,
-                            [margin, dst_bottom, vis_w, vis_h],
+                            clip,
                             Some(cull),
                             files,
                             &media_lookup,
                         )?;
+                        emit_page_annotations(
+                            &mut page,
+                            doc,
+                            dpage,
+                            dh,
+                            &base,
+                            clip,
+                            Some(cull),
+                            pw,
+                            ph,
+                            opts,
+                            &page_first_ref,
+                        );
                         if cut_marks {
                             emit_cut_marks(
                                 &mut page.c,
@@ -320,11 +417,34 @@ where
                                 margin,
                             );
                         }
-                        pdf.end_page(page, pw, ph)?;
+                        if emitted == 0 {
+                            match first_ref {
+                                Some(r) => pdf.end_page_with_ref(r, page, pw, ph)?,
+                                None => pdf.end_page(page, pw, ph)?,
+                            }
+                        } else {
+                            pdf.end_page(page, pw, ph)?;
+                        }
                         emitted += 1;
                     }
                 }
+                ph
             }
+        };
+
+        if !dpage.is_background {
+            let clean_name = sanitize_pdf_text(&dpage.name, MAX_NAME_BYTES);
+            let outline_title = if clean_name.trim().is_empty() {
+                format!("Page-{}", page_idx + 1)
+            } else {
+                clean_name
+            };
+            outlines.push(OutlineEntry {
+                level: 1,
+                title: outline_title,
+                page_idx: first_pdf_page_idx,
+                y_pt: first_page_h,
+            });
         }
         progress(done + 1, total);
     }
@@ -340,7 +460,15 @@ where
     } else {
         opts.title.as_str()
     };
-    let (w, stats) = pdf.finish(files, title, "Atrium Diagram")?;
+    let (w, stats) = pdf.finish_with(
+        files,
+        &FinishMeta {
+            title,
+            creator: "Atrium Diagram",
+            outlines: &outlines,
+            ..Default::default()
+        },
+    )?;
     printed.stats = stats;
     Ok((w, printed))
 }
@@ -350,6 +478,227 @@ where
 pub fn print(doc: &Diagram, opts: &DiagramPdfOptions) -> io::Result<(Vec<u8>, DiagramPrinted)> {
     let fonts = PinnedFonts::new().map_err(io::Error::other)?;
     export(doc, opts, &fonts, &fonts, Vec::new(), &mut |_, _| {})
+}
+
+// ── Interactive PDF annotations (`/Link` & `/Text`) ──────────────────────────
+
+#[allow(clippy::too_many_arguments)]
+fn emit_page_annotations(
+    page: &mut Page,
+    doc: &Diagram,
+    dpage: &DiagramPage,
+    dh_pt: f64,
+    base: &Affine2D,
+    clip_pdf: [f64; 4],
+    cull_diagram: Option<[f64; 4]>,
+    pw: f64,
+    ph: f64,
+    opts: &DiagramPdfOptions,
+    page_first_ref: &HashMap<usize, Ref>,
+) {
+    let page_to_pt: Affine2D = [PT_PER_IN, 0.0, 0.0, -PT_PER_IN, 0.0, dh_pt];
+    let clip_x0 = clip_pdf[0];
+    let clip_y0 = clip_pdf[1];
+    let clip_x1 = clip_pdf[0] + clip_pdf[2].max(0.0);
+    let clip_y1 = clip_pdf[1] + clip_pdf[3].max(0.0);
+
+    // 1. Clickable `/Annot /Subtype /Link` annotations for shapes with valid hyperlinks.
+    let mut visible_ids: Vec<ShapeId> = Vec::new();
+    let mut seen: BTreeSet<ShapeId> = BTreeSet::new();
+    for &sid in dpage.top_level.iter().take(MAX_SHAPES_PER_PAGE) {
+        collect_annot_shapes(dpage, sid, opts.for_print, 0, &mut seen, &mut visible_ids);
+    }
+
+    let mut emitted_links = 0usize;
+    for sid in visible_ids {
+        if emitted_links >= MAX_LINK_ANNOTS_PER_PAGE {
+            break;
+        }
+        let Some(shape) = dpage.shape(sid) else {
+            continue;
+        };
+        if shape.hyperlinks.is_empty() {
+            continue;
+        }
+        let Some(aabb_in) = shape_page_aabb(dpage, sid) else {
+            continue;
+        };
+        if !aabb_in.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let (dx0, dy0) = apply(&page_to_pt, aabb_in[0], aabb_in[1]);
+        let (dx1, dy1) = apply(&page_to_pt, aabb_in[2], aabb_in[3]);
+        let dl_box = [dx0.min(dx1), dy0.min(dy1), dx0.max(dx1), dy0.max(dy1)];
+        if !dl_box.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        if let Some(cull) = cull_diagram {
+            if dl_box[2] < cull[0]
+                || dl_box[0] > cull[2]
+                || dl_box[3] < cull[1]
+                || dl_box[1] > cull[3]
+            {
+                continue;
+            }
+        }
+        let (px0, py0) = apply(base, dl_box[0], dl_box[1]);
+        let (px1, py1) = apply(base, dl_box[2], dl_box[3]);
+        if !px0.is_finite() || !py0.is_finite() || !px1.is_finite() || !py1.is_finite() {
+            continue;
+        }
+        let rx0 = px0.min(px1).clamp(clip_x0, clip_x1).clamp(0.0, pw);
+        let ry0 = py0.min(py1).clamp(clip_y0, clip_y1).clamp(0.0, ph);
+        let rx1 = px0.max(px1).clamp(clip_x0, clip_x1).clamp(0.0, pw);
+        let ry1 = py0.max(py1).clamp(clip_y0, clip_y1).clamp(0.0, ph);
+        if rx1 - rx0 <= 0.5 || ry1 - ry0 <= 0.5 {
+            continue;
+        }
+
+        for link in shape.hyperlinks.iter().take(MAX_HYPERLINKS_PER_SHAPE) {
+            if emitted_links >= MAX_LINK_ANNOTS_PER_PAGE {
+                break;
+            }
+            match resolve_hyperlink(doc, link) {
+                Some(HyperlinkTarget::InternalPage { page_idx: target_idx, .. }) => {
+                    if let Some(&target_ref) = page_first_ref.get(&target_idx) {
+                        page.push_annot(Object::Dict(dict([
+                            ("Type", name("Annot")),
+                            ("Subtype", name("Link")),
+                            ("Rect", nums(&[rx0, ry0, rx1, ry1])),
+                            ("Border", array([int(0), int(0), int(0)])),
+                            ("Dest", array([reference(target_ref), name("Fit")])),
+                        ])));
+                        emitted_links += 1;
+                    }
+                }
+                Some(HyperlinkTarget::ExternalUrl(url)) => {
+                    // `resolve_hyperlink` enforces strict `https://`/`http://`/`mailto:`
+                    // without whitespace/control chars (<= 4096 B); `folium_syntax::write`
+                    // escapes all PDF literal string delimiters (`(`, `)`, `\`, CR/LF).
+                    page.push_annot(Object::Dict(dict([
+                        ("Type", name("Annot")),
+                        ("Subtype", name("Link")),
+                        ("Rect", nums(&[rx0, ry0, rx1, ry1])),
+                        ("Border", array([int(0), int(0), int(0)])),
+                        (
+                            "A",
+                            Object::Dict(dict([
+                                ("S", name("URI")),
+                                ("URI", Object::String(url.as_bytes().into())),
+                            ])),
+                        ),
+                    ])));
+                    emitted_links += 1;
+                }
+                None => {}
+            }
+        }
+    }
+
+    // 2. Optional review comment sticky notes (`/Annot /Subtype /Text`) when opted in.
+    if opts.include_comments {
+        for comment in page_comments(doc, dpage.id)
+            .into_iter()
+            .take(MAX_COMMENTS_PER_PAGE)
+        {
+            let Some((ax_in, ay_in)) = comment_anchor_in(dpage, comment) else {
+                continue;
+            };
+            let (dx, dy) = apply(&page_to_pt, ax_in, ay_in);
+            if !dx.is_finite() || !dy.is_finite() {
+                continue;
+            }
+            if let Some(cull) = cull_diagram {
+                if dx < cull[0] || dx > cull[2] || dy < cull[1] || dy > cull[3] {
+                    continue;
+                }
+            }
+            let (px, py) = apply(base, dx, dy);
+            if !px.is_finite() || !py.is_finite() {
+                continue;
+            }
+            let sz = COMMENT_NOTE_SIZE_PT;
+            let x0 = px.clamp(0.0, (pw - sz).max(0.0));
+            let y1 = py.clamp(sz.min(ph), ph);
+            let x1 = (x0 + sz).min(pw);
+            let y0 = (y1 - sz).max(0.0);
+            if x1 - x0 <= 0.5 || y1 - y0 <= 0.5 {
+                continue;
+            }
+
+            let body = sanitize_pdf_text(&comment.text, MAX_COMMENT_BYTES);
+            let color = if comment.resolved {
+                [0.09, 0.64, 0.29]
+            } else {
+                [0.96, 0.62, 0.04]
+            };
+            let mut note = dict([
+                ("Type", name("Annot")),
+                ("Subtype", name("Text")),
+                ("Rect", nums(&[x0, y0, x1, y1])),
+                ("Name", name("Comment")),
+                ("Open", Object::Bool(false)),
+                ("F", int(4)),
+                ("C", nums(&color)),
+                ("Contents", text_string(&body)),
+            ]);
+            if let Some(author) = find_author(doc, comment.author_id) {
+                let author_name = sanitize_pdf_text(&author.name, MAX_NAME_BYTES);
+                if !author_name.is_empty() {
+                    note.insert("T", text_string(&author_name));
+                }
+            }
+            page.push_annot(Object::Dict(note));
+        }
+    }
+}
+
+fn collect_annot_shapes(
+    page: &DiagramPage,
+    sid: ShapeId,
+    for_print: bool,
+    depth: usize,
+    seen: &mut BTreeSet<ShapeId>,
+    out: &mut Vec<ShapeId>,
+) {
+    if depth > MAX_GROUP_DEPTH || out.len() >= MAX_SHAPES_PER_PAGE || !seen.insert(sid) {
+        return;
+    }
+    let Some(s) = page.shape(sid) else {
+        return;
+    };
+    if s.kind == ShapeKind::Guide {
+        return;
+    }
+    let (visible, print, ..) = page.effective_layer_state(&s.layer_members);
+    if !visible || (for_print && !print) {
+        return;
+    }
+    out.push(sid);
+    if s.kind == ShapeKind::Group {
+        for &cid in &s.children {
+            collect_annot_shapes(page, cid, for_print, depth + 1, seen, out);
+        }
+    }
+}
+
+/// Strips disallowed control characters (preserving `\n` and `\t`) and clips to `max_bytes`
+/// on a valid UTF-8 character boundary.
+fn sanitize_pdf_text(raw: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_bytes));
+    for ch in raw.chars() {
+        let mapped = match ch {
+            '\r' => continue,
+            '\n' | '\t' => ch,
+            c if c.is_control() => continue,
+            c => c,
+        };
+        if out.len().saturating_add(mapped.len_utf8()) > max_bytes {
+            break;
+        }
+        out.push(mapped);
+    }
+    out
 }
 
 // ── Layout & geometry helpers ────────────────────────────────────────────────
@@ -1761,5 +2110,255 @@ mod tests {
         assert_eq!(px(&rendered[0], 324, 108), [255, 255, 255], "radial gradient donut hole stays white");
         let rad_ring = px(&rendered[0], 270, 108);
         assert!(rad_ring != [255, 255, 255], "radial donut ring is painted: {rad_ring:?}");
+    }
+
+    #[test]
+    fn interactive_pdf_emits_outlines_internal_dest_and_escaped_external_links() {
+        use officina_diagram::model::Hyperlink;
+
+        let fonts = PinnedFonts::new().unwrap();
+        let mut d = Diagram::new();
+        d.pages[0].name = "Overview (Main)".into();
+        d.pages[0].width_in = 8.0;
+        d.pages[0].height_in = 6.0;
+
+        // Background page should NOT appear in `/Outlines` when skipped.
+        let mut bg = DiagPage::new(2, "Master Background");
+        bg.is_background = true;
+        d.pages.push(bg);
+
+        let mut p2 = DiagPage::new(3, "Details — Architecture");
+        p2.width_in = 8.0;
+        p2.height_in = 6.0;
+
+        // Page 1 shape 10: internal forward link to Page 2 (`Details — Architecture`).
+        let mut s_internal = Shape::new_rect(10, 1.0, 3.0, 2.0, 1.0);
+        s_internal.hyperlinks.push(Hyperlink {
+            name: "Row_1".into(),
+            description: "Go to details".into(),
+            address: String::new(),
+            sub_address: "details — architecture".into(),
+            new_window: false,
+        });
+        d.pages[0].add_shape(s_internal);
+
+        // Page 1 shape 11: safe external HTTPS URL with parentheses (must be PDF-escaped!).
+        let mut s_ext = Shape::new_rect(11, 4.0, 3.0, 2.0, 1.0);
+        s_ext.hyperlinks.push(Hyperlink {
+            name: "Row_1".into(),
+            description: "Wiki".into(),
+            address: "https://en.wikipedia.org/wiki/Rust_(lang)".into(),
+            sub_address: String::new(),
+            new_window: false,
+        });
+        d.pages[0].add_shape(s_ext);
+
+        // Page 1 shape 12: safe mailto link.
+        let mut s_mail = Shape::new_rect(12, 1.0, 1.0, 2.0, 1.0);
+        s_mail.hyperlinks.push(Hyperlink {
+            name: "Row_1".into(),
+            description: "Contact".into(),
+            address: "mailto:team@example.org".into(),
+            sub_address: String::new(),
+            new_window: false,
+        });
+        d.pages[0].add_shape(s_mail);
+
+        // Page 2 shape 20: backward internal link to Page 1.
+        let mut s_back = Shape::new_rect(20, 1.0, 1.0, 2.0, 1.0);
+        s_back.hyperlinks.push(Hyperlink {
+            name: "Row_1".into(),
+            description: "Back".into(),
+            address: String::new(),
+            sub_address: "Overview (Main)".into(),
+            new_window: false,
+        });
+        p2.add_shape(s_back);
+        d.pages.push(p2);
+
+        let (pdf, printed) =
+            export(&d, &DiagramPdfOptions::default(), &fonts, &fonts, Vec::new(), &mut |_, _| {})
+                .unwrap();
+        assert_eq!(printed.stats.pages, 2);
+        assert_eq!(printed.stats.links, 4, "2 internal + 2 external links counted");
+
+        let raw = String::from_utf8_lossy(&pdf);
+        // Document Outline referenced from Catalog with both foreground pages and escaped parens.
+        assert!(raw.contains("/Type /Outlines"), "Outlines dict present");
+        assert!(raw.contains("/PageMode /UseOutlines"), "Catalog sets PageMode");
+        assert!(raw.contains("Overview \\(Main\\)"), "Outline title parens PDF-escaped");
+        assert!(!raw.contains("Master Background"), "Skipped background page absent from Outlines");
+
+        // Internal page links emit `/Dest [<ref> 0 R /Fit]`.
+        assert!(raw.contains("/Subtype /Link"), "Link annotations emitted");
+        assert!(raw.contains("0 R /Fit]"), "Internal page /Dest [... /Fit] emitted");
+
+        // External links emit `/A << /S /URI /URI (...) >>` with escaped parens.
+        assert!(
+            raw.contains("/URI (https://en.wikipedia.org/wiki/Rust_\\(lang\\))"),
+            "External URI parens escaped cleanly"
+        );
+        assert!(raw.contains("/URI (mailto:team@example.org)"), "mailto URI emitted");
+
+        // Verify structural validity & `/Outlines` with `folium-doc`.
+        let fdoc = PdfDoc::open(Box::new(SyntaxBytes(Arc::from(pdf.as_slice()))), b"").unwrap();
+        assert_eq!(fdoc.page_count(), 2);
+        let ol = fdoc.outline();
+        assert_eq!(ol.len(), 2, "2 foreground page outline entries");
+        assert_eq!(ol[0].title, "Overview (Main)");
+        assert_eq!(ol[1].title, "Details — Architecture");
+        let p0 = fdoc.page(0).unwrap();
+        let annots = fdoc.syntax.resolve(p0.dict.get("Annots").unwrap()).unwrap();
+        let arr = annots.as_array().unwrap();
+        assert_eq!(arr.len(), 3, "page 0 has 3 link annotations");
+    }
+
+    #[test]
+    fn interactive_pdf_refuses_hostile_urls_and_injection_attempts() {
+        use officina_diagram::model::Hyperlink;
+
+        let fonts = PinnedFonts::new().unwrap();
+        let mut d = Diagram::new();
+        d.pages[0].width_in = 8.0;
+        d.pages[0].height_in = 6.0;
+
+        let hostile = [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,<script>alert(1)</script>",
+            "https://example.com/a) >> /S /JavaScript /JS (alert(1)",
+            "https://example.com/line\n/S /JavaScript",
+            "https://example.com/cr\r/S /JavaScript",
+        ];
+        for (i, url) in hostile.iter().enumerate() {
+            let mut s = Shape::new_rect(10 + i as u32, 0.5 + i as f64, 2.0, 0.8, 0.8);
+            s.hyperlinks.push(Hyperlink {
+                name: "Row_1".into(),
+                description: "Evil".into(),
+                address: (*url).into(),
+                sub_address: String::new(),
+                new_window: false,
+            });
+            d.pages[0].add_shape(s);
+        }
+
+        // Also test a valid URL containing no whitespace but hostile-looking parens/brackets:
+        // must be strictly PDF-string-escaped so it cannot break out of `(...)`.
+        let mut s_tricky = Shape::new_rect(99, 0.5, 0.5, 1.0, 1.0);
+        s_tricky.hyperlinks.push(Hyperlink {
+            name: "Row_1".into(),
+            description: "Tricky".into(),
+            address: "https://example.com/a)>>/S/JavaScript".into(),
+            sub_address: String::new(),
+            new_window: false,
+        });
+        d.pages[0].add_shape(s_tricky);
+
+        let (pdf, printed) =
+            export(&d, &DiagramPdfOptions::default(), &fonts, &fonts, Vec::new(), &mut |_, _| {})
+                .unwrap();
+        assert_eq!(printed.stats.links, 1, "only the 1 valid non-whitespace HTTPS link emitted");
+        let raw = String::from_utf8_lossy(&pdf);
+        assert!(!raw.contains("javascript:"), "javascript: refused");
+        assert!(!raw.contains("file:///"), "file: refused");
+        assert!(!raw.contains("data:text/html"), "data: refused");
+        assert!(
+            raw.contains("/URI (https://example.com/a\\)>>/S/JavaScript)"),
+            "tricky paren is escaped inside PDF literal string"
+        );
+        // Confirm PDF parses cleanly with zero syntax corruption.
+        let fdoc = PdfDoc::open(Box::new(SyntaxBytes(Arc::from(pdf.as_slice()))), b"").unwrap();
+        assert_eq!(fdoc.page_count(), 1);
+    }
+
+    #[test]
+    fn interactive_pdf_comments_opt_in_default_false_vs_true() {
+        use officina_diagram::model::{CommentAuthor, CommentEntry};
+
+        let fonts = PinnedFonts::new().unwrap();
+        let mut d = Diagram::new();
+        d.pages[0].width_in = 8.0;
+        d.pages[0].height_in = 6.0;
+        d.pages[0].add_shape(Shape::new_rect(10, 2.0, 2.0, 2.0, 1.0));
+        d.comment_authors.push(CommentAuthor {
+            id: 1,
+            name: "Reviewer (QA)".into(),
+            initials: "RQ".into(),
+        });
+        d.comments.push(CommentEntry {
+            id: 1,
+            page_id: d.pages[0].id,
+            shape_id: Some(10),
+            author_id: 1,
+            x_in: 2.0,
+            y_in: 3.0,
+            date_iso: "2026-12-02T12:00:00Z".into(),
+            text: "Check (alignment) & \\escape\\ cleanly".into(),
+            resolved: false,
+        });
+
+        // Default (`include_comments: false`): standard print stays comment-free!
+        let (pdf_default, _) =
+            export(&d, &DiagramPdfOptions::default(), &fonts, &fonts, Vec::new(), &mut |_, _| {})
+                .unwrap();
+        let raw_default = String::from_utf8_lossy(&pdf_default);
+        assert!(!raw_default.contains("/Subtype /Text"), "default print omits comment notes");
+        assert!(!raw_default.contains("Check \\(alignment\\)"), "comment body omitted by default");
+
+        // Opt-in (`with_comments(true)`): emits `/Annot /Subtype /Text` sticky notes!
+        let opts_comments = DiagramPdfOptions::default().with_comments(true);
+        let (pdf_notes, printed_notes) =
+            export(&d, &opts_comments, &fonts, &fonts, Vec::new(), &mut |_, _| {}).unwrap();
+        assert_eq!(printed_notes.stats.links, 0, "sticky notes do not inflate link count");
+        let raw_notes = String::from_utf8_lossy(&pdf_notes);
+        assert!(raw_notes.contains("/Subtype /Text"), "sticky note annotation emitted");
+        assert!(raw_notes.contains("/Name /Comment"), "Comment icon set");
+        assert!(
+            raw_notes.contains("Check \\(alignment\\) & \\\\escape\\\\ cleanly"),
+            "comment contents properly PDF-escaped"
+        );
+        assert!(
+            raw_notes.contains("Reviewer \\(QA\\)"),
+            "comment author properly PDF-escaped"
+        );
+
+        let parsed = PdfDoc::open(Box::new(SyntaxBytes(Arc::from(pdf_notes.as_slice()))), b"").unwrap();
+        let p0 = parsed.page(0).unwrap();
+        let annots = parsed.syntax.resolve(p0.dict.get("Annots").unwrap()).unwrap();
+        assert_eq!(annots.as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn duplicate_page_indices_emit_distinct_valid_page_object_refs() {
+        use officina_diagram::model::Hyperlink;
+
+        let fonts = PinnedFonts::new().unwrap();
+        let mut d = Diagram::new();
+        d.pages[0].name = "Page-1".into();
+        d.pages[0].width_in = 6.0;
+        d.pages[0].height_in = 4.0;
+        let mut s = Shape::new_rect(10, 1.0, 1.0, 2.0, 1.0);
+        s.hyperlinks.push(Hyperlink {
+            name: "Row_1".into(),
+            description: "Self".into(),
+            address: String::new(),
+            sub_address: "Page-1".into(),
+            new_window: false,
+        });
+        d.pages[0].add_shape(s);
+
+        let opts = DiagramPdfOptions {
+            page_indices: Some(vec![0, 0]),
+            ..Default::default()
+        };
+        let (pdf, printed) = export(&d, &opts, &fonts, &fonts, Vec::new(), &mut |_, _| {}).unwrap();
+        assert_eq!(printed.stats.pages, 2);
+
+        let fdoc = PdfDoc::open(Box::new(SyntaxBytes(Arc::from(pdf.as_slice()))), b"").unwrap();
+        assert_eq!(fdoc.page_count(), 2);
+        let p0 = fdoc.page(0).unwrap();
+        let p1 = fdoc.page(1).unwrap();
+        assert_ne!(p0.r, p1.r, "duplicate page_indices must not reuse PDF object Ref");
+        let _ = page_streams(&pdf);
     }
 }

@@ -90,6 +90,11 @@ impl Page {
             ])));
         }
     }
+
+    /// Appends a pre-built PDF annotation dictionary (e.g., `/Link` or `/Text`).
+    pub fn push_annot(&mut self, annot: Object) {
+        self.annots.push(annot);
+    }
 }
 
 /// The file being written.
@@ -408,8 +413,20 @@ impl<W: Write> Pdf<W> {
         Ok(())
     }
 
+    /// Reserves a PDF indirect object reference for a future page so internal
+    /// `/Dest` links can target pages before they are written.
+    pub fn reserve_page(&mut self) -> Ref {
+        self.o.reserve()
+    }
+
     /// Writes `page`, `pw` × `ph` points.
     pub fn end_page(&mut self, page: Page, pw: f64, ph: f64) -> io::Result<()> {
+        let obj = self.o.reserve();
+        self.end_page_with_ref(obj, page, pw, ph)
+    }
+
+    /// Writes `page` (`pw` × `ph` points) using a pre-reserved page object [`Ref`].
+    pub fn end_page_with_ref(&mut self, obj: Ref, page: Page, pw: f64, ph: f64) -> io::Result<()> {
         let Page { c, segments, annots, fonts, xobjects, gstates, tagged_mcids } = page;
         let stream_bytes = if segments.is_empty() {
             write_ops(&c)
@@ -437,7 +454,6 @@ impl<W: Write> Pdf<W> {
         };
         let content = self.o.reserve();
         self.o.stream(content, Dict::new(), &stream_bytes, true)?;
-        let obj = self.o.reserve();
         let mut res = Dict::new();
         if !fonts.is_empty() {
             let mut f = Dict::new();
@@ -459,7 +475,14 @@ impl<W: Write> Pdf<W> {
         if !gstates.is_empty() {
             res.insert("ExtGState", named(gstates));
         }
-        self.stats.links += annots.len();
+        let link_count = annots
+            .iter()
+            .filter(|a| match a {
+                Object::Dict(d) => matches!(d.get("Subtype"), Some(Object::Name(n)) if n.as_bytes() == b"Link"),
+                _ => false,
+            })
+            .count();
+        self.stats.links += link_count;
         let mut p = dict([
             ("Type", name("Page")),
             ("Parent", reference(self.tree)),
