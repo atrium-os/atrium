@@ -54,6 +54,9 @@ pub const MAX_OPAQUE_XML_TOTAL: usize = 32 << 20;
 pub const MAX_OPAQUE_PART_BYTES: usize = 64 << 20;
 pub const MAX_OPAQUE_TOTAL_BYTES: usize = 256 << 20;
 pub const MAX_NAME_BYTES: usize = 1_024;
+pub const MAX_COMMENT_AUTHORS: usize = 256;
+pub const MAX_COMMENTS_PER_PAGE: usize = 1_024;
+pub const MAX_COMMENT_BYTES: usize = 8_192;
 
 // ── Connect part constants (`[MS-VSDX]` `<Connect>`) ─────────────────────────
 
@@ -1297,6 +1300,28 @@ pub struct OpaquePart {
     pub data: Vec<u8>,
 }
 
+/// Review comment author (`[MS-VSDX]` `<Authors>/<AuthorEntry>`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CommentAuthor {
+    pub id: u32,
+    pub name: String,
+    pub initials: String,
+}
+
+/// Review comment / annotation anchored to a page coordinate (and optional shape).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommentEntry {
+    pub id: u32,
+    pub page_id: PageId,
+    pub shape_id: Option<ShapeId>,
+    pub author_id: u32,
+    pub x_in: f64,
+    pub y_in: f64,
+    pub date_iso: String,
+    pub text: String,
+    pub resolved: bool,
+}
+
 /// Top-level Officina Diagram document.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Diagram {
@@ -1311,6 +1336,8 @@ pub struct Diagram {
     pub opaque_parts: Vec<OpaquePart>,
     pub doc_cells: BTreeMap<String, Cell>,
     pub next_id: u32,
+    pub comment_authors: Vec<CommentAuthor>,
+    pub comments: Vec<CommentEntry>,
 }
 
 impl Default for Diagram {
@@ -1333,6 +1360,8 @@ impl Diagram {
             opaque_parts: Vec::new(),
             doc_cells: BTreeMap::new(),
             next_id: 2,
+            comment_authors: Vec::new(),
+            comments: Vec::new(),
         }
     }
 

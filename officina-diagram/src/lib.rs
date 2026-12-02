@@ -5,6 +5,7 @@
 pub mod arrows;
 pub mod boolean;
 pub mod code_export;
+pub mod comments;
 pub mod containers;
 pub mod dimension;
 pub mod draw;
@@ -23,7 +24,9 @@ pub mod shapesheet;
 pub mod spatial;
 pub mod stencils;
 pub mod svg;
+pub mod swimlanes;
+pub mod templates;
 pub mod themes;
 pub mod units;
 
-pub use model::{Diagram, Page, Shape, Stencil};
+pub use model::{CommentAuthor, CommentEntry, Diagram, Page, Shape, Stencil};

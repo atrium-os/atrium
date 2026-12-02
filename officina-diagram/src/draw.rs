@@ -228,6 +228,11 @@ pub fn draw_page_in_viewport(
         &mut remaining_jump_visits,
         &mut out,
     );
+
+    if !opts.for_print && !doc.comments.is_empty() {
+        crate::comments::lower_page_comment_pins(doc, fg, &page_to_pt, vp, fonts, &mut out);
+    }
+
     out
 }
 

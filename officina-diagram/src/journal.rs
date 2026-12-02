@@ -12,9 +12,10 @@ use officina_core::wire::{Reader, WireError, Writer};
 
 use crate::model::*;
 use crate::native::{
-    read_bool, read_cell, read_connect, read_f64, read_layer, read_line1d, read_master,
-    read_opt_u32, read_page, read_page_routing, read_shape, read_shape_style, read_shape_text,
-    read_theme, read_xform, write_bool, write_cell, write_connect, write_layer, write_line1d,
+    read_bool, read_cell, read_comment_author, read_comment_entry, read_connect, read_f64,
+    read_layer, read_line1d, read_master, read_opt_u32, read_page, read_page_routing, read_shape,
+    read_shape_style, read_shape_text, read_theme, read_xform, write_bool, write_cell,
+    write_comment_author, write_comment_entry, write_connect, write_layer, write_line1d,
     write_master, write_opt_u32, write_page, write_page_routing, write_shape, write_shape_style,
     write_shape_text, write_theme, write_xform,
 };
@@ -292,6 +293,33 @@ pub fn encode_op(w: &mut Writer, op: &DiagramOp) {
             w.u8(21);
             write_theme(w, theme);
         }
+        DiagramOp::AddComment { index, comment } => {
+            w.u8(22);
+            w.var(*index as u64);
+            write_comment_entry(w, comment);
+        }
+        DiagramOp::EditComment { comment_id, text } => {
+            w.u8(23);
+            w.u32(*comment_id);
+            w.str(text);
+        }
+        DiagramOp::SetCommentResolved { comment_id, resolved } => {
+            w.u8(24);
+            w.u32(*comment_id);
+            write_bool(w, *resolved);
+        }
+        DiagramOp::DeleteComment { comment_id } => {
+            w.u8(25);
+            w.u32(*comment_id);
+        }
+        DiagramOp::SetCommentAuthor { author } => {
+            w.u8(26);
+            write_comment_author(w, author);
+        }
+        DiagramOp::RemoveCommentAuthor { author_id } => {
+            w.u8(27);
+            w.u32(*author_id);
+        }
     }
 }
 
@@ -391,6 +419,26 @@ pub fn decode_op(r: &mut Reader<'_>) -> Result<DiagramOp, WireError> {
         19 => Ok(DiagramOp::RemoveMaster { index: r.len("master_idx", MAX_MASTERS as u64)? }),
         20 => Ok(DiagramOp::SetNextId { next_id: r.u32()? }),
         21 => Ok(DiagramOp::SetTheme { theme: read_theme(r)? }),
+        22 => {
+            let max_total = (MAX_PAGES as u64).saturating_mul(MAX_COMMENTS_PER_PAGE as u64);
+            Ok(DiagramOp::AddComment {
+                index: r.len("comment_idx", max_total)?,
+                comment: read_comment_entry(r)?,
+            })
+        }
+        23 => Ok(DiagramOp::EditComment {
+            comment_id: r.u32()?,
+            text: r.str("comment.text", MAX_COMMENT_BYTES as u64)?.into(),
+        }),
+        24 => Ok(DiagramOp::SetCommentResolved {
+            comment_id: r.u32()?,
+            resolved: read_bool(r)?,
+        }),
+        25 => Ok(DiagramOp::DeleteComment { comment_id: r.u32()? }),
+        26 => Ok(DiagramOp::SetCommentAuthor {
+            author: read_comment_author(r)?,
+        }),
+        27 => Ok(DiagramOp::RemoveCommentAuthor { author_id: r.u32()? }),
         _ => Err(WireError::Invalid("diagram_op")),
     }
 }

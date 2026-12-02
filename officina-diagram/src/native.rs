@@ -19,6 +19,7 @@ pub const CHUNK_PAGE: u16 = 3;
 pub const CHUNK_MEDIA: u16 = 4;
 pub const CHUNK_PREVIEW: u16 = 5;
 pub const CHUNK_OPAQUE_VSDX: u16 = 6;
+pub const CHUNK_COMMENTS: u16 = 8;
 
 const FORMAT_VERSION: u16 = 1;
 
@@ -169,6 +170,47 @@ pub fn write_diagram(doc: &Diagram, preview_png: Option<&[u8]>) -> Result<Vec<u8
             .map_err(|e| NativeError::Container(ContainerError::Io(e)))?;
     }
 
+    // 7. Optional COMMENTS (chunk tag 8; omitted when empty for full backwards compatibility)
+    if !doc.comment_authors.is_empty() || !doc.comments.is_empty() {
+        if doc.comment_authors.len() > MAX_COMMENT_AUTHORS {
+            return Err(NativeError::Limit("comment_authors"));
+        }
+        for a in &doc.comment_authors {
+            if a.name.len() > MAX_NAME_BYTES || a.initials.len() > MAX_NAME_BYTES {
+                return Err(NativeError::Limit("comment_author_name"));
+            }
+        }
+        let mut per_page: BTreeMap<PageId, usize> = BTreeMap::new();
+        for c in &doc.comments {
+            if !c.x_in.is_finite() || !c.y_in.is_finite() {
+                return Err(NativeError::Invalid("non-finite comment coordinate"));
+            }
+            if c.text.len() > MAX_COMMENT_BYTES {
+                return Err(NativeError::Limit("comment_bytes"));
+            }
+            if c.date_iso.len() > MAX_NAME_BYTES {
+                return Err(NativeError::Limit("comment_date"));
+            }
+            let cnt = per_page.entry(c.page_id).or_insert(0);
+            *cnt += 1;
+            if *cnt > MAX_COMMENTS_PER_PAGE {
+                return Err(NativeError::Limit("comments_per_page"));
+            }
+        }
+        let mut cmw = Writer::new();
+        cmw.u16(FORMAT_VERSION);
+        cmw.var(doc.comment_authors.len() as u64);
+        for a in &doc.comment_authors {
+            write_comment_author(&mut cmw, a);
+        }
+        cmw.var(doc.comments.len() as u64);
+        for c in &doc.comments {
+            write_comment_entry(&mut cmw, c);
+        }
+        cw.add(CHUNK_COMMENTS, &cmw.into_bytes())
+            .map_err(|e| NativeError::Container(ContainerError::Io(e)))?;
+    }
+
     cw.finish().map_err(|e| NativeError::Container(ContainerError::Io(e)))
 }
 
@@ -214,6 +256,7 @@ impl LazyDiagram {
         let mut doc = Diagram::new();
         doc.pages.clear();
         let mut saw_meta = false;
+        let mut saw_comments = false;
         let mut page_chunk_indices = Vec::new();
         let mut media_total = 0usize;
         let mut opaque_total = 0usize;
@@ -302,6 +345,38 @@ impl LazyDiagram {
                         return Err(NativeError::Limit("opaque_total"));
                     }
                     doc.opaque_parts.push(OpaquePart { path: path.into(), content_type, data: data.to_vec() });
+                }
+                CHUNK_COMMENTS => {
+                    if saw_comments {
+                        return Err(NativeError::Invalid("duplicate CHUNK_COMMENTS"));
+                    }
+                    saw_comments = true;
+                    let payload = reader.chunk(idx)?;
+                    let mut r = Reader::new(payload);
+                    let ver = r.u16()?;
+                    if ver != FORMAT_VERSION {
+                        return Err(NativeError::Invalid("unsupported comments format version"));
+                    }
+                    let an = r.count("comment_authors", MAX_COMMENT_AUTHORS as u64, 6)?;
+                    let mut authors = Vec::with_capacity(an);
+                    for _ in 0..an {
+                        authors.push(read_comment_author(&mut r)?);
+                    }
+                    let max_total = (MAX_PAGES as u64).saturating_mul(MAX_COMMENTS_PER_PAGE as u64);
+                    let cn = r.count("comments", max_total, 32)?;
+                    let mut comments = Vec::with_capacity(cn);
+                    let mut per_page: BTreeMap<PageId, usize> = BTreeMap::new();
+                    for _ in 0..cn {
+                        let entry = read_comment_entry(&mut r)?;
+                        let cnt = per_page.entry(entry.page_id).or_insert(0);
+                        *cnt += 1;
+                        if *cnt > MAX_COMMENTS_PER_PAGE {
+                            return Err(NativeError::Limit("comments_per_page"));
+                        }
+                        comments.push(entry);
+                    }
+                    doc.comment_authors = authors;
+                    doc.comments = comments;
                 }
                 CHUNK_PREVIEW => {}
                 _ => {
@@ -2083,4 +2158,52 @@ pub(crate) fn read_master(r: &mut Reader<'_>) -> Result<Master, WireError> {
         _ => return Err(WireError::Invalid("master.icon")),
     };
     Ok(Master { id, name, prompt, unique_id, master_type, shapes, root_shapes, icon_png })
+}
+
+pub(crate) fn write_comment_author(w: &mut Writer, a: &CommentAuthor) {
+    w.u32(a.id);
+    w.str(&a.name);
+    w.str(&a.initials);
+}
+
+pub(crate) fn read_comment_author(r: &mut Reader<'_>) -> Result<CommentAuthor, WireError> {
+    let id = r.u32()?;
+    let name = r.str("comment_author.name", MAX_NAME_BYTES as u64)?.into();
+    let initials = r.str("comment_author.initials", MAX_NAME_BYTES as u64)?.into();
+    Ok(CommentAuthor { id, name, initials })
+}
+
+pub(crate) fn write_comment_entry(w: &mut Writer, c: &CommentEntry) {
+    w.u32(c.id);
+    w.u32(c.page_id);
+    write_opt_u32(w, c.shape_id);
+    w.u32(c.author_id);
+    w.f64(c.x_in);
+    w.f64(c.y_in);
+    w.str(&c.date_iso);
+    w.str(&c.text);
+    write_bool(w, c.resolved);
+}
+
+pub(crate) fn read_comment_entry(r: &mut Reader<'_>) -> Result<CommentEntry, WireError> {
+    let id = r.u32()?;
+    let page_id = r.u32()?;
+    let shape_id = read_opt_u32(r)?;
+    let author_id = r.u32()?;
+    let x_in = read_f64(r)?;
+    let y_in = read_f64(r)?;
+    let date_iso = r.str("comment.date_iso", MAX_NAME_BYTES as u64)?.into();
+    let text = r.str("comment.text", MAX_COMMENT_BYTES as u64)?.into();
+    let resolved = read_bool(r)?;
+    Ok(CommentEntry {
+        id,
+        page_id,
+        shape_id,
+        author_id,
+        x_in,
+        y_in,
+        date_iso,
+        text,
+        resolved,
+    })
 }

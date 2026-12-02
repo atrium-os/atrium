@@ -222,6 +222,8 @@ pub fn apply_theme_ops(doc: &Diagram, preset: &ThemePreset) -> Vec<DiagramOp> {
         opaque_parts: Vec::new(),
         doc_cells: doc.doc_cells.clone(),
         next_id: doc.next_id,
+        comment_authors: Vec::new(),
+        comments: Vec::new(),
     };
 
     for page_idx in 0..sim.pages.len() {

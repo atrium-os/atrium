@@ -110,6 +110,27 @@ pub enum DiagramOp {
     SetTheme {
         theme: Theme,
     },
+    AddComment {
+        index: usize,
+        comment: CommentEntry,
+    },
+    EditComment {
+        comment_id: u32,
+        text: String,
+    },
+    SetCommentResolved {
+        comment_id: u32,
+        resolved: bool,
+    },
+    DeleteComment {
+        comment_id: u32,
+    },
+    SetCommentAuthor {
+        author: CommentAuthor,
+    },
+    RemoveCommentAuthor {
+        author_id: u32,
+    },
 }
 
 impl Op<Diagram> for DiagramOp {
@@ -338,6 +359,77 @@ impl Op<Diagram> for DiagramOp {
             DiagramOp::SetTheme { theme } => {
                 let prev = std::mem::replace(&mut doc.theme, theme);
                 DiagramOp::SetTheme { theme: prev }
+            }
+            DiagramOp::AddComment { index, comment } => {
+                if !comment.x_in.is_finite()
+                    || !comment.y_in.is_finite()
+                    || comment.text.len() > MAX_COMMENT_BYTES
+                    || comment.date_iso.len() > MAX_NAME_BYTES
+                {
+                    return DiagramOp::Noop;
+                }
+                if doc.comments.iter().any(|c| c.id == comment.id) {
+                    return DiagramOp::Noop;
+                }
+                let page_count = doc
+                    .comments
+                    .iter()
+                    .filter(|c| c.page_id == comment.page_id)
+                    .count();
+                if page_count >= MAX_COMMENTS_PER_PAGE {
+                    return DiagramOp::Noop;
+                }
+                let cid = comment.id;
+                let idx = index.min(doc.comments.len());
+                doc.comments.insert(idx, comment);
+                DiagramOp::DeleteComment { comment_id: cid }
+            }
+            DiagramOp::EditComment { comment_id, text } => {
+                if text.len() > MAX_COMMENT_BYTES {
+                    return DiagramOp::Noop;
+                }
+                let Some(c) = doc.comments.iter_mut().find(|c| c.id == comment_id) else {
+                    return DiagramOp::Noop;
+                };
+                let prev = std::mem::replace(&mut c.text, text);
+                DiagramOp::EditComment { comment_id, text: prev }
+            }
+            DiagramOp::SetCommentResolved { comment_id, resolved } => {
+                let Some(c) = doc.comments.iter_mut().find(|c| c.id == comment_id) else {
+                    return DiagramOp::Noop;
+                };
+                let prev = std::mem::replace(&mut c.resolved, resolved);
+                DiagramOp::SetCommentResolved { comment_id, resolved: prev }
+            }
+            DiagramOp::DeleteComment { comment_id } => {
+                let Some(pos) = doc.comments.iter().position(|c| c.id == comment_id) else {
+                    return DiagramOp::Noop;
+                };
+                let comment = doc.comments.remove(pos);
+                DiagramOp::AddComment { index: pos, comment }
+            }
+            DiagramOp::SetCommentAuthor { author } => {
+                if author.name.len() > MAX_NAME_BYTES || author.initials.len() > MAX_NAME_BYTES {
+                    return DiagramOp::Noop;
+                }
+                let aid = author.id;
+                if let Some(existing) = doc.comment_authors.iter_mut().find(|a| a.id == aid) {
+                    let prev = std::mem::replace(existing, author);
+                    DiagramOp::SetCommentAuthor { author: prev }
+                } else {
+                    if doc.comment_authors.len() >= MAX_COMMENT_AUTHORS {
+                        return DiagramOp::Noop;
+                    }
+                    doc.comment_authors.push(author);
+                    DiagramOp::RemoveCommentAuthor { author_id: aid }
+                }
+            }
+            DiagramOp::RemoveCommentAuthor { author_id } => {
+                let Some(pos) = doc.comment_authors.iter().position(|a| a.id == author_id) else {
+                    return DiagramOp::Noop;
+                };
+                let author = doc.comment_authors.remove(pos);
+                DiagramOp::SetCommentAuthor { author }
             }
         }
     }
