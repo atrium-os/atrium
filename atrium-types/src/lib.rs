@@ -134,6 +134,7 @@ pub static TYPES: &[Type] = &[
     t!("application/vnd.ms-visio.stencil.macroenabled.main+xml", "Visio macro-enabled stencil", Document, ["vssm"], [], [Bytes(ZIP)]),
     t!("application/vnd.ms-visio.template.macroenabled.main+xml", "Visio macro-enabled template", Document, ["vstm"], [], [Bytes(ZIP)]),
     t!("application/vnd.visio.xml", "Visio XML drawing", Document, ["vdx"], [], [TextHas("<visiodocument")]),
+    t!("application/vnd.visio", "Visio binary drawing", Document, ["vsd"], [], [Bytes(&[(0, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")])]),
     t!("application/msword", "Word 97 document", Document, ["doc"], [], [Bytes(&[(0, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")])]),
     t!("application/vnd.ms-excel", "Excel 97 spreadsheet", Spreadsheet, ["xls"], [], [Bytes(&[(0, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")])]),
     t!("application/rtf", "Rich text", Document, ["rtf"], [TextStarts(&["{\\rtf"])], []),
@@ -447,6 +448,15 @@ mod tests {
         assert!(!matches!(detect("legacy.vdx", b"<?xml version=\"1.0\"?><NotVisio/>"), Detected::Known(_)));
         assert!(!matches!(detect("legacy.vdx", b"PK\x03\x04\x14\0"), Detected::Known(_)));
         assert_eq!(by_mime("application/vnd.visio.xml").map(|t| t.family), Some(Family::Document));
+
+        // Legacy binary Visio Drawing (.vsd): confirmed by OLE2 CFB header, rejected otherwise.
+        let ole2_head = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1\x00\x00\x00\x00";
+        assert_eq!(mime(detect("legacy.vsd", ole2_head)), "application/vnd.visio");
+        assert_eq!(mime(detect("LEGACY.VSD", ole2_head)), "application/vnd.visio");
+        assert!(!matches!(detect("legacy.vsd", b"PK\x03\x04\x14\0"), Detected::Known(_)));
+        assert!(!matches!(detect("legacy.vsd", b"Visio (TM) Drawing\r\n"), Detected::Known(_)));
+        assert!(by_bytes(ole2_head).is_none());
+        assert_eq!(by_mime("application/vnd.visio").map(|t| t.family), Some(Family::Document));
     }
 
     #[test]

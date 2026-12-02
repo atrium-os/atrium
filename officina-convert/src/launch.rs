@@ -169,9 +169,9 @@ pub fn protect(kind: &str, file: &[u8], password: &str) -> Result<Vec<u8>, crate
 /// it has sandboxed itself. The error is the stderr line's text.
 pub fn unprotect(kind: &str, input: Vec<u8>, password: Option<&str>) -> Result<Vec<u8>, String> {
     use crate::crypt::CryptError;
-    if matches!(kind, "xls" | "doc" | "ppt" | "svg" | "vdx") {
+    if matches!(kind, "xls" | "doc" | "ppt" | "svg" | "vdx" | "vsd") {
         // The binary formats encrypt in their own way (their readers decrypt),
-        // and SVG/VDX are plain XML with no container encryption.
+        // and SVG/VDX/VSD have no OOXML/ODF container encryption.
         return Ok(input);
     }
     let odf = matches!(kind, "odt" | "ods" | "odp" | "odg");
@@ -208,6 +208,9 @@ mod tests {
 
         let vdx = b"<VisioDocument xmlns=\"http://schemas.microsoft.com/visio/2003/core\"/>".to_vec();
         assert_eq!(unprotect("vdx", vdx.clone(), None).unwrap(), vdx);
+
+        let vsd = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1visio".to_vec();
+        assert_eq!(unprotect("vsd", vsd.clone(), None).unwrap(), vsd);
     }
 
     #[test]

@@ -17,10 +17,12 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use officina_convert::cfb;
 use officina_convert::launch;
 use officina_convert::odg;
 use officina_convert::svg;
 use officina_convert::vdx;
+use officina_convert::vsd;
 use officina_convert::vsdx::{self, VsdxKind};
 use officina_convert::zip::{Archive, ZipWriter};
 use officina_diagram::draw::{draw_page, DrawOptions};
@@ -2114,6 +2116,1163 @@ fn run_adversarial_suite(r: &mut Runner) {
         let _ = read_diagram(&nat_act).map_err(|e| format!("read active vdx: {e}"))?;
         Ok(())
     });
+
+    // 42. Synthetic VSD v11 (compressed & uncompressed): multi-page, StyleSheets, Masters, Groups,
+    // all geometry rows, 1D glued connectors, layers, colors, FaceNames, UTF-16LE text + CharIX/ParaIX, Prop, SummaryInfo
+    r.run("vsd-v11-compressed-and-uncompressed-multipage-geom-glue-text-props", || {
+        for compressed in [false, true] {
+            let bytes = build_rich_vsd(vsd::VSD_VERSION_11, compressed);
+            let (doc, loaded) = vsd::read(&bytes)
+                .map_err(|e| format!("v11 (compressed={compressed}) read failed: {e}"))?;
+            if loaded.version != 11 {
+                return Err(format!("expected version 11, got {}", loaded.version));
+            }
+            if doc.title != "Wave3 Binary VSD Architecture" {
+                return Err(format!("title mismatch: {:?}", doc.title));
+            }
+            if doc.pages.len() != 2 || doc.masters.len() != 1 || doc.style_sheets.len() != 2 {
+                return Err(format!(
+                    "counts mismatch: pages={}, masters={}, styles={}",
+                    doc.pages.len(),
+                    doc.masters.len(),
+                    doc.style_sheets.len()
+                ));
+            }
+            if doc.palette.get(2) != Some(&0x2563EB) {
+                return Err(format!("palette[2] mismatch: {:?}", doc.palette.get(2)));
+            }
+            if doc.face_names.len() != 2 || doc.face_names[0] != "IBM Plex Sans" {
+                return Err(format!("face_names mismatch: {:?}", doc.face_names));
+            }
+            let p1 = doc.page(1).ok_or("missing page 1")?;
+            if p1.back_page != Some(2) || (p1.width_in - 14.0).abs() > 1e-6 || (p1.height_in - 10.0).abs() > 1e-6 {
+                return Err("page 1 props/back_page mismatch".into());
+            }
+            if p1.layers.len() != 2 || p1.connects.len() != 2 {
+                return Err(format!(
+                    "layers/connects mismatch: layers={}, connects={}",
+                    p1.layers.len(),
+                    p1.connects.len()
+                ));
+            }
+            let s1 = p1.shape(1).ok_or("missing shape 1")?;
+            if s1.text.plain_string() != "Edge Café Node" {
+                return Err(format!("UTF-16LE text mismatch: {:?}", s1.text.plain_string()));
+            }
+            if s1.text.runs.len() < 2 || !s1.text.char_styles[0].bold || !s1.text.char_styles[1].italic {
+                return Err(format!("CharIX/ParaIX runs mismatch: {:?}", s1.text));
+            }
+            if s1.geoms.is_empty() || s1.geoms[0].rows.len() != 11 {
+                return Err(format!("geometry rows mismatch: {:?}", s1.geoms));
+            }
+            if s1.properties.len() != 1 || s1.properties[0].value != "Primary" {
+                return Err(format!("Prop mismatch: {:?}", s1.properties));
+            }
+            let grp = p1.shape(2).ok_or("missing group 2")?;
+            if grp.kind != ShapeKind::Group || grp.children != vec![3] {
+                return Err(format!("group children mismatch: {:?}", grp.children));
+            }
+            let conn = p1.shape(4).ok_or("missing connector 4")?;
+            if !conn.is_1d || conn.line_1d.is_none() {
+                return Err("connector 4 not marked 1D".into());
+            }
+            if !p1.connects[0].is_static() || !p1.connects[1].is_dynamic() {
+                return Err(format!("connect glue modes mismatch: {:?}", p1.connects));
+            }
+            // Native `.odiagram` round-trip + display list rendering must succeed!
+            let native = write_diagram(&doc, None).map_err(|e| format!("write .odiagram: {e}"))?;
+            let rt = read_diagram(&native).map_err(|e| format!("read .odiagram: {e}"))?;
+            if rt.pages.len() != 2 || rt.pages[0].shapes.len() != 4 {
+                return Err("native .odiagram round-trip shape count mismatch".into());
+            }
+            let items = draw_page(&rt, 0, &StubFonts, &DrawOptions::default());
+            if items.is_empty() {
+                return Err("draw_page produced 0 items for imported v11 .vsd".into());
+            }
+        }
+        Ok(())
+    });
+
+    // 43. Synthetic VSD v6 (compressed & uncompressed) + real OLE2 VBA & MBD storages (Kind::Inert) + unmodeled chunks (Kind::Approximate)
+    r.run("vsd-v6-legacy-compressed-vba-and-ole-inert-reporting", || {
+        for compressed in [false, true] {
+            let visio_doc = build_v6_visio_stream(compressed);
+            let cfb_bytes = write_cfb_with_vba_and_ole(&visio_doc);
+            let (doc, loaded) = vsd::read(&cfb_bytes)
+                .map_err(|e| format!("v6 (compressed={compressed}) read failed: {e}"))?;
+            if loaded.version != 6 {
+                return Err(format!("expected version 6, got {}", loaded.version));
+            }
+            let p1 = doc.page(1).ok_or("missing v6 page 1")?;
+            let s1 = p1.shape(1).ok_or("missing v6 shape 1")?;
+            if s1.text.plain_string() != "Legacy Café" {
+                return Err(format!("v6 CP1252 text mismatch: {:?}", s1.text.plain_string()));
+            }
+            let lines = loaded.report.lines();
+            if !lines.iter().any(|l| l.starts_with("inert\t") && l.contains("VBA")) {
+                return Err(format!("missing Kind::Inert report for OLE VBA storage: {lines:?}"));
+            }
+            if !lines.iter().any(|l| l.starts_with("inert\t") && l.contains("OLE")) {
+                return Err(format!("missing Kind::Inert report for embedded OLE storage: {lines:?}"));
+            }
+            if !lines.iter().any(|l| l.starts_with("approximate\t") && l.contains("0x7777")) {
+                return Err(format!("missing Kind::Approximate for unmodeled chunk 0x7777: {lines:?}"));
+            }
+            if !lines.iter().any(|l| l.starts_with("approximate\t") && l.contains("0x0099")) {
+                return Err(format!("missing Kind::Approximate for unmodeled stream 0x0099: {lines:?}"));
+            }
+            let native = write_diagram(&doc, None).map_err(|e| format!("write v6 .odiagram: {e}"))?;
+            let _ = read_diagram(&native).map_err(|e| format!("read v6 .odiagram: {e}"))?;
+        }
+        Ok(())
+    });
+
+    // 44. Adversarial VSD: LZSS decompression bomb & truncated/corrupt backreferences
+    r.run("vsd-adversarial-lzss-bomb-and-truncated-backrefs", || {
+        // Each 17-byte block (flag=0x00 + 8x [0x00, 0x0F] backrefs) expands to 144 bytes (~8.47x > 8x ratio guard past 1 MiB).
+        let mut block = [0u8; 17];
+        for k in 0..8 {
+            block[1 + 2 * k + 1] = 0x0F;
+        }
+        let mut bomb_payload = Vec::with_capacity(17 * 8_000);
+        for _ in 0..8_000 {
+            bomb_payload.extend_from_slice(&block);
+        }
+        let mut visio_doc = vec![0u8; 0x36];
+        visio_doc[..20].copy_from_slice(vsd::VSD_SIGNATURE);
+        visio_doc[0x1A] = vsd::VSD_VERSION_11;
+        let bomb_off = visio_doc.len() as u32;
+        visio_doc.extend_from_slice(&bomb_payload);
+
+        let page_ptr = (
+            vsd::read::stream_type::PAGE,
+            bomb_off,
+            bomb_payload.len() as u32,
+            vsd::read::PTR_FMT_CHUNK_STREAM | vsd::read::PTR_FMT_COMPRESSED,
+        );
+        let trailer = vsd_make_ptr_list(&[page_ptr], true);
+        let t_off = visio_doc.len() as u32;
+        visio_doc.extend_from_slice(&trailer);
+        let t_enc = vsd_encode_ptr(
+            (vsd::read::stream_type::TRAILER, t_off, trailer.len() as u32, vsd::read::PTR_FMT_POINTER_LIST),
+            true,
+        );
+        visio_doc[0x24..0x24 + 18].copy_from_slice(&t_enc);
+
+        let bomb_cfb = cfb::write(&[("VisioDocument", &visio_doc)]);
+        if vsd::read(&bomb_cfb).is_ok() {
+            return Err("LZSS decompression bomb inside VSD was accepted".into());
+        }
+
+        // Truncated & corrupt backreferences must never panic.
+        let sample = vsd::read::compress_lzss(b"AAAAABBBBBCCCCCDDDDDEEEEEFFFFF0123456789");
+        for cut in 0..sample.len() {
+            let _ = vsd::read::decompress_lzss(&sample[..cut], vsd::MAX_VSD_STREAM_BYTES);
+        }
+        for bad in [&[0x00u8][..], &[0x00, 0xFF][..], &[0x00, 0xFF, 0xFF][..], &[0xFF][..]] {
+            let _ = vsd::read::decompress_lzss(bad, vsd::MAX_VSD_STREAM_BYTES);
+        }
+        Ok(())
+    });
+
+    // 45. Adversarial VSD: cyclic trailer pointer table, mutual cycles, aliasing bomb & >MAX_VSD_POINTERS
+    r.run("vsd-adversarial-cyclic-trailer-pointer-table-and-pointer-cap", || {
+        // (a) Self-looping trailer pointer (Pages list points back to trailer offset)
+        let mut s1 = vec![0u8; 0x36];
+        s1[..20].copy_from_slice(vsd::VSD_SIGNATURE);
+        s1[0x1A] = vsd::VSD_VERSION_11;
+        let t_off = s1.len() as u32;
+        let self_loop_ptr = (vsd::read::stream_type::PAGES, t_off, 30u32, vsd::read::PTR_FMT_POINTER_LIST);
+        let trailer1 = vsd_make_ptr_list(&[self_loop_ptr], true);
+        s1.extend_from_slice(&trailer1);
+        let t1_enc = vsd_encode_ptr(
+            (vsd::read::stream_type::TRAILER, t_off, trailer1.len() as u32, vsd::read::PTR_FMT_POINTER_LIST),
+            true,
+        );
+        s1[0x24..0x24 + 18].copy_from_slice(&t1_enc);
+        if vsd::read(&cfb::write(&[("VisioDocument", &s1)])).is_ok() {
+            return Err("self-looping VSD trailer pointer was accepted".into());
+        }
+
+        // (b) Pointer-aliasing bomb: two Pages entries referencing the exact same offset
+        let mut s2 = vec![0u8; 0x36];
+        s2[..20].copy_from_slice(vsd::VSD_SIGNATURE);
+        s2[0x1A] = vsd::VSD_VERSION_11;
+        let page_off = s2.len() as u32;
+        let page_chunk = vsd_make_chunk(vsd::read::chunk_type::PAGE_PROPS, 0, 2, &[0u8; 16]);
+        s2.extend_from_slice(&page_chunk);
+        let dup_p = (vsd::read::stream_type::PAGE, page_off, page_chunk.len() as u32, vsd::read::PTR_FMT_CHUNK_STREAM);
+        let trailer2 = vsd_make_ptr_list(&[dup_p, dup_p], true);
+        let t2_off = s2.len() as u32;
+        s2.extend_from_slice(&trailer2);
+        let t2_enc = vsd_encode_ptr(
+            (vsd::read::stream_type::TRAILER, t2_off, trailer2.len() as u32, vsd::read::PTR_FMT_POINTER_LIST),
+            true,
+        );
+        s2[0x24..0x24 + 18].copy_from_slice(&t2_enc);
+        if vsd::read(&cfb::write(&[("VisioDocument", &s2)])).is_ok() {
+            return Err("aliased/duplicate VSD pointer offset was accepted".into());
+        }
+
+        // (c) Pointer list declaring > MAX_VSD_POINTERS entries refused before allocation
+        let mut s3 = vec![0u8; 0x36];
+        s3[..20].copy_from_slice(vsd::VSD_SIGNATURE);
+        s3[0x1A] = vsd::VSD_VERSION_11;
+        let t3_off = s3.len() as u32;
+        let mut huge_list = Vec::new();
+        huge_list.extend_from_slice(&4u32.to_le_bytes());
+        huge_list.extend_from_slice(&((vsd::MAX_VSD_POINTERS as u32) + 10).to_le_bytes());
+        huge_list.extend_from_slice(&0u32.to_le_bytes());
+        s3.extend_from_slice(&huge_list);
+        let t3_enc = vsd_encode_ptr(
+            (vsd::read::stream_type::TRAILER, t3_off, huge_list.len() as u32, vsd::read::PTR_FMT_POINTER_LIST),
+            true,
+        );
+        s3[0x24..0x24 + 18].copy_from_slice(&t3_enc);
+        if vsd::read(&cfb::write(&[("VisioDocument", &s3)])).is_ok() {
+            return Err(">MAX_VSD_POINTERS declaration was accepted".into());
+        }
+        Ok(())
+    });
+
+    // 46. Adversarial VSD: out-of-bounds pointer/chunk offsets & lengths, u32 overflow, truncated chunk header
+    r.run("vsd-adversarial-oob-pointer-and-chunk-offsets-lengths", || {
+        // (a) Pointer offset + length u32 overflow & past-end
+        for (off, len) in [(0xFFFF_FFF0u32, 0x100u32), (0x0001_0000u32, 64u32)] {
+            let mut s = vec![0u8; 0x36];
+            s[..20].copy_from_slice(vsd::VSD_SIGNATURE);
+            s[0x1A] = vsd::VSD_VERSION_11;
+            let bad_p = (vsd::read::stream_type::PAGE, off, len, vsd::read::PTR_FMT_CHUNK_STREAM);
+            let tr = vsd_make_ptr_list(&[bad_p], true);
+            let t_off = s.len() as u32;
+            s.extend_from_slice(&tr);
+            let t_enc = vsd_encode_ptr(
+                (vsd::read::stream_type::TRAILER, t_off, tr.len() as u32, vsd::read::PTR_FMT_POINTER_LIST),
+                true,
+            );
+            s[0x24..0x24 + 18].copy_from_slice(&t_enc);
+            if vsd::read(&cfb::write(&[("VisioDocument", &s)])).is_ok() {
+                return Err(format!("OOB pointer ({off:#x}, {len:#x}) was accepted"));
+            }
+        }
+
+        // (b) Chunk with data_length = u32::MAX, past-end data_length, and truncated non-zero header
+        let mut bad_chunk_overflow = vec![0u8; 19];
+        bad_chunk_overflow[0..4].copy_from_slice(&vsd::read::chunk_type::SHAPE.to_le_bytes());
+        bad_chunk_overflow[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+
+        let mut bad_chunk_oob = vec![0u8; 24];
+        bad_chunk_oob[0..4].copy_from_slice(&vsd::read::chunk_type::XFORM.to_le_bytes());
+        bad_chunk_oob[12..16].copy_from_slice(&500u32.to_le_bytes());
+
+        let bad_trunc_hdr = vec![0x4Au8, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x02];
+
+        for (idx, payload) in [bad_chunk_overflow, bad_chunk_oob, bad_trunc_hdr].into_iter().enumerate() {
+            let doc_stream = vsd_build_stream(
+                vsd::VSD_VERSION_11,
+                false,
+                vec![(vsd::read::stream_type::PAGE, payload, false)],
+            );
+            if vsd::read(&cfb::write(&[("VisioDocument", &doc_stream)])).is_ok() {
+                return Err(format!("OOB/truncated chunk case {idx} was accepted"));
+            }
+        }
+        Ok(())
+    });
+
+    // 47. Adversarial VSD: NaN/Inf IEEE-754 floats, degree-99 NURBS/Spline, negative weights, >32/cyclic Groups
+    r.run("vsd-adversarial-nan-inf-floats-bad-nurbs-and-deep-groups", || {
+        for bad_f in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            // NaN/Inf in XForm
+            let mut p = Vec::new();
+            p.extend(vsd_make_shape_chunk(1, vsd::read::NO_ID, "BadXF", true));
+            let mut xf = Vec::new();
+            for f in [bad_f, 1.0, 2.0, 1.0, 1.0, 0.5, 0.0] {
+                xf.extend_from_slice(&f.to_le_bytes());
+            }
+            xf.extend_from_slice(&[0, 0]);
+            p.extend(vsd_make_chunk(vsd::read::chunk_type::XFORM, 0, 3, &xf));
+            let s = vsd_build_stream(vsd::VSD_VERSION_11, false, vec![(vsd::read::stream_type::PAGE, p, false)]);
+            if vsd::read(&cfb::write(&[("VisioDocument", &s)])).is_ok() {
+                return Err(format!("non-finite XForm float {bad_f:?} was accepted"));
+            }
+
+            // NaN/Inf in PageProps
+            let mut pp = Vec::new();
+            pp.extend_from_slice(&bad_f.to_le_bytes());
+            pp.extend_from_slice(&8.5f64.to_le_bytes());
+            let p2 = vsd_make_chunk(vsd::read::chunk_type::PAGE_PROPS, 0, 2, &pp);
+            let s2 = vsd_build_stream(vsd::VSD_VERSION_11, false, vec![(vsd::read::stream_type::PAGE, p2, false)]);
+            if vsd::read(&cfb::write(&[("VisioDocument", &s2)])).is_ok() {
+                return Err(format!("non-finite PageProps float {bad_f:?} was accepted"));
+            }
+        }
+
+        // Degree-99 NURBS & negative weight NURBS & degree-99 SplineStart
+        let mut nurbs_deg99 = Vec::new();
+        for f in [1.0f64, 1.0, 1.0, 1.0, 0.0, 1.0] {
+            nurbs_deg99.extend_from_slice(&f.to_le_bytes());
+        }
+        nurbs_deg99.extend_from_slice(&99u16.to_le_bytes());
+        nurbs_deg99.extend_from_slice(&[0, 0]);
+        nurbs_deg99.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut nurbs_neg_w = Vec::new();
+        for f in [1.0f64, 1.0, 1.0, -1.0, 0.0, 1.0] {
+            nurbs_neg_w.extend_from_slice(&f.to_le_bytes());
+        }
+        nurbs_neg_w.extend_from_slice(&3u16.to_le_bytes());
+        nurbs_neg_w.extend_from_slice(&[0, 0]);
+        nurbs_neg_w.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut spline_deg99 = Vec::new();
+        for f in [0.0f64, 0.0, 0.0, 0.0, 1.0] {
+            spline_deg99.extend_from_slice(&f.to_le_bytes());
+        }
+        spline_deg99.extend_from_slice(&99u16.to_le_bytes());
+
+        for (ctype, payload) in [
+            (vsd::read::chunk_type::NURBS_TO, nurbs_deg99),
+            (vsd::read::chunk_type::NURBS_TO, nurbs_neg_w),
+            (vsd::read::chunk_type::SPLINE_START, spline_deg99),
+        ] {
+            let mut p = Vec::new();
+            p.extend(vsd_make_shape_chunk(1, vsd::read::NO_ID, "BadCurve", true));
+            p.extend(vsd_make_chunk(vsd::read::chunk_type::GEOM, 0, 3, &[0]));
+            p.extend(vsd_make_chunk(ctype, 1, 4, &payload));
+            let s = vsd_build_stream(vsd::VSD_VERSION_11, false, vec![(vsd::read::stream_type::PAGE, p, false)]);
+            if vsd::read(&cfb::write(&[("VisioDocument", &s)])).is_ok() {
+                return Err(format!("malformed VSD curve {ctype:#x} was accepted"));
+            }
+        }
+
+        // 40-deep nested Groups (> MAX_GROUP_DEPTH = 32)
+        let mut deep_p = Vec::new();
+        for i in 1..=40u32 {
+            let parent = if i == 1 { vsd::read::NO_ID } else { i - 1 };
+            deep_p.extend(vsd_make_group_chunk(i, parent, &format!("G{i}"), true));
+        }
+        let s_deep = vsd_build_stream(vsd::VSD_VERSION_11, false, vec![(vsd::read::stream_type::PAGE, deep_p, false)]);
+        if vsd::read(&cfb::write(&[("VisioDocument", &s_deep)])).is_ok() {
+            return Err("40-deep VSD group chain was accepted".into());
+        }
+
+        // Cyclic parent_id (Group 1 -> Group 2 -> Group 1)
+        let mut cyc_p = Vec::new();
+        cyc_p.extend(vsd_make_group_chunk(1, 2, "G1", true));
+        cyc_p.extend(vsd_make_group_chunk(2, 1, "G2", true));
+        let s_cyc = vsd_build_stream(vsd::VSD_VERSION_11, false, vec![(vsd::read::stream_type::PAGE, cyc_p, false)]);
+        if vsd::read(&cfb::write(&[("VisioDocument", &s_cyc)])).is_ok() {
+            return Err("cyclic VSD group parent_id was accepted".into());
+        }
+
+        // Extreme finite floats (1e308) in Line weight / ParaIX spacing never poison to Inf on .odiagram round-trip,
+        // and extreme 1D connector (-1e308..1e308) that overflows hypot is cleanly refused.
+        let mut ext_p = Vec::new();
+        ext_p.extend(vsd_make_shape_chunk(1, vsd::read::NO_ID, "ExtLine", true));
+        let mut ext_line = Vec::new();
+        ext_line.extend_from_slice(&1e308f64.to_le_bytes());
+        ext_line.extend_from_slice(&[0xFF, 0, 0, 0, 0, 1]);
+        ext_line.extend_from_slice(&0.0f64.to_le_bytes());
+        ext_line.extend_from_slice(&[0, 0, 2, 2, 0]);
+        ext_p.extend(vsd_make_chunk(vsd::read::chunk_type::LINE, 0, 3, &ext_line));
+        let mut ext_para = Vec::new();
+        ext_para.extend_from_slice(&4u32.to_le_bytes());
+        for f in [0.0f64, 0.0, 0.0, 1e308, 1e308, 1.2] {
+            ext_para.extend_from_slice(&f.to_le_bytes());
+        }
+        ext_para.push(1);
+        ext_p.extend(vsd_make_chunk(vsd::read::chunk_type::PARA_IX, 0, 3, &ext_para));
+        let s_ext = vsd_build_stream(vsd::VSD_VERSION_11, false, vec![(vsd::read::stream_type::PAGE, ext_p, false)]);
+        let (doc_ext, _) = vsd::read(&cfb::write(&[("VisioDocument", &s_ext)]))
+            .map_err(|e| format!("extreme line/para failed: {e}"))?;
+        let nat_ext = write_diagram(&doc_ext, None).map_err(|e| format!("write ext .odiagram: {e}"))?;
+        let _ = read_diagram(&nat_ext).map_err(|e| format!("read ext .odiagram: {e}"))?;
+
+        let mut ext_1d = Vec::new();
+        ext_1d.extend(vsd_make_shape_chunk(1, vsd::read::NO_ID, "Ext1D", true));
+        let mut xf1d = Vec::new();
+        for f in [-1e308f64, 0.0, 1e308, 0.0] {
+            xf1d.extend_from_slice(&f.to_le_bytes());
+        }
+        ext_1d.extend(vsd_make_chunk(vsd::read::chunk_type::XFORM_1D, 0, 3, &xf1d));
+        let s_ext1d = vsd_build_stream(vsd::VSD_VERSION_11, false, vec![(vsd::read::stream_type::PAGE, ext_1d, false)]);
+        if vsd::read(&cfb::write(&[("VisioDocument", &s_ext1d)])).is_ok() {
+            return Err("extreme 1D connector overflowing f64 hypot was accepted".into());
+        }
+        Ok(())
+    });
+
+    // 48. Adversarial VSD: truncated CFB & VisioDocument sweep, non-Visio OLE2, bad versions, launch::unprotect
+    r.run("vsd-adversarial-truncated-cfb-non-visio-ole2-bad-versions-unprotect", || {
+        let valid = build_rich_vsd(vsd::VSD_VERSION_11, true);
+        for cut in (0..valid.len()).step_by(29) {
+            let _ = vsd::read(&valid[..cut]);
+        }
+
+        // Truncated VisioDocument stream inside a valid CFB
+        let cfb_open = cfb::Cfb::open(&valid).map_err(|e| e.to_string())?;
+        let raw_visio = cfb_open.stream("VisioDocument").map_err(|e| e.to_string())?;
+        for cut in (0..raw_visio.len()).step_by(19) {
+            let truncated = cfb::write(&[("VisioDocument", &raw_visio[..cut])]);
+            let _ = vsd::read(&truncated);
+        }
+
+        // Non-Visio OLE2 file (Word/Excel streams, no VisioDocument)
+        let non_visio = cfb::write(&[("WordDocument", b"hello"), ("Workbook", b"world")]);
+        if vsd::read(&non_visio).is_ok() {
+            return Err("non-Visio OLE2 file was accepted".into());
+        }
+
+        // Unsupported Visio binary versions
+        for ver in [0u8, 5, 10, 12, 255] {
+            let mut bad_hdr = vec![0u8; 0x36];
+            bad_hdr[..20].copy_from_slice(vsd::VSD_SIGNATURE);
+            bad_hdr[0x1A] = ver;
+            let cfb_bad = cfb::write(&[("VisioDocument", &bad_hdr)]);
+            if !matches!(vsd::read(&cfb_bad), Err(vsd::VsdError::UnsupportedVersion(v)) if v == ver) {
+                return Err(format!("unsupported version {ver} did not return UnsupportedVersion"));
+            }
+        }
+
+        // launch::unprotect skips OOXML/ODF probing for "vsd"
+        let unp = launch::unprotect("vsd", valid.clone(), None)?;
+        if unp != valid {
+            return Err("launch::unprotect mutated VSD bytes".into());
+        }
+        Ok(())
+    });
+
+    // 49. Adversarial VSD: 6,000 duplicate ShapeId storm (O(N)), oversized text (>256 KiB), cyclic Styles & BackPages
+    r.run("vsd-adversarial-duplicate-shapeid-storm-oversized-text-cyclic-styles", || {
+        // 6,000 duplicate Shape ID=1 shapes
+        let mut storm_page = Vec::new();
+        for _ in 0..6_000 {
+            storm_page.extend(vsd_make_shape_chunk(1, vsd::read::NO_ID, "", true));
+        }
+        let storm_stream = vsd_build_stream(
+            vsd::VSD_VERSION_11,
+            true,
+            vec![(vsd::read::stream_type::PAGE, storm_page, false)],
+        );
+        let (doc_storm, loaded_storm) = vsd::read(&cfb::write(&[("VisioDocument", &storm_stream)]))
+            .map_err(|e| format!("dup shape storm failed: {e}"))?;
+        if loaded_storm.shapes != 6_000 || doc_storm.pages[0].shapes.len() != 6_000 {
+            return Err(format!("expected 6000 shapes, got {}", doc_storm.pages[0].shapes.len()));
+        }
+        let nat_storm = write_diagram(&doc_storm, None).map_err(|e| format!("write storm .odiagram: {e}"))?;
+        let _ = read_diagram(&nat_storm).map_err(|e| format!("read storm .odiagram: {e}"))?;
+
+        // Oversized Text chunk (> 256 KiB) refused
+        let mut big_txt_p = Vec::new();
+        big_txt_p.extend(vsd_make_shape_chunk(1, vsd::read::NO_ID, "BigTxt", true));
+        let mut txt = Vec::new();
+        let n_chars = 300 * 1024usize;
+        txt.extend_from_slice(&(n_chars as u32).to_le_bytes());
+        txt.extend_from_slice(&1u32.to_le_bytes()); // UTF-8
+        txt.extend(std::iter::repeat_n(b'A', n_chars));
+        big_txt_p.extend(vsd_make_chunk(vsd::read::chunk_type::TEXT, 0, 3, &txt));
+        let big_stream = vsd_build_stream(
+            vsd::VSD_VERSION_11,
+            false,
+            vec![(vsd::read::stream_type::PAGE, big_txt_p, false)],
+        );
+        if vsd::read(&cfb::write(&[("VisioDocument", &big_stream)])).is_ok() {
+            return Err("oversized VSD shape text (>256 KiB) was accepted".into());
+        }
+
+        // Cyclic StyleSheets & BackPages broken cleanly with Report notes
+        let mut ss_stream = Vec::new();
+        let mut ss1 = Vec::new();
+        for v in [2u32, 2, 2] {
+            ss1.extend_from_slice(&v.to_le_bytes());
+        }
+        vsd_push_str(&mut ss1, "S1", true);
+        ss_stream.extend(vsd_make_chunk(vsd::read::chunk_type::STYLESHEET, 1, 1, &ss1));
+        let mut ss2 = Vec::new();
+        for v in [1u32, 1, 1] {
+            ss2.extend_from_slice(&v.to_le_bytes());
+        }
+        vsd_push_str(&mut ss2, "S2", true);
+        ss_stream.extend(vsd_make_chunk(vsd::read::chunk_type::STYLESHEET, 2, 1, &ss2));
+
+        let mut p1 = vec![1u8];
+        p1.extend_from_slice(&2u32.to_le_bytes());
+        vsd_push_str(&mut p1, "BG1", true);
+        let p1_s = vsd_make_chunk(vsd::read::chunk_type::PAGE, 1, 1, &p1);
+        let mut p2 = vec![1u8];
+        p2.extend_from_slice(&1u32.to_le_bytes());
+        vsd_push_str(&mut p2, "BG2", true);
+        let p2_s = vsd_make_chunk(vsd::read::chunk_type::PAGE, 2, 1, &p2);
+
+        let cyc_doc = vsd_build_stream(
+            vsd::VSD_VERSION_11,
+            false,
+            vec![
+                (vsd::read::stream_type::STYLESHEETS, ss_stream, false),
+                (vsd::read::stream_type::PAGE, p1_s, false),
+                (vsd::read::stream_type::PAGE, p2_s, false),
+            ],
+        );
+        let (doc_c, loaded_c) = vsd::read(&cfb::write(&[("VisioDocument", &cyc_doc)]))
+            .map_err(|e| format!("cyclic styles/backpages failed: {e}"))?;
+        if doc_c.style_sheet(1).and_then(|s| s.line_style).is_some() {
+            return Err("cyclic VSD StyleSheet was not broken".into());
+        }
+        if doc_c.pages.iter().any(|p| p.back_page.is_some()) {
+            return Err("cyclic VSD BackPage was not broken".into());
+        }
+        let rep = loaded_c.report.lines();
+        if !rep.iter().any(|l| l.contains("StyleSheet")) || !rep.iter().any(|l| l.contains("BackPage")) {
+            return Err(format!("missing cycle-break report notes: {rep:?}"));
+        }
+        Ok(())
+    });
+
+    // 50. Security-verifier-3 Wave 3 regressions (Must-fix #1-#2, Should-fix #3-#4)
+    r.run("vsd-security-verifier-3-regressions-1-to-4", || {
+        // #1: Non-ASCII multi-byte UTF-8 OLE2 CFB entry names ("éé", "😀") where byte 3 is mid-codepoint must never panic.
+        let base_visio = vsd_build_stream(
+            vsd::VSD_VERSION_11,
+            false,
+            vec![(
+                vsd::read::stream_type::PAGE,
+                vsd_make_shape_chunk(1, vsd::read::NO_ID, "Ok", true),
+                false,
+            )],
+        );
+        let utf8_cfb = cfb::write(&[
+            ("VisioDocument", &base_visio),
+            ("éé", b"non-ascii-2byte"),
+            ("😀", b"non-ascii-4byte"),
+        ]);
+        let (doc_u, _) = vsd::read(&utf8_cfb).map_err(|e| format!("utf8 CFB entry failed: {e}"))?;
+        if doc_u.pages.len() != 1 || doc_u.pages[0].shapes.len() != 1 {
+            return Err("utf8 CFB entry parse mismatch".into());
+        }
+
+        // #2: Duplicate StyleSheet IDs and duplicate Page IDs hiding a first-wins 1 <-> 2 cycle must be broken.
+        let mut ss_dup = Vec::new();
+        for (id, next) in [
+            (1u32, 2u32),
+            (1, vsd::read::NO_ID),
+            (2, 1),
+            (2, vsd::read::NO_ID),
+        ] {
+            let mut body = Vec::new();
+            for v in [next, next, next] {
+                body.extend_from_slice(&v.to_le_bytes());
+            }
+            vsd_push_str(&mut body, &format!("S{id}"), true);
+            ss_dup.extend(vsd_make_chunk(vsd::read::chunk_type::STYLESHEET, id, 1, &body));
+        }
+        let make_bg_page = |id: u32, bp: u32| -> Vec<u8> {
+            let mut b = vec![1u8];
+            b.extend_from_slice(&bp.to_le_bytes());
+            vsd_push_str(&mut b, &format!("P{id}"), true);
+            vsd_make_chunk(vsd::read::chunk_type::PAGE, id, 1, &b)
+        };
+        let dup_cyc_stream = vsd_build_stream(
+            vsd::VSD_VERSION_11,
+            false,
+            vec![
+                (vsd::read::stream_type::STYLESHEETS, ss_dup, false),
+                (vsd::read::stream_type::PAGE, make_bg_page(1, 2), false),
+                (vsd::read::stream_type::PAGE, make_bg_page(1, vsd::read::NO_ID), false),
+                (vsd::read::stream_type::PAGE, make_bg_page(2, 1), false),
+                (vsd::read::stream_type::PAGE, make_bg_page(2, vsd::read::NO_ID), false),
+            ],
+        );
+        let (doc_dc, loaded_dc) = vsd::read(&cfb::write(&[("VisioDocument", &dup_cyc_stream)]))
+            .map_err(|e| format!("dup-id cycle failed: {e}"))?;
+        if doc_dc.style_sheet(1).and_then(|s| s.line_style).is_some()
+            || doc_dc.style_sheet(2).and_then(|s| s.line_style).is_some()
+        {
+            return Err("first-wins duplicate StyleSheet cycle survived!".into());
+        }
+        if doc_dc.page(1).and_then(|p| p.back_page).is_some()
+            || doc_dc.page(2).and_then(|p| p.back_page).is_some()
+        {
+            return Err("first-wins duplicate BackPage cycle survived!".into());
+        }
+        let rep_dc = loaded_dc.report.lines();
+        if !rep_dc.iter().any(|l| l.contains("StyleSheet"))
+            || !rep_dc.iter().any(|l| l.contains("BackPage"))
+        {
+            return Err(format!("missing duplicate-ID cycle report notes: {rep_dc:?}"));
+        }
+
+        // #3: Order-independent non-Group ancestor stripping: Child C (visited first) has parent Group A;
+        // Group A has invalid non-Group parent B -> A becomes top-level, C stays inside A!
+        let mut ord_p = Vec::new();
+        ord_p.extend(vsd_make_shape_chunk(1, 2, "ChildC", true)); // visited BEFORE Group A
+        ord_p.extend(vsd_make_group_chunk(2, 10, "GroupA", true)); // invalid parent = non-Group B(10)
+        ord_p.extend(vsd_make_shape_chunk(10, vsd::read::NO_ID, "LeafB", true));
+        let ord_s = vsd_build_stream(
+            vsd::VSD_VERSION_11,
+            false,
+            vec![(vsd::read::stream_type::PAGE, ord_p, false)],
+        );
+        let (doc_ord, _) = vsd::read(&cfb::write(&[("VisioDocument", &ord_s)]))
+            .map_err(|e| format!("order-independent parent strip failed: {e}"))?;
+        let p_ord = &doc_ord.pages[0];
+        let grp_a = p_ord.shape(2).ok_or("missing GroupA")?;
+        if grp_a.children != vec![1] {
+            return Err(format!("ChildC was detached from GroupA: {:?}", grp_a.children));
+        }
+        if !p_ord.top_level.contains(&2) || p_ord.top_level.contains(&1) {
+            return Err(format!("unexpected top_level: {:?}", p_ord.top_level));
+        }
+
+        // #4: Level-nested Group with duplicate raw ID resolves via ParentRef::Actual without aliasing raw_to_actual:
+        // raw=1 -> sid=1, duplicate Group raw=1 -> sid=2 (level-nested child 100), later Group raw=2 -> sid=3 (raw_to_actual[2]=3).
+        let mut alias_p = Vec::new();
+        alias_p.extend(vsd_make_shape_chunk(1, vsd::read::NO_ID, "First1", true)); // raw=1 -> sid=1
+        // Group raw=1 at level 2 -> gets sid=2!
+        let mut g_dup = Vec::new();
+        for v in [vsd::read::NO_ID; 6] {
+            g_dup.extend_from_slice(&v.to_le_bytes());
+        }
+        vsd_push_str(&mut g_dup, "DupGroup", true);
+        alias_p.extend(vsd_make_chunk(vsd::read::chunk_type::GROUP, 1, 2, &g_dup));
+        // Level-nested child at level 3 (parent_raw_id = NO_ID -> uses enclosing_gid = 2)
+        let mut ch_lvl = Vec::new();
+        for v in [vsd::read::NO_ID; 6] {
+            ch_lvl.extend_from_slice(&v.to_le_bytes());
+        }
+        vsd_push_str(&mut ch_lvl, "NestedChild", true);
+        alias_p.extend(vsd_make_chunk(vsd::read::chunk_type::SHAPE, 100, 3, &ch_lvl));
+        // Later Group raw=2 at level 2 -> sid=2 already used, so allocated sid=3, AND raw_to_actual[2] = 3!
+        let mut g_later = Vec::new();
+        for v in [vsd::read::NO_ID; 6] {
+            g_later.extend_from_slice(&v.to_le_bytes());
+        }
+        vsd_push_str(&mut g_later, "LaterGroupRaw2", true);
+        alias_p.extend(vsd_make_chunk(vsd::read::chunk_type::GROUP, 2, 2, &g_later));
+
+        let alias_s = vsd_build_stream(
+            vsd::VSD_VERSION_11,
+            false,
+            vec![(vsd::read::stream_type::PAGE, alias_p, false)],
+        );
+        let (doc_al, _) = vsd::read(&cfb::write(&[("VisioDocument", &alias_s)]))
+            .map_err(|e| format!("level-nested alias test failed: {e}"))?;
+        let p_al = &doc_al.pages[0];
+        let dup_grp = p_al.shape(2).ok_or("missing DupGroup (sid=2)")?;
+        let later_grp = p_al.shape(3).ok_or("missing LaterGroupRaw2 (sid=3)")?;
+        if dup_grp.children != vec![100] || !later_grp.children.is_empty() {
+            return Err(format!(
+                "level-nested child mis-parented: dup_grp={:?}, later_grp={:?}",
+                dup_grp.children, later_grp.children
+            ));
+        }
+
+        let nat_al = write_diagram(&doc_al, None).map_err(|e| format!("write alias .odiagram: {e}"))?;
+        let _ = read_diagram(&nat_al).map_err(|e| format!("read alias .odiagram: {e}"))?;
+        Ok(())
+    });
+}
+
+// ── Clean-Room Synthetic VSD Binary Helpers (for Corpus Tests) ───────────────
+
+fn vsd_push_str(buf: &mut Vec<u8>, s: &str, v11: bool) {
+    if v11 {
+        let bytes: Vec<u8> = s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        buf.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&bytes);
+    } else {
+        let bytes = s.as_bytes();
+        buf.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+        buf.extend_from_slice(bytes);
+    }
+}
+
+fn vsd_make_chunk(ctype: u32, id: u32, level: u16, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(19 + payload.len());
+    out.extend_from_slice(&ctype.to_le_bytes());
+    out.extend_from_slice(&id.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&level.to_le_bytes());
+    out.push(0u8);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn vsd_make_shape_chunk(id: u32, parent: u32, name: &str, v11: bool) -> Vec<u8> {
+    let mut p = Vec::new();
+    for v in [parent, vsd::read::NO_ID, vsd::read::NO_ID, vsd::read::NO_ID, vsd::read::NO_ID, vsd::read::NO_ID] {
+        p.extend_from_slice(&v.to_le_bytes());
+    }
+    vsd_push_str(&mut p, name, v11);
+    vsd_make_chunk(vsd::read::chunk_type::SHAPE, id, 2, &p)
+}
+
+fn vsd_make_group_chunk(id: u32, parent: u32, name: &str, v11: bool) -> Vec<u8> {
+    let mut p = Vec::new();
+    for v in [parent, vsd::read::NO_ID, vsd::read::NO_ID, vsd::read::NO_ID, vsd::read::NO_ID, vsd::read::NO_ID] {
+        p.extend_from_slice(&v.to_le_bytes());
+    }
+    vsd_push_str(&mut p, name, v11);
+    vsd_make_chunk(vsd::read::chunk_type::GROUP, id, 2, &p)
+}
+
+fn vsd_encode_ptr(ptr: (u32, u32, u32, u16), v11: bool) -> Vec<u8> {
+    let (ptype, off, len, fmt) = ptr;
+    let mut out = Vec::new();
+    if v11 {
+        out.extend_from_slice(&ptype.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&off.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&fmt.to_le_bytes());
+    } else {
+        out.extend_from_slice(&ptype.to_le_bytes());
+        out.extend_from_slice(&fmt.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&off.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+    }
+    out
+}
+
+fn vsd_make_ptr_list(ptrs: &[(u32, u32, u32, u16)], v11: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&4u32.to_le_bytes());
+    out.extend_from_slice(&(ptrs.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    for &p in ptrs {
+        out.extend_from_slice(&vsd_encode_ptr(p, v11));
+    }
+    out
+}
+
+fn vsd_build_stream(version: u8, compressed: bool, streams: Vec<(u32, Vec<u8>, bool)>) -> Vec<u8> {
+    let v11 = version == vsd::VSD_VERSION_11;
+    let hdr_len = if v11 { 0x36 } else { 0x34 };
+    let mut doc = vec![0u8; hdr_len];
+    doc[..20].copy_from_slice(vsd::VSD_SIGNATURE);
+    doc[0x1A] = version;
+
+    let mut ptrs = Vec::new();
+    for (stype, raw, is_list) in streams {
+        let payload = if compressed { vsd::read::compress_lzss(&raw) } else { raw };
+        let off = doc.len() as u32;
+        let len = payload.len() as u32;
+        doc.extend_from_slice(&payload);
+        let mut fmt = if is_list { vsd::read::PTR_FMT_POINTER_LIST } else { vsd::read::PTR_FMT_CHUNK_STREAM };
+        if compressed {
+            fmt |= vsd::read::PTR_FMT_COMPRESSED;
+        }
+        ptrs.push((stype, off, len, fmt));
+    }
+    let tr_raw = vsd_make_ptr_list(&ptrs, v11);
+    let tr_payload = if compressed { vsd::read::compress_lzss(&tr_raw) } else { tr_raw };
+    let tr_off = doc.len() as u32;
+    let tr_len = tr_payload.len() as u32;
+    doc.extend_from_slice(&tr_payload);
+    let mut t_fmt = vsd::read::PTR_FMT_POINTER_LIST;
+    if compressed {
+        t_fmt |= vsd::read::PTR_FMT_COMPRESSED;
+    }
+    let t_enc = vsd_encode_ptr((vsd::read::stream_type::TRAILER, tr_off, tr_len, t_fmt), v11);
+    doc[0x24..0x24 + t_enc.len()].copy_from_slice(&t_enc);
+    let total = doc.len() as u32;
+    doc[0x1C..0x20].copy_from_slice(&total.to_le_bytes());
+    doc
+}
+
+fn vsd_make_summary_info(title: &str) -> Vec<u8> {
+    const FMTID: [u8; 16] = [
+        0xE0, 0x85, 0x9F, 0xF2, 0xF9, 0x4F, 0x68, 0x10, 0xAB, 0x91, 0x08, 0x00, 0x2B, 0x27, 0xB3, 0xD9,
+    ];
+    let mut out = vec![0u8; 48];
+    out[0..2].copy_from_slice(&0xFFFEu16.to_le_bytes());
+    out[24..28].copy_from_slice(&1u32.to_le_bytes());
+    out[28..44].copy_from_slice(&FMTID);
+    out[44..48].copy_from_slice(&48u32.to_le_bytes());
+
+    let mut sec = Vec::new();
+    let utf16: Vec<u16> = title.encode_utf16().chain(std::iter::once(0u16)).collect();
+    let prop_rel_off = 16u32;
+    let sec_size = prop_rel_off + 8 + (utf16.len() as u32) * 2;
+    sec.extend_from_slice(&sec_size.to_le_bytes());
+    sec.extend_from_slice(&1u32.to_le_bytes());
+    sec.extend_from_slice(&2u32.to_le_bytes()); // PIDSI_TITLE
+    sec.extend_from_slice(&prop_rel_off.to_le_bytes());
+    sec.extend_from_slice(&0x001Fu32.to_le_bytes()); // VT_LPWSTR
+    sec.extend_from_slice(&(utf16.len() as u32).to_le_bytes());
+    for u in utf16 {
+        sec.extend_from_slice(&u.to_le_bytes());
+    }
+    out.extend_from_slice(&sec);
+    out
+}
+
+fn build_rich_vsd(version: u8, compressed: bool) -> Vec<u8> {
+    let v11 = version == vsd::VSD_VERSION_11;
+    let pt_per_in = 72.0f64;
+
+    // Colors
+    let mut col = Vec::new();
+    col.extend_from_slice(&3u32.to_le_bytes());
+    col.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+    col.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0x00]);
+    col.extend_from_slice(&[0x25, 0x63, 0xEB, 0x00]);
+    let colors_s = vsd_make_chunk(vsd::read::chunk_type::COLORS, 0, 1, &col);
+
+    // FaceNames
+    let mut fonts_s = Vec::new();
+    for (id, name) in [(1u16, "IBM Plex Sans"), (2u16, "IBM Plex Mono")] {
+        let mut p = Vec::new();
+        p.extend_from_slice(&id.to_le_bytes());
+        p.extend_from_slice(&0u16.to_le_bytes());
+        vsd_push_str(&mut p, name, v11);
+        fonts_s.extend(vsd_make_chunk(vsd::read::chunk_type::FACE_NAME, id as u32, 1, &p));
+    }
+
+    // StyleSheets (2-level chain)
+    let mut styles_s = Vec::new();
+    let mut ss1 = Vec::new();
+    for v in [vsd::read::NO_ID; 3] {
+        ss1.extend_from_slice(&v.to_le_bytes());
+    }
+    vsd_push_str(&mut ss1, "BaseStyle", v11);
+    styles_s.extend(vsd_make_chunk(vsd::read::chunk_type::STYLESHEET, 1, 1, &ss1));
+    styles_s.extend(vsd_make_chunk(
+        vsd::read::chunk_type::FILL,
+        0,
+        2,
+        &[0xFF, 0xE0, 0xE7, 0xFF, 0, 1, 0xFF, 0xFF, 0xFF, 0, 1],
+    ));
+    let mut ss2 = Vec::new();
+    for v in [1u32, 1, 1] {
+        ss2.extend_from_slice(&v.to_le_bytes());
+    }
+    vsd_push_str(&mut ss2, "ChildStyle", v11);
+    styles_s.extend(vsd_make_chunk(vsd::read::chunk_type::STYLESHEET, 2, 1, &ss2));
+
+    // Master 10
+    let mut master_s = Vec::new();
+    let mut m_hdr = vec![1u8]; // MasterType::Normal
+    vsd_push_str(&mut m_hdr, "FlowBox", v11);
+    vsd_push_str(&mut m_hdr, "{10}", v11);
+    vsd_push_str(&mut m_hdr, "Standard box", v11);
+    master_s.extend(vsd_make_chunk(vsd::read::chunk_type::MASTER, 10, 1, &m_hdr));
+    master_s.extend(vsd_make_shape_chunk(1, vsd::read::NO_ID, "MasterRect", v11));
+
+    // Page 1 (foreground, back_page = 2)
+    let mut page1 = Vec::new();
+    let mut pg1 = vec![0u8];
+    pg1.extend_from_slice(&2u32.to_le_bytes());
+    vsd_push_str(&mut pg1, "MainFlow", v11);
+    page1.extend(vsd_make_chunk(vsd::read::chunk_type::PAGE, 1, 1, &pg1));
+    let mut pp1 = Vec::new();
+    for f in [14.0f64, 10.0, 1.0, 1.0] {
+        pp1.extend_from_slice(&f.to_le_bytes());
+    }
+    page1.extend(vsd_make_chunk(vsd::read::chunk_type::PAGE_PROPS, 0, 2, &pp1));
+
+    // Layers 0 and 1
+    let mut l0 = vec![2u8, 0, 0, 0, 0x37, 0];
+    vsd_push_str(&mut l0, "Nodes", v11);
+    page1.extend(vsd_make_chunk(vsd::read::chunk_type::LAYER, 0, 2, &l0));
+    let mut l1 = vec![0xFEu8, 0, 0, 0, 0x3F, 0];
+    vsd_push_str(&mut l1, "Connectors", v11);
+    page1.extend(vsd_make_chunk(vsd::read::chunk_type::LAYER, 1, 2, &l1));
+
+    // Shape 1: full geometry + UTF-16LE multi-run text + Prop
+    let mut sh1 = Vec::new();
+    for v in [vsd::read::NO_ID, 10, vsd::read::NO_ID, 2, 2, 2] {
+        sh1.extend_from_slice(&v.to_le_bytes());
+    }
+    vsd_push_str(&mut sh1, "IngestBox", v11);
+    page1.extend(vsd_make_chunk(vsd::read::chunk_type::SHAPE, 1, 2, &sh1));
+
+    let mut xf1 = Vec::new();
+    for f in [2.5f64, 5.0, 2.0, 1.2, 1.0, 0.6, 0.0] {
+        xf1.extend_from_slice(&f.to_le_bytes());
+    }
+    xf1.extend_from_slice(&[0, 0]);
+    page1.extend(vsd_make_chunk(vsd::read::chunk_type::XFORM, 0, 3, &xf1));
+
+    let mut line1 = Vec::new();
+    line1.extend_from_slice(&(1.5 / pt_per_in).to_le_bytes());
+    line1.extend_from_slice(&[2, 0, 0, 0, 0, 1]);
+    line1.extend_from_slice(&0.08f64.to_le_bytes());
+    line1.extend_from_slice(&[0, 0, 2, 2, 0]);
+    page1.extend(vsd_make_chunk(vsd::read::chunk_type::LINE, 0, 3, &line1));
+    page1.extend(vsd_make_chunk(
+        vsd::read::chunk_type::FILL,
+        0,
+        3,
+        &[0xFF, 0xDB, 0xEA, 0xFE, 0, 1, 0xFF, 0xFF, 0xFF, 0, 1],
+    ));
+    let mut lmem1 = Vec::new();
+    vsd_push_str(&mut lmem1, "0", v11);
+    page1.extend(vsd_make_chunk(vsd::read::chunk_type::LAYER_MEM, 0, 3, &lmem1));
+
+    // Geometry rows: MoveTo, LineTo, ArcTo, EllipticalArcTo, Ellipse, PolylineTo, NURBSTo, SplineStart, SplineKnot, RelMoveTo, RelLineTo (11 rows)
+    page1.extend(vsd_make_chunk(vsd::read::chunk_type::GEOM, 0, 3, &[0]));
+    let f2 = |a: f64, b: f64| [a.to_le_bytes(), b.to_le_bytes()].concat();
+    let f3 = |a: f64, b: f64, c: f64| [a.to_le_bytes(), b.to_le_bytes(), c.to_le_bytes()].concat();
+    let f6 = |v: [f64; 6]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    page1.extend(vsd_make_chunk(vsd::read::chunk_type::MOVE_TO, 1, 4, &f2(0.0, 0.0)));
+    page1.extend(vsd_make_chunk(vsd::read::chunk_type::LINE_TO, 2, 4, &f2(2.0, 0.0)));
+    page1.extend(vsd_make_chunk(vsd::read::chunk_type::ARC_TO, 3, 4, &f3(2.0, 1.2, 0.15)));
+    page1.extend(vsd_make_chunk(vsd::read::chunk_type::ELLIPTICAL_ARC_TO, 4, 4, &f6([0.5, 1.2, 1.2, 1.3, 0.0, 1.5])));
+    page1.extend(vsd_make_chunk(vsd::read::chunk_type::ELLIPSE, 5, 4, &f6([1.0, 0.6, 1.5, 0.6, 1.0, 0.9])));
+
+    let mut poly = f2(0.0, 1.2);
+    poly.extend_from_slice(&[1, 1]); // local coords
+    poly.extend_from_slice(&2u32.to_le_bytes());
+    poly.extend_from_slice(&f2(0.4, 1.1));
+    poly.extend_from_slice(&f2(0.2, 1.15));
+    page1.extend(vsd_make_chunk(vsd::read::chunk_type::POLYLINE_TO, 6, 4, &poly));
+
+    let mut nurbs = f6([0.0, 0.0, 1.0, 1.0, 0.0, 1.0]);
+    nurbs.extend_from_slice(&3u16.to_le_bytes());
+    nurbs.extend_from_slice(&[1, 1]);
+    nurbs.extend_from_slice(&2u32.to_le_bytes());
+    for pt in [[0.1f64, 0.8, 0.33, 1.0], [0.05, 0.4, 0.66, 1.0]] {
+        for v in pt {
+            nurbs.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    page1.extend(vsd_make_chunk(vsd::read::chunk_type::NURBS_TO, 7, 4, &nurbs));
+
+    let mut sp_start = [0.0f64, 0.0, 0.0, 0.0, 0.5]
+        .iter()
+        .flat_map(|x| x.to_le_bytes())
+        .collect::<Vec<u8>>();
+    sp_start.extend_from_slice(&2u16.to_le_bytes());
+    page1.extend(vsd_make_chunk(vsd::read::chunk_type::SPLINE_START, 8, 4, &sp_start));
+    page1.extend(vsd_make_chunk(vsd::read::chunk_type::SPLINE_KNOT, 9, 4, &f3(0.5, 0.5, 1.0)));
+    page1.extend(vsd_make_chunk(vsd::read::chunk_type::REL_MOVE_TO, 10, 4, &f2(0.0, 0.0)));
+    page1.extend(vsd_make_chunk(vsd::read::chunk_type::REL_LINE_TO, 11, 4, &f2(1.0, 0.0)));
+
+    // UTF-16LE text "Edge Café Node" (14 chars: 9 bold + 5 italic)
+    let text_str = "Edge Café Node";
+    let utf16: Vec<u8> = text_str.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    let mut txt = Vec::new();
+    txt.extend_from_slice(&(text_str.encode_utf16().count() as u32).to_le_bytes());
+    txt.extend_from_slice(&2u32.to_le_bytes());
+    txt.extend_from_slice(&utf16);
+    page1.extend(vsd_make_chunk(vsd::read::chunk_type::TEXT, 0, 3, &txt));
+
+    let mut c0 = Vec::new();
+    c0.extend_from_slice(&9u32.to_le_bytes());
+    c0.extend_from_slice(&1u16.to_le_bytes());
+    c0.extend_from_slice(&[0xFF, 0x11, 0x18, 0x27, 0, 0x01]); // bold
+    c0.extend_from_slice(&(12.0 / pt_per_in).to_le_bytes());
+    page1.extend(vsd_make_chunk(vsd::read::chunk_type::CHAR_IX, 0, 3, &c0));
+
+    let mut c1 = Vec::new();
+    c1.extend_from_slice(&5u32.to_le_bytes());
+    c1.extend_from_slice(&2u16.to_le_bytes());
+    c1.extend_from_slice(&[2, 0, 0, 0, 0, 0x02]); // italic, palette 2
+    c1.extend_from_slice(&(10.0 / pt_per_in).to_le_bytes());
+    page1.extend(vsd_make_chunk(vsd::read::chunk_type::CHAR_IX, 1, 3, &c1));
+
+    let mut p_ix = Vec::new();
+    p_ix.extend_from_slice(&14u32.to_le_bytes());
+    for f in [0.0f64, 0.0, 0.0, 0.0, 0.0, 1.2] {
+        p_ix.extend_from_slice(&f.to_le_bytes());
+    }
+    p_ix.push(1);
+    page1.extend(vsd_make_chunk(vsd::read::chunk_type::PARA_IX, 0, 3, &p_ix));
+
+    let mut prop = vec![0u8, 0, 0];
+    vsd_push_str(&mut prop, "Tier", v11);
+    vsd_push_str(&mut prop, "Service Tier", v11);
+    vsd_push_str(&mut prop, "Primary", v11);
+    vsd_push_str(&mut prop, "", v11);
+    vsd_push_str(&mut prop, "", v11);
+    page1.extend(vsd_make_chunk(vsd::read::chunk_type::PROP, 0, 3, &prop));
+
+    // Group 2 containing Child Shape 3
+    page1.extend(vsd_make_group_chunk(2, vsd::read::NO_ID, "TargetGroup", v11));
+    let mut xf2 = Vec::new();
+    for f in [8.0f64, 5.0, 2.4, 1.4, 1.2, 0.7, 0.0] {
+        xf2.extend_from_slice(&f.to_le_bytes());
+    }
+    xf2.extend_from_slice(&[0, 0]);
+    page1.extend(vsd_make_chunk(vsd::read::chunk_type::XFORM, 0, 3, &xf2));
+
+    page1.extend(vsd_make_shape_chunk(3, 2, "SubBox", v11));
+    let mut xf3 = Vec::new();
+    for f in [1.2f64, 0.7, 2.0, 1.0, 1.0, 0.5, 0.0] {
+        xf3.extend_from_slice(&f.to_le_bytes());
+    }
+    xf3.extend_from_slice(&[0, 0]);
+    page1.extend(vsd_make_chunk(vsd::read::chunk_type::XFORM, 0, 4, &xf3));
+
+    // 1D Connector 4 glued statically to Shape 1 and dynamically to Group 2
+    page1.extend(vsd_make_shape_chunk(4, vsd::read::NO_ID, "GlueLink", v11));
+    let mut xf1d = Vec::new();
+    for f in [3.5f64, 5.0, 6.8, 5.0] {
+        xf1d.extend_from_slice(&f.to_le_bytes());
+    }
+    page1.extend(vsd_make_chunk(vsd::read::chunk_type::XFORM_1D, 0, 3, &xf1d));
+    let mut lmem4 = Vec::new();
+    vsd_push_str(&mut lmem4, "1", v11);
+    page1.extend(vsd_make_chunk(vsd::read::chunk_type::LAYER_MEM, 0, 3, &lmem4));
+
+    // Connects
+    let mut cn1 = Vec::new();
+    cn1.extend_from_slice(&4u32.to_le_bytes());
+    cn1.extend_from_slice(&FROM_PART_BEGIN.to_le_bytes());
+    cn1.extend_from_slice(&1u32.to_le_bytes());
+    cn1.extend_from_slice(&(TO_PART_CONNECTION_BASE + 1).to_le_bytes());
+    page1.extend(vsd_make_chunk(vsd::read::chunk_type::CONNECT, 0, 2, &cn1));
+
+    let mut cn2 = Vec::new();
+    cn2.extend_from_slice(&4u32.to_le_bytes());
+    cn2.extend_from_slice(&FROM_PART_END.to_le_bytes());
+    cn2.extend_from_slice(&2u32.to_le_bytes());
+    cn2.extend_from_slice(&TO_PART_WHOLE_SHAPE.to_le_bytes());
+    page1.extend(vsd_make_chunk(vsd::read::chunk_type::CONNECT, 1, 2, &cn2));
+
+    // Page 2 (Background)
+    let mut page2 = Vec::new();
+    let mut pg2 = vec![1u8];
+    pg2.extend_from_slice(&vsd::read::NO_ID.to_le_bytes());
+    vsd_push_str(&mut pg2, "TitleBG", v11);
+    page2.extend(vsd_make_chunk(vsd::read::chunk_type::PAGE, 2, 1, &pg2));
+    page2.extend(vsd_make_shape_chunk(10, vsd::read::NO_ID, "Border", v11));
+
+    let visio_doc = vsd_build_stream(
+        version,
+        compressed,
+        vec![
+            (vsd::read::stream_type::COLORS, colors_s, false),
+            (vsd::read::stream_type::FONT_NAMES, fonts_s, false),
+            (vsd::read::stream_type::STYLESHEETS, styles_s, false),
+            (vsd::read::stream_type::MASTER, master_s, false),
+            (vsd::read::stream_type::PAGE, page1, false),
+            (vsd::read::stream_type::PAGE, page2, false),
+        ],
+    );
+    let summary = vsd_make_summary_info("Wave3 Binary VSD Architecture");
+    cfb::write(&[("VisioDocument", &visio_doc), ("\x05SummaryInformation", &summary)])
+}
+
+fn build_v6_visio_stream(compressed: bool) -> Vec<u8> {
+    let mut page1 = Vec::new();
+    let mut pg = vec![0u8];
+    pg.extend_from_slice(&vsd::read::NO_ID.to_le_bytes());
+    vsd_push_str(&mut pg, "LegacyPage", false);
+    page1.extend(vsd_make_chunk(vsd::read::chunk_type::PAGE, 1, 1, &pg));
+    page1.extend(vsd_make_shape_chunk(1, vsd::read::NO_ID, "BoxV6", false));
+
+    // Windows-1252 encoded "Legacy Café" (0xE9 = é)
+    let cp1252 = b"Legacy Caf\xe9";
+    let mut txt = Vec::new();
+    txt.extend_from_slice(&(cp1252.len() as u32).to_le_bytes());
+    txt.extend_from_slice(&0u32.to_le_bytes()); // version default -> v6 8-bit
+    txt.extend_from_slice(cp1252);
+    page1.extend(vsd_make_chunk(vsd::read::chunk_type::TEXT, 0, 3, &txt));
+
+    // Unmodeled legacy chunk 0x7777
+    page1.extend(vsd_make_chunk(0x7777, 0, 2, &[0xDE, 0xAD, 0xBE, 0xEF]));
+
+    vsd_build_stream(
+        vsd::VSD_VERSION_6,
+        compressed,
+        vec![
+            (vsd::read::stream_type::PAGE, page1, false),
+            (0x0099, vec![1, 2, 3, 4], false), // unmodeled legacy stream
+        ],
+    )
+}
+
+/// Builds a genuine OLE2 CFB v3 containing `VisioDocument` plus real `VBA` (`kind = 1` +
+/// `VBA/_VBA_PROJECT`) and `MBD0001` (`kind = 1`) storages to verify `Kind::Inert` reporting.
+fn write_cfb_with_vba_and_ole(visio_doc: &[u8]) -> Vec<u8> {
+    const SSZ: usize = 512;
+    const FREESECT: u32 = 0xFFFF_FFFF;
+    const ENDOFCHAIN: u32 = 0xFFFF_FFFE;
+    const FATSECT: u32 = 0xFFFF_FFFD;
+    const NOSTREAM: u32 = 0xFFFF_FFFF;
+
+    // Pad VisioDocument to >= 4096 bytes so it lives in regular sectors cleanly.
+    let mut vdoc = visio_doc.to_vec();
+    if vdoc.len() < 4096 {
+        vdoc.resize(4096, 0);
+    }
+    let n_vdoc = vdoc.len().div_ceil(SSZ);
+    let mut sectors: Vec<Vec<u8>> = Vec::new();
+    let mut fat: Vec<u32> = Vec::new();
+    for k in 0..n_vdoc {
+        let mut s = vdoc[k * SSZ..((k + 1) * SSZ).min(vdoc.len())].to_vec();
+        s.resize(SSZ, 0);
+        sectors.push(s);
+        fat.push(if k + 1 == n_vdoc { ENDOFCHAIN } else { (k + 1) as u32 });
+    }
+
+    // 2 directory sectors (8 entries of 128 bytes): Root(0), VisioDocument(1), VBA(2), _VBA_PROJECT(3), MBD0001(4)
+    let mut dir = vec![0u8; 2 * SSZ];
+    let put_entry = |dir: &mut Vec<u8>, at: usize, name: &str, kind: u8, left: u32, right: u32, child: u32, start: u32, size: u32| {
+        let e = &mut dir[at * 128..(at + 1) * 128];
+        let units: Vec<u16> = name.encode_utf16().take(31).collect();
+        for (k, u) in units.iter().enumerate() {
+            e[2 * k..2 * k + 2].copy_from_slice(&u.to_le_bytes());
+        }
+        e[0x40..0x42].copy_from_slice(&(((units.len() + 1) * 2) as u16).to_le_bytes());
+        e[0x42] = kind;
+        e[0x43] = 1;
+        e[0x44..0x48].copy_from_slice(&left.to_le_bytes());
+        e[0x48..0x4C].copy_from_slice(&right.to_le_bytes());
+        e[0x4C..0x50].copy_from_slice(&child.to_le_bytes());
+        e[0x74..0x78].copy_from_slice(&start.to_le_bytes());
+        e[0x78..0x7C].copy_from_slice(&size.to_le_bytes());
+    };
+    for k in 5..8 {
+        put_entry(&mut dir, k, "", 0, NOSTREAM, NOSTREAM, NOSTREAM, 0, 0);
+        dir[k * 128 + 0x40] = 0;
+        dir[k * 128 + 0x41] = 0;
+        dir[k * 128 + 0x43] = 0;
+    }
+    put_entry(&mut dir, 0, "Root Entry", 5, NOSTREAM, NOSTREAM, 1, ENDOFCHAIN, 0);
+    put_entry(&mut dir, 1, "VisioDocument", 2, NOSTREAM, 2, NOSTREAM, 0, vdoc.len() as u32);
+    put_entry(&mut dir, 2, "VBA", 1, NOSTREAM, 4, 3, 0, 0);
+    put_entry(&mut dir, 3, "_VBA_PROJECT", 2, NOSTREAM, NOSTREAM, NOSTREAM, ENDOFCHAIN, 0);
+    put_entry(&mut dir, 4, "MBD0001", 1, NOSTREAM, NOSTREAM, NOSTREAM, 0, 0);
+
+    let dir_start = sectors.len() as u32;
+    sectors.push(dir[..SSZ].to_vec());
+    fat.push(dir_start + 1);
+    sectors.push(dir[SSZ..].to_vec());
+    fat.push(ENDOFCHAIN);
+
+    let fat_sector = sectors.len() as u32;
+    fat.push(FATSECT);
+    fat.resize(SSZ / 4, FREESECT);
+    sectors.push(fat.iter().flat_map(|v| v.to_le_bytes()).collect());
+
+    let mut hdr = vec![0u8; SSZ];
+    hdr[..8].copy_from_slice(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
+    hdr[0x18..0x1A].copy_from_slice(&0x3Eu16.to_le_bytes());
+    hdr[0x1A..0x1C].copy_from_slice(&3u16.to_le_bytes());
+    hdr[0x1C..0x1E].copy_from_slice(&0xFFFEu16.to_le_bytes());
+    hdr[0x1E..0x20].copy_from_slice(&9u16.to_le_bytes());
+    hdr[0x20..0x22].copy_from_slice(&6u16.to_le_bytes());
+    hdr[0x2C..0x30].copy_from_slice(&1u32.to_le_bytes()); // nfat = 1
+    hdr[0x30..0x34].copy_from_slice(&dir_start.to_le_bytes());
+    hdr[0x38..0x3C].copy_from_slice(&4096u32.to_le_bytes());
+    hdr[0x3C..0x40].copy_from_slice(&ENDOFCHAIN.to_le_bytes());
+    hdr[0x40..0x44].copy_from_slice(&0u32.to_le_bytes());
+    hdr[0x44..0x48].copy_from_slice(&ENDOFCHAIN.to_le_bytes());
+    hdr[0x48..0x4C].copy_from_slice(&0u32.to_le_bytes());
+    for k in 0..109 {
+        let v = if k == 0 { fat_sector } else { FREESECT };
+        hdr[0x4C + 4 * k..0x50 + 4 * k].copy_from_slice(&v.to_le_bytes());
+    }
+    let mut out = hdr;
+    for s in sectors {
+        out.extend_from_slice(&s);
+    }
+    out
 }
 
 fn encode_b64_test(input: &[u8]) -> String {
@@ -2154,7 +3313,7 @@ fn collect_visio_files(dir: &Path, out: &mut Vec<PathBuf>) {
             collect_visio_files(&p, out);
         } else if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
             let ext = ext.to_ascii_lowercase();
-            if matches!(ext.as_str(), "vsdx" | "vssx" | "vstx" | "vsdm" | "vssm" | "vstm" | "odg" | "svg" | "vdx") {
+            if matches!(ext.as_str(), "vsdx" | "vssx" | "vstx" | "vsdm" | "vssm" | "vstm" | "odg" | "svg" | "vdx" | "vsd") {
                 out.push(p);
             }
         }
@@ -2209,6 +3368,10 @@ fn main() {
                     let _ = read_diagram(&native).map_err(|e| e.to_string())?;
                 } else if ext == "vdx" {
                     let (doc, _) = vdx::read(&bytes).map_err(|e| e.to_string())?;
+                    let native = write_diagram(&doc, None).map_err(|e| e.to_string())?;
+                    let _ = read_diagram(&native).map_err(|e| e.to_string())?;
+                } else if ext == "vsd" {
+                    let (doc, _) = vsd::read(&bytes).map_err(|e| e.to_string())?;
                     let native = write_diagram(&doc, None).map_err(|e| e.to_string())?;
                     let _ = read_diagram(&native).map_err(|e| e.to_string())?;
                 } else {
