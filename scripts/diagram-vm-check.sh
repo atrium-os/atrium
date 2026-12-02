@@ -70,14 +70,14 @@ if [ ! -x "$LLVM_NM" ]; then
     LLVM_NM="$(command -v nm || true)"
 fi
 
-# 30 checks:
+# 32 checks:
 #   1 prereqs + 1 parser-in-core symbol check
-#   + 11 Capsicum converter round-trips (vsdx, vssx, vsdm, vdx, vsd, odg, drawio, svg, mmd, dot, puml)
+#   + 12 Capsicum converter round-trips (vsdx, vssx, vsdm, vdx, vsd, odg, drawio, svg, mmd, dot, puml, d2)
 #   + 3 adversarial converter checks (zipbomb, dtd, svg-use-bomb)
-#   + 10 FreeBSD guest officina-diagram test suites (unit, d1_tests, d2_tests, layout_tests, fields_and_code_tests, pro_vector_tests, wave6_engine_tests, wave7_tests, wave8_tests, release scale_bench)
-#   + 2 headless frescod + atrium-diagram smoke render & host PNG verification (>= 16 colors, incl. amber review comment pin)
+#   + 11 FreeBSD guest officina-diagram test suites (unit, d1_tests, d2_tests, layout_tests, fields_and_code_tests, pro_vector_tests, wave6_engine_tests, wave7_tests, wave8_tests, wave9_tests, release scale_bench)
+#   + 2 headless frescod + atrium-diagram smoke render & host PNG verification (>= 16 colors, incl. amber review comment pin & cyan dashed page guides)
 #   + 1 PSCI SYSTEM_OFF poweroff + 1 disposable clone cleanup
-gate_begin diagram-vm-check 30
+gate_begin diagram-vm-check 32
 
 [ -x "$VAAHANA_BIN" ] || gate_abort "VAAHANA_BIN missing or not executable: $VAAHANA_BIN"
 [ -f "$VAAHANA_UEFI" ] || gate_abort "VAAHANA_UEFI missing: $VAAHANA_UEFI"
@@ -98,7 +98,7 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
         || gate_abort "cross-build atrium-diagram ($RUST_TARGET)"
     (cd "$ROOT/frescod" && cargo build --offline --release --target "$RUST_TARGET" --bin frescod) \
         || gate_abort "cross-build frescod ($RUST_TARGET)"
-    (cd "$ROOT/officina-diagram" && cargo test --offline --no-run --features png --target "$RUST_TARGET" --lib --test d1_tests --test d2_tests --test layout_tests --test fields_and_code_tests --test pro_vector_tests --test wave6_engine_tests --test wave7_tests --test wave8_tests --message-format=json-render-diagnostics > "$EVIDENCE_DIR/officina-diagram-tests.json") \
+    (cd "$ROOT/officina-diagram" && cargo test --offline --no-run --features png --target "$RUST_TARGET" --lib --test d1_tests --test d2_tests --test layout_tests --test fields_and_code_tests --test pro_vector_tests --test wave6_engine_tests --test wave7_tests --test wave8_tests --test wave9_tests --message-format=json-render-diagnostics > "$EVIDENCE_DIR/officina-diagram-tests.json") \
         || gate_abort "cross-build officina-diagram tests ($RUST_TARGET)"
     (cd "$ROOT/officina-diagram" && cargo test --offline --release --no-run --features png --target "$RUST_TARGET" --test scale_bench --message-format=json-render-diagnostics > "$EVIDENCE_DIR/officina-diagram-scale-bench.json") \
         || gate_abort "cross-build officina-diagram release scale_bench ($RUST_TARGET)"
@@ -539,6 +539,13 @@ def make_vsdx_bytes(kind="vsdx", include_vba=False):
                 f'<Row T="LineTo" IX="4"><Cell N="X" V="7.5"/><Cell N="Y" V="0.08"/></Row>'
                 f"</Section>"
                 f'<Text><fld IX="0"/></Text></Shape>'
+                # Wave 9 persistent horizontal + vertical Page Guides (rendered on screen as subtle cyan dashed hairlines).
+                f'<Shape ID="12" Name="GuideV" Type="Guide">'
+                f'<Cell N="PinX" V="2.4" U="IN"/><Cell N="PinY" V="4.25" U="IN"/><Cell N="Angle" V="1.5707963267948966" U="RAD"/>'
+                f'<Cell N="BeginX" V="2.4"/><Cell N="BeginY" V="0"/><Cell N="EndX" V="2.4"/><Cell N="EndY" V="8.5"/></Shape>'
+                f'<Shape ID="13" Name="GuideH" Type="Guide">'
+                f'<Cell N="PinX" V="5.5" U="IN"/><Cell N="PinY" V="4.4" U="IN"/><Cell N="Angle" V="0" U="RAD"/>'
+                f'<Cell N="BeginX" V="0"/><Cell N="BeginY" V="4.4"/><Cell N="EndX" V="11"/><Cell N="EndY" V="4.4"/></Shape>'
                 f"</Shapes></PageContents>",
             )
             z.writestr(
@@ -1079,6 +1086,24 @@ def make_puml_bytes():
     ).encode()
 
 
+def make_d2_bytes():
+    return (
+        "direction: right\n"
+        "...@/etc/passwd\n"
+        "vpc: \"Atrium VPC\" {\n"
+        "  gw: \"Ingress Gateway\"\n"
+        "  db: \"Tessera Store\" {\n"
+        "    shape: cylinder\n"
+        "  }\n"
+        "}\n"
+        "user: \"Client\" {\n"
+        "  shape: person\n"
+        "}\n"
+        "user -> vpc.gw: \"HTTPS\"\n"
+        "vpc.gw -> vpc.db: \"CAS\"\n"
+    ).encode()
+
+
 class SerialReader:
     def __init__(self, proc, logf):
         self.proc = proc
@@ -1145,6 +1170,7 @@ pro_vector_bin = test_exes[("test", "pro_vector_tests")]
 wave6_bin = test_exes[("test", "wave6_engine_tests")]
 wave7_bin = test_exes[("test", "wave7_tests")]
 wave8_bin = test_exes[("test", "wave8_tests")]
+wave9_bin = test_exes[("test", "wave9_tests")]
 scale_bin = scale_exes[("test", "scale_bench")]
 
 try:
@@ -1162,6 +1188,7 @@ try:
             ("officina_diagram_wave6", wave6_bin),
             ("officina_diagram_wave7", wave7_bin),
             ("officina_diagram_wave8", wave8_bin),
+            ("officina_diagram_wave9", wave9_bin),
             ("officina_diagram_scale_bench", scale_bin),
         ]
         with tarfile.open(STAGE_TAR, "w") as tf:
@@ -1184,6 +1211,7 @@ try:
                 "fixtures/sample.mmd": make_mmd_bytes(),
                 "fixtures/sample.dot": make_dot_bytes(),
                 "fixtures/sample.puml": make_puml_bytes(),
+                "fixtures/sample.d2": make_d2_bytes(),
                 "fixtures/evil-zipbomb.vsdx": make_zipbomb_vsdx(),
                 "fixtures/evil-dtd.vsdx": make_dtd_vsdx(),
                 "fixtures/evil-use-bomb.svg": make_svg_use_bomb(),
@@ -1269,6 +1297,7 @@ try:
             ("guest_convert_mmd", "mmd", "sample.mmd", "out-mmd.odiagram", "0400", "", "", False),
             ("guest_convert_dot", "dot", "sample.dot", "out-dot.odiagram", "0400", "", "", False),
             ("guest_convert_puml", "puml", "sample.puml", "out-puml.odiagram", "0400", "", "/etc/passwd", True),
+            ("guest_convert_d2", "d2", "sample.d2", "out-d2.odiagram", "0400", "", "/etc/passwd", True),
         ]
         for idx, (label, kind, src, dst, kind_hex, extra_grep, forbid_grep, require_inert_note) in enumerate(conv_cases):
             cmd = (
@@ -1347,6 +1376,16 @@ try:
             "hyperlink_resolver_and_undoable_ops_round_trip",
             "plantuml_export_emits_packages_typed_nodes_arrows_and_sanitizes_hostile_labels",
         }
+        expected_wave9_tests = {
+            "guides_crud_undo_redo_and_journal_replay",
+            "guides_chunk9_roundtrip_backwards_compat_and_hostile_rejection",
+            "guides_render_cyan_dashed_on_screen_and_omitted_for_print_and_svg",
+            "smart_guides_snap_edges_centers_page_guides_and_skip_non_candidates",
+            "smart_guides_detect_horizontal_and_vertical_equal_spacing_and_respect_cap",
+            "custom_master_creation_style_propagation_undo_redo_and_stencil_extraction",
+            "custom_master_rejects_invalid_and_oversized_inputs",
+            "d2_export_containers_shapes_styles_arrows_and_hostile_escaping",
+        }
         test_suites = [
             ("guest_officina_diagram_unit", "officina_diagram_unit", ""),
             ("guest_officina_diagram_d1", "officina_diagram_d1", ""),
@@ -1357,6 +1396,7 @@ try:
             ("guest_officina_diagram_wave6", "officina_diagram_wave6", ""),
             ("guest_officina_diagram_wave7", "officina_diagram_wave7", ""),
             ("guest_officina_diagram_wave8", "officina_diagram_wave8", ""),
+            ("guest_officina_diagram_wave9", "officina_diagram_wave9", ""),
             ("guest_officina_diagram_scale_bench", "officina_diagram_scale_bench", "--nocapture"),
         ]
         for idx, (label, bin_name, extra_args) in enumerate(test_suites):
@@ -1389,6 +1429,14 @@ try:
                     summary = f"missing reconciled tests: {', '.join(missing)}"
                 else:
                     summary = f"{summary} ({len(expected_wave8_tests)}/{len(expected_wave8_tests)} reconciled)"
+            if label == "guest_officina_diagram_wave9" and rc == 0:
+                printed_ok = set(re.findall(r"test ([a-zA-Z0-9_:]+) \.\.\. ok", out))
+                missing = sorted(expected_wave9_tests - printed_ok)
+                if missing:
+                    rc = 1
+                    summary = f"missing reconciled tests: {', '.join(missing)}"
+                else:
+                    summary = f"{summary} ({len(expected_wave9_tests)}/{len(expected_wave9_tests)} reconciled)"
             rows.append((label, rc, summary))
 
         # 12: Headless frescod + atrium-diagram live smoke render on out-vsdx.odiagram.

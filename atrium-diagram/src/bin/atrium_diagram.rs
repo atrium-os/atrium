@@ -92,6 +92,7 @@ fn save_name(name: &str, format: Format) -> String {
         Format::Mermaid => "mmd",
         Format::Dot => "dot",
         Format::PlantUml => "puml",
+        Format::D2 => "d2",
         Format::Svg => "svg",
         Format::Pdf => "pdf",
         Format::Png => "png",
@@ -568,6 +569,9 @@ fn main() {
                 Cmd::ExportMermaid => want_picker = Some(Asking::SaveAs(Format::Mermaid)),
                 Cmd::ExportDot => want_picker = Some(Asking::SaveAs(Format::Dot)),
                 Cmd::ExportPlantUml => want_picker = Some(Asking::SaveAs(Format::PlantUml)),
+                Cmd::ExportD2 => want_picker = Some(Asking::SaveAs(Format::D2)),
+                Cmd::ExportStencil => want_picker = Some(Asking::SaveAs(Format::Stencil)),
+                Cmd::ExportVssx => want_picker = Some(Asking::SaveAs(Format::Vssx)),
                 Cmd::ExportDrawio => want_picker = Some(Asking::SaveAs(Format::Drawio)),
                 Cmd::ImportShapeDataCsv => want_picker = Some(Asking::ImportShapeDataCsv),
                 Cmd::ExportShapeDataCsv => want_picker = Some(Asking::SaveAs(Format::Csv)),
@@ -666,7 +670,7 @@ fn main() {
                             extensions: [
                                 "odiagram", "ostencil", "vsdx", "vssx", "vstx", "vsdm", "vssm",
                                 "vstm", "vsd", "vdx", "odg", "drawio", "mmd", "dot", "puml",
-                                "plantuml", "svg",
+                                "plantuml", "d2", "svg",
                             ]
                             .map(String::from)
                             .to_vec(),

@@ -13,7 +13,7 @@ use officina_diagram::layout::{
     AlignMode, DistributeAxis, LayoutAlgorithm, LayoutDir, LayoutOptions, MatchSizeMode,
 };
 use officina_diagram::model::{
-    CharStyle, Color as ModelColor, Fill, Shadow, ShapeId, Stencil, Stroke,
+    CharStyle, Color as ModelColor, Fill, GuideAxis, Shadow, ShapeId, Stencil, Stroke,
 };
 use officina_diagram::ops::{
     duplicate_selection_ops, group_shapes_ops, reorder_op, ungroup_shape_ops, DiagramOp,
@@ -46,7 +46,7 @@ use crate::render::{
     render_page_paper, render_rulers, render_snap_grid, shape_center_in, DisplayListCache,
     RenderStats, RULER_SIZE,
 };
-use crate::stencil_dock::{self, DockAction, DockTab, DOCK_W, TABS_H};
+use crate::stencil_dock::{self, DockAction, DockTab, DOCK_W, MY_MASTERS_PACK, TABS_H};
 
 pub const PICKER_SLOT: u64 = 1;
 pub const TOOLBAR_H: f32 = 44.0;
@@ -68,6 +68,9 @@ pub enum Cmd {
     ExportMermaid,
     ExportDot,
     ExportPlantUml,
+    ExportD2,
+    ExportStencil,
+    ExportVssx,
     ExportDrawio,
     ImportShapeDataCsv,
     ExportShapeDataCsv,
@@ -153,6 +156,15 @@ pub enum Cmd {
     ToggleComments,
     CheckDiagram,
     AutoFixOutOfBounds,
+    AddHorizontalGuide,
+    AddVerticalGuide,
+    ClearGuides,
+    SaveSelectionAsMaster,
+    PropagateMasterStyle,
+    TogglePresentation,
+    PresentationNext,
+    PresentationPrev,
+    ExitPresentation,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -228,6 +240,7 @@ pub struct DiagramApp {
     pub comments_open: Rc<Cell<bool>>,
     pub validation_open: Rc<Cell<bool>>,
     pub validation_issues: Rc<RefCell<Vec<ValidationIssue>>>,
+    pub presentation_mode: Rc<Cell<bool>>,
     replaced_doc: Rc<RefCell<Option<Doc>>>,
     pub dock_tab: Rc<Cell<DockTab>>,
     pub active_pack: Rc<Cell<usize>>,
@@ -303,6 +316,7 @@ impl DiagramApp {
             comments_open: Rc::new(Cell::new(false)),
             validation_open: Rc::new(Cell::new(false)),
             validation_issues: Rc::new(RefCell::new(Vec::new())),
+            presentation_mode: Rc::new(Cell::new(false)),
             replaced_doc: Rc::new(RefCell::new(None)),
             dock_tab: Rc::new(Cell::new(DockTab::Stencils)),
             active_pack: Rc::new(Cell::new(0)),
@@ -453,6 +467,9 @@ impl DiagramApp {
             | Cmd::ExportMermaid
             | Cmd::ExportDot
             | Cmd::ExportPlantUml
+            | Cmd::ExportD2
+            | Cmd::ExportStencil
+            | Cmd::ExportVssx
             | Cmd::ExportDrawio
             | Cmd::ImportShapeDataCsv
             | Cmd::ExportShapeDataCsv
@@ -782,6 +799,33 @@ impl DiagramApp {
             }
             Cmd::AutoFixOutOfBounds => {
                 let _ = self.auto_fix_out_of_bounds();
+            }
+            Cmd::AddHorizontalGuide => {
+                self.add_default_guide(GuideAxis::Horizontal);
+            }
+            Cmd::AddVerticalGuide => {
+                self.add_default_guide(GuideAxis::Vertical);
+            }
+            Cmd::ClearGuides => {
+                let _ = self.clear_page_guides();
+            }
+            Cmd::SaveSelectionAsMaster => {
+                let _ = self.save_selection_as_master(None);
+            }
+            Cmd::PropagateMasterStyle => {
+                let _ = self.propagate_selected_master_style();
+            }
+            Cmd::TogglePresentation => {
+                self.toggle_presentation_mode();
+            }
+            Cmd::PresentationNext => {
+                let _ = self.presentation_step(1);
+            }
+            Cmd::PresentationPrev => {
+                let _ = self.presentation_step(-1);
+            }
+            Cmd::ExitPresentation => {
+                self.exit_presentation_mode();
             }
             Cmd::ZoomIn => self.zoom_factor(1.25),
             Cmd::ZoomOut => self.zoom_factor(0.8),
@@ -1118,6 +1162,35 @@ impl DiagramApp {
             DockAction::SelectPack(idx) => {
                 self.active_pack.set(idx);
             }
+            DockAction::SelectMyMasters => {
+                self.active_pack.set(MY_MASTERS_PACK);
+            }
+            DockAction::PlaceDocMaster(master_idx) => {
+                let master = self.doc.borrow().diagram.masters.get(master_idx).cloned();
+                if let Some(m) = master {
+                    let (cx, cy) = {
+                        let doc = self.doc.borrow();
+                        let page = doc.current_page();
+                        let w = page.map_or(11.0, |p| p.width_in);
+                        let h = page.map_or(8.5, |p| p.height_in);
+                        let offset = (page.map_or(0, |p| p.shapes.len()) % 6) as f64 * 0.35;
+                        ((w * 0.5 + offset).min(w - 1.0), (h * 0.5 - offset).max(1.0))
+                    };
+                    if let Some(sid) =
+                        stencil_dock::place_master(&mut self.doc.borrow_mut(), &m, cx, cy)
+                    {
+                        self.canvas.borrow_mut().selected = vec![sid];
+                    }
+                }
+            }
+            DockAction::SaveSelectionAsMaster => {
+                let _ = self.save_selection_as_master(None);
+                return;
+            }
+            DockAction::ExportDocStencil => {
+                self.run_cmd(Cmd::ExportStencil);
+                return;
+            }
             DockAction::PlaceMaster {
                 pack_idx,
                 master_idx,
@@ -1382,6 +1455,29 @@ impl DiagramApp {
             self.follow_selected_hyperlink();
             return;
         }
+        match action {
+            InspectorAction::AddHorizontalGuide => {
+                self.add_default_guide(GuideAxis::Horizontal);
+                return;
+            }
+            InspectorAction::AddVerticalGuide => {
+                self.add_default_guide(GuideAxis::Vertical);
+                return;
+            }
+            InspectorAction::ClearGuides => {
+                let _ = self.clear_page_guides();
+                return;
+            }
+            InspectorAction::SaveSelectionAsMaster => {
+                let _ = self.save_selection_as_master(None);
+                return;
+            }
+            InspectorAction::PropagateMasterStyle => {
+                let _ = self.propagate_selected_master_style();
+                return;
+            }
+            _ => {}
+        }
         let is_fit_page = matches!(action, InspectorAction::FitPageToContent);
         let sel = self.canvas.borrow().selected.clone();
         let mut ss = self.shapesheet_open.get();
@@ -1457,7 +1553,7 @@ impl DiagramApp {
 
     /// Switches the active page to `page_idx`, clearing transient edits and fitting/refreshing view.
     pub fn jump_to_page(&self, page_idx: usize) -> bool {
-        let page_name = {
+        let page_dims = {
             let mut doc = self.doc.borrow_mut();
             if page_idx >= doc.diagram.pages.len() {
                 return false;
@@ -1466,19 +1562,211 @@ impl DiagramApp {
                 doc.select_page(page_idx);
             }
             let name = doc.diagram.pages[page_idx].name.clone();
+            let dims = (
+                doc.diagram.pages[page_idx].width_in,
+                doc.diagram.pages[page_idx].height_in,
+            );
             doc.status = format!("Jumped to page “{name}”.");
-            name
+            dims
         };
-        let _ = page_name;
         self.renaming_page.set(None);
         self.inspector_state.borrow_mut().clear_edits();
         let mut cv = self.canvas.borrow_mut();
         cv.editing_group = None;
         cv.text_edit = None;
         cv.selected.clear();
+        if self.presentation_mode.get() {
+            let (win_w, win_h) = self.size.get();
+            cv.camera.viewport = Rect::new(0.0, 0.0, win_w.max(64.0), win_h.max(64.0));
+            cv.camera.fit_page(page_dims.0, page_dims.1);
+        }
         drop(cv);
         self.changed();
         true
+    }
+
+    /// Adds a persistent horizontal or vertical page guide on the active page atomically.
+    pub fn add_default_guide(&self, axis: GuideAxis) {
+        let res = self.doc.borrow_mut().add_default_guide(axis);
+        if let Err(msg) = res {
+            self.doc.borrow_mut().status = format!("Couldn't add guide: {msg}");
+        }
+        self.changed();
+    }
+
+    /// Clears all persistent guides on the active page atomically.
+    pub fn clear_page_guides(&self) -> usize {
+        let count = self.doc.borrow_mut().clear_guides();
+        self.changed();
+        count
+    }
+
+    /// Saves the current canvas selection as a custom Master in `doc.diagram.masters`
+    /// and switches the Stencil Dock to `My Masters`.
+    pub fn save_selection_as_master(
+        &self,
+        name: Option<&str>,
+    ) -> Option<officina_diagram::model::MasterId> {
+        let sel = self.canvas.borrow().selected.clone();
+        match self.doc.borrow_mut().save_selection_as_master(&sel, name) {
+            Ok(mid) => {
+                self.dock_tab.set(DockTab::Stencils);
+                self.active_pack.set(MY_MASTERS_PACK);
+                self.changed();
+                Some(mid)
+            }
+            Err(msg) => {
+                self.doc.borrow_mut().status = format!("Save Master failed: {msg}");
+                self.changed();
+                None
+            }
+        }
+    }
+
+    /// Propagates the first selected shape's style back to its linked Master and all
+    /// non-overridden instances across all pages.
+    pub fn propagate_selected_master_style(&self) -> usize {
+        let sel = self.canvas.borrow().selected.clone();
+        let Some(&sid) = sel.first() else {
+            self.doc.borrow_mut().status = "Select a shape linked to a master first.".into();
+            self.changed();
+            return 0;
+        };
+        match self.doc.borrow_mut().propagate_selected_master_style(sid) {
+            Ok(count) => {
+                self.changed();
+                count
+            }
+            Err(msg) => {
+                self.doc.borrow_mut().status = format!("Sync Master failed: {msg}");
+                self.changed();
+                0
+            }
+        }
+    }
+
+    /// Enters full-window Presentation Mode (`F5`), hiding editing chrome and fitting the active page.
+    pub fn enter_presentation_mode(&self) {
+        self.palette.borrow_mut().close();
+        self.find.borrow_mut().close();
+        self.templates_open.set(false);
+        self.comments_open.set(false);
+        self.validation_open.set(false);
+        self.format_painter_armed.set(false);
+        self.renaming_page.set(None);
+        self.renaming_layer.set(None);
+        self.inspector_state.borrow_mut().clear_edits();
+
+        self.presentation_mode.set(true);
+        let (win_w, win_h) = self.size.get();
+        let page_dims = {
+            let mut doc = self.doc.borrow_mut();
+            let mut cv = self.canvas.borrow_mut();
+            let _ = cv.cancel_active(&mut doc);
+            cv.selected.clear();
+            cv.editing_group = None;
+            cv.text_edit = None;
+            cv.camera.viewport = Rect::new(0.0, 0.0, win_w.max(64.0), win_h.max(64.0));
+            let dims = doc.current_page().map(|p| (p.width_in, p.height_in));
+            if let Some((w, h)) = dims {
+                cv.camera.fit_page(w, h);
+            }
+            doc.status = "Presentation Mode (Left/Right/Space to navigate, Esc to exit).".into();
+            dims
+        };
+        let _ = page_dims;
+        self.changed();
+    }
+
+    /// Exits Presentation Mode (`Esc` / `F5`), restoring normal workspace viewport and chrome.
+    pub fn exit_presentation_mode(&self) {
+        if !self.presentation_mode.replace(false) {
+            return;
+        }
+        let has_notes = {
+            let d = self.doc.borrow();
+            !d.notes.is_empty() && !self.notes_dismissed.get()
+        };
+        let vp = compute_canvas_viewport(
+            self.size.get(),
+            self.dock_open.get(),
+            self.inspector_open.get(),
+            has_notes,
+        );
+        let mut cv = self.canvas.borrow_mut();
+        cv.camera.viewport = vp;
+        if let Some(p) = self.doc.borrow().current_page() {
+            cv.camera.fit_page(p.width_in, p.height_in);
+        }
+        drop(cv);
+        self.doc.borrow_mut().status = "Exited Presentation Mode.".into();
+        self.changed();
+    }
+
+    /// Toggles Presentation Mode (`F5`).
+    pub fn toggle_presentation_mode(&self) {
+        if self.presentation_mode.get() {
+            self.exit_presentation_mode();
+        } else {
+            self.enter_presentation_mode();
+        }
+    }
+
+    /// Steps forward (`delta > 0`) or backward (`delta < 0`) across foreground pages in Presentation Mode.
+    pub fn presentation_step(&self, delta: isize) -> bool {
+        let target_idx = {
+            let doc = self.doc.borrow();
+            let fg_indices: Vec<usize> = doc
+                .diagram
+                .pages
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| !p.is_background)
+                .map(|(i, _)| i)
+                .collect();
+            let list: Vec<usize> = if fg_indices.is_empty() {
+                (0..doc.diagram.pages.len()).collect()
+            } else {
+                fg_indices
+            };
+            if list.is_empty() {
+                return false;
+            }
+            let cur_pos = list.iter().position(|&i| i == doc.page_idx).unwrap_or(0);
+            let next_pos = if delta > 0 {
+                (cur_pos + delta as usize).min(list.len().saturating_sub(1))
+            } else {
+                cur_pos.saturating_sub(delta.unsigned_abs())
+            };
+            if next_pos == cur_pos {
+                return false;
+            }
+            list[next_pos]
+        };
+        self.jump_to_page(target_idx)
+    }
+
+    /// Returns `(current_1based, total)` foreground page indices for the Presentation Mode HUD.
+    fn presentation_page_counter(&self) -> (usize, usize) {
+        let doc = self.doc.borrow();
+        let fg_indices: Vec<usize> = doc
+            .diagram
+            .pages
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| !p.is_background)
+            .map(|(i, _)| i)
+            .collect();
+        if fg_indices.is_empty() {
+            (doc.page_idx + 1, doc.diagram.pages.len().max(1))
+        } else {
+            let pos = fg_indices
+                .iter()
+                .position(|&i| i == doc.page_idx)
+                .map(|i| i + 1)
+                .unwrap_or(1);
+            (pos, fg_indices.len())
+        }
     }
 
     /// Follows the first valid resolved hyperlink on the currently selected shape.
@@ -1882,7 +2170,7 @@ impl DiagramApp {
     }
 
     /// Dispatches keyboard events for palette, inline text editing, and canvas shortcuts.
-    fn handle_key_event(&self, ev: &Event) {
+    pub fn handle_key_event(&self, ev: &Event) {
         let Event::Key {
             kind,
             key,
@@ -1897,6 +2185,28 @@ impl DiagramApp {
             return;
         }
         let cmd = modifiers.ctrl || modifiers.meta;
+
+        // 0. Presentation Mode (`F5`) shortcut and presentation-only navigation keys.
+        if !cmd && *key == Key::F(5) {
+            self.run_cmd(Cmd::TogglePresentation);
+            return;
+        }
+        if self.presentation_mode.get() {
+            match key {
+                Key::Escape => self.exit_presentation_mode(),
+                Key::Right | Key::PageDown | Key::Enter => {
+                    let _ = self.presentation_step(1);
+                }
+                Key::Left | Key::PageUp | Key::Backspace => {
+                    let _ = self.presentation_step(-1);
+                }
+                Key::Char if !cmd && chars == " " => {
+                    let _ = self.presentation_step(1);
+                }
+                _ => {}
+            }
+            return;
+        }
 
         // 1. Command Palette (`Cmd+K`) and Smart Find & Replace (`Cmd+F`) always trigger cleanly.
         if cmd && *key == Key::Char && chars.eq_ignore_ascii_case("k") {
@@ -2104,6 +2414,160 @@ impl View for DiagramApp {
         let (win_w, win_h) = self.size.get();
         let t = ctx.theme;
 
+        // Full-window Presentation Mode (`F5`): hides all editing chrome, fits page,
+        // supports single-click internal/external hyperlinks, and floats a minimal bottom HUD.
+        if self.presentation_mode.get() {
+            let viewport = Rect::new(0.0, 0.0, win_w.max(64.0), win_h.max(64.0));
+            ctx.add(Node::Rect {
+                rect: viewport,
+                fill: crate::render::rgb(0x111827),
+                radius: 0.0,
+            });
+            {
+                let mut cv = self.canvas.borrow_mut();
+                if cv.camera.viewport != viewport {
+                    cv.camera.viewport = viewport;
+                    if let Some(page) = self.doc.borrow().current_page() {
+                        cv.camera.fit_page(page.width_in, page.height_in);
+                    }
+                }
+            }
+            let frame_stats = {
+                let doc_ref = self.doc.borrow();
+                let cam = self.canvas.borrow().camera;
+                if let Some(page) = doc_ref.current_page() {
+                    render_page_paper(ctx, page, &cam);
+                }
+                let mut cache = self.display_cache.borrow_mut();
+                let (items, aabbs, cache_hit) = cache.get_or_build(
+                    self.doc_key.get(),
+                    &doc_ref.diagram,
+                    doc_ref.page_idx,
+                    doc_ref.generation,
+                    self.fonts.as_ref(),
+                );
+                let mut stats = render_display_list_cached(
+                    ctx,
+                    &doc_ref.diagram,
+                    self.doc_key.get(),
+                    items,
+                    aabbs,
+                    &cam,
+                );
+                stats.cache_hit = cache_hit;
+                stats
+            };
+            self.last_stats.set(frame_stats);
+
+            // Full-window hit-catcher: single-click follows hyperlinks; keys navigate/exit.
+            ctx.key(0xD1A6_0001);
+            let canvas_node = ctx.add(Node::Rect {
+                rect: viewport,
+                fill: pergola::Color::TRANSPARENT,
+                radius: 0.0,
+            });
+            ctx.focusable(canvas_node);
+            ctx.autofocus(canvas_node);
+            {
+                let app_click = self.clone();
+                ctx.on_drag_local(canvas_node, move |phase, local_pt| {
+                    if !matches!(phase, pergola::interaction::DragPhase::Start) {
+                        return;
+                    }
+                    let pt = Point::new(local_pt.x + viewport.x(), local_pt.y + viewport.y());
+                    let outcome = app_click
+                        .canvas
+                        .borrow()
+                        .click_presentation_hyperlink(&app_click.doc.borrow(), pt);
+                    match outcome {
+                        CanvasOutcome::JumpToPage(page_idx) => {
+                            let _ = app_click.jump_to_page(page_idx);
+                        }
+                        CanvasOutcome::OpenUri(url) => app_click.open_uri(&url),
+                        CanvasOutcome::Changed => app_click.changed(),
+                        CanvasOutcome::None => {}
+                    }
+                });
+                let app_key = self.clone();
+                ctx.on_key(canvas_node, move |ev| {
+                    app_key.handle_key_event(ev);
+                });
+            }
+
+            // Minimal floating HUD (`Prev` | `Page N / M` | `Next` | `Exit`).
+            let (cur_num, total_num) = self.presentation_page_counter();
+            let hud_w = 312.0_f32.min((win_w - 24.0).max(220.0));
+            let hud_h = 38.0_f32;
+            let hud_x = ((win_w - hud_w) * 0.5).max(12.0);
+            let hud_y = (win_h - hud_h - 14.0).max(8.0);
+            let hud_r = Rect::new(hud_x, hud_y, hud_w, hud_h);
+            ctx.add(Node::Rect {
+                rect: hud_r,
+                fill: pergola::Color::rgba(0.06, 0.09, 0.14, 0.88),
+                radius: radius::MD,
+            });
+            let mut hx = hud_x + 8.0;
+            let hy = hud_y + 5.0;
+            let a_prev = self.ui_actions.clone();
+            let d_prev = self.dirty_flag.clone();
+            Button::secondary("Prev")
+                .at(hx, hy)
+                .width(56.0)
+                .on_click(move || {
+                    a_prev
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(UiAction::Cmd(Cmd::PresentationPrev));
+                    d_prev.store(true, Ordering::Release);
+                })
+                .render(ctx);
+            hx += 62.0;
+
+            let label_w = (hud_w - 196.0).max(60.0);
+            ctx.add(Node::Text {
+                rect: Rect::new(hx, hud_y + 11.0, label_w, 16.0),
+                content: format!("Page {cur_num} / {total_num}"),
+                style: TextStyle {
+                    family: font::SANS.into(),
+                    size: type_size::SM,
+                    weight: Weight::Semibold,
+                    color: pergola::Color::rgba(1.0, 1.0, 1.0, 0.95),
+                },
+            });
+            hx += label_w + 6.0;
+
+            let a_next = self.ui_actions.clone();
+            let d_next = self.dirty_flag.clone();
+            Button::secondary("Next")
+                .at(hx, hy)
+                .width(56.0)
+                .on_click(move || {
+                    a_next
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(UiAction::Cmd(Cmd::PresentationNext));
+                    d_next.store(true, Ordering::Release);
+                })
+                .render(ctx);
+            hx += 62.0;
+
+            let a_exit = self.ui_actions.clone();
+            let d_exit = self.dirty_flag.clone();
+            Button::primary("Exit")
+                .tooltip("Exit Presentation Mode (Esc)")
+                .at(hx, hy)
+                .width(52.0)
+                .on_click(move || {
+                    a_exit
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(UiAction::Cmd(Cmd::ExitPresentation));
+                    d_exit.store(true, Ordering::Release);
+                })
+                .render(ctx);
+            return;
+        }
+
         let dock_open = self.dock_open.get();
         let inspector_open = self.inspector_open.get();
         let has_notes = {
@@ -2168,6 +2632,7 @@ impl View for DiagramApp {
             ("Chk", 36.0, Cmd::CheckDiagram, self.validation_open.get()),
             ("SVG", 36.0, Cmd::ExportSvg, false),
             ("Print", 42.0, Cmd::Print, false),
+            ("Play", 34.0, Cmd::TogglePresentation, false),
             ("Cmd+K", 52.0, Cmd::TogglePalette, false),
         ];
 
@@ -2259,6 +2724,7 @@ impl View for DiagramApp {
                 dock_rect,
                 self.dock_tab.get(),
                 &packs,
+                &doc_ref.diagram.masters,
                 self.active_pack.get(),
                 self.stencil_search.clone(),
                 doc_ref.current_page(),

@@ -4727,3 +4727,406 @@ fn wave8_plantuml_export_and_csv_bulk_shape_data_import() {
         vec![Cmd::ExportPlantUml, Cmd::ImportShapeDataCsv]
     );
 }
+
+#[test]
+fn wave9_smart_guides_drag_snap_and_persistent_page_guides() {
+    use atrium_diagram::inspector::InspectorAction;
+    use atrium_diagram::palette::ENTRIES;
+    use officina_diagram::guides::GuideLine;
+    use officina_diagram::model::{Diagram, GuideAxis};
+    use pergola::interaction::DragPhase;
+
+    for required in [
+        "Add Horizontal Guide",
+        "Add Vertical Guide",
+        "Clear Page Guides",
+        "Save Selection as Master",
+        "Update Master Style from Selection",
+        "Presentation Mode",
+        "Export D2 (.d2)…",
+        "Export Document Stencil (.ostencil)…",
+        "Export Visio Stencil (.vssx)…",
+    ] {
+        assert!(
+            ENTRIES.iter().any(|e| e.label == required),
+            "Command Palette missing Wave 9 entry {required:?}"
+        );
+    }
+
+    let mut d = Diagram::new();
+    // Two aligned reference boxes: A at x=[1,2], B at x=[3,4], y=[2,3] (gap = 1.0 in).
+    d.pages[0].add_shape(Shape::new_rect(1, 1.0, 2.0, 1.0, 1.0));
+    d.pages[0].add_shape(Shape::new_rect(2, 3.0, 2.0, 1.0, 1.0));
+    // Box C initially at x=[5.5, 6.5], y=[2.0, 3.0]; we will drag it left near x=5.04 (within snap tolerance of 5.0 equal spacing & y=2.0 alignment).
+    d.pages[0].add_shape(Shape::new_rect(3, 5.5, 2.0, 1.0, 1.0));
+    d.next_id = 20;
+
+    let (mut app, view) = make_app_with(Doc::from_diagram("guides.odiagram", d));
+    view.canvas.borrow_mut().snap_to_grid = false;
+    let _ = app.tick();
+
+    // 1. Add persistent Horizontal & Vertical guides via Inspector/Cmd, verify Undo/Redo & Clear.
+    view.run_cmd(Cmd::AddHorizontalGuide);
+    view.run_inspector_action(InspectorAction::AddVerticalGuide);
+    assert_eq!(view.doc.borrow().current_page().unwrap().guides.len(), 2);
+    assert!(view
+        .doc
+        .borrow()
+        .current_page()
+        .unwrap()
+        .guides
+        .iter()
+        .any(|g| g.axis == GuideAxis::Horizontal));
+    assert!(view
+        .doc
+        .borrow()
+        .current_page()
+        .unwrap()
+        .guides
+        .iter()
+        .any(|g| g.axis == GuideAxis::Vertical));
+
+    view.run_cmd(Cmd::Undo);
+    assert_eq!(view.doc.borrow().current_page().unwrap().guides.len(), 1);
+    view.run_cmd(Cmd::Redo);
+    assert_eq!(view.doc.borrow().current_page().unwrap().guides.len(), 2);
+
+    view.run_cmd(Cmd::ClearGuides);
+    assert!(view.doc.borrow().current_page().unwrap().guides.is_empty());
+    view.run_cmd(Cmd::Undo);
+    assert_eq!(view.doc.borrow().current_page().unwrap().guides.len(), 2);
+    view.run_cmd(Cmd::ClearGuides);
+
+    // 2. Drag box 3 left by -0.46 in (from pin_x=6.0 to 5.54, i.e. left edge 5.04 -> snaps to 5.0 equal spacing!).
+    let (start_pt, move_pt) = {
+        let cv = view.canvas.borrow();
+        let h_in = view.doc.borrow().current_page().unwrap().height_in;
+        (
+            cv.camera.in_to_screen(h_in, 6.0, 2.5),
+            cv.camera.in_to_screen(h_in, 5.54, 2.52),
+        )
+    };
+    let mods = Modifiers::default();
+    view.canvas
+        .borrow_mut()
+        .on_drag(&mut view.doc.borrow_mut(), DragPhase::Start, start_pt, mods);
+    view.canvas
+        .borrow_mut()
+        .on_drag(&mut view.doc.borrow_mut(), DragPhase::Move, move_pt, mods);
+
+    // Live smart guides must include both horizontal alignment AND equal-spacing indicators!
+    {
+        let cv = view.canvas.borrow();
+        assert!(
+            cv.smart_guides
+                .iter()
+                .any(|g| matches!(g, GuideLine::EqualSpacing { axis: GuideAxis::Horizontal, .. })),
+            "expected EqualSpacing smart guide during drag, got {:?}",
+            cv.smart_guides
+        );
+        assert!(
+            cv.smart_guides
+                .iter()
+                .any(|g| matches!(g, GuideLine::Align { axis: GuideAxis::Horizontal, .. })),
+            "expected Horizontal alignment guide during drag, got {:?}",
+            cv.smart_guides
+        );
+    }
+    // Render while smart guides are active to ensure magenta guide + spacing tick nodes emit cleanly.
+    let _ = app.tick();
+
+    // Commit drag and verify snapped coordinates landed cleanly (`pin_x == 5.5`, `pin_y == 2.5`).
+    view.canvas
+        .borrow_mut()
+        .on_drag(&mut view.doc.borrow_mut(), DragPhase::End, move_pt, mods);
+    {
+        let doc = view.doc.borrow();
+        let sh3 = doc.current_page().unwrap().shape(3).unwrap();
+        assert!((sh3.xform.pin_x - 5.5).abs() < 1e-4, "snapped pin_x={}", sh3.xform.pin_x);
+        assert!((sh3.xform.pin_y - 2.5).abs() < 1e-4, "snapped pin_y={}", sh3.xform.pin_y);
+    }
+    assert!(view.canvas.borrow().smart_guides.is_empty());
+}
+
+#[test]
+fn wave9_custom_masters_my_masters_dock_style_propagation_and_stencil_export() {
+    use atrium_diagram::stencil_dock::{DockAction, MY_MASTERS_PACK};
+    use officina_diagram::model::{Color, Diagram, Fill, Page, Stroke};
+    use officina_diagram::native::read_stencil;
+
+    let mut d = Diagram::new();
+    d.pages.push(Page::new(2, "Page-2"));
+    d.next_id = 50;
+
+    let blue = Color::rgb(0x25, 0x63, 0xEB);
+    let emerald = Color::rgb(0x16, 0xA3, 0x4A);
+    let rose = Color::rgb(0xE1, 0x1D, 0x48);
+
+    let mut box1 = Shape::new_rect(10, 2.0, 3.0, 2.0, 1.0);
+    box1.text = ShapeText::plain("Service Node");
+    box1.style.fill = Some(Fill::Solid(blue));
+    box1.style.stroke = Some(Stroke { color: Some(Color::rgb(0x11, 0x18, 0x27)), ..Default::default() });
+    d.pages[0].add_shape(box1);
+
+    let (mut app, view) = make_app_with(Doc::from_diagram("masters.odiagram", d));
+    view.canvas.borrow_mut().selected = vec![10];
+    let _ = app.tick();
+
+    // 1. Save Selection as Master via Cmd -> switches Stencil Dock to `My Masters`.
+    view.run_cmd(Cmd::SaveSelectionAsMaster);
+    assert_eq!(view.active_pack.get(), MY_MASTERS_PACK);
+    assert_eq!(view.doc.borrow().diagram.masters.len(), 1);
+    assert_eq!(view.doc.borrow().diagram.masters[0].name, "Service Node");
+    let mid = view.doc.borrow().diagram.masters[0].id;
+    let _ = app.tick();
+
+    // 2. Place a second instance onto Page 1 from `My Masters` dock, and another onto Page 2.
+    view.run_dock_action(DockAction::SelectMyMasters);
+    view.run_dock_action(DockAction::PlaceDocMaster(0));
+    let inst_p1 = view.canvas.borrow().selected[0];
+    assert_ne!(inst_p1, 10);
+
+    view.doc.borrow_mut().select_page(1);
+    view.run_dock_action(DockAction::PlaceDocMaster(0));
+    let inst_p2_sync = view.canvas.borrow().selected[0];
+    view.run_dock_action(DockAction::PlaceDocMaster(0));
+    let inst_p2_override = view.canvas.borrow().selected[0];
+
+    // Locally override fill on `inst_p2_override` to rose so propagation preserves it.
+    {
+        let mut doc = view.doc.borrow_mut();
+        if let Some(sh) = doc.diagram.pages[1].shape_mut(inst_p2_override) {
+            sh.style.fill = Some(Fill::Solid(rose));
+        }
+    }
+
+    // 3. Recolor original shape 10 on Page 0 to emerald, then propagate master style across pages!
+    view.doc.borrow_mut().select_page(0);
+    {
+        let mut doc = view.doc.borrow_mut();
+        if let Some(sh) = doc.diagram.pages[0].shape_mut(10) {
+            sh.style.fill = Some(Fill::Solid(emerald));
+        }
+    }
+    view.canvas.borrow_mut().selected = vec![10];
+    view.run_cmd(Cmd::PropagateMasterStyle);
+
+    {
+        let doc = view.doc.borrow();
+        assert_eq!(
+            doc.diagram.master(mid).unwrap().root_shape().unwrap().style.fill,
+            Some(Fill::Solid(emerald))
+        );
+        assert_eq!(
+            doc.diagram.pages[0].shape(inst_p1).unwrap().style.fill,
+            Some(Fill::Solid(emerald))
+        );
+        assert_eq!(
+            doc.diagram.pages[1].shape(inst_p2_sync).unwrap().style.fill,
+            Some(Fill::Solid(emerald))
+        );
+        assert_eq!(
+            doc.diagram.pages[1].shape(inst_p2_override).unwrap().style.fill,
+            Some(Fill::Solid(rose)),
+            "local override must be preserved during master style propagation"
+        );
+    }
+
+    // Undo reverts master & propagated instances atomically.
+    view.run_cmd(Cmd::Undo);
+    assert_eq!(
+        view.doc.borrow().diagram.pages[1].shape(inst_p2_sync).unwrap().style.fill,
+        Some(Fill::Solid(blue))
+    );
+    view.run_cmd(Cmd::Redo);
+    assert_eq!(
+        view.doc.borrow().diagram.pages[1].shape(inst_p2_sync).unwrap().style.fill,
+        Some(Fill::Solid(emerald))
+    );
+
+    // 4. Export Document Stencil as `.ostencil` and `.vssx`.
+    let ostencil = files::encode(&view.doc.borrow(), Format::Stencil, view.fonts()).unwrap();
+    let loaded = read_stencil(&ostencil).unwrap();
+    assert_eq!(loaded.masters.len(), 1);
+    assert_eq!(loaded.masters[0].name, "Service Node");
+
+    let vssx = files::encode(&view.doc.borrow(), Format::Vssx, view.fonts()).unwrap();
+    assert!(vssx.starts_with(b"PK\x03\x04"), "expected valid ZIP/VSSX stencil package");
+}
+
+#[test]
+fn wave9_presentation_mode_navigation_single_click_hyperlink_and_toolbar_budget() {
+    use officina_diagram::model::{Diagram, Hyperlink, Page};
+    use pergola::event::{Event, Key, KeyEventKind};
+    use pergola::geom::Rect;
+
+    let mut d = Diagram::new();
+    d.pages[0].name = "Overview".into();
+    let mut bg = Page::new(2, "MasterBG");
+    bg.is_background = true;
+    d.pages.push(bg);
+    d.pages.push(Page::new(3, "Architecture"));
+    d.pages.push(Page::new(4, "Details"));
+
+    let mut btn = Shape::new_rect(10, 4.0, 3.0, 2.5, 1.2);
+    btn.text = ShapeText::plain("Jump to Details");
+    btn.hyperlinks.push(Hyperlink {
+        name: "Details".into(),
+        sub_address: "Details".into(),
+        ..Default::default()
+    });
+    d.pages[0].add_shape(btn);
+
+    let (mut app, view) = make_app_with(Doc::from_diagram("deck.odiagram", d));
+    view.size.set((1280.0, 720.0));
+    let _ = app.tick();
+
+    // Verify 1280x720 normal toolbar includes both `Play` and `Cmd+K` within `<= 1272 px`.
+    let normal_texts: Vec<String> = collect_all_node_ids(app.tree())
+        .into_iter()
+        .filter_map(|id| match app.tree().get(id) {
+            Some(Node::Text { content, .. }) => Some(content.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        normal_texts.iter().any(|s| s == "Play"),
+        "expected Play toolbar button at 1280x720"
+    );
+    assert!(
+        normal_texts.iter().any(|s| s == "Cmd+K"),
+        "expected Cmd+K toolbar button at 1280x720 (must not overflow 1272px)"
+    );
+
+    // 1. Press F5 to enter Presentation Mode -> full-window viewport, hides chrome, shows HUD.
+    view.handle_key_event(&Event::Key {
+        kind: KeyEventKind::Down,
+        key: Key::F(5),
+        chars: String::new(),
+        modifiers: Modifiers::default(),
+    });
+    assert!(view.presentation_mode.get());
+    let _ = app.tick();
+    assert_eq!(view.canvas.borrow().camera.viewport, Rect::new(0.0, 0.0, 1280.0, 720.0));
+
+    let pres_texts: Vec<String> = collect_all_node_ids(app.tree())
+        .into_iter()
+        .filter_map(|id| match app.tree().get(id) {
+            Some(Node::Text { content, .. }) => Some(content.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(pres_texts.iter().any(|s| s == "Page 1 / 3"), "HUD missing Page 1 / 3: {pres_texts:?}");
+    assert!(!pres_texts.iter().any(|s| s == "Cmd+K"), "toolbar must be hidden in Presentation Mode");
+
+    // 2. Right arrow skips background page (index 1) and lands on "Architecture" (index 2).
+    view.handle_key_event(&Event::Key {
+        kind: KeyEventKind::Down,
+        key: Key::Right,
+        chars: String::new(),
+        modifiers: Modifiers::default(),
+    });
+    assert_eq!(view.doc.borrow().page_idx, 2);
+
+    // Space advances to "Details" (index 3), Left returns to "Architecture" (index 2), Left returns to "Overview" (index 0).
+    view.handle_key_event(&Event::Key {
+        kind: KeyEventKind::Down,
+        key: Key::Char,
+        chars: " ".into(),
+        modifiers: Modifiers::default(),
+    });
+    assert_eq!(view.doc.borrow().page_idx, 3);
+    view.handle_key_event(&Event::Key {
+        kind: KeyEventKind::Down,
+        key: Key::Left,
+        chars: String::new(),
+        modifiers: Modifiers::default(),
+    });
+    assert_eq!(view.doc.borrow().page_idx, 2);
+    view.handle_key_event(&Event::Key {
+        kind: KeyEventKind::Down,
+        key: Key::Left,
+        chars: String::new(),
+        modifiers: Modifiers::default(),
+    });
+    assert_eq!(view.doc.borrow().page_idx, 0);
+    let _ = app.tick();
+
+    // 3. Single-click (NO Ctrl/Cmd modifier!) on shape 10 jumps directly to "Details" (page_idx 3).
+    let click_pt = {
+        let cv = view.canvas.borrow();
+        let h_in = view.doc.borrow().current_page().unwrap().height_in;
+        cv.camera.in_to_screen(h_in, 5.25, 3.6)
+    };
+    let outcome = view
+        .canvas
+        .borrow()
+        .click_presentation_hyperlink(&view.doc.borrow(), click_pt);
+    assert_eq!(outcome, atrium_diagram::canvas::CanvasOutcome::JumpToPage(3));
+    assert!(view.jump_to_page(3));
+    assert_eq!(view.doc.borrow().page_idx, 3);
+
+    // 4. Esc exits Presentation Mode cleanly and restores normal workspace.
+    view.handle_key_event(&Event::Key {
+        kind: KeyEventKind::Down,
+        key: Key::Escape,
+        chars: String::new(),
+        modifiers: Modifiers::default(),
+    });
+    assert!(!view.presentation_mode.get());
+}
+
+#[test]
+fn wave9_d2_export_format_detection_and_manifest() {
+    use officina_diagram::model::{Diagram, TO_PART_WHOLE_SHAPE};
+
+    assert_eq!(files::format_of("topology.d2"), Format::D2);
+    assert!(files::is_import_only("topology.d2"));
+
+    let mut d = Diagram::new();
+    let mut gw = Shape::new_rect(1, 1.0, 3.0, 2.0, 1.0);
+    gw.name = "Cloud Gateway".into();
+    gw.text = ShapeText::plain("Edge Gateway");
+    d.pages[0].add_shape(gw);
+
+    let mut db = Shape::new_rect(2, 6.0, 3.0, 2.0, 1.0);
+    db.name = "Database".into();
+    db.text = ShapeText::plain("Tessera CAS");
+    d.pages[0].add_shape(db);
+
+    let mut conn = Shape::new_connector(3, 3.0, 3.5, 6.0, 3.5);
+    conn.text = ShapeText::plain("TLS");
+    d.pages[0].add_shape(conn);
+    d.pages[0].connects.push(Connect {
+        from_sheet: 3,
+        from_cell: "BeginX".into(),
+        from_part: FROM_PART_BEGIN,
+        to_sheet: 1,
+        to_cell: "PinX".into(),
+        to_part: TO_PART_WHOLE_SHAPE,
+    });
+    d.pages[0].connects.push(Connect {
+        from_sheet: 3,
+        from_cell: "EndX".into(),
+        from_part: FROM_PART_END,
+        to_sheet: 2,
+        to_cell: "PinX".into(),
+        to_part: TO_PART_WHOLE_SHAPE,
+    });
+
+    let (_app, view) = make_app_with(Doc::from_diagram("topo.odiagram", d));
+    let d2_bytes = files::encode(&view.doc.borrow(), Format::D2, view.fonts()).unwrap();
+    let d2 = String::from_utf8(d2_bytes).unwrap();
+    assert!(d2.starts_with("direction: right\n"), "{d2}");
+    assert!(d2.contains("shape: cloud"), "{d2}");
+    assert!(d2.contains("shape: cylinder"), "{d2}");
+    assert!(d2.contains("n1 -> n2: \"TLS\""), "{d2}");
+
+    view.run_cmd(Cmd::ExportD2);
+    view.run_cmd(Cmd::ExportStencil);
+    view.run_cmd(Cmd::ExportVssx);
+    assert_eq!(
+        view.take_cmds(),
+        vec![Cmd::ExportD2, Cmd::ExportStencil, Cmd::ExportVssx]
+    );
+}

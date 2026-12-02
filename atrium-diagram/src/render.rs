@@ -23,7 +23,10 @@ use officina_diagram::dimension::{
 };
 use officina_diagram::draw::{dash_lengths_pt, draw_page, DrawItem, DrawOptions, DrawPaint};
 use officina_diagram::geom::{apply, mul, shape_to_parent, Affine2D, FillRule, PathStep};
-use officina_diagram::model::{Diagram, GeomRow, LineCap, LineJoin, Page, Rgba, Shape, ShapeId};
+use officina_diagram::guides::GuideLine;
+use officina_diagram::model::{
+    Diagram, GeomRow, GuideAxis, LineCap, LineJoin, Page, Rgba, Shape, ShapeId,
+};
 use officina_diagram::path_edit::{extract_editable_vertices, HandleKind};
 use officina_diagram::routing;
 use officina_diagram::units::PT_PER_IN;
@@ -370,15 +373,6 @@ pub struct ConnectorHandle {
     pub screen: Point,
 }
 
-/// Smart guide line rendered during interactive dragging (`vertical == true` -> X line).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SmartGuide {
-    pub vertical: bool,
-    pub pos_in: f64,
-    pub span_start_in: f64,
-    pub span_end_in: f64,
-}
-
 /// Overlay state passed into [`render_overlays`].
 #[derive(Debug, Clone, Default)]
 pub struct OverlayState {
@@ -388,7 +382,7 @@ pub struct OverlayState {
     pub hover_port: Option<(ShapeId, usize)>,
     pub hover_shape: Option<ShapeId>,
     pub hover_dynamic_shape: Option<ShapeId>,
-    pub smart_guides: Vec<SmartGuide>,
+    pub smart_guides: Vec<GuideLine>,
     pub marquee: Option<(Point, Point)>,
     pub live_connector_pts: Vec<(f64, f64)>,
     pub live_freehand_pts: Vec<(f64, f64)>,
@@ -1364,29 +1358,103 @@ pub fn render_overlays(
 ) {
     let accent = ctx.theme.accent_bg();
     let white = Color::rgba(1.0, 1.0, 1.0, 1.0);
-    let guide_col = rgb(0xE11D48);
+    let guide_col = rgb(0xDB2777);
     let port_col = rgb(0x0284C7);
     let yellow_ctrl = rgb(0xF59E0B);
 
-    // 1. Smart alignment & equal-spacing guides.
+    // 1. Smart alignment & equal-spacing guides (magenta hairlines + spacing ticks).
     for g in &ov.smart_guides {
-        let (p0, p1) = if g.vertical {
-            (
-                cam.in_to_screen(page.height_in, g.pos_in, g.span_start_in),
-                cam.in_to_screen(page.height_in, g.pos_in, g.span_end_in),
-            )
-        } else {
-            (
-                cam.in_to_screen(page.height_in, g.span_start_in, g.pos_in),
-                cam.in_to_screen(page.height_in, g.span_end_in, g.pos_in),
-            )
-        };
-        ctx.add(Node::Path {
-            p0: (p0.x, p0.y),
-            p1: (p1.x, p1.y),
-            width: 1.0,
-            color: guide_col,
-        });
+        match g {
+            GuideLine::Align {
+                axis,
+                pos_in,
+                start_in,
+                end_in,
+            } => {
+                let (p0, p1) = match axis {
+                    GuideAxis::Vertical => (
+                        cam.in_to_screen(page.height_in, *pos_in, *start_in),
+                        cam.in_to_screen(page.height_in, *pos_in, *end_in),
+                    ),
+                    GuideAxis::Horizontal => (
+                        cam.in_to_screen(page.height_in, *start_in, *pos_in),
+                        cam.in_to_screen(page.height_in, *end_in, *pos_in),
+                    ),
+                };
+                ctx.add(Node::Path {
+                    p0: (p0.x, p0.y),
+                    p1: (p1.x, p1.y),
+                    width: 1.0,
+                    color: guide_col,
+                });
+            }
+            GuideLine::EqualSpacing { axis, gap_in, spans } => {
+                for &(s0, s1, cross) in spans.iter().take(16) {
+                    let (p0, p1) = match axis {
+                        GuideAxis::Horizontal => (
+                            cam.in_to_screen(page.height_in, s0, cross),
+                            cam.in_to_screen(page.height_in, s1, cross),
+                        ),
+                        GuideAxis::Vertical => (
+                            cam.in_to_screen(page.height_in, cross, s0),
+                            cam.in_to_screen(page.height_in, cross, s1),
+                        ),
+                    };
+                    ctx.add(Node::Path {
+                        p0: (p0.x, p0.y),
+                        p1: (p1.x, p1.y),
+                        width: 1.0,
+                        color: guide_col,
+                    });
+                    // Perpendicular end-ticks (`4 px` each side).
+                    match axis {
+                        GuideAxis::Horizontal => {
+                            ctx.add(Node::Path {
+                                p0: (p0.x, p0.y - 4.0),
+                                p1: (p0.x, p0.y + 4.0),
+                                width: 1.0,
+                                color: guide_col,
+                            });
+                            ctx.add(Node::Path {
+                                p0: (p1.x, p1.y - 4.0),
+                                p1: (p1.x, p1.y + 4.0),
+                                width: 1.0,
+                                color: guide_col,
+                            });
+                        }
+                        GuideAxis::Vertical => {
+                            ctx.add(Node::Path {
+                                p0: (p0.x - 4.0, p0.y),
+                                p1: (p0.x + 4.0, p0.y),
+                                width: 1.0,
+                                color: guide_col,
+                            });
+                            ctx.add(Node::Path {
+                                p0: (p1.x - 4.0, p1.y),
+                                p1: (p1.x + 4.0, p1.y),
+                                width: 1.0,
+                                color: guide_col,
+                            });
+                        }
+                    }
+                    let span_px = (p1.x - p0.x).hypot(p1.y - p0.y);
+                    if span_px >= 28.0 && gap_in.is_finite() {
+                        let mx = (p0.x + p1.x) * 0.5;
+                        let my = (p0.y + p1.y) * 0.5;
+                        ctx.add(Node::Text {
+                            rect: Rect::new(mx - 18.0, my - 13.0, 36.0, 12.0),
+                            content: format!("{gap_in:.2}\""),
+                            style: TextStyle {
+                                family: font::MONO.into(),
+                                size: 9.0,
+                                weight: Weight::Semibold,
+                                color: guide_col,
+                            },
+                        });
+                    }
+                }
+            }
+        }
     }
 
     // 1b. Smart Find & Replace match highlights (bounded to visible viewport).

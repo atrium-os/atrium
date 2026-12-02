@@ -168,6 +168,11 @@ pub enum InspectorAction {
     CancelEditHyperlink,
     ClearHyperlink,
     JumpHyperlink,
+    AddHorizontalGuide,
+    AddVerticalGuide,
+    ClearGuides,
+    SaveSelectionAsMaster,
+    PropagateMasterStyle,
 }
 
 /// Returns the next curated Visio arrowhead id in `0..=45` after `cur`.
@@ -1183,7 +1188,12 @@ pub fn apply_action(
             | InspectorAction::CommitHyperlink { .. }
             | InspectorAction::CancelEditHyperlink
             | InspectorAction::ClearHyperlink
-            | InspectorAction::JumpHyperlink => {}
+            | InspectorAction::JumpHyperlink
+            | InspectorAction::AddHorizontalGuide
+            | InspectorAction::AddVerticalGuide
+            | InspectorAction::ClearGuides
+            | InspectorAction::SaveSelectionAsMaster
+            | InspectorAction::PropagateMasterStyle => {}
         }
     }
 
@@ -1280,6 +1290,38 @@ pub fn render_inspector(
         .on_click(move || e_jmp(InspectorAction::CycleLineJump))
         .render(ctx);
         y += 34.0;
+
+        if y + 50.0 <= max_y {
+            ctx.add(Node::Text {
+                rect: Rect::new(x0, y, inner_w, 14.0),
+                content: format!("PAGE GUIDES ({})", page.guides.len()),
+                style: h_style.clone(),
+            });
+            y += 16.0;
+            let bw3 = (inner_w - 8.0) / 3.0;
+            let e_hg = emit.clone();
+            Button::secondary("+ H Guide")
+                .tooltip("Add Horizontal Page Guide")
+                .at(x0, y)
+                .width(bw3)
+                .on_click(move || e_hg(InspectorAction::AddHorizontalGuide))
+                .render(ctx);
+            let e_vg = emit.clone();
+            Button::secondary("+ V Guide")
+                .tooltip("Add Vertical Page Guide")
+                .at(x0 + bw3 + 4.0, y)
+                .width(bw3)
+                .on_click(move || e_vg(InspectorAction::AddVerticalGuide))
+                .render(ctx);
+            let e_cg = emit.clone();
+            Button::ghost("Clear")
+                .tooltip("Clear Page Guides")
+                .at(x0 + (bw3 + 4.0) * 2.0, y)
+                .width(bw3)
+                .on_click(move || e_cg(InspectorAction::ClearGuides))
+                .render(ctx);
+            y += 34.0;
+        }
 
         if y + 114.0 <= max_y {
             ctx.add(Node::Text {
@@ -1817,6 +1859,41 @@ pub fn render_inspector(
     }
 
     // 4. Layers assignment.
+    // 4a. Custom Master authoring & style propagation.
+    if y + 48.0 <= max_y {
+        ctx.add(Node::Text {
+            rect: Rect::new(x0, y, inner_w, 14.0),
+            content: "MASTER".into(),
+            style: h_style.clone(),
+        });
+        y += 16.0;
+        if sh.master_id.is_some() {
+            let e_sv = emit.clone();
+            Button::secondary("Save Master")
+                .tooltip("Save current selection as a custom Master")
+                .at(x0, y)
+                .width(half)
+                .on_click(move || e_sv(InspectorAction::SaveSelectionAsMaster))
+                .render(ctx);
+            let e_pr = emit.clone();
+            Button::primary("Sync Master")
+                .tooltip("Propagate shape style to Master and non-overridden instances")
+                .at(x0 + half + 4.0, y)
+                .width(half)
+                .on_click(move || e_pr(InspectorAction::PropagateMasterStyle))
+                .render(ctx);
+        } else {
+            let e_sv = emit.clone();
+            Button::secondary("Save Selection as Master")
+                .tooltip("Save current selection as a custom Master")
+                .at(x0, y)
+                .width(inner_w)
+                .on_click(move || e_sv(InspectorAction::SaveSelectionAsMaster))
+                .render(ctx);
+        }
+        y += 32.0;
+    }
+
     if !page.layers.is_empty() && y + 46.0 <= max_y {
         ctx.add(Node::Text {
             rect: Rect::new(x0, y, inner_w, 14.0),

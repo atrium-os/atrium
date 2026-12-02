@@ -26,6 +26,7 @@ use officina_diagram::containers::{
 use officina_diagram::dimension::{
     create_dimension_line_ops, sync_dimension_geometry, DimensionKind, DimensionUnit, CELL_DIM_KIND,
 };
+use officina_diagram::guides::{add_guide_ops, clear_guides_ops, remove_guide_ops};
 use officina_diagram::hyperlinks::{clear_shape_hyperlink_ops, set_shape_hyperlink_ops};
 use officina_diagram::journal::{decode_record, encode_record, JournalRecord};
 use officina_diagram::layout::{
@@ -33,9 +34,10 @@ use officina_diagram::layout::{
     match_size_ops, AlignMode, DistributeAxis, LayoutAlgorithm, LayoutDir, LayoutError,
     LayoutOptions, MatchSizeMode,
 };
+use officina_diagram::masters::{create_master_from_selection_ops, update_master_style_ops};
 use officina_diagram::model::{
-    Color, DataGraphicRule, Diagram, Fill, Layer, LayerId, Page, PageId, PropType, ShapeId,
-    ShapeProperty, Stencil, Stroke, StructureKind, MAX_LAYERS, MAX_NAME_BYTES,
+    Color, DataGraphicRule, Diagram, Fill, GuideAxis, Layer, LayerId, MasterId, Page, PageId,
+    PropType, ShapeId, ShapeProperty, Stencil, Stroke, StructureKind, MAX_LAYERS, MAX_NAME_BYTES,
 };
 use officina_diagram::native;
 use officina_diagram::ops::{DiagramOp, LivePreview};
@@ -1423,6 +1425,165 @@ impl Doc {
         self.run("Add Org Subordinate", ops);
         self.status = format!("Added subordinate “{n}”.");
         Ok(sub_id)
+    }
+
+    /// Adds a persistent ruler guide on the current page at `pos_in` (Y-up inches) in one undoable transaction.
+    pub fn add_guide(&mut self, axis: GuideAxis, pos_in: f64) -> Result<u32, String> {
+        let Some(page_id) = self.current_page_id() else {
+            return Err("no active page".into());
+        };
+        let (gid, ops) = add_guide_ops(&self.diagram, page_id, axis, pos_in)?;
+        self.run("Add Guide", ops);
+        let dir = match axis {
+            GuideAxis::Horizontal => "horizontal",
+            GuideAxis::Vertical => "vertical",
+        };
+        self.status = format!("Added {dir} guide at {pos_in:.2} in.");
+        Ok(gid)
+    }
+
+    /// Adds a persistent horizontal or vertical guide near the center of the active page,
+    /// staggering by `0.5 in` if a guide already sits at that position.
+    pub fn add_default_guide(&mut self, axis: GuideAxis) -> Result<u32, String> {
+        let Some(page) = self.current_page() else {
+            return Err("no active page".into());
+        };
+        let extent = match axis {
+            GuideAxis::Horizontal => page.height_in.max(1.0),
+            GuideAxis::Vertical => page.width_in.max(1.0),
+        };
+        let mut pos = (extent * 0.5 * 4.0).round() / 4.0;
+        let mut step = 0usize;
+        while step < 16
+            && page
+                .guides
+                .iter()
+                .any(|g| g.axis == axis && (g.pos_in - pos).abs() < 0.05)
+        {
+            step += 1;
+            let sign = if step % 2 == 1 { 1.0 } else { -1.0 };
+            let mag = ((step + 1) / 2) as f64 * 0.5;
+            pos = (extent * 0.5 + sign * mag).clamp(0.25, (extent - 0.25).max(0.25));
+        }
+        self.add_guide(axis, pos)
+    }
+
+    /// Removes persistent guide `guide_id` from the current page atomically.
+    pub fn remove_guide(&mut self, guide_id: u32) -> Result<(), String> {
+        let Some(page_id) = self.current_page_id() else {
+            return Err("no active page".into());
+        };
+        let ops = remove_guide_ops(&self.diagram, page_id, guide_id)?;
+        self.run("Remove Guide", ops);
+        self.status = "Removed page guide.".into();
+        Ok(())
+    }
+
+    /// Clears all persistent guides on the current page in one undoable transaction.
+    pub fn clear_guides(&mut self) -> usize {
+        let Some(page_id) = self.current_page_id() else {
+            return 0;
+        };
+        let Ok(ops) = clear_guides_ops(&self.diagram, page_id) else {
+            return 0;
+        };
+        let count = ops.len();
+        if count > 0 {
+            self.run("Clear Page Guides", ops);
+            self.status = format!("Cleared {count} page guide(s).");
+        } else {
+            self.status = "No guides on this page.".into();
+        }
+        count
+    }
+
+    /// Saves the selected shape(s) on the current page as a reusable custom [`Master`]
+    /// normalized to local `[0, w] x [0, h]` in one undoable transaction.
+    pub fn save_selection_as_master(
+        &mut self,
+        shape_ids: &[ShapeId],
+        name: Option<&str>,
+    ) -> Result<MasterId, String> {
+        let fallback_name = if let Some(n) = name.map(str::trim).filter(|s| !s.is_empty()) {
+            truncate_utf8(n, MAX_NAME_BYTES)
+        } else if shape_ids.len() == 1 {
+            let from_shape = self
+                .current_page()
+                .and_then(|p| p.shape(shape_ids[0]))
+                .map(|s| {
+                    let txt = s.text.plain_string();
+                    let t = txt.trim();
+                    if !t.is_empty() {
+                        t.lines().next().unwrap_or(t).trim().to_string()
+                    } else if !s.name.trim().is_empty() {
+                        s.name.trim().to_string()
+                    } else {
+                        String::new()
+                    }
+                })
+                .filter(|s| !s.is_empty());
+            truncate_utf8(
+                &from_shape.unwrap_or_else(|| format!("Custom Master {}", self.diagram.masters.len() + 1)),
+                MAX_NAME_BYTES,
+            )
+        } else {
+            format!("Custom Master {}", self.diagram.masters.len() + 1)
+        };
+        let (mid, ops) = create_master_from_selection_ops(
+            &self.diagram,
+            self.page_idx,
+            shape_ids,
+            &fallback_name,
+        )?;
+        self.run("Save Selection as Master", ops);
+        self.status = format!("Saved custom master “{fallback_name}”.");
+        Ok(mid)
+    }
+
+    /// Updates `master_id`'s default fill/line/text colours and propagates changes to all
+    /// non-overridden instances across every page in one undoable transaction.
+    pub fn propagate_master_style(
+        &mut self,
+        master_id: MasterId,
+        fill: Option<Color>,
+        line_color: Option<Color>,
+        text_color: Option<Color>,
+    ) -> Result<usize, String> {
+        let ops = update_master_style_ops(&self.diagram, master_id, fill, line_color, text_color)?;
+        let count = ops.len();
+        if count > 0 {
+            self.run("Update Master Style", ops);
+            self.status = format!(
+                "Updated master style ({} item(s) synced across pages).",
+                count
+            );
+        }
+        Ok(count)
+    }
+
+    /// Reads the current fill, stroke, and text colours from `shape_id` and propagates them
+    /// back to its linked `Master` and all non-overridden instances across all pages.
+    pub fn propagate_selected_master_style(&mut self, shape_id: ShapeId) -> Result<usize, String> {
+        let (master_id, fill, line_color, text_color) = {
+            let Some(page) = self.current_page() else {
+                return Err("no active page".into());
+            };
+            let Some(sh) = page.shape(shape_id) else {
+                return Err("selected shape not found".into());
+            };
+            let Some(mid) = sh.master_id else {
+                return Err("selected shape is not linked to a master".into());
+            };
+            let resolved = shapesheet::resolve_style(&self.diagram, sh, None);
+            let fill = match resolved.fill {
+                Fill::Solid(c) => Some(c),
+                _ => None,
+            };
+            let line_color = resolved.stroke.color;
+            let text_color = sh.text.char_styles.first().map(|c| c.color);
+            (mid, fill, line_color, text_color)
+        };
+        self.propagate_master_style(master_id, fill, line_color, text_color)
     }
 
     /// Commits the active `LivePreview` as ONE undoable transaction and journals it.

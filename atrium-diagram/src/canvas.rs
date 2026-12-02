@@ -8,9 +8,10 @@ use officina_core::history::Op;
 use officina_diagram::containers;
 use officina_diagram::dimension::{DimensionKind, DimensionUnit};
 use officina_diagram::geom::{apply, hit_test_page, shape_to_parent};
+use officina_diagram::guides::{compute_smart_guides, GuideLine};
 use officina_diagram::model::{
-    Color, Connect, Fill, GeomRow, GeomSection, Shape, ShapeId, ShapeKind, ShapeText, Stroke,
-    Xform2D, FROM_PART_BEGIN, FROM_PART_END, TO_PART_CONNECTION_BASE, TO_PART_WHOLE_SHAPE,
+    Color, Connect, Fill, GeomRow, GeomSection, GuideAxis, Shape, ShapeId, ShapeKind, ShapeText,
+    Stroke, Xform2D, FROM_PART_BEGIN, FROM_PART_END, TO_PART_CONNECTION_BASE, TO_PART_WHOLE_SHAPE,
 };
 use officina_diagram::ops::DiagramOp;
 use officina_diagram::path_edit::{
@@ -27,7 +28,6 @@ use crate::frame::FrameEdit;
 use crate::render::{
     composed_shape_xform, connector_waypoint_handles, resize_handle_centers, rotate_handle_center,
     selection_screen_aabb, shape_screen_aabb, Camera, ConnectorHandleKind, OverlayState,
-    SmartGuide,
 };
 
 /// Active canvas tool.
@@ -61,6 +61,7 @@ enum DragMode {
     Move {
         start_in: (f64, f64),
         orig_pins: Vec<(ShapeId, f64, f64)>,
+        orig_bbox: Option<[f64; 4]>,
         moved: bool,
     },
     Resize {
@@ -154,7 +155,7 @@ pub struct CanvasState {
     pub hover_port: Option<(ShapeId, usize)>,
     pub hover_shape: Option<ShapeId>,
     pub hover_dynamic_shape: Option<ShapeId>,
-    pub smart_guides: Vec<SmartGuide>,
+    pub smart_guides: Vec<GuideLine>,
     pub active_vertex: Option<(u32, usize, HandleKind)>,
     drag: Option<DragMode>,
     last_press: Option<(Instant, Point, Option<ShapeId>)>,
@@ -396,6 +397,35 @@ impl CanvasState {
             self.hover_dynamic_shape = None;
         }
         prev != (self.hover_port, self.hover_shape, self.hover_dynamic_shape)
+    }
+
+    /// Single-click hyperlink hit-test used in Presentation Mode (no Ctrl/Cmd modifier required).
+    pub fn click_presentation_hyperlink(&self, doc: &Doc, pt: Point) -> CanvasOutcome {
+        let Some(page) = doc.current_page() else {
+            return CanvasOutcome::None;
+        };
+        let pt_in = self.camera.screen_to_in(page.height_in, pt);
+        let Some(hit) = hit_test_page(page, pt_in.0, pt_in.1, self.camera.px_per_in()) else {
+            return CanvasOutcome::None;
+        };
+        let Some(sh) = page.shape(hit.shape_id) else {
+            return CanvasOutcome::None;
+        };
+        for link in &sh.hyperlinks {
+            if let Some(target) =
+                officina_diagram::hyperlinks::resolve_hyperlink(&doc.diagram, link)
+            {
+                return match target {
+                    officina_diagram::hyperlinks::HyperlinkTarget::InternalPage {
+                        page_idx, ..
+                    } => CanvasOutcome::JumpToPage(page_idx),
+                    officina_diagram::hyperlinks::HyperlinkTarget::ExternalUrl(url) => {
+                        CanvasOutcome::OpenUri(url)
+                    }
+                };
+            }
+        }
+        CanvasOutcome::None
     }
 
     /// Handles pointer drag (`Start` / `Move` / `End`) on the vector canvas.
@@ -832,20 +862,38 @@ impl CanvasState {
 
         // Start LivePreview move drag on all selected unlocked shapes.
         let mut orig_pins = Vec::new();
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
         for &id in &self.selected {
             if let Some(sh) = page.shape(id) {
                 let (_, _, _, _, locked, _) = page.effective_layer_state(&sh.layer_members);
                 if !locked {
                     orig_pins.push((id, sh.xform.pin_x, sh.xform.pin_y));
+                    if !sh.is_1d {
+                        if let Some(b) = routing::shape_page_aabb(page, id) {
+                            min_x = min_x.min(b[0].min(b[2]));
+                            min_y = min_y.min(b[1].min(b[3]));
+                            max_x = max_x.max(b[0].max(b[2]));
+                            max_y = max_y.max(b[1].max(b[3]));
+                        }
+                    }
                 }
             }
         }
+        let orig_bbox = (min_x.is_finite()
+            && min_y.is_finite()
+            && max_x.is_finite()
+            && max_y.is_finite())
+        .then_some([min_x, min_y, max_x, max_y]);
         if !orig_pins.is_empty() {
             let ids: Vec<ShapeId> = orig_pins.iter().map(|&(id, _, _)| id).collect();
             doc.begin_preview(&ids);
             self.drag = Some(DragMode::Move {
                 start_in: pt_in,
                 orig_pins,
+                orig_bbox,
                 moved: false,
             });
         }
@@ -879,6 +927,7 @@ impl CanvasState {
             DragMode::Move {
                 start_in,
                 orig_pins,
+                orig_bbox,
                 moved,
             } => {
                 let mut dx = pt_in.0 - start_in.0;
@@ -889,62 +938,53 @@ impl CanvasState {
                 *moved = true;
                 self.last_press = None;
 
-                // Smart alignment snap against non-selected shapes on the page.
+                // Dynamic smart alignment & equal-spacing snap against sibling 2D shapes and page guides.
                 let mut guides = Vec::new();
-                if let (Some(&(lead_id, ox, oy)), Some(page)) = (orig_pins.first(), doc.current_page()) {
-                    let tol_in = 6.0 / self.camera.px_per_in().max(1.0);
-                    let mut best_dx: Option<(f64, SmartGuide)> = None;
-                    let mut best_dy: Option<(f64, SmartGuide)> = None;
-                    let cand_x = ox + dx;
-                    let cand_y = oy + dy;
-                    let moving_ids: Vec<ShapeId> = orig_pins.iter().map(|&(id, _, _)| id).collect();
-                    for &other_id in &page.top_level {
-                        if moving_ids.contains(&other_id) {
-                            continue;
+                if !mods.alt {
+                    if let (Some(&(_, ox, oy)), Some(page)) = (orig_pins.first(), doc.current_page()) {
+                        let tol_in = 8.0 / self.camera.px_per_in().max(1.0);
+                        let moving_ids: Vec<ShapeId> =
+                            orig_pins.iter().map(|&(id, _, _)| id).collect();
+                        let (snapped_x, snapped_y) = if let Some(ob) = *orig_bbox {
+                            let cand = [ob[0] + dx, ob[1] + dy, ob[2] + dx, ob[3] + dy];
+                            let res = compute_smart_guides(page, &moving_ids, cand, tol_in);
+                            let sx = res.dx_in.abs() > 0.0
+                                || res.guides.iter().any(|g| {
+                                    matches!(
+                                        g,
+                                        GuideLine::Align { axis: GuideAxis::Vertical, .. }
+                                            | GuideLine::EqualSpacing {
+                                                axis: GuideAxis::Horizontal,
+                                                ..
+                                            }
+                                    )
+                                });
+                            let sy = res.dy_in.abs() > 0.0
+                                || res.guides.iter().any(|g| {
+                                    matches!(
+                                        g,
+                                        GuideLine::Align { axis: GuideAxis::Horizontal, .. }
+                                            | GuideLine::EqualSpacing {
+                                                axis: GuideAxis::Vertical,
+                                                ..
+                                            }
+                                    )
+                                });
+                            dx += res.dx_in;
+                            dy += res.dy_in;
+                            guides = res.guides;
+                            (sx, sy)
+                        } else {
+                            (false, false)
+                        };
+                        if !snapped_x && snap_grid {
+                            let nx = ((ox + dx) / grid_step).round() * grid_step;
+                            dx = nx - ox;
                         }
-                        let Some(o) = page.shape(other_id) else { continue };
-                        if o.is_1d {
-                            continue;
+                        if !snapped_y && snap_grid {
+                            let ny = ((oy + dy) / grid_step).round() * grid_step;
+                            dy = ny - oy;
                         }
-                        let d_cx = o.xform.pin_x - cand_x;
-                        if d_cx.abs() <= tol_in && best_dx.as_ref().is_none_or(|(b, _)| d_cx.abs() < b.abs()) {
-                            best_dx = Some((
-                                d_cx,
-                                SmartGuide {
-                                    vertical: true,
-                                    pos_in: o.xform.pin_x,
-                                    span_start_in: cand_y.min(o.xform.pin_y) - 0.5,
-                                    span_end_in: cand_y.max(o.xform.pin_y) + 0.5,
-                                },
-                            ));
-                        }
-                        let d_cy = o.xform.pin_y - cand_y;
-                        if d_cy.abs() <= tol_in && best_dy.as_ref().is_none_or(|(b, _)| d_cy.abs() < b.abs()) {
-                            best_dy = Some((
-                                d_cy,
-                                SmartGuide {
-                                    vertical: false,
-                                    pos_in: o.xform.pin_y,
-                                    span_start_in: cand_x.min(o.xform.pin_x) - 0.5,
-                                    span_end_in: cand_x.max(o.xform.pin_x) + 0.5,
-                                },
-                            ));
-                        }
-                    }
-                    let _ = lead_id;
-                    if let Some((snap_dx, g)) = best_dx {
-                        dx += snap_dx;
-                        guides.push(g);
-                    } else if snap_grid {
-                        let nx = ((ox + dx) / grid_step).round() * grid_step;
-                        dx = nx - ox;
-                    }
-                    if let Some((snap_dy, g)) = best_dy {
-                        dy += snap_dy;
-                        guides.push(g);
-                    } else if snap_grid {
-                        let ny = ((oy + dy) / grid_step).round() * grid_step;
-                        dy = ny - oy;
                     }
                 }
                 self.smart_guides = guides;

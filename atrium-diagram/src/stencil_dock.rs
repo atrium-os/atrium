@@ -23,6 +23,8 @@ use crate::doc::Doc;
 
 pub const DOCK_W: f32 = 220.0;
 pub const TABS_H: f32 = 30.0;
+/// Sentinel `active_pack` index selecting the live document `My Masters` pack.
+pub const MY_MASTERS_PACK: usize = usize::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DockTab {
@@ -36,7 +38,11 @@ pub enum DockTab {
 pub enum DockAction {
     SwitchTab(DockTab),
     SelectPack(usize),
+    SelectMyMasters,
     PlaceMaster { pack_idx: usize, master_idx: usize },
+    PlaceDocMaster(usize),
+    SaveSelectionAsMaster,
+    ExportDocStencil,
     LoadCustomStencil,
     AddLayer,
     BeginRenameLayer(u32),
@@ -376,6 +382,7 @@ pub fn render_dock(
     rect: Rect,
     tab: DockTab,
     packs: &[Stencil],
+    doc_masters: &[Master],
     active_pack: usize,
     search: Mutable<TextEdit>,
     page: Option<&Page>,
@@ -444,10 +451,26 @@ pub fn render_dock(
                 color: t.text_secondary(),
             };
 
+            let bottom_reserved = 68.0;
             if query.trim().is_empty() {
-                // Pack selector pills.
+                // Live document `My Masters` pack selector pill.
+                let e_mm = emit.clone();
+                let mm_label = format!("My Masters ({})", doc_masters.len());
+                let mm_btn = if active_pack == MY_MASTERS_PACK {
+                    Button::primary(mm_label)
+                } else {
+                    Button::ghost(mm_label)
+                };
+                mm_btn
+                    .at(rect.x() + pad, y)
+                    .width(inner_w)
+                    .on_click(move || e_mm(DockAction::SelectMyMasters))
+                    .render(ctx);
+                y += 28.0;
+
+                // Built-in & loaded pack selector pills.
                 for (pi, pack) in packs.iter().enumerate() {
-                    if y + 24.0 > rect.y() + rect.h() - 140.0 {
+                    if y + 24.0 > rect.y() + rect.h() - 160.0 {
                         break;
                     }
                     let e = emit.clone();
@@ -465,13 +488,43 @@ pub fn render_dock(
                 y += 4.0;
                 ctx.add(Node::Text {
                     rect: Rect::new(rect.x() + pad, y, inner_w, 16.0),
-                    content: "Shapes (click to place)".into(),
+                    content: if active_pack == MY_MASTERS_PACK {
+                        "My Masters (click to place)".into()
+                    } else {
+                        "Shapes (click to place)".into()
+                    },
                     style: header_style,
                 });
                 y += 18.0;
-                if let Some(pack) = packs.get(active_pack) {
+                if active_pack == MY_MASTERS_PACK {
+                    if doc_masters.is_empty() {
+                        ctx.add(Node::Text {
+                            rect: Rect::new(rect.x() + pad, y, inner_w, 28.0),
+                            content: "Select shape(s) and click + Master.".into(),
+                            style: TextStyle {
+                                family: font::SANS.into(),
+                                size: type_size::XS,
+                                weight: Weight::Regular,
+                                color: t.text_secondary(),
+                            },
+                        });
+                    } else {
+                        for (mi, m) in doc_masters.iter().enumerate() {
+                            if y + 28.0 > rect.y() + rect.h() - bottom_reserved {
+                                break;
+                            }
+                            let e = emit.clone();
+                            Button::secondary(&m.name)
+                                .at(rect.x() + pad, y)
+                                .width(inner_w)
+                                .on_click(move || e(DockAction::PlaceDocMaster(mi)))
+                                .render(ctx);
+                            y += 30.0;
+                        }
+                    }
+                } else if let Some(pack) = packs.get(active_pack) {
                     for (mi, m) in pack.masters.iter().enumerate() {
-                        if y + 28.0 > rect.y() + rect.h() - 40.0 {
+                        if y + 28.0 > rect.y() + rect.h() - bottom_reserved {
                             break;
                         }
                         let e = emit.clone();
@@ -489,19 +542,34 @@ pub fn render_dock(
                     }
                 }
             } else {
-                // Filtered search across all packs.
+                // Filtered search across `My Masters` and all stencil packs.
                 ctx.add(Node::Text {
                     rect: Rect::new(rect.x() + pad, y, inner_w, 16.0),
                     content: "Matching Shapes".into(),
                     style: header_style,
                 });
                 y += 18.0;
+                for (mi, m) in doc_masters.iter().enumerate() {
+                    if !m.name.to_ascii_lowercase().contains(query.trim()) {
+                        continue;
+                    }
+                    if y + 28.0 > rect.y() + rect.h() - bottom_reserved {
+                        break;
+                    }
+                    let e = emit.clone();
+                    Button::secondary(format!("{} (My Masters)", m.name))
+                        .at(rect.x() + pad, y)
+                        .width(inner_w)
+                        .on_click(move || e(DockAction::PlaceDocMaster(mi)))
+                        .render(ctx);
+                    y += 30.0;
+                }
                 for (pi, pack) in packs.iter().enumerate() {
                     for (mi, m) in pack.masters.iter().enumerate() {
                         if !m.name.to_ascii_lowercase().contains(query.trim()) {
                             continue;
                         }
-                        if y + 28.0 > rect.y() + rect.h() - 40.0 {
+                        if y + 28.0 > rect.y() + rect.h() - bottom_reserved {
                             break;
                         }
                         let e = emit.clone();
@@ -520,10 +588,26 @@ pub fn render_dock(
                 }
             }
 
-            // Bottom custom stencil loader button.
+            // Bottom custom master authoring & stencil library buttons.
+            let footer_y = (rect.y() + rect.h() - 66.0).max(y);
+            let e_save_m = emit.clone();
+            Button::secondary("+ Master")
+                .tooltip("Save current selection as a custom Master")
+                .at(rect.x() + pad, footer_y)
+                .width(half_w)
+                .on_click(move || e_save_m(DockAction::SaveSelectionAsMaster))
+                .render(ctx);
+            let e_exp = emit.clone();
+            Button::secondary("Export Stcl")
+                .tooltip("Export Document Stencil (.ostencil)")
+                .at(rect.x() + pad + half_w + 4.0, footer_y)
+                .width(half_w)
+                .on_click(move || e_exp(DockAction::ExportDocStencil))
+                .render(ctx);
+
             let e_load = emit;
             Button::secondary("+ Load .vssx / .ostencil")
-                .at(rect.x() + pad, (rect.y() + rect.h() - 36.0).max(y))
+                .at(rect.x() + pad, footer_y + 30.0)
                 .width(inner_w)
                 .on_click(move || e_load(DockAction::LoadCustomStencil))
                 .render(ctx);
