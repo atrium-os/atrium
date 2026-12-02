@@ -8,6 +8,7 @@ pub mod draw;
 pub mod geom;
 pub mod journal;
 pub mod jumps;
+pub mod layout;
 pub mod model;
 pub mod native;
 pub mod ops;

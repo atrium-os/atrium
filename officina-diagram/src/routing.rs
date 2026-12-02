@@ -1558,12 +1558,6 @@ pub fn reroute_connected(page: &mut Page, moved_ids: &[ShapeId]) -> usize {
     let moved_set: HashSet<ShapeId> = moved_ids.iter().copied().collect();
     let clearance = (page.routing.avenue_size_x.min(page.routing.avenue_size_y) * 0.4)
         .clamp(0.08, 0.35);
-    let opts = RouteOptions {
-        style: RouteStyle::from_u8(page.routing.route_style),
-        ext: LineRouteExt::from_u8(page.routing.route_ext),
-        max_expansions: MAX_ROUTE_EXPANSIONS,
-        clearance_in: clearance,
-    };
 
     // 1. Collect moved shape AABBs (expanded by clearance) so we also reroute unrelated
     //    connectors whose current bounding box intersects a moved obstacle.
@@ -1604,9 +1598,24 @@ pub fn reroute_connected(page: &mut Page, moved_ids: &[ShapeId]) -> usize {
     affected.dedup();
     affected.truncate(MAX_REROUTES_PER_FRAME);
 
+    reroute_connector_batch(page, &affected)
+}
+
+/// Reroutes an explicit slice of connector IDs in a single obstacle-index pass without
+/// `MAX_REROUTES_PER_FRAME` truncation (used by offline layout operations).
+pub(crate) fn reroute_connector_batch(page: &mut Page, affected: &[ShapeId]) -> usize {
     if affected.is_empty() {
         return 0;
     }
+
+    let clearance = (page.routing.avenue_size_x.min(page.routing.avenue_size_y) * 0.4)
+        .clamp(0.08, 0.35);
+    let opts = RouteOptions {
+        style: RouteStyle::from_u8(page.routing.route_style),
+        ext: LineRouteExt::from_u8(page.routing.route_ext),
+        max_expansions: MAX_ROUTE_EXPANSIONS,
+        clearance_in: clearance,
+    };
 
     // Build obstacle index ONCE for the entire batch for < 8 ms live drag performance!
     let obstacles = collect_page_obstacles(page);
@@ -1628,7 +1637,7 @@ pub fn reroute_connected(page: &mut Page, moved_ids: &[ShapeId]) -> usize {
     // Route all affected connectors first against the immutable snapshot of `page`, then write back.
     let mut planned: Vec<(ShapeId, Vec<(f64, f64)>, (f64, f64), (f64, f64), LineRouteExt)> =
         Vec::with_capacity(affected.len());
-    for &cid in &affected {
+    for &cid in affected {
         let Some(s) = page.shape(cid) else { continue };
         let Some(l) = s.line_1d else { continue };
         if !s.is_1d {
