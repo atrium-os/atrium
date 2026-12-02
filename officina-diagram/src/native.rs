@@ -20,6 +20,7 @@ pub const CHUNK_MEDIA: u16 = 4;
 pub const CHUNK_PREVIEW: u16 = 5;
 pub const CHUNK_OPAQUE_VSDX: u16 = 6;
 pub const CHUNK_COMMENTS: u16 = 8;
+pub const CHUNK_GUIDES: u16 = 9;
 
 const FORMAT_VERSION: u16 = 1;
 
@@ -211,6 +212,33 @@ pub fn write_diagram(doc: &Diagram, preview_png: Option<&[u8]>) -> Result<Vec<u8
             .map_err(|e| NativeError::Container(ContainerError::Io(e)))?;
     }
 
+    // 8. Optional GUIDES (chunk tag 9; omitted when all pages have empty guides)
+    let pages_with_guides: Vec<&Page> = doc.pages.iter().filter(|p| !p.guides.is_empty()).collect();
+    if !pages_with_guides.is_empty() {
+        for p in &pages_with_guides {
+            if p.guides.len() > MAX_GUIDES_PER_PAGE {
+                return Err(NativeError::Limit("guides_per_page"));
+            }
+            for g in &p.guides {
+                if !g.pos_in.is_finite() {
+                    return Err(NativeError::Invalid("non-finite guide position"));
+                }
+            }
+        }
+        let mut gw = Writer::new();
+        gw.u16(FORMAT_VERSION);
+        gw.var(pages_with_guides.len() as u64);
+        for p in &pages_with_guides {
+            gw.u32(p.id);
+            gw.var(p.guides.len() as u64);
+            for g in &p.guides {
+                write_guide(&mut gw, g);
+            }
+        }
+        cw.add(CHUNK_GUIDES, &gw.into_bytes())
+            .map_err(|e| NativeError::Container(ContainerError::Io(e)))?;
+    }
+
     cw.finish().map_err(|e| NativeError::Container(ContainerError::Io(e)))
 }
 
@@ -244,6 +272,7 @@ pub struct LazyDiagram {
     doc: Diagram,
     page_chunk_indices: Vec<usize>,
     loaded_pages: Vec<Option<Page>>,
+    page_guides: BTreeMap<PageId, Vec<Guide>>,
 }
 
 impl LazyDiagram {
@@ -257,7 +286,9 @@ impl LazyDiagram {
         doc.pages.clear();
         let mut saw_meta = false;
         let mut saw_comments = false;
+        let mut saw_guides = false;
         let mut page_chunk_indices = Vec::new();
+        let mut page_guides: BTreeMap<PageId, Vec<Guide>> = BTreeMap::new();
         let mut media_total = 0usize;
         let mut opaque_total = 0usize;
 
@@ -378,6 +409,31 @@ impl LazyDiagram {
                     doc.comment_authors = authors;
                     doc.comments = comments;
                 }
+                CHUNK_GUIDES => {
+                    if saw_guides {
+                        return Err(NativeError::Invalid("duplicate CHUNK_GUIDES"));
+                    }
+                    saw_guides = true;
+                    let payload = reader.chunk(idx)?;
+                    let mut r = Reader::new(payload);
+                    let ver = r.u16()?;
+                    if ver != FORMAT_VERSION {
+                        return Err(NativeError::Invalid("unsupported guides format version"));
+                    }
+                    let pn = r.count("guide_pages", MAX_PAGES as u64, 5)?;
+                    for _ in 0..pn {
+                        let page_id = r.u32()?;
+                        if page_guides.contains_key(&page_id) {
+                            return Err(NativeError::Invalid("duplicate page_id in CHUNK_GUIDES"));
+                        }
+                        let gn = r.count("guides", MAX_GUIDES_PER_PAGE as u64, 13)?;
+                        let mut guides = Vec::with_capacity(gn);
+                        for _ in 0..gn {
+                            guides.push(read_guide(&mut r)?);
+                        }
+                        page_guides.insert(page_id, guides);
+                    }
+                }
                 CHUNK_PREVIEW => {}
                 _ => {
                     // Forward-compatible: ignore unknown chunk kinds (CRC already validated by container if read).
@@ -388,7 +444,7 @@ impl LazyDiagram {
             return Err(NativeError::Invalid("missing DOC_META chunk"));
         }
         let loaded_pages = vec![None; page_chunk_indices.len()];
-        Ok(LazyDiagram { raw, doc, page_chunk_indices, loaded_pages })
+        Ok(LazyDiagram { raw, doc, page_chunk_indices, loaded_pages, page_guides })
     }
 
     pub fn page_count(&self) -> usize {
@@ -412,7 +468,10 @@ impl LazyDiagram {
             if ver != FORMAT_VERSION {
                 return Err(NativeError::Invalid("unsupported page format version"));
             }
-            let page = read_page(&mut r)?;
+            let mut page = read_page(&mut r)?;
+            if let Some(guides) = self.page_guides.get(&page.id) {
+                page.guides = guides.clone();
+            }
             self.loaded_pages[page_idx] = Some(page);
         }
         self.loaded_pages[page_idx]
@@ -2086,6 +2145,7 @@ pub(crate) fn read_page(r: &mut Reader<'_>) -> Result<Page, WireError> {
         shapes,
         top_level,
         connects,
+        guides: Vec::new(),
         cells,
         opaque_sections,
     })
@@ -2206,4 +2266,17 @@ pub(crate) fn read_comment_entry(r: &mut Reader<'_>) -> Result<CommentEntry, Wir
         text,
         resolved,
     })
+}
+
+pub(crate) fn write_guide(w: &mut Writer, g: &Guide) {
+    w.u32(g.id);
+    w.u8(g.axis as u8);
+    w.f64(g.pos_in);
+}
+
+pub(crate) fn read_guide(r: &mut Reader<'_>) -> Result<Guide, WireError> {
+    let id = r.u32()?;
+    let axis = GuideAxis::from_u8(r.u8()?).ok_or(WireError::Invalid("guide_axis"))?;
+    let pos_in = read_f64(r)?;
+    Ok(Guide { id, axis, pos_in })
 }

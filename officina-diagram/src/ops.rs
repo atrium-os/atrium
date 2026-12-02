@@ -131,6 +131,17 @@ pub enum DiagramOp {
     RemoveCommentAuthor {
         author_id: u32,
     },
+    SetGuide {
+        page_id: PageId,
+        guide: Guide,
+    },
+    RemoveGuide {
+        page_id: PageId,
+        guide_id: u32,
+    },
+    SetMaster {
+        master: Box<Master>,
+    },
 }
 
 impl Op<Diagram> for DiagramOp {
@@ -341,6 +352,9 @@ impl Op<Diagram> for DiagramOp {
                 DiagramOp::SetLayer { page_id, layer }
             }
             DiagramOp::AddMaster { index, master } => {
+                if doc.masters.len() >= MAX_MASTERS {
+                    return DiagramOp::Noop;
+                }
                 let idx = index.min(doc.masters.len());
                 doc.masters.insert(idx, *master);
                 DiagramOp::RemoveMaster { index: idx }
@@ -430,6 +444,55 @@ impl Op<Diagram> for DiagramOp {
                 };
                 let author = doc.comment_authors.remove(pos);
                 DiagramOp::SetCommentAuthor { author }
+            }
+            DiagramOp::SetGuide { page_id, guide } => {
+                if !guide.pos_in.is_finite() {
+                    return DiagramOp::Noop;
+                }
+                let Some(page) = doc.page_mut(page_id) else {
+                    return DiagramOp::Noop;
+                };
+                let gid = guide.id;
+                if let Some(existing) = page.guides.iter_mut().find(|g| g.id == gid) {
+                    let prev = std::mem::replace(existing, guide);
+                    DiagramOp::SetGuide { page_id, guide: prev }
+                } else {
+                    if page.guides.len() >= MAX_GUIDES_PER_PAGE {
+                        return DiagramOp::Noop;
+                    }
+                    page.guides.push(guide);
+                    DiagramOp::RemoveGuide { page_id, guide_id: gid }
+                }
+            }
+            DiagramOp::RemoveGuide { page_id, guide_id } => {
+                let Some(page) = doc.page_mut(page_id) else {
+                    return DiagramOp::Noop;
+                };
+                let Some(pos) = page.guides.iter().position(|g| g.id == guide_id) else {
+                    return DiagramOp::Noop;
+                };
+                let guide = page.guides.remove(pos);
+                DiagramOp::SetGuide { page_id, guide }
+            }
+            DiagramOp::SetMaster { master } => {
+                if master.name.len() > MAX_NAME_BYTES
+                    || master.prompt.len() > MAX_NAME_BYTES
+                    || master.unique_id.len() > MAX_NAME_BYTES
+                {
+                    return DiagramOp::Noop;
+                }
+                let mid = master.id;
+                if let Some(existing) = doc.masters.iter_mut().find(|m| m.id == mid) {
+                    let prev = std::mem::replace(existing, *master);
+                    DiagramOp::SetMaster { master: Box::new(prev) }
+                } else {
+                    if doc.masters.len() >= MAX_MASTERS {
+                        return DiagramOp::Noop;
+                    }
+                    let idx = doc.masters.len();
+                    doc.masters.push(*master);
+                    DiagramOp::RemoveMaster { index: idx }
+                }
             }
         }
     }

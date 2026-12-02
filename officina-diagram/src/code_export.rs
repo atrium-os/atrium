@@ -1,8 +1,8 @@
 //! Clean-room Diagrams-as-Code serializers for Mermaid (`flowchart`), Graphviz
-//! (`digraph`), and PlantUML (`@startuml`..`@enduml`).
+//! (`digraph`), PlantUML (`@startuml`..`@enduml`), and D2 (`export_d2`).
 //!
 //! Exports a [`Diagram`] page deterministically to bounded, properly escaped UTF-8
-//! Mermaid, Graphviz DOT, or PlantUML source, preserving:
+//! Mermaid, Graphviz DOT, PlantUML, or D2 source, preserving:
 //! - Containers, Swimlanes, and Lists as nested subgraphs/packages (`subgraph sg_<id>`, `subgraph cluster_<id>`, `package "..." as pkg_<id>`),
 //! - Shape geometry and master hints (`rect`, `rounded`, `diamond`, `cylinder`, `circle`, `hexagon`, plus PlantUML `component`/`database`/`actor`/`diamond`/`rectangle`),
 //! - Live `<fld>` text resolution via [`crate::shapesheet::resolve_shape_fields`],
@@ -109,6 +109,14 @@ pub fn export_plantuml(doc: &Diagram, page_idx: usize) -> Result<String, String>
     export_plantuml_bounded(doc, page_idx, MAX_CODE_EXPORT_BYTES)
 }
 
+/// Exports `doc.pages[page_idx]` as clean, idiomatic, deterministic D2 source
+/// (`direction: right|down`, nested containers `{ ... }`, typed `shape:` kinds,
+/// styled fills/strokes, labeled arrows, escaped identifiers & quoted labels)
+/// bounded to [`MAX_CODE_EXPORT_BYTES`].
+pub fn export_d2(doc: &Diagram, page_idx: usize) -> Result<String, String> {
+    export_d2_bounded(doc, page_idx, MAX_CODE_EXPORT_BYTES)
+}
+
 // ── Bounded UTF-8 output buffer ──────────────────────────────────────────────
 
 struct BoundedWriter {
@@ -164,11 +172,37 @@ enum PlantUmlNodeKind {
     Diamond,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum D2NodeKind {
+    Rectangle,
+    Cylinder,
+    Diamond,
+    Oval,
+    Person,
+    Cloud,
+    Hexagon,
+}
+
+impl D2NodeKind {
+    const fn as_d2_shape(self) -> Option<&'static str> {
+        match self {
+            D2NodeKind::Rectangle => None,
+            D2NodeKind::Cylinder => Some("cylinder"),
+            D2NodeKind::Diamond => Some("diamond"),
+            D2NodeKind::Oval => Some("oval"),
+            D2NodeKind::Person => Some("person"),
+            D2NodeKind::Cloud => Some("cloud"),
+            D2NodeKind::Hexagon => Some("hexagon"),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ExportNode {
     label: String,
     kind: NodeShapeKind,
     puml_kind: PlantUmlNodeKind,
+    d2_kind: D2NodeKind,
     fill_rgb: Option<u32>,
     stroke_rgb: Option<u32>,
 }
@@ -495,12 +529,14 @@ fn extract_page_graph(doc: &Diagram, page_idx: usize) -> Option<PageGraph> {
         } else {
             let kind = classify_node_shape(doc, s);
             let puml_kind = classify_plantuml_kind(doc, s, kind);
+            let d2_kind = classify_d2_kind(doc, s, kind);
             nodes.insert(
                 sid,
                 ExportNode {
                     label,
                     kind,
                     puml_kind,
+                    d2_kind,
                     fill_rgb,
                     stroke_rgb,
                 },
@@ -1390,6 +1426,370 @@ fn emit_plantuml_item(
     }
 }
 
+// ── D2 serializer ────────────────────────────────────────────────────────────
+
+fn classify_d2_kind(doc: &Diagram, shape: &Shape, kind: NodeShapeKind) -> D2NodeKind {
+    let geoms = resolve_geoms(doc, shape, None);
+    for g in &geoms {
+        if g.no_show || g.del {
+            continue;
+        }
+        for row in &g.rows {
+            if let GeomRow::Preset { name, .. } = row {
+                let lower = name.to_ascii_lowercase();
+                if lower.contains("cloud") {
+                    return D2NodeKind::Cloud;
+                }
+                if lower.contains("person") || lower.contains("actor") {
+                    return D2NodeKind::Person;
+                }
+                if lower == "can" || lower.contains("cylinder") || lower.contains("magneticdisk") {
+                    return D2NodeKind::Cylinder;
+                }
+                if lower.contains("diamond") || lower.contains("decision") {
+                    return D2NodeKind::Diamond;
+                }
+                if lower.contains("oval") || lower.contains("ellipse") || lower.contains("circle") {
+                    return D2NodeKind::Oval;
+                }
+                if lower.contains("hexagon") || lower.contains("preparation") {
+                    return D2NodeKind::Hexagon;
+                }
+            }
+        }
+    }
+
+    let master_name = shape
+        .master_id
+        .and_then(|mid| doc.master(mid))
+        .map(|m| m.name.as_str())
+        .unwrap_or("");
+    for candidate in [master_name, shape.name.as_str()] {
+        let lower = candidate.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            continue;
+        }
+        if lower.contains("cloud") {
+            return D2NodeKind::Cloud;
+        }
+        if lower.contains("person") || lower.contains("actor") || lower.contains("user") {
+            return D2NodeKind::Person;
+        }
+        if lower.contains("database") || lower.contains("cylinder") || lower.contains("storage") {
+            return D2NodeKind::Cylinder;
+        }
+        if lower.contains("decision")
+            || lower.contains("diamond")
+            || lower.contains("gateway")
+            || lower.contains("rhombus")
+        {
+            return D2NodeKind::Diamond;
+        }
+        if lower.contains("oval")
+            || lower.contains("ellipse")
+            || lower.contains("circle")
+            || lower.contains("start event")
+            || lower.contains("end event")
+        {
+            return D2NodeKind::Oval;
+        }
+        if lower.contains("hexagon") || lower.contains("preparation") {
+            return D2NodeKind::Hexagon;
+        }
+    }
+
+    match kind {
+        NodeShapeKind::Cylinder => D2NodeKind::Cylinder,
+        NodeShapeKind::Diamond => D2NodeKind::Diamond,
+        NodeShapeKind::Circle => D2NodeKind::Oval,
+        NodeShapeKind::Hexagon => D2NodeKind::Hexagon,
+        NodeShapeKind::Rect | NodeShapeKind::Rounded => D2NodeKind::Rectangle,
+    }
+}
+
+/// Escapes a string for D2 double-quoted literals (`"..."`), neutralizing backslashes,
+/// quotes, `${var}` interpolation sigils, newlines, and control characters so hostile
+/// labels can never break out of a string or inject D2 statements.
+fn escape_d2_string(raw: &str) -> String {
+    let clipped = clip_utf8(raw, MAX_LABEL_BYTES);
+    let mut out = String::with_capacity(clipped.len());
+    let mut chars = clipped.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '$' => out.push_str("\\$"),
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push_str("\\n");
+            }
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Infers idiomatic D2 flow direction (`"right"` vs `"down"`) from node layout spread.
+fn infer_d2_direction(page: &Page, graph: &PageGraph) -> &'static str {
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut count = 0usize;
+
+    for &nid in graph.nodes.keys() {
+        let Some(s) = page.shape(nid) else {
+            continue;
+        };
+        if s.xform.pin_x.is_finite() && s.xform.pin_y.is_finite() {
+            min_x = min_x.min(s.xform.pin_x);
+            max_x = max_x.max(s.xform.pin_x);
+            min_y = min_y.min(s.xform.pin_y);
+            max_y = max_y.max(s.xform.pin_y);
+            count += 1;
+        }
+    }
+
+    if count >= 2 {
+        if (max_x - min_x) > (max_y - min_y) {
+            "right"
+        } else {
+            "down"
+        }
+    } else if page.width_in >= page.height_in {
+        "right"
+    } else {
+        "down"
+    }
+}
+
+fn export_d2_bounded(
+    doc: &Diagram,
+    page_idx: usize,
+    max_bytes: usize,
+) -> Result<String, String> {
+    let Some(page) = doc.pages.get(page_idx) else {
+        return Err(format!("page index {page_idx} out of bounds"));
+    };
+    let Some(graph) = extract_page_graph(doc, page_idx) else {
+        return Err(format!("page index {page_idx} out of bounds"));
+    };
+
+    let dir = infer_d2_direction(page, &graph);
+    let header = format!("direction: {dir}\n");
+    if max_bytes < header.len() {
+        return Err(format!("D2 output limit {max_bytes} too small for header"));
+    }
+
+    let mut w = BoundedWriter::new(max_bytes);
+    let _ = w.push_str(&header);
+
+    let mut emitted_nodes: BTreeSet<ShapeId> = BTreeSet::new();
+    let mut emitted_containers: BTreeSet<ShapeId> = BTreeSet::new();
+    let mut full_paths: BTreeMap<ShapeId, String> = BTreeMap::new();
+
+    for &root_id in &graph.roots {
+        if w.truncated {
+            break;
+        }
+        emit_d2_item(
+            &graph,
+            root_id,
+            "",
+            0,
+            &mut emitted_nodes,
+            &mut emitted_containers,
+            &mut full_paths,
+            &mut w,
+        );
+    }
+
+    for edge in &graph.edges {
+        if w.truncated {
+            break;
+        }
+        let (Some(src_path), Some(dst_path)) =
+            (full_paths.get(&edge.src), full_paths.get(&edge.dst))
+        else {
+            continue;
+        };
+
+        let arrow = if edge.has_begin && edge.has_end {
+            "<->"
+        } else if !edge.has_begin && !edge.has_end {
+            "--"
+        } else if edge.has_begin && !edge.has_end {
+            "<-"
+        } else {
+            "->"
+        };
+
+        let label_part = if edge.label.is_empty() {
+            String::new()
+        } else {
+            format!(": \"{}\"", escape_d2_string(&edge.label))
+        };
+
+        let mut style_lines: Vec<String> = Vec::new();
+        if edge.is_dashed {
+            style_lines.push("  style.stroke-dash: 4\n".to_string());
+        }
+        if edge.is_thick {
+            style_lines.push("  style.stroke-width: 3\n".to_string());
+        }
+        if let Some(rgb) = edge.stroke_rgb {
+            style_lines.push(format!("  style.stroke: \"{}\"\n", format_hex_rgb(rgb)));
+        }
+
+        if style_lines.is_empty() {
+            let line = format!("{src_path} {arrow} {dst_path}{label_part}\n");
+            let _ = w.push_str(&line);
+        } else {
+            let mut block = format!("{src_path} {arrow} {dst_path}{label_part} {{\n");
+            for sl in &style_lines {
+                block.push_str(sl);
+            }
+            block.push_str("}\n");
+            let _ = w.push_str(&block);
+        }
+    }
+
+    Ok(w.finish())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_d2_item(
+    graph: &PageGraph,
+    id: ShapeId,
+    prefix: &str,
+    indent_level: usize,
+    emitted_nodes: &mut BTreeSet<ShapeId>,
+    emitted_containers: &mut BTreeSet<ShapeId>,
+    full_paths: &mut BTreeMap<ShapeId, String>,
+    w: &mut BoundedWriter,
+) {
+    if w.truncated || indent_level > MAX_GROUP_DEPTH + 1 {
+        return;
+    }
+    let indent = "  ".repeat(indent_level);
+    let inner_indent = "  ".repeat(indent_level + 1);
+
+    if let Some(c) = graph.containers.get(&id) {
+        if !emitted_containers.insert(id) {
+            return;
+        }
+        let local_id = format!("c{id}");
+        let qualified = if prefix.is_empty() {
+            local_id.clone()
+        } else {
+            format!("{prefix}.{local_id}")
+        };
+        let title = escape_d2_string(&c.title);
+        let open = format!("{indent}{local_id}: \"{title}\" {{\n");
+        let close = format!("{indent}}}\n");
+        if w.buf.len().saturating_add(open.len()).saturating_add(close.len()) > w.limit {
+            w.truncated = true;
+            return;
+        }
+        if !w.push_str(&open) {
+            return;
+        }
+        full_paths.insert(id, qualified.clone());
+
+        let saved_limit = w.limit;
+        w.limit = saved_limit.saturating_sub(close.len());
+        if let Some(fill) = c.fill_rgb {
+            let _ = w.push_str(&format!(
+                "{inner_indent}style.fill: \"{}\"\n",
+                format_hex_rgb(fill)
+            ));
+        }
+        if let Some(stroke) = c.stroke_rgb {
+            let _ = w.push_str(&format!(
+                "{inner_indent}style.stroke: \"{}\"\n",
+                format_hex_rgb(stroke)
+            ));
+        }
+        for &child_id in &c.children {
+            if w.truncated {
+                break;
+            }
+            emit_d2_item(
+                graph,
+                child_id,
+                &qualified,
+                indent_level + 1,
+                emitted_nodes,
+                emitted_containers,
+                full_paths,
+                w,
+            );
+        }
+        let was_truncated = w.truncated;
+        w.limit = saved_limit;
+        w.truncated = false;
+        let _ = w.push_str(&close);
+        if was_truncated {
+            w.truncated = true;
+        }
+        return;
+    }
+
+    if let Some(node) = graph.nodes.get(&id) {
+        if !emitted_nodes.insert(id) {
+            return;
+        }
+        let local_id = format!("n{id}");
+        let qualified = if prefix.is_empty() {
+            local_id.clone()
+        } else {
+            format!("{prefix}.{local_id}")
+        };
+        let label = escape_d2_string(&node.label);
+
+        let mut props: Vec<String> = Vec::new();
+        if let Some(shape_kw) = node.d2_kind.as_d2_shape() {
+            props.push(format!("{inner_indent}shape: {shape_kw}\n"));
+        }
+        if let Some(fill) = node.fill_rgb {
+            props.push(format!(
+                "{inner_indent}style.fill: \"{}\"\n",
+                format_hex_rgb(fill)
+            ));
+        }
+        if let Some(stroke) = node.stroke_rgb {
+            props.push(format!(
+                "{inner_indent}style.stroke: \"{}\"\n",
+                format_hex_rgb(stroke)
+            ));
+        }
+        if node.kind == NodeShapeKind::Rounded {
+            props.push(format!("{inner_indent}style.border-radius: 8\n"));
+        }
+
+        if props.is_empty() {
+            let line = format!("{indent}{local_id}: \"{label}\"\n");
+            if w.push_str(&line) {
+                full_paths.insert(id, qualified);
+            }
+        } else {
+            let mut block = format!("{indent}{local_id}: \"{label}\" {{\n");
+            for p in &props {
+                block.push_str(p);
+            }
+            block.push_str(&format!("{indent}}}\n"));
+            if w.push_str(&block) {
+                full_paths.insert(id, qualified);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1410,6 +1810,15 @@ mod tests {
         let dot = export_page_dot_bounded(&doc, 0, &DotExportOptions::default(), 120);
         assert!(dot.len() <= 120);
         assert!(dot.starts_with("digraph "));
+
+        let d2 = export_d2_bounded(&doc, 0, 120).expect("bounded d2");
+        assert!(d2.len() <= 120);
+        assert!(d2.starts_with("direction: "));
+        assert_eq!(
+            d2.bytes().filter(|&b| b == b'{').count(),
+            d2.bytes().filter(|&b| b == b'}').count(),
+            "truncated D2 must keep balanced braces"
+        );
     }
 
     #[test]

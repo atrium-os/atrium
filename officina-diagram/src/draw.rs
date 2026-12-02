@@ -229,6 +229,10 @@ pub fn draw_page_in_viewport(
         &mut out,
     );
 
+    if !opts.for_print && !fg.guides.is_empty() {
+        crate::guides::lower_page_guides(fg, &page_to_pt, vp, &mut out);
+    }
+
     if !opts.for_print && !doc.comments.is_empty() {
         crate::comments::lower_page_comment_pins(doc, fg, &page_to_pt, vp, fonts, &mut out);
     }

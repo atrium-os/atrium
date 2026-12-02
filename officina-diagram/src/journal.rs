@@ -13,11 +13,11 @@ use officina_core::wire::{Reader, WireError, Writer};
 use crate::model::*;
 use crate::native::{
     read_bool, read_cell, read_comment_author, read_comment_entry, read_connect, read_f64,
-    read_layer, read_line1d, read_master, read_opt_u32, read_page, read_page_routing, read_shape,
-    read_shape_style, read_shape_text, read_theme, read_xform, write_bool, write_cell,
-    write_comment_author, write_comment_entry, write_connect, write_layer, write_line1d,
-    write_master, write_opt_u32, write_page, write_page_routing, write_shape, write_shape_style,
-    write_shape_text, write_theme, write_xform,
+    read_guide, read_layer, read_line1d, read_master, read_opt_u32, read_page, read_page_routing,
+    read_shape, read_shape_style, read_shape_text, read_theme, read_xform, write_bool, write_cell,
+    write_comment_author, write_comment_entry, write_connect, write_guide, write_layer,
+    write_line1d, write_master, write_opt_u32, write_page, write_page_routing, write_shape,
+    write_shape_style, write_shape_text, write_theme, write_xform,
 };
 use crate::ops::DiagramOp;
 
@@ -320,6 +320,20 @@ pub fn encode_op(w: &mut Writer, op: &DiagramOp) {
             w.u8(27);
             w.u32(*author_id);
         }
+        DiagramOp::SetGuide { page_id, guide } => {
+            w.u8(28);
+            w.u32(*page_id);
+            write_guide(w, guide);
+        }
+        DiagramOp::RemoveGuide { page_id, guide_id } => {
+            w.u8(29);
+            w.u32(*page_id);
+            w.u32(*guide_id);
+        }
+        DiagramOp::SetMaster { master } => {
+            w.u8(30);
+            write_master(w, master);
+        }
     }
 }
 
@@ -439,6 +453,9 @@ pub fn decode_op(r: &mut Reader<'_>) -> Result<DiagramOp, WireError> {
             author: read_comment_author(r)?,
         }),
         27 => Ok(DiagramOp::RemoveCommentAuthor { author_id: r.u32()? }),
+        28 => Ok(DiagramOp::SetGuide { page_id: r.u32()?, guide: read_guide(r)? }),
+        29 => Ok(DiagramOp::RemoveGuide { page_id: r.u32()?, guide_id: r.u32()? }),
+        30 => Ok(DiagramOp::SetMaster { master: Box::new(read_master(r)?) }),
         _ => Err(WireError::Invalid("diagram_op")),
     }
 }

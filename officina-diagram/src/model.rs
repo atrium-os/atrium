@@ -57,6 +57,7 @@ pub const MAX_NAME_BYTES: usize = 1_024;
 pub const MAX_COMMENT_AUTHORS: usize = 256;
 pub const MAX_COMMENTS_PER_PAGE: usize = 1_024;
 pub const MAX_COMMENT_BYTES: usize = 8_192;
+pub const MAX_GUIDES_PER_PAGE: usize = 256;
 
 // ── Connect part constants (`[MS-VSDX]` `<Connect>`) ─────────────────────────
 
@@ -1110,6 +1111,41 @@ impl Default for PageRouting {
     }
 }
 
+/// Orientation of a persistent page guide or smart alignment guide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum GuideAxis {
+    Horizontal = 0,
+    Vertical = 1,
+}
+
+impl GuideAxis {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        Some(match v {
+            0 => Self::Horizontal,
+            1 => Self::Vertical,
+            _ => return None,
+        })
+    }
+}
+
+/// Persistent page alignment guide in page inches (`Y`-up, `[MS-VSDX]` convention).
+///
+/// For `GuideAxis::Horizontal`, `pos_in` is the `Y` coordinate; for `GuideAxis::Vertical`,
+/// `pos_in` is the `X` coordinate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Guide {
+    pub id: u32,
+    pub axis: GuideAxis,
+    pub pos_in: f64,
+}
+
+impl Guide {
+    pub fn is_finite(&self) -> bool {
+        self.pos_in.is_finite()
+    }
+}
+
 /// One drawing page (foreground or background).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Page {
@@ -1131,6 +1167,7 @@ pub struct Page {
     /// Top-level shape IDs in paint (z) order.
     pub top_level: Vec<ShapeId>,
     pub connects: Vec<Connect>,
+    pub guides: Vec<Guide>,
     pub cells: BTreeMap<String, Cell>,
     pub opaque_sections: Vec<OpaqueSection>,
 }
@@ -1154,6 +1191,7 @@ impl Page {
             shapes: Vec::new(),
             top_level: Vec::new(),
             connects: Vec::new(),
+            guides: Vec::new(),
             cells: BTreeMap::new(),
             opaque_sections: Vec::new(),
         }
