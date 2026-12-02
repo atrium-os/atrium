@@ -20,6 +20,7 @@ use officina_diagram::model::{
 use officina_diagram::ops::DiagramOp;
 use officina_diagram::routing::{self, LineRouteExt, RouteStyle, MANUAL_WAYPOINTS_CELL};
 use officina_diagram::shapesheet;
+use officina_diagram::swimlanes::SwimlaneOrientation;
 use officina_diagram::themes::{builtin_themes, find_builtin_theme};
 use officina_diagram::units::Unit;
 use pergola::geom::Rect;
@@ -63,6 +64,8 @@ pub struct InspectorState {
     pub prop_value_edit: Mutable<TextEdit>,
     pub editing_cell: Option<(ShapeId, String)>,
     pub cell_formula_edit: Mutable<TextEdit>,
+    pub editing_comment: Option<u32>,
+    pub comment_edit: Mutable<TextEdit>,
 }
 
 impl InspectorState {
@@ -71,17 +74,22 @@ impl InspectorState {
             editing_prop: None,
             prop_value_edit: Mutable::with_dirty(TextEdit::new(""), dirty.clone()),
             editing_cell: None,
-            cell_formula_edit: Mutable::with_dirty(TextEdit::new(""), dirty),
+            cell_formula_edit: Mutable::with_dirty(TextEdit::new(""), dirty.clone()),
+            editing_comment: None,
+            comment_edit: Mutable::with_dirty(TextEdit::new(""), dirty),
         }
     }
 
     pub fn clear_edits(&mut self) {
         self.editing_prop = None;
         self.editing_cell = None;
+        self.editing_comment = None;
     }
 
     pub fn is_editing(&self) -> bool {
-        self.editing_prop.is_some() || self.editing_cell.is_some()
+        self.editing_prop.is_some()
+            || self.editing_cell.is_some()
+            || self.editing_comment.is_some()
     }
 }
 
@@ -139,6 +147,15 @@ pub enum InspectorAction {
     ApplyTheme(&'static str),
     ToggleDataGraphic(DataGraphicKind),
     ClearDataGraphics,
+    InsertSwimlane(SwimlaneOrientation),
+    AddSwimlane,
+    AddOrgSubordinate,
+    AddComment,
+    BeginEditComment(u32),
+    CommitComment { comment_id: u32, text: String },
+    CancelEditComment,
+    ToggleCommentResolved(u32),
+    DeleteComment(u32),
 }
 
 /// Returns the next curated Visio arrowhead id in `0..=45` after `cur`.
@@ -603,6 +620,121 @@ pub fn apply_action(
             }
             return false;
         }
+        InspectorAction::InsertSwimlane(orientation) => {
+            return match doc.insert_cross_functional_swimlane(*orientation) {
+                Ok(_) => true,
+                Err(e) => {
+                    doc.status = format!("Swimlane error: {e}");
+                    true
+                }
+            };
+        }
+        InspectorAction::AddSwimlane => {
+            return match doc.add_swimlane_to_pool(selected.first().copied(), None) {
+                Ok(_) => true,
+                Err(e) => {
+                    doc.status = format!("Add swimlane error: {e}");
+                    true
+                }
+            };
+        }
+        InspectorAction::AddOrgSubordinate => {
+            if let Some(&mgr_id) = selected.first() {
+                return match doc.add_org_subordinate(mgr_id, None, None) {
+                    Ok(_) => true,
+                    Err(e) => {
+                        doc.status = format!("Org subordinate error: {e}");
+                        true
+                    }
+                };
+            }
+            doc.status = "Select a manager shape to add a subordinate.".into();
+            return true;
+        }
+        InspectorAction::AddComment => {
+            let sid = selected.first().copied();
+            let pos = doc
+                .current_page()
+                .map(|p| {
+                    if let Some(id) = sid {
+                        p.shape(id)
+                            .map_or((p.width_in * 0.5, p.height_in * 0.5), |s| {
+                                (s.xform.pin_x, s.xform.pin_y)
+                            })
+                    } else {
+                        (p.width_in * 0.5, p.height_in * 0.5)
+                    }
+                })
+                .unwrap_or((2.0, 2.0));
+            return match doc.add_comment(sid, "Reviewer", "Review note", pos) {
+                Ok(cid) => {
+                    if let Some(st) = state {
+                        st.editing_prop = None;
+                        st.editing_cell = None;
+                        st.editing_comment = Some(cid);
+                        st.comment_edit.set(TextEdit::new("Review note"));
+                    }
+                    true
+                }
+                Err(e) => {
+                    doc.status = format!("Comment error: {e}");
+                    true
+                }
+            };
+        }
+        InspectorAction::BeginEditComment(cid) => {
+            if let Some(st) = state {
+                if let Some(c) = doc.diagram.comments.iter().find(|c| c.id == *cid) {
+                    st.editing_prop = None;
+                    st.editing_cell = None;
+                    st.editing_comment = Some(*cid);
+                    st.comment_edit.set(TextEdit::new(&c.text));
+                    return true;
+                }
+            }
+            return false;
+        }
+        InspectorAction::CommitComment { comment_id, text } => {
+            if let Some(st) = state {
+                st.editing_comment = None;
+            }
+            return match doc.edit_comment(*comment_id, text) {
+                Ok(changed) => changed,
+                Err(e) => {
+                    doc.status = format!("Comment edit error: {e}");
+                    true
+                }
+            };
+        }
+        InspectorAction::CancelEditComment => {
+            if let Some(st) = state {
+                st.editing_comment = None;
+            }
+            return true;
+        }
+        InspectorAction::ToggleCommentResolved(cid) => {
+            return match doc.toggle_comment_resolved(*cid) {
+                Ok(changed) => changed,
+                Err(e) => {
+                    doc.status = format!("Comment resolve error: {e}");
+                    true
+                }
+            };
+        }
+        InspectorAction::DeleteComment(cid) => {
+            if let Some(st) = state {
+                if st.editing_comment == Some(*cid) {
+                    st.editing_comment = None;
+                }
+            }
+            return match doc.delete_comment(*cid) {
+                Ok(changed) => changed,
+                Err(e) => {
+                    doc.status = format!("Comment delete error: {e}");
+                    true
+                }
+            };
+        }
         _ => {}
     }
 
@@ -935,7 +1067,16 @@ pub fn apply_action(
             | InspectorAction::Boolean(_)
             | InspectorAction::ApplyTheme(_)
             | InspectorAction::ToggleDataGraphic(_)
-            | InspectorAction::ClearDataGraphics => {}
+            | InspectorAction::ClearDataGraphics
+            | InspectorAction::InsertSwimlane(_)
+            | InspectorAction::AddSwimlane
+            | InspectorAction::AddOrgSubordinate
+            | InspectorAction::AddComment
+            | InspectorAction::BeginEditComment(_)
+            | InspectorAction::CommitComment { .. }
+            | InspectorAction::CancelEditComment
+            | InspectorAction::ToggleCommentResolved(_)
+            | InspectorAction::DeleteComment(_) => {}
         }
     }
 
@@ -1104,11 +1245,59 @@ pub fn render_inspector(
                     y += 30.0;
                 }
             }
-            let e_fit = emit;
+            let e_fit = emit.clone();
             Button::secondary("Fit Page to Content")
                 .at(x0, y)
                 .width(inner_w)
                 .on_click(move || e_fit(InspectorAction::FitPageToContent))
+                .render(ctx);
+            y += 34.0;
+        }
+
+        if y + 76.0 <= max_y {
+            ctx.add(Node::Text {
+                rect: Rect::new(x0, y, inner_w, 14.0),
+                content: "SMART BUILDERS".into(),
+                style: h_style.clone(),
+            });
+            y += 18.0;
+            let bw3 = (inner_w - 8.0) / 3.0;
+            let e_sh = emit.clone();
+            Button::secondary("Lane H")
+                .tooltip("Insert Horizontal Cross-Functional Swimlane")
+                .at(x0, y)
+                .width(bw3)
+                .on_click(move || {
+                    e_sh(InspectorAction::InsertSwimlane(
+                        SwimlaneOrientation::Horizontal,
+                    ))
+                })
+                .render(ctx);
+            let e_sv = emit.clone();
+            Button::secondary("Lane V")
+                .tooltip("Insert Vertical Cross-Functional Swimlane")
+                .at(x0 + bw3 + 4.0, y)
+                .width(bw3)
+                .on_click(move || {
+                    e_sv(InspectorAction::InsertSwimlane(
+                        SwimlaneOrientation::Vertical,
+                    ))
+                })
+                .render(ctx);
+            let e_al = emit.clone();
+            Button::secondary("+ Lane")
+                .tooltip("Append Swimlane to Pool")
+                .at(x0 + (bw3 + 4.0) * 2.0, y)
+                .width(bw3)
+                .on_click(move || e_al(InspectorAction::AddSwimlane))
+                .render(ctx);
+            y += 30.0;
+
+            let e_cm = emit;
+            Button::secondary("+ Add Review Comment")
+                .at(x0, y)
+                .width(inner_w)
+                .on_click(move || e_cm(InspectorAction::AddComment))
                 .render(ctx);
         }
         return;
@@ -1654,6 +1843,33 @@ pub fn render_inspector(
         y += 34.0;
     }
 
+    // 4c. Smart Builder / Review quick actions for the selected 2D shape.
+    if !sh.is_1d && y + 32.0 <= max_y {
+        let bw3 = (inner_w - 8.0) / 3.0;
+        let e_sub = emit.clone();
+        Button::secondary("+ Subord.")
+            .tooltip("Add Org Chart Subordinate below selected shape")
+            .at(x0, y)
+            .width(bw3)
+            .on_click(move || e_sub(InspectorAction::AddOrgSubordinate))
+            .render(ctx);
+        let e_ln = emit.clone();
+        Button::secondary("+ Lane")
+            .tooltip("Add Swimlane band to pool")
+            .at(x0 + bw3 + 4.0, y)
+            .width(bw3)
+            .on_click(move || e_ln(InspectorAction::AddSwimlane))
+            .render(ctx);
+        let e_cm = emit.clone();
+        Button::secondary("+ Comment")
+            .tooltip("Attach Review Comment to selected shape")
+            .at(x0 + (bw3 + 4.0) * 2.0, y)
+            .width(bw3)
+            .on_click(move || e_cm(InspectorAction::AddComment))
+            .render(ctx);
+        y += 34.0;
+    }
+
     // 5. Shape Data (`Property`) CRUD with interactive Edit Value.
     if y + 46.0 <= max_y {
         ctx.add(Node::Text {
@@ -1816,6 +2032,165 @@ pub fn render_inspector(
                     .render(ctx);
                 y += 24.0;
             }
+        }
+    }
+}
+
+/// Renders the floating/docked **Review Comments** panel for the active page,
+/// supporting Add, inline Edit, Resolve/Reopen, and Delete via undoable ops.
+#[allow(clippy::too_many_arguments)]
+pub fn render_comments_panel(
+    ctx: &mut Ctx,
+    rect: Rect,
+    doc: &Diagram,
+    page_id: officina_diagram::model::PageId,
+    state: &InspectorState,
+    emit: impl Fn(InspectorAction) + Clone + Send + Sync + 'static,
+    on_close: impl Fn() + Clone + Send + Sync + 'static,
+) {
+    let t = ctx.theme;
+    ctx.add(Node::Rect {
+        rect,
+        fill: t.border_default(),
+        radius: 6.0,
+    });
+    ctx.add(Node::Rect {
+        rect: Rect::new(rect.x() + 1.0, rect.y() + 1.0, rect.w() - 2.0, rect.h() - 2.0),
+        fill: t.bg_elevated(),
+        radius: 6.0,
+    });
+
+    let pad = 10.0;
+    let x0 = rect.x() + pad;
+    let inner_w = (rect.w() - pad * 2.0).max(80.0);
+    let max_y = rect.y() + rect.h() - 8.0;
+    let mut y = rect.y() + pad;
+
+    let comments = officina_diagram::comments::page_comments(doc, page_id);
+    ctx.add(Node::Text {
+        rect: Rect::new(x0, y + 4.0, (inner_w - 92.0).max(60.0), 16.0),
+        content: format!("REVIEW COMMENTS ({})", comments.len()),
+        style: TextStyle {
+            family: font::SANS.into(),
+            size: type_size::XS,
+            weight: Weight::Semibold,
+            color: t.text_primary(),
+        },
+    });
+    let e_add = emit.clone();
+    Button::primary("+ Add")
+        .at(x0 + inner_w - 86.0, y)
+        .width(56.0)
+        .on_click(move || e_add(InspectorAction::AddComment))
+        .render(ctx);
+    Button::ghost("x")
+        .at(x0 + inner_w - 26.0, y)
+        .width(26.0)
+        .on_click(move || on_close())
+        .render(ctx);
+    y += 32.0;
+
+    let meta_style = TextStyle {
+        family: font::SANS.into(),
+        size: type_size::XS,
+        weight: Weight::Semibold,
+        color: t.text_secondary(),
+    };
+    let body_style = TextStyle {
+        family: font::SANS.into(),
+        size: type_size::XS,
+        weight: Weight::Regular,
+        color: t.text_primary(),
+    };
+
+    if comments.is_empty() {
+        ctx.add(Node::Text {
+            rect: Rect::new(x0, y + 6.0, inner_w, 18.0),
+            content: "No comments on this page. Click + Add.".into(),
+            style: meta_style,
+        });
+        return;
+    }
+
+    for (idx, c) in comments.iter().take(12).enumerate() {
+        if y + 58.0 > max_y {
+            break;
+        }
+        let cid = c.id;
+        let author = officina_diagram::comments::find_author(doc, c.author_id)
+            .map(|a| a.name.as_str())
+            .unwrap_or("Reviewer");
+        let badge = if c.resolved { "Resolved" } else { "Open" };
+        ctx.add(Node::Text {
+            rect: Rect::new(x0, y, inner_w, 14.0),
+            content: format!("#{} {} [{}]", idx + 1, author, badge),
+            style: meta_style.clone(),
+        });
+        y += 16.0;
+
+        if state.editing_comment == Some(cid) {
+            let edit_mut = state.comment_edit.clone();
+            let edit_ok = edit_mut.clone();
+            let e_sub = emit.clone();
+            let fw = (inner_w - 58.0).max(72.0);
+            TextField::new(edit_mut)
+                .placeholder("Comment text...")
+                .autofocus(true)
+                .at(x0, y)
+                .width(fw)
+                .on_submit(move |txt| {
+                    e_sub(InspectorAction::CommitComment {
+                        comment_id: cid,
+                        text: txt.to_string(),
+                    })
+                })
+                .render(ctx);
+            let e_ok = emit.clone();
+            Button::primary("OK")
+                .at(x0 + fw + 3.0, y)
+                .width(30.0)
+                .on_click(move || {
+                    let txt = edit_ok.get_cloned().text().to_string();
+                    e_ok(InspectorAction::CommitComment {
+                        comment_id: cid,
+                        text: txt,
+                    });
+                })
+                .render(ctx);
+            let e_cx = emit.clone();
+            Button::ghost("x")
+                .at(x0 + fw + 36.0, y)
+                .width(22.0)
+                .on_click(move || e_cx(InspectorAction::CancelEditComment))
+                .render(ctx);
+            y += 34.0;
+        } else {
+            ctx.add(Node::Text {
+                rect: Rect::new(x0, y, inner_w, 16.0),
+                content: c.text.clone(),
+                style: body_style.clone(),
+            });
+            y += 18.0;
+            let bw3 = (inner_w - 8.0) / 3.0;
+            let e_ed = emit.clone();
+            Button::secondary("Edit")
+                .at(x0, y)
+                .width(bw3)
+                .on_click(move || e_ed(InspectorAction::BeginEditComment(cid)))
+                .render(ctx);
+            let e_res = emit.clone();
+            Button::secondary(if c.resolved { "Reopen" } else { "Resolve" })
+                .at(x0 + bw3 + 4.0, y)
+                .width(bw3)
+                .on_click(move || e_res(InspectorAction::ToggleCommentResolved(cid)))
+                .render(ctx);
+            let e_del = emit.clone();
+            Button::ghost("Delete")
+                .at(x0 + (bw3 + 4.0) * 2.0, y)
+                .width(bw3)
+                .on_click(move || e_del(InspectorAction::DeleteComment(cid)))
+                .render(ctx);
+            y += 30.0;
         }
     }
 }

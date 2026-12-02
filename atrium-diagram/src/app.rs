@@ -19,6 +19,8 @@ use officina_diagram::ops::{
     ZOrderAction,
 };
 use officina_diagram::routing::{LineRouteExt, RouteStyle};
+use officina_diagram::swimlanes::SwimlaneOrientation;
+use officina_diagram::templates::{builtin_templates, instantiate_template};
 use officina_text::layout::{FixedFonts, Fonts, PinnedFonts};
 use pergola::event::{Event, Key, Modifiers};
 use pergola::geom::{Point, Rect};
@@ -64,6 +66,8 @@ pub enum Cmd {
     ExportMermaid,
     ExportDot,
     ExportDrawio,
+    ExportShapeDataCsv,
+    ExportShapeDataJson,
     Print,
     LoadStencil,
     InsertPicture,
@@ -130,6 +134,19 @@ pub enum Cmd {
     ThemeBlueprintTechnical,
     ThemeForestEditorial,
     ThemeHighContrastMono,
+    ToggleTemplates,
+    NewTemplateSystemArch,
+    NewTemplateMicroservices,
+    NewTemplateBpmn,
+    NewTemplateOrgChart,
+    NewTemplateErSchema,
+    NewTemplateFloorPlan,
+    InsertSwimlaneHorizontal,
+    InsertSwimlaneVertical,
+    AddSwimlane,
+    AddOrgSubordinate,
+    AddComment,
+    ToggleComments,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -199,6 +216,9 @@ pub struct DiagramApp {
     pub dock_open: Rc<Cell<bool>>,
     pub inspector_open: Rc<Cell<bool>>,
     pub minimap_open: Rc<Cell<bool>>,
+    pub templates_open: Rc<Cell<bool>>,
+    pub comments_open: Rc<Cell<bool>>,
+    replaced_doc: Rc<RefCell<Option<Doc>>>,
     pub dock_tab: Rc<Cell<DockTab>>,
     pub active_pack: Rc<Cell<usize>>,
     pub shapesheet_open: Rc<Cell<bool>>,
@@ -269,6 +289,9 @@ impl DiagramApp {
             dock_open: Rc::new(Cell::new(true)),
             inspector_open: Rc::new(Cell::new(true)),
             minimap_open: Rc::new(Cell::new(true)),
+            templates_open: Rc::new(Cell::new(false)),
+            comments_open: Rc::new(Cell::new(false)),
+            replaced_doc: Rc::new(RefCell::new(None)),
             dock_tab: Rc::new(Cell::new(DockTab::Stencils)),
             active_pack: Rc::new(Cell::new(0)),
             shapesheet_open: Rc::new(Cell::new(false)),
@@ -318,6 +341,7 @@ impl DiagramApp {
         self.renaming_layer.set(None);
         self.inspector_state.borrow_mut().clear_edits();
         self.find.borrow_mut().close();
+        self.templates_open.set(false);
         self.format_painter_armed.set(false);
         self.notes_dismissed.set(false);
         let old = std::mem::replace(&mut *self.doc.borrow_mut(), next);
@@ -410,6 +434,8 @@ impl DiagramApp {
             | Cmd::ExportMermaid
             | Cmd::ExportDot
             | Cmd::ExportDrawio
+            | Cmd::ExportShapeDataCsv
+            | Cmd::ExportShapeDataJson
             | Cmd::Print
             | Cmd::LoadStencil
             | Cmd::InsertPicture
@@ -680,6 +706,56 @@ impl DiagramApp {
             Cmd::ThemeBlueprintTechnical => self.apply_theme_by_name("blueprint-technical"),
             Cmd::ThemeForestEditorial => self.apply_theme_by_name("forest-editorial"),
             Cmd::ThemeHighContrastMono => self.apply_theme_by_name("high-contrast-monochrome"),
+            Cmd::ToggleTemplates => {
+                self.templates_open.set(!self.templates_open.get());
+                self.changed();
+            }
+            Cmd::NewTemplateSystemArch => {
+                let _ = self.open_template("blank-architecture");
+            }
+            Cmd::NewTemplateMicroservices => {
+                let _ = self.open_template("microservices");
+            }
+            Cmd::NewTemplateBpmn => {
+                let _ = self.open_template("cross-functional-bpmn");
+            }
+            Cmd::NewTemplateOrgChart => {
+                let _ = self.open_template("org-chart");
+            }
+            Cmd::NewTemplateErSchema => {
+                let _ = self.open_template("er-schema");
+            }
+            Cmd::NewTemplateFloorPlan => {
+                let _ = self.open_template("office-floor-plan");
+            }
+            Cmd::InsertSwimlaneHorizontal => {
+                self.run_inspector_action(InspectorAction::InsertSwimlane(
+                    SwimlaneOrientation::Horizontal,
+                ));
+            }
+            Cmd::InsertSwimlaneVertical => {
+                self.run_inspector_action(InspectorAction::InsertSwimlane(
+                    SwimlaneOrientation::Vertical,
+                ));
+            }
+            Cmd::AddSwimlane => {
+                self.run_inspector_action(InspectorAction::AddSwimlane);
+            }
+            Cmd::AddOrgSubordinate => {
+                self.run_inspector_action(InspectorAction::AddOrgSubordinate);
+            }
+            Cmd::AddComment => {
+                self.comments_open.set(true);
+                self.run_inspector_action(InspectorAction::AddComment);
+            }
+            Cmd::ToggleComments => {
+                let next = !self.comments_open.get();
+                self.comments_open.set(next);
+                if !next {
+                    self.inspector_state.borrow_mut().editing_comment = None;
+                }
+                self.changed();
+            }
             Cmd::ZoomIn => self.zoom_factor(1.25),
             Cmd::ZoomOut => self.zoom_factor(0.8),
             Cmd::ZoomReset => self.set_zoom(1.0),
@@ -941,6 +1017,47 @@ impl DiagramApp {
                 self.changed();
             }
         }
+    }
+
+    /// Instantiates one of the 6 built-in starter templates as a fresh diagram document,
+    /// stashing the displaced previous document so the host event loop clears its save
+    /// target, finalizes the old autosave, and attaches a fresh autosave directory.
+    pub fn open_template(&self, template_id: &str) -> bool {
+        match instantiate_template(template_id) {
+            Ok(diagram) => {
+                let label = builtin_templates()
+                    .iter()
+                    .find(|t| t.id == template_id)
+                    .map_or_else(|| diagram.title.clone(), |t| t.name.to_string());
+                let mut next = Doc::from_diagram(format!("{label}.odiagram"), diagram);
+                next.status = format!(
+                    "New diagram from template “{label}”. Save will choose a new location."
+                );
+                let old = self.replace(next);
+                if let Some(mut prev) = self.replaced_doc.borrow_mut().replace(old) {
+                    if prev.dirty {
+                        if let Some(a) = prev.autosave() {
+                            let _ = a.sync();
+                        }
+                    } else {
+                        let _ = prev.close();
+                    }
+                }
+                true
+            }
+            Err(e) => {
+                self.doc.borrow_mut().status = format!("Template error: {e}");
+                self.changed();
+                false
+            }
+        }
+    }
+
+    /// Takes the document displaced by an in-app replacement (such as [`Self::open_template`])
+    /// so the binary event loop can clear `run.target`, sync/close the old autosave, and
+    /// bind a fresh autosave directory to the new document.
+    pub fn take_replaced_doc(&self) -> Option<Doc> {
+        self.replaced_doc.borrow_mut().take()
     }
 
     /// Runs a 2D planar Boolean operation (`Union`, `Subtract`, `Intersect`, `Exclude`,
@@ -1695,7 +1812,9 @@ impl DiagramApp {
         // 4. Global diagram shortcuts.
         match key {
             Key::Escape => {
-                if self.find.borrow().open {
+                if self.templates_open.replace(false) {
+                    self.changed();
+                } else if self.find.borrow().open {
                     self.find.borrow_mut().close();
                     self.changed();
                 } else if self.format_painter_armed.replace(false) {
@@ -1706,6 +1825,8 @@ impl DiagramApp {
                     self.changed();
                 } else if self.inspector_state.borrow().is_editing() {
                     self.inspector_state.borrow_mut().clear_edits();
+                    self.changed();
+                } else if self.comments_open.replace(false) {
                     self.changed();
                 } else if self.canvas.borrow_mut().cancel_active(&mut self.doc.borrow_mut()) {
                     self.changed();
@@ -1871,6 +1992,7 @@ impl View for DiagramApp {
         let find_open = self.find.borrow().open;
         let toolbar_items: &[(&str, f32, Cmd, bool)] = &[
             ("Open", 44.0, Cmd::Open, false),
+            ("Tmpl", 44.0, Cmd::ToggleTemplates, self.templates_open.get()),
             ("Save", 44.0, Cmd::Save, false),
             ("Undo", 44.0, Cmd::Undo, false),
             ("Redo", 44.0, Cmd::Redo, false),
@@ -1898,6 +2020,7 @@ impl View for DiagramApp {
             ("+", 24.0, Cmd::ZoomIn, false),
             ("Fit", 34.0, Cmd::ZoomFit, false),
             ("Find", 40.0, Cmd::ToggleFind, find_open),
+            ("Cmt", 38.0, Cmd::ToggleComments, self.comments_open.get()),
             ("SVG", 38.0, Cmd::ExportSvg, false),
             ("Print", 44.0, Cmd::Print, false),
             ("Cmd+K", 54.0, Cmd::TogglePalette, false),
@@ -2094,6 +2217,7 @@ impl View for DiagramApp {
         });
         ctx.focusable(canvas_node);
         let modal_or_inline_editing = self.palette.borrow().open
+            || self.templates_open.get()
             || self.find.borrow().open
             || self.password.get_cloned().open
             || ui.asking
@@ -2488,6 +2612,147 @@ impl View for DiagramApp {
                     },
                 );
             }
+        }
+
+        // 9b. Comments Review Panel overlay (when toggled open).
+        if self.comments_open.get() {
+            let doc_ref = self.doc.borrow();
+            if let Some(pid) = doc_ref.current_page_id() {
+                let panel_w = 280.0_f32.min((viewport.w() - 24.0).max(200.0));
+                let panel_h = (content_h - 24.0).clamp(160.0, 440.0);
+                let panel_x = (viewport.x() + viewport.w() - panel_w - 12.0).max(12.0);
+                let panel_y = content_top + 12.0;
+                let panel_r = Rect::new(panel_x, panel_y, panel_w, panel_h);
+                let ist = self.inspector_state.borrow().clone();
+                let a_act = self.ui_actions.clone();
+                let d_act = self.dirty_flag.clone();
+                let a_cls = self.ui_actions.clone();
+                let d_cls = self.dirty_flag.clone();
+                inspector::render_comments_panel(
+                    ctx,
+                    panel_r,
+                    &doc_ref.diagram,
+                    pid,
+                    &ist,
+                    move |ia| {
+                        a_act
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(UiAction::Inspector(ia));
+                        d_act.store(true, Ordering::Release);
+                    },
+                    move || {
+                        a_cls
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(UiAction::Cmd(Cmd::ToggleComments));
+                        d_cls.store(true, Ordering::Release);
+                    },
+                );
+            }
+        }
+
+        // 9c. New-from-Template Gallery modal dialog (all 6 built-in templates).
+        if self.templates_open.get() {
+            let a_pick = self.ui_actions.clone();
+            let d_pick = self.dirty_flag.clone();
+            let a_close = self.ui_actions.clone();
+            let d_close = self.dirty_flag.clone();
+            ctx.overlay(move |ctx| {
+                let scrim = ctx.add(Node::Rect {
+                    rect: Rect::new(0.0, 0.0, win_w, win_h),
+                    fill: pergola::Color::rgba(0.0, 0.0, 0.0, 0.28),
+                    radius: 0.0,
+                });
+                let ac = a_close.clone();
+                let dc = d_close.clone();
+                ctx.on_click(scrim, move || {
+                    ac.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(UiAction::Cmd(Cmd::ToggleTemplates));
+                    dc.store(true, Ordering::Release);
+                });
+
+                let w = 520.0_f32.min((win_w - 40.0).max(300.0));
+                let h = 330.0_f32;
+                let x = ((win_w - w) * 0.5).max(16.0);
+                let y = ((win_h - h) * 0.38).max(52.0);
+                let panel = Rect::new(x, y, w, h);
+                ctx.add(Node::Rect {
+                    rect: panel,
+                    fill: t.border_default(),
+                    radius: radius::MD,
+                });
+                ctx.add(Node::Rect {
+                    rect: Rect::new(x + 1.0, y + 1.0, w - 2.0, h - 2.0),
+                    fill: t.bg_elevated(),
+                    radius: radius::MD,
+                });
+                ctx.add(Node::Text {
+                    rect: Rect::new(x + 14.0, y + 12.0, w - 80.0, 20.0),
+                    content: "New from Template Gallery".into(),
+                    style: TextStyle {
+                        family: font::SANS.into(),
+                        size: type_size::MD,
+                        weight: Weight::Semibold,
+                        color: t.text_primary(),
+                    },
+                });
+                let ac2 = a_close.clone();
+                let dc2 = d_close.clone();
+                Button::ghost("Close")
+                    .at(x + w - 68.0, y + 8.0)
+                    .width(56.0)
+                    .on_click(move || {
+                        ac2.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(UiAction::Cmd(Cmd::ToggleTemplates));
+                        dc2.store(true, Ordering::Release);
+                    })
+                    .render(ctx);
+
+                let pad = 14.0;
+                let col_w = (w - pad * 3.0) * 0.5;
+                let card_h = 82.0;
+                let cmds = [
+                    Cmd::NewTemplateSystemArch,
+                    Cmd::NewTemplateMicroservices,
+                    Cmd::NewTemplateBpmn,
+                    Cmd::NewTemplateOrgChart,
+                    Cmd::NewTemplateErSchema,
+                    Cmd::NewTemplateFloorPlan,
+                ];
+                for (idx, info) in builtin_templates().iter().enumerate() {
+                    let col = (idx % 2) as f32;
+                    let row = (idx / 2) as f32;
+                    let cx = x + pad + col * (col_w + pad);
+                    let cy = y + 44.0 + row * (card_h + 10.0);
+                    let cmd = cmds.get(idx).copied().unwrap_or(Cmd::NewTemplateSystemArch);
+                    let ap = a_pick.clone();
+                    let dp = d_pick.clone();
+                    Button::secondary(format!("{} [{}]", info.name, info.category))
+                        .tooltip(info.description)
+                        .at(cx, cy)
+                        .width(col_w)
+                        .on_click(move || {
+                            ap.lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(UiAction::Cmd(cmd));
+                            dp.store(true, Ordering::Release);
+                        })
+                        .render(ctx);
+                    ctx.add(Node::Text {
+                        rect: Rect::new(cx + 4.0, cy + 32.0, col_w - 8.0, 40.0),
+                        content: info.description.into(),
+                        style: TextStyle {
+                            family: font::SANS.into(),
+                            size: type_size::XS,
+                            weight: Weight::Regular,
+                            color: t.text_secondary(),
+                        },
+                    });
+                }
+            });
         }
 
         // 10. Password Bar Overlay.

@@ -93,6 +93,8 @@ fn save_name(name: &str, format: Format) -> String {
         Format::Svg => "svg",
         Format::Pdf => "pdf",
         Format::Png => "png",
+        Format::Csv => "csv",
+        Format::Json => "json",
     };
     format!("{}.{ext}", stem_of(name))
 }
@@ -521,6 +523,29 @@ fn main() {
             }
         }
 
+        // Finalize any in-app document replacement (e.g. New-from-Template Gallery) BEFORE
+        // handling Save/I/O commands so Save never overwrites the previously open file target.
+        if let Some(mut old) = run.diagram.take_replaced_doc() {
+            run.target = None;
+            if old.dirty {
+                if let Some(a) = old.autosave() {
+                    let _ = a.sync();
+                }
+            } else {
+                let _ = old.close();
+            }
+            if let Some(ref root) = run.root {
+                let mut cur = run.diagram.doc.borrow_mut();
+                if cur.autosave().is_none() {
+                    if let Err(e) = cur.autosave_to(&new_autosave_dir(root)) {
+                        cur.status = format!("{} Autosave unavailable: {e}.", cur.status)
+                            .trim()
+                            .to_string();
+                    }
+                }
+            }
+        }
+
         // Handle UI I/O commands.
         for c in run.diagram.take_cmds() {
             match c {
@@ -541,6 +566,8 @@ fn main() {
                 Cmd::ExportMermaid => want_picker = Some(Asking::SaveAs(Format::Mermaid)),
                 Cmd::ExportDot => want_picker = Some(Asking::SaveAs(Format::Dot)),
                 Cmd::ExportDrawio => want_picker = Some(Asking::SaveAs(Format::Drawio)),
+                Cmd::ExportShapeDataCsv => want_picker = Some(Asking::SaveAs(Format::Csv)),
+                Cmd::ExportShapeDataJson => want_picker = Some(Asking::SaveAs(Format::Json)),
                 Cmd::LoadStencil => want_picker = Some(Asking::LoadStencil),
                 Cmd::InsertPicture => want_picker = Some(Asking::InsertPicture),
                 Cmd::Print => want_print = true,

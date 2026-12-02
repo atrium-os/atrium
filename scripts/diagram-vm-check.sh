@@ -70,14 +70,14 @@ if [ ! -x "$LLVM_NM" ]; then
     LLVM_NM="$(command -v nm || true)"
 fi
 
-# 27 checks:
+# 28 checks:
 #   1 prereqs + 1 parser-in-core symbol check
 #   + 10 Capsicum converter round-trips (vsdx, vssx, vsdm, vdx, vsd, odg, drawio, svg, mmd, dot)
 #   + 3 adversarial converter checks (zipbomb, dtd, svg-use-bomb)
-#   + 8 FreeBSD guest officina-diagram test suites (unit, d1_tests, d2_tests, layout_tests, fields_and_code_tests, pro_vector_tests, wave6_engine_tests, release scale_bench)
-#   + 2 headless frescod + atrium-diagram smoke render & host PNG verification (>= 16 colors)
+#   + 9 FreeBSD guest officina-diagram test suites (unit, d1_tests, d2_tests, layout_tests, fields_and_code_tests, pro_vector_tests, wave6_engine_tests, wave7_tests, release scale_bench)
+#   + 2 headless frescod + atrium-diagram smoke render & host PNG verification (>= 16 colors, incl. amber review comment pin)
 #   + 1 PSCI SYSTEM_OFF poweroff + 1 disposable clone cleanup
-gate_begin diagram-vm-check 27
+gate_begin diagram-vm-check 28
 
 [ -x "$VAAHANA_BIN" ] || gate_abort "VAAHANA_BIN missing or not executable: $VAAHANA_BIN"
 [ -f "$VAAHANA_UEFI" ] || gate_abort "VAAHANA_UEFI missing: $VAAHANA_UEFI"
@@ -98,7 +98,7 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
         || gate_abort "cross-build atrium-diagram ($RUST_TARGET)"
     (cd "$ROOT/frescod" && cargo build --offline --release --target "$RUST_TARGET" --bin frescod) \
         || gate_abort "cross-build frescod ($RUST_TARGET)"
-    (cd "$ROOT/officina-diagram" && cargo test --offline --no-run --features png --target "$RUST_TARGET" --lib --test d1_tests --test d2_tests --test layout_tests --test fields_and_code_tests --test pro_vector_tests --test wave6_engine_tests --message-format=json-render-diagnostics > "$EVIDENCE_DIR/officina-diagram-tests.json") \
+    (cd "$ROOT/officina-diagram" && cargo test --offline --no-run --features png --target "$RUST_TARGET" --lib --test d1_tests --test d2_tests --test layout_tests --test fields_and_code_tests --test pro_vector_tests --test wave6_engine_tests --test wave7_tests --message-format=json-render-diagnostics > "$EVIDENCE_DIR/officina-diagram-tests.json") \
         || gate_abort "cross-build officina-diagram tests ($RUST_TARGET)"
     (cd "$ROOT/officina-diagram" && cargo test --offline --release --no-run --features png --target "$RUST_TARGET" --test scale_bench --message-format=json-render-diagnostics > "$EVIDENCE_DIR/officina-diagram-scale-bench.json") \
         || gate_abort "cross-build officina-diagram release scale_bench ($RUST_TARGET)"
@@ -257,6 +257,7 @@ def make_vsdx_bytes(kind="vsdx", include_vba=False):
                 '<Override PartName="/visio/pages/pages.xml" ContentType="application/vnd.ms-visio.pages+xml"/>'
                 '<Override PartName="/visio/pages/page1.xml" ContentType="application/vnd.ms-visio.page+xml"/>'
                 '<Override PartName="/visio/pages/page2.xml" ContentType="application/vnd.ms-visio.page+xml"/>'
+                '<Override PartName="/visio/comments.xml" ContentType="application/vnd.ms-visio.comments+xml"/>'
             )
         if include_vba:
             ct_extra += '<Override PartName="/visio/vbaProject.bin" ContentType="application/vnd.ms-office.vbaProject"/>'
@@ -321,6 +322,18 @@ def make_vsdx_bytes(kind="vsdx", include_vba=False):
             )
             doc_rels.append(
                 '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/>'
+            )
+            doc_rels.append(
+                '<Relationship Id="rId3" Type="http://schemas.microsoft.com/visio/2010/relationships/comments" Target="comments.xml"/>'
+            )
+            z.writestr(
+                "visio/comments.xml",
+                f'<?xml version="1.0" encoding="UTF-8"?>'
+                f'<Comments xmlns="{ns}" xml:space="preserve">'
+                f'<Authors><AuthorEntry ID="1" Name="Reviewer" Initials="RV"/></Authors>'
+                f'<CommentList>'
+                f'<CommentEntry ID="1" AuthorID="1" PageID="0" ShapeID="2" CreateDate="2026-12-02T12:00:00Z" Done="0" X="2.4" Y="5.1">Verify failover path</CommentEntry>'
+                f'</CommentList></Comments>',
             )
             z.writestr(
                 "visio/theme/theme1.xml",
@@ -1094,6 +1107,7 @@ layout_bin = test_exes[("test", "layout_tests")]
 fields_code_bin = test_exes[("test", "fields_and_code_tests")]
 pro_vector_bin = test_exes[("test", "pro_vector_tests")]
 wave6_bin = test_exes[("test", "wave6_engine_tests")]
+wave7_bin = test_exes[("test", "wave7_tests")]
 scale_bin = scale_exes[("test", "scale_bench")]
 
 try:
@@ -1109,6 +1123,7 @@ try:
             ("officina_diagram_fields_code", fields_code_bin),
             ("officina_diagram_pro_vector", pro_vector_bin),
             ("officina_diagram_wave6", wave6_bin),
+            ("officina_diagram_wave7", wave7_bin),
             ("officina_diagram_scale_bench", scale_bin),
         ]
         with tarfile.open(STAGE_TAR, "w") as tf:
@@ -1272,7 +1287,17 @@ try:
                 ok_adv = (rc == 1 and err_lines >= 1) or (rc == 0 and note_lines >= 1 and done_lines >= 1)
                 rows.append((label, 0 if ok_adv else 1, f"rc={rc} err_lines={err_lines} note_lines={note_lines} bounded without silent drop"))
 
-        # 14-21: Cross-compiled FreeBSD arm64 officina-diagram test binaries (incl. layout, fields_and_code, pro_vector, wave6_engine, release scale_bench).
+        # 14-22: Cross-compiled FreeBSD arm64 officina-diagram test binaries (incl. layout, fields_and_code, pro_vector, wave6_engine, wave7_tests, release scale_bench).
+        expected_wave7_tests = {
+            "comments_crud_undo_redo_journal_and_native_roundtrip",
+            "comments_native_backwards_compat_without_chunk_8",
+            "comments_pin_rendering_and_for_print_omission",
+            "comments_hostile_bounds_rejected",
+            "swimlane_pool_add_lane_and_undo_redo",
+            "org_subordinate_builder_layout_glue_and_single_undo_redo",
+            "all_six_builtin_templates_instantiate_roundtrip_and_render_svg",
+            "templates_domain_specific_features_verified",
+        }
         test_suites = [
             ("guest_officina_diagram_unit", "officina_diagram_unit", ""),
             ("guest_officina_diagram_d1", "officina_diagram_d1", ""),
@@ -1281,6 +1306,7 @@ try:
             ("guest_officina_diagram_fields_code", "officina_diagram_fields_code", ""),
             ("guest_officina_diagram_pro_vector", "officina_diagram_pro_vector", ""),
             ("guest_officina_diagram_wave6", "officina_diagram_wave6", ""),
+            ("guest_officina_diagram_wave7", "officina_diagram_wave7", ""),
             ("guest_officina_diagram_scale_bench", "officina_diagram_scale_bench", "--nocapture"),
         ]
         for idx, (label, bin_name, extra_args) in enumerate(test_suites):
@@ -1297,6 +1323,14 @@ try:
             rc = int(m_rc.group(1)) if m_rc else -1
             m_res = re.findall(r"test result: [^\r\n]+", out)
             summary = m_res[-1] if m_res else "no test result"
+            if label == "guest_officina_diagram_wave7" and rc == 0:
+                printed_ok = set(re.findall(r"test ([a-zA-Z0-9_:]+) \.\.\. ok", out))
+                missing = sorted(expected_wave7_tests - printed_ok)
+                if missing:
+                    rc = 1
+                    summary = f"missing reconciled tests: {', '.join(missing)}"
+                else:
+                    summary = f"{summary} ({len(expected_wave7_tests)}/{len(expected_wave7_tests)} reconciled)"
             rows.append((label, rc, summary))
 
         # 12: Headless frescod + atrium-diagram live smoke render on out-vsdx.odiagram.

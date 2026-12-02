@@ -4248,3 +4248,230 @@ fn wave6_inspector_data_graphics_attach_toggle_clear_and_undo() {
         assert_eq!(s_empty.properties[0].value, "Active");
     }
 }
+
+#[test]
+fn wave7_template_gallery_opens_all_six_templates_and_renders() {
+    let (view, mut app) = make_app();
+
+    // Open Template Gallery modal and render cleanly.
+    view.run_cmd(Cmd::ToggleTemplates);
+    assert!(view.templates_open.get());
+    let deltas = app.tick();
+    assert!(!deltas.is_empty());
+
+    let template_cmds = [
+        (Cmd::NewTemplateSystemArch, "System Architecture"),
+        (Cmd::NewTemplateMicroservices, "Microservices Topology"),
+        (Cmd::NewTemplateBpmn, "Cross-Functional Process"),
+        (Cmd::NewTemplateOrgChart, "Engineering Org Chart"),
+        (Cmd::NewTemplateErSchema, "Database ER Schema"),
+        (Cmd::NewTemplateFloorPlan, "Office Floor Plan"),
+    ];
+    for (cmd, expected_title) in template_cmds {
+        let prev_name = view.doc.borrow().name.clone();
+        view.run_cmd(cmd);
+        assert!(!view.templates_open.get(), "opening template closes gallery");
+        let displaced = view
+            .take_replaced_doc()
+            .expect("open_template must hand displaced doc to host loop to clear save target");
+        assert_eq!(displaced.name, prev_name);
+        assert!(view.take_replaced_doc().is_none());
+        {
+            let doc = view.doc.borrow();
+            assert_eq!(doc.diagram.title, expected_title);
+            assert!(
+                !doc.current_page().unwrap().shapes.is_empty(),
+                "template '{expected_title}' must populate page 0"
+            );
+        }
+        let d = app.tick();
+        assert!(!d.is_empty());
+    }
+
+    // All 6 templates are searchable from the Command Palette.
+    let mut pal = view.palette.borrow_mut();
+    pal.open();
+    pal.query.set(TextEdit::new("Template:"));
+    assert_eq!(pal.matches().len(), 6);
+}
+
+#[test]
+fn wave7_comments_review_panel_crud_undo_redo_and_canvas_vs_print_pins() {
+    let (view, mut app) = make_app();
+    let sid = {
+        let mut doc = view.doc.borrow_mut();
+        let pid = doc.current_page_id().unwrap();
+        let id = doc.diagram.alloc_id();
+        doc.run(
+            "Insert Target",
+            vec![DiagramOp::InsertShape {
+                page_id: pid,
+                shape: Box::new(Shape::new_rect(id, 2.0, 4.0, 2.0, 1.0)),
+                parent: None,
+                z_index: 0,
+            }],
+        );
+        id
+    };
+
+    view.canvas.borrow_mut().selected = vec![sid];
+    view.run_cmd(Cmd::AddComment);
+    assert!(view.comments_open.get());
+    assert_eq!(view.doc.borrow().diagram.comments.len(), 1);
+    let cid = view.doc.borrow().diagram.comments[0].id;
+    assert_eq!(view.doc.borrow().diagram.comments[0].shape_id, Some(sid));
+
+    // Render with Comments Review Panel open + amber pin badge visible on canvas.
+    let deltas = app.tick();
+    assert!(!deltas.is_empty());
+
+    // Edit comment text, resolve it, verify print/PDF/SVG omits pin badges while canvas includes them.
+    view.run_inspector_action(inspector::InspectorAction::CommitComment {
+        comment_id: cid,
+        text: "Verify failover path".into(),
+    });
+    assert_eq!(
+        view.doc.borrow().diagram.comments[0].text,
+        "Verify failover path"
+    );
+
+    view.run_inspector_action(inspector::InspectorAction::ToggleCommentResolved(cid));
+    assert!(view.doc.borrow().diagram.comments[0].resolved);
+
+    // Canvas display list (`for_print: false`) contains badge `"1"`, while SVG export (`for_print: true`) omits pins.
+    let screen_items = officina_diagram::draw::draw_page(
+        &view.doc.borrow().diagram,
+        0,
+        view.fonts(),
+        &officina_diagram::draw::DrawOptions::default(),
+    );
+    assert!(screen_items.iter().any(
+        |it| matches!(it, officina_diagram::draw::DrawItem::Text { plain_text, .. } if plain_text == "1")
+    ));
+
+    let svg_bytes = files::encode(&view.doc.borrow(), Format::Svg, view.fonts()).unwrap();
+    let svg_str = String::from_utf8(svg_bytes).unwrap();
+    assert!(!svg_str.contains("#f59e0b"));
+    assert!(!svg_str.contains("#16a34a"));
+
+    // Print PDF (`for_print: true`) builds cleanly without error.
+    let pdf_bytes = print::render_pdf(&view.doc.borrow().diagram, &PrintConfig::default(), view.fonts())
+        .expect("PDF render with comments");
+    assert!(pdf_bytes.starts_with(b"%PDF-"));
+
+    // Delete comment, then Undo restores it, Undo again un-resolves, Undo again restores text, Undo again removes it.
+    view.run_inspector_action(inspector::InspectorAction::DeleteComment(cid));
+    assert!(view.doc.borrow().diagram.comments.is_empty());
+
+    view.run_cmd(Cmd::Undo);
+    assert_eq!(view.doc.borrow().diagram.comments.len(), 1);
+    assert!(view.doc.borrow().diagram.comments[0].resolved);
+    view.run_cmd(Cmd::Undo);
+    assert!(!view.doc.borrow().diagram.comments[0].resolved);
+    view.run_cmd(Cmd::Undo);
+    assert_eq!(view.doc.borrow().diagram.comments[0].text, "Review note");
+    view.run_cmd(Cmd::Undo);
+    assert!(view.doc.borrow().diagram.comments.is_empty());
+    view.run_cmd(Cmd::Redo);
+    assert_eq!(view.doc.borrow().diagram.comments.len(), 1);
+}
+
+#[test]
+fn wave7_swimlanes_org_subordinate_and_shape_data_csv_json_export() {
+    let (view, mut app) = make_app();
+
+    // 1. Insert Horizontal Cross-Functional Swimlane + append 4th lane + Undo/Redo.
+    view.run_cmd(Cmd::InsertSwimlaneHorizontal);
+    let pool_id = view
+        .doc
+        .borrow()
+        .current_page()
+        .unwrap()
+        .shapes
+        .iter()
+        .find(|s| {
+            matches!(
+                s.structure.kind,
+                officina_diagram::model::StructureKind::Swimlane { .. }
+            ) && s.structure.members.len() == 3
+        })
+        .map(|s| s.id)
+        .expect("3-lane pool created");
+
+    view.canvas.borrow_mut().selected = vec![pool_id];
+    view.run_cmd(Cmd::AddSwimlane);
+    assert_eq!(
+        view.doc
+            .borrow()
+            .current_page()
+            .unwrap()
+            .shape(pool_id)
+            .unwrap()
+            .structure
+            .members
+            .len(),
+        4
+    );
+    let _ = app.tick();
+
+    view.run_cmd(Cmd::Undo);
+    assert_eq!(
+        view.doc
+            .borrow()
+            .current_page()
+            .unwrap()
+            .shape(pool_id)
+            .unwrap()
+            .structure
+            .members
+            .len(),
+        3
+    );
+
+    // 2. 1-click Org Chart subordinate on fresh Org Chart doc + single Undo.
+    view.open_template("org-chart");
+    let before_count = view.doc.borrow().current_page().unwrap().shapes.len();
+    let root_id = view
+        .doc
+        .borrow()
+        .current_page()
+        .unwrap()
+        .shapes
+        .iter()
+        .find(|s| !s.is_1d)
+        .map(|s| s.id)
+        .unwrap();
+    view.canvas.borrow_mut().selected = vec![root_id];
+    view.run_cmd(Cmd::AddOrgSubordinate);
+    assert_eq!(
+        view.doc.borrow().current_page().unwrap().shapes.len(),
+        before_count + 2
+    );
+    view.run_cmd(Cmd::Undo);
+    assert_eq!(
+        view.doc.borrow().current_page().unwrap().shapes.len(),
+        before_count
+    );
+
+    // 3. Export Shape Data CSV & JSON via `files::encode` (no XML/image parsers needed!).
+    let csv_bytes = files::encode(&view.doc.borrow(), Format::Csv, view.fonts()).unwrap();
+    let csv = String::from_utf8(csv_bytes).unwrap();
+    assert!(csv.starts_with("Page,ShapeID,ShapeName,Label,Layer"));
+    assert!(csv.contains("Elena Rostova"));
+    assert!(csv.contains("VP of Engineering"));
+
+    let json_bytes = files::encode(&view.doc.borrow(), Format::Json, view.fonts()).unwrap();
+    let json = String::from_utf8(json_bytes).unwrap();
+    assert!(json.trim_start().starts_with('{') && json.trim_end().ends_with('}'));
+    assert!(json.contains("Elena Rostova"));
+    assert!(json.contains("VP of Engineering"));
+
+    // Command Palette exposes CSV/JSON export commands.
+    view.run_cmd(Cmd::ExportShapeDataCsv);
+    view.run_cmd(Cmd::ExportShapeDataJson);
+    let queued = view.take_cmds();
+    assert_eq!(
+        queued,
+        vec![Cmd::ExportShapeDataCsv, Cmd::ExportShapeDataJson]
+    );
+}

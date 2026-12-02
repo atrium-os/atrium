@@ -15,6 +15,9 @@ use officina_core::history::History;
 use officina_core::journal::{self, JournalWriter};
 use officina_core::wire::{Reader, Writer};
 use officina_diagram::boolean::{boolean_shapes_ops, BoolOp, BooleanError};
+use officina_diagram::comments::{
+    add_comment_ops, delete_comment_ops, edit_comment_ops, toggle_comment_resolved_ops,
+};
 use officina_diagram::containers::{
     attach_color_by_value_ops, attach_data_bar_ops, attach_icon_set_ops, attach_text_callout_ops,
     clear_data_graphic_ops,
@@ -30,13 +33,17 @@ use officina_diagram::layout::{
 };
 use officina_diagram::model::{
     Color, DataGraphicRule, Diagram, Fill, Layer, LayerId, Page, PageId, PropType, ShapeId,
-    ShapeProperty, Stencil, Stroke, MAX_LAYERS, MAX_NAME_BYTES,
+    ShapeProperty, Stencil, Stroke, StructureKind, MAX_LAYERS, MAX_NAME_BYTES,
 };
 use officina_diagram::native;
 use officina_diagram::ops::{DiagramOp, LivePreview};
 use officina_diagram::path_edit::{fit_freehand_to_shape_ops, PathEditError};
 use officina_diagram::routing;
 use officina_diagram::shapesheet;
+use officina_diagram::swimlanes::{
+    add_org_subordinate_ops, add_swimlane_ops, create_cross_functional_flowchart_ops,
+    SwimlaneOrientation,
+};
 use officina_diagram::themes::{apply_theme_ops, ThemePreset};
 
 /// One of the 4 live Visio Data Graphic rule types toggleable from the Inspector.
@@ -1171,6 +1178,162 @@ impl Doc {
             }
             _ => false,
         }
+    }
+
+    /// Adds a review comment anchored to `shape_id` (or canvas coordinate `pos_in`)
+    /// as a single atomic undoable/journaled transaction.
+    pub fn add_comment(
+        &mut self,
+        shape_id: Option<ShapeId>,
+        author: &str,
+        text: &str,
+        pos_in: (f64, f64),
+    ) -> Result<u32, String> {
+        let Some(page_id) = self.current_page_id() else {
+            return Err("no active page".into());
+        };
+        let (cid, ops) = add_comment_ops(
+            &self.diagram,
+            page_id,
+            shape_id,
+            author,
+            "",
+            pos_in.0,
+            pos_in.1,
+            "2026-12-02",
+            text,
+        )?;
+        self.run("Add Comment", ops);
+        self.status = format!("Added review comment #{cid}.");
+        Ok(cid)
+    }
+
+    /// Edits the body text of `comment_id` as a single atomic undoable/journaled transaction.
+    pub fn edit_comment(&mut self, comment_id: u32, new_text: &str) -> Result<bool, String> {
+        let ops = edit_comment_ops(&self.diagram, comment_id, new_text)?;
+        self.run("Edit Comment", ops);
+        self.status = format!("Updated review comment #{comment_id}.");
+        Ok(true)
+    }
+
+    /// Toggles the `resolved` flag of `comment_id` as a single atomic undoable/journaled transaction.
+    pub fn toggle_comment_resolved(&mut self, comment_id: u32) -> Result<bool, String> {
+        let ops = toggle_comment_resolved_ops(&self.diagram, comment_id)?;
+        self.run("Toggle Comment Resolved", ops);
+        let is_res = self
+            .diagram
+            .comments
+            .iter()
+            .find(|c| c.id == comment_id)
+            .is_some_and(|c| c.resolved);
+        self.status = if is_res {
+            format!("Resolved review comment #{comment_id}.")
+        } else {
+            format!("Reopened review comment #{comment_id}.")
+        };
+        Ok(true)
+    }
+
+    /// Deletes `comment_id` as a single atomic undoable/journaled transaction.
+    pub fn delete_comment(&mut self, comment_id: u32) -> Result<bool, String> {
+        let ops = delete_comment_ops(&self.diagram, comment_id)?;
+        self.run("Delete Comment", ops);
+        self.status = format!("Deleted review comment #{comment_id}.");
+        Ok(true)
+    }
+
+    /// Inserts a 3-lane Cross-Functional Flowchart Swimlane Pool on the active page
+    /// as a single atomic undoable/journaled transaction.
+    pub fn insert_cross_functional_swimlane(
+        &mut self,
+        orientation: SwimlaneOrientation,
+    ) -> Result<ShapeId, String> {
+        let (pool_id, ops) = create_cross_functional_flowchart_ops(
+            &self.diagram,
+            self.page_idx,
+            "Cross-Functional Process",
+            &["Lane 1", "Lane 2", "Lane 3"],
+            &["Phase 1", "Phase 2"],
+            orientation,
+        )?;
+        self.run("Insert Cross-Functional Swimlane", ops);
+        self.status = match orientation {
+            SwimlaneOrientation::Horizontal => "Inserted Horizontal Cross-Functional Swimlane.".into(),
+            SwimlaneOrientation::Vertical => "Inserted Vertical Cross-Functional Swimlane.".into(),
+        };
+        Ok(pool_id)
+    }
+
+    /// Appends a new swimlane band to `pool_id` (or the selected/first Swimlane pool on
+    /// the current page) and auto-resizes the pool cleanly in one undoable transaction.
+    pub fn add_swimlane_to_pool(
+        &mut self,
+        selected_id: Option<ShapeId>,
+        lane_title: Option<&str>,
+    ) -> Result<ShapeId, String> {
+        let page = self
+            .current_page()
+            .ok_or_else(|| "no active page".to_string())?;
+        let pool_id = selected_id
+            .and_then(|sid| {
+                // If `sid` is itself a pool (Swimlane with members or not owned by another Swimlane), use it;
+                // if `sid` is a child lane inside a pool, resolve its parent pool.
+                if let Some(parent_pool) = page.shapes.iter().find(|p| {
+                    matches!(p.structure.kind, StructureKind::Swimlane { .. })
+                        && p.structure.members.contains(&sid)
+                }) {
+                    return Some(parent_pool.id);
+                }
+                page.shape(sid)
+                    .filter(|s| matches!(s.structure.kind, StructureKind::Swimlane { .. }))
+                    .map(|s| s.id)
+            })
+            .or_else(|| {
+                page.shapes
+                    .iter()
+                    .find(|s| {
+                        matches!(s.structure.kind, StructureKind::Swimlane { .. })
+                            && !s.structure.members.is_empty()
+                    })
+                    .or_else(|| {
+                        page.shapes
+                            .iter()
+                            .find(|s| matches!(s.structure.kind, StructureKind::Swimlane { .. }))
+                    })
+                    .map(|s| s.id)
+            })
+            .ok_or_else(|| "no Swimlane pool on current page".to_string())?;
+
+        let next_num = page
+            .shape(pool_id)
+            .map_or(1, |p| p.structure.members.len().saturating_add(1));
+        let default_title = format!("Lane {next_num}");
+        let title = lane_title.unwrap_or(&default_title);
+        let (lane_id, ops) = add_swimlane_ops(&self.diagram, self.page_idx, pool_id, title)?;
+        self.run("Add Swimlane", ops);
+        self.status = format!("Added swimlane “{title}”.");
+        Ok(lane_id)
+    }
+
+    /// Adds a styled Org Chart subordinate under `manager_id` with a glued orthogonal
+    /// connector and compact `Tree(TopToBottom)` layout in one undoable transaction.
+    pub fn add_org_subordinate(
+        &mut self,
+        manager_id: ShapeId,
+        name: Option<&str>,
+        role: Option<&str>,
+    ) -> Result<ShapeId, String> {
+        let count = self
+            .current_page()
+            .map_or(1, |p| p.shapes.iter().filter(|s| !s.is_1d).count().saturating_add(1));
+        let default_name = format!("Team Member {count}");
+        let n = name.unwrap_or(&default_name);
+        let r = role.unwrap_or("Engineer");
+        let (sub_id, ops) =
+            add_org_subordinate_ops(&self.diagram, self.page_idx, manager_id, n, r)?;
+        self.run("Add Org Subordinate", ops);
+        self.status = format!("Added subordinate “{n}”.");
+        Ok(sub_id)
     }
 
     /// Commits the active `LivePreview` as ONE undoable transaction and journals it.

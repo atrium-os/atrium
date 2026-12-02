@@ -11,6 +11,7 @@ use officina_convert::drawio;
 use officina_convert::launch::ConvertError;
 use officina_convert::odg;
 use officina_convert::sealed::{self, Protection};
+use officina_convert::shape_data;
 use officina_convert::vsdx::{self, VsdxKind};
 use officina_diagram::code_export::{export_page_dot, export_page_mermaid};
 use officina_diagram::draw::DrawOptions;
@@ -41,6 +42,8 @@ pub enum Format {
     Svg,
     Pdf,
     Png,
+    Csv,
+    Json,
     Other,
 }
 
@@ -81,6 +84,10 @@ pub fn format_of(name: &str) -> Format {
         Format::Pdf
     } else if lower.ends_with(".png") {
         Format::Png
+    } else if lower.ends_with(".csv") {
+        Format::Csv
+    } else if lower.ends_with(".json") {
+        Format::Json
     } else {
         Format::Other
     }
@@ -403,6 +410,8 @@ pub fn encode(doc: &Doc, format: Format, fonts: &dyn Fonts) -> io::Result<Vec<u8
         Format::Drawio => drawio::write(&doc.diagram, Vec::new()),
         Format::Mermaid => Ok(export_page_mermaid(&doc.diagram, doc.page_idx).into_bytes()),
         Format::Dot => Ok(export_page_dot(&doc.diagram, doc.page_idx).into_bytes()),
+        Format::Csv => Ok(shape_data::export_shape_data_csv(&doc.diagram).into_bytes()),
+        Format::Json => Ok(shape_data::export_shape_data_json(&doc.diagram).into_bytes()),
         Format::Vsd | Format::Vdx | Format::Other => doc.stored_native(),
     }
 }
