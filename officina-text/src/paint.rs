@@ -41,6 +41,15 @@ pub struct GlyphRun {
     pub turn: Option<[f64; 4]>,
 }
 
+/// Where a transformed picture's encoded bytes come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageSource {
+    /// An image stored in [`TextDoc::images`] by index.
+    Doc(u32),
+    /// Self-contained encoded image bytes (for example, embedded `.odiagram` raster media).
+    Inline(std::sync::Arc<crate::model::ImageData>),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
     /// A filled rectangle (highlights, underlines, cell rules).
@@ -48,6 +57,19 @@ pub enum Item {
     Glyphs(GlyphRun),
     /// A picture from the document's images, its top-left corner and size.
     Image { image: u32, x: i64, y: i64, w: i64, h: i64 },
+    /// A picture drawn under a 2×3 affine transform in page layout units
+    /// (`[a, b, c, d, e, f]`: local `[0, w] × [0, h]` maps to
+    /// `(a * lx + c * ly + e, b * lx + d * ly + f)`), normalised UV crop
+    /// `[u0, v0, u1, v1]` in `[0.0, 1.0]`, and straight-alpha `opacity` in
+    /// `[0.0, 1.0]`.
+    ImageXf {
+        source: ImageSource,
+        transform: [f64; 6],
+        w: f64,
+        h: f64,
+        uv_rect: [f32; 4],
+        opacity: f32,
+    },
     /// A see-through fill over what is under it (a washed-out watermark):
     /// `alpha` of 255 is opaque.
     Veil { x: i64, y: i64, w: i64, h: i64, color: u32, alpha: u8 },

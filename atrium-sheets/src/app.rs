@@ -3084,6 +3084,15 @@ impl Sheets {
                     d.run(if moved { "Move Diagram" } else { "Size Diagram" }, vec![officina_grid::ops::GridOp::Diagrams(all)]);
                 }
             }
+            GridAction::PlaceFloat { key, .. } if key & crate::source::KEY_PICTURE != 0 => {
+                let mut all = d.wb.pictures().to_vec();
+                let i = (key & 0xFFFF_FFFF) as usize;
+                if let (Some(pic), Some(an)) = (all.get_mut(i), anchor) {
+                    let moved = pic.anchor.from.0 != an.from.0 || pic.anchor.from.1 != an.from.1;
+                    pic.anchor = an;
+                    d.run(if moved { "Move Picture" } else { "Size Picture" }, vec![officina_grid::ops::GridOp::Pictures(all)]);
+                }
+            }
             GridAction::PlaceFloat { key, .. } => {
                 let mut all = d.wb.charts().to_vec();
                 if let (Some(c), Some(an)) = (all.get_mut(key as usize), anchor) {
@@ -3110,6 +3119,15 @@ impl Sheets {
                     all.remove(i);
                     d.run("Delete Diagram", vec![officina_grid::ops::GridOp::Diagrams(all)]);
                     d.status = "Diagram deleted.".into();
+                }
+            }
+            GridAction::DeleteFloat(key) if key & crate::source::KEY_PICTURE != 0 => {
+                let mut all = d.wb.pictures().to_vec();
+                let i = (key & 0xFFFF_FFFF) as usize;
+                if i < all.len() {
+                    all.remove(i);
+                    d.run("Delete Picture", vec![officina_grid::ops::GridOp::Pictures(all)]);
+                    d.status = "Picture deleted.".into();
                 }
             }
             GridAction::DeleteFloat(key) => {

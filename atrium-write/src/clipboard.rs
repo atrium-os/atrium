@@ -722,4 +722,190 @@ mod tests {
         assert!(res.is_err(), "exponential group DAG bomb must be rejected cleanly");
         assert_eq!(write.doc.borrow().ed.borrow().doc.diagrams.iter().count(), 0);
     }
+
+    struct TestPngDecoder;
+
+    impl officina_text::picture::Decoder for TestPngDecoder {
+        fn decode(&self, bytes: &[u8], _target: Option<(u32, u32)>) -> Option<officina_text::picture::Pixels> {
+            let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
+            dec.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+            let mut reader = dec.read_info().ok()?;
+            let mut buf = vec![0u8; reader.output_buffer_size()];
+            let info = reader.next_frame(&mut buf).ok()?;
+            let mut rgba = Vec::with_capacity((info.width * info.height * 4) as usize);
+            match info.color_type {
+                png::ColorType::Rgba => rgba.extend_from_slice(&buf[..info.buffer_size()]),
+                png::ColorType::Rgb => {
+                    for px in buf[..info.buffer_size()].chunks_exact(3) {
+                        rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                    }
+                }
+                _ => return None,
+            }
+            Some(officina_text::picture::Pixels { width: info.width, height: info.height, rgba })
+        }
+
+        fn size(&self, bytes: &[u8]) -> Option<(u32, u32)> {
+            let dec = png::Decoder::new(std::io::Cursor::new(bytes));
+            let reader = dec.read_info().ok()?;
+            let info = reader.info();
+            Some((info.width, info.height))
+        }
+    }
+
+    fn test_rgba_png(w: u32, h: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let px: Vec<u8> = (0..w * h).flat_map(|i| [(i % 251) as u8, 120, 210, 255]).collect();
+            enc.write_header().unwrap().write_image_data(&px).unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn embedded_diagram_rotated_cropped_translucent_image_emits_image_xf_and_skips_singular() {
+        use officina_diagram::model::{MediaItem, ShapeStyle, Stroke};
+        use pergola::node::NodeDelta;
+
+        let _ = officina_pdf::install_diagram_renderer();
+        let _ = officina_text::picture::install(Box::new(TestPngDecoder));
+
+        let raw_png = test_rgba_png(32, 24);
+        let mut diag = Diagram::new();
+        diag.pages[0].width_in = 6.0;
+        diag.pages[0].height_in = 4.0;
+        let media_id = 7u32;
+        diag.media.push(MediaItem {
+            id: media_id,
+            mime: "image/png".into(),
+            bytes: raw_png,
+            natural_w: 32,
+            natural_h: 24,
+        });
+
+        // 1. Rotated (30 deg) + UV-cropped + translucent (0.65) -> Node::ImageXf.
+        let mut s_xf1 = Shape::new_rect(10, 1.5, 2.0, 1.5, 1.0);
+        s_xf1.xform.angle = 30.0_f64.to_radians();
+        s_xf1.style = ShapeStyle {
+            fill: Some(Fill::Picture { media: media_id, crop: [0.1, 0.15, 0.2, 0.05] }),
+            stroke: Some(Stroke::none()),
+            opacity: Some(0.65),
+            ..Default::default()
+        };
+        diag.pages[0].add_shape(s_xf1);
+
+        // 2. Flipped + rotated (-20 deg) + translucent (0.5) using same MediaId -> Node::ImageXf sharing ImageId.
+        let mut s_xf2 = Shape::new_rect(11, 3.5, 2.0, 1.5, 1.0);
+        s_xf2.xform.angle = (-20.0_f64).to_radians();
+        s_xf2.xform.flip_x = true;
+        s_xf2.style = ShapeStyle {
+            fill: Some(Fill::Picture { media: media_id, crop: [0.1, 0.15, 0.2, 0.05] }),
+            stroke: Some(Stroke::none()),
+            opacity: Some(0.5),
+            ..Default::default()
+        };
+        diag.pages[0].add_shape(s_xf2);
+
+        // 3. Axis-aligned opaque uncropped -> plain Node::Image.
+        let mut s_plain = Shape::new_rect(12, 5.0, 2.0, 1.0, 1.0);
+        s_plain.style = ShapeStyle {
+            fill: Some(Fill::Picture { media: media_id, crop: [0.0; 4] }),
+            stroke: Some(Stroke::none()),
+            opacity: Some(1.0),
+            ..Default::default()
+        };
+        diag.pages[0].add_shape(s_plain);
+
+        // 4. Degenerate zero-width shape (singular) -> skipped cleanly.
+        let mut s_singular = Shape::new_rect(13, 2.0, 1.0, 0.0, 1.0);
+        s_singular.style = ShapeStyle {
+            fill: Some(Fill::Picture { media: media_id, crop: [0.0; 4] }),
+            stroke: Some(Stroke::none()),
+            opacity: Some(0.8),
+            ..Default::default()
+        };
+        diag.pages[0].add_shape(s_singular);
+
+        let odiagram = write_diagram(&diag, None).unwrap();
+        let write = make_write();
+        let PasteOutcome::Diagram(_) = write.paste_clipboard_payload(MIME_DIAGRAM, &odiagram).unwrap() else {
+            panic!("expected live diagram paste");
+        };
+        {
+            let d = write.doc.borrow();
+            let mut e = d.ed.borrow_mut();
+            while !e.paginate(std::time::Duration::from_secs(5)) {}
+        }
+
+        let mut app = App::new(write.clone());
+        let deltas = app.tick();
+
+        let xfs: Vec<_> = deltas
+            .iter()
+            .filter_map(|delta| match delta {
+                NodeDelta::Added { node: Node::ImageXf { image, transform, w, h, uv_rect, opacity, .. }, .. } => {
+                    Some((image.data().id, *transform, *w, *h, *uv_rect, *opacity))
+                }
+                _ => None,
+            })
+            .collect();
+        let plains = deltas
+            .iter()
+            .filter(|delta| matches!(delta, NodeDelta::Added { node: Node::Image { .. }, .. }))
+            .count();
+
+        assert_eq!(xfs.len(), 2, "expected 2 Node::ImageXf for rotated/flipped/cropped/translucent shapes, got {xfs:?}");
+        assert_eq!(plains, 1, "axis-aligned opaque uncropped shape stays plain Node::Image");
+        assert_eq!(xfs[0].0, xfs[1].0, "both transformed placements must share the same cached raw ImageId");
+
+        // Verify UV crop and opacities survived cleanly into Node::ImageXf.
+        for &(_, xf, w, h, uv, op) in &xfs {
+            assert!(w > 0.0 && h > 0.0);
+            assert!(xf.iter().all(|v| v.is_finite()));
+            assert!((uv[0] - 0.1).abs() < 1e-4 && (uv[1] - 0.15).abs() < 1e-4);
+            assert!((uv[2] - 0.8).abs() < 1e-4 && (uv[3] - 0.95).abs() < 1e-4);
+            assert!((op - 0.65).abs() < 1e-3 || (op - 0.5).abs() < 1e-3, "unexpected opacity {op}");
+        }
+
+        // PDF export also succeeds cleanly over Item::ImageXf.
+        let tdoc = write.doc.borrow().ed.borrow().doc.clone();
+        let fonts = PinnedFonts::new().unwrap();
+        let mut pdf = Vec::new();
+        let (_, stats) = officina_pdf::export(
+            &tdoc,
+            &fonts,
+            &fonts,
+            &officina_pdf::Info { title: "ImageXf Diagram".into() },
+            &mut pdf,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(stats.pages, 1);
+        assert!(pdf.starts_with(b"%PDF-1.7"));
+    }
+
+    #[test]
+    fn washed_out_watermark_in_write_emits_native_image_xf() {
+        use pergola::node::NodeDelta;
+
+        let _ = officina_text::picture::install(Box::new(TestPngDecoder));
+        let write = make_write();
+        write.watermark_picture(test_rgba_png(48, 32)).unwrap();
+        {
+            let d = write.doc.borrow();
+            let mut e = d.ed.borrow_mut();
+            while !e.paginate(std::time::Duration::from_secs(5)) {}
+        }
+        let mut app = App::new(write);
+        let deltas = app.tick();
+        let xf_op = deltas.iter().find_map(|delta| match delta {
+            NodeDelta::Added { node: Node::ImageXf { opacity, .. }, .. } => Some(*opacity),
+            _ => None,
+        });
+        let op = xf_op.expect("washed-out watermark in Write must emit native Node::ImageXf");
+        assert!(op > 0.0 && op < 1.0, "washed-out watermark opacity should be translucent, got {op}");
+    }
 }

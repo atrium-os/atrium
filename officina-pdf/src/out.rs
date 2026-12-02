@@ -192,6 +192,87 @@ impl<W: Write> Pdf<W> {
                     Some(n) => page.c.extend([Op::Save, Op::Transform([pt(w), 0.0, 0.0, pt(h), pt(x), ph - pt(y + h)]), Op::XObject(n), Op::Restore]),
                     None => page.c.extend([Op::FillRgb([0.85, 0.86, 0.88]), Op::Rect(pt(x), ph - pt(y + h), pt(w), pt(h)), Op::Fill]),
                 },
+                Item::ImageXf { source, transform, w, h, uv_rect, opacity } => {
+                    if !w.is_finite()
+                        || !h.is_finite()
+                        || w <= 0.0
+                        || h <= 0.0
+                        || !transform.iter().all(|v| v.is_finite())
+                        || !uv_rect.iter().all(|v| v.is_finite())
+                        || !opacity.is_finite()
+                    {
+                        continue;
+                    }
+                    let op = opacity.clamp(0.0, 1.0);
+                    if op <= 0.0 {
+                        continue;
+                    }
+                    let sx = transform[0].hypot(transform[1]);
+                    let sy = transform[2].hypot(transform[3]);
+                    if !sx.is_finite() || !sy.is_finite() || sx <= 1e-9 || sy <= 1e-9 {
+                        continue;
+                    }
+                    let unit_det = (transform[0] * transform[3] - transform[1] * transform[2]) / (sx * sy);
+                    if !unit_det.is_finite() || unit_det.abs() < (1.0 / 4096.0) {
+                        continue;
+                    }
+                    let u0 = f64::from(uv_rect[0]).clamp(0.0, 1.0);
+                    let v0 = f64::from(uv_rect[1]).clamp(0.0, 1.0);
+                    let u1 = f64::from(uv_rect[2]).clamp(u0, 1.0);
+                    let v1 = f64::from(uv_rect[3]).clamp(v0, 1.0);
+                    let du = (u1 - u0).max(1e-4);
+                    let dv = (v1 - v0).max(1e-4);
+                    let quad_ctm = [
+                        pt_f(transform[0]),
+                        -pt_f(transform[1]),
+                        pt_f(transform[2]),
+                        -pt_f(transform[3]),
+                        pt_f(transform[4]),
+                        ph - pt_f(transform[5]),
+                    ];
+                    if !quad_ctm.iter().all(|v| v.is_finite()) {
+                        continue;
+                    }
+                    let pic = match &source {
+                        officina_text::paint::ImageSource::Doc(id) => {
+                            self.picture(page, u64::from(*id), || doc_image(*id))?
+                        }
+                        officina_text::paint::ImageSource::Inline(data) => {
+                            use std::hash::{Hash, Hasher};
+                            let mut hs = std::collections::hash_map::DefaultHasher::new();
+                            data.bytes.hash(&mut hs);
+                            let key = (1u64 << 49) | (hs.finish() & ((1u64 << 48) - 1));
+                            self.picture(page, key, || Some(data.bytes.to_vec()))?
+                        }
+                    };
+                    page.c.push(Op::Save);
+                    if op < 1.0 - 1e-4 {
+                        let a = page.alpha((op * 255.0).round().clamp(1.0, 255.0) as u8, 255);
+                        page.c.extend(a);
+                    }
+                    page.c.extend([Op::Transform(quad_ctm), Op::Rect(0.0, 0.0, w, h)]);
+                    match pic {
+                        Some(n) => {
+                            page.c.extend([
+                                Op::Clip,
+                                Op::EndPath,
+                                Op::Transform([
+                                    w / du,
+                                    0.0,
+                                    0.0,
+                                    -h / dv,
+                                    -u0 * w / du,
+                                    (1.0 - v0) * h / dv,
+                                ]),
+                                Op::XObject(n),
+                            ]);
+                        }
+                        None => {
+                            page.c.extend([Op::FillRgb([0.85, 0.86, 0.88]), Op::Fill]);
+                        }
+                    }
+                    page.c.push(Op::Restore);
+                }
                 // Comments stay out of the PDF.
                 Item::Mark { .. } | Item::Change { .. } | Item::Shape { .. } => {}
                 Item::Path { cmds, fill, line } => {

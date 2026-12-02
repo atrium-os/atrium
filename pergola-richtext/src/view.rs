@@ -16,8 +16,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use fresco_protocol::TextureXfParams;
 use officina_text::model::CommentId;
-use officina_text::paint::{paint_page, Item};
+use officina_text::paint::{paint_page, ImageSource, Item};
 use officina_text::twips;
 use pergola::event::{Event, Key, KeyEventKind};
 use pergola::geom::{Point, Rect};
@@ -362,10 +363,15 @@ impl RichTextView {
                 let (px, py) = at(g.left_of(i), pb.top);
                 ctx.key(2 + i as u64);
                 // In continuous view only the part between the margins shows.
-                let grp = if pb.ct > 0.0 || pb.cb > 0.0 {
-                    ctx.push(Node::layer(Rect::new(px - 1.0, py + pb.ct as f32, pb.w as f32 + 2.0, (pb.h - pb.ct - pb.cb) as f32), 1.0, true))
+                let (grp_ox, grp_oy) = if pb.ct > 0.0 || pb.cb > 0.0 {
+                    (px - 1.0, py + pb.ct as f32)
                 } else {
-                    ctx.push(Node::vstack(Rect::new(px, py, pb.w as f32, pb.h as f32), 0.0))
+                    (px, py)
+                };
+                let grp = if pb.ct > 0.0 || pb.cb > 0.0 {
+                    ctx.push(Node::layer(Rect::new(grp_ox, grp_oy, pb.w as f32 + 2.0, (pb.h - pb.ct - pb.cb) as f32), 1.0, true))
+                } else {
+                    ctx.push(Node::vstack(Rect::new(grp_ox, grp_oy, pb.w as f32, pb.h as f32), 0.0))
                 };
                 ctx.set_flex(grp, FlexStyle { free: true, ..FlexStyle::default() });
                 ctx.add(Node::Rect { rect: Rect::new(px - 1.0, py - 1.0, pb.w as f32 + 2.0, pb.h as f32 + 2.0), fill: t.border_default(), radius: 0.0 });
@@ -373,6 +379,7 @@ impl RichTextView {
                 let numbering = ed.numbering();
                 let pages_text = if ed.pages.done() { known.to_string() } else { format!("{est}") };
                 let col_w = ed.pages.width();
+                let white_paper = ed.doc.settings.page_color.is_none_or(|c| (c & 0x00FF_FFFF) == 0x00FF_FFFF);
                 // The selection, on the paper and under the text.
                 let (a, b) = ed.selection();
                 if a != b {
@@ -391,12 +398,17 @@ impl RichTextView {
                 let mut balloons: Vec<(CommentId, f64)> = Vec::new();
                 let mut bars: Vec<(i64, String)> = Vec::new();
                 let mut labels: Vec<(f64, f64, String)> = Vec::new();
-                for it in items {
+                let mut skip_next_veil = false;
+                for (item_idx, it) in items.iter().enumerate() {
+                    if skip_next_veil {
+                        skip_next_veil = false;
+                        continue;
+                    }
                     match it {
-                        Item::Rect { x, y, w, h, color } => {
+                        &Item::Rect { x, y, w, h, color } => {
                             ctx.add(Node::Rect { rect: Rect::new(q(ox + x as f64 * g.k), q(oy + y as f64 * g.k), (w as f64 * g.k).max(1.0) as f32, (h as f64 * g.k).max(1.0) as f32), fill: rgb(color), radius: 0.0 });
                         }
-                        Item::Veil { x, y, w, h, color, alpha } => {
+                        &Item::Veil { x, y, w, h, color, alpha } => {
                             ctx.add(Node::Rect { rect: Rect::new(q(ox + x as f64 * g.k), q(oy + y as f64 * g.k), (w as f64 * g.k).max(1.0) as f32, (h as f64 * g.k).max(1.0) as f32), fill: rgb(color).with_alpha(alpha as f32 / 255.0), radius: 0.0 });
                         }
                         Item::Glyphs(r) => {
@@ -405,25 +417,127 @@ impl RichTextView {
                                 ctx.add(Node::Glyphs { origin: Point::new(q(ox + r.x as f64 * g.k), q(oy + r.y as f64 * g.k)), face: face.clone(), size: (r.size as f64 * g.k) as f32, color: rgb(r.color), glyphs: Arc::from(run), turn: r.turn.map(|t| t.map(|v| v as f32)) });
                             }
                         }
-                        Item::Image { image, x, y, w, h } => {
-                            let (w, h) = (w as f64 * g.k, h as f64 * g.k);
-                            let rect = Rect::new(q(ox + x as f64 * g.k), q(oy + y as f64 * g.k), w as f32, h as f32);
-                            // A placeholder until it decodes.
-                            match ed.doc.images.get(image).and_then(|d| crate::pictures::picture(d, w * 2.0, h * 2.0)) {
-                                Some(image) => {
-                                    ctx.add(Node::Image { rect, image });
+                        &Item::Image { image, x, y, w, h } => {
+                            let (wf, hf) = (w as f64 * g.k, h as f64 * g.k);
+                            let sx = ox + x as f64 * g.k;
+                            let sy = oy + y as f64 * g.k;
+                            // Washed-out picture watermark on white paper: fold the white
+                            // veil directly into native `Node::ImageXf::opacity` to avoid
+                            // double-overdraw whenever wire bounds pass 1×/2× validation.
+                            let washout_alpha = if white_paper {
+                                match items.get(item_idx + 1) {
+                                    Some(&Item::Veil { x: vx, y: vy, w: vw, h: vh, color: 0x00FF_FFFF, alpha })
+                                        if vx == x && vy == y && vw == w && vh == h =>
+                                    {
+                                        Some(alpha)
+                                    }
+                                    _ => None,
                                 }
-                                None => {
-                                    ctx.add(Node::Rect { rect, fill: Color::rgba(0.85, 0.86, 0.88, 1.0), radius: 0.0 });
+                            } else {
+                                None
+                            };
+                            if let Some(alpha) = washout_alpha {
+                                let opacity = ((255.0 - f32::from(alpha)) / 255.0).clamp(0.0, 1.0);
+                                let m = [1.0, 0.0, 0.0, 1.0, sx, sy];
+                                let plan = plan_image_xf_emit(
+                                    &m,
+                                    wf,
+                                    hf,
+                                    TextureXfParams::FULL_UV,
+                                    opacity,
+                                    (grp_ox, grp_oy),
+                                    f64::from(self.zoom),
+                                );
+                                match plan {
+                                    ImageXfEmitPlan::Skip => {
+                                        skip_next_veil = true;
+                                    }
+                                    ImageXfEmitPlan::TextureXf {
+                                        transform,
+                                        w: w_out,
+                                        h: h_out,
+                                        uv_rect,
+                                        opacity: op,
+                                        bounds_rect,
+                                        w_screen,
+                                        h_screen,
+                                    } => {
+                                        skip_next_veil = true;
+                                        match ed.doc.images.get(image).and_then(|d| crate::pictures::picture(d, w_screen * 2.0, h_screen * 2.0)) {
+                                            Some(img) => {
+                                                ctx.add(Node::ImageXf {
+                                                    image: img,
+                                                    transform,
+                                                    w: w_out,
+                                                    h: h_out,
+                                                    uv_rect,
+                                                    opacity: op,
+                                                    clip: None,
+                                                });
+                                            }
+                                            None => {
+                                                ctx.add(Node::Rect {
+                                                    rect: bounds_rect,
+                                                    fill: Color::rgba(0.85, 0.86, 0.88, op),
+                                                    radius: 0.0,
+                                                });
+                                            }
+                                        }
+                                    }
+                                    ImageXfEmitPlan::Plain { rect, w_screen, h_screen }
+                                    | ImageXfEmitPlan::FallbackPlain { rect, w_screen, h_screen, .. } => {
+                                        // Leave the following `Item::Veil` in place when falling back to plain `Node::Image`.
+                                        match ed.doc.images.get(image).and_then(|d| crate::pictures::picture(d, w_screen * 2.0, h_screen * 2.0)) {
+                                            Some(img) => {
+                                                ctx.add(Node::Image { rect, image: img });
+                                            }
+                                            None => {
+                                                ctx.add(Node::Rect { rect, fill: Color::rgba(0.85, 0.86, 0.88, 1.0), radius: 0.0 });
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                let rect = Rect::new(q(sx), q(sy), wf as f32, hf as f32);
+                                // A placeholder until it decodes.
+                                match ed.doc.images.get(image).and_then(|d| crate::pictures::picture(d, wf * 2.0, hf * 2.0)) {
+                                    Some(image) => {
+                                        ctx.add(Node::Image { rect, image });
+                                    }
+                                    None => {
+                                        ctx.add(Node::Rect { rect, fill: Color::rgba(0.85, 0.86, 0.88, 1.0), radius: 0.0 });
+                                    }
                                 }
                             }
+                        }
+                        Item::ImageXf { source, transform, w, h, uv_rect, opacity } => {
+                            let m = [
+                                transform[0] * g.k,
+                                transform[1] * g.k,
+                                transform[2] * g.k,
+                                transform[3] * g.k,
+                                ox + transform[4] * g.k,
+                                oy + transform[5] * g.k,
+                            ];
+                            emit_image_xf_item(
+                                ctx,
+                                &ed.doc.images,
+                                source,
+                                &m,
+                                *w,
+                                *h,
+                                *uv_rect,
+                                *opacity,
+                                (grp_ox, grp_oy),
+                                f64::from(self.zoom),
+                            );
                         }
                         Item::Path { cmds, fill, line } => {
                             use officina_text::model::{Dash, PathCmd};
                             use pergola::shape::{Paint, PathData, Shape, Stroke};
                             let p = |x: i64, y: i64| ((ox + x as f64 * g.k) as f32, (oy + y as f64 * g.k) as f32);
                             let mut d = PathData::new();
-                            for c in &cmds {
+                            for c in cmds {
                                 d = match *c {
                                     PathCmd::Move(x, y) => {
                                         let (x, y) = p(x, y);
@@ -441,10 +555,10 @@ impl RichTextView {
                                 };
                             }
                             let mut sh = Shape::new(d);
-                            if let Some(f) = fill {
+                            if let Some(f) = *fill {
                                 sh = sh.fill(Paint::Solid(rgb(f)));
                             }
-                            if let Some((color, width, dash)) = line {
+                            if let Some((color, width, dash)) = *line {
                                 let wd = ((width as f64 * g.k) as f32).max(0.75);
                                 let mut st = Stroke::new(Paint::Solid(rgb(color)), wd);
                                 st.dash = match dash {
@@ -462,6 +576,7 @@ impl RichTextView {
                         }
                         Item::Shape { .. } => {}
                         Item::Mark { x, y, w, h, comments } => {
+                            let (x, y, w, h) = (*x, *y, *w, *h);
                             let done = comments.iter().all(|&c| ed.doc.comments.get(c).is_none_or(|c| c.done));
                             let fill = if done { Color::rgba(0.55, 0.57, 0.6, 0.12) } else { Color::rgba(1.0, 0.78, 0.15, 0.32) };
                             ctx.add(Node::Rect { rect: Rect::new(q(ox + x as f64 * g.k), q(oy + y as f64 * g.k), (w as f64 * g.k).max(1.0) as f32, (h as f64 * g.k).max(1.0) as f32), fill, radius: 0.0 });
@@ -472,7 +587,7 @@ impl RichTextView {
                                 }
                             }
                         }
-                        Item::Change { x, y, w, h, block, start, end, rev } => {
+                        &Item::Change { x, y, w, h, block, start, end, rev } => {
                             // The page reads clean: a bar in the left margin
                             // says a line has changes, in its author's colour.
                             let author = rev_author(&ed, rev);
@@ -1221,6 +1336,309 @@ fn q(v: f64) -> f32 {
     ((v * 64.0).round() / 64.0) as f32
 }
 
+enum ImageXfEmitPlan {
+    Skip,
+    Plain {
+        rect: Rect,
+        w_screen: f64,
+        h_screen: f64,
+    },
+    TextureXf {
+        transform: [f32; 6],
+        w: f32,
+        h: f32,
+        uv_rect: [f32; 4],
+        opacity: f32,
+        bounds_rect: Rect,
+        w_screen: f64,
+        h_screen: f64,
+    },
+    FallbackPlain {
+        rect: Rect,
+        w_screen: f64,
+        h_screen: f64,
+        opacity: f32,
+    },
+}
+
+fn validate_texture_xf_at_scale(
+    transform: [f32; 6],
+    w: f32,
+    h: f32,
+    uv_rect: [f32; 4],
+    opacity: f32,
+    scale: f32,
+) -> bool {
+    if !scale.is_finite() || scale <= 0.0 {
+        return false;
+    }
+    TextureXfParams {
+        slot_id: 1,
+        transform: [
+            transform[0],
+            transform[1],
+            transform[2],
+            transform[3],
+            transform[4] * scale,
+            transform[5] * scale,
+        ],
+        w: w * scale,
+        h: h * scale,
+        uv_rect,
+        opacity,
+        clip: None,
+    }
+    .validate()
+    .is_ok()
+}
+
+fn plan_image_xf_emit(
+    m: &[f64; 6],
+    w: f64,
+    h: f64,
+    uv_rect: [f32; 4],
+    opacity: f32,
+    grp_origin: (f32, f32),
+    scale: f64,
+) -> ImageXfEmitPlan {
+    if !(w.is_finite()
+        && h.is_finite()
+        && w > 0.0
+        && h > 0.0
+        && m.iter().all(|v| v.is_finite())
+        && uv_rect.iter().all(|v| v.is_finite())
+        && opacity.is_finite()
+        && grp_origin.0.is_finite()
+        && grp_origin.1.is_finite())
+    {
+        return ImageXfEmitPlan::Skip;
+    }
+
+    let opacity = opacity.clamp(0.0, 1.0);
+    if opacity <= 0.0 {
+        return ImageXfEmitPlan::Skip;
+    }
+
+    let sx = m[0].hypot(m[1]);
+    let sy = m[2].hypot(m[3]);
+    let w_screen = w * sx;
+    let h_screen = h * sy;
+    if !(sx.is_finite()
+        && sy.is_finite()
+        && sx > 0.0
+        && sy > 0.0
+        && w_screen.is_finite()
+        && h_screen.is_finite()
+        && w_screen > 0.0
+        && h_screen > 0.0)
+    {
+        return ImageXfEmitPlan::Skip;
+    }
+
+    let ux = m[0] / sx;
+    let uy = m[1] / sx;
+    let vx = m[2] / sy;
+    let vy = m[3] / sy;
+    let unit_det = ux * vy - uy * vx;
+    if !unit_det.is_finite() || unit_det.abs() < f64::from(TextureXfParams::MIN_DET) {
+        return ImageXfEmitPlan::Skip;
+    }
+
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for (lx, ly) in [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)] {
+        let x = m[0] * lx + m[2] * ly + m[4];
+        let y = m[1] * lx + m[3] * ly + m[5];
+        if !x.is_finite() || !y.is_finite() {
+            return ImageXfEmitPlan::Skip;
+        }
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    let bounds_rect = Rect::new(
+        q(min_x),
+        q(min_y),
+        (max_x - min_x) as f32,
+        (max_y - min_y) as f32,
+    );
+    if !(bounds_rect.x().is_finite()
+        && bounds_rect.y().is_finite()
+        && bounds_rect.w().is_finite()
+        && bounds_rect.h().is_finite()
+        && bounds_rect.w() > 0.0
+        && bounds_rect.h() > 0.0)
+    {
+        return ImageXfEmitPlan::Skip;
+    }
+
+    let u0 = uv_rect[0].clamp(0.0, 1.0);
+    let v0 = uv_rect[1].clamp(0.0, 1.0);
+    let u1 = uv_rect[2].clamp(u0, 1.0);
+    let v1 = uv_rect[3].clamp(v0, 1.0);
+    let uv = [u0, v0, u1, v1];
+
+    let has_crop =
+        uv[0] > 1e-5 || uv[1] > 1e-5 || uv[2] < 1.0 - 1e-5 || uv[3] < 1.0 - 1e-5;
+    let is_axis_aligned_unflipped =
+        uy.abs() <= 1e-6 && vx.abs() <= 1e-6 && ux > 0.0 && vy > 0.0;
+    let is_opaque = opacity >= 1.0 - 1e-6;
+
+    if is_axis_aligned_unflipped && !has_crop && is_opaque {
+        return ImageXfEmitPlan::Plain {
+            rect: bounds_rect,
+            w_screen,
+            h_screen,
+        };
+    }
+
+    // Factor out excess scale if local quad exceeds 8,192 logical px so 1× and
+    // 2× HiDPI wire coordinates stay well within `TextureXfParams::MAX_COORD` (32,768).
+    let factor = (w_screen.max(h_screen) / 8_192.0).max(1.0);
+    let transform = [
+        (ux * factor) as f32,
+        (uy * factor) as f32,
+        (vx * factor) as f32,
+        (vy * factor) as f32,
+        q(m[4]),
+        q(m[5]),
+    ];
+    let w_out = (w_screen / factor) as f32;
+    let h_out = (h_screen / factor) as f32;
+    // `Node::to_group` subtracts the page Stack's origin before sending on the wire.
+    let wire_xf = [
+        transform[0],
+        transform[1],
+        transform[2],
+        transform[3],
+        transform[4] - grp_origin.0,
+        transform[5] - grp_origin.1,
+    ];
+
+    let eff_scale = if scale.is_finite() && scale > 0.0 {
+        scale as f32
+    } else {
+        1.0
+    };
+    let valid_wire = transform.iter().all(|v| v.is_finite())
+        && validate_texture_xf_at_scale(wire_xf, w_out, h_out, uv, opacity, 1.0)
+        && validate_texture_xf_at_scale(wire_xf, w_out, h_out, uv, opacity, 2.0)
+        && validate_texture_xf_at_scale(wire_xf, w_out, h_out, uv, opacity, eff_scale);
+
+    if valid_wire {
+        ImageXfEmitPlan::TextureXf {
+            transform,
+            w: w_out,
+            h: h_out,
+            uv_rect: uv,
+            opacity,
+            bounds_rect,
+            w_screen,
+            h_screen,
+        }
+    } else {
+        ImageXfEmitPlan::FallbackPlain {
+            rect: bounds_rect,
+            w_screen,
+            h_screen,
+            opacity,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_image_xf_item(
+    ctx: &mut Ctx,
+    doc_images: &officina_text::model::Images,
+    source: &ImageSource,
+    m: &[f64; 6],
+    w: f64,
+    h: f64,
+    uv_rect: [f32; 4],
+    opacity: f32,
+    grp_origin: (f32, f32),
+    eff_scale: f64,
+) {
+    let decode_src = |w_screen: f64, h_screen: f64, uv: [f32; 4]| {
+        let vw = f64::from(uv[2] - uv[0]).max(0.01);
+        let vh = f64::from(uv[3] - uv[1]).max(0.01);
+        let req_w = (w_screen * 2.0 / vw).min(4096.0);
+        let req_h = (h_screen * 2.0 / vh).min(4096.0);
+        match source {
+            ImageSource::Doc(id) => doc_images
+                .get(*id)
+                .and_then(|d| crate::pictures::picture(d, req_w, req_h)),
+            ImageSource::Inline(data) => crate::pictures::picture_inline(data, req_w, req_h),
+        }
+    };
+    match plan_image_xf_emit(m, w, h, uv_rect, opacity, grp_origin, eff_scale) {
+        ImageXfEmitPlan::Skip => {}
+        ImageXfEmitPlan::Plain { rect, w_screen, h_screen } => {
+            match decode_src(w_screen, h_screen, TextureXfParams::FULL_UV) {
+                Some(image) => {
+                    ctx.add(Node::Image { rect, image });
+                }
+                None => {
+                    ctx.add(Node::Rect {
+                        rect,
+                        fill: Color::rgba(0.85, 0.86, 0.88, 1.0),
+                        radius: 0.0,
+                    });
+                }
+            }
+        }
+        ImageXfEmitPlan::TextureXf {
+            transform,
+            w: w_out,
+            h: h_out,
+            uv_rect: uv,
+            opacity: op,
+            bounds_rect,
+            w_screen,
+            h_screen,
+        } => match decode_src(w_screen, h_screen, uv) {
+            Some(image) => {
+                ctx.add(Node::ImageXf {
+                    image,
+                    transform,
+                    w: w_out,
+                    h: h_out,
+                    uv_rect: uv,
+                    opacity: op,
+                    clip: None,
+                });
+            }
+            None => {
+                ctx.add(Node::Rect {
+                    rect: bounds_rect,
+                    fill: Color::rgba(0.85, 0.86, 0.88, op),
+                    radius: 0.0,
+                });
+            }
+        },
+        ImageXfEmitPlan::FallbackPlain {
+            rect,
+            w_screen,
+            h_screen,
+            opacity: op,
+        } => match decode_src(w_screen, h_screen, uv_rect) {
+            Some(image) => {
+                ctx.add(Node::Image { rect, image });
+            }
+            None => {
+                ctx.add(Node::Rect {
+                    rect,
+                    fill: Color::rgba(0.85, 0.86, 0.88, op),
+                    radius: 0.0,
+                });
+            }
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1914,5 +2332,175 @@ mod tests {
         app.tick();
         assert_eq!(ed.borrow().caret.block, bib_blk);
         assert!(scroll.get().physics.y > 400.0, "scrolled to bibliography entry: {}", scroll.get().physics.y);
+    }
+
+    #[test]
+    fn washed_out_watermark_emits_native_image_xf_and_plain_stays_image() {
+        use officina_text::model::ImageData;
+        let png_bytes: Arc<[u8]> = crate::editor::tests::png(64, 32).into();
+
+        // 1. Washed-out watermark on default white paper -> native Node::ImageXf.
+        let (mut app, ed, _) = host(1);
+        {
+            let mut e = ed.borrow_mut();
+            e.set_picture_watermark(ImageData { bytes: png_bytes.clone(), width: 64, height: 32 }, 80, true);
+            while !e.paginate(Duration::from_secs(5)) {}
+        }
+        let d = app.tick();
+        let xfs: Vec<_> = d
+            .iter()
+            .filter_map(|delta| match delta {
+                NodeDelta::Added { node: Node::ImageXf { image, transform, w, h, uv_rect, opacity, clip }, .. } => {
+                    Some((image.clone(), *transform, *w, *h, *uv_rect, *opacity, *clip))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(xfs.len(), 1, "washed-out watermark must emit exactly one Node::ImageXf");
+        let (img_xf, xf, w, h, uv, op, clip) = &xfs[0];
+        assert_eq!(*uv, TextureXfParams::FULL_UV);
+        assert!((*op - (255.0 - 179.0) / 255.0).abs() < 1e-3, "expected washout opacity ~0.298, got {op}");
+        assert!(clip.is_none());
+        assert!(validate_texture_xf_at_scale(*xf, *w, *h, *uv, *op, 1.0));
+        assert!(validate_texture_xf_at_scale(*xf, *w, *h, *uv, *op, 2.0));
+        assert!(!d.iter().any(|delta| matches!(delta, NodeDelta::Added { node: Node::Image { .. }, .. })));
+
+        // 2. Non-washed-out watermark -> plain Node::Image, reusing the cached raw ImageId.
+        let (mut app2, ed2, _) = host(1);
+        {
+            let mut e = ed2.borrow_mut();
+            e.set_picture_watermark(ImageData { bytes: png_bytes.clone(), width: 64, height: 32 }, 80, false);
+            while !e.paginate(Duration::from_secs(5)) {}
+        }
+        let d2 = app2.tick();
+        let plain_img = d2.iter().find_map(|delta| match delta {
+            NodeDelta::Added { node: Node::Image { image, .. }, .. } => Some(image.clone()),
+            _ => None,
+        });
+        let plain_img = plain_img.expect("non-washed-out watermark must emit plain Node::Image");
+        assert_eq!(plain_img.data().id, img_xf.data().id, "plain and ImageXf share cached ImageId");
+        assert!(!d2.iter().any(|delta| matches!(delta, NodeDelta::Added { node: Node::ImageXf { .. }, .. })));
+
+        // 3. Colored page background keeps plain Node::Image + white veil rect.
+        let (mut app3, ed3, _) = host(1);
+        {
+            let mut e = ed3.borrow_mut();
+            e.doc.settings.page_color = Some(0xFFF4D0);
+            e.set_picture_watermark(ImageData { bytes: png_bytes, width: 64, height: 32 }, 80, true);
+            while !e.paginate(Duration::from_secs(5)) {}
+        }
+        let d3 = app3.tick();
+        assert!(d3.iter().any(|delta| matches!(delta, NodeDelta::Added { node: Node::Image { .. }, .. })));
+        assert!(!d3.iter().any(|delta| matches!(delta, NodeDelta::Added { node: Node::ImageXf { .. }, .. })));
+    }
+
+    #[test]
+    fn image_xf_planner_covers_transforms_singular_skip_factoring_and_2x_fallback() {
+        let full = TextureXfParams::FULL_UV;
+
+        // Axis-aligned unflipped opaque uncropped -> Plain.
+        assert!(matches!(
+            plan_image_xf_emit(&[1.0, 0.0, 0.0, 1.0, 40.0, 50.0], 100.0, 80.0, full, 1.0, (10.0, 10.0), 1.0),
+            ImageXfEmitPlan::Plain { .. }
+        ));
+
+        // 30° rotation + UV crop + 0.6 opacity -> TextureXf valid at 1x and 2x.
+        let (s, c) = 30.0_f64.to_radians().sin_cos();
+        let uv = [0.1f32, 0.15, 0.85, 0.9];
+        match plan_image_xf_emit(&[c, s, -s, c, 120.0, 140.0], 200.0, 120.0, uv, 0.6, (20.0, 20.0), 1.5) {
+            ImageXfEmitPlan::TextureXf { transform, w, h, uv_rect, opacity, .. } => {
+                let wire = [transform[0], transform[1], transform[2], transform[3], transform[4] - 20.0, transform[5] - 20.0];
+                assert!(validate_texture_xf_at_scale(wire, w, h, uv_rect, opacity, 1.0));
+                assert!(validate_texture_xf_at_scale(wire, w, h, uv_rect, opacity, 2.0));
+                assert!(validate_texture_xf_at_scale(wire, w, h, uv_rect, opacity, 1.5));
+                assert_eq!(uv_rect, uv);
+                assert!((opacity - 0.6).abs() < 1e-6);
+            }
+            _ => panic!("expected TextureXf for rotated cropped translucent image"),
+        }
+
+        // Flips emit TextureXf.
+        for m in [
+            [-1.0, 0.0, 0.0, 1.0, 120.0, 20.0],
+            [1.0, 0.0, 0.0, -1.0, 20.0, 120.0],
+            [-1.0, 0.0, 0.0, -1.0, 120.0, 120.0],
+        ] {
+            assert!(matches!(
+                plan_image_xf_emit(&m, 100.0, 80.0, full, 1.0, (0.0, 0.0), 1.0),
+                ImageXfEmitPlan::TextureXf { .. }
+            ));
+        }
+
+        // Singular / degenerate / non-finite / zero-opacity -> Skip.
+        let bad_cases = [
+            ([0.0, 0.0, 0.0, 0.0, 10.0, 10.0], 100.0, 80.0, full, 1.0),
+            ([1.0, 2.0, 2.0, 4.0, 10.0, 10.0], 100.0, 80.0, full, 1.0),
+            ([1.0, 0.0, 1.0, 1e-5, 10.0, 10.0], 100.0, 80.0, full, 1.0),
+            ([f64::NAN, 0.0, 0.0, 1.0, 10.0, 10.0], 100.0, 80.0, full, 1.0),
+            ([1.0, 0.0, 0.0, 1.0, f64::INFINITY, 10.0], 100.0, 80.0, full, 1.0),
+            ([1.0, 0.0, 0.0, 1.0, 10.0, 10.0], 0.0, 80.0, full, 1.0),
+            ([1.0, 0.0, 0.0, 1.0, 10.0, 10.0], 100.0, -5.0, full, 1.0),
+            ([1.0, 0.0, 0.0, 1.0, 10.0, 10.0], 100.0, 80.0, full, 0.0),
+            ([1.0, 0.0, 0.0, 1.0, 10.0, 10.0], 100.0, 80.0, [f32::NAN, 0.0, 1.0, 1.0], 0.5),
+        ];
+        for (m, w, h, uv_c, op) in bad_cases {
+            assert!(
+                matches!(plan_image_xf_emit(&m, w, h, uv_c, op, (0.0, 0.0), 1.0), ImageXfEmitPlan::Skip),
+                "expected Skip for {m:?} {w}x{h} op={op}"
+            );
+        }
+
+        // Large 12,000 × 9,000 quad factors scale into transform so 1× and 2× both validate.
+        match plan_image_xf_emit(&[1.0, 0.0, 0.0, 1.0, 10.0, 10.0], 12_000.0, 9_000.0, [0.1, 0.1, 0.9, 0.9], 0.8, (0.0, 0.0), 1.0) {
+            ImageXfEmitPlan::TextureXf { transform, w, h, uv_rect, opacity, .. } => {
+                assert!(w <= 8_192.5 && h <= 8_192.5);
+                assert!(validate_texture_xf_at_scale(transform, w, h, uv_rect, opacity, 1.0));
+                assert!(validate_texture_xf_at_scale(transform, w, h, uv_rect, opacity, 2.0));
+            }
+            _ => panic!("expected factored TextureXf for 12,000px quad"),
+        }
+
+        // Translation valid at 1× (20,000 <= 32,768) but invalid at 2× (40,000 > 32,768) -> FallbackPlain.
+        assert!(matches!(
+            plan_image_xf_emit(&[1.0, 0.0, 0.0, 1.0, 20_000.0, 10.0], 100.0, 80.0, [0.1, 0.1, 0.9, 0.9], 0.8, (0.0, 0.0), 1.0),
+            ImageXfEmitPlan::FallbackPlain { .. }
+        ));
+    }
+
+    #[test]
+    fn inline_image_xf_reuses_cached_image_id_across_fresh_arcs() {
+        use officina_text::model::{ImageData, Images};
+        struct InlineTestView {
+            imgs: Images,
+            src1: ImageSource,
+            src2: ImageSource,
+        }
+        impl View for InlineTestView {
+            fn render(&self, ctx: &mut Ctx) {
+                let (s, c) = 25.0_f64.to_radians().sin_cos();
+                emit_image_xf_item(ctx, &self.imgs, &self.src1, &[c, s, -s, c, 80.0, 60.0], 96.0, 64.0, [0.1, 0.1, 0.9, 0.9], 0.7, (0.0, 0.0), 1.0);
+                emit_image_xf_item(ctx, &self.imgs, &self.src2, &[-c, s, -s, -c, 240.0, 90.0], 96.0, 64.0, [0.2, 0.0, 0.8, 1.0], 0.5, (0.0, 0.0), 1.0);
+            }
+        }
+        let raw = crate::editor::tests::png(48, 32);
+        let view = InlineTestView {
+            imgs: Images::default(),
+            src1: ImageSource::Inline(Arc::new(ImageData { bytes: Arc::from(raw.as_slice()), width: 48, height: 32 })),
+            src2: ImageSource::Inline(Arc::new(ImageData { bytes: Arc::from(raw.as_slice()), width: 48, height: 32 })),
+        };
+        let before = crate::pictures::decodes();
+        let (tree, _) = pergola::view::render(&view, pergola::theme::Semantic::LIGHT);
+        let after = crate::pictures::decodes();
+
+        let ids: Vec<u32> = tree
+            .iter()
+            .filter_map(|(_, n)| match n {
+                Node::ImageXf { image, .. } => Some(image.data().id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids.len(), 2, "expected two Node::ImageXf nodes");
+        assert_eq!(ids[0], ids[1], "both transformed placements must share one cached raw ImageId");
+        assert_eq!(after - before, 1, "inline bytes decoded once across fresh Arcs");
     }
 }

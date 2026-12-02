@@ -290,7 +290,9 @@ impl officina_text::diagram::DiagramRenderer for WriteDiagramRenderer {
             page_fill: None,
         };
         let items = officina_diagram::draw::draw_page(&doc, idx, fonts, &opts);
-        let mut opacity_stack: Vec<f32> = Vec::new();
+        let mut opacity_stack: Vec<f32> = Vec::with_capacity(8);
+        let mut media_cache: std::collections::HashMap<officina_diagram::model::MediaId, std::sync::Arc<officina_text::model::ImageData>> =
+            std::collections::HashMap::new();
         let eff_opacity = |stack: &[f32]| -> f32 {
             stack.iter().copied().fold(1.0f32, |acc, v| acc * v.clamp(0.0, 1.0))
         };
@@ -298,7 +300,10 @@ impl officina_text::diagram::DiagramRenderer for WriteDiagramRenderer {
         for item in items {
             match item {
                 officina_diagram::draw::DrawItem::PushGroup { opacity, .. } => {
-                    opacity_stack.push(opacity.clamp(0.0, 1.0));
+                    let op = if opacity.is_finite() { opacity.clamp(0.0, 1.0) } else { 1.0 };
+                    if opacity_stack.len() < 64 {
+                        opacity_stack.push(op);
+                    }
                 }
                 officina_diagram::draw::DrawItem::PopGroup => {
                     let _ = opacity_stack.pop();
@@ -403,28 +408,89 @@ impl officina_text::diagram::DiagramRenderer for WriteDiagramRenderer {
                         }
                     }
                 }
-                officina_diagram::draw::DrawItem::Image { xf, w_pt, h_pt, .. } => {
-                    use officina_text::model::{Dash, PathCmd};
-                    let corner = |ux: f64, uy: f64| {
-                        let px = xf[0] * ux + xf[2] * uy + xf[4];
-                        let py = xf[1] * ux + xf[3] * uy + xf[5];
-                        to_lu(px, py)
-                    };
-                    let c0 = corner(0.0, 0.0);
-                    let c1 = corner(w_pt, 0.0);
-                    let c2 = corner(w_pt, h_pt);
-                    let c3 = corner(0.0, h_pt);
-                    out.push(Item::Path {
-                        cmds: vec![
-                            PathCmd::Move(c0.0, c0.1),
-                            PathCmd::Line(c1.0, c1.1),
-                            PathCmd::Line(c2.0, c2.1),
-                            PathCmd::Line(c3.0, c3.1),
-                            PathCmd::Close,
-                        ],
-                        fill: Some(0xE8ECF0),
-                        line: Some((0x9AA5B1, (LU / 2).max(1), Dash::Solid)),
-                    });
+                officina_diagram::draw::DrawItem::Image { media, xf, w_pt, h_pt, crop, .. } => {
+                    let op = eff_opacity(&opacity_stack);
+                    if !op.is_finite()
+                        || op <= 0.0
+                        || !w_pt.is_finite()
+                        || !h_pt.is_finite()
+                        || w_pt <= 0.0
+                        || h_pt <= 0.0
+                        || !xf.iter().all(|v| v.is_finite())
+                    {
+                        continue;
+                    }
+                    let m = [
+                        xf[0] * scale,
+                        xf[1] * scale,
+                        xf[2] * scale,
+                        xf[3] * scale,
+                        ox + xf[4] * scale,
+                        oy + xf[5] * scale,
+                    ];
+                    if !m.iter().all(|v| v.is_finite()) {
+                        continue;
+                    }
+                    let sx = m[0].hypot(m[1]);
+                    let sy = m[2].hypot(m[3]);
+                    if !sx.is_finite() || !sy.is_finite() || sx <= 1e-9 || sy <= 1e-9 {
+                        continue;
+                    }
+                    let unit_det = (m[0] * m[3] - m[1] * m[2]) / (sx * sy);
+                    if !unit_det.is_finite() || unit_det.abs() < (1.0 / 4096.0) {
+                        continue;
+                    }
+                    let cl = if crop[0].is_finite() { crop[0].clamp(0.0, 0.99) } else { 0.0 };
+                    let ct = if crop[1].is_finite() { crop[1].clamp(0.0, 0.99) } else { 0.0 };
+                    let cr = if crop[2].is_finite() { crop[2].clamp(0.0, 0.99) } else { 0.0 };
+                    let cb = if crop[3].is_finite() { crop[3].clamp(0.0, 0.99) } else { 0.0 };
+                    let u1 = (1.0 - cr).max(cl + 1e-4).min(1.0);
+                    let u0 = cl.min(u1);
+                    let v1 = (1.0 - cb).max(ct + 1e-4).min(1.0);
+                    let v0 = ct.min(v1);
+                    let uv_rect = [u0 as f32, v0 as f32, u1 as f32, v1 as f32];
+                    if let Some(item) = doc.media(media).filter(|mi| !mi.bytes.is_empty()) {
+                        let data = media_cache
+                            .entry(media)
+                            .or_insert_with(|| {
+                                std::sync::Arc::new(officina_text::model::ImageData {
+                                    bytes: std::sync::Arc::from(item.bytes.as_slice()),
+                                    width: item.natural_w,
+                                    height: item.natural_h,
+                                })
+                            })
+                            .clone();
+                        out.push(Item::ImageXf {
+                            source: officina_text::paint::ImageSource::Inline(data),
+                            transform: m,
+                            w: w_pt,
+                            h: h_pt,
+                            uv_rect,
+                            opacity: op,
+                        });
+                    } else {
+                        use officina_text::model::{Dash, PathCmd};
+                        let corner = |ux: f64, uy: f64| {
+                            let px = xf[0] * ux + xf[2] * uy + xf[4];
+                            let py = xf[1] * ux + xf[3] * uy + xf[5];
+                            to_lu(px, py)
+                        };
+                        let c0 = corner(0.0, 0.0);
+                        let c1 = corner(w_pt, 0.0);
+                        let c2 = corner(w_pt, h_pt);
+                        let c3 = corner(0.0, h_pt);
+                        out.push(Item::Path {
+                            cmds: vec![
+                                PathCmd::Move(c0.0, c0.1),
+                                PathCmd::Line(c1.0, c1.1),
+                                PathCmd::Line(c2.0, c2.1),
+                                PathCmd::Line(c3.0, c3.1),
+                                PathCmd::Close,
+                            ],
+                            fill: Some(0xE8ECF0),
+                            line: Some((0x9AA5B1, (LU / 2).max(1), Dash::Solid)),
+                        });
+                    }
                 }
             }
         }

@@ -27,9 +27,17 @@ struct Entry {
     used: u64,
 }
 
+struct InlineEntry {
+    raw: Arc<[u8]>,
+    image: Option<Image>,
+    bytes: usize,
+    used: u64,
+}
+
 #[derive(Default)]
 struct Cache {
     map: HashMap<(usize, u32, u32), Entry>,
+    inline: HashMap<(u64, usize, u32, u32), InlineEntry>,
     bytes: usize,
     tick: u64,
     pub decodes: u64,
@@ -41,13 +49,50 @@ thread_local! {
 
 /// Rounds a drawn size up, so small zoom changes reuse the decode.
 fn bucket(v: f64) -> u32 {
-    let v = v.ceil().max(1.0) as u32;
+    let v = if v.is_finite() { v.ceil().clamp(1.0, 4096.0) as u32 } else { 64 };
     v.div_ceil(64) * 64
+}
+
+fn target_dims(data: &ImageData, w: f64, h: f64) -> (u32, u32) {
+    let bw = bucket(w).min(4096);
+    let bh = bucket(h).min(4096);
+    let tw = if data.width > 0 { bw.min(data.width.max(1)) } else { bw };
+    let th = if data.height > 0 { bh.min(data.height.max(1)) } else { bh };
+    (tw.max(1), th.max(1))
+}
+
+fn evict_lru(c: &mut Cache, incoming: usize) {
+    while c.bytes.saturating_add(incoming) > BUDGET && (!c.map.is_empty() || !c.inline.is_empty()) {
+        let map_min = c.map.iter().min_by_key(|(_, e)| e.used).map(|(&k, e)| (k, e.used));
+        let inline_min = c.inline.iter().min_by_key(|(_, e)| e.used).map(|(&k, e)| (k, e.used));
+        match (map_min, inline_min) {
+            (Some((mk, mu)), Some((ik, iu))) => {
+                if mu <= iu {
+                    if let Some(e) = c.map.remove(&mk) {
+                        c.bytes = c.bytes.saturating_sub(e.bytes);
+                    }
+                } else if let Some(e) = c.inline.remove(&ik) {
+                    c.bytes = c.bytes.saturating_sub(e.bytes);
+                }
+            }
+            (Some((mk, _)), None) => {
+                if let Some(e) = c.map.remove(&mk) {
+                    c.bytes = c.bytes.saturating_sub(e.bytes);
+                }
+            }
+            (None, Some((ik, _))) => {
+                if let Some(e) = c.inline.remove(&ik) {
+                    c.bytes = c.bytes.saturating_sub(e.bytes);
+                }
+            }
+            (None, None) => break,
+        }
+    }
 }
 
 /// `data` decoded for drawing `w` × `h` device pixels; None when it can't be.
 pub fn picture(data: &ImageData, w: f64, h: f64) -> Option<Image> {
-    let target = (bucket(w).min(data.width.max(1)), bucket(h).min(data.height.max(1)));
+    let target = target_dims(data, w, h);
     let key = (Arc::as_ptr(&data.bytes) as *const u8 as usize, target.0, target.1);
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
@@ -60,7 +105,7 @@ pub fn picture(data: &ImageData, w: f64, h: f64) -> Option<Image> {
             }
         }
         if let Some(old) = c.map.remove(&key) {
-            c.bytes -= old.bytes;
+            c.bytes = c.bytes.saturating_sub(old.bytes);
         }
         c.decodes += 1;
         let t = std::time::Instant::now();
@@ -72,13 +117,44 @@ pub fn picture(data: &ImageData, w: f64, h: f64) -> Option<Image> {
         }
         let bytes = image.as_ref().map_or(0, |i| i.data().rgba.len());
         // Make room, least recently used first.
-        while c.bytes + bytes > BUDGET && !c.map.is_empty() {
-            let (&k, _) = c.map.iter().min_by_key(|(_, e)| e.used).expect("not empty");
-            let e = c.map.remove(&k).expect("present");
-            c.bytes -= e.bytes;
-        }
-        c.bytes += bytes;
+        evict_lru(&mut c, bytes);
+        c.bytes = c.bytes.saturating_add(bytes);
         c.map.insert(key, Entry { source: Arc::downgrade(&data.bytes), image: image.clone(), bytes, used: tick });
+        image
+    })
+}
+
+/// Decodes self-contained inline image bytes (such as embedded `.odiagram` raster
+/// media whose `Arc<[u8]>` may be re-created across repaints), caching the raw
+/// decoded `Image` (and its GPU `ImageId`) by content hash + exact byte match.
+pub fn picture_inline(data: &ImageData, w: f64, h: f64) -> Option<Image> {
+    use std::hash::{Hash, Hasher};
+    if data.bytes.is_empty() {
+        return None;
+    }
+    let target = target_dims(data, w, h);
+    let mut hs = std::collections::hash_map::DefaultHasher::new();
+    data.bytes.hash(&mut hs);
+    let key = (hs.finish(), data.bytes.len(), target.0, target.1);
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        c.tick += 1;
+        let tick = c.tick;
+        if let Some(e) = c.inline.get_mut(&key) {
+            if *e.raw == *data.bytes {
+                e.used = tick;
+                return e.image.clone();
+            }
+        }
+        if let Some(old) = c.inline.remove(&key) {
+            c.bytes = c.bytes.saturating_sub(old.bytes);
+        }
+        c.decodes += 1;
+        let image = decode(&data.bytes, target).map(|(w, h, rgba)| Image::new(w, h, rgba));
+        let bytes = image.as_ref().map_or(0, |i| i.data().rgba.len()).saturating_add(data.bytes.len());
+        evict_lru(&mut c, bytes);
+        c.bytes = c.bytes.saturating_add(bytes);
+        c.inline.insert(key, InlineEntry { raw: data.bytes.clone(), image: image.clone(), bytes, used: tick });
         image
     })
 }

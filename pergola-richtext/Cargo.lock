@@ -1235,6 +1235,7 @@ dependencies = [
 name = "pergola-richtext"
 version = "0.1.0"
 dependencies = [
+ "fresco-protocol",
  "navigator-image",
  "officina-core",
  "officina-shapes",

@@ -26,6 +26,8 @@ pub struct SheetSource {
     charts: RefCell<Vec<Option<(ChartKey, Rc<Vec<pergola::Node>>)>>>,
     /// Embedded `.odiagram` floats as drawn, keyed by (sheet, w, h, edits, page, dark).
     diagrams: RefCell<Vec<Option<(DiagramKey, Rc<Vec<pergola::Node>>)>>>,
+    /// Anchored sheet picture floats as drawn, keyed by (sheet, w, h, edits, crop, rotation, len).
+    pictures: RefCell<Vec<Option<(PictureKey, Rc<Vec<pergola::Node>>)>>>,
     /// Slicer and timeline buttons, by (pivot, slicer): (the pivot's hash, buttons).
     slicers: RefCell<std::collections::HashMap<(usize, usize), (u64, Rc<Vec<crate::pivottools::Button>>)>>,
     /// Row sizes with hidden rows zero high, while the sheet hides any, keyed by what
@@ -41,6 +43,7 @@ type ViewKey = (u16, u64, usize, usize, usize, usize, usize, usize, usize, u64);
 type ColViewKey = (u16, u64, usize, usize, usize, u64);
 type ChartKey = (u16, u32, u32, u64, bool, u64);
 type DiagramKey = (u16, u32, u32, u64, u32, bool);
+type PictureKey = (u16, u32, u32, u64, [i32; 4], i32, usize);
 
 impl SheetSource {
     /// The sheet on screen's zoom (1: 100 %): rows, columns and cell text
@@ -51,7 +54,7 @@ impl SheetSource {
     }
 
     pub fn new(doc: Rc<RefCell<Doc>>) -> Self {
-        Self { doc, view: RefCell::new(None), col_view: RefCell::new(None), charts: RefCell::new(Vec::new()), diagrams: RefCell::new(Vec::new()), slicers: RefCell::new(std::collections::HashMap::new()), note_at: std::cell::Cell::new(None) }
+        Self { doc, view: RefCell::new(None), col_view: RefCell::new(None), charts: RefCell::new(Vec::new()), diagrams: RefCell::new(Vec::new()), pictures: RefCell::new(Vec::new()), slicers: RefCell::new(std::collections::HashMap::new()), note_at: std::cell::Cell::new(None) }
     }
 
     /// `f` over the sheet's row sizes as laid out (hidden rows zero high).
@@ -448,6 +451,8 @@ pub const KEY_SHAPE: u64 = 1 << 54;
 pub const KEY_CAMERA: u64 = 1 << 53;
 /// An embedded `.odiagram` vector diagram's float: its index in the workbook's diagrams.
 pub const KEY_DIAGRAM: u64 = 1 << 52;
+/// An anchored raster picture's float: its index in the workbook's pictures.
+pub const KEY_PICTURE: u64 = 1 << 51;
 pub const SLICER_CLEAR: u32 = u32::MAX - 1;
 const SLICER_FRAME: u32 = u32::MAX;
 
@@ -559,6 +564,68 @@ impl SheetSource {
             };
             out.push(pergola::widgets::GridFloat {
                 key: KEY_DIAGRAM | i as u64,
+                at,
+                nodes,
+                movable: true,
+                pressable: false,
+            });
+        }
+        out
+    }
+
+    /// Anchored raster pictures on the current sheet intersecting `view`.
+    fn picture_floats(&self, view: [f64; 4]) -> Vec<pergola::widgets::GridFloat> {
+        let d = self.doc.borrow();
+        let pictures = d.wb.pictures();
+        if pictures.is_empty() {
+            return Vec::new();
+        }
+        let zoom = self.zoom_factor();
+        let mut cache = self.pictures.borrow_mut();
+        cache.resize(pictures.len(), None);
+        let mut out = Vec::new();
+        for (i, pic) in pictures.iter().enumerate() {
+            if pic.anchor.sheet != d.sheet {
+                continue;
+            }
+            let at = self.anchor_px(&pic.anchor);
+            let [x0, y0, w, h] = at;
+            if w < 4.0 || h < 4.0 {
+                continue;
+            }
+            let angle = pic.rotation.rem_euclid(360 * 60_000);
+            let (sin, cos) = match angle {
+                0 => (0.0, 1.0),
+                5_400_000 => (1.0, 0.0),
+                10_800_000 => (0.0, -1.0),
+                16_200_000 => (-1.0, 0.0),
+                _ => (f64::from(angle) / 60_000.0).to_radians().sin_cos(),
+            };
+            let bw = w * cos.abs() + h * sin.abs();
+            let bh = w * sin.abs() + h * cos.abs();
+            let bx = x0 + (w - bw) * 0.5;
+            let by = y0 + (h - bh) * 0.5;
+            if bx > view[0] + view[2] || by > view[1] + view[3] || bx + bw < view[0] || by + bh < view[1] {
+                continue;
+            }
+            let key = (d.sheet, w as u32, h as u32, d.edits, pic.crop, pic.rotation, pic.bytes.len());
+            let nodes = match &cache[i] {
+                Some((k, n)) if *k == key => n.clone(),
+                _ => {
+                    let n = Rc::new(crate::diagram_render::picture_nodes(
+                        &pic.bytes,
+                        pic.crop,
+                        pic.rotation,
+                        w as f32,
+                        h as f32,
+                        zoom,
+                    ));
+                    cache[i] = Some((key, n.clone()));
+                    n
+                }
+            };
+            out.push(pergola::widgets::GridFloat {
+                key: KEY_PICTURE | i as u64,
                 at,
                 nodes,
                 movable: true,
@@ -1438,6 +1505,7 @@ impl GridSource for SheetSource {
         out.extend(self.slicer_floats(view, theme));
         out.extend(self.object_floats(view, theme));
         out.extend(self.diagram_floats(view, theme));
+        out.extend(self.picture_floats(view));
         let d = self.doc.borrow();
         let charts = d.wb.charts();
         if charts.is_empty() {

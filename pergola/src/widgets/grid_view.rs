@@ -601,15 +601,11 @@ pub struct GridFloat {
     pub pressable: bool,
 }
 
-/// `n` moved by (dx, dy): rectangles, text and fills.
+/// `n` moved by `(dx, dy)` from float-local coordinates into parent coordinates
+/// so `Node::to_group` restores float-local coordinates on the wire for every
+/// primitive (`Rect`, `Text`, `Fill`, `Image`, `ImageXf`, `Glyphs`, `Path`).
 fn shift(n: &Node, dx: f32, dy: f32) -> Node {
-    let mv = |r: &Rect| Rect::new(r.x() + dx, r.y() + dy, r.w(), r.h());
-    match n {
-        Node::Rect { rect, fill, radius } => Node::Rect { rect: mv(rect), fill: *fill, radius: *radius },
-        Node::Text { rect, content, style } => Node::Text { rect: mv(rect), content: content.clone(), style: style.clone() },
-        Node::Fill(f) => Node::Fill(std::sync::Arc::new(crate::node::fill_to(f, crate::geom::Point::new(-dx, -dy), 1.0))),
-        other => other.clone(),
-    }
+    n.clone().to_group(crate::geom::Point::new(-dx, -dy), 1.0)
 }
 
 /// Spreadsheet column letters: 0 is A, 25 is Z, 26 is AA.
@@ -5334,5 +5330,28 @@ mod spark_tests {
         let mut n = 0;
         spark_shapes(&sp, 0.0, 0.0, 6.0, 24.0, |_| n += 1);
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn grid_float_shift_preserves_image_and_image_xf_wire_coords() {
+        let img = crate::node::Image::new(2, 2, vec![255u8; 16]);
+        let plain = Node::Image { rect: Rect::new(4.0, 6.0, 40.0, 30.0), image: img.clone() };
+        let xf = Node::ImageXf {
+            image: img,
+            transform: [0.866, 0.5, -0.5, 0.866, 12.0, 18.0],
+            w: 40.0,
+            h: 30.0,
+            uv_rect: [0.1, 0.2, 0.9, 0.8],
+            opacity: 0.7,
+            clip: Some([0.0, 0.0, 100.0, 80.0]),
+        };
+        let (fx, fy) = (250.0f32, 140.0f32);
+        let shifted_plain = shift(&plain, fx, fy);
+        let shifted_xf = shift(&xf, fx, fy);
+        // Simulate `NodeTree::placements` calling `to_group((fx, fy), 1.0)` on children of the float Stack.
+        let wire_plain = shifted_plain.to_group(crate::geom::Point::new(fx, fy), 1.0);
+        let wire_xf = shifted_xf.to_group(crate::geom::Point::new(fx, fy), 1.0);
+        assert_eq!(wire_plain, plain, "Image inside GridFloat must keep float-local coords on the wire");
+        assert_eq!(wire_xf, xf, "ImageXf inside GridFloat must keep float-local transform and clip on the wire");
     }
 }
