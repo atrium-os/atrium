@@ -11,6 +11,7 @@
 
 pub mod cfb;
 pub mod crypt;
+pub mod d2;
 pub mod protect;
 #[cfg(feature = "read")]
 pub mod doc;

@@ -169,9 +169,9 @@ pub fn protect(kind: &str, file: &[u8], password: &str) -> Result<Vec<u8>, crate
 /// it has sandboxed itself. The error is the stderr line's text.
 pub fn unprotect(kind: &str, input: Vec<u8>, password: Option<&str>) -> Result<Vec<u8>, String> {
     use crate::crypt::CryptError;
-    if matches!(kind, "xls" | "doc" | "ppt" | "svg" | "vdx" | "vsd" | "mmd" | "dot" | "drawio" | "puml" | "plantuml") {
+    if matches!(kind, "xls" | "doc" | "ppt" | "svg" | "vdx" | "vsd" | "mmd" | "dot" | "drawio" | "puml" | "plantuml" | "d2") {
         // The binary formats encrypt in their own way (their readers decrypt),
-        // and SVG/VDX/VSD/MMD/DOT/DRAWIO/PUML have no OOXML/ODF container encryption.
+        // and SVG/VDX/VSD/MMD/DOT/DRAWIO/PUML/D2 have no OOXML/ODF container encryption.
         return Ok(input);
     }
     let odf = matches!(kind, "odt" | "ods" | "odp" | "odg");
@@ -224,6 +224,9 @@ mod tests {
         let puml = b"@startuml\n[API] --> [DB]\n@enduml\n".to_vec();
         assert_eq!(unprotect("puml", puml.clone(), None).unwrap(), puml);
         assert_eq!(unprotect("plantuml", puml.clone(), None).unwrap(), puml);
+
+        let d2 = b"direction: right\napi -> db: SQL\n".to_vec();
+        assert_eq!(unprotect("d2", d2.clone(), None).unwrap(), d2);
     }
 
     #[test]

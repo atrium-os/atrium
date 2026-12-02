@@ -548,7 +548,7 @@ impl<'d> PkgWriter<'d> {
             let mut body = format!(
                 "{XML_HEAD}<PageContents xmlns=\"{NS_VISIO_2012}\" xmlns:r=\"{NS_REL}\" xml:space=\"preserve\">"
             );
-            if !p.shapes.is_empty() {
+            if !p.shapes.is_empty() || !p.guides.is_empty() {
                 body.push_str("<Shapes>");
                 let member_rels = collect_member_relationships(&p.shapes);
                 let roots: Vec<ShapeId> = if p.top_level.is_empty() {
@@ -561,6 +561,7 @@ impl<'d> PkgWriter<'d> {
                         self.emit_shape(sh, &p.shapes, &member_rels, &mut p_rels, &mut body, 0);
                     }
                 }
+                self.emit_page_guides(p, &mut body);
                 body.push_str("</Shapes>");
             }
             if !p.connects.is_empty() {
@@ -647,6 +648,91 @@ impl<'d> PkgWriter<'d> {
             emit_opaque_section(sec, out);
         }
         out.push_str("</PageSheet>");
+    }
+
+    fn emit_page_guides(&self, p: &Page, out: &mut String) {
+        if p.guides.is_empty() {
+            return;
+        }
+        let mut used_ids: HashSet<u32> = p.shapes.iter().map(|s| s.id).collect();
+        let mut next_id = p
+            .shapes
+            .iter()
+            .map(|s| s.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+            .max(1);
+        let pw = if p.width_in.is_finite() && p.width_in > 0.0 {
+            p.width_in
+        } else {
+            11.0
+        };
+        let ph = if p.height_in.is_finite() && p.height_in > 0.0 {
+            p.height_in
+        } else {
+            8.5
+        };
+
+        for g in p.guides.iter().take(MAX_GUIDES_PER_PAGE) {
+            if !g.is_finite() {
+                continue;
+            }
+            let sid = if g.id != 0 && !used_ids.contains(&g.id) {
+                g.id
+            } else {
+                while next_id == 0 || used_ids.contains(&next_id) {
+                    next_id = next_id.wrapping_add(1);
+                    if next_id == 0 {
+                        next_id = 1;
+                    }
+                }
+                let allocated = next_id;
+                next_id = next_id.wrapping_add(1);
+                allocated
+            };
+            used_ids.insert(sid);
+
+            let (pin_x, pin_y, width, angle, begin_x, begin_y, end_x, end_y) = match g.axis {
+                GuideAxis::Horizontal => (pw * 0.5, g.pos_in, pw, 0.0, 0.0, g.pos_in, pw, g.pos_in),
+                GuideAxis::Vertical => (
+                    g.pos_in,
+                    ph * 0.5,
+                    ph,
+                    std::f64::consts::FRAC_PI_2,
+                    g.pos_in,
+                    0.0,
+                    g.pos_in,
+                    ph,
+                ),
+            };
+
+            let _ = write!(
+                out,
+                "<Shape ID=\"{sid}\" Type=\"Guide\" Name=\"Guide.{sid}\" NameU=\"Guide.{sid}\">\
+                 <Cell N=\"PinX\" V=\"{}\" U=\"IN\"/>\
+                 <Cell N=\"PinY\" V=\"{}\" U=\"IN\"/>\
+                 <Cell N=\"Width\" V=\"{}\" U=\"IN\"/>\
+                 <Cell N=\"Height\" V=\"0\" U=\"IN\"/>\
+                 <Cell N=\"Angle\" V=\"{}\" U=\"RAD\"/>\
+                 <Cell N=\"BeginX\" V=\"{}\" U=\"IN\"/>\
+                 <Cell N=\"BeginY\" V=\"{}\" U=\"IN\"/>\
+                 <Cell N=\"EndX\" V=\"{}\" U=\"IN\"/>\
+                 <Cell N=\"EndY\" V=\"{}\" U=\"IN\"/>\
+                 <Cell N=\"ObjType\" V=\"4\" U=\"NUM\"/>\
+                 <Section N=\"Geometry\" IX=\"0\"><Cell N=\"NoFill\" V=\"1\"/>\
+                 <Row T=\"InfiniteLine\" IX=\"1\"><Cell N=\"X\" V=\"0\"/><Cell N=\"Y\" V=\"0\"/><Cell N=\"A\" V=\"1\"/><Cell N=\"B\" V=\"0\"/></Row>\
+                 </Section></Shape>",
+                fmt_f64(pin_x),
+                fmt_f64(pin_y),
+                fmt_f64(width),
+                fmt_f64(angle),
+                fmt_f64(begin_x),
+                fmt_f64(begin_y),
+                fmt_f64(end_x),
+                fmt_f64(end_y),
+            );
+        }
     }
 
     fn emit_shape(

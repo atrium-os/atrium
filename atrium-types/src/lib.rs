@@ -139,6 +139,7 @@ pub static TYPES: &[Type] = &[
     t!("text/vnd.mermaid", "Mermaid diagram", Document, ["mmd"], [], [Text]),
     t!("text/vnd.graphviz", "Graphviz DOT diagram", Document, ["dot"], [], [Text]),
     t!("text/x-plantuml", "PlantUML diagram", Document, ["puml", "plantuml"], [], [Text]),
+    t!("text/x-d2", "D2 diagram", Document, ["d2"], [], [Text]),
     t!("application/msword", "Word 97 document", Document, ["doc"], [], [Bytes(&[(0, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")])]),
     t!("application/vnd.ms-excel", "Excel 97 spreadsheet", Spreadsheet, ["xls"], [], [Bytes(&[(0, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")])]),
     t!("application/rtf", "Rich text", Document, ["rtf"], [TextStarts(&["{\\rtf"])], []),
@@ -497,9 +498,21 @@ mod tests {
         assert!(!matches!(detect("flow.plantuml", b"PK\x03\x04\x14\0"), Detected::Known(_)));
         assert!(!matches!(detect("arch.puml", b"\x89PNG\r\n\x1a\n"), Detected::Known(_)));
         assert_eq!(by_mime("text/x-plantuml").map(|t| t.family), Some(Family::Document));
-        // Plain text bytes without .mmd/.dot/.puml extension still detect as text/plain.
+
+        // D2 (.d2): confirmed by valid UTF-8 text, rejected on binary/NUL/invalid UTF-8.
+        assert_eq!(mime(detect("arch.d2", b"direction: right\napi -> db: SQL\n")), "text/x-d2");
+        assert_eq!(mime(detect("ARCH.D2", b"vpc: { subnet -> app }\n")), "text/x-d2");
+        assert!(!matches!(detect("arch.d2", b"\x00\x01\x02\x03"), Detected::Known(_)));
+        assert!(!matches!(detect("arch.d2", b"api -> db\0\n"), Detected::Known(_)));
+        assert!(!matches!(detect("arch.d2", b"\xff\xfeinvalid"), Detected::Known(_)));
+        assert!(!matches!(detect("arch.d2", b"PK\x03\x04\x14\0"), Detected::Known(_)));
+        assert!(!matches!(detect("arch.d2", b"\x89PNG\r\n\x1a\n"), Detected::Known(_)));
+        assert_eq!(by_mime("text/x-d2").map(|t| t.family), Some(Family::Document));
+
+        // Plain text bytes without .mmd/.dot/.puml/.d2 extension still detect as text/plain.
         assert_eq!(mime(detect("README", b"flowchart TD\n  A --> B\n")), "text/plain");
         assert_eq!(mime(detect("README", b"@startuml\nA --> B\n@enduml\n")), "text/plain");
+        assert_eq!(mime(detect("README", b"direction: right\napi -> db\n")), "text/plain");
     }
 
     #[test]

@@ -1302,9 +1302,20 @@ impl<'a> ReaderCtx<'a> {
 
         let mut used_ids = HashSet::new();
         let mut next_fallback_id = 1u32;
+        let mut used_guide_ids = HashSet::new();
+        let mut next_guide_id = 1u32;
         let mut shape_count = 0usize;
         if let Some(shapes_el) = root.child("Shapes") {
             for sh_el in shapes_el.children("Shape") {
+                if sh_el.attr("Type") == Some("Guide") {
+                    self.parse_guide_shape(
+                        sh_el,
+                        page,
+                        &mut used_guide_ids,
+                        &mut next_guide_id,
+                    )?;
+                    continue;
+                }
                 let sid = self.parse_shape_tree(
                     sh_el,
                     &part_rels,
@@ -1345,6 +1356,161 @@ impl<'a> ReaderCtx<'a> {
                 });
             }
         }
+        Ok(())
+    }
+
+    /// Parses a top-level `[MS-VSDX]` `<Shape Type="Guide">` into `page.guides`
+    /// without adding it as a visible 2D/1D shape.
+    fn parse_guide_shape(
+        &mut self,
+        el: &NsEl,
+        page: &mut Page,
+        used_guide_ids: &mut HashSet<u32>,
+        next_guide_id: &mut u32,
+    ) -> Result<(), VsdxError> {
+        if page.guides.len() >= MAX_GUIDES_PER_PAGE {
+            return Err(VsdxError::Limit("exceeds MAX_GUIDES_PER_PAGE".into()));
+        }
+
+        let raw_id = el.attr("ID").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+        let mut pin_x: Option<f64> = None;
+        let mut pin_y: Option<f64> = None;
+        let mut begin_x: Option<f64> = None;
+        let mut begin_y: Option<f64> = None;
+        let mut end_x: Option<f64> = None;
+        let mut end_y: Option<f64> = None;
+        let mut angle: Option<(f64, Unit)> = None;
+
+        for cell_el in el.children("Cell") {
+            let Some((cname, cell)) = parse_cell(cell_el, &mut self.loaded.report)? else {
+                continue;
+            };
+            let parse_coord = |c: &Cell, label: &str| -> Result<Option<f64>, VsdxError> {
+                match &c.val {
+                    CellVal::Empty => Ok(None),
+                    _ => match c.val.as_f64() {
+                        Some(v) if v.is_finite() => Ok(Some(v)),
+                        _ => Err(VsdxError::Bad(format!(
+                            "invalid or non-finite {label} on Guide shape"
+                        ))),
+                    },
+                }
+            };
+            match cname.as_str() {
+                "PinX" => pin_x = parse_coord(&cell, "PinX")?,
+                "PinY" => pin_y = parse_coord(&cell, "PinY")?,
+                "BeginX" => begin_x = parse_coord(&cell, "BeginX")?,
+                "BeginY" => begin_y = parse_coord(&cell, "BeginY")?,
+                "EndX" => end_x = parse_coord(&cell, "EndX")?,
+                "EndY" => end_y = parse_coord(&cell, "EndY")?,
+                "Angle" => {
+                    if let Some(v) = parse_coord(&cell, "Angle")? {
+                        angle = Some((v, cell.unit));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Optional `<Section N="Geometry">` `<Row T="InfiniteLine">` fallback.
+        let mut inf_line: Option<(f64, f64, f64, f64)> = None;
+        for sec_el in el.children("Section") {
+            if sec_el.attr("N") == Some("Geometry") {
+                for row_el in sec_el.children("Row") {
+                    if row_el.attr("T") == Some("InfiniteLine") {
+                        let (mut rx, mut ry, mut ra, mut rb) = (None, None, None, None);
+                        for cell_el in row_el.children("Cell") {
+                            if let Some((cn, cell)) = parse_cell(cell_el, &mut self.loaded.report)? {
+                                match cn.as_str() {
+                                    "X" => rx = cell.val.as_f64(),
+                                    "Y" => ry = cell.val.as_f64(),
+                                    "A" => ra = cell.val.as_f64(),
+                                    "B" => rb = cell.val.as_f64(),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        if let (Some(x), Some(y), Some(a), Some(b)) = (rx, ry, ra, rb) {
+                            inf_line = Some((x, y, a, b));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Determine orientation and position:
+        // 1. Begin/End segment (`BeginX==EndX` -> Vertical, `BeginY==EndY` -> Horizontal).
+        // 2. `Angle` (`|sin(a)| > |cos(a)|` -> Vertical, else Horizontal).
+        // 3. `InfiniteLine` direction vector.
+        // 4. `PinX` / `PinY` fallback.
+        let resolved: Option<(GuideAxis, f64)> =
+            if let (Some(bx), Some(by), Some(ex), Some(ey)) = (begin_x, begin_y, end_x, end_y) {
+                let dx = (ex - bx).abs();
+                let dy = (ey - by).abs();
+                if dx <= 1e-6 && dy > 1e-6 {
+                    Some((GuideAxis::Vertical, pin_x.unwrap_or(bx)))
+                } else if dy <= 1e-6 && dx > 1e-6 {
+                    Some((GuideAxis::Horizontal, pin_y.unwrap_or(by)))
+                } else if dy > dx + 1e-6 {
+                    Some((GuideAxis::Vertical, pin_x.unwrap_or((bx + ex) * 0.5)))
+                } else if dx > dy + 1e-6 {
+                    Some((GuideAxis::Horizontal, pin_y.unwrap_or((by + ey) * 0.5)))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+        let resolved = resolved.or_else(|| {
+            let (raw_a, unit) = angle?;
+            let rad = if unit == Unit::Deg && raw_a.abs() > std::f64::consts::TAU {
+                raw_a.to_radians()
+            } else {
+                raw_a
+            };
+            if rad.sin().abs() > rad.cos().abs() {
+                pin_x.or(begin_x).or(end_x).map(|x| (GuideAxis::Vertical, x))
+            } else {
+                pin_y.or(begin_y).or(end_y).map(|y| (GuideAxis::Horizontal, y))
+            }
+        });
+
+        let resolved = resolved.or_else(|| {
+            let (x, y, a, b) = inf_line?;
+            let dx = (a - x).abs();
+            let dy = (b - y).abs();
+            if dx <= 1e-6 && dy > 1e-6 {
+                Some((GuideAxis::Vertical, pin_x.unwrap_or(x)))
+            } else if dy <= 1e-6 && dx > 1e-6 {
+                Some((GuideAxis::Horizontal, pin_y.unwrap_or(y)))
+            } else {
+                None
+            }
+        });
+
+        let resolved = resolved.or_else(|| {
+            if let (Some(x), None) = (pin_x, pin_y) {
+                Some((GuideAxis::Vertical, x))
+            } else if let Some(y) = pin_y {
+                Some((GuideAxis::Horizontal, y))
+            } else {
+                pin_x.map(|x| (GuideAxis::Vertical, x))
+            }
+        });
+
+        let Some((axis, pos_in)) = resolved else {
+            self.loaded
+                .report
+                .note(Kind::Dropped, "Guide shape without coordinates skipped");
+            return Ok(());
+        };
+        if !pos_in.is_finite() {
+            return Err(VsdxError::Bad("non-finite Guide coordinate".into()));
+        }
+
+        let id = alloc_unique_shape_id(raw_id, used_guide_ids, next_guide_id);
+        page.guides.push(Guide { id, axis, pos_in });
         Ok(())
     }
 
@@ -5171,5 +5337,97 @@ mod tests {
             rt_s1.cells.get("FillForegnd").and_then(|c| c.formula.as_deref()),
             Some("THEMEGUARD(THEMEVAL(\"FillColor\"))")
         );
+    }
+
+    #[test]
+    fn guide_shapes_round_trip_and_hostile_bounds() {
+        // 1. Model -> .vsdx -> Model lossless round-trip for horizontal & vertical guides.
+        let mut doc = Diagram::new();
+        let mut page = Page::new(1, "Guides");
+        page.width_in = 11.0;
+        page.height_in = 8.5;
+        let box_s = Shape::new_rect(1, 2.0, 2.0, 2.0, 1.0);
+        page.add_shape(box_s);
+        page.guides.push(Guide { id: 10, axis: GuideAxis::Horizontal, pos_in: 4.25 });
+        page.guides.push(Guide { id: 11, axis: GuideAxis::Vertical, pos_in: 3.5 });
+        page.guides.push(Guide { id: 1, axis: GuideAxis::Horizontal, pos_in: 1.75 }); // collides with shape ID 1 -> auto-reassigned on write
+        doc.pages = vec![page];
+
+        let vsdx_bytes = write(&doc, Vec::new()).expect("write vsdx with guides");
+        let (rt, _) = read(&vsdx_bytes).expect("read vsdx with guides");
+        assert_eq!(rt.pages[0].shapes.len(), 1, "guides must not double-emit as visible shapes");
+        assert_eq!(rt.pages[0].top_level.len(), 1);
+        assert_eq!(rt.pages[0].guides.len(), 3);
+        assert_eq!(rt.pages[0].guides[0].axis, GuideAxis::Horizontal);
+        assert!((rt.pages[0].guides[0].pos_in - 4.25).abs() < 1e-6);
+        assert_eq!(rt.pages[0].guides[1].axis, GuideAxis::Vertical);
+        assert!((rt.pages[0].guides[1].pos_in - 3.5).abs() < 1e-6);
+        assert_eq!(rt.pages[0].guides[2].axis, GuideAxis::Horizontal);
+        assert!((rt.pages[0].guides[2].pos_in - 1.75).abs() < 1e-6);
+
+        // 2. Angle-only + PinX/PinY-only Guide shapes (as emitted by Visio).
+        let build_pkg = |shapes_xml: &str| -> Vec<u8> {
+            let mut zw = crate::zip::ZipWriter::new(Vec::new());
+            zw.add_stored(
+                "[Content_Types].xml",
+                br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/visio/document.xml" ContentType="application/vnd.ms-visio.drawing.main+xml"/><Override PartName="/visio/pages/pages.xml" ContentType="application/vnd.ms-visio.pages+xml"/><Override PartName="/visio/pages/page1.xml" ContentType="application/vnd.ms-visio.page+xml"/></Types>"#,
+            ).unwrap();
+            zw.add_stored(
+                "_rels/.rels",
+                br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/document" Target="visio/document.xml"/></Relationships>"#,
+            ).unwrap();
+            zw.add_stored(
+                "visio/document.xml",
+                br#"<?xml version="1.0" encoding="UTF-8"?><VisioDocument xmlns="http://schemas.microsoft.com/office/visio/2012/main"/>"#,
+            ).unwrap();
+            zw.add_stored(
+                "visio/_rels/document.xml.rels",
+                br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/pages" Target="pages/pages.xml"/></Relationships>"#,
+            ).unwrap();
+            zw.add_stored(
+                "visio/pages/pages.xml",
+                br#"<?xml version="1.0" encoding="UTF-8"?><Pages xmlns="http://schemas.microsoft.com/office/visio/2012/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><Page ID="1" Name="P1"><Rel r:id="rId1"/></Page></Pages>"#,
+            ).unwrap();
+            zw.add_stored(
+                "visio/pages/_rels/pages.xml.rels",
+                br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/page" Target="page1.xml"/></Relationships>"#,
+            ).unwrap();
+            let page_xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><PageContents xmlns="http://schemas.microsoft.com/office/visio/2012/main"><Shapes>{shapes_xml}</Shapes></PageContents>"#
+            );
+            zw.add_stored("visio/pages/page1.xml", page_xml.as_bytes()).unwrap();
+            zw.finish().unwrap()
+        };
+
+        let visio_guides = build_pkg(
+            r#"<Shape ID="5" Type="Guide"><Cell N="PinX" V="2.75" U="IN"/><Cell N="PinY" V="4.0" U="IN"/><Cell N="Angle" V="1.5707963267948966" U="RAD"/></Shape>
+               <Shape ID="6" Type="Guide"><Cell N="PinX" V="5.0" U="IN"/><Cell N="PinY" V="6.25" U="IN"/><Cell N="Angle" V="0" U="RAD"/></Shape>"#,
+        );
+        let (parsed, _) = read(&visio_guides).expect("read angle-based guides");
+        assert!(parsed.pages[0].shapes.is_empty());
+        assert_eq!(parsed.pages[0].guides.len(), 2);
+        assert_eq!(parsed.pages[0].guides[0], Guide { id: 5, axis: GuideAxis::Vertical, pos_in: 2.75 });
+        assert_eq!(parsed.pages[0].guides[1], Guide { id: 6, axis: GuideAxis::Horizontal, pos_in: 6.25 });
+
+        // 3. Hostile NaN / Inf guide coordinates rejected cleanly.
+        let nan_pkg = build_pkg(
+            r#"<Shape ID="1" Type="Guide"><Cell N="PinX" V="NaN" U="IN"/><Cell N="Angle" V="1.5707963267948966"/></Shape>"#,
+        );
+        assert!(read(&nan_pkg).is_err(), "NaN guide coordinate must be rejected");
+
+        let inf_pkg = build_pkg(
+            r#"<Shape ID="1" Type="Guide"><Cell N="BeginX" V="0"/><Cell N="BeginY" V="Inf"/><Cell N="EndX" V="11"/><Cell N="EndY" V="Inf"/></Shape>"#,
+        );
+        assert!(read(&inf_pkg).is_err(), "Inf guide coordinate must be rejected");
+
+        // 4. Hostile > MAX_GUIDES_PER_PAGE bomb rejected cleanly.
+        let mut bomb = String::new();
+        for i in 1..=(MAX_GUIDES_PER_PAGE + 1) {
+            bomb.push_str(&format!(
+                r#"<Shape ID="{i}" Type="Guide"><Cell N="PinY" V="1.0"/><Cell N="Angle" V="0"/></Shape>"#
+            ));
+        }
+        let bomb_pkg = build_pkg(&bomb);
+        assert!(matches!(read(&bomb_pkg), Err(VsdxError::Limit(_))), "> MAX_GUIDES_PER_PAGE must be rejected");
     }
 }

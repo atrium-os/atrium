@@ -537,8 +537,37 @@ fn main() {
                 }
             }
         }
+        "d2" => {
+            match officina_convert::d2::read(&input).map_err(|e| e.to_string()) {
+                Ok((doc, loaded)) => {
+                    let bytes = match officina_diagram::native::write_diagram(&doc, None) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            eprintln!("error\t{e}");
+                            std::process::exit(1);
+                        }
+                    };
+                    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+                    if let Err(e) = out.write_all(&bytes).and_then(|()| out.flush()) {
+                        eprintln!("error\t{e}");
+                        std::process::exit(1);
+                    }
+                    for l in loaded.report.lines() {
+                        eprintln!("note\t{l}");
+                    }
+                    eprintln!(
+                        "stats\tpages {}\tshapes {}\tnodes {}\tedges {}",
+                        loaded.pages, loaded.shapes, loaded.nodes, loaded.edges
+                    );
+                }
+                Err(e) => {
+                    eprintln!("error\t{e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         _ => {
-            eprintln!("error\tusage: officina-convert xlsx|xls|ods|docx|dotx|doc|odt|rtf|pptx|ppt|odp|vsdx|vssx|vstx|vsdm|vssm|vstm|odg|vdx|vsd|svg|mmd|dot|drawio|puml|plantuml < in > out");
+            eprintln!("error\tusage: officina-convert xlsx|xls|ods|docx|dotx|doc|odt|rtf|pptx|ppt|odp|vsdx|vssx|vstx|vsdm|vssm|vstm|odg|vdx|vsd|svg|mmd|dot|drawio|puml|plantuml|d2 < in > out");
             std::process::exit(2);
         }
     }
