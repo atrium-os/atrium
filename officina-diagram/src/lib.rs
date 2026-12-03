@@ -7,6 +7,7 @@ pub mod boolean;
 pub mod code_export;
 pub mod comments;
 pub mod containers;
+pub mod diff;
 pub mod dimension;
 pub mod draw;
 pub mod geom;
@@ -15,6 +16,7 @@ pub mod hyperlinks;
 pub mod journal;
 pub mod jumps;
 pub mod layout;
+pub mod legend;
 pub mod masters;
 pub mod model;
 pub mod native;
@@ -33,6 +35,11 @@ pub mod themes;
 pub mod units;
 pub mod validate;
 
+pub use diff::{
+    diff_diagrams, diff_summary_markdown, page_diff_highlights, ChangeKind, DiagramDiff,
+    DiffHighlight, PageDiffSummary, ShapeChangeDetail, ShapeDiff, MAX_DIFF_ENTRIES,
+    MAX_DIFF_MD_BYTES,
+};
 pub use guides::{
     add_guide_ops, clear_guides_ops, compute_smart_guides, move_guide_ops, remove_guide_ops,
     GuideLine, SmartSnapResult, MAX_GUIDE_CANDIDATES,
@@ -40,6 +47,10 @@ pub use guides::{
 pub use hyperlinks::{
     clear_shape_hyperlink_ops, is_safe_external_url, resolve_hyperlink, set_shape_hyperlink_ops,
     HyperlinkTarget, MAX_HYPERLINK_BYTES,
+};
+pub use legend::{
+    generate_bom_table_ops, generate_legend_ops, CELL_BOM_TAG, CELL_LEGEND_TAG, MAX_BOM_ROWS,
+    MAX_LEGEND_ITEMS,
 };
 pub use masters::{
     create_master_from_selection_ops, diagram_to_stencil, extract_document_stencil,
