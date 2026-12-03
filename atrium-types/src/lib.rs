@@ -140,6 +140,7 @@ pub static TYPES: &[Type] = &[
     t!("text/vnd.graphviz", "Graphviz DOT diagram", Document, ["dot"], [], [Text]),
     t!("text/x-plantuml", "PlantUML diagram", Document, ["puml", "plantuml"], [], [Text]),
     t!("text/x-d2", "D2 diagram", Document, ["d2"], [], [Text]),
+    t!("application/vnd.excalidraw+json", "Excalidraw diagram", Document, ["excalidraw"], [], [TextHas("\"excalidraw\"")]),
     t!("application/msword", "Word 97 document", Document, ["doc"], [], [Bytes(&[(0, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")])]),
     t!("application/vnd.ms-excel", "Excel 97 spreadsheet", Spreadsheet, ["xls"], [], [Bytes(&[(0, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")])]),
     t!("application/rtf", "Rich text", Document, ["rtf"], [TextStarts(&["{\\rtf"])], []),
@@ -509,10 +510,22 @@ mod tests {
         assert!(!matches!(detect("arch.d2", b"\x89PNG\r\n\x1a\n"), Detected::Known(_)));
         assert_eq!(by_mime("text/x-d2").map(|t| t.family), Some(Family::Document));
 
-        // Plain text bytes without .mmd/.dot/.puml/.d2 extension still detect as text/plain.
+        // Excalidraw (.excalidraw): confirmed by JSON text containing "excalidraw", rejected otherwise.
+        let exc_head = br#"{"type":"excalidraw","version":2,"source":"atrium-diagram","elements":[]}"#;
+        assert_eq!(mime(detect("arch.excalidraw", exc_head)), "application/vnd.excalidraw+json");
+        assert_eq!(mime(detect("ARCH.EXCALIDRAW", br#"{ "type": "Excalidraw", "elements": [] }"#)), "application/vnd.excalidraw+json");
+        assert!(!matches!(detect("arch.excalidraw", br#"{"type":"other","elements":[]}"#), Detected::Known(_)));
+        assert!(!matches!(detect("arch.excalidraw", b"PK\x03\x04\x14\0"), Detected::Known(_)));
+        assert!(!matches!(detect("arch.excalidraw", b"\x89PNG\r\n\x1a\n"), Detected::Known(_)));
+        assert!(!matches!(detect("arch.excalidraw", b"\xff\xfeinvalid"), Detected::Known(_)));
+        assert!(!matches!(detect("arch.excalidraw", b"{\"type\":\"excalidraw\"\x00}"), Detected::Known(_)));
+        assert_eq!(by_mime("application/vnd.excalidraw+json").map(|t| t.family), Some(Family::Document));
+
+        // Plain text bytes without .mmd/.dot/.puml/.d2/.excalidraw extension still detect as text/plain.
         assert_eq!(mime(detect("README", b"flowchart TD\n  A --> B\n")), "text/plain");
         assert_eq!(mime(detect("README", b"@startuml\nA --> B\n@enduml\n")), "text/plain");
         assert_eq!(mime(detect("README", b"direction: right\napi -> db\n")), "text/plain");
+        assert_eq!(mime(detect("README", exc_head)), "text/plain");
     }
 
     #[test]

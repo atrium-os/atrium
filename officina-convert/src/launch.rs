@@ -169,9 +169,9 @@ pub fn protect(kind: &str, file: &[u8], password: &str) -> Result<Vec<u8>, crate
 /// it has sandboxed itself. The error is the stderr line's text.
 pub fn unprotect(kind: &str, input: Vec<u8>, password: Option<&str>) -> Result<Vec<u8>, String> {
     use crate::crypt::CryptError;
-    if matches!(kind, "xls" | "doc" | "ppt" | "svg" | "vdx" | "vsd" | "mmd" | "dot" | "drawio" | "puml" | "plantuml" | "d2") {
+    if matches!(kind, "xls" | "doc" | "ppt" | "svg" | "vdx" | "vsd" | "mmd" | "dot" | "drawio" | "puml" | "plantuml" | "d2" | "excalidraw") {
         // The binary formats encrypt in their own way (their readers decrypt),
-        // and SVG/VDX/VSD/MMD/DOT/DRAWIO/PUML/D2 have no OOXML/ODF container encryption.
+        // and SVG/VDX/VSD/MMD/DOT/DRAWIO/PUML/D2/EXCALIDRAW have no OOXML/ODF container encryption.
         return Ok(input);
     }
     let odf = matches!(kind, "odt" | "ods" | "odp" | "odg");
@@ -227,6 +227,9 @@ mod tests {
 
         let d2 = b"direction: right\napi -> db: SQL\n".to_vec();
         assert_eq!(unprotect("d2", d2.clone(), None).unwrap(), d2);
+
+        let excalidraw = br#"{"type":"excalidraw","version":2,"elements":[]}"#.to_vec();
+        assert_eq!(unprotect("excalidraw", excalidraw.clone(), None).unwrap(), excalidraw);
     }
 
     #[test]
