@@ -44,8 +44,9 @@ The long-form references are:
   it does not need.
 - **IPC**: Aqueduct (envelope + class registry + CAS payloads). **Graphics**:
   Fresco (retained-mode, content-addressed scenegraph) served by `frescod`;
-  apps build UI with Pergola. **Shell**: Forum (`forum-wm`, `forum-bar`,
-  `forum-dock`, ...).
+  apps build UI with Pergola and share OS-wide desktop chrome via `atrium-chrome`
+  ([docs/design/atrium-visual-language.md](docs/design/atrium-visual-language.md)
+  §17). **Shell**: Forum (`forum-wm`, `forum-bar`, `forum-dock`, ...).
 - Treat every client of a service as hostile. Wire formats have one profile:
   the hostile one.
 
@@ -180,6 +181,12 @@ thread checks them too.
   service that can't get the directory keeps that data in memory only.
 - Reuse the shared helper (fd passing is `atrium-fdpass`; peer uid,
   framing, hex) instead of writing a new one.
+- GUI apps use `atrium-chrome` (`AppMark`, `HeaderBar`/`CapsuleTabs`,
+  `InspectorShell`, `StatusBar`/`ZoomStatusBar`, `CommandPalette`), verified
+  `pergola::widgets::phosphor::*` icons, Semantic theme tokens, and `<= 1`
+  `accent_fill` CTA per window per
+  [docs/design/atrium-visual-language.md](docs/design/atrium-visual-language.md)
+  §17.
 - Every `unsafe` block has a `SAFETY:` comment saying why it holds.
 - A comment states the invariant, not the history; history goes in the
   commit message.

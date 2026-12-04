@@ -33,6 +33,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "atrium-chrome"
+version = "0.1.0"
+dependencies = [
+ "pergola",
+]
+
+[[package]]
 name = "atrium-colr"
 version = "0.1.0"
 dependencies = [
@@ -650,6 +657,7 @@ dependencies = [
 name = "officina-chrome"
 version = "0.1.0"
 dependencies = [
+ "atrium-chrome",
  "officina-core",
  "pergola",
 ]

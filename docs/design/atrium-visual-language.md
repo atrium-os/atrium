@@ -653,6 +653,53 @@ the same sheet is rendered by Pergola through frescod and compared with it.
 
 ---
 
+## §17. Atrium App Chrome Standard (`atrium-chrome`)
+
+All Atrium GUI applications share one architectural chrome grammar provided by the
+`atrium-chrome` crate (strictly dependent on `pergola` only, MIT OR Apache-2.0):
+
+- **Brand identity (`AppMark`):** Far-left `22×22` deep-teal architectural emblem (`brand_bg` +
+  `brand_border` + `2 px` left `brand_fg` bar + `14 pt` Phosphor glyph + tooltip), followed by a
+  truncated title (`13 pt` Medium) that shrinks or omits cleanly before encroaching on the center
+  slot.
+- **Single-tier header (`HeaderBar`):** Standard `38 px` (`36 px` compact) `bg_surface` header
+  with `1 px border_default` bottom hairline for everyday desktop apps (PDF, Calendar, Mail,
+  Files, Media Player, Settings, Navigator):
+  - *Left:* `AppMark` + title + optional divider + `QuickAccessBar` / custom nav controls.
+  - *Center:* Either a centered `24 px` Architectural Stone **`CapsuleTabs`** mode switcher
+    (`bg_surface` track, `1 px border_default`, `radius-sm`, active `bg_elevated` pill with
+    `border_control`, `accent_fg` Medium label, and `14×2 px` `accent_mark` bottom micro-bar;
+    contextual tabs in `accent_bg`/`accent_mark`) OR a centered custom slot (breadcrumb bar,
+    address bar, search bar) — strictly centered at `1280 px` and clamped with zero overlap at
+    `1024 px`.
+  - *Right:* Optional `Search…` Command Palette pill (collapses to icon when narrow), Inspector
+    toggle (`SIDEBAR_SIMPLE`), compact icon actions, and at most **one** `PrimaryCta`.
+- **Two-tier ribbon (`OfficinaRibbon`):** Document authoring suites (`atrium-write`,
+  `atrium-sheets`, `atrium-slides`, `atrium-diagram`) use `officina-chrome::OfficinaRibbon`
+  (`32 px` Tier 1 delegating `AppMark` + `CapsuleTabs` to `atrium-chrome`, plus foldable `40 px`
+  Tier 2 action strip).
+- **Right inspector (`InspectorShell`):** Standardized `248 px` `bg_surface` pane with `32 px`
+  tabbed header + `×` close, `ScrollView` body, and collapsible `InspectorSection` headers (`11 pt`
+  uppercase Semibold, `FlexStyle { free: true }` around composite header nodes).
+- **Bottom status bar (`StatusBar` / `ZoomStatusBar`):** `28 px` (`26 px` compact) `bg_surface`
+  bar with `1 px border_default` top hairline, quiet left status readout, optional monochrome
+  `StatusToggle`s (`accent_bg` + `accent_fg` when active), and — for document/canvas viewers — the
+  interactive Zoom HUD (`−`, `Slider`, `+`, `100% ▾` `Side::Above` presets, `Fit`).
+- **Command Palette (`CommandPalette<Cmd>`):** Universal `Ctrl+Shift+P` / `Cmd+Shift+P` fuzzy
+  command overlay (`palette_trigger_hit`) with `scrim` backdrop, scrolling visible window, and
+  stable row `NodeId`s. Apps intercept open-palette navigation keys before `TextField` swallows
+  arrows.
+- **Restraint & performance budgets:**
+  - **At most 1 solid `accent_fill` CTA per window** (0 when no primary action is warranted;
+    never use `accent_fill` on active tabs, status bars, or selection rows).
+  - **Phosphor icon pinning:** Use verified `pergola::widgets::phosphor::*` codepoints only (no
+    per-app icon shims, no unverified PUA literals).
+  - **Chrome atlas & op budgets:** Keep persistent chrome under `600` scene ops and strictly
+    within `<= 7` font atlas pages (`ICONS` 14/16/20, `SANS` 11/13/15, `MONO` 13 — no `10 pt`
+    chrome Sans).
+
+---
+
 ## Revision log
 
 **Rev. 1 — 2026-08-07 — dense-shell reconciliation.** Trigger: the

@@ -1,0 +1,47 @@
+//! # `atrium-chrome` — Shared Atrium Desktop App Chrome
+//!
+//! OS-wide Atrium Signature chrome widgets shared by every Atrium GUI
+//! application (both single-tier desktop apps such as PDF, Calendar, Mail,
+//! Files, Media Player, Settings, and Navigator, and 2-tier authoring suites
+//! via `officina-chrome`).
+//!
+//! ## Hard Dependency Boundary
+//! Depends **strictly** on `pergola` — zero `officina-core`, zero format
+//! parsers, zero network/IPC crates.
+//!
+//! ## Modules
+//! - [`header`]: [`AppMark`], [`CapsuleTab`], [`CapsuleTabs`], [`QuickAction`]
+//!   (alias [`QuickAccessAction`]), [`QuickAccessBar`], [`PrimaryCta`], and
+//!   [`HeaderBar`] (`38 px` default / `36 px` compact single-tier desktop
+//!   header).
+//! - [`inspector`]: [`InspectorShell`] (alias [`InspectorTabs`]),
+//!   [`InspectorState`], [`InspectorTab`], and [`InspectorSection`].
+//! - [`status_bar`]: [`StatusBar`] (quiet left/right status bar for non-zoom
+//!   apps), [`ZoomStatusBar`], [`ZoomState`], [`ZoomAction`], and
+//!   [`StatusToggle`].
+//! - [`command_palette`]: [`CommandPalette`], [`CommandPaletteState`],
+//!   [`PaletteEntry`], [`palette_trigger_hit`], and [`fuzzy_score`].
+
+pub mod command_palette;
+pub mod header;
+pub mod inspector;
+pub mod status_bar;
+
+pub use command_palette::{
+    fuzzy_score, palette_trigger_hit, CommandPalette, CommandPaletteState, PaletteEntry,
+    DEFAULT_MAX_VISIBLE, MAX_QUERY_CHARS,
+};
+pub use header::{
+    render_palette_trigger, truncate_to_width, AppMark, CapsuleTab, CapsuleTabs, HeaderBar,
+    PrimaryCta, QuickAccessAction, QuickAccessBar, QuickAction, APP_MARK_BAR_W, APP_MARK_RADIUS,
+    APP_MARK_SIZE, CAPSULE_H, CAPSULE_MIN_GAP, HEADER_BAR_COMPACT_H, HEADER_BAR_H, HEADER_BTN_GAP,
+    HEADER_BTN_SIZE, SEARCH_PILL_W,
+};
+pub use inspector::{
+    InspectorSection, InspectorShell, InspectorState, InspectorTab, InspectorTabs,
+    INSPECTOR_HEADER_H, INSPECTOR_WIDTH,
+};
+pub use status_bar::{
+    StatusBar, StatusToggle, ZoomAction, ZoomState, ZoomStatusBar, DEFAULT_ZOOM_PRESETS,
+    STATUS_BAR_COMPACT_H, STATUS_BAR_H,
+};

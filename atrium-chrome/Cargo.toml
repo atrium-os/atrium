@@ -1,0 +1,14 @@
+[package]
+name = "atrium-chrome"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Shared Atrium OS desktop app chrome: AppMark, HeaderBar, CapsuleTabs, QuickAccessBar, PrimaryCta, InspectorShell, StatusBar, ZoomStatusBar, and CommandPalette."
+
+[lib]
+name = "atrium_chrome"
+path = "src/lib.rs"
+
+[dependencies]
+pergola = { path = "../pergola" }

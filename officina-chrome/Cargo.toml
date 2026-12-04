@@ -4,12 +4,13 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 publish = false
-description = "Shared Officina UI chrome: compact 2-tier ribbon, formatting clusters, visual drawing pickers, galleries, zoom status bar, command palette, and scrollable inspector shell."
+description = "Shared Officina UI chrome: compact 2-tier ribbon, formatting clusters, visual drawing pickers, galleries, and re-exported Atrium desktop chrome."
 
 [lib]
 name = "officina_chrome"
 path = "src/lib.rs"
 
 [dependencies]
+atrium-chrome = { path = "../atrium-chrome" }
 officina-core = { path = "../officina-core" }
 pergola = { path = "../pergola" }

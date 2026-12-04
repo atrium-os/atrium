@@ -240,6 +240,87 @@ pub const ARROW_DOWN: char = '\u{e03e}';
 pub const ARROW_LEFT: char = '\u{e058}';
 pub const ARROW_RIGHT: char = '\u{e06c}';
 
+// Desktop apps (Mail, Calendar, Files, Media Player, PDF Viewer, Settings).
+// Mail & messaging.
+pub const ENVELOPE: char = '\u{e214}';
+pub const ENVELOPE_OPEN: char = '\u{e216}';
+pub const ENVELOPE_SIMPLE: char = '\u{e218}';
+pub const ENVELOPE_SIMPLE_OPEN: char = '\u{e21a}';
+pub const TRAY: char = '\u{e4aa}';
+pub const TRAY_ARROW_UP: char = '\u{ee52}';
+pub const PAPER_PLANE: char = '\u{e394}';
+pub const PAPER_PLANE_RIGHT: char = '\u{e396}';
+pub const PAPER_PLANE_TILT: char = '\u{e398}';
+pub const ARCHIVE: char = '\u{e00c}';
+pub const STAR: char = '\u{e46a}';
+pub const FLAG: char = '\u{e244}';
+pub const PAPERCLIP: char = '\u{e39a}';
+pub const ARROW_BEND_UP_LEFT: char = '\u{e024}';
+pub const ARROW_BEND_DOUBLE_UP_LEFT: char = '\u{e03a}';
+pub const ARROW_BEND_UP_RIGHT: char = '\u{e026}';
+pub const FUNNEL_SIMPLE: char = '\u{e268}';
+pub const CHATS: char = '\u{e17c}';
+pub const CLOCK_COUNTDOWN: char = '\u{ed2c}';
+pub const SHIELD_WARNING: char = '\u{e412}';
+pub const LIST: char = '\u{e2f0}';
+pub const TAG: char = '\u{e478}';
+
+// Calendar & scheduling.
+pub const CALENDAR: char = '\u{e108}';
+pub const CALENDAR_BLANK: char = '\u{e10a}';
+pub const CALENDAR_DOTS: char = '\u{e7b4}';
+pub const CALENDAR_PLUS: char = '\u{e714}';
+pub const CALENDAR_CHECK: char = '\u{e712}';
+pub const CALENDAR_X: char = '\u{e10c}';
+pub const REPEAT: char = '\u{e3f6}';
+pub const BELL_RINGING: char = '\u{e5e8}';
+pub const BELL_SLASH: char = '\u{e0d4}';
+pub const MAP_PIN: char = '\u{e316}';
+
+// Files, drives & sharing.
+pub const HARD_DRIVE: char = '\u{e29e}';
+pub const HARD_DRIVES: char = '\u{e2a0}';
+pub const HOUSE: char = '\u{e2c2}';
+pub const HOUSE_SIMPLE: char = '\u{e2c6}';
+pub const FOLDER_PLUS: char = '\u{e258}';
+pub const FOLDER_SIMPLE: char = '\u{e25a}';
+pub const CLOUD: char = '\u{e1aa}';
+pub const DESKTOP: char = '\u{e560}';
+pub const FILM_STRIP: char = '\u{e792}';
+pub const PRESENTATION: char = '\u{e654}';
+pub const SIDEBAR: char = '\u{eab6}';
+pub const SHARE: char = '\u{e406}';
+pub const SHARE_FAT: char = '\u{ed52}';
+pub const FILE_ARROW_DOWN: char = '\u{e232}';
+pub const FILE_ARROW_UP: char = '\u{e61e}';
+pub const TRASH: char = '\u{e4a6}';
+
+// Media playback & controls.
+pub const STOP: char = '\u{e46c}';
+pub const SKIP_BACK: char = '\u{e5a4}';
+pub const SKIP_FORWARD: char = '\u{e5a6}';
+pub const REWIND: char = '\u{e6a8}';
+pub const FAST_FORWARD: char = '\u{e6a6}';
+pub const SPEAKER_LOW: char = '\u{e44c}';
+pub const SPEAKER_NONE: char = '\u{e44e}';
+pub const SPEAKER_SIMPLE_LOW: char = '\u{e452}';
+pub const SPEAKER_SIMPLE_NONE: char = '\u{e454}';
+pub const SUBTITLES: char = '\u{e1a8}';
+pub const CLOSED_CAPTIONING: char = '\u{e1a4}';
+pub const PICTURE_IN_PICTURE: char = '\u{e64c}';
+pub const ARROWS_OUT: char = '\u{e0a2}';
+pub const ARROWS_IN: char = '\u{e09a}';
+pub const GAUGE: char = '\u{e628}';
+pub const REPEAT_ONCE: char = '\u{e3f8}';
+pub const SHUFFLE: char = '\u{e422}';
+pub const PLAYLIST: char = '\u{e6aa}';
+
+// PDF viewer & security.
+pub const BOOKMARK: char = '\u{e0e8}';
+pub const FRAME_CORNERS: char = '\u{e626}';
+pub const LOCK: char = '\u{e2fa}';
+pub const SHIELD: char = '\u{e40a}';
+
 /// Every Phosphor Regular icon exported by this module, verified by unit tests
 /// against `fonts/phosphor/Phosphor.ttf`'s `cmap` table.
 pub const ALL: &[(&str, char)] = &[
@@ -458,6 +539,76 @@ pub const ALL: &[(&str, char)] = &[
     ("ARROW_DOWN", ARROW_DOWN),
     ("ARROW_LEFT", ARROW_LEFT),
     ("ARROW_RIGHT", ARROW_RIGHT),
+    ("ENVELOPE", ENVELOPE),
+    ("ENVELOPE_OPEN", ENVELOPE_OPEN),
+    ("ENVELOPE_SIMPLE", ENVELOPE_SIMPLE),
+    ("ENVELOPE_SIMPLE_OPEN", ENVELOPE_SIMPLE_OPEN),
+    ("TRAY", TRAY),
+    ("TRAY_ARROW_UP", TRAY_ARROW_UP),
+    ("PAPER_PLANE", PAPER_PLANE),
+    ("PAPER_PLANE_RIGHT", PAPER_PLANE_RIGHT),
+    ("PAPER_PLANE_TILT", PAPER_PLANE_TILT),
+    ("ARCHIVE", ARCHIVE),
+    ("STAR", STAR),
+    ("FLAG", FLAG),
+    ("PAPERCLIP", PAPERCLIP),
+    ("ARROW_BEND_UP_LEFT", ARROW_BEND_UP_LEFT),
+    ("ARROW_BEND_DOUBLE_UP_LEFT", ARROW_BEND_DOUBLE_UP_LEFT),
+    ("ARROW_BEND_UP_RIGHT", ARROW_BEND_UP_RIGHT),
+    ("FUNNEL_SIMPLE", FUNNEL_SIMPLE),
+    ("CHATS", CHATS),
+    ("CLOCK_COUNTDOWN", CLOCK_COUNTDOWN),
+    ("SHIELD_WARNING", SHIELD_WARNING),
+    ("LIST", LIST),
+    ("TAG", TAG),
+    ("CALENDAR", CALENDAR),
+    ("CALENDAR_BLANK", CALENDAR_BLANK),
+    ("CALENDAR_DOTS", CALENDAR_DOTS),
+    ("CALENDAR_PLUS", CALENDAR_PLUS),
+    ("CALENDAR_CHECK", CALENDAR_CHECK),
+    ("CALENDAR_X", CALENDAR_X),
+    ("REPEAT", REPEAT),
+    ("BELL_RINGING", BELL_RINGING),
+    ("BELL_SLASH", BELL_SLASH),
+    ("MAP_PIN", MAP_PIN),
+    ("HARD_DRIVE", HARD_DRIVE),
+    ("HARD_DRIVES", HARD_DRIVES),
+    ("HOUSE", HOUSE),
+    ("HOUSE_SIMPLE", HOUSE_SIMPLE),
+    ("FOLDER_PLUS", FOLDER_PLUS),
+    ("FOLDER_SIMPLE", FOLDER_SIMPLE),
+    ("CLOUD", CLOUD),
+    ("DESKTOP", DESKTOP),
+    ("FILM_STRIP", FILM_STRIP),
+    ("PRESENTATION", PRESENTATION),
+    ("SIDEBAR", SIDEBAR),
+    ("SHARE", SHARE),
+    ("SHARE_FAT", SHARE_FAT),
+    ("FILE_ARROW_DOWN", FILE_ARROW_DOWN),
+    ("FILE_ARROW_UP", FILE_ARROW_UP),
+    ("TRASH", TRASH),
+    ("STOP", STOP),
+    ("SKIP_BACK", SKIP_BACK),
+    ("SKIP_FORWARD", SKIP_FORWARD),
+    ("REWIND", REWIND),
+    ("FAST_FORWARD", FAST_FORWARD),
+    ("SPEAKER_LOW", SPEAKER_LOW),
+    ("SPEAKER_NONE", SPEAKER_NONE),
+    ("SPEAKER_SIMPLE_LOW", SPEAKER_SIMPLE_LOW),
+    ("SPEAKER_SIMPLE_NONE", SPEAKER_SIMPLE_NONE),
+    ("SUBTITLES", SUBTITLES),
+    ("CLOSED_CAPTIONING", CLOSED_CAPTIONING),
+    ("PICTURE_IN_PICTURE", PICTURE_IN_PICTURE),
+    ("ARROWS_OUT", ARROWS_OUT),
+    ("ARROWS_IN", ARROWS_IN),
+    ("GAUGE", GAUGE),
+    ("REPEAT_ONCE", REPEAT_ONCE),
+    ("SHUFFLE", SHUFFLE),
+    ("PLAYLIST", PLAYLIST),
+    ("BOOKMARK", BOOKMARK),
+    ("FRAME_CORNERS", FRAME_CORNERS),
+    ("LOCK", LOCK),
+    ("SHIELD", SHIELD),
 ];
 
 #[cfg(test)]
@@ -475,7 +626,7 @@ mod tests {
             .expect("Phosphor.ttf must parse as a valid font");
         let cmap = font.charmap();
 
-        assert!(ALL.len() >= 180, "expected expanded office icon set, got {}", ALL.len());
+        assert!(ALL.len() >= 280, "expected expanded desktop icon set, got {}", ALL.len());
 
         let mut seen_cps: HashMap<char, &str> = HashMap::new();
         let mut seen_names: HashMap<&str, char> = HashMap::new();
