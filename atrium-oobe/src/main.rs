@@ -3,6 +3,7 @@
 //! Modes:
 //! - `--gpu-boot-decide [--state PATH]`
 //! - `--gpu-trial [--driver NAME] [--state PATH] [--demo]`
+//! - `--gpu-trial-arm --driver NAME [--state PATH]`
 //! - `--first-boot [--oobe-file PATH] [--demo]`
 //! - `--first-boot-cli --oobe-file PATH --passcode-file PATH [--recovery-out PATH] [--demo]`
 //! - `--recover-cli --user NAME --recovery-file PATH --new-passcode-file PATH [--demo]`
@@ -10,19 +11,27 @@
 use std::process::ExitCode;
 
 use atrium_oobe::boot_decide::run_gpu_boot_decide;
-use atrium_oobe::cli::{parse_args, Command, USAGE};
+use atrium_oobe::cli::{parse_args, CliError, Command, USAGE};
 use atrium_oobe::first_boot::{
     run_first_boot_cli, run_first_boot_oobe, run_recover_cli, DemoEnrollmentBackend,
     OstiariusEnrollmentBackend,
 };
-use atrium_oobe::gpu_trial_sheet::{run_gpu_trial_sheet, EXIT_ERROR};
+use atrium_oobe::gpu_trial_sheet::{
+    arm_gpu_trial, run_gpu_trial_sheet, GpuTrialArmError, EXIT_ERROR, EXIT_REVERTED,
+};
 
 fn main() -> ExitCode {
     let cmd = match parse_args(std::env::args().skip(1)) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("atrium-oobe: {e}\n\n{USAGE}");
-            return ExitCode::from(EXIT_ERROR as u8);
+            let code = match e {
+                CliError::InvalidDriver(_)
+                | CliError::MissingRequiredFlag("--driver")
+                | CliError::MissingValue("--driver") => EXIT_REVERTED,
+                _ => EXIT_ERROR,
+            };
+            return ExitCode::from(code as u8);
         }
     };
 
@@ -44,6 +53,20 @@ fn main() -> ExitCode {
             Ok(outcome) => ExitCode::from(outcome.exit_code() as u8),
             Err(e) => {
                 eprintln!("atrium-oobe --gpu-trial failed: {e}");
+                ExitCode::from(EXIT_ERROR as u8)
+            }
+        },
+        Command::GpuTrialArm { driver, state_path } => match arm_gpu_trial(&state_path, &driver) {
+            Ok(line) => {
+                println!("{line}");
+                ExitCode::SUCCESS
+            }
+            Err(GpuTrialArmError::InvalidDriver(msg)) => {
+                eprintln!("atrium-oobe --gpu-trial-arm failed: {msg}");
+                ExitCode::from(EXIT_REVERTED as u8)
+            }
+            Err(GpuTrialArmError::Io(msg)) => {
+                eprintln!("atrium-oobe --gpu-trial-arm failed: {msg}");
                 ExitCode::from(EXIT_ERROR as u8)
             }
         },

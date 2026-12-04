@@ -1,8 +1,9 @@
 //! Strict CLI argument parser for `atrium-oobe`.
 //!
-//! Five mutually exclusive modes (`docs/spec/conditor.md` §4.3 & §6.2):
+//! Six mutually exclusive modes (`docs/spec/conditor.md` §4.3 & §6.2):
 //! - `--gpu-boot-decide [--state PATH]`
 //! - `--gpu-trial [--driver NAME] [--state PATH] [--demo]`
+//! - `--gpu-trial-arm --driver NAME [--state PATH]`
 //! - `--first-boot [--oobe-file PATH] [--demo]`
 //! - `--first-boot-cli --oobe-file PATH --passcode-file PATH [--recovery-out PATH] [--demo]`
 //! - `--recover-cli --user NAME --recovery-file PATH --new-passcode-file PATH [--demo]`
@@ -25,6 +26,11 @@ pub enum Command {
         driver: Option<String>,
         state_path: PathBuf,
         demo: bool,
+    },
+    /// Mode 2b: Re-arm a native GPU driver trial latch on disk (`reverted`/`idle` -> `armed`).
+    GpuTrialArm {
+        driver: String,
+        state_path: PathBuf,
     },
     /// Mode 3: First-boot encryption & recovery key OOBE (GUI).
     FirstBoot {
@@ -67,11 +73,11 @@ impl core::fmt::Display for CliError {
         match self {
             CliError::MissingMode => write!(
                 f,
-                "expected one mode: --gpu-boot-decide, --gpu-trial, --first-boot, --first-boot-cli, or --recover-cli"
+                "expected one mode: --gpu-boot-decide, --gpu-trial, --gpu-trial-arm, --first-boot, --first-boot-cli, or --recover-cli"
             ),
             CliError::ConflictingModes => write!(
                 f,
-                "only one of --gpu-boot-decide, --gpu-trial, --first-boot, --first-boot-cli, or --recover-cli may be specified"
+                "only one of --gpu-boot-decide, --gpu-trial, --gpu-trial-arm, --first-boot, --first-boot-cli, or --recover-cli may be specified"
             ),
             CliError::MissingValue(flag) => write!(f, "{flag} requires a value"),
             CliError::MissingRequiredFlag(flag) => {
@@ -97,6 +103,7 @@ impl std::error::Error for CliError {}
 enum Mode {
     GpuBootDecide,
     GpuTrial,
+    GpuTrialArm,
     FirstBoot,
     FirstBootCli,
     RecoverCli,
@@ -109,6 +116,7 @@ atrium-oobe — Atrium first-boot OOBE, headless sealing/recovery CLI, GPU trial
 USAGE:
   atrium-oobe --gpu-boot-decide [--state PATH]
   atrium-oobe --gpu-trial [--driver NAME] [--state PATH] [--demo]
+  atrium-oobe --gpu-trial-arm --driver <NAME> [--state PATH]
   atrium-oobe --first-boot [--oobe-file PATH] [--demo]
   atrium-oobe --first-boot-cli --oobe-file PATH --passcode-file PATH [--recovery-out PATH] [--demo]
   atrium-oobe --recover-cli --user NAME --recovery-file PATH --new-passcode-file PATH [--demo]
@@ -117,7 +125,7 @@ USAGE:
 EXIT CODES:
   0  Success (or GPU trial confirmed in --gpu-trial)
   1  Operational / usage error
-  2  GPU trial reverted (user clicked Revert, pressed Esc, or 15 s timed out)
+  2  GPU trial reverted, or invalid/missing --driver in --gpu-trial-arm
 ";
 
 fn next_non_empty_path<I, S>(iter: &mut I, flag: &'static str) -> Result<PathBuf, CliError>
@@ -161,6 +169,11 @@ where
             }
             "--gpu-trial" => {
                 if mode.replace(Mode::GpuTrial).is_some() {
+                    return Err(CliError::ConflictingModes);
+                }
+            }
+            "--gpu-trial-arm" => {
+                if mode.replace(Mode::GpuTrialArm).is_some() {
                     return Err(CliError::ConflictingModes);
                 }
             }
@@ -274,6 +287,37 @@ where
                 driver,
                 state_path: state_path.unwrap_or_else(|| PathBuf::from(DEFAULT_STATE_PATH)),
                 demo,
+            })
+        }
+        Some(Mode::GpuTrialArm) => {
+            if oobe_file.is_some() {
+                return Err(CliError::FlagNotAllowedForMode("--oobe-file"));
+            }
+            if passcode_file.is_some() {
+                return Err(CliError::FlagNotAllowedForMode("--passcode-file"));
+            }
+            if recovery_out.is_some() {
+                return Err(CliError::FlagNotAllowedForMode("--recovery-out"));
+            }
+            if user.is_some() {
+                return Err(CliError::FlagNotAllowedForMode("--user"));
+            }
+            if recovery_file.is_some() {
+                return Err(CliError::FlagNotAllowedForMode("--recovery-file"));
+            }
+            if new_passcode_file.is_some() {
+                return Err(CliError::FlagNotAllowedForMode("--new-passcode-file"));
+            }
+            if demo {
+                return Err(CliError::FlagNotAllowedForMode("--demo"));
+            }
+            let driver = driver.ok_or(CliError::MissingRequiredFlag("--driver"))?;
+            if driver == "none" || !is_valid_driver_token(&driver) {
+                return Err(CliError::InvalidDriver(driver));
+            }
+            Ok(Command::GpuTrialArm {
+                driver,
+                state_path: state_path.unwrap_or_else(|| PathBuf::from(DEFAULT_STATE_PATH)),
             })
         }
         Some(Mode::FirstBoot) => {

@@ -613,3 +613,40 @@ pub fn run_gpu_trial_sheet(
 
     Ok(ctrl.outcome.get().unwrap_or(GpuTrialOutcome::Reverted))
 }
+
+/// Errors returned by [`arm_gpu_trial`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GpuTrialArmError {
+    InvalidDriver(String),
+    Io(String),
+}
+
+impl core::fmt::Display for GpuTrialArmError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            GpuTrialArmError::InvalidDriver(msg) | GpuTrialArmError::Io(msg) => {
+                f.write_str(msg)
+            }
+        }
+    }
+}
+
+impl std::error::Error for GpuTrialArmError {}
+
+/// Validate `driver` (rejecting invalid tokens and `"none"` before touching any
+/// file) and atomically persist `state = "armed"` to `state_path` via
+/// [`GpuTrialLatch::arm_trial`].
+pub fn arm_gpu_trial(
+    state_path: &std::path::Path,
+    driver: &str,
+) -> Result<String, GpuTrialArmError> {
+    if !is_valid_driver_token(driver) || driver == "none" {
+        return Err(GpuTrialArmError::InvalidDriver(format!(
+            "invalid --driver token {driver:?}"
+        )));
+    }
+    GpuTrialLatch::new(state_path)
+        .arm_trial(driver)
+        .map_err(|e| GpuTrialArmError::Io(e.to_string()))?;
+    Ok(format!("gpu_trial=armed driver={driver}"))
+}

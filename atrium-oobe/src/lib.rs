@@ -39,8 +39,8 @@ mod tests {
         PasscodeStrength, MAX_PASSCODE_LEN, MAX_RECOVERY_FILE_BYTES,
     };
     use crate::gpu_trial_sheet::{
-        build_gpu_trial_app, sheet_layout, DemoGpuTrialBackend, GpuTrialOutcome,
-        LatchGpuTrialBackend, EXIT_CONFIRMED, EXIT_REVERTED, SHEET_H, SHEET_W,
+        arm_gpu_trial, build_gpu_trial_app, sheet_layout, DemoGpuTrialBackend, GpuTrialArmError,
+        GpuTrialOutcome, LatchGpuTrialBackend, EXIT_CONFIRMED, EXIT_REVERTED, SHEET_H, SHEET_W,
     };
     use crate::oobe_config::{
         parse_oobe_pending, read_oobe_pending, remove_oobe_pending, OobeConfigError, TpmTier,
@@ -210,6 +210,118 @@ mod tests {
                 reverted_driver: "bad\nline".into()
             }),
             "ACTION=safe_graphics"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gpu_trial_arm_cli_parses_rejects_invalid_and_rearms_reverted_latch() {
+        assert!(USAGE.contains("--gpu-trial-arm"));
+
+        // Default state path + explicit state path.
+        assert_eq!(
+            parse_args(["--gpu-trial-arm", "--driver", "atrium_gpu_amd"]).unwrap(),
+            Command::GpuTrialArm {
+                driver: "atrium_gpu_amd".into(),
+                state_path: PathBuf::from(ostiarius::gpu_trial::DEFAULT_STATE_PATH),
+            }
+        );
+        assert_eq!(
+            parse_args([
+                "--gpu-trial-arm",
+                "--driver",
+                "atrium_virtio_gpu",
+                "--state",
+                "/tmp/custom-gpu-trial.state",
+            ])
+            .unwrap(),
+            Command::GpuTrialArm {
+                driver: "atrium_virtio_gpu".into(),
+                state_path: PathBuf::from("/tmp/custom-gpu-trial.state"),
+            }
+        );
+
+        // Missing, "none", and invalid tokens rejected before touching any file.
+        assert_eq!(
+            parse_args(["--gpu-trial-arm"]),
+            Err(CliError::MissingRequiredFlag("--driver"))
+        );
+        assert_eq!(
+            parse_args(["--gpu-trial-arm", "--driver"]),
+            Err(CliError::MissingValue("--driver"))
+        );
+        assert_eq!(
+            parse_args(["--gpu-trial-arm", "--driver", "none"]),
+            Err(CliError::InvalidDriver("none".into()))
+        );
+        assert_eq!(
+            parse_args(["--gpu-trial-arm", "--driver", "../evil"]),
+            Err(CliError::InvalidDriver("../evil".into()))
+        );
+        assert_eq!(
+            parse_args(["--gpu-trial-arm", "--driver", "../evil;rm"]),
+            Err(CliError::InvalidDriver("../evil;rm".into()))
+        );
+        assert_eq!(
+            parse_args(["--gpu-trial-arm", "--driver", "Atrium_Gpu"]),
+            Err(CliError::InvalidDriver("Atrium_Gpu".into()))
+        );
+        assert_eq!(
+            parse_args(["--gpu-trial-arm", "--driver", "atrium_gpu_amd", "--demo"]),
+            Err(CliError::FlagNotAllowedForMode("--demo"))
+        );
+        assert_eq!(
+            parse_args(["--gpu-trial-arm", "--gpu-boot-decide"]),
+            Err(CliError::ConflictingModes)
+        );
+
+        // Rejects invalid / "none" tokens in arm_gpu_trial without creating or modifying files.
+        let dir = temp_dir("gpu-trial-arm");
+        let untouched = dir.join("untouched.state");
+        assert!(matches!(
+            arm_gpu_trial(&untouched, "../evil"),
+            Err(GpuTrialArmError::InvalidDriver(_))
+        ));
+        assert!(matches!(
+            arm_gpu_trial(&untouched, "none"),
+            Err(GpuTrialArmError::InvalidDriver(_))
+        ));
+        assert!(matches!(
+            arm_gpu_trial(&untouched, ""),
+            Err(GpuTrialArmError::InvalidDriver(_))
+        ));
+        assert!(!untouched.exists(), "rejected driver must never touch disk");
+
+        // Reverted -> Armed transition on a tempdir latch file (0600 atomic write).
+        let state_path = dir.join("gpu-trial.state");
+        let latch = GpuTrialLatch::new(&state_path);
+        latch.arm_trial("atrium_gpu_amd").unwrap();
+        assert_eq!(
+            run_gpu_boot_decide(&state_path).0,
+            GpuBootDecision::LoadTrial {
+                driver: "atrium_gpu_amd".into()
+            }
+        );
+        latch.revert_trial("user reverted / timed out").unwrap();
+        assert!(matches!(
+            latch.read().unwrap(),
+            GpuTrialState::Reverted { .. }
+        ));
+
+        let out = arm_gpu_trial(&state_path, "atrium_gpu_amd").unwrap();
+        assert_eq!(out, "gpu_trial=armed driver=atrium_gpu_amd");
+        assert_eq!(
+            latch.read().unwrap(),
+            GpuTrialState::Armed {
+                driver: "atrium_gpu_amd".into()
+            }
+        );
+        let mode = std::fs::metadata(&state_path).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(
+            run_gpu_boot_decide(&state_path).1,
+            "ACTION=load_trial DRIVER=atrium_gpu_amd"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
