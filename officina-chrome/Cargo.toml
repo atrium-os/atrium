@@ -1,0 +1,15 @@
+[package]
+name = "officina-chrome"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Shared Officina UI chrome: compact 2-tier ribbon, formatting clusters, visual drawing pickers, galleries, zoom status bar, command palette, and scrollable inspector shell."
+
+[lib]
+name = "officina_chrome"
+path = "src/lib.rs"
+
+[dependencies]
+officina-core = { path = "../officina-core" }
+pergola = { path = "../pergola" }
