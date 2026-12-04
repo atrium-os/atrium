@@ -126,6 +126,8 @@ impl SystemOps for RealFreeBsdOps {
     }
 
     fn mount_ufs(&self, dev: &str, mountpoint: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(mountpoint)
+            .map_err(|e| format!("create UFS mountpoint '{}': {e}", mountpoint.display()))?;
         let mp = mountpoint.to_str().ok_or("non-UTF8 mountpoint")?;
         self.run_cmd("/sbin/mount", &["-t", "ufs", dev, mp])
             .map(|_| ())
