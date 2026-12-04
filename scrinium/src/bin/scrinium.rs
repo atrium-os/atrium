@@ -15,7 +15,7 @@
 //!   SCRINIUM_MEDIA_SOCKET   [/atrium/sockets/removable-media/removable-media.sock]
 //!   SCRINIUM_MEDIA          [/media] where the sticks are in the jail
 //!   SCRINIUM_PLACES         [none] more places: `Label=/path;Other=/path`
-//!   SCRINIUM_SIZE           [960x600] the window
+//!   SCRINIUM_SIZE           [1280x720] the window
 //!   SCRINIUM_SECS           [unset] exit after this many seconds (VM checks)
 //!   SCRINIUM_TRACE          [unset] log what is shown after each change
 //!   SCRINIUM_OPEN           [unset] open this place id (`da0s1`) and path at start
@@ -45,7 +45,7 @@ use pergola::window::StepResult;
 use pergola::{App, Mutable, SizeSpec, Window, WindowDesc};
 use scrinium::browser::{Browser, Mode, Mods, Outcome, Place};
 use scrinium::places;
-use scrinium::view::{take_key, with, ScriniumView};
+use scrinium::view::{take_key_chrome, with, ScriniumChrome, ScriniumView};
 
 fn env(k: &str, d: &str) -> String {
     std::env::var(k).unwrap_or_else(|_| d.to_string())
@@ -75,6 +75,7 @@ struct Pane {
     app: App<ScriniumView>,
     state: Mutable<Browser>,
     field: Mutable<TextEdit>,
+    chrome: ScriniumChrome,
     size: Mutable<(f32, f32)>,
     mods: Arc<Mutex<Mods>>,
     gen: u64,
@@ -89,11 +90,12 @@ impl Pane {
         let scroll = Mutable::with_dirty(ScrollState::default(), dirty.clone());
         let size = Mutable::with_dirty((win.width, win.height), dirty.clone());
         let view = ScriniumView::new(state.clone(), field.clone(), scroll, size.clone());
+        let chrome = view.chrome();
         let mods = view.mods.clone();
         let (cred, cred_state) = (view.cred.clone(), view.cred_state.clone());
         let (rcode, rcode_state) = (view.rcode.clone(), view.rcode_state.clone());
         let app = App::new_with_flag(view, dirty);
-        Pane { cred, cred_state, rcode, rcode_state, win, app, state, field, size, mods, gen: u64::MAX, trace: std::env::var_os("SCRINIUM_TRACE").map(|_| String::new()) }
+        Pane { cred, cred_state, rcode, rcode_state, win, app, state, field, chrome, size, mods, gen: u64::MAX, trace: std::env::var_os("SCRINIUM_TRACE").map(|_| String::new()) }
     }
 
     /// One turn: an event (or `wait`), then the places if they changed.
@@ -104,11 +106,11 @@ impl Pane {
         // one of our pop-ups (an open menu, which takes the keys) is the
         // menu's alone: an arrow there must not also move the file
         // selection under it.
-        let (id, state, field) = (self.win.id(), &self.state, &self.field);
+        let (id, state, field, chrome) = (self.win.id(), &self.state, &self.field, &self.chrome);
         let first = |ev: &fresco_client::Event| match ev {
             fresco_client::Event::Key { window_id, hid_usage, pressed, activation, .. } if *window_id == id => {
-                let handled = translate(ev).is_some_and(|k| take_key(state, field, &k));
-                // take_key can choose a file even when it lets Enter continue
+                let handled = translate(ev).is_some_and(|k| take_key_chrome(state, field, chrome, &k));
+                // take_key_chrome can choose a file even when it lets Enter continue
                 // through the window's normal dispatch.
                 if *pressed && matches!(*hid_usage, 0x28 | 0x58) {
                     with(state, |browser| {
@@ -392,7 +394,7 @@ fn show_in_files(shown: &mut HashMap<u32, Sender<(String, String)>>, uid: u32, p
 /// A Files window opened by "Show in Files": the file manager, on the asked
 /// place with the file selected; a later ask moves it.
 fn shown_window(fresco: String, places: SharedPlaces, persona: String, rx: Receiver<(String, String)>) {
-    let (w, h) = size_of(&env("SCRINIUM_SIZE", ""), (960, 600));
+    let (w, h) = size_of(&env("SCRINIUM_SIZE", ""), (1280, 720));
     let win = match fresco_client::Connection::connect(&fresco).and_then(|c| Window::open_on(c, &WindowDesc::new("Files", SizeSpec::Fixed(w, h)))) {
         Ok(w) => w,
         Err(e) => {
@@ -1498,7 +1500,7 @@ fn main() {
         }
     }
 
-    let (w, h) = size_of(&env("SCRINIUM_SIZE", ""), (960, 600));
+    let (w, h) = size_of(&env("SCRINIUM_SIZE", ""), (1280, 720));
     let win = match Window::open(&WindowDesc::new("Scrinium", SizeSpec::Fixed(w, h))) {
         Ok(w) => w,
         Err(e) => {

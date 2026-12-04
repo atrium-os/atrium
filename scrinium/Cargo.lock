@@ -109,6 +109,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "atrium-chrome"
+version = "0.1.0"
+dependencies = [
+ "pergola",
+]
+
+[[package]]
 name = "atrium-colr"
 version = "0.1.0"
 dependencies = [
@@ -1039,6 +1046,16 @@ name = "officina-core"
 version = "0.1.0"
 
 [[package]]
+name = "officina-diagram"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide 0.8.9",
+ "officina-core",
+ "officina-shapes",
+ "officina-text",
+]
+
+[[package]]
 name = "officina-draw"
 version = "0.1.0"
 dependencies = [
@@ -1062,6 +1079,7 @@ dependencies = [
  "folium-content",
  "folium-font",
  "folium-syntax",
+ "officina-diagram",
  "officina-draw",
  "officina-slides",
  "officina-text",
@@ -1081,6 +1099,7 @@ name = "officina-slides"
 version = "0.1.0"
 dependencies = [
  "officina-core",
+ "officina-diagram",
  "officina-shapes",
  "officina-text",
 ]
@@ -1422,6 +1441,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 name = "scrinium"
 version = "0.1.0"
 dependencies = [
+ "atrium-chrome",
  "atrium-media",
  "atrium-types",
  "blake3",

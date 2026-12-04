@@ -1,44 +1,35 @@
-//! Drawing Scrinium (scrinium.md §3.3, §4.2) with Pergola: the file
-//! manager's window, and the picker in an app's slot. Both are one
-//! [`Browser`]; the picker shows fewer controls and a Choose button.
-//!
-//! Sizes follow the visual language (list rows 30 px, toolbar 48, Phosphor
-//! icons 16 and 20, one accent). Everything is placed by hand, as the
-//! Navigator's window is, except the rows, which the list's scroll view
-//! stacks (each a free stack drawn at its own origin).
+//! Drawing Scrinium (scrinium.md §3.3, §4.2, visual-language §17) with
+//! Pergola and `atrium-chrome`: the file manager's window, and the picker
+//! in an app's slot. Both are one [`Browser`]; the manager adopts the
+//! Atrium Signature chrome (`HeaderBar` + `CapsuleTabs` + `InspectorShell` +
+//! `StatusBar` + `CommandPalette`), while the picker stays a minimal modal
+//! sheet with fewer controls and a Choose button.
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use atrium_chrome::{
+    palette_trigger_hit, truncate_to_width, AppMark, CapsuleTab, CommandPalette,
+    CommandPaletteState, HeaderBar, InspectorSection, InspectorShell, InspectorState, InspectorTab,
+    PaletteEntry, QuickAccessBar, QuickAction, StatusBar, StatusToggle, HEADER_BAR_COMPACT_H,
+    HEADER_BAR_H, INSPECTOR_HEADER_H, STATUS_BAR_COMPACT_H, STATUS_BAR_H,
+};
 use limen::picker::Kind;
 use pergola::geom::Rect;
 use pergola::layout::FlexStyle;
 use pergola::node::Node;
 use pergola::text_edit::TextEdit;
-use pergola::theme::{font, type_size, Weight};
+use pergola::theme::{font, radius, space, stroke, type_size, Weight};
 use pergola::view::{Ctx, View};
-use pergola::widgets::{CredentialField, CredentialState, Glyph, ScrollState, TextField, ToolItem, Toolbar, VirtualList};
+use pergola::widgets::{
+    phosphor, Button, CredentialField, CredentialState, Glyph, ScrollState, TextField, ToolItem,
+    Toolbar, VirtualList,
+};
 use pergola::{Color, Event, Key, KeyEventKind, Mutable, NodeId, TextStyle};
 
-use crate::browser::{Browser, Edit, Mode, Mods, OpenSheet, Outcome};
+use crate::browser::{Browser, Edit, Look as QuickLook, LookBody, Mode, Mods, OpenSheet, Outcome, Place};
 use crate::connect::Step;
 use crate::fs;
-
-/// Phosphor codepoints (fonts/phosphor/Phosphor.ttf, regular weight).
-pub mod ph {
-    pub use pergola::widgets::phosphor::*;
-    pub const ARROW_LEFT: char = '\u{e058}';
-    pub const ARROW_UP: char = '\u{e08e}';
-    pub const CARET_RIGHT: char = '\u{e13a}';
-    pub const FILE_TEXT: char = '\u{e23a}';
-    pub const FILM_STRIP: char = '\u{e792}';
-    pub const WARNING: char = '\u{e4e0}';
-    pub const LINK: char = '\u{e2e2}';
-    pub const GLOBE: char = '\u{e288}';
-    pub const FILE: char = '\u{e230}';
-    pub const TABLE: char = '\u{e476}';
-    pub const PRESENTATION: char = '\u{e654}';
-}
 
 // Layout sizes at 100% text; each grows with the system text size
 // (resolution-independence.md §6.2), so rows and bars fit their labels.
@@ -52,11 +43,10 @@ pub fn side_for(w: f32) -> f32 {
     side_w().min((w * 0.3).max(em(140.0)))
 }
 
-/// Whether a window `h` tall is too short for the actions on a row of
-/// their own under the path: then they share the path's row, and what
-/// doesn't fit goes into More (resolution-independence.md §6.3).
+/// Whether a window `h` tall is short enough to switch the manager's top
+/// and bottom chrome to compact height (`36 px` header / `26 px` status bar).
 pub fn compact(h: f32) -> bool {
-    h < toolbar_h() + actions_h() + header_h() + 4.0 * row_h() + status_h()
+    h < HEADER_BAR_H + subbar_h() + header_h() + 4.0 * row_h() + status_h()
 }
 pub fn pick_side_w() -> f32 { em(176.0) }
 /// The picker's places in a sheet `w` wide: [`pick_side_w`], but no more
@@ -72,13 +62,22 @@ pub fn pick_side_for(w: f32) -> f32 {
 pub fn pick_min_size() -> pergola::geom::Size {
     pergola::geom::Size::new(pick_side_w() + em(420.0), pick_title_h() + pick_path_h() + 6.0 * row_h() + pick_foot_h())
 }
-pub fn toolbar_h() -> f32 { em(48.0) }
-pub fn actions_h() -> f32 { em(40.0) }
+/// Top `HeaderBar` height (`38 px`).
+pub fn toolbar_h() -> f32 { HEADER_BAR_H }
+/// Sleek breadcrumb + action-icons sub-strip height (`30 px`).
+pub fn subbar_h() -> f32 { em(30.0) }
+/// Alias for [`subbar_h`].
+pub fn actions_h() -> f32 { subbar_h() }
 pub fn strip_h() -> f32 { em(48.0) }
 pub fn header_h() -> f32 { em(28.0) }
-pub fn status_h() -> f32 { em(28.0) }
+pub fn status_h() -> f32 { STATUS_BAR_H }
 pub fn row_h() -> f32 { em(30.0) }
 pub fn place_h() -> f32 { em(44.0) }
+/// Width of the right Quick Look / Info `InspectorShell` (`268 px` clamped
+/// cleanly on narrow windows).
+pub fn inspector_w(content_w: f32) -> f32 {
+    em(268.0).min((content_w * 0.45).max(em(220.0))).min(content_w * 0.6)
+}
 
 /// Quick look's viewer slot (an embed's place in the window).
 pub const LOOK_SLOT: pergola::slot::SlotKey = 0x4c4f_4f4b;
@@ -91,11 +90,53 @@ pub fn pick_foot_h() -> f32 { em(60.0) }
 /// The picker's path row, under its heading.
 pub fn pick_path_h() -> f32 { em(40.0) }
 
+/// Reactive chrome handles shared between [`ScriniumView`] and the window
+/// event loop (`Pane::step`) for keyboard shortcuts and Command Palette
+/// interception.
+#[derive(Clone)]
+pub struct ScriniumChrome {
+    /// `0` = List view, `1` = Grid icon-tile view.
+    pub view_mode: Mutable<usize>,
+    /// Right Quick Look / Info `InspectorShell` state.
+    pub inspector: InspectorState,
+    /// `Ctrl+Shift+P` / `Ctrl+K` `CommandPalette` state.
+    pub palette: CommandPaletteState,
+}
+
+/// Commands surfaced in Scrinium's `CommandPalette`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaletteCmd {
+    OpenPlace(usize),
+    GoBack,
+    GoUp,
+    Reload,
+    Open,
+    OpenWith,
+    NewFolder,
+    Rename,
+    Delete,
+    Copy,
+    Cut,
+    Paste,
+    ToggleHidden,
+    ViewList,
+    ViewGrid,
+    ToggleQuickLook,
+    ToggleInspector,
+    PrintPreview,
+    ConnectServer,
+    EjectCurrent,
+    FormatStick(usize),
+    ForgetStickKey(usize),
+    RemoveStickCode(usize),
+}
+
 pub struct ScriniumView {
     pub state: Mutable<Browser>,
     /// The name being typed (new folder, rename).
     pub field: Mutable<TextEdit>,
     pub scroll: Mutable<ScrollState>,
+    grid_scroll: Mutable<ScrollState>,
     crossing_scroll: Mutable<ScrollState>,
     pub size: Mutable<(f32, f32)>,
     /// The modifiers of the last press (the loop sets them from the raw
@@ -113,6 +154,16 @@ pub struct ScriniumView {
     pub rcode_state: Mutable<CredentialState>,
     /// The actions row's "More" menu, where actions go that no longer fit.
     pub more: Mutable<pergola::widgets::MenuState>,
+    /// Active manager view mode (`0` = List, `1` = Grid).
+    pub view_mode: Mutable<usize>,
+    /// Right Quick Look / Info Inspector state (`atrium_chrome::InspectorShell`).
+    pub inspector: InspectorState,
+    /// Collapsible section state for Inspector Info -> General.
+    sec_general: Mutable<bool>,
+    /// Collapsible section state for Inspector Info -> Location.
+    sec_location: Mutable<bool>,
+    /// Universal Command Palette state (`atrium_chrome::CommandPalette`).
+    pub palette: CommandPaletteState,
     /// The cursor row last kept in view: a move of the cursor (the
     /// arrows, Home, End) scrolls its row whole into the list.
     shown_cursor: Arc<Mutex<Option<usize>>>,
@@ -120,15 +171,356 @@ pub struct ScriniumView {
 
 impl ScriniumView {
     pub fn new(state: Mutable<Browser>, field: Mutable<TextEdit>, scroll: Mutable<ScrollState>, size: Mutable<(f32, f32)>) -> Self {
-        // On the app's dirty flag, as `state` is: typing in the password
-        // field and moving in the More menu repaint.
+        // Every reactive cell is a sibling of `state` so it trips the app's
+        // dirty flag and repaints cleanly without stale frames.
         let cred_state = state.sibling(CredentialState::default());
         let cred = CredentialField::password(cred_state.clone());
         let rcode_state = state.sibling(CredentialState::default());
         let rcode = CredentialField::recovery_code(rcode_state.clone());
         let more = state.sibling(Default::default());
-        Self { crossing_scroll: state.sibling(Default::default()), state, field, scroll, size, mods: Arc::new(Mutex::new(Mods::default())), clock: Instant::now(), cred, cred_state, rcode, rcode_state, more, shown_cursor: Arc::new(Mutex::new(None)) }
+        let view_mode = state.sibling(0usize);
+        let grid_scroll = state.sibling(ScrollState::default());
+        let inspector = InspectorState {
+            open: state.sibling(false),
+            active_tab: state.sibling(0usize),
+            scroll: state.sibling(ScrollState::default()),
+        };
+        let sec_general = state.sibling(false);
+        let sec_location = state.sibling(false);
+        let palette = CommandPaletteState {
+            open: state.sibling(false),
+            query: state.sibling(TextEdit::new("")),
+            selected: state.sibling(0usize),
+        };
+        Self {
+            crossing_scroll: state.sibling(Default::default()),
+            state,
+            field,
+            scroll,
+            grid_scroll,
+            size,
+            mods: Arc::new(Mutex::new(Mods::default())),
+            clock: Instant::now(),
+            cred,
+            cred_state,
+            rcode,
+            rcode_state,
+            more,
+            view_mode,
+            inspector,
+            sec_general,
+            sec_location,
+            palette,
+            shown_cursor: Arc::new(Mutex::new(None)),
+        }
     }
+
+    /// Clones the reactive chrome handles for window-level key routing.
+    pub fn chrome(&self) -> ScriniumChrome {
+        ScriniumChrome {
+            view_mode: self.view_mode.clone(),
+            inspector: self.inspector.clone(),
+            palette: self.palette.clone(),
+        }
+    }
+}
+
+/// Builds the contextual Command Palette entries for the current [`Browser`].
+pub fn palette_entries(b: &Browser) -> Vec<PaletteEntry<PaletteCmd>> {
+    let mut entries = Vec::new();
+    let open = b.dir().is_some() && b.unreadable.is_none();
+    let writable = open && !b.place().is_some_and(|p| p.read_only);
+    let n = b.selected.len();
+    let one_file = n == 1 && b.entries.get(b.selected[0]).is_some_and(|e| !e.dir && !e.link);
+
+    // Places (Home, Documents, Downloads, Desktop, sticks, shares…)
+    for (i, p) in b.places.iter().enumerate() {
+        entries.push(
+            PaletteEntry::new(format!("Go to {}", p.label), PaletteCmd::OpenPlace(i))
+                .category("Place"),
+        );
+    }
+
+    // File actions
+    if open && one_file {
+        entries.push(PaletteEntry::new("Open", PaletteCmd::Open).category("File").shortcut("Enter"));
+        entries.push(PaletteEntry::new("Open With…", PaletteCmd::OpenWith).category("File"));
+    }
+    if writable {
+        entries.push(
+            PaletteEntry::new("New Folder", PaletteCmd::NewFolder)
+                .category("File")
+                .shortcut("Ctrl+Shift+N"),
+        );
+    }
+    if writable && n == 1 {
+        entries.push(
+            PaletteEntry::new("Rename", PaletteCmd::Rename)
+                .category("File")
+                .shortcut("Ctrl+E"),
+        );
+    }
+    if writable && n > 0 {
+        entries.push(
+            PaletteEntry::new("Delete", PaletteCmd::Delete)
+                .category("File")
+                .shortcut("Del"),
+        );
+    }
+    if open && n > 0 {
+        entries.push(
+            PaletteEntry::new("Copy", PaletteCmd::Copy)
+                .category("File")
+                .shortcut("Ctrl+C"),
+        );
+    }
+    if writable && n > 0 {
+        entries.push(
+            PaletteEntry::new("Cut", PaletteCmd::Cut)
+                .category("File")
+                .shortcut("Ctrl+X"),
+        );
+    }
+    if writable && b.clip.is_some() {
+        entries.push(
+            PaletteEntry::new("Paste", PaletteCmd::Paste)
+                .category("File")
+                .shortcut("Ctrl+V"),
+        );
+    }
+    if b.look.as_ref().is_some_and(QuickLook::can_print) {
+        entries.push(PaletteEntry::new("Print Preview…", PaletteCmd::PrintPreview).category("File"));
+    }
+
+    // Navigation & View
+    if b.can_go_back() {
+        entries.push(
+            PaletteEntry::new("Go Back", PaletteCmd::GoBack)
+                .category("Navigation")
+                .shortcut("Alt+Left"),
+        );
+    }
+    if !b.path.is_empty() {
+        entries.push(
+            PaletteEntry::new("Go Up", PaletteCmd::GoUp)
+                .category("Navigation")
+                .shortcut("Backspace"),
+        );
+    }
+    entries.push(
+        PaletteEntry::new("Reload", PaletteCmd::Reload)
+            .category("Navigation")
+            .shortcut("Ctrl+R"),
+    );
+    entries.push(
+        PaletteEntry::new(
+            if b.show_hidden { "Hide Hidden Files" } else { "Show Hidden Files" },
+            PaletteCmd::ToggleHidden,
+        )
+        .category("View")
+        .shortcut("Ctrl+H"),
+    );
+    entries.push(PaletteEntry::new("Switch to List View", PaletteCmd::ViewList).category("View"));
+    entries.push(PaletteEntry::new("Switch to Grid View", PaletteCmd::ViewGrid).category("View"));
+    entries.push(
+        PaletteEntry::new("Toggle Quick Look", PaletteCmd::ToggleQuickLook)
+            .category("View")
+            .shortcut("Space"),
+    );
+    entries.push(
+        PaletteEntry::new("Toggle Inspector", PaletteCmd::ToggleInspector)
+            .category("View")
+            .shortcut("Ctrl+Alt+I"),
+    );
+
+    // Servers & removable devices
+    entries.push(
+        PaletteEntry::new("Connect to Server…", PaletteCmd::ConnectServer).category("Server"),
+    );
+    if let Some(p) = b.place().filter(|p| p.stick) {
+        let lbl = if p.network { "Disconnect Server" } else { "Eject Stick" };
+        entries.push(PaletteEntry::new(lbl, PaletteCmd::EjectCurrent).category("Device"));
+    }
+    if let Some(i) = b.at.filter(|_| b.place().is_some_and(|p| p.stick && !p.network)) {
+        if b.stick_sheet.is_none() {
+            entries.push(PaletteEntry::new(b.format_words(), PaletteCmd::FormatStick(i)).category("Device"));
+        }
+    }
+    if let Some(i) = b.at.filter(|_| b.place().is_some_and(|p| Browser::forgettable(p, &b.persona))) {
+        if b.stick_sheet.is_none() {
+            entries.push(PaletteEntry::new("Forget This Stick's Key…", PaletteCmd::ForgetStickKey(i)).category("Device"));
+        }
+    }
+    if let Some(i) = b.at.filter(|_| b.place().is_some_and(|p| Browser::code_removable(p, &b.persona))) {
+        if b.stick_sheet.is_none() {
+            entries.push(PaletteEntry::new("Remove Recovery Code…", PaletteCmd::RemoveStickCode(i)).category("Device"));
+        }
+    }
+
+    entries
+}
+
+/// Toggles the Quick Look / Info Inspector panel in sync with `Browser::look`.
+pub fn toggle_inspector(state: &Mutable<Browser>, inspector: &InspectorState) {
+    let is_open = inspector.is_open() || state.get_cloned().look.is_some();
+    if is_open {
+        inspector.set_open(false);
+        with(state, |b| {
+            b.look = None;
+            b.want_look = None;
+        });
+    } else {
+        inspector.set_open(true);
+        with(state, |b| {
+            if b.look.is_none() && (b.cursor.is_some() || !b.selected.is_empty()) {
+                b.toggle_look();
+            }
+        });
+    }
+}
+
+/// Executes a command chosen from Scrinium's `CommandPalette`.
+pub fn run_palette_cmd(
+    state: &Mutable<Browser>,
+    field: &Mutable<TextEdit>,
+    chrome: &ScriniumChrome,
+    cmd: PaletteCmd,
+) {
+    match cmd {
+        PaletteCmd::OpenPlace(i) => with(state, |b| b.open_place(i)),
+        PaletteCmd::GoBack => with(state, Browser::go_back),
+        PaletteCmd::GoUp => with(state, Browser::up),
+        PaletteCmd::Reload => with(state, Browser::reload),
+        PaletteCmd::Open => with(state, |b| b.open_selected(false)),
+        PaletteCmd::OpenWith => with(state, |b| b.open_selected(true)),
+        PaletteCmd::NewFolder => begin_edit(state, field, false),
+        PaletteCmd::Rename => begin_edit(state, field, true),
+        PaletteCmd::Delete => with(state, Browser::ask_delete),
+        PaletteCmd::Copy => with(state, |b| b.copy(false)),
+        PaletteCmd::Cut => with(state, |b| b.copy(true)),
+        PaletteCmd::Paste => with(state, Browser::paste),
+        PaletteCmd::ToggleHidden => with(state, Browser::toggle_hidden),
+        PaletteCmd::ViewList => chrome.view_mode.set(0),
+        PaletteCmd::ViewGrid => chrome.view_mode.set(1),
+        PaletteCmd::ToggleQuickLook => {
+            with(state, Browser::toggle_look);
+            chrome.inspector.set_open(state.get_cloned().look.is_some());
+        }
+        PaletteCmd::ToggleInspector => toggle_inspector(state, &chrome.inspector),
+        PaletteCmd::PrintPreview => with(state, |b| {
+            if let Some(l) = b.look.as_ref().filter(|l| l.can_print()) {
+                b.want_look_print = Some(l.path.clone());
+            }
+        }),
+        PaletteCmd::ConnectServer => with(state, Browser::open_connect),
+        PaletteCmd::EjectCurrent => with(state, |b| {
+            if let Some(i) = b.at {
+                b.eject(i);
+            }
+        }),
+        PaletteCmd::FormatStick(i) => with(state, |b| b.ask_format(i)),
+        PaletteCmd::ForgetStickKey(i) => with(state, |b| b.ask_forget(i)),
+        PaletteCmd::RemoveStickCode(i) => with(state, |b| b.ask_remove_code(i)),
+    }
+}
+
+/// Returns `true` when `ev` is `Ctrl+Shift+P` / `Cmd+Shift+P` or `Ctrl+K` / `Cmd+K`.
+pub fn is_palette_shortcut(ev: &Event) -> bool {
+    if palette_trigger_hit(ev) {
+        return true;
+    }
+    let Event::Key {
+        kind: KeyEventKind::Down,
+        key: Key::Char,
+        modifiers,
+        chars,
+    } = ev
+    else {
+        return false;
+    };
+    (modifiers.ctrl || modifiers.meta)
+        && !modifiers.shift
+        && !modifiers.alt
+        && chars.eq_ignore_ascii_case("k")
+}
+
+fn is_inspector_shortcut(ev: &Event) -> bool {
+    let Event::Key {
+        kind: KeyEventKind::Down,
+        key: Key::Char,
+        modifiers,
+        chars,
+    } = ev
+    else {
+        return false;
+    };
+    (modifiers.ctrl || modifiers.meta)
+        && modifiers.alt
+        && !modifiers.shift
+        && chars.eq_ignore_ascii_case("i")
+}
+
+/// Routes keyboard events for the window loop, intercepting Command Palette
+/// (`Ctrl+Shift+P` / `Ctrl+K`, plus open-palette `Up`/`Down`/`Enter`/`Esc`
+/// before `TextField` swallows keys) and Inspector (`Ctrl+Alt+I` / `Space`)
+/// while preserving 100% of [`take_key`] semantics (including letting `Enter`
+/// pass through for workbook activation tokens).
+pub fn take_key_chrome(
+    state: &Mutable<Browser>,
+    field: &Mutable<TextEdit>,
+    chrome: &ScriniumChrome,
+    ev: &Event,
+) -> bool {
+    let b = state.get_cloned();
+    if b.picker().is_some() {
+        return take_key(state, field, ev);
+    }
+    if chrome.palette.is_open() {
+        if is_palette_shortcut(ev) {
+            chrome.palette.close();
+            return true;
+        }
+        let entries = palette_entries(&b);
+        if let Some(chosen) = chrome.palette.handle_key(ev, &entries) {
+            if let Some(cmd) = chosen {
+                run_palette_cmd(state, field, chrome, cmd);
+            }
+            return true;
+        }
+        // Let typing characters and text editing keys go to the palette TextField.
+        return false;
+    }
+    let no_modal = b.file_crossing.is_none()
+        && b.connect.is_none()
+        && b.key_changed.is_none()
+        && b.open_sheet.is_none()
+        && b.stick_sheet.is_none()
+        && b.edit.is_none()
+        && b.confirm_delete.is_none();
+    if no_modal {
+        if is_palette_shortcut(ev) {
+            chrome.palette.open();
+            return true;
+        }
+        if is_inspector_shortcut(ev) {
+            toggle_inspector(state, &chrome.inspector);
+            return true;
+        }
+    }
+    let is_space = matches!(
+        ev,
+        Event::Key {
+            kind,
+            key: Key::Char,
+            modifiers,
+            chars,
+        } if kind.pressed() && !modifiers.ctrl && !modifiers.alt && chars == " "
+    );
+    let swallowed = take_key(state, field, ev);
+    if is_space && no_modal {
+        chrome.inspector.set_open(state.get_cloned().look.is_some());
+    }
+    swallowed
 }
 
 /// A stick's second line in the sidebar: Locked, an older copy, whose
@@ -411,29 +803,83 @@ fn button(ctx: &mut Ctx, x: f32, y: f32, label: &str, look: Look, enabled: bool,
     w
 }
 
+fn place_icon(p: &Place) -> char {
+    if p.seal.locked {
+        return phosphor::LOCK_SIMPLE;
+    }
+    if p.network {
+        return phosphor::GLOBE;
+    }
+    if p.stick {
+        return phosphor::USB;
+    }
+    match p.label.as_str() {
+        "Home" => phosphor::HOUSE,
+        "Desktop" => phosphor::DESKTOP,
+        "Documents" => phosphor::FILE_TEXT,
+        "Downloads" => phosphor::DOWNLOAD_SIMPLE,
+        "Pictures" => phosphor::IMAGE,
+        "Music" => phosphor::MUSIC_NOTE_SIMPLE,
+        "Videos" => phosphor::FILM_STRIP,
+        "Workspaces" => phosphor::STACK_SIMPLE,
+        _ if p.size > 0 => phosphor::HARD_DRIVE,
+        _ => phosphor::FOLDER,
+    }
+}
+
 fn file_icon(name: &str, dir: bool, link: bool) -> char {
     if link {
-        return ph::LINK;
+        return phosphor::LINK;
     }
     if dir {
-        return ph::FOLDER;
+        return phosphor::FOLDER;
     }
     use atrium_types::Family as F;
     match atrium_types::by_name(name) {
-        Some(t) if t.mime == "application/pdf" => ph::FILE_PDF,
+        Some(t) if t.mime == "application/pdf" => phosphor::FILE_PDF,
         Some(t) => match t.family {
-            F::Image => ph::IMAGE,
-            F::Audio => ph::MUSIC_NOTE_SIMPLE,
-            F::Video => ph::FILM_STRIP,
-            F::Archive | F::Bundle => ph::PACKAGE,
-            F::Program => ph::TERMINAL_WINDOW,
-            F::Link => ph::LINK,
-            F::WebPage => ph::GLOBE,
-            F::Spreadsheet => ph::TABLE,
-            F::Presentation => ph::PRESENTATION,
-            F::Text | F::Document => ph::FILE_TEXT,
+            F::Image => phosphor::IMAGE,
+            F::Audio => phosphor::MUSIC_NOTE_SIMPLE,
+            F::Video => phosphor::FILM_STRIP,
+            F::Archive | F::Bundle => phosphor::PACKAGE,
+            F::Program => phosphor::TERMINAL_WINDOW,
+            F::Link => phosphor::LINK,
+            F::WebPage => phosphor::GLOBE,
+            F::Spreadsheet => phosphor::TABLE,
+            F::Presentation => phosphor::PRESENTATION,
+            F::Text | F::Document => phosphor::FILE_TEXT,
         },
-        None => ph::FILE,
+        None => phosphor::FILE,
+    }
+}
+
+/// Renders a crisp semantic checkbox using `accent_bg`/`accent_mark` + Phosphor `CHECK`.
+fn draw_checkbox(ctx: &mut Ctx, x: f32, y: f32, sz: f32, on: bool) {
+    let t = ctx.theme;
+    rect(ctx, x, y, sz, sz, if on { t.accent_mark() } else { t.border_control() }, 4.0);
+    rect(
+        ctx,
+        x + 1.0,
+        y + 1.0,
+        (sz - 2.0).max(1.0),
+        (sz - 2.0).max(1.0),
+        if on { t.accent_bg() } else { t.bg_elevated() },
+        3.0,
+    );
+    if on {
+        let ic_st = TextStyle {
+            family: font::ICONS.into(),
+            size: 14.0,
+            weight: Weight::Regular,
+            color: t.accent_fg(),
+        };
+        let s = phosphor::CHECK.to_string();
+        let m = Node::measure_text(&s, &ic_st);
+        ctx.add(Node::Text {
+            rect: Rect::new(x + (sz - m.w) / 2.0, y + (sz - m.h) / 2.0, m.w, m.h),
+            content: s,
+            style: ic_st,
+        });
     }
 }
 
@@ -503,9 +949,10 @@ impl View for ScriniumView {
                 // Laid out by hand, so the minimum is stated: the places,
                 // a name and a size column, a few rows (em: it grows with
                 // the text size).
-                // Short of that it shares the path's row with the actions
-                // (`compact`); the minimum is what that layout needs.
-                ctx.min_size(pergola::geom::Size::new(em(140.0) + em(360.0), toolbar_h() + header_h() + 3.0 * row_h() + status_h()));
+                ctx.min_size(pergola::geom::Size::new(
+                    em(140.0) + em(360.0),
+                    HEADER_BAR_COMPACT_H + subbar_h() + header_h() + 3.0 * row_h() + STATUS_BAR_COMPACT_H,
+                ));
                 if let Some(ask) = &b.file_crossing {
                     ctx.min_size(pergola::geom::Size::new(em(500.0), em(300.0)));
                     self.crossing_sheet(ctx, ask, w, h);
@@ -524,6 +971,15 @@ impl View for ScriniumView {
                 if b.stick_sheet.is_some() {
                     self.stick_sheet(ctx, &b, w, h);
                 }
+                let entries = palette_entries(&b);
+                let st_pal = self.state.clone();
+                let fld_pal = self.field.clone();
+                let chr_pal = self.chrome();
+                CommandPalette::new(self.palette.clone(), &entries, w, h, move |cmd| {
+                    run_palette_cmd(&st_pal, &fld_pal, &chr_pal, cmd);
+                })
+                .placeholder("Jump to place or run file action… (Enter to run, Esc to close)")
+                .render(ctx);
             }
             Mode::Picker { .. } => {
                 // The sheet grows to this when the text outgrows the
@@ -565,7 +1021,10 @@ impl ScriniumView {
             let s = self.state.clone();
             ctx.key(1000 + i as u64);
             area(ctx, Rect::new(8.0, y, sw - 16.0, place_h()), 6.0, if on { t.selection_idle() } else { Color::TRANSPARENT }, t.state_hover(), move || with(&s, |b| b.open_place(i)));
-            let g = if p.seal.locked { ph::LOCK_SIMPLE } else if p.network { ph::GLOBE } else if p.stick { ph::USB } else { ph::FOLDER };
+            if on {
+                rect(ctx, 10.0, y + 8.0, 2.0, (place_h() - 16.0).max(8.0), t.accent_mark(), 1.0);
+            }
+            let g = place_icon(p);
             icon(ctx, 16.0, y + em(7.0), g, 20.0, if on { t.accent_fg() } else { t.text_secondary() });
             let room = sw - 16.0 - text_x() - if p.stick && manager { em(30.0) } else { 0.0 };
             text(ctx, text_x(), y + em(15.0), &fit(&p.label, type_size::SM, Weight::Medium, room), type_size::SM, Weight::Medium, t.text_primary());
@@ -592,7 +1051,7 @@ impl ScriniumView {
             ctx.pop();
             if p.stick && manager {
                 let s = self.state.clone();
-                icon_button(ctx, sw - 16.0 - em(28.0), y + em(8.0), ph::EJECT, true, if p.network { "Disconnect" } else { "Eject" }, move || with(&s, |b| b.eject(i)));
+                icon_button(ctx, sw - 16.0 - em(28.0), y + em(8.0), phosphor::EJECT, true, if p.network { "Disconnect" } else { "Eject" }, move || with(&s, |b| b.eject(i)));
             }
         }
     }
@@ -617,7 +1076,7 @@ impl ScriniumView {
                 let s = self.state.clone();
                 ctx.key(3000 + i as u64);
                 area(ctx, Rect::new(8.0, y, sw - 16.0, em(30.0)), 6.0, Color::TRANSPARENT, t.state_hover(), move || with(&s, |b| b.reconnect(i)));
-                icon(ctx, 16.0, y + em(7.0), ph::GLOBE, 16.0, t.text_tertiary());
+                icon(ctx, 16.0, y + em(7.0), phosphor::GLOBE, 16.0, t.text_tertiary());
                 let tx = 24.0 + em(16.0);
                 text(ctx, tx, y + em(15.0), &fit(&label, type_size::SM, Weight::Regular, sw - tx - 16.0), type_size::SM, Weight::Regular, t.text_secondary());
                 ctx.pop();
@@ -627,7 +1086,7 @@ impl ScriniumView {
         let s = self.state.clone();
         ctx.key(2999);
         area(ctx, Rect::new(8.0, foot + 8.0, sw - 16.0, em(32.0)), 6.0, Color::TRANSPARENT, t.state_hover(), move || with(&s, Browser::open_connect));
-        icon(ctx, 16.0, foot + 8.0 + em(6.0), ph::PLUS, 20.0, t.text_secondary());
+        icon(ctx, 16.0, foot + 8.0 + em(6.0), phosphor::PLUS, 20.0, t.text_secondary());
         text(ctx, 24.0 + em(20.0), foot + 8.0 + em(16.0), "Connect to server", type_size::SM, Weight::Medium, t.text_primary());
         ctx.pop();
     }
@@ -681,7 +1140,7 @@ impl ScriniumView {
         let t = ctx.theme;
         let Some(k) = &b.key_changed else { return };
         ctx.key(4100);
-        area(ctx, Rect::new(0.0, 0.0, w, h), 0.0, Color::rgba(0.0, 0.0, 0.0, 0.33), Color::rgba(0.0, 0.0, 0.0, 0.33), || {});
+        area(ctx, Rect::new(0.0, 0.0, w, h), 0.0, t.scrim(), t.scrim(), || {});
         ctx.pop();
         let (cw, ch) = (520.0_f32, 300.0_f32);
         let (x, y) = (((w - cw) / 2.0).max(8.0), ((h - ch) / 2.0).max(8.0));
@@ -690,7 +1149,7 @@ impl ScriniumView {
         let pad = 24.0;
         let (lx, inner) = (x + pad, cw - 2.0 * pad);
         let line = |ctx: &mut Ctx, row: f32, s: &str, c: Color| text(ctx, lx, y + row, &fit(s, type_size::SM, Weight::Regular, inner), type_size::SM, Weight::Regular, c);
-        icon(ctx, lx, y + 20.0, ph::WARNING, 20.0, t.danger_fg());
+        icon(ctx, lx, y + 20.0, phosphor::WARNING, 20.0, t.danger_fg());
         text(ctx, lx + 28.0, y + 32.0, &fit(&format!("{} isn't the server you saved", k.saved.addr.host), type_size::LG, Weight::Semibold, inner - 28.0), type_size::LG, Weight::Semibold, t.text_primary());
         // A WebDAV share saved as trusted has no key of its own: its name
         // must still be vouched for by the trust store.
@@ -730,7 +1189,8 @@ impl ScriniumView {
         let cx = x0 + (w - x0) / 2.0;
         let room = (w - x0 - 48.0).max(0.0);
         let mut y = y0 + ((y1 - y0) * 0.3).min(em(140.0));
-        icon(ctx, cx - 16.0, y, ph::LOCK_SIMPLE, 32.0, t.text_tertiary());
+        rect(ctx, cx - 22.0, y - 6.0, 44.0, 44.0, t.bg_surface(), radius::MD);
+        icon(ctx, cx - 10.0, y + 6.0, phosphor::LOCK_SIMPLE, 20.0, t.text_tertiary());
         // Under a stick sheet the sheet says it: a heading centred on the
         // pane (right of the window's centre) would show past its edge.
         if b.stick_sheet.is_some() {
@@ -784,7 +1244,7 @@ impl ScriniumView {
         let t = ctx.theme;
         let Some(sh) = &b.stick_sheet else { return };
         ctx.key(4300);
-        area(ctx, Rect::new(0.0, 0.0, w, h), 0.0, Color::rgba(0.0, 0.0, 0.0, 0.33), Color::rgba(0.0, 0.0, 0.0, 0.33), || {});
+        area(ctx, Rect::new(0.0, 0.0, w, h), 0.0, t.scrim(), t.scrim(), || {});
         ctx.pop();
         let pad = 24.0;
         let (cw, ch) = (520.0_f32.min(w - 16.0), em(236.0));
@@ -795,12 +1255,10 @@ impl ScriniumView {
         let (lx, inner) = (x + pad, cw - 2.0 * pad);
         let title = |ctx: &mut Ctx, s: &str| text(ctx, lx, y + em(32.0), &fit(s, type_size::LG, Weight::Semibold, inner), type_size::LG, Weight::Semibold, t.text_primary());
         let line = |ctx: &mut Ctx, row: f32, s: &str, c: Color| text(ctx, lx, y + em(row), &fit(s, type_size::SM, Weight::Regular, inner), type_size::SM, Weight::Regular, c);
-        // A tick box: drawn (the UI fonts have no ballot-box glyphs).
         let tick = |ctx: &mut Ctx, row: f32, label: &str, on: bool, key: u64, press: Box<dyn Fn()>| {
             ctx.key(key);
             area(ctx, Rect::new(lx - 6.0, y + em(row) - em(14.0), inner.min(em(320.0)), em(28.0)), 6.0, Color::TRANSPARENT, t.state_hover(), press);
-            rect(ctx, lx, y + em(row) - 8.0, 16.0, 16.0, t.border_strong(), 4.0);
-            rect(ctx, lx + 1.0, y + em(row) - 7.0, 14.0, 14.0, if on { t.accent_fg() } else { t.bg_surface() }, 3.0);
+            draw_checkbox(ctx, lx, y + em(row) - 8.0, 16.0, on);
             text(ctx, lx + 24.0, y + em(row), label, type_size::SM, Weight::Regular, t.text_primary());
             ctx.pop();
         };
@@ -820,7 +1278,7 @@ impl ScriniumView {
         match &sh.ask {
             StickAsk::Format { persona, recovery } => {
                 title(ctx, &if persona == "personal" { format!("Encrypt “{}”?", sh.label) } else { format!("Make “{}” a {} stick?", sh.label, persona_name(persona)) });
-                icon(ctx, lx, y + em(52.0), ph::WARNING, 18.0, t.danger_fg());
+                icon(ctx, lx, y + em(52.0), phosphor::WARNING, 16.0, t.danger_fg());
                 text(ctx, lx + 26.0, y + em(62.0), &fit("Everything on it now will be erased.", type_size::SM, Weight::Medium, inner - 26.0), type_size::SM, Weight::Medium, t.danger_fg());
                 let whose = if persona == "personal" { "you".to_string() } else { format!("{} apps", persona_name(persona)) };
                 line(ctx, 88.0, &format!("Its key stays in Arca on this machine. Only {whose} can open it here;"), t.text_secondary());
@@ -921,7 +1379,7 @@ impl ScriniumView {
         let t = ctx.theme;
         let Some(sheet) = &b.open_sheet else { return };
         ctx.key(4200);
-        area(ctx, Rect::new(0.0, 0.0, w, h), 0.0, Color::rgba(0.0, 0.0, 0.0, 0.33), Color::rgba(0.0, 0.0, 0.0, 0.33), || {});
+        area(ctx, Rect::new(0.0, 0.0, w, h), 0.0, t.scrim(), t.scrim(), || {});
         ctx.pop();
         let pad = 24.0;
         let row = em(44.0);
@@ -967,13 +1425,12 @@ impl ScriniumView {
                 let cy = by + em(16.0);
                 ctx.key(4290);
                 area(ctx, Rect::new(lx - 4.0, cy - em(14.0), lw + 8.0, em(28.0)), 4.0, Color::TRANSPARENT, t.state_hover(), move || with(&s, Browser::toggle_always));
-                rect(ctx, lx, cy - 7.0, 14.0, 14.0, t.border_strong(), 3.0);
-                rect(ctx, lx + 1.0, cy - 6.0, 12.0, 12.0, if *always { t.accent_fg() } else { t.bg_surface() }, 2.0);
+                draw_checkbox(ctx, lx, cy - 8.0, 16.0, *always);
                 text(ctx, lx + 22.0, cy, &fit(&label, type_size::SM, Weight::Regular, inner - cancel - 30.0), type_size::SM, Weight::Regular, t.text_secondary());
                 ctx.pop();
             }
             OpenSheet::Question { req, says, actual, text: as_text } => {
-                icon(ctx, lx, y + 20.0, ph::WARNING, 20.0, t.warning_fg());
+                icon(ctx, lx, y + 20.0, phosphor::WARNING, 20.0, t.warning_fg());
                 text(ctx, lx + 28.0, y + 32.0, &fit(&format!("“{}”", req.name), type_size::LG, Weight::Semibold, inner - 28.0), type_size::LG, Weight::Semibold, t.text_primary());
                 text(ctx, lx, y + em(64.0), &fit(says, type_size::SM, Weight::Regular, inner), type_size::SM, Weight::Regular, t.text_secondary());
                 text(ctx, lx, y + em(86.0), &fit("Open it only if you know where it came from.", type_size::SM, Weight::Regular, inner), type_size::SM, Weight::Regular, t.text_tertiary());
@@ -1003,7 +1460,7 @@ impl ScriniumView {
         let Some(form) = &b.connect else { return };
         // A scrim that takes presses, so nothing behind reacts.
         ctx.key(4000);
-        area(ctx, Rect::new(0.0, 0.0, w, h), 0.0, Color::rgba(0.0, 0.0, 0.0, 0.33), Color::rgba(0.0, 0.0, 0.0, 0.33), || {});
+        area(ctx, Rect::new(0.0, 0.0, w, h), 0.0, t.scrim(), t.scrim(), || {});
         ctx.pop();
         let (cw, ch) = (480.0_f32, 268.0_f32);
         let (x, y) = (((w - cw) / 2.0).max(8.0), ((h - ch) / 2.0).max(8.0));
@@ -1055,7 +1512,7 @@ impl ScriniumView {
                 // A certificate the trust store doesn't vouch for: pinned by
                 // its key, once the user has checked it.
                 let c = form.cert.clone().unwrap_or_default();
-                icon(ctx, lx, y + 20.0, ph::WARNING, 20.0, t.text_secondary());
+                icon(ctx, lx, y + 20.0, phosphor::WARNING, 20.0, t.text_secondary());
                 text(ctx, lx + 28.0, y + 32.0, &format!("Is this really {}?", addr.host), type_size::LG, Weight::Semibold, t.text_primary());
                 line(ctx, 62.0, &crate::connect::untrusted_text(c.untrusted.as_deref().unwrap_or("")), t.text_secondary());
                 line(ctx, 82.0, &format!("Certificate for “{}”, from “{}”, until {}", c.subject, c.issuer, c.expires), t.text_tertiary());
@@ -1071,7 +1528,7 @@ impl ScriniumView {
                 // A password server can't prove who it is (§5.3): say so,
                 // and remember it by its ID.
                 let i = form.smb.clone().unwrap_or_default();
-                icon(ctx, lx, y + 20.0, ph::WARNING, 20.0, t.text_secondary());
+                icon(ctx, lx, y + 20.0, phosphor::WARNING, 20.0, t.text_secondary());
                 text(ctx, lx + 28.0, y + 32.0, &format!("Connect to {}?", addr.host), type_size::LG, Weight::Semibold, t.text_primary());
                 line(ctx, 62.0, &format!("It speaks SMB 3.1.1 and everything is encrypted ({}).", i.cipher), t.text_secondary());
                 line(ctx, 82.0, "A password server can't prove who it is. Scrinium remembers this one", t.text_secondary());
@@ -1085,7 +1542,7 @@ impl ScriniumView {
                 primary(ctx, "Connect to it", c, true, Box::new(move || with(&s, |b| if let Some(f) = &mut b.connect { f.trust() })));
             }
             Step::Key { addr, fingerprint } => {
-                icon(ctx, lx, y + 20.0, ph::WARNING, 20.0, t.text_secondary());
+                icon(ctx, lx, y + 20.0, phosphor::WARNING, 20.0, t.text_secondary());
                 text(ctx, lx + 28.0, y + 32.0, &format!("Is this really {}?", addr.host), type_size::LG, Weight::Semibold, t.text_primary());
                 line(ctx, 66.0, "The server shows this key. Check that it is the one the server's owner", t.text_secondary());
                 line(ctx, 86.0, "gives you. If it isn't, someone may be pretending to be the server.", t.text_secondary());
@@ -1106,10 +1563,7 @@ impl ScriniumView {
                 let s = self.state.clone();
                 ctx.key(4001);
                 area(ctx, Rect::new(lx - 6.0, y + 136.0, 240.0, 28.0), 6.0, Color::TRANSPARENT, t.state_hover(), move || with(&s, |b| if let Some(f) = &mut b.connect { f.remember = !f.remember }));
-                // A drawn box: the UI fonts have no ballot-box glyphs.
-                rect(ctx, lx, y + 142.0, 16.0, 16.0, t.border_strong(), 4.0);
-                // Ticked: a solid box (a hollow one read as empty).
-                rect(ctx, lx + 1.0, y + 143.0, 14.0, 14.0, if form.remember { t.accent_fg() } else { t.bg_surface() }, 3.0);
+                draw_checkbox(ctx, lx, y + 142.0, 16.0, form.remember);
                 text(ctx, lx + 24.0, y + 150.0, "Remember it in Arca", type_size::SM, Weight::Regular, t.text_primary());
                 ctx.pop();
                 // Connect at login (D8): off unless ticked, and only for a
@@ -1118,8 +1572,7 @@ impl ScriniumView {
                 ctx.key(4002);
                 area(ctx, Rect::new(lx - 6.0, y + 166.0, 240.0, 28.0), 6.0, Color::TRANSPARENT, t.state_hover(), move || with(&s, |b| if let Some(f) = &mut b.connect { if f.remember { f.at_login = !f.at_login } }));
                 let on = form.remember && form.at_login;
-                rect(ctx, lx, y + 172.0, 16.0, 16.0, t.border_strong(), 4.0);
-                rect(ctx, lx + 1.0, y + 173.0, 14.0, 14.0, if on { t.accent_fg() } else { t.bg_surface() }, 3.0);
+                draw_checkbox(ctx, lx, y + 172.0, 16.0, on);
                 text(ctx, lx + 24.0, y + 180.0, "Connect when I log in", type_size::SM, Weight::Regular, if form.remember { t.text_primary() } else { t.text_tertiary() });
                 ctx.pop();
                 if let Some(e) = &form.error {
@@ -1152,7 +1605,7 @@ impl ScriniumView {
         if first > 0 {
             text(ctx, cx, cy, "…", type_size::SM, Weight::Regular, t.text_tertiary());
             cx += width("…", type_size::SM, Weight::Regular) + 4.0;
-            icon(ctx, cx, cy - em(7.0), ph::CARET_RIGHT, 14.0, t.text_tertiary());
+            icon(ctx, cx, cy - em(7.0), phosphor::CARET_RIGHT, 14.0, t.text_tertiary());
             cx += em(18.0);
         }
         for (d, n) in names.iter().enumerate().skip(first) {
@@ -1166,7 +1619,7 @@ impl ScriniumView {
             ctx.pop();
             cx += wd;
             if !last {
-                icon(ctx, cx, cy - em(7.0), ph::CARET_RIGHT, 14.0, t.text_tertiary());
+                icon(ctx, cx, cy - em(7.0), phosphor::CARET_RIGHT, 14.0, t.text_tertiary());
                 cx += em(18.0);
             }
         }
@@ -1255,62 +1708,529 @@ impl ScriniumView {
         .emit(ctx);
     }
 
-    /// The quick look pane: the file's name, kind and size, then its text
-    /// (drawn here, never interpreted), its viewer's slot, or why there is
-    /// nothing to show.
-    fn look_pane(&self, ctx: &mut Ctx, l: &crate::browser::Look, x0: f32, y0: f32, x1: f32, y1: f32) {
-        use crate::browser::LookBody;
+    /// Grid icon-tile view of the open folder's entries, in `x0..x1`, `y0..y1`.
+    fn grid(&self, ctx: &mut Ctx, b: &Browser, x0: f32, x1: f32, y0: f32, y1: f32) {
         let t = ctx.theme;
-        let (w, pad) = (x1 - x0, em(14.0));
-        rect(ctx, x0, y0, w, y1 - y0, t.bg_surface(), 0.0);
-        rect(ctx, x0, y0, 1.0, y1 - y0, t.border_default(), 0.0);
-        let inner = (w - 2.0 * pad).max(0.0);
-        let title_width = if l.can_print() { (inner - button_w("Print…") - pad).max(0.0) } else { inner };
-        text(ctx, x0 + pad, y0 + em(22.0), &fit(&l.name, type_size::MD, Weight::Medium, title_width), type_size::MD, Weight::Medium, t.text_primary());
-        if l.can_print() {
-            let state = self.state.clone();
-            let path = l.path.clone();
-            button(ctx, x1 - pad - button_w("Print…"), y0 + em(8.0), "Print…", Look::Ghost, true, move || {
-                with(&state, |b| b.want_look_print = Some(path.clone()));
-            });
+        let lw = (x1 - x0).max(0.0);
+        let lh = (y1 - y0).max(0.0);
+        if b.entries.is_empty() {
+            let msg = match (&b.unreadable, b.place()) {
+                (Some(why), _) => why.clone(),
+                (None, None) => "Nothing to show".into(),
+                (None, Some(_)) => "This folder is empty".into(),
+            };
+            let tw = width(&msg, type_size::SM, Weight::Regular);
+            text(ctx, x0 + (lw - tw) / 2.0, y0 + lh.min(200.0) / 2.0, &msg, type_size::SM, Weight::Regular, t.text_tertiary());
+            return;
         }
-        let words = match &l.body {
-            Some(LookBody::Text { words, .. } | LookBody::Embed { words, .. } | LookBody::Info { words, .. }) => words.clone(),
-            None => "Reading…".into(),
+        let pad = em(12.0);
+        let gap = em(10.0);
+        let tile_w = em(112.0);
+        let tile_h = em(94.0);
+        let cols = (((lw - 2.0 * pad + gap) / (tile_w + gap)).floor().max(1.0)) as usize;
+        let row_step = tile_h + gap;
+        let row_count = b.entries.len().div_ceil(cols);
+        {
+            let mut shown = self.shown_cursor.lock().unwrap();
+            if b.cursor != *shown {
+                *shown = b.cursor;
+                if let Some(i) = b.cursor {
+                    VirtualList::reveal(&self.grid_scroll, i / cols, row_count, row_step, lh);
+                }
+            }
+        }
+        let entries = b.entries.clone();
+        let selected = b.selected.clone();
+        let handlers: Vec<_> = (0..entries.len()).map(|i| std::rc::Rc::new(self.press_handler(i))).collect();
+        VirtualList::new(
+            self.grid_scroll.clone(),
+            Rect::new(x0, y0, lw, lh),
+            row_count,
+            row_step,
+            move |row_idx, ctx| {
+                let t = ctx.theme;
+                let row = ctx.push(Node::stack(
+                    pergola::geom::Axis::Vertical,
+                    Rect::new(0.0, 0.0, lw, row_step),
+                    0.0,
+                ));
+                ctx.set_flex(row, FlexStyle { free: true, ..FlexStyle::default() });
+                let start = row_idx * cols;
+                let end = (start + cols).min(entries.len());
+                for (col, i) in (start..end).enumerate() {
+                    let e = &entries[i];
+                    let sel = selected.binary_search(&i).is_ok();
+                    let tx = pad + col as f32 * (tile_w + gap);
+                    let ty = gap * 0.5;
+                    let h = handlers[i].clone();
+                    let tile_r = Rect::new(tx, ty, tile_w, tile_h);
+                    area(
+                        ctx,
+                        tile_r,
+                        radius::MD,
+                        if sel { t.selection_bg() } else { Color::TRANSPARENT },
+                        if sel { t.selection_bg() } else { t.state_hover() },
+                        move || h(),
+                    );
+                    if sel {
+                        rect(ctx, tx + 2.0, ty + 6.0, 2.0, tile_h - 12.0, t.accent_mark(), 1.0);
+                    }
+                    let badge_sz = em(44.0);
+                    let bx = tx + (tile_w - badge_sz) * 0.5;
+                    let by = ty + em(8.0);
+                    rect(ctx, bx, by, badge_sz, badge_sz, t.bg_surface(), radius::MD);
+                    icon(
+                        ctx,
+                        bx + (badge_sz - 20.0) * 0.5,
+                        by + (badge_sz - 20.0) * 0.5,
+                        file_icon(&e.name, e.dir, e.link),
+                        20.0,
+                        if e.dir { t.accent_fg() } else { t.text_secondary() },
+                    );
+                    let label = fit(&e.name, type_size::SM, Weight::Medium, tile_w - 12.0);
+                    let lw_txt = width(&label, type_size::SM, Weight::Medium);
+                    let fg = if e.link { t.text_tertiary() } else { t.text_primary() };
+                    text(
+                        ctx,
+                        tx + (tile_w - lw_txt) * 0.5,
+                        by + badge_sz + em(14.0),
+                        &label,
+                        type_size::SM,
+                        Weight::Medium,
+                        fg,
+                    );
+                    let sub = if e.dir {
+                        "Folder".to_string()
+                    } else {
+                        fs::size_text(e.size)
+                    };
+                    let sub_fit = fit(&sub, type_size::XS, Weight::Regular, tile_w - 12.0);
+                    let sw_txt = width(&sub_fit, type_size::XS, Weight::Regular);
+                    text(
+                        ctx,
+                        tx + (tile_w - sw_txt) * 0.5,
+                        by + badge_sz + em(29.0),
+                        &sub_fit,
+                        type_size::XS,
+                        Weight::Regular,
+                        t.text_tertiary(),
+                    );
+                    ctx.pop();
+                }
+                ctx.pop();
+            },
+        )
+        .key(78)
+        .backdrop(ctx.theme.bg_canvas())
+        .emit(ctx);
+    }
+
+    /// Formats a POSIX permission mode string for local (non-network) paths
+    /// without following symbolic links.
+    fn permissions_text(path: &std::path::Path, network: bool, read_only: bool) -> String {
+        if network {
+            return if read_only { "Network · Read-only".into() } else { "Network · Read & write".into() };
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(m) = std::fs::symlink_metadata(path) {
+                let mode = m.permissions().mode() & 0o777;
+                let tri = |bits: u32| {
+                    format!(
+                        "{}{}{}",
+                        if bits & 4 != 0 { 'r' } else { '-' },
+                        if bits & 2 != 0 { 'w' } else { '-' },
+                        if bits & 1 != 0 { 'x' } else { '-' },
+                    )
+                };
+                let rwx = format!("{}{}{}", tri(mode >> 6), tri((mode >> 3) & 7), tri(mode & 7));
+                return format!("{rwx} ({mode:04o})");
+            }
+        }
+        if read_only { "Read-only".into() } else { "Read & write".into() }
+    }
+
+    /// Helper to emit one metadata key/value row inside an [`InspectorSection`].
+    fn meta_row(ctx: &mut Ctx, w: f32, key: &str, value: &str) {
+        let t = ctx.theme;
+        let row_h = em(20.0);
+        let row = ctx.push(Node::Rect {
+            rect: Rect::new(0.0, 0.0, w, row_h),
+            fill: Color::TRANSPARENT,
+            radius: 0.0,
+        });
+        ctx.set_flex(row, FlexStyle { free: true, ..FlexStyle::default() });
+        let key_w = em(72.0).min(w * 0.36);
+        let k_fit = fit(key, type_size::XS, Weight::Medium, key_w - 4.0);
+        text(ctx, 0.0, row_h * 0.5, &k_fit, type_size::XS, Weight::Medium, t.text_tertiary());
+        let val_room = (w - key_w).max(20.0);
+        let v_fit = fit(value, type_size::SM, Weight::Regular, val_room);
+        text(ctx, key_w, row_h * 0.5, &v_fit, type_size::SM, Weight::Regular, t.text_primary());
+        ctx.pop();
+    }
+
+    /// Right Quick Look & Info Inspector wrapped in `atrium_chrome::InspectorShell`
+    /// (`Preview | Info` tabs), strictly preserving `LOOK_SLOT` inside the
+    /// visible `ScrollView` viewport.
+    fn inspector_pane(&self, ctx: &mut Ctx, b: &Browser, rect_r: Rect) {
+        let insp_state = if self.inspector.is_open() {
+            self.inspector.clone()
+        } else {
+            // Opened programmatically via `Browser::toggle_look` (`b.look.is_some()`).
+            InspectorState {
+                open: self.state.sibling(true),
+                active_tab: self.inspector.active_tab.clone(),
+                scroll: self.inspector.scroll.clone(),
+            }
         };
-        let sub = format!("{words} · {}", fs::size_text(l.size));
-        text(ctx, x0 + pad, y0 + em(44.0), &fit(&sub, type_size::SM, Weight::Regular, inner), type_size::SM, Weight::Regular, t.text_secondary());
-        let by = y0 + em(62.0);
-        rect(ctx, x0 + pad, by, inner, 1.0, t.border_default(), 0.0);
-        let (top, bottom) = (by + em(10.0), y1 - pad);
-        match &l.body {
-            Some(LookBody::Text { text: body, cut, .. }) => {
-                let lh = em(18.0);
-                let style = TextStyle { family: font::MONO.into(), size: type_size::XS, weight: Weight::Regular, color: t.text_primary() };
-                let room = ((bottom - top) / lh).floor().max(0.0) as usize;
-                let lines: Vec<&str> = body.lines().collect();
-                let shown = lines.len().min(room.saturating_sub(usize::from(*cut || lines.len() > room)));
-                for (i, line) in lines.iter().take(shown).enumerate() {
-                    let line = line.replace('\t', "    ");
-                    let fitted = fit_mono(&line, &style, inner);
-                    ctx.add(Node::Text { rect: Rect::new(x0 + pad, top + i as f32 * lh, 0.0, lh), content: fitted, style: style.clone() });
+
+        let sel_idx = b.cursor.or_else(|| b.selected.first().copied());
+        let sel_entry = sel_idx.and_then(|i| b.entries.get(i)).cloned();
+        let look = b.look.clone();
+        let place = b.place().cloned();
+        let path_parts = b.path.clone();
+        let entries_len = b.entries.len();
+        let dir_path = b.dir();
+        let one_file = sel_entry.as_ref().is_some_and(|e| !e.dir && !e.link);
+        let body_h = (rect_r.h() - INSPECTOR_HEADER_H).max(0.0);
+
+        // ── Preview tab ──
+        let st_prev = self.state.clone();
+        let look_p = look.clone();
+        let sel_p = sel_entry.clone();
+        let place_p = place.clone();
+        let preview_tab = InspectorTab::new("Preview", move |ctx, inner_w| {
+            let t = ctx.theme;
+            if let Some(l) = &look_p {
+                // Header card: file icon + name + kind/size
+                let hdr_h = em(40.0);
+                let hdr = ctx.push(Node::Rect {
+                    rect: Rect::new(0.0, 0.0, inner_w, hdr_h),
+                    fill: Color::TRANSPARENT,
+                    radius: 0.0,
+                });
+                ctx.set_flex(hdr, FlexStyle { free: true, ..FlexStyle::default() });
+                let is_dir = sel_p.as_ref().is_some_and(|e| e.name == l.name && e.dir);
+                let is_link = sel_p.as_ref().is_some_and(|e| e.name == l.name && e.link);
+                icon(
+                    ctx,
+                    0.0,
+                    em(4.0),
+                    file_icon(&l.name, is_dir, is_link),
+                    20.0,
+                    if is_dir { t.accent_fg() } else { t.text_secondary() },
+                );
+                let tx = em(26.0);
+                let text_room = (inner_w - tx).max(20.0);
+                text(
+                    ctx,
+                    tx,
+                    em(12.0),
+                    &fit(&l.name, type_size::SM, Weight::Semibold, text_room),
+                    type_size::SM,
+                    Weight::Semibold,
+                    t.text_primary(),
+                );
+                let words = match &l.body {
+                    Some(
+                        LookBody::Text { words, .. }
+                        | LookBody::Embed { words, .. }
+                        | LookBody::Info { words, .. },
+                    ) => words.clone(),
+                    None => "Reading…".into(),
+                };
+                let sub = format!("{words} · {}", fs::size_text(l.size));
+                text(
+                    ctx,
+                    tx,
+                    em(30.0),
+                    &fit(&sub, type_size::XS, Weight::Regular, text_room),
+                    type_size::XS,
+                    Weight::Regular,
+                    t.text_secondary(),
+                );
+                ctx.pop();
+
+                // Action row (Open / Print…) — compact secondary buttons, 0 accent_fill
+                let can_open = !is_dir && !is_link && one_file;
+                let can_print = l.can_print();
+                let actions_row_h = if can_open || can_print { 26.0 } else { 0.0 };
+                if can_open || can_print {
+                    let act = ctx.push(Node::Rect {
+                        rect: Rect::new(0.0, 0.0, inner_w, actions_row_h),
+                        fill: Color::TRANSPARENT,
+                        radius: 0.0,
+                    });
+                    ctx.set_flex(act, FlexStyle { free: true, ..FlexStyle::default() });
+                    let mut ax = 0.0;
+                    if can_open {
+                        let s = st_prev.clone();
+                        let ob = Button::secondary("Open")
+                            .lead(phosphor::FOLDER_OPEN)
+                            .icon_size(14.0)
+                            .at(ax, 1.0)
+                            .height(24.0)
+                            .on_click(move || with(&s, |b| b.open_selected(false)));
+                        let ow = ob.natural_width();
+                        ob.render(ctx);
+                        ax += ow + space::XS;
+                    }
+                    if can_print {
+                        let s = st_prev.clone();
+                        let path = l.path.clone();
+                        Button::secondary("Print…")
+                            .lead(phosphor::PRINTER)
+                            .icon_size(14.0)
+                            .at(ax, 1.0)
+                            .height(24.0)
+                            .on_click(move || with(&s, |b| b.want_look_print = Some(path.clone())))
+                            .render(ctx);
+                    }
+                    ctx.pop();
                 }
-                if *cut || lines.len() > shown {
-                    text(ctx, x0 + pad, top + shown as f32 * lh + lh / 2.0, "…", type_size::SM, Weight::Regular, t.text_tertiary());
+
+                // Preview surface
+                match &l.body {
+                    Some(LookBody::Embed { .. }) => {
+                        // Keep LOOK_SLOT strictly inside ScrollView's visible viewport
+                        // so `pergola::slot::window_rect` always returns `Some(rect)`.
+                        let overhead = 2.0 * space::SM + hdr_h + actions_row_h + 2.0 * space::SM + 4.0;
+                        let slot_h = (body_h - overhead).clamp(80.0, 420.0);
+                        let id = ctx.add(Node::Rect {
+                            rect: Rect::new(0.0, 0.0, inner_w, slot_h),
+                            fill: t.bg_canvas(),
+                            radius: radius::SM,
+                        });
+                        ctx.slot(id, LOOK_SLOT);
+                    }
+                    Some(LookBody::Text { text: body, cut, .. }) => {
+                        let lh = em(18.0);
+                        let style = TextStyle {
+                            family: font::MONO.into(),
+                            size: type_size::SM,
+                            weight: Weight::Regular,
+                            color: t.text_primary(),
+                        };
+                        let lines: Vec<&str> = body.lines().collect();
+                        let max_lines = 24usize;
+                        let truncated = *cut || lines.len() > max_lines;
+                        let shown = lines.len().min(max_lines);
+                        let card_h = (shown + usize::from(truncated)).max(1) as f32 * lh + 16.0;
+                        let card = ctx.push(Node::Rect {
+                            rect: Rect::new(0.0, 0.0, inner_w, card_h),
+                            fill: t.bg_canvas(),
+                            radius: radius::SM,
+                        });
+                        ctx.set_flex(card, FlexStyle { free: true, ..FlexStyle::default() });
+                        let pad_x = 8.0;
+                        let text_w = (inner_w - 2.0 * pad_x).max(20.0);
+                        for (i, line) in lines.iter().take(shown).enumerate() {
+                            let line = line.replace('\t', "    ");
+                            let fitted = fit_mono(&line, &style, text_w);
+                            ctx.add(Node::Text {
+                                rect: Rect::new(pad_x, 8.0 + i as f32 * lh, text_w, lh),
+                                content: fitted,
+                                style: style.clone(),
+                            });
+                        }
+                        if truncated {
+                            text(
+                                ctx,
+                                pad_x,
+                                8.0 + shown as f32 * lh + lh * 0.5,
+                                "…",
+                                type_size::SM,
+                                Weight::Regular,
+                                t.text_tertiary(),
+                            );
+                        }
+                        ctx.pop();
+                    }
+                    Some(LookBody::Info { why, .. }) => {
+                        let card_h = if why.is_some() { em(68.0) } else { em(44.0) };
+                        let card = ctx.push(Node::Rect {
+                            rect: Rect::new(0.0, 0.0, inner_w, card_h),
+                            fill: t.bg_canvas(),
+                            radius: radius::SM,
+                        });
+                        ctx.set_flex(card, FlexStyle { free: true, ..FlexStyle::default() });
+                        icon(ctx, 12.0, 12.0, phosphor::FILE_TEXT, 20.0, t.text_tertiary());
+                        if let Some(why) = why {
+                            text(
+                                ctx,
+                                12.0,
+                                em(48.0),
+                                &fit(why, type_size::SM, Weight::Regular, (inner_w - 24.0).max(20.0)),
+                                type_size::SM,
+                                Weight::Regular,
+                                t.text_secondary(),
+                            );
+                        }
+                        ctx.pop();
+                    }
+                    None => {}
                 }
+            } else {
+                // Inspector open without an active Quick Look file yet: show selection/folder card.
+                let card_h = em(82.0);
+                let card = ctx.push(Node::Rect {
+                    rect: Rect::new(0.0, 0.0, inner_w, card_h),
+                    fill: t.bg_canvas(),
+                    radius: radius::SM,
+                });
+                ctx.set_flex(card, FlexStyle { free: true, ..FlexStyle::default() });
+                let (ic, title_s, sub_s) = if let Some(e) = &sel_p {
+                    let sub = if e.dir {
+                        "Folder".to_string()
+                    } else {
+                        format!("{} · {}", fs::kind_of(&e.name, false), fs::size_text(e.size))
+                    };
+                    (file_icon(&e.name, e.dir, e.link), e.name.clone(), sub)
+                } else {
+                    let folder_name = place_p
+                        .as_ref()
+                        .map(|p| p.label.clone())
+                        .unwrap_or_else(|| "Folder".into());
+                    (
+                        phosphor::FOLDER_OPEN,
+                        folder_name,
+                        format!("{entries_len} item{}", if entries_len == 1 { "" } else { "s" }),
+                    )
+                };
+                icon(ctx, 12.0, 14.0, ic, 20.0, t.accent_fg());
+                let tx = 40.0;
+                let room = (inner_w - tx - 10.0).max(20.0);
+                text(ctx, tx, 22.0, &fit(&title_s, type_size::SM, Weight::Semibold, room), type_size::SM, Weight::Semibold, t.text_primary());
+                text(ctx, tx, 40.0, &fit(&sub_s, type_size::XS, Weight::Regular, room), type_size::XS, Weight::Regular, t.text_secondary());
+                text(ctx, 12.0, 64.0, &fit("Press Space for Quick Look", type_size::XS, Weight::Regular, (inner_w - 24.0).max(20.0)), type_size::XS, Weight::Regular, t.text_tertiary());
+                ctx.pop();
             }
-            Some(LookBody::Embed { .. }) => {
-                let id = ctx.add(Node::Rect { rect: Rect::new(x0 + pad, top, inner, (bottom - top).max(0.0)), fill: t.bg_canvas(), radius: 6.0 });
-                ctx.slot(id, LOOK_SLOT);
-            }
-            Some(LookBody::Info { why, .. }) => {
-                icon(ctx, x0 + pad, top + em(4.0), ph::FILE_TEXT, 32.0, t.text_tertiary());
-                if let Some(why) = why {
-                    text(ctx, x0 + pad, top + em(56.0), &fit(why, type_size::SM, Weight::Regular, inner), type_size::SM, Weight::Regular, t.text_secondary());
+        })
+        .icon(phosphor::EYE);
+
+        // ── Info tab ──
+        let st_info = self.state.clone();
+        let sec_gen = self.sec_general.clone();
+        let sec_loc = self.sec_location.clone();
+        let look_i = look;
+        let sel_i = sel_entry;
+        let place_i = place;
+        let info_tab = InspectorTab::new("Info", move |ctx, inner_w| {
+            let (name, kind, size_s, mod_s, full_path) = if let Some(e) = &sel_i {
+                let kind = if e.link {
+                    "Symbolic link".into()
+                } else {
+                    fs::kind_of(&e.name, e.dir).to_string()
+                };
+                let size_s = if e.dir { "—".into() } else { fs::size_text(e.size) };
+                let mod_s = e.modified.map(fs::time_text).unwrap_or_else(|| "—".into());
+                let fp = dir_path.as_ref().map(|d| d.join(&e.name));
+                (e.name.clone(), kind, size_s, mod_s, fp)
+            } else {
+                let name = path_parts
+                    .last()
+                    .cloned()
+                    .or_else(|| place_i.as_ref().map(|p| p.label.clone()))
+                    .unwrap_or_else(|| "Files".into());
+                (
+                    name,
+                    "Folder".into(),
+                    format!("{entries_len} item{}", if entries_len == 1 { "" } else { "s" }),
+                    "—".into(),
+                    dir_path.clone(),
+                )
+            };
+
+            InspectorSection::new("General", inner_w)
+                .collapsible(sec_gen.clone())
+                .show(ctx, |ctx| {
+                    Self::meta_row(ctx, inner_w, "Name", &name);
+                    Self::meta_row(ctx, inner_w, "Kind", &kind);
+                    Self::meta_row(ctx, inner_w, "Size", &size_s);
+                    Self::meta_row(ctx, inner_w, "Modified", &mod_s);
+                });
+
+            let place_label = place_i.as_ref().map(|p| p.label.as_str()).unwrap_or("—");
+            let mut rel = String::from("/");
+            rel.push_str(&path_parts.join("/"));
+            if sel_i.is_some() {
+                if !path_parts.is_empty() {
+                    rel.push('/');
                 }
+                rel.push_str(&name);
             }
-            None => {}
-        }
+            let network = place_i.as_ref().is_some_and(|p| p.network);
+            let read_only = place_i.as_ref().is_some_and(|p| p.read_only);
+            let perms = full_path
+                .as_deref()
+                .map(|p| Self::permissions_text(p, network, read_only))
+                .unwrap_or_else(|| if read_only { "Read-only".into() } else { "Read & write".into() });
+
+            InspectorSection::new("Location", inner_w)
+                .collapsible(sec_loc.clone())
+                .show(ctx, |ctx| {
+                    Self::meta_row(ctx, inner_w, "Place", place_label);
+                    Self::meta_row(ctx, inner_w, "Path", &rel);
+                    Self::meta_row(ctx, inner_w, "Permissions", &perms);
+                });
+
+            let can_print = look_i.as_ref().is_some_and(QuickLook::can_print);
+            if one_file || can_print {
+                InspectorSection::new("Actions", inner_w)
+                    .show_divider(false)
+                    .show(ctx, |ctx| {
+                        let row = ctx.push(Node::Rect {
+                            rect: Rect::new(0.0, 0.0, inner_w, 26.0),
+                            fill: Color::TRANSPARENT,
+                            radius: 0.0,
+                        });
+                        ctx.set_flex(row, FlexStyle { free: true, ..FlexStyle::default() });
+                        let mut ax = 0.0;
+                        if one_file {
+                            let s1 = st_info.clone();
+                            let b1 = Button::secondary("Open")
+                                .lead(phosphor::FOLDER_OPEN)
+                                .icon_size(14.0)
+                                .at(ax, 1.0)
+                                .height(24.0)
+                                .on_click(move || with(&s1, |b| b.open_selected(false)));
+                            let w1 = b1.natural_width();
+                            b1.render(ctx);
+                            ax += w1 + space::XS;
+                        }
+                        if can_print {
+                            if let Some(l) = &look_i {
+                                let s2 = st_info.clone();
+                                let path = l.path.clone();
+                                Button::secondary("Print…")
+                                    .lead(phosphor::PRINTER)
+                                    .icon_size(14.0)
+                                    .at(ax, 1.0)
+                                    .height(24.0)
+                                    .on_click(move || {
+                                        with(&s2, |b| b.want_look_print = Some(path.clone()))
+                                    })
+                                    .render(ctx);
+                            }
+                        }
+                        ctx.pop();
+                    });
+            }
+        })
+        .icon(phosphor::INFO);
+
+        let st_close = self.state.clone();
+        let insp_close = self.inspector.clone();
+        InspectorShell::new(insp_state, rect_r, vec![preview_tab, info_tab])
+            .on_close(move || {
+                insp_close.set_open(false);
+                with(&st_close, |b| {
+                    b.look = None;
+                    b.want_look = None;
+                });
+            })
+            .render(ctx);
     }
 
     fn manager(&self, ctx: &mut Ctx, b: &Browser, w: f32, h: f32) {
@@ -1318,87 +2238,200 @@ impl ScriniumView {
         let x0 = side_for(w);
         let slot = ctx.add(Node::Rect { rect: Rect::new(0.0, 0.0, w, h), fill: Color::TRANSPARENT, radius: 0.0 });
         ctx.slot(slot, PRINT_SLOT);
-        self.sidebar(ctx, b, 0.0, x0, h);
-        let compact = compact(h);
-        // Toolbar: back, up, the path.
-        rect(ctx, x0, toolbar_h() - 1.0, w - x0, 1.0, t.border_default(), 0.0);
-        let s = self.state.clone();
-        icon_button(ctx, x0 + 10.0, em(10.0), ph::ARROW_LEFT, b.can_go_back(), "Back (Alt-Left)", move || with(&s, Browser::go_back));
-        let s = self.state.clone();
-        icon_button(ctx, x0 + 10.0 + em(32.0), em(10.0), ph::ARROW_UP, !b.path.is_empty(), "Up (Backspace)", move || with(&s, Browser::up));
-        let cx = x0 + 20.0 + em(64.0);
-        // Short: the path keeps two fifths of the row, the actions the rest.
-        let crumbs_end = if compact { cx + (w - 16.0 - cx) * 0.4 } else { w - 16.0 };
-        self.crumbs(ctx, b, cx, toolbar_h() / 2.0, crumbs_end);
 
-        // What can be done here.
-        let ay = if compact { 4.0 } else { toolbar_h() + 4.0 };
+        let compact_h = compact(h);
+        let st_h = if compact_h { STATUS_BAR_COMPACT_H } else { STATUS_BAR_H };
         // A Locked stick, or another persona's, has no folder to act in.
         let open = b.dir().is_some() && b.unreadable.is_none();
         let writable = open && !b.place().is_some_and(|p| p.read_only);
         let n = b.selected.len();
-        // A toolbar: when the text grows or the window narrows, what no
-        // longer fits goes into its "More" menu (resolution-independence.md §6.3).
-        let hid = if b.show_hidden { "Hide hidden files" } else { "Show hidden files" };
-        let hw = width(hid, type_size::SM, Weight::Medium) + em(28.0);
-        let (s1, f1, s2, f2) = (self.state.clone(), self.field.clone(), self.state.clone(), self.field.clone());
-        let (s3, s4, s5, s6) = (self.state.clone(), self.state.clone(), self.state.clone(), self.state.clone());
-        let (s7, s8, s9) = (self.state.clone(), self.state.clone(), self.state.clone());
         let one_file = n == 1 && b.entries.get(b.selected[0]).is_some_and(|e| !e.dir && !e.link);
+        let insp_open = self.inspector.is_open() || b.look.is_some();
+
+        // ── 1. Unified Atrium HeaderBar (38 px default / 36 px compact) ──
+        let folder_title = b
+            .path
+            .last()
+            .cloned()
+            .or_else(|| b.place().map(|p| p.label.clone()))
+            .unwrap_or_else(|| "Files".into());
+        let (s_back, s_up, s_rel, s_nf, f_nf) = (
+            self.state.clone(),
+            self.state.clone(),
+            self.state.clone(),
+            self.state.clone(),
+            self.field.clone(),
+        );
+        let qa = QuickAccessBar::new()
+            .back(b.can_go_back(), move || with(&s_back, Browser::go_back))
+            .action(
+                QuickAction::new("Up", phosphor::ARROW_UP, "Up  Backspace", move || {
+                    with(&s_up, Browser::up)
+                })
+                .enabled(!b.path.is_empty()),
+            )
+            .refresh(move || with(&s_rel, Browser::reload))
+            .action(
+                QuickAction::new(
+                    "New folder",
+                    phosphor::FOLDER_PLUS,
+                    "New folder  Ctrl+Shift+N",
+                    move || begin_edit(&s_nf, &f_nf, false),
+                )
+                .enabled(writable),
+            );
+        let view_tabs = vec![
+            CapsuleTab::new("List")
+                .icon(phosphor::LIST_BULLETS)
+                .tooltip("List view"),
+            CapsuleTab::new("Grid")
+                .icon(phosphor::SQUARES_FOUR)
+                .tooltip("Grid view"),
+        ];
+        let pal_open = self.palette.clone();
+        let s_hid = self.state.clone();
+        let s_insp = self.state.clone();
+        let insp_tog = self.inspector.clone();
+        let mut hdr = HeaderBar::new(w)
+            .app_mark(AppMark::new(phosphor::FILES, "Scrinium"))
+            .title(folder_title, false)
+            .quick_access(qa)
+            .capsule_tabs(self.view_mode.clone(), view_tabs)
+            .on_command_palette(move || pal_open.open())
+            .right_action(
+                QuickAction::new(
+                    if b.show_hidden { "Hide hidden files" } else { "Show hidden files" },
+                    if b.show_hidden { phosphor::EYE } else { phosphor::EYE_SLASH },
+                    if b.show_hidden {
+                        "Hide hidden files  Ctrl+H"
+                    } else {
+                        "Show hidden files  Ctrl+H"
+                    },
+                    move || with(&s_hid, Browser::toggle_hidden),
+                )
+                .active(b.show_hidden)
+                .enabled(open),
+            )
+            .inspector_toggle_tooltip(
+                insp_open,
+                "Quick Look & Info  Space / Ctrl+Alt+I",
+                move || toggle_inspector(&s_insp, &insp_tog),
+            );
+        if compact_h {
+            hdr = hdr.compact();
+        }
+        let hdr_h = hdr.height_px();
+        hdr.render(ctx);
+
+        let body_bottom = (h - st_h).max(hdr_h);
+
+        // ── 2. Left Places & Servers sidebar ──
+        self.sidebar(ctx, b, hdr_h, x0, body_bottom);
+
+        // Reserve right inspector column when open (268 px at 1280×720).
+        let insp_w = if insp_open { inspector_w(w - x0) } else { 0.0 };
+        let main_x1 = (w - insp_w).max(x0);
+        let main_w = (main_x1 - x0).max(0.0);
+
+        // ── 3. Sleek 30 px Breadcrumb + Compact Action Icons Sub-Strip ──
+        let sub_h = subbar_h();
+        rect(ctx, x0, hdr_h, main_w, sub_h, t.bg_canvas(), 0.0);
+        rect(ctx, x0, hdr_h + sub_h - stroke::DEFAULT, main_w, stroke::DEFAULT, t.border_default(), 0.0);
+
+        let (s1, f1) = (self.state.clone(), self.field.clone());
+        let (s2, s3, s4, s5, s6, s7) = (
+            self.state.clone(),
+            self.state.clone(),
+            self.state.clone(),
+            self.state.clone(),
+            self.state.clone(),
+            self.state.clone(),
+        );
         let mut items = vec![
-            ToolItem::new("Open", move || with(&s7, |b| b.open_selected(false))).priority(1).enabled(open && one_file),
-            ToolItem::new("Open with…", move || with(&s8, |b| b.open_selected(true))).priority(2).enabled(open && one_file),
-            ToolItem::new("New folder", move || begin_edit(&s1, &f1, false)).priority(2).enabled(writable),
-            ToolItem::new("Rename", move || begin_edit(&s2, &f2, true)).priority(1).enabled(writable && n == 1),
-            ToolItem::new("Delete", move || with(&s3, Browser::ask_delete)).priority(1).enabled(writable && n > 0),
-            ToolItem::new("Copy", move || with(&s4, |b| b.copy(false))).priority(3).enabled(open && n > 0),
-            ToolItem::new("Cut", move || with(&s5, |b| b.copy(true))).priority(2).enabled(writable && n > 0),
-            ToolItem::new("Paste", move || with(&s6, Browser::paste)).priority(3).enabled(writable && b.clip.is_some()),
+            ToolItem::new("Open", move || with(&s6, |b| b.open_selected(false)))
+                .icon(phosphor::FOLDER_OPEN)
+                .priority(1)
+                .enabled(open && one_file),
+            ToolItem::new("Open with…", move || with(&s7, |b| b.open_selected(true)))
+                .icon(phosphor::SHARE_FAT)
+                .priority(2)
+                .enabled(open && one_file),
+            ToolItem::new("Rename", move || begin_edit(&s1, &f1, true))
+                .icon(phosphor::PENCIL_SIMPLE)
+                .priority(1)
+                .enabled(writable && n == 1),
+            ToolItem::new("Copy", move || with(&s3, |b| b.copy(false)))
+                .icon(phosphor::COPY)
+                .priority(3)
+                .enabled(open && n > 0),
+            ToolItem::new("Cut", move || with(&s4, |b| b.copy(true)))
+                .icon(phosphor::SCISSORS)
+                .priority(2)
+                .enabled(writable && n > 0),
+            ToolItem::new("Paste", move || with(&s5, Browser::paste))
+                .icon(phosphor::CLIPBOARD_TEXT)
+                .priority(3)
+                .enabled(writable && b.clip.is_some()),
+            ToolItem::new("Delete", move || with(&s2, Browser::ask_delete))
+                .icon(phosphor::TRASH)
+                .priority(1)
+                .enabled(writable && n > 0),
         ];
         // A USB stick (not a share) can be sealed for this persona
-        // (tessera-encryption.md §7.1); first into More.
+        // (tessera-encryption.md §7.1); priority 0 so it moves cleanly into More.
         if let Some(i) = b.at.filter(|_| b.place().is_some_and(|p| p.stick && !p.network)) {
             let s = self.state.clone();
-            items.push(ToolItem::new(&b.format_words(), move || with(&s, |b| b.ask_format(i))).priority(0).enabled(b.stick_sheet.is_none()));
+            items.push(
+                ToolItem::new(&b.format_words(), move || with(&s, |b| b.ask_format(i)))
+                    .priority(0)
+                    .enabled(b.stick_sheet.is_none()),
+            );
         }
-        // An open sealed stick of this persona's: its key can be forgotten (§9).
         if let Some(i) = b.at.filter(|_| b.place().is_some_and(|p| Browser::forgettable(p, &b.persona))) {
             let s = self.state.clone();
-            items.push(ToolItem::new("Forget this stick's key…", move || with(&s, |b| b.ask_forget(i))).priority(0).enabled(b.stick_sheet.is_none()));
+            items.push(
+                ToolItem::new("Forget this stick's key…", move || with(&s, |b| b.ask_forget(i)))
+                    .priority(0)
+                    .enabled(b.stick_sheet.is_none()),
+            );
         }
         if let Some(i) = b.at.filter(|_| b.place().is_some_and(|p| Browser::code_removable(p, &b.persona))) {
             let s = self.state.clone();
-            items.push(ToolItem::new("Remove recovery code…", move || with(&s, |b| b.ask_remove_code(i))).priority(0).enabled(b.stick_sheet.is_none()));
+            items.push(
+                ToolItem::new("Remove recovery code…", move || with(&s, |b| b.ask_remove_code(i)))
+                    .priority(0)
+                    .enabled(b.stick_sheet.is_none()),
+            );
         }
-        if compact {
-            // The hidden-files switch joins them, first into More.
-            items.push(ToolItem::new(hid, move || with(&s9, Browser::toggle_hidden)).priority(0).enabled(open));
-            let tx = crumbs_end + 8.0;
-            Toolbar::new(Rect::new(tx, ay, (w - 8.0 - tx).max(0.0), toolbar_h() - 8.0), self.more.clone(), items).render(ctx);
-        } else {
-            let tx = x0 + 8.0;
-            Toolbar::new(Rect::new(tx, ay, (w - hw - 16.0 - tx).max(0.0), actions_h() - 8.0), self.more.clone(), items).render(ctx);
-            let s = self.state.clone();
-            button(ctx, w - hw - 8.0, ay + ((actions_h() - 8.0 - em(32.0)) / 2.0).max(0.0), hid, Look::Ghost, open, move || with(&s, Browser::toggle_hidden));
+        // Breadcrumbs on the left of the sub-strip; compact icon toolbar on the right.
+        let desired_tb_w = (items.len() as f32 * 28.0 + 16.0).min((main_w * 0.56).max(0.0));
+        let crumbs_x = x0 + 12.0;
+        let crumbs_end = (main_x1 - desired_tb_w - 12.0).max(crumbs_x + 48.0).min(main_x1 - 12.0);
+        self.crumbs(ctx, b, crumbs_x, hdr_h + sub_h * 0.5, crumbs_end);
+        let tb_x = crumbs_end + 8.0;
+        let tb_w = (main_x1 - 8.0 - tb_x).max(0.0);
+        if tb_w >= 28.0 {
+            // Height 24 px keeps Pergola `Button::is_compact()` true (`14 pt` icons).
+            let tb_h = 24.0_f32.min(sub_h - 4.0).max(16.0);
+            let tb_y = hdr_h + (sub_h - tb_h) * 0.5;
+            Toolbar::new(Rect::new(tb_x, tb_y, tb_w, tb_h), self.more.clone(), items).render(ctx);
         }
-        let mut y = if compact { toolbar_h() } else { toolbar_h() + actions_h() };
-        rect(ctx, x0, y - 1.0, w - x0, 1.0, t.border_default(), 0.0);
 
-        // A name being typed, or a question.
+        let mut y = hdr_h + sub_h;
+
+        // ── 4. Contextual Edit / Delete / Older-Copy Strips ──
         if let Some(edit) = &b.edit {
-            rect(ctx, x0, y, w - x0, strip_h(), t.accent_bg(), 0.0);
+            rect(ctx, x0, y, main_w, strip_h(), t.accent_bg(), 0.0);
             let label = match edit {
                 Edit::NewFolder => "New folder:".to_string(),
                 Edit::Rename(n) => format!("Rename “{}” to:", fit(n, type_size::SM, Weight::Medium, 160.0)),
             };
             text(ctx, x0 + 16.0, y + strip_h() / 2.0, &label, type_size::SM, Weight::Medium, t.text_primary());
             let go = if matches!(edit, Edit::NewFolder) { "Create" } else { "Rename" };
-            // The buttons keep their room at the strip's end; the field
-            // takes what is left, at least 120 pt.
             let buttons = 10.0 + button_w(go) + 6.0 + button_w("Cancel") + 12.0;
             let fx = x0 + 24.0 + width(&label, type_size::SM, Weight::Medium);
-            let fx = fx.min(w - buttons - 120.0).max(x0 + 16.0);
-            let fw = (w - fx - buttons).clamp(120.0, 320.0);
+            let fx = fx.min(main_x1 - buttons - 120.0).max(x0 + 16.0);
+            let fw = (main_x1 - fx - buttons).clamp(120.0, 320.0);
             let s = self.state.clone();
             let holder = ctx.push(Node::Rect { rect: Rect::new(fx, y + em(8.0), fw, em(32.0)), fill: Color::TRANSPARENT, radius: 0.0 });
             TextField::new(self.field.clone()).at(fx, y + em(8.0)).width(fw).on_submit(move |v| with(&s, |b| b.commit_edit(v))).render(ctx);
@@ -1416,15 +2449,15 @@ impl ScriniumView {
             button(ctx, bx + bw + 6.0, y + em(8.0), "Cancel", Look::Ghost, true, move || with(&s, Browser::cancel_edit));
             y += strip_h();
         } else if let Some(names) = &b.confirm_delete {
-            rect(ctx, x0, y, w - x0, strip_h(), t.accent_bg(), 0.0);
-            // The buttons keep their room at the strip's end; the question
-            // gives up the name's length, then its second sentence.
+            rect(ctx, x0, y, main_w, strip_h(), t.accent_bg(), 0.0);
             let tx = x0 + 14.0 + em(28.0);
-            let room = (w - tx - 12.0 - button_w("Delete") - 6.0 - button_w("Cancel") - 12.0).max(0.0);
+            let room = (main_x1 - tx - 12.0 - button_w("Delete") - 6.0 - button_w("Cancel") - 12.0).max(0.0);
             let q = delete_question(names, room);
-            icon(ctx, x0 + 14.0, y + em(14.0), ph::WARNING, 20.0, t.danger_fg());
+            icon(ctx, x0 + 14.0, y + em(14.0), phosphor::WARNING, 20.0, t.danger_fg());
             text(ctx, tx, y + strip_h() / 2.0, &q, type_size::SM, Weight::Medium, t.text_primary());
-            let bx = (tx + 12.0 + width(&q, type_size::SM, Weight::Medium)).min(w - 12.0 - button_w("Delete") - 6.0 - button_w("Cancel")).max(tx);
+            let bx = (tx + 12.0 + width(&q, type_size::SM, Weight::Medium))
+                .min(main_x1 - 12.0 - button_w("Delete") - 6.0 - button_w("Cancel"))
+                .max(tx);
             let s = self.state.clone();
             let bw = button(ctx, bx, y + em(8.0), "Delete", Look::Danger, true, move || with(&s, Browser::delete_confirmed));
             let s = self.state.clone();
@@ -1434,68 +2467,125 @@ impl ScriniumView {
 
         // An older copy, open read-only (§8): it can be made current.
         if let Some(i) = b.at.filter(|_| b.place().is_some_and(|p| p.seal.older && !p.seal.locked)) {
-            rect(ctx, x0, y, w - x0, strip_h(), t.accent_bg(), 0.0);
-            icon(ctx, x0 + 14.0, y + em(14.0), ph::CLOCK, 20.0, t.text_secondary());
+            rect(ctx, x0, y, main_w, strip_h(), t.accent_bg(), 0.0);
+            icon(ctx, x0 + 14.0, y + em(14.0), phosphor::CLOCK, 20.0, t.text_secondary());
             let tx = x0 + 14.0 + em(28.0);
             let label = "Use this copy as current…";
-            let room = (w - tx - 12.0 - button_w(label) - 12.0).max(0.0);
+            let room = (main_x1 - tx - 12.0 - button_w(label) - 12.0).max(0.0);
             let q = fit("This is an older copy of this stick, open read-only", type_size::SM, Weight::Medium, room);
             text(ctx, tx, y + strip_h() / 2.0, &q, type_size::SM, Weight::Medium, t.text_primary());
             let s = self.state.clone();
-            button(ctx, w - 12.0 - button_w(label), y + em(8.0), label, Look::Secondary, b.stick_sheet.is_none(), move || with(&s, |b| b.ask_about(i)));
+            button(ctx, main_x1 - 12.0 - button_w(label), y + em(8.0), label, Look::Secondary, b.stick_sheet.is_none(), move || with(&s, |b| b.ask_about(i)));
             y += strip_h();
         }
 
-        // A Locked stick, or another persona's: what it is, not its files.
+        // ── 5. Main File View (List or Grid) + Right Quick Look / Info Inspector ──
         if let Some((i, p)) = b.at.zip(b.place()).filter(|(_, p)| !p.browsable(&b.persona)) {
-            self.sealed_pane(ctx, b, i, p, x0, w, y, h - status_h());
+            self.sealed_pane(ctx, b, i, p, x0, main_x1, y, body_bottom);
+        } else if self.view_mode.get() == 1 {
+            self.grid(ctx, b, x0, main_x1, y, body_bottom);
         } else {
-            // Quick look takes the right of the list (opening-files.md §7).
-            let lw = if b.look.is_some() { ((w - x0) * 0.45).clamp(em(260.0), em(480.0)).min((w - x0) * 0.6) } else { 0.0 };
             // Room for the Kind and Modified columns (em-sized) beside a useful name.
-            self.list(ctx, b, x0, w - lw, y, h - status_h(), w - lw - x0 > em(620.0));
-            if let Some(l) = &b.look {
-                self.look_pane(ctx, l, w - lw, y, w, h - status_h());
-            }
+            self.list(ctx, b, x0, main_x1, y, body_bottom, main_x1 - x0 > em(620.0));
+        }
+        if insp_open && insp_w > 0.0 {
+            self.inspector_pane(ctx, b, Rect::new(main_x1, hdr_h, insp_w, (body_bottom - hdr_h).max(0.0)));
         }
 
-        // The status line.
-        let sy = h - status_h();
-        rect(ctx, x0, sy, w - x0, status_h(), t.bg_surface(), 0.0);
-        rect(ctx, x0, sy, w - x0, 1.0, t.border_default(), 0.0);
-        let (msg, color) = match &b.notice {
-            Some(n) => (n.text.clone(), if n.error { t.danger_fg() } else { t.text_secondary() }),
+        // ── 6. Unified Bottom StatusBar (28 px default / 26 px compact) ──
+        let (msg, is_error) = match &b.notice {
+            Some(notice) => (notice.text.clone(), notice.error),
             None => {
                 let items = b.entries.len();
                 let mut s = format!("{items} item{}", if items == 1 { "" } else { "s" });
                 if n > 0 {
                     s += &format!(", {n} selected");
                 }
-                (s, t.text_secondary())
+                (s, false)
             }
         };
-        text(ctx, x0 + 16.0, sy + status_h() / 2.0, &fit(&msg, type_size::XS, Weight::Regular, w - x0 - 220.0), type_size::XS, Weight::Regular, color);
-        let mut right = w - 16.0;
-        if let Some(p) = b.place().filter(|p| p.stick && p.size > 0) {
-            let r = format!("{} free of {}{}", fs::size_text(p.free), fs::size_text(p.size), if p.read_only { " · read-only" } else { "" });
-            let rw = width(&r, type_size::XS, Weight::Regular);
-            text(ctx, w - rw - 16.0, sy + status_h() / 2.0, &r, type_size::XS, Weight::Regular, t.text_tertiary());
-            right -= rw + 16.0;
+        let free_text = b
+            .place()
+            .filter(|p| p.stick && p.size > 0)
+            .map(|p| {
+                format!(
+                    "{} free of {}{}",
+                    fs::size_text(p.free),
+                    fs::size_text(p.size),
+                    if p.read_only { " · read-only" } else { "" }
+                )
+            });
+        let at_login = b
+            .place()
+            .filter(|p| p.network)
+            .and_then(|p| b.at_login.get(&p.id).map(|on| (p.id.clone(), *on)));
+
+        let mut bar = StatusBar::new(Rect::new(0.0, body_bottom, w, st_h));
+        if compact_h {
+            bar = bar.compact();
         }
-        // A share's "connect at login" (D8), once dispensatord said which.
-        if let Some((part, on)) = b.place().filter(|p| p.network).and_then(|p| b.at_login.get(&p.id).map(|on| (p.id.clone(), *on))) {
-            let label = "Connect at login";
-            let lw = width(label, type_size::XS, Weight::Regular) + 20.0;
-            let x = right - lw;
+        if is_error {
+            bar = bar.left_slot(move |ctx, r| {
+                let st = TextStyle {
+                    family: font::SANS.into(),
+                    size: type_size::XS,
+                    weight: Weight::Medium,
+                    color: ctx.theme.danger_fg(),
+                };
+                let disp = truncate_to_width(&msg, &st, r.w());
+                if !disp.is_empty() {
+                    let m = Node::measure_text(&disp, &st);
+                    ctx.add(Node::Text {
+                        rect: Rect::new(r.x(), r.y() + (r.h() - m.h) / 2.0, m.w.min(r.w()), m.h),
+                        content: disp,
+                        style: st,
+                    });
+                }
+            });
+        } else {
+            bar = bar.status_text(msg);
+        }
+        if let Some((part, on)) = at_login {
             let s = self.state.clone();
-            ctx.key(4100);
-            area(ctx, Rect::new(x - 4.0, sy + 2.0, lw + 8.0, status_h() - 4.0), 4.0, Color::TRANSPARENT, t.state_hover(), move || with(&s, |b| b.want_at_login = Some((part.clone(), !on))));
-            let cy = sy + status_h() / 2.0;
-            rect(ctx, x, cy - 6.0, 12.0, 12.0, t.border_strong(), 3.0);
-            rect(ctx, x + 1.0, cy - 5.0, 10.0, 10.0, if on { t.accent_fg() } else { t.bg_surface() }, 2.0);
-            text(ctx, x + 18.0, cy, label, type_size::XS, Weight::Regular, t.text_secondary());
-            ctx.pop();
+            bar = bar.toggle(StatusToggle::new(
+                "Connect at login",
+                phosphor::PLUGS_CONNECTED,
+                if on {
+                    "Connect at login: On"
+                } else {
+                    "Connect at login: Off"
+                },
+                on,
+                move || with(&s, |b| b.want_at_login = Some((part.clone(), !on))),
+            ));
+            bar = bar.right_text("Connect at login");
+            if let Some(free) = free_text {
+                let st_measure = TextStyle {
+                    family: font::SANS.into(),
+                    size: type_size::XS,
+                    weight: Weight::Regular,
+                    color: Color::TRANSPARENT,
+                };
+                let fw = Node::measure_text(&free, &st_measure).w.ceil() + 12.0;
+                bar = bar.right_slot(fw, move |ctx, r| {
+                    let st = TextStyle {
+                        family: font::SANS.into(),
+                        size: type_size::XS,
+                        weight: Weight::Regular,
+                        color: ctx.theme.text_tertiary(),
+                    };
+                    let m = Node::measure_text(&free, &st);
+                    ctx.add(Node::Text {
+                        rect: Rect::new(r.x() + (r.w() - m.w).max(0.0), r.y() + (r.h() - m.h) / 2.0, m.w.min(r.w()), m.h),
+                        content: free.clone(),
+                        style: st,
+                    });
+                });
+            }
+        } else if let Some(free) = free_text {
+            bar = bar.right_text(free);
         }
+        bar.render(ctx);
     }
 
     fn picker(&self, ctx: &mut Ctx, b: &Browser, w: f32, h: f32) {
@@ -1515,7 +2605,7 @@ impl ScriniumView {
             }
         };
         // Two lines in em, so they stay apart as the text grows.
-        icon(ctx, 16.0, em(16.0), ph::FOLDER_OPEN, 20.0, t.accent_fg());
+        icon(ctx, 16.0, em(16.0), phosphor::FOLDER_OPEN, 20.0, t.accent_fg());
         let tx = 16.0 + em(30.0);
         text(ctx, tx, em(18.0), &fit(&title, type_size::MD, Weight::Semibold, w - tx - 24.0), type_size::MD, Weight::Semibold, t.text_primary());
         let who = match filter.kind {
@@ -1532,7 +2622,7 @@ impl ScriniumView {
         // The path row: up, then the path after the (em-sized) button.
         let py = pick_title_h();
         let s = self.state.clone();
-        icon_button(ctx, x0 + 8.0, py + em(6.0), ph::ARROW_UP, !b.path.is_empty(), "Up", move || with(&s, Browser::up));
+        icon_button(ctx, x0 + 8.0, py + em(6.0), phosphor::ARROW_UP, !b.path.is_empty(), "Up", move || with(&s, Browser::up));
         self.crumbs(ctx, b, x0 + 18.0 + em(28.0), py + pick_path_h() / 2.0, w - 12.0);
         rect(ctx, x0, py + pick_path_h() - 1.0, w - x0, 1.0, t.border_default(), 0.0);
         self.list(ctx, b, x0, w, py + pick_path_h(), foot, false);
@@ -1615,9 +2705,23 @@ mod tests {
         b.set_places(vec![place(&d)]);
         let (mut app, state) = app_for(b, (960.0, 600.0));
         let tx = texts(&app);
-        for want in ["Places", "16 GB stick", "Docs", "hello.txt", "5 bytes", "2 items", "9.0 GB free of 16 GB", "New folder", "Paste"] {
+        for want in [
+            "Places",
+            "16 GB stick",
+            "Docs",
+            "hello.txt",
+            "5 bytes",
+            "2 items",
+            "9.0 GB free of 16 GB",
+            "List",
+            "Grid",
+            "Search…",
+        ] {
             assert!(tx.iter().any(|t| t == want), "{want} in {tx:?}");
         }
+        // New folder (HeaderBar QuickAccess) and Paste (sub-strip Toolbar) are crisp Phosphor icons.
+        assert!(tx.iter().any(|t| *t == phosphor::FOLDER_PLUS.to_string()), "New folder icon in {tx:?}");
+        assert!(tx.iter().any(|t| *t == phosphor::CLIPBOARD_TEXT.to_string()), "Paste icon in {tx:?}");
         with(&state, |b| {
             b.press(1, Mods::default(), 0.0);
             b.ask_delete();
@@ -1646,9 +2750,12 @@ mod tests {
             _ => None,
         });
         let row = at("hello.txt").expect("a file row shows");
-        assert!(row.y() + row.h() <= 240.0 - status_h(), "{row:?} above the status line");
-        let new = at("Paste").expect("an action on the path's row");
-        assert!(new.y() < toolbar_h(), "{new:?}");
+        assert!(row.y() + row.h() <= 240.0 - STATUS_BAR_COMPACT_H, "{row:?} above the status line");
+        let paste = at(&phosphor::CLIPBOARD_TEXT.to_string()).expect("an action icon on the path's row");
+        assert!(
+            paste.y() >= HEADER_BAR_COMPACT_H && paste.y() + paste.h() <= HEADER_BAR_COMPACT_H + subbar_h() + 1.0,
+            "{paste:?} on sleek sub-strip"
+        );
         assert!(side_for(480.0) < side_w() && side_for(1600.0) == side_w());
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -1863,6 +2970,447 @@ mod tests {
         assert!(!on_key(&state, &field, &k(Key::Char, "a", false, false)), "typing goes to the field");
         assert!(on_key(&state, &field, &k(Key::Escape, "", false, false)));
         assert_eq!(state.get_cloned().edit, None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // ── Atrium Signature Chrome Tests ───────────────────────────────────────
+
+    fn approx_color(a: Color, b: Color) -> bool {
+        (a.r - b.r).abs() < 0.005
+            && (a.g - b.g).abs() < 0.005
+            && (a.b - b.b).abs() < 0.005
+            && (a.a - b.a).abs() < 0.005
+    }
+
+    fn count_accent_fill(tree: &pergola::node::NodeTree, theme: pergola::theme::Semantic) -> usize {
+        let accent = theme.accent_fill();
+        tree.iter()
+            .filter(|(_, n)| match n {
+                Node::Rect { fill, rect, .. } => {
+                    rect.w() > 0.0 && rect.h() > 0.0 && approx_color(*fill, accent)
+                }
+                _ => false,
+            })
+            .count()
+    }
+
+    fn assert_chrome_atlas_budget(tree: &pergola::node::NodeTree, ctx_label: &str) {
+        use std::collections::BTreeSet;
+        let mut pages: BTreeSet<(String, i32)> = BTreeSet::new();
+        for (_, node) in tree.iter() {
+            if let Node::Text { style, content, .. } = node {
+                let sz_q = (style.size * 10.0).round() as i32;
+                match style.family.as_str() {
+                    font::ICONS => {
+                        assert!(
+                            matches!(sz_q, 140 | 160 | 200),
+                            "{ctx_label}: ICONS {content:?} uses unpinned size {}",
+                            style.size
+                        );
+                    }
+                    font::SANS => {
+                        assert!(
+                            matches!(sz_q, 110 | 130 | 150),
+                            "{ctx_label}: SANS {content:?} uses unpinned size {}",
+                            style.size
+                        );
+                    }
+                    font::MONO => {
+                        assert_eq!(
+                            sz_q, 130,
+                            "{ctx_label}: MONO {content:?} uses unpinned size {}",
+                            style.size
+                        );
+                    }
+                    other => panic!("{ctx_label}: unexpected font family {other:?}"),
+                }
+                pages.insert((style.family.clone(), sz_q));
+            }
+        }
+        assert!(
+            pages.len() <= 7,
+            "{ctx_label}: exceeded 7 font atlas pages: {pages:?}"
+        );
+    }
+
+    fn click_at(app: &mut App<ScriniumView>, x: f32, y: f32) {
+        let at = pergola::geom::Point::new(x, y);
+        app.handle_event(Event::PointerDown { at });
+        app.handle_event(Event::PointerUp { at });
+        app.tick();
+    }
+
+    fn app_with_chrome(
+        b: Browser,
+        size: (f32, f32),
+    ) -> (App<ScriniumView>, Mutable<Browser>, Mutable<TextEdit>, ScriniumChrome, Arc<AtomicBool>) {
+        let dirty = Arc::new(AtomicBool::new(true));
+        let state = Mutable::with_dirty(b, dirty.clone());
+        let field = Mutable::with_dirty(TextEdit::new(""), dirty.clone());
+        let scroll = Mutable::with_dirty(ScrollState::default(), dirty.clone());
+        let size_m = Mutable::with_dirty(size, dirty.clone());
+        let v = ScriniumView::new(state.clone(), field.clone(), scroll, size_m);
+        let chrome = v.chrome();
+        let mut app = App::new_with_flag(v, dirty.clone());
+        app.set_viewport(pergola::geom::Size::new(size.0, size.1));
+        app.tick();
+        (app, state, field, chrome, dirty)
+    }
+
+    #[test]
+    fn header_bar_and_capsule_tabs_zero_overlap_op_budget_atlas_and_zero_accent_fill() {
+        use atrium_chrome::{APP_MARK_RADIUS, APP_MARK_SIZE, CAPSULE_H};
+        use pergola::theme::Semantic;
+
+        let d = std::env::temp_dir().join(format!("scrinium-chrome-hdr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("Projects")).unwrap();
+        std::fs::write(d.join("readme.md"), "# Atrium Files\nHello").unwrap();
+        std::fs::write(d.join("report.pdf"), "%PDF-1.7\n").unwrap();
+
+        let mut b = Browser::new(Mode::Manager);
+        b.set_places(vec![place(&d)]);
+
+        for &(w, h) in &[(1280.0_f32, 720.0_f32), (960.0, 600.0), (640.0, 440.0)] {
+            for &theme in &[Semantic::LIGHT, Semantic::DARK] {
+                let (mut app, _, _, _, _) = app_with_chrome(b.clone(), (w, h));
+                app.set_theme(theme);
+                app.tick();
+
+                let ops = app.tree().len();
+                assert!(
+                    ops < 600,
+                    "At {w}×{h}, persistent manager chrome emitted {ops} ops (budget < 600)"
+                );
+                assert_chrome_atlas_budget(app.tree(), &format!("Manager {w}×{h}"));
+                assert_eq!(
+                    count_accent_fill(app.tree(), theme),
+                    0,
+                    "Default Manager chrome at {w}×{h} must have 0 solid accent_fill nodes"
+                );
+
+                // Verify AppMark 22×22 emblem
+                let mark = app
+                    .tree()
+                    .iter()
+                    .find_map(|(_, n)| match n {
+                        Node::Rect { rect, fill, radius: r }
+                            if (rect.w() - APP_MARK_SIZE).abs() < 0.5
+                                && (rect.h() - APP_MARK_SIZE).abs() < 0.5
+                                && (*r - APP_MARK_RADIUS).abs() < 0.1
+                                && approx_color(*fill, theme.brand_border()) =>
+                        {
+                            Some(*rect)
+                        }
+                        _ => None,
+                    })
+                    .expect("AppMark 22×22 rect");
+
+                // Verify Stone Capsule track (List | Grid) — distinguish from Search… pill (104 px)
+                // by matching the track rect that encloses the "List" tab label.
+                let list_lbl_r = app
+                    .tree()
+                    .iter()
+                    .find_map(|(_, n)| match n {
+                        Node::Text { content, rect, .. } if content == "List" && rect.y() < HEADER_BAR_H => {
+                            Some(*rect)
+                        }
+                        _ => None,
+                    })
+                    .expect("CapsuleTabs 'List' label");
+                let capsule = app
+                    .tree()
+                    .iter()
+                    .find_map(|(_, n)| match n {
+                        Node::Rect { rect, fill, radius: r }
+                            if (rect.h() - CAPSULE_H).abs() < 0.5
+                                && rect.y() < HEADER_BAR_H
+                                && (*r - radius::SM).abs() < 0.1
+                                && approx_color(*fill, theme.border_default())
+                                && list_lbl_r.x() >= rect.x()
+                                && list_lbl_r.x() + list_lbl_r.w() <= rect.x() + rect.w() =>
+                        {
+                            Some(*rect)
+                        }
+                        _ => None,
+                    })
+                    .expect("HeaderBar CapsuleTabs track");
+
+                let cap_center = capsule.x() + capsule.w() * 0.5;
+                if w >= 960.0 {
+                    assert!(
+                        (cap_center - w * 0.5).abs() <= 1.5,
+                        "At {w}×{h}, CapsuleTabs center {cap_center} must be centered at {}",
+                        w * 0.5
+                    );
+                }
+
+                // Verify ZERO horizontal overlap inside HeaderBar (y < HEADER_BAR_H)
+                let mut left_max = mark.x() + mark.w();
+                let mut right_min = w;
+                for (_, n) in app.tree().iter() {
+                    let nr = match n {
+                        Node::Rect { rect, fill, .. } if fill.a > 0.001 => *rect,
+                        Node::Text { rect, style, .. } if style.color.a > 0.001 => *rect,
+                        _ => continue,
+                    };
+                    if nr.y() >= HEADER_BAR_H - 0.5 || nr.w() >= w - 1.0 {
+                        continue;
+                    }
+                    if nr.x() >= capsule.x() - 0.5 && nr.x() + nr.w() <= capsule.x() + capsule.w() + 0.5 {
+                        continue;
+                    }
+                    let mid = nr.x() + nr.w() * 0.5;
+                    if mid < cap_center {
+                        left_max = left_max.max(nr.x() + nr.w());
+                    } else {
+                        right_min = right_min.min(nr.x());
+                    }
+                }
+                assert!(
+                    left_max + 7.5 <= capsule.x(),
+                    "At {w}×{h}, left header cluster ({left_max}) overlapped CapsuleTabs ({})",
+                    capsule.x()
+                );
+                assert!(
+                    capsule.x() + capsule.w() + 7.5 <= right_min,
+                    "At {w}×{h}, CapsuleTabs right ({}) overlapped right cluster ({right_min})",
+                    capsule.x() + capsule.w()
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn dirty_flag_wired_for_every_chrome_mutable() {
+        use std::sync::atomic::Ordering;
+        let b = Browser::new(Mode::Manager);
+        let (mut app, _, _, chrome, dirty) = app_with_chrome(b, (1280.0, 720.0));
+        app.tick();
+        dirty.store(false, Ordering::SeqCst);
+
+        chrome.view_mode.set(1);
+        assert!(dirty.swap(false, Ordering::SeqCst), "view_mode must trip dirty");
+
+        chrome.inspector.set_open(true);
+        assert!(dirty.swap(false, Ordering::SeqCst), "inspector.open must trip dirty");
+
+        chrome.inspector.select_tab(1);
+        assert!(dirty.swap(false, Ordering::SeqCst), "inspector.active_tab/scroll must trip dirty");
+
+        chrome.palette.open();
+        assert!(dirty.swap(false, Ordering::SeqCst), "palette.open/query/selected must trip dirty");
+
+        chrome.palette.selected.set(1);
+        assert!(dirty.swap(false, Ordering::SeqCst), "palette.selected must trip dirty");
+
+        chrome.palette.query.set(TextEdit::new("grid"));
+        assert!(dirty.swap(false, Ordering::SeqCst), "palette.query must trip dirty");
+    }
+
+    #[test]
+    fn command_palette_opens_on_ctrl_shift_p_and_ctrl_k_and_routes_before_textfield() {
+        let d = std::env::temp_dir().join(format!("scrinium-chrome-pal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("Alpha")).unwrap();
+        std::fs::write(d.join("beta.txt"), "hi").unwrap();
+        let mut b = Browser::new(Mode::Manager);
+        b.set_places(vec![place(&d)]);
+        let (mut app, state, field, chrome, _) = app_with_chrome(b, (1280.0, 720.0));
+
+        let key_ev = |key: Key, chars: &str, ctrl: bool, shift: bool| Event::Key {
+            kind: KeyEventKind::Down,
+            key,
+            modifiers: pergola::Modifiers { ctrl, shift, ..Default::default() },
+            chars: chars.into(),
+        };
+
+        // Ctrl+Shift+P opens Command Palette.
+        assert!(take_key_chrome(&state, &field, &chrome, &key_ev(Key::Char, "p", true, true)));
+        assert!(chrome.palette.is_open());
+        app.tick();
+        assert!(texts(&app).iter().any(|t| t == "Switch to Grid View"));
+
+        // Down navigates palette without moving file list cursor.
+        let before_cursor = state.get_cloned().cursor;
+        assert!(take_key_chrome(&state, &field, &chrome, &key_ev(Key::Down, "", false, false)));
+        assert_eq!(chrome.palette.selected.get(), 1);
+        assert_eq!(state.get_cloned().cursor, before_cursor);
+
+        // Esc closes palette cleanly.
+        assert!(take_key_chrome(&state, &field, &chrome, &key_ev(Key::Escape, "", false, false)));
+        assert!(!chrome.palette.is_open());
+
+        // Ctrl+K also opens Command Palette, filter for "grid", Enter executes Switch to Grid View.
+        assert!(take_key_chrome(&state, &field, &chrome, &key_ev(Key::Char, "k", true, false)));
+        assert!(chrome.palette.is_open());
+        chrome.palette.query.set(TextEdit::new("grid"));
+        chrome.palette.selected.set(0);
+        assert!(take_key_chrome(&state, &field, &chrome, &key_ev(Key::Enter, "", false, false)));
+        assert!(!chrome.palette.is_open());
+        assert_eq!(chrome.view_mode.get(), 1, "Grid view activated from Command Palette");
+
+        app.tick();
+        assert!(texts(&app).iter().any(|t| t == "Alpha"), "Grid view renders folder tile");
+        assert!(texts(&app).iter().any(|t| t == "beta.txt"), "Grid view renders file tile");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn inspector_shell_preserves_look_slot_info_sections_and_close_clears_look() {
+        let d = std::env::temp_dir().join(format!("scrinium-chrome-insp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("spec.pdf"), "%PDF-1.7\nhello").unwrap();
+        let mut b = Browser::new(Mode::Manager);
+        b.set_places(vec![place(&d)]);
+        let (mut app, state, field, chrome, _) = app_with_chrome(b, (1280.0, 720.0));
+
+        // Select spec.pdf and press Space -> opens Quick Look + InspectorShell.
+        with(&state, |b| b.press(0, Mods::default(), 0.0));
+        let space_ev = Event::Key {
+            kind: KeyEventKind::Down,
+            key: Key::Char,
+            modifiers: Default::default(),
+            chars: " ".into(),
+        };
+        assert!(take_key_chrome(&state, &field, &chrome, &space_ev));
+        assert!(chrome.inspector.is_open());
+        assert!(state.get_cloned().look.is_some());
+
+        // Deliver an Embed Quick Look body (e.g. pdf-viewer) and verify LOOK_SLOT is placed unclipped!
+        let pdf_path = d.join("spec.pdf");
+        with(&state, |b| {
+            b.looked(
+                &pdf_path,
+                Ok(LookBody::Embed {
+                    role: "pdf-viewer",
+                    mime: "application/pdf".into(),
+                    words: "PDF document".into(),
+                }),
+            );
+        });
+        app.tick();
+        let slots = app.take_slot_changes();
+        let look_rect = slots
+            .iter()
+            .find_map(|(k, r)| (*k == LOOK_SLOT).then_some(*r))
+            .flatten()
+            .expect("LOOK_SLOT must be placed unclipped inside InspectorShell");
+        assert!(look_rect.w() >= 180.0 && look_rect.h() >= 80.0, "LOOK_SLOT rect: {look_rect:?}");
+        assert!(app.tree().len() < 600, "Open InspectorShell stays under 600 ops ({})", app.tree().len());
+        assert_chrome_atlas_budget(app.tree(), "InspectorShell Preview");
+        assert_eq!(count_accent_fill(app.tree(), pergola::theme::Semantic::LIGHT), 0);
+
+        // Switch to Info tab and assert GENERAL / LOCATION section headers are properly vertically separated.
+        chrome.inspector.select_tab(1);
+        app.tick();
+        assert_chrome_atlas_budget(app.tree(), "InspectorShell Info");
+        let gen_r = app
+            .tree()
+            .iter()
+            .find_map(|(_, n)| match n {
+                Node::Text { content, rect, .. } if content == "GENERAL" => Some(*rect),
+                _ => None,
+            })
+            .expect("GENERAL section header");
+        let loc_r = app
+            .tree()
+            .iter()
+            .find_map(|(_, n)| match n {
+                Node::Text { content, rect, .. } if content == "LOCATION" => Some(*rect),
+                _ => None,
+            })
+            .expect("LOCATION section header");
+        assert!(
+            loc_r.y() > gen_r.y() + 50.0,
+            "LOCATION ({}) must lay out strictly below GENERAL ({})",
+            loc_r.y(),
+            gen_r.y()
+        );
+
+        // Click Close "×" button on InspectorShell -> closes both inspector and Quick Look.
+        let close_r = app
+            .tree()
+            .iter()
+            .find_map(|(_, n)| match n {
+                Node::Text { content, rect, .. } if *content == phosphor::X.to_string() => Some(*rect),
+                _ => None,
+            })
+            .expect("InspectorShell close button");
+        click_at(&mut app, close_r.x() + close_r.w() * 0.5, close_r.y() + close_r.h() * 0.5);
+        assert!(!chrome.inspector.is_open());
+        assert!(state.get_cloned().look.is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn status_bar_toggle_and_picker_remains_minimal() {
+        use pergola::theme::Semantic;
+
+        let d = std::env::temp_dir().join(format!("scrinium-chrome-st-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("notes.txt"), "hello").unwrap();
+
+        // 1. Manager StatusBar with network share Connect at login StatusToggle: 0 accent_fill.
+        let mut b = Browser::new(Mode::Manager);
+        let share = Place {
+            id: "share-700".into(),
+            label: "nas.local".into(),
+            network: true,
+            ..place(&d)
+        };
+        b.set_places(vec![share]);
+        b.at_login.insert("share-700".into(), true);
+        let (mut app, state, _, _, _) = app_with_chrome(b, (1280.0, 720.0));
+        assert_eq!(count_accent_fill(app.tree(), Semantic::LIGHT), 0);
+        let plug_r = app
+            .tree()
+            .iter()
+            .find_map(|(_, n)| match n {
+                Node::Text { content, rect, .. } if *content == phosphor::PLUGS_CONNECTED.to_string() => {
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .expect("Connect at login StatusToggle icon");
+        click_at(&mut app, plug_r.x() + plug_r.w() * 0.5, plug_r.y() + plug_r.h() * 0.5);
+        assert_eq!(state.get_cloned().want_at_login, Some(("share-700".into(), false)));
+
+        // 2. Mode::Picker stays minimal (640×440): no CapsuleTabs, no Search… pill, palette shortcut ignored, Enter passes through.
+        let f = limen::picker::Filter {
+            title: "Choose a workbook".into(),
+            kind: limen::picker::Kind::Workbook,
+            ..limen::picker::Filter::file()
+        };
+        let mut bp = Browser::new(Mode::Picker { filter: f, app: "org.atrium.sheets".into() });
+        bp.set_places(vec![place(&d)]);
+        let (app_p, state_p, field_p, chrome_p, _) = app_with_chrome(bp, (640.0, 440.0));
+        let tx = texts(&app_p);
+        assert!(!tx.iter().any(|t| t == "Search…"), "Picker must not show Manager Command Palette pill");
+        assert!(!tx.iter().any(|t| t == "Grid"), "Picker must not show Manager CapsuleTabs");
+        let ctrl_shift_p = Event::Key {
+            kind: KeyEventKind::Down,
+            key: Key::Char,
+            modifiers: pergola::Modifiers { ctrl: true, shift: true, ..Default::default() },
+            chars: "p".into(),
+        };
+        assert!(!take_key_chrome(&state_p, &field_p, &chrome_p, &ctrl_shift_p));
+        assert!(!chrome_p.palette.is_open(), "Palette must never open in Mode::Picker");
+
+        // Enter in Picker selects/activates workbook AND returns false so Pane::step attaches activation token!
+        with(&state_p, |b| b.press(0, Mods::default(), 0.0));
+        let enter = Event::Key {
+            kind: KeyEventKind::Down,
+            key: Key::Enter,
+            modifiers: Default::default(),
+            chars: String::new(),
+        };
+        assert!(!take_key_chrome(&state_p, &field_p, &chrome_p, &enter));
+        assert!(matches!(state_p.get_cloned().outcome, Some(Outcome::Workbook { .. })));
+
         let _ = std::fs::remove_dir_all(&d);
     }
 }

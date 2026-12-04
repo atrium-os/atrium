@@ -83,7 +83,7 @@ fn at_200_the_picker_fits_its_sheet() {
     // glyph sits 4 em-pt in.
     let em = pergola::theme::size::em;
     let crumb = texts.iter().filter(|t| t.0 == "Documents").max_by(|a, b| a.1.x().total_cmp(&b.1.x())).unwrap().clone();
-    let up = find(&scrinium::view::ph::ARROW_UP.to_string());
+    let up = find(&pergola::widgets::phosphor::ARROW_UP.to_string());
     assert!(crumb.1.x() >= up.1.x() - em(4.0) + em(28.0), "the path {crumb:?} under the up button {up:?}");
     // The buttons: inside the sheet, Cancel left of Open.
     let (open, cancel) = (find("Open"), find("Cancel"));

@@ -23,6 +23,7 @@ path = "src/bin/pick_demo.rs"
 [dependencies]
 blake3 = "1"
 officina-pdf = { path = "../officina-pdf", default-features = false }
+atrium-chrome = { path = "../atrium-chrome" }
 pergola = { path = "../pergola" }
 fresco-client = { path = "../fresco-client" }
 fresco-protocol = { path = "../fresco-protocol" }

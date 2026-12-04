@@ -438,11 +438,13 @@ fn search(
 }
 
 fn entry_inode(entry: *const libc::dirent) -> u64 {
-    #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+    #[cfg(target_os = "freebsd")]
+    // SAFETY: `entry` is a valid non-null dirent pointer returned by `readdir`.
     unsafe {
         (*entry).d_fileno as u64
     }
-    #[cfg(not(any(target_os = "freebsd", target_os = "macos")))]
+    #[cfg(not(target_os = "freebsd"))]
+    // SAFETY: `entry` is a valid non-null dirent pointer returned by `readdir`.
     unsafe {
         (*entry).d_ino as u64
     }
