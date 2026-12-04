@@ -23,7 +23,7 @@ use pergola::widgets::{Button, MenuButton, MenuItem, MenuState, TextField};
 use pergola::{Color, Mutable, TextStyle};
 use pergola_richtext::{Editor, Pos, RichTextView};
 
-use crate::app::{fit_text, group, Cmd, Write, FIND_H, MARGIN_H, TOOLBAR_H};
+use crate::app::{fit_text, group, Cmd, Write, FIND_H, MARGIN_H};
 use crate::doc::{self, Doc};
 
 /// Target categories offered by Go To (`Ctrl+G`).
@@ -356,6 +356,7 @@ impl Write {
             || tb.restrict.open
             || tb.accessibility.open
             || tb.pdf_opts.open
+            || self.chrome.palette.is_open()
     }
 
     pub fn is_body_locked(&self) -> bool {
@@ -577,19 +578,23 @@ impl Write {
             ToolCmd::ZoomIn => {
                 let z = ((self.zoom.get() + 0.1) * 10.0).round() / 10.0;
                 self.zoom.set(z.clamp(0.25, 4.0));
+                self.sync_zoom_hud();
                 self.status(&format!("Zoom {}%", (self.zoom.get() * 100.0).round() as u32));
             }
             ToolCmd::ZoomOut => {
                 let z = ((self.zoom.get() - 0.1) * 10.0).round() / 10.0;
                 self.zoom.set(z.clamp(0.25, 4.0));
+                self.sync_zoom_hud();
                 self.status(&format!("Zoom {}%", (self.zoom.get() * 100.0).round() as u32));
             }
             ToolCmd::ZoomReset => {
                 self.zoom.set(1.0);
+                self.sync_zoom_hud();
                 self.status("Zoom 100%");
             }
             ToolCmd::ZoomSet(pct) => {
                 self.zoom.set((pct as f32 / 100.0).clamp(0.25, 4.0));
+                self.sync_zoom_hud();
                 self.status(&format!("Zoom {}%", (self.zoom.get() * 100.0).round() as u32));
             }
             ToolCmd::ReviewView(v) => {
@@ -1137,7 +1142,7 @@ impl Write {
 
     pub fn render_tool_bars(&self, ctx: &mut Ctx, w: f32) {
         let t = ctx.theme;
-        let y = TOOLBAR_H;
+        let y = self.ribbon_height();
         let push = |tc: ToolCmd| {
             let cmds = self.cmds.clone();
             move || cmds.lock().unwrap().push(Cmd::Tool(tc))

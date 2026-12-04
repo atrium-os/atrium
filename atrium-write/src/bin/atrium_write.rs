@@ -548,12 +548,13 @@ fn main() {
         win.set_slot_binder(Embeds::binder(e));
     }
     let dirty = Arc::new(AtomicBool::new(true));
-    let write = Write::new(
+    let write = Write::new_with_dirty(
         Doc::new(""),
         Mutable::with_dirty(ScrollState::default(), dirty.clone()),
         Mutable::with_dirty(Ui::default(), dirty.clone()),
         Mutable::with_dirty(0u64, dirty.clone()),
         (win.width, win.height),
+        dirty.clone(),
     );
     write.keep_words(root.join("words"));
     write.keep_autocorrect(root.join("autocorrect"));
@@ -640,7 +641,45 @@ fn main() {
                 let shift = modifiers & 0b0010_0010 != 0;
                 let alt = modifiers & 0b0100_0100 != 0;
                 let meta = modifiers & 0b1000_1000 != 0;
-                if !repeat && ctrl && !alt && !shift && *hid_usage == 0x13 {
+                // Command Palette: Ctrl+Shift+P / Cmd+Shift+P — matched strictly BEFORE Ctrl+P Print.
+                if !repeat && (ctrl || meta) && shift && !alt && *hid_usage == 0x13 {
+                    run.write.chrome.palette.toggle();
+                    run.write.changed();
+                    return true;
+                }
+                if run.write.chrome.palette.is_open() {
+                    let nav_key = match *hid_usage {
+                        0x29 => Some(pergola::event::Key::Escape),
+                        0x52 => Some(pergola::event::Key::Up),
+                        0x51 => Some(pergola::event::Key::Down),
+                        0x28 if !repeat => Some(pergola::event::Key::Enter),
+                        _ => None,
+                    };
+                    if let Some(key) = nav_key {
+                        let ev = pergola::event::Event::Key {
+                            kind: pergola::event::KeyEventKind::Down,
+                            key,
+                            modifiers: pergola::event::Modifiers { ctrl, shift, alt, meta },
+                            chars: String::new(),
+                        };
+                        return run.write.handle_key_event(&ev);
+                    }
+                    return false;
+                }
+                // Ribbon fold/unfold: Ctrl+F1 / Cmd+F1.
+                if !repeat && (ctrl || meta) && !alt && *hid_usage == 0x3A {
+                    run.write.chrome.ribbon.toggle_collapsed();
+                    run.write.changed();
+                    return true;
+                }
+                // Toggle Right Inspector: Ctrl+Alt+I / Cmd+Alt+I.
+                if !repeat && (ctrl || meta) && alt && !shift && *hid_usage == 0x0C {
+                    if let Ok(mut q) = run.write.cmds.lock() {
+                        q.push(Cmd::InspectorToggle);
+                    }
+                    return true;
+                }
+                if !repeat && (ctrl || meta) && !alt && !shift && *hid_usage == 0x13 {
                     want_print = true;
                     return true;
                 }
@@ -677,7 +716,8 @@ fn main() {
                     return true;
                 }
                 if !repeat && ctrl && !alt && *hid_usage == 0x27 {
-                    run.write.cmds.lock().unwrap().push(Cmd::Tool(ToolCmd::ZoomReset));
+                    let cmd = if shift { Cmd::ZoomFitPage } else { Cmd::Tool(ToolCmd::ZoomReset) };
+                    run.write.cmds.lock().unwrap().push(cmd);
                     return true;
                 }
                 if !run.write.allow_edit_key(*hid_usage, *modifiers) {

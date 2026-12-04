@@ -35,7 +35,7 @@ fn main() {
     let title = d.styles.by_name("Title").unwrap();
     let h2 = d.styles.by_name("Heading 2").unwrap();
     let body = "The new building opens in spring. Every office moves in over two weekends, the library first, and the cafeteria keeps its old menu for a month while the kitchen settles in. ";
-    let mut pic = |d: &mut TextDoc, w: u32, h: u32, pale: bool, f: Float, tw: u32, th: u32| {
+    let pic = |d: &mut TextDoc, w: u32, h: u32, pale: bool, f: Float, tw: u32, th: u32| {
         let img = d.images.add(ImageData { bytes: picture(w, h, pale).into(), width: w, height: h });
         d.attrs.intern(CharAttrs { object: Some(ObjectRef { image: img, width: tw, height: th, float: Some(f), shape: false }), ..Default::default() })
     };

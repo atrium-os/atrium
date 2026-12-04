@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use officina_text::model::CaptionKind;
-use officina_text::model::{StyleId, HAlign, Rel, Wrap, SectionStart, Align, CommentId, ListKind, NoteId, NoteKind};
+use officina_text::model::{StyleId, HAlign, Wrap, SectionStart, Align, CommentId, ListKind, NoteId, NoteKind};
 use pergola::geom::Rect;
 use pergola::node::Node;
 use pergola::theme::{font, type_size, Weight};
@@ -33,8 +33,8 @@ use crate::refs::{RefBar, RefCmd, RefUi};
 use crate::tools_bar::{render_side_by_side, ToolBars, ToolCmd, ToolInputs};
 
 pub const PICKER_SLOT: u64 = 1;
-pub const TOOLBAR_H: f32 = 48.0;
-pub const STATUS_H: f32 = 26.0;
+pub const TOOLBAR_H: f32 = officina_chrome::RIBBON_EXPANDED_H;
+pub const STATUS_H: f32 = officina_chrome::STATUS_BAR_H;
 /// The find bar, under the toolbar while it is open.
 pub const FIND_H: f32 = 48.0;
 
@@ -361,6 +361,54 @@ pub enum Cmd {
     Refs(RefCmd),
     /// Round 6 tools, dialogs, review views, zoom, and mail merge.
     Tool(ToolCmd),
+    /// Insert an `rows × cols` table directly from the Ribbon `GridSizePopover`.
+    InsertTable(u8, u8),
+    /// Set font size directly in half-points (`pt * 2`) from `FontCluster` / Inspector.
+    FontSizeHalfPt(u16),
+    /// Set arbitrary RGB text color (or `None` for automatic) from `ColorWell`.
+    FontColorRgb(Option<u32>),
+    /// Set arbitrary RGB highlight color (or `None` for none) from `ColorWell`.
+    FontHighlightRgb(Option<u32>),
+    /// Set paragraph line spacing as percentage multiple (100, 115, 150, 200).
+    LineSpacingPct(u16),
+    /// Increase (`true`) or decrease (`false`) paragraph/list indent.
+    ParaIndent(bool),
+    /// Set paragraph shading RGB directly from Inspector `ColorWell`.
+    ParaShadingRgb(Option<u32>),
+    /// Set table cell shading RGB directly from contextual `[Table]` tab.
+    CellShadingRgb(Option<u32>),
+    /// Apply `BorderPreset` (`0..=8`) from contextual `[Table]` `BorderZonePicker`.
+    CellBorderPreset(u8),
+    /// Set shape fill RGB directly from Inspector `ColorWell`.
+    ShapeFillRgb(Option<u32>),
+    /// Set shape stroke RGB directly from Inspector `ColorWell`.
+    ShapeLineRgb(Option<u32>),
+    /// Set shape stroke weight in tenths of a point (e.g. `15` -> `1.5 pt`).
+    ShapeLineWeightPt(u16),
+    /// Set shape stroke dash (`0..=4`) from `DashPatternPicker`.
+    ShapeLineDash(u8),
+    /// Set shape stroke start (`false`) or end (`true`) arrowhead (`0..=5`).
+    ShapeArrowHead(bool, u8),
+    /// Set shape text vertical anchor (`0=Top, 1=Middle, 2=Bottom`).
+    ShapeAnchorSet(u8),
+    /// Set absolute shape rotation in degrees.
+    ShapeRotDeg(i32),
+    /// Set one page margin side (`0=top, 1=bottom, 2=start, 3=end`) in twips.
+    PageMarginSide(u8, i32),
+    /// Apply Quick Style preset (`0=Normal, 1=H1, 2=H2, 3=H3, 4=Quote, 5=Code`).
+    QuickStylePreset(u8),
+    /// Toggle the unified collapsible Right Inspector (`Ctrl+Alt+I`).
+    InspectorToggle,
+    /// Open the unified Right Inspector on tab `0=Format, 1=Styles, 2=Outline`.
+    InspectorTab(usize),
+    /// Toggle Show Formatting Marks (`¶`) in the View tab.
+    FormattingMarksToggle,
+    /// Zoom to fit page width in the viewport.
+    ZoomFitWidth,
+    /// Zoom to fit whole page in the viewport.
+    ZoomFitPage,
+    /// Open the modal Command Palette (`Ctrl+Shift+P`).
+    PaletteOpen,
 }
 
 /// The character commands of the Format menu and the Font… bar: Some
@@ -384,8 +432,11 @@ fn font_cmd(e: &mut Editor, open: &Mutable<bool>, c: Cmd) -> Option<bool> {
         }
         Cmd::FontFamily(i) => e.set_family(i.checked_sub(1).map(|k| std::sync::Arc::<str>::from(STYLE_FONTS[k.min(STYLE_FONTS.len() - 1)]))),
         Cmd::FontSize(i) => e.set_size(FONT_SIZES[i.min(FONT_SIZES.len() - 1)] * 2),
+        Cmd::FontSizeHalfPt(hp) => e.set_size(hp.clamp(12, 288)),
         Cmd::FontColor(i) => e.set_color(i.checked_sub(1).map(|k| SHAPE_COLORS[k.min(SHAPE_COLORS.len() - 1)].1)),
+        Cmd::FontColorRgb(rgb) => e.set_color(rgb),
         Cmd::FontHighlight(i) => e.set_highlight(i.checked_sub(1).map(|k| HIGHLIGHTS[k.min(HIGHLIGHTS.len() - 1)].1)),
+        Cmd::FontHighlightRgb(rgb) => e.set_highlight(rgb),
         Cmd::FontSpacing(wider) => {
             let cur = e.format_at_caret().spacing;
             e.set_spacing(if wider { cur.saturating_add(SPACING_STEP) } else { cur.saturating_sub(SPACING_STEP) });
@@ -521,8 +572,8 @@ pub struct StyleBar {
     pub chars: bool,
 }
 
-/// The styles pane's width, at the window's right beside the pages.
-pub const PANE_W: f32 = 260.0;
+/// The unified right inspector / pane width, at the window's right beside the pages.
+pub const PANE_W: f32 = officina_chrome::INSPECTOR_WIDTH;
 /// A style's row in the pane.
 pub const PANE_ROW_H: f32 = 34.0;
 
@@ -714,12 +765,21 @@ pub struct Write {
     pub tool_inputs: Rc<ToolInputs>,
     pub autocorrect: Rc<RefCell<AutoCorrectTable>>,
     pub autocorrect_file: Rc<RefCell<Option<std::path::PathBuf>>>,
+    /// Unified Officina UI chrome state (Ribbon, Inspector, ZoomStatusBar, CommandPalette).
+    pub chrome: crate::chrome::ChromeState,
 }
 
 impl Write {
     pub fn new(doc: Doc, scroll: Mutable<ScrollState>, ui: Mutable<Ui>, rev: Mutable<u64>, size: (f32, f32)) -> Self {
-        let w = Self { doc: Rc::new(RefCell::new(doc)), scroll, ui, rev, cmds: Arc::new(Mutex::new(Vec::new())), size: Rc::new(Cell::new(size)), pane: Mutable::new(false), pane_scroll: Mutable::new(ScrollState::default()), read_was: Cell::new(false), outline: Mutable::new(false), outline_scroll: Mutable::new(ScrollState::default()), closing: Mutable::new(false), style_menu: Mutable::new(MenuState::default()), insert_menu: Mutable::new(MenuState::default()), align_menu: Mutable::new(MenuState::default()), style_bar: Mutable::new(StyleBar::default()), style_name: Mutable::new(TextEdit::new("")), style_align_menu: Mutable::new(MenuState::default()), style_font_menu: Mutable::new(MenuState::default()), style_base_menu: Mutable::new(MenuState::default()), style_next_menu: Mutable::new(MenuState::default()), find: Mutable::new(FindBar::default()), find_text: Mutable::new(TextEdit::new("")), replace_text: Mutable::new(TextEdit::new("")), tools_menu: Mutable::new(MenuState::default()), spell: Mutable::new(SpellBar::default()), xref: Mutable::new(XrefBar::default()), password: Mutable::new(PasswordBar::default()), password_text: Mutable::new(TextEdit::new("").secret(true)), note: Mutable::new(NoteBar::default()), note_text: Mutable::new(TextEdit::new("")), comment: Mutable::new(CommentBar::default()), comment_text: Mutable::new(TextEdit::new("")), margin: Mutable::new(MarginBar::default()), margin_header: Mutable::new(TextEdit::new("")), margin_footer: Mutable::new(TextEdit::new("")), margin_seg: Mutable::new(0), shape: Mutable::new(ShapeBar::default()), shape_text: Mutable::new(TextEdit::new("")), fill_menu: Mutable::new(MenuState::default()), format_menu: Mutable::new(MenuState::default()), font_open: Mutable::new(false), font_family_menu: Mutable::new(MenuState::default()), font_size_menu: Mutable::new(MenuState::default()), font_color_menu: Mutable::new(MenuState::default()), font_highlight_menu: Mutable::new(MenuState::default()), font_width_menu: Mutable::new(MenuState::default()), line_menu: Mutable::new(MenuState::default()), para: Mutable::new(ParaBar::default()), para_menus: Rc::new(ParaMenus::default()), refs: Mutable::new(RefBar::default()), refs_ui: Rc::new(RefUi::default()), ruler: Mutable::new(false), speller: Rc::new(RefCell::new(Speller::new(Dictionary::en_us()))), words_file: Rc::new(RefCell::new(None)), zoom: Mutable::new(1.0), tools: Mutable::new(ToolBars::default()), tool_inputs: Rc::new(ToolInputs::default()), autocorrect: Rc::new(RefCell::new(AutoCorrectTable::default())), autocorrect_file: Rc::new(RefCell::new(None)) };
+        let chrome = crate::chrome::ChromeState::from_sibling(&rev);
+        let w = Self { doc: Rc::new(RefCell::new(doc)), scroll, ui, rev, cmds: Arc::new(Mutex::new(Vec::new())), size: Rc::new(Cell::new(size)), pane: Mutable::new(false), pane_scroll: Mutable::new(ScrollState::default()), read_was: Cell::new(false), outline: Mutable::new(false), outline_scroll: Mutable::new(ScrollState::default()), closing: Mutable::new(false), style_menu: Mutable::new(MenuState::default()), insert_menu: Mutable::new(MenuState::default()), align_menu: Mutable::new(MenuState::default()), style_bar: Mutable::new(StyleBar::default()), style_name: Mutable::new(TextEdit::new("")), style_align_menu: Mutable::new(MenuState::default()), style_font_menu: Mutable::new(MenuState::default()), style_base_menu: Mutable::new(MenuState::default()), style_next_menu: Mutable::new(MenuState::default()), find: Mutable::new(FindBar::default()), find_text: Mutable::new(TextEdit::new("")), replace_text: Mutable::new(TextEdit::new("")), tools_menu: Mutable::new(MenuState::default()), spell: Mutable::new(SpellBar::default()), xref: Mutable::new(XrefBar::default()), password: Mutable::new(PasswordBar::default()), password_text: Mutable::new(TextEdit::new("").secret(true)), note: Mutable::new(NoteBar::default()), note_text: Mutable::new(TextEdit::new("")), comment: Mutable::new(CommentBar::default()), comment_text: Mutable::new(TextEdit::new("")), margin: Mutable::new(MarginBar::default()), margin_header: Mutable::new(TextEdit::new("")), margin_footer: Mutable::new(TextEdit::new("")), margin_seg: Mutable::new(0), shape: Mutable::new(ShapeBar::default()), shape_text: Mutable::new(TextEdit::new("")), fill_menu: Mutable::new(MenuState::default()), format_menu: Mutable::new(MenuState::default()), font_open: Mutable::new(false), font_family_menu: Mutable::new(MenuState::default()), font_size_menu: Mutable::new(MenuState::default()), font_color_menu: Mutable::new(MenuState::default()), font_highlight_menu: Mutable::new(MenuState::default()), font_width_menu: Mutable::new(MenuState::default()), line_menu: Mutable::new(MenuState::default()), para: Mutable::new(ParaBar::default()), para_menus: Rc::new(ParaMenus::default()), refs: Mutable::new(RefBar::default()), refs_ui: Rc::new(RefUi::default()), ruler: Mutable::new(false), speller: Rc::new(RefCell::new(Speller::new(Dictionary::en_us()))), words_file: Rc::new(RefCell::new(None)), zoom: Mutable::new(1.0), tools: Mutable::new(ToolBars::default()), tool_inputs: Rc::new(ToolInputs::default()), autocorrect: Rc::new(RefCell::new(AutoCorrectTable::default())), autocorrect_file: Rc::new(RefCell::new(None)), chrome };
         w.attach_checker();
+        w
+    }
+
+    pub fn new_with_dirty(doc: Doc, scroll: Mutable<ScrollState>, ui: Mutable<Ui>, rev: Mutable<u64>, size: (f32, f32), dirty: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        let mut w = Self::new(doc, scroll, ui, rev, size);
+        w.chrome = crate::chrome::ChromeState::with_dirty(dirty);
         w
     }
 
@@ -805,9 +865,9 @@ impl Write {
         let review = self.doc.borrow().ed.borrow().review;
         let ref_h = self.ref_bar_height();
         let tool_h = self.tools.get_cloned().open_height();
-        let top = TOOLBAR_H + if self.style_bar.get_cloned().open { STYLE_H } else if ref_h > 0.0 { ref_h } else if tool_h > 0.0 { tool_h } else if review || self.find.get_cloned().open || self.margin.get_cloned().open || self.shape.get_cloned().open || self.font_open.get() || self.para_open() { MARGIN_H } else if self.spell.get_cloned().open || self.note.get_cloned().open || self.comment.get_cloned().open || self.xref.get_cloned().open || self.notice_banner().is_some() { FIND_H } else { 0.0 };
+        let top = self.ribbon_height() + if self.style_bar.get_cloned().open { STYLE_H } else if ref_h > 0.0 { ref_h } else if tool_h > 0.0 { tool_h } else if review || self.find.get_cloned().open || self.margin.get_cloned().open || self.shape.get_cloned().open || self.font_open.get() || self.para_open() { MARGIN_H } else if self.spell.get_cloned().open || self.note.get_cloned().open || self.comment.get_cloned().open || self.xref.get_cloned().open || self.notice_banner().is_some() { FIND_H } else { 0.0 };
         let top = top + if self.ruler.get() { RULER_H } else { 0.0 };
-        let w = if self.pane.get() || self.outline.get() { (w - PANE_W).max(200.0) } else { w };
+        let w = if self.inspector_open() { (w - PANE_W).max(200.0) } else { w };
         Rect::new(0.0, top, w, (h - top - STATUS_H).max(40.0))
     }
 
@@ -1485,7 +1545,13 @@ impl Write {
                         | Cmd::ReviewClose
                         | Cmd::ReviewPrevious
                         | Cmd::ReviewNext
-                        | Cmd::Para(ParaCmd::Ruler) => true,
+                        | Cmd::Para(ParaCmd::Ruler)
+                        | Cmd::InspectorToggle
+                        | Cmd::InspectorTab(_)
+                        | Cmd::FormattingMarksToggle
+                        | Cmd::ZoomFitWidth
+                        | Cmd::ZoomFitPage
+                        | Cmd::PaletteOpen => true,
                         Cmd::CommentAdd | Cmd::CommentEdit | Cmd::CommentOpen(_) | Cmd::CommentDone | Cmd::CommentReply | Cmd::CommentResolve | Cmd::CommentDelete | Cmd::CommentClose => {
                             let d = self.doc.borrow();
                             let e = d.ed.borrow();
@@ -1765,8 +1831,17 @@ impl Write {
                     Cmd::StylesPane => {
                         drop(e);
                         drop(d);
-                        self.pane.set(!self.pane.get());
-                        self.outline.set(false);
+                        let was_styles = self.chrome.inspector.is_open() && self.chrome.inspector.active_tab.get() == 1 || self.pane.get();
+                        if was_styles {
+                            self.chrome.inspector.set_open(false);
+                            self.pane.set(false);
+                            self.outline.set(false);
+                        } else {
+                            self.chrome.inspector.select_tab(1);
+                            self.chrome.inspector.set_open(true);
+                            self.pane.set(true);
+                            self.outline.set(false);
+                        }
                         self.changed();
                         return false;
                     }
@@ -1806,8 +1881,74 @@ impl Write {
                     Cmd::OutlinePane => {
                         drop(e);
                         drop(d);
-                        self.outline.set(!self.outline.get());
-                        self.pane.set(false);
+                        let was_outline = self.chrome.inspector.is_open() && self.chrome.inspector.active_tab.get() == 2 || self.outline.get();
+                        if was_outline {
+                            self.chrome.inspector.set_open(false);
+                            self.pane.set(false);
+                            self.outline.set(false);
+                        } else {
+                            self.chrome.inspector.select_tab(2);
+                            self.chrome.inspector.set_open(true);
+                            self.outline.set(true);
+                            self.pane.set(false);
+                        }
+                        self.changed();
+                        return false;
+                    }
+                    Cmd::InspectorToggle => {
+                        drop(e);
+                        drop(d);
+                        if self.inspector_open() {
+                            self.chrome.inspector.set_open(false);
+                            self.pane.set(false);
+                            self.outline.set(false);
+                        } else {
+                            self.chrome.inspector.set_open(true);
+                            let idx = self.chrome.inspector.active_tab.get();
+                            self.pane.set(idx == 1);
+                            self.outline.set(idx == 2);
+                        }
+                        self.changed();
+                        return false;
+                    }
+                    Cmd::InspectorTab(idx) => {
+                        drop(e);
+                        drop(d);
+                        let idx = idx.min(2);
+                        self.chrome.inspector.select_tab(idx);
+                        self.chrome.inspector.set_open(true);
+                        self.pane.set(idx == 1);
+                        self.outline.set(idx == 2);
+                        self.changed();
+                        return false;
+                    }
+                    Cmd::FormattingMarksToggle => {
+                        drop(e);
+                        drop(d);
+                        let next = !self.chrome.show_marks.get();
+                        self.chrome.show_marks.set(next);
+                        self.status(if next { "Formatting marks shown (¶)" } else { "Formatting marks hidden" });
+                        self.changed();
+                        return false;
+                    }
+                    Cmd::ZoomFitWidth => {
+                        drop(e);
+                        drop(d);
+                        self.apply_zoom_fit(false);
+                        self.changed();
+                        return false;
+                    }
+                    Cmd::ZoomFitPage => {
+                        drop(e);
+                        drop(d);
+                        self.apply_zoom_fit(true);
+                        self.changed();
+                        return false;
+                    }
+                    Cmd::PaletteOpen => {
+                        drop(e);
+                        drop(d);
+                        self.chrome.palette.open();
                         self.changed();
                         return false;
                     }
@@ -1950,6 +2091,160 @@ impl Write {
                     }
                     Cmd::Table => {
                         e.insert_table(3, 3);
+                    }
+                    Cmd::InsertTable(rows, cols) => {
+                        let r = (rows as usize).clamp(1, 32);
+                        let c = (cols as usize).clamp(1, 16);
+                        e.insert_table(r, c);
+                    }
+                    Cmd::LineSpacingPct(pct) => {
+                        e.set_line_spacing(officina_text::model::LineSpacing::Multiple(pct.clamp(50, 400)));
+                    }
+                    Cmd::ParaIndent(more) => {
+                        e.indent(more);
+                    }
+                    Cmd::ParaShadingRgb(rgb) => {
+                        e.set_box(None, Some(rgb));
+                    }
+                    Cmd::CellShadingRgb(rgb) => {
+                        e.set_cell_shading(rgb);
+                    }
+                    Cmd::CellBorderPreset(preset) => {
+                        use pergola_richtext::CellEdges;
+                        let mut look = self.para.get_cloned().look;
+                        let edges = match preset {
+                            0 => CellEdges::All,
+                            1 => CellEdges::Outside,
+                            2 => CellEdges::Inside,
+                            3 => CellEdges::Top,
+                            4 => CellEdges::Bottom,
+                            5 => CellEdges::Start,
+                            6 => CellEdges::End,
+                            7 => {
+                                look.width = look.width.max(12);
+                                CellEdges::Outside
+                            }
+                            _ => CellEdges::None,
+                        };
+                        e.set_cell_borders(edges, (edges != CellEdges::None).then_some(look));
+                    }
+                    Cmd::ShapeFillRgb(rgb) => {
+                        e.set_shape("Fill", |s| s.fill = rgb);
+                    }
+                    Cmd::ShapeLineRgb(rgb) => {
+                        use officina_text::model::{ArrowEnd, Dash, ShapeLine};
+                        e.set_shape("Line", |s| {
+                            s.line = rgb.map(|c| ShapeLine {
+                                color: c,
+                                ..s.line.unwrap_or(ShapeLine {
+                                    color: 0,
+                                    width: 15,
+                                    dash: Dash::Solid,
+                                    head: ArrowEnd::None,
+                                    tail: ArrowEnd::None,
+                                })
+                            });
+                        });
+                    }
+                    Cmd::ShapeLineWeightPt(tenths_pt) => {
+                        use officina_text::model::{ArrowEnd, Dash, ShapeLine};
+                        let twips = (tenths_pt as i32 * 2).clamp(5, 240);
+                        e.set_shape("Line Width", |s| {
+                            let mut line = s.line.unwrap_or(ShapeLine {
+                                color: 0,
+                                width: twips,
+                                dash: Dash::Solid,
+                                head: ArrowEnd::None,
+                                tail: ArrowEnd::None,
+                            });
+                            line.width = twips;
+                            s.line = Some(line);
+                        });
+                    }
+                    Cmd::ShapeLineDash(idx) => {
+                        use officina_text::model::{ArrowEnd, Dash, ShapeLine};
+                        let dash = crate::chrome::dash_index_to_doc(idx);
+                        e.set_shape("Dashes", |s| {
+                            let mut line = s.line.unwrap_or(ShapeLine {
+                                color: 0,
+                                width: 15,
+                                dash: Dash::Solid,
+                                head: ArrowEnd::None,
+                                tail: ArrowEnd::None,
+                            });
+                            line.dash = dash;
+                            s.line = Some(line);
+                        });
+                    }
+                    Cmd::ShapeArrowHead(is_end, idx) => {
+                        use officina_text::model::{ArrowEnd, Dash, ShapeLine};
+                        let kind = crate::chrome::arrow_index_to_doc(idx);
+                        e.set_shape("Arrowheads", |s| {
+                            let mut line = s.line.unwrap_or(ShapeLine {
+                                color: 0,
+                                width: 15,
+                                dash: Dash::Solid,
+                                head: ArrowEnd::None,
+                                tail: ArrowEnd::None,
+                            });
+                            if is_end {
+                                line.tail = kind;
+                            } else {
+                                line.head = kind;
+                            }
+                            s.line = Some(line);
+                        });
+                    }
+                    Cmd::ShapeAnchorSet(idx) => {
+                        use officina_text::model::TextAnchor;
+                        let anchor = match idx {
+                            0 => TextAnchor::Top,
+                            2 => TextAnchor::Bottom,
+                            _ => TextAnchor::Middle,
+                        };
+                        e.set_shape("Text Position", |s| s.anchor = anchor);
+                    }
+                    Cmd::ShapeRotDeg(deg) => {
+                        let rot = (deg.rem_euclid(360)) * 60_000;
+                        e.set_shape("Turn", |s| s.rot = rot);
+                    }
+                    Cmd::PageMarginSide(side, twips) => {
+                        let m = twips.clamp(360, 4320);
+                        e.set_section_page("Margins", |mut g| {
+                            match side {
+                                0 => g.margin_top = m,
+                                1 => g.margin_bottom = m,
+                                2 => g.margin_start = m,
+                                _ => g.margin_end = m,
+                            }
+                            g
+                        });
+                    }
+                    Cmd::QuickStylePreset(idx) => {
+                        match idx {
+                            0 => e.style_named("Normal"),
+                            1 => e.style_named("Heading 1"),
+                            2 => e.style_named("Heading 2"),
+                            3 => e.style_named("Heading 3"),
+                            4 => {
+                                if e.doc.styles.by_name("Quote").is_some() {
+                                    e.style_named("Quote");
+                                } else {
+                                    e.set_paragraphs("Quote", None, |p| {
+                                        p.indent_start = Some(720);
+                                        p.indent_end = Some(720);
+                                    });
+                                    e.format("Quote", |a| a.italic = Some(true));
+                                }
+                            }
+                            _ => {
+                                if e.doc.styles.by_name("Code").is_some() {
+                                    e.style_named("Code");
+                                } else {
+                                    e.set_family(Some(std::sync::Arc::<str>::from("IBM Plex Mono")));
+                                }
+                            }
+                        }
                     }
                     Cmd::RowBelow => {
                         e.insert_row_below();
@@ -2182,7 +2477,13 @@ impl View for Write {
         let t = ctx.theme;
         let (w, h) = self.size.get();
         let st = |size, weight, color| TextStyle { family: font::SANS.into(), size, weight, color };
-        ctx.push(Node::Rect { rect: Rect::new(0.0, 0.0, w, h), fill: t.bg_canvas(), radius: 0.0 });
+        let root = ctx.push(Node::Rect { rect: Rect::new(0.0, 0.0, w, h), fill: t.bg_canvas(), radius: 0.0 });
+        {
+            let w_key = self.clone();
+            ctx.on_key(root, move |ev| {
+                let _ = w_key.handle_key_event(ev);
+            });
+        }
 
         // Read mode: the page and a way out.
         let reading = self.doc.borrow().ed.borrow().reading;
@@ -2204,177 +2505,18 @@ impl View for Write {
             return;
         }
 
-        // Toolbar: files, history, character and paragraph formatting.
-        let mut x = 12.0;
-        let mut button = |ctx: &mut Ctx, label: &str, cmd: Cmd, wd: f32, gap: f32| {
-            let cmds = self.cmds.clone();
-            Button::secondary(label).at(x, 8.0).width(wd).on_click(move || cmds.lock().unwrap().push(cmd)).render(ctx);
-            x += wd + gap;
-        };
-        button(ctx, "Open…", Cmd::Open, 72.0, 6.0);
-        button(ctx, "Save", Cmd::Save, 60.0, 6.0);
-        button(ctx, "Save As…", Cmd::SaveAs, 88.0, 6.0);
-        button(ctx, "PDF…", Cmd::ExportPdf, 60.0, 6.0);
-        button(ctx, "Print…", Cmd::Print, 64.0, 10.0);
-        button(ctx, "Undo", Cmd::Undo, 52.0, 6.0);
-        button(ctx, "Redo", Cmd::Redo, 52.0, 10.0);
-        button(ctx, "B", Cmd::Toggle(Toggle::Bold), 36.0, 4.0);
-        button(ctx, "I", Cmd::Toggle(Toggle::Italic), 36.0, 4.0);
-        button(ctx, "U", Cmd::Toggle(Toggle::Underline), 36.0, 10.0);
-        button(ctx, "• List", Cmd::List(ListKind::Bullet), 58.0, 4.0);
-        button(ctx, "1. List", Cmd::List(ListKind::Numbered), 60.0, 10.0);
-        {
-            // Character formatting beyond B, I and U.
-            let cf = self.doc.borrow().ed.borrow().format_at_caret();
-            let painting = self.doc.borrow().ed.borrow().painter.is_some();
-            let (line_numbers, hyphenate, ruler) = { let d = self.doc.borrow(); let e = d.ed.borrow(); (e.doc.settings.line_numbers.is_some(), e.doc.settings.hyphenate, self.ruler.get()) };
-            let items: Vec<MenuItem> = FORMAT.iter().enumerate().map(|(i, l)| {
-                let m = MenuItem::new(*l);
-                match i {
-                    1 | 3 | 10 | 11 | 16 | 19 | 23 => m.separated(),
-                    _ => m,
-                }
-                .checked(match i {
-                    3 => cf.strike && !cf.dstrike,
-                    4 => cf.dstrike,
-                    5 => cf.vert == officina_text::model::VertAlign::Super,
-                    6 => cf.vert == officina_text::model::VertAlign::Sub,
-                    7 => cf.caps == officina_text::model::Caps::Small,
-                    8 => cf.caps == officina_text::model::Caps::All,
-                    9 => cf.hidden,
-                    16 => painting,
-                    23 => line_numbers,
-                    24 => hyphenate,
-                    25 => ruler,
-                    _ => false,
-                })
-            }).collect();
-            let cmds = self.cmds.clone();
-            MenuButton::new("Format".to_string(), self.format_menu.clone(), items, move |i| cmds.lock().unwrap().push(Cmd::Format(i))).at(x, 8.0).width(76.0).render(ctx);
-            x += 84.0;
-        }
-        let (style_name, cur_align, para_styles, cur_dir) = {
+        // Unified 72 px (32 px folded) Compact 2-Tier OfficinaRibbon.
+        self.render_ribbon(ctx, w);
+        let (status, ed) = {
             let d = self.doc.borrow();
-            let e = d.ed.borrow();
-            let para_styles = e.para_styles();
-            let p = e.doc.para(e.caret.block);
-            let name = p.and_then(|p| e.doc.styles.styles.get(p.style as usize)).map(|s| s.name.to_string()).unwrap_or_default();
-            let align = p.map(|p| e.doc.styles.para_format(p.style, &p.props).0.align).unwrap_or_default();
-            let dir = p.and_then(|p| e.doc.styles.para_format(p.style, &p.props).0.rtl);
-            (name, align, para_styles, dir)
+            (d.status.clone(), d.ed.clone())
         };
-        {
-            let mut items: Vec<MenuItem> = para_styles.iter().map(|(_, s)| MenuItem::new(&**s).radio(**s == *style_name)).collect();
-            items.push(MenuItem::new("Edit Styles…").separated());
-            items.push(MenuItem::new("Styles Pane").checked(self.pane.get()));
-            items.push(MenuItem::new("Outline Pane").checked(self.outline.get()));
-            let cmds = self.cmds.clone();
-            MenuButton::new(if style_name.is_empty() { "Style".to_string() } else { style_name.clone() }, self.style_menu.clone(), items, move |i| cmds.lock().unwrap().push(Cmd::Style(i))).at(x, 8.0).width(112.0).render(ctx);
-            x += 120.0;
-        }
-        {
-            let in_table = self.doc.borrow().ed.borrow().doc.cell(self.doc.borrow().ed.borrow().caret.block).is_some();
-            let on_note = self.doc.borrow().ed.borrow().note_at_caret().is_some();
-            let mut has_toc = false;
-            let mut caption_lists = [false; 3];
-            for p in self.doc.borrow().ed.borrow().doc.blocks.iter().filter_map(|b| b.as_para()) {
-                has_toc |= p.props.toc.is_some();
-                if let Some(kind) = p.props.figure_list {
-                    caption_lists[kind as usize] = true;
-                }
-            }
-            let sec = self.doc.borrow().ed.borrow().section();
-            let page = self.doc.borrow().ed.borrow().section_page();
-            let pic = self.doc.borrow().ed.borrow().picture_at_caret().map(|x| x.2.float);
-            let wraps = [None, Some(Wrap::Square), Some(Wrap::TopBottom), Some(Wrap::Behind), Some(Wrap::InFront)];
-            let aligns = [HAlign::Start, HAlign::Center, HAlign::End];
-            let items: Vec<MenuItem> = INSERT.iter().enumerate().map(|(i, s)| match i {
-                22..=26 => {
-                    let m = MenuItem::new(*s).enabled(pic.is_some()).radio(pic.is_some_and(|f| f.map(|f| f.wrap) == wraps[i - 22]));
-                    if i == 22 { m.separated() } else { m }
-                }
-                27..=29 => {
-                    let m = MenuItem::new(*s).enabled(pic.is_some_and(|f| f.is_some())).radio(pic.flatten().is_some_and(|f| f.h_rel == Rel::Text && f.h_align == aligns[i - 27]));
-                    if i == 27 { m.separated() } else { m }
-                }
-                41 => MenuItem::new(*s).separated(),
-                44..=46 => {
-                    MenuItem::new(if caption_lists[i - 44] { format!("Update {s}") } else { s.to_string() })
-                }
-                47 => MenuItem::new(*s).separated(),
-                36 | 37 => MenuItem::new(*s).separated(),
-                30..=35 => {
-                    let m = MenuItem::new(*s).radio(PAGE_CMDS[i - 30].is(&page));
-                    if i == 30 || i == 32 || i == 34 { m.separated() } else { m }
-                }
-                12 => MenuItem::new(if has_toc { "Update Table of Contents" } else { *s }).separated(),
-                14 => MenuItem::new(*s).enabled(!in_table).separated(),
-                15..=17 => MenuItem::new(*s).enabled(!in_table),
-                18 => MenuItem::new(*s).radio(sec.columns == 1).separated(),
-                19 | 20 => MenuItem::new(*s).radio(sec.columns as usize == i - 17),
-                21 => MenuItem::new(*s).checked(sec.rule).enabled(sec.columns > 1),
-                _ => MenuItem::new(*s).enabled(match i {
-                    2..=5 => in_table,
-                    9 => on_note,
-                    _ => true,
-                }),
-            }).collect();
-            let cmds = self.cmds.clone();
-            MenuButton::new("Insert".to_string(), self.insert_menu.clone(), items, move |i| cmds.lock().unwrap().push(Cmd::insert(i))).at(x, 8.0).width(90.0).render(ctx);
-            x += 94.0;
-        }
-        {
-            let (tracking, marked_final, continuous) = {
-                let d = self.doc.borrow();
-                let e = d.ed.borrow();
-                (e.doc.tracking, e.doc.props.marked_final, e.continuous)
-            };
-            let compare_split = self.tools.get_cloned().compare_split;
-            let items: Vec<MenuItem> = TOOLS.iter().enumerate().map(|(i, s)| match i {
-                5 => MenuItem::new(*s).checked(tracking).separated(),
-                7 => MenuItem::new(*s).checked(compare_split),
-                11 | 12 => MenuItem::new(*s).separated(),
-                16 => MenuItem::new(*s).checked(marked_final),
-                19 => MenuItem::new(*s).checked(continuous).separated(),
-                _ => MenuItem::new(*s),
-            }).collect();
-            let cmds = self.cmds.clone();
-            MenuButton::new("Tools".to_string(), self.tools_menu.clone(), items, move |i| cmds.lock().unwrap().push(TOOLS_CMDS[i.min(TOOLS_CMDS.len() - 1)])).at(x, 8.0).width(80.0).render(ctx);
-            x += 92.0;
-        }
-        {
-            // Alignment, as a menu (the toolbar has no room for four buttons).
-            let all = [("Left", Align::Start), ("Centre", Align::Center), ("Right", Align::End), ("Justify", Align::Justify)];
-            // Then the paragraph's direction (right-to-left scripts).
-            let dirs = [("Direction from Text", None), ("Left to Right", Some(false)), ("Right to Left", Some(true))];
-            let mut items: Vec<MenuItem> = all.iter().map(|(l, a)| MenuItem::new(*l).radio(*a == cur_align)).collect();
-            for (k, (l, d)) in dirs.iter().enumerate() {
-                let m = MenuItem::new(*l).radio(*d == cur_dir);
-                items.push(if k == 0 { m.separated() } else { m });
-            }
-            // Then the East Asian language (which Han forms show).
-            let lang = self.doc.borrow().ed.borrow().format_at_caret().lang_ea;
-            for (k, (l, tag)) in LANGS_EA.iter().enumerate() {
-                let m = MenuItem::new(*l).radio(lang.as_deref() == *tag);
-                items.push(if k == 0 { m.separated() } else { m });
-            }
-            let now = all.iter().find(|(_, a)| *a == cur_align).map_or("Left", |(l, _)| l);
-            let cmds = self.cmds.clone();
-            MenuButton::new(now.to_string(), self.align_menu.clone(), items, move |i| cmds.lock().unwrap().push(if i < 4 { Cmd::Align(all[i].1) } else if i < 7 { Cmd::Direction(dirs[i - 4].1) } else { Cmd::LangEa(i - 7) })).at(x, 8.0).width(100.0).render(ctx);
-            x += 108.0;
-        }
-        let (name, dirty, status, ed) = {
-            let d = self.doc.borrow();
-            (d.name.clone(), d.dirty, d.status.clone(), d.ed.clone())
-        };
-        let title = if dirty { format!("{name} (edited)") } else { name };
-        ctx.add(Node::Text { rect: Rect::new(x + 12.0, 14.0, (w - x - 24.0).max(0.0), 22.0), content: title, style: st(type_size::MD, Weight::Semibold, t.text_primary()) });
-        ctx.add(Node::Rect { rect: Rect::new(0.0, TOOLBAR_H - 1.0, w, 1.0), fill: t.border_default(), radius: 0.0 });
+        let ribbon_y = self.ribbon_height();
 
         // The find bar (with wildcards and formatting filters on row 2).
         let fb = self.find.get_cloned();
         if fb.open {
-            let y = TOOLBAR_H;
+            let y = ribbon_y;
             ctx.add(Node::Rect { rect: Rect::new(0.0, y, w, MARGIN_H), fill: t.bg_surface(), radius: 0.0 });
             let push = |c: Cmd| {
                 let cmds = self.cmds.clone();
@@ -2392,7 +2534,7 @@ impl View for Write {
             x += 36.0;
             Button::secondary("›").at(x, y + 8.0).width(32.0).on_click(push(Cmd::FindNext)).render(ctx);
             x += 36.0;
-            let toggle = |on: bool, label: &str| if on { Button::primary(label) } else { Button::secondary(label) };
+            let toggle = |on: bool, label: &str| Button::secondary(label).active(on);
             toggle(fb.match_case, "Aa").at(x, y + 8.0).width(40.0).on_click(push(Cmd::MatchCase)).render(ctx);
             x += 44.0;
             toggle(fb.whole_word, "Word").at(x, y + 8.0).width(54.0).on_click(push(Cmd::WholeWord)).render(ctx);
@@ -2431,7 +2573,7 @@ impl View for Write {
         // The spelling bar.
         let sb = self.spell.get_cloned();
         if sb.open {
-            let y = TOOLBAR_H;
+            let y = ribbon_y;
             ctx.add(Node::Rect { rect: Rect::new(0.0, y, w, FIND_H), fill: t.bg_surface(), radius: 0.0 });
             let push = |c: Cmd| {
                 let cmds = self.cmds.clone();
@@ -2467,7 +2609,7 @@ impl View for Write {
         let xb = self.xref.get_cloned();
         if xb.open {
             use officina_text::fields::XrefKind;
-            let y = TOOLBAR_H;
+            let y = ribbon_y;
             ctx.add(Node::Rect { rect: Rect::new(0.0, y, w, FIND_H), fill: t.bg_surface(), radius: 0.0 });
             let push = |c: Cmd| {
                 let cmds = self.cmds.clone();
@@ -2525,7 +2667,7 @@ impl View for Write {
         // The note bar: the note's text on one line, paragraphs marked ¶.
         let nb = self.note.get_cloned();
         if nb.open {
-            let y = TOOLBAR_H;
+            let y = ribbon_y;
             ctx.add(Node::Rect { rect: Rect::new(0.0, y, w, FIND_H), fill: t.bg_surface(), radius: 0.0 });
             let push = |c: Cmd| {
                 let cmds = self.cmds.clone();
@@ -2544,7 +2686,7 @@ impl View for Write {
         // pages' they are, and whether the first and even pages have their own.
         let mb = self.margin.get_cloned();
         if mb.open {
-            let y = TOOLBAR_H;
+            let y = ribbon_y;
             ctx.add(Node::Rect { rect: Rect::new(0.0, y, w, MARGIN_H), fill: t.bg_surface(), radius: 0.0 });
             let push = |c: Cmd| {
                 let cmds = self.cmds.clone();
@@ -2576,7 +2718,7 @@ impl View for Write {
         // The style bar: the caret paragraph's style, its name and look.
         let yb = self.style_bar.get_cloned();
         if yb.open {
-            let y = TOOLBAR_H;
+            let y = ribbon_y;
             ctx.add(Node::Rect { rect: Rect::new(0.0, y, w, STYLE_H), fill: t.bg_surface(), radius: 0.0 });
             let push = |c: Cmd| {
                 let cmds = self.cmds.clone();
@@ -2615,7 +2757,7 @@ impl View for Write {
             // Which styles the bar edits.
             let tx = w - 76.0 - 196.0;
             for (k, (label, on)) in [("Paragraph", false), ("Characters", true)].into_iter().enumerate() {
-                let b = if chars == on { Button::primary(label) } else { Button::secondary(label) };
+                let b = Button::secondary(label).active(chars == on);
                 b.at(tx + k as f32 * 96.0, y + 8.0).width(92.0).on_click(push(Cmd::StyleTarget(on))).render(ctx);
             }
             Button::secondary("Close").at(w - 76.0, y + 8.0).width(64.0).on_click(push(Cmd::StyleClose)).render(ctx);
@@ -2706,7 +2848,7 @@ impl View for Write {
         // The Font… bar: the selection's font, size, colours, spacing, width
         // and effects (Word's Font dialog), applied as each is picked.
         if self.font_open.get() {
-            let y = TOOLBAR_H;
+            let y = ribbon_y;
             ctx.add(Node::Rect { rect: Rect::new(0.0, y, w, MARGIN_H), fill: t.bg_surface(), radius: 0.0 });
             let push = |c: Cmd| {
                 let cmds = self.cmds.clone();
@@ -2786,7 +2928,7 @@ impl View for Write {
         // the shapes to draw.
         let sb = self.shape.get_cloned();
         if sb.open {
-            let y = TOOLBAR_H;
+            let y = ribbon_y;
             ctx.add(Node::Rect { rect: Rect::new(0.0, y, w, MARGIN_H), fill: t.bg_surface(), radius: 0.0 });
             let push = |c: Cmd| {
                 let cmds = self.cmds.clone();
@@ -2846,7 +2988,7 @@ impl View for Write {
         // The comment bar: the first comment's text (or a reply) on one line.
         let cb = self.comment.get_cloned();
         if cb.open {
-            let y = TOOLBAR_H;
+            let y = ribbon_y;
             ctx.add(Node::Rect { rect: Rect::new(0.0, y, w, FIND_H), fill: t.bg_surface(), radius: 0.0 });
             let push = |c: Cmd| {
                 let cmds = self.cmds.clone();
@@ -2869,7 +3011,7 @@ impl View for Write {
         // The review bar: scoped edits (body, notes, headers, footers, paragraph formatting),
         // author filter, Original/No Markup/All views, and side-by-side compare toggle.
         let tb = self.tools.get_cloned();
-        let (reviewing, scoped, review_at, authors, picked, author, tracking) = {
+        let (reviewing, scoped, review_at, authors, picked, author) = {
             let e = ed.borrow();
             let scoped: Vec<ScopedEdit> = e.doc.scoped_edits_for_author(tb.review_author.as_deref());
             let authors = e.doc.review_authors();
@@ -2880,10 +3022,10 @@ impl View for Write {
                 .and_then(|x| e.doc.revisions.get(x.edit.rev))
                 .map(|r| r.author.to_string())
                 .unwrap_or_default();
-            (e.review, scoped, idx, authors, picked, author, e.doc.tracking)
+            (e.review, scoped, idx, authors, picked, author)
         };
         if reviewing {
-            let y = TOOLBAR_H;
+            let y = ribbon_y;
             ctx.add(Node::Rect { rect: Rect::new(0.0, y, w, MARGIN_H), fill: t.bg_surface(), radius: 0.0 });
             let push = |c: Cmd| {
                 let cmds = self.cmds.clone();
@@ -2961,13 +3103,13 @@ impl View for Write {
                 (ReviewView::Original, "Original", 82.0),
             ];
             for (v, lbl, wd) in views {
-                let b = if tb.review_view == v { Button::primary(lbl) } else { Button::secondary(lbl) };
+                let b = Button::secondary(lbl).active(tb.review_view == v);
                 b.at(rx, ry).width(wd).on_click(push_tool(ToolCmd::ReviewView(v))).render(ctx);
                 rx += wd + 4.0;
             }
             rx += 8.0;
             if self.tool_inputs.compare_baseline.borrow().is_some() {
-                let sbs = if tb.compare_split { Button::primary("Side-by-Side ✓") } else { Button::secondary("Side-by-Side") };
+                let sbs = Button::secondary(if tb.compare_split { "Side-by-Side ✓" } else { "Side-by-Side" }).active(tb.compare_split);
                 sbs.at(rx, ry).width(126.0).on_click(push_tool(ToolCmd::CompareSplitToggle)).render(ctx);
             }
             ctx.add(Node::Rect { rect: Rect::new(0.0, y + MARGIN_H - 1.0, w, 1.0), fill: t.border_default(), radius: 0.0 });
@@ -2975,7 +3117,7 @@ impl View for Write {
         // The password bar, over any other bar.
         let pb = self.password.get_cloned();
         if pb.open {
-            let y = TOOLBAR_H;
+            let y = ribbon_y;
             ctx.add(Node::Rect { rect: Rect::new(0.0, y, w, FIND_H), fill: t.bg_surface(), radius: 0.0 });
             let push = |c: Cmd| {
                 let cmds = self.cmds.clone();
@@ -3030,132 +3172,12 @@ impl View for Write {
         }
         self.ruler_view(ctx, self.pages_rect(w, h));
 
-        // The styles pane: every style in its own look; a click puts it on.
-        if self.pane.get() {
-            let pr = self.pages_rect(w, h);
-            let (x0, y0, ph) = (pr.x() + pr.w(), pr.y(), pr.h());
-            let pw = w - x0;
-            let back = ctx.add(Node::Rect { rect: Rect::new(x0, y0, pw, ph), fill: t.bg_surface(), radius: 0.0 });
-            ctx.on_click(back, || {});
-            ctx.add(Node::Rect { rect: Rect::new(x0, y0, 1.0, ph), fill: t.border_default(), radius: 0.0 });
-            ctx.add(Node::Text { rect: Rect::new(x0 + 12.0, y0 + 14.0, pw - 100.0, 20.0), content: "Styles".into(), style: st(type_size::MD, Weight::Semibold, t.text_primary()) });
-            let push = |c: Cmd| {
-                let cmds = self.cmds.clone();
-                move || cmds.lock().unwrap().push(c)
-            };
-            Button::secondary("Close").at(x0 + pw - 76.0, y0 + 8.0).width(64.0).on_click(push(Cmd::StylesPane)).render(ctx);
-            let (rows, looks, cur, cur_char) = {
-                let e = ed.borrow();
-                let rows = pane_rows(&e);
-                let looks: Vec<(String, f32, bool, bool, bool)> = rows
-                    .iter()
-                    .map(|r| match *r {
-                        PaneRow::Heading(h) => (h.to_string(), 0.0, false, false, false),
-                        PaneRow::Char(None) => ("No Character Style".into(), 0.0, false, false, false),
-                        PaneRow::Para(id) | PaneRow::Char(Some(id)) => {
-                            let s = &e.doc.styles.styles[id as usize];
-                            let (_, base) = e.doc.styles.para_format(0, &Default::default());
-                            let cf = if matches!(r, PaneRow::Para(_)) { e.doc.styles.para_format(id, &Default::default()).1 } else { e.doc.styles.char_format(&base, &officina_text::model::CharAttrs { style: Some(id), ..Default::default() }) };
-                            let mono = ["Mono", "Code", "Courier", "Consolas"].iter().any(|m| cf.family.contains(m));
-                            (s.name.to_string(), cf.size as f32 / 2.0, cf.bold, cf.italic, mono)
-                        }
-                    })
-                    .collect();
-                (rows, looks, e.style_at_caret(), e.char_style_at_caret())
-            };
-            let (rows, looks, cmds) = (Rc::new(rows), Rc::new(looks), self.cmds.clone());
-            let n = rows.len();
-            pergola::widgets::VirtualList::new(self.pane_scroll.clone(), Rect::new(x0 + 1.0, y0 + 48.0, pw - 1.0, (ph - 48.0).max(PANE_ROW_H)), n, PANE_ROW_H, move |k, ctx| {
-                let t = ctx.theme;
-                let rw = pw - 1.0;
-                let row = ctx.push(Node::stack(pergola::geom::Axis::Vertical, Rect::new(0.0, 0.0, rw, PANE_ROW_H), 0.0));
-                ctx.set_flex(row, pergola::layout::FlexStyle { free: true, ..pergola::layout::FlexStyle::default() });
-                let (name, pt, bold, italic, mono) = looks[k].clone();
-                match rows[k] {
-                    PaneRow::Heading(_) => {
-                        ctx.add(Node::Text { rect: Rect::new(12.0, 12.0, rw - 24.0, 18.0), content: name, style: TextStyle { family: font::SANS.into(), size: type_size::XS, weight: Weight::Semibold, color: t.text_secondary() } });
-                    }
-                    r => {
-                        let on = match r {
-                            PaneRow::Para(id) => id == cur,
-                            PaneRow::Char(c) => c == cur_char,
-                            _ => false,
-                        };
-                        let cmd = match r {
-                            PaneRow::Para(id) => Cmd::PaneStyle(id),
-                            PaneRow::Char(c) => Cmd::PaneChar(c),
-                            _ => Cmd::StylesPane,
-                        };
-                        let hit = ctx.add(Node::Rect { rect: Rect::new(4.0, 1.0, rw - 8.0, PANE_ROW_H - 2.0), fill: if on { t.accent_bg() } else { Color::TRANSPARENT }, radius: 6.0 });
-                        let cmds = cmds.clone();
-                        ctx.on_click(hit, move || cmds.lock().unwrap().push(cmd));
-                        // The name in the style's own look (its size kept to the row).
-                        let px = if pt > 0.0 { (pt * 96.0 / 72.0).clamp(11.0, 20.0) } else { type_size::SM };
-                        let shown = if italic { format!("{name}  (italic)") } else { name };
-                        ctx.tree.insert(Some(hit), Node::Text { rect: Rect::new(14.0, (PANE_ROW_H - px * 1.3) / 2.0, rw - 80.0, px * 1.3), content: shown, style: TextStyle { family: if mono { font::MONO.into() } else { font::SANS.into() }, size: px, weight: if bold { Weight::Bold } else { Weight::Regular }, color: t.text_primary() } });
-                        if pt > 0.0 {
-                            ctx.tree.insert(Some(hit), Node::Text { rect: Rect::new(rw - 60.0, (PANE_ROW_H - 16.0) / 2.0, 48.0, 16.0), content: format!("{} pt", pt), style: TextStyle { family: font::SANS.into(), size: type_size::XS, weight: Weight::Regular, color: t.text_tertiary() } });
-                        }
-                    }
-                }
-                ctx.pop();
-            })
-            .backdrop(t.bg_surface())
-            .key(0x57A1)
-            .emit(ctx);
-        }
-
-        // The outline pane: the headings, indented by level; a click goes to
-        // one, the buttons move or shift the caret's.
-        if self.outline.get() {
-            let pr = self.pages_rect(w, h);
-            let (x0, y0, ph) = (pr.x() + pr.w(), pr.y(), pr.h());
-            let pw = w - x0;
-            let back = ctx.add(Node::Rect { rect: Rect::new(x0, y0, pw, ph), fill: t.bg_surface(), radius: 0.0 });
-            ctx.on_click(back, || {});
-            ctx.add(Node::Rect { rect: Rect::new(x0, y0, 1.0, ph), fill: t.border_default(), radius: 0.0 });
-            ctx.add(Node::Text { rect: Rect::new(x0 + 12.0, y0 + 14.0, pw - 100.0, 20.0), content: "Outline".into(), style: st(type_size::MD, Weight::Semibold, t.text_primary()) });
-            let push = |c: Cmd| {
-                let cmds = self.cmds.clone();
-                move || cmds.lock().unwrap().push(c)
-            };
-            Button::secondary("Close").at(x0 + pw - 76.0, y0 + 8.0).width(64.0).on_click(push(Cmd::OutlinePane)).render(ctx);
-            let (heads, cur) = {
-                let e = ed.borrow();
-                (e.headings(), e.heading_at_caret())
-            };
-            let bw = (pw - 12.0 - 4.0 * 6.0) / 4.0;
-            for (i, (label, c)) in [("Up", Cmd::OutlineMove(true)), ("Down", Cmd::OutlineMove(false)), ("Promote", Cmd::OutlineLevel(false)), ("Demote", Cmd::OutlineLevel(true))].into_iter().enumerate() {
-                Button::secondary(label).at(x0 + 8.0 + i as f32 * (bw + 6.0), y0 + 44.0).width(bw).on_click(push(c)).render(ctx);
-            }
-            let top = OUTLINE_TOP;
-            if heads.is_empty() {
-                ctx.add(Node::Text { rect: Rect::new(x0 + 12.0, y0 + top + 8.0, pw - 24.0, 18.0), content: "No headings".into(), style: st(type_size::SM, Weight::Regular, t.text_tertiary()) });
-            }
-            let (heads, cmds) = (Rc::new(heads), self.cmds.clone());
-            let n = heads.len();
-            pergola::widgets::VirtualList::new(self.outline_scroll.clone(), Rect::new(x0 + 1.0, y0 + top, pw - 1.0, (ph - top).max(OUTLINE_ROW_H)), n, OUTLINE_ROW_H, move |k, ctx| {
-                let t = ctx.theme;
-                let rw = pw - 1.0;
-                let row = ctx.push(Node::stack(pergola::geom::Axis::Vertical, Rect::new(0.0, 0.0, rw, OUTLINE_ROW_H), 0.0));
-                ctx.set_flex(row, pergola::layout::FlexStyle { free: true, ..pergola::layout::FlexStyle::default() });
-                let (b, level, ref text) = heads[k];
-                let hit = ctx.add(Node::Rect { rect: Rect::new(4.0, 1.0, rw - 8.0, OUTLINE_ROW_H - 2.0), fill: if cur == Some(b) { t.accent_bg() } else { Color::TRANSPARENT }, radius: 6.0 });
-                let cmds = cmds.clone();
-                ctx.on_click(hit, move || cmds.lock().unwrap().push(Cmd::OutlineGo(b)));
-                let indent = 10.0 + (level.saturating_sub(1)) as f32 * OUTLINE_INDENT;
-                let shown = if text.trim().is_empty() { "(empty heading)".to_string() } else { text.chars().filter(|c| *c != officina_text::model::OBJECT_CHAR).collect() };
-                ctx.tree.insert(Some(hit), Node::Text { rect: Rect::new(indent, (OUTLINE_ROW_H - 18.0) / 2.0, (rw - indent - 12.0).max(20.0), 18.0), content: shown, style: TextStyle { family: font::SANS.into(), size: type_size::SM, weight: if level == 1 { Weight::Semibold } else { Weight::Regular }, color: t.text_primary() } });
-                ctx.pop();
-            })
-            .backdrop(t.bg_surface())
-            .key(0x57A2)
-            .emit(ctx);
-        }
+        // Unified collapsible scrollable Right Inspector (`Format | Styles | Outline`).
+        self.render_inspector(ctx, w, h);
 
         // Closing with unsaved changes: save them, drop them, or stay.
         if self.closing.get() {
-            let y = TOOLBAR_H;
+            let y = ribbon_y;
             let back = ctx.add(Node::Rect { rect: Rect::new(0.0, y, w, FIND_H), fill: t.bg_surface(), radius: 0.0 });
             ctx.on_click(back, || {});
             let push = |c: Cmd| {
@@ -3171,64 +3193,16 @@ impl View for Write {
             ctx.add(Node::Rect { rect: Rect::new(0.0, y + FIND_H - 1.0, w, 1.0), fill: t.border_default(), radius: 0.0 });
         }
 
-        // Status line: page, pages (≈ while pagination runs), and the last message.
-        let sy = h - STATUS_H;
-        ctx.add(Node::Rect { rect: Rect::new(0.0, sy, w, STATUS_H), fill: t.bg_surface(), radius: 0.0 });
-        let line = {
-            let mut e = ed.borrow_mut();
-            let c = e.caret;
-            let page = e.spot(c).page + 1;
-            let n = e.pages.pages().len();
-            let total = if e.pages.done() { format!("{n}") } else { format!("≈{n}+") };
-            let words = if e.has_selection() {
-                format!("{} of {} words", group(e.counts().words), group(e.words.total().words))
-            } else {
-                let c = e.words.total();
-                format!("{} words, {} characters", group(c.words), group(c.chars))
-            };
-            let mut pos = format!("Page {page} of {total} · {words}");
-            let all_scoped = e.doc.scoped_edits();
-            // The page reads clean; the count says what is tracked.
-            if !all_scoped.is_empty() {
-                let mut people: Vec<officina_text::model::RevId> = Vec::new();
-                let mut names: Vec<&str> = Vec::new();
-                for x in all_scoped.iter() {
-                    if !people.contains(&x.edit.rev) {
-                        people.push(x.edit.rev);
-                        if let Some(r) = e.doc.revisions.get(x.edit.rev) {
-                            if !names.contains(&&*r.author) {
-                                names.push(&r.author);
-                            }
-                        }
-                    }
-                }
-                let n = all_scoped.len();
-                let things = if n == 1 { "1 edit".to_string() } else { format!("{n} edits") };
-                pos += &if names.len() > 1 { format!(" · {things} by {} people", names.len()) } else { format!(" · {things}") };
-            }
-            if tracking {
-                pos += " · Tracking changes";
-            }
-            if status.is_empty() {
-                pos
-            } else {
-                format!("{pos} · {status}")
-            }
-        };
-        ctx.add(Node::Text { rect: Rect::new(12.0, sy + 4.0, (w - 144.0).max(0.0), 18.0), content: line, style: st(type_size::XS, Weight::Regular, t.text_secondary()) });
-        let push_tool = |tc: ToolCmd| {
-            let cmds = self.cmds.clone();
-            move || cmds.lock().unwrap().push(Cmd::Tool(tc))
-        };
-        let zoom_pct = (self.zoom.get() * 100.0).round() as u32;
-        Button::ghost("−").at((w - 124.0).max(12.0), sy + 1.0).width(28.0).on_click(push_tool(ToolCmd::ZoomOut)).render(ctx);
-        Button::ghost(&format!("{zoom_pct}%")).at((w - 94.0).max(42.0), sy + 1.0).width(54.0).on_click(push_tool(ToolCmd::ZoomReset)).render(ctx);
-        Button::ghost("+").at((w - 38.0).max(98.0), sy + 1.0).width(28.0).on_click(push_tool(ToolCmd::ZoomIn)).render(ctx);
+        // Unified 28 px bottom ZoomStatusBar.
+        self.render_zoom_status_bar(ctx, w, h, &status);
 
         if self.ui.get_cloned().asking {
             let id = ctx.add(Node::Rect { rect: Rect::new(0.0, 0.0, w, h), fill: Color::TRANSPARENT, radius: 0.0 });
             ctx.slot(id, PICKER_SLOT);
         }
+
+        // Modal Command Palette (`Ctrl+Shift+P`).
+        self.render_command_palette(ctx, w, h);
         ctx.pop();
     }
 }
@@ -3900,7 +3874,7 @@ mod tests {
         assert!(n >= 4, "{n} pages");
         run(Cmd::Continuous);
         assert!(ed.borrow().continuous);
-        assert!(texts().iter().any(|s| s == "Tools"));
+        assert!(texts().iter().any(|s| s == "Home"));
         run(Cmd::Continuous);
         assert!(!ed.borrow().continuous);
         // Read mode: no toolbar, the page count, keys turn pages, Leave.
@@ -3908,7 +3882,7 @@ mod tests {
         assert!(ed.borrow().reading);
         assert_eq!(w.pages_rect(1200.0, 800.0), Rect::new(0.0, 0.0, 1200.0, 800.0));
         let t = texts();
-        assert!(!t.iter().any(|s| s == "Tools"), "no toolbar");
+        assert!(!t.iter().any(|s| s == "Home"), "no ribbon");
         assert!(t.iter().any(|s| *s == format!("Page 1 of {n}")), "{t:?}");
         let mut app = pergola::app::App::new(w.clone());
         app.tick();
@@ -3922,7 +3896,7 @@ mod tests {
         run(Cmd::ReadClose);
         assert!(!ed.borrow().reading);
         assert_eq!(ed.borrow().caret.block, ed.borrow().pages.pages()[2].start.block, "back at the page read");
-        assert!(texts().iter().any(|s| s == "Tools"));
+        assert!(texts().iter().any(|s| s == "Home"));
     }
 
     #[test]

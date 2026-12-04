@@ -17,7 +17,7 @@ use pergola::text_edit::TextEdit;
 use pergola::widgets::{Button, MenuButton, MenuItem, MenuState, TextField};
 use pergola::{Mutable, TextStyle};
 
-use crate::app::{Cmd, Write, FIND_H, MARGIN_H, TOOLBAR_H};
+use crate::app::{Cmd, Write, FIND_H, MARGIN_H};
 
 /// Which reference bar is open under the toolbar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -682,7 +682,7 @@ impl Write {
             move |i: usize| cmds.lock().unwrap().push(Cmd::Refs(f(i)))
         };
         let ed = self.doc.borrow().ed.clone();
-        let y = TOOLBAR_H;
+        let y = self.ribbon_height();
         let h = if matches!(kind, RefBarKind::Hyperlink | RefBarKind::NoteSettings | RefBarKind::Index | RefBarKind::Citation | RefBarKind::Equation) { MARGIN_H } else { FIND_H };
         ctx.add(Node::Rect { rect: Rect::new(0.0, y, w, h), fill: t.bg_surface(), radius: 0.0 });
         match kind {

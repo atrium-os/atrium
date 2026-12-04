@@ -15,7 +15,7 @@ use pergola::widgets::{Button, MenuButton, MenuItem, MenuState};
 use pergola::{Mutable, TextStyle};
 use pergola_richtext::{Editor, RichTextView};
 
-use crate::app::{Cmd, Write, FIND_H, MARGIN_H, SHAPE_COLORS, TOOLBAR_H};
+use crate::app::{Cmd, Write, FIND_H, MARGIN_H, SHAPE_COLORS};
 use crate::table::{table_cmd, TableCmd};
 use crate::page_look::{look_cmd, LookCmd};
 
@@ -386,7 +386,7 @@ impl Write {
         let Some(kind) = self.para.get_cloned().open else { return };
         let t = ctx.theme;
         let st = |size, weight, color| TextStyle { family: font::SANS.into(), size, weight, color };
-        let y = TOOLBAR_H;
+        let y = self.ribbon_height();
         ctx.add(Node::Rect { rect: Rect::new(0.0, y, w, MARGIN_H), fill: t.bg_surface(), radius: 0.0 });
         let push = |c: ParaCmd| {
             let cmds = self.cmds.clone();
@@ -635,7 +635,7 @@ impl Write {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{Ui, FORMAT, FORMAT_CMDS};
+    use crate::app::{Ui, FORMAT, FORMAT_CMDS, TOOLBAR_H};
     use crate::doc::Doc;
     use pergola::geom::Point;
     use pergola::interaction::Interactions;

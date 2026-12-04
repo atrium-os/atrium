@@ -12,7 +12,7 @@ use pergola::widgets::{Button, MenuButton, MenuItem};
 use pergola::TextStyle;
 use pergola_richtext::{CellEdges, Editor};
 
-use crate::app::{Cmd, Write, FIND_H, TOOLBAR_H};
+use crate::app::{Cmd, Write, FIND_H};
 use crate::para::{inches, ParaBar, ParaCmd, SHADES};
 
 /// The Table Tools bar's commands.
@@ -123,7 +123,8 @@ impl Write {
     pub(crate) fn table_rows(&self, ctx: &mut Ctx, w: f32) {
         let t = ctx.theme;
         let st = |size, weight, color| TextStyle { family: font::SANS.into(), size, weight, color };
-        let (ry, ry2) = (TOOLBAR_H + 8.0, TOOLBAR_H + FIND_H + 8.0);
+        let base_y = self.ribbon_height();
+        let (ry, ry2) = (base_y + 8.0, base_y + FIND_H + 8.0);
         let push = |c: TableCmd| {
             let cmds = self.cmds.clone();
             move || cmds.lock().unwrap().push(Cmd::Para(ParaCmd::Table(c)))
