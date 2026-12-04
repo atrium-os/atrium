@@ -1,0 +1,27 @@
+[package]
+name = "atrium-install"
+description = "Conditor graphical Pergola + atrium-chrome OS installer wizard speaking CLASS_INSTALLER = 22 to conditord"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "atrium_install"
+path = "src/lib.rs"
+
+[[bin]]
+name = "atrium-install"
+path = "src/main.rs"
+
+[dependencies]
+aqueduct = { path = "../../aqueduct" }
+atrium-chrome = { path = "../../atrium-chrome" }
+conditor-proto = { path = "../conditor-proto" }
+fresco-client = { path = "../../fresco-client" }
+fresco-protocol = { path = "../../fresco-protocol" }
+pergola = { path = "../../pergola" }
+
+[dev-dependencies]
+conditord = { path = "../conditord" }
+libc = "0.2"

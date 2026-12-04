@@ -4,6 +4,7 @@ members = [
     "conditor-proto",
     "conditord",
     "atrium-install-tui",
+    "atrium-install",
 ]
 
 [workspace.package]
