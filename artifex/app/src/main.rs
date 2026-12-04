@@ -2,7 +2,7 @@
 //! engine; between frames the engine follows edits and reads what runs in
 //! the workspace.
 //!
-//! Environment: `ARTIFEX_SIZE` (1200x800); `ARTIFEX_LOCAL_WORK=<dir>` runs
+//! Environment: `ARTIFEX_SIZE` (1280x720); `ARTIFEX_LOCAL_WORK=<dir>` runs
 //! off Atrium with each folder of `<dir>` as a workspace and commands run
 //! locally (for working on Artifex itself); `ARTIFEX_TRACE` (or a `/.trace`
 //! file in its bundle) prints the state on each change, and `/.at` (`x,y`)
@@ -23,7 +23,7 @@ use pergola::{App, Mutable, SizeSpec, Window, WindowDesc};
 fn main() {
     let (w, h) = std::env::var("ARTIFEX_SIZE").ok()
         .and_then(|s| s.split_once('x').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))))
-        .unwrap_or((1100, 660));
+        .unwrap_or((1280, 720));
     let at: Option<(i32, i32)> = std::fs::read_to_string("/.at").ok()
         .and_then(|s| s.trim().split_once(',').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))));
     let exec: Box<dyn Exec> = match std::env::var_os("ARTIFEX_LOCAL_WORK") {
@@ -50,9 +50,11 @@ fn main() {
     let eval_field = Mutable::with_dirty(TextEdit::new(""), dirty.clone());
     let rename_field = Mutable::with_dirty(TextEdit::new(""), dirty.clone());
     let palette_field = Mutable::with_dirty(TextEdit::new(""), dirty.clone());
+    let palette_selected = Mutable::with_dirty(0usize, dirty.clone());
     let view = ArtifexView { state: state.clone(), new_name: new_name.clone(), doc: doc.clone(), size: size.clone(), queue: queue.clone(),
         eval_field: eval_field.clone(), cond_field: Mutable::with_dirty(TextEdit::new(""), dirty.clone()),
-        bp_chosen: Mutable::with_dirty(None, dirty.clone()), rename_field: rename_field.clone(), palette_field: palette_field.clone() };
+        bp_chosen: Mutable::with_dirty(None, dirty.clone()), rename_field: rename_field.clone(),
+        palette_field: palette_field.clone(), palette_selected: palette_selected.clone() };
     let mut app = App::new_with_flag(view, dirty.clone());
     let mut engine = Engine::new(exec);
     engine.set_dirty_flag(dirty);
@@ -74,7 +76,10 @@ fn main() {
     let mut failed = false;
     let mut limen_tried = false;
     loop {
-        match win.step(&mut app, Some(Duration::from_millis(30))) {
+        match win.step_with(&mut app, Some(Duration::from_millis(30)), |ev| {
+            pergola::input::translate(ev)
+                .is_some_and(|pev| artifex::ui::handle_window_key(&pev, &state, &palette_selected, &queue))
+        }) {
             Ok(StepResult::Closed) => break,
             Ok(_) => {}
             Err(e) => {
@@ -116,10 +121,16 @@ fn main() {
         if let Some((query, _)) = &s.palette {
             let typed = palette_field.get_cloned().text().to_string();
             if *query != typed {
+                palette_selected.set(0);
                 engine.act(Act::PaletteQuery(typed), &mut s);
             }
-        } else if !palette_field.get_cloned().text().is_empty() {
-            palette_field.set(TextEdit::new(""));
+        } else {
+            if !palette_field.get_cloned().text().is_empty() {
+                palette_field.set(TextEdit::new(""));
+            }
+            if palette_selected.get() != 0 {
+                palette_selected.set(0);
+            }
         }
         if !was_renaming {
             if let Some(old) = &s.renaming {

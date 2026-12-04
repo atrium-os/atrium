@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 artifex-syntax = { path = "../syntax" }
+atrium-chrome = { path = "../../atrium-chrome" }
 pergola = { path = "../../pergola" }
 # Plugins: editor-extension embeds (dev-tools.md §3.8).
 limen = { path = "../../limen" }

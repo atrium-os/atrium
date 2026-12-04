@@ -10,12 +10,16 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use artifex_syntax::LineSpans;
+use atrium_chrome::{
+    render_palette_trigger, truncate_to_width, AppMark, CapsuleTab, CapsuleTabs, StatusBar,
+    APP_MARK_SIZE, CAPSULE_H, DEFAULT_MAX_VISIBLE, HEADER_BTN_SIZE, SEARCH_PILL_W,
+};
 use pergola::code::CodeBuffer;
-use pergola::event::{Key, Modifiers};
+use pergola::event::{Event, Key, KeyEventKind, Modifiers};
 use pergola::geom::Rect;
 use pergola::interaction::ScrollKind;
 use pergola::node::Node;
-use pergola::theme::{font, radius, type_size, Weight};
+use pergola::theme::{font, radius, space, stroke, type_size, Weight};
 use pergola::view::{Ctx, View};
 use pergola::text_edit::TextEdit;
 use pergola::widgets::code_grid::{Menu, Tip, MENU_ROWS};
@@ -460,6 +464,76 @@ pub fn menu_keys(menu: Mutable<Option<Menu>>, tip: Mutable<Option<Tip>>, q: Queu
     })
 }
 
+/// Window-level keyboard router for `win.step_with`:
+/// - `Ctrl+Shift+P` / `Cmd+Shift+P` opens or closes the command palette even
+///   when no file is open or a non-`CodeGrid` view is focused.
+/// - While the command palette is open, intercepts `Up`, `Down`, `Enter`, and
+///   `Escape` before `TextField` swallows navigation keys.
+/// Returns `true` when the event was consumed.
+pub fn handle_window_key(
+    ev: &Event,
+    state: &Mutable<State>,
+    palette_selected: &Mutable<usize>,
+    queue: &Queue,
+) -> bool {
+    if atrium_chrome::palette_trigger_hit(ev) {
+        palette_selected.set(0);
+        if state.get_cloned().palette.is_some() {
+            push(queue, Act::ClosePalette);
+        } else {
+            push(queue, Act::Palette);
+        }
+        return true;
+    }
+
+    let Some((_, rows)) = state.get_cloned().palette else {
+        return false;
+    };
+    let Event::Key { kind, key, .. } = ev else {
+        return false;
+    };
+    if !kind.pressed() {
+        return false;
+    }
+    match key {
+        Key::Escape => {
+            palette_selected.set(0);
+            push(queue, Act::ClosePalette);
+            true
+        }
+        Key::Down => {
+            if !rows.is_empty() {
+                let cur = palette_selected.get();
+                let next = if cur + 1 >= rows.len() { 0 } else { cur + 1 };
+                palette_selected.set(next);
+            }
+            true
+        }
+        Key::Up => {
+            if !rows.is_empty() {
+                let cur = palette_selected.get().min(rows.len() - 1);
+                let next = if cur == 0 { rows.len() - 1 } else { cur - 1 };
+                palette_selected.set(next);
+            }
+            true
+        }
+        Key::Enter => {
+            if *kind == KeyEventKind::Down {
+                if rows.is_empty() {
+                    push(queue, Act::ClosePalette);
+                } else {
+                    let sel = palette_selected.get().min(rows.len() - 1);
+                    push(queue, Act::PaletteRun(sel));
+                }
+                palette_selected.set(0);
+            }
+            // Swallow key-repeat Enter too so it never leaks to TextField::on_submit.
+            true
+        }
+        _ => false,
+    }
+}
+
 pub struct ArtifexView {
     pub state: Mutable<State>,
     /// New project's name field.
@@ -473,6 +547,8 @@ pub struct ArtifexView {
     pub rename_field: Mutable<TextEdit>,
     /// What's typed in the command palette.
     pub palette_field: Mutable<TextEdit>,
+    /// Selected row index in the command palette.
+    pub palette_selected: Mutable<usize>,
     pub doc: Mutable<Option<DocCells>>,
     pub size: Mutable<(f32, f32)>,
     pub queue: Queue,
@@ -597,62 +673,169 @@ impl View for ArtifexView {
         let q = &self.queue;
         ctx.add(Node::Rect { rect: Rect::new(0.0, 0.0, w, h), fill: t.bg_canvas(), radius: 0.0 });
 
-        // The toolbar (dev-tools.md §3.5): the workspace, Run as the one
-        // accent button, the other tasks and Debug as icon-and-label
-        // buttons; New project and Terminal on the right.
+        // The toolbar (dev-tools.md §3.5, visual-language §17): AppMark on the
+        // far left, workspace pill, Run as the sole accent_fill CTA when no
+        // modal scrim is open, secondary tasks and Debug in Atrium Stone
+        // capsules, and Command Palette + project actions on the right.
         ctx.add(Node::Rect { rect: Rect::new(0.0, 0.0, w, bar_h()), fill: t.bg_surface(), radius: 0.0 });
         ctx.add(Node::Rect { rect: Rect::new(0.0, bar_h() - 1.0, w, 1.0), fill: t.border_default(), radius: 0.0 });
         let mid = bar_h() / 2.0;
-        let by = mid - em(16.0);
+        let by_c = mid - CAPSULE_H * 0.5;
+        let modal_scrim = s.creating || s.choosing || (s.ws.is_none() && s.listed) || s.palette.is_some();
+
+        ctx.key(9);
+        AppMark::new(phosphor::CODE, "Artifex").render_at(ctx, em(10.0), mid - APP_MARK_SIZE * 0.5);
+
+        let ws_x = em(10.0) + APP_MARK_SIZE + em(8.0);
+        let ws_w = em(156.0);
         let ws_label = s.ws.as_deref().map(crate::title).unwrap_or_else(|| "Choose a workspace".into());
         ctx.key(10);
-        Button::secondary(fit(&ws_label, em(150.0), type_size::MD)).lead(phosphor::STACK_SIMPLE).at(em(8.0), by).width(em(180.0))
-            .tooltip("Workspace").on_click(plain(q, Act::Choose)).render(ctx);
-        let mut x = em(200.0);
-        ctx.add(Node::Rect { rect: Rect::new(x, mid - em(12.0), 1.0, em(24.0)), fill: t.border_strong(), radius: 0.0 });
+        Button::secondary(fit(&ws_label, em(118.0), type_size::SM))
+            .compact()
+            .lead(phosphor::STACK_SIMPLE)
+            .at(ws_x, by_c)
+            .width(ws_w)
+            .tooltip("Workspace")
+            .on_click(plain(q, Act::Choose))
+            .render(ctx);
+        let mut x = ws_x + ws_w + em(8.0);
+        ctx.add(Node::Rect { rect: Rect::new(x, mid - em(10.0), 1.0, em(20.0)), fill: t.border_default(), radius: 0.0 });
         x += em(10.0);
-        // Run first, then the rest in the order the project gives them.
-        let mut order: Vec<usize> = (0..s.tasks.len()).collect();
-        order.sort_by_key(|&i| !s.tasks[i].label.starts_with("Run"));
-        for (k, &i) in order.iter().enumerate() {
+
+        // Run first as the sole primary CTA (suppressed while a modal scrim is up),
+        // then secondary tasks and non-live Debug grouped in a Stone capsule.
+        let mut run_idx: Option<usize> = None;
+        let mut other_tasks: Vec<usize> = Vec::new();
+        for (i, task) in s.tasks.iter().enumerate() {
+            if run_idx.is_none() && task.label.starts_with("Run") {
+                run_idx = Some(i);
+            } else {
+                other_tasks.push(i);
+            }
+        }
+        if let Some(i) = run_idx {
             let task = &s.tasks[i];
             ctx.key(20 + i as u64);
-            let run = task.label.starts_with("Run");
             let short = task_short(&task.label);
-            let bw = em(if run { 70.0 } else { 40.0 } + 8.0 * short.len() as f32);
-            let mut b = if run { Button::primary(short).lead(phosphor::PLAY) } else { Button::ghost(short).lead(task_icon(&task.label)) };
-            b = b.tooltip(task.label.clone()).at(x, by).width(bw);
+            let bw = em(64.0 + 7.5 * short.len() as f32);
+            let mut b = if !modal_scrim {
+                Button::primary(short).lead(phosphor::PLAY)
+            } else {
+                Button::secondary(short).lead(phosphor::PLAY)
+            };
+            b = b.compact().tooltip(task.label.clone()).at(x, by_c).width(bw);
             if s.running.is_none() {
                 b = b.on_click(plain(q, Act::Task(i)));
             }
             b.render(ctx);
-            x += bw + em(if k == 0 { 8.0 } else { 2.0 });
+            x += bw + em(8.0);
         }
-        if s.ws.is_some() && s.running.is_none() {
-            let live = s.debug.as_ref().is_some_and(|d| d.live);
-            let stopped = s.debug.as_ref().is_some_and(|d| d.stopped);
-            let mut buttons: Vec<(&str, Option<char>, Act)> = Vec::new();
-            if !live {
-                if !s.tasks.is_empty() {
-                    buttons.push(("Debug", Some(phosphor::BUG), Act::Debug));
-                }
-            } else {
-                // One group while debugging: what each does, with its key.
-                if stopped {
-                    buttons.push(("Continue", Some(phosphor::PLAY), Act::Debug));
-                } else {
-                    buttons.push(("Pause", Some(phosphor::PAUSE), Act::Pause));
-                }
-                if stopped {
-                    buttons.extend([("Over", Some(phosphor::CARET_RIGHT), Act::StepOver), ("Into", Some(phosphor::CARET_DOWN), Act::StepIn),
-                        ("Out", Some(phosphor::ARROWS_OUT_SIMPLE), Act::StepOut)]);
-                }
-                buttons.extend([("Restart", Some(phosphor::ARROW_CLOCKWISE), Act::RestartDebug), ("Stop", Some(phosphor::X), Act::StopDebug)]);
+
+        let live = s.debug.as_ref().is_some_and(|d| d.live);
+        let stopped = s.debug.as_ref().is_some_and(|d| d.stopped);
+        let show_idle_debug = s.ws.is_some() && s.running.is_none() && !live && !s.tasks.is_empty();
+        if !other_tasks.is_empty() || show_idle_debug {
+            let pad = 2.0_f32;
+            let gap = 2.0_f32;
+            let mut item_ws: Vec<f32> = other_tasks
+                .iter()
+                .map(|&i| em(36.0 + 7.5 * task_short(&s.tasks[i].label).len() as f32))
+                .collect();
+            if show_idle_debug {
+                item_ws.push(em(36.0 + 7.5 * "Debug".len() as f32));
             }
-            let group_x = x;
-            for (i, (label, icon, a)) in buttons.iter().cloned().enumerate() {
+            let total_w: f32 = item_ws.iter().sum::<f32>()
+                + gap * item_ws.len().saturating_sub(1) as f32
+                + 2.0 * pad;
+            let track_r = Rect::new(x, by_c - pad, total_w, CAPSULE_H + 2.0 * pad);
+            ctx.add(Node::Rect { rect: track_r, fill: t.border_default(), radius: radius::SM });
+            ctx.add(Node::Rect {
+                rect: Rect::new(
+                    track_r.x() + stroke::DEFAULT,
+                    track_r.y() + stroke::DEFAULT,
+                    (track_r.w() - 2.0 * stroke::DEFAULT).max(1.0),
+                    (track_r.h() - 2.0 * stroke::DEFAULT).max(1.0),
+                ),
+                fill: t.bg_surface(),
+                radius: (radius::SM - stroke::DEFAULT).max(0.0),
+            });
+            let mut cx = track_r.x() + pad;
+            for (k, &i) in other_tasks.iter().enumerate() {
+                let task = &s.tasks[i];
+                let short = task_short(&task.label);
+                let bw = item_ws[k];
+                ctx.key(20 + i as u64);
+                let mut b = Button::ghost(short)
+                    .compact()
+                    .lead(task_icon(&task.label))
+                    .tooltip(task.label.clone())
+                    .at(cx, by_c)
+                    .width(bw);
+                if s.running.is_none() {
+                    b = b.on_click(plain(q, Act::Task(i)));
+                }
+                b.render(ctx);
+                cx += bw + gap;
+            }
+            if show_idle_debug {
+                let bw = *item_ws.last().unwrap_or(&em(74.0));
+                ctx.key(30);
+                Button::ghost("Debug")
+                    .compact()
+                    .lead(phosphor::BUG)
+                    .tooltip("Debug (F5)")
+                    .at(cx, by_c)
+                    .width(bw)
+                    .on_click(plain(q, Act::Debug))
+                    .render(ctx);
+            }
+            x = track_r.x() + track_r.w() + em(8.0);
+        }
+
+        if s.ws.is_some() && s.running.is_none() && live {
+            // One Architectural Stone capsule while debugging: active control
+            // carries an elevated pill + accent_mark micro-bar.
+            let mut buttons: Vec<(&str, Option<char>, Act)> = Vec::new();
+            if stopped {
+                buttons.push(("Continue", Some(phosphor::PLAY), Act::Debug));
+            } else {
+                buttons.push(("Pause", Some(phosphor::PAUSE), Act::Pause));
+            }
+            if stopped {
+                buttons.extend([
+                    ("Over", Some(phosphor::CARET_RIGHT), Act::StepOver),
+                    ("Into", Some(phosphor::CARET_DOWN), Act::StepIn),
+                    ("Out", Some(phosphor::ARROWS_OUT_SIMPLE), Act::StepOut),
+                ]);
+            }
+            buttons.extend([
+                ("Restart", Some(phosphor::ARROW_CLOCKWISE), Act::RestartDebug),
+                ("Stop", Some(phosphor::X), Act::StopDebug),
+            ]);
+            let pad = 2.0_f32;
+            let gap = 2.0_f32;
+            let bws: Vec<f32> = buttons
+                .iter()
+                .map(|(label, icon, _)| em(if icon.is_some() { 36.0 } else { 18.0 } + 7.5 * label.len() as f32))
+                .collect();
+            let total_w: f32 = bws.iter().sum::<f32>()
+                + gap * bws.len().saturating_sub(1) as f32
+                + 2.0 * pad;
+            let track_r = Rect::new(x, by_c - pad, total_w, CAPSULE_H + 2.0 * pad);
+            ctx.add(Node::Rect { rect: track_r, fill: t.border_default(), radius: radius::SM });
+            ctx.add(Node::Rect {
+                rect: Rect::new(
+                    track_r.x() + stroke::DEFAULT,
+                    track_r.y() + stroke::DEFAULT,
+                    (track_r.w() - 2.0 * stroke::DEFAULT).max(1.0),
+                    (track_r.h() - 2.0 * stroke::DEFAULT).max(1.0),
+                ),
+                fill: t.bg_surface(),
+                radius: (radius::SM - stroke::DEFAULT).max(0.0),
+            });
+            let mut cx = track_r.x() + pad;
+            for (i, ((label, icon, a), &bw)) in buttons.into_iter().zip(&bws).enumerate() {
                 ctx.key(30 + i as u64);
-                let bw = em(if icon.is_some() { 40.0 } else { 18.0 } + 8.0 * label.len() as f32);
                 let tip = match label {
                     "Debug" | "Continue" => format!("{label} (F5)"),
                     "Over" => "Step over (F10)".into(),
@@ -662,37 +845,91 @@ impl View for ArtifexView {
                     "Restart" => "Stop, then debug again".into(),
                     _ => "Stop debugging (ends the program)".into(),
                 };
-                let mut b = Button::ghost(label).tooltip(tip);
+                if i == 0 {
+                    // Active live debug pill with elevated surface + accent_mark micro-bar.
+                    ctx.add(Node::Rect {
+                        rect: Rect::new(cx, by_c, bw, CAPSULE_H),
+                        fill: t.border_control(),
+                        radius: radius::XS,
+                    });
+                    ctx.add(Node::Rect {
+                        rect: Rect::new(cx + stroke::DEFAULT, by_c + stroke::DEFAULT, (bw - 2.0 * stroke::DEFAULT).max(1.0), (CAPSULE_H - 2.0 * stroke::DEFAULT).max(1.0)),
+                        fill: t.bg_elevated(),
+                        radius: (radius::XS - stroke::DEFAULT).max(0.0),
+                    });
+                }
+                let mut b = Button::ghost(label).compact().active(i == 0).tooltip(tip);
                 if let Some(ch) = icon {
                     b = b.lead(ch);
                 }
-                b.at(x, by).width(bw).on_click(plain(q, a)).render(ctx);
-                x += bw + em(2.0);
+                b.at(cx, by_c).width(bw).on_click(plain(q, a)).render(ctx);
+                if i == 0 {
+                    let mw = 14.0_f32.min((bw - 8.0).max(4.0));
+                    ctx.add(Node::Rect {
+                        rect: Rect::new(cx + (bw - mw) * 0.5, by_c + CAPSULE_H - 2.0, mw, 2.0),
+                        fill: t.accent_mark(),
+                        radius: 1.0,
+                    });
+                }
+                cx += bw + gap;
             }
-            if live {
-                // The group, framed, so it reads as one control.
-                ctx.add(Node::Rect { rect: Rect::new(group_x - em(4.0), by - em(2.0), x - group_x + em(6.0), 1.0), fill: t.accent_strong(), radius: 0.0 });
-            }
+            x = track_r.x() + track_r.w() + em(8.0);
         }
+
         if let Some(r) = &s.running {
             ctx.key(40);
-            Button::destructive("Stop").lead(phosphor::X).at(x, by).width(em(80.0)).on_click(plain(q, Act::Stop)).render(ctx);
-            x += em(88.0);
+            Button::destructive("Stop").compact().lead(phosphor::X).at(x, by_c).width(em(74.0)).on_click(plain(q, Act::Stop)).render(ctx);
+            x += em(82.0);
             text(ctx, x, mid, &format!("{r}…"), type_size::SM, Weight::Regular, t.text_secondary());
         }
+
+        // Right toolbar cluster: Terminal, New project, and Command Palette trigger.
+        // Collapses gracefully to compact icon pills on narrow windows or live debugging.
+        let mut rx = w - em(10.0);
+        let compact_right = live || x + em(330.0) > w;
         if s.ws.is_some() {
-            // While debugging, the group needs the room: icons only.
-            if s.debug.as_ref().is_some_and(|d| d.live) {
+            if compact_right {
+                rx -= HEADER_BTN_SIZE;
                 ctx.key(41);
-                Button::ghost("Terminal").icon(phosphor::TERMINAL_WINDOW).tooltip("Terminal").at(w - em(46.0), by).width(em(36.0)).on_click(pressed(q, Act::Terminal)).render(ctx);
+                Button::ghost("Terminal").compact().icon(phosphor::TERMINAL_WINDOW).tooltip("Terminal")
+                    .at(rx, by_c).width(HEADER_BTN_SIZE).on_click(pressed(q, Act::Terminal)).render(ctx);
+                rx -= space::XXS + HEADER_BTN_SIZE;
                 ctx.key(42);
-                Button::ghost("New project").icon(phosphor::PACKAGE).tooltip("New project").at(w - em(86.0), by).width(em(36.0)).on_click(plain(q, Act::NewProject)).render(ctx);
+                Button::ghost("New project").compact().icon(phosphor::PACKAGE).tooltip("New project")
+                    .at(rx, by_c).width(HEADER_BTN_SIZE).on_click(plain(q, Act::NewProject)).render(ctx);
             } else {
-                ctx.key(41);
-                Button::ghost("Terminal").lead(phosphor::TERMINAL_WINDOW).at(w - em(110.0), by).width(em(100.0)).on_click(pressed(q, Act::Terminal)).render(ctx);
+                let term_w = em(92.0);
+                let new_w = em(112.0);
+                let pad = 2.0_f32;
+                let gap = 2.0_f32;
+                let group_w = term_w + new_w + gap + 2.0 * pad;
+                let gx = rx - group_w;
+                let track_r = Rect::new(gx, by_c - pad, group_w, CAPSULE_H + 2.0 * pad);
+                ctx.add(Node::Rect { rect: track_r, fill: t.border_default(), radius: radius::SM });
+                ctx.add(Node::Rect {
+                    rect: Rect::new(
+                        track_r.x() + stroke::DEFAULT,
+                        track_r.y() + stroke::DEFAULT,
+                        (track_r.w() - 2.0 * stroke::DEFAULT).max(1.0),
+                        (track_r.h() - 2.0 * stroke::DEFAULT).max(1.0),
+                    ),
+                    fill: t.bg_surface(),
+                    radius: (radius::SM - stroke::DEFAULT).max(0.0),
+                });
                 ctx.key(42);
-                Button::ghost("New project").lead(phosphor::PACKAGE).at(w - em(240.0), by).width(em(124.0)).on_click(plain(q, Act::NewProject)).render(ctx);
+                Button::ghost("New project").compact().lead(phosphor::PACKAGE).tooltip("New project")
+                    .at(gx + pad, by_c).width(new_w).on_click(plain(q, Act::NewProject)).render(ctx);
+                ctx.key(41);
+                Button::ghost("Terminal").compact().lead(phosphor::TERMINAL_WINDOW).tooltip("Terminal")
+                    .at(gx + pad + new_w + gap, by_c).width(term_w).on_click(pressed(q, Act::Terminal)).render(ctx);
+                rx = gx;
             }
+            rx -= space::XS;
+        }
+        if rx - x > HEADER_BTN_SIZE + em(8.0) {
+            let show_pill = !compact_right && rx - x >= SEARCH_PILL_W + em(12.0);
+            ctx.key(43);
+            let _ = render_palette_trigger(ctx, rx, by_c, show_pill, Arc::new(plain(q, Act::Palette)));
         }
 
         // The view strip: Files, then the views the project has.
@@ -705,10 +942,10 @@ impl View for ArtifexView {
             for (i, (label, icon, act, on, count)) in views.into_iter().enumerate() {
                 let y = st_top + em(8.0) + i as f32 * em(42.0);
                 if on {
-                    ctx.add(Node::Rect { rect: Rect::new(em(6.0), y, em(36.0), em(36.0)), fill: t.accent_bg(), radius: radius::MD });
+                    ctx.add(Node::Rect { rect: Rect::new(em(2.0), y + em(6.0), 2.0, em(24.0)), fill: t.accent_mark(), radius: 1.0 });
                 }
                 ctx.key(8000 + i as u64);
-                let mut b = Button::ghost(label).icon(icon).at(em(6.0), y).width(em(36.0));
+                let mut b = Button::ghost(label).icon(icon).icon_size(16.0).active(on).at(em(6.0), y).width(em(36.0));
                 b.rect.size.h = em(36.0);
                 b = b.on_click(plain(q, act));
                 b.render(ctx);
@@ -718,7 +955,7 @@ impl View for ArtifexView {
                 if count > 0 {
                     let label = if count > 9 { "9+".to_string() } else { count.to_string() };
                     ctx.add(Node::Rect { rect: Rect::new(em(26.0), y + em(2.0), em(15.0), em(15.0)), fill: t.danger_fg(), radius: em(7.5) });
-                    let ts = style(font::SANS, type_size::XXS, Weight::Semibold, t.text_on_accent());
+                    let ts = style(font::SANS, type_size::XS, Weight::Semibold, t.text_on_accent());
                     let sz = Node::measure_text(&label, &ts);
                     ctx.add(Node::Text { rect: Rect::new(em(33.5) - sz.w / 2.0, y + em(9.5) - sz.h / 2.0, sz.w, sz.h), content: label, style: ts });
                 }
@@ -768,11 +1005,11 @@ impl View for ArtifexView {
             if row.dir {
                 // Phosphor's carets: the UI face (Plex) has no triangles.
                 let icon = if row.open { phosphor::CARET_DOWN } else { phosphor::CARET_RIGHT };
-                let h = em(type_size::XS) * 1.5;
+                let ih = em(14.0) * 1.2;
                 ctx.add(Node::Text {
-                    rect: Rect::new(r.x() + indent - em(9.0), y + (row_h() - h) / 2.0, 0.0, h),
+                    rect: Rect::new(r.x() + indent - em(10.0), y + (row_h() - ih) / 2.0, 0.0, ih),
                     content: icon.to_string(),
-                    style: style(font::ICONS, type_size::XS, Weight::Regular, t.text_tertiary()),
+                    style: style(font::ICONS, 14.0, Weight::Regular, t.text_tertiary()),
                 });
             }
             let change = s.git.as_ref().and_then(|g| {
@@ -795,11 +1032,11 @@ impl View for ArtifexView {
             } else {
                 (file_icon(&row.name), t.text_secondary())
             };
-            let ih = em(type_size::MD) * 1.2;
+            let ih = em(14.0) * 1.2;
             ctx.add(Node::Text {
                 rect: Rect::new(r.x() + indent + em(2.0), y + (row_h() - ih) / 2.0, 0.0, ih),
                 content: icon.to_string(),
-                style: style(font::ICONS, type_size::MD, Weight::Regular, icon_color),
+                style: style(font::ICONS, 14.0, Weight::Regular, icon_color),
             });
             text(ctx, r.x() + indent + em(24.0), y + row_h() / 2.0, &fit(&row.name, side_w() - indent - em(56.0), type_size::SM), type_size::SM, Weight::Regular, color);
             if let Some(c) = change {
@@ -833,11 +1070,11 @@ impl View for ArtifexView {
             if selected {
                 ctx.add(Node::Rect { rect: Rect::new(tx, ty, tw, em(2.0)), fill: t.accent_mark(), radius: 0.0 });
             }
-            let ih = em(type_size::SM) * 1.2;
+            let ih = em(14.0) * 1.2;
             ctx.add(Node::Text {
                 rect: Rect::new(tx + em(10.0), ty + (tabs_h() - ih) / 2.0, 0.0, ih),
                 content: file_icon(&tab.title).to_string(),
-                style: style(font::ICONS, type_size::SM, Weight::Regular, if selected { t.accent_fg() } else { t.text_tertiary() }),
+                style: style(font::ICONS, 14.0, Weight::Regular, if selected { t.accent_fg() } else { t.text_tertiary() }),
             });
             text(ctx, tx + em(30.0), ty + tabs_h() / 2.0, &tab.title, type_size::SM, if selected { Weight::Medium } else { Weight::Regular },
                 if selected { t.text_primary() } else { t.text_secondary() });
@@ -854,11 +1091,11 @@ impl View for ArtifexView {
                 // Unsaved: a dot where the close mark goes, until it's pointed at.
                 ctx.add(Node::Rect { rect: Rect::new(tx + tw - em(18.5), ty + tabs_h() / 2.0 - em(3.5), em(7.0), em(7.0)), fill: t.accent_mark(), radius: em(3.5) });
             } else {
-                let xh = em(type_size::XS) * 1.2;
+                let xh = em(14.0) * 1.2;
                 ctx.add(Node::Text {
-                    rect: Rect::new(tx + tw - em(20.0), ty + (tabs_h() - xh) / 2.0, 0.0, xh),
+                    rect: Rect::new(tx + tw - em(21.0), ty + (tabs_h() - xh) / 2.0, 0.0, xh),
                     content: phosphor::X.to_string(),
-                    style: style(font::ICONS, type_size::XS, Weight::Regular, t.text_tertiary()),
+                    style: style(font::ICONS, 14.0, Weight::Regular, t.text_tertiary()),
                 });
             }
             ctx.pop();
@@ -922,7 +1159,8 @@ impl View for ArtifexView {
             // The rename bar, across the top of the editor.
             let (bx, by, bw, bh) = (er.x() + em(16.0), er.y() + em(8.0), (er.w() - em(32.0)).min(em(560.0)), em(44.0));
             ctx.key(3200);
-            ctx.add(Node::Rect { rect: Rect::new(bx, by, bw, bh), fill: t.bg_elevated(), radius: radius::SM });
+            ctx.add(Node::Rect { rect: Rect::new(bx, by, bw, bh), fill: t.border_default(), radius: radius::SM });
+            ctx.add(Node::Rect { rect: Rect::new(bx + stroke::DEFAULT, by + stroke::DEFAULT, (bw - 2.0 * stroke::DEFAULT).max(1.0), (bh - 2.0 * stroke::DEFAULT).max(1.0)), fill: t.bg_elevated(), radius: (radius::SM - stroke::DEFAULT).max(0.0) });
             text(ctx, bx + em(12.0), by + bh / 2.0, &fit(&format!("Rename {old} to"), em(150.0), type_size::SM), type_size::SM, Weight::Medium, t.text_primary());
             let fw = (bw - em(170.0) - em(190.0)).max(em(80.0));
             ctx.key(3201);
@@ -932,7 +1170,7 @@ impl View for ArtifexView {
             ctx.key(3202);
             let q4 = q.clone();
             let field = self.rename_field.clone();
-            Button::primary("Rename").at(bx + bw - em(184.0), by + em(7.0)).width(em(88.0))
+            Button::secondary("Rename").active(true).at(bx + bw - em(184.0), by + em(7.0)).width(em(88.0))
                 .on_click(move || push(&q4, Act::Rename(field.get_cloned().text().to_string()))).render(ctx);
             ctx.key(3203);
             Button::ghost("Cancel").at(bx + bw - em(90.0), by + em(7.0)).width(em(80.0)).on_click(plain(q, Act::CancelRename)).render(ctx);
@@ -946,29 +1184,39 @@ impl View for ArtifexView {
             let py = er.y() + er.h();
             ctx.add(Node::Rect { rect: Rect::new(pl, py, w - pl, panel_of(&s)), fill: t.bg_surface(), radius: 0.0 });
             ctx.add(Node::Rect { rect: Rect::new(pl, py, w - pl, 1.0), fill: t.border_default(), radius: 0.0 });
-            let mut px = pl + em(8.0);
-            let mut tabs = vec![(Panel::Output, phosphor::CODE, "Output".to_string()), (Panel::Problems, phosphor::WARNING, format!("Problems ({})", s.problems.len()))];
+            let mut panels: Vec<Panel> = vec![Panel::Output, Panel::Problems];
+            let mut capsule_tabs: Vec<CapsuleTab> = vec![
+                CapsuleTab::new("Output").icon(phosphor::CODE),
+                CapsuleTab::new(format!("Problems ({})", s.problems.len())).icon(phosphor::WARNING),
+            ];
             if s.debug.is_some() || !s.breakpoints.is_empty() {
-                tabs.push((Panel::Debug, phosphor::BUG, "Debug".to_string()));
+                panels.push(Panel::Debug);
+                capsule_tabs.push(CapsuleTab::new("Debug").icon(phosphor::BUG));
             }
             if !s.refs.is_empty() || s.panel == Panel::References {
-                tabs.push((Panel::References, phosphor::MAGNIFYING_GLASS, format!("References ({})", s.refs.len())));
+                panels.push(Panel::References);
+                capsule_tabs.push(CapsuleTab::new(format!("References ({})", s.refs.len())).icon(phosphor::MAGNIFYING_GLASS));
             }
             for (i, (_, title)) in s.plugin_panels.iter().enumerate().take(8) {
-                tabs.push((Panel::Plugin(i as u8), phosphor::PUZZLE_PIECE, fit(title, em(160.0), type_size::SM)));
+                panels.push(Panel::Plugin(i as u8));
+                capsule_tabs.push(CapsuleTab::new(fit(title, em(160.0), type_size::SM)).icon(phosphor::PUZZLE_PIECE));
             }
-            for (i, (p, icon, label)) in tabs.into_iter().enumerate() {
-                ctx.key(4000 + i as u64);
-                let bw = em(46.0 + 7.5 * label.len() as f32);
-                if s.panel == p {
-                    Button::secondary(label).lead(icon).at(px, py + em(4.0)).width(bw).on_click(plain(q, Act::Panel(p))).render(ctx);
-                } else {
-                    Button::ghost(label).lead(icon).at(px, py + em(4.0)).width(bw).on_click(plain(q, Act::Panel(p))).render(ctx);
-                }
-                px += bw + em(6.0);
-            }
+            let active_idx = panels.iter().position(|p| *p == s.panel).unwrap_or(0);
+            let active_tab = self.state.sibling(active_idx);
+            let q_tabs = q.clone();
+            ctx.key(4000);
+            CapsuleTabs::new(active_tab, capsule_tabs)
+                .at(pl + em(8.0), py + em(6.0))
+                .max_width((w - pl - em(52.0)).max(em(120.0)))
+                .on_change(move |idx| {
+                    if let Some(&p) = panels.get(idx) {
+                        push(&q_tabs, Act::Panel(p));
+                    }
+                })
+                .render(ctx);
             ctx.key(4010);
-            Button::ghost("Hide panel").icon(phosphor::X).at(w - em(44.0), py + em(4.0)).width(em(32.0)).on_click(plain(q, Act::HidePanel)).render(ctx);
+            Button::ghost("Hide panel").compact().icon(phosphor::X).tooltip("Hide panel")
+                .at(w - em(34.0), py + em(6.0)).width(HEADER_BTN_SIZE).on_click(plain(q, Act::HidePanel)).render(ctx);
             let body_y = py + em(42.0);
             let lines_fit = ((panel_h() - em(46.0)) / em(18.0)).floor().max(1.0) as usize;
             let width = w - pl - em(24.0);
@@ -981,7 +1229,7 @@ impl View for ArtifexView {
                         ctx.add(Node::Rect { rect: Rect::new(pl + em(8.0), body_y - em(8.0), width + em(8.0), em(36.0)), fill: t.accent_bg(), radius: radius::SM });
                         text(ctx, pl + em(16.0), y, &fit(&format!("Move {} into a worker, {}", m.from, m.worker), width - em(220.0), type_size::SM), type_size::SM, Weight::Medium, t.text_primary());
                         ctx.key(4032);
-                        Button::primary("Move").at(w - em(200.0), y - em(14.0)).width(em(80.0)).on_click(plain(q, Act::ConfirmMove(true))).render(ctx);
+                        Button::secondary("Move").active(true).at(w - em(200.0), y - em(14.0)).width(em(80.0)).on_click(plain(q, Act::ConfirmMove(true))).render(ctx);
                         ctx.key(4033);
                         Button::ghost("Cancel").at(w - em(112.0), y - em(14.0)).width(em(90.0)).on_click(plain(q, Act::ConfirmMove(false))).render(ctx);
                         body_y += em(40.0);
@@ -993,7 +1241,7 @@ impl View for ArtifexView {
                         let (verb, yes) = if s.ask_debug { ("Debug", "Debug") } else { ("Run", "Run") };
                         text(ctx, pl + em(16.0), y, &format!("{ws} asks to {verb} {folder}"), type_size::SM, Weight::Medium, t.text_primary());
                         ctx.key(4030);
-                        Button::primary(yes).at(w - em(200.0), y - em(14.0)).width(em(80.0)).on_click(pressed(q, |t| Act::AnswerRun(Some(t)))).render(ctx);
+                        Button::secondary(yes).active(true).at(w - em(200.0), y - em(14.0)).width(em(80.0)).on_click(pressed(q, |t| Act::AnswerRun(Some(t)))).render(ctx);
                         ctx.key(4031);
                         Button::ghost("Cancel").at(w - em(112.0), y - em(14.0)).width(em(90.0)).on_click(plain(q, Act::AnswerRun(None))).render(ctx);
                         body_y += em(40.0);
@@ -1061,44 +1309,28 @@ impl View for ArtifexView {
             }
         }
 
-        // The status line.
+        // The status line (harmonized with atrium_chrome::StatusBar tokens).
         let sy = h - status_h();
-        ctx.add(Node::Rect { rect: Rect::new(0.0, sy, w, status_h()), fill: t.bg_surface(), radius: 0.0 });
-        ctx.add(Node::Rect { rect: Rect::new(0.0, sy, w, 1.0), fill: t.border_default(), radius: 0.0 });
-        let smid = sy + status_h() / 2.0;
-        let mut right = String::new();
-        // The workspace and its branch, each after its icon.
-        let mut nx = em(10.0);
-        let icon_at = |ctx: &mut Ctx, x: f32, ch: char, color: Color| {
-            let ih = em(type_size::XS) * 1.2;
-            ctx.add(Node::Text { rect: Rect::new(x, smid - ih / 2.0, 0.0, ih), content: ch.to_string(), style: style(font::ICONS, type_size::XS, Weight::Regular, color) });
+        let ws_title = s.ws.as_deref().map(crate::title);
+        let branch_label = s.git.as_ref().and_then(|g| {
+            g.branch.as_ref().map(|b| {
+                let mut label = b.clone();
+                if g.ahead > 0 {
+                    label.push_str(&format!(" ↑{}", g.ahead));
+                }
+                if g.behind > 0 {
+                    label.push_str(&format!(" ↓{}", g.behind));
+                }
+                label
+            })
+        });
+        let note_status = s.note.clone();
+        let line_diag = if note_status.is_none() {
+            s.diags.iter().find(|d| d.0 + 1 == s.caret.0).map(|d| (d.1, d.2.clone()))
+        } else {
+            None
         };
-        if let Some(ws) = &s.ws {
-            icon_at(ctx, nx, phosphor::STACK_SIMPLE, t.accent_mark());
-            let label = crate::title(ws);
-            text(ctx, nx + em(16.0), smid, &label, type_size::XS, Weight::Medium, t.text_secondary());
-            nx += em(28.0) + em(6.5) * label.chars().count() as f32;
-        }
-        if let Some(b) = s.git.as_ref().and_then(|g| g.branch.clone().map(|b| (b, g.ahead, g.behind))) {
-            let (b, ahead, behind) = b;
-            let mut label = b;
-            if ahead > 0 {
-                label.push_str(&format!(" ↑{ahead}"));
-            }
-            if behind > 0 {
-                label.push_str(&format!(" ↓{behind}"));
-            }
-            icon_at(ctx, nx, phosphor::GIT_BRANCH, t.text_secondary());
-            text(ctx, nx + em(16.0), smid, &label, type_size::XS, Weight::Regular, t.text_secondary());
-            nx += em(28.0) + em(6.5) * label.chars().count() as f32;
-        }
-        if let Some((note, err)) = &s.note {
-            text(ctx, nx, smid, &fit(note, w * 0.5, type_size::XS), type_size::XS, Weight::Regular, if *err { t.danger_fg() } else { t.text_secondary() });
-        } else if let Some(d) = s.diags.iter().find(|d| d.0 + 1 == s.caret.0) {
-            let c = if d.1 == Severity::Error { t.danger_fg() } else { t.warning_fg() };
-            icon_at(ctx, nx, if d.1 == Severity::Error { phosphor::WARNING_OCTAGON } else { phosphor::WARNING }, c);
-            text(ctx, nx + em(16.0), smid, &fit(&d.2, w * 0.5, type_size::XS), type_size::XS, Weight::Regular, c);
-        }
+        let mut right = String::new();
         if s.active.is_some() {
             let errors = s.diags.iter().filter(|d| d.1 == Severity::Error).count();
             let warnings = s.diags.len() - errors;
@@ -1110,16 +1342,114 @@ impl View for ArtifexView {
                 right.push_str(&format!("  ·  {errors} errors, {warnings} warnings"));
             }
         }
-        let lw = em(6.5) * right.chars().count() as f32;
-        text(ctx, w - lw - em(12.0), smid, &right, type_size::XS, Weight::Regular, t.text_secondary());
-        if let Some(l) = &s.lsp {
-            // The language server, with a pulse, left of the caret.
-            let x = w - lw - em(36.0) - em(6.5) * l.chars().count() as f32;
-            icon_at(ctx, x, phosphor::PULSE, t.success_fg());
-            text(ctx, x + em(16.0), smid, l, type_size::XS, Weight::Regular, t.text_secondary());
-        }
+        let lsp_label = s.lsp.clone();
 
-        // New project.
+        let xs_st = style(font::SANS, type_size::XS, Weight::Regular, t.text_secondary());
+        let ic_14 = style(font::ICONS, 14.0, Weight::Regular, t.text_secondary());
+        let pulse_w = Node::measure_text(&phosphor::PULSE.to_string(), &ic_14).w;
+        let right_w = if right.is_empty() { 0.0 } else { Node::measure_text(&right, &xs_st).w.ceil() };
+        let lsp_w = lsp_label
+            .as_ref()
+            .map(|l| (pulse_w + space::XXS + Node::measure_text(l, &xs_st).w).ceil())
+            .unwrap_or(0.0);
+        let right_slot_w = if lsp_w > 0.0 && right_w > 0.0 {
+            lsp_w + space::MD + right_w
+        } else {
+            lsp_w + right_w
+        };
+
+        let mut sb = StatusBar::new(Rect::new(0.0, sy, w, status_h())).left_slot(move |ctx, slot| {
+            let t = ctx.theme;
+            let smid = slot.y() + slot.h() * 0.5;
+            let max_x = slot.x() + slot.w();
+            let mut nx = slot.x();
+            let icon_at = |ctx: &mut Ctx, x: f32, ch: char, color: Color| -> f32 {
+                let st = style(font::ICONS, 14.0, Weight::Regular, color);
+                let s = ch.to_string();
+                let m = Node::measure_text(&s, &st);
+                ctx.add(Node::Text {
+                    rect: Rect::new(x, smid - m.h * 0.5, m.w, m.h),
+                    content: s,
+                    style: st,
+                });
+                m.w
+            };
+            if let Some(label) = &ws_title {
+                let st = style(font::SANS, type_size::XS, Weight::Medium, t.text_secondary());
+                let iw = icon_at(ctx, nx, phosphor::STACK_SIMPLE, t.accent_mark());
+                nx += iw + space::XXS;
+                let avail = (max_x - nx).max(0.0);
+                let disp = truncate_to_width(label, &st, avail);
+                if !disp.is_empty() {
+                    let m = Node::measure_text(&disp, &st);
+                    ctx.add(Node::Text { rect: Rect::new(nx, smid - m.h * 0.5, m.w, m.h), content: disp, style: st });
+                    nx += m.w.ceil() + space::MD;
+                }
+            }
+            if let Some(label) = &branch_label {
+                if nx + em(28.0) < max_x {
+                    let st = style(font::SANS, type_size::XS, Weight::Regular, t.text_secondary());
+                    let iw = icon_at(ctx, nx, phosphor::GIT_BRANCH, t.text_secondary());
+                    nx += iw + space::XXS;
+                    let avail = (max_x - nx).max(0.0);
+                    let disp = truncate_to_width(label, &st, avail);
+                    if !disp.is_empty() {
+                        let m = Node::measure_text(&disp, &st);
+                        ctx.add(Node::Text { rect: Rect::new(nx, smid - m.h * 0.5, m.w, m.h), content: disp, style: st });
+                        nx += m.w.ceil() + space::MD;
+                    }
+                }
+            }
+            if let Some((note, err)) = &note_status {
+                if nx + em(24.0) < max_x {
+                    let st = style(font::SANS, type_size::XS, Weight::Regular, if *err { t.danger_fg() } else { t.text_secondary() });
+                    let disp = truncate_to_width(note, &st, (max_x - nx).max(0.0));
+                    if !disp.is_empty() {
+                        let m = Node::measure_text(&disp, &st);
+                        ctx.add(Node::Text { rect: Rect::new(nx, smid - m.h * 0.5, m.w, m.h), content: disp, style: st });
+                    }
+                }
+            } else if let Some((sev, msg)) = &line_diag {
+                if nx + em(28.0) < max_x {
+                    let c = if *sev == Severity::Error { t.danger_fg() } else { t.warning_fg() };
+                    let iw = icon_at(ctx, nx, if *sev == Severity::Error { phosphor::WARNING_OCTAGON } else { phosphor::WARNING }, c);
+                    nx += iw + space::XXS;
+                    let st = style(font::SANS, type_size::XS, Weight::Regular, c);
+                    let disp = truncate_to_width(msg, &st, (max_x - nx).max(0.0));
+                    if !disp.is_empty() {
+                        let m = Node::measure_text(&disp, &st);
+                        ctx.add(Node::Text { rect: Rect::new(nx, smid - m.h * 0.5, m.w, m.h), content: disp, style: st });
+                    }
+                }
+            }
+        });
+        if right_slot_w > 0.0 {
+            sb = sb.right_slot(right_slot_w, move |ctx, slot| {
+                let t = ctx.theme;
+                let smid = slot.y() + slot.h() * 0.5;
+                let mut cx = slot.x();
+                if let Some(l) = &lsp_label {
+                    let ist = style(font::ICONS, 14.0, Weight::Regular, t.success_fg());
+                    let is = phosphor::PULSE.to_string();
+                    let im = Node::measure_text(&is, &ist);
+                    ctx.add(Node::Text { rect: Rect::new(cx, smid - im.h * 0.5, im.w, im.h), content: is, style: ist });
+                    cx += im.w + space::XXS;
+                    let st = style(font::SANS, type_size::XS, Weight::Regular, t.text_secondary());
+                    let m = Node::measure_text(l, &st);
+                    ctx.add(Node::Text { rect: Rect::new(cx, smid - m.h * 0.5, m.w, m.h), content: l.clone(), style: st });
+                    cx += m.w.ceil() + space::MD;
+                }
+                if !right.is_empty() {
+                    let st = style(font::SANS, type_size::XS, Weight::Regular, t.text_secondary());
+                    let m = Node::measure_text(&right, &st);
+                    ctx.add(Node::Text { rect: Rect::new(cx, smid - m.h * 0.5, m.w, m.h), content: right.clone(), style: st });
+                }
+            });
+        }
+        ctx.key(4900);
+        sb.render(ctx);
+
+        // New project (modal scrim with exclusive primary Create CTA).
         if s.creating {
             ctx.add(Node::Rect { rect: Rect::new(0.0, 0.0, w, h), fill: t.scrim(), radius: 0.0 });
             let cw = em(460.0).min(w - em(32.0));
@@ -1127,8 +1457,9 @@ impl View for ArtifexView {
             let ch = em(220.0) + n as f32 * em(40.0);
             let (cx, cy) = ((w - cw) / 2.0, ((h - ch) / 2.0).max(em(16.0)));
             ctx.key(7000);
-            ctx.push(Node::Rect { rect: Rect::new(cx, cy, cw, ch), fill: t.bg_elevated(), radius: radius::MD });
-            text(ctx, cx + em(20.0), cy + em(28.0), "New project", type_size::LG, Weight::Semibold, t.text_primary());
+            ctx.push(Node::Rect { rect: Rect::new(cx, cy, cw, ch), fill: t.border_default(), radius: radius::MD });
+            ctx.add(Node::Rect { rect: Rect::new(cx + stroke::DEFAULT, cy + stroke::DEFAULT, (cw - 2.0 * stroke::DEFAULT).max(1.0), (ch - 2.0 * stroke::DEFAULT).max(1.0)), fill: t.bg_elevated(), radius: (radius::MD - stroke::DEFAULT).max(0.0) });
+            text(ctx, cx + em(20.0), cy + em(28.0), "New project", type_size::MD, Weight::Semibold, t.text_primary());
             text(ctx, cx + em(20.0), cy + em(52.0), "Made from an Atrium SDK template, in a folder of work.", type_size::SM, Weight::Regular, t.text_secondary());
             let mut y = cy + em(72.0);
             if s.templates.is_empty() {
@@ -1157,34 +1488,200 @@ impl View for ArtifexView {
             ctx.pop();
         }
 
-        // The command palette, over the editor's top.
+        // The command palette (harmonized with atrium_chrome::CommandPalette
+        // while preserving Artifex + plugin commands and s.palette trace shape).
         if let Some((_, rows)) = &s.palette {
-            let pw = em(560.0).min(w - em(32.0));
-            let px = (w - pw) / 2.0;
-            let py = bar_h() + em(8.0);
-            let ph = em(56.0) + rows.len().max(1) as f32 * em(32.0);
-            ctx.key(3300);
-            ctx.push(Node::Rect { rect: Rect::new(px, py, pw, ph), fill: t.bg_elevated(), radius: radius::MD });
-            ctx.key(3301);
-            let q3 = q.clone();
-            TextField::new(self.palette_field.clone()).key(3301).at(px + em(8.0), py + em(8.0)).width(pw - em(104.0))
-                .placeholder("Type a command").autofocus(true)
-                .on_submit(move |_| push(&q3, Act::PaletteRun(0))).render(ctx);
-            ctx.key(3302);
-            Button::ghost("Close").at(px + pw - em(88.0), py + em(8.0)).width(em(80.0)).on_click(plain(q, Act::ClosePalette)).render(ctx);
-            if rows.is_empty() {
-                text(ctx, px + em(16.0), py + em(68.0), "No command matches", type_size::SM, Weight::Regular, t.text_tertiary());
-            }
-            for (i, (label, hint)) in rows.iter().enumerate() {
-                let ry = py + em(52.0) + i as f32 * em(32.0);
-                ctx.key(3400 + i as u64);
-                let id = ctx.push(Node::Rect { rect: Rect::new(px + em(4.0), ry, pw - em(8.0), em(30.0)), fill: if i == 0 { t.bg_surface() } else { t.bg_elevated() }, radius: radius::SM });
-                ctx.on_click(id, plain(q, Act::PaletteRun(i)));
-                text(ctx, px + em(16.0), ry + em(15.0), &fit(label, pw - em(200.0), type_size::SM), type_size::SM, Weight::Regular, t.text_primary());
-                text(ctx, px + pw - em(170.0), ry + em(15.0), &fit(hint, em(150.0), type_size::SM), type_size::SM, Weight::Regular, t.text_tertiary());
+            let total = rows.len();
+            let sel = if total == 0 { 0 } else { self.palette_selected.get().min(total - 1) };
+            let max_vis = DEFAULT_MAX_VISIBLE;
+            let win_start = if total <= max_vis {
+                0
+            } else if sel >= max_vis {
+                (sel + 1 - max_vis).min(total - max_vis)
+            } else {
+                0
+            };
+            let win_end = (win_start + max_vis).min(total);
+            let visible: Vec<(usize, String, String)> = rows[win_start..win_end]
+                .iter()
+                .enumerate()
+                .map(|(k, (label, hint))| (win_start + k, label.clone(), hint.clone()))
+                .collect();
+            let row_h = em(30.0);
+            let pw = em(500.0).min((w - em(40.0)).max(em(280.0)));
+            let rows_h = if visible.is_empty() { em(32.0) } else { visible.len() as f32 * row_h };
+            let ph = em(58.0) + rows_h + space::XS;
+            let px = ((w - pw) * 0.5).max(em(16.0));
+            let py = (h * 0.12).max(bar_h() + em(8.0)).min((h - ph - em(16.0)).max(em(16.0)));
+            let panel = Rect::new(px, py, pw, ph);
+
+            let q_ov = q.clone();
+            let pf = self.palette_field.clone();
+            let psel = self.palette_selected.clone();
+            ctx.overlay(move |ctx| {
+                let t = ctx.theme;
+                let scrim = ctx.add(Node::Rect { rect: Rect::new(0.0, 0.0, w, h), fill: t.scrim(), radius: 0.0 });
+                let psel_scrim = psel.clone();
+                let q_scrim = q_ov.clone();
+                ctx.on_click(scrim, move || {
+                    psel_scrim.set(0);
+                    push(&q_scrim, Act::ClosePalette);
+                });
+
+                ctx.key(3300);
+                let card = ctx.push(Node::Rect { rect: panel, fill: t.border_default(), radius: radius::MD });
+                ctx.on_click(card, || {});
+                ctx.add(Node::Rect {
+                    rect: Rect::new(
+                        panel.x() + stroke::DEFAULT,
+                        panel.y() + stroke::DEFAULT,
+                        (panel.w() - 2.0 * stroke::DEFAULT).max(1.0),
+                        (panel.h() - 2.0 * stroke::DEFAULT).max(1.0),
+                    ),
+                    fill: t.bg_elevated(),
+                    radius: (radius::MD - stroke::DEFAULT).max(0.0),
+                });
+
+                // Card-level keyboard navigation fallback for headless/widget tests.
+                let psel_nav = psel.clone();
+                let q_nav = q_ov.clone();
+                ctx.on_key(card, move |ev| {
+                    let Event::Key { kind, key, .. } = ev else { return };
+                    if !kind.pressed() {
+                        return;
+                    }
+                    match key {
+                        Key::Escape => {
+                            psel_nav.set(0);
+                            push(&q_nav, Act::ClosePalette);
+                        }
+                        Key::Down if total > 0 => {
+                            let cur = psel_nav.get();
+                            psel_nav.set(if cur + 1 >= total { 0 } else { cur + 1 });
+                        }
+                        Key::Up if total > 0 => {
+                            let cur = psel_nav.get().min(total - 1);
+                            psel_nav.set(if cur == 0 { total - 1 } else { cur - 1 });
+                        }
+                        _ => {}
+                    }
+                });
+
+                let pad = space::SM;
+                let iw = (panel.w() - 2.0 * pad).max(40.0);
+                let search_ic_st = style(font::ICONS, 16.0, Weight::Regular, t.text_tertiary());
+                let ic_s = phosphor::MAGNIFYING_GLASS.to_string();
+                let ic_m = Node::measure_text(&ic_s, &search_ic_st);
+                ctx.add(Node::Text {
+                    rect: Rect::new(panel.x() + pad, panel.y() + pad + (32.0 - ic_m.h) * 0.5, ic_m.w, ic_m.h),
+                    content: ic_s,
+                    style: search_ic_st,
+                });
+
+                let tf_x = panel.x() + pad + ic_m.w + space::XS;
+                let tf_w = (iw - ic_m.w - space::XS).max(40.0);
+                let q_sub = q_ov.clone();
+                let psel_sub = psel.clone();
+                let q_esc = q_ov.clone();
+                let psel_esc = psel.clone();
+                ctx.key(3301);
+                TextField::new(pf)
+                    .key(3301)
+                    .at(tf_x, panel.y() + pad)
+                    .width(tf_w)
+                    .placeholder("Type a command… (Enter to run, Esc to close)")
+                    .autofocus(true)
+                    .on_submit(move |_| {
+                        if total > 0 {
+                            let idx = psel_sub.get().min(total - 1);
+                            push(&q_sub, Act::PaletteRun(idx));
+                        } else {
+                            push(&q_sub, Act::ClosePalette);
+                        }
+                        psel_sub.set(0);
+                    })
+                    .on_escape(move || {
+                        psel_esc.set(0);
+                        push(&q_esc, Act::ClosePalette);
+                    })
+                    .render(ctx);
+
+                // Hairline separator below search input.
+                let sep_y = panel.y() + em(50.0);
+                ctx.add(Node::Rect {
+                    rect: Rect::new(panel.x() + stroke::DEFAULT, sep_y, (panel.w() - 2.0 * stroke::DEFAULT).max(1.0), stroke::DEFAULT),
+                    fill: t.border_default(),
+                    radius: 0.0,
+                });
+
+                let mut ry = sep_y + 6.0;
+                if visible.is_empty() {
+                    text(ctx, panel.x() + pad, ry + em(14.0), "No matching commands", type_size::SM, Weight::Regular, t.text_secondary());
+                } else {
+                    for (abs_idx, label, hint) in visible {
+                        let row_r = Rect::new(panel.x() + space::XS, ry, (panel.w() - 2.0 * space::XS).max(1.0), row_h);
+                        let is_sel = abs_idx == sel;
+                        ctx.key(3400 + abs_idx as u64);
+                        let row_hit = ctx.add(Node::Rect { rect: row_r, fill: Color::TRANSPARENT, radius: radius::XS });
+                        let hov = ctx.is_hovered(row_hit);
+                        let row_bg = if is_sel { t.accent_bg() } else if hov { t.state_hover() } else { Color::TRANSPARENT };
+                        if let Some(Node::Rect { fill, .. }) = ctx.tree.get_mut(row_hit) {
+                            *fill = row_bg;
+                        }
+                        // Stable 2 px left accent_mark indicator bar.
+                        ctx.tree.insert(
+                            Some(row_hit),
+                            Node::Rect {
+                                rect: Rect::new(row_r.x() + 2.0, row_r.y() + 5.0, 2.0, (row_r.h() - 10.0).max(2.0)),
+                                fill: if is_sel { t.accent_mark() } else { Color::TRANSPARENT },
+                                radius: 1.0,
+                            },
+                        );
+
+                        let lx = row_r.x() + space::XS + 4.0;
+                        let mut rx = row_r.x() + row_r.w() - space::XS;
+                        if !hint.is_empty() {
+                            let hst = style(font::MONO, type_size::SM, Weight::Regular, if is_sel { t.accent_fg() } else { t.text_tertiary() });
+                            let hdisp = truncate_to_width(&hint, &hst, em(160.0));
+                            let hm = Node::measure_text(&hdisp, &hst);
+                            rx -= hm.w.ceil();
+                            ctx.tree.insert(
+                                Some(row_hit),
+                                Node::Text {
+                                    rect: Rect::new(rx, row_r.y() + (row_r.h() - hm.h) * 0.5, hm.w, hm.h),
+                                    content: hdisp,
+                                    style: hst,
+                                },
+                            );
+                            rx -= space::SM;
+                        }
+                        let lst = style(
+                            font::SANS,
+                            type_size::SM,
+                            if is_sel { Weight::Medium } else { Weight::Regular },
+                            if is_sel { t.accent_fg() } else { t.text_primary() },
+                        );
+                        let ldisp = truncate_to_width(&label, &lst, (rx - lx).max(20.0));
+                        let lm = Node::measure_text(&ldisp, &lst);
+                        ctx.tree.insert(
+                            Some(row_hit),
+                            Node::Text {
+                                rect: Rect::new(lx, row_r.y() + (row_r.h() - lm.h) * 0.5, lm.w, lm.h),
+                                content: ldisp,
+                                style: lst,
+                            },
+                        );
+                        let q_row = q_ov.clone();
+                        let psel_row = psel.clone();
+                        ctx.on_click(row_hit, move || {
+                            psel_row.set(0);
+                            push(&q_row, Act::PaletteRun(abs_idx));
+                        });
+                        ry += row_h;
+                    }
+                }
                 ctx.pop();
-            }
-            ctx.pop();
+            });
         }
 
         // The workspace chooser, over everything.
@@ -1195,8 +1692,9 @@ impl View for ArtifexView {
             let ch = em(110.0) + n as f32 * em(48.0);
             let (cx, cy) = ((w - cw) / 2.0, ((h - ch) / 2.0).max(em(16.0)));
             ctx.key(6000);
-            ctx.push(Node::Rect { rect: Rect::new(cx, cy, cw, ch), fill: t.bg_elevated(), radius: radius::MD });
-            text(ctx, cx + em(20.0), cy + em(28.0), "Open a workspace", type_size::LG, Weight::Semibold, t.text_primary());
+            ctx.push(Node::Rect { rect: Rect::new(cx, cy, cw, ch), fill: t.border_default(), radius: radius::MD });
+            ctx.add(Node::Rect { rect: Rect::new(cx + stroke::DEFAULT, cy + stroke::DEFAULT, (cw - 2.0 * stroke::DEFAULT).max(1.0), (ch - 2.0 * stroke::DEFAULT).max(1.0)), fill: t.bg_elevated(), radius: (radius::MD - stroke::DEFAULT).max(0.0) });
+            text(ctx, cx + em(20.0), cy + em(28.0), "Open a workspace", type_size::MD, Weight::Semibold, t.text_primary());
             text(ctx, cx + em(20.0), cy + em(52.0), "Artifex edits its work and runs its tools there.", type_size::SM, Weight::Regular, t.text_secondary());
             if s.workspaces.is_empty() {
                 text(ctx, cx + em(20.0), cy + em(90.0), "No workspaces yet: make one in Workspaces.", type_size::SM, Weight::Regular, t.text_tertiary());
@@ -1209,7 +1707,7 @@ impl View for ArtifexView {
                     Button::secondary("Open").at(cx + cw - em(110.0), y + em(2.0)).width(em(90.0)).on_click(plain(q, Act::Use(ws.name.clone()))).render(ctx);
                 } else {
                     let name = ws.name.clone();
-                    Button::primary("Allow").at(cx + cw - em(110.0), y + em(2.0)).width(em(90.0))
+                    Button::secondary("Allow").active(true).at(cx + cw - em(110.0), y + em(2.0)).width(em(90.0))
                         .on_click(pressed(q, move |t| Act::Pick(name.clone(), t))).render(ctx);
                 }
             }
@@ -1278,5 +1776,451 @@ mod tests {
     fn fitting() {
         assert_eq!(fit("short", 1000.0, 13.0), "short");
         assert!(fit(&"x".repeat(500), 100.0, 13.0).ends_with('…'));
+    }
+
+    fn approx_color(a: Color, b: Color) -> bool {
+        (a.r - b.r).abs() < 0.005
+            && (a.g - b.g).abs() < 0.005
+            && (a.b - b.b).abs() < 0.005
+            && (a.a - b.a).abs() < 0.005
+    }
+
+    fn count_accent_fill(tree: &pergola::node::NodeTree, theme: pergola::theme::Semantic) -> usize {
+        let accent = theme.accent_fill();
+        tree.iter()
+            .filter(|(_, n)| match n {
+                Node::Rect { fill, rect, .. } => {
+                    rect.w() > 0.0 && rect.h() > 0.0 && approx_color(*fill, accent)
+                }
+                _ => false,
+            })
+            .count()
+    }
+
+    fn assert_chrome_atlas_budget(tree: &pergola::node::NodeTree, ctx_label: &str) {
+        use std::collections::BTreeSet;
+        let mut pages: BTreeSet<(String, i32)> = BTreeSet::new();
+        for (_, node) in tree.iter() {
+            if let Node::Text { style, content, .. } = node {
+                let sz_q = (style.size * 10.0).round() as i32;
+                match style.family.as_str() {
+                    font::ICONS => {
+                        assert!(
+                            matches!(sz_q, 140 | 160 | 200),
+                            "{ctx_label}: ICONS {content:?} uses unpinned size {}",
+                            style.size
+                        );
+                    }
+                    font::SANS => {
+                        assert!(
+                            matches!(sz_q, 110 | 130 | 150),
+                            "{ctx_label}: SANS {content:?} uses unpinned size {}",
+                            style.size
+                        );
+                    }
+                    font::MONO => {
+                        assert_eq!(
+                            sz_q, 130,
+                            "{ctx_label}: MONO {content:?} uses unpinned size {}",
+                            style.size
+                        );
+                    }
+                    other => panic!("{ctx_label}: unexpected font family {other:?}"),
+                }
+                pages.insert((style.family.clone(), sz_q));
+            }
+        }
+        assert!(
+            pages.len() <= 7,
+            "{ctx_label}: exceeded 7 chrome font atlas pages: {pages:?}"
+        );
+    }
+
+    fn ws_info(name: &str) -> WorkspaceInfo {
+        WorkspaceInfo {
+            name: name.into(),
+            toolchain: "rust".into(),
+            persona: "personal".into(),
+            network: "none".into(),
+            uses: vec![],
+            running: false,
+            object_cache: false,
+            hosts: vec![],
+            hosts_default: false,
+        }
+    }
+
+    fn sample_state() -> State {
+        State {
+            listed: true,
+            workspaces: vec![ws_info("proj"), ws_info("other")],
+            picked: vec!["proj".into()],
+            ws: Some("proj".into()),
+            rows: vec![
+                Row { rel: "src".into(), name: "src".into(), dir: true, open: true, depth: 0 },
+                Row { rel: "src/main.rs".into(), name: "main.rs".into(), dir: false, open: false, depth: 1 },
+            ],
+            tabs: vec![
+                Tab { rel: "src/main.rs".into(), title: "main.rs".into(), dirty: true },
+                Tab { rel: "README.md".into(), title: "README.md".into(), dirty: false },
+            ],
+            active: Some(0),
+            tasks: vec![
+                Task { kind: crate::tasks::Kind::Run, label: "Run (cargo)".into(), argv: vec!["cargo".into(), "run".into()], cwd: String::new() },
+                Task { kind: crate::tasks::Kind::Build, label: "Build (cargo)".into(), argv: vec!["cargo".into(), "build".into()], cwd: String::new() },
+                Task { kind: crate::tasks::Kind::Test, label: "Test (cargo)".into(), argv: vec!["cargo".into(), "test".into()], cwd: String::new() },
+            ],
+            panel: Panel::Output,
+            panel_open: true,
+            output: "Compiling proj v0.1.0\nFinished dev\n".into(),
+            problems: vec![Problem {
+                file: "src/main.rs".into(),
+                line: 4,
+                col: 5,
+                severity: Severity::Error,
+                message: "expected `;`".into(),
+            }],
+            git: Some(git::Status {
+                branch: Some("main".into()),
+                ahead: 1,
+                behind: 0,
+                files: Default::default(),
+            }),
+            lsp: Some("rust-analyzer".into()),
+            lang: Some("Rust"),
+            caret: (4, 5),
+            ..State::default()
+        }
+    }
+
+    fn make_headless(
+        s: State,
+        size: (f32, f32),
+        theme: pergola::theme::Semantic,
+    ) -> (
+        pergola::App<ArtifexView>,
+        Mutable<State>,
+        Mutable<usize>,
+        Queue,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let dirty = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let state = Mutable::with_dirty(s, dirty.clone());
+        let palette_selected = Mutable::with_dirty(0usize, dirty.clone());
+        let queue: Queue = Default::default();
+        let view = ArtifexView {
+            state: state.clone(),
+            new_name: Mutable::with_dirty(TextEdit::new(""), dirty.clone()),
+            eval_field: Mutable::with_dirty(TextEdit::new(""), dirty.clone()),
+            cond_field: Mutable::with_dirty(TextEdit::new(""), dirty.clone()),
+            bp_chosen: Mutable::with_dirty(None, dirty.clone()),
+            rename_field: Mutable::with_dirty(TextEdit::new(""), dirty.clone()),
+            palette_field: Mutable::with_dirty(TextEdit::new(""), dirty.clone()),
+            palette_selected: palette_selected.clone(),
+            doc: Mutable::with_dirty(None, dirty.clone()),
+            size: Mutable::with_dirty(size, dirty.clone()),
+            queue: queue.clone(),
+        };
+        let mut app = pergola::App::new_with_flag(view, dirty.clone());
+        app.set_theme(theme);
+        app.set_viewport(pergola::geom::Size::new(size.0, size.1));
+        app.tick();
+        (app, state, palette_selected, queue, dirty)
+    }
+
+    #[test]
+    fn atrium_chrome_app_mark_budgets_and_light_dark() {
+        for (name, theme) in [
+            ("Light", pergola::theme::Semantic::LIGHT),
+            ("Dark", pergola::theme::Semantic::DARK),
+        ] {
+            for (w, h) in [(1280.0, 720.0), (1024.0, 640.0)] {
+                let mut s = sample_state();
+                s.renaming = Some("count".into());
+                s.ask = Some("app".into());
+                let (app, _, _, _, _) = make_headless(s, (w, h), theme);
+                let tree = app.tree();
+                let ctx_label = format!("Artifex {name} {w}x{h}");
+
+                // 1. AppMark(CODE) emblem rendered at far left of toolbar.
+                let code_glyph = phosphor::CODE.to_string();
+                let has_app_mark_bg = tree.iter().any(|(_, n)| match n {
+                    Node::Rect { rect, fill, .. } => {
+                        rect.x() < 40.0
+                            && rect.y() < bar_h()
+                            && approx_color(*fill, theme.brand_bg())
+                    }
+                    _ => false,
+                });
+                let has_app_mark_glyph = tree.iter().any(|(_, n)| match n {
+                    Node::Text { rect, content, style } => {
+                        rect.x() < 40.0
+                            && rect.y() < bar_h()
+                            && content == &code_glyph
+                            && style.family == font::ICONS
+                            && approx_color(style.color, theme.brand_fg())
+                    }
+                    _ => false,
+                });
+                assert!(has_app_mark_bg && has_app_mark_glyph, "{ctx_label}: missing AppMark(CODE)");
+
+                // 2. Sole accent_fill CTA (Run) even with rename bar + ask banner open.
+                let cta_count = count_accent_fill(tree, theme);
+                assert_eq!(cta_count, 1, "{ctx_label}: expected exactly 1 accent_fill CTA (Run), got {cta_count}");
+
+                // 3. Persistent chrome ops < 600 (doc is None -> no CodeGrid cells).
+                let op_count = tree.iter().count();
+                assert!(op_count < 600, "{ctx_label}: persistent chrome ops {op_count} >= 600");
+
+                // 4. <= 7 chrome atlas pages, zero 10 pt chrome Sans.
+                assert_chrome_atlas_budget(tree, &ctx_label);
+            }
+        }
+    }
+
+    #[test]
+    fn atrium_single_accent_fill_across_views_and_modals_light_and_dark() {
+        for (name, theme) in [
+            ("Light", pergola::theme::Semantic::LIGHT),
+            ("Dark", pergola::theme::Semantic::DARK),
+        ] {
+            // A. New project modal scrim: Create is exclusive primary CTA (Run suppressed).
+            let mut s = sample_state();
+            s.creating = true;
+            s.templates = vec![("app".into(), "A desktop app".into())];
+            let (app, _, _, _, _) = make_headless(s, (1280.0, 720.0), theme);
+            assert_eq!(count_accent_fill(app.tree(), theme), 1, "{name} New project modal must have 1 CTA");
+            assert_chrome_atlas_budget(app.tree(), &format!("{name} New project modal"));
+
+            // B. Workspace chooser with multiple unpicked workspaces: 0 accent_fill CTAs.
+            let mut s = sample_state();
+            s.choosing = true;
+            s.picked.clear();
+            let (app, _, _, _, _) = make_headless(s, (1280.0, 720.0), theme);
+            assert_eq!(count_accent_fill(app.tree(), theme), 0, "{name} Workspace chooser must have 0 CTAs");
+            assert_chrome_atlas_budget(app.tree(), &format!("{name} Workspace chooser"));
+
+            // C. Command palette open: 0 accent_fill CTAs, scrim, MONO 13 pt hints, <= 7 atlas pages.
+            let mut s = sample_state();
+            s.palette = Some((
+                String::new(),
+                vec![
+                    ("Save".into(), "Ctrl+S".into()),
+                    ("Count the TODOs".into(), "TODO lens".into()),
+                ],
+            ));
+            let (app, _, _, _, _) = make_headless(s, (1280.0, 720.0), theme);
+            let tree = app.tree();
+            assert_eq!(count_accent_fill(tree, theme), 0, "{name} Palette must have 0 accent_fill CTAs");
+            assert_chrome_atlas_budget(tree, &format!("{name} Palette"));
+            assert!(
+                tree.iter().any(|(_, n)| matches!(n, Node::Text { content, style, .. }
+                    if content == "Ctrl+S" && style.family == font::MONO && (style.size - 13.0).abs() < 0.1)),
+                "{name} Palette shortcut hint must render in MONO 13 pt"
+            );
+            assert!(
+                tree.iter().any(|(_, n)| matches!(n, Node::Rect { fill, .. } if approx_color(*fill, theme.scrim()))),
+                "{name} Palette must render semantic scrim backdrop"
+            );
+
+            // D. Plugins view with multiple off rows: <= 1 CTA (Run only).
+            let mut s = sample_state();
+            s.view = Main::Plugins;
+            s.plugin_rows = vec![
+                PluginRow { app: "org.a".into(), name: "A".into(), on: false, ..Default::default() },
+                PluginRow { app: "org.b".into(), name: "B".into(), on: false, ..Default::default() },
+            ];
+            let (app, _, _, _, _) = make_headless(s, (1280.0, 720.0), theme);
+            assert!(count_accent_fill(app.tree(), theme) <= 1, "{name} Plugins view exceeded 1 CTA");
+
+            // E. Fuzz view with target + core crash + dry-run move preview: <= 1 CTA (Run only).
+            let mut s = sample_state();
+            s.view = Main::Fuzz;
+            s.fuzz = Some(crate::fuzz::Fuzz {
+                listed: true,
+                on: false,
+                targets: vec![crate::fuzz::Target { name: "parse".into(), core: true, about: "core".into() }],
+                crashes: vec![crate::fuzz::Crash {
+                    target: "parse".into(),
+                    input: "crash-1".into(),
+                    summary: "panic".into(),
+                    frame: Some("src/main.rs:10".into()),
+                    in_core: true,
+                    binary: Some("bin".into()),
+                    fix: None,
+                }],
+                ..Default::default()
+            });
+            s.moving = Some(crate::fuzz::Move {
+                from: "crate::parse".into(),
+                worker: "parser".into(),
+                changed: vec!["create worker/src/lib.rs".into()],
+                calls: vec![],
+                core_call: String::new(),
+                notes: vec![],
+                dry_run: true,
+            });
+            let (app, _, _, _, _) = make_headless(s, (1280.0, 720.0), theme);
+            assert!(count_accent_fill(app.tree(), theme) <= 1, "{name} Fuzz view exceeded 1 CTA");
+
+            // F. Package view ready to build: <= 1 CTA (Run only).
+            let mut s = sample_state();
+            s.view = Main::Package;
+            s.package = Some(crate::package::Package {
+                project: "app".into(),
+                id: "org.example.app".into(),
+                name: "Example".into(),
+                version: "0.1.0".into(),
+                builder: Some(crate::package::Builder::Cargo),
+                key: crate::package::Key::Found("k1".into()),
+                build: crate::package::Build::Idle,
+                tried: crate::package::Try::Idle,
+            });
+            let (app, _, _, _, _) = make_headless(s, (1280.0, 720.0), theme);
+            assert!(count_accent_fill(app.tree(), theme) <= 1, "{name} Package view exceeded 1 CTA");
+
+            // G. Inspect view with picking = true: <= 1 CTA (Run only).
+            let mut s = sample_state();
+            s.view = Main::Inspect;
+            s.inspect = Some(crate::inspector::Inspect {
+                app: "demo".into(),
+                live: true,
+                answers: true,
+                picking: true,
+                ..Default::default()
+            });
+            let (app, _, _, _, _) = make_headless(s, (1280.0, 720.0), theme);
+            assert!(count_accent_fill(app.tree(), theme) <= 1, "{name} Inspect view exceeded 1 CTA");
+        }
+    }
+
+    #[test]
+    fn ctrl_shift_p_and_palette_keys_work_without_open_file_and_mark_dirty() {
+        use std::sync::atomic::Ordering;
+        // No open file, and on a non-CodeGrid view (Plugins).
+        let mut s = sample_state();
+        s.active = None;
+        s.tabs.clear();
+        s.view = Main::Plugins;
+        let (_app, state, palette_selected, queue, dirty) =
+            make_headless(s, (1280.0, 720.0), pergola::theme::Semantic::LIGHT);
+        dirty.store(false, Ordering::SeqCst);
+
+        // 1. Ctrl+Shift+P opens the palette even with no file open and non-CodeGrid view.
+        let trigger = Event::Key {
+            kind: KeyEventKind::Down,
+            key: Key::Char,
+            modifiers: m(true, true),
+            chars: "P".into(),
+        };
+        assert!(handle_window_key(&trigger, &state, &palette_selected, &queue));
+        assert_eq!(queue.lock().unwrap().drain(..).collect::<Vec<_>>(), vec![Act::Palette]);
+        assert!(dirty.load(Ordering::SeqCst), "palette_selected mutation must mark dirty");
+
+        // Populate palette rows (Artifex + plugin command) and test Up/Down/Enter/Esc.
+        let mut st = state.get_cloned();
+        st.palette = Some((
+            String::new(),
+            vec![
+                ("Save".into(), "Ctrl+S".into()),
+                ("Build".into(), "Ctrl+B".into()),
+                ("Count the TODOs".into(), "TODO lens".into()),
+            ],
+        ));
+        state.set(st);
+        dirty.store(false, Ordering::SeqCst);
+
+        let key_down = |key: Key| Event::Key {
+            kind: KeyEventKind::Down,
+            key,
+            modifiers: Modifiers::default(),
+            chars: String::new(),
+        };
+        // Down twice selects index 2 ("Count the TODOs").
+        assert!(handle_window_key(&key_down(Key::Down), &state, &palette_selected, &queue));
+        assert!(dirty.load(Ordering::SeqCst), "Down navigation must mark dirty");
+        assert_eq!(palette_selected.get(), 1);
+        assert!(handle_window_key(&key_down(Key::Down), &state, &palette_selected, &queue));
+        assert_eq!(palette_selected.get(), 2);
+        // Up wraps back to 1; Down wraps 2 -> 0 -> back to 2 with Up.
+        assert!(handle_window_key(&key_down(Key::Down), &state, &palette_selected, &queue));
+        assert_eq!(palette_selected.get(), 0);
+        assert!(handle_window_key(&key_down(Key::Up), &state, &palette_selected, &queue));
+        assert_eq!(palette_selected.get(), 2);
+
+        // Regular typing is NOT swallowed so TextField receives it.
+        let typing = Event::Key {
+            kind: KeyEventKind::Down,
+            key: Key::Char,
+            modifiers: Modifiers::default(),
+            chars: "t".into(),
+        };
+        assert!(!handle_window_key(&typing, &state, &palette_selected, &queue));
+
+        // Enter runs the selected row (2) and resets selection to 0.
+        assert!(handle_window_key(&key_down(Key::Enter), &state, &palette_selected, &queue));
+        assert_eq!(queue.lock().unwrap().drain(..).collect::<Vec<_>>(), vec![Act::PaletteRun(2)]);
+        assert_eq!(palette_selected.get(), 0);
+
+        // Escape closes the palette.
+        assert!(handle_window_key(&key_down(Key::Escape), &state, &palette_selected, &queue));
+        assert_eq!(queue.lock().unwrap().drain(..).collect::<Vec<_>>(), vec![Act::ClosePalette]);
+    }
+
+    #[test]
+    fn panel_capsule_tabs_switch_panel_and_status_bar_uses_atrium_tokens() {
+        use std::sync::atomic::Ordering;
+        let theme = pergola::theme::Semantic::LIGHT;
+        let s = sample_state();
+        let (mut app, _state, _psel, queue, dirty) = make_headless(s, (1280.0, 720.0), theme);
+        let tree = app.tree();
+
+        // StatusBar uses bg_surface fill + 1 px border_default top hairline at the bottom.
+        let sy = 720.0 - status_h();
+        assert!(
+            tree.iter().any(|(_, n)| matches!(n, Node::Rect { rect, fill, .. }
+                if (rect.y() - sy).abs() < 1.0 && rect.h() >= status_h() - 1.0 && approx_color(*fill, theme.bg_surface()))),
+            "StatusBar must use bg_surface fill"
+        );
+        assert!(
+            tree.iter().any(|(_, n)| matches!(n, Node::Rect { rect, fill, .. }
+                if (rect.y() - sy).abs() < 1.0 && rect.h() <= 1.5 && approx_color(*fill, theme.border_default()))),
+            "StatusBar must render 1 px border_default top hairline"
+        );
+
+        // Panel CapsuleTabs renders active pill with accent_mark micro-bar and switches panel on click.
+        let er = editor_rect(1280.0, 720.0, panel_h());
+        let py = er.y() + er.h();
+        assert!(
+            tree.iter().any(|(_, n)| matches!(n, Node::Rect { rect, fill, .. }
+                if rect.y() >= py && rect.y() <= py + 40.0 && rect.h() <= 3.0 && approx_color(*fill, theme.accent_mark()))),
+            "Bottom panel CapsuleTabs must render accent_mark micro-bar on active tab"
+        );
+
+        // Find the "Problems (1)" label inside the bottom panel CapsuleTabs and click it.
+        let prob_rect = tree
+            .iter()
+            .find_map(|(_, n)| match n {
+                Node::Text { rect, content, .. }
+                    if content == "Problems (1)" && rect.y() >= py && rect.y() <= py + 40.0 =>
+                {
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .expect("Problems (1) tab must appear in bottom panel CapsuleTabs");
+        dirty.store(false, Ordering::SeqCst);
+        let pt = pergola::geom::Point::new(
+            prob_rect.x() + prob_rect.w() * 0.5,
+            prob_rect.y() + prob_rect.h() * 0.5,
+        );
+        app.handle_event(Event::PointerDown { at: pt });
+        app.handle_event(Event::PointerUp { at: pt });
+        app.tick();
+        assert!(dirty.load(Ordering::SeqCst) || !queue.lock().unwrap().is_empty());
+        assert_eq!(
+            queue.lock().unwrap().drain(..).collect::<Vec<_>>(),
+            vec![Act::Panel(Panel::Problems)]
+        );
     }
 }

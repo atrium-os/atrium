@@ -112,7 +112,7 @@ fn para(ctx: &mut Ctx, x: f32, cy: f32, s: &str, width: f32, size: f32, weight: 
 
 /// A small capitals heading over a section.
 fn heading(ctx: &mut Ctx, x: f32, cy: f32, s: &str, t: Theme) {
-    text(ctx, x, cy, s, type_size::XXS, Weight::Semibold, t.text_tertiary());
+    text(ctx, x, cy, s, type_size::XS, Weight::Semibold, t.text_tertiary());
 }
 
 /// A box with a 1-point border.
@@ -161,7 +161,7 @@ pub fn fuzz(ctx: &mut Ctx, s: &State, q: &Queue, area: Rect) {
     };
     if f.listed && !f.targets.is_empty() {
         ctx.key(8100);
-        let b = if f.on { Button::secondary("Stop fuzzing").lead(phosphor::PAUSE) } else { Button::primary("Start fuzzing").lead(phosphor::PLAY) };
+        let b = if f.on { Button::secondary("Stop fuzzing").lead(phosphor::PAUSE) } else { Button::secondary("Start fuzzing").active(true).lead(phosphor::PLAY) };
         b.at(x0 + lw - em(146.0), y0 + em(10.0)).width(em(134.0)).on_click(plain(q, Act::Fuzz)).render(ctx);
     }
     let mut y = y0 + em(56.0);
@@ -194,7 +194,7 @@ pub fn fuzz(ctx: &mut Ctx, s: &State, q: &Queue, area: Rect) {
         if !tag.is_empty() {
             let tw = em(7.0) * tag.len() as f32 + em(14.0);
             ctx.add(Node::Rect { rect: Rect::new(r.x() + r.w() - tw - em(8.0), r.y() + em(8.0), tw, em(18.0)), fill: tag_c.with_alpha(0.14), radius: em(9.0) });
-            text(ctx, r.x() + r.w() - tw - em(1.0), r.y() + em(17.0), &tag, type_size::XXS, Weight::Semibold, tag_c);
+            text(ctx, r.x() + r.w() - tw - em(1.0), r.y() + em(17.0), &tag, type_size::XS, Weight::Semibold, tag_c);
         }
         let about = if running {
             format!("{} runs", f.execs)
@@ -285,7 +285,7 @@ pub fn fuzz(ctx: &mut Ctx, s: &State, q: &Queue, area: Rect) {
             if c.in_core && c.frame.is_some() {
                 let (x, y) = place(em(172.0));
                 ctx.key(8400);
-                Button::primary("Move into a worker").lead(phosphor::PUZZLE_PIECE).at(x, y).width(em(172.0))
+                Button::secondary("Move into a worker").active(true).lead(phosphor::PUZZLE_PIECE).at(x, y).width(em(172.0))
                     .on_click(plain(q, Act::MoveToWorker(i))).render(ctx);
             }
             if c.binary.is_some() {
@@ -399,7 +399,7 @@ pub fn fuzz(ctx: &mut Ctx, s: &State, q: &Queue, area: Rect) {
         ctx.key(8500);
         Button::ghost("Cancel").at(x1 - em(204.0), y1 - em(46.0)).width(em(84.0)).on_click(plain(q, Act::ConfirmMove(false))).render(ctx);
         ctx.key(8501);
-        Button::primary("Move").lead(phosphor::PUZZLE_PIECE).at(x1 - em(112.0), y1 - em(46.0)).width(em(96.0))
+        Button::secondary("Move").active(true).lead(phosphor::PUZZLE_PIECE).at(x1 - em(112.0), y1 - em(46.0)).width(em(96.0))
             .on_click(plain(q, Act::ConfirmMove(true))).render(ctx);
     }
 }
@@ -698,7 +698,7 @@ pub fn plugins(ctx: &mut Ctx, s: &State, q: &Queue, area: Rect) {
         if r.on {
             Button::secondary("Switch off").at(x0 + w - em(150.0), y + em(6.0)).width(em(118.0)).on_click(plain(q, Act::PluginSwitch(app.clone(), false))).render(ctx);
         } else {
-            Button::primary("Switch on").at(x0 + w - em(150.0), y + em(6.0)).width(em(118.0)).on_click(plain(q, Act::PluginSwitch(app.clone(), true))).render(ctx);
+            Button::secondary("Switch on").active(true).at(x0 + w - em(150.0), y + em(6.0)).width(em(118.0)).on_click(plain(q, Act::PluginSwitch(app.clone(), true))).render(ctx);
         }
         // Reading the workspace is the person's to allow, here.
         if let Some(read) = r.read {
@@ -815,7 +815,7 @@ pub fn package(ctx: &mut Ctx, s: &State, q: &Queue, area: Rect) {
     }
     if p.ready() && p.build != Build::Running {
         let label = if matches!(p.build, Build::Done(_)) { "Make it again" } else { "Make the bundle" };
-        button(ctx, y, 8701, Button::primary(label).on_click(plain(q, Act::PackageBuild)));
+        button(ctx, y, 8701, Button::secondary(label).active(true).on_click(plain(q, Act::PackageBuild)));
     }
 
     // 4. Trying it here.
@@ -962,7 +962,7 @@ pub fn assets(ctx: &mut Ctx, s: &State, q: &Queue, area: Rect) {
                 }
                 if ok {
                     ctx.key(8691);
-                    Button::primary("Import").lead(phosphor::TRAY_ARROW_DOWN).at(cx, y1 - em(52.0)).width(em(110.0)).on_click(plain(q, Act::ConfirmImport(true))).render(ctx);
+                    Button::secondary("Import").active(true).lead(phosphor::TRAY_ARROW_DOWN).at(cx, y1 - em(52.0)).width(em(110.0)).on_click(plain(q, Act::ConfirmImport(true))).render(ctx);
                 }
                 ctx.key(8690);
                 Button::ghost("Cancel").at(cx + if ok { em(120.0) } else { 0.0 }, y1 - em(52.0)).width(em(96.0)).on_click(plain(q, Act::ConfirmImport(false))).render(ctx);
@@ -1195,7 +1195,7 @@ fn icon_editor(ctx: &mut Ctx, e: &crate::iconedit::Editor, q: &Queue, area: Rect
         }
         x += em(10.0);
     }
-    text(ctx, gx, py + em(68.0), "16, 24, 32 and 48 pt, as the dock draws it", type_size::XXS, Weight::Regular, t.text_tertiary());
+    text(ctx, gx, py + em(68.0), "16, 24, 32 and 48 pt, as the dock draws it", type_size::XS, Weight::Regular, t.text_tertiary());
 
     // Fill and stroke.
     let sx = gx + side + em(24.0);
@@ -1243,7 +1243,7 @@ fn icon_editor(ctx: &mut Ctx, e: &crate::iconedit::Editor, q: &Queue, area: Rect
     ctx.key(8971);
     chip(ctx, Rect::new(sx + em(84.0), y, em(78.0), em(24.0)), "Darker", false, t, q, Act::IconShade(false));
     y += em(30.0);
-    text(ctx, sx, y + em(6.0), &format!("{} of 8 colours of the icon's own", e.own.len()), type_size::XXS, Weight::Regular, t.text_tertiary());
+    text(ctx, sx, y + em(6.0), &format!("{} of 8 colours of the icon's own", e.own.len()), type_size::XS, Weight::Regular, t.text_tertiary());
     y += em(26.0);
     heading(ctx, sx, y, "STROKE", t);
     y += em(12.0);
@@ -1303,7 +1303,7 @@ fn icon_editor(ctx: &mut Ctx, e: &crate::iconedit::Editor, q: &Queue, area: Rect
 
     // Save, or say why the dock would refuse it.
     ctx.key(9110);
-    Button::primary("Save").at(sx, y1 - em(52.0)).width(em(96.0)).on_click(plain(q, Act::IconSave)).render(ctx);
+    Button::secondary("Save").active(true).at(sx, y1 - em(52.0)).width(em(96.0)).on_click(plain(q, Act::IconSave)).render(ctx);
     ctx.key(9111);
     Button::ghost(if e.changed { "Discard" } else { "Close" }).at(sx + em(106.0), y1 - em(52.0)).width(em(96.0))
         .on_click(plain(q, Act::IconClose)).render(ctx);
@@ -1330,7 +1330,7 @@ pub fn debug_panel(ctx: &mut Ctx, s: &State, q: &Queue, eval: &pergola::Mutable<
     let d = s.debug.as_ref();
     let run = d.map(|d| d.run.as_str()).unwrap_or("Not running");
     heading(ctx, sx, y0 + em(14.0), "CALL STACK", t);
-    let hw = Node::measure_text("CALL STACK", &style(font::SANS, type_size::XXS, Weight::Semibold, t.text_tertiary())).w;
+    let hw = Node::measure_text("CALL STACK", &style(font::SANS, type_size::XS, Weight::Semibold, t.text_tertiary())).w;
     text(ctx, sx + hw + em(10.0), y0 + em(14.0), &fit(run, sw - hw - em(24.0), type_size::XS), type_size::XS, Weight::Medium,
          if d.is_some_and(|d| d.stopped) { t.accent_fg() } else { t.text_secondary() });
     heading(ctx, vx, y0 + em(14.0), "VARIABLES", t);
@@ -1349,7 +1349,7 @@ pub fn debug_panel(ctx: &mut Ctx, s: &State, q: &Queue, eval: &pergola::Mutable<
             ctx.pop();
         }
         if d.frames.len() > fits {
-            text(ctx, sx, bottom + em(6.0), &format!("{} more frames", d.frames.len() - fits), type_size::XXS, Weight::Regular, t.text_tertiary());
+            text(ctx, sx, bottom + em(6.0), &format!("{} more frames", d.frames.len() - fits), type_size::XS, Weight::Regular, t.text_tertiary());
         }
         // The variables: a caret for what has members.
         for (i, v) in d.vars.iter().take(fits).enumerate() {
@@ -1368,7 +1368,7 @@ pub fn debug_panel(ctx: &mut Ctx, s: &State, q: &Queue, eval: &pergola::Mutable<
             ctx.pop();
         }
         if d.vars.len() > fits {
-            text(ctx, vx, bottom + em(6.0), &format!("{} more", d.vars.len() - fits), type_size::XXS, Weight::Regular, t.text_tertiary());
+            text(ctx, vx, bottom + em(6.0), &format!("{} more", d.vars.len() - fits), type_size::XS, Weight::Regular, t.text_tertiary());
         } else if d.vars.is_empty() && d.stopped {
             text(ctx, vx, top + rh / 2.0, "No locals in this frame", type_size::XS, Weight::Regular, t.text_tertiary());
         }
@@ -1446,7 +1446,7 @@ pub fn debug_panel(ctx: &mut Ctx, s: &State, q: &Queue, eval: &pergola::Mutable<
     // The chosen breakpoint's condition.
     if let Some((rel, line)) = picked.filter(|(r, l)| s.breakpoints.get(r).is_some_and(|ls| ls.contains(l))) {
         let file = rel.rsplit('/').next().unwrap_or(&rel).to_string();
-        text(ctx, bx, y1 - em(52.0), &format!("Condition for {file}:{}", line + 1), type_size::XXS, Weight::Semibold, t.text_tertiary());
+        text(ctx, bx, y1 - em(52.0), &format!("Condition for {file}:{}", line + 1), type_size::XS, Weight::Semibold, t.text_tertiary());
         let qc = q.clone();
         ctx.key(5710);
         TextField::new(cond.clone()).key(5710).placeholder("Stop only when… e.g. n > 3 (Enter)")
@@ -1481,7 +1481,7 @@ pub fn inspect(ctx: &mut Ctx, s: &State, q: &Queue, area: Rect) {
     let by = y0 + em(12.0);
     if v.live && v.answers {
         ctx.key(9000);
-        let pick = if v.picking { Button::primary("Picking…") } else { Button::secondary("Pick") };
+        let pick = if v.picking { Button::secondary("Picking…").active(true) } else { Button::secondary("Pick") };
         pick.lead(phosphor::MAGNIFYING_GLASS).tooltip("Pick an element in the app").at(x1 - em(332.0), by).width(em(112.0))
             .on_click(plain(q, Act::InspectPick)).render(ctx);
         ctx.key(9001);
