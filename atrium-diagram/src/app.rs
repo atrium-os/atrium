@@ -8,12 +8,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use officina_diagram::boolean::BoolOp;
+use officina_diagram::diff::{
+    diff_diagrams, diff_summary_markdown, page_diff_highlights, ChangeKind, DiagramDiff,
+};
 use officina_diagram::hyperlinks::{resolve_hyperlink, HyperlinkTarget};
 use officina_diagram::layout::{
     AlignMode, DistributeAxis, LayoutAlgorithm, LayoutDir, LayoutOptions, MatchSizeMode,
 };
 use officina_diagram::model::{
-    CharStyle, Color as ModelColor, Fill, GuideAxis, Shadow, ShapeId, Stencil, Stroke,
+    CharStyle, Color as ModelColor, Diagram, Fill, GuideAxis, Shadow, ShapeId, Stencil, Stroke,
 };
 use officina_diagram::ops::{
     duplicate_selection_ops, group_shapes_ops, reorder_op, ungroup_shape_ops, DiagramOp,
@@ -72,6 +75,9 @@ pub enum Cmd {
     ExportStencil,
     ExportVssx,
     ExportDrawio,
+    ExportExcalidraw,
+    CompareWithFile,
+    ExportDiffMarkdown,
     ImportShapeDataCsv,
     ExportShapeDataCsv,
     ExportShapeDataJson,
@@ -152,6 +158,10 @@ pub enum Cmd {
     InsertSwimlaneVertical,
     AddSwimlane,
     AddOrgSubordinate,
+    InsertLegend,
+    InsertBomTable,
+    CompareWithBaseline,
+    ClearDiff,
     AddComment,
     ToggleComments,
     CheckDiagram,
@@ -218,6 +228,8 @@ enum UiAction {
     Find(FindAction),
     JumpToIssue(usize),
     CloseValidation,
+    JumpToDiff(usize),
+    CloseDiff,
     ClosePalette,
 }
 
@@ -240,6 +252,9 @@ pub struct DiagramApp {
     pub comments_open: Rc<Cell<bool>>,
     pub validation_open: Rc<Cell<bool>>,
     pub validation_issues: Rc<RefCell<Vec<ValidationIssue>>>,
+    pub diff_open: Rc<Cell<bool>>,
+    pub active_diff: Rc<RefCell<Option<DiagramDiff>>>,
+    pub diff_source_label: Rc<RefCell<String>>,
     pub presentation_mode: Rc<Cell<bool>>,
     replaced_doc: Rc<RefCell<Option<Doc>>>,
     pub dock_tab: Rc<Cell<DockTab>>,
@@ -316,6 +331,9 @@ impl DiagramApp {
             comments_open: Rc::new(Cell::new(false)),
             validation_open: Rc::new(Cell::new(false)),
             validation_issues: Rc::new(RefCell::new(Vec::new())),
+            diff_open: Rc::new(Cell::new(false)),
+            active_diff: Rc::new(RefCell::new(None)),
+            diff_source_label: Rc::new(RefCell::new(String::new())),
             presentation_mode: Rc::new(Cell::new(false)),
             replaced_doc: Rc::new(RefCell::new(None)),
             dock_tab: Rc::new(Cell::new(DockTab::Stencils)),
@@ -368,6 +386,9 @@ impl DiagramApp {
         self.inspector_state.borrow_mut().clear_edits();
         self.find.borrow_mut().close();
         self.templates_open.set(false);
+        self.diff_open.set(false);
+        *self.active_diff.borrow_mut() = None;
+        self.diff_source_label.borrow_mut().clear();
         self.format_painter_armed.set(false);
         self.notes_dismissed.set(false);
         let old = std::mem::replace(&mut *self.doc.borrow_mut(), next);
@@ -447,6 +468,13 @@ impl DiagramApp {
                     self.validation_open.set(false);
                     self.changed();
                 }
+                UiAction::JumpToDiff(idx) => {
+                    let _ = self.jump_to_diff_entry(idx);
+                }
+                UiAction::CloseDiff => {
+                    self.diff_open.set(false);
+                    self.changed();
+                }
                 UiAction::ClosePalette => {
                     self.palette.borrow_mut().close();
                     self.changed();
@@ -471,6 +499,9 @@ impl DiagramApp {
             | Cmd::ExportStencil
             | Cmd::ExportVssx
             | Cmd::ExportDrawio
+            | Cmd::ExportExcalidraw
+            | Cmd::CompareWithFile
+            | Cmd::ExportDiffMarkdown
             | Cmd::ImportShapeDataCsv
             | Cmd::ExportShapeDataCsv
             | Cmd::ExportShapeDataJson
@@ -781,6 +812,18 @@ impl DiagramApp {
             }
             Cmd::AddOrgSubordinate => {
                 self.run_inspector_action(InspectorAction::AddOrgSubordinate);
+            }
+            Cmd::InsertLegend => {
+                let _ = self.insert_legend();
+            }
+            Cmd::InsertBomTable => {
+                let _ = self.insert_bom_table();
+            }
+            Cmd::CompareWithBaseline => {
+                self.compare_with_baseline();
+            }
+            Cmd::ClearDiff => {
+                self.clear_diff();
             }
             Cmd::AddComment => {
                 self.comments_open.set(true);
@@ -1476,6 +1519,14 @@ impl DiagramApp {
                 let _ = self.propagate_selected_master_style();
                 return;
             }
+            InspectorAction::InsertLegend => {
+                let _ = self.insert_legend();
+                return;
+            }
+            InspectorAction::InsertBomTable => {
+                let _ = self.insert_bom_table();
+                return;
+            }
             _ => {}
         }
         let is_fit_page = matches!(action, InspectorAction::FitPageToContent);
@@ -1645,6 +1696,143 @@ impl DiagramApp {
         }
     }
 
+    /// Auto-generates a grouped Visio Legend Card on the active page as an atomic undoable edit.
+    pub fn insert_legend(&self) -> Option<ShapeId> {
+        match self.doc.borrow_mut().insert_legend(None) {
+            Ok(gid) => {
+                let mut cv = self.canvas.borrow_mut();
+                cv.editing_group = None;
+                cv.text_edit = None;
+                cv.selected = vec![gid];
+                drop(cv);
+                self.changed();
+                Some(gid)
+            }
+            Err(msg) => {
+                self.doc.borrow_mut().status = format!("Legend card unavailable: {msg}");
+                self.changed();
+                None
+            }
+        }
+    }
+
+    /// Auto-generates a native vector Bill-of-Materials (BOM) Summary Table on the active page
+    /// as an atomic undoable edit.
+    pub fn insert_bom_table(&self) -> Option<ShapeId> {
+        match self.doc.borrow_mut().insert_bom_table(None) {
+            Ok(gid) => {
+                let mut cv = self.canvas.borrow_mut();
+                cv.editing_group = None;
+                cv.text_edit = None;
+                cv.selected = vec![gid];
+                drop(cv);
+                self.changed();
+                Some(gid)
+            }
+            Err(msg) => {
+                self.doc.borrow_mut().status = format!("BOM table unavailable: {msg}");
+                self.changed();
+                None
+            }
+        }
+    }
+
+    /// Compares the current diagram against its open-time baseline snapshot and opens the
+    /// floating Diff Summary Panel + visual canvas overlays.
+    pub fn compare_with_baseline(&self) {
+        let base = self.doc.borrow().baseline.clone();
+        self.compare_with_diagram("Baseline", &base);
+    }
+
+    /// Compares the current diagram against an external `base` diagram and opens the
+    /// floating Diff Summary Panel + visual canvas overlays.
+    pub fn compare_with_diagram(&self, source_label: &str, base: &Diagram) {
+        let diff = {
+            let mut doc = self.doc.borrow_mut();
+            let d = diff_diagrams(base, &doc.diagram);
+            let added: usize = d
+                .pages
+                .iter()
+                .fold(0usize, |acc, p| acc.saturating_add(p.added));
+            let modified: usize = d
+                .pages
+                .iter()
+                .fold(0usize, |acc, p| acc.saturating_add(p.modified));
+            let removed: usize = d
+                .pages
+                .iter()
+                .fold(0usize, |acc, p| acc.saturating_add(p.removed));
+            doc.status = if d.pages.is_empty() && d.shape_diffs.is_empty() {
+                format!("Diff vs {source_label}: no changes detected.")
+            } else {
+                format!("Diff vs {source_label}: +{added} added, ~{modified} modified, -{removed} removed.")
+            };
+            d
+        };
+        *self.active_diff.borrow_mut() = Some(diff);
+        *self.diff_source_label.borrow_mut() = source_label.to_string();
+        self.diff_open.set(true);
+        self.changed();
+    }
+
+    /// Clears any active diagram diff overlay and closes the Diff Summary Panel.
+    pub fn clear_diff(&self) {
+        *self.active_diff.borrow_mut() = None;
+        self.diff_source_label.borrow_mut().clear();
+        self.diff_open.set(false);
+        self.doc.borrow_mut().status = "Cleared diagram diff overlay.".into();
+        self.changed();
+    }
+
+    /// Jumps to `active_diff.shape_diffs[idx]`, switching pages, centering the camera on
+    /// its bounding box (including removed red ghost boxes), and selecting live shapes.
+    pub fn jump_to_diff_entry(&self, idx: usize) -> bool {
+        let Some(sd) = self
+            .active_diff
+            .borrow()
+            .as_ref()
+            .and_then(|d| d.shape_diffs.get(idx).cloned())
+        else {
+            return false;
+        };
+        if sd.page_idx < self.doc.borrow().diagram.pages.len() {
+            let _ = self.jump_to_page(sd.page_idx);
+        }
+        let doc = self.doc.borrow();
+        let mut cv = self.canvas.borrow_mut();
+        cv.editing_group = None;
+        cv.text_edit = None;
+        if let Some(page) = doc.current_page() {
+            if sd.kind != ChangeKind::Removed && page.shape(sd.shape_id).is_some() {
+                cv.selected = vec![sd.shape_id];
+            } else {
+                cv.selected.clear();
+            }
+            if let Some(bb) = sd.bbox_in {
+                let cx = (bb[0] + bb[2]) * 0.5;
+                let cy = (bb[1] + bb[3]) * 0.5;
+                if cx.is_finite() && cy.is_finite() {
+                    cv.camera.center_on_in(page.height_in, cx, cy);
+                }
+            } else if let Some((cx, cy)) = shape_center_in(page, sd.shape_id) {
+                cv.camera.center_on_in(page.height_in, cx, cy);
+            }
+        }
+        drop(cv);
+        drop(doc);
+        self.changed();
+        true
+    }
+
+    /// Renders a bounded Markdown changelog for the active diff (or baseline diff if none active).
+    pub fn diff_markdown(&self) -> String {
+        if let Some(ref d) = *self.active_diff.borrow() {
+            return diff_summary_markdown(d);
+        }
+        let d = self.doc.borrow().diff_against_baseline();
+        diff_summary_markdown(&d)
+    }
+
     /// Enters full-window Presentation Mode (`F5`), hiding editing chrome and fitting the active page.
     pub fn enter_presentation_mode(&self) {
         self.palette.borrow_mut().close();
@@ -1652,6 +1840,7 @@ impl DiagramApp {
         self.templates_open.set(false);
         self.comments_open.set(false);
         self.validation_open.set(false);
+        self.diff_open.set(false);
         self.format_painter_armed.set(false);
         self.renaming_page.set(None);
         self.renaming_layer.set(None);
@@ -2278,6 +2467,8 @@ impl DiagramApp {
                 } else if self.inspector_state.borrow().is_editing() {
                     self.inspector_state.borrow_mut().clear_edits();
                     self.changed();
+                } else if self.diff_open.replace(false) {
+                    self.changed();
                 } else if self.validation_open.replace(false) {
                     self.changed();
                 } else if self.comments_open.replace(false) {
@@ -2805,6 +2996,11 @@ impl View for DiagramApp {
                 let (fm, fa) = self.find.borrow().page_highlights(page.id);
                 ov.find_matches = fm;
                 ov.find_active = fa;
+                if self.diff_open.get() {
+                    if let Some(ref diff) = *self.active_diff.borrow() {
+                        ov.diff_highlights = page_diff_highlights(diff, doc_ref.page_idx);
+                    }
+                }
                 render_overlays(ctx, page, &cam, &ov);
                 render_rulers(ctx, page, &cam, canvas_outer);
                 if let Some(gid) = cv.editing_group {
@@ -3315,6 +3511,72 @@ impl View for DiagramApp {
                     d_cls.store(true, Ordering::Release);
                 },
             );
+        }
+
+        // 9b3. Diagram Diff Summary Panel overlay (when toggled open).
+        if self.diff_open.get() {
+            if let Some(diff_snap) = self.active_diff.borrow().clone() {
+                let panel_w = 328.0_f32.min((viewport.w() - 24.0).max(220.0));
+                let panel_h = (content_h - 24.0).clamp(180.0, 460.0);
+                let panel_x = if self.validation_open.get() {
+                    (viewport.x() + viewport.w() - panel_w - 12.0).max(viewport.x() + 12.0)
+                } else {
+                    (viewport.x() + 12.0).max(12.0)
+                };
+                let panel_y = content_top + 12.0;
+                let panel_r = Rect::new(panel_x, panel_y, panel_w, panel_h);
+                let src_label = self.diff_source_label.borrow().clone();
+                let a_file = self.ui_actions.clone();
+                let d_file = self.dirty_flag.clone();
+                let a_md = self.ui_actions.clone();
+                let d_md = self.dirty_flag.clone();
+                let a_clr = self.ui_actions.clone();
+                let d_clr = self.dirty_flag.clone();
+                let a_jmp = self.ui_actions.clone();
+                let d_jmp = self.dirty_flag.clone();
+                let a_cls = self.ui_actions.clone();
+                let d_cls = self.dirty_flag.clone();
+                inspector::render_diff_panel(
+                    ctx,
+                    panel_r,
+                    &src_label,
+                    &diff_snap,
+                    move || {
+                        a_file
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(UiAction::Cmd(Cmd::CompareWithFile));
+                        d_file.store(true, Ordering::Release);
+                    },
+                    move || {
+                        a_md.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(UiAction::Cmd(Cmd::ExportDiffMarkdown));
+                        d_md.store(true, Ordering::Release);
+                    },
+                    move || {
+                        a_clr
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(UiAction::Cmd(Cmd::ClearDiff));
+                        d_clr.store(true, Ordering::Release);
+                    },
+                    move |idx| {
+                        a_jmp
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(UiAction::JumpToDiff(idx));
+                        d_jmp.store(true, Ordering::Release);
+                    },
+                    move || {
+                        a_cls
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(UiAction::CloseDiff);
+                        d_cls.store(true, Ordering::Release);
+                    },
+                );
+            }
         }
 
         // 9c. New-from-Template Gallery modal dialog (all 6 built-in templates).

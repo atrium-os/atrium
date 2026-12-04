@@ -5130,3 +5130,349 @@ fn wave9_d2_export_format_detection_and_manifest() {
         vec![Cmd::ExportD2, Cmd::ExportStencil, Cmd::ExportVssx]
     );
 }
+
+#[test]
+fn wave10_legend_and_bom_table_smart_builders_undo_redo_and_toolbar_fit() {
+    use atrium_diagram::inspector::InspectorAction;
+    use atrium_diagram::palette::ENTRIES;
+    use officina_diagram::legend::{CELL_BOM_TAG, CELL_LEGEND_TAG};
+    use officina_diagram::model::{Color, Diagram, Fill, Layer, PropType, ShapeProperty};
+
+    // 1. Verify all Wave 10 Command Palette entries are registered.
+    for required in [
+        "Insert Legend Card",
+        "Insert BOM Summary Table",
+        "Compare with Baseline (Diff)",
+        "Compare with File…",
+        "Export Diff Markdown (.md)…",
+        "Clear Diff Overlay",
+        "Export Excalidraw (.excalidraw)…",
+    ] {
+        assert!(
+            ENTRIES.iter().any(|e| e.label == required),
+            "Command Palette missing Wave 10 entry {required:?}"
+        );
+    }
+
+    let mut d = Diagram::new();
+    d.pages[0].width_in = 14.0;
+    d.pages[0].height_in = 10.0;
+    d.pages[0].layers.push(Layer {
+        id: 1,
+        name: "Compute".into(),
+        color: Some(0x2563EB),
+        visible: true,
+        ..Default::default()
+    });
+    for i in 0..2u32 {
+        let mut s = Shape::new_rect(10 + i, 1.0 + (i as f64) * 2.0, 6.0, 1.5, 0.8);
+        s.text = ShapeText::plain("API Node");
+        s.layer_members = vec![1];
+        s.style.fill = Some(Fill::Solid(Color::rgb(0x25, 0x63, 0xEB)));
+        s.properties.push(ShapeProperty {
+            name: "Tier".into(),
+            label: "Tier".into(),
+            prop_type: PropType::String,
+            value: "Edge".into(),
+            ..Default::default()
+        });
+        s.properties.push(ShapeProperty {
+            name: "Cost".into(),
+            label: "Cost".into(),
+            prop_type: PropType::Currency,
+            value: "$150".into(),
+            ..Default::default()
+        });
+        d.pages[0].add_shape(s);
+    }
+    let mut db = Shape::new_rect(20, 1.0, 4.0, 1.5, 0.8);
+    db.text = ShapeText::plain("Tessera DB");
+    db.style.fill = Some(Fill::Solid(Color::rgb(0x16, 0xA3, 0x4A)));
+    db.properties.push(ShapeProperty {
+        name: "Tier".into(),
+        label: "Tier".into(),
+        prop_type: PropType::String,
+        value: "Data".into(),
+        ..Default::default()
+    });
+    db.properties.push(ShapeProperty {
+        name: "Cost".into(),
+        label: "Cost".into(),
+        prop_type: PropType::Currency,
+        value: "$400".into(),
+        ..Default::default()
+    });
+    d.pages[0].add_shape(db);
+    d.next_id = 30;
+
+    let (mut app, view) = make_app_with(Doc::from_diagram("wave10.odiagram", d));
+    let _ = app.tick();
+
+    // 2. Verify SMART BUILDERS (+ Legend, + BOM) and 1280x720 toolbar (Play + Cmd+K visible).
+    let texts = collect_text_nodes(app.tree());
+    assert!(
+        texts.iter().any(|t| t == "Play") && texts.iter().any(|t| t == "Cmd+K"),
+        "1280x720 toolbar must keep Play and Cmd+K visible"
+    );
+    assert!(
+        texts.iter().any(|t| t == "+ Legend") && texts.iter().any(|t| t == "+ BOM"),
+        "SMART BUILDERS inspector must expose + Legend and + BOM buttons"
+    );
+
+    // 3. Insert Legend Card via Inspector action, verify single Undo/Redo.
+    let pre_legend_count = view.doc.borrow().current_page().unwrap().shapes.len();
+    view.run_inspector_action(InspectorAction::InsertLegend);
+    let _ = app.tick();
+    let legend_id = view
+        .doc
+        .borrow()
+        .current_page()
+        .unwrap()
+        .shapes
+        .iter()
+        .find(|s| s.kind == ShapeKind::Group && s.cells.contains_key(CELL_LEGEND_TAG))
+        .map(|s| s.id)
+        .expect("legend group inserted");
+    assert_eq!(view.canvas.borrow().selected, vec![legend_id]);
+    assert!(view.doc.borrow().current_page().unwrap().shapes.len() > pre_legend_count);
+
+    view.run_cmd(Cmd::Undo);
+    assert_eq!(
+        view.doc.borrow().current_page().unwrap().shapes.len(),
+        pre_legend_count
+    );
+    view.run_cmd(Cmd::Redo);
+    assert!(view
+        .doc
+        .borrow()
+        .current_page()
+        .unwrap()
+        .shape(legend_id)
+        .is_some());
+
+    // 4. Insert BOM Summary Table via Cmd::InsertBomTable, verify total ($700.00) & Undo/Redo.
+    let pre_bom_count = view.doc.borrow().current_page().unwrap().shapes.len();
+    view.run_cmd(Cmd::InsertBomTable);
+    let _ = app.tick();
+    let bom_id = view
+        .doc
+        .borrow()
+        .current_page()
+        .unwrap()
+        .shapes
+        .iter()
+        .find(|s| s.kind == ShapeKind::Group && s.cells.contains_key(CELL_BOM_TAG))
+        .map(|s| s.id)
+        .expect("BOM group inserted");
+    assert_eq!(view.canvas.borrow().selected, vec![bom_id]);
+    let bom_child_texts: Vec<String> = {
+        let doc = view.doc.borrow();
+        let page = doc.current_page().unwrap();
+        let g = page.shape(bom_id).unwrap();
+        g.children
+            .iter()
+            .filter_map(|&cid| page.shape(cid))
+            .map(|c| c.text.plain_string())
+            .collect()
+    };
+    assert!(
+        bom_child_texts.iter().any(|t| t == "$700.00"),
+        "BOM table must sum Cost column ($150*2 + $400 = $700.00); got {bom_child_texts:?}"
+    );
+    assert!(bom_child_texts.iter().any(|t| t == "API Node"));
+    assert!(bom_child_texts.iter().any(|t| t == "Tessera DB"));
+
+    view.run_cmd(Cmd::Undo);
+    assert_eq!(
+        view.doc.borrow().current_page().unwrap().shapes.len(),
+        pre_bom_count
+    );
+    view.run_cmd(Cmd::Redo);
+    assert!(view
+        .doc
+        .borrow()
+        .current_page()
+        .unwrap()
+        .shape(bom_id)
+        .is_some());
+}
+
+#[test]
+fn wave10_diagram_diff_baseline_overlays_click_to_jump_and_markdown_export() {
+    use officina_diagram::diff::ChangeKind;
+    use officina_diagram::model::{Diagram, Page, Xform2D};
+    use officina_diagram::ops::DiagramOp;
+
+    let mut d = Diagram::new();
+    d.pages[0].name = "Core".into();
+    let mut s1 = Shape::new_rect(10, 1.0, 2.0, 2.0, 1.0);
+    s1.text = ShapeText::plain("Gateway");
+    d.pages[0].add_shape(s1);
+    let mut s2 = Shape::new_rect(11, 5.0, 2.0, 2.0, 1.0);
+    s2.text = ShapeText::plain("Legacy Bus");
+    d.pages[0].add_shape(s2);
+
+    let mut p2 = Page::new(2, "Storage");
+    let mut s3 = Shape::new_rect(20, 2.0, 3.0, 2.0, 1.0);
+    s3.text = ShapeText::plain("Ledger");
+    p2.add_shape(s3);
+    d.pages.push(p2);
+    d.next_id = 30;
+
+    let (mut app, view) = make_app_with(Doc::from_diagram("arch.odiagram", d));
+    let _ = app.tick();
+
+    // Mutate after open (baseline was snapshotted on open!):
+    // - Modify shape 10 on Page 0 (move + rename)
+    // - Remove shape 11 on Page 0 (ghost box!)
+    // - Add shape 31 on Page 0
+    // - Modify shape 20 on Page 1 (for cross-page click-to-jump)
+    {
+        let mut doc = view.doc.borrow_mut();
+        let pid0 = doc.diagram.pages[0].id;
+        let pid1 = doc.diagram.pages[1].id;
+        let mut added = Shape::new_rect(31, 8.0, 5.0, 1.8, 0.9);
+        added.text = ShapeText::plain("Audit Sink");
+        doc.run(
+            "Revise Architecture",
+            vec![
+                DiagramOp::SetShapeXform {
+                    page_id: pid0,
+                    shape_id: 10,
+                    xform: Xform2D::rect(1.5, 2.5, 2.0, 1.0),
+                },
+                DiagramOp::SetShapeText {
+                    page_id: pid0,
+                    shape_id: 10,
+                    text: Box::new(ShapeText::plain("Gateway v2")),
+                },
+                DiagramOp::RemoveShape {
+                    page_id: pid0,
+                    shape_id: 11,
+                },
+                DiagramOp::InsertShape {
+                    page_id: pid0,
+                    shape: Box::new(added),
+                    parent: None,
+                    z_index: 2,
+                },
+                DiagramOp::SetShapeText {
+                    page_id: pid1,
+                    shape_id: 20,
+                    text: Box::new(ShapeText::plain("Ledger v2")),
+                },
+            ],
+        );
+    }
+
+    // Compare with Baseline works immediately without loading a second file.
+    view.run_cmd(Cmd::CompareWithBaseline);
+    assert!(view.diff_open.get());
+    let diff = view
+        .active_diff
+        .borrow()
+        .clone()
+        .expect("active diff populated");
+    assert_eq!(diff.pages.len(), 2);
+    assert_eq!(diff.shape_diffs.len(), 4);
+
+    // Floating Diff Summary Panel & visual diff badges (+, ~, -) render on tick.
+    let _ = app.tick();
+    let texts = collect_text_nodes(app.tree());
+    assert!(
+        texts.iter().any(|t| t.contains("DIAGRAM DIFF") && t.contains("+1") && t.contains("~2") && t.contains("-1")),
+        "Diff Summary Panel must show +1 ~2 -1; got {texts:?}"
+    );
+    assert!(texts.iter().any(|t| t == "+"));
+    assert!(texts.iter().any(|t| t == "~"));
+    assert!(texts.iter().any(|t| t == "-"));
+
+    // Click-to-jump onto removed ghost shape 11 centers camera without panicking.
+    let removed_idx = diff
+        .shape_diffs
+        .iter()
+        .position(|sd| sd.shape_id == 11 && sd.kind == ChangeKind::Removed)
+        .expect("removed entry");
+    assert!(view.jump_to_diff_entry(removed_idx));
+    assert_eq!(view.doc.borrow().page_idx, 0);
+    assert!(view.canvas.borrow().selected.is_empty());
+
+    // Click-to-jump onto Page 1 modified shape 20 switches page and selects shape 20!
+    let p1_idx = diff
+        .shape_diffs
+        .iter()
+        .position(|sd| sd.shape_id == 20 && sd.page_idx == 1)
+        .expect("page 1 entry");
+    assert!(view.jump_to_diff_entry(p1_idx));
+    assert_eq!(view.doc.borrow().page_idx, 1);
+    assert_eq!(view.canvas.borrow().selected, vec![20]);
+
+    // Diff Markdown export returns deterministic bounded changelog.
+    let md = view.diff_markdown();
+    assert!(md.contains("# Diagram Diff Summary"));
+    assert!(md.contains("Audit Sink"));
+    assert!(md.contains("Legacy Bus"));
+    assert!(md.contains("Ledger v2"));
+
+    // I/O commands queue cleanly.
+    view.run_cmd(Cmd::CompareWithFile);
+    view.run_cmd(Cmd::ExportDiffMarkdown);
+    assert_eq!(
+        view.take_cmds(),
+        vec![Cmd::CompareWithFile, Cmd::ExportDiffMarkdown]
+    );
+
+    // Clear Diff closes panel and removes active diff.
+    view.run_cmd(Cmd::ClearDiff);
+    assert!(!view.diff_open.get());
+    assert!(view.active_diff.borrow().is_none());
+}
+
+#[test]
+fn wave10_excalidraw_full_edit_format_and_export() {
+    use officina_diagram::model::{Diagram, TO_PART_WHOLE_SHAPE};
+
+    assert_eq!(files::format_of("board.excalidraw"), Format::Excalidraw);
+    assert_eq!(files::format_of("BOARD.EXCALIDRAW"), Format::Excalidraw);
+    assert!(
+        !files::is_import_only("board.excalidraw"),
+        "Excalidraw is full edit mode, not import-only"
+    );
+
+    let mut d = Diagram::new();
+    let mut a = Shape::new_rect(1, 1.0, 2.0, 2.0, 1.0);
+    a.text = ShapeText::plain("Client");
+    d.pages[0].add_shape(a);
+    let mut b = Shape::new_rect(2, 5.0, 2.0, 2.0, 1.0);
+    b.text = ShapeText::plain("Server");
+    d.pages[0].add_shape(b);
+    let c = Shape::new_connector(3, 3.0, 2.5, 5.0, 2.5);
+    d.pages[0].add_shape(c);
+    d.pages[0].connects.push(Connect {
+        from_sheet: 3,
+        from_cell: "BeginX".into(),
+        from_part: FROM_PART_BEGIN,
+        to_sheet: 1,
+        to_cell: "PinX".into(),
+        to_part: TO_PART_WHOLE_SHAPE,
+    });
+    d.pages[0].connects.push(Connect {
+        from_sheet: 3,
+        from_cell: "EndX".into(),
+        from_part: FROM_PART_END,
+        to_sheet: 2,
+        to_cell: "PinX".into(),
+        to_part: TO_PART_WHOLE_SHAPE,
+    });
+
+    let (_app, view) = make_app_with(Doc::from_diagram("board.excalidraw", d));
+    let bytes = files::encode(&view.doc.borrow(), Format::Excalidraw, view.fonts())
+        .expect("encode excalidraw");
+    let json = String::from_utf8(bytes).expect("utf-8 json");
+    assert!(json.contains("\"type\":\"excalidraw\"") || json.contains("\"type\": \"excalidraw\""), "{json}");
+    assert!(json.contains("Client"), "{json}");
+    assert!(json.contains("Server"), "{json}");
+
+    view.run_cmd(Cmd::ExportExcalidraw);
+    assert_eq!(view.take_cmds(), vec![Cmd::ExportExcalidraw]);
+}

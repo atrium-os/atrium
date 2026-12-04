@@ -17,6 +17,7 @@
 use std::sync::Arc;
 
 use fresco_protocol::{FillPaint, FillParams, TextureXfParams, FILL_MAX_COORD};
+use officina_diagram::diff::{ChangeKind, DiffHighlight};
 use officina_diagram::dimension::{
     format_dimension_length_for_page, measured_page_distance, page_scale_ratio, DimensionKind,
     DimensionUnit, CELL_DIM_KIND,
@@ -394,6 +395,7 @@ pub struct OverlayState {
     pub caret_screen: Option<(Point, f32)>,
     pub find_matches: Vec<ShapeId>,
     pub find_active: Option<ShapeId>,
+    pub diff_highlights: Vec<DiffHighlight>,
 }
 
 struct GroupFrame {
@@ -1497,6 +1499,112 @@ pub fn render_overlays(
                 if is_active { 2.5 } else { 1.5 },
                 if is_active { active_border } else { match_border },
             );
+        }
+    }
+
+    // 1c. Visual Diagram Diff overlay boxes (green Added, amber Modified, red ghost Removed).
+    if !ov.diff_highlights.is_empty() {
+        let added_border = rgb(0x16A34A);
+        let mut added_fill = rgb(0x16A34A);
+        added_fill.a = 0.16;
+
+        let mod_border = rgb(0xD97706);
+        let mut mod_fill = rgb(0xD97706);
+        mod_fill.a = 0.16;
+
+        let rem_border = rgb(0xDC2626);
+        let mut rem_fill = rgb(0xDC2626);
+        rem_fill.a = 0.18;
+
+        for h in ov.diff_highlights.iter().take(512) {
+            if !h.bbox_in.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let p_tl = cam.in_to_screen(page.height_in, h.bbox_in[0], h.bbox_in[3]);
+            let p_br = cam.in_to_screen(page.height_in, h.bbox_in[2], h.bbox_in[1]);
+            let raw_x0 = p_tl.x.min(p_br.x);
+            let raw_y0 = p_tl.y.min(p_br.y);
+            let raw_x1 = p_tl.x.max(p_br.x);
+            let raw_y1 = p_tl.y.max(p_br.y);
+            if !raw_x0.is_finite() || !raw_y0.is_finite() || !raw_x1.is_finite() || !raw_y1.is_finite() {
+                continue;
+            }
+            let pad = 3.0_f32;
+            let mut sx0 = raw_x0 - pad;
+            let mut sy0 = raw_y0 - pad;
+            let mut sx1 = raw_x1 + pad;
+            let mut sy1 = raw_y1 + pad;
+            if sx1 - sx0 < 10.0 {
+                let cx = (sx0 + sx1) * 0.5;
+                sx0 = cx - 5.0;
+                sx1 = cx + 5.0;
+            }
+            if sy1 - sy0 < 10.0 {
+                let cy = (sy0 + sy1) * 0.5;
+                sy0 = cy - 5.0;
+                sy1 = cy + 5.0;
+            }
+            let vx0 = cam.viewport.x();
+            let vy0 = cam.viewport.y();
+            let vx1 = vx0 + cam.viewport.w();
+            let vy1 = vy0 + cam.viewport.h();
+            if sx1 < vx0 || sx0 > vx1 || sy1 < vy0 || sy0 > vy1 {
+                continue;
+            }
+            let cx0 = sx0.max(vx0);
+            let cy0 = sy0.max(vy0);
+            let cx1 = sx1.min(vx1);
+            let cy1 = sy1.min(vy1);
+            if cx1 <= cx0 || cy1 <= cy0 {
+                continue;
+            }
+            let hl = Rect::new(cx0, cy0, cx1 - cx0, cy1 - cy0);
+            let (fill, border, badge_txt) = match h.kind {
+                ChangeKind::Added => (added_fill, added_border, "+"),
+                ChangeKind::Modified => (mod_fill, mod_border, "~"),
+                ChangeKind::Removed => (rem_fill, rem_border, "-"),
+            };
+            ctx.add(Node::Rect {
+                rect: hl,
+                fill,
+                radius: 3.0,
+            });
+            stroke_rect_lines(ctx, hl, 2.0, border);
+            // Red ghost boxes for removed shapes draw a subtle diagonal ghost cross so
+            // missing geometry stands out even when overlapping a moved shape.
+            if h.kind == ChangeKind::Removed && hl.w() >= 14.0 && hl.h() >= 14.0 {
+                let mut ghost_line = rem_border;
+                ghost_line.a = 0.55;
+                ctx.add(Node::Path {
+                    p0: (hl.x() + 2.0, hl.y() + 2.0),
+                    p1: (hl.x() + hl.w() - 2.0, hl.y() + hl.h() - 2.0),
+                    width: 1.0,
+                    color: ghost_line,
+                });
+                ctx.add(Node::Path {
+                    p0: (hl.x() + hl.w() - 2.0, hl.y() + 2.0),
+                    p1: (hl.x() + 2.0, hl.y() + hl.h() - 2.0),
+                    width: 1.0,
+                    color: ghost_line,
+                });
+            }
+            // Small high-contrast corner change badge (`+` / `~` / `-`).
+            let badge_r = Rect::new(hl.x(), (hl.y() - 13.0).max(vy0), 14.0, 13.0);
+            ctx.add(Node::Rect {
+                rect: badge_r,
+                fill: border,
+                radius: 2.0,
+            });
+            ctx.add(Node::Text {
+                rect: Rect::new(badge_r.x() + 3.0, badge_r.y() + 1.0, 10.0, 11.0),
+                content: badge_txt.into(),
+                style: TextStyle {
+                    family: font::MONO.into(),
+                    size: 9.0,
+                    weight: Weight::Semibold,
+                    color: white,
+                },
+            });
         }
     }
 

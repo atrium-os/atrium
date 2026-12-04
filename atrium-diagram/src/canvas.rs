@@ -234,6 +234,7 @@ impl CanvasState {
             caret_screen,
             find_matches: Vec::new(),
             find_active: None,
+            diff_highlights: Vec::new(),
         }
     }
 

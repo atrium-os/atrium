@@ -10,6 +10,7 @@
 //! cell viewer/formula editor drawer with live reactive recalculation.
 
 use officina_diagram::boolean::BoolOp;
+use officina_diagram::diff::{ChangeKind, DiagramDiff, ShapeChangeDetail};
 use officina_diagram::layout::{
     AlignMode, DistributeAxis, LayoutAlgorithm, LayoutDir, LayoutOptions, MatchSizeMode,
 };
@@ -173,6 +174,8 @@ pub enum InspectorAction {
     ClearGuides,
     SaveSelectionAsMaster,
     PropagateMasterStyle,
+    InsertLegend,
+    InsertBomTable,
 }
 
 /// Returns the next curated Visio arrowhead id in `0..=45` after `cur`.
@@ -1193,7 +1196,9 @@ pub fn apply_action(
             | InspectorAction::AddVerticalGuide
             | InspectorAction::ClearGuides
             | InspectorAction::SaveSelectionAsMaster
-            | InspectorAction::PropagateMasterStyle => {}
+            | InspectorAction::PropagateMasterStyle
+            | InspectorAction::InsertLegend
+            | InspectorAction::InsertBomTable => {}
         }
     }
 
@@ -1403,7 +1408,7 @@ pub fn render_inspector(
             y += 34.0;
         }
 
-        if y + 76.0 <= max_y {
+        if y + 48.0 <= max_y {
             ctx.add(Node::Text {
                 rect: Rect::new(x0, y, inner_w, 14.0),
                 content: "SMART BUILDERS".into(),
@@ -1442,12 +1447,33 @@ pub fn render_inspector(
                 .render(ctx);
             y += 30.0;
 
-            let e_cm = emit;
-            Button::secondary("+ Add Review Comment")
-                .at(x0, y)
-                .width(inner_w)
-                .on_click(move || e_cm(InspectorAction::AddComment))
-                .render(ctx);
+            if y + 28.0 <= max_y {
+                let bw2 = (inner_w - 4.0) * 0.5;
+                let e_lg = emit.clone();
+                Button::secondary("+ Legend")
+                    .tooltip("Auto-generate Legend Card on active page")
+                    .at(x0, y)
+                    .width(bw2)
+                    .on_click(move || e_lg(InspectorAction::InsertLegend))
+                    .render(ctx);
+                let e_bm = emit.clone();
+                Button::secondary("+ BOM")
+                    .tooltip("Auto-generate Bill-of-Materials (BOM) Summary Table")
+                    .at(x0 + bw2 + 4.0, y)
+                    .width(bw2)
+                    .on_click(move || e_bm(InspectorAction::InsertBomTable))
+                    .render(ctx);
+                y += 30.0;
+            }
+
+            if y + 28.0 <= max_y {
+                let e_cm = emit;
+                Button::secondary("+ Add Review Comment")
+                    .at(x0, y)
+                    .width(inner_w)
+                    .on_click(move || e_cm(InspectorAction::AddComment))
+                    .render(ctx);
+            }
         }
         return;
     };
@@ -2556,6 +2582,153 @@ pub fn render_validation_panel(
         let jump = on_jump.clone();
         Button::ghost(label)
             .tooltip(issue.rule_id)
+            .at(x0, y)
+            .width(inner_w)
+            .on_click(move || jump(idx))
+            .render(ctx);
+        y += 30.0;
+    }
+}
+
+/// Renders the floating **Diagram Diff Summary** panel displaying `+N / ~M / -K`
+/// change counts, click-to-jump shape diff rows (including removed ghost boxes),
+/// `Compare File…`, `Export Diff Markdown`, and `Clear Diff`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_diff_panel(
+    ctx: &mut Ctx,
+    rect: Rect,
+    source_label: &str,
+    diff: &DiagramDiff,
+    on_compare_file: impl Fn() + Clone + Send + Sync + 'static,
+    on_export_md: impl Fn() + Clone + Send + Sync + 'static,
+    on_clear: impl Fn() + Clone + Send + Sync + 'static,
+    on_jump: impl Fn(usize) + Clone + Send + Sync + 'static,
+    on_close: impl Fn() + Clone + Send + Sync + 'static,
+) {
+    let t = ctx.theme;
+    ctx.add(Node::Rect {
+        rect,
+        fill: t.border_default(),
+        radius: 6.0,
+    });
+    ctx.add(Node::Rect {
+        rect: Rect::new(rect.x() + 1.0, rect.y() + 1.0, rect.w() - 2.0, rect.h() - 2.0),
+        fill: t.bg_elevated(),
+        radius: 6.0,
+    });
+
+    let pad = 10.0;
+    let x0 = rect.x() + pad;
+    let inner_w = (rect.w() - pad * 2.0).max(120.0);
+    let max_y = rect.y() + rect.h() - 8.0;
+    let mut y = rect.y() + pad;
+
+    let added: usize = diff
+        .pages
+        .iter()
+        .fold(0usize, |acc, p| acc.saturating_add(p.added));
+    let modified: usize = diff
+        .pages
+        .iter()
+        .fold(0usize, |acc, p| acc.saturating_add(p.modified));
+    let removed: usize = diff
+        .pages
+        .iter()
+        .fold(0usize, |acc, p| acc.saturating_add(p.removed));
+
+    ctx.add(Node::Text {
+        rect: Rect::new(x0, y + 4.0, (inner_w - 32.0).max(80.0), 16.0),
+        content: format!("DIAGRAM DIFF  +{added}  ~{modified}  -{removed}"),
+        style: TextStyle {
+            family: font::SANS.into(),
+            size: type_size::XS,
+            weight: Weight::Semibold,
+            color: t.text_primary(),
+        },
+    });
+    Button::ghost("x")
+        .at(x0 + inner_w - 26.0, y)
+        .width(26.0)
+        .on_click(move || on_close())
+        .render(ctx);
+    y += 26.0;
+
+    let meta_style = TextStyle {
+        family: font::SANS.into(),
+        size: type_size::XS,
+        weight: Weight::Regular,
+        color: t.text_secondary(),
+    };
+    ctx.add(Node::Text {
+        rect: Rect::new(x0, y, inner_w, 14.0),
+        content: format!("Comparing vs {source_label}"),
+        style: meta_style.clone(),
+    });
+    y += 18.0;
+
+    // Action row: Compare File… | Export MD | Clear Diff
+    let bw3 = (inner_w - 8.0) / 3.0;
+    Button::secondary("File…")
+        .tooltip("Compare with another diagram file")
+        .at(x0, y)
+        .width(bw3)
+        .on_click(move || on_compare_file())
+        .render(ctx);
+    Button::primary("Export MD")
+        .tooltip("Export Diff Markdown changelog (.md)")
+        .at(x0 + bw3 + 4.0, y)
+        .width(bw3)
+        .on_click(move || on_export_md())
+        .render(ctx);
+    Button::ghost("Clear Diff")
+        .tooltip("Clear diff highlights and close panel")
+        .at(x0 + (bw3 + 4.0) * 2.0, y)
+        .width(bw3)
+        .on_click(move || on_clear())
+        .render(ctx);
+    y += 32.0;
+
+    if diff.shape_diffs.is_empty() && diff.pages.is_empty() {
+        ctx.add(Node::Text {
+            rect: Rect::new(x0, y + 4.0, inner_w, 18.0),
+            content: "No differences detected.".into(),
+            style: meta_style,
+        });
+        return;
+    }
+
+    for (idx, sd) in diff.shape_diffs.iter().take(12).enumerate() {
+        if y + 30.0 > max_y {
+            break;
+        }
+        let tag = match sd.kind {
+            ChangeKind::Added => "+",
+            ChangeKind::Modified => "~",
+            ChangeKind::Removed => "-",
+        };
+        let detail = if sd.details.is_empty() {
+            String::new()
+        } else {
+            let mut parts = Vec::new();
+            for d in &sd.details {
+                let s = match d {
+                    ShapeChangeDetail::MovedResized { .. } => "geom",
+                    ShapeChangeDetail::TextChanged { .. } => "text",
+                    ShapeChangeDetail::StyleChanged => "style",
+                    ShapeChangeDetail::DataChanged { .. } => "data",
+                    ShapeChangeDetail::ConnectorRewired => "glue",
+                    ShapeChangeDetail::MasterChanged => "master",
+                };
+                if !parts.contains(&s) {
+                    parts.push(s);
+                }
+            }
+            format!(" ({})", parts.join(","))
+        };
+        let label = format!("[{tag}] P{}: {}{detail}", sd.page_idx + 1, sd.shape_name);
+        let jump = on_jump.clone();
+        Button::ghost(label)
+            .tooltip(sd.page_name.clone())
             .at(x0, y)
             .width(inner_w)
             .on_click(move || jump(idx))

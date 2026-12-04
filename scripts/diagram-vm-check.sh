@@ -70,14 +70,14 @@ if [ ! -x "$LLVM_NM" ]; then
     LLVM_NM="$(command -v nm || true)"
 fi
 
-# 32 checks:
+# 34 checks:
 #   1 prereqs + 1 parser-in-core symbol check
-#   + 12 Capsicum converter round-trips (vsdx, vssx, vsdm, vdx, vsd, odg, drawio, svg, mmd, dot, puml, d2)
+#   + 13 Capsicum converter round-trips (vsdx, vssx, vsdm, vdx, vsd, odg, drawio, svg, mmd, dot, puml, d2, excalidraw)
 #   + 3 adversarial converter checks (zipbomb, dtd, svg-use-bomb)
-#   + 11 FreeBSD guest officina-diagram test suites (unit, d1_tests, d2_tests, layout_tests, fields_and_code_tests, pro_vector_tests, wave6_engine_tests, wave7_tests, wave8_tests, wave9_tests, release scale_bench)
+#   + 12 FreeBSD guest officina-diagram test suites (unit, d1_tests, d2_tests, layout_tests, fields_and_code_tests, pro_vector_tests, wave6_engine_tests, wave7_tests, wave8_tests, wave9_tests, wave10_tests, release scale_bench)
 #   + 2 headless frescod + atrium-diagram smoke render & host PNG verification (>= 16 colors, incl. amber review comment pin & cyan dashed page guides)
 #   + 1 PSCI SYSTEM_OFF poweroff + 1 disposable clone cleanup
-gate_begin diagram-vm-check 32
+gate_begin diagram-vm-check 34
 
 [ -x "$VAAHANA_BIN" ] || gate_abort "VAAHANA_BIN missing or not executable: $VAAHANA_BIN"
 [ -f "$VAAHANA_UEFI" ] || gate_abort "VAAHANA_UEFI missing: $VAAHANA_UEFI"
@@ -98,7 +98,7 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
         || gate_abort "cross-build atrium-diagram ($RUST_TARGET)"
     (cd "$ROOT/frescod" && cargo build --offline --release --target "$RUST_TARGET" --bin frescod) \
         || gate_abort "cross-build frescod ($RUST_TARGET)"
-    (cd "$ROOT/officina-diagram" && cargo test --offline --no-run --features png --target "$RUST_TARGET" --lib --test d1_tests --test d2_tests --test layout_tests --test fields_and_code_tests --test pro_vector_tests --test wave6_engine_tests --test wave7_tests --test wave8_tests --test wave9_tests --message-format=json-render-diagnostics > "$EVIDENCE_DIR/officina-diagram-tests.json") \
+    (cd "$ROOT/officina-diagram" && cargo test --offline --no-run --features png --target "$RUST_TARGET" --lib --test d1_tests --test d2_tests --test layout_tests --test fields_and_code_tests --test pro_vector_tests --test wave6_engine_tests --test wave7_tests --test wave8_tests --test wave9_tests --test wave10_tests --message-format=json-render-diagnostics > "$EVIDENCE_DIR/officina-diagram-tests.json") \
         || gate_abort "cross-build officina-diagram tests ($RUST_TARGET)"
     (cd "$ROOT/officina-diagram" && cargo test --offline --release --no-run --features png --target "$RUST_TARGET" --test scale_bench --message-format=json-render-diagnostics > "$EVIDENCE_DIR/officina-diagram-scale-bench.json") \
         || gate_abort "cross-build officina-diagram release scale_bench ($RUST_TARGET)"
@@ -118,7 +118,7 @@ SCALE_JSON="$EVIDENCE_DIR/officina-diagram-scale-bench.json"
 
 # Host check 2: parser-in-core symbol & string audit on release `atrium-diagram`,
 # positive-controlled on release `officina-convert` (AGENTS.md: positive-control every probe).
-FORBIDDEN_RE='quick_xml::|roxmltree::|usvg::|navigator_svg::|navigator_image::'
+FORBIDDEN_RE='quick_xml::|roxmltree::|usvg::|navigator_svg::|navigator_image::|excalidraw::read::'
 probe_parsers() {
     _bin="$1"
     "$LLVM_NM" -C --defined-only "$_bin" 2>/dev/null | grep -E "$FORBIDDEN_RE" | head -n 5 || true
@@ -1104,6 +1104,122 @@ def make_d2_bytes():
     ).encode()
 
 
+def make_excalidraw_bytes():
+    doc = {
+        "type": "excalidraw",
+        "version": 2,
+        "source": "atrium-vm-gate",
+        "elements": [
+            {
+                "id": "frame1",
+                "type": "frame",
+                "x": 40,
+                "y": 40,
+                "width": 520,
+                "height": 220,
+                "name": "Atrium Core",
+                "strokeColor": "#475569",
+                "backgroundColor": "transparent",
+                "strokeWidth": 1,
+                "strokeStyle": "solid",
+                "opacity": 100,
+                "angle": 0,
+                "isDeleted": False,
+            },
+            {
+                "id": "rect1",
+                "type": "rectangle",
+                "x": 80,
+                "y": 100,
+                "width": 160,
+                "height": 80,
+                "frameId": "frame1",
+                "strokeColor": "#1d4ed8",
+                "backgroundColor": "#dbeafe",
+                "strokeWidth": 2,
+                "strokeStyle": "solid",
+                "opacity": 100,
+                "angle": 0,
+                "link": "javascript:alert(1)",
+                "boundElements": [
+                    {"id": "txt1", "type": "text"},
+                    {"id": "arr1", "type": "arrow"},
+                ],
+                "isDeleted": False,
+            },
+            {
+                "id": "txt1",
+                "type": "text",
+                "x": 95,
+                "y": 128,
+                "width": 130,
+                "height": 24,
+                "containerId": "rect1",
+                "text": "Ingress Gateway",
+                "fontSize": 16,
+                "strokeColor": "#111827",
+                "opacity": 100,
+                "isDeleted": False,
+            },
+            {
+                "id": "rect2",
+                "type": "ellipse",
+                "x": 360,
+                "y": 100,
+                "width": 160,
+                "height": 80,
+                "frameId": "frame1",
+                "strokeColor": "#15803d",
+                "backgroundColor": "#dcfce7",
+                "strokeWidth": 2,
+                "strokeStyle": "solid",
+                "opacity": 100,
+                "angle": 0,
+                "boundElements": [
+                    {"id": "txt2", "type": "text"},
+                    {"id": "arr1", "type": "arrow"},
+                ],
+                "isDeleted": False,
+            },
+            {
+                "id": "txt2",
+                "type": "text",
+                "x": 380,
+                "y": 128,
+                "width": 120,
+                "height": 24,
+                "containerId": "rect2",
+                "text": "Tessera CAS",
+                "fontSize": 16,
+                "strokeColor": "#111827",
+                "opacity": 100,
+                "isDeleted": False,
+            },
+            {
+                "id": "arr1",
+                "type": "arrow",
+                "x": 240,
+                "y": 140,
+                "width": 120,
+                "height": 0,
+                "points": [[0, 0], [120, 0]],
+                "startBinding": {"elementId": "rect1", "focus": 0, "gap": 1},
+                "endBinding": {"elementId": "rect2", "focus": 0, "gap": 1},
+                "startArrowhead": None,
+                "endArrowhead": "arrow",
+                "strokeColor": "#334155",
+                "strokeWidth": 2,
+                "strokeStyle": "dashed",
+                "opacity": 100,
+                "isDeleted": False,
+            },
+        ],
+        "appState": {"viewBackgroundColor": "#ffffff"},
+        "files": {},
+    }
+    return json.dumps(doc).encode("utf-8")
+
+
 class SerialReader:
     def __init__(self, proc, logf):
         self.proc = proc
@@ -1171,6 +1287,7 @@ wave6_bin = test_exes[("test", "wave6_engine_tests")]
 wave7_bin = test_exes[("test", "wave7_tests")]
 wave8_bin = test_exes[("test", "wave8_tests")]
 wave9_bin = test_exes[("test", "wave9_tests")]
+wave10_bin = test_exes[("test", "wave10_tests")]
 scale_bin = scale_exes[("test", "scale_bench")]
 
 try:
@@ -1189,6 +1306,7 @@ try:
             ("officina_diagram_wave7", wave7_bin),
             ("officina_diagram_wave8", wave8_bin),
             ("officina_diagram_wave9", wave9_bin),
+            ("officina_diagram_wave10", wave10_bin),
             ("officina_diagram_scale_bench", scale_bin),
         ]
         with tarfile.open(STAGE_TAR, "w") as tf:
@@ -1212,6 +1330,7 @@ try:
                 "fixtures/sample.dot": make_dot_bytes(),
                 "fixtures/sample.puml": make_puml_bytes(),
                 "fixtures/sample.d2": make_d2_bytes(),
+                "fixtures/sample.excalidraw": make_excalidraw_bytes(),
                 "fixtures/evil-zipbomb.vsdx": make_zipbomb_vsdx(),
                 "fixtures/evil-dtd.vsdx": make_dtd_vsdx(),
                 "fixtures/evil-use-bomb.svg": make_svg_use_bomb(),
@@ -1298,6 +1417,7 @@ try:
             ("guest_convert_dot", "dot", "sample.dot", "out-dot.odiagram", "0400", "", "", False),
             ("guest_convert_puml", "puml", "sample.puml", "out-puml.odiagram", "0400", "", "/etc/passwd", True),
             ("guest_convert_d2", "d2", "sample.d2", "out-d2.odiagram", "0400", "", "/etc/passwd", True),
+            ("guest_convert_excalidraw", "excalidraw", "sample.excalidraw", "out-excalidraw.odiagram", "0400", "", "javascript:", True),
         ]
         for idx, (label, kind, src, dst, kind_hex, extra_grep, forbid_grep, require_inert_note) in enumerate(conv_cases):
             cmd = (
@@ -1386,6 +1506,17 @@ try:
             "custom_master_rejects_invalid_and_oversized_inputs",
             "d2_export_containers_shapes_styles_arrows_and_hostile_escaping",
         }
+        expected_wave10_tests = {
+            "diff_identical_and_sub_epsilon_jitter_produces_empty_diff",
+            "diff_detects_all_shape_change_kinds_and_highlights_removed_ghosts",
+            "diff_cross_id_name_matched_pages_and_guides_comments",
+            "diff_enforces_max_entries_and_max_markdown_bytes_and_non_finite_safety",
+            "legend_card_categorizes_styled_layered_datagraphic_undo_redo_draw_svg_roundtrip",
+            "legend_enforces_max_items_and_rejects_invalid_inputs",
+            "bom_table_aggregates_components_totals_cost_undo_redo_svg_and_roundtrip",
+            "bom_enforces_max_rows_and_rejects_invalid_inputs",
+            "verifier_w10_regressions_dg_fallthrough_double_sign_and_saturating_md_totals",
+        }
         test_suites = [
             ("guest_officina_diagram_unit", "officina_diagram_unit", ""),
             ("guest_officina_diagram_d1", "officina_diagram_d1", ""),
@@ -1397,6 +1528,7 @@ try:
             ("guest_officina_diagram_wave7", "officina_diagram_wave7", ""),
             ("guest_officina_diagram_wave8", "officina_diagram_wave8", ""),
             ("guest_officina_diagram_wave9", "officina_diagram_wave9", ""),
+            ("guest_officina_diagram_wave10", "officina_diagram_wave10", ""),
             ("guest_officina_diagram_scale_bench", "officina_diagram_scale_bench", "--nocapture"),
         ]
         for idx, (label, bin_name, extra_args) in enumerate(test_suites):
@@ -1437,6 +1569,14 @@ try:
                     summary = f"missing reconciled tests: {', '.join(missing)}"
                 else:
                     summary = f"{summary} ({len(expected_wave9_tests)}/{len(expected_wave9_tests)} reconciled)"
+            if label == "guest_officina_diagram_wave10" and rc == 0:
+                printed_ok = set(re.findall(r"test ([a-zA-Z0-9_:]+) \.\.\. ok", out))
+                missing = sorted(expected_wave10_tests - printed_ok)
+                if missing:
+                    rc = 1
+                    summary = f"missing reconciled tests: {', '.join(missing)}"
+                else:
+                    summary = f"{summary} ({len(expected_wave10_tests)}/{len(expected_wave10_tests)} reconciled)"
             rows.append((label, rc, summary))
 
         # 12: Headless frescod + atrium-diagram live smoke render on out-vsdx.odiagram.

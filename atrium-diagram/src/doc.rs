@@ -23,6 +23,7 @@ use officina_diagram::containers::{
     attach_color_by_value_ops, attach_data_bar_ops, attach_icon_set_ops, attach_text_callout_ops,
     clear_data_graphic_ops,
 };
+use officina_diagram::diff::{diff_diagrams, DiagramDiff};
 use officina_diagram::dimension::{
     create_dimension_line_ops, sync_dimension_geometry, DimensionKind, DimensionUnit, CELL_DIM_KIND,
 };
@@ -34,6 +35,7 @@ use officina_diagram::layout::{
     match_size_ops, AlignMode, DistributeAxis, LayoutAlgorithm, LayoutDir, LayoutError,
     LayoutOptions, MatchSizeMode,
 };
+use officina_diagram::legend::{generate_bom_table_ops, generate_legend_ops};
 use officina_diagram::masters::{create_master_from_selection_ops, update_master_style_ops};
 use officina_diagram::model::{
     Color, DataGraphicRule, Diagram, Fill, GuideAxis, Layer, LayerId, MasterId, Page, PageId,
@@ -480,6 +482,8 @@ pub fn load_custom_stencils() -> Vec<Stencil> {
 pub struct Doc {
     pub name: String,
     pub diagram: Diagram,
+    /// Snapshot of the diagram captured when opened/loaded for immediate baseline diffing.
+    pub baseline: Diagram,
     pub page_idx: usize,
     pub history: History<DiagramOp>,
     pub dirty: bool,
@@ -511,9 +515,11 @@ impl Doc {
             .opaque_parts
             .iter()
             .any(|p| p.path.to_ascii_lowercase().contains("vbaproject"));
+        let baseline = diagram.clone();
         Doc {
             name,
             diagram,
+            baseline,
             page_idx: 0,
             history: History::new(),
             dirty: false,
@@ -1705,6 +1711,60 @@ impl Doc {
             Some(p) => Ok(p.sealer.seal(&raw)),
             None => Ok(raw),
         }
+    }
+
+    /// Auto-generates and inserts a grouped Visio Legend Card on the active page as a
+    /// single atomic undoable transaction.
+    pub fn insert_legend(&mut self, title: Option<&str>) -> Result<ShapeId, String> {
+        let title_str = title.unwrap_or("Legend");
+        let ops = generate_legend_ops(&self.diagram, self.page_idx, title_str)?;
+        let group_id = ops
+            .iter()
+            .find_map(|op| match op {
+                DiagramOp::InsertShape {
+                    shape,
+                    parent: None,
+                    ..
+                } => Some(shape.id),
+                _ => None,
+            })
+            .ok_or_else(|| "legend generator produced no group shape".to_string())?;
+        self.run("Insert Legend", ops);
+        self.status = "Inserted Legend card.".into();
+        Ok(group_id)
+    }
+
+    /// Auto-generates and inserts a native vector Bill-of-Materials (BOM) Summary Table
+    /// on the active page as a single atomic undoable transaction.
+    pub fn insert_bom_table(&mut self, title: Option<&str>) -> Result<ShapeId, String> {
+        let title_str = title.unwrap_or("Bill of Materials");
+        let ops = generate_bom_table_ops(&self.diagram, self.page_idx, title_str)?;
+        let group_id = ops
+            .iter()
+            .find_map(|op| match op {
+                DiagramOp::InsertShape {
+                    shape,
+                    parent: None,
+                    ..
+                } => Some(shape.id),
+                _ => None,
+            })
+            .ok_or_else(|| "BOM generator produced no group shape".to_string())?;
+        self.run("Insert BOM Table", ops);
+        self.status = "Inserted BOM summary table.".into();
+        Ok(group_id)
+    }
+
+    /// Computes a structural & visual diff from this document's open-time `baseline` to
+    /// its current `diagram`.
+    pub fn diff_against_baseline(&self) -> DiagramDiff {
+        diff_diagrams(&self.baseline, &self.diagram)
+    }
+
+    /// Computes a structural & visual diff from an external `base` diagram to this
+    /// document's current `diagram`.
+    pub fn diff_against(&self, base: &Diagram) -> DiagramDiff {
+        diff_diagrams(base, &self.diagram)
     }
 
     pub fn close(mut self) -> io::Result<()> {

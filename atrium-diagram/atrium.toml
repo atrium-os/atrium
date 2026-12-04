@@ -33,6 +33,7 @@ types = [
     "application/vnd.ms-visio.stencil.macroenabled.main+xml",
     "application/vnd.oasis.opendocument.graphics",
     "application/vnd.jgraph.mxfile",
+    "application/vnd.excalidraw+json",
 ]
 mode = "edit"
 

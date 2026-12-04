@@ -42,10 +42,12 @@ enum Target {
 enum Asking {
     Open,
     SaveAs(Format),
+    SaveDiffMarkdown,
     Commit,
     LoadStencil,
     InsertPicture,
     ImportShapeDataCsv,
+    CompareDiagram,
 }
 
 /// Persona-local autosave root (never `/var/db` or `/tmp`).
@@ -89,6 +91,7 @@ fn save_name(name: &str, format: Format) -> String {
         Format::Vstm => "vstm",
         Format::Odg => "odg",
         Format::Drawio => "drawio",
+        Format::Excalidraw => "excalidraw",
         Format::Mermaid => "mmd",
         Format::Dot => "dot",
         Format::PlantUml => "puml",
@@ -269,7 +272,10 @@ impl Run {
 
     fn published(&mut self, name: String, commit: [u8; 16], format: Format, edits: u64) {
         let mut d = self.diagram.doc.borrow_mut();
-        if matches!(format, Format::Native | Format::Vsdx | Format::Odg | Format::Drawio) {
+        if matches!(
+            format,
+            Format::Native | Format::Vsdx | Format::Odg | Format::Drawio | Format::Excalidraw
+        ) {
             d.name = name.clone();
             if d.edits == edits {
                 let _ = d.saved();
@@ -573,6 +579,9 @@ fn main() {
                 Cmd::ExportStencil => want_picker = Some(Asking::SaveAs(Format::Stencil)),
                 Cmd::ExportVssx => want_picker = Some(Asking::SaveAs(Format::Vssx)),
                 Cmd::ExportDrawio => want_picker = Some(Asking::SaveAs(Format::Drawio)),
+                Cmd::ExportExcalidraw => want_picker = Some(Asking::SaveAs(Format::Excalidraw)),
+                Cmd::CompareWithFile => want_picker = Some(Asking::CompareDiagram),
+                Cmd::ExportDiffMarkdown => want_picker = Some(Asking::SaveDiffMarkdown),
                 Cmd::ImportShapeDataCsv => want_picker = Some(Asking::ImportShapeDataCsv),
                 Cmd::ExportShapeDataCsv => want_picker = Some(Asking::SaveAs(Format::Csv)),
                 Cmd::ExportShapeDataJson => want_picker = Some(Asking::SaveAs(Format::Json)),
@@ -669,8 +678,8 @@ fn main() {
                             kind: Kind::File,
                             extensions: [
                                 "odiagram", "ostencil", "vsdx", "vssx", "vstx", "vsdm", "vssm",
-                                "vstm", "vsd", "vdx", "odg", "drawio", "mmd", "dot", "puml",
-                                "plantuml", "d2", "svg",
+                                "vstm", "vsd", "vdx", "odg", "drawio", "excalidraw", "mmd", "dot",
+                                "puml", "plantuml", "d2", "svg",
                             ]
                             .map(String::from)
                             .to_vec(),
@@ -681,7 +690,25 @@ fn main() {
                             origin: String::new(),
                         },
                         Asking::SaveAs(fmt) => Filter::save(&save_name(&doc_name, fmt), ""),
+                        Asking::SaveDiffMarkdown => {
+                            let md_name = format!("{}-diff.md", stem_of(&doc_name));
+                            Filter::save(&md_name, "")
+                        }
                         Asking::Commit => Filter::save(&doc_name, ""),
+                        Asking::CompareDiagram => Filter {
+                            kind: Kind::File,
+                            extensions: [
+                                "odiagram", "vsdx", "vsdm", "vsd", "vdx", "odg", "drawio",
+                                "excalidraw", "mmd", "dot", "puml", "plantuml", "d2", "svg",
+                            ]
+                            .map(String::from)
+                            .to_vec(),
+                            multiple: false,
+                            write: false,
+                            title: "Compare with baseline diagram".into(),
+                            name: String::new(),
+                            origin: String::new(),
+                        },
                         Asking::LoadStencil => Filter {
                             kind: Kind::File,
                             extensions: ["ostencil", "vssx", "vssm"].map(String::from).to_vec(),
@@ -730,6 +757,26 @@ fn main() {
                                     drop(d);
                                     close_after_save = false;
                                     run.set_status(format!("Couldn't stage diagram: {err}"));
+                                    continue;
+                                }
+                            }
+                        }
+                        Asking::SaveDiffMarkdown => {
+                            let md = run.diagram.diff_markdown();
+                            let md_name = format!("{}-diff.md", stem_of(&doc_name));
+                            match limen::fdpass::sealed_file(&md_name, md.as_bytes())
+                                .and_then(|snap| {
+                                    let file = File::from(snap);
+                                    let sz = file.metadata()?.len();
+                                    Ok((std::os::fd::OwnedFd::from(file), sz))
+                                }) {
+                                Ok((fd, sz)) => {
+                                    let edits = run.diagram.doc.borrow().edits;
+                                    staged_save = Some((edits, sz, Format::Other));
+                                    Some(fd)
+                                }
+                                Err(err) => {
+                                    run.set_status(format!("Couldn't stage diff Markdown: {err}"));
                                     continue;
                                 }
                             }
@@ -833,11 +880,18 @@ fn main() {
                         let fd = e.borrow_mut().take_fd();
                         match (ToParent::decode(&bytes), fd) {
                             (Some(ToParent::Published { name, size, commit }), Some(_fd))
-                                if matches!(asking, Some(Asking::SaveAs(_))) =>
+                                if matches!(
+                                    asking,
+                                    Some(Asking::SaveAs(_) | Asking::SaveDiffMarkdown)
+                                ) =>
                             {
                                 if let Some((edits, expected, fmt)) = staged_save.take() {
                                     if size == expected {
-                                        run.published(name, commit, fmt, edits);
+                                        if asking == Some(Asking::SaveDiffMarkdown) {
+                                            run.set_status(format!("Exported diff summary “{name}”."));
+                                        } else {
+                                            run.published(name, commit, fmt, edits);
+                                        }
                                     } else {
                                         run.set_status("Picker returned an incomplete file.");
                                     }
@@ -916,6 +970,25 @@ fn main() {
                                         run.diagram.changed();
                                     }
                                     Err(err) => run.set_status(format!("Couldn't read CSV: {err}")),
+                                }
+                                finish = true;
+                            }
+                            (Some(ToParent::File { name, .. }), Some(fd))
+                                if asking == Some(Asking::CompareDiagram) =>
+                            {
+                                let mut f = File::from(fd);
+                                match read_all(&mut f, MAX_FILE)
+                                    .map_err(|e| ConvertError::Failed(e.to_string()))
+                                    .and_then(|data| files::load_with(&name, &data, None))
+                                {
+                                    Ok(other) => {
+                                        run.diagram.compare_with_diagram(&name, &other.diagram);
+                                    }
+                                    Err(err) => {
+                                        run.set_status(format!(
+                                            "Couldn't load “{name}” for diff: {err}"
+                                        ));
+                                    }
                                 }
                                 finish = true;
                             }
