@@ -32,6 +32,7 @@
 //! single-window apps render correctly.
 
 mod activation;
+mod bootfb_scanout;
 mod caps;
 mod credential;
 mod presentation;
@@ -124,6 +125,11 @@ fn main() -> std::io::Result<()> {
 
     if let Ok(png) = std::env::var("FRESCOD_HEADLESS_PNG") {
         return run_headless(&png);
+    }
+
+    match bootfb_scanout::select_scanout_from_env().map_err(io_other)? {
+        (bootfb_scanout::ScanoutMode::BootFb, dev) => return bootfb_scanout::run_bootfb(&dev),
+        (bootfb_scanout::ScanoutMode::Display, _) => {}
     }
 
     /* ── Display + scanout (GPU ABI 'A' + display ABI v2) ────────────
@@ -1429,7 +1435,7 @@ fn publish_output0(frontend: &Arc<Mutex<EnvelopeFrontend>>, dpy: &Display, heads
     }
 }
 
-fn island_idle_timeout() -> Duration {
+pub(crate) fn island_idle_timeout() -> Duration {
     let secs = std::env::var("FRESCOD_ISLAND_IDLE_S").ok().and_then(|s| s.parse().ok())
         .filter(|&secs| secs > 0).unwrap_or(30 * 60);
     Duration::from_secs(secs)
@@ -1797,7 +1803,7 @@ pub(crate) fn split_animating_for(d: Duration) {
     SPLIT_ANIMATING_UNTIL.fetch_max(until, std::sync::atomic::Ordering::Relaxed);
 }
 
-fn animating() -> bool {
+pub(crate) fn animating() -> bool {
     ANIMATING.load(std::sync::atomic::Ordering::Relaxed)
         || video::monotonic_ns() < SPLIT_ANIMATING_UNTIL.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -1806,7 +1812,7 @@ fn animating() -> bool {
 /// unset, or when its directory does not exist (remote viewing was not
 /// commissioned on this host: `scripts/fenestra-service.sh` makes it), said
 /// in the log. Any other failure to serve it stops frescod.
-fn fenestra_sock() -> Option<std::path::PathBuf> {
+pub(crate) fn fenestra_sock() -> Option<std::path::PathBuf> {
     let p = std::path::PathBuf::from(std::env::var_os("FRESCOD_FENESTRA_SOCK")?);
     match p.parent().filter(|d| !d.as_os_str().is_empty()) {
         Some(d) if !d.is_dir() => {
@@ -1819,7 +1825,7 @@ fn fenestra_sock() -> Option<std::path::PathBuf> {
 
 /// Only the launcher-resolved Fenestra account may hold the service link.
 /// Standalone deployments select peer UIDs with FRESCOD_FENESTRA_UIDS.
-fn fenestra_uids() -> std::io::Result<Vec<u32>> {
+pub(crate) fn fenestra_uids() -> std::io::Result<Vec<u32>> {
     if let Some(ids) = activation::launcher_peers() {
         return Ok(ids.get("_fenestra").copied().into_iter().collect());
     }
@@ -1832,7 +1838,7 @@ fn fenestra_uids() -> std::io::Result<Vec<u32>> {
     }
 }
 
-fn render_one_frame(
+pub(crate) fn render_one_frame(
     renderer: &mut Backend<'_>,
     frontend: &Arc<Mutex<EnvelopeFrontend>>,
     comp:     &Arc<Mutex<Compositor>>,
@@ -2334,6 +2340,6 @@ fn load_bundles(r: &mut HeadlessRenderer) -> Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
-fn io_other<E: std::fmt::Display>(e: E) -> std::io::Error {
+pub(crate) fn io_other<E: std::fmt::Display>(e: E) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
 }

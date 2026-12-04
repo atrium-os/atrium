@@ -173,6 +173,14 @@ pub enum Backend<'a> {
 }
 
 impl<'a> Backend<'a> {
+    /// Create the CPU Tier-2 compute backend directly without a GPU VM.
+    pub fn new_compute(width: u32, height: u32) -> Result<Self> {
+        Ok(Backend::Compute(Box::new(
+            Compute::new(width, height)
+                .map_err(|e| format!("compute renderer: {e}"))?,
+        )))
+    }
+
     /// Pick the renderer from `FRESCOD_RENDERER` (`compute`, the default,
     /// `gpu` or `vulkan`). `load_bundles` is called only for Vulkan; `gpu` needs `vm`.
     pub fn from_env(
@@ -402,6 +410,16 @@ impl<'a> Backend<'a> {
     pub fn damage(&self) -> Option<[u32; 4]> {
         match self {
             Backend::Compute(c) => c.damage,
+            _ => None,
+        }
+    }
+
+    /// Direct slice of the rendered BGRA8 frame (`width * height` pixels) when
+    /// running the CPU compute backend. Avoids an extra full-frame copy when
+    /// blitting dirty rects into a write-combining boot framebuffer.
+    pub fn compute_target(&self) -> Option<(&[u32], u32, u32)> {
+        match self {
+            Backend::Compute(c) => Some((&c.target, c.width, c.height)),
             _ => None,
         }
     }

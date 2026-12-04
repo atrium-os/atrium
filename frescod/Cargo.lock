@@ -188,6 +188,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "atrium-bootfb-rs"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "atrium-colr"
 version = "0.1.0"
 dependencies = [
@@ -955,6 +962,7 @@ dependencies = [
  "atrium-spv-ir",
  "atrium-spv-loader",
  "atrium-spv-runtime",
+ "rspirv",
 ]
 
 [[package]]
@@ -1044,6 +1052,7 @@ dependencies = [
  "aqueduct-gpu-client",
  "aqueduct-gpu-host",
  "ash",
+ "atrium-bootfb-rs",
  "atrium-devevents",
  "atrium-gpu-app",
  "atrium-gpu-rs",
