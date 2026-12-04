@@ -1,0 +1,155 @@
+#!/bin/sh
+#
+# PROVIDE: atrium_gpu_trial
+# REQUIRE: FILESYSTEMS
+# BEFORE: frescod
+# KEYWORD: nojail
+#
+# Measured-boot-compliant rc-stage GPU trial latch (docs/spec/conditor.md §4.3).
+#
+# Never mutates signed /boot/loader.conf or /boot/nextboot.conf. Evaluates
+# /var/db/atrium/gpu-trial.state via `atrium-oobe --gpu-boot-decide`, validates
+# the returned driver token strictly against ^[a-z0-9_]{1,64}$ (no eval, no
+# shell injection), loads the driver via `kldload -n`, or writes the
+# FRESCOD_SCANOUT=bootfb fallback marker for safe graphics on preloaded
+# atrium_bootfb.
+
+. /etc/rc.subr
+
+name="atrium_gpu_trial"
+rcvar="atrium_gpu_trial_enable"
+
+load_rc_config "$name"
+: ${atrium_gpu_trial_enable:="NO"}
+: ${atrium_gpu_trial_bin:="/usr/local/bin/atrium-oobe"}
+: ${atrium_gpu_trial_state:="/var/db/atrium/gpu-trial.state"}
+: ${atrium_gpu_trial_marker:="/var/run/atrium-gpu-scanout.env"}
+
+start_cmd="atrium_gpu_trial_start"
+stop_cmd=":"
+
+# Strict locale-independent POSIX allowlist validation matching ^[a-z0-9_]{1,64}$.
+atrium_gpu_valid_driver()
+{
+	_drv="$1"
+	if [ -z "$_drv" ] || [ "${#_drv}" -gt 64 ]; then
+		return 1
+	fi
+	case "$_drv" in
+		*[!abcdefghijklmnopqrstuvwxyz0123456789_]*)
+			return 1
+			;;
+	esac
+	return 0
+}
+
+# Write the FRESCOD_SCANOUT=bootfb fallback marker atomically under /var/run.
+atrium_gpu_mark_bootfb()
+{
+	_reason="$1"
+	_dir="${atrium_gpu_trial_marker%/*}"
+	if [ -d "$_dir" ] && [ ! -L "$atrium_gpu_trial_marker" ]; then
+		_tmp=$(mktemp "${_dir}/.atrium-gpu-scanout.XXXXXX" 2>/dev/null) || _tmp=""
+		if [ -n "$_tmp" ] && [ ! -L "$_tmp" ]; then
+			if printf 'FRESCOD_SCANOUT=bootfb\n' > "$_tmp" && \
+				chmod 0644 "$_tmp" && \
+				mv -f "$_tmp" "$atrium_gpu_trial_marker"; then
+				:
+			else
+				rm -f "$_tmp"
+			fi
+		fi
+	fi
+	echo "atrium_gpu_trial: safe graphics active (FRESCOD_SCANOUT=bootfb; ${_reason})"
+}
+
+# Clear any previous bootfb fallback marker when a native GPU kmod loads.
+atrium_gpu_clear_bootfb_marker()
+{
+	if [ -f "$atrium_gpu_trial_marker" ] && [ ! -L "$atrium_gpu_trial_marker" ]; then
+		rm -f "$atrium_gpu_trial_marker"
+	fi
+}
+
+atrium_gpu_trial_start()
+{
+	if [ ! -x "$atrium_gpu_trial_bin" ]; then
+		atrium_gpu_mark_bootfb "atrium-oobe binary missing"
+		return 0
+	fi
+
+	_decision=$("$atrium_gpu_trial_bin" --gpu-boot-decide --state "$atrium_gpu_trial_state") || {
+		atrium_gpu_mark_bootfb "boot-decide failed"
+		return 0
+	}
+
+	# Reject multi-line output outright.
+	case "$_decision" in
+		*"
+"*)
+			atrium_gpu_mark_bootfb "unexpected multi-line decision"
+			return 0
+			;;
+	esac
+
+	_tok1=""
+	_tok2=""
+	_extra=""
+	IFS=' ' read -r _tok1 _tok2 _extra <<EOF
+$_decision
+EOF
+
+	if [ -n "$_extra" ]; then
+		atrium_gpu_mark_bootfb "unexpected extra tokens"
+		return 0
+	fi
+
+	case "$_tok1" in
+		ACTION=load_trial|ACTION=load_confirmed)
+			case "$_tok2" in
+				DRIVER=*)
+					_driver="${_tok2#DRIVER=}"
+					;;
+				*)
+					atrium_gpu_mark_bootfb "missing DRIVER token"
+					return 0
+					;;
+			esac
+			if ! atrium_gpu_valid_driver "$_driver"; then
+				atrium_gpu_mark_bootfb "rejected invalid driver token"
+				return 0
+			fi
+			echo "atrium_gpu_trial: loading validated GPU driver ${_driver} (${_tok1#ACTION=})"
+			if kldload -n -- "$_driver"; then
+				atrium_gpu_clear_bootfb_marker
+				return 0
+			fi
+			atrium_gpu_mark_bootfb "kldload ${_driver} failed"
+			return 0
+			;;
+		ACTION=fallback_safe)
+			_reverted=""
+			case "$_tok2" in
+				REVERTED=*)
+					_reverted="${_tok2#REVERTED=}"
+					;;
+			esac
+			if atrium_gpu_valid_driver "$_reverted"; then
+				atrium_gpu_mark_bootfb "previous trial for ${_reverted} reverted"
+			else
+				atrium_gpu_mark_bootfb "previous GPU trial reverted"
+			fi
+			return 0
+			;;
+		ACTION=safe_graphics)
+			atrium_gpu_mark_bootfb "safe_graphics selected"
+			return 0
+			;;
+		*)
+			atrium_gpu_mark_bootfb "unrecognized decision"
+			return 0
+			;;
+	esac
+}
+
+run_rc_command "$1"

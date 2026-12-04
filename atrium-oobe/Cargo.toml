@@ -1,0 +1,23 @@
+[package]
+name        = "atrium-oobe"
+version     = "0.1.0"
+edition     = "2021"
+license     = "MIT OR Apache-2.0"
+publish     = false
+description = "Atrium OS first-boot OOBE, 15 s trusted GPU trial confirmation sheet, and rc-stage GPU boot decision CLI (docs/spec/conditor.md §4.3 & §6.2)."
+
+[lib]
+name = "atrium_oobe"
+path = "src/lib.rs"
+
+[[bin]]
+name = "atrium-oobe"
+path = "src/main.rs"
+
+[dependencies]
+atrium-chrome   = { path = "../atrium-chrome" }
+fresco-client   = { path = "../fresco-client" }
+fresco-protocol = { path = "../fresco-protocol" }
+libc            = "0.2"
+ostiarius       = { path = "../portcullis/ostiarius" }
+pergola         = { path = "../pergola" }
