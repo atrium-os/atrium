@@ -22,16 +22,17 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use atrium_chrome::{truncate_to_width, AppMark, APP_MARK_SIZE};
+use forum_dock::icons::{self, AppIcon};
 use limen::client::Child;
 use limen::manifests::{Installed, Target};
 use limen::proto::EmbedId;
 use pergola::event::{Event as Input, Key, KeyEventKind};
 use pergola::geom::Rect;
 use pergola::node::Node;
-use forum_dock::icons::{self, AppIcon};
-use pergola::theme::{font, radius, size::em, type_size, Weight};
-use pergola::widgets::Glyph;
+use pergola::theme::{font, radius, space, stroke, type_size, Weight};
 use pergola::view::{Ctx, View};
+use pergola::widgets::{phosphor, Button, Glyph};
 use pergola::window::StepResult;
 use pergola::{App, Color, Mutable, SizeSpec, TextStyle, Window, WindowDesc};
 use share_sheet::{Event, Sheet};
@@ -42,6 +43,22 @@ fn env(k: &str, d: &str) -> String {
 
 const W: f32 = 480.0;
 const H: f32 = 400.0;
+const PAD_X: f32 = 20.0;
+const HEADER_TOP: f32 = 12.0;
+const HEADER_H: f32 = 62.0;
+const LIST_TOP: f32 = HEADER_H + stroke::DEFAULT + 6.0;
+const ROW_X: f32 = 12.0;
+const ROW_W: f32 = W - 2.0 * ROW_X;
+const ROW_H: f32 = 42.0;
+const ROW_GAP: f32 = 3.0;
+const ROW_STEP: f32 = ROW_H + ROW_GAP;
+const FOOTER_LINE_Y: f32 = 346.0;
+const CANCEL_W: f32 = 96.0;
+const CANCEL_H: f32 = 32.0;
+const CANCEL_X: f32 = W - PAD_X - CANCEL_W;
+const CANCEL_Y: f32 = 357.0;
+const CHIP_H: f32 = 16.0;
+const CHIP_PAD_X: f32 = 6.0;
 
 /// From a sheet's thread to the limend thread.
 enum FromPane {
@@ -133,13 +150,19 @@ impl Mark {
             }
             Mark::Icon(AppIcon::Glyph(g)) => {
                 ctx.add(Node::Rect { rect: Rect::new(x, y, p, p), fill: t.bg_surface(), radius: radius::SM });
-                let gs = em(ICON_GLYPH);
-                Glyph::new(*g).size(ICON_GLYPH).color(t.text_primary()).at(x + (p - gs) / 2.0, y + (p - gs) / 2.0).emit(ctx);
+                let gs = ICON_GLYPH;
+                Glyph::new(*g).size(ICON_GLYPH).color(t.text_primary()).at(x + (p - gs) * 0.5, y + (p - gs) * 0.5).emit(ctx);
             }
             Mark::Icon(AppIcon::Letter(l, c)) => {
                 ctx.add(Node::Rect { rect: Rect::new(x, y, p, p), fill: *c, radius: radius::SM });
-                let size = type_size::MD;
-                ctx.add(Node::Text { rect: Rect::new(x, y + (p - em(size * 1.25)) / 2.0, p, em(size * 1.25)), content: l.to_string(), style: TextStyle { family: font::SANS.into(), size, weight: Weight::Semibold, color: Color::rgba(1.0, 1.0, 1.0, 1.0) } });
+                let st = TextStyle { family: font::SANS.into(), size: type_size::MD, weight: Weight::Semibold, color: t.text_on_accent() };
+                let s = l.to_string();
+                let m = Node::measure_text(&s, &st);
+                ctx.add(Node::Text {
+                    rect: Rect::new(x + (p - m.w) * 0.5, y + (p - m.h) * 0.5, m.w, m.h),
+                    content: s,
+                    style: st,
+                });
             }
         }
     }
@@ -153,19 +176,31 @@ fn style(size: f32, weight: Weight, color: Color) -> TextStyle {
     TextStyle { family: font::SANS.into(), size, weight, color }
 }
 
+/// Measured width of a persona chip for `name`.
+fn chip_width(name: &str) -> f32 {
+    let label = cut(&title(name), 16);
+    let st = style(type_size::XS, Weight::Semibold, Color::TRANSPARENT);
+    Node::measure_text(&label, &st).w + 2.0 * CHIP_PAD_X
+}
+
 /// A persona's chip at (`x`, `y`), in its colour (Personal: plain), as
 /// the window frames show it. Returns its width.
 fn chip(ctx: &mut Ctx, x: f32, y: f32, name: &str, colour: Option<&str>) -> f32 {
     let t = ctx.theme;
-    let size = type_size::XS;
     let label = cut(&title(name), 16);
-    let w = label.chars().count() as f32 * size * 0.62 + 14.0;
     let (fill, ink) = match colour.and_then(fresco_protocol::persona::rgb) {
-        Some([r, g, b]) => (Color::rgba(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0), Color::rgba(1.0, 1.0, 1.0, 1.0)),
+        Some([r, g, b]) => (Color::rgba(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0), t.text_on_accent()),
         None => (t.bg_surface(), t.text_primary()),
     };
-    ctx.add(Node::Rect { rect: Rect::new(x, y, w, em(size * 1.5)), fill, radius: radius::SM });
-    ctx.add(Node::Text { rect: Rect::new(x + 7.0, y + em(size * 0.12), 0.0, em(size * 1.25)), content: label, style: style(size, Weight::Semibold, ink) });
+    let st = style(type_size::XS, Weight::Semibold, ink);
+    let m = Node::measure_text(&label, &st);
+    let w = m.w + 2.0 * CHIP_PAD_X;
+    ctx.add(Node::Rect { rect: Rect::new(x, y, w, CHIP_H), fill, radius: radius::XS });
+    ctx.add(Node::Text {
+        rect: Rect::new(x + CHIP_PAD_X, y + (CHIP_H - m.h) * 0.5, m.w, m.h),
+        content: label,
+        style: st,
+    });
     w
 }
 
@@ -184,7 +219,13 @@ impl View for Pane {
     fn render(&self, ctx: &mut Ctx) {
         let t = ctx.theme;
         let s = self.shown.get_cloned();
-        let root = ctx.push(Node::Rect { rect: Rect::new(0.0, 0.0, W, H), fill: t.bg_elevated(), radius: 0.0 });
+        // §14.2 floating dialog surface: 1 px border_default frame around bg_elevated.
+        let root = ctx.push(Node::Rect { rect: Rect::new(0.0, 0.0, W, H), fill: t.border_default(), radius: 0.0 });
+        ctx.add(Node::Rect {
+            rect: Rect::new(stroke::DEFAULT, stroke::DEFAULT, W - 2.0 * stroke::DEFAULT, H - 2.0 * stroke::DEFAULT),
+            fill: t.bg_elevated(),
+            radius: 0.0,
+        });
         // The keys: frescod gives the sheet those of the window it holds.
         ctx.autofocus(root);
         let keys = self.shown.clone();
@@ -196,27 +237,88 @@ impl View for Pane {
                 }
             }
         });
-        ctx.add(Node::Text { rect: Rect::new(24.0, em(18.0), 0.0, em(24.0)), content: format!("Share “{}”", cut(&s.title, 40)), style: style(type_size::LG, Weight::Semibold, t.text_primary()) });
+
+        // Dialog header: Atrium AppMark inline left of "Share …" title + 1 px hairline.
+        AppMark::new(phosphor::SHARE_NETWORK, "Share").render_at(ctx, PAD_X, HEADER_TOP);
+        let head = if s.title.is_empty() {
+            "Share".to_string()
+        } else {
+            format!("Share “{}”", cut(&s.title, 40))
+        };
+        let title_st = style(type_size::MD, Weight::Semibold, t.text_primary());
+        let title_x = PAD_X + APP_MARK_SIZE + space::XS;
+        let title_max_w = (W - PAD_X - title_x).max(24.0);
+        let title_shown = truncate_to_width(&head, &title_st, title_max_w);
+        let title_m = Node::measure_text(&title_shown, &title_st);
+        ctx.add(Node::Text {
+            rect: Rect::new(title_x, HEADER_TOP + (APP_MARK_SIZE - title_m.h) * 0.5, title_m.w, title_m.h),
+            content: title_shown,
+            style: title_st,
+        });
+
         // Who is sharing: the app's registry id, from limend, not from the app.
-        let from = format!("From {}", cut(&s.from_app, 40));
-        let fx = 24.0 + from.chars().count() as f32 * type_size::SM * 0.5 + 6.0;
-        ctx.add(Node::Text { rect: Rect::new(24.0, em(46.0), 0.0, em(18.0)), content: from, style: style(type_size::SM, Weight::Regular, t.text_secondary()) });
+        let from_st = style(type_size::SM, Weight::Regular, t.text_secondary());
+        let from_raw = format!("From {}", cut(&s.from_app, 40));
+        let from_chip_reserve = s.from_persona.as_ref().map_or(0.0, |(n, _)| chip_width(n) + space::XS);
+        let from_max_w = (W - 2.0 * PAD_X - from_chip_reserve).max(48.0);
+        let from_shown = truncate_to_width(&from_raw, &from_st, from_max_w);
+        let from_m = Node::measure_text(&from_shown, &from_st);
+        let from_y = 39.0;
+        ctx.add(Node::Text {
+            rect: Rect::new(PAD_X, from_y, from_m.w, from_m.h),
+            content: from_shown,
+            style: from_st,
+        });
         if let Some((name, colour)) = &s.from_persona {
-            chip(ctx, fx, em(46.0), name, colour.as_deref());
+            chip(ctx, PAD_X + from_m.w + space::XS, from_y + (from_m.h - CHIP_H) * 0.5, name, colour.as_deref());
         }
-        let mut y = em(80.0);
+        ctx.add(Node::Rect {
+            rect: Rect::new(stroke::DEFAULT, HEADER_H, W - 2.0 * stroke::DEFAULT, stroke::DEFAULT),
+            fill: t.border_default(),
+            radius: 0.0,
+        });
+
+        let mut y = LIST_TOP;
         if s.targets.is_empty() {
-            ctx.add(Node::Text { rect: Rect::new(24.0, y, 0.0, em(20.0)), content: "No app on this computer takes this.".into(), style: style(type_size::SM, Weight::Regular, t.text_primary()) });
+            let empty_st = style(type_size::SM, Weight::Regular, t.text_secondary());
+            let empty_msg = "No app on this computer takes this.";
+            let empty_m = Node::measure_text(empty_msg, &empty_st);
+            ctx.add(Node::Text {
+                rect: Rect::new(PAD_X, y + 8.0, empty_m.w, empty_m.h),
+                content: empty_msg.into(),
+                style: empty_st,
+            });
         }
         for ((i, target), mark) in s.targets.iter().take(ROWS).enumerate().zip(&self.marks) {
-            let row = ctx.push(Node::Rect { rect: Rect::new(16.0, y, W - 32.0, em(44.0)), fill: Color::TRANSPARENT, radius: 8.0 });
+            let row_rect = Rect::new(ROW_X, y, ROW_W, ROW_H);
+            // Invariant node structure across hover/press/selection so row NodeIds stay stable.
+            let row = ctx.push(Node::Rect { rect: row_rect, fill: Color::TRANSPARENT, radius: radius::MD });
             let picked = s.selected == Some(i);
-            if ctx.is_hovered(row) || ctx.is_pressed(row) || picked {
-                let c = if ctx.is_pressed(row) || picked { t.state_pressed() } else { t.state_hover() };
-                if let Some(Node::Rect { fill, .. }) = ctx.tree.get_mut(row) {
-                    *fill = c;
+            let hovered = ctx.is_hovered(row);
+            let pressed = ctx.is_pressed(row);
+            let row_fill = if picked {
+                if pressed {
+                    t.state_pressed().over(t.accent_bg())
+                } else if hovered {
+                    t.state_hover().over(t.accent_bg())
+                } else {
+                    t.accent_bg()
                 }
+            } else if pressed {
+                t.state_pressed()
+            } else if hovered {
+                t.state_hover()
+            } else {
+                Color::TRANSPARENT
+            };
+            if let Some(Node::Rect { fill, .. }) = ctx.tree.get_mut(row) {
+                *fill = row_fill;
             }
+            ctx.add(Node::Rect {
+                rect: Rect::new(row_rect.x() + 2.0, row_rect.y() + 6.0, 2.0, row_rect.h() - 12.0),
+                fill: if picked { t.accent_mark() } else { Color::TRANSPARENT },
+                radius: 1.0,
+            });
             let (shown, row_pick) = (self.shown.clone(), pick(target));
             ctx.on_click(row, move || {
                 let mut s = shown.get_cloned();
@@ -225,38 +327,76 @@ impl View for Pane {
                     shown.set(s);
                 }
             });
-            mark.draw(ctx, 28.0, y + (em(44.0) - em(ICON)) / 2.0, em(ICON));
-            let tx = 28.0 + em(ICON) + 12.0;
-            let name = cut(&target.name, 28);
-            let nx = tx + name.chars().count() as f32 * type_size::MD * 0.58 + 8.0;
-            ctx.add(Node::Text { rect: Rect::new(tx, y + em(6.0), 0.0, em(20.0)), content: name, style: style(type_size::MD, Weight::Medium, t.text_primary()) });
+            let icon_x = ROW_X + 12.0;
+            mark.draw(ctx, icon_x, y + (ROW_H - ICON) * 0.5, ICON);
+            let tx = icon_x + ICON + 12.0;
+            let row_right = ROW_X + ROW_W - 12.0;
+            let avail_w = (row_right - tx).max(48.0);
+            let name_st = style(
+                type_size::MD,
+                if picked { Weight::Semibold } else { Weight::Medium },
+                if picked { t.accent_fg() } else { t.text_primary() },
+            );
+            let chip_reserve = target.persona.as_deref().map_or(0.0, |q| chip_width(q) + space::XS);
+            let name_shown = truncate_to_width(&cut(&target.name, 28), &name_st, (avail_w - chip_reserve).max(32.0));
+            let name_m = Node::measure_text(&name_shown, &name_st);
+            let name_y = y + 3.0;
+            ctx.add(Node::Text {
+                rect: Rect::new(tx, name_y, name_m.w, name_m.h),
+                content: name_shown,
+                style: name_st,
+            });
             // Another persona's row says so, in that persona's colour: the
             // item leaves the sharer's persona for it.
             let how = match &target.persona {
                 Some(q) => {
-                    chip(ctx, nx, y + em(8.0), q, target.colour.as_deref());
+                    chip(ctx, tx + name_m.w + space::XS, name_y + (name_m.h - CHIP_H) * 0.5, q, target.colour.as_deref());
                     format!("opens in {} · takes {}", title(q), target.takes.join(", "))
                 }
                 None => format!("{} · takes {}", cut(&target.app, 32), target.takes.join(", ")),
             };
-            ctx.add(Node::Text { rect: Rect::new(tx, y + em(26.0), 0.0, em(16.0)), content: how, style: style(type_size::XS, Weight::Regular, t.text_tertiary()) });
+            let how_st = style(type_size::XS, Weight::Regular, if picked { t.accent_fg() } else { t.text_tertiary() });
+            let how_shown = truncate_to_width(&how, &how_st, avail_w);
+            let how_m = Node::measure_text(&how_shown, &how_st);
+            ctx.add(Node::Text {
+                rect: Rect::new(tx, y + 24.0, how_m.w, how_m.h),
+                content: how_shown,
+                style: how_st,
+            });
             ctx.pop();
-            y += em(48.0);
+            y += ROW_STEP;
         }
-        let b = ctx.push(Node::Rect { rect: Rect::new(W - 120.0, H - em(52.0), 96.0, em(32.0)), fill: t.bg_surface(), radius: 6.0 });
-        let shown = self.shown.clone();
-        ctx.on_click(b, move || {
-            let mut s = shown.get_cloned();
-            if s.pressed.is_none() {
-                s.pressed = Some(None);
-                shown.set(s);
-            }
+
+        // Footer hairline + keyboard hint + real Button::secondary("Cancel").
+        ctx.add(Node::Rect {
+            rect: Rect::new(stroke::DEFAULT, FOOTER_LINE_Y, W - 2.0 * stroke::DEFAULT, stroke::DEFAULT),
+            fill: t.border_default(),
+            radius: 0.0,
         });
-        ctx.add(Node::Text { rect: Rect::new(W - 98.0, H - em(46.0), 0.0, em(20.0)), content: "Cancel".into(), style: style(type_size::SM, Weight::Medium, t.text_primary()) });
         if !s.targets.is_empty() {
-            ctx.add(Node::Text { rect: Rect::new(24.0, H - em(46.0), 0.0, em(20.0)), content: "↑ ↓ to pick, Return to share, Esc to cancel".into(), style: style(type_size::XS, Weight::Regular, t.text_tertiary()) });
+            let hint_st = style(type_size::XS, Weight::Regular, t.text_tertiary());
+            let hint_max_w = (CANCEL_X - PAD_X - space::SM).max(48.0);
+            let hint_shown = truncate_to_width("↑ ↓ to pick, Return to share, Esc to cancel", &hint_st, hint_max_w);
+            let hint_m = Node::measure_text(&hint_shown, &hint_st);
+            ctx.add(Node::Text {
+                rect: Rect::new(PAD_X, CANCEL_Y + (CANCEL_H - hint_m.h) * 0.5, hint_m.w, hint_m.h),
+                content: hint_shown,
+                style: hint_st,
+            });
         }
-        ctx.pop();
+        let shown = self.shown.clone();
+        Button::secondary("Cancel")
+            .at(CANCEL_X, CANCEL_Y)
+            .width(CANCEL_W)
+            .height(CANCEL_H)
+            .on_click(move || {
+                let mut s = shown.get_cloned();
+                if s.pressed.is_none() {
+                    s.pressed = Some(None);
+                    shown.set(s);
+                }
+            })
+            .render(ctx);
         ctx.pop();
     }
 }
@@ -396,10 +536,102 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
+    use pergola::event::Modifiers;
+    use pergola::geom::Point;
+    use pergola::node::NodeTree;
+    use pergola::theme::Semantic;
 
     fn shown(n: usize) -> Shown {
         let targets = (0..n).map(|i| Target { app: format!("org.t.{i}"), name: format!("T{i}"), takes: vec![], icon: None, icon_svg: None, persona: None, colour: None }).collect();
         Shown { targets, ..Default::default() }
+    }
+
+    fn sample_shown() -> Shown {
+        let targets = vec![
+            Target { app: "org.example.mail".into(), name: "Mail".into(), takes: vec!["text/plain".into()], icon: Some("mail".into()), icon_svg: None, persona: None, colour: None },
+            Target { app: "org.example.notes".into(), name: "Notes".into(), takes: vec!["text/plain".into()], icon: None, icon_svg: None, persona: None, colour: None },
+            Target { app: "org.example.photos".into(), name: "Photos".into(), takes: vec!["image/png".into()], icon: None, icon_svg: None, persona: Some("work".into()), colour: Some("blue".into()) },
+            Target { app: "org.example.scraps".into(), name: "Scraps".into(), takes: vec!["text/*".into()], icon: None, icon_svg: None, persona: Some("personal".into()), colour: None },
+            Target { app: "org.example.archive".into(), name: "Archive".into(), takes: vec!["*/*".into()], icon: None, icon_svg: None, persona: Some("lab".into()), colour: Some("green".into()) },
+            Target { app: "org.example.extra".into(), name: "Extra Target App".into(), takes: vec!["text/plain".into()], icon: None, icon_svg: None, persona: None, colour: None },
+        ];
+        Shown {
+            title: "Lake at dawn".into(),
+            from_app: "org.example.writer".into(),
+            from_persona: Some(("work".into(), Some("blue".into()))),
+            targets,
+            pressed: None,
+            selected: None,
+        }
+    }
+
+    fn headless_pane(first: Shown, theme: Semantic) -> (App<Pane>, Mutable<Shown>) {
+        let dirty = Arc::new(AtomicBool::new(true));
+        let marks = first.targets.iter().take(ROWS).map(Mark::of).collect();
+        let shown = Mutable::with_dirty(first, dirty.clone());
+        let mut app = App::new_with_flag(Pane { shown: shown.clone(), marks }, dirty).with_theme(theme);
+        app.tick();
+        (app, shown)
+    }
+
+    fn approx_color(a: Color, b: Color) -> bool {
+        (a.r - b.r).abs() < 0.005
+            && (a.g - b.g).abs() < 0.005
+            && (a.b - b.b).abs() < 0.005
+            && (a.a - b.a).abs() < 0.005
+    }
+
+    fn assert_atlas_budget(tree: &NodeTree, context: &str) {
+        let mut pages: BTreeSet<(String, i32)> = BTreeSet::new();
+        for (_, node) in tree.iter() {
+            if let Node::Text { style, content, .. } = node {
+                let sz_q = (style.size * 10.0).round() as i32;
+                match style.family.as_str() {
+                    font::ICONS => assert!(
+                        matches!(sz_q, 140 | 160 | 200),
+                        "{context}: ICONS text {content:?} uses unpinned size {}",
+                        style.size
+                    ),
+                    font::SANS => assert!(
+                        matches!(sz_q, 110 | 130 | 150),
+                        "{context}: SANS text {content:?} uses unpinned size {}",
+                        style.size
+                    ),
+                    font::MONO => assert_eq!(
+                        sz_q, 130,
+                        "{context}: MONO text {content:?} uses unpinned size {}",
+                        style.size
+                    ),
+                    other => panic!("{context}: unexpected font family {other:?}"),
+                }
+                pages.insert((style.family.clone(), sz_q));
+            }
+        }
+        assert!(pages.len() <= 7, "{context}: exceeded 7 atlas pages: {pages:?}");
+    }
+
+    fn count_accent_fill(tree: &NodeTree, theme: Semantic) -> usize {
+        let accent = theme.accent_fill();
+        tree.iter()
+            .filter(|(_, n)| matches!(n, Node::Rect { fill, rect, .. } if rect.w() > 0.0 && rect.h() > 0.0 && approx_color(*fill, accent)))
+            .count()
+    }
+
+    fn send_key(app: &mut App<Pane>, key: Key) {
+        app.handle_event(Input::Key {
+            kind: KeyEventKind::Down,
+            key,
+            modifiers: Modifiers::default(),
+            chars: String::new(),
+        });
+        app.tick();
+    }
+
+    fn click_at(app: &mut App<Pane>, x: f32, y: f32) {
+        app.handle_event(Input::PointerDown { at: Point::new(x, y) });
+        app.handle_event(Input::PointerUp { at: Point::new(x, y) });
+        app.tick();
     }
 
     #[test]
@@ -434,5 +666,167 @@ mod tests {
         let mut s = shown(9);
         assert!(s.key(Key::End));
         assert_eq!(s.selected, Some(ROWS - 1));
+    }
+
+    #[test]
+    fn pane_renders_app_mark_header_hairline_secondary_cancel_and_semantic_tokens() {
+        let theme = Semantic::LIGHT;
+        let (mut app, shown) = headless_pane(sample_shown(), theme);
+        let tree = app.tree();
+
+        // 1. AppMark(phosphor::SHARE_NETWORK) inline left of "Share …" title.
+        let share_icon = phosphor::SHARE_NETWORK.to_string();
+        let mark_glyph = tree.iter().find_map(|(_, n)| match n {
+            Node::Text { rect, content, style } if content == &share_icon && style.family == font::ICONS => Some((*rect, style.clone())),
+            _ => None,
+        }).expect("AppMark SHARE_NETWORK glyph missing");
+        assert!((mark_glyph.1.size - 14.0).abs() < 0.01);
+        assert!(approx_color(mark_glyph.1.color, theme.brand_fg()));
+
+        let title_rect = tree.iter().find_map(|(_, n)| match n {
+            Node::Text { rect, content, .. } if content.starts_with("Share “Lake at dawn") => Some(*rect),
+            _ => None,
+        }).expect("Share title missing");
+        assert!(
+            mark_glyph.0.x() < title_rect.x(),
+            "AppMark ({}) must sit inline left of title ({})",
+            mark_glyph.0.x(),
+            title_rect.x()
+        );
+        assert!(tree.iter().any(|(_, n)| matches!(n, Node::Rect { fill, rect, .. } if approx_color(*fill, theme.brand_bg()) && (rect.w() - (APP_MARK_SIZE - 2.0)).abs() < 0.5)));
+
+        // 2. Clean 1 px border_default header hairline below header and above rows.
+        let has_header_hairline = tree.iter().any(|(_, n)| matches!(
+            n,
+            Node::Rect { rect, fill, .. }
+            if (rect.y() - HEADER_H).abs() < 0.5
+                && (rect.h() - stroke::DEFAULT).abs() < 0.1
+                && rect.w() >= W - 4.0
+                && approx_color(*fill, theme.border_default())
+        ));
+        assert!(has_header_hairline, "1 px border_default header hairline missing");
+
+        // 3. Zero raw pure-white Color::rgba(1, 1, 1, 1) text; letter tiles and
+        //    coloured persona chips use semantic text_on_accent() while preserving
+        //    fresco_protocol::persona::rgb chip fill.
+        let raw_white = Color::rgba(1.0, 1.0, 1.0, 1.0);
+        for (_, n) in tree.iter() {
+            if let Node::Text { style, content, .. } = n {
+                assert!(
+                    !approx_color(style.color, raw_white),
+                    "raw Color::rgba(1,1,1,1) found on text {content:?}"
+                );
+            }
+        }
+        let work_chip_text = tree.iter().filter(|(_, n)| matches!(
+            n,
+            Node::Text { content, style, .. } if content == "Work" && approx_color(style.color, theme.text_on_accent())
+        )).count();
+        assert!(work_chip_text >= 2, "from_persona and target Work chips must use text_on_accent()");
+        let letter_tile_text = tree.iter().any(|(_, n)| matches!(
+            n,
+            Node::Text { content, style, .. } if content == "E" && style.family == font::SANS && approx_color(style.color, theme.text_on_accent())
+        ));
+        assert!(letter_tile_text, "letter-tile icon must render with semantic text_on_accent()");
+
+        let blue = fresco_protocol::persona::rgb("blue").expect("blue persona rgb");
+        let blue_color = Color::rgba(blue[0] as f32 / 255.0, blue[1] as f32 / 255.0, blue[2] as f32 / 255.0, 1.0);
+        assert!(
+            tree.iter().any(|(_, n)| matches!(n, Node::Rect { fill, rect, .. } if (rect.h() - CHIP_H).abs() < 0.5 && approx_color(*fill, blue_color))),
+            "cross-persona chip must preserve fresco_protocol::persona::rgb fill"
+        );
+
+        // 4. All 6 rows fit between header hairline and footer hairline with zero overlap.
+        let last_row_bottom = LIST_TOP + (ROWS - 1) as f32 * ROW_STEP + ROW_H;
+        assert!(LIST_TOP > HEADER_H + stroke::DEFAULT);
+        assert!(last_row_bottom < FOOTER_LINE_Y, "6 rows ({last_row_bottom}) must not overlap footer ({FOOTER_LINE_Y})");
+        assert!(CANCEL_Y > FOOTER_LINE_Y);
+        assert!(CANCEL_Y + CANCEL_H < H);
+
+        // 5. Real Button::secondary("Cancel") with border_strong outer + bg_elevated inner + hover + click.
+        let cancel_border = tree.iter().any(|(_, n)| matches!(
+            n,
+            Node::Rect { rect, fill, .. }
+            if (rect.x() - CANCEL_X).abs() < 0.5
+                && (rect.y() - CANCEL_Y).abs() < 0.5
+                && (rect.w() - CANCEL_W).abs() < 0.5
+                && (rect.h() - CANCEL_H).abs() < 0.5
+                && approx_color(*fill, theme.border_strong())
+        ));
+        assert!(cancel_border, "Button::secondary(\"Cancel\") border_strong frame missing");
+
+        // Hover Cancel and confirm inner fill changes via state_hover().
+        app.handle_event(Input::PointerMove { at: Point::new(CANCEL_X + CANCEL_W * 0.5, CANCEL_Y + CANCEL_H * 0.5) });
+        app.tick();
+        let hovered_fill = theme.state_hover().over(theme.bg_elevated());
+        let cancel_hovered = app.tree().iter().any(|(_, n)| matches!(
+            n,
+            Node::Rect { rect, fill, .. }
+            if (rect.x() - (CANCEL_X + stroke::DEFAULT)).abs() < 0.5
+                && (rect.y() - (CANCEL_Y + stroke::DEFAULT)).abs() < 0.5
+                && approx_color(*fill, hovered_fill)
+        ));
+        assert!(cancel_hovered, "Button::secondary(\"Cancel\") should respond to pointer hover");
+
+        // Click Cancel and confirm it sets pressed = Some(None).
+        click_at(&mut app, CANCEL_X + CANCEL_W * 0.5, CANCEL_Y + CANCEL_H * 0.5);
+        assert_eq!(shown.get_cloned().pressed, Some(None));
+    }
+
+    #[test]
+    fn pane_light_dark_flip_selected_row_and_budgets() {
+        let mut s = sample_shown();
+        s.selected = Some(1);
+        let (mut app, _) = headless_pane(s, Semantic::LIGHT);
+
+        for (label, theme) in [("Light", Semantic::LIGHT), ("Dark", Semantic::DARK)] {
+            app.set_theme(theme);
+            app.tick();
+            let tree = app.tree();
+
+            // Scene op and chrome atlas budgets.
+            let ops = tree.iter().count();
+            assert!(ops < 600, "{label}: scene ops {ops} exceeded 600");
+            assert_atlas_budget(tree, label);
+
+            // <= 1 accent_fill CTA (share sheet has 0 solid accent_fill CTAs).
+            let accent_fills = count_accent_fill(tree, theme);
+            assert!(accent_fills <= 1, "{label}: accent_fill count {accent_fills} > 1");
+            assert_eq!(accent_fills, 0, "{label}: share sheet should have 0 solid accent_fill CTAs");
+
+            // Surface + AppMark + selected row follow theme tokens.
+            assert!(tree.iter().any(|(_, n)| matches!(n, Node::Rect { fill, .. } if approx_color(*fill, theme.bg_elevated()))));
+            assert!(tree.iter().any(|(_, n)| matches!(n, Node::Rect { fill, .. } if approx_color(*fill, theme.brand_bg()))));
+            assert!(tree.iter().any(|(_, n)| matches!(n, Node::Rect { fill, .. } if approx_color(*fill, theme.accent_bg()))));
+            assert!(tree.iter().any(|(_, n)| matches!(n, Node::Rect { fill, rect, .. } if (rect.w() - 2.0).abs() < 0.1 && approx_color(*fill, theme.accent_mark()))));
+            assert!(tree.iter().any(|(_, n)| matches!(n, Node::Text { content, style, .. } if content == "Notes" && approx_color(style.color, theme.accent_fg()))));
+        }
+    }
+
+    #[test]
+    fn pane_security_invariants_enter_noop_escape_and_once_only_guard() {
+        let (mut app, shown) = headless_pane(sample_shown(), Semantic::LIGHT);
+
+        // On open, selected == None so Enter must do nothing.
+        assert_eq!(shown.get_cloned().selected, None);
+        send_key(&mut app, Key::Enter);
+        assert_eq!(shown.get_cloned().pressed, None, "Enter before arrow pick must be a no-op");
+
+        // Down selects row 0, then Enter chooses row 0.
+        send_key(&mut app, Key::Down);
+        assert_eq!(shown.get_cloned().selected, Some(0));
+        send_key(&mut app, Key::Enter);
+        let picked = Some(Some(("org.example.mail".to_string(), None)));
+        assert_eq!(shown.get_cloned().pressed, picked);
+
+        // Once chosen, Escape and clicking Cancel must not alter pressed.
+        send_key(&mut app, Key::Escape);
+        click_at(&mut app, CANCEL_X + CANCEL_W * 0.5, CANCEL_Y + CANCEL_H * 0.5);
+        assert_eq!(shown.get_cloned().pressed, picked);
+
+        // Fresh sheet: Escape cancels immediately.
+        let (mut app2, shown2) = headless_pane(sample_shown(), Semantic::DARK);
+        send_key(&mut app2, Key::Escape);
+        assert_eq!(shown2.get_cloned().pressed, Some(None));
     }
 }

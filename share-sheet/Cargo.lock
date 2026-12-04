@@ -33,6 +33,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "atrium-chrome"
+version = "0.1.0"
+dependencies = [
+ "fresco-client",
+ "fresco-protocol",
+ "pergola",
+]
+
+[[package]]
 name = "atrium-colr"
 version = "0.1.0"
 dependencies = [
@@ -1041,6 +1050,7 @@ name = "share-sheet"
 version = "0.1.0"
 dependencies = [
  "aqueduct",
+ "atrium-chrome",
  "forum-dock",
  "fresco-client",
  "fresco-protocol",
