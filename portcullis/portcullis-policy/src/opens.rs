@@ -17,6 +17,7 @@ pub const PLAYER: &str = "org.atrium.player";
 pub const WRITE: &str = "org.atrium.write";
 pub const SHEETS: &str = "org.atrium.sheets";
 pub const SLIDES: &str = "org.atrium.slides";
+pub const DIAGRAM: &str = "org.atrium.diagram";
 /// The Navigator shows documents through its document worker (limen
 /// `doc-viewer`); picture viewing goes there too until there is an image
 /// viewer (D5).
@@ -27,6 +28,26 @@ pub fn system_default(mime: &str) -> Option<&'static str> {
     let t = atrium_types::by_mime(mime)?;
     match (t.mime, t.family) {
         ("application/pdf" | "image/svg+xml", _) => Some(NAVIGATOR),
+        (
+            "application/vnd.atrium.odiagram"
+            | "application/vnd.atrium.ostencil"
+            | "application/vnd.ms-visio.drawing.main+xml"
+            | "application/vnd.ms-visio.stencil.main+xml"
+            | "application/vnd.ms-visio.template.main+xml"
+            | "application/vnd.ms-visio.drawing.macroenabled.main+xml"
+            | "application/vnd.ms-visio.stencil.macroenabled.main+xml"
+            | "application/vnd.ms-visio.template.macroenabled.main+xml"
+            | "application/vnd.visio"
+            | "application/vnd.visio.xml"
+            | "application/vnd.oasis.opendocument.graphics"
+            | "application/vnd.jgraph.mxfile"
+            | "application/vnd.excalidraw+json"
+            | "text/vnd.mermaid"
+            | "text/vnd.graphviz"
+            | "text/x-plantuml"
+            | "text/x-d2",
+            _,
+        ) => Some(DIAGRAM),
         ("text/plain" | "text/markdown" | "application/json" | "application/xml", _) => Some(WRITE),
         (_, Family::Audio | Family::Video) => Some(PLAYER),
         (_, Family::Document | Family::Text) => Some(WRITE),
@@ -110,6 +131,96 @@ mod tests {
         assert_eq!(system_default("application/x-executable"), None);
         assert_eq!(system_default("application/zip"), None);
         assert_eq!(system_default("nope/nope"), None);
+    }
+
+    #[test]
+    fn diagram_system_defaults() {
+        let diagram_mimes = [
+            "application/vnd.atrium.odiagram",
+            "application/vnd.atrium.ostencil",
+            "application/vnd.ms-visio.drawing.main+xml",
+            "application/vnd.ms-visio.stencil.main+xml",
+            "application/vnd.ms-visio.template.main+xml",
+            "application/vnd.ms-visio.drawing.macroenabled.main+xml",
+            "application/vnd.ms-visio.stencil.macroenabled.main+xml",
+            "application/vnd.ms-visio.template.macroenabled.main+xml",
+            "application/vnd.visio",
+            "application/vnd.visio.xml",
+            "application/vnd.oasis.opendocument.graphics",
+            "application/vnd.jgraph.mxfile",
+            "application/vnd.excalidraw+json",
+            "text/vnd.mermaid",
+            "text/vnd.graphviz",
+            "text/x-plantuml",
+            "text/x-d2",
+        ];
+        for mime in diagram_mimes {
+            assert_eq!(system_default(mime), Some(DIAGRAM), "expected DIAGRAM for {mime}");
+        }
+        // SVG stays routed to Navigator per opening-files.md D5.
+        assert_eq!(system_default("image/svg+xml"), Some(NAVIGATOR));
+        // Non-diagram Document types stay routed to Write.
+        assert_eq!(
+            system_default("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+            Some(WRITE)
+        );
+
+        // Every MIME type declared by atrium-diagram/atrium.toml routes to DIAGRAM.
+        let manifest_path = format!("{}/../../atrium-diagram/atrium.toml", env!("CARGO_MANIFEST_DIR"));
+        let text = fs::read_to_string(&manifest_path)
+            .unwrap_or_else(|e| panic!("read {manifest_path}: {e}"));
+        let manifest = portcullis_toml::Manifest::from_str(&text)
+            .unwrap_or_else(|e| panic!("parse {manifest_path}: {e:?}"));
+        assert_eq!(manifest.app.id, DIAGRAM);
+        let declared: Vec<&str> = manifest
+            .opens
+            .iter()
+            .flat_map(|o| o.types.iter().map(String::as_str))
+            .collect();
+        assert_eq!(declared.len(), diagram_mimes.len());
+        for mime in declared {
+            assert_eq!(
+                system_default(mime),
+                Some(DIAGRAM),
+                "manifest MIME {mime} must resolve to DIAGRAM"
+            );
+        }
+    }
+
+    #[test]
+    fn diagram_user_override_and_fallback() {
+        let mut d = Defaults::default();
+        let custom = "org.example.diagram-alt";
+        let both_installed = |a: &str| a == DIAGRAM || a == custom;
+
+        for mime in [
+            "application/vnd.atrium.odiagram",
+            "application/vnd.ms-visio.drawing.main+xml",
+            "application/vnd.excalidraw+json",
+            "text/vnd.mermaid",
+            "text/x-plantuml",
+            "text/x-d2",
+        ] {
+            assert_eq!(d.app_for(mime, both_installed).as_deref(), Some(DIAGRAM), "{mime}");
+            d.choose(mime, custom).unwrap();
+            assert_eq!(d.app_for(mime, both_installed).as_deref(), Some(custom), "{mime}");
+            // If the user-chosen app no longer declares the type, fall back to DIAGRAM.
+            assert_eq!(d.app_for(mime, |a| a == DIAGRAM).as_deref(), Some(DIAGRAM), "{mime}");
+            // If no app declares it, ask.
+            assert_eq!(d.app_for(mime, |_| false), None, "{mime}");
+        }
+
+        // image/svg+xml defaults to NAVIGATOR even if DIAGRAM also declares it,
+        // while still honoring an explicit user override.
+        assert_eq!(
+            d.app_for("image/svg+xml", |a| a == NAVIGATOR || a == DIAGRAM).as_deref(),
+            Some(NAVIGATOR)
+        );
+        d.choose("image/svg+xml", DIAGRAM).unwrap();
+        assert_eq!(
+            d.app_for("image/svg+xml", |a| a == NAVIGATOR || a == DIAGRAM).as_deref(),
+            Some(DIAGRAM)
+        );
     }
 
     #[test]

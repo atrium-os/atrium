@@ -68,15 +68,19 @@ fn sheets_and_slides_convert_in_a_worker_and_read_no_folders() {
 fn diagram_converts_in_a_worker_and_views_templates() {
     let m = load("atrium-diagram/atrium.toml");
     assert_eq!(m.app.id, "org.atrium.diagram");
+    assert_eq!(m.app.entry, "bin/atrium-diagram");
     assert_eq!(m.app.icon.as_deref(), Some("flow-arrow"));
+    assert_eq!(m.capabilities.graphics.as_deref(), Some("fresco"));
+    assert_eq!(m.capabilities.filesystem, None);
     assert_eq!(m.capabilities.removable_files, None);
+    assert_eq!(m.capabilities.home_files, None);
     assert_eq!(m.capabilities.network.as_ref().map(|n| n.mode()), Some(portcullis_toml::NetworkCap::None));
     assert_eq!(m.capabilities.clipboard, Some(true));
     assert_eq!(m.capabilities.open_uri, Some(true));
     assert_eq!(m.capabilities.embeds.as_deref(), Some(&["picker".to_string(), "print".to_string()][..]));
     assert!(m.workers.iter().any(|w| w.name == "convert" && w.entry == "bin/officina-convert"));
 
-    for edit_mime in [
+    let edit_mimes = [
         "application/vnd.atrium.odiagram",
         "application/vnd.atrium.ostencil",
         "application/vnd.ms-visio.drawing.main+xml",
@@ -85,23 +89,28 @@ fn diagram_converts_in_a_worker_and_views_templates() {
         "application/vnd.ms-visio.stencil.macroenabled.main+xml",
         "application/vnd.oasis.opendocument.graphics",
         "application/vnd.jgraph.mxfile",
-    ] {
-        assert!(
-            m.opens.iter().any(|o| o.mode == OpenMode::Edit && o.types.iter().any(|t| t == edit_mime)),
-            "expected edit MIME {edit_mime}"
-        );
+        "application/vnd.excalidraw+json",
+    ];
+    for edit_mime in edit_mimes {
+        assert_eq!(m.opens(edit_mime), Some(OpenMode::Edit), "expected edit MIME {edit_mime}");
     }
-    for view_mime in [
+    let view_mimes = [
         "application/vnd.ms-visio.template.main+xml",
         "application/vnd.ms-visio.template.macroenabled.main+xml",
         "application/vnd.visio",
         "application/vnd.visio.xml",
         "text/vnd.mermaid",
         "text/vnd.graphviz",
-    ] {
-        assert!(
-            m.opens.iter().any(|o| o.mode == OpenMode::View && o.types.iter().any(|t| t == view_mime)),
-            "expected view MIME {view_mime}"
-        );
+        "text/x-plantuml",
+        "text/x-d2",
+    ];
+    for view_mime in view_mimes {
+        assert_eq!(m.opens(view_mime), Some(OpenMode::View), "expected view MIME {view_mime}");
     }
+    let declared_edit: usize = m.opens.iter().filter(|o| o.mode == OpenMode::Edit).map(|o| o.types.len()).sum();
+    let declared_view: usize = m.opens.iter().filter(|o| o.mode == OpenMode::View).map(|o| o.types.len()).sum();
+    assert_eq!(declared_edit, edit_mimes.len());
+    assert_eq!(declared_view, view_mimes.len());
+    // SVG stays routed to Navigator (opening-files.md D5), not Diagram.
+    assert_eq!(m.opens("image/svg+xml"), None);
 }
