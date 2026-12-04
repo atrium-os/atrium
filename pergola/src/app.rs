@@ -91,6 +91,10 @@ pub struct App<V: View> {
     slot_changes: Vec<(crate::slot::SlotKey, Option<crate::geom::Rect>)>,
     /// Menus open as pop-up windows (set by `Window`).
     popups: bool,
+    /// Viewport bounds in logical points (set by `Window` or headless tests).
+    viewport: Option<crate::geom::Size>,
+    /// Last completed click `(node, point, time_ms)` for double-click detection.
+    last_click: Option<(NodeId, crate::geom::Point, f64)>,
     /// What the inspector outlines, and the nodes drawn for it, which are
     /// not the app's (dev builds; [`crate::inspect`]).
     #[cfg(debug_assertions)]
@@ -145,6 +149,8 @@ impl<V: View> App<V> {
             slots: Default::default(),
             slot_changes: Vec::new(),
             popups: false,
+            viewport: None,
+            last_click: None,
             #[cfg(debug_assertions)]
             marks: Default::default(),
             #[cfg(debug_assertions)]
@@ -198,6 +204,19 @@ impl<V: View> App<V> {
     /// Set the app clock (ms). Input and frames are stamped with it.
     pub fn set_time(&mut self, ms: f64) { self.now_ms = ms; }
     pub fn time(&self) -> f64 { self.now_ms }
+
+    /// Set the window viewport size (logical points), used to clamp overlays
+    /// such as tooltips inside the visible screen area.
+    pub fn set_viewport(&mut self, size: crate::geom::Size) {
+        let next = (size.w > 0.0 && size.h > 0.0).then_some(size);
+        if self.viewport != next {
+            self.viewport = next;
+            self.touch();
+        }
+    }
+
+    /// The current viewport size, if known.
+    pub fn viewport(&self) -> Option<crate::geom::Size> { self.viewport }
 
     /// Whether something is moving (a fling, an eased jump, a zoom
     /// settling): the loop should call [`App::frame`] every vsync.
@@ -317,6 +336,7 @@ impl<V: View> App<V> {
             focus_visible: self.focus_visible,
             tip: self.tip,
             popups: self.popups,
+            viewport: self.viewport,
         };
         // Where each scroll view's reader is, to keep it across a reflow.
         let anchors = crate::widgets::scroll_view::anchors(
@@ -560,7 +580,7 @@ impl<V: View> App<V> {
                 // field's text) must still target the interactive parent that holds
                 // the handler. Press-tracking uses the nearest on_click ancestor;
                 // focus uses the nearest focusable ancestor.
-                self.pending_press = hit.and_then(|id| self.bubble_to(id, |h| h.on_click.is_some()));
+                self.pending_press = hit.and_then(|id| self.bubble_to(id, |h| h.on_click.is_some() || h.on_double_click.is_some()));
                 self.press_activation = crate::clipboard::current_activation();
                 self.dragging = hit.and_then(|id| self.bubble_to(id, |h| h.on_drag.is_some()));
                 if let Some(d) = self.dragging {
@@ -592,18 +612,42 @@ impl<V: View> App<V> {
                     }
                 }
                 let target = hit_test(&self.prev_tree, *at)
-                    .and_then(|id| self.bubble_to(id, |h| h.on_click.is_some()));
+                    .and_then(|id| self.bubble_to(id, |h| h.on_click.is_some() || h.on_double_click.is_some()));
                 if let (Some(pressed), Some(up)) = (self.pending_press, target) {
                     if pressed == up {
+                        let activation = crate::clipboard::current_activation().or(self.press_activation);
                         if let Some(h) = self.interactions.get(pressed) {
                             if let Some(cb) = &h.on_click {
-                                match crate::clipboard::current_activation().or(self.press_activation) {
+                                match activation {
                                     Some(t) => crate::clipboard::with_activation(Some(t), cb),
                                     None => cb(),
                                 }
                             }
                         }
+                        let is_double = self.last_click.is_some_and(|(prev_id, prev_at, prev_ms)| {
+                            prev_id == pressed
+                                && self.now_ms >= prev_ms
+                                && (self.now_ms - prev_ms) <= DOUBLE_CLICK_MS
+                                && (at.x - prev_at.x).hypot(at.y - prev_at.y) <= DOUBLE_CLICK_DIST
+                        });
+                        if is_double {
+                            self.last_click = None;
+                            if let Some(dbl_id) = self.bubble_to(pressed, |h| h.on_double_click.is_some()) {
+                                if let Some(cb) = self.interactions.get(dbl_id).and_then(|h| h.on_double_click.as_ref()) {
+                                    match activation {
+                                        Some(t) => crate::clipboard::with_activation(Some(t), cb),
+                                        None => cb(),
+                                    }
+                                }
+                            }
+                        } else {
+                            self.last_click = Some((pressed, *at, self.now_ms));
+                        }
+                    } else {
+                        self.last_click = None;
                     }
+                } else {
+                    self.last_click = None;
                 }
                 self.pending_press = None;
                 self.press_activation = None;
@@ -638,7 +682,7 @@ impl<V: View> App<V> {
                 // Hover target = nearest interactive ancestor (clickable
                 // or focusable) under the pointer.
                 let hover = hit_test(&self.prev_tree, *at)
-                    .and_then(|id| self.bubble_to(id, |h| h.on_click.is_some() || h.focusable || h.tooltip));
+                    .and_then(|id| self.bubble_to(id, |h| h.on_click.is_some() || h.on_double_click.is_some() || h.focusable || h.tooltip));
                 if self.hovered != hover {
                     self.hovered = hover;
                     self.hover_since = self.now_ms;
@@ -739,6 +783,10 @@ impl<V: View> App<V> {
 pub const TOOLTIP_DELAY_MS: f64 = 500.0;
 /// After one closes, the next opens at once for this long.
 pub const TOOLTIP_WARM_MS: f64 = 300.0;
+/// Maximum interval between two clicks on the same node to fire `on_double_click`.
+pub const DOUBLE_CLICK_MS: f64 = 350.0;
+/// Maximum pointer movement (logical px) between two clicks of a double-click.
+pub const DOUBLE_CLICK_DIST: f32 = 4.0;
 
 fn is_scroll_key(key: Key, chars: &str, m: &crate::event::Modifiers) -> bool {
     match key {
@@ -1081,5 +1129,125 @@ mod tests {
         app.tick();
         assert_eq!(tip_text(&app), None);
         assert_eq!(app.wake_at(), None);
+    }
+
+    #[test]
+    fn tooltip_clamps_horizontally_and_flips_above_bottom_edge() {
+        struct EdgeButtons;
+        impl View for EdgeButtons {
+            fn render(&self, ctx: &mut Ctx) {
+                // Full-screen root container (tests headless root-bounds fallback too).
+                ctx.add(Node::Rect {
+                    rect: Rect::new(0.0, 0.0, 400.0, 300.0),
+                    fill: Color::TRANSPARENT,
+                    radius: 0.0,
+                });
+                // Left edge button
+                crate::widgets::Button::ghost("L").at(2.0, 10.0).width(24.0).tooltip("Left edge tooltip text").on_click(|| {}).render(ctx);
+                // Right edge button
+                crate::widgets::Button::ghost("R").at(374.0, 10.0).width(24.0).tooltip("Right edge tooltip text").on_click(|| {}).render(ctx);
+                // Bottom edge button
+                crate::widgets::Button::ghost("B").at(180.0, 272.0).width(40.0).tooltip("Bottom edge tooltip").on_click(|| {}).render(ctx);
+            }
+        }
+        let find_tip_rect = |app: &App<EdgeButtons>, label: &str| -> Rect {
+            let text_id = app.tree().iter().find_map(|(id, n)| match n {
+                Node::Text { content, .. } if content == label => Some(id),
+                _ => None,
+            }).expect("tooltip text should be present");
+            let bg_id = app.tree().parent_of(text_id).expect("tooltip text has bg parent");
+            app.tree().get(bg_id).unwrap().rect()
+        };
+
+        let mut app = App::new(EdgeButtons);
+        app.set_viewport(crate::geom::Size::new(400.0, 300.0));
+        app.tick();
+
+        // Left edge: clamped >= 4.0
+        app.set_time(0.0);
+        app.handle_event(Event::PointerMove { at: crate::geom::Point::new(14.0, 20.0) });
+        app.set_time(600.0);
+        app.tick();
+        let left_r = find_tip_rect(&app, "Left edge tooltip text");
+        assert!(left_r.x() >= 4.0, "left tooltip must stay >= 4px: {left_r:?}");
+
+        // Right edge: right bound <= 396.0
+        app.set_time(650.0);
+        app.handle_event(Event::PointerMove { at: crate::geom::Point::new(386.0, 20.0) });
+        app.tick();
+        let right_r = find_tip_rect(&app, "Right edge tooltip text");
+        assert!(right_r.x() + right_r.w() <= 396.01, "right tooltip must stay inside viewport: {right_r:?}");
+
+        // Bottom edge: flips above anchor (y + h <= 272.0)
+        app.set_time(700.0);
+        app.handle_event(Event::PointerMove { at: crate::geom::Point::new(200.0, 285.0) });
+        app.tick();
+        let bot_r = find_tip_rect(&app, "Bottom edge tooltip");
+        assert!(bot_r.y() + bot_r.h() <= 272.0, "bottom tooltip must flip above anchor: {bot_r:?}");
+        assert!(bot_r.y() >= 4.0, "flipped tooltip must stay >= 4px: {bot_r:?}");
+
+        // Without explicit set_viewport, headless root bounds (400x300) still clamp & flip.
+        let mut headless = App::new(EdgeButtons);
+        headless.tick();
+        headless.set_time(0.0);
+        headless.handle_event(Event::PointerMove { at: crate::geom::Point::new(200.0, 285.0) });
+        headless.set_time(600.0);
+        headless.tick();
+        let bot_headless = find_tip_rect(&headless, "Bottom edge tooltip");
+        assert!(bot_headless.y() + bot_headless.h() <= 272.0, "headless fallback must flip above anchor: {bot_headless:?}");
+    }
+
+    #[test]
+    fn double_click_enforces_time_distance_and_pair_reset() {
+        use std::sync::atomic::AtomicUsize;
+        struct DblTarget {
+            clicks: Arc<AtomicUsize>,
+            dbls: Arc<AtomicUsize>,
+        }
+        impl View for DblTarget {
+            fn render(&self, ctx: &mut Ctx) {
+                let id = ctx.add(Node::Rect {
+                    rect: Rect::new(0.0, 0.0, 100.0, 40.0),
+                    fill: Color::rgba(0.5, 0.5, 0.5, 1.0),
+                    radius: 0.0,
+                });
+                let c = self.clicks.clone();
+                let d = self.dbls.clone();
+                ctx.on_click(id, move || { c.fetch_add(1, Ordering::SeqCst); });
+                ctx.on_double_click(id, move || { d.fetch_add(1, Ordering::SeqCst); });
+            }
+        }
+        let clicks = Arc::new(AtomicUsize::new(0));
+        let dbls = Arc::new(AtomicUsize::new(0));
+        let mut app = App::new(DblTarget { clicks: clicks.clone(), dbls: dbls.clone() });
+        app.tick();
+
+        let do_click = |app: &mut App<DblTarget>, t: f64, x: f32, y: f32| {
+            app.set_time(t);
+            app.handle_event(Event::PointerDown { at: crate::geom::Point::new(x, y) });
+            app.handle_event(Event::PointerUp { at: crate::geom::Point::new(x, y) });
+        };
+
+        // Two clicks within 350ms and <= 4px -> 1 double click.
+        do_click(&mut app, 100.0, 20.0, 20.0);
+        do_click(&mut app, 300.0, 22.0, 22.0);
+        assert_eq!(clicks.load(Ordering::SeqCst), 2);
+        assert_eq!(dbls.load(Ordering::SeqCst), 1);
+
+        // Immediate 3rd click starts a fresh pair (does NOT fire a 2nd double click).
+        do_click(&mut app, 400.0, 22.0, 22.0);
+        assert_eq!(dbls.load(Ordering::SeqCst), 1);
+
+        // Next click > 350ms later -> not a double click.
+        do_click(&mut app, 800.0, 22.0, 22.0);
+        assert_eq!(dbls.load(Ordering::SeqCst), 1);
+
+        // Next click within 350ms but > 4px away -> not a double click.
+        do_click(&mut app, 900.0, 30.0, 22.0);
+        assert_eq!(dbls.load(Ordering::SeqCst), 1);
+
+        // Next click within 350ms and <= 4px from (30, 22) -> fires 2nd double click.
+        do_click(&mut app, 1250.0, 30.0, 25.0);
+        assert_eq!(dbls.load(Ordering::SeqCst), 2);
     }
 }

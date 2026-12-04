@@ -83,3 +83,444 @@ pub const GEAR: char = '\u{e270}';
 pub const ARROW_CLOCKWISE: char = '\u{e036}';
 pub const GLOBE: char = '\u{e288}';
 pub const KEY: char = '\u{e2d6}';
+
+// Officina & general desktop chrome (docs/spec/officina-ui.md §4.1).
+// File, clipboard & history.
+pub const FLOPPY_DISK: char = '\u{e248}';
+pub const FILE_PLUS: char = '\u{e236}';
+pub const EXPORT: char = '\u{eaf0}';
+pub const PRINTER: char = '\u{e3dc}';
+pub const ARROW_COUNTER_CLOCKWISE: char = '\u{e038}';
+pub const ARROW_U_UP_LEFT: char = '\u{e08a}';
+pub const ARROW_U_UP_RIGHT: char = '\u{e08c}';
+pub const SCISSORS: char = '\u{eae0}';
+pub const COPY: char = '\u{e1ca}';
+pub const CLIPBOARD_TEXT: char = '\u{e198}';
+pub const PAINT_ROLLER: char = '\u{e6f4}';
+pub const ERASER: char = '\u{e21e}';
+pub const DOWNLOAD_SIMPLE: char = '\u{e20c}';
+pub const UPLOAD_SIMPLE: char = '\u{e4c0}';
+pub const CLOCK_COUNTER_CLOCKWISE: char = '\u{e1a0}';
+
+// Text & paragraph formatting.
+pub const TEXT_B: char = '\u{e5be}';
+pub const TEXT_ITALIC: char = '\u{e5c0}';
+pub const TEXT_UNDERLINE: char = '\u{e5c4}';
+pub const TEXT_STRIKETHROUGH: char = '\u{e5c2}';
+pub const TEXT_SUBSCRIPT: char = '\u{ec98}';
+pub const TEXT_SUPERSCRIPT: char = '\u{ec9a}';
+pub const TEXT_AA: char = '\u{e6ee}';
+pub const TEXT_A_UNDERLINE: char = '\u{ed34}';
+pub const HIGHLIGHTER: char = '\u{ec76}';
+pub const TEXT_ALIGN_LEFT: char = '\u{e484}';
+pub const TEXT_ALIGN_CENTER: char = '\u{e480}';
+pub const TEXT_ALIGN_RIGHT: char = '\u{e486}';
+pub const TEXT_ALIGN_JUSTIFY: char = '\u{e482}';
+pub const LIST_BULLETS: char = '\u{e2f2}';
+pub const LIST_NUMBERS: char = '\u{e2f6}';
+pub const LIST_DASHES: char = '\u{e2f4}';
+pub const TEXT_INDENT: char = '\u{ea1e}';
+pub const TEXT_OUTDENT: char = '\u{ea1c}';
+pub const TEXT_T: char = '\u{e48a}';
+pub const TEXT_COLUMNS: char = '\u{ec96}';
+pub const PARAGRAPH: char = '\u{e960}';
+pub const TEXT_H_ONE: char = '\u{e6bc}';
+pub const TEXT_H_TWO: char = '\u{e6be}';
+pub const TEXT_H_THREE: char = '\u{e6c0}';
+pub const ARROWS_VERTICAL: char = '\u{eb04}';
+pub const ARROWS_HORIZONTAL: char = '\u{eb06}';
+
+// Color & fill.
+pub const PAINT_BUCKET: char = '\u{e392}';
+pub const DROP: char = '\u{e210}';
+pub const EYEDROPPER: char = '\u{e568}';
+pub const PALETTE: char = '\u{e6c8}';
+pub const SWATCHES: char = '\u{e5b8}';
+
+// Sheets, tables & data.
+pub const TABLE: char = '\u{e476}';
+pub const CURRENCY_DOLLAR: char = '\u{e550}';
+pub const PERCENT: char = '\u{e3b6}';
+pub const HASH: char = '\u{e2a2}';
+pub const FUNCTION: char = '\u{ebe4}';
+pub const SIGMA: char = '\u{eab8}';
+pub const MATH_OPERATIONS: char = '\u{e31e}';
+pub const SORT_ASCENDING: char = '\u{e444}';
+pub const SORT_DESCENDING: char = '\u{e446}';
+pub const FUNNEL: char = '\u{e266}';
+pub const GRID_FOUR: char = '\u{e296}';
+pub const GRID_NINE: char = '\u{ec8c}';
+pub const ROWS: char = '\u{e5a2}';
+pub const COLUMNS: char = '\u{e546}';
+pub const ARROWS_MERGE: char = '\u{ed3e}';
+pub const ARROWS_SPLIT: char = '\u{ed3c}';
+pub const SQUARE_SPLIT_HORIZONTAL: char = '\u{e870}';
+pub const SQUARE_SPLIT_VERTICAL: char = '\u{e874}';
+pub const CHART_BAR: char = '\u{e150}';
+pub const CHART_LINE: char = '\u{e154}';
+pub const CHART_PIE: char = '\u{e158}';
+pub const CHART_SCATTER: char = '\u{eaac}';
+pub const CHECK_SQUARE: char = '\u{e186}';
+pub const SNOWFLAKE: char = '\u{e5aa}';
+pub const LOCK_KEY: char = '\u{e2fe}';
+pub const LOCK_SIMPLE_OPEN: char = '\u{e30a}';
+
+// Shapes, drawing & connectors.
+pub const CURSOR: char = '\u{e1dc}';
+pub const LINE_SEGMENT: char = '\u{e6d2}';
+pub const FLOW_ARROW: char = '\u{e6ec}';
+pub const SHARE_NETWORK: char = '\u{e408}';
+pub const PEN_NIB: char = '\u{e3ac}';
+pub const BEZIER_CURVE: char = '\u{eb00}';
+pub const RULER: char = '\u{e6b8}';
+pub const POLYGON: char = '\u{e6d0}';
+pub const VECTOR_TWO: char = '\u{ee64}';
+pub const RECTANGLE: char = '\u{e3f0}';
+pub const CIRCLE: char = '\u{e18a}';
+pub const DIAMOND: char = '\u{e1ec}';
+pub const TRIANGLE: char = '\u{e4b0}';
+pub const SHAPES: char = '\u{ec5e}';
+pub const TEXTBOX: char = '\u{eb0a}';
+
+// Arrange, align, boolean ops & layers.
+pub const ALIGN_LEFT: char = '\u{e50e}';
+pub const ALIGN_CENTER_HORIZONTAL: char = '\u{e50a}';
+pub const ALIGN_RIGHT: char = '\u{e510}';
+pub const ALIGN_TOP: char = '\u{e512}';
+pub const ALIGN_CENTER_VERTICAL: char = '\u{e50c}';
+pub const ALIGN_BOTTOM: char = '\u{e506}';
+pub const ARROWS_OUT_LINE_HORIZONTAL: char = '\u{e534}';
+pub const ARROWS_OUT_LINE_VERTICAL: char = '\u{e536}';
+pub const SELECTION: char = '\u{e69a}';
+pub const SELECTION_PLUS: char = '\u{e69c}';
+pub const SELECTION_SLASH: char = '\u{e69e}';
+pub const SELECTION_FOREGROUND: char = '\u{eaf6}';
+pub const SELECTION_BACKGROUND: char = '\u{eaf8}';
+pub const UNITE: char = '\u{e87e}';
+pub const SUBTRACT: char = '\u{ebd6}';
+pub const INTERSECT: char = '\u{e2d2}';
+pub const EXCLUDE: char = '\u{e882}';
+pub const STACK: char = '\u{e466}';
+pub const FLIP_HORIZONTAL: char = '\u{ed6a}';
+pub const FLIP_VERTICAL: char = '\u{ed6c}';
+pub const ARROWS_CLOCKWISE: char = '\u{e094}';
+
+// Slides, review, view & chrome.
+pub const SLIDESHOW: char = '\u{ed32}';
+pub const PRESENTATION_CHART: char = '\u{e656}';
+pub const MAGIC_WAND: char = '\u{e6b6}';
+pub const SPARKLE: char = '\u{e6a2}';
+pub const EYE: char = '\u{e220}';
+pub const EYE_SLASH: char = '\u{e224}';
+pub const MAGNET: char = '\u{e680}';
+pub const MAP_TRIFOLD: char = '\u{e31a}';
+pub const CHAT_TEXT: char = '\u{e17a}';
+pub const LINK: char = '\u{e2e2}';
+pub const BOOKMARK_SIMPLE: char = '\u{e0ea}';
+pub const NOTE_PENCIL: char = '\u{e34c}';
+pub const GIT_DIFF: char = '\u{e27c}';
+pub const BOOK_OPEN: char = '\u{e0e6}';
+pub const QUESTION: char = '\u{e3e8}';
+pub const INFO: char = '\u{e2ce}';
+
+// Navigation, zoom & controls.
+pub const CARET_UP: char = '\u{e13c}';
+pub const CARET_LEFT: char = '\u{e138}';
+pub const MINUS: char = '\u{e32a}';
+pub const CHECK: char = '\u{e182}';
+pub const CORNERS_OUT: char = '\u{e1d0}';
+pub const CORNERS_IN: char = '\u{e1ce}';
+pub const ARROWS_IN_SIMPLE: char = '\u{e09e}';
+pub const MAGNIFYING_GLASS_PLUS: char = '\u{e310}';
+pub const MAGNIFYING_GLASS_MINUS: char = '\u{e30e}';
+pub const DOTS_THREE_VERTICAL: char = '\u{e208}';
+pub const SLIDERS_HORIZONTAL: char = '\u{e434}';
+pub const ARROW_UP: char = '\u{e08e}';
+pub const ARROW_DOWN: char = '\u{e03e}';
+pub const ARROW_LEFT: char = '\u{e058}';
+pub const ARROW_RIGHT: char = '\u{e06c}';
+
+/// Every Phosphor Regular icon exported by this module, verified by unit tests
+/// against `fonts/phosphor/Phosphor.ttf`'s `cmap` table.
+pub const ALL: &[(&str, char)] = &[
+    ("CODE", CODE),
+    ("DOTS_THREE", DOTS_THREE),
+    ("TERMINAL_WINDOW", TERMINAL_WINDOW),
+    ("FILES", FILES),
+    ("COMPASS", COMPASS),
+    ("STACK_SIMPLE", STACK_SIMPLE),
+    ("BELL", BELL),
+    ("PLAY", PLAY),
+    ("PAUSE", PAUSE),
+    ("MUSIC_NOTE_SIMPLE", MUSIC_NOTE_SIMPLE),
+    ("LOCK_SIMPLE", LOCK_SIMPLE),
+    ("PULSE", PULSE),
+    ("SUN", SUN),
+    ("MOON", MOON),
+    ("SPEAKER_SIMPLE_HIGH", SPEAKER_SIMPLE_HIGH),
+    ("SPEAKER_SIMPLE_X", SPEAKER_SIMPLE_X),
+    ("SPEAKER_HIGH", SPEAKER_HIGH),
+    ("SPEAKER_X", SPEAKER_X),
+    ("BROADCAST", BROADCAST),
+    ("WIFI_HIGH", WIFI_HIGH),
+    ("WIFI_MEDIUM", WIFI_MEDIUM),
+    ("WIFI_LOW", WIFI_LOW),
+    ("WIFI_NONE", WIFI_NONE),
+    ("WIFI_SLASH", WIFI_SLASH),
+    ("WIFI_X", WIFI_X),
+    ("PLUGS_CONNECTED", PLUGS_CONNECTED),
+    ("GLOBE_X", GLOBE_X),
+    ("BATTERY_CHARGING", BATTERY_CHARGING),
+    ("ARROWS_OUT_SIMPLE", ARROWS_OUT_SIMPLE),
+    ("TRAY_ARROW_DOWN", TRAY_ARROW_DOWN),
+    ("SIDEBAR_SIMPLE", SIDEBAR_SIMPLE),
+    ("SEAL_CHECK", SEAL_CHECK),
+    ("PROHIBIT", PROHIBIT),
+    ("PENCIL_SIMPLE", PENCIL_SIMPLE),
+    ("TRASH_SIMPLE", TRASH_SIMPLE),
+    ("MAGNIFYING_GLASS", MAGNIFYING_GLASS),
+    ("CAMERA", CAMERA),
+    ("PLUS", PLUS),
+    ("X", X),
+    ("MEGAPHONE_SIMPLE", MEGAPHONE_SIMPLE),
+    ("CLIPBOARD", CLIPBOARD),
+    ("CHECK_CIRCLE", CHECK_CIRCLE),
+    ("PACKAGE", PACKAGE),
+    ("FOLDER", FOLDER),
+    ("FOLDER_OPEN", FOLDER_OPEN),
+    ("PAINT_BRUSH_BROAD", PAINT_BRUSH_BROAD),
+    ("GRAPH", GRAPH),
+    ("SQUARES_FOUR", SQUARES_FOUR),
+    ("HAMMER", HAMMER),
+    ("IMAGE", IMAGE),
+    ("FILE_PDF", FILE_PDF),
+    ("CLOCK", CLOCK),
+    ("SLIDERS", SLIDERS),
+    ("GAME_CONTROLLER", GAME_CONTROLLER),
+    ("USB", USB),
+    ("MONITOR", MONITOR),
+    ("BLUETOOTH", BLUETOOTH),
+    ("BLUETOOTH_SLASH", BLUETOOTH_SLASH),
+    ("EJECT", EJECT),
+    ("CARET_DOWN", CARET_DOWN),
+    ("CARET_RIGHT", CARET_RIGHT),
+    ("USERS", USERS),
+    ("FILE", FILE),
+    ("FILE_TEXT", FILE_TEXT),
+    ("FLASK", FLASK),
+    ("BUG", BUG),
+    ("LIGHTNING", LIGHTNING),
+    ("GIT_BRANCH", GIT_BRANCH),
+    ("PUZZLE_PIECE", PUZZLE_PIECE),
+    ("SHIELD_CHECK", SHIELD_CHECK),
+    ("WARNING", WARNING),
+    ("WARNING_OCTAGON", WARNING_OCTAGON),
+    ("GEAR", GEAR),
+    ("ARROW_CLOCKWISE", ARROW_CLOCKWISE),
+    ("GLOBE", GLOBE),
+    ("KEY", KEY),
+    ("FLOPPY_DISK", FLOPPY_DISK),
+    ("FILE_PLUS", FILE_PLUS),
+    ("EXPORT", EXPORT),
+    ("PRINTER", PRINTER),
+    ("ARROW_COUNTER_CLOCKWISE", ARROW_COUNTER_CLOCKWISE),
+    ("ARROW_U_UP_LEFT", ARROW_U_UP_LEFT),
+    ("ARROW_U_UP_RIGHT", ARROW_U_UP_RIGHT),
+    ("SCISSORS", SCISSORS),
+    ("COPY", COPY),
+    ("CLIPBOARD_TEXT", CLIPBOARD_TEXT),
+    ("PAINT_ROLLER", PAINT_ROLLER),
+    ("ERASER", ERASER),
+    ("DOWNLOAD_SIMPLE", DOWNLOAD_SIMPLE),
+    ("UPLOAD_SIMPLE", UPLOAD_SIMPLE),
+    ("CLOCK_COUNTER_CLOCKWISE", CLOCK_COUNTER_CLOCKWISE),
+    ("TEXT_B", TEXT_B),
+    ("TEXT_ITALIC", TEXT_ITALIC),
+    ("TEXT_UNDERLINE", TEXT_UNDERLINE),
+    ("TEXT_STRIKETHROUGH", TEXT_STRIKETHROUGH),
+    ("TEXT_SUBSCRIPT", TEXT_SUBSCRIPT),
+    ("TEXT_SUPERSCRIPT", TEXT_SUPERSCRIPT),
+    ("TEXT_AA", TEXT_AA),
+    ("TEXT_A_UNDERLINE", TEXT_A_UNDERLINE),
+    ("HIGHLIGHTER", HIGHLIGHTER),
+    ("TEXT_ALIGN_LEFT", TEXT_ALIGN_LEFT),
+    ("TEXT_ALIGN_CENTER", TEXT_ALIGN_CENTER),
+    ("TEXT_ALIGN_RIGHT", TEXT_ALIGN_RIGHT),
+    ("TEXT_ALIGN_JUSTIFY", TEXT_ALIGN_JUSTIFY),
+    ("LIST_BULLETS", LIST_BULLETS),
+    ("LIST_NUMBERS", LIST_NUMBERS),
+    ("LIST_DASHES", LIST_DASHES),
+    ("TEXT_INDENT", TEXT_INDENT),
+    ("TEXT_OUTDENT", TEXT_OUTDENT),
+    ("TEXT_T", TEXT_T),
+    ("TEXT_COLUMNS", TEXT_COLUMNS),
+    ("PARAGRAPH", PARAGRAPH),
+    ("TEXT_H_ONE", TEXT_H_ONE),
+    ("TEXT_H_TWO", TEXT_H_TWO),
+    ("TEXT_H_THREE", TEXT_H_THREE),
+    ("ARROWS_VERTICAL", ARROWS_VERTICAL),
+    ("ARROWS_HORIZONTAL", ARROWS_HORIZONTAL),
+    ("PAINT_BUCKET", PAINT_BUCKET),
+    ("DROP", DROP),
+    ("EYEDROPPER", EYEDROPPER),
+    ("PALETTE", PALETTE),
+    ("SWATCHES", SWATCHES),
+    ("TABLE", TABLE),
+    ("CURRENCY_DOLLAR", CURRENCY_DOLLAR),
+    ("PERCENT", PERCENT),
+    ("HASH", HASH),
+    ("FUNCTION", FUNCTION),
+    ("SIGMA", SIGMA),
+    ("MATH_OPERATIONS", MATH_OPERATIONS),
+    ("SORT_ASCENDING", SORT_ASCENDING),
+    ("SORT_DESCENDING", SORT_DESCENDING),
+    ("FUNNEL", FUNNEL),
+    ("GRID_FOUR", GRID_FOUR),
+    ("GRID_NINE", GRID_NINE),
+    ("ROWS", ROWS),
+    ("COLUMNS", COLUMNS),
+    ("ARROWS_MERGE", ARROWS_MERGE),
+    ("ARROWS_SPLIT", ARROWS_SPLIT),
+    ("SQUARE_SPLIT_HORIZONTAL", SQUARE_SPLIT_HORIZONTAL),
+    ("SQUARE_SPLIT_VERTICAL", SQUARE_SPLIT_VERTICAL),
+    ("CHART_BAR", CHART_BAR),
+    ("CHART_LINE", CHART_LINE),
+    ("CHART_PIE", CHART_PIE),
+    ("CHART_SCATTER", CHART_SCATTER),
+    ("CHECK_SQUARE", CHECK_SQUARE),
+    ("SNOWFLAKE", SNOWFLAKE),
+    ("LOCK_KEY", LOCK_KEY),
+    ("LOCK_SIMPLE_OPEN", LOCK_SIMPLE_OPEN),
+    ("CURSOR", CURSOR),
+    ("LINE_SEGMENT", LINE_SEGMENT),
+    ("FLOW_ARROW", FLOW_ARROW),
+    ("SHARE_NETWORK", SHARE_NETWORK),
+    ("PEN_NIB", PEN_NIB),
+    ("BEZIER_CURVE", BEZIER_CURVE),
+    ("RULER", RULER),
+    ("POLYGON", POLYGON),
+    ("VECTOR_TWO", VECTOR_TWO),
+    ("RECTANGLE", RECTANGLE),
+    ("CIRCLE", CIRCLE),
+    ("DIAMOND", DIAMOND),
+    ("TRIANGLE", TRIANGLE),
+    ("SHAPES", SHAPES),
+    ("TEXTBOX", TEXTBOX),
+    ("ALIGN_LEFT", ALIGN_LEFT),
+    ("ALIGN_CENTER_HORIZONTAL", ALIGN_CENTER_HORIZONTAL),
+    ("ALIGN_RIGHT", ALIGN_RIGHT),
+    ("ALIGN_TOP", ALIGN_TOP),
+    ("ALIGN_CENTER_VERTICAL", ALIGN_CENTER_VERTICAL),
+    ("ALIGN_BOTTOM", ALIGN_BOTTOM),
+    ("ARROWS_OUT_LINE_HORIZONTAL", ARROWS_OUT_LINE_HORIZONTAL),
+    ("ARROWS_OUT_LINE_VERTICAL", ARROWS_OUT_LINE_VERTICAL),
+    ("SELECTION", SELECTION),
+    ("SELECTION_PLUS", SELECTION_PLUS),
+    ("SELECTION_SLASH", SELECTION_SLASH),
+    ("SELECTION_FOREGROUND", SELECTION_FOREGROUND),
+    ("SELECTION_BACKGROUND", SELECTION_BACKGROUND),
+    ("UNITE", UNITE),
+    ("SUBTRACT", SUBTRACT),
+    ("INTERSECT", INTERSECT),
+    ("EXCLUDE", EXCLUDE),
+    ("STACK", STACK),
+    ("FLIP_HORIZONTAL", FLIP_HORIZONTAL),
+    ("FLIP_VERTICAL", FLIP_VERTICAL),
+    ("ARROWS_CLOCKWISE", ARROWS_CLOCKWISE),
+    ("SLIDESHOW", SLIDESHOW),
+    ("PRESENTATION_CHART", PRESENTATION_CHART),
+    ("MAGIC_WAND", MAGIC_WAND),
+    ("SPARKLE", SPARKLE),
+    ("EYE", EYE),
+    ("EYE_SLASH", EYE_SLASH),
+    ("MAGNET", MAGNET),
+    ("MAP_TRIFOLD", MAP_TRIFOLD),
+    ("CHAT_TEXT", CHAT_TEXT),
+    ("LINK", LINK),
+    ("BOOKMARK_SIMPLE", BOOKMARK_SIMPLE),
+    ("NOTE_PENCIL", NOTE_PENCIL),
+    ("GIT_DIFF", GIT_DIFF),
+    ("BOOK_OPEN", BOOK_OPEN),
+    ("QUESTION", QUESTION),
+    ("INFO", INFO),
+    ("CARET_UP", CARET_UP),
+    ("CARET_LEFT", CARET_LEFT),
+    ("MINUS", MINUS),
+    ("CHECK", CHECK),
+    ("CORNERS_OUT", CORNERS_OUT),
+    ("CORNERS_IN", CORNERS_IN),
+    ("ARROWS_IN_SIMPLE", ARROWS_IN_SIMPLE),
+    ("MAGNIFYING_GLASS_PLUS", MAGNIFYING_GLASS_PLUS),
+    ("MAGNIFYING_GLASS_MINUS", MAGNIFYING_GLASS_MINUS),
+    ("DOTS_THREE_VERTICAL", DOTS_THREE_VERTICAL),
+    ("SLIDERS_HORIZONTAL", SLIDERS_HORIZONTAL),
+    ("ARROW_UP", ARROW_UP),
+    ("ARROW_DOWN", ARROW_DOWN),
+    ("ARROW_LEFT", ARROW_LEFT),
+    ("ARROW_RIGHT", ARROW_RIGHT),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::ALL;
+    use std::collections::HashMap;
+    use std::path::Path;
+
+    #[test]
+    fn all_icons_exist_in_phosphor_ttf_cmap_without_duplicates() {
+        let font_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fonts/phosphor/Phosphor.ttf");
+        let bytes = std::fs::read(&font_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", font_path.display()));
+        let font = swash::FontRef::from_index(&bytes, 0)
+            .expect("Phosphor.ttf must parse as a valid font");
+        let cmap = font.charmap();
+
+        assert!(ALL.len() >= 180, "expected expanded office icon set, got {}", ALL.len());
+
+        let mut seen_cps: HashMap<char, &str> = HashMap::new();
+        let mut seen_names: HashMap<&str, char> = HashMap::new();
+        for &(name, ch) in ALL {
+            assert!(
+                ('\u{e000}'..='\u{f8ff}').contains(&ch),
+                "icon {name} (U+{:04X}) must lie in the Private Use Area",
+                ch as u32
+            );
+            let gid = cmap.map(ch);
+            assert_ne!(
+                gid, 0,
+                "icon {name} (U+{:04X}) is missing from Phosphor.ttf cmap (.notdef)",
+                ch as u32
+            );
+            if let Some(prev) = seen_cps.insert(ch, name) {
+                panic!("duplicate codepoint U+{:04X} for {prev} and {name}", ch as u32);
+            }
+            if let Some(prev) = seen_names.insert(name, ch) {
+                panic!("duplicate icon name {name} (U+{:04X} and U+{:04X})", prev as u32, ch as u32);
+            }
+        }
+
+        // Every `pub const NAME: char = ...;` in this source file must appear in `ALL`.
+        let src = include_str!("phosphor.rs");
+        let declared: Vec<&str> = src
+            .lines()
+            .filter_map(|line| {
+                let rest = line.trim().strip_prefix("pub const ")?;
+                let (name, ty) = rest.split_once(':')?;
+                ty.trim_start().starts_with("char").then_some(name.trim())
+            })
+            .collect();
+        for name in &declared {
+            assert!(
+                seen_names.contains_key(name),
+                "pub const {name}: char is declared in phosphor.rs but missing from phosphor::ALL"
+            );
+        }
+        assert_eq!(
+            declared.len(),
+            ALL.len(),
+            "phosphor::ALL length ({}) must match declared pub const chars ({})",
+            ALL.len(),
+            declared.len()
+        );
+    }
+}

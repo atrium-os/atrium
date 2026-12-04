@@ -50,6 +50,12 @@ pub struct Button {
     /// Drawn before the label (icon and label, centred together), from
     /// `font::ICONS` at the label's size.
     pub lead: Option<char>,
+    /// Toggled-on state (uses `accent_bg()` + `accent_fg()`).
+    pub active: bool,
+    /// When `false`, renders muted disabled visuals and suppresses clicks.
+    pub enabled: bool,
+    /// Explicit Phosphor glyph size (e.g. `14.0`, `16.0`, `20.0`).
+    pub icon_size: Option<f32>,
 }
 
 impl Button {
@@ -63,6 +69,9 @@ impl Button {
             retain_focus_on_press: false,
             icon: None,
             lead: None,
+            active: false,
+            enabled: true,
+            icon_size: None,
         }
     }
 
@@ -121,6 +130,47 @@ impl Button {
         self.rect.size.w = w;
         self
     }
+
+    pub fn height(mut self, h: f32) -> Self {
+        self.rect.size.h = h;
+        self
+    }
+
+    /// Compact button height (`size::button_height_compact()`, `24 pt` at 100%).
+    pub fn compact(mut self) -> Self {
+        self.rect.size.h = size::button_height_compact();
+        self
+    }
+
+    /// Toggled-on appearance (`accent_bg()` + `accent_fg()`).
+    pub fn active(mut self, on: bool) -> Self {
+        self.active = on;
+        self
+    }
+
+    /// Enable or disable interaction and muted disabled appearance.
+    pub fn enabled(mut self, on: bool) -> Self {
+        self.enabled = on;
+        self
+    }
+
+    /// Pin the icon glyph size (e.g. `14.0`, `16.0`, or `20.0` pt).
+    pub fn icon_size(mut self, sz: f32) -> Self {
+        self.icon_size = Some(sz);
+        self
+    }
+
+    pub(crate) fn is_compact(&self) -> bool {
+        self.rect.size.h > 0.0 && self.rect.size.h <= size::button_height_compact() + 1.0
+    }
+
+    pub(crate) fn label_font_size(&self) -> f32 {
+        if self.is_compact() { type_size::SM } else { type_size::MD }
+    }
+
+    pub(crate) fn resolved_icon_size(&self) -> f32 {
+        self.icon_size.unwrap_or_else(|| if self.is_compact() { 14.0 } else { type_size::MD })
+    }
 }
 
 impl View for Button {
@@ -172,8 +222,8 @@ impl Button {
             radius: (radius::SM - stroke::DEFAULT).max(0.0),
         });
 
-        let hovered = ctx.is_hovered(bg_id);
-        let pressed = ctx.is_pressed(bg_id);
+        let hovered = self.enabled && ctx.is_hovered(bg_id);
+        let pressed = self.enabled && ctx.is_pressed(bg_id);
 
         // Resolve per variant and state. Pressed beats hover. `body`
         // is the outer rect; `inner` is the 1px-inset fill Secondary
@@ -188,32 +238,56 @@ impl Button {
         } else {
             None
         };
-        let (body, inner, label_color) = match self.variant {
-            Variant::Primary => {
-                let fill = if pressed {
-                    theme.accent_fill_pressed()
-                } else if hovered {
-                    theme.accent_fill_hover()
-                } else {
-                    theme.accent_fill()
-                };
-                (fill, crate::Color::TRANSPARENT, theme.text_on_accent())
+        let (body, inner, label_color) = if !self.enabled {
+            match self.variant {
+                Variant::Primary | Variant::Destructive => {
+                    (theme.bg_surface(), crate::Color::TRANSPARENT, theme.text_disabled())
+                }
+                Variant::Secondary => {
+                    (theme.border_default(), theme.bg_surface(), theme.text_disabled())
+                }
+                Variant::Ghost => {
+                    (crate::Color::TRANSPARENT, crate::Color::TRANSPARENT, theme.text_disabled())
+                }
             }
-            Variant::Destructive => {
-                let base = crate::theme::palette::danger_500();
-                (overlay.map_or(base, |o| o.over(base)), crate::Color::TRANSPARENT, theme.text_on_accent())
-            }
-            Variant::Secondary => {
-                let base = theme.bg_elevated();
-                (theme.border_strong(), overlay.map_or(base, |o| o.over(base)), theme.text_primary())
-            }
-            Variant::Ghost => {
-                // Over whatever is behind it: the overlay alone.
-                (overlay.unwrap_or(crate::Color::TRANSPARENT), crate::Color::TRANSPARENT, theme.text_secondary())
+        } else {
+            match self.variant {
+                Variant::Primary => {
+                    let fill = if pressed {
+                        theme.accent_fill_pressed()
+                    } else if hovered {
+                        theme.accent_fill_hover()
+                    } else {
+                        theme.accent_fill()
+                    };
+                    (fill, crate::Color::TRANSPARENT, theme.text_on_accent())
+                }
+                Variant::Destructive => {
+                    let base = theme.danger_fill();
+                    (overlay.map_or(base, |o| o.over(base)), crate::Color::TRANSPARENT, theme.text_on_accent())
+                }
+                Variant::Secondary => {
+                    if self.active {
+                        let base = theme.accent_bg();
+                        (theme.accent_mark(), overlay.map_or(base, |o| o.over(base)), theme.accent_fg())
+                    } else {
+                        let base = theme.bg_elevated();
+                        (theme.border_strong(), overlay.map_or(base, |o| o.over(base)), theme.text_primary())
+                    }
+                }
+                Variant::Ghost => {
+                    if self.active {
+                        let base = theme.accent_bg();
+                        (overlay.map_or(base, |o| o.over(base)), crate::Color::TRANSPARENT, theme.accent_fg())
+                    } else {
+                        // Over whatever is behind it: the overlay alone.
+                        (overlay.unwrap_or(crate::Color::TRANSPARENT), crate::Color::TRANSPARENT, theme.text_secondary())
+                    }
+                }
             }
         };
 
-        if ctx.is_focus_visible(bg_id) {
+        if self.enabled && ctx.is_focus_visible(bg_id) {
             if let Some(Node::Rect { fill, .. }) = ctx.tree.get_mut(halo_id) {
                 *fill = theme.accent_bg();
             }
@@ -228,14 +302,13 @@ impl Button {
             *fill = inner;
         }
 
-        // Label centered on the rect — phase 5 places it at a
-        // hardcoded vertical center; full text metrics-aware
-        // placement comes when fresco-text shaping lands (phase 4.5).
-        let (content, family, weight) = match self.icon {
-            Some(ch) => (ch.to_string(), font::ICONS, Weight::Regular),
-            None => (self.label.clone(), font::SANS, Weight::Medium),
+        let icon_sz = self.resolved_icon_size();
+        let label_sz = self.label_font_size();
+        let (content, family, weight, text_sz) = match self.icon {
+            Some(ch) => (ch.to_string(), font::ICONS, Weight::Regular, icon_sz),
+            None => (self.label.clone(), font::SANS, Weight::Medium, label_sz),
         };
-        let style = TextStyle { family: family.into(), size: type_size::MD, weight, color: label_color };
+        let style = TextStyle { family: family.into(), size: text_sz, weight, color: label_color };
         if let Some(lines) = wrapped_lines {
             let line_height = crate::text::line_height(&style);
             let top = rect.y() + (rect.h() - lines.len() as f32 * line_height) / 2.0;
@@ -249,7 +322,7 @@ impl Button {
         } else {
             let label_size = Node::measure_text(&content, &style);
             let lead = self.lead.filter(|_| self.icon.is_none()).map(|ch| {
-                let icon_style = TextStyle { family: font::ICONS.into(), size: type_size::MD, weight: Weight::Regular, color: label_color };
+                let icon_style = TextStyle { family: font::ICONS.into(), size: icon_sz, weight: Weight::Regular, color: label_color };
                 let size = Node::measure_text(&ch.to_string(), &icon_style);
                 (ch, icon_style, size)
             });
@@ -265,12 +338,14 @@ impl Button {
             ctx.tree.insert(Some(bg_id), Node::Text { rect: label_rect, content, style });
         }
 
-        // Wire the click handler; clickable buttons take Tab focus.
-        if let Some(cb) = &self.on_click {
-            let cb = Arc::clone(cb);
-            ctx.on_click(bg_id, move || cb());
-            ctx.focusable(bg_id);
-            ctx.interactions.entry(bg_id).retain_focus_on_press = self.retain_focus_on_press;
+        // Wire the click handler; clickable enabled buttons take Tab focus.
+        if self.enabled {
+            if let Some(cb) = &self.on_click {
+                let cb = Arc::clone(cb);
+                ctx.on_click(bg_id, move || cb());
+                ctx.focusable(bg_id);
+                ctx.interactions.entry(bg_id).retain_focus_on_press = self.retain_focus_on_press;
+            }
         }
         if let Some(tip) = &self.tooltip {
             ctx.tooltip(bg_id, tip.clone());
@@ -281,4 +356,95 @@ impl Button {
 /// Grow (positive) or shrink (negative) a rect by `d` on every edge.
 fn inflate(r: Rect, d: f32) -> Rect {
     Rect::new(r.x() - d, r.y() - d, r.w() + 2.0 * d, r.h() + 2.0 * d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::App;
+    use crate::event::Event;
+    use crate::geom::Point;
+    use crate::theme::Semantic;
+    use crate::widgets::phosphor;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn click(app: &mut App<impl View>, x: f32, y: f32) {
+        app.handle_event(Event::PointerDown { at: Point::new(x, y) });
+        app.handle_event(Event::PointerUp { at: Point::new(x, y) });
+        app.tick();
+    }
+
+    #[test]
+    fn button_active_disabled_compact_and_icon_size() {
+        let hits_active = Arc::new(AtomicUsize::new(0));
+        let hits_disabled = Arc::new(AtomicUsize::new(0));
+
+        struct Harness(Arc<AtomicUsize>, Arc<AtomicUsize>);
+        impl View for Harness {
+            fn render(&self, ctx: &mut Ctx) {
+                let a = self.0.clone();
+                let d = self.1.clone();
+                Button::ghost("Bold")
+                    .icon(phosphor::TEXT_B)
+                    .compact()
+                    .icon_size(14.0)
+                    .active(true)
+                    .at(10.0, 10.0)
+                    .on_click(move || { a.fetch_add(1, Ordering::SeqCst); })
+                    .render(ctx);
+                Button::secondary("Disabled")
+                    .height(28.0)
+                    .enabled(false)
+                    .at(60.0, 10.0)
+                    .on_click(move || { d.fetch_add(1, Ordering::SeqCst); })
+                    .render(ctx);
+            }
+        }
+
+        let mut app = App::new(Harness(hits_active.clone(), hits_disabled.clone()));
+        app.set_theme(Semantic::DARK);
+        app.tick();
+
+        let t = app.theme;
+        // Active ghost button uses accent_bg() fill + accent_fg() glyph pinned at 14.0.
+        assert!(
+            app.tree().iter().any(|(_, n)| matches!(n, Node::Rect { rect, fill, .. } if *fill == t.accent_bg() && (rect.h() - size::button_height_compact()).abs() < 0.5)),
+            "active compact ghost button must use accent_bg() and compact height"
+        );
+        assert!(
+            app.tree().iter().any(|(_, n)| matches!(n, Node::Text { style, .. } if style.color == t.accent_fg() && (style.size - 14.0).abs() < 0.01)),
+            "active icon button must use accent_fg() and pinned icon_size(14.0)"
+        );
+        // Disabled secondary button uses text_disabled().
+        assert!(
+            app.tree().iter().any(|(_, n)| matches!(n, Node::Text { content, style, .. } if content == "Disabled" && style.color == t.text_disabled())),
+            "disabled button must use text_disabled()"
+        );
+
+        click(&mut app, 20.0, 20.0);
+        assert_eq!(hits_active.load(Ordering::SeqCst), 1);
+
+        click(&mut app, 80.0, 20.0);
+        assert_eq!(hits_disabled.load(Ordering::SeqCst), 0, "disabled button must suppress clicks");
+
+        // Destructive button in Dark mode uses danger_fill() (not light danger_fg()) so text_on_accent stays legible.
+        struct Destr;
+        impl View for Destr {
+            fn render(&self, ctx: &mut Ctx) {
+                Button::destructive("Delete").at(0.0, 0.0).on_click(|| {}).render(ctx);
+            }
+        }
+        let mut dapp = App::new(Destr);
+        dapp.set_theme(Semantic::DARK);
+        dapp.tick();
+        let dt = dapp.theme;
+        assert!(
+            dapp.tree().iter().any(|(_, n)| matches!(n, Node::Rect { fill, .. } if *fill == dt.danger_fill())),
+            "destructive button must use Semantic::danger_fill() in Dark mode"
+        );
+        assert!(
+            !dapp.tree().iter().any(|(_, n)| matches!(n, Node::Rect { fill, .. } if *fill == dt.danger_fg())),
+            "destructive button must not use pastel Dark danger_fg() as background fill"
+        );
+    }
 }

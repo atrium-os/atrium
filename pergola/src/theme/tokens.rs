@@ -254,6 +254,9 @@ impl Semantic {
     pub fn accent_fill(&self) -> Color { palette::accent_500() }
     pub fn accent_fill_hover(&self) -> Color { palette::accent_600() }
     pub fn accent_fill_pressed(&self) -> Color { palette::accent_700() }
+    /// Filled destructive controls (delete/discard primary button). The same
+    /// in both themes, pairing with `text_on_accent()` at >= 4.5:1 contrast.
+    pub fn danger_fill(&self) -> Color { palette::danger_500() }
     pub fn accent_bg(&self) -> Color {
         match self.mode {
             Mode::Light => palette::accent_100(),

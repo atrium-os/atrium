@@ -392,19 +392,102 @@ impl View for RadioGroup {
     }
 }
 
-/// A segmented control: equal segments on a `bg-surface` track; the chosen
-/// one is a raised pill.
+/// One segment inside a [`Segmented`] control (label, icon, or icon+label,
+/// with optional tooltip and multi-select active state).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentItem {
+    pub label: Option<String>,
+    pub icon: Option<char>,
+    pub tooltip: Option<String>,
+    pub active: bool,
+}
+
+impl SegmentItem {
+    pub fn label(label: impl Into<String>) -> Self {
+        Self { label: Some(label.into()), icon: None, tooltip: None, active: false }
+    }
+    pub fn icon(icon: char) -> Self {
+        Self { label: None, icon: Some(icon), tooltip: None, active: false }
+    }
+    pub fn icon_label(icon: char, label: impl Into<String>) -> Self {
+        Self { label: Some(label.into()), icon: Some(icon), tooltip: None, active: false }
+    }
+    pub fn tooltip(mut self, tip: impl Into<String>) -> Self {
+        self.tooltip = Some(tip.into());
+        self
+    }
+    pub fn active(mut self, on: bool) -> Self {
+        self.active = on;
+        self
+    }
+}
+
+pub type ToggleHandler = Rc<dyn Fn(usize, bool)>;
+
+/// A segmented control: equal segments on a `bg-surface` track.
+///
+/// Supports radio selection (`Segmented::new`, `Segmented::items`) and
+/// independent multi-select toggle groups (`Segmented::multi`,
+/// `Segmented::multi_state`, e.g. `B | I | U | S`).
 pub struct Segmented {
     pub value: Mutable<usize>,
     pub labels: Vec<String>,
+    pub items: Vec<SegmentItem>,
     pub rect: Rect,
+    pub multi: bool,
+    pub enabled: bool,
+    pub icon_size: Option<f32>,
+    multi_values: Option<Mutable<Vec<bool>>>,
     on_change: Option<Changed<usize>>,
+    on_toggle: Option<ToggleHandler>,
 }
 
 impl Segmented {
     pub fn new(value: Mutable<usize>, labels: impl IntoIterator<Item = impl Into<String>>) -> Self {
         let labels: Vec<String> = labels.into_iter().map(Into::into).collect();
-        Self { value, labels, rect: Rect::new(0.0, 0.0, 0.0, size::button_height()), on_change: None }
+        let items = labels.iter().cloned().map(SegmentItem::label).collect();
+        Self {
+            value,
+            labels,
+            items,
+            rect: Rect::new(0.0, 0.0, 0.0, size::button_height()),
+            multi: false,
+            enabled: true,
+            icon_size: None,
+            multi_values: None,
+            on_change: None,
+            on_toggle: None,
+        }
+    }
+    /// Radio segmented control with rich [`SegmentItem`]s (icons, labels, tooltips).
+    pub fn items(value: Mutable<usize>, items: impl IntoIterator<Item = SegmentItem>) -> Self {
+        let items: Vec<SegmentItem> = items.into_iter().collect();
+        let labels = items.iter().map(|it| it.label.clone().unwrap_or_default()).collect();
+        Self {
+            value,
+            labels,
+            items,
+            rect: Rect::new(0.0, 0.0, 0.0, size::button_height()),
+            multi: false,
+            enabled: true,
+            icon_size: None,
+            multi_values: None,
+            on_change: None,
+            on_toggle: None,
+        }
+    }
+    /// Independent multi-select toggle group driven by each item's `.active(bool)`
+    /// flag and `.on_toggle(|index, next_active| ...)`.
+    pub fn multi(items: impl IntoIterator<Item = SegmentItem>) -> Self {
+        let mut s = Self::items(Mutable::new(0), items);
+        s.multi = true;
+        s
+    }
+    /// Independent multi-select toggle group backed by a `Mutable<Vec<bool>>`.
+    pub fn multi_state(values: Mutable<Vec<bool>>, items: impl IntoIterator<Item = SegmentItem>) -> Self {
+        let mut s = Self::multi(items);
+        s.multi_values = Some(values);
+        s
     }
     pub fn at(mut self, x: f32, y: f32) -> Self {
         self.rect.origin.x = x;
@@ -415,9 +498,47 @@ impl Segmented {
         self.rect.size.w = w;
         self
     }
+    pub fn height(mut self, h: f32) -> Self {
+        self.rect.size.h = h;
+        self
+    }
+    /// Compact height (`size::button_height_compact()`, `24 pt` at 100%).
+    pub fn compact(mut self) -> Self {
+        self.rect.size.h = size::button_height_compact();
+        self
+    }
+    /// Pin icon glyph size (`14.0` / `16.0` / `20.0`).
+    pub fn icon_size(mut self, sz: f32) -> Self {
+        self.icon_size = Some(sz);
+        self
+    }
+    pub fn enabled(mut self, on: bool) -> Self {
+        self.enabled = on;
+        self
+    }
     pub fn on_change(mut self, f: impl Fn(usize) + 'static) -> Self {
         self.on_change = Some(Rc::new(f));
         self
+    }
+    pub fn on_toggle(mut self, f: impl Fn(usize, bool) + 'static) -> Self {
+        self.on_toggle = Some(Rc::new(f));
+        self
+    }
+    pub(crate) fn resolved_icon_size(&self) -> f32 {
+        self.icon_size.unwrap_or_else(|| {
+            if self.rect.h() > 0.0 && self.rect.h() <= size::button_height_compact() + 1.0 {
+                14.0
+            } else {
+                16.0
+            }
+        })
+    }
+    pub(crate) fn effective_items(&self) -> Vec<SegmentItem> {
+        if self.items.len() == self.labels.len() && !self.items.is_empty() {
+            self.items.clone()
+        } else {
+            self.labels.iter().cloned().map(SegmentItem::label).collect()
+        }
     }
 }
 
@@ -426,37 +547,181 @@ impl View for Segmented {
     fn render(&self, ctx: &mut Ctx) {
         ctx.widget_site();
         let t = ctx.theme;
-        let n = self.labels.len().max(1);
+        let items = self.effective_items();
+        let n = items.len().max(1);
         let chosen = self.value.get();
+        let multi_snapshot = self.multi_values.as_ref().map(|m| m.get_cloned());
         let inset = 2.0;
         let mut r = self.rect;
+        if r.size.h <= 0.0 {
+            r.size.h = size::button_height();
+        }
         r.size.w = self.natural_width();
         let ring = focus_ring(ctx, r, radius::SM);
+        let seg_w = (r.w() - inset * 2.0 - inset * (n as f32 - 1.0)) / n as f32;
+        // Emit per-segment focus rings before `track` so segments stay above them for hit-testing.
+        let seg_rings: Vec<(NodeId, NodeId)> = if self.multi {
+            (0..items.len())
+                .map(|i| {
+                    let s = Rect::new(r.x() + inset + i as f32 * (seg_w + inset), r.y() + inset, seg_w, r.h() - inset * 2.0);
+                    focus_ring(ctx, s, radius::SM - 1.0)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         // The track: a `border-default` edge round a `bg-surface` fill, so
         // it shows on a `bg-surface` page too.
         let track = ctx.add(Node::Rect { rect: r, fill: t.border_default(), radius: radius::SM });
         ctx.tree.insert(Some(track), Node::Rect { rect: inflate(r, -stroke::DEFAULT), fill: t.bg_surface(), radius: radius::SM - stroke::DEFAULT });
-        let seg_w = (r.w() - inset * 2.0 - inset * (n as f32 - 1.0)) / n as f32;
-        for (i, label) in self.labels.iter().enumerate() {
+        let icon_sz = self.resolved_icon_size();
+        for (i, item) in items.iter().enumerate() {
             let s = Rect::new(r.x() + inset + i as f32 * (seg_w + inset), r.y() + inset, seg_w, r.h() - inset * 2.0);
-            let on = i == chosen;
-            let edge = ctx.tree.insert(Some(track), Node::Rect { rect: s, fill: if on { t.border_default() } else { Color::TRANSPARENT }, radius: radius::SM - 1.0 });
-            let hovered = ctx.is_hovered(edge) && !on;
-            let body = if on { t.bg_elevated() } else if hovered { t.state_hover() } else { Color::TRANSPARENT };
+            let on = if self.multi {
+                multi_snapshot.as_ref().and_then(|v| v.get(i).copied()).unwrap_or(item.active)
+            } else {
+                i == chosen
+            };
+            let seg_ring = seg_rings.get(i).copied();
+            let edge_fill = if !self.enabled {
+                if on { t.border_default() } else { Color::TRANSPARENT }
+            } else if on {
+                if self.multi { t.accent_mark() } else { t.border_default() }
+            } else {
+                Color::TRANSPARENT
+            };
+            let edge = ctx.tree.insert(Some(track), Node::Rect { rect: s, fill: edge_fill, radius: radius::SM - 1.0 });
+            let hovered = self.enabled && ctx.is_hovered(edge);
+            let pressed = self.enabled && ctx.is_pressed(edge);
+            let body = if !self.enabled {
+                if on { t.bg_surface() } else { Color::TRANSPARENT }
+            } else if on {
+                if self.multi {
+                    let base = t.accent_bg();
+                    if pressed { t.state_pressed().over(base) } else if hovered { t.state_hover().over(base) } else { base }
+                } else {
+                    t.bg_elevated()
+                }
+            } else if pressed {
+                t.state_pressed()
+            } else if hovered {
+                t.state_hover()
+            } else {
+                Color::TRANSPARENT
+            };
             ctx.tree.insert(Some(edge), Node::Rect { rect: inflate(s, -stroke::DEFAULT), fill: body, radius: radius::SM - 2.0 });
-            let color = if on { t.text_primary() } else { t.text_secondary() };
-            let ls = Node::measure_text(label, &label_style(color, type_size::SM));
-            ctx.tree.insert(Some(edge), Node::Text {
-                rect: Rect::new(s.x() + (s.w() - ls.w) / 2.0, s.y() + (s.h() - ls.h) / 2.0, ls.w, ls.h),
-                content: label.clone(),
-                style: label_style(color, type_size::SM),
+            let color = if !self.enabled {
+                t.text_disabled()
+            } else if on {
+                if self.multi { t.accent_fg() } else { t.text_primary() }
+            } else {
+                t.text_secondary()
+            };
+
+            let icon_part = item.icon.map(|ch| {
+                let st = TextStyle { family: font::ICONS.into(), size: icon_sz, weight: Weight::Regular, color };
+                let sz = Node::measure_text(&ch.to_string(), &st);
+                (ch, st, sz)
             });
-            ctx.on_click(edge, pick(&self.value, i, &self.on_change));
+            let label_part = item.label.as_deref().filter(|l| !l.is_empty()).map(|l| {
+                let st = label_style(color, type_size::SM);
+                let sz = Node::measure_text(l, &st);
+                (l, st, sz)
+            });
+            let gap = if icon_part.is_some() && label_part.is_some() { space::XXS } else { 0.0 };
+            let total_w = icon_part.as_ref().map_or(0.0, |p| p.2.w)
+                + gap
+                + label_part.as_ref().map_or(0.0, |p| p.2.w);
+            let mut x = s.x() + (s.w() - total_w) / 2.0;
+            if let Some((ch, st, sz)) = icon_part {
+                ctx.tree.insert(Some(edge), Node::Text {
+                    rect: Rect::new(x, s.y() + (s.h() - sz.h) / 2.0, sz.w, sz.h),
+                    content: ch.to_string(),
+                    style: st,
+                });
+                x += sz.w + gap;
+            }
+            if let Some((l, st, sz)) = label_part {
+                ctx.tree.insert(Some(edge), Node::Text {
+                    rect: Rect::new(x, s.y() + (s.h() - sz.h) / 2.0, sz.w, sz.h),
+                    content: l.to_string(),
+                    style: st,
+                });
+            }
+
+            if let Some(sr) = seg_ring {
+                if self.enabled && ctx.is_focus_visible(edge) {
+                    light_ring(ctx, sr);
+                }
+            }
+            if self.enabled {
+                if self.multi {
+                    let mv = self.multi_values.clone();
+                    let cb = self.on_toggle.clone();
+                    let next = !on;
+                    ctx.on_click(edge, move || {
+                        if let Some(vals) = &mv {
+                            let mut v = vals.get_cloned();
+                            if i < v.len() {
+                                v[i] = !v[i];
+                                let cur = v[i];
+                                vals.set(v);
+                                if let Some(f) = &cb {
+                                    f(i, cur);
+                                }
+                                return;
+                            }
+                        }
+                        if let Some(f) = &cb {
+                            f(i, next);
+                        }
+                    });
+                    ctx.focusable(edge);
+                } else {
+                    ctx.on_click(edge, pick(&self.value, i, &self.on_change));
+                }
+            }
+            if let Some(tip) = &item.tooltip {
+                ctx.tooltip(edge, tip.clone());
+            }
         }
-        if ctx.is_focus_visible(track) {
-            light_ring(ctx, ring);
+        if !self.multi {
+            if self.enabled && ctx.is_focus_visible(track) {
+                light_ring(ctx, ring);
+            }
+            if self.enabled {
+                group_keys(ctx, track, self.value.clone(), items.len(), self.on_change.clone());
+            }
         }
-        group_keys(ctx, track, self.value.clone(), self.labels.len(), self.on_change.clone());
+    }
+}
+
+/// One tab inside a [`Tabs`] strip, with optional leading icon, contextual
+/// accent styling, and tooltip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabItem {
+    pub label: String,
+    pub icon: Option<char>,
+    pub contextual: bool,
+    pub tooltip: Option<String>,
+}
+
+impl TabItem {
+    pub fn new(label: impl Into<String>) -> Self {
+        Self { label: label.into(), icon: None, contextual: false, tooltip: None }
+    }
+    /// A contextual tab (e.g. `Table`, `Chart`, `Image`): rendered with a
+    /// subtle `accent_bg()` pill and `accent_fg()` label.
+    pub fn contextual(label: impl Into<String>) -> Self {
+        Self { label: label.into(), icon: None, contextual: true, tooltip: None }
+    }
+    pub fn icon(mut self, ch: char) -> Self {
+        self.icon = Some(ch);
+        self
+    }
+    pub fn tooltip(mut self, tip: impl Into<String>) -> Self {
+        self.tooltip = Some(tip.into());
+        self
     }
 }
 
@@ -465,14 +730,43 @@ impl View for Segmented {
 pub struct Tabs {
     pub value: Mutable<usize>,
     pub labels: Vec<String>,
+    pub items: Vec<TabItem>,
     pub rect: Rect,
+    pub compact: bool,
+    pub icon_size: Option<f32>,
     on_change: Option<Changed<usize>>,
+    on_double_click: Option<Changed<usize>>,
 }
 
 impl Tabs {
     pub fn new(value: Mutable<usize>, labels: impl IntoIterator<Item = impl Into<String>>) -> Self {
         let labels: Vec<String> = labels.into_iter().map(Into::into).collect();
-        Self { value, labels, rect: Rect::new(0.0, 0.0, 0.0, size::button_height()), on_change: None }
+        let items = labels.iter().cloned().map(TabItem::new).collect();
+        Self {
+            value,
+            labels,
+            items,
+            rect: Rect::new(0.0, 0.0, 0.0, size::button_height()),
+            compact: false,
+            icon_size: None,
+            on_change: None,
+            on_double_click: None,
+        }
+    }
+    /// Tabs with optional leading icons, contextual accent styling, and tooltips.
+    pub fn items(value: Mutable<usize>, items: impl IntoIterator<Item = TabItem>) -> Self {
+        let items: Vec<TabItem> = items.into_iter().collect();
+        let labels = items.iter().map(|it| it.label.clone()).collect();
+        Self {
+            value,
+            labels,
+            items,
+            rect: Rect::new(0.0, 0.0, 0.0, size::button_height()),
+            compact: false,
+            icon_size: None,
+            on_change: None,
+            on_double_click: None,
+        }
     }
     pub fn at(mut self, x: f32, y: f32) -> Self {
         self.rect.origin.x = x;
@@ -483,9 +777,53 @@ impl Tabs {
         self.rect.size.w = w;
         self
     }
+    pub fn height(mut self, h: f32) -> Self {
+        self.rect.size.h = h;
+        self
+    }
+    /// Compact ribbon/inspector tabs (`32 pt` height, `type_size::SM = 13 pt` labels).
+    pub fn compact(mut self) -> Self {
+        self.compact = true;
+        self.rect.size.h = size::em(size::TITLE_BAR);
+        self
+    }
+    pub fn icon_size(mut self, sz: f32) -> Self {
+        self.icon_size = Some(sz);
+        self
+    }
     pub fn on_change(mut self, f: impl Fn(usize) + 'static) -> Self {
         self.on_change = Some(Rc::new(f));
         self
+    }
+    /// Called when a tab is double-clicked (e.g. Ribbon fold/unfold).
+    pub fn on_double_click(mut self, f: impl Fn(usize) + 'static) -> Self {
+        self.on_double_click = Some(Rc::new(f));
+        self
+    }
+    pub(crate) fn label_font_size(&self) -> f32 {
+        if self.compact { type_size::SM } else { type_size::MD }
+    }
+    pub(crate) fn resolved_icon_size(&self) -> f32 {
+        self.icon_size.unwrap_or(if self.compact { 14.0 } else { 16.0 })
+    }
+    pub(crate) fn effective_items(&self) -> Vec<TabItem> {
+        if self.items.len() == self.labels.len() && !self.items.is_empty() {
+            self.items.clone()
+        } else {
+            self.labels.iter().cloned().map(TabItem::new).collect()
+        }
+    }
+    pub(crate) fn measure_tab(&self, item: &TabItem) -> f32 {
+        let sz = self.label_font_size();
+        let lw = Node::measure_text(&item.label, &label_style(Color::TRANSPARENT, sz)).w;
+        let iw = item.icon.map_or(0.0, |ch| {
+            Node::measure_text(
+                &ch.to_string(),
+                &TextStyle { family: font::ICONS.into(), size: self.resolved_icon_size(), weight: Weight::Regular, color: Color::TRANSPARENT },
+            ).w + space::XXS
+        });
+        let ctx_pad = if item.contextual { 12.0 } else { 0.0 };
+        iw + lw + ctx_pad
     }
 }
 
@@ -494,10 +832,16 @@ impl View for Tabs {
     fn render(&self, ctx: &mut Ctx) {
         ctx.widget_site();
         let t = ctx.theme;
-        let r = self.rect;
+        let mut r = self.rect;
+        if r.size.h <= 0.0 {
+            r.size.h = if self.compact { size::em(size::TITLE_BAR) } else { size::button_height() };
+        }
         let chosen = self.value.get();
+        let items = self.effective_items();
+        let sz = self.label_font_size();
+        let icon_sz = self.resolved_icon_size();
         // Rings first, so the tabs are above them for hits.
-        let widths: Vec<f32> = self.labels.iter().map(|l| Node::measure_text(l, &label_style(t.text_primary(), type_size::MD)).w).collect();
+        let widths: Vec<f32> = items.iter().map(|it| self.measure_tab(it)).collect();
         let mut rings = Vec::new();
         let mut x = r.x();
         for w in &widths {
@@ -509,21 +853,55 @@ impl View for Tabs {
         ctx.tree.insert(Some(row), Node::Rect { rect: Rect::new(r.x(), r.y() + r.h() - stroke::DEFAULT, r.w(), stroke::DEFAULT), fill: t.border_default(), radius: 0.0 });
         let visible = ctx.is_focus_visible(row);
         let mut x = r.x();
-        for (i, label) in self.labels.iter().enumerate() {
+        for (i, item) in items.iter().enumerate() {
             let on = i == chosen;
-            let color = if on { t.text_primary() } else { t.text_secondary() };
-            let ls = Node::measure_text(label, &label_style(color, type_size::MD));
-            let tab = Rect::new(x, r.y(), ls.w, r.h());
+            let tab_w = widths[i];
+            let tab = Rect::new(x, r.y(), tab_w, r.h());
             let ring = rings[i];
             let hit = ctx.tree.insert(Some(row), Node::Rect { rect: tab, fill: Color::TRANSPARENT, radius: 0.0 });
             let hovered = ctx.is_hovered(hit) && !on;
+
+            if item.contextual {
+                let pill_h = (r.h() - 8.0).max(18.0);
+                let pill_y = r.y() + (r.h() - pill_h) / 2.0;
+                let pill_fill = if hovered {
+                    t.state_hover().over(t.accent_bg())
+                } else {
+                    t.accent_bg()
+                };
+                ctx.tree.insert(Some(hit), Node::Rect {
+                    rect: Rect::new(x, pill_y, tab_w, pill_h),
+                    fill: pill_fill,
+                    radius: radius::XS,
+                });
+            }
+
+            let color = if item.contextual {
+                t.accent_fg()
+            } else if on || hovered {
+                t.text_primary()
+            } else {
+                t.text_secondary()
+            };
+            let mut tx = x + if item.contextual { 6.0 } else { 0.0 };
+            if let Some(ch) = item.icon {
+                let ist = TextStyle { family: font::ICONS.into(), size: icon_sz, weight: Weight::Regular, color };
+                let isz = Node::measure_text(&ch.to_string(), &ist);
+                ctx.tree.insert(Some(hit), Node::Text {
+                    rect: Rect::new(tx, r.y() + (r.h() - isz.h) / 2.0, isz.w, isz.h),
+                    content: ch.to_string(),
+                    style: ist,
+                });
+                tx += isz.w + space::XXS;
+            }
+            let ls = Node::measure_text(&item.label, &label_style(color, sz));
             ctx.tree.insert(Some(hit), Node::Text {
-                rect: Rect::new(x, r.y() + (r.h() - ls.h) / 2.0, ls.w, ls.h),
-                content: label.clone(),
-                style: label_style(if hovered { t.text_primary() } else { color }, type_size::MD),
+                rect: Rect::new(tx, r.y() + (r.h() - ls.h) / 2.0, ls.w, ls.h),
+                content: item.label.clone(),
+                style: label_style(color, sz),
             });
             ctx.tree.insert(Some(hit), Node::Rect {
-                rect: Rect::new(x, r.y() + r.h() - TAB_BAR, ls.w, TAB_BAR),
+                rect: Rect::new(x, r.y() + r.h() - TAB_BAR, tab_w, TAB_BAR),
                 fill: if on { t.accent_mark() } else { Color::TRANSPARENT },
                 radius: TAB_BAR / 2.0,
             });
@@ -531,9 +909,16 @@ impl View for Tabs {
                 light_ring(ctx, ring);
             }
             ctx.on_click(hit, pick(&self.value, i, &self.on_change));
-            x += ls.w + TAB_GAP;
+            if let Some(dbl) = &self.on_double_click {
+                let dbl = dbl.clone();
+                ctx.on_double_click(hit, move || dbl(i));
+            }
+            if let Some(tip) = &item.tooltip {
+                ctx.tooltip(hit, tip.clone());
+            }
+            x += tab_w + TAB_GAP;
         }
-        group_keys(ctx, row, self.value.clone(), self.labels.len(), self.on_change.clone());
+        group_keys(ctx, row, self.value.clone(), items.len(), self.on_change.clone());
     }
 }
 
@@ -653,5 +1038,91 @@ mod tests {
         let deltas = app.tick();
         assert!(deltas.iter().all(|d| !matches!(d, crate::node::NodeDelta::Added { .. } | crate::node::NodeDelta::Removed { .. })), "only payloads change");
         assert!(before > 0);
+    }
+
+    #[test]
+    fn segmented_multi_toggles_independently_with_accent_bg_and_tooltips() {
+        let d = dirty();
+        let vals = Mutable::with_dirty(vec![true, false, false, true], d.clone());
+        let last = Rc::new(std::cell::Cell::new(None));
+
+        struct MultiView(Mutable<Vec<bool>>, Rc<std::cell::Cell<Option<(usize, bool)>>>);
+        impl View for MultiView {
+            fn render(&self, ctx: &mut Ctx) {
+                let l = self.1.clone();
+                Segmented::multi_state(
+                    self.0.clone(),
+                    [
+                        SegmentItem::icon(crate::widgets::phosphor::TEXT_B).tooltip("Bold  Ctrl+B"),
+                        SegmentItem::icon(crate::widgets::phosphor::TEXT_ITALIC).tooltip("Italic  Ctrl+I"),
+                        SegmentItem::icon(crate::widgets::phosphor::TEXT_UNDERLINE).tooltip("Underline  Ctrl+U"),
+                        SegmentItem::icon(crate::widgets::phosphor::TEXT_STRIKETHROUGH).tooltip("Strike"),
+                    ],
+                )
+                .compact()
+                .at(10.0, 10.0)
+                .width(120.0)
+                .on_toggle(move |i, on| l.set(Some((i, on))))
+                .render(ctx);
+            }
+        }
+
+        let mut app = App::new_with_flag(MultiView(vals.clone(), last.clone()), d);
+        app.tick();
+        let t = app.theme;
+        // Active segments in multi mode use accent_bg() + accent_fg().
+        assert!(app.tree().iter().any(|(_, n)| matches!(n, Node::Rect { fill, .. } if *fill == t.accent_bg())));
+        assert!(app.tree().iter().any(|(_, n)| matches!(n, Node::Text { style, .. } if style.color == t.accent_fg())));
+
+        // Click second segment (Italic) -> turns true without turning off Bold or Strike.
+        click(&mut app, 50.0, 22.0);
+        assert_eq!(vals.get_cloned(), vec![true, true, false, true]);
+        assert_eq!(last.get(), Some((1, true)));
+
+        // Click first segment (Bold) -> turns false.
+        click(&mut app, 22.0, 22.0);
+        assert_eq!(vals.get_cloned(), vec![false, true, false, true]);
+        assert_eq!(last.get(), Some((0, false)));
+    }
+
+    #[test]
+    fn tabs_compact_contextual_icon_and_double_click() {
+        let d = dirty();
+        let tab = Mutable::with_dirty(0usize, d.clone());
+        let dbl = Rc::new(std::cell::Cell::new(None));
+
+        struct RibbonTabs(Mutable<usize>, Rc<std::cell::Cell<Option<usize>>>);
+        impl View for RibbonTabs {
+            fn render(&self, ctx: &mut Ctx) {
+                let dl = self.1.clone();
+                Tabs::items(
+                    self.0.clone(),
+                    [
+                        TabItem::new("Home").icon(crate::widgets::phosphor::FILE_TEXT),
+                        TabItem::new("Insert"),
+                        TabItem::contextual("Table"),
+                    ],
+                )
+                .compact()
+                .at(10.0, 0.0)
+                .width(400.0)
+                .on_double_click(move |i| dl.set(Some(i)))
+                .render(ctx);
+            }
+        }
+
+        let mut app = App::new_with_flag(RibbonTabs(tab.clone(), dbl.clone()), d);
+        app.tick();
+        let t = app.theme;
+        // Contextual tab renders accent_bg() pill + accent_fg() text.
+        assert!(app.tree().iter().any(|(_, n)| matches!(n, Node::Rect { fill, .. } if *fill == t.accent_bg())));
+        assert!(app.tree().iter().any(|(_, n)| matches!(n, Node::Text { content, style, .. } if content == "Table" && style.color == t.accent_fg())));
+
+        // Double-click the Home tab within 350ms -> fires on_double_click(0).
+        app.set_time(100.0);
+        click(&mut app, 24.0, 16.0);
+        app.set_time(250.0);
+        click(&mut app, 24.0, 16.0);
+        assert_eq!(dbl.get(), Some(0));
     }
 }

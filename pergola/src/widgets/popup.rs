@@ -560,25 +560,122 @@ impl View for Dropdown {
                     f(i);
                 }
             });
-            open_under(ctx, m, r, self.attached, crate::popup::Align::Start, None);
+            open_menu_anchored(ctx, m, r, self.attached, crate::popup::Side::Below, crate::popup::Align::Start, None);
         }
     }
 }
 
-/// The menu under a trigger at `r`: a pop-up hanging from it when the
+/// Compute top-left `(x, y)` for a headless overlay anchored to `r` on `side`
+/// with alignment `align` and gap `gap`.
+pub(crate) fn anchored_pos(
+    r: Rect,
+    w: f32,
+    h: f32,
+    gap: f32,
+    side: crate::popup::Side,
+    align: crate::popup::Align,
+) -> (f32, f32) {
+    let aligned_x = match align {
+        crate::popup::Align::Start => r.x(),
+        crate::popup::Align::Center => r.x() + (r.w() - w) / 2.0,
+        crate::popup::Align::End => r.x() + r.w() - w,
+    };
+    let aligned_y = match align {
+        crate::popup::Align::Start => r.y(),
+        crate::popup::Align::Center => r.y() + (r.h() - h) / 2.0,
+        crate::popup::Align::End => r.y() + r.h() - h,
+    };
+    match side {
+        crate::popup::Side::Below => (aligned_x, r.y() + r.h() + gap),
+        crate::popup::Side::Above => (aligned_x, r.y() - gap - h),
+        crate::popup::Side::Right => (r.x() + r.w() + gap, aligned_y),
+        crate::popup::Side::Left => (r.x() - gap - w, aligned_y),
+    }
+}
+
+/// The menu anchored to a trigger at `r`: a pop-up hanging from it when the
 /// window allows, at least as wide. Attached: no gap, joined to it.
-fn open_under(ctx: &mut Ctx, m: Menu, r: Rect, attached: bool, align: crate::popup::Align, tint: Option<Color>) {
+pub(crate) fn open_menu_anchored(
+    ctx: &mut Ctx,
+    m: Menu,
+    r: Rect,
+    attached: bool,
+    side: crate::popup::Side,
+    align: crate::popup::Align,
+    tint: Option<Color>,
+) {
     let gap = if attached { 0.0 } else { MENU_GAP };
     let w = r.w().max(160.0).max(m.natural_width());
-    let x = if align == crate::popup::Align::End { r.x() + r.w() - w } else { r.x() };
+    let h = m.max_height.map_or(m.height(), |mh| mh.min(m.height()));
+    let (x, y) = anchored_pos(r, w, h, gap, side, align);
     let mut m = m
-        .at(x, r.y() + r.h() + gap)
+        .at(x, y)
         .width(w)
         // The gap is part of the anchor, so a flipped list keeps it.
-        .anchored(Rect::new(r.x(), r.y() - gap, r.w(), r.h() + 2.0 * gap), crate::popup::Side::Below, align);
+        .anchored(Rect::new(r.x(), r.y() - gap, r.w(), r.h() + 2.0 * gap), side, align);
     m.attached = attached;
     m.tint = tint;
     ctx.overlay(move |ctx| m.render(ctx));
+}
+
+/// A panel anchored to a trigger at `r`, opening as a pop-up window when
+/// enabled or a headless overlay placed via [`anchored_pos`] otherwise.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_panel_anchored(
+    ctx: &mut Ctx,
+    r: Rect,
+    size: crate::geom::Size,
+    attached: bool,
+    side: crate::popup::Side,
+    align: crate::popup::Align,
+    tint: Option<Color>,
+    open: Mutable<MenuState>,
+    content: PanelContent,
+) {
+    let gap = if attached { 0.0 } else { MENU_GAP };
+    let (w, h) = (size.w.max(r.w()), size.h);
+    let (x, y) = anchored_pos(r, w, h, gap, side, align);
+    let pr = Rect::new(x, y, w, h);
+    let anchor = Rect::new(r.x(), r.y() - gap, r.w(), r.h() + 2.0 * gap);
+    ctx.overlay(move |ctx| {
+        let close = {
+            let o = open.clone();
+            move || o.set(MenuState::default())
+        };
+        if ctx.popups_enabled() {
+            let spec = crate::popup::Spec { anchor, side, align, grab: true };
+            ctx.popup(pr, spec, close, |ctx| panel_body(ctx, pr, attached, tint, &open, &content));
+        } else {
+            let catcher = ctx.add(Node::Rect { rect: EVERYWHERE, fill: Color::TRANSPARENT, radius: 0.0 });
+            ctx.on_click(catcher, close);
+            panel_body(ctx, pr, attached, tint, &open, &content);
+        }
+    });
+}
+
+#[derive(Clone, Copy, Default)]
+struct TriggerOpts<'a> {
+    lead: Option<char>,
+    active: bool,
+    enabled: bool,
+    tooltip: Option<&'a str>,
+}
+
+/// Minimum width for a labeled trigger (`pad + lead + label + gap + caret + pad`)
+/// so the trailing chevron never collides with the label's last character.
+fn labeled_trigger_min_width(label: &str, lead: Option<char>, h: f32) -> f32 {
+    let compact = h > 0.0 && h <= size::button_height_compact() + 1.0;
+    let pad = if compact { space::XS } else { space::SM };
+    let label_sz = if compact { type_size::SM } else { type_size::MD };
+    let lead_sz = if compact { 14.0 } else { 16.0 };
+    let ls = Node::measure_text(label, &text(Color::TRANSPARENT, label_sz, font::SANS, Weight::Medium));
+    let lead_w = lead.map_or(0.0, |ch| {
+        Node::measure_text(&ch.to_string(), &text(Color::TRANSPARENT, lead_sz, font::ICONS, Weight::Regular)).w
+            + space::XXS
+    });
+    let caret_gap = if compact { 6.0 } else { space::XS };
+    let caret_w = 8.0;
+    (pad + lead_w + ls.w + caret_gap + caret_w + pad).ceil()
 }
 
 /// A button that opens a menu: a secondary button's body with `label` and
@@ -590,7 +687,7 @@ fn open_under(ctx: &mut Ctx, m: Menu, r: Rect, attached: bool, align: crate::pop
 /// menu hangs from it with no gap inside an accent edge. An app cannot
 /// draw in the bar, so a fake menu under it has no lit button above it.
 fn trigger(ctx: &mut Ctx, r: Rect, label: &str, menu: &Mutable<MenuState>, cur: Option<usize>, attached: bool) -> NodeId {
-    trigger_with(ctx, r, label, None, menu, cur, attached)
+    trigger_with(ctx, r, label, None, menu, cur, attached, TriggerOpts { enabled: true, ..Default::default() })
 }
 
 /// An icon trigger's glyph: Phosphor char, size, colour (default
@@ -608,84 +705,174 @@ pub struct TriggerIcon {
     pub tint: Option<Color>,
 }
 
-fn trigger_with(ctx: &mut Ctx, r: Rect, label: &str, icon: Option<TriggerIcon>, menu: &Mutable<MenuState>, cur: Option<usize>, attached: bool) -> NodeId {
+fn trigger_with(
+    ctx: &mut Ctx,
+    r: Rect,
+    label: &str,
+    icon: Option<TriggerIcon>,
+    menu: &Mutable<MenuState>,
+    cur: Option<usize>,
+    attached: bool,
+    opts: TriggerOpts<'_>,
+) -> NodeId {
     let t = ctx.theme;
-    let open = menu.get().open;
+    let open = opts.enabled && menu.get().open;
     let lit = attached && open;
     if let Some(ic) = icon {
-        return icon_trigger(ctx, r, ic, menu, lit);
+        return icon_trigger(ctx, r, ic, menu, lit, opts);
     }
+    let compact = r.h() > 0.0 && r.h() <= size::button_height_compact() + 1.0;
+    let pad = if compact { space::XS } else { space::SM };
+    let label_sz = if compact { type_size::SM } else { type_size::MD };
+    let lead_sz = if compact { 14.0 } else { 16.0 };
+
     let halo = ctx.add(Node::Rect { rect: inflate(r, 3.0), fill: Color::TRANSPARENT, radius: radius::SM + 3.0 });
     let ring = ctx.add(Node::Rect { rect: inflate(r, 1.0), fill: Color::TRANSPARENT, radius: radius::SM + 1.0 });
-    let edge = ctx.add(Node::Rect { rect: r, fill: if lit { t.accent_fill() } else { t.border_strong() }, radius: radius::SM });
-    let body = if lit {
-        if ctx.is_hovered(edge) || ctx.is_pressed(edge) { t.accent_fill_hover() } else { t.accent_fill() }
+    let edge_color = if !opts.enabled {
+        t.border_default()
+    } else if lit {
+        t.accent_fill()
+    } else if opts.active {
+        t.accent_mark()
+    } else {
+        t.border_strong()
+    };
+    let edge = ctx.add(Node::Rect { rect: r, fill: edge_color, radius: radius::SM });
+    let hovered = opts.enabled && ctx.is_hovered(edge);
+    let pressed = opts.enabled && ctx.is_pressed(edge);
+    let body = if !opts.enabled {
+        t.bg_surface()
+    } else if lit {
+        if hovered || pressed { t.accent_fill_hover() } else { t.accent_fill() }
+    } else if opts.active {
+        let base = t.accent_bg();
+        if pressed || open {
+            t.state_pressed().over(base)
+        } else if hovered {
+            t.state_hover().over(base)
+        } else {
+            base
+        }
     } else {
         let base = t.bg_elevated();
-        if ctx.is_pressed(edge) || open {
+        if pressed || open {
             t.state_pressed().over(base)
-        } else if ctx.is_hovered(edge) {
+        } else if hovered {
             t.state_hover().over(base)
         } else {
             base
         }
     };
     ctx.tree.insert(Some(edge), Node::Rect { rect: inflate(r, -stroke::DEFAULT), fill: body, radius: radius::SM - stroke::DEFAULT });
-    let fg = if lit { t.text_on_accent() } else { t.text_primary() };
-    let ls = Node::measure_text(label, &text(fg, type_size::MD, font::SANS, Weight::Medium));
+    let fg = if !opts.enabled {
+        t.text_disabled()
+    } else if lit {
+        t.text_on_accent()
+    } else if opts.active {
+        t.accent_fg()
+    } else {
+        t.text_primary()
+    };
+    let mut lx = r.x() + pad;
+    if let Some(ch) = opts.lead {
+        let icon_style = text(fg, lead_sz, font::ICONS, Weight::Regular);
+        let gs = Node::measure_text(&ch.to_string(), &icon_style);
+        ctx.tree.insert(Some(edge), Node::Text {
+            rect: Rect::new(lx, r.y() + (r.h() - gs.h) / 2.0, gs.w, gs.h),
+            content: ch.to_string(),
+            style: icon_style,
+        });
+        lx += gs.w + space::XXS;
+    }
+    let ls = Node::measure_text(label, &text(fg, label_sz, font::SANS, Weight::Medium));
     ctx.tree.insert(Some(edge), Node::Text {
-        rect: Rect::new(r.x() + space::SM, r.y() + (r.h() - ls.h) / 2.0, ls.w, ls.h),
+        rect: Rect::new(lx, r.y() + (r.h() - ls.h) / 2.0, ls.w, ls.h),
         content: label.to_string(),
-        style: text(fg, type_size::MD, font::SANS, Weight::Medium),
+        style: text(fg, label_sz, font::SANS, Weight::Medium),
     });
-    // The caret: a chevron of two strokes, icon-sm wide; up while lit.
-    let (cx, cy) = (r.x() + r.w() - space::SM - 8.0, r.y() + r.h() / 2.0);
-    let (c, d) = if lit { (t.text_on_accent(), -2.0) } else { (t.text_secondary(), 2.0) };
-    ctx.tree.insert(Some(edge), Node::Path { p0: (cx - 4.0, cy - d), p1: (cx, cy + d), width: 1.5, color: c });
-    ctx.tree.insert(Some(edge), Node::Path { p0: (cx, cy + d), p1: (cx + 4.0, cy - d), width: 1.5, color: c });
-    if ctx.is_focus_visible(edge) {
+    // The caret: a chevron of two strokes; up while lit.
+    let (cx, cy) = (r.x() + r.w() - pad - 4.0, r.y() + r.h() / 2.0);
+    let caret_color = if !opts.enabled {
+        t.text_disabled()
+    } else if lit {
+        t.text_on_accent()
+    } else if opts.active {
+        t.accent_fg()
+    } else {
+        t.text_secondary()
+    };
+    let d = if lit { -2.0 } else { 2.0 };
+    ctx.tree.insert(Some(edge), Node::Path { p0: (cx - 4.0, cy - d), p1: (cx, cy + d), width: 1.5, color: caret_color });
+    ctx.tree.insert(Some(edge), Node::Path { p0: (cx, cy + d), p1: (cx + 4.0, cy - d), width: 1.5, color: caret_color });
+    if opts.enabled && ctx.is_focus_visible(edge) {
         for (id, col) in [(halo, t.accent_bg()), (ring, t.focus_ring())] {
             if let Some(Node::Rect { fill, .. }) = ctx.tree.get_mut(id) {
                 *fill = col;
             }
         }
     }
-    let m = menu.clone();
-    ctx.on_click(edge, move || {
-        let open = m.get().open;
-        m.set(if open { MenuState::default() } else { MenuState::opened(None) });
-    });
-    let m = menu.clone();
-    ctx.on_key(edge, move |ev| {
-        if let Event::Key { kind: KeyEventKind::Down, key, chars, .. } = ev {
-            if matches!(key, Key::Down | Key::Up | Key::Enter) || (*key == Key::Char && chars == " ") {
-                m.set(MenuState::opened(Some(cur.unwrap_or(0))));
+    if opts.enabled {
+        let m = menu.clone();
+        ctx.on_click(edge, move || {
+            let open = m.get().open;
+            m.set(if open { MenuState::default() } else { MenuState::opened(None) });
+        });
+        let m = menu.clone();
+        ctx.on_key(edge, move |ev| {
+            if let Event::Key { kind: KeyEventKind::Down, key, chars, .. } = ev {
+                if matches!(key, Key::Down | Key::Up | Key::Enter) || (*key == Key::Char && chars == " ") {
+                    m.set(MenuState::opened(Some(cur.unwrap_or(0))));
+                }
             }
-        }
-    });
-    ctx.focusable(edge);
+        });
+        ctx.focusable(edge);
+    }
+    if let Some(tip) = opts.tooltip {
+        ctx.tooltip(edge, tip);
+    }
     edge
 }
 
 /// An icon trigger (a ghost button: no edge, a hover fill; the bar's
 /// icons): lit, it is filled with the accent and the glyph is
 /// `text-on-accent`.
-fn icon_trigger(ctx: &mut Ctx, r: Rect, ic: TriggerIcon, menu: &Mutable<MenuState>, lit: bool) -> NodeId {
+fn icon_trigger(
+    ctx: &mut Ctx,
+    r: Rect,
+    ic: TriggerIcon,
+    menu: &Mutable<MenuState>,
+    lit: bool,
+    opts: TriggerOpts<'_>,
+) -> NodeId {
     let t = ctx.theme;
     let halo = ctx.add(Node::Rect { rect: inflate(r, 3.0), fill: Color::TRANSPARENT, radius: radius::SM + 3.0 });
     let ring = ctx.add(Node::Rect { rect: inflate(r, 1.0), fill: Color::TRANSPARENT, radius: radius::SM + 1.0 });
     let edge = ctx.add(Node::Rect { rect: r, fill: Color::TRANSPARENT, radius: radius::SM });
-    let fill = if lit {
-        let hot = ctx.is_hovered(edge) || ctx.is_pressed(edge);
+    let hovered = opts.enabled && ctx.is_hovered(edge);
+    let pressed = opts.enabled && ctx.is_pressed(edge);
+    let open = opts.enabled && menu.get().open;
+    let fill = if !opts.enabled {
+        Color::TRANSPARENT
+    } else if lit {
+        let hot = hovered || pressed;
         match ic.tint {
             Some(c) if hot => Color::rgba(c.r * 0.85, c.g * 0.85, c.b * 0.85, 1.0),
             Some(c) => c,
             None if hot => t.accent_fill_hover(),
             None => t.accent_fill(),
         }
-    } else if ctx.is_pressed(edge) || menu.get().open {
+    } else if opts.active {
+        let base = t.accent_bg();
+        if pressed || open {
+            t.state_pressed().over(base)
+        } else if hovered {
+            t.state_hover().over(base)
+        } else {
+            base
+        }
+    } else if pressed || open {
         t.state_pressed()
-    } else if ctx.is_hovered(edge) {
+    } else if hovered {
         t.state_hover()
     } else {
         Color::TRANSPARENT
@@ -693,7 +880,15 @@ fn icon_trigger(ctx: &mut Ctx, r: Rect, ic: TriggerIcon, menu: &Mutable<MenuStat
     if let Some(Node::Rect { fill: f, .. }) = ctx.tree.get_mut(edge) {
         *f = fill;
     }
-    let color = if lit { t.text_on_accent() } else { ic.color.unwrap_or_else(|| t.text_secondary()) };
+    let color = if !opts.enabled {
+        t.text_disabled()
+    } else if lit {
+        t.text_on_accent()
+    } else if opts.active {
+        t.accent_fg()
+    } else {
+        ic.color.unwrap_or_else(|| t.text_secondary())
+    };
     if let Some(v) = &ic.vector {
         // Strokes as Lucide draws them (2 in 24), centred in the button.
         // `size` is points, like a glyph's: a glyph grows with the text
@@ -709,27 +904,32 @@ fn icon_trigger(ctx: &mut Ctx, r: Rect, ic: TriggerIcon, menu: &Mutable<MenuStat
             style: text(color, ic.size, font::ICONS, Weight::Regular),
         });
     }
-    if ctx.is_focus_visible(edge) {
+    if opts.enabled && ctx.is_focus_visible(edge) {
         for (id, col) in [(halo, t.accent_bg()), (ring, t.focus_ring())] {
             if let Some(Node::Rect { fill, .. }) = ctx.tree.get_mut(id) {
                 *fill = col;
             }
         }
     }
-    let m = menu.clone();
-    ctx.on_click(edge, move || {
-        let open = m.get().open;
-        m.set(if open { MenuState::default() } else { MenuState::opened(None) });
-    });
-    let m = menu.clone();
-    ctx.on_key(edge, move |ev| {
-        if let Event::Key { kind: KeyEventKind::Down, key, chars, .. } = ev {
-            if matches!(key, Key::Down | Key::Up | Key::Enter) || (*key == Key::Char && chars == " ") {
-                m.set(MenuState::opened(Some(0)));
+    if opts.enabled {
+        let m = menu.clone();
+        ctx.on_click(edge, move || {
+            let open = m.get().open;
+            m.set(if open { MenuState::default() } else { MenuState::opened(None) });
+        });
+        let m = menu.clone();
+        ctx.on_key(edge, move |ev| {
+            if let Event::Key { kind: KeyEventKind::Down, key, chars, .. } = ev {
+                if matches!(key, Key::Down | Key::Up | Key::Enter) || (*key == Key::Char && chars == " ") {
+                    m.set(MenuState::opened(Some(0)));
+                }
             }
-        }
-    });
-    ctx.focusable(edge);
+        });
+        ctx.focusable(edge);
+    }
+    if let Some(tip) = opts.tooltip {
+        ctx.tooltip(edge, tip);
+    }
     edge
 }
 
@@ -749,6 +949,12 @@ pub struct MenuButton {
     pub icon: Option<TriggerIcon>,
     /// Passed to its [`Menu::max_height`].
     pub max_height: Option<f32>,
+    pub tooltip: Option<String>,
+    pub align: Option<crate::popup::Align>,
+    pub side: crate::popup::Side,
+    pub lead: Option<char>,
+    pub active: bool,
+    pub enabled: bool,
     on_pick: Rc<dyn Fn(usize)>,
     on_slide: Option<Rc<dyn Fn(usize, f64)>>,
 }
@@ -768,6 +974,12 @@ impl MenuButton {
             attached: false,
             icon: None,
             max_height: None,
+            tooltip: None,
+            align: None,
+            side: crate::popup::Side::Below,
+            lead: None,
+            active: false,
+            enabled: true,
             on_pick: Rc::new(on_pick),
             on_slide: None,
         }
@@ -784,6 +996,54 @@ impl MenuButton {
     pub fn height(mut self, h: f32) -> Self {
         self.rect.size.h = h;
         self
+    }
+    /// Compact trigger height (`size::button_height_compact()`, `24 pt` at 100%).
+    pub fn compact(mut self) -> Self {
+        self.rect.size.h = size::button_height_compact();
+        self
+    }
+    /// Tooltip shown after hovering the trigger.
+    pub fn tooltip(mut self, t: impl Into<String>) -> Self {
+        self.tooltip = Some(t.into());
+        self
+    }
+    /// Horizontal alignment of the popup relative to the trigger.
+    pub fn align(mut self, align: crate::popup::Align) -> Self {
+        self.align = Some(align);
+        self
+    }
+    /// Which side of the trigger the popup opens on (`Below` by default).
+    pub fn side(mut self, side: crate::popup::Side) -> Self {
+        self.side = side;
+        self
+    }
+    /// Leading Phosphor glyph drawn before the label.
+    pub fn lead(mut self, ch: char) -> Self {
+        self.lead = Some(ch);
+        self
+    }
+    /// Toggled-on appearance (`accent_bg()` + `accent_fg()`).
+    pub fn active(mut self, on: bool) -> Self {
+        self.active = on;
+        self
+    }
+    /// Enable or disable opening the menu.
+    pub fn enabled(mut self, on: bool) -> Self {
+        self.enabled = on;
+        self
+    }
+    /// Width that fits the trigger's label, optional leading icon, and caret
+    /// without colliding.
+    pub fn natural_width(&self) -> f32 {
+        if self.icon.is_some() {
+            return self.rect.w();
+        }
+        let min_w = labeled_trigger_min_width(&self.label, self.lead, self.rect.h());
+        if self.rect.w() <= 0.0 {
+            min_w
+        } else {
+            self.rect.w().max(min_w)
+        }
     }
     /// The trusted-surface look: lit while open, the menu joined to it.
     pub fn attached(mut self) -> Self {
@@ -833,19 +1093,31 @@ impl View for MenuButton {
     #[cfg_attr(debug_assertions, track_caller)]
     fn render(&self, ctx: &mut Ctx) {
         ctx.widget_site();
-        let r = self.rect;
-        trigger_with(ctx, r, &self.label, self.icon.clone(), &self.menu, None, self.attached);
-        if self.menu.get().open {
+        let r = Rect::new(self.rect.x(), self.rect.y(), self.natural_width(), self.rect.h());
+        let opts = TriggerOpts {
+            lead: self.lead,
+            active: self.active,
+            enabled: self.enabled,
+            tooltip: self.tooltip.as_deref(),
+        };
+        trigger_with(ctx, r, &self.label, self.icon.clone(), &self.menu, None, self.attached, opts);
+        if self.enabled && self.menu.get().open {
             let pick = self.on_pick.clone();
             let mut m = Menu::new(self.menu.clone(), self.items.clone(), move |i| pick(i));
             m.on_slide = self.on_slide.clone();
             if let Some(h) = self.max_height {
                 m = m.max_height(h);
             }
-            // An icon button is small and sits at the end of a row (the
-            // bar's right side): its menu lines up with its right edge.
-            let align = if self.icon.is_some() { crate::popup::Align::End } else { crate::popup::Align::Start };
-            open_under(ctx, m, r, self.attached, align, self.icon.as_ref().and_then(|i| i.tint));
+            // Attached shell bar icon menus align to their right edge by default;
+            // toolbar icon/label triggers align to their left edge unless overridden.
+            let align = self.align.unwrap_or_else(|| {
+                if self.attached && self.icon.is_some() {
+                    crate::popup::Align::End
+                } else {
+                    crate::popup::Align::Start
+                }
+            });
+            open_menu_anchored(ctx, m, r, self.attached, self.side, align, self.icon.as_ref().and_then(|i| i.tint));
         }
     }
 }
@@ -868,6 +1140,12 @@ pub struct PanelButton {
     pub attached: bool,
     pub icon: Option<TriggerIcon>,
     pub size: crate::geom::Size,
+    pub tooltip: Option<String>,
+    pub align: Option<crate::popup::Align>,
+    pub side: crate::popup::Side,
+    pub lead: Option<char>,
+    pub active: bool,
+    pub enabled: bool,
     content: PanelContent,
     /// Its panel is another client's (see [`PanelButton::hosted`]).
     hosted: Option<Rc<dyn Fn(Rect)>>,
@@ -885,6 +1163,12 @@ impl PanelButton {
             attached: false,
             icon: None,
             size,
+            tooltip: None,
+            align: None,
+            side: crate::popup::Side::Below,
+            lead: None,
+            active: false,
+            enabled: true,
             content: Rc::new(content),
             hosted: None,
         }
@@ -906,6 +1190,62 @@ impl PanelButton {
         self.rect.origin.x = x;
         self.rect.origin.y = y;
         self
+    }
+    pub fn width(mut self, w: f32) -> Self {
+        self.rect.size.w = w;
+        self
+    }
+    pub fn height(mut self, h: f32) -> Self {
+        self.rect.size.h = h;
+        self
+    }
+    /// Compact trigger height (`size::button_height_compact()`, `24 pt` at 100%).
+    pub fn compact(mut self) -> Self {
+        self.rect.size.h = size::button_height_compact();
+        self
+    }
+    /// Tooltip shown after hovering the trigger.
+    pub fn tooltip(mut self, t: impl Into<String>) -> Self {
+        self.tooltip = Some(t.into());
+        self
+    }
+    /// Horizontal alignment of the panel relative to the trigger.
+    pub fn align(mut self, align: crate::popup::Align) -> Self {
+        self.align = Some(align);
+        self
+    }
+    /// Which side of the trigger the panel opens on (`Below` by default).
+    pub fn side(mut self, side: crate::popup::Side) -> Self {
+        self.side = side;
+        self
+    }
+    /// Leading Phosphor glyph drawn before the label.
+    pub fn lead(mut self, ch: char) -> Self {
+        self.lead = Some(ch);
+        self
+    }
+    /// Toggled-on appearance (`accent_bg()` + `accent_fg()`).
+    pub fn active(mut self, on: bool) -> Self {
+        self.active = on;
+        self
+    }
+    /// Enable or disable opening the panel.
+    pub fn enabled(mut self, on: bool) -> Self {
+        self.enabled = on;
+        self
+    }
+    /// Width that fits the trigger's label, optional leading icon, and caret
+    /// without colliding.
+    pub fn natural_width(&self) -> f32 {
+        if self.icon.is_some() {
+            return self.rect.w();
+        }
+        let min_w = labeled_trigger_min_width(&self.label, self.lead, self.rect.h());
+        if self.rect.w() <= 0.0 {
+            min_w
+        } else {
+            self.rect.w().max(min_w)
+        }
     }
     /// The trusted-surface look: lit while open, the panel joined to it.
     pub fn attached(mut self) -> Self {
@@ -948,8 +1288,17 @@ impl View for PanelButton {
     #[cfg_attr(debug_assertions, track_caller)]
     fn render(&self, ctx: &mut Ctx) {
         ctx.widget_site();
-        let r = self.rect;
-        let edge = trigger_with(ctx, r, &self.label, self.icon.clone(), &self.open, None, self.attached);
+        let r = Rect::new(self.rect.x(), self.rect.y(), self.natural_width(), self.rect.h());
+        let opts = TriggerOpts {
+            lead: self.lead,
+            active: self.active,
+            enabled: self.enabled,
+            tooltip: self.tooltip.as_deref(),
+        };
+        let edge = trigger_with(ctx, r, &self.label, self.icon.clone(), &self.open, None, self.attached, opts);
+        if !self.enabled {
+            return;
+        }
         if let Some(f) = &self.hosted {
             let f1 = f.clone();
             ctx.on_click(edge, move || f1(r));
@@ -966,25 +1315,15 @@ impl View for PanelButton {
         if !self.open.get().open {
             return;
         }
-        let gap = if self.attached { 0.0 } else { MENU_GAP };
-        let (w, h) = (self.size.w.max(r.w()), self.size.h);
-        let align = if self.icon.is_some() { crate::popup::Align::End } else { crate::popup::Align::Start };
-        let x = if align == crate::popup::Align::End { r.x() + r.w() - w } else { r.x() };
-        let pr = Rect::new(x, r.y() + r.h() + gap, w, h);
-        let anchor = Rect::new(r.x(), r.y() - gap, r.w(), r.h() + 2.0 * gap);
-        let (open, content, attached) = (self.open.clone(), self.content.clone(), self.attached);
-        let tint = self.icon.as_ref().and_then(|i| i.tint);
-        ctx.overlay(move |ctx| {
-            let close = { let o = open.clone(); move || o.set(MenuState::default()) };
-            if ctx.popups_enabled() {
-                let spec = crate::popup::Spec { anchor, side: crate::popup::Side::Below, align, grab: true };
-                ctx.popup(pr, spec, close, |ctx| panel_body(ctx, pr, attached, tint, &open, &content));
+        let align = self.align.unwrap_or_else(|| {
+            if self.attached && self.icon.is_some() {
+                crate::popup::Align::End
             } else {
-                let catcher = ctx.add(Node::Rect { rect: EVERYWHERE, fill: Color::TRANSPARENT, radius: 0.0 });
-                ctx.on_click(catcher, close);
-                panel_body(ctx, pr, attached, tint, &open, &content);
+                crate::popup::Align::Start
             }
         });
+        let tint = self.icon.as_ref().and_then(|i| i.tint);
+        open_panel_anchored(ctx, r, self.size, self.attached, self.side, align, tint, self.open.clone(), self.content.clone());
     }
 }
 
@@ -1633,5 +1972,88 @@ mod tests {
         key(&mut app, Key::Enter);
         assert_eq!(done.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(!open.get());
+    }
+
+    #[test]
+    fn menu_and_panel_button_side_above_align_and_disabled() {
+        let d = Arc::new(AtomicBool::new(true));
+        let zoom_menu = Mutable::with_dirty(MenuState::opened(None), d.clone());
+        let icon_menu = Mutable::with_dirty(MenuState::opened(None), d.clone());
+        let panel_open = Mutable::with_dirty(MenuState::opened(None), d.clone());
+        let disabled_menu = Mutable::with_dirty(MenuState::default(), d.clone());
+
+        struct Harness {
+            zoom_menu: Mutable<MenuState>,
+            icon_menu: Mutable<MenuState>,
+            panel_open: Mutable<MenuState>,
+            disabled_menu: Mutable<MenuState>,
+        }
+        impl View for Harness {
+            fn render(&self, ctx: &mut Ctx) {
+                MenuButton::new("100%", self.zoom_menu.clone(), vec![MenuItem::new("50%"), MenuItem::new("100%"), MenuItem::new("200%")], |_| {})
+                    .compact()
+                    .side(crate::popup::Side::Above)
+                    .align(crate::popup::Align::End)
+                    .tooltip("Zoom presets")
+                    .at(300.0, 690.0)
+                    .width(64.0)
+                    .render(ctx);
+                MenuButton::new("More", self.icon_menu.clone(), vec![MenuItem::new("A")], |_| {})
+                    .icon(crate::widgets::phosphor::DOTS_THREE, 16.0, None)
+                    .at(20.0, 10.0)
+                    .render(ctx);
+                PanelButton::new("Borders", self.panel_open.clone(), crate::geom::Size::new(160.0, 90.0), |ctx, inner| {
+                    ctx.add(Node::Rect { rect: inner, fill: ctx.theme.bg_canvas(), radius: 0.0 });
+                })
+                .compact()
+                .lead(crate::widgets::phosphor::GRID_FOUR)
+                .active(true)
+                .side(crate::popup::Side::Above)
+                .at(500.0, 690.0)
+                .width(90.0)
+                .render(ctx);
+                MenuButton::new("Format", self.disabled_menu.clone(), vec![MenuItem::new("Bold")], |_| {})
+                    .enabled(false)
+                    .at(100.0, 10.0)
+                    .width(64.0)
+                    .render(ctx);
+            }
+        }
+
+        let mut app = App::new_with_flag(
+            Harness {
+                zoom_menu: zoom_menu.clone(),
+                icon_menu: icon_menu.clone(),
+                panel_open: panel_open.clone(),
+                disabled_menu: disabled_menu.clone(),
+            },
+            d,
+        );
+        app.tick();
+
+        let zoom_item = app.tree().iter().find_map(|(_, n)| match n {
+            Node::Text { content, rect, .. } if content == "50%" => Some(*rect),
+            _ => None,
+        }).expect("zoom menu item must render");
+        assert!(zoom_item.y() + zoom_item.h() < 690.0, "Side::Above menu must open above trigger: {zoom_item:?}");
+
+        let more_item = app.tree().iter().find_map(|(_, n)| match n {
+            Node::Text { content, rect, .. } if content == "A" => Some(*rect),
+            _ => None,
+        }).expect("icon menu item must render");
+        assert!(more_item.x() >= 20.0, "non-attached icon MenuButton must align Start: {more_item:?}");
+
+        let panel_r = app.tree().iter().find_map(|(_, n)| match n {
+            Node::Rect { rect, .. } if (rect.w() - 160.0).abs() < 0.5 && (rect.h() - 90.0).abs() < 0.5 => Some(*rect),
+            _ => None,
+        }).expect("Side::Above PanelButton overlay must render");
+        assert!((panel_r.y() - 596.0).abs() < 0.5, "expected panel at y=596, got {panel_r:?}");
+
+        let fmt_w = MenuButton::new("Format", Mutable::new(MenuState::default()), vec![], |_| {}).width(64.0).natural_width();
+        let label_w = Node::measure_text("Format", &text(Color::TRANSPARENT, type_size::MD, font::SANS, Weight::Medium)).w;
+        assert!(fmt_w >= label_w + 2.0 * space::SM + 16.0, "Format MenuButton must leave room for caret: w={fmt_w}, label_w={label_w}");
+
+        click(&mut app, 120.0, 20.0);
+        assert!(!disabled_menu.get().open);
     }
 }

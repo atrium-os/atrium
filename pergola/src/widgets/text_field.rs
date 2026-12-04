@@ -38,6 +38,7 @@ pub struct TextField {
     pub placeholder: String,
     pub rect: Rect,
     on_submit: Option<SubmitCallback>,
+    on_escape: Option<Rc<dyn Fn()>>,
     autofocus: bool,
     key: Option<u64>,
 }
@@ -49,6 +50,7 @@ impl TextField {
             placeholder: String::new(),
             rect: Rect::new(0.0, 0.0, 0.0, size::input_height()),
             on_submit: None,
+            on_escape: None,
             autofocus: false,
             key: None,
         }
@@ -61,6 +63,12 @@ impl TextField {
 
     pub fn on_submit(mut self, f: impl Fn(&str) + 'static) -> Self {
         self.on_submit = Some(Rc::new(f));
+        self
+    }
+
+    /// Called when Escape is pressed while the field has focus.
+    pub fn on_escape(mut self, f: impl Fn() + 'static) -> Self {
+        self.on_escape = Some(Rc::new(f));
         self
     }
 
@@ -292,10 +300,17 @@ impl View for TextField {
         }
         let state = self.state.clone();
         let submit = self.on_submit.clone();
+        let escape = self.on_escape.clone();
         ctx.on_key(bg_id, move |ev| {
             let Event::Key { kind, key, chars, modifiers } = ev else { return };
             // Held keys type and move again; a held Enter submits once.
             if !kind.pressed() || (*kind == KeyEventKind::Repeat && *key == crate::event::Key::Enter) {
+                return;
+            }
+            if *kind == KeyEventKind::Down && *key == crate::event::Key::Escape {
+                if let Some(f) = &escape {
+                    f();
+                }
                 return;
             }
             let mut e = state.get_cloned();

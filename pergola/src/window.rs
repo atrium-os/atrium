@@ -303,6 +303,7 @@ impl Window {
             app.set_theme(t);
         }
         app.set_popups(true);
+        app.set_viewport(crate::geom::Size::new(self.width, self.height));
         let min_due = std::mem::take(&mut self.min_due);
         if min_due {
             crate::layout::request_natural_min();
@@ -764,6 +765,7 @@ fn resized<V: View>(k: &mut f32, size: &mut (f32, f32), (width, height, scale): 
     }
     let wider = width != size.0;
     *size = (width, height);
+    app.set_viewport(crate::geom::Size::new(width, height));
     app.resend_all();
     app.invalidate();
     Some(wider)

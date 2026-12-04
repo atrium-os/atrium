@@ -42,10 +42,13 @@ impl Button {
             self.rect.w()
         } else if self.icon.is_some() {
             // Square, as tall as the button.
-            size::button_height()
+            if self.rect.h() > 0.0 { self.rect.h() } else { size::button_height() }
         } else {
-            let lead = if self.lead.is_some() { type_size::MD + size::em(6.0) } else { 0.0 };
-            text_w(&self.label, type_size::MD, Weight::Medium) + lead + 2.0 * size::em(space::SM)
+            let label_sz = self.label_font_size();
+            let icon_sz = self.resolved_icon_size();
+            let pad = if self.is_compact() { space::XS } else { space::SM };
+            let lead = if self.lead.is_some() { icon_sz + size::em(6.0) } else { 0.0 };
+            text_w(&self.label, label_sz, Weight::Medium) + lead + 2.0 * size::em(pad)
         }
     }
 }
@@ -60,7 +63,7 @@ impl Widget for Button {
         self
     }
     fn baseline(&self, s: Size) -> Option<f32> {
-        Some(centred(s.h, type_size::MD))
+        Some(centred(s.h, self.label_font_size()))
     }
 }
 
@@ -129,15 +132,35 @@ impl Widget for RadioGroup {
 }
 
 impl Segmented {
-    /// Its width: as given, or every segment as wide as the widest label
-    /// with `md` padding each side.
+    /// Its width: as given, or every segment as wide as the widest item
+    /// with padding each side.
     pub fn natural_width(&self) -> f32 {
         if self.rect.w() > 0.0 {
             return self.rect.w();
         }
-        let n = self.labels.len().max(1) as f32;
-        let widest = self.labels.iter().map(|l| text_w(l, type_size::SM, Weight::Medium)).fold(0.0f32, f32::max);
-        n * (widest + 2.0 * space::MD) + 2.0 * (n + 1.0)
+        let items = self.effective_items();
+        let n = items.len().max(1) as f32;
+        let icon_sz = self.resolved_icon_size();
+        let icon_only = items.iter().all(|it| it.icon.is_some() && it.label.as_deref().unwrap_or("").is_empty());
+        if icon_only {
+            let seg_w = (self.rect.h().max(size::button_height_compact()) - 2.0).max(icon_sz + 8.0);
+            return n * seg_w + 2.0 * (n + 1.0);
+        }
+        let widest = items
+            .iter()
+            .map(|it| {
+                let lw = it.label.as_deref().filter(|l| !l.is_empty()).map_or(0.0, |l| text_w(l, type_size::SM, Weight::Medium));
+                let iw = it.icon.map_or(0.0, |_| icon_sz);
+                let gap = if lw > 0.0 && iw > 0.0 { space::XXS } else { 0.0 };
+                lw + iw + gap
+            })
+            .fold(0.0f32, f32::max);
+        let pad = if self.rect.h() > 0.0 && self.rect.h() <= size::button_height_compact() + 1.0 {
+            space::XS
+        } else {
+            space::MD
+        };
+        n * (widest + 2.0 * pad) + 2.0 * (n + 1.0)
     }
 }
 
@@ -160,7 +183,8 @@ impl Widget for Tabs {
         self.rect.w() <= 0.0
     }
     fn natural_size(&self) -> Size {
-        let w: f32 = self.labels.iter().map(|l| text_w(l, type_size::MD, Weight::Medium) + TAB_GAP).sum::<f32>() - TAB_GAP;
+        let items = self.effective_items();
+        let w: f32 = items.iter().map(|it| self.measure_tab(it) + TAB_GAP).sum::<f32>() - TAB_GAP;
         Size::new(if self.rect.w() > 0.0 { self.rect.w() } else { w.max(0.0) }, self.rect.h())
     }
     fn framed(mut self, r: Rect) -> Self {
@@ -168,7 +192,7 @@ impl Widget for Tabs {
         self
     }
     fn baseline(&self, s: Size) -> Option<f32> {
-        Some(centred(s.h, type_size::MD))
+        Some(centred(s.h, self.label_font_size()))
     }
 }
 
@@ -187,27 +211,29 @@ impl Widget for Dropdown {
 
 impl Widget for crate::widgets::PanelButton {
     fn natural_size(&self) -> Size {
-        self.rect.size
+        Size::new(self.natural_width(), self.rect.h())
     }
     fn framed(mut self, r: Rect) -> Self {
         frame(&mut self.rect, r);
         self
     }
     fn baseline(&self, s: Size) -> Option<f32> {
-        Some(centred(s.h, type_size::MD))
+        let sz = if self.rect.h() <= size::button_height_compact() + 1.0 { type_size::SM } else { type_size::MD };
+        Some(centred(s.h, sz))
     }
 }
 
 impl Widget for crate::widgets::MenuButton {
     fn natural_size(&self) -> Size {
-        self.rect.size
+        Size::new(self.natural_width(), self.rect.h())
     }
     fn framed(mut self, r: Rect) -> Self {
         frame(&mut self.rect, r);
         self
     }
     fn baseline(&self, s: Size) -> Option<f32> {
-        Some(centred(s.h, type_size::MD))
+        let sz = if self.rect.h() <= size::button_height_compact() + 1.0 { type_size::SM } else { type_size::MD };
+        Some(centred(s.h, sz))
     }
 }
 

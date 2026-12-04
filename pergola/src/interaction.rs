@@ -59,6 +59,9 @@ pub type PointerHandler = Box<dyn Fn(Option<Point>) + 'static>;
 #[derive(Default)]
 pub struct Handlers {
     pub on_click: Option<ClickHandler>,
+    /// Fired on the second click of a double-click (`<= 350 ms`, `<= 4 px`)
+    /// on the same node.
+    pub on_double_click: Option<ClickHandler>,
     /// A pop-up root ([`crate::view::Ctx::popup`]): frescod dismissed its
     /// window (a press outside, focus elsewhere).
     pub on_dismiss: Option<ClickHandler>,

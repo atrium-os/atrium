@@ -35,6 +35,8 @@ pub struct InteractionState {
     pub tip: Option<NodeId>,
     /// Menus may open as pop-up windows (a `Window` hosts the app).
     pub popups: bool,
+    /// Viewport size in logical points, for clamping overlays such as tooltips.
+    pub viewport: Option<crate::geom::Size>,
 }
 
 /// Per-render context handed to `View::render`. Owns the in-construction
@@ -180,6 +182,12 @@ impl<'a> Ctx<'a> {
     /// render pass. Replaces any existing click handler on that node.
     pub fn on_click<F: Fn() + 'static>(&mut self, id: NodeId, handler: F) {
         self.interactions.entry(id).on_click = Some(Box::new(handler) as ClickHandler);
+    }
+
+    /// Attach a double-click handler (`<= 350 ms`, `<= 4 px` between two
+    /// clicks on the same node). Replaces any existing double-click handler.
+    pub fn on_double_click<F: Fn() + 'static>(&mut self, id: NodeId, handler: F) {
+        self.interactions.entry(id).on_double_click = Some(Box::new(handler) as ClickHandler);
     }
 
     /// Attach a key handler. Fires on each `Event::Key` while the
@@ -405,7 +413,40 @@ impl<'a> Ctx<'a> {
             let m = Node::measure_text(&text, &style);
             let (px, py) = (space::XS, space::XXS);
             let (w, h) = (m.w + 2.0 * px, m.h + 2.0 * py);
-            let r = crate::geom::Rect::new(anchor.x() + (anchor.w() - w) / 2.0, anchor.y() + anchor.h() + space::XS, w, h);
+            let vp = ctx.state.viewport.or_else(|| {
+                let mut max_x = 0.0f32;
+                let mut max_y = 0.0f32;
+                for root_id in ctx.tree.roots() {
+                    if let Some(node) = ctx.tree.get(root_id) {
+                        let rr = node.rect();
+                        if rr.w() > 0.0 && rr.h() > 0.0 && rr.w() < 50_000.0 && rr.h() < 50_000.0 {
+                            max_x = max_x.max(rr.x() + rr.w());
+                            max_y = max_y.max(rr.y() + rr.h());
+                        }
+                    }
+                }
+                (max_x > 0.0 && max_y > 0.0).then_some(crate::geom::Size::new(max_x, max_y))
+            });
+            let margin = space::XXS;
+            let raw_x = anchor.x() + (anchor.w() - w) / 2.0;
+            let raw_y = anchor.y() + anchor.h() + space::XS;
+            let (x, y) = if let Some(vp) = vp {
+                let x = raw_x.clamp(margin, (vp.w - w - margin).max(margin));
+                let y = if raw_y + h > vp.h - margin {
+                    let above = anchor.y() - h - 6.0;
+                    if above >= margin || anchor.y() > vp.h - (anchor.y() + anchor.h()) {
+                        above.max(margin)
+                    } else {
+                        raw_y.min((vp.h - h - margin).max(margin))
+                    }
+                } else {
+                    raw_y
+                };
+                (x, y)
+            } else {
+                (raw_x, raw_y)
+            };
+            let r = crate::geom::Rect::new(x, y, w, h);
             let bg = ctx.tree.insert(None, Node::Rect { rect: r, fill: t.bg_inverse(), radius: radius::XS });
             ctx.tree.insert(Some(bg), Node::Text { rect: crate::geom::Rect::new(r.x() + px, r.y() + py, m.w, m.h), content: text, style });
         });
