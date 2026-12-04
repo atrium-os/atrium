@@ -22,6 +22,7 @@ path = "examples/scroll_cost.rs"
 atrium-open = { path = "../atrium-open" }
 portcullis-ipc = { path = "../portcullis/portcullis-ipc" }
 officina-core = { path = "../officina-core" }
+officina-chrome = { path = "../officina-chrome" }
 officina-grid = { path = "../officina-grid" }
 officina-shapes = { path = "../officina-shapes" }
 officina-text = { path = "../officina-text" }

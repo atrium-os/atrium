@@ -707,6 +707,18 @@ fn main() {
         let wait = if printing.is_some() || print_pdf.is_some() { wait.min(20) } else { wait };
         let mut close_requested = false;
         let stepped = win.step_with(&mut app, Some(Duration::from_millis(wait)), |ev| match ev {
+            // While Command Palette is open, route Up/Down/Enter/Esc (including repeat)
+            // before TextField swallows navigation keys.
+            fresco_client::Event::Key { pressed: true, .. }
+                if run.sheets.chrome.palette.is_open() =>
+            {
+                if let Some(pev) = pergola::input::translate(ev) {
+                    if run.sheets.handle_chrome_key(&pev) {
+                        return true;
+                    }
+                }
+                false
+            }
             fresco_client::Event::Key { hid_usage: 0x29, pressed: true, repeat: false, .. } => {
                 let Some(cmd) = run.sheets.authoring_escape() else { return false };
                 run.sheets.cmds.lock().unwrap().push(cmd);
@@ -858,7 +870,7 @@ fn main() {
                     discard = true;
                     break 'main;
                 }
-                Cmd::CloseCancel | Cmd::Undo | Cmd::Redo | Cmd::Repeat | Cmd::RemoveMacros | Cmd::Author(_) | Cmd::Data(_) | Cmd::PasswordOpen | Cmd::ChartKind(_) | Cmd::SlicerPress(_) | Cmd::ChartLegend(_) | Cmd::ChartGroup(_) | Cmd::ChartTitle | Cmd::ChartDelete | Cmd::ChartDone | Cmd::FilterToggle(_) | Cmd::FilterAll(_) | Cmd::FilterApply | Cmd::FilterCancel | Cmd::ListPick(_) | Cmd::ListCancel | Cmd::Valid(_) | Cmd::UseSelection | Cmd::FilterOpen(..) | Cmd::FilterCond(_) | Cmd::FilterCond2(_) | Cmd::FilterJoin(_) | Cmd::FilterDate(_) | Cmd::FilterColor(_) | Cmd::Format(_) | Cmd::ColorBarClose | Cmd::ColorHex | Cmd::Cond(_) | Cmd::Pivot(_) | Cmd::Review(_) | Cmd::Tab(_) | Cmd::FillOptions | Cmd::StatsMenu | Cmd::StatsToggle(_) | Cmd::Selected | Cmd::PainterOff | Cmd::Zoom(_) | Cmd::ListsForget(_) | Cmd::ListsClose | Cmd::Names(_) | Cmd::Watch(_) | Cmd::StatsClose | Cmd::InspectRemove(_) | Cmd::InspectClose => {}
+                Cmd::CloseCancel | Cmd::Undo | Cmd::Redo | Cmd::Repeat | Cmd::RemoveMacros | Cmd::Author(_) | Cmd::Data(_) | Cmd::PasswordOpen | Cmd::ChartKind(_) | Cmd::SlicerPress(_) | Cmd::ChartLegend(_) | Cmd::ChartGroup(_) | Cmd::ChartTitle | Cmd::ChartDelete | Cmd::ChartDone | Cmd::FilterToggle(_) | Cmd::FilterAll(_) | Cmd::FilterApply | Cmd::FilterCancel | Cmd::ListPick(_) | Cmd::ListCancel | Cmd::Valid(_) | Cmd::UseSelection | Cmd::FilterOpen(..) | Cmd::FilterCond(_) | Cmd::FilterCond2(_) | Cmd::FilterJoin(_) | Cmd::FilterDate(_) | Cmd::FilterColor(_) | Cmd::Format(_) | Cmd::ColorBarClose | Cmd::ColorHex | Cmd::Cond(_) | Cmd::Pivot(_) | Cmd::Review(_) | Cmd::Tab(_) | Cmd::FillOptions | Cmd::StatsMenu | Cmd::StatsToggle(_) | Cmd::Selected | Cmd::PainterOff | Cmd::Zoom(_) | Cmd::ListsForget(_) | Cmd::ListsClose | Cmd::Names(_) | Cmd::Watch(_) | Cmd::StatsClose | Cmd::InspectRemove(_) | Cmd::InspectClose | Cmd::TogglePalette | Cmd::ToggleRibbon | Cmd::ToggleInspector | Cmd::ToggleFormulaBar | Cmd::FontFamily(_) | Cmd::FontSizePt(_) | Cmd::BorderPreset(_) | Cmd::AutoAgg(_) | Cmd::CondPreset(..) | Cmd::SparkPreset(_) | Cmd::NameBoxGo | Cmd::FormulaStartEdit | Cmd::FormulaCommit | Cmd::FormulaCancel => {}
             }
         }
         if let Some(include_comments) = want_print.take() {

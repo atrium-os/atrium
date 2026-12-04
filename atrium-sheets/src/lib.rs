@@ -5,6 +5,7 @@
 
 pub mod app;
 pub mod bench;
+pub mod chrome;
 pub mod clipboard;
 mod comment;
 pub mod condfmt;

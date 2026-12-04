@@ -2212,8 +2212,10 @@ fn text_to_columns(d: &mut Doc, sel: CellRange, cursor: (u32, u32), how: Split) 
 }
 
 /// Alt+=: on one cell, a SUM of the run of numbers just above it (else just
-/// left of it). On a range, a SUM of each of its columns in the row under it.
-fn auto_sum(d: &mut Doc, sel: CellRange) -> Result<String, String> {
+/// On a single cell, a `SUM` (or `AVERAGE`/`COUNT`/`MIN`/`MAX`) of the numbers
+/// just above it (or, if none, just left of it). On a range, that function over
+/// each column in the row under it.
+pub fn auto_aggregate(d: &mut Doc, sel: CellRange, func: &str) -> Result<String, String> {
     use officina_grid::addr::a1;
     use officina_grid::Input;
     let s = d.sheet;
@@ -2225,7 +2227,7 @@ fn auto_sum(d: &mut Doc, sel: CellRange) -> Result<String, String> {
             top -= 1;
         }
         let formula = if top < r {
-            format!("=SUM({}:{})", a1(top, c), a1(r - 1, c))
+            format!("={func}({}:{})", a1(top, c), a1(r - 1, c))
         } else {
             let mut left = c;
             while left > 0 && c - left < MAX_SPLIT_ROWS && num(d, r, left - 1) {
@@ -2234,7 +2236,7 @@ fn auto_sum(d: &mut Doc, sel: CellRange) -> Result<String, String> {
             if left == c {
                 return Err("There are no numbers just above or left of this cell to sum.".into());
             }
-            format!("=SUM({}:{})", a1(r, left), a1(r, c - 1))
+            format!("={func}({}:{})", a1(r, left), a1(r, c - 1))
         };
         return if d.type_into(r, c, &formula) { Ok(format!("{} is {}.", a1(r, c), &formula[1..])) } else { Err(d.status.clone()) };
     }
@@ -2250,9 +2252,13 @@ fn auto_sum(d: &mut Doc, sel: CellRange) -> Result<String, String> {
     if busy {
         return Err(format!("Row {} under the selection isn't empty; the totals go there.", below + 1));
     }
-    let row: Vec<Input> = (sel.c0..=sel.c1).map(|c| Input::Formula(format!("=SUM({}:{})", a1(sel.r0, c), a1(sel.r1, c)))).collect();
+    let row: Vec<Input> = (sel.c0..=sel.c1).map(|c| Input::Formula(format!("={func}({}:{})", a1(sel.r0, c), a1(sel.r1, c)))).collect();
     d.run("AutoSum", vec![GridOp::block(s, below, sel.c0, vec![row])]);
     Ok(format!("Totals in row {}.", below + 1))
+}
+
+fn auto_sum(d: &mut Doc, sel: CellRange) -> Result<String, String> {
+    auto_aggregate(d, sel, "SUM")
 }
 
 /// A Go To reference: `B4`, `B4:D9`, `C:C`, `3:5`, any of them after

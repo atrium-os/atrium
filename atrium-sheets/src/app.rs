@@ -27,18 +27,17 @@ pub use authoring::{AuthorCmd, OutlineCmd, Split};
 
 /// The slot the system picker's sheet goes into.
 pub const PICKER_SLOT: u64 = 1;
-pub const TOOLBAR_H: f32 = 48.0;
+pub const TOOLBAR_H: f32 = officina_chrome::RIBBON_EXPANDED_H;
 pub const FORMULA_H: f32 = 30.0;
-pub const STATUS_H: f32 = 26.0;
+pub const STATUS_H: f32 = officina_chrome::STATUS_BAR_COMPACT_H;
+/// Height of the transient inline input bar rendered above the sheet-tab strip
+/// whenever an inline editor (Rename, Comment, Goal Seek, Sort, etc.) is open.
+pub const INLINE_BAR_H: f32 = 34.0;
 /// The zoom's range, in percent, as Excel's.
 pub const MIN_ZOOM: u16 = officina_grid::book::ZOOM_MIN;
 pub const MAX_ZOOM: u16 = officina_grid::book::ZOOM_MAX;
 /// One Zoom In or Zoom Out step, in percent.
 pub const ZOOM_STEP: u16 = 10;
-/// The toolbar's Format Painter button.
-const FORMAT_PAINTER_W: f32 = 124.0;
-/// The status bar's zoom control: −, the percent, +.
-const ZOOM_BAR_W: f32 = 96.0;
 
 /// The View menu's window commands (Excel's New Window, Arrange All, View
 /// Side by Side), on a second window into the same workbook.
@@ -235,6 +234,34 @@ pub enum Cmd {
     Cond(CondCmd),
     /// The pivot field list.
     Pivot(PivotCmd),
+    /// Toggle the universal Command Palette (`Ctrl+Shift+P`).
+    TogglePalette,
+    /// Collapse or expand the 2-tier Ribbon (`Ctrl+F1`).
+    ToggleRibbon,
+    /// Open or close the collapsible Right Inspector (`Ctrl+Alt+I`).
+    ToggleInspector,
+    /// Show or hide the Formula Bar (View tab).
+    ToggleFormulaBar,
+    /// Font family chosen from `FontCluster` (index into `chrome::FONT_FAMILIES`).
+    FontFamily(usize),
+    /// Exact font size chosen from `FontCluster` `Stepper` (points).
+    FontSizePt(u16),
+    /// Border preset chosen from `BorderZonePicker`.
+    BorderPreset(officina_chrome::BorderPreset),
+    /// AutoSum split-button aggregate (`0=SUM, 1=AVERAGE, 2=COUNT, 3=MIN, 4=MAX`).
+    AutoAgg(u8),
+    /// One-click visual Conditional Formatting preset `(kind, choice)`.
+    CondPreset(usize, usize),
+    /// One-click visual Sparkline preset (`0=Line, 1=Column, 2=WinLoss`).
+    SparkPreset(u8),
+    /// Name Box submitted (navigate via Go To).
+    NameBoxGo,
+    /// Formula bar clicked to begin editing the cursor cell.
+    FormulaStartEdit,
+    /// Formula bar Commit (`✓` or Enter).
+    FormulaCommit,
+    /// Formula bar Cancel (`×` or Esc).
+    FormulaCancel,
 }
 
 /// What the pivot field list asks for.
@@ -428,6 +455,7 @@ pub struct Ui {
 #[derive(Clone)]
 pub struct Sheets {
     authoring: authoring::Authoring,
+    pub chrome: crate::chrome::ChromeState,
     pub launcher: bool,
     pub pending_books: Mutable<Vec<portcullis_ipc::PendingWorkbook>>,
     pub doc: Rc<RefCell<Doc>>,
@@ -476,8 +504,8 @@ pub struct Sheets {
     pub filter_scroll: Mutable<ScrollState>,
     /// Asking whether to save before the window closes.
     pub closing: Mutable<bool>,
-    import_notes_open: Mutable<bool>,
-    import_note: Mutable<usize>,
+    pub(crate) import_notes_open: Mutable<bool>,
+    pub(crate) import_note: Mutable<usize>,
     pub cond: Mutable<crate::condfmt::CondPanel>,
     /// Compare with…: the pane, and the other copy it compares with.
     pub review: Mutable<crate::review::ReviewPane>,
@@ -538,7 +566,7 @@ pub struct Sheets {
     pub stats_shown: Rc<Cell<u8>>,
     pub stats_menu: Mutable<MenuState>,
     /// Where the summary was drawn (x, y, width), to put its menu by it.
-    stats_at: Rc<Cell<(f32, f32, f32)>>,
+    pub(crate) stats_at: Rc<Cell<(f32, f32, f32)>>,
     /// Format Painter, on: the copied cells and where they were, and whether
     /// it stays on after painting.
     pub painter: Rc<RefCell<Option<(Rc<officina_grid::clip::Clip>, officina_grid::Rect, bool)>>>,
@@ -599,13 +627,19 @@ impl Sheets {
             stats_menu: menu(),
             filter_cond_menu: menu(),
             filter_cond2_menu: menu(),
-            authoring: authoring::Authoring::new(&rev), launcher: false, pending_books: Mutable::new(Vec::new()), doc, source, scroll, grid, ui, rev, cmds: Arc::new(Mutex::new(Vec::new())), size: Rc::new(Cell::new(size)), lists_open: Mutable::new(false), names_open: Mutable::new(false), password: Mutable::new(PasswordBar::default()), password_text: Mutable::new(TextEdit::new("").secret(true)), chart_title: Mutable::new(TextEdit::new("")), chart_loaded: Rc::new(Cell::new(None)), filter: Mutable::new(FilterPanel::default()), filter_search: Mutable::new(TextEdit::new("")), filter_scroll: Mutable::new(ScrollState::default()), closing: Mutable::new(false), import_notes_open: Mutable::new(false), import_note: Mutable::new(0), cond: Mutable::new(crate::condfmt::CondPanel::default()), review: Mutable::new(crate::review::ReviewPane::default()), theirs: Rc::new(RefCell::new(None)), review_scroll: Mutable::new(ScrollState::default()), review_detail_scroll: Mutable::new(ScrollState::default()), cond_range: Mutable::new(TextEdit::new("")), cond_a: Mutable::new(TextEdit::new("")), cond_b: Mutable::new(TextEdit::new("")), pivot_pane: Mutable::new(crate::pivotpane::PivotPane::default()), pivot_scroll: Mutable::new(ScrollState::default()), tab_first: Mutable::new(0), renaming: Mutable::new(false), coloring: Mutable::new(false), rename_text: Mutable::new(TextEdit::new("")), commenting: Mutable::new(None), thread_edit: Mutable::new(None), mention_people: Mutable::new(None), mention_query: Mutable::new(TextEdit::new("")), comment_text, linking: Mutable::new(None), link_text: Mutable::new(TextEdit::new("")), size_bar: Mutable::new(None), paste_bar: Mutable::new(None), size_text: Mutable::new(TextEdit::new("")), link_press: Rc::new(Cell::new(None)), opened: Arc::new(Mutex::new(None)), list: Mutable::new(ListPanel::default()), valid: Mutable::new(crate::validation::Panel::default()), valid_text: Rc::new((0..crate::validation::FIELDS).map(|_| Mutable::new(TextEdit::new(""))).collect()), list_search: Mutable::new(TextEdit::new("")), list_scroll: Mutable::new(ScrollState::default()), going: Mutable::new(false), color_bar: Mutable::new(None), goto_text: Mutable::new(TextEdit::new("")), coding: Mutable::new(false), code_text: Mutable::new(TextEdit::new("")), hex_text: Mutable::new(TextEdit::new("")), naming: Mutable::new(false), sorting: Mutable::new(false), sort_text: Mutable::new(TextEdit::new("")), seeking: Mutable::new(false), seek_text: Mutable::new(TextEdit::new("")), last_repeat: Cell::new(None), stats_cache: Rc::new(RefCell::new(None)), stats_shown: Rc::new(Cell::new(crate::data::STATS_DEFAULT)), stats_at: Rc::new(Cell::new((0.0, 0.0, 0.0))), painter: Rc::new(RefCell::new(None)), angling: Mutable::new(false), angle_text: Mutable::new(TextEdit::new("")), splitting: Mutable::new(None), split_text: Mutable::new(TextEdit::new("")), name_rename: Mutable::new(None), name_refers: Mutable::new(false), name_text: Mutable::new(TextEdit::new("")), filter_a: Mutable::new(TextEdit::new("")), filter_b: Mutable::new(TextEdit::new("")), filter_c: Mutable::new(TextEdit::new("")), watch_open: Mutable::new(false), stats_open: Mutable::new(false), inspect_open: Mutable::new(false), twin: Rc::new(RefCell::new(None)) }
+            authoring: authoring::Authoring::new(&rev), chrome: crate::chrome::ChromeState::new(&rev), launcher: false, pending_books: Mutable::new(Vec::new()), doc, source, scroll, grid, ui, rev, cmds: Arc::new(Mutex::new(Vec::new())), size: Rc::new(Cell::new(size)), lists_open: Mutable::new(false), names_open: Mutable::new(false), password: Mutable::new(PasswordBar::default()), password_text: Mutable::new(TextEdit::new("").secret(true)), chart_title: Mutable::new(TextEdit::new("")), chart_loaded: Rc::new(Cell::new(None)), filter: Mutable::new(FilterPanel::default()), filter_search: Mutable::new(TextEdit::new("")), filter_scroll: Mutable::new(ScrollState::default()), closing: Mutable::new(false), import_notes_open: Mutable::new(false), import_note: Mutable::new(0), cond: Mutable::new(crate::condfmt::CondPanel::default()), review: Mutable::new(crate::review::ReviewPane::default()), theirs: Rc::new(RefCell::new(None)), review_scroll: Mutable::new(ScrollState::default()), review_detail_scroll: Mutable::new(ScrollState::default()), cond_range: Mutable::new(TextEdit::new("")), cond_a: Mutable::new(TextEdit::new("")), cond_b: Mutable::new(TextEdit::new("")), pivot_pane: Mutable::new(crate::pivotpane::PivotPane::default()), pivot_scroll: Mutable::new(ScrollState::default()), tab_first: Mutable::new(0), renaming: Mutable::new(false), coloring: Mutable::new(false), rename_text: Mutable::new(TextEdit::new("")), commenting: Mutable::new(None), thread_edit: Mutable::new(None), mention_people: Mutable::new(None), mention_query: Mutable::new(TextEdit::new("")), comment_text, linking: Mutable::new(None), link_text: Mutable::new(TextEdit::new("")), size_bar: Mutable::new(None), paste_bar: Mutable::new(None), size_text: Mutable::new(TextEdit::new("")), link_press: Rc::new(Cell::new(None)), opened: Arc::new(Mutex::new(None)), list: Mutable::new(ListPanel::default()), valid: Mutable::new(crate::validation::Panel::default()), valid_text: Rc::new((0..crate::validation::FIELDS).map(|_| Mutable::new(TextEdit::new(""))).collect()), list_search: Mutable::new(TextEdit::new("")), list_scroll: Mutable::new(ScrollState::default()), going: Mutable::new(false), color_bar: Mutable::new(None), goto_text: Mutable::new(TextEdit::new("")), coding: Mutable::new(false), code_text: Mutable::new(TextEdit::new("")), hex_text: Mutable::new(TextEdit::new("")), naming: Mutable::new(false), sorting: Mutable::new(false), sort_text: Mutable::new(TextEdit::new("")), seeking: Mutable::new(false), seek_text: Mutable::new(TextEdit::new("")), last_repeat: Cell::new(None), stats_cache: Rc::new(RefCell::new(None)), stats_shown: Rc::new(Cell::new(crate::data::STATS_DEFAULT)), stats_at: Rc::new(Cell::new((0.0, 0.0, 0.0))), painter: Rc::new(RefCell::new(None)), angling: Mutable::new(false), angle_text: Mutable::new(TextEdit::new("")), splitting: Mutable::new(None), split_text: Mutable::new(TextEdit::new("")), name_rename: Mutable::new(None), name_refers: Mutable::new(false), name_text: Mutable::new(TextEdit::new("")), filter_a: Mutable::new(TextEdit::new("")), filter_b: Mutable::new(TextEdit::new("")), filter_c: Mutable::new(TextEdit::new("")), watch_open: Mutable::new(false), stats_open: Mutable::new(false), inspect_open: Mutable::new(false), twin: Rc::new(RefCell::new(None)) }
     }
 
-    /// Escape closes an open authoring panel before reaching the worksheet.
+    /// Escape closes an open palette, formula edit, or authoring panel before reaching the worksheet.
     pub fn authoring_escape(&self) -> Option<Cmd> {
         if self.password.get_cloned().open || self.closing.get() || self.ui.get_cloned().asking {
             return None;
+        }
+        if self.chrome.palette.is_open() {
+            return Some(Cmd::TogglePalette);
+        }
+        if self.chrome.formula_editing.get() {
+            return Some(Cmd::FormulaCancel);
         }
         if self.painter.borrow().is_some() {
             return Some(Cmd::PainterOff);
@@ -623,19 +657,77 @@ impl Sheets {
         self.authoring.escape().map(Cmd::Author)
     }
 
+    /// Handles Pergola `Event::Key` shortcuts for Command Palette (`Ctrl+Shift+P`),
+    /// Ribbon collapse (`Ctrl+F1`), and Right Inspector (`Ctrl+Alt+I`), plus
+    /// Command Palette keyboard navigation while open.
+    ///
+    /// Preserves all Excel/Sheets shortcuts (`Ctrl+K` Hyperlink, `Ctrl+0` Hide Cols,
+    /// `Ctrl+-` Delete Cells, `Ctrl++` Insert Cells, `Ctrl+Alt+=/-` Zoom, `Ctrl+P` Print).
+    pub fn handle_chrome_key(&self, ev: &pergola::event::Event) -> bool {
+        use pergola::event::{Event, Key, KeyEventKind};
+        if self.launcher || self.password.get_cloned().open || self.closing.get() || self.ui.get_cloned().asking {
+            return false;
+        }
+        if self.chrome.palette.is_open() {
+            let entries = crate::chrome::build_palette_entries(self);
+            if let Some(chosen) = self.chrome.palette.handle_key(ev, &entries) {
+                if let Some(cmd) = chosen {
+                    crate::chrome::push_cmd(&self.cmds, cmd);
+                }
+                self.changed();
+                return true;
+            }
+        }
+        if officina_chrome::CommandPaletteState::is_trigger_shortcut(ev) {
+            self.chrome.palette.toggle();
+            self.changed();
+            return true;
+        }
+        if self.chrome.ribbon.handle_shortcut(ev) {
+            self.changed();
+            return true;
+        }
+        if let Event::Key {
+            kind: KeyEventKind::Down,
+            key: Key::Char,
+            modifiers,
+            chars,
+        } = ev
+        {
+            if (modifiers.ctrl || modifiers.meta)
+                && modifiers.alt
+                && !modifiers.shift
+                && chars.eq_ignore_ascii_case("i")
+            {
+                self.chrome.inspector.toggle();
+                self.changed();
+                return true;
+            }
+        }
+        false
+    }
+
     /// A key for the whole window (its USB HID usage and Fresco's modifier
-    /// bits): Excel's file, find, print and Name Manager keys. A cell being
-    /// edited is entered first, as Excel does. None leaves the key to the view.
+    /// bits): Excel's file, find, print and Name Manager keys, plus Officina's
+    /// Command Palette (`Ctrl+Shift+P`), Ribbon fold (`Ctrl+F1`), and Inspector
+    /// (`Ctrl+Alt+I`). A cell being edited is entered first, as Excel does.
+    /// None leaves the key to the view.
     pub fn window_key(&self, usage: u16, modifiers: u8) -> Option<Cmd> {
         const CTRL: u8 = 0b0001_0001;
         const SHIFT: u8 = 0b0010_0010;
+        const ALT: u8 = 0b0100_0100;
+        const GUI: u8 = 0b1000_1000;
         const ALT_GUI: u8 = 0b1100_1100;
         // Ctrl+Alt+F9 (Excel's full calculation) is F9 here: F9 already does everything.
-        let modifiers = if usage == 0x42 && modifiers & CTRL != 0 && modifiers & 0b0100_0100 != 0 && modifiers & 0b1010_1010 == 0 { 0 } else { modifiers };
+        let modifiers = if usage == 0x42 && modifiers & CTRL != 0 && modifiers & ALT != 0 && modifiers & (SHIFT | GUI) == 0 { 0 } else { modifiers };
         let blocked = self.password.get_cloned().open || self.closing.get() || self.ui.get_cloned().asking;
         // Ctrl+Alt+= and Ctrl+Alt+-: Excel's zoom in and out (the cell being edited stays).
-        if !blocked && !self.launcher && matches!(usage, 0x2d | 0x2e) && modifiers & CTRL != 0 && modifiers & 0b0100_0100 != 0 && modifiers & 0b1000_1000 == 0 {
+        if !blocked && !self.launcher && matches!(usage, 0x2d | 0x2e) && modifiers & CTRL != 0 && modifiers & ALT != 0 && modifiers & GUI == 0 {
             return Some(Cmd::Data(if usage == 0x2e { crate::data::DataCmd::ZoomIn } else { crate::data::DataCmd::ZoomOut }));
+        }
+        // Ctrl+Alt+I: Toggle Right Inspector (without disturbing an active cell edit).
+        if !blocked && !self.launcher && usage == 0x0c && modifiers & CTRL != 0 && modifiers & ALT != 0 && modifiers & (SHIFT | GUI) == 0 {
+            return Some(Cmd::ToggleInspector);
         }
         if blocked || modifiers & ALT_GUI != 0 {
             return None;
@@ -645,6 +737,14 @@ impl Sheets {
         // F3 and Shift+F3 add to a formula being typed: the editor stays.
         if !ctrl && usage == 0x3c && !self.launcher {
             return Some(Cmd::Data(if shift { crate::data::DataCmd::InsertFunction } else { crate::data::DataCmd::PasteName }));
+        }
+        // Ctrl+Shift+P: Command Palette (matched BEFORE Ctrl+P Print; does not force-commit).
+        if !self.launcher && usage == 0x13 && ctrl && shift {
+            return Some(Cmd::TogglePalette);
+        }
+        // Ctrl+F1: Fold / Unfold Ribbon.
+        if !self.launcher && usage == 0x3a && ctrl && !shift {
+            return Some(Cmd::ToggleRibbon);
         }
         let cmd = match (usage, ctrl, shift) {
             // F9 (also Ctrl+Alt+F9) and Shift+F9; not while editing, where
@@ -2439,38 +2539,120 @@ impl Sheets {
         self.rev.set(self.rev.get().wrapping_add(1));
     }
 
-    /// The tab strip at `y`: add, earlier, later, then the tabs that fit; or
-    /// the rename bar in its place.
-    fn render_tabs(&self, ctx: &mut Ctx, w: f32, y: f32) {
+    /// Dedicated `28 px` Sheet Tabs strip at `y`: `+`, `‹`, `›`, scrollable
+    /// sheet tabs with color accent indicator, and compact `⋯` sheet actions.
+    /// Never hijacked by transient bars (which render in [`Self::render_inline_bar`]).
+    fn render_sheet_tabs(&self, ctx: &mut Ctx, w: f32, y: f32) {
         use crate::tabs::{TabCmd, TABS_H, TABS_X};
         let t = ctx.theme;
         let push = |c: TabCmd| {
             let cmds = self.cmds.clone();
-            move || cmds.lock().unwrap().push(Cmd::Tab(c))
+            move || crate::chrome::push_cmd(&cmds, Cmd::Tab(c))
         };
         ctx.add(Node::Rect { rect: Rect::new(0.0, y, w, TABS_H), fill: t.bg_surface(), radius: 0.0 });
         ctx.add(Node::Rect { rect: Rect::new(0.0, y, w, 1.0), fill: t.border_default(), radius: 0.0 });
+        Button::ghost("Add Sheet")
+            .icon(pergola::widgets::phosphor::PLUS)
+            .icon_size(14.0)
+            .at(4.0, y + 3.0)
+            .width(26.0)
+            .height(22.0)
+            .tooltip("Add Sheet  Shift+F11")
+            .on_click(push(TabCmd::Add))
+            .render(ctx);
+        Button::ghost("Previous Sheet Tab")
+            .icon(pergola::widgets::phosphor::CARET_LEFT)
+            .icon_size(14.0)
+            .at(32.0, y + 3.0)
+            .width(24.0)
+            .height(22.0)
+            .tooltip("Scroll Tabs Left")
+            .on_click(push(TabCmd::Earlier))
+            .render(ctx);
+        Button::ghost("Next Sheet Tab")
+            .icon(pergola::widgets::phosphor::CARET_RIGHT)
+            .icon_size(14.0)
+            .at(58.0, y + 3.0)
+            .width(24.0)
+            .height(22.0)
+            .tooltip("Scroll Tabs Right")
+            .on_click(push(TabCmd::Later))
+            .render(ctx);
+        let d = self.doc.borrow();
+        let first = self.tab_first.get().min(d.wb.sheet_count().saturating_sub(1) as u16);
+        let tab_room = (w - TABS_X - 36.0).max(0.0);
+        for (s, x, tw) in crate::tabs::visible(&d.wb, first, tab_room) {
+            let on = s == d.sheet;
+            let r = Rect::new(TABS_X + x, y + 1.0, tw - 2.0, TABS_H - 2.0);
+            // The tab holds its label and bars, so a press on any of them
+            // reaches the tab (a sibling label took the press and dropped it).
+            let hit = ctx.push(Node::Rect { rect: r, fill: if on { t.bg_canvas() } else { Color::TRANSPARENT }, radius: 0.0 });
+            // Its colour as a bar along the bottom (thicker on screen), or
+            // the accent under the tab on screen.
+            match d.wb.sheet(s).tab_color {
+                Some(rgb) => {
+                    let h = if on { 4.0 } else { 3.0 };
+                    ctx.add(Node::Rect { rect: Rect::new(TABS_X + x, y + TABS_H - 1.0 - h, tw - 2.0, h), fill: crate::tabs::color(rgb), radius: 0.0 });
+                }
+                None if on => {
+                    ctx.add(Node::Rect { rect: Rect::new(TABS_X + x, y + TABS_H - 3.0, tw - 2.0, 2.0), fill: t.accent_mark(), radius: 0.0 });
+                }
+                None => {}
+            }
+            let st = crate::tabs::style(if on { t.text_primary() } else { t.text_secondary() }, on);
+            let name = d.wb.sheet_name(s);
+            ctx.add(Node::Text { rect: Rect::new(TABS_X + x + 12.0, y + 6.0, tw - 24.0, 18.0), content: name, style: st });
+            ctx.pop();
+            let cmds = self.cmds.clone();
+            ctx.on_click(hit, move || crate::chrome::push_cmd(&cmds, Cmd::Tab(TabCmd::Go(s))));
+        }
+        drop(d);
+        if w >= TABS_X + 40.0 {
+            crate::chrome::render_sheet_ops_button(self, ctx, w - 30.0, y + 3.0);
+        }
+    }
+
+    /// Transient inline contextual bar rendered cleanly ABOVE the `28 px` sheet
+    /// tabs strip whenever a contextual editor (Rename, Comment/Thread, Link,
+    /// Go To, Custom Format, Sort, Goal Seek, Size, Paste Special, Color) is open.
+    /// Emits zero nodes when idle so the default canvas stays `>= 75%`.
+    fn render_inline_bar(&self, ctx: &mut Ctx, w: f32, y: f32) {
+        use crate::tabs::TabCmd;
+        let t = ctx.theme;
+        let push = |c: TabCmd| {
+            let cmds = self.cmds.clone();
+            move || crate::chrome::push_cmd(&cmds, Cmd::Tab(c))
+        };
+        let backdrop = |ctx: &mut Ctx| {
+            let back = ctx.add(Node::Rect { rect: Rect::new(0.0, y, w, INLINE_BAR_H), fill: t.bg_elevated(), radius: 0.0 });
+            ctx.on_click(back, || {});
+            ctx.add(Node::Rect { rect: Rect::new(0.0, y, w, 1.0), fill: t.border_default(), radius: 0.0 });
+        };
+        let cy = y + 3.0;
         if self.renaming.get() {
+            backdrop(ctx);
             let st = crate::tabs::style(t.text_primary(), true);
-            ctx.add(Node::Text { rect: Rect::new(12.0, y + 6.0, 100.0, 18.0), content: "Rename sheet".into(), style: st });
+            ctx.add(Node::Text { rect: Rect::new(12.0, cy + 5.0, 100.0, 18.0), content: "Rename sheet".into(), style: st });
             let fw = (w - 120.0 - 180.0).clamp(80.0, 320.0);
             let cmds = self.cmds.clone();
-            TextField::new(self.rename_text.clone()).autofocus(true).at(116.0, y + 2.0).width(fw).on_submit(move |_| cmds.lock().unwrap().push(Cmd::Tab(TabCmd::RenameDone))).render(ctx);
-            Button::primary("Rename").at(124.0 + fw, y + 2.0).width(80.0).on_click(push(TabCmd::RenameDone)).render(ctx);
-            Button::secondary("Cancel").at(212.0 + fw, y + 2.0).width(72.0).on_click(push(TabCmd::RenameCancel)).render(ctx);
+            TextField::new(self.rename_text.clone()).autofocus(true).at(116.0, cy).width(fw).on_submit(move |_| crate::chrome::push_cmd(&cmds, Cmd::Tab(TabCmd::RenameDone))).render(ctx);
+            Button::primary("Rename").at(124.0 + fw, cy).width(80.0).on_click(push(TabCmd::RenameDone)).render(ctx);
+            Button::secondary("Cancel").at(212.0 + fw, cy).width(72.0).on_click(push(TabCmd::RenameCancel)).render(ctx);
             return;
         }
         let warned = self.doc.borrow().warned.clone();
         if let Some((a, msg)) = warned {
+            backdrop(ctx);
             let st = crate::tabs::style(t.text_primary(), true);
             let label = format!("{}: {msg} Keep it?", officina_grid::addr::a1(a.row, a.col));
             let lw = (w - 180.0).max(80.0);
-            ctx.add(Node::Text { rect: Rect::new(12.0, y + 6.0, lw, 18.0), content: label, style: st });
-            Button::primary("Keep").at(w - 160.0, y + 2.0).width(72.0).on_click(push(TabCmd::WarnKeep)).render(ctx);
-            Button::secondary("Undo").at(w - 80.0, y + 2.0).width(72.0).on_click(push(TabCmd::WarnUndo)).render(ctx);
+            ctx.add(Node::Text { rect: Rect::new(12.0, cy + 5.0, lw, 18.0), content: label, style: st });
+            Button::primary("Keep").at(w - 160.0, cy).width(72.0).on_click(push(TabCmd::WarnKeep)).render(ctx);
+            Button::secondary("Undo").at(w - 80.0, cy).width(72.0).on_click(push(TabCmd::WarnUndo)).render(ctx);
             return;
         }
         if let Some(people) = self.mention_people.get_cloned() {
+            backdrop(ctx);
             let query = self.mention_query.get_cloned();
             let suggestions: Vec<_> = people.matches(query.text()).collect();
             let can_add = crate::comment::email_address(query.text()).is_some();
@@ -2481,9 +2663,9 @@ impl Sheets {
             let cmds = self.cmds.clone();
             TextField::new(self.mention_query.clone()).key(0x5348_4d51)
                 .placeholder("Find a person or enter an email")
-                .autofocus(true).at(12.0, y + 2.0).width((width - 74.0).max(80.0))
-                .on_submit(move |_| cmds.lock().unwrap().push(Cmd::Tab(TabCmd::MentionSubmit))).render(ctx);
-            Button::secondary("Cancel").at(width - 54.0, y + 2.0).width(66.0)
+                .autofocus(true).at(12.0, cy).width((width - 74.0).max(80.0))
+                .on_submit(move |_| crate::chrome::push_cmd(&cmds, Cmd::Tab(TabCmd::MentionSubmit))).render(ctx);
+            Button::secondary("Cancel").at(width - 54.0, cy).width(66.0)
                 .on_click(push(TabCmd::MentionClose)).render(ctx);
             if suggestions.is_empty() && !can_add {
                 ctx.add(Node::Text { rect: Rect::new(20.0, top + 8.0, width - 16.0, 18.0),
@@ -2506,6 +2688,7 @@ impl Sheets {
             return;
         }
         if let (Some((_, r, c)), Some(thread)) = (self.commenting.get(), self.thread_edit.get_cloned()) {
+            backdrop(ctx);
             let here = officina_grid::addr::a1(r, c);
             let messages = thread.messages();
             let current = messages.get(thread.index);
@@ -2515,41 +2698,42 @@ impl Sheets {
                 None => format!("Reply on {here}"),
             };
             let st = crate::tabs::style(t.text_primary(), true);
-            ctx.add(Node::Text { rect: Rect::new(12.0, y + 6.0, 186.0, 18.0), content: label, style: st });
+            ctx.add(Node::Text { rect: Rect::new(12.0, cy + 5.0, 186.0, 18.0), content: label, style: st });
             let fw = (w - 536.0).max(88.0);
             let cmds = self.cmds.clone();
-            TextField::new(self.comment_text.clone()).key(0x5348_5443).autofocus(true).at(200.0, y + 2.0).width(fw)
-                .on_submit(move |_| cmds.lock().unwrap().push(Cmd::Tab(TabCmd::CommentDone))).render(ctx);
-            Button::secondary("@ Mention").at(208.0 + fw, y + 2.0).width(80.0)
+            TextField::new(self.comment_text.clone()).key(0x5348_5443).autofocus(true).at(200.0, cy).width(fw)
+                .on_submit(move |_| crate::chrome::push_cmd(&cmds, Cmd::Tab(TabCmd::CommentDone))).render(ctx);
+            Button::secondary("@ Mention").at(208.0 + fw, cy).width(80.0)
                 .on_click(push(TabCmd::MentionOpen)).render(ctx);
             let x = 292.0 + fw;
             if thread.unchanged(&self.comment_text.get_cloned()) {
                 if thread.index > 0 {
-                    Button::secondary("‹").at(x, y + 2.0).width(28.0).tooltip("Previous message")
+                    Button::secondary("‹").at(x, cy).width(28.0).tooltip("Previous message")
                         .on_click(push(TabCmd::ThreadMessage(thread.index - 1))).render(ctx);
                 }
                 if thread.index + 1 < messages.len() {
-                    Button::secondary("›").at(x + 32.0, y + 2.0).width(28.0).tooltip("Next message")
+                    Button::secondary("›").at(x + 32.0, cy).width(28.0).tooltip("Next message")
                         .on_click(push(TabCmd::ThreadMessage(thread.index + 1))).render(ctx);
                 }
                 if current.is_some() && messages.len() < officina_grid::comments::MAX_THREAD_MESSAGES {
-                    Button::secondary("Reply").at(x + 64.0, y + 2.0).width(56.0)
+                    Button::secondary("Reply").at(x + 64.0, cy).width(56.0)
                         .on_click(push(TabCmd::ThreadMessage(messages.len()))).render(ctx);
                 }
             }
             Button::primary(if current.is_some() { "Save" } else { "Post" })
-                .at(x + 124.0, y + 2.0).width(56.0).on_click(push(TabCmd::CommentDone)).render(ctx);
-            Button::secondary("Cancel").at(x + 184.0, y + 2.0).width(64.0).on_click(push(TabCmd::CommentCancel)).render(ctx);
+                .at(x + 124.0, cy).width(56.0).on_click(push(TabCmd::CommentDone)).render(ctx);
+            Button::secondary("Cancel").at(x + 184.0, cy).width(64.0).on_click(push(TabCmd::CommentCancel)).render(ctx);
             return;
         }
         if let Some((_, r, c)) = self.commenting.get() {
+            backdrop(ctx);
             let st = crate::tabs::style(t.text_primary(), true);
             let label = format!("Comment on {}", officina_grid::addr::a1(r, c));
-            ctx.add(Node::Text { rect: Rect::new(12.0, y + 6.0, 130.0, 18.0), content: label, style: st });
+            ctx.add(Node::Text { rect: Rect::new(12.0, cy + 5.0, 130.0, 18.0), content: label, style: st });
             use pergola::inline::Emphasis;
             let fw = (w - 444.0).clamp(88.0, 640.0);
             let cmds = self.cmds.clone();
-            TextField::new(self.comment_text.clone()).key(0x5348_4e43).autofocus(true).at(146.0, y + 2.0).width(fw).on_submit(move |_| cmds.lock().unwrap().push(Cmd::Tab(TabCmd::CommentDone))).render(ctx);
+            TextField::new(self.comment_text.clone()).key(0x5348_4e43).autofocus(true).at(146.0, cy).width(fw).on_submit(move |_| crate::chrome::push_cmd(&cmds, Cmd::Tab(TabCmd::CommentDone))).render(ctx);
             let edit = self.comment_text.get_cloned();
             let mut x = 154.0 + fw;
             for (label, tip, mark) in [
@@ -2558,61 +2742,66 @@ impl Sheets {
                 ("U", "Underline (Ctrl+U)", Emphasis::Underline),
                 ("S̶", "Strikethrough (Ctrl+Shift+U)", Emphasis::Strike),
             ] {
-                let button = if edit.emphasis_active(mark) { Button::primary(label) } else { Button::secondary(label) };
-                button.at(x, y + 2.0).width(32.0).tooltip(tip).retain_focus_on_press().on_click(push(TabCmd::CommentFormat(mark))).render(ctx);
+                Button::secondary(label)
+                    .active(edit.emphasis_active(mark))
+                    .at(x, cy).width(32.0).tooltip(tip).retain_focus_on_press().on_click(push(TabCmd::CommentFormat(mark))).render(ctx);
                 x += 36.0;
             }
-            Button::primary("Save").at(x, y + 2.0).width(64.0).on_click(push(TabCmd::CommentDone)).render(ctx);
-            Button::secondary("Cancel").at(x + 68.0, y + 2.0).width(64.0).on_click(push(TabCmd::CommentCancel)).render(ctx);
+            Button::primary("Save").at(x, cy).width(64.0).on_click(push(TabCmd::CommentDone)).render(ctx);
+            Button::secondary("Cancel").at(x + 68.0, cy).width(64.0).on_click(push(TabCmd::CommentCancel)).render(ctx);
             return;
         }
         if self.seeking.get() {
+            backdrop(ctx);
             let st = crate::tabs::style(t.text_primary(), true);
             let (r, c) = self.grid.get_cloned().cursor;
-            ctx.add(Node::Text { rect: Rect::new(12.0, y + 6.0, 130.0, 18.0), content: format!("Set {} to", officina_grid::addr::a1(r, c)), style: st });
+            ctx.add(Node::Text { rect: Rect::new(12.0, cy + 5.0, 130.0, 18.0), content: format!("Set {} to", officina_grid::addr::a1(r, c)), style: st });
             let fw = (w - 142.0 - 360.0).clamp(140.0, 320.0);
             let cmds = self.cmds.clone();
-            TextField::new(self.seek_text.clone()).key(0x5348_534b).autofocus(true).placeholder("100, B2").at(134.0, y + 2.0).width(fw).on_submit(move |_| cmds.lock().unwrap().push(Cmd::Tab(TabCmd::SeekDone))).render(ctx);
-            Button::primary("Seek").at(142.0 + fw, y + 2.0).width(64.0).on_click(push(TabCmd::SeekDone)).render(ctx);
-            Button::secondary("Cancel").at(214.0 + fw, y + 2.0).width(72.0).on_click(push(TabCmd::SeekCancel)).render(ctx);
-            ctx.add(Node::Text { rect: Rect::new(294.0 + fw, y + 6.0, 260.0, 18.0), content: "the value, then the cell to change".into(), style: crate::tabs::style(t.text_secondary(), false) });
+            TextField::new(self.seek_text.clone()).key(0x5348_534b).autofocus(true).placeholder("100, B2").at(134.0, cy).width(fw).on_submit(move |_| crate::chrome::push_cmd(&cmds, Cmd::Tab(TabCmd::SeekDone))).render(ctx);
+            Button::primary("Seek").at(142.0 + fw, cy).width(64.0).on_click(push(TabCmd::SeekDone)).render(ctx);
+            Button::secondary("Cancel").at(214.0 + fw, cy).width(72.0).on_click(push(TabCmd::SeekCancel)).render(ctx);
+            ctx.add(Node::Text { rect: Rect::new(294.0 + fw, cy + 5.0, 260.0, 18.0), content: "the value, then the cell to change".into(), style: crate::tabs::style(t.text_secondary(), false) });
             return;
         }
         if let Some(kind) = self.splitting.get() {
+            backdrop(ctx);
             let (label, example, button, hint) = crate::whatif::bar(kind);
             let st = crate::tabs::style(t.text_primary(), true);
-            ctx.add(Node::Text { rect: Rect::new(12.0, y + 6.0, 100.0, 18.0), content: label.into(), style: st });
+            ctx.add(Node::Text { rect: Rect::new(12.0, cy + 5.0, 100.0, 18.0), content: label.into(), style: st });
             let fw = (w - 112.0 - 520.0).clamp(180.0, 320.0);
             let cmds = self.cmds.clone();
-            TextField::new(self.split_text.clone()).key(0x5348_5350).placeholder(example).autofocus(true).at(104.0, y + 2.0).width(fw).on_submit(move |_| cmds.lock().unwrap().push(Cmd::Tab(TabCmd::SplitDone))).render(ctx);
-            Button::primary(button).at(112.0 + fw, y + 2.0).width(72.0).on_click(push(TabCmd::SplitDone)).render(ctx);
-            Button::secondary("Cancel").at(192.0 + fw, y + 2.0).width(72.0).on_click(push(TabCmd::SplitCancel)).render(ctx);
+            TextField::new(self.split_text.clone()).key(0x5348_5350).placeholder(example).autofocus(true).at(104.0, cy).width(fw).on_submit(move |_| crate::chrome::push_cmd(&cmds, Cmd::Tab(TabCmd::SplitDone))).render(ctx);
+            Button::primary(button).at(112.0 + fw, cy).width(72.0).on_click(push(TabCmd::SplitDone)).render(ctx);
+            Button::secondary("Cancel").at(192.0 + fw, cy).width(72.0).on_click(push(TabCmd::SplitCancel)).render(ctx);
             let room = (w - 284.0 - fw).max(0.0);
             let hint_style = crate::tabs::style(t.text_secondary(), false);
             let shown = fit_text(hint, room, &hint_style);
-            let id = ctx.add(Node::Text { rect: Rect::new(272.0 + fw, y + 6.0, room, 18.0), content: shown.clone(), style: hint_style });
+            let id = ctx.add(Node::Text { rect: Rect::new(272.0 + fw, cy + 5.0, room, 18.0), content: shown.clone(), style: hint_style });
             if shown != hint {
                 ctx.tooltip(id, hint);
             }
             return;
         }
         if self.sorting.get() || self.angling.get() {
+            backdrop(ctx);
             let sort = self.sorting.get();
             let st = crate::tabs::style(t.text_primary(), true);
-            ctx.add(Node::Text { rect: Rect::new(12.0, y + 6.0, 100.0, 18.0), content: if sort { "Sort by" } else { "Turn text" }.into(), style: st });
+            ctx.add(Node::Text { rect: Rect::new(12.0, cy + 5.0, 100.0, 18.0), content: if sort { "Sort by" } else { "Turn text" }.into(), style: st });
             let fw = if sort { (w - 112.0 - 170.0).clamp(160.0, 480.0) } else { 90.0 };
             let cmds = self.cmds.clone();
             let done = if sort { TabCmd::SortDone } else { TabCmd::AngleDone };
             let field = if sort { TextField::new(self.sort_text.clone()).key(0x5348_5354).placeholder("Region, Sales desc") } else { TextField::new(self.angle_text.clone()).key(0x5348_414e).placeholder("-90 to 90") };
-            field.autofocus(true).at(104.0, y + 2.0).width(fw).on_submit(move |_| cmds.lock().unwrap().push(Cmd::Tab(done))).render(ctx);
-            Button::primary(if sort { "Sort" } else { "Turn" }).at(112.0 + fw, y + 2.0).width(64.0).on_click(push(done)).render(ctx);
-            Button::secondary("Cancel").at(184.0 + fw, y + 2.0).width(72.0).on_click(push(if sort { TabCmd::SortCancel } else { TabCmd::AngleCancel })).render(ctx);
+            field.autofocus(true).at(104.0, cy).width(fw).on_submit(move |_| crate::chrome::push_cmd(&cmds, Cmd::Tab(done))).render(ctx);
+            Button::primary(if sort { "Sort" } else { "Turn" }).at(112.0 + fw, cy).width(64.0).on_click(push(done)).render(ctx);
+            Button::secondary("Cancel").at(184.0 + fw, cy).width(72.0).on_click(push(if sort { TabCmd::SortCancel } else { TabCmd::AngleCancel })).render(ctx);
             if !sort {
-                ctx.add(Node::Text { rect: Rect::new(264.0 + fw, y + 6.0, 260.0, 18.0), content: "degrees, counter-clockwise".into(), style: crate::tabs::style(t.text_secondary(), false) });
+                ctx.add(Node::Text { rect: Rect::new(264.0 + fw, cy + 5.0, 260.0, 18.0), content: "degrees, counter-clockwise".into(), style: crate::tabs::style(t.text_secondary(), false) });
             }
             return;
         }
         if self.naming.get() {
+            backdrop(ctx);
             let st = crate::tabs::style(t.text_primary(), true);
             let sel = self.grid.get_cloned().selection();
             let label = match self.name_rename.get() {
@@ -2620,54 +2809,57 @@ impl Sheets {
                 Some(i) => format!("Rename {} to", crate::data::name_rows(&self.doc.borrow().wb).get(i).map_or(String::new(), |r| crate::data::shown_name(&r.name).to_string())),
                 None => format!("Name {}", range_name(sel)),
             };
-            ctx.add(Node::Text { rect: Rect::new(12.0, y + 6.0, 150.0, 18.0), content: label, style: st });
+            ctx.add(Node::Text { rect: Rect::new(12.0, cy + 5.0, 150.0, 18.0), content: label, style: st });
             let fw = (w - 160.0 - 170.0).clamp(120.0, 320.0);
             let cmds = self.cmds.clone();
-            TextField::new(self.name_text.clone()).key(0x5348_4e4d).autofocus(true).placeholder("Prices, Tax_rate…").at(152.0, y + 2.0).width(fw).on_submit(move |_| cmds.lock().unwrap().push(Cmd::Tab(TabCmd::NameDone))).render(ctx);
-            Button::primary(match (self.name_rename.get().is_some(), self.name_refers.get()) { (true, true) => "Change", (true, false) => "Rename", _ => "Name" }).at(160.0 + fw, y + 2.0).width(64.0).on_click(push(TabCmd::NameDone)).render(ctx);
-            Button::secondary("Cancel").at(232.0 + fw, y + 2.0).width(72.0).on_click(push(TabCmd::NameCancel)).render(ctx);
+            TextField::new(self.name_text.clone()).key(0x5348_4e4d).autofocus(true).placeholder("Prices, Tax_rate…").at(152.0, cy).width(fw).on_submit(move |_| crate::chrome::push_cmd(&cmds, Cmd::Tab(TabCmd::NameDone))).render(ctx);
+            Button::primary(match (self.name_rename.get().is_some(), self.name_refers.get()) { (true, true) => "Change", (true, false) => "Rename", _ => "Name" }).at(160.0 + fw, cy).width(64.0).on_click(push(TabCmd::NameDone)).render(ctx);
+            Button::secondary("Cancel").at(232.0 + fw, cy).width(72.0).on_click(push(TabCmd::NameCancel)).render(ctx);
             return;
         }
         if self.coding.get() {
+            backdrop(ctx);
             let st = crate::tabs::style(t.text_primary(), true);
-            ctx.add(Node::Text { rect: Rect::new(12.0, y + 6.0, 100.0, 18.0), content: "Format code".into(), style: st });
+            ctx.add(Node::Text { rect: Rect::new(12.0, cy + 5.0, 100.0, 18.0), content: "Format code".into(), style: st });
             let fw = (w - 112.0 - 170.0).clamp(120.0, 420.0);
             let cmds = self.cmds.clone();
-            TextField::new(self.code_text.clone()).key(0x5348_4643).autofocus(true).placeholder("0.000, #,##0 \"kg\" or yyyy-mm-dd").at(104.0, y + 2.0).width(fw).on_submit(move |_| cmds.lock().unwrap().push(Cmd::Tab(TabCmd::CodeDone))).render(ctx);
-            Button::primary("Apply").at(112.0 + fw, y + 2.0).width(64.0).on_click(push(TabCmd::CodeDone)).render(ctx);
-            Button::secondary("Cancel").at(184.0 + fw, y + 2.0).width(72.0).on_click(push(TabCmd::CodeCancel)).render(ctx);
+            TextField::new(self.code_text.clone()).key(0x5348_4643).autofocus(true).placeholder("0.000, #,##0 \"kg\" or yyyy-mm-dd").at(104.0, cy).width(fw).on_submit(move |_| crate::chrome::push_cmd(&cmds, Cmd::Tab(TabCmd::CodeDone))).render(ctx);
+            Button::primary("Apply").at(112.0 + fw, cy).width(64.0).on_click(push(TabCmd::CodeDone)).render(ctx);
+            Button::secondary("Cancel").at(184.0 + fw, cy).width(72.0).on_click(push(TabCmd::CodeCancel)).render(ctx);
             return;
         }
         if self.going.get() {
+            backdrop(ctx);
             let st = crate::tabs::style(t.text_primary(), true);
-            ctx.add(Node::Text { rect: Rect::new(12.0, y + 6.0, 60.0, 18.0), content: "Go to".into(), style: st });
+            ctx.add(Node::Text { rect: Rect::new(12.0, cy + 5.0, 60.0, 18.0), content: "Go to".into(), style: st });
             let fw = (w - 80.0 - 170.0).clamp(120.0, 420.0);
             let cmds = self.cmds.clone();
-            TextField::new(self.goto_text.clone()).key(0x5348_4754).autofocus(true).placeholder("B4, B4:D9, Sheet2!A1 or a name").at(72.0, y + 2.0).width(fw).on_submit(move |_| cmds.lock().unwrap().push(Cmd::Tab(TabCmd::GoToDone))).render(ctx);
-            Button::primary("Go").at(80.0 + fw, y + 2.0).width(64.0).on_click(push(TabCmd::GoToDone)).render(ctx);
-            Button::secondary("Cancel").at(152.0 + fw, y + 2.0).width(72.0).on_click(push(TabCmd::GoToCancel)).render(ctx);
+            TextField::new(self.goto_text.clone()).key(0x5348_4754).autofocus(true).placeholder("B4, B4:D9, Sheet2!A1 or a name").at(72.0, cy).width(fw).on_submit(move |_| crate::chrome::push_cmd(&cmds, Cmd::Tab(TabCmd::GoToDone))).render(ctx);
+            Button::primary("Go").at(80.0 + fw, cy).width(64.0).on_click(push(TabCmd::GoToDone)).render(ctx);
+            Button::secondary("Cancel").at(152.0 + fw, cy).width(72.0).on_click(push(TabCmd::GoToCancel)).render(ctx);
             return;
         }
         if let Some((_, r, c)) = self.linking.get() {
+            backdrop(ctx);
             let st = crate::tabs::style(t.text_primary(), true);
             let label = format!("Link from {}", officina_grid::addr::a1(r, c));
-            ctx.add(Node::Text { rect: Rect::new(12.0, y + 6.0, 130.0, 18.0), content: label, style: st });
+            ctx.add(Node::Text { rect: Rect::new(12.0, cy + 5.0, 130.0, 18.0), content: label, style: st });
             let fw = (w - 150.0 - 180.0).clamp(120.0, 640.0);
             let cmds = self.cmds.clone();
-            TextField::new(self.link_text.clone()).autofocus(true).placeholder("https://… or Sheet2!B4").at(146.0, y + 2.0).width(fw).on_submit(move |_| cmds.lock().unwrap().push(Cmd::Tab(TabCmd::LinkDone))).render(ctx);
-            Button::primary("Save").at(154.0 + fw, y + 2.0).width(72.0).on_click(push(TabCmd::LinkDone)).render(ctx);
-            Button::secondary("Cancel").at(234.0 + fw, y + 2.0).width(72.0).on_click(push(TabCmd::LinkCancel)).render(ctx);
+            TextField::new(self.link_text.clone()).autofocus(true).placeholder("https://… or Sheet2!B4").at(146.0, cy).width(fw).on_submit(move |_| crate::chrome::push_cmd(&cmds, Cmd::Tab(TabCmd::LinkDone))).render(ctx);
+            Button::primary("Save").at(154.0 + fw, cy).width(72.0).on_click(push(TabCmd::LinkDone)).render(ctx);
+            Button::secondary("Cancel").at(234.0 + fw, cy).width(72.0).on_click(push(TabCmd::LinkCancel)).render(ctx);
             return;
         }
         if let Some(sp) = self.paste_bar.get() {
+            backdrop(ctx);
             use officina_grid::clip::Arith;
             let st = crate::tabs::style(t.text_primary(), true);
             let mut x = 12.0;
-            ctx.add(Node::Text { rect: Rect::new(x, y + 6.0, 44.0, 18.0), content: "Paste".into(), style: st.clone() });
+            ctx.add(Node::Text { rect: Rect::new(x, cy + 5.0, 44.0, 18.0), content: "Paste".into(), style: st.clone() });
             x += 46.0;
             let chip = |ctx: &mut Ctx, label: &str, on: bool, x: f32, w: f32, c: TabCmd| {
-                let b = if on { Button::primary(label) } else { Button::secondary(label) };
-                b.at(x, y + 2.0).width(w).on_click(push(c)).render(ctx);
+                Button::secondary(label).active(on).at(x, cy).width(w).on_click(push(c)).render(ctx);
             };
             for (i, (label, what)) in PASTE_WHATS.into_iter().enumerate() {
                 let w = 12.0 + 7.0 * label.len() as f32;
@@ -2685,86 +2877,58 @@ impl Sheets {
             x += 96.0;
             chip(ctx, "Transpose", sp.transpose, x, 84.0, TabCmd::PasteTurn);
             x += 98.0;
-            Button::primary("Paste").at(x, y + 2.0).width(64.0).on_click(push(TabCmd::PasteDone)).render(ctx);
-            Button::secondary("Cancel").at(x + 70.0, y + 2.0).width(64.0).on_click(push(TabCmd::PasteCancel)).render(ctx);
+            Button::primary("Paste").at(x, cy).width(64.0).on_click(push(TabCmd::PasteDone)).render(ctx);
+            Button::secondary("Cancel").at(x + 70.0, cy).width(64.0).on_click(push(TabCmd::PasteCancel)).render(ctx);
             return;
         }
         if let Some((_, rows, lo, hi)) = self.size_bar.get() {
+            backdrop(ctx);
             let st = crate::tabs::style(t.text_primary(), true);
             let name = |i: u32| if rows { (i + 1).to_string() } else { officina_grid::addr::col_name(i) };
             let span = if lo == hi { name(lo) } else { format!("{}–{}", name(lo), name(hi)) };
             let label = if rows { format!("Height of row {span}") } else { format!("Width of column {span}") };
-            ctx.add(Node::Text { rect: Rect::new(12.0, y + 6.0, 200.0, 18.0), content: label, style: st });
+            ctx.add(Node::Text { rect: Rect::new(12.0, cy + 5.0, 200.0, 18.0), content: label, style: st });
             let cmds = self.cmds.clone();
-            TextField::new(self.size_text.clone()).autofocus(true).at(216.0, y + 2.0).width(90.0).on_submit(move |_| cmds.lock().unwrap().push(Cmd::Tab(TabCmd::SizeDone))).render(ctx);
-            Button::primary("Set").at(314.0, y + 2.0).width(72.0).on_click(push(TabCmd::SizeDone)).render(ctx);
-            Button::secondary("Cancel").at(394.0, y + 2.0).width(72.0).on_click(push(TabCmd::SizeCancel)).render(ctx);
+            TextField::new(self.size_text.clone()).autofocus(true).at(216.0, cy).width(90.0).on_submit(move |_| crate::chrome::push_cmd(&cmds, Cmd::Tab(TabCmd::SizeDone))).render(ctx);
+            Button::primary("Set").at(314.0, cy).width(72.0).on_click(push(TabCmd::SizeDone)).render(ctx);
+            Button::secondary("Cancel").at(394.0, cy).width(72.0).on_click(push(TabCmd::SizeCancel)).render(ctx);
             return;
         }
         if let Some(fill) = self.color_bar.get() {
+            backdrop(ctx);
             use crate::format::FormatCmd;
             let st = crate::tabs::style(t.text_primary(), true);
-            ctx.add(Node::Text { rect: Rect::new(12.0, y + 6.0, 90.0, 18.0), content: if fill { "Fill colour" } else { "Text colour" }.into(), style: st });
+            ctx.add(Node::Text { rect: Rect::new(12.0, cy + 5.0, 90.0, 18.0), content: if fill { "Fill colour" } else { "Text colour" }.into(), style: st });
             let mut x = 100.0;
             for (rgb, _) in crate::tabs::COLORS.iter().chain(&crate::format::LIGHT_COLORS) {
-                let sw = ctx.add(Node::Rect { rect: Rect::new(x, y + 5.0, 18.0, 18.0), fill: crate::tabs::color(*rgb), radius: 4.0 });
+                let sw = ctx.add(Node::Rect { rect: Rect::new(x, cy + 4.0, 18.0, 18.0), fill: crate::tabs::color(*rgb), radius: 4.0 });
                 let (cmds, rgb) = (self.cmds.clone(), *rgb);
-                ctx.on_click(sw, move || cmds.lock().unwrap().push(Cmd::Format(FormatCmd::Color(fill, Some(rgb)))));
+                ctx.on_click(sw, move || crate::chrome::push_cmd(&cmds, Cmd::Format(FormatCmd::Color(fill, Some(rgb)))));
                 x += 24.0;
             }
             let cmds = self.cmds.clone();
-            Button::secondary(if fill { "No Fill" } else { "Automatic" }).at(x + 8.0, y + 2.0).width(88.0).on_click(move || cmds.lock().unwrap().push(Cmd::Format(FormatCmd::Color(fill, None)))).render(ctx);
+            Button::secondary(if fill { "No Fill" } else { "Automatic" }).at(x + 8.0, cy).width(88.0).on_click(move || crate::chrome::push_cmd(&cmds, Cmd::Format(FormatCmd::Color(fill, None)))).render(ctx);
             let cmds = self.cmds.clone();
-            TextField::new(self.hex_text.clone()).key(0x5348_4858).placeholder("#RRGGBB").at(x + 104.0, y + 2.0).width(92.0).on_submit(move |_| cmds.lock().unwrap().push(Cmd::ColorHex)).render(ctx);
+            TextField::new(self.hex_text.clone()).key(0x5348_4858).placeholder("#RRGGBB").at(x + 104.0, cy).width(92.0).on_submit(move |_| crate::chrome::push_cmd(&cmds, Cmd::ColorHex)).render(ctx);
             let cmds = self.cmds.clone();
-            Button::secondary("Set").at(x + 202.0, y + 2.0).width(52.0).on_click(move || cmds.lock().unwrap().push(Cmd::ColorHex)).render(ctx);
+            Button::secondary("Set").at(x + 202.0, cy).width(52.0).on_click(move || crate::chrome::push_cmd(&cmds, Cmd::ColorHex)).render(ctx);
             let cmds = self.cmds.clone();
-            Button::secondary("Cancel").at(x + 260.0, y + 2.0).width(72.0).on_click(move || cmds.lock().unwrap().push(Cmd::ColorBarClose)).render(ctx);
+            Button::secondary("Cancel").at(x + 260.0, cy).width(72.0).on_click(move || crate::chrome::push_cmd(&cmds, Cmd::ColorBarClose)).render(ctx);
             return;
         }
         if self.coloring.get() {
+            backdrop(ctx);
             let st = crate::tabs::style(t.text_primary(), true);
-            ctx.add(Node::Text { rect: Rect::new(12.0, y + 6.0, 100.0, 18.0), content: "Tab colour".into(), style: st });
+            ctx.add(Node::Text { rect: Rect::new(12.0, cy + 5.0, 100.0, 18.0), content: "Tab colour".into(), style: st });
             let mut x = 100.0;
             for (rgb, _) in crate::tabs::COLORS {
-                let sw = ctx.add(Node::Rect { rect: Rect::new(x, y + 5.0, 18.0, 18.0), fill: crate::tabs::color(rgb), radius: 4.0 });
+                let sw = ctx.add(Node::Rect { rect: Rect::new(x, cy + 4.0, 18.0, 18.0), fill: crate::tabs::color(rgb), radius: 4.0 });
                 let cmds = self.cmds.clone();
-                ctx.on_click(sw, move || cmds.lock().unwrap().push(Cmd::Tab(TabCmd::Color(Some(rgb)))));
+                ctx.on_click(sw, move || crate::chrome::push_cmd(&cmds, Cmd::Tab(TabCmd::Color(Some(rgb)))));
                 x += 24.0;
             }
-            Button::secondary("None").at(x + 8.0, y + 2.0).width(64.0).on_click(push(TabCmd::Color(None))).render(ctx);
-            Button::secondary("Cancel").at(x + 80.0, y + 2.0).width(72.0).on_click(push(TabCmd::ColorCancel)).render(ctx);
-            return;
-        }
-        Button::secondary("+").at(4.0, y + 2.0).width(28.0).on_click(push(TabCmd::Add)).render(ctx);
-        Button::secondary("‹").at(34.0, y + 2.0).width(26.0).on_click(push(TabCmd::Earlier)).render(ctx);
-        Button::secondary("›").at(62.0, y + 2.0).width(26.0).on_click(push(TabCmd::Later)).render(ctx);
-        let d = self.doc.borrow();
-        let first = self.tab_first.get().min(d.wb.sheet_count().saturating_sub(1) as u16);
-        for (s, x, tw) in crate::tabs::visible(&d.wb, first, (w - TABS_X - 8.0).max(0.0)) {
-            let on = s == d.sheet;
-            let r = Rect::new(TABS_X + x, y + 1.0, tw - 2.0, TABS_H - 2.0);
-            // The tab holds its label and bars, so a press on any of them
-            // reaches the tab (a sibling label took the press and dropped it).
-            let hit = ctx.push(Node::Rect { rect: r, fill: if on { t.bg_canvas() } else { Color::TRANSPARENT }, radius: 0.0 });
-            // Its colour as a bar along the bottom (thicker on screen), or
-            // the accent under the tab on screen.
-            match d.wb.sheet(s).tab_color {
-                Some(rgb) => {
-                    let h = if on { 4.0 } else { 3.0 };
-                    ctx.add(Node::Rect { rect: Rect::new(TABS_X + x, y + TABS_H - 1.0 - h, tw - 2.0, h), fill: crate::tabs::color(rgb), radius: 0.0 });
-                }
-                None if on => {
-                    ctx.add(Node::Rect { rect: Rect::new(TABS_X + x, y + TABS_H - 3.0, tw - 2.0, 2.0), fill: t.accent_bg(), radius: 0.0 });
-                }
-                None => {}
-            }
-            let st = crate::tabs::style(if on { t.text_primary() } else { t.text_secondary() }, on);
-            let name = d.wb.sheet_name(s);
-            ctx.add(Node::Text { rect: Rect::new(TABS_X + x + 12.0, y + 6.0, tw - 24.0, 18.0), content: name, style: st });
-            ctx.pop();
-            let cmds = self.cmds.clone();
-            ctx.on_click(hit, move || cmds.lock().unwrap().push(Cmd::Tab(TabCmd::Go(s))));
+            Button::secondary("None").at(x + 8.0, cy).width(64.0).on_click(push(TabCmd::Color(None))).render(ctx);
+            Button::secondary("Cancel").at(x + 80.0, cy).width(72.0).on_click(push(TabCmd::ColorCancel)).render(ctx);
         }
     }
 
@@ -2800,16 +2964,28 @@ impl Sheets {
         menu.at(x, y).anchored(Rect::new(x, y - at[3] as f32, at[2] as f32, at[3] as f32), pergola::popup::Side::Below, pergola::popup::Align::Start).render(ctx);
     }
 
-    /// Where the grid sits in a window of `w` × `h`.
+    /// Current top chrome height (Ribbon `72 px` or `32 px` collapsed + Formula Bar `30 px` when shown).
+    pub fn top_chrome_h(&self) -> f32 {
+        let rh = self.chrome.ribbon.height();
+        let fh = if self.chrome.show_formula_bar.get() { FORMULA_H } else { 0.0 };
+        rh + fh
+    }
+
+    /// Where the grid sits in a window of `w` × `h` (default expanded ribbon,
+    /// formula bar shown, inspector closed).
     pub fn grid_rect(w: f32, h: f32) -> Rect {
         let top = TOOLBAR_H + FORMULA_H;
         Rect::new(0.0, top, w, (h - top - STATUS_H - crate::tabs::TABS_H).max(40.0))
     }
 
-    /// Where the active window's grid sits: the whole grid area, or its half
-    /// below a caption while a second window is open.
+    /// Where the active window's grid sits: the whole grid area (adjusted for
+    /// ribbon fold, formula-bar visibility, and open right Inspector), or its
+    /// half below a caption while a second window is open.
     pub fn work_rect(&self, w: f32, h: f32) -> Rect {
-        let rect = Self::grid_rect(w, h);
+        let top = self.top_chrome_h();
+        let right_w = if self.chrome.inspector.is_open() { officina_chrome::INSPECTOR_WIDTH } else { 0.0 };
+        let gw = (w - right_w).max(80.0);
+        let rect = Rect::new(0.0, top, gw, (h - top - STATUS_H - crate::tabs::TABS_H).max(40.0));
         match self.twin.borrow().as_ref() {
             Some(t) => t.rects(rect).0,
             None => rect,
@@ -3272,31 +3448,31 @@ impl View for Sheets {
         let t = ctx.theme;
         let (w, h) = self.size.get();
         let st = |size, weight, color| TextStyle { family: font::SANS.into(), size, weight, color };
-        ctx.push(Node::Rect { rect: Rect::new(0.0, 0.0, w, h), fill: t.bg_canvas(), radius: 0.0 });
+        let root = ctx.push(Node::Rect { rect: Rect::new(0.0, 0.0, w, h), fill: t.bg_canvas(), radius: 0.0 });
+        {
+            let this = self.clone();
+            ctx.on_key(root, move |ev| {
+                let _ = this.handle_chrome_key(ev);
+            });
+        }
 
-        let new_button = |ctx: &mut Ctx, x| {
+        if self.launcher {
+            let mut x = 12.0;
+            let cmds = self.cmds.clone();
+            Button::secondary("Open…").at(x, 8.0).width(76.0).on_click(move || crate::chrome::push_cmd(&cmds, Cmd::Open)).render(ctx);
+            x += 84.0;
             let cmds = self.cmds.clone();
             Button::secondary("New").at(x, 8.0).width(64.0).on_click(move || {
-                cmds.lock().unwrap().push(Cmd::NewWorkbook(pergola::clipboard::current_activation()));
+                crate::chrome::push_cmd(&cmds, Cmd::NewWorkbook(pergola::clipboard::current_activation()));
             }).render(ctx);
-        };
-        let mut x = 12.0;
-        let buttons = [("Open…", Cmd::Open, 76.0), ("Save", Cmd::Save, 64.0), ("Save As…", Cmd::SaveAs, 92.0), ("Print…", Cmd::Print, 64.0), ("Undo", Cmd::Undo, 64.0), ("Redo", Cmd::Redo, 64.0)];
-        for &(label, cmd, wd) in &buttons[..if self.launcher { 1 } else { buttons.len() }] {
-            let cmds = self.cmds.clone();
-            Button::secondary(label).at(x, 8.0).width(wd).on_click(move || cmds.lock().unwrap().push(cmd)).render(ctx);
-            x += wd + 8.0;
-        }
-        new_button(ctx, x);
-        x += 72.0;
-        if self.launcher {
+            x += 72.0;
             let cmds = self.cmds.clone();
             Button::secondary("Recover…").at(x, 8.0).width(96.0).on_click(move || {
-                cmds.lock().unwrap().push(Cmd::RecoverWorkbook(None, pergola::clipboard::current_activation()));
+                crate::chrome::push_cmd(&cmds, Cmd::RecoverWorkbook(None, pergola::clipboard::current_activation()));
             }).render(ctx);
             let cmds = self.cmds.clone();
             Button::secondary("Recent Workbooks…").at(x + 104.0, 8.0).on_click(move || {
-                cmds.lock().unwrap().push(Cmd::RecentWorkbooks);
+                crate::chrome::push_cmd(&cmds, Cmd::RecentWorkbooks);
             }).render(ctx);
             ctx.add(Node::Text { rect: Rect::new(12.0, 54.0, w - 24.0, 22.0),
                 content: self.doc.borrow().status.clone(), style: st(type_size::SM, Weight::Regular, t.text_secondary()) });
@@ -3309,7 +3485,7 @@ impl View for Sheets {
                     format!("{} ({})", book.name, index + 1)
                 } else { book.name.clone() };
                 let button = Button::secondary(label).at(12.0, row_y).on_click(move || {
-                    cmds.lock().unwrap().push(Cmd::RecoverWorkbook(Some(id), pergola::clipboard::current_activation()));
+                    crate::chrome::push_cmd(&cmds, Cmd::RecoverWorkbook(Some(id), pergola::clipboard::current_activation()));
                 });
                 let natural = button.natural_width().ceil();
                 let width = natural.max(440.0).min((w - 24.0).max(1.0));
@@ -3326,80 +3502,23 @@ impl View for Sheets {
             ctx.pop();
             return;
         }
-        // The Data menu, read from the document and the selection as they are now.
-        {
-            let g = self.grid.get_cloned();
-            let entries = crate::data::menu(&self.doc.borrow(), g.selection(), g.cursor);
-            let (items, cmds_of): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
-            let cmds = self.cmds.clone();
-            let press = self.link_press.clone();
-            MenuButton::new("Data", self.data_menu.clone(), items, move |i| {
-                if let Some(Some(c)) = cmds_of.get(i) {
-                    if *c == crate::data::DataCmd::OpenLink {
-                        press.set(pergola::clipboard::current_activation());
-                    }
-                    cmds.lock().unwrap().push(Cmd::Data(*c));
-                }
-            })
-            .at(x, 8.0)
-            .width(76.0)
-            // Its 200-odd items scroll in the window's height below the button.
-            .max_height(h - 56.0)
-            .render(ctx);
-            x += 84.0;
-            let entries = crate::format::menu(&self.doc.borrow(), g.selection());
-            let (items, cmds_of): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
-            let cmds = self.cmds.clone();
-            MenuButton::new("Format", self.format_menu.clone(), items, move |i| {
-                if let Some(Some(c)) = cmds_of.get(i) {
-                    cmds.lock().unwrap().push(Cmd::Format(*c));
-                }
-            })
-            .at(x, 8.0)
-            .width(84.0)
-            .max_height(h - 56.0)
-            .render(ctx);
-            x += 92.0;
-            // Format Painter: pressed again while on, it stays on (Excel's double-click).
-            let cmds = self.cmds.clone();
-            let on = self.painter.borrow().is_some();
-            let button = if on { Button::primary("Format Painter") } else { Button::secondary("Format Painter") };
-            button.at(x, 8.0).width(FORMAT_PAINTER_W).on_click(move || cmds.lock().unwrap().push(Cmd::Data(crate::data::DataCmd::FormatPainter))).render(ctx);
-            x += FORMAT_PAINTER_W + 8.0;
-        }
-        {
-            let cmds = self.cmds.clone();
-            Button::secondary("Password…").at(x, 8.0).width(100.0).on_click(move || cmds.lock().unwrap().push(Cmd::PasswordOpen)).render(ctx);
-            x += 108.0;
-        }
-        let (name, dirty, status, macros, import_notes) = {
+
+        let (status, macros, import_notes) = {
             let d = self.doc.borrow();
-            (d.name.clone(), d.dirty, d.status.clone(), d.wb.macros().is_some(), !d.notes.is_empty())
+            (d.status.clone(), d.wb.macros().is_some(), !d.notes.is_empty())
         };
-        if macros {
-            // The workbook holds inert macros that the user can remove (§5.3).
-            let cmds = self.cmds.clone();
-            Button::secondary("Remove Macros").at(x, 8.0).width(132.0).on_click(move || cmds.lock().unwrap().push(Cmd::RemoveMacros)).render(ctx);
-            x += 140.0;
+
+        // 1. Unified 72 px (32 px collapsed) Compact 2-Tier OfficinaRibbon.
+        crate::chrome::render_ribbon(self, ctx, w, h);
+
+        // 2. Upgraded 30 px Interactive Formula Bar (when shown).
+        let ribbon_h = self.chrome.ribbon.height();
+        if self.chrome.show_formula_bar.get() {
+            crate::chrome::render_formula_bar(self, ctx, w, ribbon_h);
         }
-        let title = if dirty { format!("{name} (edited)") } else { name };
-        ctx.add(Node::Text { rect: Rect::new(x + 12.0, 14.0, (w - x - 24.0).max(0.0), 22.0), content: title, style: st(type_size::MD, Weight::Semibold, t.text_primary()) });
 
-        // Formula bar: where the cursor is and what the cell holds.
+        // 3. The grid, with the cursor cell's comment beside it while not editing.
         let g = self.grid.get_cloned();
-        let (cr, cc) = g.cursor;
-        let y = TOOLBAR_H;
-        ctx.add(Node::Rect { rect: Rect::new(0.0, y, w, 1.0), fill: t.border_default(), radius: 0.0 });
-        ctx.add(Node::Text { rect: Rect::new(12.0, y + 6.0, 96.0, 20.0), content: range_name(g.selection()), style: st(type_size::SM, Weight::Semibold, t.text_primary()) });
-        ctx.add(Node::Rect { rect: Rect::new(112.0, y + 4.0, 1.0, FORMULA_H - 8.0), fill: t.border_default(), radius: 0.0 });
-        let contents = match &g.edit {
-            Some(e) => e.text().to_string(),
-            None => pergola::widgets::GridSource::edit_text(&*self.source, cr, cc),
-        };
-        let shown: String = contents.chars().take(400).collect();
-        ctx.add(Node::Text { rect: Rect::new(124.0, y + 6.0, (w - 136.0).max(0.0), 20.0), content: shown, style: TextStyle { family: font::MONO.into(), size: type_size::SM, weight: Weight::Regular, color: t.text_primary() } });
-
-        // The grid, with the cursor cell's comment beside it while not editing.
         self.source.note_at.set((g.edit.is_none() && self.commenting.get().is_none() && self.linking.get().is_none()).then_some(g.cursor));
         self.doc.borrow_mut().calculation_view.clear();
         let rect = self.work_rect(w, h);
@@ -3408,12 +3527,21 @@ impl View for Sheets {
             self.emit_grid(ctx, bounds, scroll, pane, pane == active);
         }
         self.emit_twin(ctx, w, h);
+
+        // 4. Collapsible Right Inspector (248 px, hidden by default).
+        crate::chrome::render_inspector(self, ctx, w, h);
+
         // While a formula is typed: the arguments of the function at the caret.
-        if let Some(parts) = g.edit.as_ref().and_then(|e| crate::fnhelp::tip(e.text(), e.caret())) {
+        let active_formula_edit = if self.chrome.formula_editing.get() {
+            Some(self.chrome.formula_text.get_cloned())
+        } else {
+            g.edit.clone()
+        };
+        if let Some(parts) = active_formula_edit.as_ref().and_then(|e| crate::fnhelp::tip(e.text(), e.caret())) {
             let style = |on: bool| TextStyle { family: font::SANS.into(), size: type_size::SM, weight: if on { Weight::Semibold } else { Weight::Regular }, color: t.text_primary() };
             let widths: Vec<f32> = parts.iter().map(|(s, on)| pergola::text::measure(s, &style(*on)).w).collect();
             let total: f32 = widths.iter().sum();
-            let (x0, y0) = (124.0, TOOLBAR_H + FORMULA_H + 2.0);
+            let (x0, y0) = (124.0, self.top_chrome_h() + 2.0);
             let bw = (total + 16.0).min((w - x0 - 8.0).max(0.0));
             let tip = ctx.add(Node::Rect { rect: Rect::new(x0, y0, bw, 24.0), fill: t.bg_surface(), radius: 4.0 });
             ctx.on_click(tip, || {});
@@ -3428,90 +3556,13 @@ impl View for Sheets {
             }
         }
 
-        self.render_tabs(ctx, w, h - STATUS_H - crate::tabs::TABS_H);
+        // 5. Dedicated 28 px Sheet Tabs strip (NEVER hijacked!) + optional transient inline bar above it.
+        let tabs_y = h - STATUS_H - crate::tabs::TABS_H;
+        self.render_sheet_tabs(ctx, w, tabs_y);
+        self.render_inline_bar(ctx, w, tabs_y - INLINE_BAR_H);
 
-        // Status line.
-        let sy = h - STATUS_H;
-        ctx.add(Node::Rect { rect: Rect::new(0.0, sy, w, STATUS_H), fill: t.bg_surface(), radius: 0.0 });
-        let line = if status.is_empty() {
-            let d = self.doc.borrow();
-            let (r, c) = d.wb.extent(d.sheet);
-            format!("{r} rows × {c} columns used")
-        } else {
-            status
-        };
-        // Whether the editor is entering or editing, at the right, as Excel's
-        // status bar shows it (F2 switches).
-        let gs = self.grid.get_cloned();
-        let mode = gs.edit_mode().map(|m| match m {
-            pergola::widgets::EditMode::Enter => "Enter",
-            pergola::widgets::EditMode::Edit => "Edit",
-        }).or(gs.extending().then_some("Extend Selection")).or(gs.end_mode().then_some("End Mode"));
-        let mode_w = if mode == Some("Extend Selection") { 120.0 } else { 60.0 };
-        let mut room = if mode.is_some() { mode_w + 12.0 } else { 0.0 };
-        // The zoom, at the far right as in Excel: −, the percent (a press: 100 %), +.
-        {
-            let zoom = self.zoom_percent();
-            let x = (w - 12.0 - room - ZOOM_BAR_W).max(12.0);
-            for (i, (label, cmd)) in [("−", crate::data::DataCmd::ZoomOut), ("+", crate::data::DataCmd::ZoomIn)].into_iter().enumerate() {
-                let cmds = self.cmds.clone();
-                let mut button = Button::secondary(label).at(x + i as f32 * (ZOOM_BAR_W - 24.0), sy + 2.0).width(24.0).on_click(move || cmds.lock().unwrap().push(Cmd::Data(cmd)));
-                button.rect.size.h = STATUS_H - 4.0;
-                button.render(ctx);
-            }
-            let style = st(type_size::XS, Weight::Regular, t.text_primary());
-            let text = format!("{zoom}%");
-            let tw = Node::measure_text(&text, &style).w.ceil() + 2.0;
-            let hit = ctx.add(Node::Text { rect: Rect::new(x + (ZOOM_BAR_W - tw) / 2.0, sy + 4.0, tw, 18.0), content: text, style });
-            let cmds = self.cmds.clone();
-            ctx.on_click(hit, move || cmds.lock().unwrap().push(Cmd::Data(crate::data::DataCmd::Zoom100)));
-            room += ZOOM_BAR_W + 16.0;
-        }
-        // The selection's Average, Count and Sum, at the right as in Excel.
-        if let Some(summary) = self.selection_summary() {
-            let style = st(type_size::XS, Weight::Regular, t.text_primary());
-            let width = Node::measure_text(&summary, &style).w.ceil() + 2.0;
-            let x = (w - 12.0 - room - width).max(12.0);
-            let hit = ctx.add(Node::Text { rect: Rect::new(x, sy + 4.0, width, 18.0), content: summary, style });
-            let cmds = self.cmds.clone();
-            ctx.on_click(hit, move || cmds.lock().unwrap().push(Cmd::StatsMenu));
-            self.stats_at.set((x, sy, width));
-            room += width + 16.0;
-        }
-        if self.doc.borrow().wb.recalc_pending() {
-            let notice = "Calculating…";
-            let style = st(type_size::XS, Weight::Semibold, t.text_secondary());
-            let width = Node::measure_text(notice, &style).w.ceil() + 2.0;
-            let x = (w - 12.0 - room - width).max(12.0);
-            ctx.add(Node::Text { rect: Rect::new(x, sy + 4.0, width, 18.0), content: notice.into(), style });
-            room += width + 12.0;
-        }
-        if macros {
-            let notice = "Macros are inactive";
-            let style = st(type_size::XS, Weight::Semibold, t.text_primary());
-            let width = Node::measure_text(notice, &style).w.ceil() + 2.0;
-            let x = (w - 12.0 - room - width).max(12.0);
-            ctx.add(Node::Text { rect: Rect::new(x, sy + 4.0, width, 18.0), content: notice.into(), style });
-            room += width + 12.0;
-        }
-        if import_notes {
-            const WIDTH: f32 = 108.0;
-            let (open, index) = (self.import_notes_open.clone(), self.import_note.clone());
-            let mut button = Button::secondary("Import Notes")
-                .at((w - 12.0 - room - WIDTH).max(12.0), sy + 2.0)
-                .width(WIDTH)
-                .on_click(move || {
-                    index.set(0);
-                    open.set(true);
-                });
-            button.rect.size.h = STATUS_H - 4.0;
-            button.render(ctx);
-            room += WIDTH + 12.0;
-        }
-        ctx.add(Node::Text { rect: Rect::new(12.0, sy + 4.0, (w - 24.0 - room).max(0.0), 18.0), content: line, style: st(type_size::XS, Weight::Regular, t.text_secondary()) });
-        if let Some(m) = mode {
-            ctx.add(Node::Text { rect: Rect::new((w - 12.0 - mode_w).max(0.0), sy + 4.0, mode_w, 18.0), content: m.into(), style: st(type_size::XS, Weight::Semibold, t.text_primary()) });
-        }
+        // 6. Compact 26 px Unified ZoomStatusBar.
+        crate::chrome::render_status_bar(self, ctx, w, h, status, macros, import_notes);
 
         // The fill options button's menu, under the button.
         if self.stats_menu.get().open {
@@ -4374,6 +4425,8 @@ impl View for Sheets {
         if !pb.open && !self.closing.get() && !self.ui.get_cloned().asking {
             self.authoring.render(self, ctx, w, h);
         }
+        // Modal Command Palette overlay (`Ctrl+Shift+P`).
+        crate::chrome::render_command_palette(self, ctx, w, h);
         self.picker_slot(ctx, w, h);
         ctx.pop();
     }
@@ -5270,6 +5323,188 @@ impl Sheets {
                     self.rev.set(self.rev.get().wrapping_add(1));
                     false
                 }
+                Cmd::TogglePalette => {
+                    self.chrome.palette.toggle();
+                    self.changed();
+                    false
+                }
+                Cmd::ToggleRibbon => {
+                    self.chrome.ribbon.toggle_collapsed();
+                    self.changed();
+                    false
+                }
+                Cmd::ToggleInspector => {
+                    self.chrome.inspector.toggle();
+                    self.changed();
+                    false
+                }
+                Cmd::ToggleFormulaBar => {
+                    let next = !self.chrome.show_formula_bar.get();
+                    self.chrome.show_formula_bar.set(next);
+                    if !next {
+                        self.chrome.formula_editing.set(false);
+                    }
+                    self.changed();
+                    false
+                }
+                Cmd::FontFamily(idx) => {
+                    if let Some(&fam) = crate::chrome::FONT_FAMILIES.get(idx) {
+                        let sel = self.grid.get_cloned().selection();
+                        let res = crate::sheetbars::font_name(&mut self.doc.borrow_mut(), sel, fam);
+                        match res {
+                            Ok(msg) | Err(msg) => self.set_status(msg),
+                        }
+                        self.rev.set(self.rev.get().wrapping_add(1));
+                        self.changed();
+                    }
+                    false
+                }
+                Cmd::FontSizePt(pt) => {
+                    let sel = self.grid.get_cloned().selection();
+                    let res = crate::sheetbars::font_size(&mut self.doc.borrow_mut(), sel, &pt.to_string());
+                    match res {
+                        Ok(msg) | Err(msg) => self.set_status(msg),
+                    }
+                    let (er, _) = { let d = self.doc.borrow(); d.wb.extent(d.sheet) };
+                    let last = sel.r1.min(er.saturating_sub(1)).min(sel.r0.saturating_add(MAX_FIT_ROWS - 1));
+                    if er > 0 && sel.r0 <= last {
+                        for row in sel.r0..=last {
+                            let h = self.source.fit_height(row);
+                            self.doc.borrow_mut().grow_row(row, h);
+                        }
+                    }
+                    self.rev.set(self.rev.get().wrapping_add(1));
+                    self.changed();
+                    false
+                }
+                Cmd::BorderPreset(preset) => {
+                    let kind = crate::chrome::border_preset_to_kind(preset);
+                    let sel = self.grid.get_cloned().selection();
+                    crate::format::run(&mut self.doc.borrow_mut(), sel, crate::format::FormatCmd::Borders(kind));
+                    self.last_repeat.set(Some(Cmd::Format(crate::format::FormatCmd::Borders(kind))));
+                    self.rev.set(self.rev.get().wrapping_add(1));
+                    self.changed();
+                    false
+                }
+                Cmd::AutoAgg(idx) => {
+                    let func = crate::chrome::AUTO_AGG_FUNCS.get(idx as usize).copied().unwrap_or("SUM");
+                    let sel = self.grid.get_cloned().selection();
+                    let res = crate::data::auto_aggregate(&mut self.doc.borrow_mut(), sel, func);
+                    match res {
+                        Ok(msg) | Err(msg) => self.set_status(msg),
+                    }
+                    self.rev.set(self.rev.get().wrapping_add(1));
+                    self.changed();
+                    false
+                }
+                Cmd::CondPreset(kind, choice) => {
+                    let sel = self.grid.get_cloned().selection();
+                    let range = range_name(sel);
+                    let ed = crate::condfmt::Editor { kind, choice, ..Default::default() };
+                    let res = crate::condfmt::save(&mut self.doc.borrow_mut(), &ed, &range, "", "");
+                    match res {
+                        Ok(()) => self.set_status("Conditional format applied."),
+                        Err(e) => self.set_status(e),
+                    }
+                    self.rev.set(self.rev.get().wrapping_add(1));
+                    self.changed();
+                    false
+                }
+                Cmd::SparkPreset(idx) => {
+                    let kind_kw = match idx {
+                        1 => "column",
+                        2 => "winloss",
+                        _ => "line",
+                    };
+                    let sel = self.grid.get_cloned().selection();
+                    let start = crate::sparkbar::start(&self.doc.borrow(), sel);
+                    let rest = start
+                        .split_once(' ')
+                        .map(|(_, r)| r.trim())
+                        .unwrap_or("");
+                    let typed = if rest.is_empty() {
+                        format!("{kind_kw} ")
+                    } else {
+                        format!("{kind_kw} {rest}")
+                    };
+                    match crate::sparkbar::run(&mut self.doc.borrow_mut(), sel, &typed) {
+                        Ok(msg) => self.set_status(msg),
+                        Err(_) => {
+                            // Fall back to opening the sparkline editor bar pre-populated.
+                            self.close_bars();
+                            let mut ed = TextEdit::new(&typed);
+                            ed.select_all();
+                            self.split_text.set(ed);
+                            self.splitting.set(Some(crate::data::DataCmd::Sparklines));
+                        }
+                    }
+                    self.rev.set(self.rev.get().wrapping_add(1));
+                    self.changed();
+                    false
+                }
+                Cmd::NameBoxGo => {
+                    let typed = self.chrome.name_box_text.get_cloned().text().to_string();
+                    let place = {
+                        let d = self.doc.borrow();
+                        crate::data::go_to_place(&d.wb, d.sheet, &typed)
+                    };
+                    match place {
+                        Ok((sheet, r)) => {
+                            self.show_sheet(sheet);
+                            self.show_cell(r.r0, r.c0);
+                            let mut g = self.grid.get_cloned();
+                            g.anchor = (r.r0, r.c0);
+                            g.cursor = (r.r1, r.c1);
+                            self.grid.set(g);
+                            self.chrome.name_box_synced.set(None);
+                        }
+                        Err(why) => {
+                            self.set_status(why);
+                            self.chrome.name_box_synced.set(None);
+                        }
+                    }
+                    self.changed();
+                    false
+                }
+                Cmd::FormulaStartEdit => {
+                    let g = self.grid.get_cloned();
+                    let (cr, cc) = g.cursor;
+                    let text = match &g.edit {
+                        Some(e) => e.text().to_string(),
+                        None => pergola::widgets::GridSource::edit_text(&*self.source, cr, cc),
+                    };
+                    let mut ed = TextEdit::new(&text);
+                    ed.set_caret(text.len(), false);
+                    self.chrome.formula_text.set(ed);
+                    self.chrome.formula_editing.set(true);
+                    self.changed();
+                    false
+                }
+                Cmd::FormulaCommit => {
+                    let mut g = self.grid.get_cloned();
+                    let text = if self.chrome.formula_editing.get() {
+                        self.chrome.formula_editing.set(false);
+                        g.edit = None;
+                        Some(self.chrome.formula_text.get_cloned().text().to_string())
+                    } else {
+                        g.edit.take().map(|e| e.text().to_string())
+                    };
+                    self.grid.set(g);
+                    if let Some(t) = text {
+                        let (r, c) = self.grid.get_cloned().cursor;
+                        Self::act(&self.doc, &self.source, &self.rev, GridAction::Commit { row: r, col: c, text: t });
+                    }
+                    self.changed();
+                    false
+                }
+                Cmd::FormulaCancel => {
+                    self.chrome.formula_editing.set(false);
+                    let mut g = self.grid.get_cloned();
+                    g.edit = None;
+                    self.grid.set(g);
+                    self.changed();
+                    false
+                }
                 _ => true,
             })
             .collect()
@@ -5355,7 +5590,7 @@ mod tests {
         let dirty = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let rev = Mutable::with_dirty(0, dirty.clone());
         let sheets = Sheets::new(Doc::new("Book"), rev.sibling(ScrollState::default()),
-            rev.sibling(GridState::default()), rev.sibling(Ui::default()), rev, (1100.0, 720.0));
+            rev.sibling(GridState::default()), rev.sibling(Ui::default()), rev, (1280.0, 720.0));
         let mut app = App::new_with_flag(sheets.clone(), dirty);
         app.set_popups(true);
         app.tick();
@@ -5363,20 +5598,26 @@ mod tests {
             Node::Text { rect, content, .. } if content == name => Some((id, *rect)),
             _ => None,
         }).expect("visible label");
-        let (_, button) = label(&app, "Data");
+        // Switch to the Review tab, then open its Compare menu and arrow through items.
+        let (_, rev_tab) = label(&app, "Review");
+        let at = Point::new(rev_tab.x() + rev_tab.w() / 2.0, rev_tab.y() + rev_tab.h() / 2.0);
+        app.handle_event(Event::PointerDown { at });
+        app.handle_event(Event::PointerUp { at });
+        app.tick();
+        let (_, button) = label(&app, "Compare");
         let at = Point::new(button.x() + button.w() / 2.0, button.y() + button.h() / 2.0);
         app.handle_event(Event::PointerDown { at });
         app.tick();
         app.handle_event(Event::PointerUp { at });
         app.tick();
-        assert!(sheets.data_menu.get().open);
+        assert!(sheets.chrome.compare_menu.get().open);
         let selection = pergola::theme::Semantic::LIGHT.selection_bg();
-        for (index, name) in ["Compare with…", "Start Tracking Cell Changes"].iter().enumerate() {
+        for (index, name) in ["Compare with…", "Merge Copies…"].iter().enumerate() {
             assert!(app.tick().is_empty(), "menu must be idle before the arrow");
             let row = app.tree().parent_of(label(&app, name).0).unwrap();
             app.handle_event(Event::Key { kind: KeyEventKind::Down, key: Key::Down,
                 modifiers: Modifiers::default(), chars: String::new() });
-            assert_eq!(sheets.data_menu.get().highlight, Some(index));
+            assert_eq!(sheets.chrome.compare_menu.get().highlight, Some(index));
             assert!(app.tick().iter().any(|d| matches!(d,
                 NodeDelta::Changed { id, node: Node::Rect { fill, .. }, .. }
                     if *id == row && *fill == selection)), "missing highlight frame for {name}");
@@ -8587,10 +8828,18 @@ mod tests {
         fmt(&s, FormatCmd::Number(named("Long Date")));
         assert_eq!(shown(&s, 5, 0), "Wednesday, March 15, 2023");
         assert_eq!(crate::format::for_key('z'), None);
-        // The menu shows the first cell's state.
+        // The Home ribbon surfaces direct formatting and the cell's number format.
         select(&s, (0, 0), (0, 0));
         let (tree, _) = pergola::view::render(&s, pergola::theme::Semantic::LIGHT);
-        assert!(tree.iter().any(|(_, n)| matches!(n, Node::Text { content, .. } if content == "Format")));
+        let texts: Vec<&str> = tree
+            .iter()
+            .filter_map(|(_, n)| match n {
+                Node::Text { content, rect, .. } if rect.y() < 102.0 => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.contains(&"Home"), "top texts: {texts:?}");
+        assert!(texts.contains(&"Custom"), "top texts: {texts:?}");
     }
 
     #[test]
