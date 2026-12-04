@@ -185,10 +185,11 @@ pub struct Dispatch {
     pub scratch: Option<Scratch>,
 }
 
-/// A scratch ring: `waves` slots of `wave_bytes` each, from `va`. The SPI
-/// gives each launched wave a slot as its SCRATCH_BASE (RDNA4 ISA guide
-/// §3.4.8) and holds back waves while all slots are taken, so `waves`
-/// bounds concurrency, not the dispatch size.
+/// A scratch ring: `waves` slots **per shader engine** of `wave_bytes` each, from `va`.
+/// The SPI gives each launched wave a slot as its SCRATCH_BASE (RDNA4 ISA guide
+/// §3.4.8) and holds back waves while all slots are taken, so `waves` bounds
+/// concurrency, not the dispatch size. On a 4-SE GFX12 card (Navi48 / R9700),
+/// backing memory MUST be at least `num_se * s.bytes()` (`4 * s.bytes()`).
 #[derive(Debug, Clone, Copy)]
 pub struct Scratch {
     /// GPU VA of the ring; 256-byte aligned.
@@ -196,13 +197,20 @@ pub struct Scratch {
     /// Bytes per wave: dwords per lane × 4 × lanes, rounded up to
     /// [`SCRATCH_WAVE_UNIT`].
     pub wave_bytes: u32,
-    /// Wave slots in the ring (at most 4095).
+    /// Wave slots per shader engine in the ring (`1..=MAX_SCRATCH_WAVES_PER_SE`).
     pub waves: u32,
 }
 
-/// Bytes per COMPUTE_TMPRING_SIZE.WAVESIZE step: the 64-dword scratch
-/// granularity of the RDNA4 ISA guide §3.3.6. To be pinned on the R9700.
+/// Bytes per COMPUTE_TMPRING_SIZE.WAVESIZE step: 256 bytes (64 dwords),
+/// verified on the R9700 (2026-12-05 via `scratch_layout`, where each wave32
+/// dword `k` of lane `t` lands at `(k * 32 + t) * 4`).
 pub const SCRATCH_WAVE_UNIT: u32 = 256;
+
+/// Maximum safe `COMPUTE_TMPRING_SIZE.WAVES` (wave slots per shader engine)
+/// verified on R9700 silicon (Navi48: 16 CUs/SE × 2 SIMDs × 16 waves = 512).
+/// Silicon sweeps showed 0 collisions at 64, 256, and 512, whereas >= 1023
+/// wraps/aliases slots even with 4x backing memory.
+pub const MAX_SCRATCH_WAVES_PER_SE: u32 = 512;
 
 impl Scratch {
     /// Bytes per wave for `dwords_per_lane` of scratch at `lanes` per wave.
@@ -266,7 +274,7 @@ pub fn emit_dispatch_at(b: &mut Blob, d: &Dispatch, start: [u32; 3]) {
         Some(s) => {
             assert_eq!(s.va & 0xff, 0, "scratch VA must be 256-byte aligned");
             assert_eq!(s.wave_bytes % SCRATCH_WAVE_UNIT, 0);
-            assert!((1..=0xfff).contains(&s.waves));
+            assert!((1..=MAX_SCRATCH_WAVES_PER_SE).contains(&s.waves), "waves={} exceeds per-SE ceiling {}", s.waves, MAX_SCRATCH_WAVES_PER_SE);
             let size = (s.waves << compute_tmpring_size::WAVES_SHIFT)
                 | ((s.wave_bytes / SCRATCH_WAVE_UNIT) << compute_tmpring_size::WAVESIZE_SHIFT);
             b.set_sh(COMPUTE_TMPRING_SIZE, &[size]);

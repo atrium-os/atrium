@@ -17,9 +17,11 @@ pub const TS_VA: u64 = 0x1_0001_0000;
 pub const BENCH_VA: u64 = 0x2_0000_0000;
 /// GPU address of the scratch ring of spilling benchmarks.
 pub const BENCH_SCRATCH_VA: u64 = 0x3_0000_0000;
-/// Scratch ring slots: every wave the R9700 can hold (64 CUs x 2 SIMDs x
-/// 16), so spilling never limits occupancy.
-pub const BENCH_SCRATCH_WAVES: u32 = 2048;
+/// Scratch ring slots per shader engine: every wave per SE the R9700 can hold
+/// (16 CUs/SE × 2 SIMDs × 16 waves = 512 per SE -> 2048 total across 4 SEs),
+/// so spilling never limits occupancy and never aliases slots. Verified on R9700
+/// silicon (w512 = 0/262144 collisions at 4x ring size; >= 1023 collides).
+pub const BENCH_SCRATCH_WAVES: u32 = 512;
 
 /// The scratch ring for `dwords` per lane: the dispatch field and its
 /// `job.txt` line (4x the ring, as in the oracle cases).

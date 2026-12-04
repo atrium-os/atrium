@@ -1236,7 +1236,7 @@ static void
 part_f(void)
 {
 	static uint32_t buf[F_BYTES / 4];
-	uint64_t used0, scrubbed0, enomem0, total, sva, vva, i, cycles;
+	uint64_t used0, scrubbed0, scrub_failed0, enomem0, total, sva, vva, i, cycles;
 	int fda, fdb, vma, vmb, stage, v, w, ok, n, err;
 	double t0;
 
@@ -1249,6 +1249,7 @@ part_f(void)
 	vram_settle(5000);
 	used0 = vram("used");
 	scrubbed0 = vram("scrubbed");
+	scrub_failed0 = vram("scrub_failed");
 	enomem0 = vram("enomem");
 
 	/* A fills a VRAM BO with the sentinel (GPU copy from System). */
@@ -1328,8 +1329,10 @@ part_f(void)
 	close(fdb);
 	ok = vram_settle(5000);
 	CHECK(ok && vram("used") == used0 && vram("enomem") == enomem0 &&
-	    vram("scrub_failed") == 0,
-	    "VRAM in use is back where it started; no scrub failed");
+	    vram("scrub_failed") == scrub_failed0,
+	    "VRAM in use is back where it started; no scrub failed (%llu -> %llu)",
+	    (unsigned long long)scrub_failed0,
+	    (unsigned long long)vram("scrub_failed"));
 }
 
 /* ---------------------------------------------------------------------------

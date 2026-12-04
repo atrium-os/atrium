@@ -500,10 +500,10 @@ pub fn calibration() -> Vec<Case> {
         vgpr_alloc(false, 0),
         vgpr_alloc(false, 1),
         // Scratch: the per-lane layout, and isolation of concurrent waves
-        // (the oracle's ring setting and the bench's).
+        // (the oracle's ring setting and the per-SE maximum verified on R9700).
         scratch_layout(),
         scratch_isolation(SCRATCH_WAVES),
-        scratch_isolation(2048),
+        scratch_isolation(512),
         lds_alloc(1, 508),
         lds_alloc(1, 1020),
         lds_alloc(64, 65532),
@@ -557,28 +557,23 @@ fn scratch_probe_stores() -> Vec<u32> {
 
 /// A compute case of `groups` x 32 lanes (wave32) with scratch, `user`
 /// SGPRs from s0, and the given buffers after the code.
-fn scratch_case(name: String, sh: Vec<u32>, vgprs: u32, groups: u32, ring: atrium_rdna4_cmd::Scratch, user: Vec<u32>, mut buffers: Vec<Buffer>) -> Case {
+fn scratch_case_at(name: String, code_va: u64, sh: Vec<u32>, vgprs: u32, groups: u32, ring: atrium_rdna4_cmd::Scratch, user: Vec<u32>, mut buffers: Vec<Buffer>) -> Case {
     let mut ib = Blob::compute();
     ib.acquire_all();
-    emit_dispatch(&mut ib, &Dispatch { shader_va: CODE_VA, vgprs, user_sgprs: user, threads: [32, 1, 1], groups: [groups, 1, 1], wave32: true, lds_bytes: 0, scratch: Some(ring) });
+    emit_dispatch(&mut ib, &Dispatch { shader_va: code_va, vgprs, user_sgprs: user, threads: [32, 1, 1], groups: [groups, 1, 1], wave32: true, lds_bytes: 0, scratch: Some(ring) });
     ib.pad(8);
     let mut code = words_to_bytes(&sh);
     assert!(code.len() <= IB_OFFSET as usize, "shader larger than the code slot");
     code.resize(IB_OFFSET as usize, 0);
     code.extend(ib.bytes());
     let ib_dw = ib.dw.len() as u64;
-    buffers.insert(0, Buffer { name: "code".into(), va: CODE_VA, size: 0x2000, init: code, expect: None, unordered: None });
+    buffers.insert(0, Buffer { name: "code".into(), va: code_va, size: 0x2000, init: code, expect: None, unordered: None });
     Case { name, ip: "compute", buffers, ib: ("code".into(), IB_OFFSET, ib_dw) }
 }
 
-/// `scratch_layout`: where the hardware puts each lane's scratch dwords.
-/// One wave32 stores dword k of lane t = `t + (k << 24)` through every
-/// access width; the whole ring (8 slots, WAVES = 1) is read back. The
-/// expectation is gpusim's model, dword k of lane t at byte
-/// `(k * 32 + t) * 4` of slot 0; on a mismatch the dump shows the
-/// card's real layout (and slot).
-pub fn scratch_layout() -> Case {
-    let ring = atrium_rdna4_cmd::Scratch { va: SCRATCH_VA, wave_bytes: atrium_rdna4_cmd::Scratch::wave_bytes(SCRATCH_PROBE_DW, 32), waves: 1 };
+/// [`scratch_layout`] with caller-chosen GPU VAs (e.g., inside the 256 MiB VM window).
+pub fn scratch_layout_at(code_va: u64, scratch_va: u64) -> Case {
+    let ring = atrium_rdna4_cmd::Scratch { va: scratch_va, wave_bytes: atrium_rdna4_cmd::Scratch::wave_bytes(SCRATCH_PROBE_DW, 32), waves: 1 };
     let mut sh = encode("V_MOV_B32", "ENC_VOP1", "default", &[("VDST", 1), ("SRC0", 256)]).unwrap();
     sh.extend(scratch_probe_stores());
     sh.extend(sopp("S_WAIT_STORECNT", 0));
@@ -590,19 +585,24 @@ pub fn scratch_layout() -> Case {
             expect[(k * 32 + t) as usize] = t + (k << 24);
         }
     }
-    let b = Buffer { name: "scratch".into(), va: SCRATCH_VA, size: (8 * slot) as u64, init: vec![], expect: Some(words_to_bytes(&expect)), unordered: None };
-    scratch_case("scratch_layout".into(), sh, 24, 1, ring, vec![], vec![b])
+    let b = Buffer { name: "scratch".into(), va: scratch_va, size: (8 * slot) as u64, init: vec![], expect: Some(words_to_bytes(&expect)), unordered: None };
+    scratch_case_at("scratch_layout".into(), code_va, sh, 24, 1, ring, vec![], vec![b])
 }
 
-/// `scratch_isolation_w{waves}`: do concurrent waves keep their own
-/// scratch? 8192 wave32 groups each store 16 dwords per lane (value =
-/// global id + (k << 24)), sleep, load them back and write the XOR-OR of
-/// every difference to `out[global id]`: all zero if no wave saw another's
-/// data. `waves` is COMPUTE_TMPRING_SIZE.WAVES (the buffer is 4x the ring,
-/// as the other cases'); 2048 is the bench's setting.
-pub fn scratch_isolation(waves: u32) -> Case {
+/// `scratch_layout`: where the hardware puts each lane's scratch dwords.
+/// One wave32 stores dword k of lane t = `t + (k << 24)` through every
+/// access width; the whole ring (8 slots, WAVES = 1) is read back. The
+/// expectation is gpusim's model, dword k of lane t at byte
+/// `(k * 32 + t) * 4` of slot 0; on a mismatch the dump shows the
+/// card's real layout (and slot).
+pub fn scratch_layout() -> Case {
+    scratch_layout_at(CODE_VA, SCRATCH_VA)
+}
+
+/// [`scratch_isolation`] with caller-chosen GPU VAs (e.g., inside the 256 MiB VM window).
+pub fn scratch_isolation_at(waves: u32, code_va: u64, data_va: u64, scratch_va: u64) -> Case {
     const GROUPS: u32 = 8192;
-    let ring = atrium_rdna4_cmd::Scratch { va: SCRATCH_VA, wave_bytes: atrium_rdna4_cmd::Scratch::wave_bytes(SCRATCH_PROBE_DW, 32), waves };
+    let ring = atrium_rdna4_cmd::Scratch { va: scratch_va, wave_bytes: atrium_rdna4_cmd::Scratch::wave_bytes(SCRATCH_PROBE_DW, 32), waves };
     // v1 = ttmp9 * 32 + lane.
     let mut sh = encode("S_LSHL_B32", "ENC_SOP2", "default", &[("SDST", 2), ("SSRC0", 117), ("SSRC1", 133)]).unwrap();
     sh.extend(encode("V_ADD_NC_U32", "ENC_VOP2", "default", &[("VDST", 1), ("SRC0", 2), ("VSRC1", 0)]).unwrap());
@@ -627,7 +627,17 @@ pub fn scratch_isolation(waves: u32) -> Case {
     sh.extend(store(42, 40, 0));
     sh.extend(sopp("S_ENDPGM", 0));
     let n = (GROUPS * 32) as usize;
-    let out = Buffer { name: "out".into(), va: DATA_VA, size: (4 * n) as u64, init: vec![], expect: Some(vec![0; 4 * n]), unordered: None };
-    let scratch = Buffer { name: "scratch".into(), va: SCRATCH_VA, size: (4 * ring.bytes()).next_multiple_of(0x1000), init: vec![], expect: None, unordered: None };
-    scratch_case(format!("scratch_isolation_w{waves}"), sh, 48, GROUPS, ring, vec![DATA_VA as u32, (DATA_VA >> 32) as u32], vec![out, scratch])
+    let out = Buffer { name: "out".into(), va: data_va, size: (4 * n) as u64, init: vec![], expect: Some(vec![0; 4 * n]), unordered: None };
+    let scratch = Buffer { name: "scratch".into(), va: scratch_va, size: (4 * ring.bytes()).next_multiple_of(0x1000), init: vec![], expect: None, unordered: None };
+    scratch_case_at(format!("scratch_isolation_w{waves}"), code_va, sh, 48, GROUPS, ring, vec![data_va as u32, (data_va >> 32) as u32], vec![out, scratch])
+}
+
+/// `scratch_isolation_w{waves}`: do concurrent waves keep their own
+/// scratch? 8192 wave32 groups each store 16 dwords per lane (value =
+/// global id + (k << 24)), sleep, load them back and write the XOR-OR of
+/// every difference to `out[global id]`: all zero if no wave saw another's
+/// data. `waves` is COMPUTE_TMPRING_SIZE.WAVES (per shader engine, so the
+/// buffer is 4x the ring); 512 is the Navi48 per-SE ceiling verified on R9700.
+pub fn scratch_isolation(waves: u32) -> Case {
+    scratch_isolation_at(waves, CODE_VA, DATA_VA, SCRATCH_VA)
 }
