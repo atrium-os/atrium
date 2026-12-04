@@ -32,7 +32,7 @@ use pergola::event::{Event, Key, KeyEventKind};
 use pergola::geom::Rect;
 use pergola::node::{Node, TextStyle};
 use pergola::reactive::Mutable;
-use pergola::theme::{font, radius, space, stroke, type_size, Weight};
+use pergola::theme::{font, radius, space, stroke, type_size, Semantic, Weight};
 use pergola::view::{Ctx, View};
 use pergola::widgets::{phosphor, Button, Divider, MenuButton, MenuItem, MenuState, TabItem};
 use pergola::Color;
@@ -147,6 +147,94 @@ impl AppMark {
         );
         ctx.tooltip(mark_edge, self.label);
     }
+}
+
+/// Draws the pixel-identical `22×22` Atrium [`AppMark`] emblem directly into a
+/// raw `fresco_client::FrameBuilder` for security-critical system sheets
+/// (`opifex-sheet`, `arca-ui`, `sigillum-ui`, `monstrator`) that drive Fresco
+/// without Pergola's event loop.
+///
+/// `(x, y)` are in logical points; `scale` is the window's device pixels per
+/// point (`Connection::window_scale` / `Resized.scale`; non-finite or `<= 0`
+/// falls back to `1.0`). When `icon_font` is `Some(fid)` with `fid != 0`, emits
+/// the centered `14 pt` Phosphor `icon` glyph in `brand_fg`; when `None` (or
+/// `Some(0)`), the glyph is gracefully omitted without panicking.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_raw_app_mark(
+    fb: &mut fresco_client::FrameBuilder<'_>,
+    icon_font: Option<u32>,
+    theme: Semantic,
+    x: f32,
+    y: f32,
+    scale: f32,
+    icon: char,
+) -> std::io::Result<()> {
+    let k = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let (ox, oy, ow, oh) = pergola::surface::snap_rect(x, y, APP_MARK_SIZE, APP_MARK_SIZE, k);
+    let b = pergola::surface::hairline(k);
+
+    let rect_params = |rx: f32, ry: f32, rw: f32, rh: f32, c: Color, rad_pt: f32| {
+        fresco_protocol::RectParams {
+            x: rx,
+            y: ry,
+            w: rw.max(0.0),
+            h: rh.max(0.0),
+            r: c.r,
+            g: c.g,
+            b: c.b,
+            a: c.a,
+            radius: (rad_pt * k).max(0.0),
+        }
+    };
+
+    // 1. 22x22 outer border rect (`brand_border`, radius = 5.0 pt)
+    fb.rect(rect_params(
+        ox,
+        oy,
+        ow,
+        oh,
+        theme.brand_border(),
+        APP_MARK_RADIUS,
+    ))?;
+
+    // 2. 20x20 inner fill rect (`brand_bg`, radius = 4.0 pt)
+    fb.rect(rect_params(
+        ox + b,
+        oy + b,
+        (ow - 2.0 * b).max(0.0),
+        (oh - 2.0 * b).max(0.0),
+        theme.brand_bg(),
+        (APP_MARK_RADIUS - stroke::DEFAULT).max(0.0),
+    ))?;
+
+    // 3. 2x14 left vertical architectural bar (`brand_fg`, radius = 1.0 pt)
+    let bar_w = (APP_MARK_BAR_W * k).round().max(1.0);
+    let (bar_y, bar_h) = pergola::surface::snap_span(y + 4.0, APP_MARK_SIZE - 8.0, k);
+    fb.rect(rect_params(ox + b, bar_y, bar_w, bar_h, theme.brand_fg(), 1.0))?;
+
+    // 4. Centered 14 pt Phosphor glyph in `brand_fg` (skipped if no icon font)
+    if let Some(fid) = icon_font.filter(|&id| id != 0) {
+        const ICON_PT: f32 = 14.0;
+        let inner_x = x + stroke::DEFAULT + APP_MARK_BAR_W;
+        let inner_w = APP_MARK_SIZE - 2.0 * stroke::DEFAULT - APP_MARK_BAR_W;
+        let gx = ((inner_x + (inner_w - ICON_PT) * 0.5) * k).round();
+        let gy = ((y + (APP_MARK_SIZE - ICON_PT) * 0.5) * k).round();
+        let fg = theme.brand_fg();
+        fb.text_run(
+            fid,
+            ICON_PT * k,
+            gx,
+            gy,
+            [fg.r, fg.g, fg.b, fg.a],
+            icon.to_string(),
+        )?;
+    }
+
+    Ok(())
 }
 
 /// One tab pill inside [`CapsuleTabs`].
@@ -1558,4 +1646,114 @@ fn measure_capsule_width(content_ws: &[f32], pad_x: f32) -> f32 {
     let pills_w: f32 = content_ws.iter().map(|&cw| (cw + 2.0 * pad_x).ceil()).sum();
     let gaps_w = CAPSULE_TAB_GAP * content_ws.len().saturating_sub(1) as f32;
     (2.0 * CAPSULE_PAD + pills_w + gaps_w).ceil()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+
+    fn capture_raw_app_mark(
+        icon_font: Option<u32>,
+        theme: Semantic,
+        x: f32,
+        y: f32,
+        scale: f32,
+        icon: char,
+    ) -> (
+        Vec<fresco_protocol::RectParams>,
+        Vec<fresco_protocol::TextRunInstallPayload>,
+    ) {
+        let (client_sock, server_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let mut conn = fresco_client::Connection::wrap(client_sock).expect("wrap client");
+        let mut server = aqueduct::Connection::wrap(server_sock).expect("wrap server");
+
+        let mut fb = conn.frame().expect("frame begin");
+        draw_raw_app_mark(&mut fb, icon_font, theme, x, y, scale, icon).expect("draw_raw_app_mark");
+        fb.finish().expect("frame finish");
+        drop(conn);
+
+        let mut rects = Vec::new();
+        let mut texts = Vec::new();
+        while let Ok(msg) = server.recv_message() {
+            match msg.op {
+                fresco_protocol::control::OP_SCENE_NODE_SET => {
+                    let set: fresco_protocol::SceneNodeSetPayload =
+                        fresco_protocol::decode(&msg.payload).expect("decode SceneNodeSetPayload");
+                    assert_eq!(set.op_id, fresco_protocol::scene_ops::ATRIUM_CORE_RECT);
+                    let rp: fresco_protocol::RectParams =
+                        fresco_protocol::decode(&set.params).expect("decode RectParams");
+                    rects.push(rp);
+                }
+                fresco_protocol::control::OP_TEXT_RUN_INSTALL => {
+                    let tr: fresco_protocol::TextRunInstallPayload =
+                        fresco_protocol::decode(&msg.payload)
+                            .expect("decode TextRunInstallPayload");
+                    texts.push(tr);
+                }
+                fresco_protocol::control::OP_SCENE_FRAME_BEGIN
+                | fresco_protocol::control::OP_SCENE_FRAME_END => {}
+                other => panic!("unexpected wire op {other:#x}"),
+            }
+        }
+        (rects, texts)
+    }
+
+    fn assert_rgba(actual: [f32; 4], expected: Color) {
+        assert!((actual[0] - expected.r).abs() < 1e-4, "r mismatch");
+        assert!((actual[1] - expected.g).abs() < 1e-4, "g mismatch");
+        assert!((actual[2] - expected.b).abs() < 1e-4, "b mismatch");
+        assert!((actual[3] - expected.a).abs() < 1e-4, "a mismatch");
+    }
+
+    #[test]
+    fn draw_raw_app_mark_emits_valid_nodes_in_light_and_dark_themes() {
+        for theme in [Semantic::LIGHT, Semantic::DARK] {
+            // With valid icon font at 1x scale: 3 rects + 1 centered 14 pt glyph
+            let (rects, texts) =
+                capture_raw_app_mark(Some(7), theme, 20.0, 16.0, 1.0, phosphor::CERTIFICATE);
+            assert_eq!(rects.len(), 3);
+            assert_eq!(texts.len(), 1);
+
+            // Outer 22x22 border rect (radius = 5.0)
+            assert_eq!((rects[0].x, rects[0].y, rects[0].w, rects[0].h), (20.0, 16.0, 22.0, 22.0));
+            assert_eq!(rects[0].radius, 5.0);
+            assert_rgba([rects[0].r, rects[0].g, rects[0].b, rects[0].a], theme.brand_border());
+
+            // Inner 20x20 fill rect (radius = 4.0)
+            assert_eq!((rects[1].x, rects[1].y, rects[1].w, rects[1].h), (21.0, 17.0, 20.0, 20.0));
+            assert_eq!(rects[1].radius, 4.0);
+            assert_rgba([rects[1].r, rects[1].g, rects[1].b, rects[1].a], theme.brand_bg());
+
+            // Left 2x14 vertical architectural bar (radius = 1.0)
+            assert_eq!((rects[2].x, rects[2].y, rects[2].w, rects[2].h), (21.0, 20.0, 2.0, 14.0));
+            assert_eq!(rects[2].radius, 1.0);
+            assert_rgba([rects[2].r, rects[2].g, rects[2].b, rects[2].a], theme.brand_fg());
+
+            // Centered 14 pt Phosphor glyph in brand_fg
+            assert_eq!(texts[0].font_id, 7);
+            assert_eq!(texts[0].size_px, 14.0);
+            assert_eq!((texts[0].x, texts[0].y), (25.0, 20.0));
+            assert_eq!(texts[0].text, phosphor::CERTIFICATE.to_string());
+            assert_rgba([texts[0].r, texts[0].g, texts[0].b, texts[0].a], theme.brand_fg());
+
+            // Without icon font (None) and sentinel Some(0): 3 rects, 0 text runs, never panics
+            for missing_font in [None, Some(0)] {
+                let (rects, texts) =
+                    capture_raw_app_mark(missing_font, theme, 10.0, 12.0, 1.0, phosphor::SQUARE);
+                assert_eq!(rects.len(), 3);
+                assert!(texts.is_empty());
+            }
+        }
+
+        // HiDPI 2x scaling check
+        let (rects, texts) =
+            capture_raw_app_mark(Some(3), Semantic::DARK, 10.0, 8.0, 2.0, phosphor::PACKAGE);
+        assert_eq!(rects.len(), 3);
+        assert_eq!(texts.len(), 1);
+        assert_eq!((rects[0].x, rects[0].y, rects[0].w, rects[0].h, rects[0].radius), (20.0, 16.0, 44.0, 44.0, 10.0));
+        assert_eq!((rects[1].x, rects[1].y, rects[1].w, rects[1].h, rects[1].radius), (22.0, 18.0, 40.0, 40.0, 8.0));
+        assert_eq!((rects[2].x, rects[2].y, rects[2].w, rects[2].h, rects[2].radius), (22.0, 24.0, 4.0, 28.0, 2.0));
+        assert_eq!((texts[0].size_px, texts[0].x, texts[0].y), (28.0, 30.0, 24.0));
+    }
 }

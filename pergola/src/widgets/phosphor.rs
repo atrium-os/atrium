@@ -341,6 +341,8 @@ pub const SIGN_IN: char = '\u{e428}';
 pub const DEVICES: char = '\u{eba4}';
 pub const FINGERPRINT: char = '\u{e23e}';
 pub const COMMAND: char = '\u{e1c4}';
+pub const SQUARE: char = '\u{e45e}';
+pub const CERTIFICATE: char = '\u{e766}';
 
 /// Every Phosphor Regular icon exported by this module, verified by unit tests
 /// against `fonts/phosphor/Phosphor.ttf`'s `cmap` table.
@@ -649,6 +651,8 @@ pub const ALL: &[(&str, char)] = &[
     ("DEVICES", DEVICES),
     ("FINGERPRINT", FINGERPRINT),
     ("COMMAND", COMMAND),
+    ("SQUARE", SQUARE),
+    ("CERTIFICATE", CERTIFICATE),
 ];
 
 #[cfg(test)]
@@ -666,7 +670,7 @@ mod tests {
             .expect("Phosphor.ttf must parse as a valid font");
         let cmap = font.charmap();
 
-        assert!(ALL.len() >= 304, "expected expanded desktop icon set, got {}", ALL.len());
+        assert!(ALL.len() >= 306, "expected expanded desktop icon set, got {}", ALL.len());
 
         let mut seen_cps: HashMap<char, &str> = HashMap::new();
         let mut seen_names: HashMap<&str, char> = HashMap::new();

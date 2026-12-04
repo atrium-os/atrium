@@ -11,4 +11,9 @@ name = "atrium_chrome"
 path = "src/lib.rs"
 
 [dependencies]
+fresco-client = { path = "../fresco-client" }
+fresco-protocol = { path = "../fresco-protocol" }
 pergola = { path = "../pergola" }
+
+[dev-dependencies]
+aqueduct = { path = "../aqueduct" }

@@ -36,6 +36,9 @@ dependencies = [
 name = "atrium-chrome"
 version = "0.1.0"
 dependencies = [
+ "aqueduct",
+ "fresco-client",
+ "fresco-protocol",
  "pergola",
 ]
 

@@ -6,11 +6,12 @@
 //! via `officina-chrome`).
 //!
 //! ## Hard Dependency Boundary
-//! Depends **strictly** on `pergola` — zero `officina-core`, zero format
-//! parsers, zero network/IPC crates.
+//! Depends **strictly** on `pergola` (and its underlying `fresco-client` /
+//! `fresco-protocol` crates for raw-Fresco [`draw_raw_app_mark`]) — zero
+//! `officina-core`, zero format parsers, zero network/IPC crates.
 //!
 //! ## Modules
-//! - [`header`]: [`AppMark`], [`CapsuleTab`], [`CapsuleTabs`], [`QuickAction`]
+//! - [`header`]: [`AppMark`], [`draw_raw_app_mark`], [`CapsuleTab`], [`CapsuleTabs`], [`QuickAction`]
 //!   (alias [`QuickAccessAction`]), [`QuickAccessBar`], [`PrimaryCta`], and
 //!   [`HeaderBar`] (`38 px` default / `36 px` compact single-tier desktop
 //!   header).
@@ -32,10 +33,10 @@ pub use command_palette::{
     DEFAULT_MAX_VISIBLE, MAX_QUERY_CHARS,
 };
 pub use header::{
-    render_palette_trigger, truncate_to_width, AppMark, CapsuleTab, CapsuleTabs, HeaderBar,
-    PrimaryCta, QuickAccessAction, QuickAccessBar, QuickAction, APP_MARK_BAR_W, APP_MARK_RADIUS,
-    APP_MARK_SIZE, CAPSULE_H, CAPSULE_MIN_GAP, HEADER_BAR_COMPACT_H, HEADER_BAR_H, HEADER_BTN_GAP,
-    HEADER_BTN_SIZE, SEARCH_PILL_W,
+    draw_raw_app_mark, render_palette_trigger, truncate_to_width, AppMark, CapsuleTab, CapsuleTabs,
+    HeaderBar, PrimaryCta, QuickAccessAction, QuickAccessBar, QuickAction, APP_MARK_BAR_W,
+    APP_MARK_RADIUS, APP_MARK_SIZE, CAPSULE_H, CAPSULE_MIN_GAP, HEADER_BAR_COMPACT_H,
+    HEADER_BAR_H, HEADER_BTN_GAP, HEADER_BTN_SIZE, SEARCH_PILL_W,
 };
 pub use inspector::{
     InspectorSection, InspectorShell, InspectorState, InspectorTab, InspectorTabs,
