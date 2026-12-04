@@ -6220,9 +6220,8 @@ Shankar agreed to all of them as recommended, 2026-11-14.
     through a converter emitting the document profile, shown by the Limen `doc-viewer`.**
     *Recommend yes;* it reuses everything and opens no editor.
 12. **Printing: PDF export now, a separate print-service spec later.** *Recommend yes.*
-13. **UI style: a toolbar plus an inspector side panel and a command palette, not a ribbon.**
-    *Recommend yes;* closer to the visual language (docs/design/atrium-visual-language.md)
-    and keeps the canvas large. Keyboard shortcuts follow common Office conventions.
+13. **UI style: a `72 px` Compact 2-Tier Ribbon (`32 px` Quick Access + Tabs, `40 px` icon-first Action Strip, foldable to `32 px`) plus a collapsible tabbed graphical Inspector side panel, unified `28 px` Zoom/Status bar, and `Ctrl+Shift+P` Command Palette.**
+    *Evolved 2026-12-04 (originally toolbar-only to avoid a bloated `140 px` classic ribbon; flat `48 px` toolbars led to 200-item mega-menus, `144 px` stacked sub-bars, and 30-button text walls).* Keeps `>= 75%` default canvas area at `1280×720`, follows [atrium-visual-language.md](../design/atrium-visual-language.md) (cool slate neutrals + restrained Romanesque amber-bronze accent), and shares generic widgets in `pergola` plus the parser-free `officina-chrome` crate. Full engineering spec: [officina-ui.md](officina-ui.md). Keyboard shortcuts follow common Office conventions.
 14. **Names: Officina for the engine; `atrium-write`, `atrium-sheets`, `atrium-slides` for
     the apps.** *Recommend yes,* per NAMING.md's rule that apps keep plain names.
 15. **Order: spreadsheet first (O1, O2, O4), then word processor (O3, O5), then slides

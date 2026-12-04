@@ -336,7 +336,9 @@ Fresco enforces explicit per-frame safety ceilings (`MAX_OPS = 65,536` post-cull
 - **`ATRIUM_CORE_TEXTURE_XF` (`0x100E`, landed in Wave 3 `663ed30c0` / `26db19378`)**: 2×3 affine + UV sub-rect + straight-alpha opacity + clip on textures (`TextureXfParams`, `pergola::Node::ImageXf`, bit-exact CPU reference & Cranelift Tier-2 SPIR-V GPU parity), eliminating CPU resampling for rotated/cropped/semi-transparent raster images across Diagram, Slides, and Navigator.
 - **Bounded separable blur op** in `fresco-compute`: only if soft drop shadows become a hot interactive path (shared with Navigator CSS `box-shadow` and `ScrollView` effects).
 
-### 6.4 Pergola UI layout (Officina D13: toolbar + docks + inspector, not a ribbon)
+### 6.4 Pergola UI layout (Officina D13; superseded by the unified `officina-ui.md` compact 2-tier Ribbon overhaul)
+
+> **UI Overhaul Note (2026-12-04):** The original Wave 1–13 flat-toolbar layout below is being superseded by the suite-wide `72 px` Compact 2-Tier Ribbon, 3-column vector Stencil Thumbnail Grid, scrollable tabbed graphical Inspector, toggleable rulers, and unified `28 px` Page-Tabs + `ZoomStatusBar` specified in [officina-ui.md](officina-ui.md) (§6.1) and [officina.md](officina.md) §17 D13.
 
 ```text
 ┌───────────────────────────────────────────────────────────────────────────────────────┐
