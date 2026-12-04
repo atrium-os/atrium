@@ -20,6 +20,7 @@
 #   -o, --output <PATH>     Output GPT disk image path
 #   --stage-dir <DIR>       Stage filesystem tree into DIR (preserved on exit)
 #   --stage-only            Stage & validate tree without building .raw image
+#   --from-stage <DIR>      Validate pre-staged DIR and assemble GPT disk image
 #   --dry-run               Stage into a temp dir, run all validations, clean up
 #   --esp-mib <N>           FAT32 ESP size in MiB (default: 512, minimum: 512)
 #   --root-mib <N>          Live root partition size in MiB (default: 1024)
@@ -32,20 +33,31 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
+ARCH_EXPLICIT=0
+if [ -n "${ARCH:-}" ]; then
+    ARCH_EXPLICIT=1
+fi
 ARCH="${ARCH:-arm64}"
 OUTPUT=""
 STAGE_DIR=""
+STAGE_DIR_SET=0
 STAGE_ONLY=0
 DRY_RUN=0
+FROM_STAGE=""
+FROM_STAGE_SET=0
 ESP_MIB=512
+ESP_MIB_EXPLICIT=0
 ROOT_MIB=1024
+ROOT_MIB_EXPLICIT=0
 ROOT_FS="ufs"
+ROOT_FS_EXPLICIT=0
 ROOT_IMAGE=""
 LOADER_PATH="${LOADER_PATH:-}"
 PAYLOAD_TAR="${PAYLOAD_TAR:-}"
+PAYLOAD_TAR_SET=0
 
 usage() {
-    sed -n '2,31p' "$0"
+    awk 'NR >= 2 && !/^#/ { exit } NR >= 2 { print }' "$0"
 }
 
 die() {
@@ -57,6 +69,14 @@ is_uint() {
     case "$1" in
         ''|*[!0-9]*) return 1 ;;
         *) return 0 ;;
+    esac
+}
+
+normalize_arch() {
+    case "$1" in
+        arm64|aarch64) printf 'arm64\n' ;;
+        amd64|x86_64) printf 'amd64\n' ;;
+        *) return 1 ;;
     esac
 }
 
@@ -78,6 +98,7 @@ while [ "$#" -gt 0 ]; do
         --arch)
             [ "$#" -ge 2 ] || die "--arch requires a value"
             ARCH="$2"
+            ARCH_EXPLICIT=1
             shift
             ;;
         -o|--output)
@@ -88,10 +109,18 @@ while [ "$#" -gt 0 ]; do
         --stage-dir)
             [ "$#" -ge 2 ] || die "--stage-dir requires a directory path"
             STAGE_DIR="$2"
+            STAGE_DIR_SET=1
             shift
             ;;
         --stage-only)
             STAGE_ONLY=1
+            ;;
+        --from-stage)
+            [ "$#" -ge 2 ] || die "--from-stage requires a directory path"
+            [ -n "$2" ] || die "--from-stage requires a non-empty directory path"
+            FROM_STAGE="$2"
+            FROM_STAGE_SET=1
+            shift
             ;;
         --dry-run)
             DRY_RUN=1
@@ -99,16 +128,19 @@ while [ "$#" -gt 0 ]; do
         --esp-mib)
             [ "$#" -ge 2 ] || die "--esp-mib requires an integer >= 512"
             ESP_MIB="$2"
+            ESP_MIB_EXPLICIT=1
             shift
             ;;
         --root-mib)
             [ "$#" -ge 2 ] || die "--root-mib requires an integer >= 256"
             ROOT_MIB="$2"
+            ROOT_MIB_EXPLICIT=1
             shift
             ;;
         --root-fs)
             [ "$#" -ge 2 ] || die "--root-fs requires 'ufs' or 'tessera'"
             ROOT_FS="$2"
+            ROOT_FS_EXPLICIT=1
             shift
             ;;
         --root-image)
@@ -124,6 +156,7 @@ while [ "$#" -gt 0 ]; do
         --payload-tar)
             [ "$#" -ge 2 ] || die "--payload-tar requires a file path"
             PAYLOAD_TAR="$2"
+            PAYLOAD_TAR_SET=1
             shift
             ;;
         -h|--help)
@@ -137,40 +170,129 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 
-case "$ARCH" in
-    arm64|aarch64)
-        ARCH="arm64"
-        RUST_TARGET="aarch64-unknown-freebsd"
-        EFI_FALLBACK="BOOTAA64.EFI"
-        SYSROOT_DEFAULT="$ROOT/sysroot"
-        AMD64_BUS_KMODS=0
-        ;;
-    amd64|x86_64)
-        ARCH="amd64"
-        RUST_TARGET="x86_64-unknown-freebsd"
-        EFI_FALLBACK="BOOTX64.EFI"
-        SYSROOT_DEFAULT="$ROOT/sysroot-amd64"
-        AMD64_BUS_KMODS=1
-        ;;
-    *)
-        die "unsupported ARCH '$ARCH' (expected arm64 or amd64)"
-        ;;
-esac
+ARCH="$(normalize_arch "$ARCH")" \
+    || die "unsupported ARCH '$ARCH' (expected arm64 or amd64)"
 
-is_uint "$ESP_MIB" || die "--esp-mib must be an integer, got '$ESP_MIB'"
-[ "$ESP_MIB" -ge 512 ] || die "--esp-mib must be >= 512 MiB per docs/spec/conditor.md §5.2 (got $ESP_MIB)"
-is_uint "$ROOT_MIB" || die "--root-mib must be an integer, got '$ROOT_MIB'"
-[ "$ROOT_MIB" -ge 256 ] || die "--root-mib must be >= 256 MiB (got $ROOT_MIB)"
 case "$ROOT_FS" in
     ufs|tessera) ;;
     *) die "--root-fs must be 'ufs' or 'tessera', got '$ROOT_FS'" ;;
 esac
 
+SUMMARY_ARCH=""
+SUMMARY_ROOT_FS=""
+SUMMARY_ESP_MIB=""
+SUMMARY_ROOT_MIB=""
+SUMMARY_EFI_FALLBACK=""
+SUMMARY_PAYLOAD=""
+SUMMARY_PAYLOAD_SHA256=""
+
+if [ "$FROM_STAGE_SET" -eq 1 ]; then
+    [ "$DRY_RUN" -eq 0 ] || die "--from-stage cannot be combined with --dry-run"
+    [ "$STAGE_ONLY" -eq 0 ] || die "--from-stage cannot be combined with --stage-only"
+    [ "$STAGE_DIR_SET" -eq 0 ] && [ -z "$STAGE_DIR" ] \
+        || die "--from-stage cannot be combined with --stage-dir"
+    [ "$PAYLOAD_TAR_SET" -eq 0 ] && [ -z "$PAYLOAD_TAR" ] \
+        || die "--from-stage cannot be combined with --payload-tar"
+
+    [ -d "$FROM_STAGE" ] || die "--from-stage directory not found: $FROM_STAGE"
+    STAGE="$FROM_STAGE"
+    ESP_STAGE="$STAGE/esp"
+    ROOT_STAGE="$STAGE/root"
+    PAYLOAD_STAGE="$ROOT_STAGE/atrium/install-payload"
+    SUMMARY_FILE="$STAGE/STAGING_SUMMARY.txt"
+
+    [ -d "$ESP_STAGE" ] || die "--from-stage missing staged ESP directory: $ESP_STAGE"
+    [ -d "$ROOT_STAGE" ] || die "--from-stage missing staged root directory: $ROOT_STAGE"
+    [ -f "$SUMMARY_FILE" ] || die "--from-stage missing STAGING_SUMMARY.txt: $SUMMARY_FILE"
+    [ -d "$PAYLOAD_STAGE" ] || die "--from-stage missing staged payload directory: $PAYLOAD_STAGE"
+    [ -f "$PAYLOAD_STAGE/MANIFEST.sha256" ] \
+        || die "--from-stage missing MANIFEST.sha256: $PAYLOAD_STAGE/MANIFEST.sha256"
+
+    while IFS= read -r _sline || [ -n "$_sline" ]; do
+        case "$_sline" in
+            ''|'#'*) continue ;;
+            *=*)
+                _skey="${_sline%%=*}"
+                _sval="${_sline#*=}"
+                case "$_skey" in
+                    arch) SUMMARY_ARCH="$_sval" ;;
+                    root_fs) SUMMARY_ROOT_FS="$_sval" ;;
+                    esp_mib) SUMMARY_ESP_MIB="$_sval" ;;
+                    root_mib) SUMMARY_ROOT_MIB="$_sval" ;;
+                    efi_fallback) SUMMARY_EFI_FALLBACK="$_sval" ;;
+                    payload) SUMMARY_PAYLOAD="$_sval" ;;
+                    payload_sha256) SUMMARY_PAYLOAD_SHA256="$_sval" ;;
+                esac
+                ;;
+        esac
+    done < "$SUMMARY_FILE"
+
+    if [ -n "$SUMMARY_ARCH" ]; then
+        SUMMARY_ARCH_NORM="$(normalize_arch "$SUMMARY_ARCH")" \
+            || die "STAGING_SUMMARY.txt has unsupported arch='$SUMMARY_ARCH'"
+        if [ "$ARCH_EXPLICIT" -eq 1 ]; then
+            [ "$ARCH" = "$SUMMARY_ARCH_NORM" ] \
+                || die "arch mismatch: requested '$ARCH' but STAGING_SUMMARY.txt has arch='$SUMMARY_ARCH_NORM'"
+        else
+            ARCH="$SUMMARY_ARCH_NORM"
+        fi
+    fi
+
+    if [ -n "$SUMMARY_ROOT_FS" ]; then
+        case "$SUMMARY_ROOT_FS" in
+            ufs|tessera) ;;
+            *) die "STAGING_SUMMARY.txt has unsupported root_fs='$SUMMARY_ROOT_FS'" ;;
+        esac
+        if [ "$ROOT_FS_EXPLICIT" -eq 1 ]; then
+            [ "$ROOT_FS" = "$SUMMARY_ROOT_FS" ] \
+                || die "root_fs mismatch: --root-fs='$ROOT_FS' but STAGING_SUMMARY.txt has root_fs='$SUMMARY_ROOT_FS'"
+        else
+            ROOT_FS="$SUMMARY_ROOT_FS"
+        fi
+    fi
+
+    if [ "$ESP_MIB_EXPLICIT" -eq 0 ] && [ -n "$SUMMARY_ESP_MIB" ]; then
+        is_uint "$SUMMARY_ESP_MIB" \
+            || die "STAGING_SUMMARY.txt has invalid esp_mib='$SUMMARY_ESP_MIB'"
+        ESP_MIB="$SUMMARY_ESP_MIB"
+    fi
+    if [ "$ROOT_MIB_EXPLICIT" -eq 0 ] && [ -n "$SUMMARY_ROOT_MIB" ]; then
+        is_uint "$SUMMARY_ROOT_MIB" \
+            || die "STAGING_SUMMARY.txt has invalid root_mib='$SUMMARY_ROOT_MIB'"
+        ROOT_MIB="$SUMMARY_ROOT_MIB"
+    fi
+fi
+
+case "$ARCH" in
+    arm64)
+        RUST_TARGET="aarch64-unknown-freebsd"
+        EFI_FALLBACK="BOOTAA64.EFI"
+        SYSROOT_DEFAULT="$ROOT/sysroot"
+        AMD64_BUS_KMODS=0
+        ;;
+    amd64)
+        RUST_TARGET="x86_64-unknown-freebsd"
+        EFI_FALLBACK="BOOTX64.EFI"
+        SYSROOT_DEFAULT="$ROOT/sysroot-amd64"
+        AMD64_BUS_KMODS=1
+        ;;
+esac
+
+if [ "$FROM_STAGE_SET" -eq 1 ] && [ -n "$SUMMARY_EFI_FALLBACK" ]; then
+    [ "$SUMMARY_EFI_FALLBACK" = "$EFI_FALLBACK" ] \
+        || die "STAGING_SUMMARY.txt efi_fallback='$SUMMARY_EFI_FALLBACK' mismatches expected '$EFI_FALLBACK' for arch='$ARCH'"
+fi
+
+is_uint "$ESP_MIB" || die "--esp-mib must be an integer, got '$ESP_MIB'"
+[ "$ESP_MIB" -ge 512 ] || die "--esp-mib must be >= 512 MiB per docs/spec/conditor.md §5.2 (got $ESP_MIB)"
+is_uint "$ROOT_MIB" || die "--root-mib must be an integer, got '$ROOT_MIB'"
+[ "$ROOT_MIB" -ge 256 ] || die "--root-mib must be >= 256 MiB (got $ROOT_MIB)"
+
 if [ -z "$OUTPUT" ]; then
     OUTPUT="$ROOT/scratch/atrium-live-installer-${ARCH}.raw"
 fi
 
-# Manage staging directory lifetime: only delete temp dirs we created ourselves.
+# Manage staging / image-work directory lifetime: only delete temp dirs we created ourselves.
 OWNED_TMP_DIR=""
 cleanup() {
     if [ -n "$OWNED_TMP_DIR" ] && [ -d "$OWNED_TMP_DIR" ]; then
@@ -179,43 +301,47 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-if [ -n "$STAGE_DIR" ]; then
-    mkdir -p "$STAGE_DIR"
-    STAGE="$STAGE_DIR"
+if [ "$FROM_STAGE_SET" -eq 1 ]; then
+    OWNED_TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/atrium-live-imgwork.XXXXXX")"
+    IMG_WORK="$OWNED_TMP_DIR"
 else
-    OWNED_TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/atrium-live-stage.XXXXXX")"
-    STAGE="$OWNED_TMP_DIR"
-fi
+    if [ -n "$STAGE_DIR" ]; then
+        mkdir -p "$STAGE_DIR"
+        STAGE="$STAGE_DIR"
+    else
+        OWNED_TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/atrium-live-stage.XXXXXX")"
+        STAGE="$OWNED_TMP_DIR"
+    fi
 
-ESP_STAGE="$STAGE/esp"
-ROOT_STAGE="$STAGE/root"
-PAYLOAD_STAGE="$ROOT_STAGE/atrium/install-payload"
-IMG_WORK="$STAGE/work"
+    ESP_STAGE="$STAGE/esp"
+    ROOT_STAGE="$STAGE/root"
+    PAYLOAD_STAGE="$ROOT_STAGE/atrium/install-payload"
+    IMG_WORK="$STAGE/work"
 
-rm -rf "$ESP_STAGE" "$ROOT_STAGE" "$IMG_WORK"
-mkdir -p \
-    "$ESP_STAGE/EFI/BOOT" \
-    "$ESP_STAGE/EFI/atrium" \
-    "$ESP_STAGE/efi/freebsd" \
-    "$ROOT_STAGE/boot/kernel" \
-    "$ROOT_STAGE/boot/lua" \
-    "$ROOT_STAGE/etc/atrium" \
-    "$ROOT_STAGE/etc/rc.d" \
-    "$ROOT_STAGE/usr/local/bin" \
-    "$ROOT_STAGE/usr/local/share/atrium/bundles" \
-    "$ROOT_STAGE/usr/share/fonts/atrium/phosphor" \
-    "$ROOT_STAGE/usr/share/fonts/atrium/ibm-plex" \
-    "$ROOT_STAGE/usr/local/share/fonts/phosphor" \
-    "$ROOT_STAGE/atrium/sockets/installer" \
-    "$ROOT_STAGE/var/db/atrium" \
-    "$ROOT_STAGE/var/run" \
-    "$ROOT_STAGE/tmp" \
-    "$ROOT_STAGE/dev" \
-    "$PAYLOAD_STAGE" \
-    "$IMG_WORK"
+    rm -rf "$ESP_STAGE" "$ROOT_STAGE" "$IMG_WORK"
+    mkdir -p \
+        "$ESP_STAGE/EFI/BOOT" \
+        "$ESP_STAGE/EFI/atrium" \
+        "$ESP_STAGE/efi/freebsd" \
+        "$ROOT_STAGE/boot/kernel" \
+        "$ROOT_STAGE/boot/lua" \
+        "$ROOT_STAGE/etc/atrium" \
+        "$ROOT_STAGE/etc/rc.d" \
+        "$ROOT_STAGE/usr/local/bin" \
+        "$ROOT_STAGE/usr/local/share/atrium/bundles" \
+        "$ROOT_STAGE/usr/share/fonts/atrium/phosphor" \
+        "$ROOT_STAGE/usr/share/fonts/atrium/ibm-plex" \
+        "$ROOT_STAGE/usr/local/share/fonts/phosphor" \
+        "$ROOT_STAGE/atrium/sockets/installer" \
+        "$ROOT_STAGE/var/db/atrium" \
+        "$ROOT_STAGE/var/run" \
+        "$ROOT_STAGE/tmp" \
+        "$ROOT_STAGE/dev" \
+        "$PAYLOAD_STAGE" \
+        "$IMG_WORK"
 
-chmod 0755 "$ROOT_STAGE" "$ROOT_STAGE/atrium/sockets/installer"
-chmod 1777 "$ROOT_STAGE/tmp"
+    chmod 0755 "$ROOT_STAGE" "$ROOT_STAGE/atrium/sockets/installer"
+    chmod 1777 "$ROOT_STAGE/tmp"
 
 # ── 1. Resolve & stage UEFI bootloader (\EFI\BOOT\BOOT{AA64,X64}.EFI + \EFI\atrium\loader.efi) ──
 if [ -z "$LOADER_PATH" ]; then
@@ -566,19 +692,26 @@ PAYLOAD_SHA="$(sha256_file "$PAYLOAD_STAGE/$PAYLOAD_NAME")"
 printf '%s  %s\n' "$PAYLOAD_SHA" "$PAYLOAD_NAME" > "$PAYLOAD_STAGE/MANIFEST.sha256"
 chmod 0644 "$PAYLOAD_STAGE/MANIFEST.sha256"
 
+fi # end staging steps 1..7 (skipped in --from-stage mode)
+
 # ── 8. Self-validate staged live installer invariants ──
-# (Runs in both --dry-run / --stage-dir and full image builds.)
+# (Runs in --dry-run, --stage-dir, --from-stage, and full image builds.)
 [ -f "$ESP_STAGE/EFI/BOOT/$EFI_FALLBACK" ] || die "validation failed: missing ESP fallback $EFI_FALLBACK"
 [ -f "$ESP_STAGE/EFI/atrium/loader.efi" ] || die "validation failed: missing ESP EFI/atrium/loader.efi"
 [ -f "$ROOT_STAGE/etc/atrium/live-media" ] || die "validation failed: missing /etc/atrium/live-media"
 [ -f "$ROOT_STAGE/etc/atrium/live-media.marker" ] || die "validation failed: missing /etc/atrium/live-media.marker"
+grep -q "^arch=${ARCH}$" "$ROOT_STAGE/etc/atrium/live-media" \
+    || die "validation failed: /etc/atrium/live-media arch mismatch (expected arch=${ARCH})"
 [ -f "$ROOT_STAGE/usr/share/fonts/atrium/phosphor/Phosphor.ttf" ] || die "validation failed: missing Phosphor.ttf"
+[ -f "$ROOT_STAGE/etc/atrium/live-session.env" ] || die "validation failed: missing /etc/atrium/live-session.env"
 grep -q '^FRESCOD_SCANOUT=bootfb$' "$ROOT_STAGE/etc/atrium/live-session.env" \
     || die "validation failed: FRESCOD_SCANOUT=bootfb missing from live-session.env"
+[ -f "$ROOT_STAGE/boot/loader.conf" ] || die "validation failed: missing /boot/loader.conf"
 grep -q '^autoboot_delay="5"$' "$ROOT_STAGE/boot/loader.conf" \
     || die "validation failed: autoboot_delay=5 missing from loader.conf"
 grep -q "^vfs\\.root\\.mountfrom=\"${ROOT_FS}:/dev/gpt/atrium-live\"$" "$ROOT_STAGE/boot/loader.conf" \
     || die "validation failed: vfs.root.mountfrom mismatch with --root-fs=$ROOT_FS"
+[ -f "$ROOT_STAGE/etc/fstab" ] || die "validation failed: missing /etc/fstab"
 grep -Eq "^/dev/gpt/atrium-live[[:space:]]+/[[:space:]]+${ROOT_FS}[[:space:]]+ro" "$ROOT_STAGE/etc/fstab" \
     || die "validation failed: /etc/fstab root fs mismatch with --root-fs=$ROOT_FS"
 
@@ -597,29 +730,50 @@ if grep -E '^atrium_gpu_[a-z0-9_]*_load=' "$ROOT_STAGE/boot/loader.conf" >/dev/n
 fi
 
 # Verify MANIFEST.sha256 digest and ensure target payload omits conditord & live markers.
+[ -f "$PAYLOAD_STAGE/MANIFEST.sha256" ] || die "validation failed: missing $PAYLOAD_STAGE/MANIFEST.sha256"
 MANIFEST_CHECK_COUNT=0
-while IFS= read -r line; do
+SUMMARY_PAYLOAD_VERIFIED=0
+while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in
         ''|'#'*) continue ;;
     esac
     exp_hash="$(printf '%s\n' "$line" | awk '{print $1}')"
     rel_file="$(printf '%s\n' "$line" | awk '{print $2}')"
     [ -n "$exp_hash" ] && [ -n "$rel_file" ] || die "malformed MANIFEST.sha256 line: $line"
+    case "$rel_file" in
+        /*|*../*|../*|..) die "MANIFEST.sha256 contains unsafe path: $rel_file" ;;
+    esac
     [ -f "$PAYLOAD_STAGE/$rel_file" ] || die "MANIFEST.sha256 references missing artifact: $rel_file"
     got_hash="$(sha256_file "$PAYLOAD_STAGE/$rel_file")"
     [ "$exp_hash" = "$got_hash" ] || die "SHA-256 mismatch for $rel_file: expected $exp_hash got $got_hash"
     MANIFEST_CHECK_COUNT=$((MANIFEST_CHECK_COUNT + 1))
+    if [ "$FROM_STAGE_SET" -eq 1 ] && [ -n "$SUMMARY_PAYLOAD" ] && [ "$rel_file" = "$SUMMARY_PAYLOAD" ]; then
+        if [ -n "$SUMMARY_PAYLOAD_SHA256" ] && [ "$got_hash" != "$SUMMARY_PAYLOAD_SHA256" ]; then
+            die "STAGING_SUMMARY.txt payload_sha256 mismatch for $rel_file: summary=$SUMMARY_PAYLOAD_SHA256 got=$got_hash"
+        fi
+        SUMMARY_PAYLOAD_VERIFIED=1
+    fi
+    if [ -z "$PAYLOAD_TAR" ] || [ "$FROM_STAGE_SET" -eq 1 ]; then
+        case "$rel_file" in
+            *.tar|*.txz|*.tgz|*.tar.zst)
+                tar -tf "$PAYLOAD_STAGE/$rel_file" > "$IMG_WORK/payload-toc.txt" \
+                    || die "validation failed: unable to read payload archive $rel_file"
+                if grep -E '(^|\./)(usr/local/bin/conditord|etc/atrium/live-media)' "$IMG_WORK/payload-toc.txt" >/dev/null 2>&1; then
+                    die "validation failed: target base payload ($rel_file) must not contain conditord or live-media marker"
+                fi
+                rm -f "$IMG_WORK/payload-toc.txt"
+                ;;
+        esac
+    fi
 done < "$PAYLOAD_STAGE/MANIFEST.sha256"
 [ "$MANIFEST_CHECK_COUNT" -ge 1 ] || die "MANIFEST.sha256 verified zero artifacts"
-
-if [ -z "$PAYLOAD_TAR" ]; then
-    if tar -tf "$PAYLOAD_STAGE/$PAYLOAD_NAME" | grep -E '(^|\./)(usr/local/bin/conditord|etc/atrium/live-media)' >/dev/null 2>&1; then
-        die "validation failed: target base payload must not contain conditord or live-media marker"
-    fi
+if [ "$FROM_STAGE_SET" -eq 1 ] && [ -n "$SUMMARY_PAYLOAD" ] && [ "$SUMMARY_PAYLOAD_VERIFIED" -eq 0 ]; then
+    die "STAGING_SUMMARY.txt payload='$SUMMARY_PAYLOAD' not found in MANIFEST.sha256"
 fi
 
-# Record a machine-readable staging summary inside STAGE (cleaned up in --dry-run).
-cat > "$STAGE/STAGING_SUMMARY.txt" <<EOF
+if [ "$FROM_STAGE_SET" -eq 0 ]; then
+    # Record a machine-readable staging summary inside STAGE (cleaned up in --dry-run).
+    cat > "$STAGE/STAGING_SUMMARY.txt" <<EOF
 arch=${ARCH}
 rust_target=${RUST_TARGET}
 esp_mib=${ESP_MIB}
@@ -635,6 +789,7 @@ missing_binaries=${MISSING_BINS:-none}
 payload=${PAYLOAD_NAME}
 payload_sha256=${PAYLOAD_SHA}
 EOF
+fi
 
 if [ "$DRY_RUN" -eq 1 ] || [ "$STAGE_ONLY" -eq 1 ]; then
     printf 'build-live-installer: [%s] validated OK (arch=%s, ESP=%s MiB FAT32, root=%s MiB %s atrium-live)\n' \
@@ -686,5 +841,8 @@ mkimg -s gpt \
 OUT_SHA="$(sha256_file "$OUTPUT")"
 printf 'build-live-installer: built %s (arch=%s, ESP=%s MiB, root=%s MiB %s, sha256=%s)\n' \
     "$OUTPUT" "$ARCH" "$ESP_MIB" "$ROOT_MIB" "$ROOT_FS" "$OUT_SHA"
+if [ "$FROM_STAGE_SET" -eq 1 ]; then
+    printf '  Source stage:      %s\n' "$STAGE"
+fi
 printf '  Vaahana USB test:  vaahana run ... --usb storage:%s,ro\n' "$OUTPUT"
 printf '  Vaahana disk test: vaahana x86-sys ... --disk %s,ro\n' "$OUTPUT"
