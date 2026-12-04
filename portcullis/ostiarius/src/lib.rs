@@ -153,6 +153,9 @@ pub struct Ostiarius<L: Launcher> {
     /// Sigillum (docs/spec/sigillum.md §12): the lock screen's security-key
     /// unlock and adding a key. `None` = not configured.
     sigillum: Option<Box<dyn sigillum::KeyCheck>>,
+    /// Path to the measured-boot-compliant rc-stage GPU trial latch
+    /// (`docs/spec/conditor.md` §4.3; default `gpu_trial::DEFAULT_STATE_PATH`).
+    gpu_trial_path: PathBuf,
 }
 
 impl<L: Launcher> Ostiarius<L> {
@@ -163,7 +166,31 @@ impl<L: Launcher> Ostiarius<L> {
             sessions: HashMap::new(),
             arca: None,
             sigillum: None,
+            gpu_trial_path: PathBuf::from(gpu_trial::DEFAULT_STATE_PATH),
         }
+    }
+
+    /// Use a non-default GPU trial latch file path (tests).
+    pub fn with_gpu_trial_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.gpu_trial_path = path.into();
+        self
+    }
+
+    /// Access the durable GPU trial latch configured for this instance.
+    pub fn gpu_trial_latch(&self) -> gpu_trial::GpuTrialLatch {
+        gpu_trial::GpuTrialLatch::new(&self.gpu_trial_path)
+    }
+
+    /// Confirm an active `Pending` GPU trial (`Pending -> Confirmed`), called
+    /// from the 15 s trusted first-boot confirmation sheet.
+    pub fn confirm_gpu_trial(&self) -> Result<gpu_trial::GpuTrialState, gpu_trial::GpuTrialError> {
+        self.gpu_trial_latch().confirm_trial()
+    }
+
+    /// Revert an active GPU trial (`-> Reverted`), called from the 15 s trusted
+    /// first-boot sheet or on confirmation countdown timeout.
+    pub fn revert_gpu_trial(&self, reason: &str) -> Result<gpu_trial::GpuTrialState, gpu_trial::GpuTrialError> {
+        self.gpu_trial_latch().revert_trial(reason)
     }
 
     /// Unlock the lock screen through Sigillum's sheet (an enrolled security
@@ -213,6 +240,67 @@ impl<L: Launcher> Ostiarius<L> {
             Ok(arcad::client::Unlocked::Existing) => eprintln!("ostiarius: arca unlocked for {human}"),
             Err(e) => eprintln!("ostiarius: arca unlock for {human} failed: {e:?}"),
         }
+    }
+
+    /// First-boot OOBE (`docs/spec/conditor.md` §6.2): generate a fresh 16-byte
+    /// CSPRNG secret, format it as a 6x5 Crockford base-32 recovery code with
+    /// 22-bit checksum, expand it via HKDF-SHA256 into `recovery[32]`, and call
+    /// `arcad`'s `V_CREATE` (`create_with_recovery`). Returns the formatted
+    /// `RecoveryCode` (zeroized on drop) for the trusted `RecoveryKeyCard`.
+    pub fn create_with_recovery(
+        &self,
+        human: &str,
+        passcode: &str,
+    ) -> Result<recovery::RecoveryCode, String> {
+        if human.is_empty() || passcode.is_empty() {
+            return Err("user and passcode must be non-empty".into());
+        }
+        let arca = self.arca.as_ref().ok_or("arca is not configured")?;
+        let generated = recovery::GeneratedRecovery::generate()
+            .map_err(|e| format!("generate recovery key: {e}"))?;
+        arca.create_with_recovery(human, passcode.as_bytes(), generated.key.as_bytes())
+            .map_err(|e| format!("arca V_CREATE failed: {e:?}"))?;
+        Ok(generated.code)
+    }
+
+    /// First-boot OOBE (`docs/spec/conditor.md` §6.2): commit a previously
+    /// generated 6x5 Crockford recovery code by parsing and verifying its
+    /// checksum, deriving `recovery[32]` via HKDF-SHA256, and calling `arcad`'s
+    /// `V_CREATE` (`create_with_recovery`).
+    pub fn create_with_recovery_code(
+        &self,
+        human: &str,
+        passcode: &str,
+        recovery_code: &str,
+    ) -> Result<(), String> {
+        if human.is_empty() || passcode.is_empty() {
+            return Err("user and passcode must be non-empty".into());
+        }
+        let arca = self.arca.as_ref().ok_or("arca is not configured")?;
+        let key = recovery::derive_recovery_key_from_code(recovery_code)
+            .map_err(|e| format!("invalid recovery code: {e}"))?;
+        arca.create_with_recovery(human, passcode.as_bytes(), key.as_bytes())
+            .map_err(|e| format!("arca V_CREATE failed: {e:?}"))
+    }
+
+    /// Account recovery (`docs/spec/conditor.md` §6.2): parse a 6x5 Crockford
+    /// recovery code, verify its 22-bit SHA-256 checksum, expand `secret_16B`
+    /// into `recovery[32]` via HKDF-SHA256, and invoke `arcad`'s `V_RECOVER`
+    /// with `new_passcode`.
+    pub fn recover_with_code(
+        &self,
+        human: &str,
+        recovery_code: &str,
+        new_passcode: &str,
+    ) -> Result<(), String> {
+        if human.is_empty() || new_passcode.is_empty() {
+            return Err("user and new passcode must be non-empty".into());
+        }
+        let arca = self.arca.as_ref().ok_or("arca is not configured")?;
+        let key = recovery::derive_recovery_key_from_code(recovery_code)
+            .map_err(|e| format!("invalid recovery code: {e}"))?;
+        arca.recover(human, key.as_bytes(), new_passcode.as_bytes())
+            .map_err(|e| format!("arca V_RECOVER failed: {e:?}"))
     }
 
     fn lock_secrets(&self, human: &str) {
@@ -363,6 +451,8 @@ impl<L: Launcher> Ostiarius<L> {
 /// shape), peer-gated by `getpeereid` — only the trusted login UI may drive it.
 pub mod verify;
 pub mod sigillum;
+pub mod recovery;
+pub mod gpu_trial;
 
 pub mod control {
     use super::{Frontend, Launcher, Ostiarius};
@@ -1020,5 +1110,164 @@ mod tests {
         assert!(s.contains("\"op\":\"login\"") && s.contains("\"frontend\":\"cli\""));
         let back: Request = serde_json::from_str(&s).unwrap();
         assert!(matches!(back, Request::Login { frontend: Frontend::Cli, .. }));
+    }
+
+    #[test]
+    fn oobe_create_with_recovery_and_recover_with_code_derive_identical_key() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::{Arc, Mutex};
+
+        let dir = std::env::temp_dir().join(format!("ost-oobe-arca-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("arcad.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        #[derive(Default)]
+        struct Recorded {
+            created_recovery: Option<[u8; 32]>,
+            recovered_key: Option<[u8; 32]>,
+            v_create_calls: usize,
+            v_recover_calls: usize,
+        }
+
+        let rec = Arc::new(Mutex::new(Recorded::default()));
+        let rec_srv = rec.clone();
+
+        // Minimal mock arcad speaking the real arcad::proto framing for V_KDF, V_CREATE, V_RECOVER.
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut rd = stream.try_clone().unwrap();
+                let mut wr = stream;
+                while let Ok(Some(frame)) = arcad::proto::read_frame(&mut rd) {
+                    let b = frame.as_ref();
+                    if b.len() < 2 {
+                        break;
+                    }
+                    let opcode = u16::from_le_bytes([b[0], b[1]]);
+                    let body = &b[2..];
+                    match opcode {
+                        arcad::proto::op::V_KDF => {
+                            // salt[16] | m_kib=64 | t_cost=1 | p_cost=1 (fast test Argon2id)
+                            let mut reply = Vec::with_capacity(28);
+                            reply.extend_from_slice(&[0x33u8; 16]);
+                            reply.extend_from_slice(&64u32.to_le_bytes());
+                            reply.extend_from_slice(&1u32.to_le_bytes());
+                            reply.extend_from_slice(&1u32.to_le_bytes());
+                            arcad::proto::write_reply(&mut wr, arcad::proto::status::OK, &reply).unwrap();
+                        }
+                        arcad::proto::op::V_CREATE => {
+                            // str user (u32 LE len + bytes) | root[32] | recovery[32]
+                            let ulen = u32::from_le_bytes([body[0], body[1], body[2], body[3]]) as usize;
+                            let user = std::str::from_utf8(&body[4..4 + ulen]).unwrap();
+                            assert_eq!(user, "alice");
+                            let rest = &body[4 + ulen..];
+                            assert_eq!(rest.len(), 64, "V_CREATE must include root[32] + recovery[32]");
+                            let mut rk = [0u8; 32];
+                            rk.copy_from_slice(&rest[32..64]);
+                            let mut g = rec_srv.lock().unwrap();
+                            g.created_recovery = Some(rk);
+                            g.v_create_calls += 1;
+                            arcad::proto::write_reply(&mut wr, arcad::proto::status::OK, &[]).unwrap();
+                        }
+                        arcad::proto::op::V_RECOVER => {
+                            // str user (u32 LE len + bytes) | recovery[32] | new_a[32]
+                            let ulen = u32::from_le_bytes([body[0], body[1], body[2], body[3]]) as usize;
+                            let user = std::str::from_utf8(&body[4..4 + ulen]).unwrap();
+                            assert_eq!(user, "alice");
+                            let rest = &body[4 + ulen..];
+                            assert_eq!(rest.len(), 64, "V_RECOVER must include recovery[32] + new_a[32]");
+                            let mut rk = [0u8; 32];
+                            rk.copy_from_slice(&rest[0..32]);
+                            let mut g = rec_srv.lock().unwrap();
+                            g.recovered_key = Some(rk);
+                            g.v_recover_calls += 1;
+                            arcad::proto::write_reply(&mut wr, arcad::proto::status::OK, &[]).unwrap();
+                        }
+                        other => panic!("unexpected opcode {other:#x}"),
+                    }
+                }
+                if rec_srv.lock().unwrap().v_recover_calls >= 1 {
+                    break;
+                }
+            }
+        });
+
+        let o = Ostiarius::new(MockLauncher::default()).with_arca(&sock);
+
+        // Fail-closed checks without contacting arcad.
+        assert!(o.create_with_recovery("", "pw").is_err());
+        assert!(o.create_with_recovery("alice", "").is_err());
+        assert!(o.recover_with_code("alice", "NOT-A-VALID-CODE", "newpw").is_err());
+        assert_eq!(rec.lock().unwrap().v_create_calls, 0);
+        assert_eq!(rec.lock().unwrap().v_recover_calls, 0);
+
+        // First-boot V_CREATE returns formatted 6x5 Crockford code.
+        let code = o.create_with_recovery("alice", "initial-pass").unwrap();
+        assert_eq!(code.as_str().len(), recovery::RECOVERY_CODE_LEN);
+        let expected_key = recovery::derive_recovery_key_from_code(code.as_str()).unwrap();
+        assert_eq!(rec.lock().unwrap().created_recovery, Some(*expected_key.as_bytes()));
+
+        // Committing an explicit code via create_with_recovery_code derives the identical key.
+        o.create_with_recovery_code("alice", "initial-pass", code.as_str()).unwrap();
+        assert_eq!(rec.lock().unwrap().created_recovery, Some(*expected_key.as_bytes()));
+        assert!(o.create_with_recovery_code("alice", "initial-pass", "BAD-CODE").is_err());
+
+        // V_RECOVER with user-typed lowercase/spaced/O-L-substituted code derives exact same recovery[32].
+        let user_typed = code
+            .as_str()
+            .to_lowercase()
+            .replace('-', " ")
+            .replace('0', "o")
+            .replace('1', "l");
+        o.recover_with_code("alice", &user_typed, "rotated-pass").unwrap();
+
+        server.join().unwrap();
+        let g = rec.lock().unwrap();
+        assert_eq!(g.v_create_calls, 2);
+        assert_eq!(g.v_recover_calls, 1);
+        assert_eq!(
+            g.created_recovery, g.recovered_key,
+            "V_CREATE and V_RECOVER must derive byte-for-byte identical recovery[32]"
+        );
+
+        // Without Arca configured, both OOBE helpers fail closed.
+        let bare = Ostiarius::new(MockLauncher::default());
+        assert!(bare.create_with_recovery("alice", "pw").is_err());
+        assert!(bare.recover_with_code("alice", code.as_str(), "newpw").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ostiarius_gpu_trial_confirm_and_revert_helpers() {
+        let dir = std::env::temp_dir().join(format!("ost-gpu-helper-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gpu-trial.state");
+
+        let o = Ostiarius::new(MockLauncher::default()).with_gpu_trial_path(&path);
+        o.gpu_trial_latch().arm_trial("atrium_gpu_amd").unwrap();
+        assert_eq!(
+            o.gpu_trial_latch().decide_gpu_boot(),
+            gpu_trial::GpuBootDecision::LoadTrial {
+                driver: "atrium_gpu_amd".into()
+            }
+        );
+        assert_eq!(
+            o.confirm_gpu_trial().unwrap(),
+            gpu_trial::GpuTrialState::Confirmed {
+                driver: "atrium_gpu_amd".into()
+            }
+        );
+        assert_eq!(
+            o.revert_gpu_trial("user opted back to safe graphics").unwrap(),
+            gpu_trial::GpuTrialState::Reverted {
+                driver: "atrium_gpu_amd".into(),
+                reason: "user opted back to safe graphics".into(),
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
