@@ -429,6 +429,8 @@ struct ThumbCacheKey {
     h_q: i32,
     fill_rgba: u32,
     stroke_rgba: u32,
+    border_rgba: u32,
+    glyph_rgba: u32,
 }
 
 const THUMB_CACHE_MAX: usize = 256;
@@ -472,14 +474,55 @@ fn master_preview_colors(m: &Master, fallback_fill: Color, fallback_stroke: Colo
         Some(Fill::None) => Color::TRANSPARENT,
         Some(Fill::Picture { .. }) | None => fallback_fill,
     };
-    let stroke_col = root
-        .style
-        .stroke
-        .as_ref()
-        .and_then(|s| s.color)
-        .map(resolve)
-        .unwrap_or(fallback_stroke);
+    let stroke_col = match root.style.stroke.as_ref() {
+        Some(s) => match s.color {
+            Some(c) => resolve(c),
+            None => Color::TRANSPARENT,
+        },
+        None => fallback_stroke,
+    };
     (fill, stroke_col)
+}
+
+fn build_text_box_fallback_nodes(inner: Rect, border_col: Color, glyph_col: Color) -> Vec<Node> {
+    let mut nodes = Vec::with_capacity(2);
+    let x0 = inner.x() + 1.0;
+    let y0 = inner.y() + 1.0;
+    let x1 = (inner.x() + inner.w() - 1.0).max(x0 + 4.0);
+    let y1 = (inner.y() + inner.h() - 1.0).max(y0 + 4.0);
+    let frame_path = PathData::new()
+        .move_to(x0, y0)
+        .line_to(x1, y0)
+        .line_to(x1, y1)
+        .line_to(x0, y1)
+        .close();
+    let mut st = PStroke::new(Paint::Solid(border_col), 1.0);
+    st.cap = Cap::Round;
+    st.join = Join::Round;
+    st.dash = Some((vec![3.0, 2.5], 0.0));
+    let shape = PShape::new(frame_path).stroke(st);
+    for fp in shape.fills() {
+        nodes.push(Node::Fill(Arc::new(fp)));
+    }
+    let ic_st = TextStyle {
+        family: font::ICONS.into(),
+        size: 16.0,
+        weight: Weight::Regular,
+        color: glyph_col,
+    };
+    let glyph = phosphor::TEXT_T.to_string();
+    let gm = Node::measure_text(&glyph, &ic_st);
+    nodes.push(Node::Text {
+        rect: Rect::new(
+            inner.x() + (inner.w() - gm.w) * 0.5,
+            inner.y() + (inner.h() - gm.h) * 0.5,
+            gm.w,
+            gm.h,
+        ),
+        content: glyph,
+        style: ic_st,
+    });
+    nodes
 }
 
 fn build_master_thumbnail_nodes(
@@ -487,6 +530,8 @@ fn build_master_thumbnail_nodes(
     rect: Rect,
     fill_col: Color,
     stroke_col: Color,
+    border_col: Color,
+    glyph_col: Color,
 ) -> Vec<Node> {
     let pad = 3.0_f32;
     let inner = Rect::new(
@@ -496,11 +541,14 @@ fn build_master_thumbnail_nodes(
         (rect.h() - 2.0 * pad).max(6.0),
     );
     let Some(root) = master.root_shape() else {
-        return vec![Node::Rect {
-            rect: inner,
-            fill: fill_col,
-            radius: radius::XS,
-        }];
+        if fill_col.a > 0.01 {
+            return vec![Node::Rect {
+                rect: inner,
+                fill: fill_col,
+                radius: radius::XS,
+            }];
+        }
+        return build_text_box_fallback_nodes(inner, border_col, glyph_col);
     };
 
     let w = root.xform.width.abs().max(0.1);
@@ -539,11 +587,14 @@ fn build_master_thumbnail_nodes(
     };
 
     if vpaths.is_empty() {
-        return vec![Node::Rect {
-            rect: inner,
-            fill: fill_col,
-            radius: radius::XS,
-        }];
+        if fill_col.a > 0.01 {
+            return vec![Node::Rect {
+                rect: inner,
+                fill: fill_col,
+                radius: radius::XS,
+            }];
+        }
+        return build_text_box_fallback_nodes(inner, border_col, glyph_col);
     }
 
     // Batch filled subpaths into a single `PathData` and stroked subpaths into one `PathData`
@@ -558,7 +609,7 @@ fn build_master_thumbnail_nodes(
             continue;
         }
         let target_fill = vp.filled && fill_col.a > 0.01;
-        let target_stroke = vp.stroked;
+        let target_stroke = vp.stroked && stroke_col.a > 0.01;
         for &step in &vp.steps {
             match step {
                 PathStep::MoveTo(x, y) => {
@@ -621,11 +672,15 @@ fn build_master_thumbnail_nodes(
         }
     }
     if nodes.is_empty() {
-        nodes.push(Node::Rect {
-            rect: inner,
-            fill: fill_col,
-            radius: radius::XS,
-        });
+        if fill_col.a > 0.01 {
+            nodes.push(Node::Rect {
+                rect: inner,
+                fill: fill_col,
+                radius: radius::XS,
+            });
+        } else {
+            nodes.extend(build_text_box_fallback_nodes(inner, border_col, glyph_col));
+        }
     }
     nodes
 }
@@ -633,6 +688,8 @@ fn build_master_thumbnail_nodes(
 fn draw_cached_master_thumbnail(ctx: &mut Ctx, master: &Master, rect: Rect) {
     let t = ctx.theme;
     let (fill_col, stroke_col) = master_preview_colors(master, t.bg_surface(), t.text_secondary());
+    let border_col = t.border_strong();
+    let glyph_col = t.text_secondary();
     let key = ThumbCacheKey {
         master_hash: master_fingerprint(master),
         x_q: (rect.x() * 2.0).round() as i32,
@@ -641,6 +698,8 @@ fn draw_cached_master_thumbnail(ctx: &mut Ctx, master: &Master, rect: Rect) {
         h_q: (rect.h() * 2.0).round() as i32,
         fill_rgba: pack_color_key(fill_col),
         stroke_rgba: pack_color_key(stroke_col),
+        border_rgba: pack_color_key(border_col),
+        glyph_rgba: pack_color_key(glyph_col),
     };
     let nodes: Vec<Node> = STENCIL_THUMB_CACHE.with(|cell| {
         let mut map = cell.borrow_mut();
@@ -650,7 +709,14 @@ fn draw_cached_master_thumbnail(ctx: &mut Ctx, master: &Master, rect: Rect) {
         if map.len() >= THUMB_CACHE_MAX {
             map.clear();
         }
-        let built = build_master_thumbnail_nodes(master, rect, fill_col, stroke_col);
+        let built = build_master_thumbnail_nodes(
+            master,
+            rect,
+            fill_col,
+            stroke_col,
+            border_col,
+            glyph_col,
+        );
         map.insert(key, built.clone());
         built
     });
@@ -1454,5 +1520,82 @@ pub fn render_page_tabs_inline(
             content: quiet_status.to_string(),
             style: st,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pergola::theme::Semantic;
+
+    #[test]
+    fn text_box_master_and_all_builtin_stencils_render_visible_thumbnails() {
+        let t = Semantic::LIGHT;
+        let tile = Rect::new(8.0, 8.0, 44.0, 44.0);
+        let packs = all_builtin_stencils();
+        let text_box = packs[0]
+            .masters
+            .iter()
+            .find(|m| m.id == 11 && m.name == "Text Box")
+            .expect("Basic Shapes pack must include Text Box master id 11");
+
+        let (fill_col, stroke_col) =
+            master_preview_colors(text_box, t.bg_surface(), t.text_secondary());
+        let nodes = build_master_thumbnail_nodes(
+            text_box,
+            tile,
+            fill_col,
+            stroke_col,
+            t.border_strong(),
+            t.text_secondary(),
+        );
+        assert!(
+            nodes.len() >= 2,
+            "Text Box thumbnail should emit dashed frame + TEXT_T glyph, got {}",
+            nodes.len()
+        );
+        assert!(
+            nodes
+                .iter()
+                .any(|n| matches!(n, Node::Fill(fp) if !fp.verbs.is_empty() && !fp.points.is_empty())),
+            "Text Box thumbnail must include a visible dashed border frame"
+        );
+        assert!(
+            nodes.iter().any(|n| matches!(
+                n,
+                Node::Text { content, style, .. }
+                    if content == &phosphor::TEXT_T.to_string()
+                        && style.family == font::ICONS
+                        && (style.size - 16.0).abs() < 0.01
+                        && style.color.a > 0.1
+            )),
+            "Text Box thumbnail must include a centered 16pt phosphor::TEXT_T glyph"
+        );
+
+        // Every built-in master across all 9 packs must produce at least one visible preview node.
+        for pack in &packs {
+            for master in &pack.masters {
+                let (fc, sc) = master_preview_colors(master, t.bg_surface(), t.text_secondary());
+                let preview = build_master_thumbnail_nodes(
+                    master,
+                    tile,
+                    fc,
+                    sc,
+                    t.border_strong(),
+                    t.text_secondary(),
+                );
+                let has_visible = preview.iter().any(|n| match n {
+                    Node::Fill(fp) => !fp.verbs.is_empty() && !fp.points.is_empty(),
+                    Node::Rect { fill, .. } => fill.a > 0.01,
+                    Node::Text { content, style, .. } => !content.is_empty() && style.color.a > 0.01,
+                    _ => true,
+                });
+                assert!(
+                    has_visible,
+                    "master '{}' (id {}) in pack '{}' produced a blank thumbnail",
+                    master.name, master.id, pack.name
+                );
+            }
+        }
     }
 }

@@ -10034,10 +10034,10 @@ mod tests {
         s.show_sheet(0);
         assert_eq!(s.zoom_percent(), z);
         assert_eq!(s.doc.borrow().wb.sheet(1).zoom, 75);
-        // The status bar shows the percent; the toolbar has Format Painter.
+        // The status bar shows the percent; the toolbar has the Format Painter icon.
         let tree = pergola::view::render(&s, pergola::theme::Semantic::LIGHT).0;
         let has = |t: &str| tree.iter().any(|(_, n)| matches!(n, Node::Text { content, .. } if content == t));
-        assert!(has(&format!("{z}%")) && has("Format Painter"));
+        assert!(has(&format!("{z}%")) && has(&pergola::widgets::phosphor::PAINT_ROLLER.to_string()));
     }
 
     #[test]

@@ -530,7 +530,7 @@ fn main() {
     }
     let (doc, target) = first.unwrap_or_else(|| (Doc::new("Untitled"), None));
 
-    let mut win = match Window::open(&WindowDesc::new("Write", SizeSpec::Fixed(1180, 860))) {
+    let mut win = match Window::open(&WindowDesc::new("Write", SizeSpec::Fixed(1280, 720))) {
         Ok(w) => w,
         Err(e) => {
             eprintln!("atrium-write: frescod: {e}");

@@ -370,13 +370,22 @@ impl InspectorSection {
             },
         );
 
-        // Header row (`22 px` tall, uppercase `11 pt` XS Semibold)
+        // Header row (`22 px` tall, uppercase `11 pt` XS Semibold).
+        // Mark `free: true` so taffy shifts its child `Node::Text`s (caret + title)
+        // along with the header rect inside the enclosing vertical `Node::Stack`.
         let hdr_r = Rect::new(0.0, 0.0, self.width, 22.0);
         let hdr = ctx.add(Node::Rect {
             rect: hdr_r,
             fill: Color::TRANSPARENT,
             radius: radius::XS,
         });
+        ctx.set_flex(
+            hdr,
+            FlexStyle {
+                free: true,
+                ..FlexStyle::default()
+            },
+        );
         let hov = self.collapsed.is_some() && ctx.is_hovered(hdr);
         if hov {
             if let Some(Node::Rect { fill, .. }) = ctx.tree.get_mut(hdr) {

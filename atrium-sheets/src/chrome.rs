@@ -106,30 +106,6 @@ fn tight_btn_w(label: &str, min_w: f32, h: f32) -> f32 {
     (Node::measure_text(label, &st).w + 10.0).ceil().max(min_w)
 }
 
-fn snug_lead_btn_w(label: &str, lead: char, h: f32) -> f32 {
-    let sz = if h <= pergola::theme::size::button_height_compact() + 1.0 {
-        type_size::SM
-    } else {
-        type_size::MD
-    };
-    let label_st = TextStyle {
-        family: font::SANS.into(),
-        size: sz,
-        weight: Weight::Medium,
-        color: Color::TRANSPARENT,
-    };
-    let icon_st = TextStyle {
-        family: font::ICONS.into(),
-        size: 16.0,
-        weight: Weight::Regular,
-        color: Color::TRANSPARENT,
-    };
-    let lw = Node::measure_text(label, &label_st).w;
-    let iw = Node::measure_text(&lead.to_string(), &icon_st).w;
-    let gap = pergola::theme::size::em(6.0);
-    (iw + gap + lw + 12.0).ceil()
-}
-
 fn menu_btn_w(label: &str, lead: Option<char>, h: f32) -> f32 {
     let mut m = MenuButton::new(label, Mutable::new(MenuState::default()), Vec::new(), |_| {})
         .width(0.0)
@@ -814,7 +790,7 @@ fn build_home_tab(
     let inner_gap = 2.0;
     let probe_cluster = FontCluster::new(font_fmt.clone(), font_state.clone(), |_| {})
         .families(families.clone())
-        .family_width(76.0)
+        .family_width(104.0)
         .show_highlight(false);
     let fc_w = probe_cluster.natural_width();
     let fill_w = ColorWell::split(
@@ -865,7 +841,7 @@ fn build_home_tab(
             FontAction::ApplyHighlightColor(_) => {}
         })
         .families(families.clone())
-        .family_width(76.0)
+        .family_width(104.0)
         .show_highlight(false)
         .at(r.x(), r.y())
         .height(r.h())
@@ -1204,7 +1180,7 @@ fn build_home_tab(
     let clear_menu = s.chrome.clear_menu.clone();
     let more_fmt_menu = s.chrome.more_format_menu.clone();
     let cmds_tools = cmds.clone();
-    let fp_w = snug_lead_btn_w("Format Painter", phosphor::PAINT_ROLLER, RIBBON_CTRL_H);
+    let fp_w = RIBBON_CTRL_H;
     let paste_w = icon_menu_btn_w(phosphor::CLIPBOARD_TEXT, 14.0, RIBBON_CTRL_H);
     let clear_w = icon_menu_btn_w(phosphor::ERASER, 14.0, RIBBON_CTRL_H);
     let more_w = icon_menu_btn_w(phosphor::SLIDERS_HORIZONTAL, 14.0, RIBBON_CTRL_H);
@@ -1213,16 +1189,17 @@ fn build_home_tab(
         let mut x = r.x();
         let h = r.h();
 
-        // Format Painter (toggled with soft accent_bg/accent_fg — NEVER Button::primary).
+        // Format Painter (compact icon-only ghost button matching Write & Diagram;
+        // active state uses soft accent_bg/accent_fg — NEVER Button::primary).
         let c_fp = cmds_tools.clone();
         Button::ghost("Format Painter")
-            .lead(phosphor::PAINT_ROLLER)
+            .icon(phosphor::PAINT_ROLLER)
             .icon_size(16.0)
             .at(x, r.y())
             .width(fp_w)
             .height(h)
             .active(painter_on)
-            .tooltip("Format Painter (click twice to keep on)")
+            .tooltip("Format Painter")
             .on_click(move || push_cmd(&c_fp, Cmd::Data(DataCmd::FormatPainter)))
             .render(ctx);
         x += fp_w + inner_gap;
@@ -4619,5 +4596,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn home_ribbon_fits_number_cluster_with_zero_overflow_at_1280x720() {
+        let (s, _) = make_sheets(b"Region,Q1\nNorth,1200\n", 1280.0, 720.0);
+        let (tree, _) = pergola::view::render(&s, Semantic::LIGHT);
+
+        let tier2_texts: Vec<&str> = tree
+            .iter()
+            .filter_map(|(_, n)| match n {
+                Node::Text { rect, content, .. }
+                    if rect.y() >= 32.0 && rect.y() + rect.h() <= TOOLBAR_H + 1.0 =>
+                {
+                    Some(content.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+
+        // Full Number cluster ($, %, ,, .0←, .0→, General) + compact icon-only Format Painter fit on Tier 2.
+        assert!(tier2_texts.contains(&","), "missing Comma Style button on Home Tier 2: {tier2_texts:?}");
+        assert!(tier2_texts.contains(&".0←"), "missing Increase Decimal button on Home Tier 2: {tier2_texts:?}");
+        assert!(tier2_texts.contains(&".0→"), "missing Decrease Decimal button on Home Tier 2: {tier2_texts:?}");
+        assert!(tier2_texts.contains(&"General"), "missing General number format dropdown on Home Tier 2: {tier2_texts:?}");
+        let fp_glyph = phosphor::PAINT_ROLLER.to_string();
+        assert!(tier2_texts.contains(&fp_glyph.as_str()), "missing Format Painter icon on Home Tier 2");
+        assert!(
+            !tier2_texts.contains(&"Format Painter"),
+            "Format Painter on Home Tier 2 should be compact icon-only"
+        );
+        // Zero `...` overflow button on Home Tier 2 at 1280px width.
+        let overflow_glyph = phosphor::DOTS_THREE.to_string();
+        assert!(
+            !tier2_texts.contains(&overflow_glyph.as_str()),
+            "Home Tier 2 must not overflow at 1280px width: {tier2_texts:?}"
+        );
     }
 }

@@ -628,7 +628,7 @@ fn main() {
         && Path::new(portcullis_ipc::WORKERS_SOCKET_PATH).exists();
     let (doc, target) = (Doc::new("Untitled"), None);
 
-    let mut win = match Window::open(&WindowDesc::new("Sheets", SizeSpec::Fixed(1100, 720))) {
+    let mut win = match Window::open(&WindowDesc::new("Sheets", SizeSpec::Fixed(1280, 720))) {
         Ok(w) => w,
         Err(e) => {
             eprintln!("atrium-sheets: frescod: {e}");

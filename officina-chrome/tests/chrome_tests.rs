@@ -999,6 +999,18 @@ fn inspector_tabs_collapses_sections_switches_tabs_and_closes() {
                                 },
                             });
                         });
+                    InspectorSection::new("Stroke", w).show(ctx, |ctx| {
+                        ctx.add(Node::Text {
+                            rect: Rect::new(0.0, 0.0, w, 16.0),
+                            content: "StrokeBodyMarker".into(),
+                            style: pergola::node::TextStyle {
+                                family: font::SANS.into(),
+                                size: type_size::SM,
+                                weight: pergola::theme::Weight::Regular,
+                                color: ctx.theme.text_primary(),
+                            },
+                        });
+                    });
                 }),
                 InspectorTab::new("Arrange", |ctx, w| {
                     InspectorSection::new("Position", w).show(ctx, |ctx| {
@@ -1030,7 +1042,35 @@ fn inspector_tabs_collapses_sections_switches_tabs_and_closes() {
         })
     };
     assert!(has_text(&app, "FillBodyMarker"));
+    assert!(has_text(&app, "StrokeBodyMarker"));
     assert!(!has_text(&app, "ArrangeBodyMarker"));
+
+    // Section headers ("FILL", "STROKE") must be laid out inside the inspector's scrollable body,
+    // NOT stuck at (0, 0) outside the inspector clip rect.
+    let find_text_rect = |a: &App<_>, needle: &str| {
+        a.tree().iter().find_map(|(_, n)| match n {
+            Node::Text { content, rect, .. } if content == needle => Some(*rect),
+            _ => None,
+        })
+    };
+    let fill_hdr = find_text_rect(&app, "FILL").expect("FILL section header");
+    let stroke_hdr = find_text_rect(&app, "STROKE").expect("STROKE section header");
+    assert!(
+        fill_hdr.x() >= 1032.0 && fill_hdr.x() + fill_hdr.w() <= 1032.0 + INSPECTOR_WIDTH,
+        "FILL header {fill_hdr:?} must lie inside inspector X bounds"
+    );
+    assert!(
+        fill_hdr.y() >= 72.0 + 32.0,
+        "FILL header {fill_hdr:?} must lie below the 32px tab strip"
+    );
+    assert!(
+        stroke_hdr.x() >= 1032.0 && stroke_hdr.x() + stroke_hdr.w() <= 1032.0 + INSPECTOR_WIDTH,
+        "STROKE header {stroke_hdr:?} must lie inside inspector X bounds"
+    );
+    assert!(
+        stroke_hdr.y() > fill_hdr.y() + 20.0,
+        "STROKE header {stroke_hdr:?} must lay out below FILL header {fill_hdr:?}"
+    );
 
     // Collapse "FILL" section.
     sec_col.set(true);
