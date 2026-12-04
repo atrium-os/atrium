@@ -15,6 +15,7 @@ name = "atrium-pdf"
 path = "src/bin/atrium-pdf.rs"
 
 [dependencies]
+atrium-chrome = { path = "../atrium-chrome" }
 limen = { path = "../limen" }
 pergola = { path = "../pergola" }
 fresco-client = { path = "../fresco-client" }

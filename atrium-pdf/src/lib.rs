@@ -22,12 +22,13 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use folium_content::{interpret, DisplayList, Rect, Shared};
 use folium_doc::Doc;
+pub use folium_doc::{Info as DocInfo, OutlineItem, Target as OutlineTarget};
 use folium_render::{Renderer, View};
 
 /// Tile edge in device pixels.
@@ -154,8 +155,24 @@ pub struct Tile {
 /// A page's display list, made once by whichever worker asks first.
 type DlCell = Arc<OnceLock<Option<Arc<DisplayList>>>>;
 
+/// Shown page dimensions `(w, h)` after applying an additional clockwise
+/// view rotation (`0`, `90`, `180`, or `270` degrees).
+pub fn rotated_size(size: (f64, f64), extra_rotate: u16) -> (f64, f64) {
+    if (extra_rotate % 360) % 180 == 90 {
+        (size.1, size.0)
+    } else {
+        size
+    }
+}
+
+/// Normalize any degree value to `0`, `90`, `180`, or `270`.
+pub fn normalize_rotation(deg: u16) -> u16 {
+    (deg % 360) / 90 * 90
+}
+
 struct Job {
     key: Key,
+    rotation: u16,
     cancel: Arc<AtomicBool>,
 }
 
@@ -172,6 +189,8 @@ struct Inner {
     dls: Mutex<(HashMap<u32, (DlCell, u64)>, u64)>,
     queue: Mutex<Queue>,
     wake: Condvar,
+    /// Additional clockwise view rotation in degrees (0, 90, 180, or 270).
+    rotation: AtomicU16,
     /// Set when the engine goes: interpreting stops too.
     closed: AtomicBool,
 }
@@ -212,6 +231,7 @@ impl Engine {
             dls: Mutex::new((HashMap::new(), 0)),
             queue: Mutex::new(Queue { jobs: VecDeque::new(), closed: false }),
             wake: Condvar::new(),
+            rotation: AtomicU16::new(0),
             closed: AtomicBool::new(false),
         });
         let (tx, done) = channel();
@@ -227,9 +247,49 @@ impl Engine {
     pub fn page_count(&self) -> usize { self.inner.sizes.len() }
     pub fn sizes(&self) -> &[(f64, f64)] { &self.inner.sizes }
     pub fn title(&self) -> String { self.inner.doc.info().title.unwrap_or_default() }
+    pub fn info(&self) -> DocInfo { self.inner.doc.info() }
+    pub fn outline(&self) -> Vec<OutlineItem> { self.inner.doc.outline() }
+    pub fn page_labels(&self) -> Option<Vec<String>> { self.inner.doc.page_labels() }
+    pub fn pdf_version(&self) -> (u8, u8) { self.inner.doc.syntax.version }
+    pub fn is_encrypted(&self) -> bool { self.inner.doc.syntax.security().is_some() }
+    pub fn is_repaired(&self) -> bool { self.inner.doc.syntax.repaired() }
+    pub fn tree_damaged(&self) -> bool { self.inner.doc.tree_damaged }
+
+    /// Current additional clockwise view rotation (`0`, `90`, `180`, or `270`).
+    pub fn rotation(&self) -> u16 { self.inner.rotation.load(Ordering::Acquire) }
+
+    /// Page dimensions in PDF points with the current view rotation applied.
+    pub fn rotated_sizes(&self) -> Vec<(f64, f64)> {
+        let rot = self.rotation();
+        self.inner.sizes.iter().map(|&s| rotated_size(s, rot)).collect()
+    }
+
+    /// Update the additional clockwise view rotation, cancelling any queued
+    /// tiles from the previous orientation, and return the rotated page sizes.
+    pub fn set_rotation(&mut self, deg: u16) -> Vec<(f64, f64)> {
+        let next = normalize_rotation(deg);
+        let prev = self.inner.rotation.swap(next, Ordering::AcqRel);
+        if prev != next {
+            for c in self.pending.values() {
+                c.store(true, Ordering::Relaxed);
+            }
+            self.pending.clear();
+            self.inner.queue.lock().unwrap().jobs.clear();
+            while self.done.try_recv().is_ok() {}
+        }
+        self.rotated_sizes()
+    }
 
     /// The tiles of page `page` at device `scale` that meet `area`.
-    pub fn tiles_for(&self, page: usize, scale: f64, area: [f64; 4]) -> Vec<Key> { tiles_for(&self.inner.sizes, page, scale, area) }
+    pub fn tiles_for(&self, page: usize, scale: f64, area: [f64; 4]) -> Vec<Key> {
+        let rot = self.rotation();
+        if rot == 0 {
+            tiles_for(&self.inner.sizes, page, scale, area)
+        } else {
+            let sizes = self.rotated_sizes();
+            tiles_for(&sizes, page, scale, area)
+        }
+    }
 
     /// Ask for these tiles, most wanted first: queued tiles not among them
     /// are dropped and running ones told to stop; those already asked for
@@ -246,6 +306,7 @@ impl Engine {
         let mut q = self.inner.queue.lock().unwrap();
         q.jobs.retain(|j| !j.cancel.load(Ordering::Relaxed));
         let mut fresh = VecDeque::new();
+        let rot = self.rotation();
         for &k in keys {
             // Queued already, or being drawn.
             if self.pending.contains_key(&k) {
@@ -253,7 +314,7 @@ impl Engine {
             }
             let cancel = Arc::new(AtomicBool::new(false));
             self.pending.insert(k, cancel.clone());
-            fresh.push_back(Job { key: k, cancel });
+            fresh.push_back(Job { key: k, rotation: rot, cancel });
         }
         // Newly wanted tiles go in the order asked, ahead of older ones
         // (those are still wanted but were asked for less recently).
@@ -365,8 +426,12 @@ fn display_list(inner: &Inner, n: u32) -> Option<Arc<DisplayList>> {
 
 fn draw(inner: &Inner, job: &Job) -> Option<Tile> {
     let k = job.key;
+    let extra_rot = job.rotation;
+    if inner.rotation.load(Ordering::Acquire) != extra_rot {
+        return None;
+    }
     let page = inner.doc.page(k.page as usize).ok();
-    let (w, h) = inner.sizes[k.page as usize];
+    let (w, h) = rotated_size(inner.sizes[k.page as usize], extra_rot);
     let s = k.scale();
     let (pw, ph) = ((w * s).ceil() as u32, (h * s).ceil() as u32);
     let (x, y) = (k.col * TILE, k.row * TILE);
@@ -374,11 +439,15 @@ fn draw(inner: &Inner, job: &Job) -> Option<Tile> {
         return None;
     }
     let (tw, th) = (TILE.min(pw - x), TILE.min(ph - y));
-    let cancel = || job.cancel.load(Ordering::Relaxed) || inner.closed.load(Ordering::Relaxed);
+    let cancel = || {
+        job.cancel.load(Ordering::Relaxed)
+            || inner.closed.load(Ordering::Relaxed)
+            || inner.rotation.load(Ordering::Acquire) != extra_rot
+    };
     let rgba = match (page, display_list(inner, k.page)) {
         (Some(page), Some(dl)) if !cancel() => {
             let crop = Rect::new(page.crop_box.x0, page.crop_box.y0, page.crop_box.x1, page.crop_box.y1);
-            let view = View { crop, rotate: page.rotate, scale: s * page.user_unit };
+            let view = View { crop, rotate: (page.rotate + extra_rot) % 360, scale: s * page.user_unit };
             let (pm, _) = inner.renderer.render(&inner.doc.syntax, &dl, &view, (x as i32, y as i32, tw, th), &cancel);
             pm.take()
         }
@@ -531,6 +600,27 @@ mod tests {
         let px = |x: u32, y: u32| &t.rgba[((y * t.width + x) * 4) as usize..][..4];
         assert_eq!(px(10, 10), [255, 255, 255, 255]);
         assert_eq!(px(300, 300), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn engine_rotates_sizes_and_exposes_metadata() {
+        let mut e = Engine::open(Box::new(folium_syntax::Bytes(pdf().into())), b"").unwrap();
+        assert_eq!(e.pdf_version(), (1, 4));
+        assert!(!e.is_encrypted());
+        assert!(!e.is_repaired());
+        assert!(!e.tree_damaged());
+        assert_eq!(e.rotation(), 0);
+        assert_eq!(e.rotated_sizes()[1], (800.0, 400.0));
+
+        let rotated = e.set_rotation(90);
+        assert_eq!(e.rotation(), 90);
+        assert_eq!(rotated[1], (400.0, 800.0));
+
+        let rotated_180 = e.set_rotation(180);
+        assert_eq!(rotated_180[1], (800.0, 400.0));
+
+        let rotated_270 = e.set_rotation(270);
+        assert_eq!(rotated_270[1], (400.0, 800.0));
     }
 }
 pub mod sanitized;
