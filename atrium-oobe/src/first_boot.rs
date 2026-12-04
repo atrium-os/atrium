@@ -26,6 +26,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
+use std::time::Duration;
+
 use atrium_chrome::{
     truncate_to_width, AppMark, RecoveryConfirmMode, RecoveryKeyCard, RecoveryKeyCardState,
     APP_MARK_SIZE,
@@ -37,15 +39,15 @@ use ostiarius::recovery::{
 };
 use ostiarius::{JaildLauncher, Ostiarius};
 use pergola::geom::Rect;
-use pergola::input::translate;
 use pergola::node::Node;
 use pergola::text_edit::TextEdit;
 use pergola::theme::{font, radius, space, stroke, type_size, Semantic, Weight};
 use pergola::view::{Ctx, View};
 use pergola::widgets::phosphor;
-use pergola::{commit, App, Button, Color, FrescoSurface, Mutable, Surface, TextField, TextStyle};
+use pergola::window::{SizeSpec, StepResult, WindowDesc};
+use pergola::{App, Button, Color, Mutable, TextField, TextStyle};
 
-use crate::gpu_trial_sheet::connect_frescod;
+use crate::gpu_trial_sheet::open_oobe_window;
 use crate::oobe_config::{
     read_oobe_pending, remove_oobe_pending, OobePendingConfig, TpmTier, DEFAULT_OOBE_PENDING_PATH,
 };
@@ -974,7 +976,7 @@ impl FirstBootOobeView {
             weight: Weight::Regular,
             color: t.text_secondary(),
         };
-        let sub = "Store this key offline. It is the only way to recover encrypted personas if you forget your passcode.";
+        let sub = "Store this key offline — it is the only way to recover encrypted personas.";
         let sub_trunc = truncate_to_width(sub, &sub_st, inner_w);
         let sm = Node::measure_text(&sub_trunc, &sub_st);
         ctx.add(Node::Text {
@@ -1209,28 +1211,19 @@ pub fn run_first_boot_oobe(oobe_file: &Path, demo: bool) -> io::Result<()> {
     };
     let hooks: Arc<dyn RecoveryActionHooks> = Arc::new(DefaultRecoveryHooks::from_env());
 
-    let mut conn = connect_frescod()?;
-    let (win_w, win_h) = match conn.display_info() {
-        Ok(info) if info.width > 0 && info.height > 0 => {
-            let scale = info.scale_milli.max(1000);
-            let lw = (info.width.saturating_mul(1000) / scale).max(640);
-            let lh = (info.height.saturating_mul(1000) / scale).max(480);
-            (lw, lh)
-        }
-        _ => (DEFAULT_WIN_W, DEFAULT_WIN_H),
-    };
-
-    let hints = WindowHints {
+    let mut desc = WindowDesc::new("Atrium Setup", SizeSpec::FullScreen);
+    desc.hints = WindowHints {
         server_decorations: Some(false),
         role: Some(WmRole::Background),
         ..WindowHints::default()
     };
-    let window_id = conn.window_create(win_w, win_h, "Atrium Setup", hints)?;
+    let mut win = open_oobe_window(&desc)?;
+    let win_id = win.id();
 
     let (mut app, ctrl) = build_first_boot_app(config, removable_oobe_file, backend, hooks)
         .map_err(io::Error::other)?;
-    ctrl.viewport_w.set(win_w as f32);
-    ctrl.viewport_h.set(win_h as f32);
+    ctrl.viewport_w.set(win.width);
+    ctrl.viewport_h.set(win.height);
     if demo {
         // In --demo showcase/screenshot mode, open directly on Step B showing the
         // revealed 6x5 Crockford RecoveryKeyCard with Back still able to inspect Step A.
@@ -1242,45 +1235,38 @@ pub fn run_first_boot_oobe(oobe_file: &Path, demo: bool) -> io::Result<()> {
         ctrl.step.set(OobeStep::RecoveryKey);
     }
 
-    let mut surface = FrescoSurface::new(conn, window_id);
-    let deltas = app.tick();
-    commit(&mut surface, &deltas)?;
-    surface.present()?;
+    win.paint(&mut app)?;
 
     while !ctrl.completed.get() {
-        let ev = match surface.connection().wait_event(None)? {
-            Some(ev) => ev,
-            None => continue,
-        };
-
-        match &ev {
-            fresco_client::Event::CloseRequested { .. } if demo => break,
+        let mut demo_exit = false;
+        match win.step_with(&mut app, Some(Duration::from_millis(100)), |ev| match ev {
             fresco_client::Event::Key {
+                window_id,
                 hid_usage: 0x29,
                 pressed: true,
                 ..
-            } if demo => break,
-            // Production first-boot OOBE is a trusted setup surface; do not dismiss on Esc/Close.
-            fresco_client::Event::CloseRequested { .. } => {}
-            fresco_client::Event::Resized { width, height, .. } => {
-                if *width > 0.0 && *height > 0.0 {
-                    ctrl.viewport_w.set(*width);
-                    ctrl.viewport_h.set(*height);
-                }
+            } if *window_id == win_id && demo => {
+                demo_exit = true;
+                true
             }
-            // §14.4 & §15: trusted surface is non-themeable; ignore Appearance changes.
-            fresco_client::Event::Appearance(_) => {}
-            _ => {
-                if let Some(pergola_ev) = translate(&ev) {
-                    app.handle_event(pergola_ev);
-                }
-            }
+            // §14.4 & §15: trusted surface is non-themeable; consume Appearance events.
+            fresco_client::Event::Appearance(_) => true,
+            _ => false,
+        })? {
+            StepResult::Closed if demo => break,
+            // Production first-boot OOBE is a trusted setup surface; do not dismiss on Close.
+            StepResult::Closed => {}
+            StepResult::Event(_) | StepResult::Timeout => {}
         }
 
-        let deltas = app.tick();
-        if !deltas.is_empty() {
-            commit(&mut surface, &deltas)?;
-            surface.present()?;
+        if demo_exit {
+            break;
+        }
+        if (ctrl.viewport_w.get() - win.width).abs() > 0.5
+            || (ctrl.viewport_h.get() - win.height).abs() > 0.5
+        {
+            ctrl.viewport_w.set(win.width);
+            ctrl.viewport_h.set(win.height);
         }
     }
 

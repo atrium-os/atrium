@@ -28,13 +28,15 @@ use pergola::event::{Event, Key, KeyEventKind};
 use pergola::geom::Rect;
 use pergola::input::translate;
 use pergola::node::Node;
+use pergola::text::{install_measurer, WireMeasurer};
 use pergola::theme::{font, radius, space, stroke, type_size, Semantic, Weight};
 use pergola::view::{Ctx, View};
 use pergola::widgets::phosphor;
-use pergola::{commit, App, Button, FrescoSurface, Mutable, ProgressBar, Surface, TextStyle};
+use pergola::window::{SizeSpec, StepResult, Window, WindowDesc};
+use pergola::{App, Button, Mutable, ProgressBar, TextStyle};
 
 /// Default sheet width in logical points.
-pub const SHEET_W: u32 = 520;
+pub const SHEET_W: u32 = 560;
 /// Default sheet height in logical points.
 pub const SHEET_H: u32 = 260;
 /// Total countdown duration in milliseconds (`15_000 ms`).
@@ -281,8 +283,8 @@ pub fn sheet_layout(win_w: f32, win_h: f32) -> (Rect, SheetButtonRects) {
     let inner_right = card_x + card_w - pad;
     let btn_h = 32.0;
     let btn_y = card_y + card_h - pad - btn_h;
-    let keep_w = 212.0;
-    let revert_w = 188.0;
+    let keep_w = 232.0;
+    let revert_w = 210.0;
     let keep_x = inner_right - keep_w;
     let revert_x = keep_x - space::SM - revert_w;
 
@@ -489,24 +491,34 @@ pub fn build_gpu_trial_app(
     (app, ctrl)
 }
 
-/// Connect to `frescod` (`$FRESCO_SOCK` or canonical in-jail socket) with bounded retry.
-pub(crate) fn connect_frescod() -> io::Result<Connection> {
-    let connect = || match std::env::var("FRESCO_SOCK") {
-        Ok(s) => Connection::connect(&s),
-        Err(_) => Connection::connect_default(),
-    };
+/// Open a non-themeable OOBE Pergola [`Window`] with real [`WireMeasurer`]
+/// metrics (`$FRESCO_SOCK` / `$FRESCO_SOCKET` / default socket) and 3× 250 ms
+/// retry backoff.
+pub(crate) fn open_oobe_window(desc: &WindowDesc) -> io::Result<Window> {
     const TRIES: u32 = 3;
     let mut attempt = 1;
-    loop {
-        match connect() {
-            Ok(c) => return Ok(c),
+    let mut win = loop {
+        let res = match std::env::var("FRESCO_SOCK") {
+            Ok(sock) => Connection::connect(&sock).and_then(|conn| {
+                if let Ok(m) = WireMeasurer::connect(&sock) {
+                    install_measurer(Box::new(m));
+                }
+                Window::open_on(conn, desc)
+            }),
+            Err(_) => Window::open(desc),
+        };
+        match res {
+            Ok(w) => break w,
             Err(_) if attempt < TRIES => {
                 attempt += 1;
                 std::thread::sleep(Duration::from_millis(250));
             }
             Err(e) => return Err(e),
         }
-    }
+    };
+    // Trusted §14.4 / §15 surface: ignore desktop appearance changes.
+    win.follow_appearance(false);
+    Ok(win)
 }
 
 /// Run the live 15-second trusted GPU trial sheet on `frescod`.
@@ -529,23 +541,27 @@ pub fn run_gpu_trial_sheet(
         Arc::new(LatchGpuTrialBackend::new(state_path.to_path_buf()))
     };
 
-    let mut conn = connect_frescod()?;
-    let hints = WindowHints {
-        modal: true,
+    let size_spec = if demo {
+        SizeSpec::FullScreen
+    } else {
+        SizeSpec::Fixed(SHEET_W, SHEET_H)
+    };
+    let mut desc = WindowDesc::new("Display Check", size_spec);
+    desc.hints = WindowHints {
+        modal: !demo,
         server_decorations: Some(false),
-        min_size: Some((SHEET_W, SHEET_H)),
-        max_size: Some((SHEET_W, SHEET_H)),
-        role: Some(WmRole::Dialog),
+        min_size: if demo { None } else { Some((SHEET_W, SHEET_H)) },
+        max_size: if demo { None } else { Some((SHEET_W, SHEET_H)) },
+        role: Some(if demo { WmRole::Background } else { WmRole::Dialog }),
         ..WindowHints::default()
     };
-    let window_id = conn.window_create(SHEET_W, SHEET_H, "Display Check", hints)?;
-
+    let mut win = open_oobe_window(&desc)?;
     let (mut app, ctrl) = build_gpu_trial_app(driver_label, backend);
-    let mut surface = FrescoSurface::new(conn, window_id);
+    ctrl.viewport_w.set(win.width);
+    ctrl.viewport_h.set(win.height);
+    let win_id = win.id();
 
-    let deltas = app.tick();
-    commit(&mut surface, &deltas)?;
-    surface.present()?;
+    win.paint(&mut app)?;
 
     let started = Instant::now();
     // Bounded event loop: wakes every 250 ms to tick the 15 s countdown and exits
@@ -554,53 +570,45 @@ pub fn run_gpu_trial_sheet(
         let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
         ctrl.advance_countdown(elapsed_ms);
         if ctrl.outcome.get().is_some() {
-            let deltas = app.tick();
-            if !deltas.is_empty() {
-                commit(&mut surface, &deltas)?;
-                surface.present()?;
-            }
+            win.paint(&mut app)?;
             break;
         }
 
-        let ev = surface
-            .connection()
-            .wait_event(Some(Duration::from_millis(250)))?;
-        if let Some(ev) = ev {
-            match &ev {
-                fresco_client::Event::CloseRequested { .. }
-                | fresco_client::Event::Key {
-                    hid_usage: 0x29,
-                    pressed: true,
-                    ..
-                } => {
-                    ctrl.revert("user reverted / timed out");
-                }
-                fresco_client::Event::Resized { width, height, .. } => {
-                    if *width > 0.0 && *height > 0.0 {
-                        ctrl.viewport_w.set(*width);
-                        ctrl.viewport_h.set(*height);
-                    }
-                }
-                // §14.4 & §15: trusted surface is non-themeable; ignore Appearance changes.
-                fresco_client::Event::Appearance(_) => {}
-                _ => {
-                    if let Some(pergola_ev) = translate(&ev) {
-                        if !ctrl.handle_key_event(&pergola_ev) {
-                            app.handle_event(pergola_ev);
-                        }
-                    }
-                }
+        let ctrl_ev = ctrl.clone();
+        match win.step_with(&mut app, Some(Duration::from_millis(250)), |ev| match ev {
+            fresco_client::Event::Key {
+                window_id,
+                hid_usage: 0x29,
+                pressed: true,
+                ..
+            } if *window_id == win_id => {
+                ctrl_ev.revert("user reverted / timed out");
+                true
             }
+            // §14.4 & §15: trusted surface is non-themeable; consume Appearance events.
+            fresco_client::Event::Appearance(_) => true,
+            fresco_client::Event::Key { window_id, .. } if *window_id == win_id => {
+                translate(ev).is_some_and(|pev| ctrl_ev.handle_key_event(&pev))
+            }
+            _ => false,
+        })? {
+            StepResult::Closed => {
+                ctrl.revert("user reverted / timed out");
+                break;
+            }
+            StepResult::Event(_) | StepResult::Timeout => {}
+        }
+
+        if (ctrl.viewport_w.get() - win.width).abs() > 0.5
+            || (ctrl.viewport_h.get() - win.height).abs() > 0.5
+        {
+            ctrl.viewport_w.set(win.width);
+            ctrl.viewport_h.set(win.height);
         }
 
         let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
         ctrl.advance_countdown(elapsed_ms);
-
-        let deltas = app.tick();
-        if !deltas.is_empty() {
-            commit(&mut surface, &deltas)?;
-            surface.present()?;
-        }
+        win.paint(&mut app)?;
     }
 
     Ok(ctrl.outcome.get().unwrap_or(GpuTrialOutcome::Reverted))
