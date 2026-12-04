@@ -1258,7 +1258,11 @@ impl View for FirstBootOobeView {
             weight: Weight::Regular,
             color: on_bg.with_alpha(0.85),
         };
-        let foot = "Trusted first-boot setup · Encrypted per-persona vaults sealed to target PCRs";
+        let foot = if self.ctrl.config.tpm_tier.is_tpm_backed() {
+            "Trusted first-boot setup · Encrypted per-persona vaults sealed to target PCRs"
+        } else {
+            "Trusted first-boot setup · Encrypted per-persona vaults (passcode + recovery key)"
+        };
         let fm = Node::measure_text(foot, &foot_st);
         let foot_y = layout.card.y() + layout.card.h() + space::SM;
         if foot_y + fm.h <= win_h - space::XS {

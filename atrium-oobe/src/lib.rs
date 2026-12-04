@@ -491,6 +491,8 @@ cross_persona_crossing = false
         let mut saw_bg_window = false;
         let mut saw_lock_key_mark = false;
         let mut saw_tier_n_warning = false;
+        let mut saw_tier_n_footer = false;
+        let mut saw_pcr_footer = false;
         let lock_key_str = phosphor::LOCK_KEY.to_string();
         for (_, node) in app.tree().iter() {
             match node {
@@ -506,6 +508,12 @@ cross_persona_crossing = false
                     if content.contains("TPM Tier N") && style.color == t.warning_fg() {
                         saw_tier_n_warning = true;
                     }
+                    if content.contains("passcode + recovery key") {
+                        saw_tier_n_footer = true;
+                    }
+                    if content.contains("sealed to target PCRs") {
+                        saw_pcr_footer = true;
+                    }
                 }
                 _ => {}
             }
@@ -513,6 +521,14 @@ cross_persona_crossing = false
         assert!(saw_bg_window, "missing fullscreen bg_window() trusted surface");
         assert!(saw_lock_key_mark, "missing AppMark(LOCK_KEY) glyph");
         assert!(saw_tier_n_warning, "Tier N must display warning_fg badge");
+        assert!(
+            saw_tier_n_footer,
+            "Tier N footer must describe passcode + recovery key vaults"
+        );
+        assert!(
+            !saw_pcr_footer,
+            "Tier N must not claim vaults are sealed to target PCRs"
+        );
 
         // Cannot advance to Step B while passcode is empty or mismatched.
         ctrl.advance_to_recovery();
@@ -638,6 +654,62 @@ cross_persona_crossing = false
             ctrl.confirm_passcode.get_cloned().text().is_empty(),
             "confirm passcode buffer must be scrubbed after sealing"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_boot_oobe_footer_reflects_tpm_tier_honestly() {
+        let dir = temp_dir("first-boot-footer-tiers");
+        let t = Semantic::LIGHT;
+
+        for (tier_str, expected_tier, expect_pcr) in [
+            ("T", TpmTier::T, true),
+            ("M", TpmTier::M, true),
+            ("N", TpmTier::N, false),
+        ] {
+            let oobe_toml = format!(
+                "schema = 1\nusername = \"alice\"\nfull_name = \"Alice\"\ntpm_tier_detected = \"{tier_str}\"\n"
+            );
+            let cfg = parse_oobe_pending(oobe_toml.as_bytes()).unwrap();
+            assert_eq!(cfg.tpm_tier, expected_tier);
+
+            let backend = Arc::new(DemoEnrollmentBackend::new());
+            let hooks = Arc::new(DefaultRecoveryHooks::with_save_dir(dir.clone()));
+            let (mut app, _ctrl) = build_first_boot_app(cfg, None, backend, hooks).unwrap();
+            let _ = app.tick();
+
+            let mut saw_pcr_footer = false;
+            let mut saw_tier_n_footer = false;
+            let mut saw_tier_n_warning = false;
+            for (_, node) in app.tree().iter() {
+                if let Node::Text { content, style, .. } = node {
+                    if content.contains("sealed to target PCRs") {
+                        saw_pcr_footer = true;
+                    }
+                    if content.contains("passcode + recovery key") {
+                        saw_tier_n_footer = true;
+                    }
+                    if content.contains("TPM Tier N") && style.color == t.warning_fg() {
+                        saw_tier_n_warning = true;
+                    }
+                }
+            }
+
+            assert_eq!(
+                saw_pcr_footer, expect_pcr,
+                "Tier {tier_str} PCR footer mismatch"
+            );
+            assert_eq!(
+                saw_tier_n_footer, !expect_pcr,
+                "Tier {tier_str} passcode + recovery key footer mismatch"
+            );
+            assert_eq!(
+                saw_tier_n_warning,
+                expected_tier == TpmTier::N,
+                "Tier {tier_str} warning badge mismatch"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
