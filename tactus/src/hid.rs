@@ -99,8 +99,8 @@ impl Field {
     /// Millimetres per logical unit, when the field has a length unit
     /// (centimetres or inches, as HID allows).
     pub fn mm_per_unit(&self) -> Option<f32> {
-        let span = (self.logical_max - self.logical_min) as f32;
-        let phys = (self.physical_max - self.physical_min) as f32;
+        let span = (i64::from(self.logical_max) - i64::from(self.logical_min)) as f32;
+        let phys = (i64::from(self.physical_max) - i64::from(self.physical_min)) as f32;
         if span <= 0.0 || phys <= 0.0 {
             return None;
         }
@@ -144,7 +144,11 @@ impl Field {
 
     /// Value `k`, sign-extended when the logical range is signed.
     pub fn value(&self, report: &[u8], k: u32) -> Option<i64> {
-        let raw = bits(report, self.bit + k * self.size, self.size)?;
+        if self.size == 0 || self.size > 64 {
+            return None;
+        }
+        let offset = self.bit.checked_add(k.checked_mul(self.size)?)?;
+        let raw = bits(report, offset, self.size)?;
         Some(if self.logical_min < 0 && self.size < 64 && raw >> (self.size - 1) & 1 != 0 {
             raw as i64 - (1i64 << self.size)
         } else {
@@ -265,7 +269,7 @@ impl Descriptor {
                 (2, 2) => umax = Some(with_page(u)),
                 (0, 10) => {
                     // Collection.
-                    colls += 1;
+                    colls = colls.checked_add(1)?;
                     coll_stack.push((colls, usages.first().copied().unwrap_or(0)));
                     if depth == 0 && data.first().copied().unwrap_or(0) == 1 {
                         let usage = usages.first().copied().unwrap_or(0);
@@ -297,7 +301,11 @@ impl Descriptor {
                     };
                     let width = g.size.saturating_mul(g.count);
                     if let Some(app) = app {
-                        if !constant && (1..=32).contains(&g.size) && g.count > 0 && *bit + width <= MAX_REPORT_BITS {
+                        if !constant
+                            && (1..=32).contains(&g.size)
+                            && g.count > 0
+                            && bit.checked_add(width).is_some_and(|end| end <= MAX_REPORT_BITS)
+                        {
                             if out.fields.len() >= MAX_FIELDS {
                                 return None;
                             }
@@ -318,7 +326,7 @@ impl Descriptor {
                                 physical_max: g.physical_max.filter(|_| g.physical_min != 0 || g.physical_max != Some(0)).unwrap_or(logical_max),
                                 unit: g.unit,
                                 unit_exponent: g.unit_exponent,
-                                collection: if coll_stack.len() > 1 { coll_stack.last().unwrap().0 } else { 0 },
+                                collection: if coll_stack.len() > 1 { coll_stack.last().map_or(0, |c| c.0) } else { 0 },
                                 collection_usage: coll_stack.last().map(|c| c.1).unwrap_or(0),
                             });
                         }

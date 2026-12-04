@@ -1,6 +1,10 @@
 //! tactusd's Bluetooth HID source (bluetooth.md §10) against a stand-in
 //! vinculumd: Attach with an fd, report-id packets, Dropped, keyboard
 //! rights, Detach.
+//!
+//! Darwin/macOS does not implement `AF_UNIX` `SOCK_SEQPACKET` (`EPROTONOSUPPORT`);
+//! this integration test runs on FreeBSD and Linux.
+#![cfg(not(target_os = "macos"))]
 
 use std::io::Write;
 use std::os::fd::AsRawFd;

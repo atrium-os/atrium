@@ -153,17 +153,26 @@ fn info(f: &File, path: &str) -> (Bus, u16, u16, String) {
     (bus, i.vendor as u16, i.product as u16, name)
 }
 
+/// Whether `tactusd` should open a device with this parsed descriptor.
+/// A device with a FIDO collection (`Class::Identity`, usage page 0xF1D0)
+/// belongs to Sigillum even if it also carries input collections
+/// (sigillum.md §5.1).
+fn should_open(dec: &Decoder) -> bool {
+    if dec.descriptor().classes().contains(&Class::Identity) {
+        return false;
+    }
+    dec.decodes_anything()
+}
+
 /// Open `path` and parse it; `None` if it carries nothing Tactus decodes.
 fn probe(path: &str) -> Option<(File, Decoder, Bus, u16, u16, String)> {
     let f = File::open(path).ok()?;
     let d = Decoder::new(Descriptor::parse(&descriptor(&f)?)?);
-    // A device with a FIDO collection is Sigillum's, even if it also has
-    // input collections (sigillum.md §5.1): let go of it at once.
-    if d.descriptor().classes().contains(&tactus::hid::Class::Identity) {
+    if d.descriptor().classes().contains(&Class::Identity) {
         eprintln!("tactusd: {path} is a security key; leaving it to Sigillum");
         return None;
     }
-    if !d.decodes_anything() {
+    if !should_open(&d) {
         return None;
     }
     let (bus, vendor, product, name) = info(&f, path);
@@ -554,7 +563,7 @@ fn bt_start(hub: &Arc<Hub>, devs: &Arc<Mutex<Devices>>, device: u64, p: BtPendin
         return;
     };
     let dec = Decoder::new(desc);
-    if !dec.decodes_anything() {
+    if !should_open(&dec) {
         eprintln!("tactusd: Bluetooth device {device:x}: nothing to decode");
         return;
     }
@@ -603,9 +612,10 @@ fn bt_start(hub: &Arc<Hub>, devs: &Arc<Mutex<Devices>>, device: u64, p: BtPendin
 
 // ---- clients ---------------------------------------------------------
 
-#[cfg(target_os = "freebsd")]
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
 fn peer_uid(s: &UnixStream) -> Option<u32> {
     let (mut uid, mut gid) = (0, 0);
+    // SAFETY: `getpeereid` writes to our local `uid`/`gid` for a valid unix socket fd.
     (unsafe { libc::getpeereid(s.as_raw_fd(), &mut uid, &mut gid) } == 0).then_some(uid)
 }
 
@@ -760,5 +770,105 @@ fn poll(hub: &Arc<Hub>, devs: &Arc<Mutex<Devices>>) {
         std::thread::sleep(Duration::from_secs(2));
         devs.lock().unwrap().claimed.retain(|p| std::path::Path::new(p).exists());
         scan(hub, devs);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Single-touch HID touchscreen descriptor (0x000d_0004): Tip Switch + X/Y.
+    const TOUCHSCREEN: &[u8] = &[
+        0x05, 0x0d, 0x09, 0x04, 0xa1, 0x01, // Usage Page (Digitizers), Usage (Touch Screen), Collection (App)
+        0x09, 0x22, 0xa1, 0x00, // Usage (Finger), Collection (Physical)
+        0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x09, 0x42, 0x81, 0x02, // Tip Switch (1 bit)
+        0x95, 0x07, 0x81, 0x03, // 7-bit pad
+        0x05, 0x01, 0x15, 0x00, 0x26, 0xff, 0x0f, 0x75, 0x10, 0x95, 0x01, 0x09, 0x30, 0x81, 0x02, // X (0..=4095)
+        0x09, 0x31, 0x81, 0x02, // Y (0..=4095)
+        0xc0, 0xc0,
+    ];
+
+    /// Standalone FIDO U2F / CTAPHID descriptor (usage page 0xF1D0).
+    const FIDO_ONLY: &[u8] = &[
+        0x06, 0xd0, 0xf1, 0x09, 0x01, 0xa1, 0x01, // Usage Page (FIDO), Usage (U2F), Collection (App)
+        0x09, 0x20, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x40, 0x81, 0x02, // 64-byte input
+        0xc0,
+    ];
+
+    /// Vendor Raw HID descriptor (usage page 0xFF00).
+    const RAW_VENDOR: &[u8] = &[
+        0x06, 0x00, 0xff, 0x09, 0x01, 0xa1, 0x01,
+        0x09, 0x01, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x08, 0x81, 0x02,
+        0xc0,
+    ];
+
+    #[test]
+    fn tactusd_opens_touchscreen_and_excludes_fido() {
+        let touch = Decoder::new(Descriptor::parse(TOUCHSCREEN).unwrap());
+        assert_eq!(touch.descriptor().classes(), vec![Class::Touch]);
+        assert!(touch.decodes_anything());
+        assert!(should_open(&touch));
+
+        let fido = Decoder::new(Descriptor::parse(FIDO_ONLY).unwrap());
+        assert_eq!(fido.descriptor().classes(), vec![Class::Identity]);
+        assert!(!should_open(&fido));
+
+        // Composite FIDO + Touchscreen device MUST still be rejected for Sigillum.
+        let mut composite = Vec::new();
+        composite.extend_from_slice(FIDO_ONLY);
+        composite.extend_from_slice(TOUCHSCREEN);
+        let fido_touch = Decoder::new(Descriptor::parse(&composite).unwrap());
+        assert_eq!(fido_touch.descriptor().classes(), vec![Class::Identity, Class::Touch]);
+        assert!(!should_open(&fido_touch), "FIDO exclusion must take precedence over Class::Touch");
+
+        let raw = Decoder::new(Descriptor::parse(RAW_VENDOR).unwrap());
+        assert_eq!(raw.descriptor().classes(), vec![Class::Raw]);
+        assert!(!should_open(&raw));
+    }
+
+    #[test]
+    fn tactusd_dispatches_touchscreen_reports_to_clients() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let hub = Hub {
+            state: Mutex::new(State {
+                last_key: None,
+                clients: vec![server],
+                devices: HashMap::new(),
+                repeat: Repeat::new(Settings::default()),
+            }),
+            wake: Condvar::new(),
+            curve: Curve::default(),
+        };
+        let dec = Decoder::new(Descriptor::parse(TOUCHSCREEN).unwrap());
+        let reports: Vec<[u8; 5]> = vec![
+            [1, 0x00, 0x08, 0x00, 0x04], // down at (2048, 1024)
+            [1, 0xff, 0x0f, 0xff, 0x0f], // drag to (4095, 4095)
+        ];
+        let mut idx = 0usize;
+        run_device(&hub, 42, dec, true, |buf| {
+            if let Some(r) = reports.get(idx) {
+                idx += 1;
+                buf[..r.len()].copy_from_slice(r);
+                Got::Report(r.len())
+            } else {
+                Got::Gone
+            }
+        });
+
+        let m1 = wire::read(&mut client).unwrap();
+        let m2 = wire::read(&mut client).unwrap();
+        let m3 = wire::read(&mut client).unwrap();
+        let m4 = wire::read(&mut client).unwrap();
+        let m5 = wire::read(&mut client).unwrap();
+
+        let Message::Absolute { id: 42, x, y, .. } = m1 else { panic!("expected Absolute, got {m1:?}") };
+        assert!((x - 2048.0 / 4095.0).abs() < 0.002 && (y - 1024.0 / 4095.0).abs() < 0.002);
+        assert!(matches!(m2, Message::Button { id: 42, usage: 0x0009_0001, down: true, .. }), "{m2:?}");
+        let Message::Absolute { id: 42, x, y, .. } = m3 else { panic!("expected Absolute, got {m3:?}") };
+        assert!((x - 1.0).abs() < 0.002 && (y - 1.0).abs() < 0.002);
+        // Disconnect while touching must release the button before Gone.
+        assert!(matches!(m4, Message::Button { id: 42, usage: 0x0009_0001, down: false, .. }), "{m4:?}");
+        assert_eq!(m5, Message::Gone { id: 42 });
     }
 }

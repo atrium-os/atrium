@@ -108,10 +108,55 @@ pub struct Contact {
 }
 
 const FINGER: Usage = hid::usage(hid::PAGE_DIGITIZER, 0x22);
+const IN_RANGE: Usage = hid::usage(hid::PAGE_DIGITIZER, 0x32);
 const TIP: Usage = hid::usage(hid::PAGE_DIGITIZER, 0x42);
+const BARREL: Usage = hid::usage(hid::PAGE_DIGITIZER, 0x44);
 const CONFIDENCE: Usage = hid::usage(hid::PAGE_DIGITIZER, 0x47);
 const CONTACT_ID: Usage = hid::usage(hid::PAGE_DIGITIZER, 0x51);
 const CONTACT_COUNT: Usage = hid::usage(hid::PAGE_DIGITIZER, 0x54);
+const BTN_PRIMARY: Usage = hid::usage(hid::PAGE_BUTTON, 1);
+const BTN_SECONDARY: Usage = hid::usage(hid::PAGE_BUTTON, 2);
+
+/// Upper bound on contacts buffered for a single touchscreen frame.
+const MAX_TOUCH_CONTACTS: usize = 64;
+
+/// Normalises an absolute axis value `v` across `logical_min..=logical_max`
+/// into `0.0..=1.0`, returning `None` when the logical range is degenerate
+/// (`logical_max <= logical_min`).
+fn normalize_abs(v: i64, logical_min: i32, logical_max: i32) -> Option<f32> {
+    let lo = i64::from(logical_min);
+    let hi = i64::from(logical_max);
+    let span = hi.checked_sub(lo)?;
+    if span <= 0 {
+        return None;
+    }
+    let clamped = v.clamp(lo, hi);
+    let norm = ((clamped - lo) as f64 / span as f64) as f32;
+    norm.is_finite().then(|| norm.clamp(0.0, 1.0))
+}
+
+/// One contact decoded from a touchscreen (`Class::Touch`) report.
+#[derive(Debug, Clone, Copy, Default)]
+struct ScreenContact {
+    id: Option<u32>,
+    x: Option<f32>,
+    y: Option<f32>,
+    tip: bool,
+    has_tip: bool,
+    in_range: Option<bool>,
+    barrel: bool,
+    confident: bool,
+}
+
+/// Touchscreen state per application collection: assembles hybrid-mode
+/// frames when `Contact Count` spans reports and tracks the active primary
+/// contact id so multi-touch drags stay on one finger.
+#[derive(Debug, Default)]
+struct TouchScreen {
+    expect: usize,
+    pending: Vec<ScreenContact>,
+    primary_id: Option<u32>,
+}
 
 /// A touchpad frame being put together: hybrid-mode pads send a frame's
 /// contacts over several reports, the count in the first.
@@ -136,14 +181,26 @@ pub struct Decoder {
     abs: Vec<Option<(f32, f32)>>,
     /// Per collection, a touchpad frame in progress.
     touch: Vec<Pending>,
+    /// Per collection, touchscreen frame assembly and primary contact tracking.
+    screen: Vec<TouchScreen>,
     /// Per collection, each gamepad axis's last value.
     pad: Vec<Vec<(Usage, i16)>>,
 }
 
-/// Classes whose reports this decoder turns into events (touch screens
-/// and pens come later, spec §8).
+/// Classes whose reports this decoder turns into events (pens come later,
+/// spec §8).
 fn decoded(c: Class) -> bool {
-    matches!(c, Class::Pointer | Class::Keyboard | Class::SystemKeys | Class::MediaKeys | Class::Touchpad | Class::Gamepad | Class::Joystick)
+    matches!(
+        c,
+        Class::Pointer
+            | Class::Keyboard
+            | Class::SystemKeys
+            | Class::MediaKeys
+            | Class::Touch
+            | Class::Touchpad
+            | Class::Gamepad
+            | Class::Joystick
+    )
 }
 
 fn is_pad(c: Class) -> bool {
@@ -164,6 +221,7 @@ impl Decoder {
             held: vec![Vec::new(); n],
             abs: vec![None; n],
             touch: (0..n).map(|_| Pending::default()).collect(),
+            screen: (0..n).map(|_| TouchScreen::default()).collect(),
             pad: vec![Vec::new(); n],
         }
     }
@@ -190,6 +248,10 @@ impl Decoder {
         };
         for app in 0..self.desc.apps.len() {
             if !decoded(self.desc.apps[app].class) {
+                continue;
+            }
+            if self.desc.apps[app].class == Class::Touch {
+                self.touchscreen(app, id, body, out);
                 continue;
             }
             if self.desc.apps[app].class == Class::Touchpad {
@@ -236,9 +298,9 @@ impl Decoder {
                             _ => {}
                         }
                     } else if u == hid::X || u == hid::Y {
-                        let span = (f.logical_max - f.logical_min).max(1) as f32;
-                        let t = ((v - i64::from(f.logical_min)) as f32 / span).clamp(0.0, 1.0);
-                        if u == hid::X { ax = Some(t) } else { ay = Some(t) }
+                        if let Some(t) = normalize_abs(v, f.logical_min, f.logical_max) {
+                            if u == hid::X { ax = Some(t) } else { ay = Some(t) }
+                        }
                     } else if v != 0 && u & 0xffff != 0 && !pressed.contains(&u) {
                         // A one-bit (or on/off) control: buttons, modifiers,
                         // bitmap keyboards, media-key bits.
@@ -290,6 +352,241 @@ impl Decoder {
                 .map(|f| (f.logical_max - f.logical_min) as f32 * f.mm_per_unit().unwrap_or(0.1))
         };
         Some((f(hid::X)?, f(hid::Y)?))
+    }
+
+    /// Decodes a `Class::Touch` (digitizer / touchscreen, usage `0x000d_0004`)
+    /// report into absolute pointer motion (`Input::Absolute`) and pointer
+    /// button presses/releases (`Input::Button`).
+    ///
+    /// Tracks the primary active contact across single-touch, parallel
+    /// multi-touch, hybrid multi-report, and serial multi-touch descriptors.
+    /// Truncated reports or degenerate axis ranges are ignored without
+    /// mutating held state.
+    fn touchscreen(&mut self, app: usize, id: u8, body: &[u8], out: &mut Vec<Input>) {
+        let fields: Vec<&hid::Field> = self
+            .desc
+            .fields
+            .iter()
+            .filter(|f| f.app == app && f.report_id == id)
+            .collect();
+        if fields.is_empty() {
+            return;
+        }
+        let has_finger_colls = fields.iter().any(|f| f.collection_usage == FINGER);
+        let mut slots: Vec<(u32, ScreenContact)> = Vec::new();
+        let mut count: Option<usize> = None;
+        let mut report_barrel = false;
+
+        for f in fields {
+            for k in 0..f.count {
+                let Some(v) = f.value(body, k) else {
+                    // Truncated report: discard completely so held state stays intact.
+                    return;
+                };
+                let Some(u) = (if f.array { f.usage_of_index(v) } else { f.usage_at(k) }) else {
+                    continue;
+                };
+                if u == CONTACT_COUNT && (!has_finger_colls || f.collection_usage != FINGER) {
+                    let clamped = usize::try_from(v.max(0))
+                        .unwrap_or(MAX_TOUCH_CONTACTS)
+                        .min(MAX_TOUCH_CONTACTS);
+                    count = Some(clamped);
+                    continue;
+                }
+                if has_finger_colls && f.collection_usage != FINGER {
+                    if u == BARREL {
+                        report_barrel |= v != 0;
+                    }
+                    continue;
+                }
+                if !matches!(u, TIP | IN_RANGE | BARREL | CONFIDENCE | CONTACT_ID | hid::X | hid::Y) {
+                    continue;
+                }
+                let slot_key = if has_finger_colls { f.collection } else { 0 };
+                let idx = if let Some(pos) = slots.iter().position(|(coll, _)| *coll == slot_key) {
+                    pos
+                } else {
+                    if slots.len() >= MAX_TOUCH_CONTACTS {
+                        continue;
+                    }
+                    slots.push((
+                        slot_key,
+                        ScreenContact {
+                            confident: true,
+                            ..ScreenContact::default()
+                        },
+                    ));
+                    slots.len() - 1
+                };
+                let Some((_, c)) = slots.get_mut(idx) else {
+                    continue;
+                };
+                match u {
+                    TIP => {
+                        c.tip = v != 0;
+                        c.has_tip = true;
+                    }
+                    IN_RANGE => c.in_range = Some(v != 0),
+                    BARREL => c.barrel = v != 0,
+                    CONFIDENCE => c.confident = v != 0,
+                    CONTACT_ID => c.id = Some(v as u32),
+                    hid::X if !f.relative => c.x = normalize_abs(v, f.logical_min, f.logical_max),
+                    hid::Y if !f.relative => c.y = normalize_abs(v, f.logical_min, f.logical_max),
+                    _ => {}
+                }
+            }
+        }
+
+        let multi_frame = count.is_some() || slots.len() > 1;
+        let slots_empty = slots.is_empty();
+        let Some(st) = self.screen.get_mut(app) else {
+            return;
+        };
+
+        let mut frame: Vec<ScreenContact> = match count {
+            None => {
+                st.expect = 0;
+                st.pending.clear();
+                slots.into_iter().map(|(_, c)| c).collect()
+            }
+            Some(n) if n > 0 => {
+                st.expect = n;
+                st.pending.clear();
+                for (_, c) in slots {
+                    if st.pending.len() < st.expect {
+                        st.pending.push(c);
+                    }
+                }
+                if st.pending.len() >= st.expect || slots_empty {
+                    st.expect = 0;
+                    std::mem::take(&mut st.pending)
+                } else {
+                    return;
+                }
+            }
+            Some(_) if st.expect == 0 => {
+                st.pending.clear();
+                Vec::new()
+            }
+            Some(_) => {
+                for (_, c) in slots {
+                    if st.pending.len() < st.expect {
+                        st.pending.push(c);
+                    }
+                }
+                if st.pending.len() >= st.expect || slots_empty {
+                    st.expect = 0;
+                    std::mem::take(&mut st.pending)
+                } else {
+                    return;
+                }
+            }
+        };
+
+        // Ignore descriptors/reports that carry contact fields without a Tip Switch.
+        if !frame.is_empty() && !frame.iter().any(|c| c.has_tip) {
+            return;
+        }
+        frame.retain(|c| c.has_tip);
+
+        let mut move_to: Option<(f32, f32)> = None;
+        let mut pressed: Vec<Usage> = Vec::new();
+        let mut active_or_hover = false;
+
+        let mut apply_contact = |c: &ScreenContact, is_touching: bool| {
+            if is_touching {
+                if let (Some(x), Some(y)) = (c.x, c.y) {
+                    move_to = Some((x, y));
+                    pressed.push(BTN_PRIMARY);
+                    if c.barrel || report_barrel {
+                        pressed.push(BTN_SECONDARY);
+                    }
+                    active_or_hover = true;
+                }
+            } else if c.in_range == Some(true) && c.confident {
+                if let (Some(x), Some(y)) = (c.x, c.y) {
+                    move_to = Some((x, y));
+                    if c.barrel || report_barrel {
+                        pressed.push(BTN_SECONDARY);
+                    }
+                    active_or_hover = true;
+                }
+            }
+        };
+
+        // Serial single-slot mode: one contact with Contact Identifier per report
+        // and no Contact Count. Ignore other contacts while primary is active.
+        if !multi_frame && frame.len() == 1 {
+            if let Some(c) = frame.first() {
+                if let Some(cid) = c.id {
+                    match st.primary_id {
+                        Some(pid) if pid != cid => return,
+                        Some(_) => {
+                            let touching = c.tip && c.confident && c.x.is_some() && c.y.is_some();
+                            if !touching {
+                                st.primary_id = None;
+                            }
+                            apply_contact(c, touching);
+                        }
+                        None => {
+                            let touching = c.tip && c.confident && c.x.is_some() && c.y.is_some();
+                            if touching {
+                                st.primary_id = Some(cid);
+                            }
+                            apply_contact(c, touching);
+                        }
+                    }
+                } else {
+                    let touching = c.tip && c.confident && c.x.is_some() && c.y.is_some();
+                    apply_contact(c, touching);
+                }
+            }
+        } else if let Some(pid) = st.primary_id {
+            if let Some(c) = frame.iter().find(|c| c.id == Some(pid)) {
+                let touching = c.tip && c.confident && c.x.is_some() && c.y.is_some();
+                if !touching {
+                    st.primary_id = None;
+                }
+                apply_contact(c, touching);
+            } else {
+                // Tracked primary contact disappeared from this frame: lift cleanly.
+                st.primary_id = None;
+            }
+        } else if let Some(c) = frame.iter().find(|c| c.tip && c.confident && c.x.is_some() && c.y.is_some()) {
+            if let Some(cid) = c.id {
+                st.primary_id = Some(cid);
+            }
+            apply_contact(c, true);
+        } else if let Some(c) = frame.iter().find(|c| c.in_range == Some(true) && c.confident && c.x.is_some() && c.y.is_some()) {
+            apply_contact(c, false);
+        }
+
+        let Some(abs_slot) = self.abs.get_mut(app) else {
+            return;
+        };
+        if active_or_hover {
+            if let Some((x, y)) = move_to {
+                if *abs_slot != Some((x, y)) {
+                    *abs_slot = Some((x, y));
+                    out.push(Input::Absolute { x, y });
+                }
+            }
+        } else {
+            // Reset cached position on lift so a subsequent touch at the same
+            // coordinates still repositions the pointer before pressing.
+            *abs_slot = None;
+        }
+
+        let Some(held) = self.held.get_mut(app) else {
+            return;
+        };
+        for &u in held.iter().filter(|u| !pressed.contains(u)) {
+            out.push(Input::Button { usage: u, down: false });
+        }
+        for &u in pressed.iter().filter(|u| !held.contains(u)) {
+            out.push(Input::Button { usage: u, down: true });
+        }
+        *held = pressed;
     }
 
     fn touchpad(&mut self, app: usize, id: u8, body: &[u8], out: &mut Vec<Input>) {
@@ -441,7 +738,16 @@ impl Decoder {
     /// Releases for everything held: the device went away.
     pub fn release_all(&mut self, out: &mut Vec<Input>) {
         for (app, held) in self.held.iter_mut().enumerate() {
-            let pad = is_pad(self.desc.apps[app].class);
+            let class = self.desc.apps[app].class;
+            let pad = is_pad(class);
+            if class == Class::Touch {
+                if let Some(s) = self.screen.get_mut(app) {
+                    *s = TouchScreen::default();
+                }
+                if let Some(a) = self.abs.get_mut(app) {
+                    *a = None;
+                }
+            }
             for u in held.drain(..) {
                 out.push(if pad {
                     Input::PadButton { usage: u, down: false }
@@ -687,5 +993,304 @@ mod tests {
         let ev = run(&mut d, &b);
         let [Input::Touch { contacts, button: false }] = &ev[..] else { panic!("{ev:?}") };
         assert_eq!(contacts.iter().map(|c| (c.id, c.tip)).collect::<Vec<_>>(), vec![(1, true), (2, false)]);
+    }
+
+    /// A single-touch USB/I2C touchscreen: Tip Switch, In-Range, Barrel Switch,
+    /// 5 bits padding, 16-bit absolute X (0..=4095) and Y (0..=4095).
+    fn single_touchscreen(xmin: i64, xmax: i64, ymin: i64, ymax: i64) -> Vec<u8> {
+        let mut d = Vec::new();
+        let i = |d: &mut Vec<u8>, p, v| item(d, p, v);
+        i(&mut d, 0x04, 0x0d); i(&mut d, 0x08, 0x04); i(&mut d, 0xa0, 1); // Touch Screen (Application)
+        i(&mut d, 0x08, 0x22); i(&mut d, 0xa0, 0); // Finger (Physical)
+        i(&mut d, 0x14, 0); i(&mut d, 0x24, 1); i(&mut d, 0x74, 1); i(&mut d, 0x94, 1);
+        i(&mut d, 0x08, 0x42); i(&mut d, 0x80, 2); // Tip Switch (bit 0)
+        i(&mut d, 0x08, 0x32); i(&mut d, 0x80, 2); // In Range (bit 1)
+        i(&mut d, 0x08, 0x44); i(&mut d, 0x80, 2); // Barrel Switch (bit 2)
+        i(&mut d, 0x94, 5); i(&mut d, 0x80, 3); // 5-bit constant pad
+        i(&mut d, 0x04, 0x01); i(&mut d, 0x74, 16); i(&mut d, 0x94, 1);
+        i(&mut d, 0x14, xmin); i(&mut d, 0x24, xmax); i(&mut d, 0x08, 0x30); i(&mut d, 0x80, 2); // X
+        i(&mut d, 0x14, ymin); i(&mut d, 0x24, ymax); i(&mut d, 0x08, 0x31); i(&mut d, 0x80, 2); // Y
+        d.push(0xc0);
+        d.push(0xc0);
+        d
+    }
+
+    /// A multi-touch USB/I2C touchscreen (Windows Precision Touchscreen shape):
+    /// report id 1, `fingers` Finger collections (Confidence, Tip, In-Range,
+    /// Contact ID, 16-bit X 0..=1919, 16-bit Y 0..=1079), Scan Time, and
+    /// optional Contact Count.
+    fn multi_touchscreen(fingers: usize, with_contact_count: bool) -> Vec<u8> {
+        let mut d = Vec::new();
+        let i = |d: &mut Vec<u8>, p, v| item(d, p, v);
+        i(&mut d, 0x04, 0x0d); i(&mut d, 0x08, 0x04); i(&mut d, 0xa0, 1); i(&mut d, 0x84, 1);
+        for _ in 0..fingers {
+            i(&mut d, 0x04, 0x0d); i(&mut d, 0x08, 0x22); i(&mut d, 0xa0, 2);
+            i(&mut d, 0x14, 0); i(&mut d, 0x24, 1); i(&mut d, 0x74, 1); i(&mut d, 0x94, 1);
+            i(&mut d, 0x08, 0x47); i(&mut d, 0x80, 2); // Confidence (bit 0)
+            i(&mut d, 0x08, 0x42); i(&mut d, 0x80, 2); // Tip Switch (bit 1)
+            i(&mut d, 0x08, 0x32); i(&mut d, 0x80, 2); // In Range (bit 2)
+            i(&mut d, 0x94, 5); i(&mut d, 0x80, 3); // 5-bit pad
+            i(&mut d, 0x74, 8); i(&mut d, 0x94, 1); i(&mut d, 0x24, 255); i(&mut d, 0x08, 0x51); i(&mut d, 0x80, 2); // Contact ID
+            i(&mut d, 0x04, 0x01); i(&mut d, 0x74, 16); i(&mut d, 0x94, 1);
+            i(&mut d, 0x14, 0); i(&mut d, 0x24, 1919); i(&mut d, 0x08, 0x30); i(&mut d, 0x80, 2); // X
+            i(&mut d, 0x14, 0); i(&mut d, 0x24, 1079); i(&mut d, 0x08, 0x31); i(&mut d, 0x80, 2); // Y
+            d.push(0xc0);
+        }
+        i(&mut d, 0x04, 0x0d); i(&mut d, 0x74, 16); i(&mut d, 0x24, 0xffff); i(&mut d, 0x08, 0x56); i(&mut d, 0x80, 2); // Scan Time
+        if with_contact_count {
+            i(&mut d, 0x74, 8); i(&mut d, 0x24, 127); i(&mut d, 0x08, 0x54); i(&mut d, 0x80, 2); // Contact Count
+        }
+        d.push(0xc0);
+        d
+    }
+
+    fn mt_contact(confident: bool, tip: bool, in_range: bool, id: u8, x: u16, y: u16) -> Vec<u8> {
+        let flags = u8::from(confident) | (u8::from(tip) << 1) | (u8::from(in_range) << 2);
+        let mut v = vec![flags, id];
+        v.extend_from_slice(&x.to_le_bytes());
+        v.extend_from_slice(&y.to_le_bytes());
+        v
+    }
+
+    fn single_report(tip: bool, in_range: bool, barrel: bool, x: u16, y: u16) -> [u8; 5] {
+        let flags = u8::from(tip) | (u8::from(in_range) << 1) | (u8::from(barrel) << 2);
+        let xb = x.to_le_bytes();
+        let yb = y.to_le_bytes();
+        [flags, xb[0], xb[1], yb[0], yb[1]]
+    }
+
+    fn assert_abs(ev: &Input, ex: f32, ey: f32) {
+        let Input::Absolute { x, y } = *ev else { panic!("expected Absolute, got {ev:?}") };
+        assert!((x - ex).abs() < 0.002 && (y - ey).abs() < 0.002, "got ({x}, {y}), expected ({ex}, {ey})");
+    }
+
+    #[test]
+    fn single_touchscreen_down_drag_lift_hover_and_barrel() {
+        let mut d = dec(&single_touchscreen(0, 4095, 0, 4095));
+        assert_eq!(d.descriptor().classes(), vec![Class::Touch]);
+        assert!(d.decodes_anything(), "Class::Touch must be decoded");
+
+        // Touch down at centre: Absolute FIRST, then primary button down.
+        let ev = run(&mut d, &single_report(true, true, false, 2048, 1024));
+        assert_eq!(ev.len(), 2, "{ev:?}");
+        assert_abs(&ev[0], 2048.0 / 4095.0, 1024.0 / 4095.0);
+        assert_eq!(ev[1], Input::Button { usage: BTN_PRIMARY, down: true });
+
+        // Steady report at same coordinates: deduplicated, nothing emitted.
+        assert_eq!(run(&mut d, &single_report(true, true, false, 2048, 1024)), vec![]);
+
+        // Drag to bottom-right: only Absolute emitted while button stays held.
+        let ev = run(&mut d, &single_report(true, true, false, 4095, 4095));
+        assert_eq!(ev.len(), 1, "{ev:?}");
+        assert_abs(&ev[0], 1.0, 1.0);
+
+        // Lift with zeroed (0, 0) coordinates and in_range=false: releases
+        // primary button WITHOUT jumping cursor back to (0, 0).
+        let ev = run(&mut d, &single_report(false, false, false, 0, 0));
+        assert_eq!(ev, vec![Input::Button { usage: BTN_PRIMARY, down: false }]);
+
+        // Second tap at the exact same coordinates (4095, 4095) must still emit
+        // Absolute before pressing (in case another pointer moved the cursor).
+        let ev = run(&mut d, &single_report(true, true, false, 4095, 4095));
+        assert_eq!(ev.len(), 2, "{ev:?}");
+        assert_abs(&ev[0], 1.0, 1.0);
+        assert_eq!(ev[1], Input::Button { usage: BTN_PRIMARY, down: true });
+
+        // Lift to hover (in_range=true, tip=false) + barrel switch down.
+        let ev = run(&mut d, &single_report(false, true, true, 1024, 2048));
+        assert_eq!(ev.len(), 3, "{ev:?}");
+        assert_abs(&ev[0], 1024.0 / 4095.0, 2048.0 / 4095.0);
+        assert_eq!(ev[1], Input::Button { usage: BTN_PRIMARY, down: false });
+        assert_eq!(ev[2], Input::Button { usage: BTN_SECONDARY, down: true });
+
+        // Leave range: releases barrel switch, no jump to (0, 0).
+        let ev = run(&mut d, &single_report(false, false, false, 0, 0));
+        assert_eq!(ev, vec![Input::Button { usage: BTN_SECONDARY, down: false }]);
+    }
+
+    #[test]
+    fn multi_touchscreen_parallel_tracks_primary_contact() {
+        let mut d = dec(&multi_touchscreen(2, true));
+        assert_eq!(d.descriptor().classes(), vec![Class::Touch]);
+        assert!(d.decodes_anything());
+
+        // Finger 5 lands at (960, 540), count = 1.
+        let mut r = vec![1];
+        r.extend(mt_contact(true, true, true, 5, 960, 540));
+        r.extend(mt_contact(false, false, false, 0, 0, 0));
+        r.extend([0x01, 0x00, 1]);
+        let ev = run(&mut d, &r);
+        assert_eq!(ev.len(), 2, "{ev:?}");
+        assert_abs(&ev[0], 960.0 / 1919.0, 540.0 / 1079.0);
+        assert_eq!(ev[1], Input::Button { usage: BTN_PRIMARY, down: true });
+
+        // Second finger 6 lands at (100, 100) while primary finger 5 drags to (1200, 540)
+        // — even if finger 5 moves to slot 1!
+        let mut r = vec![1];
+        r.extend(mt_contact(true, true, true, 6, 100, 100));
+        r.extend(mt_contact(true, true, true, 5, 1200, 540));
+        r.extend([0x02, 0x00, 2]);
+        let ev = run(&mut d, &r);
+        assert_eq!(ev.len(), 1, "must keep tracking primary id 5, not jump to id 6: {ev:?}");
+        assert_abs(&ev[0], 1200.0 / 1919.0, 540.0 / 1079.0);
+
+        // Primary finger 5 lifts while finger 6 stays down: releases cleanly without teleporting.
+        let mut r = vec![1];
+        r.extend(mt_contact(true, true, true, 6, 100, 100));
+        r.extend(mt_contact(true, false, false, 5, 1200, 540));
+        r.extend([0x03, 0x00, 2]);
+        assert_eq!(run(&mut d, &r), vec![Input::Button { usage: BTN_PRIMARY, down: false }]);
+
+        // Palm (confidence=false) is ignored when idle.
+        let mut r = vec![1];
+        r.extend(mt_contact(false, true, true, 7, 500, 500));
+        r.extend(mt_contact(false, false, false, 0, 0, 0));
+        r.extend([0x04, 0x00, 1]);
+        assert_eq!(run(&mut d, &r), vec![]);
+
+        // New touch down, then Contact Count = 0 releases cleanly.
+        let mut r = vec![1];
+        r.extend(mt_contact(true, true, true, 8, 1919, 0));
+        r.extend(mt_contact(false, false, false, 0, 0, 0));
+        r.extend([0x05, 0x00, 1]);
+        let ev = run(&mut d, &r);
+        assert_eq!(ev.len(), 2, "{ev:?}");
+        assert_abs(&ev[0], 1.0, 0.0);
+        assert_eq!(ev[1], Input::Button { usage: BTN_PRIMARY, down: true });
+
+        let mut r = vec![1];
+        r.extend(mt_contact(false, false, false, 0, 0, 0));
+        r.extend(mt_contact(false, false, false, 0, 0, 0));
+        r.extend([0x06, 0x00, 0]);
+        assert_eq!(run(&mut d, &r), vec![Input::Button { usage: BTN_PRIMARY, down: false }]);
+    }
+
+    #[test]
+    fn multi_touchscreen_hybrid_and_serial_modes() {
+        // Hybrid: 1 Finger slot per report, Contact Count = 2 across two reports.
+        let mut d = dec(&multi_touchscreen(1, true));
+        let mut a = vec![1];
+        a.extend(mt_contact(true, true, true, 1, 960, 540));
+        a.extend([0x01, 0x00, 2]);
+        assert_eq!(run(&mut d, &a), vec![], "waits for continuation report");
+
+        let mut b = vec![1];
+        b.extend(mt_contact(true, true, true, 2, 100, 100));
+        b.extend([0x01, 0x00, 0]);
+        let ev = run(&mut d, &b);
+        assert_eq!(ev.len(), 2, "{ev:?}");
+        assert_abs(&ev[0], 960.0 / 1919.0, 540.0 / 1079.0);
+        assert_eq!(ev[1], Input::Button { usage: BTN_PRIMARY, down: true });
+
+        // Device disappears mid-touch: release_all lifts primary button and resets state.
+        let mut out = Vec::new();
+        d.release_all(&mut out);
+        assert_eq!(out, vec![Input::Button { usage: BTN_PRIMARY, down: false }]);
+
+        // Serial mode: 1 Finger slot, Contact ID, no Contact Count.
+        let mut d = dec(&multi_touchscreen(1, false));
+        let mut s1 = vec![1];
+        s1.extend(mt_contact(true, true, true, 10, 480, 270));
+        s1.extend([0x01, 0x00]);
+        let ev = run(&mut d, &s1);
+        assert_eq!(ev.len(), 2, "{ev:?}");
+        assert_abs(&ev[0], 480.0 / 1919.0, 270.0 / 1079.0);
+        assert_eq!(ev[1], Input::Button { usage: BTN_PRIMARY, down: true });
+
+        // Secondary finger 11 arrives in serial mode: ignored while finger 10 is down.
+        let mut s2 = vec![1];
+        s2.extend(mt_contact(true, true, true, 11, 1800, 900));
+        s2.extend([0x02, 0x00]);
+        assert_eq!(run(&mut d, &s2), vec![]);
+
+        // Primary finger 10 lifts: releases cleanly.
+        let mut s3 = vec![1];
+        s3.extend(mt_contact(true, false, false, 10, 480, 270));
+        s3.extend([0x03, 0x00]);
+        assert_eq!(run(&mut d, &s3), vec![Input::Button { usage: BTN_PRIMARY, down: false }]);
+    }
+
+    #[test]
+    fn hostile_and_malformed_touchscreens_never_panic() {
+        // 1. logical_max == logical_min (both 0, and both 500) and inverted range (max < min).
+        for (xmin, xmax, ymin, ymax) in [(0, 0, 0, 4095), (500, 500, 500, 500), (1000, 100, 0, 4095)] {
+            let mut d = dec(&single_touchscreen(xmin, xmax, ymin, ymax));
+            assert!(d.decodes_anything());
+            assert_eq!(run(&mut d, &single_report(true, true, false, 500, 500)), vec![]);
+            assert_eq!(run(&mut d, &single_report(false, false, false, 0, 0)), vec![]);
+        }
+
+        // 2. Zero-width report (Report Size = 0 / constant-only touchscreen).
+        let mut zero_width = Vec::new();
+        item(&mut zero_width, 0x04, 0x0d);
+        item(&mut zero_width, 0x08, 0x04);
+        item(&mut zero_width, 0xa0, 1);
+        item(&mut zero_width, 0x74, 0); // Report Size 0
+        item(&mut zero_width, 0x94, 0); // Report Count 0
+        item(&mut zero_width, 0x08, 0x42);
+        item(&mut zero_width, 0x80, 2);
+        zero_width.push(0xc0);
+        let mut d = dec(&zero_width);
+        assert_eq!(d.descriptor().classes(), vec![Class::Touch]);
+        assert!(d.decodes_anything());
+        assert_eq!(run(&mut d, &[]), vec![]);
+        assert_eq!(run(&mut d, &[0xff, 0xff, 0xff]), vec![]);
+
+        // 3. Missing Tip Switch (Touch Screen with only X and Y).
+        let mut no_tip = Vec::new();
+        item(&mut no_tip, 0x04, 0x0d);
+        item(&mut no_tip, 0x08, 0x04);
+        item(&mut no_tip, 0xa0, 1);
+        item(&mut no_tip, 0x04, 0x01);
+        item(&mut no_tip, 0x14, 0);
+        item(&mut no_tip, 0x24, 4095);
+        item(&mut no_tip, 0x74, 16);
+        item(&mut no_tip, 0x94, 1);
+        item(&mut no_tip, 0x08, 0x30);
+        item(&mut no_tip, 0x80, 2);
+        item(&mut no_tip, 0x08, 0x31);
+        item(&mut no_tip, 0x80, 2);
+        no_tip.push(0xc0);
+        let mut d = dec(&no_tip);
+        assert_eq!(d.descriptor().classes(), vec![Class::Touch]);
+        assert_eq!(run(&mut d, &[0x00, 0x08, 0x00, 0x04]), vec![], "missing Tip Switch is ignored");
+
+        // 4. Truncated reports do not panic and preserve active button state.
+        let mut d = dec(&single_touchscreen(0, 4095, 0, 4095));
+        let ev = run(&mut d, &single_report(true, true, false, 1000, 2000));
+        assert_eq!(ev.len(), 2);
+        for truncated in [&[][..], &[0x03][..], &[0x03, 0x00][..], &[0x03, 0x00, 0x01, 0x02][..]] {
+            assert_eq!(run(&mut d, truncated), vec![], "truncated report must not emit or release");
+        }
+        // Valid lift afterward still releases cleanly.
+        assert_eq!(run(&mut d, &single_report(false, false, false, 0, 0)), vec![Input::Button { usage: BTN_PRIMARY, down: false }]);
+
+        // 5. Hostile oversized Contact Count (255) on a 1-slot descriptor stays bounded.
+        let mut d = dec(&multi_touchscreen(1, true));
+        let mut bad_count = vec![1];
+        bad_count.extend(mt_contact(true, true, true, 1, 500, 500));
+        bad_count.extend([0x00, 0x00, 0xff]);
+        let _ = run(&mut d, &bad_count);
+        assert!(d.screen[0].expect <= MAX_TOUCH_CONTACTS);
+        assert!(d.screen[0].pending.len() <= MAX_TOUCH_CONTACTS);
+
+        // 6. Direct-in-Application single-touch descriptor (no Finger sub-collection)
+        // with non-zero logical_min (100..=1100).
+        let mut flat = Vec::new();
+        item(&mut flat, 0x04, 0x0d);
+        item(&mut flat, 0x08, 0x04);
+        item(&mut flat, 0xa0, 1);
+        item(&mut flat, 0x14, 0); item(&mut flat, 0x24, 1); item(&mut flat, 0x74, 1); item(&mut flat, 0x94, 1);
+        item(&mut flat, 0x08, 0x42); item(&mut flat, 0x80, 2); // Tip Switch
+        item(&mut flat, 0x94, 7); item(&mut flat, 0x80, 3);
+        item(&mut flat, 0x04, 0x01); item(&mut flat, 0x74, 16); item(&mut flat, 0x94, 1);
+        item(&mut flat, 0x14, 100); item(&mut flat, 0x24, 1100); item(&mut flat, 0x08, 0x30); item(&mut flat, 0x80, 2);
+        item(&mut flat, 0x14, 200); item(&mut flat, 0x24, 1200); item(&mut flat, 0x08, 0x31); item(&mut flat, 0x80, 2);
+        flat.push(0xc0);
+        let mut d = dec(&flat);
+        let ev = run(&mut d, &[1, 0x58, 0x02, 0xbc, 0x02]); // x=600 -> 0.5, y=700 -> 0.5
+        assert_eq!(ev.len(), 2, "{ev:?}");
+        assert_abs(&ev[0], 0.5, 0.5);
+        assert_eq!(ev[1], Input::Button { usage: BTN_PRIMARY, down: true });
     }
 }
