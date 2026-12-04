@@ -57,7 +57,11 @@ pub fn recv_frame(sock: &UnixStream) -> io::Result<Option<(Vec<u8>, Vec<OwnedFd>
         msg.msg_iovlen = 1;
         msg.msg_control = cmsgbuf.as_mut_ptr() as *mut _;
         msg.msg_controllen = cmsgbuf.len() as _;
-        let n = libc::recvmsg(sock.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC);
+        #[cfg(not(target_os = "macos"))]
+        let flags = libc::MSG_CMSG_CLOEXEC;
+        #[cfg(target_os = "macos")]
+        let flags = 0;
+        let n = libc::recvmsg(sock.as_raw_fd(), &mut msg, flags);
         if n < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -67,7 +71,15 @@ pub fn recv_frame(sock: &UnixStream) -> io::Result<Option<(Vec<u8>, Vec<OwnedFd>
                 let data = libc::CMSG_DATA(c) as *const RawFd;
                 let count = ((*c).cmsg_len as usize - (data as usize - c as usize)) / std::mem::size_of::<RawFd>();
                 for i in 0..count {
-                    fds.push(OwnedFd::from_raw_fd(*data.add(i)));
+                    let rfd = *data.add(i);
+                    #[cfg(target_os = "macos")]
+                    {
+                        let cur = libc::fcntl(rfd, libc::F_GETFD);
+                        if cur >= 0 {
+                            let _ = libc::fcntl(rfd, libc::F_SETFD, cur | libc::FD_CLOEXEC);
+                        }
+                    }
+                    fds.push(OwnedFd::from_raw_fd(rfd));
                 }
             }
             c = libc::CMSG_NXTHDR(&msg, c);
@@ -92,6 +104,35 @@ pub fn recv_frame(sock: &UnixStream) -> io::Result<Option<(Vec<u8>, Vec<OwnedFd>
 
 /// An anonymous shared-memory object of `len` bytes.
 pub fn shm_anon(len: usize) -> io::Result<OwnedFd> {
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut tries = 0;
+        let (file, path) = loop {
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!("atrium-player-shm-{}-{ns}-{seq}", std::process::id()));
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&p)
+            {
+                Ok(f) => break (f, p),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && tries < 16 => tries += 1,
+                Err(e) => return Err(e),
+            }
+        };
+        let _ = std::fs::remove_file(&path);
+        file.set_len(len as u64)?;
+        Ok(OwnedFd::from(file))
+    }
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     // SAFETY: plain syscalls; the descriptor is owned on success.
     unsafe {
         #[cfg(target_os = "linux")]
@@ -206,11 +247,18 @@ pub unsafe fn adopt(fd: RawFd) -> OwnedFd {
 
 /// Cap the process's address space (worker setup, before the sandbox).
 pub fn limit_resources(bytes: u64) -> io::Result<()> {
-    let r = libc::rlimit { rlim_cur: bytes as _, rlim_max: bytes as _ };
-    // SAFETY: plain syscall.
-    if unsafe { libc::setrlimit(libc::RLIMIT_AS, &r) } != 0 {
-        return Err(io::Error::last_os_error());
+    // macOS maps a multi-gigabyte dyld shared cache into every process, so
+    // `RLIMIT_AS` below current virtual size fails with EINVAL on dev hosts.
+    #[cfg(not(target_os = "macos"))]
+    {
+        let r = libc::rlimit { rlim_cur: bytes as _, rlim_max: bytes as _ };
+        // SAFETY: plain syscall.
+        if unsafe { libc::setrlimit(libc::RLIMIT_AS, &r) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
     }
+    #[cfg(target_os = "macos")]
+    let _ = bytes;
     // Capsicum allows fork(): a child stays in capability mode, but could
     // still spin up processes. No new processes at all, then. FreeBSD
     // counts processes, not threads, against this, so the decoders' threads
@@ -256,7 +304,16 @@ pub fn probe_sandbox() -> u32 {
         } else {
             libc::close(fd);
         }
+        #[cfg(not(target_os = "macos"))]
         let s = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        #[cfg(target_os = "macos")]
+        let s = {
+            let s = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+            if s >= 0 {
+                let _ = libc::fcntl(s, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            s
+        };
         if s < 0 {
             refused |= 2;
         } else {

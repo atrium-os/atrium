@@ -54,6 +54,11 @@ pub trait Host {
     fn can_pip(&self) -> bool {
         false
     }
+    /// Whether the player is embedded inside a parent app via Limen (`--limen`).
+    /// Embedded players keep controls minimal (no standalone top title/info HUD).
+    fn is_embedded(&self) -> bool {
+        false
+    }
     /// Ask for PiP (`on`) or to go back; `aspect` is the video's.
     /// Answered with `HostEvent::Pip`; false if refused here.
     fn pip(&mut self, _on: bool, _aspect: [u32; 2]) -> bool {
@@ -133,6 +138,10 @@ impl Host for LimenHost {
     }
 
     fn can_pip(&self) -> bool {
+        true
+    }
+
+    fn is_embedded(&self) -> bool {
         true
     }
 
@@ -231,10 +240,14 @@ fn limen_code(c: u32) -> u16 {
 
 impl<H: Host> App<H> {
     /// `size` is the window's in points, as created.
-    pub fn new(host: H, conn: Connection, window: u32, size: (u32, u32), opts: Options) -> Self {
+    pub fn new(host: H, mut conn: Connection, window: u32, size: (u32, u32), opts: Options) -> Self {
         let k = conn.window_scale(window);
         let mut controls = Controls::new(size);
         controls.scale = k;
+        controls.embedded = host.is_embedded();
+        if let Ok(appearance) = conn.appearance() {
+            controls.theme = pergola::window::theme_for(&appearance);
+        }
         // The video layer is placed in the buffer's device pixels.
         let buffer = ((size.0 as f32 * k).round() as u32, (size.1 as f32 * k).round() as u32);
         App {
@@ -365,6 +378,7 @@ impl<H: Host> App<H> {
             return;
         }
         self.rate = rate;
+        self.controls.rate = rate;
         if let Some(a) = self.audio.as_mut() {
             a.set_rate(rate);
         }
@@ -463,6 +477,7 @@ impl<H: Host> App<H> {
                     TextChoice::InBand => Subtitles::InBand,
                     TextChoice::Page(id) => Subtitles::Page(id),
                 };
+                self.controls.subtitles_on = self.subtitles != Subtitles::None;
                 if let Some(p) = self.player.as_mut() {
                     p.set_subtitles(self.subtitles);
                 }
@@ -513,8 +528,10 @@ impl<H: Host> App<H> {
             ToChild::SeekTo { request, secs } => self.seek_request(secs, false, Some(request)),
             ToChild::Seek { secs } => self.seek(secs, false),
             ToChild::SetVolume { volume } => {
-                self.volume = volume;
+                self.volume = volume.clamp(0.0, 1.0);
                 self.muted = false;
+                self.controls.volume = self.volume;
+                self.controls.muted = false;
                 self.apply_volume();
             }
             ToChild::MediaMetadata { title, artist, album } => self.media_metadata = (title, artist, album),
@@ -636,10 +653,14 @@ impl<H: Host> App<H> {
             PlayerEvent::VideoTrack { width, height, bit_depth } => {
                 self.video = Some((width, height));
                 self.controls.pip_button = self.host.can_pip() && width > 0 && height > 0;
+                self.controls.media_info.video_size = Some((width, height));
+                self.controls.media_info.bit_depth = bit_depth;
                 println!("video-track {width}x{height} {bit_depth}-bit");
             }
             PlayerEvent::AudioTrack { rate, channels } => {
                 self.audio_format = Some((rate, channels));
+                self.controls.media_info.audio_rate = Some(rate);
+                self.controls.media_info.audio_channels = channels;
                 if self.audio.is_none() { self.open_audio(); }
             }
             PlayerEvent::Sandboxed(_) | PlayerEvent::Probe { .. } | PlayerEvent::Restarted => {}
@@ -733,6 +754,8 @@ impl<H: Host> App<H> {
         if self.last_counts.elapsed() >= Duration::from_millis(250) {
             let stats = &self.sink().stats;
             let counts = (stats.presented, stats.dropped);
+            self.controls.media_info.presented = counts.0;
+            self.controls.media_info.dropped = counts.1;
             if counts != self.reported_counts {
                 self.host.emit(ToParent::FrameCounts { presented: counts.0, dropped: counts.1 });
                 self.reported_counts = counts;
@@ -781,6 +804,19 @@ impl<H: Host> App<H> {
                 self.controls.subtitles = now;
             }
         }
+        let display_title = if !self.media_metadata.0.is_empty() {
+            &self.media_metadata.0
+        } else {
+            &self.session_name
+        };
+        if self.controls.title != *display_title {
+            self.controls.title.clear();
+            self.controls.title.push_str(display_title);
+        }
+        self.controls.volume = self.volume;
+        self.controls.muted = self.muted;
+        self.controls.rate = self.rate;
+        self.controls.subtitles_on = self.subtitles != Subtitles::None;
         let mut c = std::mem::replace(&mut self.controls, Controls::new((0, 0)));
         let r = c.draw(&mut self.sink().conn);
         self.controls = c;
@@ -796,11 +832,16 @@ impl<H: Host> App<H> {
                 }
                 None
             }
-            Event::PointerMotion { .. } => {
-                self.controls.poke();
+            Event::Appearance(a) => {
+                self.controls.theme = pergola::window::theme_for(&a);
                 None
             }
+            Event::PointerMotion { x, y, .. } => self.controls.motion(x, y),
             Event::PointerButton { x, y, button: 1, pressed: true, .. } => self.controls.press(x, y),
+            Event::PointerButton { button: 1, pressed: false, .. } => {
+                self.controls.release();
+                None
+            }
             // A held key repeats only for steps and volume, not toggles.
             Event::Key { hid_usage, pressed: true, modifiers, repeat, .. }
                 if !repeat || crate::controls::repeats(hid_usage) => self.controls.key(hid_usage, modifiers),
@@ -819,11 +860,22 @@ impl<H: Host> App<H> {
             Some(Action::Volume(d)) => {
                 self.volume = (self.volume + d).clamp(0.0, 1.0);
                 self.muted = false;
+                self.controls.volume = self.volume;
+                self.controls.muted = false;
+                self.apply_volume();
+                self.host.emit(ToParent::Volume { volume: self.volume, muted: self.muted });
+            }
+            Some(Action::SetVolume(v)) => {
+                self.volume = v.clamp(0.0, 1.0);
+                self.muted = false;
+                self.controls.volume = self.volume;
+                self.controls.muted = false;
                 self.apply_volume();
                 self.host.emit(ToParent::Volume { volume: self.volume, muted: self.muted });
             }
             Some(Action::ToggleMute) => {
                 self.muted = !self.muted;
+                self.controls.muted = self.muted;
                 self.apply_volume();
                 self.host.emit(ToParent::Volume { volume: self.volume, muted: self.muted });
             }
@@ -834,14 +886,23 @@ impl<H: Host> App<H> {
                     self.subtitles_were = self.subtitles;
                     self.subtitles = Subtitles::None;
                 }
+                self.controls.subtitles_on = self.subtitles != Subtitles::None;
                 if let Some(p) = self.player.as_mut() {
                     p.set_subtitles(self.subtitles);
                 }
             }
+            Some(Action::SetRate(r)) => {
+                self.set_rate(r);
+            }
             // Only what the page said it handles.
             Some(Action::PageAction(a)) if self.page_actions & a != 0 => self.host.emit(ToParent::Action { action: a }),
             Some(Action::TogglePip) => self.request_pip(!self.pip),
-            Some(Action::PageAction(_)) | None => {}
+            Some(Action::ToggleFullscreen) => {
+                let fill = !self.sink().fill_frame;
+                self.sink().set_fill_frame(fill);
+                self.controls.fullscreen = fill;
+            }
+            Some(Action::ToggleInfo) | Some(Action::PageAction(_)) | None => {}
         }
     }
 }

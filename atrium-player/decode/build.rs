@@ -7,6 +7,13 @@ fn main() {
     for lib in ["dav1d", "vpx", "opus", "vorbis", "ogg"] {
         let l = pkg_config::Config::new().probe(lib).unwrap_or_else(|e| panic!("{lib}: {e}"));
         for p in l.include_paths {
+            // Homebrew's opus.pc reports `.../include/opus`, while shim/opus.c
+            // includes `<opus/opus_multistream.h>`. Include the parent too.
+            if p.file_name().is_some_and(|n| n == "opus") {
+                if let Some(parent) = p.parent() {
+                    cc.include(parent);
+                }
+            }
             cc.include(p);
         }
     }

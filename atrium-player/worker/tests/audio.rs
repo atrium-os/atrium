@@ -80,7 +80,14 @@ fn fake_choragus(tag: &str) -> (String, Arc<Mutex<Heard>>) {
                         let frames = params.ring_frames();
                         let prod = Ring::create(&name, frames, params.channels as u64).unwrap();
                         let cons = Ring::open(&name, false).unwrap();
-                        let fd = std::fs::OpenOptions::new().read(true).write(true).open(format!("/dev/shm{name}")).unwrap();
+                        let cname = std::ffi::CString::new(name.as_str()).unwrap();
+                        // SAFETY: shm_open on the POSIX shm object just created by Ring::create; owned fd on >= 0.
+                        let fd = unsafe {
+                            use std::os::fd::{FromRawFd, OwnedFd};
+                            let raw = libc::shm_open(cname.as_ptr(), libc::O_RDWR, 0);
+                            assert!(raw >= 0, "shm_open({name}): {}", std::io::Error::last_os_error());
+                            OwnedFd::from_raw_fd(raw)
+                        };
                         wire::send(&mut c, &ToApp::Opened { tag: t, stream: 1, ring_frames: frames, latency_ns: LATENCY_NS as u64 }).unwrap();
                         lyra_protocol::fdpass::send_fd(c.as_raw_fd(), fd.as_raw_fd()).unwrap();
                         let (w, cfd) = clock::create().unwrap();

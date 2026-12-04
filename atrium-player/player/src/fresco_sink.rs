@@ -79,13 +79,40 @@ pub struct FrescoSink {
     released: Vec<u32>,
     /// The layer's source size, to place it again on a resize.
     src: Option<(u32, u32)>,
+    /// Fit video inside the window (`false`, letterboxed) or fill/cover it (`true`).
+    pub fill_frame: bool,
     pub stats: Stats,
     pub closed: bool,
 }
 
 impl FrescoSink {
     pub fn new(conn: Connection, window: u32, win_size: (u32, u32)) -> Self {
-        FrescoSink { conn, window, win_size, layer: None, clock: Clock::new(60_000_000), seq: 0, asked: HashMap::new(), released: Vec::new(), src: None, stats: Stats::default(), closed: false }
+        FrescoSink {
+            conn,
+            window,
+            win_size,
+            layer: None,
+            clock: Clock::new(60_000_000),
+            seq: 0,
+            asked: HashMap::new(),
+            released: Vec::new(),
+            src: None,
+            fill_frame: false,
+            stats: Stats::default(),
+            closed: false,
+        }
+    }
+
+    /// Switch between letterbox fit (`false`) and edge-to-edge cover (`true`).
+    pub fn set_fill_frame(&mut self, fill: bool) {
+        if self.fill_frame == fill {
+            return;
+        }
+        self.fill_frame = fill;
+        if let (Some(layer), Some((w, h))) = (self.layer, self.src) {
+            let rect = self.letterbox(w, h);
+            let _ = self.conn.video_layer_place(layer, Some(rect));
+        }
     }
 
     /// Read Fresco's events; returns the buffers given back, and the events
@@ -126,13 +153,25 @@ impl FrescoSink {
         Ok((std::mem::take(&mut self.released), other))
     }
 
-    /// The layer's rect in the window: the video scaled to fit, centred.
+    /// The layer's rect in the window: scaled to fit (letterboxed) or fill
+    /// (cover) depending on `fill_frame`, centred.
     pub fn letterbox(&self, w: u32, h: u32) -> [f32; 4] {
-        let (ww, wh) = (self.win_size.0 as f32, self.win_size.1 as f32);
-        let s = (ww / w as f32).min(wh / h as f32);
-        let (vw, vh) = (w as f32 * s, h as f32 * s);
-        [(ww - vw) / 2.0, (wh - vh) / 2.0, vw, vh]
+        place_rect(self.win_size, w, h, self.fill_frame)
     }
+}
+
+/// Pure video-layer placement geometry: fit (`fill_frame == false`, letterbox)
+/// or cover (`fill_frame == true`, centered crop-to-fill).
+pub fn place_rect(win_size: (u32, u32), w: u32, h: u32, fill_frame: bool) -> [f32; 4] {
+    if w == 0 || h == 0 {
+        return [0.0, 0.0, win_size.0 as f32, win_size.1 as f32];
+    }
+    let (ww, wh) = (win_size.0 as f32, win_size.1 as f32);
+    let sx = ww / w as f32;
+    let sy = wh / h as f32;
+    let s = if fill_frame { sx.max(sy) } else { sx.min(sy) };
+    let (vw, vh) = (w as f32 * s, h as f32 * s);
+    [(ww - vw) / 2.0, (wh - vh) / 2.0, vw, vh]
 }
 
 impl Sink for FrescoSink {
@@ -245,5 +284,16 @@ mod color_tests {
         // Mastering data on SDR content is dropped; full range is kept.
         let l = layer_color(1, &Color { range: 2, hdr: Some(Default::default()), ..Color::default() }, 1080);
         assert_eq!((l.range, l.hdr), (range::FULL, None));
+    }
+
+    #[test]
+    fn letterbox_fit_vs_fill_scales_correctly() {
+        let fit = place_rect((1000, 1000), 1920, 1080, false);
+        assert!((fit[0]).abs() < 1e-3 && (fit[1] - 218.75).abs() < 1e-2);
+        assert!((fit[2] - 1000.0).abs() < 1e-3 && (fit[3] - 562.5).abs() < 1e-2);
+
+        let fill = place_rect((1000, 1000), 1920, 1080, true);
+        assert!(fill[0] < -380.0 && fill[1].abs() < 1e-3);
+        assert!(fill[2] > 1777.0 && (fill[3] - 1000.0).abs() < 1e-3);
     }
 }
