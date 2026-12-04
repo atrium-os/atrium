@@ -1,5 +1,6 @@
-//! `atrium-oobe` — Atrium OS First-Boot OOBE, 15 s Trusted GPU Trial Sheet,
-//! and RC-Stage GPU Boot Decision CLI (`docs/spec/conditor.md` §4.3 & §6.2).
+//! `atrium-oobe` — Atrium OS First-Boot OOBE, Headless Sealing & Recovery CLI,
+//! 15 s Trusted GPU Trial Sheet, and RC-Stage GPU Boot Decision CLI
+//! (`docs/spec/conditor.md` §4.3 & §6.2).
 
 pub mod boot_decide;
 pub mod cli;
@@ -31,10 +32,11 @@ mod tests {
     use pergola::widgets::{phosphor, Check};
 
     use crate::boot_decide::{format_boot_decision, run_gpu_boot_decide};
-    use crate::cli::{parse_args, CliError, Command};
+    use crate::cli::{parse_args, CliError, Command, USAGE};
     use crate::first_boot::{
-        build_first_boot_app, first_boot_layout, validate_passcode, DefaultRecoveryHooks,
-        DemoEnrollmentBackend, OobeStep, PasscodeStrength,
+        build_first_boot_app, first_boot_layout, read_secret_file, run_first_boot_cli,
+        run_recover_cli, validate_passcode, DefaultRecoveryHooks, DemoEnrollmentBackend, OobeStep,
+        PasscodeStrength, MAX_PASSCODE_LEN, MAX_RECOVERY_FILE_BYTES,
     };
     use crate::gpu_trial_sheet::{
         build_gpu_trial_app, sheet_layout, DemoGpuTrialBackend, GpuTrialOutcome,
@@ -781,6 +783,368 @@ cross_persona_crossing = false
             std::fs::read_to_string(&marker).unwrap().trim(),
             "FRESCOD_SCANOUT=bootfb"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    // 5. Headless First-Boot Sealing (--first-boot-cli) & Recovery (--recover-cli)
+    // ────────────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn cli_parses_headless_first_boot_and_recover_modes_and_rejects_bad_flags() {
+        assert!(USAGE.contains("--first-boot-cli"));
+        assert!(USAGE.contains("--recover-cli"));
+
+        assert_eq!(
+            parse_args([
+                "--first-boot-cli",
+                "--oobe-file",
+                "/var/db/atrium/oobe-pending.toml",
+                "--passcode-file",
+                "/tmp/pass",
+                "--recovery-out",
+                "/tmp/rec",
+            ])
+            .unwrap(),
+            Command::FirstBootCli {
+                oobe_file: PathBuf::from("/var/db/atrium/oobe-pending.toml"),
+                passcode_file: PathBuf::from("/tmp/pass"),
+                recovery_out: Some(PathBuf::from("/tmp/rec")),
+                demo: false,
+            }
+        );
+
+        assert_eq!(
+            parse_args([
+                "--first-boot-cli",
+                "--oobe-file",
+                "/tmp/oobe.toml",
+                "--passcode-file",
+                "/tmp/pass",
+                "--demo",
+            ])
+            .unwrap(),
+            Command::FirstBootCli {
+                oobe_file: PathBuf::from("/tmp/oobe.toml"),
+                passcode_file: PathBuf::from("/tmp/pass"),
+                recovery_out: None,
+                demo: true,
+            }
+        );
+
+        assert_eq!(
+            parse_args([
+                "--recover-cli",
+                "--user",
+                "alice",
+                "--recovery-file",
+                "/tmp/rec",
+                "--new-passcode-file",
+                "/tmp/newpass",
+            ])
+            .unwrap(),
+            Command::RecoverCli {
+                user: "alice".into(),
+                recovery_file: PathBuf::from("/tmp/rec"),
+                new_passcode_file: PathBuf::from("/tmp/newpass"),
+                demo: false,
+            }
+        );
+
+        // Missing required flags rejected.
+        assert_eq!(
+            parse_args(["--first-boot-cli", "--passcode-file", "/tmp/p"]),
+            Err(CliError::MissingRequiredFlag("--oobe-file"))
+        );
+        assert_eq!(
+            parse_args(["--first-boot-cli", "--oobe-file", "/tmp/o"]),
+            Err(CliError::MissingRequiredFlag("--passcode-file"))
+        );
+        assert_eq!(
+            parse_args([
+                "--recover-cli",
+                "--recovery-file",
+                "/tmp/r",
+                "--new-passcode-file",
+                "/tmp/p"
+            ]),
+            Err(CliError::MissingRequiredFlag("--user"))
+        );
+        assert_eq!(
+            parse_args([
+                "--recover-cli",
+                "--user",
+                "alice",
+                "--new-passcode-file",
+                "/tmp/p"
+            ]),
+            Err(CliError::MissingRequiredFlag("--recovery-file"))
+        );
+        assert_eq!(
+            parse_args([
+                "--recover-cli",
+                "--user",
+                "alice",
+                "--recovery-file",
+                "/tmp/r"
+            ]),
+            Err(CliError::MissingRequiredFlag("--new-passcode-file"))
+        );
+
+        // Conflicting modes rejected.
+        assert_eq!(
+            parse_args(["--first-boot-cli", "--recover-cli"]),
+            Err(CliError::ConflictingModes)
+        );
+        assert_eq!(
+            parse_args(["--first-boot", "--first-boot-cli"]),
+            Err(CliError::ConflictingModes)
+        );
+
+        // Cross-mode flags rejected.
+        assert_eq!(
+            parse_args([
+                "--first-boot-cli",
+                "--oobe-file",
+                "/tmp/o",
+                "--passcode-file",
+                "/tmp/p",
+                "--user",
+                "alice"
+            ]),
+            Err(CliError::FlagNotAllowedForMode("--user"))
+        );
+        assert_eq!(
+            parse_args([
+                "--recover-cli",
+                "--user",
+                "alice",
+                "--recovery-file",
+                "/tmp/r",
+                "--new-passcode-file",
+                "/tmp/p",
+                "--recovery-out",
+                "/tmp/out"
+            ]),
+            Err(CliError::FlagNotAllowedForMode("--recovery-out"))
+        );
+        assert_eq!(
+            parse_args(["--first-boot", "--passcode-file", "/tmp/p"]),
+            Err(CliError::FlagNotAllowedForMode("--passcode-file"))
+        );
+
+        // Invalid username tokens & inline passcodes rejected.
+        assert!(matches!(
+            parse_args([
+                "--recover-cli",
+                "--user",
+                "ROOT",
+                "--recovery-file",
+                "/tmp/r",
+                "--new-passcode-file",
+                "/tmp/p"
+            ]),
+            Err(CliError::InvalidUser(_))
+        ));
+        assert!(matches!(
+            parse_args([
+                "--recover-cli",
+                "--user",
+                "../evil",
+                "--recovery-file",
+                "/tmp/r",
+                "--new-passcode-file",
+                "/tmp/p"
+            ]),
+            Err(CliError::InvalidUser(_))
+        ));
+        assert!(matches!(
+            parse_args(["--first-boot-cli", "--passcode", "secret-on-argv"]),
+            Err(CliError::UnknownFlag(_))
+        ));
+    }
+
+    #[test]
+    fn read_secret_file_enforces_nofollow_regular_mode_bounds_and_newline_trim() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("secret-file");
+
+        // 1. Valid 0600 file with CRLF trims at most one trailing \r\n.
+        let p_ok = dir.join("pass.txt");
+        std::fs::write(&p_ok, b"Atrium-Pass-2026!\r\n").unwrap();
+        std::fs::set_permissions(&p_ok, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            read_secret_file(&p_ok, MAX_PASSCODE_LEN, true).unwrap(),
+            "Atrium-Pass-2026!"
+        );
+
+        // 2. Stricter 0400 mode is allowed.
+        let p_ro = dir.join("pass-ro.txt");
+        std::fs::write(&p_ro, b"Atrium-Pass-2026!\n").unwrap();
+        std::fs::set_permissions(&p_ro, std::fs::Permissions::from_mode(0o400)).unwrap();
+        assert_eq!(
+            read_secret_file(&p_ro, MAX_PASSCODE_LEN, true).unwrap(),
+            "Atrium-Pass-2026!"
+        );
+
+        // 3. Double newline trims only ONE trailing newline.
+        let p_double_nl = dir.join("pass-2nl.txt");
+        std::fs::write(&p_double_nl, b"Atrium-Pass-2026!\n\n").unwrap();
+        std::fs::set_permissions(&p_double_nl, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            read_secret_file(&p_double_nl, MAX_PASSCODE_LEN, true).unwrap(),
+            "Atrium-Pass-2026!\n"
+        );
+
+        // 4. World-readable 0644 and group-readable 0640 refused when require_private_mode=true.
+        let p_world = dir.join("pass-0644.txt");
+        std::fs::write(&p_world, b"Atrium-Pass-2026!\n").unwrap();
+        std::fs::set_permissions(&p_world, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_secret_file(&p_world, MAX_PASSCODE_LEN, true).is_err());
+        // Allowed when require_private_mode=false (e.g. recovery code file).
+        assert_eq!(
+            read_secret_file(&p_world, MAX_RECOVERY_FILE_BYTES, false).unwrap(),
+            "Atrium-Pass-2026!"
+        );
+
+        let p_group = dir.join("pass-0640.txt");
+        std::fs::write(&p_group, b"Atrium-Pass-2026!\n").unwrap();
+        std::fs::set_permissions(&p_group, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(read_secret_file(&p_group, MAX_PASSCODE_LEN, true).is_err());
+
+        // 5. Symlink refused regardless of require_private_mode (O_NOFOLLOW).
+        let link = dir.join("pass-link.txt");
+        std::os::unix::fs::symlink(&p_ok, &link).unwrap();
+        assert!(read_secret_file(&link, MAX_PASSCODE_LEN, true).is_err());
+        assert!(read_secret_file(&link, MAX_RECOVERY_FILE_BYTES, false).is_err());
+
+        // 6. Directory refused (not S_IFREG).
+        assert!(read_secret_file(&dir, MAX_PASSCODE_LEN, false).is_err());
+
+        // 7. Oversized file refused.
+        let p_big = dir.join("pass-big.txt");
+        std::fs::write(&p_big, vec![b'A'; MAX_PASSCODE_LEN + 1]).unwrap();
+        std::fs::set_permissions(&p_big, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read_secret_file(&p_big, MAX_PASSCODE_LEN, true).is_err());
+
+        // 8. Non-UTF-8 refused.
+        let p_bin = dir.join("pass-bin.txt");
+        std::fs::write(&p_bin, [0xffu8, 0xfe, 0xfd]).unwrap();
+        std::fs::set_permissions(&p_bin, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read_secret_file(&p_bin, MAX_PASSCODE_LEN, true).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn headless_first_boot_cli_and_recover_cli_end_to_end() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("headless-cli-e2e");
+        let oobe_path = dir.join("oobe-pending.toml");
+        let oobe_toml = "schema = 1\nusername = \"alice\"\nfull_name = \"Alice\"\ntpm_tier_detected = \"M\"\n";
+        std::fs::write(&oobe_path, oobe_toml).unwrap();
+
+        let pass_ok = dir.join("pass1.txt");
+        std::fs::write(&pass_ok, b"Atrium-Vault-2026!\n").unwrap();
+        std::fs::set_permissions(&pass_ok, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let pass_bad_mode = dir.join("pass-0644.txt");
+        std::fs::write(&pass_bad_mode, b"Atrium-Vault-2026!\n").unwrap();
+        std::fs::set_permissions(&pass_bad_mode, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let pass_short = dir.join("pass-short.txt");
+        std::fs::write(&pass_short, b"short\n").unwrap();
+        std::fs::set_permissions(&pass_short, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let pass_link = dir.join("pass-link.txt");
+        std::os::unix::fs::symlink(&pass_ok, &pass_link).unwrap();
+
+        let rec_out = dir.join("recovery.txt");
+        let backend = DemoEnrollmentBackend::new();
+
+        // Fail closed on 0644 passcode, symlink passcode, and <8-char passcode;
+        // none of these may seal the vault or delete oobe-pending.toml.
+        assert!(run_first_boot_cli(&oobe_path, &pass_bad_mode, Some(&rec_out), &backend).is_err());
+        assert!(run_first_boot_cli(&oobe_path, &pass_link, Some(&rec_out), &backend).is_err());
+        assert!(run_first_boot_cli(&oobe_path, &pass_short, Some(&rec_out), &backend).is_err());
+        assert!(backend.record().is_none());
+        assert!(oobe_path.exists());
+        assert!(!rec_out.exists());
+
+        // Fail closed if recovery_out already exists (must not overwrite or seal).
+        let existing_out = dir.join("existing.txt");
+        std::fs::write(&existing_out, b"sentinel").unwrap();
+        assert!(run_first_boot_cli(&oobe_path, &pass_ok, Some(&existing_out), &backend).is_err());
+        assert_eq!(std::fs::read(&existing_out).unwrap(), b"sentinel");
+        assert!(backend.record().is_none());
+        assert!(oobe_path.exists());
+
+        // Happy path: run_first_boot_cli seals vault, writes 0600 recovery file, removes oobe-pending.toml.
+        run_first_boot_cli(&oobe_path, &pass_ok, Some(&rec_out), &backend).unwrap();
+        assert!(!oobe_path.exists(), "oobe-pending.toml must be removed");
+        assert!(rec_out.is_file(), "recovery output file must be created");
+        let rec_mode = std::fs::metadata(&rec_out).unwrap().mode() & 0o777;
+        assert_eq!(rec_mode, 0o600, "recovery output file must be mode 0600");
+
+        let rec_text = std::fs::read_to_string(&rec_out).unwrap();
+        assert!(rec_text.ends_with('\n'));
+        let rec_code = rec_text.trim_end_matches('\n');
+        assert_eq!(rec_code.len(), 35, "6x5 Crockford code with hyphens is 35 chars");
+        assert!(decode_recovery_code(rec_code).is_ok());
+
+        let seal_rec = backend.record().expect("seal_vault must be called");
+        assert_eq!(seal_rec.username, "alice");
+        assert_eq!(seal_rec.passcode_len, "Atrium-Vault-2026!".len());
+        assert!(seal_rec.recovery_code_valid);
+        assert_eq!(seal_rec.derived_key_len, 32);
+
+        // Prepare new passcode files for run_recover_cli.
+        let new_pass_ok = dir.join("pass2.txt");
+        std::fs::write(&new_pass_ok, b"Rotated-Vault-2026!\r\n").unwrap();
+        std::fs::set_permissions(&new_pass_ok, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Corrupt recovery code (flip first character) must fail closed.
+        let mut corrupt_chars: Vec<char> = rec_code.chars().collect();
+        corrupt_chars[0] = if corrupt_chars[0] == '0' { '1' } else { '0' };
+        let corrupt_code: String = corrupt_chars.into_iter().collect();
+        let corrupt_rec_file = dir.join("corrupt-recovery.txt");
+        std::fs::write(&corrupt_rec_file, format!("{corrupt_code}\n")).unwrap();
+        assert!(run_recover_cli("alice", &corrupt_rec_file, &new_pass_ok, &backend).is_err());
+        assert!(backend.recover_record().is_none());
+
+        // Different valid-checksum recovery code (wrong secret) must fail closed against sealed vault.
+        let other_code = RecoverySecret::generate().unwrap().encode_code();
+        let other_rec_file = dir.join("other-recovery.txt");
+        std::fs::write(&other_rec_file, format!("{}\n", other_code.as_str())).unwrap();
+        assert!(run_recover_cli("alice", &other_rec_file, &new_pass_ok, &backend).is_err());
+        assert!(backend.recover_record().is_none());
+
+        // Invalid username, world-readable new passcode, and short new passcode fail closed.
+        assert!(run_recover_cli("ROOT", &rec_out, &new_pass_ok, &backend).is_err());
+        assert!(run_recover_cli("bob", &rec_out, &new_pass_ok, &backend).is_err());
+        assert!(run_recover_cli("alice", &rec_out, &pass_bad_mode, &backend).is_err());
+        assert!(run_recover_cli("alice", &rec_out, &pass_short, &backend).is_err());
+        assert!(backend.recover_record().is_none());
+
+        // Happy path: valid recovery code from first-boot-cli recovers vault cleanly.
+        run_recover_cli("alice", &rec_out, &new_pass_ok, &backend).unwrap();
+        let rec_rec = backend
+            .recover_record()
+            .expect("recover_vault must be called");
+        assert_eq!(rec_rec.username, "alice");
+        assert_eq!(rec_rec.new_passcode_len, "Rotated-Vault-2026!".len());
+        assert!(rec_rec.recovery_code_valid);
+        assert_eq!(rec_rec.derived_key_len, 32);
+
+        // Also verify stdout-only recovery_out=None path seals and removes oobe-pending.toml.
+        std::fs::write(&oobe_path, oobe_toml).unwrap();
+        let backend_stdout = DemoEnrollmentBackend::new();
+        run_first_boot_cli(&oobe_path, &pass_ok, None, &backend_stdout).unwrap();
+        assert!(!oobe_path.exists());
+        assert!(backend_stdout.record().is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

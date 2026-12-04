@@ -20,8 +20,8 @@
 //!   `/var/db/atrium/oobe-pending.toml`, and hands off cleanly to `vestibulum`.
 
 use std::fs::OpenOptions;
-use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -35,7 +35,7 @@ use atrium_chrome::{
 use fresco_protocol::{WindowHints, WmRole};
 use ostiarius::recovery::{
     decode_recovery_code, derive_recovery_key_from_code, fill_random, zeroize_bytes, RecoveryCode,
-    RecoverySecret,
+    RecoverySecret, MAX_CODE_INPUT_BYTES, RECOVERY_KEY_LEN,
 };
 use ostiarius::{JaildLauncher, Ostiarius};
 use pergola::geom::Rect;
@@ -49,7 +49,8 @@ use pergola::{App, Button, Color, Mutable, TextField, TextStyle};
 
 use crate::gpu_trial_sheet::open_oobe_window;
 use crate::oobe_config::{
-    read_oobe_pending, remove_oobe_pending, OobePendingConfig, TpmTier, DEFAULT_OOBE_PENDING_PATH,
+    is_valid_username, read_oobe_pending, remove_oobe_pending, OobePendingConfig, TpmTier,
+    DEFAULT_OOBE_PENDING_PATH,
 };
 
 /// Default fullscreen viewport width when `frescod` does not report display info.
@@ -187,7 +188,7 @@ pub fn validate_passcode(passcode: &str, confirm: &str) -> PasscodeValidation {
     }
 }
 
-/// Pluggable enrollment & handoff backend seam for Mode 3.
+/// Pluggable enrollment, recovery & handoff backend seam for Mode 3 / CLI modes.
 pub trait OobeEnrollmentBackend: Send + Sync {
     /// Seal the primary user's Arca vault using `passcode` and the 6×5
     /// Crockford `recovery_code` (invoking `ostiarius::create_with_recovery_code`
@@ -199,13 +200,23 @@ pub trait OobeEnrollmentBackend: Send + Sync {
         recovery_code: &str,
     ) -> Result<(), String>;
 
+    /// Recover a user's Arca vault using a 6×5 Crockford `recovery_code` and
+    /// rotate the vault passcode to `new_passcode` (invoking
+    /// `ostiarius::recover_with_code` in production).
+    fn recover_vault(
+        &self,
+        username: &str,
+        recovery_code: &str,
+        new_passcode: &str,
+    ) -> Result<(), String>;
+
     /// Hand off to `vestibulum` once the vault is sealed and `oobe-pending.toml`
     /// has been cleared.
     fn handoff_to_vestibulum(&self) -> Result<(), String>;
 }
 
 /// Production enrollment backend invoking `ostiarius::Ostiarius::create_with_recovery_code`
-/// and handing off cleanly to `vestibulum`.
+/// / `recover_with_code` and handing off cleanly to `vestibulum`.
 pub struct OstiariusEnrollmentBackend {
     arca_socket: PathBuf,
     broker_socket: String,
@@ -245,6 +256,16 @@ impl OobeEnrollmentBackend for OstiariusEnrollmentBackend {
         ost.create_with_recovery_code(username, passcode, recovery_code)
     }
 
+    fn recover_vault(
+        &self,
+        username: &str,
+        recovery_code: &str,
+        new_passcode: &str,
+    ) -> Result<(), String> {
+        let ost = self.make_ostiarius();
+        ost.recover_with_code(username, recovery_code, new_passcode)
+    }
+
     fn handoff_to_vestibulum(&self) -> Result<(), String> {
         if self.boot_vestibulum {
             let mut ost = self.make_ostiarius();
@@ -264,6 +285,23 @@ pub struct DemoSealRecord {
     pub handoff_called: bool,
 }
 
+/// Recorded recovery invocation for `--demo` and unit tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DemoRecoverRecord {
+    pub username: String,
+    pub new_passcode_len: usize,
+    pub recovery_code_valid: bool,
+    pub derived_key_len: usize,
+}
+
+fn ct_eq_key(a: &[u8; RECOVERY_KEY_LEN], b: &[u8; RECOVERY_KEY_LEN]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..RECOVERY_KEY_LEN {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
 /// Clean in-memory mock enrollment backend for `--demo` and headless tests.
 ///
 /// Exercises the real `ostiarius::recovery::derive_recovery_key_from_code`
@@ -271,6 +309,19 @@ pub struct DemoSealRecord {
 #[derive(Default)]
 pub struct DemoEnrollmentBackend {
     record: Mutex<Option<DemoSealRecord>>,
+    recover_record: Mutex<Option<DemoRecoverRecord>>,
+    sealed_key: Mutex<Option<(String, [u8; RECOVERY_KEY_LEN])>>,
+}
+
+impl Drop for DemoEnrollmentBackend {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.sealed_key.lock() {
+            if let Some((_, ref mut key_bytes)) = *guard {
+                zeroize_bytes(key_bytes);
+            }
+            *guard = None;
+        }
+    }
 }
 
 impl DemoEnrollmentBackend {
@@ -280,6 +331,10 @@ impl DemoEnrollmentBackend {
 
     pub fn record(&self) -> Option<DemoSealRecord> {
         self.record.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn recover_record(&self) -> Option<DemoRecoverRecord> {
+        self.recover_record.lock().ok().and_then(|g| g.clone())
     }
 }
 
@@ -295,9 +350,17 @@ impl OobeEnrollmentBackend for DemoEnrollmentBackend {
         }
         let key = derive_recovery_key_from_code(recovery_code)
             .map_err(|e| format!("invalid recovery code: {e}"))?;
-        let derived_key_len = key.as_bytes().len();
+        let mut key_bytes = *key.as_bytes();
+        let derived_key_len = key_bytes.len();
         drop(key);
 
+        if let Ok(mut g) = self.sealed_key.lock() {
+            if let Some((_, ref mut prev)) = *g {
+                zeroize_bytes(prev);
+            }
+            *g = Some((username.to_string(), key_bytes));
+        }
+        zeroize_bytes(&mut key_bytes);
         if let Ok(mut g) = self.record.lock() {
             *g = Some(DemoSealRecord {
                 username: username.to_string(),
@@ -305,6 +368,42 @@ impl OobeEnrollmentBackend for DemoEnrollmentBackend {
                 recovery_code_valid: true,
                 derived_key_len,
                 handoff_called: false,
+            });
+        }
+        Ok(())
+    }
+
+    fn recover_vault(
+        &self,
+        username: &str,
+        recovery_code: &str,
+        new_passcode: &str,
+    ) -> Result<(), String> {
+        if username.is_empty() || new_passcode.is_empty() {
+            return Err("user and new passcode must be non-empty".into());
+        }
+        let key = derive_recovery_key_from_code(recovery_code)
+            .map_err(|e| format!("invalid recovery code: {e}"))?;
+        let derived_key_len = key.as_bytes().len();
+
+        if let Ok(g) = self.sealed_key.lock() {
+            if let Some((ref sealed_user, ref sealed_bytes)) = *g {
+                if sealed_user != username {
+                    return Err("recovery user does not match sealed vault".into());
+                }
+                if !ct_eq_key(sealed_bytes, key.as_bytes()) {
+                    return Err("recovery key does not match sealed vault".into());
+                }
+            }
+        }
+        drop(key);
+
+        if let Ok(mut g) = self.recover_record.lock() {
+            *g = Some(DemoRecoverRecord {
+                username: username.to_string(),
+                new_passcode_len: new_passcode.len(),
+                recovery_code_valid: true,
+                derived_key_len,
             });
         }
         Ok(())
@@ -1270,5 +1369,263 @@ pub fn run_first_boot_oobe(oobe_file: &Path, demo: bool) -> io::Result<()> {
         }
     }
 
+    Ok(())
+}
+
+/// Hard upper bound on recovery code file size in bytes (`128 B`).
+pub const MAX_RECOVERY_FILE_BYTES: usize = MAX_CODE_INPUT_BYTES;
+
+/// RAII wrapper that scrubs a byte vector with [`zeroize_bytes`] on drop.
+struct SecretBytes(Vec<u8>);
+
+impl Drop for SecretBytes {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
+
+/// RAII wrapper that scrubs a UTF-8 string with [`zeroize_bytes`] on drop.
+struct SecretString(String);
+
+impl SecretString {
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        // SAFETY: Overwriting a `String`'s backing buffer with ASCII NUL (`0x00`)
+        // preserves the valid UTF-8 invariant, and `self` is dropped immediately.
+        let bytes = unsafe { self.0.as_bytes_mut() };
+        zeroize_bytes(bytes);
+    }
+}
+
+/// Strictly read a secret file (passcode or recovery code) without following symlinks.
+///
+/// Enforces:
+/// - `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` (refuses symlinks and never blocks on FIFOs)
+/// - `fstat` regular file (`S_IFREG`)
+/// - When `require_private_mode` is true, refuses any file with `mode & 0o077 != 0`
+///   (must be `0600` or stricter)
+/// - Bounded read `<= max_bytes` (rejects oversized files)
+/// - Valid UTF-8 with at most one trailing `\n` or `\r\n` trimmed
+pub fn read_secret_file(
+    path: &Path,
+    max_bytes: usize,
+    require_private_mode: bool,
+) -> Result<String, String> {
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| format!("open secret file {}: {e}", path.display()))?;
+
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("fstat secret file {}: {e}", path.display()))?;
+
+    let mode = meta.mode();
+    if (mode & u32::from(libc::S_IFMT)) != u32::from(libc::S_IFREG) {
+        return Err(format!(
+            "secret file {} is not a regular file",
+            path.display()
+        ));
+    }
+
+    if require_private_mode && (mode & 0o077) != 0 {
+        return Err(format!(
+            "secret file {} has overly permissive mode {:04o} (must be 0600 or stricter)",
+            path.display(),
+            mode & 0o777
+        ));
+    }
+
+    if meta.len() > max_bytes as u64 {
+        return Err(format!(
+            "secret file {} exceeds {max_bytes} bytes",
+            path.display()
+        ));
+    }
+
+    let cap = usize::try_from(meta.len()).unwrap_or(max_bytes).min(max_bytes);
+    let mut raw = SecretBytes(Vec::with_capacity(cap));
+    let limit = (max_bytes as u64).saturating_add(1);
+    f.take(limit)
+        .read_to_end(&mut raw.0)
+        .map_err(|e| format!("read secret file {}: {e}", path.display()))?;
+
+    if raw.0.len() > max_bytes {
+        return Err(format!(
+            "secret file {} exceeds {max_bytes} bytes",
+            path.display()
+        ));
+    }
+
+    if std::str::from_utf8(&raw.0).is_err() {
+        return Err(format!(
+            "secret file {} is not valid UTF-8",
+            path.display()
+        ));
+    }
+
+    // Trim at most one trailing `\n` or `\r\n`.
+    if raw.0.last() == Some(&b'\n') {
+        raw.0.pop();
+        if raw.0.last() == Some(&b'\r') {
+            raw.0.pop();
+        }
+    }
+
+    String::from_utf8(std::mem::take(&mut raw.0)).map_err(|e| {
+        let mut bytes = e.into_bytes();
+        zeroize_bytes(&mut bytes);
+        format!("secret file {} is not valid UTF-8", path.display())
+    })
+}
+
+/// Atomically create a `0600` recovery output file (`O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW`)
+/// containing `<code>\n` and sync it to disk.
+fn write_recovery_file_exclusive(path: &Path, code: &str) -> Result<(), String> {
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| format!("create recovery file {}: {e}", path.display()))?;
+
+    if let Err(e) = f.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+        drop(f);
+        let _ = std::fs::remove_file(path);
+        return Err(format!("chmod 0600 recovery file {}: {e}", path.display()));
+    }
+
+    let payload = SecretString(format!("{code}\n"));
+    let write_res = f
+        .write_all(payload.as_str().as_bytes())
+        .and_then(|()| f.sync_all());
+    drop(payload);
+
+    if let Err(e) = write_res {
+        drop(f);
+        let _ = std::fs::remove_file(path);
+        return Err(format!("write recovery file {}: {e}", path.display()));
+    }
+    Ok(())
+}
+
+/// Mode 4: Headless first-boot vault sealing CLI (`--first-boot-cli`).
+///
+/// Reads `oobe-pending.toml`, reads and validates a `0600`-private passcode file,
+/// generates a fresh 6×5 Crockford recovery code, seals the vault via `backend`,
+/// persists (mode `0600`, `O_CREAT | O_EXCL | O_NOFOLLOW`) or prints the recovery
+/// code, and removes `oobe-pending.toml`. All secret buffers are scrubbed via
+/// [`zeroize_bytes`] on every exit path.
+pub fn run_first_boot_cli(
+    oobe_file: &Path,
+    passcode_file: &Path,
+    recovery_out: Option<&Path>,
+    backend: &dyn OobeEnrollmentBackend,
+) -> Result<(), String> {
+    let cfg = read_oobe_pending(oobe_file)
+        .map_err(|e| format!("read oobe-pending {}: {e}", oobe_file.display()))?;
+
+    let pass = SecretString(read_secret_file(passcode_file, MAX_PASSCODE_LEN, true)?);
+    let validation = validate_passcode(pass.as_str(), pass.as_str());
+    if !validation.is_valid {
+        return Err(format!("invalid passcode: {}", validation.feedback));
+    }
+
+    // Fail closed before sealing if `--recovery-out` already exists or is a symlink.
+    if let Some(out_path) = recovery_out {
+        match std::fs::symlink_metadata(out_path) {
+            Ok(_) => {
+                return Err(format!(
+                    "refusing to overwrite existing recovery output path {}",
+                    out_path.display()
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "cannot inspect recovery output path {}: {e}",
+                    out_path.display()
+                ));
+            }
+        }
+    }
+
+    let secret = RecoverySecret::generate()
+        .map_err(|e| format!("failed to generate recovery key: {e}"))?;
+    let code = secret.encode_code();
+    drop(secret);
+
+    let _check = decode_recovery_code(code.as_str())
+        .map_err(|e| format!("generated recovery code failed self-check: {e}"))?;
+    drop(_check);
+
+    backend.seal_vault(&cfg.username, pass.as_str(), code.as_str())?;
+    // Scrub passcode immediately once sealing completes.
+    drop(pass);
+
+    if let Some(out_path) = recovery_out {
+        write_recovery_file_exclusive(out_path, code.as_str())?;
+    } else {
+        println!("RECOVERY_CODE={}", code.as_str());
+    }
+    drop(code);
+
+    remove_oobe_pending(oobe_file).map_err(|e| {
+        format!(
+            "vault sealed, but failed to remove {}: {e}",
+            oobe_file.display()
+        )
+    })?;
+
+    Ok(())
+}
+
+/// Mode 5: Headless vault recovery CLI (`--recover-cli`).
+///
+/// Validates `user`, reads and checksum-verifies the 6×5 Crockford recovery code,
+/// reads and validates the `0600`-private new passcode file, invokes
+/// `backend.recover_vault`, scrubs all secret buffers on every exit path, and
+/// prints `RECOVER_OK user=<user>`.
+pub fn run_recover_cli(
+    user: &str,
+    recovery_file: &Path,
+    new_passcode_file: &Path,
+    backend: &dyn OobeEnrollmentBackend,
+) -> Result<(), String> {
+    if !is_valid_username(user) {
+        return Err(format!("invalid username {user:?}"));
+    }
+
+    let code = SecretString(read_secret_file(
+        recovery_file,
+        MAX_RECOVERY_FILE_BYTES,
+        false,
+    )?);
+    let _decoded = decode_recovery_code(code.as_str())
+        .map_err(|e| format!("invalid recovery code: {e}"))?;
+    drop(_decoded);
+
+    let new_pass = SecretString(read_secret_file(
+        new_passcode_file,
+        MAX_PASSCODE_LEN,
+        true,
+    )?);
+    let validation = validate_passcode(new_pass.as_str(), new_pass.as_str());
+    if !validation.is_valid {
+        return Err(format!("invalid new passcode: {}", validation.feedback));
+    }
+
+    backend.recover_vault(user, code.as_str(), new_pass.as_str())?;
+    drop(new_pass);
+    drop(code);
+
+    println!("RECOVER_OK user={user}");
     Ok(())
 }
