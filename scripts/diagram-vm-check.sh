@@ -70,14 +70,14 @@ if [ ! -x "$LLVM_NM" ]; then
     LLVM_NM="$(command -v nm || true)"
 fi
 
-# 36 checks:
-#   1 prereqs + 1 parser-in-core symbol check
-#   + 14 Capsicum converter round-trips (vsdx, vssx, vsdm, vdx, vsd, odg, odg-hostile-link, drawio, svg, mmd, dot, puml, d2, excalidraw)
+# 40 checks:
+#   1 prereqs + 1 parser-in-core symbol check + 1 host portcullis opens & app_manifests check
+#   + 15 Capsicum converter round-trips (vsdx, vsdx-richtext, vssx, vsdm, vdx, vsd, odg, odg-hostile-link, drawio, svg, mmd, dot, puml, d2, excalidraw)
 #   + 3 adversarial converter checks (zipbomb, dtd, svg-use-bomb)
-#   + 13 FreeBSD guest officina-diagram test suites (unit, d1_tests, d2_tests, layout_tests, fields_and_code_tests, pro_vector_tests, wave6_engine_tests, wave7_tests, wave8_tests, wave9_tests, wave10_tests, wave11_tests, release scale_bench)
+#   + 15 FreeBSD guest test suites (officina-diagram unit, d1_tests, d2_tests, layout_tests, fields_and_code_tests, pro_vector_tests, wave6_engine_tests, wave7_tests, wave8_tests, wave9_tests, wave10_tests, wave11_tests, wave13_tests, release scale_bench, plus officina-pdf --lib diagram)
 #   + 2 headless frescod + atrium-diagram smoke render & host PNG verification (>= 16 colors, incl. amber review comment pin & cyan dashed page guides)
 #   + 1 PSCI SYSTEM_OFF poweroff + 1 disposable clone cleanup
-gate_begin diagram-vm-check 36
+gate_begin diagram-vm-check 40
 
 [ -x "$VAAHANA_BIN" ] || gate_abort "VAAHANA_BIN missing or not executable: $VAAHANA_BIN"
 [ -f "$VAAHANA_UEFI" ] || gate_abort "VAAHANA_UEFI missing: $VAAHANA_UEFI"
@@ -98,10 +98,12 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
         || gate_abort "cross-build atrium-diagram ($RUST_TARGET)"
     (cd "$ROOT/frescod" && cargo build --offline --release --target "$RUST_TARGET" --bin frescod) \
         || gate_abort "cross-build frescod ($RUST_TARGET)"
-    (cd "$ROOT/officina-diagram" && cargo test --offline --no-run --features png --target "$RUST_TARGET" --lib --test d1_tests --test d2_tests --test layout_tests --test fields_and_code_tests --test pro_vector_tests --test wave6_engine_tests --test wave7_tests --test wave8_tests --test wave9_tests --test wave10_tests --test wave11_tests --message-format=json-render-diagnostics > "$EVIDENCE_DIR/officina-diagram-tests.json") \
+    (cd "$ROOT/officina-diagram" && cargo test --offline --no-run --features png --target "$RUST_TARGET" --lib --test d1_tests --test d2_tests --test layout_tests --test fields_and_code_tests --test pro_vector_tests --test wave6_engine_tests --test wave7_tests --test wave8_tests --test wave9_tests --test wave10_tests --test wave11_tests --test wave13_tests --message-format=json-render-diagnostics > "$EVIDENCE_DIR/officina-diagram-tests.json") \
         || gate_abort "cross-build officina-diagram tests ($RUST_TARGET)"
     (cd "$ROOT/officina-diagram" && cargo test --offline --release --no-run --features png --target "$RUST_TARGET" --test scale_bench --message-format=json-render-diagnostics > "$EVIDENCE_DIR/officina-diagram-scale-bench.json") \
         || gate_abort "cross-build officina-diagram release scale_bench ($RUST_TARGET)"
+    (cd "$ROOT/officina-pdf" && cargo test --offline --no-run --target "$RUST_TARGET" --lib --message-format=json-render-diagnostics > "$EVIDENCE_DIR/officina-pdf-tests.json") \
+        || gate_abort "cross-build officina-pdf tests ($RUST_TARGET)"
 fi
 
 CONVERT_BIN="$ROOT/officina-convert/target/$RUST_TARGET/release/officina-convert"
@@ -109,12 +111,14 @@ APP_BIN="$ROOT/atrium-diagram/target/$RUST_TARGET/release/atrium-diagram"
 FRESCOD_BIN="$ROOT/frescod/target/$RUST_TARGET/release/frescod"
 TESTS_JSON="$EVIDENCE_DIR/officina-diagram-tests.json"
 SCALE_JSON="$EVIDENCE_DIR/officina-diagram-scale-bench.json"
+PDF_TESTS_JSON="$EVIDENCE_DIR/officina-pdf-tests.json"
 
 [ -f "$CONVERT_BIN" ] || gate_abort "missing $CONVERT_BIN"
 [ -f "$APP_BIN" ] || gate_abort "missing $APP_BIN"
 [ -f "$FRESCOD_BIN" ] || gate_abort "missing $FRESCOD_BIN"
 [ -f "$TESTS_JSON" ] || gate_abort "missing $TESTS_JSON (run without --skip-build)"
 [ -f "$SCALE_JSON" ] || gate_abort "missing $SCALE_JSON (run without --skip-build)"
+[ -f "$PDF_TESTS_JSON" ] || gate_abort "missing $PDF_TESTS_JSON (run without --skip-build)"
 
 # Host check 2: parser-in-core symbol & string audit on release `atrium-diagram`,
 # positive-controlled on release `officina-convert` (AGENTS.md: positive-control every probe).
@@ -134,10 +138,31 @@ else
     bad "parser-in-core audit: forbidden parser symbols found in $APP_BIN ($APP_HITS)"
 fi
 
+# Host check 3: Portcullis opens & app manifests (backup/restore Cargo.lock so zero lockfile drift).
+PORTCULLIS_LOCK_BAK="$EVIDENCE_DIR/portcullis.Cargo.lock.bak.$$"
+cp -p "$ROOT/portcullis/Cargo.lock" "$PORTCULLIS_LOCK_BAK" || gate_abort "backup portcullis/Cargo.lock"
+restore_portcullis_lock() {
+    if [ -f "$PORTCULLIS_LOCK_BAK" ]; then
+        cp -p "$PORTCULLIS_LOCK_BAK" "$ROOT/portcullis/Cargo.lock" || true
+        rm -f "$PORTCULLIS_LOCK_BAK"
+    fi
+}
+trap restore_portcullis_lock EXIT INT TERM
+if (cd "$ROOT/portcullis" && cargo test --offline -p portcullis-policy -- opens > "$EVIDENCE_DIR/host_portcullis_opens.log" 2>&1) \
+    && (cd "$ROOT/portcullis" && cargo test --offline -p portcullis-toml --test app_manifests > "$EVIDENCE_DIR/host_portcullis_manifests.log" 2>&1); then
+    restore_portcullis_lock
+    trap - EXIT INT TERM
+    ok "host_portcullis_opens_and_manifests (portcullis-policy opens + portcullis-toml app_manifests, zero lockfile drift)"
+else
+    restore_portcullis_lock
+    trap - EXIT INT TERM
+    bad "host_portcullis_opens_and_manifests (see $EVIDENCE_DIR/host_portcullis_*.log)"
+fi
+
 RESULTS_FILE="$EVIDENCE_DIR/diagram-gate-results.tsv"
 rm -f "$RESULTS_FILE"
 
-python3 - "$ROOT" "$VAAHANA_BIN" "$VAAHANA_UEFI" "$BASE_RAW" "$VAAHANA_LOCK" "$EVIDENCE_DIR" "$LLVM_STRIP" "$CONVERT_BIN" "$APP_BIN" "$FRESCOD_BIN" "$TESTS_JSON" "$SCALE_JSON" "$RESULTS_FILE" <<'PY'
+python3 - "$ROOT" "$VAAHANA_BIN" "$VAAHANA_UEFI" "$BASE_RAW" "$VAAHANA_LOCK" "$EVIDENCE_DIR" "$LLVM_STRIP" "$CONVERT_BIN" "$APP_BIN" "$FRESCOD_BIN" "$TESTS_JSON" "$SCALE_JSON" "$PDF_TESTS_JSON" "$RESULTS_FILE" <<'PY'
 import base64
 import fcntl
 import io
@@ -170,8 +195,9 @@ import zlib
     FRESCOD_BIN,
     TESTS_JSON,
     SCALE_JSON,
+    PDF_TESTS_JSON,
     RESULTS_FILE,
-) = sys.argv[1:14]
+) = sys.argv[1:15]
 
 VM_DIR = os.path.dirname(os.path.abspath(BASE_RAW))
 RUN_RAW_NAME = f"diagram-gate-arm64-{os.getpid()}.raw"
@@ -250,6 +276,136 @@ def make_badge_png_bytes(w=192, h=96):
         + png_chunk(b"IDAT", zlib.compress(bytes(raw), 6))
         + png_chunk(b"IEND", b"")
     )
+
+
+def make_vsdx_richtext_bytes():
+    """Builds a Wave 12/13 VSDX fixture with multi-run <cp>/<pp> bold/italic/bullets, Master Del=\"1\", and NURBSTo."""
+    ns = "http://schemas.microsoft.com/office/visio/2012/main"
+    ns_r = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    ns_pr = "http://schemas.openxmlformats.org/package/2006/relationships"
+    ns_ct = "http://schemas.openxmlformats.org/package/2006/content-types"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as z:
+        z.writestr(
+            "[Content_Types].xml",
+            f'<?xml version="1.0" encoding="UTF-8"?>'
+            f'<Types xmlns="{ns_ct}">'
+            f'<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            f'<Default Extension="xml" ContentType="application/xml"/>'
+            f'<Override PartName="/visio/document.xml" ContentType="application/vnd.ms-visio.drawing.main+xml"/>'
+            f'<Override PartName="/visio/masters/masters.xml" ContentType="application/vnd.ms-visio.masters+xml"/>'
+            f'<Override PartName="/visio/masters/master1.xml" ContentType="application/vnd.ms-visio.master+xml"/>'
+            f'<Override PartName="/visio/pages/pages.xml" ContentType="application/vnd.ms-visio.pages+xml"/>'
+            f'<Override PartName="/visio/pages/page1.xml" ContentType="application/vnd.ms-visio.page+xml"/>'
+            f"</Types>",
+        )
+        z.writestr(
+            "_rels/.rels",
+            f'<?xml version="1.0" encoding="UTF-8"?>'
+            f'<Relationships xmlns="{ns_pr}">'
+            f'<Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/document" Target="visio/document.xml"/>'
+            f"</Relationships>",
+        )
+        z.writestr(
+            "visio/document.xml",
+            f'<?xml version="1.0" encoding="UTF-8"?>'
+            f'<VisioDocument xmlns="{ns}" xmlns:r="{ns_r}"/>',
+        )
+        z.writestr(
+            "visio/_rels/document.xml.rels",
+            f'<?xml version="1.0" encoding="UTF-8"?>'
+            f'<Relationships xmlns="{ns_pr}">'
+            f'<Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/masters" Target="masters/masters.xml"/>'
+            f'<Relationship Id="rId2" Type="http://schemas.microsoft.com/visio/2010/relationships/pages" Target="pages/pages.xml"/>'
+            f"</Relationships>",
+        )
+        z.writestr(
+            "visio/masters/masters.xml",
+            f'<?xml version="1.0" encoding="UTF-8"?>'
+            f'<Masters xmlns="{ns}" xmlns:r="{ns_r}">'
+            f'<Master ID="1" Name="RichCard" NameU="RichCard" UniqueID="{{22222222-2222-2222-2222-222222222222}}">'
+            f'<Rel r:id="rId1"/></Master></Masters>',
+        )
+        z.writestr(
+            "visio/masters/_rels/masters.xml.rels",
+            f'<?xml version="1.0" encoding="UTF-8"?>'
+            f'<Relationships xmlns="{ns_pr}">'
+            f'<Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/master" Target="master1.xml"/>'
+            f"</Relationships>",
+        )
+        z.writestr(
+            "visio/masters/master1.xml",
+            f'<?xml version="1.0" encoding="UTF-8"?>'
+            f'<MasterContents xmlns="{ns}"><Shapes>'
+            f'<Shape ID="1" Name="RichCard" Type="Shape">'
+            f'<Cell N="PinX" V="2"/><Cell N="PinY" V="2"/><Cell N="Width" V="3"/><Cell N="Height" V="1.5"/>'
+            f'<Cell N="LocPinX" V="1.5"/><Cell N="LocPinY" V="0.75"/>'
+            f'<Section N="Geometry" IX="0">'
+            f'<Row T="RelMoveTo" IX="1"><Cell N="X" V="0"/><Cell N="Y" V="0"/></Row>'
+            f'<Row T="RelLineTo" IX="2"><Cell N="X" V="1"/><Cell N="Y" V="0"/></Row>'
+            f'<Row T="RelLineTo" IX="3"><Cell N="X" V="1"/><Cell N="Y" V="1"/></Row>'
+            f'<Row T="RelLineTo" IX="4"><Cell N="X" V="0"/><Cell N="Y" V="1"/></Row>'
+            f'<Row T="RelLineTo" IX="5"><Cell N="X" V="0"/><Cell N="Y" V="0"/></Row>'
+            f"</Section>"
+            f'<Section N="Geometry" IX="1">'
+            f'<Row T="RelMoveTo" IX="1"><Cell N="X" V="0"/><Cell N="Y" V="0.5"/></Row>'
+            f'<Row T="RelLineTo" IX="2"><Cell N="X" V="1"/><Cell N="Y" V="0.5"/></Row>'
+            f"</Section>"
+            f"</Shape></Shapes></MasterContents>",
+        )
+        z.writestr(
+            "visio/pages/pages.xml",
+            f'<?xml version="1.0" encoding="UTF-8"?>'
+            f'<Pages xmlns="{ns}" xmlns:r="{ns_r}">'
+            f'<Page ID="0" Name="RichTextPage">'
+            f'<PageSheet><Cell N="PageWidth" V="11"/><Cell N="PageHeight" V="8.5"/></PageSheet>'
+            f'<Rel r:id="rId1"/></Page></Pages>',
+        )
+        z.writestr(
+            "visio/pages/_rels/pages.xml.rels",
+            f'<?xml version="1.0" encoding="UTF-8"?>'
+            f'<Relationships xmlns="{ns_pr}">'
+            f'<Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/page" Target="page1.xml"/>'
+            f"</Relationships>",
+        )
+        z.writestr(
+            "visio/pages/page1.xml",
+            f'<?xml version="1.0" encoding="UTF-8"?>'
+            f'<PageContents xmlns="{ns}" xmlns:r="{ns_r}"><Shapes>'
+            # Instance of Master 1 suppressing Geometry IX="1" via Del="1" + multi-run <cp>/<pp> bold/italic/bullets.
+            f'<Shape ID="10" Name="RichCard.10" Type="Shape" Master="1">'
+            f'<Cell N="PinX" V="3.0"/><Cell N="PinY" V="5.0"/><Cell N="Width" V="3.2"/><Cell N="Height" V="1.6"/>'
+            f'<Cell N="LocPinX" V="1.6"/><Cell N="LocPinY" V="0.8"/>'
+            f'<Section N="Geometry" IX="1" Del="1"/>'
+            f'<Section N="Character">'
+            f'<Row IX="0"><Cell N="Font" V="IBM Plex Sans"/><Cell N="Size" V="0.1389"/><Cell N="Style" V="0"/><Cell N="Color" V="#111827"/></Row>'
+            f'<Row IX="1"><Cell N="Font" V="IBM Plex Sans"/><Cell N="Size" V="0.1389"/><Cell N="Style" V="1"/><Cell N="Color" V="#1D4ED8"/></Row>'
+            f'<Row IX="2"><Cell N="Font" V="IBM Plex Sans"/><Cell N="Size" V="0.1389"/><Cell N="Style" V="2"/><Cell N="Color" V="#0F172A"/></Row>'
+            f"</Section>"
+            f'<Section N="Paragraph">'
+            f'<Row IX="0"><Cell N="HorzAlign" V="0"/><Cell N="Bullet" V="1"/><Cell N="BulletStr" V="&#x2022;"/></Row>'
+            f'<Row IX="1"><Cell N="HorzAlign" V="1"/><Cell N="Bullet" V="0"/></Row>'
+            f"</Section>"
+            f'<Text><pp IX="0"/><cp IX="1"/>Bold bullet<cp IX="0"/> item&#10;<pp IX="1"/><cp IX="2"/>Italic summary</Text>'
+            f"</Shape>"
+            # NURBSTo spline curve shape.
+            f'<Shape ID="11" Name="NurbsCurve" Type="Shape">'
+            f'<Cell N="PinX" V="7.5"/><Cell N="PinY" V="5.0"/><Cell N="Width" V="2.5"/><Cell N="Height" V="1.2"/>'
+            f'<Cell N="LocPinX" V="1.25"/><Cell N="LocPinY" V="0.6"/>'
+            f'<Cell N="LineColor" V="#2563EB"/><Cell N="LineWeight" V="0.02"/>'
+            f'<Section N="Geometry" IX="0">'
+            f'<Cell N="NoFill" V="1"/>'
+            f'<Row T="MoveTo" IX="1"><Cell N="X" V="0"/><Cell N="Y" V="0"/></Row>'
+            f'<Row T="NURBSTo" IX="2">'
+            f'<Cell N="X" V="2.5"/><Cell N="Y" V="1.2"/>'
+            f'<Cell N="A" V="1"/><Cell N="B" V="1"/><Cell N="C" V="0"/><Cell N="D" V="1"/>'
+            f'<Cell N="E" V="0" F="NURBS(1,3,0,0,0.6,1.1,0.33,1,1.9,0.1,0.67,1)"/>'
+            f"</Row>"
+            f"</Section>"
+            f"</Shape>"
+            f"</Shapes></PageContents>",
+        )
+    return buf.getvalue()
 
 
 def make_vsdx_bytes(kind="vsdx", include_vba=False):
@@ -1309,6 +1465,7 @@ def send_cmd(proc, reader, cmd, marker, timeout_s=300):
 
 test_exes = load_test_artifacts(TESTS_JSON)
 scale_exes = load_test_artifacts(SCALE_JSON)
+pdf_exes = load_test_artifacts(PDF_TESTS_JSON)
 unit_bin = test_exes[("lib", "officina_diagram")]
 d1_bin = test_exes[("test", "d1_tests")]
 d2_bin = test_exes[("test", "d2_tests")]
@@ -1321,7 +1478,9 @@ wave8_bin = test_exes[("test", "wave8_tests")]
 wave9_bin = test_exes[("test", "wave9_tests")]
 wave10_bin = test_exes[("test", "wave10_tests")]
 wave11_bin = test_exes[("test", "wave11_tests")]
+wave13_bin = test_exes[("test", "wave13_tests")]
 scale_bin = scale_exes[("test", "scale_bench")]
+pdf_lib_bin = pdf_exes[("lib", "officina_pdf")]
 
 try:
     with tempfile.TemporaryDirectory(prefix="diagram-gate-") as td:
@@ -1341,7 +1500,9 @@ try:
             ("officina_diagram_wave9", wave9_bin),
             ("officina_diagram_wave10", wave10_bin),
             ("officina_diagram_wave11", wave11_bin),
+            ("officina_diagram_wave13", wave13_bin),
             ("officina_diagram_scale_bench", scale_bin),
+            ("officina_pdf_lib", pdf_lib_bin),
         ]
         with tarfile.open(STAGE_TAR, "w") as tf:
             for arcname, hostpath in bin_map:
@@ -1353,6 +1514,7 @@ try:
 
             fixtures = {
                 "fixtures/sample.vsdx": make_vsdx_bytes("vsdx", False),
+                "fixtures/sample-richtext.vsdx": make_vsdx_richtext_bytes(),
                 "fixtures/sample.vssx": make_vsdx_bytes("vssx", False),
                 "fixtures/sample.vsdm": make_vsdx_bytes("vsdm", True),
                 "fixtures/sample.vdx": make_vdx_bytes(),
@@ -1441,6 +1603,7 @@ try:
         # 1-11: Capsicum-sandboxed officina-convert round-trips (including .vdx, binary .vsd, .drawio, Mermaid .mmd, Graphviz .dot, PlantUML .puml).
         conv_cases = [
             ("guest_convert_vsdx", "vsdx", "sample.vsdx", "out-vsdx.odiagram", "0400", "", "", False),
+            ("guest_convert_vsdx_richtext", "vsdx", "sample-richtext.vsdx", "out-vsdx-richtext.odiagram", "0400", "Bold bullet", "", False),
             ("guest_convert_vssx", "vssx", "sample.vssx", "out-vssx.ostencil", "0500", "", "", False),
             ("guest_convert_vsdm", "vsdm", "sample.vsdm", "out-vsdm.odiagram", "0400", "VM_GATE_INERT_VBA_PAYLOAD_0123456789", "", True),
             ("guest_convert_vdx", "vdx", "sample.vdx", "out-vdx.odiagram", "0400", "", "", True),
@@ -1563,6 +1726,14 @@ try:
             "export_png_at_dpi_scales_clamps_and_caps_at_4096",
             "verifier_w11_regressions_nan_mindmap_depth_cap_and_extreme_timeline_bar",
         }
+        expected_wave13_tests = {
+            "inline_rich_text_roundtrip_bold_italic_mono_and_bullets",
+            "inline_rich_text_handles_unbalanced_markers_control_chars_utf8_and_bounds",
+            "rich_text_style_patch_clamps_guards_toggles_bullets_undo_redo_and_renders",
+            "set_shape_rich_text_preserves_base_style_and_roundtrips_odiagram",
+            "table_create_edit_grow_lookup_undo_redo_roundtrip_and_render",
+            "table_enforces_hard_bounds_tiny_pages_and_hostile_metadata",
+        }
         test_suites = [
             ("guest_officina_diagram_unit", "officina_diagram_unit", ""),
             ("guest_officina_diagram_d1", "officina_diagram_d1", ""),
@@ -1576,7 +1747,9 @@ try:
             ("guest_officina_diagram_wave9", "officina_diagram_wave9", ""),
             ("guest_officina_diagram_wave10", "officina_diagram_wave10", ""),
             ("guest_officina_diagram_wave11", "officina_diagram_wave11", ""),
+            ("guest_officina_diagram_wave13", "officina_diagram_wave13", ""),
             ("guest_officina_diagram_scale_bench", "officina_diagram_scale_bench", "--nocapture"),
+            ("guest_officina_pdf_diagram", "officina_pdf_lib", "diagram"),
         ]
         for idx, (label, bin_name, extra_args) in enumerate(test_suites):
             out = send_cmd(
@@ -1632,6 +1805,21 @@ try:
                     summary = f"missing reconciled tests: {', '.join(missing)}"
                 else:
                     summary = f"{summary} ({len(expected_wave11_tests)}/{len(expected_wave11_tests)} reconciled)"
+            if label == "guest_officina_diagram_wave13" and rc == 0:
+                printed_ok = set(re.findall(r"test ([a-zA-Z0-9_:]+) \.\.\. ok", out))
+                missing = sorted(expected_wave13_tests - printed_ok)
+                if missing:
+                    rc = 1
+                    summary = f"missing reconciled tests: {', '.join(missing)}"
+                else:
+                    summary = f"{summary} ({len(expected_wave13_tests)}/{len(expected_wave13_tests)} reconciled)"
+            if label == "guest_officina_pdf_diagram" and rc == 0:
+                printed_ok = set(re.findall(r"test (diagram::[a-zA-Z0-9_:]+) \.\.\. ok", out))
+                if len(printed_ok) < 15:
+                    rc = 1
+                    summary = f"expected >=15 diagram PDF tests, got {len(printed_ok)}"
+                else:
+                    summary = f"{summary} ({len(printed_ok)} diagram PDF tests verified)"
             rows.append((label, rc, summary))
 
         # 12: Headless frescod + atrium-diagram live smoke render on out-vsdx.odiagram.

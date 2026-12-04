@@ -47,11 +47,17 @@ use officina_diagram::model::{
 use officina_diagram::native;
 use officina_diagram::ops::{DiagramOp, LivePreview};
 use officina_diagram::path_edit::{fit_freehand_to_shape_ops, PathEditError};
+use officina_diagram::richtext::{
+    apply_rich_text_style_ops, set_shape_rich_text_ops, RichTextPatch,
+};
 use officina_diagram::routing;
 use officina_diagram::shapesheet;
 use officina_diagram::swimlanes::{
     add_org_subordinate_ops, add_swimlane_ops, create_cross_functional_flowchart_ops,
     SwimlaneOrientation,
+};
+use officina_diagram::table::{
+    add_table_col_ops, add_table_row_ops, create_table_ops, set_table_cell_ops,
 };
 use officina_diagram::timeline::{
     add_timeline_milestone_ops, create_timeline_ops, find_timeline_bar_for_shape,
@@ -343,6 +349,9 @@ pub fn recover_with(dir: &Path, password: Option<&str>) -> io::Result<(Doc, Reco
     let mut dirty = false;
     let mut valid_records = 0usize;
 
+    let mut undo_labels: Vec<String> = Vec::new();
+    let mut redo_labels: Vec<String> = Vec::new();
+
     for raw_payload in &parsed.records {
         let payload = if let Some(ref p) = protection {
             let Some(unsealed) = p.sealer.open_small(raw_payload) else {
@@ -359,17 +368,27 @@ pub fn recover_with(dir: &Path, password: Option<&str>) -> io::Result<(Doc, Reco
         match rec {
             JournalRecord::Run { label, ops } => {
                 history.run(&mut diagram, &label, ops);
+                redo_labels.clear();
+                undo_labels.push(label);
+                if undo_labels.len() > UNDO_LIMIT {
+                    let extra = undo_labels.len() - UNDO_LIMIT;
+                    undo_labels.drain(..extra);
+                }
                 actions = actions.saturating_add(1);
                 dirty = true;
             }
             JournalRecord::Undo => {
-                if history.undo(&mut diagram).is_some() {
+                if let Some(lbl) = history.undo(&mut diagram) {
+                    let _ = undo_labels.pop();
+                    redo_labels.push(lbl);
                     actions = actions.saturating_add(1);
                     dirty = true;
                 }
             }
             JournalRecord::Redo => {
-                if history.redo(&mut diagram).is_some() {
+                if let Some(lbl) = history.redo(&mut diagram) {
+                    let _ = redo_labels.pop();
+                    undo_labels.push(lbl);
                     actions = actions.saturating_add(1);
                     dirty = true;
                 }
@@ -395,6 +414,8 @@ pub fn recover_with(dir: &Path, password: Option<&str>) -> io::Result<(Doc, Reco
 
     let mut doc = Doc::from_diagram(name, diagram);
     doc.history = history;
+    doc.undo_labels = undo_labels;
+    doc.redo_labels = redo_labels;
     doc.dirty = dirty;
     doc.protection = protection;
     doc.autosave = Some(autosave);
@@ -492,6 +513,8 @@ pub struct Doc {
     pub baseline: Diagram,
     pub page_idx: usize,
     pub history: History<DiagramOp>,
+    undo_labels: Vec<String>,
+    redo_labels: Vec<String>,
     pub dirty: bool,
     pub edits: u64,
     pub generation: u64,
@@ -528,6 +551,8 @@ impl Doc {
             baseline,
             page_idx: 0,
             history: History::new(),
+            undo_labels: Vec::new(),
+            redo_labels: Vec::new(),
             dirty: false,
             edits: 0,
             generation: 1,
@@ -574,6 +599,7 @@ impl Doc {
             ops: ops.clone(),
         };
         self.history.run(&mut self.diagram, label, ops);
+        self.record_history_label(label);
         self.clamp_page_idx();
         let _ = shapesheet::recalc_page(&mut self.diagram, self.page_idx);
         self.dirty = true;
@@ -584,9 +610,11 @@ impl Doc {
 
     pub fn undo(&mut self) -> bool {
         self.cancel_preview();
-        if self.history.undo(&mut self.diagram).is_none() {
+        let Some(lbl) = self.history.undo(&mut self.diagram) else {
             return false;
-        }
+        };
+        let _ = self.undo_labels.pop();
+        self.redo_labels.push(lbl);
         self.clamp_page_idx();
         let _ = shapesheet::recalc_page(&mut self.diagram, self.page_idx);
         self.dirty = true;
@@ -598,9 +626,11 @@ impl Doc {
 
     pub fn redo(&mut self) -> bool {
         self.cancel_preview();
-        if self.history.redo(&mut self.diagram).is_none() {
+        let Some(lbl) = self.history.redo(&mut self.diagram) else {
             return false;
-        }
+        };
+        let _ = self.redo_labels.pop();
+        self.undo_labels.push(lbl);
         self.clamp_page_idx();
         let _ = shapesheet::recalc_page(&mut self.diagram, self.page_idx);
         self.dirty = true;
@@ -616,6 +646,25 @@ impl Doc {
 
     pub fn can_redo(&self) -> bool {
         self.history.can_redo()
+    }
+
+    /// Chronological list of undoable action labels (oldest first, latest last).
+    pub fn undo_labels(&self) -> &[String] {
+        &self.undo_labels
+    }
+
+    /// Chronological list of redoable action labels (next redo last).
+    pub fn redo_labels(&self) -> &[String] {
+        &self.redo_labels
+    }
+
+    fn record_history_label(&mut self, label: &str) {
+        self.redo_labels.clear();
+        self.undo_labels.push(label.to_string());
+        if self.undo_labels.len() > UNDO_LIMIT {
+            let extra = self.undo_labels.len() - UNDO_LIMIT;
+            self.undo_labels.drain(..extra);
+        }
     }
 
     /// Applies an undoable transaction AND bundles any rerouted incident 1D connectors
@@ -1657,6 +1706,7 @@ impl Doc {
         if fwd.is_empty() {
             return false;
         }
+        self.record_history_label(label);
         let _ = shapesheet::recalc_page(&mut self.diagram, self.page_idx);
         self.dirty = true;
         self.edits = self.edits.saturating_add(1);
@@ -1871,6 +1921,91 @@ impl Doc {
         self.run("Add Timeline Milestone", ops);
         self.status = "Added Timeline milestone.".into();
         Ok(mid)
+    }
+
+    /// Applies a [`RichTextPatch`] (bold, italic, underline, color, font size / delta,
+    /// bullet toggle, alignment) onto `shape_id` in one atomic undoable transaction.
+    pub fn apply_rich_text_style(
+        &mut self,
+        shape_id: ShapeId,
+        patch: &RichTextPatch,
+    ) -> Result<bool, String> {
+        let ops = apply_rich_text_style_ops(&self.diagram, self.page_idx, shape_id, patch)?;
+        if ops.is_empty() {
+            return Ok(false);
+        }
+        self.run("Format Rich Text", ops);
+        self.status = "Updated text formatting.".into();
+        Ok(true)
+    }
+
+    /// Parses lightweight inline rich-text markup (`**bold**`, `*italic*`, `` `mono` ``,
+    /// `- bullets`) onto `shape_id` in one atomic undoable transaction.
+    pub fn set_shape_rich_text(
+        &mut self,
+        shape_id: ShapeId,
+        markup: &str,
+    ) -> Result<bool, String> {
+        let ops = set_shape_rich_text_ops(&self.diagram, self.page_idx, shape_id, markup)?;
+        if ops.is_empty() {
+            return Ok(false);
+        }
+        self.run("Set Rich Text", ops);
+        self.status = "Updated shape text.".into();
+        Ok(true)
+    }
+
+    /// Inserts a native vector Table group on the active page in one atomic undoable transaction.
+    pub fn insert_table(
+        &mut self,
+        rows: usize,
+        cols: usize,
+        headers: &[&str],
+    ) -> Result<ShapeId, String> {
+        let (table_id, ops) = create_table_ops(&self.diagram, self.page_idx, rows, cols, headers)?;
+        self.run("Insert Table", ops);
+        self.status = format!("Inserted {rows}x{cols} table.");
+        Ok(table_id)
+    }
+
+    /// Updates a single table cell `(row, col)` (supporting inline rich-text markup)
+    /// in one atomic undoable transaction.
+    pub fn set_table_cell(
+        &mut self,
+        table_id: ShapeId,
+        row: usize,
+        col: usize,
+        text: &str,
+    ) -> Result<bool, String> {
+        let ops = set_table_cell_ops(&self.diagram, self.page_idx, table_id, row, col, text)?;
+        if ops.is_empty() {
+            return Ok(false);
+        }
+        self.run("Edit Table Cell", ops);
+        self.status = format!("Updated table cell R{}C{}.", row + 1, col + 1);
+        Ok(true)
+    }
+
+    /// Appends one row to `table_id`, resizing the table and cells inside page bounds.
+    pub fn add_table_row(&mut self, table_id: ShapeId) -> Result<bool, String> {
+        let ops = add_table_row_ops(&self.diagram, self.page_idx, table_id)?;
+        if ops.is_empty() {
+            return Ok(false);
+        }
+        self.run("Add Table Row", ops);
+        self.status = "Added table row.".into();
+        Ok(true)
+    }
+
+    /// Appends one column to `table_id`, resizing the table and cells inside page bounds.
+    pub fn add_table_col(&mut self, table_id: ShapeId) -> Result<bool, String> {
+        let ops = add_table_col_ops(&self.diagram, self.page_idx, table_id)?;
+        if ops.is_empty() {
+            return Ok(false);
+        }
+        self.run("Add Table Column", ops);
+        self.status = "Added table column.".into();
+        Ok(true)
     }
 
     /// Computes a structural & visual diff from this document's open-time `baseline` to

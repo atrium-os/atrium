@@ -5771,3 +5771,282 @@ fn wave11_odg_edit_export_high_dpi_png_and_interactive_svg() {
         vec![Cmd::ExportOdg, Cmd::ExportPngHighDpi]
     );
 }
+
+fn collect_tree_texts(tree: &NodeTree) -> Vec<String> {
+    collect_all_node_ids(tree)
+        .into_iter()
+        .filter_map(|id| match tree.get(id) {
+            Some(Node::Text { content, .. }) => Some(content.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn wave13_richtext_inline_markup_inspector_controls_palette_and_undo_redo() {
+    use atrium_diagram::inspector::InspectorAction;
+    use officina_diagram::richtext::{format_inline_rich_text, BULLET_PREFIX, MONO_FONT_FAMILY};
+
+    let (view, mut app) = make_app();
+    view.run_cmd(Cmd::InsertRect);
+    let _ = app.tick();
+    let sid = view.canvas.borrow().selected[0];
+
+    // 1. Inline text edit round-trips lightweight inline rich-text markup into native multi-run ShapeText.
+    app.handle_event(key_down(Key::Enter, "", Modifiers::default()));
+    let _ = app.tick();
+    assert!(view.canvas.borrow().text_edit.is_some());
+
+    let markup = "- **Launch** *fast* `v2`";
+    for ch in markup.chars() {
+        app.handle_event(key_down(Key::Char, &ch.to_string(), Modifiers::default()));
+    }
+    app.handle_event(key_down(Key::Enter, "", Modifiers::default()));
+    let _ = app.tick();
+    assert!(view.canvas.borrow().text_edit.is_none());
+
+    {
+        let doc = view.doc.borrow();
+        let sh = doc.current_page().unwrap().shape(sid).unwrap();
+        assert_eq!(sh.text.plain_string(), format!("{BULLET_PREFIX}Launch fast v2"));
+        assert_eq!(format_inline_rich_text(&sh.text), markup);
+        assert!(sh.text.char_styles.iter().any(|c| c.bold));
+        assert!(sh.text.char_styles.iter().any(|c| c.italic));
+        assert!(sh.text.char_styles.iter().any(|c| c.font == MONO_FONT_FAMILY));
+    }
+
+    // Re-opening FrameEdit loads lossless inline markup back into the editor.
+    app.handle_event(key_down(Key::Enter, "", Modifiers::default()));
+    let _ = app.tick();
+    assert_eq!(
+        view.canvas.borrow().text_edit.as_ref().map(|e| e.text.as_str()),
+        Some(markup)
+    );
+    app.handle_event(key_down(Key::Escape, "", Modifiers::default()));
+    let _ = app.tick();
+
+    // 2. Contextual Selection Inspector renders TEXT controls (`B`, `I`, `•`, `A-`, `A+`).
+    let _ = app.tick();
+    let labels = collect_tree_texts(app.tree());
+    assert!(labels.iter().any(|t| t.starts_with("TEXT (")), "TEXT section missing: {labels:?}");
+    for btn in ["B", "I", "•", "A-", "A+"] {
+        assert!(labels.iter().any(|t| t == btn), "missing rich-text button {btn}");
+    }
+
+    // Toggle Bold, Italic, Bullet OFF, Size +2pt via Inspector and verify Undo/Redo.
+    let size_before = view
+        .doc
+        .borrow()
+        .current_page()
+        .unwrap()
+        .shape(sid)
+        .unwrap()
+        .text
+        .char_styles[0]
+        .size_pt;
+    view.run_inspector_action(InspectorAction::RichTextToggleBold);
+    view.run_inspector_action(InspectorAction::RichTextToggleItalic);
+    view.run_inspector_action(InspectorAction::RichTextToggleBullet);
+    view.run_inspector_action(InspectorAction::RichTextFontSizeDelta(2.0));
+    let _ = app.tick();
+    {
+        let doc = view.doc.borrow();
+        let sh = doc.current_page().unwrap().shape(sid).unwrap();
+        assert!(sh.text.char_styles.iter().all(|c| c.bold));
+        assert!(sh.text.char_styles.iter().all(|c| c.italic));
+        assert!(!sh.text.plain_string().starts_with(BULLET_PREFIX));
+        assert!((sh.text.char_styles[0].size_pt - (size_before + 2.0)).abs() < 1e-6);
+    }
+
+    // Command Palette exposes Text formatting entries.
+    {
+        let mut pal = view.palette.borrow_mut();
+        pal.open();
+        pal.query.set(TextEdit::new("Text:"));
+        assert!(pal.matches().len() >= 6);
+        pal.close();
+    }
+
+    // Undo all 4 style ops back to the inline-markup state.
+    for _ in 0..4 {
+        view.run_cmd(Cmd::Undo);
+    }
+    assert_eq!(
+        format_inline_rich_text(&view.doc.borrow().current_page().unwrap().shape(sid).unwrap().text),
+        markup
+    );
+    for _ in 0..4 {
+        view.run_cmd(Cmd::Redo);
+    }
+    assert!(
+        (view.doc.borrow().current_page().unwrap().shape(sid).unwrap().text.char_styles[0].size_pt
+            - (size_before + 2.0))
+            .abs()
+            < 1e-6
+    );
+}
+
+#[test]
+fn wave13_interactive_table_ui_inspector_palette_and_undo_redo() {
+    use atrium_diagram::inspector::InspectorAction;
+    use officina_diagram::table::{find_table_for_shape, read_table_grid};
+
+    let (view, mut app) = make_app();
+
+    // Command Palette exposes Insert Table + row/column actions.
+    {
+        let mut pal = view.palette.borrow_mut();
+        pal.open();
+        pal.query.set(TextEdit::new("Insert Table"));
+        assert!(pal.matches().iter().any(|e| e.cmd == Cmd::InsertTable));
+        pal.close();
+    }
+
+    // Insert 3x3 table via Cmd::InsertTable.
+    view.run_cmd(Cmd::InsertTable);
+    let _ = app.tick();
+    let table_id = view.canvas.borrow().selected[0];
+    {
+        let doc = view.doc.borrow();
+        let page = doc.current_page().unwrap();
+        assert_eq!(find_table_for_shape(page, table_id), Some((table_id, None)));
+        let (rows, cols, grid) = read_table_grid(page, table_id).expect("table grid");
+        assert_eq!((rows, cols), (3, 3));
+        assert_eq!(grid[0], vec!["Name", "Details", "Status"]);
+    }
+
+    // Selection Inspector shows contextual TABLE section with `+ Row`, `+ Col`, `Edit Cell`.
+    let labels = collect_tree_texts(app.tree());
+    assert!(labels.iter().any(|t| t == "TABLE (3x3)"), "TABLE section missing: {labels:?}");
+    assert!(labels.iter().any(|t| t == "+ Row"));
+    assert!(labels.iter().any(|t| t == "+ Col"));
+    assert!(labels.iter().any(|t| t == "Edit Cell"));
+
+    // Edit cell (1, 0) via Inspector inline edit flow with rich text, then add row + column.
+    view.run_inspector_action(InspectorAction::BeginEditTableCell {
+        table_id,
+        row: 1,
+        col: 0,
+    });
+    assert_eq!(
+        view.inspector_state.borrow().editing_table_cell,
+        Some((table_id, 1, 0))
+    );
+    view.run_inspector_action(InspectorAction::CommitTableCell {
+        table_id,
+        row: 1,
+        col: 0,
+        text: "**Gateway** `v2`".into(),
+    });
+    assert!(view.inspector_state.borrow().editing_table_cell.is_none());
+
+    view.run_inspector_action(InspectorAction::AddTableRow);
+    view.run_inspector_action(InspectorAction::AddTableCol);
+    let _ = app.tick();
+    let labels_grown = collect_tree_texts(app.tree());
+    assert!(labels_grown.iter().any(|t| t == "TABLE (4x4)"));
+
+    {
+        let doc = view.doc.borrow();
+        let (r, c, grid) = read_table_grid(doc.current_page().unwrap(), table_id).expect("4x4 grid");
+        assert_eq!((r, c), (4, 4));
+        assert_eq!(grid[0], vec!["Name", "Details", "Status", "Column 4"]);
+        assert_eq!(grid[1][0], "Gateway v2");
+    }
+
+    // Undo all 4 operations (Add Col, Add Row, Edit Cell, Insert Table) -> empty page, then Redo.
+    for _ in 0..4 {
+        view.run_cmd(Cmd::Undo);
+    }
+    assert!(view.doc.borrow().current_page().unwrap().shapes.is_empty());
+    for _ in 0..4 {
+        view.run_cmd(Cmd::Redo);
+    }
+    let (r, c, grid) =
+        read_table_grid(view.doc.borrow().current_page().unwrap(), table_id).expect("redone grid");
+    assert_eq!((r, c), (4, 4));
+    assert_eq!(grid[1][0], "Gateway v2");
+}
+
+#[test]
+fn wave13_undo_history_and_keyboard_shortcuts_overlays_and_720p_chrome_bounds() {
+    let dirty = Arc::new(AtomicBool::new(true));
+    let view = DiagramApp::new(Doc::new("Layout720p.odiagram"), dirty.clone(), (1280.0, 720.0));
+    let mut app = App::new_with_flag(view.clone(), dirty);
+
+    // 1. Verify unselected 1280x720 toolbar stays <= 1,272 px and unselected Inspector fits cleanly inside 720 px.
+    let _ = app.tick();
+    let mut max_toolbar_right = 0.0_f32;
+    let mut max_insp_bottom = 0.0_f32;
+    let insp_left = 1280.0 - atrium_diagram::inspector::INSPECTOR_W;
+    let content_bottom = 720.0 - atrium_diagram::app::STATUS_H - atrium_diagram::stencil_dock::TABS_H;
+    for id in collect_all_node_ids(app.tree()) {
+        let r = match app.tree().get(id) {
+            Some(Node::Rect { rect, .. }) | Some(Node::Text { rect, .. }) => *rect,
+            _ => continue,
+        };
+        // Ignore full-width background rect (`w == 1280.0`).
+        if r.y() < atrium_diagram::app::TOOLBAR_H && r.w() < 1200.0 {
+            max_toolbar_right = max_toolbar_right.max(r.x() + r.w());
+        }
+        if r.x() >= insp_left && r.y() >= atrium_diagram::app::TOOLBAR_H && r.h() < 200.0 {
+            max_insp_bottom = max_insp_bottom.max(r.y() + r.h());
+        }
+    }
+    assert!(
+        max_toolbar_right <= 1272.0,
+        "1280x720 toolbar exceeded 1272px: {max_toolbar_right}"
+    );
+    assert!(
+        max_insp_bottom <= content_bottom + 1.0,
+        "unselected Inspector clipped past content_bottom ({content_bottom}): {max_insp_bottom}"
+    );
+
+    // 2. Perform edits and verify Doc::undo_labels() / redo_labels() + Undo History overlay.
+    view.run_cmd(Cmd::InsertRect);
+    view.run_cmd(Cmd::InsertTable);
+    assert_eq!(view.doc.borrow().undo_labels(), &["Insert Shape", "Insert Table"]);
+    assert!(view.doc.borrow().redo_labels().is_empty());
+
+    view.run_cmd(Cmd::Undo);
+    assert_eq!(view.doc.borrow().undo_labels(), &["Insert Shape"]);
+    assert_eq!(view.doc.borrow().redo_labels(), &["Insert Table"]);
+
+    // Command Palette exposes both overlays.
+    {
+        let mut pal = view.palette.borrow_mut();
+        pal.open();
+        pal.query.set(TextEdit::new("Show Undo History"));
+        assert!(pal.matches().iter().any(|e| e.cmd == Cmd::ToggleHistory));
+        pal.query.set(TextEdit::new("Keyboard Shortcuts"));
+        assert!(pal.matches().iter().any(|e| e.cmd == Cmd::ToggleShortcuts));
+        pal.close();
+    }
+
+    view.run_cmd(Cmd::ToggleHistory);
+    assert!(view.history_open.get());
+    let _ = app.tick();
+    let hist_texts = collect_tree_texts(app.tree());
+    assert!(hist_texts.iter().any(|t| t.contains("UNDO HISTORY (1 undo / 1 redo)")));
+    assert!(hist_texts.iter().any(|t| t.contains("Insert Shape")));
+    assert!(hist_texts.iter().any(|t| t.contains("[Redo +1] Insert Table")));
+
+    // Escape closes Undo History overlay.
+    app.handle_event(key_down(Key::Escape, "", Modifiers::default()));
+    let _ = app.tick();
+    assert!(!view.history_open.get());
+
+    // 3. `?` opens Keyboard Shortcuts overlay; `Esc` closes it cleanly.
+    app.handle_event(key_down(Key::Char, "?", Modifiers::default()));
+    let _ = app.tick();
+    assert!(view.shortcuts_open.get());
+    let sc_texts = collect_tree_texts(app.tree());
+    assert!(sc_texts.iter().any(|t| t == "Keyboard Shortcuts"));
+    assert!(sc_texts.iter().any(|t| t == "Ctrl+K"));
+    assert!(sc_texts.iter().any(|t| t == "Command Palette"));
+
+    app.handle_event(key_down(Key::Escape, "", Modifiers::default()));
+    let _ = app.tick();
+    assert!(!view.shortcuts_open.get());
+}
+

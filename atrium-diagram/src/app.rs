@@ -22,8 +22,10 @@ use officina_diagram::ops::{
     duplicate_selection_ops, group_shapes_ops, reorder_op, ungroup_shape_ops, DiagramOp,
     ZOrderAction,
 };
+use officina_diagram::richtext::RichTextPatch;
 use officina_diagram::routing::{LineRouteExt, RouteStyle};
 use officina_diagram::swimlanes::SwimlaneOrientation;
+use officina_diagram::table::find_table_for_shape;
 use officina_diagram::templates::{builtin_templates, instantiate_template};
 use officina_diagram::validate::{validate_diagram, RuleSet, ValidationIssue};
 use officina_text::layout::{FixedFonts, Fonts, PinnedFonts};
@@ -169,6 +171,17 @@ pub enum Cmd {
     AddMindMapSibling,
     InsertTimeline,
     AddTimelineMilestone,
+    InsertTable,
+    AddTableRow,
+    AddTableCol,
+    RichTextBold,
+    RichTextItalic,
+    RichTextUnderline,
+    RichTextBullet,
+    RichTextSizeUp,
+    RichTextSizeDown,
+    ToggleHistory,
+    ToggleShortcuts,
     CompareWithBaseline,
     ClearDiff,
     AddComment,
@@ -240,6 +253,8 @@ enum UiAction {
     JumpToDiff(usize),
     CloseDiff,
     ClosePalette,
+    CloseHistory,
+    CloseShortcuts,
 }
 
 /// Pergola `View` for Atrium Diagram.
@@ -264,6 +279,8 @@ pub struct DiagramApp {
     pub diff_open: Rc<Cell<bool>>,
     pub active_diff: Rc<RefCell<Option<DiagramDiff>>>,
     pub diff_source_label: Rc<RefCell<String>>,
+    pub history_open: Rc<Cell<bool>>,
+    pub shortcuts_open: Rc<Cell<bool>>,
     pub presentation_mode: Rc<Cell<bool>>,
     replaced_doc: Rc<RefCell<Option<Doc>>>,
     pub dock_tab: Rc<Cell<DockTab>>,
@@ -343,6 +360,8 @@ impl DiagramApp {
             diff_open: Rc::new(Cell::new(false)),
             active_diff: Rc::new(RefCell::new(None)),
             diff_source_label: Rc::new(RefCell::new(String::new())),
+            history_open: Rc::new(Cell::new(false)),
+            shortcuts_open: Rc::new(Cell::new(false)),
             presentation_mode: Rc::new(Cell::new(false)),
             replaced_doc: Rc::new(RefCell::new(None)),
             dock_tab: Rc::new(Cell::new(DockTab::Stencils)),
@@ -396,6 +415,8 @@ impl DiagramApp {
         self.find.borrow_mut().close();
         self.templates_open.set(false);
         self.diff_open.set(false);
+        self.history_open.set(false);
+        self.shortcuts_open.set(false);
         *self.active_diff.borrow_mut() = None;
         self.diff_source_label.borrow_mut().clear();
         self.format_painter_armed.set(false);
@@ -486,6 +507,14 @@ impl DiagramApp {
                 }
                 UiAction::ClosePalette => {
                     self.palette.borrow_mut().close();
+                    self.changed();
+                }
+                UiAction::CloseHistory => {
+                    self.history_open.set(false);
+                    self.changed();
+                }
+                UiAction::CloseShortcuts => {
+                    self.shortcuts_open.set(false);
                     self.changed();
                 }
             }
@@ -892,6 +921,51 @@ impl DiagramApp {
             }
             Cmd::TogglePresentation => {
                 self.toggle_presentation_mode();
+            }
+            Cmd::InsertTable => {
+                let _ = self.insert_table();
+            }
+            Cmd::AddTableRow => {
+                let _ = self.add_table_row();
+            }
+            Cmd::AddTableCol => {
+                let _ = self.add_table_col();
+            }
+            Cmd::RichTextBold => {
+                self.run_inspector_action(InspectorAction::RichTextToggleBold);
+            }
+            Cmd::RichTextItalic => {
+                self.run_inspector_action(InspectorAction::RichTextToggleItalic);
+            }
+            Cmd::RichTextUnderline => {
+                let next_u = {
+                    let sel = self.canvas.borrow().selected.clone();
+                    let d = self.doc.borrow();
+                    sel.first()
+                        .and_then(|&id| d.current_page().and_then(|p| p.shape(id)))
+                        .is_some_and(|s| !s.text.char_styles.first().is_some_and(|c| c.underline))
+                };
+                let _ = self.apply_rich_text_style(&RichTextPatch {
+                    underline: Some(next_u),
+                    ..Default::default()
+                });
+            }
+            Cmd::RichTextBullet => {
+                self.run_inspector_action(InspectorAction::RichTextToggleBullet);
+            }
+            Cmd::RichTextSizeUp => {
+                self.run_inspector_action(InspectorAction::RichTextFontSizeDelta(2.0));
+            }
+            Cmd::RichTextSizeDown => {
+                self.run_inspector_action(InspectorAction::RichTextFontSizeDelta(-2.0));
+            }
+            Cmd::ToggleHistory => {
+                self.history_open.set(!self.history_open.get());
+                self.changed();
+            }
+            Cmd::ToggleShortcuts => {
+                self.shortcuts_open.set(!self.shortcuts_open.get());
+                self.changed();
             }
             Cmd::PresentationNext => {
                 let _ = self.presentation_step(1);
@@ -1579,6 +1653,18 @@ impl DiagramApp {
                 let _ = self.add_timeline_milestone();
                 return;
             }
+            InspectorAction::InsertTable => {
+                let _ = self.insert_table();
+                return;
+            }
+            InspectorAction::AddTableRow => {
+                let _ = self.add_table_row();
+                return;
+            }
+            InspectorAction::AddTableCol => {
+                let _ = self.add_table_col();
+                return;
+            }
             _ => {}
         }
         let is_fit_page = matches!(action, InspectorAction::FitPageToContent);
@@ -1944,6 +2030,161 @@ impl DiagramApp {
         }
     }
 
+    /// Applies `patch` to every currently selected shape in one atomic undoable transaction.
+    pub fn apply_rich_text_style(&self, patch: &RichTextPatch) -> bool {
+        let sel = self.canvas.borrow().selected.clone();
+        if sel.is_empty() {
+            return false;
+        }
+        let mut doc = self.doc.borrow_mut();
+        let mut ops = Vec::new();
+        for sid in sel {
+            match officina_diagram::richtext::apply_rich_text_style_ops(
+                &doc.diagram,
+                doc.page_idx,
+                sid,
+                patch,
+            ) {
+                Ok(mut shape_ops) => ops.append(&mut shape_ops),
+                Err(msg) => {
+                    doc.status = format!("Text format error: {msg}");
+                    drop(doc);
+                    self.changed();
+                    return false;
+                }
+            }
+        }
+        if ops.is_empty() {
+            return false;
+        }
+        doc.run("Format Rich Text", ops);
+        doc.status = "Updated text formatting.".into();
+        drop(doc);
+        self.changed();
+        true
+    }
+
+    /// Parses inline rich-text markup onto `shape_id` in one atomic undoable transaction.
+    pub fn set_shape_rich_text(&self, shape_id: ShapeId, markup: &str) -> bool {
+        let res = self.doc.borrow_mut().set_shape_rich_text(shape_id, markup);
+        match res {
+            Ok(changed) => {
+                if changed {
+                    self.changed();
+                }
+                changed
+            }
+            Err(msg) => {
+                self.doc.borrow_mut().status = format!("Text update error: {msg}");
+                self.changed();
+                false
+            }
+        }
+    }
+
+    /// Inserts a crisp 3x3 native vector Table on the active page and selects it.
+    pub fn insert_table(&self) -> Option<ShapeId> {
+        match self
+            .doc
+            .borrow_mut()
+            .insert_table(3, 3, &["Name", "Details", "Status"])
+        {
+            Ok(tid) => {
+                let mut cv = self.canvas.borrow_mut();
+                cv.editing_group = None;
+                cv.text_edit = None;
+                cv.selected = vec![tid];
+                drop(cv);
+                self.changed();
+                Some(tid)
+            }
+            Err(msg) => {
+                self.doc.borrow_mut().status = format!("Table unavailable: {msg}");
+                self.changed();
+                None
+            }
+        }
+    }
+
+    /// Updates a single cell `(row, col)` of `table_id` (supporting inline rich-text markup).
+    pub fn set_table_cell(
+        &self,
+        table_id: ShapeId,
+        row: usize,
+        col: usize,
+        text: &str,
+    ) -> bool {
+        match self.doc.borrow_mut().set_table_cell(table_id, row, col, text) {
+            Ok(changed) => {
+                if changed {
+                    self.changed();
+                }
+                changed
+            }
+            Err(msg) => {
+                self.doc.borrow_mut().status = format!("Table cell error: {msg}");
+                self.changed();
+                false
+            }
+        }
+    }
+
+    fn resolve_target_table(&self) -> Option<ShapeId> {
+        let sel = self.canvas.borrow().selected.first().copied();
+        let d = self.doc.borrow();
+        let page = d.current_page()?;
+        sel.and_then(|id| find_table_for_shape(page, id).map(|(tid, _)| tid))
+            .or_else(|| {
+                page.shapes
+                    .iter()
+                    .find_map(|s| find_table_for_shape(page, s.id).map(|(tid, _)| tid))
+            })
+    }
+
+    /// Appends one row to the selected Table (or the first Table on the active page).
+    pub fn add_table_row(&self) -> bool {
+        let Some(table_id) = self.resolve_target_table() else {
+            self.doc.borrow_mut().status = "Select a table first.".into();
+            self.changed();
+            return false;
+        };
+        match self.doc.borrow_mut().add_table_row(table_id) {
+            Ok(changed) => {
+                if changed {
+                    self.changed();
+                }
+                changed
+            }
+            Err(msg) => {
+                self.doc.borrow_mut().status = format!("Add table row failed: {msg}");
+                self.changed();
+                false
+            }
+        }
+    }
+
+    /// Appends one column to the selected Table (or the first Table on the active page).
+    pub fn add_table_col(&self) -> bool {
+        let Some(table_id) = self.resolve_target_table() else {
+            self.doc.borrow_mut().status = "Select a table first.".into();
+            self.changed();
+            return false;
+        };
+        match self.doc.borrow_mut().add_table_col(table_id) {
+            Ok(changed) => {
+                if changed {
+                    self.changed();
+                }
+                changed
+            }
+            Err(msg) => {
+                self.doc.borrow_mut().status = format!("Add table column failed: {msg}");
+                self.changed();
+                false
+            }
+        }
+    }
+
     /// Compares the current diagram against its open-time baseline snapshot and opens the
     /// floating Diff Summary Panel + visual canvas overlays.
     pub fn compare_with_baseline(&self) {
@@ -2048,6 +2289,8 @@ impl DiagramApp {
         self.comments_open.set(false);
         self.validation_open.set(false);
         self.diff_open.set(false);
+        self.history_open.set(false);
+        self.shortcuts_open.set(false);
         self.format_painter_armed.set(false);
         self.renaming_page.set(None);
         self.renaming_layer.set(None);
@@ -2660,7 +2903,9 @@ impl DiagramApp {
         // 4. Global diagram shortcuts.
         match key {
             Key::Escape => {
-                if self.templates_open.replace(false) {
+                if self.shortcuts_open.replace(false) {
+                    self.changed();
+                } else if self.templates_open.replace(false) {
                     self.changed();
                 } else if self.find.borrow().open {
                     self.find.borrow_mut().close();
@@ -2673,6 +2918,8 @@ impl DiagramApp {
                     self.changed();
                 } else if self.inspector_state.borrow().is_editing() {
                     self.inspector_state.borrow_mut().clear_edits();
+                    self.changed();
+                } else if self.history_open.replace(false) {
                     self.changed();
                 } else if self.diff_open.replace(false) {
                     self.changed();
@@ -2733,6 +2980,9 @@ impl DiagramApp {
                 "z" if modifiers.shift => self.run_cmd(Cmd::Redo),
                 "z" => self.run_cmd(Cmd::Undo),
                 "y" => self.run_cmd(Cmd::Redo),
+                "b" => self.run_cmd(Cmd::RichTextBold),
+                "i" => self.run_cmd(Cmd::RichTextItalic),
+                "u" => self.run_cmd(Cmd::RichTextUnderline),
                 "c" if modifiers.shift => self.run_cmd(Cmd::CopyFormat),
                 "c" => self.run_cmd(Cmd::Copy),
                 "x" => self.run_cmd(Cmd::Cut),
@@ -2772,6 +3022,7 @@ impl DiagramApp {
                 "t" => self.run_cmd(Cmd::ToolText),
                 "h" => self.run_cmd(Cmd::ToolPan),
                 "m" => self.run_cmd(Cmd::ToggleMinimap),
+                "?" => self.run_cmd(Cmd::ToggleShortcuts),
                 _ => {}
             },
             _ => {}
@@ -3784,6 +4035,65 @@ impl View for DiagramApp {
                     },
                 );
             }
+        }
+
+        // 9b4. Floating Undo History panel overlay (when toggled open).
+        if self.history_open.get() {
+            let panel_w = 296.0_f32.min((viewport.w() - 24.0).max(200.0));
+            let panel_h = (content_h - 24.0).clamp(180.0, 420.0);
+            let panel_x = (viewport.x() + viewport.w() - panel_w - 12.0).max(viewport.x() + 12.0);
+            let panel_y = content_top + 12.0;
+            let panel_r = Rect::new(panel_x, panel_y, panel_w, panel_h);
+            let (undo_labels, redo_labels) = {
+                let d = self.doc.borrow();
+                (d.undo_labels().to_vec(), d.redo_labels().to_vec())
+            };
+            let a_undo = self.ui_actions.clone();
+            let d_undo = self.dirty_flag.clone();
+            let a_redo = self.ui_actions.clone();
+            let d_redo = self.dirty_flag.clone();
+            let a_cls = self.ui_actions.clone();
+            let d_cls = self.dirty_flag.clone();
+            inspector::render_history_panel(
+                ctx,
+                panel_r,
+                &undo_labels,
+                &redo_labels,
+                move || {
+                    a_undo
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(UiAction::Cmd(Cmd::Undo));
+                    d_undo.store(true, Ordering::Release);
+                },
+                move || {
+                    a_redo
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(UiAction::Cmd(Cmd::Redo));
+                    d_redo.store(true, Ordering::Release);
+                },
+                move || {
+                    a_cls
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(UiAction::CloseHistory);
+                    d_cls.store(true, Ordering::Release);
+                },
+            );
+        }
+
+        // 9b5. Centered Keyboard Shortcuts overlay (`?`, `Esc` to close).
+        if self.shortcuts_open.get() {
+            let a_cls = self.ui_actions.clone();
+            let d_cls = self.dirty_flag.clone();
+            inspector::render_shortcuts_panel(ctx, win_w, win_h, move || {
+                a_cls
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(UiAction::CloseShortcuts);
+                d_cls.store(true, Ordering::Release);
+            });
         }
 
         // 9c. New-from-Template Gallery modal dialog (all 6 built-in templates).

@@ -9,10 +9,10 @@
 
 use officina_diagram::geom::{apply, invert, shape_to_parent};
 use officina_diagram::model::{
-    CharStyle, Color, Page, PageId, ParaStyle, Shape, ShapeId, ShapeText, TextRun, TextTransform,
-    MAX_TEXT_PER_SHAPE,
+    CharStyle, Color, Page, PageId, ParaStyle, Shape, ShapeId, ShapeText, TextTransform,
 };
 use officina_diagram::ops::DiagramOp;
+use officina_diagram::richtext::{format_inline_rich_text, parse_inline_rich_text, MAX_TEXT_BYTES};
 use pergola::event::{Event, Key, KeyEventKind};
 use pergola::geom::Point;
 
@@ -33,15 +33,20 @@ pub struct FrameEdit {
     pub auto_halo: bool,
     pub connector_text_xform: Option<TextTransform>,
     pub text: String,
+    initial_text: String,
     pub caret: usize,
     pub anchor: usize,
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
+    initial_bold: bool,
+    initial_italic: bool,
+    initial_underline: bool,
 }
 
 impl FrameEdit {
-    /// Starts editing `shape_id` on `page_id`, placing the caret at the end of its text.
+    /// Starts editing `shape_id` on `page_id`, loading lightweight inline rich-text
+    /// markup (`**bold**`, `*italic*`, `` `mono` ``, `- bullets`) and placing the caret at the end.
     pub fn begin(doc: &Doc, page_id: PageId, shape_id: ShapeId) -> Self {
         let shape_opt = doc.diagram.page(page_id).and_then(|p| p.shape(shape_id));
         let original = shape_opt.map(|s| s.text.clone()).unwrap_or_default();
@@ -51,9 +56,20 @@ impl FrameEdit {
         let connector_text_xform = shape_opt
             .filter(|s| s.is_1d && s.text.xform.is_none())
             .map(default_connector_text_xform);
-        let text = original.plain_string();
+        let text = format_inline_rich_text(&original);
         let end = text.len();
-        let cs = original.char_styles.first().cloned().unwrap_or_default();
+        let cs = original
+            .char_styles
+            .iter()
+            .find(|c| c.ix == 0)
+            .or_else(|| original.char_styles.first())
+            .cloned()
+            .unwrap_or_default();
+        // Existing bold/italic runs are represented directly in `text` via `**...**` / `*...*`,
+        // so base bold/italic flags only activate when toggled live during editing (or when the
+        // shape started empty with an explicit base style).
+        let base_bold = if original.runs.is_empty() { cs.bold } else { false };
+        let base_italic = if original.runs.is_empty() { cs.italic } else { false };
         FrameEdit {
             page_id,
             shape_id,
@@ -62,21 +78,29 @@ impl FrameEdit {
             original_text_bkgnd,
             auto_halo,
             connector_text_xform,
+            initial_text: text.clone(),
             text,
             caret: end,
             anchor: end,
-            bold: cs.bold,
-            italic: cs.italic,
+            bold: base_bold,
+            italic: base_italic,
             underline: cs.underline,
+            initial_bold: base_bold,
+            initial_italic: base_italic,
+            initial_underline: cs.underline,
         }
     }
 
     /// Commits changes as a single undoable transaction (including white halo
     /// `text_bkgnd` for 1D connectors), or no-ops if unchanged.
     pub fn finish(self, doc: &mut Doc) -> bool {
-        let new_text = self.build_shape_text();
         let apply_halo = self.auto_halo && !self.text.is_empty();
-        if new_text == self.original && !apply_halo {
+        let unchanged = self.text == self.initial_text
+            && self.bold == self.initial_bold
+            && self.italic == self.initial_italic
+            && self.underline == self.initial_underline;
+        let new_text = self.build_shape_text();
+        if (unchanged || new_text == self.original) && !apply_halo {
             // Restore original live state if any transient preview happened.
             if let Some(sh) = doc
                 .diagram
@@ -154,7 +178,7 @@ impl FrameEdit {
             .len()
             .saturating_sub(sel_b.saturating_sub(sel_a))
             .saturating_add(s.len());
-        if next_len > MAX_TEXT_PER_SHAPE {
+        if next_len > MAX_TEXT_BYTES {
             return;
         }
         self.delete_selected_range();
@@ -351,7 +375,9 @@ impl FrameEdit {
         let mut cs = self
             .original
             .char_styles
-            .first()
+            .iter()
+            .find(|c| c.ix == 0)
+            .or_else(|| self.original.char_styles.first())
             .cloned()
             .unwrap_or_else(CharStyle::default);
         cs.ix = 0;
@@ -362,35 +388,20 @@ impl FrameEdit {
         let ps = self
             .original
             .para_styles
-            .first()
+            .iter()
+            .find(|p| p.ix == 0)
+            .or_else(|| self.original.para_styles.first())
             .cloned()
             .unwrap_or_else(ParaStyle::default);
 
-        let runs = if self.text.is_empty() {
-            Vec::new()
-        } else {
-            vec![TextRun {
-                text: self.text.clone(),
-                char_ix: 0,
-                para_ix: 0,
-                field_ix: None,
-            }]
-        };
-
-        let xform = if self.text.is_empty() {
+        let mut parsed = parse_inline_rich_text(&self.text, &cs, &ps);
+        parsed.tabs = self.original.tabs.clone();
+        parsed.xform = if self.text.is_empty() {
             self.original.xform
         } else {
             self.original.xform.or(self.connector_text_xform)
         };
-
-        ShapeText {
-            runs,
-            char_styles: vec![cs],
-            para_styles: vec![ps],
-            tabs: self.original.tabs.clone(),
-            fields: self.original.fields.clone(),
-            xform,
-        }
+        parsed
     }
 
     fn sync_live(&self, doc: &mut Doc) {

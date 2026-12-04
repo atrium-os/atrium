@@ -20,9 +20,13 @@ use officina_diagram::model::{
     PropType, Shape, ShapeId, ShapeProperty,
 };
 use officina_diagram::ops::DiagramOp;
+use officina_diagram::richtext::{
+    apply_rich_text_style_ops, format_inline_rich_text, RichTextPatch, BULLET_PREFIX,
+};
 use officina_diagram::routing::{self, LineRouteExt, RouteStyle, MANUAL_WAYPOINTS_CELL};
 use officina_diagram::shapesheet;
 use officina_diagram::swimlanes::SwimlaneOrientation;
+use officina_diagram::table::{find_table_for_shape, read_table_grid, CELL_TABLE_COL, CELL_TABLE_ID, CELL_TABLE_ROLE, CELL_TABLE_ROW};
 use officina_diagram::themes::{builtin_themes, find_builtin_theme};
 use officina_diagram::timeline::find_timeline_bar_for_shape;
 use officina_diagram::units::Unit;
@@ -72,6 +76,8 @@ pub struct InspectorState {
     pub comment_edit: Mutable<TextEdit>,
     pub editing_hyperlink: Option<ShapeId>,
     pub hyperlink_edit: Mutable<TextEdit>,
+    pub editing_table_cell: Option<(ShapeId, usize, usize)>,
+    pub table_cell_edit: Mutable<TextEdit>,
 }
 
 impl InspectorState {
@@ -84,7 +90,9 @@ impl InspectorState {
             editing_comment: None,
             comment_edit: Mutable::with_dirty(TextEdit::new(""), dirty.clone()),
             editing_hyperlink: None,
-            hyperlink_edit: Mutable::with_dirty(TextEdit::new(""), dirty),
+            hyperlink_edit: Mutable::with_dirty(TextEdit::new(""), dirty.clone()),
+            editing_table_cell: None,
+            table_cell_edit: Mutable::with_dirty(TextEdit::new(""), dirty),
         }
     }
 
@@ -93,6 +101,7 @@ impl InspectorState {
         self.editing_cell = None;
         self.editing_comment = None;
         self.editing_hyperlink = None;
+        self.editing_table_cell = None;
     }
 
     pub fn is_editing(&self) -> bool {
@@ -100,6 +109,7 @@ impl InspectorState {
             || self.editing_cell.is_some()
             || self.editing_comment.is_some()
             || self.editing_hyperlink.is_some()
+            || self.editing_table_cell.is_some()
     }
 }
 
@@ -183,6 +193,25 @@ pub enum InspectorAction {
     AddMindMapSibling,
     InsertTimeline,
     AddTimelineMilestone,
+    RichTextToggleBold,
+    RichTextToggleItalic,
+    RichTextToggleBullet,
+    RichTextFontSizeDelta(f64),
+    InsertTable,
+    AddTableRow,
+    AddTableCol,
+    BeginEditTableCell {
+        table_id: ShapeId,
+        row: usize,
+        col: usize,
+    },
+    CommitTableCell {
+        table_id: ShapeId,
+        row: usize,
+        col: usize,
+        text: String,
+    },
+    CancelEditTableCell,
 }
 
 /// Returns the next curated Visio arrowhead id in `0..=45` after `cur`.
@@ -852,6 +881,89 @@ pub fn apply_action(
         InspectorAction::JumpHyperlink => {
             return false;
         }
+        InspectorAction::RichTextToggleBold
+        | InspectorAction::RichTextToggleItalic
+        | InspectorAction::RichTextToggleBullet
+        | InspectorAction::RichTextFontSizeDelta(_) => {
+            let Some(&first_id) = selected.first() else {
+                return false;
+            };
+            let patch = {
+                let Some(sh0) = doc.current_page().and_then(|p| p.shape(first_id)) else {
+                    return false;
+                };
+                match &action {
+                    InspectorAction::RichTextToggleBold => RichTextPatch {
+                        bold: Some(!shape_is_bold(sh0)),
+                        ..Default::default()
+                    },
+                    InspectorAction::RichTextToggleItalic => RichTextPatch {
+                        italic: Some(!shape_is_italic(sh0)),
+                        ..Default::default()
+                    },
+                    InspectorAction::RichTextToggleBullet => RichTextPatch {
+                        bullet: Some(!shape_has_bullets(sh0)),
+                        ..Default::default()
+                    },
+                    InspectorAction::RichTextFontSizeDelta(delta) => RichTextPatch {
+                        font_size_delta_pt: Some(*delta),
+                        ..Default::default()
+                    },
+                    _ => RichTextPatch::default(),
+                }
+            };
+            let mut ops = Vec::new();
+            for &sid in selected {
+                if let Ok(mut shape_ops) =
+                    apply_rich_text_style_ops(&doc.diagram, doc.page_idx, sid, &patch)
+                {
+                    ops.append(&mut shape_ops);
+                }
+            }
+            if ops.is_empty() {
+                return false;
+            }
+            doc.run("Format Rich Text", ops);
+            doc.status = "Updated text formatting.".into();
+            return true;
+        }
+        InspectorAction::BeginEditTableCell { table_id, row, col } => {
+            if let Some(st) = state {
+                let current = doc
+                    .current_page()
+                    .and_then(|p| find_table_cell_shape(p, *table_id, *row, *col))
+                    .map(|c| format_inline_rich_text(&c.text))
+                    .unwrap_or_default();
+                st.clear_edits();
+                st.editing_table_cell = Some((*table_id, *row, *col));
+                st.table_cell_edit.set(TextEdit::new(&current));
+                return true;
+            }
+            return false;
+        }
+        InspectorAction::CommitTableCell {
+            table_id,
+            row,
+            col,
+            text,
+        } => {
+            if let Some(st) = state {
+                st.editing_table_cell = None;
+            }
+            return match doc.set_table_cell(*table_id, *row, *col, text) {
+                Ok(changed) => changed,
+                Err(e) => {
+                    doc.status = format!("Table cell error: {e}");
+                    true
+                }
+            };
+        }
+        InspectorAction::CancelEditTableCell => {
+            if let Some(st) = state {
+                st.editing_table_cell = None;
+            }
+            return true;
+        }
         _ => {}
     }
 
@@ -1210,7 +1322,17 @@ pub fn apply_action(
             | InspectorAction::AddMindMapChild
             | InspectorAction::AddMindMapSibling
             | InspectorAction::InsertTimeline
-            | InspectorAction::AddTimelineMilestone => {}
+            | InspectorAction::AddTimelineMilestone
+            | InspectorAction::RichTextToggleBold
+            | InspectorAction::RichTextToggleItalic
+            | InspectorAction::RichTextToggleBullet
+            | InspectorAction::RichTextFontSizeDelta(_)
+            | InspectorAction::InsertTable
+            | InspectorAction::AddTableRow
+            | InspectorAction::AddTableCol
+            | InspectorAction::BeginEditTableCell { .. }
+            | InspectorAction::CommitTableCell { .. }
+            | InspectorAction::CancelEditTableCell => {}
         }
     }
 
@@ -1637,6 +1759,159 @@ pub fn render_inspector(
         .on_click(move || e_ea(InspectorAction::CycleEndArrow))
         .render(ctx);
     y += 34.0;
+
+    // 1b. Contextual Rich-Text formatting controls (`B`, `I`, `•`, `A-`, `A+`).
+    if y + 48.0 <= max_y {
+        let is_bold = shape_is_bold(sh);
+        let is_italic = shape_is_italic(sh);
+        let has_bullets = shape_has_bullets(sh);
+        let cur_sz = sh
+            .text
+            .char_styles
+            .first()
+            .map_or(10.0, |c| if c.size_pt.is_finite() { c.size_pt } else { 10.0 });
+        ctx.add(Node::Text {
+            rect: Rect::new(x0, y, inner_w, 14.0),
+            content: format!("TEXT ({:.0}pt)", cur_sz),
+            style: h_style.clone(),
+        });
+        y += 16.0;
+        let bw5 = (inner_w - 16.0) / 5.0;
+        let e_b = emit.clone();
+        (if is_bold { Button::primary("B") } else { Button::secondary("B") })
+            .tooltip("Toggle Bold (Ctrl+B)")
+            .at(x0, y)
+            .width(bw5)
+            .on_click(move || e_b(InspectorAction::RichTextToggleBold))
+            .render(ctx);
+        let e_i = emit.clone();
+        (if is_italic { Button::primary("I") } else { Button::secondary("I") })
+            .tooltip("Toggle Italic (Ctrl+I)")
+            .at(x0 + (bw5 + 4.0), y)
+            .width(bw5)
+            .on_click(move || e_i(InspectorAction::RichTextToggleItalic))
+            .render(ctx);
+        let e_bl = emit.clone();
+        (if has_bullets {
+            Button::primary("•")
+        } else {
+            Button::secondary("•")
+        })
+        .tooltip("Toggle Bulleted Paragraphs")
+        .at(x0 + (bw5 + 4.0) * 2.0, y)
+        .width(bw5)
+        .on_click(move || e_bl(InspectorAction::RichTextToggleBullet))
+        .render(ctx);
+        let e_sm = emit.clone();
+        Button::secondary("A-")
+            .tooltip("Decrease Font Size (-2pt)")
+            .at(x0 + (bw5 + 4.0) * 3.0, y)
+            .width(bw5)
+            .on_click(move || e_sm(InspectorAction::RichTextFontSizeDelta(-2.0)))
+            .render(ctx);
+        let e_lg = emit.clone();
+        Button::secondary("A+")
+            .tooltip("Increase Font Size (+2pt)")
+            .at(x0 + (bw5 + 4.0) * 4.0, y)
+            .width(bw5)
+            .on_click(move || e_lg(InspectorAction::RichTextFontSizeDelta(2.0)))
+            .render(ctx);
+        y += 32.0;
+    }
+
+    // 1c. Contextual Interactive Table editor when a Table group or cell is selected.
+    if let Some((table_id, cell_coords)) = find_table_for_shape(page, sh.id) {
+        if y + 50.0 <= max_y {
+            let dims = read_table_grid(page, table_id).map(|(r, c, _)| (r, c));
+            let title = match (dims, cell_coords) {
+                (Some((rows, cols)), Some((r, c))) => {
+                    format!("TABLE ({rows}x{cols}) R{}C{}", r + 1, c + 1)
+                }
+                (Some((rows, cols)), None) => format!("TABLE ({rows}x{cols})"),
+                _ => "TABLE".to_string(),
+            };
+            ctx.add(Node::Text {
+                rect: Rect::new(x0, y, inner_w, 14.0),
+                content: title,
+                style: h_style.clone(),
+            });
+            y += 16.0;
+            let bw3 = (inner_w - 8.0) / 3.0;
+            let e_row = emit.clone();
+            Button::secondary("+ Row")
+                .tooltip("Append a new row to this table")
+                .at(x0, y)
+                .width(bw3)
+                .on_click(move || e_row(InspectorAction::AddTableRow))
+                .render(ctx);
+            let e_col = emit.clone();
+            Button::secondary("+ Col")
+                .tooltip("Append a new column to this table")
+                .at(x0 + bw3 + 4.0, y)
+                .width(bw3)
+                .on_click(move || e_col(InspectorAction::AddTableCol))
+                .render(ctx);
+            let (edit_r, edit_c) = cell_coords.unwrap_or((0, 0));
+            let e_cell = emit.clone();
+            Button::secondary("Edit Cell")
+                .tooltip("Edit table cell text (supports **bold**, *italic*, `mono`)")
+                .at(x0 + (bw3 + 4.0) * 2.0, y)
+                .width(bw3)
+                .on_click(move || {
+                    e_cell(InspectorAction::BeginEditTableCell {
+                        table_id,
+                        row: edit_r,
+                        col: edit_c,
+                    })
+                })
+                .render(ctx);
+            y += 32.0;
+
+            if let Some((etid, er, ec)) = state.editing_table_cell {
+                if etid == table_id && y + 32.0 <= max_y {
+                    let edit_mut = state.table_cell_edit.clone();
+                    let edit_ok = edit_mut.clone();
+                    let e_sub = emit.clone();
+                    let fw = (inner_w - 58.0).max(72.0);
+                    TextField::new(edit_mut)
+                        .placeholder("Cell text (**bold**, *italic*, `mono`)...")
+                        .autofocus(true)
+                        .at(x0, y)
+                        .width(fw)
+                        .on_submit(move |txt| {
+                            e_sub(InspectorAction::CommitTableCell {
+                                table_id: etid,
+                                row: er,
+                                col: ec,
+                                text: txt.to_string(),
+                            })
+                        })
+                        .render(ctx);
+                    let e_ok = emit.clone();
+                    Button::primary("OK")
+                        .at(x0 + fw + 3.0, y)
+                        .width(30.0)
+                        .on_click(move || {
+                            let txt = edit_ok.get_cloned().text().to_string();
+                            e_ok(InspectorAction::CommitTableCell {
+                                table_id: etid,
+                                row: er,
+                                col: ec,
+                                text: txt,
+                            });
+                        })
+                        .render(ctx);
+                    let e_cx = emit.clone();
+                    Button::ghost("x")
+                        .at(x0 + fw + 36.0, y)
+                        .width(22.0)
+                        .on_click(move || e_cx(InspectorAction::CancelEditTableCell))
+                        .render(ctx);
+                    y += 34.0;
+                }
+            }
+        }
+    }
 
     // 2. Geometry / Transform (X, Y, W, H nudges, Angle -15°/+15°, FlipX / FlipY).
     if y + 72.0 <= max_y {
@@ -2807,4 +3082,286 @@ pub fn render_diff_panel(
             .render(ctx);
         y += 30.0;
     }
+}
+
+fn shape_is_bold(sh: &Shape) -> bool {
+    if sh.text.runs.is_empty() {
+        return sh.text.char_styles.first().is_some_and(|c| c.bold);
+    }
+    sh.text.runs.iter().all(|r| {
+        sh.text
+            .char_styles
+            .iter()
+            .find(|c| c.ix == r.char_ix)
+            .is_some_and(|c| c.bold)
+    })
+}
+
+fn shape_is_italic(sh: &Shape) -> bool {
+    if sh.text.runs.is_empty() {
+        return sh.text.char_styles.first().is_some_and(|c| c.italic);
+    }
+    sh.text.runs.iter().all(|r| {
+        sh.text
+            .char_styles
+            .iter()
+            .find(|c| c.ix == r.char_ix)
+            .is_some_and(|c| c.italic)
+    })
+}
+
+fn shape_has_bullets(sh: &Shape) -> bool {
+    sh.text
+        .plain_string()
+        .lines()
+        .any(|line| line.starts_with(BULLET_PREFIX))
+}
+
+fn find_table_cell_shape<'a>(
+    page: &'a Page,
+    table_id: ShapeId,
+    row: usize,
+    col: usize,
+) -> Option<&'a Shape> {
+    let table = page.shape(table_id)?;
+    let tid_str = table_id.to_string();
+    let row_str = row.to_string();
+    let col_str = col.to_string();
+    for &cid in table.children.iter().take(officina_diagram::table::MAX_TABLE_CELLS) {
+        let Some(cell) = page.shape(cid) else {
+            continue;
+        };
+        if cell.cells.get(CELL_TABLE_ROLE).and_then(|c| c.val.as_str()) == Some("cell")
+            && cell.cells.get(CELL_TABLE_ID).and_then(|c| c.val.as_str()) == Some(tid_str.as_str())
+            && cell.cells.get(CELL_TABLE_ROW).and_then(|c| c.val.as_str()) == Some(row_str.as_str())
+            && cell.cells.get(CELL_TABLE_COL).and_then(|c| c.val.as_str()) == Some(col_str.as_str())
+        {
+            return Some(cell);
+        }
+    }
+    None
+}
+
+/// Renders the floating **Undo History** overlay showing chronological undo/redo
+/// actions with one-click `Undo` and `Redo` controls.
+#[allow(clippy::too_many_arguments)]
+pub fn render_history_panel(
+    ctx: &mut Ctx,
+    rect: Rect,
+    undo_labels: &[String],
+    redo_labels: &[String],
+    on_undo: impl Fn() + Clone + Send + Sync + 'static,
+    on_redo: impl Fn() + Clone + Send + Sync + 'static,
+    on_close: impl Fn() + Clone + Send + Sync + 'static,
+) {
+    let t = ctx.theme;
+    ctx.add(Node::Rect {
+        rect,
+        fill: t.border_default(),
+        radius: 6.0,
+    });
+    ctx.add(Node::Rect {
+        rect: Rect::new(rect.x() + 1.0, rect.y() + 1.0, rect.w() - 2.0, rect.h() - 2.0),
+        fill: t.bg_elevated(),
+        radius: 6.0,
+    });
+
+    let pad = 10.0;
+    let x0 = rect.x() + pad;
+    let inner_w = (rect.w() - pad * 2.0).max(120.0);
+    let max_y = rect.y() + rect.h() - 8.0;
+    let mut y = rect.y() + pad;
+
+    ctx.add(Node::Text {
+        rect: Rect::new(x0, y + 4.0, (inner_w - 32.0).max(80.0), 16.0),
+        content: format!(
+            "UNDO HISTORY ({} undo / {} redo)",
+            undo_labels.len(),
+            redo_labels.len()
+        ),
+        style: TextStyle {
+            family: font::SANS.into(),
+            size: type_size::XS,
+            weight: Weight::Semibold,
+            color: t.text_primary(),
+        },
+    });
+    Button::ghost("x")
+        .tooltip("Close Undo History (Esc)")
+        .at(x0 + inner_w - 26.0, y)
+        .width(26.0)
+        .on_click(move || on_close())
+        .render(ctx);
+    y += 30.0;
+
+    let half = (inner_w - 4.0) * 0.5;
+    Button::secondary("Undo")
+        .tooltip("Undo latest action (Ctrl+Z)")
+        .at(x0, y)
+        .width(half)
+        .on_click(move || on_undo())
+        .render(ctx);
+    Button::secondary("Redo")
+        .tooltip("Redo next action (Ctrl+Shift+Z)")
+        .at(x0 + half + 4.0, y)
+        .width(half)
+        .on_click(move || on_redo())
+        .render(ctx);
+    y += 32.0;
+
+    let item_style = TextStyle {
+        family: font::SANS.into(),
+        size: type_size::XS,
+        weight: Weight::Regular,
+        color: t.text_primary(),
+    };
+    let dim_style = TextStyle {
+        family: font::SANS.into(),
+        size: type_size::XS,
+        weight: Weight::Regular,
+        color: t.text_secondary(),
+    };
+
+    if undo_labels.is_empty() && redo_labels.is_empty() {
+        ctx.add(Node::Text {
+            rect: Rect::new(x0, y + 4.0, inner_w, 18.0),
+            content: "No recorded edits yet.".into(),
+            style: dim_style,
+        });
+        return;
+    }
+
+    for (idx, lbl) in redo_labels.iter().rev().take(4).enumerate() {
+        if y + 20.0 > max_y {
+            break;
+        }
+        ctx.add(Node::Text {
+            rect: Rect::new(x0, y, inner_w, 18.0),
+            content: format!("[Redo +{}] {lbl}", idx + 1),
+            style: dim_style.clone(),
+        });
+        y += 20.0;
+    }
+
+    let total_undo = undo_labels.len();
+    for (idx, lbl) in undo_labels.iter().rev().take(12).enumerate() {
+        if y + 20.0 > max_y {
+            break;
+        }
+        let step_num = total_undo.saturating_sub(idx);
+        let prefix = if idx == 0 { ">" } else { " " };
+        ctx.add(Node::Text {
+            rect: Rect::new(x0, y, inner_w, 18.0),
+            content: format!("{prefix} #{step_num} {lbl}"),
+            style: item_style.clone(),
+        });
+        y += 20.0;
+    }
+}
+
+/// Renders the centered **Keyboard Shortcuts** reference overlay (`?`, `Esc` to close).
+pub fn render_shortcuts_panel(
+    ctx: &mut Ctx,
+    win_w: f32,
+    win_h: f32,
+    on_close: impl Fn() + Clone + Send + Sync + 'static,
+) {
+    let t = ctx.theme;
+    const SHORTCUTS: &[(&str, &str)] = &[
+        ("Ctrl+K", "Command Palette"),
+        ("Ctrl+F", "Find & Replace"),
+        ("Ctrl+Z / Shift+Z", "Undo / Redo"),
+        ("Ctrl+B / I / U", "Bold / Italic / Underline"),
+        ("Enter", "Edit Text / Enter Group"),
+        ("V / C / P", "Select / Connector / Pen"),
+        ("D / T / H", "Dimension / Text / Pan"),
+        ("Ctrl+G / Shift+G", "Group / Ungroup"),
+        ("Ctrl+C / V / D", "Copy / Paste / Duplicate"),
+        ("Ctrl+Shift+C / V", "Format Painter Copy / Apply"),
+        ("F5", "Presentation Mode"),
+        ("M", "Toggle Mini-map"),
+        ("Ctrl+0 / 1 / + / -", "Zoom Fit / 100% / In / Out"),
+        ("? / Esc", "Shortcuts / Close Overlay"),
+    ];
+
+    let w = 480.0_f32.min((win_w - 40.0).max(280.0));
+    let rows = SHORTCUTS.len().div_ceil(2);
+    let h = (64.0 + rows as f32 * 28.0).min((win_h - 64.0).max(220.0));
+    let x = ((win_w - w) * 0.5).max(16.0);
+    let y = ((win_h - h) * 0.38).max(48.0);
+
+    ctx.overlay(move |ctx| {
+        let scrim = ctx.add(Node::Rect {
+            rect: Rect::new(0.0, 0.0, win_w, win_h),
+            fill: pergola::Color::rgba(0.0, 0.0, 0.0, 0.28),
+            radius: 0.0,
+        });
+        let close_scrim = on_close.clone();
+        ctx.on_click(scrim, move || close_scrim());
+
+        ctx.add(Node::Rect {
+            rect: Rect::new(x, y, w, h),
+            fill: t.border_default(),
+            radius: 6.0,
+        });
+        ctx.add(Node::Rect {
+            rect: Rect::new(x + 1.0, y + 1.0, w - 2.0, h - 2.0),
+            fill: t.bg_elevated(),
+            radius: 6.0,
+        });
+        ctx.add(Node::Text {
+            rect: Rect::new(x + 14.0, y + 12.0, w - 84.0, 20.0),
+            content: "Keyboard Shortcuts".into(),
+            style: TextStyle {
+                family: font::SANS.into(),
+                size: type_size::MD,
+                weight: Weight::Semibold,
+                color: t.text_primary(),
+            },
+        });
+        let close_btn = on_close.clone();
+        Button::ghost("Close")
+            .tooltip("Close Keyboard Shortcuts (Esc)")
+            .at(x + w - 68.0, y + 8.0)
+            .width(56.0)
+            .on_click(move || close_btn())
+            .render(ctx);
+
+        let key_style = TextStyle {
+            family: font::MONO.into(),
+            size: type_size::XS,
+            weight: Weight::Semibold,
+            color: t.text_primary(),
+        };
+        let desc_style = TextStyle {
+            family: font::SANS.into(),
+            size: type_size::XS,
+            weight: Weight::Regular,
+            color: t.text_secondary(),
+        };
+
+        let pad = 14.0;
+        let col_w = (w - pad * 3.0) * 0.5;
+        let max_y = y + h - 10.0;
+        for (idx, &(keys, desc)) in SHORTCUTS.iter().enumerate() {
+            let col = (idx % 2) as f32;
+            let row = (idx / 2) as f32;
+            let rx = x + pad + col * (col_w + pad);
+            let ry = y + 44.0 + row * 28.0;
+            if ry + 22.0 > max_y {
+                break;
+            }
+            ctx.add(Node::Text {
+                rect: Rect::new(rx, ry, 108.0_f32.min(col_w * 0.52), 18.0),
+                content: keys.into(),
+                style: key_style.clone(),
+            });
+            let dx = 110.0_f32.min(col_w * 0.54);
+            ctx.add(Node::Text {
+                rect: Rect::new(rx + dx, ry, (col_w - dx).max(40.0), 18.0),
+                content: desc.into(),
+                style: desc_style.clone(),
+            });
+        }
+    });
 }
