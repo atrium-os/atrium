@@ -3,12 +3,13 @@
 //! Everything is placed at fixed positions in the sheet's fixed size, so
 //! the Print button (the press frescod counts) never moves under a pointer.
 
+use atrium_chrome::{truncate_to_width, AppMark, APP_MARK_SIZE};
 use pergola::geom::Rect;
 use pergola::node::{Image, Node};
 use pergola::text_edit::TextEdit;
-use pergola::theme::{font, radius, type_size, Weight};
+use pergola::theme::{font, radius, space, stroke, type_size, Weight};
 use pergola::view::{Ctx, View};
-use pergola::widgets::Segmented;
+use pergola::widgets::{phosphor, Segmented, Stepper};
 use pergola::{Button, Color, Mutable, TextField, TextStyle};
 use prelum_ipp_codec::ops::Sides;
 
@@ -26,6 +27,9 @@ const ROW: f32 = 28.0;
 const MAX_ROWS: usize = 5;
 const OPT: f32 = 36.0;
 const PIN_Y: f32 = 422.0;
+const ICON_SIZE: f32 = 14.0;
+const NAV_BTN_W: f32 = 32.0;
+const STEPPER_W: f32 = 108.0;
 
 /// Where Print is: the guard frescod watches (printing.md §5.2).
 pub fn print_button() -> Rect {
@@ -64,6 +68,10 @@ fn style(size: f32, weight: Weight, color: Color) -> TextStyle {
     TextStyle { family: font::SANS.into(), size, weight, color }
 }
 
+fn icon_style(color: Color) -> TextStyle {
+    TextStyle { family: font::ICONS.into(), size: ICON_SIZE, weight: Weight::Regular, color }
+}
+
 fn edit(s: &Mutable<Sheet>, f: impl FnOnce(&mut Sheet)) {
     let mut v = s.get_cloned();
     f(&mut v);
@@ -86,6 +94,24 @@ impl SheetView {
         ctx.add(Node::Text { rect: Rect::new(x, y, w.min(m.w.max(1.0)), m.h), content: s.into(), style: st });
     }
 
+    fn subheading(&self, ctx: &mut Ctx, x: f32, y: f32, icon: char, title: &str) {
+        let t = ctx.theme;
+        let ic_st = icon_style(t.accent_fg());
+        let ic_s = icon.to_string();
+        let ic_m = Node::measure_text(&ic_s, &ic_st);
+        let txt_st = style(type_size::SM, Weight::Semibold, t.text_primary());
+        let max_w = (RIGHT_W - ic_m.w - space::XS).max(24.0);
+        let shown = truncate_to_width(title, &txt_st, max_w);
+        let txt_m = Node::measure_text(&shown, &txt_st);
+        let line_h = ic_m.h.max(txt_m.h);
+        ctx.add(Node::Text {
+            rect: Rect::new(x, y + (line_h - ic_m.h) * 0.5, ic_m.w, ic_m.h),
+            content: ic_s,
+            style: ic_st,
+        });
+        self.text(ctx, x + ic_m.w + space::XS, y + (line_h - txt_m.h) * 0.5, max_w, &shown, txt_st);
+    }
+
     /// A segmented option: `labels`, the chosen one, and what a choice does.
     fn choice(&self, ctx: &mut Ctx, y: f32, label: &str, labels: &[&str], chosen: usize, set: impl Fn(&mut Sheet, usize) + 'static) {
         let t = ctx.theme;
@@ -101,7 +127,18 @@ impl SheetView {
     fn preview(&self, ctx: &mut Ctx, s: &Sheet) {
         let t = ctx.theme;
         let area = Rect::new(PAD, PAD, LEFT_W, H - 2.0 * PAD - 44.0);
-        ctx.add(Node::Rect { rect: area, fill: t.bg_surface(), radius: radius::MD });
+        // Recessed preview stage: 1 px border_default frame around bg_surface.
+        ctx.add(Node::Rect { rect: area, fill: t.border_default(), radius: radius::MD });
+        ctx.add(Node::Rect {
+            rect: Rect::new(
+                area.x() + stroke::DEFAULT,
+                area.y() + stroke::DEFAULT,
+                area.w() - 2.0 * stroke::DEFAULT,
+                area.h() - 2.0 * stroke::DEFAULT,
+            ),
+            fill: t.bg_surface(),
+            radius: (radius::MD - stroke::DEFAULT).max(0.0),
+        });
         let pics = self.pictures.get_cloned();
         match pics.iter().find(|(n, _)| *n == s.showing) {
             Some((_, img)) => {
@@ -110,22 +147,49 @@ impl SheetView {
                 let (w, h) = (iw * k, ih * k);
                 let r = Rect::new(area.x() + (area.w() - w) / 2.0, area.y() + (area.h() - h) / 2.0, w, h);
                 // The paper's edge, then the page.
-                ctx.add(Node::Rect { rect: Rect::new(r.x() - 1.0, r.y() - 1.0, r.w() + 2.0, r.h() + 2.0), fill: t.border_default(), radius: 0.0 });
+                ctx.add(Node::Rect {
+                    rect: Rect::new(r.x() - stroke::DEFAULT, r.y() - stroke::DEFAULT, r.w() + 2.0 * stroke::DEFAULT, r.h() + 2.0 * stroke::DEFAULT),
+                    fill: t.border_default(),
+                    radius: 0.0,
+                });
                 ctx.add(Node::Image { rect: r, image: img.clone() });
             }
             None => {
                 let note = s.preview_note.clone().unwrap_or_else(|| "Preparing a preview…".into());
-                self.text(ctx, area.x() + 16.0, area.y() + area.h() / 2.0 - 8.0, area.w() - 32.0, &note, style(type_size::SM, Weight::Regular, t.text_tertiary()));
+                let st = style(type_size::SM, Weight::Regular, t.text_tertiary());
+                let shown = truncate_to_width(&note, &st, area.w() - 32.0);
+                let m = Node::measure_text(&shown, &st);
+                self.text(ctx, area.x() + (area.w() - m.w) / 2.0, area.y() + (area.h() - m.h) / 2.0, area.w() - 32.0, &shown, st);
             }
         }
         let y = H - PAD - 32.0;
+        let can_prev = s.sheets > 1 && s.showing > 1;
+        let can_next = s.sheets > 1 && s.showing < s.sheets;
         let st = self.sheet.clone();
-        Button::secondary("Previous").at(PAD, y).width(80.0).on_click(move || edit(&st, |v| v.step(-1))).render(ctx);
+        Button::secondary("Previous page")
+            .icon(phosphor::CARET_LEFT)
+            .icon_size(ICON_SIZE)
+            .enabled(can_prev)
+            .at(PAD, y)
+            .width(NAV_BTN_W)
+            .on_click(move || edit(&st, |v| v.step(-1)))
+            .render(ctx);
         let st = self.sheet.clone();
-        Button::secondary("Next").at(PAD + LEFT_W - 80.0, y).width(80.0).on_click(move || edit(&st, |v| v.step(1))).render(ctx);
+        Button::secondary("Next page")
+            .icon(phosphor::CARET_RIGHT)
+            .icon_size(ICON_SIZE)
+            .enabled(can_next)
+            .at(PAD + LEFT_W - NAV_BTN_W, y)
+            .width(NAV_BTN_W)
+            .on_click(move || edit(&st, |v| v.step(1)))
+            .render(ctx);
         let words = if s.sheets == 0 { String::new() } else { format!("Sheet {} of {}", s.showing, s.sheets) };
-        let m = Node::measure_text(&words, &style(type_size::SM, Weight::Regular, t.text_secondary()));
-        self.text(ctx, PAD + (LEFT_W - m.w) / 2.0, y + 8.0, LEFT_W - 160.0, &words, style(type_size::SM, Weight::Regular, t.text_secondary()));
+        if !words.is_empty() {
+            let st = style(type_size::SM, Weight::Regular, t.text_secondary());
+            let m = Node::measure_text(&words, &st);
+            let avail = LEFT_W - 2.0 * NAV_BTN_W - 2.0 * space::XS;
+            self.text(ctx, PAD + (LEFT_W - m.w.min(avail)) / 2.0, y + (32.0 - m.h) / 2.0, avail, &words, st);
+        }
     }
 
     fn printers(&self, ctx: &mut Ctx, s: &Sheet, mut y: f32) -> f32 {
@@ -139,27 +203,58 @@ impl SheetView {
         for (i, d) in s.dests.iter().enumerate().skip(skip).take(MAX_ROWS) {
             let on = i == s.chosen;
             let r = Rect::new(RIGHT_X, y, RIGHT_W, ROW - 2.0);
-            // The row holds its hover and its words, so a press on either
-            // is the row's.
-            let row = ctx.push(Node::Rect { rect: r, fill: if on { t.selection_bg() } else { Color::TRANSPARENT }, radius: radius::SM });
-            if ctx.is_hovered(row) && !on {
-                ctx.add(Node::Rect { rect: r, fill: t.state_hover(), radius: radius::SM });
+            // Keep node count invariant across hover and selection states so
+            // row NodeIds remain stable across frames.
+            let row = ctx.push(Node::Rect { rect: r, fill: Color::TRANSPARENT, radius: radius::SM });
+            let hovered = ctx.is_hovered(row);
+            let row_fill = if on {
+                t.accent_bg()
+            } else if hovered {
+                t.state_hover()
+            } else {
+                Color::TRANSPARENT
+            };
+            if let Some(Node::Rect { fill, .. }) = ctx.tree.get_mut(row) {
+                *fill = row_fill;
             }
-            let (name, mark) = match d {
+            ctx.add(Node::Rect {
+                rect: Rect::new(r.x() + 2.0, r.y() + 4.0, 2.0, r.h() - 8.0),
+                fill: if on { t.accent_mark() } else { Color::TRANSPARENT },
+                radius: 1.0,
+            });
+            let (icon, name, mark) = match d {
                 Dest::Saved(p) => {
                     let owner = if p.persona.is_empty() { "Personal" } else { p.persona.as_str() };
                     let mark = if p.shared { "Shared" } else if p.persona != s.persona { owner }
                         else if !p.tls { "Unencrypted" } else { "" };
-                    (p.name.clone(), mark)
+                    (phosphor::PRINTER, p.name.clone(), mark)
                 }
-                Dest::Nearby(n) => (n.name.clone(), "Nearby"),
-                Dest::SavePdf => ("Save as PDF".into(), ""),
+                Dest::Nearby(n) => (phosphor::BROADCAST, n.name.clone(), "Nearby"),
+                Dest::SavePdf => (phosphor::FILE_PDF, "Save as PDF".into(), ""),
             };
-            self.text(ctx, r.x() + 10.0, r.y() + 6.0, r.w() - 120.0, &name, style(type_size::SM, if on { Weight::Semibold } else { Weight::Regular }, t.text_primary()));
+            let ic_st = icon_style(if on { t.accent_fg() } else { t.text_secondary() });
+            let ic_s = icon.to_string();
+            let ic_m = Node::measure_text(&ic_s, &ic_st);
+            ctx.add(Node::Text {
+                rect: Rect::new(r.x() + 10.0, r.y() + (r.h() - ic_m.h) * 0.5, ic_m.w, ic_m.h),
+                content: ic_s,
+                style: ic_st,
+            });
+            let mark_st = style(type_size::XS, Weight::Regular, if on { t.accent_fg() } else { t.text_tertiary() });
+            let mark_w = if mark.is_empty() { 0.0 } else { Node::measure_text(mark, &mark_st).w + space::XS };
+            let name_x = r.x() + 10.0 + ic_m.w + space::XS;
+            let name_max_w = (r.x() + r.w() - 10.0 - mark_w - name_x).max(24.0);
+            let name_st = style(
+                type_size::SM,
+                if on { Weight::Semibold } else { Weight::Regular },
+                if on { t.accent_fg() } else { t.text_primary() },
+            );
+            let name_shown = truncate_to_width(&name, &name_st, name_max_w);
+            let name_m = Node::measure_text(&name_shown, &name_st);
+            self.text(ctx, name_x, r.y() + (r.h() - name_m.h) * 0.5, name_max_w, &name_shown, name_st);
             if !mark.is_empty() {
-                let st = style(type_size::XS, Weight::Regular, t.text_tertiary());
-                let m = Node::measure_text(mark, &st);
-                self.text(ctx, r.x() + r.w() - m.w - 10.0, r.y() + 7.0, m.w, mark, st);
+                let m = Node::measure_text(mark, &mark_st);
+                self.text(ctx, r.x() + r.w() - m.w - 10.0, r.y() + (r.h() - m.h) * 0.5, m.w, mark, mark_st);
             }
             ctx.pop();
             let st = self.sheet.clone();
@@ -172,7 +267,14 @@ impl SheetView {
             Tone::Warning => t.warning_fg(),
             Tone::Error => t.danger_fg(),
         };
-        self.text(ctx, RIGHT_X, y + 4.0, RIGHT_W, &line, style(type_size::XS, Weight::Regular, color));
+        let status_st = style(type_size::XS, Weight::Regular, color);
+        let status_shown = truncate_to_width(&line, &status_st, RIGHT_W);
+        self.text(ctx, RIGHT_X, y + 4.0, RIGHT_W, &status_shown, status_st);
+        ctx.add(Node::Rect {
+            rect: Rect::new(RIGHT_X, y + 20.0, RIGHT_W, stroke::DEFAULT),
+            fill: t.border_default(),
+            radius: 0.0,
+        });
         y + 24.0
     }
 }
@@ -181,21 +283,40 @@ impl View for SheetView {
     fn render(&self, ctx: &mut Ctx) {
         let t = ctx.theme;
         let s = self.sheet.get_cloned();
-        ctx.add(Node::Rect { rect: Rect::new(0.0, 0.0, W, H), fill: t.bg_canvas(), radius: 0.0 });
+        // Root window clear backdrop + §14.2 floating dialog surface (bg_elevated + 1 px border_default).
+        ctx.add(Node::Rect { rect: Rect::new(0.0, 0.0, W, H), fill: t.bg_window(), radius: 0.0 });
+        ctx.add(Node::Rect { rect: Rect::new(0.0, 0.0, W, H), fill: t.border_default(), radius: 0.0 });
+        ctx.add(Node::Rect {
+            rect: Rect::new(stroke::DEFAULT, stroke::DEFAULT, W - 2.0 * stroke::DEFAULT, H - 2.0 * stroke::DEFAULT),
+            fill: t.bg_elevated(),
+            radius: 0.0,
+        });
         self.preview(ctx, &s);
 
+        AppMark::new(phosphor::PRINTER, "Print").render_at(ctx, RIGHT_X, PAD);
         let head = if s.title.is_empty() { "Print".to_string() } else { format!("Print “{}”", s.title) };
-        self.text(ctx, RIGHT_X, PAD, RIGHT_W, &head, style(type_size::LG, Weight::Semibold, t.text_primary()));
+        let title_st = style(type_size::MD, Weight::Semibold, t.text_primary());
+        let title_x = RIGHT_X + APP_MARK_SIZE + space::XS;
+        let title_max_w = RIGHT_W - APP_MARK_SIZE - space::XS;
+        let title_shown = truncate_to_width(&head, &title_st, title_max_w);
+        let title_m = Node::measure_text(&title_shown, &title_st);
+        self.text(ctx, title_x, PAD + (APP_MARK_SIZE - title_m.h) * 0.5, title_max_w, &title_shown, title_st);
+        ctx.add(Node::Rect {
+            rect: Rect::new(RIGHT_X, PAD + APP_MARK_SIZE + 5.0, RIGHT_W, stroke::DEFAULT),
+            fill: t.border_default(),
+            radius: 0.0,
+        });
+
         if s.login_printer.is_some() {
             if let Dest::Saved(printer) = s.dest() {
-                self.text(ctx, RIGHT_X, 72.0, RIGHT_W, &format!("Printer login for {}", printer.name), style(type_size::SM, Weight::Semibold, t.text_primary()));
+                self.subheading(ctx, RIGHT_X, 72.0, phosphor::LOCK_SIMPLE, &format!("Printer login for {}", printer.name));
             }
             self.text(ctx, RIGHT_X, PIN_Y - 49.0, LABEL_W, "Username", style(type_size::SM, Weight::Regular, t.text_secondary()));
             self.text(ctx, RIGHT_X, PIN_Y + 8.0, LABEL_W, "Password", style(type_size::SM, Weight::Regular, t.text_secondary()));
             TextField::new(self.login_account.clone()).placeholder("Printer username").at(RIGHT_X + 126.0, PIN_Y - 56.0).width(194.0).render(ctx);
         } else if s.pin_requested() {
             if let Dest::Saved(printer) = s.dest() {
-                self.text(ctx, RIGHT_X, 72.0, RIGHT_W, &format!("Job PIN for {}", printer.name), style(type_size::SM, Weight::Semibold, t.text_primary()));
+                self.subheading(ctx, RIGHT_X, 72.0, phosphor::KEY, &format!("Job PIN for {}", printer.name));
             }
             let modes = [PinChoice::Once, PinChoice::Save, PinChoice::Saved];
             let selected = modes.iter().position(|&choice| choice == s.pin_choice).unwrap_or(0);
@@ -216,10 +337,16 @@ impl View for SheetView {
             if s.offers_copies() {
                 self.text(ctx, RIGHT_X, y + 8.0, LABEL_W, "Copies", style(type_size::SM, Weight::Regular, t.text_secondary()));
                 let st = self.sheet.clone();
-                Button::secondary("−").at(RIGHT_X + LABEL_W, y).width(32.0).on_click(move || edit(&st, |v| v.copies = v.copies.saturating_sub(1).max(1))).render(ctx);
-                self.text(ctx, RIGHT_X + LABEL_W + 44.0, y + 7.0, 40.0, &s.copies.to_string(), style(type_size::SM, Weight::Semibold, t.text_primary()));
-                let st = self.sheet.clone();
-                Button::secondary("+").at(RIGHT_X + LABEL_W + 76.0, y).width(32.0).on_click(move || edit(&st, |v| v.copies = (v.copies + 1).min(MAX_COPIES))).render(ctx);
+                let copies = self.sheet.sibling(s.copies.clamp(1, MAX_COPIES) as f64);
+                Stepper::new(copies, 1.0, MAX_COPIES as f64, 1.0)
+                    .at(RIGHT_X + LABEL_W, y + 2.0)
+                    .width(STEPPER_W)
+                    .tooltip("Copies")
+                    .on_change(move |n| {
+                        let c = (n.round() as u32).clamp(1, MAX_COPIES);
+                        edit(&st, |v| v.copies = c);
+                    })
+                    .render(ctx);
                 y += OPT;
             }
 
@@ -271,7 +398,9 @@ impl View for SheetView {
                 Tone::Warning => t.warning_fg(),
                 Tone::Error => t.danger_fg(),
             };
-            self.text(ctx, RIGHT_X, H - PAD - 32.0 - 24.0, RIGHT_W, n, style(type_size::XS, Weight::Regular, c));
+            let notice_st = style(type_size::XS, Weight::Regular, c);
+            let shown = truncate_to_width(n, &notice_st, RIGHT_W);
+            self.text(ctx, RIGHT_X, H - PAD - 32.0 - 24.0, RIGHT_W, &shown, notice_st);
         }
         if let Some(w) = s.working {
             self.text(ctx, RIGHT_X, H - PAD - 24.0, 140.0, w, style(type_size::SM, Weight::Regular, t.text_secondary()));
@@ -279,9 +408,17 @@ impl View for SheetView {
         if s.login_printer.is_none() && matches!(s.dest(), Dest::Saved(p) if p.tls && p.uuid.is_some()) {
             let asked = self.asked.clone();
             let busy = s.working.is_some();
-            Button::secondary(if s.pin_requested() { "Back" } else { "Use PIN" })
+            let (label, lead) = if s.pin_requested() {
+                ("Back", phosphor::CARET_LEFT)
+            } else {
+                ("Use PIN", phosphor::KEY)
+            };
+            Button::secondary(label)
+                .lead(lead)
+                .icon_size(ICON_SIZE)
+                .enabled(!busy)
                 .at(RIGHT_X, PIN_Y + 2.0)
-                .width(98.0)
+                .width(104.0)
                 .on_click(move || {
                     if !busy {
                         let mut a = asked.get_cloned();
@@ -295,8 +432,11 @@ impl View for SheetView {
             let asked = self.asked.clone();
             let busy = s.working.is_some();
             Button::secondary("Printer login…")
+                .lead(phosphor::LOCK_SIMPLE)
+                .icon_size(ICON_SIZE)
+                .enabled(!busy)
                 .at(RIGHT_X + 112.0, PIN_Y + 2.0)
-                .width(138.0)
+                .width(156.0)
                 .on_click(move || {
                     if !busy {
                         let mut a = asked.get_cloned();
@@ -306,6 +446,11 @@ impl View for SheetView {
                 })
                 .render(ctx);
         }
+        ctx.add(Node::Rect {
+            rect: Rect::new(RIGHT_X, H - PAD - 32.0 - 8.0, RIGHT_W, stroke::DEFAULT),
+            fill: t.border_default(),
+            radius: 0.0,
+        });
         let c = cancel_button();
         let asked = self.asked.clone();
         Button::secondary(if s.login_printer.is_some() { "Back" } else { "Cancel" })
@@ -321,6 +466,7 @@ impl View for SheetView {
         let asked = self.asked.clone();
         let busy = s.working.is_some();
         Button::primary(s.button())
+            .enabled(!busy)
             .at(p.x(), p.y())
             .width(p.w())
             .on_click(move || {
@@ -350,20 +496,138 @@ pub fn picture(w: u32, h: u32, rgb: &[u8]) -> Option<Image> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pergola::theme::Semantic;
     use pergola::{App, Event, Point};
+    use prelum_ipp_codec::printer::PrinterState;
+    use prelum_proto::print::{Nearby, Printer};
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    fn app_with_dirty() -> (App<SheetView>, SheetView, Arc<AtomicBool>) {
+        let dirty = Arc::new(AtomicBool::new(true));
+        let v = SheetView::new(Mutable::with_dirty(Sheet::new("Q4", false, None), dirty.clone()));
+        let mut a = App::new_with_flag(v.clone(), dirty.clone());
+        let _ = a.tick();
+        (a, v, dirty)
+    }
 
     fn app() -> (App<SheetView>, SheetView) {
-        let v = SheetView::new(Mutable::new(Sheet::new("Q4", false, None)));
-        let mut a = App::new(v.clone());
-        let _ = a.tick();
+        let (a, v, _) = app_with_dirty();
         (a, v)
     }
 
-    fn click(a: &mut App<SheetView>, r: Rect) {
-        let at = Point::new(r.x() + r.w() / 2.0, r.y() + r.h() / 2.0);
+    fn sample_printer(id: u32, name: &str, with_uuid: bool) -> Printer {
+        Printer {
+            id,
+            name: name.into(),
+            uri: format!("ipps://10.0.0.{id}:631/ipp/print"),
+            tls: true,
+            fingerprint: None,
+            uuid: with_uuid.then(|| format!("urn:uuid:00000000-0000-0000-0000-{id:012}")),
+            make_and_model: String::new(),
+            location: String::new(),
+            network: "home".into(),
+            elsewhere: false,
+            state: Some(PrinterState::Idle),
+            reasons: Vec::new(),
+            markers: Vec::new(),
+            media_supported: vec!["iso_a4_210x297mm".into(), "na_letter_8.5x11in".into()],
+            media_default: Some("iso_a4_210x297mm".into()),
+            duplex: true,
+            color: true,
+            new: false,
+            changed: None,
+            persona: String::new(),
+            shared: false,
+        }
+    }
+
+    fn sample_nearby(name: &str) -> Nearby {
+        Nearby {
+            uri: "ipp://10.0.0.9:631/ipp/print".into(),
+            name: name.into(),
+            make_and_model: String::new(),
+            location: String::new(),
+            announced: name.into(),
+            tls: false,
+            fingerprint: None,
+            uuid: None,
+            color: true,
+            duplex: false,
+            saved: None,
+        }
+    }
+
+    fn click_point(a: &mut App<SheetView>, x: f32, y: f32) {
+        let at = Point::new(x, y);
         a.handle_event(Event::PointerDown { at });
         a.handle_event(Event::PointerUp { at });
         let _ = a.tick();
+    }
+
+    fn click(a: &mut App<SheetView>, r: Rect) {
+        click_point(a, r.x() + r.w() / 2.0, r.y() + r.h() / 2.0);
+    }
+
+    fn has_icon(tree: &pergola::node::NodeTree, ch: char) -> bool {
+        let target = ch.to_string();
+        tree.iter().any(|(_, n)| {
+            matches!(n, Node::Text { content, style, .. } if style.family == font::ICONS && *content == target)
+        })
+    }
+
+    fn assert_chrome_budgets(app: &App<SheetView>, label: &str) {
+        let tree = app.tree();
+        let ops = tree.len();
+        assert!(ops < 600, "{label}: expected < 600 scene ops, got {ops}");
+
+        let t = app.theme;
+        let accent_fills = tree
+            .iter()
+            .filter(|(_, n)| matches!(n, Node::Rect { fill, .. } if *fill == t.accent_fill()))
+            .count();
+        assert_eq!(
+            accent_fills, 1,
+            "{label}: expected strictly 1 accent_fill CTA (Print/Save button), got {accent_fills}"
+        );
+
+        let mut pages: BTreeSet<(String, i32)> = BTreeSet::new();
+        for (_, node) in tree.iter() {
+            if let Node::Text { style, content, .. } = node {
+                let sz_q = (style.size * 10.0).round() as i32;
+                match style.family.as_str() {
+                    font::ICONS => {
+                        assert!(
+                            matches!(sz_q, 140 | 160 | 200),
+                            "{label}: ICONS {content:?} uses unpinned size {}",
+                            style.size
+                        );
+                    }
+                    font::SANS => {
+                        assert!(
+                            matches!(sz_q, 110 | 130 | 150),
+                            "{label}: SANS {content:?} uses unpinned size {}",
+                            style.size
+                        );
+                    }
+                    font::MONO => {
+                        assert_eq!(
+                            sz_q, 130,
+                            "{label}: MONO {content:?} uses unpinned size {}",
+                            style.size
+                        );
+                    }
+                    other => panic!("{label}: unexpected font family {other:?}"),
+                }
+                pages.insert((style.family.clone(), sz_q));
+            }
+        }
+        assert!(
+            pages.len() <= 7,
+            "{label}: exceeded 7 font atlas pages ({}): {pages:?}",
+            pages.len()
+        );
     }
 
     #[test]
@@ -381,19 +645,7 @@ mod tests {
         // Only Save as PDF before the list: no copies row.
         assert!(!v.sheet.get_cloned().offers_copies());
         let mut s = v.sheet.get_cloned();
-        s.set_nearby(vec![prelum_proto::print::Nearby {
-            uri: "ipp://10.0.0.9:631/ipp/print".into(),
-            name: "Office".into(),
-            make_and_model: String::new(),
-            location: String::new(),
-            announced: String::new(),
-            tls: false,
-            fingerprint: None,
-            uuid: None,
-            color: true,
-            duplex: false,
-            saved: None,
-        }]);
+        s.set_nearby(vec![sample_nearby("Office")]);
         s.listed = true;
         v.sheet.set(s);
         let _ = a.tick();
@@ -411,5 +663,146 @@ mod tests {
         let p = picture(2, 1, &[255, 0, 0, 0, 0, 255]).unwrap();
         assert_eq!(p.data().rgba, vec![255, 0, 0, 255, 0, 0, 255, 255]);
         assert!(picture(2, 2, &[0; 3]).is_none());
+    }
+
+    #[test]
+    fn fixed_geometry_and_guard_invariants() {
+        assert_eq!((W, H), (760.0, 540.0));
+        assert_eq!(print_button(), Rect::new(620.0, 488.0, 120.0, 32.0));
+        assert_eq!(pin_slot(), Rect::new(466.0, 422.0, 194.0, 36.0));
+        assert_eq!(cancel_button(), Rect::new(504.0, 488.0, 104.0, 32.0));
+    }
+
+    #[test]
+    fn app_mark_phosphor_icons_and_dirty_flag_wiring() {
+        let (mut a, v, dirty) = app_with_dirty();
+        assert!(!dirty.load(Ordering::Acquire), "tick clears dirty flag");
+
+        let mut s = v.sheet.get_cloned();
+        s.set_printers(vec![sample_printer(1, "Studio Laser", true)]);
+        s.set_nearby(vec![sample_nearby("Hallway AirPrint")]);
+        s.sheets = 4;
+        s.showing = 2;
+        v.sheet.set(s);
+        assert!(dirty.load(Ordering::Acquire), "sheet.set flips shared dirty flag");
+        assert!(!a.tick().is_empty(), "App re-renders immediately when dirty flag is set");
+        assert!(!dirty.load(Ordering::Acquire), "tick clears dirty flag after re-render");
+
+        // Header AppMark uses brand_bg + brand_border + brand_fg + PRINTER glyph.
+        let t = a.theme;
+        assert!(a.tree().iter().any(|(_, n)| matches!(n, Node::Rect { rect, fill, .. }
+            if *fill == t.brand_bg()
+                && (rect.x() - (RIGHT_X + stroke::DEFAULT)).abs() < 0.5
+                && (rect.y() - (PAD + stroke::DEFAULT)).abs() < 0.5)));
+        assert!(has_icon(a.tree(), phosphor::PRINTER), "AppMark + saved printer icon");
+        assert!(has_icon(a.tree(), phosphor::BROADCAST), "nearby printer icon");
+        assert!(has_icon(a.tree(), phosphor::FILE_PDF), "Save as PDF icon");
+        assert!(has_icon(a.tree(), phosphor::CARET_LEFT), "preview previous icon");
+        assert!(has_icon(a.tree(), phosphor::CARET_RIGHT), "preview next icon");
+        assert!(has_icon(a.tree(), phosphor::KEY), "Use PIN icon");
+        assert!(has_icon(a.tree(), phosphor::LOCK_SIMPLE), "Printer login icon");
+
+        // Selected destination row uses accent_bg + accent_mark + accent_fg (never accent_fill).
+        assert!(a.tree().iter().any(|(_, n)| matches!(n, Node::Rect { fill, .. } if *fill == t.accent_bg())));
+        assert!(a.tree().iter().any(|(_, n)| matches!(n, Node::Rect { fill, .. } if *fill == t.accent_mark())));
+        assert!(a.tree().iter().any(|(_, n)| matches!(n, Node::Text { content, style, .. }
+            if content == "Studio Laser" && style.color == t.accent_fg())));
+
+        // Preview nav arrows step showing page cleanly via shared dirty flag.
+        let nav_y = H - PAD - 32.0;
+        click(&mut a, Rect::new(PAD + LEFT_W - NAV_BTN_W, nav_y, NAV_BTN_W, 32.0));
+        assert_eq!(v.sheet.get_cloned().showing, 3);
+        click(&mut a, Rect::new(PAD, nav_y, NAV_BTN_W, 32.0));
+        assert_eq!(v.sheet.get_cloned().showing, 2);
+    }
+
+    #[test]
+    fn copies_stepper_increments_decrements_and_clamps() {
+        let (mut a, v, dirty) = app_with_dirty();
+        let mut s = v.sheet.get_cloned();
+        s.set_printers(vec![sample_printer(1, "Studio Laser", false)]);
+        v.sheet.set(s);
+        let _ = a.tick();
+
+        // 2 destination rows (Saved + SavePdf) => copies row starts at PAD + 34 + 2*ROW + 24.
+        let copies_y = PAD + 34.0 + 2.0 * ROW + 24.0;
+        let stepper_x = RIGHT_X + LABEL_W;
+        let stepper_cy = copies_y + 2.0 + 14.0;
+        let minus_x = stepper_x + 10.0;
+        let plus_x = stepper_x + STEPPER_W - 10.0;
+
+        assert_eq!(v.sheet.get_cloned().copies, 1);
+        assert!(has_icon(a.tree(), phosphor::MINUS));
+        assert!(has_icon(a.tree(), phosphor::PLUS));
+
+        // Clicking '-' at min (1) stays clamped at 1.
+        click_point(&mut a, minus_x, stepper_cy);
+        assert_eq!(v.sheet.get_cloned().copies, 1);
+
+        // Clicking '+' increments to 2 and then 3 via shared dirty flag.
+        click_point(&mut a, plus_x, stepper_cy);
+        assert_eq!(v.sheet.get_cloned().copies, 2);
+        click_point(&mut a, plus_x, stepper_cy);
+        assert_eq!(v.sheet.get_cloned().copies, 3);
+
+        // Clicking '-' decrements back to 2.
+        click_point(&mut a, minus_x, stepper_cy);
+        assert_eq!(v.sheet.get_cloned().copies, 2);
+
+        // Clamp upper bound at MAX_COPIES.
+        let mut s = v.sheet.get_cloned();
+        s.copies = MAX_COPIES - 1;
+        v.sheet.set(s);
+        assert!(dirty.load(Ordering::Acquire));
+        let _ = a.tick();
+        click_point(&mut a, plus_x, stepper_cy);
+        assert_eq!(v.sheet.get_cloned().copies, MAX_COPIES);
+        click_point(&mut a, plus_x, stepper_cy);
+        assert_eq!(v.sheet.get_cloned().copies, MAX_COPIES);
+    }
+
+    #[test]
+    fn budgets_and_single_accent_fill_in_light_and_dark() {
+        let (mut a, v) = app();
+        let mut s = v.sheet.get_cloned();
+        s.set_printers(vec![
+            sample_printer(1, "Studio Laser", true),
+            sample_printer(2, "Front Desk", true),
+        ]);
+        s.set_nearby(vec![sample_nearby("Guest Room")]);
+        s.can_relayout = true;
+        s.all_pages = false;
+        s.sheets = 5;
+        s.showing = 2;
+        s.notice = Some(("Printer ready".into(), Tone::Quiet));
+        v.sheet.set(s);
+
+        for (mode, name) in [(Semantic::LIGHT, "Light"), (Semantic::DARK, "Dark")] {
+            a.set_theme(mode);
+            let _ = a.tick();
+            assert_chrome_budgets(&a, &format!("normal-{name}"));
+        }
+
+        // Verify PIN sub-view and Login sub-view budgets + icons too.
+        let mut s = v.sheet.get_cloned();
+        s.pin_printer = Some(1);
+        v.sheet.set(s);
+        for (mode, name) in [(Semantic::LIGHT, "Light"), (Semantic::DARK, "Dark")] {
+            a.set_theme(mode);
+            let _ = a.tick();
+            assert!(has_icon(a.tree(), phosphor::KEY));
+            assert_chrome_budgets(&a, &format!("pin-{name}"));
+        }
+
+        let mut s = v.sheet.get_cloned();
+        s.pin_printer = None;
+        s.login_printer = Some(1);
+        v.sheet.set(s);
+        for (mode, name) in [(Semantic::LIGHT, "Light"), (Semantic::DARK, "Dark")] {
+            a.set_theme(mode);
+            let _ = a.tick();
+            assert!(has_icon(a.tree(), phosphor::LOCK_SIMPLE));
+            assert_chrome_budgets(&a, &format!("login-{name}"));
+        }
     }
 }

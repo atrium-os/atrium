@@ -25,6 +25,7 @@ prelum-proto = { path = "../prelum/prelum-proto" }
 prelum-ipp-codec = { path = "../prelum/prelum-ipp-codec", features = ["serde"] }
 limen = { path = "../limen" }
 pergola = { path = "../pergola" }
+atrium-chrome = { path = "../atrium-chrome" }
 fresco-client = { path = "../fresco-client" }
 fresco-protocol = { path = "../fresco-protocol" }
 aqueduct = { path = "../aqueduct" }
