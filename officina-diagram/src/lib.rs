@@ -25,12 +25,14 @@ pub mod ops;
 pub mod path_edit;
 #[cfg(feature = "png")]
 pub mod png;
+pub mod richtext;
 pub mod routing;
 pub mod shapesheet;
 pub mod spatial;
 pub mod stencils;
 pub mod svg;
 pub mod swimlanes;
+pub mod table;
 pub mod templates;
 pub mod themes;
 pub mod timeline;
@@ -69,6 +71,17 @@ pub use model::{
 };
 #[cfg(feature = "png")]
 pub use png::{export_png_at_dpi, render_page_png_at_dpi, MAX_EXPORT_PNG_DIM};
+pub use richtext::{
+    apply_rich_text_style_ops, format_inline_rich_text, parse_inline_rich_text,
+    set_shape_rich_text_ops, RichTextPatch, TextAlign, BULLET_PREFIX, MAX_FONT_SIZE_PT,
+    MAX_TEXT_BYTES, MAX_TEXT_RUNS, MIN_FONT_SIZE_PT, MONO_FONT_FAMILY,
+};
+pub use table::{
+    add_table_col_ops, add_table_row_ops, create_table_ops, find_table_for_shape, is_table_shape,
+    read_table_grid, set_table_cell_ops, CELL_TABLE_COL, CELL_TABLE_COLS, CELL_TABLE_ID,
+    CELL_TABLE_ROLE, CELL_TABLE_ROW, CELL_TABLE_ROWS, MAX_TABLE_CELLS, MAX_TABLE_COLS,
+    MAX_TABLE_ROWS,
+};
 pub use timeline::{
     add_timeline_milestone_ops, create_timeline_ops, find_timeline_bar_for_shape,
     is_timeline_shape, CELL_TIMELINE_BAR, CELL_TIMELINE_DATE, CELL_TIMELINE_ROLE,
