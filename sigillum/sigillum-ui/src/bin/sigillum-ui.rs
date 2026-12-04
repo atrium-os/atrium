@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use fresco_client::{Connection, Event};
 use fresco_protocol::{WindowHints, WmRole};
+use pergola::theme::Semantic;
 use sigillum_proto::ui::{self, FromUi, ToUi};
 use sigillum_proto::{read_msg, write_msg};
 use sigillum_ui::gate::{self, Frescod};
@@ -49,6 +50,7 @@ struct Open {
     window_id: u32,
     window_token: Option<[u8; 16]>,
     font: view::Font,
+    theme: Semantic,
     state: State,
     /// The window's size in points.
     size: (f32, f32),
@@ -91,8 +93,11 @@ impl Ctx {
 fn open(fresco: &str, msg: ToUi) -> std::io::Result<Open> {
     let ToUi::Show { key, sheet, devices } = msg else { unreachable!() };
     let mut win = Connection::connect(fresco)?;
-    // Sized from the system text size (resolution-independence.md §6).
-    let text = win.appearance().map(|a| a.text_scale()).unwrap_or(1.0);
+    // Sized from the system text size (resolution-independence.md §6) and
+    // themed from the system appearance (atrium-visual-language.md §15).
+    let appearance = win.appearance().ok();
+    let text = appearance.map(|a| a.text_scale()).unwrap_or(1.0);
+    let theme = appearance.map(|a| pergola::window::theme_for(&a)).unwrap_or(Semantic::LIGHT);
     let state = State::new(key, sheet, devices);
     let (w, h) = view::size(&state, text);
     let hints = WindowHints { role: Some(WmRole::Dialog), server_decorations: Some(false), min_size: Some(pt(w, h)), ..Default::default() };
@@ -100,7 +105,7 @@ fn open(fresco: &str, msg: ToUi) -> std::io::Result<Open> {
     win.set_default_window(window_id as u16);
     let font = view::Font::open(&mut win);
     let scale = view::Scale { k: win.window_scale(window_id), text };
-    Ok(Open { win, window_id, window_token: None, font, state, size: (w, h), scale, dirty: true })
+    Ok(Open { win, window_id, window_token: None, font, theme, state, size: (w, h), scale, dirty: true })
 }
 
 fn pt(w: f32, h: f32) -> (u32, u32) {
@@ -215,12 +220,21 @@ fn main() -> ExitCode {
                     }
                     vec![Do::Redraw]
                 }
-                Event::Appearance(a) if a.text_scale() != o.scale.text => {
-                    o.scale.text = a.text_scale();
-                    let (w, h) = view::size(&o.state, o.scale.text);
-                    let hints = WindowHints { role: Some(WmRole::Dialog), server_decorations: Some(false), min_size: Some(pt(w, h)), ..Default::default() };
-                    let _ = o.win.window_set_hints(o.window_id, hints);
-                    vec![Do::Redraw]
+                Event::Appearance(a) => {
+                    let theme = pergola::window::theme_for(&a);
+                    let mut changed = false;
+                    if theme != o.theme {
+                        o.theme = theme;
+                        changed = true;
+                    }
+                    if a.text_scale() != o.scale.text {
+                        o.scale.text = a.text_scale();
+                        let (w, h) = view::size(&o.state, o.scale.text);
+                        let hints = WindowHints { role: Some(WmRole::Dialog), server_decorations: Some(false), min_size: Some(pt(w, h)), ..Default::default() };
+                        let _ = o.win.window_set_hints(o.window_id, hints);
+                        changed = true;
+                    }
+                    if changed { vec![Do::Redraw] } else { Vec::new() }
                 }
                 Event::Key { hid_usage, pressed: true, repeat, modifiers, activation, .. } => {
                     let k = keymap::decode(hid_usage, modifiers);
@@ -251,7 +265,7 @@ fn main() -> ExitCode {
         }
         if o.dirty {
             o.dirty = false;
-            if let Err(e) = view::draw(&mut o.win, o.font, &o.state, o.size.0, o.size.1, o.scale) {
+            if let Err(e) = view::draw(&mut o.win, o.font, o.theme, &o.state, o.size.0, o.size.1, o.scale) {
                 eprintln!("sigillum-ui: draw: {e}");
             }
         }
