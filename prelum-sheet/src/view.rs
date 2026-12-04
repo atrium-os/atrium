@@ -9,8 +9,8 @@ use pergola::node::{Image, Node};
 use pergola::text_edit::TextEdit;
 use pergola::theme::{font, radius, space, stroke, type_size, Weight};
 use pergola::view::{Ctx, View};
-use pergola::widgets::{phosphor, Segmented, Stepper};
-use pergola::{Button, Color, Mutable, TextField, TextStyle};
+use pergola::widgets::{phosphor, ScrollState, ScrollView, Segmented, Stepper};
+use pergola::{Button, Color, Draw, FlexStyle, Mutable, TextField, TextStyle};
 use prelum_ipp_codec::ops::Sides;
 
 use crate::sheet::{Dest, PinChoice, Sheet, Tone, MAX_COPIES};
@@ -25,7 +25,12 @@ const RIGHT_W: f32 = W - RIGHT_X - PAD;
 const LABEL_W: f32 = 104.0;
 const ROW: f32 = 28.0;
 const MAX_ROWS: usize = 5;
-const OPT: f32 = 36.0;
+const OPT: f32 = 30.0;
+const CTRL_H: f32 = 26.0;
+const OPTS_GAP_ABOVE_PIN: f32 = 8.0;
+const OPTS_PAD_X: f32 = 4.0;
+const OPTS_PAD_Y: f32 = 4.0;
+const OPTIONS_SCROLL_KEY: u64 = 0x5052_454C_4F50_5453;
 const PIN_Y: f32 = 422.0;
 const ICON_SIZE: f32 = 14.0;
 const NAV_BTN_W: f32 = 32.0;
@@ -62,6 +67,9 @@ pub struct SheetView {
     pub asked: Mutable<Asked>,
     /// The previews, ready to draw, by sheet number.
     pub pictures: Mutable<Vec<(u32, Image)>>,
+    /// Scroll state for the options block when 4–5 printers or the page-range
+    /// field make the options taller than the room above `PIN_Y - 8`.
+    pub scroll: Mutable<ScrollState>,
 }
 
 fn style(size: f32, weight: Weight, color: Color) -> TextStyle {
@@ -80,11 +88,14 @@ fn edit(s: &Mutable<Sheet>, f: impl FnOnce(&mut Sheet)) {
 
 impl SheetView {
     pub fn new(sheet: Mutable<Sheet>) -> SheetView {
+        let mut sc = ScrollState::default();
+        sc.fixed_zoom = true;
         SheetView {
             range: sheet.sibling(TextEdit::new("")),
             login_account: sheet.sibling(TextEdit::new("")),
             asked: sheet.sibling(Asked::default()),
             pictures: sheet.sibling(Vec::new()),
+            scroll: sheet.sibling(sc),
             sheet,
         }
     }
@@ -112,16 +123,109 @@ impl SheetView {
         self.text(ctx, x + ic_m.w + space::XS, y + (line_h - txt_m.h) * 0.5, max_w, &shown, txt_st);
     }
 
+    fn option_label(&self, ctx: &mut Ctx, y: f32, label: &str) {
+        let st = style(type_size::SM, Weight::Regular, ctx.theme.text_secondary());
+        let m = Node::measure_text(label, &st);
+        self.text(ctx, RIGHT_X, y + (CTRL_H - m.h) * 0.5, LABEL_W, label, st);
+    }
+
     /// A segmented option: `labels`, the chosen one, and what a choice does.
     fn choice(&self, ctx: &mut Ctx, y: f32, label: &str, labels: &[&str], chosen: usize, set: impl Fn(&mut Sheet, usize) + 'static) {
-        let t = ctx.theme;
-        self.text(ctx, RIGHT_X, y + 8.0, LABEL_W, label, style(type_size::SM, Weight::Regular, t.text_secondary()));
+        self.option_label(ctx, y, label);
         let s = self.sheet.clone();
         Segmented::new(self.sheet.sibling(chosen), labels.iter().copied())
+            .compact()
+            .height(CTRL_H)
             .at(RIGHT_X + LABEL_W, y)
             .width(RIGHT_W - LABEL_W)
             .on_change(move |i| edit(&s, |v| set(v, i)))
             .render(ctx);
+    }
+
+    fn options_content_height(s: &Sheet) -> f32 {
+        let mut rows = 4usize; // Pages, Paper, Per sheet, Scale
+        if s.offers_copies() {
+            rows += 1;
+        }
+        if !s.all_pages {
+            rows += 1;
+        }
+        if s.offers_color() {
+            rows += 1;
+        }
+        if s.offers_duplex() {
+            rows += 1;
+        }
+        if s.can_relayout {
+            rows += 1;
+        }
+        OPTS_PAD_Y + rows as f32 * OPT
+    }
+
+    fn options(&self, ctx: &mut Ctx, s: &Sheet, mut y: f32) -> f32 {
+        if s.offers_copies() {
+            self.option_label(ctx, y, "Copies");
+            let st = self.sheet.clone();
+            let copies = self.sheet.sibling(s.copies.clamp(1, MAX_COPIES) as f64);
+            Stepper::new(copies, 1.0, MAX_COPIES as f64, 1.0)
+                .compact()
+                .height(CTRL_H)
+                .at(RIGHT_X + LABEL_W, y)
+                .width(STEPPER_W)
+                .tooltip("Copies")
+                .on_change(move |n| {
+                    let c = (n.round() as u32).clamp(1, MAX_COPIES);
+                    edit(&st, |v| v.copies = c);
+                })
+                .render(ctx);
+            y += OPT;
+        }
+
+        self.choice(ctx, y, "Pages", &["All", "Some"], if s.all_pages { 0 } else { 1 }, |v, i| v.all_pages = i == 0);
+        if !s.all_pages {
+            // The range field sits over the right half of its own row below Pages.
+            y += OPT;
+            let mut range = TextField::new(self.range.clone())
+                .placeholder("1-3, 5")
+                .at(RIGHT_X + LABEL_W, y)
+                .width(RIGHT_W - LABEL_W);
+            range.rect.size.h = CTRL_H;
+            range.render(ctx);
+        }
+        y += OPT;
+        if s.offers_color() {
+            self.choice(ctx, y, "Colour", &["Colour", "Black and white"], s.gray as usize, |v, i| v.gray = i == 1);
+            y += OPT;
+        }
+        if s.offers_duplex() {
+            let at = match s.sides {
+                Sides::OneSided => 0,
+                Sides::TwoSidedLongEdge => 1,
+                Sides::TwoSidedShortEdge => 2,
+            };
+            self.choice(ctx, y, "Two-sided", &["Off", "Long edge", "Short edge"], at, |v, i| {
+                v.sides = [Sides::OneSided, Sides::TwoSidedLongEdge, Sides::TwoSidedShortEdge][i.min(2)];
+            });
+            y += OPT;
+        }
+        let papers = s.papers();
+        let labels: Vec<&str> = papers.iter().map(|p| p.1).collect();
+        let at = papers.iter().position(|p| p.0 == s.media).unwrap_or(0);
+        self.choice(ctx, y, "Paper", &labels, at, move |v, i| {
+            if let Some(p) = papers.get(i) {
+                v.media = p.0.into();
+            }
+        });
+        y += OPT;
+        if s.can_relayout {
+            self.choice(ctx, y, "Orientation", &["Portrait", "Landscape"], s.landscape as usize, |v, i| v.landscape = i == 1);
+            y += OPT;
+        }
+        let per = [1u8, 2, 4];
+        self.choice(ctx, y, "Per sheet", &["1 page", "2 pages", "4 pages"], per.iter().position(|p| *p == s.per_sheet).unwrap_or(0), move |v, i| v.per_sheet = per[i.min(2)]);
+        y += OPT;
+        self.choice(ctx, y, "Scale", &["Actual size", "Fit to paper"], s.fit as usize, |v, i| v.fit = i == 1);
+        y + OPT
     }
 
     fn preview(&self, ctx: &mut Ctx, s: &Sheet) {
@@ -332,64 +436,44 @@ impl View for SheetView {
             };
             self.text(ctx, RIGHT_X, PIN_Y - 27.0, RIGHT_W, hint, style(type_size::XS, Weight::Regular, t.text_secondary()));
         } else {
-            let mut y = self.printers(ctx, &s, PAD + 34.0);
-
-            if s.offers_copies() {
-                self.text(ctx, RIGHT_X, y + 8.0, LABEL_W, "Copies", style(type_size::SM, Weight::Regular, t.text_secondary()));
-                let st = self.sheet.clone();
-                let copies = self.sheet.sibling(s.copies.clamp(1, MAX_COPIES) as f64);
-                Stepper::new(copies, 1.0, MAX_COPIES as f64, 1.0)
-                    .at(RIGHT_X + LABEL_W, y + 2.0)
-                    .width(STEPPER_W)
-                    .tooltip("Copies")
-                    .on_change(move |n| {
-                        let c = (n.round() as u32).clamp(1, MAX_COPIES);
-                        edit(&st, |v| v.copies = c);
-                    })
-                    .render(ctx);
-                y += OPT;
-            }
-
-            self.choice(ctx, y, "Pages", &["All", "Some"], if s.all_pages { 0 } else { 1 }, |v, i| v.all_pages = i == 0);
-            if !s.all_pages {
-                // The range field sits over the right half of the row's own space
-                // below it.
-                y += OPT;
-                TextField::new(self.range.clone()).placeholder("1-3, 5").at(RIGHT_X + LABEL_W, y).width(RIGHT_W - LABEL_W).render(ctx);
-            }
-            y += OPT;
-            if s.offers_color() {
-                self.choice(ctx, y, "Colour", &["Colour", "Black and white"], s.gray as usize, |v, i| v.gray = i == 1);
-                y += OPT;
-            }
-            if s.offers_duplex() {
-                let at = match s.sides {
-                    Sides::OneSided => 0,
-                    Sides::TwoSidedLongEdge => 1,
-                    Sides::TwoSidedShortEdge => 2,
-                };
-                self.choice(ctx, y, "Two-sided", &["Off", "Long edge", "Short edge"], at, |v, i| {
-                    v.sides = [Sides::OneSided, Sides::TwoSidedLongEdge, Sides::TwoSidedShortEdge][i.min(2)];
-                });
-                y += OPT;
-            }
-            let papers = s.papers();
-            let labels: Vec<&str> = papers.iter().map(|p| p.1).collect();
-            let at = papers.iter().position(|p| p.0 == s.media).unwrap_or(0);
-            self.choice(ctx, y, "Paper", &labels, at, move |v, i| {
-                if let Some(p) = papers.get(i) {
-                    v.media = p.0.into();
+            let opts_top = self.printers(ctx, &s, PAD + 34.0);
+            let opts_bottom = PIN_Y - OPTS_GAP_ABOVE_PIN;
+            let opts_h = (opts_bottom - opts_top).max(0.0);
+            if opts_h > 0.0 {
+                let viewport = Rect::new(
+                    RIGHT_X - OPTS_PAD_X,
+                    opts_top,
+                    RIGHT_W + 2.0 * OPTS_PAD_X,
+                    opts_h,
+                );
+                let content_h = Self::options_content_height(&s);
+                let max_scroll = (content_h - opts_h).max(0.0) as f64;
+                let mut sc = self.scroll.get();
+                if sc.physics.y > max_scroll {
+                    sc.physics.set_max(max_scroll);
+                    sc.physics.set_position(max_scroll);
+                    self.scroll.set(sc);
                 }
-            });
-            y += OPT;
-            if s.can_relayout {
-                self.choice(ctx, y, "Orientation", &["Portrait", "Landscape"], s.landscape as usize, |v, i| v.landscape = i == 1);
-                y += OPT;
+                let view = self.clone();
+                let sheet_snap = s.clone();
+                let body = Draw(move |ctx: &mut Ctx| {
+                    let container = ctx.push(Node::vstack(
+                        Rect::new(viewport.x(), viewport.y(), viewport.w(), content_h),
+                        0.0,
+                    ));
+                    ctx.set_flex(container, FlexStyle { free: true, ..Default::default() });
+                    let end_y = view.options(ctx, &sheet_snap, opts_top + OPTS_PAD_Y);
+                    let actual_h = (end_y - opts_top).max(0.0);
+                    if let Some(node) = ctx.tree.get_mut(container) {
+                        node.set_rect(Rect::new(viewport.x(), viewport.y(), viewport.w(), actual_h));
+                    }
+                    ctx.pop();
+                });
+                ScrollView::new(self.scroll.clone(), viewport, body)
+                    .backdrop(t.bg_elevated())
+                    .key(OPTIONS_SCROLL_KEY)
+                    .render(ctx);
             }
-            let per = [1u8, 2, 4];
-            self.choice(ctx, y, "Per sheet", &["1 page", "2 pages", "4 pages"], per.iter().position(|p| *p == s.per_sheet).unwrap_or(0), move |v, i| v.per_sheet = per[i.min(2)]);
-            y += OPT;
-            self.choice(ctx, y, "Scale", &["Actual size", "Fit to paper"], s.fit as usize, |v, i| v.fit = i == 1);
         }
 
         if let Some((n, tone)) = &s.notice {
@@ -804,5 +888,241 @@ mod tests {
             assert!(has_icon(a.tree(), phosphor::LOCK_SIMPLE));
             assert_chrome_budgets(&a, &format!("login-{name}"));
         }
+    }
+
+    fn rects_overlap(a: Rect, b: Rect) -> bool {
+        a.w() > 0.0
+            && a.h() > 0.0
+            && b.w() > 0.0
+            && b.h() > 0.0
+            && a.x() < b.x() + b.w()
+            && a.x() + a.w() > b.x()
+            && a.y() < b.y() + b.h()
+            && a.y() + a.h() > b.y()
+    }
+
+    fn intersect_rect(a: Rect, b: Rect) -> Option<Rect> {
+        let x0 = a.x().max(b.x());
+        let y0 = a.y().max(b.y());
+        let x1 = (a.x() + a.w()).min(b.x() + b.w());
+        let y1 = (a.y() + a.h()).min(b.y() + b.h());
+        (x1 > x0 && y1 > y0).then(|| Rect::new(x0, y0, x1 - x0, y1 - y0))
+    }
+
+    fn scroll_descendants(tree: &pergola::node::NodeTree, root: pergola::NodeId) -> Vec<pergola::NodeId> {
+        let mut out = Vec::new();
+        let mut stack: Vec<pergola::NodeId> = tree.children_of(root).to_vec();
+        while let Some(id) = stack.pop() {
+            out.push(id);
+            stack.extend(tree.children_of(id));
+        }
+        out
+    }
+
+    fn assert_options_never_overlap_bottom_chrome(
+        app: &App<SheetView>,
+        label: &str,
+        expect_unclipped_fit: bool,
+    ) -> (Rect, f32, f32) {
+        let tree = app.tree();
+        let (scroll_id, scroll_rect, offset, content_h) = tree
+            .iter()
+            .find_map(|(id, n)| match n {
+                Node::Scroll { rect, offset, content_h, .. } => Some((id, *rect, *offset, *content_h)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{label}: expected options ScrollView node"));
+
+        let scroll_bottom = scroll_rect.y() + scroll_rect.h();
+        assert!(
+            scroll_bottom <= PIN_Y - 6.0,
+            "{label}: options ScrollView bottom ({scroll_bottom}) must be <= PIN_Y - 6.0 ({})",
+            PIN_Y - 6.0
+        );
+
+        let protected = [
+            ("Use PIN", Rect::new(RIGHT_X, PIN_Y + 2.0, 104.0, 32.0)),
+            ("Printer login", Rect::new(RIGHT_X + 112.0, PIN_Y + 2.0, 156.0, 32.0)),
+            ("Cancel", cancel_button()),
+            ("Print", print_button()),
+        ];
+
+        for (name, r) in protected {
+            assert!(
+                !rects_overlap(scroll_rect, r),
+                "{label}: options ScrollView {scroll_rect:?} overlaps {name} {r:?}"
+            );
+        }
+
+        if expect_unclipped_fit {
+            assert!(
+                content_h <= scroll_rect.h() + 0.5,
+                "{label}: expected all option rows to fit unclipped (content_h={content_h}, viewport_h={})",
+                scroll_rect.h()
+            );
+        }
+
+        let kids = scroll_descendants(tree, scroll_id);
+        assert!(!kids.is_empty(), "{label}: expected option widgets inside ScrollView");
+        for id in kids {
+            let Some(node) = tree.get(id) else { continue };
+            if matches!(node, Node::Stack { .. }) {
+                continue;
+            }
+            // Skip invisible focus-ring/halo placeholders (transparent rects).
+            if matches!(node, Node::Rect { fill, .. } if fill.a == 0.0) {
+                continue;
+            }
+            let r = node.rect();
+            let shifted = Rect::new(r.x(), r.y() - offset, r.w(), r.h());
+            if expect_unclipped_fit {
+                assert!(
+                    shifted.y() >= scroll_rect.y() - 0.5 && shifted.y() + shifted.h() <= PIN_Y - 6.0,
+                    "{label}: unclipped option node {node:?} at {shifted:?} exceeds [{}, {}]",
+                    scroll_rect.y(),
+                    PIN_Y - 6.0
+                );
+                for (name, pr) in protected {
+                    assert!(
+                        !rects_overlap(shifted, pr),
+                        "{label}: option node {node:?} ({shifted:?}) overlaps {name} ({pr:?})"
+                    );
+                }
+            }
+            if let Some(vis) = intersect_rect(shifted, scroll_rect) {
+                assert!(
+                    vis.y() + vis.h() <= PIN_Y - 6.0,
+                    "{label}: visible clipped option rect {vis:?} exceeds PIN_Y - 6.0 ({})",
+                    PIN_Y - 6.0
+                );
+                for (name, pr) in protected {
+                    assert!(
+                        !rects_overlap(vis, pr),
+                        "{label}: visible option rect {vis:?} overlaps {name} ({pr:?})"
+                    );
+                }
+            }
+        }
+        (scroll_rect, offset, content_h)
+    }
+
+    #[test]
+    fn options_fit_without_overlap_and_scroll_cleanly_above_pin_bar() {
+        let (mut a, v, dirty) = app_with_dirty();
+
+        // Case 1: 2 saved TLS+UUID color+duplex printers + Save as PDF (3 rows),
+        // can_relayout = true, Pages = All (all 8 option rows must fit unclipped).
+        let mut s = v.sheet.get_cloned();
+        s.can_relayout = true;
+        s.all_pages = true;
+        s.set_printers(vec![
+            sample_printer(1, "Studio LaserJet Pro", true),
+            sample_printer(2, "Hallway Mono", true),
+        ]);
+        v.sheet.set(s);
+        let _ = a.tick();
+        assert_chrome_budgets(&a, "3-dest-all-pages");
+
+        let (scroll_r, _, content_h) =
+            assert_options_never_overlap_bottom_chrome(&a, "3-dest-all-pages", true);
+        assert!(content_h <= scroll_r.h(), "8 rows fit with room to spare: {content_h} <= {}", scroll_r.h());
+
+        // Verify all 8 option row labels are rendered and the last row ("Fit to paper")
+        // sits strictly above PIN_Y - 6.0 and is directly clickable without hitting Use PIN.
+        for expected in ["Copies", "Pages", "Colour", "Two-sided", "Paper", "Orientation", "Per sheet", "Scale", "Fit to paper"] {
+            assert!(
+                a.tree().iter().any(|(_, n)| matches!(n, Node::Text { content, .. } if content == expected)),
+                "expected option label {expected:?} in tree"
+            );
+        }
+        let fit_rect = a
+            .tree()
+            .iter()
+            .find_map(|(_, n)| match n {
+                Node::Text { rect, content, .. } if content == "Fit to paper" => Some(*rect),
+                _ => None,
+            })
+            .expect("Fit to paper label");
+        assert!(fit_rect.y() + fit_rect.h() <= PIN_Y - 6.0);
+        click(&mut a, fit_rect);
+        assert!(v.sheet.get_cloned().fit, "clicking Scale -> Fit to paper updates sheet");
+        assert!(!v.asked.get_cloned().toggle_pin, "Scale click must not trigger Use PIN");
+
+        // Clicking Use PIN works cleanly without hitting any option control.
+        let use_pin = Rect::new(RIGHT_X, PIN_Y + 2.0, 104.0, 32.0);
+        click(&mut a, use_pin);
+        assert!(v.asked.get_cloned().toggle_pin);
+        v.asked.set(Asked::default());
+
+        // Case 2: Same 2 saved printers + Save as PDF, Pages = Some (9 rows -> scrolls cleanly).
+        let mut s = v.sheet.get_cloned();
+        s.all_pages = false;
+        v.sheet.set(s);
+        let _ = a.tick();
+        assert_chrome_budgets(&a, "3-dest-some-pages");
+        let (scroll_r, _, content_h) =
+            assert_options_never_overlap_bottom_chrome(&a, "3-dest-some-pages", false);
+        assert!(content_h > scroll_r.h(), "9 rows should engage ScrollView: {content_h} > {}", scroll_r.h());
+
+        // Wheel-scrolling inside the options viewport advances scroll state via shared dirty flag.
+        a.set_time(16.0);
+        a.handle_event(Event::Scroll {
+            at: Some(Point::new(scroll_r.x() + 40.0, scroll_r.y() + 40.0)),
+            dx: 0.0,
+            dy: 40.0,
+            modifiers: pergola::Modifiers::default(),
+            phase: pergola::event::ScrollPhase::None,
+        });
+        for step in 1..=30 {
+            a.set_time(16.0 + step as f64 * 16.0);
+            a.frame();
+            let _ = a.tick();
+        }
+        assert!(v.scroll.get().physics.y > 0.0, "wheel scroll should advance options scroll offset");
+        assert_options_never_overlap_bottom_chrome(&a, "3-dest-some-pages-scrolled", false);
+
+        // Case 3: 4 saved TLS+UUID color+duplex printers + Save as PDF (MAX_ROWS = 5),
+        // both Pages = All and Pages = Some.
+        let mut s = v.sheet.get_cloned();
+        s.all_pages = true;
+        s.set_printers(vec![
+            sample_printer(1, "Studio LaserJet Pro", true),
+            sample_printer(2, "Hallway Mono", true),
+            sample_printer(3, "Design Proofing", true),
+            sample_printer(4, "Front Desk", true),
+        ]);
+        v.sheet.set(s);
+        let _ = a.tick();
+        assert_chrome_budgets(&a, "5-dest-all-pages");
+        let (scroll_r, _, content_h) =
+            assert_options_never_overlap_bottom_chrome(&a, "5-dest-all-pages", false);
+        assert!(content_h > scroll_r.h(), "5 printers + 8 options must scroll cleanly");
+
+        let mut s = v.sheet.get_cloned();
+        s.all_pages = false;
+        v.sheet.set(s);
+        let _ = a.tick();
+        assert_chrome_budgets(&a, "5-dest-some-pages");
+        assert_options_never_overlap_bottom_chrome(&a, "5-dest-some-pages", false);
+
+        // Clicking Printer login… under 5 printers + Pages = Some must hit the button,
+        // never a clipped option row beneath PIN_Y.
+        let printer_login = Rect::new(RIGHT_X + 112.0, PIN_Y + 2.0, 156.0, 32.0);
+        click(&mut a, printer_login);
+        assert!(v.asked.get_cloned().open_login, "Printer login button must remain clickable");
+
+        // Returning to 2 printers + Pages = All clamps scroll offset back to 0 via shared dirty flag.
+        let mut s = v.sheet.get_cloned();
+        s.all_pages = true;
+        s.set_printers(vec![
+            sample_printer(1, "Studio LaserJet Pro", true),
+            sample_printer(2, "Hallway Mono", true),
+        ]);
+        v.sheet.set(s);
+        assert!(dirty.load(Ordering::Acquire));
+        let _ = a.tick();
+        let _ = a.tick();
+        assert_eq!(v.scroll.get().physics.y, 0.0, "scroll offset clamps back to 0 when options fit");
+        assert_options_never_overlap_bottom_chrome(&a, "3-dest-restored", true);
     }
 }
