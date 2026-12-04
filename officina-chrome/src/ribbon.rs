@@ -1,12 +1,15 @@
 //! `OfficinaRibbon` — exact 72 px Compact 2-Tier Ribbon
 //! (`docs/spec/officina-ui.md` §3.1, §5.1).
 //!
-//! - **Tier 1 (`32 px`, `bg_surface`):** Left Quick Access strip (icon-only
-//!   `Button::ghost` controls + optional `File ▾` menu), `Tabs::compact()`
-//!   with optional leading icons, contextual accent tab support, and
-//!   `.on_double_click` fold toggle, plus a right utility slot (truncated title,
-//!   `Ctrl+Shift+P` Command Palette trigger, optional Inspector toggle,
-//!   collapse/expand chevron, and optional single `Button::primary` CTA).
+//! - **Tier 1 (`32 px`, `bg_surface`):** Far-left architectural [`AppMark`]
+//!   (`22×22` deep-teal emblem) + truncated document title + `Divider::vertical`
+//!   + compact Quick Access icon buttons (`Open`, `Save` w/ dirty dot, `Undo`,
+//!   `Redo`, optional `File ▾` menu); centered Architectural Stone Capsule Mode
+//!   Switcher (`24 px` track, elevated active pill with `14×2 px` bottom
+//!   `accent_mark` bar, contextual `accent_bg` pill support, double-click fold
+//!   toggle); and far-right utility slot (`Ctrl+Shift+P` `Search…` pill,
+//!   optional Inspector toggle, collapse/expand chevron, and optional single
+//!   `Button::primary` CTA).
 //! - **Tier 2 (`40 px`, `bg_elevated`, `0 px` when collapsed):** Grouped
 //!   clusters separated by `Divider::vertical`, with priority-based overflow
 //!   into a trailing `DOTS_THREE` `MenuButton` ("More") when the window width
@@ -25,7 +28,7 @@ use pergola::reactive::Mutable;
 use pergola::theme::{font, radius, space, stroke, type_size, Weight};
 use pergola::view::{Ctx, View};
 use pergola::widgets::{
-    phosphor, toolbar, Button, Divider, MenuButton, MenuItem, MenuState, TabItem, Tabs,
+    phosphor, toolbar, Button, Divider, MenuButton, MenuItem, MenuState, TabItem,
 };
 use pergola::Color;
 
@@ -44,6 +47,37 @@ const QA_BTN_SIZE: f32 = 24.0;
 const QA_GAP: f32 = 4.0;
 const GROUP_DIVIDER_TOTAL: f32 = 17.0; // 8 px + 1 px divider + 8 px
 const MORE_BTN_W: f32 = 28.0;
+
+const APP_MARK_SIZE: f32 = 22.0;
+const APP_MARK_RADIUS: f32 = 5.0;
+const APP_MARK_BAR_W: f32 = 2.0;
+
+const CAPSULE_H: f32 = 24.0;
+const CAPSULE_PAD: f32 = 2.0;
+const CAPSULE_PILL_H: f32 = CAPSULE_H - 2.0 * CAPSULE_PAD;
+const CAPSULE_PILL_RADIUS: f32 = 4.5;
+const CAPSULE_TAB_PAD_X: f32 = 10.0;
+const CAPSULE_TAB_MIN_PAD_X: f32 = 4.0;
+const CAPSULE_TAB_GAP: f32 = 2.0;
+const CAPSULE_MIN_GAP: f32 = 8.0;
+const CAPSULE_MICRO_BAR_W: f32 = 14.0;
+const CAPSULE_MICRO_BAR_H: f32 = 2.0;
+
+const TITLE_MAX_W: f32 = 220.0;
+const TITLE_MIN_W: f32 = 44.0;
+
+/// Far-left architectural brand emblem (`22×22` deep-teal badge) for Tier 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppMark {
+    pub icon: char,
+    pub label: &'static str,
+}
+
+impl AppMark {
+    pub const fn new(icon: char, label: &'static str) -> Self {
+        Self { icon, label }
+    }
+}
 
 /// Persistent UI state for [`OfficinaRibbon`].
 #[derive(Clone)]
@@ -610,6 +644,7 @@ fn truncate_to_width(text: &str, style: &TextStyle, max_w: f32) -> String {
 pub struct OfficinaRibbon {
     pub state: RibbonState,
     pub rect: Rect,
+    pub app_mark: Option<AppMark>,
     pub quick_access: QuickAccessBar,
     pub tabs: Vec<RibbonTab>,
     pub title: Option<String>,
@@ -626,6 +661,7 @@ impl OfficinaRibbon {
         Self {
             state,
             rect: Rect::new(0.0, 0.0, width.max(0.0), h),
+            app_mark: None,
             quick_access: QuickAccessBar::new(),
             tabs,
             title: None,
@@ -643,12 +679,18 @@ impl OfficinaRibbon {
         self
     }
 
+    /// Sets the far-left architectural brand emblem (`22×22` deep-teal badge).
+    pub fn app_mark(mut self, mark: AppMark) -> Self {
+        self.app_mark = Some(mark);
+        self
+    }
+
     pub fn quick_access(mut self, qa: QuickAccessBar) -> Self {
         self.quick_access = qa;
         self
     }
 
-    /// Optional truncated document title displayed between Tabs and right utility controls.
+    /// Optional truncated document title displayed immediately after [`AppMark`].
     pub fn title(mut self, title: impl Into<String>, dirty: bool) -> Self {
         self.title = Some(title.into());
         self.title_dirty = dirty;
@@ -712,58 +754,45 @@ impl View for OfficinaRibbon {
         });
 
         let qa_y = y0 + (RIBBON_TIER1_H - QA_BTN_SIZE) / 2.0;
-        let mut lx = x0 + space::XS;
 
-        // Optional File menu button
-        if let Some(fm) = &self.quick_access.file_menu {
-            let pick = fm.on_pick.clone();
-            let mb = MenuButton::new(fm.label.clone(), fm.open.clone(), fm.items.clone(), move |i| {
-                pick(i)
-            })
-            .at(lx, qa_y)
-            .compact()
-            .lead(phosphor::FILE_TEXT)
-            .tooltip("File menu");
-            let mw = mb.natural_width();
-            mb.render(ctx);
-            lx += mw + QA_GAP;
-        }
+        // Pre-measure capsule mode switcher & left/right fixed clusters so the
+        // capsule stays truly centered with zero overlap at 1280 px and 1024 px.
+        let tab_items: Vec<TabItem> = self.tabs.iter().map(|tb| tb.item.clone()).collect();
+        let tab_content_ws: Vec<f32> = tab_items.iter().map(measure_capsule_tab_content).collect();
+        let natural_capsule_w = measure_capsule_width(&tab_content_ws, CAPSULE_TAB_PAD_X);
 
-        // Quick Access icon buttons
-        for act in &self.quick_access.actions {
-            let cb = act.on_click.clone();
-            Button::ghost(act.label.clone())
-                .icon(act.icon)
-                .icon_size(14.0)
-                .at(lx, qa_y)
-                .width(QA_BTN_SIZE)
-                .height(QA_BTN_SIZE)
-                .active(act.active)
-                .enabled(act.enabled)
-                .tooltip(act.tooltip.clone())
-                .on_click(move || cb())
-                .render(ctx);
-            if act.dirty_dot {
-                ctx.add(Node::Rect {
-                    rect: Rect::new(lx + QA_BTN_SIZE - 6.0, qa_y + 2.0, 5.0, 5.0),
-                    fill: t.accent_mark(),
-                    radius: radius::PILL,
-                });
+        let file_menu_w = self.quick_access.file_menu.as_ref().map(|fm| {
+            MenuButton::new(fm.label.clone(), fm.open.clone(), Vec::new(), |_| {})
+                .compact()
+                .lead(phosphor::FILE_TEXT)
+                .natural_width()
+        });
+        let qa_n = self.quick_access.actions.len();
+        let has_qa = file_menu_w.is_some() || qa_n > 0;
+        let qa_w = {
+            let mut acc = 0.0;
+            if let Some(mw) = file_menu_w {
+                acc += mw;
+                if qa_n > 0 {
+                    acc += QA_GAP;
+                }
             }
-            lx += QA_BTN_SIZE + QA_GAP;
-        }
+            if qa_n > 0 {
+                acc += qa_n as f32 * QA_BTN_SIZE + qa_n.saturating_sub(1) as f32 * QA_GAP;
+            }
+            acc
+        };
+        let min_left_w = space::XS
+            + if self.app_mark.is_some() { APP_MARK_SIZE } else { 0.0 }
+            + if self.app_mark.is_some() && has_qa {
+                space::XS + stroke::DEFAULT + space::XS
+            } else {
+                0.0
+            }
+            + qa_w;
 
-        if self.quick_access.file_menu.is_some() || !self.quick_access.actions.is_empty() {
-            lx += space::XXS;
-            Divider::vertical(16.0).at(lx, y0 + 8.0).render(ctx);
-            lx += stroke::DEFAULT + space::XS;
-        }
-
-        // Right utility slot (allocated right-to-left so it never clips)
-        let mut rx = x0 + w - space::XS;
-
-        // 1. Optional single primary CTA (e.g. Present)
-        if let Some(cta) = &self.primary_cta {
+        // Measure right utility base width (everything except Command Palette)
+        let cta_w = self.primary_cta.as_ref().map(|cta| {
             let st = TextStyle {
                 family: font::SANS.into(),
                 size: type_size::SM,
@@ -772,7 +801,29 @@ impl View for OfficinaRibbon {
             };
             let lw = Node::measure_text(&cta.label, &st).w;
             let iw = cta.icon.map_or(0.0, |_| 14.0 + space::XXS);
-            let cw = (16.0 + iw + lw).ceil().max(64.0);
+            (16.0 + iw + lw).ceil().max(64.0)
+        });
+        let mut right_base_w = space::XS + QA_BTN_SIZE; // outer pad + fold chevron
+        if let Some(cw) = cta_w {
+            right_base_w += cw + QA_GAP;
+        }
+        if self.inspector_toggle.is_some() {
+            right_base_w += QA_GAP + QA_BTN_SIZE;
+        }
+        let search_pill_w = 104.0;
+        let show_search_pill = self.command_palette.is_some() && {
+            let right_with_pill = right_base_w + QA_GAP + search_pill_w;
+            let right_edge_with_pill = x0 + w - right_with_pill;
+            let ideal_capsule_right = x0 + (w + natural_capsule_w) * 0.5;
+            (w - min_left_w - right_with_pill - natural_capsule_w) >= 2.0 * CAPSULE_MIN_GAP
+                && (ideal_capsule_right + CAPSULE_MIN_GAP) <= right_edge_with_pill
+        };
+
+        // ── Right utility slot (allocated right-to-left so it never clips) ──
+        let mut rx = x0 + w - space::XS;
+
+        // 1. Optional single primary CTA (e.g. Present)
+        if let (Some(cta), Some(cw)) = (&self.primary_cta, cta_w) {
             rx -= cw;
             let cb = cta.on_click.clone();
             let mut b = Button::primary(cta.label.clone())
@@ -792,6 +843,7 @@ impl View for OfficinaRibbon {
 
         // 2. Collapse / Expand chevron
         rx -= QA_BTN_SIZE;
+        let mut right_start = rx;
         let fold_state = self.state.clone();
         let (fold_icon, fold_tip) = if collapsed {
             (phosphor::CARET_DOWN, "Expand Ribbon  Ctrl+F1")
@@ -812,6 +864,7 @@ impl View for OfficinaRibbon {
         // 3. Optional Inspector toggle
         if let Some((insp_open, on_toggle)) = &self.inspector_toggle {
             rx -= QA_BTN_SIZE;
+            right_start = rx;
             let cb = on_toggle.clone();
             Button::ghost("Inspector")
                 .icon(phosphor::SIDEBAR_SIMPLE)
@@ -828,11 +881,10 @@ impl View for OfficinaRibbon {
 
         // 4. Optional Command Palette search trigger
         if let Some(on_pal) = &self.command_palette {
-            let show_pill = (rx - lx) > 360.0;
-            if show_pill {
-                let pill_w = 104.0;
-                rx -= pill_w;
-                let pill_r = Rect::new(rx, qa_y, pill_w, QA_BTN_SIZE);
+            if show_search_pill {
+                rx -= search_pill_w;
+                right_start = rx;
+                let pill_r = Rect::new(rx, qa_y, search_pill_w, QA_BTN_SIZE);
                 let edge = ctx.add(Node::Rect {
                     rect: pill_r,
                     fill: t.border_default(),
@@ -904,9 +956,9 @@ impl View for OfficinaRibbon {
                 ctx.on_click(edge, move || cb());
                 ctx.focusable(edge);
                 ctx.tooltip(edge, "Command Palette  Ctrl+Shift+P");
-                rx -= QA_GAP;
             } else {
                 rx -= QA_BTN_SIZE;
+                right_start = rx;
                 let cb = on_pal.clone();
                 Button::ghost("Command Palette")
                     .icon(phosphor::MAGNIFYING_GLASS)
@@ -917,72 +969,448 @@ impl View for OfficinaRibbon {
                     .tooltip("Command Palette  Ctrl+Shift+P")
                     .on_click(move || cb())
                     .render(ctx);
-                rx -= QA_GAP;
             }
         }
 
-        // Tabs strip (center-left)
-        let tab_items: Vec<TabItem> = self.tabs.iter().map(|tb| tb.item.clone()).collect();
-        let tab_w_needed = estimate_tabs_width(&tab_items);
-        let avail_center = (rx - lx - space::XS).max(0.0);
-        let tabs_w = tab_w_needed.min(avail_center);
+        // ── Left cluster: AppMark + truncated title + Divider + Quick Access ──
+        // Shrink or omit the document title before clamping so the centered
+        // capsule keeps generous breathing room on both sides.
+        let ideal_cx = x0 + (w - natural_capsule_w) * 0.5;
+        let target_cx = if natural_capsule_w > 0.0 {
+            ideal_cx.min(right_start - CAPSULE_MIN_GAP - natural_capsule_w)
+        } else {
+            right_start - CAPSULE_MIN_GAP
+        };
+        let title_overhead = space::XS
+            + if self.app_mark.is_some() {
+                APP_MARK_SIZE + space::XS
+            } else {
+                0.0
+            }
+            + if has_qa {
+                space::XS + stroke::DEFAULT + space::XS + qa_w
+            } else {
+                0.0
+            };
+        let avail_title_w = (target_cx - 2.0 * CAPSULE_MIN_GAP) - (x0 + title_overhead);
+        let rendered_title = self.title.as_ref().and_then(|title| {
+            if avail_title_w < TITLE_MIN_W {
+                return None;
+            }
+            let display = if self.title_dirty {
+                format!("{title} •")
+            } else {
+                title.clone()
+            };
+            let style = TextStyle {
+                family: font::SANS.into(),
+                size: type_size::SM,
+                weight: Weight::Medium,
+                color: t.text_primary(),
+            };
+            let truncated = truncate_to_width(&display, &style, avail_title_w.min(TITLE_MAX_W));
+            if truncated.is_empty() {
+                return None;
+            }
+            let m = Node::measure_text(&truncated, &style);
+            Some((truncated, m, style))
+        });
 
-        if !tab_items.is_empty() && tabs_w > 0.0 {
-            let fold_on_dbl = self.state.clone();
-            let ribbon_on_tab = self.state.clone();
-            let prev_tab = self.state.active_tab.get();
-            let was_collapsed = collapsed;
-            let user_on_change = self.on_tab_change.clone();
-            let tabs_widget = Tabs::items(self.state.active_tab.clone(), tab_items)
-                .compact()
-                .at(lx, y0)
-                .width(tabs_w)
-                .height(RIBBON_TIER1_H)
-                .on_change(move |idx| {
-                    ribbon_on_tab.overflow_menu.set(MenuState::default());
-                    if was_collapsed && idx != prev_tab {
-                        ribbon_on_tab.set_collapsed(false);
-                    }
-                    if let Some(cb) = &user_on_change {
-                        cb(idx);
-                    }
-                })
-                .on_double_click(move |_| {
-                    fold_on_dbl.toggle_collapsed();
-                });
-            tabs_widget.render(ctx);
+        let mut lx = x0 + space::XS;
+        let mut drew_identity = false;
+
+        // 1. Far-left architectural AppMark (22×22)
+        if let Some(mark) = self.app_mark {
+            let mark_y = y0 + (RIBBON_TIER1_H - APP_MARK_SIZE) * 0.5;
+            let mark_r = Rect::new(lx, mark_y, APP_MARK_SIZE, APP_MARK_SIZE);
+            let mark_edge = ctx.add(Node::Rect {
+                rect: mark_r,
+                fill: t.brand_border(),
+                radius: APP_MARK_RADIUS,
+            });
+            ctx.tree.insert(
+                Some(mark_edge),
+                Node::Rect {
+                    rect: Rect::new(
+                        mark_r.x() + stroke::DEFAULT,
+                        mark_r.y() + stroke::DEFAULT,
+                        APP_MARK_SIZE - 2.0 * stroke::DEFAULT,
+                        APP_MARK_SIZE - 2.0 * stroke::DEFAULT,
+                    ),
+                    fill: t.brand_bg(),
+                    radius: (APP_MARK_RADIUS - stroke::DEFAULT).max(0.0),
+                },
+            );
+            // Subtle 2 px left vertical architectural bar in brand_fg
+            ctx.tree.insert(
+                Some(mark_edge),
+                Node::Rect {
+                    rect: Rect::new(
+                        mark_r.x() + stroke::DEFAULT,
+                        mark_r.y() + 4.0,
+                        APP_MARK_BAR_W,
+                        APP_MARK_SIZE - 8.0,
+                    ),
+                    fill: t.brand_fg(),
+                    radius: 1.0,
+                },
+            );
+            let ic_st = TextStyle {
+                family: font::ICONS.into(),
+                size: 14.0,
+                weight: Weight::Regular,
+                color: t.brand_fg(),
+            };
+            let ic_s = mark.icon.to_string();
+            let ic_m = Node::measure_text(&ic_s, &ic_st);
+            let inner_x = mark_r.x() + stroke::DEFAULT + APP_MARK_BAR_W;
+            let inner_w = APP_MARK_SIZE - 2.0 * stroke::DEFAULT - APP_MARK_BAR_W;
+            ctx.tree.insert(
+                Some(mark_edge),
+                Node::Text {
+                    rect: Rect::new(
+                        inner_x + (inner_w - ic_m.w) * 0.5,
+                        mark_r.y() + (APP_MARK_SIZE - ic_m.h) * 0.5,
+                        ic_m.w,
+                        ic_m.h,
+                    ),
+                    content: ic_s,
+                    style: ic_st,
+                },
+            );
+            ctx.tooltip(mark_edge, mark.label);
+            lx += APP_MARK_SIZE;
+            drew_identity = true;
         }
 
-        // Optional truncated document title in remaining gap between Tabs and right utility controls
-        if let Some(title) = &self.title {
-            let gap_start = lx + tabs_w + space::MD;
-            let gap_w = rx - space::XS - gap_start;
-            if gap_w >= 48.0 {
-                let display = if self.title_dirty {
-                    format!("{title} •")
-                } else {
-                    title.clone()
-                };
-                let style = TextStyle {
-                    family: font::SANS.into(),
-                    size: type_size::SM,
-                    weight: Weight::Semibold,
-                    color: if self.title_dirty {
+        // 2. Truncated document title
+        if let Some((truncated, m, style)) = rendered_title {
+            if drew_identity {
+                lx += space::XS;
+            }
+            ctx.add(Node::Text {
+                rect: Rect::new(lx, y0 + (RIBBON_TIER1_H - m.h) * 0.5, m.w, m.h),
+                content: truncated,
+                style,
+            });
+            lx += m.w.ceil();
+            drew_identity = true;
+        }
+
+        // 3. Subtle vertical divider before Quick Access
+        if drew_identity && has_qa {
+            lx += space::XS;
+            Divider::vertical(16.0).at(lx, y0 + 8.0).render(ctx);
+            lx += stroke::DEFAULT + space::XS;
+        }
+
+        // 4. Optional File menu button
+        if let Some(fm) = &self.quick_access.file_menu {
+            let pick = fm.on_pick.clone();
+            let mb = MenuButton::new(fm.label.clone(), fm.open.clone(), fm.items.clone(), move |i| {
+                pick(i)
+            })
+            .at(lx, qa_y)
+            .compact()
+            .lead(phosphor::FILE_TEXT)
+            .tooltip("File menu");
+            let mw = mb.natural_width();
+            mb.render(ctx);
+            lx += mw;
+            if !self.quick_access.actions.is_empty() {
+                lx += QA_GAP;
+            }
+        }
+
+        // 5. Quick Access icon buttons
+        for (idx, act) in self.quick_access.actions.iter().enumerate() {
+            let cb = act.on_click.clone();
+            Button::ghost(act.label.clone())
+                .icon(act.icon)
+                .icon_size(14.0)
+                .at(lx, qa_y)
+                .width(QA_BTN_SIZE)
+                .height(QA_BTN_SIZE)
+                .active(act.active)
+                .enabled(act.enabled)
+                .tooltip(act.tooltip.clone())
+                .on_click(move || cb())
+                .render(ctx);
+            if act.dirty_dot {
+                ctx.add(Node::Rect {
+                    rect: Rect::new(lx + QA_BTN_SIZE - 6.0, qa_y + 2.0, 5.0, 5.0),
+                    fill: t.accent_mark(),
+                    radius: radius::PILL,
+                });
+            }
+            lx += QA_BTN_SIZE;
+            if idx + 1 < self.quick_access.actions.len() {
+                lx += QA_GAP;
+            }
+        }
+        let left_end = lx;
+
+        // ── Centered Architectural Stone Capsule Mode Switcher ──
+        if !tab_items.is_empty() {
+            let avail_between = (right_start - left_end - 2.0 * CAPSULE_MIN_GAP).max(0.0);
+            let pad_x = if natural_capsule_w <= avail_between || tab_items.is_empty() {
+                CAPSULE_TAB_PAD_X
+            } else {
+                let extra = natural_capsule_w - avail_between;
+                let per_side = extra / (2.0 * tab_items.len() as f32);
+                (CAPSULE_TAB_PAD_X - per_side).clamp(CAPSULE_TAB_MIN_PAD_X, CAPSULE_TAB_PAD_X)
+            };
+            let capsule_w = measure_capsule_width(&tab_content_ws, pad_x);
+            let min_cx = left_end + CAPSULE_MIN_GAP;
+            let max_cx = right_start - CAPSULE_MIN_GAP - capsule_w;
+            let (cx, final_capsule_w) = if min_cx <= max_cx {
+                let centered = (x0 + (w - capsule_w) * 0.5).clamp(min_cx, max_cx);
+                (centered, capsule_w)
+            } else {
+                let tight_avail = (right_start - left_end - 2.0 * space::XXS).max(0.0);
+                (left_end + space::XXS, capsule_w.min(tight_avail))
+            };
+
+            if final_capsule_w >= 16.0 {
+                let cy = y0 + (RIBBON_TIER1_H - CAPSULE_H) * 0.5;
+                let track_r = Rect::new(cx, cy, final_capsule_w, CAPSULE_H);
+                let track_edge = ctx.add(Node::Rect {
+                    rect: track_r,
+                    fill: t.border_default(),
+                    radius: radius::SM,
+                });
+                let track_inner = ctx.tree.insert(
+                    Some(track_edge),
+                    Node::Rect {
+                        rect: Rect::new(
+                            track_r.x() + stroke::DEFAULT,
+                            track_r.y() + stroke::DEFAULT,
+                            (track_r.w() - 2.0 * stroke::DEFAULT).max(1.0),
+                            (track_r.h() - 2.0 * stroke::DEFAULT).max(1.0),
+                        ),
+                        fill: t.bg_surface(),
+                        radius: (radius::SM - stroke::DEFAULT).max(0.0),
+                    },
+                );
+
+                let active_tab = self
+                    .state
+                    .active_tab
+                    .get()
+                    .min(tab_items.len().saturating_sub(1));
+                let pill_y = cy + CAPSULE_PAD;
+                let max_pill_right = track_r.x() + track_r.w() - CAPSULE_PAD;
+                let mut px = cx + CAPSULE_PAD;
+
+                for (i, (item, &content_w)) in tab_items.iter().zip(&tab_content_ws).enumerate() {
+                    let pill_w = (content_w + 2.0 * pad_x).ceil();
+                    if px + pill_w > max_pill_right + 0.5 && i > 0 {
+                        break;
+                    }
+                    let clamped_pill_w = pill_w.min((max_pill_right - px).max(1.0));
+                    let pill_r = Rect::new(px, pill_y, clamped_pill_w, CAPSULE_PILL_H);
+                    let on = i == active_tab;
+
+                    // Outer pill node (border when active, transparent hit area when inactive)
+                    let outer_fill = if on {
+                        if item.contextual {
+                            t.accent_mark()
+                        } else {
+                            t.border_control()
+                        }
+                    } else {
+                        Color::TRANSPARENT
+                    };
+                    let hit = ctx.tree.insert(
+                        Some(track_inner),
+                        Node::Rect {
+                            rect: pill_r,
+                            fill: outer_fill,
+                            radius: CAPSULE_PILL_RADIUS,
+                        },
+                    );
+                    let hovered = ctx.is_hovered(hit);
+                    let pressed = ctx.is_pressed(hit);
+
+                    // Inner fill node (always emitted so per-tab NodeIds stay invariant
+                    // across active-tab switches for reliable double-click tracking).
+                    let (inner_rect, inner_radius, inner_fill) = if on {
+                        (
+                            Rect::new(
+                                pill_r.x() + stroke::DEFAULT,
+                                pill_r.y() + stroke::DEFAULT,
+                                (pill_r.w() - 2.0 * stroke::DEFAULT).max(1.0),
+                                (pill_r.h() - 2.0 * stroke::DEFAULT).max(1.0),
+                            ),
+                            (CAPSULE_PILL_RADIUS - stroke::DEFAULT).max(0.0),
+                            if item.contextual {
+                                t.accent_bg()
+                            } else {
+                                t.bg_elevated()
+                            },
+                        )
+                    } else {
+                        let fill = if item.contextual {
+                            if pressed {
+                                t.state_pressed().over(t.accent_bg())
+                            } else if hovered {
+                                t.state_hover().over(t.accent_bg())
+                            } else {
+                                t.accent_bg()
+                            }
+                        } else if pressed {
+                            t.state_pressed()
+                        } else if hovered {
+                            t.state_hover()
+                        } else {
+                            Color::TRANSPARENT
+                        };
+                        (pill_r, CAPSULE_PILL_RADIUS, fill)
+                    };
+                    ctx.tree.insert(
+                        Some(hit),
+                        Node::Rect {
+                            rect: inner_rect,
+                            fill: inner_fill,
+                            radius: inner_radius,
+                        },
+                    );
+
+                    // Label & optional leading icon
+                    let fg = if item.contextual || on {
+                        t.accent_fg()
+                    } else if hovered {
                         t.text_primary()
                     } else {
                         t.text_secondary()
-                    },
-                };
-                let truncated = truncate_to_width(&display, &style, gap_w);
-                if !truncated.is_empty() {
-                    let m = Node::measure_text(&truncated, &style);
-                    let tx = gap_start + ((gap_w - m.w) / 2.0).max(0.0);
-                    ctx.add(Node::Text {
-                        rect: Rect::new(tx, y0 + (RIBBON_TIER1_H - m.h) / 2.0, m.w, m.h),
-                        content: truncated,
-                        style,
+                    };
+                    let lbl_weight = if on { Weight::Medium } else { Weight::Regular };
+                    let lbl_st = TextStyle {
+                        family: font::SANS.into(),
+                        size: type_size::SM,
+                        weight: lbl_weight,
+                        color: fg,
+                    };
+                    let lbl_m = Node::measure_text(&item.label, &lbl_st);
+                    let ic_part = item.icon.map(|ch| {
+                        let ic_st = TextStyle {
+                            family: font::ICONS.into(),
+                            size: 14.0,
+                            weight: Weight::Regular,
+                            color: fg,
+                        };
+                        let ic_s = ch.to_string();
+                        let ic_m = Node::measure_text(&ic_s, &ic_st);
+                        (ic_s, ic_st, ic_m)
                     });
+                    let actual_content_w = ic_part.as_ref().map_or(0.0, |p| p.2.w + space::XXS) + lbl_m.w;
+                    let mut tx = pill_r.x() + ((pill_r.w() - actual_content_w) * 0.5).max(2.0);
+                    if let Some((ic_s, ic_st, ic_m)) = ic_part {
+                        ctx.tree.insert(
+                            Some(hit),
+                            Node::Text {
+                                rect: Rect::new(
+                                    tx,
+                                    pill_r.y() + (pill_r.h() - ic_m.h) * 0.5,
+                                    ic_m.w,
+                                    ic_m.h,
+                                ),
+                                content: ic_s,
+                                style: ic_st,
+                            },
+                        );
+                        tx += ic_m.w + space::XXS;
+                    }
+                    ctx.tree.insert(
+                        Some(hit),
+                        Node::Text {
+                            rect: Rect::new(
+                                tx,
+                                pill_r.y() + (pill_r.h() - lbl_m.h) * 0.5,
+                                lbl_m.w,
+                                lbl_m.h,
+                            ),
+                            content: item.label.clone(),
+                            style: lbl_st,
+                        },
+                    );
+
+                    // Refined 14×2 px micro-accent bar tucked along bottom inner edge of active pill
+                    let bar_w = CAPSULE_MICRO_BAR_W.min((pill_r.w() - 6.0).max(4.0));
+                    ctx.tree.insert(
+                        Some(hit),
+                        Node::Rect {
+                            rect: Rect::new(
+                                pill_r.x() + (pill_r.w() - bar_w) * 0.5,
+                                pill_r.y() + pill_r.h() - stroke::DEFAULT - CAPSULE_MICRO_BAR_H,
+                                bar_w,
+                                CAPSULE_MICRO_BAR_H,
+                            ),
+                            fill: if on {
+                                t.accent_mark()
+                            } else {
+                                Color::TRANSPARENT
+                            },
+                            radius: CAPSULE_MICRO_BAR_H * 0.5,
+                        },
+                    );
+
+                    // Click switches tab (unfolding Tier 2 if collapsed & switching to a different tab)
+                    let state_click = self.state.clone();
+                    let user_cb = self.on_tab_change.clone();
+                    let was_collapsed = collapsed;
+                    let prev_tab = active_tab;
+                    ctx.on_click(hit, move || {
+                        state_click.active_tab.set(i);
+                        state_click.overflow_menu.set(MenuState::default());
+                        if was_collapsed && i != prev_tab {
+                            state_click.set_collapsed(false);
+                        }
+                        if let Some(cb) = &user_cb {
+                            cb(i);
+                        }
+                    });
+                    // Double-click folds/unfolds Tier 2
+                    let fold_on_dbl = self.state.clone();
+                    ctx.on_double_click(hit, move || {
+                        fold_on_dbl.toggle_collapsed();
+                    });
+                    if let Some(tip) = &item.tooltip {
+                        ctx.tooltip(hit, tip.clone());
+                    }
+
+                    px += clamped_pill_w + CAPSULE_TAB_GAP;
                 }
+
+                // Keyboard Left/Right navigation on the capsule track
+                ctx.focusable(track_edge);
+                let nav_state = self.state.clone();
+                let nav_cb = self.on_tab_change.clone();
+                let tab_count = tab_items.len();
+                ctx.on_key(track_edge, move |ev| {
+                    let Event::Key {
+                        kind: KeyEventKind::Down,
+                        key,
+                        ..
+                    } = ev
+                    else {
+                        return;
+                    };
+                    let delta: isize = match key {
+                        Key::Right => 1,
+                        Key::Left => -1,
+                        _ => return,
+                    };
+                    if tab_count == 0 {
+                        return;
+                    }
+                    let next = (nav_state.active_tab.get() as isize + delta)
+                        .rem_euclid(tab_count as isize) as usize;
+                    nav_state.select_tab(next);
+                    if let Some(cb) = &nav_cb {
+                        cb(next);
+                    }
+                });
             }
         }
 
@@ -1096,7 +1524,7 @@ impl View for OfficinaRibbon {
     }
 }
 
-fn estimate_tabs_width(items: &[TabItem]) -> f32 {
+fn measure_capsule_tab_content(item: &TabItem) -> f32 {
     let st = TextStyle {
         family: font::SANS.into(),
         size: type_size::SM,
@@ -1109,17 +1537,18 @@ fn estimate_tabs_width(items: &[TabItem]) -> f32 {
         weight: Weight::Regular,
         color: Color::TRANSPARENT,
     };
-    let mut total = 0.0;
-    for (i, item) in items.iter().enumerate() {
-        if i > 0 {
-            total += space::MD;
-        }
-        let lw = Node::measure_text(&item.label, &st).w;
-        let iw = item
-            .icon
-            .map_or(0.0, |ch| Node::measure_text(&ch.to_string(), &ic_st).w + space::XXS);
-        let pad = if item.contextual { 12.0 } else { 0.0 };
-        total += iw + lw + pad;
+    let lw = Node::measure_text(&item.label, &st).w;
+    let iw = item
+        .icon
+        .map_or(0.0, |ch| Node::measure_text(&ch.to_string(), &ic_st).w + space::XXS);
+    iw + lw
+}
+
+fn measure_capsule_width(content_ws: &[f32], pad_x: f32) -> f32 {
+    if content_ws.is_empty() {
+        return 0.0;
     }
-    total.ceil()
+    let pills_w: f32 = content_ws.iter().map(|&cw| (cw + 2.0 * pad_x).ceil()).sum();
+    let gaps_w = CAPSULE_TAB_GAP * content_ws.len().saturating_sub(1) as f32;
+    (2.0 * CAPSULE_PAD + pills_w + gaps_w).ceil()
 }

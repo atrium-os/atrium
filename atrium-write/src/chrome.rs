@@ -1,7 +1,7 @@
 //! Unified Officina UI chrome for `atrium-write` (`docs/spec/officina-ui.md` §6.3):
 //!
 //! - [`OfficinaRibbon`] (`72 px` expanded / `32 px` folded) with 6 task tabs
-//!   (`Home | Insert | Layout | References | Review | View`) plus contextual
+//!   (`Format | Insert | Page | Cite | Review | View`) plus contextual
 //!   `Table` / `Image` / `Shape` tabs.
 //! - Visual popovers: `GridSizePopover` (`8×6` Table picker), Visual Shape
 //!   Picker (`VisualPickerGrid` with mini vector previews for all 12 shapes),
@@ -18,14 +18,14 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use officina_chrome::{
-    officina_palette, ArrowEnd, ArrowheadKind, ArrowheadPicker, BorderPreset, BorderZonePicker,
-    CommandPalette, CommandPaletteState, DashPatternPicker, DashStyle, FontAction, FontCluster,
-    FontClusterState, FontFormat, GridSizePopover, GridSizeState, InspectorSection, InspectorShell,
-    InspectorState, InspectorTab, ListKind as ChromeListKind, OfficinaRibbon, PaletteEntry,
-    ParagraphAction, ParagraphCluster, ParagraphClusterState, ParagraphFormat, QuickAccessAction,
-    QuickAccessBar, RibbonControl, RibbonGroup, RibbonOverflowItem, RibbonState, RibbonTab,
-    StatusToggle, StrokeWeightPicker, TextAlign, ZoomAction, ZoomState, ZoomStatusBar,
-    INSPECTOR_WIDTH, RIBBON_CONTROL_H, STATUS_BAR_H,
+    officina_palette, AppMark, ArrowEnd, ArrowheadKind, ArrowheadPicker, BorderPreset,
+    BorderZonePicker, CommandPalette, CommandPaletteState, DashPatternPicker, DashStyle,
+    FontAction, FontCluster, FontClusterState, FontFormat, GridSizePopover, GridSizeState,
+    InspectorSection, InspectorShell, InspectorState, InspectorTab, ListKind as ChromeListKind,
+    OfficinaRibbon, PaletteEntry, ParagraphAction, ParagraphCluster, ParagraphClusterState,
+    ParagraphFormat, QuickAccessAction, QuickAccessBar, RibbonControl, RibbonGroup,
+    RibbonOverflowItem, RibbonState, RibbonTab, StatusToggle, StrokeWeightPicker, TextAlign,
+    ZoomAction, ZoomState, ZoomStatusBar, INSPECTOR_WIDTH, RIBBON_CONTROL_H, STATUS_BAR_H,
 };
 use officina_text::model::{
     Align, ArrowEnd as DocArrowEnd, Caps, CaptionKind, Dash as DocDash, HAlign, LineSpacing,
@@ -1216,7 +1216,7 @@ impl Write {
         .priority(7);
 
         let home_tab = RibbonTab::new(
-            "Home",
+            "Format",
             vec![font_group, para_group, styles_group, sub_sup_group, painter_group],
         );
 
@@ -1736,7 +1736,7 @@ impl Write {
         ]);
 
         let layout_tab = RibbonTab::new(
-            "Layout",
+            "Page",
             vec![page_setup_group, columns_group, wrap_dir_group, layout_more_group],
         );
 
@@ -1911,7 +1911,7 @@ impl Write {
         .priority(7);
 
         let references_tab = RibbonTab::new(
-            "References",
+            "Cite",
             vec![toc_group, notes_group, ref_links_group, bib_group],
         );
 
@@ -2303,6 +2303,10 @@ impl Write {
         let pal_state = self.chrome.palette.clone();
         let rev_pal = self.rev.clone();
         let ribbon = OfficinaRibbon::new(self.chrome.ribbon.clone(), w, tabs)
+            .app_mark(AppMark {
+                icon: phosphor::FILE_TEXT,
+                label: "Officina Write",
+            })
             .quick_access(qa)
             .title(doc_name, doc_dirty)
             .on_command_palette(move || {
@@ -4015,7 +4019,7 @@ mod tests {
             }
         };
 
-        for (i, name) in ["Home", "Insert", "Layout", "References", "Review", "View"].iter().enumerate() {
+        for (i, name) in ["Format", "Insert", "Page", "Cite", "Review", "View"].iter().enumerate() {
             check_tab(&w, i, name);
         }
 

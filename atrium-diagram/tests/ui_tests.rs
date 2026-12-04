@@ -5015,7 +5015,7 @@ fn wave9_presentation_mode_navigation_single_click_hyperlink_and_toolbar_budget(
             _ => None,
         })
         .collect();
-    for tab in ["Home", "Insert", "Arrange", "Design", "Review", "Search…"] {
+    for tab in ["Draw", "Insert", "Arrange", "Canvas", "Review", "Search…"] {
         assert!(
             normal_texts.iter().any(|s| s == tab),
             "expected Ribbon item '{tab}' at 1280x720"
@@ -6349,15 +6349,15 @@ fn ui_wave2_ribbon_tabs_visual_inspector_and_layers_phosphor_icons() {
     use atrium_diagram::stencil_dock::DockTab;
     let (view, mut app) = make_app();
 
-    // 1. Cycle all 5 Ribbon tabs (Home, Insert, Arrange, Design, Review) cleanly.
+    // 1. Cycle all 5 Ribbon tabs (Draw, Insert, Arrange, Canvas, Review) cleanly.
     for tab_idx in 0..5 {
         view.ribbon_state.ribbon.select_tab(tab_idx);
         view.changed();
         let _ = app.tick();
         let texts = collect_text_nodes(app.tree());
-        assert!(texts.iter().any(|t| t == "Home"));
+        assert!(texts.iter().any(|t| t == "Draw"));
         if tab_idx == 3 {
-            // Design tab renders inline ThemePaletteCard chips.
+            // Canvas tab renders inline ThemePaletteCard chips.
             assert!(texts.iter().any(|t| t == "Atrium Classic"));
             assert!(texts.iter().any(|t| t == "Nordic Slate"));
         }

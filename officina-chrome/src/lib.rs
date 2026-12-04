@@ -46,7 +46,7 @@ pub use inspector::{
     INSPECTOR_HEADER_H, INSPECTOR_WIDTH,
 };
 pub use ribbon::{
-    fit_ribbon_groups, OfficinaRibbon, PrimaryCta, QuickAccessAction, QuickAccessBar,
+    fit_ribbon_groups, AppMark, OfficinaRibbon, PrimaryCta, QuickAccessAction, QuickAccessBar,
     RibbonControl, RibbonGroup, RibbonOverflowItem, RibbonState, RibbonTab, RIBBON_COLLAPSED_H,
     RIBBON_CONTROL_H, RIBBON_EXPANDED_H, RIBBON_TIER1_H, RIBBON_TIER2_H,
 };

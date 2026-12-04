@@ -18,11 +18,11 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use officina_chrome::{
-    officina_palette, BorderPreset, BorderZonePicker, CommandPalette, CommandPaletteState,
-    FontAction, FontCluster, FontClusterState, FontFormat, InspectorSection, InspectorShell,
-    InspectorState, InspectorTab, OfficinaRibbon, PaletteEntry, QuickAccessAction, QuickAccessBar,
-    RibbonControl, RibbonGroup, RibbonOverflowItem, RibbonState, RibbonTab, ZoomAction, ZoomState,
-    ZoomStatusBar, INSPECTOR_WIDTH,
+    officina_palette, AppMark, BorderPreset, BorderZonePicker, CommandPalette,
+    CommandPaletteState, FontAction, FontCluster, FontClusterState, FontFormat, InspectorSection,
+    InspectorShell, InspectorState, InspectorTab, OfficinaRibbon, PaletteEntry, QuickAccessAction,
+    QuickAccessBar, RibbonControl, RibbonGroup, RibbonOverflowItem, RibbonState, RibbonTab,
+    ZoomAction, ZoomState, ZoomStatusBar, INSPECTOR_WIDTH,
 };
 use officina_grid::addr::CellAddr;
 use officina_grid::charts::{ChartKind, Grouping};
@@ -747,6 +747,10 @@ pub fn render_ribbon(s: &Sheets, ctx: &mut Ctx, w: f32, h: f32) {
     let cmds_pal = s.cmds.clone();
     let cmds_insp = s.cmds.clone();
     OfficinaRibbon::new(s.chrome.ribbon.clone(), w, tabs)
+        .app_mark(AppMark {
+            icon: phosphor::TABLE,
+            label: "Officina Sheets",
+        })
         .quick_access(qa)
         .title(title, dirty)
         .on_command_palette(move || push_cmd(&cmds_pal, Cmd::TogglePalette))
@@ -1288,7 +1292,7 @@ fn build_home_tab(
     ]);
 
     RibbonTab::new(
-        "Home",
+        "Format",
         vec![font_group, align_group, number_group, tools_group],
     )
 }
@@ -1783,7 +1787,7 @@ fn build_formulas_tab(s: &Sheets, show_formulas: bool, manual_calc: bool) -> Rib
     ]);
 
     RibbonTab::new(
-        "Formulas",
+        "Calc",
         vec![autosum_group, names_group, audit_group, calc_group],
     )
 }

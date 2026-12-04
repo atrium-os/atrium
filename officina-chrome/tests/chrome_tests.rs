@@ -150,10 +150,12 @@ impl View for FullChromeShell {
         ];
 
         let tabs = vec![
-            RibbonTab::new("Home", home_groups),
+            RibbonTab::new("Format", home_groups),
             RibbonTab::new("Insert", vec![]),
-            RibbonTab::new("Layout", vec![]),
+            RibbonTab::new("Page", vec![]),
+            RibbonTab::new("Cite", vec![]),
             RibbonTab::new("Review", vec![]),
+            RibbonTab::new("View", vec![]),
             RibbonTab::contextual("Table", vec![]).icon(phosphor::TABLE),
         ];
 
@@ -166,6 +168,7 @@ impl View for FullChromeShell {
         let pal_open = self.palette_st.clone();
         let insp_toggle = self.insp_st.clone();
         let ribbon = OfficinaRibbon::new(self.ribbon.clone(), win_w, tabs)
+            .app_mark(AppMark::new(phosphor::FILE_TEXT, "Officina Write"))
             .quick_access(qa)
             .title("Quarterly Report.odoc", true)
             .on_command_palette(move || pal_open.open())
@@ -1315,5 +1318,226 @@ fn ribbon_switching_to_different_tab_while_collapsed_unfolds_tier2() {
     assert!(
         !state.is_collapsed(),
         "Clicking a different tab while collapsed must unfold Tier 2"
+    );
+}
+
+#[test]
+fn app_mark_and_stone_capsule_are_centered_without_overlap_at_1280_and_1024() {
+    let dirty = Arc::new(AtomicBool::new(true));
+    let state = RibbonState::with_dirty(dirty.clone());
+    let file_menu = Mutable::with_dirty(MenuState::default(), dirty.clone());
+    let win_w = Mutable::with_dirty(1280.0_f32, dirty.clone());
+    let with_cta = Mutable::with_dirty(false, dirty.clone());
+
+    let st_v = state.clone();
+    let fm_v = file_menu.clone();
+    let w_v = win_w.clone();
+    let cta_v = with_cta.clone();
+
+    let view = Draw(move |ctx: &mut Ctx| {
+        let w = w_v.get();
+        let qa = QuickAccessBar::new()
+            .file_menu(
+                fm_v.clone(),
+                vec![pergola::widgets::MenuItem::new("New")],
+                |_| {},
+            )
+            .save(true, || {})
+            .undo(true, Some("Edit"), || {})
+            .redo(false, || {});
+        let tabs = vec![
+            RibbonTab::new("Format", vec![]),
+            RibbonTab::new("Insert", vec![]),
+            RibbonTab::new("Page", vec![]),
+            RibbonTab::new("Cite", vec![]),
+            RibbonTab::new("Review", vec![]),
+            RibbonTab::new("View", vec![]),
+            RibbonTab::contextual("Table", vec![]).icon(phosphor::TABLE),
+        ];
+        let mut r = OfficinaRibbon::new(st_v.clone(), w, tabs)
+            .app_mark(AppMark::new(phosphor::FILE_TEXT, "Officina Write"))
+            .quick_access(qa)
+            .title("Quarterly Financial Summary.odoc", true)
+            .on_command_palette(|| {})
+            .inspector_toggle(false, || {});
+        if cta_v.get() {
+            r = r.primary_cta(PrimaryCta::new("Present", Some(phosphor::PLAY), || {}));
+        }
+        r.render(ctx);
+    });
+
+    let mut app = App::new_with_flag(view, dirty);
+
+    let approx_color = |a: Color, b: Color| -> bool {
+        (a.r - b.r).abs() < 0.005
+            && (a.g - b.g).abs() < 0.005
+            && (a.b - b.b).abs() < 0.005
+            && (a.a - b.a).abs() < 0.005
+    };
+
+    for &(width, cta) in &[(1280.0_f32, false), (1024.0_f32, false), (1280.0_f32, true), (1024.0_f32, true)] {
+        win_w.set(width);
+        with_cta.set(cta);
+        app.set_viewport(Size::new(width, 720.0));
+        app.set_theme(Semantic::LIGHT);
+        app.tick();
+
+        let t = Semantic::LIGHT;
+        assert_atlas_budget(app.tree(), &format!("Capsule w={width} cta={cta}"));
+        if !cta {
+            assert_eq!(count_accent_fill_nodes(app.tree(), t), 0);
+        }
+
+        // 1. AppMark renders 22x22 badge with brand_border, brand_bg, and brand_fg icon+bar.
+        let mark_outer = app
+            .tree()
+            .iter()
+            .find_map(|(_, n)| match n {
+                Node::Rect { rect, fill, radius }
+                    if (rect.w() - 22.0).abs() < 0.5
+                        && (rect.h() - 22.0).abs() < 0.5
+                        && (*radius - 5.0).abs() < 0.1
+                        && approx_color(*fill, t.brand_border()) =>
+                {
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .expect("AppMark 22x22 brand_border outer rect");
+        assert!(
+            app.tree().iter().any(|(_, n)| matches!(
+                n,
+                Node::Rect { rect, fill, .. }
+                    if (rect.w() - 20.0).abs() < 0.5
+                        && (rect.h() - 20.0).abs() < 0.5
+                        && approx_color(*fill, t.brand_bg())
+            )),
+            "AppMark inner brand_bg fill"
+        );
+        assert!(
+            app.tree().iter().any(|(_, n)| matches!(
+                n,
+                Node::Text { content, style, .. }
+                    if *content == phosphor::FILE_TEXT.to_string()
+                        && approx_color(style.color, t.brand_fg())
+            )),
+            "AppMark icon in brand_fg"
+        );
+
+        // 2. Capsule track (h = 24.0, radius = 6.0, w > 120) is centered with zero overlap.
+        let capsule = app
+            .tree()
+            .iter()
+            .find_map(|(_, n)| match n {
+                Node::Rect { rect, fill, radius }
+                    if (rect.h() - 24.0).abs() < 0.5
+                        && rect.w() > 120.0
+                        && (*radius - 6.0).abs() < 0.1
+                        && approx_color(*fill, t.border_default()) =>
+                {
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .expect("Stone Capsule track rect");
+
+        let capsule_center = capsule.x() + capsule.w() * 0.5;
+        if width >= 1280.0 {
+            assert!(
+                (capsule_center - width * 0.5).abs() <= 1.5,
+                "At {width}px (cta={cta}), capsule center {capsule_center} must be centered at {}",
+                width * 0.5
+            );
+        }
+
+        // Verify zero overlap between left cluster, capsule, and right cluster in Tier 1.
+        // Left cluster items sit left of capsule; right cluster items sit right of capsule.
+        let mut left_max_x = mark_outer.x() + mark_outer.w();
+        let mut right_min_x = width;
+        for (_, n) in app.tree().iter() {
+            let r = match n {
+                Node::Rect { rect, fill, .. } if fill.a > 0.001 => *rect,
+                Node::Text { rect, style, .. } if style.color.a > 0.001 => *rect,
+                _ => continue,
+            };
+            // Skip full-width Tier 1 background/hairline and Tier 2 nodes
+            if r.y() >= RIBBON_TIER1_H - 0.5 || r.w() >= width - 1.0 {
+                continue;
+            }
+            // Skip capsule itself and anything strictly inside the capsule bounds
+            if r.x() >= capsule.x() - 0.5 && (r.x() + r.w()) <= capsule.x() + capsule.w() + 0.5 {
+                continue;
+            }
+            let cx_item = r.x() + r.w() * 0.5;
+            if cx_item < capsule_center {
+                left_max_x = left_max_x.max(r.x() + r.w());
+            } else {
+                right_min_x = right_min_x.min(r.x());
+            }
+        }
+        assert!(
+            left_max_x + 7.5 <= capsule.x(),
+            "At {width}px (cta={cta}), left cluster ({left_max_x}) must not overlap capsule ({})",
+            capsule.x()
+        );
+        assert!(
+            capsule.x() + capsule.w() + 7.5 <= right_min_x,
+            "At {width}px (cta={cta}), capsule right ({}) must not overlap right cluster ({right_min_x})",
+            capsule.x() + capsule.w()
+        );
+
+        // 3. Active tab pill has bg_elevated fill, accent_fg label, and 14x2 accent_mark micro-bar.
+        assert!(
+            app.tree().iter().any(|(_, n)| matches!(
+                n,
+                Node::Text { content, style, .. }
+                    if content == "Format" && approx_color(style.color, t.accent_fg())
+            )),
+            "Active capsule tab text must use accent_fg"
+        );
+        assert!(
+            app.tree().iter().any(|(_, n)| matches!(
+                n,
+                Node::Rect { rect, fill, .. }
+                    if (rect.w() - 14.0).abs() < 0.5
+                        && (rect.h() - 2.0).abs() < 0.5
+                        && approx_color(*fill, t.accent_mark())
+            )),
+            "Active capsule pill must show 14x2 accent_mark micro-bar"
+        );
+        // Contextual inactive tab ("Table") uses accent_bg + accent_fg.
+        assert!(
+            app.tree().iter().any(|(_, n)| matches!(
+                n,
+                Node::Rect { rect, fill, .. }
+                    if rect.y() < RIBBON_TIER1_H
+                        && (rect.h() - 20.0).abs() < 0.5
+                        && approx_color(*fill, t.accent_bg())
+            )),
+            "Contextual tab must render with accent_bg tint"
+        );
+    }
+
+    // Dark theme flip updates AppMark to Dark brand tokens.
+    app.set_theme(Semantic::DARK);
+    app.tick();
+    assert!(
+        app.tree().iter().any(|(_, n)| matches!(
+            n,
+            Node::Rect { rect, fill, .. }
+                if (rect.w() - 20.0).abs() < 0.5
+                    && (rect.h() - 20.0).abs() < 0.5
+                    && approx_color(*fill, Semantic::DARK.brand_bg())
+        )),
+        "Dark mode AppMark must use Semantic::DARK.brand_bg()"
+    );
+    assert!(
+        app.tree().iter().any(|(_, n)| matches!(
+            n,
+            Node::Text { content, style, .. }
+                if *content == phosphor::FILE_TEXT.to_string()
+                    && approx_color(style.color, Semantic::DARK.brand_fg())
+        )),
+        "Dark mode AppMark icon must use Semantic::DARK.brand_fg()"
     );
 }

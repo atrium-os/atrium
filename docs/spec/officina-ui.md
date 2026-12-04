@@ -23,12 +23,13 @@ An audit of all four Officina apps at `1280 × 720` exposed four systemic chrome
 
 Officina inherits **`docs/design/atrium-visual-language.md` (Rev. 2)** and **`pergola/src/theme/tokens.rs`** verbatim:
 
-1. **Cool slate neutrals + restrained Romanesque amber-bronze accent.**
-   - All surfaces use semantic tokens only (`bg_canvas`, `bg_surface`, `bg_elevated`, `border_default`, `border_strong`, `border_control`, `text_primary/secondary/tertiary/disabled`, `state_hover/pressed`, `selection_bg/idle`, `bg_inverse/text_inverse`).
+1. **Cool slate neutrals + Atrium deep-teal brand mark + restrained Romanesque amber-bronze accent.**
+   - All surfaces use semantic tokens only (`bg_canvas`, `bg_surface`, `bg_elevated`, `border_default`, `border_strong`, `border_control`, `brand_bg`, `brand_fg`, `brand_border`, `text_primary/secondary/tertiary/disabled`, `state_hover/pressed`, `selection_bg/idle`, `bg_inverse/text_inverse`).
+   - `brand_bg`, `brand_fg`, and `brand_border` (`pergola/src/theme/tokens.rs`) derive from Atrium's signature `deep_teal` (`#0A808C`) with `>= 5:1` WCAG contrast in both Light (`#076570` on `#E4F2F4`, border `#B6DCE0`) and Dark (`#62CDD9` on `#133036`, border `#1F4E56`) modes.
    - **Zero hardcoded hex colors** in chrome widgets (exception: document-content swatch palettes inside `ColorSwatchGrid` / `ThemePaletteCard`, which represent user document ink/fills). Light and Dark themes flip in a single frame when `frescod` changes `Semantic::mode`.
 2. **Strict accent restraint (fixing accent overload).**
    - Solid **`accent_fill`** (`#9E6628`, `text_on_accent`) is reserved for **at most one primary CTA per window** (e.g., `Present` in Slides, or the primary confirm button of an open dialog).
-   - **Active Ribbon & Inspector tabs** use a **`2 px` `accent_mark` bottom underline** + `text_primary` label (`visual-language.md §14.2 Tabs`), never a solid filled block.
+   - **Active Ribbon mode pill** sits inside the centered **Architectural Stone Capsule** (`bg_elevated` fill, `1 px border_control` edge, `accent_fg` Medium label, centered `14×2 px` `accent_mark` bottom micro-bar); **Inspector tabs** use a `2 px` `accent_mark` bottom underline + `text_primary` label (`visual-language.md §14.2 Tabs`), never a solid filled block.
    - **Toggled states** (active drawing tool, `B`/`I`/`U`, `Wrap`, `Format Painter`, `Grid`, `Snap`, `Minimap`) use soft **`accent_bg()` (`accent_100` light / `accent_700` dark) + `accent_fg()` glyph/text** — never solid `accent_fill`.
 3. **Icon-first clarity with instant visual affordances.**
    - Every common action is a crisp `16 px` Phosphor glyph (`font::ICONS`, `1.5 px` stroke) with a `500 ms` `bg_inverse` tooltip naming the action and shortcut (`"Bold  Ctrl+B"`).
@@ -48,7 +49,7 @@ Officina inherits **`docs/design/atrium-visual-language.md` (Rev. 2)** and **`pe
 
 ```
 ┌────────────────────────────────────────────────────────────────────────────┐
-│ [File▾][Save][Undo][Redo] │ Home Insert Layout Review View [Ctx]  Title [⌘⇧P] [◧][⌃] │ 32 px Tier 1 (bg_surface)
+│ [❖] Title │ [File▾][Save][↶][↷]   ╭[Format] Insert Page Cite Review View╮   [Search…][◧][⌃] │ 32 px Tier 1 (bg_surface)
 ├────────────────────────────────────────────────────────────────────────────┤
 │ [Font ▾][11−+] │ [B|I|U|S] [A▾][🖍▾] │ [≡≡≡≡] [•▾][1▾] │ [Normal][H1][H2▾] │ 40 px Tier 2 (bg_elevated)
 ├────────────┬──────────────────────────────────────────────┬────────────────┤
@@ -62,10 +63,10 @@ Officina inherits **`docs/design/atrium-visual-language.md` (Rev. 2)** and **`pe
 └────────────────────────────────────────────────────────────────────────────┘
 ```
 
-- **Tier 1 — Quick Access & Tab Strip (`32 px`, `bg_surface`, `1 px border_default` bottom hairline):**
-  - Left: `24×24` ghost icon buttons (`4 px` gap) for `File ▾` (`FILE_TEXT` + caret: New, Open, Save As, Export PDF/SVG/PNG, Print, Password, Document Properties, Import Notes), `Save` (`FLOPPY_DISK`, shows `accent_mark` dirty dot), `Undo` (`ARROW_COUNTER_CLOCKWISE`), `Redo` (`ARROW_CLOCKWISE`), followed by `1 px × 16 px` `Divider::vertical`.
-  - Center-left: 4–6 compact `Tabs` (`type_size::SM = 13 px` Medium, `16 px` gap, `2 px` `accent_mark` underline) + **at most 1 Contextual Tab** (`accent_bg` pill + `accent_fg` label) visible only while a contextual object (Table, Chart, Image, Shape, Connector, Pivot) is selected.
-  - Right: Truncated document name (`13 px` Semibold, `text_secondary` when clean / `text_primary` + `•` when dirty), compact Command Palette search pill (`MAGNIFYING_GLASS` + `Search…`, tooltip `"Command Palette  Ctrl+Shift+P"`), Inspector panel toggle (`SIDEBAR_SIMPLE`), Ribbon collapse toggle (`CARET_UP` / `CARET_DOWN`), and (in Slides only) the `Present` primary `accent_fill` `SplitButton`.
+- **Tier 1 — Identity, Quick Access & Centered Stone Capsule Mode Switcher (`32 px`, `bg_surface`, `1 px border_default` bottom hairline):**
+  - Far-left **Identity & Quick Access**: `22×22` architectural **`AppMark`** emblem (`radius = 5.0`, `brand_bg` fill, `1 px brand_border` edge, `2 px` left vertical bar + centered `14 pt` Phosphor app icon in `brand_fg`, tooltip `"Officina <App>"`), immediately followed by the truncated document title (`13 pt` `SM` Medium `text_primary`, gracefully shrunk or omitted when narrow so the centered capsule keeps breathing room), a `1 px × 16 px` `Divider::vertical`, and compact `24×24` ghost Quick Access icon buttons (`File ▾`, `Open`, `Save` with `accent_mark` dirty dot, `Save As`, `Undo`, `Redo`).
+  - Center **Architectural Stone Capsule Mode Switcher**: horizontally centered `24 px`-tall stone capsule track (`bg_surface`, `1 px border_default`, `radius = 6.0`, `2 px` inner padding) containing 5–6 Atrium-native mode pills (`type_size::SM = 13 pt`) plus **at most 1 Contextual Tab** (`accent_bg` pill + `accent_fg` label when inactive; `accent_bg` + `1 px accent_mark` border when active). Active pill renders elevated `bg_elevated` (`radius = 4.5`) with subtle `1 px border_control` edge, `accent_fg` Medium label, and a centered `14×2 px` `accent_mark` micro-bar tucked along the bottom inner edge. Inactive pills are transparent (`state_hover` on hover) with `text_secondary` text. Centered at `cx = (win_w - capsule_w) * 0.5` and clamped into `[left_end + 8, right_start - 8 - capsule_w]` with zero overlap at `1280 px` and `1024 px`.
+  - Far-right **Utility Slot**: compact Command Palette search pill (`MAGNIFYING_GLASS` + `Search…`, tooltip `"Command Palette  Ctrl+Shift+P"`, collapsing to a `24×24` icon on narrow widths), Inspector panel toggle (`SIDEBAR_SIMPLE`), Ribbon collapse toggle (`CARET_UP` / `CARET_DOWN`), and (in Slides only) the `Present` primary `accent_fill` CTA.
 - **Tier 2 — Single-Line Action Strip (`40 px`, `bg_elevated`, `1 px border_default` bottom hairline):**
   - Displays **10–14 icon-first controls** (`28 px` height, centered vertically at `y = 6 px`) grouped by `1 px × 20 px` `Divider::vertical` (`8 px` outer padding, `4 px` intra-group gap).
   - Backed by priority-based overflow (`Toolbar::fit` semantics → trailing `DOTS_THREE` overflow popover) so no button ever hard-clips on narrow windows or increased `text_scale()`.
@@ -169,7 +170,7 @@ All extensions below are **strictly backward-compatible** with existing Pergola 
 
 | Module | Key Types / Builders | Purpose |
 |---|---|---|
-| `ribbon.rs` | `OfficinaRibbon`, `RibbonTab`, `RibbonGroup`, `RibbonControl`, `QuickAccessBar`, `RibbonState { active_tab, collapsed, overflow_menu }` | Renders the `72 px` (`32 + 40`, or `32 px` collapsed) unified 2-tier Ribbon with Quick Access icons, underline tabs, contextual tab pill, `Search…` palette pill, Inspector/collapse toggles, vertical group dividers, and `Toolbar::fit` overflow. |
+| `ribbon.rs` | `OfficinaRibbon`, `AppMark`, `RibbonTab`, `RibbonGroup`, `RibbonControl`, `QuickAccessBar`, `RibbonState { active_tab, collapsed, overflow_menu }` | Renders the `72 px` (`32 + 40`, or `32 px` collapsed) unified 2-tier Ribbon with far-left `AppMark` (`brand_bg`/`brand_fg`/`brand_border`), truncated title, Quick Access icons, centered Stone Capsule Mode Switcher (`bg_elevated` active pill + `14×2` `accent_mark` micro-bar + contextual tab pill), `Search…` palette pill, Inspector/collapse toggles, vertical group dividers, and `Toolbar::fit` overflow. |
 | `format_clusters.rs` | `FontCluster`, `ParagraphCluster`, `TextFormatState`, `TextFormatAction` | Shared Ribbon/Inspector clusters: Font Family `Dropdown`, Size `Stepper`, `B I U S` multi-`Segmented`, Text/Highlight `ColorWell` `SplitButton`s, Align radio `Segmented`, Bullet/Numbered list `SplitButton`s, Indent/Outdent `IconButton`s. |
 | `fill_stroke.rs` | `FillStrokePanel`, `FillKind { None, Solid, Linear, Radial, Hatch }`, `StrokePreviewPicker`, `ArrowheadPicker`, `CachedStrokePreviews` | Shared `Solid \| Linear \| Radial/Hatch \| None` fill tabs + `ColorSwatchGrid` (Theme 6×5 + Standard 1×8 + Recent 1×6 + `#RRGGBB`) + opacity `Slider`. Cached vector line-weight (`0.5..6 pt`), dash-pattern (`Solid/Dash/Dot/DashDot`), and Begin/End arrowhead visual pickers. |
 | `pickers.rs` | `GridSizePicker` (`R×C` hover table grid, default `8×6`, live `"R × C Table"` footer), `BorderZonePicker` (interactive 9-zone cell-border diagram), `AlignDistributeGrid` (`2×3` Align + `2` Distribute icon grid), `ThemePaletteCard` (mini 4-swatch + name theme card). | Reusable graphical popovers & Inspector matrices built on `Node::Rect`/`Node::Path` + `VisualPickerGrid` (zero text-button walls). |
@@ -197,11 +198,11 @@ All extensions below are **strictly backward-compatible** with existing Pergola 
 
 *Eliminates:* the 30-abbreviated-text-button `44 px` toolbar, unscrollable text-only stencil list (only 5 visible), unscrollable 23-text-button unselected Inspector, `"Wht"`/`"Blu"`/`"Grn"` swatch text buttons, numeric `BegArrow: 0` cyclers, 6 loose page-tab buttons, and 8 simultaneous solid amber-bronze toggles.
 
-- **Ribbon Tabs (`72 px`):**
-  1. **`Home`**: Tool `Segmented` (`Select`, `Connector ▾` [Ortho/Straight/Curved icons], `Pen`, `Text`, `Dimension`, `Vertex`) `|` Insert `SplitButton`s (`Shape ▾`, `Table` `GridSizePicker`) `|` `Format Painter` `|` Quick Fill & Stroke `ColorWell` `SplitButton`s `|` Quick `B I •` + Size `Stepper` (contextual to text/shape).
+- **AppMark & Ribbon Tabs (`72 px`, `AppMark { FLOW_ARROW, "Officina Diagram" }`):**
+  1. **`Draw`**: Tool `Segmented` (`Select`, `Connector ▾` [Ortho/Straight/Curved icons], `Pen`, `Text`, `Dimension`, `Vertex`) `|` Insert `SplitButton`s (`Shape ▾`, `Table` `GridSizePicker`) `|` `Format Painter` `|` Quick Fill & Stroke `ColorWell` `SplitButton`s `|` Quick `B I •` + Size `Stepper` (contextual to text/shape).
   2. **`Insert`**: **Visual Smart-Builder Gallery** (mini vector cards: Swimlane H/V, `+ Lane`, Org Chart, Mind Map, Timeline, Table `R×C`, Legend, BOM) `|` Visual Templates gallery `|` Hyperlink `|` Guides (`+ H`, `+ V`, Clear).
   3. **`Arrange`**: **Visual Auto-Layout Gallery** (6 mini graph glyphs: Top-Down, Left-Right, Bottom-Up, Right-Left, Org Tree, Force Network) `|` `AlignDistributeGrid` (`2×3` + Match W/H) `|` Group/Ungroup `|` Z-Order 4-icon strip (Front/Fwd/Bwd/Back) `|` Boolean Ops popover (Union/Subtract/Intersect/Exclude icons) `|` Fit Page to Content.
-  4. **`Design`**: **Compact `28 px`-tall horizontal `ThemePaletteCard` chips** (`[●●●● Name]`: 4 inline chips + `▾` full 6-theme gallery popover covering `Atrium Classic`, `Nordic Slate`, `Terracotta`, `Blueprint`, `Forest Edit.`, `High-Contrast` — replacing the 6 plain text buttons!) `|` Line Jumps `Segmented` (`Arc | Gap | None`) `|` Rulers toggle (off by default to preserve `>= 75%` canvas) `|` Page Size / Orientation / Units `|` Background Page picker.
+  4. **`Canvas`**: **Compact `28 px`-tall horizontal `ThemePaletteCard` chips** (`[●●●● Name]`: 4 inline chips + `▾` full 6-theme gallery popover covering `Atrium Classic`, `Nordic Slate`, `Terracotta`, `Blueprint`, `Forest Edit.`, `High-Contrast` — replacing the 6 plain text buttons!) `|` Line Jumps `Segmented` (`Arc | Gap | None`) `|` Rulers toggle (off by default to preserve `>= 75%` canvas) `|` Page Size / Orientation / Units `|` Background Page picker.
   5. **`Review`**: Find & Replace `|` Comments toggle + Add Comment `|` **Check Diagram** (with live issue-count badge) `|` Diff/Compare `|` Undo History overlay `|` Export (`SVG / PNG / PDF`) `|` Print `|` Present (`PLAY`).
   - *Contextual Tab:* **`[Table]`** (`+ Row`, `+ Col`, Edit Cell, Header Stripe toggle) when `find_table_for_shape` matches; **`[Connector]`** (Ortho/Straight/Curved, Arrowheads, Line Jump, Clear Waypoints) when a 1D connector is selected.
 - **Left Dock (`164 px`, collapsible, `ScrollView` / `VirtualList`):**
@@ -221,12 +222,12 @@ All extensions below are **strictly backward-compatible** with existing Pergola 
 
 *Eliminates:* flat text `Slide ▾`/`Shape ▾`/`Arrange ▾` menus, total absence of formatting/theme/zoom UI, and cramped toolbar.
 
-- **Ribbon Tabs (`72 px`) + Persistent Right `Present` Primary `accent_fill` `SplitButton`** (`PLAY` + `Present`, `▾` Rehearse / Presenter View):
-  1. **`Home`**: **New Slide `SplitButton` with Visual Layout Thumbnail Grid** (mini wireframe previews: Title, Title+Content, Two-Column, Section, Image+Caption, Blank) `|` Text Box, **Visual Shape Gallery** popover, Picture, `GridSizePicker` (Table) `|` `FontCluster` compact (`B I U`, Size `Stepper`, Font Color `ColorWell`, Align `Segmented`) `|` Arrange `SplitButton`.
+- **AppMark & Ribbon Tabs (`72 px`, `AppMark { PRESENTATION_CHART, "Officina Slides" }`) + Persistent Right `Present` Primary `accent_fill` CTA** (`PLAY` + `Present`):
+  1. **`Format`**: **New Slide `SplitButton` with Visual Layout Thumbnail Grid** (mini wireframe previews: Title, Title+Content, Two-Column, Section, Image+Caption, Blank) `|` Text Box, **Visual Shape Gallery** popover, Picture, `GridSizePicker` (Table) `|` `FontCluster` compact (`B I U`, Size `Stepper`, Font Color `ColorWell`, Align `Segmented`) `|` Arrange `SplitButton`.
   2. **`Insert`**: Visual Shape Gallery (Basic, Arrows, Callouts, Flowchart) `|` Chart Thumbnail Gallery `|` `GridSizePicker` (Table) `|` Picture `|` Slide Chrome toggles (Slide #, Footer, Date, Apply to All).
-  3. **`Design`**: **Visual `ThemePaletteCard` strip + gallery** (mini slide bg + 4 accent chips + font preview) `|` Slide Size (`16:9 | 4:3` `Segmented`) `|` Background `ColorWell` `|` Master/Layout reset & toggle.
-  4. **`Animate`**: Visual Transition Thumbnail Strip (None, Fade, Push, Wipe, Morph) `|` Duration `Stepper` (`0.4 s`) `|` Hide Slide toggle.
-  5. **`View`**: Speaker Notes toggle `|` Guides / Grid toggles `|` Fit Slide `|` Find.
+  3. **`Theme`**: **Visual `ThemePaletteCard` strip + gallery** (mini slide bg + 4 accent chips + font preview) `|` Slide Size (`16:9 | 4:3` `Segmented`) `|` Background `ColorWell` `|` Master/Layout reset & toggle.
+  4. **`Arrange`**: `AlignDistributeGrid` `|` Group/Ungroup `|` Z-Order 4-icon strip `|` Transform & Flip `|` Slide utilities.
+  5. **`Deck`**: Present from Start / Current Slide `|` Rehearse & Transitions `|` Export PDF / Print / File utilities.
   - *Contextual Tabs:* **`[Shape]`** / **`[Table]`**.
 - **Left Slide Rail (`164 px`, collapsible):** Retains virtualized visual slide thumbnails (`128×72 px` 16:9 cards, `accent_mark` active border, dim hidden mask) + compact `+ New Slide` icon+label footer.
 - **Right Contextual Inspector (`248 px`, closed by default, opens on `Format`/toggle):** Tabs **`Slide | Format | Arrange`**:
@@ -239,11 +240,11 @@ All extensions below are **strictly backward-compatible** with existing Pergola 
 
 *Eliminates:* `1266 px` overflowing toolbar (`0 px` title), 55-item flat `Insert ▾` mega-menu, 16 stacked `96–144 px` sub-bars (`STYLE_H`, `MARGIN_H`, `Font…`, `Shape`), and text-only color dropdowns.
 
-- **Ribbon Tabs (`72 px`):**
-  1. **`Home`**: `FontCluster` (Font Family `Dropdown` `112 px`, Size `Stepper` `68 px`, `B I U S` multi-`Segmented`, `x₂`/`x²`, Font Color & Highlight `ColorWell` `SplitButton`s) `|` `ParagraphCluster` (Align 4-icon `Segmented`, Bullet/Numbered `SplitButton`s, Outdent/Indent) `|` **Inline Style Preview Strip** (3 mini-cards: `Normal`, `Heading 1`, `Heading 2` rendered at preview weight/size + `▾` full Style Gallery) `|` Format Painter & Clear Formatting.
+- **AppMark & Ribbon Tabs (`72 px`, `AppMark { FILE_TEXT, "Officina Write" }`):**
+  1. **`Format`**: `FontCluster` (Font Family `Dropdown` `112 px`, Size `Stepper` `68 px`, `B I U S` multi-`Segmented`, `x₂`/`x²`, Font Color & Highlight `ColorWell` `SplitButton`s) `|` `ParagraphCluster` (Align 4-icon `Segmented`, Bullet/Numbered `SplitButton`s, Outdent/Indent) `|` **Inline Style Preview Strip** (3 mini-cards: `Normal`, `Heading 1`, `Heading 2` rendered at preview weight/size + `▾` full Style Gallery) `|` Format Painter & Clear Formatting.
   2. **`Insert`**: **`GridSizePicker` (`8×6` Table hover grid)** `|` Picture `|` Visual Shape & Chart Gallery `|` Hyperlink (`Ctrl+K`) `|` Footnote / Endnote `|` Header / Footer / Page Number `|` Page Break `|` Comment.
-  3. **`Layout`**: **Visual Margin Preset Popover** (mini page icons: Normal / Narrow / Wide / Custom) `|` **Orientation `Segmented`** (Portrait / Landscape icons) `|` **Columns `Segmented`** (1 / 2 / 3 column mini-page icons + Rule) `|` Spacing & Indent `Stepper`s `|` Line Numbers & Hyphenation toggles.
-  4. **`References`**: Table of Contents (`Insert / Update`) `|` Captions & Table of Figures `|` Cross-Reference `|` Bookmark `|` Citation / Bibliography.
+  3. **`Page`**: **Visual Margin Preset Popover** (mini page icons: Normal / Narrow / Wide / Custom) `|` **Orientation `Segmented`** (Portrait / Landscape icons) `|` **Columns `Segmented`** (1 / 2 / 3 column mini-page icons + Rule) `|` Spacing & Indent `Stepper`s `|` Line Numbers & Hyphenation toggles.
+  4. **`Cite`**: Table of Contents (`Insert / Update`) `|` Captions & Table of Figures `|` Cross-Reference `|` Bookmark `|` Citation / Bibliography.
   5. **`Review`**: Spell Check `|` Track Changes toggle (`accent_bg()` + `accent_fg()`) `|` Prev / Next / Accept / Reject icon cluster `|` Comments `|` Word Count `|` Compare Documents `|` Restrict Editing / Mark as Final / Accessibility.
   6. **`View`**: View Mode `Segmented` (`Page | Continuous | Read`) `|` Ruler toggle `|` Outline Pane toggle `|` Styles/Inspector toggle `|` Find & Replace (`Ctrl+F` compact overlay, never pushes toolbar down by `96 px`).
   - *Contextual Tabs:* **`[Table]`** (Row/Col insert/delete, Merge/Split, Cell Fill `ColorWell`, `BorderZonePicker`, Repeat Header) and **`[Image]`** (**Visual Text-Wrap diagram icons**: Inline / Square / Top-Bottom / Behind / In Front + Align + Alt Text).
@@ -254,10 +255,10 @@ All extensions below are **strictly backward-compatible** with existing Pergola 
 
 *Eliminates:* `215-item` scrolling `Data ▾` menu, `51-item` `Format ▾` menu, `Format ▾` chevron collision, static non-editable Formula Bar with no `fx`, and bottom sheet-tab strip hijacking for 14 modal bars.
 
-- **Ribbon Tabs (`72 px`):**
-  1. **`Home`**: Font & Size `Stepper` `|` `B I U` multi-`Segmented` `|` Fill & Text `ColorWell` `SplitButton`s `|` **`BorderZonePicker` Popover** (interactive 3×3 cell-edge diagram: All / Outer / Inner / Top / Bottom / Double-Bottom / Thick-Box / Diagonal + pen style & color) `|` **Align Dual `Segmented`** (V: Top/Mid/Bottom + H: Left/Center/Right) + `Wrap` & `Merge ▾` icons `|` **Number Format Visual Pills** (`$` `%` `,` `.0→.00` `.00→.0` + Format dropdown) `|` **Conditional Formatting Visual Popover** (mini Color-Scale gradients, Data-Bar previews, 3-Arrow/Traffic-Light icon sets) `|` Format Painter & Clear Formats.
+- **AppMark & Ribbon Tabs (`72 px`, `AppMark { TABLE, "Officina Sheets" }`):**
+  1. **`Format`**: Font & Size `Stepper` `|` `B I U` multi-`Segmented` `|` Fill & Text `ColorWell` `SplitButton`s `|` **`BorderZonePicker` Popover** (interactive 3×3 cell-edge diagram: All / Outer / Inner / Top / Bottom / Double-Bottom / Thick-Box / Diagonal + pen style & color) `|` **Align Dual `Segmented`** (V: Top/Mid/Bottom + H: Left/Center/Right) + `Wrap` & `Merge ▾` icons `|` **Number Format Visual Pills** (`$` `%` `,` `.0→.00` `.00→.0` + Format dropdown) `|` **Conditional Formatting Visual Popover** (mini Color-Scale gradients, Data-Bar previews, 3-Arrow/Traffic-Light icon sets) `|` Format Painter & Clear Formats.
   2. **`Insert`**: **Visual Chart Thumbnail Gallery** (mini vector Column, Bar, Line, Area, Pie, Scatter, Combo cards) `|` PivotTable `|` Format as Table `|` **Sparkline Visual Presets** (Line / Bar / Win-Loss) `|` Picture, Checkbox, Hyperlink (`Ctrl+K`), Comment.
-  3. **`Formulas`**: AutoSum (`Σ`, `Alt+=`) `|` Function Picker (`fx`) `|` Define Name & Name Manager `|` Trace Precedents / Dependents / Remove Arrows `|` Watch Window `|` Recalculate.
+  3. **`Calc`**: AutoSum (`Σ`, `Alt+=`) `|` Function Picker (`fx`) `|` Define Name & Name Manager `|` Trace Precedents / Dependents / Remove Arrows `|` Watch Window `|` Recalculate.
   4. **`Data`**: Sort `A→Z` / `Z→A` + Custom Sort `|` Filter funnel toggle + Reapply + Clear `|` Data Validation `|` Remove Duplicates `|` Text to Columns `|` What-If (Goal Seek / Scenarios / Data Table) `|` Outline Group / Ungroup `|` Browse Versions.
   5. **`Review`**: Spell Check `|` Comments / Thread panel `|` Protect Sheet `|` Compare & Merge Workbooks `|` Document Inspector / Accessibility `|` Import Notes (with badge count).
   6. **`View`**: **Freeze Panes Visual Popover** (Current Cell / Top Row / First Column / Unfreeze) `|` Split View `|` Gridlines / Headings / Formula Bar toggles `|` Custom Views.

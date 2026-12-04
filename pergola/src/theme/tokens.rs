@@ -109,6 +109,14 @@ pub mod palette {
     /// blends seamlessly into any unpainted area on first paint.
     pub fn deep_teal() -> Color { Color::from_hex("#0A808C") }
 
+    // Architectural brand teal ramp (derived from deep_teal #0A808C).
+    pub fn teal_50() -> Color { Color::from_hex("#E4F2F4") }
+    pub fn teal_100() -> Color { Color::from_hex("#B6DCE0") }
+    pub fn teal_300() -> Color { Color::from_hex("#62CDD9") }
+    pub fn teal_700() -> Color { Color::from_hex("#076570") }
+    pub fn teal_850() -> Color { Color::from_hex("#1F4E56") }
+    pub fn teal_900() -> Color { Color::from_hex("#133036") }
+
     // Atrium amber-bronze accent (Romanesque, single accent)
     pub fn accent_50() -> Color { Color::from_hex("#FBF1E5") }
     pub fn accent_100() -> Color { Color::from_hex("#F4DEC0") }
@@ -157,6 +165,30 @@ pub struct Semantic {
 impl Semantic {
     pub const LIGHT: Self = Self { mode: Mode::Light };
     pub const DARK: Self = Self { mode: Mode::Dark };
+
+    /// Architectural brand emblem fill backed by Atrium's signature `deep_teal`
+    /// (`#0A808C`): soft cool teal tint on light, deep muted teal on dark.
+    pub fn brand_bg(&self) -> Color {
+        match self.mode {
+            Mode::Light => palette::teal_50(),
+            Mode::Dark => palette::teal_900(),
+        }
+    }
+    /// Architectural brand emblem foreground (icon/mark), maintaining `>= 5:1`
+    /// WCAG contrast against `brand_bg()` in both Light and Dark themes.
+    pub fn brand_fg(&self) -> Color {
+        match self.mode {
+            Mode::Light => palette::teal_700(),
+            Mode::Dark => palette::teal_300(),
+        }
+    }
+    /// Architectural brand emblem `1 px` border.
+    pub fn brand_border(&self) -> Color {
+        match self.mode {
+            Mode::Light => palette::teal_100(),
+            Mode::Dark => palette::teal_850(),
+        }
+    }
 
     /// Outermost window background — Atrium signature teal in light
     /// mode, near-black in dark. This is a level *above* `bg_canvas`:
@@ -537,4 +569,33 @@ pub mod icon {
 
     /// Stroke weight for line icons (Phosphor "regular" weight).
     pub const STROKE: f32 = 1.5;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Semantic;
+
+    #[test]
+    fn brand_tokens_are_distinct_across_themes_and_meet_contrast() {
+        let light = Semantic::LIGHT;
+        let dark = Semantic::DARK;
+
+        assert_ne!(light.brand_bg(), dark.brand_bg());
+        assert_ne!(light.brand_fg(), dark.brand_fg());
+        assert_ne!(light.brand_border(), dark.brand_border());
+
+        assert_ne!(light.brand_border(), light.brand_bg());
+        assert_ne!(dark.brand_border(), dark.brand_bg());
+
+        let light_ratio = light.brand_fg().contrast(light.brand_bg());
+        assert!(
+            light_ratio >= 5.0,
+            "Light brand_fg on brand_bg contrast {light_ratio:.2}:1 must be >= 5:1"
+        );
+        let dark_ratio = dark.brand_fg().contrast(dark.brand_bg());
+        assert!(
+            dark_ratio >= 5.0,
+            "Dark brand_fg on brand_bg contrast {dark_ratio:.2}:1 must be >= 5:1"
+        );
+    }
 }

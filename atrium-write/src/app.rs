@@ -3874,7 +3874,7 @@ mod tests {
         assert!(n >= 4, "{n} pages");
         run(Cmd::Continuous);
         assert!(ed.borrow().continuous);
-        assert!(texts().iter().any(|s| s == "Home"));
+        assert!(texts().iter().any(|s| s == "Format"));
         run(Cmd::Continuous);
         assert!(!ed.borrow().continuous);
         // Read mode: no toolbar, the page count, keys turn pages, Leave.
@@ -3882,7 +3882,7 @@ mod tests {
         assert!(ed.borrow().reading);
         assert_eq!(w.pages_rect(1200.0, 800.0), Rect::new(0.0, 0.0, 1200.0, 800.0));
         let t = texts();
-        assert!(!t.iter().any(|s| s == "Home"), "no ribbon");
+        assert!(!t.iter().any(|s| s == "Format"), "no ribbon");
         assert!(t.iter().any(|s| *s == format!("Page 1 of {n}")), "{t:?}");
         let mut app = pergola::app::App::new(w.clone());
         app.tick();
@@ -3896,7 +3896,7 @@ mod tests {
         run(Cmd::ReadClose);
         assert!(!ed.borrow().reading);
         assert_eq!(ed.borrow().caret.block, ed.borrow().pages.pages()[2].start.block, "back at the page read");
-        assert!(texts().iter().any(|s| s == "Home"));
+        assert!(texts().iter().any(|s| s == "Format"));
     }
 
     #[test]

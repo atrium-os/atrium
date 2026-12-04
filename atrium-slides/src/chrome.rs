@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use officina_chrome::{
-    officina_palette, officina_theme_presets, AlignAction, AlignDistributeGrid,
+    officina_palette, officina_theme_presets, AlignAction, AlignDistributeGrid, AppMark,
     DashPatternPicker, DashStyle, FillMode, FillStrokePanel, FillStrokePopover,
     FontAction, FontCluster, FontFormat, GridSizePopover, InspectorSection, InspectorShell,
     InspectorTab, OfficinaRibbon, PaletteEntry, ParagraphCluster,
@@ -930,7 +930,7 @@ fn extract_fill_ui(theme: &Theme, fill: Option<&Fill>) -> (Option<Color>, FillMo
     }
 }
 
-/// Renders the 5-tab `OfficinaRibbon` (`Home | Insert | Design | Arrange | Slide Show`).
+/// Renders the 5-tab `OfficinaRibbon` (`Format | Insert | Theme | Arrange | Deck`).
 pub fn render_ribbon(slides: &Slides, ctx: &mut Ctx, w: f32, snap: &ChromeSnapshot) {
     let qa = QuickAccessBar::new()
         .open(slides.cmd_cb(Cmd::Open))
@@ -957,6 +957,10 @@ pub fn render_ribbon(slides: &Slides, ctx: &mut Ctx, w: f32, snap: &ChromeSnapsh
         .tooltip("Present from Start  F5");
 
     OfficinaRibbon::new(slides.ribbon_state.clone(), w, tabs)
+        .app_mark(AppMark {
+            icon: phosphor::PRESENTATION_CHART,
+            label: "Officina Slides",
+        })
         .quick_access(qa)
         .title(snap.name.clone(), snap.dirty)
         .on_command_palette(move || {
@@ -1248,7 +1252,7 @@ fn build_home_tab(slides: &Slides, snap: &ChromeSnapshot) -> RibbonTab {
         RibbonOverflowItem::new("Insert Ellipse", slides.cmd_cb(Cmd::Shape(2))),
     ]);
 
-    RibbonTab::new("Home", vec![g_slides, g_font, g_para, g_draw])
+    RibbonTab::new("Format", vec![g_slides, g_font, g_para, g_draw])
 }
 
 fn build_insert_tab(slides: &Slides, snap: &ChromeSnapshot) -> RibbonTab {
@@ -1543,7 +1547,7 @@ fn build_design_tab(slides: &Slides, snap: &ChromeSnapshot) -> RibbonTab {
     )
     .priority(1);
 
-    RibbonTab::new("Design", vec![g_themes, g_bg, g_size, g_chrome])
+    RibbonTab::new("Theme", vec![g_themes, g_bg, g_size, g_chrome])
 }
 
 fn build_arrange_tab(slides: &Slides, snap: &ChromeSnapshot) -> RibbonTab {
@@ -1837,7 +1841,7 @@ fn build_slideshow_tab(slides: &Slides, snap: &ChromeSnapshot) -> RibbonTab {
         RibbonOverflowItem::new("Protect with Password…", slides.cmd_cb(Cmd::PasswordOpen)),
     ]);
 
-    RibbonTab::new("Slide Show", vec![g_play, g_rehearse, g_export])
+    RibbonTab::new("Deck", vec![g_play, g_rehearse, g_export])
 }
 
 /// Fixed-size free-layout container inside `InspectorSection` so multi-node

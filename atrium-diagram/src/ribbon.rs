@@ -9,7 +9,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use officina_chrome::{
-    officina_palette, officina_theme_presets, AlignAction, AlignDistributeGrid, ArrowEnd,
+    officina_palette, officina_theme_presets, AlignAction, AlignDistributeGrid, AppMark, ArrowEnd,
     ArrowheadKind, ArrowheadPicker, DashPatternPicker, DashStyle, FillMode, FillStrokePopover,
     FillStrokeState, FontAction, FontCluster, FontClusterState, FontFormat, GridSizePopover,
     GridSizeState, OfficinaRibbon, QuickAccessAction, QuickAccessBar, RibbonControl, RibbonGroup,
@@ -304,6 +304,10 @@ pub fn render_ribbon(
     let e_pal = emit.clone();
     let e_insp = emit;
     OfficinaRibbon::new(state.ribbon.clone(), win_w, tabs)
+        .app_mark(AppMark {
+            icon: phosphor::FLOW_ARROW,
+            label: "Officina Diagram",
+        })
         .quick_access(qa)
         .title(snap.doc_title.clone(), snap.doc_dirty)
         .on_command_palette(move || e_pal(RibbonDispatch::Cmd(Cmd::TogglePalette)))
@@ -611,7 +615,7 @@ fn build_home_tab(
     .priority(5);
 
     RibbonTab::new(
-        "Home",
+        "Draw",
         vec![tools_group, painter_group, style_group, font_group, quick_group],
     )
 }
@@ -1400,7 +1404,7 @@ fn build_design_tab(
     .priority(6);
 
     RibbonTab::new(
-        "Design",
+        "Canvas",
         vec![themes_group, page_group, view_group, routing_group],
     )
 }

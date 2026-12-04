@@ -8838,7 +8838,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(texts.contains(&"Home"), "top texts: {texts:?}");
+        assert!(texts.contains(&"Format"), "top texts: {texts:?}");
         assert!(texts.contains(&"Custom"), "top texts: {texts:?}");
     }
 
