@@ -28,6 +28,7 @@ Canonical vocabulary for the Atrium platform. Every component in this table has 
 | **Clipboard** | **Tabula** | wax tablet | clipboard service; entries are CAS blobs, multi-format |
 | **Notifications** | **Praeco** | town crier / herald | toast notifications + history |
 | **Package manager** | **Opifex** | craftsman / maker | fetch + verify + install + rollback of jail trees |
+| **OS installer** | **Conditor** | founder / builder of a house or city | live-media-only OS installer: privileged host daemon `conditord` (never enabled on installed OS), jailed Pergola GUI `atrium-install`, and serial/console fallback `atrium-install-tui`, plus first-boot OOBE handoff (`atrium-oobe` / `ostiarius` + `arcad`). *Conditor founds the machine; Opifex tends its packages.* See `docs/spec/conditor.md` |
 | **Settings** | **Curia** | senate house | system + per-app settings store |
 | **File manager** | **Scrinium** | document chest | jailed file picker + browser |
 | **Shell (wallpaper + statusbar + dock)** | **Forum** | public plaza | the visible desktop chrome |
@@ -65,6 +66,8 @@ User-facing apps don't take Latin names — they keep plain descriptive names wi
 - `atrium-calendar` — Calendar. [Calendar spec](spec/calendar.md)
 - `atrium-mail` — email (Mail); see [`spec/mail.md`](spec/mail.md)
 - `atrium-doc` — document viewer (HTML/Markdown/PDF) — see [`spec/insula.md`](spec/insula.md) §10.6
+- `atrium-install` — graphical OS installer (paired with `atrium-install-tui` serial/console fallback, backed by `conditord`); see [`spec/conditor.md`](spec/conditor.md)
+- `atrium-oobe` — first-boot setup, TPM/Arca enrollment, and primary persona handoff; see [`spec/conditor.md`](spec/conditor.md)
 - `atrium-clock` — clock widget
 - ...
 
@@ -85,12 +88,14 @@ These are tagged in the system-services table above; the Latin name signals thei
 | `/dev/fresco0` | kernel module | transport cdev for the Fresco protocol; jailed apps connect here |
 | `/dev/atrium-gpu0` | kernel module | GPU memory + command submission (privileged) |
 | `/dev/atrium-display0` | kernel module | modesetting + scanout (privileged) |
+| `/dev/atrium-bootfb0` | kernel module | safe-mode linear boot framebuffer (`atrium_bootfb.ko`, GOP/VBE/simplefb) |
 | `/dev/atrium-display-tap0` | future, capability-gated | read-only display capture |
 | `/dev/atrium-gpu-compute0` | future, capability-gated | per-jail compute access |
 | `/var/run/atrium/portcullisd.sock` | Portcullis | jail-management IPC |
 | `/var/run/atrium/castellumd.sock` | Castellum | bus admin |
 | `/var/run/atrium/{lyrad,choragusd,tabulad,praecod,opifexd,curiad,scriniumd,vestibulumd,stoad}.sock` | respective services | service-specific |
 | `/var/run/atrium/{limend,tabellariusd,loculusd,concursusd,nomenclatord}.sock` | Insula services | service-specific (planned) |
+| `/atrium/sockets/installer/conditord.sock` | Conditor | live-media-only installer IPC (`0660 root:_installer`, `CLASS_INSTALLER = 22`) |
 | `/var/db/atrium/stoa/<user>/<sess>/` | Stoa | per-session metadata + WAL pointers (blobs live in Tessera) |
 | `~/.local/share/atrium/apps/*.toml` | user | installed-app manifests |
 | `/var/lib/tessera/cas/*` | Tessera | content-addressed blob store |
@@ -102,6 +107,7 @@ These are tagged in the system-services table above; the Latin name signals thei
 |---|---|
 | `_atrium` | core platform services (display server, Portcullis, Castellum, etc.) |
 | `_tessera` | tessera-fs daemon if FUSE-shaped |
+| `_installer` | jailed installer UI clients (`atrium-install`, `atrium-install-tui`) on live media |
 | jail UIDs | per-jail isolation; assigned by Portcullis from a configurable range |
 
 Root is needed only for initial hardware bring-up; services drop to `_atrium` at the earliest opportunity.
@@ -153,7 +159,7 @@ GitHub org: **`atrium-os`**. Repo names mirror service names where applicable.
 - **User-facing apps use plain descriptive names with `atrium-` prefix.** Avoids PATH collisions, doesn't burden users with vocabulary.
 - **Cdevs and ioctls use `atrium-` / `ATRIUM_*` prefix.** They're platform-level, not protocol-level.
 - **Fresco stays "Fresco" — it's the protocol, not the OS.** When in doubt, ask: is this about how apps render, or how the platform is configured? Rendering = Fresco, platform = Atrium.
-- **Daemons end in `d`.** `portcullisd`, `castellumd`, `lyrad`, `choragusd`, `tabulad`, `praecod`, `opifexd`, `curiad`, `scriniumd`, `vestibulumd`, `stoad`, `limend`, `tabellariusd`, `loculusd`, `concursusd`, `nomenclatord`. The dock is a UI app, no `d` suffix needed for `forum`.
+- **Daemons end in `d`.** `portcullisd`, `castellumd`, `lyrad`, `choragusd`, `tabulad`, `praecod`, `opifexd`, `conditord`, `curiad`, `scriniumd`, `vestibulumd`, `stoad`, `limend`, `tabellariusd`, `loculusd`, `concursusd`, `nomenclatord`. The dock is a UI app, no `d` suffix needed for `forum`.
 
 ## How this reads to a user
 

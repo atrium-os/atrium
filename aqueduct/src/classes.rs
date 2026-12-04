@@ -168,6 +168,12 @@ pub const CLASS_PRINT:     u8 = 20;
 /// Calendar local store (Fasti), docs/spec/calendar.md §4.
 pub const CLASS_CALENDAR: u8 = 21;
 
+/// Conditor — Atrium graphical & console OS installer (`docs/spec/conditor.md` §3).
+/// Served by live-media-only `conditord` over a `0660 root:_installer` socket
+/// to jailed `atrium-install` and `atrium-install-tui`. Postcard payloads
+/// (the `conditor-proto` crate).
+pub const CLASS_INSTALLER: u8 = 22;
+
 /// Smoke-test / fuzzing service. Not part of the production
 /// surface; used by aqueduct-echo and unit tests.
 pub const CLASS_ECHO:      u8 = 63;
@@ -197,6 +203,7 @@ pub fn class_name(c: u8) -> &'static str {
         CLASS_VPN        => "vpn",
         CLASS_PRINT      => "print",
         CLASS_CALENDAR   => "calendar",
+        CLASS_INSTALLER  => "installer",
         CLASS_FETCH      => "fetch",
         CLASS_NET        => "net",
         CLASS_TABELLARIUS => "tabellarius",
@@ -204,5 +211,57 @@ pub fn class_name(c: u8) -> &'static str {
         CLASS_ECHO       => "echo",
         c if c >= CLASS_VENDOR_BASE => "vendor",
         _ => "reserved",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installer_class_reserved_and_named() {
+        assert_eq!(CLASS_INSTALLER, 22);
+        assert_eq!(class_name(CLASS_INSTALLER), "installer");
+    }
+
+    #[test]
+    fn core_classes_unique_and_named() {
+        let classes: &[(u8, &str)] = &[
+            (CLASS_CORE, "core"),
+            (CLASS_DISPLAY, "display"),
+            (CLASS_CLIPBOARD, "clipboard"),
+            (CLASS_NOTIFY, "notify"),
+            (CLASS_BROKER, "broker"),
+            (CLASS_AUDIO, "audio"),
+            (CLASS_PORTCULLIS, "portcullis"),
+            (CLASS_INPUT, "input"),
+            (CLASS_STOA, "stoa"),
+            (CLASS_GPU, "gpu"),
+            (CLASS_LOG, "log"),
+            (CLASS_VESTIBULUM, "vestibulum"),
+            (CLASS_NET, "net"),
+            (CLASS_TABELLARIUS, "tabellarius"),
+            (CLASS_LIMEN, "limen"),
+            (CLASS_FETCH, "fetch"),
+            (CLASS_MEDIA, "media"),
+            (CLASS_DEVICES, "devices"),
+            (CLASS_NETCONF, "netconf"),
+            (CLASS_VPN, "vpn"),
+            (CLASS_PRINT, "print"),
+            (CLASS_CALENDAR, "calendar"),
+            (CLASS_INSTALLER, "installer"),
+            (CLASS_ECHO, "echo"),
+        ];
+
+        let mut seen = [false; 256];
+        for &(id, expected) in classes {
+            assert!(id < CLASS_VENDOR_BASE, "core class {expected} ({id}) >= vendor base");
+            assert!(!seen[id as usize], "duplicate class id {id} ({expected})");
+            seen[id as usize] = true;
+            assert_eq!(class_name(id), expected);
+        }
+
+        assert_eq!(class_name(23), "reserved");
+        assert_eq!(class_name(CLASS_VENDOR_BASE), "vendor");
     }
 }
