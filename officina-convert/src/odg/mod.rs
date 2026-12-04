@@ -11,7 +11,10 @@ pub mod write;
 
 #[cfg(feature = "read")]
 pub use read::{read, Loaded, OdgError};
-pub use write::write;
+pub use write::{write, write_bytes};
 
 /// Canonical ODF 1.3 Drawing MIME type (stored uncompressed first in ZIP).
 pub const MIME_ODG: &str = "application/vnd.oasis.opendocument.graphics";
+
+/// Hard upper bound on serialized `.odg` ZIP package output (`32 MiB`).
+pub const MAX_ODG_EXPORT_BYTES: usize = 32 << 20;

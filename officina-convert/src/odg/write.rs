@@ -4,37 +4,148 @@
 //! Compiles unconditionally (`--no-default-features` safe, zero XML/image parsers).
 
 use std::collections::{HashMap, HashSet};
+use std::f64::consts::{PI, TAU};
 use std::fmt::Write as _;
 use std::io::{self, Write};
 
 use officina_diagram::geom::{apply, lower_shape_geoms, mul, shape_to_parent, Affine2D, PathStep, IDENTITY};
+use officina_diagram::hyperlinks::is_safe_external_url;
 use officina_diagram::model::*;
 use officina_diagram::shapesheet::{resolve_geoms, resolve_style};
 use officina_diagram::units::MM_PER_IN;
 
-use super::MIME_ODG;
+use super::{MAX_ODG_EXPORT_BYTES, MIME_ODG};
 use crate::xml::esc;
 use crate::zip::ZipWriter;
 
 const HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
 const NS: &str = r#"xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:meta="urn:oasis:names:tc:opendocument:xmlns:meta:1.0" xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" xmlns:loext="urn:org:documentfoundation:names:experimental:office:xmlns:loext:1.0" office:version="1.3""#;
 
-fn cm_in(inches: f64) -> String {
-    let cm = if inches.is_finite() {
-        ((inches * (MM_PER_IN / 10.0)) * 10_000.0).round() / 10_000.0
+/// Hard coordinate magnitude ceiling (`1e6`) before formatting into ODF XML.
+/// Any non-finite float (`NaN`/`Inf`) or out-of-range value is clamped safely so
+/// zero `NaN`/`Inf` tokens can ever enter serialized XML.
+const MAX_FINITE_COORD: f64 = 1e6;
+/// Pre-compression XML accumulation ceiling to prevent unbounded memory growth
+/// before ZIP encoding enforces `MAX_ODG_EXPORT_BYTES`.
+const MAX_XML_ACCUM_BYTES: usize = MAX_ODG_EXPORT_BYTES * 4;
+
+#[inline]
+fn safe_f64(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() {
+        v.clamp(-MAX_FINITE_COORD, MAX_FINITE_COORD)
     } else {
-        0.0
-    };
+        fallback
+    }
+}
+
+#[inline]
+fn safe_unit_f32(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        fallback
+    }
+}
+
+#[inline]
+fn safe_page_dim(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() && v > 0.0 {
+        v.clamp(0.1, 10_000.0)
+    } else {
+        fallback
+    }
+}
+
+#[inline]
+fn safe_angle(rad: f64) -> f64 {
+    if !rad.is_finite() || rad.abs() > MAX_FINITE_COORD {
+        return 0.0;
+    }
+    let r = rad.rem_euclid(TAU);
+    if r > PI {
+        r - TAU
+    } else {
+        r
+    }
+}
+
+fn sanitize_xform(xf: &Xform2D) -> Xform2D {
+    Xform2D {
+        pin_x: safe_f64(xf.pin_x, 0.0),
+        pin_y: safe_f64(xf.pin_y, 0.0),
+        width: safe_f64(xf.width, 0.0).abs(),
+        height: safe_f64(xf.height, 0.0).abs(),
+        loc_pin_x: safe_f64(xf.loc_pin_x, 0.0),
+        loc_pin_y: safe_f64(xf.loc_pin_y, 0.0),
+        angle: safe_angle(xf.angle),
+        flip_x: xf.flip_x,
+        flip_y: xf.flip_y,
+    }
+}
+
+fn esc_font_family(font: &str) -> String {
+    let cleaned: String = font
+        .chars()
+        .filter(|&c| c != '\'' && c != '"')
+        .collect();
+    esc(cleaned.trim())
+}
+
+fn cm_in(inches: f64) -> String {
+    let safe = safe_f64(inches, 0.0);
+    let cm = ((safe * (MM_PER_IN / 10.0)) * 10_000.0).round() / 10_000.0;
+    let cm = if cm == 0.0 || !cm.is_finite() { 0.0 } else { cm };
     format!("{cm}cm")
 }
 
 fn pt_str(pt: f64) -> String {
-    let v = if pt.is_finite() {
-        (pt.max(0.0) * 100.0).round() / 100.0
-    } else {
-        0.0
-    };
+    let safe = safe_f64(pt, 0.0).max(0.0);
+    let v = (safe * 100.0).round() / 100.0;
+    let v = if v == 0.0 || !v.is_finite() { 0.0 } else { v };
     format!("{v}pt")
+}
+
+/// Sink wrapper enforcing `MAX_ODG_EXPORT_BYTES` on the final ZIP output stream.
+struct BoundedWriter<O: Write> {
+    inner: O,
+    written: usize,
+    limit: usize,
+}
+
+impl<O: Write> BoundedWriter<O> {
+    fn new(inner: O, limit: usize) -> Self {
+        Self {
+            inner,
+            written: 0,
+            limit,
+        }
+    }
+
+    fn into_inner(self) -> O {
+        self.inner
+    }
+}
+
+impl<O: Write> Write for BoundedWriter<O> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let next = self
+            .written
+            .checked_add(buf.len())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "ODG export exceeds MAX_ODG_EXPORT_BYTES"))?;
+        if next > self.limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ODG export exceeds MAX_ODG_EXPORT_BYTES",
+            ));
+        }
+        let n = self.inner.write(buf)?;
+        self.written += n;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 fn hex_rgba(c: Rgba) -> String {
@@ -97,6 +208,8 @@ struct OdgWriter<'d> {
     font_set: HashSet<String>,
     media_paths: HashMap<MediaId, String>,
     files: Vec<(String, Vec<u8>, String)>,
+    media_bytes: usize,
+    budget_exceeded: bool,
 }
 
 impl<'d> OdgWriter<'d> {
@@ -109,6 +222,8 @@ impl<'d> OdgWriter<'d> {
             font_set: HashSet::new(),
             media_paths: HashMap::new(),
             files: Vec::new(),
+            media_bytes: 0,
+            budget_exceeded: false,
         };
         w.note_font(&doc.theme.major_font);
         w.note_font(&doc.theme.minor_font);
@@ -142,9 +257,20 @@ impl<'d> OdgWriter<'d> {
             return Some(p.clone());
         }
         let item = self.doc.media(id)?;
+        let next_bytes = self.media_bytes.saturating_add(item.bytes.len());
+        if next_bytes > MAX_ODG_EXPORT_BYTES {
+            self.budget_exceeded = true;
+            return None;
+        }
+        self.media_bytes = next_bytes;
         let ext = ext_for_mime(&item.mime);
         let path = format!("Pictures/media{id}.{ext}");
-        self.files.push((path.clone(), item.bytes.clone(), item.mime.clone()));
+        let mime = if item.mime.trim().is_empty() {
+            "application/octet-stream".to_string()
+        } else {
+            item.mime.clone()
+        };
+        self.files.push((path.clone(), item.bytes.clone(), mime));
         self.media_paths.insert(id, path.clone());
         Some(path)
     }
@@ -156,7 +282,7 @@ impl<'d> OdgWriter<'d> {
                 let v = self.rgba(*c);
                 let a = v & 0xFF;
                 let op = if a < 255 {
-                    format!(r#" draw:opacity="{}%""#, (a as f64 * 100.0 / 255.0).round())
+                    format!(r#" draw:opacity="{}%""#, (a as f64 * 100.0 / 255.0).round() as i32)
                 } else {
                     String::new()
                 };
@@ -168,18 +294,21 @@ impl<'d> OdgWriter<'d> {
                 }
                 let cols: Vec<(f32, Rgba)> = stops
                     .iter()
-                    .map(|s| (s.pos.clamp(0.0, 1.0), self.rgba(s.color)))
+                    .map(|s| (safe_unit_f32(s.pos, 0.0), self.rgba(s.color)))
                     .collect();
-                let odf_angle = (angle_deg + 90.0).rem_euclid(360.0);
+                let odf_angle = if angle_deg.is_finite() && angle_deg.abs() <= MAX_FINITE_COORD {
+                    (angle_deg.rem_euclid(360.0) + 90.0).rem_euclid(360.0)
+                } else {
+                    90.0
+                };
                 let first = cols[0].1;
                 let last = cols.last().map_or(first, |x| x.1);
-                let key = format!("lg:{cols:?}:{:.2}", odf_angle);
+                let key = format!("lg:{cols:?}:{odf_angle:.2}");
                 let name = self.common("Gradient", key, |name| {
                     let mut s = format!(
-                        r#"<draw:gradient draw:name="{name}" draw:style="linear" draw:cx="50%" draw:cy="50%" draw:start-color="{}" draw:end-color="{}" draw:start-intensity="100%" draw:end-intensity="100%" draw:angle="{:.2}deg" draw:border="0%">"#,
+                        r#"<draw:gradient draw:name="{name}" draw:style="linear" draw:cx="50%" draw:cy="50%" draw:start-color="{}" draw:end-color="{}" draw:start-intensity="100%" draw:end-intensity="100%" draw:angle="{odf_angle:.2}deg" draw:border="0%">"#,
                         hex_rgba(first),
                         hex_rgba(last),
-                        odf_angle
                     );
                     if cols.len() > 2 {
                         for &(pos, col) in &cols {
@@ -206,12 +335,14 @@ impl<'d> OdgWriter<'d> {
                 let cols: Vec<(f32, Rgba)> = stops
                     .iter()
                     .rev()
-                    .map(|s| (1.0 - s.pos.clamp(0.0, 1.0), self.rgba(s.color)))
+                    .map(|s| (1.0 - safe_unit_f32(s.pos, 0.0), self.rgba(s.color)))
                     .collect();
                 let first = cols[0].1;
                 let last = cols.last().map_or(first, |x| x.1);
-                let cx_pct = (cx.clamp(0.0, 1.0) * 100.0).round() as i32;
-                let cy_pct = ((1.0 - cy.clamp(0.0, 1.0)) * 100.0).round() as i32;
+                let cx_safe = if cx.is_finite() { cx.clamp(0.0, 1.0) } else { 0.5 };
+                let cy_safe = if cy.is_finite() { cy.clamp(0.0, 1.0) } else { 0.5 };
+                let cx_pct = (cx_safe * 100.0).round() as i32;
+                let cy_pct = ((1.0 - cy_safe) * 100.0).round() as i32;
                 let key = format!("rg:{cols:?}:{cx_pct}:{cy_pct}");
                 let name = self.common("Gradient", key, |name| {
                     let mut s = format!(
@@ -246,7 +377,7 @@ impl<'d> OdgWriter<'d> {
                     HatchPattern::Cross => ("double", "0deg"),
                     HatchPattern::CrossDiag => ("double", "45deg"),
                 };
-                let dist = cm_in(spacing_in.max(0.02));
+                let dist = cm_in(safe_f64(*spacing_in, 0.1).clamp(0.02, 100.0));
                 let key = format!("ht:{hstyle}:{hrot}:{fgc:08x}:{dist}");
                 let name = self.common("Hatch", key, |name| {
                     format!(
@@ -283,7 +414,8 @@ impl<'d> OdgWriter<'d> {
         let Some(c) = st.color else {
             return r#" draw:stroke="none""#.into();
         };
-        if st.width_pt <= 0.0 {
+        let width_pt = safe_f64(st.width_pt, 0.0).clamp(0.0, 1_000.0);
+        if width_pt <= 0.0 {
             return r#" draw:stroke="none""#.into();
         }
         let v = self.rgba(c);
@@ -321,9 +453,12 @@ impl<'d> OdgWriter<'d> {
                 let _ = write!(s, r#" draw:stroke="dash" draw:stroke-dash="{name}""#);
             }
             DashPattern::Custom(vals, _) => {
-                let d1 = vals.first().copied().unwrap_or(4.0).max(0.5);
-                let gap = vals.get(1).copied().unwrap_or(d1).max(0.5);
-                let d2 = vals.get(2).copied();
+                let d1 = safe_f64(vals.first().copied().unwrap_or(4.0), 4.0).clamp(0.5, 1_000.0);
+                let gap = safe_f64(vals.get(1).copied().unwrap_or(d1), d1).clamp(0.5, 1_000.0);
+                let d2 = vals
+                    .get(2)
+                    .copied()
+                    .map(|x| safe_f64(x, d1).clamp(0.5, 1_000.0));
                 let key = format!("cd:{d1:.2}:{gap:.2}:{d2:?}");
                 let name = self.common("Dash", key, |name| {
                     if let Some(l2) = d2 {
@@ -344,13 +479,13 @@ impl<'d> OdgWriter<'d> {
                 let _ = write!(s, r#" draw:stroke="dash" draw:stroke-dash="{name}""#);
             }
         }
-        let w_cm = cm_in(st.width_pt / 72.0);
+        let w_cm = cm_in(width_pt / 72.0);
         let _ = write!(s, r#" svg:stroke-color="{}" svg:stroke-width="{w_cm}""#, hex_rgba(v));
         if v & 0xFF < 255 {
             let _ = write!(
                 s,
                 r#" svg:stroke-opacity="{}%""#,
-                ((v & 0xFF) as f64 * 100.0 / 255.0).round()
+                ((v & 0xFF) as f64 * 100.0 / 255.0).round() as i32
             );
         }
         match st.cap {
@@ -381,7 +516,7 @@ impl<'d> OdgWriter<'d> {
                 );
             }
             let scale = 0.6 + (sz.min(6) as f64) * 0.25;
-            let mw_in = ((st.width_pt / 72.0) * 4.0 * scale).max(0.08);
+            let mw_in = ((width_pt / 72.0) * 4.0 * scale).clamp(0.08, 10.0);
             let _ = write!(
                 s,
                 r#" draw:marker-{end}="{mname}" draw:marker-{end}-width="{}""#,
@@ -396,11 +531,13 @@ impl<'d> OdgWriter<'d> {
             return String::new();
         };
         let c = self.rgba(sh.color);
-        let op = (sh.opacity.clamp(0.0, 1.0) * 100.0).round() as i32;
+        let op = (safe_unit_f32(sh.opacity, 0.4) * 100.0).round() as i32;
+        let ox = safe_f64(sh.offset_x_in, 0.05).clamp(-100.0, 100.0);
+        let oy = safe_f64(sh.offset_y_in, -0.05).clamp(-100.0, 100.0);
         format!(
             r#" draw:shadow="visible" draw:shadow-offset-x="{}" draw:shadow-offset-y="{}" draw:shadow-color="{}" draw:shadow-opacity="{op}%""#,
-            cm_in(sh.offset_x_in),
-            cm_in(-sh.offset_y_in),
+            cm_in(ox),
+            cm_in(-oy),
             hex_rgba(c)
         )
     }
@@ -448,11 +585,16 @@ impl<'d> OdgWriter<'d> {
                 HAlign::Right => "end",
                 HAlign::Justify => "justify",
             };
+            let line_spacing = if ps.line_spacing.is_finite() {
+                ps.line_spacing.clamp(0.5, 5.0)
+            } else {
+                1.0
+            };
             let p_body = format!(
                 r#"<style:paragraph-properties fo:text-align="{align}" fo:margin-top="{}" fo:margin-bottom="{}" fo:line-height="{}%"/>"#,
-                pt_str(ps.space_before_pt),
-                pt_str(ps.space_after_pt),
-                (ps.line_spacing.clamp(0.5, 5.0) * 100.0).round() as i32
+                pt_str(safe_f64(ps.space_before_pt, 0.0).clamp(0.0, 1_000.0)),
+                pt_str(safe_f64(ps.space_after_pt, 0.0).clamp(0.0, 1_000.0)),
+                (line_spacing * 100.0).round() as i32
             );
             let p_style = auto.style("paragraph", "P", &p_body);
             let _ = write!(out, r#"<text:p text:style-name="{p_style}">"#);
@@ -465,11 +607,16 @@ impl<'d> OdgWriter<'d> {
                     .unwrap_or_default();
                 self.note_font(&cs.font);
                 let col = self.rgba(cs.color);
+                let size_pt = if cs.size_pt.is_finite() && cs.size_pt > 0.0 {
+                    cs.size_pt.clamp(1.0, 1_000.0)
+                } else {
+                    10.0
+                };
                 let mut tp = format!(
                     r#" style:font-name="{}" fo:font-family="'{}'" fo:font-size="{}" fo:color="{}""#,
                     esc(&cs.font),
-                    esc(&cs.font),
-                    pt_str(cs.size_pt),
+                    esc_font_family(&cs.font),
+                    pt_str(size_pt),
                     hex_rgba(col)
                 );
                 if cs.bold {
@@ -491,26 +638,31 @@ impl<'d> OdgWriter<'d> {
         }
     }
 
-    fn emit_glue_points(&self, sh: &Shape, out: &mut String) {
+    fn emit_glue_points(&self, sh: &Shape, sxf: &Xform2D, out: &mut String) {
         // Default 4-port box needs no explicit glue points (ODF shapes already provide 0..3).
         if sh.connection_points.len() <= 4
             && sh.connection_points.iter().enumerate().all(|(i, p)| p.ix == Some(i as u32))
         {
             return;
         }
-        let w = sh.xform.width.abs().max(1e-6);
-        let h = sh.xform.height.abs().max(1e-6);
+        let w = sxf.width.abs().max(1e-6);
+        let h = sxf.height.abs().max(1e-6);
         for (idx, cp) in sh.connection_points.iter().enumerate() {
             if cp.del {
                 continue;
             }
             let gid = cp.ix.unwrap_or(idx as u32).saturating_add(4);
-            // ODF glue-point coordinates are relative to shape center (`-50%..+50%` or cm from center).
-            let dx_pct = ((cp.x / w - 0.5) * 100.0).clamp(-100.0, 100.0);
-            let dy_pct = (((h - cp.y) / h - 0.5) * 100.0).clamp(-100.0, 100.0);
-            let dir = if cp.dir_x.abs() >= cp.dir_y.abs() {
-                if cp.dir_x >= 0.0 { "right" } else { "left" }
-            } else if cp.dir_y >= 0.0 {
+            let cpx = safe_f64(cp.x, w * 0.5);
+            let cpy = safe_f64(cp.y, h * 0.5);
+            let raw_dx = (cpx / w - 0.5) * 100.0;
+            let raw_dy = ((h - cpy) / h - 0.5) * 100.0;
+            let dx_pct = if raw_dx.is_finite() { raw_dx.clamp(-100.0, 100.0) } else { 0.0 };
+            let dy_pct = if raw_dy.is_finite() { raw_dy.clamp(-100.0, 100.0) } else { 0.0 };
+            let dir_x = safe_f64(cp.dir_x, 0.0);
+            let dir_y = safe_f64(cp.dir_y, 0.0);
+            let dir = if dir_x.abs() >= dir_y.abs() {
+                if dir_x >= 0.0 { "right" } else { "left" }
+            } else if dir_y >= 0.0 {
                 "up"
             } else {
                 "down"
@@ -519,6 +671,12 @@ impl<'d> OdgWriter<'d> {
                 out,
                 r#"<draw:glue-point draw:id="{gid}" svg:x="{dx_pct:.2}%" svg:y="{dy_pct:.2}%" draw:escape-direction="{dir}"/>"#
             );
+        }
+    }
+
+    fn emit_svg_title(name: &str, out: &mut String) {
+        if !name.is_empty() {
+            let _ = write!(out, "<svg:title>{}</svg:title>", esc(name));
         }
     }
 
@@ -535,7 +693,11 @@ impl<'d> OdgWriter<'d> {
         depth: usize,
         out: &mut String,
     ) {
-        if depth > MAX_GROUP_DEPTH {
+        if depth > MAX_GROUP_DEPTH || self.budget_exceeded {
+            return;
+        }
+        if out.len().saturating_add(auto.xml.len()).saturating_add(self.common.len()) > MAX_XML_ACCUM_BYTES {
+            self.budget_exceeded = true;
             return;
         }
         let Some(sh) = page.shape(sid) else { return };
@@ -555,14 +717,18 @@ impl<'d> OdgWriter<'d> {
             .unwrap_or(default_layer);
 
         let eff_master = sh.master_id.or(inherited_master);
-        let m_visio = mul(parent_xf, &shape_to_parent(&sh.xform));
-        let page_h = page.height_in.max(0.1);
+        let sxf = sanitize_xform(&sh.xform);
+        let m_visio = mul(parent_xf, &shape_to_parent(&sxf));
+        let page_h = safe_page_dim(page.height_in, 8.5);
+        let draw_id = format!("p{}_id{}", page.id, sh.id);
 
+        // Strictly allowlist `https://`, `http://`, and `mailto:` hyperlinks;
+        // refuse `javascript:`, `file:`, `data:`, control/whitespace, or oversized URLs.
         let link_href = sh
             .hyperlinks
-            .first()
-            .map(|h| h.address.as_str())
-            .filter(|a| !a.is_empty());
+            .iter()
+            .map(|h| h.address.trim())
+            .find(|a| is_safe_external_url(a));
         if let Some(href) = link_href {
             let _ = write!(out, r#"<draw:a xlink:type="simple" xlink:href="{}">"#, esc(href));
         }
@@ -571,11 +737,11 @@ impl<'d> OdgWriter<'d> {
         if sh.kind == ShapeKind::Group {
             let _ = write!(
                 out,
-                r#"<draw:g draw:id="id{}" draw:name="{}" draw:layer="{}">"#,
-                sh.id,
+                r#"<draw:g draw:id="{draw_id}" draw:name="{}" draw:layer="{}">"#,
                 esc(&sh.name),
                 esc(layer_name)
             );
+            Self::emit_svg_title(&sh.name, out);
             for &cid in &sh.children {
                 self.emit_shape(
                     page,
@@ -607,31 +773,33 @@ impl<'d> OdgWriter<'d> {
             VAlign::Middle => "middle",
             VAlign::Bottom => "bottom",
         };
-        let op_xml = if style.opacity < 0.999 && !matches!(style.fill, Fill::Solid(_)) {
-            format!(r#" draw:opacity="{}%""#, (style.opacity.clamp(0.0, 1.0) * 100.0).round() as i32)
+        let eff_opacity = safe_unit_f32(style.opacity, 1.0);
+        let op_xml = if eff_opacity < 0.999 && !fill_xml.contains("draw:opacity=") {
+            format!(r#" draw:opacity="{}%""#, (eff_opacity * 100.0).round() as i32)
         } else {
             String::new()
         };
         let g_body = format!(
             r#"<style:graphic-properties{fill_xml}{stroke_xml}{shadow_xml}{op_xml} fo:padding-left="{}" fo:padding-top="{}" fo:padding-right="{}" fo:padding-bottom="{}" draw:textarea-vertical-align="{valign}"/>"#,
-            cm_in(ml),
-            cm_in(mt),
-            cm_in(mr),
-            cm_in(mb)
+            cm_in(safe_f64(ml, 0.05).clamp(0.0, 100.0)),
+            cm_in(safe_f64(mt, 0.05).clamp(0.0, 100.0)),
+            cm_in(safe_f64(mr, 0.05).clamp(0.0, 100.0)),
+            cm_in(safe_f64(mb, 0.05).clamp(0.0, 100.0))
         );
         let style_name = auto.style("graphic", "gr", &g_body);
 
         // 2. Embedded image (`ShapeKind::Foreign`)
         if let ShapeKind::Foreign { media: Some(mid) } = sh.kind {
             if let Some(href) = self.media_path(mid) {
-                let pos = box_position_attrs(&m_visio, sh.xform.width, sh.xform.height, page_h);
+                let pos = box_position_attrs(&m_visio, sxf.width, sxf.height, page_h);
                 let _ = write!(
                     out,
-                    r#"<draw:frame draw:id="id{}" draw:name="{}" draw:style-name="{style_name}" draw:layer="{}"{pos}><draw:image xlink:href="{href}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/></draw:frame>"#,
-                    sh.id,
+                    r#"<draw:frame draw:id="{draw_id}" draw:name="{}" draw:style-name="{style_name}" draw:layer="{}"{pos}><draw:image xlink:href="{href}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/>"#,
                     esc(&sh.name),
                     esc(layer_name)
                 );
+                Self::emit_svg_title(&sh.name, out);
+                out.push_str("</draw:frame>");
                 if link_href.is_some() {
                     out.push_str("</draw:a>");
                 }
@@ -642,8 +810,20 @@ impl<'d> OdgWriter<'d> {
         // 3. 1D Connector (`<draw:connector>`)
         if sh.is_1d || sh.line_1d.is_some() {
             let line = sh.line_1d.unwrap_or_default();
-            let (bx, by) = apply(parent_xf, line.begin_x, line.begin_y);
-            let (ex, ey) = apply(parent_xf, line.end_x, line.end_y);
+            let (bx, by) = apply(
+                parent_xf,
+                safe_f64(line.begin_x, 0.0),
+                safe_f64(line.begin_y, 0.0),
+            );
+            let (ex, ey) = apply(
+                parent_xf,
+                safe_f64(line.end_x, 1.0),
+                safe_f64(line.end_y, 0.0),
+            );
+            let bx = safe_f64(bx, 0.0);
+            let by = safe_f64(by, 0.0);
+            let ex = safe_f64(ex, 1.0);
+            let ey = safe_f64(ey, 0.0);
             let conn_type = if line.route_ext == 2 {
                 "curve"
             } else if line.route_style == 2 || line.route_style == 16 {
@@ -657,26 +837,25 @@ impl<'d> OdgWriter<'d> {
                     continue;
                 }
                 if c.from_part == FROM_PART_BEGIN {
-                    let _ = write!(glue_attrs, r#" draw:start-shape="id{}""#, c.to_sheet);
+                    let _ = write!(glue_attrs, r#" draw:start-shape="p{}_id{}""#, page.id, c.to_sheet);
                     if let Some(gp) = c.connection_index() {
                         let _ = write!(glue_attrs, r#" draw:start-glue-point="{gp}""#);
                     }
                 } else if c.from_part == FROM_PART_END {
-                    let _ = write!(glue_attrs, r#" draw:end-shape="id{}""#, c.to_sheet);
+                    let _ = write!(glue_attrs, r#" draw:end-shape="p{}_id{}""#, page.id, c.to_sheet);
                     if let Some(gp) = c.connection_index() {
                         let _ = write!(glue_attrs, r#" draw:end-glue-point="{gp}""#);
                     }
                 }
             }
             let geoms = resolve_geoms(self.doc, sh, eff_master);
-            let lowered = lower_shape_geoms(&geoms, sh.xform.width, sh.xform.height);
+            let lowered = lower_shape_geoms(&geoms, sxf.width, sxf.height);
             let path_attrs = lowered_paths_to_odf_d(&lowered, &m_visio, page_h)
                 .map(|(_, _, _, _, vb, d)| format!(r#" svg:viewBox="{vb}" svg:d="{d}""#))
                 .unwrap_or_default();
             let _ = write!(
                 out,
-                r#"<draw:connector draw:id="id{}" draw:name="{}" draw:style-name="{style_name}" draw:layer="{}" draw:type="{conn_type}" svg:x1="{}" svg:y1="{}" svg:x2="{}" svg:y2="{}"{glue_attrs}{path_attrs}>"#,
-                sh.id,
+                r#"<draw:connector draw:id="{draw_id}" draw:name="{}" draw:style-name="{style_name}" draw:layer="{}" draw:type="{conn_type}" svg:x1="{}" svg:y1="{}" svg:x2="{}" svg:y2="{}"{glue_attrs}{path_attrs}>"#,
                 esc(&sh.name),
                 esc(layer_name),
                 cm_in(bx),
@@ -684,6 +863,7 @@ impl<'d> OdgWriter<'d> {
                 cm_in(ex),
                 cm_in(page_h - ey)
             );
+            Self::emit_svg_title(&sh.name, out);
             self.emit_text(&sh.text, auto, out);
             out.push_str("</draw:connector>");
             if link_href.is_some() {
@@ -696,18 +876,19 @@ impl<'d> OdgWriter<'d> {
 
         // 4. Pure text box (no fill, no stroke, non-empty text)
         let no_fill = matches!(style.fill, Fill::None);
-        let no_stroke = style.stroke.color.is_none() || style.stroke.width_pt <= 0.0;
+        let no_stroke = style.stroke.color.is_none() || safe_f64(style.stroke.width_pt, 0.0) <= 0.0;
         if no_fill && no_stroke && !sh.text.is_empty() {
-            let pos = box_position_attrs(&m_visio, sh.xform.width, sh.xform.height, page_h);
+            let pos = box_position_attrs(&m_visio, sxf.width, sxf.height, page_h);
             let _ = write!(
                 out,
-                r#"<draw:frame draw:id="id{}" draw:name="{}" draw:style-name="{style_name}" draw:layer="{}"{pos}><draw:text-box>"#,
-                sh.id,
+                r#"<draw:frame draw:id="{draw_id}" draw:name="{}" draw:style-name="{style_name}" draw:layer="{}"{pos}><draw:text-box>"#,
                 esc(&sh.name),
                 esc(layer_name)
             );
             self.emit_text(&sh.text, auto, out);
-            out.push_str("</draw:text-box></draw:frame>");
+            out.push_str("</draw:text-box>");
+            Self::emit_svg_title(&sh.name, out);
+            out.push_str("</draw:frame>");
             if link_href.is_some() {
                 out.push_str("</draw:a>");
             }
@@ -716,20 +897,21 @@ impl<'d> OdgWriter<'d> {
 
         // 5. Simple rectangle / rounded rectangle
         if is_unit_rect_geom(&geoms) {
-            let pos = box_position_attrs(&m_visio, sh.xform.width, sh.xform.height, page_h);
-            let corner = if style.stroke.rounding_in > 1e-6 {
-                format!(r#" draw:corner-radius="{}""#, cm_in(style.stroke.rounding_in))
+            let pos = box_position_attrs(&m_visio, sxf.width, sxf.height, page_h);
+            let rounding = safe_f64(style.stroke.rounding_in, 0.0).clamp(0.0, 1_000.0);
+            let corner = if rounding > 1e-6 {
+                format!(r#" draw:corner-radius="{}""#, cm_in(rounding))
             } else {
                 String::new()
             };
             let _ = write!(
                 out,
-                r#"<draw:rect draw:id="id{}" draw:name="{}" draw:style-name="{style_name}" draw:layer="{}"{pos}{corner}>"#,
-                sh.id,
+                r#"<draw:rect draw:id="{draw_id}" draw:name="{}" draw:style-name="{style_name}" draw:layer="{}"{pos}{corner}>"#,
                 esc(&sh.name),
                 esc(layer_name)
             );
-            self.emit_glue_points(sh, out);
+            Self::emit_svg_title(&sh.name, out);
+            self.emit_glue_points(sh, &sxf, out);
             self.emit_text(&sh.text, auto, out);
             out.push_str("</draw:rect>");
             if link_href.is_some() {
@@ -740,15 +922,15 @@ impl<'d> OdgWriter<'d> {
 
         // 6. Simple ellipse / circle
         if is_unit_ellipse_geom(&geoms) {
-            let pos = box_position_attrs(&m_visio, sh.xform.width, sh.xform.height, page_h);
+            let pos = box_position_attrs(&m_visio, sxf.width, sxf.height, page_h);
             let _ = write!(
                 out,
-                r#"<draw:ellipse draw:id="id{}" draw:name="{}" draw:style-name="{style_name}" draw:layer="{}"{pos}>"#,
-                sh.id,
+                r#"<draw:ellipse draw:id="{draw_id}" draw:name="{}" draw:style-name="{style_name}" draw:layer="{}"{pos}>"#,
                 esc(&sh.name),
                 esc(layer_name)
             );
-            self.emit_glue_points(sh, out);
+            Self::emit_svg_title(&sh.name, out);
+            self.emit_glue_points(sh, &sxf, out);
             self.emit_text(&sh.text, auto, out);
             out.push_str("</draw:ellipse>");
             if link_href.is_some() {
@@ -759,7 +941,7 @@ impl<'d> OdgWriter<'d> {
 
         // 7. OOXML Preset (`<draw:custom-shape>`)
         if let Some((preset_name, adj)) = single_preset_geom(&geoms) {
-            let pos = box_position_attrs(&m_visio, sh.xform.width, sh.xform.height, page_h);
+            let pos = box_position_attrs(&m_visio, sxf.width, sxf.height, page_h);
             let odf_ty = odf_custom_type(preset_name);
             let mods = if !adj.is_empty() {
                 let s = adj
@@ -771,16 +953,16 @@ impl<'d> OdgWriter<'d> {
             } else {
                 String::new()
             };
-            let lowered = lower_shape_geoms(&geoms, sh.xform.width, sh.xform.height);
-            let ep = local_paths_to_enhanced_path(&lowered, sh.xform.width, sh.xform.height);
+            let lowered = lower_shape_geoms(&geoms, sxf.width, sxf.height);
+            let ep = local_paths_to_enhanced_path(&lowered, sxf.width, sxf.height);
             let _ = write!(
                 out,
-                r#"<draw:custom-shape draw:id="id{}" draw:name="{}" draw:style-name="{style_name}" draw:layer="{}"{pos}>"#,
-                sh.id,
+                r#"<draw:custom-shape draw:id="{draw_id}" draw:name="{}" draw:style-name="{style_name}" draw:layer="{}"{pos}>"#,
                 esc(&sh.name),
                 esc(layer_name)
             );
-            self.emit_glue_points(sh, out);
+            Self::emit_svg_title(&sh.name, out);
+            self.emit_glue_points(sh, &sxf, out);
             self.emit_text(&sh.text, auto, out);
             let _ = write!(
                 out,
@@ -795,12 +977,11 @@ impl<'d> OdgWriter<'d> {
         }
 
         // 8. General vector path (`<draw:path>`)
-        let lowered = lower_shape_geoms(&geoms, sh.xform.width, sh.xform.height);
+        let lowered = lower_shape_geoms(&geoms, sxf.width, sxf.height);
         if let Some((x_in, y_top_in, w_in, h_in, vb, d)) = lowered_paths_to_odf_d(&lowered, &m_visio, page_h) {
             let _ = write!(
                 out,
-                r#"<draw:path draw:id="id{}" draw:name="{}" draw:style-name="{style_name}" draw:layer="{}" svg:x="{}" svg:y="{}" svg:width="{}" svg:height="{}" svg:viewBox="{vb}" svg:d="{d}">"#,
-                sh.id,
+                r#"<draw:path draw:id="{draw_id}" draw:name="{}" draw:style-name="{style_name}" draw:layer="{}" svg:x="{}" svg:y="{}" svg:width="{}" svg:height="{}" svg:viewBox="{vb}" svg:d="{d}">"#,
                 esc(&sh.name),
                 esc(layer_name),
                 cm_in(x_in),
@@ -808,18 +989,19 @@ impl<'d> OdgWriter<'d> {
                 cm_in(w_in),
                 cm_in(h_in)
             );
-            self.emit_glue_points(sh, out);
+            Self::emit_svg_title(&sh.name, out);
+            self.emit_glue_points(sh, &sxf, out);
             self.emit_text(&sh.text, auto, out);
             out.push_str("</draw:path>");
         } else {
-            let pos = box_position_attrs(&m_visio, sh.xform.width, sh.xform.height, page_h);
+            let pos = box_position_attrs(&m_visio, sxf.width, sxf.height, page_h);
             let _ = write!(
                 out,
-                r#"<draw:rect draw:id="id{}" draw:name="{}" draw:style-name="{style_name}" draw:layer="{}"{pos}>"#,
-                sh.id,
+                r#"<draw:rect draw:id="{draw_id}" draw:name="{}" draw:style-name="{style_name}" draw:layer="{}"{pos}>"#,
                 esc(&sh.name),
                 esc(layer_name)
             );
+            Self::emit_svg_title(&sh.name, out);
             self.emit_text(&sh.text, auto, out);
             out.push_str("</draw:rect>");
         }
@@ -830,25 +1012,26 @@ impl<'d> OdgWriter<'d> {
 }
 
 fn box_position_attrs(m_visio: &Affine2D, w_in: f64, h_in: f64, page_h_in: f64) -> String {
-    let w = w_in.abs().max(0.0);
-    let h = h_in.abs().max(0.0);
+    let w = safe_f64(w_in, 0.0).abs();
+    let h = safe_f64(h_in, 0.0).abs();
+    let page_h = safe_page_dim(page_h_in, 8.5);
     // Extract composed center and CCW rotation angle from `m_visio`.
-    let (cx_v, cy_v) = apply(m_visio, w_in * 0.5, h_in * 0.5);
-    let cx_odf = cx_v;
-    let cy_odf = page_h_in - cy_v;
-    let angle = m_visio[1].atan2(m_visio[0]);
+    let (cx_v, cy_v) = apply(m_visio, w * 0.5, h * 0.5);
+    let cx_odf = safe_f64(cx_v, 0.0);
+    let cy_odf = safe_f64(page_h - safe_f64(cy_v, 0.0), 0.0);
+    let angle = safe_angle(m_visio[1].atan2(m_visio[0]));
     let size = format!(r#" svg:width="{}" svg:height="{}""#, cm_in(w), cm_in(h));
-    if angle.abs() < 1e-6 || (angle.abs() - std::f64::consts::TAU).abs() < 1e-6 {
-        let x = cx_odf - w * 0.5;
-        let y = cy_odf - h * 0.5;
+    if angle.abs() < 1e-6 || (angle.abs() - TAU).abs() < 1e-6 {
+        let x = safe_f64(cx_odf - w * 0.5, 0.0);
+        let y = safe_f64(cy_odf - h * 0.5, 0.0);
         format!(r#"{size} svg:x="{}" svg:y="{}""#, cm_in(x), cm_in(y))
     } else {
         // ODF rotates CCW by `angle` about top-left (0,0), then translates to (tx, ty).
         let (sa, ca) = angle.sin_cos();
         let rx = (w * 0.5) * ca + (h * 0.5) * sa;
         let ry = -(w * 0.5) * sa + (h * 0.5) * ca;
-        let tx = cx_odf - rx;
-        let ty = cy_odf - ry;
+        let tx = safe_f64(cx_odf - rx, 0.0);
+        let ty = safe_f64(cy_odf - ry, 0.0);
         format!(
             r#"{size} draw:transform="rotate ({angle:.6}) translate ({} {})""#,
             cm_in(tx),
@@ -932,13 +1115,19 @@ fn local_paths_to_enhanced_path(
     w: f64,
     h: f64,
 ) -> String {
-    let sw = if w.abs() > 1e-6 { 21_600.0 / w } else { 1.0 };
-    let sh = if h.abs() > 1e-6 { 21_600.0 / h } else { 1.0 };
+    let w = safe_f64(w, 0.0).abs();
+    let h = safe_f64(h, 0.0).abs();
+    let sw = if w > 1e-6 { 21_600.0 / w } else { 1.0 };
+    let sh = if h > 1e-6 { 21_600.0 / h } else { 1.0 };
     let mut d = String::new();
     for vp in paths {
         for &st in &vp.steps {
             let map = |x: f64, y: f64| -> (i64, i64) {
-                ((x * sw).round() as i64, ((h - y) * sh).round() as i64)
+                let mx = (safe_f64(x, 0.0) * sw).round();
+                let my = ((h - safe_f64(y, 0.0)) * sh).round();
+                let a = if mx.is_finite() { mx.clamp(-1_000_000.0, 1_000_000.0) as i64 } else { 0 };
+                let b = if my.is_finite() { my.clamp(-1_000_000.0, 1_000_000.0) as i64 } else { 0 };
+                (a, b)
             };
             match st {
                 PathStep::MoveTo(x, y) => {
@@ -970,8 +1159,9 @@ fn lowered_paths_to_odf_d(
     m_visio: &Affine2D,
     page_h_in: f64,
 ) -> Option<(f64, f64, f64, f64, String, String)> {
+    let page_h = safe_page_dim(page_h_in, 8.5);
     // Map Visio bottom-left inches -> ODF top-left inches.
-    let to_odf = [1.0, 0.0, 0.0, -1.0, 0.0, page_h_in];
+    let to_odf = [1.0, 0.0, 0.0, -1.0, 0.0, page_h];
     let xf = mul(&to_odf, m_visio);
 
     let mut x0 = f64::INFINITY;
@@ -981,16 +1171,14 @@ fn lowered_paths_to_odf_d(
     let mut mapped: Vec<Vec<PathStep>> = Vec::with_capacity(paths.len());
 
     let mut add_pt = |x: f64, y: f64| -> (f64, f64) {
-        let (nx, ny) = apply(&xf, x, y);
-        if nx.is_finite() && ny.is_finite() {
-            x0 = x0.min(nx);
-            y0 = y0.min(ny);
-            x1 = x1.max(nx);
-            y1 = y1.max(ny);
-            (nx, ny)
-        } else {
-            (0.0, 0.0)
-        }
+        let (nx, ny) = apply(&xf, safe_f64(x, 0.0), safe_f64(y, 0.0));
+        let nx = safe_f64(nx, 0.0);
+        let ny = safe_f64(ny, 0.0);
+        x0 = x0.min(nx);
+        y0 = y0.min(ny);
+        x1 = x1.max(nx);
+        y1 = y1.max(ny);
+        (nx, ny)
     };
 
     for vp in paths {
@@ -1021,14 +1209,20 @@ fn lowered_paths_to_odf_d(
     if mapped.is_empty() || !x0.is_finite() || !y0.is_finite() {
         return None;
     }
-    let w_in = (x1 - x0).max(1e-4);
-    let h_in = (y1 - y0).max(1e-4);
-    // Use 1/1000 inch integer grid in viewBox for crisp precision.
-    let scale = 1000.0;
-    let vw = (w_in * scale).round().max(1.0) as i64;
-    let vh = (h_in * scale).round().max(1.0) as i64;
-    let qx = |x: f64| ((x - x0) * scale).round() as i64;
-    let qy = |y: f64| ((y - y0) * scale).round() as i64;
+    let w_in = safe_f64(x1 - x0, 1e-4).max(1e-4);
+    let h_in = safe_f64(y1 - y0, 1e-4).max(1e-4);
+    // Use 1/1000 inch integer grid in viewBox for crisp precision, scaling down
+    // dynamically for very large shapes so viewBox stays <= 1_000_000.
+    let max_dim = w_in.max(h_in);
+    let scale = if max_dim > 1_000.0 {
+        1_000_000.0 / max_dim
+    } else {
+        1_000.0
+    };
+    let vw = (w_in * scale).round().clamp(1.0, 1_000_000.0) as i64;
+    let vh = (h_in * scale).round().clamp(1.0, 1_000_000.0) as i64;
+    let qx = |x: f64| ((x - x0) * scale).round().clamp(-1_000_000.0, 1_000_000.0) as i64;
+    let qy = |y: f64| ((y - y0) * scale).round().clamp(-1_000_000.0, 1_000_000.0) as i64;
 
     let mut d = String::new();
     for steps in &mapped {
@@ -1060,7 +1254,30 @@ fn marker_def(code: u8) -> (&'static str, &'static str, &'static str) {
     }
 }
 
+fn doc_creator(doc: &Diagram) -> &str {
+    if let Some(cell) = doc.doc_cells.get("Creator") {
+        if let CellVal::Str(ref s) = cell.val {
+            let t = s.trim();
+            if !t.is_empty() {
+                return t;
+            }
+        }
+    }
+    if let Some(author) = doc.comment_authors.first() {
+        let t = author.name.trim();
+        if !t.is_empty() {
+            return t;
+        }
+    }
+    "Atrium Officina"
+}
+
 /// Serializes `doc` into an ODF 1.3 Drawing (`.odg`) ZIP package written to `out`.
+///
+/// Enforces [`MAX_ODG_EXPORT_BYTES`] (`32 MiB`), strictly allowlists external
+/// hyperlinks (`https://`, `http://`, `mailto:`), clamps non-finite/extreme
+/// floats so zero `NaN`/`Inf` enter XML, and writes `mimetype` first stored
+/// uncompressed (method 0, no extra fields) per ODF 1.3 §3.3.
 pub fn write<O: Write>(doc: &Diagram, out: O) -> io::Result<O> {
     let mut w = OdgWriter::new(doc);
 
@@ -1072,13 +1289,15 @@ pub fn write<O: Write>(doc: &Diagram, out: O) -> io::Result<O> {
     let mut seen_layers: HashSet<String> = HashSet::new();
 
     for p in &doc.pages {
-        let wk = (p.width_in.max(0.1) * 1000.0).round() as i64;
-        let hk = (p.height_in.max(0.1) * 1000.0).round() as i64;
+        let pw = safe_page_dim(p.width_in, 11.0);
+        let ph = safe_page_dim(p.height_in, 8.5);
+        let wk = (pw * 1000.0).round() as i64;
+        let hk = (ph * 1000.0).round() as i64;
         let lname = if let Some(existing) = layout_keys.get(&(wk, hk)) {
             existing.clone()
         } else {
             let n = format!("PM{}", layout_keys.len() + 1);
-            let orient = if p.width_in >= p.height_in {
+            let orient = if pw >= ph {
                 "landscape"
             } else {
                 "portrait"
@@ -1086,8 +1305,8 @@ pub fn write<O: Write>(doc: &Diagram, out: O) -> io::Result<O> {
             let _ = write!(
                 page_layouts,
                 r#"<style:page-layout style:name="{n}"><style:page-layout-properties fo:margin-top="0cm" fo:margin-bottom="0cm" fo:margin-left="0cm" fo:margin-right="0cm" fo:page-width="{}" fo:page-height="{}" style:print-orientation="{orient}"/></style:page-layout>"#,
-                cm_in(p.width_in.max(0.1)),
-                cm_in(p.height_in.max(0.1))
+                cm_in(pw),
+                cm_in(ph)
             );
             layout_keys.insert((wk, hk), n.clone());
             n
@@ -1106,16 +1325,33 @@ pub fn write<O: Write>(doc: &Diagram, out: O) -> io::Result<O> {
         );
     }
 
-    // Build `<draw:layer-set>`.
+    // Build `<draw:layer-set>` (preserving visibility/print/lock flags even when
+    // a diagram defines a layer with one of the standard ODF names).
     let mut layer_set = String::from("<draw:layer-set>");
-    for std_layer in ["layout", "background", "backgroundobjects", "controls", "measurelines"] {
-        let _ = write!(layer_set, r#"<draw:layer draw:name="{std_layer}"/>"#);
+    let std_layers = ["layout", "background", "backgroundobjects", "controls", "measurelines"];
+    let user_by_name: HashMap<&str, &Layer> = all_layers
+        .iter()
+        .map(|l| (l.name.as_str(), *l))
+        .collect();
+    for std_layer in std_layers {
+        if let Some(l) = user_by_name.get(std_layer) {
+            let disp = match (l.visible, l.print) {
+                (true, true) => "always",
+                (true, false) => "screen",
+                (false, true) => "printer",
+                (false, false) => "none",
+            };
+            let prot = if l.lock { "true" } else { "false" };
+            let _ = write!(
+                layer_set,
+                r#"<draw:layer draw:name="{std_layer}" draw:protected="{prot}" draw:display="{disp}"/>"#
+            );
+        } else {
+            let _ = write!(layer_set, r#"<draw:layer draw:name="{std_layer}"/>"#);
+        }
     }
     for l in &all_layers {
-        if matches!(
-            l.name.as_str(),
-            "layout" | "background" | "backgroundobjects" | "controls" | "measurelines"
-        ) {
+        if std_layers.contains(&l.name.as_str()) {
             continue;
         }
         let disp = match (l.visible, l.print) {
@@ -1173,6 +1409,12 @@ pub fn write<O: Write>(doc: &Diagram, out: O) -> io::Result<O> {
                     0,
                     &mut masters_xml,
                 );
+                if w.budget_exceeded {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "ODG export exceeds MAX_ODG_EXPORT_BYTES",
+                    ));
+                }
             }
             masters_xml.push_str("</style:master-page>");
             bg_master_names.insert(p.id, mname);
@@ -1235,6 +1477,12 @@ pub fn write<O: Write>(doc: &Diagram, out: O) -> io::Result<O> {
                 0,
                 &mut pages_xml,
             );
+            if w.budget_exceeded {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "ODG export exceeds MAX_ODG_EXPORT_BYTES",
+                ));
+            }
         }
         pages_xml.push_str("</draw:page>");
     }
@@ -1242,7 +1490,13 @@ pub fn write<O: Write>(doc: &Diagram, out: O) -> io::Result<O> {
     let fonts_xml: String = w
         .fonts
         .iter()
-        .map(|f| format!(r#"<style:font-face style:name="{0}" svg:font-family="'{0}'"/>"#, esc(f)))
+        .map(|f| {
+            format!(
+                r#"<style:font-face style:name="{}" svg:font-family="'{}'"/>"#,
+                esc(f),
+                esc_font_family(f)
+            )
+        })
         .collect();
 
     let content_xml = format!(
@@ -1253,9 +1507,11 @@ pub fn write<O: Write>(doc: &Diagram, out: O) -> io::Result<O> {
         r#"{HEAD}<office:document-styles {NS}><office:font-face-decls>{fonts_xml}</office:font-face-decls><office:styles><style:default-style style:family="graphic"><style:graphic-properties draw:shadow="hidden"/><style:text-properties fo:font-size="10pt"/></style:default-style>{}</office:styles><office:automatic-styles>{page_layouts}{}</office:automatic-styles><office:master-styles>{layer_set}{masters_xml}</office:master-styles></office:document-styles>"#,
         w.common, master_auto.xml
     );
+    let creator = doc_creator(doc);
     let meta_xml = format!(
-        r#"{HEAD}<office:document-meta {NS}><office:meta><dc:title>{}</dc:title><meta:generator>Atrium Officina</meta:generator></office:meta></office:document-meta>"#,
-        esc(&doc.title)
+        r#"{HEAD}<office:document-meta {NS}><office:meta><dc:title>{}</dc:title><dc:creator>{}</dc:creator><meta:generator>Atrium Officina</meta:generator></office:meta></office:document-meta>"#,
+        esc(&doc.title),
+        esc(creator)
     );
 
     let mut manifest = format!(
@@ -1271,8 +1527,9 @@ pub fn write<O: Write>(doc: &Diagram, out: O) -> io::Result<O> {
     }
     manifest.push_str("</manifest:manifest>");
 
-    let mut z = ZipWriter::new(out);
-    // ODF 1.3 §3.3: `mimetype` MUST be the first entry, stored uncompressed.
+    let bounded = BoundedWriter::new(out, MAX_ODG_EXPORT_BYTES);
+    let mut z = ZipWriter::new(bounded);
+    // ODF 1.3 §3.3: `mimetype` MUST be the first entry, stored uncompressed (method 0, no extra fields).
     z.add_stored("mimetype", MIME_ODG.as_bytes())?;
     z.add("content.xml", content_xml.as_bytes())?;
     z.add("styles.xml", styles_xml.as_bytes())?;
@@ -1281,5 +1538,10 @@ pub fn write<O: Write>(doc: &Diagram, out: O) -> io::Result<O> {
     for (name, bytes, _) in &w.files {
         z.add_stored(name, bytes)?;
     }
-    z.finish()
+    Ok(z.finish()?.into_inner())
+}
+
+/// Convenience wrapper serializing `doc` into an in-memory `.odg` byte buffer.
+pub fn write_bytes(doc: &Diagram) -> Result<Vec<u8>, String> {
+    write(doc, Vec::new()).map_err(|e| e.to_string())
 }

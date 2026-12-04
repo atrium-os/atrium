@@ -9,7 +9,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use officina_diagram::geom::IDENTITY;
+use officina_diagram::geom::{apply, shape_to_parent, IDENTITY};
+use officina_diagram::hyperlinks::is_safe_external_url;
 use officina_diagram::model::*;
 use officina_diagram::units::{MM_PER_IN, PT_PER_IN};
 
@@ -971,6 +972,17 @@ impl<'a> OdgReader<'a> {
                 }
                 Node::El(k) => match k.name.as_str() {
                     "text:span" | "text:a" => {
+                        if k.name == "text:a" {
+                            if let Some(raw) = k.attr("xlink:href") {
+                                let trimmed = raw.trim();
+                                if !trimmed.is_empty() && !is_safe_external_url(trimmed) {
+                                    self.report.note(
+                                        Kind::Inert,
+                                        "disallowed ODG hyperlink scheme removed",
+                                    );
+                                }
+                            }
+                        }
                         let mut c_chain = self
                             .styles
                             .chain("text", k.attr("text:style-name"), &mut self.report);
@@ -1119,9 +1131,25 @@ impl<'a> OdgReader<'a> {
             return Err(OdgError::Limit("ODG page exceeds MAX_SHAPES_PER_PAGE".into()));
         }
 
-        // Hyperlink wrapper `<draw:a>`.
+        // Hyperlink wrapper `<draw:a>`: strictly allowlist `https://`, `http://`,
+        // and `mailto:`, neutralizing any other scheme with a fixed path-free
+        // `Kind::Inert` note and zero URL leakage.
         if e.name == "draw:a" {
-            let href = e.attr("xlink:href");
+            let child_link = match e.attr("xlink:href") {
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        inherited_link
+                    } else if is_safe_external_url(trimmed) {
+                        Some(trimmed)
+                    } else {
+                        self.report
+                            .note(Kind::Inert, "disallowed ODG hyperlink scheme removed");
+                        None
+                    }
+                }
+                None => inherited_link,
+            };
             let mut ids = Vec::new();
             for child in e.els() {
                 ids.extend(self.read_element(
@@ -1129,7 +1157,7 @@ impl<'a> OdgReader<'a> {
                     page,
                     xml_id_map,
                     pending_connects,
-                    href,
+                    child_link,
                     depth + 1,
                 )?);
             }
@@ -1150,26 +1178,47 @@ impl<'a> OdgReader<'a> {
                     page,
                     xml_id_map,
                     pending_connects,
-                    inherited_link,
+                    None,
                     depth + 1,
                 )?);
             }
             if child_ids.is_empty() {
                 return Ok(Vec::new());
             }
-            // Compute enclosing page-space bounding box of children.
+            // Compute enclosing page-space bounding box of children (including
+            // rotated 2D shapes and 1D connectors).
             let mut x0 = f64::INFINITY;
             let mut y0 = f64::INFINITY;
             let mut x1 = f64::NEG_INFINITY;
             let mut y1 = f64::NEG_INFINITY;
             for &cid in &child_ids {
                 if let Some(ch) = page.shape(cid) {
-                    let cx0 = ch.xform.pin_x - ch.xform.loc_pin_x;
-                    let cy0 = ch.xform.pin_y - ch.xform.loc_pin_y;
-                    x0 = x0.min(cx0);
-                    y0 = y0.min(cy0);
-                    x1 = x1.max(cx0 + ch.xform.width.abs());
-                    y1 = y1.max(cy0 + ch.xform.height.abs());
+                    if let Some(ref l) = ch.line_1d {
+                        x0 = x0.min(l.begin_x.min(l.end_x));
+                        y0 = y0.min(l.begin_y.min(l.end_y));
+                        x1 = x1.max(l.begin_x.max(l.end_x));
+                        y1 = y1.max(l.begin_y.max(l.end_y));
+                    } else if ch.xform.angle.abs() > 1e-6 {
+                        let xf = shape_to_parent(&ch.xform);
+                        let w = ch.xform.width.abs();
+                        let h = ch.xform.height.abs();
+                        for (lx, ly) in [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)] {
+                            let (px, py) = apply(&xf, lx, ly);
+                            if px.is_finite() && py.is_finite() {
+                                x0 = x0.min(px);
+                                y0 = y0.min(py);
+                                x1 = x1.max(px);
+                                y1 = y1.max(py);
+                            }
+                        }
+                    } else {
+                        let cx0 = ch.xform.pin_x - ch.xform.loc_pin_x;
+                        let cy0 = ch.xform.pin_y - ch.xform.loc_pin_y;
+                        x0 = x0.min(cx0);
+                        y0 = y0.min(cy0);
+                        x1 = x1.max(cx0 + ch.xform.width.abs());
+                        y1 = y1.max(cy0 + ch.xform.height.abs());
+                    }
                 }
             }
             if !x0.is_finite() || !y0.is_finite() {
@@ -1198,8 +1247,8 @@ impl<'a> OdgReader<'a> {
             grp.geoms.clear();
             grp.style = ShapeStyle::default();
             grp.children = child_ids;
-            if let Some(n) = e.attr("draw:name").filter(|s| !s.is_empty()) {
-                grp.name = truncate_str(n, MAX_NAME_BYTES);
+            if let Some(n) = element_name(e) {
+                grp.name = n;
             }
             attach_layer(&mut grp, page, e.attr("draw:layer"));
             attach_hyperlink(&mut grp, inherited_link);
@@ -1225,8 +1274,8 @@ impl<'a> OdgReader<'a> {
         let Some(mut sh) = shape_opt else {
             return Ok(Vec::new());
         };
-        if let Some(n) = e.attr("draw:name").filter(|s| !s.is_empty()) {
-            sh.name = truncate_str(n, MAX_NAME_BYTES);
+        if let Some(n) = element_name(e) {
+            sh.name = n;
         }
         attach_layer(&mut sh, page, e.attr("draw:layer"));
         attach_hyperlink(&mut sh, inherited_link);
@@ -1581,37 +1630,20 @@ impl<'a> OdgReader<'a> {
         let Some(ls) = master_styles.and_then(|m| m.child("draw:layer-set")) else {
             return Ok(());
         };
-        for l in ls.children("draw:layer") {
-            let Some(name) = l.attr("draw:name").filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            if self.layer_templates.len() >= MAX_LAYERS {
-                return Err(OdgError::Limit("ODG exceeds MAX_LAYERS".into()));
-            }
-            let disp = l.attr("draw:display").unwrap_or("always");
-            let visible = matches!(disp, "always" | "screen");
-            let print = matches!(disp, "always" | "printer");
-            let lock = l.attr("draw:protected") == Some("true");
-            let id = self.layer_templates.len() as LayerId;
-            self.layer_templates.push(Layer {
-                id,
-                name: truncate_str(name, MAX_NAME_BYTES),
-                color: None,
-                visible,
-                print,
-                active: id == 0,
-                lock,
-                snap: true,
-                glue: true,
-            });
-        }
-        Ok(())
+        parse_layer_set_into(ls, &mut self.layer_templates)
     }
 
     fn read_page_shapes(&mut self, container: &El, page: &mut Page) -> Result<(), OdgError> {
+        // Also accept page-local `<draw:layer-set>` elements per ODF 1.3 §10.2.2.
+        if let Some(ls) = container.child("draw:layer-set") {
+            parse_layer_set_into(ls, &mut page.layers)?;
+        }
         let mut xml_id_map: HashMap<String, ShapeId> = HashMap::new();
         let mut pending_connects: Vec<PendingConnect> = Vec::new();
         for child in container.els() {
+            if child.name == "draw:layer-set" {
+                continue;
+            }
             self.read_element(child, page, &mut xml_id_map, &mut pending_connects, None, 0)?;
         }
         for pc in pending_connects {
@@ -1658,23 +1690,84 @@ impl<'a> OdgReader<'a> {
     }
 }
 
-fn attach_layer(sh: &mut Shape, page: &Page, layer_name: Option<&str>) {
+fn parse_layer_set_into(ls: &El, layers: &mut Vec<Layer>) -> Result<(), OdgError> {
+    for l in ls.children("draw:layer") {
+        let Some(name) = l.attr("draw:name").filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let trunc = truncate_str(name, MAX_NAME_BYTES);
+        let disp = l.attr("draw:display").unwrap_or("always");
+        let visible = matches!(disp, "always" | "screen");
+        let print = matches!(disp, "always" | "printer");
+        let lock = l.attr("draw:protected") == Some("true");
+        if let Some(existing) = layers.iter_mut().find(|x| x.name == trunc) {
+            existing.visible = visible;
+            existing.print = print;
+            existing.lock = lock;
+            continue;
+        }
+        if layers.len() >= MAX_LAYERS {
+            return Err(OdgError::Limit("ODG exceeds MAX_LAYERS".into()));
+        }
+        let id = layers.len() as LayerId;
+        layers.push(Layer {
+            id,
+            name: trunc,
+            color: None,
+            visible,
+            print,
+            active: id == 0,
+            lock,
+            snap: true,
+            glue: true,
+        });
+    }
+    Ok(())
+}
+
+fn element_name(e: &El) -> Option<String> {
+    if let Some(n) = e.attr("draw:name").filter(|s| !s.is_empty()) {
+        return Some(truncate_str(n, MAX_NAME_BYTES));
+    }
+    e.child("svg:title")
+        .map(El::text)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_str(&s, MAX_NAME_BYTES))
+}
+
+fn attach_layer(sh: &mut Shape, page: &mut Page, layer_name: Option<&str>) {
     let Some(name) = layer_name.filter(|s| !s.is_empty()) else {
         return;
     };
-    if let Some(l) = page.layers.iter().find(|l| l.name == name) {
+    let trunc = truncate_str(name, MAX_NAME_BYTES);
+    if let Some(l) = page.layers.iter().find(|l| l.name == trunc) {
         sh.layer_members = vec![l.id];
+    } else if page.layers.len() < MAX_LAYERS {
+        let id = page.layers.len() as LayerId;
+        page.layers.push(Layer {
+            id,
+            name: trunc,
+            color: None,
+            visible: true,
+            print: true,
+            active: id == 0,
+            lock: false,
+            snap: true,
+            glue: true,
+        });
+        sh.layer_members = vec![id];
     }
 }
 
 fn attach_hyperlink(sh: &mut Shape, href: Option<&str>) {
-    let Some(addr) = href.filter(|s| !s.is_empty()) else {
+    let Some(addr) = href.map(str::trim).filter(|s| is_safe_external_url(s)) else {
         return;
     };
     sh.hyperlinks.push(Hyperlink {
         name: "Link1".into(),
         description: String::new(),
-        address: truncate_str(addr, MAX_NAME_BYTES),
+        address: addr.to_string(),
         sub_address: String::new(),
         new_window: true,
     });
@@ -2013,5 +2106,208 @@ mod tests {
         assert!((s1.xform.width - 2.5).abs() < 1e-2);
         assert!((s1.xform.height - 1.25).abs() < 1e-2);
         assert!(matches!(s1.style.fill, Some(Fill::Linear { .. })));
+    }
+
+    #[test]
+    fn writer_zip_mimetype_uncompressed_first_and_manifest_complete() {
+        let mut doc = Diagram::new();
+        doc.title = "ZIP Spec Check".into();
+        doc.comment_authors.push(CommentAuthor {
+            id: 1,
+            name: "Alice <Author>".into(),
+            initials: "AA".into(),
+        });
+        let png_1x1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+            0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00,
+            0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+            0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00,
+            0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let mid = doc.add_media("image/png", png_1x1.to_vec(), 1, 1).unwrap();
+        let mut img = Shape::new_rect(10, 1.0, 1.0, 2.0, 2.0);
+        img.name = "Logo".into();
+        img.kind = ShapeKind::Foreign { media: Some(mid) };
+        doc.pages[0].add_shape(img);
+
+        let bytes = odg::write_bytes(&doc).unwrap();
+        // Raw ZIP local file header check per ODF 1.3 §3.3:
+        // method == 0, extra_len == 0, name == "mimetype", body == MIME_ODG at offset 38.
+        assert_eq!(&bytes[0..4], b"PK\x03\x04");
+        assert_eq!(u16::from_le_bytes([bytes[8], bytes[9]]), 0);
+        assert_eq!(u16::from_le_bytes([bytes[26], bytes[27]]), 8);
+        assert_eq!(u16::from_le_bytes([bytes[28], bytes[29]]), 0);
+        assert_eq!(&bytes[30..38], b"mimetype");
+        assert_eq!(&bytes[38..38 + MIME_ODG.len()], MIME_ODG.as_bytes());
+
+        let arch = Archive::open(&bytes).unwrap();
+        assert_eq!(arch.entries[0].name, "mimetype");
+        assert_eq!(arch.entries[0].compressed, MIME_ODG.len() as u64);
+        assert_eq!(arch.entries[0].size, MIME_ODG.len() as u64);
+
+        let manifest = String::from_utf8(arch.read_name("META-INF/manifest.xml").unwrap().unwrap()).unwrap();
+        assert!(manifest.contains(r#"manifest:full-path="/""#));
+        assert!(manifest.contains(r#"manifest:full-path="content.xml""#));
+        assert!(manifest.contains(r#"manifest:full-path="styles.xml""#));
+        assert!(manifest.contains(r#"manifest:full-path="meta.xml""#));
+        assert!(manifest.contains(&format!("Pictures/media{mid}.png")));
+
+        let meta = String::from_utf8(arch.read_name("meta.xml").unwrap().unwrap()).unwrap();
+        assert!(meta.contains("<dc:title>ZIP Spec Check</dc:title>"));
+        assert!(meta.contains("<dc:creator>Alice &lt;Author&gt;</dc:creator>"));
+    }
+
+    #[test]
+    fn hostile_hyperlinks_refused_in_reader_and_writer_with_zero_leak() {
+        let mut z = crate::zip::ZipWriter::new(Vec::new());
+        z.add_stored("mimetype", MIME_ODG.as_bytes()).unwrap();
+        let content = br#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" xmlns:xlink="http://www.w3.org/1999/xlink">
+  <office:body><office:drawing><draw:page draw:name="Links">
+    <draw:a xlink:type="simple" xlink:href="javascript:alert(1)">
+      <draw:rect draw:name="EvilJs" svg:x="1cm" svg:y="1cm" svg:width="2cm" svg:height="1cm"><text:p>JS</text:p></draw:rect>
+    </draw:a>
+    <draw:a xlink:type="simple" xlink:href="file:///etc/passwd">
+      <draw:rect draw:name="EvilFile" svg:x="4cm" svg:y="1cm" svg:width="2cm" svg:height="1cm"><text:p>File</text:p></draw:rect>
+    </draw:a>
+    <draw:a xlink:type="simple" xlink:href="data:text/html,&lt;script&gt;pwn()&lt;/script&gt;">
+      <draw:rect draw:name="EvilData" svg:x="7cm" svg:y="1cm" svg:width="2cm" svg:height="1cm"><text:p>Data</text:p></draw:rect>
+    </draw:a>
+    <draw:a xlink:type="simple" xlink:href="https://atrium.example/docs">
+      <draw:rect draw:name="SafeHttps" svg:x="1cm" svg:y="3cm" svg:width="2cm" svg:height="1cm">
+        <text:p><text:a xlink:href="javascript:inline_xss()">Docs</text:a></text:p>
+      </draw:rect>
+    </draw:a>
+  </draw:page></office:drawing></office:body>
+</office:document-content>"#;
+        z.add("content.xml", content).unwrap();
+        let pkg = z.finish().unwrap();
+
+        let (doc, loaded) = odg::read(&pkg).unwrap();
+        let p = &doc.pages[0];
+        for evil_name in ["EvilJs", "EvilFile", "EvilData"] {
+            let sh = p.shapes.iter().find(|s| s.name == evil_name).unwrap();
+            assert!(sh.hyperlinks.is_empty(), "{evil_name} retained hyperlink: {:?}", sh.hyperlinks);
+        }
+        let safe = p.shapes.iter().find(|s| s.name == "SafeHttps").unwrap();
+        assert_eq!(safe.hyperlinks.len(), 1);
+        assert_eq!(safe.hyperlinks[0].address, "https://atrium.example/docs");
+
+        let lines = loaded.report.lines();
+        assert!(lines.iter().any(|l| l.starts_with("inert\t4\t") && l.contains("disallowed ODG hyperlink scheme removed")), "{lines:?}");
+        for forbidden in ["javascript:", "alert(1)", "file://", "/etc/passwd", "data:text/html", "pwn()", "inline_xss"] {
+            assert!(!lines.iter().any(|l| l.contains(forbidden)), "leaked {forbidden} in {lines:?}");
+        }
+
+        // Writer must also refuse hostile links and emit only safe allowlisted schemes.
+        let mut out_doc = Diagram::new();
+        let mut s = Shape::new_rect(10, 1.0, 1.0, 2.0, 1.0);
+        s.name = "MixedLinks".into();
+        s.hyperlinks.push(Hyperlink {
+            name: "Bad1".into(),
+            description: String::new(),
+            address: "javascript:alert(99)".into(),
+            sub_address: String::new(),
+            new_window: true,
+        });
+        s.hyperlinks.push(Hyperlink {
+            name: "Bad2".into(),
+            description: String::new(),
+            address: "file:///etc/shadow".into(),
+            sub_address: String::new(),
+            new_window: true,
+        });
+        s.hyperlinks.push(Hyperlink {
+            name: "Good".into(),
+            description: String::new(),
+            address: "mailto:ops@atrium.example".into(),
+            sub_address: String::new(),
+            new_window: true,
+        });
+        out_doc.pages[0].add_shape(s);
+        let odg_bytes = odg::write_bytes(&out_doc).unwrap();
+        let arch = Archive::open(&odg_bytes).unwrap();
+        let xml = String::from_utf8(arch.read_name("content.xml").unwrap().unwrap()).unwrap();
+        assert!(!xml.contains("javascript:"));
+        assert!(!xml.contains("file://"));
+        assert!(!xml.contains("/etc/shadow"));
+        assert!(xml.contains(r#"xlink:href="mailto:ops@atrium.example""#));
+    }
+
+    #[test]
+    fn writer_sanitizes_extreme_floats_and_xml_injection_and_enforces_size_limit() {
+        let mut doc = Diagram::new();
+        doc.title = "Title ]]> <script>alert(1)</script>\x00\x07".into();
+        let mut p = Page::new(1, "Page ]]> <tag>\x1b");
+        p.width_in = f64::NAN;
+        p.height_in = 1e303;
+        p.layers.push(Layer {
+            id: 0,
+            name: "Layer & <bad> ]]>".into(),
+            visible: true,
+            print: true,
+            ..Default::default()
+        });
+        let mut s = Shape::new_rect(10, f64::NAN, f64::INFINITY, 1e303, f64::NEG_INFINITY);
+        s.xform.angle = f64::NAN;
+        s.xform.loc_pin_x = 1e303;
+        s.xform.loc_pin_y = f64::NEG_INFINITY;
+        s.name = "Box ]]> <script>x</script>\x00".into();
+        s.layer_members = vec![0];
+        s.style.fill = Some(Fill::Linear {
+            stops: vec![
+                GradientStop { pos: f32::NAN, color: Color::rgb(10, 20, 30) },
+                GradientStop { pos: f32::INFINITY, color: Color::rgb(40, 50, 60) },
+            ],
+            angle_deg: f64::INFINITY,
+        });
+        s.style.stroke = Some(Stroke {
+            color: Some(Color::rgb(0, 0, 0)),
+            width_pt: 1e303,
+            rounding_in: f64::NAN,
+            ..Default::default()
+        });
+        s.style.shadow = Some(Shadow {
+            color: Color::rgb(0, 0, 0),
+            offset_x_in: f64::NAN,
+            offset_y_in: 1e303,
+            blur_pt: f64::INFINITY,
+            opacity: f32::NAN,
+        });
+        s.text = ShapeText::plain("Body ]]> <script>evil()</script>\x00\x0b");
+        p.add_shape(s);
+        doc.pages = vec![p];
+
+        let bytes = odg::write_bytes(&doc).unwrap();
+        let arch = Archive::open(&bytes).unwrap();
+        for part in ["content.xml", "styles.xml", "meta.xml", "META-INF/manifest.xml"] {
+            let xml = String::from_utf8(arch.read_name(part).unwrap().unwrap()).unwrap();
+            assert!(!xml.contains("NaN"), "{part} contained NaN: {xml}");
+            assert!(!xml.contains("infcm") && !xml.contains("infpt") && !xml.contains("Inf"), "{part} contained Inf: {xml}");
+            assert!(!xml.contains("]]>"), "{part} contained raw ]]>");
+            assert!(!xml.contains("<script>"), "{part} contained raw <script>");
+            assert!(!xml.bytes().any(|b| b == 0 || b == 7 || b == 0x0b || b == 0x1b), "{part} contained control byte");
+        }
+        // Must parse back cleanly through odg::read.
+        let (rt, _) = odg::read(&bytes).unwrap();
+        assert_eq!(rt.pages.len(), 1);
+        assert_eq!(rt.pages[0].shapes.len(), 1);
+        let rs = &rt.pages[0].shapes[0];
+        assert!(rs.xform.pin_x.is_finite() && rs.xform.pin_y.is_finite());
+        assert!(rs.xform.width.is_finite() && rs.xform.height.is_finite());
+        assert!(rs.xform.angle.is_finite());
+
+        // Enforce MAX_ODG_EXPORT_BYTES (32 MiB) when embedded media exceeds limit.
+        let mut big = Diagram::new();
+        let m1 = big.add_media("image/png", vec![0xAA; 16 << 20], 100, 100).unwrap();
+        let m2 = big.add_media("image/png", vec![0xBB; 16 << 20], 100, 100).unwrap();
+        let m3 = big.add_media("image/png", vec![0xCC; 1 << 20], 100, 100).unwrap();
+        for (i, mid) in [m1, m2, m3].into_iter().enumerate() {
+            let mut sh = Shape::new_rect(10 + i as u32, 1.0, 1.0, 2.0, 2.0);
+            sh.kind = ShapeKind::Foreign { media: Some(mid) };
+            big.pages[0].add_shape(sh);
+        }
+        assert!(odg::write_bytes(&big).is_err());
     }
 }
