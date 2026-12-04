@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use opifex::proto::{Described, Request, Response};
+use opifex::proto::{Request, Response};
 use opifex_sheet::sheet::{Adding, Outcome, Sheet};
 use opifex_sheet::{Answer, Ask, MAX_LINE};
 
@@ -251,12 +251,15 @@ fn show(mut s: Sheet) -> Result<Outcome, String> {
     let lines = s.lines().len() + 1;
     let fresco = fresco_client::default_socket_path();
     let mut win = Connection::connect(&fresco).map_err(|e| format!("frescod ({}): {e}", fresco.display()))?;
-    let text = win.appearance().map(|a| a.text_scale()).unwrap_or(1.0);
+    let appearance = win.appearance().ok();
+    let text = appearance.map(|a| a.text_scale()).unwrap_or(1.0);
+    let mut theme = appearance.map(|a| view::theme_for_scheme(a.scheme)).unwrap_or(pergola::theme::Semantic::LIGHT);
     let (w, h) = view::size(lines, text);
     let hints = WindowHints { role: Some(WmRole::Dialog), server_decorations: Some(false), min_size: Some((w.ceil() as u32, h.ceil() as u32)), ..Default::default() };
     let id = win.window_create(w.ceil() as u32, h.ceil() as u32, s.window_title(), hints).map_err(|e| format!("frescod: {e}"))?;
     win.set_default_window(id as u16);
     let font = view::Font::open(&mut win);
+    let icon_font = view::open_icon_font(&mut win);
     let (mut size, mut k) = ((w, h), win.window_scale(id));
     if font.id == 0 { return Err("install sheet font unavailable".into()); }
     let runtime_pages = !s.app.runtime_updates.is_empty();
@@ -289,10 +292,10 @@ fn show(mut s: Sheet) -> Result<Outcome, String> {
                 page_commit = scene_commit;
                 input.submitted(|| {
                     win.window_guard(id,None)?;
-                    view::draw(&mut win, font, &s, lines, size.0, size.1, k, text)?;
+                    view::draw(&mut win, font, icon_font, theme, &s, lines, size.0, size.1, k, text)?;
                     guard(&mut win,size,k)
                 })
-            } else { view::draw(&mut win, font, &s, lines, size.0, size.1, k, text) };
+            } else { view::draw(&mut win, font, icon_font, theme, &s, lines, size.0, size.1, k, text) };
             if let Err(e) = result { return Err(format!("install sheet presentation: {e}")); }
         }
         loop {
@@ -317,6 +320,15 @@ fn show(mut s: Sheet) -> Result<Outcome, String> {
                     }
                     input = PageInput::NeedsDraw;
                     Do::Redraw
+                }
+                Event::Appearance(a) => {
+                    let next = view::theme_for_scheme(a.scheme);
+                    if next != theme {
+                        theme = next;
+                        Do::Redraw
+                    } else {
+                        Do::Nothing
+                    }
                 }
                 Event::Key { window_id, hid_usage, pressed: true, repeat: false, activation, .. } if window_id == id => input.accept(|| s.key(Key::from_hid(hid_usage), activation)),
                 Event::PointerButton { window_id, x, y, pressed: true, activation, .. } if window_id == id => match view::hit(lines, size.0, text, x, y) {
@@ -465,6 +477,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use opifex::proto::Described;
 
     /// A stand-in opifexd: answers each request in turn with `answers`, and
     /// gives back what it was asked.
