@@ -22,11 +22,16 @@
 //!   [`StatusToggle`].
 //! - [`command_palette`]: [`CommandPalette`], [`CommandPaletteState`],
 //!   [`PaletteEntry`], [`palette_trigger_hit`], and [`fuzzy_score`].
+//! - [`wizard`]: [`StepRail`], [`StepRailState`], [`StepItem`], [`StepState`],
+//!   [`HardwareCheckRow`], [`HardwareStatus`], [`PartitionBar`],
+//!   [`PartitionSegment`], [`PartitionKind`], [`PartitionResizeConfig`],
+//!   [`RecoveryKeyCard`], [`RecoveryKeyCardState`], and [`RecoveryConfirmMode`].
 
 pub mod command_palette;
 pub mod header;
 pub mod inspector;
 pub mod status_bar;
+pub mod wizard;
 
 pub use command_palette::{
     fuzzy_score, palette_trigger_hit, CommandPalette, CommandPaletteState, PaletteEntry,
@@ -45,4 +50,12 @@ pub use inspector::{
 pub use status_bar::{
     StatusBar, StatusToggle, ZoomAction, ZoomState, ZoomStatusBar, DEFAULT_ZOOM_PRESETS,
     STATUS_BAR_COMPACT_H, STATUS_BAR_H,
+};
+pub use wizard::{
+    compute_segment_widths, format_bytes_binary, is_valid_crockford_6x5, normalize_crockford,
+    split_recovery_groups, HardwareCheckRow, HardwareStatus, PartitionBar, PartitionKind,
+    PartitionResizeConfig, PartitionSegment, RecoveryConfirmMode, RecoveryKeyCard,
+    RecoveryKeyCardState, StepItem, StepRail, StepRailState, StepState, HARDWARE_ROW_H,
+    PARTITION_BAR_H, PARTITION_MIN_SLIVER_PX, STEP_RAIL_COMPACT_WIDTH, STEP_RAIL_ROW_H,
+    STEP_RAIL_WIDTH,
 };

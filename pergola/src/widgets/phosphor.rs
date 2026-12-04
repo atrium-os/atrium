@@ -344,6 +344,13 @@ pub const COMMAND: char = '\u{e1c4}';
 pub const SQUARE: char = '\u{e45e}';
 pub const CERTIFICATE: char = '\u{e766}';
 
+// Conditor installer & OOBE wizard icons (docs/spec/conditor.md §7.4).
+pub const KEYBOARD: char = '\u{e2d8}';
+pub const MOUSE_SIMPLE: char = '\u{e644}';
+pub const POWER: char = '\u{e3da}';
+pub const BATTERY_HIGH: char = '\u{e0c2}';
+pub const DISC: char = '\u{e564}';
+
 /// Every Phosphor Regular icon exported by this module, verified by unit tests
 /// against `fonts/phosphor/Phosphor.ttf`'s `cmap` table.
 pub const ALL: &[(&str, char)] = &[
@@ -653,6 +660,11 @@ pub const ALL: &[(&str, char)] = &[
     ("COMMAND", COMMAND),
     ("SQUARE", SQUARE),
     ("CERTIFICATE", CERTIFICATE),
+    ("KEYBOARD", KEYBOARD),
+    ("MOUSE_SIMPLE", MOUSE_SIMPLE),
+    ("POWER", POWER),
+    ("BATTERY_HIGH", BATTERY_HIGH),
+    ("DISC", DISC),
 ];
 
 #[cfg(test)]
@@ -670,7 +682,7 @@ mod tests {
             .expect("Phosphor.ttf must parse as a valid font");
         let cmap = font.charmap();
 
-        assert!(ALL.len() >= 306, "expected expanded desktop icon set, got {}", ALL.len());
+        assert!(ALL.len() >= 311, "expected expanded desktop icon set, got {}", ALL.len());
 
         let mut seen_cps: HashMap<char, &str> = HashMap::new();
         let mut seen_names: HashMap<&str, char> = HashMap::new();

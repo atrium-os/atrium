@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 publish = false
-description = "Shared Atrium OS desktop app chrome: AppMark, HeaderBar, CapsuleTabs, QuickAccessBar, PrimaryCta, InspectorShell, StatusBar, ZoomStatusBar, and CommandPalette."
+description = "Shared Atrium OS desktop app chrome: AppMark, HeaderBar, CapsuleTabs, QuickAccessBar, PrimaryCta, InspectorShell, StatusBar, ZoomStatusBar, CommandPalette, and Wizard widgets."
 
 [lib]
 name = "atrium_chrome"
