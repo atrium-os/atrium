@@ -10,7 +10,7 @@
 //! `CURIA_BT_SOCK` (vinculumd's control socket,
 //! /atrium/sockets/bluetooth-control/control.sock),
 //! `CURIA_PRINT_SOCK` (prelumd, /atrium/sockets/print/print.sock),
-//! `CURIA_SIZE` (960x720), `CURIA_SECS` (quit after, for checks).
+//! `CURIA_SIZE` (1280x720), `CURIA_SECS` (quit after, for checks).
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -18,11 +18,13 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use atrium_chrome::CommandPaletteState;
 use atrium_netconf::client::Client;
 use atrium_netconf::{Grant, Join};
 use curia::network::{Got, NetPage, Want};
 use curia::view::CuriaView;
 use pergola::embed::Embeds;
+use pergola::input::translate;
 use pergola::widgets::{CredentialField, CredentialState};
 use pergola::window::StepResult;
 use pergola::{App, Mutable, SizeSpec, Window, WindowDesc};
@@ -551,7 +553,7 @@ fn main() {
     let (w, h) = std::env::var("CURIA_SIZE")
         .ok()
         .and_then(|s| s.split_once('x').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))))
-        .unwrap_or((960, 720));
+        .unwrap_or((1280, 720));
     let mut win = match Window::open(&WindowDesc::new("Settings", SizeSpec::Fixed(w, h))) {
         Ok(w) => w,
         Err(e) => {
@@ -608,7 +610,9 @@ fn main() {
     let secure_boot = Mutable::with_dirty(curia::secure_boot::SecureBootSection::new(), dirty.clone());
     let (sb_tx, sb_rx) = channel::<Result<Result<curia::secure_boot::SecureBootStatus, String>, Result<String, String>>>();
     let mut next_sb = Instant::now();
-    let view = CuriaView { updates: updates.clone(), updates_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), workspaces: workspaces.clone(), workspace_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), which: which.clone(), page: page.clone(), devs: devs.clone(), dev_scroll, secure_boot: secure_boot.clone(), sb_confirm: Mutable::with_dirty(Default::default(), dirty.clone()), disp: disp.clone(), disp_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), sound: sound.clone(), sound_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), apps: apps.clone(), apps_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), bt: bt.clone(), bt_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), bt_code: Mutable::with_dirty(Default::default(), dirty.clone()), persona_field: Mutable::with_dirty(Default::default(), dirty.clone()), persona_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), net_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), net_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), cred: cred.clone(), size: size.clone(), printers: printers.clone(), printers_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), printer_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), vpn: vpn.clone(), vpn_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), vpn_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), vpn_cred: vcred.clone() };
+    let palette = CommandPaletteState::with_dirty(dirty.clone());
+    let view = CuriaView { updates: updates.clone(), updates_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), workspaces: workspaces.clone(), workspace_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), which: which.clone(), page: page.clone(), devs: devs.clone(), dev_scroll, secure_boot: secure_boot.clone(), sb_confirm: Mutable::with_dirty(Default::default(), dirty.clone()), disp: disp.clone(), disp_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), sound: sound.clone(), sound_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), apps: apps.clone(), apps_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), bt: bt.clone(), bt_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), bt_code: Mutable::with_dirty(Default::default(), dirty.clone()), persona_field: Mutable::with_dirty(Default::default(), dirty.clone()), persona_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), net_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), net_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), cred: cred.clone(), size: size.clone(), printers: printers.clone(), printers_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), printer_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), vpn: vpn.clone(), vpn_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), vpn_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), vpn_cred: vcred.clone(), palette };
+    let view_keys = view.clone();
     let (ptx, prx) = channel();
     let refreshing = Arc::new(AtomicBool::new(false));
     let mut next_disp = Instant::now();
@@ -649,8 +653,16 @@ fn main() {
     let scanning = Arc::new(AtomicBool::new(false));
     let until = std::env::var("CURIA_SECS").ok().and_then(|s| s.parse::<u64>().ok()).map(|s| Instant::now() + Duration::from_secs(s));
     let mut next_scan = Instant::now() + Duration::from_secs(15);
+    let win_id = win.id();
     loop {
-        match win.step(&mut app, Some(Duration::from_millis(100))) {
+        match win.step_with(&mut app, Some(Duration::from_millis(100)), |ev| {
+            match ev {
+                fresco_client::Event::Key { window_id, .. } if *window_id == win_id => {
+                    translate(ev).is_some_and(|pev| view_keys.take_key(&pev))
+                }
+                _ => false,
+            }
+        }) {
             Ok(StepResult::Closed) => break,
             Ok(_) => {}
             Err(e) => {

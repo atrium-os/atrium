@@ -17,7 +17,7 @@ use pergola::widgets::{phosphor as ph, ScrollView};
 use pergola::Mutable;
 use prelum_proto::print::{client::Client, Add, Ended, Nearby, Phase, Printer, Rename, Share};
 
-use crate::view::{button, em, icon, rect, text, width, CuriaView, Look};
+use crate::view::{button, card, em, icon, text, width, CuriaView, Look};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Want {
@@ -273,13 +273,13 @@ pub const SLOT: f32 = 120.0;
 impl CuriaView {
     /// The Printers page. Each saved printer is a card: its name, whose it
     /// is and how it is, and Identify, Rename, Share, Remove in fixed slots
-    /// (Remove asks again in the same place).
-    pub(crate) fn printers(&self, ctx: &mut Ctx, x0: f32, pw: f32, h: f32) {
+    /// (Remove asks again in the same place). At most 1 `accent_fill` CTA.
+    pub(crate) fn printers(&self, ctx: &mut Ctx, x0: f32, pw: f32, y0: f32, y_end: f32) {
         let p = self.printers.get_cloned();
         let t = ctx.theme;
-        let y = em(20.0);
-        text(ctx, x0, y + em(16.0), "Printers", type_size::XL, Weight::Semibold, t.text_primary());
-        let top = y + em(48.0);
+        let y = y0 + em(18.0);
+        text(ctx, x0, y + em(12.0), "Printers", type_size::MD, Weight::Semibold, t.text_primary());
+        let top = y + em(36.0);
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let page = self.printers.clone();
         let (rename_field, add_field) = (self.printer_fields[0].clone(), self.printer_fields[1].clone());
@@ -292,13 +292,14 @@ impl CuriaView {
             match (&p.note, p.busy) {
                 (_, true) => {
                     text(ctx, 0.0, y + em(12.0), "Working…", type_size::SM, Weight::Regular, t.text_tertiary());
+                    y += em(28.0);
                 }
                 (Some((failed, m)), _) => {
                     text(ctx, 0.0, y + em(12.0), m, type_size::SM, Weight::Regular, if *failed { t.danger_fg() } else { t.text_secondary() });
+                    y += em(28.0);
                 }
                 _ => {}
             }
-            y += em(28.0);
             let list = match &p.printers {
                 None => {
                     text(ctx, 0.0, y + em(10.0), "Asking for your printers…", type_size::SM, Weight::Regular, t.text_tertiary());
@@ -317,15 +318,16 @@ impl CuriaView {
             if list.is_empty() {
                 y += em(28.0);
             }
+            let mut inline_primary = false;
             for pr in &list {
                 let renaming = p.renaming == Some(pr.id);
                 let sharing = !pr.shared && p.confirm_share == Some(pr.id);
                 let rh = em(if renaming || sharing { 136.0 } else { 96.0 });
-                rect(ctx, 0.0, y, pw, rh, t.bg_surface(), 8.0);
-                icon(ctx, em(16.0), y + em(14.0), ph::FILES, em(20.0), t.text_secondary());
-                text(ctx, em(48.0), y + em(24.0), &pr.name, type_size::MD, Weight::Medium, t.text_primary());
+                card(ctx, 0.0, y, pw, rh);
+                icon(ctx, em(16.0), y + em(16.0), ph::PRINTER, 16.0, t.text_secondary());
+                text(ctx, em(44.0), y + em(24.0), &pr.name, type_size::MD, Weight::Medium, t.text_primary());
                 let warn = pr.changed.is_some() || pr.state.is_none();
-                text(ctx, em(48.0), y + em(44.0), &describe(pr), type_size::SM, Weight::Regular, if warn { t.warning_fg() } else { t.text_secondary() });
+                text(ctx, em(44.0), y + em(44.0), &describe(pr), type_size::SM, Weight::Regular, if warn { t.warning_fg() } else { t.text_secondary() });
                 let by = y + em(56.0);
                 let id = pr.id;
                 let enabled = !p.busy;
@@ -340,7 +342,7 @@ impl CuriaView {
                     })
                 });
                 let (pg, shared) = (page.clone(), pr.shared);
-                button(ctx, em(16.0 + 2.0 * SLOT), by, if shared { "Stop sharing" } else { "Share…" }, Look::Secondary, enabled && !sharing, move || with_printers(&pg, |a| a.share(id, !shared)));
+                button(ctx, em(16.0 + 2.0 * SLOT), by, if shared { "Stop sharing" } else { "Share…" }, if shared { Look::Active } else { Look::Secondary }, enabled && !sharing, move || with_printers(&pg, |a| a.share(id, !shared)));
                 let pg = page.clone();
                 let confirm = p.confirm_remove == Some(id);
                 button(ctx, em(16.0 + 3.0 * SLOT), by, if confirm { "Remove" } else { "Remove…" }, if confirm { Look::Danger } else { Look::Secondary }, enabled, move || with_printers(&pg, |a| a.remove(id)));
@@ -351,7 +353,8 @@ impl CuriaView {
                 if sharing {
                     let fy = y + em(98.0);
                     let pg = page.clone();
-                    button(ctx, em(16.0), fy, "Share", Look::Primary, enabled, move || with_printers(&pg, |a| a.share(id, true)));
+                    let look = if !inline_primary { inline_primary = true; Look::Primary } else { Look::Secondary };
+                    button(ctx, em(16.0), fy, "Share", look, enabled, move || with_printers(&pg, |a| a.share(id, true)));
                     let pg = page.clone();
                     button(ctx, em(16.0 + SLOT), fy, "Cancel", Look::Ghost, enabled, move || with_printers(&pg, |a| a.confirm_share = None));
                     text(ctx, em(16.0 + 2.0 * SLOT), fy + em(15.0), "Confirm in Sigillum to share with every persona.", type_size::SM, Weight::Regular, t.text_secondary());
@@ -370,7 +373,8 @@ impl CuriaView {
                         })
                         .render(ctx);
                     let (pg, f) = (page.clone(), rename_field.clone());
-                    button(ctx, em(16.0 + 2.0 * SLOT + 8.0), fy + em(2.0), "Save", Look::Primary, true, move || {
+                    let look = if !inline_primary { inline_primary = true; Look::Primary } else { Look::Secondary };
+                    button(ctx, em(16.0 + 2.0 * SLOT + 8.0), fy + em(2.0), "Save", look, true, move || {
                         let v = f.get_cloned().text().to_string();
                         with_printers(&pg, |a| a.rename(id, &v));
                         f.set(Default::default());
@@ -383,8 +387,8 @@ impl CuriaView {
 
             // Add a printer: by address, or one found nearby.
             y += em(12.0);
-            text(ctx, 0.0, y + em(14.0), "Add a printer", type_size::LG, Weight::Semibold, t.text_primary());
-            y += em(36.0);
+            text(ctx, 0.0, y + em(12.0), "Add a printer", type_size::MD, Weight::Semibold, t.text_primary());
+            y += em(32.0);
             let (pg, f) = (page.clone(), add_field.clone());
             pergola::widgets::TextField::new(add_field.clone())
                 .placeholder("Address, like printer.local or ipps://10.0.0.5/ipp/print")
@@ -397,7 +401,7 @@ impl CuriaView {
                 })
                 .render(ctx);
             let (pg, f) = (page.clone(), add_field.clone());
-            button(ctx, em(3.0 * SLOT + 8.0), y + em(2.0), "Add", Look::Primary, !p.busy, move || {
+            button(ctx, em(3.0 * SLOT + 8.0), y + em(2.0), "Add", if inline_primary { Look::Secondary } else { Look::Primary }, !p.busy, move || {
                 let v = f.get_cloned().text().to_string();
                 with_printers(&pg, |a| a.add(&v));
                 f.set(Default::default());
@@ -434,8 +438,8 @@ impl CuriaView {
             }
 
             // History (§6.5): the last 30 days, newest first.
-            y += em(20.0);
-            text(ctx, 0.0, y + em(14.0), "History", type_size::LG, Weight::Semibold, t.text_primary());
+            y += em(18.0);
+            text(ctx, 0.0, y + em(12.0), "History", type_size::MD, Weight::Semibold, t.text_primary());
             let has = matches!(&p.history, Some(Ok(v)) if !v.is_empty());
             let pg = page.clone();
             let lab = if p.confirm_clear { "Clear all history" } else { "Clear history…" };
@@ -444,9 +448,9 @@ impl CuriaView {
                 let enabled = *enabled;
                 let pg = page.clone();
                 button(ctx, em(300.0), y, if enabled { "Printed notices: On" } else { "Printed notices: Off" },
-                    Look::Secondary, !p.busy, move || with_printers(&pg, |a| a.change(Want::SetPrintedNotice(!enabled))));
+                    if enabled { Look::Active } else { Look::Secondary }, !p.busy, move || with_printers(&pg, |a| a.change(Want::SetPrintedNotice(!enabled))));
             }
-            y += em(40.0);
+            y += em(38.0);
             text(ctx, 0.0, y + em(8.0), "Titles, printers and times for 30 days; never what was printed.", type_size::SM, Weight::Regular, t.text_tertiary());
             y += em(24.0);
             match &p.history {
@@ -478,7 +482,7 @@ impl CuriaView {
             }
             ctx.pop();
         });
-        ScrollView::new(self.printers_scroll.clone(), Rect::new(x0, top, pw, (h - top - em(8.0)).max(em(60.0))), content)
+        ScrollView::new(self.printers_scroll.clone(), Rect::new(x0, top, pw, (y_end - top - em(8.0)).max(em(60.0))), content)
             .key(97)
             .backdrop(t.bg_canvas())
             .emit(ctx);

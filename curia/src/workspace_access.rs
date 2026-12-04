@@ -10,7 +10,8 @@ use pergola::widgets::ScrollView;
 use pergola::Mutable;
 use portcullis_ipc::{Request, Response, WorkspaceCredential, WorkspaceCredentialKind, WorkspaceInfo};
 
-use crate::view::{button, em, text, width, CuriaView, Look};
+use crate::view::{button, card, em, icon, text, width, CuriaView, Look};
+use pergola::widgets::phosphor as ph;
 
 #[derive(Clone, Default)]
 pub struct Page {
@@ -63,6 +64,24 @@ impl Page {
 
     pub fn take_request(&mut self) -> Option<Request> { self.request.take() }
 
+    pub(crate) fn status_summary(&self) -> (String, bool) {
+        if let Some(error) = &self.error {
+            return (error.clone(), true);
+        }
+        if self.busy {
+            return ("portcullisd · Loading workspace access…".into(), false);
+        }
+        if let Some((workspace, persona)) = &self.selected {
+            let n = self.credentials.len();
+            let noun = if n == 1 { "credential" } else { "credentials" };
+            (format!("portcullisd · {workspace} ({persona}) · {n} {noun}"), false)
+        } else {
+            let n = self.workspaces.len();
+            let noun = if n == 1 { "workspace" } else { "workspaces" };
+            (format!("portcullisd · {n} {noun}"), false)
+        }
+    }
+
     pub fn apply(&mut self, reply: Result<Response, String>) {
         self.busy = false;
         match reply {
@@ -113,11 +132,12 @@ fn fit(value: &str, available: f32) -> String {
 }
 
 impl CuriaView {
-    pub(crate) fn workspace_credentials(&self, ctx: &mut Ctx, x: f32, w: f32, h: f32) {
+    pub(crate) fn workspace_credentials(&self, ctx: &mut Ctx, x: f32, w: f32, y0: f32, y_end: f32) {
         let t = ctx.theme;
         let state = self.workspaces.get_cloned();
-        text(ctx, x, em(36.0), "Workspace access", type_size::XL, Weight::Semibold, t.text_primary());
-        let mut top = em(68.0);
+        let mut top = y0 + em(18.0);
+        text(ctx, x, top + em(12.0), "Workspace access", type_size::MD, Weight::Semibold, t.text_primary());
+        top += em(36.0);
         if let Some((workspace, persona)) = &state.selected {
             let page = self.workspaces.clone();
             let scroll = self.workspace_scroll.clone();
@@ -167,37 +187,53 @@ impl CuriaView {
         let rows = if show_credentials { state.credentials.len() } else { state.workspaces.len() };
         let content = Draw(move |ctx: &mut Ctx| {
             let t = ctx.theme;
-            let height = rows as f32 * em(56.0);
+            let row_step = em(64.0);
+            let height = rows as f32 * row_step;
             let group = ctx.push(Node::stack(Axis::Vertical, Rect::new(0.0, 0.0, w, height), 0.0));
             ctx.set_flex(group, FlexStyle { free: true, ..FlexStyle::default() });
             if show_credentials {
                 for (index, credential) in state.credentials.iter().enumerate() {
-                    let y = index as f32 * em(56.0);
+                    let y = index as f32 * row_step;
+                    let rh = em(56.0);
+                    card(ctx, 0.0, y, w, rh);
                     let verb = if credential.granted { "Revoke" } else { "Grant" };
                     let kind = match credential.kind {
                         WorkspaceCredentialKind::SshKey => "SSH key",
                         WorkspaceCredentialKind::HttpsToken => "HTTPS token",
                     };
-                    let bx = w - width(verb, type_size::SM, Weight::Medium) - em(36.0);
-                    let label = fit(&credential.label, bx - em(12.0));
+                    icon(
+                        ctx,
+                        em(14.0),
+                        y + (rh - 16.0) / 2.0,
+                        ph::KEY,
+                        16.0,
+                        if credential.granted { t.accent_fg() } else { t.text_secondary() },
+                    );
+                    let bw = width(verb, type_size::SM, Weight::Medium) + em(24.0);
+                    let bx = w - bw - em(14.0);
+                    let label = fit(&credential.label, (bx - em(52.0)).max(em(80.0)));
                     let id = credential.id;
                     let short_id = id[..4].iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-                    text(ctx, 0.0, y + em(12.0), &label, type_size::MD, Weight::Medium, t.text_primary());
-                    text(ctx, 0.0, y + em(32.0), &format!("{kind} · {short_id}"), type_size::SM, Weight::Regular, t.text_secondary());
+                    text(ctx, em(40.0), y + em(19.0), &label, type_size::MD, Weight::Medium, t.text_primary());
+                    text(ctx, em(40.0), y + em(39.0), &format!("{kind} · {short_id}"), type_size::SM, Weight::Regular, t.text_secondary());
                     let (page, granted) = (page.clone(), !credential.granted);
-                    button(ctx, bx, y + em(4.0), verb, Look::Secondary, !state.busy, move || {
+                    button(ctx, bx, y + (rh - em(30.0)) / 2.0, verb, if credential.granted { Look::Active } else { Look::Secondary }, !state.busy, move || {
                         update(&page, |p| p.set_grant(id, granted));
                     });
                 }
             } else {
                 for (index, workspace) in state.workspaces.iter().enumerate() {
-                    let y = index as f32 * em(56.0);
-                    text(ctx, 0.0, y + em(12.0), &workspace.name, type_size::MD, Weight::Medium, t.text_primary());
-                    text(ctx, 0.0, y + em(32.0), &workspace.persona, type_size::SM, Weight::Regular, t.text_secondary());
+                    let y = index as f32 * row_step;
+                    let rh = em(56.0);
+                    card(ctx, 0.0, y, w, rh);
+                    icon(ctx, em(14.0), y + (rh - 16.0) / 2.0, ph::CUBE, 16.0, t.text_secondary());
+                    text(ctx, em(40.0), y + em(19.0), &workspace.name, type_size::MD, Weight::Medium, t.text_primary());
+                    text(ctx, em(40.0), y + em(39.0), &workspace.persona, type_size::SM, Weight::Regular, t.text_secondary());
                     let (page, scroll) = (page.clone(), scroll.clone());
                     let (name, persona) = (workspace.name.clone(), workspace.persona.clone());
-                    let bx = w - width("Credentials", type_size::SM, Weight::Medium) - em(36.0);
-                    button(ctx, bx, y + em(4.0), "Credentials", Look::Secondary, !state.busy, move || {
+                    let bw = width("Credentials", type_size::SM, Weight::Medium) + em(24.0);
+                    let bx = w - bw - em(14.0);
+                    button(ctx, bx, y + (rh - em(30.0)) / 2.0, "Credentials", Look::Secondary, !state.busy, move || {
                         update(&page, |p| p.select(name.clone(), persona.clone()));
                         scroll.set(Default::default());
                     });
@@ -205,7 +241,7 @@ impl CuriaView {
             }
             ctx.pop();
         });
-        ScrollView::new(self.workspace_scroll.clone(), Rect::new(x, top, w, (h - top - em(8.0)).max(0.0)), content)
+        ScrollView::new(self.workspace_scroll.clone(), Rect::new(x, top, w, (y_end - top - em(8.0)).max(0.0)), content)
             .backdrop(t.bg_canvas())
             .emit(ctx);
     }

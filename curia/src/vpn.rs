@@ -30,7 +30,7 @@ use pergola::widgets::{phosphor as ph, ScrollView};
 use pergola::{Color, Mutable};
 
 use crate::apps::persona_name;
-use crate::view::{button, em, icon, rect, text, CuriaView, Look};
+use crate::view::{button, card, em, icon, pill_check, text, CuriaView, Look};
 
 /// Where the system picker is drawn (over the whole window).
 pub const PICK_SLOT: pergola::slot::SlotKey = 0x5650_4e31;
@@ -749,18 +749,18 @@ pub fn work(w: Want, tx: Sender<Got>) {
 /// A gateway's form (or its single sign-on), under the tunnel's card;
 /// returns the y below it.
 #[allow(clippy::too_many_arguments)]
-fn signin_panel(ctx: &mut Ctx, page: &Mutable<VpnPage>, fields: &[Mutable<TextEdit>; 14], vcred: &pergola::widgets::CredentialField, p: &VpnPage, si: &SignIn, pw: f32, y0: f32) -> f32 {
+fn signin_panel(ctx: &mut Ctx, page: &Mutable<VpnPage>, fields: &[Mutable<TextEdit>; 14], vcred: &pergola::widgets::CredentialField, p: &VpnPage, si: &SignIn, pw: f32, y0: f32, allow_primary: bool) -> f32 {
     let t = ctx.theme;
     let mut y = y0;
     let f = match &si.ask {
         Ask::Sso { login, .. } => {
             let h = em(96.0);
-            rect(ctx, 0.0, y, pw, h, t.bg_surface(), 8.0);
+            card(ctx, 0.0, y, pw, h);
             text(ctx, em(16.0), y + em(22.0), &format!("{} signs in with your organization's account", si.name), type_size::MD, Weight::Medium, t.text_primary());
             let host = login.split('/').nth(2).unwrap_or(login);
             text(ctx, em(16.0), y + em(44.0), &format!("at {host}, in a sign-in window of its own"), type_size::SM, Weight::Regular, t.text_secondary());
             let pg = page.clone();
-            let w = button(ctx, em(16.0), y + em(56.0), "Sign in\u{2026}", Look::Primary, !p.busy, move || {
+            let w = button(ctx, em(16.0), y + em(56.0), "Sign in\u{2026}", if allow_primary { Look::Primary } else { Look::Secondary }, !p.busy, move || {
                 let token = pergola::clipboard::current_activation();
                 with_vpn(&pg, |a| a.sso_window(token))
             });
@@ -799,7 +799,7 @@ fn signin_panel(ctx: &mut Ctx, page: &Mutable<VpnPage>, fields: &[Mutable<TextEd
         }
     }).sum();
     let h = em(36.0) + em(18.0) * (msg.len() + banner.len()) as f32 + if f.error.is_empty() { 0.0 } else { em(22.0) } + fh + em(52.0) + if si.has_password() { em(32.0) } else { 0.0 };
-    rect(ctx, 0.0, y, pw, h, t.bg_surface(), 8.0);
+    card(ctx, 0.0, y, pw, h);
     let title = if f.title.trim().is_empty() { format!("Sign in to {}", si.name) } else { format!("{}: {}", si.name, f.title.trim()) };
     text(ctx, em(16.0), y + em(22.0), &title, type_size::MD, Weight::Medium, t.text_primary());
     y += em(36.0);
@@ -841,8 +841,7 @@ fn signin_panel(ctx: &mut Ctx, page: &Mutable<VpnPage>, fields: &[Mutable<TextEd
                 for (choice, (_, label)) in fl.choices.iter().enumerate() {
                     let on = si.chosen.get(i).copied() == Some(choice);
                     let pg = page.clone();
-                    button(ctx, fx, y + em(2.0), label, if on { Look::Primary } else { Look::Secondary },
-                        !p.busy, move || with_vpn(&pg, |a| a.choose(i, choice)));
+                    pill_check(ctx, fx, y + em(2.0), label, on, !p.busy, move || with_vpn(&pg, |a| a.choose(i, choice)));
                     y += em(34.0);
                 }
                 if fl.choices.is_empty() {
@@ -854,7 +853,7 @@ fn signin_panel(ctx: &mut Ctx, page: &Mutable<VpnPage>, fields: &[Mutable<TextEd
                 for (c, (_, cl)) in fl.choices.iter().enumerate().take(6) {
                     let on = si.chosen.get(i).copied() == Some(c);
                     let pg = page.clone();
-                    bx += button(ctx, bx, y + em(2.0), &format!("{}{}", cl, if on { " \u{2713}" } else { "" }), if on { Look::Primary } else { Look::Secondary }, !p.busy, move || with_vpn(&pg, |a| a.choose(i, c))) + em(8.0);
+                    bx += pill_check(ctx, bx, y + em(2.0), cl, on, !p.busy, move || with_vpn(&pg, |a| a.choose(i, c))) + em(8.0);
                 }
                 y += em(48.0);
             }
@@ -868,7 +867,7 @@ fn signin_panel(ctx: &mut Ctx, page: &Mutable<VpnPage>, fields: &[Mutable<TextEd
     let ready = !p.busy && p.armed.is_none();
     let (pg, fs, n) = (page.clone(), fields.clone(), f.fields.iter().filter(|x| x.kind == FieldKind::Text).count().min(MAX_TEXTS));
     let hip_choice = p.hip_choice().map(str::to_owned);
-    let w = button(ctx, fx, y + em(8.0), if p.armed.is_some() { "Signing in…" } else if reviewing_hip { "Send device report" } else if choosing_gateway { "Connect" } else { "Sign in" }, Look::Primary, ready, move || {
+    let w = button(ctx, fx, y + em(8.0), if p.armed.is_some() { "Signing in…" } else if reviewing_hip { "Send device report" } else if choosing_gateway { "Connect" } else { "Sign in" }, if allow_primary { Look::Primary } else { Look::Secondary }, ready, move || {
         let texts: Vec<String> = (0..n).map(|k| fs[ANSWER_AT + k].get_cloned().text().to_string()).collect();
         with_vpn(&pg, |a| {
             if a.hip_choice() == hip_choice.as_deref() {
@@ -887,18 +886,17 @@ pub fn with_vpn(page: &Mutable<VpnPage>, f: impl FnOnce(&mut VpnPage)) {
     page.set(p);
 }
 
-/// The row buttons' slots, left to right from the row's left edge.
-
 impl CuriaView {
     /// The VPN page. Each tunnel is a card: its name, how it is, its
     /// server; Connect, the block switch, whom it is for and Remove in fixed
-    /// slots; for chosen personas, a press per persona.
-    pub(crate) fn vpn(&self, ctx: &mut Ctx, x0: f32, pw: f32, h: f32) {
+    /// slots; for chosen personas, soft `accent_bg`/`ph::CHECK` pills.
+    /// At most 1 `accent_fill` CTA across the entire page in every state.
+    pub(crate) fn vpn(&self, ctx: &mut Ctx, x0: f32, pw: f32, y0: f32, y_end: f32) {
         let p = self.vpn.get_cloned();
         let t = ctx.theme;
-        let y = em(20.0);
-        text(ctx, x0, y + em(16.0), "VPN", type_size::XL, Weight::Semibold, t.text_primary());
-        let top = y + em(48.0);
+        let y = y0 + em(18.0);
+        text(ctx, x0, y + em(12.0), "VPN", type_size::MD, Weight::Semibold, t.text_primary());
+        let top = y + em(36.0);
         let page = self.vpn.clone();
         let picking = p.picking;
         let fields: [Mutable<TextEdit>; 14] = self.vpn_fields.clone();
@@ -911,16 +909,17 @@ impl CuriaView {
             match (&p.note, p.busy) {
                 (_, true) => {
                     text(ctx, 0.0, y + em(12.0), "Working…", type_size::SM, Weight::Regular, t.text_tertiary());
+                    y += em(28.0);
                 }
                 (Some((failed, m)), _) => {
                     text(ctx, 0.0, y + em(12.0), m, type_size::SM, Weight::Regular, if *failed { t.danger_fg() } else { t.text_secondary() });
+                    y += em(28.0);
                 }
                 _ => {}
             }
-            y += em(28.0);
             if let Some(c) = &p.made {
                 let mh = em(76.0);
-                rect(ctx, 0.0, y, pw, mh, t.bg_surface(), 8.0);
+                card(ctx, 0.0, y, pw, mh);
                 text(ctx, em(16.0), y + em(22.0), &format!("Give the server's admin {}'s public key:", c.name), type_size::SM, Weight::Regular, t.text_secondary());
                 text(ctx, em(16.0), y + em(48.0), &c.public, type_size::MD, Weight::Medium, t.text_primary());
                 let pg = page.clone();
@@ -955,10 +954,17 @@ impl CuriaView {
                 Some(Ok((n, _))) => n.clone(),
                 _ => Vec::new(),
             };
+            // Single-CTA priority across the entire VPN page:
+            // active sign-in panel > CSR import > Add corporate VPN form > Add WireGuard tunnel form.
+            let primary_signin = p.signin.as_ref().is_some_and(|si| list.iter().any(|d| d.profile.tunnel.name == si.name));
+            let primary_csr = !primary_signin && p.csr.is_some();
+            let primary_ac = !primary_signin && !primary_csr && p.creating_ac;
+            let primary_wg = !primary_signin && !primary_csr && !primary_ac && p.creating;
+
             if let Some((n, pem)) = &p.csr {
                 let lines: Vec<&str> = pem.lines().collect();
                 let mh = em(64.0) + em(13.0) * lines.len() as f32 + em(44.0);
-                rect(ctx, 0.0, y, pw, mh, t.bg_surface(), 8.0);
+                card(ctx, 0.0, y, pw, mh);
                 text(ctx, em(16.0), y + em(22.0), &format!("{n}: give your IT team this certificate request, then import what they sign."), type_size::SM, Weight::Regular, t.text_secondary());
                 text(ctx, em(16.0), y + em(42.0), "The key is in Arca and never leaves it.", type_size::XS, Weight::Regular, t.text_tertiary());
                 for (i, l) in lines.iter().enumerate() {
@@ -972,7 +978,7 @@ impl CuriaView {
                 });
                 let (pg, n2) = (page.clone(), n.clone());
                 bx += em(8.0);
-                bx += button(ctx, bx, by, "Import the signed certificate…", Look::Primary, !p.busy && !p.picking, move || with_vpn(&pg, |a| a.pick_certificate(&n2)));
+                bx += button(ctx, bx, by, "Import the signed certificate…", if primary_csr { Look::Primary } else { Look::Secondary }, !p.busy && !p.picking, move || with_vpn(&pg, |a| a.pick_certificate(&n2)));
                 let pg = page.clone();
                 button(ctx, bx + em(8.0), by, "Later", Look::Ghost, true, move || with_vpn(&pg, |a| a.csr = None));
                 y += mh + em(12.0);
@@ -983,25 +989,26 @@ impl CuriaView {
                 let corporate = d.profile.tunnel.kind != Kind::WireGuard;
                 let err_h = if d.error.is_some() && d.profile.tunnel.state == State::Down { em(20.0) } else { 0.0 };
                 let rh = em(if chosen { 156.0 } else { 116.0 }) + if corporate { em(40.0) } else { 0.0 } + err_h;
-                rect(ctx, 0.0, y, pw, rh, t.bg_surface(), 8.0);
+                card(ctx, 0.0, y, pw, rh);
                 let up = d.profile.tunnel.state != State::Down;
-                let colour = match d.profile.tunnel.state {
-                    State::Up => t.success_fg(),
-                    State::Connecting | State::SignIn => t.warning_fg(),
-                    State::Down => t.text_tertiary(),
+                let (shield_glyph, colour) = match d.profile.tunnel.state {
+                    State::Up => (ph::SHIELD_CHECK, t.success_fg()),
+                    State::Connecting | State::SignIn => (ph::SHIELD_WARNING, t.warning_fg()),
+                    State::Down => (ph::SHIELD, t.text_tertiary()),
                 };
-                icon(ctx, em(16.0), y + em(14.0), ph::LOCK_SIMPLE, em(20.0), colour);
-                text(ctx, em(48.0), y + em(24.0), &name, type_size::MD, Weight::Medium, t.text_primary());
-                text(ctx, em(48.0), y + em(44.0), &describe(d), type_size::SM, Weight::Regular, t.text_secondary());
-                text(ctx, em(48.0), y + em(62.0), &detail_line(d), type_size::XS, Weight::Regular, t.text_tertiary());
+                icon(ctx, em(16.0), y + em(16.0), shield_glyph, 16.0, colour);
+                text(ctx, em(44.0), y + em(24.0), &name, type_size::MD, Weight::Medium, t.text_primary());
+                text(ctx, em(44.0), y + em(44.0), &describe(d), type_size::SM, Weight::Regular, t.text_secondary());
+                text(ctx, em(44.0), y + em(62.0), &detail_line(d), type_size::XS, Weight::Regular, t.text_tertiary());
                 let by = y + em(74.0);
                 let enabled = !p.busy;
                 let (pg, n) = (page.clone(), name.clone());
                 let mut bx = em(16.0);
-                bx += button(ctx, bx, by, if up { "Disconnect" } else { "Connect" }, if up { Look::Secondary } else { Look::Primary }, enabled, move || with_vpn(&pg, |a| a.connect(&n, !up)));
+                // Per-tunnel Connect is Secondary (active Disconnect uses Secondary too; <= 1 accent_fill per page).
+                bx += button(ctx, bx, by, if up { "Disconnect" } else { "Connect" }, Look::Secondary, enabled, move || with_vpn(&pg, |a| a.connect(&n, !up)));
                 let (pg, n, block) = (page.clone(), name.clone(), d.profile.block);
                 bx += em(8.0);
-                bx += button(ctx, bx, by, if block { "Block when off: on" } else { "Block when off: off" }, Look::Secondary, enabled, move || with_vpn(&pg, |a| a.set_block(&n, !block)));
+                bx += button(ctx, bx, by, if block { "Block when off: on" } else { "Block when off: off" }, if block { Look::Active } else { Look::Secondary }, enabled, move || with_vpn(&pg, |a| a.set_block(&n, !block)));
                 let (pg, n) = (page.clone(), name.clone());
                 bx += em(8.0);
                 bx += button(ctx, bx, by, if chosen { "For: chosen personas" } else { "For: whole computer" }, Look::Secondary, enabled, move || with_vpn(&pg, |a| a.set_scope(&n, !chosen)));
@@ -1026,9 +1033,9 @@ impl CuriaView {
                     }
                     for persona in &named {
                         let on = p.route_of(persona) == Some(name.as_str());
-                        let label = format!("{}{}", persona_name(persona), if on { " \u{2713}" } else { "" });
+                        let label = persona_name(persona);
                         let (pg, pn, n) = (page.clone(), persona.clone(), name.clone());
-                        let w = button(ctx, px, py, &label, if on { Look::Primary } else { Look::Secondary }, enabled, move || {
+                        let w = pill_check(ctx, px, py, &label, on, enabled, move || {
                             let token = pergola::clipboard::current_activation();
                             with_vpn(&pg, |a| a.toggle_persona(&pn, &n, token))
                         });
@@ -1046,7 +1053,7 @@ impl CuriaView {
                 if let (Some(b), State::Up) = (&d.banner, d.profile.tunnel.state) {
                     let lines: Vec<String> = b.lines().filter(|l| !l.trim().is_empty()).take(8).map(|l| l.chars().take(120).collect()).collect();
                     let bh = em(28.0) + em(16.0) * lines.len() as f32;
-                    rect(ctx, 0.0, y, pw, bh, t.bg_surface(), 8.0);
+                    card(ctx, 0.0, y, pw, bh);
                     text(ctx, em(16.0), y + em(16.0), &format!("{name}'s gateway says:"), type_size::XS, Weight::Regular, t.text_tertiary());
                     for (i, l) in lines.iter().enumerate() {
                         text(ctx, em(16.0), y + em(34.0) + em(16.0) * i as f32, l, type_size::SM, Weight::Regular, t.text_secondary());
@@ -1055,20 +1062,20 @@ impl CuriaView {
                 }
                 // What its gateway asks, here under its card.
                 if let Some(si) = p.signin.as_ref().filter(|s| s.name == name) {
-                    y = signin_panel(ctx, &page, &fields, &vcred, &p, si, pw, y);
+                    y = signin_panel(ctx, &page, &fields, &vcred, &p, si, pw, y, primary_signin);
                 }
             }
 
             // A new tunnel: a file, or a key made here.
             y += em(12.0);
-            text(ctx, 0.0, y + em(14.0), "Add a tunnel", type_size::LG, Weight::Semibold, t.text_primary());
-            y += em(36.0);
+            text(ctx, 0.0, y + em(12.0), "Add a tunnel", type_size::MD, Weight::Semibold, t.text_primary());
+            y += em(32.0);
             let pg = page.clone();
             let w = button(ctx, 0.0, y, if p.picking { "Choosing a file…" } else { "Import a WireGuard file…" }, Look::Secondary, !p.busy && !p.picking, move || with_vpn(&pg, |a| a.pick()));
             let pg = page.clone();
-            let w2 = button(ctx, w + em(12.0), y, "Make a new key…", Look::Secondary, !p.busy, move || with_vpn(&pg, |a| a.creating = !a.creating));
+            let w2 = button(ctx, w + em(12.0), y, "Make a new key…", if p.creating { Look::Active } else { Look::Secondary }, !p.busy, move || with_vpn(&pg, |a| a.creating = !a.creating));
             let pg = page.clone();
-            button(ctx, w + w2 + em(24.0), y, "Add a corporate VPN…", Look::Secondary, !p.busy, move || with_vpn(&pg, |a| a.creating_ac = !a.creating_ac));
+            button(ctx, w + w2 + em(24.0), y, "Add a corporate VPN…", if p.creating_ac { Look::Active } else { Look::Secondary }, !p.busy, move || with_vpn(&pg, |a| a.creating_ac = !a.creating_ac));
             y += em(44.0);
             if p.creating_ac {
                 text(ctx, 0.0, y + em(10.0), "A Cisco AnyConnect (or compatible) gateway. It signs you in when you connect.", type_size::SM, Weight::Regular, t.text_secondary());
@@ -1078,7 +1085,7 @@ impl CuriaView {
                     y += em(40.0);
                 }
                 let (pg, fs) = (page.clone(), fields.clone());
-                button(ctx, 0.0, y, "Add corporate VPN", Look::Primary, !p.busy, move || {
+                button(ctx, 0.0, y, "Add corporate VPN", if primary_ac { Look::Primary } else { Look::Secondary }, !p.busy, move || {
                     let v: Vec<String> = (AC_AT..AC_AT + 4).map(|i| fs[i].get_cloned().text().to_string()).collect();
                     with_vpn(&pg, |a| a.create_ac(&v));
                 });
@@ -1086,12 +1093,12 @@ impl CuriaView {
                 y += em(44.0);
             }
             if p.creating {
-                for (i, f) in fields.iter().enumerate() {
-                    pergola::widgets::TextField::new(f.clone()).placeholder(FIELDS[i]).at(0.0, y).width(em(420.0)).render(ctx);
+                for (f, placeholder) in fields.iter().zip(FIELDS.iter()) {
+                    pergola::widgets::TextField::new(f.clone()).placeholder(*placeholder).at(0.0, y).width(em(420.0)).render(ctx);
                     y += em(40.0);
                 }
                 let (pg, fs) = (page.clone(), fields.clone());
-                button(ctx, 0.0, y, "Add tunnel", Look::Primary, !p.busy, move || {
+                button(ctx, 0.0, y, "Add tunnel", if primary_wg { Look::Primary } else { Look::Secondary }, !p.busy, move || {
                     let v: [String; 6] = std::array::from_fn(|i| fs[i].get_cloned().text().to_string());
                     with_vpn(&pg, |a| a.create(&v));
                 });
@@ -1104,7 +1111,7 @@ impl CuriaView {
             }
             ctx.pop();
         });
-        ScrollView::new(self.vpn_scroll.clone(), Rect::new(x0, top, pw, (h - top - em(8.0)).max(em(60.0))), content)
+        ScrollView::new(self.vpn_scroll.clone(), Rect::new(x0, top, pw, (y_end - top - em(8.0)).max(em(60.0))), content)
             .key(98)
             .backdrop(t.bg_canvas())
             .emit(ctx);

@@ -8,10 +8,10 @@
 
 use pergola::theme::{type_size, Weight};
 use pergola::view::{Ctx, View};
-use pergola::widgets::TextField;
+use pergola::widgets::{phosphor as ph, TextField};
 use pergola::Mutable;
 
-use crate::view::{button, em, rect, text, width, CuriaView, Look};
+use crate::view::{button, card, em, icon, text, width, CuriaView, Look};
 
 /// Exact confirmation phrase the machine owner must type before Secure Boot
 /// key enrolment runs (`tpm-boot.md` §6.3).
@@ -297,8 +297,9 @@ impl CuriaView {
             84.0
         });
 
-        rect(ctx, x0, *y, pw, card_h, t.bg_surface(), 8.0);
-        text(ctx, x0 + em(16.0), *y + em(22.0), "Secure Boot", type_size::MD, Weight::Semibold, t.text_primary());
+        card(ctx, x0, *y, pw, card_h);
+        icon(ctx, x0 + em(16.0), *y + em(14.0), ph::FINGERPRINT, 16.0, t.accent_fg());
+        text(ctx, x0 + em(38.0), *y + em(22.0), "Secure Boot", type_size::MD, Weight::Semibold, t.text_primary());
         text(ctx, x0 + em(16.0), *y + em(44.0), &head, type_size::SM, Weight::Medium, t.text_primary());
         text(ctx, x0 + em(16.0), *y + em(64.0), &sub, type_size::XS, Weight::Regular, t.text_secondary());
 

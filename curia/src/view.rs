@@ -1,13 +1,19 @@
-//! Drawing Curia (curia.md §2, §3) with Pergola: the sidebar of pages and
-//! the Network page. Placed by hand, as Scrinium is; sizes in em so they grow
-//! with the system text size.
+//! Drawing Curia (curia.md §2, §3) with Pergola & `atrium-chrome`:
+//! `HeaderBar`, distinct Phosphor sidebar rail, elevated cards, `StatusBar`,
+//! and `CommandPalette` (`Ctrl+Shift+P`).
 
+use atrium_chrome::{
+    AppMark, CommandPalette, CommandPaletteState, HeaderBar, PaletteEntry, QuickAction, StatusBar,
+    HEADER_BAR_H, STATUS_BAR_H,
+};
 use pergola::geom::Rect;
 use pergola::layout::FlexStyle;
 use pergola::node::Node;
-use pergola::theme::{font, type_size, Weight};
+use pergola::theme::{font, radius, space, stroke, type_size, Weight};
 use pergola::view::{Ctx, View};
-use pergola::widgets::{phosphor as ph, CredentialField, Glyph, ScrollState, ScrollView, VirtualList};
+use pergola::widgets::{
+    phosphor as ph, CredentialField, Glyph, ScrollState, ScrollView, Segmented, VirtualList,
+};
 use pergola::{Color, Mutable, NodeId, TextStyle};
 
 use atrium_netconf::{Link, Online};
@@ -47,6 +53,90 @@ pub enum Which {
     WorkspaceCredentials,
 }
 
+impl Which {
+    /// Every settings category in sidebar order.
+    pub const ALL: [Which; 11] = [
+        Which::Network,
+        Which::Bluetooth,
+        Which::Display,
+        Which::Sound,
+        Which::Devices,
+        Which::Apps,
+        Which::AppUpdates,
+        Which::Personas,
+        Which::Printers,
+        Which::Vpn,
+        Which::WorkspaceCredentials,
+    ];
+
+    /// Human-readable title shown in the sidebar rail and top `HeaderBar`.
+    pub const fn title(self) -> &'static str {
+        match self {
+            Which::Network => "Network",
+            Which::Bluetooth => "Bluetooth",
+            Which::Display => "Display",
+            Which::Sound => "Sound",
+            Which::Devices => "Devices",
+            Which::Apps => "Apps",
+            Which::AppUpdates => "App updates",
+            Which::Personas => "Personas",
+            Which::Printers => "Printers",
+            Which::Vpn => "VPN",
+            Which::WorkspaceCredentials => "Workspace access",
+        }
+    }
+
+    /// Distinct verified Phosphor icon for every settings category.
+    pub const fn icon(self) -> char {
+        match self {
+            Which::Network => ph::WIFI_HIGH,
+            Which::Bluetooth => ph::BLUETOOTH,
+            Which::Display => ph::MONITOR,
+            Which::Sound => ph::SPEAKER_HIGH,
+            Which::Devices => ph::DEVICES,
+            Which::Apps => ph::SQUARES_FOUR,
+            Which::AppUpdates => ph::CLOUD_ARROW_DOWN,
+            Which::Personas => ph::USERS,
+            Which::Printers => ph::PRINTER,
+            Which::Vpn => ph::SHIELD,
+            Which::WorkspaceCredentials => ph::KEY,
+        }
+    }
+}
+
+/// Commands surfaced in Curia's `Ctrl+Shift+P` Command Palette.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CuriaCmd {
+    Page(Which),
+    NetworkDetails,
+    ScanWifi,
+    Refresh,
+}
+
+/// Deterministic command list for Curia's Command Palette.
+pub fn palette_entries() -> Vec<PaletteEntry<CuriaCmd>> {
+    vec![
+        PaletteEntry::new("Network — Wi-Fi, Ethernet, IP & DNS", CuriaCmd::Page(Which::Network)).category("Settings"),
+        PaletteEntry::new("Bluetooth — Devices & Pairing", CuriaCmd::Page(Which::Bluetooth)).category("Settings"),
+        PaletteEntry::new("Display — Appearance, Text Size & Monitors", CuriaCmd::Page(Which::Display)).category("Settings"),
+        PaletteEntry::new("Sound — Volume, Outputs & App Levels", CuriaCmd::Page(Which::Sound)).category("Settings"),
+        PaletteEntry::new("Devices — Hardware & Secure Boot", CuriaCmd::Page(Which::Devices)).category("Settings"),
+        PaletteEntry::new("Apps — Permissions, Links & Share Sheet", CuriaCmd::Page(Which::Apps)).category("Settings"),
+        PaletteEntry::new("App updates — Revisions & Security Findings", CuriaCmd::Page(Which::AppUpdates)).category("Settings"),
+        PaletteEntry::new("Personas — Profiles & Crossings", CuriaCmd::Page(Which::Personas)).category("Settings"),
+        PaletteEntry::new("Printers — Saved Printers & Print History", CuriaCmd::Page(Which::Printers)).category("Settings"),
+        PaletteEntry::new("VPN — WireGuard & Corporate Tunnels", CuriaCmd::Page(Which::Vpn)).category("Settings"),
+        PaletteEntry::new("Workspace access — SSH Keys & HTTPS Tokens", CuriaCmd::Page(Which::WorkspaceCredentials)).category("Settings"),
+        PaletteEntry::new("Secure Boot — Status & Key Enrolment", CuriaCmd::Page(Which::Devices)).category("Devices"),
+        PaletteEntry::new("Appearance — Light & Dark Theme", CuriaCmd::Page(Which::Display)).category("Display"),
+        PaletteEntry::new("Text Size & Monitor Scaling", CuriaCmd::Page(Which::Display)).category("Display"),
+        PaletteEntry::new("Network IP & DNS Details", CuriaCmd::NetworkDetails).category("Network"),
+        PaletteEntry::new("Scan for Wi-Fi Networks", CuriaCmd::ScanWifi).category("Network"),
+        PaletteEntry::new("Refresh Current Page", CuriaCmd::Refresh).category("Settings").shortcut("Ctrl+R"),
+    ]
+}
+
+#[derive(Clone)]
 pub struct CuriaView {
     pub updates: Mutable<crate::app_updates::Page>,
     pub updates_scroll: Mutable<ScrollState>,
@@ -93,6 +183,230 @@ pub struct CuriaView {
     pub vpn_fields: [Mutable<TextEdit>; 14],
     /// Arca's field for a VPN sign-in's password or code.
     pub vpn_cred: CredentialField,
+    /// Shared Command Palette state (`Ctrl+Shift+P`), wired to the app's `dirty` flag.
+    pub palette: CommandPaletteState,
+}
+
+impl CuriaView {
+    /// Intercepts global shortcuts (`Ctrl+Shift+P` Command Palette, open-palette
+    /// `Up`/`Down`/`Enter`/`Esc` before `TextField` swallows keys, and `Ctrl+R`
+    /// refresh). Returns `true` when the event was consumed.
+    pub fn take_key(&self, ev: &pergola::Event) -> bool {
+        if atrium_chrome::palette_trigger_hit(ev) {
+            self.palette.toggle();
+            return true;
+        }
+        if self.palette.is_open() {
+            let entries = palette_entries();
+            if let Some(choice) = self.palette.handle_key(ev, &entries) {
+                if let Some(cmd) = choice {
+                    self.execute_command(cmd);
+                }
+                return true;
+            }
+            return false;
+        }
+        if let pergola::Event::Key {
+            kind: pergola::KeyEventKind::Down,
+            key: pergola::Key::Char,
+            modifiers,
+            chars,
+        } = ev
+        {
+            if (modifiers.ctrl || modifiers.meta)
+                && !modifiers.shift
+                && !modifiers.alt
+                && chars.eq_ignore_ascii_case("r")
+            {
+                self.refresh_current();
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Executes a command selected from the Command Palette or header action.
+    pub fn execute_command(&self, cmd: CuriaCmd) {
+        match cmd {
+            CuriaCmd::Page(w) => self.which.set(w),
+            CuriaCmd::NetworkDetails => {
+                self.which.set(Which::Network);
+                with(&self.page, |p| {
+                    if !p.show_details {
+                        p.toggle_details();
+                    }
+                });
+            }
+            CuriaCmd::ScanWifi => {
+                self.which.set(Which::Network);
+                with(&self.page, |p| p.wants.push(crate::network::Want::Scan));
+            }
+            CuriaCmd::Refresh => self.refresh_current(),
+        }
+    }
+
+    /// Queues a refresh for whichever settings page is currently visible.
+    pub fn refresh_current(&self) {
+        match self.which.get() {
+            Which::Network => with(&self.page, |p| {
+                p.wants.push(crate::network::Want::Scan);
+                p.wants.push(crate::network::Want::Profiles);
+                if p.show_details {
+                    p.wants.push(crate::network::Want::Details);
+                }
+            }),
+            Which::Bluetooth => with_bt(&self.bt, BtPage::refresh),
+            Which::Display => with_disp(&self.disp, |d| d.wants.push(crate::display::Want::Refresh)),
+            Which::Sound => {}
+            Which::Devices => crate::secure_boot::with_sb(&self.secure_boot, |s| s.refresh()),
+            Which::Apps | Which::Personas => with_apps(&self.apps, AppsPage::refresh),
+            Which::AppUpdates => {
+                let mut u = self.updates.get_cloned();
+                if !u.busy {
+                    u.status.clear();
+                    self.updates.set(u);
+                }
+            }
+            Which::Printers => crate::printers::with_printers(&self.printers, |p| p.refresh()),
+            Which::Vpn => crate::vpn::with_vpn(&self.vpn, |p| p.refresh()),
+            Which::WorkspaceCredentials => {
+                crate::workspace_access::update(&self.workspaces, crate::workspace_access::Page::open);
+            }
+        }
+    }
+
+    /// Current bottom `StatusBar` readout `(text, is_error)` reflecting transient
+    /// notices and daemon connection state for the active page.
+    fn status_bar_readout(&self) -> (String, bool) {
+        match self.which.get() {
+            Which::Network => {
+                let p = self.page.get_cloned();
+                if let Some(n) = &p.notice {
+                    (n.text.clone(), n.error)
+                } else if !p.reachable {
+                    ("atrium-netconf unavailable · retrying…".into(), true)
+                } else {
+                    let (head, _) = headline(p.status.as_ref(), p.reachable);
+                    (format!("atrium-netconf · {head}"), false)
+                }
+            }
+            Which::Bluetooth => {
+                let p = self.bt.get_cloned();
+                if let Some(n) = &p.note {
+                    (n.clone(), false)
+                } else if let Some(Err(why)) = &p.link {
+                    (format!("vinculumd unavailable · {why}"), true)
+                } else if let Some(st) = &p.status {
+                    if st.scanning {
+                        ("vinculumd · Scanning for nearby Bluetooth devices…".into(), false)
+                    } else if st.ready && st.powered {
+                        ("vinculumd · Bluetooth on".into(), false)
+                    } else if st.ready {
+                        ("vinculumd · Bluetooth off".into(), false)
+                    } else {
+                        ("vinculumd · Adapter starting".into(), false)
+                    }
+                } else {
+                    ("Connecting to vinculumd…".into(), false)
+                }
+            }
+            Which::Display => {
+                let d = self.disp.get_cloned();
+                if let Some(n) = &d.notice {
+                    (n.clone(), true)
+                } else if let Some(Err(why)) = &d.state {
+                    (format!("forum-wm unavailable · {why}"), true)
+                } else if let Some(Ok(s)) = &d.state {
+                    let mode = if s.dark { "Dark" } else { "Light" };
+                    let n = s.outputs.len();
+                    let noun = if n == 1 { "display" } else { "displays" };
+                    (format!("forum-wm · {mode} · {n} {noun} · text {}%", s.text_size / 10), false)
+                } else {
+                    ("Connecting to forum-wm…".into(), false)
+                }
+            }
+            Which::Sound => {
+                let p = self.sound.get_cloned();
+                if let Some(Err(why)) = &p.link {
+                    (format!("choragusd unavailable · {why}"), true)
+                } else if p.ready() {
+                    let pct = snd::percent(p.master);
+                    let muted = if p.master_muted { " · muted" } else { "" };
+                    (format!("choragusd · Volume {pct}{muted}"), false)
+                } else {
+                    ("Connecting to choragusd…".into(), false)
+                }
+            }
+            Which::Devices => {
+                let d = self.devs.get_cloned();
+                (format!("dispensatord · {}", d.summary()), false)
+            }
+            Which::Apps => {
+                let p = self.apps.get_cloned();
+                if let Some(Err(why)) = &p.list {
+                    (format!("portcullisd unavailable · {why}"), true)
+                } else if let Some(pane) = &p.pane {
+                    (format!("Embedded app settings · {}", pane.name), false)
+                } else {
+                    (format!("portcullisd · {}", p.summary()), false)
+                }
+            }
+            Which::AppUpdates => {
+                let u = self.updates.get_cloned();
+                if !u.status.is_empty() {
+                    let err = u.status.starts_with("Could not");
+                    (u.status, err)
+                } else if u.busy {
+                    ("opifex · Checking for app updates…".into(), false)
+                } else {
+                    let n = u.rows.len();
+                    let noun = if n == 1 { "app" } else { "apps" };
+                    (format!("opifex · {n} installed {noun}"), false)
+                }
+            }
+            Which::Personas => {
+                let p = self.apps.get_cloned();
+                if let Some(Err(why)) = &p.crossings {
+                    (format!("portcullisd unavailable · {why}"), true)
+                } else {
+                    let count = p.named().len() + 1;
+                    let noun = if count == 1 { "persona" } else { "personas" };
+                    (format!("portcullisd · {count} {noun}"), false)
+                }
+            }
+            Which::Printers => {
+                let p = self.printers.get_cloned();
+                if p.busy {
+                    ("prelumd · Working…".into(), false)
+                } else if let Some((failed, m)) = &p.note {
+                    (m.clone(), *failed)
+                } else if let Some(Err(why)) = &p.printers {
+                    (format!("prelumd unavailable · {why}"), true)
+                } else if let Some(Ok(v)) = &p.printers {
+                    let noun = if v.len() == 1 { "printer" } else { "printers" };
+                    (format!("prelumd · {} saved {noun}", v.len()), false)
+                } else {
+                    ("Connecting to prelumd…".into(), false)
+                }
+            }
+            Which::Vpn => {
+                let p = self.vpn.get_cloned();
+                if p.busy {
+                    ("cryptad · Working…".into(), false)
+                } else if let Some((failed, m)) = &p.note {
+                    (m.clone(), *failed)
+                } else if let Some(Err(why)) = &p.tunnels {
+                    (format!("cryptad unavailable · {why}"), true)
+                } else if let Some(Ok(v)) = &p.tunnels {
+                    let noun = if v.len() == 1 { "tunnel" } else { "tunnels" };
+                    (format!("cryptad · {} {noun}", v.len()), false)
+                } else {
+                    ("Connecting to cryptad…".into(), false)
+                }
+            }
+            Which::WorkspaceCredentials => self.workspaces.get_cloned().status_summary(),
+        }
+    }
 }
 
 pub fn with(page: &Mutable<NetPage>, f: impl FnOnce(&mut NetPage)) {
@@ -118,6 +432,14 @@ pub(crate) fn rect(ctx: &mut Ctx, x: f32, y: f32, w: f32, h: f32, fill: Color, r
     ctx.add(Node::Rect { rect: Rect::new(x, y, w, h), fill, radius })
 }
 
+/// Elevated surface card (`bg_elevated` with a `1 px border_default` edge)
+/// per `docs/design/atrium-visual-language.md` §14.2 Group box.
+pub(crate) fn card(ctx: &mut Ctx, x: f32, y: f32, w: f32, h: f32) {
+    let t = ctx.theme;
+    rect(ctx, x, y, w, h, t.border_default(), 8.0);
+    rect(ctx, x + 1.0, y + 1.0, (w - 2.0).max(0.0), (h - 2.0).max(0.0), t.bg_elevated(), 7.0);
+}
+
 pub(crate) fn icon(ctx: &mut Ctx, x: f32, y: f32, g: char, size: f32, color: Color) -> NodeId {
     Glyph::new(g).size(size).color(color).at(x, y).emit(ctx)
 }
@@ -140,6 +462,8 @@ pub(crate) fn area(ctx: &mut Ctx, r: Rect, radius: f32, fill: Color, hover: Colo
 pub(crate) enum Look {
     Ghost,
     Secondary,
+    /// Soft active selection pill (`accent_bg` + `accent_fg` + `1 px accent_mark` border, zero `accent_fill`).
+    Active,
     Primary,
     Danger,
 }
@@ -148,24 +472,129 @@ pub(crate) enum Look {
 pub(crate) fn button(ctx: &mut Ctx, x: f32, y: f32, label: &str, look: Look, enabled: bool, on: impl Fn() + 'static) -> f32 {
     let t = ctx.theme;
     let (w, h) = (width(label, type_size::SM, Weight::Medium) + em(24.0), em(30.0));
-    let (fill, hover, fg) = match look {
-        Look::Ghost => (Color::TRANSPARENT, t.state_hover(), t.text_primary()),
-        Look::Secondary => (t.bg_surface(), t.state_hover(), t.text_primary()),
-        Look::Primary => (t.accent_fill(), t.accent_fill_hover(), t.text_on_accent()),
-        Look::Danger => (t.danger_fg(), t.danger_fg(), t.text_on_accent()),
+    let (border, fill, hover, fg) = match look {
+        Look::Ghost => (None, Color::TRANSPARENT, t.state_hover(), t.text_primary()),
+        Look::Secondary => (Some(t.border_strong()), t.bg_elevated(), t.state_hover().over(t.bg_elevated()), t.text_primary()),
+        Look::Active => (Some(t.accent_mark()), t.accent_bg(), t.state_hover().over(t.accent_bg()), t.accent_fg()),
+        Look::Primary => (None, t.accent_fill(), t.accent_fill_hover(), t.text_on_accent()),
+        Look::Danger => (None, t.danger_fg(), t.danger_fg(), t.text_on_accent()),
     };
-    if look == Look::Secondary {
-        rect(ctx, x, y, w, h, t.border_strong(), 6.0);
+    if let Some(edge) = border {
+        rect(ctx, x, y, w, h, edge, 6.0);
     }
-    let inner = if look == Look::Secondary { Rect::new(x + 1.0, y + 1.0, w - 2.0, h - 2.0) } else { Rect::new(x, y, w, h) };
+    let inner = if border.is_some() { Rect::new(x + 1.0, y + 1.0, w - 2.0, h - 2.0) } else { Rect::new(x, y, w, h) };
+    let rad = if border.is_some() { 5.0 } else { 6.0 };
     if enabled {
-        area(ctx, inner, 6.0, fill, hover, on);
+        area(ctx, inner, rad, fill, hover, on);
     } else {
-        ctx.push(Node::Rect { rect: inner, fill: if matches!(look, Look::Primary | Look::Danger) { t.state_hover() } else { fill }, radius: 6.0 });
+        ctx.push(Node::Rect { rect: inner, fill: if matches!(look, Look::Primary | Look::Danger) { t.state_hover() } else { fill }, radius: rad });
     }
     text(ctx, x + em(12.0), y + h / 2.0, label, type_size::SM, Weight::Medium, if enabled { fg } else { t.text_disabled() });
     ctx.pop();
     w
+}
+
+/// A selectable pill using soft `accent_bg()`/`accent_fg()` + `phosphor::CHECK`
+/// when active (zero `accent_fill`, zero literal checkmark strings). Returns width.
+pub(crate) fn pill_check(
+    ctx: &mut Ctx,
+    x: f32,
+    y: f32,
+    label: &str,
+    selected: bool,
+    enabled: bool,
+    on: impl Fn() + 'static,
+) -> f32 {
+    let t = ctx.theme;
+    let lw = width(label, type_size::SM, Weight::Medium);
+    let check_extra = if selected { 14.0 + space::XXS } else { 0.0 };
+    let w = lw + check_extra + em(22.0);
+    let h = em(30.0);
+    let (edge, fill, hover, fg) = if selected {
+        (t.accent_mark(), t.accent_bg(), t.state_hover().over(t.accent_bg()), t.accent_fg())
+    } else {
+        (t.border_strong(), t.bg_elevated(), t.state_hover().over(t.bg_elevated()), t.text_primary())
+    };
+    rect(ctx, x, y, w, h, edge, 6.0);
+    let inner = Rect::new(x + 1.0, y + 1.0, (w - 2.0).max(1.0), (h - 2.0).max(1.0));
+    if enabled {
+        area(ctx, inner, 5.0, fill, hover, on);
+    } else {
+        ctx.push(Node::Rect { rect: inner, fill, radius: 5.0 });
+    }
+    let fg = if enabled { fg } else { t.text_disabled() };
+    let mut tx = x + em(11.0);
+    if selected {
+        icon(ctx, tx, y + (h - 14.0) / 2.0, ph::CHECK, 14.0, fg);
+        tx += 14.0 + space::XXS;
+    }
+    text(ctx, tx, y + h / 2.0, label, type_size::SM, Weight::Medium, fg);
+    ctx.pop();
+    w
+}
+
+/// Compact `[ − | Priority N | + ]` stepper control using verified Phosphor
+/// `MINUS` / `PLUS` (`14 pt`) icons instead of raw `"−"`/`"+"` text buttons.
+fn priority_stepper(
+    ctx: &mut Ctx,
+    x: f32,
+    y: f32,
+    prio: i32,
+    on_dec: impl Fn() + 'static,
+    on_inc: impl Fn() + 'static,
+) -> f32 {
+    let t = ctx.theme;
+    let h = em(30.0);
+    let btn_w = em(24.0);
+    let label = format!("Priority {prio}");
+    let mid_w = width(&label, type_size::SM, Weight::Regular) + em(14.0);
+    let total_w = btn_w + mid_w + btn_w;
+
+    rect(ctx, x, y, total_w, h, t.border_strong(), radius::SM);
+    rect(ctx, x + 1.0, y + 1.0, total_w - 2.0, h - 2.0, t.bg_elevated(), radius::SM - 1.0);
+
+    // Minus button
+    area(ctx, Rect::new(x + 1.0, y + 1.0, btn_w - 1.0, h - 2.0), radius::SM - 1.0, Color::TRANSPARENT, t.state_hover(), on_dec);
+    icon(ctx, x + (btn_w - 14.0) / 2.0, y + (h - 14.0) / 2.0, ph::MINUS, 14.0, t.text_secondary());
+    ctx.pop();
+    rect(ctx, x + btn_w, y + 4.0, stroke::DEFAULT, h - 8.0, t.border_default(), 0.0);
+
+    // Label
+    text(ctx, x + btn_w + em(7.0), y + h / 2.0, &label, type_size::SM, Weight::Regular, t.text_secondary());
+
+    // Plus button
+    let rx = x + btn_w + mid_w;
+    rect(ctx, rx, y + 4.0, stroke::DEFAULT, h - 8.0, t.border_default(), 0.0);
+    area(ctx, Rect::new(rx + 1.0, y + 1.0, btn_w - 2.0, h - 2.0), radius::SM - 1.0, Color::TRANSPARENT, t.state_hover(), on_inc);
+    icon(ctx, rx + (btn_w - 14.0) / 2.0, y + (h - 14.0) / 2.0, ph::PLUS, 14.0, t.text_secondary());
+    ctx.pop();
+
+    total_w
+}
+
+/// Renders a single-select Pergola `Segmented` option row (zero `accent_fill`),
+/// clamping its width cleanly inside `max_w`. Returns the rendered width.
+fn segmented_row(
+    ctx: &mut Ctx,
+    x: f32,
+    y: f32,
+    max_w: f32,
+    labels: Vec<String>,
+    selected: usize,
+    on_change: impl Fn(usize) + 'static,
+) -> f32 {
+    if labels.is_empty() {
+        return 0.0;
+    }
+    let idx = selected.min(labels.len().saturating_sub(1));
+    let seg = Segmented::new(Mutable::new(idx), labels)
+        .at(x, y)
+        .height(em(30.0))
+        .on_change(on_change);
+    let nat = seg.natural_width();
+    let final_w = if max_w > 0.0 { nat.min(max_w) } else { nat };
+    seg.width(final_w).render(ctx);
+    final_w
 }
 
 fn bars_glyph(bars: u8) -> char {
@@ -183,46 +612,139 @@ impl View for CuriaView {
         let t = ctx.theme;
         ctx.min_size(pergola::geom::Size::new(side_w() + em(560.0), em(440.0)));
         rect(ctx, 0.0, 0.0, w, h, t.bg_canvas(), 0.0);
-        // The sidebar.
-        rect(ctx, 0.0, 0.0, side_w(), h, t.bg_surface(), 0.0);
-        text(ctx, em(20.0), em(30.0), "Settings", type_size::LG, Weight::Semibold, t.text_primary());
+
         let now = self.which.get();
-        for (i, (which, glyph, label)) in [(Which::Network, ph::WIFI_HIGH, "Network"), (Which::Bluetooth, ph::BLUETOOTH, "Bluetooth"), (Which::Display, ph::MONITOR, "Display"), (Which::Sound, ph::SPEAKER_HIGH, "Sound"), (Which::Devices, ph::USB, "Devices"), (Which::Apps, ph::SQUARES_FOUR, "Apps"), (Which::AppUpdates, ph::FILES, "App updates"), (Which::Personas, ph::USERS, "Personas"), (Which::Printers, ph::FILES, "Printers"), (Which::Vpn, ph::LOCK_SIMPLE, "VPN"), (Which::WorkspaceCredentials, ph::LOCK_SIMPLE, "Workspace access")].into_iter().enumerate() {
-            let y = em(56.0) + i as f32 * em(38.0);
+        let body_y = HEADER_BAR_H;
+        let y_end = (h - STATUS_BAR_H).max(body_y);
+        let body_h = (y_end - body_y).max(0.0);
+
+        // ── Top HeaderBar (38 px, 0 accent_fill buttons) ──
+        let pal_open = self.palette.clone();
+        let refresh_view = self.clone();
+        HeaderBar::new(w)
+            .app_mark(AppMark::new(ph::GEAR, "Curia Settings"))
+            .title(now.title(), false)
+            .on_command_palette(move || pal_open.open())
+            .right_action(QuickAction::new(
+                "Refresh",
+                ph::ARROWS_CLOCKWISE,
+                "Refresh current page  Ctrl+R",
+                move || refresh_view.refresh_current(),
+            ))
+            .render(ctx);
+
+        // ── Left Sidebar Rail (distinct Phosphor icons, soft accent_bg + 2 px accent_mark) ──
+        rect(ctx, 0.0, body_y, side_w(), body_h, t.bg_surface(), 0.0);
+        rect(ctx, side_w() - stroke::DEFAULT, body_y, stroke::DEFAULT, body_h, t.border_default(), 0.0);
+        let row_h = em(34.0);
+        let row_step = em(36.0);
+        for (i, which) in Which::ALL.into_iter().enumerate() {
+            let y = body_y + space::SM + i as f32 * row_step;
             let on = now == which;
             let sel = self.which.clone();
-            area(ctx, Rect::new(em(10.0), y, side_w() - em(20.0), em(34.0)), 6.0, if on { t.state_hover() } else { Color::TRANSPARENT }, t.state_hover(), move || sel.set(which));
-            icon(ctx, em(20.0), y + em(7.0), glyph, em(18.0), if on { t.accent_fg() } else { t.text_secondary() });
-            text(ctx, em(48.0), y + em(17.0), label, type_size::SM, Weight::Medium, t.text_primary());
+            let row_x = em(10.0);
+            let row_w = side_w() - em(20.0);
+            let rest_fill = if on { t.accent_bg() } else { Color::TRANSPARENT };
+            let hover_fill = if on { t.state_hover().over(t.accent_bg()) } else { t.state_hover() };
+            area(ctx, Rect::new(row_x, y, row_w, row_h), 6.0, rest_fill, hover_fill, move || sel.set(which));
+            if on {
+                rect(ctx, row_x, y + em(6.0), 2.0, row_h - em(12.0), t.accent_mark(), 1.0);
+            }
+            icon(
+                ctx,
+                row_x + em(10.0),
+                y + (row_h - 16.0) / 2.0,
+                which.icon(),
+                16.0,
+                if on { t.accent_fg() } else { t.text_secondary() },
+            );
+            text(
+                ctx,
+                row_x + em(34.0),
+                y + row_h / 2.0,
+                which.title(),
+                type_size::SM,
+                if on { Weight::Semibold } else { Weight::Medium },
+                if on { t.accent_fg() } else { t.text_primary() },
+            );
             ctx.pop();
         }
+
+        // ── Active Settings Page ──
+        let x0 = side_w() + em(28.0);
+        let pw = (w - side_w() - em(56.0)).max(em(360.0));
         match now {
-            Which::Network => self.network(ctx, side_w() + em(32.0), w - side_w() - em(64.0), h),
-            Which::Bluetooth => self.bluetooth(ctx, side_w() + em(32.0), w - side_w() - em(64.0), h),
-            Which::Display => self.display(ctx, side_w() + em(32.0), w - side_w() - em(64.0), h),
-            Which::Sound => self.sound(ctx, side_w() + em(32.0), w - side_w() - em(64.0), h),
-            Which::Devices => self.devices(ctx, side_w() + em(32.0), w - side_w() - em(64.0), h),
-            Which::AppUpdates => self.app_updates(ctx, side_w() + em(32.0), w - side_w() - em(64.0), h),
-            Which::Apps => self.apps(ctx, side_w() + em(32.0), w - side_w() - em(64.0), h),
-            Which::Personas => self.personas(ctx, side_w() + em(32.0), w - side_w() - em(64.0), h),
-            Which::Printers => self.printers(ctx, side_w() + em(32.0), w - side_w() - em(64.0), h),
-            Which::WorkspaceCredentials => self.workspace_credentials(ctx, side_w() + em(32.0), w - side_w() - em(64.0), h),
-            Which::Vpn => self.vpn(ctx, side_w() + em(32.0), w - side_w() - em(64.0), h),
+            Which::Network => self.network(ctx, x0, pw, body_y, y_end),
+            Which::Bluetooth => self.bluetooth(ctx, x0, pw, body_y, y_end),
+            Which::Display => self.display(ctx, x0, pw, body_y, y_end),
+            Which::Sound => self.sound(ctx, x0, pw, body_y, y_end),
+            Which::Devices => self.devices(ctx, x0, pw, body_y, y_end),
+            Which::AppUpdates => self.app_updates(ctx, x0, pw, body_y, y_end),
+            Which::Apps => self.apps(ctx, x0, pw, body_y, y_end),
+            Which::Personas => self.personas(ctx, x0, pw, body_y, y_end),
+            Which::Printers => self.printers(ctx, x0, pw, body_y, y_end),
+            Which::WorkspaceCredentials => self.workspace_credentials(ctx, x0, pw, body_y, y_end),
+            Which::Vpn => self.vpn(ctx, x0, pw, body_y, y_end),
         }
+
+        // ── Bottom StatusBar (28 px, 0 accent_fill) ──
+        let (status_msg, is_error) = self.status_bar_readout();
+        let sb_rect = Rect::new(0.0, y_end, w, STATUS_BAR_H);
+        let mut sb = StatusBar::new(sb_rect).right_text("Ctrl+Shift+P Commands");
+        if is_error {
+            sb = sb.left_slot(move |ctx, r| {
+                let st = TextStyle {
+                    family: font::SANS.into(),
+                    size: type_size::XS,
+                    weight: Weight::Medium,
+                    color: ctx.theme.danger_fg(),
+                };
+                let disp = atrium_chrome::truncate_to_width(&status_msg, &st, r.w());
+                if !disp.is_empty() {
+                    let m = Node::measure_text(&disp, &st);
+                    ctx.add(Node::Text {
+                        rect: Rect::new(r.x(), r.y() + (r.h() - m.h) / 2.0, m.w, m.h),
+                        content: disp,
+                        style: st,
+                    });
+                }
+            });
+        } else {
+            sb = sb.status_text(status_msg);
+        }
+        sb.render(ctx);
+
+        // ── Universal Command Palette Overlay (Ctrl+Shift+P) ──
+        let entries = palette_entries();
+        let view_cmd = self.clone();
+        CommandPalette::new(self.palette.clone(), &entries, w, h, move |cmd| {
+            view_cmd.execute_command(cmd);
+        })
+        .placeholder("Jump to a settings page or action…")
+        .render(ctx);
     }
 }
 
 impl CuriaView {
-    fn network(&self, ctx: &mut Ctx, x0: f32, pw: f32, h: f32) {
+    fn network(&self, ctx: &mut Ctx, x0: f32, pw: f32, y0: f32, y_end: f32) {
         let p = self.page.get_cloned();
         let t = ctx.theme;
-        let mut y = em(20.0);
-        text(ctx, x0, y + em(16.0), "Network", type_size::XL, Weight::Semibold, t.text_primary());
-        y += em(48.0);
+        let mut y = y0 + em(18.0);
+        text(ctx, x0, y + em(12.0), "Network", type_size::MD, Weight::Semibold, t.text_primary());
+        y += em(36.0);
 
-        // Status.
+        // Single-CTA priority across the entire Network page (<= 1 accent_fill in every state):
+        // trust_prompt > asking (passphrase/enterprise Join) > ip_editing > dns_editing > captive portal > wired sign-in.
+        let primary_trust = p.trusting.is_some();
+        let primary_ask = !primary_trust && p.asking.is_some();
+        let primary_ip = !primary_trust && !primary_ask && p.show_details && p.ip_editing.is_some();
+        let primary_dns = !primary_trust && !primary_ask && !primary_ip && p.show_details && p.dns_editing;
+        let primary_portal = !primary_trust && !primary_ask && !primary_ip && !primary_dns && p.sign_in_offer() == Some(true);
+        let primary_wired = !primary_trust && !primary_ask && !primary_ip && !primary_dns && !primary_portal;
+
+        // Status card.
         let ch = em(64.0);
-        rect(ctx, x0, y, pw, ch, t.bg_surface(), 8.0);
+        card(ctx, x0, y, pw, ch);
         let s = p.status.as_ref().filter(|_| p.reachable);
         let g = match s {
             None => ph::WIFI_SLASH,
@@ -233,15 +755,15 @@ impl CuriaView {
                 Link::Wifi => bars_glyph(s.bars.unwrap_or(4)),
             },
         };
-        icon(ctx, x0 + em(16.0), y + em(20.0), g, em(24.0), t.text_secondary());
+        icon(ctx, x0 + em(16.0), y + (ch - 20.0) / 2.0, g, 20.0, t.text_secondary());
         let (head, sub) = headline(p.status.as_ref(), p.reachable);
         match &sub {
             Some(sub) => {
-                text(ctx, x0 + em(56.0), y + em(24.0), &head, type_size::MD, Weight::Medium, t.text_primary());
-                text(ctx, x0 + em(56.0), y + em(44.0), sub, type_size::SM, Weight::Regular, t.text_secondary());
+                text(ctx, x0 + em(52.0), y + em(23.0), &head, type_size::MD, Weight::Medium, t.text_primary());
+                text(ctx, x0 + em(52.0), y + em(43.0), sub, type_size::SM, Weight::Regular, t.text_secondary());
             }
             None => {
-                text(ctx, x0 + em(56.0), y + ch / 2.0, &head, type_size::MD, Weight::Medium, t.text_primary());
+                text(ctx, x0 + em(52.0), y + ch / 2.0, &head, type_size::MD, Weight::Medium, t.text_primary());
             }
         }
         let mut bx = x0 + pw - em(16.0);
@@ -260,18 +782,19 @@ impl CuriaView {
             let bw = width(label, type_size::SM, Weight::Medium) + em(24.0);
             bx -= bw;
             let pg = self.page.clone();
-            button(ctx, bx, y + (ch - em(30.0)) / 2.0, label, if needed { Look::Primary } else { Look::Ghost }, true, move || {
+            let look = if needed && primary_portal { Look::Primary } else if needed { Look::Secondary } else { Look::Ghost };
+            button(ctx, bx, y + (ch - em(30.0)) / 2.0, label, look, true, move || {
                 let token = pergola::clipboard::current_activation();
                 with(&pg, |p| p.sign_in(token))
             });
         }
-        y += ch + em(24.0);
+        y += ch + em(20.0);
         if !p.reachable {
             return;
         }
 
         if p.trusting.is_some() {
-            y = self.trust_prompt(ctx, &p, x0, pw, y);
+            y = self.trust_prompt(ctx, &p, x0, pw, y, primary_trust);
         }
 
         // Wired 802.1X (wifi.md §7.5): a port whose switch asks to sign in.
@@ -279,14 +802,15 @@ impl CuriaView {
             text(ctx, x0, y + em(10.0), "Wired network", type_size::SM, Weight::Semibold, t.text_secondary());
             y += em(28.0);
             let rh = em(44.0);
-            icon(ctx, x0 + em(12.0), y + em(13.0), ph::PLUGS_CONNECTED, em(18.0), t.text_secondary());
+            card(ctx, x0, y, pw, rh);
+            icon(ctx, x0 + em(12.0), y + (rh - 16.0) / 2.0, ph::PLUGS_CONNECTED, 16.0, t.text_secondary());
             let port = format!("Ethernet ({})", i.name);
-            text(ctx, x0 + em(44.0), y + rh / 2.0, &port, type_size::SM, Weight::Medium, t.text_primary());
-            let lx = x0 + em(44.0) + width(&port, type_size::SM, Weight::Medium) + em(16.0);
+            text(ctx, x0 + em(40.0), y + rh / 2.0, &port, type_size::SM, Weight::Medium, t.text_primary());
+            let lx = x0 + em(40.0) + width(&port, type_size::SM, Weight::Medium) + em(16.0);
             text(ctx, lx, y + rh / 2.0, &crate::network::wired_label(i).unwrap_or_default(), type_size::SM, Weight::Regular, t.text_secondary());
             let state = i.dot1x.as_deref().unwrap_or("");
             let open = p.asking.as_deref() == Some(crate::network::WIRED);
-            let mut bx = x0 + pw - em(8.0);
+            let mut bx = x0 + pw - em(12.0);
             let by = y + (rh - em(30.0)) / 2.0;
             if state == "authorized" || state == "failed" || state == "running" {
                 let label = "Forget sign-in";
@@ -298,13 +822,13 @@ impl CuriaView {
             let label = if state == "needed" { "Sign in…" } else { "Change sign-in…" };
             bx -= width(label, type_size::SM, Weight::Medium) + em(24.0);
             let pg = self.page.clone();
-            let look = if state == "needed" || state == "failed" { Look::Primary } else { Look::Secondary };
+            let look = if primary_wired && (state == "needed" || state == "failed") { Look::Primary } else { Look::Secondary };
             button(ctx, bx, by, label, look, !open, move || with(&pg, NetPage::sign_in_wired));
             y += rh;
             if open && p.ent.is_some() {
-                y = self.enterprise_sheet(ctx, &p, x0, pw, y);
+                y = self.enterprise_sheet(ctx, &p, x0, pw, y, primary_ask);
             }
-            y += em(20.0);
+            y += em(18.0);
         }
 
         // Networks around.
@@ -316,7 +840,7 @@ impl CuriaView {
             button(ctx, x0 + pw - bw, y - em(5.0), label, Look::Ghost, true, move || with(&pg, |p| p.wants.push(crate::network::Want::Scan)));
         }
         y += em(28.0);
-        let rh = em(40.0);
+        let rh = em(38.0);
         let listed = p.listed();
         if listed.is_empty() {
             let msg = if p.scanned { "No networks found" } else { "Looking for networks…" };
@@ -327,9 +851,11 @@ impl CuriaView {
             let ssid = n.ssid.clone();
             let pg = self.page.clone();
             let on = p.is_connected(&n.ssid);
-            area(ctx, Rect::new(x0, y, pw, rh), 6.0, Color::TRANSPARENT, t.state_hover(), move || with(&pg, |p| p.pick(&ssid)));
-            icon(ctx, x0 + em(12.0), y + em(11.0), bars_glyph(n.bars), em(18.0), t.text_secondary());
-            text(ctx, x0 + em(44.0), y + rh / 2.0, &name(&n.ssid), type_size::SM, if on { Weight::Semibold } else { Weight::Regular }, t.text_primary());
+            let row_bg = if on { t.accent_bg() } else { Color::TRANSPARENT };
+            let row_hov = if on { t.state_hover().over(t.accent_bg()) } else { t.state_hover() };
+            area(ctx, Rect::new(x0, y, pw, rh), 6.0, row_bg, row_hov, move || with(&pg, |p| p.pick(&ssid)));
+            icon(ctx, x0 + em(12.0), y + (rh - 16.0) / 2.0, bars_glyph(n.bars), 16.0, if on { t.accent_fg() } else { t.text_secondary() });
+            text(ctx, x0 + em(40.0), y + rh / 2.0, &name(&n.ssid), type_size::SM, if on { Weight::Semibold } else { Weight::Regular }, if on { t.accent_fg() } else { t.text_primary() });
             let mut right = security_label(&n.security).to_string();
             if on {
                 right = format!("Connected · {right}");
@@ -343,16 +869,16 @@ impl CuriaView {
             ctx.pop();
             y += rh;
             if p.asking.as_deref() == Some(n.ssid.as_slice()) && p.ent.is_some() {
-                y = self.enterprise_sheet(ctx, &p, x0, pw, y);
+                y = self.enterprise_sheet(ctx, &p, x0, pw, y, primary_ask);
             } else if p.asking.as_deref() == Some(n.ssid.as_slice()) {
                 let fy = y + em(4.0);
-                let fx = x0 + em(44.0);
+                let fx = x0 + em(40.0);
                 let fw = (pw - em(260.0)).clamp(em(160.0), em(320.0));
                 self.cred.clone().at(fx, fy).size(fw, em(32.0)).render(ctx);
                 let pg = self.page.clone();
                 let bx = fx + fw + em(12.0);
                 let ready = p.joining.is_none() && p.armed.is_none() && p.field_up;
-                let jw = button(ctx, bx, fy + em(1.0), "Join", Look::Primary, ready, move || {
+                let jw = button(ctx, bx, fy + em(1.0), "Join", if primary_ask { Look::Primary } else { Look::Secondary }, ready, move || {
                     with(&pg, |p| p.join_pressed(std::time::Instant::now()));
                 });
                 let pg = self.page.clone();
@@ -368,7 +894,7 @@ impl CuriaView {
                 }
             }
         }
-        y += em(20.0);
+        y += em(18.0);
 
         // Saved networks.
         text(ctx, x0, y + em(10.0), "Saved networks", type_size::SM, Weight::Semibold, t.text_secondary());
@@ -382,24 +908,27 @@ impl CuriaView {
             rect(ctx, x0, y + sh - 1.0, pw, 1.0, t.border_default(), 0.0);
             text(ctx, x0 + em(12.0), y + sh / 2.0, &name(&pr.ssid), type_size::SM, Weight::Medium, t.text_primary());
             let by = y + (sh - em(30.0)) / 2.0;
-            let mut bx = x0 + em(170.0);
+            let mut bx = x0 + em(156.0);
             let ssid = pr.ssid.clone();
             let pg = self.page.clone();
             let on = pr.auto;
-            bx += button(ctx, bx, by, if on { "Auto-join: on" } else { "Auto-join: off" }, Look::Secondary, true, move || with(&pg, |p| p.set_auto(&ssid, !on))) + em(6.0);
+            bx += button(ctx, bx, by, if on { "Auto-join: on" } else { "Auto-join: off" }, if on { Look::Active } else { Look::Secondary }, true, move || with(&pg, |p| p.set_auto(&ssid, !on))) + em(6.0);
             let (ssid, pg, m) = (pr.ssid.clone(), self.page.clone(), pr.metered);
-            bx += button(ctx, bx, by, if m { "Metered" } else { "Not metered" }, Look::Secondary, true, move || with(&pg, |p| p.set_metered(&ssid, !m))) + em(6.0);
+            bx += button(ctx, bx, by, if m { "Metered" } else { "Not metered" }, if m { Look::Active } else { Look::Secondary }, true, move || with(&pg, |p| p.set_metered(&ssid, !m))) + em(6.0);
             let mi = MAC_POLICIES.iter().position(|(k, _)| *k == pr.mac).unwrap_or(0);
             let (ssid, pg) = (pr.ssid.clone(), self.page.clone());
             let short = ["Address: per network", "Address: new each time", "Address: device's own"][mi];
             bx += button(ctx, bx, by, short, Look::Secondary, true, move || with(&pg, |p| p.set_mac(&ssid, (mi + 1) % MAC_POLICIES.len()))) + em(6.0);
-            let (ssid, pg) = (pr.ssid.clone(), self.page.clone());
-            bx += button(ctx, bx, by, "−", Look::Ghost, true, move || with(&pg, |p| p.bump_prio(&ssid, -1)));
-            let pt = format!("Priority {}", pr.prio);
-            text(ctx, bx + em(4.0), y + sh / 2.0, &pt, type_size::SM, Weight::Regular, t.text_secondary());
-            bx += width(&pt, type_size::SM, Weight::Regular) + em(8.0);
-            let (ssid, pg) = (pr.ssid.clone(), self.page.clone());
-            button(ctx, bx, by, "+", Look::Ghost, true, move || with(&pg, |p| p.bump_prio(&ssid, 1)));
+            let (ssid1, pg1) = (pr.ssid.clone(), self.page.clone());
+            let (ssid2, pg2) = (pr.ssid.clone(), self.page.clone());
+            priority_stepper(
+                ctx,
+                bx,
+                by,
+                pr.prio,
+                move || with(&pg1, |p| p.bump_prio(&ssid1, -1)),
+                move || with(&pg2, |p| p.bump_prio(&ssid2, 1)),
+            );
             let asking = p.confirm_forget.as_deref() == Some(pr.ssid.as_slice());
             let label = if asking { "Forget it" } else { "Forget" };
             let fw = width(label, type_size::SM, Weight::Medium) + em(24.0);
@@ -407,7 +936,7 @@ impl CuriaView {
             button(ctx, x0 + pw - fw, by, label, if asking { Look::Danger } else { Look::Ghost }, true, move || with(&pg, |p| p.forget(&ssid)));
             y += sh;
         }
-        y += em(20.0);
+        y += em(16.0);
 
         // Details.
         {
@@ -420,7 +949,6 @@ impl CuriaView {
             // Interfaces, IP settings and DNS servers scroll: the rows that
             // open to type in can run past the window's foot.
             let top = y;
-            let foot = if p.notice.is_some() { em(52.0) } else { em(8.0) };
             let content = pergola::view::Draw(|ctx: &mut Ctx| {
                 let t = ctx.theme;
                 let g = ctx.push(Node::stack(pergola::geom::Axis::Vertical, Rect::new(0.0, 0.0, pw, 0.0), 0.0));
@@ -445,13 +973,13 @@ impl CuriaView {
                     }
                 }
                 y += em(12.0);
-                y = self.ip_settings(ctx, &p, 0.0, pw, y) + em(8.0);
+                y = self.ip_settings(ctx, &p, 0.0, pw, y, primary_ip, primary_dns) + em(8.0);
                 if let Some(Node::Stack { rect, .. }) = ctx.tree.get_mut(g) {
                     rect.size.h = y;
                 }
                 ctx.pop();
             });
-            ScrollView::new(self.net_scroll.clone(), Rect::new(x0, top, pw, (h - top - foot).max(em(60.0))), content)
+            ScrollView::new(self.net_scroll.clone(), Rect::new(x0, top, pw, (y_end - top - em(8.0)).max(em(60.0))), content)
                 .key(96)
                 .backdrop(t.bg_canvas())
                 .emit(ctx);
@@ -463,13 +991,6 @@ impl CuriaView {
             let id = ctx.add(Node::Rect { rect: Rect::new(0.0, 0.0, w, h), fill: Color::TRANSPARENT, radius: 0.0 });
             ctx.slot(id, crate::vpn::PICK_SLOT);
         }
-
-        // The last outcome, at the foot.
-        if let Some(n) = &p.notice {
-            let ny = h - em(44.0);
-            rect(ctx, x0, ny, pw, em(32.0), if n.error { t.state_hover() } else { t.bg_surface() }, 6.0);
-            text(ctx, x0 + em(12.0), ny + em(16.0), &n.text, type_size::SM, Weight::Medium, if n.error { t.danger_fg() } else { t.text_primary() });
-        }
     }
 }
 
@@ -480,10 +1001,10 @@ impl CuriaView {
     ///
     /// A work or campus network (802.1X, wifi.md §7.4): username, Arca's
     /// password field, the sign-in method, and how its server is checked.
-    fn enterprise_sheet(&self, ctx: &mut Ctx, p: &NetPage, x0: f32, pw: f32, mut y: f32) -> f32 {
+    fn enterprise_sheet(&self, ctx: &mut Ctx, p: &NetPage, x0: f32, pw: f32, mut y: f32, allow_primary: bool) -> f32 {
         let t = ctx.theme;
         let Some(f) = &p.ent else { return y };
-        let fx = x0 + em(44.0);
+        let fx = x0 + em(40.0);
         let fw = ((pw - em(120.0)) / 2.0).clamp(em(150.0), em(260.0));
         let fy = y + em(4.0);
         let fields = (self.net_fields[5].clone(), self.net_fields[6].clone(), self.net_fields[7].clone());
@@ -546,7 +1067,7 @@ impl CuriaView {
         if let (true, Some((_, pem))) = (f.tls(), &f.request) {
             let lines: Vec<&str> = pem.lines().collect();
             let mh = em(40.0) + em(13.0) * lines.len() as f32 + em(44.0);
-            rect(ctx, fx, y, rx + fw - fx, mh, t.bg_surface(), 8.0);
+            card(ctx, fx, y, rx + fw - fx, mh);
             text(ctx, fx + em(12.0), y + em(18.0), "Give your IT team this certificate request, then import what they sign. The key stays in Arca.", type_size::SM, Weight::Regular, t.text_secondary());
             for (i, l) in lines.iter().enumerate() {
                 text(ctx, fx + em(12.0), y + em(40.0) + em(13.0) * i as f32, l, type_size::XS, Weight::Regular, t.text_primary());
@@ -562,12 +1083,12 @@ impl CuriaView {
                 Some((n, _)) => format!("Signed certificate: {n}"),
                 None => "Import the signed certificate…".to_string(),
             };
-            button(ctx, bx, by, &label, if f.cert.is_some() { Look::Secondary } else { Look::Primary }, p.pick.is_none(), move || with(&pg, NetPage::import_certificate));
+            button(ctx, bx, by, &label, Look::Secondary, p.pick.is_none(), move || with(&pg, NetPage::import_certificate));
             y += mh + em(8.0);
         }
         let ready = p.joining.is_none() && p.armed.is_none() && p.pick.is_none() && if f.tls() { f.cert.is_some() } else { p.field_up };
         let verb = if p.asking.as_deref() == Some(crate::network::WIRED) { "Sign in" } else { "Join" };
-        let jw = button(ctx, fx, y, verb, Look::Primary, ready, join);
+        let jw = button(ctx, fx, y, verb, if allow_primary { Look::Primary } else { Look::Secondary }, ready, join);
         let pg = self.page.clone();
         button(ctx, fx + jw + em(8.0), y, "Cancel", Look::Ghost, true, move || with(&pg, NetPage::cancel_ask));
         y += em(40.0);
@@ -580,11 +1101,11 @@ impl CuriaView {
 
     /// A first join stopped at the server's certificate: what it is, and
     /// "Trust this server" (pinned for this network only).
-    fn trust_prompt(&self, ctx: &mut Ctx, p: &NetPage, x0: f32, pw: f32, mut y: f32) -> f32 {
+    fn trust_prompt(&self, ctx: &mut Ctx, p: &NetPage, x0: f32, pw: f32, mut y: f32, allow_primary: bool) -> f32 {
         let t = ctx.theme;
         let Some((ssid, seen)) = &p.trusting else { return y };
         let h = em(150.0);
-        rect(ctx, x0, y, pw, h, t.bg_surface(), 8.0);
+        card(ctx, x0, y, pw, h);
         let tx = x0 + em(16.0);
         text(ctx, tx, y + em(20.0), &format!("Trust the server of {}?", name(ssid)), type_size::MD, Weight::Semibold, t.text_primary());
         let names = if seen.names.is_empty() { seen.subject.clone() } else { seen.names.join(", ") };
@@ -600,14 +1121,15 @@ impl CuriaView {
         }
         let by = y + h - em(40.0);
         let pg = self.page.clone();
-        let w = button(ctx, tx, by, "Trust this server", Look::Primary, p.joining.is_none(), move || with(&pg, NetPage::trust));
+        let w = button(ctx, tx, by, "Trust this server", if allow_primary { Look::Primary } else { Look::Secondary }, p.joining.is_none(), move || with(&pg, NetPage::trust));
         let pg = self.page.clone();
         button(ctx, tx + w + em(8.0), by, "Don't trust", Look::Ghost, true, move || with(&pg, NetPage::dont_trust));
         y += h + em(16.0);
         y
     }
 
-    fn ip_settings(&self, ctx: &mut Ctx, p: &NetPage, x0: f32, pw: f32, mut y: f32) -> f32 {
+    #[allow(clippy::too_many_arguments)]
+    fn ip_settings(&self, ctx: &mut Ctx, p: &NetPage, x0: f32, pw: f32, mut y: f32, primary_ip: bool, primary_dns: bool) -> f32 {
         let t = ctx.theme;
         text(ctx, x0, y + em(10.0), "IP settings", type_size::SM, Weight::Semibold, t.text_secondary());
         y += em(28.0);
@@ -656,7 +1178,7 @@ impl CuriaView {
                 let by = fy + em(40.0);
                 let (pg, f) = (self.page.clone(), self.net_fields.clone());
                 let mut bx = fx;
-                bx += button(ctx, bx, by, "Use this address", Look::Primary, true, move || {
+                bx += button(ctx, bx, by, "Use this address", if primary_ip { Look::Primary } else { Look::Secondary }, true, move || {
                     let v: Vec<String> = f.iter().take(3).map(|s| s.get_cloned().text().to_string()).collect();
                     with(&pg, |p| p.save_ip(false, &v[0], &v[1], &v[2]));
                 }) + em(8.0);
@@ -723,7 +1245,7 @@ impl CuriaView {
                 .render(ctx);
             let (pg, f, ft) = (self.page.clone(), self.net_fields[3].clone(), self.net_fields[4].clone());
             let bx = fx + fw + em(8.0);
-            let sw = button(ctx, bx, fy + em(1.0), "Save", Look::Primary, true, move || {
+            let sw = button(ctx, bx, fy + em(1.0), "Save", if primary_dns { Look::Primary } else { Look::Secondary }, true, move || {
                 let v = f.get_cloned().text().to_string();
                 let n = ft.get_cloned().text().to_string();
                 with(&pg, |p| p.save_dns(&v, &n));
@@ -743,14 +1265,14 @@ impl CuriaView {
 
     /// The Devices page (curia.md §3a): what dispensatord decided for each
     /// device. Read-only.
-    fn devices(&self, ctx: &mut Ctx, x0: f32, pw: f32, h: f32) {
+    fn devices(&self, ctx: &mut Ctx, x0: f32, pw: f32, y0: f32, y_end: f32) {
         let d = self.devs.get_cloned();
         let t = ctx.theme;
-        let mut y = em(20.0);
-        text(ctx, x0, y + em(16.0), "Devices", type_size::XL, Weight::Semibold, t.text_primary());
-        y += em(40.0);
+        let mut y = y0 + em(18.0);
+        text(ctx, x0, y + em(12.0), "Devices", type_size::MD, Weight::Semibold, t.text_primary());
+        y += em(32.0);
         text(ctx, x0, y + em(10.0), &d.summary(), type_size::SM, Weight::Regular, t.text_secondary());
-        y += em(28.0);
+        y += em(26.0);
         self.secure_boot_section(ctx, x0, pw, &mut y);
         let rows = d.rows();
         if rows.is_empty() {
@@ -759,7 +1281,7 @@ impl CuriaView {
         let rh = em(36.0);
         let devs = self.devs.clone();
         let list = d.devices().to_vec();
-        VirtualList::new(self.dev_scroll.clone(), Rect::new(x0, y, pw, (h - y - em(16.0)).max(rh)), rows.len(), rh, move |i, ctx| {
+        VirtualList::new(self.dev_scroll.clone(), Rect::new(x0, y, pw, (y_end - y - em(8.0)).max(rh)), rows.len(), rh, move |i, ctx| {
             let t = ctx.theme;
             let row = ctx.push(Node::stack(pergola::geom::Axis::Vertical, Rect::new(0.0, 0.0, pw, rh), 0.0));
             ctx.set_flex(row, FlexStyle { free: true, ..FlexStyle::default() });
@@ -771,9 +1293,9 @@ impl CuriaView {
                     let dev = &list[*k];
                     let (dv, k2) = (devs.clone(), *k);
                     let open = d.is_open(dev);
-                    area(ctx, Rect::new(0.0, 1.0, pw, rh - 2.0), 6.0, if open { t.state_hover() } else { Color::TRANSPARENT }, t.state_hover(), move || with_devs(&dv, |p| p.toggle(k2)));
+                    area(ctx, Rect::new(0.0, 1.0, pw, rh - 2.0), 6.0, if open { t.accent_bg() } else { Color::TRANSPARENT }, t.state_hover(), move || with_devs(&dv, |p| p.toggle(k2)));
                     let warn = Group::of(dev) == Group::Nobody;
-                    icon(ctx, em(12.0), (rh - em(16.0)) / 2.0, if open { ph::CARET_DOWN } else { ph::CARET_RIGHT }, em(14.0), t.text_tertiary());
+                    icon(ctx, em(12.0), (rh - 14.0) / 2.0, if open { ph::CARET_DOWN } else { ph::CARET_RIGHT }, 14.0, t.text_tertiary());
                     let mut x = em(34.0);
                     if let Some(k) = devices::kind(dev) {
                         text(ctx, x, rh / 2.0, k, type_size::SM, Weight::Medium, t.text_primary());
@@ -825,12 +1347,12 @@ impl CuriaView {
     /// The Display page (curia.md §11): light or dark, text size, and each
     /// monitor's UI size, resolution and place, over forum-wm's settings
     /// socket.
-    fn display(&self, ctx: &mut Ctx, x0: f32, pw: f32, h: f32) {
+    fn display(&self, ctx: &mut Ctx, x0: f32, pw: f32, y0: f32, y_end: f32) {
         let d = self.disp.get_cloned();
         let t = ctx.theme;
-        let mut y = em(20.0);
-        text(ctx, x0, y + em(16.0), "Display", type_size::XL, Weight::Semibold, t.text_primary());
-        y += em(48.0);
+        let mut y = y0 + em(18.0);
+        text(ctx, x0, y + em(12.0), "Display", type_size::MD, Weight::Semibold, t.text_primary());
+        y += em(36.0);
         let s = match &d.state {
             None => {
                 text(ctx, x0, y + em(10.0), "Asking Forum for the display settings…", type_size::SM, Weight::Regular, t.text_tertiary());
@@ -838,71 +1360,95 @@ impl CuriaView {
             }
             Some(Err(why)) => {
                 let ch = em(64.0);
-                rect(ctx, x0, y, pw, ch, t.bg_surface(), 8.0);
-                icon(ctx, x0 + em(16.0), y + em(20.0), ph::MONITOR, em(24.0), t.text_secondary());
-                text(ctx, x0 + em(56.0), y + em(24.0), "Display settings are not available", type_size::MD, Weight::Medium, t.text_primary());
-                text(ctx, x0 + em(56.0), y + em(44.0), &format!("{why}; trying again"), type_size::SM, Weight::Regular, t.text_secondary());
+                card(ctx, x0, y, pw, ch);
+                icon(ctx, x0 + em(16.0), y + (ch - 20.0) / 2.0, ph::MONITOR, 20.0, t.text_secondary());
+                text(ctx, x0 + em(52.0), y + em(23.0), "Display settings are not available", type_size::MD, Weight::Medium, t.text_primary());
+                text(ctx, x0 + em(52.0), y + em(43.0), &format!("{why}; trying again"), type_size::SM, Weight::Regular, t.text_secondary());
                 return;
             }
             Some(Ok(s)) => s.clone(),
         };
-        // The resolution waiting to be kept.
+        // The resolution waiting to be kept (only Primary CTA on Display page).
         if let Some(left) = d.trial_left(std::time::Instant::now()) {
             let ch = em(48.0);
-            rect(ctx, x0, y, pw, ch, t.bg_surface(), 8.0);
+            card(ctx, x0, y, pw, ch);
             text(ctx, x0 + em(16.0), y + ch / 2.0, &format!("Keep this resolution? Going back in {left} s"), type_size::SM, Weight::Medium, t.text_primary());
             let (pg, pg2) = (self.disp.clone(), self.disp.clone());
             let bw = width("Go back", type_size::SM, Weight::Medium) + em(24.0);
             let kw = width("Keep", type_size::SM, Weight::Medium) + em(24.0);
             button(ctx, x0 + pw - bw - em(12.0), y + (ch - em(30.0)) / 2.0, "Go back", Look::Secondary, true, move || with_disp(&pg2, DispPage::revert_mode));
             button(ctx, x0 + pw - bw - kw - em(18.0), y + (ch - em(30.0)) / 2.0, "Keep", Look::Primary, true, move || with_disp(&pg, DispPage::keep_mode));
-            y += ch + em(16.0);
+            y += ch + em(14.0);
         }
 
         // The rest scrolls: at a large text or UI size, or on a small mode,
         // the monitors' rows run past the window.
-        let foot = if d.notice.is_some() { em(52.0) } else { em(8.0) };
         let top = y;
         let content = pergola::view::Draw(|ctx: &mut Ctx| {
+            let t = ctx.theme;
             let g = ctx.push(Node::stack(pergola::geom::Axis::Vertical, Rect::new(0.0, 0.0, pw, 0.0), 0.0));
             ctx.set_flex(g, FlexStyle { free: true, ..FlexStyle::default() });
-            let x0 = 0.0;
-            let mut y = em(4.0);
-            let lx = x0 + em(140.0);
+            let mut y = em(2.0);
+            let pad = em(16.0);
+            let lx = pad + em(124.0);
+            let avail_w = (pw - lx - pad).max(em(220.0));
             let label = |ctx: &mut Ctx, y: f32, l: &str| {
-                text(ctx, x0, y + em(15.0), l, type_size::SM, Weight::Medium, ctx.theme.text_secondary());
+                text(ctx, pad, y + em(15.0), l, type_size::SM, Weight::Medium, ctx.theme.text_secondary());
             };
-            // A row of choices; the chosen one is drawn as the primary button.
-            fn choices(ctx: &mut Ctx, x: f32, y: f32, items: Vec<(String, bool, Box<dyn Fn()>)>) {
-                let mut x = x;
-                for (l, on, f) in items {
-                    x += button(ctx, x, y, &l, if on { Look::Primary } else { Look::Secondary }, true, f) + em(6.0);
-                }
-            }
 
-            label(ctx, y, "Appearance");
-            choices(ctx, lx, y, [(false, "Light"), (true, "Dark")].into_iter().map(|(dark, l)| {
+            // Appearance & Text Size elevated card.
+            let gen_h = em(104.0);
+            card(ctx, 0.0, y, pw, gen_h);
+            let ry = y + em(14.0);
+            label(ctx, ry, "Appearance");
+            {
                 let pg = self.disp.clone();
-                (l.to_string(), s.dark == dark, Box::new(move || with_disp(&pg, |p| p.set_dark(dark))) as Box<dyn Fn()>)
-            }).collect());
-            y += em(42.0);
-            label(ctx, y, "Text size");
-            choices(ctx, lx, y, fresco_protocol::TEXT_SIZES.iter().map(|&m| {
+                segmented_row(
+                    ctx,
+                    lx,
+                    ry,
+                    avail_w,
+                    vec!["Light".into(), "Dark".into()],
+                    if s.dark { 1 } else { 0 },
+                    move |idx| with_disp(&pg, |p| p.set_dark(idx == 1)),
+                );
+            }
+            let ry2 = ry + em(44.0);
+            label(ctx, ry2, "Text size");
+            {
+                let sizes = fresco_protocol::TEXT_SIZES;
+                let labels: Vec<String> = sizes.iter().map(|&m| format!("{}%", m / 10)).collect();
+                let cur = sizes.iter().position(|&m| m == s.text_size).unwrap_or(0);
                 let pg = self.disp.clone();
-                (format!("{}%", m / 10), s.text_size == m, Box::new(move || with_disp(&pg, |p| p.set_text_size(m))) as Box<dyn Fn()>)
-            }).collect());
-            y += em(52.0);
+                segmented_row(ctx, lx, ry2, avail_w, labels, cur, move |idx| {
+                    if let Some(&m) = sizes.get(idx) {
+                        with_disp(&pg, |p| p.set_text_size(m));
+                    }
+                });
+            }
+            y += gen_h + em(16.0);
 
             if s.outputs.is_empty() {
-                rect(ctx, x0, y, pw, 1.0, t.border_default(), 0.0);
-                text(ctx, x0, y + em(24.0), "No monitor is connected (this session draws off-screen)", type_size::SM, Weight::Regular, t.text_tertiary());
+                card(ctx, 0.0, y, pw, em(48.0));
+                text(ctx, pad, y + em(24.0), "No monitor is connected (this session draws off-screen)", type_size::SM, Weight::Regular, t.text_tertiary());
+                y += em(56.0);
             }
             let first = s.outputs.first().map(|o| o.output);
             for (i, o) in s.outputs.iter().enumerate() {
-                rect(ctx, x0, y, pw, 1.0, t.border_default(), 0.0);
-                y += em(12.0);
-                icon(ctx, x0, y + em(4.0), ph::MONITOR, em(18.0), t.text_secondary());
-                text(ctx, x0 + em(28.0), y + em(13.0), &disp::output_name(i, o), type_size::MD, Weight::Semibold, t.text_primary());
+                let is_main = i == 0;
+                let has_place = first.is_some() && i > 0;
+                let mirroring = has_place && d.mirrors(o).is_some();
+                let modes_len = if is_main && d.picking_mode { d.mode_choices().len().min(12) } else { 0 };
+                let card_h = em(14.0)
+                    + em(34.0) // header
+                    + em(42.0) // UI size
+                    + if is_main { em(38.0) + if d.picking_mode { modes_len as f32 * em(30.0) + em(8.0) } else { 0.0 } } else { 0.0 }
+                    + if has_place { em(42.0) + if !mirroring { em(16.0) } else { 0.0 } } else { 0.0 }
+                    + em(12.0);
+                card(ctx, 0.0, y, pw, card_h);
+                let mut cy = y + em(14.0);
+                icon(ctx, pad, cy + em(4.0), ph::MONITOR, 16.0, t.text_secondary());
+                text(ctx, pad + em(24.0), cy + em(12.0), &disp::output_name(i, o), type_size::MD, Weight::Semibold, t.text_primary());
                 let right = if !o.present {
                     "Not connected".to_string()
                 } else if let Some(m) = d.mirrors(o) {
@@ -911,31 +1457,43 @@ impl CuriaView {
                     format!("{} × {} · scale {:.2}", o.rect.w, o.rect.h, o.scale_milli as f32 / 1000.0)
                 };
                 let rw = width(&right, type_size::SM, Weight::Regular);
-                text(ctx, x0 + pw - rw, y + em(13.0), &right, type_size::SM, Weight::Regular, t.text_secondary());
-                y += em(36.0);
+                text(ctx, pw - pad - rw, cy + em(12.0), &right, type_size::SM, Weight::Regular, t.text_secondary());
+                cy += em(34.0);
 
-                label(ctx, y, "UI size");
-                let out = o.output;
-                let def = disp::default_ui_size(o);
-                choices(ctx, lx, y, fresco_protocol::UI_SIZES.iter().map(|&m| {
+                label(ctx, cy, "UI size");
+                {
+                    let out = o.output;
+                    let def = disp::default_ui_size(o);
+                    let sizes = fresco_protocol::UI_SIZES;
+                    let labels: Vec<String> = sizes
+                        .iter()
+                        .map(|&m| {
+                            let mut l = disp::ui_size_label(m);
+                            if m == def && m != 1000 {
+                                l.push_str(" (default)");
+                            }
+                            l
+                        })
+                        .collect();
+                    let cur = sizes.iter().position(|&m| m == o.ui_size_milli).unwrap_or(0);
                     let pg = self.disp.clone();
-                    let mut l = disp::ui_size_label(m);
-                    if m == def && m != 1000 {
-                        l.push_str(" (default)");
-                    }
-                    (l, o.ui_size_milli == m, Box::new(move || with_disp(&pg, |p| p.set_ui_size(out, m))) as Box<dyn Fn()>)
-                }).collect());
-                y += em(42.0);
+                    segmented_row(ctx, lx, cy, avail_w, labels, cur, move |idx| {
+                        if let Some(&m) = sizes.get(idx) {
+                            with_disp(&pg, |p| p.set_ui_size(out, m));
+                        }
+                    });
+                }
+                cy += em(42.0);
 
                 // The resolution: forum-wm switches the main monitor's mode only.
-                if i == 0 {
-                    label(ctx, y, "Resolution");
+                if is_main {
+                    label(ctx, cy, "Resolution");
                     let cur = d.current_mode().map(|m| disp::mode_label(&m)).unwrap_or_else(|| "unknown".into());
-                    text(ctx, lx, y + em(15.0), &cur, type_size::SM, Weight::Regular, t.text_primary());
+                    text(ctx, lx, cy + em(15.0), &cur, type_size::SM, Weight::Regular, t.text_primary());
                     let cx = lx + width(&cur, type_size::SM, Weight::Regular) + em(16.0);
                     let pg = self.disp.clone();
-                    button(ctx, cx, y, if d.picking_mode { "Close" } else { "Change…" }, Look::Ghost, d.trial.is_none(), move || with_disp(&pg, DispPage::toggle_modes));
-                    y += em(38.0);
+                    button(ctx, cx, cy, if d.picking_mode { "Close" } else { "Change…" }, Look::Ghost, d.trial.is_none(), move || with_disp(&pg, DispPage::toggle_modes));
+                    cy += em(38.0);
                     if d.picking_mode {
                         for m in d.mode_choices().into_iter().take(12) {
                             let pg = self.disp.clone();
@@ -944,62 +1502,53 @@ impl CuriaView {
                             if m.preferred {
                                 l.push_str(" (native)");
                             }
-                            area(ctx, Rect::new(lx, y, em(320.0), em(30.0)), 6.0, if on { t.state_hover() } else { Color::TRANSPARENT }, t.state_hover(), move || {
+                            area(ctx, Rect::new(lx, cy, em(320.0), em(30.0)), 6.0, if on { t.accent_bg() } else { Color::TRANSPARENT }, t.state_hover(), move || {
                                 with_disp(&pg, |p| p.pick_mode(m, std::time::Instant::now()))
                             });
-                            text(ctx, lx + em(12.0), y + em(15.0), &l, type_size::SM, if on { Weight::Semibold } else { Weight::Regular }, t.text_primary());
+                            text(ctx, lx + em(12.0), cy + em(15.0), &l, type_size::SM, if on { Weight::Semibold } else { Weight::Regular }, if on { t.accent_fg() } else { t.text_primary() });
                             ctx.pop();
-                            y += em(30.0);
+                            cy += em(30.0);
                         }
-                        y += em(8.0);
                     }
                 }
 
                 // Where it sits, and mirroring, next to the first monitor.
                 if let (Some(f), true) = (first, i > 0) {
                     let main = &s.outputs[0];
-                    let mirroring = d.mirrors(o).is_some();
-                    label(ctx, y, "Place");
+                    let out = o.output;
+                    label(ctx, cy, "Place");
                     let now = DispPage::placed(o, main);
-                    let mut items: Vec<(String, bool, Box<dyn Fn()>)> = Vec::new();
-                    if !mirroring {
-                        for pl in Place::ALL {
-                            let pg = self.disp.clone();
-                            items.push((pl.label().to_string(), now == Some(pl), Box::new(move || with_disp(&pg, |p| p.place(out, pl, f)))));
-                        }
-                    }
-                    let pg = self.disp.clone();
                     if mirroring {
-                        items.push(("Stop mirroring".to_string(), false, Box::new(move || with_disp(&pg, |p| p.mirror(out, None)))));
+                        let pg = self.disp.clone();
+                        button(ctx, lx, cy, "Stop mirroring", Look::Secondary, true, move || with_disp(&pg, |p| p.mirror(out, None)));
                     } else {
-                        items.push(("Mirror Display 1".to_string(), false, Box::new(move || with_disp(&pg, |p| p.mirror(out, Some(f))))));
+                        let mirror_w = width("Mirror Display 1", type_size::SM, Weight::Medium) + em(24.0);
+                        let seg_max = (avail_w - mirror_w - em(10.0)).max(em(200.0));
+                        let labels: Vec<String> = Place::ALL.iter().map(|pl| pl.label().to_string()).collect();
+                        let cur = now.and_then(|n| Place::ALL.iter().position(|&pl| pl == n)).unwrap_or(0);
+                        let pg = self.disp.clone();
+                        let sw = segmented_row(ctx, lx, cy, seg_max, labels, cur, move |idx| {
+                            if let Some(&pl) = Place::ALL.get(idx) {
+                                with_disp(&pg, |p| p.place(out, pl, f));
+                            }
+                        });
+                        let pg = self.disp.clone();
+                        button(ctx, lx + sw + em(8.0), cy, "Mirror Display 1", Look::Secondary, true, move || with_disp(&pg, |p| p.mirror(out, Some(f))));
+                        text(ctx, lx, cy + em(42.0), "of Display 1", type_size::XS, Weight::Regular, t.text_tertiary());
                     }
-                    choices(ctx, lx, y, items);
-                    if !mirroring {
-                        text(ctx, lx, y + em(44.0), "of Display 1", type_size::XS, Weight::Regular, t.text_tertiary());
-                        y += em(16.0);
-                    }
-                    y += em(42.0);
                 }
-                y += em(8.0);
+                y += card_h + em(12.0);
             }
-
 
             if let Some(Node::Stack { rect, .. }) = ctx.tree.get_mut(g) {
                 rect.size.h = y;
             }
             ctx.pop();
         });
-        ScrollView::new(self.disp_scroll.clone(), Rect::new(x0, top, pw, (h - top - foot).max(em(60.0))), content)
+        ScrollView::new(self.disp_scroll.clone(), Rect::new(x0, top, pw, (y_end - top - em(8.0)).max(em(60.0))), content)
             .key(92)
             .backdrop(t.bg_canvas())
             .emit(ctx);
-
-        if let Some(n) = &d.notice {
-            let ny = h - em(44.0);
-            rect(ctx, x0, ny, pw, em(32.0), t.state_hover(), 6.0);
-            text(ctx, x0 + em(12.0), ny + em(16.0), n, type_size::SM, Weight::Medium, t.danger_fg());
-        }
     }
 }
 
@@ -1022,20 +1571,20 @@ fn level(ctx: &mut Ctx, x: f32, y: f32, w: f32, v: f32, enabled: bool, f: impl F
 
 impl CuriaView {
     /// The Sound page (curia.md §12): the volume, each app playing, and the
-    /// outputs, over choragusd's volume-control socket.
-    fn sound(&self, ctx: &mut Ctx, x0: f32, pw: f32, h: f32) {
+    /// outputs, over choragusd's volume-control socket. Zero `accent_fill`.
+    fn sound(&self, ctx: &mut Ctx, x0: f32, pw: f32, y0: f32, y_end: f32) {
         let p = self.sound.get_cloned();
         let t = ctx.theme;
-        let mut y = em(20.0);
-        text(ctx, x0, y + em(16.0), "Sound", type_size::XL, Weight::Semibold, t.text_primary());
-        y += em(48.0);
+        let mut y = y0 + em(18.0);
+        text(ctx, x0, y + em(12.0), "Sound", type_size::MD, Weight::Semibold, t.text_primary());
+        y += em(36.0);
         match &p.link {
             Some(Err(why)) => {
                 let ch = em(64.0);
-                rect(ctx, x0, y, pw, ch, t.bg_surface(), 8.0);
-                icon(ctx, x0 + em(16.0), y + em(20.0), ph::SPEAKER_X, em(24.0), t.text_secondary());
-                text(ctx, x0 + em(56.0), y + em(24.0), "Sound settings are not available", type_size::MD, Weight::Medium, t.text_primary());
-                text(ctx, x0 + em(56.0), y + em(44.0), &format!("{why}; trying again"), type_size::SM, Weight::Regular, t.text_secondary());
+                card(ctx, x0, y, pw, ch);
+                icon(ctx, x0 + em(16.0), y + (ch - 20.0) / 2.0, ph::SPEAKER_X, 20.0, t.text_secondary());
+                text(ctx, x0 + em(52.0), y + em(23.0), "Sound settings are not available", type_size::MD, Weight::Medium, t.text_primary());
+                text(ctx, x0 + em(52.0), y + em(43.0), &format!("{why}; trying again"), type_size::SM, Weight::Regular, t.text_secondary());
                 return;
             }
             _ if !p.ready() => {
@@ -1045,118 +1594,169 @@ impl CuriaView {
             _ => {}
         }
         let top = y;
-        let sw = (pw - em(300.0)).clamp(em(120.0), em(360.0));
+        let sw = (pw - em(316.0)).clamp(em(120.0), em(360.0));
         let content = pergola::view::Draw(|ctx: &mut Ctx| {
             let t = ctx.theme;
             let g = ctx.push(Node::stack(pergola::geom::Axis::Vertical, Rect::new(0.0, 0.0, pw, 0.0), 0.0));
             ctx.set_flex(g, FlexStyle { free: true, ..FlexStyle::default() });
-            let x0 = 0.0;
-            let lx = x0 + em(140.0);
-            let mut y = em(4.0);
+            let pad = em(16.0);
+            let lx = pad + em(130.0);
+            let avail_w = (pw - lx - pad).max(em(220.0));
+            let mut y = em(2.0);
             let label = |ctx: &mut Ctx, y: f32, l: &str| {
-                text(ctx, x0, y + em(15.0), l, type_size::SM, Weight::Medium, ctx.theme.text_secondary());
+                text(ctx, pad, y + em(15.0), l, type_size::SM, Weight::Medium, ctx.theme.text_secondary());
             };
-            fn choices(ctx: &mut Ctx, x: f32, y: f32, items: Vec<(String, bool, Box<dyn Fn()>)>) {
-                let mut x = x;
-                for (l, on, f) in items {
-                    x += button(ctx, x, y, &l, if on { Look::Primary } else { Look::Secondary }, true, f) + em(6.0);
-                }
-            }
+
+            // Output & Volume elevated card.
+            let out_rows = if let Some(o) = p.current_output() {
+                3 + usize::from(o.channels == 2)
+            } else {
+                0
+            };
+            let main_h = em(24.0) + em(46.0) + em(42.0) + out_rows as f32 * em(42.0);
+            card(ctx, 0.0, y, pw, main_h);
+            let mut cy = y + em(14.0);
 
             // The volume.
-            label(ctx, y, "Volume");
+            label(ctx, cy, "Volume");
             let fixed = p.master_fixed();
             let pg = self.sound.clone();
-            level(ctx, lx, y + em(7.0), sw, p.master, !fixed, move |v| with_sound(&pg, |s| s.set_master(v)));
+            level(ctx, lx, cy + em(7.0), sw, p.master, !fixed, move |v| with_sound(&pg, |s| s.set_master(v)));
             let pct = if fixed { "Fixed".to_string() } else { snd::percent(p.master) };
-            text(ctx, lx + sw + em(12.0), y + em(15.0), &pct, type_size::SM, Weight::Regular, t.text_secondary());
+            text(ctx, lx + sw + em(12.0), cy + em(15.0), &pct, type_size::SM, Weight::Regular, t.text_secondary());
             let pg = self.sound.clone();
-            button(ctx, lx + sw + em(110.0), y, if p.master_muted { "Unmute" } else { "Mute" }, if p.master_muted { Look::Primary } else { Look::Secondary }, true, move || with_sound(&pg, SoundPage::toggle_master_mute));
-            y += em(48.0);
+            button(
+                ctx,
+                lx + sw + em(92.0),
+                cy,
+                if p.master_muted { "Unmute" } else { "Mute" },
+                if p.master_muted { Look::Active } else { Look::Secondary },
+                true,
+                move || with_sound(&pg, SoundPage::toggle_master_mute),
+            );
+            cy += em(46.0);
 
             // The outputs.
-            label(ctx, y, "Output");
+            label(ctx, cy, "Output");
             if p.outputs.is_empty() {
-                text(ctx, lx, y + em(15.0), "No output device", type_size::SM, Weight::Regular, t.text_tertiary());
-                y += em(42.0);
+                text(ctx, lx, cy + em(15.0), "No output device", type_size::SM, Weight::Regular, t.text_tertiary());
+            } else if p.outputs.len() <= 4 {
+                let ids: Vec<u32> = p.outputs.iter().map(|o| o.id).collect();
+                let names: Vec<String> = p.outputs.iter().map(|o| o.name.clone()).collect();
+                let cur = ids.iter().position(|&id| id == p.current).unwrap_or(0);
+                let pg = self.sound.clone();
+                segmented_row(ctx, lx, cy, avail_w, names, cur, move |idx| {
+                    if let Some(&id) = ids.get(idx) {
+                        with_sound(&pg, |s| s.pick_output(id));
+                    }
+                });
             } else {
-                choices(ctx, lx, y, p.outputs.iter().map(|o| {
+                let mut ox = lx;
+                for o in &p.outputs {
                     let (pg, id) = (self.sound.clone(), o.id);
-                    (o.name.clone(), o.id == p.current, Box::new(move || with_sound(&pg, |s| s.pick_output(id))) as Box<dyn Fn()>)
-                }).collect());
-                y += em(42.0);
+                    ox += pill_check(ctx, ox, cy, &o.name, o.id == p.current, true, move || with_sound(&pg, |s| s.pick_output(id))) + em(6.0);
+                }
             }
+            cy += em(42.0);
+
             if let Some(o) = p.current_output() {
-                label(ctx, y, "Balance");
-                text(ctx, lx, y + em(15.0), "Left", type_size::XS, Weight::Regular, t.text_tertiary());
+                label(ctx, cy, "Balance");
+                text(ctx, lx, cy + em(15.0), "Left", type_size::XS, Weight::Regular, t.text_tertiary());
                 let bx = lx + em(36.0);
                 let pg = self.sound.clone();
                 pergola::widgets::Slider::new(Mutable::new(o.balance as f64), -1.0, 1.0)
                     .step(0.05)
-                    .at(bx, y + em(7.0))
+                    .at(bx, cy + em(7.0))
                     .width(sw - em(72.0))
                     .on_change(move |v| with_sound(&pg, |s| s.set_balance(v as f32)))
                     .render(ctx);
-                text(ctx, bx + sw - em(72.0) + em(8.0), y + em(15.0), "Right", type_size::XS, Weight::Regular, t.text_tertiary());
+                text(ctx, bx + sw - em(72.0) + em(8.0), cy + em(15.0), "Right", type_size::XS, Weight::Regular, t.text_tertiary());
                 if o.balance != 0.0 {
                     let pg = self.sound.clone();
-                    button(ctx, lx + sw + em(12.0), y, "Centre", Look::Ghost, true, move || with_sound(&pg, |s| s.set_balance(0.0)));
+                    button(ctx, lx + sw + em(12.0), cy, "Centre", Look::Ghost, true, move || with_sound(&pg, |s| s.set_balance(0.0)));
                 }
-                y += em(42.0);
-                label(ctx, y, "Speakers");
-                choices(ctx, lx, y, snd::LAYOUTS.iter().map(|&(c, l)| {
+                cy += em(42.0);
+                label(ctx, cy, "Speakers");
+                {
+                    let labels: Vec<String> = snd::LAYOUTS.iter().map(|&(_, l)| l.to_string()).collect();
+                    let cur = snd::LAYOUTS.iter().position(|&(c, _)| o.channels == c).unwrap_or(0);
                     let pg = self.sound.clone();
-                    (l.to_string(), o.channels == c, Box::new(move || with_sound(&pg, |s| s.set_layout(c))) as Box<dyn Fn()>)
-                }).collect());
-                y += em(42.0);
+                    segmented_row(ctx, lx, cy, avail_w, labels, cur, move |idx| {
+                        if let Some(&(c, _)) = snd::LAYOUTS.get(idx) {
+                            with_sound(&pg, |s| s.set_layout(c));
+                        }
+                    });
+                }
+                cy += em(42.0);
                 if o.channels == 2 {
-                    label(ctx, y, "Headphone surround");
+                    label(ctx, cy, "Headphone surround");
                     let pg = self.sound.clone();
-                    choices(ctx, lx, y, vec![
-                        ("Off".to_string(), !o.spatial, Box::new({ let pg = pg.clone(); move || with_sound(&pg, |s| if s.current_output().is_some_and(|o| o.spatial) { s.toggle_spatial() }) }) as Box<dyn Fn()>),
-                        ("On".to_string(), o.spatial, Box::new(move || with_sound(&pg, |s| if s.current_output().is_some_and(|o| !o.spatial) { s.toggle_spatial() })) as Box<dyn Fn()>),
-                    ]);
-                    y += em(42.0);
+                    segmented_row(
+                        ctx,
+                        lx,
+                        cy,
+                        avail_w,
+                        vec!["Off".into(), "On".into()],
+                        usize::from(o.spatial),
+                        move |idx| {
+                            let want = idx == 1;
+                            with_sound(&pg, |s| {
+                                if s.current_output().is_some_and(|o| o.spatial != want) {
+                                    s.toggle_spatial();
+                                }
+                            });
+                        },
+                    );
+                    cy += em(42.0);
                 }
-                label(ctx, y, "Volume control");
-                choices(ctx, lx, y, SoundPage::volume_modes(o).into_iter().map(|m| {
+                label(ctx, cy, "Volume control");
+                {
+                    let modes = SoundPage::volume_modes(o);
+                    let labels: Vec<String> = modes.iter().map(|&m| snd::volume_mode_label(m).to_string()).collect();
+                    let cur = modes.iter().position(|&m| o.volume_setting == m).unwrap_or(0);
                     let pg = self.sound.clone();
-                    (snd::volume_mode_label(m).to_string(), o.volume_setting == m, Box::new(move || with_sound(&pg, |s| s.set_volume_mode(m))) as Box<dyn Fn()>)
-                }).collect());
-                y += em(52.0);
+                    segmented_row(ctx, lx, cy, avail_w, labels, cur, move |idx| {
+                        if let Some(&m) = modes.get(idx) {
+                            with_sound(&pg, |s| s.set_volume_mode(m));
+                        }
+                    });
+                }
             }
+            y += main_h + em(18.0);
 
             // The apps playing now.
-            rect(ctx, x0, y, pw, 1.0, t.border_default(), 0.0);
-            y += em(12.0);
-            text(ctx, x0, y + em(10.0), "Apps", type_size::SM, Weight::Semibold, t.text_secondary());
-            y += em(30.0);
+            text(ctx, 0.0, y + em(10.0), "Apps", type_size::SM, Weight::Semibold, t.text_secondary());
+            y += em(28.0);
             if p.apps.is_empty() {
-                text(ctx, x0, y + em(12.0), "No app is playing sound. Apps show here while they play.", type_size::SM, Weight::Regular, t.text_tertiary());
-                y += em(32.0);
+                card(ctx, 0.0, y, pw, em(44.0));
+                text(ctx, pad, y + em(22.0), "No app is playing sound. Apps show here while they play.", type_size::SM, Weight::Regular, t.text_tertiary());
+                y += em(52.0);
             }
             let surround = p.current_output().is_some_and(|o| o.channels == 2 && o.spatial);
             for a in &p.apps {
-                text(ctx, x0, y + em(15.0), &snd::app_name(a), type_size::SM, Weight::Medium, t.text_primary());
+                let rh = em(48.0);
+                card(ctx, 0.0, y, pw, rh);
+                let ry = y + (rh - em(30.0)) / 2.0;
+                text(ctx, pad, y + rh / 2.0, &snd::app_name(a), type_size::SM, Weight::Medium, t.text_primary());
                 let id = a.app_id.clone();
                 let pg = self.sound.clone();
-                level(ctx, lx + em(60.0), y + em(7.0), sw - em(60.0), a.volume, true, move |v| with_sound(&pg, |s| s.set_app(&id, v)));
-                text(ctx, lx + sw + em(12.0), y + em(15.0), &snd::percent(a.volume), type_size::SM, Weight::Regular, t.text_secondary());
+                level(ctx, lx + em(48.0), ry + em(7.0), sw - em(60.0), a.volume, true, move |v| with_sound(&pg, |s| s.set_app(&id, v)));
+                text(ctx, lx + sw, y + rh / 2.0, &snd::percent(a.volume), type_size::SM, Weight::Regular, t.text_secondary());
                 let (id, pg) = (a.app_id.clone(), self.sound.clone());
-                let mut bx = lx + sw + em(60.0);
-                bx += button(ctx, bx, y, if a.muted { "Unmute" } else { "Mute" }, if a.muted { Look::Primary } else { Look::Ghost }, true, move || with_sound(&pg, |s| s.toggle_app_mute(&id))) + em(6.0);
+                let mut bx = lx + sw + em(48.0);
+                bx += button(ctx, bx, ry, if a.muted { "Unmute" } else { "Mute" }, if a.muted { Look::Active } else { Look::Ghost }, true, move || with_sound(&pg, |s| s.toggle_app_mute(&id))) + em(6.0);
                 if surround {
                     let (id, pg) = (a.app_id.clone(), self.sound.clone());
-                    button(ctx, bx, y, if a.spatial { "Surround: on" } else { "Surround: off" }, Look::Ghost, true, move || with_sound(&pg, |s| s.toggle_app_spatial(&id)));
+                    button(ctx, bx, ry, if a.spatial { "Surround: on" } else { "Surround: off" }, if a.spatial { Look::Active } else { Look::Ghost }, true, move || with_sound(&pg, |s| s.toggle_app_spatial(&id)));
                 }
-                y += em(40.0);
+                y += rh + em(6.0);
             }
             if let Some(Node::Stack { rect, .. }) = ctx.tree.get_mut(g) {
                 rect.size.h = y;
             }
             ctx.pop();
         });
-        ScrollView::new(self.sound_scroll.clone(), Rect::new(x0, top, pw, (h - top - em(8.0)).max(em(60.0))), content)
+        ScrollView::new(self.sound_scroll.clone(), Rect::new(x0, top, pw, (y_end - top - em(8.0)).max(em(60.0))), content)
             .key(93)
             .backdrop(t.bg_canvas())
             .emit(ctx);
@@ -1172,28 +1772,28 @@ pub fn with_apps(page: &Mutable<AppsPage>, f: impl FnOnce(&mut AppsPage)) {
 impl CuriaView {
     /// The Apps page (curia.md §13): each installed app, who allowed it,
     /// and what it asks for when opened up.
-    fn apps(&self, ctx: &mut Ctx, x0: f32, pw: f32, h: f32) {
+    fn apps(&self, ctx: &mut Ctx, x0: f32, pw: f32, y0: f32, y_end: f32) {
         let p = self.apps.get_cloned();
         let t = ctx.theme;
-        let mut y = em(20.0);
+        let mut y = y0 + em(18.0);
         // An app's own settings (curia.md §15): its pane, in the page.
         if let Some(pane) = &p.pane {
             let pg = self.apps.clone();
             button(ctx, x0, y + em(2.0), "Back to Apps", Look::Ghost, true, move || with_apps(&pg, AppsPage::close_settings));
-            y += em(44.0);
-            text(ctx, x0, y + em(16.0), &pane.name, type_size::XL, Weight::Semibold, t.text_primary());
             y += em(40.0);
+            text(ctx, x0, y + em(12.0), &pane.name, type_size::MD, Weight::Semibold, t.text_primary());
+            y += em(30.0);
             text(ctx, x0, y + em(8.0), &format!("Its own settings, for {}", apps::persona_name(&pane.persona)), type_size::SM, Weight::Regular, t.text_secondary());
-            y += em(28.0);
+            y += em(26.0);
             if !pane.up {
                 text(ctx, x0, y + em(10.0), "Opening…", type_size::SM, Weight::Regular, t.text_tertiary());
             }
-            let id = ctx.add(Node::Rect { rect: Rect::new(x0, y, apps::PANE_W.min(pw), apps::PANE_H.min((h - y).max(0.0))), fill: Color::TRANSPARENT, radius: 0.0 });
+            let id = ctx.add(Node::Rect { rect: Rect::new(x0, y, apps::PANE_W.min(pw), apps::PANE_H.min((y_end - y).max(0.0))), fill: Color::TRANSPARENT, radius: 0.0 });
             ctx.slot(id, apps::PANE_SLOT);
             return;
         }
-        text(ctx, x0, y + em(16.0), "Apps", type_size::XL, Weight::Semibold, t.text_primary());
-        y += em(48.0);
+        text(ctx, x0, y + em(12.0), "Apps", type_size::MD, Weight::Semibold, t.text_primary());
+        y += em(36.0);
         match &p.list {
             None => {
                 text(ctx, x0, y + em(10.0), "Asking which apps are installed…", type_size::SM, Weight::Regular, t.text_tertiary());
@@ -1201,10 +1801,10 @@ impl CuriaView {
             }
             Some(Err(why)) => {
                 let ch = em(64.0);
-                rect(ctx, x0, y, pw, ch, t.bg_surface(), 8.0);
-                icon(ctx, x0 + em(16.0), y + em(20.0), ph::SQUARES_FOUR, em(24.0), t.text_secondary());
-                text(ctx, x0 + em(56.0), y + em(24.0), "The apps' settings are not available", type_size::MD, Weight::Medium, t.text_primary());
-                text(ctx, x0 + em(56.0), y + em(44.0), &format!("{why}; trying again"), type_size::SM, Weight::Regular, t.text_secondary());
+                card(ctx, x0, y, pw, ch);
+                icon(ctx, x0 + em(16.0), y + (ch - 20.0) / 2.0, ph::SQUARES_FOUR, 20.0, t.text_secondary());
+                text(ctx, x0 + em(52.0), y + em(23.0), "The apps' settings are not available", type_size::MD, Weight::Medium, t.text_primary());
+                text(ctx, x0 + em(52.0), y + em(43.0), &format!("{why}; trying again"), type_size::SM, Weight::Regular, t.text_secondary());
                 return;
             }
             Some(Ok(_)) => {}
@@ -1222,13 +1822,14 @@ impl CuriaView {
                 let busy = p.busy.as_deref() == Some(e.id.as_str());
                 let rh = em(56.0);
                 // The row: name and status; pressing it opens the details.
+                rect(ctx, 0.0, y, pw, rh, t.border_default(), 8.0);
                 let (pg, id) = (self.apps.clone(), e.id.clone());
-                area(ctx, Rect::new(0.0, y, pw, rh), 8.0, t.bg_surface(), t.state_hover(), move || with_apps(&pg, |a| a.toggle_open(&id)));
-                icon(ctx, em(14.0), y + em(19.0), if open { ph::CARET_DOWN } else { ph::CARET_RIGHT }, em(16.0), t.text_secondary());
-                text(ctx, em(40.0), y + em(20.0), &e.name, type_size::MD, Weight::Medium, t.text_primary());
-                text(ctx, em(40.0), y + em(40.0), &apps::status(e), type_size::SM, Weight::Regular, t.text_secondary());
+                area(ctx, Rect::new(1.0, y + 1.0, (pw - 2.0).max(1.0), rh - 2.0), 7.0, t.bg_elevated(), t.state_hover().over(t.bg_elevated()), move || with_apps(&pg, |a| a.toggle_open(&id)));
+                icon(ctx, em(14.0), y + (rh - 14.0) / 2.0, if open { ph::CARET_DOWN } else { ph::CARET_RIGHT }, 14.0, t.text_secondary());
+                text(ctx, em(38.0), y + em(20.0), &e.name, type_size::MD, Weight::Medium, t.text_primary());
+                text(ctx, em(38.0), y + em(40.0), &apps::status(e), type_size::SM, Weight::Regular, t.text_secondary());
                 ctx.pop();
-                // Its buttons, from the right.
+                // Its buttons, from the right (per-row Allow uses calm Look::Active, 0 accent_fill).
                 let mut bx = pw - em(12.0);
                 let by = y + (rh - em(30.0)) / 2.0;
                 let confirming = p.confirm.as_deref() == Some(e.id.as_str());
@@ -1252,15 +1853,15 @@ impl CuriaView {
                     let (pg, id) = (self.apps.clone(), e.id.clone());
                     // The press itself goes with the ask: portcullisd spends it
                     // with frescod, so only a real click or Enter here allows.
-                    button(ctx, bx, by, l, Look::Primary, p.busy.is_none(), move || {
+                    button(ctx, bx, by, l, Look::Active, p.busy.is_none(), move || {
                         let token = pergola::clipboard::current_activation();
                         with_apps(&pg, |a| a.allow(&id, token))
                     });
                 }
-                y += rh + em(4.0);
+                y += rh + em(6.0);
                 if confirming {
                     let msg = format!("Remove what you allowed {}? It asks again when it next opens.", e.name);
-                    text(ctx, em(40.0), y + em(15.0), &msg, type_size::SM, Weight::Regular, t.text_primary());
+                    text(ctx, em(38.0), y + em(15.0), &msg, type_size::SM, Weight::Regular, t.text_primary());
                     let mut bx = pw - em(12.0);
                     let l = "Cancel";
                     bx -= width(l, type_size::SM, Weight::Medium) + em(24.0);
@@ -1274,8 +1875,8 @@ impl CuriaView {
                 }
                 // Settings asks which persona's first.
                 if p.pane_pick.as_deref() == Some(e.id.as_str()) {
-                    text(ctx, em(40.0), y + em(15.0), "Open its settings for", type_size::SM, Weight::Regular, t.text_primary());
-                    let mut bx = em(40.0) + width("Open its settings for", type_size::SM, Weight::Regular) + em(12.0);
+                    text(ctx, em(38.0), y + em(15.0), "Open its settings for", type_size::SM, Weight::Regular, t.text_primary());
+                    let mut bx = em(38.0) + width("Open its settings for", type_size::SM, Weight::Regular) + em(12.0);
                     for persona in std::iter::once("personal".to_string()).chain(p.named().iter().map(|(n, _)| n.clone())) {
                         let l = apps::persona_name(&persona);
                         let (pg, id) = (self.apps.clone(), e.id.clone());
@@ -1285,23 +1886,23 @@ impl CuriaView {
                     y += em(38.0);
                 }
                 if let Some((_, why)) = p.pane_note.as_ref().filter(|(a, _)| *a == e.id) {
-                    text(ctx, em(40.0), y + em(12.0), why, type_size::SM, Weight::Regular, t.danger_fg());
+                    text(ctx, em(38.0), y + em(12.0), why, type_size::SM, Weight::Regular, t.danger_fg());
                     y += em(28.0);
                 }
                 if let Some((_, why)) = p.note.as_ref().filter(|(a, _)| *a == e.id) {
-                    text(ctx, em(40.0), y + em(12.0), why, type_size::SM, Weight::Regular, t.danger_fg());
+                    text(ctx, em(38.0), y + em(12.0), why, type_size::SM, Weight::Regular, t.danger_fg());
                     y += em(28.0);
                 }
                 if open {
                     let line = |ctx: &mut Ctx, y: &mut f32, s: &str, c: Color| {
-                        text(ctx, em(40.0), *y + em(11.0), s, type_size::SM, Weight::Regular, c);
+                        text(ctx, em(38.0), *y + em(11.0), s, type_size::SM, Weight::Regular, c);
                         *y += em(24.0);
                     };
                     y += em(4.0);
                     if e.asks.is_empty() {
                         line(ctx, &mut y, "It asks for nothing beyond its own window.", t.text_secondary());
                     } else {
-                        text(ctx, em(40.0), y + em(11.0), "It asks to", type_size::SM, Weight::Semibold, t.text_secondary());
+                        text(ctx, em(38.0), y + em(11.0), "It asks to", type_size::SM, Weight::Semibold, t.text_secondary());
                         y += em(24.0);
                         for a in &e.asks {
                             let waiting = e.by.is_none() && e.missing.contains(a);
@@ -1322,18 +1923,18 @@ impl CuriaView {
                         for persona in std::iter::once("personal".to_string()).chain(named.iter().map(|(n, _)| n.clone())) {
                             let Some(words) = apps::background_words(e, &persona, !named.is_empty()) else { break };
                             let on = apps::background_on(e, &persona);
-                            text(ctx, em(40.0), y + em(16.0), &words, type_size::SM, Weight::Regular, t.text_primary());
+                            text(ctx, em(38.0), y + em(16.0), &words, type_size::SM, Weight::Regular, t.text_primary());
                             let state = match (busy, on) {
                                 (true, _) => "Changing…",
                                 (false, true) => "On",
                                 (false, false) if e.background.as_ref().is_some_and(|b| b.stale) => "Off: it changed since you allowed it",
                                 (false, false) => "Off",
                             };
-                            text(ctx, em(40.0), y + em(32.0), state, type_size::XS, Weight::Regular, t.text_secondary());
+                            text(ctx, em(38.0), y + em(32.0), state, type_size::XS, Weight::Regular, t.text_secondary());
                             let lab = if on { "Turn off" } else { "Turn on" };
                             let bx = pw - em(12.0) - width(lab, type_size::SM, Weight::Medium) - em(24.0);
                             let (pg, id) = (self.apps.clone(), e.id.clone());
-                            button(ctx, bx, y + em(5.0), lab, Look::Secondary, p.busy.is_none(), move || {
+                            button(ctx, bx, y + em(5.0), lab, if on { Look::Active } else { Look::Secondary }, p.busy.is_none(), move || {
                                 let token = pergola::clipboard::current_activation();
                                 with_apps(&pg, |a| a.set_background(&id, &persona, !on, token))
                             });
@@ -1347,7 +1948,7 @@ impl CuriaView {
                         y += em(8.0);
                     }
                     for r in rows {
-                        text(ctx, em(40.0), y + em(16.0), &r.words, type_size::SM, Weight::Regular, t.text_primary());
+                        text(ctx, em(38.0), y + em(16.0), &r.words, type_size::SM, Weight::Regular, t.text_primary());
                         let state = match (busy, r.on, &r.blocked) {
                             (true, _, _) => "Changing…".to_string(),
                             (false, true, _) => "On".into(),
@@ -1355,12 +1956,12 @@ impl CuriaView {
                             (false, false, None) if r.network => "Off. A network is known by its saved Wi-Fi entry or its router: a guard against mistakes, not against someone on it".into(),
                             (false, false, None) => "Off".into(),
                         };
-                        text(ctx, em(40.0), y + em(32.0), &state, type_size::XS, Weight::Regular, t.text_secondary());
+                        text(ctx, em(38.0), y + em(32.0), &state, type_size::XS, Weight::Regular, t.text_secondary());
                         let lab = if r.on { "Turn off" } else { "Turn on" };
                         let bx = pw - em(12.0) - width(lab, type_size::SM, Weight::Medium) - em(24.0);
                         let (pg, id, net, on) = (self.apps.clone(), e.id.clone(), r.network, r.on);
                         let enabled = p.busy.is_none() && (r.on || r.blocked.is_none());
-                        button(ctx, bx, y + em(5.0), lab, Look::Secondary, enabled, move || {
+                        button(ctx, bx, y + em(5.0), lab, if r.on { Look::Active } else { Look::Secondary }, enabled, move || {
                             let token = pergola::clipboard::current_activation();
                             with_apps(&pg, |a| a.set_listen(&id, net, !on, token))
                         });
@@ -1371,9 +1972,9 @@ impl CuriaView {
                 }
             }
             // Links (opening-links.md §4.4): which app opens each scheme.
-            y += em(20.0);
-            text(ctx, 0.0, y + em(14.0), "Links", type_size::LG, Weight::Semibold, t.text_primary());
-            y += em(32.0);
+            y += em(18.0);
+            text(ctx, 0.0, y + em(12.0), "Links", type_size::MD, Weight::Semibold, t.text_primary());
+            y += em(30.0);
             match &p.links {
                 None => {
                     text(ctx, 0.0, y + em(10.0), "Asking which apps open links…", type_size::SM, Weight::Regular, t.text_tertiary());
@@ -1393,15 +1994,16 @@ impl CuriaView {
                 let open = p.link_open.as_deref() == Some(l.scheme.as_str());
                 let busy = p.link_busy.as_deref() == Some(l.scheme.as_str());
                 let rh = em(56.0);
+                rect(ctx, 0.0, y, pw, rh, t.border_default(), 8.0);
                 let (pg, sc) = (self.apps.clone(), l.scheme.clone());
-                area(ctx, Rect::new(0.0, y, pw, rh), 8.0, t.bg_surface(), t.state_hover(), move || with_apps(&pg, |a| a.toggle_link(&sc)));
-                icon(ctx, em(14.0), y + em(19.0), if open { ph::CARET_DOWN } else { ph::CARET_RIGHT }, em(16.0), t.text_secondary());
-                text(ctx, em(40.0), y + em(20.0), &format!("{} links", l.scheme), type_size::MD, Weight::Medium, t.text_primary());
-                text(ctx, em(40.0), y + em(40.0), &if busy { "Changing…".to_string() } else { apps::link_status(l) }, type_size::SM, Weight::Regular, t.text_secondary());
+                area(ctx, Rect::new(1.0, y + 1.0, (pw - 2.0).max(1.0), rh - 2.0), 7.0, t.bg_elevated(), t.state_hover().over(t.bg_elevated()), move || with_apps(&pg, |a| a.toggle_link(&sc)));
+                icon(ctx, em(14.0), y + (rh - 14.0) / 2.0, if open { ph::CARET_DOWN } else { ph::CARET_RIGHT }, 14.0, t.text_secondary());
+                text(ctx, em(38.0), y + em(20.0), &format!("{} links", l.scheme), type_size::MD, Weight::Medium, t.text_primary());
+                text(ctx, em(38.0), y + em(40.0), &if busy { "Changing…".to_string() } else { apps::link_status(l) }, type_size::SM, Weight::Regular, t.text_secondary());
                 ctx.pop();
-                y += rh + em(4.0);
+                y += rh + em(6.0);
                 if let Some((_, why)) = p.link_note.as_ref().filter(|(s, _)| *s == l.scheme) {
-                    text(ctx, em(40.0), y + em(12.0), why, type_size::SM, Weight::Regular, t.danger_fg());
+                    text(ctx, em(38.0), y + em(12.0), why, type_size::SM, Weight::Regular, t.danger_fg());
                     y += em(28.0);
                 }
                 if open {
@@ -1413,10 +2015,10 @@ impl CuriaView {
                         .collect();
                     for (app, name, now) in choices {
                         let bh = em(36.0);
-                        text(ctx, em(40.0), y + em(18.0), &name, type_size::SM, Weight::Regular, t.text_primary());
+                        text(ctx, em(38.0), y + em(18.0), &name, type_size::SM, Weight::Regular, t.text_primary());
                         if now {
                             let l2 = "In use";
-                            text(ctx, pw - em(12.0) - width(l2, type_size::SM, Weight::Medium) - em(12.0), y + em(18.0), l2, type_size::SM, Weight::Medium, t.text_secondary());
+                            text(ctx, pw - em(12.0) - width(l2, type_size::SM, Weight::Medium) - em(12.0), y + em(18.0), l2, type_size::SM, Weight::Medium, t.accent_fg());
                         } else {
                             let lab = if app.is_some() { "Use" } else { "Ask" };
                             let bx = pw - em(12.0) - width(lab, type_size::SM, Weight::Medium) - em(24.0);
@@ -1433,9 +2035,9 @@ impl CuriaView {
             }
             // Share (share-sheet.md §4.4): the apps the share sheet
             // offers, in its order; Hide and Move up, each on a press.
-            y += em(20.0);
-            text(ctx, 0.0, y + em(14.0), "Share", type_size::LG, Weight::Semibold, t.text_primary());
-            y += em(32.0);
+            y += em(18.0);
+            text(ctx, 0.0, y + em(12.0), "Share", type_size::MD, Weight::Semibold, t.text_primary());
+            y += em(30.0);
             match &p.share {
                 None => {
                     text(ctx, 0.0, y + em(10.0), "Asking which apps take shares…", type_size::SM, Weight::Regular, t.text_tertiary());
@@ -1460,7 +2062,7 @@ impl CuriaView {
             }
             for (i, r) in p.share_targets().iter().enumerate() {
                 let rh = em(48.0);
-                rect(ctx, 0.0, y, pw, rh, t.bg_surface(), 8.0);
+                card(ctx, 0.0, y, pw, rh);
                 let fg = if r.hidden { t.text_tertiary() } else { t.text_primary() };
                 text(ctx, em(16.0), y + em(18.0), &r.name, type_size::MD, Weight::Medium, fg);
                 text(ctx, em(16.0), y + em(36.0), &if r.hidden { "Not on the share sheet".to_string() } else { r.id.clone() }, type_size::XS, Weight::Regular, t.text_tertiary());
@@ -1480,14 +2082,14 @@ impl CuriaView {
                         with_apps(&pg, |a| a.share_up(&id, token))
                     });
                 }
-                y += rh + em(4.0);
+                y += rh + em(6.0);
             }
             if let Some(Node::Stack { rect, .. }) = ctx.tree.get_mut(g) {
                 rect.size.h = y;
             }
             ctx.pop();
         });
-        ScrollView::new(self.apps_scroll.clone(), Rect::new(x0, top, pw, (h - top - em(8.0)).max(em(60.0))), content)
+        ScrollView::new(self.apps_scroll.clone(), Rect::new(x0, top, pw, (y_end - top - em(8.0)).max(em(60.0))), content)
             .key(94)
             .backdrop(t.bg_canvas())
             .emit(ctx);
@@ -1496,12 +2098,12 @@ impl CuriaView {
     /// The Personas page (personas.md §2, §6): Personal and the named
     /// personas with their colours, Add a persona, Remove (which asks
     /// twice, then Sigillum's sheet), and the switches between personas.
-    fn personas(&self, ctx: &mut Ctx, x0: f32, pw: f32, h: f32) {
+    fn personas(&self, ctx: &mut Ctx, x0: f32, pw: f32, y0: f32, y_end: f32) {
         let p = self.apps.get_cloned();
         let t = ctx.theme;
-        let mut y = em(20.0);
-        text(ctx, x0, y + em(16.0), "Personas", type_size::XL, Weight::Semibold, t.text_primary());
-        y += em(48.0);
+        let mut y = y0 + em(18.0);
+        text(ctx, x0, y + em(12.0), "Personas", type_size::MD, Weight::Semibold, t.text_primary());
+        y += em(36.0);
         match &p.crossings {
             None => {
                 text(ctx, x0, y + em(10.0), "Asking for your personas…", type_size::SM, Weight::Regular, t.text_tertiary());
@@ -1509,10 +2111,10 @@ impl CuriaView {
             }
             Some(Err(why)) => {
                 let ch = em(64.0);
-                rect(ctx, x0, y, pw, ch, t.bg_surface(), 8.0);
-                icon(ctx, x0 + em(16.0), y + em(20.0), ph::USERS, em(24.0), t.text_secondary());
-                text(ctx, x0 + em(56.0), y + em(24.0), "Personas are not available", type_size::MD, Weight::Medium, t.text_primary());
-                text(ctx, x0 + em(56.0), y + em(44.0), &format!("{why}; trying again"), type_size::SM, Weight::Regular, t.text_secondary());
+                card(ctx, x0, y, pw, ch);
+                icon(ctx, x0 + em(16.0), y + (ch - 20.0) / 2.0, ph::USERS, 20.0, t.text_secondary());
+                text(ctx, x0 + em(52.0), y + em(23.0), "Personas are not available", type_size::MD, Weight::Medium, t.text_primary());
+                text(ctx, x0 + em(52.0), y + em(43.0), &format!("{why}; trying again"), type_size::SM, Weight::Regular, t.text_secondary());
                 return;
             }
             Some(Ok(_)) => {}
@@ -1526,7 +2128,7 @@ impl CuriaView {
                 None => {
                     rect(ctx, x, y, d, d, ctx.theme.border_strong(), d / 2.0);
                     let k = em(2.0);
-                    rect(ctx, x + k, y + k, d - 2.0 * k, d - 2.0 * k, ctx.theme.bg_surface(), d / 2.0);
+                    rect(ctx, x + k, y + k, d - 2.0 * k, d - 2.0 * k, ctx.theme.bg_elevated(), d / 2.0);
                 }
             }
         };
@@ -1537,7 +2139,7 @@ impl CuriaView {
             let mut y = 0.0;
             // Personal: always there.
             let rh = em(56.0);
-            rect(ctx, 0.0, y, pw, rh, t.bg_surface(), 8.0);
+            card(ctx, 0.0, y, pw, rh);
             swatch(ctx, em(16.0), y + (rh - em(16.0)) / 2.0, em(16.0), None);
             text(ctx, em(44.0), y + em(20.0), "Personal", type_size::MD, Weight::Medium, t.text_primary());
             text(ctx, em(44.0), y + em(40.0), "Always here; your home folders", type_size::SM, Weight::Regular, t.text_secondary());
@@ -1547,7 +2149,7 @@ impl CuriaView {
                 let busy = p.persona_busy.as_deref() == Some(name.as_str());
                 let confirm = p.persona_confirm.as_deref() == Some(name.as_str());
                 let rh = em(if confirm { 132.0 } else { 92.0 });
-                rect(ctx, 0.0, y, pw, rh, t.bg_surface(), 8.0);
+                card(ctx, 0.0, y, pw, rh);
                 swatch(ctx, em(16.0), y + em(20.0), em(16.0), Some(colour));
                 text(ctx, em(44.0), y + em(28.0), &apps::persona_name(name), type_size::MD, Weight::Medium, t.text_primary());
                 let lab = "Remove…";
@@ -1599,10 +2201,10 @@ impl CuriaView {
                 }
                 y += em(8.0);
             }
-            // Add a persona: a name, a free colour, Add.
+            // Add a persona: a name, a free colour, Add (the single Primary CTA on Personas).
             y += em(12.0);
-            text(ctx, 0.0, y + em(14.0), "Add a persona", type_size::LG, Weight::Semibold, t.text_primary());
-            y += em(36.0);
+            text(ctx, 0.0, y + em(12.0), "Add a persona", type_size::MD, Weight::Semibold, t.text_primary());
+            y += em(32.0);
             match p.new_colour() {
                 None => {
                     text(ctx, 0.0, y + em(10.0), "Eight personas at most: every colour is taken.", type_size::SM, Weight::Regular, t.text_secondary());
@@ -1654,9 +2256,9 @@ impl CuriaView {
             // and kind, off by default; on asks Sigillum's sheet too.
             let dirs = p.directions();
             if !dirs.is_empty() {
-                y += em(20.0);
-                text(ctx, 0.0, y + em(14.0), "Between personas", type_size::LG, Weight::Semibold, t.text_primary());
-                y += em(32.0);
+                y += em(18.0);
+                text(ctx, 0.0, y + em(12.0), "Between personas", type_size::MD, Weight::Semibold, t.text_primary());
+                y += em(30.0);
             }
             if let Some(Err(why)) = &p.crossings {
                 text(ctx, 0.0, y + em(10.0), &format!("The switches are not available: {why}"), type_size::SM, Weight::Regular, t.text_secondary());
@@ -1681,7 +2283,7 @@ impl CuriaView {
                     let lab = if on { "Turn off" } else { "Turn on" };
                     let bx = pw - em(12.0) - width(lab, type_size::SM, Weight::Medium) - em(24.0);
                     let pg = self.apps.clone();
-                    button(ctx, bx, y + em(5.0), lab, Look::Secondary, p.crossing_busy.is_none(), move || {
+                    button(ctx, bx, y + em(5.0), lab, if on { Look::Active } else { Look::Secondary }, p.crossing_busy.is_none(), move || {
                         let token = pergola::clipboard::current_activation();
                         with_apps(&pg, |a| a.set_crossing(sw.clone(), !on, token))
                     });
@@ -1698,7 +2300,7 @@ impl CuriaView {
             }
             ctx.pop();
         });
-        ScrollView::new(self.persona_scroll.clone(), Rect::new(x0, top, pw, (h - top - em(8.0)).max(em(60.0))), content)
+        ScrollView::new(self.persona_scroll.clone(), Rect::new(x0, top, pw, (y_end - top - em(8.0)).max(em(60.0))), content)
             .key(95)
             .backdrop(t.bg_canvas())
             .emit(ctx);
@@ -1712,23 +2314,24 @@ pub fn with_bt(page: &Mutable<BtPage>, f: impl FnOnce(&mut BtPage)) {
 }
 
 impl CuriaView {
-    /// The Bluetooth page (curia.md §14).
-    fn bluetooth(&self, ctx: &mut Ctx, x0: f32, pw: f32, h: f32) {
+    /// The Bluetooth page (curia.md §14). At most 1 `accent_fill` CTA in every state.
+    fn bluetooth(&self, ctx: &mut Ctx, x0: f32, pw: f32, y0: f32, y_end: f32) {
         let p = self.bt.get_cloned();
         let t = ctx.theme;
-        let mut y = em(20.0);
-        text(ctx, x0, y + em(16.0), "Bluetooth", type_size::XL, Weight::Semibold, t.text_primary());
-        y += em(48.0);
-        let card = |ctx: &mut Ctx, y: f32, g: char, head: &str, sub: &str| {
+        let mut y = y0 + em(18.0);
+        text(ctx, x0, y + em(12.0), "Bluetooth", type_size::MD, Weight::Semibold, t.text_primary());
+        y += em(36.0);
+        let status_card = |ctx: &mut Ctx, y: f32, g: char, head: &str, sub: &str| {
             let t = ctx.theme;
-            rect(ctx, x0, y, pw, em(64.0), t.bg_surface(), 8.0);
-            icon(ctx, x0 + em(16.0), y + em(20.0), g, em(24.0), t.text_secondary());
-            text(ctx, x0 + em(56.0), y + em(24.0), head, type_size::MD, Weight::Medium, t.text_primary());
-            text(ctx, x0 + em(56.0), y + em(44.0), sub, type_size::SM, Weight::Regular, t.text_secondary());
+            let ch = em(64.0);
+            card(ctx, x0, y, pw, ch);
+            icon(ctx, x0 + em(16.0), y + (ch - 20.0) / 2.0, g, 20.0, t.text_secondary());
+            text(ctx, x0 + em(52.0), y + em(23.0), head, type_size::MD, Weight::Medium, t.text_primary());
+            text(ctx, x0 + em(52.0), y + em(43.0), sub, type_size::SM, Weight::Regular, t.text_secondary());
         };
         match (&p.link, &p.status) {
             (Some(Err(why)), _) => {
-                card(ctx, y, ph::BLUETOOTH_SLASH, "Bluetooth is not available", &format!("{why}; trying again"));
+                status_card(ctx, y, ph::BLUETOOTH_SLASH, "Bluetooth is not available", &format!("{why}; trying again"));
                 return;
             }
             (_, None) => {
@@ -1745,19 +2348,28 @@ impl CuriaView {
             (None, true, true) => ("Bluetooth is on", "Ready".to_string()),
         };
         let on = st.ready && st.powered;
-        card(ctx, y, if on { ph::BLUETOOTH } else { ph::BLUETOOTH_SLASH }, head, &sub);
+        let has_prompt_cta = matches!(p.prompt, Some((_, Prompt::Confirm { .. } | Prompt::EnterPasskey)));
+        status_card(ctx, y, if on { ph::BLUETOOTH } else { ph::BLUETOOTH_SLASH }, head, &sub);
         if st.ready {
             // Right to left: Turn off/on, then Find devices while on.
             let mut bx = x0 + pw - em(16.0);
             let pl = if st.powered { "Turn off" } else { "Turn on" };
             bx -= width(pl, type_size::SM, Weight::Medium) + em(24.0);
             let (pg, want) = (self.bt.clone(), !st.powered);
-            button(ctx, bx, y + em(17.0), pl, if st.powered { Look::Ghost } else { Look::Primary }, true, move || with_bt(&pg, |b| b.power(want)));
+            let power_look = if st.powered {
+                Look::Ghost
+            } else if has_prompt_cta {
+                Look::Secondary
+            } else {
+                Look::Primary
+            };
+            button(ctx, bx, y + em(17.0), pl, power_look, true, move || with_bt(&pg, |b| b.power(want)));
             if on {
                 let l = if st.scanning { "Stop looking" } else { "Find devices" };
                 bx -= width(l, type_size::SM, Weight::Medium) + em(32.0);
                 let pg = self.bt.clone();
-                button(ctx, bx, y + em(17.0), l, if st.scanning { Look::Secondary } else { Look::Primary }, true, move || with_bt(&pg, BtPage::toggle_scan));
+                let scan_look = if st.scanning || has_prompt_cta { Look::Secondary } else { Look::Primary };
+                button(ctx, bx, y + em(17.0), l, scan_look, true, move || with_bt(&pg, BtPage::toggle_scan));
             }
         }
         y += em(76.0);
@@ -1770,7 +2382,8 @@ impl CuriaView {
         if let Some((a, prompt)) = p.prompt {
             let name = name_of(&a);
             let ch = em(if matches!(prompt, Prompt::EnterPasskey) { 108.0 } else { 76.0 });
-            rect(ctx, x0, y, pw, ch, t.accent_bg(), 8.0);
+            rect(ctx, x0, y, pw, ch, t.accent_mark(), 8.0);
+            rect(ctx, x0 + 1.0, y + 1.0, pw - 2.0, ch - 2.0, t.accent_bg(), 7.0);
             let (head, sub) = match prompt {
                 Prompt::Confirm { number: Some(n) } => (format!("Does {name} show {:03} {:03}?", n / 1000, n % 1000), "Pair only if the numbers match.".to_string()),
                 Prompt::Confirm { number: None } => (format!("Pair with {name}?"), "It shows no code to compare.".to_string()),
@@ -1814,10 +2427,6 @@ impl CuriaView {
             }
             y += ch + em(12.0);
         }
-        if let Some(n) = &p.note {
-            text(ctx, x0, y + em(10.0), n, type_size::SM, Weight::Regular, t.text_secondary());
-            y += em(28.0);
-        }
         let top = y;
         let content = pergola::view::Draw(|ctx: &mut Ctx| {
             let t = ctx.theme;
@@ -1826,7 +2435,7 @@ impl CuriaView {
             let mut y = em(4.0);
             let row = |ctx: &mut Ctx, y: f32, head: &str, sub: &str| {
                 let t = ctx.theme;
-                rect(ctx, 0.0, y, pw, em(56.0), t.bg_surface(), 8.0);
+                card(ctx, 0.0, y, pw, em(56.0));
                 text(ctx, em(16.0), y + em(20.0), head, type_size::MD, Weight::Medium, t.text_primary());
                 text(ctx, em(16.0), y + em(40.0), sub, type_size::SM, Weight::Regular, t.text_secondary());
             };
@@ -1864,7 +2473,7 @@ impl CuriaView {
                             }
                         }
                         buttons(ctx, y, items);
-                        y += em(60.0);
+                        y += em(62.0);
                         if p.confirm_forget == Some(a) {
                             text(ctx, em(16.0), y + em(15.0), &format!("Forget {}? To use it again, pair it again.", bt::label(Some(&d.name), &a)), type_size::SM, Weight::Regular, t.text_primary());
                             let pg = self.bt.clone();
@@ -1891,8 +2500,9 @@ impl CuriaView {
                     row(ctx, y, &bt::label(f.name.as_deref(), &a), &bt::found_line(f));
                     let pg = self.bt.clone();
                     let busy = p.pairing == Some(a);
-                    buttons(ctx, y, vec![(if busy { "Pairing…".into() } else { "Pair".into() }, Look::Primary, !busy && p.pairing.is_none() && on, Box::new(move || with_bt(&pg, |b| b.pair(a))))]);
-                    y += em(60.0);
+                    // Per-row Pair is Secondary so the page keeps <= 1 accent_fill CTA.
+                    buttons(ctx, y, vec![(if busy { "Pairing…".into() } else { "Pair".into() }, Look::Secondary, !busy && p.pairing.is_none() && on, Box::new(move || with_bt(&pg, |b| b.pair(a))))]);
+                    y += em(62.0);
                 }
             }
             if let Some(Node::Stack { rect, .. }) = ctx.tree.get_mut(g) {
@@ -1900,7 +2510,7 @@ impl CuriaView {
             }
             ctx.pop();
         });
-        ScrollView::new(self.bt_scroll.clone(), Rect::new(x0, top, pw, (h - top - em(8.0)).max(em(60.0))), content)
+        ScrollView::new(self.bt_scroll.clone(), Rect::new(x0, top, pw, (y_end - top - em(8.0)).max(em(60.0))), content)
             .key(95)
             .backdrop(t.bg_canvas())
             .emit(ctx);
@@ -1925,12 +2535,50 @@ mod tests {
         tree.iter().filter_map(|(_, n)| if let Node::Text { content, .. } = n { Some(content.clone()) } else { None }).collect()
     }
 
+    fn make_view(which: Which) -> CuriaView {
+        CuriaView {
+            updates: Mutable::new(Default::default()),
+            updates_scroll: Mutable::new(Default::default()),
+            workspaces: Mutable::new(Default::default()),
+            workspace_scroll: Mutable::new(Default::default()),
+            which: Mutable::new(which),
+            page: Mutable::new(NetPage::new()),
+            devs: Mutable::new(DevPage::default()),
+            dev_scroll: Mutable::new(Default::default()),
+            secure_boot: Mutable::new(Default::default()),
+            sb_confirm: Mutable::new(Default::default()),
+            disp: Mutable::new(DispPage::default()),
+            disp_scroll: Mutable::new(Default::default()),
+            sound: Mutable::new(SoundPage::default()),
+            sound_scroll: Mutable::new(Default::default()),
+            apps: Mutable::new(AppsPage::default()),
+            apps_scroll: Mutable::new(Default::default()),
+            bt: Mutable::new(BtPage::default()),
+            bt_scroll: Mutable::new(Default::default()),
+            bt_code: Mutable::new(Default::default()),
+            persona_field: Mutable::new(Default::default()),
+            persona_scroll: Mutable::new(Default::default()),
+            net_fields: std::array::from_fn(|_| Mutable::new(Default::default())),
+            net_scroll: Mutable::new(Default::default()),
+            cred: CredentialField::wifi_passphrase(Mutable::new(Default::default())),
+            size: Mutable::new((960.0, 720.0)),
+            printers: Mutable::new(Default::default()),
+            printers_scroll: Mutable::new(Default::default()),
+            printer_fields: std::array::from_fn(|_| Mutable::new(Default::default())),
+            vpn: Mutable::new(Default::default()),
+            vpn_scroll: Mutable::new(Default::default()),
+            vpn_fields: std::array::from_fn(|_| Mutable::new(Default::default())),
+            vpn_cred: CredentialField::vpn_secret(Mutable::new(Default::default())),
+            palette: CommandPaletteState::new(),
+        }
+    }
+
     #[test]
     fn the_network_page_shows_status_networks_and_saved_ones() {
         let mut p = NetPage::new();
         p.take_wants();
-        let cred = CredentialField::wifi_passphrase(Mutable::new(Default::default()));
-        let v = CuriaView { updates: Mutable::new(Default::default()), updates_scroll: Mutable::new(Default::default()), workspaces: Mutable::new(Default::default()), workspace_scroll: Mutable::new(Default::default()), which: Mutable::new(Which::Network), page: Mutable::new(p.clone()), devs: Mutable::new(DevPage::default()), dev_scroll: Mutable::new(Default::default()), secure_boot: Mutable::new(Default::default()), sb_confirm: Mutable::new(Default::default()), disp: Mutable::new(DispPage::default()), disp_scroll: Mutable::new(Default::default()), sound: Mutable::new(SoundPage::default()), sound_scroll: Mutable::new(Default::default()), apps: Mutable::new(AppsPage::default()), apps_scroll: Mutable::new(Default::default()), bt: Mutable::new(BtPage::default()), bt_scroll: Mutable::new(Default::default()), bt_code: Mutable::new(Default::default()), persona_field: Mutable::new(Default::default()), persona_scroll: Mutable::new(Default::default()), net_fields: std::array::from_fn(|_| Mutable::new(Default::default())), net_scroll: Mutable::new(Default::default()), cred, size: Mutable::new((960.0, 720.0)), printers: Mutable::new(Default::default()), printers_scroll: Mutable::new(Default::default()), printer_fields: std::array::from_fn(|_| Mutable::new(Default::default())), vpn: Mutable::new(Default::default()), vpn_scroll: Mutable::new(Default::default()), vpn_fields: std::array::from_fn(|_| Mutable::new(Default::default())), vpn_cred: CredentialField::vpn_secret(Mutable::new(Default::default())) };
+        let v = make_view(Which::Network);
+        v.page.set(p.clone());
         assert!(texts(&v).iter().any(|s| s == "Network settings are not available"));
         p.apply(Got::Status(Some(Status { link: Link::Wifi, online: Online::Unknown, metered: false, bars: Some(3), ssid: Some(b"home".to_vec()), portal: None })));
         p.apply(Got::Profiles(Ok(vec![Profile { ssid: b"home".to_vec(), open: false, wpa3_only: false, mac: "network".into(), auto: true, prio: 2, metered: false, manual: None, enterprise: false }])));
@@ -1991,7 +2639,7 @@ mod tests {
         p.apply(Got::Status(Some(Status { link: Link::Wifi, online: Online::Unknown, metered: false, bars: Some(3), ssid: Some(b"home".to_vec()), portal: None })));
         let page = m!(p.clone());
         let cred = CredentialField::wifi_passphrase(Mutable::new(Default::default()));
-        let v = CuriaView { updates: m!(Default::default()), updates_scroll: m!(Default::default()), workspaces: m!(Default::default()), workspace_scroll: m!(Default::default()), which: m!(Which::Network), page: page.clone(), devs: m!(DevPage::default()), dev_scroll: m!(Default::default()), secure_boot: m!(Default::default()), sb_confirm: m!(Default::default()), disp: m!(DispPage::default()), disp_scroll: m!(Default::default()), sound: m!(SoundPage::default()), sound_scroll: m!(Default::default()), apps: m!(AppsPage::default()), apps_scroll: m!(Default::default()), bt: m!(BtPage::default()), bt_scroll: m!(Default::default()), bt_code: m!(Default::default()), persona_field: m!(Default::default()), persona_scroll: m!(Default::default()), net_fields: std::array::from_fn(|_| m!(Default::default())), net_scroll: m!(Default::default()), cred, size: m!((960.0, 720.0)), printers: m!(Default::default()), printers_scroll: m!(Default::default()), printer_fields: std::array::from_fn(|_| m!(Default::default())), vpn: m!(Default::default()), vpn_scroll: m!(Default::default()), vpn_fields: std::array::from_fn(|_| m!(Default::default())), vpn_cred: CredentialField::vpn_secret(Mutable::new(Default::default())) };
+        let v = CuriaView { updates: m!(Default::default()), updates_scroll: m!(Default::default()), workspaces: m!(Default::default()), workspace_scroll: m!(Default::default()), which: m!(Which::Network), page: page.clone(), devs: m!(DevPage::default()), dev_scroll: m!(Default::default()), secure_boot: m!(Default::default()), sb_confirm: m!(Default::default()), disp: m!(DispPage::default()), disp_scroll: m!(Default::default()), sound: m!(SoundPage::default()), sound_scroll: m!(Default::default()), apps: m!(AppsPage::default()), apps_scroll: m!(Default::default()), bt: m!(BtPage::default()), bt_scroll: m!(Default::default()), bt_code: m!(Default::default()), persona_field: m!(Default::default()), persona_scroll: m!(Default::default()), net_fields: std::array::from_fn(|_| m!(Default::default())), net_scroll: m!(Default::default()), cred, size: m!((960.0, 720.0)), printers: m!(Default::default()), printers_scroll: m!(Default::default()), printer_fields: std::array::from_fn(|_| m!(Default::default())), vpn: m!(Default::default()), vpn_scroll: m!(Default::default()), vpn_fields: std::array::from_fn(|_| m!(Default::default())), vpn_cred: CredentialField::vpn_secret(Mutable::new(Default::default())), palette: CommandPaletteState::with_dirty(dirty.clone()) };
         let mut app = pergola::App::new_with_flag(v, dirty.clone());
         let mut s = Model::default();
         let labels = |s: &Model| s.0.values().filter_map(|v| v.0.clone()).filter(|t| t.ends_with(" details")).collect::<Vec<_>>();
@@ -2022,8 +2670,8 @@ mod tests {
         p.toggle_details();
         p.edit_ip(atrium_netconf::Target::Wired("em0".into()));
         p.edit_error = Some("\"10.0.0.300\" is not an IPv4 address".into());
-        let cred = CredentialField::wifi_passphrase(Mutable::new(Default::default()));
-        let v = CuriaView { updates: Mutable::new(Default::default()), updates_scroll: Mutable::new(Default::default()), workspaces: Mutable::new(Default::default()), workspace_scroll: Mutable::new(Default::default()), which: Mutable::new(Which::Network), page: Mutable::new(p), devs: Mutable::new(DevPage::default()), dev_scroll: Mutable::new(Default::default()), secure_boot: Mutable::new(Default::default()), sb_confirm: Mutable::new(Default::default()), disp: Mutable::new(DispPage::default()), disp_scroll: Mutable::new(Default::default()), sound: Mutable::new(SoundPage::default()), sound_scroll: Mutable::new(Default::default()), apps: Mutable::new(AppsPage::default()), apps_scroll: Mutable::new(Default::default()), bt: Mutable::new(BtPage::default()), bt_scroll: Mutable::new(Default::default()), bt_code: Mutable::new(Default::default()), persona_field: Mutable::new(Default::default()), persona_scroll: Mutable::new(Default::default()), net_fields: std::array::from_fn(|_| Mutable::new(Default::default())), net_scroll: Mutable::new(Default::default()), cred, size: Mutable::new((960.0, 720.0)), printers: Mutable::new(Default::default()), printers_scroll: Mutable::new(Default::default()), printer_fields: std::array::from_fn(|_| Mutable::new(Default::default())), vpn: Mutable::new(Default::default()), vpn_scroll: Mutable::new(Default::default()), vpn_fields: std::array::from_fn(|_| Mutable::new(Default::default())), vpn_cred: CredentialField::vpn_secret(Mutable::new(Default::default())) };
+        let v = make_view(Which::Network);
+        v.page.set(p);
         let all = texts(&v);
         for want in ["IP settings", "home (Wi-Fi)", "Fixed: 10.0.0.5/24", "em0 (Ethernet)", "Automatic (DHCP)", "Use this address", "Automatic", "Close", "DNS servers", "9.9.9.9, encrypted (dns.quad9.net)", "\"10.0.0.300\" is not an IPv4 address"] {
             assert!(all.iter().any(|s| s == want), "{want} missing from {all:?}");
@@ -2042,8 +2690,8 @@ mod tests {
     fn the_display_page_shows_appearance_text_size_and_monitors() {
         use crate::display::{Got, Snapshot};
         use fresco_protocol::{WmDisplayMode, WmOutput, WmRect};
-        let cred = CredentialField::wifi_passphrase(Mutable::new(Default::default()));
-        let v = CuriaView { updates: Mutable::new(Default::default()), updates_scroll: Mutable::new(Default::default()), workspaces: Mutable::new(Default::default()), workspace_scroll: Mutable::new(Default::default()), which: Mutable::new(Which::Display), page: Mutable::new(NetPage::new()), devs: Mutable::new(DevPage::default()), dev_scroll: Mutable::new(Default::default()), secure_boot: Mutable::new(Default::default()), sb_confirm: Mutable::new(Default::default()), disp: Mutable::new(DispPage::new()), disp_scroll: Mutable::new(Default::default()), sound: Mutable::new(SoundPage::default()), sound_scroll: Mutable::new(Default::default()), apps: Mutable::new(AppsPage::default()), apps_scroll: Mutable::new(Default::default()), bt: Mutable::new(BtPage::default()), bt_scroll: Mutable::new(Default::default()), bt_code: Mutable::new(Default::default()), persona_field: Mutable::new(Default::default()), persona_scroll: Mutable::new(Default::default()), net_fields: std::array::from_fn(|_| Mutable::new(Default::default())), net_scroll: Mutable::new(Default::default()), cred, size: Mutable::new((960.0, 720.0)), printers: Mutable::new(Default::default()), printers_scroll: Mutable::new(Default::default()), printer_fields: std::array::from_fn(|_| Mutable::new(Default::default())), vpn: Mutable::new(Default::default()), vpn_scroll: Mutable::new(Default::default()), vpn_fields: std::array::from_fn(|_| Mutable::new(Default::default())), vpn_cred: CredentialField::vpn_secret(Mutable::new(Default::default())) };
+        let v = make_view(Which::Display);
+        v.disp.set(DispPage::new());
         assert!(texts(&v).iter().any(|s| s == "Asking Forum for the display settings…"));
         with_disp(&v.disp, |p| p.apply(Got::State(Err("forum-wm is not answering".into()))));
         assert!(texts(&v).iter().any(|s| s == "forum-wm is not answering; trying again"));
@@ -2061,8 +2709,7 @@ mod tests {
     #[test]
     fn the_sound_page_shows_volume_outputs_and_apps() {
         use lyra_protocol::wire::{AppEntry, FromControl, Output, Role, VolumeMode};
-        let cred = CredentialField::wifi_passphrase(Mutable::new(Default::default()));
-        let v = CuriaView { updates: Mutable::new(Default::default()), updates_scroll: Mutable::new(Default::default()), workspaces: Mutable::new(Default::default()), workspace_scroll: Mutable::new(Default::default()), which: Mutable::new(Which::Sound), page: Mutable::new(NetPage::new()), devs: Mutable::new(DevPage::default()), dev_scroll: Mutable::new(Default::default()), secure_boot: Mutable::new(Default::default()), sb_confirm: Mutable::new(Default::default()), disp: Mutable::new(DispPage::default()), disp_scroll: Mutable::new(Default::default()), sound: Mutable::new(SoundPage::default()), sound_scroll: Mutable::new(Default::default()), apps: Mutable::new(AppsPage::default()), apps_scroll: Mutable::new(Default::default()), bt: Mutable::new(BtPage::default()), bt_scroll: Mutable::new(Default::default()), bt_code: Mutable::new(Default::default()), persona_field: Mutable::new(Default::default()), persona_scroll: Mutable::new(Default::default()), net_fields: std::array::from_fn(|_| Mutable::new(Default::default())), net_scroll: Mutable::new(Default::default()), cred, size: Mutable::new((960.0, 720.0)), printers: Mutable::new(Default::default()), printers_scroll: Mutable::new(Default::default()), printer_fields: std::array::from_fn(|_| Mutable::new(Default::default())), vpn: Mutable::new(Default::default()), vpn_scroll: Mutable::new(Default::default()), vpn_fields: std::array::from_fn(|_| Mutable::new(Default::default())), vpn_cred: CredentialField::vpn_secret(Mutable::new(Default::default())) };
+        let v = make_view(Which::Sound);
         assert!(texts(&v).iter().any(|s| s == "Asking choragusd for the sound settings…"));
         with_sound(&v.sound, |p| p.lost("choragusd is not running".into()));
         assert!(texts(&v).iter().any(|s| s == "choragusd is not running; trying again"));
@@ -2081,8 +2728,7 @@ mod tests {
     fn the_apps_page_shows_who_allowed_each_app() {
         use crate::apps::Got;
         use portcullis_ipc::{AccessBy, AccessEntry};
-        let cred = CredentialField::wifi_passphrase(Mutable::new(Default::default()));
-        let v = CuriaView { updates: Mutable::new(Default::default()), updates_scroll: Mutable::new(Default::default()), workspaces: Mutable::new(Default::default()), workspace_scroll: Mutable::new(Default::default()), which: Mutable::new(Which::Apps), page: Mutable::new(NetPage::new()), devs: Mutable::new(DevPage::default()), dev_scroll: Mutable::new(Default::default()), secure_boot: Mutable::new(Default::default()), sb_confirm: Mutable::new(Default::default()), disp: Mutable::new(DispPage::default()), disp_scroll: Mutable::new(Default::default()), sound: Mutable::new(SoundPage::default()), sound_scroll: Mutable::new(Default::default()), apps: Mutable::new(AppsPage::default()), apps_scroll: Mutable::new(Default::default()), bt: Mutable::new(BtPage::default()), bt_scroll: Mutable::new(Default::default()), bt_code: Mutable::new(Default::default()), persona_field: Mutable::new(Default::default()), persona_scroll: Mutable::new(Default::default()), net_fields: std::array::from_fn(|_| Mutable::new(Default::default())), net_scroll: Mutable::new(Default::default()), cred, size: Mutable::new((960.0, 720.0)), printers: Mutable::new(Default::default()), printers_scroll: Mutable::new(Default::default()), printer_fields: std::array::from_fn(|_| Mutable::new(Default::default())), vpn: Mutable::new(Default::default()), vpn_scroll: Mutable::new(Default::default()), vpn_fields: std::array::from_fn(|_| Mutable::new(Default::default())), vpn_cred: CredentialField::vpn_secret(Mutable::new(Default::default())) };
+        let v = make_view(Which::Apps);
         assert!(texts(&v).iter().any(|s| s == "Asking which apps are installed…"));
         with_apps(&v.apps, |p| p.apply(Got::List(Err("portcullisd is not answering".into()))));
         assert!(texts(&v).iter().any(|s| s == "portcullisd is not answering; trying again"));
@@ -2105,8 +2751,7 @@ mod tests {
 
     #[test]
     fn app_updates_renders_findings_and_the_sheet_action() {
-        let cred = CredentialField::wifi_passphrase(Mutable::new(Default::default()));
-        let v = CuriaView { updates: Mutable::new(Default::default()), updates_scroll: Mutable::new(Default::default()), workspaces: Mutable::new(Default::default()), workspace_scroll: Mutable::new(Default::default()), which: Mutable::new(Which::AppUpdates), page: Mutable::new(NetPage::new()), devs: Mutable::new(DevPage::default()), dev_scroll: Mutable::new(Default::default()), secure_boot: Mutable::new(Default::default()), sb_confirm: Mutable::new(Default::default()), disp: Mutable::new(DispPage::default()), disp_scroll: Mutable::new(Default::default()), sound: Mutable::new(SoundPage::default()), sound_scroll: Mutable::new(Default::default()), apps: Mutable::new(AppsPage::default()), apps_scroll: Mutable::new(Default::default()), bt: Mutable::new(BtPage::default()), bt_scroll: Mutable::new(Default::default()), bt_code: Mutable::new(Default::default()), persona_field: Mutable::new(Default::default()), persona_scroll: Mutable::new(Default::default()), net_fields: std::array::from_fn(|_| Mutable::new(Default::default())), net_scroll: Mutable::new(Default::default()), cred, size: Mutable::new((960.0, 720.0)), printers: Mutable::new(Default::default()), printers_scroll: Mutable::new(Default::default()), printer_fields: std::array::from_fn(|_| Mutable::new(Default::default())), vpn: Mutable::new(Default::default()), vpn_scroll: Mutable::new(Default::default()), vpn_fields: std::array::from_fn(|_| Mutable::new(Default::default())), vpn_cred: CredentialField::vpn_secret(Mutable::new(Default::default())) };
+        let v = make_view(Which::AppUpdates);
         v.updates.set(crate::app_updates::Page {
             rows: vec![opifex::health::AppStatus {
                 id: "org.atrium.reader".into(), version: "1".into(), publisher: "Example".into(),
@@ -2123,8 +2768,7 @@ mod tests {
     #[test]
     fn the_bluetooth_page_shows_the_prompt_paired_and_nearby() {
         use vinculum_control::{Addr, DeviceInfo, Event};
-        let cred = CredentialField::wifi_passphrase(Mutable::new(Default::default()));
-        let v = CuriaView { updates: Mutable::new(Default::default()), updates_scroll: Mutable::new(Default::default()), workspaces: Mutable::new(Default::default()), workspace_scroll: Mutable::new(Default::default()), which: Mutable::new(Which::Bluetooth), page: Mutable::new(NetPage::new()), devs: Mutable::new(DevPage::default()), dev_scroll: Mutable::new(Default::default()), secure_boot: Mutable::new(Default::default()), sb_confirm: Mutable::new(Default::default()), disp: Mutable::new(DispPage::default()), disp_scroll: Mutable::new(Default::default()), sound: Mutable::new(SoundPage::default()), sound_scroll: Mutable::new(Default::default()), apps: Mutable::new(AppsPage::default()), apps_scroll: Mutable::new(Default::default()), bt: Mutable::new(BtPage::default()), bt_scroll: Mutable::new(Default::default()), bt_code: Mutable::new(Default::default()), persona_field: Mutable::new(Default::default()), persona_scroll: Mutable::new(Default::default()), net_fields: std::array::from_fn(|_| Mutable::new(Default::default())), net_scroll: Mutable::new(Default::default()), cred, size: Mutable::new((960.0, 720.0)), printers: Mutable::new(Default::default()), printers_scroll: Mutable::new(Default::default()), printer_fields: std::array::from_fn(|_| Mutable::new(Default::default())), vpn: Mutable::new(Default::default()), vpn_scroll: Mutable::new(Default::default()), vpn_fields: std::array::from_fn(|_| Mutable::new(Default::default())), vpn_cred: CredentialField::vpn_secret(Mutable::new(Default::default())) };
+        let v = make_view(Which::Bluetooth);
         assert!(texts(&v).iter().any(|s| s == "Asking vinculumd for Bluetooth…"));
         with_bt(&v.bt, |p| p.lost("vinculumd is not running".into()));
         assert!(texts(&v).iter().any(|s| s == "vinculumd is not running; trying again"));
@@ -2147,8 +2791,7 @@ mod tests {
     #[test]
     fn the_devices_page_shows_nobodys_first() {
         use atrium_devices::{Device, Owner};
-        let cred = CredentialField::wifi_passphrase(Mutable::new(Default::default()));
-        let v = CuriaView { updates: Mutable::new(Default::default()), updates_scroll: Mutable::new(Default::default()), workspaces: Mutable::new(Default::default()), workspace_scroll: Mutable::new(Default::default()), which: Mutable::new(Which::Devices), page: Mutable::new(NetPage::new()), devs: Mutable::new(DevPage::default()), dev_scroll: Mutable::new(Default::default()), secure_boot: Mutable::new(Default::default()), sb_confirm: Mutable::new(Default::default()), disp: Mutable::new(DispPage::default()), disp_scroll: Mutable::new(Default::default()), sound: Mutable::new(SoundPage::default()), sound_scroll: Mutable::new(Default::default()), apps: Mutable::new(AppsPage::default()), apps_scroll: Mutable::new(Default::default()), bt: Mutable::new(BtPage::default()), bt_scroll: Mutable::new(Default::default()), bt_code: Mutable::new(Default::default()), persona_field: Mutable::new(Default::default()), persona_scroll: Mutable::new(Default::default()), net_fields: std::array::from_fn(|_| Mutable::new(Default::default())), net_scroll: Mutable::new(Default::default()), cred, size: Mutable::new((960.0, 720.0)), printers: Mutable::new(Default::default()), printers_scroll: Mutable::new(Default::default()), printer_fields: std::array::from_fn(|_| Mutable::new(Default::default())), vpn: Mutable::new(Default::default()), vpn_scroll: Mutable::new(Default::default()), vpn_fields: std::array::from_fn(|_| Mutable::new(Default::default())), vpn_cred: CredentialField::vpn_secret(Mutable::new(Default::default())) };
+        let v = make_view(Which::Devices);
         assert!(texts(&v).iter().any(|s| s == "Asking which devices this machine has…"));
         let d = |n: &str, ids: &str, owner| Device { name: n.into(), id: 1, bus: "usb".into(), parent: "uhub0".into(), ids: ids.into(), owner };
         with_devs(&v.devs, |p| p.apply(Ok(vec![
@@ -2164,8 +2807,7 @@ mod tests {
     #[test]
     fn the_devices_page_shows_secure_boot_status_and_typed_confirmation() {
         use crate::secure_boot::{with_sb, FirmwareMode, SecureBootStatus, CONFIRM_PHRASE};
-        let cred = CredentialField::wifi_passphrase(Mutable::new(Default::default()));
-        let v = CuriaView { updates: Mutable::new(Default::default()), updates_scroll: Mutable::new(Default::default()), workspaces: Mutable::new(Default::default()), workspace_scroll: Mutable::new(Default::default()), which: Mutable::new(Which::Devices), page: Mutable::new(NetPage::new()), devs: Mutable::new(DevPage::default()), dev_scroll: Mutable::new(Default::default()), secure_boot: Mutable::new(Default::default()), sb_confirm: Mutable::new(Default::default()), disp: Mutable::new(DispPage::default()), disp_scroll: Mutable::new(Default::default()), sound: Mutable::new(SoundPage::default()), sound_scroll: Mutable::new(Default::default()), apps: Mutable::new(AppsPage::default()), apps_scroll: Mutable::new(Default::default()), bt: Mutable::new(BtPage::default()), bt_scroll: Mutable::new(Default::default()), bt_code: Mutable::new(Default::default()), persona_field: Mutable::new(Default::default()), persona_scroll: Mutable::new(Default::default()), net_fields: std::array::from_fn(|_| Mutable::new(Default::default())), net_scroll: Mutable::new(Default::default()), cred, size: Mutable::new((960.0, 720.0)), printers: Mutable::new(Default::default()), printers_scroll: Mutable::new(Default::default()), printer_fields: std::array::from_fn(|_| Mutable::new(Default::default())), vpn: Mutable::new(Default::default()), vpn_scroll: Mutable::new(Default::default()), vpn_fields: std::array::from_fn(|_| Mutable::new(Default::default())), vpn_cred: CredentialField::vpn_secret(Mutable::new(Default::default())) };
+        let v = make_view(Which::Devices);
 
         // SetupMode == 0 explains clearing PK in firmware Setup Mode and offers no Enroll button.
         with_sb(&v.secure_boot, |s| {

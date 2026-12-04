@@ -1,5 +1,5 @@
 //! Installed revisions, security findings and update consent come from Opifex.
-use crate::view::{button, em, text, CuriaView, Look};
+use crate::view::{button, card, em, icon, text, width, CuriaView, Look};
 use opifex::{
     health::AppStatus,
     proto::{self, Request, Response},
@@ -10,7 +10,7 @@ use pergola::{
     node::Node,
     theme::{type_size, Weight},
     view::{Ctx, Draw},
-    widgets::ScrollView,
+    widgets::{phosphor as ph, ScrollView},
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -60,18 +60,20 @@ pub fn review(id: &str) -> Result<String, String> {
 }
 
 impl CuriaView {
-    pub(crate) fn app_updates(&self, ctx: &mut Ctx, x: f32, w: f32, h: f32) {
+    pub(crate) fn app_updates(&self, ctx: &mut Ctx, x: f32, w: f32, y0: f32, y_end: f32) {
         let t = ctx.theme;
         let state = self.updates.get_cloned();
+        let mut y_hdr = y0 + em(18.0);
         text(
             ctx,
             x,
-            em(36.0),
+            y_hdr + em(12.0),
             "App updates",
-            type_size::XL,
+            type_size::MD,
             Weight::Semibold,
             t.text_primary(),
         );
+        y_hdr += em(32.0);
         let status = if !state.status.is_empty() {
             state.status.as_str()
         } else if state.busy {
@@ -81,24 +83,28 @@ impl CuriaView {
         } else {
             ""
         };
-        text(
-            ctx,
-            x,
-            em(66.0),
-            status,
-            type_size::SM,
-            Weight::Regular,
-            t.text_secondary(),
-        );
+        if !status.is_empty() {
+            text(
+                ctx,
+                x,
+                y_hdr + em(10.0),
+                status,
+                type_size::SM,
+                Weight::Regular,
+                t.text_secondary(),
+            );
+            y_hdr += em(26.0);
+        }
         let page = self.updates.clone();
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let content = Draw(move |ctx: &mut Ctx| {
-            let height = state
+            let t = ctx.theme;
+            let height: f32 = state
                 .rows
                 .iter()
-                .map(|r| em(82.0 + 22.0 * r.notes.len() as f32))
+                .map(|r| em(96.0 + 22.0 * r.notes.len() as f32))
                 .sum();
             let group = ctx.push(Node::stack(
                 Axis::Vertical,
@@ -112,12 +118,32 @@ impl CuriaView {
                     ..Default::default()
                 },
             );
-            let mut y = em(14.0);
+            let mut y = em(2.0);
             for row in &state.rows {
+                let rh = em(86.0 + 22.0 * row.notes.len() as f32);
+                card(ctx, 0.0, y, w, rh);
+                let glyph = if row.update.is_some() {
+                    ph::CLOUD_ARROW_DOWN
+                } else {
+                    ph::PACKAGE
+                };
+                icon(
+                    ctx,
+                    em(16.0),
+                    y + em(16.0),
+                    glyph,
+                    16.0,
+                    if row.update.is_some() {
+                        t.accent_fg()
+                    } else {
+                        t.text_secondary()
+                    },
+                );
+                let mut cy = y + em(22.0);
                 text(
                     ctx,
-                    0.0,
-                    y,
+                    em(42.0),
+                    cy,
                     &format!("{}  {}", row.id, row.version),
                     type_size::MD,
                     Weight::Semibold,
@@ -125,11 +151,13 @@ impl CuriaView {
                 );
                 if let Some(version) = &row.update {
                     let (p, id) = (page.clone(), row.id.clone());
+                    let label = format!("Review {version}");
+                    let bw = width(&label, type_size::SM, Weight::Medium) + em(24.0);
                     button(
                         ctx,
-                        w - em(138.0),
-                        y - em(12.0),
-                        &format!("Review {version}"),
+                        w - bw - em(14.0),
+                        y + em(14.0),
+                        &label,
                         Look::Secondary,
                         !state.busy,
                         move || {
@@ -139,7 +167,7 @@ impl CuriaView {
                         },
                     );
                 }
-                y += em(22.0);
+                cy += em(22.0);
                 let publisher = if row.publisher.is_empty() {
                     "Unknown publisher"
                 } else {
@@ -147,14 +175,14 @@ impl CuriaView {
                 };
                 text(
                     ctx,
-                    0.0,
-                    y,
+                    em(42.0),
+                    cy,
                     &format!("{} · {publisher}", row.source),
                     type_size::SM,
                     Weight::Regular,
                     t.text_secondary(),
                 );
-                y += em(22.0);
+                cy += em(22.0);
                 let age = |time| {
                     if time == 0 {
                         "never".into()
@@ -169,32 +197,32 @@ impl CuriaView {
                 );
                 text(
                     ctx,
-                    0.0,
-                    y,
+                    em(42.0),
+                    cy,
                     &checked,
-                    type_size::SM,
+                    type_size::XS,
                     Weight::Regular,
                     t.text_secondary(),
                 );
                 for note in &row.notes {
-                    y += em(22.0);
+                    cy += em(22.0);
                     text(
                         ctx,
-                        0.0,
-                        y,
+                        em(42.0),
+                        cy,
                         note,
                         type_size::SM,
                         Weight::Regular,
                         t.text_primary(),
                     );
                 }
-                y += em(38.0);
+                y += rh + em(10.0);
             }
             ctx.pop();
         });
         ScrollView::new(
             self.updates_scroll.clone(),
-            Rect::new(x, em(90.0), w, (h - em(98.0)).max(0.0)),
+            Rect::new(x, y_hdr, w, (y_end - y_hdr - em(8.0)).max(0.0)),
             content,
         )
         .backdrop(t.bg_canvas())

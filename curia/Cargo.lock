@@ -118,6 +118,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "atrium-chrome"
+version = "0.1.0"
+dependencies = [
+ "pergola",
+]
+
+[[package]]
 name = "atrium-colr"
 version = "0.1.0"
 dependencies = [
@@ -523,6 +530,7 @@ name = "curia"
 version = "0.1.0"
 dependencies = [
  "aqueduct",
+ "atrium-chrome",
  "atrium-devices",
  "atrium-netconf",
  "crypta-ctl",
