@@ -4,7 +4,7 @@
 //! terminals; deleting and opening need the press that asked.
 //!
 //! Environment: portcullisd's socket (portcullis_ipc::resolve_socket_path),
-//! `WORKSPACES_SIZE` (900x600), `WORKSPACES_TRACE` (print the state on each
+//! `WORKSPACES_SIZE` (1280x720), `WORKSPACES_TRACE` (print the state on each
 //! change, for checks).
 
 use std::os::unix::net::UnixStream;
@@ -13,7 +13,10 @@ use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use atrium_workspaces::{title, Queue, State, Want, WorkspacesView};
+use atrium_workspaces::{
+    handle_key_event, title, Queue, State, Want, WorkspacesChrome, WorkspacesView,
+    DEFAULT_WINDOW_SIZE,
+};
 use pergola::text_edit::TextEdit;
 use pergola::window::StepResult;
 use pergola::{App, Mutable, SizeSpec, Window, WindowDesc};
@@ -47,13 +50,21 @@ fn ask(req: &Request) -> Result<Response, String> {
 
 fn listed(r: Result<Response, String>) -> Result<(Vec<WorkspaceInfo>, Vec<Toolchain>), String> {
     match r? {
-        Response::WorkspaceList { workspaces, toolchains } => Ok((workspaces, toolchains)),
+        Response::WorkspaceList {
+            workspaces,
+            toolchains,
+        } => Ok((workspaces, toolchains)),
         other => Err(format!("unexpected answer: {other:?}")),
     }
 }
 
 fn open(name: &str, activation: [u8; 16]) -> Result<String, String> {
-    match ask(&Request::Console { app_id: format!("workspace/{name}"), activation, tab_of: None, new_window: false })? {
+    match ask(&Request::Console {
+        app_id: format!("workspace/{name}"),
+        activation,
+        tab_of: None,
+        new_window: false,
+    })? {
         Response::ConsoleOpened { title } => Ok(format!("{title} is open")),
         other => Err(format!("unexpected answer: {other:?}")),
     }
@@ -64,27 +75,80 @@ fn run(w: Want, tx: Sender<Got>) {
     std::thread::spawn(move || {
         let done = match w {
             Want::List => None,
-            Want::New { name, toolchain, network, activation } => Some(
-                listed(ask(&Request::WorkspaceNew { name: name.clone(), toolchain, network: Some(network), uses: vec![] }))
-                    .and_then(|_| open(&name, activation).map(|m| format!("{} made. {m}", title(&name))))),
-            Want::Set { name, network, uses, object_cache, hosts } => Some(
-                listed(ask(&Request::WorkspaceSet { name: name.clone(), network, uses, object_cache, hosts }))
-                    .map(|_| format!("{} changed", title(&name)))),
+            Want::New {
+                name,
+                toolchain,
+                network,
+                activation,
+            } => Some(
+                listed(ask(&Request::WorkspaceNew {
+                    name: name.clone(),
+                    toolchain,
+                    network: Some(network),
+                    uses: vec![],
+                }))
+                .and_then(|_| open(&name, activation).map(|m| format!("{} made. {m}", title(&name)))),
+            ),
+            Want::Set {
+                name,
+                network,
+                uses,
+                object_cache,
+                hosts,
+            } => Some(
+                listed(ask(&Request::WorkspaceSet {
+                    name: name.clone(),
+                    network,
+                    uses,
+                    object_cache,
+                    hosts,
+                }))
+                .map(|_| format!("{} changed", title(&name))),
+            ),
             Want::Stop(name) => Some(
-                listed(ask(&Request::WorkspaceStop { name: name.clone() })).map(|_| format!("{} stopped", title(&name)))),
+                listed(ask(&Request::WorkspaceStop { name: name.clone() }))
+                    .map(|_| format!("{} stopped", title(&name))),
+            ),
             Want::Delete(name, activation) => Some(
-                listed(ask(&Request::WorkspaceDelete { name: name.clone(), activation }))
-                    .map(|_| format!("{} deleted", title(&name)))),
+                listed(ask(&Request::WorkspaceDelete {
+                    name: name.clone(),
+                    activation,
+                }))
+                .map(|_| format!("{} deleted", title(&name))),
+            ),
             Want::Open(name, activation) => Some(open(&name, activation)),
             Want::Duplicate { from, to } => Some(
-                listed(ask(&Request::WorkspaceDuplicate { name: from.clone(), new_name: to.clone() }))
-                    .map(|_| format!("{} copied as {}", title(&from), title(&to)))),
-            Want::Run { name, project, activation } => Some(match ask(&Request::WorkspaceRun { name: name.clone(), project, activation }) {
-                Ok(Response::WorkspaceRan { app_id, capabilities }) => Ok(format!("Running {app_id}{}",
-                    if capabilities.is_empty() { String::new() } else { format!(" with {}", capabilities.join(", ")) })),
-                Ok(other) => Err(format!("unexpected answer: {other:?}")),
-                Err(e) => Err(e),
-            }),
+                listed(ask(&Request::WorkspaceDuplicate {
+                    name: from.clone(),
+                    new_name: to.clone(),
+                }))
+                .map(|_| format!("{} copied as {}", title(&from), title(&to))),
+            ),
+            Want::Run {
+                name,
+                project,
+                activation,
+            } => Some(
+                match ask(&Request::WorkspaceRun {
+                    name: name.clone(),
+                    project,
+                    activation,
+                }) {
+                    Ok(Response::WorkspaceRan {
+                        app_id,
+                        capabilities,
+                    }) => Ok(format!(
+                        "Running {app_id}{}",
+                        if capabilities.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" with {}", capabilities.join(", "))
+                        }
+                    )),
+                    Ok(other) => Err(format!("unexpected answer: {other:?}")),
+                    Err(e) => Err(e),
+                },
+            ),
         };
         if let Some(d) = done {
             let _ = tx.send(Got::Done(d));
@@ -94,9 +158,13 @@ fn run(w: Want, tx: Sender<Got>) {
 }
 
 fn main() {
-    let (w, h) = std::env::var("WORKSPACES_SIZE").ok()
-        .and_then(|s| s.split_once('x').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))))
-        .unwrap_or((900, 600));
+    let (w, h) = std::env::var("WORKSPACES_SIZE")
+        .ok()
+        .and_then(|s| {
+            s.split_once('x')
+                .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))
+        })
+        .unwrap_or(DEFAULT_WINDOW_SIZE);
     let mut win = match Window::open(&WindowDesc::new("Workspaces", SizeSpec::Fixed(w, h))) {
         Ok(w) => w,
         Err(e) => {
@@ -110,8 +178,17 @@ fn main() {
     let project = Mutable::with_dirty(TextEdit::new(""), dirty.clone());
     let host = Mutable::with_dirty(TextEdit::new(""), dirty.clone());
     let size = Mutable::with_dirty((win.width, win.height), dirty.clone());
+    let chrome = WorkspacesChrome::with_dirty(dirty.clone());
     let queue: Queue = Arc::new(Mutex::new(Vec::new()));
-    let view = WorkspacesView { state: state.clone(), name: name.clone(), project: project.clone(), host: host.clone(), size: size.clone(), queue: queue.clone() };
+    let view = WorkspacesView::new(
+        state.clone(),
+        name.clone(),
+        project.clone(),
+        host.clone(),
+        size.clone(),
+        queue.clone(),
+        chrome.clone(),
+    );
     let mut app = App::new_with_flag(view, dirty);
     let (tx, rx) = channel();
     run(Want::List, tx.clone());
@@ -121,7 +198,19 @@ fn main() {
     let mut next_list = Instant::now() + Duration::from_secs(5);
     let mut failed = false;
     loop {
-        match win.step(&mut app, Some(Duration::from_millis(100))) {
+        let step_result = win.step_with(&mut app, Some(Duration::from_millis(100)), |ev| {
+            let activation = match ev {
+                fresco_client::Event::Key {
+                    pressed: true,
+                    activation,
+                    ..
+                } => *activation,
+                _ => [0; 16],
+            };
+            pergola::input::translate(ev)
+                .is_some_and(|pev| handle_key_event(&state, &chrome, &queue, &pev, activation))
+        });
+        match step_result {
             Ok(StepResult::Closed) => break,
             Ok(_) => {}
             Err(e) => {
@@ -163,8 +252,18 @@ fn main() {
         while let Ok(g) = rx.try_recv() {
             let mut s = state.get_cloned();
             match g {
-                Got::List(Ok((l, t))) => s.take_list(l, t),
-                Got::List(Err(e)) => s.note = Some((format!("Can't list your workspaces: {e}"), true)),
+                Got::List(Ok((l, t))) => {
+                    s.take_list(l, t);
+                    if s.busy.as_deref() == Some("Refreshing workspaces…") {
+                        s.busy = None;
+                    }
+                }
+                Got::List(Err(e)) => {
+                    if s.busy.as_deref() == Some("Refreshing workspaces…") {
+                        s.busy = None;
+                    }
+                    s.note = Some((format!("Can't list your workspaces: {e}"), true));
+                }
                 Got::Done(r) => {
                     s.busy = None;
                     s.note = Some(match r {
@@ -181,10 +280,27 @@ fn main() {
         }
         if trace {
             let s = state.get_cloned();
-            let line = format!("list=[{}] selected={:?} creating={} confirm_delete={} note={:?}",
-                s.list.iter().map(|w| format!("{}{}{}", w.name, if w.running { "*" } else { "" },
-                    if w.uses.is_empty() { String::new() } else { format!("<{}", w.uses.join("+")) })).collect::<Vec<_>>().join(","),
-                s.selected, s.creating, s.confirm_delete, s.note.as_ref().map(|n| &n.0));
+            let line = format!(
+                "list=[{}] selected={:?} creating={} confirm_delete={} note={:?}",
+                s.list
+                    .iter()
+                    .map(|w| format!(
+                        "{}{}{}",
+                        w.name,
+                        if w.running { "*" } else { "" },
+                        if w.uses.is_empty() {
+                            String::new()
+                        } else {
+                            format!("<{}", w.uses.join("+"))
+                        }
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(","),
+                s.selected,
+                s.creating,
+                s.confirm_delete,
+                s.note.as_ref().map(|n| &n.0)
+            );
             if line != traced {
                 eprintln!("atrium-workspaces: {line}");
                 traced = line;

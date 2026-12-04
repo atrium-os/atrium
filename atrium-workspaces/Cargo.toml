@@ -15,6 +15,8 @@ name = "atrium-workspaces"
 path = "src/main.rs"
 
 [dependencies]
+atrium-chrome = { path = "../atrium-chrome" }
+fresco-client = { path = "../fresco-client" }
 pergola = { path = "../pergola" }
 fresco-protocol = { path = "../fresco-protocol" }
 portcullis-ipc = { path = "../portcullis/portcullis-ipc" }
