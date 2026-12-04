@@ -67,6 +67,8 @@ pub enum Cmd {
     SaveAs,
     ExportSvg,
     ExportPng,
+    ExportPngHighDpi,
+    ExportOdg,
     ExportPdf,
     ExportMermaid,
     ExportDot,
@@ -154,12 +156,19 @@ pub enum Cmd {
     NewTemplateOrgChart,
     NewTemplateErSchema,
     NewTemplateFloorPlan,
+    NewTemplateMindMap,
+    NewTemplateTimeline,
     InsertSwimlaneHorizontal,
     InsertSwimlaneVertical,
     AddSwimlane,
     AddOrgSubordinate,
     InsertLegend,
     InsertBomTable,
+    InsertMindMap,
+    AddMindMapChild,
+    AddMindMapSibling,
+    InsertTimeline,
+    AddTimelineMilestone,
     CompareWithBaseline,
     ClearDiff,
     AddComment,
@@ -491,6 +500,8 @@ impl DiagramApp {
             | Cmd::SaveAs
             | Cmd::ExportSvg
             | Cmd::ExportPng
+            | Cmd::ExportPngHighDpi
+            | Cmd::ExportOdg
             | Cmd::ExportPdf
             | Cmd::ExportMermaid
             | Cmd::ExportDot
@@ -797,6 +808,12 @@ impl DiagramApp {
             Cmd::NewTemplateFloorPlan => {
                 let _ = self.open_template("office-floor-plan");
             }
+            Cmd::NewTemplateMindMap => {
+                let _ = self.open_template("product-mind-map");
+            }
+            Cmd::NewTemplateTimeline => {
+                let _ = self.open_template("project-timeline");
+            }
             Cmd::InsertSwimlaneHorizontal => {
                 self.run_inspector_action(InspectorAction::InsertSwimlane(
                     SwimlaneOrientation::Horizontal,
@@ -818,6 +835,21 @@ impl DiagramApp {
             }
             Cmd::InsertBomTable => {
                 let _ = self.insert_bom_table();
+            }
+            Cmd::InsertMindMap => {
+                let _ = self.insert_mind_map();
+            }
+            Cmd::AddMindMapChild => {
+                let _ = self.add_mind_map_child();
+            }
+            Cmd::AddMindMapSibling => {
+                let _ = self.add_mind_map_sibling();
+            }
+            Cmd::InsertTimeline => {
+                let _ = self.insert_timeline();
+            }
+            Cmd::AddTimelineMilestone => {
+                let _ = self.add_timeline_milestone();
             }
             Cmd::CompareWithBaseline => {
                 self.compare_with_baseline();
@@ -1527,6 +1559,26 @@ impl DiagramApp {
                 let _ = self.insert_bom_table();
                 return;
             }
+            InspectorAction::InsertMindMap => {
+                let _ = self.insert_mind_map();
+                return;
+            }
+            InspectorAction::AddMindMapChild => {
+                let _ = self.add_mind_map_child();
+                return;
+            }
+            InspectorAction::AddMindMapSibling => {
+                let _ = self.add_mind_map_sibling();
+                return;
+            }
+            InspectorAction::InsertTimeline => {
+                let _ = self.insert_timeline();
+                return;
+            }
+            InspectorAction::AddTimelineMilestone => {
+                let _ = self.add_timeline_milestone();
+                return;
+            }
             _ => {}
         }
         let is_fit_page = matches!(action, InspectorAction::FitPageToContent);
@@ -1731,6 +1783,161 @@ impl DiagramApp {
             }
             Err(msg) => {
                 self.doc.borrow_mut().status = format!("BOM table unavailable: {msg}");
+                self.changed();
+                None
+            }
+        }
+    }
+
+    /// Inserts a balanced radial Mind Map on the active page and selects its central topic.
+    pub fn insert_mind_map(&self) -> Option<ShapeId> {
+        match self.doc.borrow_mut().insert_mind_map(None) {
+            Ok(root_id) => {
+                let mut cv = self.canvas.borrow_mut();
+                cv.editing_group = None;
+                cv.text_edit = None;
+                cv.selected = vec![root_id];
+                drop(cv);
+                self.changed();
+                Some(root_id)
+            }
+            Err(msg) => {
+                self.doc.borrow_mut().status = format!("Mind Map unavailable: {msg}");
+                self.changed();
+                None
+            }
+        }
+    }
+
+    /// Adds a child topic under the selected Mind Map node (or the active page's Mind Map root).
+    pub fn add_mind_map_child(&self) -> Option<ShapeId> {
+        let target = {
+            let sel = self.canvas.borrow().selected.first().copied();
+            let d = self.doc.borrow();
+            let page = d.current_page()?;
+            sel.filter(|&id| page.shape(id).is_some_and(officina_diagram::mindmap::is_mind_map_shape))
+                .or_else(|| {
+                    page.shapes
+                        .iter()
+                        .find(|s| officina_diagram::mindmap::is_mind_map_shape(s))
+                        .map(|s| s.id)
+                })
+        };
+        let Some(parent_id) = target else {
+            self.doc.borrow_mut().status = "Select a Mind Map node first.".into();
+            self.changed();
+            return None;
+        };
+        match self.doc.borrow_mut().add_mind_map_child(parent_id, None) {
+            Ok(cid) => {
+                let mut cv = self.canvas.borrow_mut();
+                cv.editing_group = None;
+                cv.text_edit = None;
+                cv.selected = vec![cid];
+                drop(cv);
+                self.changed();
+                Some(cid)
+            }
+            Err(msg) => {
+                self.doc.borrow_mut().status = format!("Mind Map child unavailable: {msg}");
+                self.changed();
+                None
+            }
+        }
+    }
+
+    /// Adds a sibling topic beside the selected Mind Map node (falling back to child on root).
+    pub fn add_mind_map_sibling(&self) -> Option<ShapeId> {
+        let target = {
+            let sel = self.canvas.borrow().selected.first().copied();
+            let d = self.doc.borrow();
+            let page = d.current_page()?;
+            sel.filter(|&id| page.shape(id).is_some_and(officina_diagram::mindmap::is_mind_map_shape))
+                .or_else(|| {
+                    page.shapes
+                        .iter()
+                        .find(|s| officina_diagram::mindmap::is_mind_map_shape(s))
+                        .map(|s| s.id)
+                })
+        };
+        let Some(node_id) = target else {
+            self.doc.borrow_mut().status = "Select a Mind Map node first.".into();
+            self.changed();
+            return None;
+        };
+        match self.doc.borrow_mut().add_mind_map_sibling(node_id, None) {
+            Ok(sid) => {
+                let mut cv = self.canvas.borrow_mut();
+                cv.editing_group = None;
+                cv.text_edit = None;
+                cv.selected = vec![sid];
+                drop(cv);
+                self.changed();
+                Some(sid)
+            }
+            Err(msg) => {
+                self.doc.borrow_mut().status = format!("Mind Map sibling unavailable: {msg}");
+                self.changed();
+                None
+            }
+        }
+    }
+
+    /// Inserts a horizontal Project Timeline on the active page and selects its bar.
+    pub fn insert_timeline(&self) -> Option<ShapeId> {
+        match self.doc.borrow_mut().insert_timeline(None, None) {
+            Ok(bar_id) => {
+                let mut cv = self.canvas.borrow_mut();
+                cv.editing_group = None;
+                cv.text_edit = None;
+                cv.selected = vec![bar_id];
+                drop(cv);
+                self.changed();
+                Some(bar_id)
+            }
+            Err(msg) => {
+                self.doc.borrow_mut().status = format!("Timeline unavailable: {msg}");
+                self.changed();
+                None
+            }
+        }
+    }
+
+    /// Appends a milestone to the selected Timeline (or the first Timeline bar on the page)
+    /// and evenly redistributes all milestones.
+    pub fn add_timeline_milestone(&self) -> Option<ShapeId> {
+        let target = {
+            let sel = self.canvas.borrow().selected.first().copied();
+            let d = self.doc.borrow();
+            let page = d.current_page()?;
+            sel.and_then(|id| officina_diagram::timeline::find_timeline_bar_for_shape(page, id))
+                .or_else(|| {
+                    page.shapes
+                        .iter()
+                        .find_map(|s| officina_diagram::timeline::find_timeline_bar_for_shape(page, s.id))
+                })
+        };
+        let Some(bar_id) = target else {
+            self.doc.borrow_mut().status = "Select a Timeline shape first.".into();
+            self.changed();
+            return None;
+        };
+        match self
+            .doc
+            .borrow_mut()
+            .add_timeline_milestone(bar_id, None, None)
+        {
+            Ok(mid) => {
+                let mut cv = self.canvas.borrow_mut();
+                cv.editing_group = None;
+                cv.text_edit = None;
+                cv.selected = vec![mid];
+                drop(cv);
+                self.changed();
+                Some(mid)
+            }
+            Err(msg) => {
+                self.doc.borrow_mut().status = format!("Timeline milestone unavailable: {msg}");
                 self.changed();
                 None
             }
@@ -3601,9 +3808,9 @@ impl View for DiagramApp {
                 });
 
                 let w = 520.0_f32.min((win_w - 40.0).max(300.0));
-                let h = 330.0_f32;
+                let h = 396.0_f32.min((win_h - 80.0).max(320.0));
                 let x = ((win_w - w) * 0.5).max(16.0);
-                let y = ((win_h - h) * 0.38).max(52.0);
+                let y = ((win_h - h) * 0.40).max(48.0);
                 let panel = Rect::new(x, y, w, h);
                 ctx.add(Node::Rect {
                     rect: panel,
@@ -3640,7 +3847,7 @@ impl View for DiagramApp {
 
                 let pad = 14.0;
                 let col_w = (w - pad * 3.0) * 0.5;
-                let card_h = 82.0;
+                let card_h = 76.0;
                 let cmds = [
                     Cmd::NewTemplateSystemArch,
                     Cmd::NewTemplateMicroservices,
@@ -3648,12 +3855,14 @@ impl View for DiagramApp {
                     Cmd::NewTemplateOrgChart,
                     Cmd::NewTemplateErSchema,
                     Cmd::NewTemplateFloorPlan,
+                    Cmd::NewTemplateMindMap,
+                    Cmd::NewTemplateTimeline,
                 ];
                 for (idx, info) in builtin_templates().iter().enumerate() {
                     let col = (idx % 2) as f32;
                     let row = (idx / 2) as f32;
                     let cx = x + pad + col * (col_w + pad);
-                    let cy = y + 44.0 + row * (card_h + 10.0);
+                    let cy = y + 44.0 + row * (card_h + 8.0);
                     let cmd = cmds.get(idx).copied().unwrap_or(Cmd::NewTemplateSystemArch);
                     let ap = a_pick.clone();
                     let dp = d_pick.clone();

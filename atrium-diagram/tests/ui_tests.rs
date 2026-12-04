@@ -4288,11 +4288,11 @@ fn wave7_template_gallery_opens_all_six_templates_and_renders() {
         assert!(!d.is_empty());
     }
 
-    // All 6 templates are searchable from the Command Palette.
+    // All Wave 7 templates (and later additions) are searchable from the Command Palette.
     let mut pal = view.palette.borrow_mut();
     pal.open();
     pal.query.set(TextEdit::new("Template:"));
-    assert_eq!(pal.matches().len(), 6);
+    assert!(pal.matches().len() >= 6);
 }
 
 #[test]
@@ -5475,4 +5475,299 @@ fn wave10_excalidraw_full_edit_format_and_export() {
 
     view.run_cmd(Cmd::ExportExcalidraw);
     assert_eq!(view.take_cmds(), vec![Cmd::ExportExcalidraw]);
+}
+
+fn make_app_1280x720(doc: Doc) -> (App<DiagramApp>, DiagramApp) {
+    let dirty = Arc::new(AtomicBool::new(true));
+    let view = DiagramApp::new(doc, dirty.clone(), (1280.0, 720.0));
+    let mut app = App::new_with_flag(view.clone(), dirty);
+    let _ = app.tick();
+    (app, view)
+}
+
+#[test]
+fn wave11_mind_map_builder_child_sibling_contextual_inspector_and_undo_redo() {
+    use officina_diagram::mindmap::{is_mind_map_shape, CELL_MINDMAP_ROLE};
+
+    let (mut app, view) = make_app_1280x720(Doc::new("Untitled.odiagram"));
+
+    // Command Palette exposes Mind Map commands.
+    let labels: Vec<&str> = atrium_diagram::palette::ENTRIES
+        .iter()
+        .map(|e| e.label)
+        .collect();
+    assert!(labels.contains(&"Insert Mind Map"));
+    assert!(labels.contains(&"Mind Map: Add Child Topic"));
+    assert!(labels.contains(&"Mind Map: Add Sibling Topic"));
+
+    // 1. Insert Mind Map via Cmd -> 5 nodes (1 root + 4 branches) + 4 curved connectors.
+    view.run_cmd(Cmd::InsertMindMap);
+    {
+        let d = view.doc.borrow();
+        let page = d.current_page().unwrap();
+        let mm_nodes = page.shapes.iter().filter(|s| is_mind_map_shape(s)).count();
+        assert_eq!(mm_nodes, 5);
+        assert_eq!(page.shapes.len(), 9);
+    }
+
+    // Select a primary branch and add child + sibling via Inspector/Cmd.
+    let branch_id = {
+        let d = view.doc.borrow();
+        d.current_page()
+            .unwrap()
+            .shapes
+            .iter()
+            .find(|s| s.cells.get(CELL_MINDMAP_ROLE).and_then(|c| c.val.as_str()) == Some("branch"))
+            .unwrap()
+            .id
+    };
+    view.canvas.borrow_mut().selected = vec![branch_id];
+    let _ = app.tick();
+
+    view.run_cmd(Cmd::AddMindMapChild);
+    assert_eq!(
+        view.doc
+            .borrow()
+            .current_page()
+            .unwrap()
+            .shapes
+            .iter()
+            .filter(|s| is_mind_map_shape(s))
+            .count(),
+        6
+    );
+
+    view.run_cmd(Cmd::AddMindMapSibling);
+    assert_eq!(
+        view.doc
+            .borrow()
+            .current_page()
+            .unwrap()
+            .shapes
+            .iter()
+            .filter(|s| is_mind_map_shape(s))
+            .count(),
+        7
+    );
+    let _ = app.tick();
+
+    // Undo all 3 transactions back to empty page, then Redo all 3.
+    view.run_cmd(Cmd::Undo);
+    view.run_cmd(Cmd::Undo);
+    view.run_cmd(Cmd::Undo);
+    assert_eq!(view.doc.borrow().current_page().unwrap().shapes.len(), 0);
+    view.run_cmd(Cmd::Redo);
+    view.run_cmd(Cmd::Redo);
+    view.run_cmd(Cmd::Redo);
+    assert_eq!(
+        view.doc
+            .borrow()
+            .current_page()
+            .unwrap()
+            .shapes
+            .iter()
+            .filter(|s| is_mind_map_shape(s))
+            .count(),
+        7
+    );
+}
+
+#[test]
+fn wave11_timeline_builder_append_redistribute_and_undo_redo() {
+    use officina_diagram::timeline::{find_timeline_bar_for_shape, CELL_TIMELINE_ROLE};
+
+    let (mut app, view) = make_app_1280x720(Doc::new("Untitled.odiagram"));
+    // Render unselected inspector at 1280x720 to verify SMART BUILDERS (+ MindMap / + Timeln) fits cleanly.
+    let _ = app.tick();
+
+    view.run_cmd(Cmd::InsertTimeline);
+    let bar_id = view.canvas.borrow().selected[0];
+    {
+        let d = view.doc.borrow();
+        let page = d.current_page().unwrap();
+        assert_eq!(find_timeline_bar_for_shape(page, bar_id), Some(bar_id));
+        let milestones = page
+            .shapes
+            .iter()
+            .filter(|s| s.cells.get(CELL_TIMELINE_ROLE).and_then(|c| c.val.as_str()) == Some("milestone"))
+            .count();
+        assert_eq!(milestones, 4);
+    }
+
+    // Render contextual Timeline Inspector (+ Milestone) at 1280x720.
+    let _ = app.tick();
+
+    // Append milestone from bar, then append another from the newly selected milestone diamond!
+    view.run_cmd(Cmd::AddTimelineMilestone);
+    view.run_cmd(Cmd::AddTimelineMilestone);
+
+    {
+        let d = view.doc.borrow();
+        let page = d.current_page().unwrap();
+        let mut xs: Vec<f64> = page
+            .shapes
+            .iter()
+            .filter(|s| s.cells.get(CELL_TIMELINE_ROLE).and_then(|c| c.val.as_str()) == Some("milestone"))
+            .map(|s| s.xform.pin_x)
+            .collect();
+        assert_eq!(xs.len(), 6);
+        xs.sort_by(f64::total_cmp);
+        let step = xs[1] - xs[0];
+        for win in xs.windows(2) {
+            assert!(((win[1] - win[0]) - step).abs() < 1e-4, "uneven timeline spacing: {xs:?}");
+        }
+    }
+
+    // Undo back to 0 shapes, Redo back to 6 milestones.
+    view.run_cmd(Cmd::Undo);
+    view.run_cmd(Cmd::Undo);
+    view.run_cmd(Cmd::Undo);
+    assert_eq!(view.doc.borrow().current_page().unwrap().shapes.len(), 0);
+    view.run_cmd(Cmd::Redo);
+    view.run_cmd(Cmd::Redo);
+    view.run_cmd(Cmd::Redo);
+    assert_eq!(
+        view.doc
+            .borrow()
+            .current_page()
+            .unwrap()
+            .shapes
+            .iter()
+            .filter(|s| s.cells.get(CELL_TIMELINE_ROLE).and_then(|c| c.val.as_str()) == Some("milestone"))
+            .count(),
+        6
+    );
+}
+
+#[test]
+fn wave11_all_eight_templates_gallery_and_commands() {
+    use officina_diagram::templates::builtin_templates;
+
+    assert_eq!(builtin_templates().len(), 8);
+    let (mut app, view) = make_app_1280x720(Doc::new("Untitled.odiagram"));
+
+    // Open Template Gallery overlay and render at 1280x720 with all 8 cards.
+    view.run_cmd(Cmd::ToggleTemplates);
+    assert!(view.templates_open.get());
+    let _ = app.tick();
+
+    let cases = [
+        (Cmd::NewTemplateSystemArch, "System Architecture"),
+        (Cmd::NewTemplateMicroservices, "Microservices Topology"),
+        (Cmd::NewTemplateBpmn, "Cross-Functional Process"),
+        (Cmd::NewTemplateOrgChart, "Engineering Org Chart"),
+        (Cmd::NewTemplateErSchema, "Database ER Schema"),
+        (Cmd::NewTemplateFloorPlan, "Office Floor Plan"),
+        (Cmd::NewTemplateMindMap, "Product Mind Map"),
+        (Cmd::NewTemplateTimeline, "Project Timeline"),
+    ];
+    for (cmd, expected_title) in cases {
+        view.run_cmd(cmd);
+        let d = view.doc.borrow();
+        assert_eq!(d.diagram.title, expected_title);
+        assert!(
+            !d.current_page().unwrap().shapes.is_empty(),
+            "template {expected_title} should populate shapes"
+        );
+    }
+
+    let mut pal = view.palette.borrow_mut();
+    pal.open();
+    pal.query.set(TextEdit::new("Template:"));
+    assert_eq!(pal.matches().len(), 8);
+}
+
+#[test]
+fn wave11_odg_edit_export_high_dpi_png_and_interactive_svg() {
+    use officina_diagram::model::{Diagram, Hyperlink, Layer, PropType, ShapeProperty};
+
+    // 1. ODG full edit mode + pure-Rust ODF 1.3 export (uncompressed `mimetype` entry #0).
+    assert_eq!(files::format_of("roadmap.odg"), Format::Odg);
+    assert!(!files::is_import_only("roadmap.odg"));
+
+    let mut d = Diagram::new();
+    d.title = "Wave 11 Roadmap".into();
+    d.pages[0].layers.push(Layer {
+        id: 1,
+        name: "Delivery".into(),
+        ..Default::default()
+    });
+    let mut s1 = Shape::new_rect(10, 1.5, 4.0, 2.5, 1.0);
+    s1.name = "Release Node".into();
+    s1.text = ShapeText::plain("GA Launch");
+    s1.layer_members.push(1);
+    s1.properties.push(ShapeProperty {
+        name: "Owner".into(),
+        prop_type: PropType::String,
+        value: "Platform".into(),
+        ..Default::default()
+    });
+    s1.hyperlinks.push(Hyperlink {
+        address: "https://atrium.example.org/release".into(),
+        ..Default::default()
+    });
+    d.pages[0].add_shape(s1);
+
+    let mut s2 = Shape::new_rect(11, 5.5, 4.0, 2.5, 1.0);
+    s2.name = "Hostile".into();
+    s2.text = ShapeText::plain("Blocked Link");
+    s2.hyperlinks.push(Hyperlink {
+        address: "javascript:alert(1)".into(),
+        ..Default::default()
+    });
+    d.pages[0].add_shape(s2);
+
+    let (_app, view) = make_app_with(Doc::from_diagram("roadmap.odg", d));
+
+    let odg_bytes =
+        files::encode(&view.doc.borrow(), Format::Odg, view.fonts()).expect("encode .odg");
+    assert!(odg_bytes.starts_with(b"PK\x03\x04"), "ODG must be a valid ZIP");
+    // ODF 1.3 §3.3: `mimetype` is entry #0, stored uncompressed (method 0), exact MIME string.
+    let comp_method = u16::from_le_bytes([odg_bytes[8], odg_bytes[9]]);
+    let fname_len = u16::from_le_bytes([odg_bytes[26], odg_bytes[27]]) as usize;
+    let extra_len = u16::from_le_bytes([odg_bytes[28], odg_bytes[29]]) as usize;
+    assert_eq!(comp_method, 0);
+    assert_eq!(extra_len, 0);
+    assert_eq!(&odg_bytes[30..30 + fname_len], b"mimetype");
+    let mime = b"application/vnd.oasis.opendocument.graphics";
+    assert_eq!(&odg_bytes[30 + fname_len..30 + fname_len + mime.len()], mime);
+
+    // 2. High-DPI PNG (150 DPI) vs Standard PNG (96 DPI), both within 4096 px cap.
+    let png_96 =
+        files::encode(&view.doc.borrow(), Format::Png, view.fonts()).expect("encode 96 dpi png");
+    let png_150 = files::encode(&view.doc.borrow(), Format::PngHighDpi, view.fonts())
+        .expect("encode 150 dpi png");
+    let png_dims = |b: &[u8]| -> (u32, u32) {
+        assert!(b.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let w = u32::from_be_bytes([b[16], b[17], b[18], b[19]]);
+        let h = u32::from_be_bytes([b[20], b[21], b[22], b[23]]);
+        (w, h)
+    };
+    let (w96, h96) = png_dims(&png_96);
+    let (w150, h150) = png_dims(&png_150);
+    assert_eq!((w96, h96), (1056, 816));
+    assert_eq!((w150, h150), (1650, 1275));
+    assert!(w150 > w96 && h150 > h96 && w150 <= 4_096 && h150 <= 4_096);
+
+    // 3. Interactive SVG export preserves semantic groups, safe https:// link, and strips javascript:.
+    let svg_bytes =
+        files::encode(&view.doc.borrow(), Format::Svg, view.fonts()).expect("encode svg");
+    let svg = String::from_utf8(svg_bytes).expect("utf-8 svg");
+    assert!(svg.contains("<desc>Wave 11 Roadmap</desc>"));
+    assert!(svg.contains("data-shape-id=\"10\""));
+    assert!(svg.contains("data-layer=\"Delivery\""));
+    assert!(svg.contains("data-prop-owner=\"Platform\""));
+    assert!(svg.contains("<title>GA Launch</title>"));
+    assert!(svg.contains(
+        "<a href=\"https://atrium.example.org/release\" target=\"_blank\" rel=\"noopener noreferrer\">"
+    ));
+    assert!(!svg.contains("javascript:"));
+
+    // 4. I/O commands queue cleanly.
+    view.run_cmd(Cmd::ExportOdg);
+    view.run_cmd(Cmd::ExportPngHighDpi);
+    assert_eq!(
+        view.take_cmds(),
+        vec![Cmd::ExportOdg, Cmd::ExportPngHighDpi]
+    );
 }

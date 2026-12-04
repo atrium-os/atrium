@@ -49,6 +49,7 @@ pub enum Format {
     Svg,
     Pdf,
     Png,
+    PngHighDpi,
     Csv,
     Json,
     Other,
@@ -328,51 +329,8 @@ pub fn encode(doc: &Doc, format: Format, fonts: &dyn Fonts) -> io::Result<Vec<u8
             };
             Ok(svg::write_page_svg(&doc.diagram, doc.page_idx, fonts, &opts).into_bytes())
         }
-        Format::Png => {
-            let opts = DrawOptions {
-                for_print: true,
-                include_background: true,
-                page_fill: Some(officina_diagram::model::rgb(255, 255, 255)),
-            };
-            let mut decoded: std::collections::HashMap<officina_diagram::model::MediaId, crate::decode::Pixels> =
-                std::collections::HashMap::new();
-            for item in &doc.diagram.media {
-                let tw = if item.natural_w > 0 { item.natural_w } else { 1024 };
-                let th = if item.natural_h > 0 { item.natural_h } else { 1024 };
-                if let Some(px) = crate::decode::decode_picture(&item.bytes, tw, th) {
-                    decoded.insert(item.id, px);
-                }
-            }
-            match PinnedFonts::new() {
-                Ok(pinned) => png::render_page_png(
-                    &doc.diagram,
-                    doc.page_idx,
-                    &pinned,
-                    &opts,
-                    150.0,
-                    |face| Some(pinned.face_bytes(face)),
-                    |mid| {
-                        decoded
-                            .get(&mid)
-                            .map(|p| (p.width, p.height, p.rgba.as_slice()))
-                    },
-                ),
-                Err(_) => png::render_page_png(
-                    &doc.diagram,
-                    doc.page_idx,
-                    fonts,
-                    &opts,
-                    150.0,
-                    |_| None,
-                    |mid| {
-                        decoded
-                            .get(&mid)
-                            .map(|p| (p.width, p.height, p.rgba.as_slice()))
-                    },
-                ),
-            }
-            .map_err(io::Error::other)
-        }
+        Format::Png => encode_png_at_dpi(doc, 96.0, fonts),
+        Format::PngHighDpi => encode_png_at_dpi(doc, 150.0, fonts),
         Format::Pdf => print::render_pdf(&doc.diagram, &PrintConfig::default(), fonts)
             .map_err(io::Error::other),
         Format::Vsdx | Format::Vstx | Format::Vsdm | Format::Vstm => {
@@ -434,6 +392,55 @@ pub fn encode(doc: &Doc, format: Format, fonts: &dyn Fonts) -> io::Result<Vec<u8
         Format::Json => Ok(shape_data::export_shape_data_json(&doc.diagram).into_bytes()),
         Format::Vsd | Format::Vdx | Format::Other => doc.stored_native(),
     }
+}
+
+/// Encodes `doc`'s active page to PNG bytes at `dpi` (clamped to `72.0..=300.0` and
+/// capped at `4_096 px` per axis via [`png::render_page_png_at_dpi`] / [`png::export_png_at_dpi`]).
+pub fn encode_png_at_dpi(doc: &Doc, dpi: f64, fonts: &dyn Fonts) -> io::Result<Vec<u8>> {
+    let opts = DrawOptions {
+        for_print: true,
+        include_background: true,
+        page_fill: Some(officina_diagram::model::rgb(255, 255, 255)),
+    };
+    let mut decoded: std::collections::HashMap<officina_diagram::model::MediaId, crate::decode::Pixels> =
+        std::collections::HashMap::new();
+    for item in &doc.diagram.media {
+        let tw = if item.natural_w > 0 { item.natural_w } else { 1024 };
+        let th = if item.natural_h > 0 { item.natural_h } else { 1024 };
+        if let Some(px) = crate::decode::decode_picture(&item.bytes, tw, th) {
+            decoded.insert(item.id, px);
+        }
+    }
+    match PinnedFonts::new() {
+        Ok(pinned) => png::render_page_png_at_dpi(
+            &doc.diagram,
+            doc.page_idx,
+            &pinned,
+            &opts,
+            dpi,
+            |face| Some(pinned.face_bytes(face)),
+            |mid| {
+                decoded
+                    .get(&mid)
+                    .map(|p| (p.width, p.height, p.rgba.as_slice()))
+            },
+        ),
+        Err(_) if decoded.is_empty() => png::export_png_at_dpi(&doc.diagram, doc.page_idx, dpi),
+        Err(_) => png::render_page_png_at_dpi(
+            &doc.diagram,
+            doc.page_idx,
+            fonts,
+            &opts,
+            dpi,
+            |_| None,
+            |mid| {
+                decoded
+                    .get(&mid)
+                    .map(|p| (p.width, p.height, p.rgba.as_slice()))
+            },
+        ),
+    }
+    .map_err(io::Error::other)
 }
 
 /// Asynchronous file open/restore handle so the window stays responsive.

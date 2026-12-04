@@ -70,14 +70,14 @@ if [ ! -x "$LLVM_NM" ]; then
     LLVM_NM="$(command -v nm || true)"
 fi
 
-# 34 checks:
+# 36 checks:
 #   1 prereqs + 1 parser-in-core symbol check
-#   + 13 Capsicum converter round-trips (vsdx, vssx, vsdm, vdx, vsd, odg, drawio, svg, mmd, dot, puml, d2, excalidraw)
+#   + 14 Capsicum converter round-trips (vsdx, vssx, vsdm, vdx, vsd, odg, odg-hostile-link, drawio, svg, mmd, dot, puml, d2, excalidraw)
 #   + 3 adversarial converter checks (zipbomb, dtd, svg-use-bomb)
-#   + 12 FreeBSD guest officina-diagram test suites (unit, d1_tests, d2_tests, layout_tests, fields_and_code_tests, pro_vector_tests, wave6_engine_tests, wave7_tests, wave8_tests, wave9_tests, wave10_tests, release scale_bench)
+#   + 13 FreeBSD guest officina-diagram test suites (unit, d1_tests, d2_tests, layout_tests, fields_and_code_tests, pro_vector_tests, wave6_engine_tests, wave7_tests, wave8_tests, wave9_tests, wave10_tests, wave11_tests, release scale_bench)
 #   + 2 headless frescod + atrium-diagram smoke render & host PNG verification (>= 16 colors, incl. amber review comment pin & cyan dashed page guides)
 #   + 1 PSCI SYSTEM_OFF poweroff + 1 disposable clone cleanup
-gate_begin diagram-vm-check 34
+gate_begin diagram-vm-check 36
 
 [ -x "$VAAHANA_BIN" ] || gate_abort "VAAHANA_BIN missing or not executable: $VAAHANA_BIN"
 [ -f "$VAAHANA_UEFI" ] || gate_abort "VAAHANA_UEFI missing: $VAAHANA_UEFI"
@@ -98,7 +98,7 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
         || gate_abort "cross-build atrium-diagram ($RUST_TARGET)"
     (cd "$ROOT/frescod" && cargo build --offline --release --target "$RUST_TARGET" --bin frescod) \
         || gate_abort "cross-build frescod ($RUST_TARGET)"
-    (cd "$ROOT/officina-diagram" && cargo test --offline --no-run --features png --target "$RUST_TARGET" --lib --test d1_tests --test d2_tests --test layout_tests --test fields_and_code_tests --test pro_vector_tests --test wave6_engine_tests --test wave7_tests --test wave8_tests --test wave9_tests --test wave10_tests --message-format=json-render-diagnostics > "$EVIDENCE_DIR/officina-diagram-tests.json") \
+    (cd "$ROOT/officina-diagram" && cargo test --offline --no-run --features png --target "$RUST_TARGET" --lib --test d1_tests --test d2_tests --test layout_tests --test fields_and_code_tests --test pro_vector_tests --test wave6_engine_tests --test wave7_tests --test wave8_tests --test wave9_tests --test wave10_tests --test wave11_tests --message-format=json-render-diagnostics > "$EVIDENCE_DIR/officina-diagram-tests.json") \
         || gate_abort "cross-build officina-diagram tests ($RUST_TARGET)"
     (cd "$ROOT/officina-diagram" && cargo test --offline --release --no-run --features png --target "$RUST_TARGET" --test scale_bench --message-format=json-render-diagnostics > "$EVIDENCE_DIR/officina-diagram-scale-bench.json") \
         || gate_abort "cross-build officina-diagram release scale_bench ($RUST_TARGET)"
@@ -118,7 +118,7 @@ SCALE_JSON="$EVIDENCE_DIR/officina-diagram-scale-bench.json"
 
 # Host check 2: parser-in-core symbol & string audit on release `atrium-diagram`,
 # positive-controlled on release `officina-convert` (AGENTS.md: positive-control every probe).
-FORBIDDEN_RE='quick_xml::|roxmltree::|usvg::|navigator_svg::|navigator_image::|excalidraw::read::'
+FORBIDDEN_RE='quick_xml::|roxmltree::|usvg::|navigator_svg::|navigator_image::|excalidraw::read::|odg::read::'
 probe_parsers() {
     _bin="$1"
     "$LLVM_NM" -C --defined-only "$_bin" 2>/dev/null | grep -E "$FORBIDDEN_RE" | head -n 5 || true
@@ -963,6 +963,38 @@ def make_odg_bytes():
     return buf.getvalue()
 
 
+def make_odg_hostile_link_bytes():
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("mimetype", b"application/vnd.oasis.opendocument.graphics", compress_type=zipfile.ZIP_STORED)
+        z.writestr(
+            "META-INF/manifest.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.3">'
+            '<manifest:file-entry manifest:full-path="/" manifest:media-type="application/vnd.oasis.opendocument.graphics"/>'
+            '<manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>'
+            "</manifest:manifest>",
+            compress_type=zipfile.ZIP_DEFLATED,
+        )
+        z.writestr(
+            "content.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+            'xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" '
+            'xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" '
+            'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" '
+            'xmlns:xlink="http://www.w3.org/1999/xlink">'
+            '<office:body><office:drawing>'
+            '<draw:page draw:name="Hostile-ODG">'
+            '<draw:a xlink:href="javascript:alert(1)">'
+            '<draw:rect draw:id="r1" svg:x="2cm" svg:y="2cm" svg:width="5cm" svg:height="3cm"><text:p>Safe Box</text:p></draw:rect>'
+            "</draw:a>"
+            "</draw:page></office:drawing></office:body></office:document-content>",
+            compress_type=zipfile.ZIP_DEFLATED,
+        )
+    return buf.getvalue()
+
+
 def make_drawio_bytes():
     """Synthesizes a valid compressed (base64 + raw-deflate + URL-encoded) multi-page .drawio mxfile."""
     def compress_model(model_xml):
@@ -1288,6 +1320,7 @@ wave7_bin = test_exes[("test", "wave7_tests")]
 wave8_bin = test_exes[("test", "wave8_tests")]
 wave9_bin = test_exes[("test", "wave9_tests")]
 wave10_bin = test_exes[("test", "wave10_tests")]
+wave11_bin = test_exes[("test", "wave11_tests")]
 scale_bin = scale_exes[("test", "scale_bench")]
 
 try:
@@ -1307,6 +1340,7 @@ try:
             ("officina_diagram_wave8", wave8_bin),
             ("officina_diagram_wave9", wave9_bin),
             ("officina_diagram_wave10", wave10_bin),
+            ("officina_diagram_wave11", wave11_bin),
             ("officina_diagram_scale_bench", scale_bin),
         ]
         with tarfile.open(STAGE_TAR, "w") as tf:
@@ -1324,6 +1358,7 @@ try:
                 "fixtures/sample.vdx": make_vdx_bytes(),
                 "fixtures/sample.vsd": make_vsd_bytes(),
                 "fixtures/sample.odg": make_odg_bytes(),
+                "fixtures/sample-hostile-link.odg": make_odg_hostile_link_bytes(),
                 "fixtures/sample.drawio": make_drawio_bytes(),
                 "fixtures/sample.svg": make_svg_bytes(),
                 "fixtures/sample.mmd": make_mmd_bytes(),
@@ -1411,6 +1446,7 @@ try:
             ("guest_convert_vdx", "vdx", "sample.vdx", "out-vdx.odiagram", "0400", "", "", True),
             ("guest_convert_vsd", "vsd", "sample.vsd", "out-vsd.odiagram", "0400", "", "", True),
             ("guest_convert_odg", "odg", "sample.odg", "out-odg.odiagram", "0400", "", "", False),
+            ("guest_convert_odg_hostile_link", "odg", "sample-hostile-link.odg", "out-odg-hostile.odiagram", "0400", "", "javascript:", True),
             ("guest_convert_drawio", "drawio", "sample.drawio", "out-drawio.odiagram", "0400", "", "", False),
             ("guest_convert_svg", "svg", "sample.svg", "out-svg.odiagram", "0400", "", "", False),
             ("guest_convert_mmd", "mmd", "sample.mmd", "out-mmd.odiagram", "0400", "", "", False),
@@ -1517,6 +1553,16 @@ try:
             "bom_enforces_max_rows_and_rejects_invalid_inputs",
             "verifier_w10_regressions_dg_fallthrough_double_sign_and_saturating_md_totals",
         }
+        expected_wave11_tests = {
+            "mind_map_create_grow_sibling_undo_redo_and_roundtrip",
+            "mind_map_cycle_and_bound_guards",
+            "timeline_create_append_redistribute_undo_redo_and_roundtrip",
+            "timeline_bounds_and_hostile_inputs",
+            "all_eight_builtin_templates_instantiate_roundtrip_and_render_svg",
+            "interactive_svg_semantics_escaping_hyperlinks_and_print_filtering",
+            "export_png_at_dpi_scales_clamps_and_caps_at_4096",
+            "verifier_w11_regressions_nan_mindmap_depth_cap_and_extreme_timeline_bar",
+        }
         test_suites = [
             ("guest_officina_diagram_unit", "officina_diagram_unit", ""),
             ("guest_officina_diagram_d1", "officina_diagram_d1", ""),
@@ -1529,6 +1575,7 @@ try:
             ("guest_officina_diagram_wave8", "officina_diagram_wave8", ""),
             ("guest_officina_diagram_wave9", "officina_diagram_wave9", ""),
             ("guest_officina_diagram_wave10", "officina_diagram_wave10", ""),
+            ("guest_officina_diagram_wave11", "officina_diagram_wave11", ""),
             ("guest_officina_diagram_scale_bench", "officina_diagram_scale_bench", "--nocapture"),
         ]
         for idx, (label, bin_name, extra_args) in enumerate(test_suites):
@@ -1577,6 +1624,14 @@ try:
                     summary = f"missing reconciled tests: {', '.join(missing)}"
                 else:
                     summary = f"{summary} ({len(expected_wave10_tests)}/{len(expected_wave10_tests)} reconciled)"
+            if label == "guest_officina_diagram_wave11" and rc == 0:
+                printed_ok = set(re.findall(r"test ([a-zA-Z0-9_:]+) \.\.\. ok", out))
+                missing = sorted(expected_wave11_tests - printed_ok)
+                if missing:
+                    rc = 1
+                    summary = f"missing reconciled tests: {', '.join(missing)}"
+                else:
+                    summary = f"{summary} ({len(expected_wave11_tests)}/{len(expected_wave11_tests)} reconciled)"
             rows.append((label, rc, summary))
 
         # 12: Headless frescod + atrium-diagram live smoke render on out-vsdx.odiagram.

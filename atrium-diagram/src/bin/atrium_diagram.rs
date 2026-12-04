@@ -98,7 +98,7 @@ fn save_name(name: &str, format: Format) -> String {
         Format::D2 => "d2",
         Format::Svg => "svg",
         Format::Pdf => "pdf",
-        Format::Png => "png",
+        Format::Png | Format::PngHighDpi => "png",
         Format::Csv => "csv",
         Format::Json => "json",
     };
@@ -571,6 +571,8 @@ fn main() {
                 Cmd::SaveAs => want_picker = Some(Asking::SaveAs(Format::Native)),
                 Cmd::ExportSvg => want_picker = Some(Asking::SaveAs(Format::Svg)),
                 Cmd::ExportPng => want_picker = Some(Asking::SaveAs(Format::Png)),
+                Cmd::ExportPngHighDpi => want_picker = Some(Asking::SaveAs(Format::PngHighDpi)),
+                Cmd::ExportOdg => want_picker = Some(Asking::SaveAs(Format::Odg)),
                 Cmd::ExportPdf => want_picker = Some(Asking::SaveAs(Format::Pdf)),
                 Cmd::ExportMermaid => want_picker = Some(Asking::SaveAs(Format::Mermaid)),
                 Cmd::ExportDot => want_picker = Some(Asking::SaveAs(Format::Dot)),

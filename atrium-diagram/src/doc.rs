@@ -37,6 +37,9 @@ use officina_diagram::layout::{
 };
 use officina_diagram::legend::{generate_bom_table_ops, generate_legend_ops};
 use officina_diagram::masters::{create_master_from_selection_ops, update_master_style_ops};
+use officina_diagram::mindmap::{
+    add_mind_map_child_ops, add_mind_map_sibling_ops, create_mind_map_ops, CELL_MINDMAP_ROLE,
+};
 use officina_diagram::model::{
     Color, DataGraphicRule, Diagram, Fill, GuideAxis, Layer, LayerId, MasterId, Page, PageId,
     PropType, ShapeId, ShapeProperty, Stencil, Stroke, StructureKind, MAX_LAYERS, MAX_NAME_BYTES,
@@ -49,6 +52,9 @@ use officina_diagram::shapesheet;
 use officina_diagram::swimlanes::{
     add_org_subordinate_ops, add_swimlane_ops, create_cross_functional_flowchart_ops,
     SwimlaneOrientation,
+};
+use officina_diagram::timeline::{
+    add_timeline_milestone_ops, create_timeline_ops, find_timeline_bar_for_shape,
 };
 use officina_diagram::themes::{apply_theme_ops, ThemePreset};
 
@@ -1753,6 +1759,118 @@ impl Doc {
         self.run("Insert BOM Table", ops);
         self.status = "Inserted BOM summary table.".into();
         Ok(group_id)
+    }
+
+    /// Inserts a balanced radial Mind Map (central pill topic + 4 color-coded branches
+    /// with smooth curved Bézier connectors) as a single atomic undoable transaction.
+    pub fn insert_mind_map(&mut self, root_title: Option<&str>) -> Result<ShapeId, String> {
+        let title = root_title.unwrap_or("Central Topic");
+        let ops = create_mind_map_ops(&self.diagram, self.page_idx, title)?;
+        let root_id = ops
+            .iter()
+            .find_map(|op| match op {
+                DiagramOp::InsertShape { shape, .. }
+                    if shape
+                        .cells
+                        .get(CELL_MINDMAP_ROLE)
+                        .and_then(|c| c.val.as_str())
+                        == Some("root") =>
+                {
+                    Some(shape.id)
+                }
+                _ => None,
+            })
+            .ok_or_else(|| "mind map generator produced no root shape".to_string())?;
+        self.run("Insert Mind Map", ops);
+        self.status = "Inserted Mind Map.".into();
+        Ok(root_id)
+    }
+
+    /// Adds a child topic under Mind Map node `parent_id` and rebalances siblings
+    /// in a single atomic undoable transaction.
+    pub fn add_mind_map_child(
+        &mut self,
+        parent_id: ShapeId,
+        label: Option<&str>,
+    ) -> Result<ShapeId, String> {
+        let lbl = label.unwrap_or("Subtopic");
+        let (child_id, ops) = add_mind_map_child_ops(&self.diagram, self.page_idx, parent_id, lbl)?;
+        self.run("Add Mind Map Child", ops);
+        self.status = "Added Mind Map child topic.".into();
+        Ok(child_id)
+    }
+
+    /// Adds a sibling topic alongside Mind Map node `node_id` (falling back to child
+    /// on the root node) and rebalances in a single atomic undoable transaction.
+    pub fn add_mind_map_sibling(
+        &mut self,
+        node_id: ShapeId,
+        label: Option<&str>,
+    ) -> Result<ShapeId, String> {
+        let lbl = label.unwrap_or("Sibling Topic");
+        let (sib_id, ops) = add_mind_map_sibling_ops(&self.diagram, self.page_idx, node_id, lbl)?;
+        self.run("Add Mind Map Sibling", ops);
+        self.status = "Added Mind Map sibling topic.".into();
+        Ok(sib_id)
+    }
+
+    /// Inserts a horizontal Project Timeline bar with evenly spaced diamond milestones,
+    /// vertical stems, and alternating above/below callout cards in one atomic transaction.
+    pub fn insert_timeline(
+        &mut self,
+        title: Option<&str>,
+        milestones: Option<&[(&str, &str)]>,
+    ) -> Result<ShapeId, String> {
+        let default_milestones: [(&str, &str); 4] = [
+            ("Q1", "Kickoff"),
+            ("Q2", "Alpha"),
+            ("Q3", "Beta"),
+            ("Q4", "Launch"),
+        ];
+        let bar_title = title.unwrap_or("Project Timeline");
+        let items = milestones.unwrap_or(&default_milestones);
+        let (bar_id, ops) = create_timeline_ops(&self.diagram, self.page_idx, bar_title, items)?;
+        self.run("Insert Project Timeline", ops);
+        self.status = "Inserted Project Timeline.".into();
+        Ok(bar_id)
+    }
+
+    /// Appends a new milestone to the Timeline owning `shape_id` and evenly redistributes
+    /// all milestones along the bar in one atomic undoable transaction.
+    pub fn add_timeline_milestone(
+        &mut self,
+        shape_id: ShapeId,
+        date_label: Option<&str>,
+        title: Option<&str>,
+    ) -> Result<ShapeId, String> {
+        let page = self
+            .diagram
+            .pages
+            .get(self.page_idx)
+            .ok_or_else(|| "active page not found".to_string())?;
+        let bar_id = find_timeline_bar_for_shape(page, shape_id)
+            .ok_or_else(|| "selected shape is not part of a timeline".to_string())?;
+        let existing_count = page
+            .shapes
+            .iter()
+            .filter(|s| find_timeline_bar_for_shape(page, s.id) == Some(bar_id))
+            .filter(|s| {
+                s.cells
+                    .get(officina_diagram::timeline::CELL_TIMELINE_ROLE)
+                    .and_then(|c| c.val.as_str())
+                    == Some("milestone")
+            })
+            .count();
+        let next_idx = existing_count.saturating_add(1);
+        let default_date = format!("M{next_idx}");
+        let default_title = format!("Milestone {next_idx}");
+        let date = date_label.unwrap_or(&default_date);
+        let mtitle = title.unwrap_or(&default_title);
+        let (mid, ops) =
+            add_timeline_milestone_ops(&self.diagram, self.page_idx, bar_id, date, mtitle)?;
+        self.run("Add Timeline Milestone", ops);
+        self.status = "Added Timeline milestone.".into();
+        Ok(mid)
     }
 
     /// Computes a structural & visual diff from this document's open-time `baseline` to

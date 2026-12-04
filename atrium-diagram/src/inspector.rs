@@ -14,6 +14,7 @@ use officina_diagram::diff::{ChangeKind, DiagramDiff, ShapeChangeDetail};
 use officina_diagram::layout::{
     AlignMode, DistributeAxis, LayoutAlgorithm, LayoutDir, LayoutOptions, MatchSizeMode,
 };
+use officina_diagram::mindmap::is_mind_map_shape;
 use officina_diagram::model::{
     Cell, Color, DashPattern, DataGraphicRule, Diagram, Fill, GradientStop, HatchPattern, Page,
     PropType, Shape, ShapeId, ShapeProperty,
@@ -23,6 +24,7 @@ use officina_diagram::routing::{self, LineRouteExt, RouteStyle, MANUAL_WAYPOINTS
 use officina_diagram::shapesheet;
 use officina_diagram::swimlanes::SwimlaneOrientation;
 use officina_diagram::themes::{builtin_themes, find_builtin_theme};
+use officina_diagram::timeline::find_timeline_bar_for_shape;
 use officina_diagram::units::Unit;
 use officina_diagram::validate::{Severity, ValidationIssue};
 use pergola::geom::Rect;
@@ -176,6 +178,11 @@ pub enum InspectorAction {
     PropagateMasterStyle,
     InsertLegend,
     InsertBomTable,
+    InsertMindMap,
+    AddMindMapChild,
+    AddMindMapSibling,
+    InsertTimeline,
+    AddTimelineMilestone,
 }
 
 /// Returns the next curated Visio arrowhead id in `0..=45` after `cur`.
@@ -1198,7 +1205,12 @@ pub fn apply_action(
             | InspectorAction::SaveSelectionAsMaster
             | InspectorAction::PropagateMasterStyle
             | InspectorAction::InsertLegend
-            | InspectorAction::InsertBomTable => {}
+            | InspectorAction::InsertBomTable
+            | InspectorAction::InsertMindMap
+            | InspectorAction::AddMindMapChild
+            | InspectorAction::AddMindMapSibling
+            | InspectorAction::InsertTimeline
+            | InspectorAction::AddTimelineMilestone => {}
         }
     }
 
@@ -1462,6 +1474,25 @@ pub fn render_inspector(
                     .at(x0 + bw2 + 4.0, y)
                     .width(bw2)
                     .on_click(move || e_bm(InspectorAction::InsertBomTable))
+                    .render(ctx);
+                y += 30.0;
+            }
+
+            if y + 28.0 <= max_y {
+                let bw2 = (inner_w - 4.0) * 0.5;
+                let e_mm = emit.clone();
+                Button::secondary("+ MindMap")
+                    .tooltip("Insert radial Mind Map with 4 color-coded curved branches")
+                    .at(x0, y)
+                    .width(bw2)
+                    .on_click(move || e_mm(InspectorAction::InsertMindMap))
+                    .render(ctx);
+                let e_tl = emit.clone();
+                Button::secondary("+ Timeln")
+                    .tooltip("Insert Project Timeline bar with alternating milestone cards")
+                    .at(x0 + bw2 + 4.0, y)
+                    .width(bw2)
+                    .on_click(move || e_tl(InspectorAction::InsertTimeline))
                     .render(ctx);
                 y += 30.0;
             }
@@ -2053,8 +2084,49 @@ pub fn render_inspector(
         y += 34.0;
     }
 
-    // 4c. Smart Builder / Review quick actions for the selected 2D shape.
-    if !sh.is_1d && y + 32.0 <= max_y {
+    // 4c. Contextual Smart Builder / Review quick actions for the selected shape.
+    if is_mind_map_shape(sh) && y + 32.0 <= max_y {
+        let bw3 = (inner_w - 8.0) / 3.0;
+        let e_ch = emit.clone();
+        Button::secondary("+ Child")
+            .tooltip("Add Mind Map child topic under selected node")
+            .at(x0, y)
+            .width(bw3)
+            .on_click(move || e_ch(InspectorAction::AddMindMapChild))
+            .render(ctx);
+        let e_sb = emit.clone();
+        Button::secondary("+ Sibling")
+            .tooltip("Add Mind Map sibling topic and rebalance")
+            .at(x0 + bw3 + 4.0, y)
+            .width(bw3)
+            .on_click(move || e_sb(InspectorAction::AddMindMapSibling))
+            .render(ctx);
+        let e_cm = emit.clone();
+        Button::secondary("+ Comment")
+            .tooltip("Attach Review Comment to selected shape")
+            .at(x0 + (bw3 + 4.0) * 2.0, y)
+            .width(bw3)
+            .on_click(move || e_cm(InspectorAction::AddComment))
+            .render(ctx);
+        y += 34.0;
+    } else if find_timeline_bar_for_shape(page, sh.id).is_some() && y + 32.0 <= max_y {
+        let bw3 = (inner_w - 8.0) / 3.0;
+        let e_ms = emit.clone();
+        Button::secondary("+ Milestone")
+            .tooltip("Append Milestone to Timeline and evenly redistribute")
+            .at(x0, y)
+            .width(bw3 * 2.0 + 4.0)
+            .on_click(move || e_ms(InspectorAction::AddTimelineMilestone))
+            .render(ctx);
+        let e_cm = emit.clone();
+        Button::secondary("+ Comment")
+            .tooltip("Attach Review Comment to selected shape")
+            .at(x0 + (bw3 + 4.0) * 2.0, y)
+            .width(bw3)
+            .on_click(move || e_cm(InspectorAction::AddComment))
+            .render(ctx);
+        y += 34.0;
+    } else if !sh.is_1d && y + 32.0 <= max_y {
         let bw3 = (inner_w - 8.0) / 3.0;
         let e_sub = emit.clone();
         Button::secondary("+ Subord.")
