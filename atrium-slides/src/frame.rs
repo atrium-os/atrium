@@ -6,11 +6,11 @@
 //! so the caret sits exactly on the glyphs.
 
 use officina_slides::draw::{self, FrameGeom, Xform};
-use officina_slides::model::{find, find_mut, Deck, ShapeId, SlideId, MAX_LEVELS};
+use officina_slides::model::{find, find_mut, Bullet, Deck, LevelStyle, ShapeId, SlideId, MAX_LEVELS};
 use officina_slides::ops::{DeckOp, Target};
 use officina_slides::resolve::Owner;
 use officina_text::layout::Fonts;
-use officina_text::model::{AttrId, CharAttrs, TextDoc};
+use officina_text::model::{Align, AttrId, CharAttrs, LineSpacing, ListKind as TextListKind, ListRef, TextDoc};
 use officina_text::ops::{Fragment, TextOp};
 
 use crate::doc::Doc;
@@ -38,6 +38,7 @@ pub enum Mark {
     Bold,
     Italic,
     Underline,
+    Strike,
 }
 
 fn text_of(deck: &mut Deck, slide: SlideId, shape: ShapeId) -> Option<TextDoc> {
@@ -227,15 +228,39 @@ impl FrameEdit {
     /// text is short).
     pub fn toggle(&mut self, doc: &mut Doc, m: Mark) -> bool {
         let Some(d) = text_of(&mut doc.deck, self.slide, self.shape) else { return false };
-        let (a, b) = if self.has_selection() { self.selection() } else { (Pos { block: self.caret.block, at: 0 }, Pos { block: self.caret.block, at: para_len(&d, self.caret.block) }) };
+        let (a, _b) = if self.has_selection() { self.selection() } else { (Pos { block: self.caret.block, at: 0 }, Pos { block: self.caret.block, at: para_len(&d, self.caret.block) }) };
         let get = |x: &CharAttrs| match m {
             Mark::Bold => x.bold,
             Mark::Italic => x.italic,
             Mark::Underline => x.underline,
+            Mark::Strike => x.strike,
         };
         let first = d.para(a.block).map(|p| d.attrs.get(p.attr_at(a.at)).clone()).unwrap_or_default();
         let on = get(&first) != Some(true);
-        // The new attribute sets, interned in the frame's table first.
+        let label = match m {
+            Mark::Bold => "Bold",
+            Mark::Italic => "Italic",
+            Mark::Underline => "Underline",
+            Mark::Strike => "Strikethrough",
+        };
+        self.apply_char_attrs(doc, label, |x| match m {
+            Mark::Bold => x.bold = Some(on),
+            Mark::Italic => x.italic = Some(on),
+            Mark::Underline => x.underline = Some(on),
+            Mark::Strike => x.strike = Some(on),
+        })
+    }
+
+    /// Applies a character-attribute mutation `f` to the active selection (or
+    /// the current paragraph when nothing is selected). Also updates level-0
+    /// style when the paragraph is empty so subsequent typing picks it up.
+    pub fn apply_char_attrs(&mut self, doc: &mut Doc, label: &str, f: impl Fn(&mut CharAttrs)) -> bool {
+        let Some(d) = text_of(&mut doc.deck, self.slide, self.shape) else { return false };
+        let (a, b) = if self.has_selection() {
+            self.selection()
+        } else {
+            (Pos { block: self.caret.block, at: 0 }, Pos { block: self.caret.block, at: para_len(&d, self.caret.block) })
+        };
         let mut ops = Vec::new();
         let mut table = d.attrs.clone();
         for blk in a.block..=b.block {
@@ -249,18 +274,14 @@ impl FrameEdit {
                 .into_iter()
                 .map(|(at, id)| {
                     let mut x = d.attrs.get(id).clone();
-                    match m {
-                        Mark::Bold => x.bold = Some(on),
-                        Mark::Italic => x.italic = Some(on),
-                        Mark::Underline => x.underline = Some(on),
-                    }
+                    f(&mut x);
                     (at, table.intern(x))
                 })
                 .collect();
             ops.push(self.op(TextOp::Restyle { block: blk as u32, start: s, end: e, runs }));
         }
         if ops.is_empty() {
-            return false;
+            return apply_shape_level_chars(doc, self.slide, self.shape, label, f);
         }
         // The table only grows; ids already in use keep their meaning.
         if let Some(i) = doc.deck.slide_index(self.slide) {
@@ -270,15 +291,56 @@ impl FrameEdit {
                 }
             }
         }
-        doc.run(
-            match m {
-                Mark::Bold => "Bold",
-                Mark::Italic => "Italic",
-                Mark::Underline => "Underline",
-            },
-            ops,
-        );
+        doc.run(label, ops);
         true
+    }
+
+    /// Sets paragraph alignment across the active selection or current paragraph.
+    pub fn set_para_align(&mut self, doc: &mut Doc, align: Align) -> bool {
+        let Some(d) = text_of(&mut doc.deck, self.slide, self.shape) else { return false };
+        let (a, b) = self.selection();
+        let mut ops = Vec::new();
+        for blk in a.block..=b.block {
+            let Some(p) = d.para(blk) else { continue };
+            let mut props = p.props.clone();
+            if props.align != Some(align) {
+                props.align = Some(align);
+                ops.push(self.op(TextOp::SetPara { block: blk as u32, style: p.style, props }));
+            }
+        }
+        if ops.is_empty() {
+            return false;
+        }
+        doc.run("Align Text", ops);
+        true
+    }
+
+    /// Sets paragraph line spacing across the active selection or current paragraph.
+    pub fn set_para_line_spacing(&mut self, doc: &mut Doc, mult: f32) -> bool {
+        let Some(d) = text_of(&mut doc.deck, self.slide, self.shape) else { return false };
+        let pct = (mult.clamp(0.8, 4.0) * 100.0).round() as u16;
+        let (a, b) = self.selection();
+        let mut ops = Vec::new();
+        for blk in a.block..=b.block {
+            let Some(p) = d.para(blk) else { continue };
+            let mut props = p.props.clone();
+            let next = Some(LineSpacing::Multiple(pct));
+            if props.line_spacing != next {
+                props.line_spacing = next;
+                ops.push(self.op(TextOp::SetPara { block: blk as u32, style: p.style, props }));
+            }
+        }
+        if ops.is_empty() {
+            return false;
+        }
+        doc.run("Line Spacing", ops);
+        true
+    }
+
+    /// Toggles bullets or numbered lists on the active selection or current paragraph.
+    pub fn toggle_list(&mut self, doc: &mut Doc, numbered: bool) -> bool {
+        let (a, b) = self.selection();
+        toggle_shape_list_range(doc, self.slide, self.shape, a.block..=b.block, numbered)
     }
 
     /// Moves the caret (`extend`: the selection's end).
@@ -467,6 +529,204 @@ pub fn hit(g: &FrameGeom, x: f64, y: f64) -> Pos {
         }
     }
     Pos::default()
+}
+
+/// Updates level-0 character formatting on a text shape (used when the frame
+/// has no text yet or when styling an entire selected text shape).
+pub fn apply_shape_level_chars(
+    doc: &mut Doc,
+    slide: SlideId,
+    shape_id: ShapeId,
+    label: &str,
+    f: impl Fn(&mut CharAttrs),
+) -> bool {
+    let Some(i) = doc.deck.slide_index(slide) else { return false };
+    let Ok(s) = doc.deck.slide(i) else { return false };
+    let Some(mut sh) = find(&s.shapes, shape_id).cloned() else { return false };
+    let Some(tb) = sh.text_mut() else { return false };
+    if tb.levels.is_empty() {
+        tb.levels.push(LevelStyle::default());
+    }
+    f(&mut tb.levels[0].chars);
+    if tb.levels[0].chars.color.is_some() {
+        tb.levels[0].color = tb.levels[0].chars.color.map(officina_slides::model::Color::rgb);
+    }
+    doc.run(label, vec![DeckOp::SetShape { target: Target::Slide(slide), shape: Box::new(sh) }]);
+    true
+}
+
+/// Applies a character-attribute mutation `f` to every paragraph/run of a
+/// selected text shape (plus its level-0 style when empty).
+pub fn apply_shape_char_attrs(
+    doc: &mut Doc,
+    slide: SlideId,
+    shape_id: ShapeId,
+    label: &str,
+    f: impl Fn(&mut CharAttrs),
+) -> bool {
+    let Some(d) = text_of(&mut doc.deck, slide, shape_id) else { return false };
+    let mut ops = Vec::new();
+    let mut table = d.attrs.clone();
+    for blk in 0..d.blocks.len() {
+        let Some(p) = d.para(blk) else { continue };
+        let end = p.text.len() as u32;
+        if end == 0 {
+            continue;
+        }
+        let runs: Vec<(u32, AttrId)> = d
+            .runs_in(blk, 0, end)
+            .into_iter()
+            .map(|(at, id)| {
+                let mut x = d.attrs.get(id).clone();
+                f(&mut x);
+                (at, table.intern(x))
+            })
+            .collect();
+        ops.push(DeckOp::Text {
+            target: Target::Slide(slide),
+            shape: shape_id,
+            op: TextOp::Restyle { block: blk as u32, start: 0, end, runs },
+        });
+    }
+    if ops.is_empty() {
+        return apply_shape_level_chars(doc, slide, shape_id, label, f);
+    }
+    if let Some(i) = doc.deck.slide_index(slide) {
+        if let Ok(s) = doc.deck.slide_mut(i) {
+            if let Some(t) = find_mut(&mut s.shapes, shape_id).and_then(|s| s.text_mut()) {
+                t.doc.attrs = table;
+            }
+        }
+    }
+    doc.run(label, ops);
+    true
+}
+
+/// Sets paragraph alignment on every paragraph of a selected text shape.
+pub fn apply_shape_para_align(doc: &mut Doc, slide: SlideId, shape_id: ShapeId, align: Align) -> bool {
+    let Some(d) = text_of(&mut doc.deck, slide, shape_id) else { return false };
+    let mut ops = Vec::new();
+    for blk in 0..d.blocks.len() {
+        let Some(p) = d.para(blk) else { continue };
+        let mut props = p.props.clone();
+        if props.align != Some(align) {
+            props.align = Some(align);
+            ops.push(DeckOp::Text {
+                target: Target::Slide(slide),
+                shape: shape_id,
+                op: TextOp::SetPara { block: blk as u32, style: p.style, props },
+            });
+        }
+    }
+    if ops.is_empty() {
+        return false;
+    }
+    doc.run("Align Text", ops);
+    true
+}
+
+/// Sets paragraph line spacing on every paragraph of a selected text shape.
+pub fn apply_shape_line_spacing(doc: &mut Doc, slide: SlideId, shape_id: ShapeId, mult: f32) -> bool {
+    let Some(d) = text_of(&mut doc.deck, slide, shape_id) else { return false };
+    let pct = (mult.clamp(0.8, 4.0) * 100.0).round() as u16;
+    let next = Some(LineSpacing::Multiple(pct));
+    let mut ops = Vec::new();
+    for blk in 0..d.blocks.len() {
+        let Some(p) = d.para(blk) else { continue };
+        let mut props = p.props.clone();
+        if props.line_spacing != next {
+            props.line_spacing = next;
+            ops.push(DeckOp::Text {
+                target: Target::Slide(slide),
+                shape: shape_id,
+                op: TextOp::SetPara { block: blk as u32, style: p.style, props },
+            });
+        }
+    }
+    if ops.is_empty() {
+        return false;
+    }
+    doc.run("Line Spacing", ops);
+    true
+}
+
+/// Promotes or demotes all paragraphs of a selected text shape.
+pub fn apply_shape_level(doc: &mut Doc, slide: SlideId, shape_id: ShapeId, delta: i32) -> bool {
+    let Some(d) = text_of(&mut doc.deck, slide, shape_id) else { return false };
+    let mut ops = Vec::new();
+    for blk in 0..d.blocks.len() {
+        let Some(p) = d.para(blk) else { continue };
+        let lvl = (p.style as i32 + delta).clamp(0, MAX_LEVELS as i32 - 1) as u16;
+        if lvl != p.style {
+            ops.push(DeckOp::Text {
+                target: Target::Slide(slide),
+                shape: shape_id,
+                op: TextOp::SetPara { block: blk as u32, style: lvl, props: p.props.clone() },
+            });
+        }
+    }
+    if ops.is_empty() {
+        return false;
+    }
+    doc.run(if delta > 0 { "Demote" } else { "Promote" }, ops);
+    true
+}
+
+/// Toggles bullet or numbered list formatting on `range` of paragraphs in a
+/// shape's text body using an undoable `DeckOp::SetShape`.
+pub fn toggle_shape_list_range(
+    doc: &mut Doc,
+    slide: SlideId,
+    shape_id: ShapeId,
+    range: std::ops::RangeInclusive<usize>,
+    numbered: bool,
+) -> bool {
+    let Some(i) = doc.deck.slide_index(slide) else { return false };
+    let Ok(s) = doc.deck.slide(i) else { return false };
+    let Some(mut sh) = find(&s.shapes, shape_id).cloned() else { return false };
+    let Some(tb) = sh.text_mut() else { return false };
+    let target_bullet = if numbered {
+        Bullet::Number { scheme: "arabicPeriod".into(), start: 1 }
+    } else {
+        Bullet::Char { ch: '•', font: None, color: None, size_pct: None }
+    };
+    let already_on = range.clone().all(|blk| {
+        tb.doc.para(blk).is_some_and(|p| match p.props.list {
+            Some(Some(r)) => tb
+                .bullets
+                .get(r.id.saturating_sub(1) as usize)
+                .is_some_and(|b| matches!((numbered, b), (true, Bullet::Number { .. }) | (false, Bullet::Char { .. }))),
+            _ => false,
+        })
+    });
+    let list_val = if already_on {
+        Some(None)
+    } else {
+        let idx = tb.bullets.iter().position(|b| b == &target_bullet).unwrap_or_else(|| {
+            tb.bullets.push(target_bullet.clone());
+            tb.bullets.len() - 1
+        });
+        let id = (idx + 1) as u32;
+        let kind = if numbered { TextListKind::Numbered } else { TextListKind::Bullet };
+        Some(Some(ListRef { id, kind, level: 0 }))
+    };
+    let mut changed = false;
+    for blk in range {
+        tb.doc.blocks.update(blk, |b| {
+            if let Some(p) = b.as_para_mut() {
+                if p.props.list != list_val {
+                    p.props.list = list_val;
+                    changed = true;
+                }
+            }
+        });
+    }
+    if !changed {
+        return false;
+    }
+    let label = if numbered { "Numbered List" } else { "Bullet List" };
+    doc.run(label, vec![DeckOp::SetShape { target: Target::Slide(slide), shape: Box::new(sh) }]);
+    true
 }
 
 /// An affine map's inverse (the identity if it has none).

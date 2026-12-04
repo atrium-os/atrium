@@ -507,9 +507,34 @@ fn main() {
     'main: loop {
         let busy = atrium_slides::render::decoding() + atrium_slides::render::previewing() > 0 || run.background.is_some();
         let busy = busy || printing.is_some() || print_pdf.is_some();
-        // Ctrl+P prints, as the toolbar's Print… does.
+        // Ctrl+Shift+P opens the Command Palette (checked BEFORE Ctrl+P Print);
+        // while the palette is open, intercept Up/Down/Enter/Esc before the search field;
+        // Ctrl+P without Shift prints.
         let stepped = win.step_with(&mut app, Some(Duration::from_millis(if asking.is_some() || busy { 20 } else { 250 })), |ev| match ev {
-            fresco_client::Event::Key { hid_usage: 0x13, pressed: true, modifiers, repeat: false, .. } if modifiers & 0b0001_0001 != 0 => {
+            fresco_client::Event::Key { hid_usage: 0x13, pressed: true, modifiers, repeat: false, .. }
+                if (modifiers & 0b1001_1001 != 0) && (modifiers & 0b0010_0010 != 0) && (modifiers & 0b0100_0100 == 0) =>
+            {
+                run.slides.palette_state.toggle();
+                run.slides.changed();
+                true
+            }
+            fresco_client::Event::Key { pressed: true, .. } if run.slides.palette_state.is_open() => {
+                if let Some(pev) = pergola::input::translate(ev) {
+                    let entries = atrium_slides::chrome::build_palette_entries(&run.slides.doc.borrow().deck);
+                    if let Some(chosen) = run.slides.palette_state.handle_key(&pev, &entries) {
+                        if let Some(cmd) = chosen {
+                            run.slides.run_palette_cmd(cmd);
+                        } else {
+                            run.slides.changed();
+                        }
+                        return true;
+                    }
+                }
+                false
+            }
+            fresco_client::Event::Key { hid_usage: 0x13, pressed: true, modifiers, repeat: false, .. }
+                if (modifiers & 0b1001_1001 != 0) && (modifiers & 0b0010_0010 == 0) && (modifiers & 0b0100_0100 == 0) =>
+            {
                 want_print = Some(PrintLayout::Slides);
                 true
             }

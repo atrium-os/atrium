@@ -7,11 +7,17 @@
 //! change the [`Doc`] directly.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use officina_chrome::{
+    officina_theme_presets, AlignAction, CommandPalette, CommandPaletteState, DashStyle, FillMode,
+    FillStrokeState, FontAction, FontClusterState, FontFormat, GridSizeState, InspectorState,
+    ListKind, ParagraphAction, ParagraphClusterState, ParagraphFormat, RibbonState, TextAlign,
+    ZoomAction, ZoomState, INSPECTOR_WIDTH, RIBBON_EXPANDED_H, STATUS_BAR_H,
+};
 use officina_slides::draw::{self, DrawItem, Notes};
 use officina_slides::model::*;
 use officina_slides::ops::{duplicate_slide, new_slide, reset_placeholder, set_slide_layout, DeckOp, Target};
@@ -26,20 +32,22 @@ use pergola::shape::{Paint, PathData, Shape as PShape, Stroke as PStroke};
 use pergola::theme::{font, type_size, Weight};
 use pergola::view::{Ctx, View};
 use pergola::text_edit::TextEdit;
-use pergola::widgets::{Button, MenuButton, MenuItem, MenuState, TextField};
+use pergola::widgets::{phosphor, Button, MenuState, ScrollState, TextField};
 use pergola::{Color, Mutable, TextStyle};
 
+use crate::chrome::{self, PaletteCmd};
 use crate::doc::Doc;
 use crate::frame::{self, FrameEdit, Mark, Motion, Pos};
 use crate::render::{self, Place};
 
 pub const PICKER_SLOT: u64 = 1;
-pub const TOOLBAR_H: f32 = 48.0;
-pub const STATUS_H: f32 = 26.0;
+pub const TOOLBAR_H: f32 = RIBBON_EXPANDED_H;
+pub const STATUS_H: f32 = STATUS_BAR_H;
 pub const NOTES_H: f32 = 96.0;
-pub const STRIP_W: f32 = 196.0;
+pub const STRIP_W: f32 = 164.0;
 /// The slide strip's thumbnail width and the room each takes.
-pub const THUMB_W: f32 = 148.0;
+pub const THUMB_W: f32 = 128.0;
+const STRIP_FOOTER_H: f32 = 34.0;
 const MARGIN: f32 = 28.0;
 /// How close (px) an edge comes before it snaps to a guide.
 pub const SNAP_PX: f32 = 6.0;
@@ -110,6 +118,18 @@ pub enum Cmd {
     Rehearse,
     /// Save a copy with pictures no bigger than they are shown.
     Reduce,
+    /// Insert a `cols × rows` grouped table on the current slide.
+    InsertTable(usize, usize),
+    /// Insert a styled hyperlink text box on the current slide.
+    InsertLink,
+    /// Apply built-in presentation theme preset `i`.
+    ApplyTheme(usize),
+    /// Toggle lock state on the currently selected shapes.
+    ToggleLock,
+    /// Toggle Bold / Italic / Underline on active text or selection.
+    ToggleBold,
+    ToggleItalic,
+    ToggleUnderline,
 }
 
 /// The Arrange menu: (label, command).
@@ -137,8 +157,18 @@ pub const ARRANGE: [(&str, Cmd); 21] = [
     ("Delete", Cmd::DeleteShape),
 ];
 
-/// The shapes the Shape menu offers: (label, preset).
-pub const SHAPES: [(&str, &str); 8] = [("Rectangle", "rect"), ("Rounded Rectangle", "roundRect"), ("Ellipse", "ellipse"), ("Triangle", "triangle"), ("Diamond", "diamond"), ("Right Arrow", "rightArrow"), ("Star", "star5"), ("Line", "line")];
+/// The shapes the visual Shape picker offers: (label, preset).
+pub const SHAPES: [(&str, &str); 9] = [
+    ("Rectangle", "rect"),
+    ("Rounded Rectangle", "roundRect"),
+    ("Ellipse", "ellipse"),
+    ("Triangle", "triangle"),
+    ("Diamond", "diamond"),
+    ("Right Arrow", "rightArrow"),
+    ("Star", "star5"),
+    ("Line", "line"),
+    ("Callout", "wedgeRectCallout"),
+];
 
 #[derive(Debug, Clone, Default)]
 pub struct Ui {
@@ -208,13 +238,48 @@ pub struct Slides {
     strip_first: Rc<Cell<usize>>,
     /// Names this deck to the picture cache.
     deck_key: Rc<Cell<u64>>,
-    new_menu: Mutable<MenuState>,
-    print_menu: Mutable<MenuState>,
-    print_hidden: Mutable<bool>,
+    pub ribbon_state: RibbonState,
+    pub inspector_state: InspectorState,
+    pub zoom_state: ZoomState,
+    pub palette_state: CommandPaletteState,
+    pub strip_open: Mutable<bool>,
+    pub(crate) locked_shapes: Rc<RefCell<HashSet<ShapeId>>>,
+    pub(crate) layout_menu: Mutable<MenuState>,
+    pub(crate) layout_cursor: Mutable<usize>,
+    pub(crate) insp_layout_cursor: Mutable<usize>,
+    pub(crate) print_menu: Mutable<MenuState>,
+    pub(crate) print_hidden: Mutable<bool>,
     notes_open: Mutable<bool>,
     notes_text: Mutable<TextEdit>,
-    shape_menu: Mutable<MenuState>,
-    arrange_menu: Mutable<MenuState>,
+    pub(crate) shape_menu: Mutable<MenuState>,
+    pub(crate) home_shape_menu: Mutable<MenuState>,
+    pub(crate) shape_cursor: Mutable<usize>,
+    pub(crate) table_menu: Mutable<MenuState>,
+    pub(crate) table_grid: GridSizeState,
+    pub(crate) theme_menu: Mutable<MenuState>,
+    pub(crate) align_menu: Mutable<MenuState>,
+    pub(crate) quick_fill_menu: Mutable<MenuState>,
+    pub(crate) quick_stroke_menu: Mutable<MenuState>,
+    pub(crate) bg_fill_state: FillStrokeState,
+    pub(crate) insp_bg_state: FillStrokeState,
+    pub(crate) insp_fill_state: FillStrokeState,
+    pub(crate) insp_stroke_menu: Mutable<MenuState>,
+    pub(crate) font_cluster: FontClusterState,
+    pub(crate) para_cluster: ParagraphClusterState,
+    pub(crate) insp_font_cluster: FontClusterState,
+    pub(crate) insp_para_cluster: ParagraphClusterState,
+    pub(crate) stroke_weight_cursor: Mutable<usize>,
+    pub(crate) dash_cursor: Mutable<usize>,
+    pub(crate) geom_x_edit: Mutable<TextEdit>,
+    pub(crate) geom_x_editing: Mutable<bool>,
+    pub(crate) geom_y_edit: Mutable<TextEdit>,
+    pub(crate) geom_y_editing: Mutable<bool>,
+    pub(crate) geom_w_edit: Mutable<TextEdit>,
+    pub(crate) geom_w_editing: Mutable<bool>,
+    pub(crate) geom_h_edit: Mutable<TextEdit>,
+    pub(crate) geom_h_editing: Mutable<bool>,
+    pub(crate) geom_rot_edit: Mutable<TextEdit>,
+    pub(crate) geom_rot_editing: Mutable<bool>,
     /// Device px per point.
     pub scale: Rc<Cell<f64>>,
 }
@@ -250,13 +315,51 @@ impl Slides {
             Ok(f) => Rc::new(f),
             Err(_) => Rc::new(FixedFonts),
         };
+        let ribbon_state = RibbonState {
+            active_tab: rev.sibling(0),
+            collapsed: rev.sibling(false),
+            overflow_menu: rev.sibling(MenuState::default()),
+        };
+        let inspector_state = InspectorState {
+            open: rev.sibling(false),
+            active_tab: rev.sibling(0),
+            scroll: rev.sibling(ScrollState::default()),
+        };
+        let zoom_state = ZoomState {
+            zoom: rev.sibling(1.0),
+            menu: rev.sibling(MenuState::default()),
+            min: 0.25,
+            max: 4.0,
+            step: 0.05,
+        };
+        let palette_state = CommandPaletteState {
+            open: rev.sibling(false),
+            query: rev.sibling(TextEdit::new("")),
+            selected: rev.sibling(0),
+        };
+        let mk_fill = || FillStrokeState {
+            open: rev.sibling(MenuState::default()),
+            mode_tab: rev.sibling(0),
+            opacity: rev.sibling(1.0),
+            swatch_cursor: rev.sibling(0),
+            hex_edit: rev.sibling(TextEdit::new("")),
+        };
+        let mk_font = || FontClusterState {
+            family_menu: rev.sibling(MenuState::default()),
+            size_edit: rev.sibling(TextEdit::new("24")),
+            size_editing: rev.sibling(false),
+            text_color_menu: rev.sibling(MenuState::default()),
+            highlight_menu: rev.sibling(MenuState::default()),
+        };
+        let mk_para = || ParagraphClusterState {
+            spacing_menu: rev.sibling(MenuState::default()),
+        };
         Slides {
-            password: Mutable::new(PasswordBar::default()),
-            password_text: Mutable::new(TextEdit::new("").secret(true)),
-            closing: Mutable::new(false),
+            password: rev.sibling(PasswordBar::default()),
+            password_text: rev.sibling(TextEdit::new("").secret(true)),
+            closing: rev.sibling(false),
             doc: Rc::new(RefCell::new(doc)),
             ui,
-            rev,
             cmds: Arc::new(Mutex::new(Vec::new())),
             size: Rc::new(Cell::new(size)),
             sel: Rc::new(RefCell::new(Sel::default())),
@@ -264,14 +367,50 @@ impl Slides {
             fonts,
             strip_first: Rc::new(Cell::new(0)),
             deck_key: Rc::new(Cell::new(1)),
-            new_menu: Mutable::new(MenuState::default()),
-            print_menu: Mutable::new(MenuState::default()),
-            print_hidden: Mutable::new(false),
-            notes_open: Mutable::new(false),
-            notes_text: Mutable::new(TextEdit::new("")),
-            shape_menu: Mutable::new(MenuState::default()),
-            arrange_menu: Mutable::new(MenuState::default()),
+            ribbon_state,
+            inspector_state,
+            zoom_state,
+            palette_state,
+            strip_open: rev.sibling(true),
+            locked_shapes: Rc::new(RefCell::new(HashSet::new())),
+            layout_menu: rev.sibling(MenuState::default()),
+            layout_cursor: rev.sibling(0),
+            insp_layout_cursor: rev.sibling(0),
+            print_menu: rev.sibling(MenuState::default()),
+            print_hidden: rev.sibling(false),
+            notes_open: rev.sibling(false),
+            notes_text: rev.sibling(TextEdit::new("")),
+            shape_menu: rev.sibling(MenuState::default()),
+            home_shape_menu: rev.sibling(MenuState::default()),
+            shape_cursor: rev.sibling(0),
+            table_menu: rev.sibling(MenuState::default()),
+            table_grid: GridSizeState { cursor: rev.sibling((0, 0)) },
+            theme_menu: rev.sibling(MenuState::default()),
+            align_menu: rev.sibling(MenuState::default()),
+            quick_fill_menu: rev.sibling(MenuState::default()),
+            quick_stroke_menu: rev.sibling(MenuState::default()),
+            bg_fill_state: mk_fill(),
+            insp_bg_state: mk_fill(),
+            insp_fill_state: mk_fill(),
+            insp_stroke_menu: rev.sibling(MenuState::default()),
+            font_cluster: mk_font(),
+            para_cluster: mk_para(),
+            insp_font_cluster: mk_font(),
+            insp_para_cluster: mk_para(),
+            stroke_weight_cursor: rev.sibling(0),
+            dash_cursor: rev.sibling(0),
+            geom_x_edit: rev.sibling(TextEdit::new("0")),
+            geom_x_editing: rev.sibling(false),
+            geom_y_edit: rev.sibling(TextEdit::new("0")),
+            geom_y_editing: rev.sibling(false),
+            geom_w_edit: rev.sibling(TextEdit::new("0")),
+            geom_w_editing: rev.sibling(false),
+            geom_h_edit: rev.sibling(TextEdit::new("0")),
+            geom_h_editing: rev.sibling(false),
+            geom_rot_edit: rev.sibling(TextEdit::new("0")),
+            geom_rot_editing: rev.sibling(false),
             scale: Rc::new(Cell::new(1.0)),
+            rev,
         }
     }
 
@@ -306,28 +445,49 @@ impl Slides {
         self.print_hidden.set(false);
         self.notes_open.set(false);
         self.notes_text.set(TextEdit::new(""));
+        self.locked_shapes.borrow_mut().clear();
+        self.zoom_state.zoom.set(1.0);
         self.deck_key.set(self.deck_key.get() + 1);
         self.changed();
         old
     }
 
-    /// Where the slide sits in a window `w` × `h`.
+    /// Where the slide sits in a default window `w` × `h` (72 px Ribbon,
+    /// 164 px Slide Rail, 28 px ZoomStatusBar, right Inspector closed).
     pub fn canvas_rect(w: f32, h: f32) -> PRect {
         PRect::new(STRIP_W, TOOLBAR_H, (w - STRIP_W).max(80.0), (h - TOOLBAR_H - STATUS_H).max(80.0))
     }
 
-    fn canvas_rect_for(&self, w: f32, h: f32) -> PRect {
+    /// Current canvas rectangle accounting for Ribbon fold, Slide Rail,
+    /// right Inspector, and Speaker Notes drawer.
+    pub fn canvas_rect_for(&self, w: f32, h: f32) -> PRect {
+        let top = self.ribbon_state.height();
+        let left = if self.strip_open.get() { STRIP_W } else { 0.0 };
+        let right = if self.inspector_state.is_open() { INSPECTOR_WIDTH } else { 0.0 };
         let notes = if self.notes_open.get() { NOTES_H } else { 0.0 };
-        PRect::new(STRIP_W, TOOLBAR_H, (w - STRIP_W).max(80.0), (h - TOOLBAR_H - STATUS_H - notes).max(80.0))
+        PRect::new(
+            left,
+            top,
+            (w - left - right).max(80.0),
+            (h - top - STATUS_H - notes).max(80.0),
+        )
     }
 
-    /// The slide's place in the canvas: fitted with a margin, centred.
+    /// The slide's place in the canvas: fitted with a margin, scaled by
+    /// `zoom_state`, and centred.
     pub fn slide_place(&self, deck: &Deck) -> Place {
         let (w, h) = self.size.get();
         let c = self.canvas_rect_for(w, h);
         let (sw, sh) = (deck.size.0 as f64, deck.size.1 as f64);
-        let k = ((c.w() as f64 - 2.0 * MARGIN as f64) / sw).min((c.h() as f64 - 2.0 * MARGIN as f64) / sh).max(1e-7);
-        Place { k, x: c.x() as f64 + (c.w() as f64 - sw * k) / 2.0, y: c.y() as f64 + (c.h() as f64 - sh * k) / 2.0 }
+        let k_fit = ((c.w() as f64 - 2.0 * MARGIN as f64) / sw)
+            .min((c.h() as f64 - 2.0 * MARGIN as f64) / sh)
+            .max(1e-7);
+        let k = (k_fit * self.zoom_state.current_clamped()).max(1e-7);
+        Place {
+            k,
+            x: c.x() as f64 + (c.w() as f64 - sw * k) / 2.0,
+            y: c.y() as f64 + (c.h() as f64 - sh * k) / 2.0,
+        }
     }
 
     /// Slide `i`'s display list (cached until the slide changes).
@@ -367,9 +527,712 @@ impl Slides {
         self.deck_key.get()
     }
 
-    fn cmd(&self, c: Cmd) -> impl Fn() + Send + Sync + 'static {
+    pub(crate) fn cmd_cb(&self, c: Cmd) -> impl Fn() + Send + Sync + 'static {
         let cmds = self.cmds.clone();
-        move || cmds.lock().unwrap().push(c)
+        let rev = self.rev.clone();
+        move || {
+            if let Ok(mut q) = cmds.lock() {
+                q.push(c);
+            }
+            rev.set(rev.get().wrapping_add(1));
+        }
+    }
+
+    fn cmd(&self, c: Cmd) -> impl Fn() + Send + Sync + 'static {
+        self.cmd_cb(c)
+    }
+
+    /// Whether any currently selected shape is locked against move/resize/delete.
+    pub fn is_selection_locked(&self) -> bool {
+        let locked = self.locked_shapes.borrow();
+        let chosen = self.sel.borrow().all();
+        !chosen.is_empty() && chosen.iter().all(|id| locked.contains(id))
+    }
+
+    /// Toggles lock state on all selected shapes.
+    pub fn toggle_lock_selection(&self) {
+        let chosen = self.sel.borrow().all();
+        if chosen.is_empty() {
+            return;
+        }
+        let mut locked = self.locked_shapes.borrow_mut();
+        let all_locked = chosen.iter().all(|id| locked.contains(id));
+        if all_locked {
+            for id in chosen {
+                locked.remove(&id);
+            }
+        } else {
+            for id in chosen {
+                locked.insert(id);
+            }
+        }
+        drop(locked);
+        self.changed();
+    }
+
+    /// Reads the current font formatting from the active text frame or selected shape.
+    pub fn current_font_format(&self) -> FontFormat {
+        let mut out = FontFormat {
+            family: "IBM Plex Sans".into(),
+            size: 24.0,
+            ..FontFormat::default()
+        };
+        let mut d = self.doc.borrow_mut();
+        let cur = d.current;
+        let theme = d.deck.theme.clone();
+        let edit_opt = self.sel.borrow().edit.clone();
+        let shape_id = edit_opt.as_ref().map(|e| e.shape).or(self.sel.borrow().shape);
+        let Some(id) = shape_id else { return out };
+        let Ok(slide) = d.deck.slide(cur) else { return out };
+        let owner = Owner::Slide(slide.layout);
+        let Some(sh) = find(&slide.shapes, id).cloned() else { return out };
+        let resolved = resolve::resolve(&d.deck, owner, &sh);
+        let lvl0 = resolved.levels.first();
+        if let Some(lvl) = lvl0 {
+            if let Some(fam) = &lvl.chars.family {
+                out.family = resolve::font(&theme, fam).to_string();
+            }
+            if let Some(sz) = lvl.chars.size {
+                out.size = (sz as f64) * 0.5;
+            }
+            if let Some(b) = lvl.chars.bold {
+                out.bold = b;
+            }
+            if let Some(i) = lvl.chars.italic {
+                out.italic = i;
+            }
+            if let Some(u) = lvl.chars.underline {
+                out.underline = u;
+            }
+            if let Some(s) = lvl.chars.strike {
+                out.strikethrough = s;
+            }
+            if let Some(c) = &lvl.color {
+                out.text_color = Some(chrome::rgba_to_pergola(resolve::color(&theme, c)));
+            } else if let Some(rgb) = lvl.chars.color {
+                out.text_color = Some(chrome::rgb_to_pergola(rgb, 1.0));
+            }
+        }
+        if let Some(tb) = sh.text() {
+            let (blk, at) = edit_opt
+                .map(|e| (e.caret.block, e.caret.at))
+                .unwrap_or((0, 0));
+            if let Some(p) = tb.doc.para(blk) {
+                let ca = tb.doc.attrs.get(p.attr_at(at.saturating_sub(1)));
+                if let Some(fam) = &ca.family {
+                    out.family = resolve::font(&theme, fam).to_string();
+                }
+                if let Some(sz) = ca.size {
+                    out.size = (sz as f64) * 0.5;
+                }
+                if let Some(b) = ca.bold {
+                    out.bold = b;
+                }
+                if let Some(i) = ca.italic {
+                    out.italic = i;
+                }
+                if let Some(u) = ca.underline {
+                    out.underline = u;
+                }
+                if let Some(s) = ca.strike {
+                    out.strikethrough = s;
+                }
+                if let Some(rgb) = ca.color {
+                    out.text_color = Some(chrome::rgb_to_pergola(rgb, 1.0));
+                }
+            }
+        }
+        out
+    }
+
+    /// Reads the current paragraph formatting from the active text frame or selected shape.
+    pub fn current_paragraph_format(&self) -> ParagraphFormat {
+        let mut out = ParagraphFormat::default();
+        let mut d = self.doc.borrow_mut();
+        let cur = d.current;
+        let edit_opt = self.sel.borrow().edit.clone();
+        let shape_id = edit_opt.as_ref().map(|e| e.shape).or(self.sel.borrow().shape);
+        let Some(id) = shape_id else { return out };
+        let Ok(slide) = d.deck.slide(cur) else { return out };
+        let Some(sh) = find(&slide.shapes, id) else { return out };
+        let Some(tb) = sh.text() else { return out };
+        let blk = edit_opt.map(|e| e.caret.block).unwrap_or(0);
+        if let Some(p) = tb.doc.para(blk) {
+            out.align = match p.props.align {
+                Some(officina_text::model::Align::Center) => TextAlign::Center,
+                Some(officina_text::model::Align::End) => TextAlign::Right,
+                Some(officina_text::model::Align::Justify) => TextAlign::Justify,
+                _ => TextAlign::Left,
+            };
+            if let Some(Some(r)) = p.props.list {
+                if let Some(b) = tb.bullets.get(r.id.saturating_sub(1) as usize) {
+                    out.list = match b {
+                        Bullet::Char { .. } => ListKind::Bullet,
+                        Bullet::Number { .. } => ListKind::Numbered,
+                        Bullet::None => ListKind::None,
+                    };
+                }
+            }
+            if let Some(officina_text::model::LineSpacing::Multiple(pct)) = p.props.line_spacing {
+                out.line_spacing = (pct as f32 / 100.0).clamp(0.8, 3.0);
+            }
+        }
+        out
+    }
+
+    /// Applies a [`FontAction`] from `FontCluster` to the active text edit or selected shapes.
+    pub fn apply_font_action(&self, act: FontAction) {
+        let mut d = self.doc.borrow_mut();
+        let Some(sid) = d.current_id() else { return };
+        let mut sel = self.sel.borrow_mut();
+        let apply_fn = |a: &mut officina_text::model::CharAttrs| match &act {
+            FontAction::SetFamily(f) => a.family = Some(Arc::from(f.as_str())),
+            FontAction::SetSize(pt) => {
+                if pt.is_finite() {
+                    a.size = Some((*pt * 2.0).round().clamp(12.0, 288.0) as u16);
+                }
+            }
+            FontAction::ToggleBold(on) => a.bold = Some(*on),
+            FontAction::ToggleItalic(on) => a.italic = Some(*on),
+            FontAction::ToggleUnderline(on) => a.underline = Some(*on),
+            FontAction::ToggleStrikethrough(on) => a.strike = Some(*on),
+            FontAction::ApplyTextColor(col) => a.color = col.map(chrome::pergola_to_rgb),
+            FontAction::ApplyHighlightColor(col) => a.highlight = col.map(chrome::pergola_to_rgb),
+        };
+        let label = match &act {
+            FontAction::SetFamily(_) => "Font Family",
+            FontAction::SetSize(_) => "Font Size",
+            FontAction::ToggleBold(_) => "Bold",
+            FontAction::ToggleItalic(_) => "Italic",
+            FontAction::ToggleUnderline(_) => "Underline",
+            FontAction::ToggleStrikethrough(_) => "Strikethrough",
+            FontAction::ApplyTextColor(_) => "Text Color",
+            FontAction::ApplyHighlightColor(_) => "Highlight Color",
+        };
+        if let Some(edit) = sel.edit.as_mut() {
+            edit.apply_char_attrs(&mut d, label, apply_fn);
+        } else {
+            for id in sel.all() {
+                frame::apply_shape_char_attrs(&mut d, sid, id, label, &apply_fn);
+            }
+        }
+        drop(sel);
+        drop(d);
+        self.changed();
+    }
+
+    /// Applies a [`ParagraphAction`] from `ParagraphCluster` to the active edit or selected shapes.
+    pub fn apply_paragraph_action(&self, act: ParagraphAction) {
+        let mut d = self.doc.borrow_mut();
+        let Some(sid) = d.current_id() else { return };
+        let mut sel = self.sel.borrow_mut();
+        let to_align = |a: TextAlign| match a {
+            TextAlign::Left => officina_text::model::Align::Start,
+            TextAlign::Center => officina_text::model::Align::Center,
+            TextAlign::Right => officina_text::model::Align::End,
+            TextAlign::Justify => officina_text::model::Align::Justify,
+        };
+        if let Some(edit) = sel.edit.as_mut() {
+            match act {
+                ParagraphAction::SetAlign(a) => {
+                    edit.set_para_align(&mut d, to_align(a));
+                }
+                ParagraphAction::ToggleBulletList => {
+                    edit.toggle_list(&mut d, false);
+                }
+                ParagraphAction::ToggleNumberedList => {
+                    edit.toggle_list(&mut d, true);
+                }
+                ParagraphAction::SetLineSpacing(mult) => {
+                    edit.set_para_line_spacing(&mut d, mult);
+                }
+                ParagraphAction::Indent => {
+                    edit.level(&mut d, 1);
+                }
+                ParagraphAction::Outdent => {
+                    edit.level(&mut d, -1);
+                }
+            }
+        } else {
+            for id in sel.all() {
+                match act {
+                    ParagraphAction::SetAlign(a) => {
+                        frame::apply_shape_para_align(&mut d, sid, id, to_align(a));
+                    }
+                    ParagraphAction::ToggleBulletList => {
+                        let n = d
+                            .deck
+                            .slide_index(sid)
+                            .and_then(|i| d.deck.slide(i).ok())
+                            .and_then(|s| find(&s.shapes, id))
+                            .and_then(|s| s.text())
+                            .map_or(1, |t| t.doc.blocks.len().max(1));
+                        frame::toggle_shape_list_range(&mut d, sid, id, 0..=n - 1, false);
+                    }
+                    ParagraphAction::ToggleNumberedList => {
+                        let n = d
+                            .deck
+                            .slide_index(sid)
+                            .and_then(|i| d.deck.slide(i).ok())
+                            .and_then(|s| find(&s.shapes, id))
+                            .and_then(|s| s.text())
+                            .map_or(1, |t| t.doc.blocks.len().max(1));
+                        frame::toggle_shape_list_range(&mut d, sid, id, 0..=n - 1, true);
+                    }
+                    ParagraphAction::SetLineSpacing(mult) => {
+                        frame::apply_shape_line_spacing(&mut d, sid, id, mult);
+                    }
+                    ParagraphAction::Indent => {
+                        frame::apply_shape_level(&mut d, sid, id, 1);
+                    }
+                    ParagraphAction::Outdent => {
+                        frame::apply_shape_level(&mut d, sid, id, -1);
+                    }
+                }
+            }
+        }
+        drop(sel);
+        drop(d);
+        self.changed();
+    }
+
+    fn make_fill(color: Option<Color>, mode: FillMode, opacity: f32) -> Fill {
+        let alpha_mod = |c: officina_slides::model::Color| {
+            let op = opacity.clamp(0.0, 1.0);
+            if op < 0.995 {
+                c.with(ColorMod::Alpha((op * 100_000.0).round() as i32))
+            } else {
+                c
+            }
+        };
+        let Some(col) = color else {
+            return Fill::None;
+        };
+        let base = officina_slides::model::Color::rgb(chrome::pergola_to_rgb(col));
+        match mode {
+            FillMode::None => Fill::None,
+            FillMode::Solid => Fill::Solid(alpha_mod(base)),
+            FillMode::Linear | FillMode::Radial => {
+                let c0 = alpha_mod(base.clone());
+                let c1 = alpha_mod(base.with(ColorMod::Tint(45_000)));
+                Fill::Gradient {
+                    stops: vec![
+                        GradientStop { pos: 0, color: c0 },
+                        GradientStop { pos: 100_000, color: c1 },
+                    ],
+                    angle: 5_400_000,
+                    radial: mode == FillMode::Radial,
+                }
+            }
+        }
+    }
+
+    /// Sets fill color/mode/opacity on all selected geometry shapes (undoable).
+    pub fn set_shape_fill(&self, color: Option<Color>, mode: FillMode, opacity: f32) {
+        let chosen = self.sel.borrow().all();
+        if chosen.is_empty() {
+            return;
+        }
+        let mut d = self.doc.borrow_mut();
+        let cur = d.current;
+        let Some(sid) = d.current_id() else { return };
+        let Ok(slide) = d.deck.slide(cur) else { return };
+        let shapes = slide.shapes.clone();
+        let next_fill = Self::make_fill(color, mode, opacity);
+        let mut ops = Vec::new();
+        for id in chosen {
+            let Some(mut sh) = find(&shapes, id).cloned() else { continue };
+            if let ShapeKind::Geom { ref mut fill, .. } = sh.kind {
+                *fill = Some(next_fill.clone());
+                ops.push(DeckOp::SetShape { target: Target::Slide(sid), shape: Box::new(sh) });
+            }
+        }
+        if !ops.is_empty() {
+            d.run("Shape Fill", ops);
+        }
+        drop(d);
+        self.changed();
+    }
+
+    /// Adjusts opacity on the selected shapes' existing fill.
+    pub fn set_shape_fill_opacity(&self, opacity: f32) {
+        let chosen = self.sel.borrow().all();
+        if chosen.is_empty() {
+            return;
+        }
+        let mut d = self.doc.borrow_mut();
+        let cur = d.current;
+        let Some(sid) = d.current_id() else { return };
+        let theme = d.deck.theme.clone();
+        let Ok(slide) = d.deck.slide(cur) else { return };
+        let owner = Owner::Slide(slide.layout);
+        let shapes = slide.shapes.clone();
+        let mut ops = Vec::new();
+        for id in chosen {
+            let Some(mut sh) = find(&shapes, id).cloned() else { continue };
+            let resolved = resolve::resolve(&d.deck, owner, &sh);
+            let mode = match &resolved.fill {
+                Fill::None => FillMode::None,
+                Fill::Solid(_) => FillMode::Solid,
+                Fill::Gradient { radial, .. } => if *radial { FillMode::Radial } else { FillMode::Linear },
+                Fill::Picture(_) => continue,
+            };
+            let col = match &resolved.fill {
+                Fill::Solid(c) => Some(chrome::rgba_to_pergola(resolve::color(&theme, c))),
+                Fill::Gradient { stops, .. } => stops.first().map(|s| chrome::rgba_to_pergola(resolve::color(&theme, &s.color))),
+                _ => None,
+            };
+            if let ShapeKind::Geom { ref mut fill, .. } = sh.kind {
+                *fill = Some(Self::make_fill(col, mode, opacity));
+                ops.push(DeckOp::SetShape { target: Target::Slide(sid), shape: Box::new(sh) });
+            }
+        }
+        if !ops.is_empty() {
+            d.run("Shape Opacity", ops);
+        }
+        drop(d);
+        self.changed();
+    }
+
+    /// Sets outline stroke color on all selected shapes (undoable).
+    pub fn set_shape_stroke_color(&self, color: Option<Color>) {
+        let chosen = self.sel.borrow().all();
+        if chosen.is_empty() {
+            return;
+        }
+        let mut d = self.doc.borrow_mut();
+        let cur = d.current;
+        let Some(sid) = d.current_id() else { return };
+        let Ok(slide) = d.deck.slide(cur) else { return };
+        let owner = Owner::Slide(slide.layout);
+        let shapes = slide.shapes.clone();
+        let mut ops = Vec::new();
+        for id in chosen {
+            let Some(mut sh) = find(&shapes, id).cloned() else { continue };
+            let mut st = resolve::resolve(&d.deck, owner, &sh).line;
+            st.color = color.map(|c| officina_slides::model::Color::rgb(chrome::pergola_to_rgb(c)));
+            if st.color.is_some() && st.width <= 0 {
+                st.width = officina_slides::EMU_PER_PT * 3 / 2;
+            }
+            match &mut sh.kind {
+                ShapeKind::Geom { line, .. }
+                | ShapeKind::Picture { line, .. }
+                | ShapeKind::Diagram { line, .. } => {
+                    *line = Some(st);
+                    ops.push(DeckOp::SetShape { target: Target::Slide(sid), shape: Box::new(sh) });
+                }
+                _ => {}
+            }
+        }
+        if !ops.is_empty() {
+            d.run("Outline Color", ops);
+        }
+        drop(d);
+        self.changed();
+    }
+
+    /// Sets outline stroke weight in points on all selected shapes (undoable).
+    pub fn set_shape_stroke_weight(&self, weight_pt: f32) {
+        let chosen = self.sel.borrow().all();
+        if chosen.is_empty() || !weight_pt.is_finite() {
+            return;
+        }
+        let width_emu = (weight_pt.clamp(0.25, 24.0) * officina_slides::EMU_PER_PT as f32).round() as i64;
+        let mut d = self.doc.borrow_mut();
+        let cur = d.current;
+        let Some(sid) = d.current_id() else { return };
+        let Ok(slide) = d.deck.slide(cur) else { return };
+        let owner = Owner::Slide(slide.layout);
+        let shapes = slide.shapes.clone();
+        let mut ops = Vec::new();
+        for id in chosen {
+            let Some(mut sh) = find(&shapes, id).cloned() else { continue };
+            let mut st = resolve::resolve(&d.deck, owner, &sh).line;
+            if st.color.is_none() {
+                st.color = Some(officina_slides::model::Color::theme(Slot::Dk1));
+            }
+            st.width = width_emu;
+            match &mut sh.kind {
+                ShapeKind::Geom { line, .. }
+                | ShapeKind::Picture { line, .. }
+                | ShapeKind::Diagram { line, .. } => {
+                    *line = Some(st);
+                    ops.push(DeckOp::SetShape { target: Target::Slide(sid), shape: Box::new(sh) });
+                }
+                _ => {}
+            }
+        }
+        if !ops.is_empty() {
+            d.run("Outline Weight", ops);
+        }
+        drop(d);
+        self.changed();
+    }
+
+    /// Sets outline dash pattern on all selected shapes (undoable).
+    pub fn set_shape_stroke_dash(&self, dash: DashStyle) {
+        let chosen = self.sel.borrow().all();
+        if chosen.is_empty() {
+            return;
+        }
+        let model_dash = chrome::dash_style_to_model(dash);
+        let mut d = self.doc.borrow_mut();
+        let cur = d.current;
+        let Some(sid) = d.current_id() else { return };
+        let Ok(slide) = d.deck.slide(cur) else { return };
+        let owner = Owner::Slide(slide.layout);
+        let shapes = slide.shapes.clone();
+        let mut ops = Vec::new();
+        for id in chosen {
+            let Some(mut sh) = find(&shapes, id).cloned() else { continue };
+            let mut st = resolve::resolve(&d.deck, owner, &sh).line;
+            if st.color.is_none() {
+                st.color = Some(officina_slides::model::Color::theme(Slot::Dk1));
+                if st.width <= 0 {
+                    st.width = officina_slides::EMU_PER_PT * 3 / 2;
+                }
+            }
+            st.dash = model_dash;
+            match &mut sh.kind {
+                ShapeKind::Geom { line, .. }
+                | ShapeKind::Picture { line, .. }
+                | ShapeKind::Diagram { line, .. } => {
+                    *line = Some(st);
+                    ops.push(DeckOp::SetShape { target: Target::Slide(sid), shape: Box::new(sh) });
+                }
+                _ => {}
+            }
+        }
+        if !ops.is_empty() {
+            d.run("Outline Dash", ops);
+        }
+        drop(d);
+        self.changed();
+    }
+
+    /// Updates X / Y / W / H (pt) or Rotation (degrees) on the selected shape.
+    pub fn set_shape_geometry(
+        &self,
+        x_pt: Option<f64>,
+        y_pt: Option<f64>,
+        w_pt: Option<f64>,
+        h_pt: Option<f64>,
+        rot_deg: Option<f64>,
+    ) {
+        if self.is_selection_locked() {
+            return;
+        }
+        let Some(id) = self.sel.borrow().shape else { return };
+        let mut d = self.doc.borrow_mut();
+        let cur = d.current;
+        let Some(sid) = d.current_id() else { return };
+        let Ok(slide) = d.deck.slide(cur) else { return };
+        let owner = Owner::Slide(slide.layout);
+        let Some(mut sh) = find(&slide.shapes, id).cloned() else { return };
+        let r = resolve::resolve(&d.deck, owner, &sh);
+        let pt = officina_slides::EMU_PER_PT as f64;
+        let mut f = r.frame;
+        if let Some(x) = x_pt.filter(|v| v.is_finite()) {
+            f.x = (x * pt).round() as i64;
+        }
+        if let Some(y) = y_pt.filter(|v| v.is_finite()) {
+            f.y = (y * pt).round() as i64;
+        }
+        if let Some(w) = w_pt.filter(|v| v.is_finite()) {
+            f.w = (w.max(4.0) * pt).round() as i64;
+        }
+        if let Some(h) = h_pt.filter(|v| v.is_finite()) {
+            f.h = (h.max(0.0) * pt).round() as i64;
+        }
+        sh.frame = Some(f);
+        if let Some(deg) = rot_deg.filter(|v| v.is_finite()) {
+            sh.rot = (deg.rem_euclid(360.0) * 60_000.0).round() as i32;
+        } else {
+            sh.rot = r.rot;
+        }
+        sh.flip_h = r.flip_h;
+        sh.flip_v = r.flip_v;
+        d.run("Transform Shape", vec![DeckOp::SetShape { target: Target::Slide(sid), shape: Box::new(sh) }]);
+        drop(d);
+        self.changed();
+    }
+
+    /// Sets the current slide's background fill (undoable).
+    pub fn set_slide_background(&self, color: Option<Color>, mode: FillMode, opacity: f32) {
+        let mut d = self.doc.borrow_mut();
+        let cur = d.current;
+        let Some(sid) = d.current_id() else { return };
+        let Ok(s) = d.deck.slide(cur) else { return };
+        let mut props = s.props();
+        props.background = color.map(|_| Self::make_fill(color, mode, opacity));
+        d.run("Slide Background", vec![DeckOp::SetSlide { id: sid, props: Box::new(props) }]);
+        drop(d);
+        self.changed();
+    }
+
+    /// Adjusts the opacity of the current slide's background fill.
+    pub fn set_slide_background_opacity(&self, opacity: f32) {
+        let mut d = self.doc.borrow_mut();
+        let cur = d.current;
+        let Some(sid) = d.current_id() else { return };
+        let theme = d.deck.theme.clone();
+        let Ok(s) = d.deck.slide(cur) else { return };
+        let mut props = s.props();
+        let (col, mode) = match &props.background {
+            Some(Fill::Solid(c)) => (Some(chrome::rgba_to_pergola(resolve::color(&theme, c))), FillMode::Solid),
+            Some(Fill::Gradient { stops, radial, .. }) => (
+                stops.first().map(|st| chrome::rgba_to_pergola(resolve::color(&theme, &st.color))),
+                if *radial { FillMode::Radial } else { FillMode::Linear },
+            ),
+            _ => (Some(chrome::rgb_to_pergola(theme.colors[Slot::Lt1 as usize], 1.0)), FillMode::Solid),
+        };
+        props.background = Some(Self::make_fill(col, mode, opacity));
+        d.run("Background Opacity", vec![DeckOp::SetSlide { id: sid, props: Box::new(props) }]);
+        drop(d);
+        self.changed();
+    }
+
+    /// Applies one of the built-in [`officina_theme_presets`] to the deck (undoable).
+    pub fn apply_theme_preset(&self, idx: usize) {
+        let presets = officina_theme_presets();
+        let Some(spec) = presets.get(idx) else { return };
+        let theme = chrome::slide_theme_from_spec(spec);
+        let mut d = self.doc.borrow_mut();
+        d.run("Apply Theme", vec![DeckOp::SetTheme(Box::new(theme))]);
+        d.status = format!("Applied theme “{}”.", spec.name);
+        drop(d);
+        self.changed();
+    }
+
+    /// Changes deck slide dimensions (e.g. 16:9 vs 4:3, undoable).
+    pub fn set_slide_size(&self, w_emu: i64, h_emu: i64) {
+        let mut d = self.doc.borrow_mut();
+        if d.deck.size == (w_emu, h_emu) {
+            return;
+        }
+        d.run("Slide Size", vec![DeckOp::SetSize(w_emu, h_emu)]);
+        drop(d);
+        self.changed();
+    }
+
+    /// Inserts a `cols × rows` styled grouped table on the current slide (undoable).
+    pub fn insert_table(&self, cols: usize, rows: usize) {
+        let mut d = self.doc.borrow_mut();
+        let cur = d.current;
+        let Some(sid) = d.current_id() else { return };
+        let tbl = chrome::make_table_shape(&mut d.deck, cols, rows);
+        let id = tbl.id;
+        let at = d.deck.slide(cur).map_or(0, |s| s.shapes.len());
+        d.run(
+            "Insert Table",
+            vec![DeckOp::InsertShape { target: Target::Slide(sid), group: None, at, shape: Box::new(tbl) }],
+        );
+        drop(d);
+        let mut sel = self.sel.borrow_mut();
+        *sel = Sel::default();
+        sel.shape = Some(id);
+        drop(sel);
+        self.changed();
+    }
+
+    /// Inserts a styled hyperlink text box on the current slide (undoable).
+    pub fn insert_link_box(&self) {
+        let mut d = self.doc.borrow_mut();
+        let cur = d.current;
+        let Some(sid) = d.current_id() else { return };
+        let (w, h) = d.deck.size;
+        let id = d.deck.new_id();
+        let mut s = Shape::new(
+            id,
+            Rect::new(w / 4, h * 4 / 5, w / 2, h / 10),
+            ShapeKind::Geom {
+                geom: Some(Geom::preset("rect")),
+                fill: Some(Fill::None),
+                line: Some(Stroke::none()),
+                text: Some(TextBody::plain("https://example.org")),
+            },
+        );
+        s.name = format!("Link {id}").into();
+        if let Some(t) = s.text_mut() {
+            t.autofit = Some(Autofit::Resize);
+            t.levels = vec![LevelStyle {
+                chars: officina_text::model::CharAttrs {
+                    size: Some(32),
+                    underline: Some(true),
+                    ..Default::default()
+                },
+                color: Some(officina_slides::model::Color::theme(Slot::Hlink)),
+                ..Default::default()
+            }];
+        }
+        let at = d.deck.slide(cur).map_or(0, |s| s.shapes.len());
+        d.run(
+            "Insert Link",
+            vec![DeckOp::InsertShape { target: Target::Slide(sid), group: None, at, shape: Box::new(s) }],
+        );
+        drop(d);
+        let mut sel = self.sel.borrow_mut();
+        *sel = Sel::default();
+        sel.shape = Some(id);
+        sel.edit = Some(FrameEdit::new(sid, id, Pos::default()));
+        drop(sel);
+        self.changed();
+    }
+
+    /// Applies an [`AlignAction`] from `AlignDistributeGrid`.
+    pub fn apply_align_action(&self, act: AlignAction) {
+        self.run_cmd(chrome::align_action_to_cmd(act));
+    }
+
+    /// Applies a [`ZoomAction`] from `ZoomStatusBar`.
+    pub fn apply_zoom_action(&self, act: ZoomAction) {
+        chrome::handle_zoom_action(self, act);
+    }
+
+    /// Executes a command selected from the `Ctrl+Shift+P` Command Palette.
+    pub fn run_palette_cmd(&self, cmd: PaletteCmd) {
+        match cmd {
+            PaletteCmd::App(c) => {
+                if !self.run_cmd(c) {
+                    if let Ok(mut q) = self.cmds.lock() {
+                        q.push(c);
+                    }
+                    self.changed();
+                }
+            }
+            PaletteCmd::ApplyTheme(i) => self.apply_theme_preset(i),
+            PaletteCmd::SlideSize16x9 => self.set_slide_size(12_192_000, 6_858_000),
+            PaletteCmd::SlideSize4x3 => self.set_slide_size(9_144_000, 6_858_000),
+            PaletteCmd::InsertTable(c, r) => self.insert_table(c, r),
+            PaletteCmd::InsertLink => self.insert_link_box(),
+            PaletteCmd::ToggleLock => self.toggle_lock_selection(),
+            PaletteCmd::ToggleInspector => {
+                self.inspector_state.toggle();
+                self.changed();
+            }
+            PaletteCmd::ToggleRibbon => {
+                self.ribbon_state.toggle_collapsed();
+                self.changed();
+            }
+            PaletteCmd::ToggleSlideRail => {
+                self.strip_open.set(!self.strip_open.get());
+                self.changed();
+            }
+            PaletteCmd::ZoomIn => {
+                let next = (self.zoom_state.current_clamped() + 0.10).min(self.zoom_state.max);
+                self.zoom_state.zoom.set(next);
+                self.changed();
+            }
+            PaletteCmd::ZoomOut => {
+                let next = (self.zoom_state.current_clamped() - 0.10).max(self.zoom_state.min);
+                self.zoom_state.zoom.set(next);
+                self.changed();
+            }
+            PaletteCmd::ZoomReset | PaletteCmd::ZoomFit => {
+                self.zoom_state.zoom.set(1.0);
+                self.changed();
+            }
+        }
     }
 
     /// Goes to slide `i`.
@@ -392,7 +1255,8 @@ impl Slides {
         *self.sel.borrow_mut() = Sel::default();
         // Keep it in the strip.
         let (_, h) = self.size.get();
-        let per = (((h - TOOLBAR_H - STATUS_H) / self.thumb_room()).floor() as usize).max(1);
+        let strip_h = (h - self.ribbon_state.height() - STATUS_H - STRIP_FOOTER_H).max(40.0);
+        let per = ((strip_h / self.thumb_room()).floor() as usize).max(1);
         let first = self.strip_first.get();
         if i < first {
             self.strip_first.set(i);
@@ -662,10 +1526,15 @@ impl Slides {
                 sel.edit = if c == Cmd::TextBox { Some(FrameEdit::new(sid, id, Pos::default())) } else { None };
             }
             Cmd::DeleteShape => {
-                if !chosen.is_empty() {
-                    let ops = chosen.iter().map(|&id| DeckOp::RemoveShape { target: Target::Slide(sid), id }).collect();
-                    d.run(if chosen.len() > 1 { "Delete Shapes" } else { "Delete Shape" }, ops);
+                let locked = self.locked_shapes.borrow();
+                let deletable: Vec<ShapeId> = chosen.iter().copied().filter(|id| !locked.contains(id)).collect();
+                drop(locked);
+                if !deletable.is_empty() {
+                    let ops = deletable.iter().map(|&id| DeckOp::RemoveShape { target: Target::Slide(sid), id }).collect();
+                    d.run(if deletable.len() > 1 { "Delete Shapes" } else { "Delete Shape" }, ops);
                     *self.sel.borrow_mut() = Sel::default();
+                } else if !chosen.is_empty() {
+                    d.status = "Unlock the selected shape before deleting it.".into();
                 }
             }
             Cmd::SelectAll => {
@@ -897,6 +1766,44 @@ impl Slides {
                     _ => unreachable!(),
                 };
                 d.run(label, ops);
+            }
+            Cmd::InsertTable(cols, rows) => {
+                drop(d);
+                self.insert_table(cols, rows);
+                return true;
+            }
+            Cmd::InsertLink => {
+                drop(d);
+                self.insert_link_box();
+                return true;
+            }
+            Cmd::ApplyTheme(idx) => {
+                drop(d);
+                self.apply_theme_preset(idx);
+                return true;
+            }
+            Cmd::ToggleLock => {
+                drop(d);
+                self.toggle_lock_selection();
+                return true;
+            }
+            Cmd::ToggleBold => {
+                drop(d);
+                let next = !self.current_font_format().bold;
+                self.apply_font_action(FontAction::ToggleBold(next));
+                return true;
+            }
+            Cmd::ToggleItalic => {
+                drop(d);
+                let next = !self.current_font_format().italic;
+                self.apply_font_action(FontAction::ToggleItalic(next));
+                return true;
+            }
+            Cmd::ToggleUnderline => {
+                drop(d);
+                let next = !self.current_font_format().underline;
+                self.apply_font_action(FontAction::ToggleUnderline(next));
+                return true;
             }
             Cmd::Open | Cmd::Save | Cmd::SaveAs | Cmd::Print(_) | Cmd::Picture | Cmd::Present(_) | Cmd::Rehearse | Cmd::Reduce | Cmd::PasswordOpen | Cmd::PasswordDone | Cmd::PasswordClose | Cmd::CloseSave | Cmd::CloseDiscard | Cmd::CloseCancel => return false,
         }
@@ -1258,13 +2165,16 @@ impl Slides {
             }
         }
         if let (Some(id), None, true) = (sel.shape, &sel.edit, sel.more.is_empty()) {
-            if let Some((m, w, h)) = draw::shape_box(&d.deck, owner, &slide.shapes, id) {
-                let b = render::bounds(&draw::mul(&place.xform(), &m), w, h);
-                for (i, (hx, hy)) in handles(b).into_iter().enumerate() {
-                    if (p.x - hx).abs() <= 6.0 && (p.y - hy).abs() <= 6.0 {
-                        let orig = find(&slide.shapes, id).map(|s| resolve::resolve(&d.deck, owner, s).frame).unwrap_or_default();
-                        sel.drag = Some(Drag::Resize { h: i as u8, orig });
-                        return;
+            let locked = self.locked_shapes.borrow().contains(&id);
+            if !locked {
+                if let Some((m, w, h)) = draw::shape_box(&d.deck, owner, &slide.shapes, id) {
+                    let b = render::bounds(&draw::mul(&place.xform(), &m), w, h);
+                    for (i, (hx, hy)) in handles(b).into_iter().enumerate() {
+                        if (p.x - hx).abs() <= 6.0 && (p.y - hy).abs() <= 6.0 {
+                            let orig = find(&slide.shapes, id).map(|s| resolve::resolve(&d.deck, owner, s).frame).unwrap_or_default();
+                            sel.drag = Some(Drag::Resize { h: i as u8, orig });
+                            return;
+                        }
                     }
                 }
             }
@@ -1334,6 +2244,9 @@ impl Slides {
             }
             sel.edit = Some(e);
             sel.drag = Some(Drag::Text);
+            return;
+        }
+        if self.locked_shapes.borrow().contains(&id) {
             return;
         }
         let orig = resolve::resolve(&d.deck, owner, s).frame;
@@ -1471,18 +2384,109 @@ impl Slides {
         }
     }
 
+    /// Global + canvas keyboard handler (callable from window root, canvas,
+    /// event loop, and headless tests). Matches `Ctrl+Shift+P` Command Palette
+    /// *before* `Ctrl+P` Print (`!modifiers.shift`).
+    pub fn handle_key_event(&self, ev: &Event) -> bool {
+        self.key(ev)
+    }
+
     fn key(&self, ev: &Event) -> bool {
+        // 1. If Command Palette is open, let it handle Up/Down/Enter/Escape first.
+        if self.palette_state.is_open() {
+            let entries = chrome::build_palette_entries(&self.doc.borrow().deck);
+            if let Some(chosen) = self.palette_state.handle_key(ev, &entries) {
+                if let Some(cmd) = chosen {
+                    self.run_palette_cmd(cmd);
+                } else {
+                    self.changed();
+                }
+                return true;
+            }
+        }
+
+        // 2. Universal Command Palette trigger (Ctrl+Shift+P / Cmd+Shift+P) —
+        // MUST be matched BEFORE Ctrl+P Print!
+        if CommandPaletteState::is_trigger_shortcut(ev) {
+            self.palette_state.toggle();
+            self.changed();
+            return true;
+        }
+
+        // 3. Ribbon collapse/expand (Ctrl+F1 / Cmd+F1).
+        if self.ribbon_state.handle_shortcut(ev) {
+            self.changed();
+            return true;
+        }
+
         let Event::Key { kind, key, modifiers: m, chars } = ev else { return false };
         if *kind == KeyEventKind::Up {
             return false;
         }
         if *key == Key::F(5) {
-            self.cmds.lock().unwrap().push(Cmd::Present(m.shift));
+            if let Ok(mut q) = self.cmds.lock() {
+                q.push(Cmd::Present(m.shift));
+            }
+            self.changed();
             return true;
         }
         let cmd = m.ctrl || m.meta;
         let lower = chars.to_ascii_lowercase();
         if cmd && *key == Key::Char {
+            // Inspector toggle: Ctrl+Alt+I / Cmd+Alt+I
+            if m.alt && !m.shift && lower == "i" {
+                self.inspector_state.toggle();
+                self.changed();
+                return true;
+            }
+            // Zoom shortcuts: Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0 / Ctrl+Shift+0
+            if !m.alt {
+                match lower.as_str() {
+                    "=" | "+" => {
+                        let next = (self.zoom_state.current_clamped() + 0.10).min(self.zoom_state.max);
+                        self.zoom_state.zoom.set(next);
+                        self.changed();
+                        return true;
+                    }
+                    "-" | "_" => {
+                        let next = (self.zoom_state.current_clamped() - 0.10).max(self.zoom_state.min);
+                        self.zoom_state.zoom.set(next);
+                        self.changed();
+                        return true;
+                    }
+                    "0" | ")" => {
+                        self.zoom_state.zoom.set(1.0);
+                        self.changed();
+                        return true;
+                    }
+                    "p" if !m.shift => {
+                        if let Ok(mut q) = self.cmds.lock() {
+                            q.push(Cmd::Print(officina_pdf::slides::PrintLayout::Slides));
+                        }
+                        self.changed();
+                        return true;
+                    }
+                    "o" if !m.shift => {
+                        if let Ok(mut q) = self.cmds.lock() {
+                            q.push(Cmd::Open);
+                        }
+                        self.changed();
+                        return true;
+                    }
+                    "s" => {
+                        if let Ok(mut q) = self.cmds.lock() {
+                            q.push(if m.shift { Cmd::SaveAs } else { Cmd::Save });
+                        }
+                        self.changed();
+                        return true;
+                    }
+                    "k" if !m.shift => {
+                        self.insert_link_box();
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
             match lower.as_str() {
                 "z" if m.shift => return self.run_cmd(Cmd::Redo),
                 "z" => return self.run_cmd(Cmd::Undo),
@@ -1699,166 +2703,142 @@ impl View for Slides {
         let _ = self.rev.get();
         let t = ctx.theme;
         let (w, h) = self.size.get();
-        ctx.push(Node::Rect { rect: PRect::new(0.0, 0.0, w, h), fill: t.bg_canvas(), radius: 0.0 });
+        let root = ctx.push(Node::Rect { rect: PRect::new(0.0, 0.0, w, h), fill: t.bg_canvas(), radius: 0.0 });
+        {
+            let me_key = self.clone();
+            ctx.on_key(root, move |ev| {
+                me_key.key(ev);
+            });
+        }
 
-        // Toolbar.
-        let mut x = 12.0;
-        for (label, c, wd) in [("Open…", Cmd::Open, 72.0), ("Save", Cmd::Save, 60.0), ("Save As…", Cmd::SaveAs, 88.0)] {
-            Button::secondary(label).at(x, 8.0).width(wd).on_click(self.cmd(c)).render(ctx);
-            x += wd + 8.0;
-        }
-        {
-            use officina_pdf::slides::PrintLayout;
-            let layouts = [
-                ("Slides", PrintLayout::Slides),
-                ("Speaker Notes", PrintLayout::SpeakerNotes),
-                ("Handout (2 Slides)", PrintLayout::HandoutTwo),
-                ("Handout (3 Slides)", PrintLayout::HandoutThree),
-                ("Handout (4 Slides)", PrintLayout::HandoutFour),
-                ("Handout (6 Slides)", PrintLayout::HandoutSix),
-                ("Handout (9 Slides)", PrintLayout::HandoutNine),
-            ];
-            let mut items: Vec<_> = layouts.iter().map(|(label, _)| MenuItem::new(*label)).collect();
-            items.push(MenuItem::new("Include Hidden Slides").checked(self.include_hidden_in_print()).separated());
-            let cmds = self.cmds.clone();
-            let print_hidden = self.print_hidden.clone();
-            MenuButton::new("Print", self.print_menu.clone(), items, move |i| {
-                if let Some(&(_, layout)) = layouts.get(i) {
-                    cmds.lock().unwrap().push(Cmd::Print(layout));
-                } else if i == layouts.len() {
-                    print_hidden.set(!print_hidden.get());
-                }
-            }).at(x, 8.0).width(64.0).render(ctx);
-            x += 72.0;
-        }
-        for (label, c) in [("Undo", Cmd::Undo), ("Redo", Cmd::Redo)] {
-            Button::secondary(label).at(x, 8.0).width(60.0).on_click(self.cmd(c)).render(ctx);
-            x += 68.0;
-        }
-        {
-            let (layouts, cshow, chide) = {
-                let mut d = self.doc.borrow_mut();
-                let cur = d.current;
-                let (cs, ch) = d.deck.slide(cur).map_or((0, 0), |s| (s.chrome_show, s.chrome_hide));
-                (d.deck.layouts.iter().map(|l| l.name.to_string()).collect::<Vec<_>>(), cs, ch)
-            };
-            let is_on = |b: u8| (cshow & b) != 0 && (chide & b) == 0;
-            let mut items: Vec<MenuItem> = layouts.iter().map(MenuItem::new).collect();
-            items.push(MenuItem::new("Duplicate Slide").separated());
-            items.push(MenuItem::new("Delete Slide"));
-            items.push(MenuItem::new("Move Slide Up"));
-            items.push(MenuItem::new("Move Slide Down"));
-            items.push(MenuItem::new("Hide / Show Slide"));
-            items.push(MenuItem::new("Toggle Layout Shapes"));
-            items.push(MenuItem::new("Reset Placeholders"));
-            items.push(MenuItem::new("Speaker Notes").checked(self.notes_open.get()).separated());
-            items.push(MenuItem::new("Rehearse Show"));
-            items.push(MenuItem::new("Reduce File Size…"));
-            items.push(MenuItem::new("Password…"));
-            items.push(MenuItem::new("Slide Number").checked(is_on(CHROME_SLIDE_NUM)).separated());
-            items.push(MenuItem::new("Footer").checked(is_on(CHROME_FOOTER)));
-            items.push(MenuItem::new("Date").checked(is_on(CHROME_DATE)));
-            items.push(MenuItem::new("Apply to All Slides"));
-            let n = layouts.len();
-            let cmds = self.cmds.clone();
-            MenuButton::new("Slide", self.new_menu.clone(), items, move |i| {
-                let c = match i.saturating_sub(n) {
-                    _ if i < n => Cmd::NewSlide(i),
-                    0 => Cmd::DuplicateSlide,
-                    1 => Cmd::DeleteSlide,
-                    2 => Cmd::MoveSlideUp,
-                    3 => Cmd::MoveSlideDown,
-                    4 => Cmd::ToggleHideSlide,
-                    5 => Cmd::ToggleHideLayoutShapes,
-                    6 => Cmd::ResetPlaceholders,
-                    7 => Cmd::ToggleNotes,
-                    8 => Cmd::Rehearse,
-                    9 => Cmd::Reduce,
-                    10 => Cmd::PasswordOpen,
-                    11 => Cmd::ToggleSlideNumber,
-                    12 => Cmd::ToggleFooter,
-                    13 => Cmd::ToggleDate,
-                    _ => Cmd::ApplyChromeToAll,
-                };
-                cmds.lock().unwrap().push(c);
-            })
-            .at(x, 8.0)
-            .width(76.0)
-            .render(ctx);
-            x += 84.0;
-        }
-        Button::secondary("Text Box").at(x, 8.0).width(88.0).on_click(self.cmd(Cmd::TextBox)).render(ctx);
-        x += 96.0;
-        {
-            let items: Vec<MenuItem> = SHAPES.iter().map(|(l, _)| MenuItem::new(*l)).collect();
-            let cmds = self.cmds.clone();
-            MenuButton::new("Shape", self.shape_menu.clone(), items, move |i| cmds.lock().unwrap().push(Cmd::Shape(i))).at(x, 8.0).width(80.0).render(ctx);
-            x += 88.0;
-        }
-        Button::secondary("Picture…").at(x, 8.0).width(88.0).on_click(self.cmd(Cmd::Picture)).render(ctx);
-        x += 96.0;
-        {
-            let items: Vec<MenuItem> = ARRANGE.iter().map(|(l, _)| MenuItem::new(*l)).collect();
-            let cmds = self.cmds.clone();
-            MenuButton::new("Arrange", self.arrange_menu.clone(), items, move |i| cmds.lock().unwrap().push(ARRANGE[i.min(ARRANGE.len() - 1)].1)).at(x, 8.0).width(92.0).render(ctx);
-            x += 100.0;
-        }
-        Button::primary("Present").at(x, 8.0).width(88.0).on_click(self.cmd(Cmd::Present(false))).render(ctx);
-        x += 96.0;
-        let (name, dirty, status, n, cur) = {
-            let d = self.doc.borrow();
-            (d.name.clone(), d.dirty, d.status.clone(), d.deck.slide_count(), d.current)
-        };
-        let title = if dirty { format!("{name} (edited)") } else { name };
-        ctx.add(Node::Text { rect: PRect::new(x + 12.0, 14.0, (w - x - 24.0).max(0.0), 22.0), content: title, style: text_style(type_size::MD, Weight::Semibold, t.text_primary()) });
-        ctx.add(Node::Rect { rect: PRect::new(0.0, TOOLBAR_H - 1.0, w, 1.0), fill: t.border_default(), radius: 0.0 });
+        let snap = chrome::snapshot(self);
+        let top_h = self.ribbon_state.height();
 
-        self.strip(ctx, h, n, cur);
+        // 1. Compact 2-Tier OfficinaRibbon (72 px expanded / 32 px collapsed)
+        chrome::render_ribbon(self, ctx, w, &snap);
+
+        // 2. Left Slide Strip (164 px, virtualized thumbnails + New Slide button)
+        self.strip(ctx, h, snap.slide_count, snap.current, snap.default_new_layout);
+
+        // 3. Center Clipped Document Canvas (zoom-aware)
         self.canvas(ctx, w, h);
 
+        // 4. Optional Speaker Notes Drawer (96 px above ZoomStatusBar)
         if self.notes_open.get() {
+            let left = if self.strip_open.get() { STRIP_W } else { 0.0 };
+            let right = if self.inspector_state.is_open() { INSPECTOR_WIDTH } else { 0.0 };
+            let nw = (w - left - right).max(80.0);
             let ny = h - STATUS_H - NOTES_H;
-            ctx.add(Node::Rect { rect: PRect::new(STRIP_W, ny, (w - STRIP_W).max(80.0), NOTES_H), fill: t.bg_surface(), radius: 0.0 });
-            ctx.add(Node::Rect { rect: PRect::new(STRIP_W, ny, (w - STRIP_W).max(80.0), 1.0), fill: t.border_default(), radius: 0.0 });
-            ctx.add(Node::Text { rect: PRect::new(STRIP_W + 12.0, ny + 8.0, 120.0, 18.0), content: "Speaker Notes".into(), style: text_style(type_size::XS, Weight::Semibold, t.text_secondary()) });
-            let fw = (w - STRIP_W - 108.0).max(120.0);
+            ctx.add(Node::Rect { rect: PRect::new(left, ny, nw, NOTES_H), fill: t.bg_surface(), radius: 0.0 });
+            ctx.add(Node::Rect { rect: PRect::new(left, ny, nw, 1.0), fill: t.border_default(), radius: 0.0 });
+            ctx.add(Node::Text {
+                rect: PRect::new(left + 12.0, ny + 8.0, 120.0, 18.0),
+                content: "Speaker Notes".into(),
+                style: text_style(type_size::XS, Weight::Semibold, t.text_secondary()),
+            });
+            let fw = (nw - 108.0).max(120.0);
             let cmds = self.cmds.clone();
-            TextField::new(self.notes_text.clone()).placeholder("Click to add speaker notes").at(STRIP_W + 12.0, ny + 30.0).width(fw).on_submit(move |_| cmds.lock().unwrap().push(Cmd::SetNotes)).render(ctx);
-            Button::secondary("Apply").at(w - 84.0, ny + 30.0).width(72.0).on_click(self.cmd(Cmd::SetNotes)).render(ctx);
+            TextField::new(self.notes_text.clone())
+                .placeholder("Click to add speaker notes")
+                .at(left + 12.0, ny + 30.0)
+                .width(fw)
+                .on_submit(move |_| {
+                    if let Ok(mut q) = cmds.lock() {
+                        q.push(Cmd::SetNotes);
+                    }
+                })
+                .render(ctx);
+            Button::secondary("Apply")
+                .at(left + nw - 84.0, ny + 30.0)
+                .width(72.0)
+                .on_click(self.cmd(Cmd::SetNotes))
+                .render(ctx);
         }
 
-        // Status line.
-        let sy = h - STATUS_H;
-        ctx.add(Node::Rect { rect: PRect::new(0.0, sy, w, STATUS_H), fill: t.bg_surface(), radius: 0.0 });
-        let line = if status.is_empty() { format!("Slide {} of {n}", cur + 1) } else { format!("Slide {} of {n} · {status}", cur + 1) };
-        ctx.add(Node::Text { rect: PRect::new(12.0, sy + 4.0, (w - 24.0).max(0.0), 18.0), content: line, style: text_style(type_size::XS, Weight::Regular, t.text_secondary()) });
+        // 5. Collapsible Scrollable Right Inspector (248 px, closed by default)
+        chrome::render_inspector(self, ctx, w, h, top_h, &snap);
 
-        // The password bar, under the toolbar.
+        // 6. Unified Bottom ZoomStatusBar (28 px)
+        chrome::render_status_bar(self, ctx, w, h, &snap);
+
+        // 7. Password bar, under the Ribbon.
         let pb = self.password.get_cloned();
         if pb.open {
-            let (y, bh) = (TOOLBAR_H, 48.0);
+            let (y, bh) = (top_h, 48.0);
             ctx.add(Node::Rect { rect: PRect::new(0.0, y, w, bh), fill: t.bg_surface(), radius: 0.0 });
             let lw = 300.0f32.min(w * 0.4);
-            ctx.add(Node::Text { rect: PRect::new(12.0, y + 14.0, lw, 20.0), content: pb.prompt.clone(), style: text_style(type_size::MD, Weight::Semibold, t.text_primary()) });
+            ctx.add(Node::Text {
+                rect: PRect::new(12.0, y + 14.0, lw, 20.0),
+                content: pb.prompt.clone(),
+                style: text_style(type_size::MD, Weight::Semibold, t.text_primary()),
+            });
             let fw = (w - 24.0 - lw - 160.0).max(120.0);
             let cmds = self.cmds.clone();
-            TextField::new(self.password_text.clone()).placeholder("Password").autofocus(true).at(lw + 20.0, y + 8.0).width(fw).on_submit(move |_| cmds.lock().unwrap().push(Cmd::PasswordDone)).render(ctx);
-            Button::primary(if pb.setting { "Set" } else { "Open" }).at(w - 148.0, y + 8.0).width(64.0).on_click(self.cmd(Cmd::PasswordDone)).render(ctx);
-            Button::secondary("Cancel").at(w - 76.0, y + 8.0).width(64.0).on_click(self.cmd(Cmd::PasswordClose)).render(ctx);
+            TextField::new(self.password_text.clone())
+                .placeholder("Password")
+                .autofocus(true)
+                .at(lw + 20.0, y + 8.0)
+                .width(fw)
+                .on_submit(move |_| {
+                    if let Ok(mut q) = cmds.lock() {
+                        q.push(Cmd::PasswordDone);
+                    }
+                })
+                .render(ctx);
+            Button::primary(if pb.setting { "Set" } else { "Open" })
+                .at(w - 148.0, y + 8.0)
+                .width(64.0)
+                .on_click(self.cmd(Cmd::PasswordDone))
+                .render(ctx);
+            Button::secondary("Cancel")
+                .at(w - 76.0, y + 8.0)
+                .width(64.0)
+                .on_click(self.cmd(Cmd::PasswordClose))
+                .render(ctx);
             ctx.add(Node::Rect { rect: PRect::new(0.0, y + bh - 1.0, w, 1.0), fill: t.border_default(), radius: 0.0 });
         }
 
-        // Closing with unsaved changes: save them, drop them, or stay.
+        // 8. Closing with unsaved changes: save them, drop them, or stay.
         if self.closing.get() {
-            let (y, bh) = (TOOLBAR_H, 48.0);
+            let (y, bh) = (top_h, 48.0);
             let back = ctx.add(Node::Rect { rect: PRect::new(0.0, y, w, bh), fill: t.bg_surface(), radius: 0.0 });
             ctx.on_click(back, || {});
             let ask = format!("Save the changes to “{}” before closing?", self.doc.borrow().name);
-            ctx.add(Node::Text { rect: PRect::new(12.0, y + 14.0, (w - 360.0).max(120.0), 20.0), content: ask, style: text_style(type_size::MD, Weight::Semibold, t.text_primary()) });
-            Button::secondary("Don't Save").at(w - 324.0, y + 8.0).width(110.0).on_click(self.cmd(Cmd::CloseDiscard)).render(ctx);
-            Button::secondary("Cancel").at(w - 206.0, y + 8.0).width(90.0).on_click(self.cmd(Cmd::CloseCancel)).render(ctx);
-            Button::primary("Save").at(w - 108.0, y + 8.0).width(96.0).on_click(self.cmd(Cmd::CloseSave)).render(ctx);
+            ctx.add(Node::Text {
+                rect: PRect::new(12.0, y + 14.0, (w - 360.0).max(120.0), 20.0),
+                content: ask,
+                style: text_style(type_size::MD, Weight::Semibold, t.text_primary()),
+            });
+            Button::secondary("Don't Save")
+                .at(w - 324.0, y + 8.0)
+                .width(110.0)
+                .on_click(self.cmd(Cmd::CloseDiscard))
+                .render(ctx);
+            Button::secondary("Cancel")
+                .at(w - 206.0, y + 8.0)
+                .width(90.0)
+                .on_click(self.cmd(Cmd::CloseCancel))
+                .render(ctx);
+            Button::primary("Save")
+                .at(w - 108.0, y + 8.0)
+                .width(96.0)
+                .on_click(self.cmd(Cmd::CloseSave))
+                .render(ctx);
             ctx.add(Node::Rect { rect: PRect::new(0.0, y + bh - 1.0, w, 1.0), fill: t.border_default(), radius: 0.0 });
+        }
+
+        // 9. Command Palette overlay (`Ctrl+Shift+P`)
+        if self.palette_state.is_open() {
+            let entries = chrome::build_palette_entries(&self.doc.borrow().deck);
+            let me_pal = self.clone();
+            let rev_close = self.rev.clone();
+            CommandPalette::new(self.palette_state.clone(), &entries, w, h, move |cmd| {
+                me_pal.run_palette_cmd(cmd);
+            })
+            .on_close(move || {
+                rev_close.set(rev_close.get().wrapping_add(1));
+            })
+            .render(ctx);
         }
 
         if self.ui.get_cloned().asking {
@@ -1871,29 +2851,57 @@ impl View for Slides {
 
 impl Slides {
     /// The slide strip: the slides in view as thumbnails drawn from the same
-    /// display lists, only those that show (a 1,000-slide deck draws a few).
-    fn strip(&self, ctx: &mut Ctx, h: f32, n: usize, cur: usize) {
+    /// display lists, only those that show (a 1,000-slide deck draws a few),
+    /// plus a compact `+ New Slide` footer button.
+    fn strip(&self, ctx: &mut Ctx, h: f32, n: usize, cur: usize, default_layout: usize) {
+        if !self.strip_open.get() {
+            return;
+        }
         let t = ctx.theme;
-        let top = TOOLBAR_H;
+        let top = self.ribbon_state.height();
+        let total_h = (h - top - STATUS_H).max(40.0);
+        let list_h = (total_h - STRIP_FOOTER_H).max(40.0);
         let room = self.thumb_room();
-        let shown = (((h - top - STATUS_H) / room).ceil() as usize).max(1);
+        let shown = ((list_h / room).ceil() as usize).max(1);
         let first = self.strip_first.get().min(n.saturating_sub(1));
-        let strip = ctx.push(Node::vstack(PRect::new(0.0, top, STRIP_W, h - top - STATUS_H), 0.0));
+        let strip = ctx.push(Node::Stack {
+            rect: PRect::new(0.0, top, STRIP_W, total_h),
+            axis: pergola::geom::Axis::Vertical,
+            spacing: 0.0,
+            fill: None,
+            radius: 0.0,
+            opacity: 1.0,
+            isolate: false,
+            alpha_mask: false,
+            clip: true,
+        });
         ctx.set_flex(strip, FlexStyle { free: true, ..FlexStyle::default() });
-        ctx.add(Node::Rect { rect: PRect::new(0.0, top, STRIP_W, h - top - STATUS_H), fill: t.bg_surface(), radius: 0.0 });
-        ctx.add(Node::Rect { rect: PRect::new(STRIP_W - 1.0, top, 1.0, h - top - STATUS_H), fill: t.border_default(), radius: 0.0 });
+        ctx.add(Node::Rect { rect: PRect::new(0.0, top, STRIP_W, total_h), fill: t.bg_surface(), radius: 0.0 });
+        ctx.add(Node::Rect { rect: PRect::new(STRIP_W - 1.0, top, 1.0, total_h), fill: t.border_default(), radius: 0.0 });
         let (deck_size, key) = (self.doc.borrow().deck.size, self.deck_key.get());
         let th = THUMB_W * deck_size.1 as f32 / deck_size.0.max(1) as f32;
+        let list_bottom = top + list_h;
         for i in first..(first + shown).min(n) {
             let y = top + 10.0 + (i - first) as f32 * room;
-            let x = 34.0;
+            if y >= list_bottom {
+                break;
+            }
+            let x = 26.0;
             ctx.key(1000 + i as u64);
-            let border = if i == cur { t.accent_fill() } else { t.border_default() };
-            let bw = if i == cur { 3.0 } else { 1.0 };
+            let border = if i == cur { t.accent_mark() } else { t.border_default() };
+            let bw = if i == cur { 2.0 } else { 1.0 };
             let node = ctx.add(Node::Rect { rect: PRect::new(x - bw, y - bw, THUMB_W + 2.0 * bw, th + 2.0 * bw), fill: border, radius: 2.0 });
             let me = self.clone();
             ctx.on_click(node, move || me.go(i));
-            ctx.add(Node::Text { rect: PRect::new(8.0, y, 22.0, 16.0), content: (i + 1).to_string(), style: text_style(type_size::XS, Weight::Regular, t.text_secondary()) });
+            ctx.add(Node::Text {
+                rect: PRect::new(6.0, y, 18.0, 16.0),
+                content: (i + 1).to_string(),
+                style: text_style(
+                    type_size::XS,
+                    if i == cur { Weight::Semibold } else { Weight::Regular },
+                    if i == cur { t.accent_fg() } else { t.text_secondary() },
+                ),
+            });
             let items = {
                 let mut d = self.doc.borrow_mut();
                 self.list(&mut d, i)
@@ -1912,6 +2920,20 @@ impl Slides {
                 ctx.add(nd);
             }
         }
+        // Compact `+ New Slide` footer pinned cleanly at the bottom of the rail.
+        let fy = top + total_h - STRIP_FOOTER_H;
+        ctx.add(Node::Rect { rect: PRect::new(0.0, fy, STRIP_W - 1.0, STRIP_FOOTER_H), fill: t.bg_surface(), radius: 0.0 });
+        ctx.add(Node::Rect { rect: PRect::new(0.0, fy, STRIP_W - 1.0, 1.0), fill: t.border_default(), radius: 0.0 });
+        Button::ghost("New Slide")
+            .lead(phosphor::PLUS)
+            .icon_size(14.0)
+            .compact()
+            .at(8.0, fy + 5.0)
+            .width(STRIP_W - 17.0)
+            .tooltip("Insert New Slide  Ctrl+M")
+            .on_click(self.cmd(Cmd::NewSlide(default_layout)))
+            .render(ctx);
+
         let me = self.clone();
         ctx.on_scroll(strip, move |inp| {
             if let pergola::interaction::ScrollKind::Wheel { dy, .. } = inp.kind {
@@ -1927,7 +2949,17 @@ impl Slides {
     fn canvas(&self, ctx: &mut Ctx, w: f32, h: f32) {
         let t = ctx.theme;
         let c = self.canvas_rect_for(w, h);
-        let body = ctx.push(Node::vstack(c, 0.0));
+        let body = ctx.push(Node::Stack {
+            rect: c,
+            axis: pergola::geom::Axis::Vertical,
+            spacing: 0.0,
+            fill: None,
+            radius: 0.0,
+            opacity: 1.0,
+            isolate: false,
+            alpha_mask: false,
+            clip: true,
+        });
         ctx.set_flex(body, FlexStyle { free: true, ..FlexStyle::default() });
         ctx.add(Node::Rect { rect: c, fill: t.bg_canvas(), radius: 0.0 });
         let mut d = self.doc.borrow_mut();
@@ -1968,7 +3000,7 @@ impl Slides {
             for id in sel.all() {
                 if let Some((m, bw, bh)) = draw::shape_box(&d.deck, owner, &slide.shapes, id) {
                     let r = render::bounds(&draw::mul(&place.xform(), &m), bw, bh);
-                    let acc = t.accent_fill();
+                    let acc = t.accent_mark();
                     out.extend(fills(PShape::new(PathData::rect(r)).stroke(PStroke::new(Paint::Solid(acc), 1.0))));
                     if sel.edit.is_none() && sel.more.is_empty() {
                         for (hx, hy) in handles(r) {
@@ -1987,7 +3019,7 @@ impl Slides {
                 let (bx, by) = place.to_px(to.0 as f64, to.1 as f64);
                 let r = PRect::new(ax.min(bx), ay.min(by), (bx - ax).abs(), (by - ay).abs());
                 out.push(Node::Rect { rect: r, fill: Color::rgba(0.25, 0.5, 1.0, 0.12), radius: 0.0 });
-                out.extend(fills(PShape::new(PathData::rect(r)).stroke(PStroke::new(Paint::Solid(t.accent_fill()), 1.0))));
+                out.extend(fills(PShape::new(PathData::rect(r)).stroke(PStroke::new(Paint::Solid(t.accent_mark()), 1.0))));
             }
             for &(vertical, at) in &sel.guides {
                 let (gx, gy) = place.to_px(at as f64, at as f64);
