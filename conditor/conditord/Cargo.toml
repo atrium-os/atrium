@@ -1,0 +1,15 @@
+[package]
+name = "conditord"
+description = "Conditor privileged live-media OS installer daemon (CLASS_INSTALLER = 22)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+aqueduct = { path = "../../aqueduct" }
+atrium-bootfb-rs = { path = "../../atrium-bootfb-rs" }
+conditor-proto = { path = "../conditor-proto" }
+libc = "0.2"
+portcullis-peer = { path = "../../portcullis/portcullis-peer" }
+sha2 = "0.10"

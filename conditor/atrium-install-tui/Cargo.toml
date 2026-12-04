@@ -1,0 +1,17 @@
+[package]
+name = "atrium-install-tui"
+description = "Conditor serial/console installer client speaking CLASS_INSTALLER = 22 to conditord"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+aqueduct = { path = "../../aqueduct" }
+conditor-proto = { path = "../conditor-proto" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+conditord = { path = "../conditord" }
+libc = "0.2"

@@ -1,0 +1,538 @@
+//! `atrium-install-tui` library: typed Aqueduct `CLASS_INSTALLER = 22` client,
+//! unattended JSON installer runner, and human-readable console formatters.
+
+use std::io::{self, BufRead, Write};
+use std::path::Path;
+use std::time::Duration;
+
+use aqueduct::Connection;
+use conditor_proto::{
+    recv_event_or_response, recv_response, send_request, ArmGrant, BootLayout, CancelResult,
+    DaemonStatus, DiskList, Event, HardwareReport, IncomingFrame, InstallPlan, InstallProgress,
+    InstallState, PartitionStrategy, PlanValidation, Request, Response, UserAccountConfig,
+    WorkPersonaConfig,
+};
+use serde::{Deserialize, Serialize};
+
+/// Default request timeout for non-streaming RPCs.
+const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Typed client for `conditord`'s `CLASS_INSTALLER = 22` Unix socket.
+pub struct InstallerClient {
+    conn: Connection,
+}
+
+impl InstallerClient {
+    pub fn connect(socket: &Path) -> io::Result<Self> {
+        let mut conn = Connection::connect(socket)?;
+        conn.set_cache_cap(0);
+        conn.set_read_timeout(Some(RPC_TIMEOUT))?;
+        Ok(Self { conn })
+    }
+
+    fn call(&mut self, req: &Request) -> Result<Response, String> {
+        self.conn
+            .set_read_timeout(Some(RPC_TIMEOUT))
+            .map_err(|e| format!("set timeout failed: {e}"))?;
+        send_request(&mut self.conn, req).map_err(|e| format!("send request failed: {e}"))?;
+        let resp = recv_response(&mut self.conn).map_err(|e| e.to_string())?;
+        if let Response::Error(err) = resp {
+            return Err(err.to_string());
+        }
+        Ok(resp)
+    }
+
+    pub fn probe_hardware(&mut self) -> Result<HardwareReport, String> {
+        match self.call(&Request::ProbeHardware)? {
+            Response::Hardware(hw) => Ok(hw),
+            other => Err(format!("unexpected response to ProbeHardware: {other:?}")),
+        }
+    }
+
+    pub fn list_disks(&mut self) -> Result<DiskList, String> {
+        match self.call(&Request::ListDisks)? {
+            Response::Disks(list) => Ok(list),
+            other => Err(format!("unexpected response to ListDisks: {other:?}")),
+        }
+    }
+
+    pub fn validate_plan(&mut self, plan: InstallPlan) -> Result<PlanValidation, String> {
+        match self.call(&Request::ValidatePlan(plan))? {
+            Response::Plan(pv) => Ok(pv),
+            other => Err(format!("unexpected response to ValidatePlan: {other:?}")),
+        }
+    }
+
+    pub fn arm_install(
+        &mut self,
+        plan_hash: [u8; 32],
+        confirmation_phrase: String,
+    ) -> Result<ArmGrant, String> {
+        match self.call(&Request::ArmInstall {
+            plan_hash,
+            confirmation_phrase,
+        })? {
+            Response::Armed(grant) => Ok(grant),
+            other => Err(format!("unexpected response to ArmInstall: {other:?}")),
+        }
+    }
+
+    pub fn execute_install<F>(
+        &mut self,
+        arm_token: [u8; 32],
+        mut on_progress: F,
+    ) -> Result<InstallProgress, String>
+    where
+        F: FnMut(&InstallProgress),
+    {
+        match self.call(&Request::ExecuteInstall { arm_token })? {
+            Response::InstallStarted => {}
+            other => return Err(format!("unexpected response to ExecuteInstall: {other:?}")),
+        }
+
+        // Stream events with bounded per-event timeout (10 min for large payload unpacks).
+        self.conn
+            .set_read_timeout(Some(Duration::from_secs(600)))
+            .map_err(|e| format!("set stream timeout failed: {e}"))?;
+
+        loop {
+            match recv_event_or_response(&mut self.conn).map_err(|e| e.to_string())? {
+                IncomingFrame::Event(Event::Progress(p)) => {
+                    on_progress(&p);
+                    match &p.state {
+                        InstallState::Completed => return Ok(p),
+                        InstallState::Failed(msg) => return Err(msg.clone()),
+                        InstallState::Cancelled => return Err("installation cancelled".into()),
+                        InstallState::Idle | InstallState::Running => {}
+                    }
+                }
+                IncomingFrame::Response(Response::Error(err)) => return Err(err.to_string()),
+                IncomingFrame::Response(other) => {
+                    return Err(format!("unexpected response during stream: {other:?}"));
+                }
+            }
+        }
+    }
+
+    pub fn cancel_install(&mut self) -> Result<CancelResult, String> {
+        match self.call(&Request::CancelInstall)? {
+            Response::Cancel(c) => Ok(c),
+            other => Err(format!("unexpected response to CancelInstall: {other:?}")),
+        }
+    }
+
+    pub fn get_status(&mut self) -> Result<DaemonStatus, String> {
+        match self.call(&Request::GetStatus)? {
+            Response::Status(st) => Ok(st),
+            other => Err(format!("unexpected response to GetStatus: {other:?}")),
+        }
+    }
+
+    pub fn reboot(&mut self, eject_hint: bool) -> Result<(), String> {
+        match self.call(&Request::Reboot { eject_hint })? {
+            Response::Ack => Ok(()),
+            other => Err(format!("unexpected response to Reboot: {other:?}")),
+        }
+    }
+}
+
+/// Unattended JSON installation specification for automated CI / headless installs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnattendedPlanFile {
+    pub target_disk: String,
+    #[serde(default = "default_strategy")]
+    pub strategy: UnattendedStrategy,
+    pub username: String,
+    #[serde(default)]
+    pub full_name: String,
+    pub hostname: String,
+    #[serde(default = "default_timezone")]
+    pub timezone: String,
+    #[serde(default = "default_keymap")]
+    pub keymap: String,
+    #[serde(default = "default_true")]
+    pub use_24h_clock: bool,
+    #[serde(default)]
+    pub work_persona: Option<WorkPersonaConfig>,
+    #[serde(default)]
+    pub enable_scratch_workspace: bool,
+    #[serde(default = "default_true")]
+    pub enable_gpu_trial: bool,
+    #[serde(default)]
+    pub zram_geli_backing_bytes: Option<u64>,
+    #[serde(default)]
+    pub payload_source: Option<String>,
+    /// Explicit confirmation phrase (e.g. `"ERASE nda0"`). Required for safety!
+    pub confirmation_phrase: String,
+    #[serde(default)]
+    pub auto_reboot: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "kebab-case")]
+pub enum UnattendedStrategy {
+    GuidedUefi,
+    GuidedBiosGpt {
+        #[serde(default)]
+        set_active_pmbr: bool,
+    },
+    GuidedBiosMbr,
+    DualBoot {
+        existing_esp_dev: String,
+        offset_bytes: u64,
+        size_bytes: u64,
+        #[serde(default = "default_true")]
+        preserve_boot_order: bool,
+        #[serde(default)]
+        boot_next_once: bool,
+    },
+}
+
+fn default_strategy() -> UnattendedStrategy {
+    UnattendedStrategy::GuidedUefi
+}
+fn default_timezone() -> String {
+    "UTC".into()
+}
+fn default_keymap() -> String {
+    "us".into()
+}
+fn default_true() -> bool {
+    true
+}
+
+impl UnattendedStrategy {
+    fn into_proto(self) -> PartitionStrategy {
+        match self {
+            UnattendedStrategy::GuidedUefi => PartitionStrategy::GuidedErase {
+                boot_layout: BootLayout::UefiGpt,
+            },
+            UnattendedStrategy::GuidedBiosGpt { set_active_pmbr } => {
+                PartitionStrategy::GuidedErase {
+                    boot_layout: BootLayout::BiosGpt { set_active_pmbr },
+                }
+            }
+            UnattendedStrategy::GuidedBiosMbr => PartitionStrategy::GuidedErase {
+                boot_layout: BootLayout::BiosMbr,
+            },
+            UnattendedStrategy::DualBoot {
+                existing_esp_dev,
+                offset_bytes,
+                size_bytes,
+                preserve_boot_order,
+                boot_next_once,
+            } => PartitionStrategy::DualBootAlongside {
+                existing_esp_dev,
+                offset_bytes,
+                size_bytes,
+                preserve_boot_order,
+                boot_next_once,
+            },
+        }
+    }
+}
+
+/// Execute an unattended install from a parsed [`UnattendedPlanFile`].
+pub fn run_unattended<W: Write>(
+    client: &mut InstallerClient,
+    spec: UnattendedPlanFile,
+    out: &mut W,
+) -> Result<InstallProgress, String> {
+    let disks = client.list_disks()?;
+    let target = disks
+        .disks
+        .iter()
+        .find(|d| d.identity.dev_node == spec.target_disk)
+        .ok_or_else(|| format!("target disk '{}' not found", spec.target_disk))?;
+
+    if let Some(reason) = &target.blocked_reason {
+        return Err(format!(
+            "target disk '{}' is blocked ({reason:?})",
+            spec.target_disk
+        ));
+    }
+
+    let full_name = if spec.full_name.is_empty() {
+        spec.username.clone()
+    } else {
+        spec.full_name.clone()
+    };
+
+    let plan = InstallPlan {
+        target_disk: target.identity.clone(),
+        strategy: spec.strategy.into_proto(),
+        account: UserAccountConfig {
+            username: spec.username,
+            full_name,
+            hostname: spec.hostname,
+            timezone: spec.timezone,
+            keymap: spec.keymap,
+            use_24h_clock: spec.use_24h_clock,
+            work_persona: spec.work_persona,
+            enable_scratch_workspace: spec.enable_scratch_workspace,
+        },
+        enable_gpu_trial: spec.enable_gpu_trial,
+        zram_geli_backing_bytes: spec.zram_geli_backing_bytes,
+        payload_source: spec.payload_source,
+    };
+
+    let validation = client.validate_plan(plan)?;
+    for w in &validation.warnings {
+        let _ = writeln!(out, "[WARN {}] {}", w.code, w.message);
+    }
+    if !validation.valid {
+        return Err(format!(
+            "plan validation failed: {}",
+            validation.errors.join("; ")
+        ));
+    }
+
+    let _ = writeln!(
+        out,
+        "Plan validated (root label: {}, confirmation: '{}')",
+        validation.root_gpt_label, validation.required_confirmation
+    );
+
+    let grant = client.arm_install(validation.plan_hash, spec.confirmation_phrase)?;
+    let _ = writeln!(
+        out,
+        "Install armed (expires in {}s); starting 6-stage write pipeline...",
+        grant.expires_in_secs
+    );
+
+    let final_progress = client.execute_install(grant.arm_token, |p| {
+        let _ = writeln!(
+            out,
+            "[{}/{} {:>3}%] {}: {}",
+            p.stage_index,
+            p.total_stages,
+            p.percent,
+            p.stage.title(),
+            p.message
+        );
+        for line in &p.log_lines {
+            let _ = writeln!(out, "    {line}");
+        }
+    })?;
+
+    if spec.auto_reboot {
+        let _ = writeln!(out, "Requesting reboot...");
+        client.reboot(true)?;
+    }
+
+    Ok(final_progress)
+}
+
+/// Format a human-readable hardware report summary.
+pub fn format_hardware_report(hw: &HardwareReport) -> String {
+    let mut s = String::new();
+    s.push_str("=== Atrium Hardware Probe ===\n");
+    s.push_str(&format!(
+        "Arch:      {}\nCPU:       {} ({} cores)\nRAM:       {} MiB\n",
+        hw.arch,
+        hw.cpu_model,
+        hw.cpu_cores,
+        hw.ram_bytes / (1024 * 1024)
+    ));
+    s.push_str(&format!(
+        "Firmware:  {:?} (SecureBoot={}, SetupMode={})\n",
+        hw.firmware.boot_method, hw.firmware.secure_boot, hw.firmware.setup_mode
+    ));
+    s.push_str(&format!(
+        "TPM 2.0:   present={} tier={:?} interface={}\n",
+        hw.tpm.present, hw.tpm.tier, hw.tpm.interface
+    ));
+    s.push_str(&format!(
+        "Display:   bootfb={} {:?} {}x{} {}bpp ({})\n",
+        hw.display.bootfb_available,
+        hw.display.source,
+        hw.display.width,
+        hw.display.height,
+        hw.display.bpp,
+        hw.display.pixel_format
+    ));
+    for g in &hw.gpus {
+        s.push_str(&format!(
+            "GPU:       {} [{}] driver={:?} trial_eligible={}\n",
+            g.name, g.pci_loc, g.matched_driver, g.trial_eligible
+        ));
+    }
+    s.push_str(&format!(
+        "HID:       {} device(s) | NICs: {} | Audio: {} | Battery: {}\n",
+        hw.hid_devices.len(),
+        hw.nics.len(),
+        hw.audio_devices.len(),
+        hw.battery.present
+    ));
+    s
+}
+
+/// Format a human-readable disk inventory table.
+pub fn format_disk_list(list: &DiskList) -> String {
+    let mut s = format!("=== Detected Disks (generation {}) ===\n", list.generation);
+    for d in &list.disks {
+        let gib = d.identity.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        let status = match &d.blocked_reason {
+            Some(r) => format!("BLOCKED ({r:?})"),
+            None => "AVAILABLE".into(),
+        };
+        s.push_str(&format!(
+            "- {:<6} {:>6.1} GiB  {} (serial: {}, {}B/{}B) [{:?}] -> {}\n",
+            d.identity.dev_node,
+            gib,
+            d.identity.model,
+            d.identity.serial,
+            d.identity.logical_sector_size,
+            d.identity.physical_sector_size,
+            d.table_kind,
+            status
+        ));
+        for p in &d.partitions {
+            s.push_str(&format!(
+                "    {:<8} {:>6} MiB  type={} os={:?}\n",
+                p.dev_node,
+                p.size_bytes / (1024 * 1024),
+                p.part_type,
+                p.detected_os
+            ));
+        }
+    }
+    s
+}
+
+/// Interactive serial/console installer session over arbitrary `BufRead`/`Write`.
+pub fn run_interactive<R: BufRead, W: Write>(
+    client: &mut InstallerClient,
+    input: &mut R,
+    out: &mut W,
+) -> Result<(), String> {
+    let hw = client.probe_hardware()?;
+    writeln!(out, "{}", format_hardware_report(&hw)).map_err(|e| e.to_string())?;
+
+    let disks = client.list_disks()?;
+    writeln!(out, "{}", format_disk_list(&disks)).map_err(|e| e.to_string())?;
+
+    let available: Vec<_> = disks
+        .disks
+        .iter()
+        .filter(|d| d.blocked_reason.is_none())
+        .collect();
+    if available.is_empty() {
+        return Err("no eligible installation disks found".into());
+    }
+
+    let disk_dev = prompt_line(
+        input,
+        out,
+        &format!(
+            "Target disk device [{}]: ",
+            available[0].identity.dev_node
+        ),
+        &available[0].identity.dev_node,
+    )?;
+    let target = available
+        .iter()
+        .find(|d| d.identity.dev_node == disk_dev)
+        .ok_or_else(|| format!("disk '{disk_dev}' is not available or is blocked"))?;
+
+    let default_layout = match hw.firmware.boot_method {
+        conditor_proto::FirmwareKind::Uefi => "uefi",
+        conditor_proto::FirmwareKind::Bios => "bios-gpt",
+    };
+    let layout_choice = prompt_line(
+        input,
+        out,
+        &format!("Layout (uefi / bios-gpt / bios-mbr) [{default_layout}]: "),
+        default_layout,
+    )?;
+    let boot_layout = match layout_choice.as_str() {
+        "uefi" => BootLayout::UefiGpt,
+        "bios-gpt" => BootLayout::BiosGpt {
+            set_active_pmbr: false,
+        },
+        "bios-mbr" => BootLayout::BiosMbr,
+        other => return Err(format!("unknown boot layout '{other}'")),
+    };
+
+    let username = prompt_line(input, out, "Username [atrium]: ", "atrium")?;
+    let full_name = prompt_line(input, out, "Full name [Atrium User]: ", "Atrium User")?;
+    let hostname = prompt_line(input, out, "Hostname [atrium]: ", "atrium")?;
+    let timezone = prompt_line(input, out, "Timezone [UTC]: ", "UTC")?;
+    let keymap = prompt_line(input, out, "Keymap [us]: ", "us")?;
+
+    let plan = InstallPlan {
+        target_disk: target.identity.clone(),
+        strategy: PartitionStrategy::GuidedErase { boot_layout },
+        account: UserAccountConfig {
+            username,
+            full_name,
+            hostname,
+            timezone,
+            keymap,
+            use_24h_clock: true,
+            work_persona: None,
+            enable_scratch_workspace: false,
+        },
+        enable_gpu_trial: true,
+        zram_geli_backing_bytes: None,
+        payload_source: None,
+    };
+
+    let validation = client.validate_plan(plan)?;
+    for w in &validation.warnings {
+        writeln!(out, "WARNING [{}]: {}", w.code, w.message).map_err(|e| e.to_string())?;
+    }
+    if !validation.valid {
+        return Err(format!(
+            "plan validation failed: {}",
+            validation.errors.join("; ")
+        ));
+    }
+
+    writeln!(
+        out,
+        "\nDestructive targets: {}\nTo proceed, type exact confirmation phrase: {}",
+        validation.destructive_targets.join(", "),
+        validation.required_confirmation
+    )
+    .map_err(|e| e.to_string())?;
+
+    let typed = prompt_line(input, out, "Confirmation: ", "")?;
+    let grant = client.arm_install(validation.plan_hash, typed)?;
+    client.execute_install(grant.arm_token, |p| {
+        let _ = writeln!(
+            out,
+            "[{}/{} {:>3}%] {}: {}",
+            p.stage_index,
+            p.total_stages,
+            p.percent,
+            p.stage.title(),
+            p.message
+        );
+    })?;
+
+    writeln!(
+        out,
+        "\nInstallation complete! Remove install media before rebooting."
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn prompt_line<R: BufRead, W: Write>(
+    input: &mut R,
+    out: &mut W,
+    prompt: &str,
+    default: &str,
+) -> Result<String, String> {
+    write!(out, "{prompt}").map_err(|e| e.to_string())?;
+    out.flush().map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    input.read_line(&mut line).map_err(|e| e.to_string())?;
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        Ok(default.to_string())
+    } else {
+        Ok(trimmed.to_string())
+    }
+}

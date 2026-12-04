@@ -1,0 +1,13 @@
+[package]
+name = "conditor-proto"
+description = "Conditor installer Aqueduct CLASS_INSTALLER = 22 wire protocol, bounded framing, and plan invariants"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+aqueduct = { path = "../../aqueduct" }
+postcard = { version = "1", features = ["use-std"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
