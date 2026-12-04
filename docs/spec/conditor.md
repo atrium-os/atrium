@@ -1,6 +1,6 @@
 # Conditor: Atrium OS Installer & First-Boot OOBE
 
-**Status:** Engineering specification (Wave 1 in progress, 2026-12-04).
+**Status:** Implemented & verified across Waves 1–7 (2026-12-04; bare-metal smoke pending — see §9).
 **Name:** **Conditor** (Latin: *founder / builder of a house or city*). *Conditor founds the machine; Opifex tends its packages.*
 **Components:** `conditord` (privileged live-media daemon), `atrium-install` (jailed Pergola GUI), `atrium-install-tui` (jailed serial/console client), `atrium-oobe` (first-boot setup & TPM/Arca enrollment UI).
 **Related:** [tpm-boot.md](tpm-boot.md) §§3–6, [tessera-encryption.md](tessera-encryption.md) §§1, 7.4, 11, [opifex.md](opifex.md) decision 12, [ostiarius-privsep.md](ostiarius-privsep.md), [vestibulum.md](vestibulum.md) §6.1, [personas.md](personas.md) §6, [homes.md](homes.md) §§5–6, [atrium-zram-v2.md](atrium-zram-v2.md), [atrium-input.md](atrium-input.md), [fast-boot.md](fast-boot.md) §4, [fresco-recovery.md](fresco-recovery.md) §3, [device-assignment.md](device-assignment.md), [atrium-net.md](atrium-net.md), [wifi.md](wifi.md), [x86_64-port.md](x86_64-port.md), [r9700-bare-metal.md](r9700-bare-metal.md), [atrium-visual-language.md](../design/atrium-visual-language.md) §17, [NAMING.md](../NAMING.md).
@@ -417,3 +417,38 @@ All automated VM installer gates run under **Vaahana** (no QEMU) using disposabl
 | **Wave 2** *(Engine, Protocol & TUI)* | `conditor-proto`, `conditord`, `atrium-install-tui`, rc GPU trial latch | Host unit + fuzz tests for `conditor-proto` & GEOM/disk validation; live-USB hard-block & crash-safe 6-stage writer; `etc/rc.d/atrium_gpu_trial`; Vaahana arm64 + amd64 unattended/TUI clean-install gate (`scripts/conditor-tui-vm-gate.sh`). |
 | **Wave 3** *(Widgets, GUI Wizard & Live Media)* | 4 reusable chrome widgets, jailed `atrium-install`, live media image builder | `StepRail`, `HardwareCheckRow`, `PartitionBar`, `RecoveryKeyCard` (token-pure, `< 600` ops, `<= 7` atlas pages, `<= 1` `accent_fill` CTA); 7-step `atrium-install` (`1024×768` & `1280×720`, Light/Dark, "Try Atrium Live"); `scripts/build-conditor-live.sh` with preloaded kmods + Tier-2 shader caches; Vaahana scripted GUI install gate (`scripts/conditor-gui-vm-gate.sh`). |
 | **Wave 4** *(First-Boot OOBE, Dual-Boot, TPM2 & Bare Metal)* | `atrium-oobe`, `ostiarius`/`arcad` recovery-key wiring, dual-boot & rollback hardening | `atrium-oobe` + `ostiarius` `create_with_recovery` + mandatory 6×5 `RecoveryKeyCard` + 15 s trusted GPU confirmation sheet + MS UEFI CA 2011/2023 Secure Boot guidance; Vaahana dual-boot preservation gate, amd64 `swtpm` TPM2 sealed/recovery gate, GPU rollback fault-injection gate; bare-metal UEFI & BIOS/VESA smoke (including R9700). |
+
+---
+
+## 9. As-Built & Verification Log
+
+### 9.1 Shipped Crates & Components (Waves 1–7)
+
+- **IPC & HID foundations:** `aqueduct` `CLASS_INSTALLER = 22` (`aqueduct/src/classes.rs`), `tactus` `Class::Touch` (`0x000d_0004` touchscreen decoding to `Input::Absolute` + Tip Switch).
+- **Universal boot framebuffer & Tier-2 CPU scanout:** `atrium-kmod/bootfb/atrium_bootfb.{h,c}` (EFI GOP → VBE → FDT `simplefb`, 16/24/32 bpp) + `atrium-bootfb-rs` + `frescod/src/bootfb_scanout/`.
+- **Reusable wizard chrome:** `atrium-chrome/src/wizard.rs` (`StepRail`, `HardwareCheckRow`, `PartitionBar`, `RecoveryKeyCard`, plus 5 verified Phosphor icons).
+- **Ostiarius recovery & GPU rollback primitives:** `portcullis/ostiarius/src/{recovery,gpu_trial}.rs` (16-byte Crockford base-32 → 32-byte `HKDF-SHA256` derivation + atomic `gpu-trial.state` latch).
+- **Installer engine & clients:** `conditor/{conditor-proto,conditord,atrium-install,atrium-install-tui}`.
+- **First-boot OOBE & rc latch:** `atrium-oobe/` (3 interactive/rc modes — `--gpu-boot-decide`, `--gpu-trial`, `--first-boot` — plus headless `--first-boot-cli` & `--recover-cli`, and `etc/rc.d/atrium-gpu-trial`).
+- **Live media & Vaahana VM gates:** `scripts/build-live-installer.sh`, `scripts/installer-vm-check.sh`, `scripts/installer-amd64-vm-check.sh`, `scripts/installer-coldboot-vm-check.sh`, and `scripts/installer-tier-n-ui-vm-check.sh`.
+
+### 9.2 Verified Vaahana VM Gates
+
+| Gate Script | Target / Harness | Result | Coverage |
+|---|---|---|---|
+| `scripts/installer-vm-check.sh` | FreeBSD 16 `arm64` HVF | **24/24 PASS** | Live-root hard-block, Guided Erase + offline `tessera-fsck` + atomic ESP staging, Dual-Boot Windows ESP/NTFS bit-for-bit preservation, `gpu-trial.state` crash-rollback, and 6/6 visually inspected `1280×720` PNGs in `scratch/conditor-vm-gate/`. |
+| `scripts/installer-amd64-vm-check.sh` | FreeBSD 16 `amd64` `vaahana x86-sys` | **21/21 PASS** | `--net-restrict` offline NVMe (`nda0`) install, real `swtpm` `/dev/tpm0` `Tier M` + `arcad` vault sealing & 6×5 Crockford recovery, and Legacy BIOS+GPT & BIOS+MBR on-disk layout/bootcode/fsck verification. |
+| `scripts/installer-coldboot-vm-check.sh` | FreeBSD 16 `arm64` HVF | **20/20 PASS** | Live `atrium-install` ↔ real `conditord` IPC screenshots + Steps 4/6/7, `713 MiB` bootable base OS installed onto `atrium-<8hex>` Tessera root, and two autonomous cold-boots with ONLY `target.raw` attached proving Tessera `/` mount and real `/etc/rc.d/atrium-gpu-trial` (`armed → pending` → unconfirmed reboot → `reverted` + `FRESCOD_SCANOUT=bootfb`). |
+| `scripts/installer-tier-n-ui-vm-check.sh` | FreeBSD 16 `arm64` HVF | **13/13 PASS** | Tier N (no-TPM) live OOBE/`arcad` sealing (`machine.key` `0600`, `user.tpm=absent`, `ARCAHDR3`, 6×5 Crockford recovery, anti-downgrade fail-closed `Refused(7)`), live Tier N OOBE Step 1 (`oobe-tier-n-step1.png`), and interactive `FRESCOD_INPUT_SOCK` Light→Dark toggle + Step 1→2→3 navigation (`4/4` `1280×720` PNGs in `scratch/conditor-tier-n-ui-gate/`). |
+
+### 9.3 Tier N (No-TPM) Behavior Summary
+
+- Hardware without a usable TPM 2.0 (`TpmTier::N`) installs cleanly with zero artificial blockers.
+- `atrium-install` and `atrium-oobe` display honest `warning_fg` Tier N notices (never claiming PCR sealing; the `atrium-oobe` footer explicitly reports `passcode + recovery key` instead of `sealed to target PCRs`).
+- `arcad` retains `machine.key` and wraps user vaults with Argon2id + the mandatory 6×5 Crockford base-32 recovery key, recommending adding a FIDO2 security key in Curia.
+- **Anti-downgrade fail-closed:** If TPM-enrolled state (`machine.tpm`) already exists on disk and `/dev/tpm0` is absent or unavailable, `arcad` refuses to silently downgrade to Tier N.
+
+### 9.4 Remaining Bare-Metal-Only Checks
+
+- Physical R9700 UEFI + TPM 2.0 + `atrium_gpu_amd` 15 s trusted GPU trial smoke.
+- Physical Legacy BIOS / VESA `vt_vbefb` boot smoke.
