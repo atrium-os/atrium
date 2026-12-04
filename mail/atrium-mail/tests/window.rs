@@ -133,7 +133,7 @@ fn list_and_read() {
     let p = mail.take_print().unwrap();
     assert_eq!((p.subject.as_str(), p.text.as_str()), ("Lunch on Friday?", "Shall we try the new place?"));
     assert!(p.head.starts_with("From: Lena <lena@partner.example>\nTo: Priya"), "{:?}", p.head);
-    assert!(texts(&app).iter().any(|x| x == "Print"), "the reader has a Print button");
+    assert!(texts(&app).iter().any(|x| x == &pergola::widgets::phosphor::PRINTER.to_string()), "HeaderBar has a Print icon button");
     assert!(mail.key(&key("k"), None));
     let r = mail.ui.get_cloned().reading.unwrap();
     assert_eq!(r.subject, "This week");
@@ -463,7 +463,11 @@ fn archive_delete_and_undo_from_the_keyboard() {
     assert_eq!(engine.store.ops_pending().unwrap(), 1);
     app.tick();
     let t = texts(&app);
-    assert!(t.iter().any(|x| x == "Archive") && t.iter().any(|x| x == "e") && t.iter().any(|x| x == "#"), "{t:?}");
+    assert!(
+        t.iter().any(|x| x == &pergola::widgets::phosphor::ARCHIVE.to_string())
+            && t.iter().any(|x| x == &pergola::widgets::phosphor::TRASH.to_string()),
+        "{t:?}"
+    );
 
     // e: archived, the next one opens in its place, Undo offered.
     assert!(mail.key(&key("e"), None));
@@ -1503,7 +1507,7 @@ fn the_command_palette() {
     typed("qqq");
     assert!(mail.palette_shown().is_empty());
     app.tick();
-    assert!(texts(&app).iter().any(|x| x == "Nothing matches"));
+    assert!(texts(&app).iter().any(|x| x == "No matching commands"));
     assert!(mail.key(&press(Key::Escape), None));
     assert!(mail.ui.get_cloned().palette.is_none());
     assert_eq!(mail.ui.get_cloned().quick, 0);
@@ -1639,7 +1643,12 @@ fn wide_medium_and_narrow_windows() {
     assert!(mail.key(&key("j"), None));
     app.tick();
     let t = texts(&app);
-    assert!(t.iter().any(|x| x == "‹ Back") && t.iter().any(|x| x == "Archive") && !t.iter().any(|x| x == "Forward"), "{t:?}");
+    assert!(
+        t.iter().any(|x| x == "‹ Back")
+            && t.iter().any(|x| x == &pergola::widgets::phosphor::ARCHIVE.to_string())
+            && !t.iter().any(|x| x == &pergola::widgets::phosphor::ARROW_BEND_UP_RIGHT.to_string()),
+        "{t:?}"
+    );
     // Back (Escape): the list again, the row still chosen; j reads the next.
     assert!(mail.key(&esc, None));
     let ui = mail.ui.get_cloned();
@@ -1765,7 +1774,7 @@ fn jmap_send_status_words_stay_distinct_and_held_has_no_retry() {
         let mut app = App::new_with_flag(view, dirty);
         app.tick();
         assert!(texts(&app).contains(&"Send status".into()));
-        let at = Point::new(48.0, 800.0 - 8.0 - 1.5 * place_h());
+        let at = Point::new(48.0, 800.0 - atrium_chrome::STATUS_BAR_H - 8.0 - 1.5 * place_h());
         app.handle_event(Event::PointerDown { at });
         app.handle_event(Event::PointerUp { at });
         app.tick();

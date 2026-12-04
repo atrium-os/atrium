@@ -322,7 +322,7 @@ struct SettingsWin {
 }
 
 fn settings_window(engine: &Rc<Engine>, embeds: Option<&Rc<std::cell::RefCell<pergola::embed::Embeds>>>) -> std::io::Result<SettingsWin> {
-    let mut win = Window::open(&WindowDesc::new("Mail settings", SizeSpec::Fixed(1040, 720)))?;
+    let mut win = Window::open(&WindowDesc::new("Mail Settings", SizeSpec::Fixed(1040, 720)))?;
     if let Some(e) = embeds {
         win.set_slot_binder(pergola::embed::Embeds::binder(e));
     }
@@ -447,7 +447,7 @@ fn main() {
     let loads = loader();
     let incoming = links();
 
-    let mut win = match Window::open(&WindowDesc::new("Mail", SizeSpec::Fixed(1280, 800))) {
+    let mut win = match Window::open(&WindowDesc::new("Mail", SizeSpec::Fixed(1280, 720))) {
         Ok(w) => w,
         Err(e) => {
             eprintln!("atrium-mail: frescod: {e}");

@@ -5,6 +5,7 @@
 
 use atrium_types::{Detected, Family};
 use mail_schema::{Attachment, Which};
+use pergola::widgets::phosphor;
 
 /// One attachment, as the strip shows it.
 #[derive(Debug, Clone, PartialEq)]
@@ -38,27 +39,6 @@ pub enum Look {
     No(String),
 }
 
-/// Phosphor codepoints for the families.
-pub mod ph {
-    pub use pergola::widgets::phosphor::*;
-    pub const FILE: char = '\u{e230}';
-    pub const FILE_TEXT: char = '\u{e23a}';
-    pub const FILM_STRIP: char = '\u{e792}';
-    pub const LINK: char = '\u{e2e2}';
-    pub const GLOBE: char = '\u{e288}';
-    pub const TABLE: char = '\u{e476}';
-    pub const PRESENTATION: char = '\u{e654}';
-    pub const ENVELOPE: char = '\u{e214}';
-    pub const WARNING: char = '\u{e4e0}';
-    pub const TRAY: char = '\u{e4aa}';
-    pub const PAPER_PLANE_TILT: char = '\u{e398}';
-    pub const NOTE_PENCIL: char = '\u{e34c}';
-    pub const ARCHIVE: char = '\u{e00c}';
-    pub const WARNING_OCTAGON: char = '\u{e4e4}';
-    pub const STAR: char = '\u{e46a}';
-    pub const PAPERCLIP: char = '\u{e39a}';
-}
-
 /// The pictures the document worker decodes.
 const PICTURES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp", "image/svg+xml"];
 
@@ -69,20 +49,20 @@ pub fn size_words(n: u64) -> String {
 
 fn icon(d: &Detected, mime: Option<&str>) -> char {
     if mime == Some("application/pdf") {
-        return ph::FILE_PDF;
+        return phosphor::FILE_PDF;
     }
     match d.family() {
-        Some(Family::Image) => ph::IMAGE,
-        Some(Family::Audio) => ph::MUSIC_NOTE_SIMPLE,
-        Some(Family::Video) => ph::FILM_STRIP,
-        Some(Family::Archive | Family::Bundle) => ph::PACKAGE,
-        Some(Family::Program) => ph::TERMINAL_WINDOW,
-        Some(Family::Link) => ph::LINK,
-        Some(Family::WebPage) => ph::GLOBE,
-        Some(Family::Spreadsheet) => ph::TABLE,
-        Some(Family::Presentation) => ph::PRESENTATION,
-        Some(Family::Text | Family::Document) => ph::FILE_TEXT,
-        None => ph::FILE,
+        Some(Family::Image) => phosphor::IMAGE,
+        Some(Family::Audio) => phosphor::MUSIC_NOTE_SIMPLE,
+        Some(Family::Video) => phosphor::FILM_STRIP,
+        Some(Family::Archive | Family::Bundle) => phosphor::PACKAGE,
+        Some(Family::Program) => phosphor::TERMINAL_WINDOW,
+        Some(Family::Link) => phosphor::LINK,
+        Some(Family::WebPage) => phosphor::GLOBE,
+        Some(Family::Spreadsheet) => phosphor::TABLE,
+        Some(Family::Presentation) => phosphor::PRESENTATION,
+        Some(Family::Text | Family::Document) => phosphor::FILE_TEXT,
+        None => phosphor::FILE,
     }
 }
 
@@ -96,7 +76,7 @@ pub fn file(a: &Attachment) -> File {
             name: a.name.clone(),
             size: a.size,
             words: format!("Email message · {size}"),
-            icon: ph::ENVELOPE,
+            icon: phosphor::ENVELOPE,
             warn: None,
             can_open: false,
             mime: None,
@@ -233,7 +213,7 @@ mod tests {
     #[test]
     fn the_bytes_decide() {
         let f = file(&att("report.pdf", b"%PDF-1.7\n"));
-        assert_eq!((f.words.as_str(), f.can_open, f.icon, &f.look), ("PDF document · 9 bytes", true, ph::FILE_PDF, &Look::Viewer { role: "pdf-viewer", mime: "application/pdf" }));
+        assert_eq!((f.words.as_str(), f.can_open, f.icon, &f.look), ("PDF document · 9 bytes", true, phosphor::FILE_PDF, &Look::Viewer { role: "pdf-viewer", mime: "application/pdf" }));
         assert!(f.warn.is_none());
         // "invoice.pdf" that is a zip: shown as what it is, never opened.
         let f = file(&att("invoice.pdf", b"PK\x03\x04script"));
@@ -241,7 +221,7 @@ mod tests {
         assert!(f.warn.as_deref().is_some_and(|w| w.contains("PDF")), "{:?}", f.warn);
         // A program, whatever it is called.
         let f = file(&att("photo.jpg", b"MZ\x90\x00"));
-        assert!(!f.can_open && f.icon == ph::TERMINAL_WINDOW);
+        assert!(!f.can_open && f.icon == phosphor::TERMINAL_WINDOW);
         assert!(matches!(f.look, Look::No(_)));
         let f = file(&att("notes.txt", b"hello\n"));
         assert_eq!((f.can_open, &f.look), (true, &Look::Text));

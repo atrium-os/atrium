@@ -214,9 +214,11 @@ name = "arcad"
 version = "0.1.0"
 dependencies = [
  "arca-store",
+ "atrium-tpm",
  "chacha20poly1305",
  "ed25519-dalek",
  "getrandom 0.2.17",
+ "hkdf",
  "libc",
  "p256",
  "portcullis-peer",
@@ -259,6 +261,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8cf2bce30dfe09ef0bfaef228b9d414faaf7e563035494d7fe092dba54b300f4"
 dependencies = [
  "critical-section",
+]
+
+[[package]]
+name = "atrium-chrome"
+version = "0.1.0"
+dependencies = [
+ "pergola",
 ]
 
 [[package]]
@@ -316,6 +325,7 @@ dependencies = [
  "arca-courierd",
  "arca-store",
  "arcad",
+ "atrium-chrome",
  "atrium-links",
  "atrium-open",
  "atrium-storage",
@@ -375,6 +385,20 @@ dependencies = [
 [[package]]
 name = "atrium-storage"
 version = "0.1.0"
+
+[[package]]
+name = "atrium-tpm"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "getrandom 0.2.17",
+ "hmac",
+ "libc",
+ "p256",
+ "sha2 0.10.9",
+ "subtle",
+ "zeroize",
+]
 
 [[package]]
 name = "atrium-types"
@@ -2426,6 +2450,16 @@ name = "officina-core"
 version = "0.1.0"
 
 [[package]]
+name = "officina-diagram"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide 0.8.9",
+ "officina-core",
+ "officina-shapes",
+ "officina-text",
+]
+
+[[package]]
 name = "officina-draw"
 version = "0.1.0"
 dependencies = [
@@ -2450,6 +2484,7 @@ dependencies = [
  "folium-font",
  "folium-syntax",
  "navigator-image",
+ "officina-diagram",
  "officina-draw",
  "officina-slides",
  "officina-text",
@@ -2473,6 +2508,7 @@ name = "officina-slides"
 version = "0.1.0"
 dependencies = [
  "officina-core",
+ "officina-diagram",
  "officina-shapes",
  "officina-text",
 ]
@@ -2679,6 +2715,7 @@ dependencies = [
 name = "pergola-richtext"
 version = "0.1.0"
 dependencies = [
+ "fresco-protocol",
  "navigator-image",
  "officina-core",
  "officina-shapes",

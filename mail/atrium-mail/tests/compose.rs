@@ -61,7 +61,20 @@ fn compose_send_undo() {
     let mut app = App::new_with_flag(ComposeView::new(k.clone(), (760.0, 640.0)), dirty);
     app.tick();
     let t = texts(&app);
-    for s in ["New message", "Send", "Send later", "Discard", "From", "Priya Raman <priya@example.org>  ⌄", "To", "Cc", "Subject", "Priya"] {
+    for s in [
+        "New message",
+        "Send",
+        &pergola::widgets::phosphor::CLOCK.to_string(),
+        &pergola::widgets::phosphor::TRASH.to_string(),
+        "Rich",
+        "Plain",
+        "From",
+        "Priya Raman <priya@example.org>  ⌄",
+        "To",
+        "Cc",
+        "Subject",
+        "Priya",
+    ] {
         assert!(t.iter().any(|x| x == s), "{s:?} not drawn: {t:?}");
     }
     // Fill the fields; type in the text (a press puts the caret there).
@@ -146,8 +159,8 @@ fn compose_send_undo() {
     assert!(t.iter().any(|x| x == "Bcc"), "Bcc shown when the link fills it");
     assert_eq!(k.draft().bcc[0].addr, "spy@x.example");
     assert_eq!(k.title(), "Hello");
-    // Remind me if nobody replies: pressed once, three days.
-    assert!(texts(&app).iter().any(|x| x == "Remind me"));
+    // Remind me if nobody replies: icon toggle in HeaderBar, active badge in StatusBar.
+    assert!(texts(&app).iter().any(|x| x == &pergola::widgets::phosphor::CLOCK_COUNTDOWN.to_string()));
     k.ui.set(atrium_mail::compose::ComposeUi { follow_up: Some(3), ..k.ui.get_cloned() });
     app.tick();
     assert!(texts(&app).iter().any(|x| x == "Remind if no reply: 3 days"));
@@ -192,8 +205,18 @@ fn rich_text() {
     let mut app = App::new_with_flag(ComposeView::new(k.clone(), (760.0, 640.0)), dirty);
     app.tick();
     let t = texts(&app);
-    for s in ["B", "I", "U", "• List", "Plain text"] {
-        assert!(t.iter().any(|x| x == s), "{s:?} not drawn: {t:?}");
+    use pergola::widgets::phosphor;
+    for s in [
+        phosphor::TEXT_B.to_string(),
+        phosphor::TEXT_ITALIC.to_string(),
+        phosphor::TEXT_UNDERLINE.to_string(),
+        phosphor::TEXT_STRIKETHROUGH.to_string(),
+        phosphor::LIST_BULLETS.to_string(),
+        phosphor::LIST_NUMBERS.to_string(),
+        "Rich".to_string(),
+        "Plain".to_string(),
+    ] {
+        assert!(t.iter().any(|x| x == &s), "{s:?} not drawn: {t:?}");
     }
     assert!(app.tree().iter().any(|(_, n)| matches!(n, Node::Glyphs { .. })), "the text is drawn by the rich editor");
     // Type, then bold the next words, then a list.
@@ -446,7 +469,7 @@ fn sign_through_sigillum() {
     *k.signer.borrow_mut() = Some(atrium_mail::signing::through_sigillum(&socket));
     let mut app = App::new_with_flag(ComposeView::new(k.clone(), (900.0, 640.0)), dirty);
     app.tick();
-    assert!(texts(&app).iter().any(|x| x == "Sign"));
+    assert!(texts(&app).iter().any(|x| x == &pergola::widgets::phosphor::SHIELD_CHECK.to_string()));
     k.ui.set(atrium_mail::compose::ComposeUi { sign: true, ..k.ui.get_cloned() });
     k.to.set(TextEdit::new("ada@example.org"));
     k.subject.set(TextEdit::new("Signed"));

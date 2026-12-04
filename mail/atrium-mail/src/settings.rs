@@ -10,15 +10,16 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::mpsc;
 
+use atrium_chrome::{AppMark, HeaderBar, PrimaryCta, HEADER_BAR_H};
 use mail_engine::prefs::Prefs;
 use mail_engine::Engine;
 use mail_store::{AccountConfig, AccountId, Identity, Protocol, Reached};
 use pergola::geom::Rect;
 use pergola::node::Node;
 use pergola::text_edit::TextEdit;
-use pergola::theme::{font, size::em, type_size, Weight};
+use pergola::theme::{font, radius, size::em, stroke, type_size, Weight};
 use pergola::view::{Ctx, View};
-use pergola::widgets::{CredentialField, CredentialState, TextField};
+use pergola::widgets::{phosphor, CredentialField, CredentialState, TextField};
 use pergola::{Color, Mutable, TextStyle};
 
 /// An account's row.
@@ -1197,39 +1198,85 @@ fn para(ctx: &mut Ctx, x: f32, y: f32, w: f32, s: &str, size: f32, color: Color)
     lines.len() as f32 * lh
 }
 
-/// A button whose right edge is at `right` (or left edge at `left`);
-/// returns its rect.
-fn button(ctx: &mut Ctx, x: f32, cy: f32, label: &str, primary: bool, enabled: bool, on: impl Fn() + 'static) -> Rect {
+/// A button at `(x, cy)` (body actions use `accent_bg` + `accent_fg` when
+/// emphasized so the window keeps a single `accent_fill` CTA in `HeaderBar`).
+fn button(ctx: &mut Ctx, x: f32, cy: f32, label: &str, emphasized: bool, enabled: bool, on: impl Fn() + 'static) -> Rect {
     let t = ctx.theme;
     let w = measure(label, type_size::SM, Weight::Medium) + em(24.0);
     let r = Rect::new(x, cy - em(14.0), w, em(28.0));
-    let fill = if primary && enabled { t.accent_fg() } else { t.bg_window() };
-    let id = ctx.push(Node::Rect { rect: r, fill, radius: 5.0 });
+    let edge_fill = if !enabled {
+        t.border_default()
+    } else if emphasized {
+        t.accent_mark()
+    } else {
+        t.border_strong()
+    };
+    let id = ctx.push(Node::Rect { rect: r, fill: edge_fill, radius: radius::SM });
+    let base_fill = if !enabled {
+        t.bg_surface()
+    } else if emphasized {
+        t.accent_bg()
+    } else {
+        t.bg_elevated()
+    };
+    let fill = if enabled && ctx.is_pressed(id) {
+        t.state_pressed().over(base_fill)
+    } else if enabled && ctx.is_hovered(id) {
+        t.state_hover().over(base_fill)
+    } else {
+        base_fill
+    };
+    ctx.add(Node::Rect {
+        rect: Rect::new(
+            r.x() + stroke::DEFAULT,
+            r.y() + stroke::DEFAULT,
+            (r.w() - 2.0 * stroke::DEFAULT).max(1.0),
+            (r.h() - 2.0 * stroke::DEFAULT).max(1.0),
+        ),
+        fill,
+        radius: (radius::SM - stroke::DEFAULT).max(0.0),
+    });
     if enabled {
-        if ctx.is_hovered(id) && !primary {
-            if let Some(Node::Rect { fill, .. }) = ctx.tree.get_mut(id) {
-                *fill = t.state_hover();
-            }
-        }
         ctx.on_click(id, on);
     }
-    let c = if !enabled { t.text_tertiary() } else if primary { t.bg_canvas() } else { t.text_primary() };
+    let c = if !enabled {
+        t.text_disabled()
+    } else if emphasized {
+        t.accent_fg()
+    } else {
+        t.text_primary()
+    };
     text(ctx, x + em(12.0), cy, label, type_size::SM, Weight::Medium, c);
     ctx.pop();
     r
 }
 
-/// A switch with its label: `on` drawn filled.
+/// A switch with its label: `on` uses `accent_bg` + `accent_mark` edge + `accent_mark` thumb.
 fn switch(ctx: &mut Ctx, x: f32, cy: f32, label: &str, on: bool, f: impl Fn() + 'static) {
     let t = ctx.theme;
     let lw = measure(label, type_size::MD, Weight::Regular);
     let sw = em(34.0);
+    let sh = em(18.0);
     let r = Rect::new(x, cy - em(12.0), sw + em(12.0) + lw, em(24.0));
-    let id = ctx.push(Node::Rect { rect: r, fill: Color::TRANSPARENT, radius: 5.0 });
+    let id = ctx.push(Node::Rect { rect: r, fill: Color::TRANSPARENT, radius: radius::SM });
     ctx.on_click(id, f);
-    ctx.add(Node::Rect { rect: Rect::new(x, cy - em(9.0), sw, em(18.0)), fill: if on { t.accent_fg() } else { t.border_default() }, radius: em(9.0) });
+    let track = Rect::new(x, cy - sh / 2.0, sw, sh);
+    let edge = if on { t.accent_mark() } else { t.border_control() };
+    let inside = if on { t.accent_bg() } else { t.bg_canvas() };
+    let thumb = if on { t.accent_mark() } else { t.border_control() };
+    ctx.add(Node::Rect { rect: track, fill: edge, radius: sh / 2.0 });
+    ctx.add(Node::Rect {
+        rect: Rect::new(
+            track.x() + stroke::DEFAULT,
+            track.y() + stroke::DEFAULT,
+            (track.w() - 2.0 * stroke::DEFAULT).max(1.0),
+            (track.h() - 2.0 * stroke::DEFAULT).max(1.0),
+        ),
+        fill: inside,
+        radius: (sh / 2.0 - stroke::DEFAULT).max(0.0),
+    });
     let kx = if on { x + sw - em(16.0) } else { x + em(2.0) };
-    ctx.add(Node::Rect { rect: Rect::new(kx, cy - em(7.0), em(14.0), em(14.0)), fill: t.bg_canvas(), radius: em(7.0) });
+    ctx.add(Node::Rect { rect: Rect::new(kx, cy - em(7.0), em(14.0), em(14.0)), fill: thumb, radius: em(7.0) });
     text(ctx, x + sw + em(12.0), cy, label, type_size::MD, Weight::Regular, t.text_primary());
     ctx.pop();
 }
@@ -1283,13 +1330,17 @@ impl View for SettingsView {
         let background = ctx.add(Node::Rect { rect: Rect::new(0.0, 0.0, w, h), fill: t.bg_canvas(), radius: 0.0 });
         // Register the shared anchor before a button press opens a system sheet.
         ctx.slot(background, SYSTEM_SHEET_SLOT);
-        let head = em(48.0);
-        ctx.add(Node::Rect { rect: Rect::new(0.0, 0.0, w, head), fill: t.bg_window(), radius: 0.0 });
-        ctx.add(Node::Rect { rect: Rect::new(0.0, head - 1.0, w, 1.0), fill: t.border_default(), radius: 0.0 });
-        text(ctx, 20.0, head / 2.0, "Mail settings", type_size::LG, Weight::Semibold, t.text_primary());
-        let s = self.s.clone();
-        let dw = measure("Done", type_size::SM, Weight::Medium) + em(24.0);
-        button(ctx, w - 16.0 - dw, head / 2.0, "Done", true, true, move || s.close());
+        let head = HEADER_BAR_H;
+        let ui_done = self.s.ui.clone();
+        HeaderBar::new(w)
+            .app_mark(AppMark::new(phosphor::GEAR, "Mail Settings"))
+            .title("Mail Settings", false)
+            .primary_cta(PrimaryCta::new("Done", None, move || {
+                let mut u = ui_done.get_cloned();
+                u.closed = true;
+                ui_done.set(u);
+            }))
+            .render(ctx);
         let content = pergola::view::Draw(|ctx: &mut Ctx| {
             let g = ctx.push(Node::stack(pergola::geom::Axis::Vertical, Rect::new(0.0, 0.0, w, 0.0), 0.0));
             ctx.set_flex(g, pergola::layout::FlexStyle { free: true, ..pergola::layout::FlexStyle::default() });

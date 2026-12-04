@@ -27,6 +27,7 @@ legacy-smime-integration = ["mail-smime/legacy-receive-prototype"]
 [dependencies]
 mail-office-copy = { path = "../mail-office-copy", default-features = false }
 pergola = { path = "../../pergola" }
+atrium-chrome = { path = "../../atrium-chrome" }
 fresco-client = { path = "../../fresco-client" }
 mail-engine = { path = "../mail-engine" }
 mail-smime = { path = "../mail-smime" }

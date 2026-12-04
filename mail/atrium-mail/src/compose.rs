@@ -10,6 +10,10 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use atrium_chrome::{
+    palette_trigger_hit, AppMark, CapsuleTab, CommandPalette, CommandPaletteState, HeaderBar,
+    PaletteEntry, PrimaryCta, QuickAccessBar, QuickAction, StatusBar, HEADER_BAR_H, STATUS_BAR_H,
+};
 use mail_compose::{Draft, Mailbox};
 use mail_engine::compose::Compose;
 use mail_engine::send::When;
@@ -19,9 +23,11 @@ use pergola::geom::{Point, Rect};
 use pergola::interaction::DragPhase;
 use pergola::node::Node;
 use pergola::text_edit::{KeyOutcome, TextEdit};
-use pergola::theme::{font, size::em, type_size, Weight};
+use pergola::theme::{font, radius, size::em, space, stroke, type_size, Weight};
 use pergola::view::{Ctx, View};
-use pergola::widgets::{ScrollState, TextField};
+use pergola::widgets::{
+    phosphor, Button, Divider, ScrollState, SegmentItem, Segmented, TextField,
+};
 use pergola_richtext::Editor;
 
 use crate::rich;
@@ -40,14 +46,47 @@ impl<T: Clone + 'static> Update<T> for Mutable<T> {
     }
 }
 
-/// The formatting buttons of rich mode.
+/// The formatting buttons of rich mode (matching `rich.rs`'s HTML profile).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
     Bold,
     Italic,
     Underline,
+    Strike,
+    Heading,
+    Quote,
     Bullets,
     Numbers,
+}
+
+/// Active formatting state at the rich-text caret.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ActiveFormats {
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
+    pub heading: bool,
+    pub quote: bool,
+    pub bullets: bool,
+    pub numbers: bool,
+}
+
+/// Thread-safe actions queued from `HeaderBar` / `StatusBar` callbacks and
+/// drained synchronously on the UI thread (preserving hardware activation tokens).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ComposeChromeAct {
+    Send(Option<[u8; 16]>),
+    ToggleLater,
+    Discard,
+    CycleRemind,
+    ToggleEncrypt,
+    ToggleSign,
+    Attach,
+    OpenPalette,
+    Format(Format),
+    ToggleLinkBar,
+    ApplyLink,
 }
 
 /// How a compose window ended.
@@ -262,6 +301,15 @@ pub struct Composer {
     pub signer: Rc<RefCell<Option<SignWith>>>,
     /// The suggestions showing, as last drawn.
     pub completing: Rc<RefCell<Completing>>,
+    /// Atrium Command Palette state (`Ctrl+K` and `Ctrl+Shift+P`), wired to `dirty`.
+    pub palette_state: CommandPaletteState,
+    /// `CapsuleTabs` active index (`0 = Rich`, `1 = Plain`), wired to `dirty`.
+    mode_tab: Mutable<usize>,
+    /// Inline link editor bar visibility and URL text, wired to `dirty`.
+    link_open: Mutable<bool>,
+    link_url: Mutable<TextEdit>,
+    /// Pending actions from `HeaderBar` `Send + Sync` callbacks, wired to `dirty`.
+    chrome_acts: Mutable<Vec<ComposeChromeAct>>,
 }
 
 /// Makes a signer for a From address: the token's certificate and a
@@ -284,6 +332,7 @@ impl Composer {
         if c.identity >= froms.len() {
             froms.push(if d.from.name.is_empty() { d.from.addr.clone() } else { format!("{} <{}>", d.from.name, d.from.addr) });
         }
+        let palette_state = CommandPaletteState::with_dirty(dirty.clone());
         let ui = Mutable::with_dirty(
             ComposeUi { account: c.account, identity: c.identity, froms, draft_id, notes: c.notes.clone(), show_bcc: !d.bcc.is_empty(), ..ComposeUi::default() },
             dirty,
@@ -300,6 +349,11 @@ impl Composer {
                 e.set_text(&d.text);
                 e
             }),
+            mode_tab: ui.sibling(0),
+            link_open: ui.sibling(false),
+            link_url: ui.sibling(TextEdit::new("")),
+            chrome_acts: ui.sibling(Vec::new()),
+            palette_state,
             ui,
             engine,
             base: Rc::new(RefCell::new(d.clone())),
@@ -321,6 +375,7 @@ impl Composer {
             None if RICH_BY_DEFAULT => k.rich_from(rich::from_text(&d.text)),
             None => k.fold_quote(),
         }
+        k.mode_tab.set(if k.is_rich() { 0 } else { 1 });
         *k.saved.borrow_mut() = (k.draft(), t);
         k
     }
@@ -374,6 +429,7 @@ impl Composer {
 
     /// Whether the app should open the picker now (once per press).
     pub fn take_attach_ask(&self) -> bool {
+        self.drain_chrome_acts();
         let ui = self.ui.get_cloned();
         if !ui.want_attach {
             return false;
@@ -441,10 +497,36 @@ impl Composer {
             self.body.set(b);
             self.fold_quote();
         }
+        self.mode_tab.set(if on { 0 } else { 1 });
+        if !on {
+            self.link_open.set(false);
+        }
         self.ui.update(|u| u.status = None);
     }
 
-    /// A formatting button in rich mode: bold, italic, underline, a list.
+    /// Active formatting attributes at the rich-text caret.
+    pub fn active_formats(&self) -> ActiveFormats {
+        let r = self.rich.borrow();
+        let Some(r) = r.as_ref() else {
+            return ActiveFormats::default();
+        };
+        let e = r.editor.borrow();
+        let cf = e.format_at_caret();
+        let pf = e.para_format_at_caret();
+        ActiveFormats {
+            bold: cf.bold,
+            italic: cf.italic,
+            underline: cf.underline,
+            strike: cf.strike,
+            heading: pf.outline_level.is_some(),
+            quote: pf.list.is_none() && pf.outline_level.is_none() && pf.indent_start == rich::QUOTE_INDENT,
+            bullets: pf.list.is_some_and(|l| l.kind == officina_text::model::ListKind::Bullet),
+            numbers: pf.list.is_some_and(|l| l.kind == officina_text::model::ListKind::Numbered),
+        }
+    }
+
+    /// A formatting button in rich mode: bold, italic, underline, strike,
+    /// heading, quote, or list.
     pub fn format(&self, f: Format) {
         let r = self.rich.borrow();
         let Some(r) = r.as_ref() else { return };
@@ -454,11 +536,94 @@ impl Composer {
                 Format::Bold => e.toggle(pergola_richtext::editor::Toggle::Bold),
                 Format::Italic => e.toggle(pergola_richtext::editor::Toggle::Italic),
                 Format::Underline => e.toggle(pergola_richtext::editor::Toggle::Underline),
+                Format::Strike => e.toggle(pergola_richtext::editor::Toggle::Strike),
+                Format::Heading => {
+                    let is_heading = e.para_format_at_caret().outline_level.is_some();
+                    let style = if is_heading {
+                        0
+                    } else {
+                        e.doc.styles.by_name("Heading 1").unwrap_or(0)
+                    };
+                    e.set_paragraphs("Heading", Some(style), |_| {});
+                }
+                Format::Quote => {
+                    let is_quote = e.para_format_at_caret().indent_start == rich::QUOTE_INDENT;
+                    let indent = if is_quote { 0 } else { rich::QUOTE_INDENT };
+                    e.set_paragraphs("Quote", None, move |p| p.indent_start = Some(indent));
+                }
                 Format::Bullets => e.toggle_list(officina_text::model::ListKind::Bullet),
                 Format::Numbers => e.toggle_list(officina_text::model::ListKind::Numbered),
             }
         }
         r.rev.set(r.rev.get() + 1);
+    }
+
+    /// Insert or apply a hyperlink in rich mode.
+    pub fn insert_link(&self, url: &str) -> bool {
+        let url = url.trim();
+        if url.is_empty() {
+            return false;
+        }
+        let r = self.rich.borrow();
+        let Some(r) = r.as_ref() else { return false };
+        let ok = {
+            let mut e = r.editor.borrow_mut();
+            e.set_link(url, None)
+        };
+        if ok {
+            r.rev.set(r.rev.get() + 1);
+        }
+        ok
+    }
+
+    fn act_cb(&self, act: ComposeChromeAct) -> impl Fn() + Send + Sync + 'static {
+        let acts = self.chrome_acts.clone();
+        move || {
+            let mut q = acts.get_cloned();
+            q.push(act.clone());
+            acts.set(q);
+        }
+    }
+
+    pub fn drain_chrome_acts(&self) {
+        let pending = self.chrome_acts.get_cloned();
+        if pending.is_empty() {
+            return;
+        }
+        self.chrome_acts.set(Vec::new());
+        for act in pending {
+            match act {
+                ComposeChromeAct::Send(activation) => {
+                    self.send(activation, None);
+                }
+                ComposeChromeAct::ToggleLater => self.ui.update(|u| u.later = !u.later),
+                ComposeChromeAct::Discard => self.discard(),
+                ComposeChromeAct::CycleRemind => self.ui.update(|u| {
+                    u.follow_up = match u.follow_up {
+                        None => Some(3),
+                        Some(3) => Some(7),
+                        _ => None,
+                    };
+                }),
+                ComposeChromeAct::ToggleEncrypt => self.toggle_encrypt(),
+                ComposeChromeAct::ToggleSign => self.ui.update(|u| u.sign = !u.sign),
+                ComposeChromeAct::Attach => self.ask_attach(),
+                ComposeChromeAct::OpenPalette => self.open_palette(),
+                ComposeChromeAct::Format(f) => self.format(f),
+                ComposeChromeAct::ToggleLinkBar => {
+                    let next = !self.link_open.get();
+                    if next {
+                        self.link_url.set(TextEdit::new("https://"));
+                    }
+                    self.link_open.set(next);
+                }
+                ComposeChromeAct::ApplyLink => {
+                    let url = self.link_url.get_cloned();
+                    self.insert_link(url.text());
+                    self.link_open.set(false);
+                }
+            }
+        }
     }
 
     /// What the window holds now.
@@ -519,6 +684,7 @@ impl Composer {
 
     /// Every few seconds: save.
     pub fn tick(&self) {
+        self.drain_chrome_acts();
         self.save(false);
     }
 
@@ -595,6 +761,18 @@ impl Composer {
         }
     }
 
+    pub fn open_palette(&self) {
+        self.palette_state.open();
+        self.ui.update(|u| u.palette = Some(crate::palette::Palette::default()));
+    }
+
+    pub fn close_palette(&self) {
+        self.palette_state.close();
+        if self.ui.get_cloned().palette.is_some() {
+            self.ui.update(|u| u.palette = None);
+        }
+    }
+
     /// What the palette offers in a compose window.
     pub fn palette_entries(&self) -> Vec<crate::palette::Entry> {
         use crate::palette::{Cmd, Entry};
@@ -614,20 +792,35 @@ impl Composer {
         v
     }
 
+    /// Entries formatted for [`atrium_chrome::CommandPalette`].
+    pub fn chrome_palette_entries(&self) -> Vec<PaletteEntry<crate::palette::Cmd>> {
+        self.palette_entries()
+            .into_iter()
+            .map(|e| {
+                let mut pe = PaletteEntry::new(e.label, e.cmd).category("Compose");
+                if !e.key.is_empty() {
+                    pe = pe.shortcut(e.key);
+                }
+                pe
+            })
+            .collect()
+    }
+
     pub fn palette_shown(&self) -> Vec<crate::palette::Entry> {
-        let q = self.ui.get_cloned().palette.map(|p| p.query).unwrap_or_default();
+        let q = if self.palette_state.is_open() {
+            self.palette_state.query.get_cloned().text().to_string()
+        } else {
+            self.ui.get_cloned().palette.map(|p| p.query).unwrap_or_default()
+        };
         let mut v = crate::palette::filter(&self.palette_entries(), &q);
         v.truncate(crate::palette::SHOWN_MAX);
         v
     }
 
-    /// Do shown entry `i` (Send needs the press's `activation`) and close
-    /// the palette.
-    pub fn palette_run(&self, i: usize, activation: Option<[u8; 16]>) {
+    /// Execute a command from the palette (`Send` needs the press's `activation`).
+    pub fn run_cmd(&self, cmd: crate::palette::Cmd, activation: Option<[u8; 16]>) {
         use crate::palette::Cmd;
-        let Some(e) = self.palette_shown().into_iter().nth(i) else { return };
-        self.ui.update(|u| u.palette = None);
-        match e.cmd {
+        match cmd {
             Cmd::Send => {
                 self.send(activation, None);
             }
@@ -639,6 +832,14 @@ impl Composer {
             Cmd::Discard => self.discard(),
             _ => {}
         }
+    }
+
+    /// Do shown entry `i` (Send needs the press's `activation`) and close
+    /// the palette.
+    pub fn palette_run(&self, i: usize, activation: Option<[u8; 16]>) {
+        let Some(e) = self.palette_shown().into_iter().nth(i) else { return };
+        self.close_palette();
+        self.run_cmd(e.cmd, activation);
     }
 
     /// Throw the draft away.
@@ -761,34 +962,86 @@ impl Composer {
         true
     }
 
-    /// The window's own keys: Ctrl+Enter sends (with the key's
-    /// activation), Escape closes the Send later choices. True when taken.
+    /// The window's own keys: Ctrl+K / Ctrl+Shift+P palette, Ctrl+Enter sends
+    /// (with the key's activation), Escape closes Send later or link bar. True when taken.
     pub fn key(&self, ev: &Event, activation: Option<[u8; 16]>) -> bool {
         let Event::Key { kind, key, modifiers, chars } = ev else { return false };
         if !kind.pressed() {
             return false;
         }
-        // The palette takes every key while it is up.
-        let mut ui = self.ui.get_cloned();
-        if let Some(p) = &mut ui.palette {
-            let n = self.palette_shown().len();
-            match crate::palette::key(p, n, key, *modifiers, chars) {
-                crate::palette::Step::Run(i) => self.palette_run(i, activation),
-                crate::palette::Step::Closed => {
-                    ui.palette = None;
-                    self.ui.set(ui);
+        let is_ctrl_k = modifiers.ctrl && !modifiers.alt && !modifiers.meta && *key == Key::Char && chars.eq_ignore_ascii_case("k");
+        let is_palette_shortcut = is_ctrl_k || palette_trigger_hit(ev);
+
+        // The palette takes navigation and typing keys before TextField swallows them.
+        if self.palette_state.is_open() || self.ui.get_cloned().palette.is_some() {
+            if is_palette_shortcut {
+                self.close_palette();
+                return true;
+            }
+            let entries = self.chrome_palette_entries();
+            if let Some(outcome) = self.palette_state.handle_key(ev, &entries) {
+                if !self.palette_state.is_open() {
+                    self.close_palette();
+                } else {
+                    let sel = self.palette_state.selected.get();
+                    self.ui.update(|u| {
+                        if let Some(p) = &mut u.palette {
+                            p.sel = sel;
+                        }
+                    });
                 }
-                crate::palette::Step::Taken => self.ui.set(ui),
+                if let Some(cmd) = outcome {
+                    self.run_cmd(cmd, activation);
+                }
+                return true;
+            }
+            match key {
+                Key::Backspace => {
+                    let mut ed = self.palette_state.query.get_cloned();
+                    let _ = ed.key(*key, *modifiers, chars);
+                    let text = ed.text().to_string();
+                    self.palette_state.query.set(ed);
+                    self.palette_state.selected.set(0);
+                    self.ui.update(|u| {
+                        if let Some(p) = &mut u.palette {
+                            p.query = text;
+                            p.sel = 0;
+                        }
+                    });
+                }
+                Key::Char if !modifiers.ctrl && !modifiers.alt && !modifiers.meta => {
+                    let mut ed = self.palette_state.query.get_cloned();
+                    if ed.text().chars().count() < crate::palette::QUERY_MAX {
+                        let clean: String = chars.chars().filter(|c| !c.is_control()).collect();
+                        if !clean.is_empty() {
+                            let _ = ed.insert(&clean);
+                        }
+                    }
+                    let text = ed.text().to_string();
+                    self.palette_state.query.set(ed);
+                    self.palette_state.selected.set(0);
+                    self.ui.update(|u| {
+                        if let Some(p) = &mut u.palette {
+                            p.query = text;
+                            p.sel = 0;
+                        }
+                    });
+                }
+                _ => {}
             }
             return true;
         }
-        if modifiers.ctrl && !modifiers.alt && !modifiers.meta && *key == Key::Char && chars.eq_ignore_ascii_case("k") {
-            self.ui.update(|u| u.palette = Some(crate::palette::Palette::default()));
+        if is_palette_shortcut {
+            self.open_palette();
             return true;
         }
         match key {
             Key::Enter if modifiers.ctrl || modifiers.meta => {
                 self.send(activation, None);
+                true
+            }
+            Key::Escape if self.link_open.get() => {
+                self.link_open.set(false);
                 true
             }
             Key::Escape if self.ui.get_cloned().later => {
@@ -801,6 +1054,7 @@ impl Composer {
     }
 
     pub fn done(&self) -> Option<Done> {
+        self.drain_chrome_acts();
         self.ui.get_cloned().done
     }
 
@@ -894,60 +1148,103 @@ const LABEL_W: f32 = 72.0;
 
 impl View for ComposeView {
     fn render(&self, ctx: &mut Ctx) {
+        self.c.drain_chrome_acts();
         let t = ctx.theme;
         let ui = self.c.ui.get_cloned();
         let (w, h) = self.size.get();
+        let rich_on = self.c.is_rich();
+        let want_tab = if rich_on { 0 } else { 1 };
+        if self.c.mode_tab.get() != want_tab {
+            self.c.mode_tab.set(want_tab);
+        }
         ctx.min_size(pergola::geom::Size::new(em(420.0), em(320.0)));
         ctx.add(Node::Rect { rect: Rect::new(0.0, 0.0, w, h), fill: t.bg_canvas(), radius: 0.0 });
-        let head = em(48.0);
-        ctx.add(Node::Rect { rect: Rect::new(0.0, 0.0, w, head), fill: t.bg_window(), radius: 0.0 });
-        ctx.add(Node::Rect { rect: Rect::new(0.0, head - 1.0, w, 1.0), fill: t.border_default(), radius: 0.0 });
+        let head = HEADER_BAR_H;
         let line = |ctx: &mut Ctx, x: f32, cy: f32, s: &str, size: f32, wt: Weight, c: Color| {
             let st = sans(size, wt, c);
             let hh = em(size) * 1.5;
             ctx.add(Node::Text { rect: Rect::new(x, cy - hh / 2.0, measure(s, &st), hh), content: s.into(), style: st });
         };
-        line(ctx, 16.0, head / 2.0, &self.c.title(), type_size::LG, Weight::Semibold, t.text_primary());
-        // Buttons at the right: Send, Send later, Discard.
-        let mut bx = w - 12.0;
-        let mut button = |ctx: &mut Ctx, label: &str, primary: bool, on: Box<dyn Fn()>| -> Rect {
-            let lw = measure(label, &sans(type_size::SM, Weight::Medium, t.text_primary())) + em(24.0);
-            bx -= lw;
-            let r = Rect::new(bx, head / 2.0 - em(14.0), lw, em(28.0));
-            let id = ctx.push(Node::Rect { rect: r, fill: if primary { t.accent_fg() } else { t.bg_canvas() }, radius: 5.0 });
-            if ctx.is_hovered(id) && !primary {
-                if let Some(Node::Rect { fill, .. }) = ctx.tree.get_mut(id) {
-                    *fill = t.state_hover();
-                }
-            }
-            ctx.on_click(id, on);
-            let st = sans(type_size::SM, Weight::Medium, if primary { t.bg_canvas() } else { t.text_primary() });
-            ctx.add(Node::Text { rect: Rect::new(bx + em(12.0), head / 2.0 - em(10.5), lw - em(24.0), em(21.0)), content: label.into(), style: st });
-            ctx.pop();
-            bx -= em(8.0);
-            r
-        };
-        let c = self.c.clone();
-        button(ctx, "Send", true, Box::new(move || {
-            c.send(pergola::clipboard::current_activation(), None);
-        }));
-        let c = self.c.clone();
-        let later_r = button(ctx, "Send later", false, Box::new(move || c.ui.update(|u| u.later = !u.later)));
-        let c = self.c.clone();
-        button(ctx, "Discard", false, Box::new(move || c.discard()));
-        // Remind me if nobody replies: off, 3 days, 7 days, off.
-        let c = self.c.clone();
+
+        // Unified Atrium HeaderBar (38 px): AppMark + draft subject + QuickAccessBar
+        // + centered CapsuleTabs (Rich | Plain) + Command Palette + single PrimaryCta (Send).
         let remind = match ui.follow_up {
             Some(d) => format!("Remind if no reply: {d} days"),
             None => "Remind me".to_string(),
         };
-        button(ctx, &remind, false, Box::new(move || c.ui.update(|u| u.follow_up = match u.follow_up { None => Some(3), Some(3) => Some(7), _ => None })));
-        let c = self.c.clone();
-        button(ctx, if ui.encrypt { "Encrypted" } else { "Encrypt" }, false, Box::new(move || c.toggle_encrypt()));
+        let mut qa = QuickAccessBar::new().action(QuickAction::new(
+            "Attach",
+            phosphor::PAPERCLIP,
+            "Attach file…",
+            self.c.act_cb(ComposeChromeAct::Attach),
+        ));
         if self.c.signer.borrow().is_some() {
-            let c = self.c.clone();
-            button(ctx, if ui.sign { "Signed" } else { "Sign" }, false, Box::new(move || c.ui.update(|u| u.sign = !u.sign)));
+            qa = qa.action(
+                QuickAction::new(
+                    if ui.sign { "Signed" } else { "Sign" },
+                    phosphor::SHIELD_CHECK,
+                    if ui.sign { "Signed (S/MIME)" } else { "Sign (S/MIME)" },
+                    self.c.act_cb(ComposeChromeAct::ToggleSign),
+                )
+                .active(ui.sign),
+            );
         }
+        qa = qa
+            .action(
+                QuickAction::new(
+                    if ui.encrypt { "Encrypted" } else { "Encrypt" },
+                    phosphor::LOCK_SIMPLE,
+                    if ui.encrypt { "Encrypted" } else { "Encrypt" },
+                    self.c.act_cb(ComposeChromeAct::ToggleEncrypt),
+                )
+                .active(ui.encrypt),
+            )
+            .action(
+                QuickAction::new(
+                    "Remind",
+                    phosphor::CLOCK_COUNTDOWN,
+                    remind.clone(),
+                    self.c.act_cb(ComposeChromeAct::CycleRemind),
+                )
+                .active(ui.follow_up.is_some()),
+            )
+            .action(
+                QuickAction::new(
+                    "Send later",
+                    phosphor::CLOCK,
+                    "Send later…",
+                    self.c.act_cb(ComposeChromeAct::ToggleLater),
+                )
+                .active(ui.later),
+            )
+            .action(QuickAction::new(
+                "Discard",
+                phosphor::TRASH,
+                "Discard draft",
+                self.c.act_cb(ComposeChromeAct::Discard),
+            ));
+
+        let c_tab = self.c.clone();
+        let acts_send = self.c.chrome_acts.clone();
+        let send_cta = PrimaryCta::new("Send", Some(phosphor::PAPER_PLANE_TILT), move || {
+            let mut q = acts_send.get_cloned();
+            q.push(ComposeChromeAct::Send(pergola::clipboard::current_activation()));
+            acts_send.set(q);
+        })
+        .tooltip("Send  Ctrl+Enter");
+
+        HeaderBar::new(w)
+            .app_mark(AppMark::new(phosphor::NOTE_PENCIL, "Compose"))
+            .title(self.c.title(), false)
+            .quick_access(qa)
+            .capsule_tabs(
+                self.c.mode_tab.clone(),
+                vec![CapsuleTab::new("Rich"), CapsuleTab::new("Plain")],
+            )
+            .on_tab_change(move |idx| c_tab.set_rich(idx == 0))
+            .on_command_palette(self.c.act_cb(ComposeChromeAct::OpenPalette))
+            .primary_cta(send_cta)
+            .render(ctx);
 
         // The fields.
         let mut y = head;
@@ -1028,40 +1325,108 @@ impl View for ComposeView {
             line(ctx, 16.0, y + em(14.0), &fit, type_size::SM, Weight::Medium, t.warning_fg());
             y += em(28.0);
         }
-        ctx.add(Node::Rect { rect: Rect::new(0.0, y, w, 1.0), fill: t.border_default(), radius: 0.0 });
-        // The text's bar: formatting (rich), and the switch.
+        ctx.add(Node::Rect { rect: Rect::new(0.0, y, w, stroke::DEFAULT), fill: t.border_default(), radius: 0.0 });
+        // Formatting strip (36 px): Phosphor icon Segmented::multi (B/I/U/S) +
+        // Heading/Quote/List/Link icon buttons matching rich.rs's HTML profile.
         let bar = em(36.0);
-        let rich_on = self.c.is_rich();
-        let mut bx = 16.0;
-        let tool = |ctx: &mut Ctx, x: &mut f32, label: &str, wt: Weight, on: Box<dyn Fn()>| {
-            let lw = measure(label, &sans(type_size::SM, wt, t.text_primary())) + em(16.0);
-            let r = Rect::new(*x, y + (bar - em(26.0)) / 2.0, lw, em(26.0));
-            let id = ctx.push(Node::Rect { rect: r, fill: Color::TRANSPARENT, radius: 4.0 });
-            if ctx.is_hovered(id) {
-                if let Some(Node::Rect { fill, .. }) = ctx.tree.get_mut(id) {
-                    *fill = t.state_hover();
-                }
-            }
-            ctx.on_click(id, on);
-            line(ctx, r.x() + em(8.0), r.y() + r.h() / 2.0, label, type_size::SM, wt, t.text_primary());
-            ctx.pop();
-            *x += lw + em(2.0);
-        };
+        ctx.add(Node::Rect { rect: Rect::new(0.0, y + stroke::DEFAULT, w, bar - stroke::DEFAULT), fill: t.bg_surface(), radius: 0.0 });
         if rich_on {
-            for (label, wt, f) in [("B", Weight::Bold, Format::Bold), ("I", Weight::Regular, Format::Italic), ("U", Weight::Regular, Format::Underline), ("• List", Weight::Regular, Format::Bullets), ("1. List", Weight::Regular, Format::Numbers)] {
-                let c = self.c.clone();
-                tool(ctx, &mut bx, label, wt, Box::new(move || c.format(f)));
+            let fmt = self.c.active_formats();
+            let mut bx = 12.0;
+            let btn_h = 24.0;
+            let btn_y = y + (bar - btn_h) / 2.0;
+            let c_seg = self.c.clone();
+            let seg = Segmented::multi([
+                SegmentItem::icon(phosphor::TEXT_B).tooltip("Bold  Ctrl+B").active(fmt.bold),
+                SegmentItem::icon(phosphor::TEXT_ITALIC).tooltip("Italic  Ctrl+I").active(fmt.italic),
+                SegmentItem::icon(phosphor::TEXT_UNDERLINE).tooltip("Underline  Ctrl+U").active(fmt.underline),
+                SegmentItem::icon(phosphor::TEXT_STRIKETHROUGH).tooltip("Strikethrough").active(fmt.strike),
+            ])
+            .at(bx, btn_y)
+            .compact()
+            .icon_size(14.0)
+            .on_toggle(move |idx, _| {
+                let f = match idx {
+                    0 => Format::Bold,
+                    1 => Format::Italic,
+                    2 => Format::Underline,
+                    _ => Format::Strike,
+                };
+                c_seg.format(f);
+            });
+            let seg_w = seg.natural_width();
+            seg.render(ctx);
+            bx += seg_w + space::XS;
+
+            Divider::vertical(16.0).at(bx, y + (bar - 16.0) / 2.0).render(ctx);
+            bx += stroke::DEFAULT + space::XS;
+
+            for (label, icon, tip, active, f) in [
+                ("Heading", phosphor::TEXT_H_ONE, "Heading", fmt.heading, Format::Heading),
+                ("Quote", phosphor::CHAT_TEXT, "Quote", fmt.quote, Format::Quote),
+                ("Bulleted list", phosphor::LIST_BULLETS, "Bulleted list", fmt.bullets, Format::Bullets),
+                ("Numbered list", phosphor::LIST_NUMBERS, "Numbered list", fmt.numbers, Format::Numbers),
+            ] {
+                Button::ghost(label)
+                    .icon(icon)
+                    .icon_size(14.0)
+                    .at(bx, btn_y)
+                    .width(26.0)
+                    .height(btn_h)
+                    .active(active)
+                    .retain_focus_on_press()
+                    .tooltip(tip)
+                    .on_click(self.c.act_cb(ComposeChromeAct::Format(f)))
+                    .render(ctx);
+                bx += 26.0 + space::XXS;
             }
+
+            bx += space::XXS;
+            Divider::vertical(16.0).at(bx, y + (bar - 16.0) / 2.0).render(ctx);
+            bx += stroke::DEFAULT + space::XS;
+
+            let link_open = self.c.link_open.get();
+            Button::ghost("Link")
+                .icon(phosphor::LINK)
+                .icon_size(14.0)
+                .at(bx, btn_y)
+                .width(26.0)
+                .height(btn_h)
+                .active(link_open)
+                .retain_focus_on_press()
+                .tooltip("Insert link")
+                .on_click(self.c.act_cb(ComposeChromeAct::ToggleLinkBar))
+                .render(ctx);
+            bx += 26.0 + space::XS;
+
+            if link_open && bx + 160.0 < w - 12.0 {
+                let apply_w = 56.0;
+                let url_w = (w - 12.0 - bx - apply_w - space::XXS).min(220.0);
+                let c_sub = self.c.clone();
+                let lo_esc = self.c.link_open.clone();
+                TextField::new(self.c.link_url.clone())
+                    .at(bx, y + (bar - pergola::theme::size::input_height()) / 2.0)
+                    .width(url_w)
+                    .placeholder("https://…")
+                    .on_submit(move |val| {
+                        c_sub.insert_link(&val);
+                        c_sub.link_open.set(false);
+                    })
+                    .on_escape(move || lo_esc.set(false))
+                    .render(ctx);
+                Button::secondary("Link")
+                    .at(bx + url_w + space::XXS, btn_y)
+                    .width(apply_w)
+                    .height(btn_h)
+                    .on_click(self.c.act_cb(ComposeChromeAct::ApplyLink))
+                    .render(ctx);
+            }
+        } else {
+            line(ctx, 16.0, y + bar / 2.0, "Plain text", type_size::XS, Weight::Medium, t.text_secondary());
         }
-        let c = self.c.clone();
-        tool(ctx, &mut bx, "Attach…", Weight::Regular, Box::new(move || c.ask_attach()));
-        let switch = if rich_on { "Plain text" } else { "Rich text" };
-        let mut sx = w - 16.0 - measure(switch, &sans(type_size::SM, Weight::Regular, t.text_primary())) - em(16.0);
-        let c = self.c.clone();
-        tool(ctx, &mut sx, switch, Weight::Regular, Box::new(move || c.set_rich(!rich_on)));
         y += bar;
-        ctx.add(Node::Rect { rect: Rect::new(0.0, y, w, 1.0), fill: t.border_default(), radius: 0.0 });
-        // The attachments, a row each: name, size, and ✕.
+        ctx.add(Node::Rect { rect: Rect::new(0.0, y, w, stroke::DEFAULT), fill: t.border_default(), radius: 0.0 });
+        // The attachments, a row each: name, size, and Remove.
         for (i, (name, size)) in self.c.attachments().into_iter().enumerate() {
             let rh = em(28.0);
             let cy = y + 1.0 + rh / 2.0;
@@ -1072,7 +1437,7 @@ impl View for ComposeView {
             tool_at(ctx, &mut rx, y + 1.0, rh, "Remove", Box::new(move || c.remove_attachment(i)));
             y += rh;
         }
-        let mut body = Rect::new(0.0, y + 1.0, w, h - y - 1.0 - em(28.0));
+        let mut body = Rect::new(0.0, y + 1.0, w, (h - y - 1.0 - STATUS_BAR_H).max(0.0));
         // The original under a reply or forward: its own area at the foot.
         if let Some(intro) = self.c.quote_intro() {
             // Under half the text area, and never all of it.
@@ -1108,10 +1473,27 @@ impl View for ComposeView {
             let id = ctx.add(Node::Rect { rect: Rect::new(0.0, 0.0, w, h), fill: Color::TRANSPARENT, radius: 0.0 });
             ctx.slot(id, ATTACH_SLOT);
         }
-        // The status line.
-        if let Some(s) = &ui.status {
-            line(ctx, 16.0, h - em(14.0), s, type_size::XS, Weight::Regular, t.text_tertiary());
+        // Quiet Atrium StatusBar (28 px) at bottom of compose window.
+        let left_status = ui
+            .status
+            .clone()
+            .unwrap_or_else(|| if rich_on { "Rich text".into() } else { "Plain text".into() });
+        let mut badges: Vec<String> = Vec::new();
+        if ui.encrypt {
+            badges.push("Encrypted".into());
         }
+        if ui.sign {
+            badges.push("Signed".into());
+        }
+        if let Some(d) = ui.follow_up {
+            badges.push(format!("Remind if no reply: {d} days"));
+        }
+        let mut sb = StatusBar::new(Rect::new(0.0, h - STATUS_BAR_H, w, STATUS_BAR_H))
+            .status_text(left_status);
+        if !badges.is_empty() {
+            sb = sb.right_text(badges.join(" · "));
+        }
+        sb.render(ctx);
         // Who the address being typed could be, under its field (§14.2):
         // drawn once the fields are, so the focused one is known.
         let c = self.c.clone();
@@ -1156,18 +1538,18 @@ impl View for ComposeView {
                 ctx.pop();
             }
         });
-        // Send later's choices, under its button.
+        // Send later's choices, anchored below the HeaderBar.
         if ui.later {
             let choices = later_choices((self.c.now)());
             let mw = em(220.0);
-            let mx = (later_r.x() + later_r.w() - mw).max(8.0);
-            let my = later_r.y() + later_r.h() + em(4.0);
+            let mx = (w - mw - 12.0).max(8.0);
+            let my = head + em(4.0);
             let ih = em(32.0);
-            ctx.add(Node::Rect { rect: Rect::new(mx - 1.0, my - 1.0, mw + 2.0, ih * choices.len() as f32 + 2.0), fill: t.border_default(), radius: 6.0 });
-            ctx.add(Node::Rect { rect: Rect::new(mx, my, mw, ih * choices.len() as f32), fill: t.bg_window(), radius: 6.0 });
+            ctx.add(Node::Rect { rect: Rect::new(mx - 1.0, my - 1.0, mw + 2.0, ih * choices.len() as f32 + 2.0), fill: t.border_default(), radius: radius::MD });
+            ctx.add(Node::Rect { rect: Rect::new(mx, my, mw, ih * choices.len() as f32), fill: t.bg_elevated(), radius: radius::MD });
             for (i, ch) in choices.into_iter().enumerate() {
                 let r = Rect::new(mx, my + ih * i as f32, mw, ih);
-                let id = ctx.push(Node::Rect { rect: r, fill: Color::TRANSPARENT, radius: 6.0 });
+                let id = ctx.push(Node::Rect { rect: r, fill: Color::TRANSPARENT, radius: radius::SM });
                 if ctx.is_hovered(id) {
                     if let Some(Node::Rect { fill, .. }) = ctx.tree.get_mut(id) {
                         *fill = t.state_hover();
@@ -1182,10 +1564,24 @@ impl View for ComposeView {
                 ctx.pop();
             }
         }
-        // The palette over everything (Ctrl-K).
-        if let Some(p) = &ui.palette {
-            let c = self.c.clone();
-            crate::view::draw_palette(ctx, p, &self.c.palette_shown(), w, em(56.0), Rc::new(move |i| c.palette_run(i, pergola::clipboard::current_activation())));
+        // Unified Atrium CommandPalette overlay (Ctrl+K & Ctrl+Shift+P).
+        if self.c.palette_state.is_open() {
+            let entries = self.c.chrome_palette_entries();
+            let c_pick = self.c.clone();
+            let c_close = self.c.clone();
+            CommandPalette::new(
+                self.c.palette_state.clone(),
+                &entries,
+                w,
+                h,
+                move |cmd| {
+                    c_pick.close_palette();
+                    c_pick.run_cmd(cmd, pergola::clipboard::current_activation());
+                },
+            )
+            .placeholder("Type a command…")
+            .on_close(move || c_close.close_palette())
+            .render(ctx);
         }
     }
 }

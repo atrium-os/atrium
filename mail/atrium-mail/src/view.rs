@@ -8,14 +8,18 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
+use atrium_chrome::{
+    palette_trigger_hit, AppMark, CapsuleTab, CommandPalette, CommandPaletteState, HeaderBar,
+    PaletteEntry, PrimaryCta, QuickAccessBar, QuickAction, StatusBar, HEADER_BAR_H, STATUS_BAR_H,
+};
 use mail_engine::{files::PicturePart, Engine};
 use mail_store::{flag, AccountId, FolderId, MsgId, Role, ThreadId};
 use pergola::geom::{Axis, Rect};
 use pergola::layout::FlexStyle;
 use pergola::node::Node;
-use pergola::theme::{font, size::em, type_size, Weight};
+use pergola::theme::{font, radius, size::em, space, stroke, type_size, Weight};
 use pergola::view::{Ctx, View};
-use pergola::widgets::{ScrollState, VirtualList};
+use pergola::widgets::{phosphor, ScrollState, VirtualList};
 use pergola::{Color, Event, Key, KeyEventKind, Mutable, TextStyle};
 
 use crate::plain::{self, Plain};
@@ -576,11 +580,37 @@ struct Pages {
 
 type GroupKey = (u64, FolderId, bool, u16, Group, Vec<String>);
 
+/// Thread-safe actions queued from `HeaderBar` / `StatusBar` callbacks and
+/// drained synchronously on the UI thread (preserving hardware activation tokens).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MailChromeAct {
+    GetMail,
+    Reply,
+    ReplyAll,
+    Forward,
+    Archive,
+    Later,
+    Junk,
+    Delete,
+    Print,
+    Settings,
+    Write(Option<[u8; 16]>),
+    OpenPalette,
+}
+
 /// The engine and the state, shared by the view and its handlers.
 #[derive(Clone)]
 pub struct Mail {
     pub engine: Rc<Engine>,
     pub ui: Mutable<Ui>,
+    /// Atrium Command Palette state (`Ctrl+K` and `Ctrl+Shift+P`), wired to `dirty`.
+    pub palette_state: CommandPaletteState,
+    /// `CapsuleTabs` active index (`0 = Conversations`, `1 = Messages`), wired to `dirty`.
+    view_tab: Mutable<usize>,
+    /// Pending actions from `HeaderBar` / `StatusBar` `Send + Sync` callbacks, wired to `dirty`.
+    chrome_acts: Mutable<Vec<MailChromeAct>>,
+    /// Hardware activation token captured on the latest `Write` CTA click.
+    pub last_write_activation: Rc<RefCell<Option<[u8; 16]>>>,
     pages: Rc<RefCell<Pages>>,
     /// The chosen folder's rows that pass the quick filters, for one
     /// (gen, folder, conversations, filters).
@@ -867,10 +897,10 @@ impl Mail {
         self.list.set(ScrollState::default());
     }
 
-    /// Where the list's first row starts, as last drawn: under the
-    /// heading and the quick-filter chips.
+    /// Where the list's first row starts, as last drawn: under the top
+    /// `HeaderBar`, the list heading and the quick-filter chips.
     pub fn list_top(&self) -> f32 {
-        head_h() + self.chips_h.get()
+        HEADER_BAR_H + head_h() + self.chips_h.get()
     }
 
     /// Turn quick filter `bit` on or off (§11.7).
@@ -1521,6 +1551,7 @@ impl Mail {
 
     /// The print asked for, for the app.
     pub fn take_print(&self) -> Option<PrintAsk> {
+        self.drain_chrome_acts();
         self.print.borrow_mut().take()
     }
 
@@ -2110,6 +2141,7 @@ impl Mail {
     }
 
     pub fn take_settings_ask(&self) -> bool {
+        self.drain_chrome_acts();
         self.settings_asked.take()
     }
 
@@ -2119,6 +2151,7 @@ impl Mail {
     }
 
     pub fn take_get_mail(&self) -> bool {
+        self.drain_chrome_acts();
         self.get_asked.take()
     }
 
@@ -2387,6 +2420,7 @@ impl Mail {
     /// Drop the Undo toast once its time is up, and close a *Read* item
     /// read to its end (called from the app's loop).
     pub fn tick(&self) {
+        self.drain_chrome_acts();
         self.read_to_end();
         let ui = self.ui.get_cloned();
         let now = (self.now)();
@@ -2575,11 +2609,13 @@ impl Mail {
 
     /// How many compose windows wait to be opened.
     pub fn composes_waiting(&self) -> usize {
+        self.drain_chrome_acts();
         self.composes.borrow().len()
     }
 
     /// Compose windows to open (the app opens a window for each).
     pub fn take_composes(&self) -> Vec<(mail_engine::compose::Compose, Option<u64>)> {
+        self.drain_chrome_acts();
         std::mem::take(&mut *self.composes.borrow_mut())
     }
 
@@ -2735,18 +2771,76 @@ impl Mail {
         if *kind == KeyEventKind::Up {
             return false;
         }
+        let is_ctrl_k = modifiers.ctrl && !modifiers.alt && !modifiers.meta && *key == Key::Char && chars.eq_ignore_ascii_case("k");
+        let is_palette_shortcut = is_ctrl_k || palette_trigger_hit(ev);
+
         let ui = self.ui.get_cloned();
-        if ui.palette.is_some() {
-            return self.palette_key(key, *modifiers, chars);
+        if self.palette_state.is_open() || ui.palette.is_some() {
+            if is_palette_shortcut {
+                self.close_palette();
+                return true;
+            }
+            let entries = self.chrome_palette_entries();
+            if let Some(outcome) = self.palette_state.handle_key(ev, &entries) {
+                if !self.palette_state.is_open() {
+                    self.close_palette();
+                } else {
+                    let sel = self.palette_state.selected.get();
+                    let mut u = self.ui.get_cloned();
+                    if let Some(p) = &mut u.palette {
+                        p.sel = sel;
+                    }
+                    self.ui.set(u);
+                }
+                if let Some(cmd) = outcome {
+                    self.run_cmd(cmd);
+                }
+                return true;
+            }
+            match key {
+                Key::Backspace => {
+                    let mut ed = self.palette_state.query.get_cloned();
+                    let _ = ed.key(*key, *modifiers, chars);
+                    let text = ed.text().to_string();
+                    self.palette_state.query.set(ed);
+                    self.palette_state.selected.set(0);
+                    let mut u = self.ui.get_cloned();
+                    if let Some(p) = &mut u.palette {
+                        p.query = text;
+                        p.sel = 0;
+                    }
+                    self.ui.set(u);
+                }
+                Key::Char if !modifiers.ctrl && !modifiers.alt && !modifiers.meta => {
+                    let mut ed = self.palette_state.query.get_cloned();
+                    if ed.text().chars().count() < crate::palette::QUERY_MAX {
+                        let clean: String = chars.chars().filter(|c| !c.is_control()).collect();
+                        if !clean.is_empty() {
+                            let _ = ed.insert(&clean);
+                        }
+                    }
+                    let text = ed.text().to_string();
+                    self.palette_state.query.set(ed);
+                    self.palette_state.selected.set(0);
+                    let mut u = self.ui.get_cloned();
+                    if let Some(p) = &mut u.palette {
+                        p.query = text;
+                        p.sel = 0;
+                    }
+                    self.ui.set(u);
+                }
+                _ => {}
+            }
+            return true;
         }
-        if modifiers.ctrl && !modifiers.alt && !modifiers.meta && *key == Key::Char && chars.eq_ignore_ascii_case("k") {
+        if is_palette_shortcut {
             self.open_palette();
             return true;
         }
         if ui.search.as_ref().is_some_and(|s| s.typing) {
             return self.search_key(key, *modifiers, chars);
         }
-        if modifiers.ctrl && !modifiers.alt && !modifiers.meta && *key == Key::Char && chars.eq_ignore_ascii_case("p") {
+        if modifiers.ctrl && !modifiers.shift && !modifiers.alt && !modifiers.meta && *key == Key::Char && chars.eq_ignore_ascii_case("p") {
             return self.print_current();
         }
         if modifiers.ctrl || modifiers.alt || modifiers.meta {
@@ -2871,7 +2965,7 @@ impl Mail {
         if ui.cursor != Some(next) {
             self.open(next);
             let (w, h) = self.size.get();
-            let shown = h - head_h() - self.chips_h.get();
+            let shown = (h - HEADER_BAR_H - STATUS_BAR_H - head_h() - self.chips_h.get()).max(row_h());
             if let Some(search) = ui.search.as_ref().filter(|s| s.hits.get(next).is_some_and(|hit| !hit.files.is_empty())) {
                 let cols = file_columns(list_width(w));
                 let first: usize = search.hits[..next].iter().map(|hit| hit.files.len()).sum();
@@ -2926,12 +3020,14 @@ impl Mail {
     // ── the command palette (§15.5) ──────────────────────────────────
 
     pub fn open_palette(&self) {
+        self.palette_state.open();
         let mut ui = self.ui.get_cloned();
         ui.palette = Some(crate::palette::Palette::default());
         self.ui.set(ui);
     }
 
     pub fn close_palette(&self) {
+        self.palette_state.close();
         let mut ui = self.ui.get_cloned();
         if ui.palette.take().is_some() {
             self.ui.set(ui);
@@ -3027,28 +3123,39 @@ impl Mail {
         v
     }
 
+    /// Entries formatted for [`atrium_chrome::CommandPalette`].
+    pub fn chrome_palette_entries(&self) -> Vec<PaletteEntry<crate::palette::Cmd>> {
+        use crate::palette::Cmd;
+        self.palette_entries()
+            .into_iter()
+            .map(|e| {
+                let cat = match e.cmd {
+                    Cmd::Reply | Cmd::ReplyAll | Cmd::Forward | Cmd::Archive | Cmd::Delete | Cmd::Junk | Cmd::Phishing | Cmd::Later | Cmd::Done | Cmd::Drop | Cmd::Restore | Cmd::Print | Cmd::FilesFrom | Cmd::ShowFiles | Cmd::Always(_) => "Message",
+                    Cmd::Folder(_) | Cmd::View(_) | Cmd::Saved(_) => "Go to",
+                    Cmd::Conversations(_) | Cmd::Quick(_) | Cmd::NextGroup | Cmd::SaveFilters => "Filter",
+                    Cmd::Export(_) | Cmd::Import => "Mailbox",
+                    _ => "Mail",
+                };
+                let mut pe = PaletteEntry::new(e.label, e.cmd).category(cat);
+                if !e.key.is_empty() {
+                    pe = pe.shortcut(e.key);
+                }
+                pe
+            })
+            .collect()
+    }
+
     /// The entries the palette shows for what is typed, at most
     /// [`crate::palette::SHOWN_MAX`].
     pub fn palette_shown(&self) -> Vec<crate::palette::Entry> {
-        let q = self.ui.get_cloned().palette.map(|p| p.query).unwrap_or_default();
+        let q = if self.palette_state.is_open() {
+            self.palette_state.query.get_cloned().text().to_string()
+        } else {
+            self.ui.get_cloned().palette.map(|p| p.query).unwrap_or_default()
+        };
         let mut v = crate::palette::filter(&self.palette_entries(), &q);
         v.truncate(crate::palette::SHOWN_MAX);
         v
-    }
-
-    /// A key while the palette is up: typing narrows it, Up and Down
-    /// choose, Enter does it, Escape (or Ctrl-K again) closes it.
-    fn palette_key(&self, key: &Key, modifiers: pergola::event::Modifiers, chars: &str) -> bool {
-        let mut ui = self.ui.get_cloned();
-        let Some(p) = &mut ui.palette else { return false };
-        let n = self.palette_shown().len();
-        match crate::palette::key(p, n, key, modifiers, chars) {
-            crate::palette::Step::Run(sel) => return self.palette_run(sel),
-            crate::palette::Step::Closed => ui.palette = None,
-            crate::palette::Step::Taken => {}
-        }
-        self.ui.set(ui);
-        true
     }
 
     /// Do the shown entry `i` and close the palette.
@@ -3057,6 +3164,46 @@ impl Mail {
         self.close_palette();
         self.run_cmd(e.cmd);
         true
+    }
+
+    fn act_cb(&self, act: MailChromeAct) -> impl Fn() + Send + Sync + 'static {
+        let acts = self.chrome_acts.clone();
+        move || {
+            let mut q = acts.get_cloned();
+            q.push(act.clone());
+            acts.set(q);
+        }
+    }
+
+    pub fn drain_chrome_acts(&self) {
+        use mail_compose::reply::Kind;
+        let pending = self.chrome_acts.get_cloned();
+        if pending.is_empty() {
+            return;
+        }
+        self.chrome_acts.set(Vec::new());
+        for act in pending {
+            match act {
+                MailChromeAct::GetMail => self.get_mail(),
+                MailChromeAct::Reply => self.reply(Kind::Reply),
+                MailChromeAct::ReplyAll => self.reply(Kind::ReplyAll),
+                MailChromeAct::Forward => self.reply(Kind::Forward),
+                MailChromeAct::Archive => self.act(mail_engine::Action::Archive),
+                MailChromeAct::Later => self.ask_later(),
+                MailChromeAct::Junk => self.junk(),
+                MailChromeAct::Delete => self.act(mail_engine::Action::Delete),
+                MailChromeAct::Print => {
+                    self.print_current();
+                }
+                MailChromeAct::Settings => self.ask_settings(),
+                MailChromeAct::Write(activation) => {
+                    *self.last_write_activation.borrow_mut() = activation;
+                    self.close_side();
+                    self.write_new();
+                }
+                MailChromeAct::OpenPalette => self.open_palette(),
+            }
+        }
     }
 
     pub fn run_cmd(&self, cmd: crate::palette::Cmd) {
@@ -3334,9 +3481,14 @@ pub struct MailView {
 impl MailView {
     /// The view, with every cell on the app's `dirty` flag.
     pub fn new(engine: Rc<Engine>, dirty: std::sync::Arc<std::sync::atomic::AtomicBool>, size: (f32, f32), now: impl Fn() -> i64 + 'static) -> MailView {
+        let palette_state = CommandPaletteState::with_dirty(dirty.clone());
         let ui = Mutable::with_dirty(Ui::default(), dirty);
         let mail = Mail {
             engine,
+            palette_state,
+            view_tab: ui.sibling(0),
+            chrome_acts: ui.sibling(Vec::new()),
+            last_write_activation: Rc::default(),
             list: ui.sibling(ScrollState::default()),
             reader: ui.sibling(ScrollState::default()),
             look_scroll: ui.sibling(ScrollState::default()),
@@ -3436,13 +3588,22 @@ fn row(ctx: &mut Ctx, w: f32, h: f32) {
 
 impl View for MailView {
     fn render(&self, ctx: &mut Ctx) {
+        self.mail.drain_chrome_acts();
         let ui = self.mail.ui.get_cloned();
         let (w, h) = self.mail.size.get();
         let t = ctx.theme;
         self.mail.dark.set(t.mode == pergola::theme::Mode::Dark);
         self.mail.visible_pictures.borrow_mut().clear();
-        ctx.min_size(pergola::geom::Size::new(em(320.0), head_h() + 4.0 * row_h()));
+        ctx.min_size(pergola::geom::Size::new(em(320.0), HEADER_BAR_H + STATUS_BAR_H + head_h() + 4.0 * row_h()));
         rect(ctx, Rect::new(0.0, 0.0, w, h), t.bg_canvas());
+
+        // Unified Atrium HeaderBar (38 px) across top of workspace.
+        self.header_bar(ctx, &ui, w);
+
+        let y0 = HEADER_BAR_H;
+        let y1 = (h - STATUS_BAR_H).max(y0);
+        let body_h = (y1 - y0).max(0.0);
+
         let typing = ui.search.as_ref().is_some_and(|s| s.typing);
         let send_status = ui.search.as_ref().is_some_and(|s| s.view == Some(Lane::SendStatus));
         match layout_for(w) {
@@ -3451,40 +3612,57 @@ impl View for MailView {
                 // takes the rest.
                 let side = side_w().min(w * 0.22);
                 let list = if send_status { w - side } else { list_width(w) };
-                self.places(ctx, &ui, side, h);
-                self.list(ctx, &ui, side, list, h, false);
-                self.toast(ctx, &ui, side, list, h);
+                self.places(ctx, &ui, side, y0, body_h);
+                self.list(ctx, &ui, side, list, y0, body_h, false);
                 if !send_status {
-                    self.reader(ctx, &ui, side + list, w - side - list, h, false);
+                    self.reader(ctx, &ui, side + list, w - side - list, y0, body_h, false);
                 }
             }
             Layout::Medium => {
                 let rail = rail_w();
                 let list = if send_status { w - rail } else { list_width(w) };
-                self.rail(ctx, &ui, rail, h);
-                self.list(ctx, &ui, rail, list, h, false);
-                self.toast(ctx, &ui, rail, list, h);
+                self.rail(ctx, &ui, rail, y0, body_h);
+                self.list(ctx, &ui, rail, list, y0, body_h, false);
                 if !send_status {
-                    self.reader(ctx, &ui, rail + list, w - rail - list, h, false);
+                    self.reader(ctx, &ui, rail + list, w - rail - list, y0, body_h, false);
                 }
                 if ui.side_open || typing {
-                    self.places(ctx, &ui, side_w(), h);
+                    self.places(ctx, &ui, side_w(), y0, body_h);
                 }
             }
             Layout::Narrow => {
                 if ui.reading.is_some() {
-                    self.reader(ctx, &ui, 0.0, w, h, true);
+                    self.reader(ctx, &ui, 0.0, w, y0, body_h, true);
                 } else {
-                    self.list(ctx, &ui, 0.0, w, h, true);
+                    self.list(ctx, &ui, 0.0, w, y0, body_h, true);
                 }
-                self.toast(ctx, &ui, 0.0, w, h);
                 if ui.side_open || typing {
-                    self.places(ctx, &ui, side_w().min(w - em(48.0)), h);
+                    self.places(ctx, &ui, side_w().min(w - em(48.0)), y0, body_h);
                 }
             }
         }
-        if let Some(p) = &ui.palette {
-            self.palette(ctx, p, w);
+
+        // Quiet Atrium StatusBar (28 px) at bottom of window.
+        self.status_bar(ctx, &ui, w, y1);
+
+        // Unified Atrium CommandPalette overlay (Ctrl+K & Ctrl+Shift+P).
+        if self.mail.palette_state.is_open() {
+            let entries = self.mail.chrome_palette_entries();
+            let m_pick = self.mail.clone();
+            let m_close = self.mail.clone();
+            CommandPalette::new(
+                self.mail.palette_state.clone(),
+                &entries,
+                w,
+                h,
+                move |cmd| {
+                    m_pick.close_palette();
+                    m_pick.run_cmd(cmd);
+                },
+            )
+            .placeholder("Type a command or a place")
+            .on_close(move || m_close.close_palette())
+            .render(ctx);
         }
         if ui.saving {
             let id = ctx.add(Node::Rect { rect: Rect::new(0.0, 0.0, w, h), fill: Color::TRANSPARENT, radius: 0.0 });
@@ -3493,24 +3671,36 @@ impl View for MailView {
     }
 }
 
-/// A place's short name on the folded sidebar: its first two letters
-/// ("In", "Se"), or its initials when it has words ("Saved Mail": "SM").
-/// A folder's icon on the folded sidebar: the kinds every account has get
-/// one; the person's own folders keep their short name (two folders with
-/// the same icon couldn't be told apart).
+/// A folder's icon on the sidebar and folded rail: standard folder roles get
+/// verified Phosphor glyphs; custom user folders keep their short name on the rail.
 pub fn rail_icon(role: Role) -> Option<char> {
-    use crate::files::ph;
     Some(match role {
-        Role::Inbox => ph::TRAY,
-        Role::Sent => ph::PAPER_PLANE_TILT,
-        Role::Drafts => ph::NOTE_PENCIL,
-        Role::Archive => ph::ARCHIVE,
-        Role::Junk => ph::WARNING_OCTAGON,
-        Role::Trash => ph::TRASH_SIMPLE,
-        Role::All => ph::STACK_SIMPLE,
-        Role::Flagged => ph::STAR,
+        Role::Inbox => phosphor::TRAY,
+        Role::Sent => phosphor::PAPER_PLANE_TILT,
+        Role::Drafts => phosphor::NOTE_PENCIL,
+        Role::Archive => phosphor::ARCHIVE,
+        Role::Junk => phosphor::WARNING_OCTAGON,
+        Role::Trash => phosphor::TRASH_SIMPLE,
+        Role::All => phosphor::STACK_SIMPLE,
+        Role::Flagged => phosphor::STAR,
         Role::Other => return None,
     })
+}
+
+/// Phosphor icon for a quick-filter chip bit.
+fn chip_icon(bit: u16) -> char {
+    use mail_engine::quick;
+    match bit {
+        quick::UNREAD => phosphor::ENVELOPE,
+        quick::TO_ME => phosphor::ENVELOPE_SIMPLE,
+        quick::FROM_PEOPLE => phosphor::USERS,
+        quick::VIPS => phosphor::STAR,
+        quick::ATTACHMENT => phosphor::PAPERCLIP,
+        quick::FLAGGED => phosphor::FLAG,
+        quick::NEEDS_REPLY => phosphor::ARROW_BEND_UP_LEFT,
+        quick::BACK => phosphor::CLOCK_COUNTDOWN,
+        _ => phosphor::FUNNEL_SIMPLE,
+    }
 }
 
 pub fn short_name(label: &str) -> String {
@@ -3524,13 +3714,291 @@ pub fn short_name(label: &str) -> String {
 }
 
 impl MailView {
+    /// Unified Atrium `HeaderBar` (`38 px`): `AppMark` + persona/folder title +
+    /// `QuickAccessBar` (Phosphor icon reader & mail actions) + centered
+    /// `CapsuleTabs` (`Conversations` | `Messages`) + `Search…` Command Palette
+    /// trigger + Settings gear + single `PrimaryCta` (`Write`).
+    fn header_bar(&self, ctx: &mut Ctx, ui: &Ui, w: f32) {
+        let singles = self.mail.engine.prefs().single_keys;
+        let tip = |label: &str, k: &str| -> String {
+            if singles && !k.is_empty() {
+                format!("{label}  {k}")
+            } else {
+                label.to_string()
+            }
+        };
+        let has_reading = ui.reading.is_some();
+        let can_folder_act = ui.reading.as_ref().is_some_and(|r| r.folder.is_some());
+        let is_junk = self.mail.reading_junk();
+        let layout = layout_for(w);
+
+        let folder_title = match &ui.search {
+            Some(Search { view: Some(v), .. }) => v.label().to_string(),
+            Some(s) => s
+                .saved
+                .and_then(|id| ui.saved.iter().find(|p| p.id == id))
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| "Search".into()),
+            None => ui
+                .places
+                .iter()
+                .find(|p| Some(p.folder) == ui.folder)
+                .map(|p| p.label.clone())
+                .unwrap_or_else(|| "Atrium Mail".into()),
+        };
+        let header_title = match self.mail.persona.borrow().as_deref() {
+            Some(p) if !p.is_empty() => format!("{p} · {folder_title}"),
+            _ => folder_title,
+        };
+
+        let mut qa = QuickAccessBar::new().action(QuickAction::new(
+            "Get mail",
+            phosphor::ARROWS_CLOCKWISE,
+            tip("Get mail", "g"),
+            self.mail.act_cb(MailChromeAct::GetMail),
+        ));
+        if layout == Layout::Narrow {
+            qa = qa
+                .action(
+                    QuickAction::new(
+                        "Reply",
+                        phosphor::ARROW_BEND_UP_LEFT,
+                        tip("Reply", "r"),
+                        self.mail.act_cb(MailChromeAct::Reply),
+                    )
+                    .enabled(has_reading),
+                )
+                .action(
+                    QuickAction::new(
+                        "Archive",
+                        phosphor::ARCHIVE,
+                        tip("Archive", "e"),
+                        self.mail.act_cb(MailChromeAct::Archive),
+                    )
+                    .enabled(can_folder_act),
+                )
+                .action(
+                    QuickAction::new(
+                        "Delete",
+                        phosphor::TRASH,
+                        tip("Delete", "#"),
+                        self.mail.act_cb(MailChromeAct::Delete),
+                    )
+                    .enabled(can_folder_act),
+                );
+        } else {
+            qa = qa
+                .action(
+                    QuickAction::new(
+                        "Reply",
+                        phosphor::ARROW_BEND_UP_LEFT,
+                        tip("Reply", "r"),
+                        self.mail.act_cb(MailChromeAct::Reply),
+                    )
+                    .enabled(has_reading),
+                )
+                .action(
+                    QuickAction::new(
+                        "Reply all",
+                        phosphor::ARROW_BEND_DOUBLE_UP_LEFT,
+                        tip("Reply all", "a"),
+                        self.mail.act_cb(MailChromeAct::ReplyAll),
+                    )
+                    .enabled(has_reading),
+                )
+                .action(
+                    QuickAction::new(
+                        "Forward",
+                        phosphor::ARROW_BEND_UP_RIGHT,
+                        tip("Forward", "f"),
+                        self.mail.act_cb(MailChromeAct::Forward),
+                    )
+                    .enabled(has_reading),
+                )
+                .action(
+                    QuickAction::new(
+                        "Archive",
+                        phosphor::ARCHIVE,
+                        tip("Archive", "e"),
+                        self.mail.act_cb(MailChromeAct::Archive),
+                    )
+                    .enabled(can_folder_act),
+                )
+                .action(
+                    QuickAction::new(
+                        "Later",
+                        phosphor::CLOCK_COUNTDOWN,
+                        tip("Later…", "l"),
+                        self.mail.act_cb(MailChromeAct::Later),
+                    )
+                    .enabled(has_reading),
+                )
+                .action(
+                    QuickAction::new(
+                        if is_junk { "Not junk" } else { "Junk" },
+                        phosphor::SHIELD_WARNING,
+                        tip(if is_junk { "Not junk" } else { "Junk" }, "!"),
+                        self.mail.act_cb(MailChromeAct::Junk),
+                    )
+                    .enabled(can_folder_act),
+                )
+                .action(
+                    QuickAction::new(
+                        "Delete",
+                        phosphor::TRASH,
+                        tip("Delete", "#"),
+                        self.mail.act_cb(MailChromeAct::Delete),
+                    )
+                    .enabled(can_folder_act),
+                )
+                .action(
+                    QuickAction::new(
+                        "Print",
+                        phosphor::PRINTER,
+                        "Print…  Ctrl+P",
+                        self.mail.act_cb(MailChromeAct::Print),
+                    )
+                    .enabled(has_reading),
+                );
+        }
+
+        let acts_write = self.mail.chrome_acts.clone();
+        let write_cta = PrimaryCta::new("Write", Some(phosphor::NOTE_PENCIL), move || {
+            let mut q = acts_write.get_cloned();
+            q.push(MailChromeAct::Write(pergola::clipboard::current_activation()));
+            acts_write.set(q);
+        })
+        .tooltip(tip("Write a new message", "c"));
+
+        let mut bar = HeaderBar::new(w)
+            .app_mark(AppMark::new(phosphor::ENVELOPE, "Atrium Mail"))
+            .title(header_title, false)
+            .quick_access(qa)
+            .on_command_palette(self.mail.act_cb(MailChromeAct::OpenPalette))
+            .right_action(QuickAction::new(
+                "Settings",
+                phosphor::GEAR,
+                tip("Settings", ","),
+                self.mail.act_cb(MailChromeAct::Settings),
+            ))
+            .primary_cta(write_cta);
+
+        if ui.folder.is_some() && ui.search.is_none() && layout != Layout::Narrow {
+            let want_tab = if ui.conversations { 0 } else { 1 };
+            if self.mail.view_tab.get() != want_tab {
+                self.mail.view_tab.set(want_tab);
+            }
+            let m_tab = self.mail.clone();
+            bar = bar
+                .capsule_tabs(
+                    self.mail.view_tab.clone(),
+                    vec![
+                        CapsuleTab::new("Conversations").icon(phosphor::CHATS),
+                        CapsuleTab::new("Messages").icon(phosphor::ENVELOPE_OPEN),
+                    ],
+                )
+                .on_tab_change(move |idx| m_tab.set_conversations(idx == 0));
+        }
+        bar.render(ctx);
+    }
+
+    /// Quiet Atrium `StatusBar` (`28 px`) at the bottom: folder counts,
+    /// sync / at-rest status, and undo toast action cleanly integrated.
+    fn status_bar(&self, ctx: &mut Ctx, ui: &Ui, w: f32, y: f32) {
+        let now = (self.mail.now)();
+        let singles = self.mail.engine.prefs().single_keys;
+        let right = if let Some((line, _)) = ui.at_rest {
+            line.to_string()
+        } else if let Some(p) = self.mail.persona.borrow().as_deref() {
+            format!("{p} · Encrypted at rest")
+        } else {
+            "Encrypted at rest · Ready".to_string()
+        };
+
+        let mut sb = StatusBar::new(Rect::new(0.0, y, w, STATUS_BAR_H)).right_text(right);
+
+        if let Some(u) = ui.undo.as_ref().filter(|u| u.until >= now) {
+            let label = u.label.clone();
+            let show_z = singles;
+            let m = self.mail.clone();
+            sb = sb.left_slot(move |ctx, slot| {
+                let t = ctx.theme;
+                let cy = slot.y() + slot.h() / 2.0;
+                let undo_lbl = "Undo";
+                let z = if show_z { "z" } else { "" };
+                let uw = width(undo_lbl, type_size::XS, Weight::Semibold)
+                    + if show_z { width(z, type_size::XS, Weight::Regular) + em(8.0) } else { 0.0 }
+                    + em(16.0);
+                let max_lw = (slot.w() - uw - em(16.0)).max(24.0);
+                let shown = fit(&label, type_size::XS, Weight::Medium, max_lw);
+                let lw = width(&shown, type_size::XS, Weight::Medium);
+                text(ctx, slot.x(), cy, &shown, type_size::XS, Weight::Medium, t.text_primary());
+                let ux = slot.x() + lw + em(10.0);
+                let bh = 20.0;
+                let ur = Rect::new(ux, cy - bh / 2.0, uw, bh);
+                let edge = ctx.push(Node::Rect { rect: ur, fill: t.accent_mark(), radius: radius::XS });
+                let fill = if ctx.is_pressed(edge) {
+                    t.state_pressed().over(t.accent_bg())
+                } else if ctx.is_hovered(edge) {
+                    t.state_hover().over(t.accent_bg())
+                } else {
+                    t.accent_bg()
+                };
+                ctx.add(Node::Rect {
+                    rect: Rect::new(ur.x() + stroke::DEFAULT, ur.y() + stroke::DEFAULT, (ur.w() - 2.0 * stroke::DEFAULT).max(1.0), (ur.h() - 2.0 * stroke::DEFAULT).max(1.0)),
+                    fill,
+                    radius: (radius::XS - stroke::DEFAULT).max(0.0),
+                });
+                let mm = m.clone();
+                ctx.on_click(edge, move || {
+                    mm.undo();
+                });
+                text(ctx, ux + em(8.0), cy, undo_lbl, type_size::XS, Weight::Semibold, t.accent_fg());
+                if show_z {
+                    text(ctx, ux + uw - em(8.0) - width(z, type_size::XS, Weight::Regular), cy, z, type_size::XS, Weight::Regular, t.accent_fg());
+                }
+                ctx.pop();
+            });
+        } else if let Some((note, _)) = ui.file_note.as_ref().filter(|(_, until)| *until >= now) {
+            sb = sb.status_text(note.clone());
+        } else {
+            let summary = match &ui.search {
+                Some(Search { view: Some(v), .. }) => {
+                    format!("{} · {} {}", v.label(), ui.count, if ui.count == 1 { "item" } else { "items" })
+                }
+                Some(s) => {
+                    format!("Search · {} {}", s.hits.len(), if s.hits.len() == 1 { "result" } else { "results" })
+                }
+                None => {
+                    let place = ui.places.iter().find(|p| Some(p.folder) == ui.folder);
+                    let name = place.map(|p| p.label.as_str()).unwrap_or("Mail");
+                    let unread = place.map(|p| p.count).unwrap_or(0);
+                    let unit = if ui.conversations {
+                        if ui.count == 1 { "conversation" } else { "conversations" }
+                    } else if ui.count == 1 {
+                        "message"
+                    } else {
+                        "messages"
+                    };
+                    if unread > 0 {
+                        format!("{name} · {} {unit} · {unread} unread", ui.count)
+                    } else {
+                        format!("{name} · {} {unit}", ui.count)
+                    }
+                }
+            };
+            sb = sb.status_text(summary);
+        }
+        sb.render(ctx);
+    }
+
     /// The folded sidebar (§15.4): ≡ for the places in full, Write, Search,
     /// then each place by its icon (or its short name for the person's own
     /// folders), unread ones marked.
-    fn rail(&self, ctx: &mut Ctx, ui: &Ui, w: f32, h: f32) {
+    fn rail(&self, ctx: &mut Ctx, ui: &Ui, w: f32, y0: f32, h: f32) {
         let t = ctx.theme;
-        rect(ctx, Rect::new(0.0, 0.0, w, h), t.bg_surface());
-        rect(ctx, Rect::new(w - 1.0, 0.0, 1.0, h), t.border_default());
+        rect(ctx, Rect::new(0.0, y0, w, h), t.bg_surface());
+        rect(ctx, Rect::new(w - 1.0, y0, 1.0, h), t.border_default());
         let b = em(36.0);
         let bx = (w - b) / 2.0;
         let button = |ctx: &mut Ctx, y: f32, label: &str, fill: Color, color: Color, sel: bool, on: Box<dyn Fn()>| {
@@ -3539,53 +4007,48 @@ impl MailView {
             ctx.pop();
         };
         let m = self.mail.clone();
-        button(ctx, (head_h() - b) / 2.0, "≡", Color::TRANSPARENT, t.text_primary(), ui.side_open, Box::new(move || m.toggle_side()));
-        let mut y = head_h();
+        button(ctx, y0 + (head_h() - b) / 2.0, "≡", Color::TRANSPARENT, t.text_primary(), ui.side_open, Box::new(move || m.toggle_side()));
+        let mut y = y0 + head_h();
         let m = self.mail.clone();
-        button(ctx, y, "+", t.accent_fg(), t.bg_canvas(), false, Box::new(move || m.write_new()));
+        area(ctx, Rect::new(bx, y, b, b), Color::TRANSPARENT, move || m.write_new());
+        let gs = pergola::theme::icon::MD;
+        pergola::widgets::Glyph::new(phosphor::NOTE_PENCIL).size(gs).color(t.accent_fg()).at(bx + (b - em(gs)) / 2.0, y + b / 2.0 - em(gs) * 0.75).emit(ctx);
+        ctx.pop();
         y += b + em(6.0);
         let m = self.mail.clone();
         let searching = ui.search.as_ref().is_some_and(|s| s.view.is_none());
         button(ctx, y, "/", Color::TRANSPARENT, t.text_secondary(), searching, Box::new(move || m.start_search()));
         y += b + em(10.0);
+        let y_end = y0 + h;
         for p in &ui.places {
-            if y + b > h {
+            if y + b > y_end {
                 break;
             }
             let sel = ui.folder == Some(p.folder) && ui.search.is_none();
             let (m, f) = (self.mail.clone(), p.folder);
-            let color = if sel { t.text_primary() } else { t.text_secondary() };
+            let color = if sel { t.accent_fg() } else { t.text_secondary() };
             match rail_icon(p.role) {
                 Some(g) => {
-                    area(ctx, Rect::new(bx, y, b, b), if sel { t.selection_bg() } else { Color::TRANSPARENT }, move || m.choose_folder(f));
+                    area(ctx, Rect::new(bx, y, b, b), if sel { t.accent_bg() } else { Color::TRANSPARENT }, move || m.choose_folder(f));
                     let gs = pergola::theme::icon::MD;
                     pergola::widgets::Glyph::new(g).size(gs).color(color).at(bx + (b - em(gs)) / 2.0, y + b / 2.0 - em(gs) * 0.75).emit(ctx);
                     ctx.pop();
                 }
-                None => button(ctx, y, &short_name(&p.label), Color::TRANSPARENT, color, sel, Box::new(move || m.choose_folder(f))),
+                None => button(ctx, y, &short_name(&p.label), if sel { t.accent_bg() } else { Color::TRANSPARENT }, color, false, Box::new(move || m.choose_folder(f))),
             }
             if p.count > 0 {
-                ctx.add(Node::Rect { rect: Rect::new(bx + b - em(9.0), y + em(3.0), em(6.0), em(6.0)), fill: t.accent_fg(), radius: em(3.0) });
+                ctx.add(Node::Rect { rect: Rect::new(bx + b - em(9.0), y + em(3.0), em(6.0), em(6.0)), fill: t.accent_mark(), radius: em(3.0) });
             }
             y += b + em(2.0);
         }
     }
 
-    fn places(&self, ctx: &mut Ctx, ui: &Ui, w: f32, h: f32) {
+    fn places(&self, ctx: &mut Ctx, ui: &Ui, w: f32, y0: f32, h: f32) {
         let t = ctx.theme;
-        rect(ctx, Rect::new(0.0, 0.0, w, h), t.bg_surface());
-        rect(ctx, Rect::new(w - 1.0, 0.0, 1.0, h), t.border_default());
-        text(ctx, 16.0, head_h() / 2.0, "Mail", type_size::LG, Weight::Semibold, t.text_primary());
-        // Write (c): a new message.
-        let ww = width("Write", type_size::XS, Weight::Medium) + em(18.0);
-        let m = self.mail.clone();
-        area(ctx, Rect::new(w - 12.0 - ww, head_h() / 2.0 - em(12.0), ww, em(24.0)), t.accent_fg(), move || {
-            m.close_side();
-            m.write_new();
-        });
-        text(ctx, w - 12.0 - ww + em(9.0), head_h() / 2.0, "Write", type_size::XS, Weight::Medium, t.bg_canvas());
-        ctx.pop();
-        let mut y = head_h();
+        let y_end = y0 + h;
+        rect(ctx, Rect::new(0.0, y0, w, h), t.bg_surface());
+        rect(ctx, Rect::new(w - 1.0, y0, 1.0, h), t.border_default());
+        let mut y = y0 + em(6.0);
         self.search_box(ctx, ui, w, y);
         y += search_h();
         for p in &ui.places {
@@ -3596,18 +4059,25 @@ impl MailView {
             }
             let sel = ui.folder == Some(p.folder) && ui.search.is_none();
             let (m, f) = (self.mail.clone(), p.folder);
-            area(ctx, Rect::new(8.0, y + 1.0, w - 16.0, place_h() - 2.0), if sel { t.selection_bg() } else { Color::TRANSPARENT }, move || {
+            area(ctx, Rect::new(8.0, y + 1.0, w - 16.0, place_h() - 2.0), if sel { t.accent_bg() } else { Color::TRANSPARENT }, move || {
                 m.close_side();
                 m.choose_folder(f);
             });
             let n = if p.count > 0 { p.count.to_string() } else { String::new() };
             let nw = width(&n, type_size::SM, Weight::Semibold);
             let wt = if sel { Weight::Semibold } else { Weight::Regular };
-            text(ctx, 20.0, y + place_h() / 2.0, &fit(&p.label, type_size::SM, wt, w - 48.0 - nw), type_size::SM, wt, t.text_primary());
-            text(ctx, w - 20.0 - nw, y + place_h() / 2.0, &n, type_size::SM, Weight::Semibold, t.text_primary());
+            let fg = if sel { t.accent_fg() } else { t.text_primary() };
+            let mut lx = 18.0;
+            if let Some(g) = rail_icon(p.role) {
+                let ic_col = if sel { t.accent_fg() } else { t.text_secondary() };
+                pergola::widgets::Glyph::new(g).size(14.0).color(ic_col).at(lx, y + place_h() / 2.0 - 7.0).emit(ctx);
+                lx += 20.0;
+            }
+            text(ctx, lx, y + place_h() / 2.0, &fit(&p.label, type_size::SM, wt, (w - lx - 22.0 - nw).max(20.0)), type_size::SM, wt, fg);
+            text(ctx, w - 20.0 - nw, y + place_h() / 2.0, &n, type_size::SM, Weight::Semibold, fg);
             ctx.pop();
             y += place_h();
-            if y > h {
+            if y > y_end {
                 break;
             }
         }
@@ -3621,55 +4091,57 @@ impl MailView {
             y += em(32.0) + place_h();
         }
         // Views (§15.2): the newsletter lane, the screener's.
-        if !ui.views.is_empty() && y < h {
+        if !ui.views.is_empty() && y < y_end {
             y += em(8.0);
             text(ctx, 16.0, y + em(10.0), "VIEWS", type_size::XS, Weight::Semibold, t.text_secondary());
             y += em(20.0);
             for &(lane, n) in &ui.views {
                 let sel = ui.search.as_ref().is_some_and(|s| s.view == Some(lane));
                 let m = self.mail.clone();
-                area(ctx, Rect::new(8.0, y + 1.0, w - 16.0, place_h() - 2.0), if sel { t.selection_bg() } else { Color::TRANSPARENT }, move || {
+                area(ctx, Rect::new(8.0, y + 1.0, w - 16.0, place_h() - 2.0), if sel { t.accent_bg() } else { Color::TRANSPARENT }, move || {
                     m.close_side();
                     m.show_view(lane);
                 });
                 let wt = if sel { Weight::Semibold } else { Weight::Regular };
+                let fg = if sel { t.accent_fg() } else { t.text_primary() };
                 let n = if n > 0 { n.to_string() } else { String::new() };
                 let nw = width(&n, type_size::SM, Weight::Semibold);
-                text(ctx, 20.0, y + place_h() / 2.0, &fit(lane.label(), type_size::SM, wt, w - 48.0 - nw), type_size::SM, wt, t.text_primary());
+                text(ctx, 20.0, y + place_h() / 2.0, &fit(lane.label(), type_size::SM, wt, w - 48.0 - nw), type_size::SM, wt, fg);
                 // Overdue Later items are marked (§15.2).
-                let nc = if lane == Lane::Later && ui.overdue > 0 { t.danger_fg() } else { t.text_primary() };
+                let nc = if lane == Lane::Later && ui.overdue > 0 { t.danger_fg() } else { fg };
                 text(ctx, w - 20.0 - nw, y + place_h() / 2.0, &n, type_size::SM, Weight::Semibold, nc);
                 ctx.pop();
                 y += place_h();
             }
         }
         // Saved searches (smart folders, §11.2) under the folders.
-        if !ui.saved.is_empty() && y < h {
+        if !ui.saved.is_empty() && y < y_end {
             y += em(8.0);
             text(ctx, 16.0, y + em(10.0), "SAVED SEARCHES", type_size::XS, Weight::Semibold, t.text_secondary());
             y += em(20.0);
             for p in &ui.saved {
                 let sel = ui.search.as_ref().is_some_and(|s| s.saved == Some(p.id));
                 let (m, q, id) = (self.mail.clone(), p.query.clone(), p.id);
-                area(ctx, Rect::new(8.0, y + 1.0, w - 16.0, place_h() - 2.0), if sel { t.selection_bg() } else { Color::TRANSPARENT }, move || {
+                area(ctx, Rect::new(8.0, y + 1.0, w - 16.0, place_h() - 2.0), if sel { t.accent_bg() } else { Color::TRANSPARENT }, move || {
                     m.close_side();
                     m.search_for(&q, Some(id));
                 });
                 let wt = if sel { Weight::Semibold } else { Weight::Regular };
-                text(ctx, 20.0, y + place_h() / 2.0, &fit(&p.name, type_size::SM, wt, w - 40.0), type_size::SM, wt, t.text_primary());
+                let fg = if sel { t.accent_fg() } else { t.text_primary() };
+                text(ctx, 20.0, y + place_h() / 2.0, &fit(&p.name, type_size::SM, wt, w - 40.0), type_size::SM, wt, fg);
                 ctx.pop();
                 y += place_h();
-                if y > h {
+                if y > y_end {
                     break;
                 }
             }
         }
-        // Settings (,), kept at the foot of the sidebar.
+        // Settings (,), kept at the foot of the sidebar above StatusBar.
         {
-            let fy = h - place_h() - 8.0;
+            let fy = y_end - place_h() - 8.0;
             let send_top = if ui.send_status_visible { fy - place_h() } else { fy };
             let foot_top = if ui.at_rest.is_some() { send_top - place_h() } else { send_top };
-            rect(ctx, Rect::new(0.0, foot_top - 8.0, w - 1.0, h - foot_top + 8.0), t.bg_surface());
+            rect(ctx, Rect::new(0.0, foot_top - 8.0, w - 1.0, (y_end - foot_top + 8.0).max(0.0)), t.bg_surface());
             if let Some((line, refused)) = ui.at_rest {
                 let c = if refused { t.danger_fg() } else { t.text_secondary() };
                 text(ctx, 20.0, foot_top + place_h() / 2.0, &fit(line, type_size::XS, Weight::Regular, w - 40.0), type_size::XS, Weight::Regular, c);
@@ -3677,18 +4149,19 @@ impl MailView {
             if ui.send_status_visible {
                 let lane = Lane::SendStatus;
                 let selected = ui.search.as_ref().is_some_and(|s| s.view == Some(lane));
-                let fill = if selected { t.selection_bg() } else { Color::TRANSPARENT };
+                let fill = if selected { t.accent_bg() } else { Color::TRANSPARENT };
                 let m = self.mail.clone();
                 area(ctx, Rect::new(8.0, send_top, w - 16.0, place_h()), fill, move || {
                     m.close_side();
                     m.show_view(lane);
                 });
-                text(ctx, 20.0, send_top + place_h() / 2.0, lane.label(), type_size::SM, Weight::Medium, t.text_primary());
+                text(ctx, 20.0, send_top + place_h() / 2.0, lane.label(), type_size::SM, Weight::Medium, if selected { t.accent_fg() } else { t.text_primary() });
                 ctx.pop();
             }
             let m = self.mail.clone();
             area(ctx, Rect::new(8.0, fy, w - 16.0, place_h()), Color::TRANSPARENT, move || m.ask_settings());
-            text(ctx, 20.0, fy + place_h() / 2.0, "Settings", type_size::SM, Weight::Regular, t.text_secondary());
+            pergola::widgets::Glyph::new(phosphor::GEAR).size(14.0).color(t.text_secondary()).at(18.0, fy + place_h() / 2.0 - 7.0).emit(ctx);
+            text(ctx, 38.0, fy + place_h() / 2.0, "Settings", type_size::SM, Weight::Regular, t.text_secondary());
             ctx.pop();
         }
     }
@@ -3741,46 +4214,60 @@ impl MailView {
 
     /// The quick-filter chips under the list's header, wrapped to the
     /// list's width: their height.
-    fn chips(&self, ctx: &mut Ctx, ui: &Ui, x0: f32, w: f32) -> f32 {
+    fn chips(&self, ctx: &mut Ctx, ui: &Ui, x0: f32, y_top: f32, w: f32) -> f32 {
         let t = ctx.theme;
         let (ch, gap) = (em(24.0), em(6.0));
-        let (mut x, mut y) = (x0 + 12.0, head_h() + em(4.0));
+        let (mut x, mut y) = (x0 + 12.0, y_top + em(4.0));
         let bits = self.mail.chips_on(ui);
         for (bit, label) in mail_engine::quick::CHIPS {
-            let lw = width(label, type_size::XS, Weight::Medium) + em(20.0);
+            let ic_w = 14.0 + space::XXS;
+            let lw = width(label, type_size::XS, Weight::Medium) + ic_w + em(18.0);
             if x + lw > x0 + w - 12.0 && x > x0 + 12.0 {
                 x = x0 + 12.0;
                 y += ch + gap;
             }
             let on = bits & bit != 0;
             let r = Rect::new(x, y, lw, ch);
-            ctx.add(Node::Rect { rect: Rect::new(r.x() - 1.0, r.y() - 1.0, r.w() + 2.0, r.h() + 2.0), fill: if on { t.accent_fg() } else { t.border_default() }, radius: ch / 2.0 + 1.0 });
+            ctx.add(Node::Rect { rect: Rect::new(r.x() - 1.0, r.y() - 1.0, r.w() + 2.0, r.h() + 2.0), fill: if on { t.accent_mark() } else { t.border_default() }, radius: ch / 2.0 + 1.0 });
             let m = self.mail.clone();
-            let id = ctx.push(Node::Rect { rect: r, fill: if on { t.selection_bg() } else { t.bg_canvas() }, radius: ch / 2.0 });
+            let id = ctx.push(Node::Rect { rect: r, fill: if on { t.accent_bg() } else { t.bg_canvas() }, radius: ch / 2.0 });
             if !on && ctx.is_hovered(id) {
                 if let Some(Node::Rect { fill, .. }) = ctx.tree.get_mut(id) {
                     *fill = t.state_hover();
                 }
             }
             ctx.on_click(id, move || m.toggle_quick(bit));
-            text(ctx, x + em(10.0), y + ch / 2.0, label, type_size::XS, Weight::Medium, if on { t.text_primary() } else { t.text_secondary() });
+            let fg = if on { t.accent_fg() } else { t.text_secondary() };
+            pergola::widgets::Glyph::new(chip_icon(bit))
+                .size(14.0)
+                .color(fg)
+                .at(x + em(8.0), y + ch / 2.0 - 7.0)
+                .emit(ctx);
+            text(ctx, x + em(8.0) + ic_w, y + ch / 2.0, label, type_size::XS, Weight::Medium, fg);
             ctx.pop();
             x += lw + gap;
         }
         // A search's results: its chips only (Save search keeps them).
         if ui.search.is_some() {
-            return y + ch + em(8.0) - head_h();
+            return y + ch + em(8.0) - y_top;
         }
         // Grouping (§11.7): a press moves to the next way.
         let label = ui.group.label();
-        let lw = width(label, type_size::XS, Weight::Medium) + em(28.0);
+        let ic_w = 14.0 + space::XXS;
+        let lw = width(label, type_size::XS, Weight::Medium) + ic_w + em(28.0);
         if x + lw > x0 + w - 12.0 && x > x0 + 12.0 {
             x = x0 + 12.0;
             y += ch + gap;
         }
         let m = self.mail.clone();
+        let grp_fg = if ui.group == Group::None { t.text_secondary() } else { t.accent_fg() };
         area(ctx, Rect::new(x, y, lw, ch), Color::TRANSPARENT, move || m.next_group());
-        text(ctx, x + em(8.0), y + ch / 2.0, &format!("{label} ⌄"), type_size::XS, Weight::Medium, if ui.group == Group::None { t.text_secondary() } else { t.accent_fg() });
+        pergola::widgets::Glyph::new(phosphor::FUNNEL_SIMPLE)
+            .size(14.0)
+            .color(grp_fg)
+            .at(x + em(6.0), y + ch / 2.0 - 7.0)
+            .emit(ctx);
+        text(ctx, x + em(6.0) + ic_w, y + ch / 2.0, &format!("{label} ⌄"), type_size::XS, Weight::Medium, grp_fg);
         ctx.pop();
         x += lw + gap;
         // Filters on: keep them as a smart folder in the sidebar.
@@ -3796,18 +4283,20 @@ impl MailView {
             text(ctx, x + em(8.0), y + ch / 2.0, label, type_size::XS, Weight::Medium, t.accent_fg());
             ctx.pop();
         }
-        y + ch + em(8.0) - head_h()
+        y + ch + em(8.0) - y_top
     }
 
     /// The list; `menu`: with ≡ for the places at the header's left
     /// (narrow windows).
-    fn list(&self, ctx: &mut Ctx, ui: &Ui, x0: f32, w: f32, h: f32, menu: bool) {
+    fn list(&self, ctx: &mut Ctx, ui: &Ui, x0: f32, w: f32, y0: f32, h: f32, menu: bool) {
         let t = ctx.theme;
-        rect(ctx, Rect::new(x0 + w - 1.0, 0.0, 1.0, h), t.border_default());
+        let y_end = y0 + h;
+        rect(ctx, Rect::new(x0 + w - 1.0, y0, 1.0, h), t.border_default());
+        let hcy = y0 + head_h() / 2.0;
         let lead = if menu {
             let m = self.mail.clone();
-            area(ctx, Rect::new(x0 + 8.0, head_h() / 2.0 - em(14.0), em(28.0), em(28.0)), Color::TRANSPARENT, move || m.toggle_side());
-            text(ctx, x0 + 8.0 + em(8.0), head_h() / 2.0, "≡", type_size::LG, Weight::Regular, t.text_primary());
+            area(ctx, Rect::new(x0 + 8.0, hcy - em(14.0), em(28.0), em(28.0)), Color::TRANSPARENT, move || m.toggle_side());
+            text(ctx, x0 + 8.0 + em(8.0), hcy, "≡", type_size::LG, Weight::Regular, t.text_primary());
             ctx.pop();
             em(32.0)
         } else {
@@ -3858,37 +4347,25 @@ impl MailView {
             for (label, on) in buttons {
                 let lw = width(label, type_size::XS, Weight::Medium) + em(16.0);
                 sw_x -= lw;
-                area(ctx, Rect::new(sw_x, head_h() / 2.0 - em(12.0), lw, em(24.0)), Color::TRANSPARENT, on);
-                text(ctx, sw_x + em(8.0), head_h() / 2.0, label, type_size::XS, Weight::Medium, t.text_secondary());
+                area(ctx, Rect::new(sw_x, hcy - em(12.0), lw, em(24.0)), Color::TRANSPARENT, on);
+                text(ctx, sw_x + em(8.0), hcy, label, type_size::XS, Weight::Medium, t.text_secondary());
                 ctx.pop();
                 sw_x -= em(2.0);
             }
         }
-        // The Conversations | Messages switch at the header's right (§11.7).
-        if ui.folder.is_some() && ui.search.is_none() {
-            for (label, on) in [("Messages", false), ("Conversations", true)] {
-                let lw = width(label, type_size::XS, Weight::Medium) + em(16.0);
-                sw_x -= lw;
-                let sel = ui.conversations == on;
-                let m = self.mail.clone();
-                area(ctx, Rect::new(sw_x, head_h() / 2.0 - em(12.0), lw, em(24.0)), if sel { t.selection_bg() } else { Color::TRANSPARENT }, move || m.set_conversations(on));
-                text(ctx, sw_x + em(8.0), head_h() / 2.0, label, type_size::XS, Weight::Medium, if sel { t.text_primary() } else { t.text_secondary() });
-                ctx.pop();
-                sw_x -= em(2.0);
-            }
-        }
-        text(ctx, x0 + 16.0 + lead, head_h() / 2.0, &fit(&title, type_size::LG, Weight::Semibold, sw_x - x0 - 24.0 - lead), type_size::LG, Weight::Semibold, t.text_primary());
+        text(ctx, x0 + 16.0 + lead, hcy, &fit(&title, type_size::LG, Weight::Semibold, sw_x - x0 - 24.0 - lead), type_size::LG, Weight::Semibold, t.text_primary());
         // Quick filters (§11.7): chips under the header, combinable.
         let searching = ui.search.as_ref().is_some_and(|s| s.view.is_none() && !s.query.trim().is_empty());
-        let chips = if (ui.folder.is_some() && ui.search.is_none()) || searching { self.chips(ctx, ui, x0, w) } else { 0.0 };
+        let chips = if (ui.folder.is_some() && ui.search.is_none()) || searching { self.chips(ctx, ui, x0, y0 + head_h(), w) } else { 0.0 };
         self.mail.chips_h.set(chips);
-        let top = head_h() + chips;
+        let top = y0 + head_h() + chips;
+        let list_h = (y_end - top).max(0.0);
         if let Some(e) = &ui.error {
             text(ctx, x0 + 16.0, top + em(20.0), &fit(e, type_size::SM, Weight::Regular, w - 32.0), type_size::SM, Weight::Regular, t.danger_fg());
             return;
         }
         if ui.search.as_ref().is_some_and(|s| s.view == Some(Lane::SendStatus)) && !ui.send_rows.is_empty() {
-            self.send_status(ctx, ui, Rect::new(x0, top, w - 1.0, h - top));
+            self.send_status(ctx, ui, Rect::new(x0, top, w - 1.0, list_h));
             return;
         }
         if ui.count == 0 {
@@ -3925,13 +4402,13 @@ impl MailView {
             return;
         }
         if let Some(search) = ui.search.as_ref().filter(|s| s.hits.iter().any(|hit| !hit.files.is_empty())) {
-            self.file_grid(ctx, search, ui.cursor, Rect::new(x0, top, w - 1.0, h - top));
+            self.file_grid(ctx, search, ui.cursor, Rect::new(x0, top, w - 1.0, list_h));
             return;
         }
         let m = self.mail.clone();
         let cursor = ui.cursor;
         let now = (self.mail.now)();
-        VirtualList::new(self.mail.list.clone(), Rect::new(x0, top, w - 1.0, h - top), ui.count, row_h(), move |i, ctx| {
+        VirtualList::new(self.mail.list.clone(), Rect::new(x0, top, w - 1.0, list_h), ui.count, row_h(), move |i, ctx| {
             let t = ctx.theme;
             row(ctx, w - 1.0, row_h());
             // A section header (§11.7): its name, its unread count, and a
@@ -3960,7 +4437,7 @@ impl MailView {
             let mm = m.clone();
             area(ctx, Rect::new(6.0, 1.0, w - 13.0, row_h() - 2.0), if sel { t.selection_bg() } else { Color::TRANSPARENT }, move || mm.open(i));
             if sel {
-                ctx.add(Node::Rect { rect: Rect::new(6.0, 1.0, 3.0, row_h() - 2.0), fill: t.accent_fg(), radius: 1.5 });
+                ctx.add(Node::Rect { rect: Rect::new(6.0, 1.0, 3.0, row_h() - 2.0), fill: t.accent_mark(), radius: 1.5 });
             }
             let wt = if r.unread { Weight::Semibold } else { Weight::Regular };
             let date = crate::date_text(r.date, now);
@@ -4070,7 +4547,7 @@ impl MailView {
                     let left = x + (tile_w - gap - w) / 2.0;
                     ctx.add(Node::Image { rect: Rect::new(left, em(32.0) - h / 2.0, w, h), image: image.clone() });
                 } else {
-                    pergola::widgets::Glyph::new(crate::files::ph::FILE)
+                    pergola::widgets::Glyph::new(phosphor::FILE)
                         .size(30.0).color(t.text_primary()).at(x + em(10.0), em(21.0)).emit(ctx);
                 }
                 let label = fit(&file.name, type_size::SM, Weight::Semibold, tile_w - gap - em(20.0));
@@ -4086,55 +4563,23 @@ impl MailView {
         .emit(ctx);
     }
 
-    /// "Message archived · Undo z" (or "Sending… · Undo z") at the list's
-    /// foot while it can be undone.
-    fn toast(&self, ctx: &mut Ctx, ui: &Ui, x0: f32, w: f32, h: f32) {
-        let t = ctx.theme;
-        let now = (self.mail.now)();
-        // "Message archived · Undo z" at the list's foot while it can be undone.
-        if let Some(u) = ui.undo.as_ref().filter(|u| u.until >= now) {
-            let undo = "Undo";
-            // Its key, unless single keys are off.
-            let z = if self.mail.engine.prefs().single_keys { "z" } else { "" };
-            let uw = width(undo, type_size::XS, Weight::Semibold) + width(z, type_size::XS, Weight::Regular) + em(24.0);
-            let lw = width(&u.label, type_size::SM, Weight::Regular);
-            let bw = (lw + uw + em(36.0)).min(w - 24.0);
-            let (bx, by, bh) = (x0 + (w - bw) / 2.0, h - em(56.0), em(40.0));
-            ctx.add(Node::Rect { rect: Rect::new(bx, by, bw, bh), fill: t.text_primary(), radius: 8.0 });
-            text(ctx, bx + em(14.0), by + bh / 2.0, &fit(&u.label, type_size::SM, Weight::Regular, bw - uw - em(28.0)), type_size::SM, Weight::Regular, t.bg_canvas());
-            let m = self.mail.clone();
-            let ux = bx + bw - uw - em(8.0);
-            area(ctx, Rect::new(ux, by + em(8.0), uw, bh - em(16.0)), Color::TRANSPARENT, move || {
-                m.undo();
-            });
-            text(ctx, ux + em(8.0), by + bh / 2.0, undo, type_size::XS, Weight::Semibold, t.bg_canvas());
-            text(ctx, ux + uw - em(8.0) - width(z, type_size::XS, Weight::Regular), by + bh / 2.0, z, type_size::XS, Weight::Regular, t.bg_canvas());
-            ctx.pop();
-        } else if let Some((note, _)) = ui.file_note.as_ref().filter(|(_, until)| *until >= now) {
-            // What became of Open or Save.
-            let bw = (width(note, type_size::SM, Weight::Regular) + em(28.0)).min(w - 24.0);
-            let (bx, by, bh) = (x0 + (w - bw) / 2.0, h - em(56.0), em(40.0));
-            ctx.add(Node::Rect { rect: Rect::new(bx, by, bw, bh), fill: t.text_primary(), radius: 8.0 });
-            text(ctx, bx + em(14.0), by + bh / 2.0, &fit(note, type_size::SM, Weight::Regular, bw - em(28.0)), type_size::SM, Weight::Regular, t.bg_canvas());
-        }
-    }
-
     /// The reader; `back`: alone in the window, with Back (narrow).
-    fn reader(&self, ctx: &mut Ctx, ui: &Ui, x0: f32, w: f32, h: f32, back: bool) {
+    fn reader(&self, ctx: &mut Ctx, ui: &Ui, x0: f32, w: f32, y0: f32, h: f32, back: bool) {
         let t = ctx.theme;
+        let y_end = y0 + h;
         // The link bar takes the reader's foot (§7.6, §15.2).
-        let h = match &ui.link {
+        let y_end = match &ui.link {
             Some(l) => {
                 let bh = link_bar_h(l);
-                self.link_bar(ctx, l, x0, h - bh, w, bh);
-                h - bh
+                self.link_bar(ctx, l, x0, y_end - bh, w, bh);
+                y_end - bh
             }
-            None => h,
+            None => y_end,
         };
         let Some(s) = &ui.reading else {
             if ui.count > 0 {
                 let msg = "Choose a message to read";
-                text(ctx, x0 + (w - width(msg, type_size::SM, Weight::Regular)) / 2.0, h / 2.0, msg, type_size::SM, Weight::Regular, t.text_secondary());
+                text(ctx, x0 + (w - width(msg, type_size::SM, Weight::Regular)) / 2.0, y0 + (y_end - y0) / 2.0, msg, type_size::SM, Weight::Regular, t.text_secondary());
             }
             return;
         };
@@ -4142,56 +4587,25 @@ impl MailView {
         let col = w.min(read_max() + 2.0 * pad);
         let x = x0 + (w - col) / 2.0 + pad;
         let tw = col - 2.0 * pad;
-        // Its actions at the right, each with its key (§15.5).
-        let mut bx = x0 + w - 16.0;
-        use mail_compose::reply::Kind;
-        let m = &self.mail;
-        let buttons: Vec<(&str, &str, Box<dyn Fn()>)> = vec![
-            ("Print", "⌃P", { let m = m.clone(); Box::new(move || { m.print_current(); }) }),
-            ("Delete", "#", { let m = m.clone(); Box::new(move || m.act(mail_engine::Action::Delete)) }),
-            (if m.reading_junk() { "Not junk" } else { "Junk" }, "!", { let m = m.clone(); Box::new(move || m.junk()) }),
-            ("Later", "l", { let m = m.clone(); Box::new(move || m.ask_later()) }),
-            ("Archive", "e", { let m = m.clone(); Box::new(move || m.act(mail_engine::Action::Archive)) }),
-            ("Forward", "f", { let m = m.clone(); Box::new(move || m.reply(Kind::Forward)) }),
-            ("Reply all", "a", { let m = m.clone(); Box::new(move || m.reply(Kind::ReplyAll)) }),
-            ("Reply", "r", { let m = m.clone(); Box::new(move || m.reply(Kind::Reply)) }),
-        ];
-        // Alone in a narrow window: Back at the left, and the main
-        // actions (the rest by key or Ctrl-K).
         let mut lead = 0.0;
-        let buttons: Vec<_> = if back {
+        if back {
             let bw = width("‹ Back", type_size::XS, Weight::Medium) + em(18.0);
-            let mm = m.clone();
-            area(ctx, Rect::new(x0 + 8.0, em(34.0) - em(12.0), bw, em(24.0)), t.bg_window(), move || {
+            let mm = self.mail.clone();
+            area(ctx, Rect::new(x0 + 8.0, y0 + em(34.0) - em(12.0), bw, em(24.0)), t.bg_window(), move || {
                 mm.back();
             });
-            text(ctx, x0 + 8.0 + em(9.0), em(34.0), "‹ Back", type_size::XS, Weight::Medium, t.text_primary());
+            text(ctx, x0 + 8.0 + em(9.0), y0 + em(34.0), "‹ Back", type_size::XS, Weight::Medium, t.text_primary());
             ctx.pop();
             lead = (x0 + 8.0 + bw + em(8.0) - x).max(0.0);
-            let keep = if w < em(560.0) { &["Archive", "Reply"][..] } else { &["Delete", "Later", "Archive", "Reply"][..] };
-            buttons.into_iter().filter(|b| keep.contains(&b.0)).collect()
-        } else {
-            buttons
-        };
-        // With single-key shortcuts off, their keys aren't shown.
-        let singles = self.mail.engine.prefs().single_keys;
-        for (label, k, on) in buttons {
-            let k = if singles || k.chars().count() > 1 { k } else { "" };
-            let lw = width(label, type_size::XS, Weight::Medium) + width(k, type_size::XS, Weight::Regular) + em(26.0);
-            bx -= lw;
-            area(ctx, Rect::new(bx, em(34.0) - em(12.0), lw, em(24.0)), t.bg_window(), on);
-            text(ctx, bx + em(9.0), em(34.0), label, type_size::XS, Weight::Medium, t.text_primary());
-            text(ctx, bx + lw - em(9.0) - width(k, type_size::XS, Weight::Regular), em(34.0), k, type_size::XS, Weight::Regular, t.text_tertiary());
-            ctx.pop();
-            bx -= em(6.0);
         }
-        // The heading: the subject in full, who is in it.
-        let sw = (tw - lead).min(bx - x - lead - em(8.0)).max(0.0);
-        text(ctx, x + lead, em(34.0), &fit(&s.subject, type_size::XL, Weight::Semibold, sw), type_size::XL, Weight::Semibold, t.text_primary());
+        // The heading: the subject in full, who is in it (actions live in HeaderBar's QuickAccessBar).
+        let sw = (tw - lead).max(0.0);
+        text(ctx, x + lead, y0 + em(34.0), &fit(&s.subject, type_size::XL, Weight::Semibold, sw), type_size::XL, Weight::Semibold, t.text_primary());
         if !s.people.is_empty() {
-            text(ctx, x, em(62.0), &fit(&s.people, type_size::SM, Weight::Regular, tw), type_size::SM, Weight::Regular, t.text_secondary());
+            text(ctx, x, y0 + em(62.0), &fit(&s.people, type_size::SM, Weight::Regular, tw), type_size::SM, Weight::Regular, t.text_secondary());
         }
-        rect(ctx, Rect::new(x, read_head_h() - 1.0, tw, 1.0), t.border_default());
+        let read_top = y0 + read_head_h();
+        rect(ctx, Rect::new(x, read_top - 1.0, tw, 1.0), t.border_default());
         let key = (s.version, tw.to_bits());
         let items = {
             let mut c = self.laid.borrow_mut();
@@ -4208,22 +4622,22 @@ impl MailView {
         let (m, lh, xi) = (self.mail.clone(), line_h(), x - x0);
         // With an HTML body framed, the lines above it take at most what
         // they need, up to two fifths of the reader, and the frame the rest.
-        let area_h = h - read_head_h();
+        let area_h = (y_end - read_top).max(0.0);
         let look = ui.look.as_ref().filter(|_| self.mail.look_shown(ui));
         let list_h = match (s.framed, look) {
             (Some(_), _) | (_, Some(_)) => (items.len() as f32 * lh).min((area_h * 0.4).max(3.0 * lh)).min(area_h),
             _ => area_h,
         };
         if let Some(l) = look {
-            self.look_pane(ctx, l, x0, read_head_h() + list_h, w, h);
+            self.look_pane(ctx, l, x0, read_top + list_h, w, y_end);
         } else if s.framed.is_some() {
-            let fy = read_head_h() + list_h;
+            let fy = read_top + list_h;
             rect(ctx, Rect::new(x0 + 16.0, fy, w - 32.0, 1.0), t.border_default());
             // The slot the doc-viewer is bound into (an opaque rect until it is).
-            let id = ctx.add(Node::Rect { rect: Rect::new(x0 + 1.0, fy + 1.0, w - 1.0, (h - fy - 1.0).max(0.0)), fill: t.bg_canvas(), radius: 0.0 });
+            let id = ctx.add(Node::Rect { rect: Rect::new(x0 + 1.0, fy + 1.0, w - 1.0, (y_end - fy - 1.0).max(0.0)), fill: t.bg_canvas(), radius: 0.0 });
             ctx.slot(id, FRAME_SLOT);
         }
-        VirtualList::new(self.mail.reader.clone(), Rect::new(x0, read_head_h(), w, list_h), items.len(), lh, move |i, ctx| {
+        VirtualList::new(self.mail.reader.clone(), Rect::new(x0, read_top, w, list_h), items.len(), lh, move |i, ctx| {
             row(ctx, w, lh);
             draw_item(ctx, &items[i], &shown, &m, xi, tw, lh);
             ctx.pop();
@@ -4232,10 +4646,10 @@ impl MailView {
         .backdrop(t.bg_canvas())
         .emit(ctx);
         if let Some(k) = ui.later_sheet {
-            self.later_sheet(ctx, k, x0 + w - 16.0, read_head_h() + 8.0);
+            self.later_sheet(ctx, k, x0 + w - 16.0, read_top + 8.0);
         }
         if let Some(o) = &ui.open_with {
-            self.open_with_sheet(ctx, o, x0 + w - 16.0, read_head_h() + 8.0);
+            self.open_with_sheet(ctx, o, x0 + w - 16.0, read_top + 8.0);
         }
     }
 
@@ -4290,15 +4704,6 @@ impl MailView {
         text(ctx, sx + sw - em(12.0) - cw + em(8.0), y + em(12.0), "Cancel", type_size::XS, Weight::Medium, t.accent_fg());
         ctx.pop();
         ctx.pop();
-    }
-
-    /// The command palette (§15.5): what is typed, then what it finds,
-    /// each with its key; a press does one.
-    fn palette(&self, ctx: &mut Ctx, p: &crate::palette::Palette, w: f32) {
-        let m = self.mail.clone();
-        draw_palette(ctx, p, &self.mail.palette_shown(), w, head_h() + em(8.0), Rc::new(move |i| {
-            m.palette_run(i);
-        }));
     }
 
     /// The Later sheet (§11.4): what for, then when (each with its key).
@@ -4422,12 +4827,27 @@ impl MailView {
         let cy = y0 + em(20.0);
         // The buttons at the right: Open, Copy, close.
         let mut bx = x0 + w - 12.0;
-        let mut button = |ctx: &mut Ctx, label: &str, primary: bool, on: Box<dyn Fn()>| -> f32 {
+        let mut button = |ctx: &mut Ctx, label: &str, emphasized: bool, on: Box<dyn Fn()>| -> f32 {
             let lw = width(label, type_size::XS, Weight::Medium) + em(18.0);
             bx -= lw;
-            let id = ctx.push(Node::Rect { rect: Rect::new(bx, cy - em(12.0), lw, em(24.0)), fill: if primary { t.accent_fg() } else { t.bg_canvas() }, radius: 5.0 });
+            let r = Rect::new(bx, cy - em(12.0), lw, em(24.0));
+            let edge = if emphasized { t.accent_mark() } else { t.border_strong() };
+            let id = ctx.push(Node::Rect { rect: r, fill: edge, radius: radius::SM });
+            let base = if emphasized { t.accent_bg() } else { t.bg_elevated() };
+            let fill = if ctx.is_pressed(id) {
+                t.state_pressed().over(base)
+            } else if ctx.is_hovered(id) {
+                t.state_hover().over(base)
+            } else {
+                base
+            };
+            ctx.add(Node::Rect {
+                rect: Rect::new(r.x() + stroke::DEFAULT, r.y() + stroke::DEFAULT, (r.w() - 2.0 * stroke::DEFAULT).max(1.0), (r.h() - 2.0 * stroke::DEFAULT).max(1.0)),
+                fill,
+                radius: (radius::SM - stroke::DEFAULT).max(0.0),
+            });
             ctx.on_click(id, on);
-            text(ctx, bx + em(9.0), cy, label, type_size::XS, Weight::Medium, if primary { t.bg_canvas() } else { t.text_primary() });
+            text(ctx, bx + em(9.0), cy, label, type_size::XS, Weight::Medium, if emphasized { t.accent_fg() } else { t.text_primary() });
             ctx.pop();
             bx -= em(6.0);
             bx
@@ -4563,7 +4983,7 @@ fn draw_item(ctx: &mut Ctx, item: &Item, s: &Shown, mail: &Mail, x: f32, tw: f32
             let b = "Show them";
             let bw = width(b, type_size::XS, Weight::Medium) + em(18.0);
             let label = fit(&label, type_size::XS, Weight::Medium, (tw - bw - em(12.0)).max(em(60.0)));
-            pergola::widgets::Glyph::new(crate::files::ph::PAPERCLIP).size(type_size::SM).color(t.text_secondary()).at(x, cy - em(type_size::SM) * 0.75).emit(ctx);
+            pergola::widgets::Glyph::new(phosphor::PAPERCLIP).size(type_size::SM).color(t.text_secondary()).at(x, cy - em(type_size::SM) * 0.75).emit(ctx);
             let lx = x + em(20.0);
             text(ctx, lx, cy, &label, type_size::XS, Weight::Medium, t.text_secondary());
             let bx = lx + width(&label, type_size::XS, Weight::Medium) + em(12.0);
@@ -4664,7 +5084,7 @@ fn draw_item(ctx: &mut Ctx, item: &Item, s: &Shown, mail: &Mail, x: f32, tw: f32
             // One panel over the lines: rounded at its ends, an accent at its left.
             let (py, ph) = (if top { em(4.0) } else { 0.0 }, lh - if top { em(4.0) } else { 0.0 } - if last { em(4.0) } else { 0.0 });
             rect(ctx, Rect::new(x, py, tw, ph), t.bg_window());
-            rect(ctx, Rect::new(x, py, 3.0, ph), t.accent_fg());
+            rect(ctx, Rect::new(x, py, 3.0, ph), t.accent_mark());
             match item {
                 Item::CardTitle(_) => {
                     let kind = c.kind.label().to_uppercase();
@@ -4735,9 +5155,9 @@ fn draw_item(ctx: &mut Ctx, item: &Item, s: &Shown, mail: &Mail, x: f32, tw: f32
         Item::New => {
             let label = "New since you last looked";
             let lw = width(label, type_size::XS, Weight::Semibold);
-            rect(ctx, Rect::new(x, cy, (tw - lw) / 2.0 - em(8.0), 1.0), t.accent_fg());
+            rect(ctx, Rect::new(x, cy, (tw - lw) / 2.0 - em(8.0), 1.0), t.accent_mark());
             text(ctx, x + (tw - lw) / 2.0, cy, label, type_size::XS, Weight::Semibold, t.accent_fg());
-            rect(ctx, Rect::new(x + (tw + lw) / 2.0 + em(8.0), cy, (tw - lw) / 2.0 - em(8.0), 1.0), t.accent_fg());
+            rect(ctx, Rect::new(x + (tw + lw) / 2.0 + em(8.0), cy, (tw - lw) / 2.0 - em(8.0), 1.0), t.accent_mark());
         }
         Item::Text { depth, spans } => {
             for d in 0..*depth {
@@ -4841,7 +5261,7 @@ fn draw_item(ctx: &mut Ctx, item: &Item, s: &Shown, mail: &Mail, x: f32, tw: f32
                 let mm = mail.clone();
                 button(ctx, "Quick look", Box::new(move || mm.look_file(k, i)));
             }
-            let (glyph, gc) = if f.warn.is_some() { (crate::files::ph::WARNING, t.warning_fg()) } else { (f.icon, t.text_secondary()) };
+            let (glyph, gc) = if f.warn.is_some() { (phosphor::WARNING, t.warning_fg()) } else { (f.icon, t.text_secondary()) };
             pergola::widgets::Glyph::new(glyph).size(type_size::LG).color(gc).at(x, cy - em(type_size::LG) * 0.75).emit(ctx);
             let nx = x + em(26.0);
             let room = bx - nx - em(8.0);
@@ -4860,43 +5280,4 @@ fn draw_item(ctx: &mut Ctx, item: &Item, s: &Shown, mail: &Mail, x: f32, tw: f32
         }
         Item::Gap => {}
     }
-}
-
-pub(crate) fn draw_palette(ctx: &mut Ctx, p: &crate::palette::Palette, shown: &[crate::palette::Entry], w: f32, top: f32, run: Rc<dyn Fn(usize)>) {
-    let t = ctx.theme;
-    let row = em(30.0);
-    let pw = em(440.0).min(w - em(32.0));
-    let field = em(40.0);
-    let ph = field + 1.0 + (shown.len().max(1)) as f32 * row + em(8.0);
-    let (px, py) = ((w - pw) / 2.0, top);
-    ctx.push(Node::Rect { rect: Rect::new(px - 1.0, py - 1.0, pw + 2.0, ph + 2.0), fill: t.border_strong(), radius: 9.0 });
-    ctx.add(Node::Rect { rect: Rect::new(px, py, pw, ph), fill: t.bg_window(), radius: 8.0 });
-    let cy = py + field / 2.0;
-    if p.query.is_empty() {
-        text(ctx, px + em(14.0), cy, "Type a command or a place", type_size::SM, Weight::Regular, t.text_tertiary());
-    } else {
-        let q = fit(&p.query, type_size::SM, Weight::Regular, pw - em(40.0));
-        text(ctx, px + em(14.0), cy, &q, type_size::SM, Weight::Regular, t.text_primary());
-    }
-    let lh = em(type_size::SM) * 1.3;
-    let cx = px + em(14.0) + if p.query.is_empty() { 0.0 } else { width(&fit(&p.query, type_size::SM, Weight::Regular, pw - em(40.0)), type_size::SM, Weight::Regular) };
-    ctx.add(Node::Rect { rect: Rect::new(cx, cy - lh / 2.0, 1.5, lh), fill: t.accent_fg(), radius: 0.0 });
-    ctx.add(Node::Rect { rect: Rect::new(px, py + field, pw, 1.0), fill: t.border_default(), radius: 0.0 });
-    let mut y = py + field + 1.0 + em(4.0);
-    if shown.is_empty() {
-        text(ctx, px + em(14.0), y + row / 2.0, "Nothing matches", type_size::SM, Weight::Regular, t.text_secondary());
-    }
-    for (i, e) in shown.iter().enumerate() {
-        let run = run.clone();
-        let sel = i == p.sel.min(shown.len().saturating_sub(1));
-        area(ctx, Rect::new(px + em(6.0), y, pw - em(12.0), row), if sel { t.selection_bg() } else { Color::TRANSPARENT }, move || run(i));
-        let kw = if e.key.is_empty() { 0.0 } else { width(e.key, type_size::XS, Weight::Regular) + em(12.0) };
-        text(ctx, px + em(14.0), y + row / 2.0, &fit(&e.label, type_size::SM, Weight::Regular, pw - em(28.0) - kw), type_size::SM, Weight::Regular, t.text_primary());
-        if !e.key.is_empty() {
-            text(ctx, px + pw - em(14.0) - width(e.key, type_size::XS, Weight::Regular), y + row / 2.0, e.key, type_size::XS, Weight::Regular, t.text_tertiary());
-        }
-        ctx.pop();
-        y += row;
-    }
-    ctx.pop();
 }

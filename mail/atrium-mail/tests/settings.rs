@@ -47,7 +47,7 @@ fn settings_window() {
     let dirty = Arc::new(AtomicBool::new(true));
     let s = Settings::new(engine.clone(), dirty.clone(), dir.path().join("no-arcad.sock"));
     let mut app = App::new_with_flag(SettingsView::new(s.clone(), (1040.0, 720.0)), dirty);
-    drawn(&mut app, &["Mail settings", "Done", "No accounts yet.", "Add an account…", "Notify about new mail", "Quiet hours"]);
+    drawn(&mut app, &["Mail Settings", "Done", "No accounts yet.", "Add an account…", "Notify about new mail", "Quiet hours"]);
 
     // A setup with no mail accounts can still open the trusted S/MIME sheet.
     assert!(texts(&app).iter().any(|t| t == "Add S/MIME identity"));
