@@ -136,7 +136,7 @@ fn draw(
         fr: &mut fr,
         k: scale,
     };
-    px.rect(0., 0., 620., 350., t.bg_window(), 0.)?;
+    px.rect(0., 0., 620., 350., t.bg_elevated(), 0.)?;
     px.text(
         font,
         21.,
@@ -177,7 +177,7 @@ fn draw(
             }
         }
         None => {
-            px.rect(OPEN.x, OPEN.y, OPEN.w, OPEN.h, t.accent_fg(), 6.)?;
+            px.rect(OPEN.x, OPEN.y, OPEN.w, OPEN.h, t.accent_fill(), 6.)?;
             px.text(
                 font,
                 15.,
@@ -191,7 +191,15 @@ fn draw(
                 }
                 .into(),
             )?;
-            px.rect(CANCEL.x, CANCEL.y, CANCEL.w, CANCEL.h, t.bg_elevated(), 6.)?;
+            px.rect(CANCEL.x, CANCEL.y, CANCEL.w, CANCEL.h, t.border_strong(), 6.)?;
+            px.rect(
+                CANCEL.x + 1.,
+                CANCEL.y + 1.,
+                CANCEL.w - 2.,
+                CANCEL.h - 2.,
+                t.bg_elevated(),
+                5.,
+            )?;
             px.text(font, 15., 266., 254., t.text_primary(), "Cancel".into())?;
         }
     }

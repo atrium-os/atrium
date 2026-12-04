@@ -48,6 +48,7 @@ struct Embed {
     win: Connection,
     window_id: u32,
     font: view::Font,
+    icon_font: Option<u32>,
     parent: Option<Parent>,
     print_sheet: bool,
     printer: Option<PrinterBinding>,
@@ -259,6 +260,7 @@ fn main() -> ExitCode {
                         }
                     };
                     let font = view::Font::open(&mut win);
+                    let icon_font = view::open_icon_font(&mut win);
                     let scale = view::Scale { k: win.window_scale(window_id), text: win.appearance().map(|a| a.text_scale()).unwrap_or(1.0) };
                     // The parent as the registry has it, by the uid limend
                     // read off its connection; `parent_app` is only a check.
@@ -275,7 +277,7 @@ fn main() -> ExitCode {
                     if parent.is_none() && !print_sheet {
                         field.notice = Some(Notice::UnknownApp);
                     }
-                    let mut e = Embed { win, window_id, font, parent, print_sheet, printer: None, field, size: (240.0, 36.0), scale, look: view::Look::default(), shown_chip: None, pressed_at: None, dirty: true };
+                    let mut e = Embed { win, window_id, font, icon_font, parent, print_sheet, printer: None, field, size: (240.0, 36.0), scale, look: view::Look::default(), shown_chip: None, pressed_at: None, dirty: true };
                     if let Err(err) = cx.child.ready(embed, token) {
                         eprintln!("arca-ui: ready {embed}: {err:?}");
                         let _ = e.win.window_destroy(window_id);
@@ -407,7 +409,7 @@ fn main() -> ExitCode {
             if e.dirty {
                 e.dirty = false;
                 let who = e.parent.as_ref().map_or("unknown app", |p| p.app_id.as_str()).to_string();
-                match view::draw(&mut e.win, e.font, &e.field, &who, e.look, e.size.0, e.size.1, e.scale) {
+                match view::draw_with_icon(&mut e.win, e.font, e.icon_font, &e.field, &who, e.look, e.size.0, e.size.1, e.scale) {
                     Ok(()) => {
                         let chip = view::layout(&e.field, e.size.0, e.size.1, e.scale.text).chip;
                         e.shown_chip = match (chip, e.shown_chip) {
