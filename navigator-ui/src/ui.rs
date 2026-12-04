@@ -10,58 +10,138 @@
 //! cover glyphs), and nodes that come and go (the field, the list) are
 //! drawn last so the ids before them stay put across a press.
 
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::Instant;
 
+use atrium_chrome::{
+    palette_trigger_hit, AppMark, CommandPalette, CommandPaletteState, PaletteEntry, APP_MARK_SIZE,
+};
 use pergola::geom::{Axis, Rect};
 use pergola::layout::{Align, FlexStyle};
 use pergola::node::Node;
-use pergola::theme::{font, type_size, Weight};
+use pergola::theme::{font, radius, type_size, Weight};
 use pergola::view::{Ctx, View};
-use pergola::widgets::Glyph;
+use pergola::widgets::{phosphor, Glyph};
 use pergola::{Color, Mutable, NodeId, TextStyle};
 
 use crate::fake;
-use crate::shell::em;
 use crate::history::Clear;
+use crate::keys::Action;
+use crate::shell::em;
 use crate::shell::{self, Geo, Shell, DROP_LABEL, DROP_ROW, HIST_DAY, PAGE_SLOT};
 use crate::trail::{self, Light, Prompt, RowMedia, Tier};
 use crate::where_field::Source;
 
-/// Phosphor codepoints (fonts/phosphor/Phosphor.ttf, regular weight).
-pub mod ph {
-    pub use pergola::widgets::phosphor::*;
-    pub const ARROW_LEFT: char = '\u{e058}';
-    pub const ARROW_RIGHT: char = '\u{e06c}';
-    pub const ARROW_CLOCKWISE: char = '\u{e036}';
-    pub const TEXT_AA: char = '\u{e6ee}';
-    pub const DOTS_THREE: char = '\u{e1fe}';
-    pub const STAR: char = '\u{e46a}';
-    pub const USER: char = '\u{e4c2}';
-    pub const USER_CIRCLE: char = '\u{e4c4}';
-    pub const CARET_DOWN: char = '\u{e136}';
-    pub const CARET_UP: char = '\u{e13c}';
-    pub const MINUS: char = '\u{e32a}';
-    pub const DOWNLOAD: char = '\u{e20c}';
-    pub const CLOCK: char = '\u{e1a0}';
-    pub const BOOKMARK: char = '\u{e0ea}';
-    pub const EYE_SLASH: char = '\u{e224}';
-    pub const FILE_TEXT: char = '\u{e23a}';
-    pub const FILM_STRIP: char = '\u{e792}';
-    pub const LIGHTNING: char = '\u{e2de}';
-    pub const SHIELD_CHECK: char = '\u{e40c}';
-    pub const WARNING: char = '\u{e4e0}';
-    pub const SIGN_OUT: char = '\u{e42a}';
-    pub const ARROW_SQUARE_OUT: char = '\u{e5de}';
-    pub const KEY: char = '\u{e2d6}';
-    pub const PASSWORD: char = '\u{e752}';
-    pub const TRASH_SIMPLE: char = '\u{e4a8}';
-    pub const CHECK: char = '\u{e182}';
-    pub const APP_WINDOW: char = '\u{e5da}';
-    pub const SHARE_NETWORK: char = '\u{e408}';
-    pub const PUSH_PIN: char = '\u{e3e2}';
-    pub const COOKIE: char = '\u{e6ca}';
-    pub const PRINTER: char = '\u{e3dc}';
-    pub const CLOCK_COUNTER_CLOCKWISE: char = '\u{e1a0}';
+/// Browser commands surfaced by the Atrium Command Palette (`Ctrl+Shift+P`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrowserCmd {
+    NewTab,
+    NewUnrecorded,
+    CloseTab,
+    ReopenTab,
+    Reload,
+    Back,
+    Forward,
+    FocusLocation,
+    ToggleRail,
+    ToggleStatusBar,
+    History,
+    Bookmark,
+    Downloads,
+    Print,
+    FindInPage,
+    SwitchPersona,
+    Settings,
+    MuteTab,
+}
+
+/// Ordered entries for the Navigator Command Palette (`Ctrl+Shift+P`).
+pub fn palette_entries() -> Vec<PaletteEntry<BrowserCmd>> {
+    vec![
+        PaletteEntry::new("New Tab / Trail", BrowserCmd::NewTab).category("Tabs").shortcut("Ctrl+T"),
+        PaletteEntry::new("New Unrecorded Tab", BrowserCmd::NewUnrecorded).category("Tabs").shortcut("Ctrl+Shift+N"),
+        PaletteEntry::new("Close Tab / Put Away", BrowserCmd::CloseTab).category("Tabs").shortcut("Ctrl+W"),
+        PaletteEntry::new("Reopen Closed Tab", BrowserCmd::ReopenTab).category("Tabs").shortcut("Ctrl+Shift+T"),
+        PaletteEntry::new("Reload Page", BrowserCmd::Reload).category("Navigation").shortcut("Ctrl+R"),
+        PaletteEntry::new("Back", BrowserCmd::Back).category("Navigation").shortcut("Alt+Left"),
+        PaletteEntry::new("Forward", BrowserCmd::Forward).category("Navigation").shortcut("Alt+Right"),
+        PaletteEntry::new("Focus Location Bar", BrowserCmd::FocusLocation).category("Navigation").shortcut("Ctrl+L"),
+        PaletteEntry::new("Toggle Rail", BrowserCmd::ToggleRail).category("View").shortcut("Ctrl+B"),
+        PaletteEntry::new("Toggle Status Bar", BrowserCmd::ToggleStatusBar).category("View").shortcut("Ctrl+/"),
+        PaletteEntry::new("History", BrowserCmd::History).category("Library").shortcut("Ctrl+H"),
+        PaletteEntry::new("Keep / Bookmark Page", BrowserCmd::Bookmark).category("Library").shortcut("Ctrl+D"),
+        PaletteEntry::new("Downloads", BrowserCmd::Downloads).category("Library"),
+        PaletteEntry::new("Print\u{2026}", BrowserCmd::Print).category("Page").shortcut("Ctrl+P"),
+        PaletteEntry::new("Find in Page", BrowserCmd::FindInPage).category("Page").shortcut("Ctrl+F"),
+        PaletteEntry::new("Switch Persona / Profile", BrowserCmd::SwitchPersona).category("Profile").shortcut("Ctrl+N"),
+        PaletteEntry::new("Reading Controls / Settings", BrowserCmd::Settings).category("Settings"),
+        PaletteEntry::new("Mute / Unmute Tab", BrowserCmd::MuteTab).category("Page").shortcut("Ctrl+M"),
+    ]
+}
+
+/// Executes a chosen Command Palette entry against `state`.
+pub fn run_palette_cmd(state: &Mutable<Shell>, cmd: BrowserCmd, now: f64) {
+    with(state, |s| match cmd {
+        BrowserCmd::NewTab => s.apply(Action::NewTrail, now),
+        BrowserCmd::NewUnrecorded => s.apply(Action::NewUnrecorded, now),
+        BrowserCmd::CloseTab => s.apply(Action::PutAway, now),
+        BrowserCmd::ReopenTab => s.apply(Action::BringBack, now),
+        BrowserCmd::Reload => s.apply(Action::Reload, now),
+        BrowserCmd::Back => s.apply(Action::Back, now),
+        BrowserCmd::Forward => s.apply(Action::Forward, now),
+        BrowserCmd::FocusLocation => s.apply(Action::FocusWhere, now),
+        BrowserCmd::ToggleRail => s.apply(Action::ToggleRail, now),
+        BrowserCmd::ToggleStatusBar => s.apply(Action::ToggleStatus, now),
+        BrowserCmd::History => s.apply(Action::History, now),
+        BrowserCmd::Bookmark => s.apply(Action::Keep, now),
+        BrowserCmd::Downloads => s.toggle_downloads(),
+        BrowserCmd::Print => s.apply(Action::Print, now),
+        BrowserCmd::FindInPage => s.apply(Action::Find, now),
+        BrowserCmd::SwitchPersona => s.press_persona_chip(),
+        BrowserCmd::Settings => {
+            if s.store.trail().page().is_some() {
+                s.toggle_reading();
+            } else {
+                s.toggle_more();
+            }
+        }
+        BrowserCmd::MuteTab => s.apply(Action::Mute, now),
+    });
+}
+
+/// Intercepts the Command Palette shortcut (`Ctrl+Shift+P` / `Cmd+Shift+P`)
+/// and open-palette navigation keys (`Up`/`Down`/`Enter`/`Escape`) before
+/// Pergola's `TextField` or `Shell`'s where-field can swallow them.
+pub fn handle_palette_key(
+    ev: &pergola::Event,
+    state: &Mutable<Shell>,
+    palette: &CommandPaletteState,
+) -> bool {
+    if palette_trigger_hit(ev) {
+        if palette.is_open() {
+            palette.close();
+            with(state, |s| s.mods = pergola::Modifiers::default());
+        } else {
+            with(state, |s| {
+                s.close_popups();
+                s.mods = pergola::Modifiers::default();
+            });
+            palette.open();
+        }
+        return true;
+    }
+    if palette.is_open() {
+        let entries = palette_entries();
+        if let Some(chosen) = palette.handle_key(ev, &entries) {
+            with(state, |s| s.mods = pergola::Modifiers::default());
+            if let Some(cmd) = chosen {
+                run_palette_cmd(state, cmd, now_ms());
+            }
+            return true;
+        }
+    }
+    false
 }
 
 /// The app clock for the prompt row's 500 ms rule.
@@ -70,8 +150,26 @@ pub fn now_ms() -> f64 {
     EPOCH.get_or_init(Instant::now).elapsed().as_secs_f64() * 1e3
 }
 
+#[derive(Clone)]
 pub struct ShellView {
     pub state: Mutable<Shell>,
+    pub palette: CommandPaletteState,
+}
+
+impl ShellView {
+    pub fn new(state: Mutable<Shell>) -> Self {
+        Self {
+            state,
+            palette: CommandPaletteState::new(),
+        }
+    }
+
+    pub fn with_dirty(state: Mutable<Shell>, dirty: Arc<AtomicBool>) -> Self {
+        Self {
+            state,
+            palette: CommandPaletteState::with_dirty(dirty),
+        }
+    }
 }
 
 /// Change the shell from a handler.
@@ -242,12 +340,16 @@ fn area(ctx: &mut Ctx, r: Rect, radius: f32, fill: Color, hover: Color, on: impl
 /// A 28 pt ghost icon button at the text size (visual language §14:
 /// overlay on hover; resolution-independence.md §6.2).
 fn icon_button(ctx: &mut Ctx, x: f32, y: f32, g: char, enabled: bool, color: Color, tip: &str, on: impl Fn() + 'static) {
+    icon_button_bg(ctx, x, y, g, enabled, Color::TRANSPARENT, color, tip, on);
+}
+
+fn icon_button_bg(ctx: &mut Ctx, x: f32, y: f32, g: char, enabled: bool, fill: Color, color: Color, tip: &str, on: impl Fn() + 'static) {
     let t = ctx.theme;
     let r = Rect::new(x, y, em(28.0), em(28.0));
     let id = if enabled {
-        area(ctx, r, em(6.0), Color::TRANSPARENT, t.state_hover(), on)
+        area(ctx, r, radius::SM, fill, t.state_hover(), on)
     } else {
-        ctx.push(Node::Rect { rect: r, fill: Color::TRANSPARENT, radius: em(6.0) })
+        ctx.push(Node::Rect { rect: r, fill: Color::TRANSPARENT, radius: radius::SM })
     };
     icon(ctx, x + em(4.0), y + em(4.0), g, 20.0, if enabled { color } else { t.text_disabled() });
     ctx.pop();
@@ -311,9 +413,9 @@ pub fn monogram_letters(site: &str) -> String {
 
 fn light_glyph(l: Light) -> char {
     match l {
-        Light::Green => ph::SHIELD_CHECK,
-        Light::Amber => ph::WARNING,
-        Light::Red => ph::PROHIBIT,
+        Light::Green => phosphor::SHIELD_CHECK,
+        Light::Amber => phosphor::WARNING,
+        Light::Red => phosphor::PROHIBIT,
     }
 }
 
@@ -328,9 +430,9 @@ fn light_color(ctx: &Ctx, l: Light) -> Color {
 
 fn media_glyph(m: RowMedia) -> char {
     match m {
-        RowMedia::Sound => ph::SPEAKER_SIMPLE_HIGH,
-        RowMedia::Muted => ph::SPEAKER_SIMPLE_X,
-        RowMedia::Silent => ph::PLAY,
+        RowMedia::Sound => phosphor::SPEAKER_SIMPLE_HIGH,
+        RowMedia::Muted => phosphor::SPEAKER_SIMPLE_X,
+        RowMedia::Silent => phosphor::PLAY,
     }
 }
 
@@ -426,6 +528,25 @@ impl View for ShellView {
             let st2 = self.state.clone();
             floating(ctx, r, g.downloads, move || with(&st, |s| s.downloads_open = false), move |ctx| downloads_menu(ctx, r, rows, buttons, &st2));
         }
+        // Universal Atrium Command Palette (Ctrl+Shift+P, visual-language §17).
+        if self.palette.is_open() {
+            let entries = palette_entries();
+            let st = self.state.clone();
+            let st_close = self.state.clone();
+            CommandPalette::new(
+                self.palette.clone(),
+                &entries,
+                g.w,
+                g.h,
+                move |cmd| {
+                    with(&st, |s| s.mods = pergola::Modifiers::default());
+                    run_palette_cmd(&st, cmd, now_ms());
+                },
+            )
+            .placeholder("Search browser commands\u{2026} (Enter to run, Esc to close)")
+            .on_close(move || with(&st_close, |s| s.mods = pergola::Modifiers::default()))
+            .render(ctx);
+        }
         // The share sheet, then the app chosen in it, over the window
         // (share-sheet.md §5).
         if s.sharing {
@@ -465,32 +586,53 @@ fn rail(ctx: &mut Ctx, s: &Shell, g: &Geo, st: &Mutable<Shell>) {
     rect(ctx, 0.0, 0.0, w, g.h, t.bg_surface(), 0.0);
     rect(ctx, w, 0.0, 1.0, g.h, t.border_default(), 0.0);
 
-    // Persona (for new trails) and New trail.
+    // Atrium brand anchor (22×22 COMPASS emblem), persona Stone-capsule, and New trail.
+    AppMark::new(phosphor::COMPASS, "Navigator").render_at(
+        ctx,
+        em(10.0),
+        (shell::bar() - APP_MARK_SIZE) * 0.5,
+    );
     {
         let st2 = st.clone();
-        rect(ctx, em(12.0), em(6.0), em(122.0), em(28.0), t.border_control(), em(6.0));
-        area(ctx, Rect::new(em(13.0), em(7.0), em(120.0), em(26.0)), em(5.0), t.bg_elevated(), t.state_hover(), move || with(&st2, |s| s.press_persona_chip()));
+        let chip = g.persona_chip;
+        let open = s.persona_open;
+        let (edge, fill, fg, ic_fg) = if open {
+            (t.accent_mark(), t.accent_bg(), t.accent_fg(), t.accent_fg())
+        } else {
+            (t.border_default(), t.bg_elevated(), t.text_primary(), t.text_secondary())
+        };
+        rect(ctx, chip.x(), chip.y(), chip.w(), chip.h(), edge, radius::SM);
+        area(
+            ctx,
+            Rect::new(chip.x() + 1.0, chip.y() + 1.0, chip.w() - 2.0, chip.h() - 2.0),
+            (radius::SM - 1.0).max(0.0),
+            fill,
+            t.state_hover(),
+            move || with(&st2, |s| s.press_persona_chip()),
+        );
         let unrec = s.store.persona == trail::Persona::Unrecorded;
-        icon(ctx, em(20.0), em(12.0), if unrec { ph::EYE_SLASH } else { ph::USER_CIRCLE }, 16.0, t.text_secondary());
+        let cy = chip.y() + chip.h() * 0.5;
+        icon(ctx, chip.x() + em(7.0), cy - em(8.0), if unrec { phosphor::EYE_SLASH } else { phosphor::USER_CIRCLE }, 16.0, ic_fg);
         // A Work window's recorded trails are Work's (personas.md §3).
         let name = match (&s.window_persona, s.store.persona) {
             (Some(p), trail::Persona::Personal) => p.as_str(),
             _ => s.store.persona.name(),
         };
-        text(ctx, em(42.0), em(20.0), name, type_size::SM, Weight::Medium, t.text_primary());
-        icon(ctx, em(116.0), em(13.0), ph::CARET_DOWN, 12.0, t.text_secondary());
+        let ns = sans(type_size::SM, Weight::Medium, fg);
+        text(ctx, chip.x() + em(27.0), cy, &fit(name, &ns, chip.w() - em(48.0)), type_size::SM, Weight::Medium, fg);
+        icon(ctx, chip.x() + chip.w() - em(19.0), cy - em(7.0), phosphor::CARET_DOWN, 14.0, ic_fg);
         ctx.pop();
     }
     {
         let st2 = st.clone();
-        let id = area(ctx, Rect::new(em(146.0), em(6.0), em(68.0), em(28.0)), em(6.0), Color::TRANSPARENT, t.state_hover(), move || with(&st2, |s| s.new_trail(false)));
-        icon(ctx, em(154.0), em(12.0), ph::PLUS, 16.0, t.text_primary());
-        text(ctx, em(174.0), em(20.0), "Trail", type_size::SM, Weight::Medium, t.text_primary());
+        let id = area(ctx, Rect::new(em(154.0), em(6.0), em(60.0), em(28.0)), radius::SM, Color::TRANSPARENT, t.state_hover(), move || with(&st2, |s| s.new_trail(false)));
+        icon(ctx, em(160.0), em(12.0), phosphor::PLUS, 16.0, t.text_primary());
+        text(ctx, em(179.0), em(20.0), "Trail", type_size::SM, Weight::Medium, t.text_primary());
         ctx.pop();
         ctx.tooltip(id, "New trail (Ctrl-T)");
     }
     let st2 = st.clone();
-    icon_button(ctx, em(216.0), em(6.0), ph::SIDEBAR_SIMPLE, true, t.text_secondary(), "Collapse the rail (Ctrl-B)", move || with(&st2, |s| s.rail_collapsed = true));
+    icon_button(ctx, em(216.0), em(6.0), phosphor::SIDEBAR_SIMPLE, true, t.text_secondary(), "Collapse the rail (Ctrl-B)", move || with(&st2, |s| s.rail_collapsed = true));
 
     // Find in trails (§15.1).
     if let Some(f) = g.rail_find {
@@ -543,21 +685,25 @@ fn rail(ctx: &mut Ctx, s: &Shell, g: &Geo, st: &Mutable<Shell>) {
         let tr = &s.store.trails[i];
         let current = i == s.store.current;
         let st2 = st.clone();
-        let fill = if current { t.bg_elevated() } else { Color::TRANSPARENT };
+        let row_r = Rect::new(em(8.0), y, w - em(16.0), em(32.0));
         if current && s.rail_focus {
             // F6 put the keys here (§9): a focus ring on the trail.
-            rect(ctx, em(8.0) - 2.0, y - 2.0, w - em(16.0) + 4.0, em(32.0) + 4.0, t.accent_mark(), em(6.0) + 2.0);
-            rect(ctx, em(8.0), y, w - em(16.0), em(32.0), t.bg_surface(), em(6.0));
+            rect(ctx, row_r.x() - 2.0, row_r.y() - 2.0, row_r.w() + 4.0, row_r.h() + 4.0, t.focus_ring(), radius::SM + 2.0);
+            rect(ctx, row_r.x(), row_r.y(), row_r.w(), row_r.h(), t.bg_surface(), radius::SM);
         }
-        area(ctx, Rect::new(em(8.0), y, w - em(16.0), em(32.0)), em(6.0), fill, t.state_hover(), move || with(&st2, |s| s.show_trail(i)));
         if current {
-            rect(ctx, em(8.0), y + em(8.0), 2.0, em(16.0), t.accent_mark(), 1.0);
+            // Architectural Stone active pill: 1 px border_default + bg_elevated fill + accent_mark micro-bar.
+            rect(ctx, row_r.x(), row_r.y(), row_r.w(), row_r.h(), t.border_default(), radius::SM);
+            area(ctx, Rect::new(row_r.x() + 1.0, row_r.y() + 1.0, row_r.w() - 2.0, row_r.h() - 2.0), (radius::SM - 1.0).max(0.0), t.bg_elevated(), t.state_hover(), move || with(&st2, |s| s.show_trail(i)));
+            rect(ctx, row_r.x() + 2.0, y + em(8.0), 2.0, em(16.0), t.accent_mark(), 1.0);
+        } else {
+            area(ctx, row_r, radius::SM, Color::TRANSPARENT, t.state_hover(), move || with(&st2, |s| s.show_trail(i)));
         }
         let url = tr.page().map_or("", |p| p.url.as_str());
         if tr.page().is_some() {
             monogram(ctx, em(18.0), y + em(6.0), url, current);
         } else {
-            icon(ctx, em(20.0), y + em(8.0), ph::PLUS, 16.0, t.text_tertiary());
+            icon(ctx, em(20.0), y + em(8.0), phosphor::PLUS, 16.0, if current { t.accent_fg() } else { t.text_tertiary() });
         }
         // State glyphs on the right, right to left.
         let mut gx = em(212.0);
@@ -575,9 +721,9 @@ fn rail(ctx: &mut Ctx, s: &Shell, g: &Geo, st: &Mutable<Shell>) {
             gx -= em(12.0);
         }
         let w_title = gx + em(20.0) - em(46.0);
-        let (wt, ct) = if current { (Weight::Semibold, t.text_primary()) } else { (Weight::Regular, t.text_primary()) };
+        let (wt, ct) = if current { (Weight::Medium, t.accent_fg()) } else { (Weight::Regular, t.text_primary()) };
         let title = fit(&shell::plain(tr.title()), &sans(type_size::SM, wt, ct), w_title);
-        text(ctx, em(46.0), y + em(16.0), &title, type_size::SM, wt, if tr.page().is_none() { t.text_secondary() } else { ct });
+        text(ctx, em(46.0), y + em(16.0), &title, type_size::SM, wt, if tr.page().is_none() && !current { t.text_secondary() } else { ct });
         ctx.pop();
         if media.is_some() {
             media_button(ctx, em(212.0), y + em(4.0), tr, i, st);
@@ -606,12 +752,12 @@ fn rail(ctx: &mut Ctx, s: &Shell, g: &Geo, st: &Mutable<Shell>) {
             }));
             monogram(ctx, em(18.0), y + em(6.0), e.trail.page().map_or("", |p| &p.url), false);
             let ts = sans(type_size::SM, Weight::Regular, t.text_secondary());
-            let ds = sans(type_size::XXS, Weight::Regular, t.text_tertiary());
+            let ds = sans(type_size::XS, Weight::Regular, t.text_tertiary());
             let day = crate::clock::day_label(e.at_s, now_s);
             // The title ends a gap before the day.
             let title_max = em(228.0) - width(&day, &ds) - em(8.0) - em(46.0);
             text(ctx, em(46.0), y + em(16.0), &fit(&shell::plain(e.trail.title()), &ts, title_max), type_size::SM, Weight::Regular, t.text_secondary());
-            text(ctx, em(228.0) - width(&day, &ds), y + em(16.0), &day, type_size::XXS, Weight::Regular, t.text_tertiary());
+            text(ctx, em(228.0) - width(&day, &ds), y + em(16.0), &day, type_size::XS, Weight::Regular, t.text_tertiary());
             ctx.pop();
             ctx.tooltip(id, format!("Put away {} · click to bring it back", crate::clock::when_label(e.at_s, now_s)));
             y += em(32.0);
@@ -622,9 +768,9 @@ fn rail(ctx: &mut Ctx, s: &Shell, g: &Geo, st: &Mutable<Shell>) {
     if let Some(r) = g.all_history {
         rect(ctx, 0.0, r.y() - em(4.0), w, 1.0, t.border_default(), 0.0);
         let st2 = st.clone();
-        area(ctx, r, em(6.0), Color::TRANSPARENT, t.state_hover(), move || with(&st2, |s| s.apply(crate::keys::Action::History, now_ms())));
+        area(ctx, r, radius::SM, Color::TRANSPARENT, t.state_hover(), move || with(&st2, |s| s.apply(crate::keys::Action::History, now_ms())));
         let cy = r.y() + r.h() / 2.0;
-        icon(ctx, r.x() + em(10.0), cy - em(8.0), ph::CLOCK_COUNTER_CLOCKWISE, 16.0, t.text_secondary());
+        icon(ctx, r.x() + em(10.0), cy - em(8.0), phosphor::CLOCK_COUNTER_CLOCKWISE, 16.0, t.text_secondary());
         text(ctx, r.x() + em(36.0), cy, "All history", type_size::SM, Weight::Medium, t.text_secondary());
         let ks = sans(type_size::XS, Weight::Regular, t.text_tertiary());
         text(ctx, r.x() + r.w() - em(10.0) - width("Ctrl H", &ks), cy, "Ctrl H", type_size::XS, Weight::Regular, t.text_tertiary());
@@ -639,13 +785,13 @@ fn trail_glyphs(ctx: &Ctx, s: &Shell, i: usize) -> Vec<(char, Color)> {
     let tr = &s.store.trails[i];
     let mut glyphs: Vec<(char, Color)> = vec![];
     if tr.page().is_some_and(|p| p.facts.tier == Tier::Live) {
-        glyphs.push((ph::LIGHTNING, t.warning_fg()));
+        glyphs.push((phosphor::LIGHTNING, t.warning_fg()));
     }
     if tr.page().is_some_and(|p| s.store.trail_knows(i, trail::site(&p.url))) {
-        glyphs.push((ph::USER, t.accent_fg()));
+        glyphs.push((phosphor::USER, t.accent_fg()));
     }
     if tr.unrecorded {
-        glyphs.push((ph::EYE_SLASH, t.text_secondary()));
+        glyphs.push((phosphor::EYE_SLASH, t.text_secondary()));
     }
     glyphs
 }
@@ -656,10 +802,10 @@ fn rail_find_field(ctx: &mut Ctx, s: &Shell, f: Rect, st: &Mutable<Shell>) {
     match (&s.rail_find, s.rail_find_focus) {
         (Some(e), true) => text_field(ctx, f, e, "Find in trails"),
         (e, _) => {
-            rect(ctx, f.x(), f.y(), f.w(), f.h(), t.border_default(), em(6.0));
+            rect(ctx, f.x(), f.y(), f.w(), f.h(), t.border_default(), radius::SM);
             let st2 = st.clone();
-            area(ctx, Rect::new(f.x() + 1.0, f.y() + 1.0, f.w() - 2.0, f.h() - 2.0), em(5.0), t.bg_canvas(), t.state_hover(), move || with(&st2, |s| s.begin_rail_find()));
-            icon(ctx, f.x() + em(10.0), f.y() + (f.h() - em(14.0)) / 2.0, ph::MAGNIFYING_GLASS, 14.0, t.text_tertiary());
+            area(ctx, Rect::new(f.x() + 1.0, f.y() + 1.0, f.w() - 2.0, f.h() - 2.0), (radius::SM - 1.0).max(0.0), t.bg_elevated(), t.state_hover(), move || with(&st2, |s| s.begin_rail_find()));
+            icon(ctx, f.x() + em(10.0), f.y() + (f.h() - em(14.0)) / 2.0, phosphor::MAGNIFYING_GLASS, 14.0, t.text_tertiary());
             let q = e.as_ref().map_or("", |e| e.text());
             let (words, c) = if q.is_empty() { ("Find in trails".to_string(), t.text_tertiary()) } else { (q.to_string(), t.text_primary()) };
             let ts = sans(type_size::SM, Weight::Regular, c);
@@ -677,10 +823,12 @@ fn pinned_tile(ctx: &mut Ctx, s: &Shell, x: f32, y: f32, i: usize, st: &Mutable<
     let current = i == s.store.current;
     let side = em(shell::TILE);
     let st2 = st.clone();
+    let edge = if current { t.accent_mark() } else { t.border_default() };
+    rect(ctx, x, y, side, side, edge, radius::SM);
+    let id = area(ctx, Rect::new(x + 1.0, y + 1.0, side - 2.0, side - 2.0), (radius::SM - 1.0).max(0.0), t.bg_elevated(), t.state_hover(), move || with(&st2, |s| s.show_trail(i)));
     if current {
-        rect(ctx, x - 2.0, y - 2.0, side + 4.0, side + 4.0, t.accent_mark(), em(8.0) + 2.0);
+        rect(ctx, x + (side - em(14.0)) * 0.5, y + side - 3.0, em(14.0), 2.0, t.accent_mark(), 1.0);
     }
-    let id = area(ctx, Rect::new(x, y, side, side), em(8.0), t.bg_elevated(), t.state_hover(), move || with(&st2, |s| s.show_trail(i)));
     monogram(ctx, x + (side - em(20.0)) / 2.0, y + (side - em(20.0)) / 2.0, tr.page().map_or("", |p| &p.url), current);
     if tr.row_media().is_some() || tr.page().is_some_and(|p| p.facts.tier == Tier::Live) {
         let c = if tr.row_media().is_some() { t.accent_mark() } else { t.warning_fg() };
@@ -692,7 +840,7 @@ fn pinned_tile(ctx: &mut Ctx, s: &Shell, x: f32, y: f32, i: usize, st: &Mutable<
 
 fn label(ctx: &mut Ctx, y: f32, s: &str) {
     let t = ctx.theme;
-    text(ctx, em(16.0), y + em(6.0), s, type_size::XXS, Weight::Semibold, t.text_tertiary());
+    text(ctx, em(16.0), y + em(6.0), s, type_size::XS, Weight::Semibold, t.text_tertiary());
 }
 
 /// The media glyph: a click mutes or unmutes the trail without switching
@@ -735,7 +883,7 @@ fn path_rows(ctx: &mut Ctx, s: &Shell, mut y: f32, bottom: f32, st: &Mutable<She
         rect(ctx, x - em(10.0), y + em(13.0), em(8.0), 1.0, t.border_strong(), 0.0);
         let max = em(if *indent > 0.0 { 192.0 } else { 214.0 }) - x - em(4.0);
         if let Some(q) = &p.search {
-            icon(ctx, x, y + em(6.0), ph::MAGNIFYING_GLASS, 14.0, t.text_tertiary());
+            icon(ctx, x, y + em(6.0), phosphor::MAGNIFYING_GLASS, 14.0, t.text_tertiary());
             let label = format!("Search: {q}");
             let ts = sans(type_size::XS, Weight::Regular, t.text_secondary());
             text(ctx, x + em(18.0), y + em(13.0), &fit(&label, &ts, max - em(18.0)), type_size::XS, Weight::Regular, t.text_secondary());
@@ -743,18 +891,18 @@ fn path_rows(ctx: &mut Ctx, s: &Shell, mut y: f32, bottom: f32, st: &Mutable<She
             let (wt, c) = if current { (Weight::Semibold, t.text_primary()) } else { (Weight::Regular, t.text_secondary()) };
             // A page opened again right after itself shows once, counted.
             let times = if *n > 1 { format!("\u{00d7}{n}") } else { String::new() };
-            let ns = sans(type_size::XXS, Weight::Medium, t.text_tertiary());
+            let ns = sans(type_size::XS, Weight::Medium, t.text_tertiary());
             let tw = if times.is_empty() { 0.0 } else { width(&times, &ns) + em(6.0) };
             let title = fit(&shell::plain(&p.title), &sans(type_size::XS, wt, c), max - tw);
             let title_w = width(&title, &sans(type_size::XS, wt, c));
             text(ctx, x, y + em(13.0), &title, type_size::XS, wt, c);
             if !times.is_empty() {
-                text(ctx, x + title_w + em(6.0), y + em(13.0), &times, type_size::XXS, Weight::Medium, t.text_tertiary());
+                text(ctx, x + title_w + em(6.0), y + em(13.0), &times, type_size::XS, Weight::Medium, t.text_tertiary());
             }
         }
         if s.opened_beside((tr.id, pi)) {
             // Opened beside by the live page, on a press (I6.8).
-            icon(ctx, em(200.0) - if *indent > 0.0 { em(22.0) } else { 0.0 }, y + em(6.0), ph::APP_WINDOW, 14.0, t.text_tertiary());
+            icon(ctx, em(200.0) - if *indent > 0.0 { em(22.0) } else { 0.0 }, y + em(6.0), phosphor::APP_WINDOW, 14.0, t.text_tertiary());
         }
         if current {
             rect(ctx, em(220.0), y + em(10.0), em(6.0), em(6.0), t.accent_mark(), em(3.0));
@@ -766,7 +914,7 @@ fn path_rows(ctx: &mut Ctx, s: &Shell, mut y: f32, bottom: f32, st: &Mutable<She
         if *indent > 0.0 {
             let st2 = st.clone();
             let id = area(ctx, Rect::new(em(196.0), y + em(3.0), em(20.0), em(20.0)), em(4.0), Color::TRANSPARENT, t.state_hover(), move || with(&st2, |s| s.make_own_trail(pi)));
-            icon(ctx, em(199.0), y + em(6.0), ph::ARROW_SQUARE_OUT, 14.0, t.text_tertiary());
+            icon(ctx, em(199.0), y + em(6.0), phosphor::ARROW_SQUARE_OUT, 14.0, t.text_tertiary());
             ctx.pop();
             ctx.tooltip(id, "Make its own trail");
         }
@@ -783,7 +931,7 @@ fn path_rows(ctx: &mut Ctx, s: &Shell, mut y: f32, bottom: f32, st: &Mutable<She
     }
     if r.folded > 0 && y + em(22.0) < bottom {
         let more = if r.folded == 1 { "1 more branch".to_string() } else { format!("{} more branches", r.folded) };
-        text(ctx, em(60.0), y + em(9.0), &more, type_size::XXS, Weight::Medium, t.text_tertiary());
+        text(ctx, em(60.0), y + em(9.0), &more, type_size::XS, Weight::Medium, t.text_tertiary());
         y += em(22.0);
     }
     y + em(4.0)
@@ -795,11 +943,17 @@ fn rail_narrow(ctx: &mut Ctx, s: &Shell, g: &Geo, st: &Mutable<Shell>) {
     let w = g.rail;
     rect(ctx, 0.0, 0.0, w, g.h, t.bg_surface(), 0.0);
     rect(ctx, w, 0.0, 1.0, g.h, t.border_default(), 0.0);
+    AppMark::new(phosphor::COMPASS, "Navigator").render_at(
+        ctx,
+        (w - APP_MARK_SIZE) * 0.5,
+        (shell::bar() - APP_MARK_SIZE) * 0.5,
+    );
+    rect(ctx, 0.0, shell::bar(), w, 1.0, t.border_default(), 0.0);
     let st2 = st.clone();
-    icon_button(ctx, em(14.0), em(6.0), ph::SIDEBAR_SIMPLE, true, t.text_secondary(), "Expand the rail (Ctrl-B)", move || with(&st2, |s| s.rail_collapsed = false));
+    icon_button(ctx, em(14.0), shell::bar() + em(8.0), phosphor::SIDEBAR_SIMPLE, true, t.text_secondary(), "Expand the rail (Ctrl-B)", move || with(&st2, |s| s.rail_collapsed = false));
     let st2 = st.clone();
-    icon_button(ctx, em(14.0), em(44.0), ph::PLUS, true, t.text_primary(), "New trail (Ctrl-T)", move || with(&st2, |s| s.new_trail(false)));
-    let mut y = em(84.0);
+    icon_button(ctx, em(14.0), shell::bar() + em(44.0), phosphor::PLUS, true, t.text_primary(), "New trail (Ctrl-T)", move || with(&st2, |s| s.new_trail(false)));
+    let mut y = shell::bar() + em(84.0);
     // Pinned trails first, a rule, then the others (§15.1).
     let pinned = s.store.pinned_order();
     let order: Vec<(usize, bool)> = pinned.iter().map(|&i| (i, true))
@@ -815,14 +969,19 @@ fn rail_narrow(ctx: &mut Ctx, s: &Shell, g: &Geo, st: &Mutable<Shell>) {
         let tr = &s.store.trails[i];
         let current = i == s.store.current;
         let st2 = st.clone();
-        let id = area(ctx, Rect::new(em(8.0), y, em(40.0), em(32.0)), em(6.0), if current { t.bg_elevated() } else { Color::TRANSPARENT }, t.state_hover(), move || with(&st2, |s| s.show_trail(i)));
-        if current {
-            rect(ctx, em(8.0), y + em(8.0), 2.0, em(16.0), t.accent_mark(), 1.0);
-        }
+        let pill_r = Rect::new(em(8.0), y, em(40.0), em(32.0));
+        let id = if current {
+            rect(ctx, pill_r.x(), pill_r.y(), pill_r.w(), pill_r.h(), t.border_default(), radius::SM);
+            let id = area(ctx, Rect::new(pill_r.x() + 1.0, pill_r.y() + 1.0, pill_r.w() - 2.0, pill_r.h() - 2.0), (radius::SM - 1.0).max(0.0), t.bg_elevated(), t.state_hover(), move || with(&st2, |s| s.show_trail(i)));
+            rect(ctx, pill_r.x() + 2.0, y + em(8.0), 2.0, em(16.0), t.accent_mark(), 1.0);
+            id
+        } else {
+            area(ctx, pill_r, radius::SM, Color::TRANSPARENT, t.state_hover(), move || with(&st2, |s| s.show_trail(i)))
+        };
         match tr.page() {
             Some(p) => monogram(ctx, em(18.0), y + em(6.0), &p.url, current),
             None => {
-                icon(ctx, em(20.0), y + em(8.0), ph::MAGNIFYING_GLASS, 16.0, t.text_tertiary());
+                icon(ctx, em(20.0), y + em(8.0), phosphor::MAGNIFYING_GLASS, 16.0, if current { t.accent_fg() } else { t.text_tertiary() });
             }
         }
         if tr.row_media().is_some() || tr.page().is_some_and(|p| p.facts.tier == Tier::Live) {
@@ -845,11 +1004,11 @@ fn toolbar(ctx: &mut Ctx, s: &Shell, g: &Geo, st: &Mutable<Shell>) {
     let tr = s.store.trail();
     let page = tr.page();
     let st2 = st.clone();
-    icon_button(ctx, x0 + em(9.0), em(6.0), ph::ARROW_LEFT, tr.can_back(), t.text_primary(), "Back (Alt-Left)", move || with(&st2, |s| s.apply(crate::keys::Action::Back, now_ms())));
+    icon_button(ctx, x0 + em(9.0), em(6.0), phosphor::ARROW_LEFT, tr.can_back(), t.text_primary(), "Back (Alt-Left)", move || with(&st2, |s| s.apply(crate::keys::Action::Back, now_ms())));
     let st2 = st.clone();
-    icon_button(ctx, x0 + em(41.0), em(6.0), ph::ARROW_RIGHT, tr.can_forward(), t.text_secondary(), "Forward (Alt-Right)", move || with(&st2, |s| s.apply(crate::keys::Action::Forward, now_ms())));
+    icon_button(ctx, x0 + em(41.0), em(6.0), phosphor::ARROW_RIGHT, tr.can_forward(), t.text_secondary(), "Forward (Alt-Right)", move || with(&st2, |s| s.apply(crate::keys::Action::Forward, now_ms())));
     let st2 = st.clone();
-    icon_button(ctx, x0 + em(73.0), em(6.0), ph::ARROW_CLOCKWISE, page.is_some(), t.text_secondary(), "Reload: the current version of this page (Ctrl-R)", move || with(&st2, |s| s.reload()));
+    icon_button(ctx, x0 + em(73.0), em(6.0), phosphor::ARROW_CLOCKWISE, page.is_some(), t.text_secondary(), "Reload: the current version of this page (Ctrl-R)", move || with(&st2, |s| s.reload()));
 
     let f = g.where_;
     match &s.editing {
@@ -873,26 +1032,26 @@ fn toolbar(ctx: &mut Ctx, s: &Shell, g: &Geo, st: &Mutable<Shell>) {
     if g.share.is_some() {
         let st2 = st.clone();
         let aa = s.reading_open;
-        icon_button(ctx, g.aa.x(), g.aa.y(), ph::TEXT_AA, has, if aa { t.accent_fg() } else { t.text_secondary() }, "Reading controls", move || with(&st2, |s| s.toggle_reading()));
+        icon_button_bg(ctx, g.aa.x(), g.aa.y(), phosphor::TEXT_AA, has, if aa { t.accent_bg() } else { Color::TRANSPARENT }, if aa { t.accent_fg() } else { t.text_secondary() }, "Reading controls", move || with(&st2, |s| s.toggle_reading()));
     }
     let st2 = st.clone();
     let d = g.downloads;
     let dl_on = s.downloads_open;
-    icon_button(ctx, d.x(), d.y(), ph::DOWNLOAD, true, if dl_on { t.accent_fg() } else { t.text_secondary() }, "Downloads", move || with(&st2, |s| s.toggle_downloads()));
+    icon_button_bg(ctx, d.x(), d.y(), phosphor::DOWNLOAD_SIMPLE, true, if dl_on { t.accent_bg() } else { Color::TRANSPARENT }, if dl_on { t.accent_fg() } else { t.text_secondary() }, "Downloads", move || with(&st2, |s| s.toggle_downloads()));
     if s.downloads_new {
         // The dot: a download started or ended since the list was open.
-        rect(ctx, d.x() + d.w() - em(9.0), d.y() + em(4.0), em(6.0), em(6.0), t.accent_fg(), em(3.0));
+        rect(ctx, d.x() + d.w() - em(9.0), d.y() + em(4.0), em(6.0), em(6.0), t.accent_mark(), em(3.0));
     }
     if let Some(r) = g.share {
         let st2 = st.clone();
         let can = matches!(s.live, Some(shell::LivePage::Shown(_))) && !s.sharing;
-        icon_button(ctx, r.x(), r.y(), ph::SHARE_NETWORK, can, t.text_secondary(), "Share this page", move || with(&st2, |s| {
+        icon_button(ctx, r.x(), r.y(), phosphor::SHARE_NETWORK, can, t.text_secondary(), "Share this page", move || with(&st2, |s| {
             s.share(pergola::clipboard::current_activation());
         }));
     }
     let st2 = st.clone();
     let more_on = s.more_open;
-    icon_button(ctx, g.more.x(), g.more.y(), ph::DOTS_THREE, true, if more_on { t.accent_fg() } else { t.text_secondary() }, "More", move || with(&st2, |s| s.toggle_more()));
+    icon_button_bg(ctx, g.more.x(), g.more.y(), phosphor::DOTS_THREE, true, if more_on { t.accent_bg() } else { Color::TRANSPARENT }, if more_on { t.accent_fg() } else { t.text_secondary() }, "More", move || with(&st2, |s| s.toggle_more()));
 }
 
 /// The presence pill (§6.2, §15.1): whether this site knows you, in
@@ -901,23 +1060,24 @@ fn presence_pill(ctx: &mut Ctx, s: &Shell, g: &Geo, site: &str, st: &Mutable<She
     let t = ctx.theme;
     let presence = s.presence(site);
     let knows = presence != shell::Presence::NotKnown;
+    let active = knows || s.presence_open;
     let st2 = st.clone();
-    let (fill, hover) = if knows { (t.accent_bg(), t.accent_bg()) } else { (t.bg_surface(), t.state_hover()) };
-    let edge = if knows { t.accent_mark() } else { t.border_default() };
+    let (fill, hover) = if active { (t.accent_bg(), t.accent_bg()) } else { (t.bg_elevated(), t.state_hover()) };
+    let edge = if active { t.accent_mark() } else { t.border_default() };
     let p = g.presence;
     let (y, h, mid) = (p.y(), p.h(), p.y() + p.h() / 2.0);
-    rect(ctx, p.x(), y, p.w(), h, edge, h / 2.0);
-    let id = area(ctx, Rect::new(p.x() + 1.0, y + 1.0, p.w() - 2.0, h - 2.0), h / 2.0 - 1.0, fill, hover, move || with(&st2, |s| s.toggle_presence_menu()));
+    rect(ctx, p.x(), y, p.w(), h, edge, radius::SM);
+    let id = area(ctx, Rect::new(p.x() + 1.0, y + 1.0, p.w() - 2.0, h - 2.0), (radius::SM - 1.0).max(0.0), fill, hover, move || with(&st2, |s| s.toggle_presence_menu()));
     let (glyph, words, fg) = match &presence {
-        shell::Presence::NotKnown => (ph::EYE_SLASH, "Not known here".to_string(), t.text_secondary()),
-        shell::Presence::Remembers => (ph::COOKIE, "Remembers you".to_string(), t.accent_strong()),
-        shell::Presence::SignedIn(name) => (ph::USER, format!("Signed in as {name}"), t.accent_strong()),
+        shell::Presence::NotKnown => (phosphor::EYE_SLASH, "Not known here".to_string(), if s.presence_open { t.accent_fg() } else { t.text_secondary() }),
+        shell::Presence::Remembers => (phosphor::COOKIE, "Remembers you".to_string(), t.accent_fg()),
+        shell::Presence::SignedIn(name) => (phosphor::USER, format!("Signed in as {name}"), t.accent_fg()),
     };
     if g.presence_label {
         let tx = p.x() + em(29.0);
         icon(ctx, p.x() + em(9.0), mid - em(8.0), glyph, 16.0, fg);
-        let ts = sans(type_size::XS, if knows { Weight::Semibold } else { Weight::Medium }, fg);
-        text(ctx, tx, mid, &fit(&words, &ts, p.x() + p.w() - em(9.0) - tx), type_size::XS, if knows { Weight::Semibold } else { Weight::Medium }, fg);
+        let ts = sans(type_size::XS, if active { Weight::Semibold } else { Weight::Medium }, fg);
+        text(ctx, tx, mid, &fit(&words, &ts, p.x() + p.w() - em(9.0) - tx), type_size::XS, if active { Weight::Semibold } else { Weight::Medium }, fg);
     } else {
         icon(ctx, p.x() + (p.w() - em(16.0)) / 2.0, mid - em(8.0), glyph, 16.0, fg);
     }
@@ -938,18 +1098,18 @@ fn more_menu(ctx: &mut Ctx, r: Rect, rows: Vec<shell::MoreRow>, status_on: bool,
     let mut y = r.y() + em(8.0);
     for row in rows {
         let st2 = st.clone();
-        area(ctx, Rect::new(r.x() + em(6.0), y, r.w() - em(12.0), em(shell::MORE_ROW)), em(6.0), Color::TRANSPARENT, t.state_hover(), move || with(&st2, |s| {
+        area(ctx, Rect::new(r.x() + em(6.0), y, r.w() - em(12.0), em(shell::MORE_ROW)), radius::SM, Color::TRANSPARENT, t.state_hover(), move || with(&st2, |s| {
             s.press_more(row, pergola::clipboard::current_activation(), now_ms());
         }));
         let g = match row {
-            shell::MoreRow::Reading => ph::TEXT_AA,
-            shell::MoreRow::Share => ph::SHARE_NETWORK,
-            shell::MoreRow::OpenWith => ph::ARROW_SQUARE_OUT,
-            shell::MoreRow::Pin | shell::MoreRow::Unpin => ph::PUSH_PIN,
-            shell::MoreRow::Find => ph::MAGNIFYING_GLASS,
-            shell::MoreRow::Print => ph::PRINTER,
-            shell::MoreRow::History => ph::CLOCK_COUNTER_CLOCKWISE,
-            shell::MoreRow::StatusBar => if status_on { ph::CHECK } else { ph::MINUS },
+            shell::MoreRow::Reading => phosphor::TEXT_AA,
+            shell::MoreRow::Share => phosphor::SHARE_NETWORK,
+            shell::MoreRow::OpenWith => phosphor::ARROW_SQUARE_OUT,
+            shell::MoreRow::Pin | shell::MoreRow::Unpin => phosphor::PUSH_PIN,
+            shell::MoreRow::Find => phosphor::MAGNIFYING_GLASS,
+            shell::MoreRow::Print => phosphor::PRINTER,
+            shell::MoreRow::History => phosphor::CLOCK_COUNTER_CLOCKWISE,
+            shell::MoreRow::StatusBar => if status_on { phosphor::CHECK } else { phosphor::MINUS },
         };
         let cy = y + em(shell::MORE_ROW) / 2.0;
         icon(ctx, r.x() + em(16.0), cy - em(8.0), g, 16.0, t.text_secondary());
@@ -970,7 +1130,7 @@ fn downloads_menu(ctx: &mut Ctx, r: Rect, rows: Vec<shell::Download>, buttons: V
     let t = ctx.theme;
     boxed(ctx, r.x(), r.y(), r.w(), r.h(), t.border_default(), t.bg_elevated(), em(8.0));
     let x = r.x() + em(16.0);
-    text(ctx, x, r.y() + em(20.0), "DOWNLOADS", type_size::XXS, Weight::Semibold, t.text_tertiary());
+    text(ctx, x, r.y() + em(20.0), "DOWNLOADS", type_size::XS, Weight::Semibold, t.text_tertiary());
     let mut y = r.y() + em(32.0);
     if rows.is_empty() {
         text(ctx, x, y + em(shell::DOWNLOAD_ROW) / 2.0, "Nothing downloaded in this window yet", type_size::SM, Weight::Regular, t.text_tertiary());
@@ -986,13 +1146,13 @@ fn downloads_menu(ctx: &mut Ctx, r: Rect, rows: Vec<shell::Download>, buttons: V
             small_button(ctx, b, None, "Show in Files", false, "", move || with(&st2, |s| { s.show_in_files(id, pergola::clipboard::current_activation()); }));
         }
         let (g, c, line) = match &d.state {
-            shell::DownloadState::Saving => (ph::DOWNLOAD, t.accent_fg(), format!("{} · saving · {}", d.size, d.origin)),
-            shell::DownloadState::Opening => (ph::DOWNLOAD, t.accent_fg(), format!("{} · opening · {}", d.size, d.origin)),
+            shell::DownloadState::Saving => (phosphor::DOWNLOAD_SIMPLE, t.accent_fg(), format!("{} · saving · {}", d.size, d.origin)),
+            shell::DownloadState::Opening => (phosphor::DOWNLOAD_SIMPLE, t.accent_fg(), format!("{} · opening · {}", d.size, d.origin)),
             // navigatord's words: "“name” in Downloads", or a folder.
-            shell::DownloadState::Saved(path) if d.in_downloads.is_some() => (ph::CHECK_CIRCLE, t.success_fg(), format!("Saved as {path}")),
-            shell::DownloadState::Saved(path) => (ph::CHECK_CIRCLE, t.success_fg(), format!("Saved in {path}")),
-            shell::DownloadState::Opened(app) => (ph::CHECK_CIRCLE, t.success_fg(), format!("Opened in {app}")),
-            shell::DownloadState::Failed(why) => (ph::PROHIBIT, t.danger_fg(), format!("Not kept · {why}")),
+            shell::DownloadState::Saved(path) if d.in_downloads.is_some() => (phosphor::CHECK_CIRCLE, t.success_fg(), format!("Saved as {path}")),
+            shell::DownloadState::Saved(path) => (phosphor::CHECK_CIRCLE, t.success_fg(), format!("Saved in {path}")),
+            shell::DownloadState::Opened(app) => (phosphor::CHECK_CIRCLE, t.success_fg(), format!("Opened in {app}")),
+            shell::DownloadState::Failed(why) => (phosphor::PROHIBIT, t.danger_fg(), format!("Not kept · {why}")),
         };
         icon(ctx, x, y + em(8.0), g, 16.0, c);
         let fs = sans(type_size::SM, Weight::Medium, t.text_primary());
@@ -1010,11 +1170,11 @@ fn downloads_menu(ctx: &mut Ctx, r: Rect, rows: Vec<shell::Download>, buttons: V
 fn where_at_rest(ctx: &mut Ctx, s: &Shell, g: &Geo, st: &Mutable<Shell>) {
     let t = ctx.theme;
     let f = g.where_;
-    rect(ctx, f.x(), f.y(), f.w(), f.h(), t.border_default(), 6.0);
+    rect(ctx, f.x(), f.y(), f.w(), f.h(), t.border_default(), radius::SM);
     let st2 = st.clone();
-    area(ctx, Rect::new(f.x() + 1.0, f.y() + 1.0, f.w() - 2.0, f.h() - 2.0), 5.0, t.bg_canvas(), t.bg_canvas(), move || with(&st2, |s| s.begin_edit()));
+    area(ctx, Rect::new(f.x() + 1.0, f.y() + 1.0, f.w() - 2.0, f.h() - 2.0), (radius::SM - 1.0).max(0.0), t.bg_elevated(), t.bg_elevated(), move || with(&st2, |s| s.begin_edit()));
     let Some(p) = s.store.trail().page() else {
-        icon(ctx, f.x() + em(10.0), f.y() + f.h() / 2.0 - em(7.0), ph::MAGNIFYING_GLASS, 14.0, t.text_tertiary());
+        icon(ctx, f.x() + em(10.0), f.y() + f.h() / 2.0 - em(7.0), phosphor::MAGNIFYING_GLASS, 14.0, t.text_tertiary());
         text(ctx, f.x() + em(30.0), f.y() + f.h() / 2.0, "Search or type an address", type_size::SM, Weight::Regular, t.text_tertiary());
         ctx.pop();
         return;
@@ -1059,8 +1219,8 @@ fn where_at_rest(ctx: &mut Ctx, s: &Shell, g: &Geo, st: &Mutable<Shell>) {
     let kept = s.store.is_kept(&p.url);
     let st2 = st.clone();
     let k = g.keep;
-    let id = area(ctx, k, em(5.0), Color::TRANSPARENT, t.state_hover(), move || with(&st2, |s| s.store.toggle_keep()));
-    icon(ctx, k.x() + (k.w() - em(16.0)) / 2.0, k.y() + (k.h() - em(16.0)) / 2.0, ph::BOOKMARK, 16.0, if kept { t.accent_fg() } else { t.text_tertiary() });
+    let id = area(ctx, k, (radius::SM - 1.0).max(0.0), if kept { t.accent_bg() } else { Color::TRANSPARENT }, t.state_hover(), move || with(&st2, |s| s.store.toggle_keep()));
+    icon(ctx, k.x() + (k.w() - em(16.0)) / 2.0, k.y() + (k.h() - em(16.0)) / 2.0, phosphor::BOOKMARK_SIMPLE, 16.0, if kept { t.accent_fg() } else { t.text_tertiary() });
     ctx.pop();
     ctx.tooltip(id, if kept { "Kept · click to stop keeping" } else { "Keep this page (Ctrl-D)" });
 }
@@ -1071,19 +1231,19 @@ fn tier_chip(ctx: &mut Ctx, s: &Shell, x: f32, y: f32, p: &trail::Page, st: &Mut
     let t = ctx.theme;
     let f = &*p.display_facts();
     let segs: Vec<(char, String, bool)> = match f.tier {
-        Tier::Static => vec![(ph::FILE_TEXT, "Static".into(), false)],
-        Tier::Replayed => vec![(ph::FILM_STRIP, "Replayed".into(), false)],
-        Tier::Live => vec![(ph::LIGHTNING, "Live code".into(), true)],
+        Tier::Static => vec![(phosphor::FILE_TEXT, "Static".into(), false)],
+        Tier::Replayed => vec![(phosphor::FILM_STRIP, "Replayed".into(), false)],
+        Tier::Live => vec![(phosphor::LIGHTNING, "Live code".into(), true)],
     }
     .into_iter()
-    .chain(f.live_count_label().filter(|_| f.tier != Tier::Live).map(|label| (ph::LIGHTNING, label, true)))
+    .chain(f.live_count_label().filter(|_| f.tier != Tier::Live).map(|label| (phosphor::LIGHTNING, label, true)))
     .collect();
     let ls = sans(type_size::XS, Weight::Semibold, t.text_secondary());
     let total: f32 = em(24.0) + segs.iter().map(|(_, l, _)| width(l, &ls) + em(36.0) + 4.0).sum::<f32>();
     let ch = em(22.0);
     let st2 = st.clone();
     let open = s.popover;
-    let id = area(ctx, Rect::new(x, y, total, ch), ch / 2.0, Color::TRANSPARENT, t.state_hover(), move || with(&st2, |s| {
+    let id = area(ctx, Rect::new(x, y, total, ch), radius::SM, Color::TRANSPARENT, t.state_hover(), move || with(&st2, |s| {
         s.more_open = false;
         s.downloads_open = false;
         s.reading_open = false;
@@ -1095,8 +1255,14 @@ fn tier_chip(ctx: &mut Ctx, s: &Shell, x: f32, y: f32, p: &trail::Page, st: &Mut
     let mut sx = x + em(24.0);
     for (g, l, live) in &segs {
         let w = width(l, &ls) + em(36.0);
-        let (edge, fill, fg) = if *live { (t.warning_fg(), t.bg_canvas(), t.warning_fg()) } else { (t.border_strong(), t.bg_surface(), t.text_secondary()) };
-        boxed(ctx, sx, y, w, ch, edge, fill, ch / 2.0);
+        let (edge, fill, fg) = if *live {
+            (t.warning_fg(), t.bg_surface(), t.warning_fg())
+        } else if open {
+            (t.accent_mark(), t.accent_bg(), t.accent_fg())
+        } else {
+            (t.border_default(), t.bg_surface(), t.text_secondary())
+        };
+        boxed(ctx, sx, y, w, ch, edge, fill, radius::SM);
         icon(ctx, sx + em(8.0), y + (ch - em(14.0)) / 2.0, *g, 14.0, fg);
         text(ctx, sx + em(26.0), y + ch / 2.0, l, type_size::XS, Weight::Semibold, fg);
         sx += w + 4.0;
@@ -1121,9 +1287,9 @@ fn where_editing(ctx: &mut Ctx, f: Rect, e: &shell::WhereEdit) {
 /// selection and caret, or the placeholder.
 fn text_field(ctx: &mut Ctx, f: Rect, edit: &pergola::text_edit::TextEdit, placeholder: &str) {
     let t = ctx.theme;
-    boxed(ctx, f.x() - 2.0, f.y() - 2.0, f.w() + 4.0, f.h() + 4.0, t.focus_ring(), t.focus_ring(), em(8.0));
-    boxed(ctx, f.x(), f.y(), f.w(), f.h(), t.border_control(), t.bg_canvas(), em(6.0));
-    icon(ctx, f.x() + em(10.0), f.y() + (f.h() - em(14.0)) / 2.0, ph::MAGNIFYING_GLASS, 14.0, t.text_tertiary());
+    boxed(ctx, f.x() - 2.0, f.y() - 2.0, f.w() + 4.0, f.h() + 4.0, t.focus_ring(), t.focus_ring(), radius::SM + 2.0);
+    boxed(ctx, f.x(), f.y(), f.w(), f.h(), t.border_control(), t.bg_elevated(), radius::SM);
+    icon(ctx, f.x() + em(10.0), f.y() + (f.h() - em(14.0)) / 2.0, phosphor::MAGNIFYING_GLASS, 14.0, t.text_tertiary());
     let st = sans(type_size::SM, Weight::Regular, t.text_primary());
     let tx = f.x() + em(30.0);
     let s = edit.text();
@@ -1167,15 +1333,15 @@ fn suggestions(ctx: &mut Ctx, s: &Shell, r: Rect, st: &Mutable<Shell>) {
                 rect(ctx, r.x() + 1.0, y + em(3.0), r.w() - 2.0, 1.0, t.border_default(), 0.0);
                 y += em(9.0);
             } else {
-                text(ctx, r.x() + em(14.0), y + em(10.0), if group == 0 { "OPEN" } else { "KEPT AND VISITED" }, type_size::XXS, Weight::Semibold, t.text_tertiary());
+                text(ctx, r.x() + em(14.0), y + em(10.0), if group == 0 { "OPEN" } else { "KEPT AND VISITED" }, type_size::XS, Weight::Semibold, t.text_tertiary());
                 y += em(DROP_LABEL);
             }
         }
         last = Some(group);
         let st2 = st.clone();
         let sg2 = sg.clone();
-        let fill = if sel == Some(i) { t.state_hover() } else { Color::TRANSPARENT };
-        area(ctx, Rect::new(r.x() + em(6.0), y, r.w() - em(12.0), em(DROP_ROW)), em(6.0), fill, t.state_hover(), move || with(&st2, |s| s.take_suggestion(&sg2, now_ms())));
+        let fill = if sel == Some(i) { t.accent_bg() } else { Color::TRANSPARENT };
+        area(ctx, Rect::new(r.x() + em(6.0), y, r.w() - em(12.0), em(DROP_ROW)), radius::SM, fill, t.state_hover(), move || with(&st2, |s| s.take_suggestion(&sg2, now_ms())));
         let cy = y + em(DROP_ROW) / 2.0;
         let room = r.w() - em(60.0);
         match &sg.source {
@@ -1186,10 +1352,10 @@ fn suggestions(ctx: &mut Ctx, s: &Shell, r: Rect, st: &Mutable<Shell>) {
                 inline(ctx, r.x() + em(44.0), cy, em(10.0), &[(a, body(t.text_primary(), Weight::Medium)), (b, body(t.text_tertiary(), Weight::Regular))]);
                 let ss = sans(type_size::XS, Weight::Medium, t.accent_fg());
                 text(ctx, r.x() + r.w() - em(36.0) - width("Go to it", &ss), cy, "Go to it", type_size::XS, Weight::Medium, t.accent_fg());
-                icon(ctx, r.x() + r.w() - em(30.0), cy - em(7.0), ph::ARROW_RIGHT, 14.0, t.accent_fg());
+                icon(ctx, r.x() + r.w() - em(30.0), cy - em(7.0), phosphor::ARROW_RIGHT, 14.0, t.accent_fg());
             }
             Source::Kept | Source::History => {
-                let g = if sg.source == Source::Kept { ph::BOOKMARK } else { ph::CLOCK };
+                let g = if sg.source == Source::Kept { phosphor::BOOKMARK_SIMPLE } else { phosphor::CLOCK_COUNTER_CLOCKWISE };
                 icon(ctx, r.x() + em(16.0), y + em(7.0), g, 16.0, t.text_tertiary());
                 let addr = sg.url.split_once("://").map_or(sg.url.as_str(), |(_, r)| r);
                 let a = fit(&sg.title, &body(t.text_primary(), Weight::Regular), room * 0.5);
@@ -1197,7 +1363,7 @@ fn suggestions(ctx: &mut Ctx, s: &Shell, r: Rect, st: &Mutable<Shell>) {
                 inline(ctx, r.x() + em(44.0), cy, em(10.0), &[(a, body(t.text_primary(), Weight::Regular)), (b, body(t.text_tertiary(), Weight::Regular))]);
             }
             Source::Search => {
-                icon(ctx, r.x() + em(16.0), y + em(7.0), ph::MAGNIFYING_GLASS, 16.0, t.text_tertiary());
+                icon(ctx, r.x() + em(16.0), y + em(7.0), phosphor::MAGNIFYING_GLASS, 16.0, t.text_tertiary());
                 let a = fit(&format!("Search for “{}”", sg.title), &body(t.text_primary(), Weight::Regular), room * 0.55);
                 inline(ctx, r.x() + em(44.0), cy, em(6.0), &[(a, body(t.text_primary(), Weight::Regular)), ("· sent when you press Enter".into(), body(t.text_tertiary(), Weight::Regular))]);
             }
@@ -1227,12 +1393,12 @@ fn popover(ctx: &mut Ctx, r: Rect, p: &trail::Page, actions: Vec<shell::PopoverA
     };
     text(ctx, x + em(22.0), y + em(8.0), head, type_size::SM, Weight::Semibold, t.text_primary());
     y += em(28.0);
-    text(ctx, x, y + em(6.0), "CONNECTION", type_size::XXS, Weight::Semibold, t.text_tertiary());
+    text(ctx, x, y + em(6.0), "CONNECTION", type_size::XS, Weight::Semibold, t.text_tertiary());
     y += em(16.0);
     let conn = shell::popover_connection(f, site);
     y = wrapped(ctx, x, y, w, &conn, t.text_secondary());
     y += em(6.0);
-    text(ctx, x, y + em(6.0), "WHAT RUNS", type_size::XXS, Weight::Semibold, t.text_tertiary());
+    text(ctx, x, y + em(6.0), "WHAT RUNS", type_size::XS, Weight::Semibold, t.text_tertiary());
     y += em(16.0);
     y = wrapped(ctx, x, y, w, &tier_sentence(f, site), t.text_secondary());
     for o in &f.live_parts {
@@ -1244,7 +1410,7 @@ fn popover(ctx: &mut Ctx, r: Rect, p: &trail::Page, actions: Vec<shell::PopoverA
     // While it runs (§15.1): what the running page holds and has done.
     if !facts.is_empty() {
         y += em(6.0);
-        text(ctx, x, y + em(6.0), "WHILE IT RUNS", type_size::XXS, Weight::Semibold, t.text_tertiary());
+        text(ctx, x, y + em(6.0), "WHILE IT RUNS", type_size::XS, Weight::Semibold, t.text_tertiary());
         y += em(16.0);
         for l in &facts {
             y = wrapped(ctx, x, y, w, l, t.text_secondary());
@@ -1261,9 +1427,9 @@ fn popover(ctx: &mut Ctx, r: Rect, p: &trail::Page, actions: Vec<shell::PopoverA
     // menu's rows are.
     for a in actions {
         let (label, glyph, c) = match a {
-            shell::PopoverAction::RunLive => ("Run this page live", ph::LIGHTNING, t.text_primary()),
-            shell::PopoverAction::Stop => ("Stop running live", ph::LIGHTNING, t.warning_fg()),
-            shell::PopoverAction::Forget => ("Ask before running this site live", ph::LIGHTNING, t.text_secondary()),
+            shell::PopoverAction::RunLive => ("Run this page live", phosphor::LIGHTNING, t.text_primary()),
+            shell::PopoverAction::Stop => ("Stop running live", phosphor::LIGHTNING, t.warning_fg()),
+            shell::PopoverAction::Forget => ("Ask before running this site live", phosphor::LIGHTNING, t.text_secondary()),
         };
         y += em(6.0);
         let st = st.clone();
@@ -1288,14 +1454,14 @@ fn presence_menu(ctx: &mut Ctx, r: Rect, site: &str, knows: bool, accounts: Opti
     let w = r.w() - em(32.0);
     let mut y = r.y() + em(14.0);
     let head_st = sans(type_size::SM, Weight::Semibold, t.text_primary());
-    icon(ctx, x, y, if knows { ph::USER } else { ph::EYE_SLASH }, 16.0, if knows { t.accent_strong() } else { t.text_secondary() });
+    icon(ctx, x, y, if knows { phosphor::USER } else { phosphor::EYE_SLASH }, 16.0, if knows { t.accent_fg() } else { t.text_secondary() });
     let head = if knows { format!("{site} knows you") } else { format!("{site} doesn't know you") };
     text(ctx, x + em(22.0), y + em(8.0), &fit(&head, &head_st, w - em(22.0)), type_size::SM, Weight::Semibold, t.text_primary());
     y += em(28.0);
     // A row of the menu: a glyph and its words, the whole width pressable.
     let row = |ctx: &mut Ctx, y: f32, g: char, label: &str, c: Color, press: Box<dyn Fn()>| {
         let t = ctx.theme;
-        area(ctx, Rect::new(r.x() + em(6.0), y, r.w() - em(12.0), em(32.0)), em(6.0), Color::TRANSPARENT, t.state_hover(), move || press());
+        area(ctx, Rect::new(r.x() + em(6.0), y, r.w() - em(12.0), em(32.0)), radius::SM, Color::TRANSPARENT, t.state_hover(), move || press());
         icon(ctx, x, y + em(8.0), g, 16.0, c);
         text(ctx, x + em(24.0), y + em(16.0), label, type_size::SM, Weight::Medium, c);
         ctx.pop();
@@ -1304,10 +1470,10 @@ fn presence_menu(ctx: &mut Ctx, r: Rect, site: &str, knows: bool, accounts: Opti
         text(ctx, x, y + em(6.0), "Its pages open anonymously, with no cookies.", type_size::XS, Weight::Regular, t.text_secondary());
         y += em(16.0);
         let s2 = st.clone();
-        row(ctx, y, ph::USER, "Let this site remember me", t.text_primary(), Box::new(move || with(&s2, |s| s.presence_choose(true))));
+        row(ctx, y, phosphor::USER, "Let this site remember me", t.text_primary(), Box::new(move || with(&s2, |s| s.presence_choose(true))));
         return;
     }
-    text(ctx, x, y + em(6.0), "ACCOUNT IN ARCA", type_size::XXS, Weight::Semibold, t.text_tertiary());
+    text(ctx, x, y + em(6.0), "ACCOUNT IN ARCA", type_size::XS, Weight::Semibold, t.text_tertiary());
     y += em(16.0);
     let line_st = sans(type_size::XS, Weight::Regular, t.text_secondary());
     let mut line = |ctx: &mut Ctx, g: Option<char>, s: &str, c: Color| {
@@ -1322,8 +1488,8 @@ fn presence_menu(ctx: &mut Ctx, r: Rect, site: &str, knows: bool, accounts: Opti
         Some(shell::Accounts::Known(v)) if !v.is_empty() => {
             for a in v.iter().take(4) {
                 let (g, kind) = match a.kind {
-                    navigator_control::AccountKind::Passkey => (ph::KEY, "passkey"),
-                    navigator_control::AccountKind::Password => (ph::PASSWORD, "password"),
+                    navigator_control::AccountKind::Passkey => (phosphor::KEY, "passkey"),
+                    navigator_control::AccountKind::Password => (phosphor::PASSWORD, "password"),
                 };
                 line(ctx, Some(g), &format!("{} · {kind}", a.name), t.text_primary());
             }
@@ -1334,9 +1500,9 @@ fn presence_menu(ctx: &mut Ctx, r: Rect, site: &str, knows: bool, accounts: Opti
     }
     y += em(8.0);
     let (s2, s3) = (st.clone(), st.clone());
-    row(ctx, y, ph::SIGN_OUT, "Sign out here", t.text_primary(), Box::new(move || with(&s2, |s| s.sign_out_here())));
+    row(ctx, y, phosphor::SIGN_OUT, "Sign out here", t.text_primary(), Box::new(move || with(&s2, |s| s.sign_out_here())));
     y += em(34.0);
-    row(ctx, y, ph::TRASH_SIMPLE, "Forget this site", t.danger_fg(), Box::new(move || with(&s3, |s| s.presence_choose(false))));
+    row(ctx, y, phosphor::TRASH_SIMPLE, "Forget this site", t.danger_fg(), Box::new(move || with(&s3, |s| s.presence_choose(false))));
 }
 
 /// Words broken into lines of at most `w` px, by measurement; returns the
@@ -1351,12 +1517,16 @@ fn wrapped(ctx: &mut Ctx, x: f32, mut y: f32, w: f32, s: &str, c: Color) -> f32 
 
 // -- reading controls and find (§7) ----------------------------------------------
 
-/// A small bordered button with a glyph or a word.
+/// A small Stone-capsule bordered button with a glyph or a word.
 fn small_button(ctx: &mut Ctx, r: Rect, g: Option<char>, label: &str, on: bool, tip: &str, press: impl Fn() + 'static) {
     let t = ctx.theme;
-    let (edge, fill, fg) = if on { (t.accent_mark(), t.accent_bg(), t.accent_strong()) } else { (t.border_control(), t.bg_surface(), t.text_primary()) };
-    rect(ctx, r.x(), r.y(), r.w(), r.h(), edge, em(6.0));
-    let id = area(ctx, Rect::new(r.x() + 1.0, r.y() + 1.0, r.w() - 2.0, r.h() - 2.0), em(5.0), fill, t.state_hover(), press);
+    let (edge, fill, fg) = if on {
+        (t.accent_mark(), t.accent_bg(), t.accent_fg())
+    } else {
+        (t.border_default(), t.bg_surface(), t.text_primary())
+    };
+    rect(ctx, r.x(), r.y(), r.w(), r.h(), edge, radius::SM);
+    let id = area(ctx, Rect::new(r.x() + 1.0, r.y() + 1.0, r.w() - 2.0, r.h() - 2.0), (radius::SM - 1.0).max(0.0), fill, t.state_hover(), press);
     match g {
         Some(g) => {
             icon(ctx, r.x() + (r.w() - em(16.0)) / 2.0, r.y() + (r.h() - em(16.0)) / 2.0, g, 16.0, fg);
@@ -1394,12 +1564,12 @@ fn reading_controls(ctx: &mut Ctx, r: Rect, p: trail::ReadingPrefs, site: &str, 
         text(ctx, x, y + bw / 2.0, name, type_size::XS, Weight::Medium, t.text_secondary());
         let bx = right - em(172.0);
         let (a, b, c) = (st.clone(), st.clone(), st.clone());
-        small_button(ctx, Rect::new(bx, y, bw, bw), Some(ph::MINUS), "", false, &format!("Smaller {}", name.to_lowercase()), move || with(&a, |s| s.reading_change(|r| f(r, Some(false)))));
+        small_button(ctx, Rect::new(bx, y, bw, bw), Some(phosphor::MINUS), "", false, &format!("Smaller {}", name.to_lowercase()), move || with(&a, |s| s.reading_change(|r| f(r, Some(false)))));
         let vs = sans(type_size::SM, Weight::Semibold, t.text_primary());
         let label = percent(v);
         let w = width(&label, &vs);
         text(ctx, bx + bw + (vw - w) / 2.0, y + bw / 2.0, &label, type_size::SM, Weight::Semibold, t.text_primary());
-        small_button(ctx, Rect::new(bx + bw + vw, y, bw, bw), Some(ph::PLUS), "", false, &format!("Larger {}", name.to_lowercase()), move || with(&b, |s| s.reading_change(|r| f(r, Some(true)))));
+        small_button(ctx, Rect::new(bx + bw + vw, y, bw, bw), Some(phosphor::PLUS), "", false, &format!("Larger {}", name.to_lowercase()), move || with(&b, |s| s.reading_change(|r| f(r, Some(true)))));
         small_button(ctx, Rect::new(bx + em(120.0), y, em(52.0), bw), None, "Reset", false, "", move || with(&c, |s| s.reading_change(|r| f(r, None))));
     };
     stepper(ctx, y, "Text size", p.text_64, |r, up| r.text_64 = up.map_or(64, |u| R::step(r.text_64, u)));
@@ -1424,8 +1594,8 @@ fn reading_controls(ctx: &mut Ctx, r: Rect, p: trail::ReadingPrefs, site: &str, 
         bx += w + 4.0;
     }
     y += em(44.0);
-    let ns = sans(type_size::XXS, Weight::Regular, t.text_tertiary());
-    text(ctx, x, y + em(6.0), &fit(&format!("Remembered for {site} in this persona."), &ns, r.w() - em(32.0)), type_size::XXS, Weight::Regular, t.text_tertiary());
+    let ns = sans(type_size::XS, Weight::Regular, t.text_tertiary());
+    text(ctx, x, y + em(6.0), &fit(&format!("Remembered for {site} in this persona."), &ns, r.w() - em(32.0)), type_size::XS, Weight::Regular, t.text_tertiary());
 }
 
 /// The find bar (§7), under the toolbar: the field, "n of m" as the page
@@ -1453,9 +1623,9 @@ fn find_bar(ctx: &mut Ctx, r: Rect, f: &shell::FindBar, sections_button: Option<
     let has = f.count > 0;
     let (a, b, c2) = (st.clone(), st.clone(), st.clone());
     let enter = |up: bool| pergola::Modifiers { shift: up, ..Default::default() };
-    icon_button(ctx, x + em(96.0), r.y() + em(6.0), ph::CARET_UP, has, t.text_secondary(), "Previous match (Shift-Enter)", move || with(&a, |s| { s.find_key(pergola::Key::Enter, enter(true), ""); }));
-    icon_button(ctx, x + em(126.0), r.y() + em(6.0), ph::CARET_DOWN, has, t.text_secondary(), "Next match (Enter)", move || with(&b, |s| { s.find_key(pergola::Key::Enter, enter(false), ""); }));
-    icon_button(ctx, r.x() + r.w() - em(40.0), r.y() + em(6.0), ph::X, true, t.text_secondary(), "Close (Esc)", move || with(&c2, |s| s.close_find()));
+    icon_button(ctx, x + em(96.0), r.y() + em(6.0), phosphor::CARET_UP, has, t.text_secondary(), "Previous match (Shift-Enter)", move || with(&a, |s| { s.find_key(pergola::Key::Enter, enter(true), ""); }));
+    icon_button(ctx, x + em(126.0), r.y() + em(6.0), phosphor::CARET_DOWN, has, t.text_secondary(), "Next match (Enter)", move || with(&b, |s| { s.find_key(pergola::Key::Enter, enter(false), ""); }));
+    icon_button(ctx, r.x() + r.w() - em(40.0), r.y() + em(6.0), phosphor::X, true, t.text_secondary(), "Close (Esc)", move || with(&c2, |s| s.close_find()));
     if let Some(b) = sections_button {
         let st2 = st.clone();
         small_button(ctx, b, None, "Sections", sections_open, "Jump to section", move || with(&st2, |s| s.toggle_sections()));
@@ -1473,7 +1643,7 @@ fn form_bar(ctx: &mut Ctx, r: Rect, network: &str, f: Option<&shell::FormPanel>,
     let x = r.x() + em(16.0);
     let cy = r.y() + em(shell::FORM_HEAD) / 2.0;
     let vpn = shell::window_vpn();
-    icon(ctx, x, cy - em(8.0), if vpn { ph::SHIELD_CHECK } else { ph::WIFI_HIGH }, 16.0, t.accent_fg());
+    icon(ctx, x, cy - em(8.0), if vpn { phosphor::SHIELD_CHECK } else { phosphor::WIFI_HIGH }, 16.0, t.accent_fg());
     let head = format!("Sign in to {network}");
     let hs = sans(type_size::SM, Weight::Semibold, t.text_primary());
     let hw = width(&head, &hs).min(r.w() / 2.0);
@@ -1520,7 +1690,7 @@ fn form_bar(ctx: &mut Ctx, r: Rect, network: &str, f: Option<&shell::FormPanel>,
                 let (edge, fill) = if on { (t.accent_mark(), t.accent_bg()) } else { (t.border_control(), t.bg_canvas()) };
                 boxed(ctx, x, row_cy - em(9.0), em(18.0), em(18.0), edge, fill, round);
                 if on {
-                    icon(ctx, x + em(2.0), row_cy - em(7.0), ph::CHECK, 14.0, t.accent_strong());
+                    icon(ctx, x + em(2.0), row_cy - em(7.0), phosphor::CHECK, 14.0, t.accent_fg());
                 }
                 text(ctx, x + em(28.0), row_cy, &fit(&fld.label, &ls, label_w + cw - em(12.0)), type_size::SM, Weight::Regular, t.text_primary());
                 ctx.pop();
@@ -1570,23 +1740,23 @@ fn persona_menu(ctx: &mut Ctx, r: Rect, rows: Vec<(Option<String>, String, bool)
     let mut y = r.y() + em(8.0);
     for (i, (to, words, now)) in rows.into_iter().enumerate() {
         if i == 2 {
-            text(ctx, r.x() + em(16.0), y + em(14.0), "NEW WINDOW", type_size::XXS, Weight::Semibold, t.text_tertiary());
+            text(ctx, r.x() + em(16.0), y + em(14.0), "NEW WINDOW", type_size::XS, Weight::Semibold, t.text_tertiary());
             y += em(26.0);
         }
         let s2 = st.clone();
-        area(ctx, Rect::new(r.x() + em(6.0), y, r.w() - em(12.0), em(shell::PERSONA_ROW)), em(6.0), Color::TRANSPARENT, t.state_hover(), move || {
+        area(ctx, Rect::new(r.x() + em(6.0), y, r.w() - em(12.0), em(shell::PERSONA_ROW)), radius::SM, Color::TRANSPARENT, t.state_hover(), move || {
             let press = pergola::clipboard::current_activation();
             with(&s2, |s| s.choose_persona_row(i, press))
         });
         let glyph = match &to {
-            Some(_) => ph::APP_WINDOW,
-            None if i == 1 => ph::EYE_SLASH,
-            None => ph::USER_CIRCLE,
+            Some(_) => phosphor::APP_WINDOW,
+            None if i == 1 => phosphor::EYE_SLASH,
+            None => phosphor::USER_CIRCLE,
         };
         icon(ctx, r.x() + em(16.0), y + em(8.0), glyph, 16.0, t.text_secondary());
         text(ctx, r.x() + em(42.0), y + em(shell::PERSONA_ROW) / 2.0, &fit(&words, &st_row, r.w() - em(80.0)), type_size::SM, Weight::Regular, t.text_primary());
         if now {
-            icon(ctx, r.x() + r.w() - em(32.0), y + em(8.0), ph::CHECK, 16.0, t.accent_fg());
+            icon(ctx, r.x() + r.w() - em(32.0), y + em(8.0), phosphor::CHECK, 16.0, t.accent_fg());
         }
         ctx.pop();
         y += em(shell::PERSONA_ROW);
@@ -1622,7 +1792,7 @@ fn history(ctx: &mut Ctx, s: &Shell, g: &Geo, st: &Mutable<Shell>) {
     let mut y = r.y() + em(24.0);
     text(ctx, x, y + em(12.0), "History", type_size::XL, Weight::Semibold, t.text_primary());
     let st2 = st.clone();
-    icon_button(ctx, x + col - em(28.0), y, ph::X, true, t.text_secondary(), "Close (Esc)", move || with(&st2, |s| s.history = None));
+    icon_button(ctx, x + col - em(28.0), y, phosphor::X, true, t.text_secondary(), "Close (Esc)", move || with(&st2, |s| s.history = None));
     let st2 = st.clone();
     let (cx, cw) = shell::history_clear_all(x, col);
     small_button(ctx, Rect::new(cx, y + 1.0, cw, em(26.0)), None, "Clear all…", false, "Clear all history", move || with(&st2, |s| s.ask_clear(Clear::All)));
@@ -1659,7 +1829,7 @@ fn history(ctx: &mut Ctx, s: &Shell, g: &Geo, st: &Mutable<Shell>) {
             if y + em(HIST_DAY) + em(shell::HIST_ROW) > r.y() + r.h() {
                 break;
             }
-            text(ctx, x, y + em(16.0), &d.to_uppercase(), type_size::XXS, Weight::Semibold, t.text_tertiary());
+            text(ctx, x, y + em(16.0), &d.to_uppercase(), type_size::XS, Weight::Semibold, t.text_tertiary());
             let st2 = st.clone();
             let d2 = d.clone();
             small_button(ctx, Rect::new(x + col - em(shell::HIST_DAY_CLEAR_W), y + em(3.0), em(shell::HIST_DAY_CLEAR_W), em(22.0)), None, "Clear day", false, &format!("Clear {d}"), move || with(&st2, |s| s.ask_clear(Clear::Day(d2.clone()))));
@@ -1689,7 +1859,7 @@ fn history(ctx: &mut Ctx, s: &Shell, g: &Geo, st: &Mutable<Shell>) {
         ctx.pop();
         let st2 = st.clone();
         let site = trail::site(&row.url).to_string();
-        icon_button(ctx, x + col - em(28.0), y + em(3.0), ph::TRASH_SIMPLE, true, t.text_tertiary(), &format!("Clear everything from {site}"), move || with(&st2, |s| s.ask_clear(Clear::Site(site.clone()))));
+        icon_button(ctx, x + col - em(28.0), y + em(3.0), phosphor::TRASH_SIMPLE, true, t.text_tertiary(), &format!("Clear everything from {site}"), move || with(&st2, |s| s.ask_clear(Clear::Site(site.clone()))));
         y += em(shell::HIST_ROW);
     }
 }
@@ -1714,12 +1884,12 @@ fn prompt_row(ctx: &mut Ctx, r: Rect, p: &Prompt, st: &Mutable<Shell>) {
     rect(ctx, r.x(), r.y() + r.h() - 1.0, r.w(), 1.0, t.border_default(), 0.0);
     let body = |c: Color, w: Weight| sans(type_size::SM, w, c);
     let (g, runs): (char, Vec<(String, TextStyle)>) = match p {
-        Prompt::Download { file, size, origin, kind, .. } => (ph::DOWNLOAD, vec![
+        Prompt::Download { file, size, origin, kind, .. } => (phosphor::DOWNLOAD_SIMPLE, vec![
             (shell::plain(file), body(t.text_primary(), Weight::Semibold)),
             (format!("{size} {kind} from"), body(t.text_secondary(), Weight::Regular)),
             (shell::plain(origin), body(t.text_primary(), Weight::Semibold)),
         ]),
-        Prompt::Handoff { url, scheme } => (ph::ARROW_RIGHT, vec![
+        Prompt::Handoff { url, scheme } => (phosphor::ARROW_RIGHT, vec![
             (format!("This link is for another program ({scheme}):"), body(t.text_secondary(), Weight::Regular)),
             (url.trim_start_matches(&format!("{scheme}:")).chars().take(80).collect(), body(t.text_primary(), Weight::Semibold)),
         ]),
@@ -1734,35 +1904,35 @@ fn prompt_row(ctx: &mut Ctx, r: Rect, p: &Prompt, st: &Mutable<Shell>) {
                 v.push((by.chars().take(60).collect(), body(t.text_primary(), Weight::Semibold)));
             }
             v.push((format!("· {asks}"), body(t.text_secondary(), Weight::Regular)));
-            (ph::ARROW_RIGHT, v)
+            (phosphor::ARROW_RIGHT, v)
         }
-        Prompt::NotPrivate { origin } => (ph::WARNING, vec![
+        Prompt::NotPrivate { origin } => (phosphor::WARNING, vec![
             ("This form is on".into(), body(t.text_secondary(), Weight::Regular)),
             (origin.clone(), body(t.text_primary(), Weight::Semibold)),
             ("over http: anyone on the network can read it".into(), body(t.text_secondary(), Weight::Regular)),
         ]),
-        Prompt::RunPageLive { site, local: Some(_), .. } => (ph::LIGHTNING, vec![
+        Prompt::RunPageLive { site, local: Some(_), .. } => (phosphor::LIGHTNING, vec![
             ("Run this page live?".into(), body(t.text_primary(), Weight::Semibold)),
             (format!("Its scripts run in a jail of their own and reach only {site} on this computer."), body(t.text_secondary(), Weight::Regular)),
         ]),
-        Prompt::RunPageLive { site, .. } => (ph::LIGHTNING, vec![
+        Prompt::RunPageLive { site, .. } => (phosphor::LIGHTNING, vec![
             ("Run this page live?".into(), body(t.text_primary(), Weight::Semibold)),
             (format!("Its scripts run in a jail of their own and can send what you type here to {site}'s sites."), body(t.text_secondary(), Weight::Regular)),
         ]),
-        Prompt::Widget { origin, runnable: true, .. } => (ph::LIGHTNING, vec![
+        Prompt::Widget { origin, runnable: true, .. } => (phosphor::LIGHTNING, vec![
             ("Start the live widget from".into(), body(t.text_secondary(), Weight::Regular)),
             (shell::plain(origin), body(t.text_primary(), Weight::Semibold)),
             ("? It runs in a jail of its own.".into(), body(t.text_secondary(), Weight::Regular)),
         ]),
-        Prompt::RunLive | Prompt::Widget { .. } | Prompt::WidgetUnload { .. } | Prompt::WidgetFailed { .. } => (ph::LIGHTNING, vec![(crate::ax::prompt_text(p), body(t.text_primary(), Weight::Regular))]),
-        Prompt::PasteTooLong => (ph::CLIPBOARD, vec![(crate::ax::prompt_text(p), body(t.text_secondary(), Weight::Regular))]),
-        Prompt::FetchAgain => (ph::ARROW_CLOCKWISE, vec![("This page could not be restored and will be fetched again".into(), body(t.text_secondary(), Weight::Regular))]),
-        Prompt::Stored { at_s } => (ph::CLOCK, vec![
+        Prompt::RunLive | Prompt::Widget { .. } | Prompt::WidgetUnload { .. } | Prompt::WidgetFailed { .. } => (phosphor::LIGHTNING, vec![(crate::ax::prompt_text(p), body(t.text_primary(), Weight::Regular))]),
+        Prompt::PasteTooLong => (phosphor::CLIPBOARD, vec![(crate::ax::prompt_text(p), body(t.text_secondary(), Weight::Regular))]),
+        Prompt::FetchAgain => (phosphor::ARROW_CLOCKWISE, vec![("This page could not be restored and will be fetched again".into(), body(t.text_secondary(), Weight::Regular))]),
+        Prompt::Stored { at_s } => (phosphor::CLOCK_COUNTER_CLOCKWISE, vec![
             ("The version you saw".into(), body(t.text_secondary(), Weight::Regular)),
             (crate::clock::when_label(*at_s, crate::clock::now_s()), body(t.text_primary(), Weight::Semibold)),
             ("from the store, offline".into(), body(t.text_secondary(), Weight::Regular)),
         ]),
-        Prompt::Play { origin } => (ph::PLAY, vec![
+        Prompt::Play { origin } => (phosphor::PLAY, vec![
             (origin.clone(), body(t.text_primary(), Weight::Semibold)),
             ("wants to play sound".into(), body(t.text_secondary(), Weight::Regular)),
         ]),
@@ -1784,22 +1954,25 @@ fn prompt_row(ctx: &mut Ctx, r: Rect, p: &Prompt, st: &Mutable<Shell>) {
         x -= w;
         let primary = i == answers.len() - 1;
         let ghost = i == 0 && answers.len() > 2;
-        let (edge, fill, hover, fg) = if primary {
-            (t.accent_fill(), t.accent_fill(), t.accent_fill_hover(), t.text_on_accent())
-        } else if ghost {
-            (t.bg_elevated(), t.bg_elevated(), t.state_hover(), t.text_secondary())
-        } else {
-            (t.border_control(), t.bg_surface(), t.state_hover(), t.text_primary())
-        };
-        rect(ctx, x, r.y() + em(6.0), w, em(32.0), edge, em(6.0));
         let st2 = st.clone();
-        area(ctx, Rect::new(x + 1.0, r.y() + em(7.0), w - 2.0, em(30.0)), em(5.0), fill, hover, move || with(&st2, |s| {
+        let on_press = move || with(&st2, |s| {
             if !s.answer_pressed(i, now_ms(), pergola::clipboard::current_activation()) {
                 eprintln!("navigator-ui: a press within 500 ms of the prompt appearing doesn't count");
             }
-        }));
+        });
+        let fg = if primary {
+            area(ctx, Rect::new(x, r.y() + em(6.0), w, em(32.0)), radius::SM, t.accent_fill(), t.accent_fill_hover(), on_press);
+            t.text_on_accent()
+        } else if ghost {
+            area(ctx, Rect::new(x, r.y() + em(6.0), w, em(32.0)), radius::SM, t.bg_elevated(), t.state_hover(), on_press);
+            t.text_secondary()
+        } else {
+            rect(ctx, x, r.y() + em(6.0), w, em(32.0), t.border_default(), radius::SM);
+            area(ctx, Rect::new(x + 1.0, r.y() + em(7.0), w - 2.0, em(30.0)), (radius::SM - 1.0).max(0.0), t.bg_surface(), t.state_hover(), on_press);
+            t.text_primary()
+        };
         if glyph {
-            icon(ctx, x + em(12.0), r.y() + em(14.0), ph::PLAY, 16.0, fg);
+            icon(ctx, x + em(12.0), r.y() + em(14.0), phosphor::PLAY, 16.0, fg);
         }
         text(ctx, x + em(12.0) + if glyph { em(20.0) } else { 0.0 }, r.y() + em(22.0), a, type_size::SM, Weight::Semibold, fg);
         ctx.pop();
@@ -1874,7 +2047,7 @@ fn page_slot(ctx: &mut Ctx, g: &Geo, p: &trail::Page, st: &Mutable<Shell>) -> Op
     y += em(76.0);
     let mut hovered = None;
     if !links.is_empty() {
-        text(ctx, x, y + em(6.0), "STAND-IN LINKS · click to follow, Ctrl-click to open beside", type_size::XXS, Weight::Semibold, t.text_tertiary());
+        text(ctx, x, y + em(6.0), "STAND-IN LINKS · click to follow, Ctrl-click to open beside", type_size::XS, Weight::Semibold, t.text_tertiary());
         y += em(18.0);
         for l in links {
             if y + em(30.0) > r.y() + r.h() {
@@ -1882,14 +2055,14 @@ fn page_slot(ctx: &mut Ctx, g: &Geo, p: &trail::Page, st: &Mutable<Shell>) -> Op
             }
             let st2 = st.clone();
             let l2 = l.clone();
-            let id = area(ctx, Rect::new(x - em(8.0), y, col + em(16.0), em(30.0)), em(6.0), Color::TRANSPARENT, t.state_hover(), move || with(&st2, |s| s.activate(&l2, now_ms())));
+            let id = area(ctx, Rect::new(x - em(8.0), y, col + em(16.0), em(30.0)), radius::SM, Color::TRANSPARENT, t.state_hover(), move || with(&st2, |s| s.activate(&l2, now_ms())));
             if ctx.is_hovered(id) {
                 hovered = Some(l.url.clone());
             }
             if l.download.is_some() {
-                icon(ctx, x, y + em(7.0), ph::DOWNLOAD, 16.0, t.accent_fg());
+                icon(ctx, x, y + em(7.0), phosphor::DOWNLOAD_SIMPLE, 16.0, t.accent_fg());
             } else {
-                icon(ctx, x, y + em(7.0), ph::ARROW_RIGHT, 16.0, t.accent_fg());
+                icon(ctx, x, y + em(7.0), phosphor::ARROW_RIGHT, 16.0, t.accent_fg());
             }
             let ls = sans(type_size::SM, Weight::Medium, t.accent_fg());
             text(ctx, x + em(24.0), y + em(15.0), &fit(&l.title, &ls, col - em(24.0)), type_size::SM, Weight::Medium, t.accent_fg());
@@ -1918,13 +2091,13 @@ fn start(ctx: &mut Ctx, s: &Shell, g: &Geo, st: &Mutable<Shell>) {
     match g.drop {
         Some(d) => y = d.y() + d.h() + em(24.0),
         None => {
-            icon(ctx, x + em(2.0), y, ph::SHIELD_CHECK, 14.0, t.text_tertiary());
+            icon(ctx, x + em(2.0), y, phosphor::SHIELD_CHECK, 14.0, t.text_tertiary());
             text(ctx, x + em(22.0), y + em(7.0), "Suggestions come from this computer. Nothing leaves it until you press Enter.", type_size::XS, Weight::Regular, t.text_tertiary());
             y += em(36.0);
         }
     }
     if s.store.trail().unrecorded {
-        icon(ctx, x, y, ph::EYE_SLASH, 16.0, t.text_secondary());
+        icon(ctx, x, y, phosphor::EYE_SLASH, 16.0, t.text_secondary());
         text(ctx, x + em(24.0), y + em(8.0), "Unrecorded: nothing in this trail is written down, and its cookies go when it closes.", type_size::SM, Weight::Regular, t.text_secondary());
         y += em(36.0);
     }
@@ -1970,7 +2143,7 @@ fn start(ctx: &mut Ctx, s: &Shell, g: &Geo, st: &Mutable<Shell>) {
                 s.end_edit();
                 s.store.follow(fake::spec(&url));
             }));
-            icon(ctx, cx + em(14.0), y + em(19.0), ph::BOOKMARK, 16.0, t.accent_fg());
+            icon(ctx, cx + em(14.0), y + em(19.0), phosphor::BOOKMARK_SIMPLE, 16.0, t.accent_fg());
             let room = card_w - em(60.0);
             let ts = sans(type_size::SM, Weight::Medium, t.text_primary());
             text(ctx, cx + em(42.0), y + em(19.0), &fit(&shell::plain(&kp.title), &ts, room), type_size::SM, Weight::Medium, t.text_primary());
@@ -2018,7 +2191,7 @@ fn start(ctx: &mut Ctx, s: &Shell, g: &Geo, st: &Mutable<Shell>) {
             let fid = area(ctx, Rect::new(x + col - em(26.0), y + em(6.0), em(24.0), em(24.0)), em(6.0), Color::TRANSPARENT, t.state_hover(), move || with(&st3, |s| {
                 s.store.forget(i);
             }));
-            icon(ctx, x + col - em(22.0), y + em(10.0), ph::X, 16.0, t.text_tertiary());
+            icon(ctx, x + col - em(22.0), y + em(10.0), phosphor::X, 16.0, t.text_tertiary());
             ctx.pop();
             ctx.tooltip(fid, "Forget this trail");
             y += em(38.0);
@@ -2028,7 +2201,7 @@ fn start(ctx: &mut Ctx, s: &Shell, g: &Geo, st: &Mutable<Shell>) {
 
 fn start_label(ctx: &mut Ctx, x: f32, y: f32, s: &str) {
     let t = ctx.theme;
-    text(ctx, x, y + em(8.0), s, type_size::XXS, Weight::Semibold, t.text_tertiary());
+    text(ctx, x, y + em(8.0), s, type_size::XS, Weight::Semibold, t.text_tertiary());
 }
 
 /// A red page is not shown: the UI draws this in its place, with Go back
@@ -2040,7 +2213,7 @@ fn stop_page(ctx: &mut Ctx, g: &Geo, p: &trail::Page, st: &Mutable<Shell>) {
     let col = em(520.0).min(r.w() - em(64.0));
     let x = r.x() + (r.w() - col) / 2.0;
     let mut y = r.y() + (r.h() * 0.22).max(em(40.0));
-    icon(ctx, x, y, ph::PROHIBIT, 32.0, t.danger_fg());
+    icon(ctx, x, y, phosphor::PROHIBIT, 32.0, t.danger_fg());
     y += em(52.0);
     text(ctx, x, y, "This page was stopped", type_size::XL, Weight::Semibold, t.text_primary());
     y += em(30.0);
@@ -2055,8 +2228,7 @@ fn stop_page(ctx: &mut Ctx, g: &Geo, p: &trail::Page, st: &Mutable<Shell>) {
     let bs = sans(type_size::SM, Weight::Semibold, t.text_on_accent());
     let w = width("Go back", &bs) + em(24.0);
     let st2 = st.clone();
-    rect(ctx, x, y, w, em(32.0), t.accent_fill(), em(6.0));
-    area(ctx, Rect::new(x + 1.0, y + 1.0, w - 2.0, em(30.0)), em(5.0), t.accent_fill(), t.accent_fill_hover(), move || with(&st2, |s| s.leave_stopped()));
+    area(ctx, Rect::new(x, y, w, em(32.0)), radius::SM, t.accent_fill(), t.accent_fill_hover(), move || with(&st2, |s| s.leave_stopped()));
     text(ctx, x + em(12.0), y + em(16.0), "Go back", type_size::SM, Weight::Semibold, t.text_on_accent());
     ctx.pop();
 }
@@ -2116,5 +2288,452 @@ mod fit_tests {
             assert!(cut.last().is_none_or(|(s, _)| s.ends_with('…') || runs.iter().any(|(r, _)| r == s)));
         }
         assert!(fit_runs(&runs, 6.0, 0.0).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod atrium_chrome_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::sync::atomic::Ordering;
+
+    use atrium_chrome::{APP_MARK_BAR_W, APP_MARK_RADIUS};
+    use pergola::event::{Event, Key, KeyEventKind, Modifiers};
+    use pergola::geom::Size;
+    use pergola::node::NodeTree;
+    use pergola::text_edit::TextEdit;
+    use pergola::theme::Semantic;
+    use pergola::App;
+
+    fn approx_color(a: Color, b: Color) -> bool {
+        (a.r - b.r).abs() < 0.005
+            && (a.g - b.g).abs() < 0.005
+            && (a.b - b.b).abs() < 0.005
+            && (a.a - b.a).abs() < 0.005
+    }
+
+    fn count_accent_fill_nodes(tree: &NodeTree, theme: Semantic) -> usize {
+        let accent = theme.accent_fill();
+        tree.iter()
+            .filter(|(_, n)| match n {
+                Node::Rect { fill, rect, .. } => {
+                    rect.w() > 0.0 && rect.h() > 0.0 && approx_color(*fill, accent)
+                }
+                _ => false,
+            })
+            .count()
+    }
+
+    fn assert_chrome_atlas_budget(tree: &NodeTree, context: &str) {
+        let mut pages: BTreeSet<(String, i32)> = BTreeSet::new();
+        for (_, node) in tree.iter() {
+            if let Node::Text { style, content, .. } = node {
+                if content.is_empty() {
+                    continue;
+                }
+                let sz_q = (style.size * 10.0).round() as i32;
+                match style.family.as_str() {
+                    font::ICONS => assert!(
+                        matches!(sz_q, 140 | 160 | 200),
+                        "{context}: ICONS {content:?} uses unpinned size {}",
+                        style.size
+                    ),
+                    font::SANS => assert!(
+                        matches!(sz_q, 110 | 130 | 150),
+                        "{context}: SANS {content:?} uses unpinned size {} (10 pt banned)",
+                        style.size
+                    ),
+                    font::MONO => assert_eq!(
+                        sz_q, 130,
+                        "{context}: MONO {content:?} uses unpinned size {}",
+                        style.size
+                    ),
+                    other => panic!("{context}: unexpected font family {other:?}"),
+                }
+                pages.insert((style.family.clone(), sz_q));
+            }
+        }
+        assert!(
+            pages.len() <= 7,
+            "{context}: exceeded 7 chrome atlas pages: {pages:?}"
+        );
+    }
+
+    fn key_down(key: Key, chars: &str, ctrl: bool, shift: bool, meta: bool) -> Event {
+        Event::Key {
+            kind: KeyEventKind::Down,
+            key,
+            modifiers: Modifiers { ctrl, shift, alt: false, meta },
+            chars: chars.to_string(),
+        }
+    }
+
+    #[test]
+    fn app_mark_compass_renders_in_wide_and_narrow_rail_light_and_dark() {
+        for &(scene, wide) in &[(fake::Scene::Main, true), (fake::Scene::Start, false)] {
+            for &theme in &[Semantic::LIGHT, Semantic::DARK] {
+                let s = Shell::scene(scene, 1280.0, 696.0);
+                let g = s.geo();
+                let view = ShellView::new(Mutable::new(s));
+                let (tree, _) = pergola::render(&view, theme);
+
+                // 22×22 AppMark border + brand_bg + 2 px brand_fg bar + 14 pt COMPASS icon.
+                let mark = tree
+                    .iter()
+                    .find_map(|(_, n)| match n {
+                        Node::Rect { rect, fill, radius: r }
+                            if rect.y() < shell::bar()
+                                && (rect.w() - APP_MARK_SIZE).abs() < 0.5
+                                && (rect.h() - APP_MARK_SIZE).abs() < 0.5
+                                && (*r - APP_MARK_RADIUS).abs() < 0.1
+                                && approx_color(*fill, theme.brand_border()) =>
+                        {
+                            Some(*rect)
+                        }
+                        _ => None,
+                    })
+                    .expect("AppMark 22×22 border rect");
+                assert!(mark.x() >= 0.0 && mark.y() >= 0.0);
+                assert!(mark.y() + mark.h() <= shell::bar());
+                if wide {
+                    assert!(
+                        mark.x() + mark.w() < g.persona_chip.x(),
+                        "AppMark {mark:?} must not overlap persona chip {:?}",
+                        g.persona_chip
+                    );
+                }
+
+                assert!(
+                    tree.iter().any(|(_, n)| matches!(
+                        n,
+                        Node::Rect { rect, fill, .. }
+                            if rect.y() < shell::bar()
+                                && (rect.w() - APP_MARK_BAR_W).abs() < 0.5
+                                && approx_color(*fill, theme.brand_fg())
+                    )),
+                    "AppMark 2 px brand_fg architectural bar missing"
+                );
+                assert!(
+                    tree.iter().any(|(_, n)| matches!(
+                        n,
+                        Node::Text { content, style, rect }
+                            if rect.y() < shell::bar()
+                                && style.family == font::ICONS
+                                && (style.size - 14.0).abs() < 0.1
+                                && *content == phosphor::COMPASS.to_string()
+                                && approx_color(style.color, theme.brand_fg())
+                    )),
+                    "AppMark COMPASS 14 pt glyph missing"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn zero_local_mod_ph_and_verified_phosphor_icons_only() {
+        let src = include_str!("ui.rs");
+        assert!(
+            !src.lines().any(|l| {
+                let t = l.trim_start();
+                t.starts_with("pub mod ph") || t.starts_with("mod ph")
+            }),
+            "local mod ph shadow must be deleted"
+        );
+        let valid: BTreeSet<char> = phosphor::ALL.iter().map(|(_, ch)| *ch).collect();
+        for scene in [
+            fake::Scene::Main,
+            fake::Scene::Prompt,
+            fake::Scene::Start,
+            fake::Scene::Live,
+            fake::Scene::Reading,
+            fake::Scene::History,
+            fake::Scene::Stop,
+        ] {
+            let mut s = Shell::scene(scene, 1280.0, 696.0);
+            if scene == fake::Scene::Main {
+                s.popover = true;
+                s.presence_open = true;
+                s.persona_open = true;
+                s.downloads_open = true;
+                s.more_open = true;
+            }
+            let view = ShellView::new(Mutable::new(s));
+            if scene == fake::Scene::Main {
+                view.palette.open();
+            }
+            let (tree, _) = pergola::render(&view, Semantic::LIGHT);
+            let mut count = 0usize;
+            for (_, n) in tree.iter() {
+                if let Node::Text { content, style, .. } = n {
+                    if style.family == font::ICONS {
+                        for ch in content.chars() {
+                            assert!(
+                                valid.contains(&ch),
+                                "{scene:?}: unverified Phosphor icon U+{:04X}",
+                                ch as u32
+                            );
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            assert!(count > 0, "{scene:?}: expected verified Phosphor icons");
+        }
+    }
+
+    #[test]
+    fn stone_capsule_tokens_light_and_dark_and_at_most_one_accent_fill_cta() {
+        for &theme in &[Semantic::LIGHT, Semantic::DARK] {
+            // Main scene: Where-field, persona chip, tier chip, presence pill, active rail pill.
+            let mut s = Shell::scene(fake::Scene::Main, 1280.0, 696.0);
+            s.persona_open = true;
+            let g = s.geo();
+            let view = ShellView::new(Mutable::new(s));
+            let (tree, _) = pergola::render(&view, theme);
+
+            // Where-field: Stone-capsule 1 px border_default + bg_elevated + radius::SM.
+            assert!(
+                tree.iter().any(|(_, n)| matches!(
+                    n,
+                    Node::Rect { rect, fill, radius: r }
+                        if (rect.x() - g.where_.x()).abs() < 0.5
+                            && (rect.w() - g.where_.w()).abs() < 0.5
+                            && (*r - radius::SM).abs() < 0.1
+                            && approx_color(*fill, theme.border_default())
+                )),
+                "Where-field outer border must use border_default + radius::SM"
+            );
+            assert!(
+                tree.iter().any(|(_, n)| matches!(
+                    n,
+                    Node::Rect { rect, fill, .. }
+                        if (rect.x() - (g.where_.x() + 1.0)).abs() < 0.5
+                            && (rect.w() - (g.where_.w() - 2.0)).abs() < 0.5
+                            && approx_color(*fill, theme.bg_elevated())
+                )),
+                "Where-field body must use bg_elevated"
+            );
+
+            // Persona chip (open): calm accent_bg + accent_mark border, radius::SM.
+            assert!(
+                tree.iter().any(|(_, n)| matches!(
+                    n,
+                    Node::Rect { rect, fill, radius: r }
+                        if (rect.x() - g.persona_chip.x()).abs() < 0.5
+                            && (rect.w() - g.persona_chip.w()).abs() < 0.5
+                            && (*r - radius::SM).abs() < 0.1
+                            && approx_color(*fill, theme.accent_mark())
+                )),
+                "Open persona chip must use accent_mark + radius::SM"
+            );
+
+            // Presence pill: Stone-capsule radius::SM.
+            assert!(
+                tree.iter().any(|(_, n)| matches!(
+                    n,
+                    Node::Rect { rect, radius: r, .. }
+                        if (rect.x() - g.presence.x()).abs() < 0.5
+                            && (rect.w() - g.presence.w()).abs() < 0.5
+                            && (*r - radius::SM).abs() < 0.1
+                )),
+                "Presence pill must use Stone-capsule radius::SM"
+            );
+
+            // Active rail trail pill: bg_elevated + 2 px accent_mark + accent_fg title.
+            assert!(
+                tree.iter().any(|(_, n)| matches!(
+                    n,
+                    Node::Rect { rect, fill, .. }
+                        if rect.x() < g.rail
+                            && rect.y() > shell::bar()
+                            && (rect.w() - 2.0).abs() < 0.5
+                            && approx_color(*fill, theme.accent_mark())
+                )),
+                "Active rail trail pill must show 2 px accent_mark micro-accent"
+            );
+            assert!(
+                tree.iter().any(|(_, n)| matches!(
+                    n,
+                    Node::Text { rect, style, .. }
+                        if rect.x() < g.rail
+                            && rect.y() > shell::bar()
+                            && style.family == font::SANS
+                            && approx_color(style.color, theme.accent_fg())
+                )),
+                "Active rail trail title must use accent_fg"
+            );
+
+            // Zero solid accent_fill CTAs in steady-state Main chrome.
+            assert_eq!(
+                count_accent_fill_nodes(&tree, theme),
+                0,
+                "Main scene chrome must have 0 solid accent_fill nodes"
+            );
+
+            // Every scene respects <= 1 solid accent_fill CTA per window.
+            for scene in [
+                fake::Scene::Prompt,
+                fake::Scene::Start,
+                fake::Scene::Live,
+                fake::Scene::Reading,
+                fake::Scene::History,
+                fake::Scene::Stop,
+            ] {
+                let s2 = Shell::scene(scene, 1280.0, 696.0);
+                let (t2, _) = pergola::render(&ShellView::new(Mutable::new(s2)), theme);
+                let cta_count = count_accent_fill_nodes(&t2, theme);
+                assert!(
+                    cta_count <= 1,
+                    "{scene:?} ({theme:?}): expected <= 1 solid accent_fill CTA, got {cta_count}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn persistent_chrome_obeys_ops_and_atlas_page_budgets() {
+        for &(collapsed, status, pal_open) in &[
+            (false, false, false),
+            (false, true, false),
+            (true, false, false),
+            (false, true, true),
+        ] {
+            for &theme in &[Semantic::LIGHT, Semantic::DARK] {
+                let mut s = Shell::scene(fake::Scene::Main, 1280.0, 696.0);
+                // LivePage::Shown models production rendering where the doc-viewer
+                // owns PAGE_SLOT and the tree holds persistent Navigator chrome only.
+                let url = s.shown_url().unwrap();
+                s.live = Some(shell::LivePage::Shown(url));
+                s.rail_collapsed = collapsed;
+                s.status_bar = status;
+
+                let dirty = Arc::new(AtomicBool::new(true));
+                let state = Mutable::with_dirty(s, dirty.clone());
+                let view = ShellView::with_dirty(state, dirty.clone());
+                if pal_open {
+                    view.palette.open();
+                }
+                let mut app = App::new_with_flag(view, dirty);
+                app.set_viewport(Size::new(1280.0, 696.0));
+                app.set_theme(theme);
+                app.tick();
+
+                let label = format!(
+                    "collapsed={collapsed} status={status} pal={pal_open} dark={}",
+                    theme == Semantic::DARK
+                );
+                let ops = app.tree().len();
+                assert!(
+                    ops < 600,
+                    "{label}: emitted {ops} ops (persistent chrome budget < 600)"
+                );
+                assert_chrome_atlas_budget(app.tree(), &label);
+                assert_eq!(
+                    count_accent_fill_nodes(app.tree(), theme),
+                    0,
+                    "{label}: persistent chrome must have 0 solid accent_fill nodes"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn command_palette_dirty_flag_and_ctrl_shift_p_without_breaking_ctrl_p() {
+        let mut s = Shell::scene(fake::Scene::Main, 1280.0, 696.0);
+        let url = s.shown_url().unwrap();
+        s.live = Some(shell::LivePage::Shown(url));
+        s.begin_edit();
+        if let Some(e) = &mut s.editing {
+            e.edit.set_text("https://atlas.example/");
+        }
+
+        let dirty = Arc::new(AtomicBool::new(false));
+        let state = Mutable::with_dirty(s, dirty.clone());
+        let view = ShellView::with_dirty(state.clone(), dirty.clone());
+        let palette = view.palette.clone();
+        let mut app = App::new_with_flag(view, dirty.clone());
+        app.set_viewport(Size::new(1280.0, 696.0));
+        app.tick();
+
+        // 1. Ctrl+P (shift == false) is NOT consumed by the palette and still triggers Print.
+        let ctrl_p = key_down(Key::Char, "p", true, false, false);
+        assert!(!handle_palette_key(&ctrl_p, &state, &palette));
+        assert!(!palette.is_open());
+        assert_eq!(crate::keys::action(&ctrl_p), Some(Action::Print));
+        with(&state, |sh| sh.apply(Action::Print, 0.0));
+        assert!(state.get_cloned().printing);
+        assert_eq!(state.get_cloned().outbox.pop(), Some(shell::Out::Print));
+
+        // 2. Ctrl+Shift+P opens the CommandPalette, clears held Shell::mods
+        //    (preventing stuck Ctrl-click after Ctrl+Shift+P -> Esc), and trips
+        //    the shared dirty flag without mutating the focused Where-field.
+        with(&state, |sh| {
+            sh.mods = Modifiers { ctrl: true, shift: true, alt: false, meta: false };
+        });
+        dirty.store(false, Ordering::SeqCst);
+        let ctrl_shift_p = key_down(Key::Char, "P", true, true, false);
+        assert!(handle_palette_key(&ctrl_shift_p, &state, &palette));
+        assert!(palette.is_open());
+        assert_eq!(state.get_cloned().mods, Modifiers::default(), "Ctrl+Shift+P must not leave mods stuck");
+        assert!(dirty.load(Ordering::SeqCst), "palette.open must flip shared dirty flag");
+        assert_eq!(
+            state.get_cloned().editing.as_ref().map(|e| e.edit.text()),
+            Some("https://atlas.example/")
+        );
+        app.tick();
+
+        // 3. Open-palette Down/Up/query/Enter are intercepted before TextField/Where-field,
+        //    each tripping the shared dirty flag and executing browser commands.
+        dirty.store(false, Ordering::SeqCst);
+        palette.query.set(TextEdit::new("Toggle Rail"));
+        assert!(dirty.load(Ordering::SeqCst), "palette.query.set must flip shared dirty flag");
+
+        dirty.store(false, Ordering::SeqCst);
+        assert!(handle_palette_key(&key_down(Key::Down, "", false, false, false), &state, &palette));
+        assert!(dirty.load(Ordering::SeqCst), "palette Down must flip shared dirty flag");
+
+        assert!(!state.get_cloned().rail_collapsed);
+        assert!(handle_palette_key(&key_down(Key::Enter, "", false, false, false), &state, &palette));
+        assert!(!palette.is_open());
+        assert!(state.get_cloned().rail_collapsed, "Enter ran Toggle Rail");
+        assert_eq!(state.get_cloned().mods, Modifiers::default());
+
+        // 4. Cmd+Shift+P opens and Escape dismisses without closing underlying shell state
+        //    and leaves Shell::mods clean (no stuck Ctrl/Meta).
+        let cmd_shift_p = key_down(Key::Char, "P", false, true, true);
+        assert!(handle_palette_key(&cmd_shift_p, &state, &palette));
+        assert!(palette.is_open());
+        with(&state, |sh| sh.mods.ctrl = true);
+        dirty.store(false, Ordering::SeqCst);
+        assert!(handle_palette_key(&key_down(Key::Escape, "", false, false, false), &state, &palette));
+        assert!(!palette.is_open());
+        assert_eq!(state.get_cloned().mods, Modifiers::default(), "Esc closing palette must clear Shell::mods");
+        assert!(dirty.load(Ordering::SeqCst), "palette Esc close must flip shared dirty flag");
+        assert!(
+            state.get_cloned().editing.is_some(),
+            "Esc closing palette must not leak into Where-field"
+        );
+
+        // 5. All required browser actions are present in palette_entries().
+        let entries = palette_entries();
+        let cmds: Vec<BrowserCmd> = entries.iter().map(|e| e.cmd).collect();
+        for required in [
+            BrowserCmd::NewTab,
+            BrowserCmd::CloseTab,
+            BrowserCmd::Reload,
+            BrowserCmd::Back,
+            BrowserCmd::Forward,
+            BrowserCmd::FocusLocation,
+            BrowserCmd::ToggleRail,
+            BrowserCmd::History,
+            BrowserCmd::Bookmark,
+            BrowserCmd::Downloads,
+            BrowserCmd::Print,
+            BrowserCmd::FindInPage,
+            BrowserCmd::SwitchPersona,
+            BrowserCmd::Settings,
+        ] {
+            assert!(cmds.contains(&required), "missing command {required:?}");
+        }
     }
 }

@@ -33,6 +33,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "atrium-chrome"
+version = "0.1.0"
+dependencies = [
+ "pergola",
+]
+
+[[package]]
 name = "atrium-colr"
 version = "0.1.0"
 dependencies = [
@@ -651,6 +658,7 @@ name = "navigator-ui"
 version = "0.1.0"
 dependencies = [
  "aqueduct",
+ "atrium-chrome",
  "fresco-client",
  "libc",
  "limen",

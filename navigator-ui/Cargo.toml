@@ -15,6 +15,7 @@ name = "navigator-ui"
 path = "src/main.rs"
 
 [dependencies]
+atrium-chrome = { path = "../atrium-chrome" }
 pergola = { path = "../pergola" }
 fresco-client = { path = "../fresco-client" }
 limen = { path = "../limen" }

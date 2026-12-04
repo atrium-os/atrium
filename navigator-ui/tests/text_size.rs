@@ -94,7 +94,7 @@ fn icons_grow_with_the_text_size_once() {
         if scene != Scene::Start {
             s.open_find();
         }
-        let (tree, _) = pergola::render(&ShellView { state: Mutable::new(s) }, Semantic::LIGHT);
+        let (tree, _) = pergola::render(&ShellView::new(Mutable::new(s)), Semantic::LIGHT);
         let mut v: Vec<(f32, f32)> = tree.iter().filter_map(|(_, n)| match n {
             Node::Text { style, .. } if style.family == font::ICONS => Some((style.size, style.em())),
             _ => None,
@@ -128,7 +128,7 @@ fn the_tier_popover_holds_its_last_line() {
         let mut s = Shell::scene(Scene::Prompt, 1920.0, 900.0);
         s.popover = true;
         let pop = s.geo().popover.expect("the popover");
-        let (tree, _) = pergola::render(&ShellView { state: Mutable::new(s) }, Semantic::LIGHT);
+        let (tree, _) = pergola::render(&ShellView::new(Mutable::new(s)), Semantic::LIGHT);
         let last = tree.iter().filter_map(|(_, n)| match n {
             Node::Text { rect, content, .. } if content.ends_with("the strip.") => Some(*rect),
             _ => None,

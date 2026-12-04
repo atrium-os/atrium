@@ -205,7 +205,9 @@ fn main() -> std::io::Result<()> {
     shell.w = window.width;
     shell.h = window.height;
     let state = Mutable::with_dirty(shell, dirty.clone());
-    let mut app = App::new_with_flag(ShellView { state: state.clone() }, dirty);
+    let view = ShellView::with_dirty(state.clone(), dirty.clone());
+    let palette = view.palette.clone();
+    let mut app = App::new_with_flag(view, dirty);
     if let Some(t) = theme {
         app = app.with_theme(t);
     }
@@ -248,8 +250,34 @@ fn main() -> std::io::Result<()> {
     // The prompt row, guarded by frescod (§6.4): what it was last told.
     let mut guarded: Option<Option<[i32; 4]>> = None;
     loop {
-        match window.step(&mut app, Some(TICK))? {
-            StepResult::Event(raw) => event(&raw, window.id(), &state),
+        let mut palette_consumed = false;
+        let palette_was_open = palette.is_open();
+        match window.step_with(&mut app, Some(TICK), |raw| {
+            let consumed = pergola::input::translate(raw)
+                .is_some_and(|ev| navigator_ui::ui::handle_palette_key(&ev, &state, &palette));
+            if consumed {
+                palette_consumed = true;
+            }
+            consumed
+        })? {
+            StepResult::Event(raw) => {
+                if !palette_consumed && !(palette_was_open || palette.is_open()) {
+                    event(&raw, window.id(), &state);
+                } else if let fresco_client::Event::Resized { window_id, width, height, .. } = raw {
+                    if window_id == window.id() {
+                        let mut s = state.get_cloned();
+                        s.w = width as f32;
+                        s.h = height as f32;
+                        state.set(s);
+                    }
+                } else if let Some(Event::Key { modifiers, .. }) = pergola::input::translate(&raw) {
+                    let mut s = state.get_cloned();
+                    if s.mods != modifiers {
+                        s.mods = modifiers;
+                        state.set(s);
+                    }
+                }
+            }
             StepResult::Closed => {
                 if let (Some(sv), Some(l)) = (&mut saver, &mut live) {
                     sv.save(&state.get_cloned().store, true, l);
@@ -269,6 +297,11 @@ fn main() -> std::io::Result<()> {
                     changed = true;
                 }
             }
+            // Ctrl-Shift-P forwarded from an embedded page child toggles the Command Palette.
+            let toggle_palette = std::mem::take(&mut s.palette_toggle);
+            if toggle_palette {
+                palette.toggle();
+            }
             // F6 to the page: frescod hands it the keys, if this window has them.
             let to_page = std::mem::take(&mut s.focus_page);
             // frescod watches the prompt row for other windows over it;
@@ -284,7 +317,7 @@ fn main() -> std::io::Result<()> {
                 }
                 form
             })).map(|r| [r.x().ceil() as i32, r.y().ceil() as i32, r.w().floor() as i32 - 1, r.h().floor() as i32 - 1]);
-            if changed || to_page {
+            if changed || to_page || toggle_palette {
                 state.set(s);
             }
             if guarded != Some(row) {

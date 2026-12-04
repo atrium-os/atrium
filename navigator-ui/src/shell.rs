@@ -186,6 +186,9 @@ pub struct Shell {
     /// only the trails it matches; and whether the field has the keys.
     pub rail_find: Option<TextEdit>,
     pub rail_find_focus: bool,
+    /// Ctrl-Shift-P from an embedded page child asks the main loop to toggle
+    /// the Atrium Command Palette.
+    pub palette_toggle: bool,
 }
 
 /// `s` without control characters and without the invisible marks that
@@ -671,7 +674,7 @@ pub fn fit_persona(p: &str) -> Option<String> {
 
 impl Shell {
     pub fn new(store: TrailStore, w: f32, h: f32) -> Self {
-        Shell { store, window_persona: window_persona(), other_personas: other_personas(), persona_open: false, w, h, rail_collapsed: false, status_bar: false, editing: None, popover: false, mods: Modifiers::default(), hover_hint: None, last_note: None, printing: false, live: None, outbox: Vec::new(), prompt_at: None, find: None, sections: Vec::new(), sections_open: false, answered: None, reading_open: false, history: None, presence_open: false, accounts: None, rail_focus: false, focus_page: false, portal: window_portal(), form: None, live_pages: std::env::var("NAVIGATOR_UI_LIVE_PAGES").as_deref() == Ok("1"), live_run: None, live_remembered: Vec::new(), downloads: Vec::new(), downloads_new: false, downloads_open: false, more_open: false, sharing: false, rail_find: None, rail_find_focus: false }
+        Shell { store, window_persona: window_persona(), other_personas: other_personas(), persona_open: false, w, h, rail_collapsed: false, status_bar: false, editing: None, popover: false, mods: Modifiers::default(), hover_hint: None, last_note: None, printing: false, live: None, outbox: Vec::new(), prompt_at: None, find: None, sections: Vec::new(), sections_open: false, answered: None, reading_open: false, history: None, presence_open: false, accounts: None, rail_focus: false, focus_page: false, portal: window_portal(), form: None, live_pages: std::env::var("NAVIGATOR_UI_LIVE_PAGES").as_deref() == Ok("1"), live_run: None, live_remembered: Vec::new(), downloads: Vec::new(), downloads_new: false, downloads_open: false, more_open: false, sharing: false, rail_find: None, rail_find_focus: false, palette_toggle: false }
     }
 
     /// A page for `url`: from navigatord when live, else the stand-in.
@@ -877,7 +880,7 @@ impl Shell {
             let n = self.sections_shown().len().max(1) as f32;
             Rect::new((b.x() + b.w() - em(SECTIONS_W)).max(x0 + 8.0), b.y() + b.h() + 4.0, em(SECTIONS_W), em(16.0) + n * em(SECTION_ROW))
         });
-        let persona_chip = Rect::new(em(12.0), em(6.0), em(122.0), em(28.0));
+        let persona_chip = Rect::new(em(38.0), em(6.0), em(114.0), em(28.0));
         let persona_menu = (self.persona_open && rail > em(100.0)).then(|| {
             Rect::new(em(8.0), persona_chip.y() + persona_chip.h() + 4.0, em(PERSONA_W), em(PERSONA_ROW) * self.persona_rows().len() as f32 + em(16.0) + em(26.0))
         });
@@ -1774,7 +1777,7 @@ impl Shell {
         self.popover = false;
         self.reading_open = false;
         self.presence_open = false;
-        if !matches!(a, Action::History | Action::ToggleStatus | Action::ToggleRail | Action::NextRegion | Action::PrevRegion | Action::NewWindow) {
+        if !matches!(a, Action::History | Action::ToggleStatus | Action::ToggleRail | Action::NextRegion | Action::PrevRegion | Action::NewWindow | Action::CommandPalette) {
             self.history = None;
         }
         match a {
@@ -1831,6 +1834,10 @@ impl Shell {
             }
             Action::Reload => self.reload(),
             Action::Print => self.print(),
+            Action::CommandPalette => {
+                self.close_popups();
+                self.palette_toggle = true;
+            }
             Action::NextRegion | Action::PrevRegion => {
                 let from = if self.editing.is_some() {
                     Some(Region::Toolbar)
@@ -1966,7 +1973,7 @@ impl Shell {
         }
     }
 
-    fn close_popups(&mut self) {
+    pub fn close_popups(&mut self) {
         self.popover = false;
         self.reading_open = false;
         self.presence_open = false;

@@ -36,6 +36,8 @@ pub enum Action {
     /// Ctrl-P: the page on screen, printed through the system's print
     /// sheet (printing.md §5.1).
     Print,
+    /// Ctrl-Shift-P / Cmd-Shift-P: the Atrium Command Palette (§17).
+    CommandPalette,
     /// F6, Shift-F6: the keys go to the next (previous) of rail, toolbar
     /// and page (§9).
     NextRegion,
@@ -49,6 +51,9 @@ pub fn action(ev: &Event) -> Option<Action> {
     let c = chars.to_ascii_lowercase();
     if *key == Key::F(6) && !m.ctrl && !m.alt {
         return Some(if m.shift { Action::PrevRegion } else { Action::NextRegion });
+    }
+    if atrium_chrome::palette_trigger_hit(ev) {
+        return Some(Action::CommandPalette);
     }
     if m.alt && !m.ctrl {
         return match key {
@@ -128,6 +133,16 @@ mod tests {
         assert_eq!(action(&k(Key::Char, "+", true, true, false)), Some(Action::ZoomIn));
         assert_eq!(action(&k(Key::Char, "f", true, false, false)), Some(Action::Find));
         assert_eq!(action(&k(Key::Char, "H", true, false, false)), Some(Action::History));
+        assert_eq!(action(&k(Key::Char, "p", true, false, false)), Some(Action::Print));
+        assert_eq!(action(&k(Key::Char, "P", true, true, false)), Some(Action::CommandPalette));
+        assert_eq!(action(&k(Key::Char, "p", true, true, false)), Some(Action::CommandPalette));
+        let cmd_shift_p = Event::Key {
+            kind: KeyEventKind::Down,
+            key: Key::Char,
+            modifiers: Modifiers { meta: true, shift: true, ..Default::default() },
+            chars: "P".into(),
+        };
+        assert_eq!(action(&cmd_shift_p), Some(Action::CommandPalette));
         assert_eq!(action(&k(Key::Char, "l", false, false, false)), None);
         let up = Event::Key { kind: KeyEventKind::Up, key: Key::Char, modifiers: Modifiers { ctrl: true, ..Default::default() }, chars: "l".into() };
         assert_eq!(action(&up), None);
