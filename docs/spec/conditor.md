@@ -422,15 +422,15 @@ All automated VM installer gates run under **Vaahana** (no QEMU) using disposabl
 
 ## 9. As-Built & Verification Log
 
-### 9.1 Shipped Crates & Components (Waves 1–7)
+### 9.1 Shipped Crates & Components (Waves 1–8)
 
 - **IPC & HID foundations:** `aqueduct` `CLASS_INSTALLER = 22` (`aqueduct/src/classes.rs`), `tactus` `Class::Touch` (`0x000d_0004` touchscreen decoding to `Input::Absolute` + Tip Switch).
 - **Universal boot framebuffer & Tier-2 CPU scanout:** `atrium-kmod/bootfb/atrium_bootfb.{h,c}` (EFI GOP → VBE → FDT `simplefb`, 16/24/32 bpp) + `atrium-bootfb-rs` + `frescod/src/bootfb_scanout/`.
 - **Reusable wizard chrome:** `atrium-chrome/src/wizard.rs` (`StepRail`, `HardwareCheckRow`, `PartitionBar`, `RecoveryKeyCard`, plus 5 verified Phosphor icons).
 - **Ostiarius recovery & GPU rollback primitives:** `portcullis/ostiarius/src/{recovery,gpu_trial}.rs` (16-byte Crockford base-32 → 32-byte `HKDF-SHA256` derivation + atomic `gpu-trial.state` latch).
 - **Installer engine & clients:** `conditor/{conditor-proto,conditord,atrium-install,atrium-install-tui}`.
-- **First-boot OOBE & rc latch:** `atrium-oobe/` (3 interactive/rc modes — `--gpu-boot-decide`, `--gpu-trial`, `--first-boot` — plus headless `--first-boot-cli` & `--recover-cli`, and `etc/rc.d/atrium-gpu-trial`).
-- **Live media & Vaahana VM gates:** `scripts/build-live-installer.sh`, `scripts/installer-vm-check.sh`, `scripts/installer-amd64-vm-check.sh`, `scripts/installer-coldboot-vm-check.sh`, and `scripts/installer-tier-n-ui-vm-check.sh`.
+- **First-boot OOBE, rc latch & Settings re-arm:** `atrium-oobe/` (interactive/rc modes `--gpu-boot-decide`, `--gpu-trial`, `--gpu-trial-arm`, `--first-boot`, headless `--first-boot-cli` & `--recover-cli`, and `etc/rc.d/atrium-gpu-trial`) + Curia Devices page Graphics Driver re-arm (`curia/src/gpu_trial.rs`).
+- **Live media & Vaahana VM gates:** `scripts/build-live-installer.sh`, `scripts/installer-vm-check.sh`, `scripts/installer-amd64-vm-check.sh`, `scripts/installer-coldboot-vm-check.sh`, `scripts/installer-tier-n-ui-vm-check.sh`, and `scripts/installer-oobe-tui-vm-check.sh`.
 
 ### 9.2 Verified Vaahana VM Gates
 
@@ -440,6 +440,7 @@ All automated VM installer gates run under **Vaahana** (no QEMU) using disposabl
 | `scripts/installer-amd64-vm-check.sh` | FreeBSD 16 `amd64` `vaahana x86-sys` | **21/21 PASS** | `--net-restrict` offline NVMe (`nda0`) install, real `swtpm` `/dev/tpm0` `Tier M` + `arcad` vault sealing & 6×5 Crockford recovery, and Legacy BIOS+GPT & BIOS+MBR on-disk layout/bootcode/fsck verification. |
 | `scripts/installer-coldboot-vm-check.sh` | FreeBSD 16 `arm64` HVF | **20/20 PASS** | Live `atrium-install` ↔ real `conditord` IPC screenshots + Steps 4/6/7, `713 MiB` bootable base OS installed onto `atrium-<8hex>` Tessera root, and two autonomous cold-boots with ONLY `target.raw` attached proving Tessera `/` mount and real `/etc/rc.d/atrium-gpu-trial` (`armed → pending` → unconfirmed reboot → `reverted` + `FRESCOD_SCANOUT=bootfb`). |
 | `scripts/installer-tier-n-ui-vm-check.sh` | FreeBSD 16 `arm64` HVF | **13/13 PASS** | Tier N (no-TPM) live OOBE/`arcad` sealing (`machine.key` `0600`, `user.tpm=absent`, `ARCAHDR3`, 6×5 Crockford recovery, anti-downgrade fail-closed `Refused(7)`), live Tier N OOBE Step 1 (`oobe-tier-n-step1.png`), and interactive `FRESCOD_INPUT_SOCK` Light→Dark toggle + Step 1→2→3 navigation (`4/4` `1280×720` PNGs in `scratch/conditor-tier-n-ui-gate/`). |
+| `scripts/installer-oobe-tui-vm-check.sh` | FreeBSD 16 `arm64` HVF | **10/10 PASS** | Live `atrium-install-tui` `--probe`/`--list-disks`/`--status`/`--unattended` live-disk refusal against real `conditord`; interactive `FRESCOD_INPUT_SOCK` `atrium-oobe --gpu-trial` Keep (`exit 0`, `confirmed`) & Revert (`exit 2`, `reverted`) + `--gpu-trial-arm` re-arm (`armed`) & invalid token refusal; interactive Tier N `atrium-oobe --first-boot` HID typing + Step 1→2 `RecoveryKeyCard` (`oobe-step2-recovery-card.png`) + `gpu-trial-sheet.png` + real `arcad` vault seal & unlock. |
 
 ### 9.3 Tier N (No-TPM) Behavior Summary
 
