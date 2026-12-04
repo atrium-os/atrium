@@ -1,16 +1,21 @@
 //! Mail receives one response choice on the channel for its selected part.
 use super::*;
 use atrium_calendar::{
-    import::{Outcome, Parse, Parsed, FILE_LIMIT, FRAME_LIMIT},
     invitation::{Proposal, Review, SkipDecision, SkipEffect, SkipReview},
     wire,
 };
-use portcullis_ipc::calendar::{self, Answer, Source};
-use std::{
-    fs::File,
-    os::{fd::OwnedFd, unix::net::UnixStream},
-    path::Path,
+use pergola::{
+    geom::Rect,
+    theme::{space, type_size, Weight},
+    widgets::phosphor,
 };
+use portcullis_ipc::calendar::{self, Answer, Source};
+use std::{os::unix::net::UnixStream, path::Path};
+
+#[cfg(target_os = "freebsd")]
+use atrium_calendar::import::{Outcome, Parse, Parsed, FILE_LIMIT, FRAME_LIMIT};
+#[cfg(target_os = "freebsd")]
+use std::{fs::File, os::fd::OwnedFd};
 
 pub(super) struct Incoming {
     pub stream: UnixStream,
@@ -28,6 +33,8 @@ pub(super) struct Sheet {
     choices: Vec<SkipDecision>,
     proposed_last: Option<NaiveDate>,
 }
+
+#[cfg(target_os = "freebsd")]
 fn receive(file: File) -> Result<Incoming, String> {
     let mut stream = UnixStream::from(OwnedFd::from(file));
     stream
@@ -73,6 +80,8 @@ fn receive(file: File) -> Result<Incoming, String> {
         stream,
     })
 }
+
+#[cfg(target_os = "freebsd")]
 pub(super) fn listen() -> mpsc::Receiver<Result<Incoming, String>> {
     let (tx, rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
@@ -87,6 +96,13 @@ pub(super) fn listen() -> mpsc::Receiver<Result<Incoming, String>> {
     });
     rx
 }
+
+#[cfg(not(target_os = "freebsd"))]
+pub(super) fn listen() -> mpsc::Receiver<Result<Incoming, String>> {
+    let (_tx, rx) = mpsc::sync_channel(1);
+    rx
+}
+
 impl Incoming {
     pub fn review(self, path: &Path, revision: u64) -> Result<Sheet, String> {
         let request = Request::ReviewInvitation {
@@ -237,33 +253,51 @@ impl Sheet {
         )
         .map_err(|_| "Reopen this invitation in Mail to respond".into())
     }
-    pub fn render(&self, planner: &Planner, ctx: &mut Ctx) {
+    pub fn render(&self, planner: &Planner, ctx: &mut Ctx, area: Rect) {
+        let theme = ctx.theme;
+        let card = centered_card_rect(area, 760.0);
+        paint_card(ctx, card);
+        let x0 = card.x() + space::LG;
+        let cw = (card.w() - 2.0 * space::LG).max(200.0);
+        let mut y = card.y() + space::MD;
+
         let p = &self.proposal;
-        let line =
-            |ctx: &mut Ctx, y, size, s: String| Label::new(s).at(18., y).size(size).render(ctx);
-        line(
+        let heading = if self.review.reinstating && !p.this_and_future {
+            "Review one returning meeting"
+        } else if self.review.reinstating {
+            "Review reinstatement"
+        } else if p.row.is_none() {
+            "Review cancellation"
+        } else if self.review.previous.is_some() {
+            "Review invitation change"
+        } else {
+            "Review invitation"
+        };
+        paint_heading(
             ctx,
-            66.,
-            22.,
-            if self.review.reinstating && !p.this_and_future {
-                "Review one returning meeting"
-            } else if self.review.reinstating {
-                "Review reinstatement"
-            } else if p.row.is_none() {
-                "Review cancellation"
-            } else if self.review.previous.is_some() {
-                "Review invitation change"
+            x0,
+            y,
+            if p.row.is_none() {
+                phosphor::CALENDAR_X
             } else {
-                "Review invitation"
-            }
-            .into(),
+                phosphor::ENVELOPE_OPEN
+            },
+            heading,
         );
+        y += 28.0;
+
         let title = p
             .row
             .as_ref()
             .or(self.review.previous.as_ref())
             .map_or("Meeting", |e| &e.title);
-        line(ctx, 98., 17., title.into());
+        Label::new(title)
+            .at(x0, y)
+            .size(type_size::MD)
+            .weight(Weight::Medium)
+            .render(ctx);
+        y += 22.0;
+
         let grouped = !p.cancelled_dates.is_empty();
         let cancel_range = p.row.is_none() && p.this_and_future;
         let scope = if grouped {
@@ -320,21 +354,38 @@ impl Sheet {
         } else {
             scope
         };
-        line(ctx, 121., 16., scope);
+        Label::new(scope)
+            .at(x0, y)
+            .size(type_size::SM)
+            .color(theme.accent_fg())
+            .render(ctx);
+        y += 24.0;
+
+        let line = |ctx: &mut Ctx, y: f32, secondary: bool, s: String| {
+            Label::new(s)
+                .at(x0, y)
+                .size(type_size::SM)
+                .color(if secondary {
+                    theme.text_secondary()
+                } else {
+                    theme.text_primary()
+                })
+                .render(ctx);
+        };
+
         if self.page == 0 {
+            line(ctx, y, true, format!("Mail sender · {}", self.source.from));
+            y += 20.0;
+            line(ctx, y, true, format!("Organizer · {}", p.organizer));
+            y += 20.0;
             line(
                 ctx,
-                143.,
-                14.,
-                format!("Mail sender · {}", self.source.from),
-            );
-            line(ctx, 170., 14., format!("Organizer · {}", p.organizer));
-            line(
-                ctx,
-                197.,
-                14.,
+                y,
+                true,
                 format!("Invited as · {}", self.review.attendee),
             );
+            y += 26.0;
+
             if let Some(old) = self
                 .review
                 .previous
@@ -343,33 +394,19 @@ impl Sheet {
             {
                 line(
                     ctx,
-                    238.,
-                    15.,
+                    y,
+                    false,
                     format!(
                         "Current · {}",
                         viewing_schedule(old, planner.viewing_zone())
                     ),
                 );
+                y += 20.0;
                 if let Some(o) = &old.invitation {
-                    if old.kind == Kind::Weekly
-                        && p.original.is_none()
-                        && p.row.is_some()
-                        && (o.limit.is_some() || p.limit.is_some())
-                    {
-                        line(
-                            ctx,
-                            282.,
-                            14.,
-                            o.last.map_or_else(
-                                || "Current series · no end date".into(),
-                                |d| format!("Current series · last {d}"),
-                            ),
-                        );
-                    }
                     line(
                         ctx,
-                        263.,
-                        14.,
+                        y,
+                        true,
                         format!(
                             "Current place · {}",
                             if o.location.is_empty() {
@@ -379,22 +416,41 @@ impl Sheet {
                             }
                         ),
                     );
+                    y += 20.0;
+                    if old.kind == Kind::Weekly
+                        && p.original.is_none()
+                        && p.row.is_some()
+                        && (o.limit.is_some() || p.limit.is_some())
+                    {
+                        line(
+                            ctx,
+                            y,
+                            true,
+                            o.last.map_or_else(
+                                || "Current series · no end date".into(),
+                                |d| format!("Current series · last {d}"),
+                            ),
+                        );
+                        y += 20.0;
+                    }
                 }
+                y += 6.0;
             }
             if let Some(row) = &p.row {
                 line(
                     ctx,
-                    302.,
-                    16.,
+                    y,
+                    false,
                     format!(
                         "Proposed · {}",
                         viewing_schedule(row, planner.viewing_zone())
                     ),
                 );
+                y += 20.0;
                 line(
                     ctx,
-                    333.,
-                    14.,
+                    y,
+                    true,
                     format!(
                         "Proposed place · {}",
                         if p.location.is_empty() {
@@ -404,11 +460,12 @@ impl Sheet {
                         }
                     ),
                 );
+                y += 22.0;
             } else {
                 line(
                     ctx,
-                    302.,
-                    16.,
+                    y,
+                    false,
                     if cancel_range {
                         "Earlier original dates keep their saved times. Review local moves below."
                     } else if grouped {
@@ -422,6 +479,7 @@ impl Sheet {
                     }
                     .into(),
                 );
+                y += 22.0;
             }
             if p.row.is_none()
                 && p.original.is_some()
@@ -431,24 +489,27 @@ impl Sheet {
             {
                 line(
                     ctx,
-                    333.,
-                    14.,
+                    y,
+                    true,
                     "Standalone private copies keep their saved times.".into(),
                 );
+                y += 20.0;
+            }
+            if let Some(summary) = &self.review.range_summary {
+                line(ctx, y, true, summary.clone());
+                y += 20.0;
             }
             if let Some(gap) = &self.review.cancelled_before_restart {
                 line(
                     ctx,
-                    377.,
-                    14.,
+                    y,
+                    true,
                     format!(
                         "Original dates from {} until {} stay cancelled.",
                         gap.first, gap.restart
                     ),
                 );
-            }
-            if let Some(summary) = &self.review.range_summary {
-                line(ctx, 356., 14., summary.clone());
+                y += 20.0;
             }
             if self.review.range_summary.is_none() && !self.review.skips.is_empty() {
                 let restored = self
@@ -460,10 +521,11 @@ impl Sheet {
                 let skipped = self.review.skips.len() - restored;
                 line(
                     ctx,
-                    356.,
-                    14.,
-                    format!("Skipped dates · {skipped}     Reinstated dates · {restored}"),
+                    y,
+                    true,
+                    format!("Skipped dates · {skipped}  ·  Reinstated dates · {restored}"),
                 );
+                y += 20.0;
             }
             if let Some(base) = self.review.previous.as_ref().filter(|e| {
                 !grouped
@@ -480,8 +542,8 @@ impl Sheet {
                 };
                 line(
                     ctx,
-                    356.,
-                    14.,
+                    y,
+                    true,
                     format!(
                         "Dates with saved exceptions {} · {}",
                         verb,
@@ -491,25 +553,26 @@ impl Sheet {
                             .count()
                     ),
                 );
+                y += 20.0;
             }
         } else if self.page > self.detail_count() - self.review.range_dates.len() {
             let date = &self.review.range_dates
                 [self.page - 1 - (self.detail_count() - self.review.range_dates.len())];
-            line(
-                ctx,
-                160.,
-                19.,
-                if self.review.reinstating && !p.this_and_future {
-                    format!("Original occurrence · {}", date.original)
-                } else {
-                    format!(
-                        "Range date {} of {} · {}",
-                        self.page,
-                        self.detail_count(),
-                        date.original
-                    )
-                },
-            );
+            Label::new(if self.review.reinstating && !p.this_and_future {
+                format!("Original occurrence · {}", date.original)
+            } else {
+                format!(
+                    "Range date {} of {} · {}",
+                    self.page,
+                    self.detail_count(),
+                    date.original
+                )
+            })
+            .at(x0, y)
+            .size(type_size::MD)
+            .weight(Weight::Semibold)
+            .render(ctx);
+            y += 26.0;
             let display = |e: &atrium_calendar::EventEdit| {
                 format!(
                     "{} · {}–{} · {}",
@@ -525,21 +588,18 @@ impl Sheet {
                 .as_ref()
                 .is_some_and(|gap| gap.contains(date.original));
             if let Some(copy) = &date.private_copy {
-                line(
-                    ctx,
-                    203.,
-                    16.,
-                    format!("Your private copy · {}", display(copy)),
-                );
+                line(ctx, y, false, format!("Your private copy · {}", display(copy)));
+                y += 22.0;
             }
             if let Some(before) = &date.before {
-                line(ctx, 203., 16., format!("Saved here · {}", display(before)));
+                line(ctx, y, false, format!("Saved here · {}", display(before)));
+                y += 22.0;
             }
             if let Some(after) = &date.after {
                 line(
                     ctx,
-                    242.,
-                    16.,
+                    y,
+                    false,
                     format!(
                         "{} · {}",
                         if self.review.reinstating {
@@ -553,8 +613,8 @@ impl Sheet {
             } else {
                 line(
                     ctx,
-                    242.,
-                    16.,
+                    y,
+                    true,
                     if stays_cancelled {
                         "This original meeting stays cancelled."
                     } else if date.before.is_some() {
@@ -565,36 +625,37 @@ impl Sheet {
                     .into(),
                 );
             }
+            y += 24.0;
             if stays_cancelled && date.private_copy.is_some() {
-                line(
-                    ctx,
-                    266.,
-                    14.,
-                    "Your private copy stays at its saved time.".into(),
-                );
+                line(ctx, y, true, "Your private copy stays at its saved time.".into());
+                y += 22.0;
             } else if date.private_copy.is_some() {
-                line(ctx, 266., 14., "Only you see this choice.".into());
-                planner.button(
+                line(ctx, y, true, "Only you see this choice.".into());
+                y += 22.0;
+                let picked = self.choices.iter().find(|c| c.original == date.original);
+                planner.control(
                     ctx,
-                    18.,
-                    284.,
-                    175.,
-                    "Keep private copy",
+                    Button::secondary("Keep private copy").active(picked.is_some_and(|c| c.keep)),
+                    x0,
+                    y,
+                    170.0,
                     Action::ChooseSkip(true),
                 );
-                planner.button(
+                planner.control(
                     ctx,
-                    211.,
-                    284.,
-                    175.,
-                    "Remove private copy",
+                    Button::secondary("Remove private copy")
+                        .active(picked.is_some_and(|c| !c.keep)),
+                    x0 + 182.0,
+                    y,
+                    170.0,
                     Action::ChooseSkip(false),
                 );
-                if let Some(c) = self.choices.iter().find(|c| c.original == date.original) {
+                y += 40.0;
+                if let Some(c) = picked {
                     line(
                         ctx,
-                        327.,
-                        14.,
+                        y,
+                        true,
                         if c.keep {
                             "Selected · keep private copy"
                         } else {
@@ -602,36 +663,45 @@ impl Sheet {
                         }
                         .into(),
                     );
+                    y += 20.0;
                 }
             }
-            planner.button(
+            planner.control(
                 ctx,
-                18.,
-                347.,
-                145.,
-                "Previous",
+                Button::secondary("Previous")
+                    .lead(phosphor::CARET_LEFT)
+                    .icon_size(14.0),
+                x0,
+                y + 6.0,
+                130.0,
                 Action::InvitationPage(self.page - 1),
             );
+            y += 44.0;
         } else if let Some(skip) = self.skip_page() {
             let is_restore = skip.effect == SkipEffect::Restore;
-            let heading = if cancel_range {
+            let skip_heading = if cancel_range {
                 "Cancellation review"
             } else if is_restore {
                 "Reinstated date"
             } else {
                 "Skipped date"
             };
-            line(
-                ctx,
-                160.,
-                19.,
-                format!("{heading} · {} of {}", self.page, self.detail_count()),
-            );
+            Label::new(format!(
+                "{skip_heading} · {} of {}",
+                self.page,
+                self.detail_count()
+            ))
+            .at(x0, y)
+            .size(type_size::MD)
+            .weight(Weight::Semibold)
+            .render(ctx);
+            y += 26.0;
+
             let original = skip.original;
             line(
                 ctx,
-                198.,
-                16.,
+                y,
+                false,
                 format!(
                     "Original slot · {} {} · {}",
                     original.date,
@@ -639,28 +709,31 @@ impl Sheet {
                     original.zone.map_or("Floating", |z| z.name())
                 ),
             );
+            y += 22.0;
             if let Some(row) = &skip.current {
                 line(
                     ctx,
-                    232.,
-                    16.,
+                    y,
+                    false,
                     format!(
                         "Saved here · {}",
                         viewing_schedule(row, planner.viewing_zone())
                     ),
                 );
+                y += 22.0;
             } else if is_restore {
                 if let Some(mut row) = p.row.clone() {
                     row.date = original.date;
                     line(
                         ctx,
-                        232.,
-                        16.,
+                        y,
+                        false,
                         format!(
                             "Proposed · {}",
                             viewing_schedule(&row, planner.viewing_zone())
                         ),
                     );
+                    y += 22.0;
                 }
             }
             let note = match skip.effect {
@@ -679,37 +752,42 @@ impl Sheet {
                     "You edited this occurrence locally. Choose what to keep here."
                 }
             };
-            line(ctx, 265., 15., note.into());
+            line(ctx, y, true, note.into());
+            y += 24.0;
             if skip.effect == SkipEffect::ChooseLocalMove {
-                planner.button(
+                let picked = self.choices.iter().find(|c| c.original == original.date);
+                planner.control(
                     ctx,
-                    18.,
-                    284.,
-                    175.,
-                    if cancel_range {
+                    Button::secondary(if cancel_range {
                         "Keep private copy"
                     } else {
                         "Keep my move"
-                    },
+                    })
+                    .active(picked.is_some_and(|c| c.keep)),
+                    x0,
+                    y,
+                    170.0,
                     Action::ChooseSkip(true),
                 );
-                planner.button(
+                planner.control(
                     ctx,
-                    211.,
-                    284.,
-                    175.,
-                    if cancel_range {
+                    Button::secondary(if cancel_range {
                         "Remove it here"
                     } else {
                         "Skip it here"
-                    },
+                    })
+                    .active(picked.is_some_and(|c| !c.keep)),
+                    x0 + 182.0,
+                    y,
+                    170.0,
                     Action::ChooseSkip(false),
                 );
-                if let Some(c) = self.choices.iter().find(|c| c.original == original.date) {
+                y += 40.0;
+                if let Some(c) = picked {
                     line(
                         ctx,
-                        328.,
-                        14.,
+                        y,
+                        true,
                         if cancel_range && c.keep {
                             "Selected · keep private copy"
                         } else if cancel_range {
@@ -721,16 +799,20 @@ impl Sheet {
                         }
                         .into(),
                     );
+                    y += 20.0;
                 }
             }
-            planner.button(
+            planner.control(
                 ctx,
-                18.,
-                347.,
-                145.,
-                "Previous",
+                Button::secondary("Previous")
+                    .lead(phosphor::CARET_LEFT)
+                    .icon_size(14.0),
+                x0,
+                y + 6.0,
+                130.0,
                 Action::InvitationPage(self.page - 1),
             );
+            y += 44.0;
         } else {
             let index = self.page - 1;
             let saved = self
@@ -738,7 +820,7 @@ impl Sheet {
                 .previous_dates
                 .get(index)
                 .and_then(Option::as_ref);
-            let (original, heading, entry, place) = if grouped {
+            let (original, step_heading, entry, place) = if grouped {
                 (
                     p.cancelled_dates[index].original,
                     "Cancellation",
@@ -756,19 +838,24 @@ impl Sheet {
                     Some(m.location.as_str()),
                 )
             };
-            line(
-                ctx,
-                160.,
-                19.,
-                format!("{heading} {} of {}", self.page, self.detail_count()),
-            );
+            Label::new(format!(
+                "{step_heading} {} of {}",
+                self.page,
+                self.detail_count()
+            ))
+            .at(x0, y)
+            .size(type_size::MD)
+            .weight(Weight::Semibold)
+            .render(ctx);
+            y += 26.0;
             if let Some(e) = entry {
-                line(ctx, 194., 16., e.title.clone());
+                line(ctx, y, false, e.title.clone());
+                y += 22.0;
             }
             line(
                 ctx,
-                222.,
-                15.,
+                y,
+                true,
                 format!(
                     "Originally · {} {} · {}",
                     original.date,
@@ -776,39 +863,43 @@ impl Sheet {
                     original.zone.map_or("Floating", |z| z.name())
                 ),
             );
+            y += 22.0;
             if let Some(e) = saved {
                 line(
                     ctx,
-                    248.,
-                    15.,
+                    y,
+                    false,
                     format!("Current · {}", viewing_schedule(e, planner.viewing_zone())),
                 );
+                y += 22.0;
             }
             if grouped {
                 if self.review.can_save {
                     line(
                         ctx,
-                        277.,
-                        16.,
+                        y,
+                        true,
                         "Remove this saved occurrence with the other reviewed dates.".into(),
                     );
+                    y += 22.0;
                 }
             } else {
                 line(
                     ctx,
-                    277.,
-                    16.,
+                    y,
+                    false,
                     format!(
                         "Proposed · {}",
                         viewing_schedule(&p.exceptions[index].row, planner.viewing_zone())
                     ),
                 );
+                y += 22.0;
             }
             if let Some(place) = place {
                 line(
                     ctx,
-                    307.,
-                    15.,
+                    y,
+                    true,
                     format!(
                         "Place · {}",
                         if place.is_empty() {
@@ -818,16 +909,26 @@ impl Sheet {
                         }
                     ),
                 );
+                y += 22.0;
             }
-            planner.button(
+            planner.control(
                 ctx,
-                18.,
-                337.,
-                145.,
-                "Previous",
+                Button::secondary("Previous")
+                    .lead(phosphor::CARET_LEFT)
+                    .icon_size(14.0),
+                x0,
+                y + 6.0,
+                130.0,
                 Action::InvitationPage(self.page - 1),
             );
+            y += 44.0;
         }
+
+        if !self.review.notice.is_empty() {
+            line(ctx, y + 4.0, true, self.review.notice.clone());
+            y += 24.0;
+        }
+
         if self.page < self.detail_count() && self.can_advance() {
             let label = if self.page == 0 {
                 if self.detail_count() == 1 && self.review.range_summary.is_some() {
@@ -841,37 +942,39 @@ impl Sheet {
                 } else {
                     format!("Review {} included moves", p.exceptions.len())
                 }
+            } else if grouped
+                || self.review.range_summary.is_some()
+                || p.this_and_future
+                || !self.review.skips.is_empty()
+            {
+                "Next date".into()
             } else {
-                if grouped
-                    || self.review.range_summary.is_some()
-                    || p.this_and_future
-                    || !self.review.skips.is_empty()
-                {
-                    "Next date"
-                } else {
-                    "Next move"
-                }
-                .into()
+                "Next move".into()
             };
-            planner.button(
+            planner.control(
                 ctx,
-                250.,
-                399.,
-                220.,
-                &label,
+                Button::secondary(label)
+                    .lead(phosphor::CARET_RIGHT)
+                    .icon_size(14.0),
+                x0,
+                y + 4.0,
+                210.0,
                 Action::InvitationPage(self.page + 1),
             );
+            y += 42.0;
         }
-        line(ctx, 377., 14., self.review.notice.clone());
+
+        let bottom_y = (card.y() + card.h() - 46.0).max(y + 12.0);
         if self.page == self.detail_count()
             && self.can_advance()
             && self.review.token.is_some()
             && p.row.is_some()
         {
+            let rsvp_y = (bottom_y - 68.0).max(y + 6.0);
             line(
                 ctx,
-                421.,
-                14.,
+                rsvp_y,
+                true,
                 if p.this_and_future {
                     "Your response covers this and future occurrences. Review it in Mail."
                 } else if p.exceptions.is_empty() && self.review.skips.is_empty() {
@@ -889,66 +992,76 @@ impl Sheet {
             .into_iter()
             .enumerate()
             {
-                planner.button(
+                planner.control(
                     ctx,
-                    18. + i as f32 * 126.,
-                    449.,
-                    116.,
-                    label,
+                    Button::secondary(label),
+                    x0 + i as f32 * 124.0,
+                    rsvp_y + 22.0,
+                    114.0,
                     Action::ReplyInvitation(answer),
                 );
             }
         }
+
+        planner.control(
+            ctx,
+            Button::secondary("Back to calendar")
+                .lead(phosphor::ARROW_LEFT)
+                .icon_size(14.0),
+            x0,
+            bottom_y,
+            152.0,
+            Action::CloseImport,
+        );
         if self.page == self.detail_count()
             && self.can_advance()
             && self.review.token.is_some()
             && self.review.can_save
         {
-            planner.button(
-                ctx,
-                456.,
-                535.,
-                224.,
-                if p.row.is_none() {
-                    if cancel_range {
-                        "Apply range cancellation"
-                    } else if grouped {
-                        "Remove reviewed dates"
-                    } else if p.original.is_some() {
-                        "Remove this occurrence"
-                    } else if self.review.weekly {
-                        "Remove whole series"
-                    } else {
-                        "Remove meeting"
-                    }
-                } else if self.review.reinstating && !p.this_and_future {
-                    "Restore this meeting"
-                } else if self.review.reinstating {
-                    "Restore reviewed dates"
-                } else if p.this_and_future {
-                    "Apply reviewed range"
-                } else if self.review.weekly && p.original.is_none() {
-                    "Save whole series"
+            let save_label = if p.row.is_none() {
+                if cancel_range {
+                    "Apply range cancellation"
+                } else if grouped {
+                    "Remove reviewed dates"
                 } else if p.original.is_some() {
-                    "Apply to this occurrence"
-                } else if self.review.previous.is_some() {
-                    "Apply change on device"
+                    "Remove this occurrence"
+                } else if self.review.weekly {
+                    "Remove whole series"
                 } else {
-                    "Add to this calendar"
-                },
+                    "Remove meeting"
+                }
+            } else if self.review.reinstating && !p.this_and_future {
+                "Restore this meeting"
+            } else if self.review.reinstating {
+                "Restore reviewed dates"
+            } else if p.this_and_future {
+                "Apply reviewed range"
+            } else if self.review.weekly && p.original.is_none() {
+                "Save whole series"
+            } else if p.original.is_some() {
+                "Apply to this occurrence"
+            } else if self.review.previous.is_some() {
+                "Apply change on device"
+            } else {
+                "Add to this calendar"
+            };
+            let btn = if p.row.is_none() {
+                Button::destructive(save_label)
+            } else {
+                Button::primary(save_label)
+            };
+            let bw = 224.0;
+            planner.control(
+                ctx,
+                btn,
+                x0 + cw - bw,
+                bottom_y,
+                bw,
                 Action::ApplyInvitation {
                     cancellation: p.row.is_none(),
                 },
             );
         }
-        planner.button(
-            ctx,
-            18.,
-            535.,
-            130.,
-            "Back to calendar",
-            Action::CloseImport,
-        );
     }
 }
 
@@ -957,7 +1070,15 @@ impl Planner {
         &self,
         ctx: &mut Ctx,
         change: &atrium_calendar::store::meeting_changes::ChangeDetail,
+        area: Rect,
     ) {
+        let theme = ctx.theme;
+        let card = centered_card_rect(area, 740.0);
+        paint_card(ctx, card);
+        let x0 = card.x() + space::LG;
+        let cw = (card.w() - 2.0 * space::LG).max(200.0);
+        let mut y = card.y() + space::MD;
+
         let when = |edit: &EventEdit| {
             if change.all_day {
                 format!("{} · All day", edit.date)
@@ -971,27 +1092,55 @@ impl Planner {
                 )
             }
         };
-        Label::new(format!(
-            "Meeting change {} of {}",
-            change.index + 1,
-            change.total
-        ))
-        .at(18., 105.)
-        .size(22.)
-        .render(ctx);
+
+        paint_heading(
+            ctx,
+            x0,
+            y,
+            phosphor::CALENDAR_DOTS,
+            &format!("Meeting change {} of {}", change.index + 1, change.total),
+        );
+        y += 30.0;
         Label::new(&change.accepted.title)
-            .at(18., 145.)
-            .size(18.)
+            .at(x0, y)
+            .size(type_size::MD)
+            .weight(Weight::Medium)
             .render(ctx);
-        Label::new("Last accepted").at(18., 182.).render(ctx);
-        Label::new(when(&change.accepted)).at(18., 211.).render(ctx);
-        Label::new(&change.old_location).at(18., 237.).render(ctx);
+        y += 28.0;
+
+        Label::new("LAST ACCEPTED")
+            .at(x0, y)
+            .size(type_size::XS)
+            .weight(Weight::Semibold)
+            .color(theme.text_secondary())
+            .render(ctx);
+        y += 18.0;
+        Label::new(when(&change.accepted))
+            .mono()
+            .at(x0, y)
+            .size(type_size::SM)
+            .render(ctx);
+        y += 20.0;
+        if !change.old_location.is_empty() {
+            Label::new(&change.old_location)
+                .at(x0, y)
+                .size(type_size::SM)
+                .color(theme.text_secondary())
+                .render(ctx);
+            y += 22.0;
+        }
+        y += 12.0;
+
         Label::new(format!(
-            "Latest organizer update · revision {}",
+            "LATEST ORGANIZER UPDATE · REVISION {}",
             change.latest.sequence
         ))
-        .at(18., 300.)
+        .at(x0, y)
+        .size(type_size::XS)
+        .weight(Weight::Semibold)
+        .color(theme.accent_fg())
         .render(ctx);
+        y += 18.0;
         Label::new(change.latest.proposed.as_ref().map_or_else(
             || {
                 if change.latest.conflicted {
@@ -1002,40 +1151,63 @@ impl Planner {
             },
             when,
         ))
-        .at(18., 329.)
+        .mono()
+        .at(x0, y)
+        .size(type_size::SM)
         .render(ctx);
-        Label::new(&change.latest.location)
-            .at(18., 355.)
-            .render(ctx);
+        y += 20.0;
+        if !change.latest.location.is_empty() {
+            Label::new(&change.latest.location)
+                .at(x0, y)
+                .size(type_size::SM)
+                .color(theme.text_secondary())
+                .render(ctx);
+            y += 24.0;
+        }
+
         Label::new("Open the latest invitation in Mail to save the change or respond.")
-            .at(18., 432.)
+            .at(x0, y + 12.0)
+            .size(type_size::SM)
+            .color(theme.text_secondary())
             .render(ctx);
-        self.button(
+
+        let bottom_y = card.y() + card.h() - 48.0;
+        self.control(
             ctx,
-            18.,
-            525.,
-            145.,
-            "Back to calendar",
+            Button::secondary("Back to calendar")
+                .lead(phosphor::ARROW_LEFT)
+                .icon_size(14.0),
+            x0,
+            bottom_y,
+            156.0,
             Action::CloseImport,
         );
-        if change.index > 0 {
-            self.button(
-                ctx,
-                423.,
-                525.,
-                116.,
-                "Previous",
-                Action::MeetingChange(change.index - 1),
-            );
-        }
+        let mut rx = x0 + cw;
         if change.index + 1 < change.total {
-            self.button(
+            rx -= 104.0;
+            self.control(
                 ctx,
-                548.,
-                525.,
-                104.,
-                "Next",
+                Button::secondary("Next")
+                    .lead(phosphor::CARET_RIGHT)
+                    .icon_size(14.0),
+                rx,
+                bottom_y,
+                104.0,
                 Action::MeetingChange(change.index + 1),
+            );
+            rx -= space::XS;
+        }
+        if change.index > 0 {
+            rx -= 116.0;
+            self.control(
+                ctx,
+                Button::secondary("Previous")
+                    .lead(phosphor::CARET_LEFT)
+                    .icon_size(14.0),
+                rx,
+                bottom_y,
+                116.0,
+                Action::MeetingChange(change.index - 1),
             );
         }
     }

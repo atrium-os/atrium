@@ -1,4 +1,3 @@
-#[cfg(target_os = "freebsd")]
 mod ui;
 
 #[cfg(target_os = "freebsd")]

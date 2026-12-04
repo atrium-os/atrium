@@ -3,6 +3,11 @@ use super::*;
 use atrium_calendar::{wire::EventChange, zone::alternatives, Fold, Zone};
 use chrono::{LocalResult, Offset};
 use chrono_tz::Tz;
+use pergola::{
+    geom::Rect,
+    theme::{space, type_size, Weight},
+    widgets::phosphor,
+};
 type FoldSelection = (Tz, NaiveDate, u16, Fold);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -27,7 +32,7 @@ pub(super) struct Editor {
     title: Mutable<TextEdit>,
     start: Mutable<TextEdit>,
     end: Mutable<TextEdit>,
-    stage: Stage,
+    pub(super) stage: Stage,
 }
 
 impl Editor {
@@ -289,8 +294,26 @@ impl Planner {
         Ok(())
     }
 
-    pub(super) fn render_editor(&self, ctx: &mut Ctx, edit: &Editor) {
-        self.button(ctx, 18., 44., 115., "Cancel", Action::CloseEditor);
+    pub(super) fn render_editor(&self, ctx: &mut Ctx, edit: &Editor, area: Rect) {
+        let theme = ctx.theme;
+        let card = centered_card_rect(area, 720.0);
+        paint_card(ctx, card);
+        let x0 = card.x() + space::LG;
+        let cw = (card.w() - 2.0 * space::LG).max(200.0);
+        let mut y = card.y() + space::MD;
+
+        self.control(
+            ctx,
+            Button::secondary("Cancel")
+                .lead(phosphor::ARROW_LEFT)
+                .icon_size(14.0),
+            x0,
+            y,
+            108.0,
+            Action::CloseEditor,
+        );
+        y += 42.0;
+
         let subject = edit.subject();
         let heading = match edit.stage {
             Stage::Form if edit.creating => "New zoned meeting".into(),
@@ -298,16 +321,21 @@ impl Planner {
             Stage::ReviewChange => "Review weekly series change".into(),
             Stage::ReviewDelete => format!("Delete {subject}?"),
         };
-        Label::new(heading).at(18., 113.).size(21.).render(ctx);
-        Label::new(self.status.get_cloned())
-            .at(18., 560.)
-            .render(ctx);
+        let icon = match edit.stage {
+            Stage::ReviewDelete => phosphor::TRASH_SIMPLE,
+            Stage::ReviewChange => phosphor::REPEAT,
+            Stage::Form if edit.zone.is_some() => phosphor::GLOBE,
+            Stage::Form => phosphor::PENCIL_SIMPLE,
+        };
+        paint_heading(ctx, x0, y, icon, &heading);
+        y += 30.0;
+
         let whole = edit.scope == EditScope::WholeSeries;
         if edit.stage != Stage::Form {
-            let mut bottom = self.edit_summary(ctx, 156., "Currently", &edit.before);
+            let mut bottom = self.edit_summary(ctx, x0, y, "Currently", &edit.before);
             if edit.stage == Stage::ReviewChange {
                 if let Ok(draft) = edit.draft() {
-                    bottom = self.edit_summary(ctx, bottom.max(250.), "Change to", &draft);
+                    bottom = self.edit_summary(ctx, x0, bottom + space::SM, "Change to", &draft);
                 }
             }
             let detail = match (edit.stage, whole) {
@@ -325,155 +353,147 @@ impl Planner {
                 }
                 _ => "This event will be removed from this calendar.",
             };
-            let y = bottom.max(363.);
-            Label::new(detail).at(18., y).render(ctx);
+            let detail_y = bottom + space::SM;
+            Label::new(detail)
+                .at(x0, detail_y)
+                .size(type_size::SM)
+                .color(theme.text_secondary())
+                .render(ctx);
             let delete = edit.stage == Stage::ReviewDelete;
-            self.button(
+            let btn_y = detail_y + 30.0;
+            self.control(
                 ctx,
-                18.,
-                y + 38.,
-                148.,
-                "Back to editor",
+                Button::secondary("Back to editor")
+                    .lead(phosphor::ARROW_LEFT)
+                    .icon_size(14.0),
+                x0,
+                btn_y,
+                148.0,
                 Action::Review(Stage::Form),
             );
-            self.button(
+            let confirm_btn = if delete {
+                Button::destructive("Confirm deletion")
+                    .lead(phosphor::TRASH_SIMPLE)
+                    .icon_size(14.0)
+            } else {
+                Button::primary("Save series changes")
+                    .lead(phosphor::CHECK)
+                    .icon_size(14.0)
+            };
+            self.control(
                 ctx,
-                181.,
-                y + 38.,
-                185.,
-                if delete {
-                    "Confirm deletion"
-                } else {
-                    "Save series changes"
-                },
+                confirm_btn,
+                x0 + 160.0,
+                btn_y,
+                190.0,
                 Action::Change(delete),
             );
             return;
         }
-        Label::new("Title").at(18., 160.).render(ctx);
+
+        // Title field
+        Label::new("Title")
+            .at(x0, y)
+            .size(type_size::XS)
+            .weight(Weight::Medium)
+            .color(theme.text_secondary())
+            .render(ctx);
         TextField::new(edit.title.clone())
             .key(100)
             .autofocus(true)
-            .at(18., 177.)
-            .width(450.)
+            .at(x0, y + 18.0)
+            .width(cw.min(520.0))
             .render(ctx);
+        y += 62.0;
+
+        // Date + Start + End + optional Source zone
         Label::new(if whole { "Series starts" } else { "Date" })
-            .at(18., 238.)
+            .at(x0, y)
+            .size(type_size::XS)
+            .weight(Weight::Medium)
+            .color(theme.text_secondary())
             .render(ctx);
         if whole {
             Label::new(edit.before.date.to_string())
-                .at(18., 270.)
+                .mono()
+                .at(x0, y + 24.0)
+                .size(type_size::SM)
                 .render(ctx);
         } else {
             TextField::new(edit.date.clone())
                 .key(101)
-                .at(18., 256.)
-                .width(146.)
+                .at(x0, y + 18.0)
+                .width(136.0)
                 .render(ctx);
         }
+        let mut fx = x0 + 148.0;
         if edit.kind == Kind::AllDay {
-            Label::new("All day").at(184., 270.).render(ctx);
+            Label::new("All day")
+                .at(fx, y + 24.0)
+                .size(type_size::SM)
+                .color(theme.text_secondary())
+                .render(ctx);
+            fx += 88.0;
         } else {
-            for (x, label, field, key) in [
-                (185., "Start", &edit.start, 102),
-                (294., "End", &edit.end, 103),
-            ] {
-                Label::new(label).at(x, 238.).render(ctx);
+            for (label, field, key) in [("Start", &edit.start, 102), ("End", &edit.end, 103)] {
+                Label::new(label)
+                    .at(fx, y)
+                    .size(type_size::XS)
+                    .weight(Weight::Medium)
+                    .color(theme.text_secondary())
+                    .render(ctx);
                 TextField::new(field.clone())
                     .key(key)
-                    .at(x, 256.)
-                    .width(91.)
+                    .at(fx, y + 18.0)
+                    .width(88.0)
                     .render(ctx);
+                fx += 100.0;
             }
         }
+
         let button_y = if let Some(zone) = &edit.zone {
-            Label::new("Source time zone").at(404., 238.).render(ctx);
+            let zone_w = (x0 + cw - fx).max(160.0);
+            Label::new("Source time zone")
+                .at(fx, y)
+                .size(type_size::XS)
+                .weight(Weight::Medium)
+                .color(theme.text_secondary())
+                .render(ctx);
             TextField::new(zone.clone())
                 .key(104)
-                .at(404., 256.)
-                .width(268.)
+                .at(fx, y + 18.0)
+                .width(zone_w)
                 .render(ctx);
-            self.render_zone(ctx, edit);
-            492.
+            let after_zone = self.render_zone(ctx, edit, x0, y + 66.0, cw);
+            after_zone + space::MD
         } else {
-            325.
+            y + 68.0
         };
+
         if edit.creating {
             self.control(
                 ctx,
-                Button::primary("Save event"),
-                18.,
+                Button::primary("Save event")
+                    .lead(phosphor::CALENDAR_PLUS)
+                    .icon_size(14.0),
+                x0,
                 button_y,
-                145.,
+                148.0,
                 Action::CreateZoned(Kind::Appointment),
             );
-            self.button(
+            self.control(
                 ctx,
-                180.,
+                Button::secondary("Save weekly")
+                    .lead(phosphor::REPEAT)
+                    .icon_size(14.0),
+                x0 + 160.0,
                 button_y,
-                145.,
-                "Save weekly",
+                148.0,
                 Action::CreateZoned(Kind::Weekly),
             );
             return;
         }
-        let series_id = match edit.kind {
-            Kind::Weekly => Some(edit.id),
-            Kind::Occurrence { series, .. } => Some(series),
-            _ => None,
-        };
-        if whole {
-            if let (Some(series_id), Some(page)) = (series_id, self.data.get_cloned()) {
-                let series_enabled = page.series_reminder_enabled(series_id);
-                self.button(
-                    ctx,
-                    345.,
-                    button_y,
-                    255.,
-                    if series_enabled {
-                        "Turn series reminder off"
-                    } else {
-                        "Remind for whole series"
-                    },
-                    Action::SetSeriesReminder {
-                        revision: edit.revision,
-                        id: series_id,
-                        from_date: edit.shown,
-                        enabled: !series_enabled,
-                    },
-                );
-            }
-        }
-        if !whole
-            && matches!(
-                edit.kind,
-                Kind::Appointment | Kind::Weekly | Kind::Occurrence { .. }
-            )
-        {
-            if let Some(page) = self.data.get_cloned() {
-                if let Some(row) = page.on(edit.shown).find(|r| r.id == edit.id) {
-                    let slot = atrium_calendar::store::reminders::Slot::for_row(&row, edit.shown);
-                    let enabled = page.reminder_enabled_for(slot);
-                    self.button(
-                        ctx,
-                        345.,
-                        button_y,
-                        235.,
-                        if enabled {
-                            "Turn reminder off"
-                        } else {
-                            "Remind at saved start"
-                        },
-                        Action::SetReminder {
-                            revision: edit.revision,
-                            id: edit.id,
-                            shown: edit.shown,
-                            enabled: !enabled,
-                        },
-                    );
-                }
-            }
-        }
+
         let action = if whole {
             Action::Review(Stage::ReviewChange)
         } else {
@@ -485,29 +505,120 @@ impl Planner {
                 "Review changes…"
             } else {
                 "Save changes"
-            }),
-            18.,
+            })
+            .lead(phosphor::CHECK)
+            .icon_size(14.0),
+            x0,
             button_y,
-            151.,
+            156.0,
             action,
         );
-        self.button(
+        self.control(
             ctx,
-            187.,
+            Button::secondary("Delete…")
+                .lead(phosphor::TRASH_SIMPLE)
+                .icon_size(14.0),
+            x0 + 168.0,
             button_y,
-            147.,
-            "Delete…",
+            122.0,
             Action::Review(Stage::ReviewDelete),
         );
+
+        let rem_x = x0 + 302.0;
+        let rem_w = (x0 + cw - rem_x).min(248.0);
+        let series_id = match edit.kind {
+            Kind::Weekly => Some(edit.id),
+            Kind::Occurrence { series, .. } => Some(series),
+            _ => None,
+        };
+        if whole {
+            if let (Some(series_id), Some(page)) = (series_id, self.data.get_cloned()) {
+                let series_enabled = page.series_reminder_enabled(series_id);
+                let (btn_x, btn_y) = if rem_w >= 210.0 {
+                    (rem_x, button_y)
+                } else {
+                    (x0, button_y + 42.0)
+                };
+                self.control(
+                    ctx,
+                    Button::secondary(if series_enabled {
+                        "Turn series reminder off"
+                    } else {
+                        "Remind for whole series"
+                    })
+                    .lead(if series_enabled {
+                        phosphor::BELL_SLASH
+                    } else {
+                        phosphor::BELL
+                    })
+                    .icon_size(14.0)
+                    .active(series_enabled),
+                    btn_x,
+                    btn_y,
+                    236.0,
+                    Action::SetSeriesReminder {
+                        revision: edit.revision,
+                        id: series_id,
+                        from_date: edit.shown,
+                        enabled: !series_enabled,
+                    },
+                );
+            }
+        } else if matches!(
+            edit.kind,
+            Kind::Appointment | Kind::Weekly | Kind::Occurrence { .. }
+        ) {
+            if let Some(page) = self.data.get_cloned() {
+                if let Some(row) = page.on(edit.shown).find(|r| r.id == edit.id) {
+                    let slot = atrium_calendar::store::reminders::Slot::for_row(&row, edit.shown);
+                    let enabled = page.reminder_enabled_for(slot);
+                    let (btn_x, btn_y) = if rem_w >= 210.0 {
+                        (rem_x, button_y)
+                    } else {
+                        (x0, button_y + 42.0)
+                    };
+                    self.control(
+                        ctx,
+                        Button::secondary(if enabled {
+                            "Turn reminder off"
+                        } else {
+                            "Remind at saved start"
+                        })
+                        .lead(if enabled {
+                            phosphor::BELL_SLASH
+                        } else {
+                            phosphor::BELL
+                        })
+                        .icon_size(14.0)
+                        .active(enabled),
+                        btn_x,
+                        btn_y,
+                        224.0,
+                        Action::SetReminder {
+                            revision: edit.revision,
+                            id: edit.id,
+                            shown: edit.shown,
+                            enabled: !enabled,
+                        },
+                    );
+                }
+            }
+        }
     }
 
-    fn render_zone(&self, ctx: &mut Ctx, edit: &Editor) {
-        for (end, y, label) in [(false, 321., "Start"), (true, 375., "End")] {
+    fn render_zone(&self, ctx: &mut Ctx, edit: &Editor, x0: f32, start_y: f32, cw: f32) -> f32 {
+        let theme = ctx.theme;
+        let mut y = start_y;
+        for (end, label) in [(false, "Start"), (true, "End")] {
             let (name, date, minute) = match edit.endpoint(end) {
                 Ok(p) => p,
                 Err(e) => {
-                    Label::new(e).at(18., y).render(ctx);
-                    return;
+                    Label::new(e)
+                        .at(x0, y)
+                        .size(type_size::SM)
+                        .color(theme.danger_fg())
+                        .render(ctx);
+                    return y + 26.0;
                 }
             };
             match alternatives(name, date, minute) {
@@ -515,25 +626,37 @@ impl Planner {
                     Label::new(format!(
                         "{label} time does not exist on this date in {name}."
                     ))
-                    .at(18., y)
+                    .at(x0, y)
+                    .size(type_size::SM)
+                    .color(theme.danger_fg())
                     .render(ctx);
+                    y += 26.0;
                 }
                 LocalResult::Single(at) => {
                     Label::new(format!(
-                        "{label}   UTC{}   ·   {}",
+                        "{label} · UTC{} · {}",
                         at.offset().fix(),
                         at.to_utc().format("%Y-%m-%d %H:%M UTC")
                     ))
-                    .at(18., y)
+                    .at(x0, y)
+                    .size(type_size::SM)
+                    .color(theme.text_secondary())
                     .render(ctx);
+                    y += 24.0;
                 }
                 LocalResult::Ambiguous(first, second) => {
-                    Label::new(format!("{label} repeats. Choose an offset"))
-                        .at(18., y)
+                    Label::new(format!("{label} repeats. Choose an offset:"))
+                        .at(x0, y)
+                        .size(type_size::SM)
+                        .color(theme.warning_fg())
                         .render(ctx);
-                    for (x, fold, at) in [(254., Fold::Earlier, first), (467., Fold::Later, second)]
+                    y += 22.0;
+                    let fold_w = ((cw - space::XS) * 0.5).min(196.0);
+                    for (idx, (fold, at)) in [(Fold::Earlier, first), (Fold::Later, second)]
+                        .into_iter()
+                        .enumerate()
                     {
-                        let label = format!(
+                        let fold_label = format!(
                             "{} · UTC{}",
                             if fold == Fold::Earlier {
                                 "First"
@@ -542,14 +665,19 @@ impl Planner {
                             },
                             at.offset().fix()
                         );
-                        let button =
-                            if edit.choices[usize::from(end)] == Some((name, date, minute, fold)) {
-                                Button::primary(label)
-                            } else {
-                                Button::secondary(label)
-                            };
-                        self.control(ctx, button, x, y - 15., 199., Action::ChooseFold(end, fold));
+                        let is_sel =
+                            edit.choices[usize::from(end)] == Some((name, date, minute, fold));
+                        // Soft active state (accent_bg + accent_fg), never accent_fill!
+                        self.control(
+                            ctx,
+                            Button::secondary(fold_label).active(is_sel),
+                            x0 + idx as f32 * (fold_w + space::XS),
+                            y,
+                            fold_w,
+                            Action::ChooseFold(end, fold),
+                        );
                     }
+                    y += 40.0;
                 }
             }
         }
@@ -557,55 +685,69 @@ impl Planner {
             if let Some(z) = f.zone {
                 if let Ok((start, end)) = z.interval(f.date, f.span, false) {
                     Label::new(format!(
-                        "Agenda   {} – {}",
+                        "Agenda · {} – {}",
                         start
                             .with_timezone(&self.viewing_zone())
                             .format("%b %d %H:%M %Z"),
                         end.with_timezone(&self.viewing_zone())
                             .format("%b %d %H:%M %Z")
                     ))
-                    .at(18., 448.)
+                    .at(x0, y + 6.0)
+                    .size(type_size::SM)
+                    .weight(Weight::Medium)
+                    .color(theme.accent_fg())
                     .render(ctx);
+                    y += 28.0;
                 }
             }
         }
+        y
     }
 
-    fn edit_summary(&self, ctx: &mut Ctx, y: f32, label: &str, fields: &EventEdit) -> f32 {
-        Label::new(label)
-            .at(18., y)
-            .color(ctx.theme.text_secondary())
+    fn edit_summary(&self, ctx: &mut Ctx, x0: f32, y: f32, label: &str, fields: &EventEdit) -> f32 {
+        let theme = ctx.theme;
+        Label::new(label.to_uppercase())
+            .at(x0, y)
+            .size(type_size::XS)
+            .weight(Weight::Semibold)
+            .color(theme.text_secondary())
             .render(ctx);
-        let mut line_y = y + 24.;
+        let mut line_y = y + 20.0;
         let chars: Vec<_> = fields.title.chars().collect();
-        for line in chars.chunks(45) {
+        for line in chars.chunks(56) {
             Label::new(line.iter().collect::<String>())
-                .at(18., line_y)
-                .size(14.)
+                .at(x0, line_y)
+                .size(type_size::SM)
+                .weight(Weight::Medium)
                 .render(ctx);
-            line_y += 19.;
+            line_y += 18.0;
         }
         Label::new(format!(
-            "{}   {}–{} {}",
+            "{}  {}–{} {}",
             fields.date,
             clock(fields.span.start),
             clock(fields.span.end),
             fields.zone.map(|z| z.name.name()).unwrap_or("")
         ))
-        .at(18., line_y + 5.)
+        .mono()
+        .at(x0, line_y + 4.0)
+        .size(type_size::SM)
+        .color(theme.text_secondary())
         .render(ctx);
         if let Some(zone) = fields.zone {
             if let Ok((start, end)) = zone.interval(fields.date, fields.span, false) {
-                line_y += 20.;
+                line_y += 20.0;
                 Label::new(format!(
                     "{} – {} UTC",
                     start.format("%b %d %H:%M"),
                     end.format("%b %d %H:%M")
                 ))
-                .at(18., line_y + 5.)
+                .at(x0, line_y + 4.0)
+                .size(type_size::XS)
+                .color(theme.text_secondary())
                 .render(ctx);
             }
         }
-        line_y + 38.
+        line_y + 28.0
     }
 }

@@ -46,6 +46,7 @@ name = "atrium-calendar"
 version = "0.1.0"
 dependencies = [
  "aqueduct",
+ "atrium-chrome",
  "atrium-listen",
  "atrium-message",
  "atrium-open",
@@ -63,6 +64,13 @@ dependencies = [
  "sha2",
  "tempfile",
  "uuid",
+]
+
+[[package]]
+name = "atrium-chrome"
+version = "0.1.0"
+dependencies = [
+ "pergola",
 ]
 
 [[package]]

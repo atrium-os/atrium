@@ -8,7 +8,7 @@ default-run = "atrium-calendar"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:atrium-open", "dep:limen", "dep:pergola", "dep:praeco"]
+desktop = ["dep:atrium-chrome", "dep:atrium-open", "dep:limen", "dep:pergola", "dep:praeco"]
 
 [[bin]]
 name = "atrium-calendar"
@@ -34,12 +34,13 @@ serde_json = "1"
 tempfile = "3"
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono-tz = { version = "0.10.4", features = ["serde"] }
+pergola = { optional = true, path = "../pergola" }
+atrium-chrome = { optional = true, path = "../atrium-chrome" }
 
 [target.'cfg(target_os = "freebsd")'.dependencies]
 praeco = { optional = true, path = "../praeco" }
 atrium-open = { optional = true, path = "../atrium-open" }
 limen = { optional = true, path = "../limen" }
-pergola = { optional = true, path = "../pergola" }
 
 [dev-dependencies]
 praeco = { path = "../praeco" }

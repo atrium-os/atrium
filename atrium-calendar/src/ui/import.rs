@@ -1,17 +1,32 @@
 //! A picker grants one descriptor. Only an explicit press in Review can save.
 use super::*;
+use atrium_calendar::import::Candidates;
+use atrium_chrome::truncate_to_width;
+use pergola::{
+    geom::Rect,
+    node::{Node, TextStyle},
+    theme::{font, space, stroke, type_size, Weight},
+    widgets::phosphor,
+};
+use std::{fs::File, path::Path};
+use uuid::Uuid;
+
+#[cfg(target_os = "freebsd")]
 use atrium_calendar::{
-    import::{Candidates, Outcome, Parse, Parsed, Prepared, FILE_LIMIT, FRAME_LIMIT},
+    import::{Outcome, Parse, Parsed, Prepared, FILE_LIMIT, FRAME_LIMIT},
     wire,
 };
+#[cfg(target_os = "freebsd")]
 use limen::{
     picker::{Filter, ToChild, ToParent},
     proto::ParentEvent,
 };
-use pergola::{embed::Embeds, geom::Rect, node::Node};
+#[cfg(target_os = "freebsd")]
+use pergola::embed::Embeds;
+#[cfg(target_os = "freebsd")]
 use sha2::{Digest, Sha256};
-use std::{cell::RefCell, fs::File, io::Read, path::Path, rc::Rc};
-use uuid::Uuid;
+#[cfg(target_os = "freebsd")]
+use std::{cell::RefCell, io::Read, rc::Rc};
 
 const SLOT: u64 = 1;
 
@@ -24,6 +39,7 @@ pub(super) enum Screen {
     Picking,
     Reading,
     Problem(String),
+    #[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
     Existing(NaiveDate),
     Ready {
         data: Arc<Candidates>,
@@ -33,12 +49,15 @@ pub(super) enum Screen {
     },
 }
 
+#[cfg(target_os = "freebsd")]
 pub(super) struct Picker {
     broker: Rc<RefCell<Embeds>>,
     id: u64,
     file: Option<File>,
     attach_deadline: Option<std::time::Instant>,
 }
+
+#[cfg(target_os = "freebsd")]
 impl Picker {
     pub fn open(win: &mut Window, persona: &str) -> Result<Self, String> {
         let token = win.embed_token().ok_or("Calendar window is not ready")?;
@@ -140,12 +159,29 @@ impl Picker {
         }
     }
 }
+
+#[cfg(target_os = "freebsd")]
 impl Drop for Picker {
     fn drop(&mut self) {
         let _ = self.broker.borrow_mut().detach_embed(self.id);
     }
 }
 
+#[cfg(not(target_os = "freebsd"))]
+pub(super) struct Picker;
+
+#[cfg(not(target_os = "freebsd"))]
+impl Picker {
+    pub fn open(_win: &mut Window, _persona: &str) -> Result<Self, String> {
+        Err("File picker is available on FreeBSD".into())
+    }
+
+    pub fn poll(&mut self) -> Option<Result<Option<File>, String>> {
+        None
+    }
+}
+
+#[cfg(target_os = "freebsd")]
 pub(super) fn prepare(file: File, revision: u64, socket: &Path) -> Result<Screen, String> {
     if !file
         .metadata()
@@ -201,107 +237,172 @@ pub(super) fn prepare(file: File, revision: u64, socket: &Path) -> Result<Screen
     })
 }
 
+#[cfg(not(target_os = "freebsd"))]
+pub(super) fn prepare(_file: File, _revision: u64, _socket: &Path) -> Result<Screen, String> {
+    Err("Calendar import worker is available on FreeBSD".into())
+}
+
 impl Planner {
-    pub(super) fn render_import(&self, ctx: &mut Ctx, screen: Screen) {
+    pub(super) fn render_import(&self, ctx: &mut Ctx, screen: Screen, area: Rect) {
+        let theme = ctx.theme;
         match &screen {
             Screen::MeetingChange(change) => {
-                self.render_meeting_change(ctx, change);
+                self.render_meeting_change(ctx, change, area);
                 return;
             }
             Screen::Invitation(sheet) => {
-                sheet.render(self, ctx);
+                sheet.render(self, ctx, area);
                 return;
             }
             Screen::InvitationProblem(reason) => {
-                Label::new("Invitation needs review")
-                    .at(18., 65.)
-                    .size(22.)
+                let card = centered_card_rect(area, 720.0);
+                paint_card(ctx, card);
+                let x0 = card.x() + space::LG;
+                let y0 = card.y() + space::MD;
+                paint_heading(ctx, x0, y0, phosphor::WARNING, "Invitation needs review");
+                Label::new(reason.clone())
+                    .at(x0, y0 + 36.0)
+                    .size(type_size::SM)
+                    .color(theme.text_secondary())
                     .render(ctx);
-                Label::new(reason.clone()).at(18., 125.).render(ctx);
-                self.button(
+                self.control(
                     ctx,
-                    18.,
-                    535.,
-                    150.,
-                    "Back to calendar",
+                    Button::secondary("Back to calendar")
+                        .lead(phosphor::ARROW_LEFT)
+                        .icon_size(14.0),
+                    x0,
+                    card.y() + card.h() - 48.0,
+                    156.0,
                     Action::CloseImport,
                 );
                 return;
             }
             Screen::ReplyPrepared => {
-                Label::new("Review your response in Mail")
-                    .at(18., 65.)
-                    .size(22.)
-                    .render(ctx);
-                Label::new("Send in Mail delivers the response to the organizer.")
-                    .at(18., 125.)
-                    .render(ctx);
-                self.button(
+                let card = centered_card_rect(area, 720.0);
+                paint_card(ctx, card);
+                let x0 = card.x() + space::LG;
+                let y0 = card.y() + space::MD;
+                paint_heading(
                     ctx,
-                    18.,
-                    535.,
-                    150.,
-                    "Back to calendar",
+                    x0,
+                    y0,
+                    phosphor::CHECK_CIRCLE,
+                    "Review your response in Mail",
+                );
+                Label::new("Send in Mail delivers the response to the organizer.")
+                    .at(x0, y0 + 36.0)
+                    .size(type_size::SM)
+                    .color(theme.text_secondary())
+                    .render(ctx);
+                self.control(
+                    ctx,
+                    Button::secondary("Back to calendar")
+                        .lead(phosphor::ARROW_LEFT)
+                        .icon_size(14.0),
+                    x0,
+                    card.y() + card.h() - 48.0,
+                    156.0,
                     Action::CloseImport,
                 );
                 return;
             }
             _ => {}
         }
-        Label::new("Import calendar file")
-            .at(18., 65.)
-            .size(22.)
+
+        if matches!(screen, Screen::Picking) {
+            let x0 = area.x() + space::LG;
+            let y0 = area.y() + space::MD;
+            paint_heading(ctx, x0, y0, phosphor::UPLOAD_SIMPLE, "Import calendar file");
+            Label::new(format!(
+                "Destination · {} — Choose an .ics file in Files.",
+                self.calendar_name
+            ))
+            .at(x0, y0 + 30.0)
+            .size(type_size::SM)
+            .color(theme.text_secondary())
             .render(ctx);
+            let node = ctx.add(Node::Rect {
+                rect: area,
+                fill: pergola::Color::TRANSPARENT,
+                radius: 0.,
+            });
+            ctx.slot(node, SLOT);
+            return;
+        }
+
+        let card = centered_card_rect(area, 740.0);
+        paint_card(ctx, card);
+        let x0 = card.x() + space::LG;
+        let cw = (card.w() - 2.0 * space::LG).max(200.0);
+        let mut y = card.y() + space::MD;
+
+        paint_heading(ctx, x0, y, phosphor::UPLOAD_SIMPLE, "Import calendar file");
+        y += 28.0;
         Label::new(format!("Destination · {}", self.calendar_name))
-            .at(18., 107.)
+            .at(x0, y)
+            .size(type_size::XS)
+            .color(theme.text_secondary())
             .render(ctx);
+        y += 28.0;
+
+        let bottom_y = card.y() + card.h() - 48.0;
         match screen {
             Screen::MeetingChange(_)
             | Screen::Invitation(_)
             | Screen::InvitationProblem(_)
-            | Screen::ReplyPrepared => {
-                unreachable!()
-            }
-            Screen::Picking => {
-                Label::new("Choose an .ics file in Files.")
-                    .at(18., 160.)
-                    .render(ctx);
-                let node = ctx.add(Node::Rect {
-                    rect: Rect::new(0., 0., 700., 600.),
-                    fill: pergola::Color::TRANSPARENT,
-                    radius: 0.,
-                });
-                ctx.slot(node, SLOT);
-            }
+            | Screen::ReplyPrepared
+            | Screen::Picking => unreachable!(),
             Screen::Reading => Label::new("Reading the selected file…")
-                .at(18., 160.)
+                .at(x0, y)
+                .size(type_size::SM)
+                .color(theme.text_secondary())
                 .render(ctx),
             Screen::Problem(why) => {
                 Label::new("Import unavailable")
-                    .at(18., 160.)
-                    .size(18.)
+                    .at(x0, y)
+                    .size(type_size::MD)
+                    .weight(Weight::Semibold)
+                    .color(theme.danger_fg())
                     .render(ctx);
-                Label::new(why).at(18., 205.).render(ctx);
-                self.button(
+                Label::new(why)
+                    .at(x0, y + 28.0)
+                    .size(type_size::SM)
+                    .color(theme.text_secondary())
+                    .render(ctx);
+                self.control(
                     ctx,
-                    18.,
-                    500.,
-                    140.,
-                    "Back to calendar",
+                    Button::secondary("Back to calendar")
+                        .lead(phosphor::ARROW_LEFT)
+                        .icon_size(14.0),
+                    x0,
+                    bottom_y,
+                    156.0,
                     Action::CloseImport,
                 );
             }
             Screen::Existing(date) => {
                 Label::new("This file already has a local copy.")
-                    .at(18., 160.)
+                    .at(x0, y)
+                    .size(type_size::SM)
                     .render(ctx);
-                self.button(ctx, 18., 500., 140., "Back", Action::CloseImport);
-                self.button(
+                self.control(
                     ctx,
-                    180.,
-                    500.,
-                    170.,
-                    "Open existing day",
+                    Button::secondary("Back")
+                        .lead(phosphor::ARROW_LEFT)
+                        .icon_size(14.0),
+                    x0,
+                    bottom_y,
+                    116.0,
+                    Action::CloseImport,
+                );
+                self.control(
+                    ctx,
+                    Button::primary("Open existing day")
+                        .lead(phosphor::CALENDAR_CHECK)
+                        .icon_size(14.0),
+                    x0 + 130.0,
+                    bottom_y,
+                    174.0,
                     Action::Browse(CalendarView::Today, date),
                 );
             }
@@ -315,10 +416,21 @@ impl Planner {
                     first,
                     last
                 ))
-                .at(18., 148.)
+                .at(x0, y)
+                .size(type_size::SM)
+                .weight(Weight::Medium)
+                .color(theme.accent_fg())
                 .render(ctx);
+                y += 28.0;
+
+                let title_st = TextStyle {
+                    family: font::SANS.into(),
+                    size: type_size::SM,
+                    weight: Weight::Medium,
+                    color: theme.text_primary(),
+                };
                 for (i, e) in rows.iter().skip(offset).take(4).enumerate() {
-                    let y = 192. + i as f32 * 64.;
+                    let ry = y + i as f32 * 56.0;
                     let when = if e.kind == Kind::AllDay {
                         "All day".into()
                     } else {
@@ -334,48 +446,72 @@ impl Planner {
                         Kind::Occurrence { original, .. } => format!(" · Edited from {original}"),
                         _ => String::new(),
                     };
-                    Label::new(e.title.chars().take(52).collect::<String>())
-                        .at(18., y)
-                        .size(17.)
+                    let disp = truncate_to_width(&e.title, &title_st, cw);
+                    Label::new(disp)
+                        .at(x0, ry)
+                        .size(type_size::SM)
+                        .weight(Weight::Medium)
                         .render(ctx);
                     Label::new(format!("{} · {when}{repeat}", e.date))
-                        .at(18., y + 25.)
+                        .at(x0, ry + 20.0)
+                        .size(type_size::XS)
+                        .color(theme.text_secondary())
                         .render(ctx);
+                    rect(ctx, x0, ry + 44.0, cw, stroke::DEFAULT, theme.border_default());
                 }
+
+                let note_y = y + 232.0;
                 if data.omitted_details {
                     Label::new(
                         "Only titles and schedules will be copied. Other file details are omitted.",
                     )
-                    .at(18., 450.)
+                    .at(x0, note_y)
+                    .size(type_size::XS)
+                    .color(theme.text_secondary())
                     .render(ctx);
                 }
+
+                let page_y = bottom_y - 42.0;
                 if offset >= 4 {
-                    self.button(
+                    self.control(
                         ctx,
-                        18.,
-                        486.,
-                        104.,
-                        "Previous",
+                        Button::secondary("Previous")
+                            .lead(phosphor::CARET_LEFT)
+                            .icon_size(14.0),
+                        x0,
+                        page_y,
+                        108.0,
                         Action::ImportPage(offset - 4),
                     );
                 }
                 if offset + 4 < rows.len() {
-                    self.button(
+                    self.control(
                         ctx,
-                        132.,
-                        486.,
-                        104.,
-                        "Next",
+                        Button::secondary("Next")
+                            .lead(phosphor::CARET_RIGHT)
+                            .icon_size(14.0),
+                        x0 + 120.0,
+                        page_y,
+                        108.0,
                         Action::ImportPage(offset + 4),
                     );
                 }
-                self.button(ctx, 18., 542., 115., "Cancel", Action::CloseImport);
                 self.control(
                     ctx,
-                    Button::primary("Save local copies"),
-                    485.,
-                    542.,
-                    190.,
+                    Button::secondary("Cancel"),
+                    x0,
+                    bottom_y,
+                    112.0,
+                    Action::CloseImport,
+                );
+                self.control(
+                    ctx,
+                    Button::primary("Save local copies")
+                        .lead(phosphor::CHECK)
+                        .icon_size(14.0),
+                    x0 + cw - 186.0,
+                    bottom_y,
+                    186.0,
                     Action::SaveImport,
                 );
             }
