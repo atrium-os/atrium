@@ -1125,6 +1125,8 @@ amd_si_vram_init(struct atrium_amd_softc *sc)
 	 * BAR0); ordinary allocations go above it first.
 	 */
 	bar = gt->vram != NULL ? rman_get_size(gt->vram) : 0;
+	if (gt->vram != NULL)
+		sc->vram.bar_pa = rman_get_start(gt->vram);
 	if (bar > lo)
 		sc->vram.visible = MIN(bar, hi);
 	return (0);

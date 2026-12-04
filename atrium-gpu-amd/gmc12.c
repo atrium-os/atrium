@@ -806,22 +806,36 @@ tbl_alloc(struct amd_vm12 *vm, u_int lvl, u_int *t)
 	u_int i;
 	int err;
 
-	if (vm->used >= (vm_heap(vm) ? AMD_VM12_HEAP_TABLES : VM_SLICE_PAGES))
-		return (ENOMEM);
-	*t = vm->used;
 	if (vm_heap(vm)) {
+		if (vm->used >= AMD_VM12_HEAP_TABLES)
+			return (ENOMEM);
+		if (vm->used >= vm->heap_cap) {
+			u_int new_cap = MIN(vm->heap_cap * 2,
+			    AMD_VM12_HEAP_TABLES);
+			uint64_t *nh = malloc(new_cap * sizeof(uint64_t),
+			    M_DEVBUF, M_WAITOK | M_ZERO);
+
+			memcpy(nh, vm->heap, vm->heap_cap * sizeof(uint64_t));
+			free(vm->heap, M_DEVBUF);
+			vm->heap = nh;
+			vm->heap_cap = new_cap;
+		}
 		err = amd_vram_alloc(vm->gt->sc, PAGE_SIZE,
 		    AMD_VRAM_CPU_VISIBLE, &off);
 		if (err != 0)
 			return (err);
+		*t = vm->used++;
 		vm->heap[*t] = off;
+	} else {
+		if (vm->used >= VM_SLICE_PAGES)
+			return (ENOMEM);
+		*t = vm->used++;
 	}
 	if (vm_sys(vm)) {
 		vm->sys[*t] = contigmalloc(PAGE_SIZE, M_DEVBUF, M_WAITOK |
 		    M_ZERO, 0, ~(vm_paddr_t)0, PAGE_SIZE, 0);
 		vm->sys_pa[*t] = vtophys(vm->sys[*t]);
 	}
-	vm->used++;
 	/*
 	 * Unused entries: a PTB's are invalid PTEs (EXECUTABLE | IS_PTE, the
 	 * GMC9 fault-priority workaround); a directory's are invalid leaf
@@ -890,7 +904,8 @@ amd_gmc12_vm_init(struct amd_gart *gt, struct amd_vm12 *vm, int mode,
 	if (mode == AMD_VM12_4L_HEAP) {
 		if (!gt->sc->vram.inited)
 			return (ENXIO);
-		vm->heap = malloc(AMD_VM12_HEAP_TABLES * sizeof(uint64_t),
+		vm->heap_cap = AMD_VM12_HEAP_INIT;
+		vm->heap = malloc(vm->heap_cap * sizeof(uint64_t),
 		    M_DEVBUF, M_WAITOK | M_ZERO);
 		sx_init(&vm->tlock, "atrium_vm12");
 		vm->live = true;

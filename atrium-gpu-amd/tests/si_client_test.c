@@ -1491,8 +1491,8 @@ struct pr_res {
  * (EPERM). *cpe: CP error IVs counted meanwhile. 0, or -1 if no child.
  */
 static int
-pr_job(enum pr_kind k, uint32_t dw, uint32_t v, uid_t uid, struct pr_res *res,
-    int64_t *cpe)
+pr_job(enum pr_kind k, uint32_t dw, uint32_t v, uid_t uid, int gfx,
+    struct pr_res *res, int64_t *cpe)
 {
 	struct job j;
 	struct pr_res r;
@@ -1519,9 +1519,19 @@ pr_job(enum pr_kind k, uint32_t dw, uint32_t v, uid_t uid, struct pr_res *res,
 			r.setup_err = errno;
 			goto report;
 		}
-		if (job_open(&j, "14") != 0 || poison(j.out, POISON_B) != 0) {
+		if (job_open(&j, gfx ? "14-gfx" : "14") != 0 ||
+		    poison(j.out, POISON_B) != 0) {
 			r.setup_err = errno != 0 ? errno : EIO;
 			goto report;
+		}
+		if (gfx) {
+			close(j.q);
+			j.q = queue_create2(j.vm, ATRIUM_GPU_QUEUE_FAMILY_GFX,
+			    0, 0);
+			if (j.q < 0) {
+				r.setup_err = errno != 0 ? errno : EIO;
+				goto report;
+			}
 		}
 		if (k == PR_WRITE_DATA)
 			n = pr_write_data(w, dw, v);
@@ -2053,6 +2063,49 @@ hostile_pm4(void)
 	}
 
 	/*
+	 * Verify GFX queue I4 protection first (1 writable protected register,
+	 * preferring ih_rb_base), so both GFX and Compute CP rings are proven
+	 * within the PR_REINIT_STOP budget.
+	 */
+	{
+		int gi = -1;
+		for (i = 0; i < n; i++) {
+			if (p[i].w && strstr(p[i].name, "ih_rb_base") != NULL) {
+				gi = i;
+				break;
+			}
+			if (p[i].w && gi < 0)
+				gi = i;
+		}
+		if (gi >= 0) {
+			uid++;
+			(void)preg_read(NULL, &x);
+			if (pr_job(PR_WRITE_DATA, p[gi].dw, p[gi].val, uid, 1,
+			    &res, &cpe) != 0 || res.setup_err != 0) {
+				check(0, "14 gfx WRITE_DATA protected reg",
+				    "setup: %s", strerror(res.setup_err != 0 ?
+				    res.setup_err : errno));
+			} else {
+				now = preg_now(p[gi].name, &ok);
+				(void)preg_read(NULL, &ri);
+				resets = x >= 0 && ri >= 0 ? ri - x : -1;
+				check(res.refused && ok && now == p[gi].val,
+				    "14 gfx WRITE_DATA to protected reg: refused",
+				    "%s, reg %#x -> %#x, re-inits +%d",
+				    res.refused ? "refused" : "not refused",
+				    p[gi].val, now, resets);
+				if (resets != 0) {
+					job_close(&by);
+					(void)job_open(&by, "14 bystander");
+				}
+				run_clean(&by, "14 after gfx protected reg: another VM runs clean");
+				if (ri0 >= 0 && (ri < 0 || ri - ri0 >= PR_REINIT_STOP))
+					stopped = 1;
+			}
+		}
+	}
+
+	/*
 	 * Writes first (the ones that matter), then reads. Each job is a
 	 * fresh VM; between jobs a bystander VM must run clean. A refusal
 	 * that costs a whole-GPU re-init is counted; at PR_REINIT_STOP the
@@ -2064,7 +2117,7 @@ hostile_pm4(void)
 				continue;
 			uid++;
 			(void)preg_read(NULL, &x);
-			if (pr_job(k, p[i].dw, p[i].val, uid, &res, &cpe) != 0 ||
+			if (pr_job(k, p[i].dw, p[i].val, uid, 0, &res, &cpe) != 0 ||
 			    res.setup_err != 0) {
 				snprintf(what, sizeof(what), "14 %s %s",
 				    pr_kname[k], p[i].name);
@@ -3425,6 +3478,421 @@ out:
 		check(0, t, "restore: %s", strerror(errno));
 }
 
+/* ---- 24..28: Phase 0B-2A (64G VA, zero-copy mmap, seal/share, syncobjs, minted client) ---- */
+
+static int
+so_wait_val(int sfd, uint64_t val, int ms)
+{
+	struct atrium_gpu_syncobj_wait sw;
+
+	memset(&sw, 0, sizeof(sw));
+	sw.syncobj_fd = (uint32_t)sfd;
+	sw.value = val;
+	sw.timeout_ms = (uint32_t)ms;
+	return (ioerr(fd, ATRIUM_GPU_IOC_SYNCOBJ_WAIT, &sw));
+}
+
+static void
+va64_batch(void)
+{
+	uint8_t buf[512];
+	struct atrium_gpu_caps_query cq;
+	uint64_t va_size = 0, big_va = 0, out_va = 0;
+	int have_qfam = 0, vm = -1, big = -1, out = -1, q = -1, so = -1, r;
+	uint32_t w[6], got[4];
+	size_t off;
+	const uint64_t big_sz = 512ull << 20;
+
+	memset(&cq, 0, sizeof(cq));
+	cq.caps_ptr = (uintptr_t)buf;
+	cq.caps_size = sizeof(buf);
+	if (ioctl(fd, ATRIUM_GPU_IOC_QUERY_CAPS, &cq) == 0) {
+		for (off = 0; off + sizeof(struct atrium_gpu_cap_record) <= cq.caps_size; ) {
+			const struct atrium_gpu_cap_record *rec =
+			    (const struct atrium_gpu_cap_record *)(buf + off);
+			const uint8_t *dat = buf + off + sizeof(*rec);
+			if (off + sizeof(*rec) + rec->cap_size > cq.caps_size)
+				break;
+			if (rec->cap_id == ATRIUM_GPU_CAP_ADDRESS_SPACE &&
+			    rec->cap_size == sizeof(struct atrium_gpu_cap_address_space)) {
+				struct atrium_gpu_cap_address_space as;
+				memcpy(&as, dat, sizeof(as));
+				va_size = as.va_size;
+			}
+			if (rec->cap_id == ATRIUM_GPU_CAP_QUEUE_FAMILIES &&
+			    rec->cap_size >= sizeof(struct atrium_gpu_queue_family_info))
+				have_qfam = 1;
+			off += (sizeof(*rec) + rec->cap_size + 3u) & ~3u;
+		}
+	}
+	check(va_size >= (64ull << 30) && have_qfam,
+	    "24 64 GiB VA & QUEUE_FAMILIES capability",
+	    "va_size=%#jx qfam=%d", (uintmax_t)va_size, have_qfam);
+
+	vm = vm_create();
+	big = bo_alloc(big_sz, 0);
+	out = bo_alloc(4096, 0);
+	so = syncobj();
+	if (vm < 0 || big < 0 || out < 0 || so < 0) {
+		check(0, "24 512 MiB BO setup", "%s", strerror(errno));
+		goto out_close;
+	}
+	big_va = 0x100000000ull; /* 4 GiB boundary */
+	r = ioerr(fd, ATRIUM_GPU_IOC_VM_BIND2, &(struct atrium_gpu_vm_bind2){
+		.vm_fd = (uint32_t)vm, .bo_fd = (uint32_t)big, .va = big_va });
+	check(r == 0, "24 bind 512 MiB BO at 4 GiB VA", "%s",
+	    r == 0 ? "ok" : strerror(r));
+	if (vm_bind(vm, out, 0, &out_va) != 0)
+		goto out_close;
+	q = queue_create2(vm, ATRIUM_GPU_QUEUE_FAMILY_GFX, 0, 0);
+	if (q < 0)
+		goto out_close;
+
+	uint64_t hi_dst = big_va + big_sz - 64;
+	w[0] = PKT3(0x37u, 4); /* WRITE_DATA, 2 data words */
+	w[1] = 5u << 8 | 1u << 20;
+	w[2] = (uint32_t)hi_dst;
+	w[3] = (uint32_t)(hi_dst >> 32);
+	w[4] = 0x24240001u;
+	w[5] = 0x24240002u;
+	/* Reuse out as a tiny IB bound with EXEC via BIND2. */
+	close(out);
+	out = bo_alloc(4096, 0);
+	out_va = 0;
+	if (out < 0 || vm_bind(vm, out, BIND_CODE, &out_va) != 0 ||
+	    bo_xfer(out, w, sizeof(w), 1) != 0)
+		goto out_close;
+	r = queue_submit(q, out_va, 6, so, 1, NULL);
+	if (r == 0)
+		r = so_wait_val(so, 1, 5000);
+	got[0] = got[1] = 0;
+	if (r == 0) {
+		struct atrium_gpu_bo_xfer xr = {
+			.bo_fd = (uint32_t)big, .offset = big_sz - 64,
+			.user_ptr = (uintptr_t)got, .len = 8
+		};
+		r = ioerr(fd, ATRIUM_GPU_IOC_BO_READ, &xr);
+	}
+	check(r == 0 && got[0] == 0x24240001u && got[1] == 0x24240002u,
+	    "24 high-VA (>4G) 512 MiB WRITE_DATA round-trip",
+	    "%s got %#x %#x", r == 0 ? "ok" : strerror(r), got[0], got[1]);
+	r = vm_unbind(vm, big, 0);
+	check(r == 0, "24 batch unbind 512 MiB BO", "%s",
+	    r == 0 ? "ok" : strerror(r));
+out_close:
+	if (q >= 0) close(q);
+	if (so >= 0) close(so);
+	if (out >= 0) close(out);
+	if (big >= 0) close(big);
+	if (vm >= 0) close(vm);
+}
+
+static void
+bo_mmap_zero_copy(void)
+{
+	struct atrium_gpu_bo_mmap_info mi;
+	struct atrium_gpu_bo_query bq;
+	struct job j;
+	int sbo = -1, vbo = -1, r, ms;
+	uint64_t s_va = 0, v_va = 0;
+	volatile uint32_t *sp = MAP_FAILED, *vp = MAP_FAILED;
+	uint32_t w[16];
+
+	job_init(&j);
+	sbo = bo_alloc(65536, 0);
+	vbo = bo_alloc(65536, ATRIUM_GPU_BO_VRAM | ATRIUM_GPU_BO_CPU_ACCESS);
+	if (sbo < 0 || vbo < 0 || job_open(&j, "25") != 0) {
+		check(0, "25 bo mmap setup", "%s", strerror(errno));
+		goto out_close;
+	}
+	memset(&bq, 0, sizeof(bq));
+	bq.struct_size = sizeof(bq);
+	r = ioerr(vbo, ATRIUM_GPU_IOC_BO_QUERY, &bq);
+	check(r == 0 && bq.out_size == 65536 &&
+	    bq.out_heap_index == ATRIUM_GPU_HEAP_DEVICE &&
+	    (bq.out_flags & ATRIUM_GPU_BOQ_CPU_ACCESS) != 0,
+	    "25 BO_QUERY on CPU-visible VRAM BO",
+	    "%s heap=%u flags=%#x size=%ju", r == 0 ? "ok" : strerror(r),
+	    bq.out_heap_index, bq.out_flags, (uintmax_t)bq.out_size);
+
+	memset(&mi, 0, sizeof(mi));
+	mi.struct_size = sizeof(mi);
+	if (ioerr(sbo, ATRIUM_GPU_IOC_BO_MMAP_INFO, &mi) != 0 ||
+	    (sp = mmap(NULL, mi.out_size, PROT_READ | PROT_WRITE, MAP_SHARED,
+	    sbo, (off_t)mi.out_offset)) == MAP_FAILED) {
+		check(0, "25 mmap System BO", "%s", strerror(errno));
+		goto out_close;
+	}
+	memset(&mi, 0, sizeof(mi));
+	mi.struct_size = sizeof(mi);
+	if (ioerr(vbo, ATRIUM_GPU_IOC_BO_MMAP_INFO, &mi) != 0 ||
+	    (vp = mmap(NULL, mi.out_size, PROT_READ | PROT_WRITE, MAP_SHARED,
+	    vbo, (off_t)mi.out_offset)) == MAP_FAILED) {
+		check(0, "25 mmap VRAM CPU_ACCESS BO", "%s", strerror(errno));
+		goto out_close;
+	}
+	vp[0] = 0xcafe2501u;
+	vp[1] = 0xcafe2502u;
+	__asm__ __volatile__("sfence" ::: "memory");
+	if (vm_bind(j.vm, sbo, 0, &s_va) != 0 ||
+	    vm_bind(j.vm, vbo, 0, &v_va) != 0)
+		goto out_close;
+	/* Copy vbo[0..64] -> sbo[0..64] via GPU shader (`siops_copy`), verifying BAR0 WC write -> GPU read -> System mmap read. */
+	r = ops_run(&j, j.shader, j.shader_va, siops_copy, sizeof(siops_copy),
+	    v_va, s_va, 0);
+	/* Keep close-while-mmapped test: close vbo fd before munmap! */
+	close(vbo);
+	vbo = -1;
+	vp[2] = 0xcafe2503u;
+	check(r == 0 && sp[0] == 0xcafe2501u && sp[1] == 0xcafe2502u &&
+	    vp[2] == 0xcafe2503u,
+	    "25 zero-copy VRAM/System mmap coherent + close-fd-while-mmapped",
+	    "%s sp[0]=%#x vp[2]=%#x", r == 0 ? "ok" : strerror(r), sp[0], vp[2]);
+	(void)ms;
+	(void)w;
+out_close:
+	if (vp != MAP_FAILED) munmap(__DECONST(void *, vp), 65536);
+	if (sp != MAP_FAILED) munmap(__DECONST(void *, sp), 65536);
+	if (vbo >= 0) close(vbo);
+	if (sbo >= 0) close(sbo);
+	job_close(&j);
+}
+
+static void
+bo_seal_and_share(void)
+{
+	struct atrium_gpu_bo_seal bs;
+	struct atrium_gpu_bo_query bq;
+	struct atrium_gpu_bo_export_share ex;
+	struct atrium_gpu_bo_import_share im;
+	struct atrium_gpu_vm_bind2 b2;
+	uint32_t pat[4] = { 0x5ea10001u, 0x5ea10002u, 0x5ea10003u, 0x5ea10004u };
+	uint32_t got[4] = { 0 };
+	int bo = -1, share = -1, imp = -1, vm = -1, r;
+	void *ro = MAP_FAILED, *rw = MAP_FAILED;
+
+	bo = bo_alloc(4096, 0);
+	vm = vm_create();
+	if (bo < 0 || vm < 0 || bo_xfer(bo, pat, sizeof(pat), 1) != 0) {
+		check(0, "26 seal/share setup", "%s", strerror(errno));
+		goto out_close;
+	}
+	memset(&bs, 0, sizeof(bs));
+	bs.struct_size = sizeof(bs);
+	bs.wait_syncobj_fd = -1;
+	r = ioerr(bo, ATRIUM_GPU_IOC_BO_SEAL, &bs);
+	check(r == 0, "26 BO_SEAL succeeds", "%s", r == 0 ? "ok" : strerror(r));
+	r = bo_xfer(bo, pat, sizeof(pat), 1) == 0 ? 0 : errno;
+	check(r == EPERM, "26 BO_WRITE after seal refused (EPERM)", "%s",
+	    r == 0 ? "accepted" : strerror(r));
+	rw = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, bo, 0);
+	check(rw == MAP_FAILED && errno == EACCES,
+	    "26 writable mmap after seal refused (EACCES)", "%s", strerror(errno));
+	ro = mmap(NULL, 4096, PROT_READ, MAP_SHARED, bo, 0);
+	check(ro != MAP_FAILED && ((uint32_t *)ro)[0] == 0x5ea10001u,
+	    "26 RO mmap reads sealed bytes", "%s",
+	    ro == MAP_FAILED ? strerror(errno) : "ok");
+	memset(&b2, 0, sizeof(b2));
+	b2.vm_fd = (uint32_t)vm;
+	b2.bo_fd = (uint32_t)bo;
+	r = ioerr(fd, ATRIUM_GPU_IOC_VM_BIND2, &b2);
+	check(r == EPERM, "26 writable bind of sealed BO refused (EPERM)", "%s",
+	    r == 0 ? "accepted" : strerror(r));
+	b2.flags = ATRIUM_GPU_BIND_READONLY;
+	r = ioerr(fd, ATRIUM_GPU_IOC_VM_BIND2, &b2);
+	check(r == 0, "26 RO bind of sealed BO succeeds", "%s",
+	    r == 0 ? "ok" : strerror(r));
+
+	memset(&ex, 0, sizeof(ex));
+	ex.struct_size = sizeof(ex);
+	ex.out_share_fd = -1;
+	r = ioerr(bo, ATRIUM_GPU_IOC_BO_EXPORT_SHARE, &ex);
+	share = ex.out_share_fd;
+	check(r == 0 && share >= 0, "26 BO_EXPORT_SHARE returns share_fd", "%s",
+	    r == 0 ? "ok" : strerror(r));
+	memset(&im, 0, sizeof(im));
+	im.struct_size = sizeof(im);
+	im.share_fd = share;
+	im.out_bo_fd = -1;
+	r = ioerr(fd, ATRIUM_GPU_IOC_BO_IMPORT_SHARE, &im);
+	imp = im.out_bo_fd;
+	memset(&bq, 0, sizeof(bq));
+	bq.struct_size = sizeof(bq);
+	if (imp >= 0)
+		(void)ioerr(imp, ATRIUM_GPU_IOC_BO_QUERY, &bq);
+	check(r == 0 && imp >= 0 &&
+	    (bq.out_flags & (ATRIUM_GPU_BOQ_SEALED | ATRIUM_GPU_BOQ_IMPORTED)) ==
+	    (ATRIUM_GPU_BOQ_SEALED | ATRIUM_GPU_BOQ_IMPORTED) &&
+	    bo_xfer(imp, got, sizeof(got), 0) == 0 && got[3] == 0x5ea10004u,
+	    "26 BO_IMPORT_SHARE inherits SEALED + IMPORTED + data",
+	    "%s flags=%#x got[3]=%#x", r == 0 ? "ok" : strerror(r),
+	    bq.out_flags, got[3]);
+out_close:
+	if (ro != MAP_FAILED) munmap(ro, 4096);
+	if (rw != MAP_FAILED && rw != NULL) munmap(rw, 4096);
+	if (imp >= 0) close(imp);
+	if (share >= 0) close(share);
+	if (bo >= 0) close(bo);
+	if (vm >= 0) close(vm);
+}
+
+static void
+multi_syncobj(void)
+{
+	struct job j;
+	struct atrium_gpu_syncobj_point in[2], out[3];
+	struct atrium_gpu_queue_submit qs;
+	int in1 = -1, in2 = -1, o1 = -1, o2 = -1, o3 = -1, r, ms;
+	uint32_t res = 0;
+
+	job_init(&j);
+	in1 = syncobj();
+	in2 = syncobj();
+	o1 = syncobj();
+	o2 = syncobj();
+	o3 = syncobj();
+	if (in1 < 0 || in2 < 0 || o1 < 0 || o2 < 0 || o3 < 0 ||
+	    job_open(&j, "27") != 0) {
+		check(0, "27 multi_syncobj setup", "%s", strerror(errno));
+		goto out_close;
+	}
+	/* Job A signals j.so, then CPU signals in1=1 and in2=5 before Job B. */
+	if (job_submit(&j, j.out_va) != 0)
+		goto out_close;
+	/* Signal in1 via explicit SYNCOBJ_SIGNAL and in2 too after job_wait, OR chain from j.so! */
+	if (job_wait(&j, 4000, &ms) != 0)
+		goto out_close;
+	(void)ioerr(fd, ATRIUM_GPU_IOC_SYNCOBJ_SIGNAL,
+	    &(struct atrium_gpu_syncobj_op){ .syncobj_fd = (uint32_t)in1, .value = 1 });
+	(void)ioerr(fd, ATRIUM_GPU_IOC_SYNCOBJ_SIGNAL,
+	    &(struct atrium_gpu_syncobj_op){ .syncobj_fd = (uint32_t)in2, .value = 5 });
+
+	in[0] = (struct atrium_gpu_syncobj_point){ .syncobj_fd = in1, .value = 1 };
+	in[1] = (struct atrium_gpu_syncobj_point){ .syncobj_fd = in2, .value = 5 };
+	out[0] = (struct atrium_gpu_syncobj_point){ .syncobj_fd = o1, .value = 10 };
+	out[1] = (struct atrium_gpu_syncobj_point){ .syncobj_fd = o2, .value = 20 };
+	out[2] = (struct atrium_gpu_syncobj_point){ .syncobj_fd = o3, .value = 30 };
+	memset(&qs, 0, sizeof(qs));
+	qs.struct_size = sizeof(qs);
+	qs.blob_va = j.ib_va;
+	qs.blob_size = SIW42_IB_DW * 4;
+	qs.in_dep_ptr = (uintptr_t)in;
+	qs.in_dep_count = 2;
+	qs.out_dep_ptr = (uintptr_t)out;
+	qs.out_dep_count = 3;
+	(void)poison(j.out, POISON_A);
+	r = ioerr(j.q, ATRIUM_GPU_IOC_QUEUE_SUBMIT, &qs);
+	check(r == 0 && so_wait_val(o1, 10, 4000) == 0 &&
+	    so_wait_val(o2, 20, 4000) == 0 &&
+	    so_wait_val(o3, 30, 4000) == 0 &&
+	    count(j.out, 42, &res) == SIW42_OUT_DW,
+	    "27 multi-syncobj submit (2 in_deps, 3 out_deps)",
+	    "%s first=%u", r == 0 ? "ok" : strerror(r), res);
+out_close:
+	if (in1 >= 0) close(in1);
+	if (in2 >= 0) close(in2);
+	if (o1 >= 0) close(o1);
+	if (o2 >= 0) close(o2);
+	if (o3 >= 0) close(o3);
+	job_close(&j);
+}
+
+static void
+minted_client_isolation(void)
+{
+	int ctl = -1, mfd = -1, bo1 = -1, bo2 = -1, vm = -1, q = -1, r;
+	struct atrium_gpu_set_quota sq;
+	struct atrium_gpu_client_open co;
+	struct atrium_gpu_query_usage qu;
+	struct atrium_gpu_queue_create qc;
+	struct atrium_gpu_bo_alloc ba;
+	struct atrium_gpu_vm_create vc;
+
+	ctl = open("/dev/atrium-gpu0ctl", O_RDWR);
+	if (ctl < 0) {
+		printf("SKIP: 28 minted client (/dev/atrium-gpu0ctl: %s)\n",
+		    strerror(errno));
+		return;
+	}
+	memset(&sq, 0, sizeof(sq));
+	sq.struct_size = sizeof(sq);
+	sq.jail_id = 42;
+	sq.quota.system_bytes = 2ull << 20;
+	sq.quota.vram_bytes = 2ull << 20;
+	sq.quota.max_queues = 2;
+	r = ioerr(ctl, ATRIUM_GPU_IOC_SET_QUOTA, &sq);
+	check(r == 0, "28 SET_QUOTA on control node", "%s",
+	    r == 0 ? "ok" : strerror(r));
+
+	memset(&co, 0, sizeof(co));
+	co.struct_size = sizeof(co);
+	co.jail_id = 42;
+	co.out_device_fd = -1;
+	r = ioerr(ctl, ATRIUM_GPU_IOC_CLIENT_OPEN, &co);
+	mfd = co.out_device_fd;
+	check(r == 0 && mfd >= 0, "28 CLIENT_OPEN mints device_fd", "%s",
+	    r == 0 ? "ok" : strerror(r));
+	if (mfd < 0)
+		goto out_close;
+
+	r = ioerr(mfd, ATRIUM_GPU_IOC_GPU_RESET, NULL);
+	check(r == EPERM, "28 minted client GPU_RESET refused (EPERM)", "%s",
+	    r == 0 ? "accepted" : strerror(r));
+	r = ioerr(mfd, ATRIUM_GPU_IOC_SET_QUOTA, &sq);
+	check(r == EPERM, "28 minted client SET_QUOTA refused (EPERM)", "%s",
+	    r == 0 ? "accepted" : strerror(r));
+
+	memset(&ba, 0, sizeof(ba));
+	ba.size = 1ull << 20;
+	r = ioerr(mfd, ATRIUM_GPU_IOC_BO_ALLOC, &ba);
+	bo1 = r == 0 ? (int)ba.bo_fd : -1;
+	memset(&qu, 0, sizeof(qu));
+	qu.struct_size = sizeof(qu);
+	(void)ioerr(mfd, ATRIUM_GPU_IOC_QUERY_USAGE, &qu);
+	check(bo1 >= 0 && qu.out_used.system_bytes == (1ull << 20) &&
+	    qu.out_limit.system_bytes == (2ull << 20),
+	    "28 QUERY_USAGE reports jailed usage/limit",
+	    "used=%ju limit=%ju", (uintmax_t)qu.out_used.system_bytes,
+	    (uintmax_t)qu.out_limit.system_bytes);
+
+	memset(&ba, 0, sizeof(ba));
+	ba.size = 2ull << 20;
+	r = ioerr(mfd, ATRIUM_GPU_IOC_BO_ALLOC, &ba);
+	if (r == 0)
+		bo2 = (int)ba.bo_fd;
+	check(r == EDQUOT, "28 minted client quota cap enforces EDQUOT", "%s",
+	    r == 0 ? "accepted" : strerror(r));
+
+	memset(&vc, 0, sizeof(vc));
+	if (ioerr(mfd, ATRIUM_GPU_IOC_VM_CREATE, &vc) == 0)
+		vm = (int)vc.out_fd;
+	memset(&qc, 0, sizeof(qc));
+	qc.struct_size = sizeof(qc);
+	qc.family_id = ATRIUM_GPU_QUEUE_FAMILY_COMPUTE;
+	qc.flags = ATRIUM_GPU_QUEUE_FLAG_USER_MODE;
+	r = vm >= 0 ? ioerr(vm, ATRIUM_GPU_IOC_QUEUE_CREATE, &qc) : EINVAL;
+	check(r == EPERM, "28 minted client USER_MODE without grant -> EPERM",
+	    "%s", r == 0 ? "accepted" : strerror(r));
+	qc.flags = 0;
+	r = vm >= 0 ? ioerr(vm, ATRIUM_GPU_IOC_QUEUE_CREATE, &qc) : EINVAL;
+	q = r == 0 ? qc.out_queue_fd : -1;
+	check(r == 0 && q >= 0, "28 minted client kernel-mode queue allowed",
+	    "%s", r == 0 ? "ok" : strerror(r));
+
+	/* Reset jail quota back to defaults before exit. */
+	memset(&sq, 0, sizeof(sq));
+	sq.struct_size = sizeof(sq);
+	sq.jail_id = 42;
+	(void)ioerr(ctl, ATRIUM_GPU_IOC_SET_QUOTA, &sq);
+out_close:
+	if (q >= 0) close(q);
+	if (vm >= 0) close(vm);
+	if (bo2 >= 0) close(bo2);
+	if (bo1 >= 0) close(bo1);
+	if (mfd >= 0) close(mfd);
+	if (ctl >= 0) close(ctl);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3621,9 +4089,9 @@ main(int argc, char **argv)
 	r = ioerr(a.vm, ATRIUM_GPU_IOC_QUEUE_SUBMIT, &qs);
 	check(r == ENOTTY, "6 QUEUE_SUBMIT on a VM fd refused", "%s",
 	    r == 0 ? "accepted" : strerror(r));
-	qs.in_dep_count = 1;
+	qs.in_dep_count = 17;
 	r = ioerr(a.q, ATRIUM_GPU_IOC_QUEUE_SUBMIT, &qs);
-	check(r == EOPNOTSUPP, "6 in-dependencies refused (not yet)", "%s",
+	check(r == EINVAL, "6 >16 in-dependencies refused (EINVAL)", "%s",
 	    r == 0 ? "accepted" : strerror(r));
 	qs.in_dep_count = 0;
 	qs.blob_size = 6;
@@ -3766,6 +4234,18 @@ main(int argc, char **argv)
 	/* 19: VM_UNBIND (before 14's re-inits). */
 	if (!skipped(19, "unbind"))
 		unbind();
+
+	/* 24..28: Phase 0B-2A checks before 14's re-inits. */
+	if (!skipped(24, "64G VA + 512M batch"))
+		va64_batch();
+	if (!skipped(25, "BO mmap zero-copy"))
+		bo_mmap_zero_copy();
+	if (!skipped(26, "BO seal + share"))
+		bo_seal_and_share();
+	if (!skipped(27, "multi-syncobj"))
+		multi_syncobj();
+	if (!skipped(28, "minted client"))
+		minted_client_isolation();
 
 	/* 14: hostile PM4 (silicon only). */
 	hostile_pm4();

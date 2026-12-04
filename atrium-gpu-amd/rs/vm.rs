@@ -16,6 +16,7 @@
  */
 
 use crate::backend::Dev;
+use crate::quota::AccountKey;
 use crate::sys;
 use core::ffi::c_int;
 use core::mem::MaybeUninit;
@@ -31,6 +32,10 @@ pub struct Vm {
     hw: sys::atrium_amd_vm,
     /// The GPU-VA window, next-fit so a just-freed range is handed out last.
     pub arena: VmemArena,
+    /// Quota owner and user-mode queue capability minted onto this VM.
+    pub account: AccountKey,
+    pub minted: bool,
+    pub allow_user_queues: bool,
     /// vm_setup succeeded, so drop must run vm_teardown.
     live: bool,
 }
@@ -73,12 +78,24 @@ const VA_SIZE: u64 = sys::ATRIUM_AMD_VM_MAX_BO as u64 * bindings::PAGE_SIZE as u
 
 /// VM_CREATE: stand up a hardware address space and return it as an fd.
 pub fn create_fd(dev: Dev) -> Result<c_int> {
-    let arena = VmemArena::new(c"atrium_amd_va", VA_BASE, VA_SIZE, bindings::PAGE_SIZE as u64)?;
+    create_fd_with_profile(dev, AccountKey::Uid(dev.cur_ruid()), false, false)
+}
+
+pub fn create_fd_with_profile(
+    dev: Dev,
+    account: AccountKey,
+    minted: bool,
+    allow_user_queues: bool,
+) -> Result<c_int> {
+    let caps = dev.caps();
+    let va_base = if caps.va_size != 0 { caps.va_base } else { VA_BASE };
+    let va_size = if caps.va_size != 0 { caps.va_size } else { VA_SIZE };
+    let arena = VmemArena::new(c"atrium_amd_va", va_base, va_size, bindings::PAGE_SIZE as u64)?;
     // SAFETY: the backend struct is plain pointers, integers and DMA-page records, for
     // which all-zero is the state vm_setup expects (the C front-end used M_ZERO).
     let mut hw: sys::atrium_amd_vm = unsafe { MaybeUninit::zeroed().assume_init() };
     hw.sc = dev.raw();
-    let mut vm: Box<Vm> = Box::new(Vm { hw, arena, live: false }, M_WAITOK);
+    let mut vm: Box<Vm> = Box::new(Vm { hw, arena, account, minted, allow_user_queues, live: false }, M_WAITOK);
     // Self-cleaning on failure (vm.c), so a failed setup leaves nothing to tear down.
     dev.vm_setup(&mut vm.hw)?;
     vm.live = true;

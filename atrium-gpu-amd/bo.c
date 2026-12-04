@@ -9,7 +9,24 @@
  * (rs/bo.rs).
  */
 #include "atrium_gpu_amd.h"
-#include "atrium_gpu_amd_abi.h"	/* ATRIUM_GPU_BO_VRAM placement flag */
+#include "atrium_gpu_amd_abi.h"	/* ATRIUM_GPU_BO_VRAM, CPU_ACCESS flags */
+
+#include <sys/memdesc.h>
+#include <sys/mman.h>
+#include <sys/proc.h>
+#include <sys/rwlock.h>
+
+#include <vm/vm.h>
+#include <vm/vm_extern.h>
+#include <vm/vm_map.h>
+#include <vm/vm_object.h>
+#include <vm/vm_page.h>
+#include <vm/vm_pageout.h>
+#include <vm/vm_pager.h>
+#include <vm/vm_phys.h>
+#include <vm/pmap.h>
+
+#include "rs/glue.h"
 
 /*
  * bus_dmamap_load callback: record each page's bus address. With a tag whose
@@ -111,7 +128,6 @@ amd_bo_backing_alloc(struct atrium_amd_softc *sc, struct atrium_amd_bo *bo,
 	struct amd_bo_load load;
 	bus_dma_tag_t dmat;
 	bus_dmamap_t dmamap;
-	void *kva;
 	uint64_t rounded;
 	int err, npages;
 
@@ -128,14 +144,42 @@ amd_bo_backing_alloc(struct atrium_amd_softc *sc, struct atrium_amd_bo *bo,
 
 	if ((flags & ATRIUM_GPU_BO_VRAM) != 0) {
 		uint64_t vram_off;
+		int alloc_flags = 0;
+		bool cpu_access = (flags & ATRIUM_GPU_BO_CPU_ACCESS) != 0;
 		int i;
+
+		if (cpu_access)
+			alloc_flags |= AMD_VRAM_CPU_VISIBLE;
 
 		/* Carve from the device VRAM allocator (base-owned, vram.c):
 		 * clean VRAM only, never what another client left behind. */
-		if (amd_vram_alloc(sc, rounded, 0, &vram_off) != 0) {
+		if (amd_vram_alloc(sc, rounded, alloc_flags, &vram_off) != 0) {
 			free(bo->pages, M_DEVBUF);
 			bo->pages = NULL;
 			return (ENOMEM);
+		}
+		if (cpu_access) {
+			if (sc->vram.bar_pa == 0 ||
+			    vram_off > sc->vram.visible ||
+			    rounded > sc->vram.visible - vram_off) {
+				amd_vram_free(sc, vram_off, rounded);
+				free(bo->pages, M_DEVBUF);
+				bo->pages = NULL;
+				return (ENOMEM);
+			}
+			err = vm_phys_fictitious_reg_range(
+			    sc->vram.bar_pa + vram_off,
+			    sc->vram.bar_pa + vram_off + rounded,
+			    VM_MEMATTR_WRITE_COMBINING);
+			if (err != 0) {
+				amd_vram_free(sc, vram_off, rounded);
+				free(bo->pages, M_DEVBUF);
+				bo->pages = NULL;
+				return (err);
+			}
+			bo->vram_fict_start = sc->vram.bar_pa + vram_off;
+			bo->vram_fict_end = sc->vram.bar_pa + vram_off + rounded;
+			bo->cpu_access = 1;
 		}
 		mtx_lock(&sc->lock);
 		sc->bo_count++;
@@ -148,44 +192,85 @@ amd_bo_backing_alloc(struct atrium_amd_softc *sc, struct atrium_amd_bo *bo,
 		return (0);
 	}
 
+	/*
+	 * System BO: scatter-gather wired zeroed pages (no contiguous RAM
+	 * requirement so multi-hundred-MiB BOs succeed under fragmentation),
+	 * cleared of VPO_UNMANAGED so OBJT_MGTDEVICE can map them directly.
+	 */
+	bo->sys_pages = malloc((size_t)npages * sizeof(vm_page_t), M_DEVBUF,
+	    M_WAITOK | M_ZERO);
+	for (int i = 0; i < npages; i++) {
+		vm_page_t m = vm_page_alloc_noobj(VM_ALLOC_WAITOK |
+		    VM_ALLOC_ZERO | VM_ALLOC_WIRED);
+		if (m == NULL) {
+			for (int j = 0; j < i; j++) {
+				bo->sys_pages[j]->oflags = VPO_UNMANAGED;
+				if (vm_page_unwire_noq(bo->sys_pages[j]))
+					vm_page_free(bo->sys_pages[j]);
+			}
+			free(bo->sys_pages, M_DEVBUF);
+			bo->sys_pages = NULL;
+			free(bo->pages, M_DEVBUF);
+			bo->pages = NULL;
+			return (ENOMEM);
+		}
+		m->oflags &= ~VPO_UNMANAGED;
+		bo->sys_pages[i] = m;
+	}
+
 	err = bus_dma_tag_create(bus_get_dma_tag(sc->dev),
 	    PAGE_SIZE, 0,			/* alignment, boundary */
 	    BUS_SPACE_MAXADDR, BUS_SPACE_MAXADDR, NULL, NULL,
-	    rounded, npages, PAGE_SIZE,	/* maxsize, nsegments, maxsegsz */
+	    rounded, npages, PAGE_SIZE,		/* maxsize, nsegments, maxsegsz */
 	    0, NULL, NULL, &dmat);
+	if (err == 0)
+		err = bus_dmamap_create(dmat, 0, &dmamap);
 	if (err != 0) {
+		if (dmat != NULL)
+			bus_dma_tag_destroy(dmat);
+		for (int i = 0; i < npages; i++) {
+			bo->sys_pages[i]->oflags = VPO_UNMANAGED;
+			if (vm_page_unwire_noq(bo->sys_pages[i]))
+				vm_page_free(bo->sys_pages[i]);
+		}
+		free(bo->sys_pages, M_DEVBUF);
+		bo->sys_pages = NULL;
 		free(bo->pages, M_DEVBUF);
 		bo->pages = NULL;
 		return (err);
 	}
-	err = bus_dmamem_alloc(dmat, &kva,
-	    BUS_DMA_WAITOK | BUS_DMA_ZERO | BUS_DMA_COHERENT, &dmamap);
-	if (err != 0) {
-		bus_dma_tag_destroy(dmat);
-		free(bo->pages, M_DEVBUF);
-		bo->pages = NULL;
-		return (ENOMEM);
-	}
-	bo->kva = kva;
 	bo->dmat = dmat;
 	bo->dmamap = dmamap;
 	bo->size = size;
+	bo->cpu_access = 1;
 
 	load.pages = bo->pages;
 	load.npages = 0;
 	load.max = npages;
 	load.error = 0;
-	err = bus_dmamap_load(dmat, dmamap, kva, rounded, amd_bo_load_cb, &load,
-	    BUS_DMA_NOWAIT);
+	{
+		struct memdesc mem = memdesc_vmpages(bo->sys_pages, rounded, 0);
+		err = bus_dmamap_load_mem(dmat, dmamap, &mem, amd_bo_load_cb,
+		    &load, BUS_DMA_NOWAIT);
+	}
 	if (err != 0 || load.error != 0 || load.npages != npages) {
-		bus_dmamem_free(dmat, kva, dmamap);
+		if (err == 0 && load.error == 0)
+			bus_dmamap_unload(dmat, dmamap);
+		bus_dmamap_destroy(dmat, dmamap);
 		bus_dma_tag_destroy(dmat);
-		bo->kva = NULL;
 		bo->dmat = NULL;
+		for (int i = 0; i < npages; i++) {
+			bo->sys_pages[i]->oflags = VPO_UNMANAGED;
+			if (vm_page_unwire_noq(bo->sys_pages[i]))
+				vm_page_free(bo->sys_pages[i]);
+		}
+		free(bo->sys_pages, M_DEVBUF);
+		bo->sys_pages = NULL;
 		free(bo->pages, M_DEVBUF);
 		bo->pages = NULL;
-		return (err != 0 ? err : EIO);
+		return (err != 0 ? err : (load.error != 0 ? load.error : EIO));
 	}
+	bo->dmamap_loaded = 1;
 	bo->npages = load.npages;
 
 	mtx_lock(&sc->lock);
@@ -221,9 +306,42 @@ amd_bo_backing_free(struct atrium_amd_bo *bo)
 	mtx_lock(&sc->lock);
 	sc->bo_count--;
 	mtx_unlock(&sc->lock);
+	if (bo->vram_fict_start < bo->vram_fict_end) {
+		vm_phys_fictitious_unreg_range(bo->vram_fict_start,
+		    bo->vram_fict_end);
+		bo->vram_fict_start = 0;
+		bo->vram_fict_end = 0;
+	}
 	if (bo->vram && bo->pages != NULL)
 		amd_vram_free(sc, bo->pages[0], (uint64_t)bo->npages * PAGE_SIZE);
-	if (bo->kva != NULL) {
+	if (bo->sys_pages != NULL) {
+		if (bo->dmamap_loaded) {
+			bus_dmamap_unload(bo->dmat, bo->dmamap);
+			bo->dmamap_loaded = 0;
+		}
+		if (bo->dmat != NULL) {
+			bus_dmamap_destroy(bo->dmat, bo->dmamap);
+			bus_dma_tag_destroy(bo->dmat);
+			bo->dmat = NULL;
+		}
+		for (int i = 0; i < bo->npages; i++) {
+			vm_page_t m = bo->sys_pages[i];
+
+			if (m == NULL)
+				continue;
+			if (m->object != NULL || pmap_page_is_mapped(m)) {
+				device_printf(sc->dev,
+				    "bo: page %d still mapped at free; leaking\n",
+				    i);
+				continue;
+			}
+			m->oflags = VPO_UNMANAGED;
+			if (vm_page_unwire_noq(m))
+				vm_page_free(m);
+		}
+		free(bo->sys_pages, M_DEVBUF);
+		bo->sys_pages = NULL;
+	} else if (bo->kva != NULL) {
 		bus_dmamap_unload(bo->dmat, bo->dmamap);
 		bus_dmamem_free(bo->dmat, bo->kva, bo->dmamap);
 		bo->kva = NULL;
@@ -234,4 +352,144 @@ amd_bo_backing_free(struct atrium_amd_bo *bo)
 	}
 	free(bo->pages, M_DEVBUF);	/* free(NULL) is a no-op */
 	bo->pages = NULL;
+}
+
+int
+amd_bo_xfer_user(struct atrium_amd_bo *bo, uint64_t offset, uint64_t user_ptr,
+    uint64_t len, int write)
+{
+	uint64_t done = 0;
+
+	if (bo->vram || bo->sys_pages == NULL)
+		return (EINVAL);
+	if (write && atomic_load_acq_int(&bo->sealed) != 0)
+		return (EPERM);
+	if (offset > bo->size || len > bo->size - offset)
+		return (EINVAL);
+	while (done < len) {
+		uint64_t pos = offset + done;
+		int pidx = (int)(pos >> PAGE_SHIFT);
+		size_t pgoff = (size_t)(pos & PAGE_MASK);
+		size_t chunk = (size_t)MIN(len - done, PAGE_SIZE - pgoff);
+		char *kva = (char *)VM_PAGE_TO_DMAP(bo->sys_pages[pidx]) + pgoff;
+		int err;
+
+		if (write)
+			err = copyin((const void *)(uintptr_t)(user_ptr + done),
+			    kva, chunk);
+		else
+			err = copyout(kva, (void *)(uintptr_t)(user_ptr + done),
+			    chunk);
+		if (err != 0)
+			return (err);
+		done += chunk;
+	}
+	return (0);
+}
+
+static int
+amd_bo_pg_ctor(void *handle, vm_ooffset_t size __unused,
+    vm_prot_t prot __unused, vm_ooffset_t foff __unused,
+    struct ucred *cred __unused, u_short *color)
+{
+	amd_rs_bo_ref(handle);
+	*color = 0;
+	return (0);
+}
+
+static void
+amd_bo_pg_dtor(void *handle)
+{
+	amd_rs_bo_unref(handle);
+}
+
+static int
+amd_bo_pg_fault(vm_object_t obj, vm_ooffset_t offset, int prot, vm_page_t *mres)
+{
+	struct atrium_amd_bo *bo = obj->handle;
+	vm_pindex_t pidx;
+	vm_page_t page;
+
+	if (atomic_load_acq_int(&bo->sealed) != 0 &&
+	    (prot & VM_PROT_WRITE) != 0)
+		return (VM_PAGER_ERROR);
+	pidx = OFF_TO_IDX(offset);
+	if (offset < 0 || pidx >= (vm_pindex_t)bo->npages)
+		return (VM_PAGER_ERROR);
+	if (bo->vram) {
+		if (bo->vram_fict_start == 0)
+			return (VM_PAGER_ERROR);
+		page = PHYS_TO_VM_PAGE(bo->vram_fict_start + (vm_paddr_t)offset);
+		if (page == NULL || (page->flags & PG_FICTITIOUS) == 0)
+			return (VM_PAGER_ERROR);
+	} else {
+		if (bo->sys_pages == NULL)
+			return (VM_PAGER_ERROR);
+		page = bo->sys_pages[pidx];
+	}
+	if (page == NULL || page->object != NULL)
+		return (VM_PAGER_ERROR);
+	vm_page_busy_acquire(page, 0);
+	vm_page_valid(page);
+	if (*mres != NULL)
+		vm_page_replace(page, obj, pidx, *mres);
+	else if (vm_page_insert(page, obj, pidx) != 0) {
+		vm_page_xunbusy(page);
+		return (VM_PAGER_ERROR);
+	}
+	*mres = page;
+	return (VM_PAGER_OK);
+}
+
+static struct cdev_pager_ops amd_bo_pager_ops = {
+	.cdev_pg_ctor = amd_bo_pg_ctor,
+	.cdev_pg_dtor = amd_bo_pg_dtor,
+	.cdev_pg_fault = amd_bo_pg_fault,
+};
+
+void
+amd_bo_seal_revoke_writes(struct atrium_amd_bo *bo)
+{
+	vm_object_t obj;
+
+	atomic_store_rel_int(&bo->sealed, 1);
+	obj = cdev_pager_lookup(bo);
+	if (obj != NULL) {
+		cdev_mgtdev_pager_free_pages(obj);
+		vm_object_deallocate(obj);
+	}
+}
+
+int
+amd_rs_bo_mmap(struct atrium_amd_bo *bo, vm_map_t map, vm_offset_t *addr,
+    vm_size_t size, vm_prot_t prot, vm_prot_t cap_maxprot, int flags,
+    vm_ooffset_t foff, struct thread *td)
+{
+	vm_prot_t maxprot;
+	vm_object_t obj;
+	uint64_t bo_bytes;
+	int err;
+
+	if (!bo->cpu_access)
+		return (ENODEV);
+	maxprot = VM_PROT_READ;
+	if (atomic_load_acq_int(&bo->sealed) == 0)
+		maxprot |= VM_PROT_WRITE;
+	maxprot &= cap_maxprot;
+	if ((flags & MAP_SHARED) == 0 || (prot & ~maxprot) != 0)
+		return (EACCES);
+	bo_bytes = (uint64_t)bo->npages * PAGE_SIZE;
+	if (foff < 0 || size == 0 || (foff & PAGE_MASK) != 0 ||
+	    (size & PAGE_MASK) != 0 || (uint64_t)foff > bo_bytes ||
+	    (uint64_t)size > bo_bytes - (uint64_t)foff)
+		return (EINVAL);
+	obj = cdev_pager_allocate(bo, OBJT_MGTDEVICE, &amd_bo_pager_ops,
+	    (vm_ooffset_t)bo_bytes, maxprot, 0, td->td_ucred);
+	if (obj == NULL)
+		return (ENOMEM);
+	err = vm_mmap_object(map, addr, size, prot, maxprot, flags, obj, foff,
+	    FALSE, td);
+	if (err != 0)
+		vm_object_deallocate(obj);
+	return (err);
 }

@@ -12,6 +12,7 @@
 #include <sys/priv.h>
 #include <sys/proc.h>
 #include <sys/ucred.h>
+#include <sys/jail.h>
 #include <sys/mman.h>
 
 #include <vm/vm.h>
@@ -76,6 +77,12 @@ uint32_t
 amd_rs_cur_ruid(void)
 {
 	return (curthread->td_ucred->cr_ruid);
+}
+
+uint32_t
+amd_rs_cur_jail_id(void)
+{
+	return ((uint32_t)curthread->td_ucred->cr_prison->pr_id);
 }
 
 uint64_t

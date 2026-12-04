@@ -19,6 +19,7 @@ struct atrium_amd_softc *amd_rs_cdev_softc(struct cdev *cdev);
  * thread's real uid, the cap in bytes for VRAM (vram != 0) or System BOs, and
  * the refusal counter. */
 uint32_t amd_rs_cur_ruid(void);
+uint32_t amd_rs_cur_jail_id(void);
 uint64_t amd_rs_quota_limit(struct atrium_amd_softc *sc, int vram);
 uint64_t amd_rs_queue_limit(struct atrium_amd_softc *sc);
 int	amd_rs_gfx_queues(struct atrium_amd_softc *sc);
@@ -85,10 +86,21 @@ int	amd_rs_is_si(struct atrium_amd_softc *sc);
 int	amd_rs_mmap_object(vm_map_t map, vm_offset_t *addr, vm_size_t size,
 	    vm_prot_t prot, vm_prot_t cap_maxprot, int flags, vm_object_t obj,
 	    vm_ooffset_t foff, struct thread *td);
+int	amd_rs_bo_mmap(struct atrium_amd_bo *bo, vm_map_t map,
+	    vm_offset_t *addr, vm_size_t size, vm_prot_t prot,
+	    vm_prot_t cap_maxprot, int flags, vm_ooffset_t foff,
+	    struct thread *td);
+int	amd_bo_xfer_user(struct atrium_amd_bo *bo, uint64_t offset,
+	    uint64_t user_ptr, uint64_t len, int write);
+void	amd_bo_seal_revoke_writes(struct atrium_amd_bo *bo);
 int	amd_si_uq_destroy(struct atrium_amd_softc *sc, int slot);
 int	amd_si_uq_submit(struct atrium_amd_softc *sc, int slot, uint64_t ib,
 	    uint32_t ib_dw, struct atrium_amd_syncobj *so, uint64_t value,
 	    uint64_t *seqno);
+int	amd_si_uq_submit_multi(struct atrium_amd_softc *sc, int slot,
+	    uint64_t ib, uint32_t ib_dw,
+	    struct atrium_amd_syncobj *const *sos, const uint64_t *values,
+	    uint32_t n_out, uint64_t *seqno);
 void	amd_si_uq_scrub(struct atrium_amd_softc *sc,
 	    struct atrium_amd_syncobj *so);
 uint64_t amd_si_uq_vmids(struct atrium_amd_softc *sc);

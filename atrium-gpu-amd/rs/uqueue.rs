@@ -195,12 +195,18 @@ fn create(vm_fp: *mut file, a: &mut sys::atrium_gpu_queue_create) -> Result<()> 
         return Err(EINVAL); // one class (NORMAL) until the priority mapping lands
     }
     let user = a.flags & user_mode != 0;
-    if user {
-        // Interim: the ring is the client's, so only a client trusted with the hardware.
-        check(unsafe { sys::amd_rs_priv_driver() })?;
-    }
     // SAFETY: the kernel holds vm_fp for the duration of its fo_ioctl.
     let vm = unsafe { FileRef::<Vm>::from_file(vm_fp)? };
+    if user {
+        let allowed = if vm.minted {
+            vm.allow_user_queues
+        } else {
+            unsafe { sys::amd_rs_priv_driver() == 0 }
+        };
+        if !allowed {
+            return Err(EPERM);
+        }
+    }
     let dev = vm.dev();
     let si = unsafe { sys::amd_rs_is_si(dev.raw()) } != 0;
     // GFX queues: kernel mode on both (gpusim's GFX queue; silicon's MES gfx user queues,
@@ -208,8 +214,8 @@ fn create(vm_fp: *mut file, a: &mut sys::atrium_gpu_queue_create) -> Result<()> 
     if gfx && (user || (si && unsafe { sys::amd_rs_gfx_queues(dev.raw()) } == 0)) {
         return Err(EINVAL);
     }
-    // One live queue more for the calling uid (quota.rs); given back when the queue goes.
-    let charge = dev.state().quotas.charge_queue(dev)?;
+    // One live queue more for the VM's quota account (quota.rs); given back when the queue goes.
+    let charge = dev.state().quotas.charge_queue_for(dev, vm.account)?;
     let charged = ChargeGuard { dev, charge: Some(charge) };
     let map = if user { Some(user_map(dev)?) } else { None };
     let pages = map.as_ref().map(|m| (m.handle().ram.kva(), m.handle().ram.pa()));
@@ -315,20 +321,47 @@ impl Queue {
 
     /// QUEUE_SUBMIT.
     fn submit(&self, a: &mut sys::atrium_gpu_queue_submit) -> Result<()> {
+        const MAX_DEPS: usize = 16;
         if a.struct_size as usize != size_of::<sys::atrium_gpu_queue_submit>() || a.flags != 0 || a._pad2 != 0 {
             return Err(EINVAL);
         }
-        if a.in_dep_count != 0 || a.out_dep_count > 1 {
-            return Err(EOPNOTSUPP); // waits and multiple signals come with the scheduler
+        if a.in_dep_count as usize > MAX_DEPS || a.out_dep_count as usize > MAX_DEPS {
+            return Err(EINVAL);
         }
         if a.blob_size == 0 || a.blob_size % 4 != 0 || a.blob_size / 4 > IB_MAX_DW || a.blob_va & 3 != 0 {
             return Err(EINVAL);
         }
-        // The IB's VA is the client's own: anything it names that is not bound faults in its
-        // own VM, never another's.
-        let out = if a.out_dep_count == 1 {
-            let pt: sys::atrium_gpu_syncobj_point =
-                UserSlice::new(a.out_dep_ptr, size_of::<sys::atrium_gpu_syncobj_point>()).read_obj()?;
+        let n_in = a.in_dep_count as usize;
+        for i in 0..n_in {
+            let off = i * size_of::<sys::atrium_gpu_syncobj_point>();
+            let pt: sys::atrium_gpu_syncobj_point = UserSlice::new(
+                a.in_dep_ptr.checked_add(off as u64).ok_or(EINVAL)?,
+                size_of::<sys::atrium_gpu_syncobj_point>(),
+            )
+            .read_obj()?;
+            if pt._pad != 0 {
+                return Err(EINVAL);
+            }
+            let so = FileRef::<SyncObj>::get(pt.syncobj_fd)?;
+            if so.dev().raw() != self.dev.raw() {
+                return Err(EXDEV);
+            }
+            let r = so.wait(pt.value, 10_000);
+            if r != 0 {
+                return Err(ErrCode::from(r));
+            }
+        }
+        let n_out = a.out_dep_count as usize;
+        let mut out_sos: [Option<FileRef<SyncObj>>; MAX_DEPS] = [const { None }; MAX_DEPS];
+        let mut out_ptrs = [core::ptr::null_mut(); MAX_DEPS];
+        let mut out_vals = [0u64; MAX_DEPS];
+        for i in 0..n_out {
+            let off = i * size_of::<sys::atrium_gpu_syncobj_point>();
+            let pt: sys::atrium_gpu_syncobj_point = UserSlice::new(
+                a.out_dep_ptr.checked_add(off as u64).ok_or(EINVAL)?,
+                size_of::<sys::atrium_gpu_syncobj_point>(),
+            )
+            .read_obj()?;
             if pt._pad != 0 {
                 return Err(EINVAL);
             }
@@ -337,19 +370,20 @@ impl Queue {
             if so.dev().raw() != self.dev.raw() {
                 return Err(EXDEV);
             }
-            Some((so, pt.value))
-        } else {
-            None
-        };
-        let (so, value) = match &out {
-            Some((so, v)) => (so.as_c(), *v),
-            None => (core::ptr::null_mut(), 0),
-        };
-        // The backend records the completion before the EOP can retire it (sc->lock), so the
-        // syncobj reference can go when this returns: its close scrubs the entry.
+            out_ptrs[i] = so.as_c();
+            out_vals[i] = pt.value;
+            out_sos[i] = Some(so);
+        }
         let dw = (a.blob_size / 4) as u32;
         if self.slot == SIM_SLOT {
-            // The blob is the ring (gpusim). No client: no user-mode queue owner to match.
+            if n_out > 1 {
+                return Err(EOPNOTSUPP);
+            }
+            let (so, value) = if n_out == 1 {
+                (out_ptrs[0], out_vals[0])
+            } else {
+                (core::ptr::null_mut(), 0)
+            };
             self.dev.submit(
                 core::ptr::null_mut(),
                 a.blob_va,
@@ -363,7 +397,9 @@ impl Queue {
             a.out_seqno = self.sim_seq.fetch_add(1, Ordering::Relaxed) + 1;
             return Ok(());
         }
-        a.out_seqno = self.dev.uq_submit(self.slot, a.blob_va, dw, so, value)?;
+        a.out_seqno = self
+            .dev
+            .uq_submit_multi(self.slot, a.blob_va, dw, &out_ptrs[..n_out], &out_vals[..n_out])?;
         Ok(())
     }
 }

@@ -77,7 +77,7 @@
 #define IH_SRC_CP_PRIV_REG	0xb8u
 #define IH_SRC_CP_PRIV_INSTR	0xb9u
 #define SI_KCQ_DOORBELL		(0x03u << 1)	/* mes12.c KCQ_DOORBELL */
-#define SI_UQ_VA		0x200000000ull	/* above the BO window */
+#define SI_UQ_VA		0x2000000000ull	/* above the 64 GiB BO window */
 #define SI_UQ_VA_STRIDE		0x20000ull	/* gfx: + shadow, CSA (7a) */
 #define SI_SCRUB_TIMEOUT_MS	2000	/* one fill of AMD_KQ_FILL_MAX */
 #define SI_UNROUTED_KEEP	4	/* distinct unrouted EOP values kept */
@@ -1339,12 +1339,25 @@ amd_si_uq_submit(struct atrium_amd_softc *sc, int slot, uint64_t ib,
     uint32_t ib_dw, struct atrium_amd_syncobj *so, uint64_t value,
     uint64_t *seqno)
 {
+	if (so == NULL)
+		return (amd_si_uq_submit_multi(sc, slot, ib, ib_dw, NULL, NULL,
+		    0, seqno));
+	return (amd_si_uq_submit_multi(sc, slot, ib, ib_dw, &so, &value, 1,
+	    seqno));
+}
+
+int
+amd_si_uq_submit_multi(struct atrium_amd_softc *sc, int slot, uint64_t ib,
+    uint32_t ib_dw, struct atrium_amd_syncobj *const *sos,
+    const uint64_t *values, uint32_t n_out, uint64_t *seqno)
+{
 	struct amd_si_client *c = sc->si_client;
 	struct si_uq *u;
-	uint32_t seq;
+	uint32_t i, seq;
 	int err;
 
-	if (c == NULL || slot < 0 || slot >= AMD_UQ_SLOTS)
+	if (c == NULL || slot < 0 || slot >= AMD_UQ_SLOTS ||
+	    n_out > ATRIUM_AMD_MAX_PENDING)
 		return (EINVAL);
 	u = &c->uq[slot];
 	mtx_lock(&sc->lock);
@@ -1354,20 +1367,26 @@ amd_si_uq_submit(struct atrium_amd_softc *sc, int slot, uint64_t ib,
 		err = EOPNOTSUPP;		/* the client rings it itself */
 	else if (u->dead || !amd_si_usable(sc))
 		err = EIO;
-	else if (so != NULL && u->n >= ATRIUM_AMD_MAX_PENDING &&
-	    si_uq_retire(c, slot) == 0)
+	else if (n_out > 0 && u->n + n_out > ATRIUM_AMD_MAX_PENDING &&
+	    (si_uq_retire(c, slot) == 0 ||
+	    u->n + n_out > ATRIUM_AMD_MAX_PENDING))
 		err = EBUSY;
 	else if ((err = amd_mes12_uq_submit(u->hw, ib, ib_dw, &seq)) == 0) {
 		u->submits++;
 		*seqno = u->submits;
-		if (so != NULL) {
+		if (n_out > 0) {
 			if (u->n == 0) {
 				u->prog_fence = amd_mes12_uq_fence(u->hw);
 				u->prog_tick = ticks;
 			}
-			u->owed[(u->head + u->n) % ATRIUM_AMD_MAX_PENDING] =
-			    (struct si_uq_owed){ so, value, seq };
-			u->n++;
+			for (i = 0; i < n_out; i++) {
+				u->owed[(u->head + u->n) %
+				    ATRIUM_AMD_MAX_PENDING] =
+				    (struct si_uq_owed){
+					sos[i], values[i], seq
+				    };
+				u->n++;
+			}
 			if (!callout_pending(&c->uq_poll))
 				callout_reset(&c->uq_poll, hz / 20,
 				    si_uq_poll, c);
@@ -1648,21 +1667,22 @@ si_map_page(struct atrium_amd_vm *vm, uint64_t va, vm_paddr_t phys, int vram,
 		prot |= AMD_VM_VRAM;
 	}
 	err = amd_gmc12_vm_map(vm->hw12, va, phys, prot);
-	/* A walk may have cached the invalid entry this replaces. */
-	if (err == 0)
-		err = si_vm_flush(c, vm->vmid);
 	return (err);
 }
 
 static void
 si_unmap_page(struct atrium_amd_vm *vm, uint64_t va)
 {
+	if (vm->hw12 != NULL)
+		(void)amd_gmc12_vm_unmap(vm->hw12, va);
+}
+
+static void
+si_vm_flush_op(struct atrium_amd_vm *vm)
+{
 	struct amd_si_client *c = vm->sc->si_client;
 
-	if (vm->hw12 == NULL || amd_gmc12_vm_unmap(vm->hw12, va) != 0)
-		return;
-	/* Before the page can be freed: no stale translation survives. */
-	if (amd_si_usable(vm->sc))
+	if (vm->hw12 != NULL && c != NULL && amd_si_usable(vm->sc))
 		(void)si_vm_flush(c, vm->vmid);
 }
 
@@ -1681,7 +1701,7 @@ si_get_caps(struct atrium_amd_softc *sc, struct atrium_gpu_backend_caps *c)
 	c->features = ATRIUM_GPU_FEAT_COMPUTE | ATRIUM_GPU_FEAT_SYNCOBJ |
 	    ATRIUM_GPU_FEAT_VM_BIND;
 	c->va_base = ATRIUM_AMD_BO_VA_BASE;
-	c->va_size = (uint64_t)ATRIUM_AMD_VM_MAX_BO * PAGE_SIZE;
+	c->va_size = 64ull << 30;	/* 64 GiB 4-level GPUVM BO window */
 	c->va_align = PAGE_SIZE;
 	/* The device heap: the allocator's range (5d), if it is up. */
 	c->vram_bytes = sc->vram.inited ? sc->vram.total : 0;
@@ -1700,6 +1720,7 @@ const struct atrium_gpu_backend_ops amd_si_backend = {
 	.bo_free = amd_bo_backing_free,
 	.map_page = si_map_page,
 	.unmap_page = si_unmap_page,
+	.vm_flush = si_vm_flush_op,
 	.submit = amd_hwq_submit,
 	.export_scanout = amd_export_scanout,
 	.bo_fget = amd_bo_fget,

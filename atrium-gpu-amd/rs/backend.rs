@@ -84,6 +84,35 @@ impl Dev {
         unsafe { (self.ops().unmap_page.unwrap())(vm, va) }
     }
 
+    pub fn vm_flush(self, vm: *mut sys::atrium_amd_vm) {
+        if let Some(f) = self.ops().vm_flush {
+            unsafe { f(vm) }
+        }
+    }
+
+    pub fn bo_xfer_user(self, bo: *mut sys::atrium_amd_bo, offset: u64, user_ptr: u64, len: u64, write: bool) -> Result<()> {
+        check(unsafe { sys::amd_bo_xfer_user(bo, offset, user_ptr, len, write as c_int) })
+    }
+
+    pub fn bo_seal_revoke_writes(self, bo: *mut sys::atrium_amd_bo) {
+        unsafe { sys::amd_bo_seal_revoke_writes(bo) }
+    }
+
+    pub unsafe fn bo_mmap(
+        self,
+        bo: *mut sys::atrium_amd_bo,
+        map: kpi::bindings::vm_map_t,
+        addr: *mut kpi::bindings::vm_offset_t,
+        size: kpi::bindings::vm_size_t,
+        prot: kpi::bindings::vm_prot_t,
+        cap_maxprot: kpi::bindings::vm_prot_t,
+        flags: c_int,
+        foff: kpi::bindings::vm_ooffset_t,
+        td: *mut kpi::bindings::thread,
+    ) -> c_int {
+        unsafe { sys::amd_rs_bo_mmap(bo, map, addr, size, prot, cap_maxprot, flags, foff, td) }
+    }
+
     // --- buffer objects ---
 
     /// Allocate the backing store into `bo` (self-cleaning on failure).
@@ -350,6 +379,30 @@ impl Dev {
         Ok(seqno)
     }
 
+    pub fn uq_submit_multi(
+        self,
+        slot: c_int,
+        ib: u64,
+        ib_dw: u32,
+        sos: &[*mut sys::atrium_amd_syncobj],
+        values: &[u64],
+    ) -> Result<u64> {
+        let mut seqno = 0u64;
+        check(unsafe {
+            sys::amd_si_uq_submit_multi(
+                self.0,
+                slot,
+                ib,
+                ib_dw,
+                sos.as_ptr(),
+                values.as_ptr(),
+                sos.len() as u32,
+                &mut seqno,
+            )
+        })?;
+        Ok(seqno)
+    }
+
     /// The free rule: preempt every user queue of the VMs in `mask` (`vm_bit`s) once.
     /// Returns the bits whose queues could not be (a BO of theirs waits for them to go).
     /// Sleeps (MES round trips).
@@ -373,6 +426,10 @@ impl Dev {
     /// The calling thread's real uid: what its BOs are charged to (quota.rs).
     pub fn cur_ruid(self) -> u32 {
         unsafe { sys::amd_rs_cur_ruid() }
+    }
+
+    pub fn cur_jail_id(self) -> i32 {
+        unsafe { sys::amd_rs_cur_jail_id() as i32 }
     }
 
     /// The per-uid cap in bytes, for VRAM or for System BOs.

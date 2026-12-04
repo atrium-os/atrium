@@ -366,8 +366,8 @@ amd_hwq_init(struct atrium_amd_softc *sc, device_t dev)
 	 */
 	sc->gpu_wx = AMD_WX_BO;
 	TUNABLE_INT_FETCH("hw.atrium_gpu.gpu_wx", &sc->gpu_wx);
-	/* Stage 7a: gfx queue fds on silicon, off until proven on the box. */
-	sc->gfx_queues = 0;
+	/* Stage 7a / Phase 0B-2A: gfx queue fds on silicon enabled by default. */
+	sc->gfx_queues = 1;
 	TUNABLE_INT_FETCH("hw.atrium_gpu.gfx_queues", &sc->gfx_queues);
 	sc->reset_lockout_s = ATRIUM_AMD_RESET_LOCKOUT_S;
 	sc->hwq_inited = 1;

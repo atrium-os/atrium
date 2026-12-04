@@ -70,6 +70,7 @@ amd_vram_probe_bar(struct atrium_amd_softc *sc)
 	r = bus_alloc_resource_any(sc->dev, SYS_RES_MEMORY, &rid, 0);
 	if (r == NULL)
 		return (0);
+	sc->vram.bar_pa = rman_get_start(r);
 	size = rman_get_size(r);
 	bus_release_resource(sc->dev, SYS_RES_MEMORY, rid, r);
 	return (size);

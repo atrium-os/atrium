@@ -48,6 +48,7 @@ struct atrium_gpu_cap_record {
 #define ATRIUM_GPU_CAP_ABI_VERSION	1	/* data: u32 major, u32 minor */
 #define ATRIUM_GPU_CAP_VENDOR		2	/* data: NUL-terminated string */
 #define ATRIUM_GPU_CAP_HEAPS		3	/* data: struct atrium_gpu_heap_info[] */
+#define ATRIUM_GPU_CAP_QUEUE_FAMILIES	4	/* data: struct atrium_gpu_queue_family_info[] */
 #define ATRIUM_GPU_CAP_ADDRESS_SPACE	5	/* data: struct atrium_gpu_cap_address_space */
 #define ATRIUM_GPU_CAP_BIND_FEATURES	9	/* data: u64 ATRIUM_GPU_BIND_FEAT_* */
 #define ATRIUM_GPU_CAP_ISA		18	/* data: struct atrium_gpu_isa_info */
@@ -93,6 +94,17 @@ struct atrium_gpu_heap_info {
 	uint64_t	size;	/* bytes; 0 = host-bounded (System) */
 };
 
+#define ATRIUM_GPU_QFAM_USER_MODE	0x1u	/* supports QUEUE_FLAG_USER_MODE */
+#define ATRIUM_GPU_QFAM_TIMESTAMPS	0x2u
+#define ATRIUM_GPU_QFAM_PREEMPT_MID	0x4u	/* mid-command preemption */
+
+struct atrium_gpu_queue_family_info {
+	uint32_t	family_id;	/* ATRIUM_GPU_QUEUE_FAMILY_* */
+	uint32_t	engine;		/* ATRIUM_GPU_ENGINE_* */
+	uint32_t	flags;		/* ATRIUM_GPU_QFAM_* */
+	uint32_t	priority_levels;
+};
+
 #define ATRIUM_GPU_FEAT_GRAPHICS	(1u << 0)
 #define ATRIUM_GPU_FEAT_COMPUTE		(1u << 1)
 #define ATRIUM_GPU_FEAT_USER_QUEUES	(1u << 2)	/* mmap'd doorbell submit */
@@ -116,10 +128,12 @@ struct atrium_gpu_bo_alloc {
 	uint32_t	flags;		/* in:  ATRIUM_GPU_BO_* placement */
 };
 #define ATRIUM_GPU_BO_VRAM	0x1	/* place in device VRAM (else System/GTT).
-					 * VRAM BOs are GPU-only (no CPU map) —
-					 * populate them with a GPU copy from a
-					 * System staging BO, and re-upload after a
-					 * GPU reset (reset loses VRAM). */
+					 * Without CPU_ACCESS VRAM BOs are GPU-only
+					 * — populate via GPU copy from System, and
+					 * re-upload after a GPU reset (reset loses
+					 * VRAM). */
+#define ATRIUM_GPU_BO_CPU_ACCESS 0x2u	/* request CPU mmap access (required on
+					 * VRAM BOs to mmap through BAR0). */
 
 /*
  * 'A',27 (BO_EXPORT_SCANOUT) is retired (GPU ABI v2.1 §7): it turned a BO into a
@@ -396,5 +410,96 @@ struct atrium_gpu_powergate {
 #define ATRIUM_GPU_IOC_POWERGATE	_IOWR('A', 26, struct atrium_gpu_powergate)
 #define ATRIUM_GPU_IOC_VM_BIND2		_IOWR('A', 27, struct atrium_gpu_vm_bind2)
 #define ATRIUM_GPU_IOC_VM_UNBIND	_IOW('A', 28, struct atrium_gpu_vm_unbind)
+
+/*
+ * ABI v2.3 minted client profile, per-jail quotas, BO mmap/query/seal/share.
+ */
+struct atrium_gpu_quota {
+	uint64_t	vram_bytes;
+	uint64_t	system_bytes;
+	uint64_t	va_bytes;
+	uint32_t	max_vms;
+	uint32_t	max_queues;
+	uint32_t	max_syncobjs;
+	uint32_t	max_inflight;
+};
+
+#define ATRIUM_GPU_CLIENT_ALLOW_USER_QUEUES	0x1u
+#define ATRIUM_GPU_CLIENT_ALLOW_PERF		0x2u
+
+struct atrium_gpu_client_open {			/* on control_fd */
+	uint32_t	struct_size;
+	uint32_t	flags;			/* ATRIUM_GPU_CLIENT_* */
+	int32_t		jail_id;		/* 0 = caller's jail */
+	uint32_t	sched_weight;		/* 0 = default */
+	struct atrium_gpu_quota quota;		/* 0 = device default */
+	int32_t		out_device_fd;
+	uint32_t	_pad;
+};
+
+struct atrium_gpu_set_quota {			/* on control_fd */
+	uint32_t	struct_size;
+	int32_t		jail_id;
+	struct atrium_gpu_quota quota;
+};
+
+struct atrium_gpu_query_usage {			/* device_fd: own jail; ctl: any */
+	uint32_t	struct_size;
+	int32_t		jail_id;		/* ignored on device_fd */
+	struct atrium_gpu_quota out_used;
+	struct atrium_gpu_quota out_limit;
+};
+
+struct atrium_gpu_bo_mmap_info {		/* on bo_fd */
+	uint32_t	struct_size;
+	uint32_t	_reserved;
+	uint64_t	out_offset;		/* mmap(bo_fd, ..., offset) */
+	uint64_t	out_size;
+};
+
+#define ATRIUM_GPU_BOQ_SEALED		0x1u
+#define ATRIUM_GPU_BOQ_LOST		0x2u
+#define ATRIUM_GPU_BOQ_SCANOUT		0x4u
+#define ATRIUM_GPU_BOQ_CPU_ACCESS	0x8u
+#define ATRIUM_GPU_BOQ_IMPORTED		0x10u
+
+struct atrium_gpu_bo_query {			/* on bo_fd */
+	uint32_t	struct_size;
+	uint32_t	_reserved;
+	uint64_t	out_size;
+	uint32_t	out_heap_index;		/* ATRIUM_GPU_HEAP_* */
+	uint32_t	out_flags;		/* ATRIUM_GPU_BOQ_* */
+};
+
+struct atrium_gpu_bo_seal {			/* on bo_fd */
+	uint32_t	struct_size;
+	uint32_t	flags;			/* must be 0 */
+	int32_t		wait_syncobj_fd;	/* -1 = seal now */
+	uint32_t	_pad;
+	uint64_t	wait_value;
+};
+
+struct atrium_gpu_bo_export_share {		/* on bo_fd */
+	uint32_t	struct_size;
+	uint32_t	flags;			/* must be 0 */
+	int32_t		out_share_fd;
+	uint32_t	_pad;
+};
+
+struct atrium_gpu_bo_import_share {		/* on device_fd */
+	uint32_t	struct_size;
+	uint32_t	flags;			/* must be 0 */
+	int32_t		share_fd;
+	int32_t		out_bo_fd;
+};
+
+#define ATRIUM_GPU_IOC_CLIENT_OPEN	_IOWR('A', 65, struct atrium_gpu_client_open)
+#define ATRIUM_GPU_IOC_SET_QUOTA	_IOW('A', 66, struct atrium_gpu_set_quota)
+#define ATRIUM_GPU_IOC_QUERY_USAGE	_IOWR('A', 67, struct atrium_gpu_query_usage)
+#define ATRIUM_GPU_IOC_BO_MMAP_INFO	_IOWR('A', 71, struct atrium_gpu_bo_mmap_info)
+#define ATRIUM_GPU_IOC_BO_QUERY		_IOWR('A', 72, struct atrium_gpu_bo_query)
+#define ATRIUM_GPU_IOC_BO_SEAL		_IOW('A', 75, struct atrium_gpu_bo_seal)
+#define ATRIUM_GPU_IOC_BO_EXPORT_SHARE	_IOWR('A', 76, struct atrium_gpu_bo_export_share)
+#define ATRIUM_GPU_IOC_BO_IMPORT_SHARE	_IOWR('A', 77, struct atrium_gpu_bo_import_share)
 
 #endif /* _ATRIUM_GPU_AMD_ABI_H_ */

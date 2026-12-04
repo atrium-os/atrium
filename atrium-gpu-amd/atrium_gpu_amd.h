@@ -476,10 +476,12 @@ struct atrium_gpu_backend_ops {
 	int	(*bo_alloc)(struct atrium_amd_softc *sc, struct atrium_amd_bo *bo,
 		    uint64_t size, uint32_t flags);
 	void	(*bo_free)(struct atrium_amd_bo *bo);
-	/* Map / unmap one page of a BO into a VM at a GPU-VA (amd: a GPUVM PTE). */
+	/* Map / unmap one page of a BO into a VM at a GPU-VA (amd: a GPUVM PTE).
+	 * vm_flush (optional) invalidates the VM's TLBs after a batch. */
 	int	(*map_page)(struct atrium_amd_vm *vm, uint64_t va,
 		    vm_paddr_t phys, int vram, u_int prot);	/* AMD_VM_WRITE|EXEC */
 	void	(*unmap_page)(struct atrium_amd_vm *vm, uint64_t va);
+	void	(*vm_flush)(struct atrium_amd_vm *vm);
 	/* Submit a prepared ring on an engine in a VM (amd: PM4 ring + doorbell,
 	 * under the queue's lock; EBUSY if another client owns the queue or
 	 * another VM's work on it does not drain). The front-end has checked
@@ -589,7 +591,7 @@ struct atrium_amd_vm {
  * 64 Ki pages = 256 MiB: comfortably above an 8K RGBA scanout (132 MiB) while
  * still refusing a nonsense request outright rather than trying to honour it.
  */
-#define ATRIUM_AMD_BO_MAX_PAGES	(64 * 1024)
+#define ATRIUM_AMD_BO_MAX_PAGES	(512 * 1024)	/* 2 GiB max single BO */
 #define ATRIUM_AMD_BO_MAX_BIND	8	/* VMs a BO can be shared into at once */
 
 /*
@@ -598,12 +600,18 @@ struct atrium_amd_vm {
  */
 struct atrium_amd_bo {
 	struct atrium_amd_softc *sc;
-	void		*kva;		/* CPU mapping (bus_dmamem, page-contiguous) */
+	void		*kva;		/* legacy contiguous mapping, if any */
 	bus_dma_tag_t	 dmat;		/* per-BO DMA tag */
 	bus_dmamap_t	 dmamap;	/* the BO's DMA mapping */
+	vm_page_t	*sys_pages;	/* System BO: scatter-gather vm_page_t[] */
+	vm_paddr_t	 vram_fict_start; /* CPU-visible VRAM BAR0 fictitious range */
+	vm_paddr_t	 vram_fict_end;
+	int		 cpu_access;	/* 1 = CPU-mappable (System or BAR0 VRAM) */
+	int		 dmamap_loaded;	/* 1 = dmamap holds a live mapping */
+	int		 sealed;	/* 1 = sealed read-only after BO_SEAL */
 	int		 npages;	/* pages backing this BO */
 	int		 vram;		/* 1 = VRAM-resident (pages[] are VRAM offsets,
-					 * no kva/dmat); 0 = System/GTT (bus_dma) */
+					 * no sys_pages); 0 = System/GTT (bus_dma) */
 	bus_addr_t	*pages;		/* per-page bus addrs / VRAM offsets;
 					 * npages entries, allocated with the BO */
 	uint64_t	 size;
@@ -628,7 +636,7 @@ struct atrium_amd_syncobj;	/* rs/syncobj.rs; opaque here */
  * doorbell unblocks it, not inline. The syncobj's fo_close scrubs its entries
  * under sc->lock, which serializes against the ISR (no refcount / no ISR free).
  */
-#define ATRIUM_AMD_MAX_PENDING	16	/* signalled submits in flight per queue */
+#define ATRIUM_AMD_MAX_PENDING	256	/* signalled submits in flight per queue */
 /* The completions each queue owes, and its hang clock, are rs/pending.rs
  * (guarded by sc->lock, which the ISR holds). */
 
@@ -766,6 +774,7 @@ struct atrium_amd_vram {
 	uint64_t	 lo;		/* ... starting at this device offset */
 	uint64_t	 device;	/* device VRAM bytes */
 	uint64_t	 visible;	/* CPU-reachable via BAR0: offsets below */
+	vm_paddr_t	 bar_pa;	/* BAR0 physical base address */
 	uint64_t	 used;		/* allocated now */
 	uint64_t	 dirty_bytes;	/* freed, not yet scrubbed (incl. in flight) */
 	TAILQ_HEAD(, amd_vram_dirty) dirty;
@@ -873,6 +882,7 @@ struct amd_vm12 {
 	void	*sys[64];		/* AMD_VM12_4L_SYS tables */
 	vm_paddr_t sys_pa[64];
 	uint64_t *heap;			/* AMD_VM12_4L_HEAP: table FB offsets */
+	u_int	heap_cap;		/* AMD_VM12_4L_HEAP: allocated capacity */
 	struct sx tlock;		/* AMD_VM12_4L_HEAP: table walks */
 	u_int	nullt[4];		/* 4L_HEAP: empty table per level 1-3 */
 };
@@ -880,7 +890,8 @@ struct amd_vm12 {
 #define AMD_VM12_FLAT		1	/* diagnostic: depth 0, 2 MiB */
 #define AMD_VM12_4L_SYS		2	/* diagnostic: tables in system RAM */
 #define AMD_VM12_4L_HEAP	3	/* client VMs: tables from the VRAM allocator */
-#define AMD_VM12_HEAP_TABLES	195	/* 4L_HEAP: tables per VM (window + queue pages + 3 empty) */
+#define AMD_VM12_HEAP_INIT	256	/* 4L_HEAP: initial heap table array slots */
+#define AMD_VM12_HEAP_TABLES	16384	/* 4L_HEAP: max tables per VM (64 GiB VA) */
 #define AMD_VM_READ	0x1u
 #define AMD_VM_WRITE	0x2u
 #define AMD_VM_EXEC	0x4u
@@ -1238,6 +1249,9 @@ void	 amd_bo_backing_free(struct atrium_amd_bo *bo);
 /* amd backend: export a VRAM BO as a {vram_offset, size} scanout handle. */
 int	 amd_export_scanout(struct atrium_amd_bo *bo, uint64_t *vram_offset,
 	    uint64_t *size);
+/* Front-end (Rust, rs/bo.rs): BO refcount helpers for mmap / share objects. */
+void	 amd_rs_bo_ref(void *bo);
+void	 amd_rs_bo_unref(void *bo);
 
 /* vm.c — the backend's GPUVM: VMIDs, page tables, PTEs. The VM fd object is
  * the front-end's (rs/vm.rs). */

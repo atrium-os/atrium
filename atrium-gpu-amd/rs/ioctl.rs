@@ -17,14 +17,16 @@
 
 use crate::backend::Dev;
 use crate::bo::{self, BoFile};
+use crate::quota::AccountKey;
 use crate::syncobj::{self, SyncObj};
 use crate::sys;
 use crate::vm::{self, Vm};
-use core::ffi::{CStr, c_int};
-use kpi::bindings::{self, caddr_t, cdev, thread, u_long, vm_object_t, vm_ooffset_t, vm_size_t};
+use core::ffi::{CStr, c_int, c_void};
+use core::mem::size_of;
+use kpi::bindings::{self, caddr_t, cdev, file, thread, u_long, ucred, vm_object_t, vm_ooffset_t, vm_size_t};
 use kpi::boxed::Box;
 use kpi::cdev::{CdevPriv, set_cdevpriv, with_cdevpriv};
-use kpi::file::FileRef;
+use kpi::file::{self as kfile, FileRef};
 use kpi::kobj::AsCType;
 use kpi::prelude::*;
 use kpi::usercopy::{AsBytes, FromBytes, IoctlData, UserSlice};
@@ -62,6 +64,16 @@ abi_structs! {
     atrium_gpu_queue_submit = 64;
     atrium_gpu_syncobj_point = 16;
     atrium_gpu_queue_map2 = 56;
+    atrium_gpu_queue_family_info = 16;
+    atrium_gpu_quota = 40;
+    atrium_gpu_client_open = 64;
+    atrium_gpu_set_quota = 48;
+    atrium_gpu_query_usage = 88;
+    atrium_gpu_bo_mmap_info = 24;
+    atrium_gpu_bo_query = 24;
+    atrium_gpu_bo_seal = 24;
+    atrium_gpu_bo_export_share = 16;
+    atrium_gpu_bo_import_share = 16;
 }
 
 /// One open of the client node. Queue ownership and doorbell grants (queue.c) are keyed by
@@ -163,15 +175,58 @@ fn with_arg<T: FromBytes + AsBytes>(data: &mut IoctlData<'_>, f: impl FnOnce(&mu
     e
 }
 
-fn client_ioctl(dev: Dev, client: &Client, cmd: u_long, data: &mut IoctlData<'_>) -> c_int {
+/// A minted unprivileged `device_fd` created via `CLIENT_OPEN` on `/dev/atrium-gpuNctl`.
+pub struct ClientFile {
+    dev: Dev,
+    jail_id: i32,
+    allow_user_queues: bool,
+    allow_perf: bool,
+}
+
+unsafe impl Send for ClientFile {}
+unsafe impl Sync for ClientFile {}
+
+kpi::file_ops!(ClientFile, |ops| {
+    ops.fo_ioctl = Some(client_file_ioctl);
+});
+
+enum Caller<'a> {
+    DevNode(&'a Client),
+    Minted(&'a ClientFile),
+}
+
+fn device_ioctl(dev: Dev, caller: Caller<'_>, cmd: u_long, data: &mut IoctlData<'_>) -> c_int {
+    let account = match caller {
+        Caller::DevNode(_) => AccountKey::Uid(dev.cur_ruid()),
+        Caller::Minted(cf) => AccountKey::Jail(cf.jail_id),
+    };
+    let minted_uq = match caller {
+        Caller::DevNode(_) => (false, false),
+        Caller::Minted(cf) => (true, cf.allow_user_queues),
+    };
     match cmd {
         sys::ATRIUM_RS_IOC_VM_CREATE => with_arg(data, |a: &mut sys::atrium_gpu_vm_create| {
-            errno(vm::create_fd(dev).map(|fd| a.out_fd = fd as u32))
+            errno(
+                vm::create_fd_with_profile(dev, account, minted_uq.0, minted_uq.1)
+                    .map(|fd| a.out_fd = fd as u32),
+            )
         }),
 
         sys::ATRIUM_RS_IOC_BO_ALLOC => with_arg(data, |a: &mut sys::atrium_gpu_bo_alloc| {
-            errno(bo::create_fd(dev, a.size, a.flags).map(|fd| a.bo_fd = fd as u32))
+            errno(
+                bo::create_fd_with_account(dev, account, a.size, a.flags)
+                    .map(|fd| a.bo_fd = fd as u32),
+            )
         }),
+
+        sys::ATRIUM_RS_IOC_BO_IMPORT_SHARE => {
+            with_arg(data, |a: &mut sys::atrium_gpu_bo_import_share| {
+                if a.struct_size as usize != size_of::<sys::atrium_gpu_bo_import_share>() || a.flags != 0 {
+                    return EINVAL.as_c_type();
+                }
+                errno(bo::import_share_fd(dev, a.share_fd).map(|fd| a.out_bo_fd = fd))
+            })
+        }
 
         sys::ATRIUM_RS_IOC_VM_BIND => with_arg(data, |a: &mut sys::atrium_gpu_vm_bind| {
             errno(vm_bind(a.vm_fd, a.bo_fd, a.va, 0).map(|va| a.va = va))
@@ -191,16 +246,17 @@ fn client_ioctl(dev: Dev, client: &Client, cmd: u_long, data: &mut IoctlData<'_>
             errno(vm_unbind(a.vm_fd, a.bo_fd))
         }),
 
-        sys::ATRIUM_RS_IOC_QUEUE_MAP => with_arg(data, |a: &mut sys::atrium_gpu_queue_map| {
-            errno(queue_map(dev, client, a))
+        sys::ATRIUM_RS_IOC_QUEUE_MAP => with_arg(data, |a: &mut sys::atrium_gpu_queue_map| match caller {
+            Caller::DevNode(client) => errno(queue_map(dev, client, a)),
+            Caller::Minted(_) => EPERM.as_c_type(),
         }),
 
         sys::ATRIUM_RS_IOC_BO_WRITE => with_arg(data, |a: &mut sys::atrium_gpu_bo_xfer| {
-            errno(bo_xfer(a, true))
+            errno(bo_xfer(dev, a, true))
         }),
 
         sys::ATRIUM_RS_IOC_BO_READ => with_arg(data, |a: &mut sys::atrium_gpu_bo_xfer| {
-            errno(bo_xfer(a, false))
+            errno(bo_xfer(dev, a, false))
         }),
 
         sys::ATRIUM_RS_IOC_SYNCOBJ_CREATE => {
@@ -233,14 +289,43 @@ fn client_ioctl(dev: Dev, client: &Client, cmd: u_long, data: &mut IoctlData<'_>
             errno(query_caps(dev, a))
         }),
 
-        // Device-wide authority lives on the control node only (isolation break 5).
-        sys::ATRIUM_RS_IOC_GPU_RESET | sys::ATRIUM_RS_IOC_SCHED | sys::ATRIUM_RS_IOC_POWERGATE => {
-            EPERM.as_c_type()
-        }
+        sys::ATRIUM_RS_IOC_QUERY_USAGE => with_arg(data, |a: &mut sys::atrium_gpu_query_usage| {
+            if a.struct_size as usize != size_of::<sys::atrium_gpu_query_usage>() {
+                return EINVAL.as_c_type();
+            }
+            let (used, limit) = dev.state().quotas.query_usage(dev, account);
+            a.out_used = used;
+            a.out_limit = limit;
+            0
+        }),
+
+        // Control-only ioctls never belong on client device_fds (ABI 2.3 §4.1).
+        sys::ATRIUM_RS_IOC_GPU_RESET
+        | sys::ATRIUM_RS_IOC_SCHED
+        | sys::ATRIUM_RS_IOC_POWERGATE
+        | sys::ATRIUM_RS_IOC_CLIENT_OPEN
+        | sys::ATRIUM_RS_IOC_SET_QUOTA => EPERM.as_c_type(),
 
         // Display ioctls are /dev/atrium-display0's (atrium_gpu_amd_display.ko).
         _ => ENOTTY.as_c_type(),
     }
+}
+
+fn client_ioctl(dev: Dev, client: &Client, cmd: u_long, data: &mut IoctlData<'_>) -> c_int {
+    device_ioctl(dev, Caller::DevNode(client), cmd, data)
+}
+
+unsafe extern "C" fn client_file_ioctl(
+    fp: *mut file,
+    com: u_long,
+    data: *mut c_void,
+    _cred: *mut ucred,
+    _td: *mut thread,
+) -> c_int {
+    let cf = unsafe { &*(*fp).f_data.cast::<ClientFile>() };
+    let _ = cf.allow_perf;
+    let mut idata = unsafe { IoctlData::from_raw(com, data.cast()) };
+    device_ioctl(cf.dev, Caller::Minted(cf), com, &mut idata)
 }
 
 fn vm_bind(vm_fd: u32, bo_fd: u32, va: u64, flags: u32) -> Result<u64> {
@@ -271,29 +356,21 @@ fn queue_map(dev: Dev, client: &Client, a: &mut sys::atrium_gpu_queue_map) -> Re
     Ok(())
 }
 
-/// BO_WRITE / BO_READ: copy between user memory and a System BO's CPU mapping.
-fn bo_xfer(a: &sys::atrium_gpu_bo_xfer, write: bool) -> Result<()> {
+/// BO_WRITE / BO_READ: copy between user memory and a scatter-gather System BO.
+fn bo_xfer(dev: Dev, a: &sys::atrium_gpu_bo_xfer, write: bool) -> Result<()> {
     let bo = FileRef::<BoFile>::get(fd(a.bo_fd))?;
-    let kva = bo.kva().ok_or(EINVAL)?; // VRAM BO: GPU-only, no CPU copy path
-    let end = a.offset.checked_add(a.len).ok_or(EINVAL)?;
-    if end > bo.size() {
-        return Err(EINVAL);
+    if bo.dev().raw() != dev.raw() {
+        return Err(EXDEV);
     }
-    let len = usize::try_from(a.len).map_err(|_| EINVAL)?;
-    let user = UserSlice::new(a.user_ptr, len);
-    // SAFETY: [offset, offset + len) lies inside the BO's CPU mapping (checked above), which
-    // stays mapped while we hold the file. The GPU may access the same memory concurrently;
-    // that is the ABI (user space orders its copies against its submits with syncobjs), and
-    // it is why this is a raw copy rather than a Rust slice.
-    unsafe {
-        let p = kva.as_ptr().add(a.offset as usize);
-        if write { user.copy_in_raw(p) } else { user.copy_out_raw(p) }
+    if write && bo.is_sealed() {
+        return Err(EPERM);
     }
+    dev.bo_xfer_user(bo.as_c(), a.offset, a.user_ptr, a.len, write)
 }
 
 /// A TLV writer over a fixed buffer: every record is bounds-checked.
 struct Caps {
-    buf: [u8; 256],
+    buf: [u8; 512],
     off: usize,
 }
 
@@ -338,21 +415,30 @@ struct CapHeap {
     flags: u32,
     size: u64,
 }
+#[repr(C)]
+struct CapQueueFamily {
+    family_id: u32,
+    engine: u32,
+    flags: u32,
+    priority_levels: u32,
+}
 const _: () = assert!(core::mem::size_of::<CapIsa>() == core::mem::size_of::<sys::atrium_gpu_isa_info>());
 const _: () = assert!(core::mem::size_of::<CapAddressSpace>() == core::mem::size_of::<sys::atrium_gpu_cap_address_space>());
 const _: () = assert!(core::mem::size_of::<CapHeap>() == core::mem::size_of::<sys::atrium_gpu_heap_info>());
+const _: () = assert!(core::mem::size_of::<CapQueueFamily>() == core::mem::size_of::<sys::atrium_gpu_queue_family_info>());
 // SAFETY: integer fields, sizes above show no padding.
 unsafe impl AsBytes for CapIsa {}
 unsafe impl AsBytes for CapAddressSpace {}
 unsafe impl AsBytes for CapHeap {}
+unsafe impl AsBytes for CapQueueFamily {}
 
 fn query_caps(dev: Dev, q: &mut sys::atrium_gpu_caps_query) -> Result<()> {
     // The backend supplies the device-specific values; the front-end assembles the
     // (forward-compatible) TLV.
     let bc = dev.caps();
-    let mut c = Caps { buf: [0; 256], off: 0 };
+    let mut c = Caps { buf: [0; 512], off: 0 };
 
-    let ver: [u32; 2] = [1, 0]; // ABI major.minor (the front-end's)
+    let ver: [u32; 2] = [2, 3]; // ABI major.minor (ABI v2.3)
     c.put_obj(sys::ATRIUM_GPU_CAP_ABI_VERSION as u32, &ver)?;
     let vendor = if bc.vendor.is_null() { c"" } else { unsafe { CStr::from_ptr(bc.vendor) } };
     c.put(sys::ATRIUM_GPU_CAP_VENDOR as u32, vendor.to_bytes_with_nul())?;
@@ -366,6 +452,35 @@ fn query_caps(dev: Dev, q: &mut sys::atrium_gpu_caps_query) -> Result<()> {
         CapHeap { kind: sys::ATRIUM_GPU_HEAP_SYSTEM as u32, flags: 0, size: 0 },
     ];
     c.put_obj(sys::ATRIUM_GPU_CAP_HEAPS as u32, &heaps)?;
+    let si = unsafe { sys::amd_rs_is_si(dev.raw()) } != 0;
+    let qfam_flags = if si {
+        (sys::ATRIUM_GPU_QFAM_USER_MODE | sys::ATRIUM_GPU_QFAM_TIMESTAMPS | sys::ATRIUM_GPU_QFAM_PREEMPT_MID) as u32
+    } else {
+        sys::ATRIUM_GPU_QFAM_TIMESTAMPS as u32
+    };
+    let have_gfx = !si || unsafe { sys::amd_rs_gfx_queues(dev.raw()) } != 0;
+    let fams = [
+        CapQueueFamily {
+            family_id: sys::ATRIUM_GPU_QUEUE_FAMILY_COMPUTE as u32,
+            engine: sys::ATRIUM_GPU_ENGINE_COMPUTE as u32,
+            flags: qfam_flags,
+            priority_levels: 1,
+        },
+        CapQueueFamily {
+            family_id: sys::ATRIUM_GPU_QUEUE_FAMILY_GFX as u32,
+            engine: sys::ATRIUM_GPU_ENGINE_GFX as u32,
+            flags: sys::ATRIUM_GPU_QFAM_TIMESTAMPS as u32,
+            priority_levels: 1,
+        },
+    ];
+    let n_fams = if have_gfx { 2 } else { 1 };
+    let fams_bytes = unsafe {
+        core::slice::from_raw_parts(
+            fams.as_ptr().cast::<u8>(),
+            n_fams * core::mem::size_of::<CapQueueFamily>(),
+        )
+    };
+    c.put(sys::ATRIUM_GPU_CAP_QUEUE_FAMILIES as u32, fams_bytes)?;
     c.put_obj(sys::ATRIUM_GPU_CAP_BIND_FEATURES as u32, &bc.bind_features)?;
     let mut isa = CapIsa { family: bc.isa_family, revision: bc.isa_revision, name: [0; 24] };
     if !bc.isa_name.is_null() {
@@ -413,6 +528,61 @@ pub unsafe extern "C" fn amd_rs_ctl_ioctl(
         sys::ATRIUM_RS_IOC_POWERGATE => {
             with_arg(&mut data, |a: &mut sys::atrium_gpu_powergate| errno(dev.powergate(a)))
         }
+        sys::ATRIUM_RS_IOC_CLIENT_OPEN => {
+            with_arg(&mut data, |a: &mut sys::atrium_gpu_client_open| {
+                errno(client_open(dev, a))
+            })
+        }
+        sys::ATRIUM_RS_IOC_SET_QUOTA => {
+            with_arg(&mut data, |a: &mut sys::atrium_gpu_set_quota| {
+                errno(set_quota(dev, a))
+            })
+        }
+        sys::ATRIUM_RS_IOC_QUERY_USAGE => {
+            with_arg(&mut data, |a: &mut sys::atrium_gpu_query_usage| {
+                if a.struct_size as usize != size_of::<sys::atrium_gpu_query_usage>() {
+                    return EINVAL.as_c_type();
+                }
+                let (used, limit) = dev.state().quotas.query_usage(dev, AccountKey::Jail(a.jail_id));
+                a.out_used = used;
+                a.out_limit = limit;
+                0
+            })
+        }
         _ => ENOTTY.as_c_type(),
     }
+}
+
+fn client_open(dev: Dev, a: &mut sys::atrium_gpu_client_open) -> Result<()> {
+    let allow_mask = (sys::ATRIUM_GPU_CLIENT_ALLOW_USER_QUEUES | sys::ATRIUM_GPU_CLIENT_ALLOW_PERF) as u32;
+    if a.struct_size as usize != size_of::<sys::atrium_gpu_client_open>()
+        || a.flags & !allow_mask != 0
+        || a.jail_id < 0
+        || a._pad != 0
+    {
+        return Err(EINVAL);
+    }
+    let jail_id = if a.jail_id == 0 { dev.cur_jail_id() } else { a.jail_id };
+    if a.quota.vram_bytes != 0 || a.quota.system_bytes != 0 || a.quota.max_queues != 0 {
+        dev.state().quotas.set_jail_quota(jail_id, &a.quota);
+    }
+    let cf = Box::new(
+        ClientFile {
+            dev,
+            jail_id,
+            allow_user_queues: a.flags & (sys::ATRIUM_GPU_CLIENT_ALLOW_USER_QUEUES as u32) != 0,
+            allow_perf: a.flags & (sys::ATRIUM_GPU_CLIENT_ALLOW_PERF as u32) != 0,
+        },
+        M_WAITOK,
+    );
+    a.out_device_fd = kfile::install(cf, (bindings::FREAD | bindings::FWRITE) as c_int)?;
+    Ok(())
+}
+
+fn set_quota(dev: Dev, a: &sys::atrium_gpu_set_quota) -> Result<()> {
+    if a.struct_size as usize != size_of::<sys::atrium_gpu_set_quota>() || a.jail_id < 0 {
+        return Err(EINVAL);
+    }
+    dev.state().quotas.set_jail_quota(a.jail_id, &a.quota);
+    Ok(())
 }
