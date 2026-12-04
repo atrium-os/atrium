@@ -85,6 +85,22 @@ LLVM_STRIP="${LLVM_STRIP:-/opt/homebrew/opt/llvm/bin/llvm-strip}"
 if [ ! -x "$LLVM_STRIP" ]; then
     LLVM_STRIP="$(command -v llvm-strip || true)"
 fi
+if [ -z "${TESSERA_KMOD:-}" ]; then
+    if [ -f "$ROOT/scratch/tessera-storage-20261128/tessera_fs.ko" ]; then
+        TESSERA_KMOD="$ROOT/scratch/tessera-storage-20261128/tessera_fs.ko"
+    elif [ -f "$ROOT/scratch/kernel-9f2eed03a/tessera_fs.ko" ]; then
+        TESSERA_KMOD="$ROOT/scratch/kernel-9f2eed03a/tessera_fs.ko"
+    else
+        TESSERA_KMOD=""
+    fi
+fi
+if [ -z "${ATRIUM_KERNEL_TAR:-}" ]; then
+    if [ -f "$ROOT/scratch/kernel-9f2eed03a/kernel-atrium-debug-arm64-9f2eed03a.tar.xz" ]; then
+        ATRIUM_KERNEL_TAR="$ROOT/scratch/kernel-9f2eed03a/kernel-atrium-debug-arm64-9f2eed03a.tar.xz"
+    else
+        ATRIUM_KERNEL_TAR=""
+    fi
+fi
 
 # 24 checks total:
 #   1 prereqs + 1 host dualboot/target fixtures & stage tar
@@ -193,7 +209,9 @@ python3 - \
     "$TACTUSD_BIN" \
     "$MKFS_TESSERA_BIN" \
     "$TESSERA_FSCK_BIN" \
-    "$RESULTS_FILE" <<'PY' || py_rc=$?
+    "$RESULTS_FILE" \
+    "$TESSERA_KMOD" \
+    "$ATRIUM_KERNEL_TAR" <<'PY' || py_rc=$?
 import base64
 import fcntl
 import hashlib
@@ -234,7 +252,9 @@ import zlib
     MKFS_TESSERA_BIN,
     TESSERA_FSCK_BIN,
     RESULTS_FILE,
-) = sys.argv[1:22]
+    TESSERA_KMOD,
+    ATRIUM_KERNEL_TAR,
+) = sys.argv[1:24]
 
 RUN_RAW = os.path.join(VM_DIR, RUN_RAW_NAME)
 TARGET_RAW = os.path.join(VM_DIR, TARGET_RAW_NAME)
@@ -510,6 +530,12 @@ try:
             rc_src = os.path.join(ROOT, "atrium-oobe/etc/rc.d/atrium-gpu-trial")
             tf.add(rc_src, arcname="etc/rc.d/atrium-gpu-trial")
 
+            if TESSERA_KMOD and os.path.isfile(TESSERA_KMOD):
+                # Do NOT llvm-strip kernel modules (.ko).
+                tf.add(TESSERA_KMOD, arcname="tessera_fs.ko")
+            if ATRIUM_KERNEL_TAR and os.path.isfile(ATRIUM_KERNEL_TAR):
+                tf.add(ATRIUM_KERNEL_TAR, arcname="kernel-atrium.tar.xz")
+
             phosphor = os.path.join(ROOT, "fonts/phosphor/Phosphor.ttf")
             tf.add(phosphor, arcname="fonts/phosphor/Phosphor.ttf")
             ibm_dir = os.path.join(ROOT, "fonts/ibm-plex")
@@ -595,7 +621,9 @@ try:
             f"pw groupshow _installer >/dev/null 2>&1 || pw groupadd _installer; "
             f"pw usershow _installer >/dev/null 2>&1 || pw useradd _installer -g _installer -d /nonexistent -s /usr/sbin/nologin; "
             f"printf 'mode=live-installer\\narch=arm64\\n' > {MARKER} && cp {MARKER} /etc/atrium/live-media && "
-            f"kldstat -q -n tessera_fs || kldload tessera_fs || true; "
+            f"kldstat -q -n tessera_fs || kldload tessera_fs || "
+            f"(test -f {GATE_DIR}/tessera_fs.ko && kldload {GATE_DIR}/tessera_fs.ko) || true; "
+            f"tess_ok=0; kldstat -q -n tessera_fs && tess_ok=1; "
             f"if [ ! -f /boot/loader.efi ]; then "
             f"  for cand in /boot/loader_lua.efi /boot/boot1.efi; do "
             f"    if [ -f \"$cand\" ]; then cp \"$cand\" /boot/loader.efi; break; fi; "
@@ -613,15 +641,53 @@ try:
             f"psha=$(sha256 -q {PAYLOAD_DIR}/base-test.tar) && "
             f"printf '%s  base-test.tar\\n' \"$psha\" > {PAYLOAD_DIR}/MANIFEST.sha256 && "
             f"lsha=$(sha256 -q /boot/loader.efi 2>/dev/null || echo MISSING) && "
-            f"echo PREP_OK=1 LOADER_SHA=$lsha"
+            f"printf '\\nPREP_OK=1 LOADER_SHA=%s TESSERA_LOADED=%s\\n' \"$lsha\" \"$tess_ok\""
         )
         prep_out = send_cmd(proc, reader, prep_cmd, "PREP", 180)
         with open(os.path.join(EVIDENCE_DIR, "guest_prep.log"), "w") as lf:
             lf.write(prep_out)
-        m_prep = re.search(r"PREP_OK=1 LOADER_SHA=([0-9a-fA-F]+)", prep_out)
+        m_prep = re.search(r"^PREP_OK=1 LOADER_SHA=([0-9a-fA-F]+) TESSERA_LOADED=(\d+)\r?$", prep_out, re.M)
         if not m_prep:
             raise RuntimeError(f"guest preparation failed: {prep_out[-400:]}")
         guest_loader_sha = m_prep.group(1).lower()
+        tessera_loaded = m_prep.group(2) == "1"
+
+        if not tessera_loaded:
+            kboot_prep = send_cmd(
+                proc,
+                reader,
+                f"if [ -f {GATE_DIR}/kernel-atrium.tar.xz ]; then "
+                f"  rm -rf /boot/kernel.atrium && mkdir -p /boot/kernel.atrium && "
+                f"  tar -xJf {GATE_DIR}/kernel-atrium.tar.xz --strip-components=1 -C /boot/kernel.atrium && "
+                f"  if [ -f {GATE_DIR}/tessera_fs.ko ]; then cp {GATE_DIR}/tessera_fs.ko /boot/kernel.atrium/tessera_fs.ko; fi && "
+                f"  nextboot -k kernel.atrium && printf '\\nNB_OK=1\\n'; "
+                f"else echo NB_NO_TAR=1; fi",
+                "KPREP",
+                240,
+            )
+            with open(os.path.join(EVIDENCE_DIR, "guest_kernel_prep.log"), "w") as lf:
+                lf.write(kboot_prep)
+            if not re.search(r"^NB_OK=1\r?$", kboot_prep, re.M):
+                raise RuntimeError(f"tessera_fs.ko did not load on base kernel and kernel.atrium prep failed: {kboot_prep[-400:]}")
+            p_reb = reader.pos()
+            proc.stdin.write(b"shutdown -r now\r")
+            proc.stdin.flush()
+            _, p2 = reader.wait_for(rb"login:", 300, start_pos=p_reb)
+            proc.stdin.write(b"root\r")
+            proc.stdin.flush()
+            reader.wait_for(rb"root@.*#", 60, start_pos=p2)
+            k2 = send_cmd(
+                proc,
+                reader,
+                "kldstat -q -n tessera_fs || kldload /boot/kernel.atrium/tessera_fs.ko || kldload tessera_fs; "
+                "kldstat -q -n tessera_fs && printf '\\nTESSERA_AFTER_REBOOT=1\\n'",
+                "KLOAD2",
+                120,
+            )
+            with open(os.path.join(EVIDENCE_DIR, "guest_kernel_load2.log"), "w") as lf:
+                lf.write(k2)
+            if not re.search(r"^TESSERA_AFTER_REBOOT=1\r?$", k2, re.M):
+                raise RuntimeError(f"tessera_fs.ko still failed after rebooting kernel.atrium: {k2[-400:]}")
 
         # ── Check 1: conditord startup + socket permissions + --status ──
         start_cmd = (
@@ -638,7 +704,7 @@ try:
         start_out = send_cmd(proc, reader, start_cmd, "CONDITORD", 60)
         with open(os.path.join(EVIDENCE_DIR, "guest_conditord_start.log"), "w") as lf:
             lf.write(start_out)
-        m_cd = re.search(r"CONDITORD_OK=1 MODE=(\d+) GRP=(\S+) STATUS_RC=0", start_out)
+        m_cd = re.search(r"^CONDITORD_OK=1 MODE=(\d+) GRP=(\S+) STATUS_RC=0\r?$", start_out, re.M)
         cd_ok = bool(m_cd and m_cd.group(1) == "660" and m_cd.group(2) == "_installer")
         rows.append((
             "guest_conditord_start",
@@ -768,7 +834,7 @@ try:
         block_out = send_cmd(proc, reader, block_cmd, "BLOCKLIVE", 60)
         with open(os.path.join(EVIDENCE_DIR, "guest_live_disk_hard_block.log"), "w") as lf:
             lf.write(block_out)
-        m_blk = re.search(r"BLOCK_RC=(\d+)", block_out)
+        m_blk = re.search(r"^BLOCK_RC=(\d+)\r?$", block_out, re.M)
         blk_ok = bool(
             m_blk
             and m_blk.group(1) != "0"
@@ -803,7 +869,7 @@ try:
             wrong_out = send_cmd(proc, reader, wrong_cmd, "WRONGPHRASE", 60)
             with open(os.path.join(EVIDENCE_DIR, "guest_guided_wrong_phrase.log"), "w") as lf:
                 lf.write(wrong_out)
-            m_wr = re.search(r"WRONG_RC=(\d+)", wrong_out)
+            m_wr = re.search(r"^WRONG_RC=(\d+)\r?$", wrong_out, re.M)
             wr_ok = bool(
                 m_wr
                 and m_wr.group(1) != "0"
@@ -836,7 +902,7 @@ try:
             guided_out = send_cmd(proc, reader, guided_cmd, "GUIDED", 300)
             with open(os.path.join(EVIDENCE_DIR, "guest_guided_erase.log"), "w") as lf:
                 lf.write(guided_out)
-            m_gd = re.search(r"GUIDED_RC=(\d+)", guided_out)
+            m_gd = re.search(r"^GUIDED_RC=(\d+)\r?$", guided_out, re.M)
             gd_ok = bool(m_gd and m_gd.group(1) == "0" and "100%" in guided_out)
             rows.append((
                 "guest_guided_erase_execute",
@@ -856,7 +922,7 @@ try:
             fsck_out = send_cmd(proc, reader, fsck_cmd, "GUIDEDFSCK", 120)
             with open(os.path.join(EVIDENCE_DIR, "guest_guided_fsck.log"), "w") as lf:
                 lf.write(fsck_out)
-            m_fs = re.search(r"GPT_ESP_BYTES=(\d+) ROOT_LBL=(\S+) FSCK_RC=(\d+)", fsck_out)
+            m_fs = re.search(r"^GPT_ESP_BYTES=(\d+) ROOT_LBL=(\S+) FSCK_RC=(\d+)\r?$", fsck_out, re.M)
             fs_ok = bool(
                 m_fs
                 and int(m_fs.group(1)) >= 512 * MIB
@@ -891,8 +957,9 @@ try:
             with open(os.path.join(EVIDENCE_DIR, "guest_guided_root_contents.log"), "w") as lf:
                 lf.write(rchk_out)
             m_rc = re.search(
-                r"ROOT_CHK mode=(\d+) ft=(\d+) fs=(\d+) rd=(\d+) rz=(\d+) rg=(\d+) rc=(\d+) hw=(\d+) gsm=(\d+) gs=(\d+) oo=(\d+) pay=(\d+)",
+                r"^ROOT_CHK mode=(\d+) ft=(\d+) fs=(\d+) rd=(\d+) rz=(\d+) rg=(\d+) rc=(\d+) hw=(\d+) gsm=(\d+) gs=(\d+) oo=(\d+) pay=(\d+)\r?$",
                 rchk_out,
+                re.M,
             )
             rchk_ok = bool(
                 m_rc
@@ -927,7 +994,7 @@ try:
             esp_out = send_cmd(proc, reader, esp_chk_cmd, "ESPCHK", 60)
             with open(os.path.join(EVIDENCE_DIR, "guest_guided_esp.log"), "w") as lf:
                 lf.write(esp_out)
-            m_esp = re.search(r"ESP_CHK ATRIUM=([0-9a-fA-F]+) FALLBACK=([0-9a-fA-F]+) TMPS=(\d+)", esp_out)
+            m_esp = re.search(r"^ESP_CHK ATRIUM=([0-9a-fA-F]+) FALLBACK=([0-9a-fA-F]+) TMPS=(\d+)\r?$", esp_out, re.M)
             esp_ok = bool(
                 m_esp
                 and m_esp.group(1).lower() == guest_loader_sha
@@ -961,7 +1028,7 @@ try:
             pre_out = send_cmd(proc, reader, pre_cmd, "DUALPRE", 120)
             with open(os.path.join(EVIDENCE_DIR, "guest_dualboot_pre.log"), "w") as lf:
                 lf.write(pre_out)
-            m_pre = re.search(r"DUAL_PRE WIN=([0-9a-fA-F]+) NTFS=([0-9a-fA-F]+)", pre_out)
+            m_pre = re.search(r"^DUAL_PRE WIN=([0-9a-fA-F]+) NTFS=([0-9a-fA-F]+)\r?$", pre_out, re.M)
             pre_ok = bool(
                 m_pre
                 and m_pre.group(1).lower() == win_bootmgfw_sha
@@ -1001,7 +1068,7 @@ try:
             dual_out = send_cmd(proc, reader, dual_cmd, "DUALINST", 300)
             with open(os.path.join(EVIDENCE_DIR, "guest_dualboot_install.log"), "w") as lf:
                 lf.write(dual_out)
-            m_di = re.search(r"DUAL_RC=(\d+)", dual_out)
+            m_di = re.search(r"^DUAL_RC=(\d+)\r?$", dual_out, re.M)
             di_ok = bool(m_di and m_di.group(1) == "0" and "100%" in dual_out)
             rows.append((
                 "guest_dualboot_install",
@@ -1022,8 +1089,9 @@ try:
             with open(os.path.join(EVIDENCE_DIR, "guest_dualboot_post.log"), "w") as lf:
                 lf.write(post_out)
             m_po = re.search(
-                r"DUAL_POST WIN=([0-9a-fA-F]+) ATRIUM=([0-9a-fA-F]+) NTFS=([0-9a-fA-F]+) FSCK_RC=(\d+)",
+                r"^DUAL_POST WIN=([0-9a-fA-F]+) ATRIUM=([0-9a-fA-F]+) NTFS=([0-9a-fA-F]+) FSCK_RC=(\d+)\r?$",
                 post_out,
+                re.M,
             )
             po_ok = bool(
                 m_po
@@ -1068,9 +1136,9 @@ try:
         with open(os.path.join(EVIDENCE_DIR, "guest_gpu_trial_rollback.log"), "w") as lf:
             lf.write(gpu_out)
 
-        m_g1 = re.search(r"DECIDE1=\[([^\]]+)\] STATE1=\[([^\]]+)\]", gpu_out)
-        m_g2 = re.search(r"DECIDE2=\[([^\]]+)\] STATE2=\[([^\]]+)\]", gpu_out)
-        m_g3 = re.search(r"DECIDE3=\[([^\]]+)\]", gpu_out)
+        m_g1 = re.search(r"^DECIDE1=\[(ACTION=[^\]]+)\] STATE1=\[([^\]]+)\]\r?$", gpu_out, re.M)
+        m_g2 = re.search(r"^DECIDE2=\[(ACTION=[^\]]+)\] STATE2=\[([^\]]+)\]\r?$", gpu_out, re.M)
+        m_g3 = re.search(r"^DECIDE3=\[(ACTION=[^\]]+)\]\r?$", gpu_out, re.M)
 
         g1_ok = bool(
             m_g1
@@ -1141,7 +1209,7 @@ try:
             with open(os.path.join(EVIDENCE_DIR, f"{check_name}.log"), "w") as lf:
                 lf.write(cap_out)
 
-            m_st = re.search(r"SHOT_STATUS=DONE ALIVE=(\d+) PANICKED=(\d+) SHOT=(\S*)", cap_out)
+            m_st = re.search(r"^SHOT_STATUS=DONE ALIVE=(\d+) PANICKED=(\d+) SHOT=(\S*)\r?$", cap_out, re.M)
             m_png = re.search(r"__PNG_BEGIN__\r?\n(.*?)\r?\n__PNG_END__", cap_out, re.S)
             shot_ok = False
             shot_note = "no PNG captured"
@@ -1191,7 +1259,8 @@ cleanup_ok = 0 if (
 
 with open(RESULTS_FILE, "w") as rf:
     for name, rc, summary in rows:
-        rf.write(f"{name}\t{rc}\t{summary}\n")
+        safe_summary = re.sub(r"[\t\r\n]+", " ", str(summary)).strip()
+        rf.write(f"{name}\t{rc}\t{safe_summary}\n")
     rf.write(f"__poweroff__\t{poweroff_rc}\tPSCI SYSTEM_OFF clean poweroff\n")
     rf.write(f"__cleanup__\t{cleanup_ok}\tall disposable .raw disks (root, target, dualboot) & stage tar removed\n")
 PY
