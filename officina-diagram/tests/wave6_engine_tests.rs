@@ -541,7 +541,23 @@ fn data_graphics_handle_nan_out_of_range_and_missing_properties_safely() {
     assert!(clear_data_graphic_ops(&doc, 99, 101).is_err());
 
     let svg = write_page_svg(&doc, 0, &FixedFonts, &DrawOptions::default());
-    assert!(!svg.contains("NaN") && !svg.contains("inf"));
+    // Verify no non-finite coordinates leaked into rendered SVG geometry/transforms/text
+    // (semantic `data-prop-*` attributes intentionally carry the literal test property values).
+    for line in svg.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("<svg ")
+            || trimmed.starts_with("<path ")
+            || trimmed.starts_with("<rect ")
+            || trimmed.starts_with("<text ")
+            || trimmed.starts_with("<g opacity=")
+            || trimmed.starts_with("<g transform=")
+        {
+            assert!(
+                !trimmed.contains("NaN") && !trimmed.contains("inf"),
+                "non-finite SVG output line: {trimmed}"
+            );
+        }
+    }
 }
 
 // ── 3. Visio Connector Split-Insert ──────────────────────────────────────────

@@ -1,4 +1,4 @@
-//! Six clean-room built-in starter diagram templates (`docs/spec/officina-diagram.md`).
+//! Eight clean-room built-in starter diagram templates (`docs/spec/officina-diagram.md`).
 //!
 //! Each template produces a self-contained, themed [`Diagram`] that round-trips
 //! cleanly through `.odiagram` (`write_diagram` -> `read_diagram`) and lowers to
@@ -13,6 +13,7 @@ use crate::containers::{
 };
 use crate::dimension::{create_dimension_line_ops, DimensionKind, DimensionUnit};
 use crate::layout::{auto_layout_ops, LayoutAlgorithm, LayoutDir, LayoutOptions};
+use crate::mindmap::{add_mind_map_child_ops, create_mind_map_ops, CELL_MINDMAP_ROLE};
 use crate::model::{
     CharStyle, Color, Connect, Diagram, Fill, GeomRow, GeomSection, HAlign, Line1D, Master, Page,
     ParaStyle, PropType, Shape, ShapeId, ShapeProperty, ShapeStyle, ShapeText, Stroke, TextField,
@@ -27,6 +28,7 @@ use crate::swimlanes::{
     SwimlaneOrientation,
 };
 use crate::themes::{apply_theme_ops, find_builtin_theme};
+use crate::timeline::create_timeline_ops;
 use crate::units::Unit;
 
 /// Metadata describing one built-in clean-room starter template.
@@ -38,7 +40,7 @@ pub struct TemplateInfo {
     pub description: &'static str,
 }
 
-const BUILTIN_TEMPLATES: [TemplateInfo; 6] = [
+const BUILTIN_TEMPLATES: [TemplateInfo; 8] = [
     TemplateInfo {
         id: "blank-architecture",
         name: "System Architecture",
@@ -75,14 +77,26 @@ const BUILTIN_TEMPLATES: [TemplateInfo; 6] = [
         category: "Architecture",
         description: "Feet-inches architectural DrawingScale studio layout with hatched walls, swing doors, desks, conference table, and live Dimension Lines.",
     },
+    TemplateInfo {
+        id: "product-mind-map",
+        name: "Product Mind Map",
+        category: "Planning",
+        description: "Balanced radial Mind Map with central topic, 4 color-coded branches, nested sub-topics, and smooth curved Bézier connectors.",
+    },
+    TemplateInfo {
+        id: "project-timeline",
+        name: "Project Timeline",
+        category: "Planning",
+        description: "Horizontal project roadmap bar with evenly spaced diamond milestone markers, vertical stems, and alternating above/below date cards.",
+    },
 ];
 
-/// Returns metadata for all 6 built-in clean-room starter templates.
+/// Returns metadata for all 8 built-in clean-room starter templates.
 pub fn builtin_templates() -> &'static [TemplateInfo] {
     &BUILTIN_TEMPLATES
 }
 
-/// Instantiates one of the 6 built-in clean-room starter templates by `id`.
+/// Instantiates one of the 8 built-in clean-room starter templates by `id`.
 pub fn instantiate_template(id: &str) -> Result<Diagram, String> {
     match id.trim() {
         "blank-architecture" => build_blank_architecture(),
@@ -91,6 +105,8 @@ pub fn instantiate_template(id: &str) -> Result<Diagram, String> {
         "org-chart" => build_org_chart(),
         "er-schema" => build_er_schema(),
         "office-floor-plan" => build_office_floor_plan(),
+        "product-mind-map" => build_product_mind_map(),
+        "project-timeline" => build_project_timeline(),
         other => Err(format!("unknown built-in template id: '{other}'")),
     }
 }
@@ -1047,6 +1063,84 @@ fn build_office_floor_plan() -> Result<Diagram, String> {
         DimensionUnit::FeetInches,
     )?;
     apply_ops(&mut doc, ops_h);
+
+    recalc_page(&mut doc, 0);
+    Ok(doc)
+}
+
+// ── 7. Product Mind Map (`product-mind-map`) ─────────────────────────────────
+
+fn build_product_mind_map() -> Result<Diagram, String> {
+    let mut doc = Diagram::new();
+    doc.title = "Product Mind Map".into();
+    if let Some(p) = doc.pages.first_mut() {
+        p.name = "Mind Map".into();
+        p.width_in = 11.0;
+        p.height_in = 8.5;
+    }
+    if let Some(preset) = find_builtin_theme("Atrium Classic") {
+        let ops = apply_theme_ops(&doc, &preset);
+        apply_ops(&mut doc, ops);
+    }
+
+    let base_ops = create_mind_map_ops(&doc, 0, "Product Roadmap")?;
+    apply_ops(&mut doc, base_ops);
+
+    // Collect the 4 primary branch IDs by label and expand each with 2 realistic sub-topics.
+    let branch_ids: Vec<(String, ShapeId)> = doc.pages[0]
+        .shapes
+        .iter()
+        .filter(|s| {
+            s.cells
+                .get(CELL_MINDMAP_ROLE)
+                .and_then(|c| c.val.as_str())
+                == Some("branch")
+        })
+        .map(|s| (s.text.plain_string(), s.id))
+        .collect();
+
+    for (label, bid) in branch_ids {
+        let children: &[&str] = match label.as_str() {
+            "Strategy" => &["Market Fit", "Pricing Tiers"],
+            "Execution" => &["Core Engine", "Mobile Client"],
+            "Research" => &["User Interviews", "Benchmarks"],
+            "Metrics" => &["Activation Rate", "Retention KPI"],
+            _ => &["Detail A", "Detail B"],
+        };
+        for &child_label in children {
+            let (_cid, ops) = add_mind_map_child_ops(&doc, 0, bid, child_label)?;
+            apply_ops(&mut doc, ops);
+        }
+    }
+
+    recalc_page(&mut doc, 0);
+    Ok(doc)
+}
+
+// ── 8. Project Timeline (`project-timeline`) ─────────────────────────────────
+
+fn build_project_timeline() -> Result<Diagram, String> {
+    let mut doc = Diagram::new();
+    doc.title = "Project Timeline".into();
+    if let Some(p) = doc.pages.first_mut() {
+        p.name = "Roadmap".into();
+        p.width_in = 11.0;
+        p.height_in = 8.5;
+    }
+    if let Some(preset) = find_builtin_theme("Atrium Classic") {
+        let ops = apply_theme_ops(&doc, &preset);
+        apply_ops(&mut doc, ops);
+    }
+
+    let milestones = [
+        ("Jan 15", "Discovery & Spec"),
+        ("Mar 01", "Alpha Prototype"),
+        ("May 20", "Beta Readiness"),
+        ("Aug 10", "Security Audit"),
+        ("Oct 15", "GA Release"),
+    ];
+    let (_bar_id, ops) = create_timeline_ops(&doc, 0, "Q1-Q4 Release Roadmap", &milestones)?;
+    apply_ops(&mut doc, ops);
 
     recalc_page(&mut doc, 0);
     Ok(doc)

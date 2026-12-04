@@ -18,6 +18,7 @@ pub mod jumps;
 pub mod layout;
 pub mod legend;
 pub mod masters;
+pub mod mindmap;
 pub mod model;
 pub mod native;
 pub mod ops;
@@ -32,6 +33,7 @@ pub mod svg;
 pub mod swimlanes;
 pub mod templates;
 pub mod themes;
+pub mod timeline;
 pub mod units;
 pub mod validate;
 
@@ -56,9 +58,21 @@ pub use masters::{
     create_master_from_selection_ops, diagram_to_stencil, extract_document_stencil,
     update_master_style_ops, MAX_SHAPES_PER_MASTER,
 };
+pub use mindmap::{
+    add_mind_map_child_ops, add_mind_map_sibling_ops, create_mind_map_ops, is_mind_map_shape,
+    relayout_mind_map_ops, CELL_MINDMAP_COLOR, CELL_MINDMAP_PARENT, CELL_MINDMAP_ROLE,
+    CELL_MINDMAP_SIDE, MAX_MINDMAP_NODES,
+};
 pub use model::{
     CommentAuthor, CommentEntry, Diagram, Guide, GuideAxis, Page, Shape, Stencil,
     MAX_GUIDES_PER_PAGE,
+};
+#[cfg(feature = "png")]
+pub use png::{export_png_at_dpi, render_page_png_at_dpi, MAX_EXPORT_PNG_DIM};
+pub use timeline::{
+    add_timeline_milestone_ops, create_timeline_ops, find_timeline_bar_for_shape,
+    is_timeline_shape, CELL_TIMELINE_BAR, CELL_TIMELINE_DATE, CELL_TIMELINE_ROLE,
+    MAX_TIMELINE_MILESTONES,
 };
 pub use validate::{
     fix_out_of_bounds_ops, validate_diagram, validate_page, RuleSet, Severity, ValidationIssue,

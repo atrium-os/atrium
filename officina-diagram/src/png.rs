@@ -6,7 +6,7 @@
 //! decoders: callers supply pre-decoded RGBA buffers for embedded images if needed.
 
 use officina_core::crc32::crc32;
-use officina_text::layout::Fonts;
+use officina_text::layout::{FixedFonts, Fonts};
 use officina_text::paint::Item as TextPaintItem;
 use tiny_skia::{
     Color as SkColor, FillRule as SkFillRule, GradientStop as SkStop, LineCap as SkCap,
@@ -19,8 +19,61 @@ use crate::geom::{FillRule, PathStep};
 use crate::model::{Diagram, LineCap, LineJoin, MediaId, Rgba};
 use crate::units::PT_PER_IN;
 
-/// Hard maximum raster dimension (pixels) per axis (§6.5).
+/// Hard maximum raster dimension (pixels) per axis for low-level [`render_page_png`] (§6.5).
 pub const MAX_PNG_DIM: u32 = 8_192;
+
+/// Hard maximum raster dimension (pixels) per axis for high-DPI [`export_png_at_dpi`].
+pub const MAX_EXPORT_PNG_DIM: u32 = 4_096;
+
+/// Minimum clamped DPI for [`export_png_at_dpi`] and [`render_page_png_at_dpi`].
+pub const MIN_EXPORT_DPI: f64 = 72.0;
+
+/// Maximum clamped DPI for [`export_png_at_dpi`] and [`render_page_png_at_dpi`].
+pub const MAX_EXPORT_DPI: f64 = 300.0;
+
+/// High-DPI print-mode PNG export for `doc.pages[page_idx]`.
+///
+/// Clamps `dpi` to `72.0..=300.0` (defaulting non-finite `NaN` to `96.0`), renders
+/// with `for_print: true` (suppressing review comment pins and cyan ruler guides),
+/// and caps pixel width/height to [`MAX_EXPORT_PNG_DIM`] (`4_096 px`) so high-DPI
+/// exports remain crisp and memory-safe.
+pub fn export_png_at_dpi(doc: &Diagram, page_idx: usize, dpi: f64) -> Result<Vec<u8>, String> {
+    let opts = DrawOptions {
+        for_print: true,
+        ..Default::default()
+    };
+    render_page_png_at_dpi(doc, page_idx, &FixedFonts, &opts, dpi, |_| None, |_| None)
+}
+
+/// High-DPI PNG export accepting caller-provided fonts, draw options, font bytes, and
+/// pre-decoded RGBA media. Clamps `dpi` to `72.0..=300.0` and caps output pixel
+/// dimensions to [`MAX_EXPORT_PNG_DIM`] (`4_096 px`).
+pub fn render_page_png_at_dpi<'a>(
+    doc: &Diagram,
+    page_idx: usize,
+    fonts: &dyn Fonts,
+    opts: &DrawOptions,
+    dpi: f64,
+    font_bytes: impl Fn(u16) -> Option<&'a [u8]>,
+    image_rgba: impl Fn(MediaId) -> Option<(u32, u32, &'a [u8])>,
+) -> Result<Vec<u8>, String> {
+    let clamped_dpi = if dpi.is_nan() {
+        96.0
+    } else {
+        dpi.clamp(MIN_EXPORT_DPI, MAX_EXPORT_DPI)
+    };
+    render_page_png_bounded(
+        doc,
+        page_idx,
+        fonts,
+        opts,
+        clamped_dpi,
+        MAX_EXPORT_PNG_DIM,
+        font_bytes,
+        image_rgba,
+    )
+    .map_err(str::to_string)
+}
 
 /// Renders `doc.pages[page_idx]` to PNG bytes at `dpi` (e.g. 96.0 or 150.0).
 ///
@@ -37,20 +90,57 @@ pub fn render_page_png<'a>(
     font_bytes: impl Fn(u16) -> Option<&'a [u8]>,
     image_rgba: impl Fn(MediaId) -> Option<(u32, u32, &'a [u8])>,
 ) -> Result<Vec<u8>, &'static str> {
+    let clamped_dpi = if dpi.is_finite() && dpi > 0.0 {
+        dpi.clamp(18.0, 1200.0)
+    } else {
+        96.0
+    };
+    render_page_png_bounded(
+        doc,
+        page_idx,
+        fonts,
+        opts,
+        clamped_dpi,
+        MAX_PNG_DIM,
+        font_bytes,
+        image_rgba,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_page_png_bounded<'a>(
+    doc: &Diagram,
+    page_idx: usize,
+    fonts: &dyn Fonts,
+    opts: &DrawOptions,
+    dpi: f64,
+    max_dim: u32,
+    font_bytes: impl Fn(u16) -> Option<&'a [u8]>,
+    image_rgba: impl Fn(MediaId) -> Option<(u32, u32, &'a [u8])>,
+) -> Result<Vec<u8>, &'static str> {
     let page = doc.pages.get(page_idx).ok_or("page index out of bounds")?;
-    let dpi = if dpi.is_finite() && dpi > 0.0 { dpi.clamp(18.0, 1200.0) } else { 96.0 };
+    let page_w = if page.width_in.is_finite() && page.width_in > 0.0 {
+        page.width_in.min(10_000.0)
+    } else {
+        11.0
+    };
+    let page_h = if page.height_in.is_finite() && page.height_in > 0.0 {
+        page.height_in.min(10_000.0)
+    } else {
+        8.5
+    };
     let scale = (dpi / PT_PER_IN) as f32;
 
-    let raw_w = (page.width_in * dpi).ceil().max(1.0);
-    let raw_h = (page.height_in * dpi).ceil().max(1.0);
+    let raw_w = (page_w * dpi).ceil().max(1.0);
+    let raw_h = (page_h * dpi).ceil().max(1.0);
     let max_axis = raw_w.max(raw_h);
-    let clamp_factor = if max_axis > MAX_PNG_DIM as f64 {
-        MAX_PNG_DIM as f64 / max_axis
+    let clamp_factor = if max_axis > max_dim as f64 {
+        max_dim as f64 / max_axis
     } else {
         1.0
     };
-    let w_px = ((raw_w * clamp_factor).round() as u32).clamp(1, MAX_PNG_DIM);
-    let h_px = ((raw_h * clamp_factor).round() as u32).clamp(1, MAX_PNG_DIM);
+    let w_px = ((raw_w * clamp_factor).round() as u32).clamp(1, max_dim);
+    let h_px = ((raw_h * clamp_factor).round() as u32).clamp(1, max_dim);
     let eff_scale = scale * clamp_factor as f32;
 
     let mut pixmap = Pixmap::new(w_px, h_px).ok_or("failed to allocate pixmap")?;
