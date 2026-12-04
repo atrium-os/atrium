@@ -1,0 +1,690 @@
+#!/bin/sh
+# build-live-installer.sh: build a bootable GPT Atrium OS live installer disk
+# image (arm64 default, ARCH=amd64 supported) for USB sticks and Vaahana
+# `--usb storage:IMG,ro` / `--disk IMG,ro` testing (docs/spec/conditor.md §2).
+#
+# Layout (1 MiB aligned GPT):
+#   p1: >= 512 MiB FAT32 ESP (\EFI\BOOT\BOOT{AA64,X64}.EFI + \EFI\atrium\loader.efi)
+#   p2: Live root partition (GPT label `atrium-live`), Safe Graphics default
+#       (`atrium_bootfb` + `FRESCOD_SCANOUT=bootfb`, native `atrium_gpu_*` excluded),
+#       5 s loader menu (Safe Graphics / Serial Text Fallback / Verbose Safe ACPI),
+#       preloaded HID/audio/USB-NIC kmods, Conditor + OOBE + Fresco + Tactus
+#       binaries, Phosphor + IBM Plex fonts, `/etc/atrium/live-media` markers,
+#       and SHA-256-verified base OS install payload (`MANIFEST.sha256`).
+#
+# Usage:
+#   sh scripts/build-live-installer.sh [OPTIONS]
+#
+# Options:
+#   --arch <arm64|amd64>    Target architecture (default: $ARCH or arm64)
+#   -o, --output <PATH>     Output GPT disk image path
+#   --stage-dir <DIR>       Stage filesystem tree into DIR (preserved on exit)
+#   --stage-only            Stage & validate tree without building .raw image
+#   --dry-run               Stage into a temp dir, run all validations, clean up
+#   --esp-mib <N>           FAT32 ESP size in MiB (default: 512, minimum: 512)
+#   --root-mib <N>          Live root partition size in MiB (default: 1024)
+#   --root-fs <ufs|tessera> Live root filesystem type (default: ufs for makefs -t ffs)
+#   --root-image <PATH>     Prebuilt root filesystem image (required with --root-fs tessera)
+#   --loader <PATH>         Override path to loader_lua.efi / loader.efi
+#   --payload-tar <PATH>    Use prebuilt base OS tarball for /atrium/install-payload
+#   -h, --help              Show this help text
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+ARCH="${ARCH:-arm64}"
+OUTPUT=""
+STAGE_DIR=""
+STAGE_ONLY=0
+DRY_RUN=0
+ESP_MIB=512
+ROOT_MIB=1024
+ROOT_FS="ufs"
+ROOT_IMAGE=""
+LOADER_PATH="${LOADER_PATH:-}"
+PAYLOAD_TAR="${PAYLOAD_TAR:-}"
+
+usage() {
+    sed -n '2,31p' "$0"
+}
+
+die() {
+    printf 'build-live-installer: error: %s\n' "$*" >&2
+    exit 1
+}
+
+is_uint() {
+    case "$1" in
+        ''|*[!0-9]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+sha256_file() {
+    _path="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$_path" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$_path" | awk '{print $1}'
+    elif command -v sha256 >/dev/null 2>&1; then
+        sha256 -q "$_path"
+    else
+        die "no SHA-256 tool found (need sha256sum, shasum, or sha256)"
+    fi
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --arch)
+            [ "$#" -ge 2 ] || die "--arch requires a value"
+            ARCH="$2"
+            shift
+            ;;
+        -o|--output)
+            [ "$#" -ge 2 ] || die "$1 requires a path"
+            OUTPUT="$2"
+            shift
+            ;;
+        --stage-dir)
+            [ "$#" -ge 2 ] || die "--stage-dir requires a directory path"
+            STAGE_DIR="$2"
+            shift
+            ;;
+        --stage-only)
+            STAGE_ONLY=1
+            ;;
+        --dry-run)
+            DRY_RUN=1
+            ;;
+        --esp-mib)
+            [ "$#" -ge 2 ] || die "--esp-mib requires an integer >= 512"
+            ESP_MIB="$2"
+            shift
+            ;;
+        --root-mib)
+            [ "$#" -ge 2 ] || die "--root-mib requires an integer >= 256"
+            ROOT_MIB="$2"
+            shift
+            ;;
+        --root-fs)
+            [ "$#" -ge 2 ] || die "--root-fs requires 'ufs' or 'tessera'"
+            ROOT_FS="$2"
+            shift
+            ;;
+        --root-image)
+            [ "$#" -ge 2 ] || die "--root-image requires a file path"
+            ROOT_IMAGE="$2"
+            shift
+            ;;
+        --loader)
+            [ "$#" -ge 2 ] || die "--loader requires a file path"
+            LOADER_PATH="$2"
+            shift
+            ;;
+        --payload-tar)
+            [ "$#" -ge 2 ] || die "--payload-tar requires a file path"
+            PAYLOAD_TAR="$2"
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            die "unknown argument: $1"
+            ;;
+    esac
+    shift
+done
+
+case "$ARCH" in
+    arm64|aarch64)
+        ARCH="arm64"
+        RUST_TARGET="aarch64-unknown-freebsd"
+        EFI_FALLBACK="BOOTAA64.EFI"
+        SYSROOT_DEFAULT="$ROOT/sysroot"
+        AMD64_BUS_KMODS=0
+        ;;
+    amd64|x86_64)
+        ARCH="amd64"
+        RUST_TARGET="x86_64-unknown-freebsd"
+        EFI_FALLBACK="BOOTX64.EFI"
+        SYSROOT_DEFAULT="$ROOT/sysroot-amd64"
+        AMD64_BUS_KMODS=1
+        ;;
+    *)
+        die "unsupported ARCH '$ARCH' (expected arm64 or amd64)"
+        ;;
+esac
+
+is_uint "$ESP_MIB" || die "--esp-mib must be an integer, got '$ESP_MIB'"
+[ "$ESP_MIB" -ge 512 ] || die "--esp-mib must be >= 512 MiB per docs/spec/conditor.md §5.2 (got $ESP_MIB)"
+is_uint "$ROOT_MIB" || die "--root-mib must be an integer, got '$ROOT_MIB'"
+[ "$ROOT_MIB" -ge 256 ] || die "--root-mib must be >= 256 MiB (got $ROOT_MIB)"
+case "$ROOT_FS" in
+    ufs|tessera) ;;
+    *) die "--root-fs must be 'ufs' or 'tessera', got '$ROOT_FS'" ;;
+esac
+
+if [ -z "$OUTPUT" ]; then
+    OUTPUT="$ROOT/scratch/atrium-live-installer-${ARCH}.raw"
+fi
+
+# Manage staging directory lifetime: only delete temp dirs we created ourselves.
+OWNED_TMP_DIR=""
+cleanup() {
+    if [ -n "$OWNED_TMP_DIR" ] && [ -d "$OWNED_TMP_DIR" ]; then
+        rm -rf "$OWNED_TMP_DIR"
+    fi
+}
+trap cleanup EXIT INT TERM
+
+if [ -n "$STAGE_DIR" ]; then
+    mkdir -p "$STAGE_DIR"
+    STAGE="$STAGE_DIR"
+else
+    OWNED_TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/atrium-live-stage.XXXXXX")"
+    STAGE="$OWNED_TMP_DIR"
+fi
+
+ESP_STAGE="$STAGE/esp"
+ROOT_STAGE="$STAGE/root"
+PAYLOAD_STAGE="$ROOT_STAGE/atrium/install-payload"
+IMG_WORK="$STAGE/work"
+
+rm -rf "$ESP_STAGE" "$ROOT_STAGE" "$IMG_WORK"
+mkdir -p \
+    "$ESP_STAGE/EFI/BOOT" \
+    "$ESP_STAGE/EFI/atrium" \
+    "$ESP_STAGE/efi/freebsd" \
+    "$ROOT_STAGE/boot/kernel" \
+    "$ROOT_STAGE/boot/lua" \
+    "$ROOT_STAGE/etc/atrium" \
+    "$ROOT_STAGE/etc/rc.d" \
+    "$ROOT_STAGE/usr/local/bin" \
+    "$ROOT_STAGE/usr/local/share/atrium/bundles" \
+    "$ROOT_STAGE/usr/share/fonts/atrium/phosphor" \
+    "$ROOT_STAGE/usr/share/fonts/atrium/ibm-plex" \
+    "$ROOT_STAGE/usr/local/share/fonts/phosphor" \
+    "$ROOT_STAGE/atrium/sockets/installer" \
+    "$ROOT_STAGE/var/db/atrium" \
+    "$ROOT_STAGE/var/run" \
+    "$ROOT_STAGE/tmp" \
+    "$ROOT_STAGE/dev" \
+    "$PAYLOAD_STAGE" \
+    "$IMG_WORK"
+
+chmod 0755 "$ROOT_STAGE" "$ROOT_STAGE/atrium/sockets/installer"
+chmod 1777 "$ROOT_STAGE/tmp"
+
+# ── 1. Resolve & stage UEFI bootloader (\EFI\BOOT\BOOT{AA64,X64}.EFI + \EFI\atrium\loader.efi) ──
+if [ -z "$LOADER_PATH" ]; then
+    for cand in \
+        "$SYSROOT_DEFAULT/boot/loader_lua.efi" \
+        "$SYSROOT_DEFAULT/boot/loader.efi" \
+        "/boot/loader_lua.efi" \
+        "/boot/loader.efi"
+    do
+        if [ -f "$cand" ]; then
+            LOADER_PATH="$cand"
+            break
+        fi
+    done
+fi
+
+LOADER_STUB=0
+if [ -n "$LOADER_PATH" ] && [ -f "$LOADER_PATH" ]; then
+    cp "$LOADER_PATH" "$ESP_STAGE/EFI/atrium/loader.efi"
+    cp "$LOADER_PATH" "$ESP_STAGE/EFI/BOOT/$EFI_FALLBACK"
+    cp "$LOADER_PATH" "$ROOT_STAGE/boot/loader.efi"
+    chmod 0644 "$ESP_STAGE/EFI/atrium/loader.efi" "$ESP_STAGE/EFI/BOOT/$EFI_FALLBACK" "$ROOT_STAGE/boot/loader.efi"
+elif [ "$DRY_RUN" -eq 1 ] || [ "$STAGE_ONLY" -eq 1 ]; then
+    LOADER_STUB=1
+    printf 'ATRIUM_LIVE_LOADER_DRYRUN_STUB_%s\n' "$ARCH" > "$ESP_STAGE/EFI/atrium/loader.efi"
+    cp "$ESP_STAGE/EFI/atrium/loader.efi" "$ESP_STAGE/EFI/BOOT/$EFI_FALLBACK"
+    cp "$ESP_STAGE/EFI/atrium/loader.efi" "$ROOT_STAGE/boot/loader.efi"
+    chmod 0644 "$ESP_STAGE/EFI/atrium/loader.efi" "$ESP_STAGE/EFI/BOOT/$EFI_FALLBACK" "$ROOT_STAGE/boot/loader.efi"
+else
+    die "UEFI loader_lua.efi / loader.efi not found (pass --loader PATH or use --dry-run)"
+fi
+
+cat > "$ESP_STAGE/efi/freebsd/loader.env" <<'EOF'
+rootdev="gpt/atrium-live:"
+currdev="gpt/atrium-live:"
+EOF
+chmod 0644 "$ESP_STAGE/efi/freebsd/loader.env"
+
+# ── 2. Generate live loader.conf (Safe Graphics default, 5 s menu, zero atrium_gpu_*) ──
+cat > "$ROOT_STAGE/boot/loader.conf" <<EOF
+# Atrium OS Live Installer loader.conf (docs/spec/conditor.md §2)
+# Boots Safe Graphics by default with a 5-second bootloader menu.
+# Native GPU drivers (atrium_gpu_*) are intentionally excluded on live media.
+kernel="kernel"
+module_path="/boot/kernel"
+autoboot_delay="5"
+boot_multicons="YES"
+loader_brand="atrium"
+loader_menu_title="Atrium OS Live Installer"
+vfs.root.mountfrom="${ROOT_FS}:/dev/gpt/atrium-live"
+kern.sched.name="Laminar"
+conditor.mode="gui"
+
+# Safe Graphics firmware linear framebuffer (EFI GOP / VBE / simplefb)
+atrium_bootfb_load="YES"
+
+# Core filesystems, zram swap, and TPM 2.0 probe support
+tessera_fs_load="YES"
+nullfs_load="YES"
+unionfs_load="YES"
+tmpfs_load="YES"
+fdescfs_load="YES"
+fusefs_load="YES"
+atrium_zram_load="YES"
+tpm_load="YES"
+
+# HID & laptop input buses
+hidraw_load="YES"
+iichid_load="YES"
+EOF
+
+if [ "$AMD64_BUS_KMODS" -eq 1 ]; then
+    cat >> "$ROOT_STAGE/boot/loader.conf" <<'EOF'
+ig4_load="YES"
+iicbus_load="YES"
+EOF
+fi
+
+cat >> "$ROOT_STAGE/boot/loader.conf" <<'EOF'
+
+# Audio (non-fatal if absent)
+snd_uaudio_load="YES"
+
+# USB Ethernet NIC dongles
+if_ure_load="YES"
+if_cdce_load="YES"
+if_axge_load="YES"
+EOF
+chmod 0644 "$ROOT_STAGE/boot/loader.conf"
+
+# Mirror loader.conf onto the ESP so standalone ESP inspection & loader overrides see it.
+mkdir -p "$ESP_STAGE/EFI/atrium"
+cp "$ROOT_STAGE/boot/loader.conf" "$ESP_STAGE/EFI/atrium/loader.conf"
+chmod 0644 "$ESP_STAGE/EFI/atrium/loader.conf"
+
+# ── 3. Generate 5-second Lua boot menu (Safe Graphics / Serial Text Fallback / Verbose Safe ACPI) ──
+cat > "$ROOT_STAGE/boot/lua/conditor-menu.lua" <<'EOF'
+-- Atrium OS Live Installer bootloader menu (docs/spec/conditor.md §2.1)
+-- Default countdown: 5 seconds -> Safe Graphics (atrium_bootfb).
+local core = require("core")
+local menu = require("menu")
+
+local conditor_entries = {
+    {
+        entry_type = core.MENU_ENTRY,
+        name = "Install Atrium (Safe Graphics - Default)",
+        func = function()
+            loader.setenv("conditor.mode", "gui")
+            loader.setenv("atrium_bootfb_load", "YES")
+            core.boot()
+        end,
+    },
+    {
+        entry_type = core.MENU_ENTRY,
+        name = "Install Atrium (Serial / Text Fallback)",
+        func = function()
+            loader.setenv("console", "comconsole,efi")
+            loader.setenv("conditor.mode", "tui")
+            core.boot()
+        end,
+    },
+    {
+        entry_type = core.MENU_ENTRY,
+        name = "Install Atrium (Verbose / Safe ACPI)",
+        func = function()
+            loader.setenv("boot_verbose", "YES")
+            loader.setenv("debug.acpi.disabled", "thermal")
+            loader.setenv("conditor.mode", "gui")
+            core.boot()
+        end,
+    },
+}
+
+menu.welcome = {
+    entries = conditor_entries,
+}
+EOF
+chmod 0644 "$ROOT_STAGE/boot/lua/conditor-menu.lua"
+
+# ── 4. Stage live markers, live session env, fstab, rc.conf, and rc.d scripts ──
+cat > "$ROOT_STAGE/etc/atrium/live-media" <<EOF
+# Atrium OS read-only live installer marker (docs/spec/conditor.md §3.1)
+mode=live-installer
+arch=${ARCH}
+EOF
+cp "$ROOT_STAGE/etc/atrium/live-media" "$ROOT_STAGE/etc/atrium/live-media.marker"
+chmod 0644 "$ROOT_STAGE/etc/atrium/live-media" "$ROOT_STAGE/etc/atrium/live-media.marker"
+
+cat > "$ROOT_STAGE/etc/atrium/live-session.env" <<'EOF'
+FRESCOD_SCANOUT=bootfb
+FRESCOD_SPLIT=0
+CONDITOR_SOCKET=/atrium/sockets/installer/conditord.sock
+CONDITOR_LIVE_MARKER=/etc/atrium/live-media.marker
+EOF
+chmod 0644 "$ROOT_STAGE/etc/atrium/live-session.env"
+
+cat > "$ROOT_STAGE/etc/fstab" <<EOF
+# Atrium OS Live Installer /etc/fstab (read-only live root + tmpfs overlays; no disk swap)
+/dev/gpt/atrium-live	/		${ROOT_FS}	ro		0	0
+tmpfs			/tmp		tmpfs	rw,mode=1777	0	0
+tmpfs			/var/run	tmpfs	rw		0	0
+EOF
+chmod 0644 "$ROOT_STAGE/etc/fstab"
+
+cat > "$ROOT_STAGE/etc/rc.conf" <<'EOF'
+# Atrium OS Live Installer /etc/rc.conf (100% offline-capable, Safe Graphics)
+hostname="atrium-live"
+dumpdev="NO"
+atrium_zram_enable="YES"
+conditord_enable="YES"
+tactusd_enable="YES"
+frescod_enable="YES"
+frescod_env="FRESCOD_SCANOUT=bootfb"
+sendmail_enable="NONE"
+sendmail_submit_enable="NO"
+sendmail_outbound_enable="NO"
+sendmail_msp_queue_enable="NO"
+update_motd="NO"
+EOF
+chmod 0644 "$ROOT_STAGE/etc/rc.conf"
+
+cat > "$ROOT_STAGE/etc/rc.d/conditord-live" <<'EOF'
+#!/bin/sh
+# PROVIDE: conditord_live
+# REQUIRE: FILESYSTEMS
+# BEFORE: frescod
+# KEYWORD: nojail
+
+. /etc/rc.subr
+
+name="conditord_live"
+rcvar="conditord_enable"
+command="/usr/local/bin/conditord"
+command_args="--socket /atrium/sockets/installer/conditord.sock --live-marker /etc/atrium/live-media.marker"
+start_precmd="conditord_live_prestart"
+
+conditord_live_prestart()
+{
+    if [ ! -f /etc/atrium/live-media.marker ]; then
+        warn "conditord refused: /etc/atrium/live-media.marker absent"
+        return 1
+    fi
+    pw groupshow _installer >/dev/null 2>&1 || pw groupadd _installer
+    pw usershow _installer >/dev/null 2>&1 || pw useradd _installer -g _installer -d /nonexistent -s /usr/sbin/nologin
+    install -d -m 0755 -o root -g wheel /atrium/sockets/installer
+}
+
+load_rc_config "$name"
+run_rc_command "$1"
+EOF
+chmod 0755 "$ROOT_STAGE/etc/rc.d/conditord-live"
+
+# Stage atrium-oobe/etc/rc.d/atrium-gpu-trial when present.
+GPU_TRIAL_RC_SRC="$ROOT/atrium-oobe/etc/rc.d/atrium-gpu-trial"
+GPU_TRIAL_RC_STAGED=0
+if [ -f "$GPU_TRIAL_RC_SRC" ]; then
+    cp "$GPU_TRIAL_RC_SRC" "$ROOT_STAGE/etc/rc.d/atrium-gpu-trial"
+    chmod 0755 "$ROOT_STAGE/etc/rc.d/atrium-gpu-trial"
+    GPU_TRIAL_RC_STAGED=1
+elif [ "$DRY_RUN" -eq 0 ] && [ "$STAGE_ONLY" -eq 0 ]; then
+    die "missing required rc.d script: $GPU_TRIAL_RC_SRC"
+fi
+
+# ── 5. Stage fonts (Phosphor icon font + IBM Plex Sans/Mono) ──
+PHOSPHOR_SRC="$ROOT/fonts/phosphor/Phosphor.ttf"
+[ -f "$PHOSPHOR_SRC" ] || die "missing required icon font: $PHOSPHOR_SRC"
+cp "$PHOSPHOR_SRC" "$ROOT_STAGE/usr/share/fonts/atrium/phosphor/Phosphor.ttf"
+cp "$PHOSPHOR_SRC" "$ROOT_STAGE/usr/local/share/fonts/phosphor/Phosphor.ttf"
+chmod 0644 \
+    "$ROOT_STAGE/usr/share/fonts/atrium/phosphor/Phosphor.ttf" \
+    "$ROOT_STAGE/usr/local/share/fonts/phosphor/Phosphor.ttf"
+
+if [ -d "$ROOT/fonts/ibm-plex" ]; then
+    for font_file in "$ROOT/fonts/ibm-plex"/*.ttf; do
+        [ -f "$font_file" ] || continue
+        cp "$font_file" "$ROOT_STAGE/usr/share/fonts/atrium/ibm-plex/"
+        chmod 0644 "$ROOT_STAGE/usr/share/fonts/atrium/ibm-plex/$(basename "$font_file")"
+    done
+fi
+
+# ── 5b. Stage mandatory frescod SPIR-V shader bundles (atrium-core & atrium-text) ──
+CORE_SPV_COUNT=0
+TEXT_SPV_COUNT=0
+for bundle_name in atrium-core atrium-text; do
+    bundle_src="$ROOT/bundles/$bundle_name"
+    nspv=0
+    if [ -d "$bundle_src" ]; then
+        nspv="$(find "$bundle_src" -name '*.spv' | wc -l | tr -d ' ')"
+    fi
+    if [ "$bundle_name" = "atrium-core" ]; then
+        CORE_SPV_COUNT="$nspv"
+    else
+        TEXT_SPV_COUNT="$nspv"
+    fi
+    if [ "$nspv" -gt 0 ]; then
+        cp -R "$bundle_src" "$ROOT_STAGE/usr/local/share/atrium/bundles/$bundle_name"
+    elif [ "$bundle_name" = "atrium-core" ] && [ "$DRY_RUN" -eq 0 ] && [ "$STAGE_ONLY" -eq 0 ]; then
+        die "bundles/atrium-core has 0 compiled .spv shaders (build with bundles/atrium-core/build.sh); frescod requires them at startup"
+    fi
+done
+
+# ── 6. Stage cross-built userspace binaries ──
+STAGED_BINS=0
+MISSING_BINS=""
+stage_bin() {
+    _name="$1"
+    _src="$2"
+    _req="$3"
+    if [ -f "$_src" ]; then
+        cp "$_src" "$ROOT_STAGE/usr/local/bin/$_name"
+        chmod 0755 "$ROOT_STAGE/usr/local/bin/$_name"
+        STAGED_BINS=$((STAGED_BINS + 1))
+    else
+        MISSING_BINS="${MISSING_BINS} ${_name}"
+        if [ "$_req" = "1" ] && [ "$DRY_RUN" -eq 0 ] && [ "$STAGE_ONLY" -eq 0 ]; then
+            die "missing cross-built binary for $RUST_TARGET: $_src"
+        fi
+    fi
+}
+
+stage_bin "conditord"          "$ROOT/conditor/target/$RUST_TARGET/release/conditord"          1
+stage_bin "atrium-install"     "$ROOT/conditor/target/$RUST_TARGET/release/atrium-install"     1
+stage_bin "atrium-install-tui" "$ROOT/conditor/target/$RUST_TARGET/release/atrium-install-tui" 1
+stage_bin "atrium-oobe"        "$ROOT/atrium-oobe/target/$RUST_TARGET/release/atrium-oobe"     1
+stage_bin "frescod"            "$ROOT/frescod/target/$RUST_TARGET/release/frescod"             1
+stage_bin "tactusd"            "$ROOT/tactus/target/$RUST_TARGET/release/tactusd"              1
+stage_bin "mkfs-tessera"       "$ROOT/atrium-tessera/rs/target/$RUST_TARGET/release/mkfs-tessera" 0
+stage_bin "tessera-fsck"       "$ROOT/atrium-tessera/rs/target/$RUST_TARGET/release/tessera-fsck" 0
+
+# ── 7. Stage verifiable base OS payload + MANIFEST.sha256 ──
+# Target payload strictly excludes conditord and /etc/atrium/live-media* markers!
+if [ -n "$PAYLOAD_TAR" ]; then
+    [ -f "$PAYLOAD_TAR" ] || die "--payload-tar not found: $PAYLOAD_TAR"
+    PAYLOAD_NAME="$(basename "$PAYLOAD_TAR")"
+    case "$PAYLOAD_NAME" in
+        *.tar|*.txz|*.tgz|*.tar.zst) ;;
+        *) die "--payload-tar must end in .tar, .txz, .tgz, or .tar.zst: $PAYLOAD_NAME" ;;
+    esac
+    cp "$PAYLOAD_TAR" "$PAYLOAD_STAGE/$PAYLOAD_NAME"
+    chmod 0644 "$PAYLOAD_STAGE/$PAYLOAD_NAME"
+else
+    PAYLOAD_NAME="base-os.tar"
+    PAYLOAD_TREE="$IMG_WORK/payload-tree"
+    mkdir -p \
+        "$PAYLOAD_TREE/boot/kernel" \
+        "$PAYLOAD_TREE/etc/atrium" \
+        "$PAYLOAD_TREE/etc/rc.d" \
+        "$PAYLOAD_TREE/usr/local/bin" \
+        "$PAYLOAD_TREE/usr/local/share/atrium/bundles" \
+        "$PAYLOAD_TREE/usr/share/fonts/atrium/phosphor" \
+        "$PAYLOAD_TREE/usr/share/fonts/atrium/ibm-plex" \
+        "$PAYLOAD_TREE/var/db/atrium" \
+        "$PAYLOAD_TREE/tmp" \
+        "$PAYLOAD_TREE/dev"
+    chmod 0755 "$PAYLOAD_TREE"
+    chmod 1777 "$PAYLOAD_TREE/tmp"
+
+    printf 'atrium-base-payload\narch=%s\n' "$ARCH" > "$PAYLOAD_TREE/etc/atrium/release"
+    chmod 0644 "$PAYLOAD_TREE/etc/atrium/release"
+    cp "$ROOT_STAGE/usr/share/fonts/atrium/phosphor/Phosphor.ttf" \
+        "$PAYLOAD_TREE/usr/share/fonts/atrium/phosphor/Phosphor.ttf"
+    for font_file in "$ROOT_STAGE/usr/share/fonts/atrium/ibm-plex"/*.ttf; do
+        [ -f "$font_file" ] || continue
+        cp "$font_file" "$PAYLOAD_TREE/usr/share/fonts/atrium/ibm-plex/"
+    done
+    for bundle_name in atrium-core atrium-text; do
+        if [ -d "$ROOT_STAGE/usr/local/share/atrium/bundles/$bundle_name" ]; then
+            cp -R "$ROOT_STAGE/usr/local/share/atrium/bundles/$bundle_name" \
+                "$PAYLOAD_TREE/usr/local/share/atrium/bundles/$bundle_name"
+        fi
+    done
+    if [ "$GPU_TRIAL_RC_STAGED" -eq 1 ]; then
+        cp "$ROOT_STAGE/etc/rc.d/atrium-gpu-trial" "$PAYLOAD_TREE/etc/rc.d/atrium-gpu-trial"
+        chmod 0755 "$PAYLOAD_TREE/etc/rc.d/atrium-gpu-trial"
+    fi
+    for target_bin in atrium-oobe frescod tactusd; do
+        if [ -f "$ROOT_STAGE/usr/local/bin/$target_bin" ]; then
+            cp "$ROOT_STAGE/usr/local/bin/$target_bin" "$PAYLOAD_TREE/usr/local/bin/$target_bin"
+            chmod 0755 "$PAYLOAD_TREE/usr/local/bin/$target_bin"
+        fi
+    done
+
+    tar -cf "$PAYLOAD_STAGE/$PAYLOAD_NAME" -C "$PAYLOAD_TREE" .
+    chmod 0644 "$PAYLOAD_STAGE/$PAYLOAD_NAME"
+fi
+
+PAYLOAD_SHA="$(sha256_file "$PAYLOAD_STAGE/$PAYLOAD_NAME")"
+printf '%s  %s\n' "$PAYLOAD_SHA" "$PAYLOAD_NAME" > "$PAYLOAD_STAGE/MANIFEST.sha256"
+chmod 0644 "$PAYLOAD_STAGE/MANIFEST.sha256"
+
+# ── 8. Self-validate staged live installer invariants ──
+# (Runs in both --dry-run / --stage-dir and full image builds.)
+[ -f "$ESP_STAGE/EFI/BOOT/$EFI_FALLBACK" ] || die "validation failed: missing ESP fallback $EFI_FALLBACK"
+[ -f "$ESP_STAGE/EFI/atrium/loader.efi" ] || die "validation failed: missing ESP EFI/atrium/loader.efi"
+[ -f "$ROOT_STAGE/etc/atrium/live-media" ] || die "validation failed: missing /etc/atrium/live-media"
+[ -f "$ROOT_STAGE/etc/atrium/live-media.marker" ] || die "validation failed: missing /etc/atrium/live-media.marker"
+[ -f "$ROOT_STAGE/usr/share/fonts/atrium/phosphor/Phosphor.ttf" ] || die "validation failed: missing Phosphor.ttf"
+grep -q '^FRESCOD_SCANOUT=bootfb$' "$ROOT_STAGE/etc/atrium/live-session.env" \
+    || die "validation failed: FRESCOD_SCANOUT=bootfb missing from live-session.env"
+grep -q '^autoboot_delay="5"$' "$ROOT_STAGE/boot/loader.conf" \
+    || die "validation failed: autoboot_delay=5 missing from loader.conf"
+grep -q "^vfs\\.root\\.mountfrom=\"${ROOT_FS}:/dev/gpt/atrium-live\"$" "$ROOT_STAGE/boot/loader.conf" \
+    || die "validation failed: vfs.root.mountfrom mismatch with --root-fs=$ROOT_FS"
+grep -Eq "^/dev/gpt/atrium-live[[:space:]]+/[[:space:]]+${ROOT_FS}[[:space:]]+ro" "$ROOT_STAGE/etc/fstab" \
+    || die "validation failed: /etc/fstab root fs mismatch with --root-fs=$ROOT_FS"
+
+for req_kmod in atrium_bootfb hidraw iichid snd_uaudio if_ure if_cdce if_axge; do
+    grep -q "^${req_kmod}_load=\"YES\"$" "$ROOT_STAGE/boot/loader.conf" \
+        || die "validation failed: ${req_kmod}_load=\"YES\" missing from loader.conf"
+done
+if [ "$AMD64_BUS_KMODS" -eq 1 ]; then
+    for req_kmod in ig4 iicbus; do
+        grep -q "^${req_kmod}_load=\"YES\"$" "$ROOT_STAGE/boot/loader.conf" \
+            || die "validation failed: amd64 ${req_kmod}_load=\"YES\" missing from loader.conf"
+    done
+fi
+if grep -E '^atrium_gpu_[a-z0-9_]*_load=' "$ROOT_STAGE/boot/loader.conf" >/dev/null 2>&1; then
+    die "validation failed: native atrium_gpu_* driver must NOT be loaded in live loader.conf"
+fi
+
+# Verify MANIFEST.sha256 digest and ensure target payload omits conditord & live markers.
+MANIFEST_CHECK_COUNT=0
+while IFS= read -r line; do
+    case "$line" in
+        ''|'#'*) continue ;;
+    esac
+    exp_hash="$(printf '%s\n' "$line" | awk '{print $1}')"
+    rel_file="$(printf '%s\n' "$line" | awk '{print $2}')"
+    [ -n "$exp_hash" ] && [ -n "$rel_file" ] || die "malformed MANIFEST.sha256 line: $line"
+    [ -f "$PAYLOAD_STAGE/$rel_file" ] || die "MANIFEST.sha256 references missing artifact: $rel_file"
+    got_hash="$(sha256_file "$PAYLOAD_STAGE/$rel_file")"
+    [ "$exp_hash" = "$got_hash" ] || die "SHA-256 mismatch for $rel_file: expected $exp_hash got $got_hash"
+    MANIFEST_CHECK_COUNT=$((MANIFEST_CHECK_COUNT + 1))
+done < "$PAYLOAD_STAGE/MANIFEST.sha256"
+[ "$MANIFEST_CHECK_COUNT" -ge 1 ] || die "MANIFEST.sha256 verified zero artifacts"
+
+if [ -z "$PAYLOAD_TAR" ]; then
+    if tar -tf "$PAYLOAD_STAGE/$PAYLOAD_NAME" | grep -E '(^|\./)(usr/local/bin/conditord|etc/atrium/live-media)' >/dev/null 2>&1; then
+        die "validation failed: target base payload must not contain conditord or live-media marker"
+    fi
+fi
+
+# Record a machine-readable staging summary inside STAGE (cleaned up in --dry-run).
+cat > "$STAGE/STAGING_SUMMARY.txt" <<EOF
+arch=${ARCH}
+rust_target=${RUST_TARGET}
+esp_mib=${ESP_MIB}
+root_mib=${ROOT_MIB}
+root_fs=${ROOT_FS}
+efi_fallback=${EFI_FALLBACK}
+loader_stub=${LOADER_STUB}
+gpu_trial_rc_staged=${GPU_TRIAL_RC_STAGED}
+atrium_core_spv=${CORE_SPV_COUNT}
+atrium_text_spv=${TEXT_SPV_COUNT}
+staged_binaries=${STAGED_BINS}
+missing_binaries=${MISSING_BINS:-none}
+payload=${PAYLOAD_NAME}
+payload_sha256=${PAYLOAD_SHA}
+EOF
+
+if [ "$DRY_RUN" -eq 1 ] || [ "$STAGE_ONLY" -eq 1 ]; then
+    printf 'build-live-installer: [%s] validated OK (arch=%s, ESP=%s MiB FAT32, root=%s MiB %s atrium-live)\n' \
+        "$( [ "$DRY_RUN" -eq 1 ] && printf 'dry-run' || printf 'stage-only' )" \
+        "$ARCH" "$ESP_MIB" "$ROOT_MIB" "$ROOT_FS"
+    printf '  ESP entries:     EFI/BOOT/%s, EFI/atrium/loader.efi, EFI/atrium/loader.conf\n' "$EFI_FALLBACK"
+    printf '  Safe graphics:   atrium_bootfb_load="YES", FRESCOD_SCANOUT=bootfb (atrium_gpu_* excluded)\n'
+    printf '  Shader bundles:  atrium-core (%s .spv), atrium-text (%s .spv)\n' "$CORE_SPV_COUNT" "$TEXT_SPV_COUNT"
+    printf '  Payload:         %s (sha256=%s, verified)\n' "$PAYLOAD_NAME" "$PAYLOAD_SHA"
+    printf '  Binaries staged: %s (missing in dry-run:%s)\n' "$STAGED_BINS" "${MISSING_BINS:- none}"
+    if [ -n "$STAGE_DIR" ]; then
+        printf '  Stage directory: %s\n' "$STAGE"
+    fi
+    exit 0
+fi
+
+# ── 9. Assemble bootable GPT disk image ──
+# Full bootable image assembly requires FreeBSD makefs + mkimg so the live root
+# partition carries a real, mountable filesystem (UFS2 via `makefs -t ffs`, or a
+# prebuilt Tessera image via `--root-fs tessera --root-image PATH`). Never write
+# an unbootable raw tar archive into a GPT filesystem partition.
+command -v makefs >/dev/null 2>&1 && command -v mkimg >/dev/null 2>&1 \
+    || die "makefs and mkimg are required to build a bootable GPT disk image (use --dry-run or --stage-dir DIR --stage-only on macOS/hosts without makefs+mkimg)"
+
+mkdir -p "$(dirname "$OUTPUT")"
+ESP_IMG="$IMG_WORK/esp.img"
+ROOT_IMG="$IMG_WORK/root.img"
+
+makefs -t msdos -s "${ESP_MIB}m" -o fat_type=32,sectors_per_cluster=1 "$ESP_IMG" "$ESP_STAGE"
+
+if [ "$ROOT_FS" = "ufs" ]; then
+    if [ -n "$ROOT_IMAGE" ]; then
+        [ -f "$ROOT_IMAGE" ] || die "--root-image not found: $ROOT_IMAGE"
+        ROOT_IMG="$ROOT_IMAGE"
+    else
+        makefs -t ffs -s "${ROOT_MIB}m" -o version=2 "$ROOT_IMG" "$ROOT_STAGE"
+    fi
+elif [ "$ROOT_FS" = "tessera" ]; then
+    [ -n "$ROOT_IMAGE" ] && [ -f "$ROOT_IMAGE" ] \
+        || die "--root-fs tessera requires a prebuilt mkfs-tessera image via --root-image PATH (makefs builds UFS2 only)"
+    ROOT_IMG="$ROOT_IMAGE"
+fi
+
+mkimg -s gpt \
+    -p "efi:=$ESP_IMG" \
+    -p "freebsd-ufs/atrium-live:=$ROOT_IMG" \
+    -o "$OUTPUT"
+
+OUT_SHA="$(sha256_file "$OUTPUT")"
+printf 'build-live-installer: built %s (arch=%s, ESP=%s MiB, root=%s MiB %s, sha256=%s)\n' \
+    "$OUTPUT" "$ARCH" "$ESP_MIB" "$ROOT_MIB" "$ROOT_FS" "$OUT_SHA"
+printf '  Vaahana USB test:  vaahana run ... --usb storage:%s,ro\n' "$OUTPUT"
+printf '  Vaahana disk test: vaahana x86-sys ... --disk %s,ro\n' "$OUTPUT"
