@@ -490,18 +490,54 @@ fn main() {
         let stepped = win.step_with(
             &mut app,
             Some(Duration::from_millis(if asking.is_some() || busy { 20 } else { 250 })),
-            |ev| match ev {
-                fresco_client::Event::Key {
-                    hid_usage: 0x13,
-                    pressed: true,
-                    modifiers,
-                    repeat: false,
-                    ..
-                } if modifiers & 0b0001_0001 != 0 => {
-                    want_print = true;
-                    true
+            |ev| {
+                let fresco_client::Event::Key { pressed: true, repeat, .. } = ev else {
+                    return false;
+                };
+                let Some(pev) = pergola::input::translate(ev) else {
+                    return false;
+                };
+                // 1. Universal Command Palette (`Ctrl+Shift+P`) BEFORE `Ctrl+P` Print.
+                if !repeat && officina_chrome::CommandPaletteState::is_trigger_shortcut(&pev) {
+                    run.diagram.run_cmd(Cmd::TogglePalette);
+                    return true;
                 }
-                _ => false,
+                // 2. Fold Ribbon (`Ctrl+F1`) and Toggle Inspector (`Ctrl+Alt+I`).
+                if !repeat && run.diagram.ribbon_state.ribbon.handle_shortcut(&pev) {
+                    run.diagram.changed();
+                    return true;
+                }
+                if !repeat {
+                    if let pergola::event::Event::Key {
+                        key: pergola::event::Key::Char,
+                        modifiers,
+                        chars,
+                        ..
+                    } = &pev
+                    {
+                        let cmd_mod = modifiers.ctrl || modifiers.meta;
+                        if cmd_mod && modifiers.alt && !modifiers.shift && chars.eq_ignore_ascii_case("i") {
+                            run.diagram.run_cmd(Cmd::ToggleInspector);
+                            return true;
+                        }
+                        if cmd_mod && !modifiers.shift && !modifiers.alt && chars.eq_ignore_ascii_case("p") {
+                            want_print = true;
+                            return true;
+                        }
+                    }
+                }
+                // 3. When Command Palette is open, intercept Up/Down/Enter/Escape before TextField.
+                if run.diagram.palette.borrow().open {
+                    if let Some(choice) = run.diagram.palette.borrow_mut().handle_key(&pev) {
+                        if let Some(c) = choice {
+                            run.diagram.run_cmd(c);
+                        } else {
+                            run.diagram.changed();
+                        }
+                        return true;
+                    }
+                }
+                false
             },
         );
         match stepped {

@@ -7,6 +7,10 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use officina_chrome::{
+    CommandPaletteState, StatusToggle, ZoomAction, ZoomState, ZoomStatusBar, RIBBON_EXPANDED_H,
+    STATUS_BAR_H,
+};
 use officina_diagram::boolean::BoolOp;
 use officina_diagram::diff::{
     diff_diagrams, diff_summary_markdown, page_diff_highlights, ChangeKind, DiagramDiff,
@@ -37,7 +41,7 @@ use pergola::reactive::Mutable;
 use pergola::text_edit::TextEdit;
 use pergola::theme::{font, radius, type_size, Weight};
 use pergola::view::{Ctx, View};
-use pergola::widgets::{Button, TextField};
+use pergola::widgets::{phosphor, Button, TextField};
 
 use crate::canvas::{CanvasOutcome, CanvasState, QuickShapeKind, Tool};
 use crate::clipboard;
@@ -51,12 +55,13 @@ use crate::render::{
     render_page_paper, render_rulers, render_snap_grid, shape_center_in, DisplayListCache,
     RenderStats, RULER_SIZE,
 };
-use crate::stencil_dock::{self, DockAction, DockTab, DOCK_W, MY_MASTERS_PACK, TABS_H};
+use crate::ribbon::{self, DiagramRibbonState, RibbonDispatch, RibbonSnapshot};
+use crate::stencil_dock::{self, DockAction, DockTab, DockUiState, DOCK_W, MY_MASTERS_PACK};
 
 pub const PICKER_SLOT: u64 = 1;
-pub const TOOLBAR_H: f32 = 44.0;
+pub const TOOLBAR_H: f32 = RIBBON_EXPANDED_H;
 pub const BANNER_H: f32 = 28.0;
-pub const STATUS_H: f32 = 28.0;
+pub const STATUS_H: f32 = STATUS_BAR_H;
 
 static NEXT_DOC_KEY: AtomicU64 = AtomicU64::new(1);
 
@@ -203,6 +208,7 @@ pub enum Cmd {
     ZoomFit,
     ToggleGrid,
     ToggleSnap,
+    ToggleRulers,
     ToggleDock,
     ToggleInspector,
     TogglePalette,
@@ -247,6 +253,9 @@ enum UiAction {
     Cmd(Cmd),
     Dock(DockAction),
     Inspector(InspectorAction),
+    Ribbon(RibbonDispatch),
+    Zoom(ZoomAction),
+    CloseInspector,
     Find(FindAction),
     JumpToIssue(usize),
     CloseValidation,
@@ -271,7 +280,11 @@ pub struct DiagramApp {
     pub scale: Rc<Cell<f64>>,
     pub dock_open: Rc<Cell<bool>>,
     pub inspector_open: Rc<Cell<bool>>,
+    pub rulers_open: Rc<Cell<bool>>,
     pub minimap_open: Rc<Cell<bool>>,
+    pub ribbon_state: DiagramRibbonState,
+    pub dock_ui: DockUiState,
+    pub zoom_state: ZoomState,
     pub templates_open: Rc<Cell<bool>>,
     pub comments_open: Rc<Cell<bool>>,
     pub validation_open: Rc<Cell<bool>>,
@@ -322,7 +335,14 @@ impl DiagramApp {
         packs.extend(crate::doc::load_custom_stencils());
 
         let mut canvas = CanvasState::default();
-        let canvas_rect = compute_canvas_viewport(size, true, true, !doc.notes.is_empty());
+        let canvas_rect = compute_canvas_viewport(
+            size,
+            RIBBON_EXPANDED_H,
+            true,
+            false,
+            false,
+            !doc.notes.is_empty(),
+        );
         canvas.camera.viewport = canvas_rect;
         if let Some(p) = doc.current_page() {
             canvas.camera.fit_page(p.width_in, p.height_in);
@@ -331,7 +351,10 @@ impl DiagramApp {
         let ui = Mutable::with_dirty(Ui::default(), dirty.clone());
         let rev = Mutable::with_dirty(0u64, dirty.clone());
         let stencil_search = Mutable::with_dirty(TextEdit::new(""), dirty.clone());
-        let palette_query = Mutable::with_dirty(TextEdit::new(""), dirty.clone());
+        let palette_state = PaletteState::with_dirty(dirty.clone());
+        let ribbon_state = DiagramRibbonState::with_dirty(dirty.clone());
+        let dock_ui = DockUiState::with_dirty(dirty.clone());
+        let zoom_state = ZoomState::with_dirty(canvas.camera.zoom, dirty.clone());
         let password = Mutable::with_dirty(PasswordBar::default(), dirty.clone());
         let password_text = Mutable::with_dirty(TextEdit::new(""), dirty.clone());
         let page_rename_text = Mutable::with_dirty(TextEdit::new(""), dirty.clone());
@@ -351,8 +374,12 @@ impl DiagramApp {
             size: Rc::new(Cell::new(size)),
             scale: Rc::new(Cell::new(1.0)),
             dock_open: Rc::new(Cell::new(true)),
-            inspector_open: Rc::new(Cell::new(true)),
+            inspector_open: Rc::new(Cell::new(false)),
+            rulers_open: Rc::new(Cell::new(false)),
             minimap_open: Rc::new(Cell::new(true)),
+            ribbon_state,
+            dock_ui,
+            zoom_state,
             templates_open: Rc::new(Cell::new(false)),
             comments_open: Rc::new(Cell::new(false)),
             validation_open: Rc::new(Cell::new(false)),
@@ -378,7 +405,7 @@ impl DiagramApp {
             notes_dismissed: Rc::new(Cell::new(false)),
             stencils: Rc::new(RefCell::new(packs)),
             stencil_search,
-            palette: Rc::new(RefCell::new(PaletteState::new(palette_query))),
+            palette: Rc::new(RefCell::new(palette_state)),
             password,
             password_text,
             closing,
@@ -490,6 +517,33 @@ impl DiagramApp {
                 UiAction::Cmd(c) => self.run_cmd(c),
                 UiAction::Dock(da) => self.run_dock_action(da),
                 UiAction::Inspector(ia) => self.run_inspector_action(ia),
+                UiAction::Ribbon(rd) => match rd {
+                    RibbonDispatch::Cmd(c) => self.run_cmd(c),
+                    RibbonDispatch::Inspector(ia) => self.run_inspector_action(ia),
+                    RibbonDispatch::InsertTableSized { rows, cols } => {
+                        let _ = self.insert_table_sized(rows, cols);
+                    }
+                    RibbonDispatch::SetPageSize { width_in, height_in } => {
+                        self.set_page_size(width_in, height_in);
+                    }
+                },
+                UiAction::Zoom(za) => match za {
+                    ZoomAction::SetZoom(z) => self.set_zoom(z),
+                    ZoomAction::ZoomIn => self.run_cmd(Cmd::ZoomIn),
+                    ZoomAction::ZoomOut => self.run_cmd(Cmd::ZoomOut),
+                    ZoomAction::FitPage => self.run_cmd(Cmd::ZoomFit),
+                    ZoomAction::FitWidth => {
+                        if let Some(p) = self.doc.borrow().current_page() {
+                            let vw = (self.canvas.borrow().camera.viewport.w() as f64 - 48.0).max(64.0);
+                            let pw = (p.width_in * 96.0).max(1.0);
+                            self.set_zoom((vw / pw).clamp(0.10, 8.0));
+                        }
+                    }
+                },
+                UiAction::CloseInspector => {
+                    self.inspector_open.set(false);
+                    self.changed();
+                }
                 UiAction::Find(fa) => self.run_find_action(fa),
                 UiAction::JumpToIssue(idx) => {
                     let _ = self.jump_to_validation_issue(idx);
@@ -995,6 +1049,10 @@ impl DiagramApp {
                 let mut cv = self.canvas.borrow_mut();
                 cv.snap_to_grid = !cv.snap_to_grid;
                 drop(cv);
+                self.changed();
+            }
+            Cmd::ToggleRulers => {
+                self.rulers_open.set(!self.rulers_open.get());
                 self.changed();
             }
             Cmd::ToggleDock => {
@@ -2084,11 +2142,20 @@ impl DiagramApp {
 
     /// Inserts a crisp 3x3 native vector Table on the active page and selects it.
     pub fn insert_table(&self) -> Option<ShapeId> {
-        match self
-            .doc
-            .borrow_mut()
-            .insert_table(3, 3, &["Name", "Details", "Status"])
-        {
+        self.insert_table_sized(3, 3)
+    }
+
+    /// Inserts a native vector Table of `rows × cols` dimensions on the active page.
+    pub fn insert_table_sized(&self, rows: usize, cols: usize) -> Option<ShapeId> {
+        let r = rows.clamp(1, 16);
+        let c = cols.clamp(1, 16);
+        let default_headers: Vec<String> = if c == 3 {
+            vec!["Name".into(), "Details".into(), "Status".into()]
+        } else {
+            (1..=c).map(|i| format!("Col {i}")).collect()
+        };
+        let header_refs: Vec<&str> = default_headers.iter().map(String::as_str).collect();
+        match self.doc.borrow_mut().insert_table(r, c, &header_refs) {
             Ok(tid) => {
                 let mut cv = self.canvas.borrow_mut();
                 cv.editing_group = None;
@@ -2104,6 +2171,40 @@ impl DiagramApp {
                 None
             }
         }
+    }
+
+    /// Updates the active page's physical dimensions in inches as a single undoable op.
+    pub fn set_page_size(&self, width_in: f64, height_in: f64) {
+        if !(width_in.is_finite() && height_in.is_finite() && width_in >= 1.0 && height_in >= 1.0) {
+            return;
+        }
+        let mut doc = self.doc.borrow_mut();
+        let Some(p) = doc.current_page().cloned() else {
+            return;
+        };
+        doc.run(
+            "Page Setup",
+            vec![DiagramOp::SetPageMeta {
+                page_id: p.id,
+                name: p.name,
+                width_in,
+                height_in,
+                is_background: p.is_background,
+                back_page: p.back_page,
+                auto_expand: p.auto_expand,
+                grid_spacing_in: p.grid_spacing_in,
+                routing: p.routing,
+            }],
+        );
+        doc.status = format!("Page size set to {width_in:.2} × {height_in:.2} in.");
+        drop(doc);
+        if let Some(p) = self.doc.borrow().current_page() {
+            self.canvas
+                .borrow_mut()
+                .camera
+                .fit_page(p.width_in, p.height_in);
+        }
+        self.changed();
     }
 
     /// Updates a single cell `(row, col)` of `table_id` (supporting inline rich-text markup).
@@ -2328,8 +2429,10 @@ impl DiagramApp {
         };
         let vp = compute_canvas_viewport(
             self.size.get(),
+            self.ribbon_state.ribbon.height(),
             self.dock_open.get(),
             self.inspector_open.get(),
+            self.rulers_open.get(),
             has_notes,
         );
         let mut cv = self.canvas.borrow_mut();
@@ -2847,12 +2950,27 @@ impl DiagramApp {
             return;
         }
 
-        // 1. Command Palette (`Cmd+K`) and Smart Find & Replace (`Cmd+F`) always trigger cleanly.
-        if cmd && *key == Key::Char && chars.eq_ignore_ascii_case("k") {
+        // 0b. Ribbon fold (`Ctrl+F1`) and Inspector toggle (`Ctrl+Alt+I`).
+        if self.ribbon_state.ribbon.handle_shortcut(ev) {
+            self.changed();
+            return;
+        }
+        if cmd && modifiers.alt && !modifiers.shift && *key == Key::Char && chars.eq_ignore_ascii_case("i") {
+            self.run_cmd(Cmd::ToggleInspector);
+            return;
+        }
+
+        // 1. Command Palette (`Ctrl+Shift+P` universal, BEFORE `Ctrl+P` Print, plus Diagram
+        //    alias `Ctrl+K`/`Cmd+K`) and Smart Find & Replace (`Ctrl+F`/`Cmd+F`).
+        if CommandPaletteState::is_trigger_shortcut(ev) {
             self.run_cmd(Cmd::TogglePalette);
             return;
         }
-        if cmd && *key == Key::Char && chars.eq_ignore_ascii_case("f") {
+        if cmd && !modifiers.alt && *key == Key::Char && chars.eq_ignore_ascii_case("k") {
+            self.run_cmd(Cmd::TogglePalette);
+            return;
+        }
+        if cmd && !modifiers.alt && *key == Key::Char && chars.eq_ignore_ascii_case("f") {
             self.run_cmd(Cmd::ToggleFind);
             return;
         }
@@ -2995,7 +3113,7 @@ impl DiagramApp {
                 "s" if modifiers.shift => self.run_cmd(Cmd::SaveAs),
                 "s" => self.run_cmd(Cmd::Save),
                 "o" => self.run_cmd(Cmd::Open),
-                "p" => self.run_cmd(Cmd::Print),
+                "p" if !modifiers.shift => self.run_cmd(Cmd::Print),
                 "0" => self.run_cmd(Cmd::ZoomFit),
                 "1" => self.run_cmd(Cmd::ZoomReset),
                 "+" | "=" => self.run_cmd(Cmd::ZoomIn),
@@ -3030,22 +3148,25 @@ impl DiagramApp {
     }
 }
 
-fn compute_canvas_viewport(
+pub fn compute_canvas_viewport(
     size: (f32, f32),
+    ribbon_h: f32,
     dock_open: bool,
     inspector_open: bool,
+    rulers_open: bool,
     show_banner: bool,
 ) -> Rect {
     let (w, h) = size;
     let left = if dock_open { DOCK_W } else { 0.0 };
     let right = if inspector_open { INSPECTOR_W } else { 0.0 };
-    let top = TOOLBAR_H + if show_banner { BANNER_H } else { 0.0 };
-    let bottom = TABS_H + STATUS_H;
+    let top = ribbon_h + if show_banner { BANNER_H } else { 0.0 };
+    let bottom = STATUS_H;
+    let ruler = if rulers_open { RULER_SIZE } else { 0.0 };
     Rect::new(
-        left + RULER_SIZE,
-        top + RULER_SIZE,
-        (w - left - right - RULER_SIZE).max(64.0),
-        (h - top - bottom - RULER_SIZE).max(64.0),
+        left + ruler,
+        top + ruler,
+        (w - left - right - ruler).max(64.0),
+        (h - top - bottom - ruler).max(64.0),
     )
 }
 
@@ -3219,6 +3340,8 @@ impl View for DiagramApp {
 
         let dock_open = self.dock_open.get();
         let inspector_open = self.inspector_open.get();
+        let rulers_open = self.rulers_open.get();
+        let ribbon_h = self.ribbon_state.ribbon.height();
         let has_notes = {
             let d = self.doc.borrow();
             !d.notes.is_empty() && !self.notes_dismissed.get()
@@ -3231,87 +3354,71 @@ impl View for DiagramApp {
             radius: 0.0,
         });
 
-        // 2. Top Toolbar (Officina D13).
-        ctx.add(Node::Rect {
-            rect: Rect::new(0.0, 0.0, win_w, TOOLBAR_H),
-            fill: t.bg_surface(),
-            radius: 0.0,
-        });
-        ctx.add(Node::Path {
-            p0: (0.0, TOOLBAR_H - 1.0),
-            p1: (win_w, TOOLBAR_H - 1.0),
-            width: 1.0,
-            color: t.border_default(),
-        });
-
-        let active_tool = self.canvas.borrow().tool;
-        let paint_active = self.format_painter_armed.get();
-        let find_open = self.find.borrow().open;
-        let toolbar_items: &[(&str, f32, Cmd, bool)] = &[
-            ("Open", 42.0, Cmd::Open, false),
-            ("Tmpl", 42.0, Cmd::ToggleTemplates, self.templates_open.get()),
-            ("Save", 42.0, Cmd::Save, false),
-            ("Undo", 42.0, Cmd::Undo, false),
-            ("Redo", 42.0, Cmd::Redo, false),
-            ("Select", 46.0, Cmd::ToolSelect, active_tool == Tool::Select),
-            (
-                "Conn",
-                42.0,
-                Cmd::ToolConnectorOrtho,
-                matches!(active_tool, Tool::Connector { .. }),
-            ),
-            ("Pen", 36.0, Cmd::ToolPen, active_tool == Tool::Pen),
-            ("Dim", 36.0, Cmd::ToolDimension, active_tool == Tool::Dimension),
-            ("Vert", 38.0, Cmd::ToggleVertexEdit, active_tool == Tool::VertexEdit),
-            ("Rect", 40.0, Cmd::InsertRect, false),
-            ("Text", 40.0, Cmd::ToolText, active_tool == Tool::Text),
-            ("Paint", 42.0, Cmd::FormatPainter, paint_active),
-            ("Group", 46.0, Cmd::Group, false),
-            ("Align", 42.0, Cmd::AlignLeft, false),
-            ("Layout", 46.0, Cmd::LayoutTopDown, false),
-            ("Tree", 38.0, Cmd::LayoutOrgTree, false),
-            ("Net", 34.0, Cmd::LayoutNetwork, false),
-            ("FitPg", 40.0, Cmd::FitPageToContent, false),
-            ("Front", 42.0, Cmd::BringToFront, false),
-            ("-", 24.0, Cmd::ZoomOut, false),
-            ("+", 24.0, Cmd::ZoomIn, false),
-            ("Fit", 34.0, Cmd::ZoomFit, false),
-            ("Find", 38.0, Cmd::ToggleFind, find_open),
-            ("Cmt", 36.0, Cmd::ToggleComments, self.comments_open.get()),
-            ("Chk", 36.0, Cmd::CheckDiagram, self.validation_open.get()),
-            ("SVG", 36.0, Cmd::ExportSvg, false),
-            ("Print", 42.0, Cmd::Print, false),
-            ("Play", 34.0, Cmd::TogglePresentation, false),
-            ("Cmd+K", 52.0, Cmd::TogglePalette, false),
-        ];
-
-        let mut tx = 8.0;
-        for &(label, w, cmd, active) in toolbar_items {
-            if tx + w > win_w - 8.0 {
-                break;
-            }
+        // 2. Top 5-Tab Compact `OfficinaRibbon` (`72 px` expanded / `32 px` folded).
+        {
+            let snap = {
+                let d = self.doc.borrow();
+                let cv = self.canvas.borrow();
+                let page = d.current_page();
+                let first_sh = cv.selected.first().and_then(|&id| page.and_then(|p| p.shape(id)));
+                let has_table = first_sh
+                    .and_then(|sh| page.and_then(|p| find_table_for_shape(p, sh.id)))
+                    .is_some();
+                let base = RibbonSnapshot {
+                    doc_title: d.name.clone(),
+                    doc_dirty: d.dirty,
+                    can_undo: d.can_undo(),
+                    can_redo: d.can_redo(),
+                    undo_label: d.undo_labels().last().cloned(),
+                    active_tool: cv.tool,
+                    format_painter_armed: self.format_painter_armed.get(),
+                    dock_open,
+                    inspector_open,
+                    show_grid: cv.show_grid,
+                    snap_to_grid: cv.snap_to_grid,
+                    rulers_open,
+                    minimap_open: self.minimap_open.get(),
+                    find_open: self.find.borrow().open,
+                    comments_open: self.comments_open.get(),
+                    validation_open: self.validation_open.get(),
+                    validation_count: self.validation_issues.borrow().len(),
+                    diff_open: self.diff_open.get(),
+                    history_open: self.history_open.get(),
+                    shortcuts_open: self.shortcuts_open.get(),
+                    templates_open: self.templates_open.get(),
+                    active_theme_name: d.diagram.theme.name.clone(),
+                    page_jump_code: page.map_or(1, |p| p.routing.line_jump_code),
+                    page_is_landscape: page.is_none_or(|p| p.width_in >= p.height_in),
+                    sel_count: cv.selected.len(),
+                    has_table_selected: has_table,
+                    is_connector_selected: false,
+                    fill_mode: officina_chrome::FillMode::Solid,
+                    fill_color: None,
+                    stroke_color: None,
+                    stroke_width_pt: 0.75,
+                    dash_style: officina_chrome::DashStyle::Solid,
+                    begin_arrow: officina_chrome::ArrowheadKind::None,
+                    end_arrow: officina_chrome::ArrowheadKind::None,
+                    opacity: 1.0,
+                    font_format: officina_chrome::FontFormat::default(),
+                    conn_route_idx: 0,
+                    conn_waypoints: 0,
+                };
+                RibbonSnapshot::from_shape(first_sh, base)
+            };
             let actions = self.ui_actions.clone();
             let dirty = self.dirty_flag.clone();
-            let btn = if active {
-                Button::primary(label)
-            } else {
-                Button::secondary(label)
-            };
-            btn.at(tx, 6.0)
-                .width(w)
-                .on_click(move || {
-                    actions
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(UiAction::Cmd(cmd));
-                    dirty.store(true, Ordering::Release);
-                })
-                .render(ctx);
-            tx += w + 3.0;
+            ribbon::render_ribbon(ctx, win_w, &self.ribbon_state, &snap, move |rd| {
+                actions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(UiAction::Ribbon(rd));
+                dirty.store(true, Ordering::Release);
+            });
         }
 
         // 3. Import Notes / Inert Macros Banner.
-        let mut content_top = TOOLBAR_H;
+        let mut content_top = ribbon_h;
         if has_notes {
             let banner = Rect::new(0.0, content_top, win_w, BANNER_H);
             ctx.add(Node::Rect {
@@ -3353,11 +3460,11 @@ impl View for DiagramApp {
             content_top += BANNER_H;
         }
 
-        let content_h = (win_h - content_top - TABS_H - STATUS_H).max(80.0);
+        let content_h = (win_h - content_top - STATUS_H).max(80.0);
         let left_w = if dock_open { DOCK_W } else { 0.0 };
         let right_w = if inspector_open { INSPECTOR_W } else { 0.0 };
 
-        // 4. Collapsible left Stencil & Layer Dock.
+        // 4. Collapsible left Visual Stencil & Layer Dock (`164 px`).
         if dock_open {
             let dock_rect = Rect::new(0.0, content_top, DOCK_W, content_h);
             let packs = self.stencils.borrow();
@@ -3378,6 +3485,7 @@ impl View for DiagramApp {
                 self.stencil_search.clone(),
                 doc_ref.current_page(),
                 renaming_layer,
+                &self.dock_ui,
                 move |da| {
                     actions
                         .lock()
@@ -3388,18 +3496,19 @@ impl View for DiagramApp {
             );
         }
 
-        // 5. Center Canvas Area (Rulers + Vector Viewport).
+        // 5. Center Canvas Area (Optional Rulers + Vector Viewport).
         let canvas_outer = Rect::new(
             left_w,
             content_top,
             (win_w - left_w - right_w).max(80.0),
             content_h,
         );
+        let ruler_pad = if rulers_open { RULER_SIZE } else { 0.0 };
         let viewport = Rect::new(
-            canvas_outer.x() + RULER_SIZE,
-            canvas_outer.y() + RULER_SIZE,
-            (canvas_outer.w() - RULER_SIZE).max(48.0),
-            (canvas_outer.h() - RULER_SIZE).max(48.0),
+            canvas_outer.x() + ruler_pad,
+            canvas_outer.y() + ruler_pad,
+            (canvas_outer.w() - ruler_pad).max(48.0),
+            (canvas_outer.h() - ruler_pad).max(48.0),
         );
         {
             self.canvas.borrow_mut().camera.viewport = viewport;
@@ -3460,7 +3569,9 @@ impl View for DiagramApp {
                     }
                 }
                 render_overlays(ctx, page, &cam, &ov);
-                render_rulers(ctx, page, &cam, canvas_outer);
+                if rulers_open {
+                    render_rulers(ctx, page, &cam, canvas_outer);
+                }
                 if let Some(gid) = cv.editing_group {
                     let gname = page
                         .shape(gid)
@@ -3678,7 +3789,7 @@ impl View for DiagramApp {
             }
         }
 
-        // 6. Right-hand Contextual Inspector Panel.
+        // 6. Right-hand Scrollable Tabbed Contextual Inspector Panel (`248 px`, hidden by default).
         if inspector_open {
             let insp_rect = Rect::new(win_w - INSPECTOR_W, content_top, INSPECTOR_W, content_h);
             let doc_ref = self.doc.borrow();
@@ -3686,6 +3797,8 @@ impl View for DiagramApp {
             let ist = self.inspector_state.borrow().clone();
             let actions = self.ui_actions.clone();
             let dirty = self.dirty_flag.clone();
+            let a_cls = self.ui_actions.clone();
+            let d_cls = self.dirty_flag.clone();
             inspector::render_inspector(
                 ctx,
                 insp_rect,
@@ -3701,27 +3814,85 @@ impl View for DiagramApp {
                         .push(UiAction::Inspector(ia));
                     dirty.store(true, Ordering::Release);
                 },
+                move || {
+                    a_cls
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(UiAction::CloseInspector);
+                    d_cls.store(true, Ordering::Release);
+                },
             );
         }
 
-        // 7. Bottom Page Tabs bar (clamped so it stays visible at 1280x720 and smaller heights).
-        let status_y = (win_h - STATUS_H).max(content_top + 80.0).min((win_h - STATUS_H).max(0.0));
-        let tabs_y = (status_y - TABS_H).max(0.0);
-        let tabs_rect = Rect::new(0.0, tabs_y, win_w, TABS_H);
-        {
-            let doc_ref = self.doc.borrow();
-            let actions = self.ui_actions.clone();
-            let dirty = self.dirty_flag.clone();
-            let renaming = self
-                .renaming_page
-                .get()
-                .map(|idx| (idx, self.page_rename_text.clone()));
-            stencil_dock::render_page_tabs(
+        // 7. Unified Bottom `28 px` `ZoomStatusBar` (Compact Page Tabs + `+` + `⋯` + Quiet Status + View Toggles + Zoom HUD).
+        let status_y = (win_h - STATUS_H).max(0.0);
+        let status_rect = Rect::new(0.0, status_y, win_w, STATUS_H);
+        let (cam_zoom, show_grid, snap_to_grid, quiet_status, pages_snap, active_page_idx) = {
+            let d = self.doc.borrow();
+            let cv = self.canvas.borrow();
+            let shape_count = d.current_page().map_or(0, |p| p.shapes.len());
+            let sel_count = cv.selected.len();
+            let summary = if d.status.is_empty() {
+                format!(
+                    "Shapes: {shape_count} · Sel: {sel_count} · {:.2}, {:.2} in",
+                    cv.cursor_in.0, cv.cursor_in.1
+                )
+            } else {
+                format!(
+                    "Shapes: {shape_count} · Sel: {sel_count} · {}",
+                    d.status
+                )
+            };
+            (
+                cv.camera.zoom,
+                cv.show_grid,
+                cv.snap_to_grid,
+                summary,
+                d.diagram.pages.clone(),
+                d.page_idx,
+            )
+        };
+        let clamped_zoom = cam_zoom.clamp(self.zoom_state.min, self.zoom_state.max);
+        if (self.zoom_state.zoom.get() - clamped_zoom).abs() > 1e-4 {
+            self.zoom_state.zoom.set(clamped_zoom);
+        }
+
+        let renaming_page = self
+            .renaming_page
+            .get()
+            .map(|idx| (idx, self.page_rename_text.clone()));
+        let page_ops_menu = self.dock_ui.page_ops_menu.clone();
+        let a_dock = self.ui_actions.clone();
+        let d_dock = self.dirty_flag.clone();
+
+        let a_gr = self.ui_actions.clone();
+        let d_gr = self.dirty_flag.clone();
+        let a_sn = self.ui_actions.clone();
+        let d_sn = self.dirty_flag.clone();
+        let a_rl = self.ui_actions.clone();
+        let d_rl = self.dirty_flag.clone();
+        let a_mm = self.ui_actions.clone();
+        let d_mm = self.dirty_flag.clone();
+        let a_zm = self.ui_actions.clone();
+        let d_zm = self.dirty_flag.clone();
+
+        ZoomStatusBar::new(status_rect, self.zoom_state.clone(), move |za| {
+            a_zm.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(UiAction::Zoom(za));
+            d_zm.store(true, Ordering::Release);
+        })
+        .left_slot(move |ctx, left_r| {
+            let actions = a_dock.clone();
+            let dirty = d_dock.clone();
+            stencil_dock::render_page_tabs_inline(
                 ctx,
-                tabs_rect,
-                &doc_ref.diagram.pages,
-                doc_ref.page_idx,
-                renaming,
+                left_r,
+                &pages_snap,
+                active_page_idx,
+                renaming_page.clone(),
+                page_ops_menu.clone(),
+                &quiet_status,
                 move |da| {
                     actions
                         .lock()
@@ -3730,127 +3901,34 @@ impl View for DiagramApp {
                     dirty.store(true, Ordering::Release);
                 },
             );
-        }
-
-        // 8. Bottom Status Bar (Zoom %, Grid/Snap toggles, Shape/Selection counts, Cursor, Status).
-        let status_rect = Rect::new(0.0, status_y, win_w, STATUS_H);
-        ctx.add(Node::Rect {
-            rect: status_rect,
-            fill: t.bg_surface(),
-            radius: 0.0,
-        });
-        ctx.add(Node::Path {
-            p0: (0.0, status_rect.y()),
-            p1: (win_w, status_rect.y()),
-            width: 1.0,
-            color: t.border_default(),
-        });
-        let (zoom_pct, show_grid, snap_to_grid, status_summary) = {
-            let d = self.doc.borrow();
-            let cv = self.canvas.borrow();
-            let pct = (cv.camera.zoom * 100.0).round() as i32;
-            let dirty_mark = if d.dirty { "*" } else { "" };
-            let shape_count = d.current_page().map_or(0, |p| p.shapes.len());
-            let sel_count = cv.selected.len();
-            let summary = format!(
-                "{dirty_mark}{} | Shapes: {shape_count} | Sel: {sel_count} | Cursor ({:.2} in, {:.2} in) | Notes: {} | {}",
-                d.name,
-                cv.cursor_in.0,
-                cv.cursor_in.1,
-                d.notes.len(),
-                d.status
-            );
-            (pct, cv.show_grid, cv.snap_to_grid, summary)
-        };
-        let mut sx = 8.0;
-        let sy = status_rect.y() + 2.0;
-
-        // Zoom percentage readout button (resets to 100% on click).
-        let a_zr = self.ui_actions.clone();
-        let d_zr = self.dirty_flag.clone();
-        Button::secondary(format!("{zoom_pct}%"))
-            .tooltip("Zoom percentage (click to reset to 100%)")
-            .at(sx, sy)
-            .width(56.0)
-            .on_click(move || {
-                a_zr.lock()
+        })
+        .toggles(vec![
+            StatusToggle::new("Grid", phosphor::GRID_NINE, "Toggle Snap Grid", show_grid, move || {
+                a_gr.lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .push(UiAction::Cmd(Cmd::ZoomReset));
-                d_zr.store(true, Ordering::Release);
-            })
-            .render(ctx);
-        sx += 60.0;
-
-        // Grid toggle button.
-        let a_gr = self.ui_actions.clone();
-        let d_gr = self.dirty_flag.clone();
-        (if show_grid {
-            Button::primary("Grid: On")
-        } else {
-            Button::secondary("Grid: Off")
-        })
-        .tooltip("Toggle snap grid visibility")
-        .at(sx, sy)
-        .width(68.0)
-        .on_click(move || {
-            a_gr.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(UiAction::Cmd(Cmd::ToggleGrid));
-            d_gr.store(true, Ordering::Release);
-        })
+                    .push(UiAction::Cmd(Cmd::ToggleGrid));
+                d_gr.store(true, Ordering::Release);
+            }),
+            StatusToggle::new("Snap", phosphor::MAGNET, "Toggle Snap to Grid", snap_to_grid, move || {
+                a_sn.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(UiAction::Cmd(Cmd::ToggleSnap));
+                d_sn.store(true, Ordering::Release);
+            }),
+            StatusToggle::new("Rulers", phosphor::RULER, "Toggle Rulers", rulers_open, move || {
+                a_rl.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(UiAction::Cmd(Cmd::ToggleRulers));
+                d_rl.store(true, Ordering::Release);
+            }),
+            StatusToggle::new("Map", phosphor::MAP_TRIFOLD, "Toggle Mini-map  M", self.minimap_open.get(), move || {
+                a_mm.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(UiAction::Cmd(Cmd::ToggleMinimap));
+                d_mm.store(true, Ordering::Release);
+            }),
+        ])
         .render(ctx);
-        sx += 72.0;
-
-        // Snap toggle button.
-        let a_sn = self.ui_actions.clone();
-        let d_sn = self.dirty_flag.clone();
-        (if snap_to_grid {
-            Button::primary("Snap: On")
-        } else {
-            Button::secondary("Snap: Off")
-        })
-        .tooltip("Toggle snap to grid")
-        .at(sx, sy)
-        .width(72.0)
-        .on_click(move || {
-            a_sn.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(UiAction::Cmd(Cmd::ToggleSnap));
-            d_sn.store(true, Ordering::Release);
-        })
-        .render(ctx);
-        sx += 76.0;
-
-        // Canvas Mini-map toggle button.
-        let a_mm = self.ui_actions.clone();
-        let d_mm = self.dirty_flag.clone();
-        (if self.minimap_open.get() {
-            Button::primary("Map: On")
-        } else {
-            Button::secondary("Map: Off")
-        })
-        .tooltip("Toggle Canvas Mini-map overview navigator (M)")
-        .at(sx, sy)
-        .width(68.0)
-        .on_click(move || {
-            a_mm.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(UiAction::Cmd(Cmd::ToggleMinimap));
-            d_mm.store(true, Ordering::Release);
-        })
-        .render(ctx);
-        sx += 76.0;
-
-        ctx.add(Node::Text {
-            rect: Rect::new(sx, status_rect.y() + 6.0, (win_w - sx - 10.0).max(80.0), 16.0),
-            content: status_summary,
-            style: TextStyle {
-                family: font::SANS.into(),
-                size: type_size::XS,
-                weight: Weight::Regular,
-                color: t.text_secondary(),
-            },
-        });
 
         // 9. Command Palette Overlay (`Cmd+K` / `Ctrl+K`).
         {

@@ -1,14 +1,18 @@
-//! Fuzzy-searchable **Command Palette** (`Cmd+K` / `Ctrl+K`)
-//! (`docs/spec/officina-diagram.md` §6.4).
+//! Fuzzy-searchable **Command Palette** (`Ctrl+Shift+P` / `Cmd+Shift+P`, plus
+//! Diagram alias `Ctrl+K` / `Cmd+K`) backed by `officina_chrome::CommandPalette`
+//! (`docs/spec/officina-ui.md` §5.2, §6.1).
 
-use pergola::event::{Event, Key};
-use pergola::geom::Rect;
-use pergola::node::{Node, TextStyle};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, OnceLock};
+
+use officina_chrome::{
+    fuzzy_score as chrome_fuzzy_score, CommandPalette, CommandPaletteState,
+    PaletteEntry as ChromePaletteEntry,
+};
+use pergola::event::Event;
 use pergola::reactive::Mutable;
 use pergola::text_edit::TextEdit;
-use pergola::theme::{font, radius, type_size, Weight};
 use pergola::view::{Ctx, View};
-use pergola::widgets::{Button, TextField};
 
 use crate::app::Cmd;
 
@@ -133,8 +137,9 @@ pub const ENTRIES: &[PaletteEntry] = &[
     PaletteEntry { label: "Zoom Out", shortcut: "Ctrl+-", cmd: Cmd::ZoomOut },
     PaletteEntry { label: "Toggle Snap Grid", shortcut: "", cmd: Cmd::ToggleGrid },
     PaletteEntry { label: "Toggle Snap to Grid", shortcut: "", cmd: Cmd::ToggleSnap },
+    PaletteEntry { label: "Toggle Rulers", shortcut: "", cmd: Cmd::ToggleRulers },
     PaletteEntry { label: "Toggle Stencil Dock", shortcut: "", cmd: Cmd::ToggleDock },
-    PaletteEntry { label: "Toggle Inspector", shortcut: "", cmd: Cmd::ToggleInspector },
+    PaletteEntry { label: "Toggle Inspector", shortcut: "Ctrl+Alt+I", cmd: Cmd::ToggleInspector },
     PaletteEntry { label: "Toggle Mini-map", shortcut: "M", cmd: Cmd::ToggleMinimap },
     PaletteEntry { label: "Add New Page", shortcut: "", cmd: Cmd::AddPage },
     PaletteEntry { label: "Duplicate Page", shortcut: "", cmd: Cmd::DuplicatePage },
@@ -160,115 +165,223 @@ pub const ENTRIES: &[PaletteEntry] = &[
     PaletteEntry { label: "Print…", shortcut: "Ctrl+P", cmd: Cmd::Print },
 ];
 
-/// State of the Command Palette overlay.
+fn category_for(cmd: Cmd) -> &'static str {
+    match cmd {
+        Cmd::ToolSelect
+        | Cmd::ToolConnectorOrtho
+        | Cmd::ToolConnectorStraight
+        | Cmd::ToolConnectorCurved
+        | Cmd::ToolPen
+        | Cmd::ToggleVertexEdit
+        | Cmd::ToolDimension
+        | Cmd::ToolText
+        | Cmd::ToolPan => "Tools",
+        Cmd::InsertRect
+        | Cmd::InsertRoundRect
+        | Cmd::InsertEllipse
+        | Cmd::InsertDiamond
+        | Cmd::InsertTable
+        | Cmd::AddTableRow
+        | Cmd::AddTableCol => "Insert",
+        Cmd::RichTextBold
+        | Cmd::RichTextItalic
+        | Cmd::RichTextUnderline
+        | Cmd::RichTextBullet
+        | Cmd::RichTextSizeUp
+        | Cmd::RichTextSizeDown => "Text",
+        Cmd::BoolUnion
+        | Cmd::BoolSubtract
+        | Cmd::BoolIntersect
+        | Cmd::BoolExclude
+        | Cmd::BoolFragment
+        | Cmd::Group
+        | Cmd::Ungroup
+        | Cmd::BringToFront
+        | Cmd::SendToBack
+        | Cmd::BringForward
+        | Cmd::SendBackward
+        | Cmd::AlignLeft
+        | Cmd::AlignCenter
+        | Cmd::AlignRight
+        | Cmd::AlignTop
+        | Cmd::AlignMiddle
+        | Cmd::AlignBottom
+        | Cmd::DistributeH
+        | Cmd::DistributeV
+        | Cmd::MatchWidth
+        | Cmd::MatchHeight
+        | Cmd::MatchSize => "Arrange",
+        Cmd::LayoutTopDown
+        | Cmd::LayoutLeftRight
+        | Cmd::LayoutBottomUp
+        | Cmd::LayoutRightLeft
+        | Cmd::LayoutOrgTree
+        | Cmd::LayoutNetwork
+        | Cmd::FitPageToContent => "Layout",
+        Cmd::ThemeAtriumClassic
+        | Cmd::ThemeNordicSlate
+        | Cmd::ThemeTerracottaWarm
+        | Cmd::ThemeBlueprintTechnical
+        | Cmd::ThemeForestEditorial
+        | Cmd::ThemeHighContrastMono => "Theme",
+        Cmd::ToggleTemplates
+        | Cmd::NewTemplateSystemArch
+        | Cmd::NewTemplateMicroservices
+        | Cmd::NewTemplateBpmn
+        | Cmd::NewTemplateOrgChart
+        | Cmd::NewTemplateErSchema
+        | Cmd::NewTemplateFloorPlan
+        | Cmd::NewTemplateMindMap
+        | Cmd::NewTemplateTimeline => "Templates",
+        Cmd::InsertSwimlaneHorizontal
+        | Cmd::InsertSwimlaneVertical
+        | Cmd::AddSwimlane
+        | Cmd::AddOrgSubordinate
+        | Cmd::InsertLegend
+        | Cmd::InsertBomTable
+        | Cmd::InsertMindMap
+        | Cmd::AddMindMapChild
+        | Cmd::AddMindMapSibling
+        | Cmd::InsertTimeline
+        | Cmd::AddTimelineMilestone => "Builders",
+        Cmd::CompareWithBaseline
+        | Cmd::CompareWithFile
+        | Cmd::ExportDiffMarkdown
+        | Cmd::ClearDiff
+        | Cmd::AddComment
+        | Cmd::ToggleComments
+        | Cmd::CheckDiagram
+        | Cmd::AutoFixOutOfBounds => "Review",
+        Cmd::AddHorizontalGuide
+        | Cmd::AddVerticalGuide
+        | Cmd::ClearGuides
+        | Cmd::ZoomIn
+        | Cmd::ZoomOut
+        | Cmd::ZoomReset
+        | Cmd::ZoomFit
+        | Cmd::ToggleGrid
+        | Cmd::ToggleSnap
+        | Cmd::ToggleRulers
+        | Cmd::ToggleDock
+        | Cmd::ToggleInspector
+        | Cmd::ToggleMinimap
+        | Cmd::TogglePresentation => "View",
+        Cmd::AddPage | Cmd::DuplicatePage | Cmd::DeletePage => "Pages",
+        Cmd::ExportSvg
+        | Cmd::ExportPng
+        | Cmd::ExportPngHighDpi
+        | Cmd::ExportOdg
+        | Cmd::ExportPdf
+        | Cmd::ExportMermaid
+        | Cmd::ExportDot
+        | Cmd::ExportPlantUml
+        | Cmd::ExportD2
+        | Cmd::ExportStencil
+        | Cmd::ExportVssx
+        | Cmd::ExportDrawio
+        | Cmd::ExportExcalidraw
+        | Cmd::ImportShapeDataCsv
+        | Cmd::ExportShapeDataCsv
+        | Cmd::ExportShapeDataJson => "Export",
+        Cmd::Open | Cmd::Save | Cmd::SaveAs | Cmd::Print => "File",
+        _ => "Edit",
+    }
+}
+
+/// Shared static slice of `officina_chrome::PaletteEntry<Cmd>` entries mirroring
+/// every command in [`ENTRIES`].
+pub fn chrome_entries() -> &'static [ChromePaletteEntry<Cmd>] {
+    static CACHE: OnceLock<Vec<ChromePaletteEntry<Cmd>>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        ENTRIES
+            .iter()
+            .map(|e| {
+                ChromePaletteEntry::new(e.label, e.cmd)
+                    .category(category_for(e.cmd))
+                    .shortcut(e.shortcut)
+            })
+            .collect()
+    })
+}
+
+/// State of the Command Palette overlay (wraps `officina_chrome::CommandPaletteState`
+/// while preserving `open` / `query` / `selected` fields for existing callers).
 #[derive(Clone)]
 pub struct PaletteState {
     pub open: bool,
     pub query: Mutable<TextEdit>,
     pub selected: usize,
+    pub chrome: CommandPaletteState,
 }
 
 impl PaletteState {
     pub fn new(query: Mutable<TextEdit>) -> Self {
+        let chrome = CommandPaletteState {
+            open: Mutable::new(false),
+            query: query.clone(),
+            selected: Mutable::new(0),
+        };
         PaletteState {
             open: false,
             query,
             selected: 0,
+            chrome,
+        }
+    }
+
+    pub fn with_dirty(dirty: Arc<AtomicBool>) -> Self {
+        let chrome = CommandPaletteState::with_dirty(dirty);
+        let query = chrome.query.clone();
+        PaletteState {
+            open: false,
+            query,
+            selected: 0,
+            chrome,
         }
     }
 
     pub fn open(&mut self) {
+        self.chrome.open();
         self.open = true;
         self.selected = 0;
-        self.query.set(TextEdit::new(""));
     }
 
     pub fn close(&mut self) {
+        self.chrome.close();
         self.open = false;
     }
 
-    /// Returns all entries matching `query` via case-insensitive subsequence fuzzy matching.
+    /// Returns all entries matching `query` via case-insensitive fuzzy matching.
     pub fn matches(&self) -> Vec<PaletteEntry> {
         let q = self.query.get_cloned().text().trim().to_ascii_lowercase();
         if q.is_empty() {
             return ENTRIES.to_vec();
         }
-        let mut scored: Vec<(usize, PaletteEntry)> = ENTRIES
+        let mut scored: Vec<(usize, usize, PaletteEntry)> = ENTRIES
             .iter()
-            .filter_map(|&e| fuzzy_score(&e.label.to_ascii_lowercase(), &q).map(|s| (s, e)))
+            .enumerate()
+            .filter_map(|(idx, &e)| {
+                chrome_fuzzy_score(&e.label.to_ascii_lowercase(), &q).map(|s| (s, idx, e))
+            })
             .collect();
-        scored.sort_by_key(|(score, _)| *score);
-        scored.into_iter().map(|(_, e)| e).collect()
+        scored.sort_by_key(|(score, idx, _)| (*score, *idx));
+        scored.into_iter().map(|(_, _, e)| e).collect()
     }
 
     /// Handles navigation/execution keys while palette is open.
     /// Returns `Some(Some(cmd))` to run a command, `Some(None)` if handled without closing/running, or `None` if closed.
     pub fn handle_key(&mut self, ev: &Event) -> Option<Option<Cmd>> {
-        let Event::Key { kind, key, .. } = ev else {
-            return None;
-        };
-        if !kind.pressed() {
-            return None;
-        }
-        let items = self.matches();
-        match key {
-            Key::Escape => {
-                self.close();
-                Some(None)
-            }
-            Key::Down => {
-                if !items.is_empty() {
-                    self.selected = (self.selected + 1) % items.len();
-                }
-                Some(None)
-            }
-            Key::Up => {
-                if !items.is_empty() {
-                    self.selected = if self.selected == 0 {
-                        items.len() - 1
-                    } else {
-                        self.selected - 1
-                    };
-                }
-                Some(None)
-            }
-            Key::Enter => {
-                let chosen = items.get(self.selected).or_else(|| items.first()).map(|e| e.cmd);
-                self.close();
-                Some(chosen)
-            }
-            _ => None,
-        }
+        self.chrome.open.set(self.open);
+        self.chrome.selected.set(self.selected);
+        let res = self.chrome.handle_key(ev, chrome_entries());
+        self.open = self.chrome.is_open();
+        self.selected = self.chrome.selected.get();
+        res
     }
 }
 
-/// Simple deterministic fuzzy matcher: prefers prefix matches, then substring, then ordered subsequence.
-fn fuzzy_score(haystack: &str, needle: &str) -> Option<usize> {
-    if haystack.starts_with(needle) {
-        return Some(0);
-    }
-    if let Some(pos) = haystack.find(needle) {
-        return Some(10 + pos);
-    }
-    let mut hi = haystack.chars();
-    let mut gaps = 0usize;
-    for nc in needle.chars() {
-        let mut found = false;
-        for hc in hi.by_ref() {
-            if hc == nc {
-                found = true;
-                break;
-            }
-            gaps += 1;
-        }
-        if !found {
-            return None;
-        }
-    }
-    Some(100 + gaps)
-}
-
-/// Renders the Command Palette as a centered top-level overlay.
+/// Renders the Command Palette as a centered top-level overlay using
+/// `officina_chrome::CommandPalette`.
 pub fn render_palette(
     ctx: &mut Ctx,
     win_w: f32,
@@ -280,88 +393,10 @@ pub fn render_palette(
     if !state.open {
         return;
     }
-    let t = ctx.theme;
-    let w = 440.0_f32.min((win_w - 40.0).max(260.0));
-    let matches = state.matches();
-    let shown = matches.len().min(8);
-    let h = 60.0 + (shown as f32 * 32.0).max(32.0);
-    let x = ((win_w - w) * 0.5).max(16.0);
-    let y = (win_h * 0.14).max(52.0);
-
-    let panel = Rect::new(x, y, w, h);
-    let query = state.query.clone();
-    let sel = state.selected;
-
-    ctx.overlay(move |ctx| {
-        // Scrim background (click dismisses).
-        let scrim = ctx.add(Node::Rect {
-            rect: Rect::new(0.0, 0.0, win_w, win_h),
-            fill: pergola::Color::rgba(0.0, 0.0, 0.0, 0.25),
-            radius: 0.0,
-        });
-        let close_cb = on_close.clone();
-        ctx.on_click(scrim, move || close_cb());
-
-        // Elevated modal body.
-        ctx.add(Node::Rect {
-            rect: panel,
-            fill: t.border_default(),
-            radius: radius::MD,
-        });
-        ctx.add(Node::Rect {
-            rect: Rect::new(panel.x() + 1.0, panel.y() + 1.0, panel.w() - 2.0, panel.h() - 2.0),
-            fill: t.bg_elevated(),
-            radius: radius::MD,
-        });
-
-        let pad = 10.0;
-        let iw = panel.w() - pad * 2.0;
-        let on_submit_pick = on_pick.clone();
-        let first_cmd = matches.get(sel).or_else(|| matches.first()).map(|e| e.cmd);
-        TextField::new(query)
-            .placeholder("Type a command… (Enter to run, Esc to close)")
-            .autofocus(true)
-            .at(panel.x() + pad, panel.y() + pad)
-            .width(iw)
-            .on_submit(move |_| {
-                if let Some(cmd) = first_cmd {
-                    on_submit_pick(cmd);
-                }
-            })
-            .render(ctx);
-
-        let mut ry = panel.y() + 50.0;
-        if matches.is_empty() {
-            ctx.add(Node::Text {
-                rect: Rect::new(panel.x() + pad, ry + 4.0, iw, 20.0),
-                content: "No matching commands".into(),
-                style: TextStyle {
-                    family: font::SANS.into(),
-                    size: type_size::SM,
-                    weight: Weight::Regular,
-                    color: t.text_secondary(),
-                },
-            });
-        } else {
-            for (i, entry) in matches.iter().take(8).enumerate() {
-                let pick = on_pick.clone();
-                let cmd = entry.cmd;
-                let lbl = if entry.shortcut.is_empty() {
-                    entry.label.to_string()
-                } else {
-                    format!("{}  [{}]", entry.label, entry.shortcut)
-                };
-                let btn = if i == sel {
-                    Button::primary(lbl)
-                } else {
-                    Button::ghost(lbl)
-                };
-                btn.at(panel.x() + pad, ry)
-                    .width(iw)
-                    .on_click(move || pick(cmd))
-                    .render(ctx);
-                ry += 32.0;
-            }
-        }
-    });
+    state.chrome.open.set(true);
+    CommandPalette::new(state.chrome.clone(), chrome_entries(), win_w, win_h, move |cmd| {
+        on_pick(cmd);
+    })
+    .on_close(move || on_close())
+    .render(ctx);
 }

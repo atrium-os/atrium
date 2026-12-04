@@ -21,6 +21,7 @@ local-decode = ["dep:navigator-image"]
 
 [dependencies]
 atrium-open = { path = "../atrium-open" }
+officina-chrome = { path = "../officina-chrome" }
 officina-core = { path = "../officina-core" }
 officina-diagram = { path = "../officina-diagram", features = ["png"] }
 officina-text = { path = "../officina-text" }

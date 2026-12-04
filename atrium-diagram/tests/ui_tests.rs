@@ -1266,11 +1266,19 @@ fn grid_paints_under_shapes_and_connector_renders_visibly_between_boxes() {
     view.canvas.borrow_mut().show_grid = true;
     let _ = app.tick();
 
-    // Collect every Node::Fill in exact paint order from the emitted NodeTree.
+    // Collect every canvas-area Node::Fill in exact paint order from the emitted NodeTree
+    // (excluding left Stencil Dock vector thumbnails rendered outside `cam.viewport`).
+    let vp_x = view.canvas.borrow().camera.viewport.x();
     let fills: Vec<&fresco_protocol::FillParams> = collect_all_node_ids(app.tree())
         .into_iter()
         .filter_map(|id| match app.tree().get(id) {
-            Some(Node::Fill(fp)) => Some(fp.as_ref()),
+            Some(Node::Fill(fp)) => {
+                let in_canvas = fp.points.iter().any(|&[lx, ly]| {
+                    let sx = fp.transform[0] * lx + fp.transform[2] * ly + fp.transform[4];
+                    sx >= vp_x - 1.0
+                });
+                in_canvas.then_some(fp.as_ref())
+            }
             _ => None,
         })
         .collect();
@@ -1391,14 +1399,20 @@ fn bottom_page_tabs_add_switch_bg_badge_rename_duplicate_delete_and_undo() {
     assert_eq!(view.doc.borrow().diagram.pages.len(), 3);
     assert_eq!(view.doc.borrow().diagram.pages[0].back_page, Some(bg_id));
 
-    // 5. Status bar displays zoom %, Grid/Snap toggles, and Shapes/Sel counts.
+    // 5. Unified ZoomStatusBar displays zoom %, quiet status, and Phosphor icon Grid/Snap toggles.
     view.run_cmd(Cmd::InsertRect);
     view.set_zoom(1.0);
     let _ = app.tick();
     let status_texts = collect_text_nodes(app.tree());
     assert!(status_texts.iter().any(|t| t == "100%"), "zoom readout missing");
-    assert!(status_texts.iter().any(|t| t == "Grid: On"), "grid toggle missing");
-    assert!(status_texts.iter().any(|t| t == "Snap: On"), "snap toggle missing");
+    assert!(
+        status_texts.iter().any(|t| t == &pergola::widgets::phosphor::GRID_NINE.to_string()),
+        "grid icon toggle missing"
+    );
+    assert!(
+        status_texts.iter().any(|t| t == &pergola::widgets::phosphor::MAGNET.to_string()),
+        "snap icon toggle missing"
+    );
     assert!(
         status_texts
             .iter()
@@ -1406,12 +1420,13 @@ fn bottom_page_tabs_add_switch_bg_badge_rename_duplicate_delete_and_undo() {
         "shape/selection count missing in status bar: {status_texts:?}"
     );
 
+    assert!(view.canvas.borrow().show_grid);
+    assert!(view.canvas.borrow().snap_to_grid);
     view.run_cmd(Cmd::ToggleGrid);
     view.run_cmd(Cmd::ToggleSnap);
     let _ = app.tick();
-    let toggled_texts = collect_text_nodes(app.tree());
-    assert!(toggled_texts.iter().any(|t| t == "Grid: Off"));
-    assert!(toggled_texts.iter().any(|t| t == "Snap: Off"));
+    assert!(!view.canvas.borrow().show_grid);
+    assert!(!view.canvas.borrow().snap_to_grid);
 }
 
 #[test]
@@ -2425,33 +2440,33 @@ fn vsd_format_dispatch_and_1280x720_bottom_bars_fully_visible() {
 
     let mut saw_arch_tab = false;
     let mut saw_bg_tab = false;
-    let mut saw_status_grid = false;
+    let mut saw_status_zoom = false;
     for id in collect_all_node_ids(app.tree()) {
         if let Some(Node::Text { rect, content, .. }) = app.tree().get(id) {
-            if content == "Architecture" && rect.y() >= 650.0 {
+            if content == "Architecture" && rect.y() >= 690.0 {
                 assert!(
                     rect.y() + rect.h() <= 720.0,
                     "Architecture page tab cropped below 720px: {rect:?}"
                 );
                 saw_arch_tab = true;
-            } else if content.contains("TitleBlock") && rect.y() >= 650.0 {
+            } else if content.contains("TitleBlock") && rect.y() >= 690.0 {
                 assert!(
                     rect.y() + rect.h() <= 720.0,
                     "TitleBlock page tab cropped below 720px: {rect:?}"
                 );
                 saw_bg_tab = true;
-            } else if content.starts_with("Grid:") && rect.y() >= 680.0 {
+            } else if content.ends_with('%') && rect.y() >= 690.0 {
                 assert!(
                     rect.y() + rect.h() <= 720.0,
-                    "Status bar cropped below 720px: {rect:?}"
+                    "Status bar zoom cropped below 720px: {rect:?}"
                 );
-                saw_status_grid = true;
+                saw_status_zoom = true;
             }
         }
     }
     assert!(saw_arch_tab, "expected Architecture page tab visible at 1280x720");
     assert!(saw_bg_tab, "expected [BG] TitleBlock page tab visible at 1280x720");
-    assert!(saw_status_grid, "expected bottom status bar visible at 1280x720");
+    assert!(saw_status_zoom, "expected unified ZoomStatusBar visible at 1280x720");
 }
 
 #[test]
@@ -3098,13 +3113,16 @@ fn wave5_boolean_ops_union_subtract_fragment_and_single_undo() {
         );
     }
     view.canvas.borrow_mut().selected = vec![10, 11];
+    view.inspector_open.set(true);
+    view.inspector_state.borrow().shell.select_tab(1); // Arrange tab
+    view.changed();
     let _ = app.tick();
 
-    // Inspector surfaces Boolean ops when 2+ shapes are selected, and Palette exposes all 5.
+    // Inspector Arrange tab surfaces Boolean ops when 2+ shapes are selected, and Palette exposes all 5.
     let texts = collect_text_nodes(app.tree());
     assert!(
         texts.iter().any(|t| t == "BOOLEAN OPS") && texts.iter().any(|t| t == "Union"),
-        "expected BOOLEAN OPS controls in Inspector when 2 shapes selected"
+        "expected BOOLEAN OPS controls in Inspector Arrange tab when 2 shapes selected"
     );
     for lbl in [
         "Boolean: Union",
@@ -3645,11 +3663,14 @@ fn wave6_theme_picker_command_palette_and_single_undo() {
         );
     }
 
-    // With no selection, Inspector renders PAGE PROPERTIES with the 6-preset THEME picker.
+    // Open Inspector with no selection: Style tab renders THEME header + all 6 ThemePaletteCard chips.
+    view.inspector_open.set(true);
+    view.changed();
+    let _ = app.tick();
     let texts = collect_text_nodes(app.tree());
     assert!(
         texts.iter().any(|t| t.starts_with("THEME (")),
-        "PAGE PROPERTIES must display THEME picker header"
+        "unselected Inspector Style tab must display THEME picker header"
     );
     for btn in [
         "Atrium Classic",
@@ -3980,11 +4001,15 @@ fn wave6_inspector_data_graphics_attach_toggle_clear_and_undo() {
     let _ = app.tick();
 
     let sid = view.canvas.borrow().selected[0];
-    // Verify DATA GRAPHICS controls appear in the Inspector when a shape is selected.
+    // Open Inspector Data tab and verify DATA GRAPHICS controls appear for the selected shape.
+    view.inspector_open.set(true);
+    view.inspector_state.borrow().shell.select_tab(2); // Data tab
+    view.changed();
+    let _ = app.tick();
     let texts = collect_text_nodes(app.tree());
     assert!(
         texts.iter().any(|t| t == "DATA GRAPHICS"),
-        "Inspector must show DATA GRAPHICS section for selected shape"
+        "Inspector Data tab must show DATA GRAPHICS section for selected shape"
     );
     for btn in ["Data Bar", "Icon Set", "Callout", "ColorVal", "Clear"] {
         assert!(
@@ -4981,7 +5006,8 @@ fn wave9_presentation_mode_navigation_single_click_hyperlink_and_toolbar_budget(
     view.size.set((1280.0, 720.0));
     let _ = app.tick();
 
-    // Verify 1280x720 normal toolbar includes both `Play` and `Cmd+K` within `<= 1272 px`.
+    // Verify 1280x720 OfficinaRibbon renders the 5 tabs + Search… Command Palette pill,
+    // and Review tab exposes Present (`F5`).
     let normal_texts: Vec<String> = collect_all_node_ids(app.tree())
         .into_iter()
         .filter_map(|id| match app.tree().get(id) {
@@ -4989,13 +5015,19 @@ fn wave9_presentation_mode_navigation_single_click_hyperlink_and_toolbar_budget(
             _ => None,
         })
         .collect();
+    for tab in ["Home", "Insert", "Arrange", "Design", "Review", "Search…"] {
+        assert!(
+            normal_texts.iter().any(|s| s == tab),
+            "expected Ribbon item '{tab}' at 1280x720"
+        );
+    }
+    view.ribbon_state.ribbon.select_tab(4); // Review tab
+    view.changed();
+    let _ = app.tick();
+    let review_texts = collect_text_nodes(app.tree());
     assert!(
-        normal_texts.iter().any(|s| s == "Play"),
-        "expected Play toolbar button at 1280x720"
-    );
-    assert!(
-        normal_texts.iter().any(|s| s == "Cmd+K"),
-        "expected Cmd+K toolbar button at 1280x720 (must not overflow 1272px)"
+        review_texts.iter().any(|s| s == "Present"),
+        "expected Present button on Review tab at 1280x720"
     );
 
     // 1. Press F5 to enter Presentation Mode -> full-window viewport, hides chrome, shows HUD.
@@ -5017,7 +5049,7 @@ fn wave9_presentation_mode_navigation_single_click_hyperlink_and_toolbar_budget(
         })
         .collect();
     assert!(pres_texts.iter().any(|s| s == "Page 1 / 3"), "HUD missing Page 1 / 3: {pres_texts:?}");
-    assert!(!pres_texts.iter().any(|s| s == "Cmd+K"), "toolbar must be hidden in Presentation Mode");
+    assert!(!pres_texts.iter().any(|s| s == "Search…"), "ribbon must be hidden in Presentation Mode");
 
     // 2. Right arrow skips background page (index 1) and lands on "Architecture" (index 2).
     view.handle_key_event(&Event::Key {
@@ -5208,15 +5240,19 @@ fn wave10_legend_and_bom_table_smart_builders_undo_redo_and_toolbar_fit() {
     let (mut app, view) = make_app_with(Doc::from_diagram("wave10.odiagram", d));
     let _ = app.tick();
 
-    // 2. Verify SMART BUILDERS (+ Legend, + BOM) and 1280x720 toolbar (Play + Cmd+K visible).
+    // 2. Verify SMART BUILDERS (+ Legend, + BOM) in Inspector Data tab and 1280x720 Ribbon (`Search…`).
+    view.inspector_open.set(true);
+    view.inspector_state.borrow().shell.select_tab(2); // Data tab
+    view.changed();
+    let _ = app.tick();
     let texts = collect_text_nodes(app.tree());
     assert!(
-        texts.iter().any(|t| t == "Play") && texts.iter().any(|t| t == "Cmd+K"),
-        "1280x720 toolbar must keep Play and Cmd+K visible"
+        texts.iter().any(|t| t == "Search…") && texts.iter().any(|t| t == "Review"),
+        "1280x720 Ribbon must keep Review tab and Search… pill visible"
     );
     assert!(
         texts.iter().any(|t| t == "+ Legend") && texts.iter().any(|t| t == "+ BOM"),
-        "SMART BUILDERS inspector must expose + Legend and + BOM buttons"
+        "SMART BUILDERS inspector Data tab must expose + Legend and + BOM buttons"
     );
 
     // 3. Insert Legend Card via Inspector action, verify single Undo/Redo.
@@ -5825,12 +5861,21 @@ fn wave13_richtext_inline_markup_inspector_controls_palette_and_undo_redo() {
     app.handle_event(key_down(Key::Escape, "", Modifiers::default()));
     let _ = app.tick();
 
-    // 2. Contextual Selection Inspector renders TEXT controls (`B`, `I`, `•`, `A-`, `A+`).
+    // 2. Contextual Selection Inspector Style tab renders visual TEXT controls (Phosphor B/I/U/• + Stepper).
+    view.inspector_open.set(true);
+    view.inspector_state.borrow().shell.select_tab(0); // Style tab
+    view.changed();
     let _ = app.tick();
     let labels = collect_tree_texts(app.tree());
     assert!(labels.iter().any(|t| t.starts_with("TEXT (")), "TEXT section missing: {labels:?}");
-    for btn in ["B", "I", "•", "A-", "A+"] {
-        assert!(labels.iter().any(|t| t == btn), "missing rich-text button {btn}");
+    for glyph in [
+        pergola::widgets::phosphor::TEXT_B,
+        pergola::widgets::phosphor::TEXT_ITALIC,
+        pergola::widgets::phosphor::TEXT_UNDERLINE,
+        pergola::widgets::phosphor::LIST_BULLETS,
+    ] {
+        let s = glyph.to_string();
+        assert!(labels.iter().any(|t| t == &s), "missing rich-text icon {glyph:?}");
     }
 
     // Toggle Bold, Italic, Bullet OFF, Size +2pt via Inspector and verify Undo/Redo.
@@ -5915,9 +5960,15 @@ fn wave13_interactive_table_ui_inspector_palette_and_undo_redo() {
         assert_eq!(grid[0], vec!["Name", "Details", "Status"]);
     }
 
-    // Selection Inspector shows contextual TABLE section with `+ Row`, `+ Col`, `Edit Cell`.
+    // Selection Inspector Data tab shows contextual TABLE section with `+ Row`, `+ Col`, `Edit Cell`,
+    // AND contextual `[Table]` Ribbon tab appears in Tier 1.
+    view.inspector_open.set(true);
+    view.inspector_state.borrow().shell.select_tab(2); // Data tab
+    view.changed();
+    let _ = app.tick();
     let labels = collect_tree_texts(app.tree());
-    assert!(labels.iter().any(|t| t == "TABLE (3x3)"), "TABLE section missing: {labels:?}");
+    assert!(labels.iter().any(|t| t == "Table"), "contextual Table ribbon tab missing");
+    assert!(labels.iter().any(|t| t == "TABLE (3X3)"), "TABLE section missing: {labels:?}");
     assert!(labels.iter().any(|t| t == "+ Row"));
     assert!(labels.iter().any(|t| t == "+ Col"));
     assert!(labels.iter().any(|t| t == "Edit Cell"));
@@ -5944,7 +5995,7 @@ fn wave13_interactive_table_ui_inspector_palette_and_undo_redo() {
     view.run_inspector_action(InspectorAction::AddTableCol);
     let _ = app.tick();
     let labels_grown = collect_tree_texts(app.tree());
-    assert!(labels_grown.iter().any(|t| t == "TABLE (4x4)"));
+    assert!(labels_grown.iter().any(|t| t == "TABLE (4X4)"));
 
     {
         let doc = view.doc.borrow();
@@ -5974,12 +6025,14 @@ fn wave13_undo_history_and_keyboard_shortcuts_overlays_and_720p_chrome_bounds() 
     let view = DiagramApp::new(Doc::new("Layout720p.odiagram"), dirty.clone(), (1280.0, 720.0));
     let mut app = App::new_with_flag(view.clone(), dirty);
 
-    // 1. Verify unselected 1280x720 toolbar stays <= 1,272 px and unselected Inspector fits cleanly inside 720 px.
+    // 1. Verify 1280x720 OfficinaRibbon stays within 1280 px and open Inspector fits cleanly above ZoomStatusBar.
+    view.inspector_open.set(true);
+    view.changed();
     let _ = app.tick();
     let mut max_toolbar_right = 0.0_f32;
     let mut max_insp_bottom = 0.0_f32;
     let insp_left = 1280.0 - atrium_diagram::inspector::INSPECTOR_W;
-    let content_bottom = 720.0 - atrium_diagram::app::STATUS_H - atrium_diagram::stencil_dock::TABS_H;
+    let content_bottom = 720.0 - atrium_diagram::app::STATUS_H;
     for id in collect_all_node_ids(app.tree()) {
         let r = match app.tree().get(id) {
             Some(Node::Rect { rect, .. }) | Some(Node::Text { rect, .. }) => *rect,
@@ -5989,17 +6042,17 @@ fn wave13_undo_history_and_keyboard_shortcuts_overlays_and_720p_chrome_bounds() 
         if r.y() < atrium_diagram::app::TOOLBAR_H && r.w() < 1200.0 {
             max_toolbar_right = max_toolbar_right.max(r.x() + r.w());
         }
-        if r.x() >= insp_left && r.y() >= atrium_diagram::app::TOOLBAR_H && r.h() < 200.0 {
+        if r.x() >= insp_left && r.y() >= atrium_diagram::app::TOOLBAR_H && r.h() < 200.0 && r.y() < content_bottom {
             max_insp_bottom = max_insp_bottom.max(r.y() + r.h());
         }
     }
     assert!(
-        max_toolbar_right <= 1272.0,
-        "1280x720 toolbar exceeded 1272px: {max_toolbar_right}"
+        max_toolbar_right <= 1280.0,
+        "1280x720 ribbon exceeded 1280px: {max_toolbar_right}"
     );
     assert!(
         max_insp_bottom <= content_bottom + 1.0,
-        "unselected Inspector clipped past content_bottom ({content_bottom}): {max_insp_bottom}"
+        "Inspector clipped past content_bottom ({content_bottom}): {max_insp_bottom}"
     );
 
     // 2. Perform edits and verify Doc::undo_labels() / redo_labels() + Undo History overlay.
@@ -6049,4 +6102,401 @@ fn wave13_undo_history_and_keyboard_shortcuts_overlays_and_720p_chrome_bounds() 
     let _ = app.tick();
     assert!(!view.shortcuts_open.get());
 }
+
+// ── UI Wave 2 Verification Suite (`docs/spec/officina-ui.md` §3.2, §6.1) ─────
+
+#[test]
+fn ui_wave2_default_1280x720_canvas_area_ge_75_percent_and_rulers_toggle() {
+    use atrium_diagram::app::compute_canvas_viewport;
+    use officina_chrome::{RIBBON_COLLAPSED_H, RIBBON_EXPANDED_H};
+    use pergola::geom::Rect;
+
+    // Pure geometry check matching `docs/spec/officina-ui.md` §3.2 table.
+    let vp_fn = compute_canvas_viewport((1280.0, 720.0), RIBBON_EXPANDED_H, true, false, false, false);
+    assert_eq!(vp_fn, Rect::new(164.0, 72.0, 1116.0, 620.0));
+    let pct_fn = (vp_fn.w() * vp_fn.h()) / (1280.0 * 720.0) * 100.0;
+    assert!(
+        pct_fn >= 75.0,
+        "default 1280x720 canvas area must be >= 75.0%, got {pct_fn:.2}%"
+    );
+
+    // Live DiagramApp default state at 1280x720.
+    let dirty = Arc::new(AtomicBool::new(true));
+    let view = DiagramApp::new(Doc::new("Wave2Budget.odiagram"), dirty.clone(), (1280.0, 720.0));
+    let mut app = App::new_with_flag(view.clone(), dirty);
+    assert!(view.dock_open.get(), "Stencil dock open by default (164 px)");
+    assert!(!view.inspector_open.get(), "Inspector hidden by default");
+    assert!(!view.rulers_open.get(), "Rulers OFF by default");
+
+    let _ = app.tick();
+    let vp = view.canvas.borrow().camera.viewport;
+    assert_eq!(vp, Rect::new(164.0, 72.0, 1116.0, 620.0));
+    let pct = (vp.w() * vp.h()) / (1280.0 * 720.0) * 100.0;
+    assert!(pct >= 75.0, "live default canvas area {pct:.2}% < 75.0%");
+
+    // Fold Ribbon via Ctrl+F1 -> 32 px top chrome, canvas grows to 1116 x 660 (79.9%).
+    view.handle_key_event(&key_down(
+        Key::F(1),
+        "",
+        Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+    ));
+    let _ = app.tick();
+    assert_eq!(view.ribbon_state.ribbon.height(), RIBBON_COLLAPSED_H);
+    let vp_folded = view.canvas.borrow().camera.viewport;
+    assert_eq!(vp_folded, Rect::new(164.0, 32.0, 1116.0, 660.0));
+
+    // Unfold Ribbon and toggle Rulers ON -> subtracts 22 px top and left.
+    view.handle_key_event(&key_down(
+        Key::F(1),
+        "",
+        Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+    ));
+    view.run_cmd(Cmd::ToggleRulers);
+    let _ = app.tick();
+    assert!(view.rulers_open.get());
+    let vp_rulers = view.canvas.borrow().camera.viewport;
+    assert_eq!(vp_rulers, Rect::new(186.0, 94.0, 1094.0, 598.0));
+}
+
+#[test]
+fn ui_wave2_zero_solid_accent_fill_and_under_600_chrome_ops_at_1280x720() {
+    use pergola::theme::Semantic;
+
+    let close_color = |a: pergola::Color, b: pergola::Color| {
+        (a.r - b.r).abs() < 1e-3
+            && (a.g - b.g).abs() < 1e-3
+            && (a.b - b.b).abs() < 1e-3
+            && (a.a - b.a).abs() < 1e-3
+    };
+
+    let dirty = Arc::new(AtomicBool::new(true));
+    let view = DiagramApp::new(Doc::new("Wave2Chrome.odiagram"), dirty.clone(), (1280.0, 720.0));
+    view.canvas.borrow_mut().show_grid = false;
+    view.minimap_open.set(false);
+    let mut app = App::new_with_flag(view.clone(), dirty);
+
+    for theme in [Semantic::LIGHT, Semantic::DARK] {
+        app.set_theme(theme);
+        view.changed();
+        let _ = app.tick();
+
+        let accent = theme.accent_fill();
+        let ids = collect_all_node_ids(app.tree());
+        let mut accent_fill_nodes = 0usize;
+        let mut dock_vector_fills = 0usize;
+        let mut visible_ops = 0usize;
+
+        for id in &ids {
+            match app.tree().get(*id) {
+                Some(Node::Rect { fill, .. }) => {
+                    if fill.a > 0.0 {
+                        visible_ops += 1;
+                    }
+                    if close_color(*fill, accent) {
+                        accent_fill_nodes += 1;
+                    }
+                }
+                Some(Node::Fill(fp)) => {
+                    visible_ops += 1;
+                    if let fresco_protocol::FillPaint::Solid { r, g, b, a } = fp.paint {
+                        let c = pergola::Color::rgba(r, g, b, a);
+                        if close_color(c, accent) {
+                            accent_fill_nodes += 1;
+                        }
+                    }
+                    let in_dock = fp.points.iter().any(|&[lx, ly]| {
+                        let sx = fp.transform[0] * lx + fp.transform[2] * ly + fp.transform[4];
+                        sx < atrium_diagram::stencil_dock::DOCK_W
+                    });
+                    if in_dock {
+                        dock_vector_fills += 1;
+                    }
+                }
+                Some(Node::Text { .. }) | Some(Node::Path { .. }) | Some(Node::Glyphs { .. }) => {
+                    visible_ops += 1;
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(
+            accent_fill_nodes, 0,
+            "default chrome must contain ZERO solid accent_fill nodes"
+        );
+        assert!(
+            visible_ops < 600,
+            "persistent default chrome op count must stay < 600, got {visible_ops} (total nodes: {})",
+            ids.len()
+        );
+        assert!(
+            dock_vector_fills >= 6,
+            "Stencil Dock must render miniature cached Node::Fill vector previews, got {dock_vector_fills}"
+        );
+    }
+}
+
+#[test]
+fn ui_wave2_ctrl_shift_p_opens_palette_without_print_and_preserves_zoom_shortcuts() {
+    let (view, mut app) = make_app();
+    assert!(!view.palette.borrow().open);
+
+    // 1. Ctrl+Shift+P opens Command Palette and MUST NOT queue Cmd::Print.
+    view.handle_key_event(&key_down(
+        Key::Char,
+        "p",
+        Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        },
+    ));
+    let _ = app.tick();
+    assert!(view.palette.borrow().open, "Ctrl+Shift+P must open Command Palette");
+    assert!(
+        !view.take_cmds().contains(&Cmd::Print),
+        "Ctrl+Shift+P must NEVER trigger Cmd::Print"
+    );
+
+    // Close with Escape, then verify plain Ctrl+P (no shift) DOES queue Cmd::Print.
+    view.handle_key_event(&key_down(Key::Escape, "", Modifiers::default()));
+    let _ = app.tick();
+    assert!(!view.palette.borrow().open);
+
+    view.handle_key_event(&key_down(
+        Key::Char,
+        "p",
+        Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+    ));
+    assert!(!view.palette.borrow().open, "Ctrl+P must not open Command Palette");
+    assert!(
+        view.take_cmds().contains(&Cmd::Print),
+        "Ctrl+P without Shift must queue Cmd::Print"
+    );
+
+    // 2. Ctrl+K alias still opens Command Palette in Diagram.
+    view.handle_key_event(&key_down(
+        Key::Char,
+        "k",
+        Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+    ));
+    assert!(view.palette.borrow().open, "Ctrl+K alias must still open Command Palette");
+    view.handle_key_event(&key_down(Key::Escape, "", Modifiers::default()));
+
+    // 3. Ctrl+1 resets zoom to 100%, Ctrl+0 fits page cleanly.
+    view.set_zoom(2.0);
+    view.handle_key_event(&key_down(
+        Key::Char,
+        "1",
+        Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+    ));
+    assert!((view.canvas.borrow().camera.zoom - 1.0).abs() < 1e-6, "Ctrl+1 must reset zoom to 100%");
+
+    view.handle_key_event(&key_down(
+        Key::Char,
+        "0",
+        Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+    ));
+    let fit_zoom = view.canvas.borrow().camera.zoom;
+    assert!(
+        (fit_zoom - 1.0).abs() > 1e-3 && fit_zoom > 0.2 && fit_zoom < 2.0,
+        "Ctrl+0 must fit page cleanly, got zoom={fit_zoom}"
+    );
+
+    // 4. Ctrl+Alt+I toggles right Inspector.
+    assert!(!view.inspector_open.get());
+    view.handle_key_event(&key_down(
+        Key::Char,
+        "i",
+        Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        },
+    ));
+    assert!(view.inspector_open.get(), "Ctrl+Alt+I must open Inspector");
+    view.handle_key_event(&key_down(
+        Key::Char,
+        "i",
+        Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        },
+    ));
+    assert!(!view.inspector_open.get(), "Ctrl+Alt+I again must close Inspector");
+}
+
+#[test]
+fn ui_wave2_ribbon_tabs_visual_inspector_and_layers_phosphor_icons() {
+    use atrium_diagram::stencil_dock::DockTab;
+    let (view, mut app) = make_app();
+
+    // 1. Cycle all 5 Ribbon tabs (Home, Insert, Arrange, Design, Review) cleanly.
+    for tab_idx in 0..5 {
+        view.ribbon_state.ribbon.select_tab(tab_idx);
+        view.changed();
+        let _ = app.tick();
+        let texts = collect_text_nodes(app.tree());
+        assert!(texts.iter().any(|t| t == "Home"));
+        if tab_idx == 3 {
+            // Design tab renders inline ThemePaletteCard chips.
+            assert!(texts.iter().any(|t| t == "Atrium Classic"));
+            assert!(texts.iter().any(|t| t == "Nordic Slate"));
+        }
+    }
+
+    // 2. Switch Dock to Layers tab and add a layer: verify Phosphor icons replace V/L/P/A/C text.
+    view.run_dock_action(DockAction::SwitchTab(DockTab::Layers));
+    view.run_dock_action(DockAction::AddLayer);
+    let _ = app.tick();
+    let layer_texts = collect_text_nodes(app.tree());
+    assert!(
+        layer_texts.iter().any(|t| t == &pergola::widgets::phosphor::EYE.to_string()),
+        "Layers tab must use Phosphor EYE icon"
+    );
+    assert!(
+        !layer_texts.iter().any(|t| t == "V" || t == "L" || t == "P" || t == "A" || t == "C"),
+        "Layers tab must not render legacy V/L/P/A/C text buttons"
+    );
+
+    // 3. Select a shape, open visual tabbed Inspector, verify Style / Arrange / Data tabs.
+    view.run_cmd(Cmd::InsertRect);
+    view.inspector_open.set(true);
+    view.inspector_state.borrow().shell.select_tab(0); // Style
+    view.changed();
+    let _ = app.tick();
+    let style_texts = collect_text_nodes(app.tree());
+    assert!(style_texts.iter().any(|t| t == "Opacity"));
+    assert!(style_texts.iter().any(|t| t == "Start Arrow"));
+    assert!(style_texts.iter().any(|t| t == "End Arrow"));
+    assert!(
+        !style_texts.iter().any(|t| t == "Wht" || t == "Blu" || t.starts_with("BegArrow:")),
+        "Inspector Style tab must replace text color swatches and numeric BegArrow cyclers"
+    );
+
+    view.inspector_state.borrow().shell.select_tab(1); // Arrange
+    view.changed();
+    let _ = app.tick();
+    let arr_texts = collect_text_nodes(app.tree());
+    assert!(arr_texts.iter().any(|t| t == "GEOMETRY"));
+    assert!(arr_texts.iter().any(|t| t == "Rot"));
+
+    view.inspector_state.borrow().shell.select_tab(2); // Data
+    view.changed();
+    let _ = app.tick();
+    let data_texts = collect_text_nodes(app.tree());
+    assert!(data_texts.iter().any(|t| t == "DATA GRAPHICS"));
+    assert!(data_texts.iter().any(|t| t == "SHAPESHEET CELLS"));
+}
+
+#[test]
+fn ui_wave2_tier2_zero_overlap_and_dirty_flag_wiring() {
+    use officina_chrome::{RIBBON_EXPANDED_H, RIBBON_TIER1_H};
+    use pergola::geom::Rect;
+    use pergola::widgets::MenuState;
+    use std::sync::atomic::Ordering;
+
+    let dirty = Arc::new(AtomicBool::new(true));
+    let view = DiagramApp::new(Doc::new("OverlapAndDirty.odiagram"), dirty.clone(), (1280.0, 720.0));
+    let mut app = App::new_with_flag(view.clone(), dirty.clone());
+
+    // 1. Verify zero horizontal overlap between Tier-2 controls/dividers across all 5 tabs at 1280x720.
+    for tab_idx in 0..5 {
+        view.ribbon_state.ribbon.select_tab(tab_idx);
+        view.changed();
+        let _ = app.tick();
+
+        let mut dividers: Vec<Rect> = Vec::new();
+        let mut control_boxes: Vec<Rect> = Vec::new();
+        for id in collect_all_node_ids(app.tree()) {
+            let Some(Node::Rect { rect, fill, .. }) = app.tree().get(id) else {
+                continue;
+            };
+            // Strictly inside Tier 2 (y in 34..71), ignore full-width background & bottom hairline.
+            if rect.y() < RIBBON_TIER1_H + 1.0 || rect.y() >= RIBBON_EXPANDED_H - 1.5 {
+                continue;
+            }
+            if rect.w() > 1000.0 || fill.a == 0.0 {
+                continue;
+            }
+            assert!(
+                rect.x() + rect.w() <= 1280.5,
+                "Tab {tab_idx}: Tier-2 rect overflows 1280px: {rect:?}"
+            );
+            // Ribbon group dividers sit at top level (not inside a Stepper/SplitButton).
+            let is_top_level = app.tree().parent_of(id).is_none();
+            if is_top_level && rect.w() <= 1.5 && rect.h() >= 14.0 && rect.h() <= 24.0 {
+                dividers.push(*rect);
+            } else if rect.h() >= 24.0 && rect.h() <= 30.0 && rect.w() >= 20.0 {
+                control_boxes.push(*rect);
+            }
+        }
+        assert!(
+            !dividers.is_empty(),
+            "Tab {tab_idx}: expected at least one Tier-2 group divider"
+        );
+
+        for div in &dividers {
+            for ctrl in &control_boxes {
+                let horiz_overlap = ctrl.x() < div.x() + div.w() - 0.5 && ctrl.x() + ctrl.w() > div.x() + 0.5;
+                assert!(
+                    !horiz_overlap,
+                    "Tab {tab_idx}: Tier-2 control {ctrl:?} overlaps vertical divider {div:?}"
+                );
+            }
+        }
+    }
+
+    // 2. Verify all chrome Mutables are wired to `dirty` (never silently dropped on live VM).
+    dirty.store(false, Ordering::SeqCst);
+    view.ribbon_state.ribbon.select_tab(2);
+    assert!(dirty.load(Ordering::SeqCst), "ribbon tab switch must set dirty");
+
+    dirty.store(false, Ordering::SeqCst);
+    view.ribbon_state.ribbon.toggle_collapsed();
+    assert!(dirty.load(Ordering::SeqCst), "ribbon fold must set dirty");
+
+    dirty.store(false, Ordering::SeqCst);
+    view.ribbon_state.builders_open.set(MenuState::opened(None));
+    assert!(dirty.load(Ordering::SeqCst), "ribbon popover open must set dirty");
+
+    dirty.store(false, Ordering::SeqCst);
+    view.dock_ui.pack_menu.set(MenuState::opened(None));
+    assert!(dirty.load(Ordering::SeqCst), "dock pack menu open must set dirty");
+
+    dirty.store(false, Ordering::SeqCst);
+    view.zoom_state.zoom.set(1.5);
+    assert!(dirty.load(Ordering::SeqCst), "zoom slider update must set dirty");
+
+    dirty.store(false, Ordering::SeqCst);
+    view.inspector_state.borrow().shell.select_tab(1);
+    assert!(dirty.load(Ordering::SeqCst), "inspector tab switch must set dirty");
+
+    dirty.store(false, Ordering::SeqCst);
+    view.palette.borrow_mut().open();
+    assert!(dirty.load(Ordering::SeqCst), "palette open must set dirty");
+
+    dirty.store(false, Ordering::SeqCst);
+    view.palette.borrow().query.set(TextEdit::new("layout"));
+    assert!(dirty.load(Ordering::SeqCst), "palette typing must set dirty");
+}
+
 

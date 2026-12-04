@@ -27,6 +27,7 @@ pub mod inspector;
 pub mod palette;
 pub mod print;
 pub mod render;
+pub mod ribbon;
 pub mod stencil_dock;
 
 pub use app::{Cmd, DiagramApp, Ui, PICKER_SLOT};
