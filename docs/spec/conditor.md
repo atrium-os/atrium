@@ -422,7 +422,7 @@ All automated VM installer gates run under **Vaahana** (no QEMU) using disposabl
 
 ## 9. As-Built & Verification Log
 
-### 9.1 Shipped Crates & Components (Waves 1–9)
+### 9.1 Shipped Crates & Components (Waves 1–10)
 
 - **IPC & HID foundations:** `aqueduct` `CLASS_INSTALLER = 22` (`aqueduct/src/classes.rs`), `tactus` `Class::Touch` (`0x000d_0004` touchscreen decoding to `Input::Absolute` + Tip Switch).
 - **Universal boot framebuffer & Tier-2 CPU scanout:** `atrium-kmod/bootfb/atrium_bootfb.{h,c}` (EFI GOP → VBE → FDT `simplefb`, 16/24/32 bpp) + `atrium-bootfb-rs` + `frescod/src/bootfb_scanout/`.
@@ -430,7 +430,7 @@ All automated VM installer gates run under **Vaahana** (no QEMU) using disposabl
 - **Ostiarius recovery & GPU rollback primitives:** `portcullis/ostiarius/src/{recovery,gpu_trial}.rs` (16-byte Crockford base-32 → 32-byte `HKDF-SHA256` derivation + atomic `gpu-trial.state` latch).
 - **Installer engine & clients:** `conditor/{conditor-proto,conditord,atrium-install,atrium-install-tui}`.
 - **First-boot OOBE, rc latch & Settings re-arm:** `atrium-oobe/` (interactive/rc modes `--gpu-boot-decide`, `--gpu-trial`, `--gpu-trial-arm`, `--first-boot`, headless `--first-boot-cli` & `--recover-cli`, and `etc/rc.d/atrium-gpu-trial`) + Curia Devices page Graphics Driver re-arm (`curia/src/gpu_trial.rs`).
-- **Live media & Vaahana VM gates:** `scripts/build-live-installer.sh` (incl. `--from-stage` FreeBSD GPT assembly), `scripts/installer-vm-check.sh`, `scripts/installer-amd64-vm-check.sh`, `scripts/installer-coldboot-vm-check.sh`, `scripts/installer-tier-n-ui-vm-check.sh`, `scripts/installer-oobe-tui-vm-check.sh`, and `scripts/installer-live-curia-vm-check.sh`.
+- **Live media & Vaahana VM gates:** `scripts/build-live-installer.sh` (incl. `--from-stage` FreeBSD GPT assembly), `scripts/installer-vm-check.sh`, `scripts/installer-amd64-vm-check.sh`, `scripts/installer-coldboot-vm-check.sh`, `scripts/installer-tier-n-ui-vm-check.sh`, `scripts/installer-oobe-tui-vm-check.sh`, `scripts/installer-live-curia-vm-check.sh`, and `scripts/installer-full-gui-e2e-vm-check.sh`.
 
 ### 9.2 Verified Vaahana VM Gates
 
@@ -442,6 +442,7 @@ All automated VM installer gates run under **Vaahana** (no QEMU) using disposabl
 | `scripts/installer-tier-n-ui-vm-check.sh` | FreeBSD 16 `arm64` HVF | **13/13 PASS** | Tier N (no-TPM) live OOBE/`arcad` sealing (`machine.key` `0600`, `user.tpm=absent`, `ARCAHDR3`, 6×5 Crockford recovery, anti-downgrade fail-closed `Refused(7)`), live Tier N OOBE Step 1 (`oobe-tier-n-step1.png`), and interactive `FRESCOD_INPUT_SOCK` Light→Dark toggle + Step 1→2→3 navigation (`4/4` `1280×720` PNGs in `scratch/conditor-tier-n-ui-gate/`). |
 | `scripts/installer-oobe-tui-vm-check.sh` | FreeBSD 16 `arm64` HVF | **10/10 PASS** | Live `atrium-install-tui` `--probe`/`--list-disks`/`--status`/`--unattended` live-disk refusal against real `conditord`; interactive `FRESCOD_INPUT_SOCK` `atrium-oobe --gpu-trial` Keep (`exit 0`, `confirmed`) & Revert (`exit 2`, `reverted`) + `--gpu-trial-arm` re-arm (`armed`) & invalid token refusal; interactive Tier N `atrium-oobe --first-boot` HID typing + Step 1→2 `RecoveryKeyCard` (`oobe-step2-recovery-card.png`) + `gpu-trial-sheet.png` + real `arcad` vault seal & unlock. |
 | `scripts/installer-live-curia-vm-check.sh` | FreeBSD 16 `arm64` HVF | **10/10 PASS** | Real FreeBSD `makefs -t msdos` + `makefs -t ffs -o version=2` + `mkimg -s gpt` assembly via `scripts/build-live-installer.sh --from-stage` (`768.0 MiB` GPT `.raw`, `fsck_msdosfs=0`, `fsck_ffs=0`, `MANIFEST.sha256` `sha256 -q` verified); live `curia` Devices GUI GPU trial re-arm (`curia-devices-reverted.png` → `Retry Accelerated Graphics…` → `curia-devices-confirm.png` → `Arm GPU trial` → `/usr/local/bin/atrium-oobe --gpu-trial-arm` → `state = "armed"` mode `0600` + `curia-devices-armed.png`). |
+| `scripts/installer-full-gui-e2e-vm-check.sh` | FreeBSD 16 `arm64` HVF | **12/12 PASS** | Full 7-step interactive GUI E2E install (`atrium-install` ↔ live `conditord` via `FRESCOD_INPUT_SOCK`): Welcome → Hardware → Disks (`vtbd2` clicked) → Account → Review (Shift-typed `ERASE vtbd2`, `Armed OK`) → click `Erase & Install Atrium` → live `conditord` `Completed 100%` → Step 7 Complete (`4/4` PNGs in `scratch/conditor-full-gui-e2e-gate/`), plus 1 MiB GPT/ESP `fsck_msdosfs=0`, `tessera-fsck=0`, `mount -t tessera -o ro` (`/etc/atrium/hardware.toml`, `/var/db/atrium/oobe-pending.toml` `0600`, `/var/db/atrium/gpu-trial.state` `0600`, `/etc/rc.conf`), and live root `vtbd0` untouched. |
 
 ### 9.3 Tier N (No-TPM) Behavior Summary
 
