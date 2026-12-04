@@ -11,6 +11,7 @@ name = "monstratord"
 path = "src/bin/monstratord.rs"
 
 [dependencies]
+atrium-chrome = { path = "../atrium-chrome" }
 atrium-links = { path = "../atrium-links" }
 portcullis-ipc = { path = "../portcullis/portcullis-ipc" }
 serde = { version = "1", features = ["derive"] }

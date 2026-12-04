@@ -215,26 +215,30 @@ fn choose(shown: &str, scheme: &str, apps: Vec<portcullis_ipc::LinkChoice>, pers
     use fresco_protocol::{WindowHints, WmRole};
     use monstrator::sheet::{Do, Key, Sheet};
     use monstrator::view;
+    use pergola::theme::Semantic;
     let _one = SHEET.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = Sheet::with_personas(shown, scheme, apps, personas);
     let n = s.rows().len();
     let fresco = fresco_client::default_socket_path();
     let mut win = Connection::connect(&fresco).map_err(|e| format!("frescod ({}): {e}", fresco.display()))?;
-    let text = win.appearance().map(|a| a.text_scale()).unwrap_or(1.0);
+    let appearance = win.appearance().ok();
+    let mut text = appearance.map(|a| a.text_scale()).unwrap_or(1.0);
+    let mut theme = appearance.map(|a| pergola::window::theme_for(&a)).unwrap_or(Semantic::LIGHT);
     let (w, h) = view::size(n, text);
     let hints = |w: f32, h: f32| WindowHints { role: Some(WmRole::Dialog), server_decorations: Some(false), min_size: Some((w.ceil() as u32, h.ceil() as u32)), ..Default::default() };
     let id = win.window_create(w.ceil() as u32, h.ceil() as u32, "Open link", hints(w, h)).map_err(|e| format!("frescod: {e}"))?;
     win.set_default_window(id as u16);
     let font = view::Font::open(&mut win);
+    let icon_font = view::open_icon_font(&mut win);
     let (mut size, mut k) = ((w, h), win.window_scale(id));
-    let guard = |win: &mut Connection, size: (f32, f32), k: f32| {
+    let guard = |win: &mut Connection, size: (f32, f32), k: f32, text: f32| {
         let g = view::guard(n, size.0, text);
         let r = [(g.x * k).ceil() as i32, (g.y * k).ceil() as i32, (g.w * k).floor() as i32, (g.h * k).floor() as i32];
         if let Err(e) = win.window_guard(id, Some(r)) {
             eprintln!("monstratord: frescod: guard: {e}");
         }
     };
-    guard(&mut win, size, k);
+    guard(&mut win, size, k, text);
     eprintln!("monstratord: asking which of {} apps opens a {scheme} link{}", s.apps.len(),
               if s.personas.is_empty() { String::new() } else { format!(", in which of {} personas", s.personas.len()) });
     let until = std::time::Instant::now() + SHEET_FOR;
@@ -259,8 +263,25 @@ fn choose(shown: &str, scheme: &str, apps: Vec<portcullis_ipc::LinkChoice>, pers
                     if scale > 0.0 {
                         k = scale;
                     }
-                    guard(&mut win, size, k);
+                    guard(&mut win, size, k, text);
                     Do::Redraw
+                }
+                Event::Appearance(a) => {
+                    let next_theme = pergola::window::theme_for(&a);
+                    let next_text = a.text_scale();
+                    let mut changed = false;
+                    if next_theme != theme {
+                        theme = next_theme;
+                        changed = true;
+                    }
+                    if (next_text - text).abs() > f32::EPSILON {
+                        text = next_text;
+                        let (nw, nh) = view::size(n, text);
+                        let _ = win.window_set_hints(id, hints(nw, nh));
+                        guard(&mut win, size, k, text);
+                        changed = true;
+                    }
+                    if changed { Do::Redraw } else { Do::Nothing }
                 }
                 Event::Key { hid_usage, pressed: true, repeat: false, activation, .. } => {
                     let d = s.key(Key::from_hid(hid_usage), activation);
@@ -291,7 +312,7 @@ fn choose(shown: &str, scheme: &str, apps: Vec<portcullis_ipc::LinkChoice>, pers
         }
         if dirty {
             dirty = false;
-            if let Err(e) = view::draw(&mut win, font, &s, size.0, size.1, k, text) {
+            if let Err(e) = view::draw(&mut win, font, icon_font, theme, &s, size.0, size.1, k, text) {
                 eprintln!("monstratord: draw: {e}");
             }
         }

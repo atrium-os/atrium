@@ -33,6 +33,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "atrium-chrome"
+version = "0.1.0"
+dependencies = [
+ "fresco-client",
+ "fresco-protocol",
+ "pergola",
+]
+
+[[package]]
 name = "atrium-colr"
 version = "0.1.0"
 dependencies = [
@@ -590,6 +599,7 @@ dependencies = [
  "fresco-protocol",
  "libc",
  "lyra-protocol",
+ "navigator-control",
  "portcullis-ipc",
  "portcullis-peer",
  "portcullis-policy",
@@ -640,6 +650,7 @@ name = "monstrator"
 version = "0.1.0"
 dependencies = [
  "aqueduct",
+ "atrium-chrome",
  "atrium-links",
  "fresco-client",
  "fresco-protocol",
@@ -650,6 +661,16 @@ dependencies = [
  "serde",
  "serde_json",
  "tabula",
+]
+
+[[package]]
+name = "navigator-control"
+version = "0.1.0"
+dependencies = [
+ "portcullis-ipc",
+ "postcard",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
