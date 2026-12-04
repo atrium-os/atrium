@@ -1251,6 +1251,41 @@ fn button(ctx: &mut Ctx, x: f32, cy: f32, label: &str, emphasized: bool, enabled
     r
 }
 
+/// A picker button at `(x, cy)` with a trailing Phosphor caret glyph.
+fn picker_button(ctx: &mut Ctx, x: f32, cy: f32, label: &str, glyph: char, on: impl Fn() + 'static) -> Rect {
+    let t = ctx.theme;
+    let lw = measure(label, type_size::SM, Weight::Medium);
+    let w = em(12.0) + lw + em(4.0) + 14.0 + em(10.0);
+    let r = Rect::new(x, cy - em(14.0), w, em(28.0));
+    let id = ctx.push(Node::Rect { rect: r, fill: t.border_strong(), radius: radius::SM });
+    let fill = if ctx.is_pressed(id) {
+        t.state_pressed().over(t.bg_elevated())
+    } else if ctx.is_hovered(id) {
+        t.state_hover().over(t.bg_elevated())
+    } else {
+        t.bg_elevated()
+    };
+    ctx.add(Node::Rect {
+        rect: Rect::new(
+            r.x() + stroke::DEFAULT,
+            r.y() + stroke::DEFAULT,
+            (r.w() - 2.0 * stroke::DEFAULT).max(1.0),
+            (r.h() - 2.0 * stroke::DEFAULT).max(1.0),
+        ),
+        fill,
+        radius: (radius::SM - stroke::DEFAULT).max(0.0),
+    });
+    ctx.on_click(id, on);
+    text(ctx, x + em(12.0), cy, label, type_size::SM, Weight::Medium, t.text_primary());
+    pergola::widgets::Glyph::new(glyph)
+        .size(14.0)
+        .color(t.text_secondary())
+        .at(x + em(12.0) + lw + em(4.0), cy - 7.0)
+        .emit(ctx);
+    ctx.pop();
+    r
+}
+
 /// A switch with its label: `on` uses `accent_bg` + `accent_mark` edge + `accent_mark` thumb.
 fn switch(ctx: &mut Ctx, x: f32, cy: f32, label: &str, on: bool, f: impl Fn() + 'static) {
     let t = ctx.theme;
@@ -1607,7 +1642,7 @@ impl SettingsView {
             if ui.rows.len() > 1 {
                 let name = ui.rows.iter().find(|r| r.id == pa).map(|r| r.address.clone()).unwrap_or_default();
                 let s = self.s.clone();
-                button(ctx, x, y + em(14.0), &format!("{name}  ▸"), false, true, move || s.next_private_account());
+                picker_button(ctx, x, y + em(14.0), &name, phosphor::CARET_RIGHT, move || s.next_private_account());
                 y += em(34.0);
             }
             y += para(ctx, x, y, inner, "With a domain of your own that takes mail for any address, Mail makes an address per site and replies from it. Turn one off when it brings mail from someone else.", type_size::XS, t.text_tertiary()) + em(8.0);

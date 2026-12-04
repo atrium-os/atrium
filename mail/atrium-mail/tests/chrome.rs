@@ -70,6 +70,23 @@ fn texts<V: pergola::view::View>(app: &App<V>) -> Vec<String> {
         .collect()
 }
 
+/// Verifies no `Node::Text` contains Unicode UI symbols missing from `IBMPlexSans.ttf`
+/// (`⌄` U+2304, `▸`/`▾`/`◂`, `≡`, `✕`), which would render as `.notdef` tofu boxes.
+fn assert_no_missing_unicode_ui_glyphs<V: pergola::view::View>(app: &App<V>, label: &str) {
+    const FORBIDDEN: &[char] = &['\u{2304}', '\u{25B8}', '\u{25BE}', '\u{25C2}', '\u{2261}', '\u{2715}'];
+    for (_, n) in app.tree().iter() {
+        if let Node::Text { content, .. } = n {
+            for &ch in FORBIDDEN {
+                assert!(
+                    !content.contains(ch),
+                    "{label}: Node::Text {content:?} contains U+{:04X} (missing from IBMPlexSans.ttf)",
+                    ch as u32
+                );
+            }
+        }
+    }
+}
+
 /// Counts solid `accent_fill` CTA rects in the scene (ignoring 1px hairline or tiny dots).
 fn count_accent_fill_ctas<V: pergola::view::View>(app: &App<V>, theme: Semantic) -> usize {
     let af = theme.accent_fill();
@@ -254,8 +271,9 @@ fn main_window_header_capsule_zero_overlap_and_budgets() {
                 theme.mode
             );
             assert_no_accent_fg_fill_misuse(&app, theme, "Main window");
+            assert_no_missing_unicode_ui_glyphs(&app, "Main window");
 
-            // All 9 Phosphor QuickAccessBar icons + AppMark + Settings gear + Write icon present.
+            // All 9 Phosphor QuickAccessBar icons + AppMark + Settings gear + Write icon + grouping caret present.
             let t = texts(&app);
             for ic in [
                 phosphor::ENVELOPE,
@@ -270,6 +288,7 @@ fn main_window_header_capsule_zero_overlap_and_budgets() {
                 phosphor::PRINTER,
                 phosphor::GEAR,
                 phosphor::NOTE_PENCIL,
+                phosphor::CARET_DOWN,
             ] {
                 assert!(t.iter().any(|x| x == &ic.to_string()), "icon U+{:04X} missing at {w}x{h}", ic as u32);
             }
@@ -327,6 +346,7 @@ fn main_window_header_capsule_zero_overlap_and_budgets() {
         app.tick();
         assert_eq!(count_accent_fill_ctas(&app, theme), 1, "LinkBar + active chip must keep <= 1 accent_fill CTA");
         assert_no_accent_fg_fill_misuse(&app, theme, "Main window with LinkBar + active chip");
+        assert_no_missing_unicode_ui_glyphs(&app, "Main window with LinkBar + active chip");
     }
 }
 
@@ -419,7 +439,10 @@ fn compose_window_header_icon_format_bar_capsule_and_activation() {
         .store
         .set_identities(
             account,
-            &[Identity { name: "Priya".into(), addr: "priya@example.org".into(), signature: String::new() }],
+            &[
+                Identity { name: "Priya".into(), addr: "priya@example.org".into(), signature: String::new() },
+                Identity { name: "Priya Work".into(), addr: "priya@acme.example".into(), signature: String::new() },
+            ],
         )
         .unwrap();
 
@@ -434,6 +457,7 @@ fn compose_window_header_icon_format_bar_capsule_and_activation() {
         assert_header_zero_overlap(&app, theme, 760.0, &["Rich", "Plain"], "Send");
         assert_eq!(count_accent_fill_ctas(&app, theme), 1, "Compose must have strictly 1 accent_fill CTA");
         assert_no_accent_fg_fill_misuse(&app, theme, "Compose window");
+        assert_no_missing_unicode_ui_glyphs(&app, "Compose window");
 
         let t = texts(&app);
         for ic in [
@@ -444,6 +468,7 @@ fn compose_window_header_icon_format_bar_capsule_and_activation() {
             phosphor::CLOCK,
             phosphor::TRASH,
             phosphor::PAPER_PLANE_TILT,
+            phosphor::CARET_DOWN,
             phosphor::TEXT_B,
             phosphor::TEXT_ITALIC,
             phosphor::TEXT_UNDERLINE,
@@ -545,6 +570,7 @@ fn settings_window_header_and_accent_hygiene() {
             "Settings must have strictly 1 accent_fill CTA (Done) even with S/MIME button + active switches"
         );
         assert_no_accent_fg_fill_misuse(&app, theme, "Settings window");
+        assert_no_missing_unicode_ui_glyphs(&app, "Settings window");
     }
 
     // Clicking Done sets dirty and closes Settings.

@@ -1296,7 +1296,8 @@ fn grouped_by_date_and_by_sender_and_folded() {
     let mail = view.mail.clone();
     let mut app = App::new_with_flag(view, dirty);
     app.tick();
-    assert!(texts(&app).iter().any(|x| x == "No grouping ⌄"));
+    let t = texts(&app);
+    assert!(t.iter().any(|x| x == "No grouping") && t.iter().any(|x| x == &pergola::widgets::phosphor::CARET_DOWN.to_string()), "{t:?}");
     let fid = |name: &str| engine.store.folders(account).unwrap().into_iter().find(|(_, f)| f.name == name).unwrap().0;
     let (inbox, archive) = (fid("INBOX"), fid("Archive"));
     // By date: one header, then both.
@@ -1308,7 +1309,13 @@ fn grouped_by_date_and_by_sender_and_folded() {
     assert_eq!((h.label.as_str(), h.rows, h.unread), ("Today", 2, 1));
     assert!(mail.row(0).is_none() && mail.row(1).is_some());
     let t = texts(&app);
-    assert!(t.iter().any(|x| x == "Today") && t.iter().any(|x| x == "1 unread") && t.iter().any(|x| x == "By date ⌄"), "{t:?}");
+    assert!(
+        t.iter().any(|x| x == "Today")
+            && t.iter().any(|x| x == "1 unread")
+            && t.iter().any(|x| x == "By date")
+            && t.iter().any(|x| x == &pergola::widgets::phosphor::CARET_DOWN.to_string()),
+        "{t:?}"
+    );
     // A press on the header folds it; its unread count stays.
     mail.open(0);
     app.tick();
@@ -1610,17 +1617,18 @@ fn wide_medium_and_narrow_windows() {
     let mut app = App::new_with_flag(view, dirty);
     let esc = Event::Key { kind: KeyEventKind::Down, key: Key::Escape, modifiers: Modifiers::default(), chars: String::new() };
     app.tick();
-    // Wide: the places in full, no ≡.
+    let list_ic = pergola::widgets::phosphor::LIST.to_string();
+    // Wide: the places in full, no menu button.
     let t = texts(&app);
-    assert!(t.iter().any(|x| x == "Receipts") && !t.iter().any(|x| x == "≡"), "{t:?}");
+    assert!(t.iter().any(|x| x == "Receipts") && !t.iter().any(|x| x == &list_ic), "{t:?}");
 
     // Medium: the places fold to icons (the person's own folders to short
-    // names); ≡ shows them in full, Escape folds them.
+    // names); menu button shows them in full, Escape folds them.
     mail.set_size(em(1000.0), 800.0);
     app.tick();
     let t = texts(&app);
     let tray = atrium_mail::view::rail_icon(mail_store::Role::Inbox).unwrap().to_string();
-    assert!(t.iter().any(|x| x == "≡") && t.iter().any(|x| x == "Re") && t.contains(&tray) && !t.iter().any(|x| x == "In" || x == "Receipts"), "{t:?}");
+    assert!(t.iter().any(|x| x == &list_ic) && t.iter().any(|x| x == "Re") && t.contains(&tray) && !t.iter().any(|x| x == "In" || x == "Receipts"), "{t:?}");
     assert_eq!(atrium_mail::view::rail_icon(mail_store::Role::Other), None);
     mail.toggle_side();
     app.tick();
@@ -1639,7 +1647,7 @@ fn wide_medium_and_narrow_windows() {
     mail.set_size(em(600.0), 800.0);
     app.tick();
     let t = texts(&app);
-    assert!(t.iter().any(|x| x == "Two") && !t.iter().any(|x| x == "Re") && t.iter().any(|x| x == "≡"), "{t:?}");
+    assert!(t.iter().any(|x| x == "Two") && !t.iter().any(|x| x == "Re") && t.iter().any(|x| x == &list_ic), "{t:?}");
     assert!(mail.key(&key("j"), None));
     app.tick();
     let t = texts(&app);

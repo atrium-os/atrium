@@ -1274,8 +1274,17 @@ impl View for ComposeView {
                 }
             }
         }
-        let shown = if ui.froms.len() > 1 { format!("{from}  ⌄") } else { from };
-        line(ctx, fr.x() + em(8.0), y + row_h / 2.0, &shown, type_size::MD, Weight::Regular, t.text_primary());
+        let from_x = fr.x() + em(8.0);
+        let from_st = sans(type_size::MD, Weight::Regular, t.text_primary());
+        line(ctx, from_x, y + row_h / 2.0, &from, type_size::MD, Weight::Regular, t.text_primary());
+        if ui.froms.len() > 1 {
+            let from_w = measure(&from, &from_st);
+            pergola::widgets::Glyph::new(phosphor::CARET_DOWN)
+                .size(14.0)
+                .color(t.text_secondary())
+                .at(from_x + from_w + space::XS, y + row_h / 2.0 - 7.0)
+                .emit(ctx);
+        }
         ctx.pop();
         y += row_h;
         let mut fields: Vec<(&str, &Mutable<TextEdit>)> = vec![("To", &self.c.to), ("Cc", &self.c.cc)];

@@ -4007,11 +4007,14 @@ impl MailView {
             ctx.pop();
         };
         let m = self.mail.clone();
-        button(ctx, y0 + (head_h() - b) / 2.0, "≡", Color::TRANSPARENT, t.text_primary(), ui.side_open, Box::new(move || m.toggle_side()));
+        let gs = pergola::theme::icon::MD;
+        let ry = y0 + (head_h() - b) / 2.0;
+        area(ctx, Rect::new(bx, ry, b, b), if ui.side_open { t.selection_bg() } else { Color::TRANSPARENT }, move || m.toggle_side());
+        pergola::widgets::Glyph::new(phosphor::LIST).size(gs).color(t.text_primary()).at(bx + (b - em(gs)) / 2.0, ry + b / 2.0 - em(gs) * 0.75).emit(ctx);
+        ctx.pop();
         let mut y = y0 + head_h();
         let m = self.mail.clone();
         area(ctx, Rect::new(bx, y, b, b), Color::TRANSPARENT, move || m.write_new());
-        let gs = pergola::theme::icon::MD;
         pergola::widgets::Glyph::new(phosphor::NOTE_PENCIL).size(gs).color(t.accent_fg()).at(bx + (b - em(gs)) / 2.0, y + b / 2.0 - em(gs) * 0.75).emit(ctx);
         ctx.pop();
         y += b + em(6.0);
@@ -4253,8 +4256,10 @@ impl MailView {
         }
         // Grouping (§11.7): a press moves to the next way.
         let label = ui.group.label();
+        let label_w = width(label, type_size::XS, Weight::Medium);
         let ic_w = 14.0 + space::XXS;
-        let lw = width(label, type_size::XS, Weight::Medium) + ic_w + em(28.0);
+        let caret_w = space::XXS + 14.0;
+        let lw = em(6.0) + ic_w + label_w + caret_w + em(6.0);
         if x + lw > x0 + w - 12.0 && x > x0 + 12.0 {
             x = x0 + 12.0;
             y += ch + gap;
@@ -4267,7 +4272,12 @@ impl MailView {
             .color(grp_fg)
             .at(x + em(6.0), y + ch / 2.0 - 7.0)
             .emit(ctx);
-        text(ctx, x + em(6.0) + ic_w, y + ch / 2.0, &format!("{label} ⌄"), type_size::XS, Weight::Medium, grp_fg);
+        text(ctx, x + em(6.0) + ic_w, y + ch / 2.0, label, type_size::XS, Weight::Medium, grp_fg);
+        pergola::widgets::Glyph::new(phosphor::CARET_DOWN)
+            .size(14.0)
+            .color(grp_fg)
+            .at(x + em(6.0) + ic_w + label_w + space::XXS, y + ch / 2.0 - 7.0)
+            .emit(ctx);
         ctx.pop();
         x += lw + gap;
         // Filters on: keep them as a smart folder in the sidebar.
@@ -4295,8 +4305,13 @@ impl MailView {
         let hcy = y0 + head_h() / 2.0;
         let lead = if menu {
             let m = self.mail.clone();
+            let gs = pergola::theme::icon::MD;
             area(ctx, Rect::new(x0 + 8.0, hcy - em(14.0), em(28.0), em(28.0)), Color::TRANSPARENT, move || m.toggle_side());
-            text(ctx, x0 + 8.0 + em(8.0), hcy, "≡", type_size::LG, Weight::Regular, t.text_primary());
+            pergola::widgets::Glyph::new(phosphor::LIST)
+                .size(gs)
+                .color(t.text_primary())
+                .at(x0 + 8.0 + (em(28.0) - em(gs)) / 2.0, hcy - em(gs) * 0.75)
+                .emit(ctx);
             ctx.pop();
             em(32.0)
         } else {
@@ -4418,8 +4433,8 @@ impl MailView {
                 let label = hd.label.clone();
                 area(ctx, Rect::new(6.0, 1.0, w - 13.0, row_h() - 2.0), if cursor == Some(i) { t.selection_bg() } else { Color::TRANSPARENT }, move || mm.fold(&label));
                 let cy = row_h() - em(18.0);
-                let mark = if hd.folded { "▸" } else { "▾" };
-                text(ctx, 16.0, cy, mark, type_size::SM, Weight::Regular, t.text_secondary());
+                let mark = if hd.folded { phosphor::CARET_RIGHT } else { phosphor::CARET_DOWN };
+                pergola::widgets::Glyph::new(mark).size(14.0).color(t.text_secondary()).at(16.0, cy - 7.0).emit(ctx);
                 text(ctx, 16.0 + em(18.0), cy, &fit(&hd.label, type_size::SM, Weight::Semibold, w - 120.0), type_size::SM, Weight::Semibold, t.text_primary());
                 let n = if hd.unread > 0 { format!("{} unread", hd.unread) } else { hd.rows.to_string() };
                 let nw = width(&n, type_size::XS, Weight::Regular);
@@ -4827,6 +4842,31 @@ impl MailView {
         let cy = y0 + em(20.0);
         // The buttons at the right: Open, Copy, close.
         let mut bx = x0 + w - 12.0;
+        let m = self.mail.clone();
+        let cw = em(24.0);
+        bx -= cw;
+        let cr = Rect::new(bx, cy - em(12.0), cw, em(24.0));
+        let cid = ctx.push(Node::Rect { rect: cr, fill: t.border_strong(), radius: radius::SM });
+        let cfill = if ctx.is_pressed(cid) {
+            t.state_pressed().over(t.bg_elevated())
+        } else if ctx.is_hovered(cid) {
+            t.state_hover().over(t.bg_elevated())
+        } else {
+            t.bg_elevated()
+        };
+        ctx.add(Node::Rect {
+            rect: Rect::new(cr.x() + stroke::DEFAULT, cr.y() + stroke::DEFAULT, (cr.w() - 2.0 * stroke::DEFAULT).max(1.0), (cr.h() - 2.0 * stroke::DEFAULT).max(1.0)),
+            fill: cfill,
+            radius: (radius::SM - stroke::DEFAULT).max(0.0),
+        });
+        ctx.on_click(cid, move || m.close_link());
+        pergola::widgets::Glyph::new(phosphor::X)
+            .size(14.0)
+            .color(t.text_primary())
+            .at(bx + (cw - 14.0) / 2.0, cy - 7.0)
+            .emit(ctx);
+        ctx.pop();
+        bx -= em(6.0);
         let mut button = |ctx: &mut Ctx, label: &str, emphasized: bool, on: Box<dyn Fn()>| -> f32 {
             let lw = width(label, type_size::XS, Weight::Medium) + em(18.0);
             bx -= lw;
@@ -4852,8 +4892,6 @@ impl MailView {
             bx -= em(6.0);
             bx
         };
-        let m = self.mail.clone();
-        button(ctx, "✕", false, Box::new(move || m.close_link()));
         let ok = l.bar.is_ok();
         if ok {
             let m = self.mail.clone();
