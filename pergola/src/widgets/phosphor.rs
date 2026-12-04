@@ -321,6 +321,27 @@ pub const FRAME_CORNERS: char = '\u{e626}';
 pub const LOCK: char = '\u{e2fa}';
 pub const SHIELD: char = '\u{e40a}';
 
+// System, browser & power apps (Settings, Navigator, Workspaces, Artifex).
+pub const USER: char = '\u{e4c2}';
+pub const USER_CIRCLE: char = '\u{e4c4}';
+pub const SIGN_OUT: char = '\u{e42a}';
+pub const ARROW_SQUARE_OUT: char = '\u{e5de}';
+pub const PASSWORD: char = '\u{e752}';
+pub const APP_WINDOW: char = '\u{e5da}';
+pub const PUSH_PIN: char = '\u{e3e2}';
+pub const COOKIE: char = '\u{e6ca}';
+pub const CPU: char = '\u{e610}';
+pub const WRENCH: char = '\u{e5d4}';
+pub const TERMINAL: char = '\u{e47e}';
+pub const DOWNLOAD: char = '\u{e20a}';
+pub const CLOUD_ARROW_DOWN: char = '\u{e1ac}';
+pub const CUBE: char = '\u{e1da}';
+pub const SHIELD_SLASH: char = '\u{e410}';
+pub const SIGN_IN: char = '\u{e428}';
+pub const DEVICES: char = '\u{eba4}';
+pub const FINGERPRINT: char = '\u{e23e}';
+pub const COMMAND: char = '\u{e1c4}';
+
 /// Every Phosphor Regular icon exported by this module, verified by unit tests
 /// against `fonts/phosphor/Phosphor.ttf`'s `cmap` table.
 pub const ALL: &[(&str, char)] = &[
@@ -609,6 +630,25 @@ pub const ALL: &[(&str, char)] = &[
     ("FRAME_CORNERS", FRAME_CORNERS),
     ("LOCK", LOCK),
     ("SHIELD", SHIELD),
+    ("USER", USER),
+    ("USER_CIRCLE", USER_CIRCLE),
+    ("SIGN_OUT", SIGN_OUT),
+    ("ARROW_SQUARE_OUT", ARROW_SQUARE_OUT),
+    ("PASSWORD", PASSWORD),
+    ("APP_WINDOW", APP_WINDOW),
+    ("PUSH_PIN", PUSH_PIN),
+    ("COOKIE", COOKIE),
+    ("CPU", CPU),
+    ("WRENCH", WRENCH),
+    ("TERMINAL", TERMINAL),
+    ("DOWNLOAD", DOWNLOAD),
+    ("CLOUD_ARROW_DOWN", CLOUD_ARROW_DOWN),
+    ("CUBE", CUBE),
+    ("SHIELD_SLASH", SHIELD_SLASH),
+    ("SIGN_IN", SIGN_IN),
+    ("DEVICES", DEVICES),
+    ("FINGERPRINT", FINGERPRINT),
+    ("COMMAND", COMMAND),
 ];
 
 #[cfg(test)]
@@ -626,7 +666,7 @@ mod tests {
             .expect("Phosphor.ttf must parse as a valid font");
         let cmap = font.charmap();
 
-        assert!(ALL.len() >= 280, "expected expanded desktop icon set, got {}", ALL.len());
+        assert!(ALL.len() >= 304, "expected expanded desktop icon set, got {}", ALL.len());
 
         let mut seen_cps: HashMap<char, &str> = HashMap::new();
         let mut seen_names: HashMap<&str, char> = HashMap::new();
