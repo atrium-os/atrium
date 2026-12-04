@@ -128,6 +128,7 @@ pub fn palette_entries() -> Vec<PaletteEntry<CuriaCmd>> {
         PaletteEntry::new("VPN — WireGuard & Corporate Tunnels", CuriaCmd::Page(Which::Vpn)).category("Settings"),
         PaletteEntry::new("Workspace access — SSH Keys & HTTPS Tokens", CuriaCmd::Page(Which::WorkspaceCredentials)).category("Settings"),
         PaletteEntry::new("Secure Boot — Status & Key Enrolment", CuriaCmd::Page(Which::Devices)).category("Devices"),
+        PaletteEntry::new("Graphics Driver — Safe Graphics & GPU Trial", CuriaCmd::Page(Which::Devices)).category("Devices"),
         PaletteEntry::new("Appearance — Light & Dark Theme", CuriaCmd::Page(Which::Display)).category("Display"),
         PaletteEntry::new("Text Size & Monitor Scaling", CuriaCmd::Page(Which::Display)).category("Display"),
         PaletteEntry::new("Network IP & DNS Details", CuriaCmd::NetworkDetails).category("Network"),
@@ -148,6 +149,7 @@ pub struct CuriaView {
     pub dev_scroll: Mutable<ScrollState>,
     pub secure_boot: Mutable<crate::secure_boot::SecureBootSection>,
     pub sb_confirm: Mutable<TextEdit>,
+    pub gpu_trial: Mutable<crate::gpu_trial::GpuTrialSection>,
     pub disp: Mutable<DispPage>,
     pub disp_scroll: Mutable<ScrollState>,
     pub sound: Mutable<SoundPage>,
@@ -258,7 +260,10 @@ impl CuriaView {
             Which::Bluetooth => with_bt(&self.bt, BtPage::refresh),
             Which::Display => with_disp(&self.disp, |d| d.wants.push(crate::display::Want::Refresh)),
             Which::Sound => {}
-            Which::Devices => crate::secure_boot::with_sb(&self.secure_boot, |s| s.refresh()),
+            Which::Devices => {
+                crate::secure_boot::with_sb(&self.secure_boot, |s| s.refresh());
+                crate::gpu_trial::with_gpu(&self.gpu_trial, |g| g.refresh());
+            }
             Which::Apps | Which::Personas => with_apps(&self.apps, AppsPage::refresh),
             Which::AppUpdates => {
                 let mut u = self.updates.get_cloned();
@@ -1273,7 +1278,17 @@ impl CuriaView {
         y += em(32.0);
         text(ctx, x0, y + em(10.0), &d.summary(), type_size::SM, Weight::Regular, t.text_secondary());
         y += em(26.0);
+        if matches!(
+            self.secure_boot.get_cloned().phase,
+            crate::secure_boot::EnrolPhase::AwaitingTypedConfirmation { .. }
+        ) && matches!(
+            self.gpu_trial.get_cloned().phase,
+            crate::gpu_trial::TrialArmPhase::Confirming
+        ) {
+            crate::gpu_trial::with_gpu(&self.gpu_trial, crate::gpu_trial::GpuTrialSection::cancel);
+        }
         self.secure_boot_section(ctx, x0, pw, &mut y);
+        self.gpu_trial_section(ctx, x0, pw, &mut y);
         let rows = d.rows();
         if rows.is_empty() {
             return;
@@ -2547,6 +2562,7 @@ mod tests {
             dev_scroll: Mutable::new(Default::default()),
             secure_boot: Mutable::new(Default::default()),
             sb_confirm: Mutable::new(Default::default()),
+            gpu_trial: Mutable::new(Default::default()),
             disp: Mutable::new(DispPage::default()),
             disp_scroll: Mutable::new(Default::default()),
             sound: Mutable::new(SoundPage::default()),
@@ -2639,7 +2655,7 @@ mod tests {
         p.apply(Got::Status(Some(Status { link: Link::Wifi, online: Online::Unknown, metered: false, bars: Some(3), ssid: Some(b"home".to_vec()), portal: None })));
         let page = m!(p.clone());
         let cred = CredentialField::wifi_passphrase(Mutable::new(Default::default()));
-        let v = CuriaView { updates: m!(Default::default()), updates_scroll: m!(Default::default()), workspaces: m!(Default::default()), workspace_scroll: m!(Default::default()), which: m!(Which::Network), page: page.clone(), devs: m!(DevPage::default()), dev_scroll: m!(Default::default()), secure_boot: m!(Default::default()), sb_confirm: m!(Default::default()), disp: m!(DispPage::default()), disp_scroll: m!(Default::default()), sound: m!(SoundPage::default()), sound_scroll: m!(Default::default()), apps: m!(AppsPage::default()), apps_scroll: m!(Default::default()), bt: m!(BtPage::default()), bt_scroll: m!(Default::default()), bt_code: m!(Default::default()), persona_field: m!(Default::default()), persona_scroll: m!(Default::default()), net_fields: std::array::from_fn(|_| m!(Default::default())), net_scroll: m!(Default::default()), cred, size: m!((960.0, 720.0)), printers: m!(Default::default()), printers_scroll: m!(Default::default()), printer_fields: std::array::from_fn(|_| m!(Default::default())), vpn: m!(Default::default()), vpn_scroll: m!(Default::default()), vpn_fields: std::array::from_fn(|_| m!(Default::default())), vpn_cred: CredentialField::vpn_secret(Mutable::new(Default::default())), palette: CommandPaletteState::with_dirty(dirty.clone()) };
+        let v = CuriaView { updates: m!(Default::default()), updates_scroll: m!(Default::default()), workspaces: m!(Default::default()), workspace_scroll: m!(Default::default()), which: m!(Which::Network), page: page.clone(), devs: m!(DevPage::default()), dev_scroll: m!(Default::default()), secure_boot: m!(Default::default()), sb_confirm: m!(Default::default()), gpu_trial: m!(Default::default()), disp: m!(DispPage::default()), disp_scroll: m!(Default::default()), sound: m!(SoundPage::default()), sound_scroll: m!(Default::default()), apps: m!(AppsPage::default()), apps_scroll: m!(Default::default()), bt: m!(BtPage::default()), bt_scroll: m!(Default::default()), bt_code: m!(Default::default()), persona_field: m!(Default::default()), persona_scroll: m!(Default::default()), net_fields: std::array::from_fn(|_| m!(Default::default())), net_scroll: m!(Default::default()), cred, size: m!((960.0, 720.0)), printers: m!(Default::default()), printers_scroll: m!(Default::default()), printer_fields: std::array::from_fn(|_| m!(Default::default())), vpn: m!(Default::default()), vpn_scroll: m!(Default::default()), vpn_fields: std::array::from_fn(|_| m!(Default::default())), vpn_cred: CredentialField::vpn_secret(Mutable::new(Default::default())), palette: CommandPaletteState::with_dirty(dirty.clone()) };
         let mut app = pergola::App::new_with_flag(v, dirty.clone());
         let mut s = Model::default();
         let labels = |s: &Model| s.0.values().filter_map(|v| v.0.clone()).filter(|t| t.ends_with(" details")).collect::<Vec<_>>();
@@ -2854,5 +2870,167 @@ mod tests {
 
         with_sb(&v.secure_boot, |s| { assert!(s.submit_confirmation(CONFIRM_PHRASE)); });
         assert!(texts(&v).iter().any(|s| s == "Enrolling…"));
+    }
+
+    #[test]
+    fn the_devices_page_shows_graphics_driver_retry_and_keeps_single_primary_cta() {
+        use crate::gpu_trial::{
+            with_gpu, GpuTrialLatchInfo, GpuTrialStatus, HardwareDisplayProfile, TrialArmPhase,
+            TrialLatchState, Want as GpuWant,
+        };
+        use crate::secure_boot::{with_sb, EnrolPhase, FirmwareMode, SecureBootStatus};
+
+        assert!(palette_entries()
+            .iter()
+            .any(|e| e.label == "Graphics Driver — Safe Graphics & GPU Trial"
+                && e.cmd == CuriaCmd::Page(Which::Devices)));
+
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let dirty = Arc::new(AtomicBool::new(true));
+        macro_rules! m {
+            ($val:expr) => {
+                Mutable::with_dirty($val, dirty.clone())
+            };
+        }
+        let v = CuriaView {
+            updates: m!(Default::default()),
+            updates_scroll: m!(Default::default()),
+            workspaces: m!(Default::default()),
+            workspace_scroll: m!(Default::default()),
+            which: m!(Which::Devices),
+            page: m!(NetPage::new()),
+            devs: m!(DevPage::default()),
+            dev_scroll: m!(Default::default()),
+            secure_boot: m!(Default::default()),
+            sb_confirm: m!(Default::default()),
+            gpu_trial: m!(Default::default()),
+            disp: m!(DispPage::default()),
+            disp_scroll: m!(Default::default()),
+            sound: m!(SoundPage::default()),
+            sound_scroll: m!(Default::default()),
+            apps: m!(AppsPage::default()),
+            apps_scroll: m!(Default::default()),
+            bt: m!(BtPage::default()),
+            bt_scroll: m!(Default::default()),
+            bt_code: m!(Default::default()),
+            persona_field: m!(Default::default()),
+            persona_scroll: m!(Default::default()),
+            net_fields: std::array::from_fn(|_| m!(Default::default())),
+            net_scroll: m!(Default::default()),
+            cred: CredentialField::wifi_passphrase(Mutable::new(Default::default())),
+            size: m!((960.0, 720.0)),
+            printers: m!(Default::default()),
+            printers_scroll: m!(Default::default()),
+            printer_fields: std::array::from_fn(|_| m!(Default::default())),
+            vpn: m!(Default::default()),
+            vpn_scroll: m!(Default::default()),
+            vpn_fields: std::array::from_fn(|_| m!(Default::default())),
+            vpn_cred: CredentialField::vpn_secret(Mutable::new(Default::default())),
+            palette: CommandPaletteState::with_dirty(dirty.clone()),
+        };
+        let reverted_status = GpuTrialStatus {
+            hardware: HardwareDisplayProfile {
+                safe_driver: "atrium_bootfb".into(),
+                native_driver: "atrium_gpu_amd".into(),
+                gpu_pci_loc: Some("pci0:3:0:0".into()),
+                trial_eligible: true,
+            },
+            latch: Some(GpuTrialLatchInfo {
+                state: TrialLatchState::Reverted,
+                driver: Some("atrium_gpu_amd".into()),
+                attempts: Some(1),
+                reason: Some("previous trial did not confirm".into()),
+            }),
+        };
+        with_gpu(&v.gpu_trial, |g| g.apply_status(Ok(reverted_status)));
+        let all = texts(&v);
+        assert!(all.iter().any(|s| s == "Graphics Driver"));
+        assert!(all.iter().any(|s| s == "Retry Accelerated Graphics…"));
+
+        // Clicking "Retry Accelerated Graphics…" closes any open Secure Boot confirmation
+        // and opens "Arm GPU trial" (primary) + "Cancel" (secondary) with <= 1 accent_fill CTA.
+        with_sb(&v.secure_boot, |s| {
+            s.apply_status(Ok(SecureBootStatus {
+                tpm_present: true,
+                tier: "M".into(),
+                interface: "crb".into(),
+                secure_boot_on: Some(false),
+                firmware_mode: FirmwareMode::SetupMode,
+                atrium_enrolled: false,
+                microsoft_cas_preserved: false,
+                pk_archived_in_arca: false,
+                detail: None,
+            }));
+            s.begin_enrol();
+        });
+        assert!(matches!(
+            v.secure_boot.get_cloned().phase,
+            EnrolPhase::AwaitingTypedConfirmation { .. }
+        ));
+
+        let mut app = pergola::App::new_with_flag(v.clone(), dirty);
+        app.tick();
+        let retry_rect = app
+            .tree()
+            .iter()
+            .find_map(|(_, n)| match n {
+                Node::Text { rect, content, .. } if content == "Retry Accelerated Graphics…" => {
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .expect("Retry Accelerated Graphics button");
+        let click_at = pergola::geom::Point::new(
+            retry_rect.x() + retry_rect.w() * 0.5,
+            retry_rect.y() + retry_rect.h() * 0.5,
+        );
+        app.handle_event(pergola::Event::PointerMove { at: click_at });
+        app.handle_event(pergola::Event::PointerDown { at: click_at });
+        app.handle_event(pergola::Event::PointerUp { at: click_at });
+
+        assert_eq!(v.secure_boot.get_cloned().phase, EnrolPhase::Idle);
+        assert_eq!(v.gpu_trial.get_cloned().phase, TrialArmPhase::Confirming);
+        app.tick();
+        let confirm_tree = app.tree();
+        let confirm_texts: Vec<String> = confirm_tree
+            .iter()
+            .filter_map(|(_, n)| match n {
+                Node::Text { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(confirm_texts.iter().any(|s| s == "Arm GPU trial"));
+        assert!(confirm_texts.iter().any(|s| s == "Cancel"));
+        let af = Semantic::LIGHT.accent_fill();
+        let ctas = confirm_tree
+            .iter()
+            .filter(|(_, n)| matches!(n, Node::Rect { rect, fill, .. } if *fill == af && rect.w() >= 20.0 && rect.h() >= 16.0))
+            .count();
+        assert_eq!(ctas, 1, "only one accent_fill CTA allowed");
+
+        // Opening Secure Boot begin_enrol closes any open Confirming GPU trial card.
+        with_sb(&v.secure_boot, |s| s.begin_enrol());
+        app.tick();
+        let after_sb_tree = app.tree();
+        assert_eq!(v.gpu_trial.get_cloned().phase, TrialArmPhase::Idle);
+        let ctas_after = after_sb_tree
+            .iter()
+            .filter(|(_, n)| matches!(n, Node::Rect { rect, fill, .. } if *fill == af && rect.w() >= 20.0 && rect.h() >= 16.0))
+            .count();
+        assert_eq!(ctas_after, 1, "only one accent_fill CTA allowed after Secure Boot opens");
+
+        // Clicking "Arm GPU trial" emits Want::ArmTrial { driver }.
+        with_gpu(&v.gpu_trial, |g| {
+            g.begin_confirm();
+            assert!(g.confirm_arm());
+            assert_eq!(
+                g.take_wants(),
+                vec![GpuWant::ArmTrial {
+                    driver: "atrium_gpu_amd".into()
+                }]
+            );
+        });
     }
 }

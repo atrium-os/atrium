@@ -10,6 +10,9 @@
 //! `CURIA_BT_SOCK` (vinculumd's control socket,
 //! /atrium/sockets/bluetooth-control/control.sock),
 //! `CURIA_PRINT_SOCK` (prelumd, /atrium/sockets/print/print.sock),
+//! `CURIA_HARDWARE_TOML_PATH` (/etc/atrium/hardware.toml),
+//! `CURIA_GPU_TRIAL_STATE_PATH` (/var/db/atrium/gpu-trial.state),
+//! `CURIA_GPU_TRIAL_ARM_BIN` (/usr/local/bin/atrium-oobe),
 //! `CURIA_SIZE` (1280x720), `CURIA_SECS` (quit after, for checks).
 
 use std::path::PathBuf;
@@ -610,8 +613,11 @@ fn main() {
     let secure_boot = Mutable::with_dirty(curia::secure_boot::SecureBootSection::new(), dirty.clone());
     let (sb_tx, sb_rx) = channel::<Result<Result<curia::secure_boot::SecureBootStatus, String>, Result<String, String>>>();
     let mut next_sb = Instant::now();
+    let gpu_trial = Mutable::with_dirty(curia::gpu_trial::GpuTrialSection::new(), dirty.clone());
+    let (gpu_tx, gpu_rx) = channel::<Result<Result<curia::gpu_trial::GpuTrialStatus, String>, Result<String, String>>>();
+    let mut next_gpu = Instant::now();
     let palette = CommandPaletteState::with_dirty(dirty.clone());
-    let view = CuriaView { updates: updates.clone(), updates_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), workspaces: workspaces.clone(), workspace_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), which: which.clone(), page: page.clone(), devs: devs.clone(), dev_scroll, secure_boot: secure_boot.clone(), sb_confirm: Mutable::with_dirty(Default::default(), dirty.clone()), disp: disp.clone(), disp_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), sound: sound.clone(), sound_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), apps: apps.clone(), apps_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), bt: bt.clone(), bt_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), bt_code: Mutable::with_dirty(Default::default(), dirty.clone()), persona_field: Mutable::with_dirty(Default::default(), dirty.clone()), persona_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), net_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), net_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), cred: cred.clone(), size: size.clone(), printers: printers.clone(), printers_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), printer_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), vpn: vpn.clone(), vpn_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), vpn_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), vpn_cred: vcred.clone(), palette };
+    let view = CuriaView { updates: updates.clone(), updates_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), workspaces: workspaces.clone(), workspace_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), which: which.clone(), page: page.clone(), devs: devs.clone(), dev_scroll, secure_boot: secure_boot.clone(), sb_confirm: Mutable::with_dirty(Default::default(), dirty.clone()), gpu_trial: gpu_trial.clone(), disp: disp.clone(), disp_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), sound: sound.clone(), sound_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), apps: apps.clone(), apps_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), bt: bt.clone(), bt_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), bt_code: Mutable::with_dirty(Default::default(), dirty.clone()), persona_field: Mutable::with_dirty(Default::default(), dirty.clone()), persona_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), net_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), net_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), cred: cred.clone(), size: size.clone(), printers: printers.clone(), printers_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), printer_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), vpn: vpn.clone(), vpn_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), vpn_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), vpn_cred: vcred.clone(), palette };
     let view_keys = view.clone();
     let (ptx, prx) = channel();
     let refreshing = Arc::new(AtomicBool::new(false));
@@ -708,6 +714,44 @@ fn main() {
                     curia::secure_boot::Want::Enroll { confirmation } => {
                         std::thread::spawn(move || {
                             let _ = tx.send(Err(run_secure_boot_enrol(&confirmation)));
+                        });
+                    }
+                }
+            }
+        }
+        {
+            let mut gpu = gpu_trial.get_cloned();
+            let mut gpu_ch = false;
+            while let Ok(msg) = gpu_rx.try_recv() {
+                match msg {
+                    Ok(st) => gpu.apply_status(st),
+                    Err(arm) => gpu.apply_arm_result(arm),
+                }
+                gpu_ch = true;
+            }
+            if which.get() == curia::view::Which::Devices {
+                if Instant::now() >= next_gpu {
+                    next_gpu = Instant::now() + Duration::from_secs(10);
+                    gpu.refresh();
+                }
+            } else {
+                next_gpu = Instant::now();
+            }
+            let gpu_wants = gpu.take_wants();
+            if gpu_ch || !gpu_wants.is_empty() {
+                gpu_trial.set(gpu);
+            }
+            for w in gpu_wants {
+                let tx = gpu_tx.clone();
+                match w {
+                    curia::gpu_trial::Want::Refresh => {
+                        std::thread::spawn(move || {
+                            let _ = tx.send(Ok(probe_gpu_trial_status()));
+                        });
+                    }
+                    curia::gpu_trial::Want::ArmTrial { driver } => {
+                        std::thread::spawn(move || {
+                            let _ = tx.send(Err(run_gpu_trial_arm(&driver)));
                         });
                     }
                 }
@@ -1333,4 +1377,53 @@ fn run_secure_boot_enrol(confirmation: &str) -> Result<String, String> {
         });
     }
     Ok("Enrolled Atrium db (keeping Microsoft UEFI CAs), KEK, and machine PK in Arca.".into())
+}
+
+fn gpu_trial_paths() -> (PathBuf, Option<PathBuf>, PathBuf) {
+    let hw = std::env::var_os("CURIA_HARDWARE_TOML_PATH")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(curia::gpu_trial::DEFAULT_HARDWARE_TOML_PATH));
+    let state_override = std::env::var_os("CURIA_GPU_TRIAL_STATE_PATH")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let state = state_override
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(curia::gpu_trial::DEFAULT_GPU_TRIAL_STATE_PATH));
+    (hw, state_override, state)
+}
+
+fn probe_gpu_trial_status() -> Result<curia::gpu_trial::GpuTrialStatus, String> {
+    let (hw_path, _, state_path) = gpu_trial_paths();
+    curia::gpu_trial::read_gpu_trial_status(&hw_path, &state_path)
+}
+
+fn run_gpu_trial_arm(driver: &str) -> Result<String, String> {
+    if !curia::gpu_trial::is_valid_driver_token(driver) || driver == "none" {
+        return Err(format!("invalid GPU driver token: {driver:?}"));
+    }
+    let (_, state_override, _) = gpu_trial_paths();
+    let bin = std::env::var_os("CURIA_GPU_TRIAL_ARM_BIN")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(curia::gpu_trial::DEFAULT_GPU_TRIAL_ARM_BIN));
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.args(["--gpu-trial-arm", "--driver", driver]);
+    if let Some(state_path) = state_override {
+        cmd.arg("--state").arg(state_path);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("atrium-oobe --gpu-trial-arm failed: {e}"))?;
+    if !out.status.success() {
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if msg.is_empty() {
+            format!("atrium-oobe --gpu-trial-arm exited with {}", out.status)
+        } else {
+            msg
+        });
+    }
+    Ok(format!(
+        "Armed {driver} for trial on next boot. Restart to test accelerated graphics."
+    ))
 }

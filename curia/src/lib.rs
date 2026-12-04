@@ -6,6 +6,7 @@ pub mod apps;
 pub mod bluetooth;
 pub mod devices;
 pub mod display;
+pub mod gpu_trial;
 pub mod network;
 pub mod printers;
 pub mod secure_boot;

@@ -52,6 +52,7 @@ fn build_app(which: Which, size: (f32, f32)) -> (App<CuriaView>, CuriaView, Arc<
         dev_scroll: m!(Default::default()),
         secure_boot: m!(SecureBootSection::default()),
         sb_confirm: m!(Default::default()),
+        gpu_trial: m!(Default::default()),
         disp: m!(DispPage::new()),
         disp_scroll: m!(Default::default()),
         sound: m!(SoundPage::default()),
