@@ -24,6 +24,7 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
+use atrium_chrome::{AppMark, APP_MARK_SIZE};
 use fresco_client::Connection;
 use fresco_protocol::WindowHints;
 use pergola::event::{Event, Key, KeyEventKind};
@@ -33,6 +34,7 @@ use pergola::node::Node;
 use pergola::theme::{font, space, type_size, Weight};
 use pergola::text_edit::TextEdit;
 use pergola::view::{Ctx, View};
+use pergola::widgets::phosphor;
 use pergola::{
     commit, App, Button, FrescoSurface, Mutable, Surface, TextField, TextStyle,
 };
@@ -83,9 +85,21 @@ impl View for LoginView {
         });
         let on_bg = theme.text_auto_on(theme.bg_window());
 
-        // Heading.
+        // Heading with inline Atrium AppMark (visual-language §14.4 & §17).
+        let lock = self.lock.is_some();
+        AppMark::new(
+            if lock { phosphor::LOCK_SIMPLE } else { phosphor::SIGN_IN },
+            if lock { "Atrium Lock" } else { "Atrium Login" },
+        )
+        .render_at(ctx, FORM_X, FORM_Y);
+
         ctx.tree.insert(None, Node::Text {
-            rect: Rect::new(FORM_X, FORM_Y, 0.0, 0.0),
+            rect: Rect::new(
+                FORM_X + APP_MARK_SIZE + space::XS,
+                FORM_Y,
+                0.0,
+                APP_MARK_SIZE,
+            ),
             content: match &self.lock {
                 Some(u) => format!("Locked: {u}"),
                 None => "Sign in to Atrium".into(),
@@ -103,7 +117,8 @@ impl View for LoginView {
             rect: Rect::new(
                 FORM_X,
                 FORM_Y + type_size::XL + space::XS,
-                0.0, 0.0,
+                0.0,
+                type_size::SM,
             ),
             content: self.status.get_cloned(),
             style: TextStyle {
@@ -238,6 +253,20 @@ fn ostiarius(req: serde_json::Value) -> Result<Option<String>, String> {
     }
 }
 
+/// Whether a window-lifecycle event exits the event loop.
+/// In `--lock` mode, `CloseRequested` and `Esc` (`0x29`) are strictly ignored:
+/// only an `ostiarius` unlock (`status == "ok"`) sets `done = true`.
+fn should_exit_on_event(ev: &fresco_client::Event, locked: bool) -> bool {
+    if locked {
+        return false;
+    }
+    matches!(
+        ev,
+        fresco_client::Event::CloseRequested { .. }
+            | fresco_client::Event::Key { hid_usage: 0x29, pressed: true, .. }
+    )
+}
+
 fn main() -> std::io::Result<()> {
     env_logger::init();
     let mut args = std::env::args().skip(1);
@@ -319,19 +348,19 @@ fn main() -> std::io::Result<()> {
         };
 
         // Handle window-lifecycle events at the loop level.
-        match &ev {
-            // The lock screen does not close: only an unlock ends it.
-            fresco_client::Event::CloseRequested { .. } | fresco_client::Event::Key { hid_usage: 0x29, pressed: true, .. } if locked => {}
-            fresco_client::Event::CloseRequested { .. } => {
-                log::info!("vestibulum: close requested, exiting");
-                break;
+        // The lock screen does not close: only an unlock ends it.
+        if should_exit_on_event(&ev, locked) {
+            match &ev {
+                fresco_client::Event::CloseRequested { .. } => {
+                    log::info!("vestibulum: close requested, exiting");
+                }
+                fresco_client::Event::Key { hid_usage: 0x29, pressed: true, .. } => {
+                    // Esc — quit.
+                    log::info!("vestibulum: Esc pressed, exiting");
+                }
+                _ => {}
             }
-            fresco_client::Event::Key { hid_usage: 0x29, pressed: true, .. } => {
-                // Esc — quit.
-                log::info!("vestibulum: Esc pressed, exiting");
-                break;
-            }
-            _ => {}
+            break;
         }
 
         // Translate + dispatch into Pergola.
@@ -371,4 +400,189 @@ fn main() -> std::io::Result<()> {
 
     log::info!("vestibulum: shutdown");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pergola::theme::Semantic;
+
+    fn make_app(lock: Option<&str>) -> (App<LoginView>, Mutable<bool>, Mutable<TextEdit>) {
+        let dirty = Arc::new(AtomicBool::new(true));
+        let username = Mutable::with_dirty(TextEdit::default(), Arc::clone(&dirty));
+        let password = Mutable::with_dirty(TextEdit::default().secret(true), Arc::clone(&dirty));
+        let hint = if lock.is_some() {
+            "Enter your password, or use a security key."
+        } else {
+            "Use your local account password."
+        };
+        let status = Mutable::with_dirty(hint.to_string(), Arc::clone(&dirty));
+        let key_requested = Mutable::with_dirty(false, Arc::clone(&dirty));
+        let done = Mutable::with_dirty(false, Arc::clone(&dirty));
+
+        let view = LoginView {
+            lock: lock.map(str::to_string),
+            key_requested,
+            username,
+            password: password.clone(),
+            status,
+            done: done.clone(),
+        };
+        (App::new_with_flag(view, dirty), done, password)
+    }
+
+    fn assert_chrome_invariants(
+        app: &App<LoginView>,
+        theme: Semantic,
+        expected_icon: char,
+        expected_heading: &str,
+    ) {
+        let tree = app.tree();
+        assert!(
+            tree.len() < 600,
+            "scene ops budget exceeded: {} >= 600",
+            tree.len()
+        );
+
+        let mut saw_window_bg = false;
+        let mut saw_panel_card = false;
+        let mut saw_mark_border = false;
+        let mut saw_mark_bg = false;
+        let mut saw_mark_glyph = false;
+        let mut heading_x: Option<f32> = None;
+        let mut accent_cta_count = 0usize;
+
+        let icon_str = expected_icon.to_string();
+        let on_bg = theme.text_auto_on(theme.bg_window());
+
+        for (_, node) in tree.iter() {
+            match node {
+                Node::Rect { rect, fill, radius } => {
+                    if *rect == Rect::new(0.0, 0.0, WIN_W as f32, WIN_H as f32)
+                        && *fill == theme.bg_window()
+                    {
+                        saw_window_bg = true;
+                    }
+                    // Trusted §14.4 surface floats directly on bg_window() with no panel card.
+                    if *fill == theme.bg_elevated() && rect.w() >= FORM_W && rect.h() >= FORM_H {
+                        saw_panel_card = true;
+                    }
+                    if *rect == Rect::new(FORM_X, FORM_Y, APP_MARK_SIZE, APP_MARK_SIZE)
+                        && *fill == theme.brand_border()
+                        && (*radius - atrium_chrome::APP_MARK_RADIUS).abs() < 0.01
+                    {
+                        saw_mark_border = true;
+                    }
+                    if *fill == theme.brand_bg()
+                        && rect.x() >= FORM_X
+                        && rect.x() + rect.w() <= FORM_X + APP_MARK_SIZE
+                        && rect.y() >= FORM_Y
+                        && rect.y() + rect.h() <= FORM_Y + APP_MARK_SIZE
+                    {
+                        saw_mark_bg = true;
+                    }
+                    if *fill == theme.accent_fill() {
+                        accent_cta_count += 1;
+                    }
+                }
+                Node::Text { rect, content, style } => {
+                    if content == &icon_str
+                        && style.family == font::ICONS
+                        && style.color == theme.brand_fg()
+                    {
+                        saw_mark_glyph = true;
+                    }
+                    if content == expected_heading && style.color == on_bg {
+                        heading_x = Some(rect.x());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        assert!(saw_window_bg, "missing fullscreen bg_window() trusted surface");
+        assert!(!saw_panel_card, "trusted §14.4 surface must not draw a panel card");
+        assert!(saw_mark_border, "missing AppMark border rect at (FORM_X, FORM_Y)");
+        assert!(saw_mark_bg, "missing AppMark brand_bg fill");
+        assert!(
+            saw_mark_glyph,
+            "missing AppMark Phosphor glyph U+{:04X}",
+            expected_icon as u32
+        );
+        let hx = heading_x.expect("missing auto-contrast heading text");
+        assert!(
+            hx >= FORM_X + APP_MARK_SIZE + space::XS - 0.01,
+            "heading x={hx} overlaps AppMark ending at {}",
+            FORM_X + APP_MARK_SIZE
+        );
+        assert!(
+            accent_cta_count <= 1,
+            "expected <= 1 accent_fill CTA, found {accent_cta_count}"
+        );
+        assert_eq!(accent_cta_count, 1, "expected exactly 1 primary CTA");
+    }
+
+    #[test]
+    fn login_view_chrome_and_theme_flip() {
+        let (mut app, _, password) = make_app(None);
+        assert!(password.get_cloned().is_secret(), "password field must be secret");
+
+        let deltas = app.tick();
+        assert!(!deltas.is_empty());
+        assert_chrome_invariants(&app, Semantic::LIGHT, phosphor::SIGN_IN, "Sign in to Atrium");
+
+        app.set_theme(Semantic::DARK);
+        let deltas = app.tick();
+        assert!(!deltas.is_empty());
+        assert_chrome_invariants(&app, Semantic::DARK, phosphor::SIGN_IN, "Sign in to Atrium");
+    }
+
+    #[test]
+    fn lock_view_chrome_theme_flip_and_close_esc_ignored() {
+        let (mut app, done, password) = make_app(Some("alice"));
+        assert!(password.get_cloned().is_secret(), "password field must be secret");
+
+        let deltas = app.tick();
+        assert!(!deltas.is_empty());
+        assert_chrome_invariants(&app, Semantic::LIGHT, phosphor::LOCK_SIMPLE, "Locked: alice");
+
+        app.set_theme(Semantic::DARK);
+        let deltas = app.tick();
+        assert!(!deltas.is_empty());
+        assert_chrome_invariants(&app, Semantic::DARK, phosphor::LOCK_SIMPLE, "Locked: alice");
+
+        let close = fresco_client::Event::CloseRequested { window_id: 1 };
+        let esc_down = fresco_client::Event::Key {
+            window_id: 1,
+            hid_usage: 0x29,
+            pressed: true,
+            modifiers: 0,
+            activation: [0; 16],
+            repeat: false,
+        };
+        let esc_up = fresco_client::Event::Key {
+            window_id: 1,
+            hid_usage: 0x29,
+            pressed: false,
+            modifiers: 0,
+            activation: [0; 16],
+            repeat: false,
+        };
+
+        // In --lock mode, CloseRequested and Esc MUST be strictly ignored.
+        assert!(!should_exit_on_event(&close, true));
+        assert!(!should_exit_on_event(&esc_down, true));
+        assert!(!should_exit_on_event(&esc_up, true));
+
+        // Dispatching Esc into Pergola in lock mode must also leave done == false.
+        if let Some(pergola_ev) = translate(&esc_down) {
+            app.handle_event(pergola_ev);
+        }
+        assert!(!done.get(), "Esc must not dismiss lock screen");
+
+        // In login mode (unlocked), CloseRequested and Esc press exit as expected.
+        assert!(should_exit_on_event(&close, false));
+        assert!(should_exit_on_event(&esc_down, false));
+        assert!(!should_exit_on_event(&esc_up, false));
+    }
 }
