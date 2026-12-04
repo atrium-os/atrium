@@ -29,8 +29,9 @@ use officina_diagram::units::PT_PER_IN;
 
 use super::{VSD_SIGNATURE, VSD_VERSION_11, VSD_VERSION_6};
 use crate::cfb::{Cfb, CfbError};
+use crate::raster;
 use crate::report::{Kind, Report};
-use crate::vsdx::read::{alloc_unique_shape_id, truncate_str};
+use crate::vsdx::read::{alloc_unique_shape_id, sniff_mime, truncate_str};
 
 /// Maximum accepted `.vsd` OLE2 container input size (`128 MiB`).
 pub const MAX_VSD_INPUT_BYTES: usize = 128 << 20;
@@ -86,6 +87,7 @@ pub mod stream_type {
     pub const COLORS: u32 = 0x001C;
     pub const FONT_NAMES: u32 = 0x001E;
     pub const DOCUMENT: u32 = 0x001F;
+    pub const FOREIGN_DATA: u32 = 0x0023;
     pub const SHAPES: u32 = 0x0027;
     pub const CONNECTS: u32 = 0x0028;
     pub const LAYERS: u32 = 0x0029;
@@ -121,6 +123,7 @@ pub mod chunk_type {
     pub const CONNECT: u32 = 0x008D;
     pub const PROP: u32 = 0x008E;
     pub const CONNECTION: u32 = 0x008F;
+    pub const FOREIGN_DATA: u32 = 0x0090;
     pub const XFORM: u32 = 0x0092;
     pub const XFORM_1D: u32 = 0x0093;
     pub const LAYER: u32 = 0x009B;
@@ -907,6 +910,7 @@ struct VsdReader {
     visited_offsets: HashSet<u32>,
     pointers_visited: usize,
     total_decompressed: usize,
+    media_total_bytes: usize,
 }
 
 impl VsdReader {
@@ -922,13 +926,19 @@ impl VsdReader {
             visited_offsets: HashSet::new(),
             pointers_visited: 0,
             total_decompressed: 0,
+            media_total_bytes: 0,
         }
     }
 
     fn scan_inert_entries(&mut self, cfb: &Cfb<'_>) {
         let mut saw_vba = false;
         let mut saw_ole = false;
+        let mut saw_metafile = false;
         for entry in &cfb.entries {
+            let lower_path = entry.path.to_ascii_lowercase();
+            if lower_path.ends_with(".wmf") || lower_path.ends_with(".emf") {
+                saw_metafile = true;
+            }
             for seg in entry.path.split('/') {
                 if seg.eq_ignore_ascii_case("VBA")
                     || seg.eq_ignore_ascii_case("_VBA_PROJECT_CUR")
@@ -958,6 +968,12 @@ impl VsdReader {
             self.loaded.report.note(
                 Kind::Inert,
                 "embedded OLE objects in VSD (dropped and never activated)",
+            );
+        }
+        if saw_metafile {
+            self.loaded.report.note(
+                Kind::Inert,
+                "embedded WMF/EMF metafile in VSD (dropped; kept inert)",
             );
         }
     }
@@ -1024,6 +1040,10 @@ impl VsdReader {
                 stream_type::FONT_NAMES => self.parse_fonts_stream(visio_doc, ptr)?,
                 stream_type::STYLESHEETS => self.parse_stylesheets_stream(visio_doc, ptr, 1)?,
                 stream_type::DOCUMENT => self.parse_doc_stream(visio_doc, ptr)?,
+                stream_type::FOREIGN_DATA => {
+                    let raw = self.load_stream(visio_doc, ptr)?;
+                    let _ = self.handle_foreign_data_blob(&raw);
+                }
                 stream_type::MASTERS | stream_type::MASTER => deferred_masters.push(ptr),
                 stream_type::PAGES | stream_type::PAGE => deferred_pages.push(ptr),
                 other => {
@@ -1823,6 +1843,12 @@ impl VsdReader {
                     self.parse_text_chunk(ch.data, sb)?;
                 }
             }
+            chunk_type::FOREIGN_DATA => {
+                let media_id = self.handle_foreign_data_blob(ch.data);
+                if let Some(sb) = pb.shapes.last_mut() {
+                    sb.shape.kind = ShapeKind::Foreign { media: media_id };
+                }
+            }
             chunk_type::CHAR_IX => {
                 if let Some(sb) = pb.shapes.last_mut() {
                     self.parse_char_ix_chunk(ch.id, ch.data, sb)?;
@@ -2043,6 +2069,102 @@ impl VsdReader {
         Ok(fill)
     }
 
+    /// Neutralizes embedded WMF/EMF metafiles and OLE payloads in binary `.vsd`
+    /// `ForeignData` chunks/streams with `Kind::Inert` (never mis-decoded as PNG/JPEG
+    /// or stored raw in `doc.media`), while allowing explicitly sniffed raster images
+    /// through `raster::normalize` within media caps.
+    fn handle_foreign_data_blob(&mut self, data: &[u8]) -> Option<MediaId> {
+        if data.is_empty() {
+            return None;
+        }
+        // Check explicit Visio 4-byte ForeignData header `(foreign_type: u16, format: u16)`
+        // alongside raw magic bytes at offsets 0, 4, and 16.
+        let (hdr_type, hdr_fmt) = if data.len() >= 4 {
+            (
+                Some(u16::from_le_bytes([data[0], data[1]])),
+                Some(u16::from_le_bytes([data[2], data[3]])),
+            )
+        } else {
+            (None, None)
+        };
+        let candidates: [&[u8]; 3] = [
+            data,
+            data.get(4..).unwrap_or(&[]),
+            data.get(16..).unwrap_or(&[]),
+        ];
+
+        // 1. Explicitly neutralize WMF/EMF before any raster decoder sees the bytes.
+        let any_safe_raster = candidates.iter().any(|b| is_safe_raster_magic(b));
+        let magic_metafile = candidates.iter().any(|b| is_wmf_bytes(b) || is_emf_bytes(b));
+        let header_metafile = (!is_safe_raster_magic(data) && matches!(hdr_type, Some(0) | Some(4)))
+            || (!any_safe_raster && matches!(hdr_fmt, Some(5) | Some(6)));
+        if magic_metafile || header_metafile {
+            self.loaded.report.note(
+                Kind::Inert,
+                "embedded WMF/EMF metafile in VSD (dropped; kept inert)",
+            );
+            return None;
+        }
+
+        // 2. Neutralize embedded OLE2 objects.
+        let magic_ole = candidates.iter().any(|b| is_ole_bytes(b));
+        if magic_ole || (!is_safe_raster_magic(data) && hdr_type == Some(2)) {
+            self.loaded.report.note(
+                Kind::Inert,
+                "embedded OLE object in VSD ForeignData (dropped; never activated)",
+            );
+            return None;
+        }
+
+        // 3. Only pass explicitly sniffed safe raster bytes (PNG/JPEG/GIF/BMP/WebP/TIFF) to `raster::normalize`.
+        let raster_slice = candidates.into_iter().find(|b| is_safe_raster_magic(b));
+        let Some(raw_img) = raster_slice else {
+            self.loaded.report.note(
+                Kind::Inert,
+                "unsupported binary ForeignData blob in VSD (dropped; kept inert)",
+            );
+            return None;
+        };
+
+        if raw_img.len() > MAX_MEDIA_BYTES
+            || self.doc.media.len() >= MAX_MEDIA_ITEMS
+            || self.media_total_bytes.saturating_add(raw_img.len()) > MAX_MEDIA_TOTAL
+        {
+            self.loaded.report.note(
+                Kind::Dropped,
+                "embedded VSD ForeignData image exceeds media budget",
+            );
+            return None;
+        }
+        let Some((bytes, w, h)) = raster::normalize(raw_img.to_vec()) else {
+            self.loaded.report.note(
+                Kind::Dropped,
+                "corrupt or undecodable embedded VSD ForeignData image",
+            );
+            return None;
+        };
+        if bytes.len() > MAX_MEDIA_BYTES
+            || self.media_total_bytes.saturating_add(bytes.len()) > MAX_MEDIA_TOTAL
+        {
+            self.loaded.report.note(
+                Kind::Dropped,
+                "normalized VSD ForeignData image exceeds media budget",
+            );
+            return None;
+        }
+        let mime = truncate_str(sniff_mime(&bytes, None), MAX_NAME_BYTES);
+        self.media_total_bytes = self.media_total_bytes.saturating_add(bytes.len());
+        let id = (self.doc.media.len() as u32) + 1;
+        self.doc.media.push(MediaItem {
+            id,
+            mime,
+            bytes,
+            natural_w: w,
+            natural_h: h,
+        });
+        Some(id)
+    }
+
     fn parse_text_chunk(&self, data: &[u8], sb: &mut ShapeBuilder) -> Result<(), VsdError> {
         if data.len() < 8 {
             return Err(VsdError::Bad("truncated Text chunk".into()));
@@ -2052,8 +2174,8 @@ impl VsdReader {
         let raw = &data[8..];
 
         let is_utf16 = match encoding_hint {
-            1 => false, // explicit UTF-8
-            2 => true,  // explicit UTF-16LE
+            1 | 3 => false, // explicit UTF-8 (1) or explicit Windows-1252 (3)
+            2 => true,      // explicit UTF-16LE
             _ => self.version.is_utf16(),
         };
 
@@ -2098,20 +2220,14 @@ impl VsdReader {
             if slice.len() > MAX_TEXT_PER_SHAPE {
                 return Err(VsdError::Limit("exceeds MAX_TEXT_PER_SHAPE".into()));
             }
-            let out = if let Ok(s) = std::str::from_utf8(slice) {
-                s.to_string()
-            } else {
-                let mut s = String::with_capacity(slice.len());
-                for &b in slice {
-                    let c = cp1252_char(b);
-                    if sb.raw_text.len().saturating_add(s.len()).saturating_add(c.len_utf8())
-                        > MAX_TEXT_PER_SHAPE
-                    {
-                        return Err(VsdError::Limit("exceeds MAX_TEXT_PER_SHAPE".into()));
-                    }
-                    s.push(c);
+            let out = if encoding_hint != 3 {
+                if let Ok(s) = std::str::from_utf8(slice) {
+                    s.to_string()
+                } else {
+                    decode_cp1252_checked(slice, sb.raw_text.len())?
                 }
-                s
+            } else {
+                decode_cp1252_checked(slice, sb.raw_text.len())?
             };
             if sb.raw_text.len().saturating_add(out.len()) > MAX_TEXT_PER_SHAPE {
                 return Err(VsdError::Limit("exceeds MAX_TEXT_PER_SHAPE".into()));
@@ -2466,6 +2582,56 @@ impl VsdReader {
 
 fn opt_id(v: u32) -> Option<u32> {
     (v != NO_ID).then_some(v)
+}
+
+fn decode_cp1252_checked(slice: &[u8], existing_len: usize) -> Result<String, VsdError> {
+    let mut s = String::with_capacity(slice.len());
+    for &b in slice {
+        let c = cp1252_char(b);
+        if existing_len
+            .saturating_add(s.len())
+            .saturating_add(c.len_utf8())
+            > MAX_TEXT_PER_SHAPE
+        {
+            return Err(VsdError::Limit("exceeds MAX_TEXT_PER_SHAPE".into()));
+        }
+        s.push(c);
+    }
+    Ok(s)
+}
+
+/// Detects Placeable WMF (`D7 CD C6 9A`) or Standard WMF (`01 00 09 00` / `02 00 09 00`).
+fn is_wmf_bytes(b: &[u8]) -> bool {
+    if b.starts_with(&[0xD7, 0xCD, 0xC6, 0x9A]) {
+        return true;
+    }
+    b.len() >= 18
+        && (b.starts_with(&[0x01, 0x00, 0x09, 0x00]) || b.starts_with(&[0x02, 0x00, 0x09, 0x00]))
+        && matches!(b.get(4..6), Some([0x00, 0x01]) | Some([0x00, 0x03]))
+}
+
+/// Detects Enhanced Metafile (`EMR_HEADER` record type `0x00000001` + `" EMF"` signature at +40).
+fn is_emf_bytes(b: &[u8]) -> bool {
+    b.len() >= 44
+        && b.starts_with(&[0x01, 0x00, 0x00, 0x00])
+        && b.get(40..44) == Some(b" EMF")
+}
+
+/// Detects an OLE2 compound file header (`D0 CF 11 E0 A1 B1 1A E1`).
+fn is_ole_bytes(b: &[u8]) -> bool {
+    b.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1])
+}
+
+/// Sniffs explicitly supported safe raster formats (never WMF/EMF).
+fn is_safe_raster_magic(b: &[u8]) -> bool {
+    b.starts_with(b"\x89PNG\r\n\x1a\n")
+        || b.starts_with(&[0xFF, 0xD8, 0xFF])
+        || b.starts_with(b"GIF87a")
+        || b.starts_with(b"GIF89a")
+        || (b.starts_with(b"RIFF") && b.get(8..12) == Some(b"WEBP"))
+        || b.starts_with(b"BM")
+        || b.starts_with(b"II*\0")
+        || b.starts_with(b"MM\0*")
 }
 
 /// Splits `text` cleanly along `CharIX` and `ParaIX` character spans into `ShapeText::runs`,
@@ -2904,5 +3070,88 @@ mod tests {
         bad_ver[0x1A] = 5; // unsupported Visio v5
         let cfb_v5 = cfb::write(&[("VisioDocument", &bad_ver)]);
         assert!(matches!(read(&cfb_v5), Err(VsdError::UnsupportedVersion(5))));
+    }
+
+    #[test]
+    fn vsd_cp1252_utf16le_and_inert_wmf_emf_foreign_blobs() {
+        let mut page1 = Vec::new();
+        let mut pg = vec![0u8];
+        pg.extend_from_slice(&NO_ID.to_le_bytes());
+        push_str(&mut pg, "LegacyCP", false);
+        page1.extend(make_chunk(chunk_type::PAGE, 1, 1, &pg));
+
+        // Shape 1: Windows-1252 with 0x80 (€) and 0x93/0x94 (“ ”) smart quotes.
+        let mut sh1 = Vec::new();
+        for _ in 0..6 {
+            sh1.extend_from_slice(&NO_ID.to_le_bytes());
+        }
+        push_str(&mut sh1, "EuroBox", false);
+        page1.extend(make_chunk(chunk_type::SHAPE, 1, 2, &sh1));
+        let cp1252 = b"Price \x8099 \x93quoted\x94";
+        let mut t1 = Vec::new();
+        t1.extend_from_slice(&(cp1252.len() as u32).to_le_bytes());
+        t1.extend_from_slice(&0u32.to_le_bytes());
+        t1.extend_from_slice(cp1252);
+        page1.extend(make_chunk(chunk_type::TEXT, 0, 3, &t1));
+
+        // Shape 2: UTF-16LE with an unpaired high surrogate and trailing odd byte (zero panics).
+        let mut sh2 = Vec::new();
+        for _ in 0..6 {
+            sh2.extend_from_slice(&NO_ID.to_le_bytes());
+        }
+        push_str(&mut sh2, "Utf16Box", false);
+        page1.extend(make_chunk(chunk_type::SHAPE, 2, 2, &sh2));
+        let mut raw_u16 = Vec::new();
+        for u in "Node ".encode_utf16() {
+            raw_u16.extend_from_slice(&u.to_le_bytes());
+        }
+        raw_u16.extend_from_slice(&0xD800u16.to_le_bytes()); // lone high surrogate -> U+FFFD
+        raw_u16.push(0x41); // trailing odd byte -> safely ignored
+        let mut t2 = Vec::new();
+        t2.extend_from_slice(&0u32.to_le_bytes());
+        t2.extend_from_slice(&2u32.to_le_bytes()); // explicit UTF-16LE
+        t2.extend_from_slice(&raw_u16);
+        page1.extend(make_chunk(chunk_type::TEXT, 0, 3, &t2));
+
+        // Shape 3: Foreign shape with Placeable WMF blob -> must be Kind::Inert, not in doc.media.
+        let mut sh3 = Vec::new();
+        for _ in 0..6 {
+            sh3.extend_from_slice(&NO_ID.to_le_bytes());
+        }
+        push_str(&mut sh3, "WmfShape", false);
+        page1.extend(make_chunk(chunk_type::FOREIGN, 3, 2, &sh3));
+        let mut wmf_blob = vec![0x00, 0x00, 0x05, 0x00]; // type=0 (Metafile), format=5 (WMF)
+        wmf_blob.extend_from_slice(&[0xD7, 0xCD, 0xC6, 0x9A, 0, 0, 0, 0, 10, 0, 10, 0]);
+        page1.extend(make_chunk(chunk_type::FOREIGN_DATA, 0, 3, &wmf_blob));
+
+        // Shape 4: Foreign shape with EMF blob -> must be Kind::Inert, not in doc.media.
+        let mut sh4 = Vec::new();
+        for _ in 0..6 {
+            sh4.extend_from_slice(&NO_ID.to_le_bytes());
+        }
+        push_str(&mut sh4, "EmfShape", false);
+        page1.extend(make_chunk(chunk_type::FOREIGN, 4, 2, &sh4));
+        let mut emf_blob = vec![0u8; 48];
+        emf_blob[0..4].copy_from_slice(&1u32.to_le_bytes()); // EMR_HEADER
+        emf_blob[40..44].copy_from_slice(b" EMF");
+        page1.extend(make_chunk(chunk_type::FOREIGN_DATA, 0, 3, &emf_blob));
+
+        let vdoc = build_visio_stream(
+            VSD_VERSION_6,
+            false,
+            vec![(stream_type::PAGE, page1, false)],
+        );
+        let cfb_bytes = cfb::write(&[("VisioDocument", &vdoc)]);
+        let (doc, loaded) = read(&cfb_bytes).expect("read v6 cp1252 + wmf/emf");
+        assert_eq!(doc.pages[0].shape(1).unwrap().text.plain_string(), "Price €99 \u{201C}quoted\u{201D}");
+        assert_eq!(doc.pages[0].shape(2).unwrap().text.plain_string(), "Node \u{FFFD}");
+        assert!(doc.media.is_empty(), "WMF/EMF must never enter doc.media");
+        assert!(matches!(doc.pages[0].shape(3).unwrap().kind, ShapeKind::Foreign { media: None }));
+        assert!(matches!(doc.pages[0].shape(4).unwrap().kind, ShapeKind::Foreign { media: None }));
+        assert!(
+            loaded.report.lines().iter().any(|l| l.starts_with("inert\t") && l.contains("WMF/EMF")),
+            "expected Kind::Inert WMF/EMF note, got: {:?}",
+            loaded.report.lines()
+        );
     }
 }

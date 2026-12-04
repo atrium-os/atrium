@@ -22,6 +22,7 @@ use crate::svg::path::{
     check_coord, check_finite, cmds_to_geom_section, parse_color, parse_path_d, parse_points,
     transform_cmds, NumCursor, SvgCmd,
 };
+use crate::vsdx::starts_with_bullet;
 use crate::xml::{self, El, Node};
 use crate::zip::{Archive, ZipError};
 
@@ -244,6 +245,7 @@ struct Styles<'a> {
     by: HashMap<(String, String), &'a El>,
     defaults: HashMap<String, &'a El>,
     named: HashMap<(String, String), &'a El>,
+    list_styles: HashMap<String, &'a El>,
     page_layouts: HashMap<String, &'a El>,
     fonts: HashMap<String, String>,
 }
@@ -263,6 +265,11 @@ impl<'a> Styles<'a> {
                         self.defaults.insert(f.to_string(), e);
                     }
                 }
+                "text:list-style" => {
+                    if let Some(n) = e.attr("style:name") {
+                        self.list_styles.insert(n.to_string(), e);
+                    }
+                }
                 "draw:gradient" | "draw:fill-image" | "draw:stroke-dash" | "draw:marker"
                 | "draw:hatch" => {
                     if let Some(n) = e.attr("draw:name") {
@@ -277,6 +284,47 @@ impl<'a> Styles<'a> {
                 _ => {}
             }
         }
+    }
+
+    fn list_bullet_for(&self, list_style_name: Option<&str>, level: usize) -> String {
+        let level_s = level.max(1).to_string();
+        if let Some(ls) = list_style_name.and_then(|n| self.list_styles.get(n).copied()) {
+            let exact = ls.els().find(|c| {
+                c.name == "text:list-level-style-bullet"
+                    && c.attr("text:level") == Some(level_s.as_str())
+            });
+            let chosen = exact.or_else(|| ls.els().find(|c| c.name == "text:list-level-style-bullet"));
+            if let Some(ch) = chosen
+                .and_then(|el| el.attr("text:bullet-char"))
+                .and_then(|s| s.chars().next())
+                .filter(|c| !c.is_control() && !c.is_whitespace())
+            {
+                return ch.to_string();
+            }
+        }
+        "\u{2022}".to_string()
+    }
+
+    fn chain_without_default(&self, family: &str, name: Option<&str>, report: &mut Report) -> Vec<&'a El> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut cur = name.map(str::to_string);
+        while let Some(n) = cur {
+            if out.len() >= MAX_INHERIT_DEPTH || !seen.insert(n.clone()) {
+                report.note_at(
+                    Kind::Approximate,
+                    "cyclic or overly deep ODG style inheritance broken",
+                    || n.clone(),
+                );
+                break;
+            }
+            let Some(&el) = self.by.get(&(family.to_string(), n)) else {
+                break;
+            };
+            out.push(el);
+            cur = el.attr("style:parent-style-name").map(str::to_string);
+        }
+        out
     }
 
     fn add_fonts(&mut self, decls: Option<&'a El>) {
@@ -867,6 +915,15 @@ impl<'a> OdgReader<'a> {
             if let Some(lh) = pp.attr("fo:line-height").and_then(|s| odf_pct(s).ok()) {
                 ps.line_spacing = (lh / 100.0).clamp(0.5, 5.0);
             }
+            if let Some(ml) = pp.attr("fo:margin-left").and_then(|s| odf_len_in(s).ok()) {
+                ps.indent_left_in = ml.clamp(-100.0, 100.0);
+            }
+            if let Some(mr) = pp.attr("fo:margin-right").and_then(|s| odf_len_in(s).ok()) {
+                ps.indent_right_in = mr.clamp(-100.0, 100.0);
+            }
+            if let Some(ti) = pp.attr("fo:text-indent").and_then(|s| odf_len_in(s).ok()) {
+                ps.indent_first_in = ti.clamp(-100.0, 100.0);
+            }
         }
         ps
     }
@@ -876,51 +933,21 @@ impl<'a> OdgReader<'a> {
         let mut char_styles = Vec::new();
         let mut para_styles = Vec::new();
         let mut total_bytes = 0usize;
+        let mut p_idx = 0usize;
 
         let base_chain = self.styles.chain("graphic", graphic_style, &mut self.report);
-        let mut p_idx = 0usize;
-        for child in container.els() {
-            if !matches!(child.name.as_str(), "text:p" | "text:h") {
-                continue;
-            }
-            if p_idx > 0 {
-                total_bytes = total_bytes.saturating_add(1);
-                if total_bytes > MAX_TEXT_PER_SHAPE {
-                    return Err(OdgError::Limit("ODG shape text exceeds MAX_TEXT_PER_SHAPE".into()));
-                }
-                if runs.len() >= MAX_TEXT_RUNS {
-                    return Err(OdgError::Limit("ODG shape text runs exceed wire limit".into()));
-                }
-                let prev_char = runs.last().map_or(0, |r: &TextRun| r.char_ix);
-                let prev_para = runs.last().map_or(0, |r: &TextRun| r.para_ix);
-                runs.push(TextRun {
-                    text: "\n".into(),
-                    char_ix: prev_char,
-                    para_ix: prev_para,
-                    field_ix: None,
-                });
-            }
-            let mut p_chain = self
-                .styles
-                .chain("paragraph", child.attr("text:style-name"), &mut self.report);
-            p_chain.extend_from_slice(&base_chain);
-            let p_cand = self.read_para_style(&p_chain, 0);
-            let para_ix = intern_para_style(&mut para_styles, p_cand, &mut self.report);
-            let c_cand = self.read_char_style(&p_chain, 0);
-            let base_char_ix = intern_char_style(&mut char_styles, c_cand, &mut self.report);
-
-            self.collect_text_nodes(
-                child,
-                &p_chain,
-                para_ix,
-                base_char_ix,
-                &mut runs,
-                &mut char_styles,
-                &mut total_bytes,
-                0,
-            )?;
-            p_idx += 1;
-        }
+        self.collect_text_blocks(
+            container,
+            &base_chain,
+            None,
+            0,
+            &mut p_idx,
+            &mut runs,
+            &mut char_styles,
+            &mut para_styles,
+            &mut total_bytes,
+            0,
+        )?;
 
         if runs.is_empty() {
             return Ok(ShapeText::default());
@@ -933,6 +960,220 @@ impl<'a> OdgReader<'a> {
             fields: Vec::new(),
             xform: None,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_text_blocks(
+        &mut self,
+        container: &El,
+        base_chain: &[&'a El],
+        inherited_list_style: Option<&str>,
+        list_level: usize,
+        p_idx: &mut usize,
+        runs: &mut Vec<TextRun>,
+        char_styles: &mut Vec<CharStyle>,
+        para_styles: &mut Vec<ParaStyle>,
+        total_bytes: &mut usize,
+        depth: usize,
+    ) -> Result<(), OdgError> {
+        if depth > 16 {
+            self.report.note(
+                Kind::Dropped,
+                "ODG text list/section nesting beyond 16 levels truncated",
+            );
+            return Ok(());
+        }
+        for child in container.els() {
+            match child.name.as_str() {
+                "text:p" | "text:h" => {
+                    self.read_text_para(
+                        child,
+                        base_chain,
+                        None,
+                        0,
+                        p_idx,
+                        runs,
+                        char_styles,
+                        para_styles,
+                        total_bytes,
+                    )?;
+                }
+                "text:list" => {
+                    self.collect_list_element(
+                        child,
+                        base_chain,
+                        inherited_list_style,
+                        list_level,
+                        p_idx,
+                        runs,
+                        char_styles,
+                        para_styles,
+                        total_bytes,
+                        depth,
+                    )?;
+                }
+                "text:section" => {
+                    self.collect_text_blocks(
+                        child,
+                        base_chain,
+                        inherited_list_style,
+                        list_level,
+                        p_idx,
+                        runs,
+                        char_styles,
+                        para_styles,
+                        total_bytes,
+                        depth + 1,
+                    )?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_list_element(
+        &mut self,
+        list_el: &El,
+        base_chain: &[&'a El],
+        inherited_list_style: Option<&str>,
+        list_level: usize,
+        p_idx: &mut usize,
+        runs: &mut Vec<TextRun>,
+        char_styles: &mut Vec<CharStyle>,
+        para_styles: &mut Vec<ParaStyle>,
+        total_bytes: &mut usize,
+        depth: usize,
+    ) -> Result<(), OdgError> {
+        if depth > 16 {
+            self.report.note(
+                Kind::Dropped,
+                "ODG text list/section nesting beyond 16 levels truncated",
+            );
+            return Ok(());
+        }
+        let ls_name = list_el.attr("text:style-name").or(inherited_list_style);
+        let next_level = list_level.saturating_add(1);
+        for item in list_el.els() {
+            let is_header = match item.name.as_str() {
+                "text:list-item" => false,
+                "text:list-header" => true,
+                _ => continue,
+            };
+            let item_ls = item.attr("text:style-override").or(ls_name);
+            let mut first_para_in_item = true;
+            for sub in item.els() {
+                match sub.name.as_str() {
+                    "text:p" | "text:h" => {
+                        let bullet = if !is_header && first_para_in_item {
+                            Some(self.styles.list_bullet_for(item_ls, next_level))
+                        } else {
+                            None
+                        };
+                        first_para_in_item = false;
+                        self.read_text_para(
+                            sub,
+                            base_chain,
+                            bullet.as_deref(),
+                            next_level,
+                            p_idx,
+                            runs,
+                            char_styles,
+                            para_styles,
+                            total_bytes,
+                        )?;
+                    }
+                    "text:list" => {
+                        self.collect_list_element(
+                            sub,
+                            base_chain,
+                            item_ls,
+                            next_level,
+                            p_idx,
+                            runs,
+                            char_styles,
+                            para_styles,
+                            total_bytes,
+                            depth + 1,
+                        )?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_text_para(
+        &mut self,
+        child: &El,
+        base_chain: &[&'a El],
+        bullet: Option<&str>,
+        list_level: usize,
+        p_idx: &mut usize,
+        runs: &mut Vec<TextRun>,
+        char_styles: &mut Vec<CharStyle>,
+        para_styles: &mut Vec<ParaStyle>,
+        total_bytes: &mut usize,
+    ) -> Result<(), OdgError> {
+        if *p_idx > 0 {
+            *total_bytes = total_bytes.saturating_add(1);
+            if *total_bytes > MAX_TEXT_PER_SHAPE {
+                return Err(OdgError::Limit("ODG shape text exceeds MAX_TEXT_PER_SHAPE".into()));
+            }
+            if runs.len() >= MAX_TEXT_RUNS {
+                return Err(OdgError::Limit("ODG shape text runs exceed wire limit".into()));
+            }
+            let prev_char = runs.last().map_or(0, |r: &TextRun| r.char_ix);
+            let prev_para = runs.last().map_or(0, |r: &TextRun| r.para_ix);
+            runs.push(TextRun {
+                text: "\n".into(),
+                char_ix: prev_char,
+                para_ix: prev_para,
+                field_ix: None,
+            });
+        }
+        let mut p_chain = self
+            .styles
+            .chain_without_default("paragraph", child.attr("text:style-name"), &mut self.report);
+        p_chain.extend_from_slice(base_chain);
+        if let Some(&def) = self.styles.defaults.get("paragraph") {
+            p_chain.push(def);
+        }
+        let mut p_cand = self.read_para_style(&p_chain, 0);
+        if bullet.is_some() && p_cand.indent_left_in == 0.0 && list_level > 0 {
+            p_cand.indent_left_in = (0.25 * list_level as f64).min(4.0);
+        }
+        let para_ix = intern_para_style(para_styles, p_cand, &mut self.report);
+        let c_cand = self.read_char_style(&p_chain, 0);
+        let base_char_ix = intern_char_style(char_styles, c_cand, &mut self.report);
+
+        let run_start = runs.len();
+        self.collect_text_nodes(
+            child,
+            &p_chain,
+            para_ix,
+            base_char_ix,
+            runs,
+            char_styles,
+            total_bytes,
+            0,
+        )?;
+        if let Some(marker) = bullet {
+            if let Some(first_run) = runs[run_start..].iter_mut().find(|r| !r.text.is_empty()) {
+                if !starts_with_bullet(&first_run.text, marker) {
+                    let add_len = marker.len().saturating_add(1);
+                    if total_bytes.saturating_add(add_len) <= MAX_TEXT_PER_SHAPE {
+                        *total_bytes = total_bytes.saturating_add(add_len);
+                        first_run.text = format!("{marker} {}", first_run.text);
+                    }
+                }
+            }
+        }
+        *p_idx += 1;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -985,8 +1226,11 @@ impl<'a> OdgReader<'a> {
                         }
                         let mut c_chain = self
                             .styles
-                            .chain("text", k.attr("text:style-name"), &mut self.report);
+                            .chain_without_default("text", k.attr("text:style-name"), &mut self.report);
                         c_chain.extend_from_slice(p_chain);
+                        if let Some(&def) = self.styles.defaults.get("text") {
+                            c_chain.push(def);
+                        }
                         let c_cand = self.read_char_style(&c_chain, 0);
                         let cix = intern_char_style(char_styles, c_cand, &mut self.report);
                         self.collect_text_nodes(
@@ -2309,5 +2553,101 @@ mod tests {
             big.pages[0].add_shape(sh);
         }
         assert!(odg::write_bytes(&big).is_err());
+    }
+
+    #[test]
+    fn odg_rich_spans_and_bullet_lists_roundtrip() {
+        let styles_xml = r##"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-styles xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+  xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+  xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+  xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"
+  office:version="1.3">
+  <office:styles>
+    <text:list-style style:name="Bullets1">
+      <text:list-level-style-bullet text:level="1" text:bullet-char="•"/>
+    </text:list-style>
+  </office:styles>
+  <office:automatic-styles>
+    <style:page-layout style:name="PM1">
+      <style:page-layout-properties fo:page-width="20cm" fo:page-height="15cm"/>
+    </style:page-layout>
+  </office:automatic-styles>
+  <office:master-styles>
+    <style:master-page style:name="Default" style:page-layout-name="PM1"/>
+  </office:master-styles>
+</office:document-styles>"##;
+        let content_xml = r##"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+  xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+  xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+  xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
+  xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"
+  xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"
+  office:version="1.3">
+  <office:automatic-styles>
+    <style:style style:name="P_left" style:family="paragraph">
+      <style:paragraph-properties fo:text-align="start"/>
+    </style:style>
+    <style:style style:name="T_bold_red" style:family="text">
+      <style:text-properties fo:font-weight="bold" fo:color="#cc0000" fo:font-size="13pt"/>
+    </style:style>
+    <style:style style:name="T_italic_blue" style:family="text">
+      <style:text-properties fo:font-style="italic" fo:color="#0044cc" fo:font-size="11pt"/>
+    </style:style>
+  </office:automatic-styles>
+  <office:body><office:drawing>
+    <draw:page draw:name="P1" draw:master-page-name="Default">
+      <draw:rect draw:name="Checklist" svg:x="2cm" svg:y="2cm" svg:width="10cm" svg:height="6cm">
+        <text:p text:style-name="P_left"><text:span text:style-name="T_bold_red">Overview</text:span></text:p>
+        <text:list text:style-name="Bullets1">
+          <text:list-item>
+            <text:p text:style-name="P_left"><text:span text:style-name="T_bold_red">RedBold </text:span><text:span text:style-name="T_italic_blue">BlueItalic</text:span></text:p>
+          </text:list-item>
+          <text:list-item>
+            <text:p text:style-name="P_left"><text:span text:style-name="T_italic_blue">SecondItem</text:span></text:p>
+          </text:list-item>
+        </text:list>
+      </draw:rect>
+    </draw:page>
+  </office:drawing></office:body>
+</office:document-content>"##;
+
+        let mut zw = crate::zip::ZipWriter::new(Vec::new());
+        zw.add_stored("mimetype", MIME_ODG.as_bytes()).unwrap();
+        zw.add("styles.xml", styles_xml.as_bytes()).unwrap();
+        zw.add("content.xml", content_xml.as_bytes()).unwrap();
+        let bytes = zw.finish().unwrap();
+
+        let (doc, _) = odg::read(&bytes).expect("read odg rich spans + list");
+        let sh = &doc.pages[0].shapes[0];
+        assert_eq!(sh.text.plain_string(), "Overview\n• RedBold BlueItalic\n• SecondItem");
+        assert!(sh.text.char_styles.iter().any(|c| c.bold && c.color == Color::rgb(0xCC, 0x00, 0x00)));
+        assert!(sh.text.char_styles.iter().any(|c| c.italic && c.color == Color::rgb(0x00, 0x44, 0xCC)));
+
+        // Write back to ODG and verify <text:list> + <text:span> round-trip cleanly.
+        let rt_bytes = odg::write_bytes(&doc).expect("write odg rt");
+        let arch = Archive::open(&rt_bytes).unwrap();
+        let rt_xml = String::from_utf8(arch.read_name("content.xml").unwrap().unwrap()).unwrap();
+        assert!(rt_xml.contains("<text:list "), "missing <text:list> on write: {rt_xml}");
+        assert!(rt_xml.contains("<text:list-item>"), "missing <text:list-item> on write");
+
+        let (rt_doc, _) = odg::read(&rt_bytes).expect("read odg rt");
+        let rt_sh = &rt_doc.pages[0].shapes[0];
+        assert_eq!(rt_sh.text.plain_string(), "Overview\n• RedBold BlueItalic\n• SecondItem");
+        assert!(rt_sh.text.char_styles.iter().any(|c| c.bold && c.color == Color::rgb(0xCC, 0x00, 0x00)));
+        assert!(rt_sh.text.char_styles.iter().any(|c| c.italic && c.color == Color::rgb(0x00, 0x44, 0xCC)));
+
+        // Control/newline bullet-char (`&#10;`) must fall back to '•' rather than injecting newlines.
+        let ctrl_styles = styles_xml.replace(r#"text:bullet-char="•""#, r#"text:bullet-char="&#10;""#);
+        let mut zw2 = crate::zip::ZipWriter::new(Vec::new());
+        zw2.add_stored("mimetype", MIME_ODG.as_bytes()).unwrap();
+        zw2.add("styles.xml", ctrl_styles.as_bytes()).unwrap();
+        zw2.add("content.xml", content_xml.as_bytes()).unwrap();
+        let (ctrl_doc, _) = odg::read(&zw2.finish().unwrap()).expect("read ctrl bullet odg");
+        assert_eq!(
+            ctrl_doc.pages[0].shapes[0].text.plain_string(),
+            "Overview\n• RedBold BlueItalic\n• SecondItem"
+        );
     }
 }

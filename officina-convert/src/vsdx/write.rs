@@ -848,11 +848,19 @@ impl<'d> PkgWriter<'d> {
             }
         }
 
-        // Remaining preserved ShapeSheet cells (skip `User.*` which serialize in `<Section N="User">`).
+        // Remaining preserved ShapeSheet cells (skip `User.*` -> `<Section N="User">`
+        // and `Prop.*` deletion tombstones -> `<Section N="Property">`).
         let mut user_extra: Vec<(&str, &Cell)> = Vec::new();
+        let mut del_props: Vec<&str> = Vec::new();
         for (name, cell) in &s.cells {
             if let Some(uname) = name.strip_prefix("User.") {
                 user_extra.push((uname, cell));
+                continue;
+            }
+            if let Some(pname) = name.strip_prefix("Prop.") {
+                if cell.del {
+                    del_props.push(pname);
+                }
                 continue;
             }
             if !emitted.contains(name.as_str()) {
@@ -867,16 +875,26 @@ impl<'d> PkgWriter<'d> {
             }
         }
 
+        // Prepare bullet-aware paragraph styles and text runs for Visio `<Section N="Paragraph">` + `<Text>`.
+        let prepared_text = prepare_text_for_vsdx(&s.text);
+
         // Multi-row `<Section>` elements.
         self.emit_fill_gradient_section(&s.style.fill, out);
         self.emit_geom_sections(s, out);
         self.emit_character_section(&s.text.char_styles, out);
-        self.emit_paragraph_section(&s.text.para_styles, out);
+        match &prepared_text {
+            Some((para_styles, para_bullets, _)) => {
+                self.emit_paragraph_section_with_bullets(para_styles, para_bullets, out);
+            }
+            None => {
+                self.emit_paragraph_section(&s.text.para_styles, out);
+            }
+        }
         self.emit_tabs_section(&s.text.tabs, out);
         self.emit_field_section(&s.text.fields, out);
         self.emit_connection_section(&s.connection_points, out);
         self.emit_control_section(&s.controls, out);
-        self.emit_property_section(&s.properties, out);
+        self.emit_property_section(&s.properties, &del_props, out);
         self.emit_hyperlink_section(&s.hyperlinks, out);
         self.emit_user_section(&s.structure, s.data_graphic.as_ref(), &user_extra, out);
 
@@ -895,7 +913,10 @@ impl<'d> PkgWriter<'d> {
 
         // `<Text>` mixed content.
         if !s.text.is_empty() {
-            emit_shape_text(&s.text, out);
+            match &prepared_text {
+                Some((_, _, runs)) => emit_shape_text_runs(runs, &s.text.fields, out),
+                None => emit_shape_text(&s.text, out),
+            }
         }
 
         // Group child `<Shapes>`.
@@ -1285,21 +1306,25 @@ impl<'d> PkgWriter<'d> {
                         row_ix += 1;
                     }
                     GeomRow::NurbsTo { x, y, a, b, c, d, degree, x_rel, y_rel, pts } => {
+                        let safe_deg = (*degree).clamp(1, 25);
+                        let safe_b = if b.is_finite() && *b > 0.0 { *b } else { 1.0 };
+                        let safe_d = if d.is_finite() && *d > 0.0 { *d } else { 1.0 };
                         let mut formula = format!(
                             "NURBS({},{},{},{}",
                             fmt_f64(*a),
-                            degree,
+                            safe_deg,
                             if *x_rel { 0 } else { 1 },
                             if *y_rel { 0 } else { 1 }
                         );
                         for p in pts {
+                            let safe_w = if p.weight.is_finite() && p.weight > 0.0 { p.weight } else { 1.0 };
                             let _ = write!(
                                 formula,
                                 ",{},{},{},{}",
                                 fmt_f64(p.x),
                                 fmt_f64(p.y),
                                 fmt_f64(p.knot),
-                                fmt_f64(p.weight)
+                                fmt_f64(safe_w)
                             );
                         }
                         formula.push(')');
@@ -1313,20 +1338,21 @@ impl<'d> PkgWriter<'d> {
                             fmt_f64(*x),
                             fmt_f64(*y),
                             fmt_f64(*a),
-                            fmt_f64(*b),
+                            fmt_f64(safe_b),
                             fmt_f64(*c),
-                            fmt_f64(*d),
+                            fmt_f64(safe_d),
                             esc(&formula)
                         );
                         row_ix += 1;
                     }
                     GeomRow::SplineStart { x, y, a, b, c, d } => {
+                        let safe_d = (*d).clamp(1, 25);
                         let _ = write!(
                             out,
                             "<Row T=\"SplineStart\" IX=\"{row_ix}\">\
                              <Cell N=\"X\" V=\"{}\"/><Cell N=\"Y\" V=\"{}\"/>\
                              <Cell N=\"A\" V=\"{}\"/><Cell N=\"B\" V=\"{}\"/>\
-                             <Cell N=\"C\" V=\"{}\"/><Cell N=\"D\" V=\"{d}\"/></Row>",
+                             <Cell N=\"C\" V=\"{}\"/><Cell N=\"D\" V=\"{safe_d}\"/></Row>",
                             fmt_f64(*x),
                             fmt_f64(*y),
                             fmt_f64(*a),
@@ -1458,6 +1484,15 @@ impl<'d> PkgWriter<'d> {
     }
 
     fn emit_paragraph_section(&self, styles: &[ParaStyle], out: &mut String) {
+        self.emit_paragraph_section_with_bullets(styles, &HashMap::new(), out);
+    }
+
+    fn emit_paragraph_section_with_bullets(
+        &self,
+        styles: &[ParaStyle],
+        bullets: &HashMap<u32, char>,
+        out: &mut String,
+    ) {
         if styles.is_empty() {
             return;
         }
@@ -1471,6 +1506,13 @@ impl<'d> PkgWriter<'d> {
             let _ = write!(out, "<Cell N=\"SpBefore\" V=\"{}\" U=\"PT\"/>", fmt_f64(ps.space_before_pt / PT_PER_IN));
             let _ = write!(out, "<Cell N=\"SpAfter\" V=\"{}\" U=\"PT\"/>", fmt_f64(ps.space_after_pt / PT_PER_IN));
             let _ = write!(out, "<Cell N=\"SpLine\" V=\"{}\"/>", fmt_f64(-ps.line_spacing));
+            if let Some(&bch) = bullets.get(&ps.ix) {
+                let code = bullet_char_to_visio_code(bch);
+                let _ = write!(out, "<Cell N=\"Bullet\" V=\"{code}\"/>");
+                let mut bbuf = [0u8; 4];
+                let bs = bch.encode_utf8(&mut bbuf);
+                emit_str_cell("BulletStr", bs, out);
+            }
             out.push_str("</Row>");
         }
         out.push_str("</Section>");
@@ -1569,8 +1611,8 @@ impl<'d> PkgWriter<'d> {
         out.push_str("</Section>");
     }
 
-    fn emit_property_section(&self, props: &[ShapeProperty], out: &mut String) {
-        if props.is_empty() {
+    fn emit_property_section(&self, props: &[ShapeProperty], del_props: &[&str], out: &mut String) {
+        if props.is_empty() && del_props.is_empty() {
             return;
         }
         out.push_str("<Section N=\"Property\">");
@@ -1597,6 +1639,11 @@ impl<'d> PkgWriter<'d> {
                 emit_bool_cell("Ask", true, out);
             }
             out.push_str("</Row>");
+        }
+        for &dname in del_props {
+            if !props.iter().any(|p| p.name.eq_ignore_ascii_case(dname)) {
+                let _ = write!(out, "<Row N=\"{}\" Del=\"1\"/>", esc(dname));
+            }
         }
         out.push_str("</Section>");
     }
@@ -1712,9 +1759,13 @@ impl<'d> PkgWriter<'d> {
         }
         for &(name, cell) in extra {
             if !emitted.contains(name) {
-                let _ = write!(out, "<Row N=\"{}\">", esc(name));
-                emit_cell("Value", cell, out);
-                out.push_str("</Row>");
+                if cell.del {
+                    let _ = write!(out, "<Row N=\"{}\" Del=\"1\"/>", esc(name));
+                } else {
+                    let _ = write!(out, "<Row N=\"{}\">", esc(name));
+                    emit_cell("Value", cell, out);
+                    out.push_str("</Row>");
+                }
             }
         }
         out.push_str("</Section>");
@@ -1748,11 +1799,174 @@ impl<'d> PkgWriter<'d> {
     }
 }
 
+/// Splits `ShapeText` into Visio paragraph styles + bullet markers + stripped runs
+/// when any paragraph carries a bullet prefix (`"• "`, `"◦ "`, etc.). Returns `None`
+/// on the fast path when no bullets are present so non-bulleted shapes emit untouched.
+fn prepare_text_for_vsdx(
+    text: &ShapeText,
+) -> Option<(Vec<ParaStyle>, HashMap<u32, char>, Vec<TextRun>)> {
+    if text.runs.is_empty() {
+        return None;
+    }
+    let has_bullet = text.runs.iter().any(|r| {
+        r.field_ix.is_none()
+            && r.text
+                .split('\n')
+                .any(|seg| strip_bullet_prefix(seg).is_some())
+    });
+    if !has_bullet {
+        return None;
+    }
+
+    // Group runs into logical paragraphs split on `\n`.
+    struct LogicalPara {
+        orig_para_ix: u32,
+        runs: Vec<TextRun>,
+        trailing_nl: bool,
+    }
+    let mut paras: Vec<LogicalPara> = Vec::new();
+    let mut cur_runs: Vec<TextRun> = Vec::new();
+    let mut cur_para_ix = text.runs.first().map_or(0, |r| r.para_ix);
+
+    for r in &text.runs {
+        if cur_runs.is_empty() {
+            cur_para_ix = r.para_ix;
+        }
+        if r.field_ix.is_some() {
+            cur_runs.push(r.clone());
+            continue;
+        }
+        let mut iter = r.text.split('\n').peekable();
+        let mut first = true;
+        while let Some(seg) = iter.next() {
+            if !first {
+                paras.push(LogicalPara {
+                    orig_para_ix: cur_para_ix,
+                    runs: std::mem::take(&mut cur_runs),
+                    trailing_nl: true,
+                });
+                cur_para_ix = r.para_ix;
+            }
+            first = false;
+            if !seg.is_empty() {
+                cur_runs.push(TextRun {
+                    text: seg.to_string(),
+                    char_ix: r.char_ix,
+                    para_ix: r.para_ix,
+                    field_ix: None,
+                });
+            }
+        }
+    }
+    if !cur_runs.is_empty() || paras.is_empty() {
+        paras.push(LogicalPara {
+            orig_para_ix: cur_para_ix,
+            runs: cur_runs,
+            trailing_nl: false,
+        });
+    }
+
+    // Detect and strip leading bullet markers per paragraph.
+    let mut para_styles: Vec<ParaStyle> = if text.para_styles.is_empty() {
+        vec![ParaStyle::default()]
+    } else {
+        text.para_styles.clone()
+    };
+    let mut next_ix = para_styles
+        .iter()
+        .map(|p| p.ix)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    let mut bullets: HashMap<u32, char> = HashMap::new();
+    // Map `(orig_para_ix, bullet_opt)` -> assigned `para_ix`.
+    let mut assigned: HashMap<(u32, Option<char>), u32> = HashMap::new();
+    let mut used_orig: HashSet<u32> = HashSet::new();
+    let mut out_runs: Vec<TextRun> = Vec::with_capacity(text.runs.len());
+    let mut any_stripped = false;
+
+    for mut p in paras {
+        let mut b_char: Option<char> = None;
+        if let Some(first_run) = p.runs.first_mut() {
+            if first_run.field_ix.is_none() {
+                if let Some((ch, rest)) = strip_bullet_prefix(&first_run.text) {
+                    b_char = Some(ch);
+                    any_stripped = true;
+                    first_run.text = rest.to_string();
+                }
+            }
+        }
+        p.runs.retain(|r| r.field_ix.is_some() || !r.text.is_empty());
+
+        let key = (p.orig_para_ix, b_char);
+        let eff_para_ix = if let Some(&ix) = assigned.get(&key) {
+            ix
+        } else {
+            let base = para_styles
+                .iter()
+                .find(|ps| ps.ix == p.orig_para_ix)
+                .cloned()
+                .unwrap_or(ParaStyle { ix: p.orig_para_ix, ..Default::default() });
+            let ix = if used_orig.insert(p.orig_para_ix) {
+                if !para_styles.iter().any(|ps| ps.ix == p.orig_para_ix) {
+                    para_styles.push(base);
+                }
+                p.orig_para_ix
+            } else {
+                let new_ix = next_ix;
+                next_ix = next_ix.saturating_add(1);
+                para_styles.push(ParaStyle { ix: new_ix, ..base });
+                new_ix
+            };
+            if let Some(ch) = b_char {
+                bullets.insert(ix, ch);
+            }
+            assigned.insert(key, ix);
+            ix
+        };
+
+        let last_idx = p.runs.len().saturating_sub(1);
+        if p.runs.is_empty() && p.trailing_nl {
+            out_runs.push(TextRun {
+                text: "\n".into(),
+                char_ix: text.char_styles.first().map_or(0, |c| c.ix),
+                para_ix: eff_para_ix,
+                field_ix: None,
+            });
+        } else {
+            for (idx, mut r) in p.runs.into_iter().enumerate() {
+                r.para_ix = eff_para_ix;
+                if idx == last_idx && p.trailing_nl && r.field_ix.is_none() {
+                    r.text.push('\n');
+                }
+                out_runs.push(r);
+                if idx == last_idx && p.trailing_nl && out_runs.last().is_some_and(|lr| lr.field_ix.is_some()) {
+                    out_runs.push(TextRun {
+                        text: "\n".into(),
+                        char_ix: out_runs.last().map_or(0, |lr| lr.char_ix),
+                        para_ix: eff_para_ix,
+                        field_ix: None,
+                    });
+                }
+            }
+        }
+    }
+
+    if !any_stripped {
+        return None;
+    }
+    Some((para_styles, bullets, out_runs))
+}
+
 fn emit_shape_text(text: &ShapeText, out: &mut String) {
+    emit_shape_text_runs(&text.runs, &text.fields, out);
+}
+
+fn emit_shape_text_runs(runs: &[TextRun], fields: &[TextField], out: &mut String) {
     out.push_str("<Text>");
     let mut cur_cp: Option<u32> = None;
     let mut cur_pp: Option<u32> = None;
-    for r in &text.runs {
+    for r in runs {
         if cur_pp != Some(r.para_ix) {
             let _ = write!(out, "<pp IX=\"{}\"/>", r.para_ix);
             cur_pp = Some(r.para_ix);
@@ -1765,7 +1979,7 @@ fn emit_shape_text(text: &ShapeText, out: &mut String) {
             let display = if !r.text.is_empty() {
                 r.text.as_str()
             } else {
-                text.fields
+                fields
                     .iter()
                     .find(|f| f.ix == fix)
                     .map(|f| f.cached.as_str())

@@ -39,11 +39,11 @@ use officina_diagram::code_export::export_plantuml;
 use officina_diagram::containers::lower_data_graphic;
 use officina_diagram::dimension::{create_dimension_line_ops, DimensionKind, DimensionUnit};
 use officina_diagram::draw::{draw_page, DrawOptions};
-use officina_diagram::geom::IDENTITY;
+use officina_diagram::geom::{apply, lower_shape_geoms, shape_to_parent, PathStep, IDENTITY};
 use officina_diagram::model::*;
 use officina_diagram::native::{read_diagram, read_stencil, write_diagram, write_stencil};
 use officina_diagram::routing::{manual_waypoints, route_connector, RouteOptions};
-use officina_diagram::shapesheet::{recalc_page, resolve_shape_fields};
+use officina_diagram::shapesheet::{recalc_page, resolve_cell, resolve_geoms, resolve_shape_fields};
 use officina_diagram::svg::write_page_svg;
 use officina_diagram::units::Unit;
 use officina_text::layout::{Fonts, Glyph};
@@ -8530,6 +8530,755 @@ engine -> store: "Commit"
         assert_contains_labels(&h12, &expected_nodes, "hop12-odiagram")?;
         if draw_page(&h12, 0, &StubFonts, &DrawOptions::default()).is_empty() {
             return Err("hop12 draw_page produced 0 items".into());
+        }
+        Ok(())
+    });
+
+    // 121. `.vsdx` multi-run `<cp>`/`<pp>` rich text (bold/italic/underline/color/size + bulleted paragraphs)
+    //      write -> read -> write round-trip + hostile out-of-range `<cp IX="999999"/>` / `<pp IX="999999"/>` safety.
+    r.run("vsdx-rich-text-cp-pp-bullets-roundtrip-and-hostile-ix", || {
+        let mut doc = Diagram::new();
+        let mut s = Shape::new_rect(1, 2.5, 4.0, 4.5, 2.2);
+        s.name = "ReleaseNotes".into();
+        s.text = ShapeText {
+            runs: vec![
+                TextRun { text: "Highlights\n".into(), char_ix: 0, para_ix: 0, field_ix: None },
+                TextRun { text: "• Critical ".into(), char_ix: 1, para_ix: 1, field_ix: None },
+                TextRun { text: "fix ".into(), char_ix: 2, para_ix: 1, field_ix: None },
+                TextRun { text: "shipped\n".into(), char_ix: 3, para_ix: 1, field_ix: None },
+                TextRun { text: "• Verified ".into(), char_ix: 1, para_ix: 1, field_ix: None },
+                TextRun { text: "on arm64".into(), char_ix: 2, para_ix: 1, field_ix: None },
+            ],
+            char_styles: vec![
+                CharStyle { ix: 0, font: "Inter".into(), size_pt: 14.0, color: Color::rgb(0x11, 0x18, 0x27), bold: true, ..Default::default() },
+                CharStyle { ix: 1, font: "Inter".into(), size_pt: 11.0, color: Color::rgb(0xDC, 0x26, 0x26), bold: true, ..Default::default() },
+                CharStyle { ix: 2, font: "Inter".into(), size_pt: 11.0, color: Color::rgb(0x1D, 0x4E, 0xD8), italic: true, ..Default::default() },
+                CharStyle { ix: 3, font: "Inter".into(), size_pt: 10.5, color: Color::rgb(0x15, 0x80, 0x3D), underline: true, ..Default::default() },
+            ],
+            para_styles: vec![
+                ParaStyle { ix: 0, align: HAlign::Center, ..Default::default() },
+                ParaStyle { ix: 1, align: HAlign::Left, indent_left_in: 0.25, ..Default::default() },
+            ],
+            tabs: Vec::new(),
+            fields: Vec::new(),
+            xform: None,
+        };
+        doc.pages[0].add_shape(s);
+
+        // Write -> Read -> Write -> Read idempotence.
+        let b1 = vsdx::write(&doc, Vec::new()).map_err(|e| format!("vsdx::write 1: {e}"))?;
+        let arch1 = Archive::open(&b1).map_err(|e| format!("zip open 1: {e}"))?;
+        let p1_xml = String::from_utf8(
+            arch1
+                .read_name("visio/pages/page1.xml")
+                .map_err(|e| format!("read page1.xml: {e}"))?
+                .ok_or_else(|| "missing page1.xml".to_string())?,
+        )
+        .map_err(|e| format!("utf8 page1.xml: {e}"))?;
+        if !p1_xml.contains(r#"<Cell N="Bullet" V="1"/>"#) {
+            return Err("written VSDX missing Bullet cell on bulleted Paragraph row".into());
+        }
+        let (rt1, _) = vsdx::read(&b1).map_err(|e| format!("vsdx::read 1: {e}"))?;
+        let rs1 = rt1.pages[0].shape(1).ok_or("missing shape 1 rt1")?;
+        let expected_plain = "Highlights\n• Critical fix shipped\n• Verified on arm64";
+        if rs1.text.plain_string() != expected_plain {
+            return Err(format!("rt1 plain text mismatch: {:?}", rs1.text.plain_string()));
+        }
+        if rs1.text.char_styles.len() != 4
+            || !rs1.text.char_styles[1].bold
+            || !rs1.text.char_styles[2].italic
+            || !rs1.text.char_styles[3].underline
+            || rs1.text.char_styles[1].color != Color::rgb(0xDC, 0x26, 0x26)
+            || (rs1.text.char_styles[0].size_pt - 14.0).abs() > 0.1
+        {
+            return Err(format!("rt1 char styles lost: {:?}", rs1.text.char_styles));
+        }
+        if rs1.text.para_styles.len() < 2
+            || rs1.text.para_styles[0].align != HAlign::Center
+            || rs1.text.para_styles[1].align != HAlign::Left
+        {
+            return Err(format!("rt1 para styles lost: {:?}", rs1.text.para_styles));
+        }
+
+        let b2 = vsdx::write(&rt1, Vec::new()).map_err(|e| format!("vsdx::write 2: {e}"))?;
+        let (rt2, _) = vsdx::read(&b2).map_err(|e| format!("vsdx::read 2: {e}"))?;
+        let rs2 = rt2.pages[0].shape(1).ok_or("missing shape 1 rt2")?;
+        if rs2.text.plain_string() != expected_plain {
+            return Err(format!("rt2 plain text mismatch: {:?}", rs2.text.plain_string()));
+        }
+        if draw_page(&rt2, 0, &StubFonts, &DrawOptions::default()).is_empty() {
+            return Err("draw_page on rich bullet VSDX produced 0 items".into());
+        }
+
+        // Hostile out-of-range `<cp IX="999999"/>` & `<pp IX="999999"/>` safety.
+        let hostile_page = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PageContents xmlns="http://schemas.microsoft.com/office/visio/2012/main"><Shapes>
+  <Shape ID="1" Name="HostileIx">
+    <Cell N="PinX" V="2"/><Cell N="PinY" V="2"/><Cell N="Width" V="3"/><Cell N="Height" V="1"/>
+    <Section N="Character"><Row IX="0"><Cell N="Style" V="1"/></Row></Section>
+    <Section N="Paragraph"><Row IX="0"><Cell N="HorzAlign" V="0"/></Row></Section>
+    <Text><pp IX="999999"/><cp IX="999999"/>HostileSafe<cp IX="4294967295"/>Tail</Text>
+  </Shape>
+</Shapes></PageContents>"#;
+        let hostile_pkg = wrap_single_page(
+            r#"<?xml version="1.0" encoding="UTF-8"?><VisioDocument xmlns="http://schemas.microsoft.com/office/visio/2012/main"/>"#,
+            hostile_page,
+            None,
+        );
+        let (hdoc, hloaded) = vsdx::read(&hostile_pkg).map_err(|e| format!("hostile cp/pp read: {e}"))?;
+        let hs = hdoc.pages[0].shape(1).ok_or("missing hostile shape")?;
+        if hs.text.plain_string() != "HostileSafeTail" {
+            return Err(format!("hostile text lost: {:?}", hs.text.plain_string()));
+        }
+        if hs.text.runs.iter().any(|run| run.char_ix != 0 || run.para_ix != 0) {
+            return Err(format!("hostile cp/pp indices not defaulted: {:?}", hs.text.runs));
+        }
+        if !hloaded.report.lines().iter().any(|l| l.starts_with("approximate\t")) {
+            return Err("missing Kind::Approximate note for out-of-range cp/pp IX".into());
+        }
+        let _ = draw_page(&hdoc, 0, &StubFonts, &DrawOptions::default());
+        Ok(())
+    });
+
+    // 122. `.vsdx` Master `Del="1"` override (deleted geometry section, deleted geometry row,
+    //      deleted property row, and deleted User row stay deleted across inheritance & round-trip).
+    r.run("vsdx-master-del-override-no-resurrection", || {
+        let pkg = minimal_pkg(&[
+            ("[Content_Types].xml", br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#),
+            ("_rels/.rels", br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/document" Target="visio/document.xml"/></Relationships>"#),
+            ("visio/document.xml", br#"<?xml version="1.0" encoding="UTF-8"?><VisioDocument xmlns="http://schemas.microsoft.com/office/visio/2012/main"/>"#),
+            ("visio/_rels/document.xml.rels", br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/masters" Target="masters/masters.xml"/><Relationship Id="rId2" Type="http://schemas.microsoft.com/visio/2010/relationships/pages" Target="pages/pages.xml"/></Relationships>"#),
+            ("visio/masters/masters.xml", br#"<?xml version="1.0" encoding="UTF-8"?><Masters xmlns="http://schemas.microsoft.com/office/visio/2012/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><Master ID="1" Name="ServiceMaster"><Rel r:id="rId1"/></Master></Masters>"#),
+            ("visio/masters/_rels/masters.xml.rels", br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/master" Target="master1.xml"/></Relationships>"#),
+            ("visio/masters/master1.xml", br#"<?xml version="1.0" encoding="UTF-8"?><MasterContents xmlns="http://schemas.microsoft.com/office/visio/2012/main"><Shapes><Shape ID="1" Name="MasterRoot"><Cell N="Width" V="2"/><Cell N="Height" V="1"/><Section N="Geometry" IX="0"><Row T="MoveTo" IX="1"><Cell N="X" V="0"/><Cell N="Y" V="0"/></Row><Row T="LineTo" IX="2"><Cell N="X" V="2"/><Cell N="Y" V="0"/></Row><Row T="LineTo" IX="3"><Cell N="X" V="2"/><Cell N="Y" V="1"/></Row><Row T="LineTo" IX="4"><Cell N="X" V="0"/><Cell N="Y" V="1"/></Row><Row T="LineTo" IX="5"><Cell N="X" V="0"/><Cell N="Y" V="0"/></Row></Section><Section N="Property"><Row N="Foo"><Cell N="Label" V="Secret" U="STR"/><Cell N="Value" V="MasterFoo" U="STR"/></Row><Row N="Tier"><Cell N="Label" V="Tier" U="STR"/><Cell N="Value" V="Gold" U="STR"/></Row></Section><Section N="User"><Row N="InternalTag"><Cell N="Value" V="from-master" U="STR"/></Row></Section></Shape></Shapes></MasterContents>"#),
+            ("visio/pages/pages.xml", br#"<?xml version="1.0" encoding="UTF-8"?><Pages xmlns="http://schemas.microsoft.com/office/visio/2012/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><Page ID="1" Name="Main"><Rel r:id="rId1"/></Page></Pages>"#),
+            ("visio/pages/_rels/pages.xml.rels", br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/page" Target="page1.xml"/></Relationships>"#),
+            ("visio/pages/page1.xml", br#"<?xml version="1.0" encoding="UTF-8"?><PageContents xmlns="http://schemas.microsoft.com/office/visio/2012/main"><Shapes><Shape ID="10" Master="1" Name="DelAll"><Cell N="PinX" V="2"/><Cell N="PinY" V="4"/><Section N="Geometry" IX="0" Del="1"/><Section N="Property"><Row N="Foo" Del="1"/></Section><Section N="User"><Row N="InternalTag" Del="1"/></Section></Shape><Shape ID="11" Master="1" Name="DelRow"><Cell N="PinX" V="6"/><Cell N="PinY" V="4"/><Section N="Geometry" IX="0"><Row T="LineTo" IX="3" Del="1"/></Section><Section N="Property"><Row N="Tier"><Cell N="Value" V="Platinum" U="STR"/></Row></Section></Shape></Shapes></PageContents>"#),
+        ]);
+
+        let (doc, _) = vsdx::read(&pkg).map_err(|e| format!("vsdx::read: {e}"))?;
+        let s10 = doc.pages[0].shape(10).ok_or("missing shape 10")?;
+        if !resolve_geoms(&doc, s10, None).is_empty() {
+            return Err("Del=1 Geometry section was resurrected from Master".into());
+        }
+        if s10.properties.iter().any(|p| p.name.eq_ignore_ascii_case("Foo")) {
+            return Err("Del=1 Property Foo was resurrected from Master".into());
+        }
+        if !s10.properties.iter().any(|p| p.name == "Tier" && p.value == "Gold") {
+            return Err(format!("non-deleted Master Property Tier lost: {:?}", s10.properties));
+        }
+        if resolve_cell(&doc, s10, "Prop.Foo", None).is_some() {
+            return Err("resolve_cell(Prop.Foo) resurrected deleted property".into());
+        }
+        if resolve_cell(&doc, s10, "User.InternalTag", None).is_some() {
+            return Err("resolve_cell(User.InternalTag) resurrected deleted user row".into());
+        }
+
+        let s11 = doc.pages[0].shape(11).ok_or("missing shape 11")?;
+        let g11 = resolve_geoms(&doc, s11, None);
+        if g11.len() != 1 || g11[0].rows.len() != 4 {
+            return Err(format!("Row IX=3 Del=1 did not yield 4 surviving master rows: {:?}", g11));
+        }
+        if !s11.properties.iter().any(|p| p.name == "Tier" && p.value == "Platinum" && p.label == "Tier") {
+            return Err(format!("local property override failed to preserve master label: {:?}", s11.properties));
+        }
+
+        // Write -> read round-trip must preserve Del="1" tombstones.
+        let rt_bytes = vsdx::write(&doc, Vec::new()).map_err(|e| format!("vsdx::write: {e}"))?;
+        let (rt, _) = vsdx::read(&rt_bytes).map_err(|e| format!("vsdx::read rt: {e}"))?;
+        let rs10 = rt.pages[0].shape(10).ok_or("missing rt shape 10")?;
+        if !resolve_geoms(&rt, rs10, None).is_empty()
+            || rs10.properties.iter().any(|p| p.name.eq_ignore_ascii_case("Foo"))
+            || resolve_cell(&rt, rs10, "User.InternalTag", None).is_some()
+        {
+            return Err("Del=1 tombstones did not survive VSDX round-trip".into());
+        }
+        Ok(())
+    });
+
+    // 123. `.vsdx` complex `NURBSTo` + `EllipticalArcTo` + `SplineStart`/`SplineKnot`
+    //      under rotation & flips + hostile degenerate knots / zero-radius arcs.
+    r.run("vsdx-complex-curves-rotated-flipped-and-degenerate", || {
+        let mut doc = Diagram::new();
+        // Shape 1: rotated & flipped shape combining NURBSTo, EllipticalArcTo, and SplineStart/SplineKnot.
+        let mut s1 = Shape::new_rect(1, 4.0, 4.0, 3.0, 2.0);
+        s1.name = "RotatedCurves".into();
+        s1.xform.angle = std::f64::consts::FRAC_PI_3;
+        s1.xform.flip_x = true;
+        s1.xform.flip_y = true;
+        s1.geoms = vec![GeomSection {
+            ix: 0,
+            rows: vec![
+                GeomRow::MoveTo { x: 0.0, y: 0.0 },
+                GeomRow::EllipticalArcTo { x: 1.5, y: 1.0, a: 0.8, b: 1.2, c: 0.4, d: 1.75 },
+                GeomRow::NurbsTo {
+                    x: 2.8,
+                    y: 0.6,
+                    a: 1.0,
+                    b: 1.0,
+                    c: 0.0,
+                    d: 1.0,
+                    degree: 3,
+                    x_rel: false,
+                    y_rel: false,
+                    pts: vec![
+                        NurbsPoint { x: 1.9, y: 1.6, knot: 0.25, weight: 1.2 },
+                        NurbsPoint { x: 2.4, y: 1.4, knot: 0.75, weight: 0.9 },
+                    ],
+                },
+                GeomRow::SplineStart { x: 2.2, y: 0.2, a: 0.0, b: 0.0, c: 0.5, d: 2 },
+                GeomRow::SplineKnot { x: 1.0, y: 0.1, a: 0.5 },
+                GeomRow::SplineKnot { x: 0.0, y: 0.0, a: 1.0 },
+            ],
+            ..Default::default()
+        }];
+        doc.pages[0].add_shape(s1);
+
+        // Shape 2: degenerate zero-radius & zero-aspect EllipticalArcTo + zero-span NURBS knot vector.
+        let mut s2 = Shape::new_rect(2, 8.0, 4.0, 2.0, 1.5);
+        s2.name = "DegenerateCurves".into();
+        s2.xform.angle = -std::f64::consts::FRAC_PI_4;
+        s2.xform.flip_x = true;
+        s2.geoms = vec![GeomSection {
+            ix: 0,
+            rows: vec![
+                GeomRow::MoveTo { x: 0.5, y: 0.5 },
+                // Zero-radius (end == start) and zero aspect ratio d = 0.0
+                GeomRow::EllipticalArcTo { x: 0.5, y: 0.5, a: 0.5, b: 0.5, c: 0.0, d: 0.0 },
+                // Collinear arc with negative aspect ratio
+                GeomRow::EllipticalArcTo { x: 1.5, y: 0.5, a: 1.0, b: 0.5, c: 0.2, d: -2.0 },
+                // Zero-span all-equal knot vector (valid non-decreasing, degenerate span)
+                GeomRow::NurbsTo {
+                    x: 1.8,
+                    y: 1.2,
+                    a: 0.5,
+                    b: 1.0,
+                    c: 0.5,
+                    d: 1.0,
+                    degree: 3,
+                    x_rel: false,
+                    y_rel: false,
+                    pts: vec![NurbsPoint { x: 1.6, y: 0.9, knot: 0.5, weight: 1.0 }],
+                },
+                // Degenerate decreasing spline knots
+                GeomRow::SplineStart { x: 1.2, y: 1.0, a: 2.0, b: 5.0, c: 3.0, d: 3 },
+                GeomRow::SplineKnot { x: 0.5, y: 0.5, a: 0.0 },
+            ],
+            ..Default::default()
+        }];
+        doc.pages[0].add_shape(s2);
+
+        let bytes = vsdx::write(&doc, Vec::new()).map_err(|e| format!("vsdx::write: {e}"))?;
+        let (rt, _) = vsdx::read(&bytes).map_err(|e| format!("vsdx::read: {e}"))?;
+        assert_diagram_finite(&rt, "case123-rt")?;
+
+        for sid in [1u32, 2u32] {
+            let sh = rt.pages[0].shape(sid).ok_or_else(|| format!("missing shape {sid}"))?;
+            let paths = lower_shape_geoms(&sh.geoms, sh.xform.width, sh.xform.height);
+            if paths.is_empty() {
+                return Err(format!("shape {sid} lowered to 0 paths"));
+            }
+            let xf = shape_to_parent(&sh.xform);
+            let mut step_count = 0usize;
+            for p in &paths {
+                for st in &p.steps {
+                    step_count += 1;
+                    let check_pt = |lx: f64, ly: f64| -> Result<(), String> {
+                        let (px, py) = apply(&xf, lx, ly);
+                        if !lx.is_finite() || !ly.is_finite() || !px.is_finite() || !py.is_finite() {
+                            return Err(format!("shape {sid} produced non-finite point ({lx},{ly})->({px},{py})"));
+                        }
+                        Ok(())
+                    };
+                    match *st {
+                        PathStep::MoveTo(x, y) | PathStep::LineTo(x, y) => check_pt(x, y)?,
+                        PathStep::CubicTo(x1, y1, x2, y2, x3, y3) => {
+                            check_pt(x1, y1)?;
+                            check_pt(x2, y2)?;
+                            check_pt(x3, y3)?;
+                        }
+                        PathStep::Close => {}
+                    }
+                }
+            }
+            if step_count < 2 {
+                return Err(format!("shape {sid} lowered to too few steps: {step_count}"));
+            }
+        }
+
+        // Hostile decreasing NURBS knots & zero weight must be rejected cleanly without panic.
+        let bad_nurbs_page = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PageContents xmlns="http://schemas.microsoft.com/office/visio/2012/main"><Shapes>
+  <Shape ID="1"><Cell N="Width" V="2"/><Cell N="Height" V="2"/>
+    <Section N="Geometry" IX="0">
+      <Row T="MoveTo" IX="1"><Cell N="X" V="0"/><Cell N="Y" V="0"/></Row>
+      <Row T="NURBSTo" IX="2"><Cell N="X" V="2"/><Cell N="Y" V="2"/><Cell N="A" V="0.1"/><Cell N="B" V="1"/><Cell N="C" V="0.5"/><Cell N="D" V="1"/><Cell N="E" V="0" F="NURBS(0.1,3,1,1,1,1,0.2,1)"/></Row>
+    </Section>
+  </Shape>
+</Shapes></PageContents>"#;
+        let bad_pkg = wrap_single_page(
+            r#"<?xml version="1.0" encoding="UTF-8"?><VisioDocument xmlns="http://schemas.microsoft.com/office/visio/2012/main"/>"#,
+            bad_nurbs_page,
+            None,
+        );
+        if vsdx::read(&bad_pkg).is_ok() {
+            return Err("decreasing NURBS knot vector was not rejected".into());
+        }
+        Ok(())
+    });
+
+    // 124. `.vsd` Windows-1252 (`0x80` Euro, `0x93`/`0x94` smart quotes) + UTF-16LE labels
+    //      + embedded WMF/EMF blobs cleanly neutralized with `Kind::Inert`.
+    r.run("vsd-cp1252-utf16le-and-inert-wmf-emf-blobs", || {
+        let mut page1 = Vec::new();
+        let mut pg = vec![0u8];
+        pg.extend_from_slice(&vsd::read::NO_ID.to_le_bytes());
+        vsd_push_str(&mut pg, "LegacyInterop", false);
+        page1.extend(vsd_make_chunk(vsd::read::chunk_type::PAGE, 1, 1, &pg));
+
+        // Shape 1: Windows-1252 label with € (0x80) and smart quotes “ ” (0x93/0x94).
+        page1.extend(vsd_make_shape_chunk(1, vsd::read::NO_ID, "EuroQuotes", false));
+        let cp1252 = b"Budget: \x801,250 \x93Approved\x94";
+        let mut txt1 = Vec::new();
+        txt1.extend_from_slice(&(cp1252.len() as u32).to_le_bytes());
+        txt1.extend_from_slice(&0u32.to_le_bytes());
+        txt1.extend_from_slice(cp1252);
+        page1.extend(vsd_make_chunk(vsd::read::chunk_type::TEXT, 0, 3, &txt1));
+
+        // Shape 2: Explicit UTF-16LE label with accented & CJK characters + trailing odd byte.
+        page1.extend(vsd_make_shape_chunk(2, vsd::read::NO_ID, "Utf16Node", false));
+        let mut u16_bytes: Vec<u8> = "Zürich 東京"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        u16_bytes.push(0x99); // odd trailing byte must not panic
+        let mut txt2 = Vec::new();
+        txt2.extend_from_slice(&0u32.to_le_bytes());
+        txt2.extend_from_slice(&2u32.to_le_bytes()); // explicit UTF-16LE
+        txt2.extend_from_slice(&u16_bytes);
+        page1.extend(vsd_make_chunk(vsd::read::chunk_type::TEXT, 0, 3, &txt2));
+
+        // Shape 3: Embedded Placeable WMF ForeignData chunk -> must be Kind::Inert & never enter media.
+        let mut f3 = Vec::new();
+        for _ in 0..6 {
+            f3.extend_from_slice(&vsd::read::NO_ID.to_le_bytes());
+        }
+        vsd_push_str(&mut f3, "LegacyWmf", false);
+        page1.extend(vsd_make_chunk(vsd::read::chunk_type::FOREIGN, 3, 2, &f3));
+        let mut wmf = vec![0x00, 0x00, 0x05, 0x00]; // type=0 (Metafile), format=5 (WMF)
+        wmf.extend_from_slice(&[0xD7, 0xCD, 0xC6, 0x9A, 0, 0, 0, 0, 100, 0, 100, 0, 0, 0, 0, 0, 0, 0]);
+        page1.extend(vsd_make_chunk(vsd::read::chunk_type::FOREIGN_DATA, 0, 3, &wmf));
+
+        // Shape 4: Embedded EMF ForeignData chunk -> must be Kind::Inert & never enter media.
+        let mut f4 = Vec::new();
+        for _ in 0..6 {
+            f4.extend_from_slice(&vsd::read::NO_ID.to_le_bytes());
+        }
+        vsd_push_str(&mut f4, "LegacyEmf", false);
+        page1.extend(vsd_make_chunk(vsd::read::chunk_type::FOREIGN, 4, 2, &f4));
+        let mut emf = vec![0u8; 48];
+        emf[0..4].copy_from_slice(&1u32.to_le_bytes()); // EMR_HEADER
+        emf[40..44].copy_from_slice(b" EMF");
+        page1.extend(vsd_make_chunk(vsd::read::chunk_type::FOREIGN_DATA, 0, 3, &emf));
+
+        let vdoc = vsd_build_stream(
+            vsd::VSD_VERSION_6,
+            true,
+            vec![(vsd::read::stream_type::PAGE, page1, false)],
+        );
+        let cfb_bytes = cfb::write(&[("VisioDocument", &vdoc)]);
+        let (doc, loaded) = vsd::read(&cfb_bytes).map_err(|e| format!("vsd::read: {e}"))?;
+        assert_diagram_finite(&doc, "case124-vsd")?;
+
+        let t1 = doc.pages[0].shape(1).ok_or("missing shape 1")?.text.plain_string();
+        if t1 != "Budget: €1,250 \u{201C}Approved\u{201D}" {
+            return Err(format!("CP1252 decode mismatch: {t1:?}"));
+        }
+        let t2 = doc.pages[0].shape(2).ok_or("missing shape 2")?.text.plain_string();
+        if t2 != "Zürich 東京" {
+            return Err(format!("UTF-16LE decode mismatch: {t2:?}"));
+        }
+        if !doc.media.is_empty() {
+            return Err(format!("WMF/EMF leaked into doc.media: {:?}", doc.media.len()));
+        }
+        if !loaded.report.lines().iter().any(|l| l.starts_with("inert\t") && l.contains("WMF/EMF")) {
+            return Err(format!("missing Kind::Inert WMF/EMF note: {:?}", loaded.report.lines()));
+        }
+        let native = write_diagram(&doc, None).map_err(|e| format!("write_diagram: {e}"))?;
+        let _ = read_diagram(&native).map_err(|e| format!("read_diagram: {e}"))?;
+        Ok(())
+    });
+
+    // 125. `.odg` rich `<text:span>` bold/italic/color runs + `<text:list>` bullets write -> read round-trip.
+    r.run("odg-rich-text-spans-and-bullet-list-roundtrip", || {
+        let mut doc = Diagram::new();
+        let mut s = Shape::new_rect(1, 2.0, 3.0, 5.0, 2.5);
+        s.name = "SpecChecklist".into();
+        s.text = ShapeText {
+            runs: vec![
+                TextRun { text: "Checklist\n".into(), char_ix: 0, para_ix: 0, field_ix: None },
+                TextRun { text: "• Fast ".into(), char_ix: 1, para_ix: 1, field_ix: None },
+                TextRun { text: "parser\n".into(), char_ix: 2, para_ix: 1, field_ix: None },
+                TextRun { text: "• Safe ".into(), char_ix: 1, para_ix: 1, field_ix: None },
+                TextRun { text: "bounds".into(), char_ix: 3, para_ix: 1, field_ix: None },
+            ],
+            char_styles: vec![
+                CharStyle { ix: 0, font: "IBM Plex Sans".into(), size_pt: 14.0, color: Color::rgb(0x11, 0x18, 0x27), bold: true, ..Default::default() },
+                CharStyle { ix: 1, font: "IBM Plex Sans".into(), size_pt: 11.0, color: Color::rgb(0xB9, 0x1C, 0x1C), bold: true, ..Default::default() },
+                CharStyle { ix: 2, font: "IBM Plex Sans".into(), size_pt: 11.0, color: Color::rgb(0x1D, 0x4E, 0xD8), italic: true, ..Default::default() },
+                CharStyle { ix: 3, font: "IBM Plex Sans".into(), size_pt: 11.0, color: Color::rgb(0x04, 0x78, 0x57), underline: true, ..Default::default() },
+            ],
+            para_styles: vec![
+                ParaStyle { ix: 0, align: HAlign::Center, ..Default::default() },
+                ParaStyle { ix: 1, align: HAlign::Left, indent_left_in: 0.25, ..Default::default() },
+            ],
+            tabs: Vec::new(),
+            fields: Vec::new(),
+            xform: None,
+        };
+        doc.pages[0].add_shape(s);
+
+        let odg_bytes = odg::write_bytes(&doc).map_err(|e| format!("odg::write_bytes: {e}"))?;
+        let arch = Archive::open(&odg_bytes).map_err(|e| format!("zip open: {e}"))?;
+        let xml = String::from_utf8(
+            arch.read_name("content.xml")
+                .map_err(|e| format!("read content.xml: {e}"))?
+                .ok_or_else(|| "missing content.xml".to_string())?,
+        )
+        .map_err(|e| format!("utf8 content.xml: {e}"))?;
+        if !xml.contains("<text:list ") || !xml.contains("<text:list-item>") || !xml.contains("<text:span ") {
+            return Err("ODG output missing <text:list>, <text:list-item>, or <text:span>".into());
+        }
+
+        let (rt, _) = odg::read(&odg_bytes).map_err(|e| format!("odg::read: {e}"))?;
+        assert_diagram_finite(&rt, "case125-odg-rt")?;
+        let sh = rt.pages[0].shapes.first().ok_or("missing shape")?;
+        let expected = "Checklist\n• Fast parser\n• Safe bounds";
+        if sh.text.plain_string() != expected {
+            return Err(format!("ODG bullet/span text mismatch: {:?}", sh.text.plain_string()));
+        }
+        if !sh.text.char_styles.iter().any(|c| c.bold && c.color == Color::rgb(0xB9, 0x1C, 0x1C))
+            || !sh.text.char_styles.iter().any(|c| c.italic && c.color == Color::rgb(0x1D, 0x4E, 0xD8))
+            || !sh.text.char_styles.iter().any(|c| c.underline && c.color == Color::rgb(0x04, 0x78, 0x57))
+        {
+            return Err(format!("ODG span styles not preserved: {:?}", sh.text.char_styles));
+        }
+        if !sh.text.para_styles.iter().any(|p| p.align == HAlign::Center)
+            || !sh.text.para_styles.iter().any(|p| p.align == HAlign::Left)
+        {
+            return Err(format!("ODG paragraph alignments lost: {:?}", sh.text.para_styles));
+        }
+        Ok(())
+    });
+
+    // 126. `.vdx` rich multi-paragraph + bullets + master `Del="1"` + hostile XML/NaN bounds.
+    r.run("vdx-rich-multipara-master-del-and-hostile-nan", || {
+        let vdx_xml = br##"<?xml version="1.0" encoding="UTF-8"?>
+<VisioDocument xmlns="http://schemas.microsoft.com/visio/2003/core">
+  <Masters>
+    <Master ID="1" Name="NodeMaster">
+      <Shapes>
+        <Shape ID="1" Name="MasterShape" Type="Shape">
+          <XForm><Width>2</Width><Height>1</Height></XForm>
+          <Geom IX="0">
+            <MoveTo IX="1"><X>0</X><Y>0</Y></MoveTo>
+            <LineTo IX="2"><X>2</X><Y>0</Y></LineTo>
+            <LineTo IX="3"><X>2</X><Y>1</Y></LineTo>
+            <LineTo IX="4"><X>0</X><Y>1</Y></LineTo>
+          </Geom>
+          <Prop NameU="Secret"><Value>MasterOnly</Value></Prop>
+          <Prop NameU="Env"><Value>Prod</Value></Prop>
+          <User NameU="InternalFlag"><Value>1</Value></User>
+        </Shape>
+      </Shapes>
+    </Master>
+  </Masters>
+  <Pages>
+    <Page ID="1" Name="Arch">
+      <Shapes>
+        <Shape ID="10" Name="RichVdx" Type="Shape" Master="1">
+          <XForm><PinX>3</PinX><PinY>4</PinY></XForm>
+          <Geom IX="0" Del="1"/>
+          <Prop NameU="Secret" Del="1"/>
+          <User NameU="InternalFlag" Del="1"/>
+          <Char IX="0"><Style>1</Style><Color>#CC0000</Color><Size Unit="PT">0.1666667</Size></Char>
+          <Char IX="1"><Style>2</Style><Color>#0044CC</Color><Size Unit="PT">0.1388889</Size></Char>
+          <Para IX="0"><HorzAlign>1</HorzAlign></Para>
+          <Para IX="1"><HorzAlign>0</HorzAlign><Bullet>1</Bullet></Para>
+          <Text><pp IX="0"/><cp IX="0"/>Header
+<pp IX="1"/><cp IX="1"/>PointOne
+PointTwo<cp IX="999999"/>Safe</Text>
+        </Shape>
+      </Shapes>
+    </Page>
+  </Pages>
+</VisioDocument>"##;
+
+        let (doc, loaded) = vdx::read(vdx_xml).map_err(|e| format!("vdx::read: {e}"))?;
+        assert_diagram_finite(&doc, "case126-vdx")?;
+        let s10 = doc.pages[0].shape(10).ok_or("missing VDX shape 10")?;
+        if !resolve_geoms(&doc, s10, None).is_empty() {
+            return Err("VDX Del=1 Geom section resurrected from Master".into());
+        }
+        if s10.properties.iter().any(|p| p.name.eq_ignore_ascii_case("Secret")) {
+            return Err("VDX Del=1 Prop Secret resurrected from Master".into());
+        }
+        if !s10.properties.iter().any(|p| p.name == "Env" && p.value == "Prod") {
+            return Err(format!("VDX inherited Master Prop Env missing: {:?}", s10.properties));
+        }
+        if resolve_cell(&doc, s10, "User.InternalFlag", None).is_some() {
+            return Err("VDX Del=1 User.InternalFlag resurrected from Master".into());
+        }
+        if s10.text.plain_string() != "Header\n• PointOne\n• PointTwoSafe" {
+            return Err(format!("VDX rich bullet text mismatch: {:?}", s10.text.plain_string()));
+        }
+        if !loaded.report.lines().iter().any(|l| l.starts_with("approximate\t")) {
+            return Err("missing Kind::Approximate note for hostile VDX cp IX".into());
+        }
+
+        // Hostile NaN XForm cell in VDX must be rejected cleanly.
+        let hostile_nan = br#"<?xml version="1.0" encoding="UTF-8"?>
+<VisioDocument xmlns="http://schemas.microsoft.com/visio/2003/core">
+  <Pages><Page ID="1"><Shapes>
+    <Shape ID="1"><XForm><PinX>NaN</PinX><PinY>2</PinY><Width>2</Width><Height>1</Height></XForm></Shape>
+  </Shapes></Page></Pages>
+</VisioDocument>"#;
+        if vdx::read(hostile_nan).is_ok() {
+            return Err("VDX NaN PinX was not rejected".into());
+        }
+
+        // Hostile DTD in VDX must be rejected cleanly.
+        let hostile_dtd = br#"<?xml version="1.0"?><!DOCTYPE VisioDocument [<!ENTITY x "boom">]><VisioDocument xmlns="http://schemas.microsoft.com/visio/2003/core"/>"#;
+        if vdx::read(hostile_dtd).is_ok() {
+            return Err("VDX DOCTYPE was not rejected".into());
+        }
+        Ok(())
+    });
+
+    // 127. `.vsdx` -> `.odiagram` -> `.odg` -> `.odiagram` rich text & bullet preservation cross-format check.
+    r.run("vsdx-odiagram-odg-odiagram-rich-text-and-bullets", || {
+        let mut doc = Diagram::new();
+        let mut s = Shape::new_rect(1, 3.0, 4.0, 5.0, 2.5);
+        s.name = "CrossFormatRich".into();
+        s.text = ShapeText {
+            runs: vec![
+                TextRun { text: "Architecture\n".into(), char_ix: 0, para_ix: 0, field_ix: None },
+                TextRun { text: "• Control ".into(), char_ix: 1, para_ix: 1, field_ix: None },
+                TextRun { text: "plane\n".into(), char_ix: 2, para_ix: 1, field_ix: None },
+                TextRun { text: "• Data ".into(), char_ix: 1, para_ix: 1, field_ix: None },
+                TextRun { text: "plane".into(), char_ix: 2, para_ix: 1, field_ix: None },
+            ],
+            char_styles: vec![
+                CharStyle { ix: 0, font: "Inter".into(), size_pt: 15.0, color: Color::rgb(0x11, 0x18, 0x27), bold: true, ..Default::default() },
+                CharStyle { ix: 1, font: "Inter".into(), size_pt: 11.0, color: Color::rgb(0xB9, 0x1C, 0x1C), bold: true, ..Default::default() },
+                CharStyle { ix: 2, font: "Inter".into(), size_pt: 11.0, color: Color::rgb(0x1E, 0x40, 0xAF), italic: true, ..Default::default() },
+            ],
+            para_styles: vec![
+                ParaStyle { ix: 0, align: HAlign::Center, ..Default::default() },
+                ParaStyle { ix: 1, align: HAlign::Left, indent_left_in: 0.25, ..Default::default() },
+            ],
+            tabs: Vec::new(),
+            fields: Vec::new(),
+            xform: None,
+        };
+        doc.pages[0].add_shape(s);
+
+        // Hop 1: VSDX write -> read
+        let vsdx_bytes = vsdx::write(&doc, Vec::new()).map_err(|e| format!("vsdx::write: {e}"))?;
+        let (d1, _) = vsdx::read(&vsdx_bytes).map_err(|e| format!("vsdx::read: {e}"))?;
+        // Hop 2: .odiagram write -> read
+        let od1 = write_diagram(&d1, None).map_err(|e| format!("write_diagram 1: {e}"))?;
+        let d2 = read_diagram(&od1).map_err(|e| format!("read_diagram 1: {e}"))?;
+        // Hop 3: ODG write -> read
+        let odg_bytes = odg::write_bytes(&d2).map_err(|e| format!("odg::write_bytes: {e}"))?;
+        let (d3, _) = odg::read(&odg_bytes).map_err(|e| format!("odg::read: {e}"))?;
+        // Hop 4: final .odiagram write -> read
+        let od2 = write_diagram(&d3, None).map_err(|e| format!("write_diagram 2: {e}"))?;
+        let d4 = read_diagram(&od2).map_err(|e| format!("read_diagram 2: {e}"))?;
+        assert_diagram_finite(&d4, "case127-final")?;
+
+        let sh = d4.pages[0].shapes.first().ok_or("missing final shape")?;
+        let expected = "Architecture\n• Control plane\n• Data plane";
+        if sh.text.plain_string() != expected {
+            return Err(format!("cross-format rich/bullet text mismatch: {:?}", sh.text.plain_string()));
+        }
+        if !sh.text.char_styles.iter().any(|c| c.bold && c.color == Color::rgb(0xB9, 0x1C, 0x1C))
+            || !sh.text.char_styles.iter().any(|c| c.italic && c.color == Color::rgb(0x1E, 0x40, 0xAF))
+        {
+            return Err(format!("cross-format char styles lost: {:?}", sh.text.char_styles));
+        }
+        if !sh.text.para_styles.iter().any(|p| p.align == HAlign::Center)
+            || !sh.text.para_styles.iter().any(|p| p.align == HAlign::Left)
+        {
+            return Err(format!("cross-format para alignments lost: {:?}", sh.text.para_styles));
+        }
+        Ok(())
+    });
+
+    // 128. Multi-page `.vsdx` with 500 shapes + 250 connectors + themes + Data Graphics
+    //      + comments + guides endurance stress round-trip.
+    r.run("vsdx-multipage-500-shapes-250-connectors-endurance", || {
+        let mut doc = Diagram::new();
+        doc.title = "Enterprise Endurance Topology".into();
+        doc.theme.name = "AtriumEndurance".into();
+        doc.theme.major_font = "Inter".into();
+        doc.theme.minor_font = "IBM Plex Sans".into();
+        doc.theme.colors[4] = 0x2563EB;
+        doc.theme.colors[5] = 0x16A34A;
+        doc.pages.clear();
+        doc.comment_authors.push(CommentAuthor {
+            id: 1,
+            name: "Architect".into(),
+            initials: "AR".into(),
+        });
+
+        let mut next_comment_id = 1u32;
+        const NUM_PAGES: u32 = 5;
+        const SHAPES_PER_PAGE: u32 = 100;
+        const CONNS_PER_PAGE: u32 = 50;
+
+        for p_idx in 0..NUM_PAGES {
+            let page_id = p_idx + 1;
+            let mut page = Page::new(page_id, format!("Cluster-{page_id}"));
+            page.width_in = 40.0;
+            page.height_in = 30.0;
+            page.guides.push(Guide { id: 9001, axis: GuideAxis::Vertical, pos_in: 2.0 });
+            page.guides.push(Guide { id: 9002, axis: GuideAxis::Horizontal, pos_in: 15.0 });
+
+            for i in 0..SHAPES_PER_PAGE {
+                let sid = i + 1;
+                let col = (i % 10) as f64;
+                let row = (i / 10) as f64;
+                let mut sh = Shape::new_rect(sid, 2.0 + col * 3.5, 2.0 + row * 2.5, 2.4, 1.2);
+                sh.name = format!("Svc_{page_id}_{sid}");
+                sh.text = ShapeText::plain(format!("P{page_id}-N{sid}"));
+                sh.style.fill = Some(Fill::Solid(Color::ThemeSlot {
+                    slot: if i % 2 == 0 { 4 } else { 5 },
+                    tint: 0,
+                    shade: 0,
+                    alpha: 0xFF,
+                }));
+                if i % 20 == 0 {
+                    sh.properties.push(ShapeProperty {
+                        name: "Load".into(),
+                        label: "CPU Load".into(),
+                        prop_type: PropType::Number,
+                        value: format!("{}", (i % 100) + 10),
+                        ..Default::default()
+                    });
+                    sh.data_graphic = Some(DataGraphic {
+                        master_id: None,
+                        rules: vec![DataGraphicRule::DataBar {
+                            prop: "Load".into(),
+                            min: 0.0,
+                            max: 100.0,
+                            color: Color::rgb(0x25, 0x63, 0xEB),
+                        }],
+                    });
+                }
+                page.add_shape(sh);
+            }
+
+            for c in 0..CONNS_PER_PAGE {
+                let cid = SHAPES_PER_PAGE + c + 1;
+                let src = (c * 2) + 1;
+                let dst = (c * 2) + 2;
+                let sx = 2.0 + ((src - 1) % 10) as f64 * 3.5 + 1.2;
+                let sy = 2.0 + ((src - 1) / 10) as f64 * 2.5;
+                let dx = 2.0 + ((dst - 1) % 10) as f64 * 3.5 - 1.2;
+                let dy = 2.0 + ((dst - 1) / 10) as f64 * 2.5;
+                let mut conn = Shape::new_connector(cid, sx, sy, dx, dy);
+                conn.name = format!("Link_{page_id}_{c}");
+                page.add_shape(conn);
+                page.connects.push(Connect {
+                    from_sheet: cid,
+                    from_cell: "BeginX".into(),
+                    from_part: FROM_PART_BEGIN,
+                    to_sheet: src,
+                    to_cell: "PinX".into(),
+                    to_part: TO_PART_WHOLE_SHAPE,
+                });
+                page.connects.push(Connect {
+                    from_sheet: cid,
+                    from_cell: "EndX".into(),
+                    from_part: FROM_PART_END,
+                    to_sheet: dst,
+                    to_cell: "PinX".into(),
+                    to_part: TO_PART_WHOLE_SHAPE,
+                });
+            }
+
+            doc.comments.push(CommentEntry {
+                id: next_comment_id,
+                page_id,
+                shape_id: Some(1),
+                author_id: 1,
+                x_in: 2.0,
+                y_in: 2.0,
+                date_iso: "2026-12-04T00:00:00Z".into(),
+                text: format!("Review cluster {page_id}"),
+                resolved: false,
+            });
+            next_comment_id += 1;
+            doc.pages.push(page);
+        }
+        doc.next_id = 10_000;
+
+        let vsdx_bytes = vsdx::write(&doc, Vec::new()).map_err(|e| format!("vsdx::write stress: {e}"))?;
+        let (rt, _) = vsdx::read(&vsdx_bytes).map_err(|e| format!("vsdx::read stress: {e}"))?;
+        assert_diagram_finite(&rt, "case128-vsdx-rt")?;
+
+        let total_2d: usize = rt
+            .pages
+            .iter()
+            .flat_map(|p| p.shapes.iter())
+            .filter(|s| !s.is_1d)
+            .count();
+        let total_1d: usize = rt
+            .pages
+            .iter()
+            .flat_map(|p| p.shapes.iter())
+            .filter(|s| s.is_1d)
+            .count();
+        let total_guides: usize = rt.pages.iter().map(|p| p.guides.len()).sum();
+        let total_dg: usize = rt
+            .pages
+            .iter()
+            .flat_map(|p| p.shapes.iter())
+            .filter(|s| s.data_graphic.as_ref().is_some_and(|dg| !dg.rules.is_empty()))
+            .count();
+        let total_connects: usize = rt.pages.iter().map(|p| p.connects.len()).sum();
+
+        if rt.pages.len() != NUM_PAGES as usize {
+            return Err(format!("expected {NUM_PAGES} pages, got {}", rt.pages.len()));
+        }
+        if total_2d != 500 || total_1d != 250 {
+            return Err(format!("expected 500 2D shapes + 250 connectors, got {total_2d} + {total_1d}"));
+        }
+        if total_connects != 500 {
+            return Err(format!("expected 500 glue connects, got {total_connects}"));
+        }
+        if total_guides != 10 {
+            return Err(format!("expected 10 guides across 5 pages, got {total_guides}"));
+        }
+        if total_dg != 25 {
+            return Err(format!("expected 25 Data Graphics shapes, got {total_dg}"));
+        }
+        if rt.comments.len() != 5 || rt.theme.name != "AtriumEndurance" {
+            return Err(format!(
+                "comments ({}) or theme ({:?}) mismatch",
+                rt.comments.len(),
+                rt.theme.name
+            ));
+        }
+
+        // Also round-trip the full 750-shape topology through native `.odiagram`.
+        let native = write_diagram(&rt, None).map_err(|e| format!("write_diagram stress: {e}"))?;
+        let rt_native = read_diagram(&native).map_err(|e| format!("read_diagram stress: {e}"))?;
+        assert_diagram_finite(&rt_native, "case128-native-rt")?;
+        let nat_shapes: usize = rt_native.pages.iter().map(|p| p.shapes.len()).sum();
+        if nat_shapes != 750 {
+            return Err(format!("native round-trip lost shapes: {nat_shapes}"));
         }
         Ok(())
     });

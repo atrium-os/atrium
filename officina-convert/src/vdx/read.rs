@@ -28,10 +28,13 @@ use super::{NS_VISIO_2003, NS_VISIO_2011, NS_VISIO_2011_ALT};
 use crate::raster;
 use crate::report::{Kind, Report};
 use crate::vsdx::read::{
-    alloc_unique_shape_id, apply_control_waypoints, apply_style_cells, cell_as_string,
-    infer_connects_from_formulas, is_non_finite_token, parse_color_cell_with_theme, parse_hex_rgb,
-    push_bounded, quick_style_slot, resolve_theme_font, sniff_mime, truncate_str, ColorRole,
+    alloc_unique_shape_id, apply_control_waypoints, apply_para_bullets, apply_style_cells,
+    cell_as_string, infer_connects_from_formulas, inherit_master_properties, is_non_finite_token,
+    merge_master_geom_rows, parse_color_cell_with_theme, parse_hex_rgb, push_bounded,
+    quick_style_slot, resolve_text_style_ix, resolve_theme_font, sniff_mime, truncate_str,
+    ColorRole,
 };
+use crate::vsdx::visio_bullet_str;
 use crate::xml;
 
 /// Maximum input `.vdx` file size accepted (`64 MiB`).
@@ -968,6 +971,9 @@ impl VdxReader {
         let mut txt_xf: Option<TextTransform> = None;
         let mut user_rows: BTreeMap<String, Cell> = BTreeMap::new();
         let mut char_els: Vec<&VdxEl> = Vec::new();
+        let mut text_els: Vec<&VdxEl> = Vec::new();
+        let mut para_bullets: HashMap<u32, String> = HashMap::new();
+        let mut del_prop_names: HashSet<String> = HashSet::new();
         let mut child_shapes_els: Vec<&VdxEl> = Vec::new();
 
         for sec in el.els() {
@@ -1094,7 +1100,7 @@ impl VdxReader {
                     char_els.push(sec);
                 }
                 "Para" => {
-                    self.parse_para_el(sec, &mut shape.text.para_styles)?;
+                    self.parse_para_el(sec, &mut shape.text.para_styles, &mut para_bullets)?;
                 }
                 "Tabs" => {
                     self.parse_tabs_el(sec, &mut shape.text.tabs)?;
@@ -1106,7 +1112,12 @@ impl VdxReader {
                     if shape.geoms.len() >= MAX_GEOM_SECTIONS {
                         return Err(VdxError::Limit("exceeds MAX_GEOM_SECTIONS".into()));
                     }
-                    let gs = self.parse_geom_el(sec, shape.geoms.len() as u32)?;
+                    let gs = self.parse_geom_el(
+                        sec,
+                        shape.geoms.len() as u32,
+                        enclosing_master,
+                        master_shape_id,
+                    )?;
                     shape.geoms.push(gs);
                 }
                 "Connection" => {
@@ -1116,19 +1127,27 @@ impl VdxReader {
                     self.parse_control_el(sec, &mut shape.controls)?;
                 }
                 "Prop" => {
-                    self.parse_prop_el(sec, &mut shape.properties)?;
+                    self.parse_prop_el(
+                        sec,
+                        &mut shape.properties,
+                        &mut shape.cells,
+                        &mut del_prop_names,
+                    )?;
                 }
                 "User" => {
+                    let Some(uname) = sec.attr("NameU").or_else(|| sec.attr("Name")) else {
+                        continue;
+                    };
+                    let uname = truncate_str(uname, MAX_NAME_BYTES.saturating_sub(5));
                     if matches!(sec.attr("Del"), Some("1") | Some("true")) {
+                        if user_rows.len() < MAX_PROPS_PER_SHAPE {
+                            user_rows.insert(uname, Cell { del: true, ..Cell::str("") });
+                        }
                         continue;
                     }
                     if user_rows.len() >= MAX_PROPS_PER_SHAPE {
                         return Err(VdxError::Limit("User rows exceed MAX_PROPS_PER_SHAPE".into()));
                     }
-                    let Some(uname) = sec.attr("NameU").or_else(|| sec.attr("Name")) else {
-                        continue;
-                    };
-                    let uname = truncate_str(uname, MAX_NAME_BYTES.saturating_sub(5));
                     if let Some(val_el) = sec.child("Value") {
                         let c = parse_vdx_cell(val_el, "Value", &mut self.loaded.report)?;
                         user_rows.insert(uname, c);
@@ -1143,7 +1162,7 @@ impl VdxReader {
                     }
                 }
                 "Text" => {
-                    parse_text_el(sec, &mut shape.text)?;
+                    text_els.push(sec);
                 }
                 "Shapes" => {
                     child_shapes_els.push(sec);
@@ -1155,9 +1174,39 @@ impl VdxReader {
         // Apply parsed User rows (structure kind, DataGraphic, User.* cells).
         apply_user_rows(user_rows, &mut shape, &mut self.loaded.report);
 
-        // Parse deferred `<Char>` elements now that shape.cells is complete.
+        // Inherit non-deleted Master properties without resurrecting `Del="1"` rows.
+        if let Some(m_id) = enclosing_master {
+            if let Some(m) = self.doc.master(m_id) {
+                let target = match master_shape_id {
+                    Some(msid) => m.find_shape(msid),
+                    None => m.root_shape(),
+                };
+                if let Some(ms) = target {
+                    inherit_master_properties(
+                        ms,
+                        &mut shape,
+                        false,
+                        &del_prop_names,
+                        &mut self.loaded.report,
+                    );
+                }
+            }
+        }
+
+        // Parse deferred `<Char>` and `<Text>` elements now that shape.cells and styles are complete.
         for cel in char_els {
             self.parse_char_el(cel, &shape.cells, &mut shape.text.char_styles)?;
+        }
+        for tel in text_els {
+            parse_text_el(
+                tel,
+                &mut shape.text,
+                enclosing_master.is_some(),
+                &mut self.loaded.report,
+            )?;
+        }
+        if !para_bullets.is_empty() && !shape.text.runs.is_empty() {
+            apply_para_bullets(&mut shape.text, &para_bullets, &mut self.loaded.report);
         }
 
         // 1D transform derivation matching `[MS-VSDX]`.
@@ -1243,42 +1292,73 @@ impl VdxReader {
         Ok(id)
     }
 
-    fn parse_geom_el(&mut self, el: &VdxEl, default_ix: u32) -> Result<GeomSection, VdxError> {
+    fn parse_geom_el(
+        &mut self,
+        el: &VdxEl,
+        default_ix: u32,
+        enclosing_master: Option<MasterId>,
+        master_shape_id: Option<ShapeId>,
+    ) -> Result<GeomSection, VdxError> {
         let ix = el
             .attr("IX")
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(default_ix);
         let del = matches!(el.attr("Del"), Some("1") | Some("true"));
         let mut gs = GeomSection { ix, del, ..Default::default() };
+        let mut explicit_flags: u8 = 0;
 
         let mut in_spline = false;
+        let mut indexed_rows: Vec<(u32, GeomRow)> = Vec::new();
+        let mut del_row_ixs: HashSet<u32> = HashSet::new();
+        let mut next_auto_ix: u32 = 1;
         for child in el.els() {
             match child.local.as_str() {
                 "NoFill" => {
                     let c = parse_vdx_cell(child, "NoFill", &mut self.loaded.report)?;
-                    gs.no_fill = c.val.as_bool();
+                    if !c.del {
+                        gs.no_fill = c.val.as_bool();
+                        explicit_flags |= 1 << 0;
+                    }
                 }
                 "NoLine" => {
                     let c = parse_vdx_cell(child, "NoLine", &mut self.loaded.report)?;
-                    gs.no_line = c.val.as_bool();
+                    if !c.del {
+                        gs.no_line = c.val.as_bool();
+                        explicit_flags |= 1 << 1;
+                    }
                 }
                 "NoShow" => {
                     let c = parse_vdx_cell(child, "NoShow", &mut self.loaded.report)?;
-                    gs.no_show = c.val.as_bool();
+                    if !c.del {
+                        gs.no_show = c.val.as_bool();
+                        explicit_flags |= 1 << 2;
+                    }
                 }
                 "NoSnap" => {
                     let c = parse_vdx_cell(child, "NoSnap", &mut self.loaded.report)?;
-                    gs.no_snap = c.val.as_bool();
+                    if !c.del {
+                        gs.no_snap = c.val.as_bool();
+                        explicit_flags |= 1 << 3;
+                    }
                 }
                 "NoQuickDrag" => {
                     let c = parse_vdx_cell(child, "NoQuickDrag", &mut self.loaded.report)?;
-                    gs.no_quick_drag = c.val.as_bool();
+                    if !c.del {
+                        gs.no_quick_drag = c.val.as_bool();
+                        explicit_flags |= 1 << 4;
+                    }
                 }
                 row_type => {
-                    if gs.rows.len() >= MAX_GEOM_ROWS {
+                    if indexed_rows.len().saturating_add(del_row_ixs.len()) >= MAX_GEOM_ROWS {
                         return Err(VdxError::Limit("exceeds MAX_GEOM_ROWS".into()));
                     }
+                    let row_ix = child
+                        .attr("IX")
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(next_auto_ix);
+                    next_auto_ix = row_ix.saturating_add(1).max(next_auto_ix.saturating_add(1));
                     if matches!(child.attr("Del"), Some("1") | Some("true")) {
+                        del_row_ixs.insert(row_ix);
                         continue;
                     }
                     let mut cells: HashMap<String, Cell> = HashMap::new();
@@ -1468,9 +1548,21 @@ impl VdxReader {
                             continue;
                         }
                     };
-                    gs.rows.push(row);
+                    indexed_rows.push((row_ix, row));
                 }
             }
+        }
+        if !gs.del {
+            let master_geom = enclosing_master
+                .and_then(|mid| self.doc.master(mid))
+                .and_then(|m| match master_shape_id {
+                    Some(msid) => m.find_shape(msid),
+                    None => m.root_shape(),
+                })
+                .and_then(|ms| ms.geoms.iter().find(|g| !g.del && g.ix == ix));
+            merge_master_geom_rows(&mut gs, master_geom, explicit_flags, indexed_rows, &del_row_ixs);
+        } else {
+            gs.rows = indexed_rows.into_iter().map(|(_, r)| r).collect();
         }
         Ok(gs)
     }
@@ -1481,6 +1573,9 @@ impl VdxReader {
         shape_cells: &BTreeMap<String, Cell>,
         out: &mut Vec<CharStyle>,
     ) -> Result<(), VdxError> {
+        if matches!(el.attr("Del"), Some("1") | Some("true")) {
+            return Ok(());
+        }
         if out.len() >= MAX_PROPS_PER_SHAPE {
             self.loaded
                 .report
@@ -1499,6 +1594,9 @@ impl VdxReader {
         for c_el in el.els() {
             let cn = c_el.local.as_str();
             let c = parse_vdx_cell(c_el, cn, &mut self.loaded.report)?;
+            if c.del {
+                continue;
+            }
             match cn {
                 "Font" => {
                     if let Some(tf) = resolve_theme_font(&c, &self.doc.theme) {
@@ -1538,11 +1636,23 @@ impl VdxReader {
                 _ => {}
             }
         }
-        out.push(cs);
+        if let Some(existing) = out.iter_mut().find(|c| c.ix == ix) {
+            *existing = cs;
+        } else {
+            out.push(cs);
+        }
         Ok(())
     }
 
-    fn parse_para_el(&mut self, el: &VdxEl, out: &mut Vec<ParaStyle>) -> Result<(), VdxError> {
+    fn parse_para_el(
+        &mut self,
+        el: &VdxEl,
+        out: &mut Vec<ParaStyle>,
+        bullets: &mut HashMap<u32, String>,
+    ) -> Result<(), VdxError> {
+        if matches!(el.attr("Del"), Some("1") | Some("true")) {
+            return Ok(());
+        }
         if out.len() >= MAX_PROPS_PER_SHAPE {
             self.loaded
                 .report
@@ -1554,9 +1664,14 @@ impl VdxReader {
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(out.len() as u32);
         let mut ps = ParaStyle { ix, ..Default::default() };
+        let mut bullet_code = 0u32;
+        let mut bullet_str: Option<String> = None;
         for c_el in el.els() {
             let cn = c_el.local.as_str();
             let c = parse_vdx_cell(c_el, cn, &mut self.loaded.report)?;
+            if c.del {
+                continue;
+            }
             match cn {
                 "HorzAlign" => {
                     if let Some(v) = c.val.as_f64() {
@@ -1571,10 +1686,30 @@ impl VdxReader {
                 "SpBefore" => if let Some(v) = c.val.as_f64() { ps.space_before_pt = v.clamp(0.0, 10_000.0) * PT_PER_IN; },
                 "SpAfter" => if let Some(v) = c.val.as_f64() { ps.space_after_pt = v.clamp(0.0, 10_000.0) * PT_PER_IN; },
                 "SpLine" => if let Some(v) = c.val.as_f64() { ps.line_spacing = v.abs().clamp(0.5, 10.0); },
+                "Bullet" => {
+                    if let Some(v) = c.val.as_f64() {
+                        bullet_code = v.round().clamp(0.0, 100.0) as u32;
+                    }
+                }
+                "BulletStr" => {
+                    let s = cell_as_string(&c);
+                    if !s.trim().is_empty() {
+                        bullet_str = Some(truncate_str(s.trim(), 16));
+                    }
+                }
                 _ => {}
             }
         }
-        out.push(ps);
+        if let Some(marker) = visio_bullet_str(bullet_code, bullet_str.as_deref()) {
+            bullets.insert(ix, marker);
+        } else {
+            bullets.remove(&ix);
+        }
+        if let Some(existing) = out.iter_mut().find(|p| p.ix == ix) {
+            *existing = ps;
+        } else {
+            out.push(ps);
+        }
         Ok(())
     }
 
@@ -1755,24 +1890,39 @@ impl VdxReader {
         Ok(())
     }
 
-    fn parse_prop_el(&mut self, el: &VdxEl, out: &mut Vec<ShapeProperty>) -> Result<(), VdxError> {
-        if out.len() >= MAX_PROPS_PER_SHAPE {
+    fn parse_prop_el(
+        &mut self,
+        el: &VdxEl,
+        out: &mut Vec<ShapeProperty>,
+        cells: &mut BTreeMap<String, Cell>,
+        del_names: &mut HashSet<String>,
+    ) -> Result<(), VdxError> {
+        if out.len().saturating_add(del_names.len()) >= MAX_PROPS_PER_SHAPE {
             return Err(VdxError::Limit("exceeds MAX_PROPS_PER_SHAPE".into()));
         }
+        let raw_name = el.attr("NameU").or_else(|| el.attr("Name"));
         if matches!(el.attr("Del"), Some("1") | Some("true")) {
+            if let Some(rn) = raw_name {
+                let clean = truncate_str(rn, MAX_NAME_BYTES.saturating_sub(5));
+                if !clean.is_empty() {
+                    del_names.insert(clean.to_ascii_lowercase());
+                    let key = truncate_str(&format!("Prop.{clean}"), MAX_NAME_BYTES);
+                    if cells.len() < MAX_OPAQUE_CELLS_PER_SHAPE {
+                        cells.insert(key, Cell { del: true, ..Cell::str("") });
+                    }
+                }
+            }
             return Ok(());
         }
         let fallback = format!("Row_{}", out.len() + 1);
-        let name = truncate_str(
-            el.attr("NameU")
-                .or_else(|| el.attr("Name"))
-                .unwrap_or(&fallback),
-            MAX_NAME_BYTES,
-        );
+        let name = truncate_str(raw_name.unwrap_or(&fallback), MAX_NAME_BYTES);
         let mut prop = ShapeProperty { name, ..Default::default() };
         for c_el in el.els() {
             let cn = c_el.local.as_str();
             let c = parse_vdx_cell(c_el, cn, &mut self.loaded.report)?;
+            if c.del {
+                continue;
+            }
             match cn {
                 "Label" => prop.label = truncate_str(&cell_as_string(&c), MAX_NAME_BYTES),
                 "Prompt" => prop.prompt = truncate_str(&cell_as_string(&c), MAX_NAME_BYTES),
@@ -1791,7 +1941,14 @@ impl VdxReader {
                 _ => {}
             }
         }
-        out.push(prop);
+        del_names.remove(&prop.name.to_ascii_lowercase());
+        let prop_key = format!("Prop.{}", prop.name);
+        cells.retain(|k, c| !(c.del && k.eq_ignore_ascii_case(&prop_key)));
+        if let Some(existing) = out.iter_mut().find(|p| p.name.eq_ignore_ascii_case(&prop.name)) {
+            *existing = prop;
+        } else {
+            out.push(prop);
+        }
         Ok(())
     }
 
@@ -2111,9 +2268,16 @@ fn apply_user_rows(user_rows: BTreeMap<String, Cell>, shape: &mut Shape, rep: &m
     }
 }
 
-fn parse_text_el(el: &VdxEl, text: &mut ShapeText) -> Result<(), VdxError> {
-    let mut cur_cp = 0u32;
-    let mut cur_pp = 0u32;
+fn parse_text_el(
+    el: &VdxEl,
+    text: &mut ShapeText,
+    has_master: bool,
+    rep: &mut Report,
+) -> Result<(), VdxError> {
+    let char_ixs: Vec<u32> = text.char_styles.iter().map(|c| c.ix).collect();
+    let para_ixs: Vec<u32> = text.para_styles.iter().map(|p| p.ix).collect();
+    let mut cur_cp = char_ixs.first().copied().unwrap_or(0);
+    let mut cur_pp = para_ixs.first().copied().unwrap_or(0);
     let mut total_bytes: usize = text.runs.iter().map(|r| r.text.len()).sum();
 
     for node in &el.kids {
@@ -2139,12 +2303,12 @@ fn parse_text_el(el: &VdxEl, text: &mut ShapeText) -> Result<(), VdxError> {
             VdxNode::El(child) => match child.local.as_str() {
                 "cp" => {
                     if let Some(ix) = child.attr("IX").and_then(|s| s.parse::<u32>().ok()) {
-                        cur_cp = ix;
+                        cur_cp = resolve_text_style_ix(ix, &char_ixs, has_master, rep);
                     }
                 }
                 "pp" => {
                     if let Some(ix) = child.attr("IX").and_then(|s| s.parse::<u32>().ok()) {
-                        cur_pp = ix;
+                        cur_pp = resolve_text_style_ix(ix, &para_ixs, has_master, rep);
                     }
                 }
                 "tp" => {}

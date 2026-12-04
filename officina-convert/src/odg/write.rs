@@ -15,6 +15,7 @@ use officina_diagram::shapesheet::{resolve_geoms, resolve_style};
 use officina_diagram::units::MM_PER_IN;
 
 use super::{MAX_ODG_EXPORT_BYTES, MIME_ODG};
+use crate::vsdx::strip_bullet_prefix;
 use crate::xml::esc;
 use crate::zip::ZipWriter;
 
@@ -194,6 +195,25 @@ impl AutoStyles {
         let _ = write!(
             self.xml,
             r#"<style:style style:name="{name}" style:family="{family}">{body}</style:style>"#
+        );
+        self.keys.insert(key, name.clone());
+        name
+    }
+
+    fn list_style(&mut self, bullet: char) -> String {
+        let mut bbuf = [0u8; 4];
+        let bs = bullet.encode_utf8(&mut bbuf);
+        let key = format!("list|{bs}");
+        if let Some(n) = self.keys.get(&key) {
+            return n.clone();
+        }
+        let c = self.counts.entry("L").or_insert(0);
+        *c += 1;
+        let name = format!("{}L{c}", self.prefix);
+        let _ = write!(
+            self.xml,
+            r#"<text:list-style style:name="{name}"><text:list-level-style-bullet text:level="1" text:bullet-char="{}"><style:list-level-properties text:space-before="0.635cm" text:min-label-width="0.4cm"/></text:list-level-style-bullet></text:list-style>"#,
+            esc(bs)
         );
         self.keys.insert(key, name.clone());
         name
@@ -546,11 +566,15 @@ impl<'d> OdgWriter<'d> {
         if text.is_empty() {
             return;
         }
-        // Group runs into paragraphs split on '\n'.
+        // Group runs into paragraphs split on '\n', updating `cur_para_ix` whenever a new
+        // paragraph begins after a trailing newline from the previous run.
         let mut paras: Vec<(u32, Vec<(String, u32)>)> = Vec::new();
         let mut cur_para_ix = text.runs.first().map_or(0, |r| r.para_ix);
         let mut cur_spans: Vec<(String, u32)> = Vec::new();
         for r in &text.runs {
+            if cur_spans.is_empty() {
+                cur_para_ix = r.para_ix;
+            }
             let content = if let Some(fix) = r.field_ix {
                 text.fields
                     .iter()
@@ -570,9 +594,36 @@ impl<'d> OdgWriter<'d> {
                 }
             }
         }
-        paras.push((cur_para_ix, cur_spans));
+        if !cur_spans.is_empty() || paras.is_empty() {
+            paras.push((cur_para_ix, cur_spans));
+        }
 
-        for (para_ix, spans) in paras {
+        // Detect leading bullet markers per paragraph and group consecutive bulleted
+        // paragraphs with the same glyph into `<text:list><text:list-item>...</text:list-item></text:list>`.
+        let mut open_bullet: Option<char> = None;
+        for (para_ix, mut spans) in paras {
+            let mut bullet_ch: Option<char> = None;
+            if let Some((first_seg, _)) = spans.first_mut() {
+                if let Some((ch, rest)) = strip_bullet_prefix(first_seg) {
+                    bullet_ch = Some(ch);
+                    *first_seg = rest.to_string();
+                }
+            }
+            if bullet_ch.is_some() {
+                spans.retain(|(s, _)| !s.is_empty());
+            }
+
+            if open_bullet != bullet_ch {
+                if open_bullet.is_some() {
+                    out.push_str("</text:list>");
+                }
+                if let Some(ch) = bullet_ch {
+                    let l_style = auto.list_style(ch);
+                    let _ = write!(out, r#"<text:list text:style-name="{l_style}">"#);
+                }
+                open_bullet = bullet_ch;
+            }
+
             let ps = text
                 .para_styles
                 .iter()
@@ -590,13 +641,29 @@ impl<'d> OdgWriter<'d> {
             } else {
                 1.0
             };
-            let p_body = format!(
-                r#"<style:paragraph-properties fo:text-align="{align}" fo:margin-top="{}" fo:margin-bottom="{}" fo:line-height="{}%"/>"#,
+            let mut p_attrs = format!(
+                r#" fo:text-align="{align}" fo:margin-top="{}" fo:margin-bottom="{}" fo:line-height="{}%""#,
                 pt_str(safe_f64(ps.space_before_pt, 0.0).clamp(0.0, 1_000.0)),
                 pt_str(safe_f64(ps.space_after_pt, 0.0).clamp(0.0, 1_000.0)),
                 (line_spacing * 100.0).round() as i32
             );
+            let ind_l = safe_f64(ps.indent_left_in, 0.0).clamp(-100.0, 100.0);
+            let ind_r = safe_f64(ps.indent_right_in, 0.0).clamp(-100.0, 100.0);
+            let ind_f = safe_f64(ps.indent_first_in, 0.0).clamp(-100.0, 100.0);
+            if ind_l.abs() > 1e-6 {
+                let _ = write!(p_attrs, r#" fo:margin-left="{}""#, cm_in(ind_l));
+            }
+            if ind_r.abs() > 1e-6 {
+                let _ = write!(p_attrs, r#" fo:margin-right="{}""#, cm_in(ind_r));
+            }
+            if ind_f.abs() > 1e-6 {
+                let _ = write!(p_attrs, r#" fo:text-indent="{}""#, cm_in(ind_f));
+            }
+            let p_body = format!("<style:paragraph-properties{p_attrs}/>");
             let p_style = auto.style("paragraph", "P", &p_body);
+            if bullet_ch.is_some() {
+                out.push_str("<text:list-item>");
+            }
             let _ = write!(out, r#"<text:p text:style-name="{p_style}">"#);
             for (seg, char_ix) in spans {
                 let cs = text
@@ -635,6 +702,12 @@ impl<'d> OdgWriter<'d> {
                 let _ = write!(out, r#"<text:span text:style-name="{t_style}">{}</text:span>"#, esc(&seg));
             }
             out.push_str("</text:p>");
+            if bullet_ch.is_some() {
+                out.push_str("</text:list-item>");
+            }
+        }
+        if open_bullet.is_some() {
+            out.push_str("</text:list>");
         }
     }
 

@@ -120,3 +120,88 @@ pub(crate) fn is_vba_part(path: &str, content_type: &str) -> bool {
         || p.ends_with("vbaproject.bin.rels")
         || ct.contains("vbaproject")
 }
+
+/// Canonical bullet characters supported across `.vsdx`, `.vdx`, and `.odg`.
+pub(crate) const BULLET_CHARS: [char; 8] = [
+    '\u{2022}', // • (Visio Bullet=1, ODF default)
+    '\u{25E6}', // ◦ (Visio Bullet=2)
+    '\u{25AA}', // ▪ (Visio Bullet=3)
+    '\u{25AB}', // ▫ (Visio Bullet=4)
+    '\u{25C6}', // ◆ (Visio Bullet=5)
+    '\u{27A2}', // ➢ (Visio Bullet=6)
+    '\u{2713}', // ✓ (Visio Bullet=7)
+    '\u{2023}', // ‣ (triangular bullet)
+];
+
+/// Maps a Visio `<Section N="Paragraph">` `Bullet` code and optional `BulletStr`
+/// to a non-empty bullet marker string (`None` when `code == 0` and `custom` is empty).
+pub(crate) fn visio_bullet_str(code: u32, custom: Option<&str>) -> Option<String> {
+    if let Some(ch) = custom
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.chars().next())
+        .filter(|c| !c.is_control() && !c.is_whitespace())
+    {
+        return Some(ch.to_string());
+    }
+    if code == 0 {
+        return None;
+    }
+    let ch = match code {
+        1 => '\u{2022}',
+        2 => '\u{25E6}',
+        3 => '\u{25AA}',
+        4 => '\u{25AB}',
+        5 => '\u{25C6}',
+        6 => '\u{27A2}',
+        7 => '\u{2713}',
+        _ => '\u{2022}',
+    };
+    Some(ch.to_string())
+}
+
+/// Maps a bullet glyph back to its Visio `Bullet` numeric code (`1..=7`).
+pub(crate) fn bullet_char_to_visio_code(ch: char) -> u32 {
+    match ch {
+        '\u{2022}' => 1,
+        '\u{25E6}' => 2,
+        '\u{25AA}' => 3,
+        '\u{25AB}' => 4,
+        '\u{25C6}' => 5,
+        '\u{27A2}' => 6,
+        '\u{2713}' => 7,
+        _ => 1,
+    }
+}
+
+/// Strips a leading bullet marker (`"• "`, `"◦ "`, etc.) from a paragraph's first span.
+pub(crate) fn strip_bullet_prefix(s: &str) -> Option<(char, &str)> {
+    let mut chars = s.chars();
+    let first = chars.next()?;
+    if !BULLET_CHARS.contains(&first) {
+        return None;
+    }
+    let rest = chars.as_str();
+    if let Some(after) = rest.strip_prefix(' ').or_else(|| rest.strip_prefix('\t')) {
+        Some((first, after))
+    } else if rest.is_empty() {
+        Some((first, ""))
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when `s` already starts with a recognized bullet marker or `bullet`.
+pub(crate) fn starts_with_bullet(s: &str, bullet: &str) -> bool {
+    if strip_bullet_prefix(s).is_some() {
+        return true;
+    }
+    if !bullet.is_empty() {
+        if let Some(rest) = s.strip_prefix(bullet) {
+            if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
+                return true;
+            }
+        }
+    }
+    false
+}

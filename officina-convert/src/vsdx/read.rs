@@ -1712,6 +1712,9 @@ impl<'a> ReaderCtx<'a> {
         apply_style_cells(&shape.cells, &self.doc.theme, &mut shape.style);
 
         // Multi-row `<Section>` children.
+        let mut para_bullets: HashMap<u32, String> = HashMap::new();
+        let mut del_all_props = false;
+        let mut del_prop_names: HashSet<String> = HashSet::new();
         for sec_el in el.children("Section") {
             let sec_name = sec_el.attr("N").unwrap_or("");
             match sec_name {
@@ -1719,7 +1722,12 @@ impl<'a> ReaderCtx<'a> {
                     if shape.geoms.len() >= MAX_GEOM_SECTIONS {
                         return Err(VsdxError::Limit("exceeds MAX_GEOM_SECTIONS".into()));
                     }
-                    let gs = self.parse_geom_section(sec_el, shape.geoms.len() as u32)?;
+                    let gs = self.parse_geom_section(
+                        sec_el,
+                        shape.geoms.len() as u32,
+                        enclosing_master,
+                        master_shape_id,
+                    )?;
                     shape.geoms.push(gs);
                 }
                 "FillGradient" => {
@@ -1735,7 +1743,12 @@ impl<'a> ReaderCtx<'a> {
                     self.parse_character_section(sec_el, &shape.cells, &mut shape.text.char_styles)?;
                 }
                 "Paragraph" => {
-                    parse_paragraph_section(sec_el, &mut shape.text.para_styles, &mut self.loaded.report)?;
+                    parse_paragraph_section(
+                        sec_el,
+                        &mut shape.text.para_styles,
+                        &mut para_bullets,
+                        &mut self.loaded.report,
+                    )?;
                 }
                 "Tabs" => {
                     parse_tabs_section(sec_el, &mut shape.text.tabs, &mut self.loaded.report)?;
@@ -1750,7 +1763,14 @@ impl<'a> ReaderCtx<'a> {
                     parse_control_section(sec_el, &mut shape.controls, &mut self.loaded.report)?;
                 }
                 "Property" => {
-                    parse_property_section(sec_el, &mut shape.properties, &mut self.loaded.report)?;
+                    parse_property_section(
+                        sec_el,
+                        &mut shape.properties,
+                        &mut shape.cells,
+                        &mut del_all_props,
+                        &mut del_prop_names,
+                        &mut self.loaded.report,
+                    )?;
                 }
                 "Hyperlink" => {
                     parse_hyperlink_section(sec_el, &mut shape.hyperlinks, &mut self.loaded.report)?;
@@ -1766,6 +1786,26 @@ impl<'a> ReaderCtx<'a> {
                     } else if let Some(sec) = self.parse_opaque_section(sec_el, &mut shape_opaque_bytes)? {
                         shape.opaque_sections.push(sec);
                     }
+                }
+            }
+        }
+
+        // Inherit non-deleted Shape Data properties from the referenced Master shape without
+        // resurrecting rows or sections explicitly marked `Del="1"`.
+        if let Some(m_id) = enclosing_master {
+            if let Some(m) = self.doc.master(m_id) {
+                let target = match master_shape_id {
+                    Some(msid) => m.find_shape(msid),
+                    None => m.root_shape(),
+                };
+                if let Some(ms) = target {
+                    inherit_master_properties(
+                        ms,
+                        &mut shape,
+                        del_all_props,
+                        &del_prop_names,
+                        &mut self.loaded.report,
+                    );
                 }
             }
         }
@@ -1802,7 +1842,15 @@ impl<'a> ReaderCtx<'a> {
 
         // `<Text>` mixed content (`<cp>`, `<pp>`, `<tp>`, `<fld>`).
         if let Some(text_el) = el.child("Text") {
-            parse_text_element(text_el, &mut shape.text)?;
+            parse_text_element(
+                text_el,
+                &mut shape.text,
+                enclosing_master.is_some(),
+                &mut self.loaded.report,
+            )?;
+        }
+        if !para_bullets.is_empty() && !shape.text.runs.is_empty() {
+            apply_para_bullets(&mut shape.text, &para_bullets, &mut self.loaded.report);
         }
         // When a shape carries text and `QuickStyleFontColor` without an explicit `<Section N="Character">`,
         // synthesize a default CharStyle with the resolved QuickStyle font color while keeping raw cells intact.
@@ -1839,34 +1887,68 @@ impl<'a> ReaderCtx<'a> {
         Ok(id)
     }
 
-    fn parse_geom_section(&mut self, el: &NsEl, default_ix: u32) -> Result<GeomSection, VsdxError> {
+    fn parse_geom_section(
+        &mut self,
+        el: &NsEl,
+        default_ix: u32,
+        enclosing_master: Option<MasterId>,
+        master_shape_id: Option<ShapeId>,
+    ) -> Result<GeomSection, VsdxError> {
         let ix = el
             .attr("IX")
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(default_ix);
         let del = matches!(el.attr("Del"), Some("1") | Some("true"));
         let mut gs = GeomSection { ix, del, ..Default::default() };
+        let mut explicit_flags: u8 = 0;
 
         for c_el in el.children("Cell") {
             let Some((name, c)) = parse_cell(c_el, &mut self.loaded.report)? else {
                 continue;
             };
+            if c.del {
+                continue;
+            }
             match name.as_str() {
-                "NoFill" => gs.no_fill = c.val.as_bool(),
-                "NoLine" => gs.no_line = c.val.as_bool(),
-                "NoShow" => gs.no_show = c.val.as_bool(),
-                "NoSnap" => gs.no_snap = c.val.as_bool(),
-                "NoQuickDrag" => gs.no_quick_drag = c.val.as_bool(),
+                "NoFill" => {
+                    gs.no_fill = c.val.as_bool();
+                    explicit_flags |= 1 << 0;
+                }
+                "NoLine" => {
+                    gs.no_line = c.val.as_bool();
+                    explicit_flags |= 1 << 1;
+                }
+                "NoShow" => {
+                    gs.no_show = c.val.as_bool();
+                    explicit_flags |= 1 << 2;
+                }
+                "NoSnap" => {
+                    gs.no_snap = c.val.as_bool();
+                    explicit_flags |= 1 << 3;
+                }
+                "NoQuickDrag" => {
+                    gs.no_quick_drag = c.val.as_bool();
+                    explicit_flags |= 1 << 4;
+                }
                 _ => {}
             }
         }
 
         let mut in_spline = false;
+        let mut indexed_rows: Vec<(u32, GeomRow)> = Vec::new();
+        let mut del_row_ixs: HashSet<u32> = HashSet::new();
+        let mut next_auto_ix: u32 = 1;
         for row_el in el.children("Row") {
-            if gs.rows.len() >= MAX_GEOM_ROWS {
+            if indexed_rows.len().saturating_add(del_row_ixs.len()) >= MAX_GEOM_ROWS {
                 return Err(VsdxError::Limit("exceeds MAX_GEOM_ROWS".into()));
             }
+            let row_ix = row_el
+                .attr("IX")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(next_auto_ix);
+            next_auto_ix = row_ix.saturating_add(1).max(next_auto_ix.saturating_add(1));
             if matches!(row_el.attr("Del"), Some("1") | Some("true")) {
+                del_row_ixs.insert(row_ix);
                 continue;
             }
             let row_type = row_el.attr("T").unwrap_or("");
@@ -2045,7 +2127,20 @@ impl<'a> ReaderCtx<'a> {
                     continue;
                 }
             };
-            gs.rows.push(row);
+            indexed_rows.push((row_ix, row));
+        }
+
+        if !gs.del {
+            let master_geom = enclosing_master
+                .and_then(|mid| self.doc.master(mid))
+                .and_then(|m| match master_shape_id {
+                    Some(msid) => m.find_shape(msid),
+                    None => m.root_shape(),
+                })
+                .and_then(|ms| ms.geoms.iter().find(|g| !g.del && g.ix == ix));
+            merge_master_geom_rows(&mut gs, master_geom, explicit_flags, indexed_rows, &del_row_ixs);
+        } else {
+            gs.rows = indexed_rows.into_iter().map(|(_, r)| r).collect();
         }
         Ok(gs)
     }
@@ -2058,6 +2153,9 @@ impl<'a> ReaderCtx<'a> {
     ) -> Result<(), VsdxError> {
         let quick_font = quick_style_slot(shape_cells, ColorRole::Font);
         for row_el in el.children("Row") {
+            if matches!(row_el.attr("Del"), Some("1") | Some("true")) {
+                continue;
+            }
             if out.len() >= MAX_PROPS_PER_SHAPE {
                 self.loaded
                     .report
@@ -2080,6 +2178,9 @@ impl<'a> ReaderCtx<'a> {
                 let Some((n, c)) = parse_cell(c_el, &mut self.loaded.report)? else {
                     continue;
                 };
+                if c.del {
+                    continue;
+                }
                 match n.as_str() {
                     "Font" => {
                         if let Some(theme_font) = resolve_theme_font(&c, &self.doc.theme) {
@@ -2123,7 +2224,11 @@ impl<'a> ReaderCtx<'a> {
                     _ => {}
                 }
             }
-            out.push(cs);
+            if let Some(existing) = out.iter_mut().find(|c| c.ix == ix) {
+                *existing = cs;
+            } else {
+                out.push(cs);
+            }
         }
         Ok(())
     }
@@ -2544,6 +2649,9 @@ fn apply_direct_cell(
     has_1d: &mut bool,
     txt_xf: &mut Option<TextTransform>,
 ) {
+    if cell.del {
+        return;
+    }
     let default_txt = TextTransform {
         pin_x: shape.xform.width * 0.5,
         pin_y: shape.xform.height * 0.5,
@@ -2950,8 +3058,16 @@ fn apply_fill_gradient_section(
     Ok(())
 }
 
-fn parse_paragraph_section(el: &NsEl, out: &mut Vec<ParaStyle>, rep: &mut Report) -> Result<(), VsdxError> {
+fn parse_paragraph_section(
+    el: &NsEl,
+    out: &mut Vec<ParaStyle>,
+    bullets: &mut HashMap<u32, String>,
+    rep: &mut Report,
+) -> Result<(), VsdxError> {
     for row_el in el.children("Row") {
+        if matches!(row_el.attr("Del"), Some("1") | Some("true")) {
+            continue;
+        }
         if out.len() >= MAX_PROPS_PER_SHAPE {
             rep.note(Kind::Dropped, "Paragraph style rows beyond limit");
             break;
@@ -2961,10 +3077,15 @@ fn parse_paragraph_section(el: &NsEl, out: &mut Vec<ParaStyle>, rep: &mut Report
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(out.len() as u32);
         let mut ps = ParaStyle { ix, ..Default::default() };
+        let mut bullet_code = 0u32;
+        let mut bullet_str: Option<String> = None;
         for c_el in row_el.children("Cell") {
             let Some((n, c)) = parse_cell(c_el, rep)? else {
                 continue;
             };
+            if c.del {
+                continue;
+            }
             match n.as_str() {
                 "HorzAlign" => {
                     if let Some(v) = c.val.as_f64() {
@@ -2979,16 +3100,39 @@ fn parse_paragraph_section(el: &NsEl, out: &mut Vec<ParaStyle>, rep: &mut Report
                 "SpBefore" => if let Some(v) = c.val.as_f64() { ps.space_before_pt = v.clamp(0.0, 10_000.0) * PT_PER_IN; },
                 "SpAfter" => if let Some(v) = c.val.as_f64() { ps.space_after_pt = v.clamp(0.0, 10_000.0) * PT_PER_IN; },
                 "SpLine" => if let Some(v) = c.val.as_f64() { ps.line_spacing = v.abs().clamp(0.5, 10.0); },
+                "Bullet" => {
+                    if let Some(v) = c.val.as_f64() {
+                        bullet_code = v.round().clamp(0.0, 100.0) as u32;
+                    }
+                }
+                "BulletStr" => {
+                    let s = cell_as_string(&c);
+                    if !s.trim().is_empty() {
+                        bullet_str = Some(truncate_str(s.trim(), 16));
+                    }
+                }
                 _ => {}
             }
         }
-        out.push(ps);
+        if let Some(marker) = visio_bullet_str(bullet_code, bullet_str.as_deref()) {
+            bullets.insert(ix, marker);
+        } else {
+            bullets.remove(&ix);
+        }
+        if let Some(existing) = out.iter_mut().find(|p| p.ix == ix) {
+            *existing = ps;
+        } else {
+            out.push(ps);
+        }
     }
     Ok(())
 }
 
 fn parse_tabs_section(el: &NsEl, out: &mut Vec<TabStop>, rep: &mut Report) -> Result<(), VsdxError> {
     for row_el in el.children("Row") {
+        if matches!(row_el.attr("Del"), Some("1") | Some("true")) {
+            continue;
+        }
         let mut pos_by_idx: BTreeMap<u32, f64> = BTreeMap::new();
         let mut align_by_idx: BTreeMap<u32, HAlign> = BTreeMap::new();
         for c_el in row_el.children("Cell") {
@@ -3229,16 +3373,38 @@ fn parse_control_section(el: &NsEl, out: &mut Vec<ControlHandle>, rep: &mut Repo
     Ok(())
 }
 
-fn parse_property_section(el: &NsEl, out: &mut Vec<ShapeProperty>, rep: &mut Report) -> Result<(), VsdxError> {
+fn parse_property_section(
+    el: &NsEl,
+    out: &mut Vec<ShapeProperty>,
+    cells: &mut BTreeMap<String, Cell>,
+    del_all: &mut bool,
+    del_names: &mut HashSet<String>,
+    rep: &mut Report,
+) -> Result<(), VsdxError> {
+    if matches!(el.attr("Del"), Some("1") | Some("true")) {
+        *del_all = true;
+        return Ok(());
+    }
     for row_el in el.children("Row") {
-        if out.len() >= MAX_PROPS_PER_SHAPE {
+        if out.len().saturating_add(del_names.len()) >= MAX_PROPS_PER_SHAPE {
             return Err(VsdxError::Limit("exceeds MAX_PROPS_PER_SHAPE".into()));
         }
+        let raw_name = row_el.attr("N");
         if matches!(row_el.attr("Del"), Some("1") | Some("true")) {
+            if let Some(rn) = raw_name {
+                let clean = truncate_str(rn, MAX_NAME_BYTES.saturating_sub(5));
+                if !clean.is_empty() {
+                    del_names.insert(clean.to_ascii_lowercase());
+                    let key = truncate_str(&format!("Prop.{clean}"), MAX_NAME_BYTES);
+                    if cells.len() < MAX_OPAQUE_CELLS_PER_SHAPE {
+                        cells.insert(key, Cell { del: true, ..Cell::str("") });
+                    }
+                }
+            }
             continue;
         }
         let name = truncate_str(
-            row_el.attr("N").unwrap_or(&format!("Row_{}", out.len() + 1)),
+            raw_name.unwrap_or(&format!("Row_{}", out.len() + 1)),
             MAX_NAME_BYTES,
         );
         let mut prop = ShapeProperty { name, ..Default::default() };
@@ -3246,6 +3412,9 @@ fn parse_property_section(el: &NsEl, out: &mut Vec<ShapeProperty>, rep: &mut Rep
             let Some((n, c)) = parse_cell(c_el, rep)? else {
                 continue;
             };
+            if c.del {
+                continue;
+            }
             match n.as_str() {
                 "Label" => prop.label = truncate_str(&cell_as_string(&c), MAX_NAME_BYTES),
                 "Prompt" => prop.prompt = truncate_str(&cell_as_string(&c), MAX_NAME_BYTES),
@@ -3264,7 +3433,14 @@ fn parse_property_section(el: &NsEl, out: &mut Vec<ShapeProperty>, rep: &mut Rep
                 _ => {}
             }
         }
-        out.push(prop);
+        del_names.remove(&prop.name.to_ascii_lowercase());
+        let prop_key = format!("Prop.{}", prop.name);
+        cells.retain(|k, c| !(c.del && k.eq_ignore_ascii_case(&prop_key)));
+        if let Some(existing) = out.iter_mut().find(|p| p.name.eq_ignore_ascii_case(&prop.name)) {
+            *existing = prop;
+        } else {
+            out.push(prop);
+        }
     }
     Ok(())
 }
@@ -3333,13 +3509,14 @@ fn parse_user_section(el: &NsEl, shape: &mut Shape, rep: &mut Report) -> Result<
         if user_rows.len() >= MAX_PROPS_PER_SHAPE {
             return Err(VsdxError::Limit("User rows exceed MAX_PROPS_PER_SHAPE".into()));
         }
-        if matches!(row_el.attr("Del"), Some("1") | Some("true")) {
-            continue;
-        }
         let Some(rname) = row_el.attr("N") else {
             continue;
         };
         let rname = truncate_str(rname, MAX_NAME_BYTES.saturating_sub(5));
+        if matches!(row_el.attr("Del"), Some("1") | Some("true")) {
+            user_rows.insert(rname, Cell { del: true, ..Cell::str("") });
+            continue;
+        }
         for c_el in row_el.children("Cell") {
             let Some((cn, c)) = parse_cell(c_el, rep)? else {
                 continue;
@@ -3599,10 +3776,243 @@ fn parse_atrium_data_graphic(raw: &str, target: &mut Option<DataGraphic>, rep: &
     }
 }
 
-fn parse_text_element(el: &NsEl, text: &mut ShapeText) -> Result<(), VsdxError> {
+/// Merges a local Visio `<Section N="Geometry">` (with 1-based row `IX`s and optional
+/// `Del="1"` row deletions) against its matching `Master` geometry section so deleted rows
+/// stay deleted while inherited non-deleted rows survive sparse master overrides.
+pub(crate) fn merge_master_geom_rows(
+    gs: &mut GeomSection,
+    master_geom: Option<&GeomSection>,
+    explicit_flags: u8,
+    indexed_rows: Vec<(u32, GeomRow)>,
+    del_row_ixs: &HashSet<u32>,
+) {
+    let has_leading_anchor = indexed_rows.first().is_some_and(|(_, r)| {
+        matches!(
+            r,
+            GeomRow::MoveTo { .. }
+                | GeomRow::RelMoveTo { .. }
+                | GeomRow::Ellipse { .. }
+                | GeomRow::Preset { .. }
+        )
+    });
+    let need_master_merge = master_geom.is_some()
+        && (!del_row_ixs.is_empty() || (indexed_rows.is_empty() || !has_leading_anchor));
+
+    if let Some(mg) = master_geom.filter(|_| need_master_merge) {
+        if (explicit_flags & (1 << 0)) == 0 {
+            gs.no_fill = mg.no_fill;
+        }
+        if (explicit_flags & (1 << 1)) == 0 {
+            gs.no_line = mg.no_line;
+        }
+        if (explicit_flags & (1 << 2)) == 0 {
+            gs.no_show = mg.no_show;
+        }
+        if (explicit_flags & (1 << 3)) == 0 {
+            gs.no_snap = mg.no_snap;
+        }
+        if (explicit_flags & (1 << 4)) == 0 {
+            gs.no_quick_drag = mg.no_quick_drag;
+        }
+        let mut by_ix: BTreeMap<u32, GeomRow> = BTreeMap::new();
+        for (idx, row) in mg.rows.iter().enumerate() {
+            let m_ix = (idx as u32).saturating_add(1);
+            if !del_row_ixs.contains(&m_ix) {
+                by_ix.insert(m_ix, row.clone());
+            }
+        }
+        for (r_ix, row) in indexed_rows {
+            if !del_row_ixs.contains(&r_ix) {
+                by_ix.insert(r_ix, row);
+            }
+        }
+        gs.rows = by_ix.into_values().take(MAX_GEOM_ROWS).collect();
+        if gs.rows.is_empty() && !del_row_ixs.is_empty() {
+            gs.del = true;
+        }
+    } else {
+        gs.rows = indexed_rows.into_iter().map(|(_, r)| r).collect();
+    }
+}
+
+/// Inherits non-deleted `ShapeProperty` entries from `master_shape` into `shape`, honoring
+/// section-level (`del_all`) and row-level (`del_names`) `Del="1"` tombstones so deleted
+/// properties are never resurrected by master inheritance.
+pub(crate) fn inherit_master_properties(
+    master_shape: &Shape,
+    shape: &mut Shape,
+    del_all: bool,
+    del_names: &HashSet<String>,
+    rep: &mut Report,
+) {
+    if master_shape.properties.is_empty() {
+        return;
+    }
+    if del_all {
+        for mp in &master_shape.properties {
+            let clean = truncate_str(&mp.name, MAX_NAME_BYTES.saturating_sub(5));
+            if !clean.is_empty() && shape.cells.len() < MAX_OPAQUE_CELLS_PER_SHAPE {
+                let key = truncate_str(&format!("Prop.{clean}"), MAX_NAME_BYTES);
+                shape
+                    .cells
+                    .entry(key)
+                    .or_insert_with(|| Cell { del: true, ..Cell::str("") });
+            }
+        }
+        return;
+    }
+    for mp in &master_shape.properties {
+        let lower = mp.name.to_ascii_lowercase();
+        if del_names.contains(&lower) {
+            continue;
+        }
+        if let Some(local) = shape
+            .properties
+            .iter_mut()
+            .find(|p| p.name.eq_ignore_ascii_case(&mp.name))
+        {
+            if local.label.is_empty() {
+                local.label = mp.label.clone();
+            }
+            if local.prompt.is_empty() {
+                local.prompt = mp.prompt.clone();
+            }
+            if local.format.is_empty() {
+                local.format = mp.format.clone();
+            }
+            if local.sort_key.is_empty() {
+                local.sort_key = mp.sort_key.clone();
+            }
+        } else if shape.properties.len() < MAX_PROPS_PER_SHAPE {
+            shape.properties.push(mp.clone());
+        } else {
+            rep.note(Kind::Dropped, "inherited Master properties beyond per-shape limit");
+            break;
+        }
+    }
+}
+
+/// Resolves a Visio `<cp IX>` / `<pp IX>` index against the shape's parsed style rows,
+/// defaulting out-of-range hostile indices without panicking.
+pub(crate) fn resolve_text_style_ix(
+    raw_ix: u32,
+    defined_ixs: &[u32],
+    has_master: bool,
+    rep: &mut Report,
+) -> u32 {
+    let fallback = defined_ixs.first().copied().unwrap_or(0);
+    if raw_ix >= MAX_PROPS_PER_SHAPE as u32 {
+        rep.note(Kind::Approximate, "out-of-range Character/Paragraph IX in Visio text defaulted");
+        return fallback;
+    }
+    if !has_master && !defined_ixs.is_empty() && !defined_ixs.contains(&raw_ix) {
+        rep.note(Kind::Approximate, "undefined Character/Paragraph IX in Visio text defaulted");
+        return fallback;
+    }
+    raw_ix
+}
+
+/// Applies Visio `<Section N="Paragraph">` `Bullet` / `BulletStr` markers to each
+/// paragraph's leading run without duplicating existing bullet prefixes.
+pub(crate) fn apply_para_bullets(
+    text: &mut ShapeText,
+    para_bullets: &HashMap<u32, String>,
+    rep: &mut Report,
+) {
     const MAX_TEXT_RUNS: usize = 65_536;
-    let mut cur_cp = 0u32;
-    let mut cur_pp = 0u32;
+    if para_bullets.is_empty() || text.runs.is_empty() {
+        return;
+    }
+    let orig_len = text.runs.len();
+    let mut extra_runs = 0usize;
+    let mut total_bytes: usize = text.runs.iter().map(|r| r.text.len()).sum();
+    let mut out_runs: Vec<TextRun> = Vec::with_capacity(orig_len);
+    let mut at_para_start = true;
+
+    for r in text.runs.drain(..) {
+        if r.field_ix.is_some() {
+            if at_para_start {
+                if let Some(marker) = para_bullets.get(&r.para_ix) {
+                    if !starts_with_bullet(&r.text, marker) {
+                        let prefix = format!("{marker} ");
+                        if total_bytes.saturating_add(prefix.len()) <= MAX_TEXT_PER_SHAPE
+                            && orig_len.saturating_add(extra_runs) < MAX_TEXT_RUNS
+                        {
+                            total_bytes = total_bytes.saturating_add(prefix.len());
+                            extra_runs = extra_runs.saturating_add(1);
+                            out_runs.push(TextRun {
+                                text: prefix,
+                                char_ix: r.char_ix,
+                                para_ix: r.para_ix,
+                                field_ix: None,
+                            });
+                        } else {
+                            rep.note(Kind::Dropped, "bullet marker omitted (text limit reached)");
+                        }
+                    }
+                }
+                at_para_start = false;
+            }
+            out_runs.push(r);
+            continue;
+        }
+
+        let marker_opt = para_bullets.get(&r.para_ix);
+        if marker_opt.is_none() && !r.text.contains('\n') {
+            if !r.text.is_empty() {
+                at_para_start = false;
+            }
+            out_runs.push(r);
+            continue;
+        }
+
+        let mut rebuilt = String::with_capacity(r.text.len());
+        let mut first_seg = true;
+        for seg in r.text.split('\n') {
+            if !first_seg {
+                rebuilt.push('\n');
+                at_para_start = true;
+            }
+            first_seg = false;
+            if at_para_start && !seg.is_empty() {
+                if let Some(marker) = marker_opt {
+                    if !starts_with_bullet(seg, marker) {
+                        let add_len = marker.len().saturating_add(1);
+                        if total_bytes.saturating_add(add_len) <= MAX_TEXT_PER_SHAPE {
+                            rebuilt.push_str(marker);
+                            rebuilt.push(' ');
+                            total_bytes = total_bytes.saturating_add(add_len);
+                        } else {
+                            rep.note(Kind::Dropped, "bullet marker omitted (text limit reached)");
+                        }
+                    }
+                }
+                at_para_start = false;
+            }
+            rebuilt.push_str(seg);
+        }
+        out_runs.push(TextRun {
+            text: rebuilt,
+            char_ix: r.char_ix,
+            para_ix: r.para_ix,
+            field_ix: None,
+        });
+    }
+
+    text.runs = out_runs;
+}
+
+fn parse_text_element(
+    el: &NsEl,
+    text: &mut ShapeText,
+    has_master: bool,
+    rep: &mut Report,
+) -> Result<(), VsdxError> {
+    const MAX_TEXT_RUNS: usize = 65_536;
+    let char_ixs: Vec<u32> = text.char_styles.iter().map(|c| c.ix).collect();
+    let para_ixs: Vec<u32> = text.para_styles.iter().map(|p| p.ix).collect();
+    let mut cur_cp = char_ixs.first().copied().unwrap_or(0);
+    let mut cur_pp = para_ixs.first().copied().unwrap_or(0);
     let mut total_bytes: usize = text.runs.iter().map(|r| r.text.len()).sum();
 
     for node in &el.kids {
@@ -3628,12 +4038,12 @@ fn parse_text_element(el: &NsEl, text: &mut ShapeText) -> Result<(), VsdxError> 
             NsNode::El(child) => match child.local.as_str() {
                 "cp" => {
                     if let Some(ix) = child.attr("IX").and_then(|s| s.parse::<u32>().ok()) {
-                        cur_cp = ix;
+                        cur_cp = resolve_text_style_ix(ix, &char_ixs, has_master, rep);
                     }
                 }
                 "pp" => {
                     if let Some(ix) = child.attr("IX").and_then(|s| s.parse::<u32>().ok()) {
-                        cur_pp = ix;
+                        cur_pp = resolve_text_style_ix(ix, &para_ixs, has_master, rep);
                     }
                 }
                 "tp" => {
@@ -5429,5 +5839,162 @@ mod tests {
         }
         let bomb_pkg = build_pkg(&bomb);
         assert!(matches!(read(&bomb_pkg), Err(VsdxError::Limit(_))), "> MAX_GUIDES_PER_PAGE must be rejected");
+    }
+
+    #[test]
+    fn vsdx_rich_text_bullets_and_hostile_cp_pp_indices() {
+        let mut doc = Diagram::new();
+        let mut s = Shape::new_rect(1, 2.0, 3.0, 4.0, 2.0);
+        s.name = "RichBullets".into();
+        s.text = ShapeText {
+            runs: vec![
+                TextRun { text: "Summary\n".into(), char_ix: 0, para_ix: 0, field_ix: None },
+                TextRun { text: "• Bold ".into(), char_ix: 1, para_ix: 1, field_ix: None },
+                TextRun { text: "Italic\n".into(), char_ix: 2, para_ix: 1, field_ix: None },
+                TextRun { text: "• Underlined".into(), char_ix: 3, para_ix: 1, field_ix: None },
+            ],
+            char_styles: vec![
+                CharStyle { ix: 0, font: "Inter".into(), size_pt: 14.0, color: Color::rgb(0x11, 0x22, 0x33), bold: true, ..Default::default() },
+                CharStyle { ix: 1, font: "Inter".into(), size_pt: 11.0, color: Color::rgb(0xCC, 0x00, 0x00), bold: true, ..Default::default() },
+                CharStyle { ix: 2, font: "Inter".into(), size_pt: 11.0, color: Color::rgb(0x00, 0x44, 0xCC), italic: true, ..Default::default() },
+                CharStyle { ix: 3, font: "Inter".into(), size_pt: 10.0, color: Color::rgb(0x00, 0x66, 0x22), underline: true, ..Default::default() },
+            ],
+            para_styles: vec![
+                ParaStyle { ix: 0, align: HAlign::Center, ..Default::default() },
+                ParaStyle { ix: 1, align: HAlign::Left, indent_left_in: 0.25, ..Default::default() },
+            ],
+            tabs: Vec::new(),
+            fields: Vec::new(),
+            xform: None,
+        };
+        doc.pages[0].add_shape(s);
+
+        let b1 = write(&doc, Vec::new()).expect("write vsdx 1");
+        let arch1 = Archive::open(&b1).expect("open zip 1");
+        let p1_xml = String::from_utf8(arch1.read_name("visio/pages/page1.xml").unwrap().unwrap()).unwrap();
+        assert!(p1_xml.contains(r#"<Cell N="Bullet" V="1"/>"#), "missing Bullet cell: {p1_xml}");
+
+        let (rt1, _) = read(&b1).expect("read vsdx 1");
+        let rs1 = rt1.pages[0].shape(1).expect("shape 1");
+        assert_eq!(rs1.text.plain_string(), "Summary\n• Bold Italic\n• Underlined");
+        assert_eq!(rs1.text.char_styles.len(), 4);
+        assert!(rs1.text.char_styles[1].bold);
+        assert!(rs1.text.char_styles[2].italic);
+        assert!(rs1.text.char_styles[3].underline);
+        assert_eq!(rs1.text.char_styles[1].color, Color::rgb(0xCC, 0x00, 0x00));
+        assert_eq!(rs1.text.para_styles[0].align, HAlign::Center);
+        assert_eq!(rs1.text.para_styles[1].align, HAlign::Left);
+
+        let b2 = write(&rt1, Vec::new()).expect("write vsdx 2");
+        let (rt2, _) = read(&b2).expect("read vsdx 2");
+        let rs2 = rt2.pages[0].shape(1).expect("shape 1 rt2");
+        assert_eq!(rs2.text.plain_string(), "Summary\n• Bold Italic\n• Underlined");
+
+        // Hostile out-of-range <cp IX="999999"/> and <pp IX="999999"/> must not panic.
+        let mut zw = ZipWriter::new(Vec::new());
+        zw.add_stored("[Content_Types].xml", br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#).unwrap();
+        zw.add_stored("_rels/.rels", br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/document" Target="visio/document.xml"/></Relationships>"#).unwrap();
+        zw.add_stored("visio/document.xml", br#"<?xml version="1.0" encoding="UTF-8"?><VisioDocument xmlns="http://schemas.microsoft.com/office/visio/2012/main"/>"#).unwrap();
+        zw.add_stored("visio/_rels/document.xml.rels", br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/pages" Target="pages/pages.xml"/></Relationships>"#).unwrap();
+        zw.add_stored("visio/pages/pages.xml", br#"<?xml version="1.0" encoding="UTF-8"?><Pages xmlns="http://schemas.microsoft.com/office/visio/2012/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><Page ID="1" Name="P1"><Rel r:id="rId1"/></Page></Pages>"#).unwrap();
+        zw.add_stored("visio/pages/_rels/pages.xml.rels", br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/page" Target="page1.xml"/></Relationships>"#).unwrap();
+        zw.add_stored("visio/pages/page1.xml", br#"<?xml version="1.0" encoding="UTF-8"?><PageContents xmlns="http://schemas.microsoft.com/office/visio/2012/main"><Shapes><Shape ID="1"><Section N="Character"><Row IX="0"><Cell N="Style" V="1"/></Row></Section><Section N="Paragraph"><Row IX="0"><Cell N="HorzAlign" V="0"/></Row></Section><Text><pp IX="999999"/><cp IX="999999"/>SafeFallback</Text></Shape></Shapes></PageContents>"#).unwrap();
+        let hostile = zw.finish().unwrap();
+        let (hdoc, hloaded) = read(&hostile).expect("hostile cp/pp must not fail or panic");
+        let hs = hdoc.pages[0].shape(1).expect("hostile shape");
+        assert_eq!(hs.text.plain_string(), "SafeFallback");
+        assert_eq!(hs.text.runs[0].char_ix, 0);
+        assert_eq!(hs.text.runs[0].para_ix, 0);
+        assert!(hloaded.report.lines().iter().any(|l| l.starts_with("approximate\t")));
+    }
+
+    #[test]
+    fn vsdx_master_del_overrides_never_resurrect_geometry_or_properties() {
+        let mut zw = ZipWriter::new(Vec::new());
+        zw.add_stored("[Content_Types].xml", br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#).unwrap();
+        zw.add_stored("_rels/.rels", br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/document" Target="visio/document.xml"/></Relationships>"#).unwrap();
+        zw.add_stored("visio/document.xml", br#"<?xml version="1.0" encoding="UTF-8"?><VisioDocument xmlns="http://schemas.microsoft.com/office/visio/2012/main"/>"#).unwrap();
+        zw.add_stored("visio/_rels/document.xml.rels", br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/masters" Target="masters/masters.xml"/><Relationship Id="rId2" Type="http://schemas.microsoft.com/visio/2010/relationships/pages" Target="pages/pages.xml"/></Relationships>"#).unwrap();
+        zw.add_stored("visio/masters/masters.xml", br#"<?xml version="1.0" encoding="UTF-8"?><Masters xmlns="http://schemas.microsoft.com/office/visio/2012/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><Master ID="1" Name="Card"><Rel r:id="rId1"/></Master></Masters>"#).unwrap();
+        zw.add_stored("visio/masters/_rels/masters.xml.rels", br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/master" Target="master1.xml"/></Relationships>"#).unwrap();
+        zw.add_stored("visio/masters/master1.xml", br#"<?xml version="1.0" encoding="UTF-8"?><MasterContents xmlns="http://schemas.microsoft.com/office/visio/2012/main"><Shapes><Shape ID="1" Name="CardRoot"><Cell N="Width" V="2"/><Cell N="Height" V="1"/><Section N="Geometry" IX="0"><Row T="MoveTo" IX="1"><Cell N="X" V="0"/><Cell N="Y" V="0"/></Row><Row T="LineTo" IX="2"><Cell N="X" V="2"/><Cell N="Y" V="0"/></Row><Row T="LineTo" IX="3"><Cell N="X" V="2"/><Cell N="Y" V="1"/></Row><Row T="LineTo" IX="4"><Cell N="X" V="0"/><Cell N="Y" V="1"/></Row><Row T="LineTo" IX="5"><Cell N="X" V="0"/><Cell N="Y" V="0"/></Row></Section><Section N="Property"><Row N="Foo"><Cell N="Value" V="FromMaster" U="STR"/></Row><Row N="Keep"><Cell N="Value" V="KeptValue" U="STR"/></Row></Section><Section N="User"><Row N="MasterTag"><Cell N="Value" V="secret" U="STR"/></Row></Section></Shape></Shapes></MasterContents>"#).unwrap();
+        zw.add_stored("visio/pages/pages.xml", br#"<?xml version="1.0" encoding="UTF-8"?><Pages xmlns="http://schemas.microsoft.com/office/visio/2012/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><Page ID="1" Name="P1"><Rel r:id="rId1"/></Page></Pages>"#).unwrap();
+        zw.add_stored("visio/pages/_rels/pages.xml.rels", br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/page" Target="page1.xml"/></Relationships>"#).unwrap();
+        zw.add_stored("visio/pages/page1.xml", br#"<?xml version="1.0" encoding="UTF-8"?><PageContents xmlns="http://schemas.microsoft.com/office/visio/2012/main"><Shapes><Shape ID="10" Master="1" Name="DelSec"><Section N="Geometry" IX="0" Del="1"/><Section N="Property"><Row N="Foo" Del="1"/></Section><Section N="User"><Row N="MasterTag" Del="1"/></Section></Shape><Shape ID="11" Master="1" Name="DelRow"><Section N="Geometry" IX="0"><Row T="LineTo" IX="3" Del="1"/></Section></Shape></Shapes></PageContents>"#).unwrap();
+        let pkg = zw.finish().unwrap();
+
+        let (doc, _) = read(&pkg).expect("read master del pkg");
+        let s10 = doc.pages[0].shape(10).expect("shape 10");
+        assert!(officina_diagram::shapesheet::resolve_geoms(&doc, s10, None).is_empty(), "Del=1 Geometry section resurrected");
+        assert!(!s10.properties.iter().any(|p| p.name == "Foo"), "Del=1 Property Foo resurrected");
+        assert!(s10.properties.iter().any(|p| p.name == "Keep" && p.value == "KeptValue"), "non-deleted Master prop Keep missing");
+        assert!(officina_diagram::shapesheet::resolve_cell(&doc, s10, "Prop.Foo", None).is_none());
+        assert!(officina_diagram::shapesheet::resolve_cell(&doc, s10, "User.MasterTag", None).is_none());
+
+        let s11 = doc.pages[0].shape(11).expect("shape 11");
+        let g11 = officina_diagram::shapesheet::resolve_geoms(&doc, s11, None);
+        assert_eq!(g11.len(), 1);
+        assert_eq!(g11[0].rows.len(), 4, "Row IX=3 Del=1 should leave 4 of 5 master rows");
+
+        // Round-trip through vsdx::write -> vsdx::read must preserve all Del=1 tombstones!
+        let rt_bytes = write(&doc, Vec::new()).expect("write rt");
+        let (rt, _) = read(&rt_bytes).expect("read rt");
+        let rs10 = rt.pages[0].shape(10).expect("rt shape 10");
+        assert!(officina_diagram::shapesheet::resolve_geoms(&rt, rs10, None).is_empty());
+        assert!(!rs10.properties.iter().any(|p| p.name == "Foo"));
+        assert!(rs10.properties.iter().any(|p| p.name == "Keep"));
+        assert!(officina_diagram::shapesheet::resolve_cell(&rt, rs10, "User.MasterTag", None).is_none());
+    }
+
+    #[test]
+    fn verifier_w12_regressions_del_bombs_run_cap_bullet_ctrl_and_prop_redef() {
+        // 1. Hostile Del="1" property row bomb (> MAX_PROPS_PER_SHAPE) rejected cleanly.
+        let mut prop_bomb = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><PageContents xmlns="http://schemas.microsoft.com/office/visio/2012/main"><Shapes><Shape ID="1"><Section N="Property">"#,
+        );
+        for i in 0..=(MAX_PROPS_PER_SHAPE) {
+            prop_bomb.push_str(&format!(r#"<Row N="P{i}" Del="1"/>"#));
+        }
+        prop_bomb.push_str("</Section></Shape></Shapes></PageContents>");
+        let mut zw = ZipWriter::new(Vec::new());
+        zw.add_stored("[Content_Types].xml", br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#).unwrap();
+        zw.add_stored("_rels/.rels", br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/document" Target="visio/document.xml"/></Relationships>"#).unwrap();
+        zw.add_stored("visio/document.xml", br#"<?xml version="1.0" encoding="UTF-8"?><VisioDocument xmlns="http://schemas.microsoft.com/office/visio/2012/main"/>"#).unwrap();
+        zw.add_stored("visio/_rels/document.xml.rels", br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/pages" Target="pages/pages.xml"/></Relationships>"#).unwrap();
+        zw.add_stored("visio/pages/pages.xml", br#"<?xml version="1.0" encoding="UTF-8"?><Pages xmlns="http://schemas.microsoft.com/office/visio/2012/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><Page ID="1" Name="P1"><Rel r:id="rId1"/></Page></Pages>"#).unwrap();
+        zw.add_stored("visio/pages/_rels/pages.xml.rels", br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/page" Target="page1.xml"/></Relationships>"#).unwrap();
+        zw.add_stored("visio/pages/page1.xml", prop_bomb.as_bytes()).unwrap();
+        assert!(matches!(read(&zw.finish().unwrap()), Err(VsdxError::Limit(_))));
+
+        // 2. `apply_para_bullets` never exceeds MAX_TEXT_RUNS (65,536) even when starting with a field run.
+        let mut st = ShapeText::default();
+        st.runs.push(TextRun { text: "F".into(), char_ix: 0, para_ix: 0, field_ix: Some(0) });
+        for _ in 1..65_536 {
+            st.runs.push(TextRun { text: "x".into(), char_ix: 0, para_ix: 0, field_ix: None });
+        }
+        let mut rep = Report::default();
+        let bullets = HashMap::from([(0u32, "\u{2022}".to_string())]);
+        apply_para_bullets(&mut st, &bullets, &mut rep);
+        assert_eq!(st.runs.len(), 65_536);
+        assert!(rep.lines().iter().any(|l| l.starts_with("dropped\t")));
+
+        // 3. Control/newline custom bullet char falls back cleanly to Visio bullet code.
+        assert_eq!(visio_bullet_str(1, Some("\x07")).as_deref(), Some("\u{2022}"));
+        assert_eq!(visio_bullet_str(2, Some("\n")).as_deref(), Some("\u{25E6}"));
+
+        // 4. Re-defining a previously Del="1" property clears the stale Prop.<name> tombstone.
+        let redef_page = br#"<?xml version="1.0" encoding="UTF-8"?><PageContents xmlns="http://schemas.microsoft.com/office/visio/2012/main"><Shapes><Shape ID="1"><Section N="Property"><Row N="Foo" Del="1"/><Row N="Foo"><Cell N="Value" V="Restored" U="STR"/></Row></Section></Shape></Shapes></PageContents>"#;
+        let mut zw2 = ZipWriter::new(Vec::new());
+        zw2.add_stored("[Content_Types].xml", br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#).unwrap();
+        zw2.add_stored("_rels/.rels", br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/document" Target="visio/document.xml"/></Relationships>"#).unwrap();
+        zw2.add_stored("visio/document.xml", br#"<?xml version="1.0" encoding="UTF-8"?><VisioDocument xmlns="http://schemas.microsoft.com/office/visio/2012/main"/>"#).unwrap();
+        zw2.add_stored("visio/_rels/document.xml.rels", br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/pages" Target="pages/pages.xml"/></Relationships>"#).unwrap();
+        zw2.add_stored("visio/pages/pages.xml", br#"<?xml version="1.0" encoding="UTF-8"?><Pages xmlns="http://schemas.microsoft.com/office/visio/2012/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><Page ID="1" Name="P1"><Rel r:id="rId1"/></Page></Pages>"#).unwrap();
+        zw2.add_stored("visio/pages/_rels/pages.xml.rels", br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/page" Target="page1.xml"/></Relationships>"#).unwrap();
+        zw2.add_stored("visio/pages/page1.xml", redef_page).unwrap();
+        let (rdoc, _) = read(&zw2.finish().unwrap()).expect("read redef");
+        let rs = rdoc.pages[0].shape(1).expect("shape 1");
+        assert!(rs.properties.iter().any(|p| p.name == "Foo" && p.value == "Restored"));
+        assert!(!rs.cells.contains_key("Prop.Foo"), "stale Prop.Foo tombstone must be cleared");
     }
 }
