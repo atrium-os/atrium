@@ -398,6 +398,10 @@ conditor.mode="gui"
 # Safe Graphics firmware linear framebuffer (EFI GOP / VBE / simplefb)
 atrium_bootfb_load="YES"
 
+# Disable FreeBSD GENERIC's in-tree vtgpu0 so it neither hangs on VirtIO-GPU
+# VMs nor hijacks PCIe 1af4:1050 ahead of Atrium Safe Graphics / trial probe.
+hint.vtgpu.0.disabled="1"
+
 # Core filesystems, zram swap, and TPM 2.0 probe support
 tessera_fs_load="YES"
 nullfs_load="YES"
