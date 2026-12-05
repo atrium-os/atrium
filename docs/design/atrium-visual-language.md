@@ -641,7 +641,8 @@ What a review of Pergola, the Forum shell and arca-ui found against this documen
 | Pergola `TextField` | no edge at all; no caret or selection | ~~§14.2 text field~~ fixed |
 | Pergola hover and press | each widget picks a neighbouring tone (`bg-surface`) | ~~`state-hover` and `state-pressed` overlays~~ fixed |
 | forum-bar, forum-dock | theme from an environment variable; the bar's toggle changes only the bar | ~~§15~~ fixed: every Pergola window, the dock and the overview take frescod's appearance; the bar's switch sets it through forum-wm |
-| forum-shelf | always light | ~~§15~~ fixed (follows through `Window`) |
+| forum-shelf | always light, borderless toasts without urgency chrome | ~~§15~~ fixed (follows through `Window`, `border-default` card frame, urgency-badged Phosphor headers; locked notifications remain redacted) |
+| desktop shell surfaces | mixed ad-hoc chrome (`deep_teal` wallpaper, fixed 60 px dock, tech-blue `#268CFF` compositor ring, `10 px` amber bar block, static Lucide SVG overview) | ~~§4, §14.4, §16, §17~~ fixed (Rev. 3): §4 cool-stone gradient + 64 px grid wallpaper (`pergola::draw_wallpaper`), relative screen-height dock sizing (`8/10/12/15%` via Curia Display & `forum-wm`), Deep Teal `#0A808C` compositor focus ring & `neutral-950` strip (`frescod`), `18×18` deep-teal `forum-bar` mark, live Phosphor `forum-overview` |
 | arca-ui | draws raw RGB, with a blue focus edge and caret (the "tech blue" §1 rejects) | ~~Pergola's token table (arca-ui can depend on the theme module alone)~~ fixed by the Arca thread (c7638ea) |
 | floating surfaces | no shadow op in Fresco | edge only until the op exists (§5) |
 | motion | springs are specified but Pergola has no frame clock, so nothing animates | the frame clock in Pergola's order of work |
@@ -734,4 +735,10 @@ text, `border-control` for control edges); new tokens `accent-mark`, `accent-fil
 and its siblings; the floating shadow waits for a Fresco op; the token table's real path. Render: the rev. 2 control sheet, light
 and dark. Approval: Shankar, 2026-11-06, on the control sheet (which also stands as rev. 1's
 render), with the darker `border-control` edges.
+
+**Rev. 3 — 2026-12-05 — Desktop shell theme unification & relative dock sizing.**
+Trigger: GUI applications adopted `atrium-chrome` and the §4 architectural palette, leaving Forum desktop surfaces behind with fixed dock sizing, `deep_teal` flat backdrops, tech-blue compositor focus ring (`#268CFF`), an amber square in `forum-bar`, and static SVG overview thumbnails.
+Changes: added `pergola::draw_wallpaper` (§4 cool-stone Light/Dark vertical gradient + `64 px` hairline grid) for `forum-dock` and `forum-overview`; added relative percentage-of-screen dock sizing (`Small (8%)`, `Default (10%)`, `Large (12%)`, `XL (15%)`) persisted in `forum-wm`, exposed in Curia Display (`forum-ctl dock-size`), and applied live via `ReserveBottom`; updated `frescod/chrome` `RING_COLOR` from tech-blue to linear Deep Teal (`#0A808C`), `STRIP_COLOR` to `neutral-950` (`#0E1114`), and `TEXT_COLOR` to `neutral-50` (`#FAFBFC`) while preserving Arca gold (`#F2BF33`) and Navigator amber (`#F59E1F`); upgraded `forum-bar` (`18×18` deep-teal mark, hover/press icon pills, semantic app colors), `forum-dock` / `forum-shelf` (`1 px` `border_default`, `radius::TILE` / `radius::MD`, Phosphor icons), and `forum-overview` (live interactive Pergola window switcher with Phosphor glyphs).
+Verified: host unit suites plus 8-check headless split-mode Vaahana arm64 gate (`scripts/forum-desktop-theme-vm-check.sh`) with visual inspection across Light, Dark, and `XL (15%)` dock renders.
+
 

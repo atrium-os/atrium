@@ -25,7 +25,7 @@ use lyra_protocol::wire::{action, FromControl, FromMedia, MediaAction, NowPlayin
 use fresco_protocol::{WindowHints, WmRole};
 use pergola::geom::{Axis, Rect};
 use pergola::reactive::Mutable;
-use pergola::theme::{shell, type_size, Mode, Semantic, Weight};
+use pergola::theme::{radius, shell, stroke, type_size, Mode, Semantic, Weight};
 use pergola::widgets::phosphor;
 use pergola::widgets::popup::{MenuButton, MenuItem, MenuState, PanelButton, PANEL_PADDING};
 use pergola::widgets::{RadioGroup, Slider, Toggle};
@@ -40,10 +40,9 @@ use pergola::{
 #[derive(Clone, PartialEq)]
 struct ChipData {
     surface_id: u32,
+    owner: String,
     glyph: char,
-    tint: Color,
-    /// Engine-state dot: accent = deadline lane, info = best-effort,
-    /// tertiary = gated/stashed.
+    /// Engine-state dot: accent_mark = deadline lane, info_fg = best-effort.
     state: StateKind,
     focused: bool,
 }
@@ -54,17 +53,36 @@ enum StateKind {
     BestEffort,
 }
 
-fn app_identity(owner: &str) -> (char, &'static str) {
-    if owner.contains("edit") {
-        (phosphor::CODE, "#47617A")
-    } else if owner.contains("stoa") || owner.contains("term") {
-        (phosphor::TERMINAL_WINDOW, "#3E6B54")
-    } else if owner.contains("file") {
-        (phosphor::FILES, "#8A6A33")
-    } else if owner.contains("nav") {
-        (phosphor::COMPASS, "#64517A")
+fn app_identity(owner: &str, t: Semantic) -> (char, Color) {
+    let o = owner.to_ascii_lowercase();
+    if o.contains("edit") || o.contains("artifex") {
+        (phosphor::CODE, t.info_fg())
+    } else if o.contains("stoa") || o.contains("term") {
+        (phosphor::TERMINAL_WINDOW, t.success_fg())
+    } else if o.contains("file") || o.contains("scrinium") {
+        (phosphor::FILES, t.accent_fg())
+    } else if o.contains("nav") || o.contains("brows") {
+        (phosphor::COMPASS, t.brand_fg())
+    } else if o.contains("mail") {
+        (phosphor::ENVELOPE, t.info_fg())
+    } else if o.contains("cal") || o.contains("fasti") {
+        (phosphor::CALENDAR, t.danger_fg())
+    } else if o.contains("pdf") {
+        (phosphor::FILE_PDF, t.danger_fg())
+    } else if o.contains("write") {
+        (phosphor::FILE_TEXT, t.brand_fg())
+    } else if o.contains("sheet") {
+        (phosphor::TABLE, t.success_fg())
+    } else if o.contains("slide") {
+        (phosphor::PRESENTATION, t.warning_fg())
+    } else if o.contains("diag") {
+        (phosphor::PRESENTATION_CHART, t.brand_fg())
+    } else if o.contains("media") || o.contains("player") {
+        (phosphor::FILM_STRIP, t.accent_fg())
+    } else if o.contains("curia") || o.contains("setting") {
+        (phosphor::GEAR, t.text_secondary())
     } else {
-        (phosphor::SQUARES_FOUR, "#5A636C")
+        (phosphor::SQUARES_FOUR, t.text_secondary())
     }
 }
 
@@ -372,9 +390,9 @@ impl BarView {
         let glyph = |g: char, sz: f32| text_w(&g.to_string(), font::ICONS, sz, Weight::Regular);
         let trig = trigger_w();
         let (gap, row_gap) = (16.0, 14.0);
-        // Padding, the brand's mark, the divider, the spacers either side
+        // Padding, the architectural brand mark (18 pt), the divider, the spacers either side
         // of the space, the right row and the clock, and a little slack.
-        let mut base = 2.0 * 14.0 + 10.0 + (gap + 1.0) + 3.0 * gap + 2.0 * gap + 8.0;
+        let mut base = 2.0 * 14.0 + 18.0 + (gap + 1.0) + 3.0 * gap + 2.0 * gap + 8.0;
         let (ws_name, ws_hash) = self.space.get_cloned();
         base += 2.0 * 10.0 + glyph(phosphor::STACK_SIMPLE, 13.0) + 7.0 + text_w(&ws_name, font::MONO, type_size::XS, Weight::Regular)
             + 7.0 + text_w(&format!("#{ws_hash}"), font::MONO, type_size::XS, Weight::Regular);
@@ -394,7 +412,7 @@ impl BarView {
         base += time;
         let chips = self.chips.get_cloned();
         let chip_w: f32 = chips.iter().map(|c| 2.0 * 9.0 + glyph(c.glyph, 14.0) + 6.0 + 5.0).sum::<f32>() + 4.0 * (chips.len().max(1) - 1) as f32;
-        let one = |g: char| row_gap + glyph(g, 15.0);
+        let one = |g: char| row_gap + glyph(g, 15.0).max(22.0);
         let optional = [
             gap + text_w(SESSION_LINE, font::MONO, type_size::XS, Weight::Regular),
             now_line,
@@ -410,20 +428,29 @@ impl BarView {
     }
 }
 
-/// A right-row icon: Phosphor glyph, hover → accent. A no-op click
-/// handler keeps un-wired icons hover-reactive like the design.
+/// A right-row icon: Phosphor glyph centered inside a 22×22 hover/press pill.
 fn icon_glyph(ctx: &mut Ctx, glyph: char, on_click: Option<Box<dyn Fn() + 'static>>) {
     let t = ctx.theme;
-    let id = Glyph::new(glyph).size(15.0).color(t.text_secondary()).emit(ctx);
-    if ctx.is_hovered(id) {
-        if let Some(Node::Text { style, .. }) = ctx.tree.get_mut(id) {
-            style.color = t.accent_fg();
+    let id = ctx.push(Node::Rect { rect: Rect::new(0.0, 0.0, 22.0, 22.0), fill: Color::TRANSPARENT, radius: radius::SM });
+    ctx.set_flex(id, FlexStyle {
+        align: pergola::Align::Center,
+        justify: pergola::Justify::Center,
+        ..FlexStyle::default()
+    });
+    let hovered = ctx.is_hovered(id);
+    let pressed = ctx.is_pressed(id);
+    if pressed || hovered {
+        if let Some(Node::Rect { fill, .. }) = ctx.tree.get_mut(id) {
+            *fill = if pressed { t.state_pressed() } else { t.state_hover() };
         }
     }
+    let ink = if hovered || pressed { t.accent_fg() } else { t.text_secondary() };
+    Glyph::new(glyph).size(15.0).color(ink).emit(ctx);
     match on_click {
         Some(f) => ctx.on_click(id, move || f()),
         None => ctx.on_click(id, || {}),
     }
+    ctx.pop();
 }
 
 impl View for BarView {
@@ -452,14 +479,36 @@ impl View for BarView {
             ..FlexStyle::default()
         });
 
-        // Brand: 10px amber square + `atrium` in Mono 600.
+        // Brand: 18px architectural deep-teal emblem + `atrium` in Mono 600.
         let brand = ctx.push(Node::hstack(Rect::ZERO_SIZED, 8.0));
         ctx.set_flex(brand, FlexStyle { align: pergola::Align::Center, ..FlexStyle::default() });
-        ctx.add(Node::Rect {
-            rect: Rect::new(0.0, 0.0, 10.0, 10.0),
-            fill: t.accent_fg(),
-            radius: 2.0,
+        let mark = ctx.push(Node::Rect {
+            rect: Rect::new(0.0, 0.0, 18.0, 18.0),
+            fill: t.brand_border(),
+            radius: radius::XS,
         });
+        ctx.set_flex(mark, FlexStyle {
+            padding: stroke::DEFAULT,
+            align: pergola::Align::Center,
+            ..FlexStyle::default()
+        });
+        let inner = ctx.push(Node::Rect {
+            rect: Rect::new(0.0, 0.0, 16.0, 16.0),
+            fill: t.brand_bg(),
+            radius: (radius::XS - stroke::DEFAULT).max(0.0),
+        });
+        ctx.set_flex(inner, FlexStyle {
+            padding_x: Some(3.0),
+            align: pergola::Align::Center,
+            ..FlexStyle::default()
+        });
+        ctx.add(Node::Rect {
+            rect: Rect::new(0.0, 0.0, 2.0, 10.0),
+            fill: t.brand_fg(),
+            radius: 1.0,
+        });
+        ctx.pop();
+        ctx.pop();
         if !gone(Shed::BrandWord) {
             Label::new("atrium")
                 .mono()
@@ -474,7 +523,7 @@ impl View for BarView {
             Label::new(SESSION_LINE)
                 .mono()
                 .size(type_size::XS)
-                .color(t.text_tertiary())
+                .color(t.text_secondary())
                 .emit(ctx);
         }
 
@@ -486,10 +535,10 @@ impl View for BarView {
         let chips = if gone(Shed::Surfaces) { Vec::new() } else { self.chips.get_cloned() };
         for chip in chips {
             let glyph = chip.glyph;
-            let tint = chip.tint;
+            let (_, tint) = app_identity(&chip.owner, t);
             let dot = match chip.state {
-                StateKind::Deadline => t.accent_fg(),
-                StateKind::BestEffort => pergola::theme::palette::info_500(),
+                StateKind::Deadline => t.accent_mark(),
+                StateKind::BestEffort => t.info_fg(),
             };
             let sid = chip.surface_id;
             Chip::new(
@@ -522,7 +571,7 @@ impl View for BarView {
                 Label::new(format!("#{ws_hash}"))
                     .mono()
                     .size(type_size::XS)
-                    .color(t.text_tertiary())
+                    .color(t.text_secondary())
                     .emit(ctx);
             }),
         )
@@ -592,7 +641,7 @@ impl View for BarView {
                     let name = short_app_name(&s.item.app_id).to_string();
                     let button = PanelButton::new(label, s.open.clone(), size, move |ctx: &mut Ctx, inner: Rect| {
                         let t = ctx.theme;
-                        status_panel::text_at(ctx, &name, inner.x(), inner.y(), inner.w(), type_size::XS, Weight::Semibold, false, t.text_tertiary());
+                        status_panel::text_at(ctx, &name, inner.x(), inner.y(), inner.w(), type_size::XS, Weight::Semibold, false, t.text_secondary());
                         let (pieces, _) = status_panel::laid_out(&panel, inner.x(), inner.y() + STATUS_PANEL_HEAD, inner.w());
                         status_panel::draw(ctx, &pieces, &controls, &sink);
                     })
@@ -818,7 +867,7 @@ impl View for BarView {
                     .render(ctx);
                 y += em(36.0);
                 if !names.is_empty() {
-                    Label::new("Output").size(type_size::XS).color(t.text_tertiary()).at(inner.x(), y).emit(ctx);
+                    Label::new("Output").size(type_size::XS).color(t.text_secondary()).at(inner.x(), y).emit(ctx);
                     let ids = ids.clone();
                     RadioGroup::new(output.clone(), names.clone())
                         .at(inner.x(), y + em(24.0))
@@ -845,16 +894,7 @@ impl View for BarView {
             icon_glyph(ctx, theme_glyph, Some(Box::new(move || dark.set(Some(!now_dark)))));
         }
         if !gone(Shed::Idle) {
-            // Bell with the amber badge dot pinned to its top-right corner.
-            let bell = ctx.push(Node::hstack(Rect::ZERO_SIZED, 0.0));
-            ctx.set_flex(bell, FlexStyle { align: pergola::Align::Center, ..FlexStyle::default() });
             icon_glyph(ctx, phosphor::BELL, None);
-            let badge = Dot::new(6.0, t.accent_fg()).emit(ctx);
-            ctx.set_flex(badge, FlexStyle {
-                absolute_inset: Some([None, Some(-1.0), Some(-2.0), None]),
-                ..FlexStyle::default()
-            });
-            ctx.pop();
         }
         // Lock the screen (lock-screen.md §2): ostiarius locks, frescod
         // hides the session, the lock screen comes up.
@@ -891,7 +931,7 @@ impl View for BarView {
             Label::new(self.date.get_cloned())
                 .mono()
                 .size(type_size::XXS)
-                .color(t.text_tertiary())
+                .color(t.text_secondary())
                 .emit(ctx);
         }
         ctx.pop();
@@ -916,11 +956,11 @@ fn poll_status() -> (Vec<ChipData>, (String, String)) {
             .iter()
             .filter(|s| matches!(s.role, WmRole::Document | WmRole::Panel))
             .map(|s| {
-                let (glyph, tint) = app_identity(&s.owner_app);
+                let (glyph, _) = app_identity(&s.owner_app, Semantic::LIGHT);
                 ChipData {
                     surface_id: s.surface_id,
+                    owner: s.owner_app.clone(),
                     glyph,
-                    tint: Color::from_hex(tint),
                     state: if s.surface_id == focus {
                         StateKind::Deadline
                     } else {
@@ -938,11 +978,11 @@ fn poll_status() -> (Vec<ChipData>, (String, String)) {
         .iter()
         .enumerate()
         .map(|(i, (app, focused))| {
-            let (glyph, tint) = app_identity(app);
+            let (glyph, _) = app_identity(app, Semantic::LIGHT);
             ChipData {
                 surface_id: i as u32,
+                owner: (*app).into(),
                 glyph,
-                tint: Color::from_hex(tint),
                 state: if *focused { StateKind::Deadline } else { StateKind::BestEffort },
                 focused: *focused,
             }

@@ -564,6 +564,8 @@ pub mod displays {
         pub bar_pt: u32,
         /// The system text size the user set (thousandths; 0 = 100%).
         pub text_size_milli: u32,
+        /// Relative dock height as a percentage of screen height (`0` = default 10%).
+        pub dock_size_pct: u32,
     }
 
     /// The set a list of monitors makes, as `sets` keys it: every monitor
@@ -683,6 +685,9 @@ pub mod displays {
             if self.text_size_milli != 0 {
                 lines.push(format!("textsize {}", self.text_size_milli));
             }
+            if self.dock_size_pct != 0 {
+                lines.push(format!("docksize {}", self.dock_size_pct));
+            }
             let mut t = String::from("# forum-wm: where each set of monitors sat, monitor UI sizes, span groups\n");
             for l in lines {
                 t.push_str(&l);
@@ -718,6 +723,13 @@ pub mod displays {
                         if let Ok(t) = w[1].parse::<u32>() {
                             if fresco_protocol::TEXT_SIZES.contains(&t) {
                                 m.text_size_milli = t;
+                            }
+                        }
+                    }
+                    Some(&"docksize") if w.len() == 2 => {
+                        if let Ok(pct) = w[1].parse::<u32>() {
+                            if forum_ctl::DOCK_SIZE_PERCENTS.contains(&pct) {
+                                m.dock_size_pct = pct;
                             }
                         }
                     }
@@ -1432,6 +1444,29 @@ pub mod daemon {
             Ok(())
         }
 
+        /// Active relative dock height percentage (`8 | 10 | 12 | 15`).
+        pub fn dock_size_pct(&self) -> u32 {
+            let pct = self.displays.dock_size_pct;
+            if forum_ctl::DOCK_SIZE_PERCENTS.contains(&pct) {
+                pct
+            } else {
+                forum_ctl::DOCK_SIZE_DEFAULT_PCT
+            }
+        }
+
+        /// Set relative dock height percentage (`DOCK_SIZE_PERCENTS`; 0/10 = default).
+        pub fn set_dock_size_pct(&mut self, pct: u32) -> io::Result<()> {
+            if !forum_ctl::DOCK_SIZE_PERCENTS.contains(&pct) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a dock size percentage"));
+            }
+            let stored = if pct == forum_ctl::DOCK_SIZE_DEFAULT_PCT { 0 } else { pct };
+            if self.displays.dock_size_pct != stored {
+                self.displays.dock_size_pct = stored;
+                self.save_displays();
+            }
+            Ok(())
+        }
+
         /// The dock reported how tall it draws (`Intent::ReserveBottom`, in
         /// points): keep that much free at the bottom of the main monitor and
         /// re-lay out. Clamped to `forum_ctl::MAX_RESERVE_PT`.
@@ -2066,6 +2101,11 @@ pub mod control {
                 Err(e) => Reply::Err { message: e.to_string() },
             },
             Intent::SetTextSize { text_size_milli } => match wm.set_text_size(conn, text_size_milli) {
+                Ok(()) => Reply::Ack,
+                Err(e) => Reply::Err { message: e.to_string() },
+            },
+            Intent::GetDockSize => Reply::DockSize { pct: wm.dock_size_pct() },
+            Intent::SetDockSize { pct } => match wm.set_dock_size_pct(pct) {
                 Ok(()) => Reply::Ack,
                 Err(e) => Reply::Err { message: e.to_string() },
             },
@@ -3294,6 +3334,21 @@ mod tests {
         assert_eq!(conn.appearance.map(|a| a.scheme), Some(fresco_protocol::APPEARANCE_DARK));
         handle_intent(&mut wm, &mut conn, Intent::SetAppearance { dark: false });
         assert_eq!(conn.appearance.map(|a| a.scheme), Some(fresco_protocol::APPEARANCE_LIGHT));
+    }
+
+    #[test]
+    fn dock_size_percent_validates_remembers_and_round_trips() {
+        let mut wm = Wm::new(screen());
+        let mut conn = MockConn::default();
+        assert_eq!(handle_intent(&mut wm, &mut conn, Intent::GetDockSize), Reply::DockSize { pct: 10 });
+        assert!(matches!(handle_intent(&mut wm, &mut conn, Intent::SetDockSize { pct: 99 }), Reply::Err { .. }));
+        assert_eq!(handle_intent(&mut wm, &mut conn, Intent::SetDockSize { pct: 15 }), Reply::Ack);
+        assert_eq!(handle_intent(&mut wm, &mut conn, Intent::GetDockSize), Reply::DockSize { pct: 15 });
+        let parsed = crate::displays::DisplayMemory::from_text(&wm.displays.to_text());
+        assert_eq!(parsed.dock_size_pct, 15);
+        assert_eq!(handle_intent(&mut wm, &mut conn, Intent::SetDockSize { pct: 10 }), Reply::Ack);
+        assert_eq!(wm.displays.dock_size_pct, 0);
+        assert_eq!(handle_intent(&mut wm, &mut conn, Intent::GetDockSize), Reply::DockSize { pct: 10 });
     }
 
 #[cfg(test)]

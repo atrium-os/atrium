@@ -12,9 +12,9 @@ use std::rc::Rc;
 use pergola::geom::Rect;
 use pergola::node::Node;
 use pergola::text_edit::TextEdit;
-use pergola::theme::{font, radius, type_size, Weight};
+use pergola::theme::{font, radius, stroke, type_size, Weight};
 use pergola::view::{Ctx, View};
-use pergola::widgets::{Glyph, TextField};
+use pergola::widgets::{phosphor, Glyph, TextField};
 use pergola::{Color, Mutable, NodeId, TextStyle};
 
 use crate::apps::{filter, Grid};
@@ -43,11 +43,6 @@ pub fn grid_gap() -> f32 { em(28.0) }
 pub fn foot_h() -> f32 { em(56.0) }
 /// Never more columns than this, however wide the screen.
 pub const MAX_COLS: usize = 8;
-
-const PUSH_PIN: char = '\u{e3e2}';
-const PUSH_PIN_SLASH: char = '\u{e3e4}';
-const MAGNIFYING_GLASS: char = '\u{e30c}';
-const TERMINAL_WINDOW: char = '\u{eae8}';
 
 /// What the person asked for; the loop carries it out.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,6 +185,7 @@ fn rect(ctx: &mut Ctx, r: Rect, fill: Color, radius: f32) -> NodeId {
 
 /// The icon of `app` on a `p`-sized plate at (`x`, `y`).
 pub fn draw_icon(ctx: &mut Ctx, app: &AppEntry, x: f32, y: f32, p: f32, plate: Color, ink: Color) {
+    let t = ctx.theme;
     // The app's own icon fills its plate's square: it is the whole tile.
     if let Some(v) = &app.vector {
         for f in v.placed(x, y, p) {
@@ -199,16 +195,17 @@ pub fn draw_icon(ctx: &mut Ctx, app: &AppEntry, x: f32, y: f32, p: f32, plate: C
     }
     match icons::for_app(&app.id, &app.name, app.icon.as_deref()) {
         AppIcon::Glyph(g) => {
-            rect(ctx, Rect::new(x, y, p, p), plate, radius::LG);
+            rect(ctx, Rect::new(x, y, p, p), t.border_default(), radius::TILE);
+            rect(ctx, Rect::new(x + stroke::DEFAULT, y + stroke::DEFAULT, p - 2.0 * stroke::DEFAULT, p - 2.0 * stroke::DEFAULT), plate, (radius::TILE - stroke::DEFAULT).max(0.0));
             let gs = em(GLYPH_PT);
             Glyph::new(g).size(GLYPH_PT).color(ink).at(x + (p - gs) / 2.0, y + (p - gs) / 2.0).emit(ctx);
         }
         AppIcon::Letter(l, c) => {
-            rect(ctx, Rect::new(x, y, p, p), c, radius::LG);
+            rect(ctx, Rect::new(x, y, p, p), c, radius::TILE);
             let s = l.to_string();
             let size = type_size::XL;
             let tw = width(&s, size, Weight::Semibold);
-            text(ctx, x + (p - tw) / 2.0, y + p / 2.0, &s, size, Weight::Semibold, Color::rgba(1.0, 1.0, 1.0, 1.0));
+            text(ctx, x + (p - tw) / 2.0, y + p / 2.0, &s, size, Weight::Semibold, t.text_on_accent());
         }
     }
 }
@@ -244,7 +241,7 @@ impl View for AppsView {
         if self.query.get_cloned().text().is_empty() {
             // A magnifier at the field's right end (pt: a glyph).
             let gs = em(16.0);
-            Glyph::new(MAGNIFYING_GLASS).size(16.0).color(t.text_tertiary()).at(f.x() + f.w() - gs - em(10.0), f.y() + (f.h() - gs) / 2.0).emit(ctx);
+            Glyph::new(phosphor::MAGNIFYING_GLASS).size(16.0).color(t.text_tertiary()).at(f.x() + f.w() - gs - em(10.0), f.y() + (f.h() - gs) / 2.0).emit(ctx);
         }
 
         if m.is_empty() {
@@ -265,7 +262,7 @@ impl View for AppsView {
             let fill = if ctx.is_pressed(id) {
                 t.state_pressed()
             } else if selected {
-                t.selection_idle()
+                t.selection_bg()
             } else if hovered {
                 t.state_hover()
             } else {
@@ -320,7 +317,7 @@ impl View for AppsView {
                     }
                 }
                 let gs = em(16.0);
-                let g = if pinned { PUSH_PIN_SLASH } else { PUSH_PIN };
+                let g = if pinned { phosphor::PUSH_PIN_SLASH } else { phosphor::PUSH_PIN };
                 Glyph::new(g).size(16.0).color(if pinned { t.accent_fg() } else { t.text_secondary() }).at(br.x() + (b - gs) / 2.0, br.y() + (b - gs) / 2.0).emit(ctx);
                 ctx.on_click(pin, self.act(Action::TogglePin(app.id.clone())));
                 ctx.tooltip(pin, if pinned { "Remove from Dock" } else { "Keep in Dock" });
@@ -342,7 +339,7 @@ impl View for AppsView {
                         }
                     }
                     let gs = em(16.0);
-                    Glyph::new(TERMINAL_WINDOW).size(16.0).color(t.text_secondary()).at(tr.x() + (b - gs) / 2.0, tr.y() + (b - gs) / 2.0).emit(ctx);
+                    Glyph::new(phosphor::TERMINAL_WINDOW).size(16.0).color(t.text_secondary()).at(tr.x() + (b - gs) / 2.0, tr.y() + (b - gs) / 2.0).emit(ctx);
                     let (q, id) = (self.actions.clone(), app.id.clone());
                     // The press that clicked it is the proof portcullisd spends.
                     ctx.on_click(term, move || {

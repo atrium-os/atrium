@@ -1,9 +1,11 @@
-//! The dock row (docs/spec/forum.md §6.1): the wallpaper, and centred at the
-//! bottom a panel holding the Applications button, the pinned apps, and the
-//! running apps that are not pinned. A running app has a dot under it.
+//! The dock row (docs/spec/forum.md §6.1): the §4 architectural wallpaper,
+//! and centred at the bottom a bordered floating panel holding the
+//! Applications button, the pinned apps, and the running apps that are not
+//! pinned. A running app has an accent indicator dot under it.
 //!
-//! Sizes are `em` (they grow with the text size, as the bar's do); the dock
-//! tells forum-wm how tall it draws ([`reserve_pt`]) whenever that changes.
+//! Tile sizing scales relative to the display's height (default `10%`,
+//! user-configurable in Settings via `forum-ctl`) and respects the system text
+//! scale; the dock tells `forum-wm` how tall it draws (`reserve_pt_for`).
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -11,10 +13,10 @@ use std::rc::Rc;
 
 use pergola::geom::Rect;
 use pergola::node::Node;
-use pergola::theme::{palette, radius};
+use pergola::theme::{radius, stroke};
 use pergola::view::{Ctx, View};
-use pergola::widgets::Glyph;
-use pergola::{Color, Mutable};
+use pergola::widgets::{phosphor, Glyph};
+use pergola::{draw_wallpaper, Color, Mutable};
 
 use crate::apps_view::draw_icon;
 use crate::pins::Pins;
@@ -26,21 +28,55 @@ fn em(pt: f32) -> f32 {
     pergola::theme::size::em(pt)
 }
 
-/// A tile, the gap between tiles, the panel's padding, and the gap from the
-/// panel to the screen's bottom, at 100% text (resolution-independence.md §7.2).
-pub const TILE: f32 = 60.0;
-pub const GAP: f32 = 16.0;
-pub const PAD: f32 = 16.0;
-pub const MARGIN: f32 = 28.0;
-/// The glyph on a tile, in points.
-pub const GLYPH_PT: f32 = 28.0;
+/// Legacy baseline constants at 100% text / default metrics.
+pub const TILE: f32 = 44.0;
+pub const GAP: f32 = 11.0;
+pub const PAD: f32 = 9.0;
+pub const MARGIN: f32 = 11.0;
+pub const GLYPH_PT: f32 = 21.0;
 
-const SQUARES_FOUR: char = '\u{e464}';
+/// Relative dock geometry computed from screen height (in pt) and user
+/// percentage setting (`forum_ctl::DOCK_SIZE_PERCENTS`, default `10%`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DockMetrics {
+    pub tile: f32,
+    pub gap: f32,
+    pub pad: f32,
+    pub margin: f32,
+    pub glyph_pt: f32,
+    pub reserve_pt: u32,
+}
 
-/// How tall the dock draws from the bottom of the screen, in points, at the
-/// current text size: what it asks forum-wm to keep free.
+pub fn normalize_dock_pct(pct: u32) -> u32 {
+    if forum_ctl::DOCK_SIZE_PERCENTS.contains(&pct) {
+        pct
+    } else {
+        forum_ctl::DOCK_SIZE_DEFAULT_PCT
+    }
+}
+
+pub fn metrics(screen_h: f32, dock_size_pct: u32) -> DockMetrics {
+    let pct = normalize_dock_pct(dock_size_pct);
+    let h = if screen_h.is_finite() && screen_h > 0.0 { screen_h } else { 720.0 };
+    let target = (h * pct as f32 / 100.0).max(em(58.0));
+    let tile = (target / 1.64).clamp(em(36.0), em(80.0)).round();
+    let pad = (tile * 0.20).clamp(em(8.0), em(14.0)).round();
+    let margin = (tile * 0.24).clamp(em(10.0), em(18.0)).round();
+    let gap = (tile * 0.24).clamp(em(10.0), em(16.0)).round();
+    let text_scale = pergola::text::text_scale().max(0.5);
+    let glyph_pt = (tile * 0.48 / text_scale).clamp(18.0, 36.0).round();
+    let reserve_pt = ((tile + 2.0 * pad + margin).ceil() as u32).min(forum_ctl::MAX_RESERVE_PT);
+    DockMetrics { tile, gap, pad, margin, glyph_pt, reserve_pt }
+}
+
+/// How tall the dock draws from the bottom of a `screen_h` display at `pct`.
+pub fn reserve_pt_for(screen_h: f32, dock_size_pct: u32) -> u32 {
+    metrics(screen_h, dock_size_pct).reserve_pt
+}
+
+/// Default dock reserve height (10% of 720 pt baseline).
 pub fn reserve_pt() -> u32 {
-    em(PAD * 2.0 + TILE + MARGIN).ceil() as u32
+    reserve_pt_for(720.0, forum_ctl::DOCK_SIZE_DEFAULT_PCT)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,7 +88,7 @@ pub enum DockAction {
 }
 
 /// What the dock shows.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct DockState {
     /// The listed apps (`apps::listed`).
     pub apps: Vec<AppEntry>,
@@ -61,6 +97,20 @@ pub struct DockState {
     pub running: HashSet<u32>,
     /// The Applications view is up: its button is lit.
     pub apps_open: bool,
+    /// User-chosen dock height as percentage of screen height (`8 | 10 | 12 | 15`).
+    pub dock_size_pct: u32,
+}
+
+impl Default for DockState {
+    fn default() -> Self {
+        Self {
+            apps: Vec::new(),
+            pins: Pins::default(),
+            running: HashSet::new(),
+            apps_open: false,
+            dock_size_pct: forum_ctl::DOCK_SIZE_DEFAULT_PCT,
+        }
+    }
 }
 
 /// One entry in the row.
@@ -107,20 +157,21 @@ impl DockState {
     }
 }
 
-/// Width of an item in the row (points, at the current text size).
-fn item_w(i: &Item) -> f32 {
+/// Width of an item in the row at `m`.
+fn item_w(i: &Item, m: DockMetrics) -> f32 {
     match i {
-        Item::Divider => em(1.0),
-        _ => em(TILE),
+        Item::Divider => stroke::DEFAULT,
+        _ => m.tile,
     }
 }
 
-/// The panel's rect for `items` on a `w` x `h` window.
-pub fn panel(items: &[Item], w: f32, h: f32) -> Rect {
-    let inner: f32 = items.iter().map(item_w).sum::<f32>() + em(GAP) * (items.len().saturating_sub(1)) as f32;
-    let pw = em(PAD) * 2.0 + inner;
-    let ph = em(PAD) * 2.0 + em(TILE);
-    Rect::new((w - pw) / 2.0, h - ph - em(MARGIN), pw, ph)
+/// The panel's rect for `items` on a `w` x `h` window at `dock_size_pct`.
+pub fn panel(items: &[Item], w: f32, h: f32, dock_size_pct: u32) -> Rect {
+    let m = metrics(h, dock_size_pct);
+    let inner: f32 = items.iter().map(|i| item_w(i, m)).sum::<f32>() + m.gap * (items.len().saturating_sub(1)) as f32;
+    let pw = m.pad * 2.0 + inner;
+    let ph = m.pad * 2.0 + m.tile;
+    Rect::new((w - pw) / 2.0, h - ph - m.margin, pw, ph)
 }
 
 pub struct DockView {
@@ -141,54 +192,93 @@ impl View for DockView {
         let t = ctx.theme;
         let (w, h) = self.size.get();
         let s = self.state.get_cloned();
-        // Desktop wallpaper.
-        ctx.push(Node::Rect { rect: Rect::new(0.0, 0.0, w, h), fill: palette::deep_teal(), radius: 0.0 });
+
+        // §4 architectural cool-stone wallpaper + 64 px grid (flips Light/Dark).
+        let wp = ctx.push(Node::Rect { rect: Rect::new(0.0, 0.0, w, h), fill: Color::TRANSPARENT, radius: 0.0 });
+        draw_wallpaper(ctx, w, h);
 
         let items = s.items();
-        let p = panel(&items, w, h);
-        ctx.add(Node::Rect { rect: p, fill: t.bg_elevated(), radius: radius::LG });
+        let m = metrics(h, s.dock_size_pct);
+        let p = panel(&items, w, h, s.dock_size_pct);
+        // Floating dock container: 1 px border_default + bg_elevated fill (§5).
+        ctx.add(Node::Rect { rect: p, fill: t.border_default(), radius: radius::LG });
+        ctx.add(Node::Rect {
+            rect: Rect::new(
+                p.x() + stroke::DEFAULT,
+                p.y() + stroke::DEFAULT,
+                (p.w() - 2.0 * stroke::DEFAULT).max(0.0),
+                (p.h() - 2.0 * stroke::DEFAULT).max(0.0),
+            ),
+            fill: t.bg_elevated(),
+            radius: (radius::LG - stroke::DEFAULT).max(0.0),
+        });
 
-        let tile = em(TILE);
-        let mut x = p.x() + em(PAD);
-        let y = p.y() + em(PAD);
+        let tile = m.tile;
+        let gs = em(m.glyph_pt);
+        let mut x = p.x() + m.pad;
+        let y = p.y() + m.pad;
         for (k, it) in items.iter().enumerate() {
             match it {
                 Item::Divider => {
-                    ctx.add(Node::Rect { rect: Rect::new(x, y + em(8.0), em(1.0), tile - em(16.0)), fill: t.border_default(), radius: 0.0 });
+                    ctx.add(Node::Rect {
+                        rect: Rect::new(x, y + (tile * 0.16).round(), stroke::DEFAULT, tile - (tile * 0.32).round()),
+                        fill: t.border_default(),
+                        radius: 0.0,
+                    });
                 }
                 Item::Apps => {
                     ctx.key(10);
-                    let id = ctx.push(Node::Rect { rect: Rect::new(x, y, tile, tile), fill: Color::TRANSPARENT, radius: radius::MD });
-                    let (fill, ink) = if s.apps_open {
-                        (t.accent_fill(), t.text_on_accent())
-                    } else if ctx.is_pressed(id) {
-                        (t.state_pressed(), t.text_primary())
+                    let r = Rect::new(x, y, tile, tile);
+                    let id = ctx.push(Node::Rect { rect: r, fill: Color::TRANSPARENT, radius: radius::TILE });
+                    let base = if s.apps_open { t.accent_fill() } else { t.bg_surface() };
+                    let fill = if ctx.is_pressed(id) {
+                        t.state_pressed().over(base)
                     } else if ctx.is_hovered(id) {
-                        (t.state_hover(), t.text_primary())
+                        t.state_hover().over(base)
                     } else {
-                        (t.bg_surface(), t.text_primary())
+                        base
                     };
-                    if let Some(Node::Rect { fill: f, .. }) = ctx.tree.get_mut(id) {
+                    let ink = if s.apps_open { t.text_on_accent() } else { t.text_primary() };
+                    if !s.apps_open {
+                        ctx.add(Node::Rect { rect: r, fill: t.border_default(), radius: radius::TILE });
+                        ctx.add(Node::Rect {
+                            rect: Rect::new(r.x() + stroke::DEFAULT, r.y() + stroke::DEFAULT, tile - 2.0 * stroke::DEFAULT, tile - 2.0 * stroke::DEFAULT),
+                            fill,
+                            radius: (radius::TILE - stroke::DEFAULT).max(0.0),
+                        });
+                    } else if let Some(Node::Rect { fill: f, .. }) = ctx.tree.get_mut(id) {
                         *f = fill;
                     }
-                    let gs = em(GLYPH_PT);
-                    Glyph::new(SQUARES_FOUR).size(GLYPH_PT).color(ink).at(x + (tile - gs) / 2.0, y + (tile - gs) / 2.0).emit(ctx);
+                    Glyph::new(phosphor::SQUARES_FOUR)
+                        .size(m.glyph_pt)
+                        .color(ink)
+                        .at(x + (tile - gs) / 2.0, y + (tile - gs) / 2.0)
+                        .emit(ctx);
                     ctx.on_click(id, self.act(DockAction::ToggleApps));
                     ctx.tooltip(id, "Applications (Super+A)");
                     ctx.pop();
                 }
                 Item::App { app, running, persona } => {
                     ctx.key(100 + k as u64);
-                    let id = ctx.push(Node::Rect { rect: Rect::new(x, y, tile, tile), fill: Color::TRANSPARENT, radius: radius::MD });
-                    let plate = if ctx.is_pressed(id) {
-                        t.state_pressed()
-                    } else if ctx.is_hovered(id) {
-                        t.state_hover()
+                    let r = Rect::new(x, y, tile, tile);
+                    let id = ctx.push(Node::Rect { rect: r, fill: Color::TRANSPARENT, radius: radius::TILE });
+                    let hovered = ctx.is_hovered(id);
+                    let pressed = ctx.is_pressed(id);
+                    let plate = if pressed {
+                        t.state_pressed().over(t.bg_surface())
+                    } else if hovered {
+                        t.state_hover().over(t.bg_surface())
                     } else {
                         t.bg_surface()
                     };
-                    // The icon fills the tile here (its plate is the tile).
-                    draw_icon_sized(ctx, app, x, y, tile, plate, t.text_primary());
+                    draw_icon_sized(ctx, app, x, y, tile, m.glyph_pt, plate, t.text_primary());
+                    if app.vector.is_some() || matches!(crate::icons::for_app(&app.id, &app.name, app.icon.as_deref()), crate::icons::AppIcon::Letter(..)) {
+                        if pressed {
+                            ctx.add(Node::Rect { rect: r, fill: t.state_pressed(), radius: radius::TILE });
+                        } else if hovered {
+                            ctx.add(Node::Rect { rect: r, fill: t.state_hover(), radius: radius::TILE });
+                        }
+                    }
                     match persona {
                         None => {
                             ctx.on_click(id, self.act(DockAction::Launch(app.id.clone())));
@@ -202,30 +292,42 @@ impl View for DockView {
                     ctx.pop();
                     if let Some(i) = persona {
                         let fill = i.colour.as_deref().and_then(persona_view::colour).unwrap_or_else(persona_view::unknown_colour);
-                        persona_view::badge(ctx, x + tile + em(4.0), y - em(4.0), em(20.0), &i.persona, fill);
+                        persona_view::badge(ctx, x + tile + em(4.0), y - em(4.0), em(18.0), &i.persona, fill);
                     }
                     if *running {
-                        let d = em(5.0);
-                        ctx.add(Node::Rect { rect: Rect::new(x + (tile - d) / 2.0, y + tile + em(5.0), d, d), fill: t.text_secondary(), radius: radius::PILL });
+                        let d = em(4.0);
+                        let dy = (m.pad - d - stroke::DEFAULT).max(2.0) * 0.5;
+                        ctx.add(Node::Rect {
+                            rect: Rect::new(x + (tile - d) / 2.0, y + tile + dy, d, d),
+                            fill: t.accent_mark(),
+                            radius: radius::PILL,
+                        });
                     }
                 }
             }
-            x += item_w(it) + em(GAP);
+            x += item_w(it, m) + m.gap;
         }
+        let _ = wp;
         ctx.pop();
     }
 }
 
-/// An app's icon on a `size` tile, with a dock-sized glyph.
-fn draw_icon_sized(ctx: &mut Ctx, app: &AppEntry, x: f32, y: f32, size: f32, plate: Color, ink: Color) {
+/// An app's icon on a `size` tile (`radius::TILE`), with a `glyph_pt` vector glyph.
+fn draw_icon_sized(ctx: &mut Ctx, app: &AppEntry, x: f32, y: f32, size: f32, glyph_pt: f32, plate: Color, ink: Color) {
+    let t = ctx.theme;
     if app.vector.is_some() {
         return draw_icon(ctx, app, x, y, size, plate, ink);
     }
     match crate::icons::for_app(&app.id, &app.name, app.icon.as_deref()) {
         crate::icons::AppIcon::Glyph(g) => {
-            ctx.add(Node::Rect { rect: Rect::new(x, y, size, size), fill: plate, radius: radius::MD });
-            let gs = em(GLYPH_PT);
-            Glyph::new(g).size(GLYPH_PT).color(ink).at(x + (size - gs) / 2.0, y + (size - gs) / 2.0).emit(ctx);
+            ctx.add(Node::Rect { rect: Rect::new(x, y, size, size), fill: t.border_default(), radius: radius::TILE });
+            ctx.add(Node::Rect {
+                rect: Rect::new(x + stroke::DEFAULT, y + stroke::DEFAULT, size - 2.0 * stroke::DEFAULT, size - 2.0 * stroke::DEFAULT),
+                fill: plate,
+                radius: (radius::TILE - stroke::DEFAULT).max(0.0),
+            });
+            let gs = em(glyph_pt);
+            Glyph::new(g).size(glyph_pt).color(ink).at(x + (size - gs) / 2.0, y + (size - gs) / 2.0).emit(ctx);
         }
         crate::icons::AppIcon::Letter(..) => draw_icon(ctx, app, x, y, size, plate, ink),
     }
@@ -246,6 +348,7 @@ mod tests {
             pins: Pins { ids: vec!["b".into(), "d".into()], from_file: true },
             running: [2, 3].into_iter().collect(),
             apps_open: false,
+            dock_size_pct: 10,
         };
         let row = s.items();
         assert_eq!(row[0], Item::Apps);
@@ -271,6 +374,7 @@ mod tests {
             // b in Work only, c in Work only (not pinned), e not at all.
             running: [12, 13].into_iter().collect(),
             apps_open: false,
+            dock_size_pct: 10,
         };
         let row = s.items();
         assert_eq!(row[1], Item::App { app: b.clone(), running: false, persona: None });
@@ -283,13 +387,42 @@ mod tests {
     }
 
     #[test]
-    fn no_running_others_no_divider_and_the_panel_is_centred() {
+    fn dock_panel_scales_with_screen_height_and_user_percentage() {
         let s = DockState { apps: vec![app("a", None)], pins: Pins::default(), ..Default::default() };
         let row = s.items();
         assert_eq!(row.len(), 2);
-        let p = panel(&row, 1000.0, 600.0);
+        let p = panel(&row, 1000.0, 600.0, 10);
+        let m = metrics(600.0, 10);
         assert!((p.x() + p.w() / 2.0 - 500.0).abs() < 0.01);
-        assert!((p.y() + p.h() + em(MARGIN) - 600.0).abs() < 0.01);
-        assert_eq!(reserve_pt(), 120);
+        assert!((p.y() + p.h() + m.margin - 600.0).abs() < 0.01);
+        let r_small = reserve_pt_for(720.0, 8);
+        let r_def = reserve_pt_for(720.0, 10);
+        let r_large = reserve_pt_for(720.0, 12);
+        let r_xl = reserve_pt_for(720.0, 15);
+        assert!(r_small < r_def && r_def < r_large && r_large < r_xl);
+        assert!(reserve_pt_for(1440.0, 10) > r_def);
+        assert!(r_xl <= forum_ctl::MAX_RESERVE_PT);
+    }
+
+    #[test]
+    fn dock_renders_architectural_wallpaper_and_bordered_tiles_light_and_dark() {
+        let s = DockState {
+            apps: vec![app("org.atrium.edit", Some(11))],
+            pins: Pins { ids: vec!["org.atrium.edit".into()], from_file: true },
+            running: [11].into_iter().collect(),
+            apps_open: false,
+            dock_size_pct: 10,
+        };
+        for theme in [pergola::theme::Semantic::LIGHT, pergola::theme::Semantic::DARK] {
+            let v = DockView {
+                state: Mutable::new(s.clone()),
+                size: Mutable::new((1280.0, 720.0)),
+                actions: Default::default(),
+            };
+            let (tree, _) = pergola::view::render(&v, theme);
+            assert!(tree.iter().any(|(_, n)| matches!(n, Node::Rect { fill, .. } if *fill == theme.bg_elevated())));
+            assert!(tree.iter().any(|(_, n)| matches!(n, Node::Rect { fill, radius, .. } if *fill == theme.accent_mark() && *radius == radius::PILL)));
+            assert!(tree.iter().any(|(_, n)| matches!(n, Node::Rect { radius, .. } if *radius == radius::TILE)));
+        }
     }
 }

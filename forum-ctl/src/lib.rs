@@ -73,6 +73,8 @@ pub fn settings_intent(i: &Intent) -> bool {
             | Intent::SetAppearance { .. }
             | Intent::SetTextSize { .. }
             | Intent::GetAppearance
+            | Intent::GetDockSize
+            | Intent::SetDockSize { .. }
     )
 }
 
@@ -188,7 +190,17 @@ pub enum Intent {
     /// "Light or dark, and how big is text?" Read-only; answered with
     /// [`Reply::Appearance`].
     GetAppearance,
+    /// Relative dock height as a percentage of screen height
+    /// (`DOCK_SIZE_PERCENTS`, default `DOCK_SIZE_DEFAULT_PCT` = 10).
+    GetDockSize,
+    /// Set relative dock height percentage (`DOCK_SIZE_PERCENTS`).
+    SetDockSize { pct: u32 },
 }
+
+/// Allowed dock height percentages of screen height (relative screen budget).
+pub const DOCK_SIZE_PERCENTS: &[u32] = &[8, 10, 12, 15];
+/// Default dock height percentage of screen height (`10%`).
+pub const DOCK_SIZE_DEFAULT_PCT: u32 = 10;
 
 /// The most a [`Intent::ReserveBottom`] may keep free, in points: a dock
 /// that asks for more is clamped, so it cannot take the screen from apps.
@@ -552,6 +564,8 @@ pub enum Reply {
     /// The system appearance — answer to `GetAppearance`. `text_size_milli`
     /// is one of `fresco_protocol::TEXT_SIZES` (1000 when never set).
     Appearance { dark: bool, text_size_milli: u32 },
+    /// Relative dock height percentage — answer to `GetDockSize`.
+    DockSize { pct: u32 },
 }
 
 /// Encode a message for the wire.
@@ -616,7 +630,8 @@ mod tests {
                   Intent::ListOutputs, Intent::MoveToNextMonitor,
                   Intent::SetOutputUiSize { output: 2, ui_size_milli: 1250 },
                   Intent::MirrorOutput { output: 1, of: Some(0) }, Intent::MirrorOutput { output: 1, of: None },
-                  Intent::PlaceOutput { output: 1, side: "left-of".parse().unwrap(), of: 0 }] {
+                  Intent::PlaceOutput { output: 1, side: "left-of".parse().unwrap(), of: 0 },
+                  Intent::GetDockSize, Intent::SetDockSize { pct: 12 }] {
             let b = encode(&i).unwrap();
             assert_eq!(decode::<Intent>(&b).unwrap(), i);
         }
@@ -636,6 +651,8 @@ mod tests {
     fn the_settings_socket_takes_only_settings() {
         assert!(settings_intent(&Intent::SetTextSize { text_size_milli: 1300 }));
         assert!(settings_intent(&Intent::GetAppearance));
+        assert!(settings_intent(&Intent::GetDockSize));
+        assert!(settings_intent(&Intent::SetDockSize { pct: 12 }));
         assert!(settings_intent(&Intent::SetOutputUiSize { output: 0, ui_size_milli: 1250 }));
         for i in [Intent::ListSurfaces, Intent::Focus { surface_id: 1 }, Intent::ReserveTop { pt: 30 },
                   Intent::ReserveBottom { pt: 200 }, Intent::TakeBackPad { device_id: 0 }, Intent::WaitAppsKey,
@@ -644,6 +661,8 @@ mod tests {
         }
         let r = Reply::Appearance { dark: true, text_size_milli: 1300 };
         assert_eq!(decode::<Reply>(&encode(&r).unwrap()).unwrap(), r);
+        let d = Reply::DockSize { pct: 15 };
+        assert_eq!(decode::<Reply>(&encode(&d).unwrap()).unwrap(), d);
     }
 
     #[test]

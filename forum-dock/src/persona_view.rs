@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use pergola::geom::Rect;
 use pergola::node::Node;
-use pergola::theme::{font, radius, type_size, Weight};
+use pergola::theme::{font, radius, stroke, type_size, Semantic, Weight};
 use pergola::view::{Ctx, View};
 use pergola::{Color, Mutable, TextStyle};
 use portcullis_ipc::PersonaOption;
@@ -121,9 +121,9 @@ pub fn colour(name: &str) -> Option<Color> {
     Some(Color::from_hex(&format!("#{r:02x}{g:02x}{b:02x}")))
 }
 
-/// Grey, for a persona whose colour is not known.
+/// Neutral grey fallback for an unknown persona colour.
 pub fn unknown_colour() -> Color {
-    Color::from_hex("#6b7280")
+    Semantic::LIGHT.text_tertiary()
 }
 
 /// The badge on an instance's icon (personas.md §7): a dot in the persona's
@@ -136,7 +136,7 @@ pub fn badge(ctx: &mut Ctx, right: f32, top: f32, d: f32, persona: &str, fill: C
     ctx.add(Node::Rect { rect: Rect::new(right - d - ring, top - ring, d + 2.0 * ring, d + 2.0 * ring), fill: t.bg_elevated(), radius: radius::PILL });
     ctx.add(Node::Rect { rect: Rect::new(right - d, top, d, d), fill, radius: radius::PILL });
     let letter: String = persona.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
-    let style = sans(d * 0.6, Weight::Bold, Color::from_hex("#ffffff"));
+    let style = sans(d * 0.6, Weight::Bold, t.text_on_accent());
     let sz = pergola::text::measure(&letter, &style);
     ctx.add(Node::Text { rect: Rect::new(right - d + (d - sz.w) / 2.0, top + (d - sz.h) / 2.0, 0.0, sz.h), content: letter, style });
 }
@@ -152,21 +152,26 @@ impl View for PersonaView {
         let t = ctx.theme;
         let (w, h) = self.size.get();
         let q = self.q.get_cloned();
-        ctx.push(Node::Rect { rect: Rect::new(0.0, 0.0, w, h), fill: t.bg_elevated(), radius: radius::LG });
+        let outer = ctx.push(Node::Rect { rect: Rect::new(0.0, 0.0, w, h), fill: t.border_default(), radius: radius::LG });
+        ctx.add(Node::Rect {
+            rect: Rect::new(stroke::DEFAULT, stroke::DEFAULT, (w - 2.0 * stroke::DEFAULT).max(0.0), (h - 2.0 * stroke::DEFAULT).max(0.0)),
+            fill: t.bg_elevated(),
+            radius: (radius::LG - stroke::DEFAULT).max(0.0),
+        });
+        let _ = outer;
         let th = em(type_size::MD) * 1.5;
         ctx.add(Node::Text { rect: Rect::new(em(PAD), em(PAD) + (em(TITLE_H) - th) / 2.0 - em(4.0), 0.0, th), content: q.title(), style: sans(type_size::MD, Weight::Semibold, t.text_primary()) });
         for (i, p) in q.personas.iter().enumerate() {
             let r = row(i, w);
             ctx.key(200 + i as u64);
             let id = ctx.push(Node::Rect { rect: r, fill: Color::TRANSPARENT, radius: radius::MD });
-            let fill = if i == q.selected {
-                t.selection_bg()
-            } else if ctx.is_pressed(id) {
-                t.state_pressed()
+            let base = if i == q.selected { t.selection_bg() } else { t.bg_surface() };
+            let fill = if ctx.is_pressed(id) {
+                t.state_pressed().over(base)
             } else if ctx.is_hovered(id) {
-                t.state_hover()
+                t.state_hover().over(base)
             } else {
-                t.bg_surface()
+                base
             };
             if let Some(Node::Rect { fill: f, .. }) = ctx.tree.get_mut(id) {
                 *f = fill;

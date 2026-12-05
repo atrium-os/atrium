@@ -119,6 +119,14 @@ pub fn reserve_bottom(pt: u32) -> io::Result<()> {
     ack(intent(&forum_ctl::Intent::ReserveBottom { pt }))
 }
 
+/// Active relative dock size percentage from `forum-wm`.
+pub fn dock_size_pct() -> Option<u32> {
+    match intent(&forum_ctl::Intent::GetDockSize).ok()? {
+        forum_ctl::Reply::DockSize { pct } => Some(pct),
+        _ => None,
+    }
+}
+
 /// The session's surfaces, from forum-wm.
 pub fn surfaces() -> io::Result<Vec<forum_ctl::WmSurfaceInfo>> {
     match intent(&forum_ctl::Intent::ListSurfaces)? {

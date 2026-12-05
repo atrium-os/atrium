@@ -15,11 +15,11 @@ use pergola::geom::{Axis, Rect};
 #[cfg(any(target_os = "freebsd", target_os = "linux"))]
 use pergola::reactive::Mutable;
 #[cfg(any(target_os = "freebsd", target_os = "linux"))]
-use pergola::theme::{type_size, Weight};
+use pergola::theme::{radius, stroke, type_size, Weight};
 #[cfg(any(target_os = "freebsd", target_os = "linux"))]
-use pergola::widgets::button::Button;
+use pergola::widgets::{button::Button, phosphor, Glyph};
 #[cfg(any(target_os = "freebsd", target_os = "linux"))]
-use pergola::{Ctx, FlexStyle, Label, Node, View};
+use pergola::{Align, Ctx, FlexStyle, Label, Node, View};
 use praeco::proto::{urgency, Action, Notification};
 pub use praeco::quiet::{LocalClock, QuietPolicy, QuietWindow};
 pub use praeco::seat::SeatState;
@@ -111,6 +111,7 @@ pub struct DisplayToast {
     pub title: String,
     pub body_lines: Vec<String>,
     pub actions: Vec<Action>,
+    pub urgency: u8,
     pub redacted: bool,
     pub audible: bool,
     /// True only for an active reminder on a verified unlocked seat.
@@ -504,6 +505,7 @@ impl Shelf {
                             title,
                             body_lines: Vec::new(),
                             actions: Vec::new(),
+                            urgency: urgency::NORMAL,
                             redacted: true,
                             audible: false,
                             can_snooze: false,
@@ -520,6 +522,7 @@ impl Shelf {
                     title: t.n.title.clone(),
                     body_lines: t.n.body.lines().take(6).map(str::to_string).collect(),
                     actions: t.n.actions.clone(),
+                    urgency: t.n.urgency,
                     redacted: false,
                     audible: t.audible,
                     can_snooze: t.is_reminder,
@@ -578,12 +581,28 @@ impl View for ShelfView {
             } else {
                 toast.id
             });
-            let card = ctx.push(Node::stack_filled(
+            // Bordered elevated card (`1 px border_default` + `bg_elevated`, §5).
+            let outer = ctx.push(Node::stack_filled(
                 Axis::Vertical,
                 Rect::new(0.0, 0.0, tw, 0.0),
+                0.0,
+                t.border_default(),
+                radius::MD,
+            ));
+            ctx.set_flex(
+                outer,
+                FlexStyle {
+                    padding: stroke::DEFAULT,
+                    align: Align::Stretch,
+                    ..FlexStyle::default()
+                },
+            );
+            let card = ctx.push(Node::stack_filled(
+                Axis::Vertical,
+                Rect::new(0.0, 0.0, (tw - 2.0 * stroke::DEFAULT).max(0.0), 0.0),
                 4.0,
                 t.bg_elevated(),
-                8.0,
+                (radius::MD - stroke::DEFAULT).max(0.0),
             ));
             ctx.set_flex(
                 card,
@@ -593,11 +612,22 @@ impl View for ShelfView {
                 },
             );
             // Whose it is, from the registry: never the app's own words.
+            let hdr = ctx.push(Node::hstack(Rect::ZERO_SIZED, 6.0));
+            ctx.set_flex(hdr, FlexStyle { align: Align::Center, ..FlexStyle::default() });
+            let (badge_glyph, badge_color) = if !toast.redacted && toast.urgency == urgency::HIGH {
+                (phosphor::WARNING, t.danger_fg())
+            } else if toast.redacted {
+                (phosphor::BELL, t.text_secondary())
+            } else {
+                (phosphor::BELL, t.brand_fg())
+            };
+            Glyph::new(badge_glyph).size(13.0).color(badge_color).emit(ctx);
             Label::new(toast.app)
                 .mono()
                 .size(type_size::XS)
-                .color(t.text_tertiary())
+                .color(t.text_secondary())
                 .emit(ctx);
+            ctx.pop();
             if !toast.title.is_empty() {
                 Label::new(toast.title)
                     .size(type_size::SM)
@@ -658,6 +688,7 @@ impl View for ShelfView {
                 let d = self.dismissed.clone();
                 ctx.on_click(card, move || d.set(Some(id)));
             }
+            ctx.pop();
         }
         ctx.pop();
     }

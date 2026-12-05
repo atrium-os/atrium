@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use forum_dock::apps::{self, Move};
 use forum_dock::apps_view::{self, Action, AppsState, AppsView, Note};
-use forum_dock::dock_view::{reserve_pt, DockAction, DockState, DockView};
+use forum_dock::dock_view::{reserve_pt_for, DockAction, DockState, DockView};
 use forum_dock::launch::{self, PreLaunch};
 use forum_dock::persona_view::{self, Answer, PersonaView, Question};
 use forum_dock::pins::{self, Pins};
@@ -52,6 +52,7 @@ struct Shared {
     pins: Pins,
     running: HashSet<u32>,
     apps_open: bool,
+    dock_size_pct: u32,
     version: u64,
 }
 
@@ -63,7 +64,13 @@ impl Shared {
     }
 
     fn dock_state(&self) -> DockState {
-        DockState { apps: self.apps.clone(), pins: self.pins.clone(), running: self.running.clone(), apps_open: self.apps_open }
+        DockState {
+            apps: self.apps.clone(),
+            pins: self.pins.clone(),
+            running: self.running.clone(),
+            apps_open: self.apps_open,
+            dock_size_pct: self.dock_size_pct,
+        }
     }
 }
 
@@ -583,27 +590,37 @@ fn key_thread(to_apps: Sender<ToApps>) {
 /// How often the dock looks for a change it shows (the Applications view
 /// opened or closed, a pin): a cheap version check, no drawing unless it moved.
 const DOCK_CHECK: Duration = Duration::from_millis(300);
-/// How often it asks forum-wm which apps have windows (as the bar does).
-const RUNNING_POLL: Duration = Duration::from_secs(2);
+/// How often the dock checks for updates from forum-wm.
+const RUNNING_POLL: Duration = Duration::from_secs(1);
 
 fn poll_running(shared: &SharedRef) {
-    let Ok(surfaces) = launch::surfaces() else { return };
-    let running: HashSet<u32> = surfaces.iter().map(|s| s.owner_uid).filter(|&u| u != 0).collect();
+    let pct = launch::dock_size_pct();
+    let surfaces = launch::surfaces().ok();
     let unknown = {
         let mut s = shared.lock().unwrap();
-        let known: HashSet<u32> = s.apps.iter().flat_map(|a| a.uid.into_iter().chain(a.instances.iter().map(|i| i.uid))).collect();
-        if s.running != running {
-            s.running = running.clone();
-            s.bump();
-            let ids: Vec<String> = s.apps.iter().flat_map(|a| {
-                let personal = a.uid.is_some_and(|u| running.contains(&u)).then(|| a.id.clone());
-                personal.into_iter().chain(a.instances.iter().filter(|i| running.contains(&i.uid)).map(|i| format!("{}@{}", a.id, i.persona)))
-            }).collect();
-            eprintln!("forum-dock: running: [{}]", ids.join(", "));
+        if let Some(p) = pct {
+            let norm = forum_dock::dock_view::normalize_dock_pct(p);
+            if s.dock_size_pct != norm {
+                s.dock_size_pct = norm;
+                s.bump();
+            }
         }
-        // A uid no app has yet: an app ran for the first time and the
-        // registry has its uid now.
-        running.iter().any(|u| !known.contains(u))
+        if let Some(ref surfaces) = surfaces {
+            let running: HashSet<u32> = surfaces.iter().map(|sf| sf.owner_uid).filter(|&u| u != 0).collect();
+            let known: HashSet<u32> = s.apps.iter().flat_map(|a| a.uid.into_iter().chain(a.instances.iter().map(|i| i.uid))).collect();
+            if s.running != running {
+                s.running = running.clone();
+                s.bump();
+                let ids: Vec<String> = s.apps.iter().flat_map(|a| {
+                    let personal = a.uid.is_some_and(|u| running.contains(&u)).then(|| a.id.clone());
+                    personal.into_iter().chain(a.instances.iter().filter(|i| running.contains(&i.uid)).map(|i| format!("{}@{}", a.id, i.persona)))
+                }).collect();
+                eprintln!("forum-dock: running: [{}]", ids.join(", "));
+            }
+            running.iter().any(|u| !known.contains(u))
+        } else {
+            false
+        }
     };
     if unknown {
         refresh_catalog(shared);
@@ -618,7 +635,10 @@ fn render_dock() -> io::Result<()> {
         (p, _) => eprintln!("forum-dock: default pins (nothing at {})",
                             p.as_ref().map_or("-".into(), |p| p.display().to_string())),
     }
-    let shared: SharedRef = Arc::new(Mutex::new(Shared { pins, ..Default::default() }));
+    let dock_size_pct = forum_dock::dock_view::normalize_dock_pct(
+        launch::dock_size_pct().unwrap_or(forum_ctl::DOCK_SIZE_DEFAULT_PCT),
+    );
+    let shared: SharedRef = Arc::new(Mutex::new(Shared { pins, dock_size_pct, ..Default::default() }));
     refresh_catalog(&shared);
 
     // The dock paints the full-screen wallpaper and the launcher row, so it is
@@ -663,8 +683,10 @@ fn render_dock() -> io::Result<()> {
             size.set((win.width, win.height));
         }
         // Tell the WM how tall the dock draws, so a maximized window ends
-        // above it (resolution-independence.md §7.2); it grows with the text.
-        let want = reserve_pt();
+        // above it (resolution-independence.md §7.2); scales with screen
+        // height, user dock-size percentage, and text size.
+        let cur_pct = state.get_cloned().dock_size_pct;
+        let want = reserve_pt_for(win.height, cur_pct);
         if want != reserved {
             match launch::reserve_bottom(want) {
                 Ok(()) => reserved = want,
@@ -695,8 +717,9 @@ fn render_dock() -> io::Result<()> {
         if let Some((v, ds)) = fresh {
             seen = v;
             // Where the Applications button is, for checks that press it.
-            let p = forum_dock::dock_view::panel(&ds.items(), win.width, win.height);
-            let b = (p.x() + pergola::theme::size::em(forum_dock::dock_view::PAD + forum_dock::dock_view::TILE / 2.0), p.y() + p.h() / 2.0);
+            let dm = forum_dock::dock_view::metrics(win.height, ds.dock_size_pct);
+            let p = forum_dock::dock_view::panel(&ds.items(), win.width, win.height, ds.dock_size_pct);
+            let b = (p.x() + dm.pad + dm.tile / 2.0, p.y() + p.h() / 2.0);
             if b != apps_button {
                 apps_button = b;
                 eprintln!("forum-dock: Applications button at {:.0},{:.0}", b.0, b.1);

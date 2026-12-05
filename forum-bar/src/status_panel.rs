@@ -250,8 +250,7 @@ pub fn draw(ctx: &mut Ctx, pieces: &[(Rect, Piece)], controls: &Controls, sink: 
                 let (ts, mono) = text_style(*style);
                 let color = match style {
                     StatusText::Body => t.text_primary(),
-                    StatusText::Secondary | StatusText::Mono => t.text_secondary(),
-                    StatusText::Caption => t.text_tertiary(),
+                    StatusText::Secondary | StatusText::Mono | StatusText::Caption => t.text_secondary(),
                 };
                 text_at(ctx, s, r.x(), r.y(), r.w(), ts.size, Weight::Regular, mono, color);
             }

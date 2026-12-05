@@ -28,7 +28,7 @@ use forum_ctl::{default_socket_path, request, Intent, Reply};
 
 fn usage() -> ! {
     eprintln!("usage: forum-ctl surfaces | focus ID | modes | mode WxH[@Hz] | outputs \
-               | arrange A right-of|left-of|above|below B | move-monitor | ui-size N smaller|default|larger|F | text-size 85..200 | appearance | mirror A B|off \
+               | arrange A right-of|left-of|above|below B | move-monitor | ui-size N smaller|default|larger|F | text-size 85..200 | appearance [light|dark] | dock-size [8|10|12|15] | mirror A B|off \
                | zoom | span A [B..] [gap PX | bezel MM] | spans | span-app APP on|off \
                | pads | take-back [ID] | status | status-pick APP I | status-press APP ID");
     std::process::exit(2)
@@ -81,6 +81,12 @@ fn main() {
             text_size_milli: p.trim_end_matches('%').parse::<u32>().map(|p| p * 10).unwrap_or_else(|_| usage()),
         },
         ["appearance"] => Intent::GetAppearance,
+        ["appearance", "dark"] => Intent::SetAppearance { dark: true },
+        ["appearance", "light"] => Intent::SetAppearance { dark: false },
+        ["dock-size"] => Intent::GetDockSize,
+        ["dock-size", p] => Intent::SetDockSize {
+            pct: p.trim_end_matches('%').parse::<u32>().unwrap_or_else(|_| usage()),
+        },
         ["zoom"] => Intent::ToggleZoom,
         ["spans"] => Intent::ListSpanGroups,
         ["span-app", app, on] => Intent::SetAppSpans {
@@ -156,6 +162,9 @@ fn main() {
         }
         Ok(Reply::Appearance { dark, text_size_milli }) => {
             println!("{} text {}%", if dark { "dark" } else { "light" }, text_size_milli / 10);
+        }
+        Ok(Reply::DockSize { pct }) => {
+            println!("dock {pct}%");
         }
         Ok(Reply::StatusItems { items }) => {
             if items.is_empty() { println!("no status items"); }

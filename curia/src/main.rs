@@ -208,7 +208,11 @@ fn display_snapshot() -> Result<curia::display::Snapshot, String> {
         Ok(Reply::DisplayModes { modes, current }) => (modes, current),
         _ => (Vec::new(), u32::MAX),
     };
-    Ok(curia::display::Snapshot { dark, text_size, outputs, modes, current })
+    let dock_size_pct = match ask_wm(&Intent::GetDockSize) {
+        Ok(Reply::DockSize { pct }) => pct,
+        _ => forum_ctl::DOCK_SIZE_DEFAULT_PCT,
+    };
+    Ok(curia::display::Snapshot { dark, text_size, dock_size_pct, outputs, modes, current })
 }
 
 /// One Display page request on a thread of its own; one refresh at a time.
@@ -229,6 +233,7 @@ fn display_work(w: curia::display::Want, tx: Sender<curia::display::Got>, refres
             }
             DWant::Dark(dark) => Intent::SetAppearance { dark: *dark },
             DWant::TextSize(m) => Intent::SetTextSize { text_size_milli: *m },
+            DWant::DockSize(pct) => Intent::SetDockSize { pct: *pct },
             DWant::UiSize { output, milli } => Intent::SetOutputUiSize { output: *output, ui_size_milli: *milli },
             DWant::Mode { width, height, refresh_mhz } => Intent::SetDisplayMode { width: *width, height: *height, refresh_mhz: *refresh_mhz },
             DWant::Place { output, place, of } => Intent::PlaceOutput {

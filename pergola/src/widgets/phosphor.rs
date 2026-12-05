@@ -329,6 +329,7 @@ pub const ARROW_SQUARE_OUT: char = '\u{e5de}';
 pub const PASSWORD: char = '\u{e752}';
 pub const APP_WINDOW: char = '\u{e5da}';
 pub const PUSH_PIN: char = '\u{e3e2}';
+pub const PUSH_PIN_SLASH: char = '\u{e3e4}';
 pub const COOKIE: char = '\u{e6ca}';
 pub const CPU: char = '\u{e610}';
 pub const WRENCH: char = '\u{e5d4}';
@@ -646,6 +647,7 @@ pub const ALL: &[(&str, char)] = &[
     ("PASSWORD", PASSWORD),
     ("APP_WINDOW", APP_WINDOW),
     ("PUSH_PIN", PUSH_PIN),
+    ("PUSH_PIN_SLASH", PUSH_PIN_SLASH),
     ("COOKIE", COOKIE),
     ("CPU", CPU),
     ("WRENCH", WRENCH),

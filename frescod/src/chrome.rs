@@ -75,8 +75,11 @@ impl Px {
     }
 }
 
-const RING_COLOR: [f32; 4] = [0.15, 0.55, 1.0, 1.0];
-const TEXT_COLOR: [f32; 4] = [0.95, 0.95, 0.95, 1.0];
+/// Focused-window ring and origin tie: Atrium signature Deep Teal (`#0A808C`)
+/// in linear sRGB, sitting opposite Arca's gold credential slot (`SLOT_COLOR`)
+/// and Navigator's amber live-code island (`ISLAND_COLOR`).
+const RING_COLOR: [f32; 4] = [0.00304, 0.21586, 0.26225, 1.0];
+const TEXT_COLOR: [f32; 4] = [0.95597, 0.96469, 0.97345, 1.0];
 
 /// The chrome's glyphs: IBM Plex Mono, rasterized by build.rs.
 mod glyphs {
@@ -167,7 +170,8 @@ fn line(px: Px) -> i32 {
 /// in points ([`Px::strip`] in device pixels).
 pub const STRIP_PT: u32 = 24;
 
-const STRIP_COLOR: [f32; 4] = [0.08, 0.08, 0.1, 1.0];
+/// Trusted identity strip fill (`neutral-950` `#0E1114` in linear sRGB).
+const STRIP_COLOR: [f32; 4] = [0.00439, 0.00561, 0.00700, 1.0];
 
 /// The chrome for this frame, on a `screen_w`-wide screen, given the
 /// focused window and where each window is (`shown`: id and screen rect,
