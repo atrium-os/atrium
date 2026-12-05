@@ -2662,10 +2662,27 @@ fn translate_inst(
             // ExplicitLod variants' LOD operand is accepted
             // but the helper samples the base level for now
             // (shadow maps are typically single-mip).
+            let op = if matches!(
+                spv_inst.class.opcode,
+                SpvOp::ImageSampleDrefExplicitLod | SpvOp::ImageSampleProjDrefExplicitLod
+            ) {
+                let lod_id = extract_image_operand_lod(&spv_inst.operands, 3)?
+                    .ok_or_else(|| FrontendError::Malformed(
+                        "ImageSampleDrefExplicitLod missing Image-Operands::Lod".to_string(),
+                    ))?;
+                let lod = id_map.get(&lod_id).cloned().ok_or_else(|| {
+                    FrontendError::Malformed(format!(
+                        "ImageSampleDrefExplicitLod lod id {lod_id} not yet defined"
+                    ))
+                })?;
+                Op::ImageSampleDrefExplicitLod { sampled_image, coord, dref, lod }
+            } else {
+                Op::ImageSampleDref { sampled_image, coord, dref }
+            };
             let result = alloc_or_get_result(
                 result_id, result_ty, id_map, next_value_id);
             insts.push(Inst {
-                op: Op::ImageSampleDref { sampled_image, coord, dref },
+                op,
                 result: Some(result),
                 source_spirv_offset,
             });
@@ -2770,16 +2787,10 @@ fn translate_inst(
             } else if let Some(bias_id) =
                 extract_image_operand_bias(&spv_inst.operands, 2)?
             {
-                // Arc 36: Image-Operands::Bias on implicit-LOD.
-                // Our implicit LOD collapses to mip 0 (no quad
-                // dispatch), so the bias *is* the effective
-                // LOD.  Route through the ExplicitLod path and
-                // let the existing `sample_2d_lod` / array /
-                // cube helpers handle it.
                 let bias = id_map.get(&bias_id).cloned().ok_or_else(||
                     FrontendError::Malformed(format!(
                         "ImageSampleImplicitLod bias id {bias_id} not yet defined")))?;
-                Op::ImageSampleExplicitLod { sampled_image, coord, lod: bias }
+                Op::ImageSampleBias { sampled_image, coord, bias }
             } else {
                 Op::ImageSampleImplicitLod { sampled_image, coord }
             };

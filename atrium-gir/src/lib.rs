@@ -252,6 +252,21 @@ pub enum AtomicOp {
     Exchange,
 }
 
+/// Texture dimensionality for image sampling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ImageDim {
+    /// 1D texture.
+    Dim1D,
+    /// 2D texture.
+    Dim2D,
+    /// 2D texture array.
+    Dim2DArray,
+    /// 3D texture.
+    Dim3D,
+    /// Cube map texture.
+    Cube,
+}
+
 /// Shader inputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Builtin {
@@ -617,6 +632,21 @@ pub enum Op {
         sampler: (u32, u32),
         /// Normalized coordinate (`vec2<f32>` / `vec3<f32>`).
         coord: ValueId,
+        /// Texture dimensionality.
+        dim: ImageDim,
+    },
+    /// Sample an image with implicit LOD and bias (`(image, sampler, coord, bias) -> vec4<f32>`).
+    ImageSampleBias {
+        /// Image binding `(set, binding)`.
+        image: (u32, u32),
+        /// Sampler binding `(set, binding)`.
+        sampler: (u32, u32),
+        /// Normalized coordinate (`vec2<f32>` / `vec3<f32>`).
+        coord: ValueId,
+        /// Mip bias (`f32`).
+        bias: ValueId,
+        /// Texture dimensionality.
+        dim: ImageDim,
     },
     /// Sample an image with explicit LOD (`(image, sampler, coord, lod) -> vec4<f32>`).
     ImageSampleLod {
@@ -628,6 +658,23 @@ pub enum Op {
         coord: ValueId,
         /// Explicit mip level (`f32`).
         lod: ValueId,
+        /// Texture dimensionality.
+        dim: ImageDim,
+    },
+    /// Depth-comparison sample (`(image, sampler, coord, dref[, lod]) -> f32`).
+    ImageSampleDref {
+        /// Image binding `(set, binding)`.
+        image: (u32, u32),
+        /// Comparison sampler binding `(set, binding)`.
+        sampler: (u32, u32),
+        /// Normalized coordinate (`vec2<f32>` / `vec3<f32>`).
+        coord: ValueId,
+        /// Depth reference (`f32`).
+        dref: ValueId,
+        /// Optional explicit mip level (`f32`).
+        lod: Option<ValueId>,
+        /// Texture dimensionality.
+        dim: ImageDim,
     },
     /// Unfiltered texel load (`(image, coord, lod) -> vec4`).
     ImageLoad {
@@ -789,9 +836,15 @@ impl Op {
             | Op::Cmp(_, a, b)
             | Op::Store(_, a, b)
             | Op::Atomic(_, _, a, b)
+            | Op::ImageSampleBias { coord: a, bias: b, .. }
             | Op::ImageSampleLod { coord: a, lod: b, .. }
             | Op::ImageStore { coord: a, texel: b, .. }
             | Op::ReportIntersection { hit_t: a, hit_kind: b } => vec![*a, *b],
+            Op::ImageSampleDref { coord, dref, lod, .. } => {
+                let mut v = vec![*coord, *dref];
+                v.extend(lod);
+                v
+            }
             Op::Fma(a, b, c) | Op::Select(a, b, c) | Op::AtomicCompareExchange(_, a, b, c) => vec![*a, *b, *c],
             Op::RayQueryInitialize { ray_flags, cull_mask, origin, t_min, direction, t_max, .. } => {
                 vec![*ray_flags, *cull_mask, *origin, *t_min, *direction, *t_max]
@@ -839,9 +892,15 @@ impl Op {
             | Op::Cmp(_, a, b)
             | Op::Store(_, a, b)
             | Op::Atomic(_, _, a, b)
+            | Op::ImageSampleBias { coord: a, bias: b, .. }
             | Op::ImageSampleLod { coord: a, lod: b, .. }
             | Op::ImageStore { coord: a, texel: b, .. }
             | Op::ReportIntersection { hit_t: a, hit_kind: b } => vec![a, b],
+            Op::ImageSampleDref { coord, dref, lod, .. } => {
+                let mut v = vec![coord, dref];
+                v.extend(lod.iter_mut());
+                v
+            }
             Op::Fma(a, b, c) | Op::Select(a, b, c) | Op::AtomicCompareExchange(_, a, b, c) => vec![a, b, c],
             Op::RayQueryInitialize { ray_flags, cull_mask, origin, t_min, direction, t_max, .. } => {
                 vec![ray_flags, cull_mask, origin, t_min, direction, t_max]
@@ -1000,7 +1059,9 @@ fn collect_region_bindings(
         match n {
             Node::Inst(i) => match &i.op {
                 Op::ImageSample { image, sampler, .. }
-                | Op::ImageSampleLod { image, sampler, .. } => {
+                | Op::ImageSampleBias { image, sampler, .. }
+                | Op::ImageSampleLod { image, sampler, .. }
+                | Op::ImageSampleDref { image, sampler, .. } => {
                     images.push(*image);
                     samplers.push(*sampler);
                 }
@@ -1088,8 +1149,10 @@ impl Function {
                         Op::Discard => "discard".into(),
                         Op::Demote => "demote".into(),
                         Op::Deriv(d, a) => format!("{d:?} {a}"),
-                        Op::ImageSample { image, sampler, coord } => format!("image_sample {image:?} {sampler:?} {coord}"),
-                        Op::ImageSampleLod { image, sampler, coord, lod } => format!("image_sample_lod {image:?} {sampler:?} {coord}, {lod}"),
+                        Op::ImageSample { image, sampler, coord, dim } => format!("image_sample.{dim:?} {image:?} {sampler:?} {coord}"),
+                        Op::ImageSampleBias { image, sampler, coord, bias, dim } => format!("image_sample_bias.{dim:?} {image:?} {sampler:?} {coord}, bias={bias}"),
+                        Op::ImageSampleLod { image, sampler, coord, lod, dim } => format!("image_sample_lod.{dim:?} {image:?} {sampler:?} {coord}, {lod}"),
+                        Op::ImageSampleDref { image, sampler, coord, dref, lod, dim } => format!("image_sample_dref.{dim:?} {image:?} {sampler:?} {coord}, dref={dref} lod={lod:?}"),
                         Op::ImageLoad { image, coord, lod } => format!("image_load {image:?} {coord} lod={lod:?}"),
                         Op::ImageStore { image, coord, texel } => format!("image_store {image:?} {coord}, {texel}"),
                         Op::ImageQuerySize { image, lod } => format!("image_query_size {image:?} lod={lod:?}"),

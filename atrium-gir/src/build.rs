@@ -391,6 +391,21 @@ impl<'a> Builder<'a> {
         }
     }
 
+    fn image_dim(ty: &spv::Type) -> Result<ImageDim, BuildError> {
+        let d = match ty {
+            spv::Type::Image(d) | spv::Type::SampledImage(d) => d,
+            other => return malformed(format!("expected Image/SampledImage type, got {other:?}")),
+        };
+        match d {
+            spv::ImageDimensionality::Dim1D => Ok(ImageDim::Dim1D),
+            spv::ImageDimensionality::Dim2D => Ok(ImageDim::Dim2D),
+            spv::ImageDimensionality::Dim2DArray => Ok(ImageDim::Dim2DArray),
+            spv::ImageDimensionality::Dim3D => Ok(ImageDim::Dim3D),
+            spv::ImageDimensionality::Cube => Ok(ImageDim::Cube),
+            other => unsup(format!("image dimensionality {other:?}")),
+        }
+    }
+
     fn sampler_handle(&self, v: &spv::Value) -> Result<(u32, u32), BuildError> {
         match self.vals.get(&v.id) {
             Some(Val::Sampler(s, b)) => Ok((*s, *b)),
@@ -957,14 +972,38 @@ impl<'a> Builder<'a> {
             }
             S::ImageSampleImplicitLod { sampled_image, coord } => {
                 let (image, sampler) = self.sampled_image_handle(sampled_image)?;
+                let dim = Self::image_dim(&sampled_image.ty)?;
                 let c = self.val(coord)?;
-                Val::V(self.emit(r, rt()?, Op::ImageSample { image, sampler, coord: c }))
+                Val::V(self.emit(r, rt()?, Op::ImageSample { image, sampler, coord: c, dim }))
+            }
+            S::ImageSampleBias { sampled_image, coord, bias } => {
+                let (image, sampler) = self.sampled_image_handle(sampled_image)?;
+                let dim = Self::image_dim(&sampled_image.ty)?;
+                let c = self.val(coord)?;
+                let b = self.val(bias)?;
+                Val::V(self.emit(r, rt()?, Op::ImageSampleBias { image, sampler, coord: c, bias: b, dim }))
             }
             S::ImageSampleExplicitLod { sampled_image, coord, lod } => {
                 let (image, sampler) = self.sampled_image_handle(sampled_image)?;
+                let dim = Self::image_dim(&sampled_image.ty)?;
                 let c = self.val(coord)?;
                 let l = self.val(lod)?;
-                Val::V(self.emit(r, rt()?, Op::ImageSampleLod { image, sampler, coord: c, lod: l }))
+                Val::V(self.emit(r, rt()?, Op::ImageSampleLod { image, sampler, coord: c, lod: l, dim }))
+            }
+            S::ImageSampleDref { sampled_image, coord, dref } => {
+                let (image, sampler) = self.sampled_image_handle(sampled_image)?;
+                let dim = Self::image_dim(&sampled_image.ty)?;
+                let c = self.val(coord)?;
+                let d = self.val(dref)?;
+                Val::V(self.emit(r, rt()?, Op::ImageSampleDref { image, sampler, coord: c, dref: d, lod: None, dim }))
+            }
+            S::ImageSampleDrefExplicitLod { sampled_image, coord, dref, lod } => {
+                let (image, sampler) = self.sampled_image_handle(sampled_image)?;
+                let dim = Self::image_dim(&sampled_image.ty)?;
+                let c = self.val(coord)?;
+                let d = self.val(dref)?;
+                let l = self.val(lod)?;
+                Val::V(self.emit(r, rt()?, Op::ImageSampleDref { image, sampler, coord: c, dref: d, lod: Some(l), dim }))
             }
             S::ImageRead { image, coord } => {
                 let image = self.image_handle(image)?;

@@ -2530,10 +2530,26 @@ impl FnTranslator {
                 self.scalars.insert(result.id, res);
                 Ok(())
             }
+            Op::ImageSampleBias { .. } | Op::ImageSampleDrefExplicitLod { .. } => {
+                return Err(BackendError::Unsupported(
+                    "ImageSampleBias / ImageSampleDrefExplicitLod not supported in cranelift backend".to_string(),
+                ));
+            }
             Op::ImageSampleDref { sampled_image, coord, dref } => {
                 let result = inst.result.as_ref().ok_or_else(||
                     BackendError::Internal(
                         "ImageSampleDref without result".to_string()))?;
+                if !matches!(
+                    sampled_image.ty,
+                    atrium_spv_ir::Type::SampledImage(
+                        atrium_spv_ir::ImageDimensionality::Dim2D
+                    )
+                ) {
+                    return Err(BackendError::Unsupported(format!(
+                        "ImageSampleDref only supports Dim2D in cranelift backend, got {:?}",
+                        sampled_image.ty
+                    )));
+                }
                 let (_, binding) = self.image_handles.get(&sampled_image.id)
                     .copied()
                     .ok_or_else(|| BackendError::Internal(format!(
@@ -3724,6 +3740,82 @@ mod tests {
             let m = num_workgroups_ir(stage);
             for target in [Target::Aarch64FreeBSD, Target::X86_64FreeBSD] {
                 assert!(matches!(compile(&m, target), Err(BackendError::Unsupported(_))));
+            }
+        }
+    }
+
+    #[test]
+    fn image_sample_dref_rejects_non_2d_images() {
+        use atrium_spv_ir::ImageDimensionality;
+
+        for dim in [ImageDimensionality::Dim2DArray, ImageDimensionality::Cube] {
+            let img_ty = Type::SampledImage(dim);
+            let sampled_image = Value { id: ValueId(1), ty: img_ty.clone() };
+            let coord = Value { id: ValueId(2), ty: Type::Vec3(VecElement::F32) };
+            let dref = Value { id: ValueId(3), ty: Type::F32 };
+            let res = Value { id: ValueId(4), ty: Type::F32 };
+            let f_zero = Value { id: ValueId(5), ty: Type::F32 };
+            let insts = vec![
+                Inst {
+                    op: Op::ImageHandle { set: 0, binding: 0 },
+                    result: Some(sampled_image.clone()),
+                    source_spirv_offset: 0,
+                },
+                Inst {
+                    op: Op::ConstFloat { value: 0.0, kind: atrium_spv_ir::FloatKind::F32 },
+                    result: Some(f_zero.clone()),
+                    source_spirv_offset: 0,
+                },
+                Inst {
+                    op: Op::ConstVec(vec![f_zero.clone(), f_zero.clone(), f_zero.clone()]),
+                    result: Some(coord.clone()),
+                    source_spirv_offset: 0,
+                },
+                Inst {
+                    op: Op::ConstFloat { value: 0.0, kind: atrium_spv_ir::FloatKind::F32 },
+                    result: Some(dref.clone()),
+                    source_spirv_offset: 0,
+                },
+                Inst {
+                    op: Op::ImageSampleDref { sampled_image, coord, dref },
+                    result: Some(res),
+                    source_spirv_offset: 0,
+                },
+                Inst { op: Op::Return, result: None, source_spirv_offset: 0 },
+            ];
+            let entry_block = BlockId(0);
+            let mut blocks = HashMap::new();
+            blocks.insert(entry_block, Block { id: entry_block, kind: BlockKind::Linear, insts });
+            let m = Module {
+                functions: vec![Function {
+                    name: "main".to_string(),
+                    stage: ShaderStage::Fragment,
+                    params: Vec::new(),
+                    return_type: Type::Void,
+                    entry_block,
+                    blocks,
+                    local_size: None,
+                    ssbo_bindings: HashMap::new(),
+                    workgroup_size: 0,
+                    workgroup_var_offset: HashMap::new(),
+                    output_varying_byte_offset: HashMap::new(),
+                    input_varying_byte_offset: HashMap::new(),
+                    frag_depth_output: None,
+                    ubo_bindings: HashMap::new(),
+                    varying_output_bytes: 0,
+                    scratch_bytes: 0,
+                }],
+                entry_points: vec![EntryPoint { stage: ShaderStage::Fragment, function_index: 0, name: "main".to_string() }],
+                uniforms: Vec::new(),
+                push_constants_size: 0,
+                vertex_inputs: Vec::new(),
+                varyings: Vec::new(),
+            };
+            for target in [Target::Aarch64FreeBSD, Target::X86_64FreeBSD] {
+                assert!(
+                    matches!(compile(&m, target), Err(BackendError::Unsupported(_))),
+                    "dim {dim:?} should fail closed on {target:?}"
+                );
             }
         }
     }

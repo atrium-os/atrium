@@ -49,6 +49,7 @@ pub(super) const DB_SPI_VRS_CENTER_LOCATION: u32 = 0x28068;
 pub(super) const DB_SHADER_CONTROL: u32 = 0x2806c;
 pub(super) const DB_DEPTH_CONTROL: u32 = 0x28070;
 pub(super) const DB_STENCIL_CONTROL: u32 = 0x28074;
+pub(super) const DB_EQAA: u32 = 0x28078;
 pub(super) const DB_ALPHA_TO_MASK: u32 = 0x2807c;
 pub(super) const TA_BC_BASE_ADDR: u32 = 0x28080;
 pub(super) const DB_STENCIL_REF: u32 = 0x28088;

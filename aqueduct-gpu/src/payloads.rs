@@ -261,6 +261,47 @@ pub struct ImageWriteRegionPayload {
     pub pixels: Vec<u8>,
 }
 
+/// Vulkan image-view dimensionality tag for `OP_GPU_IMAGE_VIEW_CREATE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum WireImageViewType {
+    /// 2D texture view (`VK_IMAGE_VIEW_TYPE_2D`).
+    #[default]
+    Tex2D = 0,
+    /// 2D array texture view (`VK_IMAGE_VIEW_TYPE_2D_ARRAY`).
+    Tex2DArray = 1,
+    /// Cube map texture view (`VK_IMAGE_VIEW_TYPE_CUBE`, 6 layers).
+    Cube = 2,
+}
+
+/// Client → server: create an image view over an existing image (`OP_GPU_IMAGE_VIEW_CREATE`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageViewCreatePayload {
+    /// Client-assigned image-view ID (`IdNamespace::IcdRuntime`).
+    pub view_id: ResourceId,
+    /// Backing image created via `OP_GPU_IMAGE_CREATE`.
+    pub image_id: ResourceId,
+    /// View dimensionality (`Tex2D`, `Tex2DArray`, or `Cube`).
+    pub view_type: WireImageViewType,
+    /// Vulkan `VkFormat` numeric value for this view (`0` inherits image format).
+    pub format: u32,
+    /// First mipmap level accessible to the view.
+    pub base_mip_level: u32,
+    /// Number of accessible mipmap levels (`>= 1`).
+    pub level_count: u32,
+    /// First array layer accessible to the view.
+    pub base_array_layer: u32,
+    /// Number of accessible array layers (`>= 1`, `6` for `Cube`).
+    pub layer_count: u32,
+}
+
+/// Destroy an image view (`OP_GPU_IMAGE_VIEW_DESTROY`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageViewDestroyPayload {
+    /// The image view to release.
+    pub view_id: ResourceId,
+}
+
 // ───── Buffers ────────────────────────────────────────────────────
 
 /// Client → server: create a buffer. ID pre-assigned; no response.

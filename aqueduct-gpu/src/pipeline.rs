@@ -208,12 +208,28 @@ pub enum Tier2FrontFace {
 /// post-viewport-mapping winding matches the active cull mode
 /// and to apply depth-bias polygon offsets.  `PartialEq` only
 /// (not `Eq`) because the depth-bias factors are `f32`.
+/// Rasterization polygon mode (`VkPolygonMode`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Tier2PolygonMode {
+    /// Filled triangles (`VK_POLYGON_MODE_FILL`).
+    #[default]
+    Fill,
+    /// Wireframe edges (`VK_POLYGON_MODE_LINE`).
+    Line,
+    /// Vertex points (`VK_POLYGON_MODE_POINT`).
+    Point,
+}
+
+/// Tier-2 rasterizer fixed state, mirror of `VkPipelineRasterizationStateCreateInfo`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Tier2RasterState {
     /// Cull mode.
     pub cull_mode: Tier2CullMode,
     /// Front-face winding.
     pub front_face: Tier2FrontFace,
+    /// Polygon rasterization mode (`VK_POLYGON_MODE_*`).
+    #[serde(default)]
+    pub polygon_mode: Tier2PolygonMode,
     /// When true, the rasterizer is bypassed entirely --
     /// vertex stages still execute (for transform-feedback
     /// side effects) but no fragments are produced.  Mirror
@@ -777,5 +793,21 @@ mod tests {
         let back: Tier2PipelineStateBlob = postcard::from_bytes(&bytes).unwrap();
         assert_eq!(back.depth, blob.depth);
         assert_eq!(back.blend, blob.blend);
+    }
+
+    #[test]
+    fn tier2_raster_polygon_mode_roundtrip() {
+        let blob = Tier2PipelineStateBlob {
+            raster: Some(Tier2RasterState {
+                cull_mode: Tier2CullMode::Back,
+                front_face: Tier2FrontFace::Clockwise,
+                polygon_mode: Tier2PolygonMode::Line,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let bytes = postcard::to_allocvec(&blob).unwrap();
+        let back: Tier2PipelineStateBlob = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(back.raster.unwrap().polygon_mode, Tier2PolygonMode::Line);
     }
 }

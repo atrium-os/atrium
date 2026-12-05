@@ -1833,8 +1833,10 @@ impl<'f> Lower<'f> {
             | Op::CombineSampledImage { .. }
             | Op::Derivative { .. }
             | Op::ImageSampleImplicitLod { .. }
+            | Op::ImageSampleBias { .. }
             | Op::ImageSampleExplicitLod { .. }
             | Op::ImageSampleDref { .. }
+            | Op::ImageSampleDrefExplicitLod { .. }
             | Op::ImageGather { .. }
             | Op::ImageFetch { .. }
             | Op::SampledImageQuerySizeLod { .. }
@@ -2086,8 +2088,14 @@ impl<'f> Lower<'f> {
                 self.call_helper(table, fn_off, args, None);
                 self.out_buf_result(inst, 4)?;
             }
+            Op::ImageSampleBias { .. } | Op::ImageSampleDrefExplicitLod { .. } => {
+                return unsupported("ImageSampleBias / ImageSampleDrefExplicitLod");
+            }
             Op::ImageSampleDref { sampled_image, coord, dref } => {
                 self.require_stage(ShaderStage::Fragment, &name)?;
+                if !matches!(sampled_image.ty, Type::SampledImage(ImageDimensionality::Dim2D)) {
+                    return unsupported("ImageSampleDref non-Dim2D");
+                }
                 let b = self.binding_of(sampled_image)?;
                 let c = self.lanes_class(coord, Class::X, 2, &name)?;
                 let r = self.lanes_class(dref, Class::X, 1, &name)?;

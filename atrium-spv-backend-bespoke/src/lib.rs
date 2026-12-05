@@ -4598,9 +4598,11 @@ fn emit_function(
             // Unsupported so the compiler falls back to the
             // cranelift backend, which lowers it through the
             // `atrium_tex_sample_2d_dref` helper (#64).
-            Op::ImageSampleDref { .. } => {
+            Op::ImageSampleDref { .. }
+            | Op::ImageSampleDrefExplicitLod { .. }
+            | Op::ImageSampleBias { .. } => {
                 return Err(BackendError::Unsupported(
-                    "ImageSampleDref (shadow sample) -- handled by cranelift".into()));
+                    "ImageSampleDref / ImageSampleBias -- not handled by bespoke".into()));
             }
             Op::Derivative { .. } => {
                 // Screen-space derivatives need the 2x2-quad

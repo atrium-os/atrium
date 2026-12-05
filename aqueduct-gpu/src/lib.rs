@@ -78,6 +78,7 @@ pub use opcodes::{
     OP_GPU_HANDSHAKE,
     OP_GPU_MEMORY_CREATE, OP_GPU_MEMORY_DESTROY,
     OP_GPU_IMAGE_CREATE, OP_GPU_IMAGE_DESTROY,
+    OP_GPU_IMAGE_VIEW_CREATE, OP_GPU_IMAGE_VIEW_DESTROY,
     OP_GPU_BUFFER_CREATE, OP_GPU_BUFFER_DESTROY, OP_GPU_BUFFER_WRITE,
     OP_GPU_BUFFER_READ, OP_GPU_BUFFER_DEVICE_ADDRESS,
     OP_GPU_SAMPLER_CREATE, OP_GPU_SAMPLER_DESTROY,
@@ -98,7 +99,7 @@ pub use pipeline::{
     Tier2BlendFactor, Tier2BlendOp, Tier2BlendState,
     Tier2CompareOp, Tier2ComputeStateBlob, Tier2CullMode,
     Tier2DepthState, Tier2FrontFace, Tier2PipelineStateBlob,
-    Tier2PrimitiveTopology, Tier2RasterState, Tier2StencilOp,
+    Tier2PrimitiveTopology, Tier2PolygonMode, Tier2RasterState, Tier2StencilOp,
     Tier2StencilOpState, Tier2StencilState, VertexAttributeDesc,
     VertexBindingDesc, VertexFormat, VertexInputState,
 };

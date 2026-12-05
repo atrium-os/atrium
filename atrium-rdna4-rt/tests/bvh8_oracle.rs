@@ -1,10 +1,11 @@
 use atrium_rdna4_rt::{
     build_blas, build_tlas, bvh_rsrc_descriptor, bvh_rsrc_descriptor_with_flags,
     decode_bvh_rsrc_descriptor, instance_flags, invert_3x4, node_ptr_byte_offset, node_ptr_type,
-    pack_node_ptr, parse_spirv_words, ray_flags, spirv_words_to_bytes, trace_blas, trace_tlas,
-    AccelStructHeader, AccelStructKind, BlasBinding, BoxChildInput, BoxSortMode, BuildOptions,
-    BuildQuality, ChildInfo, GpuBvhBuilderShaders, HwInstanceNode, InstanceInput, MeshGeometry,
-    NodeType, PrimitiveStructure, PrimitiveTriangle, QuantizedBvh8BoxNode, Ray, RtDispatchPlan,
+    pack_node_ptr, parse_spirv_words, ray_flags, refit_blas, refit_blas_geometries, refit_tlas,
+    spirv_words_to_bytes, trace_blas, trace_tlas, AccelStructHeader, AccelStructKind, BlasBinding,
+    BlasGeometryInput, BoxChildInput, BoxSortMode, BuildOptions, BuildQuality, ChildInfo,
+    GpuBvhBuilderShaders, HwInstanceNode, InstanceInput, MeshGeometry, NodeType,
+    PrimitiveStructure, PrimitiveTriangle, QuantizedBvh8BoxNode, Ray, RayHit, RtDispatchPlan,
     RtError, SbtLayout, SbtProperties, SbtRecord, TriangleInput, INVALID_NODE, NODE_ALIGN_BYTES,
     OBB_IDENTITY_INDEX, ROOT_NODE_PTR, RTIP3_1_INSTANCE_NODE_PARENT_POINTER_OFFSET,
     SQ_RSRC_IMG_TYPE_BVH,
@@ -1191,5 +1192,1098 @@ fn regression_box_quantization_oracle_sbt_and_descriptors() {
     assert!(matches!(
         t.retarget_instance_blas(0, 0x1234, b.root_node_ptr),
         Err(RtError::UnalignedAddress { .. })
+    ));
+}
+
+#[test]
+fn refit_blas_animated_deform_multi_geom_and_compressed_leaves() {
+    // 1. Multi-node uncompressed mesh (6x4 grid = 48 triangles, multi-level BVH8)
+    let mut tris = Vec::new();
+    for y in 0..4u32 {
+        for x in 0..6u32 {
+            let x0 = x as f32;
+            let y0 = y as f32;
+            let base = tris.len() as u32;
+            tris.push(TriangleInput {
+                v0: [x0, y0, 0.0],
+                v1: [x0 + 1.0, y0, 0.0],
+                v2: [x0, y0 + 1.0, 0.0],
+                geom_id: 2,
+                prim_id: base,
+                opaque: true,
+                double_sided: true,
+            });
+            tris.push(TriangleInput {
+                v0: [x0 + 1.0, y0, 0.0],
+                v1: [x0 + 1.0, y0 + 1.0, 0.0],
+                v2: [x0, y0 + 1.0, 0.0],
+                geom_id: 2,
+                prim_id: base + 1,
+                opaque: true,
+                double_sided: true,
+            });
+        }
+    }
+    let mut blas = build_blas(
+        &tris,
+        BuildOptions {
+            quality: BuildQuality::HighQualitySah,
+            compress_leaves: false,
+            base_va: 0x10_0000,
+        },
+    )
+    .unwrap();
+    assert!(blas.header.internal_node_count > 1);
+
+    // Before refit: ray at (2.2, 1.3, 5.0) hits at z = 0 (t = 5.0); ray at (12.2, 1.3, 5.0) misses.
+    let hit_before = trace_blas(
+        &blas.bytes,
+        Ray::primary([2.2, 1.3, 5.0], [0.0, 0.0, -1.0], 0.01, 50.0),
+    )
+    .unwrap()
+    .expect("hit before refit");
+    assert!((hit_before.t - 5.0).abs() < 1e-4);
+    assert!(trace_blas(
+        &blas.bytes,
+        Ray::primary([12.2, 1.3, 5.0], [0.0, 0.0, -1.0], 0.01, 50.0),
+    )
+    .unwrap()
+    .is_none());
+
+    // Deform: shrink & shift triangles to x in [10.0..13.0], y in [0.0..2.0], z = -2.5 + 0.1*x
+    let deformed: Vec<[[f32; 3]; 3]> = tris
+        .iter()
+        .map(|t| {
+            let xform = |v: [f32; 3]| {
+                let nx = 10.0 + v[0] * 0.5;
+                let ny = v[1] * 0.5;
+                let nz = -2.5 + 0.1 * nx;
+                [nx, ny, nz]
+            };
+            [xform(t.v0), xform(t.v1), xform(t.v2)]
+        })
+        .collect();
+
+    refit_blas(&mut blas.bytes, &deformed).unwrap();
+
+    // Verify header root AABB updated to exact deformed bounds.
+    let hdr_after = AccelStructHeader::from_bytes(&blas.bytes).unwrap();
+    assert!((hdr_after.aabb_min[0] - 10.0).abs() < 1e-5);
+    assert!((hdr_after.aabb_max[0] - 13.0).abs() < 1e-5);
+    assert!((hdr_after.aabb_min[1] - 0.0).abs() < 1e-5);
+    assert!((hdr_after.aabb_max[1] - 2.0).abs() < 1e-5);
+    assert!((hdr_after.aabb_min[2] - (-1.5)).abs() < 1e-5);
+    assert!((hdr_after.aabb_max[2] - (-1.2)).abs() < 1e-5);
+
+    // Old position now misses; new position hits at exact deformed z!
+    assert!(trace_blas(
+        &blas.bytes,
+        Ray::primary([2.2, 1.3, 5.0], [0.0, 0.0, -1.0], 0.01, 50.0),
+    )
+    .unwrap()
+    .is_none());
+    let hit_after = trace_blas(
+        &blas.bytes,
+        Ray::primary([12.2, 1.3, 5.0], [0.0, 0.0, -1.0], 0.01, 50.0),
+    )
+    .unwrap()
+    .expect("hit after refit at shifted tighter bounds");
+    let expected_z = -2.5 + 0.1 * 12.2;
+    assert!((hit_after.t - (5.0 - expected_z)).abs() < 1e-4);
+    assert_eq!(hit_after.geom_id, 2);
+
+    // 2. Multi-geometry BLAS where prim_ids overlap across geom_id 0 and geom_id 1
+    let mut multi_geom_tris = Vec::new();
+    for p in 0..4u32 {
+        let x = p as f32 * 2.0;
+        multi_geom_tris.push(TriangleInput {
+            v0: [x, 0.0, 0.0],
+            v1: [x + 1.0, 0.0, 0.0],
+            v2: [x, 1.0, 0.0],
+            geom_id: 0,
+            prim_id: p,
+            opaque: true,
+            double_sided: true,
+        });
+        multi_geom_tris.push(TriangleInput {
+            v0: [x, 5.0, 0.0],
+            v1: [x + 1.0, 5.0, 0.0],
+            v2: [x, 6.0, 0.0],
+            geom_id: 1,
+            prim_id: p,
+            opaque: true,
+            double_sided: true,
+        });
+    }
+    let mut mg_blas = build_blas(&multi_geom_tris, BuildOptions::default()).unwrap();
+    let flat_wrong: Vec<[[f32; 3]; 3]> = multi_geom_tris
+        .iter()
+        .map(|t| [t.v0, t.v1, t.v2])
+        .collect();
+    // Single-slice refit_blas must reject overlapping prim_ids across geometries.
+    assert!(refit_blas(&mut mg_blas.bytes, &flat_wrong).is_err());
+
+    let g0_new: Vec<[[f32; 3]; 3]> = (0..4)
+        .map(|p| {
+            let x = p as f32 * 2.0;
+            [[x, 0.0, 3.0], [x + 1.0, 0.0, 3.0], [x, 1.0, 3.0]]
+        })
+        .collect();
+    let g1_new: Vec<[[f32; 3]; 3]> = (0..4)
+        .map(|p| {
+            let x = p as f32 * 2.0;
+            [[x, 5.0, -3.0], [x + 1.0, 5.0, -3.0], [x, 6.0, -3.0]]
+        })
+        .collect();
+    refit_blas_geometries(
+        &mut mg_blas.bytes,
+        &[
+            BlasGeometryInput {
+                geom_id: 0,
+                triangles: &g0_new,
+            },
+            BlasGeometryInput {
+                geom_id: 1,
+                triangles: &g1_new,
+            },
+        ],
+    )
+    .unwrap();
+    let h_g0 = trace_blas(
+        &mg_blas.bytes,
+        Ray::primary([2.2, 0.2, 10.0], [0.0, 0.0, -1.0], 0.01, 50.0),
+    )
+    .unwrap()
+    .expect("hit geom 0 after multi-geom refit");
+    assert_eq!(h_g0.geom_id, 0);
+    assert_eq!(h_g0.prim_id, 1);
+    assert!((h_g0.t - 7.0).abs() < 1e-4);
+
+    let h_g1 = trace_blas(
+        &mg_blas.bytes,
+        Ray::primary([4.2, 5.2, 10.0], [0.0, 0.0, -1.0], 0.01, 50.0),
+    )
+    .unwrap()
+    .expect("hit geom 1 after multi-geom refit");
+    assert_eq!(h_g1.geom_id, 1);
+    assert_eq!(h_g1.prim_id, 2);
+    assert!((h_g1.t - 13.0).abs() < 1e-4);
+
+    // 3. Compressed leaf refit: small rigid shift fits in 128B compressed block; wide expansion errors cleanly.
+    let center = [100.0f32, 100.0, 100.0];
+    let ring: [[f32; 3]; 7] = (0..7)
+        .map(|i| {
+            let a = (i as f32) * 0.4;
+            [100.0 + a.cos() * 0.05, 100.0 + a.sin() * 0.05, 100.0]
+        })
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    let fan: Vec<TriangleInput> = (0..6u32)
+        .map(|i| TriangleInput {
+            v0: center,
+            v1: ring[i as usize],
+            v2: ring[i as usize + 1],
+            geom_id: 0,
+            prim_id: i,
+            opaque: true,
+            double_sided: true,
+        })
+        .collect();
+    let mut comp_blas = build_blas(
+        &fan,
+        BuildOptions {
+            quality: BuildQuality::HighQualitySah,
+            compress_leaves: true,
+            base_va: 0x20_0000,
+        },
+    )
+    .unwrap();
+    assert_eq!(comp_blas.header.leaf_node_count, 1);
+
+    let shifted_fan: Vec<[[f32; 3]; 3]> = fan
+        .iter()
+        .map(|t| {
+            let sh = |v: [f32; 3]| [v[0] + 1.0, v[1] + 1.0, v[2] + 1.0];
+            [sh(t.v0), sh(t.v1), sh(t.v2)]
+        })
+        .collect();
+    refit_blas(&mut comp_blas.bytes, &shifted_fan).unwrap();
+    let h_comp = trace_blas(
+        &comp_blas.bytes,
+        Ray::primary([101.02, 101.01, 105.0], [0.0, 0.0, -1.0], 0.01, 20.0),
+    )
+    .unwrap()
+    .expect("hit shifted compressed leaf");
+    assert!((h_comp.t - 4.0).abs() < 1e-4);
+    assert!(trace_blas(
+        &comp_blas.bytes,
+        Ray::primary([100.02, 100.01, 105.0], [0.0, 0.0, -1.0], 0.01, 20.0),
+    )
+    .unwrap()
+    .is_none());
+
+    // Wide spread across sign boundaries overflows single compressed 128B block capacity -> Err, no mutation!
+    let snapshot = comp_blas.bytes.clone();
+    let wide_fan: Vec<[[f32; 3]; 3]> = (0..6)
+        .map(|i| {
+            let s = if i % 2 == 0 { 1.0 } else { -1.0 };
+            let f = (i as f32 + 1.0) * 137.0 * s;
+            [[f, -f * 0.5, f * 0.25], [f + 10.0, f, -f], [-f, f + 20.0, f]]
+        })
+        .collect();
+    assert!(matches!(
+        refit_blas(&mut comp_blas.bytes, &wide_fan),
+        Err(RtError::OutOfBounds { .. })
+    ));
+    assert_eq!(comp_blas.bytes, snapshot);
+}
+
+#[test]
+fn refit_tlas_animated_transform_and_instance_switch() {
+    // BLAS 0: unit cube [-0.5..0.5]^3 (geom_id = 10)
+    let mut cube_tris = Vec::new();
+    push_box(&mut cube_tris, [-0.5, -0.5, -0.5], [0.5, 0.5, 0.5], 10);
+    let mut cube_blas = build_blas(
+        &cube_tris,
+        BuildOptions {
+            quality: BuildQuality::HighQualitySah,
+            compress_leaves: false,
+            base_va: 0x10_0000,
+        },
+    )
+    .unwrap();
+
+    // BLAS 1: tall box [-0.5, -1.5, -0.5]..[0.5, 1.5, 0.5] (geom_id = 20)
+    let mut tall_tris = Vec::new();
+    push_box(&mut tall_tris, [-0.5, -1.5, -0.5], [0.5, 1.5, 0.5], 20);
+    let tall_blas = build_blas(
+        &tall_tris,
+        BuildOptions {
+            quality: BuildQuality::HighQualitySah,
+            compress_leaves: false,
+            base_va: 0x20_0000,
+        },
+    )
+    .unwrap();
+
+    let mut instances = [
+        InstanceInput {
+            object_to_world: [
+                [1.0, 0.0, 0.0, -5.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            blas_va: cube_blas.base_va,
+            blas_root_node_ptr: cube_blas.root_node_ptr,
+            blas_aabb_min: cube_blas.header.aabb_min,
+            blas_aabb_max: cube_blas.header.aabb_max,
+            instance_custom_index: 100,
+            instance_id: 0,
+            mask: 0xff,
+            sbt_offset: 0,
+            flags: 0,
+        },
+        InstanceInput {
+            object_to_world: [
+                [1.0, 0.0, 0.0, 5.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            blas_va: tall_blas.base_va,
+            blas_root_node_ptr: tall_blas.root_node_ptr,
+            blas_aabb_min: tall_blas.header.aabb_min,
+            blas_aabb_max: tall_blas.header.aabb_max,
+            instance_custom_index: 200,
+            instance_id: 1,
+            mask: 0xff,
+            sbt_offset: 1,
+            flags: 0,
+        },
+    ];
+
+    let mut tlas = build_tlas(
+        &instances,
+        BuildOptions {
+            quality: BuildQuality::HighQualitySah,
+            compress_leaves: false,
+            base_va: 0x30_0000,
+        },
+    )
+    .unwrap();
+
+    let bindings = [
+        BlasBinding {
+            base_va: cube_blas.base_va,
+            bytes: &cube_blas.bytes,
+        },
+        BlasBinding {
+            base_va: tall_blas.base_va,
+            bytes: &tall_blas.bytes,
+        },
+    ];
+    let init_h0 = trace_tlas(
+        &tlas.bytes,
+        &bindings,
+        Ray::primary([-5.0, 0.0, 5.0], [0.0, 0.0, -1.0], 0.01, 50.0),
+    )
+    .unwrap()
+    .expect("initial hit instance 0");
+    assert_eq!(init_h0.instance_id, 0);
+    assert_eq!(init_h0.geom_id, 10);
+
+    let init_h1 = trace_tlas(
+        &tlas.bytes,
+        &bindings,
+        Ray::primary([5.0, 1.2, 5.0], [0.0, 0.0, -1.0], 0.01, 50.0),
+    )
+    .unwrap()
+    .expect("initial hit instance 1");
+    assert_eq!(init_h1.instance_id, 1);
+    assert_eq!(init_h1.geom_id, 20);
+
+    // Refit cube_blas (stretch cube along Z to [-0.5..2.5]) and swap/rotate both TLAS instances!
+    let stretched_cube: Vec<[[f32; 3]; 3]> = cube_tris
+        .iter()
+        .map(|t| {
+            let s = |v: [f32; 3]| [v[0], v[1], if v[2] > 0.0 { 2.5 } else { v[2] }];
+            [s(t.v0), s(t.v1), s(t.v2)]
+        })
+        .collect();
+    refit_blas(&mut cube_blas.bytes, &stretched_cube).unwrap();
+    let cube_hdr = AccelStructHeader::from_bytes(&cube_blas.bytes).unwrap();
+
+    // Instance 0 switches to tall_blas, rotated 90 deg around Z at (0.0, 4.0, -1.0) -> X span [-1.5..1.5]
+    instances[0] = InstanceInput {
+        object_to_world: [
+            [0.0, -1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 4.0],
+            [0.0, 0.0, 1.0, -1.0],
+        ],
+        blas_va: tall_blas.base_va,
+        blas_root_node_ptr: tall_blas.root_node_ptr,
+        blas_aabb_min: tall_blas.header.aabb_min,
+        blas_aabb_max: tall_blas.header.aabb_max,
+        instance_custom_index: 101,
+        instance_id: 0,
+        mask: 0x0f,
+        sbt_offset: 3,
+        flags: 0,
+    };
+    // Instance 1 switches to refitted cube_blas at (-5.0, 0.0, 0.0)
+    instances[1] = InstanceInput {
+        object_to_world: [
+            [1.0, 0.0, 0.0, -5.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ],
+        blas_va: cube_hdr.self_va,
+        blas_root_node_ptr: cube_hdr.root_node_ptr,
+        blas_aabb_min: cube_hdr.aabb_min,
+        blas_aabb_max: cube_hdr.aabb_max,
+        instance_custom_index: 202,
+        instance_id: 1,
+        mask: 0xf0,
+        sbt_offset: 7,
+        flags: 0,
+    };
+
+    refit_tlas(&mut tlas.bytes, &instances, &[cube_hdr, tall_blas.header]).unwrap();
+
+    let updated_bindings = [
+        BlasBinding {
+            base_va: cube_blas.base_va,
+            bytes: &cube_blas.bytes,
+        },
+        BlasBinding {
+            base_va: tall_blas.base_va,
+            bytes: &tall_blas.bytes,
+        },
+    ];
+
+    // Old position x = +5.0 now misses completely.
+    assert!(trace_tlas(
+        &tlas.bytes,
+        &updated_bindings,
+        Ray::primary([5.0, 0.0, 5.0], [0.0, 0.0, -1.0], 0.01, 50.0),
+    )
+    .unwrap()
+    .is_none());
+
+    // Position (-5.0, 0.0, 5.0) now hits Instance 1 (refitted cube_blas front face at z = 2.5 -> t = 2.5)!
+    let new_h1 = trace_tlas(
+        &tlas.bytes,
+        &updated_bindings,
+        Ray::primary([-5.0, 0.0, 5.0], [0.0, 0.0, -1.0], 0.01, 50.0),
+    )
+    .unwrap()
+    .expect("hit switched instance 1");
+    assert_eq!(new_h1.instance_id, 1);
+    assert_eq!(new_h1.instance_custom_index, 202);
+    assert_eq!(new_h1.sbt_offset, 7);
+    assert_eq!(new_h1.geom_id, 10);
+    assert!((new_h1.t - 2.5).abs() < 1e-4);
+
+    // Position (1.2, 4.0, 5.0) hits Instance 0 (rotated tall_blas at z = -0.5 -> t = 5.5)!
+    let new_h0 = trace_tlas(
+        &tlas.bytes,
+        &updated_bindings,
+        Ray::primary([1.2, 4.0, 5.0], [0.0, 0.0, -1.0], 0.01, 50.0),
+    )
+    .unwrap()
+    .expect("hit rotated switched instance 0");
+    assert_eq!(new_h0.instance_id, 0);
+    assert_eq!(new_h0.instance_custom_index, 101);
+    assert_eq!(new_h0.sbt_offset, 3);
+    assert_eq!(new_h0.geom_id, 20);
+    assert!((new_h0.t - 5.5).abs() < 1e-4);
+
+    // Mask check: cull_mask = 0x0f skips Instance 1 (mask 0xf0) and hits only Instance 0.
+    assert!(trace_tlas(
+        &tlas.bytes,
+        &updated_bindings,
+        Ray {
+            cull_mask: 0x0f,
+            ..Ray::primary([-5.0, 0.0, 5.0], [0.0, 0.0, -1.0], 0.01, 50.0)
+        },
+    )
+    .unwrap()
+    .is_none());
+}
+
+fn brute_force_tlas_trace(
+    instances: &[InstanceInput],
+    blas_tris: &[&[TriangleInput]],
+    blas_vas: &[u64],
+    ray: Ray,
+) -> Option<RayHit> {
+    let mut best: Option<RayHit> = None;
+    let mut cur_tmax = ray.t_max;
+    if cur_tmax < ray.t_min || (ray.flags & ray_flags::SKIP_TRIANGLES) != 0 {
+        return None;
+    }
+    let xf_pt = |m: &[[f32; 4]; 3], p: [f32; 3]| {
+        [
+            m[0][0] * p[0] + m[0][1] * p[1] + m[0][2] * p[2] + m[0][3],
+            m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2] + m[1][3],
+            m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2] + m[2][3],
+        ]
+    };
+    let xf_vec = |m: &[[f32; 4]; 3], v: [f32; 3]| {
+        [
+            m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+            m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+            m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+        ]
+    };
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross = |a: [f32; 3], b: [f32; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+
+    for inst in instances {
+        if (inst.mask & ray.cull_mask) == 0 || inst.blas_root_node_ptr == INVALID_NODE {
+            continue;
+        }
+        let wto = invert_3x4(&inst.object_to_world).unwrap();
+        let ro = xf_pt(&wto, ray.origin);
+        let rd = xf_vec(&wto, ray.direction);
+        let b_idx = blas_vas.iter().position(|&va| va == inst.blas_va).unwrap();
+        for tri in blas_tris[b_idx] {
+            let mut opaque = tri.opaque;
+            if (inst.flags & instance_flags::FORCE_OPAQUE) != 0 {
+                opaque = true;
+            } else if (inst.flags & instance_flags::FORCE_NO_OPAQUE) != 0 {
+                opaque = false;
+            }
+            if (ray.flags & ray_flags::OPAQUE) != 0 {
+                opaque = true;
+            } else if (ray.flags & ray_flags::NO_OPAQUE) != 0 {
+                opaque = false;
+            }
+            if opaque && (ray.flags & ray_flags::CULL_OPAQUE) != 0 {
+                continue;
+            }
+            if !opaque && (ray.flags & ray_flags::CULL_NO_OPAQUE) != 0 {
+                continue;
+            }
+
+            let e1 = [
+                tri.v1[0] - tri.v0[0],
+                tri.v1[1] - tri.v0[1],
+                tri.v1[2] - tri.v0[2],
+            ];
+            let e2 = [
+                tri.v2[0] - tri.v0[0],
+                tri.v2[1] - tri.v0[1],
+                tri.v2[2] - tri.v0[2],
+            ];
+            let pvec = cross(rd, e2);
+            let det = dot(e1, pvec);
+            if det.abs() < 1e-12 {
+                continue;
+            }
+            let raw_ff = det > 0.0;
+            let inv_det = 1.0 / det;
+            let tvec = [ro[0] - tri.v0[0], ro[1] - tri.v0[1], ro[2] - tri.v0[2]];
+            let u = dot(tvec, pvec) * inv_det;
+            if !(0.0..=1.0).contains(&u) {
+                continue;
+            }
+            let qvec = cross(tvec, e1);
+            let v = dot(rd, qvec) * inv_det;
+            if v < 0.0 || u + v > 1.0 {
+                continue;
+            }
+            let t = dot(e2, qvec) * inv_det;
+            if t < ray.t_min || t > cur_tmax {
+                continue;
+            }
+            let front_face = if (inst.flags & instance_flags::TRIANGLE_FLIP_FACING) != 0 {
+                !raw_ff
+            } else {
+                raw_ff
+            };
+            let cull_disabled =
+                tri.double_sided || (inst.flags & instance_flags::TRIANGLE_FACING_CULL_DISABLE) != 0;
+            if !cull_disabled {
+                if !front_face && (ray.flags & ray_flags::CULL_BACK_FACING) != 0 {
+                    continue;
+                }
+                if front_face && (ray.flags & ray_flags::CULL_FRONT_FACING) != 0 {
+                    continue;
+                }
+            }
+            cur_tmax = t;
+            best = Some(RayHit {
+                t,
+                bary: [u, v],
+                prim_id: tri.prim_id,
+                geom_id: tri.geom_id,
+                instance_id: inst.instance_id,
+                instance_custom_index: inst.instance_custom_index,
+                sbt_offset: inst.sbt_offset,
+                front_face,
+                opaque,
+                world_to_object: wto,
+                object_to_world: inst.object_to_world,
+            });
+            if (ray.flags & ray_flags::TERMINATE_ON_FIRST_HIT) != 0 {
+                return best;
+            }
+        }
+    }
+    best
+}
+
+#[test]
+fn oracle_large_multi_blas_8_instance_sah_and_lbvh_100_rays() {
+    // BLAS 0: 6x6 undulating grid = 72 triangles (>= 64)
+    let mut g_verts = Vec::new();
+    let mut g_indices = Vec::new();
+    for z in 0..7 {
+        for x in 0..7 {
+            let fx = (x as f32) * 0.4 - 1.2;
+            let fz = (z as f32) * 0.4 - 1.2;
+            let fy = (fx * 1.3).sin() * (fz * 1.1).cos() * 0.35;
+            g_verts.push([fx, fy, fz]);
+        }
+    }
+    for z in 0..6u32 {
+        for x in 0..6u32 {
+            let i0 = z * 7 + x;
+            let i1 = i0 + 1;
+            let i2 = i0 + 7;
+            let i3 = i2 + 1;
+            g_indices.extend_from_slice(&[i0, i2, i1, i1, i2, i3]);
+        }
+    }
+    let grid_tris = MeshGeometry {
+        vertices: &g_verts,
+        indices: Some(&g_indices),
+        geom_id: 1,
+        opaque: true,
+        double_sided: false,
+    }
+    .to_triangles()
+    .unwrap();
+    assert_eq!(grid_tris.len(), 72);
+
+    // BLAS 1: 4x8 subdivided wavy wall = 64 triangles
+    let mut w_verts = Vec::new();
+    let mut w_indices = Vec::new();
+    for y in 0..5 {
+        for x in 0..9 {
+            let fx = (x as f32) * 0.25 - 1.0;
+            let fy = (y as f32) * 0.4 - 0.8;
+            let fz = ((fx + fy) * 1.7).sin() * 0.2;
+            w_verts.push([fx, fy, fz]);
+        }
+    }
+    for y in 0..4u32 {
+        for x in 0..8u32 {
+            let i0 = y * 9 + x;
+            let i1 = i0 + 1;
+            let i2 = i0 + 9;
+            let i3 = i2 + 1;
+            w_indices.extend_from_slice(&[i0, i1, i2, i1, i3, i2]);
+        }
+    }
+    let wall_tris = MeshGeometry {
+        vertices: &w_verts,
+        indices: Some(&w_indices),
+        geom_id: 2,
+        opaque: false,
+        double_sided: true,
+    }
+    .to_triangles()
+    .unwrap();
+    assert_eq!(wall_tris.len(), 64);
+
+    let blas_grid_sah = build_blas(
+        &grid_tris,
+        BuildOptions {
+            quality: BuildQuality::HighQualitySah,
+            compress_leaves: false,
+            base_va: 0x10_0000,
+        },
+    )
+    .unwrap();
+    let blas_wall_sah = build_blas(
+        &wall_tris,
+        BuildOptions {
+            quality: BuildQuality::HighQualitySah,
+            compress_leaves: false,
+            base_va: 0x20_0000,
+        },
+    )
+    .unwrap();
+    let blas_grid_lbvh = build_blas(
+        &grid_tris,
+        BuildOptions {
+            quality: BuildQuality::FastLbvh,
+            compress_leaves: false,
+            base_va: 0x10_0000,
+        },
+    )
+    .unwrap();
+    let blas_wall_lbvh = build_blas(
+        &wall_tris,
+        BuildOptions {
+            quality: BuildQuality::FastLbvh,
+            compress_leaves: false,
+            base_va: 0x20_0000,
+        },
+    )
+    .unwrap();
+
+    // 8 instances mixing rotations, scales, translations, masks, and instance flags.
+    let mut instances = Vec::with_capacity(8);
+    for i in 0..8u32 {
+        let use_wall = i % 2 == 1;
+        let angle = (i as f32) * 0.35;
+        let (c, s) = (angle.cos(), angle.sin());
+        let scale = 1.0 + (i % 3) as f32 * 0.25;
+        let tx = ((i % 4) as f32 - 1.5) * 2.5;
+        let ty = ((i / 4) as f32 - 0.5) * 2.0;
+        let tz = -((i as f32) * 0.7);
+        let blas = if use_wall {
+            &blas_wall_sah
+        } else {
+            &blas_grid_sah
+        };
+        let flags = match i % 4 {
+            1 => instance_flags::FORCE_OPAQUE,
+            2 => instance_flags::TRIANGLE_FLIP_FACING,
+            3 => instance_flags::FORCE_NO_OPAQUE | instance_flags::TRIANGLE_FACING_CULL_DISABLE,
+            _ => 0,
+        };
+        // Even instances (horizontal grid) get a 55 deg tilt around X so -Z rays hit them broadly;
+        // odd instances (vertical wall) rotate around Y.
+        let otw = if use_wall {
+            [
+                [c * scale, 0.0, s * scale, tx],
+                [0.0, scale, 0.0, ty],
+                [-s * scale, 0.0, c * scale, tz],
+            ]
+        } else {
+            let (tx_c, tx_s) = (0.95f32.cos(), 0.95f32.sin());
+            [
+                [scale, 0.0, 0.0, tx],
+                [0.0, tx_c * scale, -tx_s * scale, ty],
+                [0.0, tx_s * scale, tx_c * scale, tz],
+            ]
+        };
+        instances.push(InstanceInput {
+            object_to_world: otw,
+            blas_va: blas.base_va,
+            blas_root_node_ptr: blas.root_node_ptr,
+            blas_aabb_min: blas.header.aabb_min,
+            blas_aabb_max: blas.header.aabb_max,
+            instance_custom_index: 1000 + i * 10,
+            instance_id: i,
+            mask: if i == 7 { 0x02 } else { 0xff },
+            sbt_offset: i * 2,
+            flags,
+        });
+    }
+
+    let tlas_sah = build_tlas(
+        &instances,
+        BuildOptions {
+            quality: BuildQuality::HighQualitySah,
+            compress_leaves: false,
+            base_va: 0x40_0000,
+        },
+    )
+    .unwrap();
+    let tlas_lbvh = build_tlas(
+        &instances,
+        BuildOptions {
+            quality: BuildQuality::FastLbvh,
+            compress_leaves: false,
+            base_va: 0x50_0000,
+        },
+    )
+    .unwrap();
+
+    let bindings_sah = [
+        BlasBinding {
+            base_va: blas_grid_sah.base_va,
+            bytes: &blas_grid_sah.bytes,
+        },
+        BlasBinding {
+            base_va: blas_wall_sah.base_va,
+            bytes: &blas_wall_sah.bytes,
+        },
+    ];
+    let bindings_lbvh = [
+        BlasBinding {
+            base_va: blas_grid_lbvh.base_va,
+            bytes: &blas_grid_lbvh.bytes,
+        },
+        BlasBinding {
+            base_va: blas_wall_lbvh.base_va,
+            bytes: &blas_wall_lbvh.bytes,
+        },
+    ];
+
+    // Generate 120 diverse rays (primary grid + oblique + masked + backface-culled + shadow any-hit).
+    let mut rays = Vec::with_capacity(120);
+    for iy in 0..10 {
+        for ix in 0..10 {
+            let ox = -4.5 + (ix as f32) * 1.0;
+            let oy = -1.8 + (iy as f32) * 0.4;
+            let dx = ((ix as f32 - 4.5) * 0.04).sin();
+            let dy = ((iy as f32 - 4.5) * 0.04).sin();
+            let dz = -1.0f32;
+            let inv_len = 1.0 / (dx * dx + dy * dy + dz * dz).sqrt();
+            let mut r = Ray::primary([ox, oy, 8.0], [dx * inv_len, dy * inv_len, dz * inv_len], 0.01, 80.0);
+            if (ix + iy) % 7 == 0 {
+                r.cull_mask = 0x01;
+            }
+            if (ix + iy) % 11 == 0 {
+                r.flags |= ray_flags::CULL_BACK_FACING;
+            }
+            rays.push(r);
+        }
+    }
+    for k in 0..20 {
+        let ox = -4.0 + (k as f32) * 0.42;
+        let oy = -1.2 + ((k % 5) as f32) * 0.6;
+        rays.push(Ray::shadow([ox, oy, 8.0], [0.05, -0.03, -1.0], 0.01, 80.0));
+    }
+    assert_eq!(rays.len(), 120);
+
+    let blas_tris: [&[TriangleInput]; 2] = [&grid_tris, &wall_tris];
+    let blas_vas = [blas_grid_sah.base_va, blas_wall_sah.base_va];
+    let mut total_hits = 0usize;
+
+    for (r_idx, &ray) in rays.iter().enumerate() {
+        let ref_hit = brute_force_tlas_trace(&instances, &blas_tris, &blas_vas, ray);
+        let sah_hit = trace_tlas(&tlas_sah.bytes, &bindings_sah, ray).unwrap();
+        let lbvh_hit = trace_tlas(&tlas_lbvh.bytes, &bindings_lbvh, ray).unwrap();
+
+        if (ray.flags & ray_flags::TERMINATE_ON_FIRST_HIT) != 0 {
+            assert_eq!(sah_hit.is_some(), ref_hit.is_some(), "shadow ray {r_idx} SAH");
+            assert_eq!(lbvh_hit.is_some(), ref_hit.is_some(), "shadow ray {r_idx} LBVH");
+            continue;
+        }
+
+        match (ref_hit, sah_hit, lbvh_hit) {
+            (None, None, None) => {}
+            (Some(exp), Some(gs), Some(gl)) => {
+                total_hits += 1;
+                for (label, got) in [("SAH", gs), ("LBVH", gl)] {
+                    assert!(
+                        (got.t - exp.t).abs() < 1e-4,
+                        "ray {r_idx} {label} t mismatch: got {} vs {}",
+                        got.t,
+                        exp.t
+                    );
+                    assert_eq!(got.instance_id, exp.instance_id, "ray {r_idx} {label}");
+                    assert_eq!(
+                        got.instance_custom_index, exp.instance_custom_index,
+                        "ray {r_idx} {label}"
+                    );
+                    assert_eq!(got.geom_id, exp.geom_id, "ray {r_idx} {label}");
+                    assert_eq!(got.prim_id, exp.prim_id, "ray {r_idx} {label}");
+                    assert_eq!(got.sbt_offset, exp.sbt_offset, "ray {r_idx} {label}");
+                    assert_eq!(got.front_face, exp.front_face, "ray {r_idx} {label}");
+                    assert_eq!(got.opaque, exp.opaque, "ray {r_idx} {label}");
+                }
+            }
+            (exp, gs, gl) => {
+                panic!("ray {r_idx} hit/miss mismatch: ref={exp:?}, sah={gs:?}, lbvh={gl:?}");
+            }
+        }
+    }
+    assert!(total_hits >= 25, "expected substantial scene hit coverage, got {total_hits}");
+
+    // Refit the 8-instance SAH TLAS with shifted transforms and re-verify all 120 rays against brute force!
+    let mut tlas_sah_refit = tlas_sah;
+    for (i, inst) in instances.iter_mut().enumerate() {
+        inst.object_to_world[0][3] += 0.75 * if i % 2 == 0 { 1.0 } else { -1.0 };
+        inst.object_to_world[1][3] += 0.35;
+        inst.object_to_world[2][3] -= 1.0;
+    }
+    refit_tlas(
+        &mut tlas_sah_refit.bytes,
+        &instances,
+        &[blas_grid_sah.header, blas_wall_sah.header],
+    )
+    .unwrap();
+    for (r_idx, &ray) in rays.iter().enumerate() {
+        let ref_hit = brute_force_tlas_trace(&instances, &blas_tris, &blas_vas, ray);
+        let got_hit = trace_tlas(&tlas_sah_refit.bytes, &bindings_sah, ray).unwrap();
+        if (ray.flags & ray_flags::TERMINATE_ON_FIRST_HIT) != 0 {
+            assert_eq!(got_hit.is_some(), ref_hit.is_some(), "refit shadow ray {r_idx}");
+            continue;
+        }
+        match (ref_hit, got_hit) {
+            (None, None) => {}
+            (Some(exp), Some(got)) => {
+                assert!((got.t - exp.t).abs() < 1e-4, "refit ray {r_idx} t mismatch");
+                assert_eq!(got.instance_id, exp.instance_id, "refit ray {r_idx}");
+                assert_eq!(got.prim_id, exp.prim_id, "refit ray {r_idx}");
+                assert_eq!(got.geom_id, exp.geom_id, "refit ray {r_idx}");
+            }
+            (exp, got) => {
+                panic!("refit ray {r_idx} hit/miss mismatch: ref={exp:?}, got={got:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn refit_hostile_inputs_reject_without_panic_or_mutation() {
+    let tris = [
+        TriangleInput {
+            v0: [0.0, 0.0, 0.0],
+            v1: [1.0, 0.0, 0.0],
+            v2: [0.0, 1.0, 0.0],
+            geom_id: 0,
+            prim_id: 0,
+            opaque: true,
+            double_sided: true,
+        },
+        TriangleInput {
+            v0: [2.0, 0.0, 0.0],
+            v1: [3.0, 0.0, 0.0],
+            v2: [2.0, 1.0, 0.0],
+            geom_id: 0,
+            prim_id: 1,
+            opaque: true,
+            double_sided: true,
+        },
+    ];
+    let valid_verts = [
+        [tris[0].v0, tris[0].v1, tris[0].v2],
+        [tris[1].v0, tris[1].v1, tris[1].v2],
+    ];
+    let blas = build_blas(
+        &tris,
+        BuildOptions {
+            quality: BuildQuality::HighQualitySah,
+            compress_leaves: false,
+            base_va: 0x10_0000,
+        },
+    )
+    .unwrap();
+    let inst = InstanceInput {
+        object_to_world: [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ],
+        blas_va: blas.base_va,
+        blas_root_node_ptr: blas.root_node_ptr,
+        blas_aabb_min: blas.header.aabb_min,
+        blas_aabb_max: blas.header.aabb_max,
+        instance_custom_index: 0,
+        instance_id: 0,
+        mask: 0xff,
+        sbt_offset: 0,
+        flags: 0,
+    };
+    let tlas = build_tlas(
+        &[inst],
+        BuildOptions {
+            quality: BuildQuality::HighQualitySah,
+            compress_leaves: false,
+            base_va: 0x20_0000,
+        },
+    )
+    .unwrap();
+
+    // 1. Truncated buffers
+    let mut trunc_blas = blas.bytes[..64].to_vec();
+    assert!(refit_blas(&mut trunc_blas, &valid_verts).is_err());
+    let mut trunc_node_blas = blas.bytes[..blas.bytes.len() - 1].to_vec();
+    assert!(refit_blas(&mut trunc_node_blas, &valid_verts).is_err());
+    let mut trunc_tlas = tlas.bytes[..tlas.bytes.len() - 4].to_vec();
+    assert!(refit_tlas(&mut trunc_tlas, &[inst], &[blas.header]).is_err());
+
+    // 2. Corrupt header magic / kind / root offset
+    let mut bad_magic = blas.bytes.clone();
+    bad_magic[0..4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+    let bad_magic_orig = bad_magic.clone();
+    assert!(refit_blas(&mut bad_magic, &valid_verts).is_err());
+    assert_eq!(bad_magic, bad_magic_orig);
+
+    let mut wrong_kind = tlas.bytes.clone();
+    assert!(refit_blas(&mut wrong_kind, &[valid_verts[0]]).is_err());
+    assert_eq!(wrong_kind, tlas.bytes);
+
+    let mut bad_root_ptr = blas.bytes.clone();
+    bad_root_ptr[8..12].copy_from_slice(&pack_node_ptr(8192, NodeType::BoxQuantizedBvh8).unwrap().to_le_bytes());
+    assert!(refit_blas(&mut bad_root_ptr, &valid_verts).is_err());
+
+    // 3. NaN / Inf vertices and transforms
+    let mut b_nan = blas.bytes.clone();
+    let nan_verts = [
+        [[f32::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        valid_verts[1],
+    ];
+    assert!(refit_blas(&mut b_nan, &nan_verts).is_err());
+    assert_eq!(b_nan, blas.bytes);
+
+    let inf_verts = [
+        [[0.0, f32::INFINITY, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        valid_verts[1],
+    ];
+    assert!(refit_blas(&mut b_nan, &inf_verts).is_err());
+    assert_eq!(b_nan, blas.bytes);
+
+    let mut t_bad = tlas.bytes.clone();
+    let mut nan_inst = inst;
+    nan_inst.object_to_world[0][3] = f32::NAN;
+    assert!(refit_tlas(&mut t_bad, &[nan_inst], &[blas.header]).is_err());
+    assert_eq!(t_bad, tlas.bytes);
+
+    let mut inf_inst = inst;
+    inf_inst.object_to_world[1][1] = f32::NEG_INFINITY;
+    assert!(refit_tlas(&mut t_bad, &[inf_inst], &[blas.header]).is_err());
+    assert_eq!(t_bad, tlas.bytes);
+
+    // 4. Singular 3x4 matrix
+    let mut sing_inst = inst;
+    sing_inst.object_to_world = [
+        [1.0, 0.0, 0.0, 0.0],
+        [2.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+    ];
+    assert!(matches!(
+        refit_tlas(&mut t_bad, &[sing_inst], &[blas.header]),
+        Err(RtError::SingularTransform)
+    ));
+    assert_eq!(t_bad, tlas.bytes);
+
+    // 5. Unaligned or zero blas_va / missing blas_headers
+    let mut zero_va_inst = inst;
+    zero_va_inst.blas_va = 0;
+    assert!(refit_tlas(&mut t_bad, &[zero_va_inst], &[blas.header]).is_err());
+    let mut unaligned_inst = inst;
+    unaligned_inst.blas_va = 0x10_0080;
+    assert!(refit_tlas(&mut t_bad, &[unaligned_inst], &[blas.header]).is_err());
+    assert!(refit_tlas(&mut t_bad, &[inst], &[]).is_err());
+    assert_eq!(t_bad, tlas.bytes);
+
+    // 6. Mismatched primitive / instance counts
+    assert!(refit_blas(&mut b_nan, &[valid_verts[0]]).is_err());
+    assert!(refit_blas(&mut b_nan, &[]).is_err());
+    assert!(refit_tlas(&mut t_bad, &[], &[blas.header]).is_err());
+    let mut inst2 = inst;
+    inst2.instance_id = 1;
+    assert!(refit_tlas(&mut t_bad, &[inst, inst2], &[blas.header]).is_err());
+    assert_eq!(t_bad, tlas.bytes);
+
+    // 7. Box child pointer cycle (root child slot 0 points back to ROOT_NODE_PTR!) & OOB child pointer
+    let mut cycle_blas = blas.bytes.clone();
+    let mut root_box = QuantizedBvh8BoxNode::from_bytes(&cycle_blas[128..256]).unwrap();
+    root_box.internal_node_base_offset = ROOT_NODE_PTR;
+    root_box.child_infos[0].node_type = NodeType::BoxQuantizedBvh8 as u8;
+    root_box.child_infos[0].node_range = 1;
+    cycle_blas[128..256].copy_from_slice(&root_box.to_bytes());
+    let cycle_blas_snap = cycle_blas.clone();
+    assert!(refit_blas(&mut cycle_blas, &valid_verts).is_err());
+    assert_eq!(cycle_blas, cycle_blas_snap);
+
+    let mut cycle_tlas = tlas.bytes.clone();
+    let mut t_root = QuantizedBvh8BoxNode::from_bytes(&cycle_tlas[128..256]).unwrap();
+    t_root.internal_node_base_offset = ROOT_NODE_PTR;
+    t_root.child_infos[0].node_type = NodeType::BoxQuantizedBvh8 as u8;
+    t_root.child_infos[0].node_range = 1;
+    cycle_tlas[128..256].copy_from_slice(&t_root.to_bytes());
+    assert!(refit_tlas(&mut cycle_tlas, &[inst], &[blas.header]).is_err());
+
+    let mut oob_blas = blas.bytes.clone();
+    let mut oob_box = QuantizedBvh8BoxNode::from_bytes(&oob_blas[128..256]).unwrap();
+    oob_box.leaf_node_base_offset = pack_node_ptr(16384, NodeType::Triangle0).unwrap();
+    oob_blas[128..256].copy_from_slice(&oob_box.to_bytes());
+    assert!(refit_blas(&mut oob_blas, &valid_verts).is_err());
+
+    // 8. refit_tlas must validate blas_headers AABBs even when root_node_ptr == INVALID_NODE (empty BLAS)
+    let empty_blas = build_blas(
+        &[],
+        BuildOptions {
+            quality: BuildQuality::HighQualitySah,
+            compress_leaves: false,
+            base_va: 0x30_0000,
+        },
+    )
+    .unwrap();
+    let empty_tlas = build_tlas(
+        &[],
+        BuildOptions {
+            quality: BuildQuality::HighQualitySah,
+            compress_leaves: false,
+            base_va: 0x40_0000,
+        },
+    )
+    .unwrap();
+    let mut empty_tlas_bytes = empty_tlas.bytes.clone();
+    let mut bad_empty_hdr = empty_blas.header;
+    bad_empty_hdr.aabb_min = [f32::NAN, 0.0, 0.0];
+    assert!(refit_tlas(&mut empty_tlas_bytes, &[], &[bad_empty_hdr]).is_err());
+    bad_empty_hdr.aabb_min = [2.0, 0.0, 0.0];
+    bad_empty_hdr.aabb_max = [1.0, 0.0, 0.0];
+    assert!(refit_tlas(&mut empty_tlas_bytes, &[], &[bad_empty_hdr]).is_err());
+
+    // 9. refit_blas_geometries rejects geometry counts > MAX_PRIMITIVES even with empty slices
+    let mut empty_blas_bytes = empty_blas.bytes.clone();
+    let too_many_geoms: Vec<BlasGeometryInput<'_>> = (0..=atrium_rdna4_rt::MAX_PRIMITIVES)
+        .map(|i| BlasGeometryInput {
+            geom_id: i as u32,
+            triangles: &[],
+        })
+        .collect();
+    assert!(matches!(
+        refit_blas_geometries(&mut empty_blas_bytes, &too_many_geoms),
+        Err(RtError::OutOfBounds { what: "geometry count", .. })
     ));
 }

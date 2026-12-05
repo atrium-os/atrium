@@ -208,3 +208,92 @@ fn frontend_lowers_split_image_and_sampler() {
     assert!(saw_combine, "expected CombineSampledImage in the IR");
     assert!(saw_sample, "expected ImageSampleImplicitLod in the IR");
 }
+
+#[test]
+fn frontend_lowers_dref_bias_and_2d_array() {
+    use atrium_spv_ir::ImageDimensionality;
+    use rspirv::binary::Assemble;
+    use rspirv::spirv::{
+        AddressingModel, Capability, Decoration, Dim, ExecutionMode,
+        ExecutionModel, FunctionControl, ImageFormat, ImageOperands, MemoryModel,
+        StorageClass as SpvStorageClass,
+    };
+
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 0);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let f32_ty = b.type_float(32, None);
+    let vec2_f32 = b.type_vector(f32_ty, 2);
+    let vec3_f32 = b.type_vector(f32_ty, 3);
+    let vec4_f32 = b.type_vector(f32_ty, 4);
+    let void_fn = b.type_function(void, vec![]);
+
+    let img_2d_arr = b.type_image(f32_ty, Dim::Dim2D, 0, 1, 0, 1, ImageFormat::Unknown, None);
+    let si_2d_arr = b.type_sampled_image(img_2d_arr);
+    let img_shadow = b.type_image(f32_ty, Dim::Dim2D, 1, 0, 0, 1, ImageFormat::Unknown, None);
+    let si_shadow = b.type_sampled_image(img_shadow);
+
+    let p_arr = b.type_pointer(None, SpvStorageClass::UniformConstant, si_2d_arr);
+    let p_sh = b.type_pointer(None, SpvStorageClass::UniformConstant, si_shadow);
+    let p_out = b.type_pointer(None, SpvStorageClass::Output, vec4_f32);
+
+    let v_arr = b.variable(p_arr, None, SpvStorageClass::UniformConstant, None);
+    b.decorate(v_arr, Decoration::DescriptorSet, vec![rspirv::dr::Operand::LiteralBit32(0)]);
+    b.decorate(v_arr, Decoration::Binding, vec![rspirv::dr::Operand::LiteralBit32(0)]);
+    let v_sh = b.variable(p_sh, None, SpvStorageClass::UniformConstant, None);
+    b.decorate(v_sh, Decoration::DescriptorSet, vec![rspirv::dr::Operand::LiteralBit32(0)]);
+    b.decorate(v_sh, Decoration::Binding, vec![rspirv::dr::Operand::LiteralBit32(1)]);
+    let v_out = b.variable(p_out, None, SpvStorageClass::Output, None);
+    b.decorate(v_out, Decoration::Location, vec![rspirv::dr::Operand::LiteralBit32(0)]);
+
+    let c_half = b.constant_bit32(f32_ty, 0.5f32.to_bits());
+    let c_one = b.constant_bit32(f32_ty, 1.0f32.to_bits());
+    let uv = b.constant_composite(vec2_f32, vec![c_half, c_half]);
+    let uvw = b.constant_composite(vec3_f32, vec![c_half, c_half, c_one]);
+
+    let main = b.begin_function(void, None, FunctionControl::NONE, void_fn).unwrap();
+    b.begin_block(None).unwrap();
+    let arr = b.load(si_2d_arr, None, v_arr, None, vec![]).unwrap();
+    let sh = b.load(si_shadow, None, v_sh, None, vec![]).unwrap();
+    let s_bias = b.image_sample_implicit_lod(
+        vec4_f32, None, arr, uvw, Some(ImageOperands::BIAS), vec![rspirv::dr::Operand::IdRef(c_half)],
+    ).unwrap();
+    let d0 = b.image_sample_dref_implicit_lod(f32_ty, None, sh, uv, c_half, None, vec![]).unwrap();
+    let d1 = b.image_sample_dref_explicit_lod(
+        f32_ty, None, sh, uv, c_half, ImageOperands::LOD, vec![rspirv::dr::Operand::IdRef(c_one)],
+    ).unwrap();
+    let r = b.composite_extract(f32_ty, None, s_bias, vec![0]).unwrap();
+    let out_v = b.composite_construct(vec4_f32, None, vec![r, d0, d1, c_one]).unwrap();
+    b.store(v_out, out_v, None, vec![]).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::Fragment, main, "main", vec![v_arr, v_sh, v_out]);
+    b.execution_mode(main, ExecutionMode::OriginUpperLeft, vec![]);
+
+    let words = b.module().assemble();
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let module = translate(&bytes).expect("frontend translates dref + bias + 2darray");
+
+    let mut saw_bias_arr = false;
+    let mut saw_dref_imp = false;
+    let mut saw_dref_exp = false;
+    for block in module.functions[0].blocks.values() {
+        for inst in &block.insts {
+            match &inst.op {
+                Op::ImageSampleBias { sampled_image, .. } => {
+                    assert_eq!(sampled_image.ty, atrium_spv_ir::Type::SampledImage(ImageDimensionality::Dim2DArray));
+                    saw_bias_arr = true;
+                }
+                Op::ImageSampleDref { .. } => saw_dref_imp = true,
+                Op::ImageSampleDrefExplicitLod { .. } => saw_dref_exp = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_bias_arr, "expected ImageSampleBias on Dim2DArray");
+    assert!(saw_dref_imp, "expected ImageSampleDref");
+    assert!(saw_dref_exp, "expected ImageSampleDrefExplicitLod");
+}

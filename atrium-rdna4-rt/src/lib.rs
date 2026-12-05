@@ -14,8 +14,9 @@ pub mod oracle;
 pub mod sbt;
 
 pub use builder::{
-    build_blas, build_tlas, morton30, BuildOptions, BuildQuality, BuiltBvh, InstanceInput,
-    MeshGeometry, TriangleInput,
+    build_blas, build_tlas, morton30, refit_blas, refit_blas_geometries, refit_tlas,
+    BlasGeometryInput, BuildOptions, BuildQuality, BuiltBvh, InstanceInput, MeshGeometry,
+    TriangleInput,
 };
 pub use descriptor::{
     bvh_rsrc_descriptor, bvh_rsrc_descriptor_with_flags, decode_bvh_rsrc_descriptor, BoxSortMode,

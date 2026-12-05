@@ -315,3 +315,60 @@ fn vertex_pointer_follows_existing_buffer_and_push_arguments() {
     f.buffers = (0..513).map(|binding| (0, binding)).collect();
     assert!(vertex_fetch::compile(&f, &[PACKED_POSITION]).is_err());
 }
+
+#[test]
+fn a2b10g10r10_unorm_unpack() {
+    use atrium_gir::*;
+    let mut f = Function {
+        name: "rgb10a2".into(),
+        stage: Stage::Vertex,
+        inputs: vec![
+            Input { location: 0, ty: Ty::V(Scalar::F32, 3), interp: Interp::Smooth },
+            Input { location: 1, ty: Ty::V(Scalar::F32, 4), interp: Interp::Smooth },
+        ],
+        outputs: vec![
+            Output { kind: OutputKind::Position, ty: Ty::V(Scalar::F32, 4) },
+            Output { kind: OutputKind::Location(0), ty: Ty::V(Scalar::F32, 4) },
+        ],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![],
+        push_bytes: 0,
+        body: vec![],
+    };
+    let z = f.new_value(Ty::I32);
+    let one = f.new_value(Ty::F32);
+    let p = f.new_value(Ty::V(Scalar::F32, 3));
+    let c = f.new_value(Ty::V(Scalar::F32, 4));
+    let px = f.new_value(Ty::F32);
+    let py = f.new_value(Ty::F32);
+    let pz = f.new_value(Ty::F32);
+    let pos = f.new_value(Ty::V(Scalar::F32, 4));
+    f.body.push(Node::Inst(Inst { result: Some(z), op: Op::Const(0) }));
+    f.body.push(Node::Inst(Inst { result: Some(one), op: Op::Const(1.0f32.to_bits()) }));
+    f.body.push(Node::Inst(Inst { result: Some(p), op: Op::Load(Space::Input(0), z) }));
+    f.body.push(Node::Inst(Inst { result: Some(c), op: Op::Load(Space::Input(1), z) }));
+    f.body.push(Node::Inst(Inst { result: Some(px), op: Op::Extract(p, 0) }));
+    f.body.push(Node::Inst(Inst { result: Some(py), op: Op::Extract(p, 1) }));
+    f.body.push(Node::Inst(Inst { result: Some(pz), op: Op::Extract(p, 2) }));
+    f.body.push(Node::Inst(Inst { result: Some(pos), op: Op::Construct(vec![px, py, pz, one]) }));
+    f.body.push(Node::Inst(Inst { result: None, op: Op::Export(vec![pos, c]) }));
+    f.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+    let attrs = [
+        VertexAttribute { location: 0, binding: 0, format: vertex_fetch::FORMAT_R32G32B32_SFLOAT, offset: 0, stride: 16, per_instance: false },
+        VertexAttribute { location: 1, binding: 0, format: vertex_fetch::FORMAT_A2B10G10R10_UNORM, offset: 12, stride: 16, per_instance: false },
+    ];
+    let bin = vertex_fetch::compile(&f, &attrs).unwrap();
+    let text = listing(&bin.code);
+    assert!(!text.contains('<'), "decode error:\n{text}");
+    assert!(text.contains("GLOBAL_LOAD_B32"), "\n{text}");
+    let inv1023 = format!("0x{:08x}", (1.0f32 / 1023.0f32).to_bits());
+    let inv3 = format!("0x{:08x}", (1.0f32 / 3.0f32).to_bits());
+    assert!(text.contains(&inv1023), "expected 1/1023 scale in:\n{text}");
+    assert!(text.contains(&inv3), "expected 1/3 scale in:\n{text}");
+    assert!(text.contains("V_BFE_U32"), "\n{text}");
+    assert!(text.contains("V_CVT_F32_U32"), "\n{text}");
+}

@@ -118,7 +118,7 @@ fn alloc_img(
     usage: u32,
 ) -> Result<ResourceId> {
     let bytes = u64::from(width) * u64::from(height) * 4;
-    let mem = client.allocate_memory(bytes.max(4096), MemoryUsage::ImageBacking)?;
+    let mem = client.allocate_memory(bytes.max(16384), MemoryUsage::ImageBacking)?;
     let iid = client.create_image(ImageCreatePayload {
         image_id: ResourceId(0),
         backing_region: mem.region_id,

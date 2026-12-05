@@ -1007,7 +1007,7 @@ fn run_w6_graphics_triangle(
     const H: u32 = 8;
     let img_bytes = u64::from(W * H * 4);
 
-    let img_mem = client.allocate_memory(4096, MemoryUsage::ImageBacking)?;
+    let img_mem = client.allocate_memory(img_bytes.max(16384), MemoryUsage::ImageBacking)?;
     let target = client.create_image(ImageCreatePayload {
         image_id: ResourceId(0),
         backing_region: img_mem.region_id,

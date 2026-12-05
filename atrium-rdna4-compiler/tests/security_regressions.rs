@@ -350,6 +350,7 @@ fn incoming_and_outgoing_payload_slots_separated_in_closest_hit() {
     // ClosestHit: RayPayload(0) is outgoing shadow ray payload, RayPayload(1) is incoming!
     let mut ch = empty_fn("ch_nested", Stage::ClosestHit);
     let cz = ch.new_value(Ty::I32);
+    let cskip = ch.new_value(Ty::I32);
     let cmask = ch.new_value(Ty::I32);
     let cf0 = ch.new_value(Ty::F32);
     let cf1 = ch.new_value(Ty::F32);
@@ -361,6 +362,7 @@ fn incoming_and_outgoing_payload_slots_separated_in_closest_hit() {
     let c10 = ch.new_value(Ty::F32);
     let total = ch.new_value(Ty::F32);
     ch.body.push(Node::Inst(Inst { result: Some(cz), op: Op::Const(0) }));
+    ch.body.push(Node::Inst(Inst { result: Some(cskip), op: Op::Const(8) })); // RAY_FLAG_SKIP_CLOSEST_HIT_SHADER
     ch.body.push(Node::Inst(Inst { result: Some(cmask), op: Op::Const(0xff) }));
     ch.body.push(Node::Inst(Inst { result: Some(cf0), op: Op::Const(0.0f32.to_bits()) }));
     ch.body.push(Node::Inst(Inst { result: Some(cf1), op: Op::Const(1.0f32.to_bits()) }));
@@ -372,7 +374,7 @@ fn incoming_and_outgoing_payload_slots_separated_in_closest_hit() {
         result: None,
         op: Op::TraceRay {
             accel: (0, 0),
-            ray_flags: cz,
+            ray_flags: cskip,
             cull_mask: cmask,
             sbt_offset: cz,
             sbt_stride: cz,
@@ -685,4 +687,105 @@ fn ray_query_reinit_with_distinct_as_and_multi_hit_group_anyhit_intersection() {
         })
     }
     assert!(has_gated_confirm(&linked_is.body, false), "RayQueryConfirmIntersection must be gated by ReportIntersection result");
+}
+
+#[test]
+fn more_than_16_ps_inputs_or_vs_params_rejected_without_u8_wrap() {
+    use atrium_rdna4_compiler::Abi;
+
+    // 17 fragment inputs -> Err(Error::Unsupported)
+    let mut fs = empty_fn("too_many_ps_in", Stage::Fragment);
+    for i in 0..17u32 {
+        fs.inputs.push(Input {
+            location: i,
+            interp: Interp::Smooth,
+            ty: Ty::V(Scalar::F32, 4),
+        });
+    }
+    fs.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+    assert!(matches!(compile(&fs), Err(Error::Unsupported(_))));
+
+    // 17 vertex location outputs -> Err(Error::Unsupported)
+    let mut vs_17 = empty_fn("too_many_vs_out_17", Stage::Vertex);
+    let pos = vs_17.new_value(Ty::V(Scalar::F32, 4));
+    let c0 = vs_17.new_value(Ty::F32);
+    vs_17.body.push(Node::Inst(Inst { result: Some(c0), op: Op::Const(0) }));
+    vs_17.body.push(Node::Inst(Inst { result: Some(pos), op: Op::Construct(vec![c0; 4]) }));
+    vs_17.outputs.push(Output { kind: OutputKind::Position, ty: Ty::V(Scalar::F32, 4) });
+    for i in 0..17u32 {
+        vs_17.outputs.push(Output { kind: OutputKind::Location(i), ty: Ty::V(Scalar::F32, 4) });
+    }
+    let exp_args = vec![pos; 18];
+    vs_17.body.push(Node::Inst(Inst { result: None, op: Op::Export(exp_args) }));
+    vs_17.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+    assert!(matches!(compile(&vs_17), Err(Error::Unsupported(_))));
+
+    // 256 vertex location outputs previously wrapped `256 as u8 == 0` in Abi::for_function!
+    let mut vs_256 = empty_fn("too_many_vs_out_256", Stage::Vertex);
+    let pos2 = vs_256.new_value(Ty::V(Scalar::F32, 4));
+    let c02 = vs_256.new_value(Ty::F32);
+    vs_256.body.push(Node::Inst(Inst { result: Some(c02), op: Op::Const(0) }));
+    vs_256.body.push(Node::Inst(Inst { result: Some(pos2), op: Op::Construct(vec![c02; 4]) }));
+    vs_256.outputs.push(Output { kind: OutputKind::Position, ty: Ty::V(Scalar::F32, 4) });
+    for i in 0..256u32 {
+        vs_256.outputs.push(Output { kind: OutputKind::Location(i), ty: Ty::V(Scalar::F32, 4) });
+    }
+    let exp_args2 = vec![pos2; 257];
+    vs_256.body.push(Node::Inst(Inst { result: None, op: Op::Export(exp_args2) }));
+    vs_256.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+    assert_eq!(Abi::for_function(&vs_256).vs_params, u8::MAX);
+    assert!(matches!(compile(&vs_256), Err(Error::Unsupported(_))));
+}
+
+#[test]
+fn image_query_size_reads_base_level_and_depth_for_2d_array_and_3d() {
+    // 1) With explicit lod (ivec3 result, e.g. Dim2DArray / Dim3D):
+    let mut f_lod = empty_fn("iqs_lod", Stage::Compute);
+    f_lod.buffers = vec![(0, 0)];
+    let z = f_lod.new_value(Ty::I32);
+    let lod = f_lod.new_value(Ty::I32);
+    let sz = f_lod.new_value(Ty::V(Scalar::I32, 3));
+    let d = f_lod.new_value(Ty::I32);
+    f_lod.body.push(Node::Inst(Inst { result: Some(z), op: Op::Const(0) }));
+    f_lod.body.push(Node::Inst(Inst { result: Some(lod), op: Op::Const(1) }));
+    f_lod.body.push(Node::Inst(Inst { result: Some(sz), op: Op::ImageQuerySize { image: (0, 1), lod: Some(lod) } }));
+    f_lod.body.push(Node::Inst(Inst { result: Some(d), op: Op::Extract(sz, 2) }));
+    f_lod.body.push(Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 0 }, z, d) }));
+    f_lod.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+    let bin_lod = compile(&f_lod).unwrap();
+    let text_lod = listing(&bin_lod.code);
+    // Must extract BASE_LEVEL (WORD1[29:25]), DEPTH (WORD4[13:0]), TYPE (WORD3[31:28]),
+    // add base_level to lod, and select 3D-shifted vs 2DArray-unshifted depth via V_CNDMASK_B32.
+    assert!(text_lod.contains("S_BFE_U32"), "{text_lod}");
+    assert!(text_lod.contains("V_ADD_NC_U32"), "{text_lod}");
+    assert!(text_lod.contains("S_XOR_B32"), "{text_lod}");
+    assert!(text_lod.contains("V_CNDMASK_B32"), "{text_lod}");
+    // Must read SQ_IMG_RSRC WORD1[29:25] (0x50019), WORD3[31:28] (0x4001c), WORD4[13:0] (0xe0000).
+    assert!(bin_lod.code.contains(&0x5_0019), "missing BASE_LEVEL bitfield constant:\n{text_lod}");
+    assert!(bin_lod.code.contains(&0x4_001c), "missing TYPE bitfield constant:\n{text_lod}");
+    assert!(bin_lod.code.contains(&0xe_0000), "missing DEPTH bitfield constant:\n{text_lod}");
+
+    // 2) Without explicit lod (storage image / Op::ImageQuerySize with lod = None):
+    let mut f_nolod = empty_fn("iqs_nolod", Stage::Compute);
+    f_nolod.buffers = vec![(0, 0)];
+    let z2 = f_nolod.new_value(Ty::I32);
+    let sz2 = f_nolod.new_value(Ty::V(Scalar::I32, 3));
+    let w2 = f_nolod.new_value(Ty::I32);
+    let d2 = f_nolod.new_value(Ty::I32);
+    let sum2 = f_nolod.new_value(Ty::I32);
+    f_nolod.body.push(Node::Inst(Inst { result: Some(z2), op: Op::Const(0) }));
+    f_nolod.body.push(Node::Inst(Inst { result: Some(sz2), op: Op::ImageQuerySize { image: (0, 1), lod: None } }));
+    f_nolod.body.push(Node::Inst(Inst { result: Some(w2), op: Op::Extract(sz2, 0) }));
+    f_nolod.body.push(Node::Inst(Inst { result: Some(d2), op: Op::Extract(sz2, 2) }));
+    f_nolod.body.push(Node::Inst(Inst { result: Some(sum2), op: Op::Bin(BinOp::IAdd, w2, d2) }));
+    f_nolod.body.push(Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 0 }, z2, sum2) }));
+    f_nolod.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+    let bin_nolod = compile(&f_nolod).unwrap();
+    let text_nolod = listing(&bin_nolod.code);
+    assert!(text_nolod.contains("S_LSHR_B32"), "{text_nolod}");
+    assert!(text_nolod.contains("S_CSELECT_B32"), "{text_nolod}");
+    assert!(bin_nolod.code.contains(&0x5_0019), "missing BASE_LEVEL bitfield constant:\n{text_nolod}");
+    assert!(bin_nolod.code.contains(&0xe_0000), "missing DEPTH bitfield constant:\n{text_nolod}");
 }

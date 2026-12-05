@@ -44,3 +44,7 @@ libloading        = "0.8"
 [[example]]
 name = "headless_triangle"
 path = "examples/headless_triangle.rs"
+
+[[example]]
+name = "loader_rdna4_vulkan13_rt_gate"
+path = "examples/loader_rdna4_vulkan13_rt_gate.rs"

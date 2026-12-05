@@ -129,7 +129,9 @@ impl<'a> U<'a> {
                         | Op::AtomicCompareExchange(..)
                         | Op::Deriv(..)
                         | Op::ImageSample { .. }
+                        | Op::ImageSampleBias { .. }
                         | Op::ImageSampleLod { .. }
+                        | Op::ImageSampleDref { .. }
                         | Op::ImageLoad { .. }
                         | Op::RayQueryProceed(_)
                         | Op::RayQueryGet { .. }

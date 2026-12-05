@@ -73,6 +73,11 @@ pub const OP_GPU_IMAGE_WRITE:     u16 = 0x0112;
 /// `dst_y + height ≤ image.height`, `pixels.len() = row_pitch × height`.
 /// Failure surfaces as `OP_GPU_VALIDATION_ERR`.
 pub const OP_GPU_IMAGE_WRITE_REGION: u16 = 0x0113;
+/// Create an image view over an existing image (`vkCreateImageView`).
+/// Payload: [`ImageViewCreatePayload`](crate::payloads::ImageViewCreatePayload).
+pub const OP_GPU_IMAGE_VIEW_CREATE:  u16 = 0x0114;
+/// Destroy an image view (`vkDestroyImageView`).
+pub const OP_GPU_IMAGE_VIEW_DESTROY: u16 = 0x0115;
 
 /// Allocate a buffer (vertex / index / uniform / storage).
 pub const OP_GPU_BUFFER_CREATE:   u16 = 0x0120;

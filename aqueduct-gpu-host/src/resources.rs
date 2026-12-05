@@ -24,9 +24,10 @@ use aqueduct_gpu::ids::{IdNamespace, ResourceId};
 /// error, not silent confusion.
 #[derive(Debug, Default)]
 pub struct ResourceTable {
-    memories:  HashMap<ResourceId, MemoryRecord>,
-    images:    HashMap<ResourceId, ImageRecord>,
-    buffers:   HashMap<ResourceId, BufferRecord>,
+    memories:    HashMap<ResourceId, MemoryRecord>,
+    images:      HashMap<ResourceId, ImageRecord>,
+    image_views: HashMap<ResourceId, ImageViewRecord>,
+    buffers:     HashMap<ResourceId, BufferRecord>,
     samplers:  HashMap<ResourceId, SamplerRecord>,
     fences:    HashMap<ResourceId, FenceRecord>,
     shaders:   HashMap<ResourceId, ShaderRecord>,
@@ -70,8 +71,31 @@ pub struct ImageRecord {
     pub height: u32,
     /// Depth in pixels (1 for 2D images).
     pub depth:  u32,
+    /// Number of mip levels (>= 1).
+    pub mip_levels: u32,
+    /// Number of array layers (>= 1).
+    pub array_layers: u32,
     /// Vulkan-encoded format value.
     pub format: u32,
+}
+
+/// Image view book-keeping (`OP_GPU_IMAGE_VIEW_CREATE`).
+#[derive(Debug, Clone)]
+pub struct ImageViewRecord {
+    /// Target image ID.
+    pub image_id: ResourceId,
+    /// View dimensionality.
+    pub view_type: aqueduct_gpu::payloads::WireImageViewType,
+    /// Vulkan format (0 inherits image format).
+    pub format: u32,
+    /// First accessible mip level.
+    pub base_mip_level: u32,
+    /// Accessible mip count.
+    pub level_count: u32,
+    /// First accessible array layer.
+    pub base_array_layer: u32,
+    /// Accessible layer count.
+    pub layer_count: u32,
 }
 
 /// Buffer book-keeping.
@@ -165,6 +189,35 @@ impl ResourceTable {
     /// Look up an image record.
     pub fn get_image(&self, id: ResourceId) -> Option<&ImageRecord> {
         self.images.get(&id)
+    }
+
+    /// Insert an image view record.
+    pub fn insert_image_view(&mut self, id: ResourceId, rec: ImageViewRecord) {
+        self.image_views.insert(id, rec);
+    }
+    /// Remove an image view record.
+    pub fn remove_image_view(&mut self, id: ResourceId) -> bool {
+        self.image_views.remove(&id).is_some()
+    }
+    /// Look up an image view record.
+    pub fn get_image_view(&self, id: ResourceId) -> Option<&ImageViewRecord> {
+        self.image_views.get(&id)
+    }
+    /// Iterate over every image view id this table tracks.
+    pub fn image_view_ids(&self) -> impl Iterator<Item = ResourceId> + '_ {
+        self.image_views.keys().copied()
+    }
+    /// Remove all image views referencing `image_id` and return their IDs.
+    pub fn remove_image_views_for_image(&mut self, image_id: ResourceId) -> Vec<ResourceId> {
+        let ids: Vec<ResourceId> = self
+            .image_views
+            .iter()
+            .filter_map(|(&vid, rec)| (rec.image_id == image_id).then_some(vid))
+            .collect();
+        for vid in &ids {
+            self.image_views.remove(vid);
+        }
+        ids
     }
 
     /// Insert a buffer record.
@@ -290,6 +343,7 @@ impl ResourceTable {
     pub fn live_count(&self) -> usize {
         self.memories.len()
             + self.images.len()
+            + self.image_views.len()
             + self.buffers.len()
             + self.samplers.len()
             + self.fences.len()

@@ -165,6 +165,27 @@ impl GpuClient {
         self.send(OP_GPU_IMAGE_DESTROY, 0, &req)
     }
 
+    /// Create an image view over an existing image (`OP_GPU_IMAGE_VIEW_CREATE`).
+    /// ID is pre-assigned and returned on success.
+    pub fn create_image_view(
+        &mut self,
+        mut params: ImageViewCreatePayload,
+    ) -> GpuClientResult<ResourceId> {
+        params.view_id = self.alloc_id()?;
+        if self.full_graphics() {
+            self.send_mutation(OP_GPU_IMAGE_VIEW_CREATE, &params)?;
+        } else {
+            self.send(OP_GPU_IMAGE_VIEW_CREATE, 0, &params)?;
+        }
+        Ok(params.view_id)
+    }
+
+    /// Destroy an image view (`OP_GPU_IMAGE_VIEW_DESTROY`).
+    pub fn destroy_image_view(&mut self, view_id: ResourceId) -> GpuClientResult<()> {
+        let req = ImageViewDestroyPayload { view_id };
+        self.send(OP_GPU_IMAGE_VIEW_DESTROY, 0, &req)
+    }
+
     /// Inline upload of pixel data to an image. Fire-and-forget; the
     /// host validates `pixels.len() == row_pitch * height` and surfaces
     /// failures via [`recv_event`](Self::recv_event) as `ValidationErr`.
@@ -273,7 +294,11 @@ impl GpuClient {
     /// Create a sampler. ID is pre-assigned. Returns it.
     pub fn create_sampler(&mut self, mut params: SamplerCreatePayload) -> GpuClientResult<ResourceId> {
         params.sampler_id = self.alloc_id()?;
-        self.send(OP_GPU_SAMPLER_CREATE, 0, &params)?;
+        if self.full_graphics() {
+            self.send_mutation(OP_GPU_SAMPLER_CREATE, &params)?;
+        } else {
+            self.send(OP_GPU_SAMPLER_CREATE, 0, &params)?;
+        }
         Ok(params.sampler_id)
     }
 

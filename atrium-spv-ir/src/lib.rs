@@ -207,6 +207,8 @@ pub enum ImageDimensionality {
     Dim1D,
     /// 2D texture (the common case).
     Dim2D,
+    /// 2D texture array.
+    Dim2DArray,
     /// 3D texture.
     Dim3D,
     /// Cube map.
@@ -718,6 +720,15 @@ pub enum Op {
         /// UV (or UVW for 3D).
         coord: Value,
     },
+    /// Sample an image with implicit LOD and an explicit LOD bias.
+    ImageSampleBias {
+        /// Combined image+sampler.
+        sampled_image: Value,
+        /// UV (or UVW / UV+layer).
+        coord: Value,
+        /// Mipmap bias.
+        bias: Value,
+    },
     /// Sample an image with explicit LOD.
     ImageSampleExplicitLod {
         /// Combined image+sampler.
@@ -760,6 +771,17 @@ pub enum Op {
         coord: Value,
         /// Depth reference to compare against.
         dref: Value,
+    },
+    /// Sample a depth-comparison image with an explicit LOD.
+    ImageSampleDrefExplicitLod {
+        /// Combined depth-image + comparison sampler.
+        sampled_image: Value,
+        /// UV (or UV+layer).
+        coord: Value,
+        /// Depth reference to compare against.
+        dref: Value,
+        /// Explicit mip level.
+        lod: Value,
     },
     /// Direct unfiltered texel fetch by integer coords.
     ImageFetch {
@@ -1254,6 +1276,7 @@ impl Op {
             }
 
             Fma(a, b, c) | Select { cond: a, t_val: b, f_val: c }
+            | ImageSampleBias { sampled_image: a, coord: b, bias: c }
             | ImageSampleExplicitLod { sampled_image: a, coord: b, lod: c }
             | ImageSampleDref { sampled_image: a, coord: b, dref: c }
             | ImageGather { sampled_image: a, coord: b, component: c }
@@ -1262,6 +1285,12 @@ impl Op {
                 out.push(a.id);
                 out.push(b.id);
                 out.push(c.id);
+            }
+            ImageSampleDrefExplicitLod { sampled_image: a, coord: b, dref: c, lod: d } => {
+                out.push(a.id);
+                out.push(b.id);
+                out.push(c.id);
+                out.push(d.id);
             }
 
             ImageFetch { image, coord, lod } => {

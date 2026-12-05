@@ -701,12 +701,23 @@ impl<'a> Wg<'a> {
                     }
                     None
                 }
-                Op::ImageSample { image, sampler, coord } | Op::ImageSampleLod { image, sampler, coord, .. } => {
+                Op::ImageSample { image, sampler, coord, .. }
+                | Op::ImageSampleBias { image, sampler, coord, .. }
+                | Op::ImageSampleLod { image, sampler, coord, .. } => {
                     let img = self.images.get(image).ok_or_else(|| InterpError(format!("image {image:?} not bound")))?;
                     let samp = self.samplers.get(sampler).copied().unwrap_or_default();
                     let uv = self.get(*coord, l);
                     let rgba = img.sample(f(uv[0]), f(uv[1]), samp.linear, samp.clamp_edge);
                     Some(rgba.map(f32::to_bits))
+                }
+                Op::ImageSampleDref { image, sampler, coord, dref, .. } => {
+                    let img = self.images.get(image).ok_or_else(|| InterpError(format!("image {image:?} not bound")))?;
+                    let samp = self.samplers.get(sampler).copied().unwrap_or_default();
+                    let uv = self.get(*coord, l);
+                    let rgba = img.sample(f(uv[0]), f(uv[1]), samp.linear, samp.clamp_edge);
+                    let ref_z = f(self.get(*dref, l)[0]);
+                    let pass = if ref_z <= rgba[0] { 1.0f32 } else { 0.0f32 };
+                    Some([pass.to_bits(), 0, 0, 0])
                 }
                 Op::ImageLoad { image, coord, .. } => {
                     let img = self.images.get(image).ok_or_else(|| InterpError(format!("image {image:?} not bound")))?;

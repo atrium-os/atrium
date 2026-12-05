@@ -460,3 +460,108 @@ fn g1_textured_ubo_vs_and_fs_codegen() {
     decode_all(&vs_bin.code);
     decode_all(&fs_bin.code);
 }
+
+#[test]
+fn fragment_primitive_id_and_ngg_gs_prim_export() {
+    use atrium_rdna4_compiler::Options;
+    use rspirv::binary::Assemble;
+    use rspirv::spirv::*;
+
+    let mut bv = rspirv::dr::Builder::new();
+    bv.set_version(1, 0);
+    bv.capability(Capability::Shader);
+    bv.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let vv = bv.type_void();
+    let vf32 = bv.type_float(32, None);
+    let vv2 = bv.type_vector(vf32, 2);
+    let vv4 = bv.type_vector(vf32, 4);
+    let vf = bv.type_function(vv, []);
+    let vp_in = bv.type_pointer(None, StorageClass::Input, vv2);
+    let vp_pos = bv.type_pointer(None, StorageClass::Output, vv4);
+    let vin = bv.variable(vp_in, None, StorageClass::Input, None);
+    bv.decorate(vin, Decoration::Location, [rspirv::dr::Operand::LiteralBit32(0)]);
+    let vpos = bv.variable(vp_pos, None, StorageClass::Output, None);
+    bv.decorate(vpos, Decoration::BuiltIn, [rspirv::dr::Operand::BuiltIn(BuiltIn::Position)]);
+    let v0f = bv.constant_bit32(vf32, 0.0f32.to_bits());
+    let v1f = bv.constant_bit32(vf32, 1.0f32.to_bits());
+    let mv = bv.begin_function(vv, None, FunctionControl::NONE, vf).unwrap();
+    bv.begin_block(None).unwrap();
+    let xy = bv.load(vv2, None, vin, None, []).unwrap();
+    let px = bv.composite_extract(vf32, None, xy, [0]).unwrap();
+    let py = bv.composite_extract(vf32, None, xy, [1]).unwrap();
+    let pos = bv.composite_construct(vv4, None, [px, py, v0f, v1f]).unwrap();
+    bv.store(vpos, pos, None, []).unwrap();
+    bv.ret().unwrap();
+    bv.end_function().unwrap();
+    bv.entry_point(ExecutionModel::Vertex, mv, "main", [vin, vpos]);
+
+    let mut bf = rspirv::dr::Builder::new();
+    bf.set_version(1, 0);
+    bf.capability(Capability::Shader);
+    bf.capability(Capability::Geometry);
+    bf.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let fv = bf.type_void();
+    let fi32 = bf.type_int(32, 1);
+    let ff32 = bf.type_float(32, None);
+    let fv4 = bf.type_vector(ff32, 4);
+    let ff = bf.type_function(fv, []);
+    let fp_prim = bf.type_pointer(None, StorageClass::Input, fi32);
+    let fp_out = bf.type_pointer(None, StorageClass::Output, fv4);
+    let fprim = bf.variable(fp_prim, None, StorageClass::Input, None);
+    bf.decorate(fprim, Decoration::BuiltIn, [rspirv::dr::Operand::BuiltIn(BuiltIn::PrimitiveId)]);
+    let fout = bf.variable(fp_out, None, StorageClass::Output, None);
+    bf.decorate(fout, Decoration::Location, [rspirv::dr::Operand::LiteralBit32(0)]);
+    let f0i = bf.constant_bit32(fi32, 0);
+    let f0f = bf.constant_bit32(ff32, 0.0f32.to_bits());
+    let f1f = bf.constant_bit32(ff32, 1.0f32.to_bits());
+    let mf = bf.begin_function(fv, None, FunctionControl::NONE, ff).unwrap();
+    bf.begin_block(None).unwrap();
+    let pid = bf.load(fi32, None, fprim, None, []).unwrap();
+    let fbool = bf.type_bool();
+    let is_zero = bf.i_equal(fbool, None, pid, f0i).unwrap();
+    let r = bf.select(ff32, None, is_zero, f1f, f0f).unwrap();
+    let g = bf.select(ff32, None, is_zero, f0f, f1f).unwrap();
+    let col = bf.composite_construct(fv4, None, [r, g, f0f, f1f]).unwrap();
+    bf.store(fout, col, None, []).unwrap();
+    bf.ret().unwrap();
+    bf.end_function().unwrap();
+    bf.entry_point(ExecutionModel::Fragment, mf, "main", [fprim, fout]);
+    bf.execution_mode(mf, ExecutionMode::OriginUpperLeft, []);
+
+    let to_bytes = |w: Vec<u32>| -> Vec<u8> { w.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let opts = atrium_spv_frontend::Options { native_subgroups: true, builtin_blocks: true, ..Default::default() };
+    let vs_m = atrium_spv_frontend::translate_with_options(&to_bytes(bv.module().assemble()), &opts).unwrap();
+    let fs_m = atrium_spv_frontend::translate_with_options(&to_bytes(bf.module().assemble()), &opts).unwrap();
+    let mut vs_g = atrium_gir::build::build(&vs_m, 0).unwrap();
+    let mut fs_g = atrium_gir::build::build(&fs_m, 0).unwrap();
+    passes::optimize(&mut vs_g);
+    passes::optimize(&mut fs_g);
+
+    let fs_bin = compile(&fs_g).unwrap();
+    assert!(fs_bin.ps_primitive_id);
+    let fs_text = listing(&fs_bin.code);
+    assert!(!fs_text.contains('<'), "FS decode error:\n{fs_text}");
+    assert!(fs_text.contains("DS_PARAM_LOAD"), "\n{fs_text}");
+    assert!(fs_text.contains("dpp="), "expected MOV_DPP for flat PrimitiveId:\n{fs_text}");
+
+    let vs_bin = vertex_fetch::compile_with_prim_export(
+        &vs_g,
+        &[VertexAttribute {
+            location: 0,
+            binding: 0,
+            format: vertex_fetch::FORMAT_R32G32_SFLOAT,
+            offset: 0,
+            stride: 8,
+            per_instance: false,
+        }],
+        fs_bin.ps_primitive_id,
+        &Options::default(),
+    )
+    .unwrap();
+    assert!(vs_bin.gs_prim_export);
+    assert_eq!(vs_bin.abi.attr_ring_sgprs(), 4);
+    let vs_text = listing(&vs_bin.code);
+    assert!(!vs_text.contains('<'), "VS decode error:\n{vs_text}");
+    assert!(vs_text.contains("BUFFER_STORE_B128"), "expected NGG prim export to attribute ring:\n{vs_text}");
+    assert!(vs_text.contains("EXPORT"), "\n{vs_text}");
+}

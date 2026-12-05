@@ -223,7 +223,7 @@ impl TypeContext {
             Op::TypeImage => {
                 // OpTypeImage operands: SampledType, Dim,
                 // Depth, Arrayed, MS, Sampled, Format,
-                // [AccessQualifier]. We pull the Dim.
+                // [AccessQualifier].
                 let dim_op = inst.operands.get(1)
                     .ok_or_else(|| FrontendError::Malformed(
                         "TypeImage missing Dim operand".to_string()))?;
@@ -232,7 +232,27 @@ impl TypeContext {
                     _ => return Err(FrontendError::Malformed(
                         "TypeImage operand 1 is not Dim".to_string())),
                 };
-                Ok(Type::Image(translate_dim(dim)?))
+                let arrayed = match inst.operands.get(3) {
+                    Some(Operand::LiteralBit32(v)) => *v != 0,
+                    Some(other) => {
+                        return Err(FrontendError::Malformed(format!(
+                            "TypeImage operand 3 (Arrayed) is not LiteralBit32: {other:?}",
+                        )));
+                    }
+                    None => false,
+                };
+                let translated = if arrayed {
+                    if matches!(dim, rspirv::spirv::Dim::Dim2D) {
+                        ImageDimensionality::Dim2DArray
+                    } else {
+                        return Err(FrontendError::Unsupported(format!(
+                            "arrayed image dimensionality {dim:?} not supported",
+                        )));
+                    }
+                } else {
+                    translate_dim(dim)?
+                };
+                Ok(Type::Image(translated))
             }
             Op::TypeSampler => Ok(Type::Sampler),
             Op::TypeSampledImage => {
@@ -334,5 +354,38 @@ fn translate_dim(d: rspirv::spirv::Dim) -> Result<ImageDimensionality, FrontendE
         other => Err(FrontendError::Unsupported(format!(
             "image dimensionality {other:?} not supported",
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rspirv::dr::{Builder, Module};
+    use rspirv::spirv::{AddressingModel, Capability, Dim, ImageFormat, MemoryModel};
+
+    #[test]
+    fn type_image_rejects_non_literal_arrayed_operand() {
+        let mut b = Builder::new();
+        b.capability(Capability::Shader);
+        b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+        let f32_t = b.type_float(32, None);
+        let mut m: Module = b.module();
+        let img_id = 100;
+        m.types_global_values.push(Instruction::new(
+            Op::TypeImage,
+            None,
+            Some(img_id),
+            vec![
+                Operand::IdRef(f32_t),
+                Operand::Dim(Dim::Dim2D),
+                Operand::LiteralBit32(0),
+                Operand::IdRef(1),
+                Operand::LiteralBit32(0),
+                Operand::LiteralBit32(1),
+                Operand::ImageFormat(ImageFormat::Unknown),
+            ],
+        ));
+        let err = TypeContext::build(&m).expect_err("non-LiteralBit32 Arrayed operand must fail");
+        assert!(matches!(err, FrontendError::Malformed(_)), "got {err:?}");
     }
 }

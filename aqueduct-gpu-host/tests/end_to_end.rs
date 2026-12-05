@@ -1544,7 +1544,7 @@ fn session_security_regressions_isolation_cleanup_and_validation() {
             usage: 0x83,
         })
         .unwrap();
-    let img_mem1 = c1.allocate_memory(4096, MemoryUsage::ImageBacking).unwrap().region_id;
+    let img_mem1 = c1.allocate_memory(16384, MemoryUsage::ImageBacking).unwrap().region_id;
     let img1 = c1
         .create_image(ImageCreatePayload {
             image_id: ResourceId(0),
@@ -1704,7 +1704,7 @@ fn session_security_regressions_isolation_cleanup_and_validation() {
     {
         let mut c3 = GpuClient::new(Connection::wrap(app3.try_clone().unwrap()).unwrap());
         c3.handshake(ClientKind::VulkanIcd).unwrap();
-        let m3 = c3.allocate_memory(4096, MemoryUsage::ImageBacking).unwrap().region_id;
+        let m3 = c3.allocate_memory(16384, MemoryUsage::ImageBacking).unwrap().region_id;
         let i3 = c3
             .create_image(ImageCreatePayload {
                 image_id: ResourceId(0),

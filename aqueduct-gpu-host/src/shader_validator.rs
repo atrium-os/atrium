@@ -489,6 +489,12 @@ fn is_allowed_capability(cap: u32, opts: &ValidatorOptions) -> bool {
         || cap == C::Geometry as u32
         || cap == C::Tessellation as u32
         || cap == C::ImageQuery as u32
+        || cap == C::Sampled1D as u32
+        || cap == C::Image1D as u32
+        || cap == C::SampledCubeArray as u32
+        || cap == C::ImageCubeArray as u32
+        || cap == C::StorageImageReadWithoutFormat as u32
+        || cap == C::StorageImageWriteWithoutFormat as u32
         || cap == C::DerivativeControl as u32
         || cap == C::DemoteToHelperInvocation as u32
         || cap == C::DrawParameters as u32
@@ -1314,6 +1320,20 @@ mod tests {
         let m = header_with_capability(rspirv::spirv::Capability::RayQueryKHR as u32);
         validate_spirv_with_options(&m, &ValidatorOptions { allow_ray_query: true, ..Default::default() })
             .expect("RayQueryKHR allowed when allow_ray_query is true");
+
+        // Wave 5B texture / query capabilities pass under default options.
+        for cap in [
+            rspirv::spirv::Capability::ImageQuery as u32,
+            rspirv::spirv::Capability::Sampled1D as u32,
+            rspirv::spirv::Capability::Image1D as u32,
+            rspirv::spirv::Capability::SampledCubeArray as u32,
+            rspirv::spirv::Capability::ImageCubeArray as u32,
+            rspirv::spirv::Capability::StorageImageReadWithoutFormat as u32,
+            rspirv::spirv::Capability::StorageImageWriteWithoutFormat as u32,
+        ] {
+            let m = header_with_capability(cap);
+            validate_spirv(&m).unwrap_or_else(|e| panic!("capability {cap} should pass: {e:?}"));
+        }
     }
 
     #[test]

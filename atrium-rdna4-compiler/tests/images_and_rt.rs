@@ -294,7 +294,9 @@ fn image_sample_lod_load_store_query_end_to_end() {
     assert!(text.contains("S_LOAD_B128"), "\n{text}");
     assert!(text.contains("IMAGE_SAMPLE_L"), "\n{text}");
     assert!(text.contains("IMAGE_LOAD"), "\n{text}");
-    assert!(text.contains("IMAGE_GET_RESINFO"), "\n{text}");
+    assert!(text.contains("S_BFE_U32"), "\n{text}");
+    assert!(text.contains("V_LSHRREV_B32"), "\n{text}");
+    assert!(text.contains("V_MAX_U32"), "\n{text}");
     assert!(text.contains("IMAGE_STORE"), "\n{text}");
     assert!(text.contains("S_WAIT_SAMPLECNT"), "\n{text}");
     assert!(text.contains("S_WAIT_LOADCNT"), "\n{text}");
@@ -788,4 +790,349 @@ fn spv_ray_tracing_stages_end_to_end() {
         (field(bvh_inst, "VADDR0"), field(bvh_inst, "VADDR1"), field(bvh_inst, "VADDR2"), field(bvh_inst, "VADDR3"), field(bvh_inst, "VADDR4")),
         (v0, v0 + 2, v0 + 4, v0 + 7, v0 + 10)
     );
+}
+
+#[test]
+fn spv_image_sample_dref_bias_array_cube_and_query_size() {
+    use rspirv::spirv::ExecutionMode;
+
+    // Fragment shader exercising:
+    //  - OpImageSampleDrefImplicitLod (2D) -> IMAGE_SAMPLE_C_LZ (dmask=1, VADDR0=dref, u, v)
+    //  - OpImageSampleDrefExplicitLod (2DArray) -> IMAGE_SAMPLE_C_L (dim=5, dmask=1, 5 VGPRs)
+    //  - OpImageSampleImplicitLod + Bias (2D) -> IMAGE_SAMPLE_B (VADDR0=bias, u, v)
+    //  - OpImageSampleImplicitLod (2DArray) -> IMAGE_SAMPLE (dim=5, 3 coords)
+    //  - OpImageSampleExplicitLod (Cube) -> V_CUBE{SC,TC,MA,ID}_F32 + IMAGE_SAMPLE_L (dim=3)
+    //  - OpImageQuerySize + OpImageQuerySizeLod -> SQ_IMG_RSRC WORD1/WORD2 unpacking
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 0);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let f32_ty = b.type_float(32, None);
+    let i32_ty = b.type_int(32, 1);
+    let vec2_f = b.type_vector(f32_ty, 2);
+    let vec3_f = b.type_vector(f32_ty, 3);
+    let vec4_f = b.type_vector(f32_ty, 4);
+    let vec2_i = b.type_vector(i32_ty, 2);
+    let fn_ty = b.type_function(void, []);
+
+    let img_2d = b.type_image(f32_ty, Dim::Dim2D, 0, 0, 0, 1, ImageFormat::Unknown, None);
+    let si_2d = b.type_sampled_image(img_2d);
+    let img_arr = b.type_image(f32_ty, Dim::Dim2D, 0, 1, 0, 1, ImageFormat::Unknown, None);
+    let si_arr = b.type_sampled_image(img_arr);
+    let img_cube = b.type_image(f32_ty, Dim::DimCube, 0, 0, 0, 1, ImageFormat::Unknown, None);
+    let si_cube = b.type_sampled_image(img_cube);
+    let img_sh2d = b.type_image(f32_ty, Dim::Dim2D, 1, 0, 0, 1, ImageFormat::Unknown, None);
+    let si_sh2d = b.type_sampled_image(img_sh2d);
+    let img_sharr = b.type_image(f32_ty, Dim::Dim2D, 1, 1, 0, 1, ImageFormat::Unknown, None);
+    let si_sharr = b.type_sampled_image(img_sharr);
+
+    let p_2d = b.type_pointer(None, StorageClass::UniformConstant, si_2d);
+    let p_arr = b.type_pointer(None, StorageClass::UniformConstant, si_arr);
+    let p_cube = b.type_pointer(None, StorageClass::UniformConstant, si_cube);
+    let p_sh2d = b.type_pointer(None, StorageClass::UniformConstant, si_sh2d);
+    let p_sharr = b.type_pointer(None, StorageClass::UniformConstant, si_sharr);
+    let p_img = b.type_pointer(None, StorageClass::UniformConstant, img_2d);
+    let p_out = b.type_pointer(None, StorageClass::Output, vec4_f);
+
+    let decl = |b: &mut rspirv::dr::Builder, p_ty, bind| {
+        let v = b.variable(p_ty, None, StorageClass::UniformConstant, None);
+        b.decorate(v, Decoration::DescriptorSet, [rspirv::dr::Operand::LiteralBit32(0)]);
+        b.decorate(v, Decoration::Binding, [rspirv::dr::Operand::LiteralBit32(bind)]);
+        v
+    };
+    let v_2d = decl(&mut b, p_2d, 0);
+    let v_arr = decl(&mut b, p_arr, 1);
+    let v_cube = decl(&mut b, p_cube, 2);
+    let v_sh2d = decl(&mut b, p_sh2d, 3);
+    let v_sharr = decl(&mut b, p_sharr, 4);
+    let v_img = decl(&mut b, p_img, 5);
+    let v_out = b.variable(p_out, None, StorageClass::Output, None);
+    b.decorate(v_out, Decoration::Location, [rspirv::dr::Operand::LiteralBit32(0)]);
+
+    let c_half = b.constant_bit32(f32_ty, 0.5f32.to_bits());
+    let c_one = b.constant_bit32(f32_ty, 1.0f32.to_bits());
+    let c_bias = b.constant_bit32(f32_ty, 0.25f32.to_bits());
+    let c_1i = b.constant_bit32(i32_ty, 1);
+    let uv = b.constant_composite(vec2_f, [c_half, c_half]);
+    let uvw = b.constant_composite(vec3_f, [c_half, c_half, c_one]);
+
+    let main = b.begin_function(void, None, FunctionControl::NONE, fn_ty).unwrap();
+    b.begin_block(None).unwrap();
+    let s2d = b.load(si_2d, None, v_2d, None, []).unwrap();
+    let sarr = b.load(si_arr, None, v_arr, None, []).unwrap();
+    let scube = b.load(si_cube, None, v_cube, None, []).unwrap();
+    let ssh2d = b.load(si_sh2d, None, v_sh2d, None, []).unwrap();
+    let ssharr = b.load(si_sharr, None, v_sharr, None, []).unwrap();
+    let qimg = b.load(img_2d, None, v_img, None, []).unwrap();
+
+    let res_bias = b.image_sample_implicit_lod(
+        vec4_f, None, s2d, uv, Some(ImageOperands::BIAS), [rspirv::dr::Operand::IdRef(c_bias)],
+    ).unwrap();
+    let res_arr = b.image_sample_implicit_lod(vec4_f, None, sarr, uvw, None, []).unwrap();
+    let res_cube = b.image_sample_explicit_lod(
+        vec4_f, None, scube, uvw, ImageOperands::LOD, [rspirv::dr::Operand::IdRef(c_one)],
+    ).unwrap();
+    let d_lz = b.image_sample_dref_implicit_lod(f32_ty, None, ssh2d, uv, c_half, None, []).unwrap();
+    let d_l = b.image_sample_dref_explicit_lod(
+        f32_ty, None, ssharr, uvw, c_half, ImageOperands::LOD, [rspirv::dr::Operand::IdRef(c_one)],
+    ).unwrap();
+    let sz0 = b.image_query_size(vec2_i, None, qimg).unwrap();
+    let sz1 = b.image_query_size_lod(vec2_i, None, qimg, c_1i).unwrap();
+    let sx0 = b.composite_extract(i32_ty, None, sz0, [0]).unwrap();
+    let sx1 = b.composite_extract(i32_ty, None, sz1, [1]).unwrap();
+    let ssum = b.i_add(i32_ty, None, sx0, sx1).unwrap();
+    let sf = b.convert_s_to_f(f32_ty, None, ssum).unwrap();
+
+    let r0 = b.composite_extract(f32_ty, None, res_bias, [0]).unwrap();
+    let r1 = b.composite_extract(f32_ty, None, res_arr, [0]).unwrap();
+    let r2 = b.composite_extract(f32_ty, None, res_cube, [0]).unwrap();
+    let t0 = b.f_add(f32_ty, None, r0, r1).unwrap();
+    let t1 = b.f_add(f32_ty, None, t0, r2).unwrap();
+    let t2 = b.f_add(f32_ty, None, t1, sf).unwrap();
+    let out_v = b.composite_construct(vec4_f, None, [t2, d_lz, d_l, c_one]).unwrap();
+    b.store(v_out, out_v, None, []).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::Fragment, main, "main", [v_2d, v_arr, v_cube, v_sh2d, v_sharr, v_img, v_out]);
+    b.execution_mode(main, ExecutionMode::OriginUpperLeft, []);
+
+    let bytes = assemble_le(&b.module().assemble());
+    let ir = atrium_spv_frontend::translate(&bytes).unwrap();
+    let mut gir = atrium_gir::build::build(&ir, 0).unwrap();
+    passes::optimize(&mut gir);
+    let bin = compile(&gir).unwrap();
+    let decoded = decode_all(&bin.code);
+    let text = listing(&bin.code);
+
+    assert!(decoded.iter().any(|d| d.inst == "IMAGE_SAMPLE_B" && field(d, "DIM") == 1), "{text}");
+    assert!(decoded.iter().any(|d| d.inst == "IMAGE_SAMPLE" && field(d, "DIM") == 5), "{text}");
+    assert!(decoded.iter().any(|d| d.inst == "IMAGE_SAMPLE_L" && field(d, "DIM") == 3), "{text}");
+    assert!(decoded.iter().any(|d| d.inst == "IMAGE_SAMPLE_C_LZ" && field(d, "DIM") == 1 && field(d, "DMASK") == 1), "{text}");
+    assert!(decoded.iter().any(|d| d.inst == "IMAGE_SAMPLE_C_L" && field(d, "DIM") == 5 && field(d, "DMASK") == 1), "{text}");
+    for cube_op in ["V_CUBESC_F32", "V_CUBETC_F32", "V_CUBEMA_F32", "V_CUBEID_F32"] {
+        assert!(decoded.iter().any(|d| d.inst == cube_op), "missing {cube_op}:\n{text}");
+    }
+    assert!(text.contains("S_BFE_U32"), "{text}");
+    assert!(text.contains("V_MIN_U32"), "{text}");
+    assert!(text.contains("V_LSHRREV_B32"), "{text}");
+    assert!(text.contains("V_MAX_U32"), "{text}");
+}
+
+#[test]
+fn compute_implicit_sample_uses_lz() {
+    let mut f = Function {
+        name: "cs_sample".into(),
+        stage: Stage::Compute,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![(0, 0)],
+        push_bytes: 0,
+        body: vec![],
+    };
+    let z = f.new_value(Ty::I32);
+    let c05 = f.new_value(Ty::F32);
+    let uv = f.new_value(Ty::V(Scalar::F32, 2));
+    let smp = f.new_value(Ty::V(Scalar::F32, 4));
+    let x = f.new_value(Ty::F32);
+    f.body.push(Node::Inst(Inst { result: Some(z), op: Op::Const(0) }));
+    f.body.push(Node::Inst(Inst { result: Some(c05), op: Op::Const(0.5f32.to_bits()) }));
+    f.body.push(Node::Inst(Inst { result: Some(uv), op: Op::Construct(vec![c05, c05]) }));
+    f.body.push(Node::Inst(Inst { result: Some(smp), op: Op::ImageSample { image: (0, 1), sampler: (0, 2), coord: uv, dim: ImageDim::Dim2D } }));
+    f.body.push(Node::Inst(Inst { result: Some(x), op: Op::Extract(smp, 0) }));
+    f.body.push(Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 0 }, z, x) }));
+    f.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+    let bin = compile(&f).unwrap();
+    let decoded = decode_all(&bin.code);
+    assert!(decoded.iter().any(|d| d.inst == "IMAGE_SAMPLE_LZ"), "{}", listing(&bin.code));
+}
+
+#[test]
+fn rt_multi_bounce_reflection_and_depth_limit_error() {
+    let mk_fn = |name: &str, stage: Stage| Function {
+        name: name.into(),
+        stage,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![],
+        push_bytes: 0,
+        body: vec![],
+    };
+
+    // RayGen (depth 0) -> TraceRay -> CH0 (depth 1) -> TraceRay -> CH1 (depth 2).
+    let mut rg = mk_fn("rg_bounce", Stage::RayGeneration);
+    rg.buffers = vec![(0, 1)];
+    let z = rg.new_value(Ty::I32);
+    let one_i = rg.new_value(Ty::I32);
+    let mask = rg.new_value(Ty::I32);
+    let f0 = rg.new_value(Ty::F32);
+    let f025 = rg.new_value(Ty::F32);
+    let f2 = rg.new_value(Ty::F32);
+    let fn1 = rg.new_value(Ty::F32);
+    let tmin = rg.new_value(Ty::F32);
+    let tmax = rg.new_value(Ty::F32);
+    let orig = rg.new_value(Ty::V(Scalar::F32, 3));
+    let dir = rg.new_value(Ty::V(Scalar::F32, 3));
+    let out_v = rg.new_value(Ty::F32);
+    for (r, op) in [
+        (z, Op::Const(0)),
+        (one_i, Op::Const(1)),
+        (mask, Op::Const(0xff)),
+        (f0, Op::Const(0.0f32.to_bits())),
+        (f025, Op::Const(0.25f32.to_bits())),
+        (f2, Op::Const(2.0f32.to_bits())),
+        (fn1, Op::Const((-1.0f32).to_bits())),
+        (tmin, Op::Const(0.001f32.to_bits())),
+        (tmax, Op::Const(100.0f32.to_bits())),
+    ] {
+        rg.body.push(Node::Inst(Inst { result: Some(r), op }));
+    }
+    rg.body.push(Node::Inst(Inst { result: Some(orig), op: Op::Construct(vec![f025, f025, f2]) }));
+    rg.body.push(Node::Inst(Inst { result: Some(dir), op: Op::Construct(vec![f0, f0, fn1]) }));
+    rg.body.push(Node::Inst(Inst {
+        result: None,
+        op: Op::TraceRay {
+            accel: (0, 0),
+            ray_flags: z,
+            cull_mask: mask,
+            sbt_offset: z,
+            sbt_stride: z,
+            miss_index: z,
+            origin: orig,
+            t_min: tmin,
+            direction: dir,
+            t_max: tmax,
+            payload: 0,
+        },
+    }));
+    rg.body.push(Node::Inst(Inst { result: Some(out_v), op: Op::Load(Space::RayPayload(0), z) }));
+    rg.body.push(Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 1 }, z, out_v) }));
+    rg.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+    let mut miss = mk_fn("miss_zero", Stage::Miss);
+    let mz = miss.new_value(Ty::I32);
+    let mf0 = miss.new_value(Ty::F32);
+    miss.body.push(Node::Inst(Inst { result: Some(mz), op: Op::Const(0) }));
+    miss.body.push(Node::Inst(Inst { result: Some(mf0), op: Op::Const(0.0f32.to_bits()) }));
+    miss.body.push(Node::Inst(Inst { result: None, op: Op::Store(Space::RayPayload(0), mz, mf0) }));
+    miss.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+    // CH0 (depth 1): incoming payload in RayPayload(1), outgoing shadow ray in RayPayload(0) -> Miss (12.0).
+    let mut ch0 = mk_fn("ch0_shadow", Stage::ClosestHit);
+    let cz = ch0.new_value(Ty::I32);
+    let cskip = ch0.new_value(Ty::I32);
+    let cmask = ch0.new_value(Ty::I32);
+    let cf0 = ch0.new_value(Ty::F32);
+    let cf1 = ch0.new_value(Ty::F32);
+    let ctmin = ch0.new_value(Ty::F32);
+    let ctmax = ch0.new_value(Ty::F32);
+    let corig = ch0.new_value(Ty::V(Scalar::F32, 3));
+    let cdir = ch0.new_value(Ty::V(Scalar::F32, 3));
+    let refl = ch0.new_value(Ty::F32);
+    let base = ch0.new_value(Ty::F32);
+    let sum = ch0.new_value(Ty::F32);
+    for (r, op) in [
+        (cz, Op::Const(0)),
+        (cskip, Op::Const(8)), // RAY_FLAG_SKIP_CLOSEST_HIT_SHADER
+        (cmask, Op::Const(0xff)),
+        (cf0, Op::Const(0.0f32.to_bits())),
+        (cf1, Op::Const(1.0f32.to_bits())),
+        (ctmin, Op::Const(0.001f32.to_bits())),
+        (ctmax, Op::Const(100.0f32.to_bits())),
+    ] {
+        ch0.body.push(Node::Inst(Inst { result: Some(r), op }));
+    }
+    ch0.body.push(Node::Inst(Inst { result: Some(corig), op: Op::Construct(vec![cf0, cf0, cf1]) }));
+    ch0.body.push(Node::Inst(Inst { result: Some(cdir), op: Op::Construct(vec![cf0, cf0, cf1]) }));
+    ch0.body.push(Node::Inst(Inst {
+        result: None,
+        op: Op::TraceRay {
+            accel: (0, 0),
+            ray_flags: cskip,
+            cull_mask: cmask,
+            sbt_offset: cz,
+            sbt_stride: cz,
+            miss_index: cz,
+            origin: corig,
+            t_min: ctmin,
+            direction: cdir,
+            t_max: ctmax,
+            payload: 0,
+        },
+    }));
+    ch0.body.push(Node::Inst(Inst { result: Some(refl), op: Op::Load(Space::RayPayload(0), cz) }));
+    ch0.body.push(Node::Inst(Inst { result: Some(base), op: Op::Const(5.0f32.to_bits()) }));
+    ch0.body.push(Node::Inst(Inst { result: Some(sum), op: Op::Bin(BinOp::FAdd, refl, base) }));
+    ch0.body.push(Node::Inst(Inst { result: None, op: Op::Store(Space::RayPayload(1), cz, sum) }));
+    ch0.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+    // Miss shader writes 12.0 to incoming payload.
+    let mut miss_shadow = mk_fn("miss_shadow_12", Stage::Miss);
+    let l_z = miss_shadow.new_value(Ty::I32);
+    let l_12 = miss_shadow.new_value(Ty::F32);
+    miss_shadow.body.push(Node::Inst(Inst { result: Some(l_z), op: Op::Const(0) }));
+    miss_shadow.body.push(Node::Inst(Inst { result: Some(l_12), op: Op::Const(12.0f32.to_bits()) }));
+    miss_shadow.body.push(Node::Inst(Inst { result: None, op: Op::Store(Space::RayPayload(0), l_z, l_12) }));
+    miss_shadow.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+    let desc_ok = RtPipelineDesc {
+        raygen: &rg,
+        miss: &[&miss_shadow],
+        hit_groups: &[RtHitGroup { closest_hit: &ch0, any_hit: None, intersection: None }],
+        callables: &[],
+        sbt: RtSbtConfig::default(),
+    };
+    let linked = link_rt_uber_gir(&desc_ok).unwrap();
+    let mut res = atrium_gir::interp::Resources::default();
+    res.buffers.insert((0, 1), vec![0u8; 4]);
+    res.accels.insert(
+        (0, 0),
+        atrium_gir::interp::AccelData {
+            tris: vec![atrium_gir::interp::AccelTri {
+                v0: [0.0, 0.0, 0.0],
+                v1: [1.0, 0.0, 0.0],
+                v2: [0.0, 1.0, 0.0],
+                geom_idx: 0,
+                prim_idx: 0,
+                inst_custom_idx: 0,
+                inst_id: 0,
+                sbt_off: 0,
+                mask: 0xff,
+                opaque: true,
+            }],
+        },
+    );
+    atrium_gir::interp::run_with_resources(&linked, [1, 1, 1], &mut res).unwrap();
+    let got = f32::from_le_bytes(res.buffers[&(0, 1)][0..4].try_into().unwrap());
+    assert!((got - 17.0).abs() < 1e-5, "expected 12.0 + 5.0 = 17.0, got {got}");
+    let bin = compile_rt_uber_kernel(&desc_ok, &Options::default()).unwrap();
+    decode_all(&bin.code);
+
+    // Exceeding MAX_RT_INLINE_DEPTH (ClosestHit calling TraceRay without SKIP_CLOSEST_HIT_SHADER)
+    // must fail explicitly rather than silently dropping the nested TraceRay.
+    let mut ch_unbounded = ch0.clone();
+    for node in &mut ch_unbounded.body {
+        if let Node::Inst(Inst { op: Op::TraceRay { ray_flags, .. }, .. }) = node {
+            *ray_flags = cz;
+        }
+    }
+    let err = link_rt_uber_gir(&RtPipelineDesc {
+        raygen: &rg,
+        miss: &[&miss],
+        hit_groups: &[RtHitGroup { closest_hit: &ch_unbounded, any_hit: None, intersection: None }],
+        callables: &[],
+        sbt: RtSbtConfig::default(),
+    })
+    .unwrap_err();
+    assert!(matches!(err, atrium_rdna4_compiler::Error::Unsupported(_)), "expected Unsupported, got {err:?}");
 }

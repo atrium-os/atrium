@@ -10,8 +10,18 @@
 
 /// Maximum 2D image extent supported by descriptor parameters.
 pub const MAX_IMAGE_DIM: u32 = 16384;
+/// Maximum mipmap count supported by [`ImageDescParams`].
+pub const MAX_MIP_LEVELS: u32 = 14;
+/// Maximum array layer count supported by [`ImageDescParams`].
+pub const MAX_ARRAY_LAYERS: u32 = 256;
 /// Required base VA and linear row-pitch alignment in bytes for GFX12 images.
 pub const IMAGE_ALIGN_BYTES: u64 = 256;
+/// GFX12 linear image swizzle mode (`ADDR3_LINEAR = 0`).
+pub const SW_MODE_LINEAR: u32 = 0;
+/// GFX12 64 KiB 2D tiled swizzle mode (`ADDR3_64KB_2D = 3`).
+pub const SW_MODE_64KB_2D: u32 = 3;
+/// Required GPU virtual address alignment (64 KiB) for `SW_MODE_64KB_2D` tiled images.
+pub const TILED_64KB_ALIGN_BYTES: u64 = 1 << 16;
 /// Required base VA alignment in bytes for GFX12 BVH8 buffers.
 pub const BVH_BASE_VA_ALIGN: u64 = 256;
 /// Minimum BVH8 buffer size in bytes (one 128-byte node).
@@ -20,6 +30,10 @@ pub const BVH_MIN_SIZE_BYTES: u64 = 128;
 pub const SQ_RSRC_IMG_TYPE_BVH: u32 = 15;
 /// Hardware 2D image resource type tag (`SQ_RSRC_IMG_2D`) in `SQ_IMG_RSRC_WORD3[31:28]`.
 pub const SQ_RSRC_IMG_TYPE_2D: u32 = 9;
+/// Hardware cubemap image resource type tag (`SQ_RSRC_IMG_CUBE`) in `SQ_IMG_RSRC_WORD3[31:28]`.
+pub const SQ_RSRC_IMG_TYPE_CUBE: u32 = 11;
+/// Hardware 2D array image resource type tag (`SQ_RSRC_IMG_2D_ARRAY`) in `SQ_IMG_RSRC_WORD3[31:28]`.
+pub const SQ_RSRC_IMG_TYPE_2D_ARRAY: u32 = 13;
 
 const VA_LIMIT: u64 = 1 << 48;
 
@@ -41,15 +55,25 @@ pub enum ChannelSwizzle {
     A = 7,
 }
 
+pub use crate::graphics::CompareOp;
+
 /// Supported GFX12 image pixel formats for [`ImageDescParams`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageFormat {
+    /// 8-bit single-channel normalized unsigned (`VK_FORMAT_R8_UNORM`).
+    R8Unorm,
+    /// 8-bit two-channel RG normalized unsigned (`VK_FORMAT_R8G8_UNORM`).
+    Rg8Unorm,
     /// 8-bit per channel RGBA normalized unsigned (`VK_FORMAT_R8G8B8A8_UNORM`).
     Rgba8Unorm,
     /// 8-bit per channel BGRA normalized unsigned (`VK_FORMAT_B8G8R8A8_UNORM`).
     Bgra8Unorm,
     /// 8-bit per channel RGBA sRGB (`VK_FORMAT_R8G8B8A8_SRGB`).
     Rgba8Srgb,
+    /// 8-bit per channel BGRA sRGB (`VK_FORMAT_B8G8R8A8_SRGB`).
+    Bgra8Srgb,
+    /// Packed 10-bit RGB, 2-bit Alpha normalized unsigned (`VK_FORMAT_A2B10G10R10_UNORM_PACK32`).
+    Rgb10A2Unorm,
     /// 16-bit half-float per channel RGBA (`VK_FORMAT_R16G16B16A16_SFLOAT`).
     Rgba16F,
     /// 32-bit float per channel RGBA (`VK_FORMAT_R32G32B32A32_SFLOAT`).
@@ -58,13 +82,26 @@ pub enum ImageFormat {
     R32Uint,
     /// Single-channel 32-bit float (`VK_FORMAT_R32_SFLOAT`).
     R32Float,
+    /// 16-bit unsigned normalized depth sampled as R (`VK_FORMAT_D16_UNORM`).
+    D16Unorm,
+    /// 32-bit floating-point depth sampled as R (`VK_FORMAT_D32_SFLOAT`).
+    D32Sfloat,
 }
 
 impl ImageFormat {
     /// Bytes per pixel/texel.
     pub const fn bytes_per_pixel(self) -> u32 {
         match self {
-            Self::Rgba8Unorm | Self::Bgra8Unorm | Self::Rgba8Srgb | Self::R32Uint | Self::R32Float => 4,
+            Self::R8Unorm => 1,
+            Self::Rg8Unorm | Self::D16Unorm => 2,
+            Self::Rgba8Unorm
+            | Self::Bgra8Unorm
+            | Self::Rgba8Srgb
+            | Self::Bgra8Srgb
+            | Self::Rgb10A2Unorm
+            | Self::R32Uint
+            | Self::R32Float
+            | Self::D32Sfloat => 4,
             Self::Rgba16F => 8,
             Self::Rgba32F => 16,
         }
@@ -73,12 +110,16 @@ impl ImageFormat {
     /// Unified RDNA3/RDNA4 Buffer & Image Data Format ID.
     pub const fn hw_format(self) -> u32 {
         match self {
+            Self::R8Unorm => 1,                        // IMG_FORMAT_8_UNORM
+            Self::D16Unorm => 7,                       // IMG_FORMAT_16_UNORM
+            Self::Rg8Unorm => 14,                      // IMG_FORMAT_8_8_UNORM
+            Self::R32Uint => 20,                       // IMG_FORMAT_32_UINT
+            Self::R32Float | Self::D32Sfloat => 22,    // IMG_FORMAT_32_FLOAT
+            Self::Rgb10A2Unorm => 36,                  // IMG_FORMAT_2_10_10_10_UNORM
             Self::Rgba8Unorm | Self::Bgra8Unorm => 42, // IMG_FORMAT_8_8_8_8_UNORM
-            Self::Rgba8Srgb => 66,                     // IMG_FORMAT_8_8_8_8_SRGB
             Self::Rgba16F => 57,                       // IMG_FORMAT_16_16_16_16_FLOAT
             Self::Rgba32F => 63,                       // IMG_FORMAT_32_32_32_32_FLOAT
-            Self::R32Uint => 20,                       // IMG_FORMAT_32_UINT
-            Self::R32Float => 22,                      // IMG_FORMAT_32_FLOAT
+            Self::Rgba8Srgb | Self::Bgra8Srgb => 66,   // IMG_FORMAT_8_8_8_8_SRGB
         }
     }
 
@@ -86,9 +127,16 @@ impl ImageFormat {
     pub const fn swizzle(self) -> [ChannelSwizzle; 4] {
         use ChannelSwizzle::*;
         match self {
-            Self::Rgba8Unorm | Self::Rgba8Srgb | Self::Rgba16F | Self::Rgba32F => [R, G, B, A],
-            Self::Bgra8Unorm => [B, G, R, A],
-            Self::R32Uint | Self::R32Float => [R, Zero, Zero, One],
+            Self::R8Unorm | Self::R32Uint | Self::R32Float | Self::D16Unorm | Self::D32Sfloat => {
+                [R, Zero, Zero, One]
+            }
+            Self::Rg8Unorm => [R, G, Zero, One],
+            Self::Rgba8Unorm
+            | Self::Rgba8Srgb
+            | Self::Rgb10A2Unorm
+            | Self::Rgba16F
+            | Self::Rgba32F => [R, G, B, A],
+            Self::Bgra8Unorm | Self::Bgra8Srgb => [B, G, R, A],
         }
     }
 }
@@ -104,75 +152,255 @@ pub enum ImageUsage {
     SampledAndStorage,
 }
 
-/// Parameters for building an 8-dword GFX12 `SQ_IMG_RSRC` 2D linear image descriptor.
+/// Dimensionality / resource view type encoded in `SQ_IMG_RSRC_WORD3.TYPE[31:28]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum ImageViewType {
+    /// Standard 2D image (`SQ_RSRC_IMG_2D = 9`).
+    #[default]
+    Tex2D = SQ_RSRC_IMG_TYPE_2D,
+    /// 2D array image (`SQ_RSRC_IMG_2D_ARRAY = 13`).
+    Tex2DArray = SQ_RSRC_IMG_TYPE_2D_ARRAY,
+    /// Cubemap or cubemap array (`SQ_RSRC_IMG_CUBE = 11`, `6 * k` layers).
+    Cube = SQ_RSRC_IMG_TYPE_CUBE,
+}
+
+/// Parameters for building an 8-dword GFX12 `SQ_IMG_RSRC` linear image descriptor.
+///
+/// ## Memory layout expectation for `va` (`BASE_ADDRESS`)
+/// `build_image_descriptor` emits linear (`SW_MODE = 0`) GFX12 `SQ_IMG_RSRC`
+/// descriptors:
+/// - **Single-mip, single-layer `Tex2D`**: `va` points to the 256B-aligned
+///   base of the row-major image; `pitch_bytes` (auto-aligned to 256B if `0`)
+///   is encoded in `SQ_IMG_RSRC_WORD4[15:0]` (`pitch_pixels - 1`).
+/// - **Multi-mip / `Tex2DArray` / `Cube`**: `va` points to the 256B-aligned
+///   start of the contiguous layer-major mip chain, where each mip level `m` has
+///   row stride `align_up(max(width >> m, 1) * bpp, 256)` bytes (`pitch_bytes`,
+///   when non-zero on `Tex2DArray`/`Cube`, must equal `align_up(width * bpp, 256)`
+///   since `WORD4` encodes `DEPTH = array_layers - 1` and `BASE_ARRAY`).
+///   For `Cube`, layers are ordered `+X, -X, +Y, -Y, +Z, -Z` per cube face group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageDescParams {
     /// 256-byte aligned GPU virtual address of the image data.
     pub va: u64,
-    /// Image width in pixels (`1..=16384`).
+    /// Base-mip width in pixels (`1..=16384`).
     pub width: u32,
-    /// Image height in pixels (`1..=16384`).
+    /// Base-mip height in pixels (`1..=16384`).
     pub height: u32,
     /// Pixel format.
     pub format: ImageFormat,
-    /// Linear row stride in bytes (`0` = compute `width * bpp` rounded up to 256 bytes;
+    /// Linear row stride in bytes for mip 0 (`0` = compute `width * bpp` rounded up to 256 bytes;
     /// otherwise must be `>= width * bpp` and 256-byte aligned).
     pub pitch_bytes: u32,
     /// Intended shader usage (sampled vs storage).
     pub usage: ImageUsage,
+    /// View dimensionality (`Tex2D`, `Tex2DArray`, or `Cube`).
+    pub view_type: ImageViewType,
+    /// First accessible mip level (`0 <= base_level <= last_level < mip_levels`).
+    pub base_level: u32,
+    /// Last accessible mip level (`base_level <= last_level < mip_levels`).
+    pub last_level: u32,
+    /// Total mip levels in the image (`1..=14`).
+    pub mip_levels: u32,
+    /// Total array layers in the image (`1..=256`; for `Cube`, `>= 6` and a multiple of `6`).
+    pub array_layers: u32,
+    /// First accessible array layer (`base_array_layer + 1 <= array_layers`).
+    pub base_array_layer: u32,
+    /// Optional precomputed total byte size of the backing image allocation for range checks.
+    pub byte_size: Option<u64>,
+    /// GFX12 swizzle mode (`SW_MODE_LINEAR = 0` or `SW_MODE_64KB_2D = 3`).
+    pub sw_mode: u32,
 }
 
-/// Build an 8-dword GFX12 `SQ_IMG_RSRC` descriptor for a 2D linear image.
+impl Default for ImageDescParams {
+    fn default() -> Self {
+        Self {
+            va: 0,
+            width: 1,
+            height: 1,
+            format: ImageFormat::Rgba8Unorm,
+            pitch_bytes: 0,
+            usage: ImageUsage::Sampled,
+            view_type: ImageViewType::Tex2D,
+            base_level: 0,
+            last_level: 0,
+            mip_levels: 1,
+            array_layers: 1,
+            base_array_layer: 0,
+            byte_size: None,
+            sw_mode: SW_MODE_LINEAR,
+        }
+    }
+}
+
+/// Build an 8-dword GFX12 `SQ_IMG_RSRC` descriptor for a linear or `SW_64KB_2D` 2D, 2D-array, or cube image.
 pub fn build_image_descriptor(p: &ImageDescParams) -> Result<[u32; 8], &'static str> {
+    if p.sw_mode != SW_MODE_LINEAR && p.sw_mode != SW_MODE_64KB_2D {
+        return Err("unsupported image sw_mode (expected SW_MODE_LINEAR=0 or SW_MODE_64KB_2D=3)");
+    }
     if p.va == 0 || p.va & (IMAGE_ALIGN_BYTES - 1) != 0 {
         return Err("image VA must be non-zero and 256-byte aligned");
+    }
+    if p.sw_mode == SW_MODE_64KB_2D && (p.va & (TILED_64KB_ALIGN_BYTES - 1)) != 0 {
+        return Err("SW_64KB_2D tiled image VA must be 64 KiB aligned");
     }
     if !(1..=MAX_IMAGE_DIM).contains(&p.width) || !(1..=MAX_IMAGE_DIM).contains(&p.height) {
         return Err("image dimensions must be within 1..=16384");
     }
-    let bpp = p.format.bytes_per_pixel();
-    let min_pitch = p
-        .width
-        .checked_mul(bpp)
-        .ok_or("image row byte size overflow")?;
-    let pitch_bytes = if p.pitch_bytes == 0 {
-        min_pitch.next_multiple_of(IMAGE_ALIGN_BYTES as u32)
-    } else {
-        if p.pitch_bytes < min_pitch || p.pitch_bytes % (IMAGE_ALIGN_BYTES as u32) != 0 {
-            return Err("image pitch_bytes must be >= width * bpp and 256-byte aligned");
+    if !(1..=MAX_MIP_LEVELS).contains(&p.mip_levels) {
+        return Err("image mip_levels must be within 1..=14");
+    }
+    if p.sw_mode == SW_MODE_64KB_2D && p.mip_levels != 1 {
+        return Err("SW_64KB_2D image descriptors only support single-mip (mip_levels == 1)");
+    }
+    if p.base_level > p.last_level || p.last_level >= p.mip_levels {
+        return Err("image mip range must satisfy base_level <= last_level < mip_levels");
+    }
+    if !(1..=MAX_ARRAY_LAYERS).contains(&p.array_layers) {
+        return Err("image array_layers must be within 1..=256");
+    }
+    if p.base_array_layer
+        .checked_add(1)
+        .is_none_or(|n| n > p.array_layers)
+    {
+        return Err("image base_array_layer + 1 must be <= array_layers");
+    }
+    match p.view_type {
+        ImageViewType::Tex2D => {
+            if p.array_layers != 1 || p.base_array_layer != 0 {
+                return Err("Tex2D view requires array_layers == 1 and base_array_layer == 0");
+            }
         }
-        p.pitch_bytes
+        ImageViewType::Tex2DArray => {}
+        ImageViewType::Cube => {
+            if p.array_layers < 6
+                || p.array_layers % 6 != 0
+                || (p.array_layers - p.base_array_layer) < 6
+            {
+                return Err(
+                    "Cube view requires array_layers >= 6, array_layers % 6 == 0, and array_layers - base_array_layer >= 6",
+                );
+            }
+        }
+    }
+    let bpp = p.format.bytes_per_pixel();
+    let (pitch_pixels, computed_total_bytes) = if p.sw_mode == SW_MODE_64KB_2D {
+        let log2_bpp = bpp.trailing_zeros();
+        let block_bits = 16u32.saturating_sub(log2_bpp);
+        let bw = 1u32 << ((block_bits >> 1) + (block_bits & 1));
+        let bh = 1u32 << (block_bits >> 1);
+        let one_layer = u64::from(p.width.div_ceil(bw))
+            .checked_mul(u64::from(p.height.div_ceil(bh)))
+            .and_then(|blocks| blocks.checked_mul(TILED_64KB_ALIGN_BYTES))
+            .ok_or("SW_64KB_2D tiled layer byte footprint overflow")?;
+        let total = one_layer
+            .checked_mul(u64::from(p.array_layers))
+            .ok_or("SW_64KB_2D tiled total byte footprint overflow")?;
+        (0u32, total)
+    } else {
+        let min_pitch = p
+            .width
+            .checked_mul(bpp)
+            .ok_or("image row byte size overflow")?;
+        let aligned_min_pitch = min_pitch
+            .checked_next_multiple_of(IMAGE_ALIGN_BYTES as u32)
+            .ok_or("image aligned row byte size overflow")?;
+        let pitch_bytes = if p.pitch_bytes == 0 {
+            aligned_min_pitch
+        } else {
+            if p.pitch_bytes < min_pitch || p.pitch_bytes % (IMAGE_ALIGN_BYTES as u32) != 0 {
+                return Err("image pitch_bytes must be >= width * bpp and 256-byte aligned");
+            }
+            if matches!(p.view_type, ImageViewType::Tex2DArray | ImageViewType::Cube)
+                && p.pitch_bytes != aligned_min_pitch
+            {
+                return Err("Tex2DArray and Cube views require implicit 256B-aligned linear pitch");
+            }
+            p.pitch_bytes
+        };
+        let pitch_pixels = pitch_bytes / bpp;
+        if pitch_pixels == 0 || pitch_pixels > MAX_IMAGE_DIM {
+            return Err("image pitch in pixels must be within 1..=16384");
+        }
+
+        let mut one_layer_bytes: u64 = 0;
+        for level in 0..p.mip_levels {
+            let lw = (p.width >> level).max(1);
+            let lh = (p.height >> level).max(1);
+            let lp = if level == 0 {
+                u64::from(pitch_bytes)
+            } else {
+                u64::from(lw)
+                    .checked_mul(u64::from(bpp))
+                    .and_then(|b| b.checked_next_multiple_of(IMAGE_ALIGN_BYTES))
+                    .ok_or("image mip row byte size overflow")?
+            };
+            let level_bytes = lp
+                .checked_mul(u64::from(lh))
+                .ok_or("image mip byte footprint overflow")?;
+            one_layer_bytes = one_layer_bytes
+                .checked_add(level_bytes)
+                .ok_or("image layer byte footprint overflow")?;
+        }
+        let computed_total_bytes = one_layer_bytes
+            .checked_mul(u64::from(p.array_layers))
+            .ok_or("image byte footprint overflow")?;
+        (pitch_pixels, computed_total_bytes)
     };
-    let total_bytes = u64::from(pitch_bytes)
-        .checked_mul(u64::from(p.height))
-        .ok_or("image byte footprint overflow")?;
+    let total_bytes = match p.byte_size {
+        Some(sz) => {
+            if sz < computed_total_bytes {
+                return Err("image precomputed byte_size is smaller than linear mip/layer footprint");
+            }
+            sz
+        }
+        None => computed_total_bytes,
+    };
     if p.va.checked_add(total_bytes).is_none_or(|end| end > VA_LIMIT) {
         return Err("image address range exceeds 48-bit GPU VA limit");
     }
-    let pitch_pixels = pitch_bytes / bpp;
-    if pitch_pixels == 0 || pitch_pixels > MAX_IMAGE_DIM {
-        return Err("image pitch in pixels must be within 1..=16384");
-    }
+
     let w_m1 = p.width - 1;
     let h_m1 = p.height - 1;
     let sw = p.format.swizzle();
 
     // SQ_IMG_RSRC_WORD0: BASE_ADDRESS[39:8]
     let word0 = ((p.va >> 8) & 0xffff_ffff) as u32;
-    // SQ_IMG_RSRC_WORD1: BASE_ADDRESS_HI[47:40] | FORMAT_GFX12[24:17] | WIDTH_LO[31:30]
+    // SQ_IMG_RSRC_WORD1:
+    // BASE_ADDRESS_HI[7:0] | MAX_MIP[16:12] | FORMAT[24:17] | BASE_LEVEL[29:25] | WIDTH_LO[31:30]
     let word1 = (((p.va >> 40) & 0xff) as u32)
+        | (((p.mip_levels - 1) & 0x1f) << 12)
         | ((p.format.hw_format() & 0xff) << 17)
+        | ((p.base_level & 0x1f) << 25)
         | ((w_m1 & 0x3) << 30);
     // SQ_IMG_RSRC_WORD2: WIDTH_HI[13:0] | HEIGHT[29:14]
     let word2 = ((w_m1 >> 2) & 0x3fff) | ((h_m1 & 0xffff) << 14);
-    // SQ_IMG_RSRC_WORD3: DST_SEL_{X,Y,Z,W}[11:0] | SW_MODE=0 (linear) | TYPE=2D (9 << 28)
+    // SQ_IMG_RSRC_WORD3:
+    // DST_SEL_{X,Y,Z,W}[11:0] | NO_EDGE_CLAMP[12]=0 | LAST_LEVEL[19:15] |
+    // SW_MODE[24:20] | BC_SWIZZLE[27:25]=0 | TYPE[31:28]
     let word3 = (sw[0] as u32)
         | ((sw[1] as u32) << 3)
         | ((sw[2] as u32) << 6)
         | ((sw[3] as u32) << 9)
-        | (SQ_RSRC_IMG_TYPE_2D << 28);
-    // SQ_IMG_RSRC_WORD4: linear pitch in pixels - 1 in [13:0], BASE_ARRAY = 0.
-    let word4 = (pitch_pixels - 1) & 0x3fff;
+        | ((p.last_level & 0x1f) << 15)
+        | ((p.sw_mode & 0x1f) << 20)
+        | ((p.view_type as u32) << 28);
+    // SQ_IMG_RSRC_WORD4:
+    // - Tex2D (SW_MODE_LINEAR): DEPTH[13:0] | PITCH_MSB[15:14] = pitch_pixels - 1, BASE_ARRAY[29:16] = 0.
+    // - Tex2D (SW_MODE_64KB_2D): 0 (custom linear pitch is linear-only on GFX12).
+    // - Tex2DArray / Cube: DEPTH[13:0] = array_layers - 1, BASE_ARRAY[29:16] = base_array_layer.
+    let word4 = match p.view_type {
+        ImageViewType::Tex2D => {
+            if p.sw_mode == SW_MODE_LINEAR {
+                (pitch_pixels - 1) & 0xffff
+            } else {
+                0
+            }
+        }
+        ImageViewType::Tex2DArray | ImageViewType::Cube => {
+            ((p.array_layers - 1) & 0x3fff) | ((p.base_array_layer & 0x3fff) << 16)
+        }
+    };
     // SQ_IMG_RSRC_WORD5: PERF_MOD = 4 ([22:20]), UAV3D = 0, MIN_LOD_LO_GFX12 = 0.
     // Storage usage keeps PERF_MOD = 4 and clears sampler-only LOD clamping.
     let word5 = match p.usage {
@@ -247,6 +475,10 @@ pub struct SamplerDescParams {
     pub lod_bias: f32,
     /// True to sample with unnormalized texel coordinates `[0, width)`.
     pub unnormalized_coords: bool,
+    /// Optional depth comparison function for shadow sampling (`SQ_IMG_SAMP_WORD0.DEPTH_COMPARE_FUNC`).
+    pub compare_func: Option<CompareOp>,
+    /// Maximum anisotropy ratio (`1..=16`; `1` disables anisotropic filtering).
+    pub max_anisotropy: u8,
 }
 
 impl Default for SamplerDescParams {
@@ -262,6 +494,8 @@ impl Default for SamplerDescParams {
             max_lod: 17.0,
             lod_bias: 0.0,
             unnormalized_coords: false,
+            compare_func: None,
+            max_anisotropy: 1,
         }
     }
 }
@@ -285,11 +519,24 @@ pub fn build_sampler_descriptor(p: &SamplerDescParams) -> Result<[u32; 4], &'sta
     if p.min_lod > p.max_lod {
         return Err("sampler min_lod must be <= max_lod");
     }
+    let aniso_ratio: u32 = match p.max_anisotropy {
+        1 => 0,      // SQ_TEX_ANISO_1_TO_1
+        2..=3 => 1,  // SQ_TEX_ANISO_2_TO_1
+        4..=7 => 2,  // SQ_TEX_ANISO_4_TO_1
+        8..=15 => 3, // SQ_TEX_ANISO_8_TO_1
+        16 => 4,     // SQ_TEX_ANISO_16_TO_1
+        _ => return Err("sampler max_anisotropy must be within 1..=16"),
+    };
+    let depth_compare = p.compare_func.map_or(0, |op| op as u32);
 
-    // SQ_IMG_SAMP_WORD0: CLAMP_X[2:0] | CLAMP_Y[5:3] | CLAMP_Z[8:6] | FORCE_UNNORMALIZED[15]
+    // SQ_IMG_SAMP_WORD0:
+    // CLAMP_X[2:0] | CLAMP_Y[5:3] | CLAMP_Z[8:6] | MAX_ANISO_RATIO[11:9] |
+    // DEPTH_COMPARE_FUNC[14:12] | FORCE_UNNORMALIZED[15]
     let word0 = (p.address_mode_u as u32)
         | ((p.address_mode_v as u32) << 3)
         | ((p.address_mode_w as u32) << 6)
+        | (aniso_ratio << 9)
+        | (depth_compare << 12)
         | (u32::from(p.unnormalized_coords) << 15);
 
     // SQ_IMG_SAMP_WORD1 (GFX12): MIN_LOD_GFX12[12:0] | MAX_LOD_GFX12[25:13]
@@ -694,15 +941,19 @@ mod tests {
             format: ImageFormat::Bgra8Unorm,
             pitch_bytes: 0,
             usage: ImageUsage::Sampled,
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(desc[0], 0x0123_4567);
         assert_eq!(desc[1] & 0xff, 1);
+        assert_eq!((desc[1] >> 12) & 0x1f, 0);
         assert_eq!((desc[1] >> 17) & 0xff, 42);
+        assert_eq!((desc[1] >> 25) & 0x1f, 0);
         assert_eq!(desc[1] >> 30, 1919 & 3);
         assert_eq!(desc[2] & 0x3fff, 1919 >> 2);
         assert_eq!((desc[2] >> 14) & 0xffff, 1079);
         assert_eq!(desc[3] & 0xfff, 6 | (5 << 3) | (4 << 6) | (7 << 9));
+        assert_eq!((desc[3] >> 15) & 0x1f, 0);
         assert_eq!(desc[3] >> 28, SQ_RSRC_IMG_TYPE_2D);
         // 1920 * 4 = 7680 -> 256B aligned = 7680 bytes = 1920 pixels -> pitch - 1 = 1919
         assert_eq!(desc[4] & 0x3fff, 1919);
@@ -714,13 +965,19 @@ mod tests {
     #[test]
     fn image_descriptor_supports_all_formats_and_rejects_bad_inputs() {
         let cases = [
+            (ImageFormat::R8Unorm, 1, [4, 0, 0, 1]),
+            (ImageFormat::Rg8Unorm, 14, [4, 5, 0, 1]),
             (ImageFormat::Rgba8Unorm, 42, [4, 5, 6, 7]),
             (ImageFormat::Bgra8Unorm, 42, [6, 5, 4, 7]),
             (ImageFormat::Rgba8Srgb, 66, [4, 5, 6, 7]),
+            (ImageFormat::Bgra8Srgb, 66, [6, 5, 4, 7]),
+            (ImageFormat::Rgb10A2Unorm, 36, [4, 5, 6, 7]),
             (ImageFormat::Rgba16F, 57, [4, 5, 6, 7]),
             (ImageFormat::Rgba32F, 63, [4, 5, 6, 7]),
             (ImageFormat::R32Uint, 20, [4, 0, 0, 1]),
             (ImageFormat::R32Float, 22, [4, 0, 0, 1]),
+            (ImageFormat::D16Unorm, 7, [4, 0, 0, 1]),
+            (ImageFormat::D32Sfloat, 22, [4, 0, 0, 1]),
         ];
         for (format, hw, sw) in cases {
             let d = build_image_descriptor(&ImageDescParams {
@@ -730,6 +987,7 @@ mod tests {
                 format,
                 pitch_bytes: 0,
                 usage: ImageUsage::Storage,
+                ..Default::default()
             })
             .unwrap();
             assert_eq!((d[1] >> 17) & 0xff, hw);
@@ -746,6 +1004,7 @@ mod tests {
             format: ImageFormat::Rgba8Unorm,
             pitch_bytes: 0,
             usage: ImageUsage::Sampled,
+            ..Default::default()
         })
         .is_err());
         // Too-small pitch
@@ -756,6 +1015,7 @@ mod tests {
             format: ImageFormat::Rgba8Unorm,
             pitch_bytes: 256,
             usage: ImageUsage::Sampled,
+            ..Default::default()
         })
         .is_err());
     }
@@ -773,6 +1033,8 @@ mod tests {
             max_lod: 8.5,
             lod_bias: -1.5,
             unnormalized_coords: false,
+            compare_func: None,
+            max_anisotropy: 1,
         })
         .unwrap();
         assert_eq!(d[0], 0 | (1 << 3) | (4 << 6));
@@ -783,6 +1045,38 @@ mod tests {
         assert_eq!((d[2] >> 22) & 3, 1);
         assert_eq!((d[2] >> 26) & 3, 2);
         assert_eq!(d[3], 0);
+    }
+
+    #[test]
+    fn sampler_descriptor_encodes_compare_func_and_anisotropy() {
+        let d = build_sampler_descriptor(&SamplerDescParams {
+            compare_func: Some(CompareOp::LessOrEqual),
+            max_anisotropy: 16,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!((d[0] >> 9) & 0x7, 4);
+        assert_eq!((d[0] >> 12) & 0x7, CompareOp::LessOrEqual as u32);
+
+        for (aniso, expected) in [(1u8, 0u32), (2, 1), (3, 1), (4, 2), (8, 3), (16, 4)] {
+            let s = build_sampler_descriptor(&SamplerDescParams {
+                max_anisotropy: aniso,
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!((s[0] >> 9) & 0x7, expected);
+        }
+
+        assert!(build_sampler_descriptor(&SamplerDescParams {
+            max_anisotropy: 0,
+            ..Default::default()
+        })
+        .is_err());
+        assert!(build_sampler_descriptor(&SamplerDescParams {
+            max_anisotropy: 17,
+            ..Default::default()
+        })
+        .is_err());
     }
 
     #[test]
@@ -821,6 +1115,7 @@ mod tests {
             format: ImageFormat::Rgba8Unorm,
             pitch_bytes: 512,
             usage: ImageUsage::SampledAndStorage,
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(img[4] & 0x3fff, (512 / 4) - 1);
@@ -859,6 +1154,7 @@ mod tests {
             format: ImageFormat::Rgba8Unorm,
             pitch_bytes: 0,
             usage: ImageUsage::Sampled,
+            ..Default::default()
         })
         .unwrap();
         b.set_image(1, img).unwrap();
@@ -884,6 +1180,7 @@ mod tests {
             format: ImageFormat::Rgba8Unorm,
             pitch_bytes: 16385 * 4, // wait: must be 256B aligned -> 16384*4 + 256 = 16448 px
             usage: ImageUsage::Sampled,
+            ..Default::default()
         })
         .is_err());
 
@@ -900,5 +1197,206 @@ mod tests {
         assert!(bvh_rsrc_descriptor(1u64 << 48, 128).is_err());
         assert!(bvh_rsrc_descriptor(0x1000, 132).is_err());
         assert!(bvh_rsrc_descriptor(0x1000, (0x4000_0000u64 << 3) + 8).is_err());
+    }
+
+    #[test]
+    fn image_descriptor_encodes_mips_arrays_and_cubes_and_rejects_invalid_bounds() {
+        // 2D Array with mipmaps and base_level/last_level/base_array_layer
+        let arr = build_image_descriptor(&ImageDescParams {
+            va: 0x20_0000,
+            width: 256,
+            height: 128,
+            format: ImageFormat::Rgba8Unorm,
+            pitch_bytes: 0,
+            usage: ImageUsage::Sampled,
+            view_type: ImageViewType::Tex2DArray,
+            base_level: 1,
+            last_level: 4,
+            mip_levels: 8,
+            array_layers: 12,
+            base_array_layer: 3,
+            byte_size: None,
+            sw_mode: SW_MODE_LINEAR,
+        })
+        .unwrap();
+        assert_eq!((arr[1] >> 12) & 0x1f, 7); // MAX_MIP = mip_levels - 1
+        assert_eq!((arr[1] >> 25) & 0x1f, 1); // BASE_LEVEL
+        assert_eq!((arr[3] >> 15) & 0x1f, 4); // LAST_LEVEL
+        assert_eq!(arr[3] >> 28, SQ_RSRC_IMG_TYPE_2D_ARRAY);
+        assert_eq!(arr[4] & 0x3fff, 11); // DEPTH = array_layers - 1
+        assert_eq!((arr[4] >> 16) & 0x3fff, 3); // BASE_ARRAY
+
+        // Cube view (TYPE = 11, 6 layers)
+        let cube = build_image_descriptor(&ImageDescParams {
+            va: 0x30_0000,
+            width: 64,
+            height: 64,
+            format: ImageFormat::Rgba16F,
+            pitch_bytes: 0,
+            usage: ImageUsage::Sampled,
+            view_type: ImageViewType::Cube,
+            base_level: 0,
+            last_level: 6,
+            mip_levels: 7,
+            array_layers: 12,
+            base_array_layer: 6,
+            byte_size: None,
+            sw_mode: SW_MODE_LINEAR,
+        })
+        .unwrap();
+        assert_eq!((cube[1] >> 12) & 0x1f, 6);
+        assert_eq!((cube[1] >> 25) & 0x1f, 0);
+        assert_eq!((cube[3] >> 15) & 0x1f, 6);
+        assert_eq!(cube[3] >> 28, SQ_RSRC_IMG_TYPE_CUBE);
+        assert_eq!(cube[4] & 0x3fff, 11);
+        assert_eq!((cube[4] >> 16) & 0x3fff, 6);
+
+        // Negative bounds checks
+        let base_2d = ImageDescParams {
+            va: 0x10_0000,
+            width: 64,
+            height: 64,
+            ..Default::default()
+        };
+        // mip_levels = 0 or > 14
+        assert!(build_image_descriptor(&ImageDescParams {
+            mip_levels: 0,
+            ..base_2d
+        })
+        .is_err());
+        assert!(build_image_descriptor(&ImageDescParams {
+            mip_levels: 15,
+            ..base_2d
+        })
+        .is_err());
+        // base_level > last_level or last_level >= mip_levels
+        assert!(build_image_descriptor(&ImageDescParams {
+            mip_levels: 4,
+            base_level: 2,
+            last_level: 1,
+            ..base_2d
+        })
+        .is_err());
+        assert!(build_image_descriptor(&ImageDescParams {
+            mip_levels: 4,
+            base_level: 0,
+            last_level: 4,
+            ..base_2d
+        })
+        .is_err());
+        // Tex2D rejects array_layers > 1 or base_array_layer > 0
+        assert!(build_image_descriptor(&ImageDescParams {
+            array_layers: 2,
+            ..base_2d
+        })
+        .is_err());
+        assert!(build_image_descriptor(&ImageDescParams {
+            base_array_layer: 1,
+            ..base_2d
+        })
+        .is_err());
+        // array_layers out of 1..=256 or base_array_layer >= array_layers
+        assert!(build_image_descriptor(&ImageDescParams {
+            view_type: ImageViewType::Tex2DArray,
+            array_layers: 0,
+            ..base_2d
+        })
+        .is_err());
+        assert!(build_image_descriptor(&ImageDescParams {
+            view_type: ImageViewType::Tex2DArray,
+            array_layers: 257,
+            ..base_2d
+        })
+        .is_err());
+        assert!(build_image_descriptor(&ImageDescParams {
+            view_type: ImageViewType::Tex2DArray,
+            array_layers: 4,
+            base_array_layer: 4,
+            ..base_2d
+        })
+        .is_err());
+        // Tex2DArray rejects custom oversized pitch
+        assert!(build_image_descriptor(&ImageDescParams {
+            view_type: ImageViewType::Tex2DArray,
+            array_layers: 4,
+            pitch_bytes: 512,
+            ..base_2d
+        })
+        .is_err());
+        // Cube requires >= 6, multiple of 6, and >= 6 remaining layers
+        assert!(build_image_descriptor(&ImageDescParams {
+            view_type: ImageViewType::Cube,
+            array_layers: 5,
+            ..base_2d
+        })
+        .is_err());
+        assert!(build_image_descriptor(&ImageDescParams {
+            view_type: ImageViewType::Cube,
+            array_layers: 7,
+            ..base_2d
+        })
+        .is_err());
+        assert!(build_image_descriptor(&ImageDescParams {
+            view_type: ImageViewType::Cube,
+            array_layers: 6,
+            base_array_layer: 1,
+            ..base_2d
+        })
+        .is_err());
+        // Precomputed byte_size too small or exceeding 48-bit VA limit
+        assert!(build_image_descriptor(&ImageDescParams {
+            byte_size: Some(64),
+            ..base_2d
+        })
+        .is_err());
+        assert!(build_image_descriptor(&ImageDescParams {
+            va: (1u64 << 48) - 256,
+            byte_size: Some(64 * 256),
+            ..base_2d
+        })
+        .is_err());
+
+        // SW_MODE_64KB_2D for sampled D32_SFLOAT depth image
+        let d32_tiled = build_image_descriptor(&ImageDescParams {
+            va: 0x40_0000,
+            width: 64,
+            height: 64,
+            format: ImageFormat::D32Sfloat,
+            usage: ImageUsage::Sampled,
+            sw_mode: SW_MODE_64KB_2D,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!((d32_tiled[3] >> 20) & 0x1f, SW_MODE_64KB_2D);
+        assert_eq!(d32_tiled[4], 0);
+        // Reject unaligned VA, unsupported sw_mode, or multi-mip tiled image
+        assert!(build_image_descriptor(&ImageDescParams {
+            va: 0x40_0100,
+            width: 64,
+            height: 64,
+            format: ImageFormat::D32Sfloat,
+            sw_mode: SW_MODE_64KB_2D,
+            ..Default::default()
+        })
+        .is_err());
+        assert!(build_image_descriptor(&ImageDescParams {
+            va: 0x40_0000,
+            width: 64,
+            height: 64,
+            format: ImageFormat::D32Sfloat,
+            sw_mode: 2,
+            ..Default::default()
+        })
+        .is_err());
+        assert!(build_image_descriptor(&ImageDescParams {
+            va: 0x40_0000,
+            width: 64,
+            height: 64,
+            format: ImageFormat::D32Sfloat,
+            mip_levels: 2,
+            sw_mode: SW_MODE_64KB_2D,
+            ..Default::default()
+        })
+        .is_err());
     }
 }

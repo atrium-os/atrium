@@ -301,3 +301,82 @@ fn empty_block_function_returns_malformed() {
     let err = translate(&assemble_bytes(&m)).expect_err("empty function must return Err");
     assert!(matches!(err, FrontendError::Malformed(_)), "got {err:?}");
 }
+
+#[test]
+fn arrayed_non_2d_image_and_malformed_arrayed_operand_fail_closed() {
+    use atrium_spv_ir::{ImageDimensionality, Type};
+    use rspirv::spirv::{Dim, ImageFormat};
+
+    let build_with_image = |dim: Dim, arrayed_op: Operand| {
+        let mut b = Builder::new();
+        b.capability(Capability::Shader);
+        b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+        let void = b.type_void();
+        let f32_t = b.type_float(32, None);
+        let fn_t = b.type_function(void, []);
+        let f = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+        b.begin_block(None).unwrap();
+        b.ret().unwrap();
+        b.end_function().unwrap();
+        b.entry_point(ExecutionModel::GLCompute, f, "main", &[] as &[Word]);
+        b.execution_mode(f, ExecutionMode::LocalSize, [1u32, 1, 1]);
+
+        let mut m = b.module();
+        let img_id = m.types_global_values.len() as Word + 100;
+        m.types_global_values.push(Instruction::new(
+            SpvOp::TypeImage,
+            None,
+            Some(img_id),
+            vec![
+                Operand::IdRef(f32_t),
+                Operand::Dim(dim),
+                Operand::LiteralBit32(0),
+                arrayed_op,
+                Operand::LiteralBit32(0),
+                Operand::LiteralBit32(1),
+                Operand::ImageFormat(ImageFormat::Unknown),
+            ],
+        ));
+        m
+    };
+
+    // Cube + Arrayed=1 must fail closed with Unsupported (not silently drop array layer).
+    let cube_arr = build_with_image(Dim::DimCube, Operand::LiteralBit32(1));
+    assert!(matches!(
+        translate(&assemble_bytes(&cube_arr)),
+        Err(FrontendError::Unsupported(_))
+    ));
+
+    // Dim1D + Arrayed=1 must also fail closed with Unsupported.
+    let d1_arr = build_with_image(Dim::Dim1D, Operand::LiteralBit32(1));
+    assert!(matches!(
+        translate(&assemble_bytes(&d1_arr)),
+        Err(FrontendError::Unsupported(_))
+    ));
+
+    // Dim2D + Arrayed=1 remains supported as Dim2DArray.
+    let mut d2_arr_b = Builder::new();
+    d2_arr_b.capability(Capability::Shader);
+    d2_arr_b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let void = d2_arr_b.type_void();
+    let f32_t = d2_arr_b.type_float(32, None);
+    let img_2d_arr = d2_arr_b.type_image(f32_t, Dim::Dim2D, 0, 1, 0, 1, ImageFormat::Unknown, None);
+    let ptr_t = d2_arr_b.type_pointer(None, StorageClass::UniformConstant, img_2d_arr);
+    let var = d2_arr_b.variable(ptr_t, None, StorageClass::UniformConstant, None);
+    d2_arr_b.decorate(var, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    d2_arr_b.decorate(var, Decoration::Binding, [Operand::LiteralBit32(0)]);
+    let fn_t = d2_arr_b.type_function(void, []);
+    let f = d2_arr_b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+    d2_arr_b.begin_block(None).unwrap();
+    let _ = d2_arr_b.load(img_2d_arr, None, var, None, []).unwrap();
+    d2_arr_b.ret().unwrap();
+    d2_arr_b.end_function().unwrap();
+    d2_arr_b.entry_point(ExecutionModel::GLCompute, f, "main", [var]);
+    d2_arr_b.execution_mode(f, ExecutionMode::LocalSize, [1u32, 1, 1]);
+    let ir = translate(&assemble_bytes(&d2_arr_b.module())).unwrap();
+    assert!(ir.functions[0]
+        .blocks
+        .values()
+        .flat_map(|blk| blk.insts.iter())
+        .any(|i| matches!(i.result.as_ref().map(|v| &v.ty), Some(Type::Image(ImageDimensionality::Dim2DArray)))));
+}

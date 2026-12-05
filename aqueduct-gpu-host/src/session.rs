@@ -14,8 +14,8 @@ use aqueduct_gpu::CLASS_GPU;
 
 use crate::backend::Backend;
 use crate::resources::{
-    AsRecord, BufferRecord, FenceRecord, ImageRecord, MemoryRecord, PipelineRecord,
-    ResourceTable, SamplerRecord, ShaderRecord,
+    AsRecord, BufferRecord, FenceRecord, ImageRecord, ImageViewRecord, MemoryRecord,
+    PipelineRecord, ResourceTable, SamplerRecord, ShaderRecord,
 };
 use crate::shader_cache::{CacheKey, LookupResult, ShaderCache};
 use crate::tier2_registry::Tier2Registry;
@@ -129,6 +129,11 @@ impl Session {
                 self.backend.buffer_destroyed(id);
             }
         }
+        for id in self.table.image_view_ids().collect::<Vec<_>>() {
+            if self.table.remove_image_view(id) {
+                self.backend.image_view_destroyed(id);
+            }
+        }
         for (id, format) in self.table.image_entries().collect::<Vec<_>>() {
             if self.table.remove_image(id) {
                 if (124..=130).contains(&format) {
@@ -194,7 +199,7 @@ impl Session {
         let caps = self.backend.caps();
         if caps & HandshakeResponse::CAPS_CHECKED_COMPUTE != 0 {
             match m.op {
-                OP_GPU_IMAGE_CREATE | OP_GPU_BUFFER_CREATE | OP_GPU_BUFFER_WRITE | OP_GPU_PIPELINE_CREATE | OP_GPU_FENCE_CREATE | OP_GPU_SUBMIT_FRAME => {
+                OP_GPU_IMAGE_CREATE | OP_GPU_IMAGE_VIEW_CREATE | OP_GPU_BUFFER_CREATE | OP_GPU_BUFFER_WRITE | OP_GPU_PIPELINE_CREATE | OP_GPU_FENCE_CREATE | OP_GPU_SUBMIT_FRAME => {
                     let outcome = self.checked_compute_mutation(&m).map_err(|e| e.to_string());
                     if m.flags & flag::RESPONSE_EXPECTED != 0 {
                         return self.send_response(m.op, &outcome);
@@ -204,8 +209,17 @@ impl Session {
                         Err(why) => self.send_validation_err(m.op, None, &why),
                     };
                 }
+                OP_GPU_SAMPLER_CREATE
+                    if m.flags & flag::RESPONSE_EXPECTED != 0
+                        && caps & HandshakeResponse::CAPS_FULL_GRAPHICS != 0 =>
+                {
+                    let outcome = self.checked_compute_mutation(&m).map_err(|e| e.to_string());
+                    return self.send_response(m.op, &outcome);
+                }
                 OP_GPU_IMAGE_DESTROY
                     if caps & (HandshakeResponse::CAPS_CHECKED_GRAPHICS | HandshakeResponse::CAPS_FULL_GRAPHICS) != 0 => {}
+                OP_GPU_IMAGE_VIEW_DESTROY
+                    if caps & HandshakeResponse::CAPS_FULL_GRAPHICS != 0 => {}
                 OP_GPU_IMAGE_WRITE
                 | OP_GPU_IMAGE_WRITE_REGION
                 | OP_GPU_SAMPLER_CREATE
@@ -232,6 +246,8 @@ impl Session {
             OP_GPU_MEMORY_DESTROY          => self.handle_memory_destroy(m),
             OP_GPU_IMAGE_CREATE            => self.handle_image_create(m),
             OP_GPU_IMAGE_DESTROY           => self.handle_image_destroy(m),
+            OP_GPU_IMAGE_VIEW_CREATE       => self.handle_image_view_create(m),
+            OP_GPU_IMAGE_VIEW_DESTROY      => self.handle_image_view_destroy(m),
             OP_GPU_IMAGE_WRITE             => self.handle_image_write(m),
             OP_GPU_IMAGE_WRITE_REGION      => self.handle_image_write_region(m),
             OP_GPU_BUFFER_CREATE           => self.handle_buffer_create(m),
@@ -272,7 +288,7 @@ impl Session {
     /// before touching device resources or advertising a completed fence.
     fn checked_compute_mutation(&mut self, m: &Message) -> Result<()> {
         use anyhow::ensure;
-        if matches!(m.op, OP_GPU_IMAGE_CREATE | OP_GPU_BUFFER_CREATE | OP_GPU_PIPELINE_CREATE | OP_GPU_FENCE_CREATE) {
+        if matches!(m.op, OP_GPU_IMAGE_CREATE | OP_GPU_IMAGE_VIEW_CREATE | OP_GPU_BUFFER_CREATE | OP_GPU_PIPELINE_CREATE | OP_GPU_FENCE_CREATE) {
             ensure!(self.table.live_count() < MAX_CHECKED_RESOURCES, "native session resource quota");
         }
         match m.op {
@@ -287,29 +303,11 @@ impl Session {
                 ensure!(self.table.get_image(req.image_id).is_none(), "image already exists");
                 let mem = self.table.get_memory(req.backing_region).context("image backing memory not in session")?;
                 if caps & HandshakeResponse::CAPS_FULL_GRAPHICS != 0 {
-                    ensure!(
-                        req.depth == 1
-                            && (1..=16).contains(&req.mip_levels)
-                            && (1..=2048).contains(&req.array_layers)
-                            && (1..=4096).contains(&req.width)
-                            && (1..=4096).contains(&req.height),
-                        "unsupported full-graphics image dimensions"
-                    );
-                    let kind = crate::tier3_rdna4::direct_wave_a::vk_format_to_image_kind(req.format)
+                    let footprint = crate::tier3_rdna4::direct_wave_a::compute_image_footprint(&req)
                         .map_err(anyhow::Error::msg)?;
-                    let base = u64::from(req.width)
-                        .checked_mul(u64::from(req.height))
-                        .and_then(|px| px.checked_mul(u64::from(kind.bytes_per_pixel())))
-                        .context("image byte size overflow")?;
-                    let mips = (0..req.mip_levels).try_fold(0u64, |acc, lvl| {
-                        acc.checked_add((base >> (2 * lvl).min(63)).max(u64::from(kind.bytes_per_pixel())))
-                    }).context("image mip byte size overflow")?;
-                    let image_bytes = mips
-                        .checked_mul(u64::from(req.array_layers))
-                        .context("image array byte size overflow")?;
                     let end = req
                         .region_offset
-                        .checked_add(image_bytes)
+                        .checked_add(footprint.alloc_bytes)
                         .filter(|&e| e <= mem.size)
                         .context("image exceeds backing memory")?;
                     ensure!(
@@ -327,8 +325,31 @@ impl Session {
                         && !self.table.buffer_overlaps(req.backing_region, 0, mem.size), "native image requires dedicated backing");
                     self.backend.image_create_checked(req.image_id, req.width, req.height).map_err(anyhow::Error::msg)?;
                 }
-                self.table.insert_image(req.image_id, ImageRecord { backing_region: req.backing_region,
-                    width: req.width, height: req.height, depth: req.depth, format: req.format });
+                self.table.insert_image(req.image_id, ImageRecord {
+                    backing_region: req.backing_region,
+                    width: req.width,
+                    height: req.height,
+                    depth: req.depth,
+                    mip_levels: req.mip_levels,
+                    array_layers: req.array_layers,
+                    format: req.format,
+                });
+            }
+            OP_GPU_IMAGE_VIEW_CREATE => {
+                let caps = self.backend.caps();
+                ensure!(
+                    caps & HandshakeResponse::CAPS_FULL_GRAPHICS != 0,
+                    "native image views require full graphics"
+                );
+                let req: ImageViewCreatePayload = postcard::from_bytes(&m.payload)?;
+                self.validate_and_insert_image_view(&req).map_err(anyhow::Error::msg)?;
+            }
+            OP_GPU_SAMPLER_CREATE => {
+                let req: SamplerCreatePayload = postcard::from_bytes(&m.payload)?;
+                ResourceTable::validate_namespace(req.sampler_id).map_err(anyhow::Error::msg)?;
+                ensure!(self.table.live_count() < MAX_CHECKED_RESOURCES, "native session resource quota");
+                self.backend.sampler_create_checked(req.sampler_id, &req).map_err(anyhow::Error::msg)?;
+                self.table.insert_sampler(req.sampler_id, SamplerRecord { _placeholder: () });
             }
             OP_GPU_BUFFER_CREATE => {
                 let req: BufferCreatePayload = postcard::from_bytes(&m.payload)?;
@@ -470,6 +491,7 @@ impl Session {
         self.table.insert_image(req.image_id, ImageRecord {
             backing_region: req.backing_region,
             width: req.width, height: req.height, depth: req.depth,
+            mip_levels: req.mip_levels.max(1), array_layers: req.array_layers.max(1),
             format: req.format,
         });
         // Hand to the backend so it can allocate its per-image
@@ -493,16 +515,82 @@ impl Session {
         Ok(())
     }
 
+    fn validate_and_insert_image_view(&mut self, req: &ImageViewCreatePayload) -> Result<(), String> {
+        ResourceTable::validate_namespace(req.view_id).map_err(str::to_string)?;
+        if self.table.get_image_view(req.view_id).is_some() {
+            return Err("image view already exists".into());
+        }
+        let img = self
+            .table
+            .get_image(req.image_id)
+            .ok_or_else(|| "image view target image not in session".to_string())?;
+        if req.level_count < 1 || req.layer_count < 1 {
+            return Err("image view must span >= 1 mip and >= 1 layer".into());
+        }
+        if req
+            .base_mip_level
+            .checked_add(req.level_count)
+            .is_none_or(|e| e > img.mip_levels)
+        {
+            return Err("image view mip range out of bounds".into());
+        }
+        if req
+            .base_array_layer
+            .checked_add(req.layer_count)
+            .is_none_or(|e| e > img.array_layers)
+        {
+            return Err("image view layer range out of bounds".into());
+        }
+        if req.view_type == WireImageViewType::Cube
+            && (req.layer_count < 6 || req.layer_count % 6 != 0)
+        {
+            return Err("Cube image view requires multiple-of-6 layers".into());
+        }
+        self.backend.image_view_create(req)?;
+        self.table.insert_image_view(
+            req.view_id,
+            ImageViewRecord {
+                image_id: req.image_id,
+                view_type: req.view_type,
+                format: req.format,
+                base_mip_level: req.base_mip_level,
+                level_count: req.level_count,
+                base_array_layer: req.base_array_layer,
+                layer_count: req.layer_count,
+            },
+        );
+        Ok(())
+    }
+
     fn handle_image_destroy(&mut self, m: Message) -> Result<()> {
         let req: ImageDestroyPayload = postcard::from_bytes(&m.payload)?;
         // Gate backend destruction on session ownership.
         let format = self.table.get_image(req.image_id).map(|r| r.format);
         if self.table.remove_image(req.image_id) {
+            for view_id in self.table.remove_image_views_for_image(req.image_id) {
+                self.backend.image_view_destroyed(view_id);
+            }
             if matches!(format, Some(f) if (124..=130).contains(&f)) {
                 self.backend.depth_image_destroyed(req.image_id);
             } else {
                 self.backend.image_destroyed(req.image_id);
             }
+        }
+        Ok(())
+    }
+
+    fn handle_image_view_create(&mut self, m: Message) -> Result<()> {
+        let req: ImageViewCreatePayload = postcard::from_bytes(&m.payload)?;
+        if let Err(why) = self.validate_and_insert_image_view(&req) {
+            self.send_validation_err(OP_GPU_IMAGE_VIEW_CREATE, Some(req.view_id), &why)?;
+        }
+        Ok(())
+    }
+
+    fn handle_image_view_destroy(&mut self, m: Message) -> Result<()> {
+        let req: ImageViewDestroyPayload = postcard::from_bytes(&m.payload)?;
+        if self.table.remove_image_view(req.view_id) {
+            self.backend.image_view_destroyed(req.view_id);
         }
         Ok(())
     }
@@ -1479,5 +1567,357 @@ mod tests {
 
         drop(conn);
         join.join().unwrap().unwrap();
+    }
+
+    use aqueduct_gpu::ids::ResourceId;
+
+    #[derive(Default)]
+    struct FullGfxMockState {
+        destroyed_views: std::sync::Mutex<Vec<ResourceId>>,
+    }
+
+    struct FullGfxMockBackend {
+        state: Arc<FullGfxMockState>,
+    }
+
+    impl crate::Backend for FullGfxMockBackend {
+        fn identity(&self) -> aqueduct_gpu::backends::BackendId {
+            aqueduct_gpu::backends::BackendId::new(aqueduct_gpu::backends::GpuVendor::Amd, 0x1201)
+        }
+        fn caps(&self) -> u64 {
+            HandshakeResponse::CAPS_CHECKED_COMPUTE
+                | HandshakeResponse::CAPS_CHECKED_GRAPHICS
+                | HandshakeResponse::CAPS_FULL_GRAPHICS
+        }
+        fn max_frame_bytes(&self) -> u32 {
+            4 * 1024 * 1024
+        }
+        fn max_fences_inflight(&self) -> u32 {
+            32
+        }
+        fn allocate_memory(&self, _size: u64, _usage: u8) -> [u8; 32] {
+            [0xAA; 32]
+        }
+        fn image_create_full(&self, _id: ResourceId, _req: &ImageCreatePayload) -> Result<(), String> {
+            Ok(())
+        }
+        fn image_view_create(&self, _req: &ImageViewCreatePayload) -> Result<(), String> {
+            Ok(())
+        }
+        fn image_view_destroyed(&self, view_id: ResourceId) {
+            self.state.destroyed_views.lock().unwrap().push(view_id);
+        }
+        fn submit_frame(&self, _fence_id: ResourceId, _timeline: u64, _frame_buf: &[u8]) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn full_graphics_image_quota_enforces_256b_aligned_mips_and_min_alloc() {
+        let state = Arc::new(FullGfxMockState::default());
+        let backend = Arc::new(FullGfxMockBackend { state });
+        let (app, worker) = UnixStream::pair().unwrap();
+        let s = Session::new(Connection::wrap(worker).unwrap(), backend);
+        let join = thread::spawn(move || s.run());
+
+        let mut conn = Connection::wrap(app).unwrap();
+        let hs = HandshakePayload {
+            protocol_version: 1,
+            client_kind: ClientKind::VulkanIcd,
+        };
+        conn.send_message(CLASS_GPU, OP_GPU_HANDSHAKE, flag::RESPONSE_EXPECTED, &postcard::to_stdvec(&hs).unwrap()).unwrap();
+        let _ = conn.recv_message().unwrap();
+
+        let id = |n: u32| ResourceId::new(aqueduct_gpu::ids::IdNamespace::IcdRuntime, n);
+
+        // 1) Allocate a ~5.3 MiB memory region (what unaligned mip math used to accept for 1x4096x13mips x 64 layers)
+        let mem_small_mips = id(1);
+        conn.send_message(
+            CLASS_GPU,
+            OP_GPU_MEMORY_CREATE,
+            flag::RESPONSE_EXPECTED,
+            &postcard::to_stdvec(&MemoryCreatePayload {
+                region_id: mem_small_mips,
+                size: 5_600_000,
+                usage: MemoryUsage::ImageBacking,
+            }).unwrap(),
+        ).unwrap();
+        let _: Result<MemoryCreateResponse, String> = postcard::from_bytes(&conn.recv_message().unwrap().payload).unwrap();
+
+        let img_mip_req = ImageCreatePayload {
+            image_id: id(2),
+            backing_region: mem_small_mips,
+            region_offset: 0,
+            format: 37, // VK_FORMAT_R8G8B8A8_UNORM
+            width: 1,
+            height: 4096,
+            depth: 1,
+            mip_levels: 13,
+            array_layers: 64,
+            usage: 0x04,
+        };
+        conn.send_message(CLASS_GPU, OP_GPU_IMAGE_CREATE, flag::RESPONSE_EXPECTED, &postcard::to_stdvec(&img_mip_req).unwrap()).unwrap();
+        let res: Result<(), String> = postcard::from_bytes(&conn.recv_message().unwrap().payload).unwrap();
+        assert!(res.is_err(), "256B-aligned mip footprint (~128 MiB) must fail 5.6 MiB backing memory");
+
+        // 2) 1x1 RGBA8 image must enforce the 64x64 (16 KiB) min_alloc floor
+        let mem_tiny = id(3);
+        conn.send_message(
+            CLASS_GPU,
+            OP_GPU_MEMORY_CREATE,
+            flag::RESPONSE_EXPECTED,
+            &postcard::to_stdvec(&MemoryCreatePayload {
+                region_id: mem_tiny,
+                size: 4096,
+                usage: MemoryUsage::ImageBacking,
+            }).unwrap(),
+        ).unwrap();
+        let _: Result<MemoryCreateResponse, String> = postcard::from_bytes(&conn.recv_message().unwrap().payload).unwrap();
+
+        let img_1x1_req = ImageCreatePayload {
+            image_id: id(4),
+            backing_region: mem_tiny,
+            region_offset: 0,
+            format: 37,
+            width: 1,
+            height: 1,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 1,
+            usage: 0x10,
+        };
+        conn.send_message(CLASS_GPU, OP_GPU_IMAGE_CREATE, flag::RESPONSE_EXPECTED, &postcard::to_stdvec(&img_1x1_req).unwrap()).unwrap();
+        let res_1x1: Result<(), String> = postcard::from_bytes(&conn.recv_message().unwrap().payload).unwrap();
+        assert!(res_1x1.is_err(), "1x1 RGBA8 image must require 16 KiB min_alloc floor");
+
+        // 3) 16 KiB memory succeeds for 1x1 RGBA8
+        let mem_16k = id(5);
+        conn.send_message(
+            CLASS_GPU,
+            OP_GPU_MEMORY_CREATE,
+            flag::RESPONSE_EXPECTED,
+            &postcard::to_stdvec(&MemoryCreatePayload {
+                region_id: mem_16k,
+                size: 16384,
+                usage: MemoryUsage::ImageBacking,
+            }).unwrap(),
+        ).unwrap();
+        let _: Result<MemoryCreateResponse, String> = postcard::from_bytes(&conn.recv_message().unwrap().payload).unwrap();
+        let img_1x1_ok = ImageCreatePayload { backing_region: mem_16k, ..img_1x1_req };
+        conn.send_message(CLASS_GPU, OP_GPU_IMAGE_CREATE, flag::RESPONSE_EXPECTED, &postcard::to_stdvec(&img_1x1_ok).unwrap()).unwrap();
+        let res_ok: Result<(), String> = postcard::from_bytes(&conn.recv_message().unwrap().payload).unwrap();
+        assert!(res_ok.is_ok(), "16 KiB backing memory should succeed for 1x1 RGBA8: {res_ok:?}");
+
+        drop(conn);
+        join.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn image_destroy_purges_child_views_and_unchecked_view_create_validates() {
+        let state = Arc::new(FullGfxMockState::default());
+        let backend = Arc::new(FullGfxMockBackend { state: state.clone() });
+        let (app, worker) = UnixStream::pair().unwrap();
+        let s = Session::new(Connection::wrap(worker).unwrap(), backend);
+        let join = thread::spawn(move || s.run());
+
+        let mut conn = Connection::wrap(app).unwrap();
+        let hs = HandshakePayload {
+            protocol_version: 1,
+            client_kind: ClientKind::VulkanIcd,
+        };
+        conn.send_message(CLASS_GPU, OP_GPU_HANDSHAKE, flag::RESPONSE_EXPECTED, &postcard::to_stdvec(&hs).unwrap()).unwrap();
+        let _ = conn.recv_message().unwrap();
+
+        let id = |n: u32| ResourceId::new(aqueduct_gpu::ids::IdNamespace::IcdRuntime, n);
+
+        // Create backing memory (16 KiB * 6 layers = 98304) and 6-layer image
+        let mem_id = id(10);
+        conn.send_message(
+            CLASS_GPU,
+            OP_GPU_MEMORY_CREATE,
+            flag::RESPONSE_EXPECTED,
+            &postcard::to_stdvec(&MemoryCreatePayload {
+                region_id: mem_id,
+                size: 128 * 1024,
+                usage: MemoryUsage::ImageBacking,
+            }).unwrap(),
+        ).unwrap();
+        let _: Result<MemoryCreateResponse, String> = postcard::from_bytes(&conn.recv_message().unwrap().payload).unwrap();
+
+        let img_id = id(11);
+        conn.send_message(
+            CLASS_GPU,
+            OP_GPU_IMAGE_CREATE,
+            flag::RESPONSE_EXPECTED,
+            &postcard::to_stdvec(&ImageCreatePayload {
+                image_id: img_id,
+                backing_region: mem_id,
+                region_offset: 0,
+                format: 37,
+                width: 64,
+                height: 64,
+                depth: 1,
+                mip_levels: 1,
+                array_layers: 6,
+                usage: 0x04,
+            }).unwrap(),
+        ).unwrap();
+        let img_res: Result<(), String> = postcard::from_bytes(&conn.recv_message().unwrap().payload).unwrap();
+        assert!(img_res.is_ok());
+
+        // Create two views on img_id
+        let view1 = id(12);
+        let view2 = id(13);
+        for (vid, vtype, layers) in [
+            (view1, WireImageViewType::Tex2D, 1),
+            (view2, WireImageViewType::Cube, 6),
+        ] {
+            conn.send_message(
+                CLASS_GPU,
+                OP_GPU_IMAGE_VIEW_CREATE,
+                flag::RESPONSE_EXPECTED,
+                &postcard::to_stdvec(&ImageViewCreatePayload {
+                    view_id: vid,
+                    image_id: img_id,
+                    view_type: vtype,
+                    format: 37,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: layers,
+                }).unwrap(),
+            ).unwrap();
+            let vres: Result<(), String> = postcard::from_bytes(&conn.recv_message().unwrap().payload).unwrap();
+            assert!(vres.is_ok());
+        }
+
+        // Destroy the parent image; both child views must be purged from backend
+        conn.send_message(
+            CLASS_GPU,
+            OP_GPU_IMAGE_DESTROY,
+            0,
+            &postcard::to_stdvec(&ImageDestroyPayload { image_id: img_id }).unwrap(),
+        ).unwrap();
+
+        // Sync via OP_GPU_FENCE_CREATE so destroy has been processed
+        conn.send_message(
+            CLASS_GPU,
+            OP_GPU_FENCE_CREATE,
+            flag::RESPONSE_EXPECTED,
+            &postcard::to_stdvec(&FenceCreatePayload { fence_id: id(14) }).unwrap(),
+        ).unwrap();
+        let _: Result<(), String> = postcard::from_bytes(&conn.recv_message().unwrap().payload).unwrap();
+
+        {
+            let destroyed = state.destroyed_views.lock().unwrap();
+            assert!(destroyed.contains(&view1), "child view1 should be purged on image destroy");
+            assert!(destroyed.contains(&view2), "child view2 should be purged on image destroy");
+        }
+
+        // Re-create image and confirm view1 ID is no longer considered duplicate
+        conn.send_message(
+            CLASS_GPU,
+            OP_GPU_IMAGE_CREATE,
+            flag::RESPONSE_EXPECTED,
+            &postcard::to_stdvec(&ImageCreatePayload {
+                image_id: img_id,
+                backing_region: mem_id,
+                region_offset: 0,
+                format: 37,
+                width: 64,
+                height: 64,
+                depth: 1,
+                mip_levels: 1,
+                array_layers: 6,
+                usage: 0x04,
+            }).unwrap(),
+        ).unwrap();
+        let img_res2: Result<(), String> = postcard::from_bytes(&conn.recv_message().unwrap().payload).unwrap();
+        assert!(img_res2.is_ok());
+
+        conn.send_message(
+            CLASS_GPU,
+            OP_GPU_IMAGE_VIEW_CREATE,
+            flag::RESPONSE_EXPECTED,
+            &postcard::to_stdvec(&ImageViewCreatePayload {
+                view_id: view1,
+                image_id: img_id,
+                view_type: WireImageViewType::Tex2D,
+                format: 37,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            }).unwrap(),
+        ).unwrap();
+        let reuse_res: Result<(), String> = postcard::from_bytes(&conn.recv_message().unwrap().payload).unwrap();
+        assert!(reuse_res.is_ok(), "purged view1 ID must be reusable after parent image destroy");
+
+        drop(conn);
+        join.join().unwrap().unwrap();
+
+        // Also test non-checked StubBackend path rejects duplicate view_id and invalid Cube layer_count
+        let stub = Arc::new(StubBackend::new());
+        let (app2, worker2) = UnixStream::pair().unwrap();
+        let s2 = Session::new(Connection::wrap(worker2).unwrap(), stub);
+        let join2 = thread::spawn(move || s2.run());
+        let mut c2 = Connection::wrap(app2).unwrap();
+        c2.send_message(CLASS_GPU, OP_GPU_HANDSHAKE, flag::RESPONSE_EXPECTED, &postcard::to_stdvec(&hs).unwrap()).unwrap();
+        let _ = c2.recv_message().unwrap();
+
+        c2.send_message(
+            CLASS_GPU,
+            OP_GPU_IMAGE_CREATE,
+            0,
+            &postcard::to_stdvec(&ImageCreatePayload {
+                image_id: id(20),
+                backing_region: id(0),
+                region_offset: 0,
+                format: 37,
+                width: 64,
+                height: 64,
+                depth: 1,
+                mip_levels: 1,
+                array_layers: 6,
+                usage: 0x04,
+            }).unwrap(),
+        ).unwrap();
+        // Invalid Cube with 3 layers -> validation error event
+        c2.send_message(
+            CLASS_GPU,
+            OP_GPU_IMAGE_VIEW_CREATE,
+            0,
+            &postcard::to_stdvec(&ImageViewCreatePayload {
+                view_id: id(21),
+                image_id: id(20),
+                view_type: WireImageViewType::Cube,
+                format: 37,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 3,
+            }).unwrap(),
+        ).unwrap();
+        let ev1: ValidationErrEvent = postcard::from_bytes(&c2.recv_message().unwrap().payload).unwrap();
+        assert!(ev1.diagnostic.contains("Cube"));
+
+        // Valid view id(21), then duplicate view id(21) -> validation error event
+        let valid_view = ImageViewCreatePayload {
+            view_id: id(21),
+            image_id: id(20),
+            view_type: WireImageViewType::Tex2D,
+            format: 37,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        c2.send_message(CLASS_GPU, OP_GPU_IMAGE_VIEW_CREATE, 0, &postcard::to_stdvec(&valid_view).unwrap()).unwrap();
+        c2.send_message(CLASS_GPU, OP_GPU_IMAGE_VIEW_CREATE, 0, &postcard::to_stdvec(&valid_view).unwrap()).unwrap();
+        let ev2: ValidationErrEvent = postcard::from_bytes(&c2.recv_message().unwrap().payload).unwrap();
+        assert!(ev2.diagnostic.contains("already exists"));
+
+        drop(c2);
+        join2.join().unwrap().unwrap();
     }
 }

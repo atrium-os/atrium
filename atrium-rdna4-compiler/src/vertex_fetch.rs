@@ -6,6 +6,8 @@ use std::ops::Range;
 
 /// `VK_FORMAT_R8G8B8A8_UNORM`.
 pub const FORMAT_R8G8B8A8_UNORM: u32 = 37;
+/// `VK_FORMAT_A2B10G10R10_UNORM_PACK32`.
+pub const FORMAT_A2B10G10R10_UNORM: u32 = 58;
 /// `VK_FORMAT_R16G16_SFLOAT`.
 pub const FORMAT_R16G16_SFLOAT: u32 = 76;
 /// `VK_FORMAT_R16G16B16A16_SFLOAT`.
@@ -35,6 +37,8 @@ pub enum VertexFormat {
     R32G32B32A32Sfloat,
     /// `VK_FORMAT_R8G8B8A8_UNORM`.
     R8G8B8A8Unorm,
+    /// `VK_FORMAT_A2B10G10R10_UNORM_PACK32`.
+    A2b10g10r10Unorm,
     /// `VK_FORMAT_R16G16_SFLOAT`.
     R16G16Sfloat,
     /// `VK_FORMAT_R16G16B16A16_SFLOAT`.
@@ -50,6 +54,7 @@ impl VertexFormat {
             FORMAT_R32G32B32_SFLOAT => Some(Self::R32G32B32Sfloat),
             FORMAT_R32G32B32A32_SFLOAT => Some(Self::R32G32B32A32Sfloat),
             FORMAT_R8G8B8A8_UNORM => Some(Self::R8G8B8A8Unorm),
+            FORMAT_A2B10G10R10_UNORM => Some(Self::A2b10g10r10Unorm),
             FORMAT_R16G16_SFLOAT => Some(Self::R16G16Sfloat),
             FORMAT_R16G16B16A16_SFLOAT => Some(Self::R16G16B16A16Sfloat),
             _ => None,
@@ -62,14 +67,14 @@ impl VertexFormat {
             Self::R32Sfloat => 1,
             Self::R32G32Sfloat | Self::R16G16Sfloat => 2,
             Self::R32G32B32Sfloat => 3,
-            Self::R32G32B32A32Sfloat | Self::R8G8B8A8Unorm | Self::R16G16B16A16Sfloat => 4,
+            Self::R32G32B32A32Sfloat | Self::R8G8B8A8Unorm | Self::A2b10g10r10Unorm | Self::R16G16B16A16Sfloat => 4,
         }
     }
 
     /// Byte footprint of one attribute element.
     pub fn byte_size(self) -> u32 {
         match self {
-            Self::R32Sfloat | Self::R8G8B8A8Unorm | Self::R16G16Sfloat => 4,
+            Self::R32Sfloat | Self::R8G8B8A8Unorm | Self::A2b10g10r10Unorm | Self::R16G16Sfloat => 4,
             Self::R32G32Sfloat | Self::R16G16B16A16Sfloat => 8,
             Self::R32G32B32Sfloat => 12,
             Self::R32G32B32A32Sfloat => 16,
@@ -156,6 +161,18 @@ pub fn compile_with(
     attributes: &[VertexAttribute],
     options: &Options,
 ) -> Result<Binary, Error> {
+    compile_with_prim_export(f, attributes, false, options)
+}
+
+/// [`compile_with`] additionally enabling NGG `gs_prim_id` (`v1`) export to
+/// the attribute ring when `gs_prim_export` is true (required when the paired
+/// fragment shader reads `BuiltIn::PrimitiveId`).
+pub fn compile_with_prim_export(
+    f: &Function,
+    attributes: &[VertexAttribute],
+    gs_prim_export: bool,
+    options: &Options,
+) -> Result<Binary, Error> {
     if f.stage != Stage::Vertex {
         return Err(Error::Unsupported(
             "vertex fetch layout only applies to vertex shaders".into(),
@@ -218,7 +235,7 @@ pub fn compile_with(
     }
     let mut abi = crate::Abi::for_function(f);
     abi.vertex_attributes = attributes.to_vec();
-    abi.promote_descriptor_table_if_needed();
+    abi.set_gs_prim_export(gs_prim_export);
     crate::compile_with_abi(f, options, abi)
 }
 

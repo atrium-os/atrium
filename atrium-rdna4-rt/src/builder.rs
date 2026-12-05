@@ -1,14 +1,15 @@
 //! Host/CPU BVH builders (binned-SAH and 30-bit Morton LBVH) with 8-wide
 //! collapse and GFX12 (RDNA4 / RTIP 3.1) node packing for BLAS and TLAS.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use crate::descriptor::bvh_rsrc_descriptor;
 use crate::error::{RtError, MAX_INSTANCES, MAX_PRIMITIVES};
 use crate::nodes::{
-    invert_3x4, pack_node_ptr, AccelStructHeader, AccelStructKind, BoxChildInput, HwInstanceNode,
-    NodeType, PrimitiveStructure, PrimitiveTriangle, QuantizedBvh8BoxNode, ACCEL_HEADER_BYTES,
-    INVALID_NODE, NODE_ALIGN_BYTES, ROOT_NODE_PTR,
+    invert_3x4, node_ptr_byte_offset, node_ptr_type, pack_node_ptr, AccelStructHeader,
+    AccelStructKind, BoxChildInput, HwInstanceNode, NodeType, PrimitiveStructure,
+    PrimitiveTriangle, QuantizedBvh8BoxNode, ACCEL_HEADER_BYTES, INVALID_NODE, NODE_ALIGN_BYTES,
+    NODE_DWORDS, ROOT_NODE_PTR,
 };
 
 /// Build quality preset for CPU BVH construction.
@@ -686,6 +687,753 @@ pub fn build_tlas(instances: &[InstanceInput], opts: BuildOptions) -> Result<Bui
         &node_dwords,
         instance_node_offsets,
     )
+}
+
+/// Triangle slice for one geometry passed to [`refit_blas_geometries`].
+#[derive(Debug, Clone, Copy)]
+pub struct BlasGeometryInput<'a> {
+    /// 30-bit geometry index (`geom_id` stored during `build_blas`).
+    pub geom_id: u32,
+    /// Updated triangle vertex positions `[[v0, v1, v2], ...]` indexed by `prim_id`.
+    pub triangles: &'a [[[f32; 3]; 3]],
+}
+
+/// Refit an existing GFX12 BVH8 BLAS buffer in place for updated triangle vertex
+/// positions (`VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR`), preserving tree
+/// topology.
+///
+/// Validates the header, node layout, primitive count, vertex finiteness, and
+/// leaf capacity before mutating `bvh_bytes`.
+pub fn refit_blas(bvh_bytes: &mut [u8], triangles: &[[[f32; 3]; 3]]) -> Result<(), RtError> {
+    if triangles.len() > MAX_PRIMITIVES {
+        return Err(RtError::OutOfBounds {
+            what: "triangle count",
+            value: triangles.len() as u64,
+            max: MAX_PRIMITIVES as u64,
+        });
+    }
+    validate_finite_triangles(triangles)?;
+    let mut seen = vec![false; triangles.len()];
+    refit_blas_with_lookup(bvh_bytes, triangles.len(), |_geom_id, prim_id| {
+        let idx = usize::try_from(prim_id).map_err(|_| RtError::OutOfBounds {
+            what: "BLAS refit prim_id",
+            value: u64::from(prim_id),
+            max: triangles.len().saturating_sub(1) as u64,
+        })?;
+        let tri = triangles.get(idx).ok_or(RtError::OutOfBounds {
+            what: "BLAS refit prim_id",
+            value: u64::from(prim_id),
+            max: triangles.len().saturating_sub(1) as u64,
+        })?;
+        if seen[idx] {
+            return Err(RtError::InvalidEncoding {
+                what: "duplicate prim_id in refit_blas (use refit_blas_geometries)",
+                raw: prim_id,
+            });
+        }
+        seen[idx] = true;
+        Ok(*tri)
+    })
+}
+
+/// Refit an existing multi-geometry GFX12 BVH8 BLAS buffer in place by matching
+/// `(geom_id, prim_id)` against `geometries`.
+///
+/// Validates the header, node layout, total primitive count, vertex finiteness,
+/// and leaf capacity before mutating `bvh_bytes`.
+pub fn refit_blas_geometries(
+    bvh_bytes: &mut [u8],
+    geometries: &[BlasGeometryInput<'_>],
+) -> Result<(), RtError> {
+    if geometries.len() > MAX_PRIMITIVES {
+        return Err(RtError::OutOfBounds {
+            what: "geometry count",
+            value: geometries.len() as u64,
+            max: MAX_PRIMITIVES as u64,
+        });
+    }
+    type GeomEntry<'a> = (usize, &'a [[[f32; 3]; 3]]);
+    let mut total_tris = 0usize;
+    let mut geom_map: HashMap<u32, GeomEntry<'_>> = HashMap::with_capacity(geometries.len());
+    let mut seen: Vec<Vec<bool>> = Vec::with_capacity(geometries.len());
+
+    for (slot, g) in geometries.iter().enumerate() {
+        if g.geom_id > 0x3fff_ffff {
+            return Err(RtError::OutOfBounds {
+                what: "BlasGeometryInput.geom_id",
+                value: u64::from(g.geom_id),
+                max: 0x3fff_ffff,
+            });
+        }
+        if g.triangles.len() > 0x7fff_ffff {
+            return Err(RtError::OutOfBounds {
+                what: "BlasGeometryInput.triangles",
+                value: g.triangles.len() as u64,
+                max: 0x7fff_ffff,
+            });
+        }
+        total_tris = total_tris
+            .checked_add(g.triangles.len())
+            .filter(|&n| n <= MAX_PRIMITIVES)
+            .ok_or(RtError::OutOfBounds {
+                what: "triangle count",
+                value: MAX_PRIMITIVES as u64 + 1,
+                max: MAX_PRIMITIVES as u64,
+            })?;
+        validate_finite_triangles(g.triangles)?;
+        if geom_map.insert(g.geom_id, (slot, g.triangles)).is_some() {
+            return Err(RtError::InvalidEncoding {
+                what: "duplicate geom_id in refit_blas_geometries",
+                raw: g.geom_id,
+            });
+        }
+        seen.push(vec![false; g.triangles.len()]);
+    }
+
+    refit_blas_with_lookup(bvh_bytes, total_tris, |geom_id, prim_id| {
+        let &(slot, tris) = geom_map.get(&geom_id).ok_or(RtError::OutOfBounds {
+            what: "BLAS refit geom_id",
+            value: u64::from(geom_id),
+            max: 0x3fff_ffff,
+        })?;
+        let idx = usize::try_from(prim_id).map_err(|_| RtError::OutOfBounds {
+            what: "BLAS refit prim_id",
+            value: u64::from(prim_id),
+            max: tris.len().saturating_sub(1) as u64,
+        })?;
+        let tri = tris.get(idx).ok_or(RtError::OutOfBounds {
+            what: "BLAS refit prim_id",
+            value: u64::from(prim_id),
+            max: tris.len().saturating_sub(1) as u64,
+        })?;
+        if seen[slot][idx] {
+            return Err(RtError::InvalidEncoding {
+                what: "duplicate (geom_id, prim_id) in BLAS leaf",
+                raw: prim_id,
+            });
+        }
+        seen[slot][idx] = true;
+        Ok(*tri)
+    })
+}
+
+/// Refit an existing GFX12 BVH8 TLAS buffer in place for updated instances
+/// (`VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR`), preserving tree
+/// topology.
+///
+/// Validates the TLAS header, node layout, instance count, transform finiteness
+/// and invertibility, 256-byte aligned non-zero BLAS VAs, and `blas_headers`
+/// bounds before mutating `bvh_bytes`.
+pub fn refit_tlas(
+    bvh_bytes: &mut [u8],
+    instances: &[InstanceInput],
+    blas_headers: &[AccelStructHeader],
+) -> Result<(), RtError> {
+    if instances.len() > MAX_INSTANCES {
+        return Err(RtError::OutOfBounds {
+            what: "instance count",
+            value: instances.len() as u64,
+            max: MAX_INSTANCES as u64,
+        });
+    }
+    let mut hdr = validate_header_for_refit(bvh_bytes, AccelStructKind::TopLevel)?;
+    if instances.len() != hdr.primitive_count as usize {
+        return Err(RtError::InvalidLength {
+            what: "TLAS refit instance count",
+            expected: hdr.primitive_count as usize,
+            got: instances.len(),
+        });
+    }
+
+    let mut blas_map: HashMap<u64, &AccelStructHeader> = HashMap::with_capacity(blas_headers.len());
+    for bh in blas_headers {
+        if bh.kind != AccelStructKind::BottomLevel {
+            return Err(RtError::InvalidEncoding {
+                what: "refit_tlas blas_headers kind",
+                raw: bh.kind as u32,
+            });
+        }
+        if bh.self_va == 0 || (bh.self_va & 0xff) != 0 {
+            return Err(RtError::UnalignedAddress {
+                what: "refit_tlas BLAS header self_va",
+                va: bh.self_va,
+                required_align: 256,
+            });
+        }
+        validate_aabb("refit_tlas BLAS header AABB", bh.aabb_min, bh.aabb_max)?;
+        if let Some(prev) = blas_map.insert(bh.self_va, bh) {
+            if *prev != *bh {
+                return Err(RtError::InvalidEncoding {
+                    what: "conflicting BLAS headers for same self_va",
+                    raw: bh.self_va as u32,
+                });
+            }
+        }
+    }
+
+    let mut prepared_hw: Vec<HwInstanceNode> = Vec::with_capacity(instances.len());
+    let mut prepared_aabbs: Vec<([f32; 3], [f32; 3])> = Vec::with_capacity(instances.len());
+    let mut inst_map: HashMap<u32, usize> = HashMap::with_capacity(instances.len());
+
+    for (idx, inst) in instances.iter().enumerate() {
+        if inst.blas_va == 0 || (inst.blas_va & 0xff) != 0 {
+            return Err(RtError::UnalignedAddress {
+                what: "InstanceInput.blas_va",
+                va: inst.blas_va,
+                required_align: 256,
+            });
+        }
+        validate_aabb(
+            "InstanceInput BLAS AABB",
+            inst.blas_aabb_min,
+            inst.blas_aabb_max,
+        )?;
+        let bh = blas_map.get(&inst.blas_va).ok_or(RtError::OutOfBounds {
+            what: "TLAS refit blas_va header lookup",
+            value: inst.blas_va,
+            max: u64::MAX,
+        })?;
+        if inst.blas_root_node_ptr != bh.root_node_ptr {
+            return Err(RtError::InvalidEncoding {
+                what: "InstanceInput.blas_root_node_ptr mismatch with BLAS header",
+                raw: inst.blas_root_node_ptr,
+            });
+        }
+        let inv = invert_3x4(&inst.object_to_world)?;
+        let (wmin, wmax) = transform_aabb(&inst.object_to_world, bh.aabb_min, bh.aabb_max);
+        validate_aabb("transformed TLAS instance AABB", wmin, wmax)?;
+
+        let hw = HwInstanceNode {
+            world_to_object: inv,
+            blas_va: inst.blas_va,
+            instance_custom_index: inst.instance_custom_index,
+            mask: inst.mask,
+            sbt_offset: inst.sbt_offset,
+            flags: inst.flags,
+            object_to_world: inst.object_to_world,
+            instance_id: inst.instance_id,
+            blas_root_node_ptr: inst.blas_root_node_ptr,
+            parent_pointer: INVALID_NODE,
+            reserved_meta: 0,
+        };
+        let _ = hw.pack()?;
+        if inst_map.insert(inst.instance_id, idx).is_some() {
+            return Err(RtError::InvalidEncoding {
+                what: "duplicate instance_id in refit_tlas",
+                raw: inst.instance_id,
+            });
+        }
+        prepared_hw.push(hw);
+        prepared_aabbs.push((wmin, wmax));
+    }
+
+    if hdr.root_node_ptr == INVALID_NODE {
+        return Ok(());
+    }
+
+    let mut seen_inst = vec![false; instances.len()];
+    let mut leaf_updates: Vec<(usize, [u32; NODE_DWORDS])> = Vec::with_capacity(instances.len());
+    let mut matched_instances = 0usize;
+
+    let (box_updates, (root_min, root_max)) =
+        walk_and_refit_boxes(bvh_bytes, &hdr, |child_off, ty, range_blocks| {
+            if ty != NodeType::Instance {
+                return Err(RtError::InvalidEncoding {
+                    what: "unexpected TLAS child node type",
+                    raw: ty as u32,
+                });
+            }
+            if range_blocks != 1 {
+                return Err(RtError::OutOfBounds {
+                    what: "TLAS HwInstanceNode block range",
+                    value: u64::from(range_blocks),
+                    max: 1,
+                });
+            }
+            let orig = HwInstanceNode::from_bytes(&bvh_bytes[child_off..child_off + NODE_ALIGN_BYTES])?;
+            let &inst_idx = inst_map.get(&orig.instance_id).ok_or(RtError::OutOfBounds {
+                what: "TLAS refit instance_id lookup",
+                value: u64::from(orig.instance_id),
+                max: u64::MAX,
+            })?;
+            if seen_inst[inst_idx] {
+                return Err(RtError::InvalidEncoding {
+                    what: "duplicate HwInstanceNode instance_id in TLAS",
+                    raw: orig.instance_id,
+                });
+            }
+            seen_inst[inst_idx] = true;
+            matched_instances += 1;
+
+            let updated = HwInstanceNode {
+                parent_pointer: orig.parent_pointer,
+                reserved_meta: orig.reserved_meta,
+                ..prepared_hw[inst_idx]
+            };
+            leaf_updates.push((child_off, updated.pack()?));
+            Ok((prepared_aabbs[inst_idx], Some(updated.mask)))
+        })?;
+
+    if matched_instances != instances.len() {
+        return Err(RtError::InvalidLength {
+            what: "TLAS refit matched instance count",
+            expected: instances.len(),
+            got: matched_instances,
+        });
+    }
+
+    hdr.aabb_min = root_min;
+    hdr.aabb_max = root_max;
+    commit_refit_updates(bvh_bytes, &hdr, &leaf_updates, &box_updates);
+    Ok(())
+}
+
+fn validate_finite_triangles(triangles: &[[[f32; 3]; 3]]) -> Result<(), RtError> {
+    for tri in triangles {
+        for v in tri {
+            for &c in v {
+                if !c.is_finite() {
+                    return Err(RtError::InvalidEncoding {
+                        what: "non-finite triangle vertex",
+                        raw: c.to_bits(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_aabb(what: &'static str, min: [f32; 3], max: [f32; 3]) -> Result<(), RtError> {
+    for a in 0..3 {
+        if !min[a].is_finite() || !max[a].is_finite() || min[a] > max[a] {
+            return Err(RtError::InvalidEncoding {
+                what,
+                raw: min[a].to_bits(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_header_for_refit(
+    bvh_bytes: &[u8],
+    expected_kind: AccelStructKind,
+) -> Result<AccelStructHeader, RtError> {
+    let hdr = AccelStructHeader::from_bytes(bvh_bytes)?;
+    if hdr.kind != expected_kind {
+        return Err(RtError::InvalidEncoding {
+            what: "AccelStructHeader.kind",
+            raw: hdr.kind as u32,
+        });
+    }
+    if (hdr.self_va & 0xff) != 0 {
+        return Err(RtError::UnalignedAddress {
+            what: "AccelStructHeader.self_va",
+            va: hdr.self_va,
+            required_align: 256,
+        });
+    }
+    let size_bytes = usize::try_from(hdr.size_bytes).map_err(|_| RtError::OutOfBounds {
+        what: "AccelStructHeader.size_bytes",
+        value: hdr.size_bytes,
+        max: usize::MAX as u64,
+    })?;
+    if size_bytes < ACCEL_HEADER_BYTES || (size_bytes % NODE_ALIGN_BYTES) != 0 {
+        return Err(RtError::InvalidLength {
+            what: "AccelStructHeader.size_bytes",
+            expected: ACCEL_HEADER_BYTES,
+            got: size_bytes,
+        });
+    }
+    if bvh_bytes.len() < size_bytes {
+        return Err(RtError::InvalidLength {
+            what: "BVH buffer",
+            expected: size_bytes,
+            got: bvh_bytes.len(),
+        });
+    }
+    let num_slots = (size_bytes - ACCEL_HEADER_BYTES) / NODE_ALIGN_BYTES;
+    if hdr.root_node_ptr == INVALID_NODE {
+        if hdr.internal_node_count != 0 || hdr.leaf_node_count != 0 || hdr.primitive_count != 0 {
+            return Err(RtError::InvalidEncoding {
+                what: "empty AccelStructHeader counts",
+                raw: hdr.primitive_count,
+            });
+        }
+    } else {
+        let root_ty = node_ptr_type(hdr.root_node_ptr).ok_or(RtError::InvalidEncoding {
+            what: "AccelStructHeader.root_node_ptr",
+            raw: hdr.root_node_ptr,
+        })?;
+        if root_ty != NodeType::BoxQuantizedBvh8 {
+            return Err(RtError::InvalidEncoding {
+                what: "AccelStructHeader.root_node_ptr type",
+                raw: root_ty as u32,
+            });
+        }
+        let root_off = node_ptr_byte_offset(hdr.root_node_ptr);
+        let root_off_usize = usize::try_from(root_off).map_err(|_| RtError::OutOfBounds {
+            what: "AccelStructHeader.root_node_ptr offset",
+            value: root_off,
+            max: size_bytes as u64,
+        })?;
+        if root_off_usize < ACCEL_HEADER_BYTES
+            || (root_off_usize % NODE_ALIGN_BYTES) != 0
+            || root_off_usize
+                .checked_add(NODE_ALIGN_BYTES)
+                .is_none_or(|e| e > size_bytes)
+        {
+            return Err(RtError::OutOfBounds {
+                what: "AccelStructHeader.root_node_ptr offset",
+                value: root_off,
+                max: size_bytes as u64,
+            });
+        }
+        if hdr.internal_node_count == 0 || hdr.leaf_node_count == 0 || hdr.primitive_count == 0 {
+            return Err(RtError::InvalidEncoding {
+                what: "non-empty AccelStructHeader zero counts",
+                raw: hdr.primitive_count,
+            });
+        }
+        let total_nodes = (hdr.internal_node_count as usize)
+            .checked_add(hdr.leaf_node_count as usize)
+            .ok_or(RtError::OutOfBounds {
+                what: "AccelStructHeader node count",
+                value: u64::MAX,
+                max: num_slots as u64,
+            })?;
+        if total_nodes > num_slots {
+            return Err(RtError::OutOfBounds {
+                what: "AccelStructHeader node count",
+                value: total_nodes as u64,
+                max: num_slots as u64,
+            });
+        }
+    }
+    Ok(hdr)
+}
+
+fn refit_blas_with_lookup<F>(
+    bvh_bytes: &mut [u8],
+    total_tris: usize,
+    mut lookup_tri: F,
+) -> Result<(), RtError>
+where
+    F: FnMut(u32, u32) -> Result<[[f32; 3]; 3], RtError>,
+{
+    let mut hdr = validate_header_for_refit(bvh_bytes, AccelStructKind::BottomLevel)?;
+    if total_tris != hdr.primitive_count as usize {
+        return Err(RtError::InvalidLength {
+            what: "BLAS refit primitive_count",
+            expected: hdr.primitive_count as usize,
+            got: total_tris,
+        });
+    }
+    if hdr.root_node_ptr == INVALID_NODE {
+        return Ok(());
+    }
+
+    let mut leaf_updates: Vec<(usize, [u32; NODE_DWORDS])> =
+        Vec::with_capacity(hdr.leaf_node_count as usize);
+    let mut matched_tris = 0usize;
+
+    let (box_updates, (root_min, root_max)) =
+        walk_and_refit_boxes(bvh_bytes, &hdr, |child_off, ty, range_blocks| {
+            if !ty.is_triangle() {
+                return Err(RtError::InvalidEncoding {
+                    what: "unexpected BLAS child node type",
+                    raw: ty as u32,
+                });
+            }
+            let mut leaf_min = [f32::INFINITY; 3];
+            let mut leaf_max = [f32::NEG_INFINITY; 3];
+            for blk_idx in 0..usize::from(range_blocks) {
+                let blk_off = child_off + blk_idx * NODE_ALIGN_BYTES;
+                let mut prim =
+                    PrimitiveStructure::from_bytes(&bvh_bytes[blk_off..blk_off + NODE_ALIGN_BYTES])?;
+                let expect_stop = blk_idx + 1 == usize::from(range_blocks);
+                if prim.prim_range_stop != expect_stop {
+                    return Err(RtError::InvalidEncoding {
+                        what: "PrimitiveStructure.prim_range_stop",
+                        raw: u32::from(prim.prim_range_stop),
+                    });
+                }
+                for (t0, t1_opt) in &mut prim.pairs {
+                    let verts0 = lookup_tri(t0.geom_id, t0.prim_id)?;
+                    t0.v0 = verts0[0];
+                    t0.v1 = verts0[1];
+                    t0.v2 = verts0[2];
+                    matched_tris += 1;
+                    grow_tri_aabb(&mut leaf_min, &mut leaf_max, &verts0);
+                    if let Some(ref mut t1) = t1_opt {
+                        let verts1 = lookup_tri(t1.geom_id, t1.prim_id)?;
+                        t1.v0 = verts1[0];
+                        t1.v1 = verts1[1];
+                        t1.v2 = verts1[2];
+                        matched_tris += 1;
+                        grow_tri_aabb(&mut leaf_min, &mut leaf_max, &verts1);
+                    }
+                }
+                let dw = if !prim.compressed {
+                    prim.pack()?
+                } else {
+                    let updated_tris = prim.triangles();
+                    if let Some(mut pkt) = PrimitiveStructure::try_compressed(&updated_tris)? {
+                        pkt.prim_range_stop = prim.prim_range_stop;
+                        pkt.pack()?
+                    } else if updated_tris.len() <= 2 {
+                        let mut pkt = PrimitiveStructure::from_pair(
+                            updated_tris[0],
+                            updated_tris.get(1).copied(),
+                        )?;
+                        pkt.prim_range_stop = prim.prim_range_stop;
+                        pkt.pack()?
+                    } else {
+                        return Err(RtError::OutOfBounds {
+                            what: "compressed PrimitiveStructure refit capacity",
+                            value: updated_tris.len().div_ceil(2) as u64,
+                            max: 1,
+                        });
+                    }
+                };
+                leaf_updates.push((blk_off, dw));
+            }
+            validate_aabb("refit BLAS leaf AABB", leaf_min, leaf_max)?;
+            Ok(((leaf_min, leaf_max), None))
+        })?;
+
+    if matched_tris != total_tris {
+        return Err(RtError::InvalidLength {
+            what: "BLAS refit matched primitive count",
+            expected: total_tris,
+            got: matched_tris,
+        });
+    }
+
+    hdr.aabb_min = root_min;
+    hdr.aabb_max = root_max;
+    commit_refit_updates(bvh_bytes, &hdr, &leaf_updates, &box_updates);
+    Ok(())
+}
+
+type BoxUpdateList = Vec<(usize, [u32; NODE_DWORDS])>;
+type AabbPair = ([f32; 3], [f32; 3]);
+
+fn walk_and_refit_boxes<F>(
+    bvh_bytes: &[u8],
+    hdr: &AccelStructHeader,
+    mut refit_leaf: F,
+) -> Result<(BoxUpdateList, AabbPair), RtError>
+where
+    F: FnMut(usize, NodeType, u8) -> Result<(([f32; 3], [f32; 3]), Option<u8>), RtError>,
+{
+    let size_bytes = hdr.size_bytes as usize;
+    let num_slots = (size_bytes - ACCEL_HEADER_BYTES) / NODE_ALIGN_BYTES;
+    let root_off = node_ptr_byte_offset(hdr.root_node_ptr) as usize;
+    let root_slot = (root_off - ACCEL_HEADER_BYTES) / NODE_ALIGN_BYTES;
+
+    let mut visited = vec![false; num_slots];
+    visited[root_slot] = true;
+
+    struct PendingBoxRefit {
+        slot: usize,
+        node: QuantizedBvh8BoxNode,
+        child_slots: [(bool, usize); 8],
+        child_masks: [Option<u8>; 8],
+    }
+
+    let mut box_order: Vec<PendingBoxRefit> =
+        Vec::with_capacity(hdr.internal_node_count as usize);
+    let mut leaf_aabbs: Vec<([f32; 3], [f32; 3])> = Vec::new();
+    let mut queue = VecDeque::new();
+    queue.push_back(root_slot);
+    let mut visited_leaf_blocks = 0u32;
+
+    while let Some(box_slot) = queue.pop_front() {
+        let off = ACCEL_HEADER_BYTES + box_slot * NODE_ALIGN_BYTES;
+        let box_node = QuantizedBvh8BoxNode::from_bytes(&bvh_bytes[off..off + NODE_ALIGN_BYTES])?;
+        let child_count = usize::from(box_node.child_count);
+        if child_count == 0 || child_count > 8 {
+            return Err(RtError::OutOfBounds {
+                what: "QuantizedBvh8BoxNode.child_count",
+                value: u64::from(box_node.child_count),
+                max: 8,
+            });
+        }
+        for empty_slot in &box_node.child_infos[child_count..] {
+            if empty_slot.node_range != 0 {
+                return Err(RtError::InvalidEncoding {
+                    what: "QuantizedBvh8BoxNode trailing child_info",
+                    raw: u32::from(empty_slot.node_range),
+                });
+            }
+        }
+
+        let mut child_slots = [(false, 0usize); 8];
+        let mut child_masks = [None; 8];
+
+        for i in 0..child_count {
+            let info = &box_node.child_infos[i];
+            if info.node_range == 0 || info.node_range > 15 {
+                return Err(RtError::OutOfBounds {
+                    what: "ChildInfo.node_range",
+                    value: u64::from(info.node_range),
+                    max: 15,
+                });
+            }
+            let ty = NodeType::from_raw(info.node_type).ok_or(RtError::InvalidEncoding {
+                what: "ChildInfo.node_type",
+                raw: u32::from(info.node_type),
+            })?;
+            let child_ptr = box_node.child_node_ptr(i).ok_or(RtError::InvalidEncoding {
+                what: "QuantizedBvh8BoxNode child pointer",
+                raw: i as u32,
+            })?;
+            let child_off_u64 = node_ptr_byte_offset(child_ptr);
+            let child_off = usize::try_from(child_off_u64).map_err(|_| RtError::OutOfBounds {
+                what: "BVH8 child node offset",
+                value: child_off_u64,
+                max: size_bytes as u64,
+            })?;
+            let range_blocks = usize::from(info.node_range);
+            let range_bytes = range_blocks
+                .checked_mul(NODE_ALIGN_BYTES)
+                .ok_or(RtError::OutOfBounds {
+                    what: "BVH8 child node byte range",
+                    value: u64::MAX,
+                    max: size_bytes as u64,
+                })?;
+            let end_off = child_off.checked_add(range_bytes).ok_or(RtError::OutOfBounds {
+                what: "BVH8 child node end offset",
+                value: u64::MAX,
+                max: size_bytes as u64,
+            })?;
+            if child_off < ACCEL_HEADER_BYTES
+                || (child_off % NODE_ALIGN_BYTES) != 0
+                || end_off > size_bytes
+            {
+                return Err(RtError::OutOfBounds {
+                    what: "BVH8 child node offset",
+                    value: child_off_u64,
+                    max: size_bytes as u64,
+                });
+            }
+            let child_slot = (child_off - ACCEL_HEADER_BYTES) / NODE_ALIGN_BYTES;
+            for slot_visited in &mut visited[child_slot..child_slot + range_blocks] {
+                if *slot_visited {
+                    return Err(RtError::InvalidEncoding {
+                        what: "BVH8 node cycle or overlapping range",
+                        raw: child_ptr,
+                    });
+                }
+                *slot_visited = true;
+            }
+
+            if ty == NodeType::BoxQuantizedBvh8 {
+                if range_blocks != 1 {
+                    return Err(RtError::OutOfBounds {
+                        what: "QuantizedBvh8BoxNode child range",
+                        value: range_blocks as u64,
+                        max: 1,
+                    });
+                }
+                child_slots[i] = (true, child_slot);
+                queue.push_back(child_slot);
+            } else {
+                visited_leaf_blocks = visited_leaf_blocks
+                    .checked_add(u32::from(info.node_range))
+                    .ok_or(RtError::OutOfBounds {
+                        what: "BVH8 visited leaf blocks",
+                        value: u64::MAX,
+                        max: u64::from(hdr.leaf_node_count),
+                    })?;
+                let (leaf_aabb, new_mask) = refit_leaf(child_off, ty, info.node_range)?;
+                let leaf_idx = leaf_aabbs.len();
+                leaf_aabbs.push(leaf_aabb);
+                child_slots[i] = (false, leaf_idx);
+                child_masks[i] = new_mask;
+            }
+        }
+
+        box_order.push(PendingBoxRefit {
+            slot: box_slot,
+            node: box_node,
+            child_slots,
+            child_masks,
+        });
+    }
+
+    if box_order.len() != hdr.internal_node_count as usize {
+        return Err(RtError::InvalidLength {
+            what: "BVH8 reachable internal node count",
+            expected: hdr.internal_node_count as usize,
+            got: box_order.len(),
+        });
+    }
+    if visited_leaf_blocks != hdr.leaf_node_count {
+        return Err(RtError::InvalidLength {
+            what: "BVH8 reachable leaf node count",
+            expected: hdr.leaf_node_count as usize,
+            got: visited_leaf_blocks as usize,
+        });
+    }
+
+    let mut slot_aabbs = vec![([0.0f32; 3], [0.0f32; 3]); num_slots];
+    let mut box_updates = Vec::with_capacity(box_order.len());
+
+    for mut entry in box_order.into_iter().rev() {
+        let cnt = usize::from(entry.node.child_count);
+        let mut child_aabbs = Vec::with_capacity(cnt);
+        for i in 0..cnt {
+            if let Some(mask) = entry.child_masks[i] {
+                entry.node.child_infos[i].instance_mask = mask;
+            }
+            let (is_internal, idx) = entry.child_slots[i];
+            let aabb = if is_internal {
+                slot_aabbs[idx]
+            } else {
+                leaf_aabbs[idx]
+            };
+            child_aabbs.push(aabb);
+        }
+        let node_aabb = entry.node.refit_bounds(&child_aabbs)?;
+        slot_aabbs[entry.slot] = node_aabb;
+        let off = ACCEL_HEADER_BYTES + entry.slot * NODE_ALIGN_BYTES;
+        box_updates.push((off, entry.node.pack()));
+    }
+
+    Ok((box_updates, slot_aabbs[root_slot]))
+}
+
+fn commit_refit_updates(
+    bvh_bytes: &mut [u8],
+    hdr: &AccelStructHeader,
+    leaf_updates: &[(usize, [u32; NODE_DWORDS])],
+    box_updates: &[(usize, [u32; NODE_DWORDS])],
+) {
+    bvh_bytes[..ACCEL_HEADER_BYTES].copy_from_slice(&hdr.to_bytes());
+    for &(off, ref dw) in leaf_updates {
+        write_node_dwords(&mut bvh_bytes[off..off + NODE_ALIGN_BYTES], dw);
+    }
+    for &(off, ref dw) in box_updates {
+        write_node_dwords(&mut bvh_bytes[off..off + NODE_ALIGN_BYTES], dw);
+    }
+}
+
+fn write_node_dwords(dst: &mut [u8], dw: &[u32; NODE_DWORDS]) {
+    for (i, word) in dw.iter().enumerate() {
+        dst[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+}
+
+fn grow_tri_aabb(bmin: &mut [f32; 3], bmax: &mut [f32; 3], verts: &[[f32; 3]; 3]) {
+    for v in verts {
+        for a in 0..3 {
+            bmin[a] = bmin[a].min(v[a]);
+            bmax[a] = bmax[a].max(v[a]);
+        }
+    }
 }
 
 fn empty_bvh(kind: AccelStructKind, base_va: u64) -> BuiltBvh {

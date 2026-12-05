@@ -107,3 +107,78 @@ fn ray_query_slot_decoupled_from_preceding_private_var() {
     verify(&gir).unwrap();
     assert_eq!(gir.privates, vec![4]);
 }
+
+#[test]
+fn sample_coord_component_count_must_match_image_dim() {
+    use atrium_gir::{ImageDim, Scalar};
+
+    let make_sample = |dim: ImageDim, comps: usize, op_kind: u8| {
+        let mut f = Function {
+            name: "bad_sample".into(),
+            stage: Stage::Compute,
+            inputs: vec![],
+            outputs: vec![],
+            local_size: [1, 1, 1],
+            types: vec![],
+            privates: vec![],
+            workgroup_bytes: 0,
+            buffers: vec![],
+            push_bytes: 0,
+            body: vec![],
+        };
+        let c0 = f.new_value(Ty::F32);
+        f.body.push(Node::Inst(Inst { result: Some(c0), op: Op::Const(0.5f32.to_bits()) }));
+        let coord = if comps == 1 {
+            c0
+        } else {
+            let v = f.new_value(Ty::V(Scalar::F32, comps as u8));
+            f.body.push(Node::Inst(Inst { result: Some(v), op: Op::Construct(vec![c0; comps]) }));
+            v
+        };
+        match op_kind {
+            0 => {
+                let res = f.new_value(Ty::V(Scalar::F32, 4));
+                f.body.push(Node::Inst(Inst {
+                    result: Some(res),
+                    op: Op::ImageSample { image: (0, 0), sampler: (0, 1), coord, dim },
+                }));
+            }
+            1 => {
+                let res = f.new_value(Ty::V(Scalar::F32, 4));
+                f.body.push(Node::Inst(Inst {
+                    result: Some(res),
+                    op: Op::ImageSampleBias { image: (0, 0), sampler: (0, 1), coord, bias: c0, dim },
+                }));
+            }
+            2 => {
+                let res = f.new_value(Ty::V(Scalar::F32, 4));
+                f.body.push(Node::Inst(Inst {
+                    result: Some(res),
+                    op: Op::ImageSampleLod { image: (0, 0), sampler: (0, 1), coord, lod: c0, dim },
+                }));
+            }
+            _ => {
+                let res = f.new_value(Ty::F32);
+                f.body.push(Node::Inst(Inst {
+                    result: Some(res),
+                    op: Op::ImageSampleDref { image: (0, 0), sampler: (0, 1), coord, dref: c0, lod: None, dim },
+                }));
+            }
+        }
+        f.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+        f
+    };
+
+    for kind in 0..4u8 {
+        assert!(verify(&make_sample(ImageDim::Dim2D, 1, kind)).is_err());
+        assert!(verify(&make_sample(ImageDim::Dim3D, 2, kind)).is_err());
+        assert!(verify(&make_sample(ImageDim::Dim2DArray, 2, kind)).is_err());
+        assert!(verify(&make_sample(ImageDim::Cube, 2, kind)).is_err());
+
+        assert!(verify(&make_sample(ImageDim::Dim1D, 1, kind)).is_ok());
+        assert!(verify(&make_sample(ImageDim::Dim2D, 2, kind)).is_ok());
+        assert!(verify(&make_sample(ImageDim::Dim3D, 3, kind)).is_ok());
+        assert!(verify(&make_sample(ImageDim::Dim2DArray, 3, kind)).is_ok());
+        assert!(verify(&make_sample(ImageDim::Cube, 3, kind)).is_ok());
+    }
+}

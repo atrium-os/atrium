@@ -145,6 +145,14 @@ impl<'a> V<'a> {
             Space::Private(i) => (*i as usize) < self.f.privates.len(),
             _ => true,
         };
+        let image_coord_ok = |coord_ty: Ty, dim: ImageDim| -> bool {
+            let min_comps = match dim {
+                ImageDim::Dim1D => 1,
+                ImageDim::Dim2D => 2,
+                ImageDim::Dim3D | ImageDim::Dim2DArray | ImageDim::Cube => 3,
+            };
+            coord_ty.scalar() == Scalar::F32 && coord_ty.comps() >= min_comps
+        };
         let needs_result = !matches!(
             inst.op,
             Op::Store(..)
@@ -232,8 +240,12 @@ impl<'a> V<'a> {
             | Op::IgnoreIntersection
             | Op::TerminateRay => true,
             Op::Deriv(_, a) => ty(*a) == Ty::F32 && res == Some(Ty::F32),
-            Op::ImageSample { coord, .. } => ty(*coord).scalar() == Scalar::F32 && matches!(res, Some(Ty::V(Scalar::F32, 4))),
-            Op::ImageSampleLod { coord, lod, .. } => ty(*coord).scalar() == Scalar::F32 && ty(*lod) == Ty::F32 && matches!(res, Some(Ty::V(Scalar::F32, 4))),
+            Op::ImageSample { coord, dim, .. } => image_coord_ok(ty(*coord), *dim) && matches!(res, Some(Ty::V(Scalar::F32, 4))),
+            Op::ImageSampleBias { coord, bias, dim, .. } => image_coord_ok(ty(*coord), *dim) && ty(*bias) == Ty::F32 && matches!(res, Some(Ty::V(Scalar::F32, 4))),
+            Op::ImageSampleLod { coord, lod, dim, .. } => image_coord_ok(ty(*coord), *dim) && ty(*lod) == Ty::F32 && matches!(res, Some(Ty::V(Scalar::F32, 4))),
+            Op::ImageSampleDref { coord, dref, lod, dim, .. } => {
+                image_coord_ok(ty(*coord), *dim) && ty(*dref) == Ty::F32 && lod.map_or(true, |l| ty(l) == Ty::F32) && res == Some(Ty::F32)
+            }
             Op::ImageLoad { coord, lod, .. } => ty(*coord).scalar() == Scalar::I32 && lod.map_or(true, |l| ty(l) == Ty::I32) && matches!(res, Some(Ty::V(_, 4))),
             Op::ImageStore { coord, texel, .. } => ty(*coord).scalar() == Scalar::I32 && matches!(ty(*texel), Ty::V(_, 4)),
             Op::ImageQuerySize { lod, .. } => lod.map_or(true, |l| ty(l) == Ty::I32) && matches!(res, Some(Ty::V(Scalar::I32, _)) | Some(Ty::I32)),

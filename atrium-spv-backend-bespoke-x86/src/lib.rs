@@ -385,4 +385,83 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn image_sample_dref_rejects_non_2d_images() {
+        use std::collections::HashMap;
+        use atrium_spv_ir::{
+            Block, BlockId, BlockKind, EntryPoint, FloatKind, Function, ImageDimensionality, Inst,
+            Module, Op, ShaderStage, Type, Value, ValueId, VecElement,
+        };
+
+        for dim in [ImageDimensionality::Dim2DArray, ImageDimensionality::Cube] {
+            let sampled_image = Value { id: ValueId(1), ty: Type::SampledImage(dim) };
+            let coord = Value { id: ValueId(2), ty: Type::Vec3(VecElement::F32) };
+            let dref = Value { id: ValueId(3), ty: Type::F32 };
+            let res = Value { id: ValueId(4), ty: Type::F32 };
+            let f_zero = Value { id: ValueId(5), ty: Type::F32 };
+            let insts = vec![
+                Inst {
+                    op: Op::ImageHandle { set: 0, binding: 0 },
+                    result: Some(sampled_image.clone()),
+                    source_spirv_offset: 0,
+                },
+                Inst {
+                    op: Op::ConstFloat { value: 0.0, kind: FloatKind::F32 },
+                    result: Some(f_zero.clone()),
+                    source_spirv_offset: 0,
+                },
+                Inst {
+                    op: Op::ConstVec(vec![f_zero.clone(), f_zero.clone(), f_zero.clone()]),
+                    result: Some(coord.clone()),
+                    source_spirv_offset: 0,
+                },
+                Inst {
+                    op: Op::ConstFloat { value: 0.0, kind: FloatKind::F32 },
+                    result: Some(dref.clone()),
+                    source_spirv_offset: 0,
+                },
+                Inst {
+                    op: Op::ImageSampleDref { sampled_image, coord, dref },
+                    result: Some(res),
+                    source_spirv_offset: 0,
+                },
+                Inst { op: Op::Return, result: None, source_spirv_offset: 0 },
+            ];
+            let entry_block = BlockId(0);
+            let mut blocks = HashMap::new();
+            blocks.insert(entry_block, Block { id: entry_block, kind: BlockKind::Linear, insts });
+            let m = Module {
+                functions: vec![Function {
+                    name: "main".to_string(),
+                    stage: ShaderStage::Fragment,
+                    params: Vec::new(),
+                    return_type: Type::Void,
+                    entry_block,
+                    blocks,
+                    local_size: None,
+                    ssbo_bindings: HashMap::new(),
+                    workgroup_size: 0,
+                    workgroup_var_offset: HashMap::new(),
+                    output_varying_byte_offset: HashMap::new(),
+                    input_varying_byte_offset: HashMap::new(),
+                    frag_depth_output: None,
+                    ubo_bindings: HashMap::new(),
+                    varying_output_bytes: 0,
+                    scratch_bytes: 0,
+                }],
+                entry_points: vec![EntryPoint { stage: ShaderStage::Fragment, function_index: 0, name: "main".to_string() }],
+                uniforms: Vec::new(),
+                push_constants_size: 0,
+                vertex_inputs: Vec::new(),
+                varyings: Vec::new(),
+            };
+            for target in [super::Target::X86_64FreeBSD, super::Target::X86_64Linux] {
+                assert!(
+                    matches!(super::compile(&m, target), Err(super::BackendError::Unsupported(_))),
+                    "dim {dim:?} should fail closed on {target:?}"
+                );
+            }
+        }
+    }
 }

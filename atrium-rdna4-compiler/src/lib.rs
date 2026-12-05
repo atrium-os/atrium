@@ -80,6 +80,10 @@ pub struct Abi {
     pub descriptor_table: bool,
     /// Vertex shader: number of varyings written to the attribute ring.
     pub vs_params: u8,
+    /// Vertex shader: export `gs_prim_id` (`v1`) as a per-primitive attribute
+    /// to the attribute ring (`PRIM_EXPORT_COUNT = 1`) for a paired fragment
+    /// shader that reads `BuiltIn::PrimitiveId`.
+    pub gs_prim_export: bool,
     vertex_attributes: Vec<vertex_fetch::VertexAttribute>,
 }
 
@@ -87,7 +91,13 @@ impl Abi {
     /// The ABI for `f`: its buffers, images, samplers, and acceleration structures in `(set, binding)` order.
     pub fn for_function(f: &Function) -> Abi {
         let vs_params = if f.stage == Stage::Vertex {
-            f.outputs.iter().filter(|o| matches!(o.kind, atrium_gir::OutputKind::Location(_))).count() as u8
+            u8::try_from(
+                f.outputs
+                    .iter()
+                    .filter(|o| matches!(o.kind, atrium_gir::OutputKind::Location(_)))
+                    .count(),
+            )
+            .unwrap_or(u8::MAX)
         } else {
             0
         };
@@ -104,6 +114,7 @@ impl Abi {
             num_workgroups,
             descriptor_table: false,
             vs_params,
+            gs_prim_export: false,
             vertex_attributes: vec![],
         };
         abi.promote_descriptor_table_if_needed();
@@ -182,10 +193,16 @@ impl Abi {
     pub fn fixed_user(&self) -> u8 {
         if self.stage == Stage::Vertex { 2 + self.attr_ring_sgprs() } else { 0 }
     }
+    /// Enable or disable per-primitive `PrimitiveId` attribute export (`gs_prim_export`),
+    /// promoting descriptor-table mode if user SGPRs exceed 16.
+    pub fn set_gs_prim_export(&mut self, enabled: bool) {
+        self.gs_prim_export = self.stage == Stage::Vertex && enabled;
+        self.promote_descriptor_table_if_needed();
+    }
     /// SGPRs of the attribute ring descriptor (4 when the vertex shader
-    /// has varyings, at the first user SGPR).
+    /// has varyings or exports `gs_prim_id`, at the first user SGPR).
     pub fn attr_ring_sgprs(&self) -> u8 {
-        if self.vs_params > 0 { 4 } else { 0 }
+        if self.vs_params > 0 || self.gs_prim_export { 4 } else { 0 }
     }
     /// SGPR of `gl_BaseVertex` (vertex shaders; `gl_BaseInstance` follows).
     pub fn base_vertex_sgpr(&self) -> u8 {
@@ -282,6 +299,12 @@ pub struct Binary {
     /// at the vertex shader's parameter for that location (and set
     /// `FLAT_SHADE` for flat ones).
     pub ps_inputs: Vec<(u32, atrium_gir::Interp)>,
+    /// Fragment shaders: true when the shader reads `BuiltIn::PrimitiveId`
+    /// via per-primitive attribute slot `ps_inputs.len()`.
+    pub ps_primitive_id: bool,
+    /// Vertex shaders: true when the shader exports `gs_prim_id` (`v1`)
+    /// to the attribute ring at `vs_params.len()`.
+    pub gs_prim_export: bool,
 }
 
 use atrium_gir::Stage;
@@ -330,7 +353,8 @@ pub const MAX_DESC_SAMPLERS: usize = 256;
 /// Maximum acceleration-structure descriptors in the descriptor table.
 pub const MAX_DESC_ACCEL_STRUCTS: usize = 64;
 
-fn compile_with_abi(f: &Function, o: &Options, abi: Abi) -> Result<Binary, Error> {
+/// Compile `f` using an explicit [`Abi`] (used by [`vertex_fetch`] and custom pipelines).
+pub fn compile_with_abi(f: &Function, o: &Options, abi: Abi) -> Result<Binary, Error> {
     atrium_gir::verify::verify(f).map_err(|e| Error::Internal(format!("invalid GIR: {e:?}")))?;
     if f.workgroup_bytes > 64 * 1024 {
         return Err(Error::Unsupported("more than 64 KiB of workgroup memory".into()));
@@ -346,7 +370,15 @@ fn compile_with_abi(f: &Function, o: &Options, abi: Abi) -> Result<Binary, Error
             "descriptor counts, descriptor table size (>= 8 MiB), or > 16 user SGPRs exceed limit".into(),
         ));
     }
-    if abi.vs_params > 16 || (f.stage == Stage::Fragment && f.inputs.len() > 16) {
+    let vs_location_outputs = if f.stage == Stage::Vertex {
+        f.outputs
+            .iter()
+            .filter(|o| matches!(o.kind, atrium_gir::OutputKind::Location(_)))
+            .count()
+    } else {
+        0
+    };
+    if abi.vs_params > 16 || vs_location_outputs > 16 || (f.stage == Stage::Fragment && f.inputs.len() > 16) {
         return Err(Error::Unsupported("more than 16 stage varyings".into()));
     }
     let u = atrium_gir::passes::uniformity::analyse(f);
@@ -377,7 +409,8 @@ fn compile_with_abi(f: &Function, o: &Options, abi: Abi) -> Result<Binary, Error
     let v_first = is.input_vgprs();
     let (asg, scratch_dwords) = spill::allocate(&mut is.mi, &mut is.vregs, v_first, abi.input_sgprs(), o.max_vgprs.min(256), o.max_sgprs.min(106))?;
     let code = emit::emit(&is.mi, &is.vregs, &asg);
-    let (ps_input_ena, exports) = (is.ps_input_ena, is.exports.clone());
+    let (ps_input_ena, ps_primitive_id, exports) = (is.ps_input_ena, is.ps_primitive_id, is.exports.clone());
+    let gs_prim_export = f.stage == Stage::Vertex && abi.gs_prim_export;
     let mut vs_params: Vec<u32> = f.outputs.iter().filter_map(|o| match o.kind {
         atrium_gir::OutputKind::Location(l) if f.stage == Stage::Vertex => Some(l),
         _ => None,
@@ -396,6 +429,8 @@ fn compile_with_abi(f: &Function, o: &Options, abi: Abi) -> Result<Binary, Error
         exports,
         vs_params,
         ps_inputs,
+        ps_primitive_id,
+        gs_prim_export,
     })
 }
 

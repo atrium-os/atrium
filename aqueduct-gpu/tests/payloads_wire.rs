@@ -388,4 +388,20 @@ fn bda_and_rt_payloads_roundtrip() {
         diagnostic: None,
     };
     assert_eq!(roundtrip(&handles_resp), handles_resp);
+
+    let img_view = ImageViewCreatePayload {
+        view_id: ResourceId::new(IdNamespace::IcdRuntime, 0x70),
+        image_id: ResourceId::new(IdNamespace::IcdRuntime, 0x10),
+        view_type: WireImageViewType::Cube,
+        format: 37,
+        base_mip_level: 1,
+        level_count: 3,
+        base_array_layer: 0,
+        layer_count: 6,
+    };
+    assert_eq!(roundtrip(&img_view), img_view);
+    let img_view_destroy = ImageViewDestroyPayload {
+        view_id: img_view.view_id,
+    };
+    assert_eq!(roundtrip(&img_view_destroy), img_view_destroy);
 }

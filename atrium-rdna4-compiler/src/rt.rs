@@ -36,6 +36,7 @@ const GFX12_GLOBAL_BVH_RSRC: [u32; 4] = [0, 0x8010_0000, 0xffff_ffff, 0x81ea_03f
 const RAY_FLAG_OPAQUE: u32 = 1;
 const RAY_FLAG_NO_OPAQUE: u32 = 2;
 const RAY_FLAG_TERMINATE_ON_FIRST_HIT: u32 = 4;
+const RAY_FLAG_SKIP_CLOSEST_HIT_SHADER: u32 = 8;
 
 /// Maximum inline recursion depth when `ClosestHit` issues nested `TraceRay` (e.g., shadow rays).
 const MAX_RT_INLINE_DEPTH: usize = 2;
@@ -1109,6 +1110,7 @@ struct LinkState<'p, 'r> {
     sbt_buffer_bytes: Option<u32>,
     depth: usize,
     next_rq: u32,
+    consts: HashMap<ValueId, u32>,
     _marker: std::marker::PhantomData<&'r ()>,
 }
 
@@ -1129,6 +1131,9 @@ fn max_sbt_index(offset: u32, stride: u32, buf_bytes: Option<u32>, elem_bytes: u
 impl<'p, 'r> LinkState<'p, 'r> {
     fn emit(&mut self, r: &mut Region, ty: Ty, op: Op) -> ValueId {
         let id = self.out.new_value(ty);
+        if let Op::Const(bits) = op {
+            self.consts.insert(id, bits);
+        }
         r.push(Node::Inst(Inst { result: Some(id), op }));
         id
     }
@@ -1472,7 +1477,9 @@ impl<'p, 'r> LinkState<'p, 'r> {
                             payload,
                         } => {
                             if self.depth >= MAX_RT_INLINE_DEPTH {
-                                continue;
+                                return Err(Error::Unsupported(format!(
+                                    "TraceRay recursion depth exceeds {MAX_RT_INLINE_DEPTH}"
+                                )));
                             }
                             let payload_priv = *payload_map.get(payload).ok_or_else(|| {
                                 Error::Internal(format!("TraceRay payload slot {payload} missing"))
@@ -1528,6 +1535,9 @@ impl<'p, 'r> LinkState<'p, 'r> {
                     let new_res = inst.result.map(|old| {
                         let nid = self.out.new_value(src.ty(old));
                         val_map.insert(old, nid);
+                        if let Op::Const(bits) = new_op {
+                            self.consts.insert(nid, bits);
+                        }
                         nid
                     });
                     out.push(Node::Inst(Inst { result: new_res, op: new_op }));
@@ -1988,14 +1998,22 @@ impl<'p, 'r> LinkState<'p, 'r> {
         }
 
         let mut hit_els = vec![];
-        if !self.pipeline.hit_groups.is_empty() {
+        let static_skip_closest_hit = self
+            .consts
+            .get(&ray_flags)
+            .is_some_and(|f| (f & RAY_FLAG_SKIP_CLOSEST_HIT_SHADER) != 0);
+        if !static_skip_closest_hit && !self.pipeline.hit_groups.is_empty() {
             let bary = self.emit(&mut hit_els, Ty::V(Scalar::F32, 2), Op::RayQueryGet { rq, field: RayQueryField::Barycentrics, committed: Some(c_true) });
             self.emit_void(&mut hit_els, Op::Store(Space::Private(hit_attr_priv), zero, bary));
             let (hit_id, hit_rec_off, hit_valid) =
                 self.compute_hit_record(&mut hit_els, rq, true, sbt_offset, sbt_stride);
             let mut hit_dispatch = vec![];
             self.dispatch_hit_groups(&mut hit_dispatch, hit_id, hit_rec_off, rq, ray_flags, sbt_offset, sbt_stride, origin, t_min, direction, t_max, payload_priv, hit_attr_priv)?;
-            hit_els.push(Node::If { cond: hit_valid, then: hit_dispatch, els: vec![], results: vec![] });
+            let skip_bit = self.emit(&mut hit_els, Ty::I32, Op::Const(RAY_FLAG_SKIP_CLOSEST_HIT_SHADER));
+            let masked = self.emit(&mut hit_els, Ty::I32, Op::Bin(BinOp::And, ray_flags, skip_bit));
+            let run_ch = self.emit(&mut hit_els, Ty::BOOL, Op::Cmp(CmpOp::IEq, masked, zero));
+            let run_hit = self.emit(&mut hit_els, Ty::BOOL, Op::Bin(BinOp::And, hit_valid, run_ch));
+            hit_els.push(Node::If { cond: run_hit, then: hit_dispatch, els: vec![], results: vec![] });
         }
 
         out.push(Node::If { cond: is_miss, then: miss_then, els: hit_els, results: vec![] });
@@ -2255,6 +2273,7 @@ pub fn link_rt_uber_gir_with_bounds(
         sbt_buffer_bytes,
         depth: 0,
         next_rq: 0,
+        consts: HashMap::new(),
         _marker: std::marker::PhantomData,
     };
 

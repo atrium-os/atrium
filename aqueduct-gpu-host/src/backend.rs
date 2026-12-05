@@ -395,6 +395,17 @@ pub trait Backend: Send + Sync {
         self.image_create_checked(id, req.width, req.height)
     }
 
+    /// Create an image view over an existing image (`OP_GPU_IMAGE_VIEW_CREATE`).
+    fn image_view_create(
+        &self,
+        _req: &aqueduct_gpu::payloads::ImageViewCreatePayload,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Destroy an image view (`OP_GPU_IMAGE_VIEW_DESTROY`). Default no-op.
+    fn image_view_destroyed(&self, _view_id: ResourceId) {}
+
     /// Register a sampler with validation on checked / full-graphics backends.
     fn sampler_create_checked(
         &self,

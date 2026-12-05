@@ -65,6 +65,10 @@ pub(crate) struct Isel<'a> {
     written: HashSet<Space>,
     /// Fragment: `SPI_PS_INPUT_ENA` for the inputs the shader reads.
     pub ps_input_ena: u32,
+    /// Fragment: reads `BuiltIn::PrimitiveId` via per-primitive attribute.
+    pub ps_primitive_id: bool,
+    /// Fragment: VGPR holding loaded `PrimitiveId` (when `ps_primitive_id`).
+    prim_id_reg: Option<VR>,
     /// Graphics: (target, component mask) of each export at the end.
     pub exports: Vec<(u8, u8)>,
     /// Graphics: the registers holding each output's last exported value.
@@ -326,9 +330,13 @@ impl<'a> Isel<'a> {
         }
         let has_demote = region_any(&f.body, &|op| matches!(op, Op::Discard | Op::Demote));
         let needs_wqm = f.stage == Stage::Fragment
-            && region_any(&f.body, &|op| matches!(op, Op::Deriv(..) | Op::ImageSample { .. }));
+            && region_any(&f.body, &|op| matches!(op, Op::Deriv(..) | Op::ImageSample { .. } | Op::ImageSampleBias { .. }));
+        let ps_primitive_id = f.stage == Stage::Fragment
+            && region_any(&f.body, &|op| matches!(op, Op::Builtin(Builtin::PrimitiveId)));
         Isel {
             ps_input_ena,
+            ps_primitive_id,
+            prim_id_reg: None,
             exports: vec![],
             exp_regs: vec![],
             in_regs: vec![],
@@ -723,6 +731,66 @@ impl<'a> Isel<'a> {
             .get(&idx)
             .map(|&vr| O::R(vr, 0))
             .ok_or_else(|| Error::Internal(format!("sampler {sampler:?} descriptor not preloaded")))
+    }
+
+    fn pack_vaddr(&mut self, args: &[O]) -> O {
+        let va = self.vreg(Class::V, args.len() as u8);
+        for (i, &arg) in args.iter().enumerate() {
+            self.valu("V_MOV_B32", O::R(va, i as u8), vec![arg], 0);
+        }
+        O::R(va, 0)
+    }
+
+    fn sample_coord_dim(&mut self, coord: ValueId, dim: ImageDim) -> Result<(Vec<O>, u8), Error> {
+        let needed = match dim {
+            ImageDim::Dim1D => 1,
+            ImageDim::Dim2D => 2,
+            ImageDim::Dim3D | ImageDim::Dim2DArray | ImageDim::Cube => 3,
+        };
+        let coord_ty = self.ty(coord);
+        if coord_ty.scalar() != atrium_gir::Scalar::F32 || coord_ty.comps() < needed {
+            return Err(Error::Internal(format!(
+                "sample coordinate {coord} has type {coord_ty} (< {needed} f32 components for {dim:?})"
+            )));
+        }
+        match dim {
+            ImageDim::Dim1D => Ok((vec![self.src(coord, 0)?], 0)),
+            ImageDim::Dim2D => Ok((vec![self.src(coord, 0)?, self.src(coord, 1)?], 1)),
+            ImageDim::Dim3D => Ok((vec![self.src(coord, 0)?, self.src(coord, 1)?, self.src(coord, 2)?], 2)),
+            ImageDim::Dim2DArray => Ok((vec![self.src(coord, 0)?, self.src(coord, 1)?, self.src(coord, 2)?], 5)),
+            ImageDim::Cube => {
+                // Move x/y/z into VGPRs so V_CUBE* never hits the VOP3 constant-bus limit.
+                let mut xyz = [O::Imm(0); 3];
+                for (i, slot) in xyz.iter_mut().enumerate() {
+                    let s = self.src(coord, i as u8)?;
+                    let vr = O::R(self.vreg(Class::V, 1), 0);
+                    self.valu("V_MOV_B32", vr, vec![s], 0);
+                    *slot = vr;
+                }
+                let [rx, ry, rz] = xyz;
+                let sc = O::R(self.vreg(Class::V, 1), 0);
+                let tc = O::R(self.vreg(Class::V, 1), 0);
+                let ma = O::R(self.vreg(Class::V, 1), 0);
+                let face = O::R(self.vreg(Class::V, 1), 0);
+                self.valu("V_CUBESC_F32", sc, vec![rx, ry, rz], 0);
+                self.valu("V_CUBETC_F32", tc, vec![rx, ry, rz], 0);
+                self.valu("V_CUBEMA_F32", ma, vec![rx, ry, rz], 0);
+                self.valu("V_CUBEID_F32", face, vec![rx, ry, rz], 0);
+
+                let abs_ma = O::R(self.vreg(Class::V, 1), 0);
+                let rcp_ma = O::R(self.vreg(Class::V, 1), 0);
+                let c15 = O::R(self.vreg(Class::V, 1), 0);
+                let u = O::R(self.vreg(Class::V, 1), 0);
+                let v = O::R(self.vreg(Class::V, 1), 0);
+                self.valu("V_AND_B32", abs_ma, vec![O::Imm(0x7fff_ffff), ma], 0);
+                self.valu("V_RCP_F32", rcp_ma, vec![abs_ma], 0);
+                // GFX12 DIM=3 (SQ_RSRC_IMG_CUBE) maps [1.0, 2.0] face coords via sc/|2*ma| + 1.5.
+                self.valu("V_MOV_B32", c15, vec![O::Imm(1.5f32.to_bits())], 0);
+                self.valu("V_FMA_F32", u, vec![sc, rcp_ma, c15], 0);
+                self.valu("V_FMA_F32", v, vec![tc, rcp_ma, c15], 0);
+                Ok((vec![u, v, face], 3))
+            }
+        }
     }
 
     pub(crate) fn accel_rsrc(&self, accel: (u32, u32)) -> Result<O, Error> {
@@ -1262,48 +1330,101 @@ impl<'a> Isel<'a> {
                     }
                 }
             }
-            Op::ImageSample { image, sampler, coord } => {
+            Op::ImageSample { image, sampler, coord, dim } => {
                 let rsrc = self.image_rsrc(*image)?;
                 let samp = self.sampler_rsrc(*sampler)?;
-                let n = self.ty(*coord).comps() as u8;
-                let dim = if n == 1 { 0 } else if n == 2 { 1 } else { 2 };
-                let vaddr = self.vgroup(*coord)?;
+                let (coords, hw_dim) = self.sample_coord_dim(*coord, *dim)?;
+                let vaddr = self.pack_vaddr(&coords);
                 let vdst = O::R(self.def_v(res.unwrap()), 0);
+                let name = if self.f.stage == Stage::Fragment { "IMAGE_SAMPLE" } else { "IMAGE_SAMPLE_LZ" };
                 self.mi.push(MI::Sample {
-                    name: "IMAGE_SAMPLE",
+                    name,
                     vdst,
                     vaddr,
                     rsrc,
                     samp,
-                    dim,
+                    dim: hw_dim,
                     dmask: 0xf,
                     unorm: false,
-                    addr_count: n,
+                    addr_count: coords.len() as u8,
                 });
             }
-            Op::ImageSampleLod { image, sampler, coord, lod } => {
+            Op::ImageSampleBias { image, sampler, coord, bias, dim } => {
                 let rsrc = self.image_rsrc(*image)?;
                 let samp = self.sampler_rsrc(*sampler)?;
-                let n = self.ty(*coord).comps() as u8;
-                let dim = if n == 1 { 0 } else if n == 2 { 1 } else { 2 };
-                let vaddr = self.vreg(Class::V, n + 1);
-                for c in 0..n {
-                    let s = self.src(*coord, c)?;
-                    self.valu("V_MOV_B32", O::R(vaddr, c), vec![s], 0);
-                }
+                let (coords, hw_dim) = self.sample_coord_dim(*coord, *dim)?;
+                let b = self.src(*bias, 0)?;
+                let (name, args) = if self.f.stage == Stage::Fragment {
+                    let mut a = Vec::with_capacity(1 + coords.len());
+                    a.push(b);
+                    a.extend(coords);
+                    ("IMAGE_SAMPLE_B", a)
+                } else {
+                    let mut a = coords;
+                    a.push(b);
+                    ("IMAGE_SAMPLE_L", a)
+                };
+                let vaddr = self.pack_vaddr(&args);
+                let vdst = O::R(self.def_v(res.unwrap()), 0);
+                self.mi.push(MI::Sample {
+                    name,
+                    vdst,
+                    vaddr,
+                    rsrc,
+                    samp,
+                    dim: hw_dim,
+                    dmask: 0xf,
+                    unorm: false,
+                    addr_count: args.len() as u8,
+                });
+            }
+            Op::ImageSampleLod { image, sampler, coord, lod, dim } => {
+                let rsrc = self.image_rsrc(*image)?;
+                let samp = self.sampler_rsrc(*sampler)?;
+                let (coords, hw_dim) = self.sample_coord_dim(*coord, *dim)?;
                 let ls = self.src(*lod, 0)?;
-                self.valu("V_MOV_B32", O::R(vaddr, n), vec![ls], 0);
+                let mut args = coords;
+                args.push(ls);
+                let vaddr = self.pack_vaddr(&args);
                 let vdst = O::R(self.def_v(res.unwrap()), 0);
                 self.mi.push(MI::Sample {
                     name: "IMAGE_SAMPLE_L",
                     vdst,
-                    vaddr: O::R(vaddr, 0),
+                    vaddr,
                     rsrc,
                     samp,
-                    dim,
+                    dim: hw_dim,
                     dmask: 0xf,
                     unorm: false,
-                    addr_count: n + 1,
+                    addr_count: args.len() as u8,
+                });
+            }
+            Op::ImageSampleDref { image, sampler, coord, dref, lod, dim } => {
+                let rsrc = self.image_rsrc(*image)?;
+                let samp = self.sampler_rsrc(*sampler)?;
+                let (coords, hw_dim) = self.sample_coord_dim(*coord, *dim)?;
+                let d = self.src(*dref, 0)?;
+                let mut args = Vec::with_capacity(2 + coords.len());
+                args.push(d);
+                args.extend(coords);
+                let name = if let Some(l) = lod {
+                    args.push(self.src(*l, 0)?);
+                    "IMAGE_SAMPLE_C_L"
+                } else {
+                    "IMAGE_SAMPLE_C_LZ"
+                };
+                let vaddr = self.pack_vaddr(&args);
+                let vdst = O::R(self.def_v(res.unwrap()), 0);
+                self.mi.push(MI::Sample {
+                    name,
+                    vdst,
+                    vaddr,
+                    rsrc,
+                    samp,
+                    dim: hw_dim,
+                    dmask: 0x1,
+                    unorm: false,
+                    addr_count: args.len() as u8,
                 });
             }
             Op::ImageLoad { image, coord, lod } => {
@@ -1357,28 +1478,96 @@ impl<'a> Isel<'a> {
                 self.mask_fragment_side_effect_end(save);
             }
             Op::ImageQuerySize { image, lod } => {
-                let rsrc = self.image_rsrc(*image)?;
-                let lod_v = match lod {
-                    Some(l) => self.in_vgpr(*l)?,
-                    None => {
-                        let z = self.vreg(Class::V, 1);
-                        self.valu("V_MOV_B32", O::R(z, 0), vec![O::Imm(0)], 0);
-                        O::R(z, 0)
-                    }
+                let O::R(rsrc_vr, _) = self.image_rsrc(*image)? else {
+                    return Err(Error::Internal("image_rsrc did not return a register".into()));
                 };
-                let tmp = self.vreg(Class::V, 4);
-                self.mi.push(MI::Image {
-                    name: "IMAGE_GET_RESINFO",
-                    vdst: Some(O::R(tmp, 0)),
-                    vaddr: lod_v,
-                    rsrc,
-                    data: None,
-                    dim: 1,
-                    dmask: 0xf,
-                    r128: false,
-                    addr_count: 1,
-                });
-                self.map.insert(res.unwrap(), (tmp, 0));
+                let word1 = O::R(rsrc_vr, 1);
+                let word2 = O::R(rsrc_vr, 2);
+                // GFX12 SQ_IMG_RSRC:
+                // - WORD1[29:25] = BASE_LEVEL
+                // - WIDTH-1 = WORD1[31:30] | (WORD2[13:0] << 2)
+                // - HEIGHT-1 = WORD2[29:14]
+                // - WORD3[31:28] = TYPE (10 = 3D, 13 = 2D_ARRAY)
+                // - WORD4[13:0] = DEPTH-1 (depth for 3D, array_layers for 2DArray)
+                let s = |me: &mut Self| O::R(me.vreg(Class::S, 1), 0);
+                let (base_level, w_lo, w_hi, w_m1, w_base) = (s(self), s(self), s(self), s(self), s(self));
+                self.salu("S_BFE_U32", base_level, vec![word1, O::Imm(0x5_0019)]);
+                self.salu("S_BFE_U32", w_lo, vec![word1, O::Imm(0x2_001e)]);
+                self.salu("S_BFE_U32", w_hi, vec![word2, O::Imm(0xe_0000)]);
+                self.salu("S_LSHL_B32", w_hi, vec![w_hi, O::Imm(2)]);
+                self.salu("S_OR_B32", w_m1, vec![w_hi, w_lo]);
+                self.salu("S_ADD_CO_U32", w_base, vec![w_m1, O::Imm(1)]);
+
+                let (h_m1, h_base) = (s(self), s(self));
+                self.salu("S_BFE_U32", h_m1, vec![word2, O::Imm(0x10_000e)]);
+                self.salu("S_ADD_CO_U32", h_base, vec![h_m1, O::Imm(1)]);
+
+                let out_id = res.unwrap();
+                let comps = self.ty(out_id).comps();
+                let dst = self.def_v(out_id);
+                if let Some(l) = lod {
+                    let lod_in = self.in_vgpr(*l)?;
+                    let lod_clamped = O::R(self.vreg(Class::V, 1), 0);
+                    let lod_sum = O::R(self.vreg(Class::V, 1), 0);
+                    let lod_v = O::R(self.vreg(Class::V, 1), 0);
+                    // Clamp input lod first so lod_in + base_level cannot wrap u32, then clamp total to 31.
+                    self.valu("V_MIN_U32", lod_clamped, vec![O::Imm(31), lod_in], 0);
+                    self.valu("V_ADD_NC_U32", lod_sum, vec![lod_clamped, base_level], 0);
+                    self.valu("V_MIN_U32", lod_v, vec![O::Imm(31), lod_sum], 0);
+                    for (idx, base_s) in [(0usize, w_base), (1usize, h_base)] {
+                        if idx < comps {
+                            let sh = O::R(self.vreg(Class::V, 1), 0);
+                            self.valu("V_LSHRREV_B32", sh, vec![lod_v, base_s], 0);
+                            self.valu("V_MAX_U32", O::R(dst, idx as u8), vec![O::Imm(1), sh], 0);
+                        }
+                    }
+                    if comps >= 3 {
+                        let word3 = O::R(rsrc_vr, 3);
+                        let word4 = O::R(rsrc_vr, 4);
+                        let (depth_m1, depth_base, rsrc_type, tmp, is_3d_mask) =
+                            (s(self), s(self), s(self), s(self), s(self));
+                        self.salu("S_BFE_U32", depth_m1, vec![word4, O::Imm(0xe_0000)]);
+                        self.salu("S_ADD_CO_U32", depth_base, vec![depth_m1, O::Imm(1)]);
+                        self.salu("S_BFE_U32", rsrc_type, vec![word3, O::Imm(0x4_001c)]);
+                        // SCC = 0 iff SQ_RSRC_IMG_3D (10), where depth scales with mip level.
+                        self.salu("S_XOR_B32", tmp, vec![rsrc_type, O::Imm(10)]);
+                        self.salu("S_CSELECT_B32", is_3d_mask, vec![O::Imm(0), O::Imm(u32::MAX)]);
+                        let sh_d = O::R(self.vreg(Class::V, 1), 0);
+                        let max_d = O::R(self.vreg(Class::V, 1), 0);
+                        let depth_v = O::R(self.vreg(Class::V, 1), 0);
+                        self.valu("V_LSHRREV_B32", sh_d, vec![lod_v, depth_base], 0);
+                        self.valu("V_MAX_U32", max_d, vec![O::Imm(1), sh_d], 0);
+                        self.valu("V_MOV_B32", depth_v, vec![depth_base], 0);
+                        self.valu("V_CNDMASK_B32", O::R(dst, 2), vec![depth_v, max_d, is_3d_mask], 0);
+                    }
+                } else {
+                    for (idx, base_s) in [(0usize, w_base), (1usize, h_base)] {
+                        if idx < comps {
+                            let (sh, clamped) = (s(self), s(self));
+                            self.salu("S_LSHR_B32", sh, vec![base_s, base_level]);
+                            self.salu("S_MAX_U32", clamped, vec![O::Imm(1), sh]);
+                            self.valu("V_MOV_B32", O::R(dst, idx as u8), vec![clamped], 0);
+                        }
+                    }
+                    if comps >= 3 {
+                        let word3 = O::R(rsrc_vr, 3);
+                        let word4 = O::R(rsrc_vr, 4);
+                        let (depth_m1, depth_base, rsrc_type, d_sh, d_clamped, tmp, d_out) =
+                            (s(self), s(self), s(self), s(self), s(self), s(self), s(self));
+                        self.salu("S_BFE_U32", depth_m1, vec![word4, O::Imm(0xe_0000)]);
+                        self.salu("S_ADD_CO_U32", depth_base, vec![depth_m1, O::Imm(1)]);
+                        self.salu("S_BFE_U32", rsrc_type, vec![word3, O::Imm(0x4_001c)]);
+                        self.salu("S_LSHR_B32", d_sh, vec![depth_base, base_level]);
+                        self.salu("S_MAX_U32", d_clamped, vec![O::Imm(1), d_sh]);
+                        // SCC = 0 iff SQ_RSRC_IMG_3D (10), where depth scales with base_level.
+                        self.salu("S_XOR_B32", tmp, vec![rsrc_type, O::Imm(10)]);
+                        self.salu("S_CSELECT_B32", d_out, vec![depth_base, d_clamped]);
+                        self.valu("V_MOV_B32", O::R(dst, 2), vec![d_out], 0);
+                    }
+                }
+                for idx in 3..comps {
+                    self.valu("V_MOV_B32", O::R(dst, idx as u8), vec![O::Imm(1)], 0);
+                }
             }
             Op::RayQueryInitialize {
                 rq,
@@ -1884,6 +2073,12 @@ impl<'a> Isel<'a> {
                 let d = O::R(self.def_v(r), 0);
                 self.valu("V_CNDMASK_B32", d, vec![O::Imm(0), O::Imm(1), c], 0);
             }
+            Builtin::PrimitiveId => {
+                need(Stage::Fragment)?;
+                let pr = self.prim_id_reg.ok_or_else(|| Error::Internal("PrimitiveId not loaded".into()))?;
+                let d = O::R(self.def_v(r), 0);
+                self.valu("V_MOV_B32", d, vec![O::R(pr, 0)], 0);
+            }
             _ => return unsup(format!("{b:?}")),
         }
         Ok(())
@@ -2336,7 +2531,6 @@ impl<'a> Isel<'a> {
     /// control flow): `ds_param_load` per component, then interpolation
     /// at the pixel centre, or the provoking vertex's value for flat ones.
     fn ps_inputs(&mut self) -> Result<(), Error> {
-        let f = self.f;
         // Loads and quad shuffles need helper lanes even when the source pixel
         // is uncovered. Restore exact coverage before running the shader body
         // unless the body itself requires whole-quad mode.
@@ -2348,6 +2542,13 @@ impl<'a> Isel<'a> {
         } else {
             None
         };
+        let f = self.f;
+        if f.inputs.len() > 16 {
+            return Err(Error::Unsupported(format!(
+                "more than 16 fragment inputs ({})",
+                f.inputs.len()
+            )));
+        }
         let mask = O::PS(self.abi.user_base() + self.abi.user_sgprs());
         self.salu("S_MOV_B32", O::PS(M0), vec![mask]);
         let mut raw = vec![];
@@ -2363,6 +2564,13 @@ impl<'a> Isel<'a> {
             }
             raw.push(ps);
         }
+        let prim_raw = if self.ps_primitive_id {
+            let p = O::R(self.vreg(Class::V, 1), 0);
+            self.mi.push(MI::ParamLoad { vdst: p, attr: f.inputs.len() as u8, chan: 0 });
+            Some(p)
+        } else {
+            None
+        };
         self.mi.push(MI::Sopp { name: "S_WAIT_EXPCNT", imm: 0 });
         for (i, inp) in f.inputs.iter().enumerate() {
             let r = self.in_regs[i];
@@ -2383,6 +2591,11 @@ impl<'a> Isel<'a> {
                     None => self.mi.push(MI::MovDpp { vdst: d, src: p, ctrl: 0 }),
                 }
             }
+        }
+        if let Some(p) = prim_raw {
+            let pr = self.vreg(Class::V, 1);
+            self.mi.push(MI::MovDpp { vdst: O::R(pr, 0), src: p, ctrl: 0 });
+            self.prim_id_reg = Some(pr);
         }
         if let Some(cov) = local_coverage {
             self.salu("S_MOV_B32", O::Exec, vec![cov]);
@@ -2439,7 +2652,7 @@ impl<'a> Isel<'a> {
                 self.salu("S_MOV_B32", O::R(cov, 0), vec![O::Exec]);
                 self.salu("S_WQM_B32", O::Exec, vec![O::R(cov, 0)]);
             }
-            if !f.inputs.is_empty() {
+            if !f.inputs.is_empty() || self.ps_primitive_id {
                 self.ps_inputs()?;
             }
         }
@@ -2473,6 +2686,27 @@ impl<'a> Isel<'a> {
             let l_np = self.label();
             self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_np });
             self.mi.push(MI::Export { tgt: TGT_PRIM, src: [Some(O::PV(0)), None, None, None], done: true });
+            if self.abi.gs_prim_export {
+                // GFX12 GS_VGPR_COMP_CNT=1 delivers gs_prim_id in v1 for primitive lanes.
+                let prim_data = self.vreg(Class::V, 4);
+                self.valu("V_MOV_B32", O::R(prim_data, 0), vec![O::PV(1)], 0);
+                for comp in 1..4u8 {
+                    self.valu("V_MOV_B32", O::R(prim_data, comp), vec![O::Imm(0)], 0);
+                }
+                let (w, so) = (s(self), s(self));
+                self.salu("S_BFE_U32", w, vec![O::PS(3), O::Imm(0x40018)]);
+                self.salu("S_BFE_U32", so, vec![O::PS(5), O::Imm(0xf0000)]);
+                self.salu("S_LSHL_B32", so, vec![so, O::Imm(9)]);
+                let vi = O::R(self.vreg(Class::V, 1), 0);
+                self.valu("V_MAD_U32_U24", vi, vec![w, O::Imm(32), lane], 0);
+                self.mi.push(MI::BufStore {
+                    data: O::R(prim_data, 0),
+                    vindex: vi,
+                    rsrc: self.abi.user_base(),
+                    soff: so,
+                    ioff: 16 * u32::from(self.abi.vs_params),
+                });
+            }
             self.mi.push(MI::Label(l_np));
             // The vertex lanes. EXEC back to every lane first: a v_cmp only
             // writes the active lanes of its mask.
@@ -2591,6 +2825,31 @@ impl<'a> Isel<'a> {
                                 for c in 0..out_comps.min(load_w) {
                                     self.valu("V_MOV_B32", O::R(dest, c), vec![O::R(raw, c)], 0);
                                 }
+                            }
+                        }
+                        VertexFormat::A2b10g10r10Unorm => {
+                            let packed = O::R(self.vreg(Class::V, 1), 0);
+                            self.mi.push(MI::Global {
+                                name: "GLOBAL_LOAD_B32",
+                                vdst: Some(packed),
+                                vaddr,
+                                saddr,
+                                data: None,
+                                ioff,
+                                th: 0,
+                                scope: 0,
+                            });
+                            let specs = [
+                                (0u32, 10u32, (1.0f32 / 1023.0f32).to_bits()),
+                                (10, 10, (1.0f32 / 1023.0f32).to_bits()),
+                                (20, 10, (1.0f32 / 1023.0f32).to_bits()),
+                                (30, 2, (1.0f32 / 3.0f32).to_bits()),
+                            ];
+                            for (c, (off, width, scale)) in specs.into_iter().take(out_comps.min(4) as usize).enumerate() {
+                                let fld = O::R(self.vreg(Class::V, 1), 0);
+                                self.valu("V_BFE_U32", fld, vec![packed, O::Imm(off), O::Imm(width)], 0);
+                                self.valu("V_CVT_F32_U32", O::R(dest, c as u8), vec![fld], 0);
+                                self.valu("V_MUL_F32", O::R(dest, c as u8), vec![O::R(dest, c as u8), O::Imm(scale)], 0);
                             }
                         }
                         VertexFormat::R8G8B8A8Unorm => {
@@ -2721,5 +2980,42 @@ impl<'a> Isel<'a> {
         self.mi.push(MI::Label(l_end));
         self.mi.push(MI::Endpgm);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use atrium_gir::{Function, Inst, Node, Op, Scalar, Stage, Ty};
+
+    #[test]
+    fn sample_coord_dim_rejects_short_coordinate_vector() {
+        let mut f = Function {
+            name: "short_coord".into(),
+            stage: Stage::Compute,
+            inputs: vec![],
+            outputs: vec![],
+            local_size: [1, 1, 1],
+            types: vec![],
+            privates: vec![],
+            workgroup_bytes: 0,
+            buffers: vec![],
+            push_bytes: 0,
+            body: vec![],
+        };
+        let c = f.new_value(Ty::F32);
+        let uv = f.new_value(Ty::V(Scalar::F32, 2));
+        f.body.push(Node::Inst(Inst { result: Some(c), op: Op::Const(0.5f32.to_bits()) }));
+        f.body.push(Node::Inst(Inst { result: Some(uv), op: Op::Construct(vec![c, c]) }));
+        f.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+        let u = atrium_gir::passes::uniformity::analyse(&f);
+        let abi = Abi::for_function(&f);
+        let mut isel = Isel::new(&f, &u, &abi);
+
+        assert!(isel.sample_coord_dim(c, ImageDim::Dim2D).is_err());
+        assert!(isel.sample_coord_dim(uv, ImageDim::Dim2DArray).is_err());
+        assert!(isel.sample_coord_dim(uv, ImageDim::Cube).is_err());
+        assert!(isel.sample_coord_dim(uv, ImageDim::Dim3D).is_err());
     }
 }

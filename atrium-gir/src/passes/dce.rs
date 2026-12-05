@@ -104,7 +104,9 @@ fn sweep(r: &mut Region, uses: &HashMap<ValueId, usize>) -> bool {
                             | Op::Subgroup(..)
                             | Op::Deriv(..)
                             | Op::ImageSample { .. }
+                            | Op::ImageSampleBias { .. }
                             | Op::ImageSampleLod { .. }
+                            | Op::ImageSampleDref { .. }
                             | Op::ImageLoad { .. }
                             | Op::RayQueryGet { .. }
                     ))
@@ -201,7 +203,9 @@ fn mark(r: &Region, live: &mut std::collections::HashSet<ValueId>, ifs: &mut Vec
                             | Op::Subgroup(..)
                             | Op::Deriv(..)
                             | Op::ImageSample { .. }
+                            | Op::ImageSampleBias { .. }
                             | Op::ImageSampleLod { .. }
+                            | Op::ImageSampleDref { .. }
                             | Op::ImageLoad { .. }
                             | Op::RayQueryGet { .. }
                     ) => {

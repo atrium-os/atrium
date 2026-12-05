@@ -423,11 +423,88 @@ impl QuantizedBvh8BoxNode {
         })
     }
 
+    /// Recompute `origin`, shared axis exponents, and 12-bit quantized child
+    /// bounding boxes in place from updated child AABBs `[(min, max)]`,
+    /// preserving node pointers, masks, types, and ranges.
+    ///
+    /// Returns the union `(min, max)` of all children.
+    pub fn refit_bounds(
+        &mut self,
+        child_aabbs: &[([f32; 3], [f32; 3])],
+    ) -> Result<([f32; 3], [f32; 3]), RtError> {
+        let count = usize::from(self.child_count);
+        if count == 0 || count > 8 {
+            return Err(RtError::OutOfBounds {
+                what: "QuantizedBvh8BoxNode.child_count",
+                value: u64::from(self.child_count),
+                max: 8,
+            });
+        }
+        if child_aabbs.len() != count {
+            return Err(RtError::InvalidLength {
+                what: "QuantizedBvh8BoxNode::refit_bounds child_aabbs",
+                expected: count,
+                got: child_aabbs.len(),
+            });
+        }
+
+        let mut pmin = [f32::INFINITY; 3];
+        let mut pmax = [f32::NEG_INFINITY; 3];
+        for (i, &(cmin, cmax)) in child_aabbs.iter().enumerate() {
+            let range = self.child_infos[i].node_range;
+            if range == 0 || range > 15 {
+                return Err(RtError::OutOfBounds {
+                    what: "ChildInfo.node_range",
+                    value: u64::from(range),
+                    max: 15,
+                });
+            }
+            for a in 0..3 {
+                if !cmin[a].is_finite() || !cmax[a].is_finite() {
+                    return Err(RtError::InvalidEncoding {
+                        what: "non-finite child AABB coordinate",
+                        raw: cmin[a].to_bits(),
+                    });
+                }
+                if cmin[a] > cmax[a] {
+                    return Err(RtError::InvalidEncoding {
+                        what: "inverted child AABB",
+                        raw: cmin[a].to_bits(),
+                    });
+                }
+                pmin[a] = pmin[a].min(cmin[a]);
+                pmax[a] = pmax[a].max(cmax[a]);
+            }
+        }
+
+        let x_exponent = conservative_axis_exponent(pmin[0], pmax[0])?;
+        let y_exponent = conservative_axis_exponent(pmin[1], pmax[1])?;
+        let z_exponent = conservative_axis_exponent(pmin[2], pmax[2])?;
+
+        for (i, &(cmin, cmax)) in child_aabbs.iter().enumerate() {
+            let (min_x, max_x) = quantize_axis_interval(pmin[0], x_exponent, cmin[0], cmax[0]);
+            let (min_y, max_y) = quantize_axis_interval(pmin[1], y_exponent, cmin[1], cmax[1]);
+            let (min_z, max_z) = quantize_axis_interval(pmin[2], z_exponent, cmin[2], cmax[2]);
+            self.child_infos[i].min_x = min_x;
+            self.child_infos[i].min_y = min_y;
+            self.child_infos[i].min_z = min_z;
+            self.child_infos[i].max_x = max_x;
+            self.child_infos[i].max_y = max_y;
+            self.child_infos[i].max_z = max_z;
+        }
+
+        self.origin = pmin;
+        self.x_exponent = x_exponent;
+        self.y_exponent = y_exponent;
+        self.z_exponent = z_exponent;
+        Ok((pmin, pmax))
+    }
+
     /// Dequantize child `idx`'s world/object-space AABB `(min, max)`.
     /// Returns `None` if `idx >= 8` or the child slot is empty.
     pub fn dequantize_child_aabb(&self, idx: usize) -> Option<([f32; 3], [f32; 3])> {
         let info = self.child_infos.get(idx)?;
-        if !info.is_valid() {
+        if info.node_range == 0 {
             return None;
         }
         let sx = f32::from_bits(u32::from(self.x_exponent) << 23) / 4096.0;
@@ -451,7 +528,7 @@ impl QuantizedBvh8BoxNode {
     /// preceding sibling in the same pool.
     pub fn child_node_ptr(&self, idx: usize) -> Option<u32> {
         let target = self.child_infos.get(idx)?;
-        if !target.is_valid() {
+        if target.node_range == 0 {
             return None;
         }
         let target_ty = NodeType::from_raw(target.node_type)?;
@@ -459,7 +536,7 @@ impl QuantizedBvh8BoxNode {
 
         let mut offset_128b: u32 = 0;
         for slot in &self.child_infos[..idx] {
-            if !slot.is_valid() {
+            if slot.node_range == 0 {
                 continue;
             }
             let ty = NodeType::from_raw(slot.node_type)?;
@@ -512,7 +589,7 @@ impl QuantizedBvh8BoxNode {
             let base = 8 + i * 3;
             *c = ChildInfo::unpack([dw[base], dw[base + 1], dw[base + 2]]);
         }
-        let child_count = if child_infos[0].is_valid() {
+        let child_count = if child_infos[0].node_range > 0 {
             (((dw[6] >> 28) & 0xf) as u8) + 1
         } else {
             0

@@ -7,16 +7,17 @@
 #![cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
 
 use aqueduct_gpu::frame::{
-    BuildAsEntry, CopyBufferCmd, DescriptorWrite, IndexType as WireIndexType, MAX_COPY_REGIONS,
+    BuildAsEntry, CopyBufferCmd, CopyImageCmd, DescriptorWrite, IndexType as WireIndexType,
+    MAX_COPY_REGIONS,
 };
 use aqueduct_gpu::payloads::{
-    AccelerationStructureKind, AsBuildSizesPayload, AsBuildSizesResponse,
-    RtPipelineCreatePayload, SamplerCreatePayload,
+    AccelerationStructureKind, AsBuildSizesPayload, AsBuildSizesResponse, ImageCreatePayload,
+    RtPipelineCreatePayload, SamplerCreatePayload, WireImageViewType,
 };
 use aqueduct_gpu::{
     Tier2BlendFactor, Tier2BlendOp, Tier2BlendState, Tier2CompareOp, Tier2CullMode,
-    Tier2DepthState, Tier2FrontFace, Tier2PipelineStateBlob, Tier2PrimitiveTopology,
-    Tier2StencilOp, Tier2StencilOpState, VertexFormat as WireVertexFormat,
+    Tier2DepthState, Tier2FrontFace, Tier2PipelineStateBlob, Tier2PolygonMode,
+    Tier2PrimitiveTopology, Tier2StencilOp, Tier2StencilOpState, VertexFormat as WireVertexFormat,
 };
 use atrium_gir::build::build as gir_build;
 use atrium_gir::passes::optimize as gir_optimize;
@@ -24,20 +25,24 @@ use atrium_gir::{Function, Interp, Node, Op, Stage};
 use atrium_rdna4_cmd::descriptors::{
     build_image_descriptor, build_sampler_descriptor, bvh_rsrc_descriptor,
     DescriptorTableBuilder, DescriptorTableLayout, ImageDescParams, ImageFormat as CmdImageFormat,
-    ImageUsage, SamplerAddressMode, SamplerDescParams, SamplerFilter, SamplerMipmapMode,
+    ImageUsage, ImageViewType, SamplerAddressMode, SamplerDescParams, SamplerFilter,
+    SamplerMipmapMode, IMAGE_ALIGN_BYTES, MAX_ARRAY_LAYERS, MAX_MIP_LEVELS,
 };
 use atrium_rdna4_cmd::graphics::{
     BlendAttachmentState, BlendFactor, BlendOp, ColorFormat, CompareOp, CullMode, DepthBiasState,
     DepthStencilFormat, DepthStencilState, FrontFace, GraphicsPipelineState, IndexType,
-    PrimitiveTopology, RasterizerState, StencilFaceState, StencilOp, VaryingDesc, VaryingInterp,
+    PolygonMode, PrimitiveTopology, RasterizerState, StencilFaceState, StencilOp, VaryingDesc,
+    VaryingInterp, COLOR_PITCH,
 };
 use atrium_rdna4_compiler::{
     compile_rt_uber_kernel_with_bounds, rt::RtHitGroup, rt::RtPipelineDesc, rt::RtSbtConfig,
     vertex_fetch, Abi, Binary, Options as CompilerOptions,
 };
 use atrium_rdna4_rt::{
-    build_blas, build_tlas, BuildOptions, BuildQuality, BuiltBvh, InstanceInput, TriangleInput,
-    ACCEL_HEADER_BYTES, INVALID_NODE, MAX_INSTANCES, MAX_PRIMITIVES, NODE_ALIGN_BYTES,
+    build_blas, build_tlas, refit_blas_geometries, refit_tlas, AccelStructHeader,
+    AccelStructKind as RtAccelKind, BlasGeometryInput, BuildOptions, BuildQuality, BuiltBvh,
+    InstanceInput, TriangleInput, ACCEL_HEADER_BYTES, INVALID_NODE, MAX_INSTANCES,
+    MAX_PRIMITIVES, NODE_ALIGN_BYTES,
 };
 use atrium_spv_frontend::{translate_with_options, Options as SpvOptions};
 use std::collections::HashMap;
@@ -45,6 +50,8 @@ use std::collections::HashMap;
 pub(crate) const RT_HANDLE_SIZE: u32 = 32;
 pub(crate) const MAX_RT_STAGES: usize = 256;
 pub(crate) const MAX_RT_GROUPS: usize = 256;
+pub(crate) const MAX_IMAGE_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const IMAGE_PAGE_SIZE: u64 = 4096;
 
 /// Classified Vulkan image format metadata for RDNA4 direct graphics/compute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +68,7 @@ pub(crate) enum DirectImageKind {
     },
     DepthStencil {
         db_format: DepthStencilFormat,
+        desc_format: Option<CmdImageFormat>,
         z_bpp: u32,
         has_stencil: bool,
     },
@@ -86,7 +94,7 @@ impl DirectImageKind {
             Self::Color { desc_format, .. } | Self::StorageOnly { desc_format, .. } => {
                 Some(desc_format)
             }
-            Self::DepthStencil { .. } => None,
+            Self::DepthStencil { desc_format, .. } => desc_format,
         }
     }
 
@@ -101,6 +109,18 @@ impl DirectImageKind {
 /// Map a Vulkan `VkFormat` integer to [`DirectImageKind`].
 pub(crate) fn vk_format_to_image_kind(vk_format: u32) -> Result<DirectImageKind, String> {
     match vk_format {
+        9 => Ok(DirectImageKind::Color {
+            cb_format: ColorFormat::R8Unorm,
+            desc_format: CmdImageFormat::R8Unorm,
+            bpp: 1,
+            is_srgb: false,
+        }),
+        16 => Ok(DirectImageKind::Color {
+            cb_format: ColorFormat::Rg8Unorm,
+            desc_format: CmdImageFormat::Rg8Unorm,
+            bpp: 2,
+            is_srgb: false,
+        }),
         37 => Ok(DirectImageKind::Color {
             cb_format: ColorFormat::Rgba8Unorm,
             desc_format: CmdImageFormat::Rgba8Unorm,
@@ -120,10 +140,16 @@ pub(crate) fn vk_format_to_image_kind(vk_format: u32) -> Result<DirectImageKind,
             is_srgb: false,
         }),
         50 => Ok(DirectImageKind::Color {
-            cb_format: ColorFormat::Bgra8Unorm,
-            desc_format: CmdImageFormat::Bgra8Unorm,
+            cb_format: ColorFormat::Bgra8Srgb,
+            desc_format: CmdImageFormat::Bgra8Srgb,
             bpp: 4,
             is_srgb: true,
+        }),
+        64 => Ok(DirectImageKind::Color {
+            cb_format: ColorFormat::Rgb10A2Unorm,
+            desc_format: CmdImageFormat::Rgb10A2Unorm,
+            bpp: 4,
+            is_srgb: false,
         }),
         97 => Ok(DirectImageKind::Color {
             cb_format: ColorFormat::Rgba16F,
@@ -145,22 +171,344 @@ pub(crate) fn vk_format_to_image_kind(vk_format: u32) -> Result<DirectImageKind,
             desc_format: CmdImageFormat::R32Float,
             bpp: 4,
         }),
+        124 => Ok(DirectImageKind::DepthStencil {
+            db_format: DepthStencilFormat::D16Unorm,
+            desc_format: Some(CmdImageFormat::D16Unorm),
+            z_bpp: 2,
+            has_stencil: false,
+        }),
         126 => Ok(DirectImageKind::DepthStencil {
             db_format: DepthStencilFormat::D32Sfloat,
+            desc_format: Some(CmdImageFormat::D32Sfloat),
             z_bpp: 4,
             has_stencil: false,
         }),
         129 => Ok(DirectImageKind::DepthStencil {
             db_format: DepthStencilFormat::D24UnormS8Uint,
+            desc_format: None,
             z_bpp: 4,
             has_stencil: true,
         }),
         130 => Ok(DirectImageKind::DepthStencil {
             db_format: DepthStencilFormat::D32SfloatS8Uint,
+            desc_format: None,
             z_bpp: 4,
             has_stencil: true,
         }),
         other => Err(format!("unsupported VkFormat {other} on RDNA4 direct backend")),
+    }
+}
+
+/// Layer-major linear mip/array footprint matching `atrium_rdna4_cmd::descriptors::build_image_descriptor`.
+#[derive(Debug, Clone)]
+pub(crate) struct ImageLayoutInfo {
+    pub one_layer_bytes: u64,
+    pub total_bytes: u64,
+    pub mip_offsets: Vec<u64>,
+    pub mip_pitches: Vec<u32>,
+    pub mip_extents: Vec<(u32, u32)>,
+}
+
+/// Compute checked layer-major linear mip/array offsets bounded by [`MAX_IMAGE_BYTES`].
+pub(crate) fn compute_image_layout(
+    width: u32,
+    height: u32,
+    bpp: u32,
+    mip_levels: u32,
+    array_layers: u32,
+    base_pitch: u32,
+) -> Result<ImageLayoutInfo, String> {
+    if !(1..=MAX_MIP_LEVELS).contains(&mip_levels) {
+        return Err(format!("image mip_levels {mip_levels} not in 1..={MAX_MIP_LEVELS}"));
+    }
+    if !(1..=MAX_ARRAY_LAYERS).contains(&array_layers) {
+        return Err(format!("image array_layers {array_layers} not in 1..={MAX_ARRAY_LAYERS}"));
+    }
+    let mut one_layer_bytes = 0u64;
+    let mut mip_offsets = vec![0u64; mip_levels as usize];
+    let mut mip_pitches = Vec::with_capacity(mip_levels as usize);
+    let mut mip_extents = Vec::with_capacity(mip_levels as usize);
+    let mut mip_slice_bytes = Vec::with_capacity(mip_levels as usize);
+    if mip_levels == 1 && array_layers == 1 {
+        let lw = width;
+        let lh = height;
+        let level_bytes = u64::from(base_pitch)
+            .checked_mul(u64::from(lh))
+            .ok_or("image mip byte footprint overflow")?;
+        mip_pitches.push(base_pitch);
+        mip_extents.push((lw, lh));
+        mip_slice_bytes.push(level_bytes);
+        one_layer_bytes = level_bytes;
+    } else {
+        for level in 0..mip_levels {
+            let lw = (width >> level).max(1);
+            let lh = (height >> level).max(1);
+            let row_pitch = lw
+                .checked_mul(bpp)
+                .and_then(|b| b.checked_next_multiple_of(128))
+                .ok_or("image mip row pitch overflow")?;
+            let slice_pitch = u64::from(row_pitch)
+                .checked_next_multiple_of(IMAGE_ALIGN_BYTES)
+                .ok_or("image mip slice pitch overflow")?;
+            let level_bytes = slice_pitch
+                .checked_mul(u64::from(lh))
+                .ok_or("image mip byte footprint overflow")?;
+            mip_pitches.push(row_pitch);
+            mip_extents.push((lw, lh));
+            mip_slice_bytes.push(level_bytes);
+        }
+        // GFX12 linear multi-mip / layered surfaces lay out mips in reverse order
+        // from smallest mip (mip_levels - 1) at offset 0 up to mip 0.
+        for level in (0..mip_levels as usize).rev() {
+            mip_offsets[level] = one_layer_bytes;
+            one_layer_bytes = one_layer_bytes
+                .checked_add(mip_slice_bytes[level])
+                .ok_or("image layer byte footprint overflow")?;
+        }
+    }
+    let total_bytes = one_layer_bytes
+        .checked_mul(u64::from(array_layers))
+        .ok_or("image total byte footprint overflow")?;
+    if total_bytes > MAX_IMAGE_BYTES {
+        return Err(format!(
+            "image footprint {total_bytes} exceeds max {MAX_IMAGE_BYTES}"
+        ));
+    }
+    Ok(ImageLayoutInfo {
+        one_layer_bytes,
+        total_bytes,
+        mip_offsets,
+        mip_pitches,
+        mip_extents,
+    })
+}
+
+/// Resolve `(byte_offset, pitch_bytes, mip_width, mip_height)` for one `(mip_level, array_layer)` subresource.
+pub(crate) fn image_subresource_offset(
+    layout: &ImageLayoutInfo,
+    mip_level: u32,
+    array_layer: u32,
+    array_layers: u32,
+) -> Result<(u64, u32, u32, u32), String> {
+    if array_layer >= array_layers {
+        return Err(format!(
+            "array_layer {array_layer} >= array_layers {array_layers}"
+        ));
+    }
+    let mip_idx = usize::try_from(mip_level).map_err(|_| "mip_level overflow")?;
+    let &mip_off = layout
+        .mip_offsets
+        .get(mip_idx)
+        .ok_or_else(|| format!("mip_level {mip_level} >= mip_levels {}", layout.mip_offsets.len()))?;
+    let pitch = layout.mip_pitches[mip_idx];
+    let (mw, mh) = layout.mip_extents[mip_idx];
+    let byte_off = u64::from(array_layer)
+        .checked_mul(layout.one_layer_bytes)
+        .and_then(|base| base.checked_add(mip_off))
+        .ok_or("image subresource byte offset overflow")?;
+    Ok((byte_off, pitch, mw, mh))
+}
+
+/// Resolved image format, layout, and minimum backing allocation size for an image create request.
+#[derive(Debug, Clone)]
+pub(crate) struct ComputedImageFootprint {
+    pub kind: DirectImageKind,
+    pub pitch_bytes: u32,
+    pub layout: ImageLayoutInfo,
+    pub alloc_bytes: u64,
+}
+
+/// Compute the 256B-aligned mip/layer layout and page-aligned minimum VRAM allocation (including the 64x64 color floor).
+pub(crate) fn compute_image_footprint(
+    req: &ImageCreatePayload,
+) -> Result<ComputedImageFootprint, String> {
+    if req.depth != 1
+        || !(1..=MAX_MIP_LEVELS).contains(&req.mip_levels)
+        || !(1..=MAX_ARRAY_LAYERS).contains(&req.array_layers)
+        || !(1..=4096).contains(&req.width)
+        || !(1..=4096).contains(&req.height)
+    {
+        return Err("invalid native image dimensions or mip/layer count".into());
+    }
+    let kind = vk_format_to_image_kind(req.format)?;
+    let bpp = kind.bytes_per_pixel();
+    let row = req
+        .width
+        .checked_mul(bpp)
+        .ok_or("image stride overflow")?;
+    let aligned = u64::from(row)
+        .checked_next_multiple_of(IMAGE_ALIGN_BYTES)
+        .ok_or("image pitch align overflow")?;
+    let pitch_bytes = u32::try_from(aligned).map_err(|_| "image pitch exceeds u32")?;
+    let layout = if let DirectImageKind::DepthStencil { db_format, .. } = kind {
+        if req.mip_levels != 1 {
+            return Err("depth/stencil images only support single-mip (mip_levels == 1)".into());
+        }
+        let one_layer_bytes = db_format
+            .sw_64kb_2d_z_bytes(req.width, req.height)
+            .ok_or("depth/stencil SW_64KB_2D byte footprint overflow")?;
+        let total_bytes = one_layer_bytes
+            .checked_mul(u64::from(req.array_layers))
+            .ok_or("depth/stencil total byte footprint overflow")?;
+        if total_bytes > MAX_IMAGE_BYTES {
+            return Err(format!(
+                "image footprint {total_bytes} exceeds max {MAX_IMAGE_BYTES}"
+            ));
+        }
+        ImageLayoutInfo {
+            one_layer_bytes,
+            total_bytes,
+            mip_offsets: vec![0],
+            mip_pitches: vec![pitch_bytes],
+            mip_extents: vec![(req.width, req.height)],
+        }
+    } else {
+        compute_image_layout(
+            req.width,
+            req.height,
+            bpp,
+            req.mip_levels,
+            req.array_layers,
+            pitch_bytes,
+        )?
+    };
+    let logical_bytes = layout.total_bytes;
+    let min_alloc = if req.width <= 64
+        && req.height <= 64
+        && req.mip_levels == 1
+        && req.array_layers == 1
+        && bpp == 4
+        && kind.color_format().is_some()
+    {
+        (u64::from(COLOR_PITCH) * 64).max(logical_bytes)
+    } else {
+        logical_bytes
+    };
+    let alloc_bytes = min_alloc
+        .max(IMAGE_PAGE_SIZE)
+        .checked_next_multiple_of(IMAGE_PAGE_SIZE)
+        .ok_or("image alloc overflow")?;
+    Ok(ComputedImageFootprint {
+        kind,
+        pitch_bytes,
+        layout,
+        alloc_bytes,
+    })
+}
+
+/// Rebase a view's backing VA to `base_array_layer` and clamp `array_layers` to `layer_count`
+/// so shaders cannot access layers outside the view's declared subresource range.
+pub(crate) fn resolve_view_array_slice(
+    base_va: u64,
+    one_layer_bytes: u64,
+    view_type: WireImageViewType,
+    base_array_layer: u32,
+    layer_count: u32,
+) -> Result<(u64, ImageViewType, u32, u32, u64), String> {
+    let layer_off = u64::from(base_array_layer)
+        .checked_mul(one_layer_bytes)
+        .ok_or("image view layer byte offset overflow")?;
+    let va = base_va
+        .checked_add(layer_off)
+        .ok_or("image view layer VA overflow")?;
+    match view_type {
+        WireImageViewType::Tex2D => Ok((va, ImageViewType::Tex2D, 1, 0, one_layer_bytes)),
+        WireImageViewType::Tex2DArray => {
+            let slice_bytes = u64::from(layer_count)
+                .checked_mul(one_layer_bytes)
+                .ok_or("image view slice byte size overflow")?;
+            Ok((va, ImageViewType::Tex2DArray, layer_count, 0, slice_bytes))
+        }
+        WireImageViewType::Cube => {
+            let slice_bytes = u64::from(layer_count)
+                .checked_mul(one_layer_bytes)
+                .ok_or("image view slice byte size overflow")?;
+            Ok((va, ImageViewType::Cube, layer_count, 0, slice_bytes))
+        }
+    }
+}
+
+/// Pre-validate every `CopyImage` region before mutating destination image memory.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_copy_image_regions(
+    cmd: &CopyImageCmd,
+    src_bpp: u32,
+    src_mips: u32,
+    src_layers: u32,
+    src_layout: &ImageLayoutInfo,
+    dst_bpp: u32,
+    dst_mips: u32,
+    dst_layers: u32,
+    dst_layout: &ImageLayoutInfo,
+) -> Result<(), String> {
+    if src_bpp != dst_bpp {
+        return Err("CopyImage incompatible image bpp".into());
+    }
+    for r in &cmd.regions {
+        if r.src_offset[0] < 0
+            || r.src_offset[1] < 0
+            || r.dst_offset[0] < 0
+            || r.dst_offset[1] < 0
+        {
+            return Err("CopyImage negative offset".into());
+        }
+        if r.src_subresource.layer_count == 0
+            || r.src_subresource.layer_count != r.dst_subresource.layer_count
+        {
+            return Err("CopyImage src/dst layer_count mismatch or zero".into());
+        }
+        if r.src_subresource.mip_level >= src_mips || r.dst_subresource.mip_level >= dst_mips {
+            return Err("CopyImage mip_level out of bounds".into());
+        }
+        if r.src_subresource
+            .base_array_layer
+            .checked_add(r.src_subresource.layer_count)
+            .is_none_or(|e| e > src_layers)
+            || r.dst_subresource
+                .base_array_layer
+                .checked_add(r.dst_subresource.layer_count)
+                .is_none_or(|e| e > dst_layers)
+        {
+            return Err("CopyImage array layer out of bounds".into());
+        }
+        let (_, _, src_w, src_h) = image_subresource_offset(
+            src_layout,
+            r.src_subresource.mip_level,
+            r.src_subresource.base_array_layer,
+            src_layers,
+        )?;
+        let (_, _, dst_w, dst_h) = image_subresource_offset(
+            dst_layout,
+            r.dst_subresource.mip_level,
+            r.dst_subresource.base_array_layer,
+            dst_layers,
+        )?;
+        let sx = r.src_offset[0] as u32;
+        let sy = r.src_offset[1] as u32;
+        let dx = r.dst_offset[0] as u32;
+        let dy = r.dst_offset[1] as u32;
+        let w = r.extent[0];
+        let h = r.extent[1];
+        if sx.checked_add(w).is_none_or(|e| e > src_w)
+            || sy.checked_add(h).is_none_or(|e| e > src_h)
+            || dx.checked_add(w).is_none_or(|e| e > dst_w)
+            || dy.checked_add(h).is_none_or(|e| e > dst_h)
+        {
+            return Err("CopyImage extent out of bounds".into());
+        }
+        (w as usize)
+            .checked_mul(src_bpp as usize)
+            .and_then(|row| row.checked_mul(h as usize))
+            .ok_or("CopyImage byte size overflow")?;
+    }
+    Ok(())
+}
+
+pub(crate) fn wire_view_type_to_cmd(vt: WireImageViewType) -> ImageViewType {
+    match vt {
+        WireImageViewType::Tex2D => ImageViewType::Tex2D,
+        WireImageViewType::Tex2DArray => ImageViewType::Tex2DArray,
+        WireImageViewType::Cube => ImageViewType::Cube,
     }
 }
 
@@ -193,15 +541,35 @@ pub(crate) fn build_sampler_desc_from_payload(
             req.min_lod, req.max_lod
         ));
     }
-    if !req.max_anisotropy.is_finite() || req.max_anisotropy < 0.0 || req.max_anisotropy > 1.0 {
+    let max_anisotropy = if !req.max_anisotropy.is_finite() {
+        return Err("non-finite sampler max_anisotropy".into());
+    } else if req.max_anisotropy == 0.0 {
+        1u8
+    } else if (1.0..=16.0).contains(&req.max_anisotropy) {
+        req.max_anisotropy.round() as u8
+    } else {
         return Err(format!(
-            "unsupported sampler max_anisotropy {}",
+            "unsupported sampler max_anisotropy {} (expected 0.0 or 1.0..=16.0)",
             req.max_anisotropy
         ));
-    }
-    if req.compare_enable != 0 {
-        return Err("depth-comparison samplers unsupported on RDNA4 direct backend".into());
-    }
+    };
+    let compare_func = if req.compare_enable != 0 {
+        Some(match req.compare_op {
+            0 => CompareOp::Never,
+            1 => CompareOp::Less,
+            2 => CompareOp::Equal,
+            3 => CompareOp::LessOrEqual,
+            4 => CompareOp::Greater,
+            5 => CompareOp::NotEqual,
+            6 => CompareOp::GreaterOrEqual,
+            7 => CompareOp::Always,
+            other => {
+                return Err(format!("unsupported sampler compare_op {other}"));
+            }
+        })
+    } else {
+        None
+    };
     let min_lod = req.min_lod.clamp(0.0, 17.0);
     let max_lod = req.max_lod.clamp(min_lod, 17.0);
     let parsed_mip = match req.mip_filter {
@@ -225,6 +593,8 @@ pub(crate) fn build_sampler_desc_from_payload(
         max_lod,
         lod_bias: 0.0,
         unnormalized_coords: false,
+        compare_func,
+        max_anisotropy,
     })
     .map_err(|e| e.to_string())
 }
@@ -237,6 +607,15 @@ pub(crate) struct ImageDescSource {
     pub height: u32,
     pub pitch_bytes: u32,
     pub format: CmdImageFormat,
+    pub view_type: ImageViewType,
+    pub base_level: u32,
+    pub last_level: u32,
+    pub mip_levels: u32,
+    pub array_layers: u32,
+    pub base_array_layer: u32,
+    pub byte_size: Option<u64>,
+    pub allow_storage: bool,
+    pub sw_mode: u32,
 }
 
 /// Metadata required to build a 4-dword BVH8 `SQ_IMG_RSRC`.
@@ -356,6 +735,12 @@ pub(crate) fn pack_full_descriptor_table(
             .get(&(set, binding))
             .ok_or_else(|| format!("missing image binding ({set}, {binding})"))?;
         let info = lookup_image(img_id)?;
+        if matches!(usage, ImageUsage::Storage | ImageUsage::SampledAndStorage) && !info.allow_storage {
+            return Err(format!(
+                "image {} cannot be bound as storage image",
+                img_id
+            ));
+        }
         let desc = build_image_descriptor(&ImageDescParams {
             va: info.va,
             width: info.width,
@@ -363,6 +748,14 @@ pub(crate) fn pack_full_descriptor_table(
             format: info.format,
             pitch_bytes: info.pitch_bytes,
             usage,
+            view_type: info.view_type,
+            base_level: info.base_level,
+            last_level: info.last_level,
+            mip_levels: info.mip_levels,
+            array_layers: info.array_layers,
+            base_array_layer: info.base_array_layer,
+            byte_size: info.byte_size,
+            sw_mode: info.sw_mode,
         })
         .map_err(|e| e.to_string())?;
         tb.set_image(idx, desc).map_err(|e| e.to_string())?;
@@ -415,8 +808,9 @@ pub(crate) fn build_vs_user_sgprs(
     vb_single_or_table_va: Option<u64>,
 ) -> Result<Vec<u32>, String> {
     let mut sgprs = Vec::with_capacity(abi.user_sgprs() as usize);
-    if abi.vs_params > 0 {
-        sgprs.extend_from_slice(&attr_ring_descriptor(rings_va, abi.vs_params));
+    if abi.attr_ring_sgprs() > 0 {
+        let slots = abi.vs_params.saturating_add(u8::from(abi.gs_prim_export));
+        sgprs.extend_from_slice(&attr_ring_descriptor(rings_va, slots));
     }
     sgprs.push(base_vertex);
     sgprs.push(base_instance);
@@ -520,9 +914,7 @@ pub(crate) fn convert_vertex_attributes(
             WireVertexFormat::R8g8b8a8Unorm => vertex_fetch::FORMAT_R8G8B8A8_UNORM,
             WireVertexFormat::R16g16Sfloat => vertex_fetch::FORMAT_R16G16_SFLOAT,
             WireVertexFormat::R16g16b16a16Sfloat => vertex_fetch::FORMAT_R16G16B16A16_SFLOAT,
-            WireVertexFormat::A2b10g10r10Unorm => {
-                return Err("A2B10G10R10_UNORM vertex format unsupported on RDNA4".into())
-            }
+            WireVertexFormat::A2b10g10r10Unorm => vertex_fetch::FORMAT_A2B10G10R10_UNORM,
         };
         out.push(vertex_fetch::VertexAttribute {
             location: attr.location,
@@ -685,6 +1077,7 @@ pub(crate) fn build_graphics_pipeline_state(
         Tier2PrimitiveTopology::LineList => PrimitiveTopology::LineList,
         Tier2PrimitiveTopology::LineStrip => PrimitiveTopology::LineStrip,
         Tier2PrimitiveTopology::TriangleList => PrimitiveTopology::TriangleList,
+        Tier2PrimitiveTopology::TriangleFan => PrimitiveTopology::TriangleFan,
         Tier2PrimitiveTopology::TriangleStrip => PrimitiveTopology::TriangleStrip,
         other => {
             return Err(format!(
@@ -704,6 +1097,11 @@ pub(crate) fn build_graphics_pipeline_state(
             front_face: match r.front_face {
                 Tier2FrontFace::CounterClockwise => FrontFace::CounterClockwise,
                 Tier2FrontFace::Clockwise => FrontFace::Clockwise,
+            },
+            polygon_mode: match r.polygon_mode {
+                Tier2PolygonMode::Fill => PolygonMode::Fill,
+                Tier2PolygonMode::Line => PolygonMode::Line,
+                Tier2PolygonMode::Point => PolygonMode::Point,
             },
             rasterizer_discard_enable: r.rasterizer_discard,
             ..RasterizerState::default()
@@ -783,6 +1181,7 @@ pub(crate) fn build_graphics_pipeline_state(
         ps_input_ena: fs_bin.ps_input_ena,
         ps_writes_depth,
         ps_uses_kill,
+        ps_primitive_id: fs_bin.ps_primitive_id,
         vs_base_vertex_sgpr_offset: Some(vs_bin.abi.attr_ring_sgprs()),
         topology,
         primitive_restart_enable: state.primitive_restart_enable,
@@ -994,6 +1393,10 @@ pub(crate) fn parse_bind_color_attachments(body: &[u8]) -> Result<Vec<u32>, Stri
 pub(crate) struct BufferImageCopyRegion {
     pub buffer_offset: u64,
     pub buffer_row_length: u32,
+    pub buffer_image_height: u32,
+    pub mip_level: u32,
+    pub base_array_layer: u32,
+    pub layer_count: u32,
     pub img_x: u32,
     pub img_y: u32,
     pub extent_w: u32,
@@ -1029,16 +1432,34 @@ pub(crate) fn parse_buf_img_copy_regions(
             reg[0], reg[1], reg[2], reg[3], reg[4], reg[5], reg[6], reg[7],
         ]);
         let buffer_row_length = u32::from_le_bytes([reg[8], reg[9], reg[10], reg[11]]);
+        let buffer_image_height = u32::from_le_bytes([reg[12], reg[13], reg[14], reg[15]]);
+        let mip_level = u32::from_le_bytes([reg[20], reg[21], reg[22], reg[23]]);
+        let base_array_layer = u32::from_le_bytes([reg[24], reg[25], reg[26], reg[27]]);
+        let layer_count = u32::from_le_bytes([reg[28], reg[29], reg[30], reg[31]]);
         let raw_x = i32::from_le_bytes([reg[32], reg[33], reg[34], reg[35]]);
         let raw_y = i32::from_le_bytes([reg[36], reg[37], reg[38], reg[39]]);
-        if raw_x < 0 || raw_y < 0 {
-            return Err(format!("{op_name} negative image offset ({raw_x}, {raw_y})"));
+        let raw_z = i32::from_le_bytes([reg[40], reg[41], reg[42], reg[43]]);
+        if raw_x < 0 || raw_y < 0 || raw_z != 0 {
+            return Err(format!(
+                "{op_name} unsupported image offset ({raw_x}, {raw_y}, {raw_z})"
+            ));
         }
         let extent_w = u32::from_le_bytes([reg[44], reg[45], reg[46], reg[47]]);
         let extent_h = u32::from_le_bytes([reg[48], reg[49], reg[50], reg[51]]);
+        let extent_d = u32::from_le_bytes([reg[52], reg[53], reg[54], reg[55]]);
+        if extent_d > 1 {
+            return Err(format!("{op_name} 3D depth extent {extent_d} unsupported"));
+        }
+        if layer_count == 0 {
+            return Err(format!("{op_name} layer_count must be >= 1"));
+        }
         regions.push(BufferImageCopyRegion {
             buffer_offset,
             buffer_row_length,
+            buffer_image_height,
+            mip_level,
+            base_array_layer,
+            layer_count,
             img_x: raw_x as u32,
             img_y: raw_y as u32,
             extent_w,
@@ -1048,8 +1469,14 @@ pub(crate) fn parse_buf_img_copy_regions(
     Ok((id0, id1, regions))
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ImageBlitRegion {
+    pub src_mip: u32,
+    pub src_base_layer: u32,
+    pub src_layer_count: u32,
+    pub dst_mip: u32,
+    pub dst_base_layer: u32,
+    pub dst_layer_count: u32,
     pub src_bounds: [i32; 4], // [x0, y0, x1, y1]
     pub dst_bounds: [i32; 4], // [x0, y0, x1, y1]
 }
@@ -1089,20 +1516,19 @@ pub(crate) fn parse_blit_regions(
         let dst_layer_count = rd_u32(r, 52);
         let dst_z0 = rd_i32(r, 64);
         let dst_z1 = rd_i32(r, 76);
-        if src_mip != 0 || dst_mip != 0 {
-            return Err("Blit mip levels != 0 unsupported".into());
-        }
-        if src_base_layer != 0
-            || dst_base_layer != 0
-            || src_layer_count != 1
-            || dst_layer_count != 1
-        {
-            return Err("Blit array layers != 1 unsupported".into());
+        if src_layer_count == 0 || src_layer_count != dst_layer_count {
+            return Err("Blit src/dst layer_count mismatch or zero".into());
         }
         if src_z0 < 0 || src_z1 > 1 || src_z0 > src_z1 || dst_z0 < 0 || dst_z1 > 1 || dst_z0 > dst_z1 {
             return Err("Blit 3D Z slice unsupported".into());
         }
         regions.push(ImageBlitRegion {
+            src_mip,
+            src_base_layer,
+            src_layer_count,
+            dst_mip,
+            dst_base_layer,
+            dst_layer_count,
             src_bounds: [rd_i32(r, 16), rd_i32(r, 20), rd_i32(r, 28), rd_i32(r, 32)],
             dst_bounds: [rd_i32(r, 56), rd_i32(r, 60), rd_i32(r, 68), rd_i32(r, 72)],
         });
@@ -1488,6 +1914,353 @@ fn read_f32x3_at(slice: &[u8], off: usize) -> Result<[f32; 3], String> {
     Ok([rf(off), rf(off + 4), rf(off + 8)])
 }
 
+fn validate_as_entry_kind(
+    entry: &BuildAsEntry,
+    expected_kind: AccelerationStructureKind,
+) -> Result<bool, String> {
+    if entry.geometries.len() != entry.ranges.len() {
+        return Err("BuildAsEntry geometries/ranges length mismatch".into());
+    }
+    match (expected_kind, entry.as_kind) {
+        (AccelerationStructureKind::TopLevel, x)
+            if x == AccelerationStructureKind::TopLevel as u32 =>
+        {
+            Ok(true)
+        }
+        (AccelerationStructureKind::BottomLevel, x)
+            if x == AccelerationStructureKind::BottomLevel as u32 =>
+        {
+            Ok(false)
+        }
+        (AccelerationStructureKind::Generic, x)
+            if x == AccelerationStructureKind::TopLevel as u32 =>
+        {
+            Ok(true)
+        }
+        (AccelerationStructureKind::Generic, x)
+            if x == AccelerationStructureKind::BottomLevel as u32 =>
+        {
+            Ok(false)
+        }
+        _ => Err(format!(
+            "BuildAsEntry as_kind {} mismatches target AS kind {:?}",
+            entry.as_kind, expected_kind
+        )),
+    }
+}
+
+fn extract_tlas_instances(
+    entry: &BuildAsEntry,
+    read_va: &impl Fn(u64, u64) -> Result<Vec<u8>, String>,
+    lookup_blas: &impl Fn(u64) -> Option<BlasLookupInfo>,
+) -> Result<(Vec<InstanceInput>, Vec<AccelStructHeader>), String> {
+    let mut instances = Vec::new();
+    let mut blas_headers: Vec<AccelStructHeader> = Vec::new();
+    for (geom, range) in entry.geometries.iter().zip(&entry.ranges) {
+        if geom.geometry_type != 2 {
+            return Err(format!(
+                "TLAS geometry_type {} != 2 (Instances)",
+                geom.geometry_type
+            ));
+        }
+        let count = range.primitive_count as usize;
+        if instances
+            .len()
+            .checked_add(count)
+            .is_none_or(|n| n > MAX_INSTANCES)
+        {
+            return Err("TLAS instance count exceeds MAX_INSTANCES".into());
+        }
+        let base_va = geom
+            .data_address
+            .checked_add(u64::from(range.primitive_offset))
+            .ok_or("TLAS instance data VA overflow")?;
+        let array_of_ptrs = geom.stride_or_array_of_pointers != 0;
+        for idx in 0..count {
+            let raw_inst = if array_of_ptrs {
+                let ptr_bytes = read_va(
+                    base_va
+                        .checked_add((idx as u64) * 8)
+                        .ok_or("TLAS ptr VA overflow")?,
+                    8,
+                )?;
+                let inst_va = u64::from_le_bytes(ptr_bytes[..8].try_into().unwrap());
+                read_va(inst_va, 64)?
+            } else {
+                read_va(
+                    base_va
+                        .checked_add((idx as u64) * 64)
+                        .ok_or("TLAS instance VA overflow")?,
+                    64,
+                )?
+            };
+            let dec = decode_vk_instance(&raw_inst)?;
+            let blas = lookup_blas(dec.blas_va).ok_or_else(|| {
+                format!("TLAS instance references unknown BLAS VA {:#x}", dec.blas_va)
+            })?;
+            if blas.root_node_ptr == INVALID_NODE {
+                continue;
+            }
+            if !blas_headers.iter().any(|h| h.self_va == blas.va) {
+                blas_headers.push(AccelStructHeader {
+                    kind: RtAccelKind::BottomLevel,
+                    root_node_ptr: blas.root_node_ptr,
+                    self_va: blas.va,
+                    size_bytes: ACCEL_HEADER_BYTES as u64,
+                    aabb_min: blas.aabb_min,
+                    aabb_max: blas.aabb_max,
+                    internal_node_count: 0,
+                    leaf_node_count: 0,
+                    primitive_count: 0,
+                });
+            }
+            instances.push(InstanceInput {
+                object_to_world: dec.transform,
+                blas_va: blas.va,
+                blas_root_node_ptr: blas.root_node_ptr,
+                blas_aabb_min: blas.aabb_min,
+                blas_aabb_max: blas.aabb_max,
+                instance_custom_index: dec.custom_index,
+                instance_id: instances.len() as u32,
+                mask: dec.mask,
+                sbt_offset: dec.sbt_offset,
+                flags: dec.flags,
+            });
+        }
+    }
+    Ok((instances, blas_headers))
+}
+
+fn extract_blas_geometries(
+    entry: &BuildAsEntry,
+    read_va: &impl Fn(u64, u64) -> Result<Vec<u8>, String>,
+) -> Result<Vec<(u32, Vec<[[f32; 3]; 3]>, bool)>, String> {
+    const VK_INDEX_TYPE_NONE_KHR: u32 = 1_000_165_000;
+    const MAX_CONTIGUOUS_VTX_BYTES: u64 = 16 * 1024 * 1024;
+    let mut total_prims = 0usize;
+    let mut geoms = Vec::with_capacity(entry.geometries.len());
+    for (geom_idx, (geom, range)) in entry.geometries.iter().zip(&entry.ranges).enumerate() {
+        if geom.geometry_type != 0 {
+            return Err(format!(
+                "BLAS geometry_type {} != 0 (Triangles)",
+                geom.geometry_type
+            ));
+        }
+        let prim_count = range.primitive_count as usize;
+        let opaque = (geom.flags & 1) != 0;
+        if prim_count == 0 {
+            geoms.push((geom_idx as u32, Vec::new(), opaque));
+            continue;
+        }
+        total_prims = total_prims
+            .checked_add(prim_count)
+            .filter(|&n| n <= MAX_PRIMITIVES)
+            .ok_or_else(|| "BLAS triangle count exceeds MAX_PRIMITIVES".to_string())?;
+        if geom.vertex_format != 106 && geom.vertex_format != 109 {
+            return Err(format!(
+                "unsupported BLAS vertex VkFormat {} (expected R32G32B32_SFLOAT=106 or R32G32B32A32_SFLOAT=109)",
+                geom.vertex_format
+            ));
+        }
+        let stride = geom.stride_or_array_of_pointers.max(12);
+        if stride > 4096 || stride % 4 != 0 {
+            return Err(format!("invalid BLAS vertex stride {stride}"));
+        }
+        let xform: Option<[[f32; 4]; 3]> = if geom.transform_address != 0 {
+            let xva = geom
+                .transform_address
+                .checked_add(u64::from(range.transform_offset))
+                .ok_or("BLAS transform VA overflow")?;
+            let xb = read_va(xva, 48)?;
+            let rf = |o: usize| f32::from_le_bytes([xb[o], xb[o + 1], xb[o + 2], xb[o + 3]]);
+            Some([
+                [rf(0), rf(4), rf(8), rf(12)],
+                [rf(16), rf(20), rf(24), rf(28)],
+                [rf(32), rf(36), rf(40), rf(44)],
+            ])
+        } else {
+            None
+        };
+
+        let indexed = match geom.index_type {
+            0 | 1 => {
+                if geom.index_address == 0 {
+                    return Err("BLAS indexed geometry missing index_address".into());
+                }
+                true
+            }
+            u32::MAX | VK_INDEX_TYPE_NONE_KHR => false,
+            other => {
+                return Err(format!("unsupported BLAS index_type {other}"));
+            }
+        };
+        let idx_count = prim_count
+            .checked_mul(3)
+            .ok_or("BLAS triangle index count overflow")?;
+        let mut indices = Vec::with_capacity(idx_count);
+        if indexed {
+            let elem_bytes = if geom.index_type == 0 { 2u64 } else { 4u64 };
+            let idx_bytes_len = u64::try_from(idx_count)
+                .ok()
+                .and_then(|n| n.checked_mul(elem_bytes))
+                .ok_or("BLAS index buffer length overflow")?;
+            let idx_va = geom
+                .index_address
+                .checked_add(u64::from(range.primitive_offset))
+                .ok_or("BLAS index VA overflow")?;
+            let ib = read_va(idx_va, idx_bytes_len)?;
+            if geom.index_type == 0 {
+                for c in ib.chunks_exact(2) {
+                    let raw_idx = u32::from(u16::from_le_bytes([c[0], c[1]]));
+                    let idx = raw_idx
+                        .checked_add(range.first_vertex)
+                        .ok_or("BLAS vertex index + first_vertex overflow")?;
+                    if idx > geom.max_vertex {
+                        return Err(format!(
+                            "BLAS vertex index {idx} exceeds max_vertex {}",
+                            geom.max_vertex
+                        ));
+                    }
+                    indices.push(idx);
+                }
+            } else {
+                for c in ib.chunks_exact(4) {
+                    let raw_idx = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    let idx = raw_idx
+                        .checked_add(range.first_vertex)
+                        .ok_or("BLAS vertex index + first_vertex overflow")?;
+                    if idx > geom.max_vertex {
+                        return Err(format!(
+                            "BLAS vertex index {idx} exceeds max_vertex {}",
+                            geom.max_vertex
+                        ));
+                    }
+                    indices.push(idx);
+                }
+            }
+        } else {
+            let base_v = range.first_vertex;
+            for i in 0..idx_count {
+                let i_u32 = u32::try_from(i).map_err(|_| "BLAS vertex index overflow")?;
+                let idx = base_v
+                    .checked_add(i_u32)
+                    .ok_or("BLAS non-indexed vertex index overflow")?;
+                if idx > geom.max_vertex {
+                    return Err(format!(
+                        "BLAS vertex index {idx} exceeds max_vertex {}",
+                        geom.max_vertex
+                    ));
+                }
+                indices.push(idx);
+            }
+        }
+
+        let min_idx = indices.iter().copied().min().unwrap_or(0);
+        let max_idx = indices.iter().copied().max().unwrap_or(0);
+        let vtx_base = if indexed {
+            geom.data_address
+        } else {
+            geom.data_address
+                .checked_add(u64::from(range.primitive_offset))
+                .ok_or("BLAS vertex VA overflow")?
+        };
+        let span_count = u64::from(max_idx - min_idx);
+        let dense_span_bytes = span_count
+            .checked_mul(stride)
+            .and_then(|b| b.checked_add(12));
+        let dense_limit = (idx_count as u64).saturating_mul(4).max(64);
+        let mut tris = Vec::with_capacity(prim_count);
+        if let Some(span_bytes) =
+            dense_span_bytes.filter(|&b| span_count <= dense_limit && b <= MAX_CONTIGUOUS_VTX_BYTES)
+        {
+            let read_base = vtx_base
+                .checked_add(
+                    u64::from(min_idx)
+                        .checked_mul(stride)
+                        .ok_or("BLAS vtx VA overflow")?,
+                )
+                .ok_or("BLAS vtx VA overflow")?;
+            let vb = read_va(read_base, span_bytes)?;
+            for p in 0..prim_count {
+                let off0 = ((indices[p * 3] - min_idx) as usize) * (stride as usize);
+                let off1 = ((indices[p * 3 + 1] - min_idx) as usize) * (stride as usize);
+                let off2 = ((indices[p * 3 + 2] - min_idx) as usize) * (stride as usize);
+                let mut v0 = read_f32x3_at(&vb, off0)?;
+                let mut v1 = read_f32x3_at(&vb, off1)?;
+                let mut v2 = read_f32x3_at(&vb, off2)?;
+                if let Some(m) = &xform {
+                    v0 = transform_point(m, v0);
+                    v1 = transform_point(m, v1);
+                    v2 = transform_point(m, v2);
+                }
+                tris.push([v0, v1, v2]);
+            }
+        } else {
+            let mut vtx_cache: HashMap<u32, [f32; 3]> = HashMap::new();
+            for &idx in &indices {
+                if let std::collections::hash_map::Entry::Vacant(e) = vtx_cache.entry(idx) {
+                    let va = vtx_base
+                        .checked_add(
+                            u64::from(idx)
+                                .checked_mul(stride)
+                                .ok_or("BLAS vtx VA overflow")?,
+                        )
+                        .ok_or("BLAS vtx VA overflow")?;
+                    let bytes = read_va(va, 12)?;
+                    e.insert(read_f32x3_at(&bytes, 0)?);
+                }
+            }
+            for p in 0..prim_count {
+                let mut v0 = vtx_cache[&indices[p * 3]];
+                let mut v1 = vtx_cache[&indices[p * 3 + 1]];
+                let mut v2 = vtx_cache[&indices[p * 3 + 2]];
+                if let Some(m) = &xform {
+                    v0 = transform_point(m, v0);
+                    v1 = transform_point(m, v1);
+                    v2 = transform_point(m, v2);
+                }
+                tris.push([v0, v1, v2]);
+            }
+        }
+        geoms.push((geom_idx as u32, tris, opaque));
+    }
+    Ok(geoms)
+}
+
+/// Refit an existing GFX12 BVH8 BLAS or TLAS in place (`VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR`).
+pub(crate) fn refit_as_from_entry(
+    entry: &BuildAsEntry,
+    expected_kind: AccelerationStructureKind,
+    bvh_bytes: &mut [u8],
+    read_va: impl Fn(u64, u64) -> Result<Vec<u8>, String>,
+    lookup_blas: impl Fn(u64) -> Option<BlasLookupInfo>,
+) -> Result<AccelStructHeader, String> {
+    if entry.mode != 1 {
+        return Err(format!("refit_as_from_entry requires mode == 1, got {}", entry.mode));
+    }
+    if entry.src_as_id == 0 || entry.src_as_id != entry.dst_as_id {
+        return Err("AS Update (refit) requires src_as_id == dst_as_id".into());
+    }
+    let is_tlas = validate_as_entry_kind(entry, expected_kind)?;
+    if is_tlas {
+        let (instances, blas_headers) = extract_tlas_instances(entry, &read_va, &lookup_blas)?;
+        refit_tlas(bvh_bytes, &instances, &blas_headers)
+            .map_err(|e| format!("refit_tlas failed: {e}"))?;
+    } else {
+        let geoms = extract_blas_geometries(entry, &read_va)?;
+        let inputs: Vec<BlasGeometryInput<'_>> = geoms
+            .iter()
+            .map(|(geom_id, tris, _)| BlasGeometryInput {
+                geom_id: *geom_id,
+                triangles: tris.as_slice(),
+            })
+            .collect();
+        refit_blas_geometries(bvh_bytes, &inputs)
+            .map_err(|e| format!("refit_blas_geometries failed: {e}"))?;
+    }
+    AccelStructHeader::from_bytes(bvh_bytes).map_err(|e| format!("refit header parse failed: {e}"))
+}
+
 /// Build a GFX12 BVH8 BLAS or TLAS from [`BuildAsEntry`] using a guest-VA reader.
 pub(crate) fn build_as_from_entry(
     entry: &BuildAsEntry,
@@ -1502,304 +2275,33 @@ pub(crate) fn build_as_from_entry(
     }
     if entry.mode != 0 {
         return Err(format!(
-            "unsupported AS build mode {} (only Build=0 supported)",
+            "unsupported AS build mode {} (use refit_as_from_entry for Update=1)",
             entry.mode
         ));
     }
-    if entry.geometries.len() != entry.ranges.len() {
-        return Err("BuildAsEntry geometries/ranges length mismatch".into());
-    }
-    let is_tlas = match (expected_kind, entry.as_kind) {
-        (AccelerationStructureKind::TopLevel, x)
-            if x == AccelerationStructureKind::TopLevel as u32 =>
-        {
-            true
-        }
-        (AccelerationStructureKind::BottomLevel, x)
-            if x == AccelerationStructureKind::BottomLevel as u32 =>
-        {
-            false
-        }
-        (AccelerationStructureKind::Generic, x)
-            if x == AccelerationStructureKind::TopLevel as u32 =>
-        {
-            true
-        }
-        (AccelerationStructureKind::Generic, x)
-            if x == AccelerationStructureKind::BottomLevel as u32 =>
-        {
-            false
-        }
-        _ => {
-            return Err(format!(
-                "BuildAsEntry as_kind {} mismatches target AS kind {:?}",
-                entry.as_kind, expected_kind
-            ));
-        }
-    };
+    let is_tlas = validate_as_entry_kind(entry, expected_kind)?;
     let opts = BuildOptions {
         quality: BuildQuality::HighQualitySah,
         compress_leaves: false,
         base_va: dst_va,
     };
     let built = if is_tlas {
-        let mut instances = Vec::new();
-        for (geom, range) in entry.geometries.iter().zip(&entry.ranges) {
-            if geom.geometry_type != 2 {
-                return Err(format!(
-                    "TLAS geometry_type {} != 2 (Instances)",
-                    geom.geometry_type
-                ));
-            }
-            let count = range.primitive_count as usize;
-            if instances
-                .len()
-                .checked_add(count)
-                .is_none_or(|n| n > MAX_INSTANCES)
-            {
-                return Err("TLAS instance count exceeds MAX_INSTANCES".into());
-            }
-            let base_va = geom
-                .data_address
-                .checked_add(u64::from(range.primitive_offset))
-                .ok_or("TLAS instance data VA overflow")?;
-            let array_of_ptrs = geom.stride_or_array_of_pointers != 0;
-            for idx in 0..count {
-                let raw_inst = if array_of_ptrs {
-                    let ptr_bytes = read_va(
-                        base_va
-                            .checked_add((idx as u64) * 8)
-                            .ok_or("TLAS ptr VA overflow")?,
-                        8,
-                    )?;
-                    let inst_va = u64::from_le_bytes(ptr_bytes[..8].try_into().unwrap());
-                    read_va(inst_va, 64)?
-                } else {
-                    read_va(
-                        base_va
-                            .checked_add((idx as u64) * 64)
-                            .ok_or("TLAS instance VA overflow")?,
-                        64,
-                    )?
-                };
-                let dec = decode_vk_instance(&raw_inst)?;
-                let blas = lookup_blas(dec.blas_va).ok_or_else(|| {
-                    format!("TLAS instance references unknown BLAS VA {:#x}", dec.blas_va)
-                })?;
-                if blas.root_node_ptr == INVALID_NODE {
-                    continue;
-                }
-                instances.push(InstanceInput {
-                    object_to_world: dec.transform,
-                    blas_va: blas.va,
-                    blas_root_node_ptr: blas.root_node_ptr,
-                    blas_aabb_min: blas.aabb_min,
-                    blas_aabb_max: blas.aabb_max,
-                    instance_custom_index: dec.custom_index,
-                    instance_id: instances.len() as u32,
-                    mask: dec.mask,
-                    sbt_offset: dec.sbt_offset,
-                    flags: dec.flags,
-                });
-            }
-        }
+        let (instances, _) = extract_tlas_instances(entry, &read_va, &lookup_blas)?;
         build_tlas(&instances, opts).map_err(|e| format!("build_tlas failed: {e}"))?
     } else {
-        const VK_INDEX_TYPE_NONE_KHR: u32 = 1_000_165_000;
-        const MAX_CONTIGUOUS_VTX_BYTES: u64 = 16 * 1024 * 1024;
+        let geoms = extract_blas_geometries(entry, &read_va)?;
         let mut tris = Vec::new();
-        for (geom_idx, (geom, range)) in entry.geometries.iter().zip(&entry.ranges).enumerate() {
-            if geom.geometry_type != 0 {
-                return Err(format!(
-                    "BLAS geometry_type {} != 0 (Triangles)",
-                    geom.geometry_type
-                ));
-            }
-            let prim_count = range.primitive_count as usize;
-            if prim_count == 0 {
-                continue;
-            }
-            if tris
-                .len()
-                .checked_add(prim_count)
-                .is_none_or(|n| n > MAX_PRIMITIVES)
-            {
-                return Err("BLAS triangle count exceeds MAX_PRIMITIVES".into());
-            }
-            if geom.vertex_format != 106 && geom.vertex_format != 109 {
-                return Err(format!(
-                    "unsupported BLAS vertex VkFormat {} (expected R32G32B32_SFLOAT=106 or R32G32B32A32_SFLOAT=109)",
-                    geom.vertex_format
-                ));
-            }
-            let stride = geom.stride_or_array_of_pointers.max(12);
-            if stride > 4096 || stride % 4 != 0 {
-                return Err(format!("invalid BLAS vertex stride {stride}"));
-            }
-            let xform: Option<[[f32; 4]; 3]> = if geom.transform_address != 0 {
-                let xva = geom
-                    .transform_address
-                    .checked_add(u64::from(range.transform_offset))
-                    .ok_or("BLAS transform VA overflow")?;
-                let xb = read_va(xva, 48)?;
-                let rf = |o: usize| f32::from_le_bytes([xb[o], xb[o + 1], xb[o + 2], xb[o + 3]]);
-                Some([
-                    [rf(0), rf(4), rf(8), rf(12)],
-                    [rf(16), rf(20), rf(24), rf(28)],
-                    [rf(32), rf(36), rf(40), rf(44)],
-                ])
-            } else {
-                None
-            };
-
-            let indexed = match geom.index_type {
-                0 | 1 => {
-                    if geom.index_address == 0 {
-                        return Err("BLAS indexed geometry missing index_address".into());
-                    }
-                    true
-                }
-                u32::MAX | VK_INDEX_TYPE_NONE_KHR => false,
-                other => {
-                    return Err(format!("unsupported BLAS index_type {other}"));
-                }
-            };
-            let idx_count = prim_count
-                .checked_mul(3)
-                .ok_or("BLAS triangle index count overflow")?;
-            let mut indices = Vec::with_capacity(idx_count);
-            if indexed {
-                let elem_bytes = if geom.index_type == 0 { 2u64 } else { 4u64 };
-                let idx_bytes_len = u64::try_from(idx_count)
-                    .ok()
-                    .and_then(|n| n.checked_mul(elem_bytes))
-                    .ok_or("BLAS index buffer length overflow")?;
-                let idx_va = geom
-                    .index_address
-                    .checked_add(u64::from(range.primitive_offset))
-                    .ok_or("BLAS index VA overflow")?;
-                let ib = read_va(idx_va, idx_bytes_len)?;
-                if geom.index_type == 0 {
-                    for c in ib.chunks_exact(2) {
-                        let raw_idx = u32::from(u16::from_le_bytes([c[0], c[1]]));
-                        let idx = raw_idx
-                            .checked_add(range.first_vertex)
-                            .ok_or("BLAS vertex index + first_vertex overflow")?;
-                        if idx > geom.max_vertex {
-                            return Err(format!(
-                                "BLAS vertex index {idx} exceeds max_vertex {}",
-                                geom.max_vertex
-                            ));
-                        }
-                        indices.push(idx);
-                    }
-                } else {
-                    for c in ib.chunks_exact(4) {
-                        let raw_idx = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                        let idx = raw_idx
-                            .checked_add(range.first_vertex)
-                            .ok_or("BLAS vertex index + first_vertex overflow")?;
-                        if idx > geom.max_vertex {
-                            return Err(format!(
-                                "BLAS vertex index {idx} exceeds max_vertex {}",
-                                geom.max_vertex
-                            ));
-                        }
-                        indices.push(idx);
-                    }
-                }
-            } else {
-                let base_v = range.first_vertex;
-                for i in 0..idx_count {
-                    let i_u32 = u32::try_from(i).map_err(|_| "BLAS vertex index overflow")?;
-                    let idx = base_v
-                        .checked_add(i_u32)
-                        .ok_or("BLAS non-indexed vertex index overflow")?;
-                    if idx > geom.max_vertex {
-                        return Err(format!(
-                            "BLAS vertex index {idx} exceeds max_vertex {}",
-                            geom.max_vertex
-                        ));
-                    }
-                    indices.push(idx);
-                }
-            }
-
-            let min_idx = indices.iter().copied().min().unwrap_or(0);
-            let max_idx = indices.iter().copied().max().unwrap_or(0);
-            let vtx_base = if indexed {
-                geom.data_address
-            } else {
-                geom.data_address
-                    .checked_add(u64::from(range.primitive_offset))
-                    .ok_or("BLAS vertex VA overflow")?
-            };
-            let span_count = u64::from(max_idx - min_idx);
-            let dense_span_bytes = span_count
-                .checked_mul(stride)
-                .and_then(|b| b.checked_add(12));
-            let dense_limit = (idx_count as u64).saturating_mul(4).max(64);
-            let opaque = (geom.flags & 1) != 0;
-
-            if let Some(span_bytes) = dense_span_bytes.filter(|&b| {
-                span_count <= dense_limit && b <= MAX_CONTIGUOUS_VTX_BYTES
-            }) {
-                let read_base = vtx_base
-                    .checked_add(u64::from(min_idx).checked_mul(stride).ok_or("BLAS vtx VA overflow")?)
-                    .ok_or("BLAS vtx VA overflow")?;
-                let vb = read_va(read_base, span_bytes)?;
-                for p in 0..prim_count {
-                    let off0 = ((indices[p * 3] - min_idx) as usize) * (stride as usize);
-                    let off1 = ((indices[p * 3 + 1] - min_idx) as usize) * (stride as usize);
-                    let off2 = ((indices[p * 3 + 2] - min_idx) as usize) * (stride as usize);
-                    let mut v0 = read_f32x3_at(&vb, off0)?;
-                    let mut v1 = read_f32x3_at(&vb, off1)?;
-                    let mut v2 = read_f32x3_at(&vb, off2)?;
-                    if let Some(m) = &xform {
-                        v0 = transform_point(m, v0);
-                        v1 = transform_point(m, v1);
-                        v2 = transform_point(m, v2);
-                    }
-                    tris.push(TriangleInput {
-                        v0,
-                        v1,
-                        v2,
-                        geom_id: geom_idx as u32,
-                        prim_id: p as u32,
-                        opaque,
-                        double_sided: false,
-                    });
-                }
-            } else {
-                let mut vtx_cache: HashMap<u32, [f32; 3]> = HashMap::new();
-                for &idx in &indices {
-                    if let std::collections::hash_map::Entry::Vacant(e) = vtx_cache.entry(idx) {
-                        let va = vtx_base
-                            .checked_add(u64::from(idx).checked_mul(stride).ok_or("BLAS vtx VA overflow")?)
-                            .ok_or("BLAS vtx VA overflow")?;
-                        let bytes = read_va(va, 12)?;
-                        e.insert(read_f32x3_at(&bytes, 0)?);
-                    }
-                }
-                for p in 0..prim_count {
-                    let mut v0 = vtx_cache[&indices[p * 3]];
-                    let mut v1 = vtx_cache[&indices[p * 3 + 1]];
-                    let mut v2 = vtx_cache[&indices[p * 3 + 2]];
-                    if let Some(m) = &xform {
-                        v0 = transform_point(m, v0);
-                        v1 = transform_point(m, v1);
-                        v2 = transform_point(m, v2);
-                    }
-                    tris.push(TriangleInput {
-                        v0,
-                        v1,
-                        v2,
-                        geom_id: geom_idx as u32,
-                        prim_id: p as u32,
-                        opaque,
-                        double_sided: false,
-                    });
-                }
+        for (geom_id, gtris, opaque) in geoms {
+            for (p, [v0, v1, v2]) in gtris.into_iter().enumerate() {
+                tris.push(TriangleInput {
+                    v0,
+                    v1,
+                    v2,
+                    geom_id,
+                    prim_id: p as u32,
+                    opaque,
+                    double_sided: false,
+                });
             }
         }
         build_blas(&tris, opts).map_err(|e| format!("build_blas failed: {e}"))?
