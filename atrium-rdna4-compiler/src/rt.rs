@@ -1,0 +1,2339 @@
+//! Hardware Ray Tracing (`SPV_KHR_ray_query` + `SPV_KHR_ray_tracing`) lowering for GFX12 (RDNA4).
+//!
+//! Lowers `RayQuery*` operations directly to native GFX12 BVH8 hardware instructions:
+//! - `IMAGE_BVH8_INTERSECT_RAY` (`ENC_VIMAGE` op 129, 128-bit `RSRC`, 11 input VGPRs, 10 output VGPRs)
+//! - Explicit per-lane LDS traversal stack (`DS_STORE_B32` / `DS_LOAD_B32`) + `S_WAIT_BVHCNT`
+//!
+//! Also provides [`link_rt_uber_gir`] and [`compile_rt_uber_kernel`] to link RayGen, Miss,
+//! ClosestHit, AnyHit, Intersection, and Callable GIR stages into a single RDNA4 compute
+//! kernel using hardware BVH8 ray queries and Shader Binding Table (SBT) dispatch.
+
+use crate::isel::Isel;
+use crate::mir::*;
+use crate::{compile_with, Binary, Error, Options};
+use atrium_gir::*;
+use std::collections::HashMap;
+
+/// Root BVH8 node pointer byte offset (dword 2 in `AccelStructHeader` at byte offset 8).
+const ACCEL_ROOT_NODE_OFFSET: i32 = 8;
+/// Default root BVH8 node pointer when starting at offset 128 (`QuantizedBVH8BoxNode` = 5).
+const DEFAULT_ROOT_NODE_PTR: u32 = ((128 >> 3) & !0xf) | 5;
+/// Hardware sentinel for invalid / missed BVH8 child node slots.
+const INVALID_NODE: u32 = 0xffff_ffff;
+/// Maximum number of 32-bit node pointers stored in a lane's LDS traversal stack.
+const BVH_STACK_DEPTH: u32 = 32;
+/// Per-invocation LDS traversal stack stride in bytes (32 dwords per lane).
+pub const BVH_STACK_STRIDE_BYTES: u32 = BVH_STACK_DEPTH * 4;
+/// Maximum BVH traversal loop iterations per `ray_query_proceed` call (GPU hang guard).
+const BVH_STEP_BUDGET: u32 = 4096;
+
+/// Constant GFX12 global 42-bit BVH8 `SQ_IMG_RSRC` (matching Mesa `create_bvh_descriptor`):
+/// `sort_triangles_first | box_sort_enable`, `bvh_size = 1<<42`,
+/// `compressed_format_en | wide_sort_en | instance_en | pointer_flags | triangle_return_mode=IJ | (1<<31)`.
+const GFX12_GLOBAL_BVH_RSRC: [u32; 4] = [0, 0x8010_0000, 0xffff_ffff, 0x81ea_03ff];
+
+/// Ray flags (Vulkan / `SPV_KHR_ray_query` `RayFlags`).
+const RAY_FLAG_OPAQUE: u32 = 1;
+const RAY_FLAG_NO_OPAQUE: u32 = 2;
+const RAY_FLAG_TERMINATE_ON_FIRST_HIT: u32 = 4;
+
+/// Maximum inline recursion depth when `ClosestHit` issues nested `TraceRay` (e.g., shadow rays).
+const MAX_RT_INLINE_DEPTH: usize = 2;
+
+/// Per-`RayQuery` slot VGPR state held across `Initialize`, `Proceed`, and `Get`.
+#[derive(Clone)]
+pub(crate) struct RayQueryRegs {
+    /// Per-lane 64-bit active BVH base address shifted right by 3 bits (`va >> 3`, `Class::V, 2`).
+    cur_bvh_base: VR,
+    /// Per-lane 64-bit TLAS base VA saved on `RayQueryInitialize` (`Class::V, 2`).
+    tlas_va: VR,
+    /// Current 32-bit BVH8 node pointer.
+    node_ptr: VR,
+    /// Per-lane LDS traversal stack byte base (`tid * BVH_STACK_STRIDE_BYTES + slot_lds_base`).
+    stack_base_v: VR,
+    /// Per-lane LDS traversal stack depth (`0..32`).
+    stack_sp: VR,
+    /// Saved TLAS stack depth when descending into a BLAS instance.
+    tlas_sp: VR,
+    /// Non-zero while traversing inside a BLAS instance.
+    in_blas: VR,
+    /// `ray_flags` (`u32`) and `cull_mask` (`u32`).
+    flags: VR,
+    cull_mask: VR,
+    t_min: VR,
+    t_max: VR,
+    world_orig: [VR; 3],
+    world_dir: [VR; 3],
+    cur_orig: [VR; 3],
+    cur_dir: [VR; 3],
+    /// Temporary active instance metadata during BLAS traversal.
+    cur_inst_id: VR,
+    cur_inst_custom: VR,
+    cur_sbt_off: VR,
+    /// Candidate intersection state.
+    cand_type: VR,
+    cand_t: VR,
+    cand_u: VR,
+    cand_v: VR,
+    cand_prim_id: VR,
+    cand_geom_id: VR,
+    cand_inst_id: VR,
+    cand_inst_custom: VR,
+    cand_sbt_off: VR,
+    cand_front_face: VR,
+    cand_opaque: VR,
+    /// Committed intersection state.
+    comm_type: VR,
+    comm_t: VR,
+    comm_u: VR,
+    comm_v: VR,
+    comm_prim_id: VR,
+    comm_geom_id: VR,
+    comm_inst_id: VR,
+    comm_inst_custom: VR,
+    comm_sbt_off: VR,
+    comm_front_face: VR,
+}
+
+impl<'a> Isel<'a> {
+    fn alloc_rq_regs(&mut self) -> RayQueryRegs {
+        let cur_bvh_base = self.vreg(Class::V, 2);
+        let tlas_va = self.vreg(Class::V, 2);
+        let mut reg1 = || self.vreg(Class::V, 1);
+        RayQueryRegs {
+            cur_bvh_base,
+            tlas_va,
+            node_ptr: reg1(),
+            stack_base_v: reg1(),
+            stack_sp: reg1(),
+            tlas_sp: reg1(),
+            in_blas: reg1(),
+            flags: reg1(),
+            cull_mask: reg1(),
+            t_min: reg1(),
+            t_max: reg1(),
+            world_orig: [reg1(), reg1(), reg1()],
+            world_dir: [reg1(), reg1(), reg1()],
+            cur_orig: [reg1(), reg1(), reg1()],
+            cur_dir: [reg1(), reg1(), reg1()],
+            cur_inst_id: reg1(),
+            cur_inst_custom: reg1(),
+            cur_sbt_off: reg1(),
+            cand_type: reg1(),
+            cand_t: reg1(),
+            cand_u: reg1(),
+            cand_v: reg1(),
+            cand_prim_id: reg1(),
+            cand_geom_id: reg1(),
+            cand_inst_id: reg1(),
+            cand_inst_custom: reg1(),
+            cand_sbt_off: reg1(),
+            cand_front_face: reg1(),
+            cand_opaque: reg1(),
+            comm_type: reg1(),
+            comm_t: reg1(),
+            comm_u: reg1(),
+            comm_v: reg1(),
+            comm_prim_id: reg1(),
+            comm_geom_id: reg1(),
+            comm_inst_id: reg1(),
+            comm_inst_custom: reg1(),
+            comm_sbt_off: reg1(),
+            comm_front_face: reg1(),
+        }
+    }
+
+    fn copy_vr(&mut self, dst: VR, src: O) {
+        self.valu("V_MOV_B32", O::R(dst, 0), vec![src], 0);
+    }
+
+    fn zero_rq_regs(&mut self, rq: &RayQueryRegs) {
+        let zeros = [
+            rq.stack_base_v,
+            rq.stack_sp,
+            rq.tlas_sp,
+            rq.in_blas,
+            rq.flags,
+            rq.cull_mask,
+            rq.t_min,
+            rq.t_max,
+            rq.cur_inst_id,
+            rq.cur_inst_custom,
+            rq.cur_sbt_off,
+            rq.cand_type,
+            rq.cand_t,
+            rq.cand_u,
+            rq.cand_v,
+            rq.cand_prim_id,
+            rq.cand_geom_id,
+            rq.cand_inst_id,
+            rq.cand_inst_custom,
+            rq.cand_sbt_off,
+            rq.cand_front_face,
+            rq.cand_opaque,
+            rq.comm_type,
+            rq.comm_t,
+            rq.comm_u,
+            rq.comm_v,
+            rq.comm_prim_id,
+            rq.comm_geom_id,
+            rq.comm_inst_id,
+            rq.comm_inst_custom,
+            rq.comm_sbt_off,
+            rq.comm_front_face,
+        ];
+        for v in zeros {
+            self.copy_vr(v, O::Imm(0));
+        }
+        self.copy_vr(rq.node_ptr, O::Imm(INVALID_NODE));
+        for k in 0..3 {
+            self.copy_vr(rq.world_orig[k], O::Imm(0));
+            self.copy_vr(rq.world_dir[k], O::Imm(0));
+            self.copy_vr(rq.cur_orig[k], O::Imm(0));
+            self.copy_vr(rq.cur_dir[k], O::Imm(0));
+        }
+        for c in 0..2u8 {
+            self.valu("V_MOV_B32", O::R(rq.cur_bvh_base, c), vec![O::Imm(0)], 0);
+            self.valu("V_MOV_B32", O::R(rq.tlas_va, c), vec![O::Imm(0)], 0);
+        }
+    }
+
+    /// Recover the 64-bit BVH base VA (`Class::S, 2`) from a 4-SGPR `SQ_IMG_RSRC`.
+    fn bvh_base_va_sgpr(&mut self, rsrc: O) -> VR {
+        let base = self.vreg(Class::S, 2);
+        let O::R(rs, off) = rsrc else {
+            unreachable!("accel_rsrc returns O::R")
+        };
+        let w0 = O::R(rs, off);
+        let w1 = O::R(rs, off + 1);
+        let hi0 = O::R(self.vreg(Class::S, 1), 0);
+        let hi1 = O::R(self.vreg(Class::S, 1), 0);
+        self.salu("S_LSHL_B32", O::R(base, 0), vec![w0, O::Imm(8)]);
+        self.salu("S_LSHR_B32", hi0, vec![w0, O::Imm(24)]);
+        self.salu("S_LSHL_B32", hi1, vec![w1, O::Imm(8)]);
+        self.salu("S_OR_B32", O::R(base, 1), vec![hi0, hi1]);
+        base
+    }
+
+    /// Store `(va_s >> 3)` into a 2-VGPR `cur_bvh_base`.
+    fn set_bvh_base_from_sgpr(&mut self, dst: VR, va_s: VR) {
+        let lo_s = O::R(self.vreg(Class::S, 1), 0);
+        let hi_s = O::R(self.vreg(Class::S, 1), 0);
+        let hi_sh = O::R(self.vreg(Class::S, 1), 0);
+        self.salu("S_LSHR_B32", lo_s, vec![O::R(va_s, 0), O::Imm(3)]);
+        self.salu("S_LSHL_B32", hi_sh, vec![O::R(va_s, 1), O::Imm(29)]);
+        self.salu("S_OR_B32", lo_s, vec![lo_s, hi_sh]);
+        self.salu("S_LSHR_B32", hi_s, vec![O::R(va_s, 1), O::Imm(3)]);
+        self.valu("V_MOV_B32", O::R(dst, 0), vec![lo_s], 0);
+        self.valu("V_MOV_B32", O::R(dst, 1), vec![hi_s], 0);
+    }
+
+    /// Store `(va_v >> 3)` into a 2-VGPR `cur_bvh_base`.
+    fn set_bvh_base_from_vgpr(&mut self, dst: VR, va_v: VR) {
+        let lo_v = O::R(self.vreg(Class::V, 1), 0);
+        let hi_sh = O::R(self.vreg(Class::V, 1), 0);
+        self.valu("V_LSHRREV_B32", lo_v, vec![O::Imm(3), O::R(va_v, 0)], 0);
+        self.valu("V_LSHLREV_B32", hi_sh, vec![O::Imm(29), O::R(va_v, 1)], 0);
+        self.valu("V_OR_B32", O::R(dst, 0), vec![lo_v, hi_sh], 0);
+        self.valu("V_LSHRREV_B32", O::R(dst, 1), vec![O::Imm(3), O::R(va_v, 1)], 0);
+    }
+
+    /// Push one BVH node pointer onto the bounded per-lane LDS stack (`stack_sp < 32`).
+    fn push_bvh_stack(&mut self, rq: &RayQueryRegs, node_v: O) {
+        let not_inv = O::R(self.vreg(Class::S, 1), 0);
+        let has_room = O::R(self.vreg(Class::S, 1), 0);
+        let do_push = O::R(self.vreg(Class::S, 1), 0);
+        self.valu("V_CMP_NE_U32", not_inv, vec![node_v, O::Imm(INVALID_NODE)], 0);
+        self.valu("V_CMP_LT_U32", has_room, vec![O::R(rq.stack_sp, 0), O::Imm(BVH_STACK_DEPTH)], 0);
+        self.salu("S_AND_B32", do_push, vec![not_inv, has_room]);
+        let save = O::R(self.vreg(Class::S, 1), 0);
+        let l_skip = self.label();
+        self.salu("S_AND_SAVEEXEC_B32", save, vec![do_push]);
+        self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_skip });
+        let off = O::R(self.vreg(Class::V, 1), 0);
+        let addr = O::R(self.vreg(Class::V, 1), 0);
+        self.valu("V_LSHLREV_B32", off, vec![O::Imm(2), O::R(rq.stack_sp, 0)], 0);
+        self.valu("V_ADD_NC_U32", addr, vec![O::R(rq.stack_base_v, 0), off], 0);
+        self.mi.push(MI::Ds {
+            name: "DS_STORE_B32",
+            vdst: None,
+            addr,
+            data: Some(node_v),
+            data1: None,
+            off: 0,
+        });
+        self.valu("V_ADD_NC_U32", O::R(rq.stack_sp, 0), vec![O::R(rq.stack_sp, 0), O::Imm(1)], 0);
+        self.mi.push(MI::Label(l_skip));
+        self.salu("S_MOV_B32", O::Exec, vec![save]);
+    }
+
+    /// Pop one BVH node pointer from the bounded per-lane LDS stack, returning `INVALID_NODE`
+    /// when `stack_sp <= (in_blas != 0 ? tlas_sp : 0)`.
+    fn pop_bvh_stack(&mut self, rq: &RayQueryRegs, dst_node_ptr: VR) {
+        let in_b = O::R(self.vreg(Class::S, 1), 0);
+        let min_sp = O::R(self.vreg(Class::V, 1), 0);
+        self.valu("V_CMP_NE_U32", in_b, vec![O::R(rq.in_blas, 0), O::Imm(0)], 0);
+        self.valu("V_CNDMASK_B32", min_sp, vec![O::Imm(0), O::R(rq.tlas_sp, 0), in_b], 0);
+        let can_pop = O::R(self.vreg(Class::S, 1), 0);
+        self.valu("V_CMP_GT_U32", can_pop, vec![O::R(rq.stack_sp, 0), min_sp], 0);
+        self.copy_vr(dst_node_ptr, O::Imm(INVALID_NODE));
+        let save = O::R(self.vreg(Class::S, 1), 0);
+        let l_skip = self.label();
+        self.salu("S_AND_SAVEEXEC_B32", save, vec![can_pop]);
+        self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_skip });
+        self.valu("V_SUB_NC_U32", O::R(rq.stack_sp, 0), vec![O::R(rq.stack_sp, 0), O::Imm(1)], 0);
+        let off = O::R(self.vreg(Class::V, 1), 0);
+        let addr = O::R(self.vreg(Class::V, 1), 0);
+        self.valu("V_LSHLREV_B32", off, vec![O::Imm(2), O::R(rq.stack_sp, 0)], 0);
+        self.valu("V_ADD_NC_U32", addr, vec![O::R(rq.stack_base_v, 0), off], 0);
+        self.mi.push(MI::Ds {
+            name: "DS_LOAD_B32",
+            vdst: Some(O::R(dst_node_ptr, 0)),
+            addr,
+            data: None,
+            data1: None,
+            off: 0,
+        });
+        self.mi.push(MI::Label(l_skip));
+        self.salu("S_MOV_B32", O::Exec, vec![save]);
+    }
+
+    /// Reserve LDS stack space for `num_rqs` ray queries and allocate their VGPR state at entry.
+    pub(crate) fn preallocate_ray_queries(&mut self, rq_accels: &[(u32, (u32, u32))]) -> Result<(), Error> {
+        if rq_accels.is_empty() {
+            return Ok(());
+        }
+        let mut lds = self.lds_bytes.max(self.f.workgroup_bytes).next_multiple_of(16);
+        let wg_threads = match self.f.stage {
+            Stage::Vertex | Stage::Fragment => 32u32,
+            _ => (self.f.local_size[0].max(1))
+                .saturating_mul(self.f.local_size[1].max(1))
+                .saturating_mul(self.f.local_size[2].max(1))
+                .max(1),
+        };
+        let tid = self.linear_thread_id();
+        for &(rq_id, accel) in rq_accels {
+            if self.ray_queries.contains_key(&rq_id) {
+                continue;
+            }
+            let _ = self.accel_rsrc(accel)?;
+            let regs = self.alloc_rq_regs();
+            self.zero_rq_regs(&regs);
+            let stack_off = O::R(self.vreg(Class::V, 1), 0);
+            self.valu("V_MUL_LO_U32", stack_off, vec![tid, O::Imm(BVH_STACK_STRIDE_BYTES)], 0);
+            self.valu("V_ADD_NC_U32", O::R(regs.stack_base_v, 0), vec![stack_off, O::Imm(lds)], 0);
+            self.rq_stack_base.insert(rq_id, lds);
+            lds = lds.saturating_add(wg_threads.saturating_mul(BVH_STACK_STRIDE_BYTES));
+            self.ray_queries.insert(rq_id, regs);
+        }
+        self.lds_bytes = lds;
+        Ok(())
+    }
+
+    fn linear_thread_id(&mut self) -> O {
+        if matches!(self.f.stage, Stage::Vertex | Stage::Fragment) {
+            return self.lane_id();
+        }
+        let ls = self.f.local_size;
+        let t = O::R(self.vreg(Class::V, 1), 0);
+        let d = O::R(self.vreg(Class::V, 1), 0);
+        self.valu("V_BFE_U32", t, vec![O::PV(0), O::Imm(20), O::Imm(10)], 0);
+        self.valu("V_BFE_U32", d, vec![O::PV(0), O::Imm(10), O::Imm(10)], 0);
+        self.valu("V_MAD_U32_U24", t, vec![t, O::Imm(ls[1]), d], 0);
+        self.valu("V_BFE_U32", d, vec![O::PV(0), O::Imm(0), O::Imm(10)], 0);
+        self.valu("V_MAD_U32_U24", d, vec![t, O::Imm(ls[0]), d], 0);
+        d
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ray_query_init(
+        &mut self,
+        rq_id: u32,
+        accel: (u32, u32),
+        ray_flags: ValueId,
+        cull_mask: ValueId,
+        origin: ValueId,
+        t_min: ValueId,
+        direction: ValueId,
+        t_max: ValueId,
+    ) -> Result<(), Error> {
+        let rsrc_s = self.accel_rsrc(accel)?;
+        let rq = self.ray_queries.get(&rq_id).cloned().ok_or_else(|| {
+            Error::Internal(format!("ray query {rq_id} was not preallocated"))
+        })?;
+        // Reset stack pointers to this lane's base and clear candidate/committed hit state.
+        let tid = self.linear_thread_id();
+        let stack_base = self.rq_stack_base[&rq_id];
+        let stack_off = O::R(self.vreg(Class::V, 1), 0);
+        self.valu("V_MUL_LO_U32", stack_off, vec![tid, O::Imm(BVH_STACK_STRIDE_BYTES)], 0);
+        self.valu("V_ADD_NC_U32", O::R(rq.stack_base_v, 0), vec![stack_off, O::Imm(stack_base)], 0);
+        self.copy_vr(rq.stack_sp, O::Imm(0));
+        self.copy_vr(rq.tlas_sp, O::Imm(0));
+
+        let rf = self.src(ray_flags, 0)?;
+        let cm = self.src(cull_mask, 0)?;
+        let t0 = self.src(t_min, 0)?;
+        let t1 = self.src(t_max, 0)?;
+        self.copy_vr(rq.flags, rf);
+        self.copy_vr(rq.cull_mask, cm);
+        self.copy_vr(rq.t_min, t0);
+        self.copy_vr(rq.t_max, t1);
+        for k in 0..3 {
+            let o = self.src(origin, k as u8)?;
+            let d = self.src(direction, k as u8)?;
+            self.copy_vr(rq.world_orig[k], o);
+            self.copy_vr(rq.cur_orig[k], o);
+            self.copy_vr(rq.world_dir[k], d);
+            self.copy_vr(rq.cur_dir[k], d);
+        }
+
+        // Load root_node_ptr from AccelStructHeader dword 2 (offset 8): 0x15 or INVALID_NODE,
+        // save tlas_va for later BLAS->TLAS returns / re-init, and initialize cur_bvh_base = tlas_va >> 3.
+        let base_va = self.bvh_base_va_sgpr(rsrc_s);
+        self.valu("V_MOV_B32", O::R(rq.tlas_va, 0), vec![O::R(base_va, 0)], 0);
+        self.valu("V_MOV_B32", O::R(rq.tlas_va, 1), vec![O::R(base_va, 1)], 0);
+        self.set_bvh_base_from_sgpr(rq.cur_bvh_base, base_va);
+        let root_s = self.vreg(Class::S, 1);
+        self.mi.push(MI::Smem {
+            name: "S_LOAD_B32",
+            sdst: O::R(root_s, 0),
+            sbase: O::R(base_va, 0),
+            soff: None,
+            ioff: ACCEL_ROOT_NODE_OFFSET,
+        });
+        let root_v = O::R(self.vreg(Class::V, 1), 0);
+        self.valu("V_MOV_B32", root_v, vec![O::R(root_s, 0)], 0);
+        // Guard against uninitialized zero header in dry tests: 0 maps to DEFAULT_ROOT_NODE_PTR.
+        let is_zero = O::R(self.vreg(Class::S, 1), 0);
+        self.valu("V_CMP_EQ_U32", is_zero, vec![root_v, O::Imm(0)], 0);
+        self.valu(
+            "V_CNDMASK_B32",
+            O::R(rq.node_ptr, 0),
+            vec![root_v, O::Imm(DEFAULT_ROOT_NODE_PTR), is_zero],
+            0,
+        );
+
+        self.copy_vr(rq.in_blas, O::Imm(0));
+        self.copy_vr(rq.cand_type, O::Imm(0));
+        self.copy_vr(rq.comm_type, O::Imm(0));
+        self.copy_vr(rq.cand_t, O::Imm(0));
+        self.copy_vr(rq.comm_t, O::Imm(0));
+        Ok(())
+    }
+
+    pub(crate) fn ray_query_terminate(&mut self, rq_id: u32) -> Result<(), Error> {
+        let rq = self.ray_queries.get(&rq_id).cloned().ok_or_else(|| {
+            Error::Internal(format!("ray query {rq_id} was not preallocated"))
+        })?;
+        self.copy_vr(rq.node_ptr, O::Imm(INVALID_NODE));
+        self.copy_vr(rq.in_blas, O::Imm(0));
+        Ok(())
+    }
+
+    pub(crate) fn ray_query_generate_intersection(&mut self, rq_id: u32, hit_t: ValueId) -> Result<(), Error> {
+        let rq = self.ray_queries.get(&rq_id).cloned().ok_or_else(|| {
+            Error::Internal(format!("ray query {rq_id} was not preallocated"))
+        })?;
+        let ht = self.src(hit_t, 0)?;
+        let c_aabb = O::R(self.vreg(Class::S, 1), 0);
+        let c_ge = O::R(self.vreg(Class::S, 1), 0);
+        let c_le = O::R(self.vreg(Class::S, 1), 0);
+        let ok = O::R(self.vreg(Class::S, 1), 0);
+        self.valu("V_CMP_EQ_U32", c_aabb, vec![O::R(rq.cand_type, 0), O::Imm(2)], 0);
+        self.valu("V_CMP_GE_F32", c_ge, vec![ht, O::R(rq.t_min, 0)], 0);
+        self.valu("V_CMP_LE_F32", c_le, vec![ht, O::R(rq.t_max, 0)], 0);
+        self.salu("S_AND_B32", ok, vec![c_aabb, c_ge]);
+        self.salu("S_AND_B32", ok, vec![ok, c_le]);
+        self.valu(
+            "V_CNDMASK_B32",
+            O::R(rq.cand_t, 0),
+            vec![O::R(rq.cand_t, 0), ht, ok],
+            0,
+        );
+        self.valu(
+            "V_CNDMASK_B32",
+            O::R(rq.cand_type, 0),
+            vec![O::R(rq.cand_type, 0), O::Imm(1), ok],
+            0,
+        );
+        self.valu("V_CNDMASK_B32", O::R(rq.cand_u, 0), vec![O::R(rq.cand_u, 0), O::Imm(0), ok], 0);
+        self.valu("V_CNDMASK_B32", O::R(rq.cand_v, 0), vec![O::R(rq.cand_v, 0), O::Imm(0), ok], 0);
+        Ok(())
+    }
+
+    pub(crate) fn ray_query_confirm_intersection(&mut self, rq_id: u32) -> Result<(), Error> {
+        let rq = self.ray_queries.get(&rq_id).cloned().ok_or_else(|| {
+            Error::Internal(format!("ray query {rq_id} was not preallocated"))
+        })?;
+        self.copy_vr(rq.comm_type, O::Imm(1));
+        self.copy_vr(rq.comm_t, O::R(rq.cand_t, 0));
+        self.copy_vr(rq.comm_u, O::R(rq.cand_u, 0));
+        self.copy_vr(rq.comm_v, O::R(rq.cand_v, 0));
+        self.copy_vr(rq.comm_prim_id, O::R(rq.cand_prim_id, 0));
+        self.copy_vr(rq.comm_geom_id, O::R(rq.cand_geom_id, 0));
+        self.copy_vr(rq.comm_inst_id, O::R(rq.cand_inst_id, 0));
+        self.copy_vr(rq.comm_inst_custom, O::R(rq.cand_inst_custom, 0));
+        self.copy_vr(rq.comm_sbt_off, O::R(rq.cand_sbt_off, 0));
+        self.copy_vr(rq.comm_front_face, O::R(rq.cand_front_face, 0));
+        self.copy_vr(rq.t_max, O::R(rq.cand_t, 0));
+        Ok(())
+    }
+
+    pub(crate) fn ray_query_get(
+        &mut self,
+        rq_id: u32,
+        field: RayQueryField,
+        committed: Option<ValueId>,
+        res: ValueId,
+    ) -> Result<(), Error> {
+        let rq = self.ray_queries.get(&rq_id).cloned().ok_or_else(|| {
+            Error::Internal(format!("ray query {rq_id} was not preallocated"))
+        })?;
+        enum Pick {
+            Static(bool),
+            Dynamic(O),
+        }
+        let pick = match committed {
+            None => Pick::Static(true),
+            Some(c) => match self.consts.get(&c).copied() {
+                Some(v) => Pick::Static(v != 0),
+                None => Pick::Dynamic(self.src(c, 0)?),
+            },
+        };
+        let select_rq_vr = |me: &mut Self, cand: VR, comm: VR| -> O {
+            match &pick {
+                Pick::Static(true) => O::R(comm, 0),
+                Pick::Static(false) => O::R(cand, 0),
+                Pick::Dynamic(mask) => {
+                    let t = O::R(me.vreg(Class::V, 1), 0);
+                    me.valu("V_CNDMASK_B32", t, vec![O::R(cand, 0), O::R(comm, 0), *mask], 0);
+                    t
+                }
+            }
+        };
+        match field {
+            RayQueryField::IntersectionType => {
+                let v = select_rq_vr(self, rq.cand_type, rq.comm_type);
+                let d = O::R(self.def_v(res), 0);
+                self.valu("V_MOV_B32", d, vec![v], 0);
+            }
+            RayQueryField::T => {
+                let v = select_rq_vr(self, rq.cand_t, rq.comm_t);
+                let d = O::R(self.def_v(res), 0);
+                self.valu("V_MOV_B32", d, vec![v], 0);
+            }
+            RayQueryField::InstanceCustomIndex => {
+                let v = select_rq_vr(self, rq.cand_inst_custom, rq.comm_inst_custom);
+                let d = O::R(self.def_v(res), 0);
+                self.valu("V_MOV_B32", d, vec![v], 0);
+            }
+            RayQueryField::InstanceId => {
+                let v = select_rq_vr(self, rq.cand_inst_id, rq.comm_inst_id);
+                let d = O::R(self.def_v(res), 0);
+                self.valu("V_MOV_B32", d, vec![v], 0);
+            }
+            RayQueryField::InstanceSbtOffset => {
+                let v = select_rq_vr(self, rq.cand_sbt_off, rq.comm_sbt_off);
+                let d = O::R(self.def_v(res), 0);
+                self.valu("V_MOV_B32", d, vec![v], 0);
+            }
+            RayQueryField::GeometryIndex => {
+                let v = select_rq_vr(self, rq.cand_geom_id, rq.comm_geom_id);
+                let d = O::R(self.def_v(res), 0);
+                self.valu("V_MOV_B32", d, vec![v], 0);
+            }
+            RayQueryField::PrimitiveIndex => {
+                let v = select_rq_vr(self, rq.cand_prim_id, rq.comm_prim_id);
+                let d = O::R(self.def_v(res), 0);
+                self.valu("V_MOV_B32", d, vec![v], 0);
+            }
+            RayQueryField::Barycentrics => {
+                let u = select_rq_vr(self, rq.cand_u, rq.comm_u);
+                let v = select_rq_vr(self, rq.cand_v, rq.comm_v);
+                let d = self.def_v(res);
+                self.valu("V_MOV_B32", O::R(d, 0), vec![u], 0);
+                self.valu("V_MOV_B32", O::R(d, 1), vec![v], 0);
+            }
+            RayQueryField::FrontFace => {
+                let v = select_rq_vr(self, rq.cand_front_face, rq.comm_front_face);
+                let d = O::R(self.def_s(res), 0);
+                self.valu("V_CMP_NE_U32", d, vec![v, O::Imm(0)], 0);
+            }
+            RayQueryField::CandidateAabbOpaque => {
+                let d = O::R(self.def_s(res), 0);
+                self.valu("V_CMP_NE_U32", d, vec![O::R(rq.cand_opaque, 0), O::Imm(0)], 0);
+            }
+            RayQueryField::WorldRayOrigin => {
+                let d = self.def_v(res);
+                for k in 0..3 {
+                    self.valu("V_MOV_B32", O::R(d, k as u8), vec![O::R(rq.world_orig[k], 0)], 0);
+                }
+            }
+            RayQueryField::WorldRayDirection => {
+                let d = self.def_v(res);
+                for k in 0..3 {
+                    self.valu("V_MOV_B32", O::R(d, k as u8), vec![O::R(rq.world_dir[k], 0)], 0);
+                }
+            }
+            RayQueryField::RayTMin => {
+                let d = O::R(self.def_v(res), 0);
+                self.valu("V_MOV_B32", d, vec![O::R(rq.t_min, 0)], 0);
+            }
+            RayQueryField::RayFlags => {
+                let d = O::R(self.def_v(res), 0);
+                self.valu("V_MOV_B32", d, vec![O::R(rq.flags, 0)], 0);
+            }
+            RayQueryField::ObjectRayOrigin => {
+                let d = self.def_v(res);
+                for k in 0..3 {
+                    self.valu("V_MOV_B32", O::R(d, k as u8), vec![O::R(rq.cur_orig[k], 0)], 0);
+                }
+            }
+            RayQueryField::ObjectRayDirection => {
+                let d = self.def_v(res);
+                for k in 0..3 {
+                    self.valu("V_MOV_B32", O::R(d, k as u8), vec![O::R(rq.cur_dir[k], 0)], 0);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ray_query_proceed(&mut self, rq_id: u32, res: ValueId) -> Result<(), Error> {
+        let rq = self.ray_queries.get(&rq_id).cloned().ok_or_else(|| {
+            Error::Internal(format!("ray query {rq_id} was not preallocated"))
+        })?;
+        let proceed_mask = self.def_s(res);
+        self.salu("S_MOV_B32", O::R(proceed_mask, 0), vec![O::Imm(0)]);
+
+        let outer_exec = self.vreg(Class::S, 1);
+        self.salu("S_MOV_B32", O::R(outer_exec, 0), vec![O::Exec]);
+        let l_done = self.label();
+        self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_done });
+
+        let global_bvh_rsrc = self.vreg(Class::S, 4);
+        for (c, &word) in GFX12_GLOBAL_BVH_RSRC.iter().enumerate() {
+            self.salu("S_MOV_B32", O::R(global_bvh_rsrc, c as u8), vec![O::Imm(word)]);
+        }
+
+        let step_budget = self.vreg(Class::V, 1);
+        self.copy_vr(step_budget, O::Imm(BVH_STEP_BUDGET));
+
+        let l_top = self.label();
+        self.mi.push(MI::LoopBegin);
+        self.mi.push(MI::Label(l_top));
+
+        // 0) Guard against GPU hang: drop lanes whose traversal step budget reaches 0.
+        let has_budget = O::R(self.vreg(Class::S, 1), 0);
+        self.valu("V_CMP_NE_U32", has_budget, vec![O::R(step_budget, 0), O::Imm(0)], 0);
+        self.salu("S_AND_B32", O::Exec, vec![O::Exec, has_budget]);
+        self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_done });
+        self.valu("V_SUB_NC_U32", O::R(step_budget, 0), vec![O::R(step_budget, 0), O::Imm(1)], 0);
+
+        // 1) If node_ptr == INVALID_NODE and we were traversing a BLAS, pop back to TLAS.
+        let is_inv = O::R(self.vreg(Class::S, 1), 0);
+        let is_blas = O::R(self.vreg(Class::S, 1), 0);
+        let blas_ret = O::R(self.vreg(Class::S, 1), 0);
+        self.valu("V_CMP_EQ_U32", is_inv, vec![O::R(rq.node_ptr, 0), O::Imm(INVALID_NODE)], 0);
+        self.valu("V_CMP_NE_U32", is_blas, vec![O::R(rq.in_blas, 0), O::Imm(0)], 0);
+        self.salu("S_AND_B32", blas_ret, vec![is_inv, is_blas]);
+        let save_blas = O::R(self.vreg(Class::S, 1), 0);
+        let l_skip_blas_ret = self.label();
+        self.salu("S_AND_SAVEEXEC_B32", save_blas, vec![blas_ret]);
+        self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_skip_blas_ret });
+        self.copy_vr(rq.in_blas, O::Imm(0));
+        for k in 0..3 {
+            self.copy_vr(rq.cur_orig[k], O::R(rq.world_orig[k], 0));
+            self.copy_vr(rq.cur_dir[k], O::R(rq.world_dir[k], 0));
+        }
+        self.set_bvh_base_from_vgpr(rq.cur_bvh_base, rq.tlas_va);
+        self.pop_bvh_stack(&rq, rq.node_ptr);
+        self.mi.push(MI::Label(l_skip_blas_ret));
+        self.salu("S_MOV_B32", O::Exec, vec![save_blas]);
+
+        // 2) Drop lanes whose traversal ended (node_ptr == INVALID_NODE).
+        let still_inv = O::R(self.vreg(Class::S, 1), 0);
+        self.valu("V_CMP_EQ_U32", still_inv, vec![O::R(rq.node_ptr, 0), O::Imm(INVALID_NODE)], 0);
+        self.salu("S_AND_NOT1_B32", O::Exec, vec![O::Exec, still_inv]);
+        self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_done });
+
+        let node_type = O::R(self.vreg(Class::V, 1), 0);
+        self.valu("V_AND_B32", node_type, vec![O::R(rq.node_ptr, 0), O::Imm(0xf)], 0);
+
+        // 3) Case Instance node (node_type == 6): load HwInstanceNode and enter BLAS.
+        let is_inst = O::R(self.vreg(Class::S, 1), 0);
+        self.valu("V_CMP_EQ_U32", is_inst, vec![node_type, O::Imm(6)], 0);
+        let save_inst = O::R(self.vreg(Class::S, 1), 0);
+        let l_after_inst = self.label();
+        self.salu("S_AND_SAVEEXEC_B32", save_inst, vec![is_inst]);
+        self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_after_inst });
+        {
+            let wf_save = self.vreg(Class::S, 1);
+            self.salu("S_MOV_B32", O::R(wf_save, 0), vec![O::Exec]);
+            let l_wf = self.label();
+            self.mi.push(MI::LoopBegin);
+            self.mi.push(MI::Label(l_wf));
+            let tlas_va = self.vreg(Class::S, 2);
+            self.mi.push(MI::Valu {
+                name: "V_READFIRSTLANE_B32",
+                dst: O::R(tlas_va, 0),
+                sdst: None,
+                src: vec![O::R(rq.tlas_va, 0)],
+                neg: 0,
+            });
+            self.mi.push(MI::Valu {
+                name: "V_READFIRSTLANE_B32",
+                dst: O::R(tlas_va, 1),
+                sdst: None,
+                src: vec![O::R(rq.tlas_va, 1)],
+                neg: 0,
+            });
+            let eq_lo = O::R(self.vreg(Class::S, 1), 0);
+            let eq_hi = O::R(self.vreg(Class::S, 1), 0);
+            let eq_va = O::R(self.vreg(Class::S, 1), 0);
+            self.valu("V_CMP_EQ_U32", eq_lo, vec![O::R(rq.tlas_va, 0), O::R(tlas_va, 0)], 0);
+            self.valu("V_CMP_EQ_U32", eq_hi, vec![O::R(rq.tlas_va, 1), O::R(tlas_va, 1)], 0);
+            self.salu("S_AND_B32", eq_va, vec![eq_lo, eq_hi]);
+            let iter_save = O::R(self.vreg(Class::S, 1), 0);
+            self.salu("S_AND_SAVEEXEC_B32", iter_save, vec![eq_va]);
+
+            let inst_off = O::R(self.vreg(Class::V, 1), 0);
+            let shifted = O::R(self.vreg(Class::V, 1), 0);
+            self.valu("V_AND_B32", shifted, vec![O::R(rq.node_ptr, 0), O::Imm(!0xfu32)], 0);
+            self.valu("V_LSHLREV_B32", inst_off, vec![O::Imm(3), shifted], 0);
+            let w38 = O::R(self.vreg(Class::V, 1), 0);
+            self.mi.push(MI::Global {
+                name: "GLOBAL_LOAD_B32",
+                vdst: Some(w38),
+                vaddr: inst_off,
+                saddr: O::R(tlas_va, 0),
+                data: None,
+                ioff: 0x38,
+                th: 0,
+                scope: 0,
+            });
+            let inst_mask = O::R(self.vreg(Class::V, 1), 0);
+            let mask_and = O::R(self.vreg(Class::V, 1), 0);
+            self.valu("V_LSHRREV_B32", inst_mask, vec![O::Imm(24), w38], 0);
+            self.valu("V_AND_B32", mask_and, vec![inst_mask, O::R(rq.cull_mask, 0)], 0);
+            let keep = O::R(self.vreg(Class::S, 1), 0);
+            self.valu("V_CMP_NE_U32", keep, vec![mask_and, O::Imm(0)], 0);
+
+            // Culled instances just pop next TLAS node.
+            let culled = O::R(self.vreg(Class::S, 1), 0);
+            self.salu("S_AND_NOT1_B32", culled, vec![O::Exec, keep]);
+            let save_cull = O::R(self.vreg(Class::S, 1), 0);
+            let l_not_culled = self.label();
+            self.salu("S_AND_SAVEEXEC_B32", save_cull, vec![culled]);
+            self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_not_culled });
+            self.pop_bvh_stack(&rq, rq.node_ptr);
+            self.mi.push(MI::Label(l_not_culled));
+            self.salu("S_MOV_B32", O::Exec, vec![save_cull]);
+
+            // Active non-culled instance: descend into BLAS.
+            let save_enter = O::R(self.vreg(Class::S, 1), 0);
+            let l_done_enter = self.label();
+            self.salu("S_AND_SAVEEXEC_B32", save_enter, vec![keep]);
+            self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_done_enter });
+            self.valu("V_AND_B32", O::R(rq.cur_inst_custom, 0), vec![w38, O::Imm(0x00ff_ffff)], 0);
+            let w3c = O::R(self.vreg(Class::V, 1), 0);
+            self.mi.push(MI::Global {
+                name: "GLOBAL_LOAD_B32",
+                vdst: Some(w3c),
+                vaddr: inst_off,
+                saddr: O::R(tlas_va, 0),
+                data: None,
+                ioff: 0x3c,
+                th: 0,
+                scope: 0,
+            });
+            self.valu("V_AND_B32", O::R(rq.cur_sbt_off, 0), vec![w3c, O::Imm(0x00ff_ffff)], 0);
+            self.mi.push(MI::Global {
+                name: "GLOBAL_LOAD_B32",
+                vdst: Some(O::R(rq.cur_inst_id, 0)),
+                vaddr: inst_off,
+                saddr: O::R(tlas_va, 0),
+                data: None,
+                ioff: 0x70,
+                th: 0,
+                scope: 0,
+            });
+            self.mi.push(MI::Global {
+                name: "GLOBAL_LOAD_B32",
+                vdst: Some(O::R(rq.node_ptr, 0)),
+                vaddr: inst_off,
+                saddr: O::R(tlas_va, 0),
+                data: None,
+                ioff: 0x74,
+                th: 0,
+                scope: 0,
+            });
+            let blas_va = self.vreg(Class::V, 2);
+            self.mi.push(MI::Global {
+                name: "GLOBAL_LOAD_B64",
+                vdst: Some(O::R(blas_va, 0)),
+                vaddr: inst_off,
+                saddr: O::R(tlas_va, 0),
+                data: None,
+                ioff: 0x30,
+                th: 0,
+                scope: 0,
+            });
+            self.copy_vr(rq.tlas_sp, O::R(rq.stack_sp, 0));
+            self.set_bvh_base_from_vgpr(rq.cur_bvh_base, blas_va);
+
+            // Transform world ray to object ray via world_to_object (3x4 rows at 0x00, 0x10, 0x20).
+            for row in 0..3usize {
+                let r = self.vreg(Class::V, 4);
+                self.mi.push(MI::Global {
+                    name: "GLOBAL_LOAD_B128",
+                    vdst: Some(O::R(r, 0)),
+                    vaddr: inst_off,
+                    saddr: O::R(tlas_va, 0),
+                    data: None,
+                    ioff: (row * 16) as i32,
+                    th: 0,
+                    scope: 0,
+                });
+                let ox = O::R(rq.cur_orig[row], 0);
+                let dx = O::R(rq.cur_dir[row], 0);
+                self.valu("V_MOV_B32", ox, vec![O::R(r, 3)], 0);
+                self.valu("V_MOV_B32", dx, vec![O::Imm(0)], 0);
+                for k in 0..3 {
+                    self.valu("V_FMA_F32", ox, vec![O::R(r, k as u8), O::R(rq.world_orig[k], 0), ox], 0);
+                    self.valu("V_FMA_F32", dx, vec![O::R(r, k as u8), O::R(rq.world_dir[k], 0), dx], 0);
+                }
+            }
+            self.copy_vr(rq.in_blas, O::Imm(1));
+            self.mi.push(MI::Label(l_done_enter));
+            self.salu("S_MOV_B32", O::Exec, vec![save_enter]);
+
+            self.salu("S_AND_NOT1_B32", O::Exec, vec![iter_save, eq_va]);
+            self.mi.push(MI::Branch { name: "S_CBRANCH_EXECNZ", target: l_wf });
+            self.mi.push(MI::LoopEnd);
+            self.salu("S_MOV_B32", O::Exec, vec![O::R(wf_save, 0)]);
+        }
+        self.mi.push(MI::Label(l_after_inst));
+        self.salu("S_MOV_B32", O::Exec, vec![save_inst]);
+
+        // 4) Case Procedural AABB leaf (node_type == 7): emit candidate and break to caller.
+        let is_proc = O::R(self.vreg(Class::S, 1), 0);
+        self.valu("V_CMP_EQ_U32", is_proc, vec![node_type, O::Imm(7)], 0);
+        let save_proc = O::R(self.vreg(Class::S, 1), 0);
+        let l_after_proc = self.label();
+        self.salu("S_AND_SAVEEXEC_B32", save_proc, vec![is_proc]);
+        self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_after_proc });
+        {
+            self.copy_vr(rq.cand_type, O::Imm(2));
+            let pid = O::R(rq.cand_prim_id, 0);
+            self.valu("V_LSHRREV_B32", pid, vec![O::Imm(4), O::R(rq.node_ptr, 0)], 0);
+            self.copy_vr(rq.cand_inst_id, O::R(rq.cur_inst_id, 0));
+            self.copy_vr(rq.cand_inst_custom, O::R(rq.cur_inst_custom, 0));
+            self.copy_vr(rq.cand_sbt_off, O::R(rq.cur_sbt_off, 0));
+            self.copy_vr(rq.cand_opaque, O::Imm(0));
+            self.pop_bvh_stack(&rq, rq.node_ptr);
+            self.salu("S_OR_B32", O::R(proceed_mask, 0), vec![O::R(proceed_mask, 0), O::Exec]);
+        }
+        self.mi.push(MI::Label(l_after_proc));
+        self.salu("S_MOV_B32", O::Exec, vec![save_proc]);
+        // Drop lanes that yielded a procedural candidate for this Proceed() call.
+        self.salu("S_AND_NOT1_B32", O::Exec, vec![O::Exec, O::R(proceed_mask, 0)]);
+
+        // 5) Case BVH8 Box / Triangle (node_type <= 5): IMAGE_BVH8_INTERSECT_RAY!
+        let is_bvh = O::R(self.vreg(Class::S, 1), 0);
+        self.valu("V_CMP_LE_U32", is_bvh, vec![node_type, O::Imm(5)], 0);
+        let save_bvh = O::R(self.vreg(Class::S, 1), 0);
+        let l_after_bvh = self.label();
+        self.salu("S_AND_SAVEEXEC_B32", save_bvh, vec![is_bvh]);
+        self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_after_bvh });
+        {
+            // Pack 11 contiguous VGPRs for GFX12 VADDR0..4 ([0, 2, 4, 7, 10]):
+            // [cur_bvh_base[0..2], t_max, cull_mask & 0xff, cur_orig.xyz, cur_dir.xyz, node_ptr]
+            let vaddr = self.vreg(Class::V, 11);
+            self.valu("V_MOV_B32", O::R(vaddr, 0), vec![O::R(rq.cur_bvh_base, 0)], 0);
+            self.valu("V_MOV_B32", O::R(vaddr, 1), vec![O::R(rq.cur_bvh_base, 1)], 0);
+            self.valu("V_MOV_B32", O::R(vaddr, 2), vec![O::R(rq.t_max, 0)], 0);
+            self.valu("V_AND_B32", O::R(vaddr, 3), vec![O::R(rq.cull_mask, 0), O::Imm(0xff)], 0);
+            for k in 0..3 {
+                self.valu("V_MOV_B32", O::R(vaddr, 4 + k as u8), vec![O::R(rq.cur_orig[k], 0)], 0);
+                self.valu("V_MOV_B32", O::R(vaddr, 7 + k as u8), vec![O::R(rq.cur_dir[k], 0)], 0);
+            }
+            self.valu("V_MOV_B32", O::R(vaddr, 10), vec![O::R(rq.node_ptr, 0)], 0);
+            let bvh_out = self.vreg(Class::V, 10);
+            for c in 0..10u8 {
+                self.valu("V_MOV_B32", O::R(bvh_out, c), vec![O::Imm(0)], 0);
+            }
+
+            self.mi.push(MI::Image {
+                name: "IMAGE_BVH8_INTERSECT_RAY",
+                vdst: Some(O::R(bvh_out, 0)),
+                vaddr: O::R(vaddr, 0),
+                rsrc: O::R(global_bvh_rsrc, 0),
+                data: None,
+                dim: 0,
+                dmask: 0xf,
+                r128: true,
+                addr_count: 11,
+            });
+
+            // Box node (node_type == 5): push bvh_out[7] down to bvh_out[1] (skipping INVALID_NODE);
+            // if bvh_out[0] != INVALID_NODE use it directly, else pop from LDS stack.
+            let is_box = O::R(self.vreg(Class::S, 1), 0);
+            self.valu("V_CMP_EQ_U32", is_box, vec![node_type, O::Imm(5)], 0);
+            let save_box = O::R(self.vreg(Class::S, 1), 0);
+            let l_after_box = self.label();
+            self.salu("S_AND_SAVEEXEC_B32", save_box, vec![is_box]);
+            self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_after_box });
+            {
+                for idx in (1..=7u8).rev() {
+                    self.push_bvh_stack(&rq, O::R(bvh_out, idx));
+                }
+                let has0 = O::R(self.vreg(Class::S, 1), 0);
+                self.valu("V_CMP_NE_U32", has0, vec![O::R(bvh_out, 0), O::Imm(INVALID_NODE)], 0);
+
+                let take0_save = O::R(self.vreg(Class::S, 1), 0);
+                let l_after_take0 = self.label();
+                self.salu("S_AND_SAVEEXEC_B32", take0_save, vec![has0]);
+                self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_after_take0 });
+                self.copy_vr(rq.node_ptr, O::R(bvh_out, 0));
+                self.mi.push(MI::Label(l_after_take0));
+                self.salu("S_MOV_B32", O::Exec, vec![take0_save]);
+
+                let pop_mask = O::R(self.vreg(Class::S, 1), 0);
+                let pop_save = O::R(self.vreg(Class::S, 1), 0);
+                let l_after_pop0 = self.label();
+                self.salu("S_AND_NOT1_B32", pop_mask, vec![O::Exec, has0]);
+                self.salu("S_AND_SAVEEXEC_B32", pop_save, vec![pop_mask]);
+                self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_after_pop0 });
+                self.pop_bvh_stack(&rq, rq.node_ptr);
+                self.mi.push(MI::Label(l_after_pop0));
+                self.salu("S_MOV_B32", O::Exec, vec![pop_save]);
+            }
+            self.mi.push(MI::Label(l_after_box));
+            self.salu("S_MOV_B32", O::Exec, vec![save_box]);
+
+            // Triangle pair leaf (node_type <= 3): test BOTH Triangle 0 and Triangle 1.
+            let is_tri = O::R(self.vreg(Class::S, 1), 0);
+            self.valu("V_CMP_LE_U32", is_tri, vec![node_type, O::Imm(3)], 0);
+            let save_tri = O::R(self.vreg(Class::S, 1), 0);
+            let l_after_tri = self.label();
+            self.salu("S_AND_SAVEEXEC_B32", save_tri, vec![is_tri]);
+            self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_after_tri });
+            {
+                let f_and1 = O::R(self.vreg(Class::V, 1), 0);
+                let f_and2 = O::R(self.vreg(Class::V, 1), 0);
+                let force_opq = O::R(self.vreg(Class::S, 1), 0);
+                let no_opq = O::R(self.vreg(Class::S, 1), 0);
+                self.valu("V_AND_B32", f_and1, vec![O::R(rq.flags, 0), O::Imm(RAY_FLAG_OPAQUE)], 0);
+                self.valu("V_AND_B32", f_and2, vec![O::R(rq.flags, 0), O::Imm(RAY_FLAG_NO_OPAQUE)], 0);
+                self.valu("V_CMP_NE_U32", force_opq, vec![f_and1, O::Imm(0)], 0);
+                self.valu("V_CMP_NE_U32", no_opq, vec![f_and2, O::Imm(0)], 0);
+
+                let any_commit = O::R(self.vreg(Class::S, 1), 0);
+                let any_cand = O::R(self.vreg(Class::S, 1), 0);
+                self.salu("S_MOV_B32", any_commit, vec![O::Imm(0)]);
+                self.salu("S_MOV_B32", any_cand, vec![O::Imm(0)]);
+
+                let update_v = |me: &mut Self, dst: VR, val: O, m: O| {
+                    me.valu("V_CNDMASK_B32", O::R(dst, 0), vec![O::R(dst, 0), val, m], 0);
+                };
+
+                for &(t_i, d1_i, d2_i, d3_i, g_i) in &[(0u8, 1u8, 2u8, 3u8, 8u8), (4u8, 5u8, 6u8, 7u8, 9u8)] {
+                    let hit_t = O::R(bvh_out, t_i);
+                    let c_min = O::R(self.vreg(Class::S, 1), 0);
+                    let c_max = O::R(self.vreg(Class::S, 1), 0);
+                    let valid = O::R(self.vreg(Class::S, 1), 0);
+                    self.valu("V_CMP_GE_F32", c_min, vec![hit_t, O::R(rq.t_min, 0)], 0);
+                    self.valu("V_CMP_LT_F32", c_max, vec![hit_t, O::R(rq.t_max, 0)], 0);
+                    self.salu("S_AND_B32", valid, vec![c_min, c_max]);
+
+                    let hit_u = O::R(self.vreg(Class::V, 1), 0);
+                    let hit_v = O::R(self.vreg(Class::V, 1), 0);
+                    self.valu("V_AND_B32", hit_u, vec![O::R(bvh_out, d1_i), O::Imm(0x7fff_ffff)], 0);
+                    self.valu("V_AND_B32", hit_v, vec![O::R(bvh_out, d2_i), O::Imm(0x7fff_ffff)], 0);
+
+                    let opq_hi = O::R(self.vreg(Class::V, 1), 0);
+                    let geom_opq = O::R(self.vreg(Class::S, 1), 0);
+                    let is_opq = O::R(self.vreg(Class::S, 1), 0);
+                    self.valu("V_AND_B32", opq_hi, vec![O::R(bvh_out, d2_i), O::Imm(0x8000_0000)], 0);
+                    self.valu("V_CMP_EQ_U32", geom_opq, vec![opq_hi, O::Imm(0)], 0);
+                    self.salu("S_OR_B32", is_opq, vec![geom_opq, force_opq]);
+                    self.salu("S_AND_NOT1_B32", is_opq, vec![is_opq, no_opq]);
+
+                    let d3_lo = O::R(self.vreg(Class::V, 1), 0);
+                    let ff_val = O::R(self.vreg(Class::V, 1), 0);
+                    let prim_id = O::R(self.vreg(Class::V, 1), 0);
+                    let geom_id = O::R(self.vreg(Class::V, 1), 0);
+                    self.valu("V_AND_B32", d3_lo, vec![O::R(bvh_out, d3_i), O::Imm(1)], 0);
+                    self.valu("V_XOR_B32", ff_val, vec![d3_lo, O::Imm(1)], 0);
+                    self.valu("V_LSHRREV_B32", prim_id, vec![O::Imm(1), O::R(bvh_out, d3_i)], 0);
+                    self.valu("V_LSHRREV_B32", geom_id, vec![O::Imm(2), O::R(bvh_out, g_i)], 0);
+
+                    let commit_mask = O::R(self.vreg(Class::S, 1), 0);
+                    let cand_mask = O::R(self.vreg(Class::S, 1), 0);
+                    self.salu("S_AND_B32", commit_mask, vec![valid, is_opq]);
+                    self.salu("S_AND_NOT1_B32", cand_mask, vec![valid, is_opq]);
+
+                    // Update committed state for opaque hits:
+                    update_v(self, rq.comm_type, O::Imm(1), commit_mask);
+                    update_v(self, rq.comm_t, hit_t, commit_mask);
+                    update_v(self, rq.comm_u, hit_u, commit_mask);
+                    update_v(self, rq.comm_v, hit_v, commit_mask);
+                    update_v(self, rq.comm_prim_id, prim_id, commit_mask);
+                    update_v(self, rq.comm_geom_id, geom_id, commit_mask);
+                    update_v(self, rq.comm_inst_id, O::R(rq.cur_inst_id, 0), commit_mask);
+                    update_v(self, rq.comm_inst_custom, O::R(rq.cur_inst_custom, 0), commit_mask);
+                    update_v(self, rq.comm_sbt_off, O::R(rq.cur_sbt_off, 0), commit_mask);
+                    update_v(self, rq.comm_front_face, ff_val, commit_mask);
+                    update_v(self, rq.t_max, hit_t, commit_mask);
+
+                    // Update candidate state for non-opaque hits:
+                    update_v(self, rq.cand_type, O::Imm(1), cand_mask);
+                    update_v(self, rq.cand_t, hit_t, cand_mask);
+                    update_v(self, rq.cand_u, hit_u, cand_mask);
+                    update_v(self, rq.cand_v, hit_v, cand_mask);
+                    update_v(self, rq.cand_prim_id, prim_id, cand_mask);
+                    update_v(self, rq.cand_geom_id, geom_id, cand_mask);
+                    update_v(self, rq.cand_inst_id, O::R(rq.cur_inst_id, 0), cand_mask);
+                    update_v(self, rq.cand_inst_custom, O::R(rq.cur_inst_custom, 0), cand_mask);
+                    update_v(self, rq.cand_sbt_off, O::R(rq.cur_sbt_off, 0), cand_mask);
+                    update_v(self, rq.cand_front_face, ff_val, cand_mask);
+
+                    self.salu("S_OR_B32", any_commit, vec![any_commit, commit_mask]);
+                    self.salu("S_OR_B32", any_cand, vec![any_cand, cand_mask]);
+                }
+
+                // Pop next node for surviving triangle lanes; terminate early if TerminateOnFirstHit.
+                self.pop_bvh_stack(&rq, rq.node_ptr);
+                let term_f = O::R(self.vreg(Class::V, 1), 0);
+                let term_flag = O::R(self.vreg(Class::S, 1), 0);
+                let term_hit = O::R(self.vreg(Class::S, 1), 0);
+                self.valu("V_AND_B32", term_f, vec![O::R(rq.flags, 0), O::Imm(RAY_FLAG_TERMINATE_ON_FIRST_HIT)], 0);
+                self.valu("V_CMP_NE_U32", term_flag, vec![term_f, O::Imm(0)], 0);
+                self.salu("S_AND_B32", term_hit, vec![any_commit, term_flag]);
+                update_v(self, rq.node_ptr, O::Imm(INVALID_NODE), term_hit);
+                update_v(self, rq.in_blas, O::Imm(0), term_hit);
+
+                // Lanes that produced a surviving non-opaque candidate break out of Proceed() with true!
+                let cand_closer = O::R(self.vreg(Class::S, 1), 0);
+                self.valu("V_CMP_LT_F32", cand_closer, vec![O::R(rq.cand_t, 0), O::R(rq.t_max, 0)], 0);
+                self.salu("S_AND_B32", any_cand, vec![any_cand, cand_closer]);
+                self.salu("S_AND_B32", any_cand, vec![any_cand, O::Exec]);
+                self.salu("S_OR_B32", O::R(proceed_mask, 0), vec![O::R(proceed_mask, 0), any_cand]);
+            }
+            self.mi.push(MI::Label(l_after_tri));
+            self.salu("S_MOV_B32", O::Exec, vec![save_tri]);
+        }
+        self.mi.push(MI::Label(l_after_bvh));
+        self.salu("S_MOV_B32", O::Exec, vec![save_bvh]);
+
+        // Remove lanes that yielded a candidate from the outer loop; continue remaining lanes.
+        self.salu("S_AND_NOT1_B32", O::Exec, vec![O::Exec, O::R(proceed_mask, 0)]);
+        self.mi.push(MI::Branch { name: "S_CBRANCH_EXECNZ", target: l_top });
+        self.mi.push(MI::LoopEnd);
+
+        self.mi.push(MI::Label(l_done));
+        self.salu("S_MOV_B32", O::Exec, vec![O::R(outer_exec, 0)]);
+        Ok(())
+    }
+}
+
+/// Closest-hit / Any-hit / Intersection shader triple forming one SBT hit group.
+#[derive(Debug, Clone)]
+pub struct RtHitGroup<'a> {
+    /// Closest-hit stage function (`Stage::ClosestHit`).
+    pub closest_hit: &'a Function,
+    /// Optional any-hit stage function (`Stage::AnyHit`).
+    pub any_hit: Option<&'a Function>,
+    /// Optional procedural intersection stage function (`Stage::Intersection`).
+    pub intersection: Option<&'a Function>,
+}
+
+/// Shader Binding Table (SBT) layout configuration for [`compile_rt_uber_kernel`].
+#[derive(Debug, Clone, Default)]
+pub struct RtSbtConfig {
+    /// Optional SBT buffer `(set, binding)` storing `u32` shader-group indices
+    /// at the configured offsets/strides. When `None`, ray `miss_index`, hit record
+    /// `(ray_sbt_offset + instance_sbt_offset + geom_index * sbt_stride)`, and callable
+    /// `sbt_index` select directly from `miss`, `hit_groups`, and `callables`.
+    pub sbt_buffer: Option<(u32, u32)>,
+    /// Byte offset to the start of the miss table in `sbt_buffer`.
+    pub miss_offset: u32,
+    /// Byte stride between miss shader records in `sbt_buffer`.
+    pub miss_stride: u32,
+    /// Byte offset to the start of the hit-group table in `sbt_buffer`.
+    pub hit_offset: u32,
+    /// Byte stride between hit-group records in `sbt_buffer`.
+    pub hit_stride: u32,
+    /// Byte offset to the start of the callable table in `sbt_buffer`.
+    pub callable_offset: u32,
+    /// Byte stride between callable records in `sbt_buffer`.
+    pub callable_stride: u32,
+}
+
+/// Complete ray-tracing pipeline inputs for [`compile_rt_uber_kernel`].
+#[derive(Debug, Clone)]
+pub struct RtPipelineDesc<'a> {
+    /// Ray generation shader (`Stage::RayGeneration`).
+    pub raygen: &'a Function,
+    /// Miss shaders (`Stage::Miss`), indexed by SBT miss record.
+    pub miss: &'a [&'a Function],
+    /// Hit shader groups (`Stage::ClosestHit` + optional `AnyHit` / `Intersection`).
+    pub hit_groups: &'a [RtHitGroup<'a>],
+    /// Optional callable shaders (`Stage::Callable`).
+    pub callables: &'a [&'a Function],
+    /// SBT layout and optional runtime buffer lookup.
+    pub sbt: RtSbtConfig,
+}
+
+struct RtEnv {
+    ray_flags: ValueId,
+    sbt_offset: ValueId,
+    sbt_stride: ValueId,
+    origin: ValueId,
+    t_min: ValueId,
+    direction: ValueId,
+    t_max: ValueId,
+    rq: Option<u32>,
+    hit_attr_private: Option<u32>,
+    sbt_record_offset: Option<ValueId>,
+    ignore_flag: Option<u32>,
+    term_flag: Option<u32>,
+    report_flag: Option<u32>,
+}
+
+struct LinkState<'p, 'r> {
+    out: Function,
+    pipeline: &'p RtPipelineDesc<'p>,
+    sbt_buf: Option<(u32, u32)>,
+    sbt_buffer_bytes: Option<u32>,
+    depth: usize,
+    next_rq: u32,
+    _marker: std::marker::PhantomData<&'r ()>,
+}
+
+fn max_sbt_index(offset: u32, stride: u32, buf_bytes: Option<u32>, elem_bytes: u32) -> Option<u32> {
+    let limit = match buf_bytes {
+        Some(b) => b.min(i32::MAX as u32),
+        None => i32::MAX as u32,
+    };
+    let last_valid_base = limit.checked_sub(elem_bytes)?;
+    let avail = last_valid_base.checked_sub(offset)?;
+    if stride == 0 {
+        Some(u32::MAX)
+    } else {
+        Some(avail / stride)
+    }
+}
+
+impl<'p, 'r> LinkState<'p, 'r> {
+    fn emit(&mut self, r: &mut Region, ty: Ty, op: Op) -> ValueId {
+        let id = self.out.new_value(ty);
+        r.push(Node::Inst(Inst { result: Some(id), op }));
+        id
+    }
+
+    fn emit_void(&mut self, r: &mut Region, op: Op) {
+        r.push(Node::Inst(Inst { result: None, op }));
+    }
+
+    fn alloc_rq(&mut self) -> u32 {
+        let q = self.next_rq;
+        self.next_rq += 1;
+        q
+    }
+
+    fn zero_of_ty(&mut self, out: &mut Region, ty: Ty) -> ValueId {
+        match ty {
+            Ty::V(s, n) => {
+                let z = self.emit(out, Ty::S(s), Op::Const(0));
+                self.emit(out, ty, Op::Construct(vec![z; n as usize]))
+            }
+            _ => self.emit(out, ty, Op::Const(0)),
+        }
+    }
+
+    fn checked_u32_mul(&mut self, out: &mut Region, a: ValueId, b: ValueId) -> (ValueId, ValueId) {
+        let prod = self.emit(out, Ty::I32, Op::Bin(BinOp::IMul, a, b));
+        let z = self.emit(out, Ty::I32, Op::Const(0));
+        let one = self.emit(out, Ty::I32, Op::Const(1));
+        let b_zero = self.emit(out, Ty::BOOL, Op::Cmp(CmpOp::IEq, b, z));
+        let b_nz = self.emit(out, Ty::I32, Op::Select(b_zero, one, b));
+        let div = self.emit(out, Ty::I32, Op::Bin(BinOp::UDiv, prod, b_nz));
+        let div_ok = self.emit(out, Ty::BOOL, Op::Cmp(CmpOp::IEq, div, a));
+        let ok = self.emit(out, Ty::BOOL, Op::Bin(BinOp::Or, b_zero, div_ok));
+        (prod, ok)
+    }
+
+    fn checked_u32_add(&mut self, out: &mut Region, a: ValueId, b: ValueId) -> (ValueId, ValueId) {
+        let sum = self.emit(out, Ty::I32, Op::Bin(BinOp::IAdd, a, b));
+        let wrapped = self.emit(out, Ty::BOOL, Op::Cmp(CmpOp::ULt, sum, a));
+        let ok = self.emit(out, Ty::BOOL, Op::Un(UnOp::Not, wrapped));
+        (sum, ok)
+    }
+
+    fn compute_sbt_record_lookup(
+        &mut self,
+        out: &mut Region,
+        idx: ValueId,
+        offset: u32,
+        stride: u32,
+        table_len: usize,
+    ) -> (ValueId, Option<ValueId>, ValueId) {
+        let Some(sbt_buf) = self.sbt_buf else {
+            let n_c = self.emit(out, Ty::I32, Op::Const(table_len as u32));
+            let ok = self.emit(out, Ty::BOOL, Op::Cmp(CmpOp::ULt, idx, n_c));
+            return (idx, None, ok);
+        };
+        let Some(max_idx) = max_sbt_index(offset, stride, self.sbt_buffer_bytes, 4) else {
+            let z = self.emit(out, Ty::I32, Op::Const(0));
+            let f = self.emit(out, Ty::BOOL, Op::Const(0));
+            return (z, Some(z), f);
+        };
+        let max_c = self.emit(out, Ty::I32, Op::Const(max_idx));
+        let in_buf = self.emit(out, Ty::BOOL, Op::Cmp(CmpOp::ULe, idx, max_c));
+        let st = self.emit(out, Ty::I32, Op::Const(stride));
+        let mul = self.emit(out, Ty::I32, Op::Bin(BinOp::IMul, idx, st));
+        let base = self.emit(out, Ty::I32, Op::Const(offset));
+        let rec_off = self.emit(out, Ty::I32, Op::Bin(BinOp::IAdd, base, mul));
+
+        let mut then = vec![];
+        let loaded = self.emit(
+            &mut then,
+            Ty::I32,
+            Op::Load(Space::Buffer { set: sbt_buf.0, binding: sbt_buf.1 }, rec_off),
+        );
+        self.emit_void(&mut then, Op::Yield(vec![loaded]));
+
+        let mut els = vec![];
+        let invalid = self.emit(&mut els, Ty::I32, Op::Const(u32::MAX));
+        self.emit_void(&mut els, Op::Yield(vec![invalid]));
+
+        let shader_id = self.out.new_value(Ty::I32);
+        out.push(Node::If {
+            cond: in_buf,
+            then,
+            els,
+            results: vec![shader_id],
+        });
+        let n_c = self.emit(out, Ty::I32, Op::Const(table_len as u32));
+        let id_ok = self.emit(out, Ty::BOOL, Op::Cmp(CmpOp::ULt, shader_id, n_c));
+        let valid = self.emit(out, Ty::BOOL, Op::Bin(BinOp::And, in_buf, id_ok));
+        (shader_id, Some(rec_off), valid)
+    }
+
+    fn build_stage_rt_maps(
+        &mut self,
+        src: &Function,
+        incoming_payload: Option<u32>,
+        incoming_callable: Option<u32>,
+    ) -> Result<(HashMap<u32, u32>, HashMap<u32, u32>), Error> {
+        let mut payload_slots = vec![];
+        let mut outgoing_payloads = vec![];
+        let mut callable_slots = vec![];
+        let mut outgoing_callables = vec![];
+        collect_rt_slots_detailed(
+            &src.body,
+            &mut payload_slots,
+            &mut outgoing_payloads,
+            &mut callable_slots,
+            &mut outgoing_callables,
+        );
+        let mut payload_map = HashMap::new();
+        let mut used_incoming_payload = false;
+        for s in payload_slots {
+            if outgoing_payloads.contains(&s) {
+                payload_map.insert(s, self.alloc_private(64));
+            } else if let Some(inc) = incoming_payload {
+                if used_incoming_payload {
+                    return Err(Error::Unsupported(
+                        "multiple incoming RayPayload slots in one RT stage".into(),
+                    ));
+                }
+                used_incoming_payload = true;
+                payload_map.insert(s, inc);
+            } else {
+                payload_map.insert(s, self.alloc_private(64));
+            }
+        }
+        let mut callable_map = HashMap::new();
+        let mut used_incoming_callable = false;
+        for c in callable_slots {
+            if outgoing_callables.contains(&c) {
+                callable_map.insert(c, self.alloc_private(64));
+            } else if let Some(inc) = incoming_callable {
+                if used_incoming_callable {
+                    return Err(Error::Unsupported(
+                        "multiple incoming CallableData slots in one RT stage".into(),
+                    ));
+                }
+                used_incoming_callable = true;
+                callable_map.insert(c, inc);
+            } else {
+                callable_map.insert(c, self.alloc_private(64));
+            }
+        }
+        Ok((payload_map, callable_map))
+    }
+
+    fn ensure_buffer(&mut self, b: (u32, u32)) {
+        if !self.out.buffers.contains(&b) {
+            self.out.buffers.push(b);
+            self.out.buffers.sort();
+        }
+    }
+
+    fn alloc_private(&mut self, bytes: u32) -> u32 {
+        let idx = self.out.privates.len() as u32;
+        self.out.privates.push(bytes.max(4));
+        idx
+    }
+
+    fn link_function(
+        &mut self,
+        src: &Function,
+        out_reg: &mut Region,
+        env: Option<&RtEnv>,
+        priv_map: &HashMap<u32, u32>,
+        payload_map: &HashMap<u32, u32>,
+        callable_map: &HashMap<u32, u32>,
+    ) -> Result<(), Error> {
+        for b in &src.buffers {
+            self.ensure_buffer(*b);
+        }
+        self.out.workgroup_bytes = self.out.workgroup_bytes.max(src.workgroup_bytes);
+        self.out.push_bytes = self.out.push_bytes.max(src.push_bytes);
+        let mut val_map: HashMap<ValueId, ValueId> = HashMap::new();
+        let mut rq_map: HashMap<u32, u32> = HashMap::new();
+        self.lower_region(
+            &src.body,
+            src,
+            out_reg,
+            &mut val_map,
+            env,
+            priv_map,
+            payload_map,
+            callable_map,
+            &mut rq_map,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_region(
+        &mut self,
+        region: &Region,
+        src: &Function,
+        out: &mut Region,
+        val_map: &mut HashMap<ValueId, ValueId>,
+        env: Option<&RtEnv>,
+        priv_map: &HashMap<u32, u32>,
+        payload_map: &HashMap<u32, u32>,
+        callable_map: &HashMap<u32, u32>,
+        rq_map: &mut HashMap<u32, u32>,
+    ) -> Result<(), Error> {
+        let map_val = |m: &HashMap<ValueId, ValueId>, v: ValueId| -> ValueId {
+            m.get(&v).copied().unwrap_or(v)
+        };
+        let remap_space = |sp: Space| -> Result<Space, Error> {
+            match sp {
+                Space::Private(p) => priv_map.get(&p).copied().map(Space::Private).ok_or_else(|| {
+                    Error::Internal(format!("unmapped Private({p}) in RT stage {}", src.name))
+                }),
+                Space::RayPayload(s) => payload_map.get(&s).copied().map(Space::Private).ok_or_else(|| {
+                    Error::Internal(format!("unmapped RayPayload({s}) in RT stage {}", src.name))
+                }),
+                Space::HitAttribute(_) => env
+                    .and_then(|e| e.hit_attr_private)
+                    .map(Space::Private)
+                    .ok_or_else(|| Error::Internal("HitAttribute used outside Hit stage".into())),
+                Space::CallableData(c) => callable_map.get(&c).copied().map(Space::Private).ok_or_else(|| {
+                    Error::Internal(format!("unmapped CallableData({c}) in RT stage {}", src.name))
+                }),
+                other => Ok(other),
+            }
+        };
+
+        for node in region {
+            match node {
+                Node::Inst(inst) => {
+                    if env.is_some() && matches!(inst.op, Op::Return) {
+                        // Inlined RT stage returns to caller; continue outer control flow.
+                        continue;
+                    }
+                    match &inst.op {
+                        Op::IgnoreIntersection => {
+                            if let Some(flag_p) = env.and_then(|e| e.ignore_flag) {
+                                let z = self.emit(out, Ty::I32, Op::Const(0));
+                                let one = self.emit(out, Ty::I32, Op::Const(1));
+                                self.emit_void(out, Op::Store(Space::Private(flag_p), z, one));
+                            }
+                            continue;
+                        }
+                        Op::TerminateRay => {
+                            if let Some(flag_p) = env.and_then(|e| e.term_flag) {
+                                let z = self.emit(out, Ty::I32, Op::Const(0));
+                                let one = self.emit(out, Ty::I32, Op::Const(1));
+                                self.emit_void(out, Op::Store(Space::Private(flag_p), z, one));
+                            }
+                            continue;
+                        }
+                        Op::ReportIntersection { hit_t, hit_kind: _ } => {
+                            let e = env.ok_or_else(|| {
+                                Error::Internal("ReportIntersection outside Intersection shader".into())
+                            })?;
+                            let rq = e.rq.ok_or_else(|| {
+                                Error::Internal("ReportIntersection outside Intersection shader".into())
+                            })?;
+                            let ht = map_val(val_map, *hit_t);
+                            let c_true = self.emit(out, Ty::BOOL, Op::Const(1));
+                            let comm_type = self.emit(
+                                out,
+                                Ty::I32,
+                                Op::RayQueryGet { rq, field: RayQueryField::IntersectionType, committed: Some(c_true) },
+                            );
+                            let comm_t = self.emit(
+                                out,
+                                Ty::F32,
+                                Op::RayQueryGet { rq, field: RayQueryField::T, committed: Some(c_true) },
+                            );
+                            let z_i = self.emit(out, Ty::I32, Op::Const(0));
+                            let no_commit = self.emit(out, Ty::BOOL, Op::Cmp(CmpOp::IEq, comm_type, z_i));
+                            let eff_tmax = self.emit(out, Ty::F32, Op::Select(no_commit, e.t_max, comm_t));
+                            let ge_min = self.emit(out, Ty::BOOL, Op::Cmp(CmpOp::FOLe, e.t_min, ht));
+                            let le_max = self.emit(out, Ty::BOOL, Op::Cmp(CmpOp::FOLe, ht, eff_tmax));
+                            let accepted = self.emit(out, Ty::BOOL, Op::Bin(BinOp::And, ge_min, le_max));
+                            let mut rep_then = vec![];
+                            self.emit_void(&mut rep_then, Op::RayQueryGenerateIntersection { rq, hit_t: ht });
+                            if let Some(rf_p) = e.report_flag {
+                                let rz = self.emit(&mut rep_then, Ty::I32, Op::Const(0));
+                                let rone = self.emit(&mut rep_then, Ty::I32, Op::Const(1));
+                                self.emit_void(&mut rep_then, Op::Store(Space::Private(rf_p), rz, rone));
+                            }
+                            out.push(Node::If { cond: accepted, then: rep_then, els: vec![], results: vec![] });
+                            if let Some(res) = inst.result {
+                                val_map.insert(res, accepted);
+                            }
+                            continue;
+                        }
+                        Op::Load(Space::ShaderRecordBuffer, off) => {
+                            let ty = src.ty(inst.result.unwrap());
+                            let off_v = map_val(val_map, *off);
+                            if let (Some(sbt_buf), Some(rec_off)) = (self.sbt_buf, env.and_then(|e| e.sbt_record_offset)) {
+                                let limit = self.sbt_buffer_bytes.unwrap_or(i32::MAX as u32).min(i32::MAX as u32);
+                                let need_bytes = ty.bytes();
+                                if let Some(max_start) = limit.checked_sub(need_bytes) {
+                                    let max_c = self.emit(out, Ty::I32, Op::Const(max_start));
+                                    let rec_ok = self.emit(out, Ty::BOOL, Op::Cmp(CmpOp::ULe, rec_off, max_c));
+                                    let z = self.emit(out, Ty::I32, Op::Const(0));
+                                    let avail_raw = self.emit(out, Ty::I32, Op::Bin(BinOp::ISub, max_c, rec_off));
+                                    let avail = self.emit(out, Ty::I32, Op::Select(rec_ok, avail_raw, z));
+                                    let off_ok = self.emit(out, Ty::BOOL, Op::Cmp(CmpOp::ULe, off_v, avail));
+                                    let in_bounds = self.emit(out, Ty::BOOL, Op::Bin(BinOp::And, rec_ok, off_ok));
+
+                                    let mut then = vec![];
+                                    let ea = self.emit(&mut then, Ty::I32, Op::Bin(BinOp::IAdd, rec_off, off_v));
+                                    let loaded = self.emit(&mut then, ty, Op::Load(Space::Buffer { set: sbt_buf.0, binding: sbt_buf.1 }, ea));
+                                    self.emit_void(&mut then, Op::Yield(vec![loaded]));
+
+                                    let mut els = vec![];
+                                    let fallback = self.zero_of_ty(&mut els, ty);
+                                    self.emit_void(&mut els, Op::Yield(vec![fallback]));
+
+                                    let r = self.out.new_value(ty);
+                                    out.push(Node::If { cond: in_bounds, then, els, results: vec![r] });
+                                    val_map.insert(inst.result.unwrap(), r);
+                                } else {
+                                    let z = self.zero_of_ty(out, ty);
+                                    val_map.insert(inst.result.unwrap(), z);
+                                }
+                            } else {
+                                let z = self.zero_of_ty(out, ty);
+                                val_map.insert(inst.result.unwrap(), z);
+                            }
+                            continue;
+                        }
+                        Op::Builtin(b) => {
+                            let ty = src.ty(inst.result.unwrap());
+                            let r = self.lower_rt_builtin(*b, ty, out, env)?;
+                            val_map.insert(inst.result.unwrap(), r);
+                            continue;
+                        }
+                        Op::TraceRay {
+                            accel,
+                            ray_flags,
+                            cull_mask,
+                            sbt_offset,
+                            sbt_stride,
+                            miss_index,
+                            origin,
+                            t_min,
+                            direction,
+                            t_max,
+                            payload,
+                        } => {
+                            if self.depth >= MAX_RT_INLINE_DEPTH {
+                                continue;
+                            }
+                            let payload_priv = *payload_map.get(payload).ok_or_else(|| {
+                                Error::Internal(format!("TraceRay payload slot {payload} missing"))
+                            })?;
+                            self.lower_trace_ray(
+                                out,
+                                *accel,
+                                map_val(val_map, *ray_flags),
+                                map_val(val_map, *cull_mask),
+                                map_val(val_map, *sbt_offset),
+                                map_val(val_map, *sbt_stride),
+                                map_val(val_map, *miss_index),
+                                map_val(val_map, *origin),
+                                map_val(val_map, *t_min),
+                                map_val(val_map, *direction),
+                                map_val(val_map, *t_max),
+                                payload_priv,
+                            )?;
+                            continue;
+                        }
+                        Op::ExecuteCallable { sbt_index, callable_data } => {
+                            let c_priv = *callable_map.get(callable_data).ok_or_else(|| {
+                                Error::Internal(format!("CallableData slot {callable_data} missing"))
+                            })?;
+                            self.lower_execute_callable(out, map_val(val_map, *sbt_index), c_priv, env)?;
+                            continue;
+                        }
+                        _ => {}
+                    }
+
+                    let mut new_op = inst.op.clone();
+                    for op_val in new_op.operands_mut() {
+                        *op_val = map_val(val_map, *op_val);
+                    }
+                    match &mut new_op {
+                        Op::Load(sp, _)
+                        | Op::Store(sp, _, _)
+                        | Op::Atomic(_, sp, _, _)
+                        | Op::AtomicCompareExchange(sp, _, _, _) => {
+                            *sp = remap_space(*sp)?;
+                        }
+                        Op::RayQueryInitialize { rq, .. }
+                        | Op::RayQueryProceed(rq)
+                        | Op::RayQueryTerminate(rq)
+                        | Op::RayQueryGenerateIntersection { rq, .. }
+                        | Op::RayQueryConfirmIntersection(rq)
+                        | Op::RayQueryGet { rq, .. } => {
+                            let mapped = *rq_map.entry(*rq).or_insert_with(|| self.alloc_rq());
+                            *rq = mapped;
+                        }
+                        _ => {}
+                    }
+                    let new_res = inst.result.map(|old| {
+                        let nid = self.out.new_value(src.ty(old));
+                        val_map.insert(old, nid);
+                        nid
+                    });
+                    out.push(Node::Inst(Inst { result: new_res, op: new_op }));
+                }
+                Node::If { cond, then, els, results } => {
+                    let ncond = map_val(val_map, *cond);
+                    let mut nthen = vec![];
+                    let mut nels = vec![];
+                    self.lower_region(then, src, &mut nthen, val_map, env, priv_map, payload_map, callable_map, rq_map)?;
+                    self.lower_region(els, src, &mut nels, val_map, env, priv_map, payload_map, callable_map, rq_map)?;
+                    let nres: Vec<ValueId> = results
+                        .iter()
+                        .map(|old| {
+                            let nid = self.out.new_value(src.ty(*old));
+                            val_map.insert(*old, nid);
+                            nid
+                        })
+                        .collect();
+                    out.push(Node::If { cond: ncond, then: nthen, els: nels, results: nres });
+                }
+                Node::Loop { inits, params, body, results } => {
+                    let ninits: Vec<ValueId> = inits.iter().map(|v| map_val(val_map, *v)).collect();
+                    let nparams: Vec<ValueId> = params
+                        .iter()
+                        .map(|old| {
+                            let nid = self.out.new_value(src.ty(*old));
+                            val_map.insert(*old, nid);
+                            nid
+                        })
+                        .collect();
+                    let mut nbody = vec![];
+                    self.lower_region(body, src, &mut nbody, val_map, env, priv_map, payload_map, callable_map, rq_map)?;
+                    let nres: Vec<ValueId> = results
+                        .iter()
+                        .map(|old| {
+                            let nid = self.out.new_value(src.ty(*old));
+                            val_map.insert(*old, nid);
+                            nid
+                        })
+                        .collect();
+                    out.push(Node::Loop { inits: ninits, params: nparams, body: nbody, results: nres });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn lower_rt_builtin(
+        &mut self,
+        b: Builtin,
+        ty: Ty,
+        out: &mut Region,
+        env: Option<&RtEnv>,
+    ) -> Result<ValueId, Error> {
+        match b {
+            Builtin::LaunchId => Ok(self.emit(out, ty, Op::Builtin(Builtin::GlobalId))),
+            Builtin::LaunchSize => {
+                let nw = self.emit(out, Ty::V(Scalar::I32, 3), Op::Builtin(Builtin::NumWorkgroups));
+                let mut comps = vec![];
+                for c in 0..3u8 {
+                    let nw_c = self.emit(out, Ty::I32, Op::Extract(nw, c));
+                    let ls_c = self.emit(out, Ty::I32, Op::Const(self.out.local_size[c as usize]));
+                    let m = self.emit(out, Ty::I32, Op::Bin(BinOp::IMul, nw_c, ls_c));
+                    comps.push(m);
+                }
+                Ok(self.emit(out, Ty::V(Scalar::I32, 3), Op::Construct(comps)))
+            }
+            Builtin::WorldRayOrigin => {
+                if let Some(e) = env {
+                    if let Some(rq) = e.rq {
+                        return Ok(self.emit(out, ty, Op::RayQueryGet { rq, field: RayQueryField::WorldRayOrigin, committed: None }));
+                    }
+                    return Ok(e.origin);
+                }
+                Ok(self.emit(out, ty, Op::Builtin(b)))
+            }
+            Builtin::WorldRayDirection => {
+                if let Some(e) = env {
+                    if let Some(rq) = e.rq {
+                        return Ok(self.emit(out, ty, Op::RayQueryGet { rq, field: RayQueryField::WorldRayDirection, committed: None }));
+                    }
+                    return Ok(e.direction);
+                }
+                Ok(self.emit(out, ty, Op::Builtin(b)))
+            }
+            Builtin::ObjectRayOrigin => {
+                if let Some(e) = env {
+                    if let Some(rq) = e.rq {
+                        return Ok(self.emit(out, ty, Op::RayQueryGet { rq, field: RayQueryField::ObjectRayOrigin, committed: None }));
+                    }
+                    return Ok(e.origin);
+                }
+                Ok(self.emit(out, ty, Op::Builtin(b)))
+            }
+            Builtin::ObjectRayDirection => {
+                if let Some(e) = env {
+                    if let Some(rq) = e.rq {
+                        return Ok(self.emit(out, ty, Op::RayQueryGet { rq, field: RayQueryField::ObjectRayDirection, committed: None }));
+                    }
+                    return Ok(e.direction);
+                }
+                Ok(self.emit(out, ty, Op::Builtin(b)))
+            }
+            Builtin::RayTmin => {
+                if let Some(e) = env {
+                    return Ok(e.t_min);
+                }
+                Ok(self.emit(out, ty, Op::Builtin(b)))
+            }
+            Builtin::RayTmax => {
+                if let Some(e) = env {
+                    if let Some(rq) = e.rq {
+                        let t_bool = self.emit(out, Ty::BOOL, Op::Const(1));
+                        return Ok(self.emit(out, ty, Op::RayQueryGet { rq, field: RayQueryField::T, committed: Some(t_bool) }));
+                    }
+                    return Ok(e.t_max);
+                }
+                Ok(self.emit(out, ty, Op::Builtin(b)))
+            }
+            Builtin::InstanceCustomIndex => {
+                if let Some(rq) = env.and_then(|e| e.rq) {
+                    let c = self.emit(out, Ty::BOOL, Op::Const(1));
+                    return Ok(self.emit(out, ty, Op::RayQueryGet { rq, field: RayQueryField::InstanceCustomIndex, committed: Some(c) }));
+                }
+                Ok(self.emit(out, ty, Op::Const(0)))
+            }
+            Builtin::InstanceId => {
+                if let Some(rq) = env.and_then(|e| e.rq) {
+                    let c = self.emit(out, Ty::BOOL, Op::Const(1));
+                    return Ok(self.emit(out, ty, Op::RayQueryGet { rq, field: RayQueryField::InstanceId, committed: Some(c) }));
+                }
+                Ok(self.emit(out, ty, Op::Const(0)))
+            }
+            Builtin::RayGeometryIndex => {
+                if let Some(rq) = env.and_then(|e| e.rq) {
+                    let c = self.emit(out, Ty::BOOL, Op::Const(1));
+                    return Ok(self.emit(out, ty, Op::RayQueryGet { rq, field: RayQueryField::GeometryIndex, committed: Some(c) }));
+                }
+                Ok(self.emit(out, ty, Op::Const(0)))
+            }
+            Builtin::HitKind => {
+                if let Some(rq) = env.and_then(|e| e.rq) {
+                    let c = self.emit(out, Ty::BOOL, Op::Const(1));
+                    let ff = self.emit(out, Ty::BOOL, Op::RayQueryGet { rq, field: RayQueryField::FrontFace, committed: Some(c) });
+                    let k_front = self.emit(out, Ty::I32, Op::Const(0xfe));
+                    let k_back = self.emit(out, Ty::I32, Op::Const(0xff));
+                    return Ok(self.emit(out, Ty::I32, Op::Select(ff, k_front, k_back)));
+                }
+                Ok(self.emit(out, ty, Op::Const(0xfe)))
+            }
+            Builtin::IncomingRayFlags => {
+                if let Some(e) = env {
+                    return Ok(e.ray_flags);
+                }
+                Ok(self.emit(out, ty, Op::Const(0)))
+            }
+            _ => Ok(self.emit(out, ty, Op::Builtin(b))),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute_hit_record(
+        &mut self,
+        out: &mut Region,
+        rq: u32,
+        committed: bool,
+        sbt_offset: ValueId,
+        sbt_stride: ValueId,
+    ) -> (ValueId, Option<ValueId>, ValueId) {
+        let c_flag = self.emit(out, Ty::BOOL, Op::Const(u32::from(committed)));
+        let inst_sbt = self.emit(
+            out,
+            Ty::I32,
+            Op::RayQueryGet {
+                rq,
+                field: RayQueryField::InstanceSbtOffset,
+                committed: Some(c_flag),
+            },
+        );
+        let geom_idx = self.emit(
+            out,
+            Ty::I32,
+            Op::RayQueryGet {
+                rq,
+                field: RayQueryField::GeometryIndex,
+                committed: Some(c_flag),
+            },
+        );
+        let (g_mul, mul_ok) = self.checked_u32_mul(out, geom_idx, sbt_stride);
+        let (s1, add1_ok) = self.checked_u32_add(out, sbt_offset, inst_sbt);
+        let (rec_idx, add2_ok) = self.checked_u32_add(out, s1, g_mul);
+        let idx_no_overflow = self.emit(out, Ty::BOOL, Op::Bin(BinOp::And, mul_ok, add1_ok));
+        let idx_no_overflow = self.emit(out, Ty::BOOL, Op::Bin(BinOp::And, idx_no_overflow, add2_ok));
+        let (hit_id, hit_rec_off, sbt_ok) = self.compute_sbt_record_lookup(
+            out,
+            rec_idx,
+            self.pipeline.sbt.hit_offset,
+            self.pipeline.sbt.hit_stride,
+            self.pipeline.hit_groups.len(),
+        );
+        let valid = self.emit(out, Ty::BOOL, Op::Bin(BinOp::And, idx_no_overflow, sbt_ok));
+        (hit_id, hit_rec_off, valid)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_any_hit_and_confirm(
+        &mut self,
+        out: &mut Region,
+        ah: &Function,
+        rq: u32,
+        ray_flags: ValueId,
+        sbt_offset: ValueId,
+        sbt_stride: ValueId,
+        origin: ValueId,
+        t_min: ValueId,
+        direction: ValueId,
+        t_max: ValueId,
+        payload_priv: u32,
+        hit_attr_priv: u32,
+        sbt_record_offset: Option<ValueId>,
+    ) -> Result<(), Error> {
+        let z = self.emit(out, Ty::I32, Op::Const(0));
+        let ig = self.alloc_private(4);
+        let tm = self.alloc_private(4);
+        self.emit_void(out, Op::Store(Space::Private(ig), z, z));
+        self.emit_void(out, Op::Store(Space::Private(tm), z, z));
+        let ah_env = RtEnv {
+            ray_flags,
+            sbt_offset,
+            sbt_stride,
+            origin,
+            t_min,
+            direction,
+            t_max,
+            rq: Some(rq),
+            hit_attr_private: Some(hit_attr_priv),
+            sbt_record_offset,
+            ignore_flag: Some(ig),
+            term_flag: Some(tm),
+            report_flag: None,
+        };
+        let ah_privs: HashMap<u32, u32> = (0..ah.privates.len() as u32)
+            .map(|p| (p, self.alloc_private(ah.privates[p as usize])))
+            .collect();
+        let (pmap, cmap) = self.build_stage_rt_maps(ah, Some(payload_priv), None)?;
+        self.depth += 1;
+        let res = self.link_function(ah, out, Some(&ah_env), &ah_privs, &pmap, &cmap);
+        self.depth -= 1;
+        res?;
+        let ig_v = self.emit(out, Ty::I32, Op::Load(Space::Private(ig), z));
+        let keep = self.emit(out, Ty::BOOL, Op::Cmp(CmpOp::IEq, ig_v, z));
+        let mut c_then = vec![];
+        self.emit_void(&mut c_then, Op::RayQueryConfirmIntersection(rq));
+        let tm_v = self.emit(&mut c_then, Ty::I32, Op::Load(Space::Private(tm), z));
+        let do_term = self.emit(&mut c_then, Ty::BOOL, Op::Cmp(CmpOp::INe, tm_v, z));
+        let mut t_then = vec![];
+        self.emit_void(&mut t_then, Op::RayQueryTerminate(rq));
+        c_then.push(Node::If { cond: do_term, then: t_then, els: vec![], results: vec![] });
+        out.push(Node::If { cond: keep, then: c_then, els: vec![], results: vec![] });
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_trace_ray(
+        &mut self,
+        out: &mut Region,
+        accel: (u32, u32),
+        ray_flags: ValueId,
+        cull_mask: ValueId,
+        sbt_offset: ValueId,
+        sbt_stride: ValueId,
+        miss_index: ValueId,
+        origin: ValueId,
+        t_min: ValueId,
+        direction: ValueId,
+        t_max: ValueId,
+        payload_priv: u32,
+    ) -> Result<(), Error> {
+        let rq = self.alloc_rq();
+        let hit_attr_priv = self.alloc_private(8);
+        self.emit_void(
+            out,
+            Op::RayQueryInitialize {
+                rq,
+                accel,
+                ray_flags,
+                cull_mask,
+                origin,
+                t_min,
+                direction,
+                t_max,
+            },
+        );
+
+        let has_any_or_int = self
+            .pipeline
+            .hit_groups
+            .iter()
+            .any(|g| g.any_hit.is_some() || g.intersection.is_some());
+        let mut loop_body = vec![];
+        let cont = self.emit(&mut loop_body, Ty::BOOL, Op::RayQueryProceed(rq));
+        let mut if_then = vec![];
+        if has_any_or_int && !self.pipeline.hit_groups.is_empty() {
+            let f_false = self.emit(&mut if_then, Ty::BOOL, Op::Const(0));
+            let ctype = self.emit(&mut if_then, Ty::I32, Op::RayQueryGet { rq, field: RayQueryField::IntersectionType, committed: Some(f_false) });
+            let one = self.emit(&mut if_then, Ty::I32, Op::Const(1));
+            let is_tri = self.emit(&mut if_then, Ty::BOOL, Op::Cmp(CmpOp::IEq, ctype, one));
+            let (cand_hit_id, cand_rec_off, cand_valid) =
+                self.compute_hit_record(&mut if_then, rq, false, sbt_offset, sbt_stride);
+
+            // Triangle candidate: write barycentrics and dispatch AnyHit for the candidate's hit group.
+            let mut tri_then = vec![];
+            let bary = self.emit(&mut tri_then, Ty::V(Scalar::F32, 2), Op::RayQueryGet { rq, field: RayQueryField::Barycentrics, committed: Some(f_false) });
+            let z = self.emit(&mut tri_then, Ty::I32, Op::Const(0));
+            self.emit_void(&mut tri_then, Op::Store(Space::Private(hit_attr_priv), z, bary));
+            let mut tri_dispatch = vec![];
+            let hg_len = self.pipeline.hit_groups.len();
+            if hg_len == 1 {
+                if let Some(ah) = self.pipeline.hit_groups[0].any_hit {
+                    self.run_any_hit_and_confirm(
+                        &mut tri_dispatch,
+                        ah,
+                        rq,
+                        ray_flags,
+                        sbt_offset,
+                        sbt_stride,
+                        origin,
+                        t_min,
+                        direction,
+                        t_max,
+                        payload_priv,
+                        hit_attr_priv,
+                        cand_rec_off,
+                    )?;
+                } else {
+                    self.emit_void(&mut tri_dispatch, Op::RayQueryConfirmIntersection(rq));
+                }
+            } else {
+                self.emit_switch(&mut tri_dispatch, cand_hit_id, hg_len, |me, idx, branch| {
+                    if let Some(ah) = me.pipeline.hit_groups[idx].any_hit {
+                        me.run_any_hit_and_confirm(
+                            branch,
+                            ah,
+                            rq,
+                            ray_flags,
+                            sbt_offset,
+                            sbt_stride,
+                            origin,
+                            t_min,
+                            direction,
+                            t_max,
+                            payload_priv,
+                            hit_attr_priv,
+                            cand_rec_off,
+                        )
+                    } else {
+                        me.emit_void(branch, Op::RayQueryConfirmIntersection(rq));
+                        Ok(())
+                    }
+                })?;
+            }
+            tri_then.push(Node::If { cond: cand_valid, then: tri_dispatch, els: vec![], results: vec![] });
+
+            // Procedural AABB candidate: dispatch Intersection for the candidate's hit group,
+            // gating AnyHit / RayQueryConfirmIntersection on ReportIntersection returning true.
+            let mut aabb_els = vec![];
+            let mut aabb_dispatch = vec![];
+            let run_isect_group = |me: &mut Self, idx: usize, branch: &mut Region| -> Result<(), Error> {
+                let g = &me.pipeline.hit_groups[idx];
+                let Some(isect) = g.intersection else {
+                    return Ok(());
+                };
+                let gz = me.emit(branch, Ty::I32, Op::Const(0));
+                let rep = me.alloc_private(4);
+                me.emit_void(branch, Op::Store(Space::Private(rep), gz, gz));
+                let is_env = RtEnv {
+                    ray_flags,
+                    sbt_offset,
+                    sbt_stride,
+                    origin,
+                    t_min,
+                    direction,
+                    t_max,
+                    rq: Some(rq),
+                    hit_attr_private: Some(hit_attr_priv),
+                    sbt_record_offset: cand_rec_off,
+                    ignore_flag: None,
+                    term_flag: None,
+                    report_flag: Some(rep),
+                };
+                let is_privs: HashMap<u32, u32> = (0..isect.privates.len() as u32)
+                    .map(|p| (p, me.alloc_private(isect.privates[p as usize])))
+                    .collect();
+                let (pmap, cmap) = me.build_stage_rt_maps(isect, Some(payload_priv), None)?;
+                me.depth += 1;
+                let res = me.link_function(isect, branch, Some(&is_env), &is_privs, &pmap, &cmap);
+                me.depth -= 1;
+                res?;
+                let rep_v = me.emit(branch, Ty::I32, Op::Load(Space::Private(rep), gz));
+                let did_report = me.emit(branch, Ty::BOOL, Op::Cmp(CmpOp::INe, rep_v, gz));
+                let mut rep_then = vec![];
+                if let Some(ah) = g.any_hit {
+                    me.run_any_hit_and_confirm(
+                        &mut rep_then,
+                        ah,
+                        rq,
+                        ray_flags,
+                        sbt_offset,
+                        sbt_stride,
+                        origin,
+                        t_min,
+                        direction,
+                        t_max,
+                        payload_priv,
+                        hit_attr_priv,
+                        cand_rec_off,
+                    )?;
+                } else {
+                    me.emit_void(&mut rep_then, Op::RayQueryConfirmIntersection(rq));
+                }
+                branch.push(Node::If { cond: did_report, then: rep_then, els: vec![], results: vec![] });
+                Ok(())
+            };
+            if hg_len == 1 {
+                run_isect_group(self, 0, &mut aabb_dispatch)?;
+            } else {
+                self.emit_switch(&mut aabb_dispatch, cand_hit_id, hg_len, run_isect_group)?;
+            }
+            aabb_els.push(Node::If { cond: cand_valid, then: aabb_dispatch, els: vec![], results: vec![] });
+            if_then.push(Node::If { cond: is_tri, then: tri_then, els: aabb_els, results: vec![] });
+        } else {
+            self.emit_void(&mut if_then, Op::RayQueryConfirmIntersection(rq));
+        }
+        let mut if_els = vec![];
+        if_els.push(Node::Inst(Inst { result: None, op: Op::Break(vec![]) }));
+        loop_body.push(Node::If { cond: cont, then: if_then, els: if_els, results: vec![] });
+        loop_body.push(Node::Inst(Inst { result: None, op: Op::Continue(vec![]) }));
+        out.push(Node::Loop { inits: vec![], params: vec![], body: loop_body, results: vec![] });
+
+        // Committed hit vs Miss dispatch using SBT buffer lookup when configured.
+        let c_true = self.emit(out, Ty::BOOL, Op::Const(1));
+        let comm_type = self.emit(out, Ty::I32, Op::RayQueryGet { rq, field: RayQueryField::IntersectionType, committed: Some(c_true) });
+        let zero = self.emit(out, Ty::I32, Op::Const(0));
+        let is_miss = self.emit(out, Ty::BOOL, Op::Cmp(CmpOp::IEq, comm_type, zero));
+
+        let mut miss_then = vec![];
+        if !self.pipeline.miss.is_empty() {
+            let (miss_id, miss_rec_off, miss_valid) = self.compute_sbt_record_lookup(
+                &mut miss_then,
+                miss_index,
+                self.pipeline.sbt.miss_offset,
+                self.pipeline.sbt.miss_stride,
+                self.pipeline.miss.len(),
+            );
+            let mut miss_dispatch = vec![];
+            self.dispatch_miss(&mut miss_dispatch, miss_id, miss_rec_off, rq, ray_flags, sbt_offset, sbt_stride, origin, t_min, direction, t_max, payload_priv)?;
+            miss_then.push(Node::If { cond: miss_valid, then: miss_dispatch, els: vec![], results: vec![] });
+        }
+
+        let mut hit_els = vec![];
+        if !self.pipeline.hit_groups.is_empty() {
+            let bary = self.emit(&mut hit_els, Ty::V(Scalar::F32, 2), Op::RayQueryGet { rq, field: RayQueryField::Barycentrics, committed: Some(c_true) });
+            self.emit_void(&mut hit_els, Op::Store(Space::Private(hit_attr_priv), zero, bary));
+            let (hit_id, hit_rec_off, hit_valid) =
+                self.compute_hit_record(&mut hit_els, rq, true, sbt_offset, sbt_stride);
+            let mut hit_dispatch = vec![];
+            self.dispatch_hit_groups(&mut hit_dispatch, hit_id, hit_rec_off, rq, ray_flags, sbt_offset, sbt_stride, origin, t_min, direction, t_max, payload_priv, hit_attr_priv)?;
+            hit_els.push(Node::If { cond: hit_valid, then: hit_dispatch, els: vec![], results: vec![] });
+        }
+
+        out.push(Node::If { cond: is_miss, then: miss_then, els: hit_els, results: vec![] });
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_miss(
+        &mut self,
+        out: &mut Region,
+        miss_id: ValueId,
+        sbt_record_offset: Option<ValueId>,
+        rq: u32,
+        ray_flags: ValueId,
+        sbt_offset: ValueId,
+        sbt_stride: ValueId,
+        origin: ValueId,
+        t_min: ValueId,
+        direction: ValueId,
+        t_max: ValueId,
+        payload_priv: u32,
+    ) -> Result<(), Error> {
+        let env = RtEnv {
+            ray_flags,
+            sbt_offset,
+            sbt_stride,
+            origin,
+            t_min,
+            direction,
+            t_max,
+            rq: Some(rq),
+            hit_attr_private: None,
+            sbt_record_offset,
+            ignore_flag: None,
+            term_flag: None,
+            report_flag: None,
+        };
+        let run_miss = |me: &mut Self, idx: usize, branch: &mut Region| -> Result<(), Error> {
+            let m = me.pipeline.miss[idx];
+            let mpriv: HashMap<u32, u32> = (0..m.privates.len() as u32)
+                .map(|p| (p, me.alloc_private(m.privates[p as usize])))
+                .collect();
+            let (pmap, cmap) = me.build_stage_rt_maps(m, Some(payload_priv), None)?;
+            me.depth += 1;
+            let res = me.link_function(m, branch, Some(&env), &mpriv, &pmap, &cmap);
+            me.depth -= 1;
+            res
+        };
+        if self.pipeline.miss.len() == 1 {
+            run_miss(self, 0, out)
+        } else {
+            self.emit_switch(out, miss_id, self.pipeline.miss.len(), run_miss)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_hit_groups(
+        &mut self,
+        out: &mut Region,
+        hit_id: ValueId,
+        sbt_record_offset: Option<ValueId>,
+        rq: u32,
+        ray_flags: ValueId,
+        sbt_offset: ValueId,
+        sbt_stride: ValueId,
+        origin: ValueId,
+        t_min: ValueId,
+        direction: ValueId,
+        t_max: ValueId,
+        payload_priv: u32,
+        hit_attr_priv: u32,
+    ) -> Result<(), Error> {
+        let env = RtEnv {
+            ray_flags,
+            sbt_offset,
+            sbt_stride,
+            origin,
+            t_min,
+            direction,
+            t_max,
+            rq: Some(rq),
+            hit_attr_private: Some(hit_attr_priv),
+            sbt_record_offset,
+            ignore_flag: None,
+            term_flag: None,
+            report_flag: None,
+        };
+        let run_ch = |me: &mut Self, idx: usize, branch: &mut Region| -> Result<(), Error> {
+            let ch = me.pipeline.hit_groups[idx].closest_hit;
+            let hpriv: HashMap<u32, u32> = (0..ch.privates.len() as u32)
+                .map(|p| (p, me.alloc_private(ch.privates[p as usize])))
+                .collect();
+            let (pmap, cmap) = me.build_stage_rt_maps(ch, Some(payload_priv), None)?;
+            me.depth += 1;
+            let res = me.link_function(ch, branch, Some(&env), &hpriv, &pmap, &cmap);
+            me.depth -= 1;
+            res
+        };
+        if self.pipeline.hit_groups.len() == 1 {
+            run_ch(self, 0, out)
+        } else {
+            self.emit_switch(out, hit_id, self.pipeline.hit_groups.len(), run_ch)
+        }
+    }
+
+    fn lower_execute_callable(
+        &mut self,
+        out: &mut Region,
+        sbt_index: ValueId,
+        callable_priv: u32,
+        parent_env: Option<&RtEnv>,
+    ) -> Result<(), Error> {
+        if self.pipeline.callables.is_empty() {
+            return Ok(());
+        }
+        if self.depth >= MAX_RT_INLINE_DEPTH {
+            return Err(Error::Unsupported(format!(
+                "ExecuteCallable recursion depth exceeds {MAX_RT_INLINE_DEPTH}"
+            )));
+        }
+        let n = self.pipeline.callables.len();
+        let (call_id, rec_off, call_valid) = self.compute_sbt_record_lookup(
+            out,
+            sbt_index,
+            self.pipeline.sbt.callable_offset,
+            self.pipeline.sbt.callable_stride,
+            n,
+        );
+        let z = self.emit(out, Ty::I32, Op::Const(0));
+        let zf = self.emit(out, Ty::V(Scalar::F32, 3), Op::Construct(vec![z, z, z]));
+        let cenv = RtEnv {
+            ray_flags: parent_env.map_or(z, |e| e.ray_flags),
+            sbt_offset: parent_env.map_or(z, |e| e.sbt_offset),
+            sbt_stride: parent_env.map_or(z, |e| e.sbt_stride),
+            origin: parent_env.map_or(zf, |e| e.origin),
+            t_min: parent_env.map_or(z, |e| e.t_min),
+            direction: parent_env.map_or(zf, |e| e.direction),
+            t_max: parent_env.map_or(z, |e| e.t_max),
+            rq: None,
+            hit_attr_private: None,
+            sbt_record_offset: rec_off,
+            ignore_flag: None,
+            term_flag: None,
+            report_flag: None,
+        };
+        let mut call_dispatch = vec![];
+        self.emit_switch(&mut call_dispatch, call_id, n, |me, idx, branch| {
+            let cfn = me.pipeline.callables[idx];
+            let cpriv: HashMap<u32, u32> = (0..cfn.privates.len() as u32)
+                .map(|p| (p, me.alloc_private(cfn.privates[p as usize])))
+                .collect();
+            let (pmap, cmap) = me.build_stage_rt_maps(cfn, None, Some(callable_priv))?;
+            me.depth += 1;
+            let res = me.link_function(cfn, branch, Some(&cenv), &cpriv, &pmap, &cmap);
+            me.depth -= 1;
+            res
+        })?;
+        out.push(Node::If { cond: call_valid, then: call_dispatch, els: vec![], results: vec![] });
+        Ok(())
+    }
+
+    fn emit_switch<F>(&mut self, out: &mut Region, selector: ValueId, count: usize, mut f: F) -> Result<(), Error>
+    where
+        F: FnMut(&mut Self, usize, &mut Region) -> Result<(), Error>,
+    {
+        if count == 0 {
+            return Ok(());
+        }
+        let mut idx = 0;
+        let mut target = out;
+        while idx + 1 < count {
+            let k = self.emit(target, Ty::I32, Op::Const(idx as u32));
+            let eq = self.emit(target, Ty::BOOL, Op::Cmp(CmpOp::IEq, selector, k));
+            let mut then = vec![];
+            f(self, idx, &mut then)?;
+            target.push(Node::If { cond: eq, then, els: vec![], results: vec![] });
+            let Some(Node::If { els, .. }) = target.last_mut() else { unreachable!() };
+            target = els;
+            idx += 1;
+        }
+        f(self, idx, target)
+    }
+}
+
+/// Link RayGen + Miss + ClosestHit (+ optional AnyHit/Intersection/Callable) GIR functions
+/// into a single `Stage::Compute` GIR function using hardware ray-query BVH8 traversal and SBT lookup.
+pub fn link_rt_uber_gir(desc: &RtPipelineDesc<'_>) -> Result<Function, Error> {
+    link_rt_uber_gir_with_bounds(desc, None)
+}
+
+/// [`link_rt_uber_gir`] with an optional validated `sbt_buffer` byte size
+/// for runtime SBT bounds checking.
+pub fn link_rt_uber_gir_with_bounds(
+    desc: &RtPipelineDesc<'_>,
+    sbt_buffer_bytes: Option<u32>,
+) -> Result<Function, Error> {
+    if desc.raygen.stage != Stage::RayGeneration {
+        return Err(Error::Unsupported(format!(
+            "compile_rt_uber_kernel expected RayGeneration raygen stage, got {:?}",
+            desc.raygen.stage
+        )));
+    }
+    for m in desc.miss {
+        if m.stage != Stage::Miss {
+            return Err(Error::Unsupported(format!("expected Miss shader, got {:?}", m.stage)));
+        }
+    }
+    for hg in desc.hit_groups {
+        if hg.closest_hit.stage != Stage::ClosestHit {
+            return Err(Error::Unsupported(format!("expected ClosestHit shader, got {:?}", hg.closest_hit.stage)));
+        }
+        if let Some(ah) = hg.any_hit {
+            if ah.stage != Stage::AnyHit {
+                return Err(Error::Unsupported(format!("expected AnyHit shader, got {:?}", ah.stage)));
+            }
+        }
+        if let Some(is) = hg.intersection {
+            if is.stage != Stage::Intersection {
+                return Err(Error::Unsupported(format!("expected Intersection shader, got {:?}", is.stage)));
+            }
+        }
+    }
+    for c in desc.callables {
+        if c.stage != Stage::Callable {
+            return Err(Error::Unsupported(format!("expected Callable shader, got {:?}", c.stage)));
+        }
+    }
+
+    let mut out = Function {
+        name: format!("{}_rt_uber", desc.raygen.name),
+        stage: Stage::Compute,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [
+            desc.raygen.local_size[0].max(1),
+            desc.raygen.local_size[1].max(1),
+            desc.raygen.local_size[2].max(1),
+        ],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: desc.raygen.workgroup_bytes,
+        buffers: desc.raygen.buffers.clone(),
+        push_bytes: desc.raygen.push_bytes,
+        body: vec![],
+    };
+    if let Some(sbt_b) = desc.sbt.sbt_buffer {
+        if !out.buffers.contains(&sbt_b) {
+            out.buffers.push(sbt_b);
+            out.buffers.sort();
+        }
+    }
+
+    let mut state = LinkState {
+        out,
+        pipeline: desc,
+        sbt_buf: desc.sbt.sbt_buffer,
+        sbt_buffer_bytes,
+        depth: 0,
+        next_rq: 0,
+        _marker: std::marker::PhantomData,
+    };
+
+    let rg_privs: HashMap<u32, u32> = (0..desc.raygen.privates.len() as u32)
+        .map(|p| (p, state.alloc_private(desc.raygen.privates[p as usize])))
+        .collect();
+    let (payload_map, callable_map) = state.build_stage_rt_maps(desc.raygen, None, None)?;
+
+    let mut body = vec![];
+    state.link_function(desc.raygen, &mut body, None, &rg_privs, &payload_map, &callable_map)?;
+    state.out.body = body;
+    atrium_gir::passes::optimize(&mut state.out);
+    Ok(state.out)
+}
+
+fn collect_rt_slots_detailed(
+    r: &Region,
+    payloads: &mut Vec<u32>,
+    outgoing_payloads: &mut Vec<u32>,
+    callables: &mut Vec<u32>,
+    outgoing_callables: &mut Vec<u32>,
+) {
+    for n in r {
+        match n {
+            Node::Inst(i) => match &i.op {
+                Op::TraceRay { payload, .. } => {
+                    if !payloads.contains(payload) {
+                        payloads.push(*payload);
+                    }
+                    if !outgoing_payloads.contains(payload) {
+                        outgoing_payloads.push(*payload);
+                    }
+                }
+                Op::ExecuteCallable { callable_data, .. } => {
+                    if !callables.contains(callable_data) {
+                        callables.push(*callable_data);
+                    }
+                    if !outgoing_callables.contains(callable_data) {
+                        outgoing_callables.push(*callable_data);
+                    }
+                }
+                Op::Load(Space::RayPayload(s), _) | Op::Store(Space::RayPayload(s), _, _) => {
+                    if !payloads.contains(s) {
+                        payloads.push(*s);
+                    }
+                }
+                Op::Load(Space::CallableData(s), _) | Op::Store(Space::CallableData(s), _, _) => {
+                    if !callables.contains(s) {
+                        callables.push(*s);
+                    }
+                }
+                _ => {}
+            },
+            Node::If { then, els, .. } => {
+                collect_rt_slots_detailed(then, payloads, outgoing_payloads, callables, outgoing_callables);
+                collect_rt_slots_detailed(els, payloads, outgoing_payloads, callables, outgoing_callables);
+            }
+            Node::Loop { body, .. } => {
+                collect_rt_slots_detailed(body, payloads, outgoing_payloads, callables, outgoing_callables);
+            }
+        }
+    }
+}
+
+/// Link and compile a Ray Tracing pipeline (`RayGeneration` + `Miss` + `ClosestHit` groups
+/// + optional `AnyHit`/`Intersection`/`Callable`) into a single RDNA4 hardware compute [`Binary`]
+/// using `IMAGE_BVH8_INTERSECT_RAY` and SBT dispatch.
+pub fn compile_rt_uber_kernel(desc: &RtPipelineDesc<'_>, options: &Options) -> Result<Binary, Error> {
+    compile_rt_uber_kernel_with_bounds(desc, options, None)
+}
+
+/// [`compile_rt_uber_kernel`] with an optional validated `sbt_buffer` byte size
+/// for runtime SBT bounds checking.
+pub fn compile_rt_uber_kernel_with_bounds(
+    desc: &RtPipelineDesc<'_>,
+    options: &Options,
+    sbt_buffer_bytes: Option<u32>,
+) -> Result<Binary, Error> {
+    let mut linked = link_rt_uber_gir_with_bounds(desc, sbt_buffer_bytes)?;
+    atrium_gir::passes::optimize(&mut linked);
+    compile_with(&linked, options)
+}

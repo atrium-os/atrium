@@ -25,6 +25,10 @@ path = "src/bin/shader_tool.rs"
 name = "rdna4-direct-gate"
 path = "src/bin/rdna4_direct_gate.rs"
 
+[[bin]]
+name = "rdna4-vulkan-rt-gate"
+path = "src/bin/rdna4_vulkan_rt_gate.rs"
+
 
 [dependencies]
 aqueduct       = { path = "../aqueduct" }
@@ -82,6 +86,7 @@ atrium-spv-ir = { path = "../atrium-spv-ir" }
 atrium-gir = { path = "../atrium-gir" }
 atrium-rdna4-compiler = { path = "../atrium-rdna4-compiler" }
 atrium-rdna4-cmd = { path = "../atrium-rdna4-cmd" }
+atrium-rdna4-rt = { path = "../atrium-rdna4-rt" }
 atrium-gpu-app = { path = "../atrium-gpu-app" }
 rspirv = "0.13"
 

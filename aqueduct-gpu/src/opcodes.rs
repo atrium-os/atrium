@@ -92,6 +92,10 @@ pub const OP_GPU_BUFFER_WRITE:    u16 = 0x0122;
 /// output back into the client's mapped pointer).  Will move to
 /// shared mapped backing regions in D5+.
 pub const OP_GPU_BUFFER_READ:     u16 = 0x0123;
+/// Query the GPU virtual address of a buffer (`vkGetBufferDeviceAddress`).
+/// Request: [`BufferDeviceAddressPayload`](crate::payloads::BufferDeviceAddressPayload);
+/// Response: [`BufferDeviceAddressResponse`](crate::payloads::BufferDeviceAddressResponse).
+pub const OP_GPU_BUFFER_DEVICE_ADDRESS: u16 = 0x0124;
 
 /// Allocate a sampler.
 pub const OP_GPU_SAMPLER_CREATE:  u16 = 0x0130;
@@ -130,6 +134,24 @@ pub const OP_GPU_PIPELINE_DESTROY:u16 = 0x0151;
 pub const OP_GPU_FENCE_CREATE:    u16 = 0x0160;
 /// Destroy a fence.
 pub const OP_GPU_FENCE_DESTROY:   u16 = 0x0161;
+
+// ─── Acceleration structures & ray tracing ──
+
+/// Create an acceleration structure backed by a buffer range
+/// (`vkCreateAccelerationStructureKHR`). Returns `AsCreateResponse`
+/// with its GPU virtual address.
+pub const OP_GPU_AS_CREATE:       u16 = 0x0170;
+/// Destroy an acceleration structure (`vkDestroyAccelerationStructureKHR`).
+pub const OP_GPU_AS_DESTROY:      u16 = 0x0171;
+/// Query storage and scratch buffer sizes for an acceleration
+/// structure build (`vkGetAccelerationStructureBuildSizesKHR`).
+pub const OP_GPU_AS_BUILD_SIZES:  u16 = 0x0172;
+
+/// Create a ray-tracing pipeline (`vkCreateRayTracingPipelinesKHR`).
+pub const OP_GPU_RT_PIPELINE_CREATE:      u16 = 0x0180;
+/// Query packed shader group handles for a ray-tracing pipeline
+/// (`vkGetRayTracingShaderGroupHandlesKHR`).
+pub const OP_GPU_RT_SHADER_GROUP_HANDLES: u16 = 0x0181;
 
 // ─── Frame submission + sync ──
 
@@ -303,6 +325,8 @@ pub enum FrameOp {
     DrawIndexed     = 0x0041,
     /// Indirect-args draw.
     DrawIndirect    = 0x0042,
+    /// Indirect-args indexed draw (`vkCmdDrawIndexedIndirect`).
+    DrawIndexedIndirect = 0x0043,
 
     /// Compute dispatch with explicit grid dimensions.
     Dispatch        = 0x0050,
@@ -319,6 +343,13 @@ pub enum FrameOp {
     /// Body: `buffer_id u32`, `offset u64`, `size u64`
     /// (`u64::MAX` = whole buffer from `offset`), `data u32`.
     FillBuffer      = 0x0063,
+    /// Copy regions between two buffers (`vkCmdCopyBuffer`).
+    CopyBuffer      = 0x0064,
+    /// Copy regions between two images (`vkCmdCopyImage`).
+    CopyImage       = 0x0065,
+    /// Clear active render-pass / dynamic-rendering attachments
+    /// (`vkCmdClearAttachments`).
+    ClearAttachments = 0x0066,
 
     /// Pipeline-barrier between stages and resources.
     PipelineBarrier = 0x0070,
@@ -329,6 +360,11 @@ pub enum FrameOp {
     /// MoltenVK host exports), then records the rest of the frame into a
     /// new command buffer. Hosts without a callback ignore it.
     HostSplit       = 0x0090,
+
+    /// Build or update acceleration structures (`vkCmdBuildAccelerationStructuresKHR`).
+    BuildAccelerationStructures = 0x00A0,
+    /// Dispatch ray-tracing shader grid (`vkCmdTraceRaysKHR`).
+    TraceRays       = 0x00A1,
 }
 
 impl FrameOp {
@@ -368,14 +404,20 @@ impl FrameOp {
             0x0040 => FrameOp::Draw,
             0x0041 => FrameOp::DrawIndexed,
             0x0042 => FrameOp::DrawIndirect,
+            0x0043 => FrameOp::DrawIndexedIndirect,
             0x0050 => FrameOp::Dispatch,
             0x0051 => FrameOp::DispatchIndirect,
             0x0060 => FrameOp::CopyBufToImg,
             0x0061 => FrameOp::CopyImgToBuf,
             0x0062 => FrameOp::Blit,
             0x0063 => FrameOp::FillBuffer,
+            0x0064 => FrameOp::CopyBuffer,
+            0x0065 => FrameOp::CopyImage,
+            0x0066 => FrameOp::ClearAttachments,
             0x0070 => FrameOp::PipelineBarrier,
             0x0090 => FrameOp::HostSplit,
+            0x00A0 => FrameOp::BuildAccelerationStructures,
+            0x00A1 => FrameOp::TraceRays,
             _ => return None,
         })
     }
@@ -411,10 +453,15 @@ mod tests {
             FrameOp::SetDepthBiasEnable, FrameOp::SetDepthBias,
             FrameOp::SetPrimitiveRestartEnable,
             FrameOp::Draw, FrameOp::DrawIndexed, FrameOp::DrawIndirect,
+            FrameOp::DrawIndexedIndirect,
             FrameOp::Dispatch, FrameOp::DispatchIndirect,
             FrameOp::CopyBufToImg, FrameOp::CopyImgToBuf, FrameOp::Blit,
-            FrameOp::FillBuffer,
+            FrameOp::FillBuffer, FrameOp::CopyBuffer, FrameOp::CopyImage,
+            FrameOp::ClearAttachments,
             FrameOp::PipelineBarrier,
+            FrameOp::HostSplit,
+            FrameOp::BuildAccelerationStructures,
+            FrameOp::TraceRays,
         ] {
             assert_eq!(FrameOp::from_u16(op.as_u16()), Some(op));
         }

@@ -101,7 +101,25 @@ fn region(r: &mut Region, defs: &HashMap<ValueId, Op>, types: &[Ty]) -> bool {
         }
         // Nothing between the first load and here may write memory.
         let clean = r[first..j].iter().all(|n| match n {
-            Node::Inst(i) => !matches!(i.op, Op::Store(..) | Op::Atomic(..) | Op::AtomicCompareExchange(..) | Op::Barrier),
+            Node::Inst(i) => !matches!(
+                i.op,
+                Op::Store(..)
+                    | Op::Atomic(..)
+                    | Op::AtomicCompareExchange(..)
+                    | Op::Barrier
+                    | Op::ImageStore { .. }
+                    | Op::RayQueryInitialize { .. }
+                    | Op::RayQueryProceed(_)
+                    | Op::RayQueryTerminate(_)
+                    | Op::RayQueryGenerateIntersection { .. }
+                    | Op::RayQueryConfirmIntersection(_)
+                    | Op::TraceRay { .. }
+                    | Op::Discard
+                    | Op::Demote
+                    | Op::IgnoreIntersection
+                    | Op::TerminateRay
+                    | Op::ExecuteCallable { .. }
+            ),
             _ => false,
         });
         if !clean {

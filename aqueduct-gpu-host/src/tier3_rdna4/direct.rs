@@ -34,16 +34,22 @@ pub(crate) fn align_up(val: u64, align: u64) -> Option<u64> {
 }
 
 /// Decoded `FrameOp::BindDescriptors` entry:
-/// `(set, binding, dtype, buffer_id, offset, range)`.
+/// `(set, binding, dtype, buffer_id, image_id, sampler_id, offset, range)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DescriptorWrite {
     pub set: u32,
     pub binding: u32,
     pub dtype: u32,
     pub buffer_id: u32,
+    pub image_id: u32,
+    pub sampler_id: u32,
     pub offset: u64,
     pub range: u64,
 }
+
+/// Maximum frame command buffer size supported by `Rdna4DirectBackend`.
+#[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
+pub(crate) const DIRECT_MAX_FRAME_BYTES: u32 = 256 << 10;
 
 /// Parse a bounded `FrameOp::BindDescriptors` body without panicking on hostile input.
 pub(crate) fn parse_bind_descriptors(body: &[u8]) -> Result<Vec<DescriptorWrite>, String> {
@@ -71,6 +77,8 @@ pub(crate) fn parse_bind_descriptors(body: &[u8]) -> Result<Vec<DescriptorWrite>
         let binding = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
         let dtype = u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
         let buffer_id = u32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]);
+        let image_id = u32::from_le_bytes([rec[12], rec[13], rec[14], rec[15]]);
+        let sampler_id = u32::from_le_bytes([rec[16], rec[17], rec[18], rec[19]]);
         let offset = u64::from_le_bytes([
             rec[20], rec[21], rec[22], rec[23], rec[24], rec[25], rec[26], rec[27],
         ]);
@@ -82,6 +90,8 @@ pub(crate) fn parse_bind_descriptors(body: &[u8]) -> Result<Vec<DescriptorWrite>
             binding,
             dtype,
             buffer_id,
+            image_id,
+            sampler_id,
             offset,
             range,
         });
@@ -108,6 +118,7 @@ pub(crate) fn parse_push_constants(body: &[u8]) -> Result<(usize, &[u8]), String
 }
 
 /// Pack descriptor table `[u64; N]` for `abi.buffers` in order.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn pack_descriptor_table(
     abi: &Abi,
     bindings: &HashMap<(u32, u32), u64>,
@@ -394,12 +405,40 @@ pub(crate) fn plan_direct_graphics(
 
 #[cfg(target_os = "freebsd")]
 mod hw {
-    use super::*;
-    use super::super::{frame, BACKEND_ID};
+    use super::super::direct_wave_a::{
+        build_as_from_entry, build_graphics_pipeline_state, build_ps_user_sgprs,
+        build_sampler_desc_from_payload, build_vs_user_sgprs, clip_clear_rect,
+        convert_vertex_attributes, estimate_as_build_sizes, execute_blit_region_pixels,
+        is_fast_graphics_target, map_vk_compare_op, map_vk_stencil_op, map_wire_index_type,
+        pack_full_descriptor_table, pack_rt_handles, parse_begin_render_pass,
+        parse_bind_color_attachments, parse_blit_regions, parse_buf_img_copy_regions,
+        validate_copy_buffer, validate_dispatch_groups, validate_draw_vertex_bounds,
+        validate_indirect_draw_params, validate_sbt_region, vk_format_to_image_kind,
+        AccelDescSource, BlasLookupInfo, BoundDescriptors, DirectImageKind,
+        DynamicGraphicsOverrides, ImageDescSource, PreparedRtPipeline, MAX_RT_VARIANTS,
+    };
+    use super::super::BACKEND_ID;
+    use super::{
+        align_up, build_compute_user_sgprs, parse_bind_descriptors, parse_push_constants,
+        plan_direct_graphics, validate_graphics_state, words_exact, DirectGraphicsPlan,
+        GraphicsVertexMode, DIRECT_MAX_FRAME_BYTES, MAX_PUSH_BYTES,
+    };
     use crate::backend::Backend;
     use aqueduct_gpu::{
-        backends::BackendId, payloads::HandshakeResponse, Tier2ComputeStateBlob,
-        Tier2PipelineStateBlob,
+        backends::BackendId,
+        frame::{
+            BindDepthAttachmentCmd, BindIndexBufCmd, BuildAccelerationStructuresCmd,
+            ClearAttachmentsCmd, CopyBufferCmd, CopyImageCmd, DispatchCmd, DrawCmd,
+            DrawIndexedCmd, DrawIndexedIndirectCmd, FrameDecoder, SetViewportCmd, TraceRaysCmd,
+        },
+        ids::ResourceId,
+        opcodes::FrameOp,
+        payloads::{
+            AccelerationStructureKind, AsBuildSizesPayload, AsBuildSizesResponse,
+            AsCreatePayload, HandshakeResponse, ImageCreatePayload, RtPipelineCreatePayload,
+            SamplerCreatePayload,
+        },
+        Tier2ComputeStateBlob, Tier2PipelineStateBlob,
     };
     use atrium_gir::build::build as gir_build;
     use atrium_gir::passes::optimize as gir_optimize;
@@ -408,29 +447,104 @@ mod hw {
         ENGINE_GFX,
     };
     use atrium_rdna4_cmd::{
-        emit_dispatch_at,
-        graphics::{draw, Draw, RING_ALIGN, RING_BYTES},
-        Blob, Dispatch, Scratch, MAX_SCRATCH_WAVES_PER_SE,
+        dispatch_indirect, emit_dispatch_at,
+        graphics::{
+            draw, ColorAttachment, ColorFormat, CullMode, DepthBiasState, DepthStencilAttachment,
+            Draw, FrontFace, GraphicsPipelineState, IndexType, PrimitiveTopology,
+            RenderPassBuilder, RenderPassDesc, Scissor, Viewport, COLOR_PITCH, RING_ALIGN,
+            RING_BYTES,
+        },
+        Blob, Dispatch, IndirectDispatch, Scratch, MAX_SCRATCH_WAVES_PER_SE,
     };
-    use atrium_rdna4_compiler::{compile as compile_rdna4, vertex_fetch, Binary};
+    use atrium_rdna4_compiler::{
+        compile as compile_rdna4, vertex_fetch, Abi, Binary, RtSbtConfig,
+    };
     use atrium_spv_frontend::{translate_with_options, Options as SpvOptions};
+    use sha2::{Digest, Sha256};
+    use std::collections::HashMap;
     use std::mem::ManuallyDrop;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::sync::{Mutex, MutexGuard};
 
     const MAX_BUFFERS: usize = 4096;
     const MAX_PIPELINES: usize = 1024;
-    const MAX_TARGETS: usize = 256;
+    const MAX_TARGETS: usize = 512;
+    const MAX_SAMPLERS: usize = 1024;
+    const MAX_ACCEL_STRUCTS: usize = 1024;
     const MAX_BUFFER_BYTES: u64 = 2u64 << 30; // 2 GiB per BO
     const PAGE_SIZE: u64 = 4096;
-    const PUSH_RING_SLOTS: usize = 16;
+    const PUSH_RING_SLOTS: usize = 64;
     const PUSH_RING_BYTES: u64 = (PUSH_RING_SLOTS * MAX_PUSH_BYTES) as u64;
     const DESC_SLOT_BYTES: usize = 4096;
-    const DESC_RING_SLOTS: usize = 16;
+    const DESC_RING_SLOTS: usize = 64;
     const DESC_RING_BYTES: u64 = (DESC_RING_SLOTS * DESC_SLOT_BYTES) as u64;
-    const DEFAULT_CMD_BO_BYTES: u64 = 64 * 1024;
+    const VB_TABLE_SLOT_BYTES: usize = 64;
+    const VB_TABLE_RING_SLOTS: usize = 64;
+    const VB_TABLE_RING_BYTES: u64 = (VB_TABLE_RING_SLOTS * VB_TABLE_SLOT_BYTES) as u64;
+    const DEFAULT_CMD_BO_BYTES: u64 = 128 * 1024;
     const SUBMIT_DEADLINE_NS: u32 = 0;
     const WAIT_TIMEOUT_MS: u32 = 5_000;
+
+    fn f32_to_f16(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xff) as i32;
+        let frac = bits & 0x7f_ffff;
+        if exp == 0xff {
+            if frac != 0 {
+                return sign | 0x7e00;
+            }
+            return sign | 0x7c00;
+        }
+        let exp16 = exp - 127 + 15;
+        if exp16 >= 31 {
+            return sign | 0x7c00;
+        }
+        if exp16 <= 0 {
+            if exp16 < -10 {
+                return sign;
+            }
+            let mant = (frac | 0x80_0000) >> (14 - exp16);
+            return sign | (mant as u16);
+        }
+        sign | ((exp16 as u16) << 10) | ((frac >> 13) as u16)
+    }
+
+    fn encode_color_pixel(kind: DirectImageKind, rgba: [f32; 4]) -> Vec<u8> {
+        let clamp_u8 = |f: f32| (f.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        match kind {
+            DirectImageKind::Color { cb_format, .. } => match cb_format {
+                atrium_rdna4_cmd::graphics::ColorFormat::Rgba8Unorm
+                | atrium_rdna4_cmd::graphics::ColorFormat::Rgba8Srgb => {
+                    rgba.map(clamp_u8).to_vec()
+                }
+                atrium_rdna4_cmd::graphics::ColorFormat::Bgra8Unorm => {
+                    vec![
+                        clamp_u8(rgba[2]),
+                        clamp_u8(rgba[1]),
+                        clamp_u8(rgba[0]),
+                        clamp_u8(rgba[3]),
+                    ]
+                }
+                atrium_rdna4_cmd::graphics::ColorFormat::Rgba16F => rgba
+                    .iter()
+                    .flat_map(|&c| f32_to_f16(c).to_le_bytes())
+                    .collect(),
+                atrium_rdna4_cmd::graphics::ColorFormat::Rgba32F => rgba
+                    .iter()
+                    .flat_map(|&c| c.to_le_bytes())
+                    .collect(),
+            },
+            DirectImageKind::StorageOnly { desc_format, .. } => match desc_format {
+                atrium_rdna4_cmd::descriptors::ImageFormat::R32Uint => {
+                    let v = rgba[0].round().clamp(0.0, u32::MAX as f32) as u32;
+                    v.to_le_bytes().to_vec()
+                }
+                _ => rgba[0].to_le_bytes().to_vec(),
+            },
+            DirectImageKind::DepthStencil { .. } => rgba[0].to_le_bytes().to_vec(),
+        }
+    }
 
     struct DirectBuffer {
         // Drop mapped view BEFORE destroying the underlying BO.
@@ -444,6 +558,13 @@ mod hw {
         bo: Bo<'static>,
         width: u32,
         height: u32,
+        kind: DirectImageKind,
+        pitch_bytes: u32,
+        logical_bytes: u64,
+        stencil_mapped: Option<MappedBo>,
+        stencil_bo: Option<Bo<'static>>,
+        share_fd: Option<OwnedFd>,
+        present_count: u64,
     }
 
     struct DirectComputePipeline {
@@ -459,24 +580,55 @@ mod hw {
     struct DirectGraphicsPipeline {
         _vs_bo: Bo<'static>,
         _fs_bo: Bo<'static>,
-        vs_va: u64,
-        ps_va: u64,
-        vs_vgprs: u32,
-        ps_vgprs: u32,
-        mode: GraphicsVertexMode,
+        vs_abi: Abi,
+        ps_abi: Abi,
+        base_state: GraphicsPipelineState,
+        legacy_mode: Option<GraphicsVertexMode>,
+        vertex_attrs: Vec<vertex_fetch::VertexAttribute>,
+    }
+
+    struct DirectAs {
+        kind: AccelerationStructureKind,
+        buffer_id: ResourceId,
+        offset: u64,
+        size: u64,
+        va: u64,
+        last_built: Option<(u32, [f32; 3], [f32; 3])>,
+    }
+
+    type RtVariantKey = (u32, Option<u32>, u32, u32, u32, u32, u32, u32);
+
+    struct CompiledRtVariant {
+        _code_bo: Bo<'static>,
+        code_va: u64,
+        abi: Abi,
+        vgprs: u32,
+        local_size: [u32; 3],
+        lds_bytes: u32,
+        scratch_dwords: u32,
+    }
+
+    struct DirectRtPipeline {
+        prepared: PreparedRtPipeline,
+        variants: HashMap<RtVariantKey, CompiledRtVariant>,
     }
 
     struct DirectState {
         buffers: HashMap<ResourceId, DirectBuffer>,
         targets: HashMap<ResourceId, DirectTarget>,
+        samplers: HashMap<ResourceId, [u32; 4]>,
         compute_pipelines: HashMap<ResourceId, DirectComputePipeline>,
         graphics_pipelines: HashMap<ResourceId, DirectGraphicsPipeline>,
+        accel_structs: HashMap<ResourceId, DirectAs>,
+        rt_pipelines: HashMap<ResourceId, DirectRtPipeline>,
         rings_bo: Option<(Bo<'static>, u64)>,
         scratch_bo: Option<(Bo<'static>, u32)>,
         push_bo: Option<(Option<MappedBo>, Bo<'static>)>,
         desc_bo: Option<(Option<MappedBo>, Bo<'static>)>,
+        vb_table_bo: Option<(Option<MappedBo>, Bo<'static>)>,
         cmd_bo: Option<(Option<MappedBo>, Bo<'static>, u64)>,
         next_fence: u64,
+        device_lost: bool,
         sync: ManuallyDrop<Syncobj<'static>>,
         vm: ManuallyDrop<Vm<'static>>,
         _gpu: Box<Gpu>,
@@ -486,12 +638,16 @@ mod hw {
         fn drop(&mut self) {
             self.buffers.clear();
             self.targets.clear();
+            self.samplers.clear();
             self.compute_pipelines.clear();
             self.graphics_pipelines.clear();
+            self.accel_structs.clear();
+            self.rt_pipelines.clear();
             self.rings_bo = None;
             self.scratch_bo = None;
             self.push_bo = None;
             self.desc_bo = None;
+            self.vb_table_bo = None;
             self.cmd_bo = None;
             // SAFETY: all child `Bo<'static>` handles and their mappings have been
             // dropped above; `sync` and `vm` outlived every child BO and now drop
@@ -579,7 +735,11 @@ mod hw {
             Ok(self.push_bo.as_ref().expect("push_bo initialized").1.gpu_va())
         }
 
-        fn write_push_slot(&mut self, slot: usize, data: &[u8; MAX_PUSH_BYTES]) -> Result<u64, String> {
+        fn write_push_slot(
+            &mut self,
+            slot: usize,
+            data: &[u8; MAX_PUSH_BYTES],
+        ) -> Result<u64, String> {
             if slot >= PUSH_RING_SLOTS {
                 return Err("exceeded per-frame push-constant slot cap".into());
             }
@@ -614,7 +774,10 @@ mod hw {
                 return Err("exceeded per-frame descriptor-table slot cap".into());
             }
             if table.len() > DESC_SLOT_BYTES {
-                return Err(format!("descriptor table {} bytes exceeds {DESC_SLOT_BYTES}", table.len()));
+                return Err(format!(
+                    "descriptor table {} bytes exceeds {DESC_SLOT_BYTES}",
+                    table.len()
+                ));
             }
             let base_va = self.ensure_desc_bo()?;
             let off = slot * DESC_SLOT_BYTES;
@@ -624,6 +787,46 @@ mod hw {
             } else {
                 bo.write(off as u64, table)
                     .map_err(|e| format!("desc_bo write failed: {e}"))?;
+            }
+            Ok(base_va + off as u64)
+        }
+
+        fn ensure_vb_table_bo(&mut self) -> Result<u64, String> {
+            if self.vb_table_bo.is_none() {
+                let bo = self
+                    .vm
+                    .alloc_readonly(VB_TABLE_RING_BYTES, BO_VRAM | BO_CPU_ACCESS)
+                    .map_err(|e| format!("vb_table_bo alloc failed: {e}"))?;
+                let mapped = bo.mmap(true).ok();
+                // SAFETY: cleared in `DirectState::drop` before `vm`/`gpu`.
+                let bo_static: Bo<'static> = unsafe { std::mem::transmute(bo) };
+                self.vb_table_bo = Some((mapped, bo_static));
+            }
+            Ok(self
+                .vb_table_bo
+                .as_ref()
+                .expect("vb_table_bo initialized")
+                .1
+                .gpu_va())
+        }
+
+        fn write_vb_table_slot(&mut self, slot: usize, vas: &[u64]) -> Result<u64, String> {
+            if slot >= VB_TABLE_RING_SLOTS {
+                return Err("exceeded per-frame vertex-table slot cap".into());
+            }
+            let byte_len = vas.len() * 8;
+            if byte_len > VB_TABLE_SLOT_BYTES {
+                return Err("vertex binding table exceeds slot size".into());
+            }
+            let base_va = self.ensure_vb_table_bo()?;
+            let off = slot * VB_TABLE_SLOT_BYTES;
+            let bytes: Vec<u8> = vas.iter().flat_map(|va| va.to_le_bytes()).collect();
+            let (mapped, bo) = self.vb_table_bo.as_mut().expect("vb_table_bo initialized");
+            if let Some(m) = mapped.as_mut() {
+                m.as_mut_slice()[off..off + byte_len].copy_from_slice(&bytes);
+            } else {
+                bo.write(off as u64, &bytes)
+                    .map_err(|e| format!("vb_table_bo write failed: {e}"))?;
             }
             Ok(base_va + off as u64)
         }
@@ -671,7 +874,12 @@ mod hw {
                 let bo_static: Bo<'static> = unsafe { std::mem::transmute(bo) };
                 self.scratch_bo = Some((bo_static, total_u32));
             }
-            let va = self.scratch_bo.as_ref().expect("scratch_bo initialized").0.gpu_va();
+            let va = self
+                .scratch_bo
+                .as_ref()
+                .expect("scratch_bo initialized")
+                .0
+                .gpu_va();
             Ok(Some(Scratch {
                 va,
                 wave_bytes,
@@ -679,17 +887,68 @@ mod hw {
             }))
         }
 
-        fn write_buffer_range(&mut self, id: ResourceId, offset: u64, data: &[u8]) -> Result<(), String> {
+        fn resolve_buffer_va(&self, id: u32, offset: u64) -> Result<(u64, u64), String> {
+            let bid = ResourceId(id);
+            let buf = self
+                .buffers
+                .get(&bid)
+                .ok_or_else(|| format!("unknown native buffer {id}"))?;
+            if offset > buf.logical_size {
+                return Err(format!("offset {offset} exceeds buffer {id} size"));
+            }
+            let va = buf
+                .bo
+                .gpu_va()
+                .checked_add(offset)
+                .ok_or("buffer VA overflow")?;
+            Ok((va, buf.logical_size - offset))
+        }
+
+        fn find_buffer_covering_va_with_size(
+            &self,
+            va: u64,
+            size: u64,
+        ) -> Result<(ResourceId, u64, u64, u64), String> {
+            let req_end = va.checked_add(size).ok_or("VA range overflow")?;
+            for (&id, buf) in &self.buffers {
+                let base = buf.bo.gpu_va();
+                let end = base.saturating_add(buf.logical_size);
+                if va >= base && req_end <= end {
+                    return Ok((id, va - base, base, buf.logical_size));
+                }
+            }
+            Err(format!("no resident buffer covers VA {va:#x}..{req_end:#x}"))
+        }
+
+        fn find_buffer_covering_va(
+            &self,
+            va: u64,
+            size: u64,
+        ) -> Result<(ResourceId, u64, u64), String> {
+            let (id, off, base, _) = self.find_buffer_covering_va_with_size(va, size)?;
+            Ok((id, off, base))
+        }
+
+        fn read_va_range(&self, va: u64, size: u64) -> Result<Vec<u8>, String> {
+            let (id, off, _) = self.find_buffer_covering_va(va, size)?;
+            self.read_buffer_range(id, off, size)
+        }
+
+        fn write_buffer_range(
+            &mut self,
+            id: ResourceId,
+            offset: u64,
+            data: &[u8],
+        ) -> Result<(), String> {
             let buf = self
                 .buffers
                 .get_mut(&id)
                 .ok_or_else(|| format!("unknown native buffer {}", id.raw()))?;
             let start = usize::try_from(offset).map_err(|_| "buffer offset overflow")?;
-            let end = offset
+            let _end = offset
                 .checked_add(data.len() as u64)
                 .filter(|&e| e <= buf.logical_size)
                 .ok_or("native buffer write out of range")?;
-            let _ = end;
             if let Some(m) = buf.mapped.as_mut() {
                 m.as_mut_slice()[start..start + data.len()].copy_from_slice(data);
                 Ok(())
@@ -725,53 +984,262 @@ mod hw {
             }
         }
 
-        fn fill_buffer_words(
+        fn write_target_subrect(
             &mut self,
             id: ResourceId,
-            offset: u64,
-            size: u64,
-            word: u32,
+            dst_x: u32,
+            dst_y: u32,
+            w: u32,
+            h: u32,
+            src_row_pitch: u32,
+            pixels: &[u8],
         ) -> Result<(), String> {
-            let buf = self
-                .buffers
+            let t = self
+                .targets
                 .get_mut(&id)
-                .ok_or_else(|| format!("FillBuffer: unknown buffer {}", id.raw()))?;
-            if offset > buf.logical_size {
-                return Err("FillBuffer: offset beyond buffer".into());
+                .ok_or_else(|| format!("unknown native target {}", id.raw()))?;
+            if dst_x.checked_add(w).is_none_or(|e| e > t.width)
+                || dst_y.checked_add(h).is_none_or(|e| e > t.height)
+            {
+                return Err("target write subrect out of bounds".into());
             }
-            let end = if size == u64::MAX {
-                buf.logical_size
-            } else {
-                offset
-                    .checked_add(size)
-                    .ok_or("FillBuffer: range overflow")?
-                    .min(buf.logical_size)
-            };
-            let span_bytes = (end - offset) as usize;
-            let count = span_bytes / 4;
-            if count == 0 {
+            if w == 0 || h == 0 {
                 return Ok(());
             }
-            let pattern = word.to_le_bytes();
-            let start = usize::try_from(offset).map_err(|_| "FillBuffer: offset overflow")?;
-            if let Some(m) = buf.mapped.as_mut() {
-                let slice = &mut m.as_mut_slice()[start..start + count * 4];
-                for chunk in slice.chunks_exact_mut(4) {
-                    chunk.copy_from_slice(&pattern);
+            let bpp = t.kind.bytes_per_pixel();
+            let row_bytes = (w as usize)
+                .checked_mul(bpp as usize)
+                .ok_or("target row bytes overflow")?;
+            let src_stride = if src_row_pitch == 0 {
+                row_bytes
+            } else {
+                let s = src_row_pitch as usize;
+                if s < row_bytes {
+                    return Err("source row pitch smaller than row bytes".into());
+                }
+                s
+            };
+            let need = (h as usize - 1)
+                .checked_mul(src_stride)
+                .and_then(|n| n.checked_add(row_bytes))
+                .ok_or("source pixel size overflow")?;
+            if pixels.len() < need {
+                return Err(format!(
+                    "target pixel upload too short ({} < {need})",
+                    pixels.len()
+                ));
+            }
+            let dst_pitch = t.pitch_bytes as usize;
+            let dst_x_off = (dst_x as usize) * (bpp as usize);
+            if let Some(m) = t.mapped.as_mut() {
+                let dst = m.as_mut_slice();
+                for row in 0..h as usize {
+                    let s0 = row * src_stride;
+                    let d0 = (dst_y as usize + row) * dst_pitch + dst_x_off;
+                    dst[d0..d0 + row_bytes].copy_from_slice(&pixels[s0..s0 + row_bytes]);
                 }
             } else {
-                let mut bytes = Vec::with_capacity(count * 4);
-                for _ in 0..count {
-                    bytes.extend_from_slice(&pattern);
+                for row in 0..h as usize {
+                    let s0 = row * src_stride;
+                    let d0 = ((dst_y as u64) + row as u64) * (dst_pitch as u64) + dst_x_off as u64;
+                    t.bo.write(d0, &pixels[s0..s0 + row_bytes])
+                        .map_err(|e| format!("target bo.write failed: {e}"))?;
                 }
-                buf.bo
-                    .write(offset, &bytes)
-                    .map_err(|e| format!("FillBuffer bo.write failed: {e}"))?;
             }
             Ok(())
         }
 
+        fn read_target_subrect(
+            &self,
+            id: ResourceId,
+            src_x: u32,
+            src_y: u32,
+            w: u32,
+            h: u32,
+        ) -> Result<(u32, Vec<u8>), String> {
+            let t = self
+                .targets
+                .get(&id)
+                .ok_or_else(|| format!("unknown native target {}", id.raw()))?;
+            if src_x.checked_add(w).is_none_or(|e| e > t.width)
+                || src_y.checked_add(h).is_none_or(|e| e > t.height)
+            {
+                return Err("target read subrect out of bounds".into());
+            }
+            let bpp = t.kind.bytes_per_pixel();
+            let row_bytes = (w as usize) * (bpp as usize);
+            let mut out = vec![0u8; row_bytes * (h as usize)];
+            if w == 0 || h == 0 {
+                return Ok((bpp, out));
+            }
+            let src_pitch = t.pitch_bytes as usize;
+            let src_x_off = (src_x as usize) * (bpp as usize);
+            if let Some(m) = t.mapped.as_ref() {
+                let src = m.as_slice();
+                for row in 0..h as usize {
+                    let s0 = (src_y as usize + row) * src_pitch + src_x_off;
+                    let d0 = row * row_bytes;
+                    out[d0..d0 + row_bytes].copy_from_slice(&src[s0..s0 + row_bytes]);
+                }
+            } else {
+                for row in 0..h as usize {
+                    let s0 = ((src_y as u64) + row as u64) * (src_pitch as u64) + src_x_off as u64;
+                    let d0 = row * row_bytes;
+                    t.bo.read(s0, &mut out[d0..d0 + row_bytes])
+                        .map_err(|e| format!("target bo.read failed: {e}"))?;
+                }
+            }
+            Ok((bpp, out))
+        }
+
+        fn fill_target_rect_bytes(
+            &mut self,
+            id: ResourceId,
+            x: u32,
+            y: u32,
+            w: u32,
+            h: u32,
+            pixel: &[u8],
+        ) -> Result<(), String> {
+            let t = self
+                .targets
+                .get_mut(&id)
+                .ok_or_else(|| format!("unknown native target {}", id.raw()))?;
+            if x.checked_add(w).is_none_or(|e| e > t.width)
+                || y.checked_add(h).is_none_or(|e| e > t.height)
+            {
+                return Err("clear rect out of bounds".into());
+            }
+            if w == 0 || h == 0 {
+                return Ok(());
+            }
+            let bpp = t.kind.bytes_per_pixel() as usize;
+            if pixel.len() != bpp {
+                return Err("clear pixel byte size mismatch".into());
+            }
+            let mut row_buf = Vec::with_capacity((w as usize) * bpp);
+            for _ in 0..w {
+                row_buf.extend_from_slice(pixel);
+            }
+            let pitch = t.pitch_bytes as usize;
+            let x_off = (x as usize) * bpp;
+            if let Some(m) = t.mapped.as_mut() {
+                let dst = m.as_mut_slice();
+                for row in 0..h as usize {
+                    let d0 = (y as usize + row) * pitch + x_off;
+                    dst[d0..d0 + row_buf.len()].copy_from_slice(&row_buf);
+                }
+            } else {
+                for row in 0..h as usize {
+                    let d0 = ((y as u64) + row as u64) * (pitch as u64) + x_off as u64;
+                    t.bo.write(d0, &row_buf)
+                        .map_err(|e| format!("target clear write failed: {e}"))?;
+                }
+            }
+            Ok(())
+        }
+
+        fn fill_stencil_rect(
+            &mut self,
+            id: ResourceId,
+            x: u32,
+            y: u32,
+            w: u32,
+            h: u32,
+            stencil: u8,
+        ) -> Result<(), String> {
+            let t = self
+                .targets
+                .get_mut(&id)
+                .ok_or_else(|| format!("unknown native target {}", id.raw()))?;
+            if x.checked_add(w).is_none_or(|e| e > t.width)
+                || y.checked_add(h).is_none_or(|e| e > t.height)
+            {
+                return Err("stencil clear rect out of bounds".into());
+            }
+            let Some(ref mut sbo) = t.stencil_bo else {
+                return Ok(());
+            };
+            if w == 0 || h == 0 {
+                return Ok(());
+            }
+            let row_buf = vec![stencil; w as usize];
+            let stride = t.width as usize;
+            if let Some(m) = t.stencil_mapped.as_mut() {
+                let dst = m.as_mut_slice();
+                for row in 0..h as usize {
+                    let d0 = (y as usize + row) * stride + x as usize;
+                    dst[d0..d0 + row_buf.len()].copy_from_slice(&row_buf);
+                }
+            } else {
+                for row in 0..h as usize {
+                    let d0 = ((y as u64) + row as u64) * (stride as u64) + u64::from(x);
+                    sbo.write(d0, &row_buf)
+                        .map_err(|e| format!("stencil clear write failed: {e}"))?;
+                }
+            }
+            Ok(())
+        }
+
+        fn target_lookup(&self, id: u32) -> Result<ImageDescSource, String> {
+            let t = self
+                .targets
+                .get(&ResourceId(id))
+                .ok_or_else(|| format!("unknown native image {id}"))?;
+            let format = t
+                .kind
+                .desc_format()
+                .ok_or_else(|| format!("image {id} cannot be bound as sampled/storage image"))?;
+            Ok(ImageDescSource {
+                va: t.bo.gpu_va(),
+                width: t.width,
+                height: t.height,
+                pitch_bytes: t.pitch_bytes,
+                format,
+            })
+        }
+
+        fn sampler_lookup(&self, id: u32) -> Result<[u32; 4], String> {
+            self.samplers
+                .get(&ResourceId(id))
+                .copied()
+                .ok_or_else(|| format!("unknown native sampler {id}"))
+        }
+
+        fn accel_lookup(&self, id: u32) -> Result<AccelDescSource, String> {
+            let a = self
+                .accel_structs
+                .get(&ResourceId(id))
+                .ok_or_else(|| format!("unknown native acceleration structure {id}"))?;
+            Ok(AccelDescSource {
+                va: a.va,
+                size_bytes: a.size,
+            })
+        }
+
+        fn blas_lookup_by_va(&self, va: u64, exclude_as_id: ResourceId) -> Option<BlasLookupInfo> {
+            self.accel_structs.iter().find_map(|(&id, a)| {
+                if id != exclude_as_id
+                    && a.kind == AccelerationStructureKind::BottomLevel
+                    && a.va == va
+                {
+                    let (root_node_ptr, aabb_min, aabb_max) = a.last_built?;
+                    Some(BlasLookupInfo {
+                        va: a.va,
+                        root_node_ptr,
+                        aabb_min,
+                        aabb_max,
+                    })
+                } else {
+                    None
+                }
+            })
+        }
+
         fn submit_ib(&mut self, dwords: &[u32], engine: u32, require_gfx: bool) -> Result<(), String> {
+            if self.device_lost {
+                return Err("RDNA4 direct device lost after prior GPU timeout".into());
+            }
             if dwords.is_empty() {
                 return Ok(());
             }
@@ -795,9 +1263,10 @@ mod hw {
                     SUBMIT_DEADLINE_NS,
                 )
                 .map_err(|e| format!("vm.submit_multi failed: {e}"))?;
-            self.sync
-                .wait(fence_val, WAIT_TIMEOUT_MS)
-                .map_err(|e| format!("sync.wait failed: {e}"))?;
+            if let Err(e) = self.sync.wait(fence_val, WAIT_TIMEOUT_MS) {
+                self.device_lost = true;
+                return Err(format!("sync.wait failed (device lost): {e}"));
+            }
             Ok(())
         }
     }
@@ -810,14 +1279,30 @@ mod hw {
         };
         let module = translate_with_options(spirv, &opts)
             .map_err(|e| format!("SPIR-V frontend error: {e:?}"))?;
-        let mut func = gir_build(&module, 0)
-            .map_err(|e| format!("GIR build error: {e:?}"))?;
+        let mut func =
+            gir_build(&module, 0).map_err(|e| format!("GIR build error: {e:?}"))?;
         gir_optimize(&mut func);
         Ok(func)
     }
 
     /// Direct-to-hardware RDNA4 backend for Capsicum-confined workers.
     pub struct Rdna4DirectBackend(Mutex<DirectState>);
+
+    struct ActiveRenderPass {
+        color_ids: Vec<ResourceId>,
+        depth_id: Option<ResourceId>,
+        clear_f32: [f32; 4],
+        depth_clear: f32,
+        preserve: bool,
+        width: u32,
+        height: u32,
+        rp_builder: Option<RenderPassBuilder>,
+        pre_clears_applied: bool,
+        viewport: Viewport,
+        scissor: Scissor,
+        dyn_state: DynamicGraphicsOverrides,
+        dirty_pipeline: bool,
+    }
 
     impl Rdna4DirectBackend {
         /// Open from `ATRIUM_GPU_DEVICE_FD` (broker-minted ClientFile) or
@@ -867,14 +1352,19 @@ mod hw {
             Ok(Self(Mutex::new(DirectState {
                 buffers: HashMap::new(),
                 targets: HashMap::new(),
+                samplers: HashMap::new(),
                 compute_pipelines: HashMap::new(),
                 graphics_pipelines: HashMap::new(),
+                accel_structs: HashMap::new(),
+                rt_pipelines: HashMap::new(),
                 rings_bo: None,
                 scratch_bo: None,
                 push_bo: None,
                 desc_bo: None,
+                vb_table_bo: None,
                 cmd_bo: None,
                 next_fence: 0,
+                device_lost: false,
                 sync: ManuallyDrop::new(sync_static),
                 vm: ManuallyDrop::new(vm_static),
                 _gpu: gpu_box,
@@ -887,24 +1377,20 @@ mod hw {
                 .map_err(|_| "rdna4-direct state mutex poisoned".into())
         }
 
-        fn execute_graphics(&self, st: &mut DirectState, commands: &[u8]) -> Result<(), String> {
-            let plan = plan_direct_graphics(
-                commands,
-                |id| st.targets.get(&id).map(|t| (t.width, t.height)),
-                |id| {
-                    st.graphics_pipelines
-                        .get(&id)
-                        .map(|p| p.mode.stride())
-                },
-                |id| st.buffers.get(&id).map(|b| b.logical_size),
-            )?;
-
+        fn execute_graphics_fast(
+            &self,
+            st: &mut DirectState,
+            plan: &DirectGraphicsPlan,
+        ) -> Result<(), String> {
             // Clear linear RGBA8 target (`COLOR_PITCH = 256` bytes/row) before draw.
             {
                 let target = st
                     .targets
                     .get_mut(&plan.target_id)
                     .ok_or("missing native target")?;
+                if !is_fast_graphics_target(target.kind, target.pitch_bytes, COLOR_PITCH) {
+                    return Err("fast graphics path requires Rgba8Unorm COLOR_PITCH target".into());
+                }
                 let mut clear_row = vec![0u8; plan.width as usize * 4];
                 for px in clear_row.chunks_exact_mut(4) {
                     px.copy_from_slice(&plan.clear_rgba8);
@@ -912,14 +1398,14 @@ mod hw {
                 if let Some(m) = target.mapped.as_mut() {
                     let slice = m.as_mut_slice();
                     for row in 0..plan.height as usize {
-                        let off = row * graphics::COLOR_PITCH as usize;
+                        let off = row * COLOR_PITCH as usize;
                         slice[off..off + clear_row.len()].copy_from_slice(&clear_row);
                     }
                 } else {
                     for row in 0..plan.height {
                         target
                             .bo
-                            .write(u64::from(row) * u64::from(graphics::COLOR_PITCH), &clear_row)
+                            .write(u64::from(row) * u64::from(COLOR_PITCH), &clear_row)
                             .map_err(|e| format!("target clear write failed: {e}"))?;
                     }
                 }
@@ -945,15 +1431,18 @@ mod hw {
                 .graphics_pipelines
                 .get(&plan.pipeline_id)
                 .ok_or("missing graphics pipeline")?;
+            let legacy_mode = pipe
+                .legacy_mode
+                .ok_or("graphics pipeline incompatible with fast-path draw")?;
             let draw_words = draw(&Draw {
-                vs_va: pipe.vs_va,
-                ps_va: pipe.ps_va,
-                vs_vgprs: pipe.vs_vgprs,
-                ps_vgprs: pipe.ps_vgprs,
+                vs_va: pipe.base_state.vs_va,
+                ps_va: pipe.base_state.ps_va,
+                vs_vgprs: pipe.base_state.vs_vgprs,
+                ps_vgprs: pipe.base_state.ps_vgprs,
                 rings_va,
                 target_va,
                 vertex_va,
-                interpolated: pipe.mode.interpolated(),
+                interpolated: legacy_mode.interpolated(),
                 first_vertex: plan.first_vertex,
                 vertex_count: plan.vertex_count,
                 width: plan.width,
@@ -968,83 +1457,425 @@ mod hw {
 
             st.submit_ib(&gfx_blob.dw, ENGINE_GFX, true)?;
 
-            // Read back tight RGBA8 rows from linear `COLOR_PITCH` target to readback buffer.
-            let row_bytes = plan.width as usize * 4;
-            let mut packed = vec![0u8; row_bytes * plan.height as usize];
-            {
-                let target = st
-                    .targets
-                    .get(&plan.target_id)
-                    .ok_or("missing target after draw")?;
-                if let Some(m) = target.mapped.as_ref() {
-                    let slice = m.as_slice();
-                    for row in 0..plan.height as usize {
-                        let src_off = row * graphics::COLOR_PITCH as usize;
-                        let dst_off = row * row_bytes;
-                        packed[dst_off..dst_off + row_bytes]
-                            .copy_from_slice(&slice[src_off..src_off + row_bytes]);
-                    }
-                } else {
-                    for row in 0..plan.height as usize {
-                        let dst_off = row * row_bytes;
-                        target
-                            .bo
-                            .read(
-                                row as u64 * u64::from(graphics::COLOR_PITCH),
-                                &mut packed[dst_off..dst_off + row_bytes],
-                            )
-                            .map_err(|e| format!("target readback failed: {e}"))?;
-                    }
-                }
-            }
+            let (_, packed) =
+                st.read_target_subrect(plan.target_id, 0, 0, plan.width, plan.height)?;
             st.write_buffer_range(plan.readback_buffer_id, plan.readback_offset, &packed)?;
             Ok(())
         }
 
-        fn execute_compute(&self, st: &mut DirectState, commands: &[u8]) -> Result<(), String> {
-            use aqueduct_gpu::frame::DispatchCmd;
+        fn apply_rp_pre_clears(
+            st: &mut DirectState,
+            rp: &mut ActiveRenderPass,
+            comp_blob: &mut Blob,
+            comp_has_work: &mut bool,
+        ) -> Result<(), String> {
+            if rp.pre_clears_applied {
+                return Ok(());
+            }
+            rp.pre_clears_applied = true;
+            if rp.preserve {
+                return Ok(());
+            }
+            for &cid in &rp.color_ids.clone() {
+                let (kind, bo_va, logical_bytes) = {
+                    let t = st
+                        .targets
+                        .get(&cid)
+                        .ok_or_else(|| format!("missing color attachment {}", cid.raw()))?;
+                    (t.kind, t.bo.gpu_va(), t.logical_bytes)
+                };
+                let pix = encode_color_pixel(kind, rp.clear_f32);
+                if pix.len() == 4 && logical_bytes >= 4 && (logical_bytes % 4 == 0) {
+                    let word = u32::from_le_bytes([pix[0], pix[1], pix[2], pix[3]]);
+                    comp_blob.dma_fill(bo_va, logical_bytes, word);
+                    comp_blob.acquire_all();
+                    *comp_has_work = true;
+                } else {
+                    st.fill_target_rect_bytes(cid, 0, 0, rp.width, rp.height, &pix)?;
+                }
+            }
+            if let Some(did) = rp.depth_id {
+                let (db_fmt, z_va, z_bytes, s_va_bytes) = {
+                    let t = st
+                        .targets
+                        .get(&did)
+                        .ok_or_else(|| format!("missing depth attachment {}", did.raw()))?;
+                    let fmt = t
+                        .kind
+                        .depth_format()
+                        .ok_or("bound depth attachment does not have a depth format")?;
+                    let s_info = t.stencil_bo.as_ref().map(|s| {
+                        (
+                            s.gpu_va(),
+                            (u64::from(t.width) * u64::from(t.height)).next_multiple_of(4),
+                        )
+                    });
+                    (fmt, t.bo.gpu_va(), t.logical_bytes, s_info)
+                };
+                let z_word = match db_fmt {
+                    atrium_rdna4_cmd::graphics::DepthStencilFormat::D32Sfloat
+                    | atrium_rdna4_cmd::graphics::DepthStencilFormat::D32SfloatS8Uint => {
+                        rp.depth_clear.to_bits()
+                    }
+                    atrium_rdna4_cmd::graphics::DepthStencilFormat::D24UnormS8Uint => {
+                        ((rp.depth_clear.clamp(0.0, 1.0) * 16_777_215.0 + 0.5) as u32) & 0x00ff_ffff
+                    }
+                };
+                if z_bytes >= 4 {
+                    comp_blob.dma_fill(z_va, z_bytes, z_word);
+                    comp_blob.acquire_all();
+                    *comp_has_work = true;
+                }
+                if let Some((sva, sbytes)) = s_va_bytes {
+                    if sbytes >= 4 {
+                        comp_blob.dma_fill(sva, sbytes, 0);
+                        comp_blob.acquire_all();
+                        *comp_has_work = true;
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn ensure_rp_builder_ready<'a>(
+            st: &mut DirectState,
+            rp: &'a mut ActiveRenderPass,
+            comp_blob: &mut Blob,
+            comp_has_work: &mut bool,
+        ) -> Result<&'a mut RenderPassBuilder, String> {
+            Self::apply_rp_pre_clears(st, rp, comp_blob, comp_has_work)?;
+            if *comp_has_work {
+                comp_blob.pad(8);
+                st.submit_ib(&comp_blob.dw, ENGINE_COMPUTE, false)?;
+                *comp_blob = Blob::compute();
+                comp_blob.acquire_all();
+                *comp_has_work = false;
+            }
+            if rp.rp_builder.is_none() {
+                let rings_va = st.ensure_rings_bo()?;
+                let mut color_atts = Vec::with_capacity(rp.color_ids.len());
+                for &cid in &rp.color_ids {
+                    let t = st
+                        .targets
+                        .get(&cid)
+                        .ok_or_else(|| format!("unknown color attachment {}", cid.raw()))?;
+                    let fmt = match t.kind {
+                        DirectImageKind::Color { cb_format, .. } => cb_format,
+                        _ => {
+                            return Err(format!(
+                                "image {} cannot be used as color attachment",
+                                cid.raw()
+                            ))
+                        }
+                    };
+                    color_atts.push(ColorAttachment {
+                        va: t.bo.gpu_va(),
+                        width: t.width,
+                        height: t.height,
+                        pitch_bytes: t.pitch_bytes,
+                        format: fmt,
+                    });
+                }
+                let depth_att = if let Some(did) = rp.depth_id {
+                    let t = st
+                        .targets
+                        .get(&did)
+                        .ok_or_else(|| format!("unknown depth attachment {}", did.raw()))?;
+                    let fmt = t
+                        .kind
+                        .depth_format()
+                        .ok_or_else(|| format!("image {} is not a depth image", did.raw()))?;
+                    let s_va = t.stencil_bo.as_ref().map(|b| b.gpu_va());
+                    Some(DepthStencilAttachment {
+                        z_read_va: t.bo.gpu_va(),
+                        z_write_va: t.bo.gpu_va(),
+                        stencil_read_va: s_va,
+                        stencil_write_va: s_va,
+                        width: t.width,
+                        height: t.height,
+                        format: fmt,
+                    })
+                } else {
+                    None
+                };
+
+                let mut builder = RenderPassBuilder::new();
+                builder
+                    .begin_render_pass(&RenderPassDesc {
+                        rings_va,
+                        width: rp.width,
+                        height: rp.height,
+                        color_attachments: color_atts,
+                        depth_stencil: depth_att,
+                    })
+                    .map_err(|e| format!("begin_render_pass failed: {e}"))?;
+                builder
+                    .set_viewport_scissor(rp.viewport, rp.scissor)
+                    .map_err(|e| format!("set_viewport_scissor failed: {e}"))?;
+                rp.rp_builder = Some(builder);
+                rp.dirty_pipeline = true;
+            }
+            Ok(rp.rp_builder.as_mut().expect("rp_builder initialized"))
+        }
+
+        fn flush_rp_builder(st: &mut DirectState, rp: &mut ActiveRenderPass) -> Result<(), String> {
+            if let Some(mut builder) = rp.rp_builder.take() {
+                builder
+                    .end_render_pass()
+                    .map_err(|e| format!("end_render_pass failed: {e}"))?;
+                let dw = builder
+                    .into_dwords()
+                    .map_err(|e| format!("render pass finish failed: {e}"))?;
+                let mut gfx_blob = Blob::default();
+                gfx_blob.dw = dw;
+                gfx_blob.pad(8);
+                st.submit_ib(&gfx_blob.dw, ENGINE_GFX, true)?;
+                rp.dirty_pipeline = true;
+                rp.preserve = true;
+            }
+            Ok(())
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn prepare_draw_pipeline(
+            st: &mut DirectState,
+            rp: &mut ActiveRenderPass,
+            bound_graphics: Option<ResourceId>,
+            bound_desc: &BoundDescriptors,
+            push_data: &[u8; MAX_PUSH_BYTES],
+            push_dirty: &mut bool,
+            last_push_va: &mut Option<u64>,
+            push_slot: &mut usize,
+            desc_slot: &mut usize,
+            vb_table_slot: &mut usize,
+            bound_vbs: &HashMap<u32, (u64, u64)>,
+            base_vertex: u32,
+            base_instance: u32,
+            draw_bounds: Option<(u32, u32, bool, i32)>,
+            comp_blob: &mut Blob,
+            comp_has_work: &mut bool,
+        ) -> Result<Option<u8>, String> {
+            let gid = bound_graphics.ok_or("Draw without bound graphics pipeline")?;
+            let (vs_abi, ps_abi, mut gfx_state, vertex_attrs) = {
+                let p = st
+                    .graphics_pipelines
+                    .get(&gid)
+                    .ok_or("bound graphics pipeline disappeared")?;
+                (
+                    p.vs_abi.clone(),
+                    p.ps_abi.clone(),
+                    p.base_state.clone(),
+                    p.vertex_attrs.clone(),
+                )
+            };
+            let rings_va = st.ensure_rings_bo()?;
+
+            let need_push = vs_abi.push || ps_abi.push;
+            let push_va = if need_push {
+                if *push_dirty || last_push_va.is_none() {
+                    if *push_slot >= PUSH_RING_SLOTS {
+                        Self::flush_rp_builder(st, rp)?;
+                        *push_slot = 0;
+                    }
+                    let va = st.write_push_slot(*push_slot, push_data)?;
+                    *push_slot += 1;
+                    *push_dirty = false;
+                    *last_push_va = Some(va);
+                    Some(va)
+                } else {
+                    *last_push_va
+                }
+            } else {
+                *last_push_va
+            };
+
+            let vs_desc_va = if vs_abi.descriptor_table {
+                let table = pack_full_descriptor_table(
+                    &vs_abi,
+                    bound_desc,
+                    |id| st.target_lookup(id),
+                    |id| st.sampler_lookup(id),
+                    |id| st.accel_lookup(id),
+                )?;
+                if *desc_slot >= DESC_RING_SLOTS {
+                    Self::flush_rp_builder(st, rp)?;
+                    *desc_slot = 0;
+                }
+                let va = st.write_desc_slot(*desc_slot, &table)?;
+                *desc_slot += 1;
+                Some(va)
+            } else {
+                None
+            };
+
+            let ps_desc_va = if ps_abi.descriptor_table {
+                let table = pack_full_descriptor_table(
+                    &ps_abi,
+                    bound_desc,
+                    |id| st.target_lookup(id),
+                    |id| st.sampler_lookup(id),
+                    |id| st.accel_lookup(id),
+                )?;
+                if *desc_slot >= DESC_RING_SLOTS {
+                    Self::flush_rp_builder(st, rp)?;
+                    *desc_slot = 0;
+                }
+                let va = st.write_desc_slot(*desc_slot, &table)?;
+                *desc_slot += 1;
+                Some(va)
+            } else {
+                None
+            };
+
+            let vb_bindings = vs_abi.vertex_bindings();
+            if let Some((vtx_count, inst_count, indexed, vertex_offset)) = draw_bounds {
+                validate_draw_vertex_bounds(
+                    &vertex_attrs,
+                    &vb_bindings,
+                    bound_vbs,
+                    base_vertex,
+                    vtx_count,
+                    base_instance,
+                    inst_count,
+                    indexed,
+                    vertex_offset,
+                )?;
+            }
+            let vb_va = if vb_bindings.is_empty() {
+                None
+            } else if vb_bindings.len() == 1 {
+                let b = vb_bindings[0];
+                let (va, _) = bound_vbs
+                    .get(&b)
+                    .copied()
+                    .ok_or_else(|| format!("missing bound vertex buffer for binding {b}"))?;
+                Some(va)
+            } else {
+                let mut vas = Vec::with_capacity(vb_bindings.len());
+                for b in vb_bindings {
+                    let (va, _) = bound_vbs
+                        .get(&b)
+                        .copied()
+                        .ok_or_else(|| format!("missing bound vertex buffer for binding {b}"))?;
+                    vas.push(va);
+                }
+                if *vb_table_slot >= VB_TABLE_RING_SLOTS {
+                    Self::flush_rp_builder(st, rp)?;
+                    *vb_table_slot = 0;
+                }
+                let va = st.write_vb_table_slot(*vb_table_slot, &vas)?;
+                *vb_table_slot += 1;
+                Some(va)
+            };
+
+            let vs_sgprs = build_vs_user_sgprs(
+                &vs_abi,
+                rings_va,
+                base_vertex,
+                base_instance,
+                &bound_desc.buffers,
+                vs_desc_va,
+                push_va,
+                vb_va,
+            )?;
+            let ps_sgprs = build_ps_user_sgprs(&ps_abi, &bound_desc.buffers, ps_desc_va, push_va)?;
+
+            rp.dyn_state.apply_to(&mut gfx_state);
+            gfx_state.vs_user_sgprs = vs_sgprs;
+            gfx_state.ps_user_sgprs = ps_sgprs;
+            let base_vtx_off = gfx_state.vs_base_vertex_sgpr_offset;
+
+            let builder = Self::ensure_rp_builder_ready(st, rp, comp_blob, comp_has_work)?;
+            builder
+                .set_pipeline(&gfx_state)
+                .map_err(|e| format!("set_pipeline failed: {e}"))?;
+            rp.dirty_pipeline = false;
+            Ok(base_vtx_off)
+        }
+
+        fn execute_wave_a_frame(&self, st: &mut DirectState, commands: &[u8]) -> Result<(), String> {
             let mut decoder = FrameDecoder::new(commands);
-            let mut bound_pipeline: Option<ResourceId> = None;
-            let mut bindings: HashMap<(u32, u32), u64> = HashMap::new();
+            let mut comp_blob = Blob::compute();
+            comp_blob.acquire_all();
+            let mut comp_has_work = false;
+
+            let flush_compute = |st: &mut DirectState,
+                                 blob: &mut Blob,
+                                 has_work: &mut bool|
+             -> Result<(), String> {
+                if *has_work {
+                    blob.pad(8);
+                    st.submit_ib(&blob.dw, ENGINE_COMPUTE, false)?;
+                    *blob = Blob::compute();
+                    blob.acquire_all();
+                    *has_work = false;
+                }
+                Ok(())
+            };
+
+            let mut bound_compute: Option<ResourceId> = None;
+            let mut bound_graphics: Option<ResourceId> = None;
+            let mut bound_rt: Option<ResourceId> = None;
+            let mut bound_desc = BoundDescriptors::default();
             let mut push_data = [0u8; MAX_PUSH_BYTES];
             let mut push_dirty = true;
-            let mut push_slot: usize = 0;
             let mut last_push_va: Option<u64> = None;
+            let mut push_slot: usize = 0;
             let mut desc_slot: usize = 0;
-
-            let mut blob = Blob::compute();
-            blob.acquire_all();
-            let mut has_work = false;
+            let mut vb_table_slot: usize = 0;
+            let mut bound_vbs: HashMap<u32, (u64, u64)> = HashMap::new();
+            let mut bound_ib: Option<(u64, u64, IndexType)> = None;
+            let mut active_rp: Option<ActiveRenderPass> = None;
 
             while let Some((op, body)) = decoder.next().map_err(|e| e.to_string())? {
                 match op {
+                    FrameOp::HostSplit => {
+                        if !body.is_empty() && body.len() != 4 {
+                            return Err("HostSplit invalid body length".into());
+                        }
+                    }
+                    FrameOp::PipelineBarrier => {
+                        let _ = words_exact::<5>(body, "PipelineBarrier")?;
+                        if comp_has_work {
+                            comp_blob.cs_partial_flush();
+                            comp_blob.acquire_all();
+                        }
+                    }
                     FrameOp::BindPipeline => {
                         let [raw] = words_exact::<1>(body, "BindPipeline")?;
                         let pid = ResourceId(raw);
-                        if !st.compute_pipelines.contains_key(&pid) {
-                            return Err(format!("unknown compute pipeline {raw}"));
+                        if active_rp.is_some() {
+                            if !st.graphics_pipelines.contains_key(&pid) {
+                                return Err(format!("unknown graphics pipeline {raw}"));
+                            }
+                            bound_graphics = Some(pid);
+                            if let Some(ref mut rp) = active_rp {
+                                rp.dirty_pipeline = true;
+                            }
+                        } else if st.compute_pipelines.contains_key(&pid) {
+                            bound_compute = Some(pid);
+                        } else if st.rt_pipelines.contains_key(&pid) {
+                            bound_rt = Some(pid);
+                        } else if st.graphics_pipelines.contains_key(&pid) {
+                            bound_graphics = Some(pid);
+                        } else {
+                            return Err(format!("unknown pipeline {raw}"));
                         }
-                        bound_pipeline = Some(pid);
                     }
                     FrameOp::BindDescriptors => {
                         for dw in parse_bind_descriptors(body)? {
-                            // STORAGE_BUFFER (7) / UNIFORM_BUFFER (6) bind buffer VA+offset.
-                            if dw.buffer_id != 0 {
-                                let bid = ResourceId(dw.buffer_id);
-                                let buf = st
-                                    .buffers
-                                    .get(&bid)
-                                    .ok_or_else(|| format!("unknown descriptor buffer {}", dw.buffer_id))?;
-                                if dw.offset > buf.logical_size {
-                                    return Err("descriptor offset beyond buffer".into());
-                                }
-                                let va = buf
-                                    .bo
-                                    .gpu_va()
-                                    .checked_add(dw.offset)
-                                    .ok_or("descriptor VA overflow")?;
-                                bindings.insert((dw.set, dw.binding), va);
-                            }
+                            let wire = aqueduct_gpu::frame::DescriptorWrite {
+                                binding: dw.binding,
+                                descriptor_type: dw.dtype,
+                                buffer_id: dw.buffer_id,
+                                image_id: dw.image_id,
+                                sampler_id: dw.sampler_id,
+                                offset: dw.offset,
+                                range: dw.range,
+                            };
+                            bound_desc.apply_write(dw.set, &wire, |bid, off| {
+                                st.resolve_buffer_va(bid, off).map(|(va, _)| va)
+                            })?;
                         }
                     }
                     FrameOp::PushConstants => {
@@ -1052,42 +1883,656 @@ mod hw {
                         push_data[offset..offset + payload.len()].copy_from_slice(payload);
                         push_dirty = true;
                     }
-                    FrameOp::Dispatch => {
-                        let cmd = DispatchCmd::from_bytes(body).map_err(|e| e.to_string())?;
-                        let pid = bound_pipeline.ok_or("Dispatch without BindPipeline")?;
-                        let (
-                            code_va,
-                            abi,
-                            vgprs,
-                            local_size,
-                            lds_bytes,
-                            scratch_dwords,
-                        ) = {
-                            let pipe = st
+                    FrameOp::BeginRenderPass => {
+                        if active_rp.is_some() {
+                            return Err("nested BeginRenderPass not supported".into());
+                        }
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work)?;
+                        let parsed = parse_begin_render_pass(body)?;
+                        let (color_ids, width, height) = if parsed.target_image_id != 0 {
+                            let tid = ResourceId(parsed.target_image_id);
+                            let t = st
+                                .targets
+                                .get(&tid)
+                                .ok_or("unknown render pass target image")?;
+                            if t.kind.color_format().is_none() {
+                                return Err(
+                                    "BeginRenderPass target image is not a color attachment".into(),
+                                );
+                            }
+                            if let Some((ax, ay, aw, ah)) = parsed.area {
+                                if ax.checked_add(aw).is_none_or(|e| e > t.width)
+                                    || ay.checked_add(ah).is_none_or(|e| e > t.height)
+                                {
+                                    return Err(
+                                        "BeginRenderPass renderArea exceeds target dimensions"
+                                            .into(),
+                                    );
+                                }
+                            }
+                            (vec![tid], t.width, t.height)
+                        } else if let Some((_, _, w, h)) = parsed.area {
+                            (Vec::new(), w, h)
+                        } else {
+                            return Err("BeginRenderPass has neither target image nor area".into());
+                        };
+                        if !(1..=4096).contains(&width) || !(1..=4096).contains(&height) {
+                            return Err("BeginRenderPass extent out of 1..=4096 range".into());
+                        }
+                        active_rp = Some(ActiveRenderPass {
+                            color_ids,
+                            depth_id: None,
+                            clear_f32: parsed.clear_f32,
+                            depth_clear: 1.0,
+                            preserve: parsed.preserve,
+                            width,
+                            height,
+                            rp_builder: None,
+                            pre_clears_applied: false,
+                            viewport: Viewport::full(width, height),
+                            scissor: Scissor::full(width, height),
+                            dyn_state: DynamicGraphicsOverrides::default(),
+                            dirty_pipeline: true,
+                        });
+                    }
+                    FrameOp::BindColorAttachments => {
+                        let rp = active_rp
+                            .as_mut()
+                            .ok_or("BindColorAttachments outside render pass")?;
+                        if rp.rp_builder.is_some() {
+                            return Err("BindColorAttachments after first draw".into());
+                        }
+                        for raw in parse_bind_color_attachments(body)? {
+                            let id = ResourceId(raw);
+                            let t = st
+                                .targets
+                                .get(&id)
+                                .ok_or_else(|| format!("unknown MRT color attachment {raw}"))?;
+                            if t.kind.color_format().is_none() {
+                                return Err(format!(
+                                    "color attachment {raw} does not have a color format"
+                                ));
+                            }
+                            if t.width < rp.width || t.height < rp.height {
+                                return Err(format!(
+                                    "color attachment {raw} ({}x{}) smaller than render pass ({}x{})",
+                                    t.width, t.height, rp.width, rp.height
+                                ));
+                            }
+                            if rp.color_ids.len() >= 4 {
+                                return Err("total color attachments exceeds 4".into());
+                            }
+                            rp.color_ids.push(id);
+                        }
+                    }
+                    FrameOp::BindDepthAttachment => {
+                        let rp = active_rp
+                            .as_mut()
+                            .ok_or("BindDepthAttachment outside render pass")?;
+                        if rp.rp_builder.is_some() {
+                            return Err("BindDepthAttachment after first draw".into());
+                        }
+                        let cmd =
+                            BindDepthAttachmentCmd::from_bytes(body).map_err(|e| e.to_string())?;
+                        let did = ResourceId(cmd.image_id);
+                        let t = st
+                            .targets
+                            .get(&did)
+                            .ok_or_else(|| format!("unknown depth attachment {}", cmd.image_id))?;
+                        if t.kind.depth_format().is_none() {
+                            return Err(format!(
+                                "depth attachment {} does not have a depth format",
+                                cmd.image_id
+                            ));
+                        }
+                        if t.width < rp.width || t.height < rp.height {
+                            return Err(format!(
+                                "depth attachment {} ({}x{}) smaller than render pass ({}x{})",
+                                cmd.image_id, t.width, t.height, rp.width, rp.height
+                            ));
+                        }
+                        rp.depth_id = Some(did);
+                        rp.depth_clear = cmd.clear_value;
+                    }
+                    FrameOp::BindVertexBuf => {
+                        let [binding, buf_id, off_lo, off_hi] =
+                            words_exact::<4>(body, "BindVertexBuf")?;
+                        let offset = u64::from(off_lo) | (u64::from(off_hi) << 32);
+                        let (va, rem) = st.resolve_buffer_va(buf_id, offset)?;
+                        bound_vbs.insert(binding, (va, rem));
+                    }
+                    FrameOp::BindIndexBuf => {
+                        let cmd = BindIndexBufCmd::from_bytes(body).map_err(|e| e.to_string())?;
+                        let (va, rem) = st.resolve_buffer_va(cmd.buffer_id, cmd.offset)?;
+                        bound_ib = Some((va, rem, map_wire_index_type(cmd.index_type)));
+                    }
+                    FrameOp::SetViewport => {
+                        let vp_cmd = SetViewportCmd::from_bytes(body).map_err(|e| e.to_string())?;
+                        let vp = Viewport {
+                            x: vp_cmd.x,
+                            y: vp_cmd.y,
+                            width: vp_cmd.width,
+                            height: vp_cmd.height,
+                            min_depth: vp_cmd.min_depth,
+                            max_depth: vp_cmd.max_depth,
+                        };
+                        if let Some(ref mut rp) = active_rp {
+                            rp.viewport = vp;
+                            if let Some(ref mut b) = rp.rp_builder {
+                                b.set_viewport_scissor(rp.viewport, rp.scissor)
+                                    .map_err(|e| format!("set_viewport_scissor failed: {e}"))?;
+                            }
+                        }
+                    }
+                    FrameOp::SetScissor => {
+                        let [sx, sy, sw, sh] = words_exact::<4>(body, "SetScissor")?;
+                        let sc = Scissor {
+                            x: sx,
+                            y: sy,
+                            width: sw,
+                            height: sh,
+                        };
+                        if let Some(ref mut rp) = active_rp {
+                            rp.scissor = sc;
+                            if let Some(ref mut b) = rp.rp_builder {
+                                b.set_viewport_scissor(rp.viewport, rp.scissor)
+                                    .map_err(|e| format!("set_viewport_scissor failed: {e}"))?;
+                            }
+                        }
+                    }
+                    FrameOp::SetCullMode => {
+                        let [raw] = words_exact::<1>(body, "SetCullMode")?;
+                        let cm = match raw {
+                            0 => CullMode::None,
+                            1 => CullMode::Front,
+                            2 => CullMode::Back,
+                            3 => CullMode::FrontAndBack,
+                            _ => return Err(format!("invalid VkCullModeFlags {raw}")),
+                        };
+                        if let Some(ref mut rp) = active_rp {
+                            rp.dyn_state.cull_mode = Some(cm);
+                            rp.dirty_pipeline = true;
+                        }
+                    }
+                    FrameOp::SetFrontFace => {
+                        let [raw] = words_exact::<1>(body, "SetFrontFace")?;
+                        let ff = match raw {
+                            0 => FrontFace::CounterClockwise,
+                            1 => FrontFace::Clockwise,
+                            _ => return Err(format!("invalid VkFrontFace {raw}")),
+                        };
+                        if let Some(ref mut rp) = active_rp {
+                            rp.dyn_state.front_face = Some(ff);
+                            rp.dirty_pipeline = true;
+                        }
+                    }
+                    FrameOp::SetPrimitiveTopology => {
+                        let [raw] = words_exact::<1>(body, "SetPrimitiveTopology")?;
+                        let top = match raw {
+                            0 => PrimitiveTopology::PointList,
+                            1 => PrimitiveTopology::LineList,
+                            2 => PrimitiveTopology::LineStrip,
+                            3 => PrimitiveTopology::TriangleList,
+                            4 => PrimitiveTopology::TriangleStrip,
+                            _ => return Err(format!("unsupported VkPrimitiveTopology {raw}")),
+                        };
+                        if let Some(ref mut rp) = active_rp {
+                            rp.dyn_state.topology = Some(top);
+                            rp.dirty_pipeline = true;
+                        }
+                    }
+                    FrameOp::SetDepthTestEnable => {
+                        let [raw] = words_exact::<1>(body, "SetDepthTestEnable")?;
+                        if let Some(ref mut rp) = active_rp {
+                            rp.dyn_state.depth_test_enable = Some(raw != 0);
+                            rp.dirty_pipeline = true;
+                        }
+                    }
+                    FrameOp::SetDepthWriteEnable => {
+                        let [raw] = words_exact::<1>(body, "SetDepthWriteEnable")?;
+                        if let Some(ref mut rp) = active_rp {
+                            rp.dyn_state.depth_write_enable = Some(raw != 0);
+                            rp.dirty_pipeline = true;
+                        }
+                    }
+                    FrameOp::SetDepthCompareOp => {
+                        let [raw] = words_exact::<1>(body, "SetDepthCompareOp")?;
+                        let cmp = map_vk_compare_op(raw)?;
+                        if let Some(ref mut rp) = active_rp {
+                            rp.dyn_state.depth_compare_op = Some(cmp);
+                            rp.dirty_pipeline = true;
+                        }
+                    }
+                    FrameOp::SetDepthBoundsTestEnable => {
+                        let [raw] = words_exact::<1>(body, "SetDepthBoundsTestEnable")?;
+                        if let Some(ref mut rp) = active_rp {
+                            rp.dyn_state.depth_bounds_test_enable = Some(raw != 0);
+                            rp.dirty_pipeline = true;
+                        }
+                    }
+                    FrameOp::SetDepthBounds => {
+                        let [min_b, max_b] = words_exact::<2>(body, "SetDepthBounds")?;
+                        let min_f = f32::from_bits(min_b);
+                        let max_f = f32::from_bits(max_b);
+                        if !min_f.is_finite() || !max_f.is_finite() {
+                            return Err("SetDepthBounds values must be finite".into());
+                        }
+                        if let Some(ref mut rp) = active_rp {
+                            rp.dyn_state.depth_bounds = Some((min_f, max_f));
+                            rp.dirty_pipeline = true;
+                        }
+                    }
+                    FrameOp::SetRasterizerDiscardEnable => {
+                        let [raw] = words_exact::<1>(body, "SetRasterizerDiscardEnable")?;
+                        if let Some(ref mut rp) = active_rp {
+                            rp.dyn_state.rasterizer_discard_enable = Some(raw != 0);
+                            rp.dirty_pipeline = true;
+                        }
+                    }
+                    FrameOp::SetStencilTestEnable => {
+                        let [raw] = words_exact::<1>(body, "SetStencilTestEnable")?;
+                        if let Some(ref mut rp) = active_rp {
+                            rp.dyn_state.stencil_test_enable = Some(raw != 0);
+                            rp.dirty_pipeline = true;
+                        }
+                    }
+                    FrameOp::SetStencilOp => {
+                        let [mask, fail, pass, dfail, cmp] =
+                            words_exact::<5>(body, "SetStencilOp")?;
+                        let ops = (
+                            map_vk_stencil_op(fail)?,
+                            map_vk_stencil_op(pass)?,
+                            map_vk_stencil_op(dfail)?,
+                            map_vk_compare_op(cmp)?,
+                        );
+                        if let Some(ref mut rp) = active_rp {
+                            if mask & 1 != 0 {
+                                rp.dyn_state.stencil_front_op = Some(ops);
+                            }
+                            if mask & 2 != 0 {
+                                rp.dyn_state.stencil_back_op = Some(ops);
+                            }
+                            rp.dirty_pipeline = true;
+                        }
+                    }
+                    FrameOp::SetStencilCompareMask => {
+                        let [face, val] = words_exact::<2>(body, "SetStencilCompareMask")?;
+                        let m = (val & 0xff) as u8;
+                        if let Some(ref mut rp) = active_rp {
+                            let prev = rp.dyn_state.stencil_compare_mask.unwrap_or((None, None));
+                            rp.dyn_state.stencil_compare_mask = Some((
+                                if face & 1 != 0 { Some(m) } else { prev.0 },
+                                if face & 2 != 0 { Some(m) } else { prev.1 },
+                            ));
+                            rp.dirty_pipeline = true;
+                        }
+                    }
+                    FrameOp::SetStencilWriteMask => {
+                        let [face, val] = words_exact::<2>(body, "SetStencilWriteMask")?;
+                        let m = (val & 0xff) as u8;
+                        if let Some(ref mut rp) = active_rp {
+                            let prev = rp.dyn_state.stencil_write_mask.unwrap_or((None, None));
+                            rp.dyn_state.stencil_write_mask = Some((
+                                if face & 1 != 0 { Some(m) } else { prev.0 },
+                                if face & 2 != 0 { Some(m) } else { prev.1 },
+                            ));
+                            rp.dirty_pipeline = true;
+                        }
+                    }
+                    FrameOp::SetStencilReference => {
+                        let [face, val] = words_exact::<2>(body, "SetStencilReference")?;
+                        let r = (val & 0xff) as u8;
+                        if let Some(ref mut rp) = active_rp {
+                            let prev = rp.dyn_state.stencil_reference.unwrap_or((None, None));
+                            rp.dyn_state.stencil_reference = Some((
+                                if face & 1 != 0 { Some(r) } else { prev.0 },
+                                if face & 2 != 0 { Some(r) } else { prev.1 },
+                            ));
+                            rp.dirty_pipeline = true;
+                        }
+                    }
+                    FrameOp::SetDepthBiasEnable => {
+                        let [raw] = words_exact::<1>(body, "SetDepthBiasEnable")?;
+                        if let Some(ref mut rp) = active_rp {
+                            rp.dyn_state.depth_bias_enable = Some(raw != 0);
+                            rp.dirty_pipeline = true;
+                        }
+                    }
+                    FrameOp::SetDepthBias => {
+                        let [c, cl, s] = words_exact::<3>(body, "SetDepthBias")?;
+                        let constant_factor = f32::from_bits(c);
+                        let clamp = f32::from_bits(cl);
+                        let slope_factor = f32::from_bits(s);
+                        if !constant_factor.is_finite()
+                            || !clamp.is_finite()
+                            || !slope_factor.is_finite()
+                        {
+                            return Err("SetDepthBias values must be finite".into());
+                        }
+                        if let Some(ref mut rp) = active_rp {
+                            rp.dyn_state.depth_bias = Some(DepthBiasState {
+                                constant_factor,
+                                clamp,
+                                slope_factor,
+                            });
+                            rp.dirty_pipeline = true;
+                        }
+                    }
+                    FrameOp::SetPrimitiveRestartEnable => {
+                        let [raw] = words_exact::<1>(body, "SetPrimitiveRestartEnable")?;
+                        if let Some(ref mut rp) = active_rp {
+                            rp.dyn_state.primitive_restart_enable = Some(raw != 0);
+                            rp.dirty_pipeline = true;
+                        }
+                    }
+                    FrameOp::ClearAttachments => {
+                        let cmd =
+                            ClearAttachmentsCmd::from_bytes(body).map_err(|e| e.to_string())?;
+                        let rp = active_rp
+                            .as_mut()
+                            .ok_or("ClearAttachments outside render pass")?;
+                        Self::apply_rp_pre_clears(st, rp, &mut comp_blob, &mut comp_has_work)?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work)?;
+                        Self::flush_rp_builder(st, rp)?;
+
+                        for att in &cmd.attachments {
+                            let rf = |o: usize| {
+                                f32::from_le_bytes([
+                                    att.clear_value[o],
+                                    att.clear_value[o + 1],
+                                    att.clear_value[o + 2],
+                                    att.clear_value[o + 3],
+                                ])
+                            };
+                            for r in &cmd.rects {
+                                let Some((x0, y0, w, h)) =
+                                    clip_clear_rect(r.x, r.y, r.width, r.height, rp.width, rp.height)
+                                else {
+                                    continue;
+                                };
+                                if (att.aspect_mask & 1) != 0 {
+                                    let idx = att.color_attachment as usize;
+                                    if let Some(&cid) = rp.color_ids.get(idx) {
+                                        let kind = st
+                                            .targets
+                                            .get(&cid)
+                                            .ok_or("ClearAttachments missing color target")?
+                                            .kind;
+                                        let pix = encode_color_pixel(
+                                            kind,
+                                            [rf(0), rf(4), rf(8), rf(12)],
+                                        );
+                                        st.fill_target_rect_bytes(cid, x0, y0, w, h, &pix)?;
+                                    }
+                                }
+                                if (att.aspect_mask & (2 | 4)) != 0 {
+                                    if let Some(did) = rp.depth_id {
+                                        let db_fmt = st
+                                            .targets
+                                            .get(&did)
+                                            .ok_or("ClearAttachments missing depth target")?
+                                            .kind
+                                            .depth_format()
+                                            .ok_or("ClearAttachments invalid depth target")?;
+                                        if (att.aspect_mask & 2) != 0 {
+                                            let z = rf(0);
+                                            let z_word = match db_fmt {
+                                                atrium_rdna4_cmd::graphics::DepthStencilFormat::D24UnormS8Uint => {
+                                                    ((z.clamp(0.0, 1.0) * 16_777_215.0 + 0.5) as u32) & 0x00ff_ffff
+                                                }
+                                                _ => z.to_bits(),
+                                            };
+                                            st.fill_target_rect_bytes(
+                                                did,
+                                                x0,
+                                                y0,
+                                                w,
+                                                h,
+                                                &z_word.to_le_bytes(),
+                                            )?;
+                                        }
+                                        if (att.aspect_mask & 4) != 0 {
+                                            let s = (u32::from_le_bytes([
+                                                att.clear_value[4],
+                                                att.clear_value[5],
+                                                att.clear_value[6],
+                                                att.clear_value[7],
+                                            ]) & 0xff)
+                                                as u8;
+                                            st.fill_stencil_rect(did, x0, y0, w, h, s)?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    FrameOp::Draw => {
+                        let cmd = DrawCmd::from_bytes(body).map_err(|e| e.to_string())?;
+                        let rp = active_rp
+                            .as_mut()
+                            .ok_or("Draw outside active render pass")?;
+                        Self::prepare_draw_pipeline(
+                            st,
+                            rp,
+                            bound_graphics,
+                            &bound_desc,
+                            &push_data,
+                            &mut push_dirty,
+                            &mut last_push_va,
+                            &mut push_slot,
+                            &mut desc_slot,
+                            &mut vb_table_slot,
+                            &bound_vbs,
+                            cmd.first_vertex,
+                            cmd.first_instance,
+                            Some((cmd.vertex_count, cmd.instance_count, false, 0)),
+                            &mut comp_blob,
+                            &mut comp_has_work,
+                        )?;
+                        let builder = rp.rp_builder.as_mut().expect("rp_builder active");
+                        builder
+                            .draw(
+                                cmd.vertex_count,
+                                cmd.instance_count,
+                                cmd.first_vertex,
+                                cmd.first_instance,
+                            )
+                            .map_err(|e| format!("rp.draw failed: {e}"))?;
+                    }
+                    FrameOp::DrawIndexed => {
+                        let cmd = DrawIndexedCmd::from_bytes(body).map_err(|e| e.to_string())?;
+                        let (ib_va, ib_rem, index_type) =
+                            bound_ib.ok_or("DrawIndexed without BindIndexBuf")?;
+                        let elem_bytes = match index_type {
+                            IndexType::U16 => 2u64,
+                            IndexType::U32 => 4u64,
+                        };
+                        let start_off = u64::from(cmd.first_index) * elem_bytes;
+                        let need_end = start_off
+                            .checked_add(u64::from(cmd.index_count) * elem_bytes)
+                            .ok_or("DrawIndexed index range overflow")?;
+                        if need_end > ib_rem {
+                            return Err("DrawIndexed range exceeds bound index buffer".into());
+                        }
+                        let max_idx_cnt = ((ib_rem - start_off) / elem_bytes) as u32;
+                        let slice_va = ib_va
+                            .checked_add(start_off)
+                            .ok_or("DrawIndexed index VA overflow")?;
+
+                        let rp = active_rp
+                            .as_mut()
+                            .ok_or("DrawIndexed outside active render pass")?;
+                        let off = Self::prepare_draw_pipeline(
+                            st,
+                            rp,
+                            bound_graphics,
+                            &bound_desc,
+                            &push_data,
+                            &mut push_dirty,
+                            &mut last_push_va,
+                            &mut push_slot,
+                            &mut desc_slot,
+                            &mut vb_table_slot,
+                            &bound_vbs,
+                            cmd.vertex_offset as u32,
+                            cmd.first_instance,
+                            Some((cmd.index_count, cmd.instance_count, true, cmd.vertex_offset)),
+                            &mut comp_blob,
+                            &mut comp_has_work,
+                        )?;
+                        let builder = rp.rp_builder.as_mut().expect("rp_builder active");
+                        if let Some(base_off) = off {
+                            builder
+                                .set_vs_user_sgprs(
+                                    u32::from(base_off),
+                                    &[cmd.vertex_offset as u32, cmd.first_instance],
+                                )
+                                .map_err(|e| format!("set_vs_user_sgprs failed: {e}"))?;
+                        }
+                        builder
+                            .draw_indexed(
+                                slice_va,
+                                index_type,
+                                cmd.index_count,
+                                max_idx_cnt,
+                                cmd.instance_count,
+                                cmd.first_instance,
+                            )
+                            .map_err(|e| format!("rp.draw_indexed failed: {e}"))?;
+                    }
+                    FrameOp::DrawIndirect => {
+                        if body.len() != 24 {
+                            return Err(format!("DrawIndirect length {} != 24", body.len()));
+                        }
+                        let buf_id = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+                        let off = u64::from_le_bytes([
+                            body[8], body[9], body[10], body[11], body[12], body[13], body[14],
+                            body[15],
+                        ]);
+                        let draw_count =
+                            u32::from_le_bytes([body[16], body[17], body[18], body[19]]);
+                        let stride =
+                            u32::from_le_bytes([body[20], body[21], body[22], body[23]]);
+                        let (ind_va, ind_rem) = st.resolve_buffer_va(buf_id, off)?;
+                        validate_indirect_draw_params(
+                            off,
+                            draw_count,
+                            stride,
+                            16,
+                            ind_rem,
+                            "DrawIndirect",
+                        )?;
+                        let rp = active_rp
+                            .as_mut()
+                            .ok_or("DrawIndirect outside active render pass")?;
+                        Self::prepare_draw_pipeline(
+                            st,
+                            rp,
+                            bound_graphics,
+                            &bound_desc,
+                            &push_data,
+                            &mut push_dirty,
+                            &mut last_push_va,
+                            &mut push_slot,
+                            &mut desc_slot,
+                            &mut vb_table_slot,
+                            &bound_vbs,
+                            0,
+                            0,
+                            None,
+                            &mut comp_blob,
+                            &mut comp_has_work,
+                        )?;
+                        let builder = rp.rp_builder.as_mut().expect("rp_builder active");
+                        builder
+                            .draw_indirect(ind_va, draw_count, stride)
+                            .map_err(|e| format!("rp.draw_indirect failed: {e}"))?;
+                    }
+                    FrameOp::DrawIndexedIndirect => {
+                        let cmd = DrawIndexedIndirectCmd::from_bytes(body)
+                            .map_err(|e| e.to_string())?;
+                        let (ib_va, ib_rem, index_type) =
+                            bound_ib.ok_or("DrawIndexedIndirect without BindIndexBuf")?;
+                        let elem_bytes = match index_type {
+                            IndexType::U16 => 2u64,
+                            IndexType::U32 => 4u64,
+                        };
+                        let max_idx_cnt = (ib_rem / elem_bytes) as u32;
+                        let (ind_va, ind_rem) =
+                            st.resolve_buffer_va(cmd.buffer_id, cmd.offset)?;
+                        validate_indirect_draw_params(
+                            cmd.offset,
+                            cmd.draw_count,
+                            cmd.stride,
+                            20,
+                            ind_rem,
+                            "DrawIndexedIndirect",
+                        )?;
+                        let rp = active_rp
+                            .as_mut()
+                            .ok_or("DrawIndexedIndirect outside active render pass")?;
+                        Self::prepare_draw_pipeline(
+                            st,
+                            rp,
+                            bound_graphics,
+                            &bound_desc,
+                            &push_data,
+                            &mut push_dirty,
+                            &mut last_push_va,
+                            &mut push_slot,
+                            &mut desc_slot,
+                            &mut vb_table_slot,
+                            &bound_vbs,
+                            0,
+                            0,
+                            None,
+                            &mut comp_blob,
+                            &mut comp_has_work,
+                        )?;
+                        let builder = rp.rp_builder.as_mut().expect("rp_builder active");
+                        builder
+                            .draw_indexed_indirect(
+                                ib_va,
+                                index_type,
+                                max_idx_cnt,
+                                ind_va,
+                                cmd.draw_count,
+                                cmd.stride,
+                            )
+                            .map_err(|e| format!("rp.draw_indexed_indirect failed: {e}"))?;
+                    }
+                    FrameOp::EndRenderPass => {
+                        if !body.is_empty() {
+                            return Err("EndRenderPass non-empty body".into());
+                        }
+                        let mut rp = active_rp.take().ok_or("EndRenderPass without active pass")?;
+                        Self::apply_rp_pre_clears(st, &mut rp, &mut comp_blob, &mut comp_has_work)?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work)?;
+                        Self::flush_rp_builder(st, &mut rp)?;
+                    }
+                    FrameOp::Dispatch | FrameOp::DispatchIndirect => {
+                        if active_rp.is_some() {
+                            return Err("compute dispatch inside active render pass".into());
+                        }
+                        let pid = bound_compute.ok_or("Dispatch without bound compute pipeline")?;
+                        let (code_va, abi, vgprs, local_size, lds_bytes, scratch_dwords) = {
+                            let p = st
                                 .compute_pipelines
                                 .get(&pid)
                                 .ok_or("bound compute pipeline disappeared")?;
                             (
-                                pipe.code_va,
-                                pipe.abi.clone(),
-                                pipe.vgprs,
-                                pipe.local_size,
-                                pipe.lds_bytes,
-                                pipe.scratch_dwords,
+                                p.code_va,
+                                p.abi.clone(),
+                                p.vgprs,
+                                p.local_size,
+                                p.lds_bytes,
+                                p.scratch_dwords,
                             )
                         };
-                        let groups = [cmd.group_count_x, cmd.group_count_y, cmd.group_count_z];
                         let push_va = if abi.push {
                             if push_dirty || last_push_va.is_none() {
                                 if push_slot >= PUSH_RING_SLOTS {
-                                    // Flush accumulated dispatches before wrapping push ring.
-                                    if has_work {
-                                        blob.pad(8);
-                                        st.submit_ib(&blob.dw, ENGINE_COMPUTE, false)?;
-                                        blob = Blob::compute();
-                                        blob.acquire_all();
-                                        has_work = false;
-                                    }
+                                    flush_compute(st, &mut comp_blob, &mut comp_has_work)?;
                                     push_slot = 0;
                                 }
                                 let va = st.write_push_slot(push_slot, &push_data)?;
@@ -1102,15 +2547,15 @@ mod hw {
                             None
                         };
                         let desc_table_va = if abi.descriptor_table {
-                            let table = pack_descriptor_table(&abi, &bindings)?;
+                            let table = pack_full_descriptor_table(
+                                &abi,
+                                &bound_desc,
+                                |id| st.target_lookup(id),
+                                |id| st.sampler_lookup(id),
+                                |id| st.accel_lookup(id),
+                            )?;
                             if desc_slot >= DESC_RING_SLOTS {
-                                if has_work {
-                                    blob.pad(8);
-                                    st.submit_ib(&blob.dw, ENGINE_COMPUTE, false)?;
-                                    blob = Blob::compute();
-                                    blob.acquire_all();
-                                    has_work = false;
-                                }
+                                flush_compute(st, &mut comp_blob, &mut comp_has_work)?;
                                 desc_slot = 0;
                             }
                             let va = st.write_desc_slot(desc_slot, &table)?;
@@ -1119,42 +2564,83 @@ mod hw {
                         } else {
                             None
                         };
-                        let user_sgprs = build_compute_user_sgprs(
-                            &abi,
-                            &bindings,
-                            desc_table_va,
-                            push_va,
-                            groups,
-                        )?;
                         let scratch = st.ensure_scratch(scratch_dwords)?;
-                        emit_dispatch_at(
-                            &mut blob,
-                            &Dispatch {
-                                shader_va: code_va,
-                                vgprs,
-                                user_sgprs,
-                                threads: local_size,
+                        if op == FrameOp::Dispatch {
+                            let cmd = DispatchCmd::from_bytes(body).map_err(|e| e.to_string())?;
+                            let groups = [cmd.group_count_x, cmd.group_count_y, cmd.group_count_z];
+                            validate_dispatch_groups(groups, "Dispatch")?;
+                            let user_sgprs = build_compute_user_sgprs(
+                                &abi,
+                                &bound_desc.buffers,
+                                desc_table_va,
+                                push_va,
                                 groups,
-                                wave32: true,
-                                lds_bytes,
-                                scratch,
-                            },
-                            [0; 3],
-                        );
-                        has_work = true;
-                    }
-                    FrameOp::PipelineBarrier => {
-                        let _ = words_exact::<5>(body, "PipelineBarrier")?;
-                        if has_work {
-                            blob.cs_partial_flush();
-                            blob.acquire_all();
+                            )?;
+                            emit_dispatch_at(
+                                &mut comp_blob,
+                                &Dispatch {
+                                    shader_va: code_va,
+                                    vgprs,
+                                    user_sgprs,
+                                    threads: local_size,
+                                    groups,
+                                    wave32: true,
+                                    lds_bytes,
+                                    scratch,
+                                },
+                                [0; 3],
+                            );
+                        } else {
+                            if body.len() != 16 {
+                                return Err(format!(
+                                    "DispatchIndirect length {} != 16",
+                                    body.len()
+                                ));
+                            }
+                            let bid = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+                            let off = u64::from_le_bytes([
+                                body[8], body[9], body[10], body[11], body[12], body[13], body[14],
+                                body[15],
+                            ]);
+                            let (ind_va, ind_rem) = st.resolve_buffer_va(bid, off)?;
+                            if off % 4 != 0 || ind_rem < 12 {
+                                return Err(
+                                    "DispatchIndirect offset unaligned or range < 12 bytes".into(),
+                                );
+                            }
+                            let user_sgprs = build_compute_user_sgprs(
+                                &abi,
+                                &bound_desc.buffers,
+                                desc_table_va,
+                                push_va,
+                                [0; 3],
+                            )?;
+                            dispatch_indirect(
+                                &mut comp_blob,
+                                &IndirectDispatch {
+                                    shader_va: code_va,
+                                    indirect_va: ind_va,
+                                    vgprs,
+                                    user_sgprs,
+                                    threads: local_size,
+                                    wave32: true,
+                                    lds_bytes,
+                                    scratch,
+                                },
+                            )
+                            .map_err(|e| format!("dispatch_indirect failed: {e}"))?;
                         }
+                        comp_has_work = true;
                     }
                     FrameOp::FillBuffer => {
+                        if active_rp.is_some() {
+                            return Err("FillBuffer inside active render pass".into());
+                        }
                         if body.len() != 28 {
                             return Err(format!("FillBuffer length {} != 28", body.len()));
                         }
-                        let bid = ResourceId(u32::from_le_bytes([body[0], body[1], body[2], body[3]]));
+                        let bid =
+                            ResourceId(u32::from_le_bytes([body[0], body[1], body[2], body[3]]));
                         let off = u64::from_le_bytes([
                             body[8], body[9], body[10], body[11], body[12], body[13], body[14],
                             body[15],
@@ -1163,9 +2649,8 @@ mod hw {
                             body[16], body[17], body[18], body[19], body[20], body[21], body[22],
                             body[23],
                         ]);
-                        let word =
-                            u32::from_le_bytes([body[24], body[25], body[26], body[27]]);
-                        let dst_va_range = {
+                        let word = u32::from_le_bytes([body[24], body[25], body[26], body[27]]);
+                        let (dst_va, bytes) = {
                             let buf = st
                                 .buffers
                                 .get(&bid)
@@ -1181,29 +2666,547 @@ mod hw {
                                     .min(buf.logical_size)
                             };
                             let bytes = (end - off) & !3u64;
-                            let dst_va = buf
+                            let va = buf
                                 .bo
                                 .gpu_va()
                                 .checked_add(off)
                                 .ok_or("FillBuffer VA overflow")?;
-                            (dst_va, bytes)
+                            (va, bytes)
                         };
-                        if dst_va_range.1 > 0 {
-                            blob.dma_fill(dst_va_range.0, dst_va_range.1, word);
-                            blob.acquire_all();
-                            has_work = true;
+                        if bytes > 0 {
+                            comp_blob.dma_fill(dst_va, bytes, word);
+                            comp_blob.acquire_all();
+                            comp_has_work = true;
                         }
                     }
+                    FrameOp::CopyBuffer => {
+                        if active_rp.is_some() {
+                            return Err("CopyBuffer inside active render pass".into());
+                        }
+                        let cmd = CopyBufferCmd::from_bytes(body).map_err(|e| e.to_string())?;
+                        validate_copy_buffer(&cmd, |id| {
+                            st.buffers.get(&ResourceId(id)).map(|b| b.logical_size)
+                        })?;
+                        let src_base = st
+                            .buffers
+                            .get(&ResourceId(cmd.src_buffer_id))
+                            .ok_or("CopyBuffer unknown src")?
+                            .bo
+                            .gpu_va();
+                        let dst_base = st
+                            .buffers
+                            .get(&ResourceId(cmd.dst_buffer_id))
+                            .ok_or("CopyBuffer unknown dst")?
+                            .bo
+                            .gpu_va();
+                        for r in &cmd.regions {
+                            if r.size == 0 {
+                                continue;
+                            }
+                            let sva = src_base
+                                .checked_add(r.src_offset)
+                                .ok_or("CopyBuffer src VA overflow")?;
+                            let dva = dst_base
+                                .checked_add(r.dst_offset)
+                                .ok_or("CopyBuffer dst VA overflow")?;
+                            comp_blob.dma_copy(dva, sva, r.size);
+                            comp_blob.acquire_all();
+                            comp_has_work = true;
+                        }
+                    }
+                    FrameOp::CopyBufToImg => {
+                        if active_rp.is_some() {
+                            return Err("CopyBufToImg inside active render pass".into());
+                        }
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work)?;
+                        let (buf_id, img_id, regions) =
+                            parse_buf_img_copy_regions(body, "CopyBufToImg")?;
+                        let img = ResourceId(img_id);
+                        let bpp = st
+                            .targets
+                            .get(&img)
+                            .ok_or_else(|| format!("CopyBufToImg unknown image {img_id}"))?
+                            .kind
+                            .bytes_per_pixel();
+                        for r in &regions {
+                            if r.extent_w == 0 || r.extent_h == 0 {
+                                continue;
+                            }
+                            if r.buffer_row_length != 0 && r.buffer_row_length < r.extent_w {
+                                return Err(
+                                    "CopyBufToImg buffer_row_length < extent_w".into(),
+                                );
+                            }
+                            let row_pitch_px = if r.buffer_row_length == 0 {
+                                r.extent_w
+                            } else {
+                                r.buffer_row_length
+                            };
+                            let row_pitch_bytes = row_pitch_px
+                                .checked_mul(bpp)
+                                .ok_or("CopyBufToImg row pitch overflow")?;
+                            let span = (u64::from(r.extent_h - 1))
+                                .checked_mul(u64::from(row_pitch_bytes))
+                                .and_then(|n| n.checked_add(u64::from(r.extent_w) * u64::from(bpp)))
+                                .ok_or("CopyBufToImg byte span overflow")?;
+                            let data =
+                                st.read_buffer_range(ResourceId(buf_id), r.buffer_offset, span)?;
+                            st.write_target_subrect(
+                                img,
+                                r.img_x,
+                                r.img_y,
+                                r.extent_w,
+                                r.extent_h,
+                                row_pitch_bytes,
+                                &data,
+                            )?;
+                        }
+                    }
+                    FrameOp::CopyImgToBuf => {
+                        if active_rp.is_some() {
+                            return Err("CopyImgToBuf inside active render pass".into());
+                        }
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work)?;
+                        let (img_id, buf_id, regions) =
+                            parse_buf_img_copy_regions(body, "CopyImgToBuf")?;
+                        let img = ResourceId(img_id);
+                        for r in &regions {
+                            if r.extent_w == 0 || r.extent_h == 0 {
+                                continue;
+                            }
+                            if r.buffer_row_length != 0 && r.buffer_row_length < r.extent_w {
+                                return Err(
+                                    "CopyImgToBuf buffer_row_length < extent_w".into(),
+                                );
+                            }
+                            let (bpp, pixels) = st.read_target_subrect(
+                                img,
+                                r.img_x,
+                                r.img_y,
+                                r.extent_w,
+                                r.extent_h,
+                            )?;
+                            if r.buffer_row_length == 0 || r.buffer_row_length == r.extent_w {
+                                st.write_buffer_range(
+                                    ResourceId(buf_id),
+                                    r.buffer_offset,
+                                    &pixels,
+                                )?;
+                            } else {
+                                let tight = (r.extent_w as usize) * (bpp as usize);
+                                let dst_stride = u64::from(r.buffer_row_length) * u64::from(bpp);
+                                for row in 0..r.extent_h as usize {
+                                    let off = r
+                                        .buffer_offset
+                                        .checked_add((row as u64) * dst_stride)
+                                        .ok_or("CopyImgToBuf offset overflow")?;
+                                    st.write_buffer_range(
+                                        ResourceId(buf_id),
+                                        off,
+                                        &pixels[row * tight..(row + 1) * tight],
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                    FrameOp::CopyImage => {
+                        if active_rp.is_some() {
+                            return Err("CopyImage inside active render pass".into());
+                        }
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work)?;
+                        let cmd = CopyImageCmd::from_bytes(body).map_err(|e| e.to_string())?;
+                        let src_id = ResourceId(cmd.src_image_id);
+                        let dst_id = ResourceId(cmd.dst_image_id);
+                        let src_bpp = st
+                            .targets
+                            .get(&src_id)
+                            .ok_or("CopyImage unknown src image")?
+                            .kind
+                            .bytes_per_pixel();
+                        let dst_bpp = st
+                            .targets
+                            .get(&dst_id)
+                            .ok_or("CopyImage unknown dst image")?
+                            .kind
+                            .bytes_per_pixel();
+                        if src_bpp != dst_bpp {
+                            return Err("CopyImage incompatible image bpp".into());
+                        }
+                        for r in &cmd.regions {
+                            if r.src_offset[0] < 0
+                                || r.src_offset[1] < 0
+                                || r.dst_offset[0] < 0
+                                || r.dst_offset[1] < 0
+                            {
+                                return Err("CopyImage negative offset".into());
+                            }
+                            let w = r.extent[0];
+                            let h = r.extent[1];
+                            let (_, pixels) = st.read_target_subrect(
+                                src_id,
+                                r.src_offset[0] as u32,
+                                r.src_offset[1] as u32,
+                                w,
+                                h,
+                            )?;
+                            st.write_target_subrect(
+                                dst_id,
+                                r.dst_offset[0] as u32,
+                                r.dst_offset[1] as u32,
+                                w,
+                                h,
+                                0,
+                                &pixels,
+                            )?;
+                        }
+                    }
+                    FrameOp::Blit => {
+                        if active_rp.is_some() {
+                            return Err("Blit inside active render pass".into());
+                        }
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work)?;
+                        let (src_id_raw, dst_id_raw, _filter, regions) = parse_blit_regions(body)?;
+                        let src_id = ResourceId(src_id_raw);
+                        let dst_id = ResourceId(dst_id_raw);
+                        let (sw, sh, sbpp) = {
+                            let t = st.targets.get(&src_id).ok_or("Blit unknown src")?;
+                            (t.width, t.height, t.kind.bytes_per_pixel() as usize)
+                        };
+                        let (dw_img, dh_img, dbpp) = {
+                            let t = st.targets.get(&dst_id).ok_or("Blit unknown dst")?;
+                            (t.width, t.height, t.kind.bytes_per_pixel() as usize)
+                        };
+                        if sbpp != dbpp {
+                            return Err("Blit incompatible pixel bpp".into());
+                        }
+                        let (_, full_src) = st.read_target_subrect(src_id, 0, 0, sw, sh)?;
+                        for reg in &regions {
+                            let Some((dx0, dy0, dw, dh, dst_buf)) = execute_blit_region_pixels(
+                                &full_src, sw, sh, dw_img, dh_img, dbpp, reg,
+                            )?
+                            else {
+                                continue;
+                            };
+                            st.write_target_subrect(dst_id, dx0, dy0, dw, dh, 0, &dst_buf)?;
+                        }
+                    }
+                    FrameOp::BuildAccelerationStructures => {
+                        if active_rp.is_some() {
+                            return Err("BuildAccelerationStructures inside render pass".into());
+                        }
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work)?;
+                        let cmd = BuildAccelerationStructuresCmd::from_bytes(body)
+                            .map_err(|e| e.to_string())?;
+                        for entry in &cmd.entries {
+                            let as_id = ResourceId(entry.dst_as_id);
+                            let (expected_kind, dst_va, dst_size, dst_buf_id, dst_off) = {
+                                let rec = st
+                                    .accel_structs
+                                    .get(&as_id)
+                                    .ok_or_else(|| {
+                                        format!("unknown target AS {}", entry.dst_as_id)
+                                    })?;
+                                (rec.kind, rec.va, rec.size, rec.buffer_id, rec.offset)
+                            };
+                            let built = build_as_from_entry(
+                                entry,
+                                expected_kind,
+                                dst_va,
+                                dst_size,
+                                |va, sz| st.read_va_range(va, sz),
+                                |va| st.blas_lookup_by_va(va, as_id),
+                            )?;
+                            st.write_buffer_range(dst_buf_id, dst_off, &built.bytes)?;
+                            if let Some(rec) = st.accel_structs.get_mut(&as_id) {
+                                rec.last_built = Some((
+                                    built.root_node_ptr,
+                                    built.header.aabb_min,
+                                    built.header.aabb_max,
+                                ));
+                            }
+                        }
+                    }
+                    FrameOp::TraceRays => {
+                        if active_rp.is_some() {
+                            return Err("TraceRays inside active render pass".into());
+                        }
+                        let cmd = TraceRaysCmd::from_bytes(body).map_err(|e| e.to_string())?;
+                        let pid = bound_rt.ok_or("TraceRays without bound RT pipeline")?;
+
+                        if cmd.raygen.device_address == 0
+                            || cmd.raygen.size < 4
+                            || (cmd.raygen.device_address & 3) != 0
+                            || (cmd.raygen.stride != 0 && cmd.raygen.stride != cmd.raygen.size)
+                        {
+                            return Err(
+                                "TraceRays requires aligned non-null raygen SBT region with size >= 4"
+                                    .into(),
+                            );
+                        }
+                        let b4 = st.read_va_range(cmd.raygen.device_address, 4)?;
+                        let raygen_idx = u32::from_le_bytes([b4[0], b4[1], b4[2], b4[3]]);
+
+                        let has_miss = validate_sbt_region(
+                            "Miss",
+                            cmd.miss.device_address,
+                            cmd.miss.stride,
+                            cmd.miss.size,
+                        )?;
+                        let has_hit = validate_sbt_region(
+                            "HitGroup",
+                            cmd.hit.device_address,
+                            cmd.hit.stride,
+                            cmd.hit.size,
+                        )?;
+                        let has_callable = validate_sbt_region(
+                            "Callable",
+                            cmd.callable.device_address,
+                            cmd.callable.stride,
+                            cmd.callable.size,
+                        )?;
+
+                        let mut non_zero_regions = Vec::new();
+                        if has_miss {
+                            non_zero_regions.push(cmd.miss);
+                        }
+                        if has_hit {
+                            non_zero_regions.push(cmd.hit);
+                        }
+                        if has_callable {
+                            non_zero_regions.push(cmd.callable);
+                        }
+
+                        let (sbt_base_va, sbt_buf_size, sbt_cfg) =
+                            if let Some(first) = non_zero_regions.first() {
+                                let (_, _, base_va, buf_size) = st
+                                    .find_buffer_covering_va_with_size(
+                                        first.device_address,
+                                        first.size,
+                                    )?;
+                                let buf_bytes_u32 = u32::try_from(buf_size)
+                                    .map_err(|_| "SBT buffer exceeds 4 GiB")?;
+                                let mut cfg = RtSbtConfig {
+                                    sbt_buffer: Some((0xFFFF, 0)),
+                                    miss_offset: 0,
+                                    miss_stride: 0,
+                                    hit_offset: 0,
+                                    hit_stride: 0,
+                                    callable_offset: 0,
+                                    callable_stride: 0,
+                                };
+                                if has_miss {
+                                    let (_, _, mb, _) = st.find_buffer_covering_va_with_size(
+                                        cmd.miss.device_address,
+                                        cmd.miss.size,
+                                    )?;
+                                    if mb != base_va {
+                                        return Err(
+                                            "SBT miss region resides in different BO".into()
+                                        );
+                                    }
+                                    cfg.miss_offset =
+                                        u32::try_from(cmd.miss.device_address - base_va)
+                                            .map_err(|_| "SBT miss offset overflow")?;
+                                    cfg.miss_stride = u32::try_from(cmd.miss.stride)
+                                        .map_err(|_| "SBT miss stride overflow")?;
+                                }
+                                if has_hit {
+                                    let (_, _, hb, _) = st.find_buffer_covering_va_with_size(
+                                        cmd.hit.device_address,
+                                        cmd.hit.size,
+                                    )?;
+                                    if hb != base_va {
+                                        return Err("SBT hit region resides in different BO".into());
+                                    }
+                                    cfg.hit_offset =
+                                        u32::try_from(cmd.hit.device_address - base_va)
+                                            .map_err(|_| "SBT hit offset overflow")?;
+                                    cfg.hit_stride = u32::try_from(cmd.hit.stride)
+                                        .map_err(|_| "SBT hit stride overflow")?;
+                                }
+                                if has_callable {
+                                    let (_, _, cb, _) = st.find_buffer_covering_va_with_size(
+                                        cmd.callable.device_address,
+                                        cmd.callable.size,
+                                    )?;
+                                    if cb != base_va {
+                                        return Err(
+                                            "SBT callable region resides in different BO".into(),
+                                        );
+                                    }
+                                    cfg.callable_offset =
+                                        u32::try_from(cmd.callable.device_address - base_va)
+                                            .map_err(|_| "SBT callable offset overflow")?;
+                                    cfg.callable_stride = u32::try_from(cmd.callable.stride)
+                                        .map_err(|_| "SBT callable stride overflow")?;
+                                }
+                                (Some(base_va), Some(buf_bytes_u32), cfg)
+                            } else {
+                                (None, None, RtSbtConfig::default())
+                            };
+
+                        if cmd.width == 0 || cmd.height == 0 || cmd.depth == 0 {
+                            continue;
+                        }
+                        if u64::from(cmd.width)
+                            .checked_mul(u64::from(cmd.height))
+                            .and_then(|n| n.checked_mul(u64::from(cmd.depth)))
+                            .is_none_or(|n| n > super::super::direct_wave_a::MAX_DISPATCH_TOTAL_GROUPS)
+                        {
+                            return Err("TraceRays dispatch dimensions exceed maximum".into());
+                        }
+
+                        let key: RtVariantKey = (
+                            raygen_idx,
+                            sbt_buf_size,
+                            sbt_cfg.miss_offset,
+                            sbt_cfg.miss_stride,
+                            sbt_cfg.hit_offset,
+                            sbt_cfg.hit_stride,
+                            sbt_cfg.callable_offset,
+                            sbt_cfg.callable_stride,
+                        );
+
+                        let (need_compile, variant_count) = {
+                            let rt_pipe = st
+                                .rt_pipelines
+                                .get(&pid)
+                                .ok_or("bound RT pipeline missing")?;
+                            (!rt_pipe.variants.contains_key(&key), rt_pipe.variants.len())
+                        };
+                        if need_compile {
+                            if variant_count >= MAX_RT_VARIANTS {
+                                return Err(format!(
+                                    "RT pipeline variant cache exceeds cap {MAX_RT_VARIANTS}"
+                                ));
+                            }
+                            let bin = st
+                                .rt_pipelines
+                                .get(&pid)
+                                .ok_or("bound RT pipeline missing")?
+                                .prepared
+                                .compile_variant_with_bounds(
+                                    raygen_idx as usize,
+                                    sbt_cfg,
+                                    sbt_buf_size,
+                                )?;
+                            let (code_bo, code_va) = st.alloc_exec_code(&bin.code)?;
+                            let variant = CompiledRtVariant {
+                                _code_bo: code_bo,
+                                code_va,
+                                abi: bin.abi,
+                                vgprs: bin.vgprs.max(1),
+                                local_size: bin.local_size,
+                                lds_bytes: bin.lds_bytes,
+                                scratch_dwords: bin.scratch_dwords,
+                            };
+                            st.rt_pipelines
+                                .get_mut(&pid)
+                                .ok_or("bound RT pipeline disappeared")?
+                                .variants
+                                .insert(key, variant);
+                        }
+
+                        let (code_va, abi, vgprs, local_size, lds_bytes, scratch_dwords) = {
+                            let v = st
+                                .rt_pipelines
+                                .get(&pid)
+                                .and_then(|p| p.variants.get(&key))
+                                .ok_or("compiled RT variant missing")?;
+                            (
+                                v.code_va,
+                                v.abi.clone(),
+                                v.vgprs,
+                                v.local_size,
+                                v.lds_bytes,
+                                v.scratch_dwords,
+                            )
+                        };
+
+                        let mut rt_bound = bound_desc.clone();
+                        if let Some(base_va) = sbt_base_va {
+                            rt_bound.buffers.insert((0xFFFF, 0), base_va);
+                        }
+
+                        let gx = cmd.width.div_ceil(local_size[0].max(1));
+                        let gy = cmd.height.div_ceil(local_size[1].max(1));
+                        let gz = cmd.depth.div_ceil(local_size[2].max(1));
+                        if gx == 0 || gy == 0 || gz == 0 {
+                            continue;
+                        }
+                        validate_dispatch_groups([gx, gy, gz], "TraceRays")?;
+
+                        let push_va = if abi.push {
+                            if push_dirty || last_push_va.is_none() {
+                                if push_slot >= PUSH_RING_SLOTS {
+                                    flush_compute(st, &mut comp_blob, &mut comp_has_work)?;
+                                    push_slot = 0;
+                                }
+                                let va = st.write_push_slot(push_slot, &push_data)?;
+                                push_slot += 1;
+                                push_dirty = false;
+                                last_push_va = Some(va);
+                                Some(va)
+                            } else {
+                                last_push_va
+                            }
+                        } else {
+                            None
+                        };
+                        let desc_table_va = if abi.descriptor_table {
+                            let table = pack_full_descriptor_table(
+                                &abi,
+                                &rt_bound,
+                                |id| st.target_lookup(id),
+                                |id| st.sampler_lookup(id),
+                                |id| st.accel_lookup(id),
+                            )?;
+                            if desc_slot >= DESC_RING_SLOTS {
+                                flush_compute(st, &mut comp_blob, &mut comp_has_work)?;
+                                desc_slot = 0;
+                            }
+                            let va = st.write_desc_slot(desc_slot, &table)?;
+                            desc_slot += 1;
+                            Some(va)
+                        } else {
+                            None
+                        };
+                        let groups = [gx, gy, gz];
+                        let user_sgprs = build_compute_user_sgprs(
+                            &abi,
+                            &rt_bound.buffers,
+                            desc_table_va,
+                            push_va,
+                            groups,
+                        )?;
+                        let scratch = st.ensure_scratch(scratch_dwords)?;
+                        emit_dispatch_at(
+                            &mut comp_blob,
+                            &Dispatch {
+                                shader_va: code_va,
+                                vgprs,
+                                user_sgprs,
+                                threads: local_size,
+                                groups,
+                                wave32: true,
+                                lds_bytes,
+                                scratch,
+                            },
+                            [0; 3],
+                        );
+                        comp_has_work = true;
+                    }
+                    #[allow(unreachable_patterns)]
                     other => {
-                        return Err(format!("unsupported compute frame op {other:?}"));
+                        return Err(format!("unsupported frame op {other:?} on RDNA4 direct backend"));
                     }
                 }
             }
 
-            if has_work {
-                blob.pad(8);
-                st.submit_ib(&blob.dw, ENGINE_COMPUTE, false)?;
+            if active_rp.is_some() {
+                return Err("frame ended without closing active render pass".into());
             }
+            flush_compute(st, &mut comp_blob, &mut comp_has_work)?;
             Ok(())
         }
     }
@@ -1219,10 +3222,15 @@ mod hw {
                 | HandshakeResponse::CAPS_CHECKED_COMPUTE
                 | HandshakeResponse::CAPS_CHECKED_GRAPHICS
                 | HandshakeResponse::CAPS_VERTEX_COLOR
+                | HandshakeResponse::CAPS_SHARE_SURFACE
+                | HandshakeResponse::CAPS_FULL_GRAPHICS
+                | HandshakeResponse::CAPS_BUFFER_DEVICE_ADDRESS
+                | HandshakeResponse::CAPS_RAY_QUERY
+                | HandshakeResponse::CAPS_RAY_TRACING_PIPELINE
         }
 
         fn max_frame_bytes(&self) -> u32 {
-            frame::MAX_FRAME
+            DIRECT_MAX_FRAME_BYTES
         }
 
         fn max_fences_inflight(&self) -> u32 {
@@ -1235,7 +3243,11 @@ mod hw {
 
         fn buffer_create_checked(&self, id: ResourceId, size: u64) -> Result<(), String> {
             let mut st = self.state()?;
-            if size == 0 || size > MAX_BUFFER_BYTES || st.buffers.len() >= MAX_BUFFERS || st.buffers.contains_key(&id) {
+            if size == 0
+                || size > MAX_BUFFER_BYTES
+                || st.buffers.len() >= MAX_BUFFERS
+                || st.buffers.contains_key(&id)
+            {
                 return Err("invalid native buffer id, size, or quota".into());
             }
             let alloc_size =
@@ -1260,6 +3272,7 @@ mod hw {
 
         fn buffer_destroyed(&self, id: ResourceId) {
             if let Ok(mut st) = self.state() {
+                st.accel_structs.retain(|_, a| a.buffer_id != id);
                 st.buffers.remove(&id);
             }
         }
@@ -1269,7 +3282,12 @@ mod hw {
             st.write_buffer_range(id, offset, data)
         }
 
-        fn buffer_read_bytes(&self, id: ResourceId, offset: u64, size: u64) -> Result<Vec<u8>, String> {
+        fn buffer_read_bytes(
+            &self,
+            id: ResourceId,
+            offset: u64,
+            size: u64,
+        ) -> Result<Vec<u8>, String> {
             if size > u64::from(aqueduct::MAX_PAYLOAD - 6) {
                 return Err("native read exceeds wire response limit".into());
             }
@@ -1277,40 +3295,227 @@ mod hw {
             st.read_buffer_range(id, offset, size)
         }
 
-        fn image_create_checked(&self, id: ResourceId, width: u32, height: u32) -> Result<(), String> {
+        fn buffer_device_address(&self, buffer_id: ResourceId) -> Result<u64, String> {
+            let st = self.state()?;
+            let buf = st
+                .buffers
+                .get(&buffer_id)
+                .ok_or_else(|| format!("unknown buffer {}", buffer_id.raw()))?;
+            Ok(buf.bo.gpu_va())
+        }
+
+        fn image_create_full(
+            &self,
+            id: ResourceId,
+            req: &ImageCreatePayload,
+        ) -> Result<(), String> {
             let mut st = self.state()?;
-            if !(1..=64).contains(&width)
-                || !(1..=64).contains(&height)
+            if req.depth != 1
+                || req.mip_levels != 1
+                || req.array_layers != 1
+                || !(1..=4096).contains(&req.width)
+                || !(1..=4096).contains(&req.height)
                 || st.targets.len() >= MAX_TARGETS
                 || st.targets.contains_key(&id)
             {
-                return Err("invalid native target dimensions, id, or quota".into());
+                return Err("invalid native image dimensions, mip/layer count, id, or quota".into());
             }
-            let _ = graphics::COLOR_PITCH;
-            let size = align_up(u64::from(graphics::COLOR_PITCH) * 64, PAGE_SIZE)
-                .ok_or("target size overflow")?;
+            let kind = vk_format_to_image_kind(req.format)?;
+            let bpp = kind.bytes_per_pixel();
+            let pitch_bytes = match kind {
+                DirectImageKind::DepthStencil { .. } => req
+                    .width
+                    .checked_mul(bpp)
+                    .ok_or("depth image stride overflow")?,
+                _ => {
+                    let row = req
+                        .width
+                        .checked_mul(bpp)
+                        .ok_or("color image stride overflow")?;
+                    u32::try_from(
+                        align_up(u64::from(row), 256).ok_or("color pitch align overflow")?,
+                    )
+                    .map_err(|_| "color pitch exceeds u32")?
+                }
+            };
+            let logical_bytes = u64::from(pitch_bytes)
+                .checked_mul(u64::from(req.height))
+                .ok_or("image byte size overflow")?;
+            let min_alloc = if req.width <= 64 && req.height <= 64 && bpp == 4 && kind.color_format().is_some() {
+                u64::from(COLOR_PITCH) * 64
+            } else {
+                logical_bytes
+            };
+            let alloc_sz =
+                align_up(min_alloc.max(PAGE_SIZE), PAGE_SIZE).ok_or("image alloc overflow")?;
             let bo = st
                 .vm
-                .alloc(size, BO_VRAM | BO_CPU_ACCESS)
-                .map_err(|e| format!("target vm.alloc failed: {e}"))?;
+                .alloc(alloc_sz, BO_VRAM | BO_CPU_ACCESS)
+                .map_err(|e| format!("image vm.alloc failed: {e}"))?;
             let mapped = bo.mmap(true).ok();
             // SAFETY: cleared in `DirectState::drop` before `vm`/`gpu`.
             let bo_static: Bo<'static> = unsafe { std::mem::transmute(bo) };
+
+            let (stencil_mapped, stencil_bo) = match kind {
+                DirectImageKind::DepthStencil {
+                    has_stencil: true, ..
+                } => {
+                    let s_bytes = u64::from(req.width) * u64::from(req.height);
+                    let s_alloc = align_up(s_bytes.max(PAGE_SIZE), PAGE_SIZE)
+                        .ok_or("stencil alloc overflow")?;
+                    let sbo = st
+                        .vm
+                        .alloc(s_alloc, BO_VRAM | BO_CPU_ACCESS)
+                        .map_err(|e| format!("stencil vm.alloc failed: {e}"))?;
+                    let sm = sbo.mmap(true).ok();
+                    // SAFETY: cleared in `DirectState::drop` before `vm`/`gpu`.
+                    let sbo_static: Bo<'static> = unsafe { std::mem::transmute(sbo) };
+                    (sm, Some(sbo_static))
+                }
+                _ => (None, None),
+            };
+
             st.targets.insert(
                 id,
                 DirectTarget {
                     mapped,
                     bo: bo_static,
-                    width,
-                    height,
+                    width: req.width,
+                    height: req.height,
+                    kind,
+                    pitch_bytes,
+                    logical_bytes,
+                    stencil_mapped,
+                    stencil_bo,
+                    share_fd: None,
+                    present_count: 0,
                 },
             );
             Ok(())
         }
 
+        fn image_create_checked(&self, id: ResourceId, width: u32, height: u32) -> Result<(), String> {
+            self.image_create_full(
+                id,
+                &ImageCreatePayload {
+                    image_id: id,
+                    backing_region: ResourceId(0),
+                    region_offset: 0,
+                    format: 37, // VK_FORMAT_R8G8B8A8_UNORM
+                    width,
+                    height,
+                    depth: 1,
+                    mip_levels: 1,
+                    array_layers: 1,
+                    usage: 0x10 | 0x02 | 0x01,
+                },
+            )
+        }
+
         fn image_destroyed(&self, id: ResourceId) {
             if let Ok(mut st) = self.state() {
                 st.targets.remove(&id);
+            }
+        }
+
+        fn depth_image_destroyed(&self, id: ResourceId) {
+            self.image_destroyed(id);
+        }
+
+        fn image_write_pixels(
+            &self,
+            image_id: ResourceId,
+            row_pitch: u32,
+            pixels: &[u8],
+        ) -> Result<(), String> {
+            let mut st = self.state()?;
+            let (w, h) = {
+                let t = st
+                    .targets
+                    .get(&image_id)
+                    .ok_or_else(|| format!("unknown image {}", image_id.raw()))?;
+                (t.width, t.height)
+            };
+            st.write_target_subrect(image_id, 0, 0, w, h, row_pitch, pixels)
+        }
+
+        fn image_write_region_pixels(
+            &self,
+            image_id: ResourceId,
+            dst_x: u32,
+            dst_y: u32,
+            width: u32,
+            height: u32,
+            row_pitch: u32,
+            pixels: &[u8],
+        ) -> Result<(), String> {
+            let mut st = self.state()?;
+            st.write_target_subrect(image_id, dst_x, dst_y, width, height, row_pitch, pixels)
+        }
+
+        fn sampler_create_checked(
+            &self,
+            id: ResourceId,
+            req: &SamplerCreatePayload,
+        ) -> Result<(), String> {
+            let mut st = self.state()?;
+            if st.samplers.len() >= MAX_SAMPLERS || st.samplers.contains_key(&id) {
+                return Err("sampler id already exists or quota exceeded".into());
+            }
+            let desc = build_sampler_desc_from_payload(req)?;
+            st.samplers.insert(id, desc);
+            Ok(())
+        }
+
+        fn sampler_destroyed(&self, sampler_id: ResourceId) {
+            if let Ok(mut st) = self.state() {
+                st.samplers.remove(&sampler_id);
+            }
+        }
+
+        fn as_build_sizes(&self, req: &AsBuildSizesPayload) -> Result<AsBuildSizesResponse, String> {
+            estimate_as_build_sizes(req)
+        }
+
+        fn as_create(&self, req: &AsCreatePayload) -> Result<u64, String> {
+            let mut st = self.state()?;
+            if st.accel_structs.len() >= MAX_ACCEL_STRUCTS || st.accel_structs.contains_key(&req.as_id) {
+                return Err("AS id already exists or quota exceeded".into());
+            }
+            if req.size < 128 {
+                return Err("AS size too small".into());
+            }
+            let (va, rem) = st.resolve_buffer_va(req.buffer_id.raw(), req.offset)?;
+            if va & 0xff != 0 {
+                return Err("AS buffer offset must result in 256-byte aligned VA".into());
+            }
+            if req.size > rem {
+                return Err("AS range exceeds backing buffer size".into());
+            }
+            let new_end = va.checked_add(req.size).ok_or("AS VA range overflow")?;
+            if st.accel_structs.values().any(|a| {
+                let a_end = a.va.saturating_add(a.size);
+                a.va < new_end && va < a_end
+            }) {
+                return Err("AS range overlaps existing acceleration structure".into());
+            }
+            st.accel_structs.insert(
+                req.as_id,
+                DirectAs {
+                    kind: req.kind,
+                    buffer_id: req.buffer_id,
+                    offset: req.offset,
+                    size: req.size,
+                    va,
+                    last_built: None,
+                },
+            );
+            Ok(va)
+        }
+
+        fn as_destroyed(&self, as_id: ResourceId) {
+            if let Ok(mut st) = self.state() {
+                st.accel_structs.remove(&as_id);
             }
         }
 
@@ -1327,6 +3532,12 @@ mod hw {
                 return Err("compute pipeline id or quota".into());
             }
             let func = compile_spirv_to_gir(spirv)?;
+            if func.stage != atrium_gir::Stage::Compute {
+                return Err(format!(
+                    "compute pipeline shader has stage {:?}, expected Compute",
+                    func.stage
+                ));
+            }
             let bin: Binary = compile_rdna4(&func)
                 .map_err(|e| format!("RDNA4 compute compiler error: {e:?}"))?;
             let (code_bo, code_va) = st.alloc_exec_code(&bin.code)?;
@@ -1336,7 +3547,7 @@ mod hw {
                     _code_bo: code_bo,
                     code_va,
                     abi: bin.abi,
-                    vgprs: bin.vgprs,
+                    vgprs: bin.vgprs.max(1),
                     local_size: bin.local_size,
                     lds_bytes: bin.lds_bytes,
                     scratch_dwords: bin.scratch_dwords,
@@ -1359,33 +3570,140 @@ mod hw {
                 return Err("graphics pipeline id or quota".into());
             }
             let vs_func = compile_spirv_to_gir(vs)?;
+            if vs_func.stage != atrium_gir::Stage::Vertex {
+                return Err(format!(
+                    "graphics pipeline VS shader has stage {:?}, expected Vertex",
+                    vs_func.stage
+                ));
+            }
             let fs_func = compile_spirv_to_gir(fs)?;
-            let mode = validate_graphics_state(state, vs_func.inputs.len())?;
-            let vs_bin = vertex_fetch::compile(&vs_func, mode.layout().attributes())
+            if fs_func.stage != atrium_gir::Stage::Fragment {
+                return Err(format!(
+                    "graphics pipeline FS shader has stage {:?}, expected Fragment",
+                    fs_func.stage
+                ));
+            }
+            let legacy_mode = validate_graphics_state(state, vs_func.inputs.len()).ok();
+            let attrs = convert_vertex_attributes(state)?;
+            let vs_bin = vertex_fetch::compile(&vs_func, &attrs)
                 .map_err(|e| format!("RDNA4 vertex compiler error: {e:?}"))?;
             let fs_bin = compile_rdna4(&fs_func)
                 .map_err(|e| format!("RDNA4 fragment compiler error: {e:?}"))?;
             let (vs_bo, vs_va) = st.alloc_exec_code(&vs_bin.code)?;
             let (fs_bo, ps_va) = st.alloc_exec_code(&fs_bin.code)?;
+            let base_state =
+                build_graphics_pipeline_state(vs_va, ps_va, &vs_bin, &fs_bin, &fs_func, state)?;
             st.graphics_pipelines.insert(
                 id,
                 DirectGraphicsPipeline {
                     _vs_bo: vs_bo,
                     _fs_bo: fs_bo,
-                    vs_va,
-                    ps_va,
-                    vs_vgprs: vs_bin.vgprs.max(1),
-                    ps_vgprs: fs_bin.vgprs.max(1),
-                    mode,
+                    vs_abi: vs_bin.abi,
+                    ps_abi: fs_bin.abi,
+                    base_state,
+                    legacy_mode,
+                    vertex_attrs: attrs,
                 },
             );
             Ok(())
+        }
+
+        fn rt_pipeline_create(
+            &self,
+            req: &RtPipelineCreatePayload,
+            stage_spirvs: &[Vec<u8>],
+        ) -> Result<(), String> {
+            let mut st = self.state()?;
+            if st.rt_pipelines.len() >= MAX_PIPELINES
+                || st.rt_pipelines.contains_key(&req.pipeline_id)
+            {
+                return Err("RT pipeline id already exists or quota exceeded".into());
+            }
+            let prepared = PreparedRtPipeline::from_payload(req, stage_spirvs)?;
+            // Eagerly compile default variant (raygen 0, direct indices) to reject broken shaders early.
+            let default_bin = prepared.compile_variant_with_bounds(0, RtSbtConfig::default(), None)?;
+            let (code_bo, code_va) = st.alloc_exec_code(&default_bin.code)?;
+            let mut variants = HashMap::new();
+            variants.insert(
+                (0, None, 0, 0, 0, 0, 0, 0),
+                CompiledRtVariant {
+                    _code_bo: code_bo,
+                    code_va,
+                    abi: default_bin.abi,
+                    vgprs: default_bin.vgprs.max(1),
+                    local_size: default_bin.local_size,
+                    lds_bytes: default_bin.lds_bytes,
+                    scratch_dwords: default_bin.scratch_dwords,
+                },
+            );
+            st.rt_pipelines.insert(
+                req.pipeline_id,
+                DirectRtPipeline { prepared, variants },
+            );
+            Ok(())
+        }
+
+        fn rt_shader_group_handles(
+            &self,
+            pipeline_id: ResourceId,
+            first_group: u32,
+            group_count: u32,
+        ) -> Result<(Vec<u8>, u32), String> {
+            let st = self.state()?;
+            let rt = st
+                .rt_pipelines
+                .get(&pipeline_id)
+                .ok_or_else(|| format!("unknown RT pipeline {}", pipeline_id.raw()))?;
+            pack_rt_handles(
+                pipeline_id.raw(),
+                &rt.prepared.group_handles,
+                first_group,
+                group_count,
+            )
         }
 
         fn pipeline_destroyed(&self, id: ResourceId) {
             if let Ok(mut st) = self.state() {
                 st.compute_pipelines.remove(&id);
                 st.graphics_pipelines.remove(&id);
+                st.rt_pipelines.remove(&id);
+            }
+        }
+
+        fn share_surface_token(&self, image_id: ResourceId, purpose: &str) -> Result<[u8; 32], String> {
+            let mut st = self.state()?;
+            let t = st
+                .targets
+                .get_mut(&image_id)
+                .ok_or_else(|| format!("unknown share image {}", image_id.raw()))?;
+            if t.share_fd.is_none() {
+                match t.bo.export_share() {
+                    Ok(fd) => t.share_fd = Some(fd),
+                    Err(e)
+                        if matches!(
+                            e.raw_os_error(),
+                            Some(libc::ENOTTY | libc::ENOSYS | libc::EOPNOTSUPP)
+                        ) => {}
+                    Err(e) => return Err(format!("Bo::export_share failed: {e}")),
+                }
+            }
+            let mut hasher = Sha256::new();
+            hasher.update(b"atrium-rdna4-share-v1");
+            hasher.update(image_id.raw().to_le_bytes());
+            hasher.update(t.width.to_le_bytes());
+            hasher.update(t.height.to_le_bytes());
+            hasher.update(t.pitch_bytes.to_le_bytes());
+            hasher.update(t.present_count.to_le_bytes());
+            hasher.update([u8::from(t.share_fd.is_some())]);
+            hasher.update(purpose.as_bytes());
+            Ok(hasher.finalize().into())
+        }
+
+        fn present(&self, image_id: ResourceId, _surface_id: u64, _frame_id: u64) {
+            if let Ok(mut st) = self.state() {
+                if let Some(t) = st.targets.get_mut(&image_id) {
+                    t.present_count = t.present_count.saturating_add(1);
+                }
             }
         }
 
@@ -1395,17 +3713,31 @@ mod hw {
             _timeline: u64,
             commands: &[u8],
         ) -> Result<bool, String> {
-            if commands.len() > frame::MAX_FRAME as usize {
+            if commands.len() > DIRECT_MAX_FRAME_BYTES as usize {
                 return Err("native frame exceeds limit".into());
             }
             let mut st = self.state()?;
-            let first = FrameDecoder::new(commands)
-                .next()
-                .map_err(|e| e.to_string())?;
-            if matches!(first, Some((FrameOp::BeginRenderPass, _))) {
-                self.execute_graphics(&mut st, commands)?;
+            if st.device_lost {
+                return Err("RDNA4 direct device lost after prior GPU timeout".into());
+            }
+            if let Ok(plan) = plan_direct_graphics(
+                commands,
+                |id| {
+                    st.targets.get(&id).and_then(|t| {
+                        is_fast_graphics_target(t.kind, t.pitch_bytes, COLOR_PITCH)
+                            .then_some((t.width, t.height))
+                    })
+                },
+                |id| {
+                    st.graphics_pipelines
+                        .get(&id)
+                        .and_then(|p| p.legacy_mode.map(|m| m.stride()))
+                },
+                |id| st.buffers.get(&id).map(|b| b.logical_size),
+            ) {
+                self.execute_graphics_fast(&mut st, &plan)?;
             } else {
-                self.execute_compute(&mut st, commands)?;
+                self.execute_wave_a_frame(&mut st, commands)?;
             }
             Ok(true)
         }
@@ -1573,6 +3905,704 @@ mod tests {
                 13 => Some(264),
                 _ => None,
             },
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn wave_a_parses_descriptors_images_and_render_pass_variants() {
+        use super::super::direct_wave_a::*;
+        use aqueduct_gpu::frame::{DescriptorWrite as WireDw, FrameBuilder};
+
+        // Combined image-sampler + AS parsing in parse_bind_descriptors
+        let mut fb = FrameBuilder::new(512);
+        fb.push_bind_descriptors(
+            1,
+            &[
+                WireDw::combined_image_sampler(0, 77, 88),
+                WireDw::acceleration_structure(1, 99),
+            ],
+        )
+        .unwrap();
+        let mut dec = FrameDecoder::new(fb.as_bytes());
+        let (_, body) = dec.next().unwrap().unwrap();
+        let parsed = parse_bind_descriptors(body).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!((parsed[0].image_id, parsed[0].sampler_id), (77, 88));
+        assert_eq!(parsed[1].buffer_id, 99);
+
+        // BeginRenderPass 8B, 12B, 44B
+        let mut b8 = Vec::new();
+        b8.extend_from_slice(&5u32.to_le_bytes());
+        b8.extend_from_slice(&[10, 20, 30, 255]);
+        let p8 = parse_begin_render_pass(&b8).unwrap();
+        assert_eq!(p8.target_image_id, 5);
+        assert_eq!(p8.clear_rgba8, [10, 20, 30, 255]);
+        assert!(!p8.preserve);
+
+        let mut b12 = b8.clone();
+        b12.extend_from_slice(&1u32.to_le_bytes());
+        let p12 = parse_begin_render_pass(&b12).unwrap();
+        assert!(p12.preserve);
+
+        assert!(parse_begin_render_pass(&[0u8; 7]).is_err());
+
+        // Hostile BindColorAttachments count > 3 must error.
+        let bad_mrt = [4u32.to_le_bytes()].concat();
+        assert!(parse_bind_color_attachments(&bad_mrt).is_err());
+    }
+
+    #[test]
+    fn wave_a_packs_full_descriptor_table_and_gfx_user_sgprs() {
+        use super::super::direct_wave_a::*;
+        use atrium_rdna4_cmd::descriptors::{ImageFormat, ImageUsage};
+
+        let mut f = atrium_gir::Function {
+            name: "ps".into(),
+            stage: Stage::Fragment,
+            local_size: [1, 1, 1],
+            inputs: vec![],
+            outputs: vec![],
+            types: vec![],
+            privates: vec![],
+            buffers: vec![(0, 0)],
+            push_bytes: 16,
+            workgroup_bytes: 0,
+            body: atrium_gir::Region::default(),
+        };
+        let mut abi = Abi::for_function(&f);
+        abi.images.push((0, 1));
+        abi.samplers.push((0, 1));
+        abi.accel_structs.push((0, 2));
+        abi.descriptor_table = true;
+
+        let mut bound = BoundDescriptors::default();
+        bound.buffers.insert((0, 0), 0x1_0000_2000);
+        bound.images.insert((0, 1), (10, ImageUsage::Sampled));
+        bound.samplers.insert((0, 1), 20);
+        bound.accels.insert((0, 2), 30);
+
+        let table = pack_full_descriptor_table(
+            &abi,
+            &bound,
+            |img_id| {
+                assert_eq!(img_id, 10);
+                Ok(ImageDescSource {
+                    va: 0x2_0000_4000,
+                    width: 64,
+                    height: 64,
+                    pitch_bytes: 256,
+                    format: ImageFormat::Rgba8Unorm,
+                })
+            },
+            |samp_id| {
+                assert_eq!(samp_id, 20);
+                build_sampler_desc_from_payload(&aqueduct_gpu::payloads::SamplerCreatePayload {
+                    sampler_id: ResourceId(20),
+                    mag_filter: 1,
+                    min_filter: 1,
+                    mip_filter: 0,
+                    address_modes: [2, 2, 2],
+                    max_anisotropy: 1.0,
+                    min_lod: 0.0,
+                    max_lod: 0.0,
+                    compare_enable: 0,
+                    compare_op: 0,
+                })
+            },
+            |as_id| {
+                assert_eq!(as_id, 30);
+                Ok(AccelDescSource {
+                    va: 0x3_0000_8000,
+                    size_bytes: 4096,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(table.len(), abi.desc_table_bytes() as usize);
+        assert_eq!(
+            u64::from_le_bytes(table[0..8].try_into().unwrap()),
+            0x1_0000_2000
+        );
+
+        let ps_sgprs =
+            build_ps_user_sgprs(&abi, &bound.buffers, Some(0x4_0000_1000), Some(0x5_0000_2000))
+                .unwrap();
+        assert_eq!(
+            ps_sgprs,
+            vec![0x0000_1000, 4, 0x0000_2000, 5]
+        );
+
+        // VS attr_ring_descriptor stride = 16 * vs_params
+        f.stage = Stage::Vertex;
+        f.inputs.push(atrium_gir::Input {
+            location: 0,
+            ty: atrium_gir::Ty::F32,
+            interp: atrium_gir::Interp::Smooth,
+        });
+        let mut vs_abi = Abi::for_function(&f);
+        vs_abi.vs_params = 2;
+        let vs_sgprs = build_vs_user_sgprs(
+            &vs_abi,
+            0x8_0000_0000,
+            3,
+            1,
+            &bound.buffers,
+            None,
+            Some(0x5_0000_2000),
+            Some(0x9_0000_4000),
+        )
+        .unwrap();
+        let expected_ring = attr_ring_descriptor(0x8_0000_0000, 2);
+        assert_eq!(&vs_sgprs[0..4], &expected_ring);
+        assert_eq!(&vs_sgprs[4..6], &[3, 1]);
+    }
+
+    #[test]
+    fn wave_a_bvh8_blas_tlas_and_rt_uber_linking() {
+        use super::super::direct_wave_a::*;
+        use aqueduct_gpu::frame::{
+            BuildAsEntry, BuildAsGeometry, BuildAsRangeInfo,
+        };
+        use aqueduct_gpu::payloads::{
+            AccelerationStructureKind, AsBuildGeometryDesc, AsBuildSizesPayload,
+            RtPipelineCreatePayload, RtShaderGroupDesc, RtShaderStageDesc,
+        };
+        use rspirv::binary::Assemble;
+        use rspirv::dr::Builder;
+        use rspirv::spirv::{
+            AddressingModel, Capability, ExecutionModel, MemoryModel, StorageClass, Word,
+        };
+
+        // 1. AS build sizes + BVH8 BLAS & TLAS build
+        let sz_req = AsBuildSizesPayload {
+            kind: AccelerationStructureKind::BottomLevel,
+            build_flags: 0,
+            build_type: 1,
+            geometries: vec![AsBuildGeometryDesc {
+                geometry_type: 0,
+                flags: 1,
+                max_primitive_count: 2,
+                max_vertex: 3,
+                vertex_format: 106,
+                index_type: u32::MAX,
+            }],
+        };
+        let sz = estimate_as_build_sizes(&sz_req).unwrap();
+        assert!(sz.acceleration_structure_size >= 4096);
+
+        let verts: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let vb_bytes: Vec<u8> = verts
+            .iter()
+            .flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes()))
+            .collect();
+        let vb_va = 0x1_0000_0000u64;
+        let blas_va = 0x2_0000_0000u64;
+        let blas_entry = BuildAsEntry {
+            as_kind: AccelerationStructureKind::BottomLevel as u32,
+            flags: 0,
+            mode: 0,
+            src_as_id: 0,
+            dst_as_id: 1,
+            scratch_address: 0,
+            geometries: vec![BuildAsGeometry {
+                geometry_type: 0,
+                flags: 1,
+                vertex_format: 106,
+                stride_or_array_of_pointers: 12,
+                max_vertex: 2,
+                data_address: vb_va,
+                index_type: u32::MAX,
+                index_address: 0,
+                transform_address: 0,
+            }],
+            ranges: vec![BuildAsRangeInfo {
+                primitive_count: 1,
+                primitive_offset: 0,
+                first_vertex: 0,
+                transform_offset: 0,
+            }],
+        };
+        let blas = build_as_from_entry(
+            &blas_entry,
+            AccelerationStructureKind::BottomLevel,
+            blas_va,
+            sz.acceleration_structure_size,
+            |va, len| {
+                let off = (va - vb_va) as usize;
+                Ok(vb_bytes[off..off + len as usize].to_vec())
+            },
+            |_| None,
+        )
+        .unwrap();
+        assert!(!blas.bytes.is_empty());
+
+        // Instance pointing at BLAS -> build TLAS
+        let mut inst_bytes = [0u8; 64];
+        // identity 3x4 row-major
+        for (i, val) in [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+            .iter()
+            .enumerate()
+        {
+            inst_bytes[i * 4..i * 4 + 4].copy_from_slice(&val.to_le_bytes());
+        }
+        // custom_index=7 | mask=0xff<<24
+        inst_bytes[48..52].copy_from_slice(&(7u32 | (0xffu32 << 24)).to_le_bytes());
+        inst_bytes[56..64].copy_from_slice(&blas_va.to_le_bytes());
+        let inst_va = 0x1_0010_0000u64;
+        let tlas_va = 0x3_0000_0000u64;
+        let tlas_entry = BuildAsEntry {
+            as_kind: AccelerationStructureKind::TopLevel as u32,
+            flags: 0,
+            mode: 0,
+            src_as_id: 0,
+            dst_as_id: 2,
+            scratch_address: 0,
+            geometries: vec![BuildAsGeometry {
+                geometry_type: 2,
+                flags: 0,
+                vertex_format: 0,
+                stride_or_array_of_pointers: 0,
+                max_vertex: 0,
+                data_address: inst_va,
+                index_type: 0,
+                index_address: 0,
+                transform_address: 0,
+            }],
+            ranges: vec![BuildAsRangeInfo {
+                primitive_count: 1,
+                primitive_offset: 0,
+                first_vertex: 0,
+                transform_offset: 0,
+            }],
+        };
+        let tlas = build_as_from_entry(
+            &tlas_entry,
+            AccelerationStructureKind::TopLevel,
+            tlas_va,
+            16384,
+            |va, len| {
+                let off = (va - inst_va) as usize;
+                Ok(inst_bytes[off..off + len as usize].to_vec())
+            },
+            |va| {
+                (va == blas_va).then_some(BlasLookupInfo {
+                    va: blas_va,
+                    root_node_ptr: blas.root_node_ptr,
+                    aabb_min: blas.header.aabb_min,
+                    aabb_max: blas.header.aabb_max,
+                })
+            },
+        )
+        .unwrap();
+        assert!(!tlas.bytes.is_empty());
+
+        // 2. Minimal RayGen + Miss + ClosestHit SPIR-V -> PreparedRtPipeline + uber compile
+        let build_rt_noop = |model: ExecutionModel| -> Vec<u8> {
+            let mut b = Builder::new();
+            b.capability(Capability::Shader);
+            b.capability(Capability::RayTracingKHR);
+            b.extension("SPV_KHR_ray_tracing");
+            b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+            let void_ty = b.type_void();
+            let fn_ty = b.type_function(void_ty, vec![]);
+            let func = b.begin_function(void_ty, None, rspirv::spirv::FunctionControl::NONE, fn_ty).unwrap();
+            let _ = b.begin_block(None).unwrap();
+            b.ret().unwrap();
+            b.end_function().unwrap();
+            b.entry_point(model, func, "main", &[] as &[Word]);
+            let _ = StorageClass::Function;
+            b.module().assemble().into_iter().flat_map(u32::to_le_bytes).collect()
+        };
+        let rg = build_rt_noop(ExecutionModel::RayGenerationKHR);
+        let miss = build_rt_noop(ExecutionModel::MissKHR);
+        let ch = build_rt_noop(ExecutionModel::ClosestHitKHR);
+
+        let rt_req = RtPipelineCreatePayload {
+            pipeline_id: ResourceId(55),
+            flags: 0,
+            stages: vec![
+                RtShaderStageDesc { stage: 0, shader_id: ResourceId(1), entry_point: "main".into(), spec_overrides: vec![] },
+                RtShaderStageDesc { stage: 3, shader_id: ResourceId(2), entry_point: "main".into(), spec_overrides: vec![] },
+                RtShaderStageDesc { stage: 2, shader_id: ResourceId(3), entry_point: "main".into(), spec_overrides: vec![] },
+            ],
+            groups: vec![
+                RtShaderGroupDesc { group_type: 0, general_shader: 0, closest_hit_shader: u32::MAX, any_hit_shader: u32::MAX, intersection_shader: u32::MAX },
+                RtShaderGroupDesc { group_type: 0, general_shader: 1, closest_hit_shader: u32::MAX, any_hit_shader: u32::MAX, intersection_shader: u32::MAX },
+                RtShaderGroupDesc { group_type: 1, general_shader: u32::MAX, closest_hit_shader: 2, any_hit_shader: u32::MAX, intersection_shader: u32::MAX },
+            ],
+            max_ray_recursion_depth: 1,
+            state_blob: vec![],
+        };
+        let prep = PreparedRtPipeline::from_payload(&rt_req, &[rg, miss, ch]).unwrap();
+        let bin = prep.compile_variant(0, atrium_rdna4_compiler::RtSbtConfig::default()).unwrap();
+        assert!(!bin.code.is_empty());
+        let (handles, stride) = pack_rt_handles(55, &prep.group_handles, 0, 3).unwrap();
+        assert_eq!(stride, 32);
+        assert_eq!(handles.len(), 96);
+    }
+
+    #[test]
+    fn security_regression_blit_clamps_dst_and_negative_src() {
+        use super::super::direct_wave_a::{execute_blit_region_pixels, ImageBlitRegion};
+        // 4x4 RGBA8 source
+        let mut src = vec![0u8; 4 * 4 * 4];
+        src[0..4].copy_from_slice(&[10, 20, 30, 40]);
+        src[15 * 4..15 * 4 + 4].copy_from_slice(&[1, 2, 3, 4]);
+
+        // Hostile dst_bounds [0, 0, i32::MAX, i32::MAX] must clamp to dst (4x4), never OOM.
+        let huge_dst = ImageBlitRegion {
+            src_bounds: [0, 0, 4, 4],
+            dst_bounds: [0, 0, i32::MAX, i32::MAX],
+        };
+        let (dx0, dy0, dw, dh, out) =
+            execute_blit_region_pixels(&src, 4, 4, 4, 4, 4, &huge_dst)
+                .unwrap()
+                .unwrap();
+        assert_eq!((dx0, dy0, dw, dh, out.len()), (0, 0, 4, 4, 64));
+
+        // Negative src_bounds [-10, -10, -5, -5] must clamp to 0 (not wrap to u32::MAX -> sw).
+        let neg_src = ImageBlitRegion {
+            src_bounds: [-10, -10, -5, -5],
+            dst_bounds: [0, 0, 2, 2],
+        };
+        let (_, _, _, _, neg_out) =
+            execute_blit_region_pixels(&src, 4, 4, 4, 4, 4, &neg_src)
+                .unwrap()
+                .unwrap();
+        assert_eq!(&neg_out[0..4], &[10, 20, 30, 40]);
+        assert_eq!(&neg_out[12..16], &[10, 20, 30, 40]);
+    }
+
+    #[test]
+    fn security_regression_depth_stencil_excluded_from_fast_graphics() {
+        use super::super::direct_wave_a::{is_fast_graphics_target, vk_format_to_image_kind};
+        let d32 = vk_format_to_image_kind(126).unwrap();
+        let rgba8 = vk_format_to_image_kind(37).unwrap();
+        let bgra8 = vk_format_to_image_kind(44).unwrap();
+        assert!(!is_fast_graphics_target(d32, 128, 256));
+        assert!(!is_fast_graphics_target(d32, 256, 256));
+        assert!(!is_fast_graphics_target(bgra8, 256, 256));
+        assert!(!is_fast_graphics_target(rgba8, 512, 256));
+        assert!(is_fast_graphics_target(rgba8, 256, 256));
+    }
+
+    #[test]
+    fn security_regression_as_build_validates_max_vertex_mode_kind_index_type_and_sparse() {
+        use super::super::direct_wave_a::build_as_from_entry;
+        use aqueduct_gpu::frame::{BuildAsEntry, BuildAsGeometry, BuildAsRangeInfo};
+        use aqueduct_gpu::payloads::AccelerationStructureKind;
+
+        let vb_va = 0x1_0000_0000u64;
+        let ib_va = 0x2_0000_0000u64;
+        let blas_va = 0x3_0000_0000u64;
+        let base_entry = BuildAsEntry {
+            as_kind: AccelerationStructureKind::BottomLevel as u32,
+            flags: 0,
+            mode: 0,
+            src_as_id: 0,
+            dst_as_id: 1,
+            scratch_address: 0,
+            geometries: vec![BuildAsGeometry {
+                geometry_type: 0,
+                flags: 1,
+                vertex_format: 106,
+                stride_or_array_of_pointers: 12,
+                max_vertex: 2,
+                data_address: vb_va,
+                index_type: 1, // UINT32
+                index_address: ib_va,
+                transform_address: 0,
+            }],
+            ranges: vec![BuildAsRangeInfo {
+                primitive_count: 1,
+                primitive_offset: 0,
+                first_vertex: 0,
+                transform_offset: 0,
+            }],
+        };
+
+        // 1. mode != 0 rejected
+        let mut bad_mode = base_entry.clone();
+        bad_mode.mode = 1;
+        assert!(build_as_from_entry(
+            &bad_mode,
+            AccelerationStructureKind::BottomLevel,
+            blas_va,
+            16384,
+            |_, _| Ok(vec![0; 12]),
+            |_| None,
+        )
+        .is_err());
+
+        // 2. as_kind mismatch rejected
+        assert!(build_as_from_entry(
+            &base_entry,
+            AccelerationStructureKind::TopLevel,
+            blas_va,
+            16384,
+            |_, _| Ok(vec![0; 12]),
+            |_| None,
+        )
+        .is_err());
+
+        // 3. unknown index_type rejected
+        let mut bad_it = base_entry.clone();
+        bad_it.geometries[0].index_type = 99;
+        assert!(build_as_from_entry(
+            &bad_it,
+            AccelerationStructureKind::BottomLevel,
+            blas_va,
+            16384,
+            |_, _| Ok(vec![0; 12]),
+            |_| None,
+        )
+        .is_err());
+
+        // 4. idx > max_vertex rejected & first_vertex overflow rejected
+        let oob_ib: Vec<u8> = [0u32, 1, 3].into_iter().flat_map(u32::to_le_bytes).collect();
+        assert!(build_as_from_entry(
+            &base_entry,
+            AccelerationStructureKind::BottomLevel,
+            blas_va,
+            16384,
+            |va, _| {
+                if va == ib_va { Ok(oob_ib.clone()) } else { Ok(vec![0; 36]) }
+            },
+            |_| None,
+        )
+        .is_err());
+
+        let mut ovf_entry = base_entry.clone();
+        ovf_entry.ranges[0].first_vertex = u32::MAX;
+        let small_ib: Vec<u8> = [0u32, 1, 2].into_iter().flat_map(u32::to_le_bytes).collect();
+        assert!(build_as_from_entry(
+            &ovf_entry,
+            AccelerationStructureKind::BottomLevel,
+            blas_va,
+            16384,
+            |va, _| {
+                if va == ib_va { Ok(small_ib.clone()) } else { Ok(vec![0; 36]) }
+            },
+            |_| None,
+        )
+        .is_err());
+
+        // 5. Sparse index (e.g. 100_000_000 with max_vertex=100_000_000) only reads 12B per unique vertex, NOT 1.2 GiB!
+        let mut sparse = base_entry;
+        sparse.geometries[0].max_vertex = 100_000_000;
+        let sparse_ib: Vec<u8> = [0u32, 1, 100_000_000]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let max_read = std::cell::Cell::new(0u64);
+        let built = build_as_from_entry(
+            &sparse,
+            AccelerationStructureKind::BottomLevel,
+            blas_va,
+            16384,
+            |va, len| {
+                max_read.set(max_read.get().max(len));
+                if va == ib_va {
+                    Ok(sparse_ib.clone())
+                } else if va == vb_va {
+                    Ok([0.0f32, 0.0, 0.0].into_iter().flat_map(f32::to_le_bytes).collect())
+                } else if va == vb_va + 12 {
+                    Ok([1.0f32, 0.0, 0.0].into_iter().flat_map(f32::to_le_bytes).collect())
+                } else if va == vb_va + 100_000_000 * 12 {
+                    Ok([0.0f32, 1.0, 0.0].into_iter().flat_map(f32::to_le_bytes).collect())
+                } else {
+                    Err(format!("unexpected sparse read {va:#x} len={len}"))
+                }
+            },
+            |_| None,
+        )
+        .unwrap();
+        assert!(!built.bytes.is_empty());
+        assert_eq!(max_read.get(), 12);
+    }
+
+    #[test]
+    fn security_regression_indirect_dispatch_sbt_and_silent_fallbacks() {
+        use super::super::direct_wave_a::*;
+        use aqueduct_gpu::payloads::{
+            RtPipelineCreatePayload, RtShaderGroupDesc, RtShaderStageDesc, SamplerCreatePayload,
+        };
+        use aqueduct_gpu::{Tier2BlendState, Tier2PipelineStateBlob, Tier2PrimitiveTopology};
+        use atrium_rdna4_compiler::{vertex_fetch, Binary};
+        use rspirv::binary::Assemble;
+        use rspirv::dr::Builder;
+        use rspirv::spirv::{AddressingModel, Capability, ExecutionModel, MemoryModel, Word};
+
+        // Indirect stride == 0 with draw_count > 1 must fail.
+        assert!(validate_indirect_draw_params(0, 2, 0, 16, 4096, "DrawIndirect").is_err());
+        assert!(validate_indirect_draw_params(2, 1, 16, 16, 4096, "DrawIndirect").is_err());
+        assert!(validate_indirect_draw_params(0, 70_000, 16, 16, u64::MAX, "DrawIndirect").is_err());
+        assert!(validate_indirect_draw_params(0, 1, 0, 16, 16, "DrawIndirect").is_ok());
+
+        // Dispatch bounds
+        assert!(validate_dispatch_groups([65_536, 1, 1], "Dispatch").is_err());
+        assert!(validate_dispatch_groups([65_535, 65_535, 1], "Dispatch").is_err());
+        assert!(validate_dispatch_groups([64, 64, 1], "Dispatch").is_ok());
+
+        // SBT validation
+        assert!(validate_sbt_region("Miss", 0, 32, 32).is_err());
+        assert!(validate_sbt_region("Miss", 0x1000, 0, 32).is_err());
+        assert!(validate_sbt_region("Miss", 0x1002, 32, 32).is_err());
+        assert!(validate_sbt_region("Miss", 0, 0, 0).is_ok());
+
+        // Sampler rejects unknown filter, address, mip, anisotropy > 1, compare_enable != 0
+        let base_samp = SamplerCreatePayload {
+            sampler_id: ResourceId(1),
+            min_filter: 0,
+            mag_filter: 0,
+            mip_filter: 0,
+            address_modes: [2, 2, 2],
+            max_anisotropy: 1.0,
+            min_lod: 0.0,
+            max_lod: 1.0,
+            compare_enable: 0,
+            compare_op: 0,
+        };
+        assert!(build_sampler_desc_from_payload(&SamplerCreatePayload { min_filter: 9, ..base_samp.clone() }).is_err());
+        assert!(build_sampler_desc_from_payload(&SamplerCreatePayload { address_modes: [9, 0, 0], ..base_samp.clone() }).is_err());
+        assert!(build_sampler_desc_from_payload(&SamplerCreatePayload { mip_filter: 9, ..base_samp.clone() }).is_err());
+        assert!(build_sampler_desc_from_payload(&SamplerCreatePayload { compare_enable: 1, ..base_samp.clone() }).is_err());
+        assert!(build_sampler_desc_from_payload(&SamplerCreatePayload { max_anisotropy: 4.0, ..base_samp }).is_err());
+
+        // Blit rejects unknown filter, mip != 0, layer != 1
+        let mut blit = vec![0u8; 24 + 80];
+        blit[16..20].copy_from_slice(&2u32.to_le_bytes()); // bad filter
+        blit[20..24].copy_from_slice(&1u32.to_le_bytes());
+        assert!(parse_blit_regions(&blit).is_err());
+        blit[16..20].copy_from_slice(&0u32.to_le_bytes()); // valid filter, but layer_count == 0
+        assert!(parse_blit_regions(&blit).is_err());
+
+        // Missing SPIR-V entry point & mismatched RT stage rejected
+        let spv_rg = {
+            let mut b = Builder::new();
+            b.capability(Capability::Shader);
+            b.capability(Capability::RayTracingKHR);
+            b.extension("SPV_KHR_ray_tracing");
+            b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+            let void_ty = b.type_void();
+            let fn_ty = b.type_function(void_ty, vec![]);
+            let f = b.begin_function(void_ty, None, rspirv::spirv::FunctionControl::NONE, fn_ty).unwrap();
+            let _ = b.begin_block(None).unwrap();
+            b.ret().unwrap();
+            b.end_function().unwrap();
+            b.entry_point(ExecutionModel::RayGenerationKHR, f, "main", &[] as &[Word]);
+            b.module().assemble().into_iter().flat_map(u32::to_le_bytes).collect::<Vec<u8>>()
+        };
+        assert!(compile_spirv_stage_to_gir(&spv_rg, "nonexistent_ep", &[]).is_err());
+        let bad_stage_req = RtPipelineCreatePayload {
+            pipeline_id: ResourceId(1),
+            flags: 0,
+            stages: vec![RtShaderStageDesc {
+                stage: 3, // claims Miss, but SPIR-V is RayGenerationKHR
+                shader_id: ResourceId(2),
+                entry_point: "main".into(),
+                spec_overrides: vec![],
+            }],
+            groups: vec![RtShaderGroupDesc {
+                group_type: 0,
+                general_shader: 0,
+                closest_hit_shader: u32::MAX,
+                any_hit_shader: u32::MAX,
+                intersection_shader: u32::MAX,
+            }],
+            max_ray_recursion_depth: 1,
+            state_blob: vec![],
+        };
+        assert!(PreparedRtPipeline::from_payload(&bad_stage_req, &[spv_rg]).is_err());
+
+        // > 4 blend attachments & TriangleFan rejected
+        let dummy_vs = atrium_gir::Function {
+            name: "vs".into(),
+            stage: Stage::Vertex,
+            local_size: [1, 1, 1],
+            inputs: vec![],
+            outputs: vec![],
+            types: vec![],
+            privates: vec![],
+            buffers: vec![],
+            push_bytes: 0,
+            workgroup_bytes: 0,
+            body: atrium_gir::Region::default(),
+        };
+        let dummy_fs = atrium_gir::Function {
+            name: "fs".into(),
+            stage: Stage::Fragment,
+            ..dummy_vs.clone()
+        };
+        let dummy_bin = Binary {
+            code: vec![0xBF810000],
+            abi: Abi::for_function(&dummy_fs),
+            vgprs: 1,
+            sgprs: 2,
+            local_size: [1, 1, 1],
+            lds_bytes: 0,
+            scratch_dwords: 0,
+            vs_params: vec![],
+            ps_inputs: vec![],
+            ps_input_ena: 0,
+            exports: vec![],
+        };
+        let mut bad_blend = Tier2PipelineStateBlob::default();
+        bad_blend.blend = Some(Tier2BlendState::default());
+        bad_blend.blend_extra = vec![Tier2BlendState::default(); 4]; // total = 5 > 4
+        assert!(build_graphics_pipeline_state(0x1000, 0x2000, &dummy_bin, &dummy_bin, &dummy_fs, &bad_blend).is_err());
+
+        let mut bad_topo = Tier2PipelineStateBlob::default();
+        bad_topo.topology = Tier2PrimitiveTopology::TriangleFan;
+        assert!(build_graphics_pipeline_state(0x1000, 0x2000, &dummy_bin, &dummy_bin, &dummy_fs, &bad_topo).is_err());
+
+        // ClearAttachments negative rect clipping
+        assert_eq!(clip_clear_rect(-3, -2, 5, 6, 10, 10), Some((0, 0, 2, 4)));
+        assert_eq!(clip_clear_rect(-10, 0, 5, 5, 10, 10), None);
+
+        // Draw vertex buffer bounds (stride == 0 OOB attr + per-instance OOB)
+        let stride0_attr = vec![vertex_fetch::VertexAttribute {
+            location: 0,
+            binding: 0,
+            format: vertex_fetch::FORMAT_R32G32B32_SFLOAT,
+            offset: 16,
+            stride: 0,
+            per_instance: false,
+        }];
+        let mut bound_vbs = HashMap::new();
+        bound_vbs.insert(0u32, (0x1000_0000, 16u64)); // only 16 bytes, attr needs 16 + 12 = 28!
+        assert!(validate_draw_vertex_bounds(
+            &stride0_attr,
+            &[0],
+            &bound_vbs,
+            0,
+            3,
+            0,
+            1,
+            false,
+            0
+        )
+        .is_err());
+
+        let inst_attr = vec![vertex_fetch::VertexAttribute {
+            location: 0,
+            binding: 0,
+            format: vertex_fetch::FORMAT_R32G32B32_SFLOAT,
+            offset: 0,
+            stride: 16,
+            per_instance: true,
+        }];
+        assert!(validate_draw_vertex_bounds(
+            &inst_attr,
+            &[0],
+            &bound_vbs,
+            0,
+            3,
+            1,
+            2,
+            false,
+            0
         )
         .is_err());
     }

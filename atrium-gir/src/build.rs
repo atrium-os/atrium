@@ -46,6 +46,16 @@ enum Val {
     /// A vertex shader's built-in output block (`gl_PerVertex`, laid out
     /// at the frontend's canonical offsets) or a lone `gl_Position`.
     Block,
+    /// Image binding `(set, binding)`.
+    Image(u32, u32),
+    /// Sampler binding `(set, binding)`.
+    Sampler(u32, u32),
+    /// Combined image + sampler `(image, sampler)`.
+    SampledImage((u32, u32), (u32, u32)),
+    /// Acceleration structure binding `(set, binding)`.
+    Accel(u32, u32),
+    /// Ray query slot index.
+    RayQuery(u32),
 }
 
 struct Builder<'a> {
@@ -79,11 +89,26 @@ struct Builder<'a> {
     /// Private variables of the built-in block's members:
     /// (Position, PointSize).
     block_vars: Option<(u32, u32)>,
+    /// Assigned ray-payload, hit-attribute, callable-data, and ray-query slots.
+    ray_payloads: HashMap<spv::ValueId, u32>,
+    hit_attrs: HashMap<spv::ValueId, u32>,
+    callable_data: HashMap<spv::ValueId, u32>,
+    ray_queries: u32,
 }
 
 fn terminator(b: &spv::Block) -> Option<&spv::Op> {
     b.insts.last().map(|i| &i.op).filter(|op| {
-        matches!(op, spv::Op::Branch(_) | spv::Op::BranchCond { .. } | spv::Op::Switch { .. } | spv::Op::Return | spv::Op::ReturnValue(_) | spv::Op::Discard)
+        matches!(
+            op,
+            spv::Op::Branch(_)
+                | spv::Op::BranchCond { .. }
+                | spv::Op::Switch { .. }
+                | spv::Op::Return
+                | spv::Op::ReturnValue(_)
+                | spv::Op::Discard
+                | spv::Op::IgnoreIntersection
+                | spv::Op::TerminateRay
+        )
     })
 }
 
@@ -123,6 +148,9 @@ impl<'a> Builder<'a> {
     // ── CFG analysis ────────────────────────────────────────────
 
     fn analyse(&mut self) -> Result<(), BuildError> {
+        if self.f.blocks.is_empty() {
+            return malformed("function has no blocks");
+        }
         for (id, b) in &self.f.blocks {
             self.succ.insert(*id, successors(b));
         }
@@ -307,17 +335,87 @@ impl<'a> Builder<'a> {
     fn val(&self, v: &spv::Value) -> Result<ValueId, BuildError> {
         match self.vals.get(&v.id) {
             Some(Val::V(x)) => Ok(*x),
-            Some(Val::Ptr(..) | Val::Block | Val::Mat4(_)) => unsup(format!("non-scalar value {:?} used as data", v.id)),
+            Some(Val::Ptr(..) | Val::Block | Val::Mat4(_) | Val::Image(..) | Val::Sampler(..) | Val::SampledImage(..) | Val::Accel(..) | Val::RayQuery(_)) => {
+                unsup(format!("non-scalar value {:?} used as data", v.id))
+            }
             None => malformed(format!("value {:?} used before definition", v.id)),
         }
     }
 
     fn ptr(&mut self, v: &spv::Value) -> Result<(Space, ValueId), BuildError> {
-        match self.vals.get(&v.id).copied().or_else(|| self.lone_output(v)) {
-            Some(Val::Ptr(s, o)) => Ok((s, o)),
-            Some(Val::Block) => self.block_member(0),
-            _ => unsup(format!("value {:?} is not a known pointer", v.id)),
+        if let Some(val) = self.vals.get(&v.id).copied().or_else(|| self.lone_output(v)) {
+            return match val {
+                Val::Ptr(s, o) => Ok((s, o)),
+                Val::Block => self.block_member(0),
+                _ => unsup(format!("value {:?} is not a known pointer", v.id)),
+            };
         }
+        if let spv::Type::Pointer(sc, _) = &v.ty {
+            let z = self.konst(0, Ty::I32);
+            let space = match sc {
+                spv::StorageClass::RayPayload => {
+                    let next = self.ray_payloads.len() as u32;
+                    let slot = *self.ray_payloads.entry(v.id).or_insert(next);
+                    Space::RayPayload(slot)
+                }
+                spv::StorageClass::HitAttribute => {
+                    let next = self.hit_attrs.len() as u32;
+                    let slot = *self.hit_attrs.entry(v.id).or_insert(next);
+                    Space::HitAttribute(slot)
+                }
+                spv::StorageClass::CallableData => {
+                    let next = self.callable_data.len() as u32;
+                    let slot = *self.callable_data.entry(v.id).or_insert(next);
+                    Space::CallableData(slot)
+                }
+                spv::StorageClass::ShaderRecordBuffer => Space::ShaderRecordBuffer,
+                _ => return unsup(format!("value {:?} is not a known pointer", v.id)),
+            };
+            self.vals.insert(v.id, Val::Ptr(space, z));
+            return Ok((space, z));
+        }
+        unsup(format!("value {:?} is not a known pointer", v.id))
+    }
+
+    fn image_handle(&self, v: &spv::Value) -> Result<(u32, u32), BuildError> {
+        match self.vals.get(&v.id) {
+            Some(Val::Image(s, b)) | Some(Val::SampledImage((s, b), _)) => Ok((*s, *b)),
+            _ => malformed(format!("value {:?} is not an image handle", v.id)),
+        }
+    }
+
+    fn sampled_image_handle(&self, v: &spv::Value) -> Result<((u32, u32), (u32, u32)), BuildError> {
+        match self.vals.get(&v.id) {
+            Some(Val::SampledImage(i, s)) => Ok((*i, *s)),
+            _ => malformed(format!("value {:?} is not a sampled image", v.id)),
+        }
+    }
+
+    fn sampler_handle(&self, v: &spv::Value) -> Result<(u32, u32), BuildError> {
+        match self.vals.get(&v.id) {
+            Some(Val::Sampler(s, b)) => Ok((*s, *b)),
+            _ => malformed(format!("value {:?} is not a sampler handle", v.id)),
+        }
+    }
+
+    fn accel_handle(&self, v: &spv::Value) -> Result<(u32, u32), BuildError> {
+        match self.vals.get(&v.id) {
+            Some(Val::Accel(s, b)) => Ok((*s, *b)),
+            _ => malformed(format!("value {:?} is not an acceleration structure handle", v.id)),
+        }
+    }
+
+    fn ray_query_slot(&mut self, v: &spv::Value) -> Result<u32, BuildError> {
+        if let Some(Val::RayQuery(q)) = self.vals.get(&v.id) {
+            return Ok(*q);
+        }
+        if matches!(&v.ty, spv::Type::Pointer(_, inner) if matches!(**inner, spv::Type::RayQuery)) {
+            let q = self.ray_queries;
+            self.ray_queries += 1;
+            self.vals.insert(v.id, Val::RayQuery(q));
+            return Ok(q);
+        }
+        malformed(format!("value {:?} is not a ray query", v.id))
     }
 
     /// An output variable with neither a location nor another role, in a
@@ -381,7 +479,14 @@ impl<'a> Builder<'a> {
             Some(v)
                 if !matches!(
                     v.ty,
-                    spv::Type::Pointer(..) | spv::Type::Void | spv::Type::Mat4(..)
+                    spv::Type::Pointer(..)
+                        | spv::Type::Void
+                        | spv::Type::Mat4(..)
+                        | spv::Type::Image(..)
+                        | spv::Type::Sampler
+                        | spv::Type::SampledImage(..)
+                        | spv::Type::AccelerationStructure
+                        | spv::Type::RayQuery
                 ) =>
             {
                 Some(map_ty(&v.ty)?)
@@ -710,6 +815,19 @@ impl<'a> Builder<'a> {
                     spv::BuiltinKind::FragCoord => (Builtin::FragCoord, Ty::V(Scalar::F32, 4)),
                     spv::BuiltinKind::FrontFacing => (Builtin::FrontFacing, Ty::I32),
                     spv::BuiltinKind::PrimitiveId => (Builtin::PrimitiveId, Ty::I32),
+                    spv::BuiltinKind::LaunchId => (Builtin::LaunchId, Ty::V(Scalar::I32, 3)),
+                    spv::BuiltinKind::LaunchSize => (Builtin::LaunchSize, Ty::V(Scalar::I32, 3)),
+                    spv::BuiltinKind::WorldRayOrigin => (Builtin::WorldRayOrigin, Ty::V(Scalar::F32, 3)),
+                    spv::BuiltinKind::WorldRayDirection => (Builtin::WorldRayDirection, Ty::V(Scalar::F32, 3)),
+                    spv::BuiltinKind::ObjectRayOrigin => (Builtin::ObjectRayOrigin, Ty::V(Scalar::F32, 3)),
+                    spv::BuiltinKind::ObjectRayDirection => (Builtin::ObjectRayDirection, Ty::V(Scalar::F32, 3)),
+                    spv::BuiltinKind::RayTmin => (Builtin::RayTmin, Ty::F32),
+                    spv::BuiltinKind::RayTmax => (Builtin::RayTmax, Ty::F32),
+                    spv::BuiltinKind::InstanceCustomIndex => (Builtin::InstanceCustomIndex, Ty::I32),
+                    spv::BuiltinKind::InstanceId => (Builtin::InstanceId, Ty::I32),
+                    spv::BuiltinKind::HitKind => (Builtin::HitKind, Ty::I32),
+                    spv::BuiltinKind::IncomingRayFlags => (Builtin::IncomingRayFlags, Ty::I32),
+                    spv::BuiltinKind::RayGeometryIndex => (Builtin::RayGeometryIndex, Ty::I32),
                     other => return unsup(format!("builtin {other:?}")),
                 };
                 Val::V(self.emit(r, t, Op::Builtin(b)))
@@ -741,9 +859,19 @@ impl<'a> Builder<'a> {
                 Val::Ptr(s, self.emit(r, Ty::I32, Op::Bin(BinOp::IAdd, o, m)))
             }
             S::LocalAlloc { bytes, .. } => {
-                self.out.privates.push(*bytes);
-                let z = self.konst(0, Ty::I32);
-                Val::Ptr(Space::Private(self.out.privates.len() as u32 - 1), z)
+                if matches!(
+                    inst.result.as_ref().map(|v| &v.ty),
+                    Some(spv::Type::Pointer(spv::StorageClass::Function | spv::StorageClass::Private, inner))
+                        if matches!(**inner, spv::Type::RayQuery)
+                ) {
+                    let q = self.ray_queries;
+                    self.ray_queries += 1;
+                    Val::RayQuery(q)
+                } else {
+                    self.out.privates.push(*bytes);
+                    let z = self.konst(0, Ty::I32);
+                    Val::Ptr(Space::Private(self.out.privates.len() as u32 - 1), z)
+                }
             }
             S::Load(p) | S::AtomicLoad(p) => {
                 let (s, o) = self.ptr(p)?;
@@ -801,6 +929,162 @@ impl<'a> Builder<'a> {
                 return Ok(());
             }
             S::Subgroup { op, args } => Val::V(self.subgroup(r, *op, args, rt()?)?),
+            S::Demote => {
+                Self::emit_void(r, Op::Demote);
+                return Ok(());
+            }
+            S::Derivative { value, axis, .. } => {
+                let x = self.val(value)?;
+                let op = match axis {
+                    0 => DerivOp::DPdx,
+                    1 => DerivOp::DPdy,
+                    _ => DerivOp::Fwidth,
+                };
+                Val::V(self.emit(r, Ty::F32, Op::Deriv(op, x)))
+            }
+            S::ImageHandle { set, binding } => {
+                match inst.result.as_ref().map(|v| &v.ty) {
+                    Some(spv::Type::Image(_)) => Val::Image(*set, *binding),
+                    Some(spv::Type::Sampler) => Val::Sampler(*set, *binding),
+                    Some(spv::Type::SampledImage(_)) => Val::SampledImage((*set, *binding), (*set, *binding)),
+                    other => return malformed(format!("ImageHandle with non-image type {other:?}")),
+                }
+            }
+            S::CombineSampledImage { image, sampler } => {
+                let i = self.image_handle(image)?;
+                let s = self.sampler_handle(sampler)?;
+                Val::SampledImage(i, s)
+            }
+            S::ImageSampleImplicitLod { sampled_image, coord } => {
+                let (image, sampler) = self.sampled_image_handle(sampled_image)?;
+                let c = self.val(coord)?;
+                Val::V(self.emit(r, rt()?, Op::ImageSample { image, sampler, coord: c }))
+            }
+            S::ImageSampleExplicitLod { sampled_image, coord, lod } => {
+                let (image, sampler) = self.sampled_image_handle(sampled_image)?;
+                let c = self.val(coord)?;
+                let l = self.val(lod)?;
+                Val::V(self.emit(r, rt()?, Op::ImageSampleLod { image, sampler, coord: c, lod: l }))
+            }
+            S::ImageRead { image, coord } => {
+                let image = self.image_handle(image)?;
+                let c = self.val(coord)?;
+                Val::V(self.emit(r, rt()?, Op::ImageLoad { image, coord: c, lod: None }))
+            }
+            S::ImageReadLod { image, coord, lod } | S::ImageFetch { image, coord, lod: Some(lod) } => {
+                let image = self.image_handle(image)?;
+                let c = self.val(coord)?;
+                let l = self.val(lod)?;
+                Val::V(self.emit(r, rt()?, Op::ImageLoad { image, coord: c, lod: Some(l) }))
+            }
+            S::ImageFetch { image, coord, lod: None } => {
+                let image = self.image_handle(image)?;
+                let c = self.val(coord)?;
+                Val::V(self.emit(r, rt()?, Op::ImageLoad { image, coord: c, lod: None }))
+            }
+            S::ImageWrite { image, coord, texel } => {
+                let image = self.image_handle(image)?;
+                let c = self.val(coord)?;
+                let t = self.val(texel)?;
+                Self::emit_void(r, Op::ImageStore { image, coord: c, texel: t });
+                return Ok(());
+            }
+            S::ImageQuerySize(image) => {
+                let image = self.image_handle(image)?;
+                Val::V(self.emit(r, rt()?, Op::ImageQuerySize { image, lod: None }))
+            }
+            S::SampledImageQuerySizeLod { image, lod } => {
+                let image = self.image_handle(image)?;
+                let l = self.val(lod)?;
+                Val::V(self.emit(r, rt()?, Op::ImageQuerySize { image, lod: Some(l) }))
+            }
+            S::AccelStructHandle { set, binding } => Val::Accel(*set, *binding),
+            S::RayQueryInitialize { ray_query, accel_struct, ray_flags, cull_mask, origin, t_min, direction, t_max } => {
+                let rq = self.ray_query_slot(ray_query)?;
+                let accel = self.accel_handle(accel_struct)?;
+                let ray_flags = self.val(ray_flags)?;
+                let cull_mask = self.val(cull_mask)?;
+                let origin = self.val(origin)?;
+                let t_min = self.val(t_min)?;
+                let direction = self.val(direction)?;
+                let t_max = self.val(t_max)?;
+                Self::emit_void(r, Op::RayQueryInitialize { rq, accel, ray_flags, cull_mask, origin, t_min, direction, t_max });
+                return Ok(());
+            }
+            S::RayQueryProceed(ray_query) => {
+                let rq = self.ray_query_slot(ray_query)?;
+                Val::V(self.emit(r, Ty::BOOL, Op::RayQueryProceed(rq)))
+            }
+            S::RayQueryTerminate(ray_query) => {
+                let rq = self.ray_query_slot(ray_query)?;
+                Self::emit_void(r, Op::RayQueryTerminate(rq));
+                return Ok(());
+            }
+            S::RayQueryGenerateIntersection { ray_query, hit_t } => {
+                let rq = self.ray_query_slot(ray_query)?;
+                let hit_t = self.val(hit_t)?;
+                Self::emit_void(r, Op::RayQueryGenerateIntersection { rq, hit_t });
+                return Ok(());
+            }
+            S::RayQueryConfirmIntersection(ray_query) => {
+                let rq = self.ray_query_slot(ray_query)?;
+                Self::emit_void(r, Op::RayQueryConfirmIntersection(rq));
+                return Ok(());
+            }
+            S::RayQueryGet { ray_query, query, committed } => {
+                use spv::RayQueryKind as SK;
+                let rq = self.ray_query_slot(ray_query)?;
+                let field = match query {
+                    SK::IntersectionType => RayQueryField::IntersectionType,
+                    SK::T => RayQueryField::T,
+                    SK::InstanceCustomIndex => RayQueryField::InstanceCustomIndex,
+                    SK::InstanceId => RayQueryField::InstanceId,
+                    SK::InstanceSbtOffset => RayQueryField::InstanceSbtOffset,
+                    SK::GeometryIndex => RayQueryField::GeometryIndex,
+                    SK::PrimitiveIndex => RayQueryField::PrimitiveIndex,
+                    SK::Barycentrics => RayQueryField::Barycentrics,
+                    SK::FrontFace => RayQueryField::FrontFace,
+                    SK::CandidateAabbOpaque => RayQueryField::CandidateAabbOpaque,
+                    SK::WorldRayOrigin => RayQueryField::WorldRayOrigin,
+                    SK::WorldRayDirection => RayQueryField::WorldRayDirection,
+                    SK::RayTMin => RayQueryField::RayTMin,
+                    SK::RayFlags => RayQueryField::RayFlags,
+                    SK::ObjectRayOrigin => RayQueryField::ObjectRayOrigin,
+                    SK::ObjectRayDirection => RayQueryField::ObjectRayDirection,
+                };
+                let committed = committed.as_ref().map(|c| self.val(c)).transpose()?;
+                Val::V(self.emit(r, rt()?, Op::RayQueryGet { rq, field, committed }))
+            }
+            S::TraceRay { accel_struct, ray_flags, cull_mask, sbt_offset, sbt_stride, miss_index, origin, t_min, direction, t_max, payload } => {
+                let accel = self.accel_handle(accel_struct)?;
+                let ray_flags = self.val(ray_flags)?;
+                let cull_mask = self.val(cull_mask)?;
+                let sbt_offset = self.val(sbt_offset)?;
+                let sbt_stride = self.val(sbt_stride)?;
+                let miss_index = self.val(miss_index)?;
+                let origin = self.val(origin)?;
+                let t_min = self.val(t_min)?;
+                let direction = self.val(direction)?;
+                let t_max = self.val(t_max)?;
+                let (Space::RayPayload(slot), _) = self.ptr(payload)? else {
+                    return malformed("TraceRay payload must be RayPayload storage class");
+                };
+                Self::emit_void(r, Op::TraceRay { accel, ray_flags, cull_mask, sbt_offset, sbt_stride, miss_index, origin, t_min, direction, t_max, payload: slot });
+                return Ok(());
+            }
+            S::ReportIntersection { hit_t, hit_kind } => {
+                let hit_t = self.val(hit_t)?;
+                let hit_kind = self.val(hit_kind)?;
+                Val::V(self.emit(r, Ty::BOOL, Op::ReportIntersection { hit_t, hit_kind }))
+            }
+            S::ExecuteCallable { sbt_index, callable_data } => {
+                let sbt_index = self.val(sbt_index)?;
+                let (Space::CallableData(slot), _) = self.ptr(callable_data)? else {
+                    return malformed("ExecuteCallable data must be CallableData storage class");
+                };
+                Self::emit_void(r, Op::ExecuteCallable { sbt_index, callable_data: slot });
+                return Ok(());
+            }
             S::Phi(_) => {
                 let res = inst.result.as_ref().unwrap();
                 let var = self.phi_var[&res.id];
@@ -998,6 +1282,18 @@ impl<'a> Builder<'a> {
                     Self::emit_void(&mut r, Op::Return);
                     break;
                 }
+                Some(spv::Op::Discard) => {
+                    Self::emit_void(&mut r, Op::Discard);
+                    break;
+                }
+                Some(spv::Op::IgnoreIntersection) => {
+                    Self::emit_void(&mut r, Op::IgnoreIntersection);
+                    break;
+                }
+                Some(spv::Op::TerminateRay) => {
+                    Self::emit_void(&mut r, Op::TerminateRay);
+                    break;
+                }
                 Some(spv::Op::Branch(t)) => cur = t,
                 Some(spv::Op::BranchCond { cond, t_block, f_block }) => {
                     let c = self.val(&cond)?;
@@ -1103,6 +1399,12 @@ pub fn build(m: &spv::Module, entry: usize) -> Result<Function, BuildError> {
         spv::ShaderStage::Compute => Stage::Compute,
         spv::ShaderStage::Vertex => Stage::Vertex,
         spv::ShaderStage::Fragment => Stage::Fragment,
+        spv::ShaderStage::RayGeneration => Stage::RayGeneration,
+        spv::ShaderStage::ClosestHit => Stage::ClosestHit,
+        spv::ShaderStage::Miss => Stage::Miss,
+        spv::ShaderStage::AnyHit => Stage::AnyHit,
+        spv::ShaderStage::Intersection => Stage::Intersection,
+        spv::ShaderStage::Callable => Stage::Callable,
     };
     let f = &m.functions[ep.function_index];
     let (x, y, z) = f.local_size.unwrap_or((1, 1, 1));
@@ -1134,9 +1436,13 @@ pub fn build(m: &spv::Module, entry: usize) -> Result<Function, BuildError> {
         dup_ok: HashSet::new(),
         out_vars: vec![],
         block_vars: None,
+        ray_payloads: HashMap::new(),
+        hit_attrs: HashMap::new(),
+        callable_data: HashMap::new(),
+        ray_queries: 0,
     };
     b.analyse()?;
-    if stage != Stage::Compute {
+    if matches!(stage, Stage::Vertex | Stage::Fragment) {
         b.stage_io(m)?;
     }
 
@@ -1194,7 +1500,17 @@ pub fn build(m: &spv::Module, entry: usize) -> Result<Function, BuildError> {
     let loops: Vec<LoopInfo> = b.loops.values().cloned().collect();
     for (v, ub) in uses {
         let Some((db, ty)) = def_block.get(&v).cloned() else { continue };
-        if matches!(ty, spv::Type::Pointer(..) | spv::Type::Void) || b.escape.contains_key(&v) {
+        if matches!(
+            ty,
+            spv::Type::Pointer(..)
+                | spv::Type::Void
+                | spv::Type::Image(..)
+                | spv::Type::Sampler
+                | spv::Type::SampledImage(..)
+                | spv::Type::AccelerationStructure
+                | spv::Type::RayQuery
+        ) || b.escape.contains_key(&v)
+        {
             continue;
         }
         if loops.iter().any(|l| l.body.contains(&db) && !l.body.contains(&ub)) {

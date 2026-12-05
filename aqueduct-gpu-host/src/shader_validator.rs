@@ -66,21 +66,24 @@ pub const MAX_MODULE_BYTES: usize = 16 * 1024 * 1024;
 /// the full spec; everything else parses but isn't inspected.
 #[allow(missing_docs)]
 mod op {
-    pub const OP_CAPABILITY:   u16 = 17;
-    pub const OP_EXTENSION:    u16 = 10;
-    pub const OP_ENTRY_POINT:  u16 = 15;
-    pub const OP_TYPE_POINTER: u16 = 32;
-    pub const OP_LOOP_MERGE:   u16 = 246;
-    pub const OP_FUNCTION:     u16 = 54;
-    pub const OP_VARIABLE:     u16 = 59;
-    pub const OP_DECORATE:     u16 = 71;
+    pub const OP_CAPABILITY:           u16 = 17;
+    pub const OP_EXTENSION:            u16 = 10;
+    pub const OP_MEMORY_MODEL:         u16 = 14;
+    pub const OP_ENTRY_POINT:          u16 = 15;
+    pub const OP_EXECUTION_MODE:       u16 = 16;
+    pub const OP_TYPE_POINTER:         u16 = 32;
+    pub const OP_TYPE_FORWARD_POINTER: u16 = 39;
+    pub const OP_LOOP_MERGE:           u16 = 246;
+    pub const OP_FUNCTION:             u16 = 54;
+    pub const OP_VARIABLE:             u16 = 59;
+    pub const OP_DECORATE:             u16 = 71;
 }
 
 /// SPIR-V `ExecutionModel` codes (spec §3.3) → required capability.
 /// Returns the capability code an entry point with this model
 /// must declare. `None` for models Atrium doesn't honour (e.g.
 /// Kernel — OpenCL-style, outside our Vulkan-shaped sandbox).
-fn required_capability_for_model(model: u32) -> Option<u32> {
+fn required_capability_for_model(model: u32, allow_rt_pipeline: bool) -> Option<u32> {
     match model {
         0 => Some(1), // Vertex                   → Shader (1)
         1 => Some(3), // TessellationControl      → Tessellation (3)
@@ -88,6 +91,7 @@ fn required_capability_for_model(model: u32) -> Option<u32> {
         3 => Some(2), // Geometry                 → Geometry (2)
         4 => Some(1), // Fragment                 → Shader (1)
         5 => Some(1), // GLCompute                → Shader (1)
+        5313..=5318 if allow_rt_pipeline => Some(4479), // RayTracingKHR stages
         // 6 Kernel — explicitly NOT honoured. Returning None makes
         // the cross-check reject any module declaring it.
         _ => None,
@@ -104,6 +108,12 @@ fn execution_model_name(model: u32) -> &'static str {
         4 => "Fragment",
         5 => "GLCompute",
         6 => "Kernel",
+        5313 => "RayGenerationKHR",
+        5314 => "IntersectionKHR",
+        5315 => "AnyHitKHR",
+        5316 => "ClosestHitKHR",
+        5317 => "MissKHR",
+        5318 => "CallableKHR",
         _ => "<unknown>",
     }
 }
@@ -165,6 +175,16 @@ pub const MAX_LOOPS_PER_MODULE: usize = 64;
 /// pathological it shouldn't pass review anyway.
 pub const MAX_FUNCTIONS_PER_MODULE: usize = 1024;
 
+/// Maximum workgroup dimensions and total invocations (Vulkan guaranteed
+/// limits / RDNA4 hardware 10-bit local IDs and max 1024 threads/workgroup).
+pub const MAX_WORKGROUP_SIZE_X: u32 = 1024;
+/// Maximum workgroup Y dimension.
+pub const MAX_WORKGROUP_SIZE_Y: u32 = 1024;
+/// Maximum workgroup Z dimension.
+pub const MAX_WORKGROUP_SIZE_Z: u32 = 64;
+/// Maximum total invocations (`x * y * z`) per workgroup.
+pub const MAX_WORKGROUP_INVOCATIONS: u32 = 1024;
+
 /// Maximum value accepted in an `OpLoopMerge` `MaxIterations`
 /// literal. Loops promising more iterations than this are rejected
 /// at validate-time; the GPU timeout would catch them anyway, but
@@ -173,6 +193,19 @@ pub const MAX_FUNCTIONS_PER_MODULE: usize = 1024;
 /// 1<<24 = 16,777,216 — generous for any legitimate compute kernel,
 /// tight enough to prevent "max u32" annotations slipping through.
 pub const MAX_LOOP_ITERATIONS: u32 = 1 << 24;
+
+/// Policy options controlling optional SPIR-V capabilities and extensions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ValidatorOptions {
+    /// Permit `SPV_KHR_ray_tracing` (`RayTracingKHR` capability and RT pipeline stages).
+    pub allow_rt_pipeline: bool,
+    /// Permit `SPV_KHR_ray_query` (`RayQueryKHR` capability).
+    pub allow_ray_query: bool,
+    /// Permit buffer-device-address (`PhysicalStorageBufferAddresses`,
+    /// `SPV_KHR_physical_storage_buffer`, `PhysicalStorageBuffer64`, and
+    /// `PhysicalStorageBuffer` storage class).
+    pub allow_bda: bool,
+}
 
 
 /// Validator verdict.
@@ -307,6 +340,29 @@ pub enum ValidatorError {
         /// Human-readable name.
         model_name: &'static str,
     },
+    /// `OpMemoryModel` declared a forbidden addressing or memory model
+    /// (e.g. `Physical32`, `Physical64`, `OpenCL`, or unpermitted
+    /// `PhysicalStorageBuffer64`).
+    ForbiddenMemoryModel {
+        /// Addressing model code.
+        addressing_model: u32,
+        /// Memory model code.
+        memory_model: u32,
+        /// Human-readable reason.
+        why: &'static str,
+    },
+    /// `OpExecutionMode ... LocalSize` exceeds workgroup bounds or has a
+    /// zero dimension.
+    WorkgroupSizeExceedsLimit {
+        /// LocalSize X.
+        x: u32,
+        /// LocalSize Y.
+        y: u32,
+        /// LocalSize Z.
+        z: u32,
+        /// Maximum total invocations allowed.
+        max_invocations: u32,
+    },
 }
 
 impl fmt::Display for ValidatorError {
@@ -362,6 +418,13 @@ impl fmt::Display for ValidatorError {
             ValidatorError::ForbiddenExecutionModel { execution_model, model_name } =>
                 write!(f, "OpEntryPoint declared forbidden execution model \
                           {model_name} ({execution_model})"),
+            ValidatorError::ForbiddenMemoryModel { addressing_model, memory_model, why } =>
+                write!(f, "forbidden SPIR-V memory model (addressing={addressing_model}, \
+                          memory={memory_model}): {why}"),
+            ValidatorError::WorkgroupSizeExceedsLimit { x, y, z, max_invocations } =>
+                write!(f, "workgroup LocalSize ({x}, {y}, {z}) invalid or exceeds limit \
+                          (max ({MAX_WORKGROUP_SIZE_X}, {MAX_WORKGROUP_SIZE_Y}, {MAX_WORKGROUP_SIZE_Z}), \
+                          invocations <= {max_invocations})"),
         }
     }
 }
@@ -379,49 +442,80 @@ pub const MAX_SUPPORTED_VERSION: u32 = 0x0001_0600; // 1.6
 /// allows everything else, with the explicit assumption that
 /// spirv-val will catch the long tail when we link it in
 /// Phase 2.4.
+/// Explicitly named SPIR-V Capability codes with documented sandbox-escape
+/// reasons. Any capability not on [`is_allowed_capability`] is also rejected
+/// via an explicit allowlist aligned with `atrium-spv-frontend`.
 fn forbidden_capabilities() -> &'static [(u32, &'static str)] {
+    use rspirv::spirv::Capability as C;
     &[
-        // PhysicalStorageBufferAddresses (5347) — VK_KHR_buffer_device_address.
-        // Sandbox §11: raw GPU pointers bypass descriptor-bounded
-        // isolation. Explicitly forbidden by Atrium policy.
-        (5347, "buffer-device-address (PhysicalStorageBufferAddresses) \
-                bypasses descriptor-bounded isolation"),
-
-        // RayTracingKHR (4479) — full ray-tracing PIPELINE support (raygen/
-        // closest-hit/miss stages + shader binding table). Still deferred: the
-        // SBT and the extra pipeline stages are a much larger surface than the
-        // wire's closed vocabulary exposes.
-        (4479, "ray-tracing-pipeline capability not supported by aqueduct-gpu wire"),
-        // RayQueryKHR (4477) — inline ray-tracing in a compute shader. ALLOWED:
-        // the acceleration structure is a descriptor-bound resource (VK_DESCRIPTOR
-        // _TYPE_ACCELERATION_STRUCTURE_KHR), traversal is fixed-function HW, and
-        // the shader only sees committed-hit scalars (t, primitiveIndex,
-        // instanceId, barycentrics) — no raw device pointers, so it stays inside
-        // the descriptor-bounded model. (buffer-device-address / 5347 remains
-        // forbidden; ray_query does not require it in-shader.)
-        // RayTracingNV (5340) — vendor extension predecessor.
-        (5340, "ray-tracing-NV vendor extension not supported"),
-
-        // MeshShadingNV (5266) / MeshShadingEXT (5283) — bespoke
-        // geometry-amplification path. Functional equivalent
-        // available via compute + indirect draw; the wire's closed
-        // vocabulary doesn't expose mesh-shader-specific stages, so
-        // shaders using these can't be hooked up regardless.
-        (5266, "mesh-shading-NV not supported by aqueduct-gpu wire"),
-        (5283, "mesh-shading-EXT not supported by aqueduct-gpu wire"),
-
-        // CooperativeMatrixNV (5357) / KHR (6022) — tensor cores
-        // exposed via foreign matrix types. Deferred — auditing
-        // bounds-checking story.
-        (5357, "cooperative-matrix-NV deferred"),
-        (6022, "cooperative-matrix-KHR deferred"),
-
-        // Kernel (6) — OpenCL-shaped execution. Atrium's wire is
-        // Vulkan-shaped; kernel-mode entry points and their
-        // associated address spaces are outside the sandbox's
-        // descriptor-bounded model.
-        (6, "Kernel capability (OpenCL-style) not supported by Atrium's Vulkan-shaped sandbox"),
+        (C::PhysicalStorageBufferAddresses as u32,
+         "buffer-device-address (PhysicalStorageBufferAddresses) bypasses descriptor-bounded isolation"),
+        (C::RayTracingKHR as u32,
+         "ray-tracing-pipeline capability not supported by aqueduct-gpu wire"),
+        (C::RayQueryKHR as u32,
+         "ray-query capability not enabled for active backend"),
+        (C::RayTraversalPrimitiveCullingKHR as u32,
+         "ray-traversal primitive culling requires ray tracing or ray query"),
+        (C::RayTracingNV as u32,
+         "ray-tracing-NV vendor extension not supported"),
+        (C::RayTracingMotionBlurNV as u32,
+         "ray-tracing motion blur NV not supported"),
+        (C::RayTracingPositionFetchKHR as u32,
+         "ray-tracing position fetch KHR not supported"),
+        (5300, // DescriptorIndexing (EXT) / ShaderNonUniform
+         "descriptor indexing not supported"),
+        (C::RuntimeDescriptorArray as u32,
+         "runtime descriptor arrays not supported"),
+        (C::Addresses as u32,
+         "Addresses capability (OpenCL physical pointers) not supported"),
+        (C::GenericPointer as u32,
+         "GenericPointer capability not supported"),
+        (C::MeshShadingNV as u32,
+         "mesh-shading-NV not supported by aqueduct-gpu wire"),
+        (C::MeshShadingEXT as u32,
+         "mesh-shading-EXT not supported by aqueduct-gpu wire"),
+        (C::CooperativeMatrixNV as u32,
+         "cooperative-matrix-NV deferred"),
+        (C::CooperativeMatrixKHR as u32,
+         "cooperative-matrix-KHR deferred"),
+        (C::Kernel as u32,
+         "Kernel capability (OpenCL-style) not supported by Atrium's Vulkan-shaped sandbox"),
     ]
+}
+
+fn is_allowed_capability(cap: u32, opts: &ValidatorOptions) -> bool {
+    use rspirv::spirv::Capability as C;
+    if cap == C::Shader as u32
+        || cap == C::Geometry as u32
+        || cap == C::Tessellation as u32
+        || cap == C::ImageQuery as u32
+        || cap == C::DerivativeControl as u32
+        || cap == C::DemoteToHelperInvocation as u32
+        || cap == C::DrawParameters as u32
+        || cap == C::GroupNonUniform as u32
+        || cap == C::GroupNonUniformVote as u32
+        || cap == C::GroupNonUniformArithmetic as u32
+        || cap == C::GroupNonUniformBallot as u32
+        || cap == C::GroupNonUniformShuffle as u32
+        || cap == C::GroupNonUniformShuffleRelative as u32
+        || cap == C::GroupNonUniformClustered as u32
+        || cap == C::GroupNonUniformQuad as u32
+    {
+        return true;
+    }
+    if cap == C::RayQueryKHR as u32 {
+        return opts.allow_ray_query;
+    }
+    if cap == C::RayTracingKHR as u32 {
+        return opts.allow_rt_pipeline;
+    }
+    if cap == C::RayTraversalPrimitiveCullingKHR as u32 {
+        return opts.allow_ray_query || opts.allow_rt_pipeline;
+    }
+    if cap == C::PhysicalStorageBufferAddresses as u32 {
+        return opts.allow_bda;
+    }
+    false
 }
 
 /// Extension strings the validator REJECTS. SPIR-V extensions are
@@ -435,22 +529,53 @@ fn forbidden_extensions() -> &'static [(&'static str, &'static str)] {
          "physical-storage-buffer (EXT) implies buffer-device-address"),
         ("SPV_KHR_ray_tracing",
          "ray-tracing-pipeline extension not supported by aqueduct-gpu wire"),
-        // SPV_KHR_ray_query ALLOWED — see the RayQueryKHR (4477) note above.
+        ("SPV_KHR_ray_query",
+         "ray-query extension not enabled for active backend"),
         ("SPV_NV_ray_tracing",
          "ray-tracing-NV extension not supported"),
+        ("SPV_NV_ray_tracing_motion_blur",
+         "ray-tracing motion blur NV extension not supported"),
+        ("SPV_KHR_ray_tracing_position_fetch",
+         "ray-tracing position fetch KHR extension not supported"),
         ("SPV_NV_mesh_shader",
          "mesh-shader-NV extension not supported by aqueduct-gpu wire"),
         ("SPV_EXT_mesh_shader",
          "mesh-shader-EXT extension not supported by aqueduct-gpu wire"),
+        ("SPV_EXT_descriptor_indexing",
+         "descriptor-indexing extension not supported"),
     ]
 }
 
-/// Validate a SPIR-V module. Returns `Ok(())` if all structural and
-/// policy checks pass; `Err` with a specific diagnostic otherwise.
-///
-/// Caller is responsible for emitting the rejection as
-/// `OP_GPU_VALIDATION_ERR` / failed `ShaderUploadResponse`.
+/// Validate a SPIR-V module with strict default options (no RT pipeline,
+/// no ray query, no buffer-device-address). Returns `Ok(())` if all structural
+/// and policy checks pass; `Err` with a specific diagnostic otherwise.
 pub fn validate_spirv(bytes: &[u8]) -> Result<(), ValidatorError> {
+    validate_spirv_with_options(bytes, &ValidatorOptions::default())
+}
+
+/// Validate a SPIR-V module, optionally permitting `SPV_KHR_ray_tracing`
+/// (`RayTracingKHR` capability and ray-tracing execution models) and
+/// `RayQueryKHR` when the active backend supports RT.
+pub fn validate_spirv_with_rt_pipeline(
+    bytes: &[u8],
+    allow_rt_pipeline: bool,
+) -> Result<(), ValidatorError> {
+    validate_spirv_with_options(
+        bytes,
+        &ValidatorOptions {
+            allow_rt_pipeline,
+            allow_ray_query: allow_rt_pipeline,
+            allow_bda: false,
+        },
+    )
+}
+
+/// Validate a SPIR-V module with explicit [`ValidatorOptions`].
+pub fn validate_spirv_with_options(
+    bytes: &[u8],
+    opts: &ValidatorOptions,
+) -> Result<(), ValidatorError> {
+    let allow_rt_pipeline = opts.allow_rt_pipeline;
     if bytes.len() > MAX_MODULE_BYTES {
         return Err(ValidatorError::TooLong { bytes: bytes.len(), cap: MAX_MODULE_BYTES });
     }
@@ -526,33 +651,51 @@ pub fn validate_spirv(bytes: &[u8]) -> Result<(), ValidatorError> {
         match opcode {
             op::OP_CAPABILITY => {
                 // OpCapability has exactly one operand word.
-                if word_count >= 2 {
-                    let cap = words[idx + 1];
-                    for (forbid, why) in caps {
-                        if cap == *forbid {
-                            return Err(ValidatorError::ForbiddenCapability {
-                                capability: cap, why,
-                            });
-                        }
-                    }
-                    declared_caps.insert(cap);
+                if word_count < 2 {
+                    return Err(ValidatorError::Truncated { word_offset: idx });
                 }
+                let cap = words[idx + 1];
+                if !is_allowed_capability(cap, opts) {
+                    let why = caps
+                        .iter()
+                        .find(|(forbid, _)| *forbid == cap)
+                        .map(|(_, why)| *why)
+                        .unwrap_or("capability not on Atrium shader allowlist");
+                    return Err(ValidatorError::ForbiddenCapability {
+                        capability: cap,
+                        why,
+                    });
+                }
+                declared_caps.insert(cap);
             }
             op::OP_ENTRY_POINT => {
                 // OpEntryPoint layout:
                 //   word 1: execution_model
                 //   word 2: function_id
                 //   word 3+: literal name, then interface ids
-                if word_count >= 3 {
-                    entry_models.push(words[idx + 1]);
+                if word_count < 3 {
+                    return Err(ValidatorError::Truncated { word_offset: idx });
                 }
+                entry_models.push(words[idx + 1]);
             }
             op::OP_EXTENSION => {
+                if word_count < 2 {
+                    return Err(ValidatorError::Truncated { word_offset: idx });
+                }
                 // OpExtension carries a literal string in remaining
                 // words; null-terminated UTF-8 packed little-endian.
                 let name_words = &words[idx + 1..idx + word_count];
                 let name = read_literal_string(name_words);
                 for (forbid, why) in exts {
+                    if opts.allow_rt_pipeline && *forbid == "SPV_KHR_ray_tracing" {
+                        continue;
+                    }
+                    if opts.allow_ray_query && *forbid == "SPV_KHR_ray_query" {
+                        continue;
+                    }
+                    if opts.allow_bda && *forbid == "SPV_KHR_physical_storage_buffer" {
+                        continue;
+                    }
                     if name == *forbid {
                         return Err(ValidatorError::ForbiddenExtension {
                             name, why,
@@ -560,11 +703,89 @@ pub fn validate_spirv(bytes: &[u8]) -> Result<(), ValidatorError> {
                     }
                 }
             }
+            op::OP_MEMORY_MODEL => {
+                // OpMemoryModel layout: addressing_model, memory_model (3 words).
+                if word_count < 3 {
+                    return Err(ValidatorError::Truncated { word_offset: idx });
+                }
+                let addr_model = words[idx + 1];
+                let mem_model = words[idx + 2];
+                use rspirv::spirv::{AddressingModel as AM, MemoryModel as MM};
+                let addr_ok = match addr_model {
+                    x if x == AM::Logical as u32 => true,
+                    x if x == AM::PhysicalStorageBuffer64 as u32 => opts.allow_bda,
+                    _ => false,
+                };
+                if !addr_ok {
+                    return Err(ValidatorError::ForbiddenMemoryModel {
+                        addressing_model: addr_model,
+                        memory_model: mem_model,
+                        why: "forbidden addressing model (Physical64/Physical32 or unpermitted PhysicalStorageBuffer64)",
+                    });
+                }
+                if mem_model == MM::OpenCL as u32 {
+                    return Err(ValidatorError::ForbiddenMemoryModel {
+                        addressing_model: addr_model,
+                        memory_model: mem_model,
+                        why: "OpenCL memory model not supported",
+                    });
+                }
+            }
+            op::OP_EXECUTION_MODE => {
+                // OpExecutionMode layout: entry_point_id, mode, [literals].
+                if word_count < 3 {
+                    return Err(ValidatorError::Truncated { word_offset: idx });
+                }
+                let mode = words[idx + 2];
+                if mode == rspirv::spirv::ExecutionMode::LocalSize as u32 {
+                    if word_count < 6 {
+                        return Err(ValidatorError::Truncated { word_offset: idx });
+                    }
+                    let x = words[idx + 3];
+                    let y = words[idx + 4];
+                    let z = words[idx + 5];
+                    let total = x.checked_mul(y).and_then(|xy| xy.checked_mul(z));
+                    let ok = x > 0
+                        && y > 0
+                        && z > 0
+                        && x <= MAX_WORKGROUP_SIZE_X
+                        && y <= MAX_WORKGROUP_SIZE_Y
+                        && z <= MAX_WORKGROUP_SIZE_Z
+                        && matches!(total, Some(n) if n <= MAX_WORKGROUP_INVOCATIONS);
+                    if !ok {
+                        return Err(ValidatorError::WorkgroupSizeExceedsLimit {
+                            x,
+                            y,
+                            z,
+                            max_invocations: MAX_WORKGROUP_INVOCATIONS,
+                        });
+                    }
+                }
+            }
             op::OP_TYPE_POINTER => {
                 // OpTypePointer layout: result_id, storage_class,
                 // pointed_to_type. word_count = 4.
-                if word_count >= 3 {
-                    let sc = words[idx + 2];
+                if word_count < 3 {
+                    return Err(ValidatorError::Truncated { word_offset: idx });
+                }
+                let sc = words[idx + 2];
+                if !opts.allow_bda {
+                    for (forbid, why) in storage_classes {
+                        if sc == *forbid {
+                            return Err(ValidatorError::ForbiddenStorageClass {
+                                storage_class: sc, why,
+                            });
+                        }
+                    }
+                }
+            }
+            op::OP_TYPE_FORWARD_POINTER => {
+                // OpTypeForwardPointer layout: pointer_type_id, storage_class (3 words).
+                if word_count < 3 {
+                    return Err(ValidatorError::Truncated { word_offset: idx });
+                }
+                let sc = words[idx + 2];
+                if !opts.allow_bda {
                     for (forbid, why) in storage_classes {
                         if sc == *forbid {
                             return Err(ValidatorError::ForbiddenStorageClass {
@@ -587,64 +808,20 @@ pub fn validate_spirv(bytes: &[u8]) -> Result<(), ValidatorError> {
                 //   word 3: loop_control mask
                 //   word 4+: literal operands selected by mask bits,
                 //            in the order they're listed in the spec.
-                //
-                // Per SPIR-V spec §3.23 LoopControl, the bits that
-                // carry a literal operand (lowest first):
-                //   0x008 DependencyLength      → 1 lit  (SPV 1.1+)
-                //   0x010 MinIterations         → 1 lit  (SPV 1.4+)
-                //   0x020 MaxIterations         → 1 lit  (SPV 1.4+)
-                //   0x040 IterationMultiple     → 1 lit  (SPV 1.4+)
-                //   0x080 PeelCount             → 1 lit  (SPV 1.4+)
-                //   0x100 PartialCount          → 1 lit  (SPV 1.4+)
-                //
-                // Bits 0x01 / 0x02 / 0x04 (Unroll, DontUnroll,
-                // DependencyInfinite) are flag-only.
-                //
-                // Validator-strict requires at least one literal-
-                // bearing bit; the toolchain's `annotate` step adds
-                // `MaxIterations` (0x20) when slangc emits none.
-                //
-                // Historical note: prior versions of this validator
-                // mis-encoded the literal-bearing bits one position
-                // off (0x10..0x200 instead of 0x08..0x100). Fixed
-                // 2026-05-12 after inspect surfaced the discrepancy.
                 if word_count < 4 {
                     return Err(ValidatorError::Truncated { word_offset: idx });
                 }
                 let loop_control_mask = words[idx + 3];
 
-                // STRICT MODE (locked 2026-05-12): require at least
-                // one literal-bearing LoopControl bit. Unroll alone
-                // is no longer trusted — the toolchain's annotate
-                // step (aqueduct-gpu-host/src/shader_annotate.rs)
-                // injects a real MaxIterations literal on every loop,
-                // so the validator can demand a literal uniformly.
-                //
-                // Why strict beats the earlier Unroll-permitting
-                // policy:
-                //   - Single-rule trust chain: "every loop has a
-                //     literal bound". No "backend must refuse to
-                //     fallback on Unroll" obligation.
-                //   - The annotate step preserves Unroll in the
-                //     mask, so drivers still unroll [unroll] loops.
-                //     The literal is just additional evidence.
-                //
-                // Bits that carry literals (SPIR-V spec §3.23):
-                //   0x008 DependencyLength
-                //   0x010 MinIterations
-                //   0x020 MaxIterations       <- the one annotate emits
-                //   0x040 IterationMultiple
-                //   0x080 PeelCount
-                //   0x100 PartialCount
-                const LITERAL_BITS: u32 =
-                    0x008 | 0x010 | 0x020 | 0x040 | 0x080 | 0x100;
-                if loop_control_mask & LITERAL_BITS == 0 {
+                // STRICT MODE: require MaxIterations (0x020) bit specifically,
+                // not just any literal-bearing bit like DependencyLength.
+                const MAX_ITERATIONS_BIT: u32 = 0x020;
+                if loop_control_mask & MAX_ITERATIONS_BIT == 0 {
                     return Err(ValidatorError::UnboundedLoop { word_offset: idx });
                 }
 
                 // For each set bit-with-literal, consume one operand
-                // word in mask-bit order. Check that MaxIterations
-                // (if present) doesn't exceed our cap.
+                // word in mask-bit order. Check that literals don't exceed our cap.
                 let mut lit_idx = idx + 4;
                 let lit_end = idx + word_count;
                 let take_lit = |li: &mut usize| -> Option<u32> {
@@ -687,24 +864,26 @@ pub fn validate_spirv(bytes: &[u8]) -> Result<(), ValidatorError> {
             op::OP_VARIABLE => {
                 // OpVariable layout: result_type_id, result_id,
                 // storage_class. word_count >= 4.
-                if word_count >= 4 {
-                    let var_id        = words[idx + 2];
-                    let storage_class = words[idx + 3];
-                    if resource_storage_class(storage_class) {
-                        resource_vars.push((var_id, storage_class));
-                    }
+                if word_count < 4 {
+                    return Err(ValidatorError::Truncated { word_offset: idx });
+                }
+                let var_id        = words[idx + 2];
+                let storage_class = words[idx + 3];
+                if resource_storage_class(storage_class) {
+                    resource_vars.push((var_id, storage_class));
                 }
             }
             op::OP_DECORATE => {
                 // OpDecorate layout: target_id, decoration_code, [literals].
-                if word_count >= 3 {
-                    let target = words[idx + 1];
-                    let deco   = words[idx + 2];
-                    match deco {
-                        decoration::DESCRIPTOR_SET => { has_set.insert(target); }
-                        decoration::BINDING        => { has_binding.insert(target); }
-                        _ => {}
-                    }
+                if word_count < 3 {
+                    return Err(ValidatorError::Truncated { word_offset: idx });
+                }
+                let target = words[idx + 1];
+                let deco   = words[idx + 2];
+                match deco {
+                    decoration::DESCRIPTOR_SET => { has_set.insert(target); }
+                    decoration::BINDING        => { has_binding.insert(target); }
+                    _ => {}
                 }
             }
             _ => {}
@@ -719,7 +898,7 @@ pub fn validate_spirv(bytes: &[u8]) -> Result<(), ValidatorError> {
     // model is rejected outright as not part of Atrium's Vulkan-
     // shaped sandbox.
     for model in &entry_models {
-        match required_capability_for_model(*model) {
+        match required_capability_for_model(*model, allow_rt_pipeline) {
             None => {
                 return Err(ValidatorError::ForbiddenExecutionModel {
                     execution_model: *model,
@@ -1048,12 +1227,138 @@ mod tests {
 
     #[test]
     fn handles_multiple_loop_control_literals_in_order() {
-        // Set DependencyLength (0x008) + MinIterations (0x010), both
-        // with literals. Validator must consume them in spec-bit order.
+        // Set DependencyLength (0x008) + MinIterations (0x010) + MaxIterations (0x020),
+        // all with literals. Validator must consume them in spec-bit order.
         let mut m = minimal_header(0x0001_0000);
-        // operands: merge, continue, mask, dep_len_lit, min_iter_lit, padding
-        push_inst(&mut m, 246, &[1, 2, 0x008 | 0x010, 4, 256, 0]);
+        // operands: merge, continue, mask, dep_len_lit, min_iter_lit, max_iter_lit
+        push_inst(&mut m, 246, &[1, 2, 0x008 | 0x010 | 0x020, 4, 256, 1024]);
         validate_spirv(&m).expect("ordered loop-control literals should parse");
+    }
+
+    #[test]
+    fn rejects_loop_without_max_iterations_despite_other_literals() {
+        // DependencyLength (0x008) or MinIterations (0x010) without MaxIterations (0x020)
+        // must be rejected as UnboundedLoop.
+        for mask in [0x008u32, 0x010u32, 0x008 | 0x010] {
+            let mut m = minimal_header(0x0001_0000);
+            push_inst(&mut m, 246, &[1, 2, mask, 4, 256]);
+            assert!(
+                matches!(validate_spirv(&m), Err(ValidatorError::UnboundedLoop { .. })),
+                "mask {mask:#x} without MaxIterations must fail"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_truncated_inspected_instructions() {
+        // OP_CAPABILITY < 2
+        let mut m = minimal_header(0x0001_0000);
+        push_inst(&mut m, op::OP_CAPABILITY, &[]);
+        assert!(matches!(validate_spirv(&m), Err(ValidatorError::Truncated { .. })));
+
+        // OP_ENTRY_POINT < 3
+        let mut m = minimal_header(0x0001_0000);
+        push_inst(&mut m, op::OP_ENTRY_POINT, &[5]);
+        assert!(matches!(validate_spirv(&m), Err(ValidatorError::Truncated { .. })));
+
+        // OP_TYPE_POINTER < 3
+        let mut m = minimal_header(0x0001_0000);
+        push_inst(&mut m, op::OP_TYPE_POINTER, &[1]);
+        assert!(matches!(validate_spirv(&m), Err(ValidatorError::Truncated { .. })));
+
+        // OP_TYPE_FORWARD_POINTER < 3
+        let mut m = minimal_header(0x0001_0000);
+        push_inst(&mut m, op::OP_TYPE_FORWARD_POINTER, &[1]);
+        assert!(matches!(validate_spirv(&m), Err(ValidatorError::Truncated { .. })));
+
+        // OP_VARIABLE < 4
+        let mut m = minimal_header(0x0001_0000);
+        push_inst(&mut m, op::OP_VARIABLE, &[1, 2]);
+        assert!(matches!(validate_spirv(&m), Err(ValidatorError::Truncated { .. })));
+
+        // OP_DECORATE < 3
+        let mut m = minimal_header(0x0001_0000);
+        push_inst(&mut m, op::OP_DECORATE, &[1]);
+        assert!(matches!(validate_spirv(&m), Err(ValidatorError::Truncated { .. })));
+
+        // OP_MEMORY_MODEL < 3
+        let mut m = minimal_header(0x0001_0000);
+        push_inst(&mut m, op::OP_MEMORY_MODEL, &[0]);
+        assert!(matches!(validate_spirv(&m), Err(ValidatorError::Truncated { .. })));
+    }
+
+    #[test]
+    fn rejects_forbidden_capabilities_and_extensions_and_non_allowlisted() {
+        let m = header_with_extension("SPV_EXT_descriptor_indexing");
+        assert!(matches!(validate_spirv(&m), Err(ValidatorError::ForbiddenExtension { .. })));
+
+        for cap in [
+            5300u32, // DescriptorIndexing
+            5302,    // RuntimeDescriptorArray
+            11,      // Addresses
+            38,      // GenericPointer
+            5341,    // RayTracingMotionBlurNV
+            5336,    // RayTracingPositionFetchKHR
+            rspirv::spirv::Capability::RayQueryKHR as u32, // RayQueryKHR (gated on allow_ray_query)
+            4477,    // legacy 4477
+            9999,    // unknown non-allowlisted capability
+        ] {
+            let m = header_with_capability(cap);
+            assert!(
+                matches!(validate_spirv(&m), Err(ValidatorError::ForbiddenCapability { capability, .. }) if capability == cap),
+                "capability {cap} must be rejected under default options"
+            );
+        }
+
+        // RayQueryKHR passes when allow_ray_query is enabled.
+        let m = header_with_capability(rspirv::spirv::Capability::RayQueryKHR as u32);
+        validate_spirv_with_options(&m, &ValidatorOptions { allow_ray_query: true, ..Default::default() })
+            .expect("RayQueryKHR allowed when allow_ray_query is true");
+    }
+
+    #[test]
+    fn rejects_memory_model_and_forward_pointer_bda_when_disallowed() {
+        // OpMemoryModel Physical64 (2) / GLSL450 (1)
+        let mut m = minimal_header(0x0001_0000);
+        push_inst(&mut m, op::OP_MEMORY_MODEL, &[2, 1]);
+        assert!(matches!(validate_spirv(&m), Err(ValidatorError::ForbiddenMemoryModel { .. })));
+
+        // OpMemoryModel PhysicalStorageBuffer64 (5348) / Vulkan (3)
+        let mut m = minimal_header(0x0001_0000);
+        push_inst(&mut m, op::OP_MEMORY_MODEL, &[5348, 3]);
+        assert!(matches!(validate_spirv(&m), Err(ValidatorError::ForbiddenMemoryModel { .. })));
+        validate_spirv_with_options(&m, &ValidatorOptions { allow_bda: true, ..Default::default() })
+            .expect("PhysicalStorageBuffer64 allowed when allow_bda is true");
+
+        // OpTypeForwardPointer %1 PhysicalStorageBuffer (5349)
+        let mut m = minimal_header(0x0001_0000);
+        push_inst(&mut m, op::OP_TYPE_FORWARD_POINTER, &[1, 5349]);
+        assert!(matches!(validate_spirv(&m), Err(ValidatorError::ForbiddenStorageClass { storage_class: 5349, .. })));
+        validate_spirv_with_options(&m, &ValidatorOptions { allow_bda: true, ..Default::default() })
+            .expect("ForwardPointer PhysicalStorageBuffer allowed when allow_bda is true");
+    }
+
+    #[test]
+    fn enforces_workgroup_local_size_bounds() {
+        // Valid 8x8x1 = 64
+        let mut m = minimal_header(0x0001_0000);
+        push_inst(&mut m, op::OP_EXECUTION_MODE, &[1, 17, 8, 8, 1]);
+        validate_spirv(&m).expect("8x8x1 LocalSize should pass");
+
+        // Zero dimension
+        let mut m = minimal_header(0x0001_0000);
+        push_inst(&mut m, op::OP_EXECUTION_MODE, &[1, 17, 0, 1, 1]);
+        assert!(matches!(validate_spirv(&m), Err(ValidatorError::WorkgroupSizeExceedsLimit { .. })));
+
+        // Overflowing / exceeding 1024 total invocations
+        let mut m = minimal_header(0x0001_0000);
+        push_inst(&mut m, op::OP_EXECUTION_MODE, &[1, 17, 32, 32, 2]);
+        assert!(matches!(validate_spirv(&m), Err(ValidatorError::WorkgroupSizeExceedsLimit { .. })));
+
+        // Z > 64
+        let mut m = minimal_header(0x0001_0000);
+        push_inst(&mut m, op::OP_EXECUTION_MODE, &[1, 17, 1, 1, 65]);
+        assert!(matches!(validate_spirv(&m), Err(ValidatorError::WorkgroupSizeExceedsLimit { .. })));
     }
 
     #[test]
@@ -1406,6 +1711,15 @@ mod tests {
     /// spirv-tools accepts): our rules are stricter on purpose
     /// (forbidden capabilities, bounded loops, etc.), and we expect
     /// spirv-tools to accept what we deliberately ban.
+    #[test]
+    fn allows_rt_pipeline_when_enabled() {
+        let mut m = minimal_header(0x0001_0500);
+        push_inst(&mut m, 17, &[4479]); // OpCapability RayTracingKHR
+        push_inst(&mut m, 15, &[5313, 1, 0x6e69_616d, 0]); // OpEntryPoint RayGenerationKHR %1 "main"
+        assert!(validate_spirv(&m).is_err());
+        validate_spirv_with_rt_pipeline(&m, true).expect("RT pipeline allowed when capability set");
+    }
+
     #[cfg(feature = "spirv-tools-cross-check")]
     #[test]
     fn slangc_unroll_loop_passes_spirv_tools_validator() {

@@ -17,8 +17,14 @@ pub mod emit;
 pub mod isel;
 pub mod mir;
 pub mod regalloc;
+pub mod rt;
 pub mod spill;
 pub mod vertex_fetch;
+
+pub use rt::{
+    compile_rt_uber_kernel, compile_rt_uber_kernel_with_bounds, link_rt_uber_gir,
+    link_rt_uber_gir_with_bounds, RtHitGroup, RtPipelineDesc, RtSbtConfig,
+};
 
 use atrium_gir::Function;
 
@@ -58,47 +64,72 @@ pub struct Abi {
     pub stage: Stage,
     /// Storage buffers in user-SGPR order, as (set, binding).
     pub buffers: Vec<(u32, u32)>,
+    /// Images (sampled and storage) in descriptor-table order, as (set, binding).
+    pub images: Vec<(u32, u32)>,
+    /// Samplers in descriptor-table order, as (set, binding).
+    pub samplers: Vec<(u32, u32)>,
+    /// Acceleration structures in descriptor-table order, as (set, binding).
+    pub accel_structs: Vec<(u32, u32)>,
     /// The kernel reads push constants.
     pub push: bool,
     /// Compute shader: reads `NumWorkgroups` (three user SGPRs after `push`).
     pub num_workgroups: bool,
-    /// True when buffer VAs wouldn't fit inline in 16 user SGPRs: `buffers` are
-    /// loaded at shader entry from a 64-bit descriptor table pointer (`desc_table_sgpr`).
+    /// True when buffer VAs wouldn't fit inline in 16 user SGPRs or when the shader
+    /// uses images, samplers, or acceleration structures: resources are loaded from
+    /// the 64-bit descriptor table pointer (`desc_table_sgpr`).
     pub descriptor_table: bool,
     /// Vertex shader: number of varyings written to the attribute ring.
     pub vs_params: u8,
-    vertex_fetch: Option<vertex_fetch::Layout>,
+    vertex_attributes: Vec<vertex_fetch::VertexAttribute>,
 }
 
 impl Abi {
-    /// The ABI for `f`: its buffers in (set, binding) order.
+    /// The ABI for `f`: its buffers, images, samplers, and acceleration structures in `(set, binding)` order.
     pub fn for_function(f: &Function) -> Abi {
         let vs_params = if f.stage == Stage::Vertex {
             f.outputs.iter().filter(|o| matches!(o.kind, atrium_gir::OutputKind::Location(_))).count() as u8
         } else {
             0
         };
-        let num_workgroups = f.stage == Stage::Compute
-            && region_uses_builtin(&f.body, atrium_gir::Builtin::NumWorkgroups);
+        let num_workgroups = matches!(f.stage, Stage::Compute | Stage::RayGeneration)
+            && (region_uses_builtin(&f.body, atrium_gir::Builtin::NumWorkgroups)
+                || region_uses_builtin(&f.body, atrium_gir::Builtin::LaunchSize));
         let mut abi = Abi {
             stage: f.stage,
             buffers: f.buffers.clone(),
+            images: f.images(),
+            samplers: f.samplers(),
+            accel_structs: f.accel_structs(),
             push: f.push_bytes > 0,
             num_workgroups,
             descriptor_table: false,
             vs_params,
-            vertex_fetch: None,
+            vertex_attributes: vec![],
         };
         abi.promote_descriptor_table_if_needed();
         abi
     }
-    /// Switch to descriptor-table mode whenever inline buffer VAs wouldn't fit in 16 user SGPRs.
+    /// Switch to descriptor-table mode whenever inline buffer VAs wouldn't fit in 16 user SGPRs
+    /// or the shader uses images, samplers, or acceleration structures.
     pub fn promote_descriptor_table_if_needed(&mut self) {
-        if !self.buffers.is_empty() && self.user_sgprs() > 16 {
+        if !self.images.is_empty() || !self.samplers.is_empty() || !self.accel_structs.is_empty() {
+            self.descriptor_table = true;
+        } else if !self.buffers.is_empty() && self.user_sgprs() > 16 {
             self.descriptor_table = true;
         }
     }
-    /// Number of user SGPRs consumed by buffer addresses (inline pairs, or 1 descriptor-table pointer).
+    /// Configured vertex attributes.
+    pub fn vertex_attributes(&self) -> &[vertex_fetch::VertexAttribute] {
+        &self.vertex_attributes
+    }
+    /// Sorted unique vertex buffer binding indices (0..=3) referenced by `vertex_attributes`.
+    pub fn vertex_bindings(&self) -> Vec<u32> {
+        let mut b: Vec<u32> = self.vertex_attributes.iter().map(|a| a.binding).collect();
+        b.sort();
+        b.dedup();
+        b
+    }
+    /// Number of user SGPRs consumed by buffer/resource addresses (inline buffer pairs, or 1 descriptor-table pointer).
     pub fn buf_user_sgprs(&self) -> u8 {
         if self.descriptor_table {
             2
@@ -106,9 +137,41 @@ impl Abi {
             2 * self.buffers.len() as u8
         }
     }
-    /// First user SGPR of the 64-bit `[u64; N]` buffer descriptor table when `descriptor_table` is true.
+    /// First user SGPR of the descriptor table when `descriptor_table` is true.
     pub fn desc_table_sgpr(&self) -> Option<u8> {
         self.descriptor_table.then(|| self.user_base() + self.fixed_user())
+    }
+    /// Byte offset of `buffers[index]` (8-byte `u64` VA) inside the descriptor table.
+    pub fn desc_buffer_offset(&self, index: usize) -> u32 {
+        (index * 8) as u32
+    }
+    /// Byte offset of the first 32-byte `SQ_IMG_RSRC` image entry (32-byte aligned).
+    pub fn desc_images_base(&self) -> u32 {
+        ((self.buffers.len() * 8) as u32).next_multiple_of(32)
+    }
+    /// Byte offset of `images[index]` (32-byte `SQ_IMG_RSRC`) inside the descriptor table.
+    pub fn desc_image_offset(&self, index: usize) -> u32 {
+        self.desc_images_base() + (index * 32) as u32
+    }
+    /// Byte offset of the first 16-byte `SQ_IMG_SAMP` sampler entry (16-byte aligned).
+    pub fn desc_samplers_base(&self) -> u32 {
+        (self.desc_images_base() + (self.images.len() * 32) as u32).next_multiple_of(16)
+    }
+    /// Byte offset of `samplers[index]` (16-byte `SQ_IMG_SAMP`) inside the descriptor table.
+    pub fn desc_sampler_offset(&self, index: usize) -> u32 {
+        self.desc_samplers_base() + (index * 16) as u32
+    }
+    /// Byte offset of the first 16-byte GFX12 BVH8 `SQ_IMG_RSRC` entry (16-byte aligned).
+    pub fn desc_accels_base(&self) -> u32 {
+        (self.desc_samplers_base() + (self.samplers.len() * 16) as u32).next_multiple_of(16)
+    }
+    /// Byte offset of `accel_structs[index]` (16-byte BVH8 `SQ_IMG_RSRC`) inside the descriptor table.
+    pub fn desc_accel_offset(&self, index: usize) -> u32 {
+        self.desc_accels_base() + (index * 16) as u32
+    }
+    /// Total byte size of the descriptor table.
+    pub fn desc_table_bytes(&self) -> u32 {
+        self.desc_accels_base() + (self.accel_structs.len() * 16) as u32
     }
     /// First user SGPR.
     pub fn user_base(&self) -> u8 {
@@ -128,10 +191,17 @@ impl Abi {
     pub fn base_vertex_sgpr(&self) -> u8 {
         self.user_base() + self.attr_ring_sgprs()
     }
-    /// First SGPR of the checked vertex buffer base when packed fetch is enabled.
+    /// First SGPR of the single vertex buffer VA when exactly 1 vertex binding is used.
     /// The pair follows all other user SGPRs.
     pub fn vertex_buffer_sgpr(&self) -> Option<u8> {
-        self.vertex_fetch.map(|_| self.user_base() + self.fixed_user() + self.buf_user_sgprs() + 2 * u8::from(self.push))
+        (self.vertex_bindings().len() == 1)
+            .then(|| self.user_base() + self.fixed_user() + self.buf_user_sgprs() + 2 * u8::from(self.push))
+    }
+    /// First SGPR of the `[u64; N]` vertex buffer VA table (8B per binding in sorted binding order)
+    /// when more than 1 vertex binding is used.
+    pub fn vertex_table_sgpr(&self) -> Option<u8> {
+        (self.vertex_bindings().len() > 1)
+            .then(|| self.user_base() + self.fixed_user() + self.buf_user_sgprs() + 2 * u8::from(self.push))
     }
     /// Number of user SGPRs.
     pub fn user_sgprs(&self) -> u8 {
@@ -139,7 +209,7 @@ impl Abi {
             + self.buf_user_sgprs()
             + 2 * u8::from(self.push)
             + 3 * u8::from(self.num_workgroups)
-            + 2 * u8::from(self.vertex_fetch.is_some())
+            + 2 * u8::from(!self.vertex_attributes.is_empty())
     }
     /// SGPR holding the address of `buffers[i]` (first of a pair; only meaningful when `!self.descriptor_table`).
     pub fn buffer_sgpr(&self, i: usize) -> u8 {
@@ -176,7 +246,7 @@ pub mod ps_input {
     /// Front face (sign: front when > 0).
     pub const FRONT_FACE: u32 = 1 << 12;
     /// Linear (no-perspective) barycentrics at the pixel centre (2 VGPRs).
-    pub const LINEAR_CENTER: u32 = 1 << 4;
+    pub const LINEAR_CENTER: u32 = 1 << 5;
 }
 
 /// A compiled kernel.
@@ -251,17 +321,41 @@ pub fn compile_with(f: &Function, o: &Options) -> Result<Binary, Error> {
     compile_with_abi(f, o, Abi::for_function(f))
 }
 
+/// Maximum descriptor counts accepted in [`compile_with_abi`].
+pub const MAX_DESC_BUFFERS: usize = 512;
+/// Maximum image descriptors in the descriptor table.
+pub const MAX_DESC_IMAGES: usize = 1024;
+/// Maximum sampler descriptors in the descriptor table.
+pub const MAX_DESC_SAMPLERS: usize = 256;
+/// Maximum acceleration-structure descriptors in the descriptor table.
+pub const MAX_DESC_ACCEL_STRUCTS: usize = 64;
+
 fn compile_with_abi(f: &Function, o: &Options, abi: Abi) -> Result<Binary, Error> {
     atrium_gir::verify::verify(f).map_err(|e| Error::Internal(format!("invalid GIR: {e:?}")))?;
     if f.workgroup_bytes > 64 * 1024 {
         return Err(Error::Unsupported("more than 64 KiB of workgroup memory".into()));
     }
-    if abi.buffers.len() > 512 || abi.user_sgprs() > 16 {
-        return Err(Error::Unsupported("more than 16 user SGPRs or > 512 descriptor buffers".into()));
+    if abi.buffers.len() > MAX_DESC_BUFFERS
+        || abi.images.len() > MAX_DESC_IMAGES
+        || abi.samplers.len() > MAX_DESC_SAMPLERS
+        || abi.accel_structs.len() > MAX_DESC_ACCEL_STRUCTS
+        || abi.desc_table_bytes() >= (1 << 23)
+        || abi.user_sgprs() > 16
+    {
+        return Err(Error::Unsupported(
+            "descriptor counts, descriptor table size (>= 8 MiB), or > 16 user SGPRs exceed limit".into(),
+        ));
+    }
+    if abi.vs_params > 16 || (f.stage == Stage::Fragment && f.inputs.len() > 16) {
+        return Err(Error::Unsupported("more than 16 stage varyings".into()));
     }
     let u = atrium_gir::passes::uniformity::analyse(f);
     let mut is = isel::Isel::new(f, &u, &abi);
     is.run()?;
+    let total_lds = is.lds_bytes.max(f.workgroup_bytes);
+    if total_lds > 64 * 1024 {
+        return Err(Error::Unsupported("more than 64 KiB of workgroup memory".into()));
+    }
     coalesce::run(&mut is.mi, &is.vregs);
     coalesce::merge(&mut is.mi, &is.vregs);
     if std::env::var_os("ATRIUM_RDNA4_PRESSURE").is_some() {
@@ -296,7 +390,7 @@ fn compile_with_abi(f: &Function, o: &Options, abi: Abi) -> Result<Binary, Error
         sgprs: asg.sgprs.max(abi.input_sgprs() as u32),
         abi,
         local_size: f.local_size,
-        lds_bytes: f.workgroup_bytes,
+        lds_bytes: total_lds,
         scratch_dwords,
         ps_input_ena,
         exports,

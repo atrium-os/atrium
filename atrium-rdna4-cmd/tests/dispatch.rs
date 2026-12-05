@@ -1,4 +1,6 @@
-use atrium_rdna4_cmd::{abs, emit_dispatch, regs, Blob, Dispatch, SH_REG_START};
+use atrium_rdna4_cmd::{
+    abs, dispatch_indirect, emit_dispatch, op, regs, Blob, Dispatch, IndirectDispatch, SH_REG_START,
+};
 
 #[test]
 fn register_offsets_match_known_absolute_addresses() {
@@ -67,4 +69,63 @@ fn dma_copy_and_fill_chunk_large_transfers() {
     assert_eq!(bf.dw[4], 0x0000_0000);
     assert_eq!(bf.dw[5], 3);
     assert_eq!(bf.dw[6], 4096);
+}
+
+#[test]
+fn dispatch_indirect_emits_mec_and_gfx_forms_and_validates() {
+    let ind = IndirectDispatch {
+        shader_va: 0x1_0000_0000,
+        vgprs: 16,
+        user_sgprs: vec![0x1000, 0x2000],
+        threads: [64, 1, 1],
+        indirect_va: 0x2_0000_1000,
+        wave32: true,
+        lds_bytes: 1024,
+        scratch: None,
+    };
+
+    // Compute queue (MEC): DISPATCH_INDIRECT carries va_lo, va_hi, initiator.
+    let mut bc = Blob::compute();
+    dispatch_indirect(&mut bc, &ind).unwrap();
+    let n = bc.dw.len();
+    assert_eq!(bc.dw[n - 4], bc.header(op::DISPATCH_INDIRECT, 3));
+    assert_eq!(bc.dw[n - 3], 0x0000_1000);
+    assert_eq!(bc.dw[n - 2], 0x2);
+    assert_ne!(bc.dw[n - 1] & (1 << 15), 0); // CS_W32_EN
+
+    // Graphics queue: SET_BASE(1, indirect_va) followed by DISPATCH_INDIRECT(0, initiator).
+    let mut bg = Blob::default();
+    dispatch_indirect(&mut bg, &ind).unwrap();
+    let ng = bg.dw.len();
+    assert_eq!(bg.dw[ng - 7], bg.header(op::SET_BASE, 3));
+    assert_eq!(bg.dw[ng - 6], 1);
+    assert_eq!(bg.dw[ng - 5], 0x0000_1000);
+    assert_eq!(bg.dw[ng - 4], 0x2);
+    assert_eq!(bg.dw[ng - 3], bg.header(op::DISPATCH_INDIRECT, 2));
+    assert_eq!(bg.dw[ng - 2], 0);
+
+    // Reject unaligned indirect VA or shader VA.
+    let mut bad = Blob::compute();
+    assert!(dispatch_indirect(
+        &mut bad,
+        &IndirectDispatch {
+            indirect_va: 0x1002,
+            ..ind.clone()
+        }
+    )
+    .is_err());
+    assert!(dispatch_indirect(
+        &mut bad,
+        &IndirectDispatch {
+            shader_va: 0x1080,
+            ..ind
+        }
+    )
+    .is_err());
+}
+
+#[test]
+fn regression_scratch_wave_bytes_checked() {
+    assert!(atrium_rdna4_cmd::Scratch::try_wave_bytes(u32::MAX, 32).is_err());
+    assert_eq!(atrium_rdna4_cmd::Scratch::try_wave_bytes(2, 32), Ok(256));
 }

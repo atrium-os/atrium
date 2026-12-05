@@ -27,14 +27,14 @@ struct LoopRegs {
 }
 
 pub(crate) struct Isel<'a> {
-    f: &'a Function,
+    pub(crate) f: &'a Function,
     #[allow(dead_code)]
     u: &'a Uniformity,
-    abi: &'a Abi,
+    pub(crate) abi: &'a Abi,
     pub mi: Vec<MI>,
     pub vregs: Vec<VRegInfo>,
     map: HashMap<ValueId, (VR, u8)>,
-    consts: HashMap<ValueId, u32>,
+    pub(crate) consts: HashMap<ValueId, u32>,
     uses: HashMap<ValueId, usize>,
     /// `IAdd(x, k)` values used only as memory offsets: folded into the
     /// instruction's immediate offset, never computed.
@@ -73,6 +73,23 @@ pub(crate) struct Isel<'a> {
     in_regs: Vec<VR>,
     /// Buffer VA SGPR pairs loaded from descriptor table at entry when `abi.descriptor_table` is true.
     buf_va_regs: HashMap<usize, VR>,
+    /// Image 8-SGPR descriptors loaded from descriptor table at entry.
+    img_rsrc_regs: HashMap<usize, VR>,
+    /// Sampler 4-SGPR descriptors loaded from descriptor table at entry.
+    samp_rsrc_regs: HashMap<usize, VR>,
+    /// Acceleration structure 4-SGPR BVH8 descriptors loaded from descriptor table at entry.
+    accel_rsrc_regs: HashMap<usize, VR>,
+    /// Fragment: initial coverage mask (before WQM) and killed/demoted lane mask.
+    coverage: VR,
+    killed: VR,
+    has_demote: bool,
+    needs_wqm: bool,
+    /// Total workgroup LDS bytes needed (including ray query BVH traversal stack).
+    pub lds_bytes: u32,
+    pub(crate) ray_queries: HashMap<u32, crate::rt::RayQueryRegs>,
+    pub(crate) rq_stack_base: HashMap<u32, u32>,
+    /// Per-lane VGPR slots backing `Private`, `RayPayload`, `HitAttribute`, `CallableData`.
+    priv_slots: HashMap<(u8, u32), Vec<VR>>,
 }
 
 /// `s_sendmsg` id of GS_ALLOC_REQ (GFX11+).
@@ -165,6 +182,27 @@ fn contains_return(r: &Region) -> bool {
         Node::If { then, els, .. } => contains_return(then) || contains_return(els),
         Node::Loop { body, .. } => contains_return(body),
     })
+}
+
+fn region_any(r: &Region, f: &dyn Fn(&Op) -> bool) -> bool {
+    r.iter().any(|n| match n {
+        Node::Inst(i) => f(&i.op),
+        Node::If { then, els, .. } => region_any(then, f) || region_any(els, f),
+        Node::Loop { body, .. } => region_any(body, f),
+    })
+}
+
+fn region_visit(r: &Region, f: &mut dyn FnMut(&Inst)) {
+    for n in r {
+        match n {
+            Node::Inst(i) => f(i),
+            Node::If { then, els, .. } => {
+                region_visit(then, f);
+                region_visit(els, f);
+            }
+            Node::Loop { body, .. } => region_visit(body, f),
+        }
+    }
 }
 
 /// Position of the node being selected: the nodes after it in an enclosing
@@ -286,12 +324,26 @@ impl<'a> Isel<'a> {
                 }
             }
         }
+        let has_demote = region_any(&f.body, &|op| matches!(op, Op::Discard | Op::Demote));
+        let needs_wqm = f.stage == Stage::Fragment
+            && region_any(&f.body, &|op| matches!(op, Op::Deriv(..) | Op::ImageSample { .. }));
         Isel {
             ps_input_ena,
             exports: vec![],
             exp_regs: vec![],
             in_regs: vec![],
             buf_va_regs: HashMap::new(),
+            img_rsrc_regs: HashMap::new(),
+            samp_rsrc_regs: HashMap::new(),
+            accel_rsrc_regs: HashMap::new(),
+            coverage: 0,
+            killed: 0,
+            has_demote,
+            needs_wqm,
+            lds_bytes: f.workgroup_bytes,
+            ray_queries: HashMap::new(),
+            rq_stack_base: HashMap::new(),
+            priv_slots: HashMap::new(),
             addr_only,
             builtin_comps,
             f,
@@ -315,22 +367,22 @@ impl<'a> Isel<'a> {
         }
     }
 
-    fn vreg(&mut self, class: Class, size: u8) -> VR {
+    pub(crate) fn vreg(&mut self, class: Class, size: u8) -> VR {
         self.vregs.push(VRegInfo { class, size });
         self.vregs.len() as VR - 1
     }
 
-    fn label(&mut self) -> u32 {
+    pub(crate) fn label(&mut self) -> u32 {
         self.labels += 1;
         self.labels
     }
 
-    fn salu(&mut self, name: &'static str, dst: O, src: Vec<O>) {
+    pub(crate) fn salu(&mut self, name: &'static str, dst: O, src: Vec<O>) {
         self.mi.push(MI::Salu { name, dst, src });
     }
 
     /// VALU op; materialises extra distinct literals (VOP3 takes one).
-    fn valu(&mut self, name: &'static str, dst: O, src: Vec<O>, neg: u8) {
+    pub(crate) fn valu(&mut self, name: &'static str, dst: O, src: Vec<O>, neg: u8) {
         let mut lit: Option<u32> = None;
         let mut src2 = vec![];
         for s in src {
@@ -353,7 +405,7 @@ impl<'a> Isel<'a> {
         self.mi.push(MI::Valu { name, dst, sdst: None, src: src2, neg });
     }
 
-    fn ty(&self, v: ValueId) -> Ty {
+    pub(crate) fn ty(&self, v: ValueId) -> Ty {
         match self.tmp_ty.get(&v) {
             Some(t) => *t,
             None => self.f.ty(v),
@@ -361,7 +413,7 @@ impl<'a> Isel<'a> {
     }
 
     /// Operand for component `c` of value `v`.
-    fn src(&self, v: ValueId, c: u8) -> Result<O, Error> {
+    pub(crate) fn src(&self, v: ValueId, c: u8) -> Result<O, Error> {
         if let Some(b) = self.consts.get(&v) {
             return Ok(O::Imm(if self.ty(v) == Ty::BOOL { if *b != 0 { u32::MAX } else { 0 } } else { *b }));
         }
@@ -388,14 +440,14 @@ impl<'a> Isel<'a> {
         Ok(O::R(g, 0))
     }
 
-    fn def_v(&mut self, v: ValueId) -> VR {
+    pub(crate) fn def_v(&mut self, v: ValueId) -> VR {
         let n = self.ty(v).comps() as u8;
         let r = self.vreg(Class::V, n);
         self.map.insert(v, (r, 0));
         r
     }
 
-    fn def_s(&mut self, v: ValueId) -> VR {
+    pub(crate) fn def_s(&mut self, v: ValueId) -> VR {
         let r = self.vreg(Class::S, 1);
         self.map.insert(v, (r, 0));
         r
@@ -608,9 +660,105 @@ impl<'a> Isel<'a> {
                 sdst: O::R(vr, 0),
                 sbase: O::PS(desc_base),
                 soff: None,
-                ioff: (i * 8) as i32,
+                ioff: self.abi.desc_buffer_offset(i) as i32,
             });
             self.buf_va_regs.insert(i, vr);
+        }
+        for i in 0..self.abi.images.len() {
+            let vr = self.vreg(Class::S, 8);
+            self.mi.push(MI::Smem {
+                name: "S_LOAD_B256",
+                sdst: O::R(vr, 0),
+                sbase: O::PS(desc_base),
+                soff: None,
+                ioff: self.abi.desc_image_offset(i) as i32,
+            });
+            self.img_rsrc_regs.insert(i, vr);
+        }
+        for i in 0..self.abi.samplers.len() {
+            let vr = self.vreg(Class::S, 4);
+            self.mi.push(MI::Smem {
+                name: "S_LOAD_B128",
+                sdst: O::R(vr, 0),
+                sbase: O::PS(desc_base),
+                soff: None,
+                ioff: self.abi.desc_sampler_offset(i) as i32,
+            });
+            self.samp_rsrc_regs.insert(i, vr);
+        }
+        for i in 0..self.abi.accel_structs.len() {
+            let vr = self.vreg(Class::S, 4);
+            self.mi.push(MI::Smem {
+                name: "S_LOAD_B128",
+                sdst: O::R(vr, 0),
+                sbase: O::PS(desc_base),
+                soff: None,
+                ioff: self.abi.desc_accel_offset(i) as i32,
+            });
+            self.accel_rsrc_regs.insert(i, vr);
+        }
+    }
+
+    fn image_rsrc(&self, image: (u32, u32)) -> Result<O, Error> {
+        let idx = self
+            .abi
+            .images
+            .iter()
+            .position(|b| *b == image)
+            .ok_or_else(|| Error::Internal(format!("image {image:?} not in ABI")))?;
+        self.img_rsrc_regs
+            .get(&idx)
+            .map(|&vr| O::R(vr, 0))
+            .ok_or_else(|| Error::Internal(format!("image {image:?} descriptor not preloaded")))
+    }
+
+    fn sampler_rsrc(&self, sampler: (u32, u32)) -> Result<O, Error> {
+        let idx = self
+            .abi
+            .samplers
+            .iter()
+            .position(|b| *b == sampler)
+            .ok_or_else(|| Error::Internal(format!("sampler {sampler:?} not in ABI")))?;
+        self.samp_rsrc_regs
+            .get(&idx)
+            .map(|&vr| O::R(vr, 0))
+            .ok_or_else(|| Error::Internal(format!("sampler {sampler:?} descriptor not preloaded")))
+    }
+
+    pub(crate) fn accel_rsrc(&self, accel: (u32, u32)) -> Result<O, Error> {
+        let idx = self
+            .abi
+            .accel_structs
+            .iter()
+            .position(|b| *b == accel)
+            .ok_or_else(|| Error::Internal(format!("accel {accel:?} not in ABI")))?;
+        self.accel_rsrc_regs
+            .get(&idx)
+            .map(|&vr| O::R(vr, 0))
+            .ok_or_else(|| Error::Internal(format!("accel {accel:?} descriptor not preloaded")))
+    }
+
+    fn mask_fragment_side_effect_start(&mut self) -> Option<VR> {
+        if self.f.stage == Stage::Fragment && (self.has_demote || self.needs_wqm) {
+            let save = self.vreg(Class::S, 1);
+            self.salu("S_MOV_B32", O::R(save, 0), vec![O::Exec]);
+            if self.needs_wqm {
+                let cov = self.coverage;
+                self.salu("S_AND_B32", O::Exec, vec![O::Exec, O::R(cov, 0)]);
+            }
+            if self.has_demote {
+                let kil = self.killed;
+                self.salu("S_AND_NOT1_B32", O::Exec, vec![O::Exec, O::R(kil, 0)]);
+            }
+            Some(save)
+        } else {
+            None
+        }
+    }
+
+    fn mask_fragment_side_effect_end(&mut self, save: Option<VR>) {
+        if let Some(s) = save {
+            self.salu("S_MOV_B32", O::Exec, vec![O::R(s, 0)]);
         }
     }
 
@@ -787,7 +935,7 @@ impl<'a> Isel<'a> {
                     return unsup("a stage input read at a dynamic offset");
                 };
                 if self.f.stage == Stage::Vertex {
-                    if self.abi.vertex_buffer_sgpr().is_none() {
+                    if self.abi.vertex_attributes().is_empty() {
                         return unsup("vertex input requires a checked fetch layout");
                     }
                     let ty = self.ty(res.unwrap());
@@ -858,6 +1006,83 @@ impl<'a> Isel<'a> {
                 let vdst = if used { Some(O::R(self.def_v(r), 0)) } else { None };
                 self.mi.push(MI::Ds { name, vdst, addr, data: Some(cmp), data1: Some(src), off });
             }
+            Op::Load(space @ (Space::Private(idx) | Space::RayPayload(idx) | Space::HitAttribute(idx) | Space::CallableData(idx)), off) => {
+                let r = res.unwrap();
+                let n = self.ty(r).comps() as u8;
+                let key = Self::priv_key(*space, *idx);
+                let slots = self.priv_slots.get(&key).cloned().ok_or_else(|| {
+                    Error::Internal(format!("private slot {space:?} not preallocated"))
+                })?;
+                let d = self.def_v(r);
+                if let Some(byte_off) = self.consts.get(off).copied() {
+                    if byte_off % 4 != 0 {
+                        return unsup("unaligned private load");
+                    }
+                    let base = (byte_off / 4) as usize;
+                    for c in 0..n as usize {
+                        let s = slots.get(base + c).copied().ok_or_else(|| {
+                            Error::Unsupported(format!(
+                                "constant offset {byte_off} out of range for {space:?} slot ({} dwords)",
+                                slots.len()
+                            ))
+                        })?;
+                        self.valu("V_MOV_B32", O::R(d, c as u8), vec![O::R(s, 0)], 0);
+                    }
+                } else {
+                    let word_idx = O::R(self.vreg(Class::V, 1), 0);
+                    let off_v = self.src(*off, 0)?;
+                    self.valu("V_LSHRREV_B32", word_idx, vec![O::Imm(2), off_v], 0);
+                    for c in 0..n as usize {
+                        self.valu("V_MOV_B32", O::R(d, c as u8), vec![O::Imm(0)], 0);
+                        for (k, &vr) in slots.iter().enumerate() {
+                            if k < c {
+                                continue;
+                            }
+                            let eq = O::R(self.vreg(Class::S, 1), 0);
+                            self.valu("V_CMP_EQ_U32", eq, vec![word_idx, O::Imm((k - c) as u32)], 0);
+                            self.valu("V_CNDMASK_B32", O::R(d, c as u8), vec![O::R(d, c as u8), O::R(vr, 0), eq], 0);
+                        }
+                    }
+                }
+            }
+            Op::Store(space @ (Space::Private(idx) | Space::RayPayload(idx) | Space::HitAttribute(idx) | Space::CallableData(idx)), off, v) => {
+                let n = self.ty(*v).comps() as u8;
+                let key = Self::priv_key(*space, *idx);
+                let slots = self.priv_slots.get(&key).cloned().ok_or_else(|| {
+                    Error::Internal(format!("private slot {space:?} not preallocated"))
+                })?;
+                if let Some(byte_off) = self.consts.get(off).copied() {
+                    if byte_off % 4 != 0 {
+                        return unsup("unaligned private store");
+                    }
+                    let base = (byte_off / 4) as usize;
+                    for c in 0..n as usize {
+                        let s = self.src(*v, c as u8)?;
+                        let dst = *slots.get(base + c).ok_or_else(|| {
+                            Error::Unsupported(format!(
+                                "constant offset {byte_off} out of range for {space:?} slot ({} dwords)",
+                                slots.len()
+                            ))
+                        })?;
+                        self.valu("V_MOV_B32", O::R(dst, 0), vec![s], 0);
+                    }
+                } else {
+                    let word_idx = O::R(self.vreg(Class::V, 1), 0);
+                    let off_v = self.src(*off, 0)?;
+                    self.valu("V_LSHRREV_B32", word_idx, vec![O::Imm(2), off_v], 0);
+                    for c in 0..n as usize {
+                        let s = self.src(*v, c as u8)?;
+                        for (k, &dst) in slots.iter().enumerate() {
+                            if k < c {
+                                continue;
+                            }
+                            let eq = O::R(self.vreg(Class::S, 1), 0);
+                            self.valu("V_CMP_EQ_U32", eq, vec![word_idx, O::Imm((k - c) as u32)], 0);
+                            self.valu("V_CNDMASK_B32", O::R(dst, 0), vec![O::R(dst, 0), s, eq], 0);
+                        }
+                    }
+                }
+            }
             Op::Load(space, off) if self.smem_ok(*space, *off, res.unwrap()) => {
                 let sbase = self.saddr(*space)?;
                 let r = res.unwrap();
@@ -896,6 +1121,11 @@ impl<'a> Isel<'a> {
                 self.mi.push(MI::Global { name, vdst: Some(O::R(d, 0)), vaddr, saddr, data: None, ioff, th: 0, scope: 0 });
             }
             Op::Store(space, off, v) => {
+                let save = if matches!(space, Space::Buffer { .. }) {
+                    self.mask_fragment_side_effect_start()
+                } else {
+                    None
+                };
                 let saddr = self.saddr(*space)?;
                 let (vaddr, ioff) = self.address(*off)?;
                 let name = match self.ty(*v).comps() {
@@ -906,8 +1136,14 @@ impl<'a> Isel<'a> {
                 };
                 let data = self.vgroup(*v)?;
                 self.mi.push(MI::Global { name, vdst: None, vaddr, saddr, data: Some(data), ioff, th: 0, scope: 0 });
+                self.mask_fragment_side_effect_end(save);
             }
             Op::Atomic(o, space, off, v) => {
+                let save = if matches!(space, Space::Buffer { .. }) {
+                    self.mask_fragment_side_effect_start()
+                } else {
+                    None
+                };
                 let saddr = self.saddr(*space)?;
                 let (vaddr, ioff) = self.address(*off)?;
                 let name = match o {
@@ -923,7 +1159,7 @@ impl<'a> Isel<'a> {
                 };
                 let r = res.unwrap();
                 let used = self.uses.get(&r).copied().unwrap_or(0) > 0;
-                if *o == AtomicOp::Add && self.u.is_uniform(*off) {
+                if *o == AtomicOp::Add && self.u.is_uniform(*off) && save.is_none() {
                     if self.u.is_uniform(*v) {
                         return self.wave_atomic_add(name, saddr, vaddr, ioff, *v, r, used);
                     }
@@ -933,8 +1169,10 @@ impl<'a> Isel<'a> {
                 let vdst = if used { Some(O::R(self.def_v(r), 0)) } else { None };
                 // Device scope: other workgroups see the result.
                 self.mi.push(MI::Global { name, vdst, vaddr, saddr, data: Some(data), ioff, th: used as u8, scope: 2 });
+                self.mask_fragment_side_effect_end(save);
             }
             Op::AtomicCompareExchange(space, off, exp, des) => {
+                let save = self.mask_fragment_side_effect_start();
                 let saddr = self.saddr(*space)?;
                 let (vaddr, ioff) = self.address(*off)?;
                 let r = res.unwrap();
@@ -956,6 +1194,7 @@ impl<'a> Isel<'a> {
                     th: used as u8,
                     scope: 2,
                 });
+                self.mask_fragment_side_effect_end(save);
             }
             Op::Barrier => self.mi.push(MI::Barrier),
             Op::Subgroup(o, args) => self.subgroup(*o, args, res.unwrap())?,
@@ -988,6 +1227,181 @@ impl<'a> Isel<'a> {
                 let r = self.ret;
                 self.salu("S_OR_B32", O::R(r, 0), vec![O::R(r, 0), O::Exec]);
                 self.salu("S_MOV_B32", O::Exec, vec![O::Imm(0)]);
+            }
+            Op::Discard => {
+                self.exec_live = false;
+                let k = self.killed;
+                self.salu("S_OR_B32", O::R(k, 0), vec![O::R(k, 0), O::Exec]);
+                self.salu("S_MOV_B32", O::Exec, vec![O::Imm(0)]);
+            }
+            Op::Demote => {
+                let k = self.killed;
+                self.salu("S_OR_B32", O::R(k, 0), vec![O::R(k, 0), O::Exec]);
+            }
+            Op::Deriv(op, a) => {
+                let x = self.in_vgpr(*a)?;
+                let d = O::R(self.def_v(res.unwrap()), 0);
+                let deriv_axis = |me: &mut Self, ctrl_hi: u16, ctrl_lo: u16, dst: O| {
+                    let hi = O::R(me.vreg(Class::V, 1), 0);
+                    let lo = O::R(me.vreg(Class::V, 1), 0);
+                    me.mi.push(MI::MovDpp { vdst: hi, src: x, ctrl: ctrl_hi });
+                    me.mi.push(MI::MovDpp { vdst: lo, src: x, ctrl: ctrl_lo });
+                    me.valu("V_SUB_F32", dst, vec![hi, lo], 0);
+                };
+                match op {
+                    DerivOp::DPdx => deriv_axis(self, 0xf5, 0xa0, d),
+                    DerivOp::DPdy => deriv_axis(self, 0xee, 0x44, d),
+                    DerivOp::Fwidth => {
+                        let dx = O::R(self.vreg(Class::V, 1), 0);
+                        let dy = O::R(self.vreg(Class::V, 1), 0);
+                        deriv_axis(self, 0xf5, 0xa0, dx);
+                        deriv_axis(self, 0xee, 0x44, dy);
+                        self.valu("V_AND_B32", dx, vec![dx, O::Imm(0x7fff_ffff)], 0);
+                        self.valu("V_AND_B32", dy, vec![dy, O::Imm(0x7fff_ffff)], 0);
+                        self.valu("V_ADD_F32", d, vec![dx, dy], 0);
+                    }
+                }
+            }
+            Op::ImageSample { image, sampler, coord } => {
+                let rsrc = self.image_rsrc(*image)?;
+                let samp = self.sampler_rsrc(*sampler)?;
+                let n = self.ty(*coord).comps() as u8;
+                let dim = if n == 1 { 0 } else if n == 2 { 1 } else { 2 };
+                let vaddr = self.vgroup(*coord)?;
+                let vdst = O::R(self.def_v(res.unwrap()), 0);
+                self.mi.push(MI::Sample {
+                    name: "IMAGE_SAMPLE",
+                    vdst,
+                    vaddr,
+                    rsrc,
+                    samp,
+                    dim,
+                    dmask: 0xf,
+                    unorm: false,
+                    addr_count: n,
+                });
+            }
+            Op::ImageSampleLod { image, sampler, coord, lod } => {
+                let rsrc = self.image_rsrc(*image)?;
+                let samp = self.sampler_rsrc(*sampler)?;
+                let n = self.ty(*coord).comps() as u8;
+                let dim = if n == 1 { 0 } else if n == 2 { 1 } else { 2 };
+                let vaddr = self.vreg(Class::V, n + 1);
+                for c in 0..n {
+                    let s = self.src(*coord, c)?;
+                    self.valu("V_MOV_B32", O::R(vaddr, c), vec![s], 0);
+                }
+                let ls = self.src(*lod, 0)?;
+                self.valu("V_MOV_B32", O::R(vaddr, n), vec![ls], 0);
+                let vdst = O::R(self.def_v(res.unwrap()), 0);
+                self.mi.push(MI::Sample {
+                    name: "IMAGE_SAMPLE_L",
+                    vdst,
+                    vaddr: O::R(vaddr, 0),
+                    rsrc,
+                    samp,
+                    dim,
+                    dmask: 0xf,
+                    unorm: false,
+                    addr_count: n + 1,
+                });
+            }
+            Op::ImageLoad { image, coord, lod } => {
+                let rsrc = self.image_rsrc(*image)?;
+                let n = self.ty(*coord).comps() as u8;
+                let dim = if n == 1 { 0 } else if n == 2 { 1 } else { 2 };
+                let (name, vaddr, addr_count) = match lod {
+                    None => ("IMAGE_LOAD", self.vgroup(*coord)?, n),
+                    Some(l) => {
+                        let va = self.vreg(Class::V, n + 1);
+                        for c in 0..n {
+                            let s = self.src(*coord, c)?;
+                            self.valu("V_MOV_B32", O::R(va, c), vec![s], 0);
+                        }
+                        let ls = self.src(*l, 0)?;
+                        self.valu("V_MOV_B32", O::R(va, n), vec![ls], 0);
+                        ("IMAGE_LOAD_MIP", O::R(va, 0), n + 1)
+                    }
+                };
+                let vdst = O::R(self.def_v(res.unwrap()), 0);
+                self.mi.push(MI::Image {
+                    name,
+                    vdst: Some(vdst),
+                    vaddr,
+                    rsrc,
+                    data: None,
+                    dim,
+                    dmask: 0xf,
+                    r128: false,
+                    addr_count,
+                });
+            }
+            Op::ImageStore { image, coord, texel } => {
+                let save = self.mask_fragment_side_effect_start();
+                let rsrc = self.image_rsrc(*image)?;
+                let n = self.ty(*coord).comps() as u8;
+                let dim = if n == 1 { 0 } else if n == 2 { 1 } else { 2 };
+                let vaddr = self.vgroup(*coord)?;
+                let data = self.vgroup(*texel)?;
+                self.mi.push(MI::Image {
+                    name: "IMAGE_STORE",
+                    vdst: None,
+                    vaddr,
+                    rsrc,
+                    data: Some(data),
+                    dim,
+                    dmask: 0xf,
+                    r128: false,
+                    addr_count: n,
+                });
+                self.mask_fragment_side_effect_end(save);
+            }
+            Op::ImageQuerySize { image, lod } => {
+                let rsrc = self.image_rsrc(*image)?;
+                let lod_v = match lod {
+                    Some(l) => self.in_vgpr(*l)?,
+                    None => {
+                        let z = self.vreg(Class::V, 1);
+                        self.valu("V_MOV_B32", O::R(z, 0), vec![O::Imm(0)], 0);
+                        O::R(z, 0)
+                    }
+                };
+                let tmp = self.vreg(Class::V, 4);
+                self.mi.push(MI::Image {
+                    name: "IMAGE_GET_RESINFO",
+                    vdst: Some(O::R(tmp, 0)),
+                    vaddr: lod_v,
+                    rsrc,
+                    data: None,
+                    dim: 1,
+                    dmask: 0xf,
+                    r128: false,
+                    addr_count: 1,
+                });
+                self.map.insert(res.unwrap(), (tmp, 0));
+            }
+            Op::RayQueryInitialize {
+                rq,
+                accel,
+                ray_flags,
+                cull_mask,
+                origin,
+                t_min,
+                direction,
+                t_max,
+            } => self.ray_query_init(*rq, *accel, *ray_flags, *cull_mask, *origin, *t_min, *direction, *t_max)?,
+            Op::RayQueryProceed(rq) => self.ray_query_proceed(*rq, res.unwrap())?,
+            Op::RayQueryTerminate(rq) => self.ray_query_terminate(*rq)?,
+            Op::RayQueryGenerateIntersection { rq, hit_t } => self.ray_query_generate_intersection(*rq, *hit_t)?,
+            Op::RayQueryConfirmIntersection(rq) => self.ray_query_confirm_intersection(*rq)?,
+            Op::RayQueryGet { rq, field, committed } => {
+                self.ray_query_get(*rq, *field, *committed, res.unwrap())?
+            }
+            Op::TraceRay { .. } | Op::ExecuteCallable { .. } => {
+                return unsup("TraceRay/ExecuteCallable require compile_rt_uber_kernel")
+            }
+            Op::IgnoreIntersection | Op::TerminateRay | Op::ReportIntersection { .. } => {
+                return unsup("IgnoreIntersection/TerminateRay/ReportIntersection require compile_rt_uber_kernel")
             }
         }
         Ok(())
@@ -1254,7 +1668,7 @@ impl<'a> Isel<'a> {
     }
 
     /// The lane's index in the wave.
-    fn lane_id(&mut self) -> O {
+    pub(crate) fn lane_id(&mut self) -> O {
         let t = O::R(self.vreg(Class::V, 1), 0);
         self.valu("V_MBCNT_LO_U32_B32", t, vec![O::Imm(u32::MAX), O::Imm(0)], 0);
         t
@@ -1422,7 +1836,13 @@ impl<'a> Isel<'a> {
     /// Number of VGPRs the hardware fills before the shader starts.
     pub fn input_vgprs(&self) -> u8 {
         match self.f.stage {
-            Stage::Compute => 1,
+            Stage::Compute
+            | Stage::RayGeneration
+            | Stage::ClosestHit
+            | Stage::Miss
+            | Stage::AnyHit
+            | Stage::Intersection
+            | Stage::Callable => 1,
             Stage::Vertex => 5,
             Stage::Fragment => self.ps_vgpr(1 << 16),
         }
@@ -1543,6 +1963,43 @@ impl<'a> Isel<'a> {
                     self.valu("V_BFE_U32", d, vec![O::PV(0), O::Imm(0), O::Imm(10)], 0);
                     self.valu("V_MAD_U32_U24", d, vec![O::R(t, 0), O::Imm(ls[0]), d], 0);
                     self.valu("V_LSHRREV_B32", d, vec![O::Imm(5), d], 0);
+                }
+            }
+            Builtin::LaunchId => {
+                let d = self.def_v(r);
+                for k in (0..3u8).filter(|k| want & (1 << k) != 0) {
+                    self.valu("V_BFE_U32", O::R(d, k), vec![O::PV(0), O::Imm(10 * k as u32), O::Imm(10)], 0);
+                    let g = self.tgid(k);
+                    self.valu("V_MAD_U32_U24", O::R(d, k), vec![g, O::Imm(ls[k as usize]), O::R(d, k)], 0);
+                }
+            }
+            Builtin::LaunchSize => {
+                let d = self.def_v(r);
+                if let Some(base) = self.abi.num_workgroups_sgpr() {
+                    for k in (0..3u8).filter(|k| want & (1 << k) != 0) {
+                        self.valu("V_MUL_LO_U32", O::R(d, k), vec![O::PS(base + k), O::Imm(ls[k as usize])], 0);
+                    }
+                } else {
+                    for k in (0..3u8).filter(|k| want & (1 << k) != 0) {
+                        self.valu("V_MOV_B32", O::R(d, k), vec![O::Imm(0)], 0);
+                    }
+                }
+            }
+            Builtin::WorldRayOrigin
+            | Builtin::WorldRayDirection
+            | Builtin::ObjectRayOrigin
+            | Builtin::ObjectRayDirection
+            | Builtin::RayTmin
+            | Builtin::RayTmax
+            | Builtin::InstanceCustomIndex
+            | Builtin::InstanceId
+            | Builtin::HitKind
+            | Builtin::IncomingRayFlags
+            | Builtin::RayGeometryIndex => {
+                let n = self.ty(r).comps() as u8;
+                let d = self.def_v(r);
+                for k in 0..n {
+                    self.valu("V_MOV_B32", O::R(d, k), vec![O::Imm(0)], 0);
                 }
             }
         }
@@ -1724,26 +2181,155 @@ impl<'a> Isel<'a> {
         Ok(())
     }
 
+    fn priv_key(sp: Space, idx: u32) -> (u8, u32) {
+        let tag = match sp {
+            Space::Private(_) => 0,
+            Space::RayPayload(_) => 1,
+            Space::HitAttribute(_) => 2,
+            Space::CallableData(_) => 3,
+            _ => 4,
+        };
+        (tag, idx)
+    }
+
+    fn preallocate_entry_state(&mut self) -> Result<(), Error> {
+        const MAX_ENTRY_STATE_SLOT_DWORDS: u32 = 1024;
+        const MAX_ENTRY_STATE_TOTAL_DWORDS: u32 = 4096;
+
+        let mut rq_accels: Vec<(u32, (u32, u32))> = vec![];
+        let mut priv_sizes: HashMap<(u8, u32), u32> = HashMap::new();
+        let f = self.f;
+        let mut consts_pre: HashMap<ValueId, u32> = HashMap::new();
+        region_visit(&f.body, &mut |i| {
+            if let (Op::Const(c), Some(r)) = (&i.op, i.result) {
+                consts_pre.insert(r, *c);
+            }
+        });
+        let mut scan_err: Option<Error> = None;
+        region_visit(&f.body, &mut |i| {
+            if scan_err.is_some() {
+                return;
+            }
+            match &i.op {
+                Op::RayQueryInitialize { rq, accel, .. } => {
+                    if !rq_accels.iter().any(|(q, _)| q == rq) {
+                        rq_accels.push((*rq, *accel));
+                    }
+                }
+                Op::Load(sp @ (Space::Private(idx) | Space::RayPayload(idx) | Space::HitAttribute(idx) | Space::CallableData(idx)), off) => {
+                    let key = Self::priv_key(*sp, *idx);
+                    let comps = i.result.map_or(1, |r| f.ty(r).comps() as u32);
+                    let need = match consts_pre.get(off) {
+                        Some(&o) => match o.checked_div(4).and_then(|w| w.checked_add(comps)) {
+                            Some(n) => n,
+                            None => {
+                                scan_err = Some(Error::Unsupported("entry state offset overflow".into()));
+                                return;
+                            }
+                        },
+                        None => 16,
+                    };
+                    if need > MAX_ENTRY_STATE_SLOT_DWORDS {
+                        scan_err = Some(Error::Unsupported(format!(
+                            "entry state slot {sp:?} exceeds {MAX_ENTRY_STATE_SLOT_DWORDS} dwords ({need} requested)"
+                        )));
+                        return;
+                    }
+                    let e = priv_sizes.entry(key).or_insert(0);
+                    *e = (*e).max(need);
+                }
+                Op::Store(sp @ (Space::Private(idx) | Space::RayPayload(idx) | Space::HitAttribute(idx) | Space::CallableData(idx)), off, v) => {
+                    let key = Self::priv_key(*sp, *idx);
+                    let comps = f.ty(*v).comps() as u32;
+                    let need = match consts_pre.get(off) {
+                        Some(&o) => match o.checked_div(4).and_then(|w| w.checked_add(comps)) {
+                            Some(n) => n,
+                            None => {
+                                scan_err = Some(Error::Unsupported("entry state offset overflow".into()));
+                                return;
+                            }
+                        },
+                        None => 16,
+                    };
+                    if need > MAX_ENTRY_STATE_SLOT_DWORDS {
+                        scan_err = Some(Error::Unsupported(format!(
+                            "entry state slot {sp:?} exceeds {MAX_ENTRY_STATE_SLOT_DWORDS} dwords ({need} requested)"
+                        )));
+                        return;
+                    }
+                    let e = priv_sizes.entry(key).or_insert(0);
+                    *e = (*e).max(need);
+                }
+                _ => {}
+            }
+        });
+        if let Some(e) = scan_err {
+            return Err(e);
+        }
+        for (i, &bytes) in f.privates.iter().enumerate() {
+            let dw = bytes.div_ceil(4).max(1);
+            if dw > MAX_ENTRY_STATE_SLOT_DWORDS {
+                return Err(Error::Unsupported(format!(
+                    "private slot {i} exceeds {MAX_ENTRY_STATE_SLOT_DWORDS} dwords ({dw} requested)"
+                )));
+            }
+            if let Some(sz) = priv_sizes.get_mut(&(0, i as u32)) {
+                *sz = (*sz).max(dw);
+            }
+        }
+        let mut keys: Vec<_> = priv_sizes.into_iter().collect();
+        keys.sort_by_key(|(k, _)| *k);
+        let mut total_dwords = 0u32;
+        for &(_, dwords) in &keys {
+            let alloc_dw = dwords.max(1);
+            if alloc_dw > MAX_ENTRY_STATE_SLOT_DWORDS {
+                return Err(Error::Unsupported(format!(
+                    "entry state slot exceeds {MAX_ENTRY_STATE_SLOT_DWORDS} dwords ({alloc_dw} requested)"
+                )));
+            }
+            total_dwords = total_dwords
+                .checked_add(alloc_dw)
+                .ok_or_else(|| Error::Unsupported("total entry state dwords overflow".into()))?;
+            if total_dwords > MAX_ENTRY_STATE_TOTAL_DWORDS {
+                return Err(Error::Unsupported(format!(
+                    "total entry state exceeds {MAX_ENTRY_STATE_TOTAL_DWORDS} dwords ({total_dwords} requested)"
+                )));
+            }
+        }
+        for (key, dwords) in keys {
+            let mut regs = Vec::with_capacity(dwords.max(1) as usize);
+            for _ in 0..dwords.max(1) {
+                let vr = self.vreg(Class::V, 1);
+                self.valu("V_MOV_B32", O::R(vr, 0), vec![O::Imm(0)], 0);
+                regs.push(vr);
+            }
+            self.priv_slots.insert(key, regs);
+        }
+        self.preallocate_ray_queries(&rq_accels)
+    }
+
     pub fn run(&mut self) -> Result<(), Error> {
         self.load_descriptor_table();
+        self.preallocate_entry_state()?;
         self.ret = self.vreg(Class::S, 1);
         let r = self.ret;
         self.salu("S_MOV_B32", O::R(r, 0), vec![O::Imm(0)]);
         let f = self.f;
-        if f.stage != Stage::Compute {
-            return self.run_graphics();
-        }
-        self.region(&f.body)?;
-        // Mask bookkeeping at the very end is dead: nothing runs after it.
-        while let Some(MI::Salu { dst, .. }) = self.mi.last() {
-            if *dst == O::Exec || *dst == O::R(r, 0) {
-                self.mi.pop();
-            } else {
-                break;
+        let is_graphics = matches!(f.stage, Stage::Vertex | Stage::Fragment);
+        if !is_graphics {
+            self.region(&f.body)?;
+            // Mask bookkeeping at the very end is dead: nothing runs after it.
+            while let Some(MI::Salu { dst, .. }) = self.mi.last() {
+                if *dst == O::Exec || *dst == O::R(r, 0) {
+                    self.mi.pop();
+                } else {
+                    break;
+                }
             }
+            self.mi.push(MI::Endpgm);
+            return Ok(());
         }
-        self.mi.push(MI::Endpgm);
-        Ok(())
+        return self.run_graphics();
     }
 
     /// Fragment inputs, all at entry (in whole-quad mode, before any
@@ -1752,10 +2338,16 @@ impl<'a> Isel<'a> {
     fn ps_inputs(&mut self) -> Result<(), Error> {
         let f = self.f;
         // Loads and quad shuffles need helper lanes even when the source pixel
-        // is uncovered. Restore exact coverage before running the shader body.
-        let coverage = O::R(self.vreg(Class::S, 1), 0);
-        self.salu("S_MOV_B32", coverage, vec![O::Exec]);
-        self.salu("S_WQM_B32", O::Exec, vec![coverage]);
+        // is uncovered. Restore exact coverage before running the shader body
+        // unless the body itself requires whole-quad mode.
+        let local_coverage = if !self.needs_wqm {
+            let cov = O::R(self.vreg(Class::S, 1), 0);
+            self.salu("S_MOV_B32", cov, vec![O::Exec]);
+            self.salu("S_WQM_B32", O::Exec, vec![cov]);
+            Some(cov)
+        } else {
+            None
+        };
         let mask = O::PS(self.abi.user_base() + self.abi.user_sgprs());
         self.salu("S_MOV_B32", O::PS(M0), vec![mask]);
         let mut raw = vec![];
@@ -1792,7 +2384,9 @@ impl<'a> Isel<'a> {
                 }
             }
         }
-        self.salu("S_MOV_B32", O::Exec, vec![coverage]);
+        if let Some(cov) = local_coverage {
+            self.salu("S_MOV_B32", O::Exec, vec![cov]);
+        }
         Ok(())
     }
 
@@ -1833,8 +2427,21 @@ impl<'a> Isel<'a> {
             self.exp_regs.push(r);
         }
         let l_end = self.label();
-        if f.stage == Stage::Fragment && !f.inputs.is_empty() {
-            self.ps_inputs()?;
+        if f.stage == Stage::Fragment {
+            if self.has_demote {
+                let k = self.vreg(Class::S, 1);
+                self.killed = k;
+                self.salu("S_MOV_B32", O::R(k, 0), vec![O::Imm(0)]);
+            }
+            if self.needs_wqm {
+                let cov = self.vreg(Class::S, 1);
+                self.coverage = cov;
+                self.salu("S_MOV_B32", O::R(cov, 0), vec![O::Exec]);
+                self.salu("S_WQM_B32", O::Exec, vec![O::R(cov, 0)]);
+            }
+            if !f.inputs.is_empty() {
+                self.ps_inputs()?;
+            }
         }
         let mut lane_keep = None;
         if f.stage == Stage::Vertex {
@@ -1875,21 +2482,189 @@ impl<'a> Isel<'a> {
             self.valu("V_CMP_GT_U32", c, vec![nv, lane], 0);
             self.salu("S_MOV_B32", O::Exec, vec![c]);
             self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_end });
-            if let (Some(layout), Some(saddr)) = (self.abi.vertex_fetch, self.abi.vertex_buffer_sgpr()) {
+            let attrs = self.abi.vertex_attributes().to_vec();
+            if !attrs.is_empty() {
+                use crate::vertex_fetch::VertexFormat;
                 // Fetch only in live vertex lanes, after the primitive export.
-                let address = O::R(self.vreg(Class::V, 1), 0);
-                self.valu("V_ADD_NC_U32", address, vec![O::PS(self.abi.base_vertex_sgpr()), O::PV(3)], 0);
-                self.valu("V_MUL_LO_U32", address, vec![address, O::Imm(layout.stride())], 0);
+                let bindings = self.abi.vertex_bindings();
+                let mut binding_va: HashMap<u32, O> = HashMap::new();
+                if let Some(saddr) = self.abi.vertex_buffer_sgpr() {
+                    binding_va.insert(bindings[0], O::PS(saddr));
+                } else if let Some(vtbl) = self.abi.vertex_table_sgpr() {
+                    for (idx, b) in bindings.iter().enumerate() {
+                        let va = self.vreg(Class::S, 2);
+                        self.mi.push(MI::Smem {
+                            name: "S_LOAD_B64",
+                            sdst: O::R(va, 0),
+                            sbase: O::PS(vtbl),
+                            soff: None,
+                            ioff: (idx * 8) as i32,
+                        });
+                        binding_va.insert(*b, O::R(va, 0));
+                    }
+                }
+                let base_sgpr = self.abi.base_vertex_sgpr();
+                let mut vtx_idx: Option<O> = None;
+                let mut inst_idx: Option<O> = None;
+                let mut addr_cache: HashMap<(u32, u32, bool), O> = HashMap::new();
                 // Space::Input indexes the GIR input list, independent of its location order.
                 for input in &f.inputs {
-                    let (name, width, ioff) = match input.location {
-                        0 => ("GLOBAL_LOAD_B96", 3, 0),
-                        1 => ("GLOBAL_LOAD_B128", 4, 12),
-                        _ => return unsup("unsupported vertex attribute location"),
+                    let Some(attr) = attrs.iter().find(|a| a.location == input.location).copied() else {
+                        return unsup(format!("vertex input location {} missing from vertex attributes", input.location));
                     };
-                    let dest = self.vreg(Class::V, width);
-                    self.mi.push(MI::Global { name, vdst: Some(O::R(dest, 0)), vaddr: address,
-                        saddr: O::PS(saddr), data: None, ioff, th: 0, scope: 0 });
+                    let Some(fmt) = VertexFormat::from_vk_format(attr.format) else {
+                        return unsup(format!("unsupported vertex attribute format {}", attr.format));
+                    };
+                    let saddr = *binding_va
+                        .get(&attr.binding)
+                        .ok_or_else(|| Error::Internal(format!("vertex binding {} missing", attr.binding)))?;
+                    let addr = if let Some(&cached) = addr_cache.get(&(attr.binding, attr.stride, attr.per_instance)) {
+                        cached
+                    } else {
+                        let idx_v = if attr.per_instance {
+                            if let Some(v) = inst_idx {
+                                v
+                            } else {
+                                let v = O::R(self.vreg(Class::V, 1), 0);
+                                self.valu("V_ADD_NC_U32", v, vec![O::PS(base_sgpr + 1), O::PV(4)], 0);
+                                inst_idx = Some(v);
+                                v
+                            }
+                        } else if let Some(v) = vtx_idx {
+                            v
+                        } else {
+                            let v = O::R(self.vreg(Class::V, 1), 0);
+                            self.valu("V_ADD_NC_U32", v, vec![O::PS(base_sgpr), O::PV(3)], 0);
+                            vtx_idx = Some(v);
+                            v
+                        };
+                        let a = O::R(self.vreg(Class::V, 1), 0);
+                        self.valu("V_MUL_LO_U32", a, vec![idx_v, O::Imm(attr.stride)], 0);
+                        addr_cache.insert((attr.binding, attr.stride, attr.per_instance), a);
+                        a
+                    };
+                    let (vaddr, ioff) = if attr.offset < (1 << 23) {
+                        (addr, attr.offset as i32)
+                    } else {
+                        let a = O::R(self.vreg(Class::V, 1), 0);
+                        self.valu("V_ADD_NC_U32", a, vec![addr, O::Imm(attr.offset)], 0);
+                        (a, 0)
+                    };
+                    let out_comps = input.ty.comps() as u8;
+                    let fmt_comps = fmt.components();
+                    let dest = self.vreg(Class::V, out_comps);
+                    match fmt {
+                        VertexFormat::R32Sfloat
+                        | VertexFormat::R32G32Sfloat
+                        | VertexFormat::R32G32B32Sfloat
+                        | VertexFormat::R32G32B32A32Sfloat => {
+                            let (name, load_w) = match fmt {
+                                VertexFormat::R32Sfloat => ("GLOBAL_LOAD_B32", 1),
+                                VertexFormat::R32G32Sfloat => ("GLOBAL_LOAD_B64", 2),
+                                VertexFormat::R32G32B32Sfloat => ("GLOBAL_LOAD_B96", 3),
+                                VertexFormat::R32G32B32A32Sfloat => ("GLOBAL_LOAD_B128", 4),
+                                _ => unreachable!(),
+                            };
+                            if out_comps == load_w {
+                                self.mi.push(MI::Global {
+                                    name,
+                                    vdst: Some(O::R(dest, 0)),
+                                    vaddr,
+                                    saddr,
+                                    data: None,
+                                    ioff,
+                                    th: 0,
+                                    scope: 0,
+                                });
+                            } else {
+                                let raw = self.vreg(Class::V, load_w);
+                                self.mi.push(MI::Global {
+                                    name,
+                                    vdst: Some(O::R(raw, 0)),
+                                    vaddr,
+                                    saddr,
+                                    data: None,
+                                    ioff,
+                                    th: 0,
+                                    scope: 0,
+                                });
+                                for c in 0..out_comps.min(load_w) {
+                                    self.valu("V_MOV_B32", O::R(dest, c), vec![O::R(raw, c)], 0);
+                                }
+                            }
+                        }
+                        VertexFormat::R8G8B8A8Unorm => {
+                            let packed = O::R(self.vreg(Class::V, 1), 0);
+                            self.mi.push(MI::Global {
+                                name: "GLOBAL_LOAD_B32",
+                                vdst: Some(packed),
+                                vaddr,
+                                saddr,
+                                data: None,
+                                ioff,
+                                th: 0,
+                                scope: 0,
+                            });
+                            let inv_255 = (1.0f32 / 255.0f32).to_bits();
+                            for c in 0..out_comps.min(4) {
+                                let byte_v = O::R(self.vreg(Class::V, 1), 0);
+                                self.valu("V_BFE_U32", byte_v, vec![packed, O::Imm(c as u32 * 8), O::Imm(8)], 0);
+                                self.valu("V_CVT_F32_U32", O::R(dest, c), vec![byte_v], 0);
+                                self.valu("V_MUL_F32", O::R(dest, c), vec![O::R(dest, c), O::Imm(inv_255)], 0);
+                            }
+                        }
+                        VertexFormat::R16G16Sfloat => {
+                            let packed = O::R(self.vreg(Class::V, 1), 0);
+                            self.mi.push(MI::Global {
+                                name: "GLOBAL_LOAD_B32",
+                                vdst: Some(packed),
+                                vaddr,
+                                saddr,
+                                data: None,
+                                ioff,
+                                th: 0,
+                                scope: 0,
+                            });
+                            for c in 0..out_comps.min(2) {
+                                let h = if c == 0 {
+                                    packed
+                                } else {
+                                    let t = O::R(self.vreg(Class::V, 1), 0);
+                                    self.valu("V_LSHRREV_B32", t, vec![O::Imm(16), packed], 0);
+                                    t
+                                };
+                                self.mi.push(MI::Valu { name: "V_CVT_F32_F16", dst: O::R(dest, c), sdst: None, src: vec![h], neg: 0 });
+                            }
+                        }
+                        VertexFormat::R16G16B16A16Sfloat => {
+                            let packed = self.vreg(Class::V, 2);
+                            self.mi.push(MI::Global {
+                                name: "GLOBAL_LOAD_B64",
+                                vdst: Some(O::R(packed, 0)),
+                                vaddr,
+                                saddr,
+                                data: None,
+                                ioff,
+                                th: 0,
+                                scope: 0,
+                            });
+                            for c in 0..out_comps.min(4) {
+                                let word = O::R(packed, c / 2);
+                                let h = if c % 2 == 0 {
+                                    word
+                                } else {
+                                    let t = O::R(self.vreg(Class::V, 1), 0);
+                                    self.valu("V_LSHRREV_B32", t, vec![O::Imm(16), word], 0);
+                                    t
+                                };
+                                self.mi.push(MI::Valu { name: "V_CVT_F32_F16", dst: O::R(dest, c), sdst: None, src: vec![h], neg: 0 });
+                            }
+                        }
+                    }
+                    for c in fmt_comps..out_comps {
+                        let def_bits = if c == 3 { 1.0f32.to_bits() } else { 0 };
+                        self.valu("V_MOV_B32", O::R(dest, c), vec![O::Imm(def_bits)], 0);
+                    }
                     self.in_regs.push(dest);
                 }
             }
@@ -1898,6 +2673,16 @@ impl<'a> Isel<'a> {
         self.region(&f.body)?;
         let r = self.ret;
         self.salu("S_OR_B32", O::Exec, vec![O::Exec, O::R(r, 0)]);
+        if f.stage == Stage::Fragment {
+            if self.needs_wqm {
+                let cov = self.coverage;
+                self.salu("S_AND_B32", O::Exec, vec![O::Exec, O::R(cov, 0)]);
+            }
+            if self.has_demote {
+                let kil = self.killed;
+                self.salu("S_AND_NOT1_B32", O::Exec, vec![O::Exec, O::R(kil, 0)]);
+            }
+        }
         // Exports: depth first, then colours / position; the last is `done`.
         let mut order: Vec<usize> = (0..f.outputs.len()).collect();
         order.sort_by_key(|i| !matches!(f.outputs[*i].kind, OutputKind::FragDepth));

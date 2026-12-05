@@ -97,7 +97,19 @@ fn sweep(r: &mut Region, uses: &HashMap<ValueId, usize>) -> bool {
     for mut node in std::mem::take(r) {
         match &mut node {
             Node::Inst(i) => {
-                if (i.op.is_pure() || matches!(i.op, Op::Load(..) | Op::Subgroup(..))) && i.result.map_or(false, |v| !used(&v)) {
+                if (i.op.is_pure()
+                    || matches!(
+                        i.op,
+                        Op::Load(..)
+                            | Op::Subgroup(..)
+                            | Op::Deriv(..)
+                            | Op::ImageSample { .. }
+                            | Op::ImageSampleLod { .. }
+                            | Op::ImageLoad { .. }
+                            | Op::RayQueryGet { .. }
+                    ))
+                    && i.result.map_or(false, |v| !used(&v))
+                {
                     changed = true;
                     continue;
                 }
@@ -182,7 +194,17 @@ fn mark(r: &Region, live: &mut std::collections::HashSet<ValueId>, ifs: &mut Vec
                         }
                     }
                 }
-                op if op.is_pure() || matches!(op, Op::Load(..) | Op::Subgroup(..)) => {
+                op if op.is_pure()
+                    || matches!(
+                        op,
+                        Op::Load(..)
+                            | Op::Subgroup(..)
+                            | Op::Deriv(..)
+                            | Op::ImageSample { .. }
+                            | Op::ImageSampleLod { .. }
+                            | Op::ImageLoad { .. }
+                            | Op::RayQueryGet { .. }
+                    ) => {
                     if i.result.is_some_and(|v| live.contains(&v)) {
                         for o in op.operands() {
                             add(o, live);

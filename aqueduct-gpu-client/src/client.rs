@@ -383,6 +383,124 @@ impl GpuClient {
         self.send(OP_GPU_PIPELINE_DESTROY, 0, &req)
     }
 
+    // ─── Buffer device address & ray tracing ───────────────────────
+
+    /// Query the GPU virtual address of a buffer (`OP_GPU_BUFFER_DEVICE_ADDRESS`).
+    pub fn get_buffer_device_address(&mut self, buffer_id: ResourceId) -> GpuClientResult<u64> {
+        let req = BufferDeviceAddressPayload { buffer_id };
+        self.send(OP_GPU_BUFFER_DEVICE_ADDRESS, flag::RESPONSE_EXPECTED, &req)?;
+        let resp: BufferDeviceAddressResponse = self.recv_response(OP_GPU_BUFFER_DEVICE_ADDRESS)?;
+        Ok(resp.address)
+    }
+
+    /// Query acceleration structure storage and scratch sizes (`OP_GPU_AS_BUILD_SIZES`).
+    pub fn get_as_build_sizes(
+        &mut self,
+        req: AsBuildSizesPayload,
+    ) -> GpuClientResult<AsBuildSizesResponse> {
+        self.send(OP_GPU_AS_BUILD_SIZES, flag::RESPONSE_EXPECTED, &req)?;
+        self.recv_response(OP_GPU_AS_BUILD_SIZES)
+    }
+
+    /// Create an acceleration structure (`OP_GPU_AS_CREATE`), allocating a fresh ID.
+    pub fn create_acceleration_structure(
+        &mut self,
+        mut params: AsCreatePayload,
+    ) -> GpuClientResult<AsCreateResponse> {
+        params.as_id = self.alloc_id()?;
+        self.create_acceleration_structure_with_id(params)
+    }
+
+    /// Create an acceleration structure (`OP_GPU_AS_CREATE`) using a caller-supplied ID.
+    pub fn create_acceleration_structure_with_id(
+        &mut self,
+        params: AsCreatePayload,
+    ) -> GpuClientResult<AsCreateResponse> {
+        self.send(OP_GPU_AS_CREATE, flag::RESPONSE_EXPECTED, &params)?;
+        self.recv_response(OP_GPU_AS_CREATE)
+    }
+
+    /// Destroy an acceleration structure (`OP_GPU_AS_DESTROY`).
+    pub fn destroy_acceleration_structure(&mut self, as_id: ResourceId) -> GpuClientResult<()> {
+        let req = AsDestroyPayload { as_id };
+        self.send(OP_GPU_AS_DESTROY, 0, &req)
+    }
+
+    /// Create a ray-tracing pipeline (`OP_GPU_RT_PIPELINE_CREATE`), allocating a fresh ID.
+    pub fn create_rt_pipeline(
+        &mut self,
+        mut params: RtPipelineCreatePayload,
+    ) -> GpuClientResult<ResourceId> {
+        params.pipeline_id = self.alloc_id()?;
+        let id = params.pipeline_id;
+        self.create_rt_pipeline_with_id(params)?;
+        Ok(id)
+    }
+
+    /// Create a ray-tracing pipeline (`OP_GPU_RT_PIPELINE_CREATE`) using a caller-supplied ID.
+    pub fn create_rt_pipeline_with_id(
+        &mut self,
+        params: RtPipelineCreatePayload,
+    ) -> GpuClientResult<()> {
+        let pid = params.pipeline_id;
+        self.send(OP_GPU_RT_PIPELINE_CREATE, flag::RESPONSE_EXPECTED, &params)?;
+        let resp: RtPipelineCreateResponse = self.recv_response(OP_GPU_RT_PIPELINE_CREATE)?;
+        if !resp.ok {
+            return Err(GpuClientError::Validation {
+                opcode: OP_GPU_RT_PIPELINE_CREATE,
+                resource_id: Some(pid),
+                diagnostic: resp
+                    .diagnostic
+                    .unwrap_or_else(|| "ray-tracing pipeline creation failed".into()),
+            });
+        }
+        Ok(())
+    }
+
+    /// Query packed SBT shader group handles (`OP_GPU_RT_SHADER_GROUP_HANDLES`).
+    pub fn get_rt_shader_group_handles(
+        &mut self,
+        pipeline_id: ResourceId,
+        first_group: u32,
+        group_count: u32,
+    ) -> GpuClientResult<RtShaderGroupHandlesResponse> {
+        let req = RtShaderGroupHandlesPayload {
+            pipeline_id,
+            first_group,
+            group_count,
+        };
+        self.send(OP_GPU_RT_SHADER_GROUP_HANDLES, flag::RESPONSE_EXPECTED, &req)?;
+        let resp: RtShaderGroupHandlesResponse =
+            self.recv_response(OP_GPU_RT_SHADER_GROUP_HANDLES)?;
+        if let Some(diag) = resp.diagnostic {
+            return Err(GpuClientError::Validation {
+                opcode: OP_GPU_RT_SHADER_GROUP_HANDLES,
+                resource_id: Some(pipeline_id),
+                diagnostic: diag,
+            });
+        }
+        let expected_len = usize::try_from(group_count)
+            .ok()
+            .and_then(|gc| {
+                usize::try_from(resp.handle_size)
+                    .ok()
+                    .and_then(|hs| gc.checked_mul(hs))
+            });
+        if (group_count > 0 && resp.handle_size == 0) || expected_len != Some(resp.handles.len()) {
+            return Err(GpuClientError::Validation {
+                opcode: OP_GPU_RT_SHADER_GROUP_HANDLES,
+                resource_id: Some(pipeline_id),
+                diagnostic: format!(
+                    "malformed RT shader group handles response: len={} != group_count({}) * handle_size({})",
+                    resp.handles.len(),
+                    group_count,
+                    resp.handle_size,
+                ),
+            });
+        }
+        Ok(resp)
+    }
+
     // ─── Frame submit + fence wait ────────────────────────────────
 
     /// Submit a complete frame command stream. Consumes the
@@ -552,6 +670,30 @@ impl GpuClient {
     pub fn checked_graphics(&self) -> bool {
         self.checked_compute() && self.handshake.as_ref().is_some_and(|h|
             h.caps & HandshakeResponse::CAPS_CHECKED_GRAPHICS != 0)
+    }
+
+    /// Host supports full Vulkan 1.3 graphics (`CAPS_FULL_GRAPHICS`).
+    pub fn full_graphics(&self) -> bool {
+        self.handshake.as_ref().is_some_and(|h|
+            h.caps & HandshakeResponse::CAPS_FULL_GRAPHICS != 0)
+    }
+
+    /// Host supports `VK_KHR_buffer_device_address`.
+    pub fn buffer_device_address(&self) -> bool {
+        self.handshake.as_ref().is_some_and(|h|
+            h.caps & HandshakeResponse::CAPS_BUFFER_DEVICE_ADDRESS != 0)
+    }
+
+    /// Host supports `VK_KHR_ray_query` + acceleration structures.
+    pub fn ray_query(&self) -> bool {
+        self.handshake.as_ref().is_some_and(|h|
+            h.caps & HandshakeResponse::CAPS_RAY_QUERY != 0)
+    }
+
+    /// Host supports `VK_KHR_ray_tracing_pipeline`.
+    pub fn ray_tracing_pipeline(&self) -> bool {
+        self.handshake.as_ref().is_some_and(|h|
+            h.caps & HandshakeResponse::CAPS_RAY_TRACING_PIPELINE != 0)
     }
 
     fn send<T: serde::Serialize>(&mut self, op: u16, flags: u16, payload: &T) -> GpuClientResult<()> {

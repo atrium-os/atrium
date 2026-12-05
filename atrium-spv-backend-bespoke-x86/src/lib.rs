@@ -183,6 +183,7 @@ pub fn compile_blob(module: &Module, _target: Target) -> Result<BlobOutput, Back
             ShaderStage::Vertex => entries.vs = Some(off),
             ShaderStage::Fragment => entries.fs = Some(off),
             ShaderStage::Compute => entries.cs = Some(off),
+            other => return Err(BackendError::Unsupported(format!("shader stage {other:?} not supported on x86"))),
         }
         code.extend_from_slice(&body);
     }
@@ -209,6 +210,7 @@ fn exported_symbol_name(func: &Function) -> String {
         ShaderStage::Vertex => "atrium_vs_main".to_string(),
         ShaderStage::Fragment => "atrium_fs_main".to_string(),
         ShaderStage::Compute => "atrium_cs_main".to_string(),
+        _ => format!("atrium_{:?}_main", func.stage),
     }
 }
 

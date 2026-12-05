@@ -3600,6 +3600,7 @@ fn build_signature(
             // the shader declares no workgroup-shared memory.
             params.push(AbiParam::new(pointer_type)); // workgroup_buf
         }
+        other => return Err(BackendError::Unsupported(format!("shader stage {other:?} not supported on tier-2"))),
     }
 
     Ok(Signature {
@@ -3628,6 +3629,7 @@ fn exported_symbol_name(func: &atrium_spv_ir::Function) -> String {
         ShaderStage::Vertex   => "atrium_vs_main".to_string(),
         ShaderStage::Fragment => "atrium_fs_main".to_string(),
         ShaderStage::Compute  => "atrium_cs_main".to_string(),
+        _ => format!("atrium_{:?}_main", func.stage),
     }
 }
 

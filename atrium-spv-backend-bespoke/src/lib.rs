@@ -228,6 +228,7 @@ pub fn compile_blob(module: &Module, target: Target)
             ShaderStage::Vertex   => entries.vs = Some(off),
             ShaderStage::Fragment => entries.fs = Some(off),
             ShaderStage::Compute  => entries.cs = Some(off),
+            other => return Err(BackendError::Unsupported(format!("shader stage {other:?} not supported on arm64"))),
         }
         let fs_main_len = body.len();
         code.extend_from_slice(&body);
@@ -483,6 +484,7 @@ fn emit_function(
         // + push_constants).  Op::Store through a
         // StorageBuffer pointer routes here.
         ShaderStage::Compute  => asm::Xreg(2),
+        other => return Err(BackendError::Unsupported(format!("shader stage {other:?} not supported on arm64"))),
     };
     let w_tmp = asm::Wreg(9);
 
@@ -7588,6 +7590,7 @@ fn exported_symbol_name(func: &Function) -> String {
         ShaderStage::Vertex   => "atrium_vs_main".to_string(),
         ShaderStage::Fragment => "atrium_fs_main".to_string(),
         ShaderStage::Compute  => "atrium_cs_main".to_string(),
+        _ => format!("atrium_{:?}_main", func.stage),
     }
 }
 

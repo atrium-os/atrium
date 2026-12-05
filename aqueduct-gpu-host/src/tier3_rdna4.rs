@@ -15,6 +15,7 @@ mod shader;
 
 use aqueduct_gpu::backends::{BackendId, GpuVendor};
 pub mod direct;
+pub(crate) mod direct_wave_a;
 #[cfg(target_os = "freebsd")]
 mod device;
 #[cfg(target_os = "freebsd")]

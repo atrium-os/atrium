@@ -20,12 +20,26 @@ use rspirv::dr::{Block, Function, Instruction, Module, Operand};
 use rspirv::spirv::{Op, Word};
 use std::collections::{HashMap, HashSet};
 
+const MAX_INLINE_INSTRUCTIONS: usize = 262_144;
+const MAX_INLINE_BLOCKS: usize = 65_536;
+
 fn has_calls(f: &Function) -> bool {
     f.blocks.iter().any(|b| b.instructions.iter().any(|i| i.class.opcode == Op::FunctionCall))
 }
 
 fn fid(f: &Function) -> Option<Word> {
     f.def.as_ref().and_then(|d| d.result_id)
+}
+
+fn block_label(b: &Block) -> Result<Word, FrontendError> {
+    b.label
+        .as_ref()
+        .and_then(|l| l.result_id)
+        .ok_or_else(|| FrontendError::Malformed("block missing OpLabel result id".into()))
+}
+
+fn count_insts(f: &Function) -> usize {
+    f.blocks.iter().map(|b| b.instructions.len()).sum()
 }
 
 /// Rename an operand id through `map` (ids not in the map are global).
@@ -52,8 +66,34 @@ impl Ids<'_> {
     }
 }
 
+struct InlineBudget {
+    insts: usize,
+    blocks: usize,
+}
+
+impl InlineBudget {
+    fn consume(&mut self, add_insts: usize, add_blocks: usize) -> Result<(), FrontendError> {
+        self.insts = self.insts.checked_add(add_insts)
+            .filter(|&n| n <= MAX_INLINE_INSTRUCTIONS)
+            .ok_or_else(|| FrontendError::Unsupported(format!(
+                "inlining exceeded instruction budget ({MAX_INLINE_INSTRUCTIONS})"
+            )))?;
+        self.blocks = self.blocks.checked_add(add_blocks)
+            .filter(|&n| n <= MAX_INLINE_BLOCKS)
+            .ok_or_else(|| FrontendError::Unsupported(format!(
+                "inlining exceeded block budget ({MAX_INLINE_BLOCKS})"
+            )))?;
+        Ok(())
+    }
+}
+
 /// Inline every call in `caller` (callees must already be call-free).
-fn inline_into(caller: &mut Function, callees: &HashMap<Word, Function>, ids: &mut Ids) -> Result<(), FrontendError> {
+fn inline_into(
+    caller: &mut Function,
+    callees: &HashMap<Word, Function>,
+    ids: &mut Ids,
+    budget: &mut InlineBudget,
+) -> Result<(), FrontendError> {
     let mut hoisted: Vec<Instruction> = vec![];
     loop {
         // First call site.
@@ -67,6 +107,10 @@ fn inline_into(caller: &mut Function, callees: &HashMap<Word, Function>, ids: &m
             other => return Err(FrontendError::Malformed(format!("OpFunctionCall callee operand {other:?}"))),
         };
         let callee = callees.get(&callee_id).ok_or_else(|| FrontendError::Unsupported(format!("call to function {callee_id} (recursive or missing)")))?;
+        if callee.blocks.is_empty() {
+            return Err(FrontendError::Malformed(format!("callee function {callee_id} has no blocks")));
+        }
+        budget.consume(count_insts(callee), callee.blocks.len() + 1)?;
         let args: Vec<Word> = call.operands[1..].iter().map(|o| match o {
             Operand::IdRef(id) => Ok(*id),
             other => Err(FrontendError::Malformed(format!("OpFunctionCall argument {other:?}"))),
@@ -78,12 +122,14 @@ fn inline_into(caller: &mut Function, callees: &HashMap<Word, Function>, ids: &m
             return Err(FrontendError::Malformed("OpFunctionCall argument count mismatch".into()));
         }
         for (p, a) in callee.parameters.iter().zip(&args) {
-            map.insert(p.result_id.unwrap(), *a);
+            let pid = p.result_id.ok_or_else(|| {
+                FrontendError::Malformed("OpFunctionParameter without result id".into())
+            })?;
+            map.insert(pid, *a);
         }
         for b in &callee.blocks {
-            if let Some(l) = b.label.as_ref().and_then(|l| l.result_id) {
-                map.insert(l, ids.fresh());
-            }
+            let l = block_label(b)?;
+            map.insert(l, ids.fresh());
             for i in &b.instructions {
                 if let Some(r) = i.result_id {
                     map.insert(r, ids.fresh());
@@ -93,20 +139,31 @@ fn inline_into(caller: &mut Function, callees: &HashMap<Word, Function>, ids: &m
         let ret_label = ids.fresh();
 
         // Split the caller's block.
+        let callee_entry_id = block_label(&callee.blocks[0])?;
+        let entry_label = *map.get(&callee_entry_id).ok_or_else(|| {
+            FrontendError::Malformed("callee entry label missing from id map".into())
+        })?;
         let block = &mut caller.blocks[bi];
         let rest: Vec<Instruction> = block.instructions.drain(ii..).skip(1).collect();
-        let entry_label = map[&callee.blocks[0].label.as_ref().unwrap().result_id.unwrap()];
         block.instructions.push(Instruction::new(Op::Branch, None, None, vec![Operand::IdRef(entry_label)]));
 
         // Copy the callee's blocks.
         let mut returns: Vec<(Word, Word)> = vec![]; // (value, from block)
         let mut copies: Vec<Block> = vec![];
         for b in &callee.blocks {
-            let label = map[&b.label.as_ref().unwrap().result_id.unwrap()];
+            let orig_label = block_label(b)?;
+            let label = *map.get(&orig_label).ok_or_else(|| {
+                FrontendError::Malformed("callee block label missing from id map".into())
+            })?;
             let mut nb = Block { label: Some(Instruction::new(Op::Label, None, Some(label), vec![])), instructions: vec![] };
             for i in &b.instructions {
                 let mut c = i.clone();
-                c.result_id = c.result_id.map(|r| map[&r]);
+                c.result_id = match c.result_id {
+                    Some(r) => Some(*map.get(&r).ok_or_else(|| {
+                        FrontendError::Malformed("callee instruction result missing from id map".into())
+                    })?),
+                    None => None,
+                };
                 for o in &mut c.operands {
                     rename(o, &map);
                 }
@@ -149,13 +206,13 @@ fn inline_into(caller: &mut Function, callees: &HashMap<Word, Function>, ids: &m
         rb.instructions.extend(rest);
         // Phis in the old successors named B as a predecessor; B's
         // terminator now lives in R.
-        let b_label = caller.blocks[bi].label.as_ref().unwrap().result_id.unwrap();
+        let b_label = block_label(&caller.blocks[bi])?;
         let succ: HashSet<Word> = rb.instructions.last().map(|t| t.operands.iter().filter_map(|o| match o {
             Operand::IdRef(id) => Some(*id),
             _ => None,
         }).collect()).unwrap_or_default();
         for b in caller.blocks.iter_mut() {
-            let l = b.label.as_ref().unwrap().result_id.unwrap();
+            let l = block_label(b)?;
             if !succ.contains(&l) {
                 continue;
             }
@@ -175,7 +232,9 @@ fn inline_into(caller: &mut Function, callees: &HashMap<Word, Function>, ids: &m
     }
     // OpVariables must come first in the entry block.
     if !hoisted.is_empty() {
-        let entry = &mut caller.blocks[0];
+        let entry = caller.blocks.first_mut().ok_or_else(|| {
+            FrontendError::Malformed("caller function has no blocks".into())
+        })?;
         let n = entry.instructions.iter().take_while(|i| i.class.opcode == Op::Variable).count();
         for (k, v) in hoisted.into_iter().enumerate() {
             entry.instructions.insert(n + k, v);
@@ -192,6 +251,10 @@ pub fn inline_calls(m: &mut Module) -> Result<bool, FrontendError> {
     let mut bound = m.header.as_ref().map(|h| h.bound).unwrap_or(0);
     let mut done: HashMap<Word, Function> = HashMap::new();
     let mut pending: Vec<Function> = std::mem::take(&mut m.functions);
+    let initial_insts: usize = pending.iter().map(count_insts).sum();
+    let initial_blocks: usize = pending.iter().map(|f| f.blocks.len()).sum();
+    let mut budget = InlineBudget { insts: 0, blocks: 0 };
+    budget.consume(initial_insts, initial_blocks)?;
     // Inline bottom-up: a function is ready once all its callees are done.
     while !pending.is_empty() {
         let before = pending.len();
@@ -203,8 +266,14 @@ pub fn inline_calls(m: &mut Module) -> Result<bool, FrontendError> {
                 .collect();
             if callees.iter().all(|c| done.contains_key(c)) {
                 let mut ids = Ids { bound: &mut bound };
-                inline_into(&mut f, &done, &mut ids)?;
-                done.insert(fid(&f).unwrap(), f);
+                inline_into(&mut f, &done, &mut ids, &mut budget)?;
+                let id = fid(&f).ok_or_else(|| {
+                    FrontendError::Malformed("function missing OpFunction result id".into())
+                })?;
+                if done.contains_key(&id) {
+                    return Err(FrontendError::Malformed(format!("duplicate function id {id}")));
+                }
+                done.insert(id, f);
             } else {
                 next.push(f);
             }
@@ -221,7 +290,7 @@ pub fn inline_calls(m: &mut Module) -> Result<bool, FrontendError> {
     // Keep entry points, in their original order.
     let mut order: Vec<Word> = done.keys().copied().filter(|k| entries.contains(k)).collect();
     order.sort();
-    m.functions = order.into_iter().map(|k| done.remove(&k).unwrap()).collect();
+    m.functions = order.into_iter().filter_map(|k| done.remove(&k)).collect();
     if let Some(h) = m.header.as_mut() {
         h.bound = bound;
     }

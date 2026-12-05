@@ -138,6 +138,10 @@ pub enum Type {
     /// Combined image+sampler. SPIR-V's
     /// `OpTypeSampledImage`.
     SampledImage(ImageDimensionality),
+    /// Opaque acceleration structure handle (`OpTypeAccelerationStructureKHR`).
+    AccelerationStructure,
+    /// Opaque ray query object (`OpTypeRayQueryKHR`).
+    RayQuery,
 }
 
 /// Scalar element type for vectors.
@@ -186,6 +190,14 @@ pub enum StorageClass {
     /// `OpImageTexelPointer`. The pointee is one image
     /// texel; the only legal consumers are atomic ops.
     Image,
+    /// Ray payload (`RayPayloadKHR` / `IncomingRayPayloadKHR`).
+    RayPayload,
+    /// Intersection hit attribute (`HitAttributeKHR`).
+    HitAttribute,
+    /// Callable shader data (`CallableDataKHR` / `IncomingCallableDataKHR`).
+    CallableData,
+    /// Shader record buffer (`ShaderRecordBufferKHR`).
+    ShaderRecordBuffer,
 }
 
 /// Image dimensionality. Maps to SPIR-V's `Dim` operand.
@@ -957,6 +969,145 @@ pub enum Op {
         /// Operands.
         args: Vec<Value>,
     },
+
+    // ── Fragment helper demote ─────────────────────────────────
+
+    /// Demote the current fragment to a helper invocation
+    /// (`OpDemoteToHelperInvocation`), continuing execution so
+    /// quad derivatives keep working while suppressing stores/exports.
+    Demote,
+
+    // ── Ray Query & Ray Tracing (KHR) ──────────────────────────
+
+    /// Descriptor-bound acceleration structure handle
+    /// (`OpTypeAccelerationStructureKHR`).
+    AccelStructHandle {
+        /// SPIR-V `DescriptorSet` decoration value.
+        set: u32,
+        /// SPIR-V `Binding` decoration value.
+        binding: u32,
+    },
+    /// `OpRayQueryInitializeKHR`.
+    RayQueryInitialize {
+        /// Ray query variable pointer.
+        ray_query: Value,
+        /// Acceleration structure handle.
+        accel_struct: Value,
+        /// Ray flags (`u32`).
+        ray_flags: Value,
+        /// Cull mask (`u32`, 8-bit).
+        cull_mask: Value,
+        /// World-space ray origin (`vec3<f32>`).
+        origin: Value,
+        /// Ray minimum extent (`f32`).
+        t_min: Value,
+        /// World-space ray direction (`vec3<f32>`).
+        direction: Value,
+        /// Ray maximum extent (`f32`).
+        t_max: Value,
+    },
+    /// `OpRayQueryProceedKHR` -> `bool`.
+    RayQueryProceed(Value),
+    /// `OpRayQueryTerminateKHR`.
+    RayQueryTerminate(Value),
+    /// `OpRayQueryGenerateIntersectionKHR`.
+    RayQueryGenerateIntersection {
+        /// Ray query variable pointer.
+        ray_query: Value,
+        /// Candidate hit distance (`f32`).
+        hit_t: Value,
+    },
+    /// `OpRayQueryConfirmIntersectionKHR`.
+    RayQueryConfirmIntersection(Value),
+    /// `OpRayQueryGet*KHR` query accessor.
+    RayQueryGet {
+        /// Ray query variable pointer.
+        ray_query: Value,
+        /// Which field to read.
+        query: RayQueryKind,
+        /// `Some(bool)` (`committed`) for `GetIntersection*KHR`, `None` for ray state.
+        committed: Option<Value>,
+    },
+    /// `OpTraceRayKHR`.
+    TraceRay {
+        /// Acceleration structure handle.
+        accel_struct: Value,
+        /// Ray flags (`u32`).
+        ray_flags: Value,
+        /// Cull mask (`u32`, 8-bit).
+        cull_mask: Value,
+        /// SBT hit-group record offset (`u32`).
+        sbt_offset: Value,
+        /// SBT hit-group record stride (`u32`).
+        sbt_stride: Value,
+        /// Miss shader index (`u32`).
+        miss_index: Value,
+        /// World-space ray origin (`vec3<f32>`).
+        origin: Value,
+        /// Ray minimum extent (`f32`).
+        t_min: Value,
+        /// World-space ray direction (`vec3<f32>`).
+        direction: Value,
+        /// Ray maximum extent (`f32`).
+        t_max: Value,
+        /// Ray payload variable pointer.
+        payload: Value,
+    },
+    /// `OpReportIntersectionKHR` -> `bool`.
+    ReportIntersection {
+        /// Hit distance (`f32`).
+        hit_t: Value,
+        /// Hit kind (`u32`).
+        hit_kind: Value,
+    },
+    /// `OpIgnoreIntersectionKHR`.
+    IgnoreIntersection,
+    /// `OpTerminateRayKHR`.
+    TerminateRay,
+    /// `OpExecuteCallableKHR`.
+    ExecuteCallable {
+        /// SBT callable index (`u32`).
+        sbt_index: Value,
+        /// Callable data variable pointer.
+        callable_data: Value,
+    },
+}
+
+/// Which field an `OpRayQueryGet*KHR` instruction queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RayQueryKind {
+    /// `OpRayQueryGetIntersectionTypeKHR`.
+    IntersectionType,
+    /// `OpRayQueryGetIntersectionTKHR`.
+    T,
+    /// `OpRayQueryGetIntersectionInstanceCustomIndexKHR`.
+    InstanceCustomIndex,
+    /// `OpRayQueryGetIntersectionInstanceIdKHR`.
+    InstanceId,
+    /// `OpRayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetKHR`.
+    InstanceSbtOffset,
+    /// `OpRayQueryGetIntersectionGeometryIndexKHR`.
+    GeometryIndex,
+    /// `OpRayQueryGetIntersectionPrimitiveIndexKHR`.
+    PrimitiveIndex,
+    /// `OpRayQueryGetIntersectionBarycentricsKHR`.
+    Barycentrics,
+    /// `OpRayQueryGetIntersectionFrontFaceKHR`.
+    FrontFace,
+    /// `OpRayQueryGetIntersectionCandidateAABBOpaqueKHR`.
+    CandidateAabbOpaque,
+    /// `OpRayQueryGetWorldRayOriginKHR`.
+    WorldRayOrigin,
+    /// `OpRayQueryGetWorldRayDirectionKHR`.
+    WorldRayDirection,
+    /// `OpRayQueryGetRayTMinKHR`.
+    RayTMin,
+    /// `OpRayQueryGetRayFlagsKHR`.
+    RayFlags,
+    /// `OpRayQueryGetIntersectionObjectRayOriginKHR`.
+    ObjectRayOrigin,
+    /// `OpRayQueryGetIntersectionObjectRayDirectionKHR`.
+    ObjectRayDirection,
 }
 
 /// Arithmetic of a subgroup reduction or scan.
@@ -1034,10 +1185,35 @@ impl Op {
         use Op::*;
         match self {
             ConstInt { .. } | ConstFloat { .. } | ConstNull
-            | LoadBuiltin(_) | ImageHandle { .. } | LocalAlloc { .. }
-            | Branch(_) | Return | Discard | Barrier => {}
+            | LoadBuiltin(_) | ImageHandle { .. } | AccelStructHandle { .. }
+            | LocalAlloc { .. } | Branch(_) | Return | Discard | Demote
+            | IgnoreIntersection | TerminateRay | Barrier => {}
 
             Subgroup { args, .. } => out.extend(args.iter().map(|a| a.id)),
+
+            RayQueryInitialize { ray_query, accel_struct, ray_flags, cull_mask, origin, t_min, direction, t_max } => {
+                out.extend([ray_query.id, accel_struct.id, ray_flags.id, cull_mask.id, origin.id, t_min.id, direction.id, t_max.id]);
+            }
+            RayQueryProceed(rq) | RayQueryTerminate(rq) | RayQueryConfirmIntersection(rq) => out.push(rq.id),
+            RayQueryGenerateIntersection { ray_query, hit_t } => {
+                out.push(ray_query.id);
+                out.push(hit_t.id);
+            }
+            RayQueryGet { ray_query, committed, .. } => {
+                out.push(ray_query.id);
+                if let Some(c) = committed { out.push(c.id); }
+            }
+            TraceRay { accel_struct, ray_flags, cull_mask, sbt_offset, sbt_stride, miss_index, origin, t_min, direction, t_max, payload } => {
+                out.extend([accel_struct.id, ray_flags.id, cull_mask.id, sbt_offset.id, sbt_stride.id, miss_index.id, origin.id, t_min.id, direction.id, t_max.id, payload.id]);
+            }
+            ReportIntersection { hit_t, hit_kind } => {
+                out.push(hit_t.id);
+                out.push(hit_kind.id);
+            }
+            ExecuteCallable { sbt_index, callable_data } => {
+                out.push(sbt_index.id);
+                out.push(callable_data.id);
+            }
 
             INeg(a) | FNeg(a) | BitNot(a) | PackHalf2x16(a) | UnpackHalf2x16(a)
             | Clz(a) | Rbit(a) | Load(a) | FFloor(a) | FCeil(a) | FTrunc(a)
@@ -1385,6 +1561,18 @@ pub enum ShaderStage {
     Fragment,
     /// Compute stage (per-workgroup-invocation).
     Compute,
+    /// Ray generation stage (`RayGenerationKHR`).
+    RayGeneration,
+    /// Closest hit stage (`ClosestHitKHR`).
+    ClosestHit,
+    /// Miss stage (`MissKHR`).
+    Miss,
+    /// Any-hit stage (`AnyHitKHR`).
+    AnyHit,
+    /// Intersection stage (`IntersectionKHR`).
+    Intersection,
+    /// Callable stage (`CallableKHR`).
+    Callable,
 }
 
 /// SPIR-V stage built-ins recognised by atrium-spv-ir.
@@ -1472,6 +1660,32 @@ pub enum BuiltinKind {
     /// `gl_NumSubgroups` (Compute).  uint.  Native only (default
     /// lowering: the workgroup's invocation count).
     NumSubgroups,
+    /// `gl_LaunchIDEXT` (`LaunchIdKHR`), uvec3.
+    LaunchId,
+    /// `gl_LaunchSizeEXT` (`LaunchSizeKHR`), uvec3.
+    LaunchSize,
+    /// `gl_WorldRayOriginEXT` (`WorldRayOriginKHR`), vec3.
+    WorldRayOrigin,
+    /// `gl_WorldRayDirectionEXT` (`WorldRayDirectionKHR`), vec3.
+    WorldRayDirection,
+    /// `gl_ObjectRayOriginEXT` (`ObjectRayOriginKHR`), vec3.
+    ObjectRayOrigin,
+    /// `gl_ObjectRayDirectionEXT` (`ObjectRayDirectionKHR`), vec3.
+    ObjectRayDirection,
+    /// `gl_RayTminEXT` (`RayTminKHR`), f32.
+    RayTmin,
+    /// `gl_RayTmaxEXT` / `gl_HitTEXT` (`RayTmaxKHR`), f32.
+    RayTmax,
+    /// `gl_InstanceCustomIndexEXT` (`InstanceCustomIndexKHR`), i32/u32.
+    InstanceCustomIndex,
+    /// `gl_InstanceID` (`InstanceId`), i32/u32.
+    InstanceId,
+    /// `gl_HitKindEXT` (`HitKindKHR`), i32/u32.
+    HitKind,
+    /// `gl_IncomingRayFlagsEXT` (`IncomingRayFlagsKHR`), u32.
+    IncomingRayFlags,
+    /// `gl_RayGeometryIndexEXT` (`RayGeometryIndexKHR`), u32.
+    RayGeometryIndex,
 }
 
 // ── Module ──────────────────────────────────────────────────────

@@ -1,0 +1,462 @@
+//! Graphics extension tests: 16 VS outputs / PS inputs (flat, smooth, noperspective),
+//! MRT0..MRT3 + gl_FragDepth (MRTZ) + gl_FragCoord + gl_FrontFacing,
+//! OpDPdx/OpDPdy/OpFwidth, OpKill/OpDemote, gl_VertexIndex/gl_InstanceIndex,
+//! and VS/FS UBO/SSBO/push-constants/descriptor-table access.
+
+use atrium_gir::*;
+use atrium_rdna4_compiler::{
+    compile, listing,
+    vertex_fetch::{self, VertexAttribute},
+};
+use atrium_rdna4_isa::decode;
+
+fn decode_all(code: &[u32]) -> Vec<atrium_rdna4_isa::Decoded> {
+    let text = listing(code);
+    assert!(!text.contains('<'), "decode error in listing:\n{text}");
+    text.lines()
+        .map(|line| {
+            let pc: usize = line.split_once(':').unwrap().0.trim().parse().unwrap();
+            decode(&code[pc..]).unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn sixteen_varyings_flat_smooth_noperspective() {
+    // Vertex shader with 16 Location outputs (0..15) and VertexIndex + InstanceIndex.
+    let mut vs = Function {
+        name: "vs_16".into(),
+        stage: Stage::Vertex,
+        inputs: vec![Input { location: 0, ty: Ty::V(Scalar::F32, 3), interp: Interp::Smooth }],
+        outputs: std::iter::once(Output { kind: OutputKind::Position, ty: Ty::V(Scalar::F32, 4) })
+            .chain((0..16).map(|loc| Output { kind: OutputKind::Location(loc), ty: Ty::V(Scalar::F32, 4) }))
+            .collect(),
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![],
+        push_bytes: 0,
+        body: vec![],
+    };
+    let z = vs.new_value(Ty::I32);
+    let one = vs.new_value(Ty::F32);
+    let p = vs.new_value(Ty::V(Scalar::F32, 3));
+    let vi = vs.new_value(Ty::I32);
+    let ii = vs.new_value(Ty::I32);
+    let vi_f = vs.new_value(Ty::F32);
+    let ii_f = vs.new_value(Ty::F32);
+    let px = vs.new_value(Ty::F32);
+    let py = vs.new_value(Ty::F32);
+    let pz = vs.new_value(Ty::F32);
+    let pos = vs.new_value(Ty::V(Scalar::F32, 4));
+    vs.body.push(Node::Inst(Inst { result: Some(z), op: Op::Const(0) }));
+    vs.body.push(Node::Inst(Inst { result: Some(one), op: Op::Const(1.0f32.to_bits()) }));
+    vs.body.push(Node::Inst(Inst { result: Some(p), op: Op::Load(Space::Input(0), z) }));
+    vs.body.push(Node::Inst(Inst { result: Some(vi), op: Op::Builtin(Builtin::VertexIndex) }));
+    vs.body.push(Node::Inst(Inst { result: Some(ii), op: Op::Builtin(Builtin::InstanceIndex) }));
+    vs.body.push(Node::Inst(Inst { result: Some(vi_f), op: Op::Conv(ConvOp::SToF, vi) }));
+    vs.body.push(Node::Inst(Inst { result: Some(ii_f), op: Op::Conv(ConvOp::SToF, ii) }));
+    vs.body.push(Node::Inst(Inst { result: Some(px), op: Op::Extract(p, 0) }));
+    vs.body.push(Node::Inst(Inst { result: Some(py), op: Op::Extract(p, 1) }));
+    vs.body.push(Node::Inst(Inst { result: Some(pz), op: Op::Extract(p, 2) }));
+    vs.body.push(Node::Inst(Inst { result: Some(pos), op: Op::Construct(vec![px, py, pz, one]) }));
+    let mut exports = vec![pos];
+    for loc in 0..16u32 {
+        let c = vs.new_value(Ty::F32);
+        let v = vs.new_value(Ty::V(Scalar::F32, 4));
+        vs.body.push(Node::Inst(Inst { result: Some(c), op: Op::Const((loc as f32).to_bits()) }));
+        vs.body.push(Node::Inst(Inst { result: Some(v), op: Op::Construct(vec![vi_f, ii_f, c, one]) }));
+        exports.push(v);
+    }
+    vs.body.push(Node::Inst(Inst { result: None, op: Op::Export(exports) }));
+    vs.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+    let vs_bin = vertex_fetch::compile(&vs, &[vertex_fetch::PACKED_POSITION]).unwrap();
+    assert_eq!(vs_bin.vs_params.len(), 16);
+    assert_eq!(vs_bin.abi.vs_params, 16);
+    let vs_ops = decode_all(&vs_bin.code);
+    assert_eq!(vs_ops.iter().filter(|o| o.inst == "BUFFER_STORE_B128").count(), 16);
+
+    // Fragment shader consuming 16 inputs across Smooth, Flat, and NoPerspective modes.
+    let ps_inputs: Vec<Input> = (0..16u32)
+        .map(|loc| Input {
+            location: loc,
+            ty: Ty::V(Scalar::F32, 4),
+            interp: match loc % 3 {
+                0 => Interp::Smooth,
+                1 => Interp::Flat,
+                _ => Interp::NoPerspective,
+            },
+        })
+        .collect();
+    let mut ps = Function {
+        name: "ps_16".into(),
+        stage: Stage::Fragment,
+        inputs: ps_inputs,
+        outputs: vec![Output { kind: OutputKind::Location(0), ty: Ty::V(Scalar::F32, 4) }],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![],
+        push_bytes: 0,
+        body: vec![],
+    };
+    let pz = ps.new_value(Ty::I32);
+    ps.body.push(Node::Inst(Inst { result: Some(pz), op: Op::Const(0) }));
+    let mut acc: Option<ValueId> = None;
+    for idx in 0..16u32 {
+        let v = ps.new_value(Ty::V(Scalar::F32, 4));
+        let x = ps.new_value(Ty::F32);
+        ps.body.push(Node::Inst(Inst { result: Some(v), op: Op::Load(Space::Input(idx), pz) }));
+        ps.body.push(Node::Inst(Inst { result: Some(x), op: Op::Extract(v, 0) }));
+        acc = Some(match acc {
+            None => x,
+            Some(prev) => {
+                let s = ps.new_value(Ty::F32);
+                ps.body.push(Node::Inst(Inst { result: Some(s), op: Op::Bin(BinOp::FAdd, prev, x) }));
+                s
+            }
+        });
+    }
+    let a = acc.unwrap();
+    let out_v = ps.new_value(Ty::V(Scalar::F32, 4));
+    ps.body.push(Node::Inst(Inst { result: Some(out_v), op: Op::Construct(vec![a, a, a, a]) }));
+    ps.body.push(Node::Inst(Inst { result: None, op: Op::Export(vec![out_v]) }));
+    ps.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+    let ps_bin = compile(&ps).unwrap();
+    assert_eq!(ps_bin.ps_inputs.len(), 16);
+    assert_eq!(atrium_rdna4_compiler::ps_input::LINEAR_CENTER, 1 << 5);
+    assert!(ps_bin.ps_input_ena & atrium_rdna4_compiler::ps_input::PERSP_CENTER != 0);
+    assert!(ps_bin.ps_input_ena & atrium_rdna4_compiler::ps_input::LINEAR_CENTER != 0);
+    let ps_ops = decode_all(&ps_bin.code);
+    assert_eq!(ps_ops.iter().filter(|o| o.inst == "DS_PARAM_LOAD").count(), 64);
+    assert!(ps_ops.iter().any(|o| o.inst == "V_INTERP_P10_F32"));
+
+    // Exceeding 16 varyings must be rejected.
+    ps.inputs.push(Input { location: 16, ty: Ty::F32, interp: Interp::Smooth });
+    assert!(compile(&ps).is_err());
+}
+
+#[test]
+fn mrt0_to_mrt3_fragdepth_fragcoord_frontfacing() {
+    let mut ps = Function {
+        name: "ps_mrt".into(),
+        stage: Stage::Fragment,
+        inputs: vec![],
+        outputs: vec![
+            Output { kind: OutputKind::Location(0), ty: Ty::V(Scalar::F32, 4) },
+            Output { kind: OutputKind::Location(1), ty: Ty::V(Scalar::F32, 4) },
+            Output { kind: OutputKind::Location(2), ty: Ty::V(Scalar::F32, 4) },
+            Output { kind: OutputKind::Location(3), ty: Ty::V(Scalar::F32, 4) },
+            Output { kind: OutputKind::FragDepth, ty: Ty::F32 },
+        ],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![],
+        push_bytes: 0,
+        body: vec![],
+    };
+    let fc = ps.new_value(Ty::V(Scalar::F32, 4));
+    let ff = ps.new_value(Ty::BOOL);
+    let fz = ps.new_value(Ty::F32);
+    let fo = ps.new_value(Ty::F32);
+    let ff_f = ps.new_value(Ty::F32);
+    let c0 = ps.new_value(Ty::V(Scalar::F32, 4));
+    let c1 = ps.new_value(Ty::V(Scalar::F32, 4));
+    let c2 = ps.new_value(Ty::V(Scalar::F32, 4));
+    let c3 = ps.new_value(Ty::V(Scalar::F32, 4));
+    let z = ps.new_value(Ty::F32);
+    let fw = ps.new_value(Ty::F32);
+
+    ps.body.push(Node::Inst(Inst { result: Some(fc), op: Op::Builtin(Builtin::FragCoord) }));
+    ps.body.push(Node::Inst(Inst { result: Some(ff), op: Op::Builtin(Builtin::FrontFacing) }));
+    ps.body.push(Node::Inst(Inst { result: Some(fz), op: Op::Const(0.0f32.to_bits()) }));
+    ps.body.push(Node::Inst(Inst { result: Some(fo), op: Op::Const(1.0f32.to_bits()) }));
+    ps.body.push(Node::Inst(Inst { result: Some(ff_f), op: Op::Select(ff, fo, fz) }));
+    ps.body.push(Node::Inst(Inst { result: Some(z), op: Op::Extract(fc, 2) }));
+    ps.body.push(Node::Inst(Inst { result: Some(fw), op: Op::Extract(fc, 3) }));
+    ps.body.push(Node::Inst(Inst { result: Some(c0), op: Op::Construct(vec![ff_f, fz, fz, fo]) }));
+    ps.body.push(Node::Inst(Inst { result: Some(c1), op: Op::Construct(vec![fz, fw, fz, fo]) }));
+    ps.body.push(Node::Inst(Inst { result: Some(c2), op: Op::Construct(vec![fz, fz, z, fo]) }));
+    ps.body.push(Node::Inst(Inst { result: Some(c3), op: Op::Construct(vec![fo, fo, fo, fo]) }));
+    ps.body.push(Node::Inst(Inst { result: None, op: Op::Export(vec![c0, c1, c2, c3, z]) }));
+    ps.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+    let bin = compile(&ps).unwrap();
+    // Depth (MRTZ = target 8) must come first, followed by MRT0..3.
+    assert_eq!(bin.exports, vec![(8, 0x1), (0, 0xf), (1, 0xf), (2, 0xf), (3, 0xf)]);
+    assert!(bin.ps_input_ena & atrium_rdna4_compiler::ps_input::FRONT_FACE != 0);
+    assert!(bin.ps_input_ena & atrium_rdna4_compiler::ps_input::POS_Z_FLOAT != 0);
+    assert!(bin.ps_input_ena & atrium_rdna4_compiler::ps_input::POS_W_FLOAT != 0);
+    let ops = decode_all(&bin.code);
+    assert!(ops.iter().any(|o| o.inst == "V_RCP_F32"));
+    let exp_tgts: Vec<u64> = ops
+        .iter()
+        .filter(|o| o.inst == "EXPORT")
+        .map(|o| o.fields.iter().find(|(k, _)| *k == "TGT").unwrap().1)
+        .collect();
+    assert_eq!(exp_tgts, vec![8, 0, 1, 2, 3]);
+}
+
+#[test]
+fn quad_derivatives_kill_demote_and_descriptor_table_in_vs_ps() {
+    // Fragment shader using quad derivatives, Demote, Discard, push constants, and >6 buffers (descriptor table).
+    let buffers: Vec<(u32, u32)> = (0..8).map(|b| (0, b)).collect();
+    let mut ps = Function {
+        name: "ps_deriv_demote".into(),
+        stage: Stage::Fragment,
+        inputs: vec![Input { location: 0, ty: Ty::F32, interp: Interp::Smooth }],
+        outputs: vec![Output { kind: OutputKind::Location(0), ty: Ty::V(Scalar::F32, 4) }],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: buffers.clone(),
+        push_bytes: 16,
+        body: vec![],
+    };
+    let z = ps.new_value(Ty::I32);
+    let x = ps.new_value(Ty::F32);
+    let p_off = ps.new_value(Ty::I32);
+    let push_val = ps.new_value(Ty::F32);
+    let ubo_val = ps.new_value(Ty::F32);
+    let th = ps.new_value(Ty::F32);
+    let cond_demote = ps.new_value(Ty::BOOL);
+    let cond_kill = ps.new_value(Ty::BOOL);
+    let dx = ps.new_value(Ty::F32);
+    let dy = ps.new_value(Ty::F32);
+    let fw = ps.new_value(Ty::F32);
+    let sum = ps.new_value(Ty::F32);
+    let out_v = ps.new_value(Ty::V(Scalar::F32, 4));
+
+    ps.body.push(Node::Inst(Inst { result: Some(z), op: Op::Const(0) }));
+    ps.body.push(Node::Inst(Inst { result: Some(p_off), op: Op::Const(0) }));
+    ps.body.push(Node::Inst(Inst { result: Some(x), op: Op::Load(Space::Input(0), z) }));
+    ps.body.push(Node::Inst(Inst { result: Some(push_val), op: Op::Load(Space::Push, p_off) }));
+    ps.body.push(Node::Inst(Inst { result: Some(ubo_val), op: Op::Load(Space::Buffer { set: 0, binding: 6 }, p_off) }));
+    ps.body.push(Node::Inst(Inst { result: Some(th), op: Op::Const(0.5f32.to_bits()) }));
+    ps.body.push(Node::Inst(Inst { result: Some(cond_demote), op: Op::Cmp(CmpOp::FOLt, x, th) }));
+    ps.body.push(Node::If {
+        cond: cond_demote,
+        then: vec![Node::Inst(Inst { result: None, op: Op::Demote })],
+        els: vec![],
+        results: vec![],
+    });
+    ps.body.push(Node::Inst(Inst { result: Some(dx), op: Op::Deriv(DerivOp::DPdx, x) }));
+    ps.body.push(Node::Inst(Inst { result: Some(dy), op: Op::Deriv(DerivOp::DPdy, x) }));
+    ps.body.push(Node::Inst(Inst { result: Some(fw), op: Op::Deriv(DerivOp::Fwidth, x) }));
+    // Store derivative result to SSBO binding 0 (side effect must be masked to surviving non-helper lanes!).
+    ps.body.push(Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 0 }, p_off, fw) }));
+    ps.body.push(Node::Inst(Inst { result: Some(cond_kill), op: Op::Cmp(CmpOp::FOLt, dx, th) }));
+    ps.body.push(Node::If {
+        cond: cond_kill,
+        then: vec![Node::Inst(Inst { result: None, op: Op::Discard })],
+        els: vec![],
+        results: vec![],
+    });
+    ps.body.push(Node::Inst(Inst { result: Some(sum), op: Op::Bin(BinOp::FAdd, push_val, ubo_val) }));
+    ps.body.push(Node::Inst(Inst { result: Some(out_v), op: Op::Construct(vec![dx, dy, fw, sum]) }));
+    ps.body.push(Node::Inst(Inst { result: None, op: Op::Export(vec![out_v]) }));
+    ps.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+    let bin = compile(&ps).unwrap();
+    assert!(bin.abi.descriptor_table);
+    assert_eq!(bin.abi.desc_table_sgpr(), Some(0));
+    assert_eq!(bin.abi.push_sgpr(), Some(2));
+    let text = listing(&bin.code);
+    assert!(!text.contains('<'), "decode error:\n{text}");
+    assert!(text.contains("S_WQM_B32"), "expected whole-quad mode:\n{text}");
+    assert!(text.contains("dpp=0x"), "expected DPP16 quad permutations:\n{text}");
+    assert!(text.contains("GLOBAL_STORE_B32"), "\n{text}");
+
+    // Also compile a VS using >6 buffers + push constants + vertex attribute.
+    let mut vs = Function {
+        name: "vs_desc".into(),
+        stage: Stage::Vertex,
+        inputs: vec![Input { location: 0, ty: Ty::V(Scalar::F32, 3), interp: Interp::Smooth }],
+        outputs: vec![Output { kind: OutputKind::Position, ty: Ty::V(Scalar::F32, 4) }],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers,
+        push_bytes: 16,
+        body: vec![],
+    };
+    let vz = vs.new_value(Ty::I32);
+    let vp = vs.new_value(Ty::V(Scalar::F32, 3));
+    let vpush = vs.new_value(Ty::F32);
+    let vbuf = vs.new_value(Ty::F32);
+    let vx = vs.new_value(Ty::F32);
+    let vy = vs.new_value(Ty::F32);
+    let vsum = vs.new_value(Ty::F32);
+    let vpos = vs.new_value(Ty::V(Scalar::F32, 4));
+    vs.body.push(Node::Inst(Inst { result: Some(vz), op: Op::Const(0) }));
+    vs.body.push(Node::Inst(Inst { result: Some(vp), op: Op::Load(Space::Input(0), vz) }));
+    vs.body.push(Node::Inst(Inst { result: Some(vpush), op: Op::Load(Space::Push, vz) }));
+    vs.body.push(Node::Inst(Inst { result: Some(vbuf), op: Op::Load(Space::Buffer { set: 0, binding: 6 }, vz) }));
+    vs.body.push(Node::Inst(Inst { result: Some(vx), op: Op::Extract(vp, 0) }));
+    vs.body.push(Node::Inst(Inst { result: Some(vy), op: Op::Extract(vp, 1) }));
+    vs.body.push(Node::Inst(Inst { result: Some(vsum), op: Op::Bin(BinOp::FAdd, vpush, vbuf) }));
+    vs.body.push(Node::Inst(Inst { result: Some(vpos), op: Op::Construct(vec![vx, vy, vsum, vsum]) }));
+    vs.body.push(Node::Inst(Inst { result: None, op: Op::Export(vec![vpos]) }));
+    vs.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+    let vs_bin = vertex_fetch::compile(&vs, &[VertexAttribute { location: 0, ..vertex_fetch::PACKED_POSITION }]).unwrap();
+    assert!(vs_bin.abi.descriptor_table);
+    assert_eq!(vs_bin.abi.desc_table_sgpr(), Some(10));
+    assert_eq!(vs_bin.abi.push_sgpr(), Some(12));
+    assert_eq!(vs_bin.abi.vertex_buffer_sgpr(), Some(14));
+    decode_all(&vs_bin.code);
+}
+
+#[test]
+fn g1_textured_ubo_vs_and_fs_codegen() {
+    use rspirv::binary::Assemble;
+    use rspirv::spirv::{
+        AddressingModel, BuiltIn, Capability, Decoration, Dim, ExecutionModel, FunctionControl,
+        ImageFormat, ImageOperands, MemoryModel, StorageClass,
+    };
+
+    let mut bv = rspirv::dr::Builder::new();
+    bv.set_version(1, 3);
+    bv.capability(Capability::Shader);
+    bv.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let void = bv.type_void();
+    let f32_t = bv.type_float(32, None);
+    let u32_t = bv.type_int(32, 0);
+    let v2 = bv.type_vector(f32_t, 2);
+    let v3 = bv.type_vector(f32_t, 3);
+    let v4 = bv.type_vector(f32_t, 4);
+    let m4 = bv.type_matrix(v4, 4);
+    let st_ubo = bv.type_struct([m4]);
+    bv.decorate(st_ubo, Decoration::Block, []);
+    bv.member_decorate(st_ubo, 0, Decoration::ColMajor, []);
+    bv.member_decorate(st_ubo, 0, Decoration::Offset, [rspirv::dr::Operand::LiteralBit32(0)]);
+    bv.member_decorate(st_ubo, 0, Decoration::MatrixStride, [rspirv::dr::Operand::LiteralBit32(16)]);
+    let p_ubo = bv.type_pointer(None, StorageClass::Uniform, st_ubo);
+    let p_ubo_m4 = bv.type_pointer(None, StorageClass::Uniform, m4);
+    let v_ubo = bv.variable(p_ubo, None, StorageClass::Uniform, None);
+    bv.decorate(v_ubo, Decoration::DescriptorSet, [rspirv::dr::Operand::LiteralBit32(0)]);
+    bv.decorate(v_ubo, Decoration::Binding, [rspirv::dr::Operand::LiteralBit32(0)]);
+    let p_in_v3 = bv.type_pointer(None, StorageClass::Input, v3);
+    let p_in_v2 = bv.type_pointer(None, StorageClass::Input, v2);
+    let p_in_v4 = bv.type_pointer(None, StorageClass::Input, v4);
+    let in_pos = bv.variable(p_in_v3, None, StorageClass::Input, None);
+    let in_uv = bv.variable(p_in_v2, None, StorageClass::Input, None);
+    let in_col = bv.variable(p_in_v4, None, StorageClass::Input, None);
+    bv.decorate(in_pos, Decoration::Location, [rspirv::dr::Operand::LiteralBit32(0)]);
+    bv.decorate(in_uv, Decoration::Location, [rspirv::dr::Operand::LiteralBit32(1)]);
+    bv.decorate(in_col, Decoration::Location, [rspirv::dr::Operand::LiteralBit32(2)]);
+    let p_out_v4 = bv.type_pointer(None, StorageClass::Output, v4);
+    let p_out_v2 = bv.type_pointer(None, StorageClass::Output, v2);
+    let out_pos = bv.variable(p_out_v4, None, StorageClass::Output, None);
+    let out_uv = bv.variable(p_out_v2, None, StorageClass::Output, None);
+    let out_col = bv.variable(p_out_v4, None, StorageClass::Output, None);
+    bv.decorate(out_pos, Decoration::BuiltIn, [rspirv::dr::Operand::BuiltIn(BuiltIn::Position)]);
+    bv.decorate(out_uv, Decoration::Location, [rspirv::dr::Operand::LiteralBit32(0)]);
+    bv.decorate(out_col, Decoration::Location, [rspirv::dr::Operand::LiteralBit32(1)]);
+    let c0 = bv.constant_bit32(u32_t, 0);
+    let cf1 = bv.constant_bit32(f32_t, 1.0f32.to_bits());
+    let fn_t = bv.type_function(void, []);
+    let mv = bv.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+    bv.begin_block(None).unwrap();
+    let pos3 = bv.load(v3, None, in_pos, None, []).unwrap();
+    let px = bv.composite_extract(f32_t, None, pos3, [0]).unwrap();
+    let py = bv.composite_extract(f32_t, None, pos3, [1]).unwrap();
+    let pz = bv.composite_extract(f32_t, None, pos3, [2]).unwrap();
+    let pos4 = bv.composite_construct(v4, None, [px, py, pz, cf1]).unwrap();
+    let mp = bv.access_chain(p_ubo_m4, None, v_ubo, [c0]).unwrap();
+    let mat = bv.load(m4, None, mp, None, []).unwrap();
+    let clip = bv.matrix_times_vector(v4, None, mat, pos4).unwrap();
+    let uv = bv.load(v2, None, in_uv, None, []).unwrap();
+    let col = bv.load(v4, None, in_col, None, []).unwrap();
+    bv.store(out_pos, clip, None, []).unwrap();
+    bv.store(out_uv, uv, None, []).unwrap();
+    bv.store(out_col, col, None, []).unwrap();
+    bv.ret().unwrap();
+    bv.end_function().unwrap();
+    bv.entry_point(ExecutionModel::Vertex, mv, "main", [v_ubo, in_pos, in_uv, in_col, out_pos, out_uv, out_col]);
+
+    let mut bf = rspirv::dr::Builder::new();
+    bf.set_version(1, 3);
+    bf.capability(Capability::Shader);
+    bf.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let fvoid = bf.type_void();
+    let ff32 = bf.type_float(32, None);
+    let fv2 = bf.type_vector(ff32, 2);
+    let fv4 = bf.type_vector(ff32, 4);
+    let img_t = bf.type_image(ff32, Dim::Dim2D, 0, 0, 0, 1, ImageFormat::Unknown, None);
+    let samp_t = bf.type_sampler();
+    let si_t = bf.type_sampled_image(img_t);
+    let p_img = bf.type_pointer(None, StorageClass::UniformConstant, img_t);
+    let p_samp = bf.type_pointer(None, StorageClass::UniformConstant, samp_t);
+    let v_img = bf.variable(p_img, None, StorageClass::UniformConstant, None);
+    let v_samp = bf.variable(p_samp, None, StorageClass::UniformConstant, None);
+    bf.decorate(v_img, Decoration::DescriptorSet, [rspirv::dr::Operand::LiteralBit32(0)]);
+    bf.decorate(v_img, Decoration::Binding, [rspirv::dr::Operand::LiteralBit32(1)]);
+    bf.decorate(v_samp, Decoration::DescriptorSet, [rspirv::dr::Operand::LiteralBit32(0)]);
+    bf.decorate(v_samp, Decoration::Binding, [rspirv::dr::Operand::LiteralBit32(2)]);
+    let fp_in_v2 = bf.type_pointer(None, StorageClass::Input, fv2);
+    let fp_in_v4 = bf.type_pointer(None, StorageClass::Input, fv4);
+    let fp_out_v4 = bf.type_pointer(None, StorageClass::Output, fv4);
+    let fin_uv = bf.variable(fp_in_v2, None, StorageClass::Input, None);
+    let fin_col = bf.variable(fp_in_v4, None, StorageClass::Input, None);
+    let fout_col = bf.variable(fp_out_v4, None, StorageClass::Output, None);
+    bf.decorate(fin_uv, Decoration::Location, [rspirv::dr::Operand::LiteralBit32(0)]);
+    bf.decorate(fin_col, Decoration::Location, [rspirv::dr::Operand::LiteralBit32(1)]);
+    bf.decorate(fout_col, Decoration::Location, [rspirv::dr::Operand::LiteralBit32(0)]);
+    let c0f = bf.constant_bit32(ff32, 0.0f32.to_bits());
+    let ffn_t = bf.type_function(fvoid, []);
+    let mf = bf.begin_function(fvoid, None, FunctionControl::NONE, ffn_t).unwrap();
+    bf.begin_block(None).unwrap();
+    let img = bf.load(img_t, None, v_img, None, []).unwrap();
+    let samp = bf.load(samp_t, None, v_samp, None, []).unwrap();
+    let si = bf.sampled_image(si_t, None, img, samp).unwrap();
+    let fuv = bf.load(fv2, None, fin_uv, None, []).unwrap();
+    let texel = bf.image_sample_explicit_lod(fv4, None, si, fuv, ImageOperands::LOD, [rspirv::dr::Operand::IdRef(c0f)]).unwrap();
+    let fcol = bf.load(fv4, None, fin_col, None, []).unwrap();
+    let tr = bf.composite_extract(ff32, None, texel, [0]).unwrap();
+    let cr = bf.composite_extract(ff32, None, fcol, [0]).unwrap();
+    let r = bf.f_mul(ff32, None, tr, cr).unwrap();
+    let tg = bf.composite_extract(ff32, None, texel, [1]).unwrap();
+    let cg = bf.composite_extract(ff32, None, fcol, [1]).unwrap();
+    let g = bf.f_mul(ff32, None, tg, cg).unwrap();
+    let tb = bf.composite_extract(ff32, None, texel, [2]).unwrap();
+    let cb = bf.composite_extract(ff32, None, fcol, [2]).unwrap();
+    let bl = bf.f_mul(ff32, None, tb, cb).unwrap();
+    let a = bf.composite_extract(ff32, None, fcol, [3]).unwrap();
+    let out = bf.composite_construct(fv4, None, [r, g, bl, a]).unwrap();
+    bf.store(fout_col, out, None, []).unwrap();
+    bf.ret().unwrap();
+    bf.end_function().unwrap();
+    bf.entry_point(ExecutionModel::Fragment, mf, "main", [v_img, v_samp, fin_uv, fin_col, fout_col]);
+
+    let to_bytes = |w: Vec<u32>| -> Vec<u8> { w.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let opts = atrium_spv_frontend::Options { native_subgroups: true, builtin_blocks: true, ..Default::default() };
+    let vs_m = atrium_spv_frontend::translate_with_options(&to_bytes(bv.module().assemble()), &opts).unwrap();
+    let fs_m = atrium_spv_frontend::translate_with_options(&to_bytes(bf.module().assemble()), &opts).unwrap();
+    let mut vs_g = atrium_gir::build::build(&vs_m, 0).unwrap();
+    let mut fs_g = atrium_gir::build::build(&fs_m, 0).unwrap();
+    passes::optimize(&mut vs_g);
+    passes::optimize(&mut fs_g);
+
+    let g1_attrs = [
+        VertexAttribute { location: 0, binding: 0, format: vertex_fetch::FORMAT_R32G32B32_SFLOAT, offset: 0, stride: 36, per_instance: false },
+        VertexAttribute { location: 1, binding: 0, format: vertex_fetch::FORMAT_R32G32_SFLOAT, offset: 12, stride: 36, per_instance: false },
+        VertexAttribute { location: 2, binding: 0, format: vertex_fetch::FORMAT_R32G32B32A32_SFLOAT, offset: 20, stride: 36, per_instance: false },
+    ];
+    let vs_bin = vertex_fetch::compile(&vs_g, &g1_attrs).unwrap();
+    let fs_bin = compile(&fs_g).unwrap();
+    if std::env::var("RDNA4_LIST").is_ok() {
+        eprintln!("=== G1 VS ABI {:?} ===\n{}", vs_bin.abi, listing(&vs_bin.code));
+        eprintln!("=== G1 FS ABI {:?} ===\n{}", fs_bin.abi, listing(&fs_bin.code));
+    }
+    decode_all(&vs_bin.code);
+    decode_all(&fs_bin.code);
+}

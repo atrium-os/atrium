@@ -95,7 +95,7 @@ impl<'a> U<'a> {
                                 }
                             }
                         }
-                        Op::Return => {
+                        Op::Return | Op::Discard | Op::IgnoreIntersection | Op::TerminateRay => {
                             if divergent_ctl {
                                 divergent_exit = true;
                             }
@@ -114,9 +114,34 @@ impl<'a> U<'a> {
                         continue;
                     }
                     let source = match &i.op {
-                        Op::Builtin(b) => !matches!(b, Builtin::WorkgroupId | Builtin::NumWorkgroups | Builtin::SubgroupSize | Builtin::SubgroupId | Builtin::NumSubgroups | Builtin::BaseVertex | Builtin::BaseInstance),
-                        Op::Atomic(..) | Op::AtomicCompareExchange(..) => true,
-                        Op::Load(Space::Private(_) | Space::Input(_), _) => true,
+                        Op::Builtin(b) => !matches!(
+                            b,
+                            Builtin::WorkgroupId
+                                | Builtin::NumWorkgroups
+                                | Builtin::SubgroupSize
+                                | Builtin::SubgroupId
+                                | Builtin::NumSubgroups
+                                | Builtin::BaseVertex
+                                | Builtin::BaseInstance
+                                | Builtin::LaunchSize
+                        ),
+                        Op::Atomic(..)
+                        | Op::AtomicCompareExchange(..)
+                        | Op::Deriv(..)
+                        | Op::ImageSample { .. }
+                        | Op::ImageSampleLod { .. }
+                        | Op::ImageLoad { .. }
+                        | Op::RayQueryProceed(_)
+                        | Op::RayQueryGet { .. }
+                        | Op::ReportIntersection { .. } => true,
+                        Op::Load(
+                            Space::Private(_)
+                            | Space::Input(_)
+                            | Space::RayPayload(_)
+                            | Space::HitAttribute(_)
+                            | Space::CallableData(_),
+                            _,
+                        ) => true,
                         Op::Load(s @ Space::Buffer { .. }, _) => self.written.contains(s),
                         _ => false,
                     };
@@ -168,7 +193,7 @@ impl<'a> U<'a> {
 
 fn contains_return(r: &Region) -> bool {
     r.iter().any(|n| match n {
-        Node::Inst(i) => matches!(i.op, Op::Return),
+        Node::Inst(i) => matches!(i.op, Op::Return | Op::Discard | Op::IgnoreIntersection | Op::TerminateRay),
         Node::If { then, els, .. } => contains_return(then) || contains_return(els),
         Node::Loop { body, .. } => contains_return(body),
     })

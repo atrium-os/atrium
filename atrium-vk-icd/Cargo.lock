@@ -110,10 +110,14 @@ dependencies = [
  "anyhow",
  "aqueduct",
  "aqueduct-gpu",
+ "aqueduct-gpu-client",
  "ash",
  "atrium-gir",
  "atrium-gpu-app",
+ "atrium-gpu-rs",
+ "atrium-rdna4-cmd",
  "atrium-rdna4-compiler",
+ "atrium-rdna4-rt",
  "atrium-spv-frontend",
  "atrium-spv-ir",
  "atrium-spv-loader",
@@ -186,6 +190,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "atrium-gpu-rs"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "atrium-links"
 version = "0.1.0"
 dependencies = [
@@ -208,6 +219,13 @@ dependencies = [
 [[package]]
 name = "atrium-rdna4-isa"
 version = "0.1.0"
+
+[[package]]
+name = "atrium-rdna4-rt"
+version = "0.1.0"
+dependencies = [
+ "rspirv",
+]
 
 [[package]]
 name = "atrium-spv-blob"

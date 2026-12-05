@@ -779,13 +779,19 @@ impl<'a> TinySkiaRenderer<'a> {
                 | FrameOp::SetPrimitiveRestartEnable
                 | FrameOp::DrawIndexed
                 | FrameOp::DrawIndirect
+                | FrameOp::DrawIndexedIndirect
                 | FrameOp::Dispatch
                 | FrameOp::DispatchIndirect
+                | FrameOp::ClearAttachments
                 | FrameOp::CopyBufToImg
                 | FrameOp::CopyImgToBuf
+                | FrameOp::CopyBuffer
+                | FrameOp::CopyImage
                 | FrameOp::Blit
                 | FrameOp::FillBuffer
                 | FrameOp::PipelineBarrier
+                | FrameOp::BuildAccelerationStructures
+                | FrameOp::TraceRays
                 | FrameOp::HostSplit => {
                     // Phase 1.3c-rect: not yet implemented. Subsequent
                     // commits add these in priority order: SetScissor

@@ -172,40 +172,127 @@ fn draw_extent_checks_the_actual_first_vertex_stride_and_bound_offset() {
 }
 
 #[test]
-fn packed_fetch_refuses_unsupported_layouts() {
+fn flexible_fetch_accepts_supported_and_refuses_invalid_layouts() {
     let mut f = function();
+    // Previously forbidden flexible layouts are now supported:
     for attribute in [
-        VertexAttribute {
-            stride: 16,
-            ..PACKED_POSITION
-        },
-        VertexAttribute {
-            offset: 4,
-            ..PACKED_POSITION
-        },
-        VertexAttribute {
-            binding: 1,
-            ..PACKED_POSITION
-        },
-        VertexAttribute {
-            location: 1,
-            ..PACKED_POSITION
-        },
-        VertexAttribute {
-            per_instance: true,
-            ..PACKED_POSITION
-        },
-        VertexAttribute {
-            format: 109,
-            ..PACKED_POSITION
-        },
+        VertexAttribute { stride: 16, ..PACKED_POSITION },
+        VertexAttribute { offset: 4, ..PACKED_POSITION },
+        VertexAttribute { binding: 3, ..PACKED_POSITION },
+        VertexAttribute { per_instance: true, ..PACKED_POSITION },
+        VertexAttribute { format: 109, ..PACKED_POSITION }, // R32G32B32A32_SFLOAT
+        VertexAttribute { format: 37, stride: 4, ..PACKED_POSITION }, // R8G8B8A8_UNORM
+        VertexAttribute { format: 76, stride: 4, ..PACKED_POSITION }, // R16G16_SFLOAT
+        VertexAttribute { format: 97, stride: 8, ..PACKED_POSITION }, // R16G16B16A16_SFLOAT
     ] {
-        assert!(vertex_fetch::compile(&f, &[attribute]).is_err());
+        let bin = vertex_fetch::compile(&f, &[attribute]).unwrap();
+        let text = listing(&bin.code);
+        assert!(!text.contains('<'), "decode error for {attribute:?}:\n{text}");
+    }
+    // Truly invalid layouts must still be rejected:
+    for attribute in [
+        VertexAttribute { stride: 13, ..PACKED_POSITION }, // unaligned stride
+        VertexAttribute { offset: 2, ..PACKED_POSITION },  // unaligned offset
+        VertexAttribute { binding: 4, ..PACKED_POSITION }, // >4 bindings
+        VertexAttribute { location: 1, ..PACKED_POSITION }, // missing location 0
+        VertexAttribute { format: 999, ..PACKED_POSITION }, // unsupported VkFormat
+    ] {
+        assert!(vertex_fetch::compile(&f, &[attribute]).is_err(), "{attribute:?} should fail");
     }
     assert!(vertex_fetch::compile(&f, &[]).is_err());
     assert!(vertex_fetch::compile(&f, &[PACKED_POSITION; 2]).is_err());
     f.inputs[0].location = 1;
     assert!(vertex_fetch::compile(&f, &[PACKED_POSITION]).is_err());
+}
+
+#[test]
+fn four_bindings_mixed_rates_and_formats() {
+    use atrium_gir::*;
+    // Build a vertex shader reading 4 locations from 4 separate bindings:
+    // loc 0 (binding 0, vertex, R32G32B32_SFLOAT),
+    // loc 1 (binding 1, instance, R8G8B8A8_UNORM),
+    // loc 2 (binding 2, vertex, R16G16_SFLOAT -> vec4 default fill),
+    // loc 3 (binding 3, instance, R16G16B16A16_SFLOAT).
+    let mut f = Function {
+        name: "flex4".into(),
+        stage: Stage::Vertex,
+        inputs: vec![
+            Input { location: 0, ty: Ty::V(Scalar::F32, 3), interp: Interp::Smooth },
+            Input { location: 1, ty: Ty::V(Scalar::F32, 4), interp: Interp::Smooth },
+            Input { location: 2, ty: Ty::V(Scalar::F32, 4), interp: Interp::Smooth },
+            Input { location: 3, ty: Ty::V(Scalar::F32, 4), interp: Interp::Smooth },
+        ],
+        outputs: vec![
+            Output { kind: OutputKind::Position, ty: Ty::V(Scalar::F32, 4) },
+            Output { kind: OutputKind::Location(0), ty: Ty::V(Scalar::F32, 4) },
+        ],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![],
+        push_bytes: 0,
+        body: vec![],
+    };
+    let z = f.new_value(Ty::I32);
+    let one = f.new_value(Ty::F32);
+    let p = f.new_value(Ty::V(Scalar::F32, 3));
+    let c1 = f.new_value(Ty::V(Scalar::F32, 4));
+    let c2 = f.new_value(Ty::V(Scalar::F32, 4));
+    let c3 = f.new_value(Ty::V(Scalar::F32, 4));
+    let px = f.new_value(Ty::F32);
+    let py = f.new_value(Ty::F32);
+    let pz = f.new_value(Ty::F32);
+    let pos = f.new_value(Ty::V(Scalar::F32, 4));
+    let mut out_c = vec![];
+    for c in 0..4u8 {
+        let a = f.new_value(Ty::F32);
+        let b_v = f.new_value(Ty::F32);
+        let d = f.new_value(Ty::F32);
+        let s1 = f.new_value(Ty::F32);
+        let s2 = f.new_value(Ty::F32);
+        out_c.push((c, a, b_v, d, s1, s2));
+    }
+    let col = f.new_value(Ty::V(Scalar::F32, 4));
+    f.body.push(Node::Inst(Inst { result: Some(z), op: Op::Const(0) }));
+    f.body.push(Node::Inst(Inst { result: Some(one), op: Op::Const(1.0f32.to_bits()) }));
+    f.body.push(Node::Inst(Inst { result: Some(p), op: Op::Load(Space::Input(0), z) }));
+    f.body.push(Node::Inst(Inst { result: Some(c1), op: Op::Load(Space::Input(1), z) }));
+    f.body.push(Node::Inst(Inst { result: Some(c2), op: Op::Load(Space::Input(2), z) }));
+    f.body.push(Node::Inst(Inst { result: Some(c3), op: Op::Load(Space::Input(3), z) }));
+    f.body.push(Node::Inst(Inst { result: Some(px), op: Op::Extract(p, 0) }));
+    f.body.push(Node::Inst(Inst { result: Some(py), op: Op::Extract(p, 1) }));
+    f.body.push(Node::Inst(Inst { result: Some(pz), op: Op::Extract(p, 2) }));
+    f.body.push(Node::Inst(Inst { result: Some(pos), op: Op::Construct(vec![px, py, pz, one]) }));
+    let mut col_elems = vec![];
+    for (c, a, b_v, d, s1, s2) in out_c {
+        f.body.push(Node::Inst(Inst { result: Some(a), op: Op::Extract(c1, c) }));
+        f.body.push(Node::Inst(Inst { result: Some(b_v), op: Op::Extract(c2, c) }));
+        f.body.push(Node::Inst(Inst { result: Some(d), op: Op::Extract(c3, c) }));
+        f.body.push(Node::Inst(Inst { result: Some(s1), op: Op::Bin(BinOp::FAdd, a, b_v) }));
+        f.body.push(Node::Inst(Inst { result: Some(s2), op: Op::Bin(BinOp::FAdd, s1, d) }));
+        col_elems.push(s2);
+    }
+    f.body.push(Node::Inst(Inst { result: Some(col), op: Op::Construct(col_elems) }));
+    f.body.push(Node::Inst(Inst { result: None, op: Op::Export(vec![pos, col]) }));
+    f.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+    let attrs = [
+        VertexAttribute { location: 0, binding: 0, format: vertex_fetch::FORMAT_R32G32B32_SFLOAT, offset: 0, stride: 16, per_instance: false },
+        VertexAttribute { location: 1, binding: 1, format: vertex_fetch::FORMAT_R8G8B8A8_UNORM, offset: 4, stride: 16, per_instance: true },
+        VertexAttribute { location: 2, binding: 2, format: vertex_fetch::FORMAT_R16G16_SFLOAT, offset: 8, stride: 24, per_instance: false },
+        VertexAttribute { location: 3, binding: 3, format: vertex_fetch::FORMAT_R16G16B16A16_SFLOAT, offset: 0, stride: 16, per_instance: true },
+    ];
+    let bin = vertex_fetch::compile(&f, &attrs).unwrap();
+    assert_eq!(bin.abi.vertex_bindings(), vec![0, 1, 2, 3]);
+    assert_eq!(bin.abi.vertex_buffer_sgpr(), None);
+    assert!(bin.abi.vertex_table_sgpr().is_some());
+    let text = listing(&bin.code);
+    assert!(!text.contains('<'), "decode error:\n{text}");
+    assert!(text.contains("S_LOAD_B64"), "expected multi-binding table S_LOAD_B64:\n{text}");
+    assert!(text.contains("GLOBAL_LOAD_B96"), "\n{text}");
+    assert!(text.contains("V_BFE_U32"), "expected UNORM unpack:\n{text}");
+    assert!(text.contains("V_CVT_F32_F16"), "expected F16 unpack:\n{text}");
 }
 
 #[test]

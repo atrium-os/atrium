@@ -178,7 +178,8 @@ pub fn classify(func: &Function) -> Result<BlockClassification, FrontendError> {
                 out.kinds.entry(merge_id).or_insert(BlockKind::Merge);
             }
             SpvOp::Branch | SpvOp::Return | SpvOp::ReturnValue
-            | SpvOp::Kill | SpvOp::TerminateInvocation | SpvOp::Unreachable => {
+            | SpvOp::Kill | SpvOp::TerminateInvocation | SpvOp::Unreachable
+            | SpvOp::IgnoreIntersectionKHR | SpvOp::TerminateRayKHR => {
                 out.kinds.entry(label_id).or_insert(BlockKind::Linear);
             }
             other => return Err(FrontendError::Unsupported(format!(

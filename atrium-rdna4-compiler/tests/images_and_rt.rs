@@ -1,0 +1,791 @@
+//! ISA encode/decode round-trip tests and end-to-end SPIR-V -> GIR -> RDNA4 tests
+//! for Images, Samplers, RayQuery (`SPV_KHR_ray_query`), and Ray Tracing uber-kernels.
+
+use atrium_gir::*;
+use atrium_rdna4_compiler::asm::Asm;
+use atrium_rdna4_compiler::{
+    compile, compile_rt_uber_kernel, link_rt_uber_gir, listing, Options, RtHitGroup, RtPipelineDesc,
+    RtSbtConfig,
+};
+use atrium_rdna4_isa::decode;
+use rspirv::{
+    binary::Assemble,
+    spirv::{
+        AddressingModel, Capability, Decoration, Dim, ExecutionModel, FunctionControl, ImageFormat,
+        ImageOperands, MemoryModel, StorageClass,
+    },
+};
+
+fn field(d: &atrium_rdna4_isa::Decoded, key: &str) -> u64 {
+    d.fields
+        .iter()
+        .find(|(k, _)| *k == key)
+        .unwrap_or_else(|| panic!("missing field {key} in {:?}", d.fields))
+        .1
+}
+
+fn decode_all(code: &[u32]) -> Vec<atrium_rdna4_isa::Decoded> {
+    let text = listing(code);
+    assert!(!text.contains('<'), "decode error in listing:\n{text}");
+    text.lines()
+        .map(|line| {
+            let pc: usize = line.split_once(':').unwrap().0.trim().parse().unwrap();
+            decode(&code[pc..]).unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn encode_decode_vimage_vsample_bvh_and_waits() {
+    let mut a = Asm::default();
+
+    // 1. IMAGE_LOAD (ENC_VIMAGE, 256-bit RSRC, VADDR0..1 = v2..3 -> VDATA = v4..7)
+    let p_img_load = a.pos();
+    a.emit(
+        "IMAGE_LOAD",
+        "ENC_VIMAGE",
+        &[
+            ("VDATA", 4),
+            ("RSRC", 8),
+            ("DIM", 1),
+            ("DMASK", 0xf),
+            ("R128", 0),
+            ("VADDR0", 2),
+            ("VADDR1", 3),
+        ],
+    );
+
+    // 2. IMAGE_STORE (ENC_VIMAGE)
+    let p_img_store = a.pos();
+    a.emit(
+        "IMAGE_STORE",
+        "ENC_VIMAGE",
+        &[
+            ("VDATA", 12),
+            ("RSRC", 16),
+            ("DIM", 1),
+            ("DMASK", 0xf),
+            ("R128", 0),
+            ("VADDR0", 2),
+            ("VADDR1", 3),
+        ],
+    );
+
+    // 3. IMAGE_GET_RESINFO (ENC_VIMAGE)
+    let p_resinfo = a.pos();
+    a.emit(
+        "IMAGE_GET_RESINFO",
+        "ENC_VIMAGE",
+        &[
+            ("VDATA", 8),
+            ("RSRC", 8),
+            ("DIM", 1),
+            ("DMASK", 0xf),
+            ("R128", 0),
+            ("VADDR0", 1),
+        ],
+    );
+
+    // 4. IMAGE_SAMPLE (ENC_VSAMPLE, 256-bit RSRC, 128-bit SAMP)
+    let p_sample = a.pos();
+    a.emit(
+        "IMAGE_SAMPLE",
+        "ENC_VSAMPLE",
+        &[
+            ("VDATA", 16),
+            ("RSRC", 8),
+            ("SAMP", 24),
+            ("DIM", 1),
+            ("DMASK", 0xf),
+            ("UNORM", 0),
+            ("R128", 0),
+            ("VADDR0", 0),
+            ("VADDR1", 1),
+        ],
+    );
+
+    // 5. IMAGE_SAMPLE_L (ENC_VSAMPLE)
+    let p_sample_l = a.pos();
+    a.emit(
+        "IMAGE_SAMPLE_L",
+        "ENC_VSAMPLE",
+        &[
+            ("VDATA", 20),
+            ("RSRC", 8),
+            ("SAMP", 24),
+            ("DIM", 1),
+            ("DMASK", 0xf),
+            ("UNORM", 0),
+            ("R128", 0),
+            ("VADDR0", 0),
+            ("VADDR1", 1),
+            ("VADDR2", 2),
+        ],
+    );
+
+    // 6. IMAGE_BVH8_INTERSECT_RAY (ENC_VIMAGE op 129, 128-bit RSRC, VADDR0..4, 10-VGPR VDATA)
+    let p_bvh8 = a.pos();
+    a.emit(
+        "IMAGE_BVH8_INTERSECT_RAY",
+        "ENC_VIMAGE",
+        &[
+            ("VDATA", 20),
+            ("RSRC", 12),
+            ("DIM", 0),
+            ("DMASK", 0xf),
+            ("R128", 1),
+            ("VADDR0", 4),
+            ("VADDR1", 5),
+            ("VADDR2", 6),
+            ("VADDR3", 7),
+            ("VADDR4", 8),
+        ],
+    );
+
+    // 7. DS_BVH_STACK_PUSH8_POP1_RTN_B32 (ENC_VDS op 225)
+    let p_push8 = a.pos();
+    a.emit(
+        "DS_BVH_STACK_PUSH8_POP1_RTN_B32",
+        "ENC_VDS",
+        &[("VDST", 30), ("ADDR", 2), ("DATA0", 3), ("DATA1", 20)],
+    );
+
+    // 8. GFX12 fine-grained waits: S_WAIT_BVHCNT, S_WAIT_SAMPLECNT, S_WAIT_LOADCNT, S_WAIT_KMCNT
+    let p_wbvh = a.pos();
+    a.sopp("S_WAIT_BVHCNT", 0);
+    let p_wsamp = a.pos();
+    a.sopp("S_WAIT_SAMPLECNT", 0);
+    let p_wload = a.pos();
+    a.sopp("S_WAIT_LOADCNT", 0);
+    let p_wkm = a.pos();
+    a.sopp("S_WAIT_KMCNT", 0);
+
+    let d_load = decode(&a.words[p_img_load..]).unwrap();
+    assert_eq!(d_load.inst, "IMAGE_LOAD");
+    assert_eq!(d_load.words, 3);
+    assert_eq!((field(&d_load, "VDATA"), field(&d_load, "RSRC"), field(&d_load, "DMASK"), field(&d_load, "R128")), (4, 8, 0xf, 0));
+    assert_eq!((field(&d_load, "VADDR0"), field(&d_load, "VADDR1")), (2, 3));
+
+    let d_store = decode(&a.words[p_img_store..]).unwrap();
+    assert_eq!(d_store.inst, "IMAGE_STORE");
+    assert_eq!(d_store.words, 3);
+    assert_eq!((field(&d_store, "VDATA"), field(&d_store, "RSRC")), (12, 16));
+
+    let d_res = decode(&a.words[p_resinfo..]).unwrap();
+    assert_eq!(d_res.inst, "IMAGE_GET_RESINFO");
+    assert_eq!(d_res.words, 3);
+
+    let d_samp = decode(&a.words[p_sample..]).unwrap();
+    assert_eq!(d_samp.inst, "IMAGE_SAMPLE");
+    assert_eq!(d_samp.words, 3);
+    assert_eq!((field(&d_samp, "VDATA"), field(&d_samp, "RSRC"), field(&d_samp, "SAMP")), (16, 8, 24));
+
+    let d_sampl = decode(&a.words[p_sample_l..]).unwrap();
+    assert_eq!(d_sampl.inst, "IMAGE_SAMPLE_L");
+    assert_eq!(d_sampl.words, 3);
+    assert_eq!((field(&d_sampl, "VADDR0"), field(&d_sampl, "VADDR1"), field(&d_sampl, "VADDR2")), (0, 1, 2));
+
+    let d_bvh = decode(&a.words[p_bvh8..]).unwrap();
+    assert_eq!(d_bvh.inst, "IMAGE_BVH8_INTERSECT_RAY");
+    assert_eq!(d_bvh.words, 3);
+    assert_eq!((field(&d_bvh, "VDATA"), field(&d_bvh, "RSRC"), field(&d_bvh, "R128")), (20, 12, 1));
+    assert_eq!(
+        (field(&d_bvh, "VADDR0"), field(&d_bvh, "VADDR1"), field(&d_bvh, "VADDR2"), field(&d_bvh, "VADDR3"), field(&d_bvh, "VADDR4")),
+        (4, 5, 6, 7, 8)
+    );
+
+    let d_ds = decode(&a.words[p_push8..]).unwrap();
+    assert_eq!(d_ds.inst, "DS_BVH_STACK_PUSH8_POP1_RTN_B32");
+    assert_eq!((field(&d_ds, "VDST"), field(&d_ds, "ADDR"), field(&d_ds, "DATA0"), field(&d_ds, "DATA1")), (30, 2, 3, 20));
+
+    assert_eq!(decode(&a.words[p_wbvh..]).unwrap().inst, "S_WAIT_BVHCNT");
+    assert_eq!(decode(&a.words[p_wsamp..]).unwrap().inst, "S_WAIT_SAMPLECNT");
+    assert_eq!(decode(&a.words[p_wload..]).unwrap().inst, "S_WAIT_LOADCNT");
+    assert_eq!(decode(&a.words[p_wkm..]).unwrap().inst, "S_WAIT_KMCNT");
+}
+
+fn assemble_le(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+#[test]
+fn image_sample_lod_load_store_query_end_to_end() {
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 0);
+    b.capability(Capability::Shader);
+    b.capability(Capability::ImageQuery);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let f32_ty = b.type_float(32, None);
+    let i32_ty = b.type_int(32, 1);
+    let vec2_f = b.type_vector(f32_ty, 2);
+    let vec2_i = b.type_vector(i32_ty, 2);
+    let vec4_f = b.type_vector(f32_ty, 4);
+
+    let img_sampled_ty = b.type_image(f32_ty, Dim::Dim2D, 0, 0, 0, 1, ImageFormat::Unknown, None);
+    let samp_ty = b.type_sampler();
+    let sampled_img_ty = b.type_sampled_image(img_sampled_ty);
+    let img_stor_ty = b.type_image(f32_ty, Dim::Dim2D, 0, 0, 0, 2, ImageFormat::Rgba32f, None);
+
+    let p_img = b.type_pointer(None, StorageClass::UniformConstant, img_sampled_ty);
+    let p_samp = b.type_pointer(None, StorageClass::UniformConstant, samp_ty);
+    let p_stor = b.type_pointer(None, StorageClass::UniformConstant, img_stor_ty);
+
+    let v_img = b.variable(p_img, None, StorageClass::UniformConstant, None);
+    let v_samp = b.variable(p_samp, None, StorageClass::UniformConstant, None);
+    let v_stor = b.variable(p_stor, None, StorageClass::UniformConstant, None);
+    b.decorate(v_img, Decoration::DescriptorSet, vec![rspirv::dr::Operand::LiteralBit32(0)]);
+    b.decorate(v_img, Decoration::Binding, vec![rspirv::dr::Operand::LiteralBit32(0)]);
+    b.decorate(v_samp, Decoration::DescriptorSet, vec![rspirv::dr::Operand::LiteralBit32(0)]);
+    b.decorate(v_samp, Decoration::Binding, vec![rspirv::dr::Operand::LiteralBit32(1)]);
+    b.decorate(v_stor, Decoration::DescriptorSet, vec![rspirv::dr::Operand::LiteralBit32(0)]);
+    b.decorate(v_stor, Decoration::Binding, vec![rspirv::dr::Operand::LiteralBit32(2)]);
+
+    let s_out = b.type_struct(vec![vec4_f, vec2_i]);
+    b.member_decorate(s_out, 0, Decoration::Offset, vec![rspirv::dr::Operand::LiteralBit32(0)]);
+    b.member_decorate(s_out, 1, Decoration::Offset, vec![rspirv::dr::Operand::LiteralBit32(16)]);
+    b.decorate(s_out, Decoration::Block, vec![]);
+    let p_out_block = b.type_pointer(None, StorageClass::StorageBuffer, s_out);
+    let p_out_v4 = b.type_pointer(None, StorageClass::StorageBuffer, vec4_f);
+    let p_out_i2 = b.type_pointer(None, StorageClass::StorageBuffer, vec2_i);
+    let v_out = b.variable(p_out_block, None, StorageClass::StorageBuffer, None);
+    b.decorate(v_out, Decoration::DescriptorSet, vec![rspirv::dr::Operand::LiteralBit32(0)]);
+    b.decorate(v_out, Decoration::Binding, vec![rspirv::dr::Operand::LiteralBit32(3)]);
+
+    let c0 = b.constant_bit32(i32_ty, 0);
+    let c1 = b.constant_bit32(i32_ty, 1);
+    let c05 = b.constant_bit32(f32_ty, 0.5f32.to_bits());
+    let c20 = b.constant_bit32(f32_ty, 2.0f32.to_bits());
+    let uv = b.constant_composite(vec2_f, vec![c05, c05]);
+    let ixy = b.constant_composite(vec2_i, vec![c1, c1]);
+
+    let void_fn = b.type_function(void, vec![]);
+    let main = b.begin_function(void, None, FunctionControl::NONE, void_fn).unwrap();
+    b.begin_block(None).unwrap();
+    let img = b.load(img_sampled_ty, None, v_img, None, vec![]).unwrap();
+    let samp = b.load(samp_ty, None, v_samp, None, vec![]).unwrap();
+    let stor = b.load(img_stor_ty, None, v_stor, None, vec![]).unwrap();
+    let si = b.sampled_image(sampled_img_ty, None, img, samp).unwrap();
+    let s1 = b.image_sample_explicit_lod(vec4_f, None, si, uv, ImageOperands::LOD, vec![rspirv::dr::Operand::IdRef(c20)]).unwrap();
+    let l1 = b.image_read(vec4_f, None, stor, ixy, None, vec![]).unwrap();
+    let qsz = b.image_query_size_lod(vec2_i, None, img, c0).unwrap();
+    b.image_write(stor, ixy, s1, None, vec![]).unwrap();
+    let ptr0 = b.access_chain(p_out_v4, None, v_out, vec![c0]).unwrap();
+    b.store(ptr0, l1, None, vec![]).unwrap();
+    let ptr1 = b.access_chain(p_out_i2, None, v_out, vec![c1]).unwrap();
+    b.store(ptr1, qsz, None, vec![]).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::GLCompute, main, "main", vec![v_img, v_samp, v_stor, v_out]);
+    b.execution_mode(main, rspirv::spirv::ExecutionMode::LocalSize, vec![1, 1, 1]);
+
+    let bytes = assemble_le(&b.module().assemble());
+    let ir = atrium_spv_frontend::translate(&bytes).unwrap();
+    let mut gir = atrium_gir::build::build(&ir, 0).unwrap();
+    passes::optimize(&mut gir);
+    let bin = compile(&gir).unwrap();
+    assert!(bin.abi.descriptor_table);
+    assert_eq!(bin.abi.images, vec![(0, 0), (0, 2)]);
+    assert_eq!(bin.abi.samplers, vec![(0, 1)]);
+    let text = listing(&bin.code);
+    assert!(!text.contains('<'), "decode error:\n{text}");
+    assert!(text.contains("S_LOAD_B256"), "\n{text}");
+    assert!(text.contains("S_LOAD_B128"), "\n{text}");
+    assert!(text.contains("IMAGE_SAMPLE_L"), "\n{text}");
+    assert!(text.contains("IMAGE_LOAD"), "\n{text}");
+    assert!(text.contains("IMAGE_GET_RESINFO"), "\n{text}");
+    assert!(text.contains("IMAGE_STORE"), "\n{text}");
+    assert!(text.contains("S_WAIT_SAMPLECNT"), "\n{text}");
+    assert!(text.contains("S_WAIT_LOADCNT"), "\n{text}");
+}
+
+#[test]
+fn spv_ray_query_compiles_to_native_bvh8() {
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 5);
+    b.extension("SPV_KHR_ray_query");
+    b.capability(Capability::Shader);
+    b.capability(Capability::RayQueryKHR);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let bool_ty = b.type_bool();
+    let f32_ty = b.type_float(32, None);
+    let u32_ty = b.type_int(32, 0);
+    let vec3_f = b.type_vector(f32_ty, 3);
+    let vec2_f = b.type_vector(f32_ty, 2);
+    let vec4_f = b.type_vector(f32_ty, 4);
+    let as_ty = b.type_acceleration_structure_khr();
+    let rq_ty = b.type_ray_query_khr();
+
+    let p_as = b.type_pointer(None, StorageClass::UniformConstant, as_ty);
+    let p_rq = b.type_pointer(None, StorageClass::Private, rq_ty);
+    let v_as = b.variable(p_as, None, StorageClass::UniformConstant, None);
+    let v_rq = b.variable(p_rq, None, StorageClass::Private, None);
+    b.decorate(v_as, Decoration::DescriptorSet, vec![rspirv::dr::Operand::LiteralBit32(0)]);
+    b.decorate(v_as, Decoration::Binding, vec![rspirv::dr::Operand::LiteralBit32(0)]);
+
+    let s_out = b.type_struct(vec![vec4_f]);
+    b.member_decorate(s_out, 0, Decoration::Offset, vec![rspirv::dr::Operand::LiteralBit32(0)]);
+    b.decorate(s_out, Decoration::Block, vec![]);
+    let p_out_block = b.type_pointer(None, StorageClass::StorageBuffer, s_out);
+    let p_out_v4 = b.type_pointer(None, StorageClass::StorageBuffer, vec4_f);
+    let v_out = b.variable(p_out_block, None, StorageClass::StorageBuffer, None);
+    b.decorate(v_out, Decoration::DescriptorSet, vec![rspirv::dr::Operand::LiteralBit32(0)]);
+    b.decorate(v_out, Decoration::Binding, vec![rspirv::dr::Operand::LiteralBit32(1)]);
+
+    let c0 = b.constant_bit32(u32_ty, 0);
+    let cmask = b.constant_bit32(u32_ty, 0xff);
+    let c_true = b.constant_true(bool_ty);
+    let cf0 = b.constant_bit32(f32_ty, 0.0f32.to_bits());
+    let cfn1 = b.constant_bit32(f32_ty, (-1.0f32).to_bits());
+    let ctmin = b.constant_bit32(f32_ty, 0.001f32.to_bits());
+    let ctmax = b.constant_bit32(f32_ty, 100.0f32.to_bits());
+    let orig = b.constant_composite(vec3_f, vec![cf0, cf0, ctmax]);
+    let dir = b.constant_composite(vec3_f, vec![cf0, cf0, cfn1]);
+
+    let void_fn = b.type_function(void, vec![]);
+    let main = b.begin_function(void, None, FunctionControl::NONE, void_fn).unwrap();
+    let entry = b.begin_block(None).unwrap();
+    let accel = b.load(as_ty, None, v_as, None, vec![]).unwrap();
+    b.ray_query_initialize_khr(v_rq, accel, c0, cmask, orig, ctmin, dir, ctmax).unwrap();
+    let loop_hdr = b.id();
+    let loop_body = b.id();
+    let loop_cont = b.id();
+    let loop_merge = b.id();
+    b.branch(loop_hdr).unwrap();
+
+    b.begin_block(Some(loop_hdr)).unwrap();
+    let cont = b.ray_query_proceed_khr(bool_ty, None, v_rq).unwrap();
+    b.loop_merge(loop_merge, loop_cont, rspirv::spirv::LoopControl::NONE, vec![]).unwrap();
+    b.branch_conditional(cont, loop_body, loop_merge, vec![]).unwrap();
+
+    b.begin_block(Some(loop_body)).unwrap();
+    b.ray_query_confirm_intersection_khr(v_rq).unwrap();
+    b.branch(loop_cont).unwrap();
+
+    b.begin_block(Some(loop_cont)).unwrap();
+    b.branch(loop_hdr).unwrap();
+
+    b.begin_block(Some(loop_merge)).unwrap();
+    let ht = b.ray_query_get_intersection_tkhr(f32_ty, None, v_rq, c_true).unwrap();
+    let bary = b.ray_query_get_intersection_barycentrics_khr(vec2_f, None, v_rq, c_true).unwrap();
+    let rdir = b.ray_query_get_world_ray_direction_khr(vec3_f, None, v_rq).unwrap();
+    let bx = b.composite_extract(f32_ty, None, bary, vec![0]).unwrap();
+    let by = b.composite_extract(f32_ty, None, bary, vec![1]).unwrap();
+    let dz = b.composite_extract(f32_ty, None, rdir, vec![2]).unwrap();
+    let out_v = b.composite_construct(vec4_f, None, vec![ht, bx, by, dz]).unwrap();
+    let ptr = b.access_chain(p_out_v4, None, v_out, vec![c0]).unwrap();
+    b.store(ptr, out_v, None, vec![]).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    let _ = entry;
+    b.entry_point(ExecutionModel::GLCompute, main, "main", vec![v_as, v_rq, v_out]);
+    b.execution_mode(main, rspirv::spirv::ExecutionMode::LocalSize, vec![8, 4, 1]);
+
+    let bytes = assemble_le(&b.module().assemble());
+    let ir = atrium_spv_frontend::translate(&bytes).unwrap();
+    let mut gir = atrium_gir::build::build(&ir, 0).unwrap();
+    passes::optimize(&mut gir);
+    let bin = compile(&gir).unwrap();
+    assert!(bin.abi.descriptor_table);
+    assert_eq!(bin.abi.accel_structs, vec![(0, 0)]);
+    assert!(bin.lds_bytes >= 32 * atrium_rdna4_compiler::rt::BVH_STACK_STRIDE_BYTES);
+    let text = listing(&bin.code);
+    assert!(!text.contains('<'), "decode error:\n{text}");
+    assert!(text.contains("IMAGE_BVH8_INTERSECT_RAY"), "missing BVH8 intersect:\n{text}");
+    assert!(text.contains("DS_STORE_B32"), "missing explicit LDS stack store:\n{text}");
+    assert!(text.contains("DS_LOAD_B32"), "missing explicit LDS stack load:\n{text}");
+    assert!(text.contains("S_WAIT_BVHCNT"), "missing S_WAIT_BVHCNT:\n{text}");
+    let decoded = decode_all(&bin.code);
+    let bvh_inst = decoded.iter().find(|d| d.inst == "IMAGE_BVH8_INTERSECT_RAY").unwrap();
+    let v0 = field(bvh_inst, "VADDR0");
+    assert_eq!(
+        (field(bvh_inst, "VADDR0"), field(bvh_inst, "VADDR1"), field(bvh_inst, "VADDR2"), field(bvh_inst, "VADDR3"), field(bvh_inst, "VADDR4")),
+        (v0, v0 + 2, v0 + 4, v0 + 7, v0 + 10)
+    );
+}
+
+#[test]
+fn compile_rt_uber_kernel_links_and_executes_hit_miss_and_sbt() {
+    // RayGen: 2 lanes (0: ray toward z=0 triangle -> ClosestHit; 1: ray away -> Miss).
+    let mut rg = Function {
+        name: "raygen".into(),
+        stage: Stage::RayGeneration,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [2, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![(0, 1)],
+        push_bytes: 0,
+        body: vec![],
+    };
+    let lid = rg.new_value(Ty::V(Scalar::I32, 3));
+    let lx = rg.new_value(Ty::I32);
+    let lxf = rg.new_value(Ty::F32);
+    let ten = rg.new_value(Ty::F32);
+    let ox_off = rg.new_value(Ty::F32);
+    let c025 = rg.new_value(Ty::F32);
+    let ox = rg.new_value(Ty::F32);
+    let c2 = rg.new_value(Ty::F32);
+    let fz = rg.new_value(Ty::F32);
+    let fn1 = rg.new_value(Ty::F32);
+    let orig = rg.new_value(Ty::V(Scalar::F32, 3));
+    let dir = rg.new_value(Ty::V(Scalar::F32, 3));
+    let tmin = rg.new_value(Ty::F32);
+    let tmax = rg.new_value(Ty::F32);
+    let z = rg.new_value(Ty::I32);
+    let mask = rg.new_value(Ty::I32);
+    let stride_b = rg.new_value(Ty::I32);
+    let byte_off = rg.new_value(Ty::I32);
+    let pay = rg.new_value(Ty::V(Scalar::F32, 4));
+    rg.body.push(Node::Inst(Inst { result: Some(lid), op: Op::Builtin(Builtin::LaunchId) }));
+    rg.body.push(Node::Inst(Inst { result: Some(lx), op: Op::Extract(lid, 0) }));
+    rg.body.push(Node::Inst(Inst { result: Some(lxf), op: Op::Conv(ConvOp::SToF, lx) }));
+    rg.body.push(Node::Inst(Inst { result: Some(ten), op: Op::Const(10.0f32.to_bits()) }));
+    rg.body.push(Node::Inst(Inst { result: Some(c025), op: Op::Const(0.25f32.to_bits()) }));
+    rg.body.push(Node::Inst(Inst { result: Some(c2), op: Op::Const(2.0f32.to_bits()) }));
+    rg.body.push(Node::Inst(Inst { result: Some(fz), op: Op::Const(0.0f32.to_bits()) }));
+    rg.body.push(Node::Inst(Inst { result: Some(fn1), op: Op::Const((-1.0f32).to_bits()) }));
+    rg.body.push(Node::Inst(Inst { result: Some(ox_off), op: Op::Bin(BinOp::FMul, lxf, ten) }));
+    rg.body.push(Node::Inst(Inst { result: Some(ox), op: Op::Bin(BinOp::FAdd, ox_off, c025) }));
+    rg.body.push(Node::Inst(Inst { result: Some(orig), op: Op::Construct(vec![ox, c025, c2]) }));
+    rg.body.push(Node::Inst(Inst { result: Some(dir), op: Op::Construct(vec![fz, fz, fn1]) }));
+    rg.body.push(Node::Inst(Inst { result: Some(tmin), op: Op::Const(0.001f32.to_bits()) }));
+    rg.body.push(Node::Inst(Inst { result: Some(tmax), op: Op::Const(100.0f32.to_bits()) }));
+    rg.body.push(Node::Inst(Inst { result: Some(z), op: Op::Const(0) }));
+    rg.body.push(Node::Inst(Inst { result: Some(mask), op: Op::Const(0xff) }));
+    rg.body.push(Node::Inst(Inst {
+        result: None,
+        op: Op::TraceRay {
+            accel: (0, 0),
+            ray_flags: z,
+            cull_mask: mask,
+            sbt_offset: z,
+            sbt_stride: z,
+            miss_index: z,
+            origin: orig,
+            t_min: tmin,
+            direction: dir,
+            t_max: tmax,
+            payload: 0,
+        },
+    }));
+    rg.body.push(Node::Inst(Inst { result: Some(pay), op: Op::Load(Space::RayPayload(0), z) }));
+    rg.body.push(Node::Inst(Inst { result: Some(stride_b), op: Op::Const(16) }));
+    rg.body.push(Node::Inst(Inst { result: Some(byte_off), op: Op::Bin(BinOp::IMul, lx, stride_b) }));
+    rg.body.push(Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 1 }, byte_off, pay) }));
+    rg.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+    // Miss shader: writes (0.1, 0.2, 0.3, 1.0) into RayPayload(0).
+    let mut miss = Function {
+        name: "miss".into(),
+        stage: Stage::Miss,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![],
+        push_bytes: 0,
+        body: vec![],
+    };
+    let mz = miss.new_value(Ty::I32);
+    let m0 = miss.new_value(Ty::F32);
+    let m1 = miss.new_value(Ty::F32);
+    let m2 = miss.new_value(Ty::F32);
+    let m3 = miss.new_value(Ty::F32);
+    let mv = miss.new_value(Ty::V(Scalar::F32, 4));
+    miss.body.push(Node::Inst(Inst { result: Some(mz), op: Op::Const(0) }));
+    miss.body.push(Node::Inst(Inst { result: Some(m0), op: Op::Const(0.1f32.to_bits()) }));
+    miss.body.push(Node::Inst(Inst { result: Some(m1), op: Op::Const(0.2f32.to_bits()) }));
+    miss.body.push(Node::Inst(Inst { result: Some(m2), op: Op::Const(0.3f32.to_bits()) }));
+    miss.body.push(Node::Inst(Inst { result: Some(m3), op: Op::Const(1.0f32.to_bits()) }));
+    miss.body.push(Node::Inst(Inst { result: Some(mv), op: Op::Construct(vec![m0, m1, m2, m3]) }));
+    miss.body.push(Node::Inst(Inst { result: None, op: Op::Store(Space::RayPayload(0), mz, mv) }));
+    miss.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+    // ClosestHit shader: reads HitAttribute(0) barycentrics + RayTmax + sbt record float.
+    let mut ch = Function {
+        name: "closest_hit".into(),
+        stage: Stage::ClosestHit,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![],
+        push_bytes: 0,
+        body: vec![],
+    };
+    let cz = ch.new_value(Ty::I32);
+    let ha = ch.new_value(Ty::V(Scalar::F32, 2));
+    let u = ch.new_value(Ty::F32);
+    let v = ch.new_value(Ty::F32);
+    let t = ch.new_value(Ty::F32);
+    let sbt_w = ch.new_value(Ty::F32);
+    let c4 = ch.new_value(Ty::I32);
+    let out_p = ch.new_value(Ty::V(Scalar::F32, 4));
+    ch.body.push(Node::Inst(Inst { result: Some(cz), op: Op::Const(0) }));
+    ch.body.push(Node::Inst(Inst { result: Some(c4), op: Op::Const(4) }));
+    ch.body.push(Node::Inst(Inst { result: Some(ha), op: Op::Load(Space::HitAttribute(0), cz) }));
+    ch.body.push(Node::Inst(Inst { result: Some(u), op: Op::Extract(ha, 0) }));
+    ch.body.push(Node::Inst(Inst { result: Some(v), op: Op::Extract(ha, 1) }));
+    ch.body.push(Node::Inst(Inst { result: Some(t), op: Op::Builtin(Builtin::RayTmax) }));
+    ch.body.push(Node::Inst(Inst { result: Some(sbt_w), op: Op::Load(Space::ShaderRecordBuffer, c4) }));
+    ch.body.push(Node::Inst(Inst { result: Some(out_p), op: Op::Construct(vec![u, v, t, sbt_w]) }));
+    ch.body.push(Node::Inst(Inst { result: None, op: Op::Store(Space::RayPayload(0), cz, out_p) }));
+    ch.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+    let desc = RtPipelineDesc {
+        raygen: &rg,
+        miss: &[&miss],
+        hit_groups: &[RtHitGroup { closest_hit: &ch, any_hit: None, intersection: None }],
+        callables: &[],
+        sbt: RtSbtConfig {
+            sbt_buffer: Some((0, 2)),
+            miss_offset: 0,
+            miss_stride: 16,
+            hit_offset: 16,
+            hit_stride: 16,
+            callable_offset: 0,
+            callable_stride: 0,
+        },
+    };
+
+    // 1. Verify linked uber GIR runs correctly in GIR interpreter:
+    let mut linked = link_rt_uber_gir(&desc).unwrap();
+    passes::optimize(&mut linked);
+    verify::verify(&linked).unwrap();
+    let mut res = atrium_gir::interp::Resources::default();
+    // Out buffer: 2 lanes * 16 bytes
+    res.buffers.insert((0, 1), vec![0u8; 32]);
+    // SBT buffer: miss[0] id=0; hit[0] id=0, extra_f32=9.0
+    let mut sbt_bytes = Vec::new();
+    for w in [0u32, 0, 0, 0, 0u32, 9.0f32.to_bits(), 0, 0] {
+        sbt_bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    res.buffers.insert((0, 2), sbt_bytes);
+    res.accels.insert(
+        (0, 0),
+        atrium_gir::interp::AccelData {
+            tris: vec![atrium_gir::interp::AccelTri {
+                v0: [0.0, 0.0, 0.0],
+                v1: [1.0, 0.0, 0.0],
+                v2: [0.0, 1.0, 0.0],
+                geom_idx: 0,
+                prim_idx: 0,
+                inst_custom_idx: 0,
+                inst_id: 0,
+                sbt_off: 0,
+                mask: 0xff,
+                opaque: true,
+            }],
+        },
+    );
+    atrium_gir::interp::run_with_resources(&linked, [1, 1, 1], &mut res).unwrap();
+    let out = &res.buffers[&(0, 1)];
+    let gf = |off: usize| f32::from_le_bytes(out[off..off + 4].try_into().unwrap());
+    // Lane 0 hit: bary=(0.25, 0.25), t=2.0, sbt_w=9.0
+    assert!((gf(0) - 0.25).abs() < 1e-5 && (gf(4) - 0.25).abs() < 1e-5);
+    assert!((gf(8) - 2.0).abs() < 1e-5 && (gf(12) - 9.0).abs() < 1e-5);
+    // Lane 1 miss: (0.1, 0.2, 0.3, 1.0)
+    assert!((gf(16) - 0.1).abs() < 1e-5 && (gf(20) - 0.2).abs() < 1e-5);
+    assert!((gf(24) - 0.3).abs() < 1e-5 && (gf(28) - 1.0).abs() < 1e-5);
+
+    // 2. Verify RDNA4 machine compilation uses IMAGE_BVH8_INTERSECT_RAY + explicit LDS stack + S_WAIT_BVHCNT:
+    let bin = compile_rt_uber_kernel(&desc, &Options::default()).unwrap();
+    let text = listing(&bin.code);
+    assert!(!text.contains('<'), "decode error:\n{text}");
+    assert!(text.contains("IMAGE_BVH8_INTERSECT_RAY"), "missing BVH8 intersect:\n{text}");
+    assert!(text.contains("DS_STORE_B32"), "missing explicit LDS stack store:\n{text}");
+    assert!(text.contains("DS_LOAD_B32"), "missing explicit LDS stack load:\n{text}");
+    assert!(text.contains("S_WAIT_BVHCNT"), "missing S_WAIT_BVHCNT:\n{text}");
+    assert!(bin.lds_bytes >= 2 * atrium_rdna4_compiler::rt::BVH_STACK_STRIDE_BYTES);
+    let decoded = decode_all(&bin.code);
+    let bvh_inst = decoded.iter().find(|d| d.inst == "IMAGE_BVH8_INTERSECT_RAY").unwrap();
+    let v0 = field(bvh_inst, "VADDR0");
+    assert_eq!(
+        (field(bvh_inst, "VADDR0"), field(bvh_inst, "VADDR1"), field(bvh_inst, "VADDR2"), field(bvh_inst, "VADDR3"), field(bvh_inst, "VADDR4")),
+        (v0, v0 + 2, v0 + 4, v0 + 7, v0 + 10)
+    );
+}
+
+#[test]
+fn spv_ray_tracing_stages_end_to_end() {
+    use rspirv::spirv::BuiltIn;
+
+    // 1. RayGenerationKHR SPIR-V module
+    let mut b_rg = rspirv::dr::Builder::new();
+    b_rg.set_version(1, 5);
+    b_rg.extension("SPV_KHR_ray_tracing");
+    b_rg.capability(Capability::Shader);
+    b_rg.capability(Capability::RayTracingKHR);
+    b_rg.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b_rg.type_void();
+    let f32_ty = b_rg.type_float(32, None);
+    let u32_ty = b_rg.type_int(32, 0);
+    let vec3_u = b_rg.type_vector(u32_ty, 3);
+    let vec3_f = b_rg.type_vector(f32_ty, 3);
+    let vec4_f = b_rg.type_vector(f32_ty, 4);
+    let as_ty = b_rg.type_acceleration_structure_khr();
+
+    let p_as = b_rg.type_pointer(None, StorageClass::UniformConstant, as_ty);
+    let p_pay = b_rg.type_pointer(None, StorageClass::RayPayloadKHR, vec4_f);
+    let p_launch_id = b_rg.type_pointer(None, StorageClass::Input, vec3_u);
+    let p_launch_sz = b_rg.type_pointer(None, StorageClass::Input, vec3_u);
+
+    let v_as = b_rg.variable(p_as, None, StorageClass::UniformConstant, None);
+    let v_pay = b_rg.variable(p_pay, None, StorageClass::RayPayloadKHR, None);
+    let v_lid = b_rg.variable(p_launch_id, None, StorageClass::Input, None);
+    let v_lsz = b_rg.variable(p_launch_sz, None, StorageClass::Input, None);
+    b_rg.decorate(v_as, Decoration::DescriptorSet, vec![rspirv::dr::Operand::LiteralBit32(0)]);
+    b_rg.decorate(v_as, Decoration::Binding, vec![rspirv::dr::Operand::LiteralBit32(0)]);
+    b_rg.decorate(v_lid, Decoration::BuiltIn, vec![rspirv::dr::Operand::BuiltIn(BuiltIn::LaunchIdKHR)]);
+    b_rg.decorate(v_lsz, Decoration::BuiltIn, vec![rspirv::dr::Operand::BuiltIn(BuiltIn::LaunchSizeKHR)]);
+
+    let s_out = b_rg.type_struct(vec![vec4_f]);
+    b_rg.member_decorate(s_out, 0, Decoration::Offset, vec![rspirv::dr::Operand::LiteralBit32(0)]);
+    b_rg.decorate(s_out, Decoration::Block, vec![]);
+    let p_out_block = b_rg.type_pointer(None, StorageClass::StorageBuffer, s_out);
+    let p_out_v4 = b_rg.type_pointer(None, StorageClass::StorageBuffer, vec4_f);
+    let v_out = b_rg.variable(p_out_block, None, StorageClass::StorageBuffer, None);
+    b_rg.decorate(v_out, Decoration::DescriptorSet, vec![rspirv::dr::Operand::LiteralBit32(0)]);
+    b_rg.decorate(v_out, Decoration::Binding, vec![rspirv::dr::Operand::LiteralBit32(1)]);
+
+    let c0 = b_rg.constant_bit32(u32_ty, 0);
+    let cmask = b_rg.constant_bit32(u32_ty, 0xff);
+    let cf0 = b_rg.constant_bit32(f32_ty, 0.0f32.to_bits());
+    let cf1 = b_rg.constant_bit32(f32_ty, 1.0f32.to_bits());
+    let cfn1 = b_rg.constant_bit32(f32_ty, (-1.0f32).to_bits());
+    let ctmin = b_rg.constant_bit32(f32_ty, 0.001f32.to_bits());
+    let ctmax = b_rg.constant_bit32(f32_ty, 100.0f32.to_bits());
+    let dir = b_rg.constant_composite(vec3_f, vec![cf0, cf0, cfn1]);
+    let fn_void = b_rg.type_function(void, vec![]);
+    let m_rg = b_rg.begin_function(void, None, FunctionControl::NONE, fn_void).unwrap();
+    b_rg.begin_block(None).unwrap();
+    let accel = b_rg.load(as_ty, None, v_as, None, vec![]).unwrap();
+    let lid = b_rg.load(vec3_u, None, v_lid, None, vec![]).unwrap();
+    let _lsz = b_rg.load(vec3_u, None, v_lsz, None, vec![]).unwrap();
+    let lx = b_rg.composite_extract(u32_ty, None, lid, vec![0]).unwrap();
+    let lxf = b_rg.convert_u_to_f(f32_ty, None, lx).unwrap();
+    let orig = b_rg.composite_construct(vec3_f, None, vec![lxf, cf0, cf1]).unwrap();
+    b_rg.trace_ray_khr(accel, c0, cmask, c0, c0, c0, orig, ctmin, dir, ctmax, v_pay).unwrap();
+    let out_val = b_rg.load(vec4_f, None, v_pay, None, vec![]).unwrap();
+    let ptr = b_rg.access_chain(p_out_v4, None, v_out, vec![c0]).unwrap();
+    b_rg.store(ptr, out_val, None, vec![]).unwrap();
+    b_rg.ret().unwrap();
+    b_rg.end_function().unwrap();
+    b_rg.entry_point(ExecutionModel::RayGenerationKHR, m_rg, "main", vec![v_as, v_pay, v_lid, v_lsz, v_out]);
+
+    // 2. MissKHR SPIR-V module
+    let mut b_ms = rspirv::dr::Builder::new();
+    b_ms.set_version(1, 5);
+    b_ms.extension("SPV_KHR_ray_tracing");
+    b_ms.capability(Capability::Shader);
+    b_ms.capability(Capability::RayTracingKHR);
+    b_ms.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let m_void = b_ms.type_void();
+    let m_f32 = b_ms.type_float(32, None);
+    let m_v4 = b_ms.type_vector(m_f32, 4);
+    let mp_pay = b_ms.type_pointer(None, StorageClass::IncomingRayPayloadKHR, m_v4);
+    let mv_pay = b_ms.variable(mp_pay, None, StorageClass::IncomingRayPayloadKHR, None);
+    let m_z = b_ms.constant_bit32(m_f32, 0.0f32.to_bits());
+    let m_o = b_ms.constant_bit32(m_f32, 1.0f32.to_bits());
+    let m_col = b_ms.constant_composite(m_v4, vec![m_z, m_z, m_o, m_o]);
+    let m_fn = b_ms.type_function(m_void, vec![]);
+    let m_main = b_ms.begin_function(m_void, None, FunctionControl::NONE, m_fn).unwrap();
+    b_ms.begin_block(None).unwrap();
+    b_ms.store(mv_pay, m_col, None, vec![]).unwrap();
+    b_ms.ret().unwrap();
+    b_ms.end_function().unwrap();
+    b_ms.entry_point(ExecutionModel::MissKHR, m_main, "main", vec![mv_pay]);
+
+    // 3. ClosestHitKHR SPIR-V module
+    let mut b_ch = rspirv::dr::Builder::new();
+    b_ch.set_version(1, 5);
+    b_ch.extension("SPV_KHR_ray_tracing");
+    b_ch.capability(Capability::Shader);
+    b_ch.capability(Capability::RayTracingKHR);
+    b_ch.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let c_void = b_ch.type_void();
+    let c_f32 = b_ch.type_float(32, None);
+    let c_v2 = b_ch.type_vector(c_f32, 2);
+    let c_v4 = b_ch.type_vector(c_f32, 4);
+    let cp_pay = b_ch.type_pointer(None, StorageClass::IncomingRayPayloadKHR, c_v4);
+    let cp_ha = b_ch.type_pointer(None, StorageClass::HitAttributeKHR, c_v2);
+    let cv_pay = b_ch.variable(cp_pay, None, StorageClass::IncomingRayPayloadKHR, None);
+    let cv_ha = b_ch.variable(cp_ha, None, StorageClass::HitAttributeKHR, None);
+    let c_o = b_ch.constant_bit32(c_f32, 1.0f32.to_bits());
+    let c_fn = b_ch.type_function(c_void, vec![]);
+    let c_main = b_ch.begin_function(c_void, None, FunctionControl::NONE, c_fn).unwrap();
+    b_ch.begin_block(None).unwrap();
+    let ha = b_ch.load(c_v2, None, cv_ha, None, vec![]).unwrap();
+    let bx = b_ch.composite_extract(c_f32, None, ha, vec![0]).unwrap();
+    let by = b_ch.composite_extract(c_f32, None, ha, vec![1]).unwrap();
+    let col = b_ch.composite_construct(c_v4, None, vec![bx, by, c_o, c_o]).unwrap();
+    b_ch.store(cv_pay, col, None, vec![]).unwrap();
+    b_ch.ret().unwrap();
+    b_ch.end_function().unwrap();
+    b_ch.entry_point(ExecutionModel::ClosestHitKHR, c_main, "main", vec![cv_pay, cv_ha]);
+
+    // 4. AnyHitKHR SPIR-V module
+    let mut b_ah = rspirv::dr::Builder::new();
+    b_ah.set_version(1, 5);
+    b_ah.extension("SPV_KHR_ray_tracing");
+    b_ah.capability(Capability::Shader);
+    b_ah.capability(Capability::RayTracingKHR);
+    b_ah.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let a_void = b_ah.type_void();
+    let a_fn = b_ah.type_function(a_void, vec![]);
+    let a_main = b_ah.begin_function(a_void, None, FunctionControl::NONE, a_fn).unwrap();
+    b_ah.begin_block(None).unwrap();
+    b_ah.ignore_intersection_khr().unwrap();
+    b_ah.end_function().unwrap();
+    b_ah.entry_point(ExecutionModel::AnyHitKHR, a_main, "main", vec![]);
+
+    let rg_ir = atrium_spv_frontend::translate(&assemble_le(&b_rg.module().assemble())).unwrap();
+    let ms_ir = atrium_spv_frontend::translate(&assemble_le(&b_ms.module().assemble())).unwrap();
+    let ch_ir = atrium_spv_frontend::translate(&assemble_le(&b_ch.module().assemble())).unwrap();
+    let ah_ir = atrium_spv_frontend::translate(&assemble_le(&b_ah.module().assemble())).unwrap();
+
+    let rg_gir = atrium_gir::build::build(&rg_ir, 0).unwrap();
+    let ms_gir = atrium_gir::build::build(&ms_ir, 0).unwrap();
+    let ch_gir = atrium_gir::build::build(&ch_ir, 0).unwrap();
+    let ah_gir = atrium_gir::build::build(&ah_ir, 0).unwrap();
+
+    let bin = compile_rt_uber_kernel(
+        &RtPipelineDesc {
+            raygen: &rg_gir,
+            miss: &[&ms_gir],
+            hit_groups: &[RtHitGroup {
+                closest_hit: &ch_gir,
+                any_hit: Some(&ah_gir),
+                intersection: None,
+            }],
+            callables: &[],
+            sbt: RtSbtConfig::default(),
+        },
+        &Options::default(),
+    )
+    .unwrap();
+    let text = listing(&bin.code);
+    assert!(!text.contains('<'), "decode error:\n{text}");
+    assert!(text.contains("IMAGE_BVH8_INTERSECT_RAY"), "\n{text}");
+    assert!(text.contains("DS_STORE_B32"), "\n{text}");
+    assert!(text.contains("DS_LOAD_B32"), "\n{text}");
+    assert!(text.contains("S_WAIT_BVHCNT"), "\n{text}");
+    let decoded = decode_all(&bin.code);
+    let bvh_inst = decoded.iter().find(|d| d.inst == "IMAGE_BVH8_INTERSECT_RAY").unwrap();
+    let v0 = field(bvh_inst, "VADDR0");
+    assert_eq!(
+        (field(bvh_inst, "VADDR0"), field(bvh_inst, "VADDR1"), field(bvh_inst, "VADDR2"), field(bvh_inst, "VADDR3"), field(bvh_inst, "VADDR4")),
+        (v0, v0 + 2, v0 + 4, v0 + 7, v0 + 10)
+    );
+}

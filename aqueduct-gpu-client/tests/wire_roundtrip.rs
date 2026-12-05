@@ -312,3 +312,148 @@ fn protocol_mismatch_surfaces_error() {
 
     host_thread.join().unwrap();
 }
+
+#[test]
+fn bda_as_and_rt_pipeline_roundtrip() {
+    let (mut client, mut host) = paired();
+
+    let host_thread = thread::spawn(move || {
+        let _ = host.recv_message().unwrap();
+        host_reply(&mut host, OP_GPU_HANDSHAKE, &HandshakeResponse {
+            protocol_version: PROTOCOL_VERSION,
+            backend: BackendId::new(GpuVendor::Amd, 0x1201),
+            caps: HandshakeResponse::CAPS_FULL_GRAPHICS
+                | HandshakeResponse::CAPS_BUFFER_DEVICE_ADDRESS
+                | HandshakeResponse::CAPS_RAY_QUERY
+                | HandshakeResponse::CAPS_RAY_TRACING_PIPELINE,
+            max_frame_bytes: 1 << 20,
+            max_fences_inflight: 16,
+        });
+
+        let req = host.recv_message().unwrap();
+        assert_eq!(req.op, OP_GPU_BUFFER_DEVICE_ADDRESS);
+        let p: BufferDeviceAddressPayload = postcard::from_bytes(&req.payload).unwrap();
+        host_reply(&mut host, OP_GPU_BUFFER_DEVICE_ADDRESS, &BufferDeviceAddressResponse {
+            address: 0x1000_0000_0000 + u64::from(p.buffer_id.local_id()),
+        });
+
+        let req = host.recv_message().unwrap();
+        assert_eq!(req.op, OP_GPU_AS_BUILD_SIZES);
+        let _: AsBuildSizesPayload = postcard::from_bytes(&req.payload).unwrap();
+        host_reply(&mut host, OP_GPU_AS_BUILD_SIZES, &AsBuildSizesResponse {
+            acceleration_structure_size: 4096,
+            update_scratch_size: 1024,
+            build_scratch_size: 2048,
+        });
+
+        let req = host.recv_message().unwrap();
+        assert_eq!(req.op, OP_GPU_AS_CREATE);
+        let p: AsCreatePayload = postcard::from_bytes(&req.payload).unwrap();
+        host_reply(&mut host, OP_GPU_AS_CREATE, &AsCreateResponse {
+            as_id: p.as_id,
+            device_address: 0x2000_0000_0000,
+        });
+
+        let req = host.recv_message().unwrap();
+        assert_eq!(req.op, OP_GPU_RT_PIPELINE_CREATE);
+        let p: RtPipelineCreatePayload = postcard::from_bytes(&req.payload).unwrap();
+        host_reply(&mut host, OP_GPU_RT_PIPELINE_CREATE, &RtPipelineCreateResponse {
+            pipeline_id: p.pipeline_id,
+            ok: true,
+            diagnostic: None,
+        });
+
+        let req = host.recv_message().unwrap();
+        assert_eq!(req.op, OP_GPU_RT_SHADER_GROUP_HANDLES);
+        let p: RtShaderGroupHandlesPayload = postcard::from_bytes(&req.payload).unwrap();
+        assert_eq!(p.group_count, 2);
+        host_reply(&mut host, OP_GPU_RT_SHADER_GROUP_HANDLES, &RtShaderGroupHandlesResponse {
+            handles: vec![0x5A; 64],
+            handle_size: 32,
+            diagnostic: None,
+        });
+
+        let req = host.recv_message().unwrap();
+        assert_eq!(req.op, OP_GPU_AS_DESTROY);
+        let _: AsDestroyPayload = postcard::from_bytes(&req.payload).unwrap();
+        host
+    });
+
+    client.handshake(ClientKind::VulkanIcd).unwrap();
+    assert!(client.full_graphics());
+    assert!(client.buffer_device_address());
+    assert!(client.ray_query());
+    assert!(client.ray_tracing_pipeline());
+
+    let buf_id = ResourceId::new(IdNamespace::IcdRuntime, 7);
+    assert_eq!(client.get_buffer_device_address(buf_id).unwrap(), 0x1000_0000_0007);
+
+    let sizes = client.get_as_build_sizes(AsBuildSizesPayload {
+        kind: AccelerationStructureKind::BottomLevel,
+        build_flags: 0,
+        build_type: 1,
+        geometries: vec![],
+    }).unwrap();
+    assert_eq!(sizes.acceleration_structure_size, 4096);
+
+    let as_resp = client.create_acceleration_structure(AsCreatePayload {
+        as_id: ResourceId(0),
+        buffer_id: buf_id,
+        offset: 0,
+        size: 4096,
+        kind: AccelerationStructureKind::BottomLevel,
+        create_flags: 0,
+    }).unwrap();
+    assert_eq!(as_resp.device_address, 0x2000_0000_0000);
+
+    let rt_id = client.create_rt_pipeline(RtPipelineCreatePayload {
+        pipeline_id: ResourceId(0),
+        flags: 0,
+        stages: vec![],
+        groups: vec![],
+        max_ray_recursion_depth: 1,
+        state_blob: vec![],
+    }).unwrap();
+    let handles = client.get_rt_shader_group_handles(rt_id, 0, 2).unwrap();
+    assert_eq!(handles.handle_size, 32);
+    assert_eq!(handles.handles.len(), 64);
+
+    client.destroy_acceleration_structure(as_resp.as_id).unwrap();
+    host_thread.join().unwrap();
+}
+
+#[test]
+fn regression_rt_shader_group_handles_rejects_mismatched_length() {
+    let (mut client, mut host) = paired();
+
+    let host_thread = thread::spawn(move || {
+        let _ = host.recv_message().unwrap();
+        host_reply(&mut host, OP_GPU_HANDSHAKE, &HandshakeResponse {
+            protocol_version: PROTOCOL_VERSION,
+            backend: BackendId::new(GpuVendor::Amd, 0x1201),
+            caps: HandshakeResponse::CAPS_RAY_TRACING_PIPELINE,
+            max_frame_bytes: 1 << 20,
+            max_fences_inflight: 16,
+        });
+
+        let req = host.recv_message().unwrap();
+        assert_eq!(req.op, OP_GPU_RT_SHADER_GROUP_HANDLES);
+        host_reply(&mut host, OP_GPU_RT_SHADER_GROUP_HANDLES, &RtShaderGroupHandlesResponse {
+            handles: vec![0x5A; 16], // mismatch: expected 2 * 32 = 64
+            handle_size: 32,
+            diagnostic: None,
+        });
+        host
+    });
+
+    client.handshake(ClientKind::VulkanIcd).unwrap();
+    let rt_id = ResourceId::new(IdNamespace::IcdRuntime, 42);
+    let err = client.get_rt_shader_group_handles(rt_id, 0, 2).unwrap_err();
+    match err {
+        aqueduct_gpu_client::GpuClientError::Validation { opcode, .. } => {
+            assert_eq!(opcode, OP_GPU_RT_SHADER_GROUP_HANDLES);
+        }
+        other => panic!("expected Validation error, got {other:?}"),
+    }
+    host_thread.join().unwrap();
+}

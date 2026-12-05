@@ -14,7 +14,7 @@ use aqueduct_gpu::CLASS_GPU;
 
 use crate::backend::Backend;
 use crate::resources::{
-    BufferRecord, FenceRecord, ImageRecord, MemoryRecord, PipelineRecord,
+    AsRecord, BufferRecord, FenceRecord, ImageRecord, MemoryRecord, PipelineRecord,
     ResourceTable, SamplerRecord, ShaderRecord,
 };
 use crate::shader_cache::{CacheKey, LookupResult, ShaderCache};
@@ -119,8 +119,34 @@ impl Session {
     /// OP_GPU_BUFFER_READ.  Extend here as new wire-back paths
     /// land.
     fn cleanup(&mut self) {
+        for id in self.table.as_ids().collect::<Vec<_>>() {
+            if self.table.remove_as(id) {
+                self.backend.as_destroyed(id);
+            }
+        }
         for id in self.table.buffer_ids().collect::<Vec<_>>() {
-            self.backend.buffer_destroyed(id);
+            if self.table.remove_buffer(id) {
+                self.backend.buffer_destroyed(id);
+            }
+        }
+        for (id, format) in self.table.image_entries().collect::<Vec<_>>() {
+            if self.table.remove_image(id) {
+                if (124..=130).contains(&format) {
+                    self.backend.depth_image_destroyed(id);
+                } else {
+                    self.backend.image_destroyed(id);
+                }
+            }
+        }
+        for id in self.table.sampler_ids().collect::<Vec<_>>() {
+            if self.table.remove_sampler(id) {
+                self.backend.sampler_destroyed(id);
+            }
+        }
+        for id in self.table.pipeline_ids().collect::<Vec<_>>() {
+            if self.table.remove_pipeline(id) {
+                self.backend.pipeline_destroyed(id);
+            }
         }
     }
 
@@ -145,6 +171,7 @@ impl Session {
             if m.opcode_class != CLASS_GPU {
                 log::warn!("unexpected class {} on aqueduct-gpu socket; closing",
                            m.opcode_class);
+                self.cleanup();
                 return Ok(());
             }
 
@@ -164,7 +191,8 @@ impl Session {
     }
 
     fn dispatch(&mut self, m: Message) -> Result<()> {
-        if self.backend.caps() & HandshakeResponse::CAPS_CHECKED_COMPUTE != 0 {
+        let caps = self.backend.caps();
+        if caps & HandshakeResponse::CAPS_CHECKED_COMPUTE != 0 {
             match m.op {
                 OP_GPU_IMAGE_CREATE | OP_GPU_BUFFER_CREATE | OP_GPU_BUFFER_WRITE | OP_GPU_PIPELINE_CREATE | OP_GPU_FENCE_CREATE | OP_GPU_SUBMIT_FRAME => {
                     let outcome = self.checked_compute_mutation(&m).map_err(|e| e.to_string());
@@ -176,7 +204,21 @@ impl Session {
                         Err(why) => self.send_validation_err(m.op, None, &why),
                     };
                 }
-                OP_GPU_IMAGE_DESTROY if self.backend.caps() & HandshakeResponse::CAPS_CHECKED_GRAPHICS != 0 => {}
+                OP_GPU_IMAGE_DESTROY
+                    if caps & (HandshakeResponse::CAPS_CHECKED_GRAPHICS | HandshakeResponse::CAPS_FULL_GRAPHICS) != 0 => {}
+                OP_GPU_IMAGE_WRITE
+                | OP_GPU_IMAGE_WRITE_REGION
+                | OP_GPU_SAMPLER_CREATE
+                | OP_GPU_SAMPLER_DESTROY
+                | OP_GPU_SHARE_SURFACE
+                | OP_GPU_PRESENT
+                    if caps & HandshakeResponse::CAPS_FULL_GRAPHICS != 0 => {}
+                OP_GPU_BUFFER_DEVICE_ADDRESS
+                    if caps & HandshakeResponse::CAPS_BUFFER_DEVICE_ADDRESS != 0 => {}
+                OP_GPU_AS_CREATE | OP_GPU_AS_DESTROY | OP_GPU_AS_BUILD_SIZES
+                    if caps & (HandshakeResponse::CAPS_RAY_QUERY | HandshakeResponse::CAPS_RAY_TRACING_PIPELINE) != 0 => {}
+                OP_GPU_RT_PIPELINE_CREATE | OP_GPU_RT_SHADER_GROUP_HANDLES
+                    if caps & HandshakeResponse::CAPS_RAY_TRACING_PIPELINE != 0 => {}
                 OP_GPU_HANDSHAKE | OP_GPU_MEMORY_CREATE | OP_GPU_MEMORY_DESTROY |
                 OP_GPU_BUFFER_DESTROY | OP_GPU_BUFFER_READ | OP_GPU_SHADER_RESOLVE |
                 OP_GPU_SHADER_UPLOAD | OP_GPU_PIPELINE_DESTROY |
@@ -185,31 +227,37 @@ impl Session {
             }
         }
         match m.op {
-            OP_GPU_HANDSHAKE          => self.handle_handshake(m),
-            OP_GPU_MEMORY_CREATE      => self.handle_memory_create(m),
-            OP_GPU_MEMORY_DESTROY     => self.handle_memory_destroy(m),
-            OP_GPU_IMAGE_CREATE       => self.handle_image_create(m),
-            OP_GPU_IMAGE_DESTROY      => self.handle_image_destroy(m),
-            OP_GPU_IMAGE_WRITE        => self.handle_image_write(m),
-            OP_GPU_IMAGE_WRITE_REGION => self.handle_image_write_region(m),
-            OP_GPU_BUFFER_CREATE      => self.handle_buffer_create(m),
-            OP_GPU_BUFFER_DESTROY     => self.handle_buffer_destroy(m),
-            OP_GPU_BUFFER_WRITE       => self.handle_buffer_write(m),
-            OP_GPU_BUFFER_READ        => self.handle_buffer_read(m),
-            OP_GPU_SAMPLER_CREATE     => self.handle_sampler_create(m),
-            OP_GPU_SAMPLER_DESTROY    => self.handle_sampler_destroy(m),
-            OP_GPU_SHADER_RESOLVE     => self.handle_shader_resolve(m),
-            OP_GPU_SHADER_UPLOAD      => self.handle_shader_upload(m),
-            OP_GPU_PIPELINE_CREATE    => self.handle_pipeline_create(m),
-            OP_GPU_PIPELINE_DESTROY   => self.handle_pipeline_destroy(m),
-            OP_GPU_FENCE_CREATE       => self.handle_fence_create(m),
-            OP_GPU_FENCE_DESTROY      => self.handle_fence_destroy(m),
-            OP_GPU_SUBMIT_FRAME       => self.handle_submit_frame(m),
-            OP_GPU_WAIT_FENCE         => self.handle_wait_fence(m),
-            OP_GPU_SHARE_SURFACE      => self.handle_share_surface(m),
-            OP_GPU_PRESENT            => self.handle_present(m),
-            OP_GPU_BUNDLE_LOAD        => self.handle_bundle_load(m),
-            OP_GPU_BUNDLE_UNLOAD      => self.handle_bundle_unload(m),
+            OP_GPU_HANDSHAKE               => self.handle_handshake(m),
+            OP_GPU_MEMORY_CREATE           => self.handle_memory_create(m),
+            OP_GPU_MEMORY_DESTROY          => self.handle_memory_destroy(m),
+            OP_GPU_IMAGE_CREATE            => self.handle_image_create(m),
+            OP_GPU_IMAGE_DESTROY           => self.handle_image_destroy(m),
+            OP_GPU_IMAGE_WRITE             => self.handle_image_write(m),
+            OP_GPU_IMAGE_WRITE_REGION      => self.handle_image_write_region(m),
+            OP_GPU_BUFFER_CREATE           => self.handle_buffer_create(m),
+            OP_GPU_BUFFER_DESTROY          => self.handle_buffer_destroy(m),
+            OP_GPU_BUFFER_WRITE            => self.handle_buffer_write(m),
+            OP_GPU_BUFFER_READ             => self.handle_buffer_read(m),
+            OP_GPU_BUFFER_DEVICE_ADDRESS   => self.handle_buffer_device_address(m),
+            OP_GPU_SAMPLER_CREATE          => self.handle_sampler_create(m),
+            OP_GPU_SAMPLER_DESTROY         => self.handle_sampler_destroy(m),
+            OP_GPU_SHADER_RESOLVE          => self.handle_shader_resolve(m),
+            OP_GPU_SHADER_UPLOAD           => self.handle_shader_upload(m),
+            OP_GPU_PIPELINE_CREATE         => self.handle_pipeline_create(m),
+            OP_GPU_PIPELINE_DESTROY        => self.handle_pipeline_destroy(m),
+            OP_GPU_FENCE_CREATE            => self.handle_fence_create(m),
+            OP_GPU_FENCE_DESTROY           => self.handle_fence_destroy(m),
+            OP_GPU_AS_CREATE               => self.handle_as_create(m),
+            OP_GPU_AS_DESTROY              => self.handle_as_destroy(m),
+            OP_GPU_AS_BUILD_SIZES          => self.handle_as_build_sizes(m),
+            OP_GPU_RT_PIPELINE_CREATE      => self.handle_rt_pipeline_create(m),
+            OP_GPU_RT_SHADER_GROUP_HANDLES => self.handle_rt_shader_group_handles(m),
+            OP_GPU_SUBMIT_FRAME            => self.handle_submit_frame(m),
+            OP_GPU_WAIT_FENCE              => self.handle_wait_fence(m),
+            OP_GPU_SHARE_SURFACE           => self.handle_share_surface(m),
+            OP_GPU_PRESENT                 => self.handle_present(m),
+            OP_GPU_BUNDLE_LOAD             => self.handle_bundle_load(m),
+            OP_GPU_BUNDLE_UNLOAD           => self.handle_bundle_unload(m),
             other => {
                 self.send_validation_err(other, None, "unknown op")?;
                 Ok(())
@@ -229,18 +277,56 @@ impl Session {
         }
         match m.op {
             OP_GPU_IMAGE_CREATE => {
-                ensure!(self.backend.caps() & HandshakeResponse::CAPS_CHECKED_GRAPHICS != 0, "native graphics unavailable");
+                let caps = self.backend.caps();
+                ensure!(
+                    caps & (HandshakeResponse::CAPS_CHECKED_GRAPHICS | HandshakeResponse::CAPS_FULL_GRAPHICS) != 0,
+                    "native graphics unavailable"
+                );
                 let req: ImageCreatePayload = postcard::from_bytes(&m.payload)?;
                 ResourceTable::validate_namespace(req.image_id).map_err(anyhow::Error::msg)?;
                 ensure!(self.table.get_image(req.image_id).is_none(), "image already exists");
-                ensure!(req.format == 37 && req.usage == 0x11 && req.depth == 1 && req.mip_levels == 1
-                    && req.array_layers == 1 && (1..=64).contains(&req.width) && (1..=64).contains(&req.height),
-                    "unsupported native image");
                 let mem = self.table.get_memory(req.backing_region).context("image backing memory not in session")?;
-                ensure!(req.region_offset == 0 && 4 * u64::from(req.width) * u64::from(req.height) <= mem.size
-                    && !self.table.image_in_region(req.backing_region)
-                    && !self.table.buffer_overlaps(req.backing_region, 0, mem.size), "native image requires dedicated backing");
-                self.backend.image_create_checked(req.image_id, req.width, req.height).map_err(anyhow::Error::msg)?;
+                if caps & HandshakeResponse::CAPS_FULL_GRAPHICS != 0 {
+                    ensure!(
+                        req.depth == 1
+                            && (1..=16).contains(&req.mip_levels)
+                            && (1..=2048).contains(&req.array_layers)
+                            && (1..=4096).contains(&req.width)
+                            && (1..=4096).contains(&req.height),
+                        "unsupported full-graphics image dimensions"
+                    );
+                    let kind = crate::tier3_rdna4::direct_wave_a::vk_format_to_image_kind(req.format)
+                        .map_err(anyhow::Error::msg)?;
+                    let base = u64::from(req.width)
+                        .checked_mul(u64::from(req.height))
+                        .and_then(|px| px.checked_mul(u64::from(kind.bytes_per_pixel())))
+                        .context("image byte size overflow")?;
+                    let mips = (0..req.mip_levels).try_fold(0u64, |acc, lvl| {
+                        acc.checked_add((base >> (2 * lvl).min(63)).max(u64::from(kind.bytes_per_pixel())))
+                    }).context("image mip byte size overflow")?;
+                    let image_bytes = mips
+                        .checked_mul(u64::from(req.array_layers))
+                        .context("image array byte size overflow")?;
+                    let end = req
+                        .region_offset
+                        .checked_add(image_bytes)
+                        .filter(|&e| e <= mem.size)
+                        .context("image exceeds backing memory")?;
+                    ensure!(
+                        !self.table.image_in_region(req.backing_region)
+                            && !self.table.buffer_overlaps(req.backing_region, req.region_offset, end),
+                        "native image cannot alias backing memory"
+                    );
+                    self.backend.image_create_full(req.image_id, &req).map_err(anyhow::Error::msg)?;
+                } else {
+                    ensure!(req.format == 37 && req.usage == 0x11 && req.depth == 1 && req.mip_levels == 1
+                        && req.array_layers == 1 && (1..=64).contains(&req.width) && (1..=64).contains(&req.height),
+                        "unsupported native image");
+                    ensure!(req.region_offset == 0 && 4 * u64::from(req.width) * u64::from(req.height) <= mem.size
+                        && !self.table.image_in_region(req.backing_region)
+                        && !self.table.buffer_overlaps(req.backing_region, 0, mem.size), "native image requires dedicated backing");
+                    self.backend.image_create_checked(req.image_id, req.width, req.height).map_err(anyhow::Error::msg)?;
+                }
                 self.table.insert_image(req.image_id, ImageRecord { backing_region: req.backing_region,
                     width: req.width, height: req.height, depth: req.depth, format: req.format });
             }
@@ -277,8 +363,17 @@ impl Session {
                         self.backend.register_compute_pipeline(req.pipeline_id, &shader(*cs)?.spirv, &state)
                             .map_err(anyhow::Error::msg)?;
                     }
-                    (PipelineKind::Graphics, [vs, fs]) if self.backend.caps() & HandshakeResponse::CAPS_CHECKED_GRAPHICS != 0 => {
-                        let state = postcard::from_bytes(&req.state_blob).context("invalid graphics state")?;
+                    (PipelineKind::Graphics, [vs, fs])
+                        if self.backend.caps() & (HandshakeResponse::CAPS_CHECKED_GRAPHICS | HandshakeResponse::CAPS_FULL_GRAPHICS) != 0 =>
+                    {
+                        let state = if req.state_blob.is_empty()
+                            && self.backend.caps() & HandshakeResponse::CAPS_FULL_GRAPHICS != 0
+                        {
+                            aqueduct_gpu::Tier2PipelineStateBlob::default()
+                        } else {
+                            postcard::from_bytes(&req.state_blob).context("invalid graphics state")?
+                        };
+                        state.vertex_input.validate().map_err(anyhow::Error::msg)?;
                         self.backend.register_graphics_pipeline(req.pipeline_id, &shader(*vs)?.spirv, &shader(*fs)?.spirv, &state)
                             .map_err(anyhow::Error::msg)?;
                     }
@@ -400,14 +495,14 @@ impl Session {
 
     fn handle_image_destroy(&mut self, m: Message) -> Result<()> {
         let req: ImageDestroyPayload = postcard::from_bytes(&m.payload)?;
-        // Try both color + depth removal hooks; backends that
-        // didn't allocate for this image no-op either way.
+        // Gate backend destruction on session ownership.
         let format = self.table.get_image(req.image_id).map(|r| r.format);
-        self.table.remove_image(req.image_id);
-        if matches!(format, Some(f) if (124..=130).contains(&f)) {
-            self.backend.depth_image_destroyed(req.image_id);
-        } else {
-            self.backend.image_destroyed(req.image_id);
+        if self.table.remove_image(req.image_id) {
+            if matches!(format, Some(f) if (124..=130).contains(&f)) {
+                self.backend.depth_image_destroyed(req.image_id);
+            } else {
+                self.backend.image_destroyed(req.image_id);
+            }
         }
         Ok(())
     }
@@ -465,8 +560,17 @@ impl Session {
 
     fn handle_buffer_destroy(&mut self, m: Message) -> Result<()> {
         let req: BufferDestroyPayload = postcard::from_bytes(&m.payload)?;
-        self.table.remove_buffer(req.buffer_id);
-        self.backend.buffer_destroyed(req.buffer_id);
+        if self.table.as_references_buffer(req.buffer_id) {
+            self.send_validation_err(
+                OP_GPU_BUFFER_DESTROY,
+                Some(req.buffer_id),
+                "cannot destroy buffer while live acceleration structure references it",
+            )?;
+            return Ok(());
+        }
+        if self.table.remove_buffer(req.buffer_id) {
+            self.backend.buffer_destroyed(req.buffer_id);
+        }
         Ok(())
     }
 
@@ -520,21 +624,29 @@ impl Session {
             self.send_validation_err(OP_GPU_SAMPLER_CREATE, Some(req.sampler_id), why)?;
             return Ok(());
         }
+        if self.backend.caps() & HandshakeResponse::CAPS_CHECKED_COMPUTE != 0
+            && self.table.live_count() >= MAX_CHECKED_RESOURCES
+        {
+            self.send_validation_err(
+                OP_GPU_SAMPLER_CREATE,
+                Some(req.sampler_id),
+                "native session resource quota",
+            )?;
+            return Ok(());
+        }
+        if let Err(diag) = self.backend.sampler_create_checked(req.sampler_id, &req) {
+            self.send_validation_err(OP_GPU_SAMPLER_CREATE, Some(req.sampler_id), &diag)?;
+            return Ok(());
+        }
         self.table.insert_sampler(req.sampler_id, SamplerRecord { _placeholder: () });
-        self.backend.sampler_created(
-            req.sampler_id,
-            req.min_filter, req.mag_filter, req.mip_filter,
-            req.address_modes,
-            req.max_anisotropy, req.min_lod, req.max_lod,
-            req.compare_enable, req.compare_op,
-        );
         Ok(())
     }
 
     fn handle_sampler_destroy(&mut self, m: Message) -> Result<()> {
         let req: SamplerDestroyPayload = postcard::from_bytes(&m.payload)?;
-        self.table.remove_sampler(req.sampler_id);
-        self.backend.sampler_destroyed(req.sampler_id);
+        if self.table.remove_sampler(req.sampler_id) {
+            self.backend.sampler_destroyed(req.sampler_id);
+        }
         Ok(())
     }
 
@@ -561,30 +673,25 @@ impl Session {
                     LookupResult::Hit(_) => {
                         // Bytes are cached; materialise a resource-id
                         // so the client can reference the shader.
-                        // ID derivation: lower 24 bits of the hash.
-                        let local = ((req.bytecode_hash[0] as u32) << 16)
-                            | ((req.bytecode_hash[1] as u32) << 8)
-                            |  (req.bytecode_hash[2] as u32);
+                        // ID derivation: 28 bits of the hash (IcdRuntime local_id range).
+                        let local = ((req.bytecode_hash[0] as u32) << 20)
+                            | ((req.bytecode_hash[1] as u32) << 12)
+                            | ((req.bytecode_hash[2] as u32) << 4)
+                            | ((req.bytecode_hash[3] as u32) & 0xF);
                         let id = aqueduct_gpu::ids::ResourceId::new(
                             aqueduct_gpu::ids::IdNamespace::IcdRuntime,
                             local | 0x1,
                         );
-                        self.table.insert_shader(id, ShaderRecord {
-                            bytecode_hash: req.bytecode_hash,
-                            // Cache-hit path doesn't see the
-                            // raw SPIR-V bytes; Tier-2 compile
-                            // requires UPLOAD to seed it.
-                            // Future: extend the cache to
-                            // record the Tier2 .so path too,
-                            // so a RESOLVE hit can fast-path
-                            // into dlopen without recompile.
-                            tier2_id: None,
-                            // Cache-hit doesn't carry raw SPIR-V; a
-                            // hardware backend would need a fresh
-                            // UPLOAD. (Future: cache the bytes too.)
-                            spirv: Vec::new(),
-                        });
-                        (ShaderResolveStatus::Hit, Some(id))
+                        if self.table.get_shader(id).is_some_and(|old| old.bytecode_hash != req.bytecode_hash) {
+                            (ShaderResolveStatus::Miss, None)
+                        } else {
+                            self.table.insert_shader(id, ShaderRecord {
+                                bytecode_hash: req.bytecode_hash,
+                                tier2_id: None,
+                                spirv: Vec::new(),
+                            });
+                            (ShaderResolveStatus::Hit, Some(id))
+                        }
                     }
                     LookupResult::Miss => (ShaderResolveStatus::Miss, None),
                     LookupResult::Error(e) => {
@@ -606,10 +713,30 @@ impl Session {
     fn handle_shader_upload(&mut self, m: Message) -> Result<()> {
         let mut req: ShaderUploadPayload = postcard::from_bytes(&m.payload)?;
 
-        if self.backend.caps() & HandshakeResponse::CAPS_CHECKED_COMPUTE != 0 {
+        let caps = self.backend.caps();
+        let max_bytes = if caps & HandshakeResponse::CAPS_CHECKED_COMPUTE != 0 {
+            if caps
+                & (HandshakeResponse::CAPS_FULL_GRAPHICS
+                    | HandshakeResponse::CAPS_RAY_TRACING_PIPELINE)
+                != 0
+            {
+                512 * 1024
+            } else {
+                64 * 1024
+            }
+        } else {
+            crate::shader_validator::MAX_MODULE_BYTES
+        };
+        if req.bytecode.len() > max_bytes {
+            return self.send_response(OP_GPU_SHADER_UPLOAD, &ShaderUploadResponse {
+                bytecode_hash: req.bytecode_hash, shader_id: None,
+                diagnostic: format!("shader bytecode exceeds max {} bytes", max_bytes),
+            });
+        }
+        if caps & HandshakeResponse::CAPS_CHECKED_COMPUTE != 0 {
             use sha2::{Digest, Sha256};
             if !matches!(req.kind, ShaderKind::SpirV) || req.backend != self.backend.identity()
-                || req.bytecode.len() > 64 * 1024 || self.table.live_count() >= MAX_CHECKED_RESOURCES
+                || self.table.live_count() >= MAX_CHECKED_RESOURCES
                 || <[u8; 32]>::from(Sha256::digest(&req.bytecode)) != req.bytecode_hash {
                 return self.send_response(OP_GPU_SHADER_UPLOAD, &ShaderUploadResponse {
                     bytecode_hash: req.bytecode_hash, shader_id: None,
@@ -690,7 +817,16 @@ impl Session {
                 }
             }
 
-            if let Err(e) = crate::shader_validator::validate_spirv(&req.bytecode) {
+            let caps = self.backend.caps();
+            let validator_opts = crate::shader_validator::ValidatorOptions {
+                allow_rt_pipeline: caps & HandshakeResponse::CAPS_RAY_TRACING_PIPELINE != 0,
+                allow_ray_query: caps & HandshakeResponse::CAPS_RAY_QUERY != 0,
+                allow_bda: caps & HandshakeResponse::CAPS_BUFFER_DEVICE_ADDRESS != 0,
+            };
+            if let Err(e) = crate::shader_validator::validate_spirv_with_options(
+                &req.bytecode,
+                &validator_opts,
+            ) {
                 let diag = format!("shader validator rejected upload: {e}");
                 log::warn!("{diag}");
                 let resp = ShaderUploadResponse {
@@ -744,12 +880,15 @@ impl Session {
             None
         };
 
+        let local = ((req.bytecode_hash[0] as u32) << 20)
+            | ((req.bytecode_hash[1] as u32) << 12)
+            | ((req.bytecode_hash[2] as u32) << 4)
+            | ((req.bytecode_hash[3] as u32) & 0xF);
         let shader_id = aqueduct_gpu::ids::ResourceId::new(
             aqueduct_gpu::ids::IdNamespace::IcdRuntime,
-            (req.bytecode_hash[0] as u32) << 16 | (req.bytecode_hash[1] as u32) << 8 | 1,
+            local | 0x1,
         );
-        if self.backend.caps() & HandshakeResponse::CAPS_CHECKED_COMPUTE != 0
-            && self.table.get_shader(shader_id).is_some_and(|old| old.bytecode_hash != req.bytecode_hash) {
+        if self.table.get_shader(shader_id).is_some_and(|old| old.bytecode_hash != req.bytecode_hash) {
             return self.send_response(OP_GPU_SHADER_UPLOAD, &ShaderUploadResponse {
                 bytecode_hash: req.bytecode_hash, shader_id: None, diagnostic: "shader ID collision".into(),
             });
@@ -778,19 +917,41 @@ impl Session {
             self.send_validation_err(OP_GPU_PIPELINE_CREATE, Some(req.pipeline_id), why)?;
             return Ok(());
         }
-        self.table.insert_pipeline(req.pipeline_id, PipelineRecord {
-            shaders: req.shaders.clone(),
-        });
 
-        // Tier-2 auto-bind: for a graphics pipeline whose
-        // bound fragment shader (index 1) has a recorded
-        // tier2_id, tell the backend so draws against this
-        // pipeline trigger Tier-2 shader execution. Other
-        // pipeline kinds + shaders without a tier2_id are
-        // silently skipped — backends that don't support
-        // Tier-2 default-no-op on `bind_pipeline_tier2`.
         use aqueduct_gpu::payloads::PipelineKind;
         if matches!(req.kind, PipelineKind::Graphics) {
+            let decoded_blob = if !req.state_blob.is_empty() {
+                let blob = match postcard::from_bytes::<
+                    aqueduct_gpu::Tier2PipelineStateBlob,
+                >(&req.state_blob)
+                {
+                    Ok(b) => b,
+                    Err(e) => {
+                        self.send_validation_err(
+                            OP_GPU_PIPELINE_CREATE,
+                            Some(req.pipeline_id),
+                            &format!("invalid graphics state_blob: {e}"),
+                        )?;
+                        return Ok(());
+                    }
+                };
+                if let Err(diag) = blob.vertex_input.validate() {
+                    self.send_validation_err(
+                        OP_GPU_PIPELINE_CREATE,
+                        Some(req.pipeline_id),
+                        &format!("vertex_input invalid: {diag}"),
+                    )?;
+                    return Ok(());
+                }
+                Some(blob)
+            } else {
+                None
+            };
+
+            self.table.insert_pipeline(req.pipeline_id, PipelineRecord {
+                shaders: req.shaders.clone(),
+            });
+
             if let Some(vs_sid) = req.shaders.first().copied() {
                 if let Some(rec) = self.table.get_shader(vs_sid) {
                     if let Some(tier2) = rec.tier2_id {
@@ -806,10 +967,6 @@ impl Session {
                 }
             }
 
-            // Hardware (Tier-3) backends: hand the raw VS+FS SPIR-V so
-            // they can build a native pipeline. Clone out of the table
-            // first to release its borrow before calling the backend.
-            // Default no-op on Tier-1/Tier-2 (they used the binds above).
             let vs_spirv = req.shaders.first().copied()
                 .and_then(|sid| self.table.get_shader(sid))
                 .map(|r| r.spirv.clone()).unwrap_or_default();
@@ -820,81 +977,51 @@ impl Session {
                 self.backend.pipeline_created(req.pipeline_id, &vs_spirv, &fs_spirv);
             }
 
-            // Opportunistically decode the state_blob as a
-            // tier-2 pipeline blob. Failure means the guest
-            // didn't supply tier-2 state -- not an error;
-            // other backends carry their own state shapes.
-            if !req.state_blob.is_empty() {
-                if let Ok(blob) = postcard::from_bytes::<
-                    aqueduct_gpu::Tier2PipelineStateBlob>(&req.state_blob)
-                {
-                    if let Err(diag) = blob.vertex_input.validate() {
-                        self.send_validation_err(
-                            OP_GPU_PIPELINE_CREATE, Some(req.pipeline_id),
-                            &format!("vertex_input invalid: {diag}"),
-                        )?;
-                    } else {
-                        self.backend.bind_pipeline_layout(
-                            req.pipeline_id, blob.vertex_input);
-                        self.backend.bind_pipeline_raster_state(
-                            req.pipeline_id, blob.depth, blob.blend,
-                            &blob.blend_extra,
-                            blob.raster, blob.topology, blob.stencil,
-                            blob.primitive_restart_enable);
-                        // Note: `blob.vs_varying_bytes` is intentionally NOT
-                        // trusted. The Tier-2 backend derives the per-vertex
-                        // varying stride from the compiled VS itself when the
-                        // VS is bound (see Tier2Backend::bind_pipeline_vs), so
-                        // a client that miscomputes or omits it can no longer
-                        // drive the daemon onto a null-`in_varyings` fault.
-                        self.backend.bind_pipeline_fs_implicit_lod(
-                            req.pipeline_id, blob.fs_uses_implicit_lod);
-                        self.backend.bind_pipeline_sample_count(
-                            req.pipeline_id, blob.sample_count);
-                        self.backend.bind_pipeline_fs_derivatives(
-                            req.pipeline_id, blob.fs_uses_derivatives);
-                        self.backend.bind_pipeline_fs_writes_depth(
-                            req.pipeline_id, blob.fs_writes_depth);
-                    }
-                }
+            if let Some(blob) = decoded_blob {
+                self.backend.bind_pipeline_layout(
+                    req.pipeline_id, blob.vertex_input);
+                self.backend.bind_pipeline_raster_state(
+                    req.pipeline_id, blob.depth, blob.blend,
+                    &blob.blend_extra,
+                    blob.raster, blob.topology, blob.stencil,
+                    blob.primitive_restart_enable);
+                self.backend.bind_pipeline_fs_implicit_lod(
+                    req.pipeline_id, blob.fs_uses_implicit_lod);
+                self.backend.bind_pipeline_sample_count(
+                    req.pipeline_id, blob.sample_count);
+                self.backend.bind_pipeline_fs_derivatives(
+                    req.pipeline_id, blob.fs_uses_derivatives);
+                self.backend.bind_pipeline_fs_writes_depth(
+                    req.pipeline_id, blob.fs_writes_depth);
             }
         } else if matches!(req.kind, PipelineKind::Compute) {
-            // Compute pipelines: shaders[0] is the CS; the
-            // state_blob (if present) is a Tier2ComputeStateBlob
-            // carrying the workgroup local-size triple plus
-            // VkSpecializationInfo-style spec-constant
-            // overrides.  If the blob has non-empty
-            // spec_overrides, re-register the underlying
-            // SPIR-V through Tier2Registry::register_with_spec_overrides
-            // so the specialised compile lands a distinct
-            // Tier2ShaderId backed by the override-aware
-            // compiled artifact.
+            let cs_state = if req.state_blob.is_empty() {
+                aqueduct_gpu::Tier2ComputeStateBlob::default()
+            } else {
+                match postcard::from_bytes::<
+                    aqueduct_gpu::Tier2ComputeStateBlob,
+                >(&req.state_blob)
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        self.send_validation_err(
+                            OP_GPU_PIPELINE_CREATE,
+                            Some(req.pipeline_id),
+                            &format!("invalid compute state_blob: {e}"),
+                        )?;
+                        return Ok(());
+                    }
+                }
+            };
+            self.table.insert_pipeline(req.pipeline_id, PipelineRecord {
+                shaders: req.shaders.clone(),
+            });
             if let Some(cs_sid) = req.shaders.first().copied() {
                 if let Some(rec) = self.table.get_shader(cs_sid) {
                     if let Some(tier2) = rec.tier2_id {
-                        // Default workgroup size 1x1x1 if the
-                        // guest didn't send a blob.
-                        let cs_state = if req.state_blob.is_empty() {
-                            aqueduct_gpu::Tier2ComputeStateBlob::default()
-                        } else {
-                            postcard::from_bytes::<
-                                aqueduct_gpu::Tier2ComputeStateBlob,
-                            >(&req.state_blob).unwrap_or_default()
-                        };
                         let effective_tier2 = if cs_state.spec_overrides.is_empty() {
                             tier2
                         } else if let Some(registry) = &self.tier2_registry {
-                            // Look up the original SPIR-V by
-                            // the un-specialised id, then
-                            // produce / fetch the specialised
-                            // compile.  On any failure
-                            // (missing SPIR-V, compile error)
-                            // we fall back to the un-overridden
-                            // shader so the pipeline still
-                            // binds -- correctness will then
-                            // be wrong but the app gets a
-                            // visible degradation rather than
-                            // a silent skip.
                             match registry.get_spirv(tier2) {
                                 Some(spv) => {
                                     match registry.register_with_spec_overrides(
@@ -923,6 +1050,10 @@ impl Session {
                     }
                 }
             }
+        } else {
+            self.table.insert_pipeline(req.pipeline_id, PipelineRecord {
+                shaders: req.shaders.clone(),
+            });
         }
         Ok(())
     }
@@ -990,16 +1121,232 @@ impl Session {
 
     fn handle_share_surface(&mut self, m: Message) -> Result<()> {
         let req: ShareSurfacePayload = postcard::from_bytes(&m.payload)?;
-        // Stub: produce a deterministic share token. Real backends
-        // hand off the underlying image to frescod's surface-import path.
-        let mut token = [0u8; 32];
-        token[0] = 0xC0;
-        token[1] = 0xDE;
-        token[2..6].copy_from_slice(&req.image_id.raw().to_le_bytes());
+        let token = if self.table.get_image(req.image_id).is_none() {
+            self.send_validation_err(
+                OP_GPU_SHARE_SURFACE,
+                Some(req.image_id),
+                "image not created on this session",
+            )?;
+            [0u8; 32]
+        } else {
+            match self.backend.share_surface_token(req.image_id, &req.purpose) {
+                Ok(t) => t,
+                Err(diag) => {
+                    self.send_validation_err(OP_GPU_SHARE_SURFACE, Some(req.image_id), &diag)?;
+                    [0u8; 32]
+                }
+            }
+        };
         let resp = ShareSurfaceResponse { share_token: token };
         log::info!("share_surface image={} purpose={:?}",
                    req.image_id, req.purpose);
         self.send_response(OP_GPU_SHARE_SURFACE, &resp)
+    }
+
+    fn handle_buffer_device_address(&mut self, m: Message) -> Result<()> {
+        let req: BufferDeviceAddressPayload = postcard::from_bytes(&m.payload)?;
+        let address = if self.table.get_buffer(req.buffer_id).is_none() {
+            self.send_validation_err(
+                OP_GPU_BUFFER_DEVICE_ADDRESS,
+                Some(req.buffer_id),
+                "buffer not created on this session",
+            )?;
+            0
+        } else {
+            match self.backend.buffer_device_address(req.buffer_id) {
+                Ok(va) => va,
+                Err(diag) => {
+                    self.send_validation_err(
+                        OP_GPU_BUFFER_DEVICE_ADDRESS,
+                        Some(req.buffer_id),
+                        &diag,
+                    )?;
+                    0
+                }
+            }
+        };
+        self.send_response(
+            OP_GPU_BUFFER_DEVICE_ADDRESS,
+            &BufferDeviceAddressResponse { address },
+        )
+    }
+
+    fn handle_as_build_sizes(&mut self, m: Message) -> Result<()> {
+        let req: AsBuildSizesPayload = postcard::from_bytes(&m.payload)?;
+        let resp = if req.geometries.len() > aqueduct_gpu::frame::MAX_AS_BUILD_GEOMETRIES {
+            self.send_validation_err(
+                OP_GPU_AS_BUILD_SIZES,
+                None,
+                "acceleration structure geometry count exceeds maximum",
+            )?;
+            AsBuildSizesResponse {
+                acceleration_structure_size: 0,
+                update_scratch_size: 0,
+                build_scratch_size: 0,
+            }
+        } else {
+            match self.backend.as_build_sizes(&req) {
+                Ok(r) => r,
+                Err(diag) => {
+                    self.send_validation_err(OP_GPU_AS_BUILD_SIZES, None, &diag)?;
+                    AsBuildSizesResponse {
+                        acceleration_structure_size: 0,
+                        update_scratch_size: 0,
+                        build_scratch_size: 0,
+                    }
+                }
+            }
+        };
+        self.send_response(OP_GPU_AS_BUILD_SIZES, &resp)
+    }
+
+    fn handle_as_create(&mut self, m: Message) -> Result<()> {
+        let req: AsCreatePayload = postcard::from_bytes(&m.payload)?;
+        let checked = self.backend.caps() & HandshakeResponse::CAPS_CHECKED_COMPUTE != 0;
+        let validation = (|| -> Result<(), String> {
+            ResourceTable::validate_namespace(req.as_id).map_err(|e| e.to_string())?;
+            if checked && self.table.live_count() >= MAX_CHECKED_RESOURCES {
+                return Err("native session resource quota".into());
+            }
+            if self.table.get_as(req.as_id).is_some() {
+                return Err("acceleration structure already exists".into());
+            }
+            let buf = self
+                .table
+                .get_buffer(req.buffer_id)
+                .ok_or_else(|| "acceleration structure backing buffer not in session".to_string())?;
+            let Some(end) = req.offset.checked_add(req.size).filter(|&e| e <= buf.size) else {
+                return Err("acceleration structure range exceeds backing buffer".into());
+            };
+            if req.size == 0 {
+                return Err("acceleration structure range exceeds backing buffer".into());
+            }
+            if self.table.as_overlaps(req.buffer_id, req.offset, end) {
+                return Err("acceleration structure range overlaps existing acceleration structure".into());
+            }
+            Ok(())
+        })();
+        let device_address = match validation {
+            Err(diag) => {
+                self.send_validation_err(OP_GPU_AS_CREATE, Some(req.as_id), &diag)?;
+                0
+            }
+            Ok(()) => match self.backend.as_create(&req) {
+                Ok(va) => {
+                    self.table.insert_as(
+                        req.as_id,
+                        AsRecord {
+                            buffer_id: req.buffer_id,
+                            offset: req.offset,
+                            size: req.size,
+                        },
+                    );
+                    va
+                }
+                Err(diag) => {
+                    self.send_validation_err(OP_GPU_AS_CREATE, Some(req.as_id), &diag)?;
+                    0
+                }
+            },
+        };
+        self.send_response(
+            OP_GPU_AS_CREATE,
+            &AsCreateResponse {
+                as_id: req.as_id,
+                device_address,
+            },
+        )
+    }
+
+    fn handle_as_destroy(&mut self, m: Message) -> Result<()> {
+        let req: AsDestroyPayload = postcard::from_bytes(&m.payload)?;
+        if self.table.remove_as(req.as_id) {
+            self.backend.as_destroyed(req.as_id);
+        }
+        Ok(())
+    }
+
+    fn handle_rt_pipeline_create(&mut self, m: Message) -> Result<()> {
+        const MAX_RT_STAGES: usize = 256;
+        const MAX_RT_GROUPS: usize = 256;
+        let req: RtPipelineCreatePayload = postcard::from_bytes(&m.payload)?;
+        let checked = self.backend.caps() & HandshakeResponse::CAPS_CHECKED_COMPUTE != 0;
+        let result = (|| -> Result<(), String> {
+            ResourceTable::validate_namespace(req.pipeline_id).map_err(|e| e.to_string())?;
+            if checked && self.table.live_count() >= MAX_CHECKED_RESOURCES {
+                return Err("native session resource quota".into());
+            }
+            if self.table.get_pipeline(req.pipeline_id).is_some() {
+                return Err("pipeline already exists".into());
+            }
+            if req.stages.len() > MAX_RT_STAGES || req.groups.len() > MAX_RT_GROUPS {
+                return Err("ray-tracing pipeline stage/group count exceeds limit".into());
+            }
+            let mut spirvs = Vec::with_capacity(req.stages.len());
+            let mut shader_ids = Vec::with_capacity(req.stages.len());
+            for stage in &req.stages {
+                let rec = self
+                    .table
+                    .get_shader(stage.shader_id)
+                    .filter(|s| !s.spirv.is_empty())
+                    .ok_or_else(|| "ray-tracing stage shader not uploaded in session".to_string())?;
+                spirvs.push(rec.spirv.clone());
+                shader_ids.push(stage.shader_id);
+            }
+            self.backend.rt_pipeline_create(&req, &spirvs)?;
+            self.table
+                .insert_pipeline(req.pipeline_id, PipelineRecord { shaders: shader_ids });
+            Ok(())
+        })();
+        let resp = match result {
+            Ok(()) => RtPipelineCreateResponse {
+                pipeline_id: req.pipeline_id,
+                ok: true,
+                diagnostic: None,
+            },
+            Err(diag) => RtPipelineCreateResponse {
+                pipeline_id: req.pipeline_id,
+                ok: false,
+                diagnostic: Some(diag),
+            },
+        };
+        self.send_response(OP_GPU_RT_PIPELINE_CREATE, &resp)
+    }
+
+    fn handle_rt_shader_group_handles(&mut self, m: Message) -> Result<()> {
+        const MAX_RT_GROUPS: u32 = 256;
+        let req: RtShaderGroupHandlesPayload = postcard::from_bytes(&m.payload)?;
+        let resp = if req.group_count > MAX_RT_GROUPS {
+            RtShaderGroupHandlesResponse {
+                handles: Vec::new(),
+                handle_size: 0,
+                diagnostic: Some("group_count exceeds maximum".into()),
+            }
+        } else if self.table.get_pipeline(req.pipeline_id).is_none() {
+            RtShaderGroupHandlesResponse {
+                handles: Vec::new(),
+                handle_size: 0,
+                diagnostic: Some("ray-tracing pipeline not created on this session".into()),
+            }
+        } else {
+            match self.backend.rt_shader_group_handles(
+                req.pipeline_id,
+                req.first_group,
+                req.group_count,
+            ) {
+                Ok((handles, handle_size)) => RtShaderGroupHandlesResponse {
+                    handles,
+                    handle_size,
+                    diagnostic: None,
+                },
+                Err(diag) => RtShaderGroupHandlesResponse {
+                    handles: Vec::new(),
+                    handle_size: 0,
+                    diagnostic: Some(diag),
+                },
+            }
+        };
+        self.send_response(OP_GPU_RT_SHADER_GROUP_HANDLES, &resp)
     }
 
     /// `OP_GPU_PRESENT` — forward to the backend's `present` hook.
@@ -1008,6 +1355,14 @@ impl Session {
     /// backend can override to drive its per-window WindowSurface).
     fn handle_present(&mut self, m: Message) -> Result<()> {
         let req: PresentPayload = postcard::from_bytes(&m.payload)?;
+        if self.table.get_image(req.image_id).is_none() {
+            self.send_validation_err(
+                OP_GPU_PRESENT,
+                Some(req.image_id),
+                "image not created on this session",
+            )?;
+            return Ok(());
+        }
         log::debug!("present image={} surface={} frame={}",
                    req.image_id, req.surface_id, req.frame_id);
         self.backend.present(req.image_id, req.surface_id, req.frame_id);
@@ -1064,7 +1419,65 @@ impl Session {
     }
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
 /// Workaround for unused-field lint on `FenceRecord` (re-export so
 /// the symbol is referenced).
 #[allow(dead_code)]
 pub(crate) const _PIN_FENCE_RECORD: Option<FenceRecord> = None;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::StubBackend;
+    use std::os::unix::net::UnixStream;
+    use std::thread;
+
+    #[test]
+    fn shader_upload_rejects_id_collision_on_non_checked_backend() {
+        let backend = Arc::new(StubBackend::new());
+        let (app, worker) = UnixStream::pair().unwrap();
+        let s = Session::new(Connection::wrap(worker).unwrap(), backend.clone());
+        let join = thread::spawn(move || s.run());
+
+        let mut conn = Connection::wrap(app).unwrap();
+        let hs = HandshakePayload {
+            protocol_version: 1,
+            client_kind: ClientKind::FrescodRenderer,
+        };
+        conn.send_message(CLASS_GPU, OP_GPU_HANDSHAKE, flag::RESPONSE_EXPECTED, &postcard::to_stdvec(&hs).unwrap()).unwrap();
+        let _ = conn.recv_message().unwrap();
+
+        let h1 = [0x12u8; 32];
+        let mut h2 = [0x12u8; 32];
+        h2[31] = 0x99; // same top 28 bits, different hash!
+
+        let u1 = ShaderUploadPayload {
+            bytecode_hash: h1,
+            kind: ShaderKind::Nir,
+            backend: backend.identity(),
+            bytecode: vec![1, 2, 3, 4],
+        };
+        conn.send_message(CLASS_GPU, OP_GPU_SHADER_UPLOAD, flag::RESPONSE_EXPECTED, &postcard::to_stdvec(&u1).unwrap()).unwrap();
+        let r1: ShaderUploadResponse = postcard::from_bytes(&conn.recv_message().unwrap().payload).unwrap();
+        assert!(r1.shader_id.is_some());
+
+        let u2 = ShaderUploadPayload {
+            bytecode_hash: h2,
+            kind: ShaderKind::Nir,
+            backend: backend.identity(),
+            bytecode: vec![5, 6, 7, 8],
+        };
+        conn.send_message(CLASS_GPU, OP_GPU_SHADER_UPLOAD, flag::RESPONSE_EXPECTED, &postcard::to_stdvec(&u2).unwrap()).unwrap();
+        let r2: ShaderUploadResponse = postcard::from_bytes(&conn.recv_message().unwrap().payload).unwrap();
+        assert!(r2.shader_id.is_none());
+        assert!(r2.diagnostic.contains("collision"));
+
+        drop(conn);
+        join.join().unwrap().unwrap();
+    }
+}

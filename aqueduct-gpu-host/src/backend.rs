@@ -384,6 +384,90 @@ pub trait Backend: Send + Sync {
         _tier2_shader_id: crate::Tier2ShaderId,
         _compute_state: aqueduct_gpu::Tier2ComputeStateBlob,
     ) {}
+
+    /// Allocate a full-graphics image (any supported format, extent, or depth/stencil)
+    /// before acknowledging `OP_GPU_IMAGE_CREATE` on `CAPS_FULL_GRAPHICS` backends.
+    fn image_create_full(
+        &self,
+        id: ResourceId,
+        req: &aqueduct_gpu::payloads::ImageCreatePayload,
+    ) -> Result<(), String> {
+        self.image_create_checked(id, req.width, req.height)
+    }
+
+    /// Register a sampler with validation on checked / full-graphics backends.
+    fn sampler_create_checked(
+        &self,
+        id: ResourceId,
+        req: &aqueduct_gpu::payloads::SamplerCreatePayload,
+    ) -> Result<(), String> {
+        self.sampler_created(
+            id,
+            req.min_filter,
+            req.mag_filter,
+            req.mip_filter,
+            req.address_modes,
+            req.max_anisotropy,
+            req.min_lod,
+            req.max_lod,
+            req.compare_enable,
+            req.compare_op,
+        );
+        Ok(())
+    }
+
+    /// Return the GPU virtual address of a buffer (`OP_GPU_BUFFER_DEVICE_ADDRESS`).
+    fn buffer_device_address(&self, _buffer_id: ResourceId) -> Result<u64, String> {
+        Err("backend does not support buffer device address".into())
+    }
+
+    /// Query acceleration structure storage and scratch sizes (`OP_GPU_AS_BUILD_SIZES`).
+    fn as_build_sizes(
+        &self,
+        _req: &aqueduct_gpu::payloads::AsBuildSizesPayload,
+    ) -> Result<aqueduct_gpu::payloads::AsBuildSizesResponse, String> {
+        Err("backend does not support acceleration structures".into())
+    }
+
+    /// Create an acceleration structure over a buffer range (`OP_GPU_AS_CREATE`),
+    /// returning its GPU virtual address on success.
+    fn as_create(&self, _req: &aqueduct_gpu::payloads::AsCreatePayload) -> Result<u64, String> {
+        Err("backend does not support acceleration structures".into())
+    }
+
+    /// Release an acceleration structure (`OP_GPU_AS_DESTROY`). Default no-op.
+    fn as_destroyed(&self, _as_id: ResourceId) {}
+
+    /// Create a ray-tracing pipeline (`OP_GPU_RT_PIPELINE_CREATE`) given the
+    /// resolved SPIR-V bytes for each declared shader stage (parallel to `req.stages`).
+    fn rt_pipeline_create(
+        &self,
+        _req: &aqueduct_gpu::payloads::RtPipelineCreatePayload,
+        _stage_spirvs: &[Vec<u8>],
+    ) -> Result<(), String> {
+        Err("backend does not support ray-tracing pipelines".into())
+    }
+
+    /// Query packed SBT shader group handles (`OP_GPU_RT_SHADER_GROUP_HANDLES`),
+    /// returning `(handles_bytes, handle_size)`.
+    fn rt_shader_group_handles(
+        &self,
+        _pipeline_id: ResourceId,
+        _first_group: u32,
+        _group_count: u32,
+    ) -> Result<(Vec<u8>, u32), String> {
+        Err("backend does not support ray-tracing pipelines".into())
+    }
+
+    /// Export a surface share token for `OP_GPU_SHARE_SURFACE`. Default returns
+    /// the deterministic bring-up token.
+    fn share_surface_token(&self, image_id: ResourceId, _purpose: &str) -> Result<[u8; 32], String> {
+        let mut token = [0u8; 32];
+        token[0] = 0xC0;
+        token[1] = 0xDE;
+        token[2..6].copy_from_slice(&image_id.raw().to_le_bytes());
+        Ok(token)
+    }
 }
 
 /// Protocol-correct backend that does no GPU work.
@@ -855,7 +939,7 @@ pub(crate) fn partition_renderpasses(frame_buf: &[u8]) -> Result<Vec<RenderPassS
     let header_sz = 8usize; // FrameOp record header (per spec §5.1)
 
     let mut cursor = 0usize;
-    while let Ok(Some((op, body))) = decoder.next() {
+    while let Some((op, body)) = decoder.next().map_err(|_| "malformed frame command stream")? {
         let rec_start = cursor;
         let rec_end = cursor + header_sz + body.len();
         match op {
@@ -1013,5 +1097,18 @@ mod tests {
         b.present(ResourceId::new(IdNamespace::IcdRuntime, 7), 42, 3);
         assert_eq!(hook_runs.load(Ordering::Relaxed), 2);
         assert_eq!(b.present_count(), 3);
+    }
+
+    #[test]
+    fn partition_renderpasses_propagates_trailing_decode_error() {
+        use aqueduct_gpu::frame::FrameBuilder;
+        use aqueduct_gpu::opcodes::FrameOp;
+        let mut fb = FrameBuilder::new(256);
+        fb.push(FrameOp::BeginRenderPass, &[0u8; 8]).unwrap();
+        fb.push(FrameOp::EndRenderPass, &[]).unwrap();
+        let mut bytes = fb.as_bytes().to_vec();
+        // Append a malformed/truncated FrameOp header at the tail.
+        bytes.extend_from_slice(&[0xFF, 0xFF, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00]);
+        assert!(partition_renderpasses(&bytes).is_err());
     }
 }

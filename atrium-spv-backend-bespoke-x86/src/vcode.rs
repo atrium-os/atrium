@@ -942,6 +942,7 @@ impl<'f> Lower<'f> {
                 },
                 other => unsupported(format!("compute storage class {other:?}")),
             },
+            other => unsupported(format!("shader stage {other:?} not supported on x86")),
         }
     }
 

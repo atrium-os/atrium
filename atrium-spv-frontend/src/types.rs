@@ -46,7 +46,8 @@ impl TypeContext {
                 Op::TypeVoid | Op::TypeBool | Op::TypeInt | Op::TypeFloat
                 | Op::TypeVector | Op::TypeMatrix | Op::TypePointer
                 | Op::TypeFunction
-                | Op::TypeImage | Op::TypeSampler | Op::TypeSampledImage => {
+                | Op::TypeImage | Op::TypeSampler | Op::TypeSampledImage
+                | Op::TypeAccelerationStructureKHR | Op::TypeRayQueryKHR => {
                     ctx.raw.insert(id, inst.clone());
                     let ty = ctx.translate_inst(inst)?;
                     ctx.types.insert(id, ty);
@@ -249,6 +250,8 @@ impl TypeContext {
                 };
                 Ok(Type::SampledImage(dim))
             }
+            Op::TypeAccelerationStructureKHR => Ok(Type::AccelerationStructure),
+            Op::TypeRayQueryKHR => Ok(Type::RayQuery),
             other => Err(FrontendError::Internal(format!(
                 "translate_inst called on non-type opcode {other:?}",
             ))),
@@ -307,6 +310,12 @@ pub(crate) fn translate_storage(sc: SpvStorageClass) -> Result<StorageClass, Fro
         SpvStorageClass::Private       => Ok(StorageClass::Private),
         SpvStorageClass::Workgroup     => Ok(StorageClass::Workgroup),
         SpvStorageClass::Image         => Ok(StorageClass::Image),
+        SpvStorageClass::RayPayloadKHR
+        | SpvStorageClass::IncomingRayPayloadKHR => Ok(StorageClass::RayPayload),
+        SpvStorageClass::HitAttributeKHR => Ok(StorageClass::HitAttribute),
+        SpvStorageClass::CallableDataKHR
+        | SpvStorageClass::IncomingCallableDataKHR => Ok(StorageClass::CallableData),
+        SpvStorageClass::ShaderRecordBufferKHR => Ok(StorageClass::ShaderRecordBuffer),
         other => Err(FrontendError::Unsupported(format!(
             "storage class {other:?} not supported",
         ))),

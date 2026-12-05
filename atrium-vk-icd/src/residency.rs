@@ -42,6 +42,30 @@ pub const MAX_SHADER_STAGES: u32 = 16;
 pub const MAX_FRAMEBUFFER_ATTACHMENTS: u32 = 16;
 /// Maximum source caches accepted in `vkMergePipelineCaches`.
 pub const MAX_MERGE_PIPELINE_CACHES: u32 = 64;
+/// Maximum descriptor writes accepted per `vkUpdateDescriptorSets` / `vkCmdPushDescriptorSet`.
+pub const MAX_DESCRIPTOR_WRITES: u32 = 4096;
+/// Maximum descriptor copies accepted per `vkUpdateDescriptorSets`.
+pub const MAX_DESCRIPTOR_COPIES: u32 = 4096;
+/// Maximum copy regions accepted per `vkCmdCopyBuffer` / `vkCmdCopyImage`.
+pub const MAX_COPY_REGIONS: u32 = 4096;
+/// Maximum clear attachments accepted per `vkCmdClearAttachments`.
+pub const MAX_CLEAR_ATTACHMENTS: u32 = 64;
+/// Maximum clear rects accepted per `vkCmdClearAttachments`.
+pub const MAX_CLEAR_RECTS: u32 = 4096;
+/// Maximum acceleration structure build infos per `vkCmdBuildAccelerationStructuresKHR`.
+pub const MAX_AS_BUILD_INFOS: u32 = 256;
+/// Maximum geometries per acceleration structure build info.
+pub const MAX_AS_GEOMETRIES: u32 = 4096;
+/// Maximum total geometries across all build infos in one `vkCmdBuildAccelerationStructuresKHR` call.
+pub const MAX_AS_TOTAL_GEOMETRIES: usize = 8192;
+/// Maximum shader stages per `vkCreateRayTracingPipelinesKHR`.
+pub const MAX_RT_STAGES: u32 = 256;
+/// Maximum shader groups per `vkCreateRayTracingPipelinesKHR` / handle query.
+pub const MAX_RT_GROUPS: u32 = 4096;
+/// Maximum byte buffer size accepted in `vkGetRayTracingShaderGroupHandlesKHR`.
+pub const MAX_RT_HANDLES_BYTES: usize = 256 * 1024;
+/// Ray-tracing shader group handle size in bytes.
+pub const RT_SHADER_GROUP_HANDLE_SIZE: u32 = 32;
 
 const PCACHE_MAGIC: &[u8; 8] = b"ATRPC001";
 const PCACHE_HEADER_SIZE: u32 = 32;

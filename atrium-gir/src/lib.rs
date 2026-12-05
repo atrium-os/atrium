@@ -103,6 +103,14 @@ pub enum Space {
     /// A stage input (index into [`Function::inputs`]), read-only; the
     /// offset is a constant byte offset inside it.
     Input(u32),
+    /// Ray payload slot (`RayPayloadKHR` / `IncomingRayPayloadKHR`).
+    RayPayload(u32),
+    /// Hit attribute slot (`HitAttributeKHR`).
+    HitAttribute(u32),
+    /// Callable data slot (`CallableDataKHR` / `IncomingCallableDataKHR`).
+    CallableData(u32),
+    /// Shader record buffer (`ShaderRecordBufferKHR`).
+    ShaderRecordBuffer,
 }
 
 /// Unary ops.
@@ -284,6 +292,32 @@ pub enum Builtin {
     FrontFacing,
     /// `gl_PrimitiveID` (`i32`, fragment stage).
     PrimitiveId,
+    /// `gl_LaunchIDEXT` (`vec3<i32>`, ray tracing).
+    LaunchId,
+    /// `gl_LaunchSizeEXT` (`vec3<i32>`, ray tracing).
+    LaunchSize,
+    /// `gl_WorldRayOriginEXT` (`vec3<f32>`, ray tracing).
+    WorldRayOrigin,
+    /// `gl_WorldRayDirectionEXT` (`vec3<f32>`, ray tracing).
+    WorldRayDirection,
+    /// `gl_ObjectRayOriginEXT` (`vec3<f32>`, ray tracing).
+    ObjectRayOrigin,
+    /// `gl_ObjectRayDirectionEXT` (`vec3<f32>`, ray tracing).
+    ObjectRayDirection,
+    /// `gl_RayTminEXT` (`f32`, ray tracing).
+    RayTmin,
+    /// `gl_RayTmaxEXT` / `gl_HitTEXT` (`f32`, ray tracing).
+    RayTmax,
+    /// `gl_InstanceCustomIndexEXT` (`i32`, ray tracing).
+    InstanceCustomIndex,
+    /// `gl_InstanceID` (`i32`, ray tracing).
+    InstanceId,
+    /// `gl_HitKindEXT` (`i32`, ray tracing).
+    HitKind,
+    /// `gl_IncomingRayFlagsEXT` (`i32`, ray tracing).
+    IncomingRayFlags,
+    /// `gl_RayGeometryIndexEXT` (`i32`, ray tracing).
+    RayGeometryIndex,
 }
 
 /// Shader stage of a [`Function`].
@@ -295,6 +329,18 @@ pub enum Stage {
     Vertex,
     /// A fragment shader (one invocation per covered pixel or sample).
     Fragment,
+    /// A ray generation shader (`RayGenerationKHR`).
+    RayGeneration,
+    /// A closest-hit shader (`ClosestHitKHR`).
+    ClosestHit,
+    /// A miss shader (`MissKHR`).
+    Miss,
+    /// An any-hit shader (`AnyHitKHR`).
+    AnyHit,
+    /// An intersection shader (`IntersectionKHR`).
+    Intersection,
+    /// A callable shader (`CallableKHR`).
+    Callable,
 }
 
 /// How a fragment input is interpolated across the primitive.
@@ -458,6 +504,54 @@ pub enum SubgroupOp {
     ExclusiveScan(GroupArith),
 }
 
+/// Screen-space derivative op (fragment stage, 2x2 quad).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DerivOp {
+    /// `dFdx(x)`.
+    DPdx,
+    /// `dFdy(x)`.
+    DPdy,
+    /// `abs(dFdx(x)) + abs(dFdy(x))`.
+    Fwidth,
+}
+
+/// Field queried by [`Op::RayQueryGet`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RayQueryField {
+    /// Committed / candidate intersection type (`u32`: 0=none, 1=triangle/generated, 2=AABB).
+    IntersectionType,
+    /// Hit distance `t` (`f32`).
+    T,
+    /// Instance custom index (`i32`).
+    InstanceCustomIndex,
+    /// Instance id (`i32`).
+    InstanceId,
+    /// Instance SBT offset (`i32`).
+    InstanceSbtOffset,
+    /// Geometry index (`i32`).
+    GeometryIndex,
+    /// Primitive index (`i32`).
+    PrimitiveIndex,
+    /// Triangle barycentric coordinates (`vec2<f32>`).
+    Barycentrics,
+    /// Front-face hit (`bool`).
+    FrontFace,
+    /// Candidate AABB opaque (`bool`).
+    CandidateAabbOpaque,
+    /// World-space ray origin (`vec3<f32>`).
+    WorldRayOrigin,
+    /// World-space ray direction (`vec3<f32>`).
+    WorldRayDirection,
+    /// Ray `t_min` (`f32`).
+    RayTMin,
+    /// Ray flags (`i32`).
+    RayFlags,
+    /// Object-space ray origin (`vec3<f32>`).
+    ObjectRayOrigin,
+    /// Object-space ray direction (`vec3<f32>`).
+    ObjectRayDirection,
+}
+
 /// An instruction.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Op {
@@ -505,27 +599,206 @@ pub enum Op {
     /// Leave the innermost loop with these result values.
     Break(Vec<ValueId>),
     /// Set the stage outputs ([`Function::outputs`], one value of each
-    /// output's type, in order) of the active invocations. The last
-    /// export an invocation runs before it ends is what it outputs; the
-    /// builder puts one before every `return` and at the end of the body.
+    /// output's type, in order) of the active invocations.
     Export(Vec<ValueId>),
     /// End the invocation.
     Return,
+    /// Fragment discard (`OpKill` / `OpTerminateInvocation`): kills lane and stops execution.
+    Discard,
+    /// Fragment demote (`OpDemoteToHelperInvocation`): marks lane as helper, keeps executing for derivatives.
+    Demote,
+    /// Screen-space derivative (`f32 -> f32`).
+    Deriv(DerivOp, ValueId),
+    /// Sample an image with implicit LOD (`(image, sampler, coord) -> vec4<f32>`).
+    ImageSample {
+        /// Image binding `(set, binding)`.
+        image: (u32, u32),
+        /// Sampler binding `(set, binding)`.
+        sampler: (u32, u32),
+        /// Normalized coordinate (`vec2<f32>` / `vec3<f32>`).
+        coord: ValueId,
+    },
+    /// Sample an image with explicit LOD (`(image, sampler, coord, lod) -> vec4<f32>`).
+    ImageSampleLod {
+        /// Image binding `(set, binding)`.
+        image: (u32, u32),
+        /// Sampler binding `(set, binding)`.
+        sampler: (u32, u32),
+        /// Normalized coordinate.
+        coord: ValueId,
+        /// Explicit mip level (`f32`).
+        lod: ValueId,
+    },
+    /// Unfiltered texel load (`(image, coord, lod) -> vec4`).
+    ImageLoad {
+        /// Image binding `(set, binding)`.
+        image: (u32, u32),
+        /// Integer texel coordinate (`vec2<i32>` / `vec3<i32>`).
+        coord: ValueId,
+        /// Optional mip level (`i32`).
+        lod: Option<ValueId>,
+    },
+    /// Storage image store (`(image, coord, texel)`).
+    ImageStore {
+        /// Image binding `(set, binding)`.
+        image: (u32, u32),
+        /// Integer texel coordinate (`vec2<i32>` / `vec3<i32>`).
+        coord: ValueId,
+        /// Texel value (`vec4`).
+        texel: ValueId,
+    },
+    /// Query image dimensions (`(image, lod) -> vec2<i32>/vec3<i32>`).
+    ImageQuerySize {
+        /// Image binding `(set, binding)`.
+        image: (u32, u32),
+        /// Optional mip level (`i32`).
+        lod: Option<ValueId>,
+    },
+    /// Initialize a ray query object (`rq` is the `Private` variable index).
+    RayQueryInitialize {
+        /// Ray query slot id.
+        rq: u32,
+        /// Acceleration structure binding `(set, binding)`.
+        accel: (u32, u32),
+        /// Ray flags (`i32`).
+        ray_flags: ValueId,
+        /// Cull mask (`i32`).
+        cull_mask: ValueId,
+        /// Ray origin (`vec3<f32>`).
+        origin: ValueId,
+        /// Minimum extent (`f32`).
+        t_min: ValueId,
+        /// Ray direction (`vec3<f32>`).
+        direction: ValueId,
+        /// Maximum extent (`f32`).
+        t_max: ValueId,
+    },
+    /// Advance ray query traversal (`bool`).
+    RayQueryProceed(u32),
+    /// Terminate ray query traversal.
+    RayQueryTerminate(u32),
+    /// Generate a procedural intersection candidate.
+    RayQueryGenerateIntersection {
+        /// Ray query slot id.
+        rq: u32,
+        /// Candidate hit distance (`f32`).
+        hit_t: ValueId,
+    },
+    /// Confirm a candidate intersection as committed.
+    RayQueryConfirmIntersection(u32),
+    /// Read a field from a ray query object.
+    RayQueryGet {
+        /// Ray query slot id.
+        rq: u32,
+        /// Field to query.
+        field: RayQueryField,
+        /// Whether to query committed (`Some(true)`) or candidate (`Some(false)`), or `None`.
+        committed: Option<ValueId>,
+    },
+    /// Trace a ray through an acceleration structure (ray-tracing pipeline).
+    TraceRay {
+        /// Acceleration structure binding `(set, binding)`.
+        accel: (u32, u32),
+        /// Ray flags (`i32`).
+        ray_flags: ValueId,
+        /// Cull mask (`i32`).
+        cull_mask: ValueId,
+        /// SBT offset (`i32`).
+        sbt_offset: ValueId,
+        /// SBT stride (`i32`).
+        sbt_stride: ValueId,
+        /// Miss shader index (`i32`).
+        miss_index: ValueId,
+        /// Ray origin (`vec3<f32>`).
+        origin: ValueId,
+        /// Minimum extent (`f32`).
+        t_min: ValueId,
+        /// Ray direction (`vec3<f32>`).
+        direction: ValueId,
+        /// Maximum extent (`f32`).
+        t_max: ValueId,
+        /// Ray payload slot id.
+        payload: u32,
+    },
+    /// Report an intersection from an intersection shader (`bool`).
+    ReportIntersection {
+        /// Hit distance (`f32`).
+        hit_t: ValueId,
+        /// Hit kind (`i32`).
+        hit_kind: ValueId,
+    },
+    /// Ignore candidate intersection in an any-hit shader.
+    IgnoreIntersection,
+    /// Terminate ray traversal in an any-hit shader.
+    TerminateRay,
+    /// Execute a callable shader via SBT index.
+    ExecuteCallable {
+        /// SBT callable index (`i32`).
+        sbt_index: ValueId,
+        /// Callable data slot id.
+        callable_data: u32,
+    },
 }
 
 impl Op {
     /// True for ops that end a region.
     pub fn is_terminator(&self) -> bool {
-        matches!(self, Op::Yield(_) | Op::Continue(_) | Op::Break(_) | Op::Return)
+        matches!(
+            self,
+            Op::Yield(_)
+                | Op::Continue(_)
+                | Op::Break(_)
+                | Op::Return
+                | Op::Discard
+                | Op::IgnoreIntersection
+                | Op::TerminateRay
+        )
     }
 
     /// Values this op reads.
     pub fn operands(&self) -> Vec<ValueId> {
         match self {
-            Op::Const(_) | Op::Builtin(_) | Op::Barrier | Op::Return => vec![],
-            Op::Un(_, a) | Op::Conv(_, a) | Op::Bitcast(a) | Op::Extract(a, _) | Op::Load(_, a) => vec![*a],
-            Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(_, a, b) | Op::Atomic(_, _, a, b) => vec![*a, *b],
+            Op::Const(_)
+            | Op::Builtin(_)
+            | Op::Barrier
+            | Op::Return
+            | Op::Discard
+            | Op::Demote
+            | Op::RayQueryProceed(_)
+            | Op::RayQueryTerminate(_)
+            | Op::RayQueryConfirmIntersection(_)
+            | Op::IgnoreIntersection
+            | Op::TerminateRay => vec![],
+            Op::ImageQuerySize { lod, .. } => lod.iter().copied().collect(),
+            Op::RayQueryGet { committed, .. } => committed.iter().copied().collect(),
+            Op::Un(_, a)
+            | Op::Conv(_, a)
+            | Op::Bitcast(a)
+            | Op::Extract(a, _)
+            | Op::Load(_, a)
+            | Op::Deriv(_, a)
+            | Op::ImageSample { coord: a, .. }
+            | Op::RayQueryGenerateIntersection { hit_t: a, .. }
+            | Op::ExecuteCallable { sbt_index: a, .. } => vec![*a],
+            Op::ImageLoad { coord: a, lod, .. } => {
+                let mut v = vec![*a];
+                v.extend(lod);
+                v
+            }
+            Op::Bin(_, a, b)
+            | Op::Cmp(_, a, b)
+            | Op::Store(_, a, b)
+            | Op::Atomic(_, _, a, b)
+            | Op::ImageSampleLod { coord: a, lod: b, .. }
+            | Op::ImageStore { coord: a, texel: b, .. }
+            | Op::ReportIntersection { hit_t: a, hit_kind: b } => vec![*a, *b],
             Op::Fma(a, b, c) | Op::Select(a, b, c) | Op::AtomicCompareExchange(_, a, b, c) => vec![*a, *b, *c],
+            Op::RayQueryInitialize { ray_flags, cull_mask, origin, t_min, direction, t_max, .. } => {
+                vec![*ray_flags, *cull_mask, *origin, *t_min, *direction, *t_max]
+            }
+            Op::TraceRay { ray_flags, cull_mask, sbt_offset, sbt_stride, miss_index, origin, t_min, direction, t_max, .. } => {
+                vec![*ray_flags, *cull_mask, *sbt_offset, *sbt_stride, *miss_index, *origin, *t_min, *direction, *t_max]
+            }
             Op::Construct(v) | Op::Yield(v) | Op::Continue(v) | Op::Break(v) | Op::Subgroup(_, v) | Op::Export(v) => v.clone(),
         }
     }
@@ -535,10 +808,47 @@ impl Op {
     /// Mutable references to the values this op reads.
     pub fn operands_mut(&mut self) -> Vec<&mut ValueId> {
         match self {
-            Op::Const(_) | Op::Builtin(_) | Op::Barrier | Op::Return => vec![],
-            Op::Un(_, a) | Op::Conv(_, a) | Op::Bitcast(a) | Op::Extract(a, _) | Op::Load(_, a) => vec![a],
-            Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(_, a, b) | Op::Atomic(_, _, a, b) => vec![a, b],
+            Op::Const(_)
+            | Op::Builtin(_)
+            | Op::Barrier
+            | Op::Return
+            | Op::Discard
+            | Op::Demote
+            | Op::RayQueryProceed(_)
+            | Op::RayQueryTerminate(_)
+            | Op::RayQueryConfirmIntersection(_)
+            | Op::IgnoreIntersection
+            | Op::TerminateRay => vec![],
+            Op::ImageQuerySize { lod, .. } => lod.iter_mut().collect(),
+            Op::RayQueryGet { committed, .. } => committed.iter_mut().collect(),
+            Op::Un(_, a)
+            | Op::Conv(_, a)
+            | Op::Bitcast(a)
+            | Op::Extract(a, _)
+            | Op::Load(_, a)
+            | Op::Deriv(_, a)
+            | Op::ImageSample { coord: a, .. }
+            | Op::RayQueryGenerateIntersection { hit_t: a, .. }
+            | Op::ExecuteCallable { sbt_index: a, .. } => vec![a],
+            Op::ImageLoad { coord: a, lod, .. } => {
+                let mut v = vec![a];
+                v.extend(lod.iter_mut());
+                v
+            }
+            Op::Bin(_, a, b)
+            | Op::Cmp(_, a, b)
+            | Op::Store(_, a, b)
+            | Op::Atomic(_, _, a, b)
+            | Op::ImageSampleLod { coord: a, lod: b, .. }
+            | Op::ImageStore { coord: a, texel: b, .. }
+            | Op::ReportIntersection { hit_t: a, hit_kind: b } => vec![a, b],
             Op::Fma(a, b, c) | Op::Select(a, b, c) | Op::AtomicCompareExchange(_, a, b, c) => vec![a, b, c],
+            Op::RayQueryInitialize { ray_flags, cull_mask, origin, t_min, direction, t_max, .. } => {
+                vec![ray_flags, cull_mask, origin, t_min, direction, t_max]
+            }
+            Op::TraceRay { ray_flags, cull_mask, sbt_offset, sbt_stride, miss_index, origin, t_min, direction, t_max, .. } => {
+                vec![ray_flags, cull_mask, sbt_offset, sbt_stride, miss_index, origin, t_min, direction, t_max]
+            }
             Op::Construct(v) | Op::Yield(v) | Op::Continue(v) | Op::Break(v) | Op::Subgroup(_, v) | Op::Export(v) => v.iter_mut().collect(),
         }
     }
@@ -547,7 +857,7 @@ impl Op {
     /// or merged when identical.
     pub fn is_pure(&self) -> bool {
         matches!(self, Op::Const(_) | Op::Un(..) | Op::Bin(..) | Op::Fma(..) | Op::Cmp(..) | Op::Select(..)
-            | Op::Conv(..) | Op::Bitcast(_) | Op::Construct(_) | Op::Extract(..) | Op::Builtin(_))
+            | Op::Conv(..) | Op::Bitcast(_) | Op::Construct(_) | Op::Extract(..) | Op::Builtin(_) | Op::ImageQuerySize { .. })
     }
 }
 
@@ -599,7 +909,15 @@ pub enum Node {
 /// (`yield` falls through to the `if`'s merge.)
 pub fn never_falls(r: &Region) -> bool {
     match r.last() {
-        Some(Node::Inst(i)) => matches!(i.op, Op::Continue(_) | Op::Break(_) | Op::Return),
+        Some(Node::Inst(i)) => matches!(
+            i.op,
+            Op::Continue(_)
+                | Op::Break(_)
+                | Op::Return
+                | Op::Discard
+                | Op::IgnoreIntersection
+                | Op::TerminateRay
+        ),
         Some(Node::If { then, els, .. }) => never_falls(then) && never_falls(els),
         _ => false,
     }
@@ -642,6 +960,66 @@ impl Function {
     pub fn new_value(&mut self, ty: Ty) -> ValueId {
         self.types.push(ty);
         ValueId(self.types.len() as u32 - 1)
+    }
+
+    /// Image `(set, binding)` pairs referenced in this function, sorted & deduplicated.
+    pub fn images(&self) -> Vec<(u32, u32)> {
+        let mut out = vec![];
+        collect_region_bindings(&self.body, &mut out, &mut vec![], &mut vec![]);
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Sampler `(set, binding)` pairs referenced in this function, sorted & deduplicated.
+    pub fn samplers(&self) -> Vec<(u32, u32)> {
+        let mut out = vec![];
+        collect_region_bindings(&self.body, &mut vec![], &mut out, &mut vec![]);
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Acceleration structure `(set, binding)` pairs referenced in this function, sorted & deduplicated.
+    pub fn accel_structs(&self) -> Vec<(u32, u32)> {
+        let mut out = vec![];
+        collect_region_bindings(&self.body, &mut vec![], &mut vec![], &mut out);
+        out.sort();
+        out.dedup();
+        out
+    }
+}
+
+fn collect_region_bindings(
+    r: &Region,
+    images: &mut Vec<(u32, u32)>,
+    samplers: &mut Vec<(u32, u32)>,
+    accels: &mut Vec<(u32, u32)>,
+) {
+    for n in r {
+        match n {
+            Node::Inst(i) => match &i.op {
+                Op::ImageSample { image, sampler, .. }
+                | Op::ImageSampleLod { image, sampler, .. } => {
+                    images.push(*image);
+                    samplers.push(*sampler);
+                }
+                Op::ImageLoad { image, .. }
+                | Op::ImageStore { image, .. }
+                | Op::ImageQuerySize { image, .. } => {
+                    images.push(*image);
+                }
+                Op::RayQueryInitialize { accel, .. } | Op::TraceRay { accel, .. } => {
+                    accels.push(*accel);
+                }
+                _ => {}
+            },
+            Node::If { then, els, .. } => {
+                collect_region_bindings(then, images, samplers, accels);
+                collect_region_bindings(els, images, samplers, accels);
+            }
+            Node::Loop { body, .. } => collect_region_bindings(body, images, samplers, accels),
+        }
     }
 }
 
@@ -707,6 +1085,29 @@ impl Function {
                         Op::Continue(v) => format!("continue {}", list(v)),
                         Op::Break(v) => format!("break {}", list(v)),
                         Op::Return => "return".into(),
+                        Op::Discard => "discard".into(),
+                        Op::Demote => "demote".into(),
+                        Op::Deriv(d, a) => format!("{d:?} {a}"),
+                        Op::ImageSample { image, sampler, coord } => format!("image_sample {image:?} {sampler:?} {coord}"),
+                        Op::ImageSampleLod { image, sampler, coord, lod } => format!("image_sample_lod {image:?} {sampler:?} {coord}, {lod}"),
+                        Op::ImageLoad { image, coord, lod } => format!("image_load {image:?} {coord} lod={lod:?}"),
+                        Op::ImageStore { image, coord, texel } => format!("image_store {image:?} {coord}, {texel}"),
+                        Op::ImageQuerySize { image, lod } => format!("image_query_size {image:?} lod={lod:?}"),
+                        Op::RayQueryInitialize { rq, accel, origin, t_min, direction, t_max, .. } => {
+                            format!("rq_init rq{rq} {accel:?} {origin}..{t_min} {direction}..{t_max}")
+                        }
+                        Op::RayQueryProceed(rq) => format!("rq_proceed rq{rq}"),
+                        Op::RayQueryTerminate(rq) => format!("rq_terminate rq{rq}"),
+                        Op::RayQueryGenerateIntersection { rq, hit_t } => format!("rq_gen_isect rq{rq} {hit_t}"),
+                        Op::RayQueryConfirmIntersection(rq) => format!("rq_confirm rq{rq}"),
+                        Op::RayQueryGet { rq, field, committed } => format!("rq_get rq{rq} {field:?} {committed:?}"),
+                        Op::TraceRay { accel, origin, direction, payload, .. } => {
+                            format!("trace_ray {accel:?} {origin} {direction} payload={payload}")
+                        }
+                        Op::ReportIntersection { hit_t, hit_kind } => format!("report_isect {hit_t} {hit_kind}"),
+                        Op::IgnoreIntersection => "ignore_isect".into(),
+                        Op::TerminateRay => "terminate_ray".into(),
+                        Op::ExecuteCallable { sbt_index, callable_data } => format!("exec_callable {sbt_index} data={callable_data}"),
                     };
                     out.push_str(&body);
                     out.push('\n');

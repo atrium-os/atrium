@@ -37,6 +37,194 @@ pub type Buffers = HashMap<(u32, u32), Vec<u8>>;
 /// Key of the push-constant block in [`Buffers`].
 pub const PUSH: (u32, u32) = (u32::MAX, u32::MAX);
 
+/// Software image data (RGBA32F texels in row-major order).
+#[derive(Debug, Clone)]
+pub struct ImageData {
+    /// Width in texels.
+    pub width: u32,
+    /// Height in texels.
+    pub height: u32,
+    /// Depth (1 for 2D).
+    pub depth: u32,
+    /// Texels (`width * height * depth` entries of `[f32; 4]`).
+    pub texels: Vec<[f32; 4]>,
+}
+
+impl ImageData {
+    /// Create a 2D RGBA32F image.
+    pub fn new_2d(width: u32, height: u32, texels: Vec<[f32; 4]>) -> Self {
+        assert!(width > 0 && height > 0, "ImageData::new_2d requires non-zero width and height");
+        let expected = width
+            .checked_mul(height)
+            .expect("ImageData::new_2d dimensions overflow") as usize;
+        assert_eq!(texels.len(), expected);
+        Self { width, height, depth: 1, texels }
+    }
+
+    fn fetch(&self, x: i32, y: i32) -> [f32; 4] {
+        let cx = x.clamp(0, self.width as i32 - 1) as u32;
+        let cy = y.clamp(0, self.height as i32 - 1) as u32;
+        self.texels[(cy * self.width + cx) as usize]
+    }
+
+    fn store(&mut self, x: i32, y: i32, val: [f32; 4]) {
+        if x >= 0 && y >= 0 && (x as u32) < self.width && (y as u32) < self.height {
+            self.texels[(y as u32 * self.width + x as u32) as usize] = val;
+        }
+    }
+
+    fn sample(&self, u: f32, v: f32, linear: bool, clamp_edge: bool) -> [f32; 4] {
+        let wrap = |c: f32| if clamp_edge { c.clamp(0.0, 1.0) } else { c.rem_euclid(1.0) };
+        let (u, v) = (wrap(u), wrap(v));
+        if !linear {
+            let x = (u * self.width as f32).floor() as i32;
+            let y = (v * self.height as f32).floor() as i32;
+            return self.fetch(x, y);
+        }
+        let fx = u * self.width as f32 - 0.5;
+        let fy = v * self.height as f32 - 0.5;
+        let x0 = fx.floor() as i32;
+        let y0 = fy.floor() as i32;
+        let tx = fx - x0 as f32;
+        let ty = fy - y0 as f32;
+        let c00 = self.fetch(x0, y0);
+        let c10 = self.fetch(x0 + 1, y0);
+        let c01 = self.fetch(x0, y0 + 1);
+        let c11 = self.fetch(x0 + 1, y0 + 1);
+        let mut out = [0.0f32; 4];
+        for i in 0..4 {
+            let a = c00[i] + (c10[i] - c00[i]) * tx;
+            let b = c01[i] + (c11[i] - c01[i]) * tx;
+            out[i] = a + (b - a) * ty;
+        }
+        out
+    }
+}
+
+/// Software sampler parameters.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SamplerData {
+    /// True for bilinear filtering, false for nearest.
+    pub linear: bool,
+    /// True for clamp-to-edge, false for repeat.
+    pub clamp_edge: bool,
+}
+
+/// One triangle in a software acceleration structure for [`AccelData`].
+#[derive(Debug, Clone, Copy)]
+pub struct AccelTri {
+    /// Triangle vertices in world space.
+    pub v0: [f32; 3],
+    /// Second vertex.
+    pub v1: [f32; 3],
+    /// Third vertex.
+    pub v2: [f32; 3],
+    /// Geometry index.
+    pub geom_idx: u32,
+    /// Primitive index.
+    pub prim_idx: u32,
+    /// Instance custom index.
+    pub inst_custom_idx: u32,
+    /// Instance id.
+    pub inst_id: u32,
+    /// Instance SBT offset.
+    pub sbt_off: u32,
+    /// Instance mask.
+    pub mask: u8,
+    /// Opaque geometry flag.
+    pub opaque: bool,
+}
+
+/// Software acceleration structure (BLAS/TLAS triangle list).
+#[derive(Debug, Clone, Default)]
+pub struct AccelData {
+    /// Triangles in world space.
+    pub tris: Vec<AccelTri>,
+}
+
+/// All shader resources for [`run_with_resources`] and [`run_graphics_with_resources`].
+#[derive(Debug, Clone, Default)]
+pub struct Resources {
+    /// Storage/uniform buffers and push constants.
+    pub buffers: Buffers,
+    /// Sampled and storage images by `(set, binding)`.
+    pub images: HashMap<(u32, u32), ImageData>,
+    /// Samplers by `(set, binding)`.
+    pub samplers: HashMap<(u32, u32), SamplerData>,
+    /// Acceleration structures by `(set, binding)`.
+    pub accels: HashMap<(u32, u32), AccelData>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RqHit {
+    hit_type: u32,
+    t: f32,
+    bary: [f32; 2],
+    geom_idx: u32,
+    prim_idx: u32,
+    inst_custom_idx: u32,
+    inst_id: u32,
+    sbt_off: u32,
+    front_face: bool,
+    opaque: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RqState {
+    accel: (u32, u32),
+    ray_flags: u32,
+    cull_mask: u32,
+    origin: [f32; 3],
+    t_min: f32,
+    dir: [f32; 3],
+    t_max: f32,
+    next_tri: usize,
+    proceeded: bool,
+    committed: RqHit,
+    candidate: RqHit,
+}
+
+fn ray_tri_intersect(
+    orig: [f32; 3],
+    dir: [f32; 3],
+    t_min: f32,
+    t_max: f32,
+    tri: &AccelTri,
+) -> Option<(f32, f32, f32, bool)> {
+    let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let cross = |a: [f32; 3], b: [f32; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let e1 = sub(tri.v1, tri.v0);
+    let e2 = sub(tri.v2, tri.v0);
+    let pvec = cross(dir, e2);
+    let det = dot(e1, pvec);
+    if det.abs() < 1e-8 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let tvec = sub(orig, tri.v0);
+    let u = dot(tvec, pvec) * inv_det;
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let qvec = cross(tvec, e1);
+    let v = dot(dir, qvec) * inv_det;
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let t = dot(e2, qvec) * inv_det;
+    if t < t_min || t > t_max {
+        return None;
+    }
+    Some((t, u, v, det > 0.0))
+}
+
 struct Wg<'a> {
     f: &'a Function,
     n: usize,
@@ -44,9 +232,14 @@ struct Wg<'a> {
     groups: [u32; 3],
     vals: Vec<Vec<Lane>>,
     status: Vec<Status>,
+    demoted: Vec<bool>,
     private: Vec<Vec<Vec<u8>>>,
     shared: Vec<u8>,
     buffers: &'a mut Buffers,
+    images: &'a mut HashMap<(u32, u32), ImageData>,
+    samplers: &'a HashMap<(u32, u32), SamplerData>,
+    accels: &'a HashMap<(u32, u32), AccelData>,
+    ray_queries: Vec<HashMap<u32, RqState>>,
     /// Staged continue values for the innermost loop, per lane.
     cont: Vec<Vec<Option<Vec<Lane>>>>,
     /// Targets of `yield`, innermost last.
@@ -202,12 +395,18 @@ impl<'a> Wg<'a> {
                 Some(b) => b,
                 None => return err("push constants not bound".into()),
             },
-            Space::Private(i) => &mut self.private[l][i as usize],
+            Space::Private(i) => match self.private[l].get_mut(i as usize) {
+                Some(p) => p,
+                None => return err(format!("private variable {i} out of range")),
+            },
             Space::Workgroup => &mut self.shared,
             Space::Input(i) => match self.input_mem.get_mut(l).and_then(|m| m.get_mut(i as usize)) {
                 Some(m) => m,
                 None => return err(format!("input {i} not supplied")),
             },
+            Space::RayPayload(_) | Space::HitAttribute(_) | Space::CallableData(_) | Space::ShaderRecordBuffer => {
+                return err(format!("unsupported space {s:?} in interpreter"));
+            }
         })
     }
 
@@ -317,6 +516,30 @@ impl<'a> Wg<'a> {
             self.subgroup(*o, args, r, mask);
             return Ok(());
         }
+        if let (Op::Deriv(d, a), Some(r)) = (&inst.op, inst.result) {
+            for l in 0..self.n {
+                if !mask[l] {
+                    continue;
+                }
+                let q = l & !3;
+                let lane_val = |idx: usize| -> f32 {
+                    if idx < self.n {
+                        f(self.s(*a, idx))
+                    } else {
+                        f(self.s(*a, l))
+                    }
+                };
+                let dx = lane_val(q | 1) - lane_val(q & !1);
+                let dy = lane_val(q | 2) - lane_val(q & !2);
+                let out = match d {
+                    DerivOp::DPdx => dx,
+                    DerivOp::DPdy => dy,
+                    DerivOp::Fwidth => dx.abs() + dy.abs(),
+                };
+                self.set(r, l, [b(out), 0, 0, 0]);
+            }
+            return Ok(());
+        }
         let lanes: Vec<usize> = (0..self.n).filter(|&l| mask[l]).collect();
         let fty = self.f;
         for &l in &lanes {
@@ -367,6 +590,16 @@ impl<'a> Wg<'a> {
                                 _ => [g.primitive_id, 0, 0, 0],
                             }
                         }
+                        Builtin::LaunchId => {
+                            let lid = self.local_id(l);
+                            let ls = self.f.local_size;
+                            [self.wg_id[0] * ls[0] + lid[0], self.wg_id[1] * ls[1] + lid[1], self.wg_id[2] * ls[2] + lid[2], 0]
+                        }
+                        Builtin::LaunchSize => {
+                            let ls = self.f.local_size;
+                            [self.groups[0] * ls[0], self.groups[1] * ls[1], self.groups[2] * ls[2], 0]
+                        }
+                        _ => return err(format!("{k:?} unsupported in interpreter")),
                     })
                 }
                 Op::Load(s, o) => {
@@ -375,39 +608,51 @@ impl<'a> Wg<'a> {
                     Some(self.load(*s, off, comps, l)?)
                 }
                 Op::Store(s, o, v) => {
-                    let comps = fty.ty(*v).comps();
-                    let (off, x) = (s1(self, *o), self.get(*v, l));
-                    self.store(*s, off, comps, x, l)?;
-                    None
+                    if self.demoted[l] && !matches!(s, Space::Private(_)) {
+                        None
+                    } else {
+                        let comps = fty.ty(*v).comps();
+                        let (off, x) = (s1(self, *o), self.get(*v, l));
+                        self.store(*s, off, comps, x, l)?;
+                        None
+                    }
                 }
                 Op::Atomic(o, s, off, v) => {
-                    let (off, v) = (s1(self, *off), s1(self, *v));
-                    let old = self.load(*s, off, 1, l)?[0];
-                    let new = match o {
-                        AtomicOp::Add => old.wrapping_add(v),
-                        AtomicOp::And => old & v,
-                        AtomicOp::Or => old | v,
-                        AtomicOp::Xor => old ^ v,
-                        AtomicOp::SMin => (old as i32).min(v as i32) as u32,
-                        AtomicOp::SMax => (old as i32).max(v as i32) as u32,
-                        AtomicOp::UMin => old.min(v),
-                        AtomicOp::UMax => old.max(v),
-                        AtomicOp::Exchange => v,
-                    };
-                    self.store(*s, off, 1, [new, 0, 0, 0], l)?;
-                    Some([old, 0, 0, 0])
+                    if self.demoted[l] && !matches!(s, Space::Private(_)) {
+                        Some([0; 4])
+                    } else {
+                        let (off, v) = (s1(self, *off), s1(self, *v));
+                        let old = self.load(*s, off, 1, l)?[0];
+                        let new = match o {
+                            AtomicOp::Add => old.wrapping_add(v),
+                            AtomicOp::And => old & v,
+                            AtomicOp::Or => old | v,
+                            AtomicOp::Xor => old ^ v,
+                            AtomicOp::SMin => (old as i32).min(v as i32) as u32,
+                            AtomicOp::SMax => (old as i32).max(v as i32) as u32,
+                            AtomicOp::UMin => old.min(v),
+                            AtomicOp::UMax => old.max(v),
+                            AtomicOp::Exchange => v,
+                        };
+                        self.store(*s, off, 1, [new, 0, 0, 0], l)?;
+                        Some([old, 0, 0, 0])
+                    }
                 }
                 Op::AtomicCompareExchange(s, off, exp, des) => {
-                    let off = self.get(*off, l)[0];
-                    let exp = self.get(*exp, l)[0];
-                    let des = self.get(*des, l)[0];
-                    let old = self.load(*s, off, 1, l)?[0];
-                    if old == exp {
-                        self.store(*s, off, 1, [des, 0, 0, 0], l)?;
+                    if self.demoted[l] && !matches!(s, Space::Private(_)) {
+                        Some([0; 4])
+                    } else {
+                        let off = self.get(*off, l)[0];
+                        let exp = self.get(*exp, l)[0];
+                        let des = self.get(*des, l)[0];
+                        let old = self.load(*s, off, 1, l)?[0];
+                        if old == exp {
+                            self.store(*s, off, 1, [des, 0, 0, 0], l)?;
+                        }
+                        Some([old, 0, 0, 0])
                     }
-                    Some([old, 0, 0, 0])
                 }
-                Op::Barrier => None,
+                Op::Barrier | Op::Deriv(..) => None,
                 Op::Subgroup(..) => unreachable!("handled above"),
                 Op::Yield(v) => {
                     let targets = *self.yields.last().unwrap();
@@ -436,14 +681,162 @@ impl<'a> Wg<'a> {
                     self.status[l] = Status::Returned;
                     None
                 }
-                Op::Export(v) => {
-                    let mut e = vec![];
-                    for x in v {
-                        let n = fty.ty(*x).comps();
-                        e.extend_from_slice(&self.get(*x, l)[..n]);
-                    }
-                    self.exports[l] = e;
+                Op::Discard => {
+                    self.demoted[l] = true;
+                    self.status[l] = Status::Returned;
                     None
+                }
+                Op::Demote => {
+                    self.demoted[l] = true;
+                    None
+                }
+                Op::Export(v) => {
+                    if !self.demoted[l] {
+                        let mut e = vec![];
+                        for x in v {
+                            let n = fty.ty(*x).comps();
+                            e.extend_from_slice(&self.get(*x, l)[..n]);
+                        }
+                        self.exports[l] = e;
+                    }
+                    None
+                }
+                Op::ImageSample { image, sampler, coord } | Op::ImageSampleLod { image, sampler, coord, .. } => {
+                    let img = self.images.get(image).ok_or_else(|| InterpError(format!("image {image:?} not bound")))?;
+                    let samp = self.samplers.get(sampler).copied().unwrap_or_default();
+                    let uv = self.get(*coord, l);
+                    let rgba = img.sample(f(uv[0]), f(uv[1]), samp.linear, samp.clamp_edge);
+                    Some(rgba.map(f32::to_bits))
+                }
+                Op::ImageLoad { image, coord, .. } => {
+                    let img = self.images.get(image).ok_or_else(|| InterpError(format!("image {image:?} not bound")))?;
+                    let c = self.get(*coord, l);
+                    let rgba = img.fetch(c[0] as i32, c[1] as i32);
+                    Some(rgba.map(f32::to_bits))
+                }
+                Op::ImageStore { image, coord, texel } => {
+                    if !self.demoted[l] {
+                        let c = self.get(*coord, l);
+                        let t = self.get(*texel, l).map(f);
+                        let img = self.images.get_mut(image).ok_or_else(|| InterpError(format!("image {image:?} not bound")))?;
+                        img.store(c[0] as i32, c[1] as i32, t);
+                    }
+                    None
+                }
+                Op::ImageQuerySize { image, .. } => {
+                    let img = self.images.get(image).ok_or_else(|| InterpError(format!("image {image:?} not bound")))?;
+                    Some([img.width, img.height, img.depth, 0])
+                }
+                Op::RayQueryInitialize { rq, accel, ray_flags, cull_mask, origin, t_min, direction, t_max } => {
+                    let o = self.get(*origin, l);
+                    let d = self.get(*direction, l);
+                    let st = RqState {
+                        accel: *accel,
+                        ray_flags: s1(self, *ray_flags),
+                        cull_mask: s1(self, *cull_mask),
+                        origin: [f(o[0]), f(o[1]), f(o[2])],
+                        t_min: f(s1(self, *t_min)),
+                        dir: [f(d[0]), f(d[1]), f(d[2])],
+                        t_max: f(s1(self, *t_max)),
+                        next_tri: 0,
+                        proceeded: false,
+                        committed: RqHit::default(),
+                        candidate: RqHit::default(),
+                    };
+                    self.ray_queries[l].insert(*rq, st);
+                    None
+                }
+                Op::RayQueryProceed(rq) => {
+                    let st = self.ray_queries[l].get_mut(rq).ok_or_else(|| InterpError("uninitialized ray query".into()))?;
+                    let accel = self.accels.get(&st.accel).ok_or_else(|| InterpError(format!("accel {:?} not bound", st.accel)))?;
+                    let mut hit_found = false;
+                    while st.next_tri < accel.tris.len() {
+                        let tri = &accel.tris[st.next_tri];
+                        st.next_tri += 1;
+                        if (tri.mask as u32 & st.cull_mask) == 0 {
+                            continue;
+                        }
+                        if let Some((t, u, v, front)) = ray_tri_intersect(st.origin, st.dir, st.t_min, st.t_max, tri) {
+                            let h = RqHit {
+                                hit_type: 1,
+                                t,
+                                bary: [u, v],
+                                geom_idx: tri.geom_idx,
+                                prim_idx: tri.prim_idx,
+                                inst_custom_idx: tri.inst_custom_idx,
+                                inst_id: tri.inst_id,
+                                sbt_off: tri.sbt_off,
+                                front_face: front,
+                                opaque: tri.opaque,
+                            };
+                            let terminate_on_first = (st.ray_flags & 4) != 0;
+                            if tri.opaque {
+                                st.t_max = t;
+                                st.committed = h;
+                                if terminate_on_first {
+                                    st.next_tri = accel.tris.len();
+                                    break;
+                                }
+                            } else {
+                                st.candidate = h;
+                                hit_found = true;
+                                break;
+                            }
+                        }
+                    }
+                    st.proceeded = true;
+                    Some([hit_found as u32, 0, 0, 0])
+                }
+                Op::RayQueryTerminate(rq) => {
+                    if let Some(st) = self.ray_queries[l].get_mut(rq) {
+                        if let Some(accel) = self.accels.get(&st.accel) {
+                            st.next_tri = accel.tris.len();
+                        }
+                    }
+                    None
+                }
+                Op::RayQueryGenerateIntersection { rq, hit_t } => {
+                    let t = f(s1(self, *hit_t));
+                    if let Some(st) = self.ray_queries[l].get_mut(rq) {
+                        if t >= st.t_min && t <= st.t_max {
+                            st.candidate.hit_type = 1;
+                            st.candidate.t = t;
+                        }
+                    }
+                    None
+                }
+                Op::RayQueryConfirmIntersection(rq) => {
+                    if let Some(st) = self.ray_queries[l].get_mut(rq) {
+                        if st.candidate.hit_type != 0 {
+                            st.t_max = st.candidate.t;
+                            st.committed = st.candidate.clone();
+                        }
+                    }
+                    None
+                }
+                Op::RayQueryGet { rq, field, committed } => {
+                    let st = self.ray_queries[l].get(rq).ok_or_else(|| InterpError("uninitialized ray query".into()))?;
+                    let use_committed = committed.map_or(true, |c| s1(self, c) != 0);
+                    let hit = if use_committed { &st.committed } else { &st.candidate };
+                    Some(match field {
+                        RayQueryField::IntersectionType => [hit.hit_type, 0, 0, 0],
+                        RayQueryField::T => [b(if hit.hit_type != 0 { hit.t } else { st.t_max }), 0, 0, 0],
+                        RayQueryField::InstanceCustomIndex => [hit.inst_custom_idx, 0, 0, 0],
+                        RayQueryField::InstanceId => [hit.inst_id, 0, 0, 0],
+                        RayQueryField::InstanceSbtOffset => [hit.sbt_off, 0, 0, 0],
+                        RayQueryField::GeometryIndex => [hit.geom_idx, 0, 0, 0],
+                        RayQueryField::PrimitiveIndex => [hit.prim_idx, 0, 0, 0],
+                        RayQueryField::Barycentrics => [b(hit.bary[0]), b(hit.bary[1]), 0, 0],
+                        RayQueryField::FrontFace => [hit.front_face as u32, 0, 0, 0],
+                        RayQueryField::CandidateAabbOpaque => [hit.opaque as u32, 0, 0, 0],
+                        RayQueryField::WorldRayOrigin | RayQueryField::ObjectRayOrigin => [b(st.origin[0]), b(st.origin[1]), b(st.origin[2]), 0],
+                        RayQueryField::WorldRayDirection | RayQueryField::ObjectRayDirection => [b(st.dir[0]), b(st.dir[1]), b(st.dir[2]), 0],
+                        RayQueryField::RayTMin => [b(st.t_min), 0, 0, 0],
+                        RayQueryField::RayFlags => [st.ray_flags, 0, 0, 0],
+                    })
+                }
+                Op::TraceRay { .. } | Op::ReportIntersection { .. } | Op::IgnoreIntersection | Op::TerminateRay | Op::ExecuteCallable { .. } => {
+                    return err("ray tracing pipeline dispatch requires multi-stage runner".into());
                 }
             };
             if let (Some(r), Some(x)) = (inst.result, x) {
@@ -520,9 +913,22 @@ impl<'a> Wg<'a> {
 
 /// Run `f` over `groups` workgroups against `buffers`.
 pub fn run(f: &Function, groups: [u32; 3], buffers: &mut Buffers) -> Result<(), InterpError> {
+    let mut res = Resources {
+        buffers: std::mem::take(buffers),
+        images: HashMap::new(),
+        samplers: HashMap::new(),
+        accels: HashMap::new(),
+    };
+    let out = run_with_resources(f, groups, &mut res);
+    *buffers = res.buffers;
+    out
+}
+
+/// Run `f` over `groups` workgroups against [`Resources`] (buffers, images, samplers, accel structs).
+pub fn run_with_resources(f: &Function, groups: [u32; 3], res: &mut Resources) -> Result<(), InterpError> {
     let n = (f.local_size[0] * f.local_size[1] * f.local_size[2]) as usize;
     for (set, binding) in &f.buffers {
-        if !buffers.contains_key(&(*set, *binding)) {
+        if !res.buffers.contains_key(&(*set, *binding)) {
             return err(format!("buffer ({set}, {binding}) not bound"));
         }
     }
@@ -536,9 +942,14 @@ pub fn run(f: &Function, groups: [u32; 3], buffers: &mut Buffers) -> Result<(), 
                     groups,
                     vals: vec![vec![[0; 4]; n]; f.types.len()],
                     status: vec![Status::Running; n],
+                    demoted: vec![false; n],
                     private: vec![f.privates.iter().map(|b| vec![0u8; *b as usize]).collect(); n],
                     shared: vec![0u8; f.workgroup_bytes as usize],
-                    buffers,
+                    buffers: &mut res.buffers,
+                    images: &mut res.images,
+                    samplers: &res.samplers,
+                    accels: &res.accels,
+                    ray_queries: vec![HashMap::new(); n],
                     cont: vec![],
                     yields: vec![],
                     loops: vec![],
@@ -560,9 +971,26 @@ pub fn run(f: &Function, groups: [u32; 3], buffers: &mut Buffers) -> Result<(), 
 /// components of [`Function::outputs`] flattened in order (empty if it
 /// exported nothing).
 pub fn run_graphics(f: &Function, invs: &[Invocation], buffers: &mut Buffers) -> Result<Vec<Vec<u32>>, InterpError> {
+    let mut res = Resources {
+        buffers: std::mem::take(buffers),
+        images: HashMap::new(),
+        samplers: HashMap::new(),
+        accels: HashMap::new(),
+    };
+    let out = run_graphics_with_resources(f, invs, &mut res);
+    *buffers = res.buffers;
+    out
+}
+
+/// Run a vertex or fragment shader against [`Resources`].
+pub fn run_graphics_with_resources(
+    f: &Function,
+    invs: &[Invocation],
+    res: &mut Resources,
+) -> Result<Vec<Vec<u32>>, InterpError> {
     let n = invs.len();
     for (set, binding) in &f.buffers {
-        if !buffers.contains_key(&(*set, *binding)) {
+        if !res.buffers.contains_key(&(*set, *binding)) {
             return err(format!("buffer ({set}, {binding}) not bound"));
         }
     }
@@ -585,9 +1013,14 @@ pub fn run_graphics(f: &Function, invs: &[Invocation], buffers: &mut Buffers) ->
         groups: [1, 1, 1],
         vals: vec![vec![[0; 4]; n]; f.types.len()],
         status: vec![Status::Running; n],
+        demoted: vec![false; n],
         private: vec![f.privates.iter().map(|b| vec![0u8; *b as usize]).collect(); n],
         shared: vec![],
-        buffers,
+        buffers: &mut res.buffers,
+        images: &mut res.images,
+        samplers: &res.samplers,
+        accels: &res.accels,
+        ray_queries: vec![HashMap::new(); n],
         cont: vec![],
         yields: vec![],
         loops: vec![],

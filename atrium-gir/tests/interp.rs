@@ -347,3 +347,285 @@ fn builds_and_runs_ubo_matrix_times_vector_srem_and_frem() {
     assert_eq!((got_f(0), got_f(1), got_f(2), got_f(3)), (12.0, 26.0, 42.0, 1.0));
     assert_eq!(got_f(4), -1.5); // -7.5 frem 2.0 == -1.5
 }
+
+#[test]
+fn image_sample_and_storage_interp() {
+    let mut f = Function {
+        name: "img_test".into(),
+        stage: Stage::Compute,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![(0, 0)],
+        push_bytes: 0,
+        body: vec![],
+    };
+    let z = f.new_value(Ty::I32);
+    let c025 = f.new_value(Ty::F32);
+    let c050 = f.new_value(Ty::F32);
+    let uv = f.new_value(Ty::V(Scalar::F32, 2));
+    let sampled = f.new_value(Ty::V(Scalar::F32, 4));
+    let xy = f.new_value(Ty::V(Scalar::I32, 2));
+    let one_i = f.new_value(Ty::I32);
+    let loaded = f.new_value(Ty::V(Scalar::F32, 4));
+    let sz = f.new_value(Ty::V(Scalar::I32, 2));
+    let off0 = f.new_value(Ty::I32);
+    let off16 = f.new_value(Ty::I32);
+    let off32 = f.new_value(Ty::I32);
+
+    f.body.push(Node::Inst(Inst { result: Some(z), op: Op::Const(0) }));
+    f.body.push(Node::Inst(Inst { result: Some(one_i), op: Op::Const(1) }));
+    f.body.push(Node::Inst(Inst { result: Some(c025), op: Op::Const(0.25f32.to_bits()) }));
+    f.body.push(Node::Inst(Inst { result: Some(c050), op: Op::Const(0.50f32.to_bits()) }));
+    f.body.push(Node::Inst(Inst { result: Some(uv), op: Op::Construct(vec![c050, c050]) }));
+    f.body.push(Node::Inst(Inst {
+        result: Some(sampled),
+        op: Op::ImageSample { image: (0, 1), sampler: (0, 2), coord: uv },
+    }));
+    f.body.push(Node::Inst(Inst { result: Some(xy), op: Op::Construct(vec![one_i, z]) }));
+    f.body.push(Node::Inst(Inst {
+        result: Some(loaded),
+        op: Op::ImageLoad { image: (0, 1), coord: xy, lod: None },
+    }));
+    f.body.push(Node::Inst(Inst {
+        result: None,
+        op: Op::ImageStore { image: (0, 3), coord: xy, texel: sampled },
+    }));
+    f.body.push(Node::Inst(Inst {
+        result: Some(sz),
+        op: Op::ImageQuerySize { image: (0, 1), lod: None },
+    }));
+    f.body.push(Node::Inst(Inst { result: Some(off0), op: Op::Const(0) }));
+    f.body.push(Node::Inst(Inst { result: Some(off16), op: Op::Const(16) }));
+    f.body.push(Node::Inst(Inst { result: Some(off32), op: Op::Const(32) }));
+    f.body.push(Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 0 }, off0, sampled) }));
+    f.body.push(Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 0 }, off16, loaded) }));
+    f.body.push(Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 0 }, off32, sz) }));
+    f.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+    verify::verify(&f).unwrap();
+    let img_in = interp::ImageData::new_2d(
+        2,
+        2,
+        vec![
+            [1.0, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0, 1.0],
+        ],
+    );
+    let img_out = interp::ImageData::new_2d(2, 2, vec![[0.0; 4]; 4]);
+    let mut res = interp::Resources::default();
+    res.buffers.insert((0, 0), vec![0u8; 48]);
+    res.images.insert((0, 1), img_in);
+    res.images.insert((0, 3), img_out);
+    res.samplers.insert((0, 2), interp::SamplerData { linear: true, clamp_edge: true });
+    interp::run_with_resources(&f, [1, 1, 1], &mut res).unwrap();
+
+    let out = &res.buffers[&(0, 0)];
+    let gf = |byte_off: usize| f32::from_le_bytes(out[byte_off..byte_off + 4].try_into().unwrap());
+    let gi = |byte_off: usize| i32::from_le_bytes(out[byte_off..byte_off + 4].try_into().unwrap());
+    // Center of 2x2 texture bilinear = average of all 4 texels = (0.5, 0.5, 0.5, 1.0)
+    assert!((gf(0) - 0.5).abs() < 1e-5);
+    assert!((gf(4) - 0.5).abs() < 1e-5);
+    assert!((gf(8) - 0.5).abs() < 1e-5);
+    assert!((gf(12) - 1.0).abs() < 1e-5);
+    // Texel (1, 0) = [0.0, 1.0, 0.0, 1.0]
+    assert_eq!((gf(16), gf(20), gf(24), gf(28)), (0.0, 1.0, 0.0, 1.0));
+    // ImageQuerySize = (2, 2)
+    assert_eq!((gi(32), gi(36)), (2, 2));
+    // Storage ImageStore wrote sampled center texel at (1, 0)
+    let stored = res.images[&(0, 3)].texels[1];
+    assert!((stored[0] - 0.5).abs() < 1e-5 && (stored[3] - 1.0).abs() < 1e-5);
+}
+
+#[test]
+fn ray_query_triangle_hit_and_miss_interp() {
+    let mut f = Function {
+        name: "rq_test".into(),
+        stage: Stage::Compute,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [2, 1, 1],
+        types: vec![],
+        privates: vec![128],
+        workgroup_bytes: 0,
+        buffers: vec![(0, 1)],
+        push_bytes: 0,
+        body: vec![],
+    };
+    let lid = f.new_value(Ty::V(Scalar::I32, 3));
+    let lx = f.new_value(Ty::I32);
+    let lx_f = f.new_value(Ty::F32);
+    let ox = f.new_value(Ty::F32);
+    let c025 = f.new_value(Ty::F32);
+    let ten = f.new_value(Ty::F32);
+    let zero_f = f.new_value(Ty::F32);
+    let neg_one_f = f.new_value(Ty::F32);
+    let orig = f.new_value(Ty::V(Scalar::F32, 3));
+    let dir = f.new_value(Ty::V(Scalar::F32, 3));
+    let tmin = f.new_value(Ty::F32);
+    let tmax = f.new_value(Ty::F32);
+    let flags = f.new_value(Ty::I32);
+    let mask = f.new_value(Ty::I32);
+    let c_true = f.new_value(Ty::BOOL);
+    let c_false = f.new_value(Ty::BOOL);
+
+    f.body.push(Node::Inst(Inst { result: Some(lid), op: Op::Builtin(Builtin::LocalId) }));
+    f.body.push(Node::Inst(Inst { result: Some(lx), op: Op::Extract(lid, 0) }));
+    f.body.push(Node::Inst(Inst { result: Some(lx_f), op: Op::Conv(ConvOp::SToF, lx) }));
+    f.body.push(Node::Inst(Inst { result: Some(c025), op: Op::Const(0.25f32.to_bits()) }));
+    f.body.push(Node::Inst(Inst { result: Some(ten), op: Op::Const(10.0f32.to_bits()) }));
+    f.body.push(Node::Inst(Inst { result: Some(zero_f), op: Op::Const(0.0f32.to_bits()) }));
+    f.body.push(Node::Inst(Inst { result: Some(neg_one_f), op: Op::Const((-1.0f32).to_bits()) }));
+    // Lane 0 origin = (0.25, 0.25, 2.0) -> hits triangle on z=0 at t=2.0; Lane 1 origin = (10.25, 0.25, 2.0) -> misses.
+    let two_f = f.new_value(Ty::F32);
+    f.body.push(Node::Inst(Inst { result: Some(two_f), op: Op::Const(2.0f32.to_bits()) }));
+    let off_x = f.new_value(Ty::F32);
+    f.body.push(Node::Inst(Inst { result: Some(off_x), op: Op::Bin(BinOp::FMul, lx_f, ten) }));
+    f.body.push(Node::Inst(Inst { result: Some(ox), op: Op::Bin(BinOp::FAdd, off_x, c025) }));
+    f.body.push(Node::Inst(Inst { result: Some(orig), op: Op::Construct(vec![ox, c025, two_f]) }));
+    f.body.push(Node::Inst(Inst { result: Some(dir), op: Op::Construct(vec![zero_f, zero_f, neg_one_f]) }));
+    f.body.push(Node::Inst(Inst { result: Some(tmin), op: Op::Const(0.001f32.to_bits()) }));
+    f.body.push(Node::Inst(Inst { result: Some(tmax), op: Op::Const(100.0f32.to_bits()) }));
+    f.body.push(Node::Inst(Inst { result: Some(flags), op: Op::Const(0) }));
+    f.body.push(Node::Inst(Inst { result: Some(mask), op: Op::Const(0xff) }));
+    f.body.push(Node::Inst(Inst { result: Some(c_true), op: Op::Const(1) }));
+    f.body.push(Node::Inst(Inst { result: Some(c_false), op: Op::Const(0) }));
+
+    f.body.push(Node::Inst(Inst {
+        result: None,
+        op: Op::RayQueryInitialize { rq: 0, accel: (0, 0), ray_flags: flags, cull_mask: mask, origin: orig, t_min: tmin, direction: dir, t_max: tmax },
+    }));
+    // Loop proceed() and confirm non-opaque candidates too:
+    let proc = f.new_value(Ty::BOOL);
+    let brk = Node::Inst(Inst { result: None, op: Op::Break(vec![]) });
+    let mut then = vec![];
+    then.push(Node::Inst(Inst { result: None, op: Op::RayQueryConfirmIntersection(0) }));
+    f.body.push(Node::Loop {
+        inits: vec![],
+        params: vec![],
+        body: vec![
+            Node::Inst(Inst { result: Some(proc), op: Op::RayQueryProceed(0) }),
+            Node::If { cond: proc, then, els: vec![brk], results: vec![] },
+            Node::Inst(Inst { result: None, op: Op::Continue(vec![]) }),
+        ],
+        results: vec![],
+    });
+    let hit_ty = f.new_value(Ty::I32);
+    let hit_t = f.new_value(Ty::F32);
+    let bary = f.new_value(Ty::V(Scalar::F32, 2));
+    let prim_id = f.new_value(Ty::I32);
+    let inst_custom = f.new_value(Ty::I32);
+    f.body.push(Node::Inst(Inst { result: Some(hit_ty), op: Op::RayQueryGet { rq: 0, field: RayQueryField::IntersectionType, committed: Some(c_true) } }));
+    f.body.push(Node::Inst(Inst { result: Some(hit_t), op: Op::RayQueryGet { rq: 0, field: RayQueryField::T, committed: Some(c_true) } }));
+    f.body.push(Node::Inst(Inst { result: Some(bary), op: Op::RayQueryGet { rq: 0, field: RayQueryField::Barycentrics, committed: Some(c_true) } }));
+    f.body.push(Node::Inst(Inst { result: Some(prim_id), op: Op::RayQueryGet { rq: 0, field: RayQueryField::PrimitiveIndex, committed: Some(c_true) } }));
+    f.body.push(Node::Inst(Inst { result: Some(inst_custom), op: Op::RayQueryGet { rq: 0, field: RayQueryField::InstanceCustomIndex, committed: Some(c_true) } }));
+
+    let stride = f.new_value(Ty::I32);
+    let base = f.new_value(Ty::I32);
+    f.body.push(Node::Inst(Inst { result: Some(stride), op: Op::Const(24) }));
+    f.body.push(Node::Inst(Inst { result: Some(base), op: Op::Bin(BinOp::IMul, lx, stride) }));
+    for (k, val) in [(0u32, hit_ty), (4, hit_t), (8, bary), (16, prim_id), (20, inst_custom)] {
+        let off = f.new_value(Ty::I32);
+        let c = f.new_value(Ty::I32);
+        f.body.push(Node::Inst(Inst { result: Some(c), op: Op::Const(k) }));
+        f.body.push(Node::Inst(Inst { result: Some(off), op: Op::Bin(BinOp::IAdd, base, c) }));
+        f.body.push(Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 1 }, off, val) }));
+    }
+    f.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+    verify::verify(&f).unwrap();
+    let mut res = interp::Resources::default();
+    res.buffers.insert((0, 1), vec![0u8; 48]);
+    res.accels.insert(
+        (0, 0),
+        interp::AccelData {
+            tris: vec![interp::AccelTri {
+                v0: [0.0, 0.0, 0.0],
+                v1: [1.0, 0.0, 0.0],
+                v2: [0.0, 1.0, 0.0],
+                geom_idx: 2,
+                prim_idx: 7,
+                inst_custom_idx: 42,
+                inst_id: 1,
+                sbt_off: 0,
+                mask: 0xff,
+                opaque: false, // exercises Proceed() candidate + ConfirmIntersection!
+            }],
+        },
+    );
+    interp::run_with_resources(&f, [1, 1, 1], &mut res).unwrap();
+
+    let out = &res.buffers[&(0, 1)];
+    let gi = |off: usize| i32::from_le_bytes(out[off..off + 4].try_into().unwrap());
+    let gf = |off: usize| f32::from_le_bytes(out[off..off + 4].try_into().unwrap());
+    // Lane 0: hit_type=1, t=2.0, bary=(0.25, 0.25), prim_id=7, inst_custom=42
+    assert_eq!(gi(0), 1);
+    assert!((gf(4) - 2.0).abs() < 1e-5);
+    assert!((gf(8) - 0.25).abs() < 1e-5 && (gf(12) - 0.25).abs() < 1e-5);
+    assert_eq!(gi(16), 7);
+    assert_eq!(gi(20), 42);
+    // Lane 1: miss (hit_type=0)
+    assert_eq!(gi(24), 0);
+}
+
+#[test]
+fn fragment_quad_derivatives_and_demote_interp() {
+    // 2x2 quad fragment shader: lane 0 runs Demote, still computes dFdx/dFdy/fwidth
+    // accurately for surviving lane 1.
+    let mut f = Function {
+        name: "ps_quad".into(),
+        stage: Stage::Fragment,
+        inputs: vec![Input { location: 0, ty: Ty::F32, interp: Interp::Smooth }],
+        outputs: vec![Output { kind: OutputKind::Location(0), ty: Ty::V(Scalar::F32, 4) }],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![],
+        push_bytes: 0,
+        body: vec![],
+    };
+    let z = f.new_value(Ty::I32);
+    let x = f.new_value(Ty::F32);
+    let sl = f.new_value(Ty::I32);
+    let is_l0 = f.new_value(Ty::BOOL);
+    let dx = f.new_value(Ty::F32);
+    let dy = f.new_value(Ty::F32);
+    let fw = f.new_value(Ty::F32);
+    let out_v = f.new_value(Ty::V(Scalar::F32, 4));
+    f.body.push(Node::Inst(Inst { result: Some(z), op: Op::Const(0) }));
+    f.body.push(Node::Inst(Inst { result: Some(x), op: Op::Load(Space::Input(0), z) }));
+    f.body.push(Node::Inst(Inst { result: Some(sl), op: Op::Builtin(Builtin::SubgroupLocalId) }));
+    f.body.push(Node::Inst(Inst { result: Some(is_l0), op: Op::Cmp(CmpOp::IEq, sl, z) }));
+    f.body.push(Node::If {
+        cond: is_l0,
+        then: vec![Node::Inst(Inst { result: None, op: Op::Demote })],
+        els: vec![],
+        results: vec![],
+    });
+    f.body.push(Node::Inst(Inst { result: Some(dx), op: Op::Deriv(DerivOp::DPdx, x) }));
+    f.body.push(Node::Inst(Inst { result: Some(dy), op: Op::Deriv(DerivOp::DPdy, x) }));
+    f.body.push(Node::Inst(Inst { result: Some(fw), op: Op::Deriv(DerivOp::Fwidth, x) }));
+    f.body.push(Node::Inst(Inst { result: Some(out_v), op: Op::Construct(vec![dx, dy, fw, x]) }));
+    f.body.push(Node::Inst(Inst { result: None, op: Op::Export(vec![out_v]) }));
+    f.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+    verify::verify(&f).unwrap();
+    // Quad values: TL=1.0, TR=3.0, BL=5.0, BR=7.0 -> dFdx = 2.0, dFdy = 4.0, fwidth = 6.0.
+    let invs: Vec<interp::Invocation> = [1.0f32, 3.0, 5.0, 7.0]
+        .iter()
+        .map(|v| interp::Invocation { inputs: vec![vec![v.to_bits()]], ..Default::default() })
+        .collect();
+    let mut res = interp::Resources::default();
+    let exports = interp::run_graphics_with_resources(&f, &invs, &mut res).unwrap();
+    // Lane 0 was demoted -> exported empty; Lane 1..3 exported (dx=2, dy=4, fw=6).
+    assert!(exports[0].is_empty());
+    let gf = |lane: usize, comp: usize| f32::from_bits(exports[lane][comp]);
+    assert_eq!((gf(1, 0), gf(1, 1), gf(1, 2)), (2.0, 4.0, 6.0));
+}

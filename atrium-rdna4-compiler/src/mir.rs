@@ -180,6 +180,48 @@ pub enum MI {
         /// `DPP_CTRL`.
         ctrl: u16,
     },
+    /// `ENC_VIMAGE` instruction (`IMAGE_LOAD`, `IMAGE_STORE`, `IMAGE_GET_RESINFO`, `IMAGE_BVH8_INTERSECT_RAY`).
+    Image {
+        /// Instruction name.
+        name: &'static str,
+        /// Returned data (`VDATA` output), if any.
+        vdst: Option<O>,
+        /// Address VGPR group (`VADDR0..VADDR4`, contiguous).
+        vaddr: O,
+        /// Resource descriptor SGPR group (`RSRC`, 4-aligned: 4 or 8 SGPRs).
+        rsrc: O,
+        /// Stored data (`VDATA` input for `IMAGE_STORE`), if any.
+        data: Option<O>,
+        /// Image dimensionality (`DIM` field).
+        dim: u8,
+        /// Component enable mask (`DMASK` field).
+        dmask: u8,
+        /// True for 128-bit `RSRC` (4 SGPRs, e.g. BVH8), false for 256-bit (8 SGPRs).
+        r128: bool,
+        /// Number of consecutive `VADDR` VGPRs.
+        addr_count: u8,
+    },
+    /// `ENC_VSAMPLE` instruction (`IMAGE_SAMPLE`, `IMAGE_SAMPLE_L`).
+    Sample {
+        /// Instruction name.
+        name: &'static str,
+        /// Returned data (`VDATA` output, 4 VGPRs).
+        vdst: O,
+        /// Coordinate/LOD VGPR group (`VADDR0..VADDR3`, contiguous).
+        vaddr: O,
+        /// Image resource descriptor SGPR group (`RSRC`, 8 SGPRs, 4-aligned).
+        rsrc: O,
+        /// Sampler descriptor SGPR group (`SAMP`, 4 SGPRs, 4-aligned).
+        samp: O,
+        /// Image dimensionality (`DIM` field).
+        dim: u8,
+        /// Component enable mask (`DMASK` field).
+        dmask: u8,
+        /// Force unnormalized coordinates (`UNORM` field).
+        unorm: bool,
+        /// Number of consecutive `VADDR` VGPRs.
+        addr_count: u8,
+    },
     /// SOPP with an immediate (`s_sendmsg`).
     Sopp {
         /// Instruction name.
@@ -294,6 +336,22 @@ impl MI {
                 r(vdst, true);
                 r(src, false);
             }
+            MI::Image { vdst, vaddr, rsrc, data, .. } => {
+                if let Some(x) = vdst {
+                    r(x, true);
+                }
+                r(vaddr, false);
+                r(rsrc, false);
+                if let Some(x) = data {
+                    r(x, false);
+                }
+            }
+            MI::Sample { vdst, vaddr, rsrc, samp, .. } => {
+                r(vdst, true);
+                r(vaddr, false);
+                r(rsrc, false);
+                r(samp, false);
+            }
             _ => {}
         }
     }
@@ -346,16 +404,40 @@ impl MI {
                 }
             }
             MI::Ds { name, vdst, addr, data, data1, .. } => {
-                let w = width(name);
-                if let Some(x) = vdst {
-                    v.push((x, true, w));
-                }
-                v.push((addr, false, 1));
-                if let Some(x) = data {
-                    v.push((x, false, w));
-                }
-                if let Some(x) = data1 {
-                    v.push((x, false, w));
+                if *name == "DS_BVH_STACK_PUSH8_POP1_RTN_B32" {
+                    if let Some(x) = vdst {
+                        v.push((x, true, 1));
+                    }
+                    v.push((addr, false, 1));
+                    if let Some(x) = data {
+                        v.push((x, false, 1));
+                    }
+                    if let Some(x) = data1 {
+                        v.push((x, false, 8));
+                    }
+                } else if *name == "DS_BVH_STACK_PUSH4_POP1_RTN_B32" {
+                    if let Some(x) = vdst {
+                        v.push((x, true, 1));
+                    }
+                    v.push((addr, false, 1));
+                    if let Some(x) = data {
+                        v.push((x, false, 1));
+                    }
+                    if let Some(x) = data1 {
+                        v.push((x, false, 4));
+                    }
+                } else {
+                    let w = width(name);
+                    if let Some(x) = vdst {
+                        v.push((x, true, w));
+                    }
+                    v.push((addr, false, 1));
+                    if let Some(x) = data {
+                        v.push((x, false, w));
+                    }
+                    if let Some(x) = data1 {
+                        v.push((x, false, w));
+                    }
                 }
             }
             MI::Scratch { name, vdst, data, .. } => {
@@ -398,6 +480,28 @@ impl MI {
             MI::MovDpp { vdst, src, .. } => {
                 v.push((vdst, true, 1));
                 v.push((src, false, 1));
+            }
+            MI::Image { name, vdst, vaddr, rsrc, data, dmask, r128, addr_count, .. } => {
+                let dw = if *name == "IMAGE_BVH8_INTERSECT_RAY" {
+                    10
+                } else {
+                    (*dmask).count_ones().clamp(1, 4) as u8
+                };
+                if let Some(x) = vdst {
+                    v.push((x, true, dw));
+                }
+                v.push((vaddr, false, *addr_count));
+                v.push((rsrc, false, if *r128 { 4 } else { 8 }));
+                if let Some(x) = data {
+                    v.push((x, false, dw));
+                }
+            }
+            MI::Sample { vdst, vaddr, rsrc, samp, dmask, addr_count, .. } => {
+                let dw = (*dmask).count_ones().clamp(1, 4) as u8;
+                v.push((vdst, true, dw));
+                v.push((vaddr, false, *addr_count));
+                v.push((rsrc, false, 8));
+                v.push((samp, false, 4));
             }
             _ => {}
         }

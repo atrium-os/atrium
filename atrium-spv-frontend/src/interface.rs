@@ -440,6 +440,32 @@ impl InterfaceContext {
                                 Some(atrium_spv_ir::BuiltinKind::SubgroupId),
                             SpvBuiltIn::NumSubgroups =>
                                 Some(atrium_spv_ir::BuiltinKind::NumSubgroups),
+                            SpvBuiltIn::LaunchIdKHR =>
+                                Some(atrium_spv_ir::BuiltinKind::LaunchId),
+                            SpvBuiltIn::LaunchSizeKHR =>
+                                Some(atrium_spv_ir::BuiltinKind::LaunchSize),
+                            SpvBuiltIn::WorldRayOriginKHR =>
+                                Some(atrium_spv_ir::BuiltinKind::WorldRayOrigin),
+                            SpvBuiltIn::WorldRayDirectionKHR =>
+                                Some(atrium_spv_ir::BuiltinKind::WorldRayDirection),
+                            SpvBuiltIn::ObjectRayOriginKHR =>
+                                Some(atrium_spv_ir::BuiltinKind::ObjectRayOrigin),
+                            SpvBuiltIn::ObjectRayDirectionKHR =>
+                                Some(atrium_spv_ir::BuiltinKind::ObjectRayDirection),
+                            SpvBuiltIn::RayTminKHR =>
+                                Some(atrium_spv_ir::BuiltinKind::RayTmin),
+                            SpvBuiltIn::RayTmaxKHR =>
+                                Some(atrium_spv_ir::BuiltinKind::RayTmax),
+                            SpvBuiltIn::InstanceCustomIndexKHR =>
+                                Some(atrium_spv_ir::BuiltinKind::InstanceCustomIndex),
+                            SpvBuiltIn::InstanceId =>
+                                Some(atrium_spv_ir::BuiltinKind::InstanceId),
+                            SpvBuiltIn::HitKindKHR =>
+                                Some(atrium_spv_ir::BuiltinKind::HitKind),
+                            SpvBuiltIn::IncomingRayFlagsKHR =>
+                                Some(atrium_spv_ir::BuiltinKind::IncomingRayFlags),
+                            SpvBuiltIn::RayGeometryIndexKHR =>
+                                Some(atrium_spv_ir::BuiltinKind::RayGeometryIndex),
                             // Remaining builtins (e.g. Position, the VS
                             // output) flow through the varying / output
                             // paths; skip.
@@ -559,16 +585,25 @@ impl InterfaceContext {
                 SpvStorageClass::Workgroup => {
                     // Each Workgroup variable consumes its
                     // type's byte size in a per-workgroup
-                    // scratch buffer.  `aggregate_type_size`
+                    // scratch buffer.  `aggregate_type_size_checked`
                     // handles scalars, vectors, arrays,
                     // matrices and structs.  Offsets are
                     // assigned in declaration order, each var
-                    // aligned to min(size,16).max(4).
-                    let size = aggregate_type_size(module, types, *pointee_id);
-                    let align = size.min(16).max(4);
-                    let aligned = (ctx.workgroup_size + align - 1) & !(align - 1);
+                    // aligned to min(size,16).max(4).next_power_of_two().
+                    let size = aggregate_type_size_checked(module, types, *pointee_id)?;
+                    let align = size.min(16).max(4).next_power_of_two();
+                    let aligned = ctx
+                        .workgroup_size
+                        .checked_next_multiple_of(align)
+                        .ok_or_else(|| FrontendError::Unsupported(
+                            "workgroup storage offset overflow".into(),
+                        ))?;
                     ctx.workgroup_var_offset.insert(*var_id, aligned);
-                    ctx.workgroup_size = aligned + size;
+                    ctx.workgroup_size = aligned
+                        .checked_add(size)
+                        .ok_or_else(|| FrontendError::Unsupported(
+                            "workgroup storage size overflow".into(),
+                        ))?;
                 }
                 SpvStorageClass::Output => {
                     if let Some(d) = deco {
@@ -718,63 +753,97 @@ fn constant_u32_value(module: &Module, id: Word) -> Option<u32> {
     None
 }
 
+const MAX_AGGREGATE_TYPE_DEPTH: u32 = 32;
+
+pub(crate) fn aggregate_type_size_checked(
+    module: &Module,
+    types: &TypeContext,
+    type_id: Word,
+) -> Result<u32, FrontendError> {
+    let mut visiting = Vec::new();
+    aggregate_type_size_inner(module, types, type_id, &mut visiting, 0)
+}
+
+fn aggregate_type_size_inner(
+    module: &Module,
+    types: &TypeContext,
+    type_id: Word,
+    visiting: &mut Vec<Word>,
+    depth: u32,
+) -> Result<u32, FrontendError> {
+    if depth >= MAX_AGGREGATE_TYPE_DEPTH || visiting.contains(&type_id) {
+        return Err(FrontendError::Malformed(format!(
+            "cyclic or excessively nested aggregate type {type_id}"
+        )));
+    }
+    // Scalar / vector fast path.
+    let leaf = ir_type_size_bytes_for(&types.types, type_id);
+    if leaf > 0 { return Ok(leaf); }
+    visiting.push(type_id);
+    let res = (|| {
+        // Aggregate: consult the raw OpType* instruction.
+        let raw = match types.get_raw(type_id) { Ok(r) => r, Err(_) => return Ok(0) };
+        match raw.class.opcode {
+            SpvOp::TypeArray => {
+                // operands: [element_type_id, length_const_id]
+                let elem = match raw.operands.first() {
+                    Some(Operand::IdRef(id)) => *id,
+                    _ => return Ok(0),
+                };
+                let len_id = match raw.operands.get(1) {
+                    Some(Operand::IdRef(id)) => *id,
+                    _ => return Ok(0),
+                };
+                let count = constant_u32_value(module, len_id).unwrap_or(0);
+                let elem_sz = aggregate_type_size_inner(module, types, elem, visiting, depth + 1)?;
+                elem_sz.checked_mul(count).ok_or_else(|| {
+                    FrontendError::Unsupported("aggregate array size overflow".into())
+                })
+            }
+            SpvOp::TypeMatrix => {
+                // operands: [column_type_id, column_count]
+                let col = match raw.operands.first() {
+                    Some(Operand::IdRef(id)) => *id,
+                    _ => return Ok(0),
+                };
+                let count = match raw.operands.get(1) {
+                    Some(Operand::LiteralBit32(c)) => *c,
+                    _ => return Ok(0),
+                };
+                let col_sz = aggregate_type_size_inner(module, types, col, visiting, depth + 1)?;
+                col_sz.checked_mul(count).ok_or_else(|| {
+                    FrontendError::Unsupported("aggregate matrix size overflow".into())
+                })
+            }
+            SpvOp::TypeStruct => {
+                let mut total = 0u32;
+                for op in &raw.operands {
+                    if let Operand::IdRef(member_ty) = op {
+                        let msz = aggregate_type_size_inner(module, types, *member_ty, visiting, depth + 1)?;
+                        total = total.checked_add(msz).ok_or_else(|| {
+                            FrontendError::Unsupported("aggregate struct size overflow".into())
+                        })?;
+                    }
+                }
+                Ok(total)
+            }
+            _ => Ok(0),
+        }
+    })();
+    visiting.pop();
+    res
+}
+
 /// Recursively compute the byte size of an arbitrary SPIR-V
-/// type for workgroup-storage layout.  Handles scalars and
-/// vectors (via [`ir_type_size_bytes_for`]) plus aggregates:
-///   - `OpTypeArray`: element_size × constant length,
-///   - `OpTypeMatrix`: column_size × column count,
-///   - `OpTypeStruct`: sum of member sizes (packed; matches
-///     the workgroup buffer's no-padding layout).
-/// Returns 0 for `OpTypeRuntimeArray` (unsized -- not valid
-/// in Workgroup storage) and anything unrecognised.
+/// type for workgroup-storage layout.  Returns 0 on unsized / cyclic /
+/// overflowing types.
+#[allow(dead_code)]
 pub(crate) fn aggregate_type_size(
     module: &Module,
     types: &TypeContext,
     type_id: Word,
 ) -> u32 {
-    // Scalar / vector fast path.
-    let leaf = ir_type_size_bytes_for(&types.types, type_id);
-    if leaf > 0 { return leaf; }
-    // Aggregate: consult the raw OpType* instruction.
-    let raw = match types.get_raw(type_id) { Ok(r) => r, Err(_) => return 0 };
-    match raw.class.opcode {
-        SpvOp::TypeArray => {
-            // operands: [element_type_id, length_const_id]
-            let elem = match raw.operands.first() {
-                Some(Operand::IdRef(id)) => *id,
-                _ => return 0,
-            };
-            let len_id = match raw.operands.get(1) {
-                Some(Operand::IdRef(id)) => *id,
-                _ => return 0,
-            };
-            let count = constant_u32_value(module, len_id).unwrap_or(0);
-            aggregate_type_size(module, types, elem).saturating_mul(count)
-        }
-        SpvOp::TypeMatrix => {
-            // operands: [column_type_id, column_count]
-            let col = match raw.operands.first() {
-                Some(Operand::IdRef(id)) => *id,
-                _ => return 0,
-            };
-            let count = match raw.operands.get(1) {
-                Some(Operand::LiteralBit32(c)) => *c,
-                _ => return 0,
-            };
-            aggregate_type_size(module, types, col).saturating_mul(count)
-        }
-        SpvOp::TypeStruct => {
-            let mut total = 0u32;
-            for op in &raw.operands {
-                if let Operand::IdRef(member_ty) = op {
-                    total = total.saturating_add(
-                        aggregate_type_size(module, types, *member_ty));
-                }
-            }
-            total
-        }
-        _ => 0,
-    }
+    aggregate_type_size_checked(module, types, type_id).unwrap_or(0)
 }
 
 /// Canonical byte offsets of the stage built-ins inside an output
@@ -835,6 +904,12 @@ fn translate_stage(m: ExecutionModel) -> Result<ShaderStage, FrontendError> {
         ExecutionModel::Vertex   => Ok(ShaderStage::Vertex),
         ExecutionModel::Fragment => Ok(ShaderStage::Fragment),
         ExecutionModel::GLCompute => Ok(ShaderStage::Compute),
+        ExecutionModel::RayGenerationKHR => Ok(ShaderStage::RayGeneration),
+        ExecutionModel::ClosestHitKHR => Ok(ShaderStage::ClosestHit),
+        ExecutionModel::MissKHR => Ok(ShaderStage::Miss),
+        ExecutionModel::AnyHitKHR => Ok(ShaderStage::AnyHit),
+        ExecutionModel::IntersectionKHR => Ok(ShaderStage::Intersection),
+        ExecutionModel::CallableKHR => Ok(ShaderStage::Callable),
         other => Err(FrontendError::Unsupported(format!(
             "execution model {other:?} not supported",
         ))),

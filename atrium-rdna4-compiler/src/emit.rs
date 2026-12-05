@@ -36,6 +36,12 @@ struct E<'a> {
     /// Outstanding LDS ops in issue order (returned registers; empty for
     /// stores). DSCNT counts them all and LDS returns in order.
     ds: VecDeque<Vec<u16>>,
+    /// Outstanding sample ops in issue order (SAMPLECNT).
+    samples: VecDeque<Vec<u16>>,
+    /// Outstanding BVH intersection ops in issue order (BVHCNT).
+    bvh: VecDeque<Vec<u16>>,
+    /// True if an unwaited VMEM store was issued (STORECNT).
+    has_store: bool,
     valu_wrote_s: HashSet<u16>,
     valu_read_s: HashSet<u16>,
     trans: HashSet<u16>,
@@ -85,6 +91,16 @@ impl<'a> E<'a> {
             self.a.sopp("S_WAIT_DSCNT", left as u16);
             self.ds.drain(..=i);
         }
+        if let Some(i) = self.samples.iter().rposition(|l| l.iter().any(|r| regs.contains(r))) {
+            let left = self.samples.len() - 1 - i;
+            self.a.sopp("S_WAIT_SAMPLECNT", left as u16);
+            self.samples.drain(..=i);
+        }
+        if let Some(i) = self.bvh.iter().rposition(|l| l.iter().any(|r| regs.contains(r))) {
+            let left = self.bvh.len() - 1 - i;
+            self.a.sopp("S_WAIT_BVHCNT", left as u16);
+            self.bvh.drain(..=i);
+        }
     }
 
     /// Wait for every SMEM load if any of `regs` is one of its destinations.
@@ -103,6 +119,18 @@ impl<'a> E<'a> {
         if !self.loads.is_empty() {
             self.a.sopp("S_WAIT_LOADCNT", 0);
             self.loads.clear();
+        }
+        if !self.samples.is_empty() {
+            self.a.sopp("S_WAIT_SAMPLECNT", 0);
+            self.samples.clear();
+        }
+        if !self.bvh.is_empty() {
+            self.a.sopp("S_WAIT_BVHCNT", 0);
+            self.bvh.clear();
+        }
+        if self.has_store {
+            self.a.sopp("S_WAIT_STORECNT", 0);
+            self.has_store = false;
         }
         self.drain_ds();
     }
@@ -288,6 +316,8 @@ impl<'a> E<'a> {
                 self.a.emit(name, "ENC_VGLOBAL", &f);
                 if !dregs.is_empty() {
                     self.loads.push_back(dregs);
+                } else if vdst.is_none() {
+                    self.has_store = true;
                 }
             }
             MI::Smem { name, sdst, sbase, soff, ioff } => {
@@ -322,15 +352,22 @@ impl<'a> E<'a> {
                 self.smem.extend(d..d + n);
             }
             MI::Ds { name, vdst, addr, data, data1, off } => {
-                let w: u16 = if name.ends_with("B128") { 4 } else if name.ends_with("B64") { 2 } else { 1 };
+                let (dw, d0w, d1w): (u16, u16, u16) = if *name == "DS_BVH_STACK_PUSH8_POP1_RTN_B32" {
+                    (1, 1, 8)
+                } else if *name == "DS_BVH_STACK_PUSH4_POP1_RTN_B32" {
+                    (1, 1, 4)
+                } else {
+                    let w = if name.ends_with("B128") { 4 } else if name.ends_with("B64") { 2 } else { 1 };
+                    (w, w, w)
+                };
                 let mut touch = self.regs(*addr, 1);
                 if let Some(x) = data {
-                    touch.extend(self.regs(*x, w));
+                    touch.extend(self.regs(*x, d0w));
                 }
                 if let Some(x) = data1 {
-                    touch.extend(self.regs(*x, w));
+                    touch.extend(self.regs(*x, d1w));
                 }
-                let dregs = vdst.map(|x| self.regs(x, w)).unwrap_or_default();
+                let dregs = vdst.map(|x| self.regs(x, dw)).unwrap_or_default();
                 touch.extend(dregs.iter().copied());
                 self.wait_for(&touch);
                 let mut f: Vec<(&str, u64)> = vec![
@@ -378,8 +415,12 @@ impl<'a> E<'a> {
                 }
             }
             MI::Barrier => {
-                // LDS writes before the barrier are visible after it.
+                // LDS and global/memory writes before the barrier are visible after it.
                 self.drain_ds();
+                if self.has_store {
+                    self.a.sopp("S_WAIT_STORECNT", 0);
+                    self.has_store = false;
+                }
                 self.a.emit("S_BARRIER_SIGNAL", "ENC_SOP1", &[("SSRC0", 193), ("SDST", 0)]); // -1: the workgroup barrier
                 self.a.sopp("S_BARRIER_WAIT", 0xffff);
             }
@@ -454,7 +495,8 @@ impl<'a> E<'a> {
                 ]);
             }
             MI::MovDpp { vdst, src, ctrl } => {
-                let regs = self.regs(*src, 1);
+                let mut regs = self.regs(*src, 1);
+                regs.extend(self.regs(*vdst, 1));
                 self.wait_for(&regs);
                 self.flush_alu();
                 self.a.emit_cond("V_MOV_B32", "VOP1_VOP_DPP16", "has_dpp16", &[
@@ -465,6 +507,88 @@ impl<'a> E<'a> {
                     ("ROW_MASK", 0xf),
                     ("BANK_MASK", 0xf),
                 ]);
+            }
+            MI::Image { name, vdst, vaddr, rsrc, data, dim, dmask, r128, addr_count } => {
+                let dw = if *name == "IMAGE_BVH8_INTERSECT_RAY" {
+                    10u16
+                } else {
+                    (*dmask).count_ones().clamp(1, 4) as u16
+                };
+                let mut touch = self.regs(*vaddr, *addr_count as u16);
+                if let Some(x) = data {
+                    touch.extend(self.regs(*x, dw));
+                }
+                let dregs = vdst.map(|x| self.regs(x, dw)).unwrap_or_default();
+                touch.extend(dregs.iter().copied());
+                self.wait_for(&touch);
+                let rsrc_words = if *r128 { 4 } else { 8 };
+                let rs = self.code(*rsrc);
+                debug_assert_eq!(rs % 4, 0);
+                let kregs: Vec<u16> = (rs..rs + rsrc_words).collect();
+                self.wait_k(&kregs);
+                self.sgpr_reads(&kregs);
+                let va_base = self.code(*vaddr) - 256;
+                let vdata = vdst.or(*data).map(|x| (self.code(x) - 256) as u64).unwrap_or(0);
+                let mut f: Vec<(&str, u64)> = vec![
+                    ("VDATA", vdata),
+                    ("RSRC", rs as u64),
+                    ("DIM", *dim as u64),
+                    ("DMASK", *dmask as u64),
+                    ("R128", u64::from(*r128)),
+                ];
+                let vaddr_names = ["VADDR0", "VADDR1", "VADDR2", "VADDR3", "VADDR4"];
+                let offsets: &[u16] = if *name == "IMAGE_BVH8_INTERSECT_RAY" {
+                    &[0, 2, 4, 7, 10]
+                } else {
+                    &[0, 1, 2, 3, 4]
+                };
+                let n_vaddr = if *name == "IMAGE_BVH8_INTERSECT_RAY" {
+                    5
+                } else {
+                    (*addr_count as usize).min(5)
+                };
+                for (field, &off) in vaddr_names.iter().zip(offsets.iter()).take(n_vaddr) {
+                    f.push((*field, (va_base + off) as u64));
+                }
+                self.a.emit(name, "ENC_VIMAGE", &f);
+                if *name == "IMAGE_BVH8_INTERSECT_RAY" {
+                    self.bvh.push_back(dregs);
+                } else if vdst.is_some() {
+                    self.loads.push_back(dregs);
+                } else {
+                    self.has_store = true;
+                }
+            }
+            MI::Sample { name, vdst, vaddr, rsrc, samp, dim, dmask, unorm, addr_count } => {
+                let dw = (*dmask).count_ones().clamp(1, 4) as u16;
+                let mut touch = self.regs(*vaddr, *addr_count as u16);
+                let dregs = self.regs(*vdst, dw);
+                touch.extend(dregs.iter().copied());
+                self.wait_for(&touch);
+                let rs = self.code(*rsrc);
+                let sp = self.code(*samp);
+                debug_assert_eq!(rs % 4, 0);
+                debug_assert_eq!(sp % 4, 0);
+                let mut kregs: Vec<u16> = (rs..rs + 8).collect();
+                kregs.extend(sp..sp + 4);
+                self.wait_k(&kregs);
+                self.sgpr_reads(&kregs);
+                let va_base = self.code(*vaddr) - 256;
+                let mut f: Vec<(&str, u64)> = vec![
+                    ("VDATA", (self.code(*vdst) - 256) as u64),
+                    ("RSRC", rs as u64),
+                    ("SAMP", sp as u64),
+                    ("DIM", *dim as u64),
+                    ("DMASK", *dmask as u64),
+                    ("UNORM", u64::from(*unorm)),
+                    ("R128", 0),
+                ];
+                let vaddr_names = ["VADDR0", "VADDR1", "VADDR2", "VADDR3"];
+                for (i, field) in vaddr_names.iter().enumerate().take((*addr_count as usize).min(4)) {
+                    f.push((*field, (va_base + i as u16) as u64));
+                }
+                self.a.emit(name, "ENC_VSAMPLE", &f);
+                self.samples.push_back(dregs);
             }
             MI::Sopp { name, imm } => {
                 self.drain();
@@ -484,6 +608,9 @@ pub fn emit(mi: &[MI], vregs: &[VRegInfo], asg: &Assignment) -> Vec<u32> {
         vregs,
         loads: VecDeque::new(),
         ds: VecDeque::new(),
+        samples: VecDeque::new(),
+        bvh: VecDeque::new(),
+        has_store: false,
         valu_wrote_s: HashSet::new(),
         valu_read_s: HashSet::new(),
         trans: HashSet::new(),

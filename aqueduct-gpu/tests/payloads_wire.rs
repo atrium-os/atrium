@@ -120,6 +120,8 @@ fn sampler_create_roundtrip() {
         max_anisotropy: 16.0,
         min_lod: 0.0,
         max_lod: 1000.0,
+        compare_enable: 0,
+        compare_op: 0,
     };
     let r: SamplerCreatePayload = roundtrip(&p);
     assert_eq!(r.max_anisotropy, 16.0);
@@ -298,4 +300,92 @@ fn async_events_roundtrip() {
     };
     let ble_back: BundleLoadErrEvent = roundtrip(&ble);
     assert_eq!(ble_back.bundle_local_id, 0x42);
+}
+
+#[test]
+fn bda_and_rt_payloads_roundtrip() {
+    let bda = BufferDeviceAddressPayload {
+        buffer_id: ResourceId::new(IdNamespace::IcdRuntime, 0x44),
+    };
+    assert_eq!(roundtrip(&bda), bda);
+    let bda_resp = BufferDeviceAddressResponse { address: 0x1000_2000_3000 };
+    assert_eq!(roundtrip(&bda_resp), bda_resp);
+
+    let as_create = AsCreatePayload {
+        as_id: ResourceId::new(IdNamespace::IcdRuntime, 0x50),
+        buffer_id: ResourceId::new(IdNamespace::IcdRuntime, 0x44),
+        offset: 256,
+        size: 8192,
+        kind: AccelerationStructureKind::BottomLevel,
+        create_flags: 0,
+    };
+    assert_eq!(roundtrip(&as_create), as_create);
+    let as_create_resp = AsCreateResponse {
+        as_id: as_create.as_id,
+        device_address: 0x2000_0000_0100,
+    };
+    assert_eq!(roundtrip(&as_create_resp), as_create_resp);
+    let as_destroy = AsDestroyPayload { as_id: as_create.as_id };
+    assert_eq!(roundtrip(&as_destroy), as_destroy);
+
+    let as_sizes = AsBuildSizesPayload {
+        kind: AccelerationStructureKind::TopLevel,
+        build_flags: 0x04,
+        build_type: 1,
+        geometries: vec![AsBuildGeometryDesc {
+            geometry_type: 2,
+            flags: 1,
+            max_primitive_count: 16,
+            max_vertex: 0,
+            vertex_format: 0,
+            index_type: 1_000_165_000,
+        }],
+    };
+    assert_eq!(roundtrip(&as_sizes), as_sizes);
+    let as_sizes_resp = AsBuildSizesResponse {
+        acceleration_structure_size: 16384,
+        update_scratch_size: 4096,
+        build_scratch_size: 8192,
+    };
+    assert_eq!(roundtrip(&as_sizes_resp), as_sizes_resp);
+
+    let rt_pipe = RtPipelineCreatePayload {
+        pipeline_id: ResourceId::new(IdNamespace::IcdRuntime, 0x60),
+        flags: 0,
+        stages: vec![RtShaderStageDesc {
+            stage: 0x100,
+            shader_id: ResourceId::new(IdNamespace::IcdRuntime, 0x61),
+            entry_point: "main".to_string(),
+            spec_overrides: vec![(0, 42)],
+        }],
+        groups: vec![RtShaderGroupDesc {
+            group_type: 0,
+            general_shader: 0,
+            closest_hit_shader: u32::MAX,
+            any_hit_shader: u32::MAX,
+            intersection_shader: u32::MAX,
+        }],
+        max_ray_recursion_depth: 4,
+        state_blob: vec![1, 2, 3],
+    };
+    assert_eq!(roundtrip(&rt_pipe), rt_pipe);
+    let rt_pipe_resp = RtPipelineCreateResponse {
+        pipeline_id: rt_pipe.pipeline_id,
+        ok: true,
+        diagnostic: None,
+    };
+    assert_eq!(roundtrip(&rt_pipe_resp), rt_pipe_resp);
+
+    let handles_req = RtShaderGroupHandlesPayload {
+        pipeline_id: rt_pipe.pipeline_id,
+        first_group: 0,
+        group_count: 2,
+    };
+    assert_eq!(roundtrip(&handles_req), handles_req);
+    let handles_resp = RtShaderGroupHandlesResponse {
+        handles: vec![0xAB; 64],
+        handle_size: 32,
+        diagnostic: None,
+    };
+    assert_eq!(roundtrip(&handles_resp), handles_resp);
 }

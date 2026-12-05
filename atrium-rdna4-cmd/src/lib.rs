@@ -4,13 +4,11 @@
 //! that the R9700 oracle runner submits through the stock amdgpu driver).
 //! Register offsets and fields come from `regs.rs`, generated from Linux's
 //! MIT-licensed GFX12 headers (`spec/`). This crate never hard-codes an offset.
-//!
-//! Scope today: PM4 type-3 packets, a single compute dispatch, and GPU
-//! timestamps.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod descriptors;
 pub mod graphics;
 pub mod regs;
 use regs::Reg;
@@ -27,10 +25,30 @@ pub const SH_REG_START: u32 = 0x2c00;
 pub mod op {
     /// No-op / padding.
     pub const NOP: u32 = 0x10;
+    /// Set indirect buffer or shader base address (`BASE_INDEX`, `va_lo`, `va_hi`).
+    pub const SET_BASE: u32 = 0x11;
     /// Launch a compute grid.
     pub const DISPATCH_DIRECT: u32 = 0x15;
-    /// Write SH registers.
-    pub const SET_SH_REG: u32 = 0x76;
+    /// Launch a compute grid with dimensions read from GPU memory.
+    pub const DISPATCH_INDIRECT: u32 = 0x16;
+    /// Set index buffer element count bound for indirect indexed draws.
+    pub const INDEX_BUFFER_SIZE: u32 = 0x13;
+    /// Non-indexed indirect draw.
+    pub const DRAW_INDIRECT: u32 = 0x24;
+    /// Indexed indirect draw.
+    pub const DRAW_INDEX_INDIRECT: u32 = 0x25;
+    /// Set index buffer GPU VA for indirect indexed draws.
+    pub const INDEX_BASE: u32 = 0x26;
+    /// Indexed draw with explicit index buffer VA.
+    pub const DRAW_INDEX_2: u32 = 0x27;
+    /// Set context shadowing / loading control.
+    pub const CONTEXT_CONTROL: u32 = 0x28;
+    /// Set index buffer element size (`VGT_INDEX_16` / `VGT_INDEX_32`).
+    pub const INDEX_TYPE: u32 = 0x2a;
+    /// Non-indexed draw with hardware-generated sequential indices.
+    pub const DRAW_INDEX_AUTO: u32 = 0x2d;
+    /// Set instance count for subsequent draw packets.
+    pub const NUM_INSTANCES: u32 = 0x2f;
     /// A pipeline event without a memory write.
     pub const EVENT_WRITE: u32 = 0x46;
     /// End-of-pipe event with a memory write.
@@ -39,6 +57,16 @@ pub mod op {
     pub const DMA_DATA: u32 = 0x50;
     /// Wait for and invalidate / write back caches.
     pub const ACQUIRE_MEM: u32 = 0x58;
+    /// Write context registers (`0x28000` base).
+    pub const SET_CONTEXT_REG: u32 = 0x69;
+    /// Write SH registers (`0x0b000` / `0x2c00` dword base).
+    pub const SET_SH_REG: u32 = 0x76;
+    /// Write user-config registers (`0x30000` base).
+    pub const SET_UCONFIG_REG: u32 = 0x79;
+    /// Write indexed user-config registers.
+    pub const SET_UCONFIG_REG_INDEX: u32 = 0x7a;
+    /// Write indexed SH registers (e.g. CU masks).
+    pub const SET_SH_REG_INDEX: u32 = 0x9b;
 }
 
 /// Absolute dword address of a GC register.
@@ -59,6 +87,11 @@ impl Blob {
     /// A blob for a compute queue (sets the PM4 shader-type bit).
     pub fn compute() -> Self {
         Blob { dw: Vec::new(), compute: true }
+    }
+
+    /// True if this blob targets a compute queue (sets PM4 shader-type bit 1).
+    pub fn is_compute(&self) -> bool {
+        self.compute
     }
 
     /// Type-3 header for `opcode` with `body` dwords following.
@@ -271,9 +304,17 @@ pub const SCRATCH_WAVE_UNIT: u32 = 256;
 pub const MAX_SCRATCH_WAVES_PER_SE: u32 = 512;
 
 impl Scratch {
+    /// Checked bytes per wave for `dwords_per_lane` of scratch at `lanes` per wave.
+    pub fn try_wave_bytes(dwords_per_lane: u32, lanes: u32) -> Result<u32, &'static str> {
+        dwords_per_lane
+            .checked_mul(4)
+            .and_then(|b| b.checked_mul(lanes))
+            .and_then(|b| b.checked_next_multiple_of(SCRATCH_WAVE_UNIT))
+            .ok_or("scratch wave_bytes overflow")
+    }
     /// Bytes per wave for `dwords_per_lane` of scratch at `lanes` per wave.
     pub fn wave_bytes(dwords_per_lane: u32, lanes: u32) -> u32 {
-        (dwords_per_lane * 4 * lanes).next_multiple_of(SCRATCH_WAVE_UNIT)
+        Self::try_wave_bytes(dwords_per_lane, lanes).expect("scratch wave_bytes overflow")
     }
     /// Ring size in bytes.
     pub fn bytes(&self) -> u64 {
@@ -285,33 +326,56 @@ impl Scratch {
 /// (2026-11-04): 512, not the 1 KiB LDS block of the ISA guide §3.3.5.
 pub const LDS_SIZE_UNIT: u32 = 512;
 
-/// Append the state and launch for `d` to `b`.
-pub fn emit_dispatch(b: &mut Blob, d: &Dispatch) {
-    emit_dispatch_at(b, d, [0; 3]);
+/// GPU virtual address ceiling (48-bit VA space).
+const VA_LIMIT: u64 = 1 << 48;
+
+/// Everything an indirect compute dispatch needs (group counts read from GPU memory).
+///
+/// The buffer at `indirect_va` must contain three `u32` values `[groups_x, groups_y, groups_z]`.
+#[derive(Debug, Clone)]
+pub struct IndirectDispatch {
+    /// GPU VA of the shader; must be 256-byte aligned.
+    pub shader_va: u64,
+    /// VGPRs used per thread.
+    pub vgprs: u32,
+    /// User SGPR values (s0..), at most 16.
+    pub user_sgprs: Vec<u32>,
+    /// Threads per workgroup.
+    pub threads: [u32; 3],
+    /// 4-byte aligned GPU VA of `[groups_x, groups_y, groups_z]` in device memory.
+    pub indirect_va: u64,
+    /// Wave32 (true) or wave64.
+    pub wave32: bool,
+    /// Workgroup-shared memory (LDS) per workgroup, in bytes.
+    pub lds_bytes: u32,
+    /// Scratch (register spill) memory, if the shader needs any.
+    pub scratch: Option<Scratch>,
 }
 
-/// Like [`emit_dispatch`], with the workgroup ids starting at `start`
-/// (COMPUTE_START_X/Y/Z, FORCE_START_AT_000 clear): `d.groups` workgroups
-/// with ids `start .. start + groups`. Lets a kernel run on a sub-rectangle
-/// of its grid without knowing it.
-///
-/// DISPATCH_DIRECT's dimensions are the end ids (exclusive), not counts, when
-/// the start is nonzero: R9700 atrium18 (2026-11-04) ran a start-X 2, 6-group
-/// dispatch sent as dim 6 and got only groups 2..5. So the packet carries
-/// `start + groups`.
-pub fn emit_dispatch_at(b: &mut Blob, d: &Dispatch, start: [u32; 3]) {
+fn emit_compute_state(
+    b: &mut Blob,
+    shader_va: u64,
+    vgprs: u32,
+    user_sgprs: &[u32],
+    threads: [u32; 3],
+    start: [u32; 3],
+    wave32: bool,
+    lds_bytes: u32,
+    scratch: Option<Scratch>,
+) {
     use regs::*;
-    assert_eq!(d.shader_va & 0xff, 0, "shader VA must be 256-byte aligned");
-    assert!(d.user_sgprs.len() <= 16);
-    let granule = if d.wave32 { 8 } else { 4 };
-    let vgpr_field = (d.vgprs.max(1) + granule - 1) / granule - 1;
+    assert_eq!(shader_va & 0xff, 0, "shader VA must be 256-byte aligned");
+    assert!(user_sgprs.len() <= 16);
+    assert!(lds_bytes <= 64 * 1024, "LDS is 64 KiB per workgroup");
+    let granule = if wave32 { 8 } else { 4 };
+    let vgpr_field = (vgprs.max(1) + granule - 1) / granule - 1;
     let rsrc1 = (vgpr_field << compute_pgm_rsrc1::VGPRS_SHIFT)
         // FLOAT_MODE: round to nearest even; denormals preserved for f32 (0x30)
         // and f16/f64 (0xc0). GIR and its interpreter are IEEE with denormals,
         // and the exact f32 division sequence needs them on.
         | (0xf0 << compute_pgm_rsrc1::FLOAT_MODE_SHIFT)
         | (1 << compute_pgm_rsrc1::MEM_ORDERED_SHIFT);
-    let rsrc2 = ((d.user_sgprs.len() as u32) << compute_pgm_rsrc2::USER_SGPR_SHIFT)
+    let rsrc2 = ((user_sgprs.len() as u32) << compute_pgm_rsrc2::USER_SGPR_SHIFT)
         // Local id packed in v0 (X 9:0, Y 19:10, Z 29:20). TIDIG_COMP_CNT = 2
         // makes the SPI write all three; at 0, Y and Z read as 0 (R9700,
         // atrium13: an 8x8 workgroup wrote only its first row).
@@ -321,14 +385,13 @@ pub fn emit_dispatch_at(b: &mut Blob, d: &Dispatch, start: [u32; 3]) {
         | compute_pgm_rsrc2::TGID_X_EN_MASK
         | compute_pgm_rsrc2::TGID_Y_EN_MASK
         | compute_pgm_rsrc2::TGID_Z_EN_MASK
-        | (d.lds_bytes.div_ceil(LDS_SIZE_UNIT) << compute_pgm_rsrc2::LDS_SIZE_SHIFT)
-        | if d.scratch.is_some() { compute_pgm_rsrc2::SCRATCH_EN_MASK } else { 0 };
-    assert!(d.lds_bytes <= 64 * 1024, "LDS is 64 KiB per workgroup");
-    b.set_sh(COMPUTE_PGM_LO, &[(d.shader_va >> 8) as u32, (d.shader_va >> 40) as u32]);
+        | (lds_bytes.div_ceil(LDS_SIZE_UNIT) << compute_pgm_rsrc2::LDS_SIZE_SHIFT)
+        | if scratch.is_some() { compute_pgm_rsrc2::SCRATCH_EN_MASK } else { 0 };
+    b.set_sh(COMPUTE_PGM_LO, &[(shader_va >> 8) as u32, (shader_va >> 40) as u32]);
     b.set_sh(COMPUTE_PGM_RSRC1, &[rsrc1, rsrc2]);
     b.set_sh(COMPUTE_PGM_RSRC3, &[0]);
     b.set_sh(COMPUTE_RESOURCE_LIMITS, &[0]);
-    match d.scratch {
+    match scratch {
         Some(s) => {
             assert_eq!(s.va & 0xff, 0, "scratch VA must be 256-byte aligned");
             assert_eq!(s.wave_bytes % SCRATCH_WAVE_UNIT, 0);
@@ -348,13 +411,117 @@ pub fn emit_dispatch_at(b: &mut Blob, d: &Dispatch, start: [u32; 3]) {
         b.set_sh(se, &[0xffff_ffff]);
     }
     b.set_sh(COMPUTE_START_X, &start);
-    b.set_sh(COMPUTE_NUM_THREAD_X, &d.threads);
-    if !d.user_sgprs.is_empty() {
-        b.set_sh(COMPUTE_USER_DATA_0, &d.user_sgprs);
+    b.set_sh(COMPUTE_NUM_THREAD_X, &threads);
+    if !user_sgprs.is_empty() {
+        b.set_sh(COMPUTE_USER_DATA_0, user_sgprs);
     }
+}
+
+/// Append the state and launch for `d` to `b`.
+pub fn emit_dispatch(b: &mut Blob, d: &Dispatch) {
+    emit_dispatch_at(b, d, [0; 3]);
+}
+
+/// Like [`emit_dispatch`], with the workgroup ids starting at `start`
+/// (COMPUTE_START_X/Y/Z, FORCE_START_AT_000 clear): `d.groups` workgroups
+/// with ids `start .. start + groups`. Lets a kernel run on a sub-rectangle
+/// of its grid without knowing it.
+///
+/// DISPATCH_DIRECT's dimensions are the end ids (exclusive), not counts, when
+/// the start is nonzero: R9700 atrium18 (2026-11-04) ran a start-X 2, 6-group
+/// dispatch sent as dim 6 and got only groups 2..5. So the packet carries
+/// `start + groups`.
+pub fn emit_dispatch_at(b: &mut Blob, d: &Dispatch, start: [u32; 3]) {
+    use regs::compute_dispatch_initiator;
+    let end: [u32; 3] = std::array::from_fn(|i| {
+        start[i]
+            .checked_add(d.groups[i])
+            .expect("dispatch workgroup end id overflow")
+    });
+    emit_compute_state(
+        b,
+        d.shader_va,
+        d.vgprs,
+        &d.user_sgprs,
+        d.threads,
+        start,
+        d.wave32,
+        d.lds_bytes,
+        d.scratch,
+    );
     let initiator = (1 << compute_dispatch_initiator::COMPUTE_SHADER_EN_SHIFT)
         | if start == [0; 3] { 1 << compute_dispatch_initiator::FORCE_START_AT_000_SHIFT } else { 0 }
         | if d.wave32 { 1 << compute_dispatch_initiator::CS_W32_EN_SHIFT } else { 0 };
-    let end: [u32; 3] = std::array::from_fn(|i| start[i] + d.groups[i]);
     b.packet(op::DISPATCH_DIRECT, &[end[0], end[1], end[2], initiator]);
+}
+
+/// Append state and an indirect compute dispatch (`DISPATCH_INDIRECT`) to `b`.
+///
+/// Validates `shader_va`, `indirect_va`, `vgprs`, `threads`, `user_sgprs`,
+/// `lds_bytes`, and `scratch` before emitting any packets.
+pub fn dispatch_indirect(b: &mut Blob, d: &IndirectDispatch) -> Result<(), &'static str> {
+    use regs::compute_dispatch_initiator;
+    if d.shader_va == 0
+        || d.shader_va & 0xff != 0
+        || d.shader_va.checked_add(256).is_none_or(|e| e > VA_LIMIT)
+    {
+        return Err("invalid compute shader VA");
+    }
+    if d.indirect_va == 0
+        || d.indirect_va & 3 != 0
+        || d.indirect_va.checked_add(12).is_none_or(|e| e > VA_LIMIT)
+    {
+        return Err("invalid indirect dispatch buffer VA");
+    }
+    if !(1..=256).contains(&d.vgprs) {
+        return Err("invalid compute VGPR count");
+    }
+    if d.user_sgprs.len() > 16 {
+        return Err("compute user_sgprs exceed 16");
+    }
+    if d.threads.contains(&0) {
+        return Err("compute thread count must be non-zero");
+    }
+    if d.lds_bytes > 64 * 1024 {
+        return Err("LDS exceeds 64 KiB per workgroup");
+    }
+    if let Some(s) = d.scratch {
+        if s.va == 0
+            || s.va & 0xff != 0
+            || s.wave_bytes == 0
+            || s.wave_bytes % SCRATCH_WAVE_UNIT != 0
+            || !(1..=MAX_SCRATCH_WAVES_PER_SE).contains(&s.waves)
+            || s.va.checked_add(s.bytes() * 4).is_none_or(|e| e > VA_LIMIT)
+        {
+            return Err("invalid scratch ring parameters");
+        }
+    }
+
+    emit_compute_state(
+        b,
+        d.shader_va,
+        d.vgprs,
+        &d.user_sgprs,
+        d.threads,
+        [0; 3],
+        d.wave32,
+        d.lds_bytes,
+        d.scratch,
+    );
+    let initiator = (1 << compute_dispatch_initiator::COMPUTE_SHADER_EN_SHIFT)
+        | (1 << compute_dispatch_initiator::FORCE_START_AT_000_SHIFT)
+        | if d.wave32 { 1 << compute_dispatch_initiator::CS_W32_EN_SHIFT } else { 0 };
+    if b.is_compute() {
+        b.packet(
+            op::DISPATCH_INDIRECT,
+            &[d.indirect_va as u32, (d.indirect_va >> 32) as u32, initiator],
+        );
+    } else {
+        b.packet(
+            op::SET_BASE,
+            &[1, d.indirect_va as u32, (d.indirect_va >> 32) as u32],
+        );
+        b.packet(op::DISPATCH_INDIRECT, &[0, initiator]);
+    }
+    Ok(())
 }

@@ -1073,3 +1073,752 @@ fn checked_graphics_reports_image_failure_and_prevents_backing_aliases() {
     drop(c);
     worker.join().unwrap().unwrap();
 }
+
+#[test]
+fn wave_a_session_dispatches_bda_as_rt_and_full_graphics() {
+    use aqueduct_gpu::{
+        backends::BackendId,
+        ids::ResourceId,
+        payloads::{
+            AccelerationStructureKind, AsBuildGeometryDesc, AsBuildSizesPayload,
+            AsBuildSizesResponse, AsCreatePayload, BufferCreatePayload,
+            HandshakeResponse as H, ImageCreatePayload, RtPipelineCreatePayload,
+            RtShaderGroupDesc, RtShaderStageDesc, SamplerCreatePayload, ShaderKind,
+        },
+    };
+    use aqueduct_gpu_host::{Backend, Session};
+    use rspirv::binary::Assemble;
+    use rspirv::dr::Builder;
+    use rspirv::spirv::{
+        AddressingModel, Capability, ExecutionModel, FunctionControl, MemoryModel, Word,
+    };
+    use sha2::{Digest, Sha256};
+    use std::collections::HashSet;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct MockWaveABackend {
+        buffers: Mutex<HashSet<ResourceId>>,
+        images: Mutex<HashSet<ResourceId>>,
+        samplers: Mutex<HashSet<ResourceId>>,
+        accel_structs: Mutex<HashSet<ResourceId>>,
+        rt_pipelines: Mutex<HashSet<ResourceId>>,
+    }
+
+    impl Backend for MockWaveABackend {
+        fn identity(&self) -> BackendId {
+            BackendId::new(GpuVendor::Amd, 0x1201)
+        }
+        fn caps(&self) -> u64 {
+            H::CAPS_COMPUTE
+                | H::CAPS_SPIRV_UPLOAD
+                | H::CAPS_CHECKED_COMPUTE
+                | H::CAPS_CHECKED_GRAPHICS
+                | H::CAPS_SHARE_SURFACE
+                | H::CAPS_FULL_GRAPHICS
+                | H::CAPS_BUFFER_DEVICE_ADDRESS
+                | H::CAPS_RAY_QUERY
+                | H::CAPS_RAY_TRACING_PIPELINE
+        }
+        fn max_frame_bytes(&self) -> u32 {
+            64 << 10
+        }
+        fn max_fences_inflight(&self) -> u32 {
+            1
+        }
+        fn allocate_memory(&self, _: u64, _: u8) -> [u8; 32] {
+            [0; 32]
+        }
+        fn submit_frame(&self, _: ResourceId, _: u64, _: &[u8]) -> bool {
+            true
+        }
+        fn buffer_create_checked(&self, id: ResourceId, _: u64) -> Result<(), String> {
+            self.buffers.lock().unwrap().insert(id);
+            Ok(())
+        }
+        fn buffer_destroyed(&self, id: ResourceId) {
+            self.buffers.lock().unwrap().remove(&id);
+        }
+        fn image_create_full(&self, id: ResourceId, req: &ImageCreatePayload) -> Result<(), String> {
+            if req.width > 4096 || req.height > 4096 {
+                return Err("extent too large".into());
+            }
+            self.images.lock().unwrap().insert(id);
+            Ok(())
+        }
+        fn image_destroyed(&self, id: ResourceId) {
+            self.images.lock().unwrap().remove(&id);
+        }
+        fn sampler_create_checked(
+            &self,
+            id: ResourceId,
+            _req: &SamplerCreatePayload,
+        ) -> Result<(), String> {
+            self.samplers.lock().unwrap().insert(id);
+            Ok(())
+        }
+        fn sampler_destroyed(&self, id: ResourceId) {
+            self.samplers.lock().unwrap().remove(&id);
+        }
+        fn buffer_device_address(&self, id: ResourceId) -> Result<u64, String> {
+            if self.buffers.lock().unwrap().contains(&id) {
+                Ok(0x1_0000_0000 + u64::from(id.raw()) * 0x1000)
+            } else {
+                Err("unknown buffer".into())
+            }
+        }
+        fn as_build_sizes(&self, req: &AsBuildSizesPayload) -> Result<AsBuildSizesResponse, String> {
+            let prims: u64 = req
+                .geometries
+                .iter()
+                .map(|g| u64::from(g.max_primitive_count))
+                .sum();
+            Ok(AsBuildSizesResponse {
+                acceleration_structure_size: 4096 + prims * 256,
+                update_scratch_size: 4096,
+                build_scratch_size: 4096,
+            })
+        }
+        fn as_create(&self, req: &AsCreatePayload) -> Result<u64, String> {
+            if !self.buffers.lock().unwrap().contains(&req.buffer_id) {
+                return Err("missing AS backing buffer".into());
+            }
+            self.accel_structs.lock().unwrap().insert(req.as_id);
+            Ok(0x2_0000_0000 + u64::from(req.as_id.raw()) * 0x1000)
+        }
+        fn as_destroyed(&self, as_id: ResourceId) {
+            self.accel_structs.lock().unwrap().remove(&as_id);
+        }
+        fn rt_pipeline_create(
+            &self,
+            req: &RtPipelineCreatePayload,
+            stage_spirvs: &[Vec<u8>],
+        ) -> Result<(), String> {
+            assert_eq!(req.stages.len(), stage_spirvs.len());
+            self.rt_pipelines.lock().unwrap().insert(req.pipeline_id);
+            Ok(())
+        }
+        fn rt_shader_group_handles(
+            &self,
+            pipeline_id: ResourceId,
+            first_group: u32,
+            group_count: u32,
+        ) -> Result<(Vec<u8>, u32), String> {
+            if !self.rt_pipelines.lock().unwrap().contains(&pipeline_id) {
+                return Err("unknown RT pipeline".into());
+            }
+            let mut out = vec![0u8; (group_count as usize) * 32];
+            for i in 0..group_count {
+                let off = (i as usize) * 32;
+                out[off..off + 4].copy_from_slice(&(first_group + i).to_le_bytes());
+            }
+            Ok((out, 32))
+        }
+        fn pipeline_destroyed(&self, id: ResourceId) {
+            self.rt_pipelines.lock().unwrap().remove(&id);
+        }
+        fn share_surface_token(&self, image_id: ResourceId, _purpose: &str) -> Result<[u8; 32], String> {
+            if !self.images.lock().unwrap().contains(&image_id) {
+                return Err("unknown share image".into());
+            }
+            let mut tok = [0u8; 32];
+            tok[0..4].copy_from_slice(&image_id.raw().to_le_bytes());
+            tok[4] = 0xAA;
+            Ok(tok)
+        }
+    }
+
+    let backend = Arc::new(MockWaveABackend::default());
+    let (app, worker) = UnixStream::pair().unwrap();
+    app.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let session = Session::new(Connection::wrap(worker).unwrap(), backend.clone());
+    let join = thread::spawn(move || session.run());
+
+    let mut client = GpuClient::new(Connection::wrap(app).unwrap());
+    let bid = {
+        let info = client.handshake(ClientKind::VulkanIcd).unwrap();
+        info.backend
+    };
+    assert!(client.full_graphics());
+    assert!(client.buffer_device_address());
+    assert!(client.ray_query());
+    assert!(client.ray_tracing_pipeline());
+
+    // 1. Image (>64x64 + D32_SFLOAT), Sampler, Share Surface
+    let mem = client.allocate_memory(256 * 256 * 4, MemoryUsage::Staging).unwrap().region_id;
+    let img = client
+        .create_image(ImageCreatePayload {
+            image_id: ResourceId(0),
+            backing_region: mem,
+            region_offset: 0,
+            format: 126, // D32_SFLOAT
+            width: 256,
+            height: 256,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 1,
+            usage: 0x20,
+        })
+        .unwrap();
+    let tok = client.share_surface(img, "scanout").unwrap();
+    assert_eq!(tok[4], 0xAA);
+    let samp = client
+        .create_sampler(SamplerCreatePayload {
+            sampler_id: ResourceId(0),
+            min_filter: 1,
+            mag_filter: 1,
+            mip_filter: 0,
+            address_modes: [2, 2, 2],
+            max_anisotropy: 1.0,
+            min_lod: 0.0,
+            max_lod: 0.0,
+            compare_enable: 0,
+            compare_op: 0,
+        })
+        .unwrap();
+    client.destroy_sampler(samp).unwrap();
+    client.destroy_image(img).unwrap();
+
+    // 2. BDA + AS sizes + AS create/destroy
+    let buf = client
+        .create_buffer(BufferCreatePayload {
+            buffer_id: ResourceId(0),
+            backing_region: mem,
+            region_offset: 0,
+            size: 8192,
+            usage: 0x83,
+        })
+        .unwrap();
+    let va = client.get_buffer_device_address(buf).unwrap();
+    assert!(va >= 0x1_0000_0000);
+    assert_eq!(client.get_buffer_device_address(ResourceId(999_999)).unwrap(), 0);
+    assert!(matches!(
+        client.recv_event(None).unwrap(),
+        Some(aqueduct_gpu_client::GpuEvent::ValidationErr(_))
+    ));
+
+    let sz = client
+        .get_as_build_sizes(AsBuildSizesPayload {
+            kind: AccelerationStructureKind::BottomLevel,
+            build_flags: 0,
+            build_type: 1,
+            geometries: vec![AsBuildGeometryDesc {
+                geometry_type: 0,
+                flags: 1,
+                max_primitive_count: 4,
+                max_vertex: 6,
+                vertex_format: 106,
+                index_type: u32::MAX,
+            }],
+        })
+        .unwrap();
+    assert_eq!(sz.acceleration_structure_size, 4096 + 4 * 256);
+
+    let as_resp = client
+        .create_acceleration_structure(AsCreatePayload {
+            as_id: ResourceId(0),
+            buffer_id: buf,
+            offset: 0,
+            size: sz.acceleration_structure_size,
+            kind: AccelerationStructureKind::BottomLevel,
+            create_flags: 0,
+        })
+        .unwrap();
+    assert!(as_resp.device_address >= 0x2_0000_0000);
+    client.destroy_acceleration_structure(as_resp.as_id).unwrap();
+
+    // 3. RT SPIR-V upload + pipeline create + shader group handles
+    let make_rt_spv = |model: ExecutionModel| -> Vec<u8> {
+        let mut b = Builder::new();
+        b.capability(Capability::Shader);
+        b.capability(Capability::RayTracingKHR);
+        b.extension("SPV_KHR_ray_tracing");
+        b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+        let void = b.type_void();
+        let fn_t = b.type_function(void, []);
+        let f = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+        b.begin_block(None).unwrap();
+        b.ret().unwrap();
+        b.end_function().unwrap();
+        b.entry_point(model, f, "main", &[] as &[Word]);
+        b.module().assemble().into_iter().flat_map(u32::to_le_bytes).collect()
+    };
+    let hash = |d: &[u8]| -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(d);
+        h.finalize().into()
+    };
+    let rg = make_rt_spv(ExecutionModel::RayGenerationKHR);
+    let ms = make_rt_spv(ExecutionModel::MissKHR);
+    let rg_id = client.upload_shader(hash(&rg), ShaderKind::SpirV, bid, rg).unwrap();
+    let ms_id = client.upload_shader(hash(&ms), ShaderKind::SpirV, bid, ms).unwrap();
+
+    let rt_pipe = client
+        .create_rt_pipeline(RtPipelineCreatePayload {
+            pipeline_id: ResourceId(0),
+            flags: 0,
+            stages: vec![
+                RtShaderStageDesc {
+                    stage: 0,
+                    shader_id: rg_id,
+                    entry_point: "main".into(),
+                    spec_overrides: vec![],
+                },
+                RtShaderStageDesc {
+                    stage: 3,
+                    shader_id: ms_id,
+                    entry_point: "main".into(),
+                    spec_overrides: vec![],
+                },
+            ],
+            groups: vec![
+                RtShaderGroupDesc {
+                    group_type: 0,
+                    general_shader: 0,
+                    closest_hit_shader: u32::MAX,
+                    any_hit_shader: u32::MAX,
+                    intersection_shader: u32::MAX,
+                },
+                RtShaderGroupDesc {
+                    group_type: 0,
+                    general_shader: 1,
+                    closest_hit_shader: u32::MAX,
+                    any_hit_shader: u32::MAX,
+                    intersection_shader: u32::MAX,
+                },
+            ],
+            max_ray_recursion_depth: 1,
+            state_blob: vec![],
+        })
+        .unwrap();
+    let handles = client.get_rt_shader_group_handles(rt_pipe, 0, 2).unwrap();
+    assert_eq!(handles.handle_size, 32);
+    assert_eq!(handles.handles.len(), 64);
+    assert_eq!(&handles.handles[32..36], &1u32.to_le_bytes());
+
+    client.destroy_pipeline(rt_pipe).unwrap();
+    client.destroy_buffer(buf).unwrap();
+    drop(client);
+    join.join().unwrap().unwrap();
+}
+
+#[test]
+fn session_security_regressions_isolation_cleanup_and_validation() {
+    use aqueduct::envelope::flag;
+    use aqueduct_gpu::{
+        backends::BackendId,
+        ids::{IdNamespace, ResourceId},
+        opcodes::*,
+        payloads::{
+            AccelerationStructureKind, AsCreatePayload, BufferCreatePayload,
+            HandshakeResponse as H, ImageCreatePayload, MemoryUsage, PipelineCreatePayload,
+            PipelineKind, PresentPayload, SamplerCreatePayload, ShaderKind, ShaderUploadPayload,
+            ShaderUploadResponse,
+        },
+        Tier2PipelineStateBlob, VertexAttributeDesc, VertexBindingDesc, VertexFormat,
+        VertexInputState,
+    };
+    use aqueduct_gpu_host::{Backend, Session, StubBackend};
+    use rspirv::binary::Assemble;
+    use rspirv::dr::Builder;
+    use rspirv::spirv::{AddressingModel, Capability, ExecutionModel, MemoryModel, Word};
+    use sha2::{Digest, Sha256};
+    use std::collections::HashSet;
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct SharedMockBackend {
+        caps: u64,
+        buffers: Mutex<HashSet<ResourceId>>,
+        images: Mutex<HashSet<ResourceId>>,
+        samplers: Mutex<HashSet<ResourceId>>,
+        pipelines: Mutex<HashSet<ResourceId>>,
+        accel_structs: Mutex<HashSet<ResourceId>>,
+        presents: AtomicUsize,
+        pipeline_created_calls: AtomicUsize,
+    }
+
+    impl Backend for SharedMockBackend {
+        fn identity(&self) -> BackendId {
+            BackendId::new(GpuVendor::Amd, 0x1201)
+        }
+        fn caps(&self) -> u64 {
+            self.caps
+        }
+        fn max_frame_bytes(&self) -> u32 {
+            64 << 10
+        }
+        fn max_fences_inflight(&self) -> u32 {
+            1
+        }
+        fn allocate_memory(&self, _: u64, _: u8) -> [u8; 32] {
+            [0; 32]
+        }
+        fn submit_frame(&self, _: ResourceId, _: u64, _: &[u8]) -> bool {
+            true
+        }
+        fn image_created(&self, id: ResourceId, _: u32, _: u32) {
+            self.images.lock().unwrap().insert(id);
+        }
+        fn image_create_full(&self, id: ResourceId, _: &ImageCreatePayload) -> Result<(), String> {
+            self.images.lock().unwrap().insert(id);
+            Ok(())
+        }
+        fn image_destroyed(&self, id: ResourceId) {
+            self.images.lock().unwrap().remove(&id);
+        }
+        fn buffer_created(&self, id: ResourceId, _: u64) {
+            self.buffers.lock().unwrap().insert(id);
+        }
+        fn buffer_create_checked(&self, id: ResourceId, _: u64) -> Result<(), String> {
+            self.buffers.lock().unwrap().insert(id);
+            Ok(())
+        }
+        fn buffer_destroyed(&self, id: ResourceId) {
+            self.buffers.lock().unwrap().remove(&id);
+        }
+        fn sampler_created(
+            &self, id: ResourceId, _: u8, _: u8, _: u8, _: [u8; 3], _: f32, _: f32, _: f32, _: u8, _: u32,
+        ) {
+            self.samplers.lock().unwrap().insert(id);
+        }
+        fn sampler_destroyed(&self, id: ResourceId) {
+            self.samplers.lock().unwrap().remove(&id);
+        }
+        fn pipeline_created(&self, id: ResourceId, _: &[u8], _: &[u8]) {
+            self.pipeline_created_calls.fetch_add(1, Ordering::SeqCst);
+            self.pipelines.lock().unwrap().insert(id);
+        }
+        fn register_graphics_pipeline(
+            &self, id: ResourceId, _: &[u8], _: &[u8], _: &Tier2PipelineStateBlob,
+        ) -> Result<(), String> {
+            self.pipeline_created_calls.fetch_add(1, Ordering::SeqCst);
+            self.pipelines.lock().unwrap().insert(id);
+            Ok(())
+        }
+        fn pipeline_destroyed(&self, id: ResourceId) {
+            self.pipelines.lock().unwrap().remove(&id);
+        }
+        fn as_create(&self, req: &AsCreatePayload) -> Result<u64, String> {
+            self.accel_structs.lock().unwrap().insert(req.as_id);
+            Ok(0x2_0000_0000 + u64::from(req.as_id.raw()) * 0x1000)
+        }
+        fn as_destroyed(&self, as_id: ResourceId) {
+            self.accel_structs.lock().unwrap().remove(&as_id);
+        }
+        fn present(&self, _: ResourceId, _: u64, _: u64) {
+            self.presents.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    // 1. Cross-session isolation + Bundle namespace rejection + AS/buffer lifetime + cleanup on non-GPU class
+    let backend = Arc::new(SharedMockBackend {
+        caps: H::CAPS_COMPUTE
+            | H::CAPS_SPIRV_UPLOAD
+            | H::CAPS_CHECKED_COMPUTE
+            | H::CAPS_CHECKED_GRAPHICS
+            | H::CAPS_FULL_GRAPHICS
+            | H::CAPS_BUFFER_DEVICE_ADDRESS
+            | H::CAPS_RAY_QUERY
+            | H::CAPS_RAY_TRACING_PIPELINE,
+        ..Default::default()
+    });
+
+    let (app1, worker1) = UnixStream::pair().unwrap();
+    app1.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let s1 = Session::new(Connection::wrap(worker1).unwrap(), backend.clone());
+    let j1 = thread::spawn(move || s1.run());
+    let mut c1 = GpuClient::new(Connection::wrap(app1).unwrap());
+    c1.handshake(ClientKind::VulkanIcd).unwrap();
+
+    let mem1 = c1.allocate_memory(65536, MemoryUsage::Staging).unwrap().region_id;
+    let buf1 = c1
+        .create_buffer(BufferCreatePayload {
+            buffer_id: ResourceId(0),
+            backing_region: mem1,
+            region_offset: 0,
+            size: 4096,
+            usage: 0x83,
+        })
+        .unwrap();
+    let img_mem1 = c1.allocate_memory(4096, MemoryUsage::ImageBacking).unwrap().region_id;
+    let img1 = c1
+        .create_image(ImageCreatePayload {
+            image_id: ResourceId(0),
+            backing_region: img_mem1,
+            region_offset: 0,
+            format: 37,
+            width: 16,
+            height: 16,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 1,
+            usage: 0x11,
+        })
+        .unwrap();
+    let samp1 = c1
+        .create_sampler(SamplerCreatePayload {
+            sampler_id: ResourceId(0),
+            min_filter: 0,
+            mag_filter: 0,
+            mip_filter: 0,
+            address_modes: [2, 2, 2],
+            max_anisotropy: 1.0,
+            min_lod: 0.0,
+            max_lod: 0.0,
+            compare_enable: 0,
+            compare_op: 0,
+        })
+        .unwrap();
+    let as1 = c1
+        .create_acceleration_structure(AsCreatePayload {
+            as_id: ResourceId(0),
+            buffer_id: buf1,
+            offset: 0,
+            size: 2048,
+            kind: AccelerationStructureKind::BottomLevel,
+            create_flags: 0,
+        })
+        .unwrap()
+        .as_id;
+
+    // Overlapping AS creation in same buffer must fail!
+    let overlap_as = c1
+        .create_acceleration_structure(AsCreatePayload {
+            as_id: ResourceId(0),
+            buffer_id: buf1,
+            offset: 1024,
+            size: 1024,
+            kind: AccelerationStructureKind::BottomLevel,
+            create_flags: 0,
+        })
+        .unwrap();
+    assert_eq!(overlap_as.device_address, 0);
+    assert!(matches!(
+        c1.recv_event(None).unwrap(),
+        Some(aqueduct_gpu_client::GpuEvent::ValidationErr(_))
+    ));
+
+    // Destroying buf1 while as1 still references it must be rejected!
+    c1.destroy_buffer(buf1).unwrap();
+    assert!(matches!(
+        c1.recv_event(Some(Duration::from_secs(2))).unwrap(),
+        Some(aqueduct_gpu_client::GpuEvent::ValidationErr(_))
+    ));
+    assert!(backend.buffers.lock().unwrap().contains(&buf1));
+
+    // Undersized backing memory and buffer-aliasing image must fail on CAPS_FULL_GRAPHICS!
+    let tiny_mem = c1.allocate_memory(1, MemoryUsage::ImageBacking).unwrap().region_id;
+    assert!(c1
+        .create_image(ImageCreatePayload {
+            image_id: ResourceId(0),
+            backing_region: tiny_mem,
+            region_offset: 0,
+            format: 37,
+            width: 64,
+            height: 64,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 1,
+            usage: 0x11,
+        })
+        .is_err());
+    assert!(c1
+        .create_image(ImageCreatePayload {
+            image_id: ResourceId(0),
+            backing_region: mem1,
+            region_offset: 0,
+            format: 37,
+            width: 16,
+            height: 16,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 1,
+            usage: 0x11,
+        })
+        .is_err());
+
+    // Session 2 tries to destroy or present Session 1's resources -> fail closed!
+    let (app2, worker2) = UnixStream::pair().unwrap();
+    app2.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let s2 = Session::new(Connection::wrap(worker2).unwrap(), backend.clone());
+    let j2 = thread::spawn(move || s2.run());
+    let mut c2 = GpuClient::new(Connection::wrap(app2).unwrap());
+    c2.handshake(ClientKind::VulkanIcd).unwrap();
+
+    c2.present(img1, 1, 1).unwrap();
+    assert!(matches!(
+        c2.recv_event(Some(Duration::from_secs(2))).unwrap(),
+        Some(aqueduct_gpu_client::GpuEvent::ValidationErr(_))
+    ));
+    assert_eq!(backend.presents.load(Ordering::SeqCst), 0);
+
+    c2.destroy_image(img1).unwrap();
+    c2.destroy_buffer(buf1).unwrap();
+    c2.destroy_sampler(samp1).unwrap();
+    c2.destroy_acceleration_structure(as1).unwrap();
+    // Sync roundtrip on c2 to ensure destroy messages were processed
+    let _ = c2.allocate_memory(4096, MemoryUsage::Staging).unwrap();
+    assert!(backend.images.lock().unwrap().contains(&img1));
+    assert!(backend.buffers.lock().unwrap().contains(&buf1));
+    assert!(backend.samplers.lock().unwrap().contains(&samp1));
+    assert!(backend.accel_structs.lock().unwrap().contains(&as1));
+
+    // Bundle namespace rejected on client *_CREATE
+    let bundle_id = ResourceId::new(IdNamespace::Bundle(2), 1);
+    assert!(c2
+        .create_image(ImageCreatePayload {
+            image_id: bundle_id,
+            backing_region: img_mem1,
+            region_offset: 0,
+            format: 37,
+            width: 8,
+            height: 8,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 1,
+            usage: 0x11,
+        })
+        .is_err());
+
+    drop(c2);
+    j2.join().unwrap().unwrap();
+
+    // Closing c1 via unexpected opcode_class (!= CLASS_GPU) must still run cleanup()!
+    let (raw_app1, _) = (c1, ());
+    drop(raw_app1);
+    j1.join().unwrap().unwrap();
+    assert!(backend.images.lock().unwrap().is_empty());
+    assert!(backend.buffers.lock().unwrap().is_empty());
+    assert!(backend.samplers.lock().unwrap().is_empty());
+    assert!(backend.accel_structs.lock().unwrap().is_empty());
+
+    // Verify cleanup specifically on opcode_class != CLASS_GPU exit path using raw Connection
+    let (app3, worker3) = UnixStream::pair().unwrap();
+    app3.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let s3 = Session::new(Connection::wrap(worker3).unwrap(), backend.clone());
+    let j3 = thread::spawn(move || s3.run());
+    {
+        let mut c3 = GpuClient::new(Connection::wrap(app3.try_clone().unwrap()).unwrap());
+        c3.handshake(ClientKind::VulkanIcd).unwrap();
+        let m3 = c3.allocate_memory(4096, MemoryUsage::ImageBacking).unwrap().region_id;
+        let i3 = c3
+            .create_image(ImageCreatePayload {
+                image_id: ResourceId(0),
+                backing_region: m3,
+                region_offset: 0,
+                format: 37,
+                width: 8,
+                height: 8,
+                depth: 1,
+                mip_levels: 1,
+                array_layers: 1,
+                usage: 0x11,
+            })
+            .unwrap();
+        assert!(backend.images.lock().unwrap().contains(&i3));
+        std::mem::forget(c3); // keep underlying fd alive via app3
+    }
+    let mut raw_conn = Connection::wrap(app3).unwrap();
+    raw_conn.send_message(0xFF, 0x0001, 0, &[]).unwrap();
+    j3.join().unwrap().unwrap();
+    assert!(backend.images.lock().unwrap().is_empty());
+
+    // 2. Non-checked backend: Pipeline state_blob validation, shader max_bytes, and ValidatorOptions cap gating
+    let stub = Arc::new(StubBackend::new());
+    let (app4, worker4) = UnixStream::pair().unwrap();
+    app4.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let s4 = Session::new(Connection::wrap(worker4).unwrap(), stub.clone());
+    let j4 = thread::spawn(move || s4.run());
+    let mut c4 = GpuClient::new(Connection::wrap(app4).unwrap());
+    let stub_id = c4.handshake(ClientKind::FrescodRenderer).unwrap().backend;
+
+    // RayQuery SPIR-V must be rejected when backend lacks CAPS_RAY_QUERY!
+    let rq_spv = {
+        let mut b = Builder::new();
+        b.capability(Capability::Shader);
+        b.capability(Capability::RayQueryKHR);
+        b.extension("SPV_KHR_ray_query");
+        b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+        let void = b.type_void();
+        let fn_t = b.type_function(void, []);
+        let f = b.begin_function(void, None, rspirv::spirv::FunctionControl::NONE, fn_t).unwrap();
+        b.begin_block(None).unwrap();
+        b.ret().unwrap();
+        b.end_function().unwrap();
+        b.entry_point(ExecutionModel::GLCompute, f, "main", &[] as &[Word]);
+        b.module().assemble().into_iter().flat_map(u32::to_le_bytes).collect::<Vec<u8>>()
+    };
+    let rq_hash: [u8; 32] = Sha256::digest(&rq_spv).into();
+    assert!(c4.upload_shader(rq_hash, ShaderKind::SpirV, stub_id, rq_spv.clone()).is_err());
+
+    // Oversized shader (>16 MiB) rejected on non-checked backend too
+    let oversized = vec![0u8; (16 * 1024 * 1024) + 4];
+    let ov_hash: [u8; 32] = Sha256::digest(&oversized).into();
+    assert!(c4.upload_shader(ov_hash, ShaderKind::SpirV, stub_id, oversized).is_err());
+
+    // Invalid compute/graphics state_blob and invalid vertex_input rejected cleanly!
+    assert!(c4
+        .create_pipeline(PipelineKind::Compute, vec![], vec![0xFF, 0xFF, 0xFF])
+        .is_ok());
+    assert!(matches!(
+        c4.recv_event(Some(Duration::from_secs(2))).unwrap(),
+        Some(aqueduct_gpu_client::GpuEvent::ValidationErr(_))
+    ));
+
+    let bad_gfx_blob = postcard::to_stdvec(&Tier2PipelineStateBlob {
+        vertex_input: VertexInputState {
+            bindings: vec![VertexBindingDesc {
+                binding: 0,
+                stride: 4,
+                per_instance: false,
+            }],
+            attributes: vec![VertexAttributeDesc {
+                location: 0,
+                binding: 0,
+                format: VertexFormat::R32g32b32a32Sfloat, // 16B > stride 4!
+                offset: 0,
+            }],
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    let shared_mock2 = Arc::new(SharedMockBackend {
+        caps: H::CAPS_COMPUTE | H::CAPS_SPIRV_UPLOAD | H::CAPS_RAY_QUERY,
+        ..Default::default()
+    });
+    let (app5, worker5) = UnixStream::pair().unwrap();
+    app5.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let s5 = Session::new(Connection::wrap(worker5).unwrap(), shared_mock2.clone());
+    let j5 = thread::spawn(move || s5.run());
+    let mut c5 = GpuClient::new(Connection::wrap(app5).unwrap());
+    let m2_id = c5.handshake(ClientKind::VulkanIcd).unwrap().backend;
+    // RayQuery succeeds when CAPS_RAY_QUERY is set
+    assert!(c5.upload_shader(rq_hash, ShaderKind::SpirV, m2_id, rq_spv).is_ok());
+    // Invalid vertex_input must NOT call pipeline_created or insert pipeline!
+    c5.create_pipeline(PipelineKind::Graphics, vec![], bad_gfx_blob).unwrap();
+    assert!(matches!(
+        c5.recv_event(Some(Duration::from_secs(2))).unwrap(),
+        Some(aqueduct_gpu_client::GpuEvent::ValidationErr(_))
+    ));
+    assert_eq!(shared_mock2.pipeline_created_calls.load(Ordering::SeqCst), 0);
+
+    // Unused imports keep compiler quiet in test
+    let _ = (OP_GPU_SHADER_UPLOAD, flag::RESPONSE_EXPECTED, ShaderUploadPayload {
+        bytecode_hash: [0; 32], kind: ShaderKind::SpirV, backend: stub_id, bytecode: vec![],
+    }, ShaderUploadResponse {
+        bytecode_hash: [0; 32], shader_id: None, diagnostic: String::new(),
+    }, PipelineCreatePayload {
+        pipeline_id: ResourceId(1), kind: PipelineKind::Compute, shaders: vec![], state_blob: vec![],
+    }, PresentPayload {
+        image_id: ResourceId(1), surface_id: 0, frame_id: 0,
+    });
+
+    drop(c4);
+    drop(c5);
+    j4.join().unwrap().unwrap();
+    j5.join().unwrap().unwrap();
+}

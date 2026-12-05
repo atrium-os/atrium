@@ -614,6 +614,1058 @@ impl SetScissorCmd {
     }
 }
 
+/// Maximum descriptor writes in one `BindDescriptors` record.
+pub const MAX_DESCRIPTOR_WRITES: usize = 4096;
+/// Maximum regions in one `CopyBuffer` or `CopyImage` record.
+pub const MAX_COPY_REGIONS: usize = 4096;
+/// Maximum attachments in one `ClearAttachments` record.
+pub const MAX_CLEAR_ATTACHMENTS: usize = 64;
+/// Maximum rects in one `ClearAttachments` record.
+pub const MAX_CLEAR_RECTS: usize = 4096;
+/// Maximum acceleration structure entries in one `BuildAccelerationStructures` record.
+pub const MAX_AS_BUILD_ENTRIES: usize = 256;
+/// Maximum geometries per acceleration structure build entry.
+pub const MAX_AS_BUILD_GEOMETRIES: usize = 4096;
+
+/// `VkDescriptorType::SAMPLER` (0).
+pub const DESCRIPTOR_TYPE_SAMPLER: u32 = 0;
+/// `VkDescriptorType::COMBINED_IMAGE_SAMPLER` (1).
+pub const DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: u32 = 1;
+/// `VkDescriptorType::SAMPLED_IMAGE` (2).
+pub const DESCRIPTOR_TYPE_SAMPLED_IMAGE: u32 = 2;
+/// `VkDescriptorType::STORAGE_IMAGE` (3).
+pub const DESCRIPTOR_TYPE_STORAGE_IMAGE: u32 = 3;
+/// `VkDescriptorType::UNIFORM_BUFFER` (6).
+pub const DESCRIPTOR_TYPE_UNIFORM_BUFFER: u32 = 6;
+/// `VkDescriptorType::STORAGE_BUFFER` (7).
+pub const DESCRIPTOR_TYPE_STORAGE_BUFFER: u32 = 7;
+/// `VkDescriptorType::UNIFORM_BUFFER_DYNAMIC` (8).
+pub const DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC: u32 = 8;
+/// `VkDescriptorType::STORAGE_BUFFER_DYNAMIC` (9).
+pub const DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC: u32 = 9;
+/// `VkDescriptorType::ACCELERATION_STRUCTURE_KHR` (1000150000).
+pub const DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: u32 = 1_000_150_000;
+
+/// Single descriptor write record inside [`FrameOp::BindDescriptors`].
+/// 36 bytes little-endian:
+/// `{ binding u32, descriptor_type u32, buffer_id u32, image_id u32,
+///    sampler_id u32, offset u64, range u64 }`.
+///
+/// For `DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR`, `buffer_id` carries
+/// the daemon acceleration-structure `ResourceId::raw()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DescriptorWrite {
+    /// Binding slot index within the descriptor set.
+    pub binding: u32,
+    /// `VkDescriptorType` numeric value (0/1/2/3/6/7/8/9/1000150000).
+    pub descriptor_type: u32,
+    /// Buffer `ResourceId::raw()` (or AS `ResourceId::raw()` for `ACCELERATION_STRUCTURE_KHR`).
+    pub buffer_id: u32,
+    /// Image `ResourceId::raw()` (for image/combined-sampler descriptors).
+    pub image_id: u32,
+    /// Sampler `ResourceId::raw()` (for sampler/combined-sampler descriptors).
+    pub sampler_id: u32,
+    /// Buffer byte offset (0 for non-buffer descriptors).
+    pub offset: u64,
+    /// Buffer byte range (0 or `u64::MAX` for whole buffer).
+    pub range: u64,
+}
+
+impl DescriptorWrite {
+    /// Serialised record size in bytes.
+    pub const SIZE: usize = 36;
+
+    /// Construct a sampler descriptor write (`SAMPLER`, type 0).
+    pub const fn sampler(binding: u32, sampler_id: u32) -> Self {
+        Self {
+            binding,
+            descriptor_type: DESCRIPTOR_TYPE_SAMPLER,
+            buffer_id: 0,
+            image_id: 0,
+            sampler_id,
+            offset: 0,
+            range: 0,
+        }
+    }
+
+    /// Construct a combined image-sampler descriptor write (type 1).
+    pub const fn combined_image_sampler(binding: u32, image_id: u32, sampler_id: u32) -> Self {
+        Self {
+            binding,
+            descriptor_type: DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            buffer_id: 0,
+            image_id,
+            sampler_id,
+            offset: 0,
+            range: 0,
+        }
+    }
+
+    /// Construct a sampled image descriptor write (`SAMPLED_IMAGE`, type 2).
+    pub const fn sampled_image(binding: u32, image_id: u32) -> Self {
+        Self {
+            binding,
+            descriptor_type: DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+            buffer_id: 0,
+            image_id,
+            sampler_id: 0,
+            offset: 0,
+            range: 0,
+        }
+    }
+
+    /// Construct a storage image descriptor write (`STORAGE_IMAGE`, type 3).
+    pub const fn storage_image(binding: u32, image_id: u32) -> Self {
+        Self {
+            binding,
+            descriptor_type: DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            buffer_id: 0,
+            image_id,
+            sampler_id: 0,
+            offset: 0,
+            range: 0,
+        }
+    }
+
+    /// Construct a uniform buffer descriptor write (`UNIFORM_BUFFER`, type 6).
+    pub const fn uniform_buffer(binding: u32, buffer_id: u32, offset: u64, range: u64) -> Self {
+        Self {
+            binding,
+            descriptor_type: DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            buffer_id,
+            image_id: 0,
+            sampler_id: 0,
+            offset,
+            range,
+        }
+    }
+
+    /// Construct a storage buffer descriptor write (`STORAGE_BUFFER`, type 7).
+    pub const fn storage_buffer(binding: u32, buffer_id: u32, offset: u64, range: u64) -> Self {
+        Self {
+            binding,
+            descriptor_type: DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            buffer_id,
+            image_id: 0,
+            sampler_id: 0,
+            offset,
+            range,
+        }
+    }
+
+    /// Construct an acceleration structure descriptor write
+    /// (`ACCELERATION_STRUCTURE_KHR`, type 1000150000).
+    pub const fn acceleration_structure(binding: u32, as_id: u32) -> Self {
+        Self {
+            binding,
+            descriptor_type: DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+            buffer_id: as_id,
+            image_id: 0,
+            sampler_id: 0,
+            offset: 0,
+            range: 0,
+        }
+    }
+
+    /// Encode into a fixed-size little-endian byte array.
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[ 0.. 4].copy_from_slice(&self.binding.to_le_bytes());
+        b[ 4.. 8].copy_from_slice(&self.descriptor_type.to_le_bytes());
+        b[ 8..12].copy_from_slice(&self.buffer_id.to_le_bytes());
+        b[12..16].copy_from_slice(&self.image_id.to_le_bytes());
+        b[16..20].copy_from_slice(&self.sampler_id.to_le_bytes());
+        b[20..28].copy_from_slice(&self.offset.to_le_bytes());
+        b[28..36].copy_from_slice(&self.range.to_le_bytes());
+        b
+    }
+
+    /// Decode from a 36-byte slice.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        if body.len() != Self::SIZE {
+            return Err(FrameBodyError::WrongLength {
+                op: "DescriptorWrite", expected: Self::SIZE, got: body.len(),
+            });
+        }
+        Ok(Self {
+            binding:         u32::from_le_bytes(body[ 0.. 4].try_into().unwrap()),
+            descriptor_type: u32::from_le_bytes(body[ 4.. 8].try_into().unwrap()),
+            buffer_id:       u32::from_le_bytes(body[ 8..12].try_into().unwrap()),
+            image_id:        u32::from_le_bytes(body[12..16].try_into().unwrap()),
+            sampler_id:      u32::from_le_bytes(body[16..20].try_into().unwrap()),
+            offset:          u64::from_le_bytes(body[20..28].try_into().unwrap()),
+            range:           u64::from_le_bytes(body[28..36].try_into().unwrap()),
+        })
+    }
+}
+
+/// Body of [`FrameOp::BindDescriptors`] — 8-byte header `{ set, write_count }`
+/// followed by `write_count` × [`DescriptorWrite`] (36 bytes each).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindDescriptorsCmd {
+    /// Descriptor set index (`0..maxBoundDescriptorSets`).
+    pub set: u32,
+    /// Descriptor binding updates in this set.
+    pub writes: Vec<DescriptorWrite>,
+}
+
+impl BindDescriptorsCmd {
+    /// Encode to wire bytes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut body = Vec::with_capacity(8 + self.writes.len() * DescriptorWrite::SIZE);
+        body.extend_from_slice(&self.set.to_le_bytes());
+        body.extend_from_slice(&(self.writes.len() as u32).to_le_bytes());
+        for w in &self.writes {
+            body.extend_from_slice(&w.to_bytes());
+        }
+        body
+    }
+
+    /// Decode from wire bytes with bounded write count.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        if body.len() < 8 {
+            return Err(FrameBodyError::WrongLength {
+                op: "BindDescriptors", expected: 8, got: body.len(),
+            });
+        }
+        let set = u32::from_le_bytes(body[0..4].try_into().unwrap());
+        let count = u32::from_le_bytes(body[4..8].try_into().unwrap()) as usize;
+        if count > MAX_DESCRIPTOR_WRITES {
+            return Err(FrameBodyError::CountTooLarge {
+                op: "BindDescriptors", count, max: MAX_DESCRIPTOR_WRITES,
+            });
+        }
+        let expected = 8 + count * DescriptorWrite::SIZE;
+        if body.len() != expected {
+            return Err(FrameBodyError::WrongLength {
+                op: "BindDescriptors", expected, got: body.len(),
+            });
+        }
+        let mut writes = Vec::with_capacity(count);
+        for i in 0..count {
+            let off = 8 + i * DescriptorWrite::SIZE;
+            writes.push(DescriptorWrite::from_bytes(&body[off..off + DescriptorWrite::SIZE])?);
+        }
+        Ok(Self { set, writes })
+    }
+}
+
+/// Body of [`FrameOp::DrawIndexedIndirect`] — mirrors `vkCmdDrawIndexedIndirect`.
+/// 24 bytes: `{ buffer_id u32, _pad u32, offset u64, draw_count u32, stride u32 }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrawIndexedIndirectCmd {
+    /// Indirect parameter buffer resource ID.
+    pub buffer_id: u32,
+    /// Byte offset into `buffer_id`.
+    pub offset: u64,
+    /// Number of indirect draws to execute.
+    pub draw_count: u32,
+    /// Byte stride between consecutive indirect parameter structs.
+    pub stride: u32,
+}
+
+impl DrawIndexedIndirectCmd {
+    /// Serialised body length in bytes.
+    pub const SIZE: usize = 24;
+
+    /// Encode into a fixed-size little-endian byte array.
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[ 0.. 4].copy_from_slice(&self.buffer_id.to_le_bytes());
+        b[ 8..16].copy_from_slice(&self.offset.to_le_bytes());
+        b[16..20].copy_from_slice(&self.draw_count.to_le_bytes());
+        b[20..24].copy_from_slice(&self.stride.to_le_bytes());
+        b
+    }
+
+    /// Decode from a body slice.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        if body.len() != Self::SIZE {
+            return Err(FrameBodyError::WrongLength {
+                op: "DrawIndexedIndirect", expected: Self::SIZE, got: body.len(),
+            });
+        }
+        Ok(Self {
+            buffer_id:  u32::from_le_bytes(body[ 0.. 4].try_into().unwrap()),
+            offset:     u64::from_le_bytes(body[ 8..16].try_into().unwrap()),
+            draw_count: u32::from_le_bytes(body[16..20].try_into().unwrap()),
+            stride:     u32::from_le_bytes(body[20..24].try_into().unwrap()),
+        })
+    }
+}
+
+/// Single buffer copy region (`VkBufferCopy`). 24 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BufferCopyRegion {
+    /// Byte offset in the source buffer.
+    pub src_offset: u64,
+    /// Byte offset in the destination buffer.
+    pub dst_offset: u64,
+    /// Number of bytes to copy.
+    pub size: u64,
+}
+
+impl BufferCopyRegion {
+    /// Serialised region length in bytes.
+    pub const SIZE: usize = 24;
+
+    /// Encode into a fixed-size little-endian byte array.
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[ 0.. 8].copy_from_slice(&self.src_offset.to_le_bytes());
+        b[ 8..16].copy_from_slice(&self.dst_offset.to_le_bytes());
+        b[16..24].copy_from_slice(&self.size.to_le_bytes());
+        b
+    }
+
+    /// Decode from a 24-byte slice.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        if body.len() != Self::SIZE {
+            return Err(FrameBodyError::WrongLength {
+                op: "BufferCopyRegion", expected: Self::SIZE, got: body.len(),
+            });
+        }
+        Ok(Self {
+            src_offset: u64::from_le_bytes(body[ 0.. 8].try_into().unwrap()),
+            dst_offset: u64::from_le_bytes(body[ 8..16].try_into().unwrap()),
+            size:       u64::from_le_bytes(body[16..24].try_into().unwrap()),
+        })
+    }
+}
+
+/// Body of [`FrameOp::CopyBuffer`] — mirrors `vkCmdCopyBuffer`.
+/// Header (12 bytes): `{ src_buffer_id u32, dst_buffer_id u32, region_count u32 }`,
+/// followed by `region_count` × [`BufferCopyRegion`] (24 bytes each).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyBufferCmd {
+    /// Source buffer resource ID.
+    pub src_buffer_id: u32,
+    /// Destination buffer resource ID.
+    pub dst_buffer_id: u32,
+    /// Copy regions.
+    pub regions: Vec<BufferCopyRegion>,
+}
+
+impl CopyBufferCmd {
+    /// Encode to wire bytes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(12 + self.regions.len() * BufferCopyRegion::SIZE);
+        b.extend_from_slice(&self.src_buffer_id.to_le_bytes());
+        b.extend_from_slice(&self.dst_buffer_id.to_le_bytes());
+        b.extend_from_slice(&(self.regions.len() as u32).to_le_bytes());
+        for r in &self.regions {
+            b.extend_from_slice(&r.to_bytes());
+        }
+        b
+    }
+
+    /// Decode from wire bytes with bounded region count.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        if body.len() < 12 {
+            return Err(FrameBodyError::WrongLength {
+                op: "CopyBuffer", expected: 12, got: body.len(),
+            });
+        }
+        let src_buffer_id = u32::from_le_bytes(body[0..4].try_into().unwrap());
+        let dst_buffer_id = u32::from_le_bytes(body[4..8].try_into().unwrap());
+        let count = u32::from_le_bytes(body[8..12].try_into().unwrap()) as usize;
+        if count > MAX_COPY_REGIONS {
+            return Err(FrameBodyError::CountTooLarge {
+                op: "CopyBuffer", count, max: MAX_COPY_REGIONS,
+            });
+        }
+        let expected = 12 + count * BufferCopyRegion::SIZE;
+        if body.len() != expected {
+            return Err(FrameBodyError::WrongLength {
+                op: "CopyBuffer", expected, got: body.len(),
+            });
+        }
+        let mut regions = Vec::with_capacity(count);
+        for i in 0..count {
+            let off = 12 + i * BufferCopyRegion::SIZE;
+            regions.push(BufferCopyRegion::from_bytes(&body[off..off + BufferCopyRegion::SIZE])?);
+        }
+        Ok(Self { src_buffer_id, dst_buffer_id, regions })
+    }
+}
+
+/// Image subresource layers (`VkImageSubresourceLayers`). 16 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageSubresourceLayers {
+    /// `VkImageAspectFlags`.
+    pub aspect_mask: u32,
+    /// Mipmap level.
+    pub mip_level: u32,
+    /// First array layer.
+    pub base_array_layer: u32,
+    /// Number of array layers.
+    pub layer_count: u32,
+}
+
+impl ImageSubresourceLayers {
+    /// Serialised length in bytes.
+    pub const SIZE: usize = 16;
+
+    /// Encode into a fixed-size little-endian byte array.
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[ 0.. 4].copy_from_slice(&self.aspect_mask.to_le_bytes());
+        b[ 4.. 8].copy_from_slice(&self.mip_level.to_le_bytes());
+        b[ 8..12].copy_from_slice(&self.base_array_layer.to_le_bytes());
+        b[12..16].copy_from_slice(&self.layer_count.to_le_bytes());
+        b
+    }
+
+    /// Decode from a 16-byte slice.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        if body.len() != Self::SIZE {
+            return Err(FrameBodyError::WrongLength {
+                op: "ImageSubresourceLayers", expected: Self::SIZE, got: body.len(),
+            });
+        }
+        Ok(Self {
+            aspect_mask:      u32::from_le_bytes(body[ 0.. 4].try_into().unwrap()),
+            mip_level:        u32::from_le_bytes(body[ 4.. 8].try_into().unwrap()),
+            base_array_layer: u32::from_le_bytes(body[ 8..12].try_into().unwrap()),
+            layer_count:      u32::from_le_bytes(body[12..16].try_into().unwrap()),
+        })
+    }
+}
+
+/// Single image copy region (`VkImageCopy`). 68 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageCopyRegion {
+    /// Source subresource layers.
+    pub src_subresource: ImageSubresourceLayers,
+    /// Source `[x, y, z]` texel offset.
+    pub src_offset: [i32; 3],
+    /// Destination subresource layers.
+    pub dst_subresource: ImageSubresourceLayers,
+    /// Destination `[x, y, z]` texel offset.
+    pub dst_offset: [i32; 3],
+    /// `[width, height, depth]` extent in texels.
+    pub extent: [u32; 3],
+}
+
+impl ImageCopyRegion {
+    /// Serialised region length in bytes.
+    pub const SIZE: usize = 68;
+
+    /// Encode into a fixed-size little-endian byte array.
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[ 0..16].copy_from_slice(&self.src_subresource.to_bytes());
+        b[16..20].copy_from_slice(&self.src_offset[0].to_le_bytes());
+        b[20..24].copy_from_slice(&self.src_offset[1].to_le_bytes());
+        b[24..28].copy_from_slice(&self.src_offset[2].to_le_bytes());
+        b[28..44].copy_from_slice(&self.dst_subresource.to_bytes());
+        b[44..48].copy_from_slice(&self.dst_offset[0].to_le_bytes());
+        b[48..52].copy_from_slice(&self.dst_offset[1].to_le_bytes());
+        b[52..56].copy_from_slice(&self.dst_offset[2].to_le_bytes());
+        b[56..60].copy_from_slice(&self.extent[0].to_le_bytes());
+        b[60..64].copy_from_slice(&self.extent[1].to_le_bytes());
+        b[64..68].copy_from_slice(&self.extent[2].to_le_bytes());
+        b
+    }
+
+    /// Decode from a 68-byte slice.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        if body.len() != Self::SIZE {
+            return Err(FrameBodyError::WrongLength {
+                op: "ImageCopyRegion", expected: Self::SIZE, got: body.len(),
+            });
+        }
+        Ok(Self {
+            src_subresource: ImageSubresourceLayers::from_bytes(&body[0..16])?,
+            src_offset: [
+                i32::from_le_bytes(body[16..20].try_into().unwrap()),
+                i32::from_le_bytes(body[20..24].try_into().unwrap()),
+                i32::from_le_bytes(body[24..28].try_into().unwrap()),
+            ],
+            dst_subresource: ImageSubresourceLayers::from_bytes(&body[28..44])?,
+            dst_offset: [
+                i32::from_le_bytes(body[44..48].try_into().unwrap()),
+                i32::from_le_bytes(body[48..52].try_into().unwrap()),
+                i32::from_le_bytes(body[52..56].try_into().unwrap()),
+            ],
+            extent: [
+                u32::from_le_bytes(body[56..60].try_into().unwrap()),
+                u32::from_le_bytes(body[60..64].try_into().unwrap()),
+                u32::from_le_bytes(body[64..68].try_into().unwrap()),
+            ],
+        })
+    }
+}
+
+/// Body of [`FrameOp::CopyImage`] — mirrors `vkCmdCopyImage`.
+/// Header (24 bytes): `{ src_image_id u32, dst_image_id u32, src_layout u32,
+/// dst_layout u32, region_count u32, _pad u32 }`, followed by `region_count` × 68 B.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyImageCmd {
+    /// Source image resource ID.
+    pub src_image_id: u32,
+    /// Destination image resource ID.
+    pub dst_image_id: u32,
+    /// Source `VkImageLayout`.
+    pub src_layout: u32,
+    /// Destination `VkImageLayout`.
+    pub dst_layout: u32,
+    /// Copy regions.
+    pub regions: Vec<ImageCopyRegion>,
+}
+
+impl CopyImageCmd {
+    /// Encode to wire bytes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(24 + self.regions.len() * ImageCopyRegion::SIZE);
+        b.extend_from_slice(&self.src_image_id.to_le_bytes());
+        b.extend_from_slice(&self.dst_image_id.to_le_bytes());
+        b.extend_from_slice(&self.src_layout.to_le_bytes());
+        b.extend_from_slice(&self.dst_layout.to_le_bytes());
+        b.extend_from_slice(&(self.regions.len() as u32).to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        for r in &self.regions {
+            b.extend_from_slice(&r.to_bytes());
+        }
+        b
+    }
+
+    /// Decode from wire bytes with bounded region count.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        if body.len() < 24 {
+            return Err(FrameBodyError::WrongLength {
+                op: "CopyImage", expected: 24, got: body.len(),
+            });
+        }
+        let src_image_id = u32::from_le_bytes(body[ 0.. 4].try_into().unwrap());
+        let dst_image_id = u32::from_le_bytes(body[ 4.. 8].try_into().unwrap());
+        let src_layout   = u32::from_le_bytes(body[ 8..12].try_into().unwrap());
+        let dst_layout   = u32::from_le_bytes(body[12..16].try_into().unwrap());
+        let count        = u32::from_le_bytes(body[16..20].try_into().unwrap()) as usize;
+        if count > MAX_COPY_REGIONS {
+            return Err(FrameBodyError::CountTooLarge {
+                op: "CopyImage", count, max: MAX_COPY_REGIONS,
+            });
+        }
+        let expected = 24 + count * ImageCopyRegion::SIZE;
+        if body.len() != expected {
+            return Err(FrameBodyError::WrongLength {
+                op: "CopyImage", expected, got: body.len(),
+            });
+        }
+        let mut regions = Vec::with_capacity(count);
+        for i in 0..count {
+            let off = 24 + i * ImageCopyRegion::SIZE;
+            regions.push(ImageCopyRegion::from_bytes(&body[off..off + ImageCopyRegion::SIZE])?);
+        }
+        Ok(Self { src_image_id, dst_image_id, src_layout, dst_layout, regions })
+    }
+}
+
+/// Single attachment clear entry (`VkClearAttachment`). 24 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClearAttachment {
+    /// `VkImageAspectFlags` (color / depth / stencil).
+    pub aspect_mask: u32,
+    /// Color attachment index (ignored for depth/stencil).
+    pub color_attachment: u32,
+    /// Raw 16-byte `VkClearValue` union.
+    pub clear_value: [u8; 16],
+}
+
+impl ClearAttachment {
+    /// Serialised length in bytes.
+    pub const SIZE: usize = 24;
+
+    /// Encode into a fixed-size little-endian byte array.
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[0..4].copy_from_slice(&self.aspect_mask.to_le_bytes());
+        b[4..8].copy_from_slice(&self.color_attachment.to_le_bytes());
+        b[8..24].copy_from_slice(&self.clear_value);
+        b
+    }
+
+    /// Decode from a 24-byte slice.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        if body.len() != Self::SIZE {
+            return Err(FrameBodyError::WrongLength {
+                op: "ClearAttachment", expected: Self::SIZE, got: body.len(),
+            });
+        }
+        Ok(Self {
+            aspect_mask:      u32::from_le_bytes(body[0..4].try_into().unwrap()),
+            color_attachment: u32::from_le_bytes(body[4..8].try_into().unwrap()),
+            clear_value:      body[8..24].try_into().unwrap(),
+        })
+    }
+}
+
+/// Single clear rectangle (`VkClearRect`). 24 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClearRect {
+    /// Rectangle X offset.
+    pub x: i32,
+    /// Rectangle Y offset.
+    pub y: i32,
+    /// Rectangle width.
+    pub width: u32,
+    /// Rectangle height.
+    pub height: u32,
+    /// First array layer.
+    pub base_array_layer: u32,
+    /// Number of array layers.
+    pub layer_count: u32,
+}
+
+impl ClearRect {
+    /// Serialised length in bytes.
+    pub const SIZE: usize = 24;
+
+    /// Encode into a fixed-size little-endian byte array.
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[ 0.. 4].copy_from_slice(&self.x.to_le_bytes());
+        b[ 4.. 8].copy_from_slice(&self.y.to_le_bytes());
+        b[ 8..12].copy_from_slice(&self.width.to_le_bytes());
+        b[12..16].copy_from_slice(&self.height.to_le_bytes());
+        b[16..20].copy_from_slice(&self.base_array_layer.to_le_bytes());
+        b[20..24].copy_from_slice(&self.layer_count.to_le_bytes());
+        b
+    }
+
+    /// Decode from a 24-byte slice.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        if body.len() != Self::SIZE {
+            return Err(FrameBodyError::WrongLength {
+                op: "ClearRect", expected: Self::SIZE, got: body.len(),
+            });
+        }
+        Ok(Self {
+            x:                i32::from_le_bytes(body[ 0.. 4].try_into().unwrap()),
+            y:                i32::from_le_bytes(body[ 4.. 8].try_into().unwrap()),
+            width:            u32::from_le_bytes(body[ 8..12].try_into().unwrap()),
+            height:           u32::from_le_bytes(body[12..16].try_into().unwrap()),
+            base_array_layer: u32::from_le_bytes(body[16..20].try_into().unwrap()),
+            layer_count:      u32::from_le_bytes(body[20..24].try_into().unwrap()),
+        })
+    }
+}
+
+/// Body of [`FrameOp::ClearAttachments`] — mirrors `vkCmdClearAttachments`.
+/// Header (8 bytes): `{ attachment_count u32, rect_count u32 }`,
+/// followed by `attachment_count` × 24 B and `rect_count` × 24 B.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClearAttachmentsCmd {
+    /// Attachments to clear.
+    pub attachments: Vec<ClearAttachment>,
+    /// Regions to clear.
+    pub rects: Vec<ClearRect>,
+}
+
+impl ClearAttachmentsCmd {
+    /// Encode to wire bytes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(
+            8 + self.attachments.len() * ClearAttachment::SIZE + self.rects.len() * ClearRect::SIZE,
+        );
+        b.extend_from_slice(&(self.attachments.len() as u32).to_le_bytes());
+        b.extend_from_slice(&(self.rects.len() as u32).to_le_bytes());
+        for a in &self.attachments {
+            b.extend_from_slice(&a.to_bytes());
+        }
+        for r in &self.rects {
+            b.extend_from_slice(&r.to_bytes());
+        }
+        b
+    }
+
+    /// Decode from wire bytes with bounded counts.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        if body.len() < 8 {
+            return Err(FrameBodyError::WrongLength {
+                op: "ClearAttachments", expected: 8, got: body.len(),
+            });
+        }
+        let att_count = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
+        let rect_count = u32::from_le_bytes(body[4..8].try_into().unwrap()) as usize;
+        if att_count > MAX_CLEAR_ATTACHMENTS {
+            return Err(FrameBodyError::CountTooLarge {
+                op: "ClearAttachments", count: att_count, max: MAX_CLEAR_ATTACHMENTS,
+            });
+        }
+        if rect_count > MAX_CLEAR_RECTS {
+            return Err(FrameBodyError::CountTooLarge {
+                op: "ClearAttachments", count: rect_count, max: MAX_CLEAR_RECTS,
+            });
+        }
+        let expected = 8 + att_count * ClearAttachment::SIZE + rect_count * ClearRect::SIZE;
+        if body.len() != expected {
+            return Err(FrameBodyError::WrongLength {
+                op: "ClearAttachments", expected, got: body.len(),
+            });
+        }
+        let mut attachments = Vec::with_capacity(att_count);
+        for i in 0..att_count {
+            let off = 8 + i * ClearAttachment::SIZE;
+            attachments.push(ClearAttachment::from_bytes(&body[off..off + ClearAttachment::SIZE])?);
+        }
+        let rects_base = 8 + att_count * ClearAttachment::SIZE;
+        let mut rects = Vec::with_capacity(rect_count);
+        for i in 0..rect_count {
+            let off = rects_base + i * ClearRect::SIZE;
+            rects.push(ClearRect::from_bytes(&body[off..off + ClearRect::SIZE])?);
+        }
+        Ok(Self { attachments, rects })
+    }
+}
+
+/// Geometry input descriptor inside [`BuildAsEntry`]. 56 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuildAsGeometry {
+    /// `VkGeometryTypeKHR` (0 = Triangles, 1 = Aabbs, 2 = Instances).
+    pub geometry_type: u32,
+    /// `VkGeometryFlagsKHR`.
+    pub flags: u32,
+    /// `VkFormat` of vertex positions (Triangles).
+    pub vertex_format: u32,
+    /// `VkIndexType` (Triangles; `VK_INDEX_TYPE_NONE_KHR` if unindexed).
+    pub index_type: u32,
+    /// Device address of vertexData / aabbData / instanceData.
+    pub data_address: u64,
+    /// Stride in bytes for vertices/AABBs, or `arrayOfPointers` (0/1) for Instances.
+    pub stride_or_array_of_pointers: u64,
+    /// Device address of indexData (Triangles).
+    pub index_address: u64,
+    /// Device address of transformData (Triangles).
+    pub transform_address: u64,
+    /// Maximum vertex index + 1 (Triangles).
+    pub max_vertex: u32,
+}
+
+impl BuildAsGeometry {
+    /// Serialised length in bytes.
+    pub const SIZE: usize = 56;
+
+    /// Encode into a fixed-size little-endian byte array.
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[ 0.. 4].copy_from_slice(&self.geometry_type.to_le_bytes());
+        b[ 4.. 8].copy_from_slice(&self.flags.to_le_bytes());
+        b[ 8..12].copy_from_slice(&self.vertex_format.to_le_bytes());
+        b[12..16].copy_from_slice(&self.index_type.to_le_bytes());
+        b[16..24].copy_from_slice(&self.data_address.to_le_bytes());
+        b[24..32].copy_from_slice(&self.stride_or_array_of_pointers.to_le_bytes());
+        b[32..40].copy_from_slice(&self.index_address.to_le_bytes());
+        b[40..48].copy_from_slice(&self.transform_address.to_le_bytes());
+        b[48..52].copy_from_slice(&self.max_vertex.to_le_bytes());
+        b
+    }
+
+    /// Decode from a 56-byte slice.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        if body.len() != Self::SIZE {
+            return Err(FrameBodyError::WrongLength {
+                op: "BuildAsGeometry", expected: Self::SIZE, got: body.len(),
+            });
+        }
+        Ok(Self {
+            geometry_type: u32::from_le_bytes(body[ 0.. 4].try_into().unwrap()),
+            flags:         u32::from_le_bytes(body[ 4.. 8].try_into().unwrap()),
+            vertex_format: u32::from_le_bytes(body[ 8..12].try_into().unwrap()),
+            index_type:    u32::from_le_bytes(body[12..16].try_into().unwrap()),
+            data_address:  u64::from_le_bytes(body[16..24].try_into().unwrap()),
+            stride_or_array_of_pointers: u64::from_le_bytes(body[24..32].try_into().unwrap()),
+            index_address:     u64::from_le_bytes(body[32..40].try_into().unwrap()),
+            transform_address: u64::from_le_bytes(body[40..48].try_into().unwrap()),
+            max_vertex:        u32::from_le_bytes(body[48..52].try_into().unwrap()),
+        })
+    }
+}
+
+/// Build range info (`VkAccelerationStructureBuildRangeInfoKHR`). 16 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuildAsRangeInfo {
+    /// Number of primitives (triangles / AABBs / instances) to build.
+    pub primitive_count: u32,
+    /// Byte offset into index/vertex/AABB/instance data.
+    pub primitive_offset: u32,
+    /// First vertex index (Triangles).
+    pub first_vertex: u32,
+    /// Byte offset into transform data (Triangles).
+    pub transform_offset: u32,
+}
+
+impl BuildAsRangeInfo {
+    /// Serialised length in bytes.
+    pub const SIZE: usize = 16;
+
+    /// Encode into a fixed-size little-endian byte array.
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[ 0.. 4].copy_from_slice(&self.primitive_count.to_le_bytes());
+        b[ 4.. 8].copy_from_slice(&self.primitive_offset.to_le_bytes());
+        b[ 8..12].copy_from_slice(&self.first_vertex.to_le_bytes());
+        b[12..16].copy_from_slice(&self.transform_offset.to_le_bytes());
+        b
+    }
+
+    /// Decode from a 16-byte slice.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        if body.len() != Self::SIZE {
+            return Err(FrameBodyError::WrongLength {
+                op: "BuildAsRangeInfo", expected: Self::SIZE, got: body.len(),
+            });
+        }
+        Ok(Self {
+            primitive_count:  u32::from_le_bytes(body[ 0.. 4].try_into().unwrap()),
+            primitive_offset: u32::from_le_bytes(body[ 4.. 8].try_into().unwrap()),
+            first_vertex:     u32::from_le_bytes(body[ 8..12].try_into().unwrap()),
+            transform_offset: u32::from_le_bytes(body[12..16].try_into().unwrap()),
+        })
+    }
+}
+
+/// Single acceleration structure build entry inside [`BuildAccelerationStructuresCmd`].
+/// 40-byte header followed by `geometries` (56 B each) and matching `ranges` (16 B each).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildAsEntry {
+    /// `VkAccelerationStructureTypeKHR` (0 = TLAS, 1 = BLAS, 2 = Generic).
+    pub as_kind: u32,
+    /// `VkBuildAccelerationStructureFlagsKHR`.
+    pub flags: u32,
+    /// `VkBuildAccelerationStructureModeKHR` (0 = Build, 1 = Update).
+    pub mode: u32,
+    /// Source acceleration structure `ResourceId::raw()` (0 if none).
+    pub src_as_id: u32,
+    /// Destination acceleration structure `ResourceId::raw()`.
+    pub dst_as_id: u32,
+    /// Scratch buffer GPU virtual address.
+    pub scratch_address: u64,
+    /// Geometries for this build.
+    pub geometries: Vec<BuildAsGeometry>,
+    /// Build range infos (1:1 with `geometries`).
+    pub ranges: Vec<BuildAsRangeInfo>,
+}
+
+impl BuildAsEntry {
+    /// Fixed entry header size in bytes.
+    pub const HEADER_SIZE: usize = 40;
+
+    /// Encode this entry into `out`.
+    pub fn write_to(&self, out: &mut Vec<u8>) {
+        let count = self.geometries.len().min(self.ranges.len());
+        out.extend_from_slice(&self.as_kind.to_le_bytes());
+        out.extend_from_slice(&self.flags.to_le_bytes());
+        out.extend_from_slice(&self.mode.to_le_bytes());
+        out.extend_from_slice(&self.src_as_id.to_le_bytes());
+        out.extend_from_slice(&self.dst_as_id.to_le_bytes());
+        out.extend_from_slice(&(count as u32).to_le_bytes());
+        out.extend_from_slice(&self.scratch_address.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        for g in self.geometries.iter().take(count) {
+            out.extend_from_slice(&g.to_bytes());
+        }
+        for r in self.ranges.iter().take(count) {
+            out.extend_from_slice(&r.to_bytes());
+        }
+    }
+
+    /// Decode one entry starting at the front of `slice`, returning `(entry, bytes_consumed)`.
+    pub fn decode_from(slice: &[u8]) -> Result<(Self, usize), FrameBodyError> {
+        if slice.len() < Self::HEADER_SIZE {
+            return Err(FrameBodyError::WrongLength {
+                op: "BuildAsEntry", expected: Self::HEADER_SIZE, got: slice.len(),
+            });
+        }
+        let as_kind   = u32::from_le_bytes(slice[ 0.. 4].try_into().unwrap());
+        let flags     = u32::from_le_bytes(slice[ 4.. 8].try_into().unwrap());
+        let mode      = u32::from_le_bytes(slice[ 8..12].try_into().unwrap());
+        let src_as_id = u32::from_le_bytes(slice[12..16].try_into().unwrap());
+        let dst_as_id = u32::from_le_bytes(slice[16..20].try_into().unwrap());
+        let count     = u32::from_le_bytes(slice[20..24].try_into().unwrap()) as usize;
+        let scratch_address = u64::from_le_bytes(slice[24..32].try_into().unwrap());
+        if count > MAX_AS_BUILD_GEOMETRIES {
+            return Err(FrameBodyError::CountTooLarge {
+                op: "BuildAsEntry", count, max: MAX_AS_BUILD_GEOMETRIES,
+            });
+        }
+        let entry_size = Self::HEADER_SIZE
+            + count * (BuildAsGeometry::SIZE + BuildAsRangeInfo::SIZE);
+        if slice.len() < entry_size {
+            return Err(FrameBodyError::WrongLength {
+                op: "BuildAsEntry", expected: entry_size, got: slice.len(),
+            });
+        }
+        let mut geometries = Vec::with_capacity(count);
+        let mut off = Self::HEADER_SIZE;
+        for _ in 0..count {
+            geometries.push(BuildAsGeometry::from_bytes(&slice[off..off + BuildAsGeometry::SIZE])?);
+            off += BuildAsGeometry::SIZE;
+        }
+        let mut ranges = Vec::with_capacity(count);
+        for _ in 0..count {
+            ranges.push(BuildAsRangeInfo::from_bytes(&slice[off..off + BuildAsRangeInfo::SIZE])?);
+            off += BuildAsRangeInfo::SIZE;
+        }
+        Ok((
+            Self {
+                as_kind,
+                flags,
+                mode,
+                src_as_id,
+                dst_as_id,
+                scratch_address,
+                geometries,
+                ranges,
+            },
+            entry_size,
+        ))
+    }
+}
+
+/// Body of [`FrameOp::BuildAccelerationStructures`] — mirrors
+/// `vkCmdBuildAccelerationStructuresKHR`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildAccelerationStructuresCmd {
+    /// Acceleration structure builds in this command.
+    pub entries: Vec<BuildAsEntry>,
+}
+
+impl BuildAccelerationStructuresCmd {
+    /// Encode to wire bytes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(4 + self.entries.len() * BuildAsEntry::HEADER_SIZE);
+        b.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
+        for e in &self.entries {
+            e.write_to(&mut b);
+        }
+        b
+    }
+
+    /// Decode from wire bytes with bounded entry count.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        if body.len() < 4 {
+            return Err(FrameBodyError::WrongLength {
+                op: "BuildAccelerationStructures", expected: 4, got: body.len(),
+            });
+        }
+        let entry_count = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
+        if entry_count > MAX_AS_BUILD_ENTRIES {
+            return Err(FrameBodyError::CountTooLarge {
+                op: "BuildAccelerationStructures", count: entry_count, max: MAX_AS_BUILD_ENTRIES,
+            });
+        }
+        let mut entries = Vec::with_capacity(entry_count);
+        let mut off = 4;
+        for _ in 0..entry_count {
+            let (entry, used) = BuildAsEntry::decode_from(&body[off..])?;
+            entries.push(entry);
+            off += used;
+        }
+        if off != body.len() {
+            return Err(FrameBodyError::WrongLength {
+                op: "BuildAccelerationStructures", expected: off, got: body.len(),
+            });
+        }
+        Ok(Self { entries })
+    }
+}
+
+/// Shader binding table region (`VkStridedDeviceAddressRegionKHR`). 24 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StridedDeviceAddressRegion {
+    /// GPU virtual address of the start of the SBT table.
+    pub device_address: u64,
+    /// Byte stride between consecutive records.
+    pub stride: u64,
+    /// Total byte size of the table.
+    pub size: u64,
+}
+
+impl StridedDeviceAddressRegion {
+    /// Serialised region length in bytes.
+    pub const SIZE: usize = 24;
+
+    /// Encode into a fixed-size little-endian byte array.
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[ 0.. 8].copy_from_slice(&self.device_address.to_le_bytes());
+        b[ 8..16].copy_from_slice(&self.stride.to_le_bytes());
+        b[16..24].copy_from_slice(&self.size.to_le_bytes());
+        b
+    }
+
+    /// Decode from a 24-byte slice.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        if body.len() != Self::SIZE {
+            return Err(FrameBodyError::WrongLength {
+                op: "StridedDeviceAddressRegion", expected: Self::SIZE, got: body.len(),
+            });
+        }
+        Ok(Self {
+            device_address: u64::from_le_bytes(body[ 0.. 8].try_into().unwrap()),
+            stride:         u64::from_le_bytes(body[ 8..16].try_into().unwrap()),
+            size:           u64::from_le_bytes(body[16..24].try_into().unwrap()),
+        })
+    }
+}
+
+/// Body of [`FrameOp::TraceRays`] — mirrors `vkCmdTraceRaysKHR`. 108 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TraceRaysCmd {
+    /// Ray-generation SBT region.
+    pub raygen: StridedDeviceAddressRegion,
+    /// Miss SBT region.
+    pub miss: StridedDeviceAddressRegion,
+    /// Hit-group SBT region.
+    pub hit: StridedDeviceAddressRegion,
+    /// Callable SBT region.
+    pub callable: StridedDeviceAddressRegion,
+    /// Ray launch width.
+    pub width: u32,
+    /// Ray launch height.
+    pub height: u32,
+    /// Ray launch depth.
+    pub depth: u32,
+}
+
+impl TraceRaysCmd {
+    /// Serialised body length in bytes.
+    pub const SIZE: usize = 108;
+
+    /// Encode into a fixed-size little-endian byte array.
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[ 0.. 24].copy_from_slice(&self.raygen.to_bytes());
+        b[24.. 48].copy_from_slice(&self.miss.to_bytes());
+        b[48.. 72].copy_from_slice(&self.hit.to_bytes());
+        b[72.. 96].copy_from_slice(&self.callable.to_bytes());
+        b[96..100].copy_from_slice(&self.width.to_le_bytes());
+        b[100..104].copy_from_slice(&self.height.to_le_bytes());
+        b[104..108].copy_from_slice(&self.depth.to_le_bytes());
+        b
+    }
+
+    /// Decode from a 108-byte slice.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        if body.len() != Self::SIZE {
+            return Err(FrameBodyError::WrongLength {
+                op: "TraceRays", expected: Self::SIZE, got: body.len(),
+            });
+        }
+        Ok(Self {
+            raygen:   StridedDeviceAddressRegion::from_bytes(&body[ 0..24])?,
+            miss:     StridedDeviceAddressRegion::from_bytes(&body[24..48])?,
+            hit:      StridedDeviceAddressRegion::from_bytes(&body[48..72])?,
+            callable: StridedDeviceAddressRegion::from_bytes(&body[72..96])?,
+            width:    u32::from_le_bytes(body[ 96..100].try_into().unwrap()),
+            height:   u32::from_le_bytes(body[100..104].try_into().unwrap()),
+            depth:    u32::from_le_bytes(body[104..108].try_into().unwrap()),
+        })
+    }
+}
+
 /// Errors raised by typed body decoders.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum FrameBodyError {
@@ -626,6 +1678,16 @@ pub enum FrameBodyError {
         expected: usize,
         /// Actual size in bytes.
         got: usize,
+    },
+    /// A variable-length record's declared count exceeded the safety cap.
+    #[error("body for {op} count {count} exceeds maximum {max}")]
+    CountTooLarge {
+        /// Op name.
+        op: &'static str,
+        /// Declared count.
+        count: usize,
+        /// Maximum allowed count.
+        max: usize,
     },
     /// `BindIndexBufCmd::index_type` was not a recognised tag.
     #[error("unknown index type {0}")]
@@ -675,6 +1737,14 @@ impl FrameBuilder {
         self.push(FrameOp::Dispatch, &cmd.to_bytes())
     }
 
+    /// Encode and append a [`FrameOp::BindDescriptors`] record.
+    pub fn push_bind_descriptors(&mut self, set: u32, writes: &[DescriptorWrite])
+        -> Result<(), FrameDecodeError>
+    {
+        let cmd = BindDescriptorsCmd { set, writes: writes.to_vec() };
+        self.push(FrameOp::BindDescriptors, &cmd.to_bytes())
+    }
+
     /// Encode and append a [`FrameOp::BindDescriptors`] record
     /// binding storage buffers (descriptor type 7) on set 0 —
     /// the compute-pass shape: each `(binding, buffer_id)` pair
@@ -685,22 +1755,11 @@ impl FrameBuilder {
     pub fn push_bind_storage_buffers(&mut self, binds: &[(u32, u32)])
         -> Result<(), FrameDecodeError>
     {
-        // Body: { set u32, write_count u32 } then per write
-        // { binding u32, dtype u32, buffer u32, image u32,
-        //   sampler u32, offset u64, range u64 } = 36 bytes.
-        let mut body = Vec::with_capacity(8 + 36 * binds.len());
-        body.extend_from_slice(&0u32.to_le_bytes());
-        body.extend_from_slice(&(binds.len() as u32).to_le_bytes());
-        for (binding, buffer_id) in binds {
-            body.extend_from_slice(&binding.to_le_bytes());
-            body.extend_from_slice(&7u32.to_le_bytes()); // STORAGE_BUFFER
-            body.extend_from_slice(&buffer_id.to_le_bytes());
-            body.extend_from_slice(&0u32.to_le_bytes()); // image
-            body.extend_from_slice(&0u32.to_le_bytes()); // sampler
-            body.extend_from_slice(&0u64.to_le_bytes()); // offset
-            body.extend_from_slice(&0u64.to_le_bytes()); // range (whole)
-        }
-        self.push(FrameOp::BindDescriptors, &body)
+        let writes: Vec<DescriptorWrite> = binds
+            .iter()
+            .map(|&(binding, buffer_id)| DescriptorWrite::storage_buffer(binding, buffer_id, 0, 0))
+            .collect();
+        self.push_bind_descriptors(0, &writes)
     }
 
     /// Encode and append a [`FrameOp::BindDepthAttachment`] record.
@@ -708,6 +1767,48 @@ impl FrameBuilder {
         -> Result<(), FrameDecodeError>
     {
         self.push(FrameOp::BindDepthAttachment, &cmd.to_bytes())
+    }
+
+    /// Encode and append a [`FrameOp::DrawIndexedIndirect`] record.
+    pub fn push_draw_indexed_indirect(&mut self, cmd: DrawIndexedIndirectCmd)
+        -> Result<(), FrameDecodeError>
+    {
+        self.push(FrameOp::DrawIndexedIndirect, &cmd.to_bytes())
+    }
+
+    /// Encode and append a [`FrameOp::CopyBuffer`] record.
+    pub fn push_copy_buffer(&mut self, cmd: &CopyBufferCmd)
+        -> Result<(), FrameDecodeError>
+    {
+        self.push(FrameOp::CopyBuffer, &cmd.to_bytes())
+    }
+
+    /// Encode and append a [`FrameOp::CopyImage`] record.
+    pub fn push_copy_image(&mut self, cmd: &CopyImageCmd)
+        -> Result<(), FrameDecodeError>
+    {
+        self.push(FrameOp::CopyImage, &cmd.to_bytes())
+    }
+
+    /// Encode and append a [`FrameOp::ClearAttachments`] record.
+    pub fn push_clear_attachments(&mut self, cmd: &ClearAttachmentsCmd)
+        -> Result<(), FrameDecodeError>
+    {
+        self.push(FrameOp::ClearAttachments, &cmd.to_bytes())
+    }
+
+    /// Encode and append a [`FrameOp::BuildAccelerationStructures`] record.
+    pub fn push_build_acceleration_structures(&mut self, cmd: &BuildAccelerationStructuresCmd)
+        -> Result<(), FrameDecodeError>
+    {
+        self.push(FrameOp::BuildAccelerationStructures, &cmd.to_bytes())
+    }
+
+    /// Encode and append a [`FrameOp::TraceRays`] record.
+    pub fn push_trace_rays(&mut self, cmd: &TraceRaysCmd)
+        -> Result<(), FrameDecodeError>
+    {
+        self.push(FrameOp::TraceRays, &cmd.to_bytes())
     }
 }
 
@@ -940,5 +2041,160 @@ mod tests {
         let mut d = FrameDecoder::new(&buf);
         let r = d.next();
         assert!(matches!(r, Err(FrameDecodeError::InvalidFlags(0))));
+    }
+
+    #[test]
+    fn bind_descriptors_supports_all_descriptor_types() {
+        let writes = vec![
+            DescriptorWrite::sampler(0, 10),
+            DescriptorWrite::combined_image_sampler(1, 20, 11),
+            DescriptorWrite::sampled_image(2, 21),
+            DescriptorWrite::storage_image(3, 22),
+            DescriptorWrite::uniform_buffer(4, 30, 64, 256),
+            DescriptorWrite::storage_buffer(5, 31, 0, u64::MAX),
+            DescriptorWrite::acceleration_structure(6, 40),
+        ];
+        let mut b = FrameBuilder::new(4096);
+        b.push_bind_descriptors(2, &writes).unwrap();
+        let buf = b.into_buf();
+        let mut d = FrameDecoder::new(&buf);
+        let (op, body) = d.next().unwrap().unwrap();
+        assert_eq!(op, FrameOp::BindDescriptors);
+        let decoded = BindDescriptorsCmd::from_bytes(body).unwrap();
+        assert_eq!(decoded.set, 2);
+        assert_eq!(decoded.writes, writes);
+    }
+
+    #[test]
+    fn copy_and_indirect_and_clear_and_rt_cmds_roundtrip() {
+        let mut b = FrameBuilder::new(8192);
+        let copy_buf = CopyBufferCmd {
+            src_buffer_id: 1,
+            dst_buffer_id: 2,
+            regions: vec![BufferCopyRegion { src_offset: 16, dst_offset: 32, size: 128 }],
+        };
+        let copy_img = CopyImageCmd {
+            src_image_id: 3,
+            dst_image_id: 4,
+            src_layout: 6,
+            dst_layout: 7,
+            regions: vec![ImageCopyRegion {
+                src_subresource: ImageSubresourceLayers {
+                    aspect_mask: 1, mip_level: 0, base_array_layer: 0, layer_count: 1,
+                },
+                src_offset: [1, 2, 0],
+                dst_subresource: ImageSubresourceLayers {
+                    aspect_mask: 1, mip_level: 1, base_array_layer: 0, layer_count: 1,
+                },
+                dst_offset: [3, 4, 0],
+                extent: [64, 32, 1],
+            }],
+        };
+        let draw_ii = DrawIndexedIndirectCmd {
+            buffer_id: 5, offset: 64, draw_count: 3, stride: 20,
+        };
+        let clear = ClearAttachmentsCmd {
+            attachments: vec![ClearAttachment {
+                aspect_mask: 1, color_attachment: 0, clear_value: [0xAA; 16],
+            }],
+            rects: vec![ClearRect {
+                x: 0, y: 0, width: 100, height: 200, base_array_layer: 0, layer_count: 1,
+            }],
+        };
+        let build_as = BuildAccelerationStructuresCmd {
+            entries: vec![BuildAsEntry {
+                as_kind: 1,
+                flags: 0x1,
+                mode: 0,
+                src_as_id: 0,
+                dst_as_id: 42,
+                scratch_address: 0xDEAD_0000,
+                geometries: vec![BuildAsGeometry {
+                    geometry_type: 0,
+                    flags: 1,
+                    vertex_format: 106,
+                    index_type: 1,
+                    data_address: 0x1000_0000,
+                    stride_or_array_of_pointers: 12,
+                    index_address: 0x2000_0000,
+                    transform_address: 0,
+                    max_vertex: 3,
+                }],
+                ranges: vec![BuildAsRangeInfo {
+                    primitive_count: 1,
+                    primitive_offset: 0,
+                    first_vertex: 0,
+                    transform_offset: 0,
+                }],
+            }],
+        };
+        let trace = TraceRaysCmd {
+            raygen: StridedDeviceAddressRegion { device_address: 0x100, stride: 32, size: 32 },
+            miss: StridedDeviceAddressRegion { device_address: 0x200, stride: 32, size: 64 },
+            hit: StridedDeviceAddressRegion { device_address: 0x300, stride: 32, size: 96 },
+            callable: StridedDeviceAddressRegion::default(),
+            width: 1920,
+            height: 1080,
+            depth: 1,
+        };
+
+        b.push_copy_buffer(&copy_buf).unwrap();
+        b.push_copy_image(&copy_img).unwrap();
+        b.push_draw_indexed_indirect(draw_ii).unwrap();
+        b.push_clear_attachments(&clear).unwrap();
+        b.push_build_acceleration_structures(&build_as).unwrap();
+        b.push_trace_rays(&trace).unwrap();
+
+        let bytes = b.into_buf();
+        let mut d = FrameDecoder::new(&bytes);
+
+        let (op, body) = d.next().unwrap().unwrap();
+        assert_eq!(op, FrameOp::CopyBuffer);
+        assert_eq!(CopyBufferCmd::from_bytes(body).unwrap(), copy_buf);
+
+        let (op, body) = d.next().unwrap().unwrap();
+        assert_eq!(op, FrameOp::CopyImage);
+        assert_eq!(CopyImageCmd::from_bytes(body).unwrap(), copy_img);
+
+        let (op, body) = d.next().unwrap().unwrap();
+        assert_eq!(op, FrameOp::DrawIndexedIndirect);
+        assert_eq!(DrawIndexedIndirectCmd::from_bytes(body).unwrap(), draw_ii);
+
+        let (op, body) = d.next().unwrap().unwrap();
+        assert_eq!(op, FrameOp::ClearAttachments);
+        assert_eq!(ClearAttachmentsCmd::from_bytes(body).unwrap(), clear);
+
+        let (op, body) = d.next().unwrap().unwrap();
+        assert_eq!(op, FrameOp::BuildAccelerationStructures);
+        assert_eq!(BuildAccelerationStructuresCmd::from_bytes(body).unwrap(), build_as);
+
+        let (op, body) = d.next().unwrap().unwrap();
+        assert_eq!(op, FrameOp::TraceRays);
+        assert_eq!(TraceRaysCmd::from_bytes(body).unwrap(), trace);
+
+        assert!(d.next().unwrap().is_none());
+    }
+
+    #[test]
+    fn variable_body_decoders_reject_hostile_counts() {
+        let mut bad_desc = [0u8; 8];
+        bad_desc[4..8].copy_from_slice(&((MAX_DESCRIPTOR_WRITES as u32) + 1).to_le_bytes());
+        assert!(matches!(
+            BindDescriptorsCmd::from_bytes(&bad_desc),
+            Err(FrameBodyError::CountTooLarge { op: "BindDescriptors", .. }),
+        ));
+
+        let mut bad_copy = [0u8; 12];
+        bad_copy[8..12].copy_from_slice(&((MAX_COPY_REGIONS as u32) + 1).to_le_bytes());
+        assert!(matches!(
+            CopyBufferCmd::from_bytes(&bad_copy),
+            Err(FrameBodyError::CountTooLarge { op: "CopyBuffer", .. }),
+        ));
+
+        let bad_as = ((MAX_AS_BUILD_ENTRIES as u32) + 1).to_le_bytes();
+        assert!(matches!(
+            BuildAccelerationStructuresCmd::from_bytes(&bad_as),
+            Err(FrameBodyError::CountTooLarge { op: "BuildAccelerationStructures", .. }),
+        ));
     }
 }

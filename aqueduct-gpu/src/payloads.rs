@@ -109,6 +109,18 @@ impl HandshakeResponse {
     pub const CAPS_TIER1_TEXTURE:   u64 = 1 << 10;
     /// SoftwareBackend can rasterise atrium-core's path op.
     pub const CAPS_TIER1_PATH:      u64 = 1 << 11;
+
+    // ─── Vulkan 1.3 & Hardware Ray Tracing capabilities ──────────
+
+    /// Host supports full Vulkan 1.3 graphics (`VK_KHR_dynamic_rendering`,
+    /// `VK_KHR_synchronization2`, `VK_KHR_push_descriptor`, copy/indirect ops).
+    pub const CAPS_FULL_GRAPHICS:         u64 = 1 << 12;
+    /// Host supports `VK_KHR_buffer_device_address`.
+    pub const CAPS_BUFFER_DEVICE_ADDRESS: u64 = 1 << 13;
+    /// Host supports `VK_KHR_ray_query` and acceleration structures.
+    pub const CAPS_RAY_QUERY:             u64 = 1 << 14;
+    /// Host supports `VK_KHR_ray_tracing_pipeline`.
+    pub const CAPS_RAY_TRACING_PIPELINE:  u64 = 1 << 15;
 }
 
 // ───── Memory regions ─────────────────────────────────────────────
@@ -315,6 +327,21 @@ pub struct BufferReadResponse {
     pub diagnostic: Option<String>,
 }
 
+/// Client → server: query the GPU virtual address of a buffer
+/// (`OP_GPU_BUFFER_DEVICE_ADDRESS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BufferDeviceAddressPayload {
+    /// Target buffer resource ID.
+    pub buffer_id: ResourceId,
+}
+
+/// Server → client: response to [`BufferDeviceAddressPayload`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BufferDeviceAddressResponse {
+    /// GPU virtual address of the buffer (0 if unavailable/invalid).
+    pub address: u64,
+}
+
 // ───── Samplers ───────────────────────────────────────────────────
 
 /// Client → server: create a sampler. ID pre-assigned; no response.
@@ -461,6 +488,8 @@ pub enum PipelineKind {
     Graphics = 1,
     /// Compute pipeline.
     Compute  = 2,
+    /// Ray-tracing pipeline.
+    RayTracing = 3,
 }
 
 /// Destroy a pipeline.
@@ -468,6 +497,174 @@ pub enum PipelineKind {
 pub struct PipelineDestroyPayload {
     /// The pipeline to release.
     pub pipeline_id: ResourceId,
+}
+
+// ───── Acceleration structures & ray tracing ──────────────────────
+
+/// Kind of Vulkan acceleration structure (`VkAccelerationStructureTypeKHR`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum AccelerationStructureKind {
+    /// Top-level acceleration structure (`VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR`).
+    TopLevel = 0,
+    /// Bottom-level acceleration structure (`VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR`).
+    BottomLevel = 1,
+    /// Generic acceleration structure (`VK_ACCELERATION_STRUCTURE_TYPE_GENERIC_KHR`).
+    Generic = 2,
+}
+
+/// Client → server: create an acceleration structure (`OP_GPU_AS_CREATE`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AsCreatePayload {
+    /// Client-assigned ID for the acceleration structure.
+    pub as_id: ResourceId,
+    /// Storage buffer backing this acceleration structure.
+    pub buffer_id: ResourceId,
+    /// Byte offset within `buffer_id`.
+    pub offset: u64,
+    /// Storage byte size for the acceleration structure.
+    pub size: u64,
+    /// Acceleration structure kind (TLAS / BLAS / Generic).
+    pub kind: AccelerationStructureKind,
+    /// `VkAccelerationStructureCreateFlagsKHR` bitmask.
+    pub create_flags: u32,
+}
+
+/// Server → client: response to [`AsCreatePayload`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AsCreateResponse {
+    /// Echoes the created acceleration structure ID.
+    pub as_id: ResourceId,
+    /// GPU virtual address assigned to the acceleration structure (0 on failure).
+    pub device_address: u64,
+}
+
+/// Client → server: destroy an acceleration structure (`OP_GPU_AS_DESTROY`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AsDestroyPayload {
+    /// The acceleration structure to release.
+    pub as_id: ResourceId,
+}
+
+/// Per-geometry sizing summary for [`AsBuildSizesPayload`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AsBuildGeometryDesc {
+    /// `VkGeometryTypeKHR` (0 = Triangles, 1 = Aabbs, 2 = Instances).
+    pub geometry_type: u32,
+    /// `VkGeometryFlagsKHR` bitmask.
+    pub flags: u32,
+    /// Maximum primitive count for this geometry (`pMaxPrimitiveCounts[i]`).
+    pub max_primitive_count: u32,
+    /// Maximum vertex index + 1 for triangle geometries (`maxVertex`).
+    pub max_vertex: u32,
+    /// `VkFormat` for vertex positions (0 if not triangles).
+    pub vertex_format: u32,
+    /// `VkIndexType` for triangle indices (`VK_INDEX_TYPE_NONE_KHR` if unindexed).
+    pub index_type: u32,
+}
+
+/// Client → server: query required storage and scratch sizes for an
+/// acceleration structure build (`OP_GPU_AS_BUILD_SIZES`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AsBuildSizesPayload {
+    /// Target acceleration structure kind.
+    pub kind: AccelerationStructureKind,
+    /// `VkBuildAccelerationStructureFlagsKHR`.
+    pub build_flags: u32,
+    /// `VkAccelerationStructureBuildTypeKHR` (0 = Host, 1 = Device, 2 = HostOrDevice).
+    pub build_type: u32,
+    /// Per-geometry sizing descriptors.
+    pub geometries: Vec<AsBuildGeometryDesc>,
+}
+
+/// Server → client: response to [`AsBuildSizesPayload`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AsBuildSizesResponse {
+    /// Minimum storage buffer bytes required for the acceleration structure.
+    pub acceleration_structure_size: u64,
+    /// Scratch buffer bytes required for an in-place update.
+    pub update_scratch_size: u64,
+    /// Scratch buffer bytes required for a full build.
+    pub build_scratch_size: u64,
+}
+
+/// One shader stage in a [`RtPipelineCreatePayload`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RtShaderStageDesc {
+    /// `VkShaderStageFlagBits` (Raygen, AnyHit, ClosestHit, Miss, Intersection, Callable).
+    pub stage: u32,
+    /// Resolved daemon shader ID.
+    pub shader_id: ResourceId,
+    /// Entry-point name (e.g. `"main"`).
+    pub entry_point: String,
+    /// Specialization constant `(constant_id, value)` overrides.
+    pub spec_overrides: Vec<(u32, u32)>,
+}
+
+/// One shader group in a [`RtPipelineCreatePayload`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RtShaderGroupDesc {
+    /// `VkRayTracingShaderGroupTypeKHR` (0 = General, 1 = TrianglesHitGroup, 2 = ProceduralHitGroup).
+    pub group_type: u32,
+    /// Stage index for General (raygen/miss/callable), or `u32::MAX` (`VK_SHADER_UNUSED_KHR`).
+    pub general_shader: u32,
+    /// Stage index for ClosestHit, or `u32::MAX`.
+    pub closest_hit_shader: u32,
+    /// Stage index for AnyHit, or `u32::MAX`.
+    pub any_hit_shader: u32,
+    /// Stage index for Intersection, or `u32::MAX`.
+    pub intersection_shader: u32,
+}
+
+/// Client → server: create a ray-tracing pipeline (`OP_GPU_RT_PIPELINE_CREATE`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RtPipelineCreatePayload {
+    /// Client-assigned pipeline ID.
+    pub pipeline_id: ResourceId,
+    /// `VkPipelineCreateFlags`.
+    pub flags: u32,
+    /// Shader stages referenced by `groups`.
+    pub stages: Vec<RtShaderStageDesc>,
+    /// Shader groups (RayGen, Miss, HitGroup, Callable).
+    pub groups: Vec<RtShaderGroupDesc>,
+    /// Maximum ray recursion depth (`maxPipelineRayRecursionDepth`).
+    pub max_ray_recursion_depth: u32,
+    /// Backend-specific optional state blob.
+    pub state_blob: Vec<u8>,
+}
+
+/// Server → client: response to [`RtPipelineCreatePayload`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RtPipelineCreateResponse {
+    /// Echoes the pipeline ID.
+    pub pipeline_id: ResourceId,
+    /// `true` if creation succeeded.
+    pub ok: bool,
+    /// Diagnostic message on failure.
+    pub diagnostic: Option<String>,
+}
+
+/// Client → server: query packed SBT shader group handles
+/// (`OP_GPU_RT_SHADER_GROUP_HANDLES`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RtShaderGroupHandlesPayload {
+    /// Target ray-tracing pipeline ID.
+    pub pipeline_id: ResourceId,
+    /// Index of the first shader group.
+    pub first_group: u32,
+    /// Number of consecutive shader groups.
+    pub group_count: u32,
+}
+
+/// Server → client: response to [`RtShaderGroupHandlesPayload`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RtShaderGroupHandlesResponse {
+    /// Packed shader group handle bytes (`group_count * handle_size`).
+    pub handles: Vec<u8>,
+    /// Stride in bytes of each handle.
+    pub handle_size: u32,
+    /// Diagnostic on error; `None` on success.
+    pub diagnostic: Option<String>,
 }
 
 // ───── Fences ─────────────────────────────────────────────────────

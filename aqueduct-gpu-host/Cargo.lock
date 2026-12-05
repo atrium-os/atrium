@@ -118,6 +118,7 @@ dependencies = [
  "atrium-rdna4-cmd",
  "atrium-rdna4-compiler",
  "atrium-rdna4-oracle",
+ "atrium-rdna4-rt",
  "atrium-spv-frontend",
  "atrium-spv-ir",
  "atrium-spv-loader",
@@ -244,6 +245,13 @@ dependencies = [
  "atrium-rdna4-isa",
  "atrium-spv-frontend",
  "fresco-compute",
+]
+
+[[package]]
+name = "atrium-rdna4-rt"
+version = "0.1.0"
+dependencies = [
+ "rspirv",
 ]
 
 [[package]]

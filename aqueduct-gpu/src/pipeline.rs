@@ -130,9 +130,23 @@ pub struct VertexInputState {
 
 impl VertexInputState {
     /// True if any attribute references a binding not present
-    /// in `bindings` or reads past the binding's stride.
+    /// in `bindings`, reads past the binding's stride, or declares
+    /// duplicate binding or attribute location IDs.
     pub fn validate(&self) -> Result<(), String> {
+        let mut seen_bindings = std::collections::HashSet::with_capacity(self.bindings.len());
+        for b in &self.bindings {
+            if !seen_bindings.insert(b.binding) {
+                return Err(format!("duplicate vertex binding {}", b.binding));
+            }
+        }
+        let mut seen_locations = std::collections::HashSet::with_capacity(self.attributes.len());
         for attr in &self.attributes {
+            if !seen_locations.insert(attr.location) {
+                return Err(format!(
+                    "duplicate vertex attribute @location {}",
+                    attr.location
+                ));
+            }
             let bind = self.bindings.iter().find(|b| b.binding == attr.binding)
                 .ok_or_else(|| format!(
                     "attribute @location {} references unknown binding {}",
@@ -142,7 +156,11 @@ impl VertexInputState {
             // stream size.  For UNORM formats source_byte_size
             // < byte_size since values are quantised down from
             // f32 to u8 in the vertex buffer.
-            let end = (attr.offset as usize) + attr.format.source_byte_size();
+            let end = (attr.offset as usize)
+                .checked_add(attr.format.source_byte_size())
+                .ok_or_else(|| format!(
+                    "attribute @location {} offset {} overflows",
+                    attr.location, attr.offset))?;
             if end > bind.stride as usize {
                 return Err(format!(
                     "attribute @location {} (binding {}, offset {}, size {}) \
@@ -676,6 +694,38 @@ mod tests {
     }
 
     #[test]
+    fn vertex_input_state_rejects_duplicate_binding_and_location_and_overflow() {
+        let dup_bind = VertexInputState {
+            bindings: vec![
+                VertexBindingDesc { binding: 0, stride: 12, per_instance: false },
+                VertexBindingDesc { binding: 0, stride: 16, per_instance: false },
+            ],
+            attributes: vec![],
+        };
+        assert!(dup_bind.validate().unwrap_err().contains("duplicate vertex binding"));
+
+        let dup_loc = VertexInputState {
+            bindings: vec![VertexBindingDesc { binding: 0, stride: 24, per_instance: false }],
+            attributes: vec![
+                VertexAttributeDesc { location: 1, binding: 0, format: VertexFormat::R32Sfloat, offset: 0 },
+                VertexAttributeDesc { location: 1, binding: 0, format: VertexFormat::R32Sfloat, offset: 4 },
+            ],
+        };
+        assert!(dup_loc.validate().unwrap_err().contains("duplicate vertex attribute"));
+
+        let huge_off = VertexInputState {
+            bindings: vec![VertexBindingDesc { binding: 0, stride: u32::MAX, per_instance: false }],
+            attributes: vec![VertexAttributeDesc {
+                location: 0,
+                binding: 0,
+                format: VertexFormat::R32g32b32a32Sfloat,
+                offset: u32::MAX - 2,
+            }],
+        };
+        assert!(huge_off.validate().is_err());
+    }
+
+    #[test]
     fn tier2_pipeline_state_blob_postcard_roundtrip() {
         let blob = Tier2PipelineStateBlob {
             vertex_input: VertexInputState {
@@ -695,6 +745,7 @@ mod tests {
             },
             depth: None,
             blend: None,
+            ..Default::default()
         };
         let bytes = postcard::to_allocvec(&blob).unwrap();
         let back: Tier2PipelineStateBlob = postcard::from_bytes(&bytes).unwrap();
@@ -708,6 +759,7 @@ mod tests {
             vertex_input: VertexInputState::default(),
             depth: Some(Tier2DepthState {
                 test_enable: true, write_enable: true,
+                ..Default::default()
             }),
             blend: Some(Tier2BlendState {
                 enable: true,
@@ -719,6 +771,7 @@ mod tests {
                 alpha_op: Tier2BlendOp::Add,
                 write_mask_rgba: [true, true, true, false],
             }),
+            ..Default::default()
         };
         let bytes = postcard::to_allocvec(&blob).unwrap();
         let back: Tier2PipelineStateBlob = postcard::from_bytes(&bytes).unwrap();

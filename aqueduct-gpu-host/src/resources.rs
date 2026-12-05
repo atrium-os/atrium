@@ -31,6 +31,18 @@ pub struct ResourceTable {
     fences:    HashMap<ResourceId, FenceRecord>,
     shaders:   HashMap<ResourceId, ShaderRecord>,
     pipelines: HashMap<ResourceId, PipelineRecord>,
+    accel_structs: HashMap<ResourceId, AsRecord>,
+}
+
+/// Acceleration structure book-keeping.
+#[derive(Debug, Clone)]
+pub struct AsRecord {
+    /// Backing buffer ID.
+    pub buffer_id: ResourceId,
+    /// Byte offset inside the backing buffer.
+    pub offset: u64,
+    /// Storage byte size.
+    pub size: u64,
 }
 
 /// Memory region book-keeping. The actual SHM-fd lives in the
@@ -181,6 +193,11 @@ impl ResourceTable {
         self.buffers.keys().copied()
     }
 
+    /// Iterate over every image id and format this table tracks.
+    pub fn image_entries(&self) -> impl Iterator<Item = (ResourceId, u32)> + '_ {
+        self.images.iter().map(|(&id, rec)| (id, rec.format))
+    }
+
     /// Insert a sampler record.
     pub fn insert_sampler(&mut self, id: ResourceId, rec: SamplerRecord) {
         self.samplers.insert(id, rec);
@@ -188,6 +205,10 @@ impl ResourceTable {
     /// Remove a sampler record.
     pub fn remove_sampler(&mut self, id: ResourceId) -> bool {
         self.samplers.remove(&id).is_some()
+    }
+    /// Iterate over every sampler id this table tracks.
+    pub fn sampler_ids(&self) -> impl Iterator<Item = ResourceId> + '_ {
+        self.samplers.keys().copied()
     }
 
     /// Insert a fence record (initially unsignalled).
@@ -231,6 +252,39 @@ impl ResourceTable {
     pub fn get_pipeline(&self, id: ResourceId) -> Option<&PipelineRecord> {
         self.pipelines.get(&id)
     }
+    /// Iterate over every pipeline id this table tracks.
+    pub fn pipeline_ids(&self) -> impl Iterator<Item = ResourceId> + '_ {
+        self.pipelines.keys().copied()
+    }
+
+    /// Insert an acceleration structure record.
+    pub fn insert_as(&mut self, id: ResourceId, rec: AsRecord) {
+        self.accel_structs.insert(id, rec);
+    }
+    /// Remove an acceleration structure record.
+    pub fn remove_as(&mut self, id: ResourceId) -> bool {
+        self.accel_structs.remove(&id).is_some()
+    }
+    /// Look up an acceleration structure record.
+    pub fn get_as(&self, id: ResourceId) -> Option<&AsRecord> {
+        self.accel_structs.get(&id)
+    }
+    /// Iterate over every acceleration structure id in this table.
+    pub fn as_ids(&self) -> impl Iterator<Item = ResourceId> + '_ {
+        self.accel_structs.keys().copied()
+    }
+    /// True if any live acceleration structure references `buffer_id`.
+    pub fn as_references_buffer(&self, buffer_id: ResourceId) -> bool {
+        self.accel_structs
+            .values()
+            .any(|a| a.buffer_id == buffer_id)
+    }
+    /// True if any live acceleration structure overlaps `[start, end)` in `buffer_id`.
+    pub fn as_overlaps(&self, buffer_id: ResourceId, start: u64, end: u64) -> bool {
+        self.accel_structs.values().any(|a| {
+            a.buffer_id == buffer_id && a.offset < end && start < a.offset.saturating_add(a.size)
+        })
+    }
 
     /// Total live resource count (for telemetry / leak detection).
     pub fn live_count(&self) -> usize {
@@ -241,17 +295,16 @@ impl ResourceTable {
             + self.fences.len()
             + self.shaders.len()
             + self.pipelines.len()
+            + self.accel_structs.len()
     }
 
     /// Validate that an ID's namespace is consumable on this
-    /// connection. Currently accepts `IcdRuntime` (client-allocated)
-    /// and `Bundle(_)` (loaded bundles); rejects `Builtin` from
-    /// untrusted clients (only Atrium-internal callers reference
-    /// built-ins).
+    /// connection for client-created resources. Accepts `IcdRuntime`
+    /// only; rejects `Builtin` and `Bundle(_)` from untrusted clients.
     pub fn validate_namespace(id: ResourceId) -> Result<IdNamespace, &'static str> {
         match id.namespace() {
             Some(IdNamespace::IcdRuntime) => Ok(IdNamespace::IcdRuntime),
-            Some(IdNamespace::Bundle(n))  => Ok(IdNamespace::Bundle(n)),
+            Some(IdNamespace::Bundle(_))  => Err("bundle namespace not valid for client-created resources"),
             Some(IdNamespace::Builtin)    => Err("builtin namespace reserved for Atrium internals"),
             None => Err("invalid namespace tag"),
         }
@@ -298,12 +351,12 @@ mod tests {
     }
 
     #[test]
-    fn validate_namespace_rejects_builtin() {
+    fn validate_namespace_rejects_builtin_and_bundle() {
         let builtin = ResourceId::new(IdNamespace::Builtin, 1);
         assert!(ResourceTable::validate_namespace(builtin).is_err());
         let icd = ResourceId::new(IdNamespace::IcdRuntime, 1);
         assert!(ResourceTable::validate_namespace(icd).is_ok());
         let bundle = ResourceId::new(IdNamespace::Bundle(0x3), 1);
-        assert!(ResourceTable::validate_namespace(bundle).is_ok());
+        assert!(ResourceTable::validate_namespace(bundle).is_err());
     }
 }

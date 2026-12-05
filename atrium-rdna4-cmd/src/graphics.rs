@@ -1,7 +1,12 @@
-//! GFX12 offscreen, linear RGBA8 triangle list on the four-SE R9700.
-//! All addresses refer to storage owned or bound by the graphics service in one VM.
+//! GFX12 (RDNA4) graphics command-stream builder.
+//!
+//! Preserves the original 64x64 prototype [`Draw`] / [`draw`] API while adding
+//! the composable [`RenderPassBuilder`] / [`GraphicsState`] / [`DynamicState`]
+//! API for full offscreen graphics (up to 4096x4096, 4 MRTs, depth/stencil,
+//! blending, rasterizer state, all primitive topologies, indexed/indirect draws,
+//! full 16 user SGPRs per stage, and up to 16 varyings).
 mod regs;
-use crate::Blob;
+use crate::{op, Blob};
 use regs::*;
 
 /// Alignment of each geometry ring base register.
@@ -18,6 +23,22 @@ pub const RING_BYTES: u64 =
     PRIM_OFFSET + (PRIM_PER_SE as u64 * SE_COUNT * SE_COUNT).next_multiple_of(RING_ALIGN);
 /// Physical row pitch of the linear color buffer, independent of the logical viewport.
 pub const COLOR_PITCH: u32 = 64 * 4;
+
+/// Maximum render target width/height supported by [`RenderPassBuilder`].
+pub const MAX_EXTENT: u32 = 4096;
+/// Maximum simultaneous MRT color attachments (`CB_COLOR0..3`).
+pub const MAX_COLOR_ATTACHMENTS: usize = 4;
+/// Maximum VS->PS varyings (`SPI_PS_INPUT_CNTL_0..15`).
+pub const MAX_VARYINGS: usize = 16;
+/// Maximum user SGPRs per shader stage (`SPI_SHADER_USER_DATA_{GS,PS}_0..15`).
+pub const MAX_USER_SGPRS: usize = 16;
+/// Required GPU virtual address & linear pitch alignment for CB/DB attachments.
+pub const TARGET_ALIGN_BYTES: u64 = 256;
+
+const VA_LIMIT: u64 = 1 << 48;
+const SH_BASE: u32 = 0xb000;
+const CTX_BASE: u32 = 0x28000;
+const UC_BASE: u32 = 0x30000;
 
 /// Inputs from resident pipeline objects and buffer bindings in the service.
 pub struct Draw {
@@ -47,9 +68,9 @@ pub struct Draw {
     pub height: u32,
 }
 
-const SH_BASE: u32 = 0xb000;
-const CTX_BASE: u32 = 0x28000;
-const UC_BASE: u32 = 0x30000;
+fn valid_va(va: u64, align: u64, size: u64) -> bool {
+    va != 0 && va % align == 0 && va.checked_add(size).is_some_and(|end| end <= VA_LIMIT)
+}
 
 struct Graphics(Blob);
 
@@ -59,12 +80,15 @@ impl Graphics {
     }
 
     fn regs(&mut self, reg: u32, values: &[u32]) {
+        if values.is_empty() {
+            return;
+        }
         let (opcode, base) = if reg >= UC_BASE {
-            (0x79, UC_BASE)
+            (op::SET_UCONFIG_REG, UC_BASE)
         } else if reg >= CTX_BASE {
-            (0x69, CTX_BASE)
+            (op::SET_CONTEXT_REG, CTX_BASE)
         } else {
-            (0x76, SH_BASE)
+            (op::SET_SH_REG, SH_BASE)
         };
         let header = self.0.header(opcode, values.len() + 1);
         self.0.dw.extend([header, (reg - base) / 4]);
@@ -76,12 +100,12 @@ impl Graphics {
     }
 
     fn shader_mask(&mut self, reg: u32, value: u32) {
-        self.packet(0x9b, &[((reg - SH_BASE) / 4) | (3 << 28), value]);
+        self.packet(op::SET_SH_REG_INDEX, &[((reg - SH_BASE) / 4) | (3 << 28), value]);
     }
 
     fn preamble(&mut self) {
         let context = 1 << 31 | 1 << 24 | 1 << 16 | 1 << 15 | 1 << 1;
-        self.packet(0x28, &[context, context | 1]);
+        self.packet(op::CONTEXT_CONTROL, &[context, context | 1]);
         self.shader_mask(SPI_SHADER_PGM_RSRC3_PS, 0xffff);
         self.reg(SPI_SHADER_REQ_CTRL_PS, 1 | 3 << 1);
         for i in 0..4 {
@@ -205,6 +229,7 @@ impl Graphics {
         self.reg(PA_SC_CONSERVATIVE_RASTERIZATION_CNTL, 1 << 20);
         self.reg(SPI_SHADER_GS_MESHLET_CTRL, 0);
     }
+
     fn target(&mut self, va: u64) {
         self.reg(CB_COLOR0_BASE, (va >> 8) as u32);
         self.reg(CB_COLOR0_VIEW, 0);
@@ -231,6 +256,7 @@ impl Graphics {
         self.reg(DB_ALPHA_TO_MASK, 0);
         self.reg(DB_SHADER_CONTROL, 1 << 4);
     }
+
     fn rasterizer(&mut self) {
         self.reg(PA_SC_AA_CONFIG, 0);
 
@@ -256,7 +282,9 @@ impl Graphics {
         self.reg(SX_PS_DOWNCONVERT, 0);
         self.reg(SX_BLEND_OPT_EPSILON, 0);
         self.reg(SX_BLEND_OPT_CONTROL, 0);
+        self.regs(SX_MRT0_BLEND_OPT, &[0; 8]);
     }
+
     fn rings(&mut self, va: u64) {
         self.regs(
             SPI_GS_THROTTLE_CNTL1,
@@ -355,10 +383,6 @@ impl Graphics {
 /// Build a non-indexed GFX12 draw. The service separately validates allocation
 /// sizes, the vertex binding range, GPU VM ownership and shader interfaces.
 pub fn draw(d: &Draw) -> Result<Vec<u32>, &'static str> {
-    const VA_LIMIT: u64 = 1 << 48;
-    let valid_va = |va: u64, align: u64, size: u64| {
-        va != 0 && va % align == 0 && va.checked_add(size).is_some_and(|end| end <= VA_LIMIT)
-    };
     if !(1..=64).contains(&d.width) || !(1..=64).contains(&d.height) || d.vertex_count != 3 {
         return Err("unsupported offscreen extent or vertex count");
     }
@@ -383,10 +407,1553 @@ pub fn draw(d: &Draw) -> Result<Vec<u32>, &'static str> {
     g.viewport(d.width, d.height);
     g.rasterizer();
     g.shaders(d);
-    g.packet(0x7a, &[((VGT_PRIMITIVE_TYPE - UC_BASE) / 4) | 1 << 28, 4]); // triangle list
-    g.packet(0x2f, &[1]); // NUM_INSTANCES
-    g.packet(0x2d, &[d.vertex_count, 2]); // DRAW_INDEX_AUTO
+    g.packet(op::SET_UCONFIG_REG_INDEX, &[((VGT_PRIMITIVE_TYPE - UC_BASE) / 4) | 1 << 28, 4]); // triangle list
+    g.packet(op::NUM_INSTANCES, &[1]);
+    g.packet(op::DRAW_INDEX_AUTO, &[d.vertex_count, 2]);
     Ok(g.0.dw)
+}
+
+// ---------------------------------------------------------------------------
+// Composable GFX12 RenderPassBuilder / GraphicsState / DynamicState API
+// ---------------------------------------------------------------------------
+
+/// Color render-target formats supported by GFX12 CB attachments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorFormat {
+    /// 8-bit per channel RGBA UNORM (`COLOR_8_8_8_8`, `NUMBER_UNORM`, `SWAP_STD`).
+    Rgba8Unorm,
+    /// 8-bit per channel BGRA UNORM (`COLOR_8_8_8_8`, `NUMBER_UNORM`, `SWAP_ALT`).
+    Bgra8Unorm,
+    /// 8-bit per channel RGBA sRGB (`COLOR_8_8_8_8`, `NUMBER_SRGB`, `SWAP_STD`).
+    Rgba8Srgb,
+    /// 16-bit half-float RGBA (`COLOR_16_16_16_16`, `NUMBER_FLOAT`, `SWAP_STD`).
+    Rgba16F,
+    /// 32-bit float RGBA (`COLOR_32_32_32_32`, `NUMBER_FLOAT`, `SWAP_STD`).
+    Rgba32F,
+}
+
+impl ColorFormat {
+    /// Bytes per pixel.
+    pub const fn bytes_per_pixel(self) -> u32 {
+        match self {
+            Self::Rgba8Unorm | Self::Bgra8Unorm | Self::Rgba8Srgb => 4,
+            Self::Rgba16F => 8,
+            Self::Rgba32F => 16,
+        }
+    }
+
+    /// Minimum 256B-aligned linear pitch in bytes for `width` pixels.
+    pub const fn aligned_pitch_bytes(self, width: u32) -> u32 {
+        (width * self.bytes_per_pixel()).next_multiple_of(TARGET_ALIGN_BYTES as u32)
+    }
+
+    /// Packed `CB_COLORn_INFO` value for linear targets.
+    const fn cb_color_info(self) -> u32 {
+        // ColorFormat enum in gfx12.json:
+        // COLOR_8_8_8_8 = 10, COLOR_16_16_16_16 = 12, COLOR_32_32_32_32 = 14
+        // SurfaceNumber: UNORM = 0, SRGB = 6, FLOAT = 7
+        // SurfaceSwap: SWAP_STD = 0, SWAP_ALT = 1
+        let (fmt, num_type, swap, blend_clamp) = match self {
+            Self::Rgba8Unorm => (10u32, 0u32, 0u32, 1u32),
+            Self::Bgra8Unorm => (10, 0, 1, 1),
+            Self::Rgba8Srgb => (10, 6, 0, 1),
+            Self::Rgba16F => (12, 7, 0, 0),
+            Self::Rgba32F => (14, 7, 0, 0),
+        };
+        fmt | (num_type << 8) | (swap << 11) | (blend_clamp << 15) | (1 << 17) // SIMPLE_FLOAT = 1
+    }
+
+    /// `SPI_SHADER_COL_FORMAT` nibble (`SPI_SHADER_32_ABGR = 9`).
+    const fn spi_col_format(self) -> u32 {
+        let _ = self;
+        9
+    }
+}
+
+/// Linear color attachment bound to `CB_COLOR{0..3}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColorAttachment {
+    /// 256-byte aligned GPU VA of the color surface.
+    pub va: u64,
+    /// Logical width in pixels (`1..=4096`).
+    pub width: u32,
+    /// Logical height in pixels (`1..=4096`).
+    pub height: u32,
+    /// Linear row stride in bytes (`0` = auto-align `width * bpp` to 256 bytes;
+    /// otherwise must be `>= width * bpp` and 256-byte aligned).
+    pub pitch_bytes: u32,
+    /// Surface pixel format.
+    pub format: ColorFormat,
+}
+
+/// Depth/stencil attachment formats supported by GFX12 DB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DepthStencilFormat {
+    /// 32-bit floating-point depth without stencil (`Z_32_FLOAT`).
+    D32Sfloat,
+    /// 24-bit unorm depth + 8-bit stencil (`Z_24`, `STENCIL_8`).
+    D24UnormS8Uint,
+    /// 32-bit floating-point depth + separate 8-bit stencil (`Z_32_FLOAT`, `STENCIL_8`).
+    D32SfloatS8Uint,
+}
+
+impl DepthStencilFormat {
+    const fn db_z_format(self) -> u32 {
+        match self {
+            Self::D32Sfloat | Self::D32SfloatS8Uint => 3, // Z_32_FLOAT
+            Self::D24UnormS8Uint => 2,                    // Z_24
+        }
+    }
+
+    const fn has_stencil(self) -> bool {
+        matches!(self, Self::D24UnormS8Uint | Self::D32SfloatS8Uint)
+    }
+
+    const fn is_float(self) -> bool {
+        matches!(self, Self::D32Sfloat | Self::D32SfloatS8Uint)
+    }
+
+    const fn z_bytes_per_pixel(self) -> u32 {
+        4
+    }
+}
+
+/// Depth/stencil attachment configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DepthStencilAttachment {
+    /// 256-byte aligned depth read base GPU VA.
+    pub z_read_va: u64,
+    /// 256-byte aligned depth write base GPU VA (usually equal to `z_read_va`).
+    pub z_write_va: u64,
+    /// Optional 256-byte aligned stencil read base GPU VA (for `S8` formats).
+    pub stencil_read_va: Option<u64>,
+    /// Optional 256-byte aligned stencil write base GPU VA.
+    pub stencil_write_va: Option<u64>,
+    /// Attachment width in pixels (`1..=4096`).
+    pub width: u32,
+    /// Attachment height in pixels (`1..=4096`).
+    pub height: u32,
+    /// Depth/stencil format.
+    pub format: DepthStencilFormat,
+}
+
+/// Render pass target configuration passed to [`RenderPassBuilder::begin_render_pass`].
+#[derive(Debug, Clone)]
+pub struct RenderPassDesc {
+    /// 64 KiB-aligned GPU VA of the NGG attribute/position/primitive rings ([`RING_BYTES`]).
+    pub rings_va: u64,
+    /// Render area width in pixels (`1..=4096`).
+    pub width: u32,
+    /// Render area height in pixels (`1..=4096`).
+    pub height: u32,
+    /// Color attachments `0..4`.
+    pub color_attachments: Vec<ColorAttachment>,
+    /// Optional depth/stencil attachment.
+    pub depth_stencil: Option<DepthStencilAttachment>,
+}
+
+/// Depth and stencil comparison function (`CompareFrag` in `gfx12.json`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum CompareOp {
+    /// Never pass (`FRAG_NEVER`).
+    Never = 0,
+    /// Pass if incoming < stored (`FRAG_LESS`).
+    Less = 1,
+    /// Pass if incoming == stored (`FRAG_EQUAL`).
+    Equal = 2,
+    /// Pass if incoming <= stored (`FRAG_LEQUAL`).
+    LessOrEqual = 3,
+    /// Pass if incoming > stored (`FRAG_GREATER`).
+    Greater = 4,
+    /// Pass if incoming != stored (`FRAG_NOTEQUAL`).
+    NotEqual = 5,
+    /// Pass if incoming >= stored (`FRAG_GEQUAL`).
+    GreaterOrEqual = 6,
+    /// Always pass (`FRAG_ALWAYS`).
+    #[default]
+    Always = 7,
+}
+
+/// Stencil buffer update operation (`StencilOp` in `gfx12.json`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum StencilOp {
+    /// Keep current value (`STENCIL_KEEP`).
+    #[default]
+    Keep = 0,
+    /// Set to 0 (`STENCIL_ZERO`).
+    Zero = 1,
+    /// Replace with reference (`STENCIL_REPLACE_TEST`).
+    Replace = 3,
+    /// Increment and clamp to 255 (`STENCIL_ADD_CLAMP`).
+    IncrementAndClamp = 5,
+    /// Decrement and clamp to 0 (`STENCIL_SUB_CLAMP`).
+    DecrementAndClamp = 6,
+    /// Bitwise invert (`STENCIL_INVERT`).
+    Invert = 7,
+    /// Increment with wrap (`STENCIL_ADD_WRAP`).
+    IncrementAndWrap = 8,
+    /// Decrement with wrap (`STENCIL_SUB_WRAP`).
+    DecrementAndWrap = 9,
+}
+
+/// Per-face stencil test & action state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StencilFaceState {
+    /// Action when stencil test fails.
+    pub fail_op: StencilOp,
+    /// Action when both stencil and depth tests pass.
+    pub pass_op: StencilOp,
+    /// Action when stencil passes and depth fails.
+    pub depth_fail_op: StencilOp,
+    /// Comparison function.
+    pub compare_op: CompareOp,
+    /// Stencil compare mask.
+    pub compare_mask: u8,
+    /// Stencil write mask.
+    pub write_mask: u8,
+    /// Stencil reference value.
+    pub reference: u8,
+}
+
+impl Default for StencilFaceState {
+    fn default() -> Self {
+        Self {
+            fail_op: StencilOp::Keep,
+            pass_op: StencilOp::Keep,
+            depth_fail_op: StencilOp::Keep,
+            compare_op: CompareOp::Always,
+            compare_mask: 0xff,
+            write_mask: 0xff,
+            reference: 0,
+        }
+    }
+}
+
+/// Depth bias / polygon offset parameters (`PA_SU_POLY_OFFSET_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct DepthBiasState {
+    /// Constant depth bias factor.
+    pub constant_factor: f32,
+    /// Maximum depth bias clamp.
+    pub clamp: f32,
+    /// Slope-dependent depth bias factor.
+    pub slope_factor: f32,
+}
+
+/// Combined depth & stencil pipeline state.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct DepthStencilState {
+    /// Enable depth testing (`DB_DEPTH_CONTROL.Z_ENABLE`).
+    pub depth_test_enable: bool,
+    /// Enable depth buffer writes (`DB_DEPTH_CONTROL.Z_WRITE_ENABLE`).
+    pub depth_write_enable: bool,
+    /// Depth comparison function (`DB_DEPTH_CONTROL.ZFUNC`).
+    pub depth_compare_op: CompareOp,
+    /// Enable depth bounds testing (`DB_DEPTH_CONTROL.DEPTH_BOUNDS_ENABLE`).
+    pub depth_bounds_test_enable: bool,
+    /// Minimum depth bound.
+    pub min_depth_bounds: f32,
+    /// Maximum depth bound.
+    pub max_depth_bounds: f32,
+    /// Enable stencil testing (`DB_DEPTH_CONTROL.STENCIL_ENABLE`).
+    pub stencil_test_enable: bool,
+    /// Front-facing stencil operations, masks, and ref.
+    pub front: StencilFaceState,
+    /// Back-facing stencil operations, masks, and ref.
+    pub back: StencilFaceState,
+    /// Optional polygon depth bias.
+    pub depth_bias: Option<DepthBiasState>,
+}
+
+/// Color/alpha blend factor (`BlendOp` in `gfx12.json`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum BlendFactor {
+    /// `0` (`BLEND_ZERO`).
+    Zero = 0,
+    /// `1` (`BLEND_ONE`).
+    #[default]
+    One = 1,
+    /// Source color (`BLEND_SRC_COLOR`).
+    SrcColor = 2,
+    /// `1 - src.rgb` (`BLEND_ONE_MINUS_SRC_COLOR`).
+    OneMinusSrcColor = 3,
+    /// Source alpha (`BLEND_SRC_ALPHA`).
+    SrcAlpha = 4,
+    /// `1 - src.a` (`BLEND_ONE_MINUS_SRC_ALPHA`).
+    OneMinusSrcAlpha = 5,
+    /// Destination alpha (`BLEND_DST_ALPHA`).
+    DstAlpha = 6,
+    /// `1 - dst.a` (`BLEND_ONE_MINUS_DST_ALPHA`).
+    OneMinusDstAlpha = 7,
+    /// Destination color (`BLEND_DST_COLOR`).
+    DstColor = 8,
+    /// `1 - dst.rgb` (`BLEND_ONE_MINUS_DST_COLOR`).
+    OneMinusDstColor = 9,
+    /// `min(src.a, 1 - dst.a)` (`BLEND_SRC_ALPHA_SATURATE`).
+    SrcAlphaSaturate = 10,
+    /// Constant blend color (`BLEND_CONSTANT_COLOR`).
+    ConstantColor = 11,
+    /// `1 - constant.rgb` (`BLEND_ONE_MINUS_CONSTANT_COLOR`).
+    OneMinusConstantColor = 12,
+    /// Dual-source color 1 (`BLEND_SRC1_COLOR`).
+    Src1Color = 13,
+    /// `1 - src1.rgb` (`BLEND_INV_SRC1_COLOR`).
+    OneMinusSrc1Color = 14,
+    /// Dual-source alpha 1 (`BLEND_SRC1_ALPHA`).
+    Src1Alpha = 15,
+    /// `1 - src1.a` (`BLEND_INV_SRC1_ALPHA`).
+    OneMinusSrc1Alpha = 16,
+    /// Constant blend alpha (`BLEND_CONSTANT_ALPHA`).
+    ConstantAlpha = 17,
+    /// `1 - constant.a` (`BLEND_ONE_MINUS_CONSTANT_ALPHA`).
+    OneMinusConstantAlpha = 18,
+}
+
+/// Blend combine function (`CombFunc` in `gfx12.json`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum BlendOp {
+    /// `src + dst` (`COMB_DST_PLUS_SRC`).
+    #[default]
+    Add = 0,
+    /// `src - dst` (`COMB_SRC_MINUS_DST`).
+    Subtract = 1,
+    /// `min(src, dst)` (`COMB_MIN_DST_SRC`).
+    Min = 2,
+    /// `max(src, dst)` (`COMB_MAX_DST_SRC`).
+    Max = 3,
+    /// `dst - src` (`COMB_DST_MINUS_SRC`).
+    ReverseSubtract = 4,
+}
+
+/// Per-attachment blend and color write mask state (`CB_BLEND{0..3}_CONTROL`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlendAttachmentState {
+    /// Enable blending on this attachment.
+    pub blend_enable: bool,
+    /// Source RGB blend factor.
+    pub src_color_blend_factor: BlendFactor,
+    /// Destination RGB blend factor.
+    pub dst_color_blend_factor: BlendFactor,
+    /// RGB blend combine function.
+    pub color_blend_op: BlendOp,
+    /// Source alpha blend factor.
+    pub src_alpha_blend_factor: BlendFactor,
+    /// Destination alpha blend factor.
+    pub dst_alpha_blend_factor: BlendFactor,
+    /// Alpha blend combine function.
+    pub alpha_blend_op: BlendOp,
+    /// 4-bit RGBA color write mask (`bit0=R, bit1=G, bit2=B, bit3=A`).
+    pub color_write_mask: u8,
+}
+
+impl Default for BlendAttachmentState {
+    fn default() -> Self {
+        Self {
+            blend_enable: false,
+            src_color_blend_factor: BlendFactor::One,
+            dst_color_blend_factor: BlendFactor::Zero,
+            color_blend_op: BlendOp::Add,
+            src_alpha_blend_factor: BlendFactor::One,
+            dst_alpha_blend_factor: BlendFactor::Zero,
+            alpha_blend_op: BlendOp::Add,
+            color_write_mask: 0xf,
+        }
+    }
+}
+
+/// Triangle face culling mode (`PA_SU_SC_MODE_CNTL`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CullMode {
+    /// Do not cull any faces.
+    #[default]
+    None,
+    /// Cull front-facing triangles.
+    Front,
+    /// Cull back-facing triangles.
+    Back,
+    /// Cull all triangles.
+    FrontAndBack,
+}
+
+/// Winding order defining front-facing triangles (`PA_SU_SC_MODE_CNTL.FACE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum FrontFace {
+    /// Counter-clockwise vertices are front-facing (`0`).
+    #[default]
+    CounterClockwise = 0,
+    /// Clockwise vertices are front-facing (`1`).
+    Clockwise = 1,
+}
+
+/// Polygon rasterization mode (`PA_SU_SC_MODE_CNTL.POLYMODE_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum PolygonMode {
+    /// Draw points (`X_DRAW_POINTS`).
+    Point = 0,
+    /// Draw lines / wireframe (`X_DRAW_LINES`).
+    Line = 1,
+    /// Draw filled triangles (`X_DRAW_TRIANGLES`).
+    #[default]
+    Fill = 2,
+}
+
+/// Rasterizer fixed-function state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RasterizerState {
+    /// Face culling mode.
+    pub cull_mode: CullMode,
+    /// Front-face winding order.
+    pub front_face: FrontFace,
+    /// Polygon fill/line/point mode.
+    pub polygon_mode: PolygonMode,
+    /// Clamp depth instead of clipping against `[minDepth, maxDepth]`.
+    pub depth_clamp_enable: bool,
+    /// Discard all primitives prior to rasterization.
+    pub rasterizer_discard_enable: bool,
+    /// True to use last vertex of primitive as provoking vertex (`FLAT_SHADE`).
+    pub provoking_vertex_last: bool,
+}
+
+/// Input-assembly primitive topology (`VGT_PRIMITIVE_TYPE.PRIM_TYPE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum PrimitiveTopology {
+    /// Point list (`DI_PT_POINTLIST`).
+    PointList = 1,
+    /// Line list (`DI_PT_LINELIST`).
+    LineList = 2,
+    /// Line strip (`DI_PT_LINESTRIP`).
+    LineStrip = 3,
+    /// Triangle list (`DI_PT_TRILIST`).
+    #[default]
+    TriangleList = 4,
+    /// Triangle strip (`DI_PT_TRISTRIP`).
+    TriangleStrip = 6,
+}
+
+/// Fragment-shader varying interpolation mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VaryingInterp {
+    /// Perspective-correct smooth interpolation (`FLAT_SHADE = 0`).
+    #[default]
+    Smooth,
+    /// Flat (non-interpolated, provoking vertex) (`FLAT_SHADE = 1`).
+    Flat,
+    /// Screen-space linear (`noperspective`, `FLAT_SHADE = 0`, reads `LINEAR_CENTER`).
+    NoPerspective,
+}
+
+/// Description of one fragment-shader varying slot (`SPI_PS_INPUT_CNTL_i`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VaryingDesc {
+    /// Attribute-ring parameter index written by the vertex shader (`0..16`).
+    pub vs_param_index: u8,
+    /// Interpolation mode.
+    pub interp: VaryingInterp,
+}
+
+/// Complete graphics pipeline state emitted by [`RenderPassBuilder::set_pipeline`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct GraphicsPipelineState {
+    /// 256-byte aligned NGG vertex program GPU VA.
+    pub vs_va: u64,
+    /// 256-byte aligned pixel program GPU VA.
+    pub ps_va: u64,
+    /// Wave32 VGPR count used by VS (`1..=256`).
+    pub vs_vgprs: u32,
+    /// Wave32 VGPR count used by PS (`1..=256`).
+    pub ps_vgprs: u32,
+    /// LDS bytes required by VS (`<= 65536`).
+    pub vs_lds_bytes: u32,
+    /// LDS bytes required by PS (`<= 65536`).
+    pub ps_lds_bytes: u32,
+    /// True if VS spills to scratch.
+    pub vs_scratch: bool,
+    /// True if PS spills to scratch.
+    pub ps_scratch: bool,
+    /// VS user SGPRs (`SPI_SHADER_USER_DATA_GS_0..15`, max 16 dwords).
+    pub vs_user_sgprs: Vec<u32>,
+    /// PS user SGPRs (`SPI_SHADER_USER_DATA_PS_0..15`, max 16 dwords).
+    pub ps_user_sgprs: Vec<u32>,
+    /// Number of vec4 parameters exported by VS to the attribute ring (`0..=16`).
+    pub vs_export_count: u8,
+    /// Varying slot mappings for PS (`SPI_PS_INPUT_CNTL_0..15`, max 16).
+    pub varyings: Vec<VaryingDesc>,
+    /// `SPI_PS_INPUT_ENA` / `SPI_PS_INPUT_ADDR` bitmask (`PERSP_CENTER` `1<<1` is
+    /// ensured automatically if 0, since GFX12 PS hardware requires at least one).
+    pub ps_input_ena: u32,
+    /// True if PS exports depth (`gl_FragDepth` -> `SPI_SHADER_Z_FORMAT` / `Z_EXPORT_ENABLE`).
+    pub ps_writes_depth: bool,
+    /// True if PS uses `discard` / `OpKill` / `OpDemoteToHelperInvocation`.
+    pub ps_uses_kill: bool,
+    /// Optional VS user-SGPR offset (`0..=14`) of `[base_vertex, base_instance]`
+    /// for automatic update on [`RenderPassBuilder::draw`].
+    pub vs_base_vertex_sgpr_offset: Option<u8>,
+    /// Input primitive topology.
+    pub topology: PrimitiveTopology,
+    /// Enable primitive restart index (`0xFFFF` for u16 / `0xFFFF_FFFF` for u32, or custom).
+    pub primitive_restart_enable: bool,
+    /// Primitive restart sentinel index value.
+    pub primitive_restart_index: u32,
+    /// Rasterizer state.
+    pub rasterizer: RasterizerState,
+    /// Depth/stencil state.
+    pub depth_stencil: DepthStencilState,
+    /// Per-attachment blend state (`0..=4`; missing entries default to opaque RGBA write).
+    pub blend_attachments: Vec<BlendAttachmentState>,
+    /// Constant blend color `[R, G, B, A]`.
+    pub blend_constants: [f32; 4],
+}
+
+/// Alias matching [`GraphicsPipelineState`].
+pub type GraphicsState = GraphicsPipelineState;
+
+impl Default for GraphicsPipelineState {
+    fn default() -> Self {
+        Self {
+            vs_va: 0,
+            ps_va: 0,
+            vs_vgprs: 8,
+            ps_vgprs: 8,
+            vs_lds_bytes: 0,
+            ps_lds_bytes: 0,
+            vs_scratch: false,
+            ps_scratch: false,
+            vs_user_sgprs: Vec::new(),
+            ps_user_sgprs: Vec::new(),
+            vs_export_count: 0,
+            varyings: Vec::new(),
+            ps_input_ena: 1 << 1, // PERSP_CENTER
+            ps_writes_depth: false,
+            ps_uses_kill: false,
+            vs_base_vertex_sgpr_offset: None,
+            topology: PrimitiveTopology::TriangleList,
+            primitive_restart_enable: false,
+            primitive_restart_index: u32::MAX,
+            rasterizer: RasterizerState::default(),
+            depth_stencil: DepthStencilState::default(),
+            blend_attachments: Vec::new(),
+            blend_constants: [0.0; 4],
+        }
+    }
+}
+
+/// Vulkan-style viewport rectangle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Viewport {
+    /// Left X in pixels.
+    pub x: f32,
+    /// Top Y in pixels.
+    pub y: f32,
+    /// Width in pixels.
+    pub width: f32,
+    /// Height in pixels.
+    pub height: f32,
+    /// Minimum depth (`0.0..=1.0`).
+    pub min_depth: f32,
+    /// Maximum depth (`0.0..=1.0`).
+    pub max_depth: f32,
+}
+
+impl Viewport {
+    /// Full `[0..width, 0..height]` viewport with depth `[0.0, 1.0]`.
+    pub const fn full(width: u32, height: u32) -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            width: width as f32,
+            height: height as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }
+    }
+}
+
+/// Scissor rectangle in integer pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scissor {
+    /// Left X.
+    pub x: u32,
+    /// Top Y.
+    pub y: u32,
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+}
+
+impl Scissor {
+    /// Full `[0..width, 0..height]` scissor.
+    pub const fn full(width: u32, height: u32) -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        }
+    }
+}
+
+/// Dynamic pipeline state updates emitted via [`RenderPassBuilder::set_dynamic_state`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DynamicState {
+    /// Optional viewport update.
+    pub viewport: Option<Viewport>,
+    /// Optional scissor update.
+    pub scissor: Option<Scissor>,
+    /// Optional constant blend color update (`CB_BLEND_{RED,GREEN,BLUE,ALPHA}`).
+    pub blend_constants: Option<[f32; 4]>,
+    /// Optional depth bias update (`PA_SU_POLY_OFFSET_*`).
+    pub depth_bias: Option<DepthBiasState>,
+    /// Optional `(front, back)` stencil reference update (`DB_STENCIL_REF`).
+    pub stencil_reference: Option<(u8, u8)>,
+    /// Optional `(front, back)` stencil compare mask update (`DB_STENCIL_READ_MASK`).
+    pub stencil_compare_mask: Option<(u8, u8)>,
+    /// Optional `(front, back)` stencil write mask update (`DB_STENCIL_WRITE_MASK`).
+    pub stencil_write_mask: Option<(u8, u8)>,
+    /// Optional `(min, max)` depth bounds update (`DB_DEPTH_BOUNDS_{MIN,MAX}`).
+    pub depth_bounds: Option<(f32, f32)>,
+}
+
+/// Index buffer element type (`VGT_INDEX_TYPE_MODE` in `gfx12.json`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum IndexType {
+    /// 16-bit unsigned integer indices (`VGT_INDEX_16`).
+    U16 = 0,
+    /// 32-bit unsigned integer indices (`VGT_INDEX_32`).
+    U32 = 1,
+}
+
+/// Composable GFX12 graphics render-pass command-stream builder.
+pub struct RenderPassBuilder {
+    g: Graphics,
+    in_render_pass: bool,
+    pass_ended: bool,
+    pass_extent: (u32, u32),
+    num_color_attachments: usize,
+    depth_format: Option<DepthStencilFormat>,
+    has_pipeline: bool,
+    vs_base_vertex_sgpr_offset: Option<u8>,
+}
+
+impl Default for RenderPassBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RenderPassBuilder {
+    /// Create a fresh GFX12 render-pass command builder.
+    pub fn new() -> Self {
+        Self {
+            g: Graphics(Blob::default()),
+            in_render_pass: false,
+            pass_ended: false,
+            pass_extent: (0, 0),
+            num_color_attachments: 0,
+            depth_format: None,
+            has_pipeline: false,
+            vs_base_vertex_sgpr_offset: None,
+        }
+    }
+
+    /// Begin a render pass: emit GFX12 preamble, NGG rings, color targets (`CB_COLOR0..3`),
+    /// and depth/stencil targets (`DB_*`).
+    pub fn begin_render_pass(&mut self, desc: &RenderPassDesc) -> Result<&mut Self, &'static str> {
+        if self.in_render_pass || self.pass_ended {
+            return Err("render pass already active or finished");
+        }
+        if !(1..=MAX_EXTENT).contains(&desc.width) || !(1..=MAX_EXTENT).contains(&desc.height) {
+            return Err("render pass extent must be within 1..=4096");
+        }
+        if desc.color_attachments.len() > MAX_COLOR_ATTACHMENTS {
+            return Err("at most 4 color attachments supported");
+        }
+        if !valid_va(desc.rings_va, RING_ALIGN, RING_BYTES) {
+            return Err("invalid NGG ring GPU address or range");
+        }
+        for att in &desc.color_attachments {
+            if !(1..=MAX_EXTENT).contains(&att.width) || !(1..=MAX_EXTENT).contains(&att.height) {
+                return Err("color attachment extent must be within 1..=4096");
+            }
+            let bpp = att.format.bytes_per_pixel();
+            let min_pitch = att.width * bpp;
+            let pitch_bytes = if att.pitch_bytes == 0 {
+                att.format.aligned_pitch_bytes(att.width)
+            } else {
+                if att.pitch_bytes < min_pitch
+                    || att.pitch_bytes % (TARGET_ALIGN_BYTES as u32) != 0
+                {
+                    return Err("color attachment pitch must be >= width * bpp and 256B-aligned");
+                }
+                att.pitch_bytes
+            };
+            let pitch_pixels = pitch_bytes / bpp;
+            if pitch_pixels == 0 || pitch_pixels > 16384 {
+                return Err("color attachment pitch_pixels must be within 1..=16384");
+            }
+            let total_bytes = u64::from(pitch_bytes) * u64::from(att.height);
+            if !valid_va(att.va, TARGET_ALIGN_BYTES, total_bytes) {
+                return Err("invalid color attachment GPU address or range");
+            }
+        }
+        if let Some(ds) = &desc.depth_stencil {
+            if !(1..=MAX_EXTENT).contains(&ds.width) || !(1..=MAX_EXTENT).contains(&ds.height) {
+                return Err("depth/stencil attachment extent must be within 1..=4096");
+            }
+            let z_bytes = u64::from(ds.width * ds.format.z_bytes_per_pixel()) * u64::from(ds.height);
+            if !valid_va(ds.z_read_va, TARGET_ALIGN_BYTES, z_bytes)
+                || !valid_va(ds.z_write_va, TARGET_ALIGN_BYTES, z_bytes)
+            {
+                return Err("invalid depth attachment GPU address or range");
+            }
+            let s_bytes = u64::from(ds.width) * u64::from(ds.height);
+            if ds.format.has_stencil()
+                && (ds.stencil_read_va.is_none() || ds.stencil_write_va.is_none())
+            {
+                return Err("stencil-bearing depth format requires explicit stencil_read_va and stencil_write_va");
+            }
+            if let Some(sr) = ds.stencil_read_va {
+                if !valid_va(sr, TARGET_ALIGN_BYTES, s_bytes) {
+                    return Err("invalid stencil read GPU address or range");
+                }
+            }
+            if let Some(sw) = ds.stencil_write_va {
+                if !valid_va(sw, TARGET_ALIGN_BYTES, s_bytes) {
+                    return Err("invalid stencil write GPU address or range");
+                }
+            }
+        }
+
+        self.g.preamble();
+        self.g.rings(desc.rings_va);
+        self.emit_color_targets(&desc.color_attachments);
+        self.emit_depth_target(desc.depth_stencil.as_ref());
+        self.emit_viewport_scissor_raw(
+            Viewport::full(desc.width, desc.height),
+            Scissor::full(desc.width, desc.height),
+        );
+        self.g.reg(PA_SC_CLIPRECT_RULE, 0xffff);
+        self.g.reg(PA_SC_AA_CONFIG, 0);
+        self.g.regs(PA_SC_AA_MASK_X0Y0_X1Y0, &[u32::MAX; 2]);
+        self.g.regs(PA_SC_CENTROID_PRIORITY_0, &[0; 2]);
+        self.g.reg(PA_SC_SAMPLE_PROPERTIES, 0);
+        self.g.reg(PA_SC_MODE_CNTL_0, 1 << 1 | 1 << 5);
+        self.g.reg(PA_SC_MODE_CNTL_1, 0);
+        self.g.reg(PA_SC_LINE_CNTL, 0);
+        self.g.reg(PA_SU_LINE_CNTL, 8);
+        self.g.reg(
+            PA_SC_BINNER_CNTL_0,
+            3 | 2 << 4 | 2 << 7 | 1 << 18 | 63 << 19 | 1 << 27 | 1 << 28,
+        );
+        self.g.reg(SX_PS_DOWNCONVERT, 0);
+        self.g.reg(SX_BLEND_OPT_EPSILON, 0);
+        self.g.reg(SX_BLEND_OPT_CONTROL, 0);
+        self.g.regs(SX_MRT0_BLEND_OPT, &[0; 8]);
+
+        self.in_render_pass = true;
+        self.pass_extent = (desc.width, desc.height);
+        self.num_color_attachments = desc.color_attachments.len();
+        self.depth_format = desc.depth_stencil.map(|d| d.format);
+        Ok(self)
+    }
+
+    fn emit_color_targets(&mut self, atts: &[ColorAttachment]) {
+        const CB_BASE_REGS: [(u32, u32, u32, u32, u32, u32, u32, u32, u32); 4] = [
+            (
+                CB_COLOR0_BASE,
+                CB_COLOR0_VIEW,
+                CB_COLOR0_VIEW2,
+                CB_COLOR0_ATTRIB,
+                CB_COLOR0_FDCC_CONTROL,
+                CB_COLOR0_ATTRIB2,
+                CB_COLOR0_ATTRIB3,
+                CB_COLOR0_BASE_EXT,
+                CB_COLOR0_INFO,
+            ),
+            (
+                CB_COLOR1_BASE,
+                CB_COLOR1_VIEW,
+                CB_COLOR1_VIEW2,
+                CB_COLOR1_ATTRIB,
+                CB_COLOR1_FDCC_CONTROL,
+                CB_COLOR1_ATTRIB2,
+                CB_COLOR1_ATTRIB3,
+                CB_COLOR1_BASE_EXT,
+                CB_COLOR1_INFO,
+            ),
+            (
+                CB_COLOR2_BASE,
+                CB_COLOR2_VIEW,
+                CB_COLOR2_VIEW2,
+                CB_COLOR2_ATTRIB,
+                CB_COLOR2_FDCC_CONTROL,
+                CB_COLOR2_ATTRIB2,
+                CB_COLOR2_ATTRIB3,
+                CB_COLOR2_BASE_EXT,
+                CB_COLOR2_INFO,
+            ),
+            (
+                CB_COLOR3_BASE,
+                CB_COLOR3_VIEW,
+                CB_COLOR3_VIEW2,
+                CB_COLOR3_ATTRIB,
+                CB_COLOR3_FDCC_CONTROL,
+                CB_COLOR3_ATTRIB2,
+                CB_COLOR3_ATTRIB3,
+                CB_COLOR3_BASE_EXT,
+                CB_COLOR3_INFO,
+            ),
+        ];
+
+        for (i, att) in atts.iter().enumerate() {
+            let (r_base, r_view, r_view2, r_attrib, r_fdcc, r_attrib2, r_attrib3, r_ext, r_info) =
+                CB_BASE_REGS[i];
+            let bpp = att.format.bytes_per_pixel();
+            let pitch_bytes = if att.pitch_bytes == 0 {
+                att.format.aligned_pitch_bytes(att.width)
+            } else {
+                att.pitch_bytes
+            };
+            let pitch_pixels = pitch_bytes / bpp;
+            self.g.reg(r_base, (att.va >> 8) as u32);
+            self.g.reg(r_view, 0);
+            self.g.reg(r_view2, 0);
+            self.g.reg(r_attrib, 0);
+            self.g.reg(r_fdcc, (1 << 2) | (1 << 28));
+            self.g
+                .reg(r_attrib2, (att.height - 1) | ((pitch_pixels - 1) << 16));
+            self.g.reg(r_attrib3, 1 << 24);
+            self.g.reg(r_ext, (att.va >> 40) as u32);
+            self.g.reg(r_info, att.format.cb_color_info());
+        }
+        for i in atts.len()..8 {
+            self.g.reg(CB_COLOR0_INFO + 4 * (i as u32), 0);
+        }
+
+        // Emit default masks & export format matching active attachments.
+        let mut mask = 0u32;
+        let mut spi_col_fmt = 0u32;
+        for (i, att) in atts.iter().enumerate() {
+            mask |= 0xf << (4 * i);
+            spi_col_fmt |= att.format.spi_col_format() << (4 * i);
+        }
+        self.g.reg(CB_TARGET_MASK, mask);
+        self.g.reg(CB_SHADER_MASK, mask);
+        self.g.reg(SPI_SHADER_COL_FORMAT, spi_col_fmt);
+    }
+
+    fn emit_depth_target(&mut self, ds: Option<&DepthStencilAttachment>) {
+        match ds {
+            None => {
+                self.g.reg(DB_Z_INFO, 3 << 2);
+                self.g.reg(DB_STENCIL_INFO, 1 << 29);
+                self.g.reg(PA_SC_HIZ_INFO, 0);
+                self.g.reg(PA_SC_HIS_INFO, 0);
+                self.g.reg(DB_RENDER_OVERRIDE2, 1 << 27);
+                self.g.reg(DB_RENDER_OVERRIDE, 1 << 12);
+                self.g.reg(DB_DEPTH_CONTROL, 0);
+                self.g.reg(DB_STENCIL_CONTROL, 0);
+                self.g.reg(DB_COUNT_CONTROL, 0);
+                self.g.reg(DB_ALPHA_TO_MASK, 0);
+                self.g.reg(DB_SHADER_CONTROL, 1 << 4);
+            }
+            Some(ds) => {
+                self.g.reg(DB_DEPTH_VIEW, 0);
+                self.g.reg(DB_DEPTH_VIEW1, 0);
+                self.g
+                    .reg(DB_DEPTH_SIZE_XY, (ds.width - 1) | ((ds.height - 1) << 16));
+                self.g.reg(DB_Z_INFO, ds.format.db_z_format());
+                self.g.reg(DB_Z_READ_BASE, (ds.z_read_va >> 8) as u32);
+                self.g.reg(DB_Z_READ_BASE_HI, (ds.z_read_va >> 40) as u32);
+                self.g.reg(DB_Z_WRITE_BASE, (ds.z_write_va >> 8) as u32);
+                self.g.reg(DB_Z_WRITE_BASE_HI, (ds.z_write_va >> 40) as u32);
+
+                if ds.format.has_stencil() {
+                    if let (Some(sr), Some(sw)) = (ds.stencil_read_va, ds.stencil_write_va) {
+                        self.g.reg(DB_STENCIL_INFO, 1); // STENCIL_8
+                        self.g.reg(DB_STENCIL_READ_BASE, (sr >> 8) as u32);
+                        self.g.reg(DB_STENCIL_READ_BASE_HI, (sr >> 40) as u32);
+                        self.g.reg(DB_STENCIL_WRITE_BASE, (sw >> 8) as u32);
+                        self.g.reg(DB_STENCIL_WRITE_BASE_HI, (sw >> 40) as u32);
+                    } else {
+                        self.g.reg(DB_STENCIL_INFO, 1 << 29);
+                    }
+                } else {
+                    self.g.reg(DB_STENCIL_INFO, 1 << 29);
+                }
+                self.g.reg(PA_SC_HIZ_INFO, 0);
+                self.g.reg(PA_SC_HIS_INFO, 0);
+                self.g.reg(DB_RENDER_OVERRIDE2, 1 << 27);
+                self.g.reg(DB_RENDER_OVERRIDE, 1 << 12);
+                self.g.reg(DB_COUNT_CONTROL, 0);
+                self.g.reg(DB_ALPHA_TO_MASK, 0);
+            }
+        }
+    }
+
+    fn emit_viewport_scissor_raw(&mut self, vp: Viewport, sc: Scissor) {
+        let half_w = vp.width / 2.0;
+        let half_h = vp.height / 2.0;
+        let xscale = half_w.to_bits();
+        let xoffset = (vp.x + half_w).to_bits();
+        let yscale = half_h.to_bits();
+        let yoffset = (vp.y + half_h).to_bits();
+        let zscale = (vp.max_depth - vp.min_depth).to_bits();
+        let zoffset = vp.min_depth.to_bits();
+        self.g.regs(
+            PA_CL_VPORT_XSCALE,
+            &[xscale, xoffset, yscale, yoffset, zscale, zoffset],
+        );
+        let zmin = vp.min_depth.min(vp.max_depth).to_bits();
+        let zmax = vp.min_depth.max(vp.max_depth).to_bits();
+        self.g.regs(PA_SC_VPORT_ZMIN_0, &[zmin, zmax]);
+        self.g.regs(PA_CL_GB_VERT_CLIP_ADJ, &[1.0_f32.to_bits(); 4]);
+
+        let tl = (sc.x & 0xffff) | ((sc.y & 0xffff) << 16);
+        let br_x_excl = sc.x.saturating_add(sc.width).min(u32::from(u16::MAX));
+        let br_y_excl = sc.y.saturating_add(sc.height).min(u32::from(u16::MAX));
+        self.g.regs(
+            PA_SC_VPORT_SCISSOR_0_TL,
+            &[tl, br_x_excl | (br_y_excl << 16)],
+        );
+        self.g.reg(PA_SC_WINDOW_OFFSET, 0);
+        // GFX12 PA_SC_WINDOW_SCISSOR_BR is inclusive; handle 0-size scissor safely.
+        let win_br = if sc.width == 0 || sc.height == 0 {
+            0
+        } else {
+            let rx = br_x_excl.saturating_sub(1);
+            let ry = br_y_excl.saturating_sub(1);
+            rx | (ry << 16)
+        };
+        self.g.reg(PA_SC_WINDOW_SCISSOR_TL, tl);
+        self.g.reg(PA_SC_WINDOW_SCISSOR_BR, win_br);
+    }
+
+    fn emit_depth_bias(&mut self, bias: Option<DepthBiasState>, fmt: Option<DepthStencilFormat>) {
+        let Some(b) = bias else {
+            return;
+        };
+        let is_float = fmt.is_none_or(|f| f.is_float());
+        let (db_fmt_cntl, offset_scale) = if is_float {
+            (((-23i32) as u32 & 0xff) | (1 << 8), 1.0_f32)
+        } else {
+            ((-24i32) as u32 & 0xff, 2.0_f32)
+        };
+        self.g.reg(PA_SU_POLY_OFFSET_DB_FMT_CNTL, db_fmt_cntl);
+        self.g.reg(PA_SU_POLY_OFFSET_CLAMP, b.clamp.to_bits());
+        let scale = (b.slope_factor * 16.0).to_bits();
+        let offset = (b.constant_factor * offset_scale).to_bits();
+        self.g.reg(PA_SU_POLY_OFFSET_FRONT_SCALE, scale);
+        self.g.reg(PA_SU_POLY_OFFSET_FRONT_OFFSET, offset);
+        self.g.reg(PA_SU_POLY_OFFSET_BACK_SCALE, scale);
+        self.g.reg(PA_SU_POLY_OFFSET_BACK_OFFSET, offset);
+    }
+
+    /// Bind and emit full graphics pipeline state (shaders, user SGPRs, varyings,
+    /// blending, depth/stencil, rasterizer, topology, primitive restart).
+    pub fn set_pipeline(&mut self, s: &GraphicsPipelineState) -> Result<&mut Self, &'static str> {
+        if !self.in_render_pass {
+            return Err("set_pipeline called outside begin_render_pass/end_render_pass");
+        }
+        if !valid_va(s.vs_va, 256, 256) || !valid_va(s.ps_va, 256, 256) {
+            return Err("shader VA must be non-zero, 256-byte aligned, within 48-bit VA space");
+        }
+        if !(1..=256).contains(&s.vs_vgprs) || !(1..=256).contains(&s.ps_vgprs) {
+            return Err("shader VGPR count must be in 1..=256");
+        }
+        if s.vs_lds_bytes > 64 * 1024 || s.ps_lds_bytes > 64 * 1024 {
+            return Err("shader LDS bytes exceeds 64 KiB");
+        }
+        if s.vs_user_sgprs.len() > MAX_USER_SGPRS || s.ps_user_sgprs.len() > MAX_USER_SGPRS {
+            return Err("user SGPR count exceeds 16");
+        }
+        if usize::from(s.vs_export_count) > MAX_VARYINGS || s.varyings.len() > MAX_VARYINGS {
+            return Err("varying / export count exceeds 16");
+        }
+        if !s.varyings.is_empty() && s.vs_export_count == 0 {
+            return Err("vs_export_count must be > 0 when varyings are present");
+        }
+        if s.varyings
+            .iter()
+            .any(|v| v.vs_param_index >= s.vs_export_count)
+        {
+            return Err("varying vs_param_index exceeds vs_export_count");
+        }
+        if s.blend_constants.iter().any(|c| !c.is_finite()) {
+            return Err("blend_constants must be finite");
+        }
+        if !s.depth_stencil.min_depth_bounds.is_finite()
+            || !s.depth_stencil.max_depth_bounds.is_finite()
+        {
+            return Err("depth bounds must be finite");
+        }
+        if let Some(bias) = s.depth_stencil.depth_bias {
+            if !bias.constant_factor.is_finite()
+                || !bias.clamp.is_finite()
+                || !bias.slope_factor.is_finite()
+            {
+                return Err("depth_bias parameters must be finite");
+            }
+        }
+        if s.blend_attachments.len() > MAX_COLOR_ATTACHMENTS {
+            return Err("blend attachment count exceeds 4");
+        }
+        if let Some(off) = s.vs_base_vertex_sgpr_offset {
+            if usize::from(off) + 2 > MAX_USER_SGPRS {
+                return Err("vs_base_vertex_sgpr_offset exceeds 14");
+            }
+        }
+
+        // Rasterizer & primitive restart
+        let (cull_front, cull_back) = match s.rasterizer.cull_mode {
+            CullMode::None => (0u32, 0u32),
+            CullMode::Front => (1, 0),
+            CullMode::Back => (0, 1),
+            CullMode::FrontAndBack => (1, 1),
+        };
+        let poly_mode = u32::from(s.rasterizer.polygon_mode != PolygonMode::Fill);
+        let ptype = s.rasterizer.polygon_mode as u32;
+        let bias_en = u32::from(s.depth_stencil.depth_bias.is_some());
+        let sc_mode_cntl = cull_front
+            | (cull_back << 1)
+            | ((s.rasterizer.front_face as u32) << 2)
+            | (poly_mode << 3)
+            | (ptype << 5)
+            | (ptype << 8)
+            | (bias_en << 11)
+            | (bias_en << 12)
+            | (u32::from(s.rasterizer.provoking_vertex_last) << 19)
+            | (u32::from(s.primitive_restart_enable) << 21);
+        self.g.reg(PA_SU_SC_MODE_CNTL, sc_mode_cntl);
+
+        let clip_cntl = (1 << 19)
+            | (1 << 24)
+            | (u32::from(s.rasterizer.rasterizer_discard_enable) << 22)
+            | (u32::from(s.rasterizer.depth_clamp_enable) << 26)
+            | (u32::from(s.rasterizer.depth_clamp_enable) << 27);
+        self.g.reg(PA_CL_CLIP_CNTL, clip_cntl);
+
+        // Topology & primitive restart
+        self.g.packet(
+            op::SET_UCONFIG_REG_INDEX,
+            &[
+                ((VGT_PRIMITIVE_TYPE - UC_BASE) / 4) | (1 << 28),
+                s.topology as u32,
+            ],
+        );
+        self.g.reg(
+            GE_MULTI_PRIM_IB_RESET_EN,
+            u32::from(s.primitive_restart_enable) | (1 << 2),
+        );
+        self.g
+            .reg(VGT_MULTI_PRIM_IB_RESET_INDX, s.primitive_restart_index);
+
+        // Blending & color target masks
+        let mut target_mask = 0u32;
+        let mut shader_mask = 0u32;
+        for i in 0..self.num_color_attachments {
+            let b = s.blend_attachments.get(i).copied().unwrap_or_default();
+            target_mask |= u32::from(b.color_write_mask & 0xf) << (4 * i);
+            shader_mask |= 0xf << (4 * i);
+            let reg_val = if b.blend_enable {
+                (b.src_color_blend_factor as u32)
+                    | ((b.color_blend_op as u32) << 5)
+                    | ((b.dst_color_blend_factor as u32) << 8)
+                    | ((b.src_alpha_blend_factor as u32) << 16)
+                    | ((b.alpha_blend_op as u32) << 21)
+                    | ((b.dst_alpha_blend_factor as u32) << 24)
+                    | (1 << 29) // SEPARATE_ALPHA_BLEND
+                    | (1 << 30) // ENABLE
+            } else {
+                0
+            };
+            self.g.reg(CB_BLEND0_CONTROL + 4 * (i as u32), reg_val);
+        }
+        self.g.reg(CB_TARGET_MASK, target_mask);
+        self.g.reg(CB_SHADER_MASK, shader_mask);
+        self.g.reg(CB_COLOR_CONTROL, (1 << 4) | (0xcc << 16));
+        self.g.regs(
+            CB_BLEND_RED,
+            &s.blend_constants.map(f32::to_bits),
+        );
+
+        // Depth & stencil control
+        let ds = &s.depth_stencil;
+        let depth_ctrl = u32::from(ds.stencil_test_enable)
+            | (u32::from(ds.depth_test_enable) << 1)
+            | (u32::from(ds.depth_write_enable) << 2)
+            | (u32::from(ds.depth_bounds_test_enable) << 3)
+            | ((ds.depth_compare_op as u32) << 4)
+            | (1 << 7) // BACKFACE_ENABLE
+            | ((ds.front.compare_op as u32) << 8)
+            | ((ds.back.compare_op as u32) << 20);
+        self.g.reg(DB_DEPTH_CONTROL, depth_ctrl);
+
+        let stencil_ctrl = (ds.front.fail_op as u32)
+            | ((ds.front.pass_op as u32) << 4)
+            | ((ds.front.depth_fail_op as u32) << 8)
+            | ((ds.back.fail_op as u32) << 12)
+            | ((ds.back.pass_op as u32) << 16)
+            | ((ds.back.depth_fail_op as u32) << 20);
+        self.g.reg(DB_STENCIL_CONTROL, stencil_ctrl);
+        self.g.reg(
+            DB_STENCIL_REF,
+            u32::from(ds.front.reference) | (u32::from(ds.back.reference) << 8),
+        );
+        self.g.reg(
+            DB_STENCIL_READ_MASK,
+            u32::from(ds.front.compare_mask) | (u32::from(ds.back.compare_mask) << 8),
+        );
+        self.g.reg(
+            DB_STENCIL_WRITE_MASK,
+            u32::from(ds.front.write_mask) | (u32::from(ds.back.write_mask) << 8),
+        );
+        self.g.reg(DB_STENCIL_OPVAL, 1 | (1 << 8));
+        self.g
+            .reg(DB_DEPTH_BOUNDS_MIN, ds.min_depth_bounds.to_bits());
+        self.g
+            .reg(DB_DEPTH_BOUNDS_MAX, ds.max_depth_bounds.to_bits());
+        self.emit_depth_bias(ds.depth_bias, self.depth_format);
+
+        // NGG Vertex Stage (`ES`/`GS`)
+        let vs_vgpr_field = (s.vs_vgprs - 1) / 8;
+        let vs_lds_field = s.vs_lds_bytes.div_ceil(crate::LDS_SIZE_UNIT);
+        self.g.reg(SPI_SHADER_PGM_LO_ES, (s.vs_va >> 8) as u32);
+        self.g.reg(SPI_SHADER_PGM_HI_ES, (s.vs_va >> 40) as u32);
+        self.g
+            .reg(SPI_SHADER_PGM_RSRC1_GS, vs_vgpr_field | (0xc0 << 12));
+        self.g.reg(
+            SPI_SHADER_PGM_RSRC2_GS,
+            u32::from(s.vs_scratch)
+                | ((s.vs_user_sgprs.len() as u32) << 1)
+                | (vs_lds_field << 19),
+        );
+        self.g.reg(SPI_SHADER_PGM_RSRC4_GS, 0x3ff | (1 << 11) | (127 << 16));
+        if !s.vs_user_sgprs.is_empty() {
+            self.g.regs(SPI_SHADER_USER_DATA_GS_0, &s.vs_user_sgprs);
+        }
+        self.g.reg(PA_CL_VS_OUT_CNTL, 0);
+        self.g.reg(VGT_GS_INSTANCE_CNT, 1 << 2);
+        self.g.regs(SPI_SHADER_IDX_FORMAT, &[1, 4]);
+        self.g.reg(GE_MAX_OUTPUT_PER_SUBGROUP, 128);
+        self.g.reg(GE_NGG_SUBGRP_CNTL, 1);
+        self.g
+            .reg(GE_CNTL, 128 | (128 << 9) | (256 << 21) | (1 << 31));
+        self.g.reg(VGT_PRIMITIVEID_EN, 0);
+        self.g.reg(VGT_SHADER_STAGES_EN, 1 << 22); // GS_W32_EN
+
+        // Fragment Stage (`PS`)
+        let ps_vgpr_field = (s.ps_vgprs - 1) / 8;
+        let ps_extra_lds = s.ps_lds_bytes.div_ceil(crate::LDS_SIZE_UNIT);
+        self.g.reg(SPI_SHADER_PGM_LO_PS, (s.ps_va >> 8) as u32);
+        self.g.reg(SPI_SHADER_PGM_HI_PS, (s.ps_va >> 40) as u32);
+        self.g
+            .reg(SPI_SHADER_PGM_RSRC1_PS, ps_vgpr_field | (0xc0 << 12));
+        self.g.reg(
+            SPI_SHADER_PGM_RSRC2_PS,
+            u32::from(s.ps_scratch)
+                | ((s.ps_user_sgprs.len() as u32) << 1)
+                | (ps_extra_lds << 8),
+        );
+        if !s.ps_user_sgprs.is_empty() {
+            self.g.regs(SPI_SHADER_USER_DATA_PS_0, &s.ps_user_sgprs);
+        }
+
+        let gs_out_cfg = if s.vs_export_count == 0 && s.varyings.is_empty() {
+            1 << 10 // NO_PC_EXPORT
+        } else {
+            let export_cnt = u32::from(s.vs_export_count.saturating_sub(1)) & 0x1f;
+            let num_interp = (s.varyings.len() as u32) & 0x3f;
+            export_cnt | (num_interp << 11)
+        };
+        self.g.reg(SPI_SHADER_GS_OUT_CONFIG_PS, gs_out_cfg);
+
+        // GFX12 requires at least one interpolation mode bit in SPI_PS_INPUT_ENA.
+        let ps_ena = if s.ps_input_ena == 0 { 1 << 1 } else { s.ps_input_ena };
+        self.g.regs(SPI_PS_INPUT_ENA, &[ps_ena, ps_ena]);
+        if !s.varyings.is_empty() {
+            let cntls: Vec<u32> = s
+                .varyings
+                .iter()
+                .map(|v| {
+                    let flat = u32::from(v.interp == VaryingInterp::Flat) << 10;
+                    u32::from(v.vs_param_index & 0x3f) | flat
+                })
+                .collect();
+            self.g.regs(SPI_PS_INPUT_CNTL_0, &cntls);
+        }
+        self.g.reg(SPI_PS_IN_CONTROL, 1 << 15); // PS_W32_EN
+        self.g.reg(PA_SC_HISZ_CONTROL, 2);
+        self.g
+            .reg(SPI_SHADER_Z_FORMAT, u32::from(s.ps_writes_depth));
+        self.g.reg(
+            DB_SHADER_CONTROL,
+            (u32::from(s.ps_writes_depth))
+                | (1 << 4) // EARLY_Z_THEN_LATE_Z
+                | (u32::from(s.ps_uses_kill) << 6),
+        );
+
+        self.has_pipeline = true;
+        self.vs_base_vertex_sgpr_offset = s.vs_base_vertex_sgpr_offset;
+        Ok(self)
+    }
+
+    /// Update viewport and scissor rectangles (`PA_CL_VPORT_*`, `PA_SC_*_SCISSOR_*`).
+    pub fn set_viewport_scissor(
+        &mut self,
+        viewport: Viewport,
+        scissor: Scissor,
+    ) -> Result<&mut Self, &'static str> {
+        if !self.in_render_pass {
+            return Err("set_viewport_scissor called outside render pass");
+        }
+        if viewport.width <= 0.0
+            || viewport.height <= 0.0
+            || !viewport.x.is_finite()
+            || !viewport.y.is_finite()
+            || !viewport.width.is_finite()
+            || !viewport.height.is_finite()
+            || !viewport.min_depth.is_finite()
+            || !viewport.max_depth.is_finite()
+        {
+            return Err("invalid viewport parameters");
+        }
+        if scissor.x > 65535 || scissor.y > 65535 {
+            return Err("scissor origin exceeds 16-bit hardware limit");
+        }
+        self.emit_viewport_scissor_raw(viewport, scissor);
+        Ok(self)
+    }
+
+    /// Apply any subset of [`DynamicState`] updates inside an active render pass.
+    pub fn set_dynamic_state(&mut self, dyn_state: &DynamicState) -> Result<&mut Self, &'static str> {
+        if !self.in_render_pass {
+            return Err("set_dynamic_state called outside render pass");
+        }
+        if let Some(c) = dyn_state.blend_constants {
+            if c.iter().any(|v| !v.is_finite()) {
+                return Err("blend_constants must be finite");
+            }
+        }
+        if let Some(bias) = dyn_state.depth_bias {
+            if !bias.constant_factor.is_finite()
+                || !bias.clamp.is_finite()
+                || !bias.slope_factor.is_finite()
+            {
+                return Err("depth_bias parameters must be finite");
+            }
+        }
+        if let Some((min_z, max_z)) = dyn_state.depth_bounds {
+            if !min_z.is_finite() || !max_z.is_finite() {
+                return Err("depth_bounds must be finite");
+            }
+        }
+        if dyn_state.viewport.is_some() || dyn_state.scissor.is_some() {
+            let (w, h) = self.pass_extent;
+            let vp = dyn_state.viewport.unwrap_or(Viewport::full(w, h));
+            let sc = dyn_state.scissor.unwrap_or(Scissor::full(w, h));
+            self.set_viewport_scissor(vp, sc)?;
+        }
+        if let Some(c) = dyn_state.blend_constants {
+            self.g.regs(CB_BLEND_RED, &c.map(f32::to_bits));
+        }
+        if dyn_state.depth_bias.is_some() {
+            self.emit_depth_bias(dyn_state.depth_bias, self.depth_format);
+        }
+        if let Some((front, back)) = dyn_state.stencil_reference {
+            self.g
+                .reg(DB_STENCIL_REF, u32::from(front) | (u32::from(back) << 8));
+        }
+        if let Some((front, back)) = dyn_state.stencil_compare_mask {
+            self.g.reg(
+                DB_STENCIL_READ_MASK,
+                u32::from(front) | (u32::from(back) << 8),
+            );
+        }
+        if let Some((front, back)) = dyn_state.stencil_write_mask {
+            self.g.reg(
+                DB_STENCIL_WRITE_MASK,
+                u32::from(front) | (u32::from(back) << 8),
+            );
+        }
+        if let Some((min_z, max_z)) = dyn_state.depth_bounds {
+            self.g.reg(DB_DEPTH_BOUNDS_MIN, min_z.to_bits());
+            self.g.reg(DB_DEPTH_BOUNDS_MAX, max_z.to_bits());
+        }
+        Ok(self)
+    }
+
+    /// Write consecutive VS user SGPRs (`SPI_SHADER_USER_DATA_GS_{start..}`).
+    pub fn set_vs_user_sgprs(
+        &mut self,
+        start_idx: u32,
+        values: &[u32],
+    ) -> Result<&mut Self, &'static str> {
+        if !self.in_render_pass {
+            return Err("set_vs_user_sgprs called outside render pass");
+        }
+        if (start_idx as usize).saturating_add(values.len()) > MAX_USER_SGPRS {
+            return Err("VS user SGPR range exceeds 16");
+        }
+        self.g
+            .regs(SPI_SHADER_USER_DATA_GS_0 + start_idx * 4, values);
+        Ok(self)
+    }
+
+    /// Write consecutive PS user SGPRs (`SPI_SHADER_USER_DATA_PS_{start..}`).
+    pub fn set_ps_user_sgprs(
+        &mut self,
+        start_idx: u32,
+        values: &[u32],
+    ) -> Result<&mut Self, &'static str> {
+        if !self.in_render_pass {
+            return Err("set_ps_user_sgprs called outside render pass");
+        }
+        if (start_idx as usize).saturating_add(values.len()) > MAX_USER_SGPRS {
+            return Err("PS user SGPR range exceeds 16");
+        }
+        self.g
+            .regs(SPI_SHADER_USER_DATA_PS_0 + start_idx * 4, values);
+        Ok(self)
+    }
+
+    /// Emit a non-indexed draw (`NUM_INSTANCES` + `DRAW_INDEX_AUTO`).
+    pub fn draw(
+        &mut self,
+        vertex_count: u32,
+        instance_count: u32,
+        first_vertex: u32,
+        first_instance: u32,
+    ) -> Result<&mut Self, &'static str> {
+        if !self.in_render_pass || !self.has_pipeline {
+            return Err("draw requires an active render pass and bound pipeline");
+        }
+        if let Some(off) = self.vs_base_vertex_sgpr_offset {
+            self.set_vs_user_sgprs(u32::from(off), &[first_vertex, first_instance])?;
+        }
+        self.g.packet(op::NUM_INSTANCES, &[instance_count]);
+        self.g.packet(op::DRAW_INDEX_AUTO, &[vertex_count, 2]);
+        Ok(self)
+    }
+
+    /// Emit an indexed draw (`VGT_INDEX_TYPE` + `IT_NUM_INSTANCES` + `IT_DRAW_INDEX_2`).
+    pub fn draw_indexed(
+        &mut self,
+        index_va: u64,
+        index_type: IndexType,
+        index_count: u32,
+        max_index_count: u32,
+        instance_count: u32,
+        first_instance: u32,
+    ) -> Result<&mut Self, &'static str> {
+        if !self.in_render_pass || !self.has_pipeline {
+            return Err("draw_indexed requires an active render pass and bound pipeline");
+        }
+        let align = match index_type {
+            IndexType::U16 => 2,
+            IndexType::U32 => 4,
+        };
+        let byte_size = u64::from(max_index_count).max(u64::from(index_count)) * align;
+        if !valid_va(index_va, align, byte_size.max(align)) {
+            return Err("invalid index buffer VA or alignment");
+        }
+        if let Some(off) = self.vs_base_vertex_sgpr_offset {
+            // For indexed draws without explicit vertexOffset, caller sets vertexOffset via user SGPRs
+            // or updates first_instance cleanly.
+            self.set_vs_user_sgprs(u32::from(off) + 1, &[first_instance])?;
+        }
+        self.g.packet(
+            op::SET_UCONFIG_REG_INDEX,
+            &[((VGT_INDEX_TYPE - UC_BASE) / 4) | (2 << 28), index_type as u32],
+        );
+        self.g.packet(op::NUM_INSTANCES, &[instance_count]);
+        self.g.packet(
+            op::DRAW_INDEX_2,
+            &[
+                max_index_count,
+                index_va as u32,
+                (index_va >> 32) as u32,
+                index_count,
+                0, // DI_SRC_SEL_DMA
+            ],
+        );
+        Ok(self)
+    }
+
+    /// Emit non-indexed indirect draw(s) (`SET_BASE` + `DRAW_INDIRECT`).
+    ///
+    /// Each indirect command in device memory at `indirect_va` is 16 bytes
+    /// (`VkDrawIndirectCommand`: `vertexCount, instanceCount, firstVertex, firstInstance`).
+    pub fn draw_indirect(
+        &mut self,
+        indirect_va: u64,
+        draw_count: u32,
+        stride: u32,
+    ) -> Result<&mut Self, &'static str> {
+        const MAX_INDIRECT_DRAWS: u32 = 65_536;
+        if !self.in_render_pass || !self.has_pipeline {
+            return Err("draw_indirect requires an active render pass and bound pipeline");
+        }
+        if draw_count == 0 {
+            return Ok(self);
+        }
+        if draw_count > MAX_INDIRECT_DRAWS {
+            return Err("draw_indirect draw_count exceeds MAX_INDIRECT_DRAWS");
+        }
+        if draw_count > 1 && (stride < 16 || stride % 4 != 0) {
+            return Err("draw_indirect stride must be >= 16 and 4B-aligned");
+        }
+        let max_off = u64::from(draw_count - 1)
+            .checked_mul(u64::from(stride))
+            .ok_or("draw_indirect offset overflow")?;
+        if max_off > u64::from(u32::MAX) {
+            return Err("draw_indirect byte offset exceeds u32::MAX");
+        }
+        let span = max_off.checked_add(16).ok_or("draw_indirect span overflow")?;
+        if !valid_va(indirect_va, 4, span) {
+            return Err("invalid indirect draw buffer VA or range");
+        }
+        let base_sgpr_sh = self.vs_base_vertex_sgpr_offset.map(|off| {
+            ((SPI_SHADER_USER_DATA_GS_0 + u32::from(off) * 4) - SH_BASE) / 4
+        });
+        let base_vtx_reg = base_sgpr_sh.unwrap_or(0);
+        let base_inst_reg = base_sgpr_sh.map_or(0, |r| r + 1);
+
+        self.g.packet(
+            op::SET_BASE,
+            &[1, indirect_va as u32, (indirect_va >> 32) as u32],
+        );
+        for i in 0..draw_count {
+            let offset = i * stride;
+            self.g.packet(
+                op::DRAW_INDIRECT,
+                &[
+                    offset,
+                    base_vtx_reg,
+                    base_inst_reg,
+                    2, // DI_SRC_SEL_AUTO_INDEX
+                ],
+            );
+        }
+        Ok(self)
+    }
+
+    /// Emit indexed indirect draw(s) (`VGT_INDEX_TYPE` + `INDEX_BASE` + `INDEX_BUFFER_SIZE` +
+    /// `SET_BASE` + `DRAW_INDEX_INDIRECT`).
+    ///
+    /// Each indirect command in device memory at `indirect_va` is 20 bytes
+    /// (`VkDrawIndexedIndirectCommand`: `indexCount, instanceCount, firstIndex, vertexOffset, firstInstance`).
+    pub fn draw_indexed_indirect(
+        &mut self,
+        index_va: u64,
+        index_type: IndexType,
+        max_index_count: u32,
+        indirect_va: u64,
+        draw_count: u32,
+        stride: u32,
+    ) -> Result<&mut Self, &'static str> {
+        const MAX_INDIRECT_DRAWS: u32 = 65_536;
+        if !self.in_render_pass || !self.has_pipeline {
+            return Err("draw_indexed_indirect requires an active render pass and bound pipeline");
+        }
+        let align = match index_type {
+            IndexType::U16 => 2,
+            IndexType::U32 => 4,
+        };
+        let ib_bytes = u64::from(max_index_count.max(1)) * align;
+        if !valid_va(index_va, align, ib_bytes) {
+            return Err("invalid index buffer VA or alignment");
+        }
+        if draw_count == 0 {
+            return Ok(self);
+        }
+        if draw_count > MAX_INDIRECT_DRAWS {
+            return Err("draw_indexed_indirect draw_count exceeds MAX_INDIRECT_DRAWS");
+        }
+        if draw_count > 1 && (stride < 20 || stride % 4 != 0) {
+            return Err("draw_indexed_indirect stride must be >= 20 and 4B-aligned");
+        }
+        let max_off = u64::from(draw_count - 1)
+            .checked_mul(u64::from(stride))
+            .ok_or("draw_indexed_indirect offset overflow")?;
+        if max_off > u64::from(u32::MAX) {
+            return Err("draw_indexed_indirect byte offset exceeds u32::MAX");
+        }
+        let span = max_off
+            .checked_add(20)
+            .ok_or("draw_indexed_indirect span overflow")?;
+        if !valid_va(indirect_va, 4, span) {
+            return Err("invalid indirect indexed draw buffer VA or range");
+        }
+
+        let base_sgpr_sh = self.vs_base_vertex_sgpr_offset.map(|off| {
+            ((SPI_SHADER_USER_DATA_GS_0 + u32::from(off) * 4) - SH_BASE) / 4
+        });
+        let base_vtx_reg = base_sgpr_sh.unwrap_or(0);
+        let base_inst_reg = base_sgpr_sh.map_or(0, |r| r + 1);
+
+        self.g.packet(
+            op::SET_UCONFIG_REG_INDEX,
+            &[((VGT_INDEX_TYPE - UC_BASE) / 4) | (2 << 28), index_type as u32],
+        );
+        self.g
+            .packet(op::INDEX_BASE, &[index_va as u32, (index_va >> 32) as u32]);
+        self.g.packet(op::INDEX_BUFFER_SIZE, &[max_index_count]);
+        self.g.packet(
+            op::SET_BASE,
+            &[1, indirect_va as u32, (indirect_va >> 32) as u32],
+        );
+        for i in 0..draw_count {
+            let offset = i * stride;
+            self.g.packet(
+                op::DRAW_INDEX_INDIRECT,
+                &[
+                    offset,
+                    base_vtx_reg,
+                    base_inst_reg,
+                    0, // DI_SRC_SEL_DMA
+                ],
+            );
+        }
+        Ok(self)
+    }
+
+    /// End the render pass: flush CB/DB caches (`PS_PARTIAL_FLUSH` + `CACHE_FLUSH_AND_INV_EVENT`)
+    /// and emit `ACQUIRE_MEM` (`acquire_all`) so rendered targets are coherent in L2/memory.
+    pub fn end_render_pass(&mut self) -> Result<&mut Self, &'static str> {
+        if !self.in_render_pass {
+            return Err("end_render_pass called without an active render pass");
+        }
+        const PS_PARTIAL_FLUSH: u32 = 16;
+        const CACHE_FLUSH_AND_INV_EVENT: u32 = 22;
+        self.g.packet(op::EVENT_WRITE, &[PS_PARTIAL_FLUSH | (4 << 8)]);
+        self.g.packet(op::EVENT_WRITE, &[CACHE_FLUSH_AND_INV_EVENT]);
+        self.g.0.acquire_all();
+        self.in_render_pass = false;
+        self.pass_ended = true;
+        Ok(self)
+    }
+
+    /// Consume the builder and return the constructed [`Blob`].
+    pub fn finish(self) -> Result<Blob, &'static str> {
+        if self.in_render_pass {
+            return Err("render pass was begun but end_render_pass was not called");
+        }
+        Ok(self.g.0)
+    }
+
+    /// Consume the builder and return the raw command stream dwords.
+    pub fn into_dwords(self) -> Result<Vec<u32>, &'static str> {
+        Ok(self.finish()?.dw)
+    }
 }
 
 #[cfg(test)]
@@ -505,5 +2072,478 @@ mod tests {
             ..input()
         })
         .is_err());
+    }
+
+    fn base_render_pass(width: u32, height: u32) -> RenderPassDesc {
+        RenderPassDesc {
+            rings_va: 0x1800_0000,
+            width,
+            height,
+            color_attachments: vec![ColorAttachment {
+                va: 0x2000_0000,
+                width,
+                height,
+                pitch_bytes: 0,
+                format: ColorFormat::Rgba8Unorm,
+            }],
+            depth_stencil: None,
+        }
+    }
+
+    fn base_pipeline() -> GraphicsState {
+        GraphicsState {
+            vs_va: 0x10_0000,
+            ps_va: 0x20_0000,
+            vs_vgprs: 16,
+            ps_vgprs: 12,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn render_pass_supports_4k_mrt_formats_and_linear_pitch() {
+        let mut rp = RenderPassBuilder::new();
+        rp.begin_render_pass(&RenderPassDesc {
+            rings_va: 0x1800_0000,
+            width: 4096,
+            height: 4096,
+            color_attachments: vec![
+                ColorAttachment {
+                    va: 0x1_0000_0000,
+                    width: 4096,
+                    height: 4096,
+                    pitch_bytes: 0,
+                    format: ColorFormat::Rgba8Unorm,
+                },
+                ColorAttachment {
+                    va: 0x2_0000_0000,
+                    width: 4096,
+                    height: 4096,
+                    pitch_bytes: 0,
+                    format: ColorFormat::Bgra8Unorm,
+                },
+                ColorAttachment {
+                    va: 0x3_0000_0000,
+                    width: 4096,
+                    height: 4096,
+                    pitch_bytes: 0,
+                    format: ColorFormat::Rgba8Srgb,
+                },
+                ColorAttachment {
+                    va: 0x4_0000_0000,
+                    width: 4096,
+                    height: 4096,
+                    pitch_bytes: 0,
+                    format: ColorFormat::Rgba16F,
+                },
+            ],
+            depth_stencil: None,
+        })
+        .unwrap()
+        .set_pipeline(&base_pipeline())
+        .unwrap()
+        .draw(3, 1, 0, 0)
+        .unwrap()
+        .end_render_pass()
+        .unwrap();
+
+        let dw = rp.into_dwords().unwrap();
+        let pkts = packets(&dw);
+        // Check CB_TARGET_MASK = 0xffff for 4 attachments.
+        assert!(pkts.contains(&(0x69, &[(CB_TARGET_MASK - CTX_BASE) / 4, 0xffff][..])));
+        assert!(pkts.contains(&(0x69, &[(CB_SHADER_MASK - CTX_BASE) / 4, 0xffff][..])));
+        assert!(pkts.contains(&(
+            0x69,
+            &[(SPI_SHADER_COL_FORMAT - CTX_BASE) / 4, 0x9999][..]
+        )));
+        // CB_COLOR1_INFO: BGRA8_UNORM (SWAP_ALT = 1 << 11).
+        assert!(pkts.contains(&(
+            0x69,
+            &[
+                (CB_COLOR1_INFO - CTX_BASE) / 4,
+                10 | (1 << 11) | (1 << 15) | (1 << 17)
+            ][..]
+        )));
+        // CB_COLOR2_INFO: RGBA8_SRGB (NUMBER_SRGB = 6 << 8).
+        assert!(pkts.contains(&(
+            0x69,
+            &[
+                (CB_COLOR2_INFO - CTX_BASE) / 4,
+                10 | (6 << 8) | (1 << 15) | (1 << 17)
+            ][..]
+        )));
+        // CB_COLOR3_INFO: RGBA16F (COLOR_16_16_16_16 = 12, NUMBER_FLOAT = 7 << 8, BLEND_CLAMP = 0).
+        assert!(pkts.contains(&(
+            0x69,
+            &[(CB_COLOR3_INFO - CTX_BASE) / 4, 12 | (7 << 8) | (1 << 17)][..]
+        )));
+        // Ends with ACQUIRE_MEM (0x58).
+        assert_eq!(pkts.last().map(|p| p.0), Some(op::ACQUIRE_MEM));
+    }
+
+    #[test]
+    fn render_pass_depth_stencil_blend_rasterizer_and_varyings() {
+        let mut desc = base_render_pass(1920, 1080);
+        desc.color_attachments[0].format = ColorFormat::Rgba32F;
+        desc.depth_stencil = Some(DepthStencilAttachment {
+            z_read_va: 0x3000_0000,
+            z_write_va: 0x3000_0000,
+            stencil_read_va: Some(0x3400_0000),
+            stencil_write_va: Some(0x3400_0000),
+            width: 1920,
+            height: 1080,
+            format: DepthStencilFormat::D32SfloatS8Uint,
+        });
+
+        let mut pipe = base_pipeline();
+        pipe.vs_user_sgprs = (0..16).collect();
+        pipe.ps_user_sgprs = (100..116).collect();
+        pipe.vs_export_count = 16;
+        pipe.varyings = (0..16)
+            .map(|i| VaryingDesc {
+                vs_param_index: i,
+                interp: if i % 2 == 0 {
+                    VaryingInterp::Smooth
+                } else {
+                    VaryingInterp::Flat
+                },
+            })
+            .collect();
+        pipe.topology = PrimitiveTopology::TriangleStrip;
+        pipe.primitive_restart_enable = true;
+        pipe.primitive_restart_index = 0xffff_ffff;
+        pipe.rasterizer = RasterizerState {
+            cull_mode: CullMode::Back,
+            front_face: FrontFace::Clockwise,
+            polygon_mode: PolygonMode::Fill,
+            depth_clamp_enable: false,
+            rasterizer_discard_enable: false,
+            provoking_vertex_last: true,
+        };
+        pipe.depth_stencil = DepthStencilState {
+            depth_test_enable: true,
+            depth_write_enable: true,
+            depth_compare_op: CompareOp::LessOrEqual,
+            depth_bounds_test_enable: false,
+            min_depth_bounds: 0.0,
+            max_depth_bounds: 1.0,
+            stencil_test_enable: true,
+            front: StencilFaceState {
+                fail_op: StencilOp::Keep,
+                pass_op: StencilOp::Replace,
+                depth_fail_op: StencilOp::IncrementAndClamp,
+                compare_op: CompareOp::Equal,
+                compare_mask: 0xaa,
+                write_mask: 0x55,
+                reference: 0x42,
+            },
+            back: StencilFaceState::default(),
+            depth_bias: Some(DepthBiasState {
+                constant_factor: 1.5,
+                clamp: 0.25,
+                slope_factor: 2.0,
+            }),
+        };
+        pipe.blend_attachments = vec![BlendAttachmentState {
+            blend_enable: true,
+            src_color_blend_factor: BlendFactor::SrcAlpha,
+            dst_color_blend_factor: BlendFactor::OneMinusSrcAlpha,
+            color_blend_op: BlendOp::Add,
+            src_alpha_blend_factor: BlendFactor::One,
+            dst_alpha_blend_factor: BlendFactor::Zero,
+            alpha_blend_op: BlendOp::Add,
+            color_write_mask: 0b0111,
+        }];
+
+        let mut rp = RenderPassBuilder::new();
+        rp.begin_render_pass(&desc)
+            .unwrap()
+            .set_pipeline(&pipe)
+            .unwrap()
+            .set_dynamic_state(&DynamicState {
+                stencil_reference: Some((0x7f, 0x01)),
+                ..Default::default()
+            })
+            .unwrap()
+            .draw_indexed(0x4000_0000, IndexType::U32, 36, 36, 2, 0)
+            .unwrap()
+            .draw_indirect(0x5000_0000, 2, 16)
+            .unwrap()
+            .draw_indexed_indirect(0x4000_0000, IndexType::U16, 64, 0x6000_0000, 1, 20)
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+
+        let dw = rp.into_dwords().unwrap();
+        let pkts = packets(&dw);
+        // Check DB_Z_INFO = 3 (Z_32_FLOAT), DB_STENCIL_INFO = 1 (STENCIL_8).
+        assert!(pkts.contains(&(0x69, &[(DB_Z_INFO - CTX_BASE) / 4, 3][..])));
+        assert!(pkts.contains(&(0x69, &[(DB_STENCIL_INFO - CTX_BASE) / 4, 1][..])));
+        // Check 16 varyings in SPI_SHADER_GS_OUT_CONFIG_PS: export_cnt=15, num_interp=16 << 11.
+        assert!(pkts.contains(&(
+            0x76,
+            &[(SPI_SHADER_GS_OUT_CONFIG_PS - SH_BASE) / 4, 15 | (16 << 11)][..]
+        )));
+        // Check TriangleStrip (6) in VGT_PRIMITIVE_TYPE.
+        assert!(pkts.contains(&(
+            op::SET_UCONFIG_REG_INDEX,
+            &[((VGT_PRIMITIVE_TYPE - UC_BASE) / 4) | (1 << 28), 6][..]
+        )));
+        // Check primitive restart enabled.
+        assert!(pkts.contains(&(
+            0x79,
+            &[(GE_MULTI_PRIM_IB_RESET_EN - UC_BASE) / 4, 1 | (1 << 2)][..]
+        )));
+        // Check indexed & indirect draw packets emitted, VGT_INDEX_TYPE, and blend control/opts.
+        assert!(pkts.contains(&(0x69, &[(SX_BLEND_OPT_CONTROL - CTX_BASE) / 4, 0][..])));
+        assert!(pkts.contains(&(
+            0x69,
+            &[(SX_MRT0_BLEND_OPT - CTX_BASE) / 4, 0, 0, 0, 0, 0, 0, 0, 0][..]
+        )));
+        let expected_blend0 = (BlendFactor::SrcAlpha as u32)
+            | ((BlendOp::Add as u32) << 5)
+            | ((BlendFactor::OneMinusSrcAlpha as u32) << 8)
+            | ((BlendFactor::One as u32) << 16)
+            | ((BlendOp::Add as u32) << 21)
+            | ((BlendFactor::Zero as u32) << 24)
+            | (1 << 29)
+            | (1 << 30);
+        assert_eq!(expected_blend0 & (1 << 31), 0);
+        assert!(pkts.contains(&(
+            0x69,
+            &[(CB_BLEND0_CONTROL - CTX_BASE) / 4, expected_blend0][..]
+        )));
+        assert!(pkts.contains(&(
+            op::SET_UCONFIG_REG_INDEX,
+            &[((VGT_INDEX_TYPE - UC_BASE) / 4) | (2 << 28), IndexType::U32 as u32][..]
+        )));
+        assert!(pkts.contains(&(
+            op::SET_UCONFIG_REG_INDEX,
+            &[((VGT_INDEX_TYPE - UC_BASE) / 4) | (2 << 28), IndexType::U16 as u32][..]
+        )));
+        assert!(pkts.iter().any(|(opc, _)| *opc == op::DRAW_INDEX_2));
+        assert_eq!(
+            pkts.iter()
+                .filter(|(opc, _)| *opc == op::DRAW_INDIRECT)
+                .count(),
+            2
+        );
+        assert!(pkts.iter().any(|(opc, _)| *opc == op::DRAW_INDEX_INDIRECT));
+        // Dynamic stencil ref override landed.
+        assert!(pkts.contains(&(
+            0x69,
+            &[(DB_STENCIL_REF - CTX_BASE) / 4, 0x7f | (0x01 << 8)][..]
+        )));
+    }
+
+    #[test]
+    fn render_pass_rejects_invalid_limits() {
+        let mut rp = RenderPassBuilder::new();
+        assert!(rp.begin_render_pass(&base_render_pass(4097, 64)).is_err());
+
+        let mut rp2 = RenderPassBuilder::new();
+        assert!(rp2
+            .begin_render_pass(&RenderPassDesc {
+                rings_va: 0x1800_0000,
+                width: 64,
+                height: 64,
+                color_attachments: vec![
+                    ColorAttachment {
+                        va: 0x2000_0000,
+                        width: 64,
+                        height: 64,
+                        pitch_bytes: 0,
+                        format: ColorFormat::Rgba8Unorm,
+                    };
+                    5
+                ],
+                depth_stencil: None,
+            })
+            .is_err());
+
+        // Cannot draw before set_pipeline or finish before end_render_pass.
+        let mut rp3 = RenderPassBuilder::new();
+        rp3.begin_render_pass(&base_render_pass(64, 64)).unwrap();
+        assert!(rp3.draw(3, 1, 0, 0).is_err());
+        let mut bad_pipe = base_pipeline();
+        bad_pipe.vs_user_sgprs = vec![0; 17];
+        assert!(rp3.set_pipeline(&bad_pipe).is_err());
+        bad_pipe.vs_user_sgprs.clear();
+        bad_pipe.varyings = vec![VaryingDesc::default(); 17];
+        assert!(rp3.set_pipeline(&bad_pipe).is_err());
+        assert!(rp3.finish().is_err());
+    }
+
+    #[test]
+    fn render_pass_topologies_depth_formats_dynamic_state_and_multi_draw() {
+        for (topo, expected_pt) in [
+            (PrimitiveTopology::PointList, 1u32),
+            (PrimitiveTopology::LineList, 2),
+            (PrimitiveTopology::LineStrip, 3),
+            (PrimitiveTopology::TriangleList, 4),
+            (PrimitiveTopology::TriangleStrip, 6),
+        ] {
+            let mut rp = RenderPassBuilder::new();
+            let mut pipe = base_pipeline();
+            pipe.topology = topo;
+            rp.begin_render_pass(&base_render_pass(256, 256))
+                .unwrap()
+                .set_pipeline(&pipe)
+                .unwrap()
+                .draw(3, 1, 0, 0)
+                .unwrap()
+                .end_render_pass()
+                .unwrap();
+            let dw = rp.into_dwords().unwrap();
+            let pkts = packets(&dw);
+            assert!(pkts.contains(&(
+                op::SET_UCONFIG_REG_INDEX,
+                &[((VGT_PRIMITIVE_TYPE - UC_BASE) / 4) | (1 << 28), expected_pt][..]
+            )));
+        }
+
+        // Depth D24_UNORM_S8_UINT + D32_SFLOAT + dynamic state + multi-draw user SGPRs.
+        let mut desc = base_render_pass(512, 512);
+        desc.depth_stencil = Some(DepthStencilAttachment {
+            z_read_va: 0x3000_0000,
+            z_write_va: 0x3000_0000,
+            stencil_read_va: Some(0x3400_0000),
+            stencil_write_va: Some(0x3400_0000),
+            width: 512,
+            height: 512,
+            format: DepthStencilFormat::D24UnormS8Uint,
+        });
+        let mut pipe = base_pipeline();
+        pipe.vs_base_vertex_sgpr_offset = Some(0);
+        pipe.vs_user_sgprs = vec![0, 0, 0xaaaa, 0xbbbb];
+        pipe.ps_writes_depth = true;
+        pipe.ps_uses_kill = true;
+        pipe.rasterizer.cull_mode = CullMode::Front;
+        pipe.rasterizer.front_face = FrontFace::CounterClockwise;
+        let mut rp = RenderPassBuilder::new();
+        rp.begin_render_pass(&desc)
+            .unwrap()
+            .set_pipeline(&pipe)
+            .unwrap()
+            .set_viewport_scissor(Viewport::full(256, 256), Scissor::full(256, 256))
+            .unwrap()
+            .draw(3, 1, 0, 0)
+            .unwrap()
+            .set_vs_user_sgprs(2, &[0xcccc, 0xdddd])
+            .unwrap()
+            .set_ps_user_sgprs(0, &[0x1234, 0x5678])
+            .unwrap()
+            .set_dynamic_state(&DynamicState {
+                blend_constants: Some([0.1, 0.2, 0.3, 0.4]),
+                depth_bias: Some(DepthBiasState {
+                    constant_factor: 1.0,
+                    clamp: 0.0,
+                    slope_factor: 1.0,
+                }),
+                stencil_compare_mask: Some((0xf0, 0x0f)),
+                stencil_write_mask: Some((0x3c, 0xc3)),
+                depth_bounds: Some((0.2, 0.8)),
+                ..Default::default()
+            })
+            .unwrap()
+            .draw(6, 2, 3, 1)
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+        let dw = rp.into_dwords().unwrap();
+        let pkts = packets(&dw);
+        assert!(pkts.contains(&(0x69, &[(DB_Z_INFO - CTX_BASE) / 4, 2][..])));
+        assert!(pkts.contains(&(0x69, &[(DB_STENCIL_INFO - CTX_BASE) / 4, 1][..])));
+        assert!(pkts.contains(&(0x69, &[(SPI_SHADER_Z_FORMAT - CTX_BASE) / 4, 1][..])));
+        assert!(pkts.contains(&(
+            0x69,
+            &[(DB_STENCIL_READ_MASK - CTX_BASE) / 4, 0xf0 | (0x0f << 8)][..]
+        )));
+        assert!(pkts.contains(&(
+            0x69,
+            &[(DB_STENCIL_WRITE_MASK - CTX_BASE) / 4, 0x3c | (0xc3 << 8)][..]
+        )));
+        assert_eq!(
+            pkts.iter()
+                .filter(|(opc, _)| *opc == op::DRAW_INDEX_AUTO)
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn regression_render_pass_pitch_indirect_stencil_scissor_and_pipeline_checks() {
+        // HIGH #6: reject color attachment pitch_pixels > 16384
+        let mut big_pitch = base_render_pass(64, 1);
+        big_pitch.color_attachments[0].pitch_bytes = 16448 * 4;
+        assert!(RenderPassBuilder::new().begin_render_pass(&big_pitch).is_err());
+
+        // MEDIUM #18a: stencil-bearing format requires explicit stencil VAs
+        let mut missing_stencil = base_render_pass(64, 64);
+        missing_stencil.depth_stencil = Some(DepthStencilAttachment {
+            z_read_va: 0x3000_0000,
+            z_write_va: 0x3000_0000,
+            stencil_read_va: None,
+            stencil_write_va: None,
+            width: 64,
+            height: 64,
+            format: DepthStencilFormat::D24UnormS8Uint,
+        });
+        assert!(RenderPassBuilder::new()
+            .begin_render_pass(&missing_stencil)
+            .is_err());
+
+        // MEDIUM #18b/c: scissor > 65535, vs_param_index >= vs_export_count, non-finite floats
+        let mut rp = RenderPassBuilder::new();
+        rp.begin_render_pass(&base_render_pass(64, 64)).unwrap();
+        assert!(rp
+            .set_viewport_scissor(
+                Viewport::full(64, 64),
+                Scissor {
+                    x: 70000,
+                    y: 0,
+                    width: 64,
+                    height: 64,
+                },
+            )
+            .is_err());
+
+        let mut bad_varyings = base_pipeline();
+        bad_varyings.vs_export_count = 0;
+        bad_varyings.varyings = vec![VaryingDesc {
+            vs_param_index: 0,
+            interp: VaryingInterp::Smooth,
+        }];
+        assert!(rp.set_pipeline(&bad_varyings).is_err());
+
+        let mut oob_varying = base_pipeline();
+        oob_varying.vs_export_count = 1;
+        oob_varying.varyings = vec![VaryingDesc {
+            vs_param_index: 1,
+            interp: VaryingInterp::Smooth,
+        }];
+        assert!(rp.set_pipeline(&oob_varying).is_err());
+
+        let mut nan_pipe = base_pipeline();
+        nan_pipe.blend_constants = [f32::NAN, 0.0, 0.0, 1.0];
+        assert!(rp.set_pipeline(&nan_pipe).is_err());
+
+        rp.set_pipeline(&base_pipeline()).unwrap();
+        assert!(rp
+            .set_dynamic_state(&DynamicState {
+                depth_bounds: Some((f32::INFINITY, 1.0)),
+                ..Default::default()
+            })
+            .is_err());
+
+        // HIGH #8: indirect draw stride/offset u32 overflow & MAX_INDIRECT_DRAWS bound
+        assert!(rp.draw_indirect(0x5000_0000, 100_000, 16).is_err());
+        assert!(rp.draw_indirect(0x5000_0000, 4, 0x8000_0000).is_err());
+        assert!(rp
+            .draw_indexed_indirect(0x4000_0000, IndexType::U32, 64, 0x5000_0000, 100_000, 20)
+            .is_err());
+        assert!(rp
+            .draw_indexed_indirect(0x4000_0000, IndexType::U32, 64, 0x5000_0000, 4, 0x8000_0000)
+            .is_err());
     }
 }

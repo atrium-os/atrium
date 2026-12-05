@@ -81,6 +81,11 @@ fn translate_one(
         "function missing OpFunction def".to_string()))?;
     let fn_id = def.result_id.ok_or_else(|| FrontendError::Malformed(
         "OpFunction missing result id".to_string()))?;
+    if spv.blocks.is_empty() {
+        return Err(FrontendError::Malformed(format!(
+            "function {fn_id} has no blocks"
+        )));
+    }
     let return_ty_id = def.result_type.ok_or_else(|| FrontendError::Malformed(
         "OpFunction missing result type".to_string()))?;
     let return_type = types.get(return_ty_id)?.clone();
@@ -495,12 +500,19 @@ fn translate_inst(
                     "OpVariable pointee type {pointee_id} is not sizeable                      for Function scratch",
                 )))?;
             let offset = *scratch_bytes;
-            *scratch_bytes = (*scratch_bytes + bytes + 15) & !15;
-            if *scratch_bytes > 4096 {
+            let next_scratch = scratch_bytes
+                .checked_add(bytes)
+                .and_then(|s| s.checked_add(15))
+                .map(|s| s & !15)
+                .ok_or_else(|| FrontendError::Unsupported(
+                    "function scratch size overflow".to_string(),
+                ))?;
+            if next_scratch > 4096 {
                 return Err(FrontendError::Unsupported(format!(
-                    "function scratch exceeds 4096 bytes                      ({} requested)", *scratch_bytes,
+                    "function scratch exceeds 4096 bytes ({next_scratch} requested)",
                 )));
             }
+            *scratch_bytes = next_scratch;
             let ty = types.get(ptr_ty_id)?.clone();
             let value = id_map.get(&result_id).cloned().unwrap_or_else(|| {
                 let id = ValueId(*next_value_id);
@@ -565,7 +577,16 @@ fn translate_inst(
         // subsequent stores still happen, but Tier-2 doesn't
         // currently distinguish helper writes).  No IR
         // emission needed.
-        SpvOp::DemoteToHelperInvocation => Ok(()),
+        SpvOp::DemoteToHelperInvocation => {
+            if iface.native_subgroups {
+                insts.push(Inst {
+                    op: Op::Demote,
+                    result: None,
+                    source_spirv_offset,
+                });
+            }
+            Ok(())
+        }
         // OpIsHelperInvocation returns false: no helpers in
         // Tier-2's serial dispatcher.  Lower as ConstInt 0
         // (Bool i32-backed).
@@ -589,10 +610,16 @@ fn translate_inst(
             });
             Ok(())
         }
+        SpvOp::Kill | SpvOp::TerminateInvocation => {
+            insts.push(Inst {
+                op: if iface.native_subgroups { Op::Discard } else { Op::Return },
+                result: None,
+                source_spirv_offset,
+            });
+            Ok(())
+        }
         SpvOp::Return
-        | SpvOp::Unreachable
-        | SpvOp::Kill
-        | SpvOp::TerminateInvocation => {
+        | SpvOp::Unreachable => {
             insts.push(Inst {
                 op: Op::Return,
                 result: None,
@@ -2251,6 +2278,33 @@ fn translate_inst(
                             byte_offset = byte_offset.saturating_add(idx_val.saturating_mul(size));
                             current_pointee_id = elem_type_id;
                         }
+                        rspirv::spirv::Op::TypeStruct => {
+                            let mut off = 0u32;
+                            let mut chosen = None;
+                            for (i, op) in raw.operands.iter().enumerate() {
+                                let Operand::IdRef(mid) = op else { continue };
+                                let msz = local_type_size(types, constants, *mid)
+                                    .unwrap_or_else(|| crate::interface::ir_type_size_bytes_for(&types.types, *mid));
+                                let align = msz.min(16).max(4).next_power_of_two();
+                                off = off.checked_next_multiple_of(align).ok_or_else(|| {
+                                    FrontendError::Malformed("struct member offset overflow".into())
+                                })?;
+                                if i as u32 == idx_val {
+                                    chosen = Some((*mid, off));
+                                    break;
+                                }
+                                off = off.checked_add(msz).ok_or_else(|| {
+                                    FrontendError::Malformed("struct size overflow".into())
+                                })?;
+                            }
+                            let (elem_type_id, member_off) = chosen.ok_or_else(|| {
+                                FrontendError::Malformed(format!("AccessChain index {idx_val} out of range for struct"))
+                            })?;
+                            byte_offset = byte_offset.checked_add(member_off).ok_or_else(|| {
+                                FrontendError::Malformed("AccessChain byte offset overflow".into())
+                            })?;
+                            current_pointee_id = elem_type_id;
+                        }
                         other => return Err(FrontendError::Unsupported(format!(
                             "AccessChain constant step through non-struct \
                              non-array pointee (opcode {other:?}) not supported",
@@ -2374,21 +2428,27 @@ fn translate_inst(
             let result_ty = types.get(result_type_id)?.clone();
             let ptr_id = expect_id(&spv_inst.operands, 0)?;
 
-            // Image / sampler / sampled-image load → ImageHandle.
+            // Image / sampler / sampled-image / acceleration-structure load → handle.
             if matches!(&result_ty,
                 atrium_spv_ir::Type::Image(_)
                 | atrium_spv_ir::Type::Sampler
-                | atrium_spv_ir::Type::SampledImage(_))
+                | atrium_spv_ir::Type::SampledImage(_)
+                | atrium_spv_ir::Type::AccelerationStructure)
             {
                 let (set, binding) = iface.var_binding.get(&ptr_id)
                     .copied()
                     .ok_or_else(|| FrontendError::Malformed(format!(
-                        "Load of image/sampler variable {ptr_id} \
+                        "Load of image/sampler/accel variable {ptr_id} \
                          missing DescriptorSet+Binding decorations",
                     )))?;
+                let op = if matches!(&result_ty, atrium_spv_ir::Type::AccelerationStructure) {
+                    Op::AccelStructHandle { set, binding }
+                } else {
+                    Op::ImageHandle { set, binding }
+                };
                 let result = alloc_or_get_result(result_id, result_ty, id_map, next_value_id);
                 insts.push(Inst {
-                    op: Op::ImageHandle { set, binding },
+                    op,
                     result: Some(result),
                     source_spirv_offset,
                 });
@@ -3452,6 +3512,182 @@ fn translate_inst(
                 result: Some(result),
                 source_spirv_offset,
             });
+            Ok(())
+        }
+
+        // OpImage: extract underlying image from a SampledImage.
+        SpvOp::Image => {
+            let result_id = spv_inst.result_id.ok_or_else(||
+                FrontendError::Malformed("OpImage without result id".to_string()))?;
+            let si_id = expect_id(&spv_inst.operands, 0)?;
+            let si = id_map.get(&si_id).cloned().ok_or_else(||
+                FrontendError::Malformed(format!("OpImage operand {si_id} not defined")))?;
+            id_map.insert(result_id, si);
+            Ok(())
+        }
+
+        // ── SPV_KHR_ray_query ──────────────────────────────────────
+        SpvOp::RayQueryInitializeKHR => {
+            let rq_id = expect_id(&spv_inst.operands, 0)?;
+            let as_id = expect_id(&spv_inst.operands, 1)?;
+            let flags_id = expect_id(&spv_inst.operands, 2)?;
+            let cull_id = expect_id(&spv_inst.operands, 3)?;
+            let orig_id = expect_id(&spv_inst.operands, 4)?;
+            let tmin_id = expect_id(&spv_inst.operands, 5)?;
+            let dir_id = expect_id(&spv_inst.operands, 6)?;
+            let tmax_id = expect_id(&spv_inst.operands, 7)?;
+            let ray_query = resolve_ray_query(rq_id, types, iface, id_map, next_value_id)?;
+            let accel_struct = resolve_value(as_id, types, constants, id_map, next_value_id, insts, source_spirv_offset)?;
+            let ray_flags = resolve_value(flags_id, types, constants, id_map, next_value_id, insts, source_spirv_offset)?;
+            let cull_mask = resolve_value(cull_id, types, constants, id_map, next_value_id, insts, source_spirv_offset)?;
+            let origin = resolve_value(orig_id, types, constants, id_map, next_value_id, insts, source_spirv_offset)?;
+            let t_min = resolve_value(tmin_id, types, constants, id_map, next_value_id, insts, source_spirv_offset)?;
+            let direction = resolve_value(dir_id, types, constants, id_map, next_value_id, insts, source_spirv_offset)?;
+            let t_max = resolve_value(tmax_id, types, constants, id_map, next_value_id, insts, source_spirv_offset)?;
+            insts.push(Inst {
+                op: Op::RayQueryInitialize { ray_query, accel_struct, ray_flags, cull_mask, origin, t_min, direction, t_max },
+                result: None,
+                source_spirv_offset,
+            });
+            Ok(())
+        }
+        SpvOp::RayQueryProceedKHR => {
+            let result_id = spv_inst.result_id.ok_or_else(|| FrontendError::Malformed("RayQueryProceed without result id".into()))?;
+            let result_ty = types.get(spv_inst.result_type.ok_or_else(|| FrontendError::Malformed("RayQueryProceed without result type".into()))?)?.clone();
+            let rq_id = expect_id(&spv_inst.operands, 0)?;
+            let ray_query = resolve_ray_query(rq_id, types, iface, id_map, next_value_id)?;
+            let result = alloc_or_get_result(result_id, result_ty, id_map, next_value_id);
+            insts.push(Inst { op: Op::RayQueryProceed(ray_query), result: Some(result), source_spirv_offset });
+            Ok(())
+        }
+        SpvOp::RayQueryTerminateKHR => {
+            let rq_id = expect_id(&spv_inst.operands, 0)?;
+            let ray_query = resolve_ray_query(rq_id, types, iface, id_map, next_value_id)?;
+            insts.push(Inst { op: Op::RayQueryTerminate(ray_query), result: None, source_spirv_offset });
+            Ok(())
+        }
+        SpvOp::RayQueryGenerateIntersectionKHR => {
+            let rq_id = expect_id(&spv_inst.operands, 0)?;
+            let ht_id = expect_id(&spv_inst.operands, 1)?;
+            let ray_query = resolve_ray_query(rq_id, types, iface, id_map, next_value_id)?;
+            let hit_t = resolve_value(ht_id, types, constants, id_map, next_value_id, insts, source_spirv_offset)?;
+            insts.push(Inst { op: Op::RayQueryGenerateIntersection { ray_query, hit_t }, result: None, source_spirv_offset });
+            Ok(())
+        }
+        SpvOp::RayQueryConfirmIntersectionKHR => {
+            let rq_id = expect_id(&spv_inst.operands, 0)?;
+            let ray_query = resolve_ray_query(rq_id, types, iface, id_map, next_value_id)?;
+            insts.push(Inst { op: Op::RayQueryConfirmIntersection(ray_query), result: None, source_spirv_offset });
+            Ok(())
+        }
+        SpvOp::RayQueryGetIntersectionTypeKHR
+        | SpvOp::RayQueryGetIntersectionTKHR
+        | SpvOp::RayQueryGetIntersectionInstanceCustomIndexKHR
+        | SpvOp::RayQueryGetIntersectionInstanceIdKHR
+        | SpvOp::RayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetKHR
+        | SpvOp::RayQueryGetIntersectionGeometryIndexKHR
+        | SpvOp::RayQueryGetIntersectionPrimitiveIndexKHR
+        | SpvOp::RayQueryGetIntersectionBarycentricsKHR
+        | SpvOp::RayQueryGetIntersectionFrontFaceKHR
+        | SpvOp::RayQueryGetIntersectionCandidateAABBOpaqueKHR
+        | SpvOp::RayQueryGetWorldRayOriginKHR
+        | SpvOp::RayQueryGetWorldRayDirectionKHR
+        | SpvOp::RayQueryGetRayTMinKHR
+        | SpvOp::RayQueryGetRayFlagsKHR
+        | SpvOp::RayQueryGetIntersectionObjectRayOriginKHR
+        | SpvOp::RayQueryGetIntersectionObjectRayDirectionKHR => {
+            use atrium_spv_ir::RayQueryKind as RQ;
+            let result_id = spv_inst.result_id.ok_or_else(|| FrontendError::Malformed("RayQueryGet without result id".into()))?;
+            let result_ty = types.get(spv_inst.result_type.ok_or_else(|| FrontendError::Malformed("RayQueryGet without result type".into()))?)?.clone();
+            let rq_id = expect_id(&spv_inst.operands, 0)?;
+            let ray_query = resolve_ray_query(rq_id, types, iface, id_map, next_value_id)?;
+            let (query, has_committed) = match spv_inst.class.opcode {
+                SpvOp::RayQueryGetIntersectionTypeKHR => (RQ::IntersectionType, true),
+                SpvOp::RayQueryGetIntersectionTKHR => (RQ::T, true),
+                SpvOp::RayQueryGetIntersectionInstanceCustomIndexKHR => (RQ::InstanceCustomIndex, true),
+                SpvOp::RayQueryGetIntersectionInstanceIdKHR => (RQ::InstanceId, true),
+                SpvOp::RayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetKHR => (RQ::InstanceSbtOffset, true),
+                SpvOp::RayQueryGetIntersectionGeometryIndexKHR => (RQ::GeometryIndex, true),
+                SpvOp::RayQueryGetIntersectionPrimitiveIndexKHR => (RQ::PrimitiveIndex, true),
+                SpvOp::RayQueryGetIntersectionBarycentricsKHR => (RQ::Barycentrics, true),
+                SpvOp::RayQueryGetIntersectionFrontFaceKHR => (RQ::FrontFace, true),
+                SpvOp::RayQueryGetIntersectionCandidateAABBOpaqueKHR => (RQ::CandidateAabbOpaque, false),
+                SpvOp::RayQueryGetWorldRayOriginKHR => (RQ::WorldRayOrigin, false),
+                SpvOp::RayQueryGetWorldRayDirectionKHR => (RQ::WorldRayDirection, false),
+                SpvOp::RayQueryGetRayTMinKHR => (RQ::RayTMin, false),
+                SpvOp::RayQueryGetRayFlagsKHR => (RQ::RayFlags, false),
+                SpvOp::RayQueryGetIntersectionObjectRayOriginKHR => (RQ::ObjectRayOrigin, true),
+                _ => (RQ::ObjectRayDirection, true),
+            };
+            let committed = if has_committed {
+                let cid = expect_id(&spv_inst.operands, 1)?;
+                Some(resolve_value(cid, types, constants, id_map, next_value_id, insts, source_spirv_offset)?)
+            } else {
+                None
+            };
+            let result = alloc_or_get_result(result_id, result_ty, id_map, next_value_id);
+            insts.push(Inst { op: Op::RayQueryGet { ray_query, query, committed }, result: Some(result), source_spirv_offset });
+            Ok(())
+        }
+
+        // ── SPV_KHR_ray_tracing ────────────────────────────────────
+        SpvOp::TraceRayKHR => {
+            let as_id = expect_id(&spv_inst.operands, 0)?;
+            let flags_id = expect_id(&spv_inst.operands, 1)?;
+            let cull_id = expect_id(&spv_inst.operands, 2)?;
+            let sbt_off_id = expect_id(&spv_inst.operands, 3)?;
+            let sbt_stride_id = expect_id(&spv_inst.operands, 4)?;
+            let miss_id = expect_id(&spv_inst.operands, 5)?;
+            let orig_id = expect_id(&spv_inst.operands, 6)?;
+            let tmin_id = expect_id(&spv_inst.operands, 7)?;
+            let dir_id = expect_id(&spv_inst.operands, 8)?;
+            let tmax_id = expect_id(&spv_inst.operands, 9)?;
+            let payload_id = expect_id(&spv_inst.operands, 10)?;
+            let accel_struct = resolve_value(as_id, types, constants, id_map, next_value_id, insts, source_spirv_offset)?;
+            let ray_flags = resolve_value(flags_id, types, constants, id_map, next_value_id, insts, source_spirv_offset)?;
+            let cull_mask = resolve_value(cull_id, types, constants, id_map, next_value_id, insts, source_spirv_offset)?;
+            let sbt_offset = resolve_value(sbt_off_id, types, constants, id_map, next_value_id, insts, source_spirv_offset)?;
+            let sbt_stride = resolve_value(sbt_stride_id, types, constants, id_map, next_value_id, insts, source_spirv_offset)?;
+            let miss_index = resolve_value(miss_id, types, constants, id_map, next_value_id, insts, source_spirv_offset)?;
+            let origin = resolve_value(orig_id, types, constants, id_map, next_value_id, insts, source_spirv_offset)?;
+            let t_min = resolve_value(tmin_id, types, constants, id_map, next_value_id, insts, source_spirv_offset)?;
+            let direction = resolve_value(dir_id, types, constants, id_map, next_value_id, insts, source_spirv_offset)?;
+            let t_max = resolve_value(tmax_id, types, constants, id_map, next_value_id, insts, source_spirv_offset)?;
+            let payload = resolve_variable(payload_id, types, iface, id_map, next_value_id)?
+                .ok_or_else(|| FrontendError::Malformed(format!("TraceRay payload {payload_id} not a variable")))?;
+            insts.push(Inst {
+                op: Op::TraceRay { accel_struct, ray_flags, cull_mask, sbt_offset, sbt_stride, miss_index, origin, t_min, direction, t_max, payload },
+                result: None,
+                source_spirv_offset,
+            });
+            Ok(())
+        }
+        SpvOp::ReportIntersectionKHR => {
+            let result_id = spv_inst.result_id.ok_or_else(|| FrontendError::Malformed("ReportIntersection without result id".into()))?;
+            let result_ty = types.get(spv_inst.result_type.ok_or_else(|| FrontendError::Malformed("ReportIntersection without result type".into()))?)?.clone();
+            let hit_t_id = expect_id(&spv_inst.operands, 0)?;
+            let hit_kind_id = expect_id(&spv_inst.operands, 1)?;
+            let hit_t = resolve_value(hit_t_id, types, constants, id_map, next_value_id, insts, source_spirv_offset)?;
+            let hit_kind = resolve_value(hit_kind_id, types, constants, id_map, next_value_id, insts, source_spirv_offset)?;
+            let result = alloc_or_get_result(result_id, result_ty, id_map, next_value_id);
+            insts.push(Inst { op: Op::ReportIntersection { hit_t, hit_kind }, result: Some(result), source_spirv_offset });
+            Ok(())
+        }
+        SpvOp::IgnoreIntersectionKHR => {
+            insts.push(Inst { op: Op::IgnoreIntersection, result: None, source_spirv_offset });
+            Ok(())
+        }
+        SpvOp::TerminateRayKHR => {
+            insts.push(Inst { op: Op::TerminateRay, result: None, source_spirv_offset });
+            Ok(())
+        }
+        SpvOp::ExecuteCallableKHR => {
+            let idx_id = expect_id(&spv_inst.operands, 0)?;
+            let data_id = expect_id(&spv_inst.operands, 1)?;
+            let sbt_index = resolve_value(idx_id, types, constants, id_map, next_value_id, insts, source_spirv_offset)?;
+            let callable_data = resolve_variable(data_id, types, iface, id_map, next_value_id)?
+                .ok_or_else(|| FrontendError::Malformed(format!("ExecuteCallable data {data_id} not a variable")))?;
+            insts.push(Inst { op: Op::ExecuteCallable { sbt_index, callable_data }, result: None, source_spirv_offset });
             Ok(())
         }
 
@@ -7002,14 +7238,45 @@ fn synth_transcendental(
 }
 
 
+fn resolve_ray_query(
+    rq_id: Word,
+    types: &TypeContext,
+    iface: &InterfaceContext,
+    id_map: &mut HashMap<Word, Value>,
+    next_value_id: &mut u32,
+) -> Result<Value, FrontendError> {
+    if let Some(v) = resolve_variable(rq_id, types, iface, id_map, next_value_id)? {
+        return Ok(v);
+    }
+    id_map.get(&rq_id).cloned().ok_or_else(|| {
+        FrontendError::Malformed(format!("RayQuery operand {rq_id} is not defined"))
+    })
+}
+
+const MAX_LOCAL_TYPE_DEPTH: u32 = 32;
+
 /// Byte size of a type for Function-scratch layout: scalars,
 /// vectors, sized arrays, nested structs. None for unsized /
-/// opaque types (those cannot live in function scratch).
+/// opaque / cyclic / overflowing types (those cannot live in function scratch).
 fn local_type_size(
     types: &TypeContext,
     constants: &ConstantContext,
     type_id: Word,
 ) -> Option<u32> {
+    let mut visiting = Vec::new();
+    local_type_size_inner(types, constants, type_id, &mut visiting, 0)
+}
+
+fn local_type_size_inner(
+    types: &TypeContext,
+    constants: &ConstantContext,
+    type_id: Word,
+    visiting: &mut Vec<Word>,
+    depth: u32,
+) -> Option<u32> {
+    if depth >= MAX_LOCAL_TYPE_DEPTH || visiting.contains(&type_id) {
+        return None;
+    }
     if let Ok(t) = types.get(type_id) {
         use atrium_spv_ir::Type;
         match t {
@@ -7018,35 +7285,42 @@ fn local_type_size(
             Type::Vec2(_) => return Some(8),
             Type::Vec3(_) => return Some(12),
             Type::Vec4(_) => return Some(16),
+            Type::RayQuery => return Some(128),
             _ => {}
         }
     }
-    let raw = types.get_raw(type_id).ok()?;
-    match raw.class.opcode {
-        SpvOp::TypeArray => {
-            let elem = match raw.operands.first() {
-                Some(Operand::IdRef(id)) => *id,
-                _ => return None,
-            };
-            let len_id = match raw.operands.get(1) {
-                Some(Operand::IdRef(id)) => *id,
-                _ => return None,
-            };
-            let len = match &constants.get(len_id)?.kind {
-                crate::constants::ConstantKind::Scalar(
-                    atrium_spv_ir::Op::ConstInt { value, .. }) => *value as u32,
-                _ => return None,
-            };
-            Some(local_type_size(types, constants, elem)? * len)
-        }
-        SpvOp::TypeStruct => {
-            let mut total = 0u32;
-            for op in &raw.operands {
-                let Operand::IdRef(id) = op else { return None };
-                total += local_type_size(types, constants, *id)?;
+    visiting.push(type_id);
+    let res = (|| {
+        let raw = types.get_raw(type_id).ok()?;
+        match raw.class.opcode {
+            SpvOp::TypeArray => {
+                let elem = match raw.operands.first() {
+                    Some(Operand::IdRef(id)) => *id,
+                    _ => return None,
+                };
+                let len_id = match raw.operands.get(1) {
+                    Some(Operand::IdRef(id)) => *id,
+                    _ => return None,
+                };
+                let len = match &constants.get(len_id)?.kind {
+                    crate::constants::ConstantKind::Scalar(
+                        atrium_spv_ir::Op::ConstInt { value, .. }) => u32::try_from(*value).ok()?,
+                    _ => return None,
+                };
+                local_type_size_inner(types, constants, elem, visiting, depth + 1)?.checked_mul(len)
             }
-            Some(total)
+            SpvOp::TypeStruct => {
+                let mut total = 0u32;
+                for op in &raw.operands {
+                    let Operand::IdRef(id) = op else { return None };
+                    let member_sz = local_type_size_inner(types, constants, *id, visiting, depth + 1)?;
+                    total = total.checked_add(member_sz)?;
+                }
+                Some(total)
+            }
+            _ => None,
         }
-        _ => None,
-    }
+    })();
+    visiting.pop();
+    res
 }

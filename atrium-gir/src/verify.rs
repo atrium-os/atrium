@@ -141,7 +141,31 @@ impl<'a> V<'a> {
         let ty = |v: ValueId| self.f.ty(v);
         let res = inst.result.map(|v| ty(v));
         let bad = || err(format!("type error in {:?} -> {:?}", inst.op, res));
-        let needs_result = !matches!(inst.op, Op::Store(..) | Op::Barrier | Op::Yield(_) | Op::Continue(_) | Op::Break(_) | Op::Return | Op::Export(_));
+        let space_ok = |sp: &Space| match sp {
+            Space::Private(i) => (*i as usize) < self.f.privates.len(),
+            _ => true,
+        };
+        let needs_result = !matches!(
+            inst.op,
+            Op::Store(..)
+                | Op::Barrier
+                | Op::Yield(_)
+                | Op::Continue(_)
+                | Op::Break(_)
+                | Op::Return
+                | Op::Discard
+                | Op::Demote
+                | Op::Export(_)
+                | Op::ImageStore { .. }
+                | Op::RayQueryInitialize { .. }
+                | Op::RayQueryTerminate(_)
+                | Op::RayQueryGenerateIntersection { .. }
+                | Op::RayQueryConfirmIntersection(_)
+                | Op::TraceRay { .. }
+                | Op::IgnoreIntersection
+                | Op::TerminateRay
+                | Op::ExecuteCallable { .. }
+        );
         if needs_result != res.is_some() {
             return bad();
         }
@@ -192,13 +216,71 @@ impl<'a> V<'a> {
                 Ty::V(s, n) => *i < n && res == Some(Ty::S(s)),
                 _ => false,
             },
-            Op::Load(_, o) => ty(*o) == Ty::I32,
-            Op::Store(_, o, _) => ty(*o) == Ty::I32,
-            Op::Atomic(_, _, o, v) => ty(*o) == Ty::I32 && ty(*v) == Ty::I32 && res == Some(Ty::I32),
-            Op::AtomicCompareExchange(_, o, e, d) => {
-                ty(*o) == Ty::I32 && ty(*e) == Ty::I32 && ty(*d) == Ty::I32 && res == Some(Ty::I32)
+            Op::Load(sp, o) => space_ok(sp) && ty(*o) == Ty::I32,
+            Op::Store(sp, o, _) => space_ok(sp) && ty(*o) == Ty::I32,
+            Op::Atomic(_, sp, o, v) => space_ok(sp) && ty(*o) == Ty::I32 && ty(*v) == Ty::I32 && res == Some(Ty::I32),
+            Op::AtomicCompareExchange(sp, o, e, d) => {
+                space_ok(sp) && ty(*o) == Ty::I32 && ty(*e) == Ty::I32 && ty(*d) == Ty::I32 && res == Some(Ty::I32)
             }
-            Op::Barrier | Op::Yield(_) | Op::Continue(_) | Op::Break(_) | Op::Return => true,
+            Op::Barrier
+            | Op::Yield(_)
+            | Op::Continue(_)
+            | Op::Break(_)
+            | Op::Return
+            | Op::Discard
+            | Op::Demote
+            | Op::IgnoreIntersection
+            | Op::TerminateRay => true,
+            Op::Deriv(_, a) => ty(*a) == Ty::F32 && res == Some(Ty::F32),
+            Op::ImageSample { coord, .. } => ty(*coord).scalar() == Scalar::F32 && matches!(res, Some(Ty::V(Scalar::F32, 4))),
+            Op::ImageSampleLod { coord, lod, .. } => ty(*coord).scalar() == Scalar::F32 && ty(*lod) == Ty::F32 && matches!(res, Some(Ty::V(Scalar::F32, 4))),
+            Op::ImageLoad { coord, lod, .. } => ty(*coord).scalar() == Scalar::I32 && lod.map_or(true, |l| ty(l) == Ty::I32) && matches!(res, Some(Ty::V(_, 4))),
+            Op::ImageStore { coord, texel, .. } => ty(*coord).scalar() == Scalar::I32 && matches!(ty(*texel), Ty::V(_, 4)),
+            Op::ImageQuerySize { lod, .. } => lod.map_or(true, |l| ty(l) == Ty::I32) && matches!(res, Some(Ty::V(Scalar::I32, _)) | Some(Ty::I32)),
+            Op::RayQueryInitialize { ray_flags, cull_mask, origin, t_min, direction, t_max, .. } => {
+                ty(*ray_flags) == Ty::I32
+                    && ty(*cull_mask) == Ty::I32
+                    && ty(*origin) == Ty::V(Scalar::F32, 3)
+                    && ty(*t_min) == Ty::F32
+                    && ty(*direction) == Ty::V(Scalar::F32, 3)
+                    && ty(*t_max) == Ty::F32
+            }
+            Op::RayQueryProceed(_) => res == Some(Ty::BOOL),
+            Op::RayQueryTerminate(_) | Op::RayQueryConfirmIntersection(_) => true,
+            Op::RayQueryGenerateIntersection { hit_t, .. } => ty(*hit_t) == Ty::F32,
+            Op::RayQueryGet { field, committed, .. } => {
+                let c_ok = committed.map_or(true, |c| ty(c) == Ty::BOOL);
+                let r_ok = match field {
+                    RayQueryField::IntersectionType
+                    | RayQueryField::InstanceCustomIndex
+                    | RayQueryField::InstanceId
+                    | RayQueryField::InstanceSbtOffset
+                    | RayQueryField::GeometryIndex
+                    | RayQueryField::PrimitiveIndex
+                    | RayQueryField::RayFlags => res == Some(Ty::I32),
+                    RayQueryField::T | RayQueryField::RayTMin => res == Some(Ty::F32),
+                    RayQueryField::Barycentrics => res == Some(Ty::V(Scalar::F32, 2)),
+                    RayQueryField::FrontFace | RayQueryField::CandidateAabbOpaque => res == Some(Ty::BOOL),
+                    RayQueryField::WorldRayOrigin
+                    | RayQueryField::WorldRayDirection
+                    | RayQueryField::ObjectRayOrigin
+                    | RayQueryField::ObjectRayDirection => res == Some(Ty::V(Scalar::F32, 3)),
+                };
+                c_ok && r_ok
+            }
+            Op::TraceRay { ray_flags, cull_mask, sbt_offset, sbt_stride, miss_index, origin, t_min, direction, t_max, .. } => {
+                ty(*ray_flags) == Ty::I32
+                    && ty(*cull_mask) == Ty::I32
+                    && ty(*sbt_offset) == Ty::I32
+                    && ty(*sbt_stride) == Ty::I32
+                    && ty(*miss_index) == Ty::I32
+                    && ty(*origin) == Ty::V(Scalar::F32, 3)
+                    && ty(*t_min) == Ty::F32
+                    && ty(*direction) == Ty::V(Scalar::F32, 3)
+                    && ty(*t_max) == Ty::F32
+            }
+            Op::ReportIntersection { hit_t, hit_kind } => ty(*hit_t) == Ty::F32 && ty(*hit_kind) == Ty::I32 && res == Some(Ty::BOOL),
+            Op::ExecuteCallable { sbt_index, .. } => ty(*sbt_index) == Ty::I32,
             Op::Export(v) => v.len() == self.f.outputs.len() && v.iter().zip(&self.f.outputs).all(|(x, o)| ty(*x) == o.ty),
             Op::Subgroup(o, v) => {
                 let data = |t: Ty| t == Ty::I32 || t == Ty::F32;
