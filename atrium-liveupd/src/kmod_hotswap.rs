@@ -14,8 +14,9 @@ use atrium_ksig::BootKey;
 use thiserror::Error;
 
 use crate::sig::{
-    cleanup_staged_tx, read_file_bounded, sha256_bytes, stage_verified_file, validate_kmod_token,
-    verify_kmod_candidate, SigVerifyError, VerifiedArtifactMeta, MAX_ELF_PAYLOAD_BYTES,
+    cleanup_staged_tx, companion_sig_path, read_file_bounded, sha256_bytes, stage_verified_kmod,
+    validate_kmod_token, verify_kmod_candidate, SigVerifyError, VerifiedArtifactMeta,
+    MAX_ELF_PAYLOAD_BYTES,
 };
 use atrium_ksig::MAX_SIG_SIZE;
 
@@ -98,8 +99,15 @@ impl KmodPolicyRegistry {
         };
         let defaults = [
             ("atrium-gpu-amd", DrainStrategy::Tier2RouterForcePin, 5_000, true),
+            ("atrium_gpu_amd", DrainStrategy::Tier2RouterForcePin, 5_000, true),
             (
                 "atrium-gpu-amd-display",
+                DrainStrategy::HoldScanoutCrtc,
+                5_000,
+                true,
+            ),
+            (
+                "atrium_gpu_amd_display",
                 DrainStrategy::HoldScanoutCrtc,
                 5_000,
                 true,
@@ -156,6 +164,9 @@ pub trait KmodOps {
     fn incumbent_path(&self, module: &str) -> Result<PathBuf, HotSwapError>;
     fn kldunload(&self, module: &str) -> Result<(), HotSwapError>;
     fn kldload(&self, path: &Path) -> Result<(), HotSwapError>;
+    fn require_sig_enabled(&self) -> Result<bool, HotSwapError> {
+        Ok(false)
+    }
 }
 
 /// Abstraction over subsystem drain, quiesce, post-load certification, and resume.
@@ -316,6 +327,41 @@ impl KmodOps for FreeBsdKmodOps {
         }
         Ok(())
     }
+
+    fn require_sig_enabled(&self) -> Result<bool, HotSwapError> {
+        let out = Command::new("/sbin/sysctl")
+            .arg("-n")
+            .arg("kern.kld.require_sig")
+            .output()
+            .map_err(|e| {
+                HotSwapError::Command(format!("exec /sbin/sysctl kern.kld.require_sig: {e}"))
+            })?;
+        if out.status.success() {
+            if out.stdout.len() > 64 {
+                return Err(HotSwapError::Command(
+                    "kern.kld.require_sig output exceeds 64 bytes".into(),
+                ));
+            }
+            let raw = std::str::from_utf8(&out.stdout).map_err(|_| {
+                HotSwapError::Command("kern.kld.require_sig output is not valid UTF-8".into())
+            })?;
+            return match raw.trim() {
+                "1" => Ok(true),
+                "0" => Ok(false),
+                other => Err(HotSwapError::Command(format!(
+                    "unparseable kern.kld.require_sig value '{other}'"
+                ))),
+            };
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.to_ascii_lowercase().contains("unknown oid") {
+            return Ok(false);
+        }
+        Err(HotSwapError::Command(format!(
+            "sysctl kern.kld.require_sig failed: {}",
+            stderr.trim()
+        )))
+    }
 }
 
 /// Default FreeBSD drain/certify implementation verifying module presence
@@ -424,15 +470,17 @@ impl<K: KmodOps, D: DrainOps> KmodHotSwapOrchestrator<K, D> {
             });
         }
 
-        // Stage the exact verified bytes as <tx_dir>/<module>.ko in a root-only
-        // 0700/0600 O_EXCL path and re-read + re-verify SHA-256 to eliminate
-        // source-path TOCTOU while preserving FreeBSD kldstat/kldunload matching.
-        let staged_new_path = stage_verified_file(
+        // Stage the exact verified bytes as <tx_dir>/<module>.ko and companion
+        // <tx_dir>/<module>.ko.sig in a root-only 0700/0600 O_EXCL path and
+        // re-read + re-verify SHA-256 to eliminate source-path TOCTOU while
+        // preserving FreeBSD kldstat/kldunload matching and kern.kld.require_sig=1.
+        let staged_new_path = stage_verified_kmod(
             &self.staging_dir,
             "new",
             &policy.name,
             &candidate_bytes,
             &meta.payload_sha256,
+            Some(&sig_bytes),
         )?;
 
         // 2. BackupIncumbent (if currently loaded, must secure rollback copy BEFORE unload).
@@ -445,6 +493,13 @@ impl<K: KmodOps, D: DrainOps> KmodHotSwapOrchestrator<K, D> {
         };
         let backup_old_path = if was_loaded {
             trace.push(HotSwapPhase::BackupIncumbent);
+            let require_sig = match self.kmod_ops.require_sig_enabled() {
+                Ok(v) => v,
+                Err(e) => {
+                    cleanup_staged_tx(&staged_new_path);
+                    return Err(HotSwapError::BackupFailed(e.to_string()));
+                }
+            };
             let inc_path = match self.kmod_ops.incumbent_path(&policy.name) {
                 Ok(p) => p,
                 Err(e) => {
@@ -464,13 +519,55 @@ impl<K: KmodOps, D: DrainOps> KmodHotSwapOrchestrator<K, D> {
                     return Err(HotSwapError::BackupFailed(e.to_string()));
                 }
             };
+            let inc_sig_path = companion_sig_path(&inc_path);
+            let inc_sig_bytes = match std::fs::symlink_metadata(&inc_sig_path) {
+                Ok(sig_meta) => {
+                    if sig_meta.file_type().is_symlink() || !sig_meta.is_file() {
+                        cleanup_staged_tx(&staged_new_path);
+                        return Err(HotSwapError::BackupFailed(format!(
+                            "incumbent signature '{}' is not a regular non-symlink file",
+                            inc_sig_path.display()
+                        )));
+                    }
+                    match read_file_bounded(
+                        &inc_sig_path,
+                        1,
+                        MAX_SIG_SIZE,
+                        "incumbent kmod signature",
+                    ) {
+                        Ok(b) => Some(b),
+                        Err(e) => {
+                            cleanup_staged_tx(&staged_new_path);
+                            return Err(HotSwapError::BackupFailed(e.to_string()));
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if require_sig {
+                        cleanup_staged_tx(&staged_new_path);
+                        return Err(HotSwapError::BackupFailed(format!(
+                            "incumbent signature '{}' missing while kern.kld.require_sig=1",
+                            inc_sig_path.display()
+                        )));
+                    }
+                    None
+                }
+                Err(e) => {
+                    cleanup_staged_tx(&staged_new_path);
+                    return Err(HotSwapError::BackupFailed(format!(
+                        "stat incumbent signature '{}': {e}",
+                        inc_sig_path.display()
+                    )));
+                }
+            };
             let inc_sha = sha256_bytes(&inc_bytes);
-            let backup_path = match stage_verified_file(
+            let backup_path = match stage_verified_kmod(
                 &self.staging_dir,
                 "old",
                 &policy.name,
                 &inc_bytes,
                 &inc_sha,
+                inc_sig_bytes.as_deref(),
             ) {
                 Ok(p) => p,
                 Err(e) => {

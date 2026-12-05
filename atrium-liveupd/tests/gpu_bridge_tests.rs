@@ -22,7 +22,7 @@ use atrium_liveupd::kmod_hotswap::{
     HotSwapError, HotSwapOutcome, HotSwapPhase, KmodHotSwapOrchestrator, KmodOps,
     KmodPolicyRegistry, SwapRequest,
 };
-use atrium_liveupd::sig::{derive_spki_key_id, parse_spki_pem_keys, sha256_bytes};
+use atrium_liveupd::sig::{companion_sig_path, derive_spki_key_id, parse_spki_pem_keys, sha256_bytes};
 use atrium_liveupd::status::{
     read_status_snapshot_bounded, LiveUpdateStatus, OrchestratorState,
 };
@@ -139,6 +139,8 @@ struct MockKmodOps {
     incumbent_path: PathBuf,
     unload_calls: RefCell<Vec<String>>,
     load_calls: RefCell<Vec<Vec<u8>>>,
+    require_sig: bool,
+    saw_companion_sigs: RefCell<Vec<bool>>,
 }
 
 impl MockKmodOps {
@@ -147,7 +149,14 @@ impl MockKmodOps {
             incumbent_path,
             unload_calls: RefCell::new(Vec::new()),
             load_calls: RefCell::new(Vec::new()),
+            require_sig: false,
+            saw_companion_sigs: RefCell::new(Vec::new()),
         }
+    }
+
+    fn with_require_sig(mut self, require_sig: bool) -> Self {
+        self.require_sig = require_sig;
+        self
     }
 }
 
@@ -166,9 +175,20 @@ impl KmodOps for MockKmodOps {
     }
 
     fn kldload(&self, path: &Path) -> Result<(), HotSwapError> {
+        let has_sig = companion_sig_path(path).is_file();
+        self.saw_companion_sigs.borrow_mut().push(has_sig);
+        if self.require_sig && !has_sig {
+            return Err(HotSwapError::Command(
+                "EACCES: missing companion .ko.sig with kern.kld.require_sig=1".into(),
+            ));
+        }
         let bytes = fs::read(path).unwrap();
         self.load_calls.borrow_mut().push(bytes);
         Ok(())
+    }
+
+    fn require_sig_enabled(&self) -> Result<bool, HotSwapError> {
+        Ok(self.require_sig)
     }
 }
 
@@ -716,12 +736,119 @@ fn bad_tier3_attach_failure_triggers_automatic_incumbent_kmod_rollback() {
         .unwrap_err();
 
     assert!(matches!(err, HotSwapError::CertifyFailedRolledBack { .. }));
-    assert_eq!(
-        *orch.kmod_ops.unload_calls.borrow(),
-        vec!["atrium-gpu-amd", "atrium-gpu-amd"]
-    );
+    assert_eq!(*orch.kmod_ops.unload_calls.borrow(), vec!["atrium-gpu-amd", "atrium-gpu-amd"]);
     assert_eq!(*orch.kmod_ops.load_calls.borrow(), vec![new_ko, old_ko]);
     assert!(srv.recorded_commands().contains(&"attach_tier3".to_owned()));
+}
+
+fn make_minimal_kexec_kernel_elf(entry: u64, phys_addr: u64) -> Vec<u8> {
+    let mut out = vec![0u8; 4096];
+    out[0..4].copy_from_slice(b"\x7fELF");
+    out[4] = 2; // ELFCLASS64
+    out[5] = 1; // ELFDATA2LSB
+    out[6] = 1; // EV_CURRENT
+    out[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    out[18..20].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
+    out[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+    out[24..32].copy_from_slice(&entry.to_le_bytes()); // e_entry
+    out[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    out[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+    out[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    out[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+
+    // PT_LOAD phdr at offset 64
+    let ph = 64usize;
+    out[ph..ph + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+    out[ph + 4..ph + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+    out[ph + 8..ph + 16].copy_from_slice(&0u64.to_le_bytes()); // p_offset
+    out[ph + 16..ph + 24].copy_from_slice(&entry.to_le_bytes()); // p_vaddr
+    out[ph + 24..ph + 32].copy_from_slice(&phys_addr.to_le_bytes()); // p_paddr
+    out[ph + 32..ph + 40].copy_from_slice(&4096u64.to_le_bytes()); // p_filesz
+    out[ph + 40..ph + 48].copy_from_slice(&4096u64.to_le_bytes()); // p_memsz
+    out[ph + 48..ph + 56].copy_from_slice(&4096u64.to_le_bytes()); // p_align
+    out
+}
+
+#[test]
+fn gpu_protocol_a_require_sig_1_rollback_with_ko_sig_and_missing_incumbent_sig_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sk, _sk_pem, _pk_pem, key_id, bk) = gen_keypair(0x61);
+    let old_bid = [0x61u8; 20];
+    let new_bid = [0x62u8; 20];
+    let old_ko = make_minimal_elf_with_build_id(&old_bid, 1);
+    let new_ko = make_minimal_elf_with_build_id(&new_bid, 2);
+
+    let old_path = dir.path().join("atrium_gpu_amd.ko");
+    let old_sig_path = companion_sig_path(&old_path);
+    let new_path = dir.path().join("atrium_gpu_amd.new.ko");
+    let new_sig_path = dir.path().join("atrium_gpu_amd.new.sig");
+    fs::write(&old_path, &old_ko).unwrap();
+    fs::write(&new_path, &new_ko).unwrap();
+    fs::write(
+        &new_sig_path,
+        sign_kmod(&sk, &key_id, 4, "atrium_gpu_amd.ko", &new_bid, &new_ko),
+    )
+    .unwrap();
+
+    let sock_path = dir.path().join("gpu-reqsig.sock");
+    let srv = FakeGpuServer::spawn(
+        sock_path.clone(),
+        FakeServerConfig {
+            polls_until_quiesced: 1,
+            fail_attach: true,
+            ..Default::default()
+        },
+    );
+
+    // 1. Without old .ko.sig and require_sig=1, BackupIncumbent fails BEFORE touching GPU socket.
+    let orch_missing = KmodHotSwapOrchestrator::new(
+        KmodPolicyRegistry::with_defaults(),
+        MockKmodOps::new(old_path.clone()).with_require_sig(true),
+        GpuHotswapDrainOps::new(&sock_path).unwrap(),
+        dir.path().join("staged-missing"),
+    );
+    let err_missing = orch_missing
+        .swap(&SwapRequest {
+            module_name: "atrium_gpu_amd",
+            candidate_ko_path: &new_path,
+            candidate_sig_path: &new_sig_path,
+            min_epoch: 1,
+            boot_keys: std::slice::from_ref(&bk),
+            timeout_ms: Some(1_000),
+            dry_run: false,
+        })
+        .unwrap_err();
+    assert!(matches!(err_missing, HotSwapError::BackupFailed(_)));
+    assert!(srv.recorded_commands().is_empty());
+    assert!(orch_missing.kmod_ops.unload_calls.borrow().is_empty());
+
+    // 2. With old .ko.sig present and require_sig=1, attach_tier3 failure triggers rollback
+    //    where both new and incumbent kldload calls observe companion .ko.sig.
+    fs::write(
+        &old_sig_path,
+        sign_kmod(&sk, &key_id, 3, "atrium_gpu_amd.ko", &old_bid, &old_ko),
+    )
+    .unwrap();
+    let orch_rb = KmodHotSwapOrchestrator::new(
+        KmodPolicyRegistry::with_defaults(),
+        MockKmodOps::new(old_path).with_require_sig(true),
+        GpuHotswapDrainOps::new(&sock_path).unwrap(),
+        dir.path().join("staged-rb"),
+    );
+    let err_rb = orch_rb
+        .swap(&SwapRequest {
+            module_name: "atrium_gpu_amd",
+            candidate_ko_path: &new_path,
+            candidate_sig_path: &new_sig_path,
+            min_epoch: 1,
+            boot_keys: &[bk],
+            timeout_ms: Some(1_000),
+            dry_run: false,
+        })
+        .unwrap_err();
+    assert!(matches!(err_rb, HotSwapError::CertifyFailedRolledBack { .. }));
+    assert_eq!(*orch_rb.kmod_ops.saw_companion_sigs.borrow(), vec![true, true]);
+    assert_eq!(*orch_rb.kmod_ops.load_calls.borrow(), vec![new_ko, old_ko]);
 }
 
 #[test]
@@ -732,7 +859,8 @@ fn tier_aware_reboot_ab_enforces_cold_reboot_on_tpm_and_allows_kexec_on_tier_n()
     let state_path = dir.path().join("private/state.json");
     let snapshot_path = dir.path().join("status.json");
     fs::create_dir_all(boot_dir.join("kernel.B")).unwrap();
-    fs::write(boot_dir.join("kernel.B/kernel"), b"staged-kernel-B").unwrap();
+    let kernel_elf = make_minimal_kexec_kernel_elf(0xffff_0000_0000_0000, 0x4000_0000);
+    fs::write(boot_dir.join("kernel.B/kernel"), &kernel_elf).unwrap();
 
     let mut ab = AbBootState::default();
     ab.active_slot = Some(Slot::A);
@@ -779,7 +907,7 @@ fn tier_aware_reboot_ab_enforces_cold_reboot_on_tpm_and_allows_kexec_on_tier_n()
         &MockKlpBackend,
     )
     .unwrap_err();
-    assert!(matches!(err_kexec, AbBootError::InvalidState(_)));
+    assert!(matches!(err_kexec, AbBootError::RefusedTpmRequiresColdReboot(_)));
 
     // Symlink TPM path must fail closed (never downgrade to Tier N).
     #[cfg(unix)]

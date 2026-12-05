@@ -5,13 +5,14 @@ use std::process::ExitCode;
 
 use atrium_ksig::BootKey;
 use atrium_liveupd::ab_boot::{
-    collect_ab_status, commit_ab, reboot_ab, rollback_ab, stage_ab, CommitAbOutcome,
-    CommitAbRequest, RebootAbRequest, RollbackAbRequest, StageAbRequest, SysctlHealthChecker,
-    TpmTier, DEFAULT_AB_STATE_PATH, DEFAULT_BOOT_DIR, DEFAULT_TPM_DEV_PATH,
+    collect_ab_status, commit_ab, reboot_ab_with_options, rollback_ab, stage_ab, AbBootError,
+    CommitAbOutcome, CommitAbRequest, RebootAbRequest, RollbackAbRequest, StageAbRequest,
+    SysctlHealthChecker, TpmTier, DEFAULT_AB_STATE_PATH, DEFAULT_BOOT_DIR, DEFAULT_TPM_DEV_PATH,
     MAX_BUNDLE_TOTAL_BYTES,
 };
 use atrium_liveupd::collect_live_update_status;
 use atrium_liveupd::gpu_drain::GpuHotswapDrainOps;
+use atrium_liveupd::kexec::MAX_PHYS_SEGS_SYSCTL_BYTES;
 use atrium_liveupd::klp_driver::{DevKlpBackend, KlpCoordinator, KLP_TIMEOUT_DEFAULT_MS};
 use atrium_liveupd::kmod_hotswap::{
     DrainOps, FreeBsdDrainOps, FreeBsdKmodOps, HotSwapError, HotSwapOutcome,
@@ -44,7 +45,7 @@ fn print_usage() {
          atrium-liveupd stage-ab --bundle-dir <dir> --manifest <boot.manifest> --sig <boot.manifest.sig> [--boot-key <pem>] [--root-toml <toml>] [--reason <str>] [--tpm-tier T|M|N]\n  \
          atrium-liveupd commit-ab [--boot-dir <dir>] [--bootfile <path>] [--health-cmd <path>]\n  \
          atrium-liveupd rollback-ab [--boot-dir <dir>] [--bootfile <path>]\n  \
-         atrium-liveupd reboot-ab [--tier-aware] [--dry-run] [--kexec] [--tpm-dev <path>] [--boot-dir <dir>] [--json]\n  \
+         atrium-liveupd reboot-ab [--tier-aware] [--dry-run] [--kexec] [--tpm-dev <path>] [--tpm-tier T|M|N] [--phys-segs-file <path>] [--boot-dir <dir>] [--json]\n  \
          atrium-liveupd ab-status [--json] [--boot-dir <dir>] [--bootfile <path>]\n  \
          atrium-liveupd serve [--socket <path>] [--snapshot <path>]"
     );
@@ -764,6 +765,8 @@ fn cmd_reboot_ab(args: &[String]) -> Result<(), String> {
     let mut prefer_kexec = false;
     let mut json = false;
     let mut tpm_dev = PathBuf::from(DEFAULT_TPM_DEV_PATH);
+    let mut tpm_tier: Option<TpmTier> = None;
+    let mut phys_segs_file: Option<PathBuf> = None;
     let mut boot_dir = PathBuf::from(DEFAULT_BOOT_DIR);
     let mut ab_state_path = PathBuf::from(DEFAULT_AB_STATE_PATH);
     let mut state_path = PathBuf::from(DEFAULT_STATE_PATH);
@@ -778,6 +781,14 @@ fn cmd_reboot_ab(args: &[String]) -> Result<(), String> {
             "--json" => json = true,
             "--tpm-dev" if i + 1 < args.len() => {
                 tpm_dev = PathBuf::from(&args[i + 1]);
+                i += 1;
+            }
+            "--tpm-tier" if i + 1 < args.len() => {
+                tpm_tier = Some(TpmTier::parse(&args[i + 1]).map_err(|e| e.to_string())?);
+                i += 1;
+            }
+            "--phys-segs-file" if i + 1 < args.len() => {
+                phys_segs_file = Some(PathBuf::from(&args[i + 1]));
                 i += 1;
             }
             "--boot-dir" if i + 1 < args.len() => {
@@ -801,6 +812,17 @@ fn cmd_reboot_ab(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
+    let phys_segs_override = match phys_segs_file.as_deref() {
+        Some(p) => {
+            let bytes = read_file_bounded(p, 1, MAX_PHYS_SEGS_SYSCTL_BYTES, "vm.phys_segs file")
+                .map_err(|e| e.to_string())?;
+            let text = String::from_utf8(bytes)
+                .map_err(|_| "vm.phys_segs file is not valid UTF-8".to_owned())?;
+            Some(text)
+        }
+        None => None,
+    };
+
     let req = RebootAbRequest {
         boot_dir: &boot_dir,
         ab_state_path: &ab_state_path,
@@ -811,7 +833,27 @@ fn cmd_reboot_ab(args: &[String]) -> Result<(), String> {
         prefer_kexec,
         dry_run,
     };
-    let out = reboot_ab(&req, &DevKlpBackend).map_err(|e| e.to_string())?;
+    let out = match reboot_ab_with_options(
+        &req,
+        &DevKlpBackend,
+        tpm_tier,
+        phys_segs_override.as_deref(),
+    ) {
+        Ok(out) => out,
+        Err(AbBootError::RefusedTpmRequiresColdReboot(msg)) => {
+            if json {
+                let refusal = serde_json::json!({
+                    "action": "refused_tpm_requires_cold_reboot",
+                    "tpm_present": true,
+                    "reboot_mode": "cold_reboot",
+                    "error": msg,
+                });
+                println!("{refusal}");
+            }
+            return Err(msg);
+        }
+        Err(e) => return Err(e.to_string()),
+    };
     if json {
         let encoded = serde_json::to_string(&out).map_err(|e| e.to_string())?;
         println!("{encoded}");

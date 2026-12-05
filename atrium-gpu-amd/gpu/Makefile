@@ -7,6 +7,11 @@ KMOD=	atrium_gpu_amd
 SRCS=	module.c firmware.c gmc.c bo.c cp.c irq.c vm.c glue.c pgate.c queue.c clear.c si_client.c
 SRCS+=	device_if.h bus_if.h pci_if.h
 
+.if ${MACHINE_ARCH} == "aarch64"
+SRCS+=		klp_stub_pool.c
+EXPORT_SYMS=	klp_stub_pool_start klp_stub_pool_end
+.endif
+
 .PATH:	${.CURDIR}/..
 CFLAGS+= -I${.CURDIR}/..
 
@@ -31,3 +36,15 @@ ATRIUM_BUILD_ID?= ${:!sh ${.CURDIR}/../build-id.sh!}
 CFLAGS+= -DATRIUM_BUILD_ID=\"${ATRIUM_BUILD_ID}\"
 
 .include <bsd.kmod.mk>
+
+.if ${MACHINE_ARCH} == "aarch64"
+.if empty(LDFLAGS:M*--build-id*)
+LDFLAGS+=	--build-id=sha1
+.endif
+.if empty(CFLAGS:M-fpatchable-function-entry=*)
+CFLAGS+=	-fpatchable-function-entry=2,0
+.endif
+.if defined(RUST_SRCS) && !empty(RUST_SRCS) && empty(RUSTFLAGS:M-Zpatchable-function-entry=*)
+RUSTFLAGS+=	-Zpatchable-function-entry=2,0
+.endif
+.endif

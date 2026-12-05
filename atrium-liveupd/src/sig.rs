@@ -489,24 +489,93 @@ pub fn ensure_root_only_dir(dir: &Path) -> Result<(), SigVerifyError> {
     ensure_owned_dir(dir, 0o700)
 }
 
+pub fn companion_sig_path(ko_path: &Path) -> PathBuf {
+    let mut os = ko_path.as_os_str().to_os_string();
+    os.push(".sig");
+    PathBuf::from(os)
+}
+
+fn stage_single_file(
+    file_path: &Path,
+    bytes: &[u8],
+    expected_sha256: &[u8; 32],
+    max_bytes: usize,
+    label: &str,
+) -> Result<(), SigVerifyError> {
+    use std::io::Write;
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+
+    let mut file: File = opts.open(file_path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    #[cfg(unix)]
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    drop(file);
+
+    #[cfg(unix)]
+    {
+        // SAFETY: `geteuid()` has no preconditions and always succeeds.
+        let euid = unsafe { libc::geteuid() };
+        let meta = fs::symlink_metadata(file_path)?;
+        if meta.file_type().is_symlink()
+            || !meta.is_file()
+            || meta.uid() != euid
+            || (meta.mode() & 0o777) != 0o600
+        {
+            return Err(SigVerifyError::UnsafeStagingPath(
+                file_path.to_path_buf(),
+                "staged file failed 0600 regular-file ownership invariant".into(),
+            ));
+        }
+    }
+
+    let reread = read_file_bounded(file_path, 1, max_bytes, label)?;
+    if &sha256_bytes(&reread) != expected_sha256 {
+        return Err(SigVerifyError::StagingHashMismatch);
+    }
+    Ok(())
+}
+
 /// Write verified bytes to `<module>.ko` (`O_EXCL`, `0600`) inside a fresh
-/// per-transaction `0700` subdirectory under `staging_root`, sync, then
-/// re-read and verify `expected_sha256` before returning the staged path.
+/// per-transaction `0700` subdirectory under `staging_root`, optionally co-stage
+/// `<module>.ko.sig` (`O_EXCL`, `0600`), sync, then re-read and verify SHA-256
+/// before returning the staged `.ko` path.
 ///
 /// Keeping the basename `<module>.ko` preserves FreeBSD `kldstat(2)` /
 /// `kldunload(2)` `lf->filename` matching while still guaranteeing an
-/// unpredictable, root-only, `O_EXCL` staging location.
-pub fn stage_verified_file(
+/// unpredictable, root-only, `O_EXCL` staging location and companion `.ko.sig`
+/// visibility when `kern.kld.require_sig=1`.
+pub fn stage_verified_kmod(
     staging_root: &Path,
     tx_prefix: &str,
     module_name: &str,
     verified_bytes: &[u8],
     expected_sha256: &[u8; 32],
+    sig_bytes: Option<&[u8]>,
 ) -> Result<PathBuf, SigVerifyError> {
-    use std::io::Write;
-
     validate_ident_token(tx_prefix, 32)?;
     validate_kmod_token(module_name)?;
+    if verified_bytes.is_empty() || verified_bytes.len() > MAX_ELF_PAYLOAD_BYTES {
+        return Err(SigVerifyError::BoundedRead(
+            "staged kmod".into(),
+            format!(
+                "size {} out of bounds (1..={MAX_ELF_PAYLOAD_BYTES})",
+                verified_bytes.len()
+            ),
+        ));
+    }
+    if let Some(sig) = sig_bytes {
+        if sig.is_empty() || sig.len() > MAX_SIG_SIZE {
+            return Err(SigVerifyError::BoundedRead(
+                "staged kmod signature".into(),
+                format!("size {} out of bounds (1..={MAX_SIG_SIZE})", sig.len()),
+            ));
+        }
+    }
     ensure_root_only_dir(staging_root)?;
 
     let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -528,69 +597,66 @@ pub fn stage_verified_file(
         return Err(e);
     }
 
-    let path = tx_dir.join(format!("{module_name}.ko"));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-
-    let mut file: File = match opts.open(&path) {
-        Ok(f) => f,
-        Err(e) => {
-            let _ = fs::remove_dir(&tx_dir);
-            return Err(e.into());
-        }
-    };
-    if let Err(e) = file.write_all(verified_bytes).and_then(|_| file.sync_all()) {
-        drop(file);
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_dir(&tx_dir);
-        return Err(e.into());
-    }
-    #[cfg(unix)]
-    if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
-        drop(file);
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_dir(&tx_dir);
-        return Err(e.into());
-    }
-    drop(file);
-
-    #[cfg(unix)]
-    {
-        let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() || !meta.is_file() || (meta.mode() & 0o777) != 0o600 {
-            let _ = fs::remove_file(&path);
-            let _ = fs::remove_dir(&tx_dir);
-            return Err(SigVerifyError::UnsafeStagingPath(
-                path,
-                "staged file failed 0600 regular-file invariant".into(),
-            ));
-        }
+    let ko_path = tx_dir.join(format!("{module_name}.ko"));
+    if let Err(e) = stage_single_file(
+        &ko_path,
+        verified_bytes,
+        expected_sha256,
+        MAX_ELF_PAYLOAD_BYTES,
+        "staged kmod",
+    ) {
+        cleanup_staged_tx(&ko_path);
+        return Err(e);
     }
 
-    // Re-read bounded from the root-only staged location and re-verify SHA-256.
-    let reread = match read_file_bounded(&path, 1, MAX_ELF_PAYLOAD_BYTES, "staged kmod") {
-        Ok(b) => b,
-        Err(e) => {
-            let _ = fs::remove_file(&path);
-            let _ = fs::remove_dir(&tx_dir);
+    if let Some(sig) = sig_bytes {
+        let sig_path = companion_sig_path(&ko_path);
+        let sig_sha = sha256_bytes(sig);
+        if let Err(e) = stage_single_file(
+            &sig_path,
+            sig,
+            &sig_sha,
+            MAX_SIG_SIZE,
+            "staged kmod signature",
+        ) {
+            cleanup_staged_tx(&ko_path);
             return Err(e);
         }
-    };
-    if &sha256_bytes(&reread) != expected_sha256 {
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_dir(&tx_dir);
-        return Err(SigVerifyError::StagingHashMismatch);
     }
 
-    Ok(path)
+    if let Err(e) = ensure_root_only_dir(staging_root).and_then(|()| ensure_root_only_dir(&tx_dir)) {
+        cleanup_staged_tx(&ko_path);
+        return Err(e);
+    }
+
+    Ok(ko_path)
 }
 
-/// Remove a staged `<staging_root>/<tx_dir>/<module>.ko` file and its empty
-/// per-transaction subdirectory.
+/// Backward-compatible wrapper around [`stage_verified_kmod`] without a
+/// companion `.ko.sig` file.
+pub fn stage_verified_file(
+    staging_root: &Path,
+    tx_prefix: &str,
+    module_name: &str,
+    verified_bytes: &[u8],
+    expected_sha256: &[u8; 32],
+) -> Result<PathBuf, SigVerifyError> {
+    stage_verified_kmod(
+        staging_root,
+        tx_prefix,
+        module_name,
+        verified_bytes,
+        expected_sha256,
+        None,
+    )
+}
+
+/// Remove a staged `<staging_root>/<tx_dir>/<module>.ko` file, any companion
+/// `<module>.ko.sig` file, and the empty per-transaction subdirectory.
 pub fn cleanup_staged_tx(staged_ko_path: &Path) {
     let _ = fs::remove_file(staged_ko_path);
+    let sig_path = companion_sig_path(staged_ko_path);
+    let _ = fs::remove_file(&sig_path);
     if let Some(tx_dir) = staged_ko_path.parent() {
         let _ = fs::remove_dir(tx_dir);
     }

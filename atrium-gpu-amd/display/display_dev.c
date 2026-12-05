@@ -40,6 +40,7 @@
 #include <sys/limits.h>
 #include <sys/sysctl.h>
 #include <sys/ucred.h>
+#include <machine/atomic.h>
 #include "energy_compat.h"	/* the display's energy-federation member */
 #include "display_hw.h"		/* atrium-display/: shared EDID + connector code */
 
@@ -143,6 +144,37 @@ struct atrium_amd_display_state {
 };
 
 static MALLOC_DEFINE(M_ATRIUM_DISPLAY, "atrium_display", "Atrium display state");
+
+/*
+ * Protocol B (docs/spec/gpu-driver-hotswap.md): preserve active CRTC scanout
+ * across display driver detach so the latched framebuffer stays lit until the
+ * replacement module re-attaches and adopts it. Host root only (no
+ * CTLFLAG_PRISON, no unprivileged write). Consumed as a one-shot on detach.
+ */
+static SYSCTL_NODE(_hw, OID_AUTO, atrium_display, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
+    "Atrium display driver parameters");
+
+static int preserve_crtc_on_detach = 0;
+
+static int
+display_preserve_crtc_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	int val = atomic_load_int(&preserve_crtc_on_detach);
+	int error;
+
+	error = sysctl_handle_int(oidp, &val, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	if (val != 0 && val != 1)
+		return (EINVAL);
+	atomic_store_int(&preserve_crtc_on_detach, val);
+	return (0);
+}
+
+SYSCTL_PROC(_hw_atrium_display, OID_AUTO, preserve_crtc_on_detach,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, NULL, 0,
+    display_preserve_crtc_sysctl, "I",
+    "Preserve active CRTC scanout across detach (Protocol B: 0 or 1)");
 
 /*
  * KNOTE hints. A vblank is (output << 24) | count (count > 0, so a vblank
@@ -2464,11 +2496,62 @@ atrium_display_probe(device_t dev)
 	return (ENXIO);
 }
 
+/*
+ * Probe whether pipe `o` currently has an active CRTC scanout latched in
+ * hardware (Protocol B adopt-without-modeset check on attach).
+ */
+static bool
+display_hw_probe_scanout(struct atrium_amd_softc *sc, struct display_output *o,
+    uint64_t *scanout_out, uint32_t *w_out, uint32_t *h_out)
+{
+	uint64_t base;
+	uint32_t hblank, vblank, hstart, hend, vstart, vend, w, h;
+
+	if (!amd_is_si(sc)) {
+		base = (uint64_t)o_rd(o, SIMR(o, regDISP_SCANOUT_BASE_LO)) |
+		    ((uint64_t)o_rd(o, SIMR(o, regDISP_SCANOUT_BASE_HI)) << 32);
+		if (base == 0)
+			return (false);
+	} else {
+		if ((o_rd(o, OTG(o, regOTG0_OTG_CONTROL)) &
+		    DCN_OTG_MASTER_EN) == 0)
+			return (false);
+		base = (uint64_t)o_rd(o, HUBP(o,
+		    regHUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS)) |
+		    (((uint64_t)o_rd(o, HUBP(o,
+		    regHUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH)) &
+		    DCN_ADDRESS_HIGH_MASK) << 32);
+		if (base == 0)
+			return (false);
+	}
+	hblank = o_rd(o, OTG(o, regOTG0_OTG_H_BLANK_START_END));
+	vblank = o_rd(o, OTG(o, regOTG0_OTG_V_BLANK_START_END));
+	hstart = hblank & 0xffffu;
+	hend = (hblank >> DCN_OTG_END_SHIFT) & 0xffffu;
+	vstart = vblank & 0xffffu;
+	vend = (vblank >> DCN_OTG_END_SHIFT) & 0xffffu;
+	w = hstart > hend ? hstart - hend : 0;
+	h = vstart > vend ? vstart - vend : 0;
+	if (w == 0 || h == 0)
+		return (false);
+	if (scanout_out != NULL)
+		*scanout_out = base;
+	if (w_out != NULL)
+		*w_out = w;
+	if (h_out != NULL)
+		*h_out = h;
+	return (true);
+}
+
 static int
 atrium_display_attach(device_t dev)
 {
 	struct atrium_amd_softc *sc = device_get_softc(device_get_parent(dev));
 	struct display_output *o;
+	uint64_t adopted_base[DISPLAY_NOUT] = { 0 };
+	uint32_t adopted_w[DISPLAY_NOUT] = { 0 };
+	uint32_t adopted_h[DISPLAY_NOUT] = { 0 };
+	uint32_t adopted_mask = 0, adopted_count = 0;
 	uint32_t n;
 
 	/*
@@ -2543,8 +2626,27 @@ atrium_display_attach(device_t dev)
 	amd_ih_set_handler(sc, ATRIUM_AMD_IH_CAUSE_HPD,
 	    amd_display_hpd_handler);
 	mtx_lock(&sc->lock);
-	for (n = 0; n < DISPLAY_NOUT; n++)	/* hotplug interrupts from now on */
-		amd_display_hw_ops.hpd_rearm(display_out(sc, n));
+	for (n = 0; n < DISPLAY_NOUT; n++) {	/* hotplug interrupts from now on */
+		uint64_t scanout = 0;
+		uint32_t w = 0, h = 0;
+
+		o = display_out(sc, n);
+		amd_display_hw_ops.hpd_rearm(o);
+		if (display_hw_probe_scanout(sc, o, &scanout, &w, &h)) {
+			o->mode_set = 1;
+			o->on_screen.vram_offset = scanout;
+			o->mode_width = w;
+			o->mode_height = h;
+			o->width = w;
+			display_frames_rebase(o);
+			display_irqs(o, 1, 0);
+			adopted_mask |= (1u << n);
+			adopted_count++;
+			adopted_base[n] = scanout;
+			adopted_w[n] = w;
+			adopted_h[n] = h;
+		}
+	}
 	mtx_unlock(&sc->lock);
 
 	/*
@@ -2563,9 +2665,18 @@ atrium_display_attach(device_t dev)
 	sc->display_energy_member = energy_member_register("display0",
 	    amd_display_energy_demand_mw, amd_display_energy_actuate, sc, 1);
 
+	for (n = 0; n < DISPLAY_NOUT; n++) {
+		if ((adopted_mask & (1u << n)) != 0)
+			device_printf(dev,
+			    "Protocol B: adopted active CRTC pipe %u "
+			    "(scanout=0x%jx, %ux%u)\n", n,
+			    (uintmax_t)adopted_base[n], adopted_w[n],
+			    adopted_h[n]);
+	}
 	device_printf(dev, "ready: /dev/atrium-display%d, %u outputs "
-	    "(energy member %d)\n", device_get_unit(dev), DISPLAY_NOUT,
-	    sc->display_energy_member);
+	    "(energy member %d, Protocol B CRTC preserve ready; adopted=%u)\n",
+	    device_get_unit(dev), DISPLAY_NOUT, sc->display_energy_member,
+	    adopted_count);
 	return (0);
 }
 
@@ -2574,37 +2685,53 @@ atrium_display_detach(device_t dev)
 {
 	struct atrium_amd_softc *sc = device_get_softc(device_get_parent(dev));
 	struct display_output *o;
+	uint32_t active_mask = 0, active_count = 0;
 	uint32_t n;
+	int preserve;
+
+	preserve = atomic_swap_int(&preserve_crtc_on_detach, 0);
 
 	/*
-	 * Stop the interrupts at the device, then clear our handlers under
-	 * sc->lock (serializes against a firing ISR) so the base never routes into
-	 * this module's text after it unloads.
+	 * Clear IH + reset handlers first (each serializes under sc->lock
+	 * against any running ISR/reset), then disarm DCN/HPD interrupts under
+	 * sc->lock so no callback can re-arm them after detach tears them down.
+	 * When preserve == 1 (Protocol B), leave OTG/HUBP scanout registers
+	 * untouched so the latched framebuffer continues scanning out across
+	 * reload while all software/IRQ/cdev/knote state is still torn down.
 	 */
 	if (sc->display_energy_member >= 0) {
 		energy_member_unregister(sc->display_energy_member);
 		sc->display_energy_member = -1;
 	}
+	amd_ih_set_handler(sc, ATRIUM_AMD_IH_CAUSE_VBLANK, NULL);
+	amd_ih_set_handler(sc, ATRIUM_AMD_IH_CAUSE_FLIP, NULL);
+	amd_ih_set_handler(sc, ATRIUM_AMD_IH_CAUSE_HPD, NULL);
+	amd_reset_register(sc, ATRIUM_AMD_IP_DISPLAY, NULL, NULL);
+	mtx_lock(&sc->lock);
 	for (n = 0; n < DISPLAY_NOUT; n++) {
 		o = display_out(sc, n);
 		display_irqs(o, 0, 0);
 		o_wr(o, HPD(o, regHPD0_DC_HPD_INT_CONTROL), DCN_HPD_INT_ACK);
 	}
-	amd_ih_set_handler(sc, ATRIUM_AMD_IH_CAUSE_VBLANK, NULL);
-	amd_ih_set_handler(sc, ATRIUM_AMD_IH_CAUSE_FLIP, NULL);
-	amd_ih_set_handler(sc, ATRIUM_AMD_IH_CAUSE_HPD, NULL);
-	amd_reset_register(sc, ATRIUM_AMD_IP_DISPLAY, NULL, NULL);
+	mtx_unlock(&sc->lock);
 	if (sc->display_cdev != NULL) {
 		destroy_dev(sc->display_cdev);
 		sc->display_cdev = NULL;
 	}
 	/*
-	 * Let go of every buffer and fence the display still holds. The screens
-	 * keep whatever the hardware last latched; nothing can flip them now.
+	 * Let go of every buffer, fence, and kqueue knote the display still
+	 * holds. The screens keep whatever the hardware last latched; nothing
+	 * can flip them now, and no knote keeps a kn_fop pointer into this
+	 * module's text after unload.
 	 */
 	mtx_lock(&sc->lock);
 	for (n = 0; n < DISPLAY_NOUT; n++) {
 		o = display_out(sc, n);
+		if (preserve != 0 && (o->mode_set != 0 ||
+		    display_hw_probe_scanout(sc, o, NULL, NULL, NULL))) {
+			active_mask |= (1u << n);
+			active_count++;
+		}
 		if (o->next_state != 0)
 			display_abandon(o);	/* clears the in-fence watch */
 		display_park(sc, o->on_screen.bo_fp);
@@ -2614,12 +2741,18 @@ atrium_display_detach(device_t dev)
 		o->mode_height = 0;
 	}
 	sc->display_opened = 0;
+	knlist_delete(&sc->display_sel.si_note, curthread, 1);
 	mtx_unlock(&sc->lock);
 	for (n = 0; n < DISPLAY_NOUT; n++)
 		taskqueue_drain(taskqueue_thread, &display_out(sc, n)->fence_task);
 	display_drain(sc, curthread);
 	free(sc->display_state, M_ATRIUM_DISPLAY);
 	sc->display_state = NULL;
+	if (preserve != 0)
+		device_printf(dev,
+		    "Protocol B: preserving CRTC scanout on detach "
+		    "(active_pipes=0x%x, count=%u)\n",
+		    active_mask, active_count);
 	return (0);
 }
 

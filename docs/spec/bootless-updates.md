@@ -421,4 +421,22 @@ digest = SHA256("atrium-klp-sig/1\0" || envelope[0..238])
   - `ab_last_failed_slot: Option<String>` (`"A"` or `"B"`)
 - Existing Swarm 2/3 JSON producers and consumers remain 100% backward-compatible (fields are omitted when `None`, and validated strictly as `"A"` / `"B"` when present), while `ab_boot.rs` (`stage_ab`, `commit_ab`, `rollback_ab`, `reboot_ab`) syncs them into `OrchestratorState` and `status.json` for Curia.
 
+---
+
+## §Swarm 5 Addendum (`.ko.sig` Co-Staging for `require_sig=1` & Tier-N-Only `kexec_load(2)`)
+
+### S5.1 Companion `.ko.sig` Co-Staging & Incumbent Rollback Under `kern.kld.require_sig=1`
+- **`stage_verified_kmod` (`atrium-liveupd/src/sig.rs`):** Co-stages `<tx_dir>/<module>.ko` and `<tx_dir>/<module>.ko.sig` (`O_EXCL | O_NOFOLLOW | O_CLOEXEC`, `0600`, `sync_all`, bounded re-read + SHA-256 verification) inside a verified `0700` per-transaction directory, cleaning up both files and `tx_dir` in `cleanup_staged_tx` and on any staging error (`stage_verified_file` remains as a `None`-signature wrapper).
+- **`KmodHotSwapOrchestrator` (`atrium-liveupd/src/kmod_hotswap.rs`):**
+  - Registers `atrium_gpu_amd` (`Tier2RouterForcePin`) and `atrium_gpu_amd_display` (`HoldScanoutCrtc`) alongside hyphenated aliases in `KmodPolicyRegistry::with_defaults()`.
+  - Co-stages the candidate `<module>.ko.sig` alongside `<module>.ko` (`swap-kmod`, including `--gpu-hotswap-sock`).
+  - `KmodOps::require_sig_enabled()` queries `/sbin/sysctl -n kern.kld.require_sig` in `FreeBsdKmodOps` (`"1"` -> `true`; `"0"` or `unknown oid` -> `false`; fails closed if present and unparseable).
+  - `BackupIncumbent` validates `<inc_path>.sig` (regular non-symlink file, `1..=MAX_SIG_SIZE`) and co-stages `<old_tx_dir>/<module>.ko.sig`; when `require_sig_enabled() == true` and `<inc_path>.sig` is missing or unreadable, fails closed with `HotSwapError::BackupFailed` before `Drain` or `UnloadOld`.
+
+### S5.2 Tier-N-Only FreeBSD `kexec_load(2)` (`atrium-liveupd/src/kexec.rs`, `ab_boot.rs`)
+- **FreeBSD kernel ABI (`freebsd-src/usr/src/sys`):** Uses `SYS_kexec_load = 599`, `SYS_reboot = 55`, `RB_KEXEC = 0x1000000`, `KEXEC_SEGMENT_MAX = 16`, and `repr(C)` `KexecSegment` (`struct kexec_segment`, 32 bytes LP64).
+- **Clean-room validation:** Bounds kernel ELF64 to `<= 64 MiB`, `PT_LOAD` segments to `1..=16`, requires `4096`-byte page alignment (`p_paddr`, `p_memsz`), checked `p_paddr + p_memsz` / `p_offset + p_filesz`, non-overlapping physical intervals, physical `e_entry` resolution, and full containment of each segment within a single parsed `vm.phys_segs` range.
+- **Strict Tier-N-only policy:** `atrium-liveupd reboot-ab --tier-aware --kexec [--dry-run] [--json]` fails closed (`RefusedTpmRequiresColdReboot`, JSON `"action":"refused_tpm_requires_cold_reboot"`, non-zero exit) whenever `/dev/tpm0` exists (or cannot be proven absent) or `SecurityTier != TierN`; on Tier N, stages via `kexec_load(2)`, persists `ab-state.json`, and executes `reboot(RB_KEXEC)`.
+
+
 

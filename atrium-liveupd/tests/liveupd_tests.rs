@@ -22,8 +22,8 @@ use atrium_liveupd::service_reload::{
     reload_service_via_socket, ServiceReloadError, MAX_FRAME_BYTES,
 };
 use atrium_liveupd::sig::{
-    derive_spki_key_id, extract_elf_build_id, parse_root_toml_boot_keys, parse_spki_pem_keys,
-    sha256_bytes,
+    cleanup_staged_tx, companion_sig_path, derive_spki_key_id, extract_elf_build_id,
+    parse_root_toml_boot_keys, parse_spki_pem_keys, sha256_bytes, stage_verified_kmod,
 };
 use atrium_liveupd::status::{
     read_status_snapshot_bounded, read_status_socket_bounded, serve_status_socket,
@@ -168,6 +168,8 @@ struct MockKmodOps {
     load_calls: RefCell<usize>,
     fail_load_once: RefCell<bool>,
     fail_rollback_load: RefCell<bool>,
+    require_sig: bool,
+    saw_companion_sigs: RefCell<Vec<bool>>,
 }
 
 impl MockKmodOps {
@@ -180,7 +182,14 @@ impl MockKmodOps {
             load_calls: RefCell::new(0),
             fail_load_once: RefCell::new(false),
             fail_rollback_load: RefCell::new(false),
+            require_sig: false,
+            saw_companion_sigs: RefCell::new(Vec::new()),
         }
+    }
+
+    fn with_require_sig(mut self, require_sig: bool) -> Self {
+        self.require_sig = require_sig;
+        self
     }
 }
 
@@ -201,6 +210,8 @@ impl KmodOps for MockKmodOps {
 
     fn kldload(&self, path: &Path) -> Result<(), HotSwapError> {
         *self.load_calls.borrow_mut() += 1;
+        let has_sig = companion_sig_path(path).is_file();
+        self.saw_companion_sigs.borrow_mut().push(has_sig);
         if *self.fail_load_once.borrow() {
             *self.fail_load_once.borrow_mut() = false;
             return Err(HotSwapError::Command("injected kldload(new) failure".into()));
@@ -208,10 +219,19 @@ impl KmodOps for MockKmodOps {
         if *self.fail_rollback_load.borrow() {
             return Err(HotSwapError::Command("injected rollback kldload failure".into()));
         }
+        if self.require_sig && !has_sig {
+            return Err(HotSwapError::Command(
+                "EACCES: missing companion .ko.sig with kern.kld.require_sig=1".into(),
+            ));
+        }
         let bytes = fs::read(path).map_err(|e| HotSwapError::Command(e.to_string()))?;
         *self.loaded_bytes.borrow_mut() = bytes;
         *self.loaded.borrow_mut() = true;
         Ok(())
+    }
+
+    fn require_sig_enabled(&self) -> Result<bool, HotSwapError> {
+        Ok(self.require_sig)
     }
 }
 
@@ -278,7 +298,9 @@ fn happy_path_kmod_hotswap_all_supported_policies_and_dry_run() {
 
     let expected_modules = [
         "atrium-gpu-amd",
+        "atrium_gpu_amd",
         "atrium-gpu-amd-display",
+        "atrium_gpu_amd_display",
         "fresco",
         "aura_wlan",
         "hospes_trap",
@@ -385,6 +407,8 @@ fn happy_path_kmod_hotswap_all_supported_policies_and_dry_run() {
                     staged_new_path.file_name().and_then(|s| s.to_str()),
                     Some(format!("{module_name}.ko").as_str())
                 );
+                let staged_sig_path = companion_sig_path(&staged_new_path);
+                assert_eq!(fs::read(&staged_sig_path).unwrap(), env);
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -395,9 +419,11 @@ fn happy_path_kmod_hotswap_all_supported_policies_and_dry_run() {
                         .mode()
                         & 0o777;
                     let fmode = fs::metadata(&staged_new_path).unwrap().permissions().mode() & 0o777;
+                    let smode = fs::metadata(&staged_sig_path).unwrap().permissions().mode() & 0o777;
                     assert_eq!(dmode, 0o700);
                     assert_eq!(tx_mode, 0o700);
                     assert_eq!(fmode, 0o600);
+                    assert_eq!(smode, 0o600);
                 }
             }
             other => panic!("unexpected outcome: {other:?}"),
@@ -1072,4 +1098,146 @@ fn symlink_inputs_backup_failure_and_rollback_failure_handled_safely() {
             0o644
         );
     }
+}
+
+#[test]
+fn require_sig_1_co_stages_incumbent_sig_for_rollback_and_refuses_missing_sig_pre_drain() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sk, _skp, _pkp, key_id, bk) = gen_test_keypair(0x71);
+
+    let old_bid = [0x71u8; 20];
+    let new_bid = [0x72u8; 20];
+    let old_ko = make_minimal_elf_with_build_id(&old_bid, 1);
+    let new_ko = make_minimal_elf_with_build_id(&new_bid, 2);
+
+    let old_sig = sign_test_envelope(
+        &sk,
+        &key_id,
+        SigKind::Kmod,
+        1,
+        "atrium_gpu_amd.ko",
+        &old_bid,
+        &old_ko,
+    );
+    let new_sig = sign_test_envelope(
+        &sk,
+        &key_id,
+        SigKind::Kmod,
+        2,
+        "atrium_gpu_amd.ko",
+        &new_bid,
+        &new_ko,
+    );
+
+    let old_path = dir.path().join("atrium_gpu_amd.ko");
+    let old_sig_path = companion_sig_path(&old_path);
+    let new_path = dir.path().join("atrium_gpu_amd.new.ko");
+    let new_sig_path = dir.path().join("atrium_gpu_amd.new.sig");
+    fs::write(&old_path, &old_ko).unwrap();
+    fs::write(&new_path, &new_ko).unwrap();
+    fs::write(&new_sig_path, &new_sig).unwrap();
+
+    // 1. require_sig=true and <incumbent>.ko.sig missing -> BackupFailed BEFORE Drain/Unload,
+    //    and staged new tx_dir (both .ko and .ko.sig) is cleaned up.
+    let staged_missing = dir.path().join("staged-missing-sig");
+    let orch_missing = KmodHotSwapOrchestrator::new(
+        KmodPolicyRegistry::with_defaults(),
+        MockKmodOps::new(old_path.clone(), old_ko.clone()).with_require_sig(true),
+        MockDrainOps::default(),
+        staged_missing.clone(),
+    );
+    let err_missing = orch_missing
+        .swap(&SwapRequest {
+            module_name: "atrium_gpu_amd",
+            candidate_ko_path: &new_path,
+            candidate_sig_path: &new_sig_path,
+            min_epoch: 1,
+            boot_keys: std::slice::from_ref(&bk),
+            timeout_ms: None,
+            dry_run: false,
+        })
+        .unwrap_err();
+    assert!(matches!(err_missing, HotSwapError::BackupFailed(_)));
+    assert_eq!(*orch_missing.drain_ops.drain_calls.borrow(), 0);
+    assert_eq!(*orch_missing.kmod_ops.unload_calls.borrow(), 0);
+    assert_eq!(fs::read_dir(&staged_missing).unwrap().count(), 0);
+
+    // 2. Symlink at <incumbent>.ko.sig must be refused before Drain/Unload.
+    #[cfg(unix)]
+    {
+        let real_sig = dir.path().join("real.sig");
+        fs::write(&real_sig, &old_sig).unwrap();
+        std::os::unix::fs::symlink(&real_sig, &old_sig_path).unwrap();
+        let staged_sym = dir.path().join("staged-sym-sig");
+        let orch_sym = KmodHotSwapOrchestrator::new(
+            KmodPolicyRegistry::with_defaults(),
+            MockKmodOps::new(old_path.clone(), old_ko.clone()).with_require_sig(true),
+            MockDrainOps::default(),
+            staged_sym.clone(),
+        );
+        let err_sym = orch_sym
+            .swap(&SwapRequest {
+                module_name: "atrium_gpu_amd",
+                candidate_ko_path: &new_path,
+                candidate_sig_path: &new_sig_path,
+                min_epoch: 1,
+                boot_keys: std::slice::from_ref(&bk),
+                timeout_ms: None,
+                dry_run: false,
+            })
+            .unwrap_err();
+        assert!(matches!(err_sym, HotSwapError::BackupFailed(_)));
+        assert_eq!(*orch_sym.drain_ops.drain_calls.borrow(), 0);
+        assert_eq!(*orch_sym.kmod_ops.unload_calls.borrow(), 0);
+        assert_eq!(fs::read_dir(&staged_sym).unwrap().count(), 0);
+        fs::remove_file(&old_sig_path).unwrap();
+    }
+
+    // 3. With regular <incumbent>.ko.sig present & require_sig=true, rollback on Certify failure
+    //    reloads the staged old.ko WITH companion <old_tx>/atrium_gpu_amd.ko.sig present!
+    fs::write(&old_sig_path, &old_sig).unwrap();
+    let kmod_rb = MockKmodOps::new(old_path, old_ko.clone()).with_require_sig(true);
+    let mut drain_rb = MockDrainOps::default();
+    drain_rb.fail_certify = true;
+    let staged_rb = dir.path().join("staged-rb");
+    let orch_rb = KmodHotSwapOrchestrator::new(
+        KmodPolicyRegistry::with_defaults(),
+        kmod_rb,
+        drain_rb,
+        staged_rb,
+    );
+    let err_rb = orch_rb
+        .swap(&SwapRequest {
+            module_name: "atrium_gpu_amd",
+            candidate_ko_path: &new_path,
+            candidate_sig_path: &new_sig_path,
+            min_epoch: 1,
+            boot_keys: &[bk],
+            timeout_ms: None,
+            dry_run: false,
+        })
+        .unwrap_err();
+    assert!(matches!(err_rb, HotSwapError::CertifyFailedRolledBack { .. }));
+    assert_eq!(*orch_rb.kmod_ops.load_calls.borrow(), 2);
+    assert_eq!(*orch_rb.kmod_ops.saw_companion_sigs.borrow(), vec![true, true]);
+    assert_eq!(*orch_rb.kmod_ops.loaded_bytes.borrow(), old_ko);
+
+    // 4. stage_verified_kmod + cleanup_staged_tx removes both .ko, .ko.sig, and tx_dir.
+    let tx_root = dir.path().join("tx-cleanup");
+    let staged_ko = stage_verified_kmod(
+        &tx_root,
+        "new",
+        "atrium_gpu_amd",
+        &new_ko,
+        &sha256_bytes(&new_ko),
+        Some(&new_sig),
+    )
+    .unwrap();
+    let staged_sig = companion_sig_path(&staged_ko);
+    assert!(staged_ko.is_file());
+    assert!(staged_sig.is_file());
+    cleanup_staged_tx(&staged_ko);
+    assert!(!staged_ko.exists());
+    assert!(!staged_sig.exists());
+    assert!(!staged_ko.parent().unwrap().exists());
 }

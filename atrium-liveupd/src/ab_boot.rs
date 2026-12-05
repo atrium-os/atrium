@@ -35,6 +35,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::kexec::{
+    enforce_tier_n_only, exec_kexec_reboot, parse_vm_phys_segs, stage_kexec_kernel, KexecError,
+    KexecOutcome, SecurityTier,
+};
 use crate::klp_driver::KlpBackend;
 use crate::sig::{
     ensure_owned_dir, ensure_root_only_dir, read_file_bounded, sha256_bytes, SigVerifyError,
@@ -96,6 +100,10 @@ pub enum AbBootError {
     HealthCheckFailed(String),
     #[error("fallback slot {0} is not eligible for rollback: {1}")]
     RollbackIneligible(Slot, String),
+    #[error("kexec refused on TPM-enabled system (cold reboot required): {0}")]
+    RefusedTpmRequiresColdReboot(String),
+    #[error("kexec failed: {0}")]
+    Kexec(#[from] KexecError),
     #[error("invalid A/B state: {0}")]
     InvalidState(String),
 }
@@ -164,6 +172,16 @@ impl TpmTier {
         match self {
             Self::T | Self::M => RebootMode::ColdReboot,
             Self::N => RebootMode::KexecOptional,
+        }
+    }
+}
+
+impl From<TpmTier> for SecurityTier {
+    fn from(t: TpmTier) -> Self {
+        match t {
+            TpmTier::T => SecurityTier::TierT,
+            TpmTier::M => SecurityTier::TierM,
+            TpmTier::N => SecurityTier::TierN,
         }
     }
 }
@@ -1962,6 +1980,10 @@ pub struct RebootAbOutcome {
     pub kernel_staged: bool,
     pub dry_run: bool,
     pub executed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kexec: Option<KexecOutcome>,
 }
 
 /// Fail-closed TPM device presence probe (`/dev/tpm0` or injectable test path).
@@ -2016,14 +2038,27 @@ fn slot_kernel_present(boot_dir: &Path, slot: Slot) -> bool {
 }
 
 /// Enforce Tier-aware A/B reboot policy (`atrium-liveupd reboot-ab --tier-aware`):
-/// - When TPM is present (Tiers T/M), enforces `reboot_mode = "cold_reboot"`
-///   (mandatory cold reset to clear PCR 4/7/9 for `arcad` `PolicyAuthorize`) and
-///   refuses `--kexec`.
+/// - When TPM is present (Tiers T/M) or `effective_tier != TierN`, enforces
+///   `reboot_mode = "cold_reboot"` (mandatory cold reset to clear PCR 4/7/9 for
+///   `arcad` `PolicyAuthorize`) and refuses `--kexec` with
+///   `RefusedTpmRequiresColdReboot`.
 /// - When TPM is absent (Tier N), allows `"cold_reboot"` or optional `"kexec"`
-///   when a staged A/B kernel is present on disk.
+///   via FreeBSD `kexec_load(2)` + `reboot(RB_KEXEC)` when a staged A/B kernel
+///   is present on disk.
 pub fn reboot_ab<B: KlpBackend>(
     req: &RebootAbRequest<'_>,
     klp_backend: &B,
+) -> Result<RebootAbOutcome, AbBootError> {
+    reboot_ab_with_options(req, klp_backend, None, None)
+}
+
+/// Extended entry point for `reboot_ab` allowing explicit `SecurityTier` / `TpmTier`
+/// and `vm.phys_segs` injection in deterministic tests or CLI overrides.
+pub fn reboot_ab_with_options<B: KlpBackend>(
+    req: &RebootAbRequest<'_>,
+    klp_backend: &B,
+    tier_override: Option<TpmTier>,
+    phys_segs_override: Option<&str>,
 ) -> Result<RebootAbOutcome, AbBootError> {
     let mut ab_state = AbBootState::load_bounded(req.ab_state_path)?;
     let mut orch_state = OrchestratorState::load_bounded(req.state_path)?;
@@ -2035,20 +2070,41 @@ pub fn reboot_ab<B: KlpBackend>(
 
     // Fail closed if `--tier-aware` is disabled: never assume Tier N without checking.
     let tpm_present = if req.tier_aware {
-        detect_tpm_present(req.tpm_dev_path)?
+        match detect_tpm_present(req.tpm_dev_path) {
+            Ok(v) => v,
+            Err(e) => {
+                if req.prefer_kexec {
+                    return Err(AbBootError::RefusedTpmRequiresColdReboot(e.to_string()));
+                }
+                return Err(e);
+            }
+        }
     } else {
         true
     };
 
-    let (effective_tier, selected_mode, allowed_modes) = if tpm_present {
+    let effective_tier = if tpm_present {
+        match tier_override {
+            Some(TpmTier::M) => TpmTier::M,
+            _ => TpmTier::T,
+        }
+    } else {
+        tier_override.unwrap_or(TpmTier::N)
+    };
+
+    let (selected_mode, allowed_modes) = if tpm_present || effective_tier != TpmTier::N {
         if req.prefer_kexec {
-            return Err(AbBootError::InvalidState(
-                "kexec is forbidden on TPM Tiers T/M: mandatory cold_reboot required to clear PCR 4/7/9 for arcad PolicyAuthorize".into(),
+            if let Err(KexecError::RefusedTpmRequiresColdReboot(msg)) =
+                enforce_tier_n_only(req.tpm_dev_path, SecurityTier::from(effective_tier))
+            {
+                return Err(AbBootError::RefusedTpmRequiresColdReboot(msg));
+            }
+            return Err(AbBootError::RefusedTpmRequiresColdReboot(
+                "kexec is forbidden on TPM Tiers T/M or non-tier-aware mode: mandatory cold_reboot required".into(),
             ));
         }
         ab_state.reboot_mode = RebootMode::ColdReboot;
         (
-            TpmTier::T,
             RebootMethod::ColdReboot,
             vec![RebootMethod::ColdReboot.as_str().to_owned()],
         )
@@ -2064,7 +2120,7 @@ pub fn reboot_ab<B: KlpBackend>(
             } else {
                 RebootMethod::ColdReboot
             };
-            (TpmTier::N, chosen, modes)
+            (chosen, modes)
         } else {
             if req.prefer_kexec {
                 return Err(AbBootError::InvalidState(
@@ -2072,7 +2128,6 @@ pub fn reboot_ab<B: KlpBackend>(
                 ));
             }
             (
-                TpmTier::N,
                 RebootMethod::ColdReboot,
                 vec![RebootMethod::ColdReboot.as_str().to_owned()],
             )
@@ -2080,53 +2135,78 @@ pub fn reboot_ab<B: KlpBackend>(
     };
 
     let reboot_mode_str = selected_mode.as_str().to_owned();
-    ab_state.last_reboot_mode = Some(reboot_mode_str.clone());
-    ab_state.save_root_only(req.ab_state_path)?;
-    let _ = save_and_publish_ab_status(
-        &ab_state,
-        &mut orch_state,
-        req.state_path,
-        req.snapshot_path,
-        klp_backend,
-    )?;
 
-    let executed = if req.dry_run {
-        false
-    } else {
-        match selected_mode {
-            RebootMethod::ColdReboot => {
+    let (action, kexec_outcome, executed) = match selected_mode {
+        RebootMethod::ColdReboot => {
+            ab_state.last_reboot_mode = Some(reboot_mode_str.clone());
+            ab_state.save_root_only(req.ab_state_path)?;
+            let _ = save_and_publish_ab_status(
+                &ab_state,
+                &mut orch_state,
+                req.state_path,
+                req.snapshot_path,
+                klp_backend,
+            )?;
+
+            if req.dry_run {
+                (Some("cold_reboot_dry_run".to_owned()), None, false)
+            } else {
                 let status = Command::new("/sbin/reboot")
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .status()
-                    .map_err(|e| AbBootError::Io(io::Error::new(e.kind(), format!("exec /sbin/reboot: {e}"))))?;
+                    .map_err(|e| {
+                        AbBootError::Io(io::Error::new(
+                            e.kind(),
+                            format!("exec /sbin/reboot: {e}"),
+                        ))
+                    })?;
                 if !status.success() {
                     return Err(AbBootError::InvalidState(format!(
                         "/sbin/reboot exited with status {status}"
                     )));
                 }
-                true
+                (Some("cold_reboot".to_owned()), None, true)
             }
-            RebootMethod::Kexec => {
-                let slot = staged_slot.ok_or_else(|| {
-                    AbBootError::InvalidState("kexec requires a staged slot".into())
-                })?;
-                let kpath = req.boot_dir.join(slot.kernel_dir_name()).join("kernel");
-                let status = Command::new("/sbin/kexec")
-                    .arg("-l")
-                    .arg(&kpath)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .map_err(|e| AbBootError::Io(io::Error::new(e.kind(), format!("exec /sbin/kexec: {e}"))))?;
-                if !status.success() {
-                    return Err(AbBootError::InvalidState(format!(
-                        "/sbin/kexec exited with status {status}"
-                    )));
+        }
+        RebootMethod::Kexec => {
+            let slot = staged_slot
+                .ok_or_else(|| AbBootError::InvalidState("kexec requires a staged slot".into()))?;
+            let kpath = req.boot_dir.join(slot.kernel_dir_name()).join("kernel");
+            let parsed_phys = match phys_segs_override {
+                Some(text) => Some(parse_vm_phys_segs(text)?),
+                None => None,
+            };
+            let kout = stage_kexec_kernel(
+                &kpath,
+                req.tpm_dev_path,
+                SecurityTier::from(effective_tier),
+                parsed_phys.as_deref(),
+                req.dry_run,
+            )
+            .map_err(|e| match e {
+                KexecError::RefusedTpmRequiresColdReboot(m) => {
+                    AbBootError::RefusedTpmRequiresColdReboot(m)
                 }
-                true
+                other => AbBootError::Kexec(other),
+            })?;
+
+            ab_state.last_reboot_mode = Some(reboot_mode_str.clone());
+            ab_state.save_root_only(req.ab_state_path)?;
+            let _ = save_and_publish_ab_status(
+                &ab_state,
+                &mut orch_state,
+                req.state_path,
+                req.snapshot_path,
+                klp_backend,
+            )?;
+
+            if req.dry_run {
+                (Some(kout.action.clone()), Some(kout), false)
+            } else {
+                exec_kexec_reboot()?;
+                (Some("kexec_executed".to_owned()), Some(kout), true)
             }
         }
     };
@@ -2140,5 +2220,7 @@ pub fn reboot_ab<B: KlpBackend>(
         kernel_staged,
         dry_run: req.dry_run,
         executed,
+        action,
+        kexec: kexec_outcome,
     })
 }
