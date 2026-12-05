@@ -114,6 +114,8 @@ dependencies = [
  "ash",
  "atrium-gir",
  "atrium-gpu-app",
+ "atrium-gpu-rs",
+ "atrium-rdna4-cmd",
  "atrium-rdna4-compiler",
  "atrium-rdna4-oracle",
  "atrium-spv-frontend",
@@ -188,6 +190,13 @@ name = "atrium-gpu-app"
 version = "0.1.0"
 dependencies = [
  "atrium-rdna4-cmd",
+]
+
+[[package]]
+name = "atrium-gpu-rs"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
